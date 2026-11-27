@@ -146,7 +146,7 @@ def test_payload_equivalence_vs_legacy_builder():
         helpers_code += "\n" + match.group()
 
     match_normal = re.search(r"function submitScanConfig\([^)]*\) \{.*?^\}", html, re.S | re.M).group()
-    config_normal_body = match_normal.split("const config = {", 1)[1].split("if (!config.checks.length)", 1)[0]
+    config_normal_body = match_normal.split("const config = {", 1)[1].split("if (state.ws &&", 1)[0].rsplit(";", 1)[0].rstrip()
 
     match_agent = re.search(r"function submitAgentScan\([^)]*\) \{.*?^\}", html, re.S | re.M).group()
     config_agent_body = match_agent.split("const config = {", 1)[1].split("if (state.ws &&", 1)[0].rsplit(";", 1)[0].rstrip()
@@ -206,7 +206,6 @@ function legacyNormal(values, customToggles, customChecks, customFlows) {{
   const selectedChecks = getSelectedChecks();
   const applicableChecks = selectedChecks;
   const config = {{{config_normal_body}
-  if (!config.checks.length) config.checks = ['sqli', 'xss', 'os'];
   return config;
 }}
 
@@ -341,6 +340,11 @@ const inputSets = [
     cfgGeminiModel: 'gemini-1.5-pro',
     cfgClaudeModel: 'claude-3-7-sonnet',
     cfgLlmBaseUrl: 'https://custom-llm.test/v1',
+    cfgPlannerModel: 'planner-v2',
+    cfgPayloadModel: 'payload-v2',
+    cfgAdaptiveModel: 'adaptive-v2',
+    cfgTriageModel: 'triage-v2',
+    cfgReportModel: 'report-v2',
     cfgAuthUser: 'sec-admin',
     cfgAuthPass: 'super-secret-pass',
     cfgLoginUrl: 'https://app.secure.test/auth/login',

@@ -921,6 +921,7 @@
         payload: 'cfgPayloadModel',
         adaptive: 'cfgAdaptiveModel',
         triage: 'cfgTriageModel',
+        report: 'cfgReportModel',
       };
       const models = {};
       for (const [role, id] of Object.entries(fields)) {
@@ -1357,7 +1358,7 @@
         const grid = doc.createElement('div');
         grid.className = 'setup-subgrid';
         grid.id = 'cfgRoleModelsGrid';
-        ['planner', 'payload', 'adaptive', 'triage'].forEach((role) => {
+        ['planner', 'payload', 'adaptive', 'triage', 'report'].forEach((role) => {
           const row = doc.createElement('div');
           row.className = 'setup-subfield';
           const inpId = 'cfg' + role.charAt(0).toUpperCase() + role.slice(1) + 'Model';

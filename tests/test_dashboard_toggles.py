@@ -51,7 +51,7 @@ def test_dashboard_toggle_static_definition():
 
     # 3. Collected in submitScanConfig
     submit_start = html.index("function submitScanConfig()")
-    submit_end = html.index("if (!config.checks.length)", submit_start)
+    submit_end = html.index("if (state.ws && state.ws.readyState === WebSocket.OPEN)", submit_start)
     submit_code = html[submit_start:submit_end]
     assert "allow_state_changing_probes: cfgToggles.allow_state_changing_probes" in submit_code
 

@@ -4348,6 +4348,12 @@ function submitScanConfig() {
   const applicableChecks = selectedChecks.filter(id =>
     reader.isScannerApplicable(id, 'normal', { allow_state_changing: cfgToggles.allow_state_changing_probes })
   );
+  if (!applicableChecks.length) {
+    const checksTabBtn = document.querySelector(".cfg-tab[onclick*=\"'checks'\"]");
+    if (typeof showCfgTab === 'function') showCfgTab('checks', checksTabBtn);
+    alert('検査項目を1つ以上選択してください。');
+    return;
+  }
   const config = {
     url,
     depth:       parseInt(document.getElementById('cfgDepth').value) || 2,
@@ -4431,10 +4437,6 @@ function submitScanConfig() {
     header_scope_enforce: Boolean(cfgToggles.header_scope_enforce),
     popup_header_intercept: Boolean(cfgToggles.popup_header_intercept),
   };
-
-  if (!config.checks.length) {
-    config.checks = ['sqli', 'xss', 'os'];
-  }
 
   if (state.ws && state.ws.readyState === WebSocket.OPEN) {
     // 設定スナップショットはサーバ側でアウトプットフォルダに自動保存される。
@@ -7362,6 +7364,12 @@ function submitHybridScan() {
   const applicableChecks = selectedChecks.filter(id =>
     reader.isScannerApplicable(id, 'hybrid', { allow_state_changing: cfgToggles.allow_state_changing_probes })
   );
+  if (!applicableChecks.length) {
+    const checksTabBtn = document.querySelector(".cfg-tab[onclick*=\"'checks'\"]");
+    if (typeof showCfgTab === 'function') showCfgTab('checks', checksTabBtn);
+    alert('検査項目を1つ以上選択してください。');
+    return;
+  }
   const checks = applicableChecks;
   const config = {
     url,
@@ -7372,7 +7380,7 @@ function submitHybridScan() {
     hybrid_max_steps:  parseInt(document.getElementById('hybridMaxSteps').value) || 30,
     hybrid_ollama_url: (document.getElementById('hybridOllamaUrl').value || '').trim() || 'http://localhost:11434',
     // 検査項目・認証は通常設定から引き継ぐ
-    checks:       checks.length ? checks : ['sqli', 'xss', 'os'],
+    checks:       checks,
     headless:     cfgToggles.headless,
     depth:        parseInt(document.getElementById('cfgDepth').value) || 2,
     timeout:      parseInt(document.getElementById('cfgTimeoutInput').value) || 30,
