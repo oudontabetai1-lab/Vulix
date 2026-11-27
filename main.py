@@ -3726,6 +3726,20 @@ async def run_serve(args):
             )
             return
 
+        if (
+            not cfg.get("agent_mode")
+            and "checks" in cfg
+            and isinstance(cfg.get("checks"), list)
+            and [c for c in cfg["checks"] if isinstance(c, str) and c.strip()] == []
+        ):
+            args._scan_terminal_status = "failed"
+            outcome = _print_terminal_outcome(console, "failed", "No scan checks selected")
+            if monitor is not None:
+                await monitor.emit_status(
+                    "検査項目が1つも選択されていないためスキャンを開始できません。", "error"
+                )
+            return
+
         checks = cfg.get("checks", ["sqli", "xss", "os"]) or ["sqli", "xss", "os"]
         # ダッシュボードで選択された LLM 設定を auto-config エンドポイント用にも反映
         if cfg.get("llm"):
