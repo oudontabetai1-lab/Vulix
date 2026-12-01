@@ -727,11 +727,12 @@ const VulixCapabilityReader = require('./templates/ui/capability-reader.js');
 const {{ renderSettingsSchemaForm }} = require('./templates/ui/setup-module.js');
 
 const manifest = {json.dumps(manifest)};
-VulixCapabilityReader.defaultReader.manifest = manifest;
-VulixCapabilityReader.defaultReader.status = 'ready';
-
+// KNOWN_GROUP_MAPPING getter は manifest の category を合成するため、静的フォールバック表の
+// 欠落を検出できるよう manifest を設定する前に読む（設定後に読むと恒真になる）。
 const knownLabelKeys = Object.keys(VulixCapabilityReader.KNOWN_LABELS);
 const knownGroupKeys = Object.keys(VulixCapabilityReader.KNOWN_GROUP_MAPPING);
+VulixCapabilityReader.defaultReader.manifest = manifest;
+VulixCapabilityReader.defaultReader.status = 'ready';
 
 // 1. /app renderSettingsSchemaForm
 function makeAppElement(tag) {{
@@ -994,6 +995,10 @@ console.log(JSON.stringify({{
         ({}, False),
         ({"checks": None}, False),
         ({"agent_mode": True, "checks": []}, False),
+        # 定期スキャン経路: checks なしで保存＝portal の「既定」→ 拒否せず既定 checks で実行
+        ({"_schedule_checks": []}, False),
+        ({"_schedule_checks": None}, False),
+        ({"_schedule_checks": ["xss"]}, False),
     ],
 )
 def test_backend_run_one_scan_zero_checks_gate(tmp_path, monkeypatch, cfg_overrides, should_reject):
@@ -1029,12 +1034,19 @@ def test_backend_run_one_scan_zero_checks_gate(tmp_path, monkeypatch, cfg_overri
     }
     submitted = False
 
+    real_trigger = MonitorServer.trigger_due_schedules
+    monkeypatch.setattr(MonitorServer, "_settings_path", lambda self: tmp_path / "settings.json")
+
     async def awaiting(monitor):
         nonlocal submitted
         if not submitted:
             submitted = True
-            monitor.scan_request_data = scan_data
-            monitor.scan_request_event.set()
+            if "_schedule_checks" in cfg_overrides:
+                monitor.add_schedule(scan_data["url"], cfg_overrides["_schedule_checks"], 2, 1)
+                assert real_trigger(monitor) is not None
+            else:
+                monitor.scan_request_data = scan_data
+                monitor.scan_request_event.set()
         else:
             if server_ref:
                 server_ref[0].should_exit = True
@@ -1103,7 +1115,8 @@ def test_backend_run_one_scan_zero_checks_gate(tmp_path, monkeypatch, cfg_overri
             assert len(agent_engine_calls) == 1
         else:
             assert len(scan_engine_calls) == 1
-            assert scan_engine_calls[0]["checks"] == ["sqli", "xss", "os"]
+            expected_checks = cfg_overrides.get("_schedule_checks") or ["sqli", "xss", "os"]
+            assert scan_engine_calls[0]["checks"] == expected_checks
 
 
 def test_app_role_models_report_parity():

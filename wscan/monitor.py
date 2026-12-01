@@ -2447,9 +2447,12 @@ class MonitorServer:
             if str(s.get("id")) == target_id:
                 cfg = {
                     "url": s.get("url", ""),
-                    "checks": s.get("checks") or [],
                     "depth": int(s.get("depth", 2)),
                 }
+                # checks 未保存/空は「既定」（portal 表示と一致）。キーごと省き、
+                # serve の「明示 0 件」拒否ゲートに掛けない。
+                if s.get("checks"):
+                    cfg["checks"] = s["checks"]
                 # スコープ外になった対象は起動せず、次回まで送る（無限ループ防止に
                 # next_run は前進させる）。
                 if self._config_scope_error(cfg):
