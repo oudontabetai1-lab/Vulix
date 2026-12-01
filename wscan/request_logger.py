@@ -152,14 +152,26 @@ _PROSE_WORDS = frozenset({
 })
 
 _HEADER_LINE_AUTH_PATTERN = re.compile(
-    r"""(?<![\w-])(["']?[A-Za-z0-9_-]+["']?)"""
+    r"""(?<![\w-])(["']?[A-Za-z0-9_-]++["']?)"""
     r"""(\s*+[:=]\s*+)"""
-    r"""(["']?)((?:bearer|basic|token|digest|oauth)\b)?(\s*)([^\r\n"'\],;}]+)(["']?)""",
+    r"""(["']?)((?:bearer|basic|token|digest|oauth|aws4-hmac-sha256)\b)?(\s*+)([^\r\n"'\],;}]+(?:\s*+,\s*+(?!["']?[A-Za-z0-9_-]++["']?\s*+[:=])[^\r\n"'\],;}]+)*+)(["']?)""",
     re.VERBOSE | re.IGNORECASE,
 )
 
+_DIGEST_AUTH_PATTERN = re.compile(
+    r"""(?i)(?<![\w-])(digest)(\s++)(?=[a-z_]+\s*+=)(?:[a-z_]+\s*+=\s*+(?:\\"[^"\\\r\n]*+\\"|"(?:\\[^\r\n]|[^"\\\r\n])*+"|'(?:\\[^\r\n]|[^'\\\r\n])*+'|[^\s,"'\r\n\],;}]+)(?:\s*+,\s*+(?=[a-z_]+\s*+=))?)++"""
+)
+
+_AWS_SIGV4_PATTERN = re.compile(
+    r"""(?i)(?<![\w-])(aws4-hmac-sha256)(\s++)(?=credential=|signedheaders=|signature=)(?:(?:credential|signedheaders|signature)\s*+=\s*+[^\s,"'\r\n\]}]+(?:\s*+,\s*+(?=(?:credential|signedheaders|signature)\s*+=))?)++"""
+)
+
+_URLENCODED_HEADER_AUTH_PATTERN = re.compile(
+    r"""(?i)(?<![\w%-])([A-Za-z0-9_-]++)((?:%20|\+)*+%3[aA](?:%20|\+|\s)*+)((?:(?:bearer|basic|token|digest|oauth|aws4-hmac-sha256)(?:%20|\+|\s)++)?+)([^\s"'&<>#\],;}]+)"""
+)
+
 _QUOTED_AUTH_SCHEME_PATTERN = re.compile(
-    r"""(["'])((?:bearer|basic|token|digest|oauth)\s+)([^\s"'\\]+)\1""",
+    r"""(["'])((?:bearer|basic|token|digest|oauth|aws4-hmac-sha256)\s+)([^\s"'\\]+)\1""",
     re.IGNORECASE,
 )
 
@@ -199,9 +211,19 @@ def _is_likely_token(token: str) -> bool:
 
 
 def _redact_auth_text(text: str) -> str:
-    """自由テキスト中の Authorization / Bearer / Basic / Token を伏せる。"""
+    """自由テキスト中の Authorization / Bearer / Basic / Token / Digest / SigV4 を伏せる。"""
     if not isinstance(text, str) or not text:
         return text
+
+    def _sub_urlencoded_header(m):
+        hdr, sep, scheme, val = m.groups()
+        if not _is_sensitive_header(hdr) or val == _REDACTED:
+            return m.group(0)
+        return f"{hdr}{sep}{scheme}{_REDACTED}"
+
+    text = _URLENCODED_HEADER_AUTH_PATTERN.sub(_sub_urlencoded_header, text)
+    text = _AWS_SIGV4_PATTERN.sub(lambda m: f"{m.group(1)}{m.group(2)}{_REDACTED}", text)
+    text = _DIGEST_AUTH_PATTERN.sub(lambda m: f"{m.group(1)}{m.group(2)}{_REDACTED}", text)
 
     def _sub_header(m):
         hdr, sep, q1, scheme, sp, token, q2 = m.groups()

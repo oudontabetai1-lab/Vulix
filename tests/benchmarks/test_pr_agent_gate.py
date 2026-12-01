@@ -99,6 +99,8 @@ async def _run_mock_agent(tmp_path, monkeypatch, scenario: str, *, add_empty_gua
             return FakeHistory("No coverage gaps found. REVIEW COMPLETE")
 
     module = types.ModuleType("browser_use")
+    from tests.fixtures.agent_eval_fake import FakeController
+    module.Controller = FakeController
     module.__path__ = []
     module.Agent = FakeAgent
     module.Browser = FakeBrowser

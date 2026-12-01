@@ -194,6 +194,8 @@ python3 main.py agent https://example.com --llm claude --headless \
 
 `agent` は `--bearer`、`-H/--header`、`--header-file` を Agent ブラウザへ適用します。Agent/Hybrid Phase 1 では、対応する browser-use 環境なら CDP `Fetch` で全リクエストを傍受し、各リクエスト URL が明示された target/access スコープのオリジンに属する場合だけ認証ヘッダを付与します。このため、第三者オリジンのサブリソースや外部へのリダイレクト／遷移には認証ヘッダを付与しません。
 
+Agent/Hybrid の browser-use ツールからは、ローカルファイルの読み書き・置換と外部検索を除外します。ページ遷移・クリック・入力・抽出・完了は引き続き利用できます。ツールの除外を確認できない browser-use 環境では、エラーを記録して Agent の起動を停止します。
+
 通常ツール層で認証ヘッダをオリジン単位にスコープ制御する場合は、既定で CDP `Fetch` のリクエスト段階を傍受します。応答本文はバッファリングしないため、SSE（`text/event-stream`）などのストリーミング応答を維持したまま、許可オリジンにだけヘッダを付与します。Service Worker 経由の通信を確実に傍受できないため、スコープ制御時は Service Worker を無効化します。
 
 通常ツール層（`scan`）の popup は、既定では Playwright の `context.on("page")` で best-effort に傍受します。この安全な既定ではローカル DevTools ポートを開かず、popup の初回リクエストには Bearer/カスタム認証ヘッダが付きません（フェイルクローズ）。page へ傍受を設定した後の2本目以降のリクエストには、許可オリジンの場合だけヘッダが付きます。初回リクエストにも必要な場合だけ `--popup-header-intercept`、`WSCAN_POPUP_HEADER_INTERCEPT=1`（または `true`）、あるいは `browser.popup_header_intercept: true` で明示的に有効化できます。有効化すると Chromium 終了まで無認証の DevTools ポートが loopback に開き、同一ホストの別プロセスから Cookie・セッションを含むブラウザ全体を操作され得るため、共有ホストやサーバ運用では推奨しません。
@@ -961,6 +963,8 @@ output/<timestamp>/
 | `http_requests.jsonl`, `payloads.jsonl` | 通信・投入ペイロード監査ログ。秘匿ヘッダ等はマスク |
 | `probe_attempts.jsonl`, `probe_attempts_manifest.json` | 相関付きの送信・観測・判定と、計画した検査単位ごとの証跡完了状態 |
 | `scan_config.json` | 実行設定スナップショット。秘匿値は伏字 |
+
+通常・Agent・Hybrid で共有するログの自由テキスト秘匿化は、Digest / AWS SigV4 の認証値、URL エンコードされた認証ヘッダ、カンマ区切りの複数認証値も対象とします。
 
 確実性を重視する通常層では、HTML レポートの Observability の直後に Coverage を表示します。`reached`、`attempts`、`by_status`、HTTP 403/429、未到達 URL と理由を Finding と分けて確認し、0 findings の場合も検査範囲と通信ブロックの有無を合わせて判断してください。これらは記録・集計用で、既存の検出判定やスキャン挙動は変更しません。
 

@@ -234,6 +234,7 @@ import_sources:
   anthropic:
   - wscan/payload_gen.py
   browser_use:
+  - wscan/agent_scanner_tools.py
   - wscan/llm_agent_browser.py
   - wscan/preflight.py
   cryptography:

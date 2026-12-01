@@ -50,6 +50,8 @@ async def test_shared_session_survives_episodes_and_is_killed(tmp_path, monkeypa
             return History()
 
     module = types.ModuleType('browser_use')
+    from tests.fixtures.agent_eval_fake import FakeController
+    module.Controller = FakeController
     module.Agent, module.Browser, module.BrowserSession = Agent, Browser, Browser
     profile = types.ModuleType('browser_use.browser.profile')
     profile.BrowserProfile = Profile
@@ -98,6 +100,8 @@ async def test_agent_run_does_not_navigate_when_network_guard_is_unavailable(mon
             agent_runs.append(True)
 
     module = types.ModuleType('browser_use')
+    from tests.fixtures.agent_eval_fake import FakeController
+    module.Controller = FakeController
     module.Agent = Agent
     module.BrowserSession = BrowserSession
     profile = types.ModuleType('browser_use.browser.profile')

@@ -48,6 +48,8 @@ async def test_first_multimodal_error_restarts_text_only(monkeypatch):
             await llm.ainvoke([])
             return History()
     module = types.ModuleType('browser_use')
+    from tests.fixtures.agent_eval_fake import FakeController
+    module.Controller = FakeController
     module.Agent, module.Browser, module.BrowserSession = Agent, Browser, Browser
     profile = types.ModuleType('browser_use.browser.profile')
     profile.BrowserProfile = Profile
@@ -90,6 +92,8 @@ async def test_auth_then_first_vision_request_falls_back_once(tmp_path, retry_fa
             await llm.ainvoke([])
             return History()
     module = types.ModuleType('browser_use')
+    from tests.fixtures.agent_eval_fake import FakeController
+    module.Controller = FakeController
     module.Agent, module.Browser, module.BrowserSession = Agent, Browser, Browser
     profile = types.ModuleType('browser_use.browser.profile')
     profile.BrowserProfile = Profile
