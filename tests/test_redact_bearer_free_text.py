@@ -72,7 +72,7 @@ def _clean_headers():
         # AWS SigV4 Authorization ヘッダおよび自由文
         (
             "Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261127/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=fe5f80f77d5fa3beca038a248ff027d0445342fe2855ddc963176630326f1024",
-            "Authorization: AWS4-HMAC-SHA256 <redacted>",
+            "Authorization: <redacted>, SignedHeaders=<redacted>, Signature=<redacted>",
         ),
         (
             "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261127/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=fe5f80f77d5fa3beca038a248ff027d0445342fe2855ddc963176630326f1024",
@@ -119,7 +119,7 @@ def test_header_line_redaction(text, expected):
         ('{"Authorization": "Digest username=\\"alice\\", response=\\"9f86d081884c7d659a2feaa0c55ad015\\"", "other": "visible"}',
          '{"Authorization": "Digest <redacted>", "other": "visible"}'),
         ('{"Authorization": "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261127/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=fe5f80f77d5fa3beca038a248ff027d0445342fe2855ddc963176630326f1024", "other": "visible"}',
-         '{"Authorization": "AWS4-HMAC-SHA256 <redacted>", "other": "visible"}'),
+         '{"Authorization": "<redacted>, SignedHeaders=<redacted>, Signature=<redacted>", "other": "visible"}'),
         ("{'Authorization': 'Bearer secret-token-123'}", "{'Authorization': 'Bearer <redacted>'}"),
         ("{'token': 'Bearer secret-token-123'}", "{'token': 'Bearer <redacted>'}"),
     ],
