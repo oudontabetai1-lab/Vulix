@@ -385,9 +385,9 @@ ALLOWED_AGENT_ACTIONS: frozenset[str] = frozenset({
     "click", "click_element", "input", "input_text", "type", "send_keys",
     "select_dropdown", "select_option", "dropdown_options",
     "scroll", "scroll_down", "scroll_up", "scroll_at",
-    "wait", "screenshot", "take_screenshot", "save_as_pdf",
+    "wait", "screenshot", "take_screenshot",
     "extract", "extract_content", "find_elements", "find_text", "search_page",
-    "upload_file", "evaluate", "execute_javascript", "done",
+    "evaluate", "execute_javascript", "done",
     # registered scanner actions
     "list_scanner_capabilities", "schedule_scanner", "run_scanner_work", "verify_hypothesis",
 })
@@ -397,6 +397,8 @@ EXCLUDED_BROWSER_USE_ACTIONS: tuple[str, ...] = (
     "read_file",
     "replace_file",
     "search",
+    "upload_file",
+    "save_as_pdf",
 )
 
 

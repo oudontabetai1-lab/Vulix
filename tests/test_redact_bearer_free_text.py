@@ -494,6 +494,8 @@ def test_auth_header_property_preserves_main_secret_removal():
     "Digest username=" + '"' + "a" * 100000,
     "AWS4-HMAC-SHA256 Credential=" + "a" * 100000 + ",",
     "Accept: " + "a," * 50000 + "a=",
+    "X-Forwarded-For: a, b X-Api-Key: lab_value, " * 3000,
+    "Accept: x, y " * 10000,
 ])
 def test_auth_redaction_failed_matches_have_bounded_runtime(payload):
     """成功例に加え、末尾の不一致・未閉じ引用符でも絶対時間の上限を守る。"""
@@ -513,3 +515,75 @@ def test_digest_escaped_quotes_do_not_leave_later_credentials(value):
         safe = redact_text(prefix + value)
         assert all(secret not in safe for secret in ("lab_first", "lab_second", "lab_third"))
         assert "Digest <redacted>" in safe
+
+
+@pytest.mark.parametrize("prefix", [
+    "X-Forwarded-For: 1.2.3.4, 5.6.7.8 ",
+    "Accept-Language: en, ja ",
+    "via: a, b | ",
+    "Digest api_key=Token ",
+])
+@pytest.mark.parametrize("credential", [
+    "X-Api-Key: lab_secret_123", "Authorization: Basic bGFiX3NlY3JldF8xMjM=",
+    "Proxy-Authorization: Basic bGFiX3NlY3JldF8xMjM=", "authorization=lab_secret_123",
+])
+def test_adjacent_headers_preserve_main_redaction(prefix, credential):
+    from tests.fixtures.main_auth_redaction import redact_text as main_redact_text
+
+    text = prefix + credential
+    old, new = main_redact_text(text), redact_text(text)
+    for secret in ("lab_secret_123", "bGFiX3NlY3JldF8xMjM="):
+        if secret not in old:
+            assert secret not in new
+
+
+@pytest.mark.parametrize("text", [
+    "Digest api_key=Token lab_secret_123",
+    "Digest api_key=Basic lab_secret_123",
+    "Digest authorization=Token lab_secret_123",
+])
+def test_digest_preprocessing_preserves_main_sensitive_value_extent(text):
+    from tests.fixtures.main_auth_redaction import redact_text as main_redact_text
+
+    assert "lab_secret_123" not in main_redact_text(text)
+    assert "lab_secret_123" not in redact_text(text)
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_adjacent_headers_and_basic_property_never_redact_less_than_main(seed):
+    import base64
+    import random
+    from tests.fixtures.main_auth_redaction import redact_text as main_redact_text
+
+    rng = random.Random(seed)
+    register_sensitive_headers(["X-Custom-Auth"])
+    weaker, checked = 0, 0
+    for index in range(40000):
+        secret = f"lab_secret_{seed}_{index}_" + str(rng.getrandbits(64))
+        scheme = rng.choice(["", "Basic ", "Bearer ", "Token "])
+        if scheme == "Basic ":
+            secret = base64.b64encode(secret.encode()).decode()
+        key = rng.choice(["Authorization", "Proxy-Authorization", "X-Api-Key", "X-Custom-Auth"])
+        key = "".join(c.upper() if rng.random() < 0.5 else c.lower() for c in key)
+        joiner = rng.choice([" ", " | ", "\n", "\r\n", "\t", ", "])
+        prefix = rng.choice(["X-Forwarded-For: 1.2.3.4, 5.6.7.8", "Accept-Language: en, ja",
+                             "via: a, b", "Digest api_key=Token", "Digest api_key=Basic",
+                             'Digest api_key="Token"', "Digest api_key='Basic'"])
+        quote = rng.choice(["", "'", '"'])
+        text = f"{prefix}{joiner}{quote}{key}{quote}{rng.choice([': ', '=', ':'])}{quote}{scheme}{secret}{quote}"
+        old, new = main_redact_text(text), redact_text(text)
+        if secret not in old:
+            checked += 1
+            weaker += secret in new
+    assert checked > 30000
+    assert weaker == 0, f"{weaker} generated inputs redacted less than main"
+
+
+@pytest.mark.parametrize("value", ["Token", "Basic", '"Token"', "'Basic'"])
+def test_structured_auth_preserves_sensitive_key_for_trailing_values(value):
+    from tests.fixtures.main_auth_redaction import redact_text as main_redact_text
+
+    text = f"Digest api_key={value} lab_trailing_secret_123"
+    assert "lab_trailing_secret_123" not in main_redact_text(text)
+    assert "lab_trailing_secret_123" not in redact_text(text)
+    assert redact_text(redact_text(text)) == redact_text(text)

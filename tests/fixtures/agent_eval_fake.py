@@ -9,7 +9,7 @@ class FakeController:
 
     def __init__(self, *, exclude_actions=()):
         names = {"navigate", "click", "input", "extract", "done",
-                 "write_file", "read_file", "replace_file", "search"}
+                 "write_file", "read_file", "replace_file", "search", "upload_file", "save_as_pdf"}
         self.registry = types.SimpleNamespace(registry=types.SimpleNamespace(
             actions={name: (lambda name=name: name) for name in names - set(exclude_actions)}))
 

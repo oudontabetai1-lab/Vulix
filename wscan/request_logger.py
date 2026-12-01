@@ -151,6 +151,11 @@ _PROSE_WORDS = frozenset({
     "protocol", "protocols", "flow", "flows", "exchange", "usage", "endpoint", "endpoints",
 })
 
+_HEADER_AUTH_KEY_PATTERN = re.compile(
+    r'''(?<![\w-])(["']?[A-Za-z0-9_-]++["']?)\s*+[:=]''',
+    re.IGNORECASE,
+)
+
 _HEADER_LINE_AUTH_PATTERN = re.compile(
     r"""(?<![\w-])(["']?[A-Za-z0-9_-]++["']?)"""
     r"""(\s*+[:=]\s*+)"""
@@ -221,9 +226,18 @@ def _redact_auth_text(text: str) -> str:
             return m.group(0)
         return f"{hdr}{sep}{scheme}{_REDACTED}"
 
+    def _sub_structured_auth(m):
+        masked = f"{m.group(1)}{m.group(2)}{_REDACTED}"
+        # 値だけでなく機密キーも消すと、後段の秘匿化が末尾を見失う。
+        for key in _HEADER_AUTH_KEY_PATTERN.finditer(m.group(0)):
+            name = key.group(1).strip("\"'")
+            if _is_sensitive_header(name) or url_scope.is_sensitive_query_key(name):
+                return f"{masked} {name}={_REDACTED}"
+        return masked
+
     text = _URLENCODED_HEADER_AUTH_PATTERN.sub(_sub_urlencoded_header, text)
-    text = _AWS_SIGV4_PATTERN.sub(lambda m: f"{m.group(1)}{m.group(2)}{_REDACTED}", text)
-    text = _DIGEST_AUTH_PATTERN.sub(lambda m: f"{m.group(1)}{m.group(2)}{_REDACTED}", text)
+    text = _AWS_SIGV4_PATTERN.sub(_sub_structured_auth, text)
+    text = _DIGEST_AUTH_PATTERN.sub(_sub_structured_auth, text)
 
     def _sub_header(m):
         hdr, sep, q1, scheme, sp, token, q2 = m.groups()
@@ -239,7 +253,18 @@ def _redact_auth_text(text: str) -> str:
         else:
             return f"{hdr}{sep}{q1}{_REDACTED}{trailing_space}{q2}"
 
-    text = _HEADER_LINE_AUTH_PATTERN.sub(_sub_header, text)
+    # 非機密ヘッダでは値を消費しない。機密値の一致範囲だけを一度ずつ処理する。
+    pieces, end = [], 0
+    for key in _HEADER_AUTH_KEY_PATTERN.finditer(text):
+        norm = key.group(1).strip("\"'").lower()
+        if key.start() < end or norm in ("cookie", "set-cookie") or not _is_sensitive_header(norm):
+            continue
+        match = _HEADER_LINE_AUTH_PATTERN.match(text, key.start())
+        if match:
+            pieces.extend((text[end:match.start()], _sub_header(match)))
+            end = match.end()
+    pieces.append(text[end:])
+    text = "".join(pieces)
 
     def _sub_quoted(m):
         q, scheme_sp, token = m.groups()

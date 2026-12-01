@@ -22,7 +22,6 @@ from wscan.content_provenance import (
 )
 from wscan.llm_agent_browser import (
     ALLOWED_AGENT_ACTIONS,
-    EXCLUDED_BROWSER_USE_ACTIONS,
     AgentBrowserScanner,
     FilterActionResult,
     _build_agent_controller,
@@ -562,7 +561,7 @@ def test_build_agent_controller_excludes_filesystem_and_external_search_actions(
     controller = _build_agent_controller(Controller)
     registered = set(controller.registry.registry.actions.keys())
 
-    for forbidden in EXCLUDED_BROWSER_USE_ACTIONS:
+    for forbidden in ("write_file", "read_file", "replace_file", "search", "upload_file", "save_as_pdf"):
         assert forbidden not in registered, f"Forbidden action {forbidden} must be excluded from Controller"
 
     for expected in ("navigate", "click", "input", "extract", "search_page", "done"):
@@ -609,7 +608,7 @@ async def test_fake_agent_only_receives_restricted_controller(monkeypatch, compa
             calls.append("constructed")
 
         async def run(self, **_kwargs):
-            for name in EXCLUDED_BROWSER_USE_ACTIONS:
+            for name in ("write_file", "read_file", "replace_file", "search", "upload_file", "save_as_pdf"):
                 with pytest.raises(KeyError):
                     self.actions[name]()
             for name in ("navigate", "click", "input", "extract", "done"):

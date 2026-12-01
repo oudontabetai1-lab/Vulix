@@ -194,7 +194,7 @@ python3 main.py agent https://example.com --llm claude --headless \
 
 `agent` は `--bearer`、`-H/--header`、`--header-file` を Agent ブラウザへ適用します。Agent/Hybrid Phase 1 では、対応する browser-use 環境なら CDP `Fetch` で全リクエストを傍受し、各リクエスト URL が明示された target/access スコープのオリジンに属する場合だけ認証ヘッダを付与します。このため、第三者オリジンのサブリソースや外部へのリダイレクト／遷移には認証ヘッダを付与しません。
 
-Agent/Hybrid の browser-use ツールからは、ローカルファイルの読み書き・置換と外部検索を除外します。ページ遷移・クリック・入力・抽出・完了は引き続き利用できます。ツールの除外を確認できない browser-use 環境では、エラーを記録して Agent の起動を停止します。
+Agent/Hybrid の browser-use ツールからは、ローカルファイルの読み書き・置換（アップロード・PDF 保存を含む）と外部検索を除外します。ページ遷移・クリック・入力・抽出・完了は引き続き利用できます。ツールの除外を確認できない browser-use 環境では、エラーを記録して Agent の起動を停止します。
 
 通常ツール層で認証ヘッダをオリジン単位にスコープ制御する場合は、既定で CDP `Fetch` のリクエスト段階を傍受します。応答本文はバッファリングしないため、SSE（`text/event-stream`）などのストリーミング応答を維持したまま、許可オリジンにだけヘッダを付与します。Service Worker 経由の通信を確実に傍受できないため、スコープ制御時は Service Worker を無効化します。
 
