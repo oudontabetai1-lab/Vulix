@@ -223,7 +223,7 @@ class LDAPScanner(BaseScanner):
                 self._probe_decision(
                     pair, True, "ldap_payload_oracle",
                     baseline_attempt_ids=baseline_ids,
-                    rationale=evidence,
+                    rationale=evidence_type,
                 )
 
                 finding = await self.record_finding(
