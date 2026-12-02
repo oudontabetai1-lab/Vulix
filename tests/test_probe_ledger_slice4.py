@@ -152,6 +152,75 @@ def rows(logger):
     return [json.loads(line) for line in path.read_text().splitlines()] if path.is_file() else []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["ldap_error", "ldap_auth_bypass", "ldap_no_match",
+                                  "redirect_browser", "redirect_location", "redirect_no_match"])
+async def test_slice4_decision_rationale_omits_input_values(tmp_path, monkeypatch, case):
+    """合成応答だけで判定を動かし、送信せず ledger と Finding の境界を検証する。"""
+    from wscan.probe_ledger import Transport
+    from wscan.scanners import ldap_injection, open_redirect
+
+    secret = "synthetic_private_value"
+    marker = "synthetic_input_marker"
+    is_ldap = case.startswith("ldap")
+    matched = not case.endswith("no_match")
+    payload = f"{marker}_{secret}" if is_ldap else (
+        f"https://evil.wscan-test.example.com/{marker}?token={secret}"
+    )
+    payloads = [payload, payload + "_second"]
+    monkeypatch.setattr(ldap_injection if is_ldap else open_redirect,
+                        "_LDAP_PAYLOADS" if is_ldap else "REDIRECT_PAYLOADS", payloads)
+    logger = RequestLogger(tmp_path)
+    url = "https://example.com/search"
+    engine = SimpleNamespace(monitor=None, payload_gen=None, request_logger=logger,
+                             browser=SimpleNamespace(page=SimpleNamespace(url=url)),
+                             sleep_factor=0, wave_errors=[])
+    scanner = LDAPScanner(engine) if is_ldap else OpenRedirectScanner(engine)
+    scanner.log_payload_test = AsyncMock()
+    scanner.record_finding = AsyncMock(side_effect=lambda **kwargs: kwargs)
+    scanner.evolved_payloads = AsyncMock(return_value=[])
+    monkeypatch.setattr(scanner, "_field_budget_gate", lambda: False)
+    ip = InjectionPoint.for_url_param(url, "q" if is_ldap else "next")
+
+    async def synthetic_response(ip, value, **kwargs):
+        source = "Normal response"
+        if value != "normaluser":
+            source = {"ldap_error": "javax.naming.InvalidSearchFilterException",
+                      "ldap_auth_bypass": "Welcome dashboard"}.get(case, source)
+        pair = {"request": {"method": "POST", "url": url, "headers": {},
+                            "post_data": value},
+                "response": {"status": 200, "url": url, "headers": {}, "body": source}}
+        with logger.probe_scope(ip, scanner.CHECK_TYPE,
+                                role=kwargs.get("probe_role", "attack"),
+                                wave=kwargs.get("probe_wave", "standard")) as context:
+            attempt = logger.begin_request(context, pair["request"], Transport.PLAYWRIGHT)
+            observed = logger.observe_request(context, attempt, pair, Transport.PLAYWRIGHT)
+            pair["_probe_evidence"] = (context, attempt, observed)
+        if case == "redirect_browser":
+            engine.browser.page.url = value
+        elif case == "redirect_location":
+            pair["response"]["headers"]["Location"] = value
+        return SimpleNamespace(source=source, pair=pair) if is_ldap else (source, pair)
+
+    monkeypatch.setattr(scanner, "dispatch" if is_ldap else "_apply_ip", synthetic_response)
+    findings = await scanner.scan_injection_point(ip, {"name": ip.parameter_id})
+    recorded = rows(logger)
+    decisions = [row for row in recorded if row["record_kind"] == "decision"]
+    expected_count = 1 if matched else len(payloads)
+    assert [row["outcome"] for row in decisions] == ["matched" if matched else "no_match"] * expected_count
+    assert len([row for row in recorded if row["record_kind"] == "request"]) == expected_count + int(is_ldap)
+    assert len(recorded) == 3 * expected_count + 2 * int(is_ldap)
+    content = logger.probe_ledger.path.read_text()
+    assert payload not in content
+    assert marker not in content
+    assert secret not in content
+    assert len(findings) == int(matched)
+    if matched:
+        assert findings[0]["payload"] == payload
+        assert payload in findings[0]["evidence"]
+    assert not engine.wave_errors
+
+
 # ==============================================================================
 # Target 1: LDAP Injection (ldap)
 # ==============================================================================

@@ -233,7 +233,7 @@ class OpenRedirectScanner(BaseScanner):
             if _redirected_to_canary(current_url, ip.url):
                 self._probe_decision(
                     pair, True, "open_redirect_oracle",
-                    rationale=f"Open redirect confirmed: browser redirected to '{current_url}'",
+                    rationale="browser redirected to canary host",
                 )
                 finding = await self.record_finding(
                     url=ip.url,
@@ -255,7 +255,7 @@ class OpenRedirectScanner(BaseScanner):
             if _location_points_to_canary(pair, ip.url):
                 self._probe_decision(
                     pair, True, "open_redirect_oracle",
-                    rationale=f"Open redirect via Location header: '{location}'",
+                    rationale="Location header points to canary host",
                 )
                 finding = await self.record_finding(
                     url=ip.url,
