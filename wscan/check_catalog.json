@@ -417,7 +417,7 @@
         {
           "kind": "OWASP",
           "id": "WSTG-CLNT-07",
-          "url": "https://wstg.owasp.org/latest/4-Web_Application_Security_Testing/11-Client-side/07-Cross_Origin_Resource_Sharing/"
+          "url": "https://wstg.owasp.org/latest/15-Client-side/07-Cross_Origin_Resource_Sharing/"
         }
       ],
       "en": {
@@ -473,7 +473,7 @@
         {
           "kind": "OWASP",
           "id": "WSTG-CONF-04",
-          "url": "https://wstg.owasp.org/latest/4-Web_Application_Security_Testing/02-Configuration_and_Deployment_Management/04-Review_Old_Backup_and_Unreferenced_Files_for_Sensitive_Information/"
+          "url": "https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/03-Review_Old_Backup_and_Unreferenced_Files_for_Sensitive_Information/"
         }
       ],
       "en": {
@@ -501,7 +501,7 @@
         {
           "kind": "OWASP",
           "id": "WSTG-INJT-17",
-          "url": "https://wstg.owasp.org/latest/4-Web_Application_Security_Testing/07-Injection/17-Host_Header_Injection/"
+          "url": "https://wstg.owasp.org/latest/11-Injection/16-Host_Header_Injection/"
         }
       ],
       "en": {
@@ -869,7 +869,7 @@
         {
           "kind": "OWASP",
           "id": "WSTG-INFO-05",
-          "url": "https://wstg.owasp.org/latest/4-Web_Application_Security_Testing/01-Information_Gathering/05-Review_Web_Page_Content_for_Information_Leakage/"
+          "url": "https://wstg.owasp.org/latest/05-Information_Gathering/05-Review_Web_Page_Content_for_Information_Leakage/"
         }
       ],
       "en": {

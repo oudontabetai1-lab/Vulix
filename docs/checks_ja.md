@@ -195,7 +195,7 @@ CORS応答ヘッダーとオリジン許可が悪用されると、機密情報�
 
 **参考資料:**
 
-- OWASP WSTG\-CLNT\-07 — `https://wstg.owasp.org/latest/4-Web_Application_Security_Testing/11-Client-side/07-Cross_Origin_Resource_Sharing/`
+- OWASP WSTG\-CLNT\-07 — `https://wstg.owasp.org/latest/15-Client-side/07-Cross_Origin_Resource_Sharing/`
 
 ## csrf
 
@@ -339,7 +339,7 @@ CSRF — 正規ユーザーに意図しないリクエストを送信させら�
 
 **参考資料:**
 
-- OWASP WSTG\-CONF\-04 — `https://wstg.owasp.org/latest/4-Web_Application_Security_Testing/02-Configuration_and_Deployment_Management/04-Review_Old_Backup_and_Unreferenced_Files_for_Sensitive_Information/`
+- OWASP WSTG\-CONF\-04 — `https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/03-Review_Old_Backup_and_Unreferenced_Files_for_Sensitive_Information/`
 
 ## dom\_xss
 
@@ -579,7 +579,7 @@ Host関連ヘッダーの処理が悪用されると、機密情報の漏えい�
 
 **参考資料:**
 
-- OWASP WSTG\-INJT\-17 — `https://wstg.owasp.org/latest/4-Web_Application_Security_Testing/07-Injection/17-Host_Header_Injection/`
+- OWASP WSTG\-INJT\-17 — `https://wstg.owasp.org/latest/11-Injection/16-Host_Header_Injection/`
 
 ## http\_methods
 
@@ -1395,7 +1395,7 @@ HTTPリクエスト境界の解釈差が悪用されると、機密情報の漏�
 
 **参考資料:**
 
-- OWASP WSTG\-INFO\-05 — `https://wstg.owasp.org/latest/4-Web_Application_Security_Testing/01-Information_Gathering/05-Review_Web_Page_Content_for_Information_Leakage/`
+- OWASP WSTG\-INFO\-05 — `https://wstg.owasp.org/latest/05-Information_Gathering/05-Review_Web_Page_Content_for_Information_Leakage/`
 
 ## security\_headers
 
