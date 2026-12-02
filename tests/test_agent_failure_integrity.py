@@ -186,6 +186,8 @@ async def test_agent_unsuccessful_history_is_incomplete_not_clean(monkeypatch):
             return None
 
     browser_use = types.ModuleType("browser_use")
+    from tests.fixtures.agent_eval_fake import FakeController
+    browser_use.Controller = FakeController
     browser_use.Agent = _FakeAgent
     browser_use.Browser = _FakeBrowser
     browser_use.BrowserSession = _FakeBrowser

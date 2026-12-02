@@ -385,12 +385,33 @@ ALLOWED_AGENT_ACTIONS: frozenset[str] = frozenset({
     "click", "click_element", "input", "input_text", "type", "send_keys",
     "select_dropdown", "select_option", "dropdown_options",
     "scroll", "scroll_down", "scroll_up", "scroll_at",
-    "wait", "screenshot", "take_screenshot", "save_as_pdf",
+    "wait", "screenshot", "take_screenshot",
     "extract", "extract_content", "find_elements", "find_text", "search_page",
-    "upload_file", "evaluate", "execute_javascript", "done",
+    "evaluate", "execute_javascript", "done",
     # registered scanner actions
     "list_scanner_capabilities", "schedule_scanner", "run_scanner_work", "verify_hypothesis",
 })
+
+EXCLUDED_BROWSER_USE_ACTIONS: tuple[str, ...] = (
+    "write_file",
+    "read_file",
+    "replace_file",
+    "search",
+    "upload_file",
+    "save_as_pdf",
+)
+
+
+def _build_agent_controller(controller_cls):
+    """除外を確認できない browser-use では Agent を起動しない。"""
+    try:
+        controller = controller_cls(exclude_actions=list(EXCLUDED_BROWSER_USE_ACTIONS))
+        actions = controller.registry.registry.actions
+        if any(name in actions for name in EXCLUDED_BROWSER_USE_ACTIONS):
+            raise ValueError("excluded actions remain registered")
+    except (TypeError, AttributeError, ValueError) as exc:
+        raise RuntimeError("Agent tool restrictions could not be enforced; Agent startup blocked") from exc
+    return controller
 
 _NAVIGATION_ACTIONS: frozenset[str] = frozenset({
     "navigate", "open_tab", "new_tab", "switch_tab", "go_to_url",
@@ -2075,9 +2096,7 @@ class AgentBrowserScanner:
             try:
                 from browser_use import Controller
             except ImportError:
-                class Controller:
-                    def action(self, _description, **_kwargs):
-                        return lambda function: function
+                from browser_use import Tools as Controller
             from browser_use.browser.profile import BrowserProfile
 
             # タスク文字列には SSRF/redirect ペイロードとして複数の URL が含まれる。
@@ -2114,13 +2133,13 @@ class AgentBrowserScanner:
             )
             if sensitive_data:
                 agent_kwargs["sensitive_data"] = sensitive_data
+            controller = _build_agent_controller(Controller)
+            agent_kwargs["controller"] = controller
             if self._harness:
                 agent_kwargs["register_should_stop_callback"] = self._harness_should_stop
                 from wscan.agent_scanner_tools import AgentScannerTools
                 self._scanner_tools = AgentScannerTools(self, self._harness)
-                controller = Controller()
                 self._scanner_tools.register_controller_actions(controller)
-                agent_kwargs["controller"] = controller
 
             # 通常実行でも CDP Fetch を必ず使うため、guard 対応 BrowserSession に固定する。
             browser_profile = self._build_browser_profile(BrowserProfile)

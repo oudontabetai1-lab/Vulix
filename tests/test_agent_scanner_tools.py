@@ -807,12 +807,27 @@ def test_controller_contract_and_agent_lab_fake_llm_integration(tmp_path):
             return []
 
     class _FakeLLM:
+        @staticmethod
+        def _parse_action_result(res):
+            raw = getattr(res, "extracted_content", res)
+            if isinstance(raw, dict):
+                return raw
+            text = str(raw)
+            if "<untrusted_target_data" in text:
+                lines = text.splitlines()
+                body = "\n".join(lines[1:-1]) if len(lines) >= 2 else ""
+                return json.loads(body)
+            return json.loads(text)
+
         async def use_tools(self, controller, point_id):
-            listed = await controller.actions["list_scanner_capabilities"]["function"]()
+            listed_res = await controller.actions["list_scanner_capabilities"]["function"]()
+            listed = self._parse_action_result(listed_res)
             assert any(item["injection_point_id"] == point_id for item in listed["capabilities"])
-            queued = controller.actions["schedule_scanner"]["function"](point_id, "xss")
+            queued_res = controller.actions["schedule_scanner"]["function"](point_id, "xss")
+            queued = self._parse_action_result(queued_res)
             await controller.actions["run_scanner_work"]["function"](queued["work_id"])
-            return await controller.actions["verify_hypothesis"]["function"]("lab-hypothesis")
+            verified_res = await controller.actions["verify_hypothesis"]["function"]("lab-hypothesis")
+            return self._parse_action_result(verified_res)
 
     harness = _harness(tmp_path)
     scanner = _AgentScanner([{"name": "session", "value": "lab-session", "domain": "testserver"}])

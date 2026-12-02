@@ -32,6 +32,16 @@ class WrappedToolResult(dict):
         return self.wrapped_output
 
 
+def _to_controller_action_result(wrapped: WrappedToolResult):
+    """Controller には隔離済みテキストだけを返す。"""
+    isolated_text = wrapped.wrapped_output
+    try:
+        from browser_use import ActionResult
+    except ImportError:
+        return isolated_text
+    return ActionResult(extracted_content=isolated_text)
+
+
 _BODY_SECRET_REASON = "json body contains credentials that are not stored; it cannot be replayed safely"
 SUPPORTED_CHECKS = frozenset({"xss", "sqli", "os"})
 _SUPPORTED_CARRIERS = frozenset({"form", "query", "json_body", "json"})
@@ -1845,21 +1855,25 @@ class AgentScannerTools:
         return WrappedToolResult(result, tagged_block, envelope=envelope)
 
     def register_controller_actions(self, controller) -> None:
-        async def list_scanner_capabilities() -> WrappedToolResult:
+        async def list_scanner_capabilities():
             res = await self.list_scanner_capabilities()
-            return self.wrap_tool_output(res, tool_name="list_scanner_capabilities")
+            wrapped = self.wrap_tool_output(res, tool_name="list_scanner_capabilities")
+            return _to_controller_action_result(wrapped)
 
-        def schedule_scanner(injection_point_id: str, check: str) -> WrappedToolResult:
+        def schedule_scanner(injection_point_id: str, check: str):
             res = self.schedule_scanner(injection_point_id, check)
-            return self.wrap_tool_output(res, tool_name="schedule_scanner")
+            wrapped = self.wrap_tool_output(res, tool_name="schedule_scanner")
+            return _to_controller_action_result(wrapped)
 
-        async def run_scanner_work(work_id: str) -> WrappedToolResult:
+        async def run_scanner_work(work_id: str):
             res = await self.run_scanner_work(work_id)
-            return self.wrap_tool_output(res, tool_name="run_scanner_work")
+            wrapped = self.wrap_tool_output(res, tool_name="run_scanner_work")
+            return _to_controller_action_result(wrapped)
 
-        async def verify_hypothesis(hypothesis_id: str) -> WrappedToolResult:
+        async def verify_hypothesis(hypothesis_id: str):
             res = await self.verify_hypothesis(hypothesis_id)
-            return self.wrap_tool_output(res, tool_name="verify_hypothesis")
+            wrapped = self.wrap_tool_output(res, tool_name="verify_hypothesis")
+            return _to_controller_action_result(wrapped)
 
         controller.action("List server-discovered scanner injection points and capabilities.")(list_scanner_capabilities)
         controller.action("Queue deterministic scanner work by injection point ID and check name.")(schedule_scanner)

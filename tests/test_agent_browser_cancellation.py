@@ -31,6 +31,8 @@ def test_agent_browser_cancel_stops_browser(monkeypatch):
             await asyncio.Event().wait()
 
     browser_use = types.ModuleType("browser_use")
+    from tests.fixtures.agent_eval_fake import FakeController
+    browser_use.Controller = FakeController
     browser_use.Agent = FakeAgent
     browser_use.BrowserSession = FakeBrowserSession
     profile = types.ModuleType("browser_use.browser.profile")

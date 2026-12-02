@@ -163,6 +163,45 @@ _QUOTED_AUTH_SCHEME_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+_HEADER_AUTH_KEY_PATTERN = re.compile(
+    r'''(?<![\w-])(["']?[A-Za-z0-9_-]++["']?)\s*+[:=]''',
+    re.IGNORECASE,
+)
+
+_ADDITIONAL_HEADER_LINE_AUTH_PATTERN = re.compile(
+    r"""(?<![\w-])(["']?[A-Za-z0-9_-]++["']?)"""
+    r"""(\s*+[:=]\s*+)"""
+    r"""(["']?)((?:bearer|basic|token|digest|oauth|aws4-hmac-sha256)\b)?(\s*+)([^\r\n"'\],;}]+(?:\s*+,\s*+(?!["']?[A-Za-z0-9_-]++["']?\s*+[:=])[^\r\n"'\],;}]+)*+)(["']?)""",
+    re.VERBOSE | re.IGNORECASE,
+)
+
+_DIGEST_AUTH_PATTERN = re.compile(
+    r"""(?i)(?<![\w-])(digest)(\s++)(?=[a-z_]+\s*+=)(?:[a-z_]+\s*+=\s*+(?:\\"[^"\\\r\n]*+\\"|"(?:\\[^\r\n]|[^"\\\r\n])*+"|'(?:\\[^\r\n]|[^'\\\r\n])*+'|[^\s,"'\r\n\],;}]+)(?:\s*+,\s*+(?=[a-z_]+\s*+=))?)++"""
+)
+
+_AWS_SIGV4_PATTERN = re.compile(
+    r"""(?i)(?<![\w-])(aws4-hmac-sha256)(\s++)(?=credential=|signedheaders=|signature=)(?:(?:credential|signedheaders|signature)\s*+=\s*+[^\s,"'\r\n\]}]+(?:\s*+,\s*+(?=(?:credential|signedheaders|signature)\s*+=))?)++"""
+)
+
+_URLENCODED_HEADER_AUTH_PATTERN = re.compile(
+    r"""(?i)(?<![\w%-])([A-Za-z0-9_-]++)((?:%20|\+)*+%3[aA](?:%20|\+|\s)*+)((?:(?:bearer|basic|token|digest|oauth|aws4-hmac-sha256)(?:%20|\+|\s)++)?+)([^\s"'&<>#\],;}]+)"""
+)
+
+_AUTH_VALUE_PATTERN = r'''(?:\\"[^"\\\r\n]*+\\"|"(?:\\[^\r\n]|[^"\\\r\n])*+"|'(?:\\[^\r\n]|[^'\\\r\n])*+'|[^\s,"'\r\n\],;}]+)'''
+_MASKED_DIGEST_AUTH_PATTERN = re.compile(
+    r'''(?i)(?<![\w-])(digest)(\s++)(''' + re.escape(_REDACTED)
+    + r'''(?=["'][^\s,}\]])''' + _AUTH_VALUE_PATTERN
+    + r'''(?:\s*+,\s*+[a-z_]+\s*+=\s*+''' + _AUTH_VALUE_PATTERN + r''')*+)'''
+)
+_SIGV4_FIELD_PATTERN = re.compile(
+    r'''(?i)(?<![\w-])((?:credential|signedheaders|signature)\s*+=\s*+)([^\r\n,"'\]}]+)'''
+)
+
+_ADDITIONAL_QUOTED_AUTH_SCHEME_PATTERN = re.compile(
+    r"""(["'])((?:bearer|basic|token|digest|oauth|aws4-hmac-sha256)\s+)([^\s"'\\]+)\1""",
+    re.IGNORECASE,
+)
+
 _RAW_BEARER_PATTERN = re.compile(
     r"""(?<![\w-])(bearer)\s+([A-Za-z0-9._~+/=-]+)""",
     re.IGNORECASE,
@@ -249,6 +288,95 @@ def _redact_auth_text(text: str) -> str:
     text = _RAW_BEARER_PATTERN.sub(_sub_raw, text)
     return text
 
+def _mask_additional_value(value: str) -> str:
+    """既存の伏せ字はそのまま残し、それ以外の値だけを捨てる。"""
+    parts = re.split(f"({re.escape(_REDACTED)})", value)
+    return "".join(part for part in parts if part == _REDACTED) or _REDACTED
+
+
+def _redact_additional_auth_text(text: str) -> str:
+    """既存の秘匿化済みテキストだけを受け取り、追加で値を伏せる。"""
+    if not isinstance(text, str) or not text:
+        return text
+
+    def _sub_urlencoded_header(m):
+        hdr, sep, scheme, val = m.groups()
+        if not _is_sensitive_header(hdr) or val == _REDACTED:
+            return m.group(0)
+        return f"{hdr}{sep}{scheme}{_mask_additional_value(val)}"
+
+    def _sub_structured_auth(m):
+        value = m.group(0)[m.end(2) - m.start():]
+        return f"{m.group(1)}{m.group(2)}{_mask_additional_value(value)}"
+
+    def _sub_masked_digest(m):
+        quote = text[m.start() - 1:m.start()] if m.start() else ""
+        closing = quote if quote in ("\"", "'") and m.group(3).endswith(quote) and text[m.end():m.end() + 1] != quote else ""
+        return f"{m.group(1)}{m.group(2)}{_mask_additional_value(m.group(3))}{closing}"
+
+    text = _URLENCODED_HEADER_AUTH_PATTERN.sub(_sub_urlencoded_header, text)
+    text = _MASKED_DIGEST_AUTH_PATTERN.sub(_sub_masked_digest, text)
+    text = _AWS_SIGV4_PATTERN.sub(_sub_structured_auth, text)
+    text = _DIGEST_AUTH_PATTERN.sub(_sub_structured_auth, text)
+    text = _SIGV4_FIELD_PATTERN.sub(lambda m: m.group(1) + _mask_additional_value(m.group(2)), text)
+
+    def _sub_header(m):
+        hdr, sep, q1, scheme, sp, token, q2 = m.groups()
+        norm = hdr.strip("\"'").lower()
+        if norm in ("cookie", "set-cookie") or not _is_sensitive_header(norm):
+            return m.group(0)
+        token_clean = token.rstrip()
+        trailing_space = token[len(token_clean):]
+        if token_clean == _REDACTED or (scheme and token_clean == f"{scheme} {_REDACTED}"):
+            return m.group(0)
+        if scheme:
+            return f"{hdr}{sep}{q1}{scheme}{sp}{_mask_additional_value(token_clean)}{trailing_space}{q2}"
+        else:
+            return f"{hdr}{sep}{q1}{_mask_additional_value(token_clean)}{trailing_space}{q2}"
+
+    # 非機密ヘッダでは値を消費しない。機密値の一致範囲だけを一度ずつ処理する。
+    pieces, end = [], 0
+    for key in _HEADER_AUTH_KEY_PATTERN.finditer(text):
+        norm = key.group(1).strip("\"'").lower()
+        if key.start() < end or norm in ("cookie", "set-cookie") or not _is_sensitive_header(norm):
+            continue
+        match = _ADDITIONAL_HEADER_LINE_AUTH_PATTERN.match(text, key.start())
+        if match:
+            pieces.extend((text[end:match.start()], _sub_header(match)))
+            end = match.end()
+    pieces.append(text[end:])
+    text = "".join(pieces)
+
+    def _sub_quoted(m):
+        q, scheme_sp, token = m.groups()
+        if token == _REDACTED:
+            return m.group(0)
+        return f"{q}{scheme_sp}{_mask_additional_value(token)}{q}"
+
+    text = _ADDITIONAL_QUOTED_AUTH_SCHEME_PATTERN.sub(_sub_quoted, text)
+
+    def _sub_raw(m):
+        start_pos = m.start()
+        prefix_text = text[max(0, start_pos - 64):start_pos]
+        prev_m = re.search(r"(\b\w+)\s*$", prefix_text)
+        prev_word = prev_m.group(1).lower() if prev_m else ""
+
+        prefix, token = m.groups()
+        if token == _REDACTED:
+            return m.group(0)
+        punct = ""
+        while token and token[-1] in ".,;:!?)":
+            punct = token[-1] + punct
+            token = token[:-1]
+        if not token or token == _REDACTED or token.lower() in _PROSE_WORDS:
+            return m.group(0)
+        if prev_word in _DETERMINERS_BEFORE_BEARER and not _is_likely_token(token):
+            return m.group(0)
+        return f"{prefix} {_REDACTED}{punct}"
+
+    text = _RAW_BEARER_PATTERN.sub(_sub_raw, text)
+    return text
+
 
 def _redact_url_userinfo(text):
     """Mask embedded URL credentials without changing the original value."""
@@ -279,7 +407,8 @@ def _redact_text(text):
         masked_value = _redact_headers({header: match.group(3)})[header]
         return f"{header}{match.group(2)}{masked_value}"
 
-    return _FREEFORM_COOKIE_HEADER.sub(redact_cookie_header, safe)
+    safe = _FREEFORM_COOKIE_HEADER.sub(redact_cookie_header, safe)
+    return _redact_additional_auth_text(safe)
 
 
 def _redact_url(url):

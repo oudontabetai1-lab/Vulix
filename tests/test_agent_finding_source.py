@@ -231,7 +231,7 @@ class AgentReconHandoffTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(blocked_count, 5)
 
-    def test_attack_scope_login_keeps_all_mutations(self):
+    def test_attack_scope_login_keeps_only_allowed_mutations(self):
         actions = [
             self._action("input_text", {"index": 1, "text": "' OR 1=1--"}),
             self._action("evaluate", {"code": "alert(1)"}),
@@ -244,8 +244,8 @@ class AgentReconHandoffTests(unittest.IsolatedAsyncioTestCase):
             allowed_auth_values=("login-user", "login-pass"),
         )
 
-        self.assertEqual(filtered, actions)
-        self.assertEqual(blocked_count, 0)
+        self.assertEqual(filtered, actions[:2])
+        self.assertEqual(blocked_count, 1)
 
     async def test_recon_step_blocks_probe_actions_on_access_only_page(self):
         class Action:

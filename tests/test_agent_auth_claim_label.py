@@ -320,6 +320,8 @@ async def test_agent_mode_labels_unverified_login_claim(tmp_path, monkeypatch):
             return _History("REVIEW COMPLETE")
 
     fake_browser_use = types.ModuleType("browser_use")
+    from tests.fixtures.agent_eval_fake import FakeController
+    fake_browser_use.Controller = FakeController
     fake_browser_use.Agent = _FakeAgent
     fake_browser_use.Browser = _FakeBrowser
     fake_browser_use.BrowserSession = lambda **_kw: _FakeBrowser()
@@ -417,6 +419,8 @@ async def test_agent_mode_labels_verified_login_claim(tmp_path, monkeypatch):
             return _History("REVIEW COMPLETE")
 
     fake_browser_use = types.ModuleType("browser_use")
+    from tests.fixtures.agent_eval_fake import FakeController
+    fake_browser_use.Controller = FakeController
     fake_browser_use.Agent = _FakeAgent
     fake_browser_use.Browser = lambda **_kw: browser_inst
     fake_browser_use.BrowserSession = lambda **_kw: browser_inst

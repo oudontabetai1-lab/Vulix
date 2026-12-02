@@ -17,6 +17,8 @@ from tests.fixtures.agent_eval_fake import FakeHistory as _History
 
 def _install_guarded_browser_use(monkeypatch, agent, browser, scanner):
     module = types.ModuleType("browser_use")
+    from tests.fixtures.agent_eval_fake import FakeController
+    module.Controller = FakeController
     module.Agent = agent
     module.BrowserSession = browser
     module.Browser = browser
