@@ -318,6 +318,8 @@
 
       this.ws = null;
       this.connected = false;
+      this.everConnected = false;
+      this.authRequired = false;
       this._generation = 0;
       this._reconnectTimer = null;
       this._msgQueue = [];
@@ -341,6 +343,7 @@
     connect() {
       if (this._disposed) return;
       this._stopped = false;
+      this.authRequired = false;
       this._clearReconnectTimer();
 
       if (this.ws && (this.ws.readyState === 0 || this.ws.readyState === 1)) {
@@ -367,6 +370,7 @@
       ws.onopen = () => {
         if (this._disposed || this._generation !== currentGen || this.ws !== ws) return;
         this.connected = true;
+        this.everConnected = true;
         if (state) state.connected = true;
         if (this.onStatusChange) {
           this.onStatusChange({ connected: true });
@@ -390,6 +394,7 @@
         if (state) state.connected = false;
 
         const code = evt ? evt.code : 1000;
+        this.authRequired = code === 4401;
         if (this.onStatusChange) {
           this.onStatusChange({ connected: false, code: code, reason: evt ? evt.reason : '' });
         }
@@ -429,6 +434,11 @@
           this._markWireStale('invalid_json', null);
         }
       };
+    }
+
+    /** 読み取り専用: 切断後、自動再接続（待機中または接続試行中）が続いているか。 */
+    get reconnecting() {
+      return !this.connected && !this._stopped && !this._disposed && !this.authRequired && !!this.ws;
     }
 
     /**

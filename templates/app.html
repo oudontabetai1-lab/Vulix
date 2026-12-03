@@ -40,10 +40,12 @@
     .scan-conn-connected { color: var(--state-completed); }
     .scan-conn-reconnecting { color: var(--state-paused); }
     .scan-conn-disconnected { color: var(--state-failed); }
+    .scan-conn-unknown { color: var(--text-muted); }
     .scan-freshness-badge { font-size: 0.72rem; font-weight: 500; color: var(--text-muted); text-transform: uppercase; }
     .scan-freshness-fresh { color: var(--text-muted); }
     .scan-freshness-stale { color: var(--state-stale); font-weight: 600; }
-    .scan-freshness-snapshot { color: var(--text-muted); }
+    .scan-freshness-snapshot, .scan-freshness-unknown { color: var(--text-muted); }
+    .scan-updated-at { font-size: 0.72rem; color: var(--text-muted); }
     .scan-state-badge { font-size: 0.74rem; padding: 1px 6px; border-radius: 4px; font-weight: 600; display: inline-flex; align-items: center; gap: 4px; }
     .scan-state-running, .scan-state-scanning { background: var(--status-running-bg); color: var(--state-running); border: 1px solid var(--status-running-border); }
     .scan-state-done, .scan-state-completed { background: var(--status-pass-bg); color: var(--state-completed); border: 1px solid var(--status-pass-border); }
@@ -440,6 +442,7 @@
   <script src="/ui/setup-module.js"></script>
   <script src="/ui/agent-skills-module.js"></script>
   <script src="/ui/settings-module.js"></script>
+  <script src="/ui/scan-presentation.js"></script>
   <script src="/ui/app-entry.js"></script>
 </body>
 </html>

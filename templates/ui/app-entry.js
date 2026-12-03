@@ -20,6 +20,67 @@
   const title = document.getElementById('viewTitle');
   const context = document.getElementById('scanContext');
   let currentScanStatus = null;
+  const presentation = global.VulixScanPresentation;
+  // 接続状態と最終受信時刻は WS 由来。scan 状態のキャッシュ(currentScanStatus)には混ぜない。
+  let streamInfo = { connection: 'unknown', lastEventAt: null, scanId: '' };
+  let barView = null; // 表示中バーの { scanId, execState, freshness(明示指定) }
+
+  const CONNECTION_LABELS = {
+    connected: '● connected',
+    reconnecting: '↻ reconnecting',
+    disconnected: '✕ disconnected',
+    unknown: '? connection unknown',
+  };
+  const FRESHNESS_LABELS = { fresh: '✓ fresh', stale: '⚠ stale', snapshot: '■ snapshot', unknown: '? freshness unknown' };
+  const FRESHNESS_REASONS = {
+    recent_event: '直近にイベントを受信しています',
+    no_recent_event: `${presentation.STALE_AFTER_MS / 1000}秒以上イベントを受信していません`,
+    not_connected: '接続していないため、表示は更新されません',
+    no_event: 'イベント未受信',
+    terminal: '終了時点の記録です',
+    declared: '画面側で指定された状態です（snapshot は保存済みの記録）',
+  };
+
+  function updateStreamInfo(state) {
+    if (!state || !state.connection) return;
+    streamInfo = {
+      connection: Object.prototype.hasOwnProperty.call(CONNECTION_LABELS, state.connection) ? state.connection : 'unknown',
+      lastEventAt: Number.isFinite(state.last_event_at) ? state.last_event_at : null,
+      scanId: state.scan_id || '',
+    };
+  }
+
+  // 値が変わったときだけ書き換える（#scanContext は aria-live のため、再読み上げを避ける）。
+  function setBadge(selector, className, key, value, text, tooltip) {
+    const el = context.querySelector(selector);
+    if (!el) return;
+    if (el.textContent !== text) el.textContent = text;
+    if (el.dataset[key] !== value) {
+      el.dataset[key] = value;
+      el.className = `${className} ${className.replace('-badge', '')}-${value}`;
+    }
+    if (el.title !== tooltip) el.title = tooltip;
+  }
+
+  function refreshStreamBadges() {
+    if (!barView) return;
+    // 最終受信時刻は、受信中の scan と表示中の scan が一致する場合だけ使う。
+    const otherScan = Boolean(streamInfo.scanId && barView.scanId && streamInfo.scanId !== barView.scanId);
+    const lastEventAt = otherScan ? null : streamInfo.lastEventAt;
+    const connection = streamInfo.connection;
+    const derived = barView.freshness
+      ? { freshness: barView.freshness, reason: 'declared' }
+      : presentation.deriveFreshness({ execState: barView.execState, connection, lastEventAt, now: Date.now() });
+    setBadge('.scan-conn-badge', 'scan-conn-badge', 'conn', connection, CONNECTION_LABELS[connection], 'ダッシュボードとサーバの接続状態');
+    setBadge('.scan-freshness-badge', 'scan-freshness-badge', 'freshness', derived.freshness,
+      FRESHNESS_LABELS[derived.freshness] || derived.freshness, FRESHNESS_REASONS[derived.reason]);
+    const time = context.querySelector('.scan-updated-at');
+    if (!time) return;
+    const text = lastEventAt
+      ? `最終更新: ${new Date(lastEventAt).toLocaleTimeString('ja-JP', { hour12: false })}`
+      : `最終更新: —（${otherScan ? '別の scan を受信中' : 'イベント未受信'}）`;
+    if (time.textContent !== text) time.textContent = text;
+  }
 
   const ROUTE_GROUP_MAP = {
     portal: { group: 'overview', label: '概要' },
@@ -141,6 +202,7 @@
   function renderScanStatusBar(state) {
     if (!state || (!state.scan_id && !state.scanId && !state.status)) {
       currentScanStatus = null;
+      barView = null;
       if (typeof context.replaceChildren === 'function') context.replaceChildren();
       else context.innerHTML = '';
       context.textContent = '';
@@ -148,7 +210,10 @@
       return;
     }
     updateNavCounts(state);
+    updateStreamInfo(state);
     currentScanStatus = Object.assign({}, currentScanStatus || {}, state);
+    delete currentScanStatus.connection;
+    delete currentScanStatus.last_event_at;
     let scanId = state.scan_id || state.scanId || (currentScanStatus && (currentScanStatus.scan_id || currentScanStatus.scanId)) || '';
     if (scanId === '—' || !/^[A-Za-z0-9._-]+$/.test(scanId)) {
       scanId = '';
@@ -160,57 +225,12 @@
     const rawStatus = (state.status || (currentScanStatus && currentScanStatus.status) || 'idle').toLowerCase();
     const terminalOutcome = state.terminal_outcome || (currentScanStatus && currentScanStatus.terminal_outcome) || null;
 
-    // Map execution status: incomplete must remain visibly non-successful.
-    let execState = 'idle';
-    if (terminalOutcome && terminalOutcome.status) execState = terminalOutcome.status;
-    else if (/running|scanning|active/.test(rawStatus)) execState = 'running';
-    else if (/paused/.test(rawStatus)) execState = 'paused';
-    else if (/done|completed|success/.test(rawStatus)) execState = 'done';
-    else if (/incomplete/.test(rawStatus)) execState = 'incomplete';
-    else if (/aborted|cancelled|canceled/.test(rawStatus)) execState = 'aborted';
-    else if (/error|failed/.test(rawStatus)) execState = 'error';
-    else if (/partial/.test(rawStatus)) execState = 'partial';
-    else if (/stale/.test(rawStatus)) execState = 'stale';
-    else if (/unverified/.test(rawStatus)) execState = 'unverified';
-    else if (/unknown/.test(rawStatus)) execState = 'unknown';
-    else if (rawStatus) execState = rawStatus;
+    const execState = presentation.deriveExecState(rawStatus, terminalOutcome);
 
     const mode = state.mode || (currentScanStatus && currentScanStatus.mode) || 'normal';
     const rawTarget = state.target || state.target_url || (currentScanStatus && (currentScanStatus.target || currentScanStatus.target_url)) || '';
     const safeTarget = rawTarget ? redactDisplayUrl(rawTarget) : '';
     const phase = state.phase || (currentScanStatus && currentScanStatus.phase) || '';
-
-    // Connection state: connected | reconnecting | disconnected
-    let connState = state.connection || 'connected';
-    if (monitor && monitor.contentWindow) {
-      try {
-        const cw = monitor.contentWindow;
-        if (cw._eventStream) {
-          if (cw._eventStream.connected) connState = 'connected';
-          else if (cw._eventStream.connecting) connState = 'reconnecting';
-          else connState = 'disconnected';
-        } else if (cw.state && cw.state.ws) {
-          const rs = cw.state.ws.readyState;
-          if (rs === 1) connState = 'connected';
-          else if (rs === 0) connState = 'reconnecting';
-          else connState = 'disconnected';
-        }
-      } catch (_) {}
-    }
-
-    // Freshness: fresh | stale | snapshot
-    let freshness = state.freshness;
-    if (!freshness) {
-      if (['done', 'aborted', 'error', 'partial', 'incomplete'].includes(execState)) {
-        freshness = 'snapshot';
-      } else if (connState === 'connected') {
-        freshness = 'fresh';
-      } else {
-        freshness = 'stale';
-      }
-    }
-
-    const freshnessLabel = freshness === 'fresh' ? 'fresh' : (freshness === 'snapshot' ? 'snapshot' : 'stale');
 
     if (typeof context.replaceChildren === 'function') context.replaceChildren();
     else context.innerHTML = '';
@@ -255,19 +275,12 @@
       meta.appendChild(phaseBadge);
     }
 
-    // Connection badge
-    const connBadge = document.createElement('span');
-    connBadge.className = `scan-conn-badge scan-conn-${connState}`;
-    connBadge.dataset.conn = connState;
-    connBadge.textContent = `● ${connState}`;
-    meta.appendChild(connBadge);
-
-    // Freshness badge
-    const freshBadge = document.createElement('span');
-    freshBadge.className = `scan-freshness-badge scan-freshness-${freshness}`;
-    freshBadge.dataset.freshness = freshness;
-    freshBadge.textContent = freshnessLabel;
-    meta.appendChild(freshBadge);
+    // 接続状態・鮮度・最終更新時刻。中身は refreshStreamBadges() が入れる。
+    for (const className of ['scan-conn-badge', 'scan-freshness-badge', 'scan-updated-at']) {
+      const el = document.createElement('span');
+      el.className = className;
+      meta.appendChild(el);
+    }
 
     // State badge
     const stateBadge = document.createElement('span');
@@ -372,6 +385,8 @@
     bar.appendChild(main);
     bar.appendChild(meta);
     context.appendChild(bar);
+    barView = { scanId, execState, freshness: state.freshness || null };
+    refreshStreamBadges();
   }
 
   let activeScope = null;
@@ -599,7 +614,7 @@
                 if (btn) btn.disabled = false;
                 clearSetupError();
                 if (scanId) {
-                  renderScanStatusBar({ scan_id: scanId, status: 'scanning', freshness: 'fresh' });
+                  renderScanStatusBar({ scan_id: scanId, status: 'scanning' });
                 }
                 global.location.hash = '#/monitor';
               },
@@ -1044,6 +1059,11 @@
   }, { once: true });
   global.addEventListener('message', (event) => {
     if (event.origin !== global.location.origin) return;
+    // Monitor 以外の画面を表示中でも、接続状態と最終受信時刻は追従する。
+    if (event.source === monitor.contentWindow && event.data && event.data.type === 'vulix:scan-context') {
+      updateStreamInfo(event.data.context);
+      refreshStreamBadges();
+    }
     if (event.data && event.data.type === 'vulix:scan-counts') {
       updateNavCounts(event.data.counts || event.data);
     }
@@ -1075,6 +1095,10 @@
     getActiveScanId,
     ROUTE_GROUP_MAP,
   };
+
+  // 鮮度は時間経過だけでも変わる。
+  const freshnessTimer = global.setInterval(refreshStreamBadges, 2000);
+  global.addEventListener('pagehide', () => global.clearInterval(freshnessTimer), { once: true });
 
   if (!global.location.hash) global.history.replaceState(null, '', `${global.location.pathname}${global.location.search}#/portal`);
   renderRoute();
