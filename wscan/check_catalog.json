@@ -472,7 +472,7 @@
       "references": [
         {
           "kind": "OWASP",
-          "id": "WSTG-CONF-04",
+          "id": "WSTG-CONF-03",
           "url": "https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/03-Review_Old_Backup_and_Unreferenced_Files_for_Sensitive_Information/"
         }
       ],
@@ -500,7 +500,7 @@
       "references": [
         {
           "kind": "OWASP",
-          "id": "WSTG-INJT-17",
+          "id": "WSTG-INJT-16",
           "url": "https://wstg.owasp.org/latest/11-Injection/16-Host_Header_Injection/"
         }
       ],

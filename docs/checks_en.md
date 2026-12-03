@@ -339,7 +339,7 @@ Validate the relevant input and use safe APIs or restrictive configuration\.
 
 **References:**
 
-- OWASP WSTG\-CONF\-04 — `https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/03-Review_Old_Backup_and_Unreferenced_Files_for_Sensitive_Information/`
+- OWASP WSTG\-CONF\-03 — `https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/03-Review_Old_Backup_and_Unreferenced_Files_for_Sensitive_Information/`
 
 ## dom\_xss
 
@@ -579,7 +579,7 @@ Coverage is limited to inspected inputs/pages and observable responses; untested
 
 **References:**
 
-- OWASP WSTG\-INJT\-17 — `https://wstg.owasp.org/latest/11-Injection/16-Host_Header_Injection/`
+- OWASP WSTG\-INJT\-16 — `https://wstg.owasp.org/latest/11-Injection/16-Host_Header_Injection/`
 
 ## http\_methods
 

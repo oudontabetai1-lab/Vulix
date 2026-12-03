@@ -339,7 +339,7 @@ CSRF — 正規ユーザーに意図しないリクエストを送信させら�
 
 **参考資料:**
 
-- OWASP WSTG\-CONF\-04 — `https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/03-Review_Old_Backup_and_Unreferenced_Files_for_Sensitive_Information/`
+- OWASP WSTG\-CONF\-03 — `https://wstg.owasp.org/latest/06-Configuration_and_Deployment_Management/03-Review_Old_Backup_and_Unreferenced_Files_for_Sensitive_Information/`
 
 ## dom\_xss
 
@@ -579,7 +579,7 @@ Host関連ヘッダーの処理が悪用されると、機密情報の漏えい�
 
 **参考資料:**
 
-- OWASP WSTG\-INJT\-17 — `https://wstg.owasp.org/latest/11-Injection/16-Host_Header_Injection/`
+- OWASP WSTG\-INJT\-16 — `https://wstg.owasp.org/latest/11-Injection/16-Host_Header_Injection/`
 
 ## http\_methods
 
