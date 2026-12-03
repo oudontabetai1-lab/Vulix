@@ -2953,6 +2953,7 @@ https://example.com/search?q=test" style="width:100%;font-family:monospace;font-
 <script src="/ui/api-client.js"></script>
 <script src="/ui/capability-reader.js"></script>
 <script src="/ui/app-shell.js"></script>
+<script src="/ui/scan-presentation.js"></script>
 <script src="/ui/event-stream.js"></script>
 <script src="/ui/monitor-module.js"></script>
 <script>
@@ -3025,6 +3026,9 @@ const findingViewerHelpers = {
   redactText: value => maskKv(String(value), 0).replace(/\b(https?:\/\/)[^\s/?#@]+(?::[^\s/?#@]*)?@/gi, '$1[redacted]@'),
 };
 
+// 最後にイベントを受け取った時刻（epoch ms）。
+let _lastEventAt = null;
+
 // /app receives only a small scan identity/status projection; scan config,
 // credentials, socket handles, and event bodies remain inside this document.
 function publishAppScanContext() {
@@ -3034,6 +3038,8 @@ function publishAppScanContext() {
     run_id: typeof state.scanRunId === 'string' ? state.scanRunId : '',
     scan_id: typeof state.scanId === 'string' ? state.scanId : '',
     status: state.paused && !state.scanDone ? 'paused' : (typeof state.status === 'string' ? state.status : 'unavailable'),
+    connection: window.VulixScanPresentation.deriveConnectionState(window._eventStream),
+    last_event_at: _lastEventAt,
   };
   if (state.serverEta) {
     context.eta = {
@@ -5776,6 +5782,7 @@ function _onEventStreamStatusChange(evt) {
     }
     setStatus('Disconnected. Reconnecting...', 'error');
   }
+  publishAppScanContext();
 }
 
 function _onEventStreamAuthRequired(evt) {
@@ -5846,6 +5853,7 @@ function handleEvent(event) {
 
 function dispatchLegacyEvent(event) {
   const { type, data, timestamp } = event;
+  _lastEventAt = Date.now();
   switch (type) {
     case 'status':
       setStatus(data.message, data.state);
@@ -6408,6 +6416,7 @@ function resetLiveScanState() {
 }
 
 function applyScanSnapshot(event) {
+  _lastEventAt = Date.now();
   const data = event.data || {};
   const sameRun = !!state.serverInstanceId
     && state.serverInstanceId === event.server_id
