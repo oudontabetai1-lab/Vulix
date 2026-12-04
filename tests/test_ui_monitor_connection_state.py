@@ -829,3 +829,43 @@ def test_preloaded_frame_without_bridge_is_reloaded(harness):
         assert len(loads) == 2
     finally:
         page.close()
+
+
+@pytest.mark.parametrize("move", ["server_restart", "next_run"])
+def test_stopped_stream_leaves_no_live_values_on_saved_record(open_monitor, move):
+    stream = MockStream()
+    page = open_monitor(stream)
+    page.route("**/api/v1/scans", lambda r: r.fulfill(json={"scans": [
+        {"id": SCAN_ID, "target": "", "status": "interrupted"}]}))
+    _expect(page, stream, "connected", "fresh", "running")
+    stream.sockets[-1].send(stream.envelope("progress", 2, {
+        "current": 3, "total": 12, "percent": 41, "phase": "attack", "unit": "field", "total_known": False,
+        "eta": {**ETA, "progress_percent": 41}}))
+    stream.sockets[-1].send(stream.envelope("status", 3, {"state": "running", "message": "OLD-LIVE-MESSAGE"}))
+    _wait_text(page, ".scan-status-message", "OLD-LIVE-MESSAGE")
+    if move == "server_restart":
+        message = json.loads(stream.envelope("scan_snapshot", 0, {
+            "status": "idle", "findings": [], "findings_count": 0, "confirmed_findings_count": 0,
+            "hypothesis_count": 0}, None))
+        message.update(server_id="srv_restarted", run_id="")
+        stream.sockets[-1].send(json.dumps(message))
+    else:
+        message = json.loads(stream.envelope("scan_started", 1, {"url": "http://next.invalid"}, "20261203_999999"))
+        message["run_id"] = "run_next"
+        stream.sockets[-1].send(json.dumps(message))
+
+    def check():
+        _wait_text(page, ".scan-state-badge", "interrupted")
+        assert _text(page, ".scan-target-url") == "対象: 保存記録に無し"
+        assert _text(page, ".scan-phase-badge") == "フェーズ: 保存記録に無し"
+        for selector in [".scan-progress-badge", ".scan-progress-basis", ".scan-eta-badge", ".scan-eta-finish"]:
+            assert page.locator(f"#scanContext {selector}").count() == 0, selector
+        text = page.locator("#scanContext").inner_text()
+        assert "OLD-LIVE-MESSAGE" not in text and "invalid" not in text, text
+
+    check()
+    for route in ["findings", "settings"]:
+        page.locator(f"button.history-btn[data-route='{route}']").click()
+        page.wait_for_function("r => location.hash.startsWith('#/' + r)", arg=route)
+        page.wait_for_timeout(500)
+        check()

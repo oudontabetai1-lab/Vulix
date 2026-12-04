@@ -281,6 +281,8 @@
     updateStreamInfo(state);
     const isStored = Boolean(/^[A-Za-z0-9._-]+$/.test(requested) && (state.freshness === 'snapshot' || state.status === 'unavailable'));
     const input = state;
+    // 配信で表示した scan の記録は古くなるので捨て、配信が止まったら取り直す。
+    if (!isStored && saved && saved.scanId === requested) saved = null;
     const stored = isStored ? savedScan(requested) : null;
     const record = stored && stored.record;
     if (record && record.status) {
@@ -288,8 +290,9 @@
         record.target ? { target: record.target } : {});
     }
     // 配信 context は全量なので置き換える。別 scan の対象・phase・ETA も持ち越さない。
+    // 保存済みの表示は記録の値だけを使い、配信が止まる前の同じ scan の値も持ち越さない。
     const previousId = currentScanStatus && (currentScanStatus.scan_id || currentScanStatus.scanId);
-    if ('server_id' in state || (requested && previousId !== requested)) currentScanStatus = null;
+    if ('server_id' in state || isStored || (requested && previousId !== requested)) currentScanStatus = null;
     currentScanStatus = Object.assign({}, currentScanStatus || {}, state);
     delete currentScanStatus.connection;
     delete currentScanStatus.last_event_at;
@@ -1215,7 +1218,6 @@
       } else if (follows && wasLive) {
         // 配信が別の scan へ移った。最後の状態を実行中として残さない。
         currentScanStatus = null;
-        if (saved) saved.outdated = true;
         renderScanStatusBar({ scan_id: shownId, status: 'snapshot', freshness: 'snapshot' });
       } else {
         refreshStreamBadges();
