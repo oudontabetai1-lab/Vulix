@@ -4,7 +4,7 @@
 
   // 接続中でもこの時間イベントが無ければ stale とする。
   const STALE_AFTER_MS = 30000;
-  const TERMINAL_STATES = ['done', 'completed', 'aborted', 'error', 'failed', 'partial', 'incomplete'];
+  const TERMINAL_STATES = ['done', 'completed', 'aborted', 'error', 'failed', 'partial', 'incomplete', 'interrupted'];
 
   /** 実行状態。接続状態は参照しない。incomplete は非成功として見えるままにする。 */
   function deriveExecState(status, terminalOutcome) {
@@ -41,7 +41,49 @@
     return { freshness: 'fresh', reason: 'recent_event' };
   }
 
-  const api = { STALE_AFTER_MS, deriveExecState, deriveConnectionState, deriveFreshness };
+  // 実行状態の記号と表示語。色が無くても取り違えないよう、紛らわしい状態には意味を添える。
+  const STATE_VIEWS = {
+    running: ['⟳'], paused: ['⏸'], done: ['✓'], completed: ['✓'],
+    aborting: ['⏳', 'aborting（停止処理中）'], aborted: ['⏹'],
+    error: ['✗'], failed: ['✗'], incomplete: ['!'],
+    interrupted: ['⋯', 'interrupted（終了記録なし・途中経過）'],
+    partial: ['⟲'], stale: ['⟲'], unverified: ['?'], idle: ['—'], unknown: ['—'],
+    unavailable: ['?', 'unavailable（状態を取得できません）'],
+    snapshot: ['■', 'snapshot（保存記録・状態は不明）'],
+  };
+  function describeState(execState) {
+    const [glyph, label] = STATE_VIEWS[execState] || [''];
+    const text = label || execState;
+    return glyph ? `${glyph} ${text}` : text;
+  }
+
+  const UNIT_LABELS = { field: '入力欄', finding: 'Finding' };
+
+  /** 進捗率の表示と、その分母・単位。% は scan 全体の推定値、件数は報告元 phase のもので分母が異なる。
+      総数が分からないときは % を確定値にせず、「推定」と理由を付ける。 */
+  function describeProgress({ progress, percent, execState }) {
+    const p = progress || {};
+    const unit = UNIT_LABELS[p.unit] || p.unit || '件';
+    const where = p.phase ? `${p.phase}: ` : '';
+    const hasCount = Number.isFinite(p.current);
+    const known = hasCount && Number.isFinite(p.total) && p.total > 0 && p.total_known !== false;
+    const counts = known ? `${where}処理済み ${p.current} / ${p.total} ${unit}` : '';
+    const value = Number.isFinite(percent) ? (execState === 'done' ? 100 : Math.min(99.9, percent)) : null;
+    const format = (n) => `${n % 1 === 0 ? n.toFixed(0) : n.toFixed(1)}%`;
+    if (value === null && !progress) return { percent: '', basis: '' };
+    if (execState === 'done') return { percent: '100%', basis: counts ? `完了 · ${counts}` : '完了' };
+    if (known) {
+      return { percent: value === null ? '' : format(value), basis: value === null ? counts : `全体の推定 · ${counts}` };
+    }
+    let reason = '分母不明: 件数を未受信';
+    if (hasCount) {
+      const provisional = p.total > 0 ? `（暫定の総数 ${p.total}）` : '';
+      reason = `分母不明: 総数が未確定 · ${where}処理済み ${p.current} ${unit}${provisional}`;
+    }
+    return { percent: value ? `推定 ${format(value)}` : '', basis: value ? reason : `進捗率: —（${reason}）` };
+  }
+
+  const api = { STALE_AFTER_MS, deriveExecState, deriveConnectionState, deriveFreshness, describeState, describeProgress };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   global.VulixScanPresentation = api;
 })(typeof window !== 'undefined' ? window : globalThis);

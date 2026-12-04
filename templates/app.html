@@ -34,7 +34,8 @@
     .scan-status-message[hidden] { display: none; }
     .scan-progress-group { display: contents; }
     .scan-status-message { flex-basis: 100%; min-width: 0; font-size: 0.74rem; overflow-wrap: anywhere; }
-    .scan-owner-badge { font-size: 0.72rem; color: var(--text-muted); }
+    .scan-owner-badge, .scan-progress-basis, .scan-eta-finish { font-size: 0.72rem; color: var(--text-muted); overflow-wrap: anywhere; min-width: 0; }
+    .scan-stale-notice { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
     .scan-status-main { font-weight: 600; color: var(--text); display: inline-flex; align-items: center; gap: 4px; }
     .scan-status-meta { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     .scan-mode-badge { font-size: 0.72rem; color: var(--text-muted); border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px; font-weight: 600; text-transform: uppercase; }
@@ -53,12 +54,12 @@
     .scan-state-badge { font-size: 0.74rem; padding: 1px 6px; border-radius: 4px; font-weight: 600; display: inline-flex; align-items: center; gap: 4px; }
     .scan-state-running, .scan-state-scanning { background: var(--status-running-bg); color: var(--state-running); border: 1px solid var(--status-running-border); }
     .scan-state-done, .scan-state-completed { background: var(--status-pass-bg); color: var(--state-completed); border: 1px solid var(--status-pass-border); }
-    .scan-state-aborted, .scan-state-paused { background: var(--status-warning-bg); color: var(--state-paused); border: 1px solid var(--status-warning-border); }
+    .scan-state-aborted, .scan-state-aborting, .scan-state-paused { background: var(--status-warning-bg); color: var(--state-paused); border: 1px solid var(--status-warning-border); }
     .scan-state-error, .scan-state-failed { background: var(--status-fail-bg); color: var(--state-failed); border: 1px solid var(--status-fail-border); }
     .scan-state-incomplete { background: var(--status-warning-bg); color: var(--status-warning); border: 1px solid var(--status-warning-border); }
-    .scan-state-partial, .scan-state-stale { background: var(--status-stale-bg); color: var(--state-stale); border: 1px solid var(--status-stale-border); }
+    .scan-state-partial, .scan-state-interrupted, .scan-state-stale { background: var(--status-stale-bg); color: var(--state-stale); border: 1px solid var(--status-stale-border); }
     .scan-state-unverified { background: rgba(143, 185, 201, 0.12); color: var(--state-unverified); border: 1px solid rgba(143, 185, 201, 0.3); }
-    .scan-state-idle, .scan-state-unknown { background: var(--surface2); color: var(--text-muted); border: 1px solid var(--border); }
+    .scan-state-idle, .scan-state-unknown, .scan-state-unavailable, .scan-state-snapshot { background: var(--surface2); color: var(--text-muted); border: 1px solid var(--border); }
     .scan-progress-badge { font-size: 0.72rem; padding: 1px 6px; border-radius: 4px; background: var(--surface2); color: var(--state-running); border: 1px solid var(--border); font-weight: 700; }
     .scan-eta-badge { font-size: 0.72rem; padding: 1px 6px; border-radius: 4px; background: var(--surface2); color: var(--text-muted); border: 1px solid var(--border); font-weight: 500; }
     .scan-eta-badge[data-confidence="low"] { border-color: rgba(217, 154, 99, 0.4); color: var(--high); }

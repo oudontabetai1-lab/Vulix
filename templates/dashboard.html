@@ -3042,7 +3042,8 @@ function publishAppScanContext() {
     server_id: typeof state.serverInstanceId === 'string' ? state.serverInstanceId : '',
     run_id: typeof state.scanRunId === 'string' ? state.scanRunId : '',
     scan_id: typeof state.scanId === 'string' ? state.scanId : '',
-    status: state.paused && !state.scanDone ? 'paused' : (typeof state.status === 'string' ? state.status : 'unavailable'),
+    status: state.paused && !state.scanDone && !['aborting', 'done', 'incomplete', 'failed', 'aborted'].includes(state.status)
+      ? 'paused' : (typeof state.status === 'string' ? state.status : 'unavailable'),
     connection: window.VulixScanPresentation.deriveConnectionState(window._eventStream),
     last_event_at: _lastEventAt,
   };
@@ -3068,6 +3069,11 @@ function publishAppScanContext() {
   if (state.mode) context.mode = state.mode;
   if (state.target) context.target = state.target;
   if (state.phase) context.phase = state.phase;
+  const progress = state.lastProgress;
+  if (progress && Number.isFinite(progress.current) && !(state.status === 'idle' && !progress.total)) {
+    context.progress = { current: progress.current, total: progress.total, percent: progress.percent,
+      phase: progress.phase || '', unit: progress.unit || '', total_known: progress.total_known };
+  }
   if (_scanMessage) context.message = _scanMessage;
   monitorModule.updateContext();
   window.parent.postMessage({ type: 'vulix:scan-context', context }, window.location.origin);
@@ -5870,6 +5876,9 @@ function dispatchLegacyEvent(event) {
   _lastEventAt = Date.now();
   switch (type) {
     case 'status':
+      // 実行状態はサーバーの遷移を写す。終端の status は terminal_outcome を持つ。
+      if (data.terminal_outcome && data.terminal_outcome.status) state.status = data.terminal_outcome.status;
+      else if (data.state === 'running' && (!state.status || state.status === 'idle')) state.status = 'scanning';
       setStatus(data.message, data.state);
       // terminal outcome の最終表示・履歴は scan_complete 側で一度だけ記録する。
       // status event は status bar の即時更新だけに使い、完了ログを重ねない。
@@ -6109,6 +6118,9 @@ function dispatchLegacyEvent(event) {
         total: data.total,
         percent: data.percent,
         progress_percent: serverEta ? serverEta.progressPercent : null,
+        phase: data.phase,
+        unit: data.unit,
+        total_known: data.total_known,
       };
 
       let pct = data.percent || 0;
@@ -6300,6 +6312,9 @@ function dispatchLegacyEvent(event) {
         state.scanId = event.scan_id;
       }
       if (data.url) state.target = data.url;
+      state.status = 'scanning';
+      state.terminalOutcome = null;
+      state.aborted = false;
       setStatus(`スキャン開始: ${data.url || ''}`, 'running');
       addEventLog('status', `Scan started: ${data.url || 'target'}`);
       if (typeof window !== 'undefined' && window._ackTrace) {
@@ -6570,6 +6585,8 @@ function applyScanSnapshot(event) {
     setTerminalStatus(terminalOutcome, data.status_message || terminalOutcome.label);
   } else if (status === 'scanning') {
     setStatus(`スキャン中: ${data.target || ''}`, 'running');
+  } else if (status === 'aborting') {
+    setStatus('中断処理中...', 'aborted');
   } else {
     setStatus('Connected — waiting for scan...', '');
   }

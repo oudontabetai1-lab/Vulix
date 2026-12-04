@@ -25,6 +25,7 @@
   let streamInfo = { connection: 'unknown', lastEventAt: null, scanId: '' };
   let barView = null; // 表示中バーの { scanId, execState, freshness(明示指定), signature }
   let liveContext = null; // 配信中の scan の最新 context。同じ scan の表示では常にこれを正本にする。
+  let saved = null; // 保存済み scan の一覧記録 { scanId, record, note, outdated }
 
   const CONNECTION_LABELS = {
     connected: '● connected',
@@ -75,6 +76,10 @@
     setBadge('.scan-conn-badge', 'scan-conn-badge', 'conn', connection, CONNECTION_LABELS[connection], 'ダッシュボードとサーバの接続状態');
     setBadge('.scan-freshness-badge', 'scan-freshness-badge', 'freshness', derived.freshness,
       FRESHNESS_LABELS[derived.freshness] || derived.freshness, FRESHNESS_REASONS[derived.reason]);
+    // 接続中のまま古くなった変化だけを 1 回読み上げる（切断は接続バッジが伝える）。
+    const notice = context.querySelector('.scan-stale-notice');
+    const noticeText = derived.reason === 'no_recent_event' ? `表示が古くなっています: ${FRESHNESS_REASONS.no_recent_event}` : '';
+    if (notice && notice.textContent !== noticeText) notice.textContent = noticeText;
     const time = context.querySelector('.scan-updated-at');
     if (!time) return;
     const text = lastEventAt
@@ -181,9 +186,11 @@
   // 対象 URL と状態文言の表示用マスク。文中の URL は一覧画面と同じ強い方でも伏せる。
   function redactText(text) {
     const reader = global.VulixSummaryReader;
-    let masked = String(text).replace(/\b([a-z][a-z\d+.-]*:\/\/)[^\s/?#@]+@/gi, '$1<redacted>@');
+    let masked = String(text).replace(/\b([a-z][a-z\d+.-]*:\/\/)[^\s/?#]+@/gi, '$1<redacted>@');
     if (reader) {
       masked = masked.replace(/https?:\/\/\S+/gi, (url) => reader.redactDisplayUrl(url));
+      // 秘密のキーは `key = value` の空白を詰めてから伏せる。
+      masked = masked.replace(/(?<![^\s&=?])([^\s&=?]+)\s*=\s*/g, (all, key) => (reader.isSecretKey(key) ? `${key}=` : all));
       // URL の外の key=value も伏せる。語ごとに掛けて、入れ子の深さ制限に掛からないようにする。
       masked = masked.split(/(\s+)/).map((word) => reader.maskKv(word)).join('');
     }
@@ -213,7 +220,7 @@
   }
 
   // 中身を refreshStreamBadges() が管理する要素と、listener を持つ説明ボタンはそのまま残す。
-  const KEPT = ['scan-conn-badge', 'scan-freshness-badge', 'scan-updated-at', 'setup-check-info'];
+  const KEPT = ['scan-conn-badge', 'scan-freshness-badge', 'scan-updated-at', 'scan-stale-notice', 'setup-check-info'];
 
   // 表示中のバーを next に合わせる。ノードを残すので、フォーカスと読み上げが無関係な更新で動かない。
   function patchElement(current, next) {
@@ -240,6 +247,23 @@
     });
   }
 
+  // 配信されていない scan の対象と状態は、一覧 API の保存記録から引く。無い値は理由を表示する。
+  function savedScan(scanId) {
+    if (!saved || saved.scanId !== scanId) saved = { scanId, record: null, note: '保存記録を確認中', outdated: true };
+    if (!saved.outdated || typeof api.get !== 'function') return saved;
+    const entry = saved;
+    entry.outdated = false;
+    const apply = (result) => {
+      if (saved !== entry) return;
+      const scans = result && result.ok && result.data && Array.isArray(result.data.scans) ? result.data.scans : null;
+      entry.record = (scans && scans.find((item) => item && item.id === scanId)) || null;
+      entry.note = !scans ? '保存記録を取得できません' : entry.record ? '保存記録に無し' : '保存記録が見つかりません';
+      if (barView && barView.scanId === scanId && barView.stored) renderScanStatusBar(barView.stored);
+    };
+    api.get('/api/v1/scans').then(apply, () => apply(null));
+    return entry;
+  }
+
   function renderScanStatusBar(state) {
     if (!state || (!state.scan_id && !state.scanId && !state.status)) {
       currentScanStatus = null;
@@ -255,6 +279,14 @@
     // 画面側の仮の値(snapshot/idle)で、配信中の scan の状態を上書きしない。
     if (requested && liveContext && liveContext.scan_id === requested) state = liveContext;
     updateStreamInfo(state);
+    const isStored = Boolean(/^[A-Za-z0-9._-]+$/.test(requested) && (state.freshness === 'snapshot' || state.status === 'unavailable'));
+    const input = state;
+    const stored = isStored ? savedScan(requested) : null;
+    const record = stored && stored.record;
+    if (record && record.status) {
+      state = Object.assign({}, state, { status: String(record.status), freshness: 'snapshot' },
+        record.target ? { target: record.target } : {});
+    }
     // 配信 context は全量なので置き換える。別 scan の対象・phase・ETA も持ち越さない。
     const previousId = currentScanStatus && (currentScanStatus.scan_id || currentScanStatus.scanId);
     if ('server_id' in state || (requested && previousId !== requested)) currentScanStatus = null;
@@ -290,7 +322,7 @@
     main.className = 'scan-status-main';
     main.textContent = terminalOutcome
       ? `Scan ${scanId || '—'} · ${terminalOutcome.label}`
-      : `Scan ${scanId || '—'} · ${rawStatus || 'idle'}`;
+      : `Scan ${scanId || '—'} · ${rawStatus || 'idle'}${record && record.status ? ' (snapshot)' : ''}`;
 
     // Meta items
     const meta = document.createElement('span');
@@ -311,28 +343,29 @@
       const owner = document.createElement('span');
       owner.className = 'scan-owner-badge';
       owner.setAttribute('aria-live', 'off');
-      owner.textContent = '所属: 不明';
+      owner.textContent = '所属: 不明（サーバー未提供）';
       owner.title = 'サーバーは Project / Inspection の所属を提供していません';
       meta.appendChild(owner);
     }
 
     // Target URL (redacted)
-    if (safeTarget) {
+    const targetText = safeTarget || (stored ? `対象: ${stored.note}` : '');
+    if (targetText) {
       const targetEl = document.createElement('span');
       targetEl.className = 'scan-target-url';
       targetEl.setAttribute('aria-live', 'off');
-      targetEl.textContent = safeTarget;
-      targetEl.title = safeTarget;
+      targetEl.textContent = targetText;
+      targetEl.title = targetText;
       meta.appendChild(targetEl);
     }
 
     // Phase badge
-    if (phase) {
+    if (phase || stored) {
       const phaseBadge = document.createElement('span');
       phaseBadge.className = 'scan-phase-badge';
       phaseBadge.setAttribute('aria-live', 'off');
-      phaseBadge.dataset.phase = phase;
-      phaseBadge.textContent = `phase: ${phase}`;
+      if (phase) phaseBadge.dataset.phase = phase;
+      phaseBadge.textContent = phase ? `phase: ${phase}` : `フェーズ: ${stored.note}`;
       meta.appendChild(phaseBadge);
     }
 
@@ -344,31 +377,18 @@
       if (className !== 'scan-conn-badge') el.setAttribute('aria-live', 'off');
       meta.appendChild(el);
     }
+    const staleNotice = document.createElement('span');
+    staleNotice.className = 'scan-stale-notice';
+    meta.appendChild(staleNotice);
 
     // State badge
     const stateBadge = document.createElement('span');
     stateBadge.className = `scan-state-badge scan-state-${execState}`;
     stateBadge.setAttribute('data-testid', 'scan-state-badge');
     stateBadge.setAttribute('data-state', execState);
-    const stateIcons = {
-      running: '⟳',
-      paused: '⏸',
-      done: '✓',
-      completed: '✓',
-      aborted: '⏹',
-      error: '✗',
-      failed: '✗',
-      incomplete: '!',
-      partial: '⟲',
-      stale: '⟲',
-      unverified: '?',
-      idle: '—',
-      unknown: '—'
-    };
-    const stateGlyph = stateIcons[execState] || '';
     stateBadge.textContent = terminalOutcome
-      ? `${stateGlyph} ${terminalOutcome.label}`
-      : (stateGlyph ? `${stateGlyph} ${execState}` : execState);
+      ? `${presentation.describeState(execState).split(' ')[0]} ${terminalOutcome.label}`
+      : presentation.describeState(execState);
     if (terminalOutcome && terminalOutcome.severity) {
       stateBadge.dataset.severity = terminalOutcome.severity;
       if (terminalOutcome.color) {
@@ -385,22 +405,24 @@
     progressGroup.setAttribute('aria-live', 'off');
     meta.appendChild(progressGroup);
     const etaData = state.eta || (state.eta_seconds !== undefined ? state : null);
+    const progress = state.progress || null;
+    const rawPercent = etaData && etaData.progress_percent != null ? etaData.progress_percent : progress && progress.percent;
+    const shownProgress = presentation.describeProgress({
+      progress, percent: rawPercent == null ? null : Number(rawPercent), execState });
+    for (const [className, text] of [['scan-progress-badge', shownProgress.percent], ['scan-progress-basis', shownProgress.basis]]) {
+      if (!text) continue;
+      const el = document.createElement('span');
+      el.className = className;
+      el.setAttribute('data-testid', className);
+      el.textContent = text;
+      progressGroup.appendChild(el);
+    }
     if (etaData && typeof etaData === 'object') {
       const etaSeconds = etaData.eta_seconds != null ? Number(etaData.eta_seconds) : null;
-      const progressPercent = etaData.progress_percent != null ? Number(etaData.progress_percent) : (state.progress && state.progress.percent != null ? Number(state.progress.percent) : null);
       const confidence = etaData.confidence || etaData.eta_confidence || '';
       const statusLabel = etaData.status_label || etaData.eta_status || '';
       const reasonCode = etaData.reason_code || '';
       const range = Array.isArray(etaData.eta_range_seconds) ? etaData.eta_range_seconds : null;
-
-      if (progressPercent != null && Number.isFinite(progressPercent)) {
-        const progBadge = document.createElement('span');
-        progBadge.className = 'scan-progress-badge';
-        progBadge.setAttribute('data-testid', 'scan-progress-badge');
-        const dispProg = execState === 'done' ? 100 : Math.min(99.9, progressPercent);
-        progBadge.textContent = `${dispProg % 1 === 0 ? dispProg.toFixed(0) : dispProg.toFixed(1)}%`;
-        progressGroup.appendChild(progBadge);
-      }
 
       const etaBadge = document.createElement('span');
       etaBadge.className = 'scan-eta-badge';
@@ -410,14 +432,20 @@
       if (reasonCode) etaBadge.setAttribute('data-reason-code', reasonCode);
 
       let etaText = '';
+      let finishText = '';
       if (execState === 'paused' || statusLabel === 'paused') {
         etaText = 'ETA: 一時停止';
       } else if (execState === 'done' || statusLabel === 'completed') {
         etaText = 'ETA: 完了';
+      } else if (execState === 'aborting') {
+        etaText = 'ETA: 停止処理中';
+      } else if (execState === 'incomplete') {
+        etaText = 'ETA: 未完了で終了';
+      } else if (execState === 'error' || execState === 'failed') {
+        // サーバーの推定器は失敗も aborted と報告するので、実行状態を先に見る。
+        etaText = 'ETA: エラー';
       } else if (execState === 'aborted' || statusLabel === 'aborted') {
         etaText = 'ETA: 中断';
-      } else if (execState === 'error' || execState === 'failed') {
-        etaText = 'ETA: エラー';
       } else if (statusLabel === 'calibrating' || confidence === 'calibrating' || reasonCode === 'insufficient_samples') {
         etaText = 'ETA: 算出中…';
       } else if (statusLabel === 'indeterminate' || confidence === 'indeterminate') {
@@ -433,7 +461,8 @@
         etaBadge.textContent = etaText;
         const titleParts = [etaText];
         if (execState === 'running' && Number.isFinite(etaData.finish_at)) {
-          titleParts.push(`完了予定: ${new Date(etaData.finish_at).toLocaleTimeString('ja-JP', { hour12: false })}`);
+          finishText = `完了予定: ${new Date(etaData.finish_at).toLocaleTimeString('ja-JP', { hour12: false })}`;
+          titleParts.push(finishText);
         }
         if (range && range.length === 2) {
           titleParts.push(`範囲: ${formatDuration(range[0])}〜${formatDuration(range[1])}`);
@@ -442,6 +471,12 @@
         if (reasonCode) titleParts.push(`理由: ${reasonCode}`);
         etaBadge.title = titleParts.join(' | ');
         progressGroup.appendChild(etaBadge);
+      }
+      if (etaText && finishText) { // タッチやキーボードでも読めるように本文にも出す。
+        const finishEl = document.createElement('span');
+        finishEl.className = 'scan-eta-finish';
+        finishEl.textContent = finishText;
+        progressGroup.appendChild(finishEl);
       }
     }
 
@@ -469,7 +504,7 @@
       else context.innerHTML = '';
       context.appendChild(bar);
     }
-    barView = { scanId, execState, freshness: state.freshness || null };
+    barView = { scanId, execState, freshness: state.freshness || null, stored: isStored ? input : null };
     refreshStreamBadges();
   }
 
@@ -516,6 +551,7 @@
   }
 
   if (monitor.addEventListener) monitor.addEventListener('load', () => {
+    if (monitor.getAttribute('src')) monitor.dataset.loaded = 'true';
     if (monitor.contentWindow && monitor.contentWindow.VulixAppBridge) monitor.dataset.ready = 'true';
   });
 
@@ -544,7 +580,11 @@
     };
     pendingMonitorLoad = loaded;
     monitor.addEventListener('load', loaded, { once: true });
-    if (!monitor.getAttribute('src')) monitor.src = '/monitor';
+    // 先読みが bridge の無いページで終わっていたら load は再発火しないので、読み直す。
+    if (!monitor.getAttribute('src') || monitor.dataset.loaded === 'true') {
+      delete monitor.dataset.loaded;
+      monitor.src = '/monitor';
+    }
   }
 
   function stopContextSubscription() {
@@ -569,6 +609,7 @@
       bridge.setSurface(surface);
       monitor.classList.toggle('transport-owner', surface === 'monitor');
       monitor.setAttribute('aria-hidden', String(surface === 'monitor'));
+      monitor.inert = surface === 'monitor'; // 隠した iframe を Tab 順に入れない。
       const current = bridge.getContext();
       renderScanStatusBar(contextFor(current, scanId));
       if (onReady) onReady(bridge, current);
@@ -656,6 +697,7 @@
           monitor.classList.add('transport-owner');
           monitor.setAttribute('aria-hidden', 'true');
           monitor.setAttribute('tabindex', '-1');
+          monitor.inert = true;
           monitor.hidden = true;
           const current = bridge.getContext();
           if (current && current.scan_id && (!route.scanId || route.scanId === current.scan_id)) renderScanStatusBar(current);
@@ -767,6 +809,7 @@
             monitor.classList.add('transport-owner');
             monitor.setAttribute('aria-hidden', 'true');
             monitor.setAttribute('tabindex', '-1');
+            monitor.inert = true;
             monitor.hidden = true;
             const current = bridge.getContext();
             if (current && current.scan_id && (!route.scanId || route.scanId === current.scan_id)) renderScanStatusBar(current);
@@ -1005,8 +1048,8 @@
 
     const allowed = {
       '/portal': ['scan'],
-      '/history': [],
-      '/audit': [],
+      '/history': ['scan'],
+      '/audit': ['scan'],
       '/setup': ['scan'],
       '/monitor': ['scan'],
       '/findings': ['scan', 'finding', 'url', 'search', 'severity', 'checkType', 'verification', 'provenance'],
@@ -1023,8 +1066,6 @@
 
     const scanId = params.get('scan');
     if (scanId !== null && (!scanId || scanId.length > 128 || !/^[A-Za-z0-9._-]+$/.test(scanId))) return null;
-    if (scanId !== null && !['/monitor', '/findings', '/crawl', '/traffic', '/portal', '/setup', '/settings', '/agent-skills'].includes(route)) return null;
-
     const findingId = params.get('finding');
     if (findingId !== null && (!findingId || findingId.length > 512)) return null;
     if (findingId !== null && route !== '/findings') return null;
@@ -1119,8 +1160,13 @@
     try {
       if (registry.getActiveId() === route.id) registry.destroy();
       registry.transition(route.id, route);
-      // 履歴と監査ログは URL に scan を持てないので、選択中の scan を引き継ぐ。
-      const selected = route.scanId || (['history', 'audit'].includes(route.id) && currentScanStatus && currentScanStatus.scan_id) || '';
+      // 履歴と監査ログへ scan 指定なしで来ても選択を引き継ぎ、再読み込みで戻せるよう URL に残す。
+      const carried = !route.scanId && ['history', 'audit'].includes(route.id) && currentScanStatus && currentScanStatus.scan_id;
+      if (carried && global.history) {
+        global.history.replaceState(null, '', `${global.location.pathname}${global.location.search}#/${route.id}?scan=${encodeURIComponent(carried)}`);
+      }
+      const selected = route.scanId || carried || '';
+      if (saved) saved.outdated = true; // 画面を移るたびに保存記録を取り直す。
       if (selected) {
         // 再読み込み直後でも接続状態と実行状態を追えるよう、配信元の Monitor を読み込んでおく。
         if (!monitor.getAttribute('src')) monitor.src = '/monitor';
@@ -1138,8 +1184,7 @@
     button.addEventListener('click', () => {
       const targetRoute = button.dataset.route;
       const activeScanId = getActiveScanId();
-      const scanAllowed = ['portal', 'setup', 'monitor', 'findings', 'crawl', 'traffic', 'agent-skills', 'settings'].includes(targetRoute);
-      if (activeScanId && scanAllowed) {
+      if (activeScanId) {
         global.location.hash = `/${targetRoute}?scan=${encodeURIComponent(activeScanId)}`;
       } else {
         global.location.hash = `/${targetRoute}`;
@@ -1170,6 +1215,7 @@
       } else if (follows && wasLive) {
         // 配信が別の scan へ移った。最後の状態を実行中として残さない。
         currentScanStatus = null;
+        if (saved) saved.outdated = true;
         renderScanStatusBar({ scan_id: shownId, status: 'snapshot', freshness: 'snapshot' });
       } else {
         refreshStreamBadges();

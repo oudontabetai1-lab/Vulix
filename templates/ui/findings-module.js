@@ -1119,7 +1119,12 @@
       if (allFindings.length === 0) {
         const empty = document.createElement('div');
         empty.className = 'findings-empty-state';
-        empty.textContent = 'このスキャンで検出された脆弱性はありません (0 件)。';
+        // 0 件は「安全」でも「全部検査した」でもないので、スキャン状態と併せて示す。
+        const status = (backendMeta && backendMeta.status) || '';
+        const label = global.VulixHistoryLabels ? global.VulixHistoryLabels.statusLabel(status) : status || '不明';
+        empty.textContent = status === 'done'
+          ? 'このスキャンで検出された脆弱性はありません (0 件)。0 件は、全対象を検査したことや安全を保証しません。'
+          : `検出は 0 件です（スキャン状態: ${label}）。検査が完了していないため、未検査の対象が残っている可能性があります。`;
         dom.listContent.appendChild(empty);
         renderDetail(null);
         return;

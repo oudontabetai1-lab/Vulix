@@ -359,7 +359,8 @@ def test_standalone_monitor_keeps_legacy_header(harness):
 
 
 LAYOUT_JS = """() => {
-  const items = [...document.querySelectorAll('#scanContext .scan-status-meta > *, #scanContext .scan-status-message')]
+  const items = [...document.querySelectorAll('#scanContext .scan-status-meta > *:not(.scan-progress-group), '
+      + '#scanContext .scan-progress-group > *, #scanContext .scan-status-message')]
     .filter((el) => el.offsetParent).map((el) => ({ name: el.className, r: el.getBoundingClientRect() }));
   const bad = [];
   items.forEach((a, i) => {
@@ -385,7 +386,13 @@ def test_narrow_header_does_not_clip_or_overlap(open_monitor, width, tmp_path):
     _expect(page, stream, "connected", "fresh", "running")
     stream.sockets[-1].send(stream.envelope("status", 2, {
         "state": "running", "message": "検査中: http://mock.invalid/" + "long-segment/" * 20}))
+    stream.sockets[-1].send(stream.envelope("progress", 3, {
+        "current": 12345, "total": 67890, "percent": 18, "phase": "attack", "unit": "field", "total_known": False,
+        "eta": ETA}))
+    page.wait_for_function("() => document.querySelector('#scanContext .scan-eta-finish')")
     page.wait_for_function("() => document.querySelector('#scanContext .scan-status-message')?.textContent.startsWith('検査中')")
+    for selector in [".scan-progress-badge", ".scan-progress-basis", ".scan-eta-badge", ".scan-eta-finish"]:
+        assert page.locator(f"#scanContext {selector}").is_visible(), selector
     assert page.evaluate(LAYOUT_JS) == {"bad": [], "clipped": [], "page": 0, "legacy": 0}
 
 
@@ -427,7 +434,7 @@ def test_unknown_ownership_and_mode_are_not_invented(open_monitor):
     page = open_monitor(stream)
     _expect(page, stream, "connected", "fresh", "running")
     owner = page.locator("#scanContext .scan-owner-badge")
-    assert owner.inner_text() == "所属: 不明"
+    assert owner.inner_text() == "所属: 不明（サーバー未提供）"
     assert "提供していません" in owner.get_attribute("title")
     assert page.locator("#scanContext .scan-mode-badge").count() == 0
 
@@ -530,3 +537,295 @@ def test_aborting_is_shown_as_text(open_monitor):
     page = open_monitor(stream)
     _expect(page, stream, "connected", "fresh", "aborting")
     assert "aborting" in page.locator("#scanContext .scan-state-badge").inner_text()
+
+
+# ── 状態の表示語と進捗の分母（純粋関数） ─────────────────────────
+
+BACKEND_STATES = ["idle", "scanning", "aborting", "paused", "done", "incomplete", "aborted", "failed", "error",
+                  "interrupted"]
+
+
+def test_every_backend_state_has_distinct_wording():
+    out = _node(f"""console.log(JSON.stringify({json.dumps(BACKEND_STATES)}.map((s) => {{
+      const e = P.deriveExecState(s);
+      return [e, P.describeState(e), P.deriveFreshness({{ execState: e, connection: 'connected', lastEventAt: 1, now: 1 }}).freshness];
+    }})));""")
+    views = {e: (text, fresh) for e, text, fresh in out}
+    assert views["aborting"] == ("⏳ aborting（停止処理中）", "fresh")
+    assert views["interrupted"] == ("⋯ interrupted（終了記録なし・途中経過）", "snapshot")
+    assert views["aborted"][0] == "⏹ aborted"
+    # error と failed は同じ意味。それ以外は記号と語の組が重ならない。
+    texts = [text for e, (text, _) in views.items() if e != "error"]
+    assert len(set(texts)) == len(texts)
+    assert all(text.split(" ", 1)[0] != text for text in texts), texts
+
+
+def test_progress_percent_needs_a_denominator():
+    out = _node("""
+    const d = (progress, percent, execState = 'running') => P.describeProgress({ progress, percent, execState });
+    console.log(JSON.stringify([
+      d({ current: 3, total: 10, unit: 'finding', phase: 'verify', total_known: true }, 33.3),
+      d({ current: 5, total: 10, unit: 'field', phase: 'attack', total_known: false }, 41),
+      d({ current: 0, total: 0 }, 0),
+      d(null, 25),
+      d(null, null),
+      d({ current: 10, total: 10, unit: 'field' }, 100, 'done'),
+      d({ current: 10, total: 10 }, 100),
+    ]));""")
+    assert out == [
+        {"percent": "33.3%", "basis": "全体の推定 · verify: 処理済み 3 / 10 Finding"},
+        {"percent": "推定 41%", "basis": "分母不明: 総数が未確定 · attack: 処理済み 5 入力欄（暫定の総数 10）"},
+        {"percent": "", "basis": "進捗率: —（分母不明: 総数が未確定 · 処理済み 0 件）"},
+        {"percent": "推定 25%", "basis": "分母不明: 件数を未受信"},
+        {"percent": "", "basis": ""},
+        {"percent": "100%", "basis": "完了 · 処理済み 10 / 10 入力欄"},
+        {"percent": "99.9%", "basis": "全体の推定 · 処理済み 10 / 10 件"},
+    ]
+
+
+# ── 実行状態の追従と停止の遷移 ──────────────────────────────────
+
+def _run_event(stream, type_, sequence, data, run="run_next"):
+    message = json.loads(stream.envelope(type_, sequence, data))
+    message["run_id"] = run
+    stream.sockets[-1].send(json.dumps(message))
+
+
+def _text(page, selector):
+    return page.locator(f"#scanContext {selector}").inner_text()
+
+
+def _wait_text(page, selector, part):
+    page.wait_for_function("([s, t]) => document.querySelector('#scanContext ' + s)?.textContent.includes(t)",
+                           arg=[selector, part])
+
+
+@pytest.mark.parametrize("before", ["idle", "done"])
+def test_new_run_on_open_connection_is_shown_as_running(harness, before):
+    stream = MockStream(status=before)
+    page = harness.new_page(width=1440, height=900)
+    try:
+        page.context.route_web_socket("**/ws", stream.handle)
+        page.goto(f"{harness.server_url}/app#/monitor", wait_until="domcontentloaded")
+        _wait_text(page, ".scan-state-badge", before)
+        _run_event(stream, "scan_started", 1, {"url": "http://next.invalid"})
+        _expect(page, stream, "connected", "fresh", "running")
+        # scan_complete を待たず、終端の status だけでも実行中のままにしない。
+        _run_event(stream, "status", 2, {"state": "failed", "message": "失敗", "terminal_outcome": {
+            "status": "failed", "label": "Scan failed"}})
+        _expect(page, stream, "connected", "snapshot", "error")  # failed はヘッダーでは error
+        assert _text(page, ".scan-state-badge") == "✗ error"
+    finally:
+        page.close()
+
+
+def test_stop_request_to_end_transition(open_monitor):
+    stream = MockStream()
+    page = open_monitor(stream)
+    _expect(page, stream, "connected", "fresh", "running")
+    page.once("dialog", lambda dialog: dialog.accept())
+    page.locator("#monitorModule .ib-btn.abort").click()
+    _wait_text(page, ".scan-status-message", "中断処理中")
+    # サーバーが受理を知らせるまで、実行状態は書き換えない。
+    _expect(page, stream, "connected", "fresh", "running")
+    stream.status = "aborting"
+    stream.drop()
+    _expect(page, stream, "connected", "fresh", "aborting")
+    assert _text(page, ".scan-state-badge") == "⏳ aborting（停止処理中）"
+    assert _text(page, ".scan-status-message") == "中断処理中..."
+    # 停止処理中に一時停止が重なっても、停止処理中のままにする。
+    stream.sockets[-1].send(stream.envelope("intervention_state", 2, {"paused": True}))
+    page.wait_for_timeout(500)
+    _expect(page, stream, "connected", "fresh", "aborting")
+    stream.sockets[-1].send(stream.envelope("scan_complete", 3, {
+        "status": "aborted", "findings": [], "total_findings": 0}))
+    _expect(page, stream, "connected", "snapshot", "aborted")
+    assert _text(page, ".scan-state-badge") == "⏹ aborted"
+
+
+@pytest.mark.parametrize("status, eta_text", [("incomplete", "ETA: 未完了で終了"), ("failed", "ETA: エラー")])
+def test_terminal_eta_does_not_call_other_endings_aborted(open_monitor, status, eta_text):
+    stream = MockStream()
+    page = open_monitor(stream)
+    _expect(page, stream, "connected", "fresh", "running")
+    # サーバーの推定器は done 以外の終端をすべて aborted と報告する。
+    stream.sockets[-1].send(stream.envelope("progress", 2, {
+        "current": 1, "total": 2, "percent": 50, "eta": {"status_label": "aborted", "progress_percent": 50}}))
+    stream.sockets[-1].send(stream.envelope("scan_complete", 3, {"status": status, "findings": [], "total_findings": 0}))
+    _expect(page, stream, "connected", "snapshot", "error" if status == "failed" else status)
+    assert _text(page, ".scan-eta-badge") == eta_text
+
+
+def test_progress_basis_follows_wire_progress(open_monitor):
+    stream = MockStream()
+    page = open_monitor(stream)
+    _expect(page, stream, "connected", "fresh", "running")
+    stream.sockets[-1].send(stream.envelope("progress", 2, {
+        "current": 3, "total": 8, "percent": 37, "phase": "verify", "unit": "finding", "total_known": True,
+        "eta": {**ETA, "progress_percent": 96}}))
+    _wait_text(page, ".scan-progress-basis", "verify: 処理済み 3 / 8 Finding")
+    assert _text(page, ".scan-progress-badge") == "96%"
+    assert _text(page, ".scan-eta-finish").startswith("完了予定: ")
+    stream.sockets[-1].send(stream.envelope("progress", 3, {
+        "current": 4, "total": 9, "percent": 44, "phase": "attack", "unit": "field", "total_known": False,
+        "eta": {"status_label": "indeterminate", "progress_percent": 0}}))
+    _wait_text(page, ".scan-progress-basis", "分母不明")
+    assert page.locator("#scanContext .scan-progress-badge").count() == 0
+    assert page.locator("#scanContext .scan-eta-finish").count() == 0
+    assert "%" not in _text(page, ".scan-progress-group")
+
+
+# ── 保存済みの scan・複数の scan・再読み込み ────────────────────
+
+OLD_A, OLD_B, OLD_C = "20261101_000000", "20261102_000000", "20261103_000000"
+RECORDS = [
+    {"id": OLD_A, "target": "http://u:REC_SECRET@a.invalid/p?token=REC_TOKEN", "status": "done", "findings_count": 0},
+    {"id": OLD_B, "target": "http://b.invalid", "status": "interrupted", "findings_count": 2, "partial": True},
+    {"id": OLD_C, "target": "", "status": "incomplete", "findings_count": None},
+]
+
+
+@pytest.fixture
+def open_saved(harness):
+    pages = []
+
+    def _open(path, scans=RECORDS):
+        page = harness.new_page(width=1440, height=900)
+        pages.append(page)
+        stream = MockStream(status="idle", scan_id=None)
+        page.context.route_web_socket("**/ws", stream.handle)
+        page.route("**/api/v1/scans", lambda r: r.fulfill(status=500, json={}) if scans is None
+                   else r.fulfill(json={"scans": scans}))
+        page.goto(f"{harness.server_url}/app#{path}", wait_until="domcontentloaded")
+        return page
+
+    yield _open
+    for page in pages:
+        page.close()
+
+
+def _go(page, path, scan_id):
+    page.evaluate(f"() => {{ location.hash = '#{path}?scan={scan_id}'; }}")
+    _wait_text(page, ".scan-status-main", scan_id)
+
+
+def test_saved_scans_show_their_own_record(open_saved):
+    page = open_saved(f"/settings?scan={OLD_A}")
+    _wait_text(page, ".scan-state-badge", "done")
+    assert _text(page, ".scan-target-url").startswith("http://<redacted>@a.invalid")
+    html = page.locator("#scanContext").inner_html()
+    assert "REC_SECRET" not in html and "REC_TOKEN" not in html
+    assert _text(page, ".scan-phase-badge") == "フェーズ: 保存記録に無し"
+    _go(page, "/portal", OLD_B)
+    _wait_text(page, ".scan-state-badge", "interrupted（終了記録なし・途中経過）")
+    assert _text(page, ".scan-target-url") == "http://b.invalid"
+    assert "a.invalid" not in page.locator("#scanContext").inner_text()
+    _go(page, "/settings", OLD_C)
+    _wait_text(page, ".scan-state-badge", "incomplete")
+    assert _text(page, ".scan-target-url") == "対象: 保存記録に無し"
+    assert "b.invalid" not in page.locator("#scanContext").inner_text()
+    assert page.locator("#scanContext .scan-progress-badge").count() == 0
+
+
+@pytest.mark.parametrize("scans, note", [([], "保存記録が見つかりません"), (None, "保存記録を取得できません")])
+def test_saved_scan_without_record_says_why(open_saved, scans, note):
+    page = open_saved(f"/settings?scan={OLD_A}", scans)
+    _wait_text(page, ".scan-target-url", note)
+    assert _text(page, ".scan-phase-badge") == f"フェーズ: {note}"
+    assert _text(page, ".scan-state-badge") == "■ snapshot（保存記録・状態は不明）"
+
+
+@pytest.mark.parametrize("route", ["history", "audit"])
+def test_history_and_audit_reload_keep_selection(open_saved, route):
+    page = open_saved(f"/settings?scan={OLD_B}")
+    _wait_text(page, ".scan-status-main", OLD_B)
+    page.locator(f"button.history-btn[data-route='{route}']").click()
+    page.wait_for_function("h => location.hash === h", arg=f"#/{route}?scan={OLD_B}")
+    page.reload(wait_until="domcontentloaded")
+    _wait_text(page, ".scan-target-url", "b.invalid")
+    # scan 指定の無いリンクから来ても、選択を URL に残す。
+    page.evaluate(f"() => {{ location.hash = '#/{route}'; }}")
+    page.wait_for_function("h => location.hash === h", arg=f"#/{route}?scan={OLD_B}")
+    _wait_text(page, ".scan-status-main", OLD_B)
+
+
+@pytest.mark.parametrize("status, expected", [
+    ("done", "このスキャンで検出された脆弱性はありません (0 件)。0 件は、全対象を検査したことや安全を保証しません。"),
+    ("incomplete", "検出は 0 件です（スキャン状態: 未完了）。検査が完了していないため、未検査の対象が残っている可能性があります。"),
+])
+def test_empty_scan_is_not_shown_as_fully_tested(open_saved, status, expected):
+    page = open_saved("/portal")
+    page.route("**/api/v1/scans/*/findings", lambda r: r.fulfill(json={
+        "scan_id": OLD_A, "status": status, "findings": [], "findings_count": 0, "findings_available": True}))
+    page.evaluate(f"() => {{ location.hash = '#/findings?scan={OLD_A}'; }}")
+    empty = page.locator("#findingsSurface .findings-empty-state")
+    empty.wait_for()
+    assert empty.inner_text() == expected
+
+
+# ── マスク・読み上げ・隠し iframe ────────────────────────────────
+
+def test_status_message_masks_raw_at_and_spaced_pairs(open_monitor):
+    stream = MockStream()
+    page = open_monitor(stream)
+    _expect(page, stream, "connected", "fresh", "running")
+    stream.sockets[-1].send(stream.envelope("status", 2, {
+        "state": "running",
+        "message": "接続: ws://u:pa@AT_SECRET@mock.invalid/s password = SP_SECRET token =TK_SECRET 件数 = 3 完了"}))
+    _wait_text(page, ".scan-status-message", "接続")
+    html = page.locator("#scanContext").inner_html()
+    for secret in ["AT_SECRET", "SP_SECRET", "TK_SECRET"]:
+        assert secret not in html, secret
+    assert "件数 = 3 完了" in html
+
+
+def test_stale_change_is_announced_once(open_monitor):
+    stream = MockStream()
+    page = open_monitor(stream)
+    _expect(page, stream, "connected", "fresh", "running")
+    page.evaluate(OBSERVE_JS)
+    page.context.clock.fast_forward(31000)
+    _expect(page, stream, "connected", "stale", "running")
+    page.context.clock.fast_forward(60000)
+    announced = [t for t in page.evaluate("() => window.__announced") if t]
+    assert announced == ["表示が古くなっています: 30秒以上イベントを受信していません"]
+    # 切断は接続バッジが伝えるので、重ねて読み上げない。
+    page.evaluate("() => { window.__announced = []; }")
+    _refuse(page, True)
+    stream.drop()
+    _expect(page, stream, "reconnecting", "stale", "running")
+    assert [t for t in page.evaluate("() => window.__announced") if "古く" in t] == []
+
+
+def test_hidden_transport_frame_is_inert(open_monitor):
+    stream = MockStream()
+    page = open_monitor(stream)
+    _expect(page, stream, "connected", "fresh", "running")
+    assert page.evaluate("() => document.querySelector('#monitorFrame').inert") is True
+    for _ in range(40):
+        page.keyboard.press("Tab")
+        assert page.evaluate("() => document.activeElement.id") != "monitorFrame"
+
+
+def test_preloaded_frame_without_bridge_is_reloaded(harness):
+    page = harness.new_page(width=1440, height=900)
+    try:
+        page.context.route_web_socket("**/ws", MockStream().handle)
+        loads = []
+
+        def monitor_page(route):
+            loads.append(1)
+            if len(loads) == 1:
+                route.fulfill(status=503, content_type="text/html", body="<p>unavailable</p>")
+            else:
+                route.continue_()
+
+        page.route("**/monitor", monitor_page)
+        page.route("**/api/v1/scans", lambda r: r.fulfill(json={"scans": [{"id": SCAN_ID}]}))
+        page.goto(f"{harness.server_url}/app#/settings?scan={SCAN_ID}", wait_until="domcontentloaded")
+        page.wait_for_function("() => document.querySelector('#monitorFrame').dataset.loaded === 'true'")
+        page.locator("button.history-btn[data-route='monitor']").click()
+        page.wait_for_function("() => document.querySelector('#monitorFrame').dataset.ready === 'true'")
+        assert len(loads) == 2
+    finally:
+        page.close()
