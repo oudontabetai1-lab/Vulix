@@ -83,9 +83,11 @@ def _client(token=TOKEN, cookie=True, base_url="http://testserver"):
 
 
 def _close_code(client, headers, path="/ws"):
+    """データを 1 件も受け取らずに閉じられることを確かめ、close code を返す。"""
     with pytest.raises(WebSocketDisconnect) as exc:
-        with client.websocket_connect(path, headers=headers):
-            pass  # accept されないので到達しない = データは届かない
+        # close が accept の前でも後でも、最初の受信までに切断になる。
+        with client.websocket_connect(path, headers=headers) as ws:
+            ws.receive_json()
     return exc.value.code
 
 
