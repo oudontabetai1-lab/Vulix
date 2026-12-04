@@ -3030,6 +3030,9 @@ const findingViewerHelpers = {
 let _lastEventAt = null;
 // 共通ヘッダーへ渡すスキャンの状態文言（接続の文言は接続バッジが持つので含めない）。
 let _scanMessage = '';
+// 完了予定は ETA を適用した時点から数える。後続の無関係なイベントでは動かさない。
+let _etaSource = null;
+let _etaFinishAt = null;
 
 // /app receives only a small scan identity/status projection; scan config,
 // credentials, socket handles, and event bodies remain inside this document.
@@ -3053,6 +3056,14 @@ function publishAppScanContext() {
       eta_range_seconds: state.serverEta.range,
       elapsed_seconds: state.serverEta.elapsedSeconds,
     };
+    if (state.serverEta !== _etaSource) {
+      _etaSource = state.serverEta;
+      const seconds = state.serverEta.etaSeconds;
+      _etaFinishAt = Number.isFinite(seconds) && seconds >= 1 ? Date.now() + seconds * 1000 : null;
+    }
+    // 一時停止を挟むと根拠が崩れるので、次の ETA を受けるまで出さない。
+    if (state.paused) _etaFinishAt = null;
+    context.eta.finish_at = _etaFinishAt;
   }
   if (state.mode) context.mode = state.mode;
   if (state.target) context.target = state.target;
