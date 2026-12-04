@@ -26,7 +26,7 @@
   /** EventStreamClient の読み取り状態から接続状態を導く。 */
   function deriveConnectionState(stream) {
     if (!stream) return 'unknown';
-    if (stream.authRequired) return 'disconnected'; // 4401: 再接続しない
+    if (stream.authRequired) return 'auth_required'; // 4401: 再接続せず、再ログインを求める
     if (stream.connected) return 'connected';
     if (!stream.everConnected) return 'unknown';
     return stream.reconnecting ? 'reconnecting' : 'disconnected';

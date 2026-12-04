@@ -31,6 +31,7 @@
     connected: '● connected',
     reconnecting: '↻ reconnecting',
     disconnected: '✕ disconnected',
+    auth_required: '⊘ 再ログインが必要',
     unknown: '? connection unknown',
   };
   const FRESHNESS_LABELS = { fresh: '✓ fresh', stale: '⚠ stale', snapshot: '■ snapshot', unknown: '? freshness unknown' };
@@ -1232,7 +1233,7 @@
     const login = document.createElement('a');
     login.href = '/login';
     login.textContent = 'ログイン';
-    message.append(login);
+    message.append(' ／ ', login);
   });
 
   if (global.VulixAppShell) {

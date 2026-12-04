@@ -375,17 +375,6 @@
         if (this.onStatusChange) {
           this.onStatusChange({ connected: true });
         }
-        if (this._pendingOutgoing && this._pendingOutgoing.length > 0) {
-          const pending = this._pendingOutgoing.splice(0);
-          for (let i = 0; i < pending.length; i++) {
-            try {
-              ws.send(pending[i].wire);
-              if (typeof pending[i].onSent === 'function') {
-                pending[i].onSent();
-              }
-            } catch (_) {}
-          }
-        }
       };
 
       ws.onclose = (evt) => {
@@ -426,6 +415,9 @@
 
       ws.onmessage = (evt) => {
         if (this._disposed || this._generation !== currentGen || this.ws !== ws) return;
+        // 未認証の接続も一度 open してから 4401 で閉じられる。保留分は、サーバーが
+        // 何か送ってきた（＝認証を通った）後にだけ送る。
+        this._flushPendingOutgoing(ws);
         try {
           const raw = evt && evt.data;
           const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
@@ -434,6 +426,18 @@
           this._markWireStale('invalid_json', null);
         }
       };
+    }
+
+    _flushPendingOutgoing(ws) {
+      const pending = this._pendingOutgoing.splice(0);
+      for (let i = 0; i < pending.length; i++) {
+        try {
+          ws.send(pending[i].wire);
+          if (typeof pending[i].onSent === 'function') {
+            pending[i].onSent();
+          }
+        } catch (_) {}
+      }
     }
 
     /** 読み取り専用: 切断後、自動再接続（待機中または接続試行中）が続いているか。 */
