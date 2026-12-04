@@ -86,22 +86,22 @@ def test_freshness_rules():
 class MockStream:
     """/ws をモックする。route のソケットは開いた扱いになるため、接続拒否は REFUSE_JS で再現する。"""
 
-    def __init__(self, refuse=False):
-        self.refuse, self.sockets = refuse, []
+    def __init__(self, refuse=False, status="scanning", scan_id=SCAN_ID):
+        self.refuse, self.status, self.scan_id, self.sockets = refuse, status, scan_id, []
 
     def handle(self, ws):
         self.sockets.append(ws)
         ws.send(self.envelope("scan_snapshot", 1, {
-            "status": "scanning", "terminal_outcome": None, "status_message": "scanning", "paused": False,
+            "status": self.status, "terminal_outcome": None, "status_message": self.status, "paused": False,
             "aborted": False, "target": "http://mock.invalid", "phase": "attack", "progress": {}, "eta": {},
             "findings": [], "findings_count": 0, "total_findings_count": 0, "confirmed_findings_count": 0,
             "hypothesis_count": 0, "scan_gap_count": 0, "scan_gaps": [], "page_count": 0, "check_counts": {},
             "url_order": [], "url_statuses": {}, "scan_config": {}, "started_config": {}, "complete": None,
-            "pending_interactive": []}))
+            "pending_interactive": []}, self.scan_id))
 
     @staticmethod
-    def envelope(type_, sequence, data):
-        return json.dumps({"type": type_, "server_id": "srv_mock", "run_id": "run_mock", "scan_id": SCAN_ID,
+    def envelope(type_, sequence, data, scan_id=SCAN_ID):
+        return json.dumps({"type": type_, "server_id": "srv_mock", "run_id": "run_mock", "scan_id": scan_id,
                            "sequence": sequence, "timestamp": time.time(),
                            "backend_version": SCHEMA_VERSION, "data": data})
 
@@ -254,3 +254,14 @@ def test_other_route_follows_connection(open_monitor):
     _refuse(page, True)
     stream.drop()
     _expect(page, stream, "reconnecting", "snapshot", "snapshot")
+
+
+def test_idle_stream_time_is_not_shown_for_a_past_scan(open_monitor):
+    """scan_id の無い idle サーバーの受信時刻を、過去 scan の最終更新にしない。"""
+    stream = MockStream(status="idle", scan_id=None)
+    page = open_monitor(stream)
+    page.wait_for_function("() => document.querySelector('#scanContext .scan-updated-at')?.textContent.includes(':')"
+                           " && !document.querySelector('#scanContext .scan-updated-at').textContent.includes('—')")
+    page.evaluate(f"() => {{ location.hash = '#/settings?scan={SCAN_ID}'; }}")
+    header = _expect(page, stream, "connected", "snapshot", "snapshot")
+    assert header["updated"] == "最終更新: —（この scan のイベントは未受信）"
