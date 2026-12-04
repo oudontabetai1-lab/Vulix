@@ -65,7 +65,7 @@
   function refreshStreamBadges() {
     if (!barView) return;
     // 最終受信時刻は、受信中の scan と表示中の scan が一致する場合だけ使う。
-    const otherScan = Boolean(streamInfo.scanId && barView.scanId && streamInfo.scanId !== barView.scanId);
+    const otherScan = Boolean(barView.scanId && streamInfo.scanId !== barView.scanId);
     const lastEventAt = otherScan ? null : streamInfo.lastEventAt;
     const connection = streamInfo.connection;
     const derived = barView.freshness
@@ -78,7 +78,7 @@
     if (!time) return;
     const text = lastEventAt
       ? `最終更新: ${new Date(lastEventAt).toLocaleTimeString('ja-JP', { hour12: false })}`
-      : `最終更新: —（${otherScan ? '別の scan を受信中' : 'イベント未受信'}）`;
+      : `最終更新: —（${otherScan && streamInfo.lastEventAt ? 'この scan のイベントは未受信' : 'イベント未受信'}）`;
     if (time.textContent !== text) time.textContent = text;
   }
 
