@@ -40,7 +40,7 @@ templates/
 - **サイドバー (`aside`)**: ブランドロゴとナビゲーションボタン群（ポータル、スキャン履歴、監査ログ、Scan Setup、Monitor、Findings、Crawl、Traffic、Agent Skills、Settings）を配置。各ボタンは `data-route="<route-id>"` 属性を持ちます。
 - **ヘッダー (`header`)**: 現在のアクティブ画面名（`#viewTitle`）およびスキャンコンテキスト（`#scanContext`、スキャン ID とステータス）を表示。
   - Monitor は dashboard の旧ヘッダーを Shadow DOM へ移植します。共通ヘッダーと重複する状態表示（`.shell-duplicate` と `#wsBadge`）は、移植先の style（`monitor-module.js`）だけで非表示にします。単独の `/monitor` には影響しません。
-  - 配信されていないスキャン（`freshness: snapshot` または `unavailable`）は、`app-entry.js` の `savedScan` が `/api/v1/scans` の記録から状態と対象を補います。画面を移るたびに取り直します。一覧 API はフェーズと進捗を返しません。
+  - 配信されていないスキャン（`freshness: snapshot` または `unavailable`）は、`app-entry.js` の `savedScan` が `/api/v1/scans` の記録から状態と対象を補います。画面を移るたびと、配信が止まった時点で取り直し、直前の配信の値は引き継ぎません。一覧 API はフェーズと進捗を返しません。
   - 実行状態の表示語と進捗の分母は、`scan-presentation.js` の純粋関数 `describeState` / `describeProgress` が決めます。
 - **サーフェスコンテナ (`#surface`)**: 画面ごとに独立したコンテナ要素（`#summarySurface`, `#findingsSurface`, `#crawlSurface`, `#trafficSurface`, `#agentSkillsSurface`, `#setupSurface`, `#settingsSurface`, `#message`）および Monitor 投影用要素（`#monitorModule`, `#monitorFrame`）を持ち、アクティブな画面のみ `hidden` 属性を解除して表示します。
 
