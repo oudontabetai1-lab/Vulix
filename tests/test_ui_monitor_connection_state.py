@@ -430,3 +430,103 @@ def test_unknown_ownership_and_mode_are_not_invented(open_monitor):
     assert owner.inner_text() == "所属: 不明"
     assert "提供していません" in owner.get_attribute("title")
     assert page.locator("#scanContext .scan-mode-badge").count() == 0
+
+
+# ── ETA の完了予定・差分更新・マスク ───────────────────────────
+
+ETA = {"eta_seconds": 600, "progress_percent": 20, "confidence": "medium", "status_label": "estimating"}
+
+
+def _eta_title(page):
+    return page.locator("#scanContext .scan-eta-badge").get_attribute("title")
+
+
+def test_finish_time_does_not_move_on_unrelated_events(open_monitor):
+    stream = MockStream()
+    page = open_monitor(stream)
+    _expect(page, stream, "connected", "fresh", "running")
+    stream.sockets[-1].send(stream.envelope("progress", 2, {"current": 2, "total": 10, "percent": 20, "eta": ETA}))
+    page.wait_for_function("() => document.querySelector('#scanContext .scan-eta-badge')?.title.includes('完了予定')")
+    before = _eta_title(page)
+    page.context.clock.fast_forward(20 * 60 * 1000)
+    stream.sockets[-1].send(stream.envelope("status", 3, {"state": "running", "message": "後続の状態"}))
+    page.wait_for_function("() => document.querySelector('#scanContext .scan-status-message').textContent === '後続の状態'")
+    assert _eta_title(page) == before
+    # 一時停止を挟んだ ETA は根拠が崩れるので、再開しても完了予定を出さない。
+    stream.sockets[-1].send(stream.envelope("intervention_state", 4, {"paused": True}))
+    _expect(page, stream, "connected", "fresh", "paused")
+    stream.sockets[-1].send(stream.envelope("intervention_state", 5, {"paused": False}))
+    _expect(page, stream, "connected", "fresh", "running")
+    badge = page.locator("#scanContext .scan-eta-badge")
+    assert badge.count() == 0 or "完了予定" not in badge.get_attribute("title")
+
+
+# aria-live="off" の外で起きた変更だけを数える（＝#scanContext の読み上げ対象）。
+OBSERVE_JS = """() => {
+  window.__announced = [];
+  const root = document.querySelector('#scanContext');
+  new MutationObserver((records) => records.forEach((r) => {
+    const el = r.target.nodeType === 1 ? r.target : r.target.parentElement;
+    if (el.closest('[aria-live="off"]')) return;
+    if (r.type === 'characterData') window.__announced.push(r.target.textContent);
+    r.addedNodes.forEach((n) => {
+      if (n.nodeType !== 1 || n.getAttribute('aria-live') !== 'off') window.__announced.push(n.textContent);
+    });
+  })).observe(root, { childList: true, characterData: true, subtree: true });
+}"""
+
+
+@pytest.mark.parametrize("route", ["findings", "settings"])
+def test_live_updates_keep_focus_and_announce_only_state_changes(open_monitor, route):
+    stream = MockStream()
+    page = open_monitor(stream)
+    _expect(page, stream, "connected", "fresh", "running")
+    page.evaluate(f"() => {{ location.hash = '#/{route}?scan={SCAN_ID}'; }}")
+    page.wait_for_function("r => document.querySelector('#viewTitle').textContent.toLowerCase() === r", arg=route)
+    _expect(page, stream, "connected", "fresh", "running")
+    page.locator("#scanContext .setup-check-info").focus()
+    page.evaluate(OBSERVE_JS)
+    for i in range(5):
+        stream.sockets[-1].send(stream.envelope("progress", 2 + i * 2, {
+            "current": i + 1, "total": 10, "percent": 10 * (i + 1),
+            "eta": {**ETA, "eta_seconds": 600 - i, "progress_percent": 10 * (i + 1), "elapsed_seconds": i}}))
+        stream.sockets[-1].send(stream.envelope("status", 3 + i * 2, {"state": "running", "message": f"step {i}"}))
+    page.wait_for_function("() => document.querySelector('#scanContext .scan-status-message').textContent === 'step 4'")
+    assert page.locator("#scanContext .scan-progress-badge").inner_text() == "50%"
+    assert page.evaluate("() => window.__announced") == []
+    assert page.evaluate("() => document.activeElement.classList.contains('setup-check-info')")
+    stream.sockets[-1].send(stream.envelope("intervention_state", 12, {"paused": True}))
+    _expect(page, stream, "connected", "fresh", "paused")
+    assert any("paused" in text for text in page.evaluate("() => window.__announced"))
+    assert page.evaluate("() => document.activeElement.classList.contains('setup-check-info')")
+
+
+def test_status_message_masks_other_schemes_and_bare_pairs(open_monitor):
+    stream = MockStream()
+    page = open_monitor(stream)
+    _expect(page, stream, "connected", "fresh", "running")
+    stream.sockets[-1].send(stream.envelope("status", 2, {
+        "state": "running",
+        "message": "接続: ws://user:WS_SECRET@mock.invalid/s a=1 b=2 c=3 password=PW_SECRET 完了"}))
+    page.wait_for_function("() => document.querySelector('#scanContext .scan-status-message').textContent.startsWith('接続')")
+    html = page.locator("#scanContext").inner_html()
+    assert "WS_SECRET" not in html and "PW_SECRET" not in html
+    assert "password=" in html and "完了" in html
+
+
+def test_crawl_completeness_is_not_shown_as_execution_state(open_monitor):
+    stream = MockStream(scan_id="20261203_999999")
+    page = open_monitor(stream)
+    page.route("**/crawl-graph", lambda r: r.fulfill(json={
+        "scan_id": SCAN_ID, "completeness": "partial", "completeness_reasons": [], "nodes": [], "edges": []}))
+    page.evaluate(f"() => {{ location.hash = '#/crawl?scan={SCAN_ID}'; }}")
+    page.wait_for_function("() => document.querySelector('#crawlSurface .crawl-badge-partial')")
+    header = _expect(page, stream, "connected", "snapshot", "snapshot")
+    assert "partial" not in page.locator("#scanContext").inner_text().lower(), header
+
+
+def test_aborting_is_shown_as_text(open_monitor):
+    stream = MockStream(status="aborting")
+    page = open_monitor(stream)
+    _expect(page, stream, "connected", "fresh", "aborting")
+    assert "aborting" in page.locator("#scanContext .scan-state-badge").inner_text()

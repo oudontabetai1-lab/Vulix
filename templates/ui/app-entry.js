@@ -181,7 +181,12 @@
   // 対象 URL と状態文言の表示用マスク。文中の URL は一覧画面と同じ強い方でも伏せる。
   function redactText(text) {
     const reader = global.VulixSummaryReader;
-    const masked = reader ? String(text).replace(/https?:\/\/\S+/gi, (url) => reader.redactDisplayUrl(url)) : text;
+    let masked = String(text).replace(/\b([a-z][a-z\d+.-]*:\/\/)[^\s/?#@]+@/gi, '$1<redacted>@');
+    if (reader) {
+      masked = masked.replace(/https?:\/\/\S+/gi, (url) => reader.redactDisplayUrl(url));
+      // URL の外の key=value も伏せる。語ごとに掛けて、入れ子の深さ制限に掛からないようにする。
+      masked = masked.split(/(\s+)/).map((word) => reader.maskKv(word)).join('');
+    }
     return redactDisplayUrl(masked);
   }
 
@@ -205,6 +210,34 @@
     if (m < 60) return m + '分' + s + '秒';
     const h = Math.floor(m / 60);
     return h + '時間' + (m % 60) + '分';
+  }
+
+  // 中身を refreshStreamBadges() が管理する要素と、listener を持つ説明ボタンはそのまま残す。
+  const KEPT = ['scan-conn-badge', 'scan-freshness-badge', 'scan-updated-at', 'setup-check-info'];
+
+  // 表示中のバーを next に合わせる。ノードを残すので、フォーカスと読み上げが無関係な更新で動かない。
+  function patchElement(current, next) {
+    for (const { name } of Array.from(current.attributes)) {
+      if (!next.hasAttribute(name)) current.removeAttribute(name);
+    }
+    for (const { name, value } of Array.from(next.attributes)) {
+      if (current.getAttribute(name) !== value) current.setAttribute(name, value);
+    }
+    if (!next.firstElementChild) {
+      if (current.textContent !== next.textContent) current.textContent = next.textContent;
+      return;
+    }
+    const key = (el) => el.classList[0];
+    const wanted = Array.from(next.children);
+    const names = wanted.map(key);
+    for (const child of Array.from(current.children)) {
+      if (!names.includes(key(child))) child.remove();
+    }
+    wanted.forEach((child, index) => {
+      const existing = Array.from(current.children).find((el) => key(el) === key(child));
+      if (!existing) current.insertBefore(child, current.children[index] || null);
+      else if (!KEPT.includes(key(child))) patchElement(existing, child);
+    });
   }
 
   function renderScanStatusBar(state) {
@@ -248,16 +281,6 @@
     const statusMessage = redactText(String((currentScanStatus && currentScanStatus.message) || ''));
     const phase = state.phase || (currentScanStatus && currentScanStatus.phase) || '';
 
-    // 同じ内容は描き直さない（aria-live の再読み上げと、説明ボタンのフォーカス喪失を避ける）。
-    const signature = JSON.stringify([scanId, currentScanStatus, state.freshness || null]);
-    if (barView && barView.signature === signature && context.querySelector && context.querySelector('.scan-status-bar')) {
-      refreshStreamBadges();
-      return;
-    }
-
-    if (typeof context.replaceChildren === 'function') context.replaceChildren();
-    else context.innerHTML = '';
-
     const bar = document.createElement('span');
     bar.className = 'scan-status-bar';
     bar.setAttribute('data-testid', 'scan-status-bar');
@@ -277,6 +300,7 @@
     if (mode) {
       const modeBadge = document.createElement('span');
       modeBadge.className = 'scan-mode-badge';
+      modeBadge.setAttribute('aria-live', 'off');
       modeBadge.dataset.mode = mode;
       modeBadge.textContent = `[${mode}]`;
       meta.appendChild(modeBadge);
@@ -286,6 +310,7 @@
     if (scanId) {
       const owner = document.createElement('span');
       owner.className = 'scan-owner-badge';
+      owner.setAttribute('aria-live', 'off');
       owner.textContent = '所属: 不明';
       owner.title = 'サーバーは Project / Inspection の所属を提供していません';
       meta.appendChild(owner);
@@ -295,6 +320,7 @@
     if (safeTarget) {
       const targetEl = document.createElement('span');
       targetEl.className = 'scan-target-url';
+      targetEl.setAttribute('aria-live', 'off');
       targetEl.textContent = safeTarget;
       targetEl.title = safeTarget;
       meta.appendChild(targetEl);
@@ -304,6 +330,7 @@
     if (phase) {
       const phaseBadge = document.createElement('span');
       phaseBadge.className = 'scan-phase-badge';
+      phaseBadge.setAttribute('aria-live', 'off');
       phaseBadge.dataset.phase = phase;
       phaseBadge.textContent = `phase: ${phase}`;
       meta.appendChild(phaseBadge);
@@ -313,6 +340,8 @@
     for (const className of ['scan-conn-badge', 'scan-freshness-badge', 'scan-updated-at']) {
       const el = document.createElement('span');
       el.className = className;
+      // #scanContext の読み上げは状態と接続の変化に限る。
+      if (className !== 'scan-conn-badge') el.setAttribute('aria-live', 'off');
       meta.appendChild(el);
     }
 
@@ -351,6 +380,10 @@
     meta.appendChild(stateBadge);
 
     // Canonical ETA and Progress rendering if present
+    const progressGroup = document.createElement('span');
+    progressGroup.className = 'scan-progress-group';
+    progressGroup.setAttribute('aria-live', 'off');
+    meta.appendChild(progressGroup);
     const etaData = state.eta || (state.eta_seconds !== undefined ? state : null);
     if (etaData && typeof etaData === 'object') {
       const etaSeconds = etaData.eta_seconds != null ? Number(etaData.eta_seconds) : null;
@@ -366,7 +399,7 @@
         progBadge.setAttribute('data-testid', 'scan-progress-badge');
         const dispProg = execState === 'done' ? 100 : Math.min(99.9, progressPercent);
         progBadge.textContent = `${dispProg % 1 === 0 ? dispProg.toFixed(0) : dispProg.toFixed(1)}%`;
-        meta.appendChild(progBadge);
+        progressGroup.appendChild(progBadge);
       }
 
       const etaBadge = document.createElement('span');
@@ -399,9 +432,8 @@
       if (etaText) {
         etaBadge.textContent = etaText;
         const titleParts = [etaText];
-        if (execState === 'running' && Number.isFinite(etaSeconds) && etaSeconds >= 1) {
-          const finishAt = new Date((streamInfo.lastEventAt || Date.now()) + etaSeconds * 1000);
-          titleParts.push(`完了予定: ${finishAt.toLocaleTimeString('ja-JP', { hour12: false })}`);
+        if (execState === 'running' && Number.isFinite(etaData.finish_at)) {
+          titleParts.push(`完了予定: ${new Date(etaData.finish_at).toLocaleTimeString('ja-JP', { hour12: false })}`);
         }
         if (range && range.length === 2) {
           titleParts.push(`範囲: ${formatDuration(range[0])}〜${formatDuration(range[1])}`);
@@ -409,7 +441,7 @@
         if (confidence) titleParts.push(`信頼度: ${confidence}`);
         if (reasonCode) titleParts.push(`理由: ${reasonCode}`);
         etaBadge.title = titleParts.join(' | ');
-        meta.appendChild(etaBadge);
+        progressGroup.appendChild(etaBadge);
       }
     }
 
@@ -422,14 +454,22 @@
 
     bar.appendChild(main);
     bar.appendChild(meta);
-    if (statusMessage) {
-      const note = document.createElement('span');
-      note.className = 'scan-status-message';
-      note.textContent = statusMessage;
-      bar.appendChild(note);
+    const note = document.createElement('span');
+    note.className = 'scan-status-message';
+    note.setAttribute('aria-live', 'off');
+    note.textContent = statusMessage;
+    note.hidden = !statusMessage;
+    bar.appendChild(note);
+
+    const shown = context.querySelector && context.querySelector('.scan-status-bar');
+    if (shown && shown.isConnected && barView && barView.scanId === scanId) {
+      patchElement(shown, bar);
+    } else {
+      if (typeof context.replaceChildren === 'function') context.replaceChildren();
+      else context.innerHTML = '';
+      context.appendChild(bar);
     }
-    context.appendChild(bar);
-    barView = { scanId, execState, freshness: state.freshness || null, signature };
+    barView = { scanId, execState, freshness: state.freshness || null };
     refreshStreamBadges();
   }
 
