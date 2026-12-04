@@ -71,6 +71,45 @@ def origin_string(url: str) -> str:
     return f"{scheme}://{host}{suffix}"
 
 
+# ブラウザが送る Origin の形（scheme://host[:port]）。path・userinfo・``*``・``null`` は一致しない。
+_SERIALIZED_ORIGIN_RE = re.compile(
+    r"https?://(?:\[[0-9a-f:.]+\]|[^\s/\\?#@:,*\[\]]+)(?::[1-9][0-9]{0,4})?/?", re.IGNORECASE
+)
+
+
+def _strict_origin(value: str) -> str:
+    """Origin 1 件を ``origin_string`` 形へ正規化する。形が違えば ""（末尾 ``/`` は 1 つ許す）。"""
+    value = str(value or "")
+    return origin_string(value) if _SERIALIZED_ORIGIN_RE.fullmatch(value) else ""
+
+
+def invalid_origins(values) -> list[str]:
+    """設定された Origin のうち、どの接続にも一致しない書き方のものを返す。"""
+    return [v for v in values if not _strict_origin(v)]
+
+
+def ws_origin_allowed(origin: str | None, host: str | None, ws_scheme: str, trusted=()) -> bool:
+    """WebSocket 接続の ``Origin`` を信頼できるか。認証の代わりではなく追加の条件。
+
+    - ``Origin`` なし（``None``）は許可。ブラウザは WebSocket に必ず付けるので非ブラウザのみ。
+    - ``Host`` と同じホスト・実効ポートなら許可。待受が TLS(``wss``)なら https のみ、平文なら
+      手前の TLS 終端を想定して http / https の両方。
+    - ``trusted`` に完全一致（正規化後）すれば許可。ワイルドカードは解釈しない。
+    """
+    if origin is None:
+        return True
+    got = _strict_origin(origin)
+    if not got:
+        return False
+    if any(got == _strict_origin(item) for item in trusted):
+        return True
+    scheme = got.split(":", 1)[0]
+    if scheme == "http" and ws_scheme in ("wss", "https"):
+        return False
+    # Host にポートが無ければ、Origin 側の scheme の既定ポートとして比べる。
+    return got == _strict_origin(f"{scheme}://{host or ''}")
+
+
 def host_matches(host: str, domain: str, *, allow_subdomain: bool = True) -> bool:
     """ホストが domain 自身か、その配下（サブドメイン）かを返す。
 

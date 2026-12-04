@@ -197,6 +197,12 @@ monitor:
   # 環境変数 WSCAN_TRUST_PROXY=1 でも有効化可。
   trust_proxy: false
 
+  # ダッシュボードの WebSocket(/ws) は、アクセスしたホスト・ポートと同じ Origin だけを許可する。
+  # リバースプロキシが Host を書き換えるなど、別の Origin から接続させる場合だけ列挙する
+  # （scheme://host[:port] の完全一致。ワイルドカード不可）。例: ["https://vulix.example.com"]
+  # 環境変数 WSCAN_ALLOWED_WS_ORIGINS（空白/カンマ区切り）が優先。
+  allowed_ws_origins: []
+
 # ──────────────────────────────────────────────────────────
 # 攻撃プランナー
 # ──────────────────────────────────────────────────────────

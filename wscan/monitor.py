@@ -33,7 +33,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
-from wscan.url_scope import redact_event_data
+from wscan.url_scope import redact_event_data, ws_origin_allowed
 from wscan.eta_estimator import EtaEstimator, EtaEstimate
 
 
@@ -367,6 +367,8 @@ class MonitorServer:
         # リバースプロキシ配下で実クライアントIPを X-Forwarded-For から取るか。
         # 既定 False（XFF は偽装可能なため、信頼できるプロキシ配下のときだけ有効化）。
         self.trust_proxy: bool = False
+        # /ws で同一オリジン以外に信頼する Origin（完全一致。空=同一オリジンのみ）。
+        self.allowed_ws_origins: list = []
         # 監査ログ書き込み失敗を一度だけ警告するためのフラグ。
         self._audit_warned: bool = False
         # スキャンのウォッチドッグ（ハング対策。0=無効）。
@@ -417,6 +419,17 @@ class MonitorServer:
         # Non-browser clients may pass ?token=... on the WS URL.
         token = ws.query_params.get("token")
         return self._token_ok(token)
+
+    def _ws_origin_ok(self, ws: WebSocket) -> bool:
+        """認証に加える接続元の確認。拒否は Origin の値だけをログに残す。"""
+        origin = ws.headers.get("origin")
+        if ws_origin_allowed(origin, ws.headers.get("host"), ws.url.scheme, self.allowed_ws_origins):
+            return True
+        _logger.warning(
+            "Rejected /ws connection from untrusted Origin %r "
+            "(add it to monitor.allowed_ws_origins if it is yours)", origin[:200],
+        )
+        return False
 
     # ── Login brute-force throttling ──────────────────────────────────
     _LOGIN_MAX_FAILS = 5      # この回数失敗すると
@@ -642,6 +655,10 @@ class MonitorServer:
                 # 受理して直ちに閉じる。何も送受信せず、配信先(clients)にも加えない。
                 await ws.accept()
                 await ws.close(code=4401)  # 4401: custom "unauthorized"
+                return
+            if not self._ws_origin_ok(ws):
+                # accept せずに閉じる(ブラウザには HTTP 403)。再ログインを促す 4401 は使わない。
+                await ws.close(code=4403)
                 return
             await ws.accept()
             self.clients.add(ws)
