@@ -2350,15 +2350,15 @@ https://example.com/search?q=test" style="width:100%;font-family:monospace;font-
 <!-- ─── Header ─────────────────────────────────────────────── -->
 <div class="header">
   <div class="hdr-brand" style="display:flex;align-items:center;gap:8px">
-    <img src="/ui/vulix-logo-mark.png" alt="Vulix" style="width:20px;height:20px;border-radius:4px;object-fit:contain;flex-shrink:0">
-    <div id="headerTitle" style="font-size:1rem;font-weight:600;color:var(--text);white-space:nowrap">ライブモニター</div>
+    <img class="shell-duplicate" src="/ui/vulix-logo-mark.png" alt="Vulix" style="width:20px;height:20px;border-radius:4px;object-fit:contain;flex-shrink:0">
+    <div id="headerTitle" class="shell-duplicate" style="font-size:1rem;font-weight:600;color:var(--text);white-space:nowrap">ライブモニター</div>
   </div>
   <div class="hdr-view-toggle">
     <button type="button" class="hdr-view-btn active" id="hdrBtnLive" onclick="switchMainView('live')">ライブ</button>
     <button type="button" class="hdr-view-btn" id="hdrBtnHistory" onclick="switchMainView('history')">履歴</button>
     <button type="button" class="hdr-view-btn" id="hdrBtnAudit" onclick="switchMainView('audit')">監査</button>
   </div>
-  <div class="status-bar">
+  <div class="status-bar shell-duplicate">
     <div class="status-dot" id="statusDot"></div>
     <div class="status-text" id="statusText">Connecting...</div>
   </div>
@@ -2375,7 +2375,7 @@ https://example.com/search?q=test" style="width:100%;font-family:monospace;font-
       <div class="num" id="statFindings">0</div>
       <div class="lbl">Findings</div>
     </div>
-    <div class="header-stat" style="min-width:80px">
+    <div class="header-stat shell-duplicate" style="min-width:80px">
       <div class="num" id="statPct" style="font-size:1.3rem">―%</div>
       <div class="lbl">Progress</div>
     </div>
@@ -2383,17 +2383,17 @@ https://example.com/search?q=test" style="width:100%;font-family:monospace;font-
       <div class="num" style="font-size:0.9rem;letter-spacing:0" id="statElapsed">—</div>
       <div class="lbl">経過</div>
     </div>
-    <div class="header-stat" id="remainBlock" style="display:none">
+    <div class="header-stat shell-duplicate" id="remainBlock" style="display:none">
       <div class="num" style="font-size:0.9rem;letter-spacing:0" id="statRemain">—</div>
       <div class="lbl">残り推定<span id="statEtaMeta" class="eta-meta" style="display:none"></span></div>
     </div>
-    <div class="header-stat" id="etaTimeBlock" style="display:none">
+    <div class="header-stat shell-duplicate" id="etaTimeBlock" style="display:none">
       <div class="num" style="font-size:0.9rem;letter-spacing:0" id="statETA">—</div>
       <div class="lbl">完了予定<span id="statEtaRange" class="eta-range" style="display:none"></span></div>
     </div>
   </div>
   <div class="ws-badge" id="wsBadge">WS: ―</div><button type="button" class="hdr-newscan" onclick="document.getElementById('scanConfigOverlay').classList.add('active')" title="新規スキャン">＋ 新規スキャン</button>
-  <a href="/app" id="hdrAppDashboardLink" target="_top" title="新ダッシュボードへ移動" style="
+  <a href="/app" class="shell-duplicate" id="hdrAppDashboardLink" target="_top" title="新ダッシュボードへ移動" style="
     margin-left:8px; padding:4px 10px; border-radius:6px;
     font-size:0.72rem; text-decoration:none; color:var(--text); font-weight:700;
     border:1px solid var(--accent); background:rgba(79,209,197,0.15);
@@ -3028,6 +3028,8 @@ const findingViewerHelpers = {
 
 // 最後にイベントを受け取った時刻（epoch ms）。
 let _lastEventAt = null;
+// 共通ヘッダーへ渡すスキャンの状態文言（接続の文言は接続バッジが持つので含めない）。
+let _scanMessage = '';
 
 // /app receives only a small scan identity/status projection; scan config,
 // credentials, socket handles, and event bodies remain inside this document.
@@ -3055,6 +3057,7 @@ function publishAppScanContext() {
   if (state.mode) context.mode = state.mode;
   if (state.target) context.target = state.target;
   if (state.phase) context.phase = state.phase;
+  if (_scanMessage) context.message = _scanMessage;
   monitorModule.updateContext();
   window.parent.postMessage({ type: 'vulix:scan-context', context }, window.location.origin);
 }
@@ -5882,6 +5885,7 @@ function dispatchLegacyEvent(event) {
       // Show config bar
       const bar = document.getElementById('scanConfigBar');
       bar.style.display = 'flex';
+      if (data.url) state.target = data.url;
       document.getElementById('cfgUrl').textContent = data.url || '—';
       document.getElementById('cfgDepth').textContent = data.depth ?? '—';
       document.getElementById('cfgWorkers').textContent = data.concurrency ?? '—';
@@ -5921,6 +5925,7 @@ function dispatchLegacyEvent(event) {
 
     case 'phase': {
       const ph = data.phase;
+      state.phase = ph || null;
       updatePhaseBar(ph);
       if (ph === 'crawl') switchCenterTab('sitemap', document.getElementById('ctab-sitemap'));
       if (ph === 'attack') switchCenterTab('browser', document.getElementById('ctab-browser'));
@@ -6283,6 +6288,7 @@ function dispatchLegacyEvent(event) {
       if (event.scan_id) {
         state.scanId = event.scan_id;
       }
+      if (data.url) state.target = data.url;
       setStatus(`スキャン開始: ${data.url || ''}`, 'running');
       addEventLog('status', `Scan started: ${data.url || 'target'}`);
       if (typeof window !== 'undefined' && window._ackTrace) {
@@ -6333,6 +6339,8 @@ function resetLiveScanState() {
   state.hasServerEta = false;
   state.lastProgress = null;
   state.phase = null;
+  state.target = null;
+  _scanMessage = '';
   state.urlStatuses = {};
   state.urlOrder = [];
   state.checkCounts = {};
@@ -6451,6 +6459,7 @@ function applyScanSnapshot(event) {
   state.urlStatuses = data.url_statuses && typeof data.url_statuses === 'object'
     ? {...data.url_statuses} : {};
   state.phase = data.phase || null;
+  state.target = data.target || null;
   state.scanDone = ['done', 'aborted', 'incomplete', 'failed'].includes(terminalOutcome.status) || status === 'error';
   document.getElementById('eventCount').textContent = state.eventCount;
   document.getElementById('statPages').textContent = state.pageCount;
@@ -6631,6 +6640,9 @@ function setStatus(message, state) {
   // Keep the transport failure visible until the connection is restored.
   if (_eventStreamDisconnected && !String(message).startsWith('Disconnected.')) return;
   document.getElementById('statusText').textContent = message;
+  _scanMessage = /^(Connected|Disconnected)\b/.test(String(message)) ? '' : String(message || '');
+  // ボタン操作の結果などイベントを伴わない文言も届ける。呼び出し元の state 更新後に送る。
+  if (window.parent !== window) queueMicrotask(publishAppScanContext);
   var _rs=document.getElementById('railStatus'); if(_rs)_rs.textContent = message; var _pl=document.querySelector('.ws-rail .pulse'); if(_pl)_pl.className='pulse'+(state?' '+state:'');
   const dot = document.getElementById('statusDot');
   dot.className = 'status-dot' + (state ? ' ' + state : '');

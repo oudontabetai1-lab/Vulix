@@ -88,9 +88,11 @@ class MockStream:
 
     def __init__(self, refuse=False, status="scanning", scan_id=SCAN_ID):
         self.refuse, self.status, self.scan_id, self.sockets = refuse, status, scan_id, []
+        self.received = []
 
     def handle(self, ws):
         self.sockets.append(ws)
+        ws.on_message(lambda message: self.received.append(message))
         ws.send(self.envelope("scan_snapshot", 1, {
             "status": self.status, "terminal_outcome": None, "status_message": self.status, "paused": False,
             "aborted": False, "target": "http://mock.invalid", "phase": "attack", "progress": {}, "eta": {},
@@ -114,6 +116,7 @@ REFUSE_JS = """(() => { const Routed = window.WebSocket;
   window.WebSocket = function (url) {
     return new Routed(window.top.__refuseWs ? 'ws://127.0.0.1:1/refused' : url);
   };
+  Object.assign(window.WebSocket, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
 })()"""
 
 
@@ -249,19 +252,181 @@ def test_other_route_follows_connection(open_monitor):
     page = open_monitor(stream)
     _expect(page, stream, "connected", "fresh", "running")
     page.evaluate(f"() => {{ location.hash = '#/settings?scan={SCAN_ID}'; }}")
-    # Monitor 以外の画面の実行状態・鮮度は、従来どおり保存済み記録(snapshot)の扱い。
-    _expect(page, stream, "connected", "snapshot", "snapshot")
+    # 配信中の scan は、Monitor 以外の画面でも同じ実行状態・鮮度で表示する。
+    _expect(page, stream, "connected", "fresh", "running")
     _refuse(page, True)
     stream.drop()
-    _expect(page, stream, "reconnecting", "snapshot", "snapshot")
+    _expect(page, stream, "reconnecting", "stale", "running")
 
 
 def test_idle_stream_time_is_not_shown_for_a_past_scan(open_monitor):
     """scan_id の無い idle サーバーの受信時刻を、過去 scan の最終更新にしない。"""
     stream = MockStream(status="idle", scan_id=None)
     page = open_monitor(stream)
-    page.wait_for_function("() => document.querySelector('#scanContext .scan-updated-at')?.textContent.includes(':')"
-                           " && !document.querySelector('#scanContext .scan-updated-at').textContent.includes('—')")
+    page.wait_for_function("() => document.querySelector('#scanContext .scan-updated-at')?.textContent"
+                           " === '最終更新: —（この scan のイベントは未受信）'")
     page.evaluate(f"() => {{ location.hash = '#/settings?scan={SCAN_ID}'; }}")
     header = _expect(page, stream, "connected", "snapshot", "snapshot")
     assert header["updated"] == "最終更新: —（この scan のイベントは未受信）"
+
+
+# ── ヘッダーの正本・遷移・所属 ───────────────────────────────────
+
+DUPLICATES = [".hdr-brand img", "#headerTitle", "#statusText", "#wsBadge", "#statPct", "#statRemain", "#statETA", "#hdrAppDashboardLink"]
+
+
+def test_embedded_monitor_shows_state_only_in_shared_header(open_monitor):
+    stream = MockStream()
+    page = open_monitor(stream)
+    _expect(page, stream, "connected", "fresh", "running")
+    stream.sockets[-1].send(stream.envelope("progress", 2, {
+        "current": 1, "total": 10, "percent": 10,
+        "eta": {"eta_seconds": 90, "progress_percent": 33.3, "confidence": "medium", "status_label": "estimating"}}))
+    eta = page.locator("#scanContext .scan-eta-badge")
+    eta.wait_for()
+    assert "完了予定: " in eta.get_attribute("title")
+    for selector in DUPLICATES:
+        assert page.locator(f"#monitorModule {selector}").is_hidden(), selector
+    # 旧ヘッダーにしか無い値と操作は残る。
+    for selector in ["#statPages", "#statCurrent", "#statFindings", "#statElapsed",
+                     ".layout-preset-btn[data-preset='log-focused']", "a[title='管理画面(ポータル)へ戻る']"]:
+        assert page.locator(f"#monitorModule {selector}").is_visible(), selector
+    assert page.locator("#scanContext .scan-status-message").inner_text() == "スキャン中: http://mock.invalid"
+    assert page.locator("#scanContext .scan-target-url").inner_text() == "http://mock.invalid"
+    assert page.locator("#scanContext .scan-phase-badge").inner_text() == "phase: attack"
+    stream.sockets[-1].send(stream.envelope("phase", 3, {"phase": "report"}))
+    page.wait_for_function("() => document.querySelector('#scanContext .scan-phase-badge').textContent === 'phase: report'")
+
+
+def test_status_message_masks_credentials(open_monitor):
+    stream = MockStream()
+    page = open_monitor(stream)
+    _expect(page, stream, "connected", "fresh", "running")
+    stream.sockets[-1].send(stream.envelope("status", 2, {
+        "state": "running", "message": "検査中: http://user:PW_SECRET@mock.invalid/a?token=TK_SECRET"}))
+    page.wait_for_function("() => document.querySelector('#scanContext .scan-status-message')?.textContent.startsWith('検査中')")
+    html = page.locator("#scanContext").inner_html()
+    assert "PW_SECRET" not in html and "TK_SECRET" not in html
+
+
+def test_embedded_monitor_operations_reach_the_stream(open_monitor):
+    stream = MockStream()
+    page = open_monitor(stream)
+    _expect(page, stream, "connected", "fresh", "running")
+    module = page.locator("#monitorModule")
+
+    def sent():
+        return [m.get("command") for m in map(json.loads, stream.received) if m.get("action") == "intervention"]
+
+    def wait_sent(command):
+        deadline = time.monotonic() + 10
+        while command not in sent():
+            assert time.monotonic() < deadline, stream.received
+            page.wait_for_timeout(100)
+
+    module.locator("#ibPause").click()
+    wait_sent("pause")
+    stream.sockets[-1].send(stream.envelope("intervention_state", 2, {"paused": True}))
+    _expect(page, stream, "connected", "fresh", "paused")
+    module.locator("#ibResume").click()
+    wait_sent("resume")
+    for command in ["skip_field", "skip_page"]:
+        module.locator(f"button[onclick=\"sendIntervention('{command}')\"]").click()
+        wait_sent(command)
+    page.once("dialog", lambda dialog: dialog.accept())
+    module.locator(".ib-btn.abort").click()
+    wait_sent("abort")
+    page.wait_for_function("() => document.querySelector('#scanContext .scan-status-message')?.textContent === '中断処理中...'")
+    module.locator(".layout-preset-btn[data-preset='log-focused']").click()
+    assert module.locator(".layout-preset-btn[data-preset='log-focused']").get_attribute("aria-pressed") == "true"
+    stream.sockets[-1].send(stream.envelope("scan_complete", 3, {
+        "status": "done", "scan_id": SCAN_ID, "findings": [], "total_findings": 0}))
+    for selector in ["#openReportBtn", "#downloadZipBtn"]:
+        module.locator(selector).wait_for(state="visible")
+
+
+def test_standalone_monitor_keeps_legacy_header(harness):
+    page = harness.new_page(width=1440, height=900)
+    try:
+        page.context.route_web_socket("**/ws", MockStream().handle)
+        page.goto(f"{harness.server_url}/monitor", wait_until="domcontentloaded")
+        page.wait_for_function("() => document.getElementById('wsBadge')?.textContent === 'WS: Connected'")
+        for selector in ["#headerTitle", "#statusText", "#wsBadge", "#statPct", "#hdrAppDashboardLink"]:
+            assert page.locator(selector).is_visible(), selector
+        assert page.locator("#statusText").inner_text() == "スキャン中: http://mock.invalid"
+    finally:
+        page.close()
+
+
+LAYOUT_JS = """() => {
+  const items = [...document.querySelectorAll('#scanContext .scan-status-meta > *, #scanContext .scan-status-message')]
+    .filter((el) => el.offsetParent).map((el) => ({ name: el.className, r: el.getBoundingClientRect() }));
+  const bad = [];
+  items.forEach((a, i) => {
+    if (a.r.left < 0 || a.r.right > innerWidth + 0.5) bad.push(['out', a.name]);
+    items.slice(i + 1).forEach((b) => {
+      if (Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left) > 1 &&
+          Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top) > 1) bad.push(['overlap', a.name, b.name]);
+    });
+  });
+  const root = document.querySelector('#monitorModule').shadowRoot;
+  const header = root.querySelector('.header');
+  const clipped = [...root.querySelectorAll('.panel, .panel-header select')]
+    .filter((el) => el.offsetParent && el.getBoundingClientRect().right > (el.closest('.panel').getBoundingClientRect().right + 0.5)
+      || el.getBoundingClientRect().right > innerWidth + 0.5).map((el) => el.id || el.className);
+  return { bad, clipped, page: document.documentElement.scrollWidth - innerWidth, legacy: header.scrollWidth - header.clientWidth };
+}"""
+
+
+@pytest.mark.parametrize("width", [768, 390])
+def test_narrow_header_does_not_clip_or_overlap(open_monitor, width, tmp_path):
+    stream = MockStream()
+    page = open_monitor(stream, width)
+    _expect(page, stream, "connected", "fresh", "running")
+    stream.sockets[-1].send(stream.envelope("status", 2, {
+        "state": "running", "message": "検査中: http://mock.invalid/" + "long-segment/" * 20}))
+    page.wait_for_function("() => document.querySelector('#scanContext .scan-status-message')?.textContent.startsWith('検査中')")
+    assert page.evaluate(LAYOUT_JS) == {"bad": [], "clipped": [], "page": 0, "legacy": 0}
+
+
+def test_selection_and_states_survive_navigation_and_reload(open_monitor):
+    stream = MockStream()
+    page = open_monitor(stream)
+    before = _expect(page, stream, "connected", "fresh", "running")
+
+    def check(route):
+        page.wait_for_function("r => location.hash.startsWith('#/' + r)", arg=route)
+        page.wait_for_function("id => document.querySelector('#scanContext .scan-status-main')?.textContent.includes(id)", arg=SCAN_ID)
+        _expect(page, stream, "connected", "fresh", "running")
+
+    for route in ["portal", "monitor", "findings", "crawl", "history", "findings", "audit", "monitor"]:
+        page.locator(f"button.history-btn[data-route='{route}']").click()
+        check(route)
+    for route in ["monitor", "findings", "crawl"]:
+        page.locator(f"button.history-btn[data-route='{route}']").click()
+        page.reload(wait_until="domcontentloaded")
+        check(route)
+    assert _expect(page, stream, "connected", "fresh", "running")["exec"] == before["exec"]
+
+
+def test_other_scan_stream_is_not_mixed_into_selected_scan(open_monitor):
+    """選択中の scan と別の scan が配信中でも、状態・対象・phase を持ち込まない。"""
+    stream = MockStream(scan_id="20261203_999999")
+    page = open_monitor(stream)  # URL は SCAN_ID を選択
+    for route in ["monitor", "findings", "setup", "agent-skills", "monitor"]:
+        page.locator(f"button.history-btn[data-route='{route}']").click()
+        page.wait_for_function("() => document.querySelector('#scanContext .scan-conn-badge')?.dataset.conn === 'connected'")
+        page.wait_for_timeout(500)
+        text = page.locator("#scanContext").inner_text()
+        assert SCAN_ID in text and "999999" not in text, (route, text)
+        assert "running" not in text and "mock.invalid" not in text and "phase:" not in text, (route, text)
+
+
+def test_unknown_ownership_and_mode_are_not_invented(open_monitor):
+    stream = MockStream()
+    page = open_monitor(stream)
+    _expect(page, stream, "connected", "fresh", "running")
+    owner = page.locator("#scanContext .scan-owner-badge")
+    assert owner.inner_text() == "所属: 不明"
+    assert "提供していません" in owner.get_attribute("title")
+    assert page.locator("#scanContext .scan-mode-badge").count() == 0

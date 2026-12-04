@@ -23,7 +23,8 @@
   const presentation = global.VulixScanPresentation;
   // 接続状態と最終受信時刻は WS 由来。scan 状態のキャッシュ(currentScanStatus)には混ぜない。
   let streamInfo = { connection: 'unknown', lastEventAt: null, scanId: '' };
-  let barView = null; // 表示中バーの { scanId, execState, freshness(明示指定) }
+  let barView = null; // 表示中バーの { scanId, execState, freshness(明示指定), signature }
+  let liveContext = null; // 配信中の scan の最新 context。同じ scan の表示では常にこれを正本にする。
 
   const CONNECTION_LABELS = {
     connected: '● connected',
@@ -177,6 +178,13 @@
     return url;
   }
 
+  // 対象 URL と状態文言の表示用マスク。文中の URL は一覧画面と同じ強い方でも伏せる。
+  function redactText(text) {
+    const reader = global.VulixSummaryReader;
+    const masked = reader ? String(text).replace(/https?:\/\/\S+/gi, (url) => reader.redactDisplayUrl(url)) : text;
+    return redactDisplayUrl(masked);
+  }
+
   function getActiveScanId() {
     const currentRoute = parseRoute(global.location.hash);
     if (currentRoute && currentRoute.scanId && /^[A-Za-z0-9._-]+$/.test(currentRoute.scanId)) {
@@ -210,7 +218,13 @@
       return;
     }
     updateNavCounts(state);
+    const requested = state.scan_id || state.scanId || '';
+    // 画面側の仮の値(snapshot/idle)で、配信中の scan の状態を上書きしない。
+    if (requested && liveContext && liveContext.scan_id === requested) state = liveContext;
     updateStreamInfo(state);
+    // 配信 context は全量なので置き換える。別 scan の対象・phase・ETA も持ち越さない。
+    const previousId = currentScanStatus && (currentScanStatus.scan_id || currentScanStatus.scanId);
+    if ('server_id' in state || (requested && previousId !== requested)) currentScanStatus = null;
     currentScanStatus = Object.assign({}, currentScanStatus || {}, state);
     delete currentScanStatus.connection;
     delete currentScanStatus.last_event_at;
@@ -227,10 +241,19 @@
 
     const execState = presentation.deriveExecState(rawStatus, terminalOutcome);
 
-    const mode = state.mode || (currentScanStatus && currentScanStatus.mode) || 'normal';
+    // 配信元が示さないモードは推測しない。
+    const mode = state.mode || (currentScanStatus && currentScanStatus.mode) || '';
     const rawTarget = state.target || state.target_url || (currentScanStatus && (currentScanStatus.target || currentScanStatus.target_url)) || '';
-    const safeTarget = rawTarget ? redactDisplayUrl(rawTarget) : '';
+    const safeTarget = rawTarget ? redactText(rawTarget) : '';
+    const statusMessage = redactText(String((currentScanStatus && currentScanStatus.message) || ''));
     const phase = state.phase || (currentScanStatus && currentScanStatus.phase) || '';
+
+    // 同じ内容は描き直さない（aria-live の再読み上げと、説明ボタンのフォーカス喪失を避ける）。
+    const signature = JSON.stringify([scanId, currentScanStatus, state.freshness || null]);
+    if (barView && barView.signature === signature && context.querySelector && context.querySelector('.scan-status-bar')) {
+      refreshStreamBadges();
+      return;
+    }
 
     if (typeof context.replaceChildren === 'function') context.replaceChildren();
     else context.innerHTML = '';
@@ -251,11 +274,22 @@
     meta.className = 'scan-status-meta';
 
     // Mode badge
-    const modeBadge = document.createElement('span');
-    modeBadge.className = 'scan-mode-badge';
-    modeBadge.dataset.mode = mode;
-    modeBadge.textContent = `[${mode}]`;
-    meta.appendChild(modeBadge);
+    if (mode) {
+      const modeBadge = document.createElement('span');
+      modeBadge.className = 'scan-mode-badge';
+      modeBadge.dataset.mode = mode;
+      modeBadge.textContent = `[${mode}]`;
+      meta.appendChild(modeBadge);
+    }
+
+    // Project / Inspection の所属は backend に無い。推測せず、不明と理由を示す。
+    if (scanId) {
+      const owner = document.createElement('span');
+      owner.className = 'scan-owner-badge';
+      owner.textContent = '所属: 不明';
+      owner.title = 'サーバーは Project / Inspection の所属を提供していません';
+      meta.appendChild(owner);
+    }
 
     // Target URL (redacted)
     if (safeTarget) {
@@ -365,6 +399,10 @@
       if (etaText) {
         etaBadge.textContent = etaText;
         const titleParts = [etaText];
+        if (execState === 'running' && Number.isFinite(etaSeconds) && etaSeconds >= 1) {
+          const finishAt = new Date((streamInfo.lastEventAt || Date.now()) + etaSeconds * 1000);
+          titleParts.push(`完了予定: ${finishAt.toLocaleTimeString('ja-JP', { hour12: false })}`);
+        }
         if (range && range.length === 2) {
           titleParts.push(`範囲: ${formatDuration(range[0])}〜${formatDuration(range[1])}`);
         }
@@ -384,8 +422,14 @@
 
     bar.appendChild(main);
     bar.appendChild(meta);
+    if (statusMessage) {
+      const note = document.createElement('span');
+      note.className = 'scan-status-message';
+      note.textContent = statusMessage;
+      bar.appendChild(note);
+    }
     context.appendChild(bar);
-    barView = { scanId, execState, freshness: state.freshness || null };
+    barView = { scanId, execState, freshness: state.freshness || null, signature };
     refreshStreamBadges();
   }
 
@@ -431,6 +475,10 @@
     }
   }
 
+  if (monitor.addEventListener) monitor.addEventListener('load', () => {
+    if (monitor.contentWindow && monitor.contentWindow.VulixAppBridge) monitor.dataset.ready = 'true';
+  });
+
   function ensureMonitor(onReady) {
     const token = mountToken; // このマウントの世代を固定し、発火時に stale 判定する
     if (monitor.dataset.ready === 'true' && monitor.contentWindow && monitor.contentWindow.VulixAppBridge) {
@@ -456,7 +504,7 @@
     };
     pendingMonitorLoad = loaded;
     monitor.addEventListener('load', loaded, { once: true });
-    if (!monitor.src || monitor.src === 'about:blank') monitor.src = '/monitor';
+    if (!monitor.getAttribute('src')) monitor.src = '/monitor';
   }
 
   function stopContextSubscription() {
@@ -464,7 +512,11 @@
     contextHandler = null;
   }
 
-  function showMonitorSurface(surface, onReady) {
+  function contextFor(current, scanId) {
+    return !scanId || current.scan_id === scanId ? current : { scan_id: scanId, status: 'unavailable' };
+  }
+
+  function showMonitorSurface(surface, onReady, scanId) {
     clearMessage();
     if (findingsSurface) findingsSurface.hidden = true;
     if (agentSkillsSurface) agentSkillsSurface.hidden = true;
@@ -478,7 +530,7 @@
       monitor.classList.toggle('transport-owner', surface === 'monitor');
       monitor.setAttribute('aria-hidden', String(surface === 'monitor'));
       const current = bridge.getContext();
-      renderScanStatusBar(current);
+      renderScanStatusBar(contextFor(current, scanId));
       if (onReady) onReady(bridge, current);
       else {
         monitor.hidden = false;
@@ -508,7 +560,7 @@
 
   registry.register({ id: 'setup', title: 'Scan Setup', route: '#/setup', mount(route) {
     title.textContent = 'Scan Setup';
-    if (route && route.scanId) renderScanStatusBar({ scan_id: route.scanId, status: 'idle' });
+    if (route && route.scanId) renderScanStatusBar({ scan_id: route.scanId, status: 'snapshot', freshness: 'snapshot' });
     else renderScanStatusBar(null);
     clearMessage();
     cancelPendingMonitorLoad();
@@ -566,7 +618,7 @@
           monitor.setAttribute('tabindex', '-1');
           monitor.hidden = true;
           const current = bridge.getContext();
-          if (current && current.scan_id) renderScanStatusBar(current);
+          if (current && current.scan_id && (!route.scanId || route.scanId === current.scan_id)) renderScanStatusBar(current);
         });
         return;
       }
@@ -677,7 +729,7 @@
             monitor.setAttribute('tabindex', '-1');
             monitor.hidden = true;
             const current = bridge.getContext();
-            if (current && current.scan_id) renderScanStatusBar(current);
+            if (current && current.scan_id && (!route.scanId || route.scanId === current.scan_id)) renderScanStatusBar(current);
           });
         }
       });
@@ -746,7 +798,7 @@
       if (!data || data.type !== 'vulix:scan-context' || !data.context ||
           typeof data.context.status !== 'string') return;
       const current = data.context;
-      renderScanStatusBar(current);
+      renderScanStatusBar(contextFor(current, route.scanId));
       applySelectedContext(current);
     };
     global.addEventListener('message', contextHandler);
@@ -767,7 +819,7 @@
         return;
       }
       selectedScanVerified = true;
-      showMonitorSurface('monitor', (_bridge, current) => applySelectedContext(current));
+      showMonitorSurface('monitor', (_bridge, current) => applySelectedContext(current), route.scanId);
     }).catch(() => {
       if (activeScope === scope && registry.getActiveId() === 'monitor') unavailable('スキャン一覧を確認できません。');
     });
@@ -784,7 +836,7 @@
 
   registry.register({ id: 'agent-skills', title: 'Agent Skills', route: '#/agent-skills', mount(route) {
     title.textContent = 'Agent Skills';
-    if (route && route.scanId) renderScanStatusBar({ scan_id: route.scanId, status: 'idle' });
+    if (route && route.scanId) renderScanStatusBar({ scan_id: route.scanId, status: 'snapshot', freshness: 'snapshot' });
     else renderScanStatusBar(null);
     clearMessage();
     cancelPendingMonitorLoad();
@@ -1027,8 +1079,12 @@
     try {
       if (registry.getActiveId() === route.id) registry.destroy();
       registry.transition(route.id, route);
-      if (route.scanId) {
-        renderScanStatusBar(Object.assign({ scan_id: route.scanId, status: 'snapshot', freshness: 'snapshot' }, (currentScanStatus && currentScanStatus.scan_id === route.scanId) ? currentScanStatus : {}));
+      // 履歴と監査ログは URL に scan を持てないので、選択中の scan を引き継ぐ。
+      const selected = route.scanId || (['history', 'audit'].includes(route.id) && currentScanStatus && currentScanStatus.scan_id) || '';
+      if (selected) {
+        // 再読み込み直後でも接続状態と実行状態を追えるよう、配信元の Monitor を読み込んでおく。
+        if (!monitor.getAttribute('src')) monitor.src = '/monitor';
+        renderScanStatusBar(Object.assign({ scan_id: selected, status: 'snapshot', freshness: 'snapshot' }, (currentScanStatus && currentScanStatus.scan_id === selected) ? currentScanStatus : {}));
       } else if (route.id !== 'monitor') {
         renderScanStatusBar(null);
       }
@@ -1061,8 +1117,23 @@
     if (event.origin !== global.location.origin) return;
     // Monitor 以外の画面を表示中でも、接続状態と最終受信時刻は追従する。
     if (event.source === monitor.contentWindow && event.data && event.data.type === 'vulix:scan-context') {
-      updateStreamInfo(event.data.context);
-      refreshStreamBadges();
+      const incoming = event.data.context;
+      if (!incoming || typeof incoming.status !== 'string') return;
+      const shownId = barView && barView.scanId;
+      const wasLive = Boolean(shownId && liveContext && liveContext.scan_id === shownId);
+      liveContext = incoming;
+      updateStreamInfo(incoming);
+      // Monitor は専用ハンドラが描く。他の画面は表示中の scan の配信だけを反映する。
+      const follows = registry.getActiveId() !== 'monitor' && shownId;
+      if (follows && incoming.scan_id === shownId) {
+        renderScanStatusBar(incoming);
+      } else if (follows && wasLive) {
+        // 配信が別の scan へ移った。最後の状態を実行中として残さない。
+        currentScanStatus = null;
+        renderScanStatusBar({ scan_id: shownId, status: 'snapshot', freshness: 'snapshot' });
+      } else {
+        refreshStreamBadges();
+      }
     }
     if (event.data && event.data.type === 'vulix:scan-counts') {
       updateNavCounts(event.data.counts || event.data);

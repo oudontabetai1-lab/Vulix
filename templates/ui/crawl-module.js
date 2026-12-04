@@ -1782,7 +1782,8 @@
             onContextUpdated: (scanId, completeness) => {
               if (options.contextEl) {
                 if (global.VulixAppShell && typeof global.VulixAppShell.renderScanStatus === 'function') {
-                  global.VulixAppShell.renderScanStatus({ scan_id: scanId, status: completeness || 'unknown', freshness: 'snapshot' });
+                  // crawl の完全性は scan の実行状態ではないので、状態として渡さない。
+                  global.VulixAppShell.renderScanStatus({ scan_id: scanId, status: 'snapshot', freshness: 'snapshot' });
                 } else {
                   options.contextEl.textContent = `Scan ${scanId || '—'} · ${completeness || 'unknown'}`;
                 }

@@ -28,9 +28,11 @@
     .nav-count-badge[hidden] { display: none !important; }
     .view-group-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 4px; font-size: var(--font-size-2xs, 0.7rem); font-weight: 700; letter-spacing: 0.03em; background: var(--surface2); color: var(--accent); border: 1px solid var(--border); flex-shrink: 0; }
     main { min-width: 0; display: flex; flex-direction: column; }
-    header { min-height: 58px; display: flex; align-items: center; gap: 12px; padding: 10px 20px; border-bottom: 1px solid var(--border); background: var(--surface); }
-    #scanContext { color: var(--text-muted); font-size: .82rem; overflow-wrap: anywhere; display: inline-flex; align-items: center; gap: 8px; }
-    .scan-status-bar { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 0.8rem; }
+    header { min-height: 58px; display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 10px 20px; border-bottom: 1px solid var(--border); background: var(--surface); }
+    #scanContext { color: var(--text-muted); font-size: .82rem; overflow-wrap: anywhere; display: inline-flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
+    .scan-status-bar { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 0.8rem; min-width: 0; }
+    .scan-status-message { flex-basis: 100%; min-width: 0; font-size: 0.74rem; overflow-wrap: anywhere; }
+    .scan-owner-badge { font-size: 0.72rem; color: var(--text-muted); }
     .scan-status-main { font-weight: 600; color: var(--text); display: inline-flex; align-items: center; gap: 4px; }
     .scan-status-meta { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     .scan-mode-badge { font-size: 0.72rem; color: var(--text-muted); border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px; font-weight: 600; text-transform: uppercase; }
