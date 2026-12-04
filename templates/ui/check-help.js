@@ -93,14 +93,14 @@
       status_execution_vs_connection: {
         title: '実行状態と通信状態の分離 (Execution vs Connection)',
         short_description: 'スキャンプロセスの実行状態とブラウザ-サーバ間のWebSocket通信状態の明確な区分',
-        meaning: 'スキャンの実行状態（running / done / aborted / error）と、ダッシュボードとサーバを結ぶリアルタイム通信状態（connected / reconnecting / disconnected）は独立しています。',
+        meaning: 'スキャンの実行状態（running / done / aborted / error）と、ダッシュボードとサーバを結ぶリアルタイム通信状態（connected / reconnecting / disconnected / unknown）は独立しています。unknown は一度も接続できていない状態です。',
         impact: '一時的なネットワーク切断やWi-Fi断（disconnected）が発生しても、バックエンドのスキャンは中断されずに継続していることを正しく把握でき、完了と誤認することを防ぎます。',
         limitations: 'disconnected状態の間はダッシュボードの表示メトリクスが一時停止し、再接続成功時に最新スナップショットが同期されます。'
       },
       freshness_live_vs_stale: {
         title: 'データ鮮度 (Data Freshness: Live vs Stale vs Snapshot)',
         short_description: '表示されているメトリクスがリアルタイム同期中か過去のスナップショットかの判別',
-        meaning: 'freshは現在進行中のスキャンからリアルタイムイベントを受信中、staleは通信断または更新遅延中、snapshotは完了済み過去スキャンの静的記録です。',
+        meaning: 'freshは接続中で直近30秒以内にイベントを受信、staleは通信断または30秒以上イベントなし、snapshotは終了済み・保存済みの静的記録、unknownはイベント未受信です。',
         impact: '操作者が「現在動いているスキャンのライブ情報」を見ているのか「過去の保存結果」を見ているのかを直感的に識別できます。',
         limitations: '極端に高いトラフィック時や大量のイベント受信時は、ブラウザの描画キュー処理により数秒程度のイベント遅延が生じる場合があります。'
       },
@@ -200,14 +200,14 @@
       status_execution_vs_connection: {
         title: 'Execution vs Connection State',
         short_description: 'Explicit separation between backend scan execution and frontend WebSocket connection',
-        meaning: 'Scan execution status (running/done/aborted/error) is distinct from frontend WebSocket transport state (connected/reconnecting/disconnected).',
+        meaning: 'Scan execution status (running/done/aborted/error) is distinct from frontend WebSocket transport state (connected/reconnecting/disconnected/unknown; unknown means never connected).',
         impact: 'Prevents operators from mistaking temporary network loss for scan completion, keeping status transparent.',
         limitations: 'Metrics are paused while disconnected and will catch up automatically once the WebSocket reconnects.'
       },
       freshness_live_vs_stale: {
         title: 'Data Freshness (Live vs Stale vs Snapshot)',
         short_description: 'Indicates whether displayed data is streaming live or loaded from historical snapshot',
-        meaning: 'fresh means receiving real-time scan event streams; stale indicates connection delays; snapshot indicates historical scan data.',
+        meaning: 'fresh means connected with an event within 30 seconds; stale means disconnected or no event for 30 seconds; snapshot is a finished or stored record; unknown means no event received yet.',
         impact: 'Ensures operators always know if they are looking at live active telemetry or static archived records.',
         limitations: 'Under extreme traffic bursts, browser event rendering may introduce small buffering latency.'
       },

@@ -487,7 +487,7 @@ def test_unit_render_scan_status_computed_styles(ui_harness: UIHarness):
                 "expected_class": "scan-state-running",
                 "expected_rgb": "rgb(228, 167, 112)",
                 "expected_glyph": "⟳",
-                "expected_progress": "15%",
+                "expected_progress": "推定 15%",
             },
             # 2. Paused via user/schedule
             {
@@ -504,7 +504,7 @@ def test_unit_render_scan_status_computed_styles(ui_harness: UIHarness):
                 "expected_class": "scan-state-paused",
                 "expected_rgb": "rgb(199, 185, 106)",
                 "expected_glyph": "⏸",
-                "expected_progress": "15%",
+                "expected_progress": "推定 15%",
             },
             # 3. Agent mode running
             {
@@ -521,7 +521,7 @@ def test_unit_render_scan_status_computed_styles(ui_harness: UIHarness):
                 "expected_class": "scan-state-running",
                 "expected_rgb": "rgb(228, 167, 112)",
                 "expected_glyph": "⟳",
-                "expected_progress": "65%",
+                "expected_progress": "推定 65%",
             },
             # 4. Completed
             {
@@ -668,7 +668,7 @@ def test_actual_wire_and_bridge_event_stream_dom_transitions(ui_harness: UIHarne
             assert "⟳" in badge.inner_text()
             prog = page.locator(".scan-progress-badge")
             assert prog.is_visible()
-            assert prog.inner_text() == "25%"
+            assert prog.inner_text() == "推定 25%"  # 件数の分母が無い snapshot
 
             # 2. Wire event: intervention_state (pause)
             frame.evaluate(

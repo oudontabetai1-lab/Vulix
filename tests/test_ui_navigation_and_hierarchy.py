@@ -188,10 +188,9 @@ def test_active_scan_id_preservation_e2e(ui_harness: UIHarness):
         page.wait_for_function(f"() => location.hash.includes('/setup?scan={test_scan_id}')")
         assert test_scan_id in page.evaluate("() => location.hash")
 
-        # 4. Click history -> history does not support scan query, should cleanly omit it
+        # 4. Click history -> 再読み込みで選択を戻せるよう、履歴でも scan を URL に保持する
         page.locator('[data-route="history"]').click()
-        page.wait_for_function("() => location.hash === '#/history'")
-        assert page.evaluate("() => location.hash") == "#/history"
+        page.wait_for_function(f"() => location.hash === '#/history?scan={test_scan_id}'")
     finally:
         page.close()
 

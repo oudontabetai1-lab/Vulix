@@ -68,5 +68,5 @@
       redactDisplayUrl,
     };
   }
-  global.VulixSummaryReader = { createSummaryReader, redactDisplayUrl };
+  global.VulixSummaryReader = { createSummaryReader, redactDisplayUrl, maskKv, isSecretKey: sensitive };
 })(typeof window !== 'undefined' ? window : globalThis);

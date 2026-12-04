@@ -680,7 +680,7 @@ def test_app_scan_status_bar_canonical_eta_badges(ui_harness: UIHarness):
           };
         }""")
         assert "Scan scan-eta-test · scanning" in dom["barText"]
-        assert dom["progText"] == "33.3%"
+        assert dom["progText"] == "推定 33.3%"  # 件数の分母が無い context
         assert dom["etaText"] == "ETA: 1分30秒"
         assert dom["etaConfidence"] == "medium"
         assert "範囲: 1分10秒〜2分00秒" in dom["etaTitle"]
