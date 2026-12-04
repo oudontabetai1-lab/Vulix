@@ -39,6 +39,7 @@ templates/
 `templates/app.html` は左サイドバー（ナビゲーションレール）と右メイン領域の 2 カラムレイアウトを提供します。
 - **サイドバー (`aside`)**: ブランドロゴとナビゲーションボタン群（ポータル、スキャン履歴、監査ログ、Scan Setup、Monitor、Findings、Crawl、Traffic、Agent Skills、Settings）を配置。各ボタンは `data-route="<route-id>"` 属性を持ちます。
 - **ヘッダー (`header`)**: 現在のアクティブ画面名（`#viewTitle`）およびスキャンコンテキスト（`#scanContext`、スキャン ID とステータス）を表示。
+  - Monitor は dashboard の旧ヘッダーを Shadow DOM へ移植します。共通ヘッダーと重複する状態表示（`.shell-duplicate` と `#wsBadge`）は、移植先の style（`monitor-module.js`）だけで非表示にします。単独の `/monitor` には影響しません。
 - **サーフェスコンテナ (`#surface`)**: 画面ごとに独立したコンテナ要素（`#summarySurface`, `#findingsSurface`, `#crawlSurface`, `#trafficSurface`, `#agentSkillsSurface`, `#setupSurface`, `#settingsSurface`, `#message`）および Monitor 投影用要素（`#monitorModule`, `#monitorFrame`）を持ち、アクティブな画面のみ `hidden` 属性を解除して表示します。
 
 ### 1.2 モジュールレジストリとルーター (`templates/ui/app-shell.js`, `templates/ui/app-entry.js`)

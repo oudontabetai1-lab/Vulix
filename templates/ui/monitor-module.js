@@ -773,6 +773,10 @@
 }
 .monitor-screenshot-hidden { display: none !important; }
 .hdr-view-toggle { display: none; }
+/* 状態表示の正本は /app の共通ヘッダー。この style は移植先だけに入るので単独 /monitor は不変。 */
+/* wsBadge は JS が className を書き換えるので id で指定する。 */
+.header .shell-duplicate, .header #wsBadge { display: none !important; }
+.header { flex-wrap: wrap; gap: 6px 10px; }
 .main {
   display: flex !important;
   flex-direction: row !important;
@@ -950,6 +954,12 @@
 .layout-preset-btn:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
+}
+/* 768〜900px は3ペインのまま、画面外へ切れないように左右ペインも縮める。 */
+@media (min-width: 768px) and (max-width: 900px) {
+  .panel:not(.is-collapsed) { flex-shrink: 1 !important; min-width: 0 !important; }
+  .panel:not(.center-panel):not(.is-collapsed):not(.is-maximized) { max-width: 30%; }
+  .panel-header, .panel-header > div { flex-wrap: wrap; gap: 4px; }
 }
 @media (max-width: 767px) {
   .header {
