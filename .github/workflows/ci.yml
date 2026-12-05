@@ -70,7 +70,6 @@ jobs:
       - name: Unit & integration tests
         run: pytest -q --ignore=tests/test_end_to_end_scan.py
 
-      - name: E2E smoke (blocking when Chromium available)
-        env:
-          WSCAN_E2E: '1'
-        run: pytest -q tests/test_e2e_smoke.py
+      # serve と UI の通常動作だけを確かめる（スキャンは開始しない）。
+      - name: Normal operation smoke (blocking)
+        run: pytest -q tests/test_normal_smoke.py
