@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import math
 import re
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -233,7 +235,7 @@ def _safe_context(context: Mapping[str, Any] | None) -> dict[str, Any]:
 class PluginRegistry:
     def __init__(self) -> None:
         self._plugins: dict[str, RegisteredPlugin] = {}
-        self._dedupe: dict[str, PluginInvocationResult] = {}
+        self._dedupe: dict[tuple[str, str], PluginInvocationResult] = {}
 
     def register(self, manifest: PluginManifest, handler: Callable[..., Any], *, source: str = "builtin") -> RegisteredPlugin:
         validate_manifest(manifest)
@@ -343,7 +345,7 @@ class PluginRegistry:
                       satisfied_preconditions: set[str] = frozenset(), max_cost: float | None = None,
                       target: str = "", scope_validator: Callable[[str], bool] | Any | None = None,
                       invocation_id: str = "", idempotency_key: str = "", cancel_event: Any = None,
-                      timeout: float | None = None) -> PluginInvocationResult:
+                      timeout: float | None = None, timeout_seconds: float | None = None) -> PluginInvocationResult:
         invocation_id = invocation_id or str(uuid.uuid4())
         item = self._plugins.get(plugin_id)
         kind = _enum_value(item.manifest.kind) if item else ""
@@ -375,18 +377,51 @@ class PluginRegistry:
                 return blocked("scope_denied", "target is outside the runtime scope")
         if cancel_event is not None and getattr(cancel_event, "is_set", lambda: bool(cancel_event))():
             return blocked("cancelled", "invocation was cancelled", InvocationStatus.CANCELLED)
-        if idempotency_key and idempotency_key in self._dedupe:
-            prior = self._dedupe[idempotency_key]
+        if timeout is not None and timeout_seconds is not None and timeout != timeout_seconds:
+            return blocked("invalid_timeout", "timeout and timeout_seconds must match")
+        timeout_value = timeout_seconds if timeout_seconds is not None else timeout
+        if timeout_value is not None and (
+            isinstance(timeout_value, bool)
+            or not isinstance(timeout_value, (int, float))
+            or not math.isfinite(timeout_value)
+            or timeout_value <= 0
+        ):
+            return blocked("invalid_timeout", "timeout must be a positive finite number")
+        dedupe_key = (plugin_id, idempotency_key)
+        if idempotency_key and dedupe_key in self._dedupe:
+            prior = self._dedupe[dedupe_key]
             return PluginInvocationResult(invocation_id, plugin_id, kind, InvocationStatus.SKIPPED,
                                           output=prior.output, metadata={"deduplicated": True, "source_invocation_id": prior.invocation_id})
         safe_context = _safe_context(context)
-        started = time.monotonic()
         try:
-            value = item.handler(arguments or {}, context=safe_context)
-            if inspect.isawaitable(value):
-                value = asyncio.run(asyncio.wait_for(value, timeout=timeout)) if timeout else asyncio.run(value)
-            elif timeout is not None and time.monotonic() - started > timeout:
-                return blocked("timeout", "handler exceeded timeout", InvocationStatus.TIMEOUT)
+            if timeout_value is not None and not inspect.iscoroutinefunction(item.handler):
+                outcome: dict[str, Any] = {}
+
+                def run_sync_handler() -> None:
+                    try:
+                        value = item.handler(arguments or {}, context=safe_context)
+                        if inspect.isawaitable(value):
+                            value = asyncio.run(value)
+                        outcome["value"] = value
+                    except Exception as exc:
+                        outcome["error"] = exc
+
+                worker = threading.Thread(target=run_sync_handler, daemon=True)
+                worker.start()
+                worker.join(timeout=timeout_value)
+                if worker.is_alive():
+                    return blocked(
+                        "timeout",
+                        f"handler did not finish within {timeout_value:g} seconds; execution continues in the background",
+                        InvocationStatus.TIMEOUT,
+                    )
+                if "error" in outcome:
+                    raise outcome["error"]
+                value = outcome.get("value")
+            else:
+                value = item.handler(arguments or {}, context=safe_context)
+                if inspect.isawaitable(value):
+                    value = asyncio.run(asyncio.wait_for(value, timeout=timeout_value)) if timeout_value else asyncio.run(value)
         except asyncio.TimeoutError:
             return blocked("timeout", "handler exceeded timeout", InvocationStatus.TIMEOUT)
         except Exception as exc:
@@ -395,7 +430,7 @@ class PluginRegistry:
                                         output=value, coverage_status="covered",
                                         evidence_refs=list((value or {}).get("evidence_refs", [])) if isinstance(value, Mapping) else [])
         if idempotency_key:
-            self._dedupe[idempotency_key] = result
+            self._dedupe[dedupe_key] = result
         return result
 
 

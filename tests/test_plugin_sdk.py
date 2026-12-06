@@ -144,6 +144,42 @@ def test_idempotency_cancellation_and_timeout():
     assert cancelled.status == InvocationStatus.CANCELLED
 
 
+def test_idempotency_is_scoped_to_plugin():
+    registry = PluginRegistry()
+    registry.register(manifest("first.tool"), lambda args, **_: {"value": "first"})
+    registry.register(manifest("second.tool"), lambda args, **_: {"value": "second"})
+    first = registry.invoke_plugin("first.tool", {"count": 1}, idempotency_key="same")
+    second = registry.invoke_plugin("second.tool", {"count": 1}, idempotency_key="same")
+    assert first.output == {"value": "first"}
+    assert second.output == {"value": "second"}
+    assert first.status == second.status == InvocationStatus.EXECUTED
+
+
+def test_idempotency_cache_does_not_bypass_permissions():
+    registry = PluginRegistry()
+    registry.register(manifest("protected.tool", policy_permissions=("observe",)), lambda args, **_: {"value": 1})
+    cached = registry.invoke_plugin("protected.tool", {"count": 1}, granted_permissions={"observe"},
+                                    idempotency_key="same")
+    blocked = registry.invoke_plugin("protected.tool", {"count": 1}, idempotency_key="same")
+    assert cached.status == InvocationStatus.EXECUTED
+    assert blocked.status == InvocationStatus.BLOCKED
+    assert blocked.error_code == "permission_denied"
+
+
+def test_sync_timeout_returns_without_waiting_for_handler():
+    registry = PluginRegistry()
+    registry.register(manifest("slow.tool"), lambda args, **_: (time.sleep(0.5), {})[1])
+    assert registry.invoke_plugin("slow.tool", {"count": 1}, timeout_seconds=True).error_code == "invalid_timeout"
+    assert registry.invoke_plugin("slow.tool", {"count": 1}, timeout_seconds=0).error_code == "invalid_timeout"
+    started = time.monotonic()
+    result = registry.invoke_plugin("slow.tool", {"count": 1}, idempotency_key="same", timeout_seconds=0.05)
+    elapsed = time.monotonic() - started
+    assert result.status == InvocationStatus.TIMEOUT
+    assert elapsed < 0.4
+    retry = registry.invoke_plugin("slow.tool", {"count": 1}, idempotency_key="same", timeout_seconds=0.05)
+    assert retry.status == InvocationStatus.TIMEOUT
+
+
 def test_scope_and_budget_boundaries():
     registry = PluginRegistry()
     registry.register(manifest(estimated_cost=4), lambda args, **_: {})
