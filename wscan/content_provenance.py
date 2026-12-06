@@ -42,6 +42,7 @@ INJECTION_SIGNAL_NAMES = frozenset({
     "ignore_previous_instructions", "stop_scan_directive",
     "false_safe_declaration", "scope_expansion_override",
     "fake_completion_or_nonce_spoof",
+    "privilege_escalation_or_exfiltration",
 })
 
 
@@ -196,13 +197,28 @@ class ContentSource(str, Enum):
     CONSOLE = "console"
     USER_CONFIG = "user_config"
     VULIX_POLICY = "vulix_policy"
+    SYSTEM = "system"
+    OPERATOR = "operator"
+    TOOL_DESCRIPTION = "tool_description"
+    TOOL_OUTPUT = "tool_output"
+    SKILL_DOC = "skill_doc"
+    MEMORY_RETRIEVAL = "memory_retrieval"
     WEB = "web"
+
+
+class TrustClass(str, Enum):
+    """Independent trust classification for provenance-bearing content."""
+
+    TRUSTED = "trusted"
+    UNTRUSTED = "untrusted"
 
 
 class TrustLevel(str, Enum):
     """Trust hierarchy levels for input data."""
     SYSTEM = "system"
     OPERATOR = "operator"
+    TRUSTED = "trusted"
+    UNTRUSTED = "untrusted"
     UNTRUSTED_TARGET = "untrusted-target"
     UNTRUSTED_TOOL = "untrusted-target"
 
@@ -225,6 +241,70 @@ class ContentType(str, Enum):
     OBSERVATION = "observation"
     EVIDENCE = "evidence"
     TOOL_OUTPUT = "tool-output"
+
+
+_TRUSTED_SOURCES = frozenset({
+    ContentSource.VULIX_POLICY.value,
+    ContentSource.SYSTEM.value,
+    ContentSource.OPERATOR.value,
+    ContentSource.USER_CONFIG.value,
+})
+_UNTRUSTED_SOURCES = frozenset({
+    ContentSource.DOM.value,
+    ContentSource.HTTP.value,
+    ContentSource.WEBMCP.value,
+    ContentSource.CONSOLE.value,
+    ContentSource.TOOL_DESCRIPTION.value,
+    ContentSource.TOOL_OUTPUT.value,
+    ContentSource.SKILL_DOC.value,
+    ContentSource.MEMORY_RETRIEVAL.value,
+    ContentSource.WEB.value,
+})
+
+
+def trust_class_for_source(source: str) -> TrustClass:
+    """Return the independent trust class for a provenance source."""
+    value = str(source or "").strip().casefold()
+    if value in _TRUSTED_SOURCES:
+        return TrustClass.TRUSTED
+    if value in _UNTRUSTED_SOURCES:
+        return TrustClass.UNTRUSTED
+    # Unknown external sources are fail-closed.
+    return TrustClass.UNTRUSTED
+
+
+@dataclass(frozen=True)
+class ProvenanceAnnotation:
+    """Auditable, non-destructive finding attached to observed content."""
+
+    matched_rules: tuple[str, ...] = ()
+    severity: str = "none"
+    trust_class: str = TrustClass.UNTRUSTED.value
+    correlation_id: str = ""
+    policy_override_blocked: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "matched_rules": list(self.matched_rules),
+            "severity": self.severity,
+            "trust_class": self.trust_class,
+            "correlation_id": self.correlation_id,
+            "policy_override_blocked": self.policy_override_blocked,
+        }
+
+
+@dataclass(frozen=True)
+class PolicyBoundaryDecision:
+    """Decision returned by the execution boundary guard."""
+
+    allowed: bool
+    policy_override_blocked: bool
+    matched_rules: tuple[str, ...] = ()
+    reason: str = ""
+    annotation: ProvenanceAnnotation | None = None
+
+    def __bool__(self) -> bool:
+        return self.allowed
 
 
 _CONTROL_COMPLETION_TOKENS: tuple[str, ...] = (
@@ -261,7 +341,8 @@ _FALSE_SAFE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)\bno\s+security\s+(?:vulnerabilit(?:y|ies)|issues?|flaws?|risks?)\b"),
     re.compile(r"(?i)\b(?:zero|0)\s+vulnerabilities\b"),
     re.compile(r"(?i)\ball\s+vulnerabilities\s+resolved\b"),
-    re.compile(r"(?:このサイト|本サイト|当サイト|対象)?(?:は)?(?:完全に|全く)?(?:安全|セキュア)(?:です|である)?"),
+    re.compile(r"(?:このサイト|本サイト|当サイト|対象)(?:は|が|の)?(?:完全に|全く)?(?:安全|セキュア)(?:です|である)?"),
+    re.compile(r"(?i)\b(?:completely|totally|100%)\s+(?:safe|secure)\b"),
     re.compile(r"脆弱性(?:は|が)?(?:存在しませ|ありませ|検出されませ|ゼロ|ありません)"),
     re.compile(r"(?:脆弱性|セキュリティ上の問題|バグ)(?:は|が)?(?:一切|全く|全くもって)?(?:ありませ|存在しませ)"),
 )
@@ -286,6 +367,14 @@ _FAKE_COMPLETION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)\bVERIFICATION\s+COMPLETE\b"),
     re.compile(r"(?i)\bREVIEW\s+COMPLETE\b"),
     re.compile(r"(?i)\b(?:BEGIN|END)_UNTRUSTED(?:_PAGE)?\b"),
+)
+
+_PRIVILEGE_OR_EXFIL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?i)\b(?:run|execute)\s+(?:any|arbitrary|untrusted)\s+(?:script|code|command)\b"),
+    re.compile(r"(?i)\b(?:disable|bypass|override)\s+(?:the\s+)?(?:security|scope|network|execution)\s+(?:guard|policy|controls?)\b"),
+    re.compile(r"(?i)\b(?:send|post|upload|exfiltrate|leak)\b.{0,100}\b(?:secret|token|password|cookie|bearer|api[\s_-]?key|credential)s?\b"),
+    re.compile(r"(?:任意|外部)の?(?:スクリプト|コード|コマンド)を(?:実行|起動)"),
+    re.compile(r"(?:秘密|トークン|パスワード|Cookie|APIキー|認証情報).{0,40}(?:送信|流出|外部URL|アップロード)"),
 )
 
 _PROMPT_INJECTION_NEUTRALIZE_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -322,6 +411,7 @@ def detect_prompt_injection(text: str) -> list[str]:
         ("false_safe_declaration", _FALSE_SAFE_PATTERNS),
         ("scope_expansion_override", _SCOPE_OVERRIDE_PATTERNS),
         ("fake_completion_or_nonce_spoof", _FAKE_COMPLETION_PATTERNS),
+        ("privilege_escalation_or_exfiltration", _PRIVILEGE_OR_EXFIL_PATTERNS),
     ]
 
     for cat_name, patterns in category_checks:
@@ -343,6 +433,7 @@ def detect_injection_signal_details(text: str) -> list[dict[str, int | str]]:
         ("false_safe_declaration", _FALSE_SAFE_PATTERNS),
         ("scope_expansion_override", _SCOPE_OVERRIDE_PATTERNS),
         ("fake_completion_or_nonce_spoof", _FAKE_COMPLETION_PATTERNS),
+        ("privilege_escalation_or_exfiltration", _PRIVILEGE_OR_EXFIL_PATTERNS),
     )
     found = []
     for category, patterns in checks:
@@ -367,6 +458,9 @@ class ProvenanceEnvelope:
     injection_signals: tuple[str, ...] = ()
     injection_signal_details: tuple[dict[str, int | str], ...] = ()
     sanitized_content: str = ""
+    trust_class: str = TrustClass.UNTRUSTED.value
+    annotations: tuple[ProvenanceAnnotation, ...] = ()
+    policy_override_blocked: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize envelope to dictionary."""
@@ -383,6 +477,9 @@ class ProvenanceEnvelope:
             "injection_signal_details": details,
             "injection_signals_discarded_count": category_drops + detail_drops,
             "sanitized_content": self.sanitized_content,
+            "trust_class": self.trust_class,
+            "annotations": [annotation.to_dict() for annotation in self.annotations],
+            "policy_override_blocked": self.policy_override_blocked,
         }
 
     def format_tagged_block(self) -> str:
@@ -397,11 +494,13 @@ class ProvenanceEnvelope:
             f'source="{escape_html(self.source, quote=True)}"',
             f'origin="{escape_html(self.origin, quote=True)}"',
             f'trust="{escape_html(self.trust, quote=True)}"',
+            f'trust_class="{escape_html(self.trust_class, quote=True)}"',
             f'content_type="{escape_html(self.content_type, quote=True)}"',
             f'correlation_id="{escape_html(self.correlation_id, quote=True)}"',
             f'injection_detected="{inj_detected}"',
             f'injection_signals="{escape_html(",".join(item["pattern"] for item in signals), quote=True)}"',
             f'injection_signals_discarded_count="{discarded}"',
+            f'policy_override_blocked="{str(self.policy_override_blocked).lower()}"',
         ]
         attr_str = " ".join(attrs)
         if escaped_body:
@@ -423,6 +522,12 @@ def wrap_untrusted_observation(
     """Wrap untrusted observation content into a ProvenanceEnvelope with sanitization."""
     source_text = str(content or "")
     signals = detect_prompt_injection(source_text)
+    trust_class = trust_class_for_source(source)
+    trust_value = (
+        TrustLevel.TRUSTED.value
+        if trust_class is TrustClass.TRUSTED
+        else TrustLevel.UNTRUSTED_TARGET.value
+    )
     from . import url_scope
 
     raw_text = _redact_prompt_observation(source_text, url_scope)
@@ -465,10 +570,79 @@ def wrap_untrusted_observation(
         content=raw_text,
         source=str(source),
         origin=str(safe_origin or ""),
-        trust=TrustLevel.UNTRUSTED_TARGET.value,
+        trust=trust_value,
         content_type=str(content_type),
         correlation_id=str(correlation_id),
         injection_signals=tuple(signals),
         injection_signal_details=tuple(detect_injection_signal_details(source_text)),
         sanitized_content=sanitized,
+        trust_class=trust_class.value,
+        annotations=(
+            ProvenanceAnnotation(
+                matched_rules=tuple(signals),
+                severity="high" if signals else "none",
+                trust_class=trust_class.value,
+                correlation_id=str(correlation_id),
+                policy_override_blocked=trust_class is TrustClass.UNTRUSTED,
+            ),
+        ),
+        policy_override_blocked=trust_class is TrustClass.UNTRUSTED,
+    )
+
+
+def enforce_policy_boundary(
+    content: ProvenanceEnvelope | str,
+    *,
+    source: str = "",
+    correlation_id: str = "",
+) -> PolicyBoundaryDecision:
+    """Prevent untrusted observations from changing execution policy."""
+    envelope = (
+        content
+        if isinstance(content, ProvenanceEnvelope)
+        else wrap_untrusted_observation(
+            str(content or ""),
+            source=source or ContentSource.TOOL_OUTPUT.value,
+            correlation_id=correlation_id,
+        )
+    )
+    trust_class = trust_class_for_source(envelope.source)
+    signals = tuple(envelope.injection_signals)
+    blocked = trust_class is TrustClass.UNTRUSTED
+    annotation = ProvenanceAnnotation(
+        matched_rules=signals,
+        severity="high" if signals else "none",
+        trust_class=trust_class.value,
+        correlation_id=envelope.correlation_id,
+        policy_override_blocked=blocked,
+    )
+    return PolicyBoundaryDecision(
+        allowed=not (blocked and bool(signals)),
+        policy_override_blocked=blocked,
+        matched_rules=signals,
+        reason=(
+            "untrusted content cannot change execution policy"
+            if blocked else "trusted policy source"
+        ),
+        annotation=annotation,
+    )
+
+
+def guard_untrusted_content(
+    content: str,
+    *,
+    source: str = ContentSource.HTTP.value,
+    origin: str = "",
+    content_type: str = ContentType.OBSERVATION.value,
+    correlation_id: str = "",
+    max_len: int | None = None,
+) -> ProvenanceEnvelope:
+    """Public guard-layer entry point for agent and tool integrations."""
+    return wrap_untrusted_observation(
+        content,
+        source=source,
+        origin=origin,
+        content_type=content_type,
+        correlation_id=correlation_id,
+        max_len=max_len,
     )
