@@ -1144,3 +1144,13 @@
   border-color: var(--accent);
   color: var(--text);
 }
+
+/* Workspace layout and Crawl cross-link overflow protection */
+.crawl-cross-links-url,
+.crawl-cross-link-item span {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-width: 100%;
+}
+.crawl-cross-link-item { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.crawl-cross-link.is-disabled { opacity: 0.55; pointer-events: none; cursor: not-allowed; }
