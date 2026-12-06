@@ -5,6 +5,7 @@
 
   const { ModuleRegistry } = global.VulixAppShell;
   const { ApiClient } = global.VulixApiClient;
+  const navigationModel = global.VulixNavigationModel;
   const registry = new ModuleRegistry();
   const api = new ApiClient();
   const monitor = document.getElementById('monitorFrame');
@@ -19,6 +20,10 @@
   const setupSurface = document.getElementById('setupSurface');
   const title = document.getElementById('viewTitle');
   const context = document.getElementById('scanContext');
+  const breadcrumbGroup = document.getElementById('breadcrumbGroup');
+  const breadcrumbView = document.getElementById('breadcrumbView');
+  const breadcrumbScanWrap = document.getElementById('breadcrumbScanWrap');
+  const breadcrumbScan = document.getElementById('breadcrumbScan');
   let currentScanStatus = null;
   const presentation = global.VulixScanPresentation;
   // 接続状態と最終受信時刻は WS 由来。scan 状態のキャッシュ(currentScanStatus)には混ぜない。
@@ -89,18 +94,122 @@
     if (time.textContent !== text) time.textContent = text;
   }
 
-  const ROUTE_GROUP_MAP = {
-    portal: { group: 'overview', label: '概要' },
-    history: { group: 'overview', label: '概要' },
-    setup: { group: 'scan', label: 'スキャン実行' },
-    monitor: { group: 'scan', label: 'スキャン実行' },
-    findings: { group: 'investigation', label: '結果・調査' },
-    crawl: { group: 'investigation', label: '結果・調査' },
-    traffic: { group: 'investigation', label: '結果・調査' },
-    audit: { group: 'operations', label: '運用・設定' },
-    'agent-skills': { group: 'operations', label: '運用・設定' },
-    settings: { group: 'operations', label: '運用・設定' },
-  };
+  const ROUTE_GROUP_MAP = navigationModel && navigationModel.ROUTE_GROUP_MAP
+    ? navigationModel.ROUTE_GROUP_MAP
+    : {
+      portal: { group: 'overview', label: '概要', view: 'ポータル' },
+      history: { group: 'overview', label: '概要', view: 'スキャン履歴' },
+      setup: { group: 'scan', label: 'スキャン実行', view: 'Scan Setup' },
+      monitor: { group: 'scan', label: 'スキャン実行', view: 'Monitor' },
+      findings: { group: 'investigation', label: '結果・調査', view: 'Findings' },
+      crawl: { group: 'investigation', label: '結果・調査', view: 'Crawl' },
+      traffic: { group: 'investigation', label: '結果・調査', view: 'Traffic' },
+      audit: { group: 'operations', label: '運用・設定', view: '監査ログ' },
+      'agent-skills': { group: 'operations', label: '運用・設定', view: 'Agent Skills' },
+      settings: { group: 'operations', label: '運用・設定', view: 'Settings' },
+    };
+
+  const NAV_STATE_KEY = 'vulix.app.nav.collapsed';
+  const navState = (() => {
+    try {
+      const raw = global.localStorage && global.localStorage.getItem(NAV_STATE_KEY);
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch (_) {
+      return {};
+    }
+  })();
+
+  function persistNavState() {
+    try {
+      if (global.localStorage) global.localStorage.setItem(NAV_STATE_KEY, JSON.stringify(navState));
+    } catch (_) {
+      // Storage is optional; navigation remains usable when it is unavailable.
+    }
+  }
+
+  function warningCount(groupEl) {
+    const badge = groupEl && groupEl.querySelector('[data-nav-warning-badge]');
+    return badge ? Number(badge.textContent) || 0 : 0;
+  }
+
+  function setNavGroupExpanded(groupEl, expanded, persist = true) {
+    if (!groupEl) return false;
+    // Important warnings remain visible even when the user has collapsed a group.
+    const next = navigationModel && navigationModel.expandedState
+      ? navigationModel.expandedState(expanded, warningCount(groupEl) > 0)
+      : (warningCount(groupEl) > 0 || Boolean(expanded));
+    const items = groupEl.querySelector('.nav-group-items');
+    const toggle = groupEl.querySelector('.nav-group-toggle');
+    groupEl.dataset.expanded = String(next);
+    if (items) items.hidden = !next;
+    if (toggle) toggle.setAttribute('aria-expanded', String(next));
+    if (persist && groupEl.dataset.navGroup) {
+      navState[groupEl.dataset.navGroup] = !next;
+      persistNavState();
+    }
+    return next;
+  }
+
+  function initializeNavGroups() {
+    document.querySelectorAll('.nav-group').forEach((groupEl) => {
+      const collapsed = navState[groupEl.dataset.navGroup] === true;
+      setNavGroupExpanded(groupEl, !collapsed, false);
+      const toggle = groupEl.querySelector('.nav-group-toggle');
+      if (toggle && !toggle.dataset.bound) {
+        toggle.dataset.bound = 'true';
+        toggle.addEventListener('click', () => setNavGroupExpanded(groupEl, groupEl.dataset.expanded !== 'true'));
+        toggle.addEventListener('keydown', (event) => {
+          if (event.key === 'ArrowRight') {
+            event.preventDefault();
+            setNavGroupExpanded(groupEl, true);
+            groupEl.querySelector('[data-route]')?.focus();
+          } else if (event.key === 'ArrowLeft') {
+            event.preventDefault();
+            setNavGroupExpanded(groupEl, false);
+          } else if (event.key === 'Escape') {
+            event.preventDefault();
+            setNavGroupExpanded(groupEl, false);
+            toggle.focus();
+          }
+        });
+      }
+    });
+    const buttons = Array.from(document.querySelectorAll('button[data-route]'));
+    buttons.forEach((button, index) => {
+      if (button.dataset.keyboardBound) return;
+      button.dataset.keyboardBound = 'true';
+      button.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape') {
+          const group = button.closest('.nav-group');
+          const toggle = group && group.querySelector('.nav-group-toggle');
+          if (group && toggle) {
+            event.preventDefault();
+            setNavGroupExpanded(group, false);
+            toggle.focus();
+          }
+        } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          event.preventDefault();
+          const step = event.key === 'ArrowDown' ? 1 : -1;
+          const nextIndex = navigationModel && navigationModel.nextNavIndex
+            ? navigationModel.nextNavIndex(index, buttons.length, event.key)
+            : (index + step + buttons.length) % buttons.length;
+          buttons[nextIndex].focus();
+        }
+      });
+    });
+  }
+
+  function updateBreadcrumb(routeId, scanId) {
+    const info = ROUTE_GROUP_MAP[routeId] || ROUTE_GROUP_MAP.portal;
+    if (breadcrumbGroup) breadcrumbGroup.textContent = info.label;
+    if (breadcrumbView) breadcrumbView.textContent = info.view;
+    const safeScanId = navigationModel && navigationModel.safeScanId
+      ? navigationModel.safeScanId(scanId)
+      : (typeof scanId === 'string' && /^[A-Za-z0-9._-]+$/.test(scanId) ? scanId : '');
+    if (breadcrumbScan) breadcrumbScan.textContent = safeScanId ? `Scan ${safeScanId}` : '';
+    if (breadcrumbScanWrap) breadcrumbScanWrap.hidden = !safeScanId;
+  }
 
   function updateNavCount(route, count) {
     const btn = document.querySelector(`button.history-btn[data-route="${route}"]`);
@@ -116,6 +225,15 @@
       badge.textContent = String(num);
       badge.hidden = num <= 0;
     }
+    const group = btn.closest('.nav-group');
+    const warning = group && group.querySelector('[data-nav-warning-badge]');
+    if (warning) {
+      const current = warningCount(group);
+      const next = Math.max(current, num);
+      warning.textContent = String(next);
+      warning.dataset.visible = String(next > 0);
+      if (next > 0) setNavGroupExpanded(group, true, false);
+    }
   }
 
   function updateNavCounts(counts) {
@@ -123,6 +241,12 @@
       updateNavCount('findings', 0);
       updateNavCount('crawl', 0);
       updateNavCount('traffic', 0);
+      document.querySelectorAll('[data-nav-warning-badge]').forEach((badge) => {
+        badge.textContent = '0';
+        badge.dataset.visible = 'false';
+        const group = badge.closest('.nav-group');
+        if (group) group.dataset.warningCount = '0';
+      });
       return;
     }
     if (counts.findings !== undefined || counts.findings_count !== undefined || counts.findingsCount !== undefined || counts.total_findings !== undefined) {
@@ -146,6 +270,7 @@
       viewGroupBadge.textContent = groupInfo.label;
       viewGroupBadge.setAttribute('data-group', groupInfo.group);
     }
+    updateBreadcrumb(routeId, getActiveScanId());
 
     let activeGroupEl = null;
     document.querySelectorAll('[data-route]').forEach((button) => {
@@ -273,6 +398,7 @@
       else context.innerHTML = '';
       context.textContent = '';
       updateNavCounts(null);
+      updateBreadcrumb(parseRoute(global.location.hash)?.id || 'portal', '');
       return;
     }
     updateNavCounts(state);
@@ -509,6 +635,7 @@
       context.appendChild(bar);
     }
     barView = { scanId, execState, freshness: state.freshness || null, stored: isStored ? input : null };
+    updateBreadcrumb(parseRoute(global.location.hash)?.id || 'portal', scanId || getActiveScanId() || '');
     refreshStreamBadges();
   }
 
@@ -1195,6 +1322,7 @@
       }
     });
   });
+  initializeNavGroups();
   global.addEventListener('hashchange', renderRoute);
   global.addEventListener('pagehide', () => {
     global.removeEventListener('hashchange', renderRoute);
