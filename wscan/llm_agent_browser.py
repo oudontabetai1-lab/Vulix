@@ -932,6 +932,7 @@ class AgentBrowserScanner:
         agent_vision: str = "auto",
         agent_jit_context: bool = False,
         information_gain_shadow: bool = False,
+        grounding_tools: bool = False,
     ):
         # CDP / SecurityWatchdog が scheme 無し URL を拒否するため補完する。
         raw_target_url = str(target_url or "").strip()
@@ -945,6 +946,7 @@ class AgentBrowserScanner:
         self.agent_vision = agent_vision
         self.agent_jit_context = bool(agent_jit_context)
         self.information_gain_shadow = bool(information_gain_shadow)
+        self.grounding_tools = bool(grounding_tools)
         decide_agent_vision(agent_vision)
         self.llm_provider = llm_provider
         self.llm_model = llm_model
@@ -2135,6 +2137,15 @@ class AgentBrowserScanner:
                 agent_kwargs["sensitive_data"] = sensitive_data
             controller = _build_agent_controller(Controller)
             agent_kwargs["controller"] = controller
+            if self.grounding_tools:
+                from wscan.agent_grounding_tools import (
+                    GroundingDispatcher,
+                    register_grounding_controller_actions,
+                )
+                register_grounding_controller_actions(
+                    controller,
+                    GroundingDispatcher(scope_policy=self._network_guard_policy),
+                )
             if self._harness:
                 agent_kwargs["register_should_stop_callback"] = self._harness_should_stop
                 from wscan.agent_scanner_tools import AgentScannerTools

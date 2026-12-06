@@ -18,6 +18,7 @@ tests/benchmarks/test_scanner_executor_e2e.py # excluded from required CI select
 tests/benchmarks/test_scorecard_math.py # excluded from required CI selection
 tests/test_account_session_signature.py # excluded from required CI selection
 tests/test_action_plan.py # excluded from required CI selection
+tests/test_agent_grounding_tools.py # excluded from required CI selection; deterministic opt-in grounding tools run in the dedicated test command
 tests/test_action_plan_verification_state.py # excluded from required CI selection
 tests/test_adaptive_checkpoint_retry.py # excluded from required CI selection
 tests/test_adaptive_mutation.py # excluded from required CI selection
