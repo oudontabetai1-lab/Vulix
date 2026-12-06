@@ -317,14 +317,14 @@ class AgentWorkItem:
         if isinstance(role, str):
             try:
                 values["role"] = AgentRole(role)
-            except ValueError:
-                values["role"] = AgentRole.EXPLORER
+            except ValueError as exc:
+                raise ValueError(f"invalid work item role: {role}") from exc
         status = values.get("status", "planned")
         if isinstance(status, str):
             try:
                 values["status"] = WorkStatus(status)
-            except ValueError:
-                values["status"] = WorkStatus.PLANNED
+            except ValueError as exc:
+                raise ValueError(f"invalid work item status: {status}") from exc
         evidence_ids = values.get("evidence_ids", ())
         if isinstance(evidence_ids, (list, tuple)):
             values["evidence_ids"] = tuple(str(x) for x in evidence_ids)
@@ -366,6 +366,10 @@ class AgentRunSpec:
     def __post_init__(self) -> None:
         if self.max_steps < 1:
             raise ValueError("max_steps must be at least 1")
+        if not str(self.provider).strip():
+            raise ValueError("provider must be configured explicitly")
+        if not str(self.model).strip():
+            raise ValueError("model must be configured explicitly")
         if self.proxy:
             object.__setattr__(
                 self, "proxy", normalize_proxy_endpoint(self.proxy)
@@ -697,6 +701,8 @@ class AgentHarness:
         self._last_signature = None
         self._last_episode_id = None
         self._same_signature_count = 0
+        self._episode_local_steps: dict[str, int] = {}
+        self._authorized_deterministic_candidate: str | None = None
         self._evidence_failed = False
         self._secret_values = tuple(sorted(
             {str(value) for value in secret_values if str(value)}, key=len, reverse=True
@@ -976,10 +982,22 @@ class AgentHarness:
             self._same_signature_count = 0
             self._last_signature = None
             self._last_episode_id = episode_id
-        global_step = self._base_consumed + max(0, int(local_step))
-        self.state.consumed_steps = min(self.spec.max_steps, max(
-            self.state.consumed_steps, global_step
-        ))
+        local_step = max(0, int(local_step))
+        previous_local_step = self._episode_local_steps.get(episode_id, 0)
+        # browser-use resets its callback counter for every episode.  Charge
+        # only the delta within an episode so the checkpoint budget remains
+        # global across all role episodes and resumed processes.
+        increment = max(1, local_step - previous_local_step)
+        self._episode_local_steps[episode_id] = max(previous_local_step, local_step)
+        if increment > self.remaining_steps:
+            self.state.stop_reason = "budget_exhausted"
+            self.checkpoint()
+            raise ValueError(
+                f"step budget exhausted: requested {increment}, "
+                f"{self.remaining_steps} steps remain"
+            )
+        global_step = self.state.consumed_steps + increment
+        self.state.consumed_steps = global_step
         safe_url = self._redact_runtime(redact_url(str(url or "")))
         proposed = tuple(
             self._redact_runtime(_redact_action(action)) for action in proposed_actions
@@ -1114,6 +1132,13 @@ class AgentHarness:
             safe = self._sanitize_value(dict(hypothesis))
             candidate_id = str(safe.get("candidate_id", ""))
             if candidate_id:
+                # Agent/tool text is never a deterministic oracle.  Only
+                # record_verification(method="deterministic") may authorize
+                # this flag.
+                if safe.get("deterministic_confirmed") is True:
+                    safe["deterministic_confirmed"] = False
+                    if safe.get("source_label") == "agent_deterministic_confirmed":
+                        safe["source_label"] = "agent_unverified"
                 base = existing.get(candidate_id, {})
                 merged = dict(base)
                 merged.update(safe)
@@ -1232,7 +1257,17 @@ class AgentHarness:
                 if dynamic_verified is not None:
                     item["dynamic_verified"] = bool(dynamic_verified)
                 if deterministic_confirmed is not None:
-                    item["deterministic_confirmed"] = bool(deterministic_confirmed)
+                    requested = bool(deterministic_confirmed)
+                    authorized = (
+                        self._authorized_deterministic_candidate == candidate_id
+                        or (
+                            item.get("deterministic_confirmed") is True
+                            and item.get("source_label") == "agent_deterministic_confirmed"
+                        )
+                    )
+                    item["deterministic_confirmed"] = requested and authorized
+                    if requested and not authorized and source_label == "agent_deterministic_confirmed":
+                        source_label = "agent_unverified"
                 if source_label:
                     item["source_label"] = str(source_label)
                 elif item.get("deterministic_confirmed"):
@@ -1289,6 +1324,14 @@ class AgentHarness:
         status: str = "ok",
         error: str = "",
     ) -> AgentLLMCallRecord:
+        if provider and str(provider) != self.spec.provider:
+            raise ValueError(
+                f"LLM provider mismatch: expected {self.spec.provider}, got {provider}"
+            )
+        if model and str(model) != self.spec.model:
+            raise ValueError(
+                f"LLM model mismatch: expected {self.spec.model}, got {model}"
+            )
         call_id = f"llm-{secrets.token_hex(8)}"
         corr_id = str(correlation_id or step_id or call_id)
         safe_error = _redact_bounded(self._redact_runtime(str(error))) if error else ""
@@ -1379,6 +1422,9 @@ class AgentHarness:
         safe_evidence = tuple(dict.fromkeys(
             self._redact_runtime(str(e)) for e in evidence_ids if str(e)
         ))
+        deterministic_ok = str(method or "dynamic_replay") == "deterministic" and bool(reproduced)
+        if deterministic_confirmed and not deterministic_ok:
+            safe_reason = safe_reason or "dynamic verification cannot establish deterministic confirmation"
         record = AgentVerificationRecord(
             verification_id=verification_id,
             run_id=self.state.run_id,
@@ -1395,12 +1441,13 @@ class AgentHarness:
             method=str(method or "dynamic_replay"),
             evidence_ids=safe_evidence,
             rejection_reason=safe_reason,
-            deterministic_confirmed=bool(deterministic_confirmed),
+            deterministic_confirmed=deterministic_ok,
             binding=dict(binding or {}),
             binding_digest=str(binding_digest or ""),
             timestamp=time.time(),
         )
         self._append_jsonl(self.verification_results_path, record.to_dict())
+        self._authorized_deterministic_candidate = str(candidate_id) if deterministic_ok else None
         try:
             self.update_hypothesis(
                 candidate_id,
@@ -1408,10 +1455,12 @@ class AgentHarness:
                 rejection_reason=safe_reason,
                 evidence_ids=safe_evidence,
                 dynamic_verified=bool(reproduced) if method == "dynamic_replay" else None,
-                deterministic_confirmed=bool(deterministic_confirmed) or (method == "deterministic" and reproduced),
+                deterministic_confirmed=deterministic_ok,
             )
         except KeyError:
             pass
+        finally:
+            self._authorized_deterministic_candidate = None
         return record
 
     def record_dispatch_event(
