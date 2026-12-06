@@ -754,3 +754,59 @@ def test_phase_transitions_allow_dynamic_replan_and_reject_invalid(tmp_path):
     # 通常実行中の INITIALIZING への逆行は拒否
     with pytest.raises(ValueError, match="Invalid phase transition"):
         harness.set_phase(AgentPhase.INITIALIZING)
+
+
+def test_step_budget_is_global_across_episode_counters(tmp_path):
+    harness = AgentHarness(tmp_path, spec(max_steps=3))
+    harness.record_step(
+        episode_id="episode-a", local_step=1, url="http://fixture.test/a",
+        proposed_actions=[], executed_actions=[],
+    )
+    harness.record_step(
+        episode_id="episode-b", local_step=1, url="http://fixture.test/b",
+        proposed_actions=[], executed_actions=[],
+    )
+    harness.record_step(
+        episode_id="episode-a", local_step=2, url="http://fixture.test/a",
+        proposed_actions=[], executed_actions=[],
+    )
+    assert harness.state.consumed_steps == 3
+    with pytest.raises(ValueError, match="step budget exhausted"):
+        harness.record_step(
+            episode_id="episode-b", local_step=2, url="http://fixture.test/b",
+            proposed_actions=[], executed_actions=[],
+        )
+    assert harness.state.stop_reason == "budget_exhausted"
+
+
+def test_checkpoint_rejects_unknown_work_status(tmp_path):
+    harness = AgentHarness(tmp_path, spec())
+    item = harness.enqueue(AgentRole.EXPLORER, "http://fixture.test")
+    data = json.loads(harness.state_path.read_text())
+    data["work_queue"][0]["status"] = "not-a-status"
+    harness.state_path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="invalid work item status"):
+        AgentHarness(tmp_path, spec(), resume=True)
+
+
+def test_llm_call_rejects_provider_or_model_drift(tmp_path):
+    harness = AgentHarness(tmp_path, spec())
+    with pytest.raises(ValueError, match="provider mismatch"):
+        harness.record_llm_call(provider="different-provider")
+    with pytest.raises(ValueError, match="model mismatch"):
+        harness.record_llm_call(model="different-model")
+
+
+def test_dynamic_verification_cannot_promote_deterministic_confirmation(tmp_path):
+    harness = AgentHarness(tmp_path, spec())
+    harness.note_hypotheses([{"candidate_id": "candidate-1", "status": "proposed"}])
+    record = harness.record_verification(
+        "candidate-1",
+        reproduced=True,
+        method="dynamic_replay",
+        deterministic_confirmed=True,
+    )
+    assert record.deterministic_confirmed is False
+    candidate = harness.state.hypotheses[0]
+    assert candidate["deterministic_confirmed"] is False
+    assert candidate["source_label"] == "agent_dynamic_verified"
