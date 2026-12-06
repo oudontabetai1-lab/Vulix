@@ -335,6 +335,18 @@
     };
   }
 
+  function deriveFindingsState({ loading = false, unavailable = false, findings = [], status = '' } = {}) {
+    if (loading) return { state: 'loading', reason: '検出結果を読み込み中です。' };
+    if (unavailable) return { state: 'unavailable', reason: '検出結果を取得できないため閲覧できません。' };
+    if (Array.isArray(findings) && findings.length === 0) {
+      const normalized = String(status || '').toLowerCase();
+      return normalized === 'done'
+        ? { state: 'empty', reason: 'このスキャンで検出された脆弱性はありません（0 件）。' }
+        : { state: 'empty', reason: '検出は 0 件ですが、スキャンが完了していない可能性があります。' };
+    }
+    return { state: 'ready', reason: '' };
+  }
+
   /**
    * Find a finding by its ID (id, finding_id, findingKey, or index).
    */
@@ -1107,6 +1119,7 @@
 
       // データ取得不能なときは「0 件の正常空」を偽らない（状態バナーのみを表示する）
       if (findingsUnavailable) {
+        dom.listStatus.dataset.state = 'unavailable';
         dom.countSummary.textContent = '—';
         dom.listContent.replaceChildren();
         renderDetail(null);
@@ -1119,6 +1132,7 @@
       if (allFindings.length === 0) {
         const empty = document.createElement('div');
         empty.className = 'findings-empty-state';
+        empty.dataset.state = 'empty';
         // 0 件は「安全」でも「全部検査した」でもないので、スキャン状態と併せて示す。
         const status = (backendMeta && backendMeta.status) || '';
         const label = global.VulixHistoryLabels ? global.VulixHistoryLabels.statusLabel(status) : status || '不明';
@@ -1129,6 +1143,8 @@
         renderDetail(null);
         return;
       }
+
+      dom.listStatus.dataset.state = 'ready';
 
       if (filtered.length === 0) {
         const noMatch = document.createElement('div');
@@ -1363,6 +1379,7 @@
       findingsUnavailable = false;
       dom.listStatus.hidden = false;
       dom.listStatus.className = 'ui-status loading';
+      dom.listStatus.dataset.state = 'loading';
       dom.listStatus.textContent = `スキャン (${scanId}) の検出結果を読み込み中…`;
       dom.listContent.replaceChildren();
 
@@ -1376,9 +1393,13 @@
         if (!res.ok || dataUnavailable) {
           dom.listStatus.hidden = false;
           dom.listStatus.className = dataUnavailable ? 'ui-status unavailable' : 'ui-status error';
-          dom.listStatus.textContent = dataUnavailable
-            ? 'このスキャンの検出結果データは利用できません（evidence.json が存在しないか、読み取れません）。'
-            : '検出結果エンドポイントとの通信に失敗しました。';
+          const reason = dataUnavailable && res.data && (res.data.findings_reason || res.data.error);
+          dom.listStatus.textContent = reason
+            ? `検出結果を閲覧できません: ${redactDisplayText(String(reason))}`
+            : dataUnavailable
+              ? 'このスキャンの検出結果データは利用できません（evidence.json が存在しないか、読み取れません）。'
+              : '検出結果エンドポイントとの通信に失敗しました。';
+          dom.listStatus.dataset.state = 'unavailable';
           allFindings = [];
           backendMeta = null;
           findingsUnavailable = true;
@@ -1390,6 +1411,7 @@
 
         allFindings = Array.isArray(res.data.findings) ? res.data.findings : [];
         backendMeta = res.data;
+        dom.listStatus.dataset.state = allFindings.length ? 'ready' : 'empty';
         updateTypeFilterOptions(allFindings);
 
         if (targetFindingId) {
@@ -1414,6 +1436,7 @@
         dom.listStatus.hidden = false;
         dom.listStatus.className = 'ui-status error';
         dom.listStatus.textContent = '検出結果エンドポイントとの通信に失敗しました。';
+        dom.listStatus.dataset.state = 'unavailable';
         renderDetail(null);
       }
     }
@@ -1464,6 +1487,7 @@
       }
       dom.listStatus.hidden = false;
       dom.listStatus.className = 'ui-status loading';
+      dom.listStatus.dataset.state = 'loading';
       dom.listStatus.textContent = 'スキャン履歴を確認中…';
 
       try {
@@ -1515,6 +1539,7 @@
       } catch (err) {
         dom.listStatus.className = 'ui-status error';
         dom.listStatus.textContent = 'スキャン一覧の読み込みに失敗しました。';
+        dom.listStatus.dataset.state = 'unavailable';
       }
     }
 
@@ -1638,6 +1663,7 @@
     findFindingById: findFindingById,
     parseFindingDeepLink: parseFindingDeepLink,
     buildFindingHash: buildFindingHash,
+    deriveFindingsState: deriveFindingsState,
     buildCrawlLink: buildCrawlLink,
     buildTrafficLink: buildTrafficLink,
     resolveFindingActions: resolveFindingActions,

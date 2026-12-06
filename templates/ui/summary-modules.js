@@ -3,7 +3,13 @@
   'use strict';
 
   const el = (tag, text, cls) => { const node = document.createElement(tag); if (text !== undefined) node.textContent = text; if (cls) node.className = cls; return node; };
-  const setAttr = (node, k, v) => { if (typeof node.setAttribute === 'function') node.setAttribute(k, v); };
+  const setAttr = (node, k, v) => {
+    if (typeof node.setAttribute === 'function') node.setAttribute(k, v);
+    else {
+      node.attributes = node.attributes || {};
+      node.attributes[k] = String(v);
+    }
+  };
   const button = (text, action) => { const node = el('button', text, 'history-btn'); node.type = 'button'; node.addEventListener('click', action); return node; };
   const cell = (row, value, cls) => row.appendChild(el('td', value, cls));
   const knownCount = (value) => typeof value === 'number' && Number.isFinite(value) ? String(value) : '未取得';
@@ -11,6 +17,14 @@
   // （scanning 等）をそのまま見せない。
   const historyLabels = global.VulixHistoryLabels;
   const statusLabel = (value) => historyLabels.statusLabel(value);
+  const canViewFindings = (scan) => {
+    if (!scan || typeof scan !== 'object' || !scan.id) return false;
+    if (scan.findings_available === false) return false;
+    const status = String(scan.status || '').toLowerCase();
+    if (['error', 'failed'].includes(status) && typeof scan.findings_count !== 'number') return false;
+    return typeof scan.findings_count === 'number' || ['done', 'scanning', 'aborted', 'incomplete', 'interrupted'].includes(status);
+  };
+  const findingsHref = (scanId) => `#/findings?scan=${encodeURIComponent(String(scanId))}`;
   const findingsLabel = (scan) => {
     const count = knownCount(scan.findings_count);
     if (count === '未取得') return count;
@@ -45,6 +59,12 @@
         cell(row, findingsLabel(scan));
         cell(row, statusLabel(scan.status));
         const actions = el('td');
+        if (canViewFindings(scan)) {
+          const results = el('a', '結果を見る', 'history-btn primary');
+          results.href = findingsHref(scan.id);
+          setAttr(results, 'aria-label', `Scan ${String(scan.id)} の結果を見る`);
+          actions.append(results);
+        }
         if (scan.report_available && scan.id) { const report = el('a', 'レポート', 'history-btn'); report.href = `/reports/${encodeURIComponent(scan.id)}/report.html`; report.target = '_blank'; report.rel = 'noopener noreferrer'; actions.append(report); }
         if (scan.id) { const zip = el('a', 'ZIP', 'history-btn'); zip.href = `/api/v1/scans/${encodeURIComponent(scan.id)}/download`; actions.append(zip); }
         if (scan.id) actions.append(button('差分', () => showDiff(scan.id)));
@@ -109,5 +129,5 @@
     };
     return [portal, history, audit];
   }
-  global.VulixSummaryModules = { createSummaryModules, knownCount, validIp };
+  global.VulixSummaryModules = { createSummaryModules, knownCount, validIp, canViewFindings, findingsHref };
 })(typeof window !== 'undefined' ? window : globalThis);
