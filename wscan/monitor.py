@@ -1100,6 +1100,17 @@ class MonitorServer:
             from wscan.capability_manifest import get_capability_manifest
             return JSONResponse(get_capability_manifest())
 
+        @app.get("/api/ui/feature-viewer-registry")
+        @app.get("/api/v1/ui/feature-viewer-registry")
+        async def api_ui_feature_viewer_registry():
+            """Return the read-only UI feature and evidence viewer projection."""
+            from wscan.plugin_sdk import PluginRegistry
+            from wscan.ui_registry import build_ui_capability_manifest
+            registry = PluginRegistry()
+            registry.register_builtin_scanners()
+            registry.register_builtin_agent_tools()
+            return JSONResponse(build_ui_capability_manifest(registry))
+
         @app.post("/api/auto-config")
         async def api_auto_config(request: Request):
             """自然言語の説明からスキャン設定を生成するHTTPエンドポイント。"""
