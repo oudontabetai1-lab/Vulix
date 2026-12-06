@@ -1,0 +1,264 @@
+/* Typed non-check context help metadata and shared accessible popover. */
+(function (global) {
+  'use strict';
+
+  const HELP_METADATA_VERSION = '1.0';
+  const SCREENS = new Set(['portal', 'setup', 'monitor', 'findings', 'crawl_traffic', 'skills_settings', 'shell']);
+  const PRIORITIES = new Set(['P1', 'P2', 'P3']);
+  const CAPABILITY_STATES = new Set(['available', 'unavailable', 'unsupported', 'not_implemented', 'prerequisite_missing']);
+  const SENSITIVE_KEY = /(?:token|secret|password|cookie|authorization|api[_-]?key)/i;
+  const SAFE_DOC_URL = /^(?:https:\/\/|\/(?!\/))[^\s"'<>]*$/i;
+
+  const ITEMS = [
+    ['portal.scan_id', 'portal', 'P1', 'Current scan identity', 'Scan identifiers keep live and saved views attached to one execution.'],
+    ['portal.progress_denominator', 'portal', 'P1', 'Progress denominator', 'Progress is measured against the work known to the current plan.'],
+    ['portal.confirmed_vs_total_findings', 'portal', 'P1', 'Confirmed vs total findings', 'Total findings include items still awaiting verification.'],
+    ['portal.latest_vs_history', 'portal', 'P1', 'Latest vs history', 'Latest is the current result; history contains prior saved scans.'],
+    ['setup.scan_mode', 'setup', 'P1', 'Scan mode', 'Normal, Agent, and Hybrid modes have different execution and evidence expectations.'],
+    ['setup.scope_and_exclusions', 'setup', 'P1', 'Scope and exclusions', 'Scope defines where active tests may run and which areas remain access-only.'],
+    ['setup.auth_configured_vs_authenticated', 'setup', 'P1', 'Configured vs authenticated', 'Configured credentials are inputs; authenticated means the target accepted them.'],
+    ['setup.preflight_readiness', 'setup', 'P1', 'Preflight readiness', 'Readiness reports whether prerequisites are known before execution starts.'],
+    ['setup.concurrency_and_limits', 'setup', 'P1', 'Concurrency and limits', 'Limits balance completion time, target load, and scan budget.'],
+    ['monitor.scan_state_vs_ws_state', 'monitor', 'P1', 'Scan state vs connection state', 'Backend execution and dashboard WebSocket state are independent.'],
+    ['monitor.eta_uncertainty', 'monitor', 'P1', 'ETA uncertainty', 'An ETA is an estimate and can change as the plan and throughput change.'],
+    ['monitor.pause_resume_stop', 'monitor', 'P1', 'Pause, resume, and stop', 'Controls affect execution lifecycle and do not imply that a connection is healthy.'],
+    ['monitor.partial_or_unexecuted', 'monitor', 'P1', 'Partial or unexecuted work', 'Unexecuted work is not evidence that the target is safe.'],
+    ['findings.severity_confidence_verification', 'findings', 'P1', 'Severity, confidence, and verification', 'These are separate dimensions and should not be read as interchangeable.'],
+    ['findings.hypothesis_vs_confirmed', 'findings', 'P1', 'Hypothesis vs confirmed', 'Agent hypotheses remain visible while confirmed findings have reproducible evidence.'],
+    ['findings.reverify_and_evidence', 'findings', 'P1', 'Reverify and evidence', 'Reverification adds current evidence and can change the displayed verification state.'],
+    ['crawl.scope_and_auth_boundary', 'crawl_traffic', 'P1', 'Crawl scope and auth boundary', 'Crawl reachability and authentication boundaries determine what can be observed.'],
+    ['traffic.empty_vs_failed_capture', 'crawl_traffic', 'P1', 'Empty vs failed capture', 'No captured traffic is different from a capture that failed to execute.'],
+    ['skills.available_enabled_executed', 'skills_settings', 'P1', 'Available, enabled, and executed', 'A skill may be declared available without being enabled or run.'],
+    ['settings.secret_scope_and_audit', 'skills_settings', 'P1', 'Secret scope and audit', 'Secrets are scoped to execution and are redacted from explanatory UI.'],
+    ['shell.navigation_groups', 'shell', 'P1', 'Navigation groups', 'Navigation groups organize views without changing scan scope.'],
+    ['shell.active_scan_context', 'shell', 'P1', 'Active scan context', 'The shell context identifies which scan the current view describes.'],
+  ];
+
+  function localeEntry(label, description, lang) {
+    const suffix = lang === 'en' ? '' : '。';
+    return {
+      label,
+      short_description: description,
+      purpose: description + suffix,
+      effect_or_scope: lang === 'en' ? 'Applies only to the current view and execution context.' : '現在の画面と実行コンテキストに適用されます。',
+      prerequisites: lang === 'en' ? 'Use the current scan context and its declared runtime status.' : '現在のスキャンコンテキストと実行時ステータスを確認してください。',
+      risk_and_caveats: lang === 'en' ? 'Unavailable or incomplete state must not be interpreted as safe.' : '利用不可または未完了の状態を安全と解釈しないでください。',
+      status_meanings: lang === 'en' ? 'available means usable; other states explain why it is not ready.' : 'available は利用可能、それ以外は利用できない理由を示します。',
+      related_help_ids: [],
+      docs_url: '/docs/ui-context-help-inventory.md',
+    };
+  }
+
+  const HELP_METADATA = Object.freeze(ITEMS.reduce((out, [id, screen, priority, label, description]) => {
+    out[id] = Object.freeze({
+      help_id: id,
+      screen,
+      target_key: id,
+      priority,
+      placement_reason: 'Place beside the corresponding non-check label, status, or control.',
+      locales: {
+        ja: localeEntry(label, description, 'ja'),
+        en: localeEntry(label, description, 'en'),
+      },
+    });
+    return out;
+  }, {}));
+
+  const FALLBACK = {
+    ja: { label: '説明準備中', short_description: 'この項目の説明は準備中です。' },
+    en: { label: 'Help details are being prepared', short_description: 'Help details are being prepared.' },
+  };
+
+  function redact(value, key) {
+    if (key && SENSITIVE_KEY.test(String(key))) return '[redacted]';
+    if (Array.isArray(value)) return value.map(item => redact(item, ''));
+    if (value && typeof value === 'object') {
+      const clean = {};
+      Object.keys(value).forEach(name => { clean[name] = redact(value[name], name); });
+      return clean;
+    }
+    if (typeof value === 'string' && /(?:bearer\s+|basic\s+)/i.test(value)) return '[redacted]';
+    return value;
+  }
+
+  function localeFor(locale) {
+    return String(locale || 'ja').toLowerCase().startsWith('en') ? 'en' : 'ja';
+  }
+
+  function validDocsUrl(url) {
+    return url === undefined || url === null || (typeof url === 'string' && SAFE_DOC_URL.test(url));
+  }
+
+  function validateHelpRegistry(registry, options) {
+    const source = registry || HELP_METADATA;
+    const errors = [];
+    const entries = Array.isArray(source) ? source : Object.values(source);
+    const ids = new Set();
+    const scannerIds = new Set((options && options.scannerCheckIds) || []);
+    entries.forEach(entry => {
+      if (!entry || typeof entry !== 'object') { errors.push('invalid_entry'); return; }
+      if (ids.has(entry.help_id)) errors.push('duplicate_help_id:' + entry.help_id);
+      ids.add(entry.help_id);
+      if (!SCREENS.has(entry.screen)) errors.push('invalid_screen:' + entry.help_id);
+      if (!PRIORITIES.has(entry.priority)) errors.push('invalid_priority:' + entry.help_id);
+      if (!entry.placement_reason) errors.push('missing_placement_reason:' + entry.help_id);
+      if (scannerIds.has(entry.help_id) || scannerIds.has(entry.target_key)) errors.push('scanner_overlap:' + entry.help_id);
+      ['ja', 'en'].forEach(lang => {
+        const loc = entry.locales && entry.locales[lang];
+        if (!loc || !loc.label || !loc.short_description || !loc.purpose || !loc.effect_or_scope ||
+            !loc.prerequisites || !loc.risk_and_caveats || !loc.status_meanings) errors.push('invalid_locale:' + entry.help_id + ':' + lang);
+        if (loc && !validDocsUrl(loc.docs_url)) errors.push('unsafe_docs_url:' + entry.help_id + ':' + lang);
+      });
+    });
+    entries.forEach(entry => {
+      const related = entry && entry.locales && entry.locales.ja && entry.locales.ja.related_help_ids;
+      (Array.isArray(related) ? related : []).forEach(id => { if (!ids.has(id)) errors.push('broken_related_help_id:' + id); });
+    });
+    return errors;
+  }
+
+  function resolveContextHelp(helpId, options) {
+    const opts = options || {};
+    const locale = localeFor(opts.locale);
+    const entry = HELP_METADATA[helpId];
+    const staticCopy = entry && entry.locales[locale] ? entry.locales[locale] : FALLBACK[locale];
+    const runtime = {
+      capabilityStatus: CAPABILITY_STATES.has(opts.capabilityStatus) ? opts.capabilityStatus : 'unavailable',
+      unavailableReason: redact(opts.unavailableReason, 'reason') || '',
+      effectiveValue: redact(opts.effectiveValue, 'effectiveValue'),
+      mode: redact(opts.mode, 'mode'),
+      state: redact(opts.runtimeState || {}, 'runtimeState'),
+    };
+    return {
+      help_id: entry ? entry.help_id : String(helpId || ''),
+      screen: entry ? entry.screen : 'shell',
+      target_key: entry ? entry.target_key : String(helpId || ''),
+      priority: entry ? entry.priority : 'P3',
+      label: staticCopy.label,
+      short_description: staticCopy.short_description,
+      purpose: staticCopy.purpose,
+      effect_or_scope: staticCopy.effect_or_scope,
+      prerequisites: staticCopy.prerequisites,
+      risk_and_caveats: staticCopy.risk_and_caveats,
+      status_meanings: staticCopy.status_meanings,
+      related_help_ids: staticCopy.related_help_ids || [],
+      docs_url: validDocsUrl(staticCopy.docs_url) ? staticCopy.docs_url : undefined,
+      runtime,
+      isFallback: !entry,
+    };
+  }
+
+  function element(doc, tag, text) {
+    const node = doc.createElement(tag);
+    if (text !== undefined) node.textContent = String(text);
+    return node;
+  }
+
+  function createContextHelpTrigger(doc, helpId, options) {
+    const opts = options || {};
+    const button = element(doc, 'button', 'i');
+    button.type = 'button';
+    button.className = 'context-help-trigger';
+    button.setAttribute('aria-label', (resolveContextHelp(helpId, opts).label || 'Help') + ' の説明');
+    button.setAttribute('data-context-help-id', helpId);
+    button.title = resolveContextHelp(helpId, opts).short_description;
+    button.addEventListener('click', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (typeof button._openContextHelp === 'function') button._openContextHelp(true);
+    });
+    button.addEventListener('keydown', event => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        event.stopPropagation();
+        if (typeof button._openContextHelp === 'function') button._openContextHelp(true);
+      }
+    });
+    button.addEventListener('mouseenter', () => {
+      if (typeof button._openContextHelp === 'function') button._openContextHelp(false);
+    });
+    button.addEventListener('focus', () => {
+      if (typeof button._openContextHelp === 'function') button._openContextHelp(false);
+    });
+    return button;
+  }
+
+  function attachContextHelp(root, options) {
+    if (!root || typeof root.querySelectorAll !== 'function') return [];
+    const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    if (!doc) return [];
+    const opts = options || {};
+    const buttons = [];
+    const closeCurrent = () => {
+      if (doc.__vulixContextHelpClose) doc.__vulixContextHelpClose();
+    };
+    root.querySelectorAll('[data-context-help]').forEach(host => {
+      if (host.querySelector && host.querySelector('.context-help-trigger')) return;
+      const id = host.getAttribute('data-context-help');
+      if (!id) return;
+      const trigger = createContextHelpTrigger(doc, id, opts);
+      const open = pinned => {
+        closeCurrent();
+        const context = resolveContextHelp(id, opts);
+        const dialogId = 'context-help-' + Math.random().toString(36).slice(2);
+        const popover = element(doc, 'aside');
+        popover.className = 'context-help-popover';
+        popover.id = dialogId;
+        popover.setAttribute('role', pinned ? 'dialog' : 'tooltip');
+        popover.setAttribute('aria-label', context.label);
+        const heading = element(doc, 'h3', context.label);
+        const summary = element(doc, 'p', context.short_description);
+        popover.append(heading, summary);
+        if (pinned) {
+          [['purpose', context.purpose], ['effect_or_scope', context.effect_or_scope], ['prerequisites', context.prerequisites],
+            ['risk_and_caveats', context.risk_and_caveats], ['status_meanings', context.status_meanings]].forEach(([key, value]) => {
+            const section = element(doc, 'section');
+            section.append(element(doc, 'strong', key), element(doc, 'p', value));
+            popover.appendChild(section);
+          });
+          const close = element(doc, 'button', opts.locale === 'en' ? 'Close' : '閉じる');
+          close.type = 'button';
+          close.className = 'context-help-close';
+          close.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); closePopover(); });
+          popover.appendChild(close);
+        }
+        const hostParent = host.parentElement || doc.body;
+        hostParent.appendChild(popover);
+        trigger.setAttribute('aria-controls', dialogId);
+        trigger.setAttribute('aria-describedby', dialogId);
+        trigger.setAttribute('aria-expanded', 'true');
+        let closed = false;
+        const closePopover = () => {
+          if (closed) return;
+          closed = true;
+          if (popover.remove) popover.remove();
+          doc.removeEventListener('pointerdown', outside);
+          doc.removeEventListener('keydown', escape);
+          trigger.setAttribute('aria-expanded', 'false');
+          trigger.focus();
+          if (doc.__vulixContextHelpClose === closePopover) doc.__vulixContextHelpClose = null;
+        };
+        const outside = event => {
+          if (!popover.contains(event.target) && event.target !== trigger) closePopover();
+        };
+        const escape = event => { if (event.key === 'Escape') closePopover(); };
+        doc.addEventListener('pointerdown', outside);
+        doc.addEventListener('keydown', escape);
+        popover.closeContextHelp = closePopover;
+        doc.__vulixContextHelpClose = closePopover;
+        if (pinned && close.focus) close.focus();
+      };
+      trigger._openContextHelp = open;
+      host.appendChild(trigger);
+      buttons.push(trigger);
+    });
+    return buttons;
+  }
+
+  const exported = {
+    HELP_METADATA_VERSION, HELP_METADATA, validateHelpRegistry, resolveContextHelp,
+    createContextHelpTrigger, attachContextHelp, redact,
+  };
+  if (typeof module !== 'undefined' && module.exports) module.exports = exported;
+  global.VulixContextHelp = exported;
+})(typeof window !== 'undefined' ? window : globalThis);

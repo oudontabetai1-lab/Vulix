@@ -416,21 +416,21 @@
       <div class="brand"><img src="/ui/vulix-logo-mark.png" alt="Vulix">Vulix</div>
       <nav aria-label="Application">
         <div class="nav-group" role="group" data-nav-group="overview" aria-labelledby="nav-group-overview">
-          <div class="nav-group-heading"><div class="nav-group-label" id="nav-group-overview">概要</div><button class="nav-group-toggle" type="button" aria-label="概要を折りたたむ" aria-expanded="true" aria-controls="nav-items-overview"><span class="nav-group-chevron" aria-hidden="true">▾</span></button></div>
+          <div class="nav-group-heading"><div class="nav-group-label" id="nav-group-overview" data-context-help="shell.navigation_groups">概要</div><button class="nav-group-toggle" type="button" aria-label="概要を折りたたむ" aria-expanded="true" aria-controls="nav-items-overview"><span class="nav-group-chevron" aria-hidden="true">▾</span></button></div>
           <div class="nav-group-items" id="nav-items-overview">
             <button class="history-btn" type="button" data-route="portal">ポータル</button>
             <button class="history-btn" type="button" data-route="history">スキャン履歴</button>
           </div>
         </div>
         <div class="nav-group" role="group" data-nav-group="scan" aria-labelledby="nav-group-scan">
-          <div class="nav-group-heading"><div class="nav-group-label" id="nav-group-scan">スキャン実行</div><button class="nav-group-toggle" type="button" aria-label="スキャン実行を折りたたむ" aria-expanded="true" aria-controls="nav-items-scan"><span class="nav-group-chevron" aria-hidden="true">▾</span></button></div>
+          <div class="nav-group-heading"><div class="nav-group-label" id="nav-group-scan" data-context-help="shell.navigation_groups">スキャン実行</div><button class="nav-group-toggle" type="button" aria-label="スキャン実行を折りたたむ" aria-expanded="true" aria-controls="nav-items-scan"><span class="nav-group-chevron" aria-hidden="true">▾</span></button></div>
           <div class="nav-group-items" id="nav-items-scan">
             <button class="history-btn" type="button" data-route="setup">Scan Setup</button>
             <button class="history-btn" type="button" data-route="monitor">Monitor</button>
           </div>
         </div>
         <div class="nav-group" role="group" data-nav-group="investigation" aria-labelledby="nav-group-investigation">
-          <div class="nav-group-heading"><div class="nav-group-label" id="nav-group-investigation">結果・調査</div><button class="nav-group-toggle" type="button" aria-label="結果・調査を折りたたむ" aria-expanded="true" aria-controls="nav-items-investigation"><span class="nav-group-warning" data-nav-warning-badge="investigation" aria-label="重要な警告" data-visible="false">0</span><span class="nav-group-chevron" aria-hidden="true">▾</span></button></div>
+          <div class="nav-group-heading"><div class="nav-group-label" id="nav-group-investigation" data-context-help="shell.navigation_groups">結果・調査</div><button class="nav-group-toggle" type="button" aria-label="結果・調査を折りたたむ" aria-expanded="true" aria-controls="nav-items-investigation"><span class="nav-group-warning" data-nav-warning-badge="investigation" aria-label="重要な警告" data-visible="false">0</span><span class="nav-group-chevron" aria-hidden="true">▾</span></button></div>
           <div class="nav-group-items" id="nav-items-investigation">
             <button class="history-btn" type="button" data-route="findings">Findings<span class="nav-count-badge" data-nav-badge="findings" hidden>0</span></button>
             <button class="history-btn" type="button" data-route="crawl">Crawl<span class="nav-count-badge" data-nav-badge="crawl" hidden>0</span></button>
@@ -438,7 +438,7 @@
           </div>
         </div>
         <div class="nav-group" role="group" data-nav-group="operations" aria-labelledby="nav-group-operations">
-          <div class="nav-group-heading"><div class="nav-group-label" id="nav-group-operations">運用・設定</div><button class="nav-group-toggle" type="button" aria-label="運用・設定を折りたたむ" aria-expanded="true" aria-controls="nav-items-operations"><span class="nav-group-chevron" aria-hidden="true">▾</span></button></div>
+          <div class="nav-group-heading"><div class="nav-group-label" id="nav-group-operations" data-context-help="shell.navigation_groups">運用・設定</div><button class="nav-group-toggle" type="button" aria-label="運用・設定を折りたたむ" aria-expanded="true" aria-controls="nav-items-operations"><span class="nav-group-chevron" aria-hidden="true">▾</span></button></div>
           <div class="nav-group-items" id="nav-items-operations">
             <button class="history-btn" type="button" data-route="audit">監査ログ</button>
             <button class="history-btn" type="button" data-route="agent-skills">Agent Skills</button>
@@ -448,7 +448,7 @@
       </nav>
     </aside>
     <main>
-      <header role="banner"><img src="/ui/vulix-logo-mark.png" alt="Vulix" style="width:24px;height:24px;object-fit:contain;border-radius:4px;flex-shrink:0"><nav id="viewBreadcrumb" class="view-breadcrumb" aria-label="現在位置"><span id="breadcrumbGroup">概要</span><span class="breadcrumb-separator" aria-hidden="true">›</span><span id="breadcrumbView">ポータル</span><span id="breadcrumbScanWrap" hidden><span class="breadcrumb-separator" aria-hidden="true">›</span><span id="breadcrumbScan"></span></span></nav><span id="viewGroupBadge" class="view-group-badge">概要</span><strong id="viewTitle">ポータル</strong><span id="scanContext" aria-live="polite"></span></header>
+      <header role="banner"><img src="/ui/vulix-logo-mark.png" alt="Vulix" style="width:24px;height:24px;object-fit:contain;border-radius:4px;flex-shrink:0"><nav id="viewBreadcrumb" class="view-breadcrumb" aria-label="現在位置"><span id="breadcrumbGroup">概要</span><span class="breadcrumb-separator" aria-hidden="true">›</span><span id="breadcrumbView">ポータル</span><span id="breadcrumbScanWrap" hidden><span class="breadcrumb-separator" aria-hidden="true">›</span><span id="breadcrumbScan"></span></span></nav><span id="viewGroupBadge" class="view-group-badge">概要</span><strong id="viewTitle" data-context-help="shell.active_scan_context">ポータル</strong><span id="scanContext" aria-live="polite"></span></header>
       <section id="surface" aria-live="polite">
         <iframe id="monitorFrame" title="Vulix Monitor" hidden></iframe>
         <div id="monitorModule" hidden></div>
@@ -471,6 +471,7 @@
   <script src="/ui/capability-reader.js"></script>
   <script src="/ui/evidence-viewer-registry.js"></script>
   <script src="/ui/check-help.js"></script>
+  <script src="/ui/context-help.js"></script>
   <script src="/ui/feature-viewer-registry.js"></script>
   <script src="/ui/findings-module.js"></script>
   <script src="/ui/crawl-module.js"></script>

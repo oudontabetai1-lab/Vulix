@@ -951,6 +951,7 @@
       titleRow.className = 'findings-detail-title-row';
       const hTitle = document.createElement('h3');
       hTitle.className = 'findings-detail-title';
+      hTitle.setAttribute('data-context-help', 'findings.severity_confidence_verification');
       hTitle.textContent = `${(finding.check_type || 'finding').toUpperCase()} on ${finding.field_name || 'URL'}`;
       titleRow.appendChild(hTitle);
       header.appendChild(titleRow);
@@ -969,6 +970,7 @@
 
       const secondaryGroup = document.createElement('div');
       secondaryGroup.className = 'findings-badge-group findings-badge-group-secondary';
+      secondaryGroup.setAttribute('data-context-help', 'findings.reverify_and_evidence');
       secondaryGroup.dataset.hierarchy = 'secondary';
       const bVerify = document.createElement('span');
       bVerify.className = verify.cls;
