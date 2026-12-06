@@ -7,6 +7,7 @@ import sys
 import tomllib
 
 import yaml
+from packaging.requirements import Requirement
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -228,3 +229,11 @@ def test_default_registry_scanners_declared_in_base_requirements():
                 f"Scanner '{name}' uses package '{pkg}' declared only in optional requirements "
                 f"and not in requirements.txt"
             )
+
+
+def test_base_requirements_exclude_opentelemetry_release_that_breaks_fastapi():
+    lines = (ROOT / 'requirements.txt').read_text().splitlines()
+    line = next(line for line in lines if line.startswith('opentelemetry-api'))
+    specifier = Requirement(line).specifier
+    assert not specifier.contains('1.46.0')
+    assert specifier.contains('1.45.3') and specifier.contains('1.46.1')

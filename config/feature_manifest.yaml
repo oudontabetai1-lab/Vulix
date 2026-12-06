@@ -176,6 +176,13 @@ packages:
     status: declared
     note: Optional feature dependency is explicitly declared; see resolved_gaps for the original inventory
       finding.
+  opentelemetry-api:
+    imports: []
+    requirements:
+    - requirements.txt
+    status: declared
+    note: Declared base dependency; no direct import in wscan/. Excludes a release that breaks fastapi
+      request handling.
   playwright:
     imports:
     - playwright
@@ -392,6 +399,7 @@ features:
     required_pip:
     - playwright
     - fastapi
+    - opentelemetry-api
     - uvicorn
     - websockets
     - pyyaml
