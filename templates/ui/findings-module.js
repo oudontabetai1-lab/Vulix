@@ -73,6 +73,12 @@
     redactText: function (value) { return redactDisplayText(value); },
   };
 
+  function attachFindingsContextHelp(container, options) {
+    if (!container || !global.VulixContextHelp ||
+        typeof global.VulixContextHelp.attachContextHelp !== 'function') return [];
+    return global.VulixContextHelp.attachContextHelp(container, options || {});
+  }
+
   /**
    * Deterministic finding key matching legacy dashboard and backend dedup key.
    * @param {Object} d
@@ -979,6 +985,7 @@
 
       const mutedGroup = document.createElement('div');
       mutedGroup.className = 'findings-badge-group findings-badge-group-muted';
+      mutedGroup.setAttribute('data-context-help', 'findings.hypothesis_vs_confirmed');
       mutedGroup.dataset.hierarchy = 'muted';
       const bReview = document.createElement('span');
       bReview.className = review.cls;
@@ -1130,6 +1137,9 @@
       evSection.appendChild(evContainer);
 
       dom.detailContent.appendChild(evSection);
+      attachFindingsContextHelp(dom.detailContent, {
+        locale: document.documentElement && document.documentElement.lang || 'ja',
+      });
     }
 
     const CHUNK_SIZE = 50;
@@ -1686,6 +1696,7 @@
     redactDisplayUrl: redactDisplayUrl,
     redactDisplayText: redactDisplayText,
     findingViewerHelpers: findingViewerHelpers,
+    attachFindingsContextHelp: attachFindingsContextHelp,
     findingKey: findingKey,
     getFindingId: getFindingId,
     getSeverityLabel: getSeverityLabel,

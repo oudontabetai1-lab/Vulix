@@ -69,16 +69,25 @@
     en: { label: 'Help details are being prepared', short_description: 'Help details are being prepared.' },
   };
 
-  function redact(value, key) {
+  function redact(value, key, seen) {
     if (key && SENSITIVE_KEY.test(String(key))) return '[redacted]';
-    if (Array.isArray(value)) return value.map(item => redact(item, ''));
-    if (value && typeof value === 'object') {
-      const clean = {};
-      Object.keys(value).forEach(name => { clean[name] = redact(value[name], name); });
-      return clean;
-    }
     if (typeof value === 'string' && /(?:bearer\s+|basic\s+)/i.test(value)) return '[redacted]';
-    return value;
+    if (!value || typeof value !== 'object') return value;
+    const visited = seen || new WeakSet();
+    if (visited.has(value)) return '[Circular]';
+    visited.add(value);
+    if (Array.isArray(value)) return value.map(item => redact(item, '', visited));
+    const clean = Object.create(null);
+    Object.keys(value).forEach(name => {
+      if (name === '__proto__' || name === 'constructor' || name === 'prototype') return;
+      Object.defineProperty(clean, name, {
+        value: redact(value[name], name, visited),
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    });
+    return clean;
   }
 
   function localeFor(locale) {
@@ -183,23 +192,39 @@
     return button;
   }
 
-  function attachContextHelp(root, options) {
-    if (!root || typeof root.querySelectorAll !== 'function') return [];
+  function attachContextHelp(root, helpIdOrOptions, maybeOptions) {
+    if (!root) return [];
+    const singleTarget = typeof helpIdOrOptions === 'string';
+    const options = singleTarget ? (maybeOptions || {}) : (helpIdOrOptions || {});
     const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
     if (!doc) return [];
-    const opts = options || {};
     const buttons = [];
     const closeCurrent = () => {
       if (doc.__vulixContextHelpClose) doc.__vulixContextHelpClose();
     };
-    root.querySelectorAll('[data-context-help]').forEach(host => {
-      if (host.querySelector && host.querySelector('.context-help-trigger')) return;
-      const id = host.getAttribute('data-context-help');
+    const attachOne = (host, explicitId) => {
+      if (!host) return;
+      const id = explicitId || host.getAttribute('data-context-help');
       if (!id) return;
-      const trigger = createContextHelpTrigger(doc, id, opts);
+      const sibling = host.nextSibling;
+      if (sibling && sibling.className === 'context-help-trigger' &&
+          sibling.getAttribute('data-context-help-for') === id) {
+        buttons.push(sibling);
+        return;
+      }
+      const parent = host.parentElement || host.parentNode;
+      const existing = parent && parent.querySelector
+        ? parent.querySelector(`[data-context-help-for="${id}"]`)
+        : null;
+      if (existing && existing.previousSibling === host) {
+        buttons.push(existing);
+        return;
+      }
+      const trigger = createContextHelpTrigger(doc, id, options);
+      trigger.setAttribute('data-context-help-for', id);
       const open = pinned => {
         closeCurrent();
-        const context = resolveContextHelp(id, opts);
+        const context = resolveContextHelp(id, options);
         const dialogId = 'context-help-' + Math.random().toString(36).slice(2);
         const popover = element(doc, 'aside');
         popover.className = 'context-help-popover';
@@ -216,10 +241,10 @@
             section.append(element(doc, 'strong', key), element(doc, 'p', value));
             popover.appendChild(section);
           });
-          const close = element(doc, 'button', opts.locale === 'en' ? 'Close' : '閉じる');
+          const close = element(doc, 'button', options.locale === 'en' ? 'Close' : '閉じる');
           close.type = 'button';
           close.className = 'context-help-close';
-          close.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); closePopover(); });
+          close.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); closePopover(true); });
           popover.appendChild(close);
         }
         const hostParent = host.parentElement || doc.body;
@@ -228,30 +253,39 @@
         trigger.setAttribute('aria-describedby', dialogId);
         trigger.setAttribute('aria-expanded', 'true');
         let closed = false;
-        const closePopover = () => {
+        const closePopover = (restoreFocus) => {
           if (closed) return;
           closed = true;
           if (popover.remove) popover.remove();
           doc.removeEventListener('pointerdown', outside);
           doc.removeEventListener('keydown', escape);
           trigger.setAttribute('aria-expanded', 'false');
-          trigger.focus();
+          if (restoreFocus && typeof trigger.focus === 'function') trigger.focus();
           if (doc.__vulixContextHelpClose === closePopover) doc.__vulixContextHelpClose = null;
         };
         const outside = event => {
-          if (!popover.contains(event.target) && event.target !== trigger) closePopover();
+          if (!popover.contains(event.target) && event.target !== trigger) closePopover(false);
         };
-        const escape = event => { if (event.key === 'Escape') closePopover(); };
+        const escape = event => { if (event.key === 'Escape') closePopover(true); };
         doc.addEventListener('pointerdown', outside);
         doc.addEventListener('keydown', escape);
         popover.closeContextHelp = closePopover;
         doc.__vulixContextHelpClose = closePopover;
-        if (pinned && close.focus) close.focus();
       };
       trigger._openContextHelp = open;
-      host.appendChild(trigger);
+      if (host.parentNode && host.parentNode.insertBefore) {
+        host.parentNode.insertBefore(trigger, host.nextSibling);
+      } else if (host.appendChild) {
+        host.appendChild(trigger);
+      }
       buttons.push(trigger);
-    });
+    };
+    if (singleTarget) {
+      attachOne(root, helpIdOrOptions);
+    } else {
+      if (root.matches && root.matches('[data-context-help]')) attachOne(root);
+      root.querySelectorAll('[data-context-help]').forEach(host => attachOne(host));
+    }
     return buttons;
   }
 
