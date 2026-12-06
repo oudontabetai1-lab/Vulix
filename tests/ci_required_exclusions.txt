@@ -1,5 +1,6 @@
 # Explicitly excluded from the required test job; run only in non-required suites.
 tests/benchmarks/test_agent_eval_gate.py # excluded from required CI selection
+tests/test_ui_feature_viewer_registry.py # excluded from required CI selection
 tests/benchmarks/test_agent_replay_gate.py # excluded from required CI selection
 tests/benchmarks/test_agent_scorecard_math.py # excluded from required CI selection
 tests/benchmarks/test_baseline_diff.py # excluded from required CI selection
