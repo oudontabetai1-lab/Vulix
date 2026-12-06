@@ -61,10 +61,28 @@ def test_connection_state_from_event_stream_client():
         "initial": ["unknown"],
         "never_reached": ["unknown", "unknown"],
         "reconnect": ["connected", "reconnecting", "reconnecting", "connected", "connected"],
-        "unauthorized": ["connected", "disconnected", "disconnected"],
-        "unauthorized_first": ["disconnected", "disconnected"],
+        "unauthorized": ["connected", "auth_required", "auth_required"],
+        "unauthorized_first": ["auth_required", "auth_required"],
         "stopped": ["connected", "disconnected", "disconnected"],
     }
+
+
+def test_pending_send_waits_for_first_server_message():
+    """4401 で閉じられる接続は一度 open する。保留中の開始要求を送信済みにしない。"""
+    out = _node("""
+    const sockets = [], sent = [], marks = [];
+    class FakeWS { constructor() { this.readyState = 0; sockets.push(this); } send(m) { sent.push(m); } close() {} }
+    const c = new EventStreamClient({ WebSocket: FakeWS, host: 'mock.invalid', reconnectDelay: 100000, state: {} });
+    c.sendWhenConnected({ action: 'start_scan' }, () => marks.push('sent'));
+    const first = sockets.at(-1); first.readyState = 1; first.onopen(); first.readyState = 3; first.onclose({ code: 4401 });
+    const rejected = [sent.length, marks.length];
+    c.connect();
+    const next = sockets.at(-1); next.readyState = 1; next.onopen();
+    next.onmessage({ data: '{"type":"ping"}' }); next.onmessage({ data: '{"type":"ping"}' });
+    console.log(JSON.stringify({ rejected, accepted: [sent.length, marks.length] }));
+    c.dispose();
+    """)
+    assert out == {"rejected": [0, 0], "accepted": [1, 1]}
 
 
 def test_freshness_rules():
@@ -172,7 +190,8 @@ def _expect(page, stream, conn, fresh, exec_state):
         header = page.evaluate(HEADER_JS)
         if (header["conn"], header["fresh"], header["exec"]) == (conn, fresh, exec_state):
             # 色に頼らず、文字でも区別できる。
-            assert conn in header["connText"] and fresh in header["freshText"]
+            label = "⊘ 再ログインが必要" if conn == "auth_required" else conn
+            assert label in header["connText"] and fresh in header["freshText"]
             return header
         assert time.monotonic() < deadline, header
         page.wait_for_timeout(100)
@@ -218,10 +237,12 @@ def test_unauthorized_close(open_monitor):
     page = open_monitor(stream)
     _expect(page, stream, "connected", "fresh", "running")
     stream.drop(code=4401)
-    _assert_time(_expect(page, stream, "disconnected", "stale", "running"))
+    _assert_time(_expect(page, stream, "auth_required", "stale", "running"))
+    login = page.locator("#message a[href='/login']")
+    assert login.is_visible() and login.inner_text() == "ログイン"
     page.wait_for_timeout(3500)
     assert len(stream.sockets) == 1  # 再接続しない
-    _expect(page, stream, "disconnected", "stale", "running")
+    _expect(page, stream, "auth_required", "stale", "running")
 
 
 def test_never_connected(open_monitor):

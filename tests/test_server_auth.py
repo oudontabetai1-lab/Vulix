@@ -2,6 +2,7 @@
 on a server / intranet (`serve` mode)."""
 import asyncio
 import unittest
+import unittest.mock
 from unittest.mock import AsyncMock
 
 from fastapi.testclient import TestClient
@@ -81,15 +82,29 @@ class AuthEnabledTests(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertTrue(r.json()["auth_enabled"])
 
-    def test_websocket_rejected_without_token(self):
-        with self.assertRaises(Exception):
-            with self.client.websocket_connect("/ws"):
-                pass
+    def test_websocket_rejected_with_4401_and_no_data(self):
+        """未認証は受理直後に 4401。最初のフレームが close なので、データは 1 つも届かない。"""
+        self.srv._handle_client_message = unittest.mock.Mock()
+        cases = (("/ws", {}), ("/ws?token=wrong", {}),
+                 ("/ws", {"cookie": f"{SESSION_COOKIE}=stale-dummy"}))
+        for path, headers in cases:
+            with self.subTest(path=path, headers=headers):
+                with self.client.websocket_connect(path, headers=headers) as ws:
+                    ws.send_text('{"action": "start_scan", "config": {}}')
+                    first = ws.receive()
+                    self.assertEqual((first["type"], first["code"]), ("websocket.close", 4401))
+                self.assertEqual(len(self.srv.clients), 0)
+                self.assertEqual(self.srv._ws_sync_buffers, {})
+        self.srv._handle_client_message.assert_not_called()
+
+    def test_websocket_allowed_with_query_token(self):
+        with self.client.websocket_connect(f"/ws?token={self.TOKEN}") as ws:
+            self.assertEqual(ws.receive_json()["type"], "scan_snapshot")
 
     def test_websocket_allowed_with_cookie(self):
         self.client.post("/login", data={"token": self.TOKEN})
         with self.client.websocket_connect("/ws") as ws:
-            # Server keeps the connection open; a ping/history frame is fine.
+            self.assertEqual(ws.receive_json()["type"], "scan_snapshot")
             ws.send_text("{}")
 
     def test_login_assets_public_and_referer_spoof_rejected(self):

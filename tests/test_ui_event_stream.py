@@ -344,8 +344,9 @@ class EventStreamNodeUnitTests(unittest.TestCase):
 
         const sentBeforeOpen = [...ws1.sent];
 
-        // 2. First socket opens: drains queue and sends buffered start_scan once
+        // 2. First socket opens and the server speaks: drains queue and sends buffered start_scan once
         ws1.openSocket();
+        ws1.onmessage({ data: '{"type":"ping"}' });
 
         const sentAfterOpen = [...ws1.sent];
 
@@ -355,6 +356,7 @@ class EventStreamNodeUnitTests(unittest.TestCase):
 
         // Open the second socket: should NOT re-send the previously buffered start_scan
         ws2.openSocket();
+        ws2.onmessage({ data: '{"type":"ping"}' });
         const sentOnReconnect = [...ws2.sent];
 
         // 4. Socket is now OPEN (readyState === 1): immediate send
