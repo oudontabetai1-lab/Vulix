@@ -268,3 +268,14 @@ def test_app_entry_consumes_workspace_layout():
     assert "global.VulixWorkspaceLayout" in src and "validId" in src
     html = (ROOT / "templates/app.html").read_text(encoding="utf-8")
     assert html.index("workspace-layout.js") < html.index("app-entry.js")
+
+
+def test_action_rejected_outside_crawl():
+    r = node("""
+      console.log(JSON.stringify([
+        w.parseWorkspaceDeepLink('#/traffic?scan=s1&action=a1'),
+        w.parseWorkspaceDeepLink('#/findings?scan=s1&action=a1'),
+        w.buildWorkspaceDeepLink({view:'traffic', scanId:'s1', actionId:'a1'}),
+        w.buildWorkspaceDeepLink({view:'crawl', scanId:'s1', actionId:'a1'}),
+      ]));""")
+    assert r[:3] == [None, None, ""] and r[3] == "#/crawl?scan=s1&action=a1"

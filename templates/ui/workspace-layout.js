@@ -265,7 +265,7 @@
     scanId: 'scanId', nodeId: 'nodeId', findingId: 'findingId', trafficId: 'trafficId', actionId: 'actionId',
   });
   const QUERY_ORDER = Object.freeze([['scanId', 'scan'], ['nodeId', 'node'], ['findingId', 'finding'], ['trafficId', 'entry'], ['actionId', 'action']]);
-  const VIEW_ONLY = Object.freeze({ nodeId: 'crawl', findingId: 'findings', trafficId: 'traffic' });
+  const VIEW_ONLY = Object.freeze({ nodeId: 'crawl', actionId: 'crawl', findingId: 'findings', trafficId: 'traffic' });
 
   function validScanId(value) {
     return validId(value) && /^[A-Za-z0-9._-]+$/.test(value);
