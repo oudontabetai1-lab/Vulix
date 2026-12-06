@@ -8,6 +8,8 @@
   const STATUS_LABELS = {
     done: '完了',
     scanning: '実行中',
+    aborting: '停止処理中',
+    failed: '失敗',
     aborted: '中断',
     error: 'エラー',
     incomplete: '未完了',

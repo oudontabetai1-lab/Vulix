@@ -102,7 +102,9 @@ def test_dashboard_receivers_render_incomplete_as_non_success():
     app_entry = (root / "templates/ui/app-entry.js").read_text(encoding="utf-8")
     app_styles = (root / "templates/app.html").read_text(encoding="utf-8")
     dashboard = (root / "templates/dashboard.html").read_text(encoding="utf-8")
-    assert "else if (/incomplete/.test(rawStatus)) execState = 'incomplete'" in app_entry
+    presentation = (root / "templates/ui/scan-presentation.js").read_text(encoding="utf-8")
+    assert "if (/incomplete/.test(raw)) return 'incomplete'" in presentation
+    assert "presentation.deriveExecState(rawStatus, terminalOutcome)" in app_entry
     assert ".scan-state-incomplete" in app_styles
     assert "setTerminalStatus(outcome," in dashboard
     assert "terminal_outcome" in dashboard
