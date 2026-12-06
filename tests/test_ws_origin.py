@@ -121,10 +121,21 @@ def test_foreign_origin_with_query_token_is_rejected_and_token_not_logged(caplog
     assert TOKEN not in caplog.text
 
 
-@pytest.mark.parametrize("origin", ["http://testserver", "http://evil.example.test", None])
+@pytest.mark.parametrize("origin", ["http://testserver", None])
 def test_missing_auth_is_still_4401(origin):
     _, client, _ = _client(cookie=False)
     assert _close_code(client, {"origin": origin} if origin else {}) == 4401
+
+
+@pytest.mark.parametrize("headers", [
+    {},
+    {"cookie": f"{SESSION_COOKIE}=stale-dummy"},
+    {"cookie": f"{SESSION_COOKIE}={_session_value(TOKEN)}"},
+])
+@pytest.mark.parametrize("origin", ["http://evil.example.test", "null"])
+def test_foreign_origin_is_rejected_before_authentication(origin, headers):
+    _, client, _ = _client()
+    assert _close_code(client, {**headers, "origin": origin}) == 4403
 
 
 def test_trusted_origin_does_not_replace_auth():

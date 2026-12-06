@@ -650,15 +650,15 @@ class MonitorServer:
 
         @app.websocket("/ws")
         async def websocket_endpoint(ws: WebSocket):
+            if not self._ws_origin_ok(ws):
+                # accept せずに閉じる(ブラウザには HTTP 403)。再ログインを促す 4401 は使わない。
+                await ws.close(code=4403)
+                return
             if not self._ws_authorized(ws):
                 # accept 前の close は HTTP 403 になり、ブラウザには 1006 しか届かない。
                 # 受理して直ちに閉じる。何も送受信せず、配信先(clients)にも加えない。
                 await ws.accept()
                 await ws.close(code=4401)  # 4401: custom "unauthorized"
-                return
-            if not self._ws_origin_ok(ws):
-                # accept せずに閉じる(ブラウザには HTTP 403)。再ログインを促す 4401 は使わない。
-                await ws.close(code=4403)
                 return
             await ws.accept()
             self.clients.add(ws)
