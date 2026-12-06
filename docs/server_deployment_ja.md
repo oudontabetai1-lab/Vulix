@@ -72,6 +72,7 @@ Vulix（旧称 WScan）のダッシュボードをサーバー上で常時起動
 | 対象スコープ(拒否) | （`config/wscan.yaml` の `denied_target_hosts`） | `WSCAN_DENIED_HOSTS` | 空 |
 | スキャンの上限時間(分) | （`config/wscan.yaml` の `scan_timeout_minutes`） | `WSCAN_SCAN_TIMEOUT_MIN` | `0`（無効） |
 | プロキシ配下のIP信頼 | （`config/wscan.yaml` の `trust_proxy`） | `WSCAN_TRUST_PROXY` | `false` |
+| WebSocket の追加の信頼 Origin | （`config/wscan.yaml` の `allowed_ws_origins`） | `WSCAN_ALLOWED_WS_ORIGINS` | 空（同一オリジンのみ） |
 
 > セキュリティ: 社内イントラネット利用を想定し、ループバックやプライベートIP
 > （`192.168.0.0/16` `10.0.0.0/8` `172.16.0.0/12` 等。`0.0.0.0` バインドは実 LAN IP で判定）
@@ -165,7 +166,8 @@ server {
         proxy_http_version 1.1;
         proxy_set_header   Upgrade $http_upgrade;
         proxy_set_header   Connection "upgrade";
-        proxy_set_header   Host $host;
+        proxy_set_header   Host $http_host;   # ブラウザが見ているホスト:ポートをそのまま渡す
+        proxy_set_header   X-Forwarded-Proto $scheme;
         proxy_read_timeout 3600s;   # 長時間スキャン中の WS 切断を防ぐ
     }
 }
@@ -173,6 +175,40 @@ server {
 
 プロキシで TLS を終端する場合、WScan 自体は `127.0.0.1` バインドに絞ると安全です
 （`--host 127.0.0.1`）。
+
+### WebSocket の接続元（Origin）の確認
+
+`/ws` は認証に加えて、ブラウザが送る `Origin` を確認します。別サイトのページが、利用者の
+Cookie を使って接続することを防ぐためです。
+
+| 接続元 | 結果 |
+| --- | --- |
+| `Origin` のホストと実効ポートが、リクエストの `Host` と同じ | 許可 |
+| `monitor.allowed_ws_origins` に指定した Origin | 許可 |
+| `Origin` ヘッダなし（CLI などの非ブラウザ） | 許可（認証は従来どおり必要） |
+| それ以外（別ホスト、別ポート、`null`、`localhost` と `127.0.0.1` の混在など） | 拒否（HTTP 403） |
+
+WScan が TLS を直接受ける場合（または `X-Forwarded-Proto: https` が信頼された場合）は、
+`http://` の Origin を拒否します。`X-Forwarded-Host` は参照しません。
+
+リバースプロキシ配下では、次のどちらかが必要です。
+
+- 上の例のように `Host` をそのまま渡す（`Host` を書き換えると接続できません）。
+- 公開 URL の Origin を指定する。
+
+```yaml
+# config/wscan.yaml
+monitor:
+  allowed_ws_origins: ["https://wscan.intra.example.com"]
+```
+
+```bash
+export WSCAN_ALLOWED_WS_ORIGINS="https://wscan.intra.example.com"   # 複数は空白/カンマ区切り
+```
+
+指定は `scheme://host[:port]` の完全一致で、ワイルドカードは使えません。拒否すると、サーバーの
+ログに `Rejected /ws connection from untrusted Origin` と Origin の値が出ます。
+この確認は DNS rebinding を防ぐものではないため、認証トークンは引き続き設定してください。
 
 ---
 
@@ -209,5 +245,6 @@ curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/v1/scan/results"
 | 他端末からアクセスできない | `--host 0.0.0.0` で起動しているか、サーバーのファイアウォールで該当ポートが開いているか確認 |
 | ログイン後すぐ弾かれる | トークンが一致しているか確認。Cookie をブロックしていないか確認 |
 | WebSocket が切れる | リバースプロキシの `Upgrade`/`Connection` ヘッダと `proxy_read_timeout` を確認 |
+| WebSocket がつながらず再接続を繰り返す (403) | サーバーログに Origin の拒否が出ていれば、プロキシの `Host` か `allowed_ws_origins` を確認（[Origin の確認](#websocket-の接続元originの確認)） |
 | Chromium が起動しない (Docker) | `--shm-size=1g` を指定しているか確認 |
 | ブラウザがサーバー上で開く | `--no-open-browser` を付ける（Docker 起動時は既定で無効） |

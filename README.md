@@ -303,6 +303,7 @@ python3 main.py serve --host 127.0.0.1 --port 8765
 - **Server Portal (`/`)**: 従来のスキャン履歴、現在の実行、保存済みレポート、定期スキャン、監査ログ、通知設定を扱う画面です。新ダッシュボードへのリンクを備えており、後方互換として引き続き利用可能です。スキャン一覧や定期スキャン等の対象 URL は表示時に資格情報（query/fragment/matrix/cookieless session）を伏せ、HTTP(S) として解釈できない値や曖昧な入力は中立のプレースホルダ（`（URL非表示）`）で安全に表示します（表示時のみ。保存済みの設定やスキャン入力は変更しません）。
 - **ライブモニター (`/monitor`)**: 従来の独立した設定画面兼ライブモニターです。新ダッシュボードへのリンクを備えており、後方互換として引き続き利用可能です。スキャン対象 URL は表示時に資格情報を伏せ、監査ログの任意詳細は一律で非表示（（詳細非表示））として安全に秘匿表示します。HTTP(S) として解釈できない値や曖昧な入力は中立のプレースホルダで安全に表示します。検出件数を確定できない履歴は「未取得」と表示し、0 件（検出なし）とは区別します。
 - `--auth-token` または `WSCAN_AUTH_TOKEN` を設定すると、Web UI はログインを要求し、API は `Authorization: Bearer <token>` を要求します。
+- ダッシュボードの WebSocket（`/ws`）は、アクセスしたホスト・ポートと同じ `Origin` だけを受け付けます（認証に追加する確認で、認証無効時も適用）。`Host` を書き換えるリバースプロキシ配下などでは `monitor.allowed_ws_origins` / `WSCAN_ALLOWED_WS_ORIGINS` に公開 URL の Origin を指定してください。詳細は[サーバー公開ガイド](docs/server_deployment_ja.md#4-リバースプロキシ--https)を参照してください。
 - `0.0.0.0` はイントラネットから到達できる既定値です。ローカル限定なら `--host 127.0.0.1` を指定してください。
 
 ### 通常設定
@@ -744,6 +745,7 @@ python3 main.py capability-matrix -o cap.md  # ファイルへ書き出し
 | `monitor.denied_target_hosts` | list[str] | `[]` | serve の拒否対象 / `WSCAN_DENIED_HOSTS` |
 | `monitor.scan_timeout_minutes` | number | `0` | watchdog / `WSCAN_SCAN_TIMEOUT_MIN` |
 | `monitor.trust_proxy` | bool | `false` | `WSCAN_TRUST_PROXY=1` |
+| `monitor.allowed_ws_origins` | list[str] | `[]` | `/ws` で追加で信頼する Origin / `WSCAN_ALLOWED_WS_ORIGINS` |
 
 `0` は保持日数・件数・watchdog の制限なしです。`denied_target_hosts` は `allowed_target_hosts` より優先します。`trust_proxy=true` は信頼できるリバースプロキシ配下でのみ使用してください。
 

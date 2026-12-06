@@ -159,6 +159,8 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
     cfg["denied_target_hosts"]     = list(m.get("denied_target_hosts", []) or [])
     # スキャンのウォッチドッグ（分。0=無効）。ハングしたスキャンを自動中断。
     cfg["scan_timeout_minutes"]    = float(m.get("scan_timeout_minutes", 0) or 0)
+    # ダッシュボードの WebSocket で、同一オリジン以外に信頼する Origin（空=同一のみ）。
+    cfg["allowed_ws_origins"]      = m.get("allowed_ws_origins", []) or []
     # 信頼できるリバースプロキシ配下で X-Forwarded-For を実クライアントIPとして使う。
     cfg["trust_proxy"]             = bool(m.get("trust_proxy", False))
 
@@ -220,6 +222,22 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
 
 # Load once at import time so parse_args() can reference it
 _CFG = _load_config()
+
+
+def _apply_ws_origins(monitor) -> None:
+    """/ws の追加の信頼 Origin を設定する（env が config より優先）。"""
+    from wscan.url_scope import invalid_origins
+
+    raw = os.environ.get("WSCAN_ALLOWED_WS_ORIGINS", "").strip() or _CFG.get("allowed_ws_origins") or []
+    if isinstance(raw, str):
+        raw = raw.replace(",", " ").split()
+    monitor.allowed_ws_origins = [str(v).strip() for v in raw]
+    for bad in invalid_origins(monitor.allowed_ws_origins):
+        print(
+            "[wscan] WARNING: allowed_ws_origins の値は無効です"
+            f"（scheme://host[:port] のみ。ワイルドカード不可）: {bad!r}",
+            file=sys.stderr,
+        )
 
 
 def _fast_mode_deterministic_note(
@@ -2579,6 +2597,7 @@ async def run_agent(args):
 
     # With monitoring dashboard
     monitor = MonitorServer(port=args.port)
+    _apply_ws_origins(monitor)
     config = uvicorn.Config(
         app=monitor.app,
         host="0.0.0.0",
@@ -3304,6 +3323,7 @@ async def run_scan(args):
     from wscan.engine import ScanEngine
 
     monitor = MonitorServer(port=args.port)
+    _apply_ws_origins(monitor)
     config = uvicorn.Config(
         app=monitor.app,
         host="0.0.0.0",
@@ -3561,6 +3581,7 @@ async def run_serve(args):
     ))
 
     monitor = MonitorServer(port=port, auth_token=auth_token)
+    _apply_ws_origins(monitor)
     # 出力の保持ポリシー（env が優先、無ければ config/wscan.yaml の値）。
     try:
         monitor.retention_days = float(

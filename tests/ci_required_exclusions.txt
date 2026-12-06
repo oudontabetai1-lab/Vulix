@@ -399,4 +399,5 @@ tests/test_waf_bypass.py # excluded from required CI selection
 tests/test_waf_detector_origin.py # excluded from required CI selection
 tests/test_wave_degradation_observable.py # excluded from required CI selection
 tests/test_websocket_evidence.py # excluded from required CI selection
+tests/test_ws_origin.py # excluded from required CI selection
 tests/test_xml_injection_checks.py # excluded from required CI selection
