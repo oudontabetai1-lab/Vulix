@@ -378,6 +378,7 @@ tests/test_ui_evidence_viewer.py # excluded from required CI selection
 tests/test_ui_findings_view.py # excluded from required CI selection
 tests/test_ui_harness.py # excluded from required CI selection
 tests/test_ui_module_no_hardcoded_colors.py # excluded from required CI selection
+tests/test_ui_monitor_auth_expiry.py # requires local uvicorn and Chromium; excluded from required CI selection
 tests/test_ui_monitor_connection_state.py # excluded from required CI selection
 tests/test_ui_monitor_layout.py # excluded from required CI selection
 tests/test_ui_monitor_layout_browser.py # excluded from required CI selection
