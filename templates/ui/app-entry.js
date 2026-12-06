@@ -1187,7 +1187,7 @@
       '/setup': ['scan'],
       '/monitor': ['scan'],
       '/findings': ['scan', 'finding', 'url', 'search', 'severity', 'checkType', 'verification', 'provenance'],
-      '/crawl': ['scan', 'node', 'url', 'mode', 'kind', 'search'],
+      '/crawl': ['scan', 'node', 'action', 'url', 'mode', 'kind', 'search'],
       '/traffic': ['scan', 'entry', 'url', 'method', 'status', 'source', 'type', 'search'],
       '/agent-skills': ['scan'],
       '/settings': ['scan'],
@@ -1211,6 +1211,12 @@
     const nodeId = params.get('node');
     if (nodeId !== null && (!nodeId || nodeId.length > 256)) return null;
     if (nodeId !== null && route !== '/crawl') return null;
+
+    const actionId = params.get('action');
+    if (actionId !== null && (!actionId || actionId.length > 128)) return null;
+    if (actionId !== null && route !== '/crawl') return null;
+    const layoutHelper = global.VulixWorkspaceLayout;
+    if (actionId !== null && layoutHelper && typeof layoutHelper.validId === 'function' && !layoutHelper.validId(actionId)) return null;
 
     const url = params.get('url');
     if (url !== null && (!url || url.length > 2048)) return null;
@@ -1262,6 +1268,7 @@
     const result = { id: route.slice(1), scanId, findingId };
     if (entryId !== null) result.entryId = entryId;
     if (nodeId !== null) result.nodeId = nodeId;
+    if (actionId !== null) result.actionId = actionId;
     if (url !== null) result.url = url;
     if (mode !== null) result.mode = mode;
     if (kind !== null) result.kind = kind;

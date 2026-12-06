@@ -196,11 +196,75 @@ def test_app_entry_parse_route_accepts_built_links():
       let depth = 0, i = src.indexOf('{', start);
       const bodyStart = i;
       for (; i < src.length; i++) { if (src[i] === '{') depth++; if (src[i] === '}' && --depth === 0) break; }
-      const parseRoute = new Function(src.slice(start, i + 1) + '; return parseRoute;')();
+      const parseRoute = new Function('global', src.slice(start, i + 1) + '; return parseRoute;')({VulixWorkspaceLayout: w});
       const links = [
         w.buildWorkspaceDeepLink({view:'crawl', scanId:'s1', nodeId:'n1'}),
         w.buildWorkspaceDeepLink({view:'findings', scanId:'s1', findingId:'f1'}),
         w.buildWorkspaceDeepLink({view:'traffic', scanId:'s1', trafficId:'e1'}),
+        w.buildWorkspaceDeepLink({view:'crawl', scanId:'s1', nodeId:'n1', actionId:'a1'}),
       ];
-      console.log(JSON.stringify(links.map(l => !!parseRoute(l))));""")
-    assert r == [True, True, True]
+      const act = parseRoute(links[3]);
+      const noHelper = new Function('global', src.slice(start, i + 1) + '; return parseRoute;')({});
+      console.log(JSON.stringify({ok: links.map(l => !!parseRoute(l)), act, bad: [parseRoute('#/crawl?scan=s1&action=a b'), parseRoute('#/findings?scan=s1&action=a1'), parseRoute('#/crawl?scan=s1&action=a..b')], bare: !!noHelper(links[3])}));""")
+    assert r["ok"] == [True] * 4
+    assert r["act"]["actionId"] == "a1" and r["act"]["nodeId"] == "n1"
+    assert r["bad"] == [None, None, None] and r["bare"] is True
+
+
+def test_filters_allowlist_and_no_pollution():
+    r = node("""
+      const s = mem();
+      const filters = JSON.parse('{"token":"secret","confirmed":true,"__proto__":{"polluted":true},"search":"ok","nested":{"a":1},"severity":{"x":1},"api_key":"k","method":"GET"}');
+      w.saveLayoutPreference(s, {filters});
+      const loaded = w.loadLayoutPreference(s);
+      const c = w.createMonitorLayoutController({storage: s});
+      console.log(JSON.stringify({raw: s.m['vulix:workspace-layout:v1'], f: loaded.filters, polluted: ({}).polluted === undefined,
+        proto: Object.getPrototypeOf(JSON.parse(s.m['vulix:workspace-layout:v1']).filters) === Object.prototype,
+        ctl: c.setPreference('filters', filters).filters}));""")
+    assert r["f"] == {"search": "ok", "method": "GET"} and r["ctl"] == r["f"]
+    for bad in ("token", "confirmed", "polluted", "nested", "api_key"):
+        assert bad not in r["raw"]
+    assert r["polluted"]
+
+
+def test_clamp_ratios_strictly_within_bounds():
+    r = node("""
+      const cases = [{browser:70, inspector:16, logs:12}, {browser:1000, inspector:1000, logs:1000}, {browser:0, inspector:0, logs:0},
+        {browser:70, inspector:68, logs:60}, {browser:16, inspector:16, logs:12}, {browser:NaN, inspector:5, logs:-1}];
+      console.log(JSON.stringify(cases.map(c => { const o = w.clampRatios(c); return {o, total: sum(o)}; })));""")
+    bounds = {"browser": (16, 70), "inspector": (16, 68), "logs": (12, 60)}
+    for case in r:
+        assert abs(case["total"] - 100) < 1e-6
+        for pane, (lo, hi) in bounds.items():
+            assert lo - 1e-9 <= case["o"][pane] <= hi + 1e-9
+
+
+def test_all_collapsed_never_persisted_or_loaded():
+    r = node("""
+      const s = mem();
+      const all = {browser:true, inspector:true, logs:true};
+      w.saveLayoutPreference(s, {collapsed: all});
+      const saved = JSON.parse(s.m['vulix:workspace-layout:v1']).collapsed;
+      s.setItem('vulix:workspace-layout:v1', JSON.stringify({collapsed: all}));
+      const loaded = w.loadLayoutPreference(s).collapsed;
+      const c = w.createMonitorLayoutController({storage: s});
+      console.log(JSON.stringify({saved, loaded, ctl: c.setPreference('collapsed', all).collapsed}));""")
+    for state in r.values():
+        assert not all(state.values())
+
+
+def test_actions_link_to_crawl_not_traffic_entry():
+    r = node("""
+      const c = new El('div', doc);
+      w.renderCrawlNodeCrossLinks(c, {id:'n1', actions:[{id:'a1'}], traffic:[{entryId:'e9'}], findings:[{findingId:'f2'}]}, {scanId:'s1'});
+      console.log(JSON.stringify(walk(c).filter(e => e.href).map(e => e.href)));""")
+    assert r == ["#/crawl?scan=s1&node=n1&action=a1", "#/findings?scan=s1&finding=f2", "#/traffic?scan=s1&entry=e9"] or sorted(r) == sorted(
+        ["#/crawl?scan=s1&node=n1&action=a1", "#/findings?scan=s1&finding=f2", "#/traffic?scan=s1&entry=e9"])
+    assert not any("entry=a1" in h for h in r)
+
+
+def test_app_entry_consumes_workspace_layout():
+    src = (ROOT / "templates/ui/app-entry.js").read_text(encoding="utf-8")
+    assert "global.VulixWorkspaceLayout" in src and "validId" in src
+    html = (ROOT / "templates/app.html").read_text(encoding="utf-8")
+    assert html.index("workspace-layout.js") < html.index("app-entry.js")

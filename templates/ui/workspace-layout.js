@@ -59,12 +59,34 @@
       const raw = input && input[pane];
       values[pane] = finiteNumber(raw) ? Math.min(bounds.max, Math.max(bounds.min, raw)) : DEFAULT_RATIOS[pane];
     }
-    let total = PANE_NAMES.reduce((sum, pane) => sum + values[pane], 0);
-    if (total <= 0 || !finiteNumber(total)) return { ...DEFAULT_RATIOS };
-    for (const pane of PANE_NAMES) values[pane] = (values[pane] / total) * 100;
-    total = PANE_NAMES.reduce((sum, pane) => sum + values[pane], 0);
-    values.logs += 100 - total;
+    // Bounded water-filling: distribute the remaining difference over panes that can still move.
+    for (let i = 0; i < 12; i += 1) {
+      const diff = 100 - PANE_NAMES.reduce((sum, pane) => sum + values[pane], 0);
+      if (Math.abs(diff) < 1e-9) break;
+      const movable = PANE_NAMES.filter((pane) => (diff > 0 ? values[pane] < RATIO_BOUNDS[pane].max - 1e-12 : values[pane] > RATIO_BOUNDS[pane].min + 1e-12));
+      if (!movable.length) break;
+      const share = diff / movable.length;
+      for (const pane of movable) {
+        const bounds = RATIO_BOUNDS[pane];
+        values[pane] = Math.min(bounds.max, Math.max(bounds.min, values[pane] + share));
+      }
+    }
     return values;
+  }
+
+  const SAFE_FILTER_KEYS = new Set(['severity', 'checkType', 'verification', 'provenance', 'mode', 'kind', 'method', 'status', 'source', 'type', 'search']);
+  const SECRET_PATTERN = /token|auth|cookie|password|secret|api_?key|scanstate|confirmed|verified|executed/i;
+
+  function sanitizeFilters(input) {
+    const out = Object.create(null);
+    if (!isPlainObject(input)) return out;
+    for (const key of Object.keys(input)) {
+      if (!SAFE_FILTER_KEYS.has(key) || SECRET_PATTERN.test(key)) continue;
+      const value = input[key];
+      if (typeof value === 'string' && value.length <= 512) out[key] = value;
+      else if (typeof value === 'boolean' || finiteNumber(value)) out[key] = value;
+    }
+    return out;
   }
 
   function cleanPreferences(value) {
@@ -77,10 +99,11 @@
     if (isPlainObject(value.collapsed)) {
       result.collapsed = {};
       for (const pane of PANE_NAMES) result.collapsed[pane] = value.collapsed[pane] === true;
+      if (PANE_NAMES.every((pane) => result.collapsed[pane])) result.collapsed.browser = false;
     }
     const max = canonicalPane(value.maximized);
     if (max) result.maximized = max;
-    if (isPlainObject(value.filters)) result.filters = { ...value.filters };
+    if (isPlainObject(value.filters)) result.filters = sanitizeFilters(value.filters);
     if (typeof value.activeTab === 'string' && value.activeTab.length <= 64) result.activeTab = value.activeTab;
     return result;
   }
@@ -104,7 +127,7 @@
       ratios: normalizeRatios(clean.ratios || PRESETS[clean.preset || base.preset]),
       collapsed: { ...base.collapsed, ...(clean.collapsed || {}) },
       maximized: clean.maximized || null,
-      filters: clean.filters || {},
+      filters: { ...(clean.filters || {}) },
       activeTab: clean.activeTab || '',
     };
   }
@@ -199,7 +222,7 @@
       ratios: { ...state.ratios },
       collapsed: { ...state.collapsed },
       maximized: state.maximized,
-      filters: { ...state.filters },
+      filters: { ...sanitizeFilters(state.filters) },
       activeTab: state.activeTab,
     });
     return {
@@ -336,13 +359,23 @@
         item.appendChild(span);
         const type = label.toLowerCase();
         let targetView = null;
-        let targetId = null;
-        if (type === 'findings') { targetView = 'findings'; targetId = entry && (entry.id || entry.findingId); }
-        if (type === 'traffic') { targetView = 'traffic'; targetId = entry && (entry.id || entry.trafficId); }
-        if (type === 'actions') { targetView = 'traffic'; targetId = entry && (entry.id || entry.actionId); }
-        const href = targetView && validId(String(targetId || ''))
-          ? buildWorkspaceDeepLink({ view: targetView, scanId: options.scanId, [targetView === 'findings' ? 'findingId' : targetView === 'traffic' ? 'trafficId' : 'actionId']: String(targetId) })
-          : '';
+        let href = '';
+        if (type === 'findings') {
+          targetView = 'findings';
+          const id = entry && (entry.findingId || entry.id);
+          if (validId(String(id || ''))) href = buildWorkspaceDeepLink({ view: 'findings', scanId: options.scanId, findingId: String(id) });
+        } else if (type === 'traffic') {
+          targetView = 'traffic';
+          const id = entry && (entry.trafficId || entry.entryId || entry.id);
+          if (validId(String(id || ''))) href = buildWorkspaceDeepLink({ view: 'traffic', scanId: options.scanId, trafficId: String(id) });
+        } else if (type === 'actions') {
+          targetView = 'crawl';
+          const id = entry && (entry.actionId || entry.id);
+          const nodeId = options.nodeId || data.id;
+          if (validId(String(id || '')) && validId(String(nodeId || ''))) {
+            href = buildWorkspaceDeepLink({ view: 'crawl', scanId: options.scanId, nodeId: String(nodeId), actionId: String(id) });
+          }
+        }
         const link = doc.createElement('a');
         link.className = 'crawl-cross-link';
         link.textContent = href ? `Open ${targetView}` : 'Unavailable';

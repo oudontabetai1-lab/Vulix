@@ -413,4 +413,4 @@ tests/test_wave_degradation_observable.py # excluded from required CI selection
 tests/test_websocket_evidence.py # excluded from required CI selection
 tests/test_ws_origin.py # excluded from required CI selection
 tests/test_xml_injection_checks.py # excluded from required CI selection
-tests/test_ui_workspace_ux.py # deterministic Node-backed workspace layout tests run separately
+tests/test_ui_workspace_ux.py # excluded from required CI selection
