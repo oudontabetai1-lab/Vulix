@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import inspect
+import json
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Mapping, Optional
 
@@ -21,6 +22,12 @@ from .payload_mutator import mutation_payloads
 from .runtime_scope_guard import ScopePolicy, evaluate_scope
 from .waf_bypass import crlf_bypass_variants, upload_bypass_probes
 from .request_logger import redact_text, redact_url
+from .content_provenance import (
+    ContentSource,
+    ContentType,
+    ProvenanceEnvelope,
+    wrap_untrusted_observation,
+)
 
 ToolStatus = Literal[
     "matched",
@@ -56,6 +63,7 @@ class GroundingResult:
     correlation: Correlation = field(default_factory=Correlation)
     error: str = ""
     hypothesis_preserved: bool = True
+    provenance: ProvenanceEnvelope | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -65,6 +73,7 @@ class GroundingResult:
             "correlation": self.correlation.as_dict(),
             "error": redact_text(self.error) if self.error else "",
             "hypothesis_preserved": self.hypothesis_preserved,
+            "provenance": self.provenance.to_dict() if self.provenance else None,
         }
 
 
@@ -303,6 +312,19 @@ class GroundingDispatcher:
         }
 
     def _emit(self, result: GroundingResult, tool_name: str) -> GroundingResult:
+        if result.provenance is None:
+            result.provenance = wrap_untrusted_observation(
+                json.dumps(
+                    {"value": _redact(result.value), "evidence": _redact(result.evidence)},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    default=str,
+                ),
+                source=ContentSource.TOOL_OUTPUT.value,
+                origin=tool_name,
+                content_type=ContentType.TOOL_OUTPUT.value,
+                correlation_id=result.correlation.tool_call_id,
+            )
         if self.audit_hook:
             try:
                 self.audit_hook(_redact({**result.to_dict(), "tool_name": tool_name}))
