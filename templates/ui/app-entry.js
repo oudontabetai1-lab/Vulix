@@ -1309,6 +1309,9 @@
         renderScanStatusBar(null);
       }
       activateRoute(route.id);
+      if (global.VulixContextHelp && typeof global.VulixContextHelp.attachContextHelp === 'function') {
+        global.VulixContextHelp.attachContextHelp(document, { locale: document.documentElement.lang || 'ja' });
+      }
     } catch (_) {
       unavailable('画面の初期化に失敗しました。');
     }
@@ -1326,6 +1329,9 @@
     });
   });
   initializeNavGroups();
+  if (global.VulixContextHelp && typeof global.VulixContextHelp.attachContextHelp === 'function') {
+    global.VulixContextHelp.attachContextHelp(document, { locale: document.documentElement.lang || 'ja' });
+  }
   global.addEventListener('hashchange', renderRoute);
   global.addEventListener('pagehide', () => {
     global.removeEventListener('hashchange', renderRoute);

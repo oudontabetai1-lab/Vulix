@@ -1,0 +1,272 @@
+"""Deterministic contract tests for the non-check context help registry."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def node(expr: str):
+    result = subprocess.run(["node", "-e", expr], cwd=ROOT, capture_output=True, text=True, check=True)
+    return json.loads(result.stdout)
+
+
+def test_registry_metadata_and_validation():
+    result = node("""
+      const h = require('./templates/ui/context-help.js');
+      console.log(JSON.stringify({version:h.HELP_METADATA_VERSION, errors:h.validateHelpRegistry()}));
+    """)
+    assert result == {"version": "1.0", "errors": []}
+
+
+def test_all_screen_groups_and_semantic_distinctions():
+    result = node("""
+      const h = require('./templates/ui/context-help.js');
+      const entries = Object.values(h.HELP_METADATA);
+      console.log(JSON.stringify({
+        screens: [...new Set(entries.map(x => x.screen))].sort(),
+        configured: h.resolveContextHelp('setup.auth_configured_vs_authenticated').short_description,
+        hypothesis: h.resolveContextHelp('findings.hypothesis_vs_confirmed').short_description
+      }));
+    """)
+    assert result["screens"] == ["crawl_traffic", "findings", "monitor", "portal", "setup", "shell", "skills_settings"]
+    assert "Configured" in result["configured"] or "設定" in result["configured"]
+    assert "hypoth" in result["hypothesis"].lower() or "仮説" in result["hypothesis"]
+
+
+def test_unknown_help_has_localized_safe_fallback():
+    result = node("""
+      const h = require('./templates/ui/context-help.js');
+      console.log(JSON.stringify([h.resolveContextHelp('missing', {locale:'ja'}), h.resolveContextHelp('missing', {locale:'en'})]));
+    """)
+    assert result[0]["label"] == "説明準備中"
+    assert result[1]["label"] == "Help details are being prepared"
+    assert result[0]["isFallback"] is True
+
+
+def test_runtime_states_are_explicit_and_never_ready_by_default():
+    result = node("""
+      const h = require('./templates/ui/context-help.js');
+      const states = ['available','unavailable','unsupported','not_implemented','prerequisite_missing'];
+      console.log(JSON.stringify(states.map(state => h.resolveContextHelp('setup.preflight_readiness', {
+        capabilityStatus: state, unavailableReason: 'reason'
+      }).runtime)));
+    """)
+    assert [item["capabilityStatus"] for item in result] == ["available", "unavailable", "unsupported", "not_implemented", "prerequisite_missing"]
+    assert all(item["unavailableReason"] == "reason" for item in result[1:])
+
+
+def test_runtime_secret_keys_are_redacted():
+    result = node("""
+      const h = require('./templates/ui/context-help.js');
+      console.log(JSON.stringify(h.resolveContextHelp('settings.secret_scope_and_audit', {
+        effectiveValue: {authorization:'Bearer secret', token:'abc', password:'pw', cookie:'sid', secret:'s', api_key:'k', mode:'normal'},
+        runtimeState: {safe:'shown'}
+      }).runtime));
+    """)
+    for key in ("authorization", "token", "password", "cookie", "secret", "api_key"):
+        assert result["effectiveValue"][key] == "[redacted]"
+    assert result["effectiveValue"]["mode"] == "normal"
+
+
+def test_docs_url_rejects_javascript_and_data_schemes():
+    result = node("""
+      const h = require('./templates/ui/context-help.js');
+      const bad = JSON.parse(JSON.stringify(h.HELP_METADATA));
+      bad['shell.active_scan_context'].locales.ja.docs_url = 'javascript:alert(1)';
+      const data = JSON.parse(JSON.stringify(h.HELP_METADATA));
+      data['shell.active_scan_context'].locales.en.docs_url = 'data:text/html,x';
+      console.log(JSON.stringify([h.validateHelpRegistry(bad), h.validateHelpRegistry(data)]));
+    """)
+    assert any("unsafe_docs_url" in error for error in result[0])
+    assert any("unsafe_docs_url" in error for error in result[1])
+
+
+def test_duplicate_broken_related_and_scanner_overlap_are_reported():
+    result = node("""
+      const h = require('./templates/ui/context-help.js');
+      const entries = Object.values(h.HELP_METADATA).slice(0, 2).map(x => JSON.parse(JSON.stringify(x)));
+      entries[0].locales.ja.related_help_ids = ['not.present'];
+      entries.push(entries[0]);
+      console.log(JSON.stringify(h.validateHelpRegistry(entries, {scannerCheckIds:['portal.scan_id']})));
+    """)
+    assert any("duplicate_help_id" in error for error in result)
+    assert any("broken_related_help_id" in error for error in result)
+    assert any("scanner_overlap" in error for error in result)
+
+
+def test_trigger_is_button_and_blocks_parent_side_effects():
+    result = node("""
+      const h = require('./templates/ui/context-help.js');
+      const doc = { createElement(tag) { return {
+        tagName:tag, attrs:{}, listeners:{}, textContent:'',
+        setAttribute(k,v){this.attrs[k]=String(v)}, addEventListener(k,v){this.listeners[k]=v}
+      }; }};
+      const button = h.createContextHelpTrigger(doc, 'shell.active_scan_context', {});
+      const event = {preventDefault(){this.prevented=true}, stopPropagation(){this.stopped=true}};
+      button.listeners.click(event);
+      console.log(JSON.stringify({type:button.type, prevented:event.prevented, stopped:event.stopped}));
+    """)
+    assert result == {"type": "button", "prevented": True, "stopped": True}
+
+
+def test_source_uses_dom_text_and_no_dynamic_html():
+    source = (ROOT / "templates/ui/context-help.js").read_text()
+    assert "innerHTML" not in source
+    assert "outerHTML" not in source
+    assert "insertAdjacentHTML" not in source
+    assert "textContent" in source
+
+
+def test_app_loads_context_help_after_check_help():
+    source = (ROOT / "templates/app.html").read_text()
+    assert source.index('/ui/check-help.js') < source.index('/ui/context-help.js') < source.index('/ui/app-entry.js')
+    assert 'data-context-help="shell.navigation_groups"' in source
+
+
+def test_disabled_adjacent_trigger_is_not_disabled():
+    result = node("""
+      const h = require('./templates/ui/context-help.js');
+      const doc = { createElement(tag) { return {tagName:tag, attrs:{}, listeners:{}, setAttribute(k,v){this.attrs[k]=String(v)}, addEventListener(k,v){this.listeners[k]=v}}; }};
+      const button = h.createContextHelpTrigger(doc, 'setup.preflight_readiness', {});
+      console.log(JSON.stringify({disabled:!!button.disabled, focusable:button.type === 'button'}));
+    """)
+    assert result == {"disabled": False, "focusable": True}
+
+
+def test_required_metadata_fields_exist_for_every_entry():
+    result = node("""
+      const h = require('./templates/ui/context-help.js');
+      console.log(JSON.stringify(Object.values(h.HELP_METADATA).every(entry =>
+        entry.help_id && entry.screen && entry.target_key && entry.priority && entry.placement_reason &&
+        entry.locales.ja && entry.locales.en && Array.isArray(entry.locales.ja.related_help_ids)
+      )));
+    """)
+    assert result is True
+
+
+def test_runtime_reason_is_text_safe_value():
+    result = node("""
+      const h = require('./templates/ui/context-help.js');
+      const value = h.resolveContextHelp('traffic.empty_vs_failed_capture', {
+        unavailableReason:'<script>alert(1)</script><img src=x onerror=alert(2)>'
+      });
+      console.log(JSON.stringify(value.runtime.unavailableReason));
+    """)
+    assert "<script>" in result
+    assert "onerror" in result
+
+
+def test_view_title_help_is_adjacent_and_idempotent():
+    result = node(r"""
+      const h = require('./templates/ui/context-help.js');
+      class Node {
+        constructor(tag, doc) { this.tagName = tag; this.ownerDocument = doc; this.children = []; this.parentNode = null; this.parentElement = null; this.attrs = {}; this.listeners = {}; this.textContent = ''; this.className = ''; this.nextSibling = null; }
+        setAttribute(k, v) { this.attrs[k] = String(v); }
+        getAttribute(k) { return this.attrs[k] || null; }
+        addEventListener(k, v) { this.listeners[k] = v; }
+        appendChild(child) { return this.insertBefore(child, null); }
+        insertBefore(child, before) {
+          const index = before == null ? this.children.length : this.children.indexOf(before);
+          if (index < 0) throw new Error('missing sibling');
+          this.children.splice(index, 0, child); child.parentNode = this; child.parentElement = this;
+          this.children.forEach((item, i) => { item.nextSibling = this.children[i + 1] || null; });
+          return child;
+        }
+        querySelector(selector) {
+          return this.querySelectorAll(selector)[0] || null;
+        }
+        querySelectorAll(selector) {
+          const all = [];
+          const visit = (item) => { item.children.forEach(child => { if (selector === '[data-context-help]' && child.attrs['data-context-help']) all.push(child); if (selector === '.context-help-trigger' && child.className === 'context-help-trigger') all.push(child); visit(child); }); };
+          visit(this);
+          return all;
+        }
+        matches(selector) { return selector === '[data-context-help]' && !!this.attrs['data-context-help']; }
+      }
+      const doc = { createElement(tag) { return new Node(tag, doc); }, addEventListener(){}, removeEventListener(){}, body: null };
+      const parent = new Node('header', doc);
+      const title = new Node('strong', doc); title.setAttribute('data-context-help', 'shell.active_scan_context'); title.textContent = 'ポータル';
+      parent.appendChild(title);
+      h.attachContextHelp(title, 'shell.active_scan_context', {locale:'ja'});
+      h.attachContextHelp(title, 'shell.active_scan_context', {locale:'ja'});
+      console.log(JSON.stringify({text:title.textContent, childCount:parent.children.length, triggerAfter:parent.children[1].className}));
+    """)
+    assert result == {"text": "ポータル", "childCount": 2, "triggerAfter": "context-help-trigger"}
+
+
+def test_redact_handles_cycles_and_prototype_keys():
+    result = node(r"""
+      const h = require('./templates/ui/context-help.js');
+      const value = JSON.parse('{"safe":"ok","__proto__":{"polluted":true},"constructor":{"bad":true},"prototype":{"bad":true}}');
+      value.self = value;
+      value.items = []; value.items.push(value.items);
+      const clean = h.redact(value);
+      console.log(JSON.stringify({safe:clean.safe, self:clean.self, item:clean.items[0], polluted:typeof Object.prototype.polluted, ownProto:Object.prototype.hasOwnProperty.call(clean, '__proto__'), constructor:Object.prototype.hasOwnProperty.call(clean, 'constructor')}));
+    """)
+    assert result == {"safe": "ok", "self": "[Circular]", "item": "[Circular]", "polluted": "undefined", "ownProto": False, "constructor": False}
+
+
+def test_context_help_focus_restoration_depends_on_close_reason():
+    result = node(r"""
+      const h = require('./templates/ui/context-help.js');
+      class Node {
+        constructor(tag, doc) { this.tagName = tag; this.ownerDocument = doc; this.children = []; this.parentNode = null; this.parentElement = null; this.attrs = {}; this.listeners = {}; this.className = ''; this.nextSibling = null; this.focusCount = 0; this.focus = () => { this.focusCount += 1; }; }
+        setAttribute(k, v) { this.attrs[k] = String(v); }
+        getAttribute(k) { return this.attrs[k] || null; }
+        addEventListener(k, v) { this.listeners[k] = v; }
+        append(...items) { items.forEach(item => this.appendChild(item)); }
+        appendChild(child) { child.parentNode = this; child.parentElement = this; this.children.push(child); this.children.forEach((item, i) => item.nextSibling = this.children[i + 1] || null); return child; }
+        insertBefore(child, before) { const i = before == null ? this.children.length : this.children.indexOf(before); this.children.splice(i, 0, child); child.parentNode = this; child.parentElement = this; this.children.forEach((item, j) => item.nextSibling = this.children[j + 1] || null); return child; }
+        remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(item => item !== this); }
+        contains(node) { return this === node || this.children.some(child => child.contains(node)); }
+        querySelectorAll() { return []; }
+        querySelector() { return null; }
+        matches() { return false; }
+      }
+      const listeners = {};
+      const doc = { createElement(tag) { return new Node(tag, doc); }, addEventListener(k, v) { listeners[k] = v; }, removeEventListener(k) { delete listeners[k]; }, body: null };
+      const parent = new Node('div', doc);
+      const host = new Node('span', doc); host.setAttribute('data-context-help', 'shell.active_scan_context'); parent.appendChild(host);
+      const trigger = h.attachContextHelp(host, 'shell.active_scan_context')[0];
+      trigger._openContextHelp(true);
+      const outside = new Node('button', doc); parent.appendChild(outside);
+      listeners.pointerdown({target: outside});
+      const outsideCount = trigger.focusCount;
+      trigger._openContextHelp(true); listeners.keydown({key:'Escape'}); const escapeCount = trigger.focusCount;
+      trigger._openContextHelp(true);
+      const popover = parent.children[parent.children.length - 1]; const close = popover.children[popover.children.length - 1];
+      close.listeners.click({preventDefault(){}, stopPropagation(){}}); const closeCount = trigger.focusCount;
+      console.log(JSON.stringify({outside:outsideCount, escape:escapeCount, close:closeCount}));
+    """)
+    assert result["outside"] == 0
+    assert result["escape"] == 1
+    assert result["close"] == 2
+
+
+def test_findings_detail_help_is_adjacent_and_idempotent():
+    result = node(r"""
+      const contextHelp = require('./templates/ui/context-help.js');
+      global.VulixContextHelp = contextHelp;
+      const findings = require('./templates/ui/findings-module.js');
+      class Node {
+        constructor(tag, doc, text) { this.tagName = tag; this.ownerDocument = doc; this.children = []; this.parentNode = null; this.parentElement = null; this.attrs = {}; this.listeners = {}; this.className = ''; this.nextSibling = null; this.textContent = text || ''; }
+        setAttribute(k, v) { this.attrs[k] = String(v); }
+        getAttribute(k) { return this.attrs[k] || null; }
+        addEventListener(k, v) { this.listeners[k] = v; }
+        appendChild(child) { return this.insertBefore(child, null); }
+        insertBefore(child, before) { const i = before == null ? this.children.length : this.children.indexOf(before); this.children.splice(i, 0, child); child.parentNode = this; child.parentElement = this; this.children.forEach((item, j) => item.nextSibling = this.children[j + 1] || null); return child; }
+        querySelectorAll(selector) { const all = []; const visit = item => item.children.forEach(child => { if (selector === '[data-context-help]' && child.attrs['data-context-help']) all.push(child); visit(child); }); visit(this); return all; }
+        querySelector() { return null; }
+        matches() { return false; }
+      }
+      const doc = { createElement(tag) { return new Node(tag, doc); }, addEventListener(){}, removeEventListener(){}, body: null };
+      const detail = new Node('section', doc);
+      [['h3','findings.severity_confidence_verification','SQLI on q'], ['div','findings.hypothesis_vs_confirmed','Agent'], ['div','findings.reverify_and_evidence','reproduced']].forEach(([tag, id, text]) => { const host = new Node(tag, doc, text); host.setAttribute('data-context-help', id); detail.appendChild(host); });
+      findings.attachFindingsContextHelp(detail, {locale:'ja'});
+      findings.attachFindingsContextHelp(detail, {locale:'ja'});
+      console.log(JSON.stringify({texts:detail.children.filter(x => x.attrs['data-context-help']).map(x => x.textContent), triggers:detail.children.filter(x => x.className === 'context-help-trigger').length}));
+    """)
+    assert result == {"texts": ["SQLI on q", "Agent", "reproduced"], "triggers": 3}

@@ -1,4 +1,5 @@
 # Explicitly excluded from the required test job; run only in non-required suites.
+tests/test_ui_context_help.py # deterministic context help registry and DOM contract tests run separately
 tests/benchmarks/test_agent_eval_gate.py # excluded from required CI selection
 tests/test_ui_feature_viewer_registry.py # excluded from required CI selection
 tests/benchmarks/test_agent_replay_gate.py # excluded from required CI selection

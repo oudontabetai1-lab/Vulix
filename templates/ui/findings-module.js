@@ -73,6 +73,12 @@
     redactText: function (value) { return redactDisplayText(value); },
   };
 
+  function attachFindingsContextHelp(container, options) {
+    if (!container || !global.VulixContextHelp ||
+        typeof global.VulixContextHelp.attachContextHelp !== 'function') return [];
+    return global.VulixContextHelp.attachContextHelp(container, options || {});
+  }
+
   /**
    * Deterministic finding key matching legacy dashboard and backend dedup key.
    * @param {Object} d
@@ -951,6 +957,7 @@
       titleRow.className = 'findings-detail-title-row';
       const hTitle = document.createElement('h3');
       hTitle.className = 'findings-detail-title';
+      hTitle.setAttribute('data-context-help', 'findings.severity_confidence_verification');
       hTitle.textContent = `${(finding.check_type || 'finding').toUpperCase()} on ${finding.field_name || 'URL'}`;
       titleRow.appendChild(hTitle);
       header.appendChild(titleRow);
@@ -969,6 +976,7 @@
 
       const secondaryGroup = document.createElement('div');
       secondaryGroup.className = 'findings-badge-group findings-badge-group-secondary';
+      secondaryGroup.setAttribute('data-context-help', 'findings.reverify_and_evidence');
       secondaryGroup.dataset.hierarchy = 'secondary';
       const bVerify = document.createElement('span');
       bVerify.className = verify.cls;
@@ -977,6 +985,7 @@
 
       const mutedGroup = document.createElement('div');
       mutedGroup.className = 'findings-badge-group findings-badge-group-muted';
+      mutedGroup.setAttribute('data-context-help', 'findings.hypothesis_vs_confirmed');
       mutedGroup.dataset.hierarchy = 'muted';
       const bReview = document.createElement('span');
       bReview.className = review.cls;
@@ -1128,6 +1137,9 @@
       evSection.appendChild(evContainer);
 
       dom.detailContent.appendChild(evSection);
+      attachFindingsContextHelp(dom.detailContent, {
+        locale: document.documentElement && document.documentElement.lang || 'ja',
+      });
     }
 
     const CHUNK_SIZE = 50;
@@ -1684,6 +1696,7 @@
     redactDisplayUrl: redactDisplayUrl,
     redactDisplayText: redactDisplayText,
     findingViewerHelpers: findingViewerHelpers,
+    attachFindingsContextHelp: attachFindingsContextHelp,
     findingKey: findingKey,
     getFindingId: getFindingId,
     getSeverityLabel: getSeverityLabel,

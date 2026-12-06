@@ -1847,6 +1847,7 @@
     modeSection.className = 'setup-mode-section';
     const modeTitle = doc.createElement('span');
     modeTitle.className = 'setup-section-label';
+    modeTitle.setAttribute('data-context-help', 'setup.scan_mode');
     modeTitle.textContent = 'スキャンモード:';
     const modeGroup = doc.createElement('div');
     modeGroup.className = 'setup-mode-group';
@@ -1949,6 +1950,7 @@
 
     const prelaunchTitle = doc.createElement('span');
     prelaunchTitle.className = 'setup-prelaunch-title';
+    prelaunchTitle.setAttribute('data-context-help', 'setup.preflight_readiness');
     prelaunchTitle.textContent = 'スキャン準備状態:';
 
     const prelaunchBadge = doc.createElement('span');
