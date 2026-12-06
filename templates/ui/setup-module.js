@@ -1915,7 +1915,7 @@
 
     // Start Scan Button
     const startSection = doc.createElement('div');
-    startSection.className = 'setup-start-section';
+    startSection.className = 'setup-start-section setup-primary-action';
 
     const startBtn = doc.createElement('button');
     startBtn.type = 'button';
@@ -1927,7 +1927,10 @@
     const preflightBtn = doc.createElement('button');
     preflightBtn.type = 'button';
     preflightBtn.id = 'setupPreflightBtn';
-    preflightBtn.className = 'history-btn setup-preflight-btn';
+    preflightBtn.className = 'history-btn setup-preflight-btn setup-preflight-alias';
+    preflightBtn.hidden = true;
+    preflightBtn.setAttribute('aria-hidden', 'true');
+    preflightBtn.tabIndex = -1;
     preflightBtn.textContent = '⚡ スキャン準備チェック';
     startSection.appendChild(preflightBtn);
 
@@ -1963,7 +1966,10 @@
     const prelaunchRerunBtn = doc.createElement('button');
     prelaunchRerunBtn.type = 'button';
     prelaunchRerunBtn.id = 'setupPrelaunchRerunBtn';
-    prelaunchRerunBtn.className = 'setup-prelaunch-rerun-btn';
+    prelaunchRerunBtn.className = 'setup-prelaunch-rerun-btn setup-preflight-alias';
+    prelaunchRerunBtn.hidden = true;
+    prelaunchRerunBtn.setAttribute('aria-hidden', 'true');
+    prelaunchRerunBtn.tabIndex = -1;
     prelaunchRerunBtn.textContent = '⚡ 準備チェック実行';
 
     prelaunchHeader.appendChild(prelaunchTitleGroup);
@@ -2014,7 +2020,7 @@
     // Readiness / Preflight Panel Section
     const readinessSection = doc.createElement('div');
     readinessSection.id = 'setupReadinessSection';
-    readinessSection.className = 'setup-readiness-section';
+    readinessSection.className = 'setup-readiness-section setup-readiness-primary';
 
     const readinessHeader = doc.createElement('div');
     readinessHeader.className = 'setup-readiness-header';
@@ -2030,6 +2036,7 @@
     runPreflightBtn.type = 'button';
     runPreflightBtn.id = 'setupRunPreflightBtn';
     runPreflightBtn.className = 'history-btn setup-preflight-btn';
+    runPreflightBtn.setAttribute('aria-label', 'スキャン開始前の準備チェックを実行');
     runPreflightBtn.textContent = '⚡ 準備チェック実行';
 
     readinessTitleRow.appendChild(readinessTitle);

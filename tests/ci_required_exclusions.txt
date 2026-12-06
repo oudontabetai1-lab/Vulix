@@ -389,6 +389,7 @@ tests/test_ui_monitor_layout.py # excluded from required CI selection
 tests/test_ui_monitor_layout_browser.py # excluded from required CI selection
 tests/test_ui_navigation_and_hierarchy.py # excluded from required CI selection
 tests/test_ui_perf_benchmark.py # excluded from required CI selection
+tests/test_ui_typography_hierarchy.py # synthetic typography, hierarchy, and dense UI contract tests run in the focused UI suite
 tests/test_ui_settings_view.py # excluded from required CI selection
 tests/test_ui_results_navigation.py # browser-independent result CTA/deep-link state contracts run separately
 tests/test_ui_sidebar_navigation.py # synthetic sidebar grouping, breadcrumb, keyboard, and XSS contract tests run separately

@@ -456,7 +456,7 @@
 
     // Meta items
     const meta = document.createElement('span');
-    meta.className = 'scan-status-meta';
+    meta.className = 'scan-status-meta scan-status-secondary';
 
     // Mode badge
     if (mode) {
@@ -617,7 +617,10 @@
       meta.appendChild(helpBtn);
     }
 
-    bar.appendChild(main);
+    const primary = document.createElement('span');
+    primary.className = 'scan-status-primary';
+    primary.appendChild(main);
+    bar.appendChild(primary);
     bar.appendChild(meta);
     const note = document.createElement('span');
     note.className = 'scan-status-message';
