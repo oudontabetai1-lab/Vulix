@@ -97,6 +97,7 @@ tests/test_configured_secret_redaction.py # excluded from required CI selection
 tests/test_confirmed_nondialog_reproduced.py # excluded from required CI selection
 tests/test_content_provenance_guard.py # pure synthetic provenance/guard tests; required focused suite runs separately
 tests/test_probe_evidence_ledger.py # pure synthetic append-only evidence/artifact/grounding tests; required focused suite runs separately
+tests/test_agent_experience_memory.py # pure synthetic three-tier memory, redaction, retrieval, lifecycle, and provenance tests run separately
 tests/test_runtime_scope_sentinel.py # pure synthetic runtime scope boundary tests; required focused suite runs separately
 tests/test_context_mutator.py # excluded from required CI selection
 tests/test_cookie_sync.py # excluded from required CI selection

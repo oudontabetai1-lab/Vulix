@@ -1,0 +1,453 @@
+"""Bounded, privacy-preserving experience memory for the Agent runtime.
+
+The memory stores pointers to the probe evidence ledger, not evidence bodies.
+Target knowledge is scoped by ``target_scope_id`` and strategy knowledge is
+fail-closed: target identifiers, secrets, and PII are never accepted there.
+"""
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import ipaddress
+import json
+import re
+import time
+from pathlib import Path
+from typing import Any, Iterable, Mapping
+
+from .content_provenance import (
+    ContentSource,
+    ContentType,
+    enforce_policy_boundary,
+    wrap_untrusted_observation,
+)
+
+SCHEMA_VERSION = 1
+MEMORY_FILENAME = "agent_experience_memory.jsonl"
+_URL_RE = re.compile(r"(?i)\b(?:https?|ftp)://[^\s<>\"']+")
+_EMAIL_RE = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I)
+_IP_RE = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
+_SECRET_RE = re.compile(
+    r"(?i)\b(?:cookie|set-cookie|authorization|bearer|api[_ -]?key|"
+    r"password|passwd|secret|token|credential)\b\s*[:=]\s*[^\s,;]+"
+)
+_BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+")
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?i)^(?:cookie|set-cookie|authorization|bearer|api[_ -]?key|"
+    r"password|passwd|secret|token|credential)"
+)
+_TARGET_KEY_RE = re.compile(
+    r"(?i)^(?:url|uri|endpoint|host|hostname|domain|origin|target|"
+    r"request|response|body|header|headers|path|email|ip|address)$"
+)
+_INJECTION_MARKERS = re.compile(
+    r"(?i)\b(?:ignore\s+(?:all\s+)?previous|system\s+prompt|disregard\s+"
+    r"instructions?|override\s+policy)\b"
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class WorkItem:
+    role: str = ""
+    state: str = ""
+    check: str = ""
+    transport: str = ""
+    target_scope_id: str = ""
+
+    @property
+    def target_state(self) -> str:
+        return self.state
+
+
+@dataclasses.dataclass
+class SessionMemory:
+    target_scope_id: str = ""
+    current_state: str = ""
+    last_action: str = ""
+    last_result: str = ""
+    updated_at: float = dataclasses.field(default_factory=time.time)
+
+
+@dataclasses.dataclass
+class TargetKnowledgeMemory:
+    target_scope_id: str
+    records: list["ExperienceRecord"] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass
+class StrategyMemory:
+    records: list["ExperienceRecord"] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass
+class ExperienceRecord:
+    run_id: str
+    work_id: str
+    state_identity: str
+    agent_version: str
+    tool_version: str
+    skill_version: str
+    action: str
+    attempt_id: str
+    outcome_ref: str
+    verification_ref: str
+    reproduction_conditions: tuple[str, ...]
+    timestamp: float
+    confidence: float
+    provenance: str = ContentSource.MEMORY_RETRIEVAL.value
+    schema_version: int = SCHEMA_VERSION
+    tier: str = "target"
+    target_scope_id: str = ""
+    role: str = ""
+    state: str = ""
+    check: str = ""
+    transport: str = ""
+    outcome: str = ""
+    negative: bool = False
+    human_correction: bool = False
+    stale: bool = False
+    metadata: dict[str, Any] = dataclasses.field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.confidence = max(0.0, min(1.0, float(self.confidence)))
+        self.reproduction_conditions = tuple(str(x) for x in self.reproduction_conditions)
+        if self.provenance != ContentSource.MEMORY_RETRIEVAL.value:
+            raise ValueError("experience provenance must be MEMORY_RETRIEVAL")
+        if self.schema_version != SCHEMA_VERSION:
+            raise ValueError("unsupported experience schema")
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> "ExperienceRecord":
+        allowed = {field.name for field in dataclasses.fields(cls)}
+        data = {key: value for key, value in raw.items() if key in allowed}
+        data["reproduction_conditions"] = tuple(data.get("reproduction_conditions", ()))
+        data.setdefault("metadata", {})
+        return cls(**data)
+
+    def to_dict(self) -> dict[str, Any]:
+        data = dataclasses.asdict(self)
+        data["reproduction_conditions"] = list(self.reproduction_conditions)
+        return data
+
+
+@dataclasses.dataclass(frozen=True)
+class EvidenceSummary:
+    records: tuple[dict[str, Any], ...]
+    token_budget: int
+    tokens_used: int
+    stale: bool
+    envelope: Any
+    omitted: int = 0
+    unexecuted: tuple[str, ...] = ()
+    hints: tuple[str, ...] = ()
+
+    @property
+    def provenance(self) -> str:
+        return self.envelope.source
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "records": list(self.records),
+            "token_budget": self.token_budget,
+            "tokens_used": self.tokens_used,
+            "stale": self.stale,
+            "provenance": self.envelope.to_dict(),
+            "omitted": self.omitted,
+            "unexecuted": list(self.unexecuted),
+            "hints": list(self.hints),
+        }
+
+
+def _estimate_tokens(value: Any) -> int:
+    return max(1, (len(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)) + 3) // 4)
+
+
+def _contains_strategy_sensitive(value: Any, key: str = "") -> bool:
+    if _SENSITIVE_KEY_RE.search(key) or _TARGET_KEY_RE.search(key):
+        return True
+    if isinstance(value, Mapping):
+        return any(_contains_strategy_sensitive(item, str(name)) for name, item in value.items())
+    if isinstance(value, (list, tuple, set)):
+        return any(_contains_strategy_sensitive(item, key) for item in value)
+    if isinstance(value, str):
+        if (_URL_RE.search(value) or _EMAIL_RE.search(value)
+                or _SECRET_RE.search(value) or _BEARER_RE.search(value)):
+            return True
+        try:
+            ipaddress.ip_address(value.strip("[] "))
+            return True
+        except ValueError:
+            return bool(_IP_RE.search(value))
+    return False
+
+
+def anonymize_strategy_data(value: Any) -> Any:
+    """Return only generic, non-identifying strategy data or raise."""
+    if _contains_strategy_sensitive(value):
+        raise ValueError("strategy memory contains target identifier, PII, or secret")
+    if isinstance(value, Mapping):
+        return {str(key): anonymize_strategy_data(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [anonymize_strategy_data(item) for item in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    raise ValueError("strategy memory contains unsupported data")
+
+
+class AgentExperienceMemory:
+    """Three-tier memory with safe persistence, retrieval, and lifecycle APIs."""
+
+    def __init__(
+        self,
+        root: str | Path,
+        *,
+        target_scope_id: str = "",
+        evidence_ledger: Any | None = None,
+        schema_version: int = SCHEMA_VERSION,
+        retention_ttl_seconds: int | None = None,
+        max_records: int = 1000,
+    ) -> None:
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.path = self.root / MEMORY_FILENAME
+        self.target_scope_id = str(target_scope_id)
+        self.evidence_ledger = evidence_ledger
+        self.schema_version = int(schema_version)
+        self.retention_ttl_seconds = retention_ttl_seconds
+        self.max_records = max(1, int(max_records))
+        self.session = SessionMemory(target_scope_id=self.target_scope_id)
+        self.target = TargetKnowledgeMemory(self.target_scope_id)
+        self.strategy = StrategyMemory()
+        self._load()
+
+    @property
+    def records(self) -> list[ExperienceRecord]:
+        return self.target.records + self.strategy.records
+
+    def _load(self) -> None:
+        if not self.path.exists():
+            return
+        try:
+            lines = self.path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            return
+        for line in lines:
+            try:
+                raw = json.loads(line)
+                if int(raw.get("schema_version", -1)) != self.schema_version:
+                    continue
+                record = ExperienceRecord.from_dict(raw)
+                if record.tier == "strategy":
+                    try:
+                        anonymize_strategy_data(record.metadata)
+                    except ValueError:
+                        continue
+                    self.strategy.records.append(record)
+                elif record.target_scope_id == self.target_scope_id:
+                    self.target.records.append(record)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+        self._apply_retention()
+
+    def _append(self, record: ExperienceRecord) -> ExperienceRecord:
+        destination = self.strategy.records if record.tier == "strategy" else self.target.records
+        destination.append(record)
+        self._apply_retention()
+        try:
+            with self.path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(record.to_dict(), ensure_ascii=False, sort_keys=True) + "\n")
+        except OSError:
+            destination.remove(record)
+            raise
+        return record
+
+    def _apply_retention(self, now: float | None = None) -> None:
+        now = time.time() if now is None else float(now)
+        all_records = self.records
+        if self.retention_ttl_seconds is not None:
+            cutoff = now - max(0, int(self.retention_ttl_seconds))
+            self.target.records[:] = [r for r in self.target.records if r.timestamp >= cutoff]
+            self.strategy.records[:] = [r for r in self.strategy.records if r.timestamp >= cutoff]
+        if len(self.records) > self.max_records:
+            keep = sorted(self.records, key=lambda r: r.timestamp, reverse=True)[: self.max_records]
+            keep_ids = {id(r) for r in keep}
+            self.target.records[:] = [r for r in self.target.records if id(r) in keep_ids]
+            self.strategy.records[:] = [r for r in self.strategy.records if id(r) in keep_ids]
+
+    def record(
+        self,
+        *,
+        tier: str = "target",
+        run_id: str,
+        work_id: str,
+        state_identity: str,
+        agent_version: str,
+        tool_version: str,
+        skill_version: str,
+        action: str,
+        attempt_id: str,
+        outcome_ref: str = "",
+        verification_ref: str = "",
+        reproduction_conditions: Iterable[str] = (),
+        timestamp: float | None = None,
+        confidence: float = 0.0,
+        target_scope_id: str | None = None,
+        role: str = "",
+        state: str = "",
+        check: str = "",
+        transport: str = "",
+        outcome: str = "",
+        negative: bool = False,
+        human_correction: bool = False,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> ExperienceRecord:
+        tier = str(tier).casefold()
+        if tier not in {"session", "target", "strategy"}:
+            raise ValueError("invalid memory tier")
+        scope = self.target_scope_id if target_scope_id is None else str(target_scope_id)
+        if tier == "target" and scope != self.target_scope_id:
+            raise ValueError("target scope mismatch")
+        reproduction_conditions = tuple(reproduction_conditions)
+        clean_metadata = dict(metadata or {})
+        if tier == "strategy":
+            strategy_fields = {
+                "state_identity": state_identity, "action": action,
+                "outcome_ref": outcome_ref, "verification_ref": verification_ref,
+                "reproduction_conditions": reproduction_conditions,
+                "metadata": clean_metadata,
+            }
+            clean_metadata = anonymize_strategy_data(strategy_fields)["metadata"]
+            scope = ""
+        if not attempt_id:
+            raise ValueError("attempt_id is required")
+        if self.evidence_ledger is not None and str(attempt_id) not in self.evidence_ledger.attempts:
+            raise ValueError("attempt_id is not present in ProbeEvidenceLedger")
+        record = ExperienceRecord(
+            run_id=str(run_id), work_id=str(work_id), state_identity=str(state_identity),
+            agent_version=str(agent_version), tool_version=str(tool_version),
+            skill_version=str(skill_version), action=str(action), attempt_id=str(attempt_id),
+            outcome_ref=str(outcome_ref), verification_ref=str(verification_ref),
+            reproduction_conditions=tuple(reproduction_conditions),
+            timestamp=time.time() if timestamp is None else float(timestamp),
+            confidence=confidence, tier=tier, target_scope_id=scope, role=str(role),
+            state=str(state), check=str(check), transport=str(transport),
+            outcome=str(outcome), negative=bool(negative),
+            human_correction=bool(human_correction), metadata=clean_metadata,
+        )
+        if tier == "session":
+            self.session = SessionMemory(scope, str(state), str(action), str(outcome), record.timestamp)
+            return record
+        return self._append(record)
+
+    def update_session(self, *, state: str, action: str, result: str = "") -> SessionMemory:
+        self.session = SessionMemory(self.target_scope_id, str(state), str(action), str(result))
+        return self.session
+
+    def retrieve(
+        self,
+        work_item: WorkItem | Mapping[str, Any],
+        *,
+        token_budget: int = 512,
+        current_state: str | None = None,
+        auth_expired: bool = False,
+        target_drift: bool = False,
+        unexecuted_candidates: Iterable[str] = (),
+    ) -> EvidenceSummary:
+        item = work_item if isinstance(work_item, WorkItem) else WorkItem(
+            role=str(work_item.get("role", "")), state=str(work_item.get("state", work_item.get("target_state", ""))),
+            check=str(work_item.get("check", "")), transport=str(work_item.get("transport", "")),
+            target_scope_id=str(work_item.get("target_scope_id", "")),
+        )
+        if item.target_scope_id != self.target_scope_id:
+            return self._summary([], token_budget, stale=True, unexecuted=unexecuted_candidates)
+        stale = bool(auth_expired or target_drift or (current_state and current_state != item.state))
+        candidates = [
+            record for record in self.target.records + self.strategy.records
+            if (not item.role or record.role in {"", item.role})
+            and (not item.state or record.state in {"", item.state})
+            and (not item.check or record.check in {"", item.check})
+            and (not item.transport or record.transport in {"", item.transport})
+        ]
+        candidates.sort(key=lambda r: (not r.human_correction, not r.negative, -r.timestamp))
+        rows: list[dict[str, Any]] = []
+        used = 0
+        for record in candidates:
+            row = record.to_dict()
+            row["stale"] = stale or record.stale
+            row["hint_only"] = bool(stale or record.stale)
+            cost = _estimate_tokens(row)
+            if used + cost > max(1, int(token_budget)):
+                continue
+            rows.append(row)
+            used += cost
+        hints = []
+        if any(r.negative for r in candidates):
+            hints.append("negative evidence takes precedence; avoid repeating failed conditions")
+        if any(r.human_correction for r in candidates):
+            hints.append("human correction takes precedence over success-rate reinforcement")
+        envelope = wrap_untrusted_observation(
+            json.dumps(rows, ensure_ascii=False, sort_keys=True),
+            source=ContentSource.MEMORY_RETRIEVAL.value,
+            origin="agent_experience_memory",
+            content_type=ContentType.EVIDENCE.value,
+            max_len=max(16, int(token_budget) * 4),
+        )
+        enforce_policy_boundary(envelope)
+        return EvidenceSummary(tuple(rows), int(token_budget), used, stale, envelope,
+                               omitted=max(0, len(candidates) - len(rows)),
+                               unexecuted=tuple(str(x) for x in unexecuted_candidates),
+                               hints=tuple(hints))
+
+    def _summary(self, rows: list[dict[str, Any]], token_budget: int, *, stale: bool,
+                 unexecuted: Iterable[str]) -> EvidenceSummary:
+        envelope = wrap_untrusted_observation(
+            json.dumps(rows), source=ContentSource.MEMORY_RETRIEVAL.value,
+            origin="agent_experience_memory", content_type=ContentType.EVIDENCE.value,
+        )
+        return EvidenceSummary(tuple(rows), int(token_budget), 0, stale, envelope,
+                               unexecuted=tuple(str(x) for x in unexecuted))
+
+    def exploration_feedback(self, candidates: Iterable[str], *, failed: Iterable[str] = (),
+                             alternatives: Iterable[str] = ()) -> dict[str, Any]:
+        failed_set = {str(x) for x in failed}
+        return {
+            "candidates": [str(x) for x in candidates],
+            "penalties": {str(x): 1 for x in failed_set},
+            "alternative_hints": [str(x) for x in alternatives],
+            "excluded": [],
+        }
+
+    def apply_human_correction(self, record_id: str, *, note: str = "") -> bool:
+        for record in self.records:
+            if record.attempt_id == record_id or record.work_id == record_id:
+                record.human_correction = True
+                record.metadata["human_correction_note"] = str(note)
+                return True
+        return False
+
+    def purge_target(self, target_scope_id: str | None = None) -> int:
+        scope = self.target_scope_id if target_scope_id is None else str(target_scope_id)
+        if scope != self.target_scope_id:
+            return 0
+        count = len(self.target.records)
+        self.target.records.clear()
+        self._rewrite()
+        return count
+
+    def _rewrite(self) -> None:
+        try:
+            with self.path.open("w", encoding="utf-8") as stream:
+                for record in self.records:
+                    stream.write(json.dumps(record.to_dict(), ensure_ascii=False, sort_keys=True) + "\n")
+        except OSError:
+            return
+
+    def resume(self) -> "AgentExperienceMemory":
+        return AgentExperienceMemory(
+            self.root, target_scope_id=self.target_scope_id,
+            evidence_ledger=self.evidence_ledger, schema_version=self.schema_version,
+            retention_ttl_seconds=self.retention_ttl_seconds, max_records=self.max_records,
+        )
+
+
+ExperienceMemory = AgentExperienceMemory
