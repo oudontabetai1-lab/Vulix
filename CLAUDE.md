@@ -130,6 +130,7 @@ python scripts/check_docs.py
 
 # テスト（CI と同一。push 前に必ず通す）
 pytest -q --ignore=tests/test_end_to_end_scan.py
+pytest -q tests/test_normal_smoke.py                  # CI の最後の smoke（serve と UI のみ・スキャンなし）
 pytest -q tests/test_ui_app_screens_e2e.py            # /app 主要8画面 E2E（要 Chromium）
 WSCAN_E2E=1 pytest tests/test_end_to_end_scan.py     # E2E はオプトイン（実ブラウザ）
 

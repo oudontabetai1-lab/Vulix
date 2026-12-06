@@ -1,16 +1,13 @@
-"""高速 E2E スモーク（CI ブロッキング）。
+"""高速 E2E スモーク（``WSCAN_E2E=1`` の opt-in。CI の ``test`` job からは呼ばない）。
 
 full E2E（``test_end_to_end_scan.py``・1スキャン最大 900s）は重く nightly 専用だが、
 crawl→plan→attack→verify の実ブラウザ経路が「通しで完走し基本脆弱性を1件検出する」ことは
-**PR 毎に**確かめたい（ような通し停止・クラッシュ回帰を検知するため）。
+短時間で確かめるためのもの（通し停止・クラッシュ回帰の検知）。
 
 最小フィクスチャ ``vuln_app`` の反射 XSS（``/search?q=``）に対して XSS スキャンを1本走らせ、
 tight な上限内に完走し XSS を検出することだけを確認する軽量スモーク。
 
-CI では ``WSCAN_E2E=1`` + Chromium 有りで **ブロッキング** 実行する。Chromium が無い/起動不能な
-環境（通常の非E2E CI ステップ・開発者ローカル）では skip し、非E2E スイートを壊さない。
-インフラ都合（``playwright install`` の一時 403 等）で Chromium が入らなかった場合も skip に倒し、
-コード回帰だけをブロッキング対象にする。
+``WSCAN_E2E`` 未設定、または Chromium が無い/起動不能な環境では skip し、非E2E スイートを壊さない。
 """
 from __future__ import annotations
 
