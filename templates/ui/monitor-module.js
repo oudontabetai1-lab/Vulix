@@ -423,7 +423,7 @@
 
       // Create layout toolbar
       const layoutToolbar = legacyDocument.createElement('div');
-      layoutToolbar.className = 'monitor-layout-toolbar';
+      layoutToolbar.className = 'monitor-layout-toolbar monitor-toolbar-secondary';
       layoutToolbar.setAttribute('role', 'toolbar');
       layoutToolbar.setAttribute('aria-label', 'レイアウトプリセット');
       layoutToolbar.innerHTML = '<button type="button" class="layout-preset-btn active" data-preset="standard" title="標準レイアウト" aria-pressed="true">標準</button><button type="button" class="layout-preset-btn" data-preset="browser-focused" title="ブラウザ優先レイアウト" aria-pressed="false">ブラウザ</button><button type="button" class="layout-preset-btn" data-preset="log-focused" title="ログ優先レイアウト" aria-pressed="false">ログ</button>';
@@ -777,6 +777,18 @@
 /* wsBadge は JS が className を書き換えるので id で指定する。 */
 .header .shell-duplicate, .header #wsBadge { display: none !important; }
 .header { flex-wrap: wrap; gap: 6px 10px; }
+.header .monitor-toolbar-secondary {
+  margin-left: auto;
+  padding-left: 8px;
+  border-left: 1px solid var(--border);
+  min-width: 0;
+}
+.header .header-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
 .main {
   display: flex !important;
   flex-direction: row !important;

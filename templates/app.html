@@ -10,7 +10,7 @@
   <link rel="stylesheet" href="/ui/components.css">
   <style>
     * { box-sizing: border-box; }
-    body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--text); font: 14px system-ui, sans-serif; }
+    body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--text); font-family: var(--font-sans); font-size: var(--font-body, 0.875rem); line-height: var(--lh-body, 1.5); }
     .app { display: grid; grid-template-columns: 220px minmax(0, 1fr); min-height: 100vh; }
     :focus-visible { outline: var(--focus-outline, 2px solid var(--accent)); outline-offset: var(--focus-ring-offset, 2px); }
     aside { padding: var(--space-xl) 14px; background: var(--rail); border-right: 1px solid var(--border); overflow-y: auto; max-height: 100vh; position: sticky; top: 0; box-sizing: border-box; }
@@ -44,29 +44,31 @@
     main { min-width: 0; display: flex; flex-direction: column; }
     header { min-height: 58px; display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 10px 20px; border-bottom: 1px solid var(--border); background: var(--surface); }
     #scanContext { color: var(--text-muted); font-size: .82rem; overflow-wrap: anywhere; display: inline-flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
-    .scan-status-bar { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 0.8rem; min-width: 0; }
+    .scan-status-bar { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: var(--font-meta, 0.8125rem); line-height: var(--lh-body, 1.5); min-width: 0; }
     .scan-status-message[hidden] { display: none; }
     .scan-progress-group { display: contents; }
-    .scan-status-message { flex-basis: 100%; min-width: 0; font-size: 0.74rem; overflow-wrap: anywhere; }
-    .scan-owner-badge, .scan-progress-basis, .scan-eta-finish { font-size: 0.72rem; color: var(--text-muted); overflow-wrap: anywhere; min-width: 0; }
+    .scan-status-message { flex-basis: 100%; min-width: 0; font-size: var(--font-meta, 0.8125rem); overflow-wrap: anywhere; }
+    .scan-owner-badge, .scan-progress-basis, .scan-eta-finish { font-size: var(--font-meta, 0.8125rem); color: var(--text-muted); overflow-wrap: anywhere; min-width: 0; }
     .scan-stale-notice { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-    .scan-status-main { font-weight: 600; color: var(--text); display: inline-flex; align-items: center; gap: 4px; }
-    .scan-status-meta { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-    .scan-mode-badge { font-size: 0.72rem; color: var(--text-muted); border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px; font-weight: 600; text-transform: uppercase; }
-    .scan-target-url { font-size: 0.74rem; color: var(--text-muted); max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .scan-phase-badge { font-size: 0.72rem; padding: 1px 6px; border-radius: 4px; background: var(--surface2); color: var(--text-muted); border: 1px solid var(--border); }
-    .scan-conn-badge { font-size: 0.72rem; font-weight: 600; display: inline-flex; align-items: center; gap: 3px; }
+    .scan-status-primary { display: inline-flex; align-items: center; min-width: 0; color: var(--text); font-weight: 700; }
+    .scan-status-main { font-weight: 700; color: var(--text); display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+    .scan-status-meta { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+    .scan-status-secondary { color: var(--text-muted); padding-left: 8px; border-left: 1px solid var(--border); }
+    .scan-mode-badge { font-size: var(--font-badge, 0.75rem); color: var(--text-muted); border: 1px solid var(--border); border-radius: 4px; padding: 2px 6px; font-weight: 600; text-transform: uppercase; }
+    .scan-target-url { font-size: var(--font-meta, 0.8125rem); color: var(--text-muted); max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+    .scan-phase-badge { font-size: var(--font-badge, 0.75rem); padding: 2px 6px; border-radius: 4px; background: var(--surface2); color: var(--text-muted); border: 1px solid var(--border); }
+    .scan-conn-badge { font-size: var(--font-badge, 0.75rem); font-weight: 700; display: inline-flex; align-items: center; gap: 3px; }
     .scan-conn-connected { color: var(--state-completed); }
     .scan-conn-reconnecting { color: var(--state-paused); }
     .scan-conn-disconnected { color: var(--state-failed); }
     .scan-conn-auth_required { color: var(--state-failed); }
     .scan-conn-unknown { color: var(--text-muted); }
-    .scan-freshness-badge { font-size: 0.72rem; font-weight: 500; color: var(--text-muted); text-transform: uppercase; }
+    .scan-freshness-badge { font-size: var(--font-badge, 0.75rem); font-weight: 600; color: var(--text-muted); text-transform: uppercase; }
     .scan-freshness-fresh { color: var(--text-muted); }
     .scan-freshness-stale { color: var(--state-stale); font-weight: 600; }
     .scan-freshness-snapshot, .scan-freshness-unknown { color: var(--text-muted); }
-    .scan-updated-at { font-size: 0.72rem; color: var(--text-muted); }
-    .scan-state-badge { font-size: 0.74rem; padding: 1px 6px; border-radius: 4px; font-weight: 600; display: inline-flex; align-items: center; gap: 4px; }
+    .scan-updated-at { font-size: var(--font-meta, 0.8125rem); color: var(--text-muted); }
+    .scan-state-badge { font-size: var(--font-badge, 0.75rem); padding: 2px 6px; border-radius: 4px; font-weight: 700; display: inline-flex; align-items: center; gap: 4px; }
     .scan-state-running, .scan-state-scanning { background: var(--status-running-bg); color: var(--state-running); border: 1px solid var(--status-running-border); }
     .scan-state-done, .scan-state-completed { background: var(--status-pass-bg); color: var(--state-completed); border: 1px solid var(--status-pass-border); }
     .scan-state-aborted, .scan-state-aborting, .scan-state-paused { background: var(--status-warning-bg); color: var(--state-paused); border: 1px solid var(--status-warning-border); }
@@ -110,6 +112,10 @@
     .findings-card-hdr { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
     .findings-card-type { font-weight: 700; font-size: 0.85rem; color: var(--text); }
     .findings-card-badges { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+    .findings-badge-group { display: inline-flex; align-items: center; gap: 4px; min-width: 0; flex-wrap: wrap; }
+    .findings-badge-group-primary { order: 1; }
+    .findings-badge-group-secondary { order: 2; }
+    .findings-badge-group-muted { order: 3; color: var(--text-muted); opacity: .9; }
     .findings-card-field { font-size: 0.78rem; font-weight: 600; color: var(--text); font-family: ui-monospace, monospace; word-break: break-all; overflow-wrap: anywhere; }
     .findings-card-url { font-size: 0.74rem; color: var(--text-muted); word-break: break-all; overflow-wrap: anywhere; }
     .findings-card-evidence { font-size: 0.74rem; color: var(--text-muted); line-height: 1.3; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; word-break: break-all; overflow-wrap: anywhere; }
@@ -124,18 +130,18 @@
     .findings-evidence-wrap { border: 1px solid var(--border); border-radius: 6px; padding: 14px; background: var(--surface2); }
     .agent-finding-callout { background: var(--accent-glow); border: 1px solid var(--accent); border-radius: 6px; padding: 10px 14px; font-size: 0.78rem; line-height: 1.4; color: var(--text); }
     /* Findings Badge Hierarchy (Primary: sev-badge, Secondary: verify-badge, Tertiary: review-badge & provenance-badge) */
-    .sev-badge { display: inline-flex; align-items: center; padding: 3px 8px; border-radius: 4px; font-size: var(--font-size-2xs, 0.7rem); font-weight: 700; line-height: var(--line-height-tight, 1.25); letter-spacing: 0.04em; text-transform: uppercase; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2); }
+    .sev-badge { display: inline-flex; align-items: center; padding: 3px 8px; border-radius: 4px; font-size: var(--font-badge, 0.75rem); font-weight: 700; line-height: var(--lh-tight, 1.25); letter-spacing: 0.04em; text-transform: uppercase; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2); }
     .sev-badge.sev-critical { color: var(--critical); border: 1.5px solid var(--critical); background: rgba(226,112,143,0.22); }
     .sev-badge.sev-high { color: var(--high); border: 1.5px solid var(--high); background: rgba(217,154,99,0.22); }
     .sev-badge.sev-medium { color: var(--medium); border: 1.5px solid var(--medium); background: rgba(199,185,106,0.22); }
     .sev-badge.sev-low { color: var(--low); border: 1.5px solid var(--low); background: rgba(143,185,201,0.22); }
     .sev-badge.sev-info { color: var(--info); border: 1.5px solid var(--info); background: rgba(181,171,252,0.22); }
-    .verify-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 9999px; font-size: var(--font-size-2xs, 0.7rem); font-weight: 600; line-height: var(--line-height-tight, 1.25); }
+    .verify-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 9999px; font-size: var(--font-badge, 0.75rem); font-weight: 600; line-height: var(--lh-tight, 1.25); }
     .verify-badge.verify-reproduced { color: var(--status-pass); border: 1px solid var(--status-pass-border); background: var(--status-pass-bg); }
     .verify-badge.verify-assumed { color: var(--status-warning); border: 1px solid var(--status-warning-border); background: var(--status-warning-bg); }
     .verify-badge.verify-unreproduced { color: var(--status-not-checked); border: 1px solid var(--status-not-checked-border); background: var(--status-not-checked-bg); }
     .verify-badge.verify-skipped { color: var(--status-stale); border: 1px solid var(--status-stale-border); background: var(--status-stale-bg); }
-    .review-badge, .provenance-badge { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 3px; font-size: var(--font-size-2xs, 0.68rem); font-weight: 500; line-height: var(--line-height-tight, 1.25); opacity: 0.88; }
+    .review-badge, .provenance-badge { display: inline-flex; align-items: center; padding: 2px 6px; border-radius: 3px; font-size: var(--font-badge, 0.75rem); font-weight: 500; line-height: var(--lh-tight, 1.25); opacity: 0.88; }
     .review-badge.review-reviewed { color: var(--status-pass); border: 1px solid rgba(34,197,94,0.2); background: rgba(34,197,94,0.08); }
     .review-badge.review-in-review { color: var(--status-warning); border: 1px solid rgba(199,185,106,0.2); background: rgba(199,185,106,0.08); }
     .review-badge.review-false-positive { color: var(--text-muted); border: 1px solid var(--border); background: transparent; }

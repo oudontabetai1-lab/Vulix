@@ -955,18 +955,29 @@
       titleRow.appendChild(hTitle);
       header.appendChild(titleRow);
 
-      // Badges row: Severity, Verification, Review, Provenance
+      // Badges row: primary target/severity, secondary verification, muted metadata
       const badgesRow = document.createElement('div');
       badgesRow.className = 'findings-badges-row';
 
+      const primaryGroup = document.createElement('div');
+      primaryGroup.className = 'findings-badge-group findings-badge-group-primary';
+      primaryGroup.dataset.hierarchy = 'primary';
       const bSev = document.createElement('span');
       bSev.className = sev.cls;
       bSev.textContent = sev.text;
+      primaryGroup.appendChild(bSev);
 
+      const secondaryGroup = document.createElement('div');
+      secondaryGroup.className = 'findings-badge-group findings-badge-group-secondary';
+      secondaryGroup.dataset.hierarchy = 'secondary';
       const bVerify = document.createElement('span');
       bVerify.className = verify.cls;
       bVerify.textContent = verify.text;
+      secondaryGroup.appendChild(bVerify);
 
+      const mutedGroup = document.createElement('div');
+      mutedGroup.className = 'findings-badge-group findings-badge-group-muted';
+      mutedGroup.dataset.hierarchy = 'muted';
       const bReview = document.createElement('span');
       bReview.className = review.cls;
       bReview.textContent = review.text;
@@ -975,7 +986,8 @@
       bProv.className = prov.cls;
       bProv.textContent = prov.text;
 
-      badgesRow.append(bSev, bVerify, bReview, bProv);
+      mutedGroup.append(bReview, bProv);
+      badgesRow.append(primaryGroup, secondaryGroup, mutedGroup);
       if (CHECK_HELP && typeof CHECK_HELP.createHelpButton === 'function') {
         const triageHelp = CHECK_HELP.createHelpButton(document, dom.detailContent, 'finding_triage_status', checkCatalogLang);
         badgesRow.appendChild(triageHelp);
@@ -984,7 +996,8 @@
 
       // Actions row (capability-gated entry points)
       const actionsRow = document.createElement('div');
-      actionsRow.className = 'findings-actions-row';
+      actionsRow.className = 'findings-actions-row findings-actions-secondary';
+      actionsRow.dataset.hierarchy = 'actions';
 
       const actions = resolveFindingActions(finding, { scanId: currentScanId, manifest: currentManifest });
       actions.forEach(function (act) {
@@ -1104,7 +1117,14 @@
 
       const evContainer = document.createElement('div');
       evContainer.className = 'findings-evidence-wrap';
-      evContainer.innerHTML = renderEvidenceContent(finding);
+      const evidenceMarkup = renderEvidenceContent(finding);
+      if (document.createRange) {
+        const range = document.createRange();
+        range.selectNodeContents(evContainer);
+        evContainer.appendChild(range.createContextualFragment(evidenceMarkup));
+      } else {
+        evContainer.textContent = evidenceMarkup;
+      }
       evSection.appendChild(evContainer);
 
       dom.detailContent.appendChild(evSection);
@@ -1198,14 +1218,25 @@
         const badgeWrap = document.createElement('div');
         badgeWrap.className = 'findings-card-badges';
 
+        const primaryGroup = document.createElement('div');
+        primaryGroup.className = 'findings-badge-group findings-badge-group-primary';
+        primaryGroup.dataset.hierarchy = 'primary';
         const bSev = document.createElement('span');
         bSev.className = sev.cls;
         bSev.textContent = sev.text;
+        primaryGroup.appendChild(bSev);
 
+        const secondaryGroup = document.createElement('div');
+        secondaryGroup.className = 'findings-badge-group findings-badge-group-secondary';
+        secondaryGroup.dataset.hierarchy = 'secondary';
         const bVerify = document.createElement('span');
         bVerify.className = verify.cls;
         bVerify.textContent = verify.text;
+        secondaryGroup.appendChild(bVerify);
 
+        const mutedGroup = document.createElement('div');
+        mutedGroup.className = 'findings-badge-group findings-badge-group-muted';
+        mutedGroup.dataset.hierarchy = 'muted';
         const bReview = document.createElement('span');
         bReview.className = review.cls;
         bReview.textContent = review.text;
@@ -1214,7 +1245,8 @@
         bProv.className = prov.cls;
         bProv.textContent = prov.text;
 
-        badgeWrap.append(bSev, bVerify, bReview, bProv);
+        mutedGroup.append(bReview, bProv);
+        badgeWrap.append(primaryGroup, secondaryGroup, mutedGroup);
         cardHdr.append(typeSpan, badgeWrap);
         card.appendChild(cardHdr);
 
