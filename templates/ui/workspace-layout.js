@@ -237,15 +237,32 @@
     return !/^(?:javascript|data|vbscript):/i.test(value);
   }
 
+  const CANONICAL_KEYS = Object.freeze({
+    scan: 'scanId', node: 'nodeId', finding: 'findingId', entry: 'trafficId', action: 'actionId',
+    scanId: 'scanId', nodeId: 'nodeId', findingId: 'findingId', trafficId: 'trafficId', actionId: 'actionId',
+  });
+  const QUERY_ORDER = Object.freeze([['scanId', 'scan'], ['nodeId', 'node'], ['findingId', 'finding'], ['trafficId', 'entry'], ['actionId', 'action']]);
+  const VIEW_ONLY = Object.freeze({ nodeId: 'crawl', findingId: 'findings', trafficId: 'traffic' });
+
+  function validScanId(value) {
+    return validId(value) && /^[A-Za-z0-9._-]+$/.test(value);
+  }
+
+  function contextAllowed(view, field, value) {
+    if (field === 'scanId') return validScanId(value);
+    if (VIEW_ONLY[field] && VIEW_ONLY[field] !== view) return false;
+    return validId(value);
+  }
+
   function buildWorkspaceDeepLink(input = {}) {
     const view = typeof input.view === 'string' ? input.view : '';
     if (!VIEWS.has(view)) return '';
     const params = new URLSearchParams();
-    const ids = ['scanId', 'nodeId', 'findingId', 'actionId', 'trafficId'];
-    for (const key of ids) {
-      if (input[key] == null || input[key] === '') continue;
-      if (!validId(String(input[key]))) return '';
-      params.set(key, String(input[key]));
+    for (const [field, key] of QUERY_ORDER) {
+      if (input[field] == null || input[field] === '') continue;
+      const value = String(input[field]);
+      if (!contextAllowed(view, field, value)) return '';
+      params.set(key, value);
     }
     const query = params.toString();
     return `#/${view}${query ? `?${query}` : ''}`;
@@ -261,10 +278,11 @@
     const params = new URLSearchParams(parts[1] || '');
     const result = { view };
     for (const key of params.keys()) {
-      if (!['scanId', 'nodeId', 'findingId', 'actionId', 'trafficId'].includes(key) || params.getAll(key).length > 1) return null;
+      const field = Object.prototype.hasOwnProperty.call(CANONICAL_KEYS, key) ? CANONICAL_KEYS[key] : null;
+      if (!field || params.getAll(key).length > 1 || result[field] !== undefined) return null;
       const item = params.get(key);
-      if (!validId(item)) return null;
-      result[key] = item;
+      if (!contextAllowed(view, field, item)) return null;
+      result[field] = item;
     }
     return result;
   }

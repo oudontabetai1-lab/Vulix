@@ -96,10 +96,11 @@ def test_persistence_allowlist_and_corrupt():
 
 def test_deep_link_round_trip():
     r = node("""
-      const input = {view:'crawl', scanId:'s1', nodeId:'n:2', findingId:'f.3', actionId:'a-4', trafficId:'t5'};
+      const input = {view:'crawl', scanId:'s1', nodeId:'n:2', actionId:'a-4'};
       const h = w.buildWorkspaceDeepLink(input);
       console.log(JSON.stringify({h, p: w.parseWorkspaceDeepLink(h), hist: w.restoreWorkspaceHistory({hash: h})}));""")
-    assert r["p"] == {"view": "crawl", "scanId": "s1", "nodeId": "n:2", "findingId": "f.3", "actionId": "a-4", "trafficId": "t5"}
+    assert r["h"] == "#/crawl?scan=s1&node=n%3A2&action=a-4"
+    assert r["p"] == {"view": "crawl", "scanId": "s1", "nodeId": "n:2", "actionId": "a-4"}
     assert r["hist"]["view"] == "crawl" and r["hist"]["nodeId"] == "n:2"
 
 
@@ -167,3 +168,39 @@ def test_no_dynamic_html_in_module():
     src = (ROOT / "templates/ui/workspace-layout.js").read_text(encoding="utf-8")
     for token in ("innerHTML", "outerHTML", "insertAdjacentHTML"):
         assert token not in src
+
+
+def test_canonical_links_per_view_and_aliases():
+    r = node("""
+      const f = w.buildWorkspaceDeepLink({view:'findings', scanId:'s1', findingId:'f1'});
+      const tr = w.buildWorkspaceDeepLink({view:'traffic', scanId:'s1', trafficId:'e1'});
+      const wrongView = w.buildWorkspaceDeepLink({view:'findings', scanId:'s1', nodeId:'n1'});
+      const alias = w.parseWorkspaceDeepLink('#/findings?scanId=s1&findingId=f1');
+      const mixedDup = w.parseWorkspaceDeepLink('#/findings?scan=s1&scanId=s2');
+      const unknown = w.parseWorkspaceDeepLink('#/crawl?scan=s1&url=x');
+      console.log(JSON.stringify({f, tr, wrongView, alias, p: w.parseWorkspaceDeepLink(tr), mixedDup, unknown}));""")
+    assert r["f"] == "#/findings?scan=s1&finding=f1"
+    assert r["tr"] == "#/traffic?scan=s1&entry=e1"
+    assert r["wrongView"] == ""
+    assert r["alias"] == {"view": "findings", "scanId": "s1", "findingId": "f1"}
+    assert r["p"] == {"view": "traffic", "scanId": "s1", "trafficId": "e1"}
+    assert r["mixedDup"] is None and r["unknown"] is None
+
+
+def test_app_entry_parse_route_accepts_built_links():
+    # parseRoute is internal to app-entry.js; extract it and evaluate against built links.
+    r = node("""
+      const fs = require('fs');
+      const src = fs.readFileSync('./templates/ui/app-entry.js', 'utf8');
+      const start = src.indexOf('function parseRoute');
+      let depth = 0, i = src.indexOf('{', start);
+      const bodyStart = i;
+      for (; i < src.length; i++) { if (src[i] === '{') depth++; if (src[i] === '}' && --depth === 0) break; }
+      const parseRoute = new Function(src.slice(start, i + 1) + '; return parseRoute;')();
+      const links = [
+        w.buildWorkspaceDeepLink({view:'crawl', scanId:'s1', nodeId:'n1'}),
+        w.buildWorkspaceDeepLink({view:'findings', scanId:'s1', findingId:'f1'}),
+        w.buildWorkspaceDeepLink({view:'traffic', scanId:'s1', trafficId:'e1'}),
+      ];
+      console.log(JSON.stringify(links.map(l => !!parseRoute(l))));""")
+    assert r == [True, True, True]
