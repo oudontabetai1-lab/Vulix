@@ -20,6 +20,7 @@ from .equivalence_probe import ProbeSet, evaluate as evaluate_probe
 from .js_analysis import JsRisk, analyze_js
 from .payload_mutator import mutation_payloads
 from .runtime_scope_guard import ScopePolicy, evaluate_scope
+from .runtime_scope_sentinel import RuntimeScopeSentinel
 from .waf_bypass import crlf_bypass_variants, upload_bypass_probes
 from .request_logger import redact_text, redact_url
 from .content_provenance import (
@@ -104,24 +105,41 @@ def _correlation(value: Optional[Correlation | Mapping[str, Any]]) -> Correlatio
 
 def _scope(
     url: str,
-    policy: Optional[ScopePolicy],
+    policy: Optional[ScopePolicy | RuntimeScopeSentinel],
     correlation: Correlation,
 ) -> Optional[GroundingResult]:
     if not url:
         return None
     # A caller that supplies a destination must also supply an explicit policy.
-    if policy is None or not policy.is_configured:
+    if policy is None:
         return GroundingResult(
             "denied",
             correlation=correlation,
             error="scope policy is required for URL-bearing tool calls",
         )
-    decision = evaluate_scope(url, policy)
-    if not decision.allowed:
+    if isinstance(policy, RuntimeScopeSentinel):
+        decision = policy.check_request(
+            url,
+            source_action="agent_tool",
+            correlation_id=correlation.tool_call_id,
+        )
+        allowed = decision.allowed
+        reason = decision.reason
+    else:
+        if not policy.is_configured:
+            return GroundingResult(
+                "denied",
+                correlation=correlation,
+                error="scope policy is required for URL-bearing tool calls",
+            )
+        decision = evaluate_scope(url, policy)
+        allowed = decision.allowed
+        reason = decision.reason
+    if not allowed:
         return GroundingResult(
             "denied",
             correlation=correlation,
-            error=decision.reason,
+            error=reason,
         )
     return None
 
