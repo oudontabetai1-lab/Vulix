@@ -563,3 +563,56 @@ def test_quota_accounting_includes_metadata_and_index_sizes(tmp_path: Path):
     store = FileArtifactStore(tmp_path / "arts_quota", max_total_bytes=120)
     with pytest.raises(StorageValidationError, match="quota"):
         store.put_artifact(b"0123456789", metadata={"description": "metadata-overhead"})
+
+
+# R6. Symlinked ancestor directory of store/backup/legacy roots rejected with zero writes
+def test_symlinked_ancestor_roots_rejected_with_zero_writes(tmp_path: Path):
+    outside = tmp_path / "outside_root"
+    outside.mkdir()
+    link_parent = tmp_path / "link_parent"
+    os.symlink(outside, link_parent)
+
+    # Store root under symlinked ancestor
+    with pytest.raises(StorageConfinementError):
+        FileRunStore(link_parent / "store")
+    assert list(outside.iterdir()) == []
+
+    # Backup dest under symlinked ancestor
+    real_store = FileRunStore(tmp_path / "real_runs")
+    real_store.save_run(_sample_run("r-anc"))
+    with pytest.raises(StorageConfinementError):
+        real_store.backup_to(link_parent / "backup")
+    assert list(outside.iterdir()) == []
+
+    # Legacy dir under symlinked ancestor
+    legacy_sub = outside / "20260106_anc"
+    legacy_sub.mkdir()
+    with pytest.raises(StorageConfinementError):
+        real_store.migrate_legacy_scan_dir(
+            link_parent / "20260106_anc", project_id="proj-a", inspection_id="insp-a"
+        )
+
+
+# R7. Circular dict passed to FileTrafficStore.append_entry raises StorageValidationError
+def test_traffic_store_rejects_circular_payload_before_redaction(tmp_path: Path):
+    store = FileTrafficStore(tmp_path / "traffic")
+    cyc: dict = {"scan_id": "scan-cyc", "url": "https://example.invalid/"}
+    cyc["self"] = cyc
+    with pytest.raises(StorageValidationError):
+        store.append_entry(cyc)
+    assert store.query_entries(scan_id="scan-cyc") == []
+
+
+# R8. Net quota replacement accounting does not overcount when replacing larger file with smaller one
+def test_net_quota_replacement_allows_shrinking_record_with_larger_index(tmp_path: Path):
+    # First write a large run record, then tighten quota to current_size + 10 bytes.
+    store = FileRunStore(tmp_path / "runs_net_quota")
+    store.save_run(_sample_run("r-net", status="ok", extra="A" * 400))
+    from wscan.storage_ports import _dir_size_bytes
+
+    current_sz = _dir_size_bytes(store.base_dir)
+    store.max_total_bytes = current_sz + 10
+
+    # Replace with a much smaller payload but slightly longer status (index grows slightly, run shrinks a lot)
+    store.save_run(_sample_run("r-net", status="completed-with-longer-status-name", extra="B"))
+    assert store.get_run("r-net")["status"] == "completed-with-longer-status-name"

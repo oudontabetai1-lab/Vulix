@@ -26,6 +26,7 @@ import os
 import re
 import secrets
 import stat
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -228,18 +229,51 @@ def _ensure_not_symlink(path: Path) -> None:
 
 
 def _open_root_dir_fd(root: Path, *, create: bool = False) -> int:
-    """Open root directory with O_NOFOLLOW | O_DIRECTORY after rejecting symlinked leaf."""
-    target = Path(root)
-    _ensure_not_symlink(target)
-    if create:
-        target.mkdir(parents=True, exist_ok=True)
-        _ensure_not_symlink(target)
-    flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW
+    """Open root directory by walking every component from '/' with O_NOFOLLOW."""
+    target = Path(os.path.abspath(os.fspath(root)))
+    parts = list(target.parts)
+    if not parts or parts[0] != os.sep:
+        raise StorageConfinementError(f"root path must be absolute: {root}")
+    rel_parts = parts[1:]
+    if sys.platform == "darwin" and rel_parts and rel_parts[0] in {"var", "tmp", "etc"}:
+        try:
+            if os.readlink(f"/{rel_parts[0]}") == f"private/{rel_parts[0]}":
+                rel_parts = ["private", rel_parts[0], *rel_parts[1:]]
+        except OSError:
+            pass
+
+    cur_fd = os.open(os.sep, os.O_RDONLY | _O_DIRECTORY)
     try:
-        return os.open(target, flags)
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-            raise StorageConfinementError(f"symlink or non-directory rejected: {target.name}") from exc
+        for part in rel_parts:
+            flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW
+            try:
+                next_fd = os.open(part, flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(part, 0o700, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                try:
+                    next_fd = os.open(part, flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise StorageConfinementError(
+                            f"symlink or non-directory ancestor rejected: {part}"
+                        ) from exc
+                    raise
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise StorageConfinementError(
+                        f"symlink or non-directory ancestor rejected: {part}"
+                    ) from exc
+                raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
         raise
 
 
@@ -648,20 +682,22 @@ class _BaseFileStore:
         else:
             self.max_total_bytes = None
         self._lock = threading.RLock()
-        _ensure_not_symlink(self.base_dir)
         if not self.read_only:
-            self.base_dir.mkdir(parents=True, exist_ok=True)
-            _ensure_not_symlink(self.base_dir)
+            root_fd = _open_root_dir_fd(self.base_dir, create=True)
+            os.close(root_fd)
+        elif self.base_dir.exists() or os.path.islink(self.base_dir):
+            root_fd = _open_root_dir_fd(self.base_dir, create=False)
+            os.close(root_fd)
 
     def _require_writable(self, op: str) -> None:
         if self.read_only:
             raise StorageReadOnlyError(f"cannot perform {op} on read-only store")
 
-    def _check_quota(self, incoming_bytes: int) -> None:
+    def _check_quota(self, net_delta_bytes: int) -> None:
         if self.max_total_bytes is None:
             return
         current = _dir_size_bytes(self.base_dir)
-        projected = current + max(0, incoming_bytes)
+        projected = current + net_delta_bytes
         if projected > self.max_total_bytes:
             raise StorageValidationError(
                 f"storage quota exceeded: {projected} > {self.max_total_bytes}"
@@ -792,7 +828,7 @@ class FileRunStore(_BaseFileStore):
             idx_encoded = _encode_json_bytes({"version": 1, "runs": idx})
             old_run_sz = _file_size_or_zero(self.base_dir / self._RUNS_DIR / f"{normalized['run_id']}.json")
             old_idx_sz = _file_size_or_zero(self.base_dir / self._INDEX_FILE)
-            delta = max(0, len(encoded) - old_run_sz) + max(0, len(idx_encoded) - old_idx_sz)
+            delta = (len(encoded) - old_run_sz) + (len(idx_encoded) - old_idx_sz)
             self._check_quota(delta)
             atomic_write_bytes(
                 self.base_dir,
@@ -863,7 +899,7 @@ class FileRunStore(_BaseFileStore):
         encoded = _encode_json_bytes(migrated)
         with self._lock:
             old_sz = _file_size_or_zero(self.base_dir / self._CHECKPOINTS_DIR / f"{validated}.json")
-            self._check_quota(max(0, len(encoded) - old_sz))
+            self._check_quota(len(encoded) - old_sz)
             atomic_write_bytes(
                 self.base_dir,
                 (self._CHECKPOINTS_DIR, f"{validated}.json"),
@@ -1159,8 +1195,8 @@ class FileArtifactStore(_BaseFileStore):
             old_idx_sz = _file_size_or_zero(self.base_dir / self._INDEX_FILE)
             total_delta = (
                 blob_delta
-                + max(0, len(meta_encoded) - old_meta_sz)
-                + max(0, len(idx_encoded) - old_idx_sz)
+                + (len(meta_encoded) - old_meta_sz)
+                + (len(idx_encoded) - old_idx_sz)
             )
             self._check_quota(total_delta)
 
@@ -1333,7 +1369,7 @@ class FileKnowledgeStore(_BaseFileStore):
             idx_encoded = _encode_json_bytes({"version": 1, "records": idx})
             old_rec_sz = _file_size_or_zero(self.base_dir / self._RECORDS_DIR / f"{rid}.json")
             old_idx_sz = _file_size_or_zero(self.base_dir / self._INDEX_FILE)
-            delta = max(0, len(encoded) - old_rec_sz) + max(0, len(idx_encoded) - old_idx_sz)
+            delta = (len(encoded) - old_rec_sz) + (len(idx_encoded) - old_idx_sz)
             self._check_quota(delta)
             atomic_write_bytes(self.base_dir, (self._RECORDS_DIR, f"{rid}.json"), encoded)
             self._write_index_unlocked(idx)
@@ -1494,6 +1530,8 @@ class FileTrafficStore(_BaseFileStore):
         self._require_writable("append_entry")
         if not isinstance(entry, Mapping):
             raise StorageValidationError("traffic entry must be a mapping")
+        # Validate original payload strictly before redaction so circular refs/NaN/Inf fail closed.
+        _encode_json_bytes(entry, indent=None)
         scan_id = validate_storage_id(entry.get("scan_id"), "scan_id")
         raw_url = entry.get("url", "")
         if not isinstance(raw_url, str):
@@ -1547,7 +1585,7 @@ class FileTrafficStore(_BaseFileStore):
             idx_encoded = _encode_json_bytes({"version": 1, "entries": idx})
             old_ent_sz = _file_size_or_zero(self.base_dir / self._ENTRIES_DIR / f"{entry_id}.json")
             old_idx_sz = _file_size_or_zero(self.base_dir / self._INDEX_FILE)
-            delta = max(0, len(encoded) - old_ent_sz) + max(0, len(idx_encoded) - old_idx_sz)
+            delta = (len(encoded) - old_ent_sz) + (len(idx_encoded) - old_idx_sz)
             self._check_quota(delta)
             atomic_write_bytes(self.base_dir, (self._ENTRIES_DIR, f"{entry_id}.json"), encoded)
             self._write_index_unlocked(idx)
