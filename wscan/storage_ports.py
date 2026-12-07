@@ -4,12 +4,14 @@ Provides minimal, well-typed storage abstractions (`RunStore`, `ArtifactStore`,
 `KnowledgeStore`, `TrafficStore`) with stdlib-only, fail-closed file backends:
 
 - Strict ID and non-boolean finite numeric validation.
-- Race-safe `O_NOFOLLOW` path confinement under each store's base directory.
-- Atomic writes (`temp file -> flush + fsync -> os.replace`) with `.tmp` cleanup.
+- Race-safe `dir_fd` + `O_NOFOLLOW` path confinement under each store's root.
+- Atomic writes (`O_CREAT | O_EXCL | O_NOFOLLOW` temp file -> `fsync` ->
+  `os.replace(..., src_dir_fd=..., dst_dir_fd=...)`) with orphan cleanup.
 - Per-store `threading.RLock` for safe concurrent writers.
 - `read_only=True` enforcement across all mutating operations.
-- Explicit consent + mandatory retention + full-line secret redaction for raw
-  HTTP traffic persistence.
+- Explicit consent + mandatory retention + full-line & URL query secret
+  redaction for HTTP traffic persistence.
+- Strict `allow_nan=False` JSON serialization raising `StorageValidationError`.
 - Clean delegation to `wscan.schema_versioning` and `wscan.checkpoint` without
   duplicating canonical models.
 """
@@ -22,14 +24,14 @@ import json
 import math
 import os
 import re
-import shutil
+import secrets
 import stat
-import tempfile
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Protocol, runtime_checkable
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from wscan.checkpoint import CHECKPOINT_FILENAME, CHECKPOINT_VERSION
 from wscan.schema_versioning import (
@@ -67,12 +69,13 @@ class StorageValidationError(StorageError):
 
 
 # ---------------------------------------------------------------------------
-# Validation & Path Confinement Helpers
+# Validation, JSON & Race-Safe dir_fd Path Confinement Helpers
 # ---------------------------------------------------------------------------
 
 _ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 
 _SENSITIVE_KEY_NAMES = frozenset({
     "authorization",
@@ -94,6 +97,26 @@ _SENSITIVE_KEY_NAMES = frozenset({
     "private_key",
     "session_id",
     "sessionid",
+})
+
+_SENSITIVE_QUERY_KEYS = frozenset({
+    "token",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "api_key",
+    "apikey",
+    "key",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "auth",
+    "session",
+    "session_id",
+    "sessionid",
+    "sig",
+    "signature",
 })
 
 _SENSITIVE_LINE_PATTERNS = (
@@ -172,6 +195,29 @@ def validate_finite_number(
     return result
 
 
+def _encode_json_bytes(payload: Any, *, indent: int | None = 2) -> bytes:
+    """Serialize payload to UTF-8 JSON with allow_nan=False, raising StorageValidationError."""
+    try:
+        text = json.dumps(
+            payload,
+            indent=indent,
+            sort_keys=True,
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    except (TypeError, ValueError) as exc:
+        raise StorageValidationError(f"invalid JSON payload: {exc}") from exc
+    return (text + "\n").encode("utf-8")
+
+
+def _validate_rel_part(part: str) -> str:
+    if not isinstance(part, str) or not part:
+        raise StorageConfinementError("empty path component rejected")
+    if "\x00" in part or "/" in part or "\\" in part or part in {".", ".."} or ".." in part:
+        raise StorageConfinementError(f"path traversal component rejected: {part!r}")
+    return part
+
+
 def _ensure_not_symlink(path: Path) -> None:
     try:
         st = os.lstat(path)
@@ -181,17 +227,64 @@ def _ensure_not_symlink(path: Path) -> None:
         raise StorageConfinementError(f"symbolic link rejected: {path.name}")
 
 
+def _open_root_dir_fd(root: Path, *, create: bool = False) -> int:
+    """Open root directory with O_NOFOLLOW | O_DIRECTORY after rejecting symlinked leaf."""
+    target = Path(root)
+    _ensure_not_symlink(target)
+    if create:
+        target.mkdir(parents=True, exist_ok=True)
+        _ensure_not_symlink(target)
+    flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW
+    try:
+        return os.open(target, flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise StorageConfinementError(f"symlink or non-directory rejected: {target.name}") from exc
+        raise
+
+
+def _walk_dir_fd(root_fd: int, dirs: tuple[str, ...], *, create: bool = False) -> int:
+    """Walk relative subdirectories step-by-step via dir_fd + O_NOFOLLOW."""
+    cur_fd = os.dup(root_fd)
+    try:
+        for part in dirs:
+            _validate_rel_part(part)
+            flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW
+            try:
+                next_fd = os.open(part, flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(part, 0o700, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                try:
+                    next_fd = os.open(part, flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise StorageConfinementError(f"symlink rejected: {part}") from exc
+                    raise
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise StorageConfinementError(f"symlink rejected: {part}") from exc
+                raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
 def confine_path(base_dir: Path, *parts: str) -> Path:
-    """Resolve a relative path strictly inside base_dir without symlinks."""
+    """Validate relative parts and verify no symlink along base_dir/parts."""
     base = Path(base_dir)
     _ensure_not_symlink(base)
     resolved_base = base.resolve()
     current = base
     for part in parts:
-        if not isinstance(part, str) or not part:
-            raise StorageConfinementError("empty path component rejected")
-        if "\x00" in part or "/" in part or "\\" in part or part in {".", ".."} or ".." in part:
-            raise StorageConfinementError(f"path traversal component rejected: {part!r}")
+        _validate_rel_part(part)
         current = current / part
         _ensure_not_symlink(current)
     resolved_target = current.resolve()
@@ -203,68 +296,143 @@ def confine_path(base_dir: Path, *parts: str) -> Path:
 
 
 def open_confined_read(base_dir: Path, *parts: str) -> bytes:
-    """Read file bytes using O_NOFOLLOW confinement."""
-    target = confine_path(base_dir, *parts)
-    flags = os.O_RDONLY | _O_NOFOLLOW
+    """Read file bytes strictly via dir_fd + O_NOFOLLOW confinement."""
+    if not parts:
+        raise StorageConfinementError("parts must not be empty")
+    for p in parts:
+        _validate_rel_part(p)
+    root_fd = _open_root_dir_fd(Path(base_dir), create=False)
     try:
-        fd = os.open(target, flags)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise StorageConfinementError(f"symlink rejected on open: {target.name}") from exc
-        raise
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise StorageConfinementError(f"non-regular file rejected: {target.name}")
-        chunks: list[bytes] = []
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            chunks.append(chunk)
-        return b"".join(chunks)
+        parent_fd = _walk_dir_fd(root_fd, parts[:-1], create=False)
+        try:
+            flags = os.O_RDONLY | _O_NOFOLLOW
+            try:
+                fd = os.open(parts[-1], flags, dir_fd=parent_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise StorageConfinementError(f"symlink rejected on open: {parts[-1]}") from exc
+                raise
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise StorageConfinementError(f"non-regular file rejected: {parts[-1]}")
+                chunks: list[bytes] = []
+                while True:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                return b"".join(chunks)
+            finally:
+                os.close(fd)
+        finally:
+            os.close(parent_fd)
     finally:
-        os.close(fd)
+        os.close(root_fd)
 
 
 def atomic_write_bytes(base_dir: Path, rel_parts: tuple[str, ...], data: bytes) -> Path:
-    """Atomically write bytes inside base_dir with fsync and orphan cleanup."""
+    """Atomically write bytes via dir_fd + O_NOFOLLOW with fsync and orphan cleanup."""
     if not rel_parts:
         raise StorageConfinementError("rel_parts must not be empty")
-    target = confine_path(base_dir, *rel_parts)
-    parent = target.parent
-    parent.mkdir(parents=True, exist_ok=True)
-    # Re-verify no symlink was introduced along the parent chain.
-    confine_path(base_dir, *rel_parts)
-    temp_name: str | None = None
+    for p in rel_parts:
+        _validate_rel_part(p)
+    final_name = rel_parts[-1]
+    root_fd = _open_root_dir_fd(Path(base_dir), create=True)
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=parent,
-            prefix=".tmp-",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            temp_name = handle.name
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        _ensure_not_symlink(target)
-        os.replace(temp_name, target)
-        temp_name = None
-        return target
-    finally:
-        if temp_name is not None:
+        parent_fd = _walk_dir_fd(root_fd, rel_parts[:-1], create=True)
+        try:
+            tmp_name = f".tmp-{secrets.token_hex(8)}.tmp"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW
+            fd = os.open(tmp_name, flags, 0o600, dir_fd=parent_fd)
+            created_tmp = True
             try:
-                os.unlink(temp_name)
-            except OSError:
-                pass
+                view = memoryview(data)
+                written = 0
+                while written < len(view):
+                    written += os.write(fd, view[written:])
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            try:
+                try:
+                    st = os.lstat(final_name, dir_fd=parent_fd)
+                    if stat.S_ISLNK(st.st_mode):
+                        raise StorageConfinementError(f"symlink target rejected: {final_name}")
+                except FileNotFoundError:
+                    pass
+                os.replace(tmp_name, final_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                created_tmp = False
+            finally:
+                if created_tmp:
+                    try:
+                        os.unlink(tmp_name, dir_fd=parent_fd)
+                    except OSError:
+                        pass
+            return Path(base_dir).joinpath(*rel_parts)
+        finally:
+            os.close(parent_fd)
+    finally:
+        os.close(root_fd)
 
 
 def atomic_write_json(base_dir: Path, rel_parts: tuple[str, ...], payload: Any) -> Path:
-    """Atomically write canonical UTF-8 JSON with trailing newline."""
-    encoded = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False).encode("utf-8") + b"\n"
+    """Atomically write canonical UTF-8 JSON with allow_nan=False."""
+    encoded = _encode_json_bytes(payload)
     return atomic_write_bytes(base_dir, rel_parts, encoded)
+
+
+def unlink_confined(base_dir: Path, *parts: str) -> bool:
+    """Delete a file strictly via dir_fd + O_NOFOLLOW confinement."""
+    if not parts:
+        raise StorageConfinementError("parts must not be empty")
+    for p in parts:
+        _validate_rel_part(p)
+    try:
+        root_fd = _open_root_dir_fd(Path(base_dir), create=False)
+    except FileNotFoundError:
+        return False
+    try:
+        try:
+            parent_fd = _walk_dir_fd(root_fd, parts[:-1], create=False)
+        except FileNotFoundError:
+            return False
+        try:
+            try:
+                st = os.lstat(parts[-1], dir_fd=parent_fd)
+                if stat.S_ISLNK(st.st_mode):
+                    raise StorageConfinementError(f"symlink rejected on unlink: {parts[-1]}")
+                os.unlink(parts[-1], dir_fd=parent_fd)
+                return True
+            except FileNotFoundError:
+                return False
+        finally:
+            os.close(parent_fd)
+    finally:
+        os.close(root_fd)
+
+
+def redact_url_secrets(url: str) -> str:
+    """Redact sensitive query parameters and embedded userinfo in a URL."""
+    if not isinstance(url, str) or not url:
+        return url
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    netloc = parts.netloc
+    if "@" in netloc:
+        _userinfo, hostport = netloc.rsplit("@", 1)
+        netloc = f"[REDACTED]@{hostport}"
+    query = parts.query
+    if query:
+        pairs = parse_qsl(query, keep_blank_values=True)
+        redacted_pairs = [
+            (k, "[REDACTED]" if k.strip().lower() in _SENSITIVE_QUERY_KEYS else v)
+            for k, v in pairs
+        ]
+        query = urlencode(redacted_pairs)
+    return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
 
 
 def redact_secrets(value: Any, *, _active_ids: set[int] | None = None) -> Any:
@@ -342,6 +510,14 @@ def _dir_size_bytes(root: Path) -> int:
             except OSError:
                 pass
     return total
+
+
+def _file_size_or_zero(path: Path) -> int:
+    try:
+        st = os.lstat(path)
+        return st.st_size if stat.S_ISREG(st.st_mode) else 0
+    except OSError:
+        return 0
 
 
 # ---------------------------------------------------------------------------
@@ -475,6 +651,7 @@ class _BaseFileStore:
         _ensure_not_symlink(self.base_dir)
         if not self.read_only:
             self.base_dir.mkdir(parents=True, exist_ok=True)
+            _ensure_not_symlink(self.base_dir)
 
     def _require_writable(self, op: str) -> None:
         if self.read_only:
@@ -484,9 +661,10 @@ class _BaseFileStore:
         if self.max_total_bytes is None:
             return
         current = _dir_size_bytes(self.base_dir)
-        if current + incoming_bytes > self.max_total_bytes:
+        projected = current + max(0, incoming_bytes)
+        if projected > self.max_total_bytes:
             raise StorageValidationError(
-                f"storage quota exceeded: {current + incoming_bytes} > {self.max_total_bytes}"
+                f"storage quota exceeded: {projected} > {self.max_total_bytes}"
             )
 
 
@@ -607,16 +785,20 @@ class FileRunStore(_BaseFileStore):
     def save_run(self, record: Mapping[str, Any]) -> dict[str, Any]:
         self._require_writable("save_run")
         normalized = self._validate_run_record(record)
-        encoded = json.dumps(normalized, indent=2, sort_keys=True, ensure_ascii=False).encode("utf-8") + b"\n"
+        encoded = _encode_json_bytes(normalized)
         with self._lock:
-            self._check_quota(len(encoded))
+            idx = self._load_index_unlocked()
+            idx[normalized["run_id"]] = self._index_summary(normalized)
+            idx_encoded = _encode_json_bytes({"version": 1, "runs": idx})
+            old_run_sz = _file_size_or_zero(self.base_dir / self._RUNS_DIR / f"{normalized['run_id']}.json")
+            old_idx_sz = _file_size_or_zero(self.base_dir / self._INDEX_FILE)
+            delta = max(0, len(encoded) - old_run_sz) + max(0, len(idx_encoded) - old_idx_sz)
+            self._check_quota(delta)
             atomic_write_bytes(
                 self.base_dir,
                 (self._RUNS_DIR, f"{normalized['run_id']}.json"),
                 encoded,
             )
-            idx = self._load_index_unlocked()
-            idx[normalized["run_id"]] = self._index_summary(normalized)
             self._write_index_unlocked(idx)
             return copy.deepcopy(normalized)
 
@@ -678,9 +860,10 @@ class FileRunStore(_BaseFileStore):
         payload.setdefault("schema_version", payload["version"])
         report = self._migrator.migrate(payload, "vulix.checkpoint")
         migrated = report.payload
-        encoded = json.dumps(migrated, indent=2, sort_keys=True, ensure_ascii=False).encode("utf-8") + b"\n"
+        encoded = _encode_json_bytes(migrated)
         with self._lock:
-            self._check_quota(len(encoded))
+            old_sz = _file_size_or_zero(self.base_dir / self._CHECKPOINTS_DIR / f"{validated}.json")
+            self._check_quota(max(0, len(encoded) - old_sz))
             atomic_write_bytes(
                 self.base_dir,
                 (self._CHECKPOINTS_DIR, f"{validated}.json"),
@@ -714,14 +897,8 @@ class FileRunStore(_BaseFileStore):
         self._require_writable("delete_run")
         validated = validate_storage_id(run_id, "run_id")
         with self._lock:
-            deleted = False
-            run_path = confine_path(self.base_dir, self._RUNS_DIR, f"{validated}.json")
-            if run_path.exists():
-                run_path.unlink()
-                deleted = True
-            cp_path = confine_path(self.base_dir, self._CHECKPOINTS_DIR, f"{validated}.json")
-            if cp_path.exists():
-                cp_path.unlink()
+            deleted = unlink_confined(self.base_dir, self._RUNS_DIR, f"{validated}.json")
+            unlink_confined(self.base_dir, self._CHECKPOINTS_DIR, f"{validated}.json")
             idx = self._load_index_unlocked()
             if validated in idx:
                 idx.pop(validated, None)
@@ -764,9 +941,9 @@ class FileRunStore(_BaseFileStore):
 
     def backup_to(self, dest_dir: str | os.PathLike[str]) -> dict[str, Any]:
         dest = Path(dest_dir)
-        _ensure_not_symlink(dest)
+        dest_fd = _open_root_dir_fd(dest, create=True)
+        os.close(dest_fd)
         with self._lock:
-            dest.mkdir(parents=True, exist_ok=True)
             copied = 0
             for sub in (self._RUNS_DIR, self._CHECKPOINTS_DIR):
                 src_sub = self.base_dir / sub
@@ -784,9 +961,11 @@ class FileRunStore(_BaseFileStore):
     def restore_from(self, src_dir: str | os.PathLike[str]) -> dict[str, Any]:
         self._require_writable("restore_from")
         src = Path(src_dir)
-        _ensure_not_symlink(src)
-        if not src.is_dir():
-            raise StorageValidationError("backup source directory does not exist")
+        try:
+            src_fd = _open_root_dir_fd(src, create=False)
+            os.close(src_fd)
+        except FileNotFoundError as exc:
+            raise StorageValidationError("backup source directory does not exist") from exc
         with self._lock:
             restored = 0
             for sub in (self._RUNS_DIR, self._CHECKPOINTS_DIR):
@@ -816,15 +995,17 @@ class FileRunStore(_BaseFileStore):
         validate_storage_id(project_id, "project_id")
         validate_storage_id(inspection_id, "inspection_id")
         src = Path(legacy_dir)
-        _ensure_not_symlink(src)
-        if not src.is_dir():
-            raise StorageValidationError("legacy_dir must be an existing directory")
+        try:
+            src_fd = _open_root_dir_fd(src, create=False)
+            os.close(src_fd)
+        except FileNotFoundError as exc:
+            raise StorageValidationError("legacy_dir must be an existing directory") from exc
 
         scan_id = validate_storage_id(src.name, "scan_id")
         run_id = validate_storage_id(f"legacy-{scan_id}", "run_id")
 
         cp_file = src / CHECKPOINT_FILENAME
-        has_checkpoint = cp_file.exists()
+        has_checkpoint = cp_file.exists() or os.path.islink(cp_file)
         cp_payload: dict[str, Any] | None = None
         if has_checkpoint:
             raw_cp = open_confined_read(src, CHECKPOINT_FILENAME)
@@ -854,7 +1035,7 @@ class FileRunStore(_BaseFileStore):
                     "has_checkpoint": has_checkpoint,
                 }
 
-            saved_run = False
+            prev_idx = copy.deepcopy(self._load_index_unlocked())
             try:
                 self.save_run({
                     "project_id": project_id,
@@ -864,15 +1045,21 @@ class FileRunStore(_BaseFileStore):
                     "status": "migrated",
                     "legacy_source": src.name,
                 })
-                saved_run = True
                 if cp_payload is not None:
                     self.save_checkpoint(run_id, cp_payload)
             except Exception:
-                if saved_run:
-                    try:
-                        self.delete_run(run_id)
-                    except Exception:
-                        pass
+                try:
+                    unlink_confined(self.base_dir, self._RUNS_DIR, f"{run_id}.json")
+                except Exception:
+                    pass
+                try:
+                    unlink_confined(self.base_dir, self._CHECKPOINTS_DIR, f"{run_id}.json")
+                except Exception:
+                    pass
+                try:
+                    self._write_index_unlocked(prev_idx)
+                except Exception:
+                    pass
                 raise
 
             return {
@@ -940,7 +1127,7 @@ class FileArtifactStore(_BaseFileStore):
     ) -> dict[str, Any]:
         self._require_writable("put_artifact")
         if isinstance(data, Mapping):
-            raw_bytes = json.dumps(data, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            raw_bytes = _encode_json_bytes(data, indent=None)
             resolved_ct = "application/json" if content_type == "application/octet-stream" else content_type
         elif isinstance(data, (bytes, bytearray)):
             raw_bytes = bytes(data)
@@ -951,22 +1138,35 @@ class FileArtifactStore(_BaseFileStore):
             raise StorageValidationError("content_type must be a non-empty string")
         digest = hashlib.sha256(raw_bytes).hexdigest()
 
+        meta = {
+            "sha256": digest,
+            "size_bytes": len(raw_bytes),
+            "content_type": resolved_ct.strip(),
+            "created_at": time.time(),
+            "metadata": copy.deepcopy(dict(metadata)) if metadata else {},
+        }
+        meta_encoded = _encode_json_bytes(meta)
+
         with self._lock:
             blob_path = confine_path(self.base_dir, self._OBJECTS_DIR, f"{digest}.blob")
             deduplicated = blob_path.exists()
-            if not deduplicated:
-                self._check_quota(len(raw_bytes))
-                atomic_write_bytes(self.base_dir, (self._OBJECTS_DIR, f"{digest}.blob"), raw_bytes)
-            meta = {
-                "sha256": digest,
-                "size_bytes": len(raw_bytes),
-                "content_type": resolved_ct.strip(),
-                "created_at": time.time(),
-                "metadata": copy.deepcopy(dict(metadata)) if metadata else {},
-            }
-            atomic_write_json(self.base_dir, (self._META_DIR, f"{digest}.json"), meta)
             idx = self._load_index_unlocked()
             idx[digest] = meta
+            idx_encoded = _encode_json_bytes({"version": 1, "artifacts": idx})
+
+            blob_delta = 0 if deduplicated else len(raw_bytes)
+            old_meta_sz = _file_size_or_zero(self.base_dir / self._META_DIR / f"{digest}.json")
+            old_idx_sz = _file_size_or_zero(self.base_dir / self._INDEX_FILE)
+            total_delta = (
+                blob_delta
+                + max(0, len(meta_encoded) - old_meta_sz)
+                + max(0, len(idx_encoded) - old_idx_sz)
+            )
+            self._check_quota(total_delta)
+
+            if not deduplicated:
+                atomic_write_bytes(self.base_dir, (self._OBJECTS_DIR, f"{digest}.blob"), raw_bytes)
+            atomic_write_bytes(self.base_dir, (self._META_DIR, f"{digest}.json"), meta_encoded)
             self._write_index_unlocked(idx)
             result = copy.deepcopy(meta)
             result["deduplicated"] = deduplicated
@@ -1009,15 +1209,8 @@ class FileArtifactStore(_BaseFileStore):
         self._require_writable("delete_artifact")
         digest = validate_sha256(sha256)
         with self._lock:
-            deleted = False
-            blob_path = confine_path(self.base_dir, self._OBJECTS_DIR, f"{digest}.blob")
-            if blob_path.exists():
-                blob_path.unlink()
-                deleted = True
-            meta_path = confine_path(self.base_dir, self._META_DIR, f"{digest}.json")
-            if meta_path.exists():
-                meta_path.unlink()
-                deleted = True
+            deleted = unlink_confined(self.base_dir, self._OBJECTS_DIR, f"{digest}.blob")
+            deleted = unlink_confined(self.base_dir, self._META_DIR, f"{digest}.json") or deleted
             idx = self._load_index_unlocked()
             if digest in idx:
                 idx.pop(digest, None)
@@ -1128,10 +1321,8 @@ class FileKnowledgeStore(_BaseFileStore):
             "created_at": time.time(),
             "retention_seconds": ret_val,
         }
-        encoded = json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False).encode("utf-8") + b"\n"
+        encoded = _encode_json_bytes(record)
         with self._lock:
-            self._check_quota(len(encoded))
-            atomic_write_bytes(self.base_dir, (self._RECORDS_DIR, f"{rid}.json"), encoded)
             idx = self._load_index_unlocked()
             idx[rid] = {
                 "record_id": rid,
@@ -1139,6 +1330,12 @@ class FileKnowledgeStore(_BaseFileStore):
                 "created_at": record["created_at"],
                 "retention_seconds": ret_val,
             }
+            idx_encoded = _encode_json_bytes({"version": 1, "records": idx})
+            old_rec_sz = _file_size_or_zero(self.base_dir / self._RECORDS_DIR / f"{rid}.json")
+            old_idx_sz = _file_size_or_zero(self.base_dir / self._INDEX_FILE)
+            delta = max(0, len(encoded) - old_rec_sz) + max(0, len(idx_encoded) - old_idx_sz)
+            self._check_quota(delta)
+            atomic_write_bytes(self.base_dir, (self._RECORDS_DIR, f"{rid}.json"), encoded)
             self._write_index_unlocked(idx)
             return copy.deepcopy(record)
 
@@ -1184,11 +1381,7 @@ class FileKnowledgeStore(_BaseFileStore):
         self._require_writable("delete_record")
         rid = validate_storage_id(record_id, "record_id")
         with self._lock:
-            deleted = False
-            path = confine_path(self.base_dir, self._RECORDS_DIR, f"{rid}.json")
-            if path.exists():
-                path.unlink()
-                deleted = True
+            deleted = unlink_confined(self.base_dir, self._RECORDS_DIR, f"{rid}.json")
             idx = self._load_index_unlocked()
             if rid in idx:
                 idx.pop(rid, None)
@@ -1302,8 +1495,8 @@ class FileTrafficStore(_BaseFileStore):
         if not isinstance(entry, Mapping):
             raise StorageValidationError("traffic entry must be a mapping")
         scan_id = validate_storage_id(entry.get("scan_id"), "scan_id")
-        url = entry.get("url", "")
-        if not isinstance(url, str):
+        raw_url = entry.get("url", "")
+        if not isinstance(raw_url, str):
             raise StorageValidationError("url must be a string")
         status_code = entry.get("status_code")
         if status_code is not None:
@@ -1326,6 +1519,7 @@ class FileTrafficStore(_BaseFileStore):
                 retention_seconds, "retention_seconds", min_value=0.0, strict_min=True
             )
 
+        safe_url = redact_url_secrets(raw_url)
         redacted = redact_secrets(dict(entry))
         with self._lock:
             self._seq += 1
@@ -1339,7 +1533,7 @@ class FileTrafficStore(_BaseFileStore):
                 **redacted,
                 "entry_id": entry_id,
                 "scan_id": scan_id,
-                "url": url,
+                "url": safe_url,
                 "status_code": status_code,
                 "has_raw": has_raw,
                 "redacted": True,
@@ -1347,11 +1541,15 @@ class FileTrafficStore(_BaseFileStore):
                 "retention_seconds": ret_val,
                 "created_at": time.time(),
             }
-            encoded = json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False).encode("utf-8") + b"\n"
-            self._check_quota(len(encoded))
-            atomic_write_bytes(self.base_dir, (self._ENTRIES_DIR, f"{entry_id}.json"), encoded)
+            encoded = _encode_json_bytes(record)
             idx = self._load_index_unlocked()
             idx[entry_id] = self._index_summary(record)
+            idx_encoded = _encode_json_bytes({"version": 1, "entries": idx})
+            old_ent_sz = _file_size_or_zero(self.base_dir / self._ENTRIES_DIR / f"{entry_id}.json")
+            old_idx_sz = _file_size_or_zero(self.base_dir / self._INDEX_FILE)
+            delta = max(0, len(encoded) - old_ent_sz) + max(0, len(idx_encoded) - old_idx_sz)
+            self._check_quota(delta)
+            atomic_write_bytes(self.base_dir, (self._ENTRIES_DIR, f"{entry_id}.json"), encoded)
             self._write_index_unlocked(idx)
             return copy.deepcopy(record)
 
@@ -1410,9 +1608,7 @@ class FileTrafficStore(_BaseFileStore):
             expired_ids.sort()
             if not dry_run:
                 for eid in expired_ids:
-                    path = confine_path(self.base_dir, self._ENTRIES_DIR, f"{eid}.json")
-                    if path.exists():
-                        path.unlink()
+                    unlink_confined(self.base_dir, self._ENTRIES_DIR, f"{eid}.json")
                     idx.pop(eid, None)
                 self._write_index_unlocked(idx)
             return {
@@ -1428,9 +1624,7 @@ class FileTrafficStore(_BaseFileStore):
             idx = self._load_index_unlocked()
             to_delete = [eid for eid, s in idx.items() if s.get("scan_id") == sid]
             for eid in to_delete:
-                path = confine_path(self.base_dir, self._ENTRIES_DIR, f"{eid}.json")
-                if path.exists():
-                    path.unlink()
+                unlink_confined(self.base_dir, self._ENTRIES_DIR, f"{eid}.json")
                 idx.pop(eid, None)
             if to_delete:
                 self._write_index_unlocked(idx)

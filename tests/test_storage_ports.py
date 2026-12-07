@@ -106,7 +106,7 @@ def test_atomic_write_and_orphan_tmp_recovery(tmp_path: Path, monkeypatch: pytes
     orphan.write_text("{corrupt partial", encoding="utf-8")
 
     # Simulate os.replace failure during atomic_write_bytes
-    def _boom(src, dst):
+    def _boom(src, dst, **kwargs):
         raise OSError("simulated power loss")
 
     monkeypatch.setattr(os, "replace", _boom)
@@ -436,3 +436,130 @@ def test_measure_file_backend_profile_output(tmp_path: Path):
     assert profile["recommended_backend"] in {"file", "sqlite_wal"}
     assert "runs_write_per_op" in profile["latency_ms"]
     assert "sqlite_wal_min_runs" in profile["thresholds"]
+
+
+# ---------------------------------------------------------------------------
+# Regression Tests for Review Findings 1-6
+# ---------------------------------------------------------------------------
+
+
+# R1. Race-safe dir_fd + O_NOFOLLOW rejects symlinked intermediate dir, backup_dir, legacy_dir
+def test_dir_fd_rejects_symlinked_subdir_backup_and_legacy_dirs(tmp_path: Path):
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "r-x.json").write_text('{"run_id": "r-x"}', encoding="utf-8")
+
+    # Symlinked intermediate 'runs' directory inside store
+    store_root = tmp_path / "sym_store"
+    store_root.mkdir()
+    os.symlink(outside_dir, store_root / "runs")
+    sym_store = FileRunStore(store_root)
+    with pytest.raises(StorageConfinementError):
+        sym_store.get_run("r-x")
+    with pytest.raises(StorageConfinementError):
+        sym_store.save_run(_sample_run("r-new"))
+    with pytest.raises(StorageConfinementError):
+        sym_store.delete_run("r-x")
+
+    # Symlinked backup_dir rejected
+    real_store = FileRunStore(tmp_path / "real_store")
+    real_store.save_run(_sample_run("r-1"))
+    sym_backup = tmp_path / "sym_backup"
+    os.symlink(outside_dir, sym_backup)
+    with pytest.raises(StorageConfinementError):
+        real_store.backup_to(sym_backup)
+    with pytest.raises(StorageConfinementError):
+        real_store.restore_from(sym_backup)
+
+    # Symlinked legacy_dir rejected
+    sym_legacy = tmp_path / "20260105_sym"
+    os.symlink(outside_dir, sym_legacy)
+    with pytest.raises(StorageConfinementError):
+        real_store.migrate_legacy_scan_dir(sym_legacy, project_id="proj-a", inspection_id="insp-a")
+
+
+# R2. URL query secret redaction in BOTH canonical traffic record AND index.json
+def test_traffic_store_redacts_url_query_secrets_in_record_and_index(tmp_path: Path):
+    store = FileTrafficStore(tmp_path / "traffic")
+    saved = store.append_entry(
+        {
+            "scan_id": "scan-url",
+            "url": "https://example.invalid/callback?token=supersecret&api_key=k999&safe=ok",
+            "status_code": 200,
+        }
+    )
+    assert "supersecret" not in saved["url"]
+    assert "k999" not in saved["url"]
+    assert "safe=ok" in saved["url"]
+
+    # Verify zero occurrences on disk in BOTH canonical entry file and index.json
+    entry_file = tmp_path / "traffic" / "entries" / f"{saved['entry_id']}.json"
+    index_file = tmp_path / "traffic" / "index.json"
+    assert "supersecret" not in entry_file.read_text(encoding="utf-8")
+    assert "supersecret" not in index_file.read_text(encoding="utf-8")
+    assert "k999" not in entry_file.read_text(encoding="utf-8")
+    assert "k999" not in index_file.read_text(encoding="utf-8")
+
+
+# R3. Strict allow_nan=False & payload validation raises StorageValidationError
+def test_nested_nan_inf_circular_and_unserializable_raise_validation_error(tmp_path: Path):
+    runs = FileRunStore(tmp_path / "runs")
+    knowledge = FileKnowledgeStore(tmp_path / "knowledge")
+    artifacts = FileArtifactStore(tmp_path / "artifacts")
+
+    with pytest.raises(StorageValidationError):
+        runs.save_run(_sample_run("r-nested-nan", extra={"score": float("nan")}))
+    with pytest.raises(StorageValidationError):
+        knowledge.put_record("k-inf", "scope-a", {"nested": [float("inf")]})
+    with pytest.raises(StorageValidationError):
+        artifacts.put_artifact({"bad_obj": object()})
+
+    cyc: dict = {"a": 1}
+    cyc["self"] = cyc
+    with pytest.raises(StorageValidationError):
+        knowledge.put_record("k-cyc", "scope-a", cyc)
+
+    # Ensure nothing was written to disk
+    assert runs.get_run("r-nested-nan") is None
+    assert knowledge.get_record("k-inf") is None
+    assert knowledge.get_record("k-cyc") is None
+
+
+# R4. Migration rollback cleans up canonical run file even if index write fails
+def test_migrate_legacy_scan_dir_rolls_back_on_index_write_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    store = FileRunStore(tmp_path / "runs")
+    store.save_run(_sample_run("r-existing"))
+
+    legacy_dir = tmp_path / "20260103_failidx"
+    legacy_dir.mkdir()
+    (legacy_dir / CHECKPOINT_FILENAME).write_text(
+        json.dumps({"version": CHECKPOINT_VERSION, "target_url": "https://legacy.invalid"}),
+        encoding="utf-8",
+    )
+
+    real_write_index = store._write_index_unlocked
+    calls = {"n": 0}
+
+    def _fail_first_index_write(runs_map):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("simulated index write failure")
+        return real_write_index(runs_map)
+
+    monkeypatch.setattr(store, "_write_index_unlocked", _fail_first_index_write)
+    with pytest.raises(OSError, match="simulated index write failure"):
+        store.migrate_legacy_scan_dir(legacy_dir, project_id="proj-a", inspection_id="insp-a")
+
+    # Canonical run file was rolled back and previous index remains intact
+    assert store.get_run("legacy-20260103_failidx") is None
+    assert [r["run_id"] for r in store.list_runs()] == ["r-existing"]
+
+
+# R5. Quota accounting includes persisted metadata and index file sizes
+def test_quota_accounting_includes_metadata_and_index_sizes(tmp_path: Path):
+    # A 10-byte blob alone would fit in 120 bytes, but blob + meta JSON + index.json exceeds 120 bytes.
+    store = FileArtifactStore(tmp_path / "arts_quota", max_total_bytes=120)
+    with pytest.raises(StorageValidationError, match="quota"):
+        store.put_artifact(b"0123456789", metadata={"description": "metadata-overhead"})

@@ -7,7 +7,7 @@ This document specifies Vulix's storage port protocols (`RunStore`, `ArtifactSto
 | Category | Canonical Source Module | Owner | Readers | Sensitivity | Default Retention |
 |---|---|---|---|---|---|
 | Run metadata & workspace membership | `wscan/storage_ports.py` (`FileRunStore`) | Scan runtime | Dashboard, CLI, Report generator | Internal | Configurable (`retention_seconds`) |
-| Resumable scan checkpoints | `wscan/checkpoint.py` + `wscan/schema_versioning.py` | Scan engine | Resume loader, Dashboard | Internal (secrets redacted on save) | Tied to parent run |
+| Resumable scan checkpoints | `wscan/checkpoint.py` + `wscan/schema_versioning.py` | Scan engine | Resume loader, Dashboard | Internal (canonical `wscan.checkpoint.save_checkpoint` redacts secrets; `FileRunStore.save_checkpoint` delegates schema validation/migration to `wscan.schema_versioning`) | Tied to parent run |
 | Content-addressed artifacts (reports, evidence blobs) | `wscan/storage_ports.py` (`FileArtifactStore`) | Report / Evidence platform | Dashboard, Export, Auditors | Internal to Confidential | Retained while referenced; pruned via `prune_unreferenced` |
 | Structured knowledge / observations | `wscan/storage_ports.py` (`FileKnowledgeStore`) | Planner / Agent / Probe ledger (`wscan/probe_ledger.py`) | Planner, Agent, Triage | Internal | Configurable (`retention_seconds`) |
 | HTTP traffic summaries & consented raw captures | `wscan/storage_ports.py` (`FileTrafficStore`), `wscan/request_logger.py` | Network capture / Traffic logger | Evidence viewer, Diff/Replay | Confidential (credentials redacted) | Mandatory `retention_seconds > 0` for raw captures |
@@ -24,7 +24,7 @@ All four ports are defined as `@runtime_checkable` `typing.Protocol` interfaces 
 ## 3. FileBackend Semantics
 
 - **Atomicity & Crash Recovery**: Writes go to a temporary `.tmp-*.tmp` file in the same directory, call `flush()` and `os.fsync()`, and commit via `os.replace()`. Orphan `.tmp` files are removed on error and ignored during canonical scans.
-- **Path Confinement (`O_NOFOLLOW`)**: Every path component is validated against `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` (rejecting `..`, `/`, `\`, and null bytes). Reads use `os.O_RDONLY | os.O_NOFOLLOW` and `lstat` checks to reject symbolic links or escapes with `StorageConfinementError`.
+- **Path Confinement (`dir_fd` + `O_NOFOLLOW`)**: Every path component is validated against `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` (rejecting `..`, `/`, `\`, and null bytes). All reads, atomic writes (`O_CREAT | O_EXCL | O_NOFOLLOW` + `os.replace(..., src_dir_fd=..., dst_dir_fd=...)`), and deletions walk directories step-by-step via `dir_fd` with `O_NOFOLLOW | O_DIRECTORY`, rejecting symbolic links or escapes with `StorageConfinementError`.
 - **Concurrency**: Each store guards mutations and index updates with a per-store `threading.RLock`.
 - **Derived Index Separation**: `index.json` is strictly derived from canonical per-item files (`runs/*.json`, `meta/*.json`, `records/*.json`, `entries/*.json`). Deleting or corrupting `index.json` does not lose data; `rebuild_index()` deterministically reconstructs it.
 - **Read-Only Mode**: Constructing any store (or `StorageBundle.from_base_dir(..., read_only=True)`) fails closed with `StorageReadOnlyError` on any mutating operation (`save_*`, `put_*`, `append_*`, `delete_*`, non-dry-run `prune_*`, `rebuild_index`, `restore_from`, non-dry-run `migrate_legacy_scan_dir`) while allowing reads and verification.
@@ -37,7 +37,7 @@ All four ports are defined as `@runtime_checkable` `typing.Protocol` interfaces 
 1. If any raw field (`raw_request`, `raw_response`, `request_headers`, `response_headers`, `request_body`, `response_body`) is present:
    - `raw_storage_consented=True` is mandatory; otherwise `StorageConsentError` is raised.
    - `retention_seconds > 0` (finite, non-boolean) is mandatory; otherwise `StorageConsentError` is raised.
-2. Before persistence, `redact_secrets()` recursively traverses nested dicts, lists, tuples, and strings (with cycle detection) to redact sensitive keys (`Authorization`, `Cookie`, `Set-Cookie`, `password`, `token`, `api_key`, `secret`, etc.) and full lines matching sensitive headers or token prefixes (`Bearer `, `sk-`, `AIza`).
+2. Before persistence, `redact_url_secrets()` redacts sensitive URL query parameters (`token`, `access_token`, `api_key`, `secret`, `password`, `sig`, etc.) and embedded userinfo in both canonical traffic records and `index.json`, and `redact_secrets()` recursively traverses nested dicts, lists, tuples, and strings (with cycle detection) to redact sensitive keys (`Authorization`, `Cookie`, `Set-Cookie`, `password`, `token`, `api_key`, `secret`, etc.) and full lines matching sensitive headers or token prefixes (`Bearer `, `sk-`, `AIza`).
 
 ## 5. Workspace Membership & Legacy Migration
 
