@@ -13,6 +13,8 @@ import pytest
 
 from wscan.detection_gate import (
     GateValidationError,
+    Scorecard,
+    ScorecardCell,
     evaluate_detection_gate,
     evaluate_nightly_freshness,
     parse_scorecard,
@@ -441,3 +443,148 @@ def test_improvement_case_passes_with_positive_deltas():
     assert res.fn_delta == -2
     assert res.fp_delta == -2
     assert res.cell_diffs[0].verdict == "improved"
+
+
+def test_count_consistency_negative_denominator_empty_baseline_and_typed_scorecard():
+    # tp + fn != expected_positives must fail closed
+    with pytest.raises(GateValidationError):
+        parse_scorecard(_scorecard([_cell("xss", tp=1, fn=0, expected_positives=2)]))
+
+    # fp + tn != expected_negatives must fail closed
+    with pytest.raises(GateValidationError):
+        parse_scorecard(_scorecard([_cell("xss", fp=0, tn=3, expected_negatives=4)]))
+
+    # Negative denominator shrinkage fails closed with denominator_regression
+    base = _scorecard([_cell("xss", tp=4, fn=0, fp=0, tn=4, expected_negatives=4)])
+    cand = _scorecard([_cell("xss", tp=4, fn=0, fp=0, tn=2, expected_negatives=2)])
+    res_neg = evaluate_detection_gate(cand, baseline=base)
+    assert res_neg.passed is False
+    assert "denominator_regression" in {v.code for v in res_neg.violations}
+
+    # Empty baseline fails closed with empty_baseline
+    res_empty_base = evaluate_detection_gate(cand, baseline=_scorecard([]))
+    assert res_empty_base.passed is False
+    assert "empty_baseline" in {v.code for v in res_empty_base.violations}
+
+    # Typed Scorecard with duplicate cells fails closed
+    dup_cell = ScorecardCell(
+        check="xss",
+        carrier="query",
+        mode="normal",
+        tp=2,
+        fn=0,
+        fp=0,
+        tn=2,
+        attempts=4,
+        expected_positives=2,
+        expected_negatives=2,
+    )
+    with pytest.raises(GateValidationError):
+        evaluate_detection_gate(Scorecard(cells=(dup_cell, dup_cell)))
+
+
+def test_full_line_cookie_and_metadata_redaction():
+    cand = _scorecard(
+        [_cell("xss", note="Cookie: a=FIRST; other=LEAK")],
+        commit_sha="sha-Bearer secretTok999",
+        suite_id="suite-Cookie: sid=S1; extra=S2",
+        baseline_ref="main-Authorization: Basic dXNlcjpwYXNz",
+        repro_command="curl -H 'Cookie: a=FIRST; other=LEAK' http://127.0.0.1:8000",
+    )
+    res = evaluate_detection_gate(cand)
+    json_out = render_gate_json(res)
+    md_out = render_gate_markdown(res)
+
+    for leaked in ("FIRST", "LEAK", "secretTok999", "S1", "S2", "dXNlcjpwYXNz"):
+        assert leaked not in json_out
+        assert leaked not in md_out
+
+
+def test_nightly_null_json_fails_closed_in_api_and_cli(tmp_path: Path):
+    cand_path = tmp_path / "cand.json"
+    nightly_null_path = tmp_path / "nightly_null.json"
+    cand_path.write_text(json.dumps(_scorecard([_cell("xss")])), encoding="utf-8")
+    nightly_null_path.write_text("null", encoding="utf-8")
+
+    # API: explicit nightly=None or require_nightly=True fails closed
+    res_null = evaluate_detection_gate(_scorecard([_cell("xss")]), nightly=None)
+    assert res_null.passed is False
+    assert "missing_nightly" in {v.code for v in res_null.violations}
+
+    res_req = evaluate_detection_gate(_scorecard([_cell("xss")]), require_nightly=True)
+    assert res_req.passed is False
+    assert "missing_nightly" in {v.code for v in res_req.violations}
+
+    # CLI: --nightly pointing to JSON null exits 1
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(_CLI_SCRIPT),
+            "--candidate", str(cand_path),
+            "--nightly", str(nightly_null_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    assert "missing_nightly" in proc.stdout
+
+
+def test_huge_int_overflow_raises_gate_validation_error():
+    with pytest.raises(GateValidationError):
+        evaluate_detection_gate(_scorecard([_cell("xss")]), max_recall_drop=10**400)
+
+    with pytest.raises(GateValidationError):
+        evaluate_nightly_freshness(_scorecard([_cell("xss")]), max_age_hours=10**400)
+
+
+def test_cli_clean_exit_2_on_unwritable_output_and_invalid_utf8(tmp_path: Path):
+    cand_path = tmp_path / "cand.json"
+    cand_path.write_text(json.dumps(_scorecard([_cell("xss")])), encoding="utf-8")
+
+    bad_utf8 = tmp_path / "bad_utf8.json"
+    bad_utf8.write_bytes(b"\xff\xfe\xfd")
+
+    proc_utf8 = subprocess.run(
+        [sys.executable, str(_CLI_SCRIPT), "--candidate", str(bad_utf8)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_utf8.returncode == 2
+    assert "Traceback" not in proc_utf8.stderr
+    assert "Gate validation error:" in proc_utf8.stderr
+
+    proc_out = subprocess.run(
+        [
+            sys.executable,
+            str(_CLI_SCRIPT),
+            "--candidate", str(cand_path),
+            "--json-out", "/dev/null/out.json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_out.returncode == 2
+    assert "Traceback" not in proc_out.stderr
+    assert "Gate validation error:" in proc_out.stderr
+
+
+def test_markdown_escaping_and_dynamic_fence_prevent_injection():
+    cand = _scorecard(
+        [_cell("xss", carrier="query|injected\n# Heading", mode="normal|x")],
+        repro_command="python3 main.py scan\n```\n# Injected Heading",
+    )
+    res = evaluate_detection_gate(cand)
+    md = render_gate_markdown(res)
+
+    # Table row must stay on a single line with escaped pipes
+    table_lines = [line for line in md.splitlines() if line.startswith("| xss |")]
+    assert len(table_lines) == 1
+    assert "query\\|injected # Heading" in table_lines[0]
+
+    # Dynamic fence must be longer than ``` so the inner ``` cannot break out
+    assert "````sh\n" in md
+    assert "\n````\n" in md

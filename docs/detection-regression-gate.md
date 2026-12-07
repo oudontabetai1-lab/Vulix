@@ -39,10 +39,13 @@ array keyed by `(check, carrier, mode)`:
 
 - `tp`, `fn`, `fp`, `tn` (optional), `attempts`, `expected_positives`, and
   `expected_negatives` must be non-boolean, non-negative bounded integers.
+- Count consistency is enforced fail-closed on both parsed JSON and typed
+  `Scorecard` instances: `tp + fn == expected_positives`, `fp + tn == expected_negatives`
+  (when `tn` is present), and `fp <= expected_negatives` (when `tn` is omitted).
 - Floating-point thresholds (`max_recall_drop`, `max_fpr_increase`,
-  `max_age_hours`) must be non-boolean finite numbers.
-- `generated_at` must be an ISO-8601 timestamp with an explicit UTC or
-  timezone offset.
+  `max_age_hours`) must be non-boolean finite numbers within safe numeric bounds.
+- `generated_at` must be an ISO-8601 timestamp with an explicit UTC (`Z`) or
+  timezone offset (normalized to UTC internally).
 - Duplicate `(check, carrier, mode)` keys, malformed containers, or circular
   references fail closed with `GateValidationError` (CLI exit code `2`).
 
@@ -54,7 +57,8 @@ Any violation sets `passed=False` and causes the CLI to exit with code `1`:
 | --- | --- |
 | `recall_regression` | `candidate.fn > baseline.fn`, `recall < baseline.recall - max_recall_drop`, or `fn > 0` when `--require-full-recall` is enabled |
 | `fpr_regression` | `candidate.fp > baseline.fp` or `fpr > baseline.fpr + max_fpr_increase` |
-| `denominator_regression` | `candidate.expected_positives < baseline.expected_positives` or a baseline `(check, carrier, mode)` cell is missing from the candidate |
+| `denominator_regression` | `candidate.expected_positives < baseline.expected_positives`, `candidate.expected_negatives < baseline.expected_negatives`, or a baseline `(check, carrier, mode)` cell is missing from the candidate |
+| `empty_baseline` | Baseline scorecard is supplied with zero cells |
 | `zero_attempts` | Any cell has `attempts == 0` |
 | `skipped` / `timeout` / `browser_unavailable` / `error` / `unregistered` | Any cell has a non-passing execution status |
 | `unregistered_scanner` | Any cell references a `check` ID not registered in `wscan.scanners.SCANNERS` |
@@ -76,13 +80,18 @@ deltas.
 4. Contains at least one verified cell where every cell is registered,
    `status == "executed"`, and `attempts > 0`.
 
-## Secret Redaction & JSON Safety
+## Secret Redaction & Markdown/JSON Safety
 
 - `render_gate_json` serializes with `allow_nan=False`.
-- `repro_command`, cell notes, metadata, violation messages, and rendered
-  JSON/Markdown summaries automatically redact secret patterns (`Bearer`,
-  `Basic`, `Authorization`, `Cookie`, `Set-Cookie`, `sk-`, `AIza`, `token=`,
-  `api_key=`, `password=`, and sensitive dictionary keys).
+- `repro_command`, `commit_sha`, `suite_id`, `baseline_ref`, cell notes,
+  metadata, violation messages, and rendered JSON/Markdown summaries
+  automatically redact secret patterns (full-line `Authorization`,
+  `Proxy-Authorization`, `Cookie`, and `Set-Cookie` headers up to newline,
+  `Bearer`/`Basic` tokens, `sk-`, `AIza`, `token=`, `api_key=`, `password=`,
+  and sensitive dictionary keys).
+- `render_gate_markdown` escapes pipes and newlines in table cells and header
+  metadata, and wraps `repro_command` in a dynamic backtick fence longer than
+  any backtick run inside the command.
 
 ## CLI Usage
 

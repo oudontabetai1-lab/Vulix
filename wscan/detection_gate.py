@@ -44,6 +44,7 @@ DEFAULT_MAX_NIGHTLY_AGE_HOURS: float = 36.0
 DEFAULT_FUTURE_SKEW_TOLERANCE_SECONDS: float = 300.0
 _MAX_SAFE_INT: int = 10**12
 _FLOAT_EPS: float = 1e-12
+_UNSET: Any = object()
 
 REDACTED_PLACEHOLDER: str = "[REDACTED]"
 
@@ -71,10 +72,10 @@ _SENSITIVE_KEY_NAMES: frozenset[str] = frozenset({
 })
 
 _SECRET_TEXT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    # Authorization / Proxy-Authorization / Cookie / Set-Cookie headers
+    # Authorization / Proxy-Authorization / Cookie / Set-Cookie headers (full line)
     (
         re.compile(
-            r"(?i)\b(authorization|proxy-authorization|set-cookie|cookie)\s*:\s*([^\r\n\"';]+)"
+            r"(?i)\b(authorization|proxy-authorization|set-cookie|cookie)\s*:\s*([^\r\n]+)"
         ),
         r"\1: " + REDACTED_PLACEHOLDER,
     ),
@@ -207,7 +208,16 @@ def _validate_finite_float(
         raise GateValidationError(
             f"Field '{field_name}' must be a finite number, got {type(value).__name__}"
         )
-    fval = float(value)
+    if isinstance(value, int) and abs(value) > _MAX_SAFE_INT:
+        raise GateValidationError(
+            f"Field '{field_name}' exceeds maximum safe integer ({_MAX_SAFE_INT})"
+        )
+    try:
+        fval = float(value)
+    except OverflowError as exc:
+        raise GateValidationError(
+            f"Field '{field_name}' overflows float range"
+        ) from exc
     if not math.isfinite(fval):
         raise GateValidationError(f"Field '{field_name}' must be finite, got {value!r}")
     if positive and fval <= 0.0:
@@ -514,6 +524,57 @@ class GateResult:
 # ---------------------------------------------------------------------------
 
 
+def _validate_cell_consistency(cell: ScorecardCell, label: str) -> None:
+    """Enforce strict count consistency and field bounds on a ScorecardCell."""
+    _validate_non_empty_str(cell.check, f"{label}.check")
+    _validate_non_empty_str(cell.carrier, f"{label}.carrier")
+    _validate_non_empty_str(cell.mode, f"{label}.mode")
+    _validate_non_negative_int(cell.tp, f"{label}.tp")
+    _validate_non_negative_int(cell.fn, f"{label}.fn")
+    _validate_non_negative_int(cell.fp, f"{label}.fp")
+    if cell.tn is not None:
+        _validate_non_negative_int(cell.tn, f"{label}.tn")
+    _validate_non_negative_int(cell.attempts, f"{label}.attempts")
+    _validate_non_negative_int(cell.expected_positives, f"{label}.expected_positives")
+    _validate_non_negative_int(cell.expected_negatives, f"{label}.expected_negatives")
+    if not isinstance(cell.status, str) or cell.status not in VALID_CELL_STATUSES:
+        raise GateValidationError(
+            f"{label}.status must be one of {sorted(VALID_CELL_STATUSES)}, "
+            f"got {cell.status!r}"
+        )
+    if cell.tp + cell.fn != cell.expected_positives:
+        raise GateValidationError(
+            f"{label}: tp ({cell.tp}) + fn ({cell.fn}) != "
+            f"expected_positives ({cell.expected_positives})"
+        )
+    if cell.tn is not None and cell.fp + cell.tn != cell.expected_negatives:
+        raise GateValidationError(
+            f"{label}: fp ({cell.fp}) + tn ({cell.tn}) != "
+            f"expected_negatives ({cell.expected_negatives})"
+        )
+    if cell.tn is None and cell.fp > cell.expected_negatives:
+        raise GateValidationError(
+            f"{label}: fp ({cell.fp}) > expected_negatives ({cell.expected_negatives})"
+        )
+
+
+def _validate_scorecard_object(scorecard: Scorecard, label: str) -> Scorecard:
+    """Validate a typed Scorecard instance for duplicate cells and count invariants."""
+    seen_keys: set[tuple[str, str, str]] = set()
+    for idx, cell in enumerate(scorecard.cells):
+        if not isinstance(cell, ScorecardCell):
+            raise GateValidationError(
+                f"{label}.cells[{idx}] must be a ScorecardCell, got {type(cell).__name__}"
+            )
+        _validate_cell_consistency(cell, f"{label}.cells[{idx}]")
+        if cell.key in seen_keys:
+            raise GateValidationError(
+                f"Duplicate scorecard cell key {cell.key!r} at {label}.cells[{idx}]"
+            )
+        seen_keys.add(cell.key)
+    return scorecard
+
+
 def _parse_cell(raw: Any, index: int) -> ScorecardCell:
     if not isinstance(raw, Mapping):
         raise GateValidationError(
@@ -561,7 +622,7 @@ def _parse_cell(raw: Any, index: int) -> ScorecardCell:
 
     note = redact_text(_validate_optional_str(raw.get("note"), f"cells[{index}].note"))
 
-    return ScorecardCell(
+    cell = ScorecardCell(
         check=check,
         carrier=carrier,
         mode=mode,
@@ -575,6 +636,8 @@ def _parse_cell(raw: Any, index: int) -> ScorecardCell:
         status=status_raw,
         note=note,
     )
+    _validate_cell_consistency(cell, f"cells[{index}]")
+    return cell
 
 
 def parse_scorecard(payload: Any) -> Scorecard:
@@ -608,9 +671,11 @@ def parse_scorecard(payload: Any) -> Scorecard:
         generated_at = _parse_iso8601_utc(payload["generated_at"], "generated_at")
         generated_at_raw = generated_at.isoformat().replace("+00:00", "Z")
 
-    commit_sha = _validate_optional_str(payload.get("commit_sha"), "commit_sha")
-    suite_id = _validate_optional_str(payload.get("suite_id"), "suite_id")
-    baseline_ref = _validate_optional_str(payload.get("baseline_ref"), "baseline_ref")
+    commit_sha = redact_text(_validate_optional_str(payload.get("commit_sha"), "commit_sha"))
+    suite_id = redact_text(_validate_optional_str(payload.get("suite_id"), "suite_id"))
+    baseline_ref = redact_text(
+        _validate_optional_str(payload.get("baseline_ref"), "baseline_ref")
+    )
     repro_command = redact_text(
         _validate_optional_str(payload.get("repro_command"), "repro_command")
     )
@@ -719,10 +784,11 @@ def evaluate_nightly_freshness(
             ),
         )
 
-    scorecard = (
+    scorecard = _validate_scorecard_object(
         nightly_payload
         if isinstance(nightly_payload, Scorecard)
-        else parse_scorecard(nightly_payload)
+        else parse_scorecard(nightly_payload),
+        "nightly",
     )
     registered = (
         frozenset(registered_scanners)
@@ -845,7 +911,8 @@ def evaluate_detection_gate(
     max_recall_drop: float = 0.0,
     max_fpr_increase: float = 0.0,
     require_full_recall: bool = False,
-    nightly: Optional[Scorecard | Mapping[str, Any]] = None,
+    nightly: Any = _UNSET,
+    require_nightly: bool = False,
     max_nightly_age_hours: float = DEFAULT_MAX_NIGHTLY_AGE_HOURS,
     now: Optional[datetime] = None,
 ) -> GateResult:
@@ -860,14 +927,22 @@ def evaluate_detection_gate(
         raise GateValidationError(
             f"Parameter 'require_full_recall' must be a bool, got {type(require_full_recall).__name__}"
         )
+    if not isinstance(require_nightly, bool):
+        raise GateValidationError(
+            f"Parameter 'require_nightly' must be a bool, got {type(require_nightly).__name__}"
+        )
 
-    cand_sc = (
-        candidate if isinstance(candidate, Scorecard) else parse_scorecard(candidate)
+    cand_sc = _validate_scorecard_object(
+        candidate if isinstance(candidate, Scorecard) else parse_scorecard(candidate),
+        "candidate",
     )
     base_sc = (
         None
         if baseline is None
-        else (baseline if isinstance(baseline, Scorecard) else parse_scorecard(baseline))
+        else _validate_scorecard_object(
+            baseline if isinstance(baseline, Scorecard) else parse_scorecard(baseline),
+            "baseline",
+        )
     )
 
     registered = (
@@ -882,6 +957,13 @@ def evaluate_detection_gate(
             GateViolation(
                 code="empty_scorecard",
                 message="Candidate scorecard contains zero cells.",
+            )
+        )
+    if base_sc is not None and not base_sc.cells:
+        violations.append(
+            GateViolation(
+                code="empty_baseline",
+                message="Baseline scorecard contains zero cells.",
             )
         )
 
@@ -1002,6 +1084,18 @@ def evaluate_detection_gate(
                     )
                 )
 
+            if cand_cell.expected_negatives < base_cell.expected_negatives:
+                cell_violations.append(
+                    GateViolation(
+                        code="denominator_regression",
+                        message=(
+                            f"Cell {key} expected_negatives shrank from "
+                            f"{base_cell.expected_negatives} to {cand_cell.expected_negatives}."
+                        ),
+                        cell_key=key,
+                    )
+                )
+
             recall_regressed = cand_cell.fn > base_cell.fn or (
                 recall_delta is not None and recall_delta < -(max_rec_drop + _FLOAT_EPS)
             )
@@ -1064,9 +1158,10 @@ def evaluate_detection_gate(
         )
 
     nightly_res: Optional[NightlyFreshnessResult] = None
-    if nightly is not None:
+    if nightly is not _UNSET or require_nightly:
+        nightly_input = None if nightly is _UNSET else nightly
         nightly_res = evaluate_nightly_freshness(
-            nightly,
+            nightly_input,
             max_age_hours=max_nightly_age_hours,
             now=now,
             registered_scanners=registered,
@@ -1120,9 +1215,11 @@ def evaluate_detection_gate(
         fn_delta=agg_fn_delta,
         fp_delta=agg_fp_delta,
         denominator_delta=agg_denom_delta,
-        commit_sha=cand_sc.commit_sha,
-        suite_id=cand_sc.suite_id,
-        baseline_ref=cand_sc.baseline_ref or (base_sc.commit_sha if base_sc else ""),
+        commit_sha=redact_text(cand_sc.commit_sha),
+        suite_id=redact_text(cand_sc.suite_id),
+        baseline_ref=redact_text(
+            cand_sc.baseline_ref or (base_sc.commit_sha if base_sc else "")
+        ),
         repro_command=redact_text(cand_sc.repro_command),
         nightly_result=nightly_res,
     )
@@ -1148,6 +1245,21 @@ def _fmt_rate(rate: Optional[float]) -> str:
     return f"{rate * 100.0:.1f}%"
 
 
+def _escape_md_inline(text: str) -> str:
+    """Redact secrets and escape pipes/newlines for safe Markdown table & header text."""
+    sanitized = redact_text(text)
+    sanitized = sanitized.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    sanitized = sanitized.replace("|", "\\|").replace("`", "'")
+    return sanitized
+
+
+def _markdown_code_fence(text: str) -> str:
+    """Return a backtick fence strictly longer than any backtick run in text."""
+    runs = re.findall(r"`+", text)
+    max_run = max((len(r) for r in runs), default=0)
+    return "`" * max(3, max_run + 1)
+
+
 def render_gate_markdown(result: GateResult) -> str:
     """Render a concise, secret-redacted Markdown CI summary for GateResult."""
     status_label = "PASSED" if result.passed else "FAILED"
@@ -1158,11 +1270,11 @@ def render_gate_markdown(result: GateResult) -> str:
 
     meta_parts: list[str] = []
     if result.suite_id:
-        meta_parts.append(f"Suite: `{result.suite_id}`")
+        meta_parts.append(f"Suite: `{_escape_md_inline(result.suite_id)}`")
     if result.commit_sha:
-        meta_parts.append(f"Commit: `{result.commit_sha}`")
+        meta_parts.append(f"Commit: `{_escape_md_inline(result.commit_sha)}`")
     if result.baseline_ref:
-        meta_parts.append(f"Baseline: `{result.baseline_ref}`")
+        meta_parts.append(f"Baseline: `{_escape_md_inline(result.baseline_ref)}`")
     if meta_parts:
         lines.append(" | ".join(meta_parts))
         lines.append("")
@@ -1192,8 +1304,9 @@ def render_gate_markdown(result: GateResult) -> str:
             fpr = _fmt_rate(c.fpr)
             att = str(c.attempts)
         lines.append(
-            f"| {diff.check} | {diff.carrier} | {diff.mode} | "
-            f"{tpf} | {rec} | {fpr} | {att} | {diff.verdict} |"
+            f"| {_escape_md_inline(diff.check)} | {_escape_md_inline(diff.carrier)} | "
+            f"{_escape_md_inline(diff.mode)} | {tpf} | {rec} | {fpr} | {att} | "
+            f"{_escape_md_inline(diff.verdict)} |"
         )
 
     if result.nightly_result is not None:
@@ -1203,7 +1316,7 @@ def render_gate_markdown(result: GateResult) -> str:
         lines.append(
             f"**Nightly Release Gate**: "
             f"{'ALLOWED' if nr.release_allowed else 'BLOCKED'} "
-            f"(status=`{nr.status}`, age={age_str}, max={nr.max_age_hours:.1f}h, "
+            f"(status=`{_escape_md_inline(nr.status)}`, age={age_str}, max={nr.max_age_hours:.1f}h, "
             f"verified_cells={nr.verified_cells})"
         )
 
@@ -1211,11 +1324,15 @@ def render_gate_markdown(result: GateResult) -> str:
         lines.append("")
         lines.append("### Failure Reasons")
         for v in result.violations:
-            lines.append(f"- `{v.code}`: {redact_text(v.message)}")
+            lines.append(
+                f"- `{_escape_md_inline(v.code)}`: {_escape_md_inline(v.message)}"
+            )
 
     if result.repro_command:
+        sanitized_cmd = redact_text(result.repro_command)
+        fence = _markdown_code_fence(sanitized_cmd)
         lines.append("")
         lines.append("### Reproduction")
-        lines.append(f"```sh\n{redact_text(result.repro_command)}\n```")
+        lines.append(f"{fence}sh\n{sanitized_cmd}\n{fence}")
 
     return "\n".join(lines) + "\n"

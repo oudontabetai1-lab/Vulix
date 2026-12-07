@@ -32,14 +32,23 @@ def _load_json_file(path_str: str, label: str) -> Any:
     path = Path(path_str)
     try:
         raw = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise GateValidationError(f"Failed to read {label} file '{path_str}': {exc}") from exc
     try:
         return json.loads(raw)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, ValueError) as exc:
         raise GateValidationError(
             f"Invalid JSON in {label} file '{path_str}': {exc}"
         ) from exc
+
+
+def _write_text_file(path_str: str, content: str, label: str) -> None:
+    path = Path(path_str)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    except OSError as exc:
+        raise GateValidationError(f"Failed to write {label} file '{path_str}': {exc}") from exc
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -114,39 +123,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.baseline is not None
             else None
         )
-        nightly_payload = (
-            _load_json_file(args.nightly, "nightly")
-            if args.nightly is not None
-            else None
-        )
+        eval_kwargs: dict[str, Any] = {
+            "baseline": baseline_payload,
+            "max_recall_drop": args.max_recall_drop,
+            "max_fpr_increase": args.max_fpr_increase,
+            "require_full_recall": args.require_full_recall,
+            "max_nightly_age_hours": args.max_nightly_age_hours,
+        }
+        if args.nightly is not None:
+            eval_kwargs["nightly"] = _load_json_file(args.nightly, "nightly")
 
-        result = evaluate_detection_gate(
-            candidate_payload,
-            baseline=baseline_payload,
-            max_recall_drop=args.max_recall_drop,
-            max_fpr_increase=args.max_fpr_increase,
-            require_full_recall=args.require_full_recall,
-            nightly=nightly_payload,
-            max_nightly_age_hours=args.max_nightly_age_hours,
-        )
+        result = evaluate_detection_gate(candidate_payload, **eval_kwargs)
 
         json_text = render_gate_json(result)
         md_text = render_gate_markdown(result)
 
         if args.json_out:
-            out_path = Path(args.json_out)
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(json_text + "\n", encoding="utf-8")
+            _write_text_file(args.json_out, json_text + "\n", "JSON output")
 
         if args.md_out:
-            md_path = Path(args.md_out)
-            md_path.parent.mkdir(parents=True, exist_ok=True)
-            md_path.write_text(md_text, encoding="utf-8")
+            _write_text_file(args.md_out, md_text, "Markdown output")
 
         sys.stdout.write(md_text)
         return 0 if result.passed else 1
 
-    except GateValidationError as exc:
+    except (GateValidationError, OSError, UnicodeDecodeError, ValueError) as exc:
         sys.stderr.write(f"Gate validation error: {exc}\n")
         return 2
 
