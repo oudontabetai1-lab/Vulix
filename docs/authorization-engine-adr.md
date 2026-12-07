@@ -75,11 +75,12 @@ These resolve into an explicit `AuthorizationVerdict`:
   - `INCONCLUSIVE_UNKNOWN_REASON`
   - `OUT_OF_POLICY_EVIDENCE` (policy is `UNKNOWN` or control baseline is missing/invalid)
 
-### 5. Non-Negative Invariant
+### 5. Non-Negative & Fail-Closed Axis Invariants
 
-Token expiry, authentication failure, unmet workflow preconditions, soft-404 / SPA-shell / login-page HTTP 200 responses, HTTP `3xx` redirects, ambiguous HTTP `4xx`/`5xx` statuses (`400`, `409`, `429`, or `404` without a valid passing control observation and explicit authorization-denial semantics), or unknown rejection reasons **must never** be recorded as `DENIED_CONFIRMED` and **must never** be promoted to a vulnerable verdict. They are always recorded in coverage as inconclusive/untested.
-
-Similarly, batch evaluation (`evaluate_batch`) evaluates **all** submitted candidates without stopping at the first finding, returning every confirmed finding alongside every inconclusive coverage record.
+- Token expiry, authentication failure, unmet workflow preconditions, soft-404 / SPA-shell / login-page HTTP 200 responses, HTTP `3xx` redirects, ambiguous HTTP `4xx`/`5xx` statuses (`400`, `409`, `429`, or `404` without explicit authorization-denial semantics), or unknown rejection reasons **must never** be recorded as `DENIED_CONFIRMED` and **must never** be promoted to a vulnerable verdict.
+- **Control Baseline Required for Confirmed Negatives**: `DENIED_CONFIRMED` on HTTP `401`, `403`, or `404` requires a valid passing `control_observation` (`200 <= status_code < 300`, `AuthState.AUTHENTICATED`, `TokenValidity.VALID`, `PreconditionState.MET`, non-shell). Missing or invalid controls always yield `INCONCLUSIVE_UNKNOWN_REASON`.
+- **Fail-Closed on `UNKNOWN` Axes**: `TokenValidity.UNKNOWN`, `PreconditionState.UNKNOWN`, or `AuthState.UNKNOWN` always fail closed to `INCONCLUSIVE_UNKNOWN_REASON` (never `VULNERABLE_*` or `DENIED_CONFIRMED`). `AuthState.UNAUTHENTICATED` remains valid specifically when `relationship == ActorRelationship.UNAUTH`.
+- Batch evaluation (`evaluate_batch`) evaluates **all** submitted candidates without stopping at the first finding, returning every confirmed finding alongside every inconclusive coverage record.
 
 ### 6. Write Safety Contract
 
@@ -97,7 +98,7 @@ Similarly, batch evaluation (`evaluate_batch`) evaluates **all** submitted candi
   1. Clean HTTP `2xx` (never `3xx` redirects or soft-404/SPA/login shells),
   2. A valid authorized control/baseline observation (`200 <= status_code < 300`, `AuthState.AUTHENTICATED`, `TokenValidity.VALID`, `PreconditionState.MET`, and non-shell), and
   3. Concrete structured resource evidence (exact object ID match in `observed_object_ids` or `json_payload`, owner marker match, sensitive/excessive schema property diff, GraphQL field data, or confirmed state delta) — never raw substring containment, HTTP status code, or content-length similarity alone.
-- `build_finding_payloads` emits exact `wscan.scanners.base.Finding(**payload)` keyword dictionaries (`check_type`, `severity`, `url`, `field_name`, `payload`, `evidence`, `confidence`, `evidence_type`, `evidence_details`, `cvss_score_override`, `cvss_vector_override`), and `dedup_key_for_result` aligns with `finding_dedup_key` plus the full composite key.
+- `build_finding_payloads` emits exact `wscan.scanners.base.Finding(**payload)` keyword dictionaries (`check_type`, `severity`, `url`, `field_name`, `payload`, `evidence`, `confidence`, `evidence_type`, `evidence_details`, `cvss_score_override`, `cvss_vector_override`), encoding the redacted composite key into `field_name` so `wscan.scanners.base.finding_dedup_key` preserves full composite identity across distinct actors, tenants, roles, resources, and workflow states.
 - All serialized outputs — including `composite_key`, `operation_key`, `request_url`, `reason`, `evidence`, `diagnostics`, `to_dict()`, and `to_json(allow_nan=False)` — redact full-line credential headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`, `X-CSRF-Token`, `X-XSRF-Token`), carrier-derived header/URL secrets, URL userinfo and query parameters, and caller-declared `known_secrets` / PII values without mutating caller inputs.
 
 ## Migration Path

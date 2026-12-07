@@ -1207,23 +1207,36 @@ class TypePreservingIdSwapper:
     """Swaps object identifiers across carriers while preserving original types."""
 
     @staticmethod
-    def swap_value(original: Any, replacement: Any) -> Any:
+    def _validate_replacement_scalar(replacement: Any) -> int | str:
+        if replacement is None or isinstance(replacement, bool):
+            raise AuthorizationEngineValidationError(
+                "replacement ID must be a valid 63-bit int or non-empty str"
+            )
+        if isinstance(replacement, int):
+            return _validate_int(replacement, "replacement")
+        if isinstance(replacement, str):
+            return _validate_str(replacement, "replacement", allow_empty=False)
+        raise AuthorizationEngineValidationError(
+            f"replacement ID must be 63-bit int or str, got {type(replacement).__name__}"
+        )
+
+    @classmethod
+    def swap_value(cls, original: Any, replacement: Any) -> Any:
         if isinstance(original, bool):
             raise AuthorizationEngineValidationError("cannot swap boolean as object ID")
-        if isinstance(replacement, bool):
-            raise AuthorizationEngineValidationError("replacement ID cannot be bool")
+        validated_rep = cls._validate_replacement_scalar(replacement)
 
         if isinstance(original, int):
-            if isinstance(replacement, int):
-                return _validate_int(replacement, "replacement")
-            if isinstance(replacement, str) and replacement.strip().lstrip("-").isdigit():
-                return _validate_int(int(replacement.strip()), "replacement")
+            if isinstance(validated_rep, int):
+                return validated_rep
+            if validated_rep.strip().lstrip("-").isdigit():
+                return _validate_int(int(validated_rep.strip()), "replacement")
             raise AuthorizationEngineValidationError(
                 f"cannot preserve int type for replacement {replacement!r}"
             )
 
         if isinstance(original, str):
-            rep_str = str(replacement)
+            rep_str = str(validated_rep)
             if _UUID_RE.match(original):
                 if not _UUID_RE.match(rep_str):
                     raise AuthorizationEngineValidationError(
@@ -1301,8 +1314,7 @@ class TypePreservingIdSwapper:
         replacement: Any = None,
     ) -> dict[str, Any]:
         """Return a new request-carrier dict with target IDs swapped without mutating inputs."""
-        if replacement is None or isinstance(replacement, bool):
-            raise AuthorizationEngineValidationError("replacement must be a non-null, non-bool ID")
+        replacement = cls._validate_replacement_scalar(replacement)
         key_set = frozenset(_validate_str_tuple(target_keys, "target_keys"))
         result: dict[str, Any] = {}
         if path is not None:
@@ -1805,7 +1817,7 @@ class AuthorizationEngine:
                 diagnostics={"write_gate_reason": write_reason},
             )
 
-        # 2. Independent non-negative axis checks (never treat as DENIED_CONFIRMED)
+        # 2. Independent non-negative axis checks (fail closed on expired/unmet/UNKNOWN)
         if obs.token_validity in (TokenValidity.EXPIRED, TokenValidity.MISSING):
             return self._make_result(
                 request,
@@ -1814,6 +1826,17 @@ class AuthorizationEngine:
                 reachability_state=ReachabilityState.REACHABLE,
                 execution_outcome=ExecutionOutcome.DENIED,
                 reason=f"Request rejected due to token validity state: {obs.token_validity.value}",
+                evidence={},
+                diagnostics={"status_code": obs.status_code},
+            )
+        if obs.token_validity == TokenValidity.UNKNOWN:
+            return self._make_result(
+                request,
+                verdict=AuthorizationVerdict.INCONCLUSIVE_UNKNOWN_REASON,
+                expected_policy=expected,
+                reachability_state=ReachabilityState.REACHABLE,
+                execution_outcome=ExecutionOutcome.UNKNOWN,
+                reason="Token validity state is UNKNOWN; failing closed",
                 evidence={},
                 diagnostics={"status_code": obs.status_code},
             )
@@ -1831,6 +1854,17 @@ class AuthorizationEngine:
                 evidence={},
                 diagnostics={"status_code": obs.status_code},
             )
+        if obs.auth_state == AuthState.UNKNOWN:
+            return self._make_result(
+                request,
+                verdict=AuthorizationVerdict.INCONCLUSIVE_UNKNOWN_REASON,
+                expected_policy=expected,
+                reachability_state=ReachabilityState.REACHABLE,
+                execution_outcome=ExecutionOutcome.UNKNOWN,
+                reason="Actor authentication state is UNKNOWN; failing closed",
+                evidence={},
+                diagnostics={"status_code": obs.status_code},
+            )
 
         if obs.precondition_state == PreconditionState.UNMET:
             return self._make_result(
@@ -1840,6 +1874,17 @@ class AuthorizationEngine:
                 reachability_state=ReachabilityState.REACHABLE,
                 execution_outcome=ExecutionOutcome.DENIED,
                 reason="Workflow or state precondition was unmet",
+                evidence={},
+                diagnostics={"status_code": obs.status_code},
+            )
+        if obs.precondition_state == PreconditionState.UNKNOWN:
+            return self._make_result(
+                request,
+                verdict=AuthorizationVerdict.INCONCLUSIVE_UNKNOWN_REASON,
+                expected_policy=expected,
+                reachability_state=ReachabilityState.REACHABLE,
+                execution_outcome=ExecutionOutcome.UNKNOWN,
+                reason="Workflow or state precondition is UNKNOWN; failing closed",
                 evidence={},
                 diagnostics={"status_code": obs.status_code},
             )
@@ -1910,6 +1955,17 @@ class AuthorizationEngine:
                     evidence={},
                     diagnostics={"status_code": obs.status_code, "denial_reason": obs.denial_reason},
                 )
+            if not self._control_is_valid(request.control_observation):
+                return self._make_result(
+                    request,
+                    verdict=AuthorizationVerdict.INCONCLUSIVE_UNKNOWN_REASON,
+                    expected_policy=expected,
+                    reachability_state=ReachabilityState.REACHABLE,
+                    execution_outcome=ExecutionOutcome.DENIED,
+                    reason="Missing or invalid control baseline; cannot confirm clean negative",
+                    evidence={},
+                    diagnostics={"status_code": obs.status_code, "denial_reason": obs.denial_reason},
+                )
             if obs.status_code in (401, 403):
                 return self._make_result(
                     request,
@@ -1924,7 +1980,6 @@ class AuthorizationEngine:
             # 404 is only DENIED_CONFIRMED with valid control proving existence AND explicit denial reason
             if (
                 obs.status_code == 404
-                and self._control_is_valid(request.control_observation)
                 and obs.denial_reason in ("authorization_denied", "not_found_as_deny")
             ):
                 return self._make_result(
@@ -2120,11 +2175,12 @@ def build_finding_payloads(
         check_type, severity, cvss_vector, cvss_score = _VERDICT_TO_PRIVESC_CHECK[
             res.verdict.value
         ]
+        composite_field_name = f"{res.operation_key}|{'|'.join(res.composite_key)}"
         payloads.append({
             "check_type": check_type,
             "severity": severity,
             "url": res.request_url,
-            "field_name": res.operation_key,
+            "field_name": composite_field_name,
             "payload": res.composite_key[6],  # target_resource_id
             "evidence": res.reason,
             "confidence": "confirmed",

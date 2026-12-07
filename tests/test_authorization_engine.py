@@ -911,3 +911,138 @@ def test_strict_validation_rejects_non_mapping_json_payload_and_none_parameters(
             path_template="/api/v1/orders/{id}",
             parameters=None,  # type: ignore[arg-type]
         )
+
+
+def test_401_and_403_require_valid_control_before_denied_confirmed() -> None:
+    op = extract_operation_from_openapi_item(method="GET", path_template="/api/v1/orders/{id}")
+    matrix = AuthorizationMatrix([
+        PolicyRule(op.operation_key(), ExpectedDecision.DENY, relationship=ActorRelationship.SAME_ROLE_OTHER),
+    ])
+    engine = AuthorizationEngine(matrix)
+    invalid_controls = [
+        None,
+        ResponseObservation(status_code=200, auth_state=AuthState.EXPIRED, body='{"id":"1"}'),
+        ResponseObservation(status_code=200, token_validity=TokenValidity.EXPIRED, body='{"id":"1"}'),
+        ResponseObservation(status_code=200, precondition_state=PreconditionState.UNMET, body='{"id":"1"}'),
+        ResponseObservation(status_code=500, body="error"),
+        ResponseObservation(
+            status_code=200,
+            headers={"Content-Type": "text/html"},
+            body='<html><div id="root"></div></html>',
+        ),
+    ]
+    for status_code in (401, 403):
+        for bad_ctrl in invalid_controls:
+            res = engine.evaluate(
+                AuthorizationEvaluationRequest(
+                    operation=op,
+                    actor=_same_role_bob(),
+                    relationship=ActorRelationship.SAME_ROLE_OTHER,
+                    target_resource_id="1001",
+                    observation=ResponseObservation(
+                        status_code=status_code,
+                        denial_reason="authorization_denied",
+                    ),
+                    control_observation=bad_ctrl,
+                    owner_identity=_owner_alice(),
+                )
+            )
+            assert res.verdict == AuthorizationVerdict.INCONCLUSIVE_UNKNOWN_REASON
+
+
+def test_unknown_observation_axes_fail_closed() -> None:
+    op = extract_operation_from_openapi_item(method="GET", path_template="/api/v1/orders/{id}")
+    matrix = AuthorizationMatrix([
+        PolicyRule(op.operation_key(), ExpectedDecision.DENY, relationship=ActorRelationship.SAME_ROLE_OTHER),
+    ])
+    engine = AuthorizationEngine(matrix)
+    ctrl = _control_ok('{"order_id":"1001"}', "1001")
+
+    for obs in (
+        ResponseObservation(
+            status_code=200,
+            observed_object_ids=("1001",),
+            token_validity=TokenValidity.UNKNOWN,
+        ),
+        ResponseObservation(
+            status_code=200,
+            observed_object_ids=("1001",),
+            precondition_state=PreconditionState.UNKNOWN,
+        ),
+        ResponseObservation(
+            status_code=200,
+            observed_object_ids=("1001",),
+            auth_state=AuthState.UNKNOWN,
+        ),
+    ):
+        res = engine.evaluate(
+            AuthorizationEvaluationRequest(
+                operation=op,
+                actor=_same_role_bob(),
+                relationship=ActorRelationship.SAME_ROLE_OTHER,
+                target_resource_id="1001",
+                observation=obs,
+                control_observation=ctrl,
+                owner_identity=_owner_alice(),
+            )
+        )
+        assert not res.is_vulnerable
+        assert res.verdict == AuthorizationVerdict.INCONCLUSIVE_UNKNOWN_REASON
+
+
+def test_finding_dedup_key_preserves_composite_identity_across_actors_and_tenants() -> None:
+    from wscan.scanners.base import Finding, finding_dedup_key
+
+    op = extract_operation_from_openapi_item(method="GET", path_template="/api/v1/orders/{id}")
+    matrix = AuthorizationMatrix([
+        PolicyRule(op.operation_key(), ExpectedDecision.DENY, relationship=ActorRelationship.SAME_ROLE_OTHER),
+        PolicyRule(op.operation_key(), ExpectedDecision.DENY, relationship=ActorRelationship.CROSS_TENANT),
+    ])
+    engine = AuthorizationEngine(matrix)
+    ctrl = _control_ok('{"order_id":"1001"}', "1001")
+    obs = _control_ok('{"order_id":"1001","owner":"alice@example.test"}', "1001")
+
+    res_bob = engine.evaluate(
+        AuthorizationEvaluationRequest(
+            operation=op,
+            actor=_same_role_bob(),
+            relationship=ActorRelationship.SAME_ROLE_OTHER,
+            target_resource_id="1001",
+            observation=obs,
+            control_observation=ctrl,
+            owner_identity=_owner_alice(),
+            request_url="https://app.example.test/api/v1/orders/1001",
+        )
+    )
+    res_carol = engine.evaluate(
+        AuthorizationEvaluationRequest(
+            operation=op,
+            actor=_cross_tenant_carol(),
+            relationship=ActorRelationship.CROSS_TENANT,
+            target_resource_id="1001",
+            observation=obs,
+            control_observation=ctrl,
+            owner_identity=_owner_alice(),
+            request_url="https://app.example.test/api/v1/orders/1001",
+        )
+    )
+    payloads = build_finding_payloads([res_bob, res_carol])
+    assert len(payloads) == 2
+    f1 = Finding(**payloads[0])
+    f2 = Finding(**payloads[1])
+    k1 = finding_dedup_key(f1.check_type, f1.url, f1.field_name, f1.evidence_type)
+    k2 = finding_dedup_key(f2.check_type, f2.url, f2.field_name, f2.evidence_type)
+    assert k1 != k2
+
+
+def test_swapper_validates_replacement_scalar_before_string_conversion() -> None:
+    bad_replacements = [None, True, False, float("nan"), float("inf"), 10**400, {"a": 1}]
+    for bad in bad_replacements:
+        with pytest.raises(AuthorizationEngineValidationError):
+            TypePreservingIdSwapper.swap_value("1", bad)
+        with pytest.raises(AuthorizationEngineValidationError):
+            TypePreservingIdSwapper.swap_request(
+                path="/v1/orders/1",
+                source_path_id="1",
+                replacement=bad,
+            )
