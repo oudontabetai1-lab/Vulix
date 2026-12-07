@@ -77,24 +77,28 @@ These resolve into an explicit `AuthorizationVerdict`:
 
 ### 5. Non-Negative Invariant
 
-Token expiry, authentication failure, unmet workflow preconditions, soft-404 / SPA-shell / login-page HTTP 200 responses, or unknown rejection reasons **must never** be recorded as `DENIED_CONFIRMED` and **must never** be promoted to a vulnerable verdict. They are always recorded in coverage as inconclusive/untested.
+Token expiry, authentication failure, unmet workflow preconditions, soft-404 / SPA-shell / login-page HTTP 200 responses, HTTP `3xx` redirects, ambiguous HTTP `4xx`/`5xx` statuses (`400`, `409`, `429`, or `404` without a valid passing control observation and explicit authorization-denial semantics), or unknown rejection reasons **must never** be recorded as `DENIED_CONFIRMED` and **must never** be promoted to a vulnerable verdict. They are always recorded in coverage as inconclusive/untested.
 
 Similarly, batch evaluation (`evaluate_batch`) evaluates **all** submitted candidates without stopping at the first finding, returning every confirmed finding alongside every inconclusive coverage record.
 
 ### 6. Write Safety Contract
 
-- Read-only operations (`GET`, `HEAD`) are default-eligible for differential authorization checks.
-- Write/mutating operations (`POST`, `PUT`, `PATCH`, `DELETE`, or GraphQL mutations) are **blocked by default** unless an explicit `WriteSafetyPolicy` grants:
+- Read-only operations (`GET`, `HEAD`, and non-mutation GraphQL `query` operations) are default-eligible for differential authorization checks.
+- Write/mutating operations (`POST`, `PUT`, `PATCH`, `DELETE`, or GraphQL `mutation` operations) are **blocked by default** unless an explicit `WriteSafetyPolicy` grants:
   - `allow_write=True`
   - A non-empty `test_data_marker` identifying dedicated test data
   - A non-empty `cleanup_contract` describing rollback/cleanup responsibility
-  - A positive `request_budget`
-- Property-level write mutation planning (`plan_bopla_mutations`) generates single-property mutation candidates (one `readonly`/`owner`/`admin` field mutated at a time) strictly gated by `WriteSafetyPolicy`, designed to integrate with `wscan/scanners/mass_assignment.py`.
+  - An atomically consumable, thread-safe `request_budget` (`WriteSafetyPolicy.consume_budget()` / `is_write_permitted(..., consume=True)`). Once exhausted, subsequent writes fail closed with `write_budget_exhausted`.
+- Property-level write mutation planning (`plan_bopla_mutations`) generates single-property mutation candidates (one `readonly`/`owner`/`admin` field mutated at a time) strictly gated by and consuming from `WriteSafetyPolicy`, designed to integrate with `wscan/scanners/mass_assignment.py`.
 
-### 7. Evidence & Redaction Invariants
+### 7. Evidence, Adapter & Redaction Invariants
 
-- Vulnerability confirmation requires both a valid authorized control/baseline observation (for horizontal/vertical/unauth/forced-browsing disclosure) and concrete resource evidence (`owner_marker_match`, `target_object_id_match`, `sensitive_schema_fields_exposed`, or `state_delta_confirmed`). HTTP status code or content-length similarity alone is never sufficient.
-- All outputs (`reason`, `evidence`, `diagnostics`, `to_dict()`, `to_json(allow_nan=False)`) redact full-line credential headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`, `X-CSRF-Token`, `X-XSRF-Token`), URL userinfo and query parameters, and caller-declared `known_secrets` / PII values without mutating caller inputs.
+- Vulnerability confirmation (`VULNERABLE_BOLA`, `VULNERABLE_BFLA`, `VULNERABLE_BOPLA`, `VULNERABLE_UNAUTH`, `VULNERABLE_FORCED_BROWSING`) requires:
+  1. Clean HTTP `2xx` (never `3xx` redirects or soft-404/SPA/login shells),
+  2. A valid authorized control/baseline observation (`200 <= status_code < 300`, `AuthState.AUTHENTICATED`, `TokenValidity.VALID`, `PreconditionState.MET`, and non-shell), and
+  3. Concrete structured resource evidence (exact object ID match in `observed_object_ids` or `json_payload`, owner marker match, sensitive/excessive schema property diff, GraphQL field data, or confirmed state delta) — never raw substring containment, HTTP status code, or content-length similarity alone.
+- `build_finding_payloads` emits exact `wscan.scanners.base.Finding(**payload)` keyword dictionaries (`check_type`, `severity`, `url`, `field_name`, `payload`, `evidence`, `confidence`, `evidence_type`, `evidence_details`, `cvss_score_override`, `cvss_vector_override`), and `dedup_key_for_result` aligns with `finding_dedup_key` plus the full composite key.
+- All serialized outputs — including `composite_key`, `operation_key`, `request_url`, `reason`, `evidence`, `diagnostics`, `to_dict()`, and `to_json(allow_nan=False)` — redact full-line credential headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`, `X-CSRF-Token`, `X-XSRF-Token`), carrier-derived header/URL secrets, URL userinfo and query parameters, and caller-declared `known_secrets` / PII values without mutating caller inputs.
 
 ## Migration Path
 

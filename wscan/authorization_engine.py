@@ -9,17 +9,21 @@ Design invariants:
    by privileged-looking URL regexes (e.g. ``admin``) or deduplicated by
    URL-only seen sets.
 2. Token expiry, auth failure, unmet workflow preconditions, soft-404 / SPA
-   shell / login-page 200 responses, or unknown denial reasons are NEVER
-   recorded as ``DENIED_CONFIRMED`` and NEVER promoted to vulnerable verdicts.
-3. Vulnerability confirmation requires a valid control/baseline observation
-   and concrete resource evidence (owner marker, target object ID, sensitive
-   schema field diff, GraphQL field data, or confirmed state delta) — never
-   HTTP status code or content-length similarity alone.
+   shell / login-page 200 responses, ambiguous 4xx/5xx statuses (400/404/409/429),
+   or unknown denial reasons are NEVER recorded as ``DENIED_CONFIRMED`` and
+   NEVER promoted to vulnerable verdicts.
+3. Vulnerability confirmation requires HTTP 2xx, a valid authorized
+   control/baseline observation, and concrete structured resource evidence
+   (exact object ID match, owner marker, sensitive schema field diff, GraphQL
+   field data, or confirmed state delta) — never HTTP status, 3xx redirects,
+   raw substring containment, or content-length similarity.
 4. Write/mutating operations require explicit opt-in via ``WriteSafetyPolicy``
    (``allow_write=True``, dedicated test-data marker, cleanup contract, and
-   positive request budget).
-5. All serialized outputs redact credential headers, URL userinfo/query
-   parameters, and caller-declared secrets/PII without mutating caller inputs.
+   an atomically consumable thread-safe ``request_budget``).
+5. All serialized outputs — including ``composite_key``, ``operation_key``,
+   ``request_url``, ``reason``, ``evidence``, and ``diagnostics`` — redact
+   credential headers, URL userinfo/query parameters, and caller-declared
+   secrets/PII without mutating caller inputs.
 """
 from __future__ import annotations
 
@@ -30,6 +34,7 @@ from enum import Enum
 import json
 import math
 import re
+import threading
 from typing import Any, Iterable, Mapping, Optional, Sequence
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
@@ -104,7 +109,7 @@ _INLINE_HEADER_REDACT_RE = re.compile(
 )
 _URL_REDACT_RE = re.compile(r"(https?://[^\s\"'<>]+)", re.IGNORECASE)
 
-_GQL_OP_RE = re.compile(
+_GQL_OP_DEF_RE = re.compile(
     r"\b(query|mutation|subscription)\b(?:\s+([A-Za-z_][A-Za-z0-9_]*))?",
     re.IGNORECASE,
 )
@@ -279,26 +284,20 @@ def _validate_int(
     return value
 
 
-def _validate_float(value: Any, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise AuthorizationEngineValidationError(
-            f"{name} must be finite float/int (not bool), got {type(value).__name__}"
-        )
-    try:
-        num = float(value)
-    except OverflowError as exc:
-        raise AuthorizationEngineValidationError(f"{name} overflows float") from exc
-    if math.isnan(num) or math.isinf(num):
-        raise AuthorizationEngineValidationError(f"{name} must be finite, got {value!r}")
-    return num
-
-
 def _validate_enum(value: Any, enum_cls: type[Enum], name: str) -> Any:
     if isinstance(value, enum_cls):
         return value
     raise AuthorizationEngineValidationError(
         f"{name} must be {enum_cls.__name__}, got {type(value).__name__}"
     )
+
+
+def _validate_mapping(value: Any, name: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise AuthorizationEngineValidationError(
+            f"{name} must be a mapping, got {type(value).__name__}"
+        )
+    return value
 
 
 def _validate_str_tuple(value: Any, name: str) -> tuple[str, ...]:
@@ -378,12 +377,9 @@ def _validate_json_value(
 
 
 def _validate_headers(headers: Any, name: str = "headers") -> dict[str, str]:
-    if not isinstance(headers, Mapping):
-        raise AuthorizationEngineValidationError(
-            f"{name} must be a mapping, got {type(headers).__name__}"
-        )
+    mapping = _validate_mapping(headers, name)
     out: dict[str, str] = {}
-    for k, v in headers.items():
+    for k, v in mapping.items():
         ks = _validate_str(k, f"{name} key", allow_empty=False)
         vs = _validate_str(v, f"{name}[{ks}]")
         out[ks] = vs
@@ -407,6 +403,41 @@ def _redact_url(url: str) -> str:
         netloc = f"{REDACTED}@{host}"
     query = REDACTED if parts.query else ""
     return urlunsplit((parts.scheme, netloc, parts.path, query, ""))
+
+
+def _extract_carrier_secrets(
+    headers: Mapping[str, str],
+    url: str = "",
+) -> list[str]:
+    """Extract secret values from credential headers and URL userinfo/query."""
+    found: list[str] = []
+    for k, v in headers.items():
+        if k.lower() in _SENSITIVE_HEADER_NAMES and v:
+            found.append(v)
+            # Also extract raw token after Bearer/Basic or cookie key=val
+            for part in v.split(";"):
+                part = part.strip()
+                if "=" in part:
+                    _, val = part.split("=", 1)
+                    if val.strip():
+                        found.append(val.strip())
+            tokens = v.split()
+            if len(tokens) == 2 and tokens[0].lower() in ("bearer", "basic"):
+                found.append(tokens[1])
+    if url:
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            parts = None
+        if parts is not None:
+            if parts.password:
+                found.append(parts.password)
+            if parts.username:
+                found.append(parts.username)
+            for _, qv in parse_qsl(parts.query, keep_blank_values=False):
+                if qv:
+                    found.append(qv)
+    return found
 
 
 def redact_text(text: str, *, known_secrets: Sequence[str] = ()) -> str:
@@ -536,16 +567,12 @@ class OperationDescriptor:
         gql_field = _validate_optional_str(self.graphql_field, "graphql_field")
         gql_resolver = _validate_optional_str(self.graphql_resolver, "graphql_resolver")
 
-        if not isinstance(self.object_identifiers, Mapping):
-            raise AuthorizationEngineValidationError("object_identifiers must be a mapping")
+        raw_ids = _validate_mapping(self.object_identifiers, "object_identifiers")
         validated_ids: dict[str, dict[str, Any]] = {}
-        for carrier, entries in self.object_identifiers.items():
+        for carrier, entries in raw_ids.items():
             ck = _validate_str(carrier, "object_identifiers carrier", allow_empty=False)
-            if not isinstance(entries, Mapping):
-                raise AuthorizationEngineValidationError(
-                    f"object_identifiers[{ck!r}] must be a mapping"
-                )
-            validated_ids[ck] = _validate_json_value(dict(entries), f"object_identifiers[{ck!r}]")
+            em = _validate_mapping(entries, f"object_identifiers[{ck!r}]")
+            validated_ids[ck] = _validate_json_value(dict(em), f"object_identifiers[{ck!r}]")
 
         object.__setattr__(self, "operation_id", op_id)
         object.__setattr__(self, "method", method)
@@ -563,7 +590,12 @@ class OperationDescriptor:
     def operation_key(self) -> str:
         """Stable operation key independent of URL-name heuristics."""
         if self.source == "graphql" or self.graphql_field or self.graphql_resolver:
-            gql_part = self.graphql_resolver or self.graphql_field or self.graphql_operation_name or "anonymous"
+            gql_part = (
+                self.graphql_resolver
+                or self.graphql_field
+                or self.graphql_operation_name
+                or "anonymous"
+            )
             kind = "mutation" if self.is_graphql_mutation else "query"
             return f"GRAPHQL:{kind}:{self.canonical_path_template}:{gql_part}"
         return f"{self.method}:{self.canonical_path_template}"
@@ -692,12 +724,14 @@ class AuthorizationMatrix:
 
 @dataclass(frozen=True)
 class WriteSafetyPolicy:
-    """Strict opt-in safety gate for write/mutating authorization tests."""
+    """Strict opt-in safety gate with an atomically consumable write budget."""
 
     allow_write: bool = False
     test_data_marker: str = ""
     cleanup_contract: str = ""
     request_budget: int = 0
+    _remaining_budget: int = field(init=False, repr=False, compare=False)
+    _lock: threading.Lock = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         allow_write = _validate_bool(self.allow_write, "allow_write")
@@ -708,13 +742,35 @@ class WriteSafetyPolicy:
         object.__setattr__(self, "test_data_marker", marker)
         object.__setattr__(self, "cleanup_contract", cleanup)
         object.__setattr__(self, "request_budget", budget)
+        object.__setattr__(self, "_remaining_budget", budget)
+        object.__setattr__(self, "_lock", threading.Lock())
+
+    @property
+    def remaining_budget(self) -> int:
+        with self._lock:
+            return self._remaining_budget
+
+    def consume_budget(self, count: int = 1) -> tuple[bool, str]:
+        """Atomically consume ``count`` units from the write request budget."""
+        n = _validate_int(count, "count", min_value=1)
+        with self._lock:
+            if self._remaining_budget < n:
+                return False, "write_budget_exhausted"
+            object.__setattr__(self, "_remaining_budget", self._remaining_budget - n)
+            return True, "write_permitted"
 
 
 def is_write_permitted(
     operation: OperationDescriptor,
     policy: Optional[WriteSafetyPolicy],
+    *,
+    consume: bool = True,
 ) -> tuple[bool, str]:
-    """Check whether an operation is permitted under the write safety contract."""
+    """Check (and by default atomically consume) write permission under policy."""
+    if not isinstance(operation, OperationDescriptor):
+        raise AuthorizationEngineValidationError("operation must be OperationDescriptor")
+    if policy is not None and not isinstance(policy, WriteSafetyPolicy):
+        raise AuthorizationEngineValidationError("policy must be WriteSafetyPolicy or None")
     if not operation.is_write and (
         operation.method in READ_ONLY_METHODS
         or (operation.source == "graphql" and not operation.is_graphql_mutation)
@@ -726,8 +782,10 @@ def is_write_permitted(
         return False, "test_data_marker_required"
     if not policy.cleanup_contract.strip():
         return False, "cleanup_contract_required"
-    if policy.request_budget <= 0:
-        return False, "request_budget_exhausted"
+    if consume:
+        return policy.consume_budget(1)
+    if policy.remaining_budget <= 0:
+        return False, "write_budget_exhausted"
     return True, "write_permitted"
 
 
@@ -750,17 +808,21 @@ def plan_bopla_mutations(
     """Generate 1-field-at-a-time mutation candidates gated by WriteSafetyPolicy."""
     if not isinstance(operation, OperationDescriptor):
         raise AuthorizationEngineValidationError("operation must be OperationDescriptor")
-    validated_base = _validate_json_value(dict(base_body), "base_body")
-    validated_props = _validate_json_value(dict(candidate_properties), "candidate_properties")
+    base_map = _validate_mapping(base_body, "base_body")
+    props_map = _validate_mapping(candidate_properties, "candidate_properties")
+    validated_base = _validate_json_value(dict(base_map), "base_body")
+    validated_props = _validate_json_value(dict(props_map), "candidate_properties")
 
-    permitted, reason = is_write_permitted(operation, policy)
+    # Pre-check policy without consuming before loop
+    permitted, reason = is_write_permitted(operation, policy, consume=False)
     if not permitted:
         raise AuthorizationEngineValidationError(f"write mutation blocked: {reason}")
     assert policy is not None
 
     plans: list[BoplaMutationCandidate] = []
     for prop_name, prop_val in validated_props.items():
-        if len(plans) >= policy.request_budget:
+        ok, _ = is_write_permitted(operation, policy, consume=True)
+        if not ok:
             break
         mutated = copy.deepcopy(validated_base)
         mutated[prop_name] = copy.deepcopy(prop_val)
@@ -803,6 +865,49 @@ def _canonicalize_path(path: str) -> tuple[str, dict[str, str]]:
     return "/" + "/".join(out_segs), extracted_ids
 
 
+def _strip_graphql_comments(query: str) -> str:
+    """Strip GraphQL ``# ...`` line comments while preserving string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(query)
+    while i < n:
+        ch = query[i]
+        # Block string """..."""
+        if query[i : i + 3] == '"""':
+            out.append('"""')
+            i += 3
+            while i < n:
+                if query[i : i + 3] == '"""' and query[i - 1] != "\\":
+                    out.append('"""')
+                    i += 3
+                    break
+                out.append(query[i])
+                i += 1
+            continue
+        # Regular string "..."
+        if ch == '"':
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = query[i]
+                out.append(c)
+                i += 1
+                if c == "\\" and i < n:
+                    out.append(query[i])
+                    i += 1
+                elif c == '"':
+                    break
+            continue
+        # Line comment # ...
+        if ch == "#":
+            while i < n and query[i] not in ("\n", "\r"):
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def extract_operation_from_openapi_item(
     *,
     method: str,
@@ -816,22 +921,31 @@ def extract_operation_from_openapi_item(
     pt = _validate_str(path_template, "path_template", allow_empty=False)
     if not pt.startswith("/"):
         pt = "/" + pt
+    if isinstance(parameters, (str, bytes)) or not isinstance(parameters, Iterable):
+        raise AuthorizationEngineValidationError(
+            f"parameters must be an iterable of mappings, got {type(parameters).__name__}"
+        )
     obj_ids: dict[str, dict[str, Any]] = {}
-    for p in parameters:
-        if not isinstance(p, Mapping):
-            raise AuthorizationEngineValidationError("parameters items must be mappings")
-        loc = _validate_str(p.get("in", "query"), "parameter.in", allow_empty=False)
-        pname = _validate_str(p.get("name", ""), "parameter.name", allow_empty=False)
-        sample = p.get("example", p.get("default", ""))
+    for idx, p in enumerate(parameters):
+        pm = _validate_mapping(p, f"parameters[{idx}]")
+        loc = _validate_str(pm.get("in", "query"), f"parameters[{idx}].in", allow_empty=False)
+        pname = _validate_str(pm.get("name", ""), f"parameters[{idx}].name", allow_empty=False)
+        sample = pm.get("example", pm.get("default", ""))
         obj_ids.setdefault(loc, {})[pname] = _validate_json_value(sample, f"parameter.{pname}")
     is_write = m in WRITE_METHODS
-    op_id = operation_id or f"{m.lower()}_{pt.strip('/').replace('/', '_') or 'root'}"
+    op_id = (
+        _validate_str(operation_id, "operation_id", allow_empty=False)
+        if operation_id is not None
+        else f"{m.lower()}_{pt.strip('/').replace('/', '_') or 'root'}"
+    )
     return OperationDescriptor(
         operation_id=op_id,
         method=m,
         canonical_path_template=pt,
         object_identifiers=obj_ids,
-        body_properties=tuple(_validate_str_tuple(request_body_properties, "request_body_properties")),
+        body_properties=tuple(
+            _validate_str_tuple(request_body_properties, "request_body_properties")
+        ),
         is_write=is_write,
         source="openapi",
         action="write" if is_write else "read",
@@ -849,20 +963,52 @@ def extract_operation_from_graphql_observation(
     """Build an OperationDescriptor from an observed GraphQL request without introspection."""
     path = _validate_str(endpoint_path, "endpoint_path", allow_empty=False)
     q = _validate_str(query, "query", allow_empty=False)
-    op_match = _GQL_OP_RE.search(q)
-    op_kind = op_match.group(1).lower() if op_match else "query"
-    parsed_op_name = op_match.group(2) if op_match and op_match.group(2) else None
-    field_match = _GQL_FIRST_FIELD_RE.search(q)
+    op_name_arg = _validate_optional_str(operation_name, "operation_name")
+    resolver_arg = _validate_optional_str(resolver_name, "resolver_name")
+
+    stripped = _strip_graphql_comments(q)
+    matches = list(_GQL_OP_DEF_RE.finditer(stripped))
+
+    selected_kind = "query"
+    selected_op_name: Optional[str] = None
+    if matches:
+        if op_name_arg:
+            matched_named = [
+                m for m in matches if m.group(2) and m.group(2) == op_name_arg
+            ]
+            if matched_named:
+                selected_kind = matched_named[0].group(1).lower()
+                selected_op_name = matched_named[0].group(2)
+            else:
+                # Conservative: if any mutation exists in document, treat as mutation
+                if any(m.group(1).lower() == "mutation" for m in matches):
+                    selected_kind = "mutation"
+                else:
+                    selected_kind = matches[0].group(1).lower()
+                selected_op_name = op_name_arg
+        else:
+            if any(m.group(1).lower() == "mutation" for m in matches):
+                mut = next(m for m in matches if m.group(1).lower() == "mutation")
+                selected_kind = "mutation"
+                selected_op_name = mut.group(2)
+            else:
+                selected_kind = matches[0].group(1).lower()
+                selected_op_name = matches[0].group(2)
+
+    field_match = _GQL_FIRST_FIELD_RE.search(stripped)
     gql_field = field_match.group(1) if field_match else None
-    final_op_name = operation_name or parsed_op_name or gql_field or "anonymous"
-    final_resolver = resolver_name or gql_field or final_op_name
-    is_mutation = op_kind == "mutation"
-    validated_vars = (
-        _validate_json_value(dict(variables), "variables") if variables is not None else {}
-    )
+    final_op_name = op_name_arg or selected_op_name or gql_field or "anonymous"
+    final_resolver = resolver_arg or gql_field or final_op_name
+    is_mutation = selected_kind == "mutation"
+
+    validated_vars: dict[str, Any] = {}
+    if variables is not None:
+        vm = _validate_mapping(variables, "variables")
+        validated_vars = _validate_json_value(dict(vm), "variables")
     obj_ids = {"graphql_variables": validated_vars} if validated_vars else {}
+
     return OperationDescriptor(
-        operation_id=f"graphql:{op_kind}:{final_resolver}",
+        operation_id=f"graphql:{selected_kind}:{final_resolver}",
         method="POST",
         canonical_path_template=path if path.startswith("/") else "/" + path,
         object_identifiers=obj_ids,
@@ -900,11 +1046,13 @@ def extract_operation_from_http_observation(
         obj_ids["query"] = query_pairs
     body_props: list[str] = []
     if json_body is not None:
-        vb = _validate_json_value(dict(json_body), "json_body")
+        jm = _validate_mapping(json_body, "json_body")
+        vb = _validate_json_value(dict(jm), "json_body")
         obj_ids["json_body"] = vb
         body_props.extend(sorted(vb.keys()))
     if form_body is not None:
-        vf = _validate_json_value(dict(form_body), "form_body")
+        fm = _validate_mapping(form_body, "form_body")
+        vf = _validate_json_value(dict(fm), "form_body")
         obj_ids["form"] = vf
         body_props.extend(sorted(vf.keys()))
     if headers is not None:
@@ -919,7 +1067,11 @@ def extract_operation_from_http_observation(
             obj_ids["header"] = id_hdrs
 
     is_write = m in WRITE_METHODS
-    op_id = operation_id or f"{m.lower()}_{path_tpl.strip('/').replace('/', '_') or 'root'}"
+    op_id = (
+        _validate_str(operation_id, "operation_id", allow_empty=False)
+        if operation_id is not None
+        else f"{m.lower()}_{path_tpl.strip('/').replace('/', '_') or 'root'}"
+    )
     return OperationDescriptor(
         operation_id=op_id,
         method=m,
@@ -1044,20 +1196,33 @@ class TypePreservingIdSwapper:
             if source_path_id is not None:
                 src = _validate_str(source_path_id, "source_path_id", allow_empty=False)
                 swapped_seg = str(cls.swap_value(src, replacement))
-                result["path"] = p.replace(src, swapped_seg, 1)
+                # Whole-segment-only replacement (never corrupt e.g. /v1/orders/1 -> /v2/orders/1)
+                segs = p.split("/")
+                replaced = False
+                new_segs: list[str] = []
+                for seg in segs:
+                    if not replaced and seg == src:
+                        new_segs.append(swapped_seg)
+                        replaced = True
+                    else:
+                        new_segs.append(seg)
+                result["path"] = "/".join(new_segs)
             else:
                 result["path"] = p
         if query is not None:
+            qm = _validate_mapping(query, "query")
             result["query"] = cls._swap_mapping_recursive(
-                _validate_json_value(dict(query), "query"), key_set, replacement
+                _validate_json_value(dict(qm), "query"), key_set, replacement
             )
         if form is not None:
+            fm = _validate_mapping(form, "form")
             result["form"] = cls._swap_mapping_recursive(
-                _validate_json_value(dict(form), "form"), key_set, replacement
+                _validate_json_value(dict(fm), "form"), key_set, replacement
             )
         if json_body is not None:
+            jm = _validate_mapping(json_body, "json_body")
             result["json_body"] = cls._swap_mapping_recursive(
-                _validate_json_value(dict(json_body), "json_body"), key_set, replacement
+                _validate_json_value(dict(jm), "json_body"), key_set, replacement
             )
         if headers is not None:
             vh = _validate_headers(headers, "headers")
@@ -1070,8 +1235,9 @@ class TypePreservingIdSwapper:
                     out_hdrs[k] = v
             result["headers"] = out_hdrs
         if graphql_variables is not None:
+            gm = _validate_mapping(graphql_variables, "graphql_variables")
             result["graphql_variables"] = cls._swap_mapping_recursive(
-                _validate_json_value(dict(graphql_variables), "graphql_variables"),
+                _validate_json_value(dict(gm), "graphql_variables"),
                 key_set,
                 replacement,
             )
@@ -1123,6 +1289,29 @@ def _extract_json_properties(payload: Any, *, prefix: str = "", _depth: int = 0)
     return props
 
 
+def _json_contains_exact_value(payload: Any, target: str, *, _depth: int = 0) -> bool:
+    """Check whether ``target`` appears as an exact scalar value in ``payload``."""
+    if _depth > _MAX_NESTING_DEPTH or payload is None:
+        return False
+    if isinstance(payload, bool):
+        return False
+    if isinstance(payload, str):
+        return payload == target
+    if isinstance(payload, int):
+        return str(payload) == target
+    if isinstance(payload, Mapping):
+        return any(
+            _json_contains_exact_value(v, target, _depth=_depth + 1)
+            for v in payload.values()
+        )
+    if isinstance(payload, (list, tuple)):
+        return any(
+            _json_contains_exact_value(item, target, _depth=_depth + 1)
+            for item in payload
+        )
+    return False
+
+
 @dataclass(frozen=True)
 class ResponseObservation:
     """Observed response and independent state axes for an evaluation."""
@@ -1148,11 +1337,10 @@ class ResponseObservation:
         sc = _validate_int(self.status_code, "status_code", min_value=100, max_value=599)
         hdrs = _validate_headers(self.headers, "headers")
         body = _validate_str(self.body, "body")
-        jp = (
-            None
-            if self.json_payload is None
-            else _validate_json_value(dict(self.json_payload), "json_payload")
-        )
+        jp: Optional[dict[str, Any]] = None
+        if self.json_payload is not None:
+            jpm = _validate_mapping(self.json_payload, "json_payload")
+            jp = _validate_json_value(dict(jpm), "json_payload")
         obj_ids = _validate_str_tuple(self.observed_object_ids, "observed_object_ids")
         markers = _validate_str_tuple(self.observed_owner_markers, "observed_owner_markers")
         props = _validate_str_tuple(self.response_properties, "response_properties")
@@ -1168,11 +1356,11 @@ class ResponseObservation:
         pre_st = _validate_enum(self.precondition_state, PreconditionState, "precondition_state")
         denial = _validate_optional_str(self.denial_reason, "denial_reason")
         s404 = _validate_optional_str(self.soft_404_baseline_body, "soft_404_baseline_body")
-        gql_res = (
-            None
-            if self.graphql_field_responses is None
-            else _validate_json_value(dict(self.graphql_field_responses), "graphql_field_responses")
-        )
+        gql_res: Optional[dict[str, Any]] = None
+        if self.graphql_field_responses is not None:
+            gqlm = _validate_mapping(self.graphql_field_responses, "graphql_field_responses")
+            gql_res = _validate_json_value(dict(gqlm), "graphql_field_responses")
+
         object.__setattr__(self, "status_code", sc)
         object.__setattr__(self, "headers", hdrs)
         object.__setattr__(self, "body", body)
@@ -1348,6 +1536,9 @@ class AuthorizationEngine:
         secrets: list[str] = list(req.actor.known_secrets)
         if req.owner_identity is not None:
             secrets.extend(req.owner_identity.known_secrets)
+        secrets.extend(_extract_carrier_secrets(req.observation.headers, req.request_url))
+        if req.control_observation is not None:
+            secrets.extend(_extract_carrier_secrets(req.control_observation.headers))
         return tuple(s for s in secrets if s)
 
     @staticmethod
@@ -1355,6 +1546,12 @@ class AuthorizationEngine:
         if control is None:
             return False
         if not (200 <= control.status_code < 300):
+            return False
+        if control.auth_state != AuthState.AUTHENTICATED:
+            return False
+        if control.token_validity != TokenValidity.VALID:
+            return False
+        if control.precondition_state != PreconditionState.MET:
             return False
         is_shell, _ = classify_soft_404_or_shell(
             control.status_code,
@@ -1372,20 +1569,28 @@ class AuthorizationEngine:
         obs = req.observation
         evidence: dict[str, Any] = {}
 
-        # 1. Target object ID match
+        # 1. Exact structured object ID match (NEVER raw substring containment)
         if req.target_resource_id in obs.observed_object_ids or (
-            req.target_resource_id and req.target_resource_id in obs.body
+            obs.json_payload is not None
+            and _json_contains_exact_value(obs.json_payload, req.target_resource_id)
         ):
             evidence["target_object_id_match"] = req.target_resource_id
 
-        # 2. Owner marker match
+        # 2. Owner marker match (structured observed markers or exact JSON values)
         owner_markers = (
             req.owner_identity.owner_markers if req.owner_identity is not None else ()
         )
         matched_markers = [
             m
             for m in owner_markers
-            if m and (m in obs.observed_owner_markers or m in obs.body)
+            if m
+            and (
+                m in obs.observed_owner_markers
+                or (
+                    obs.json_payload is not None
+                    and _json_contains_exact_value(obs.json_payload, m)
+                )
+            )
         ]
         if matched_markers:
             evidence["owner_marker_match"] = matched_markers
@@ -1405,11 +1610,13 @@ class AuthorizationEngine:
         exposed_sensitive: list[str] = []
         obs_props = set(obs.response_properties)
         if rule is not None:
+            allowed_set = set(rule.allowed_properties) if rule.allowed_properties is not None else None
             if rule.sensitive_properties:
-                exposed_sensitive.extend(sorted(obs_props & set(rule.sensitive_properties)))
-            if rule.allowed_properties is not None:
-                extra = sorted(obs_props - set(rule.allowed_properties))
-                for prop in extra:
+                for prop in sorted(obs_props & set(rule.sensitive_properties)):
+                    if allowed_set is None or prop not in allowed_set:
+                        exposed_sensitive.append(prop)
+            if allowed_set is not None:
+                for prop in sorted(obs_props - allowed_set):
                     if prop not in exposed_sensitive:
                         exposed_sensitive.append(prop)
         if exposed_sensitive:
@@ -1430,17 +1637,21 @@ class AuthorizationEngine:
         diagnostics: Mapping[str, Any],
     ) -> AuthorizationEvaluationResult:
         secrets = self._collect_secrets(req)
+        redacted_composite = tuple(
+            redact_text(part, known_secrets=secrets) for part in req.composite_key()
+        )
+        redacted_op_key = redact_text(req.operation.operation_key(), known_secrets=secrets)
         redacted_reason = redact_text(reason, known_secrets=secrets)
         redacted_evidence = redact_structure(dict(evidence), known_secrets=secrets)
         redacted_diag = redact_structure(dict(diagnostics), known_secrets=secrets)
         redacted_url = (
-            _redact_url(req.request_url)
+            redact_text(_redact_url(req.request_url), known_secrets=secrets)
             if req.request_url
-            else req.operation.canonical_path_template
+            else redact_text(req.operation.canonical_path_template, known_secrets=secrets)
         )
         return AuthorizationEvaluationResult(
-            composite_key=req.composite_key(),
-            operation_key=req.operation.operation_key(),
+            composite_key=redacted_composite,
+            operation_key=redacted_op_key,
             verdict=verdict,
             expected_policy=expected_policy,
             auth_state=req.observation.auth_state,
@@ -1466,8 +1677,8 @@ class AuthorizationEngine:
         rule = self._matrix.match_rule(op_key, request.actor, request.relationship)
         expected = rule.decision if rule is not None else ExpectedDecision.UNKNOWN
 
-        # 1. Write safety gate
-        write_ok, write_reason = is_write_permitted(op, request.write_policy)
+        # 1. Write safety gate (consumes budget atomically for write ops)
+        write_ok, write_reason = is_write_permitted(op, request.write_policy, consume=True)
         if not write_ok:
             return self._make_result(
                 request,
@@ -1555,12 +1766,25 @@ class AuthorizationEngine:
                 diagnostics={"status_code": obs.status_code},
             )
 
-        # 5. Explicit denial handling (non-2xx)
-        if obs.status_code in (401, 403) or (400 <= obs.status_code < 500):
+        # 5. 3xx redirects NEVER confirm VULNERABLE_* or DENIED_CONFIRMED
+        if 300 <= obs.status_code < 400:
+            return self._make_result(
+                request,
+                verdict=AuthorizationVerdict.INCONCLUSIVE_UNKNOWN_REASON,
+                expected_policy=expected,
+                reachability_state=ReachabilityState.UNKNOWN,
+                execution_outcome=ExecutionOutcome.UNKNOWN,
+                reason=f"HTTP {obs.status_code} redirect cannot confirm authorization outcome",
+                evidence={},
+                diagnostics={"status_code": obs.status_code},
+            )
+
+        # 6. Explicit denial handling (4xx / 5xx)
+        if 400 <= obs.status_code < 500:
             if (
                 obs.denial_reason == "unknown"
-                or obs.token_validity == TokenValidity.UNKNOWN
-                or obs.precondition_state == PreconditionState.UNKNOWN
+                or obs.token_validity != TokenValidity.VALID
+                or obs.precondition_state != PreconditionState.MET
             ):
                 return self._make_result(
                     request,
@@ -1572,35 +1796,74 @@ class AuthorizationEngine:
                     evidence={},
                     diagnostics={"status_code": obs.status_code, "denial_reason": obs.denial_reason},
                 )
+            if obs.status_code in (401, 403):
+                return self._make_result(
+                    request,
+                    verdict=AuthorizationVerdict.DENIED_CONFIRMED,
+                    expected_policy=expected,
+                    reachability_state=ReachabilityState.REACHABLE,
+                    execution_outcome=ExecutionOutcome.DENIED,
+                    reason=f"Authorization denial confirmed with HTTP {obs.status_code}",
+                    evidence={},
+                    diagnostics={"status_code": obs.status_code},
+                )
+            # 404 is only DENIED_CONFIRMED with valid control proving existence AND explicit denial reason
+            if (
+                obs.status_code == 404
+                and self._control_is_valid(request.control_observation)
+                and obs.denial_reason in ("authorization_denied", "not_found_as_deny")
+            ):
+                return self._make_result(
+                    request,
+                    verdict=AuthorizationVerdict.DENIED_CONFIRMED,
+                    expected_policy=expected,
+                    reachability_state=ReachabilityState.REACHABLE,
+                    execution_outcome=ExecutionOutcome.DENIED,
+                    reason="Authorization denial confirmed via HTTP 404 with valid control baseline",
+                    evidence={},
+                    diagnostics={"status_code": obs.status_code, "denial_reason": obs.denial_reason},
+                )
+            # 400, 404 (without control/denial), 409, 429, etc. are NEVER DENIED_CONFIRMED
             return self._make_result(
                 request,
-                verdict=AuthorizationVerdict.DENIED_CONFIRMED,
+                verdict=AuthorizationVerdict.INCONCLUSIVE_UNKNOWN_REASON,
                 expected_policy=expected,
                 reachability_state=ReachabilityState.REACHABLE,
                 execution_outcome=ExecutionOutcome.DENIED,
-                reason=f"Authorization denial confirmed with HTTP {obs.status_code}",
+                reason=f"Ambiguous HTTP {obs.status_code} response cannot confirm clean authorization denial",
                 evidence={},
-                diagnostics={"status_code": obs.status_code},
+                diagnostics={"status_code": obs.status_code, "denial_reason": obs.denial_reason},
             )
 
-        if obs.status_code >= 500:
+        if obs.status_code >= 500 or obs.status_code < 200:
             return self._make_result(
                 request,
                 verdict=AuthorizationVerdict.INCONCLUSIVE_UNKNOWN_REASON,
                 expected_policy=expected,
                 reachability_state=ReachabilityState.REACHABLE,
                 execution_outcome=ExecutionOutcome.ERROR,
-                reason=f"Server error HTTP {obs.status_code}; inconclusive",
+                reason=f"Non-2xx HTTP {obs.status_code}; inconclusive",
                 evidence={},
                 diagnostics={"status_code": obs.status_code},
             )
 
-        # 6. 2xx response evaluation
+        # 7. Clean HTTP 2xx evaluation
         evidence = self._find_concrete_evidence(request, rule)
 
-        # BOPLA check can apply even when operation access itself is ALLOW
+        # BOPLA check can apply when operation access itself is ALLOW
         if expected == ExpectedDecision.ALLOW:
             if "sensitive_schema_fields_exposed" in evidence:
+                if not self._control_is_valid(request.control_observation):
+                    return self._make_result(
+                        request,
+                        verdict=AuthorizationVerdict.INCONCLUSIVE_UNKNOWN_REASON,
+                        expected_policy=expected,
+                        reachability_state=ReachabilityState.REACHABLE,
+                        execution_outcome=ExecutionOutcome.ALLOWED,
+                        reason="BOPLA property exposure requires a valid control baseline observation",
+                        evidence={},
+                        diagnostics={"status_code": obs.status_code},
+                    )
                 return self._make_result(
                     request,
                     verdict=AuthorizationVerdict.VULNERABLE_BOPLA,
@@ -1622,11 +1885,11 @@ class AuthorizationEngine:
                 diagnostics={"status_code": obs.status_code},
             )
 
-        # expected == ExpectedDecision.DENY and we got a clean 2xx
+        # expected == ExpectedDecision.DENY and clean HTTP 2xx
         if not self._control_is_valid(request.control_observation):
             return self._make_result(
                 request,
-                verdict=AuthorizationVerdict.OUT_OF_POLICY_EVIDENCE,
+                verdict=AuthorizationVerdict.INCONCLUSIVE_UNKNOWN_REASON,
                 expected_policy=expected,
                 reachability_state=ReachabilityState.REACHABLE,
                 execution_outcome=ExecutionOutcome.ALLOWED,
@@ -1710,13 +1973,23 @@ def dedup_key_for_result(result: AuthorizationEvaluationResult) -> tuple[str, ..
             "result must be AuthorizationEvaluationResult"
         )
     check_type = _VERDICT_TO_PRIVESC_CHECK.get(result.verdict.value, ("privesc", "", "", 0.0))[0]
-    return (check_type, result.operation_key, *result.composite_key)
+    return (
+        result.request_url,
+        result.operation_key,
+        check_type,
+        result.verdict.value,
+        *result.composite_key,
+    )
 
 
 def build_finding_payloads(
     results: Sequence[AuthorizationEvaluationResult],
 ) -> list[dict[str, Any]]:
-    """Convert vulnerable AuthorizationEvaluationResults into Finding-compatible dicts."""
+    """Convert vulnerable AuthorizationEvaluationResults into exact Finding(**payload) dicts."""
+    if isinstance(results, (str, bytes)) or not isinstance(results, Iterable):
+        raise AuthorizationEngineValidationError(
+            "results must be an iterable of AuthorizationEvaluationResult"
+        )
     payloads: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, ...]] = set()
     for res in results:
@@ -1735,19 +2008,21 @@ def build_finding_payloads(
         ]
         payloads.append({
             "check_type": check_type,
+            "severity": severity,
             "url": res.request_url,
             "field_name": res.operation_key,
             "payload": res.composite_key[6],  # target_resource_id
             "evidence": res.reason,
-            "severity": severity,
-            "cvss_vector": cvss_vector,
-            "cvss_score": cvss_score,
-            "dedup_key": list(dkey),
-            "composite_key": list(res.composite_key),
-            "verdict": res.verdict.value,
-            "metadata": {
-                "evidence_details": copy.deepcopy(dict(res.evidence)),
+            "confidence": "confirmed",
+            "evidence_type": res.verdict.value,
+            "evidence_details": {
+                "verdict": res.verdict.value,
+                "composite_key": list(res.composite_key),
+                "dedup_key": list(dkey),
+                "evidence": copy.deepcopy(dict(res.evidence)),
                 "diagnostics": copy.deepcopy(dict(res.diagnostics)),
             },
+            "cvss_score_override": cvss_score,
+            "cvss_vector_override": cvss_vector,
         })
     return payloads

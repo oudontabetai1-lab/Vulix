@@ -473,7 +473,7 @@ def test_write_gating_and_bopla_single_property_mutations() -> None:
         cleanup_contract="delete-after-run",
         request_budget=2,
     )
-    assert is_write_permitted(write_op, policy) == (True, "write_permitted")
+    assert is_write_permitted(write_op, policy, consume=False) == (True, "write_permitted")
 
     base = {"name": "widget", "qty": 1}
     plans = plan_bopla_mutations(
@@ -483,6 +483,8 @@ def test_write_gating_and_bopla_single_property_mutations() -> None:
         policy,
     )
     assert len(plans) == 2  # bounded by request_budget
+    assert policy.remaining_budget == 0
+    assert is_write_permitted(write_op, policy, consume=True) == (False, "write_budget_exhausted")
     assert plans[0].property_name == "role"
     assert plans[0].mutated_body == {"name": "widget", "qty": 1, "role": "admin"}
     assert plans[1].property_name == "owner_id"
@@ -598,13 +600,246 @@ def test_privesc_finding_adapter_and_dedup() -> None:
     )
     res = engine.evaluate(req)
     dkey = dedup_key_for_result(res)
-    assert dkey[0] == "privesc_horizontal"
+    assert dkey[2] == "privesc_horizontal"
 
-    # Duplicate results are deduplicated cleanly
+    # Duplicate results are deduplicated cleanly and construct real Finding objects
+    from wscan.scanners.base import Finding
+
     payloads = build_finding_payloads([res, res])
     assert len(payloads) == 1
     p = payloads[0]
     assert p["check_type"] == "privesc_horizontal"
     assert p["severity"] == "high"
-    assert p["cvss_score"] == 6.5
-    assert p["verdict"] == AuthorizationVerdict.VULNERABLE_BOLA.value
+    assert p["cvss_score_override"] == 6.5
+    assert p["evidence_type"] == AuthorizationVerdict.VULNERABLE_BOLA.value
+    finding_obj = Finding(**p)
+    assert finding_obj.check_type == "privesc_horizontal"
+    assert finding_obj.evidence_type == AuthorizationVerdict.VULNERABLE_BOLA.value
+    assert dkey[2] == "privesc_horizontal"
+
+
+# ---------------------------------------------------------------------------
+# 8. Regression Tests for Review Findings (4xx, Control, Substring, 3xx,
+#    BOPLA Control, Composite-Key Redaction, Atomic Budget, GraphQL Comments,
+#    Whole-Segment Path Swap, Strict Validation)
+# ---------------------------------------------------------------------------
+
+
+def test_ambiguous_4xx_statuses_are_never_denied_confirmed() -> None:
+    op = extract_operation_from_openapi_item(method="GET", path_template="/api/v1/orders/{id}")
+    matrix = AuthorizationMatrix([
+        PolicyRule(op.operation_key(), ExpectedDecision.DENY, relationship=ActorRelationship.SAME_ROLE_OTHER),
+    ])
+    engine = AuthorizationEngine(matrix)
+    bob = _same_role_bob()
+    alice = _owner_alice()
+
+    for code in (400, 404, 409, 429):
+        res = engine.evaluate(
+            AuthorizationEvaluationRequest(
+                operation=op,
+                actor=bob,
+                relationship=ActorRelationship.SAME_ROLE_OTHER,
+                target_resource_id="1001",
+                observation=ResponseObservation(status_code=code),
+                owner_identity=alice,
+            )
+        )
+        assert res.verdict == AuthorizationVerdict.INCONCLUSIVE_UNKNOWN_REASON
+
+    # 404 with valid control AND explicit authorization_denied IS DENIED_CONFIRMED
+    res_404_confirmed = engine.evaluate(
+        AuthorizationEvaluationRequest(
+            operation=op,
+            actor=bob,
+            relationship=ActorRelationship.SAME_ROLE_OTHER,
+            target_resource_id="1001",
+            observation=ResponseObservation(status_code=404, denial_reason="authorization_denied"),
+            control_observation=_control_ok('{"order_id":"1001"}', "1001"),
+            owner_identity=alice,
+        )
+    )
+    assert res_404_confirmed.verdict == AuthorizationVerdict.DENIED_CONFIRMED
+
+
+def test_expired_control_observation_is_rejected() -> None:
+    op = extract_operation_from_openapi_item(method="GET", path_template="/api/v1/orders/{id}")
+    matrix = AuthorizationMatrix([
+        PolicyRule(op.operation_key(), ExpectedDecision.DENY, relationship=ActorRelationship.SAME_ROLE_OTHER),
+    ])
+    engine = AuthorizationEngine(matrix)
+    res = engine.evaluate(
+        AuthorizationEvaluationRequest(
+            operation=op,
+            actor=_same_role_bob(),
+            relationship=ActorRelationship.SAME_ROLE_OTHER,
+            target_resource_id="1001",
+            observation=_control_ok('{"order_id":"1001","owner":"alice@example.test"}', "1001"),
+            control_observation=ResponseObservation(
+                status_code=200,
+                auth_state=AuthState.EXPIRED,
+                body='{"order_id":"1001"}',
+            ),
+            owner_identity=_owner_alice(),
+        )
+    )
+    assert not res.is_vulnerable
+    assert res.verdict == AuthorizationVerdict.INCONCLUSIVE_UNKNOWN_REASON
+
+
+def test_no_substring_object_id_proof_and_no_3xx_vulnerability() -> None:
+    op = extract_operation_from_openapi_item(method="GET", path_template="/api/v1/orders/{id}")
+    matrix = AuthorizationMatrix([
+        PolicyRule(op.operation_key(), ExpectedDecision.DENY, relationship=ActorRelationship.SAME_ROLE_OTHER),
+    ])
+    engine = AuthorizationEngine(matrix)
+
+    # "1" inside "Request 123 queued" must NOT match as object ID proof
+    res_sub = engine.evaluate(
+        AuthorizationEvaluationRequest(
+            operation=op,
+            actor=_same_role_bob(),
+            relationship=ActorRelationship.SAME_ROLE_OTHER,
+            target_resource_id="1",
+            observation=ResponseObservation(
+                status_code=200,
+                headers={"Content-Type": "text/plain"},
+                body="Request 123 queued",
+            ),
+            control_observation=_control_ok('{"order_id":"1"}', "1"),
+            owner_identity=_owner_alice(),
+        )
+    )
+    assert not res_sub.is_vulnerable
+    assert res_sub.verdict == AuthorizationVerdict.INCONCLUSIVE_UNKNOWN_REASON
+
+    # HTTP 302 redirect must NEVER become VULNERABLE_BOLA
+    res_302 = engine.evaluate(
+        AuthorizationEvaluationRequest(
+            operation=op,
+            actor=_same_role_bob(),
+            relationship=ActorRelationship.SAME_ROLE_OTHER,
+            target_resource_id="1001",
+            observation=ResponseObservation(
+                status_code=302,
+                headers={"Location": "/login"},
+                observed_object_ids=("1001",),
+            ),
+            control_observation=_control_ok('{"order_id":"1001"}', "1001"),
+            owner_identity=_owner_alice(),
+        )
+    )
+    assert not res_302.is_vulnerable
+    assert res_302.verdict == AuthorizationVerdict.INCONCLUSIVE_UNKNOWN_REASON
+
+
+def test_bopla_requires_valid_control_observation() -> None:
+    profile_op = extract_operation_from_openapi_item(
+        method="GET", path_template="/api/v1/profile/{user_id}"
+    )
+    matrix = AuthorizationMatrix([
+        PolicyRule(
+            profile_op.operation_key(),
+            ExpectedDecision.ALLOW,
+            role="customer",
+            allowed_properties=("id", "email"),
+            sensitive_properties=("internal_flags",),
+        ),
+    ])
+    engine = AuthorizationEngine(matrix)
+    res = engine.evaluate(
+        AuthorizationEvaluationRequest(
+            operation=profile_op,
+            actor=_same_role_bob(),
+            relationship=ActorRelationship.OWNER,
+            target_resource_id="user-bob",
+            observation=ResponseObservation(
+                status_code=200,
+                json_payload={"id": "user-bob", "email": "bob@example.test", "internal_flags": True},
+            ),
+            control_observation=None,
+            owner_identity=_same_role_bob(),
+        )
+    )
+    assert not res.is_vulnerable
+    assert res.verdict == AuthorizationVerdict.INCONCLUSIVE_UNKNOWN_REASON
+
+
+def test_secret_redaction_covers_composite_key_and_carrier_secrets() -> None:
+    op = extract_operation_from_openapi_item(method="GET", path_template="/api/v1/orders/{id}")
+    matrix = AuthorizationMatrix([
+        PolicyRule(op.operation_key(), ExpectedDecision.DENY, relationship=ActorRelationship.SAME_ROLE_OTHER),
+    ])
+    engine = AuthorizationEngine(matrix)
+    actor = IdentityContext(
+        identity_id="user-SECRET_IN_KEY",
+        role="customer",
+        tenant_id="tenant-a",
+        known_secrets=("SECRET_IN_KEY",),
+    )
+    res = engine.evaluate(
+        AuthorizationEvaluationRequest(
+            operation=op,
+            actor=actor,
+            relationship=ActorRelationship.SAME_ROLE_OTHER,
+            target_resource_id="1001",
+            observation=ResponseObservation(
+                status_code=200,
+                headers={"Authorization": "Bearer CARRIER_TOK_42"},
+                observed_object_ids=("1001",),
+            ),
+            control_observation=_control_ok('{"order_id":"1001"}', "1001"),
+            owner_identity=_owner_alice(),
+            request_url="https://app.example.test/api/v1/orders/1001?token=URL_SECRET_99",
+        )
+    )
+    serialized = res.to_json()
+    assert "SECRET_IN_KEY" not in serialized
+    assert "CARRIER_TOK_42" not in serialized
+    assert "URL_SECRET_99" not in serialized
+    assert all("SECRET_IN_KEY" not in part for part in res.composite_key)
+
+
+def test_atomic_write_budget_permits_exactly_once_when_budget_is_one() -> None:
+    write_op = extract_operation_from_openapi_item(method="DELETE", path_template="/api/v1/orders/{id}")
+    policy = WriteSafetyPolicy(
+        allow_write=True,
+        test_data_marker="marker-1",
+        cleanup_contract="cleanup-1",
+        request_budget=1,
+    )
+    assert is_write_permitted(write_op, policy) == (True, "write_permitted")
+    assert is_write_permitted(write_op, policy) == (False, "write_budget_exhausted")
+    assert is_write_permitted(write_op, policy) == (False, "write_budget_exhausted")
+
+
+def test_graphql_comment_stripping_and_selected_operation() -> None:
+    op = extract_operation_from_graphql_observation(
+        endpoint_path="/graphql",
+        query="# query Foo\nmutation Delete { deleteUser(id: 1) { id } }",
+        variables={"id": 1},
+    )
+    assert op.is_graphql_mutation is True
+    assert op.is_write is True
+    assert op.action == "write"
+
+
+def test_whole_segment_only_path_id_swapping() -> None:
+    swapped = TypePreservingIdSwapper.swap_request(
+        path="/v1/orders/1",
+        source_path_id="1",
+        replacement="2",
+    )
+    assert swapped["path"] == "/v1/orders/2"
+
+
+def test_strict_validation_rejects_non_mapping_json_payload_and_none_parameters() -> None:
+    with pytest.raises(AuthorizationEngineValidationError):
+        ResponseObservation(status_code=200, json_payload=7)  # type: ignore[arg-type]
+
+    with pytest.raises(AuthorizationEngineValidationError):
+        extract_operation_from_openapi_item(
+            method="GET",
+            path_template="/api/v1/orders/{id}",
+            parameters=None,  # type: ignore[arg-type]
+        )

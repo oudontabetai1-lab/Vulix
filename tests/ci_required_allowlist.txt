@@ -1,3 +1,4 @@
 # Required CI tests: only synthetic normal-operation smoke is permitted.
 # Keep this file explicit; unknown or newly added tests must be classified before CI use.
 tests/test_normal_smoke.py # synthetic normal-operation smoke; no scan
+tests/test_authorization_engine.py # pure deterministic authorization engine unit tests; no scan
