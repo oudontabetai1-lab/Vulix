@@ -13,13 +13,13 @@ This document describes the deterministic state machine and bounded recovery coo
 4. **State-Changing Replay Safety**
    Mutating probes whose server-side execution state is `"unknown"` (for example, mid-flight timeout or 5xx) are blocked by default (`action="blocked_uncertain_side_effect"`, `coverage_status="inconclusive"`). Automatic replay is permitted only when `mutation_policy == MutationPolicy.ALLOW_IDEMPOTENT_REPLAY` **and** verified `IdempotencyEvidence` (`is_idempotent=True` with non-empty `idempotency_key` and `evidence_source`) is provided.
 5. **Bounded Retries, Backoff, and Rate-Limit Handling**
-   - Per-probe retries default to `max_retries_per_probe=1`, constrained by a shared `RetryBudget(total_retry_budget)` and exponential backoff (`backoff_seconds * 2**attempt`, capped at `max_backoff_seconds`).
+   - Per-probe retries default to `max_retries_per_probe=1`, constrained by a thread-safe shared `RetryBudget(total_retry_budget)` (synchronized with `threading.Lock`) and exponential backoff (`backoff_seconds * 2**attempt`, capped at `max_backoff_seconds`).
    - Exhausting either limit fails closed (`action="budget_exhausted"`, `coverage_status="untested"`).
    - Rate-limited responses (`429`, `Retry-After`, or `RateLimit-Remaining: 0`) are never treated as CSRF expiry. They return `respect_rate_limit` when `Retry-After <= max_retry_after_seconds`, or `abort_rate_limited` when `Retry-After` exceeds the configured bound.
 6. **Session, Actor, and Cookie-Jar Binding**
    Before reconstructing and replaying a request, `SessionTokenBinding.matches()` verifies `session_id`, `actor_id`, `cookie_jar_digest`, and optional `cookie_domain`. Any mismatch fails closed with `action="blocked_session_mismatch"`.
 7. **Secret Redaction**
-   Raw CSRF token values, `Cookie`, `Set-Cookie`, `Authorization`, and other sensitive headers are redacted from `RecoveryOutcome` diagnostics and serialized JSON (`json.dumps(..., allow_nan=False)`). Only irreversible token reference IDs (`derive_token_ref_id`) are recorded.
+   Raw CSRF token values (both stale and refreshed), `Cookie`, `Set-Cookie`, `Authorization`, `Bearer`/API-key tokens, URL userinfo, and sensitive URL query parameters (such as `token`, `csrf`, `api_key`, `secret`, `auth`, `session`, `sig` in `Location`, `Referer`, or free-text URLs) are redacted from `RecoveryOutcome.reason`, `diagnostics`, `to_dict()`, and serialized JSON (`json.dumps(..., allow_nan=False)`). Only irreversible token reference IDs (`derive_token_ref_id`) are recorded.
 
 ## Failure Classification Taxonomy
 
@@ -44,4 +44,4 @@ This document describes the deterministic state machine and bounded recovery coo
 
 ## Input Validation
 
-All numeric configuration and evidence fields (`max_retries_per_probe`, `total_retry_budget`, `backoff_seconds`, `max_backoff_seconds`, `max_retry_after_seconds`, `status_code`) enforce strict non-boolean, finite, bounded validation and raise `CsrfRecoveryValidationError` on invalid inputs (`bool`, negative values, `NaN`, `Inf`, or overflowing integers).
+All numeric configuration and evidence fields (`max_retries_per_probe`, `total_retry_budget`, `backoff_seconds`, `max_backoff_seconds`, `max_retry_after_seconds`, `status_code`), request/header mappings, and recursive audit payloads enforce strict validation and raise `CsrfRecoveryValidationError` on invalid inputs (`bool`, negative values, `NaN`, `Inf`, overflowing integers, `None`/non-mapping containers, or circular references).

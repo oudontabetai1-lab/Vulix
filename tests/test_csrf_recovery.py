@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 import pytest
 
 from wscan.csrf_recovery import (
@@ -23,6 +24,8 @@ from wscan.csrf_recovery import (
     classify_token_failure,
     evaluate_retry_eligibility,
     reconstruct_request_with_token,
+    redact_headers_for_audit,
+    sanitize_audit_payload,
 )
 from wscan.token_lifecycle import derive_token_ref_id
 
@@ -544,3 +547,103 @@ def test_reconstruct_request_is_immutable() -> None:
     assert "X-CSRF-Token" not in orig.headers
     assert rebuilt.headers["X-CSRF-Token"] == "brand-new-token"
     assert rebuilt.headers["X-Custom"] == "keep"
+
+
+# 16. Regression: sanitize RecoveryOutcome.reason with stale + fresh tokens & inline auth/cookie secrets
+def test_replay_failure_reason_sanitizes_fresh_token_cookies_and_auth() -> None:
+    coord = CsrfRecoveryCoordinator(RetryPolicyConfig())
+    outcome = coord.recover_and_retry(
+        request=_request(),
+        evidence=ResponseEvidence(status_code=403, body="CSRF token mismatch"),
+        expected_binding=_binding(),
+        old_token_value="OLDSECRET",
+        refresh_fn=lambda _r, b: RefreshedToken("NEWSECRET", b),
+        replay_fn=lambda _r: ReplayResult(
+            succeeded=False,
+            status_code=403,
+            reason="failed with OLDSECRET and NEWSECRET Cookie: a=1; b=2 Authorization: Bearer XYZ sk-testkey1234 AIzaSyTestKey1234",
+        ),
+    )
+    serialized = outcome.to_json()
+    for secret in ("OLDSECRET", "NEWSECRET", "a=1", "b=2", "XYZ", "sk-testkey1234", "AIzaSyTestKey1234"):
+        assert secret not in outcome.reason
+        assert secret not in serialized
+
+
+# 17. Regression: redact URL query secrets and userinfo in Location / Referer / free-text URLs
+def test_url_query_secrets_and_userinfo_redacted_in_location_header() -> None:
+    redacted = redact_headers_for_audit(
+        {
+            "Location": "https://user:pass@app.example/cb?token=QUERYSECRET&page=1",
+            "Referer": "https://app.example/form?csrf_token=CSRFQUERY&ok=true",
+        }
+    )
+    assert "QUERYSECRET" not in redacted["Location"]
+    assert "user:pass" not in redacted["Location"]
+    assert "page=1" in redacted["Location"]
+    assert "CSRFQUERY" not in redacted["Referer"]
+    assert "ok=true" in redacted["Referer"]
+
+
+# 18. Regression: RetryBudget.consume is atomic under concurrent threads
+def test_retry_budget_consume_atomic_under_concurrency() -> None:
+    budget = RetryBudget(total_retry_budget=1)
+    num_threads = 8
+    barrier = threading.Barrier(num_threads)
+    results: list[bool] = []
+    lock = threading.Lock()
+
+    def _worker() -> None:
+        barrier.wait()
+        ok, _ = budget.consume("probe-concurrent", max_retries_per_probe=1)
+        with lock:
+            results.append(ok)
+
+    threads = [threading.Thread(target=_worker) for _ in range(num_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert sum(1 for r in results if r) == 1
+    assert budget.consumed == 1
+    assert budget.probe_attempts("probe-concurrent") == 1
+
+
+# 19. Regression: None/malformed mappings and circular structures raise CsrfRecoveryValidationError
+def test_malformed_mappings_and_circular_structures_raise_validation_error() -> None:
+    coord = CsrfRecoveryCoordinator(RetryPolicyConfig())
+    with pytest.raises(CsrfRecoveryValidationError):
+        coord.recover_and_retry(
+            request=None,  # type: ignore[arg-type]
+            evidence=ResponseEvidence(status_code=403, body="CSRF token mismatch"),
+            expected_binding=_binding(),
+            refresh_fn=lambda _r, b: RefreshedToken("tok", b),
+            replay_fn=lambda _r: ReplayResult(succeeded=True, status_code=200),
+        )
+
+    with pytest.raises(CsrfRecoveryValidationError):
+        ProbeRequest(
+            probe_id="p-bad",
+            method="POST",
+            url="https://app.example.test/api",
+            headers=None,  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(CsrfRecoveryValidationError):
+        ProbeRequest(
+            probe_id="p-bad-list",
+            method="POST",
+            url="https://app.example.test/api",
+            headers=[],  # type: ignore[arg-type]
+        )
+
+    circular_dict: dict = {}
+    circular_dict["self"] = circular_dict
+    with pytest.raises(CsrfRecoveryValidationError):
+        sanitize_audit_payload(circular_dict)
+
+    circular_list: list = []
+    circular_list.append(circular_list)
+    with pytest.raises(CsrfRecoveryValidationError):
+        sanitize_audit_payload(circular_list)

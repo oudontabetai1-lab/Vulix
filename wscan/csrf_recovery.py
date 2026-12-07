@@ -27,7 +27,9 @@ from enum import Enum
 import json
 import math
 import re
+import threading
 from typing import Any, Callable, Mapping, Sequence
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from . import auth_detect
 from . import session_guard
@@ -206,6 +208,84 @@ _SENSITIVE_KEY_TOKENS = (
     "password",
 )
 
+_SENSITIVE_QUERY_PARAMS = frozenset(
+    {
+        "token",
+        "csrf",
+        "csrf_token",
+        "xsrf",
+        "xsrf_token",
+        "api_key",
+        "apikey",
+        "key",
+        "secret",
+        "password",
+        "passwd",
+        "pwd",
+        "auth",
+        "session",
+        "session_id",
+        "access_token",
+        "refresh_token",
+        "sig",
+        "signature",
+    }
+)
+
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+_INLINE_AUTH_HEADER_RE = re.compile(
+    r"(?i)\b(authorization\s*:\s*)(?:bearer\s+\S+|token\s+\S+|basic\s+\S+|\S+)"
+)
+_INLINE_COOKIE_HEADER_RE = re.compile(
+    r"(?i)\b((?:set-)?cookie\s*:\s*)([^\r\n]+)"
+)
+_INLINE_BEARER_RE = re.compile(r"(?i)\b(bearer\s+)([A-Za-z0-9._~+/=-]+)")
+_INLINE_API_KEY_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{4,}|AIza[0-9A-Za-z_-]{4,})\b")
+
+
+def _redact_url_secrets(url: str) -> str:
+    """Redact userinfo and sensitive query parameters from a URL string."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "[REDACTED_URL]"
+    netloc = parts.netloc
+    if "@" in netloc:
+        _, hostpart = netloc.rsplit("@", 1)
+        netloc = f"REDACTED@{hostpart}"
+    query = parts.query
+    if query:
+        pairs = parse_qsl(query, keep_blank_values=True)
+        redacted_pairs: list[tuple[str, str]] = []
+        changed = False
+        for k, v in pairs:
+            if k.lower() in _SENSITIVE_QUERY_PARAMS:
+                redacted_pairs.append((k, "[REDACTED]"))
+                changed = True
+            else:
+                redacted_pairs.append((k, v))
+        if changed:
+            query = urlencode(redacted_pairs, doseq=True)
+    return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
+
+
+def _sanitize_free_text(
+    text: str,
+    *,
+    secrets: Sequence[str] = (),
+) -> str:
+    """Redact known secrets, inline auth/cookie/API-key patterns, and URL secrets."""
+    out = text
+    for secret in secrets:
+        if isinstance(secret, str) and secret and secret in out:
+            out = out.replace(secret, "[REDACTED]")
+    out = _URL_IN_TEXT_RE.sub(lambda m: _redact_url_secrets(m.group(0)), out)
+    out = _INLINE_AUTH_HEADER_RE.sub(r"\1[REDACTED]", out)
+    out = _INLINE_COOKIE_HEADER_RE.sub(r"\1[REDACTED]", out)
+    out = _INLINE_BEARER_RE.sub(r"\1[REDACTED]", out)
+    out = _INLINE_API_KEY_RE.sub("[REDACTED]", out)
+    return out
+
 
 def redact_headers_for_audit(
     headers: Mapping[str, str],
@@ -213,6 +293,10 @@ def redact_headers_for_audit(
     extra_secrets: Sequence[str] = (),
 ) -> dict[str, str]:
     """Return a copy of HTTP headers with all sensitive values redacted."""
+    if not isinstance(headers, Mapping):
+        raise CsrfRecoveryValidationError(
+            f"headers must be a Mapping, got {type(headers).__name__}"
+        )
     secret_list = [s for s in extra_secrets if isinstance(s, str) and s]
     out: dict[str, str] = {}
     for k, v in headers.items():
@@ -224,11 +308,9 @@ def redact_headers_for_audit(
         ):
             out[key_str] = "[REDACTED]"
             continue
-        redacted_val = val_str
-        for secret in secret_list:
-            if secret in redacted_val:
-                redacted_val = redacted_val.replace(secret, "[REDACTED]")
-        out[key_str] = redacted_val
+        if low_key in ("location", "referer", "referrer"):
+            val_str = _redact_url_secrets(val_str)
+        out[key_str] = _sanitize_free_text(val_str, secrets=secret_list)
     return out
 
 
@@ -236,32 +318,62 @@ def sanitize_audit_payload(
     data: Any,
     *,
     secrets: Sequence[str] = (),
+    _seen: set[int] | None = None,
 ) -> Any:
-    """Recursively redact sensitive keys and raw secret substrings."""
+    """Recursively redact sensitive keys and raw secret substrings.
+
+    Detects circular container references and raises
+    ``CsrfRecoveryValidationError`` instead of overflowing the recursion stack.
+    """
     secret_list = [s for s in secrets if isinstance(s, str) and s]
+    seen = _seen if _seen is not None else set()
+
     if isinstance(data, Mapping):
-        sanitized: dict[str, Any] = {}
-        for k, v in data.items():
-            key_str = str(k)
-            low_key = key_str.lower()
-            if low_key in _SENSITIVE_HEADER_NAMES or any(
-                tok in low_key for tok in _SENSITIVE_KEY_TOKENS
-            ):
-                if low_key.endswith("_ref") or low_key.endswith("_ref_id"):
-                    sanitized[key_str] = sanitize_audit_payload(v, secrets=secret_list)
+        obj_id = id(data)
+        if obj_id in seen:
+            raise CsrfRecoveryValidationError(
+                "circular reference detected in audit payload"
+            )
+        seen.add(obj_id)
+        try:
+            sanitized: dict[str, Any] = {}
+            for k, v in data.items():
+                key_str = str(k)
+                low_key = key_str.lower()
+                if low_key in _SENSITIVE_HEADER_NAMES or any(
+                    tok in low_key for tok in _SENSITIVE_KEY_TOKENS
+                ):
+                    if low_key.endswith("_ref") or low_key.endswith("_ref_id"):
+                        sanitized[key_str] = sanitize_audit_payload(
+                            v, secrets=secret_list, _seen=seen
+                        )
+                    else:
+                        sanitized[key_str] = "[REDACTED]"
                 else:
-                    sanitized[key_str] = "[REDACTED]"
-            else:
-                sanitized[key_str] = sanitize_audit_payload(v, secrets=secret_list)
-        return sanitized
+                    sanitized[key_str] = sanitize_audit_payload(
+                        v, secrets=secret_list, _seen=seen
+                    )
+            return sanitized
+        finally:
+            seen.discard(obj_id)
+
     if isinstance(data, (list, tuple)):
-        return [sanitize_audit_payload(item, secrets=secret_list) for item in data]
+        obj_id = id(data)
+        if obj_id in seen:
+            raise CsrfRecoveryValidationError(
+                "circular reference detected in audit payload"
+            )
+        seen.add(obj_id)
+        try:
+            return [
+                sanitize_audit_payload(item, secrets=secret_list, _seen=seen)
+                for item in data
+            ]
+        finally:
+            seen.discard(obj_id)
+
     if isinstance(data, str):
-        out = data
-        for secret in secret_list:
-            if secret in out:
-                out = out.replace(secret, "[REDACTED]")
-        return out
+        return _sanitize_free_text(data, secrets=secret_list)
     return data
 
 
@@ -484,12 +596,13 @@ class RetryPolicyConfig:
 
 
 class RetryBudget:
-    """Shared bounded retry budget across probes in a scan session."""
+    """Thread-safe shared bounded retry budget across probes in a scan session."""
 
     def __init__(self, total_retry_budget: int) -> None:
         self._total_retry_budget = _validate_non_negative_int(
             total_retry_budget, "total_retry_budget"
         )
+        self._lock = threading.Lock()
         self._consumed = 0
         self._probe_counts: dict[str, int] = {}
 
@@ -499,32 +612,44 @@ class RetryBudget:
 
     @property
     def consumed(self) -> int:
-        return self._consumed
+        with self._lock:
+            return self._consumed
 
     @property
     def remaining_total(self) -> int:
-        return max(0, self._total_retry_budget - self._consumed)
+        with self._lock:
+            return max(0, self._total_retry_budget - self._consumed)
 
     def probe_attempts(self, probe_id: str) -> int:
         _validate_str(probe_id, "probe_id", allow_empty=False)
-        return self._probe_counts.get(probe_id, 0)
+        with self._lock:
+            return self._probe_counts.get(probe_id, 0)
 
-    def can_retry(self, probe_id: str, max_retries_per_probe: int) -> tuple[bool, str]:
-        _validate_str(probe_id, "probe_id", allow_empty=False)
-        _validate_non_negative_int(max_retries_per_probe, "max_retries_per_probe")
+    def _can_retry_unlocked(
+        self, probe_id: str, max_retries_per_probe: int
+    ) -> tuple[bool, str]:
         if self._consumed >= self._total_retry_budget:
             return False, "total_retry_budget_exhausted"
         if self._probe_counts.get(probe_id, 0) >= max_retries_per_probe:
             return False, "per_probe_retry_limit_reached"
         return True, "budget_available"
 
+    def can_retry(self, probe_id: str, max_retries_per_probe: int) -> tuple[bool, str]:
+        _validate_str(probe_id, "probe_id", allow_empty=False)
+        _validate_non_negative_int(max_retries_per_probe, "max_retries_per_probe")
+        with self._lock:
+            return self._can_retry_unlocked(probe_id, max_retries_per_probe)
+
     def consume(self, probe_id: str, max_retries_per_probe: int) -> tuple[bool, str]:
-        ok, reason = self.can_retry(probe_id, max_retries_per_probe)
-        if not ok:
-            return False, reason
-        self._consumed += 1
-        self._probe_counts[probe_id] = self._probe_counts.get(probe_id, 0) + 1
-        return True, "budget_consumed"
+        _validate_str(probe_id, "probe_id", allow_empty=False)
+        _validate_non_negative_int(max_retries_per_probe, "max_retries_per_probe")
+        with self._lock:
+            ok, reason = self._can_retry_unlocked(probe_id, max_retries_per_probe)
+            if not ok:
+                return False, reason
+            self._consumed += 1
+            self._probe_counts[probe_id] = self._probe_counts.get(probe_id, 0) + 1
+            return True, "budget_consumed"
 
 
 @dataclass(frozen=True)
@@ -615,6 +740,22 @@ class ProbeRequest:
         _validate_str(self.probe_id, "probe_id", allow_empty=False)
         _validate_str(self.method, "method", allow_empty=False)
         _validate_str(self.url, "url", allow_empty=False)
+        if not isinstance(self.headers, Mapping):
+            raise CsrfRecoveryValidationError(
+                f"headers must be a Mapping, got {type(self.headers).__name__}"
+            )
+        if not isinstance(self.form_fields, Mapping):
+            raise CsrfRecoveryValidationError(
+                f"form_fields must be a Mapping, got {type(self.form_fields).__name__}"
+            )
+        if self.json_body is not None and not isinstance(self.json_body, Mapping):
+            raise CsrfRecoveryValidationError(
+                f"json_body must be a Mapping or None, got {type(self.json_body).__name__}"
+            )
+        if not isinstance(self.cookies, Mapping):
+            raise CsrfRecoveryValidationError(
+                f"cookies must be a Mapping, got {type(self.cookies).__name__}"
+            )
         if self.token_carrier not in _VALID_TOKEN_CARRIERS:
             raise CsrfRecoveryValidationError(
                 f"token_carrier must be one of {sorted(_VALID_TOKEN_CARRIERS)}, got {self.token_carrier!r}"
@@ -678,6 +819,10 @@ class ReplayResult:
     def __post_init__(self) -> None:
         _validate_bool(self.succeeded, "succeeded")
         _validate_status_code(self.status_code, "status_code")
+        if not isinstance(self.headers, Mapping):
+            raise CsrfRecoveryValidationError(
+                f"headers must be a Mapping, got {type(self.headers).__name__}"
+            )
         _validate_str(self.reason, "reason")
 
 
@@ -700,18 +845,18 @@ class RecoveryOutcome:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "probe_id": self.probe_id,
+            "probe_id": _sanitize_free_text(self.probe_id),
             "recovered": self.recovered,
             "action": self.action.value,
             "category": self.category.value,
             "coverage_status": self.coverage_status.value,
             "attempts_used": self.attempts_used,
-            "reason": self.reason,
+            "reason": _sanitize_free_text(self.reason),
             "wait_seconds": self.wait_seconds,
             "old_token_ref": self.old_token_ref,
             "new_token_ref": self.new_token_ref,
             "replay_status_code": self.replay_status_code,
-            "diagnostics": dict(self.diagnostics),
+            "diagnostics": sanitize_audit_payload(dict(self.diagnostics)),
         }
 
     def to_json(self) -> str:
@@ -1077,10 +1222,22 @@ class CsrfRecoveryCoordinator:
         old_token_value: str = "",
     ) -> RecoveryOutcome:
         """Classify failure, enforce safety/budget/binding guards, refresh, and replay."""
+        if not isinstance(request, ProbeRequest):
+            raise CsrfRecoveryValidationError(
+                f"request must be ProbeRequest, got {type(request).__name__}"
+            )
+        if not isinstance(evidence, ResponseEvidence):
+            raise CsrfRecoveryValidationError(
+                f"evidence must be ResponseEvidence, got {type(evidence).__name__}"
+            )
         if not isinstance(expected_binding, SessionTokenBinding):
             raise CsrfRecoveryValidationError(
                 "expected_binding must be SessionTokenBinding"
             )
+        if not callable(refresh_fn):
+            raise CsrfRecoveryValidationError("refresh_fn must be callable")
+        if not callable(replay_fn):
+            raise CsrfRecoveryValidationError("replay_fn must be callable")
         _validate_str(old_token_value, "old_token_value")
 
         old_ref = (
@@ -1236,6 +1393,10 @@ class CsrfRecoveryCoordinator:
                 diagnostics=sanitize_audit_payload(base_diag, secrets=secrets_to_redact),
             )
 
+        sanitized_replay_reason = _sanitize_free_text(
+            replay_result.reason or "replay_rejected_after_refresh",
+            secrets=secrets_to_redact,
+        )
         return RecoveryOutcome(
             probe_id=request.probe_id,
             recovered=False,
@@ -1243,7 +1404,7 @@ class CsrfRecoveryCoordinator:
             category=classification.category,
             coverage_status=CoverageStatus.INCONCLUSIVE,
             attempts_used=self.budget.probe_attempts(request.probe_id),
-            reason=replay_result.reason or "replay_rejected_after_refresh",
+            reason=sanitized_replay_reason,
             wait_seconds=decision.wait_seconds,
             old_token_ref=old_ref,
             new_token_ref=new_ref,
