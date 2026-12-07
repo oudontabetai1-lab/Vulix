@@ -865,47 +865,171 @@ def _canonicalize_path(path: str) -> tuple[str, dict[str, str]]:
     return "/" + "/".join(out_segs), extracted_ids
 
 
-def _strip_graphql_comments(query: str) -> str:
-    """Strip GraphQL ``# ...`` line comments while preserving string literals."""
-    out: list[str] = []
+def _tokenize_graphql(query: str) -> list[tuple[str, str]]:
+    """Tokenize GraphQL while completely skipping comments and string literal contents."""
+    tokens: list[tuple[str, str]] = []
     i = 0
     n = len(query)
     while i < n:
         ch = query[i]
-        # Block string """..."""
-        if query[i : i + 3] == '"""':
-            out.append('"""')
-            i += 3
-            while i < n:
-                if query[i : i + 3] == '"""' and query[i - 1] != "\\":
-                    out.append('"""')
-                    i += 3
-                    break
-                out.append(query[i])
-                i += 1
-            continue
-        # Regular string "..."
-        if ch == '"':
-            out.append(ch)
+        # Whitespace & insignificant commas
+        if ch in " \t\r\n,":
             i += 1
-            while i < n:
-                c = query[i]
-                out.append(c)
-                i += 1
-                if c == "\\" and i < n:
-                    out.append(query[i])
-                    i += 1
-                elif c == '"':
-                    break
             continue
         # Line comment # ...
         if ch == "#":
             while i < n and query[i] not in ("\n", "\r"):
                 i += 1
             continue
-        out.append(ch)
+        # Block string """...""" (respects \""" escape)
+        if query[i : i + 3] == '"""':
+            i += 3
+            while i < n:
+                if query[i : i + 4] == '\\"""':
+                    i += 4
+                    continue
+                if query[i : i + 3] == '"""':
+                    i += 3
+                    break
+                i += 1
+            tokens.append(("STRING", ""))
+            continue
+        # Single-line string "..." (respects \\ and \" escapes)
+        if ch == '"':
+            i += 1
+            while i < n:
+                c = query[i]
+                i += 1
+                if c == "\\" and i < n:
+                    i += 1
+                elif c == '"':
+                    break
+            tokens.append(("STRING", ""))
+            continue
+        # Spread operator ...
+        if query[i : i + 3] == "...":
+            tokens.append(("SPREAD", "..."))
+            i += 3
+            continue
+        # Punctuators
+        if ch in "{}():@$[]!=":
+            tokens.append(("PUNCT", ch))
+            i += 1
+            continue
+        # Names
+        if ch.isalpha() or ch == "_":
+            start = i
+            i += 1
+            while i < n and (query[i].isalnum() or query[i] == "_"):
+                i += 1
+            tokens.append(("NAME", query[start:i]))
+            continue
         i += 1
-    return "".join(out)
+    return tokens
+
+
+def _parse_graphql_operations(
+    tokens: Sequence[tuple[str, str]],
+) -> list[tuple[str, Optional[str], Optional[str]]]:
+    """Parse top-level GraphQL operations into (kind, op_name, first_root_field)."""
+    ops: list[tuple[str, Optional[str], Optional[str]]] = []
+    i = 0
+    n = len(tokens)
+
+    def _consume_selection_set(idx: int) -> tuple[int, Optional[str]]:
+        """Consume a `{ ... }` block starting at ``idx`` and return (next_idx, first_root_field)."""
+        if idx >= n or tokens[idx] != ("PUNCT", "{"):
+            return idx, None
+        depth = 0
+        paren_depth = 0
+        first_field: Optional[str] = None
+        while idx < n:
+            kind, val = tokens[idx]
+            if kind == "PUNCT" and val == "{":
+                depth += 1
+                idx += 1
+                continue
+            if kind == "PUNCT" and val == "}":
+                depth -= 1
+                idx += 1
+                if depth == 0:
+                    break
+                continue
+            if kind == "PUNCT" and val == "(":
+                paren_depth += 1
+                idx += 1
+                continue
+            if kind == "PUNCT" and val == ")":
+                paren_depth = max(0, paren_depth - 1)
+                idx += 1
+                continue
+            if depth == 1 and paren_depth == 0 and first_field is None:
+                if kind == "SPREAD":
+                    # Skip fragment spread `...Frag` or inline fragment `... on Type`
+                    idx += 1
+                    if idx < n and tokens[idx] == ("NAME", "on"):
+                        idx += 2  # skip `on Type`
+                    elif idx < n and tokens[idx][0] == "NAME":
+                        idx += 1
+                    continue
+                if kind == "PUNCT" and val == "@":
+                    # Skip directive `@dir`
+                    idx += 2
+                    continue
+                if kind == "NAME":
+                    # Handle alias `alias: realField`
+                    if (
+                        idx + 2 < n
+                        and tokens[idx + 1] == ("PUNCT", ":")
+                        and tokens[idx + 2][0] == "NAME"
+                    ):
+                        first_field = tokens[idx + 2][1]
+                        idx += 3
+                        continue
+                    first_field = val
+                    idx += 1
+                    continue
+            idx += 1
+        return idx, first_field
+
+    while i < n:
+        tkind, tval = tokens[i]
+        # Skip fragment definitions at top level
+        if tkind == "NAME" and tval == "fragment":
+            i += 1
+            while i < n and tokens[i] != ("PUNCT", "{"):
+                i += 1
+            i, _ = _consume_selection_set(i)
+            continue
+        # Anonymous shorthand query `{ ... }`
+        if tkind == "PUNCT" and tval == "{":
+            i, root_field = _consume_selection_set(i)
+            ops.append(("query", None, root_field))
+            continue
+        # Named/explicit operation `query|mutation|subscription [Name] ... { ... }`
+        if tkind == "NAME" and tval.lower() in ("query", "mutation", "subscription"):
+            op_kind = tval.lower()
+            i += 1
+            op_name: Optional[str] = None
+            if i < n and tokens[i][0] == "NAME":
+                op_name = tokens[i][1]
+                i += 1
+            # Advance to opening `{` of this operation's selection set (skipping parens/directives)
+            pdepth = 0
+            while i < n:
+                k2, v2 = tokens[i]
+                if k2 == "PUNCT" and v2 == "(":
+                    pdepth += 1
+                elif k2 == "PUNCT" and v2 == ")":
+                    pdepth = max(0, pdepth - 1)
+                elif pdepth == 0 and k2 == "PUNCT" and v2 == "{":
+                    break
+                i += 1
+            i, root_field = _consume_selection_set(i)
+            ops.append((op_kind, op_name, root_field))
+            continue
+        i += 1
+    return ops
 
 
 def extract_operation_from_openapi_item(
@@ -966,37 +1090,27 @@ def extract_operation_from_graphql_observation(
     op_name_arg = _validate_optional_str(operation_name, "operation_name")
     resolver_arg = _validate_optional_str(resolver_name, "resolver_name")
 
-    stripped = _strip_graphql_comments(q)
-    matches = list(_GQL_OP_DEF_RE.finditer(stripped))
+    tokens = _tokenize_graphql(q)
+    parsed_ops = _parse_graphql_operations(tokens)
 
     selected_kind = "query"
     selected_op_name: Optional[str] = None
-    if matches:
-        if op_name_arg:
-            matched_named = [
-                m for m in matches if m.group(2) and m.group(2) == op_name_arg
-            ]
-            if matched_named:
-                selected_kind = matched_named[0].group(1).lower()
-                selected_op_name = matched_named[0].group(2)
-            else:
-                # Conservative: if any mutation exists in document, treat as mutation
-                if any(m.group(1).lower() == "mutation" for m in matches):
-                    selected_kind = "mutation"
-                else:
-                    selected_kind = matches[0].group(1).lower()
-                selected_op_name = op_name_arg
-        else:
-            if any(m.group(1).lower() == "mutation" for m in matches):
-                mut = next(m for m in matches if m.group(1).lower() == "mutation")
-                selected_kind = "mutation"
-                selected_op_name = mut.group(2)
-            else:
-                selected_kind = matches[0].group(1).lower()
-                selected_op_name = matches[0].group(2)
+    gql_field: Optional[str] = None
 
-    field_match = _GQL_FIRST_FIELD_RE.search(stripped)
-    gql_field = field_match.group(1) if field_match else None
+    if op_name_arg:
+        matched = [op for op in parsed_ops if op[1] == op_name_arg]
+        if not matched:
+            raise AuthorizationEngineValidationError(
+                f"GraphQL operation {op_name_arg!r} not found in document"
+            )
+        selected_kind, selected_op_name, gql_field = matched[0]
+    elif parsed_ops:
+        muts = [op for op in parsed_ops if op[0] == "mutation"]
+        if muts:
+            selected_kind, selected_op_name, gql_field = muts[0]
+        else:
+            selected_kind, selected_op_name, gql_field = parsed_ops[0]
+
     final_op_name = op_name_arg or selected_op_name or gql_field or "anonymous"
     final_resolver = resolver_arg or gql_field or final_op_name
     is_mutation = selected_kind == "mutation"

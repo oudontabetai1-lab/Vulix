@@ -822,6 +822,74 @@ def test_graphql_comment_stripping_and_selected_operation() -> None:
     assert op.is_graphql_mutation is True
     assert op.is_write is True
     assert op.action == "write"
+    assert op.graphql_field == "deleteUser"
+    assert op.operation_id == "graphql:mutation:deleteUser"
+
+
+def test_graphql_block_string_and_string_literals_ignored() -> None:
+    block_doc = 'mutation Delete { deleteUser(note: """query Read { x }""") { id } }'
+    # "Read" only appears inside a block string, never as a real top-level operation
+    with pytest.raises(AuthorizationEngineValidationError):
+        extract_operation_from_graphql_observation(
+            endpoint_path="/graphql",
+            query=block_doc,
+            operation_name="Read",
+        )
+    op = extract_operation_from_graphql_observation(
+        endpoint_path="/graphql",
+        query=block_doc,
+    )
+    assert op.is_write is True
+    assert op.is_graphql_mutation is True
+    assert op.graphql_field == "deleteUser"
+    assert op.operation_id == "graphql:mutation:deleteUser"
+
+    # Escaped triple quotes inside block string and single-line string ignored
+    escaped_doc = (
+        'query Safe { viewer(note: """hello \\""" mutation Fake { x }""", '
+        'tag: "mutation Fake2 { y }") { id } }'
+    )
+    op_safe = extract_operation_from_graphql_observation(
+        endpoint_path="/graphql",
+        query=escaped_doc,
+    )
+    assert op_safe.is_write is False
+    assert op_safe.is_graphql_mutation is False
+    assert op_safe.graphql_field == "viewer"
+    assert op_safe.operation_id == "graphql:query:viewer"
+
+
+def test_graphql_multi_operation_document_selects_exact_root_field() -> None:
+    multi_doc = (
+        "query Read { user { id } } "
+        "mutation Delete { deleteUser(id: 1) { id } }"
+    )
+    op_del = extract_operation_from_graphql_observation(
+        endpoint_path="/graphql",
+        query=multi_doc,
+        operation_name="Delete",
+    )
+    assert op_del.is_write is True
+    assert op_del.is_graphql_mutation is True
+    assert op_del.graphql_field == "deleteUser"
+    assert op_del.operation_id == "graphql:mutation:deleteUser"
+
+    op_read = extract_operation_from_graphql_observation(
+        endpoint_path="/graphql",
+        query=multi_doc,
+        operation_name="Read",
+    )
+    assert op_read.is_write is False
+    assert op_read.is_graphql_mutation is False
+    assert op_read.graphql_field == "user"
+    assert op_read.operation_id == "graphql:query:user"
+
+    with pytest.raises(AuthorizationEngineValidationError):
+        extract_operation_from_graphql_observation(
+            endpoint_path="/graphql",
+            query=multi_doc,
+            operation_name="Missing",
+        )
 
 
 def test_whole_segment_only_path_id_swapping() -> None:
