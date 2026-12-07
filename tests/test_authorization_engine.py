@@ -5,6 +5,7 @@ import copy
 import json
 import math
 from dataclasses import replace
+from functools import partial
 import pytest
 
 from wscan.authorization_engine import (
@@ -38,6 +39,18 @@ from wscan.authorization_engine import (
 # ---------------------------------------------------------------------------
 # Ground-Truth Fixture Helpers
 # ---------------------------------------------------------------------------
+
+# 軸の既定値は UNKNOWN（fail-closed）。既存ケースは認証済み・有効・前提充足を明示する。
+_obs = partial(
+    ResponseObservation,
+    auth_state=AuthState.AUTHENTICATED,
+    token_validity=TokenValidity.VALID,
+    precondition_state=PreconditionState.MET,
+)
+
+
+def _unauth(obs: ResponseObservation) -> ResponseObservation:
+    return replace(obs, auth_state=AuthState.UNAUTHENTICATED)
 
 
 def _owner_alice() -> IdentityContext:
@@ -80,7 +93,7 @@ def _unauth_actor() -> IdentityContext:
 
 
 def _control_ok(body: str, obj_id: str, owner_marker: str = "alice@example.test") -> ResponseObservation:
-    return ResponseObservation(
+    return _obs(
         status_code=200,
         headers={"Content-Type": "application/json"},
         body=body,
@@ -175,7 +188,7 @@ def test_ground_truth_matrix_bola_bfla_bopla_unauth_forced_browsing_graphql() ->
             actor=unauth,
             relationship=ActorRelationship.UNAUTH,
             target_resource_id="1001",
-            observation=_control_ok('{"order_id":"1001","owner":"alice@example.test"}', "1001"),
+            observation=_unauth(_control_ok('{"order_id":"1001","owner":"alice@example.test"}', "1001")),
             control_observation=_control_ok('{"order_id":"1001","owner":"alice@example.test"}', "1001"),
             owner_identity=alice,
         ),
@@ -195,7 +208,7 @@ def test_ground_truth_matrix_bola_bfla_bopla_unauth_forced_browsing_graphql() ->
             actor=bob,
             relationship=ActorRelationship.OWNER,
             target_resource_id="user-bob",
-            observation=ResponseObservation(
+            observation=_obs(
                 status_code=200,
                 headers={"Content-Type": "application/json"},
                 body='{"id":"user-bob","email":"bob@example.test","internal_flags":true}',
@@ -210,7 +223,7 @@ def test_ground_truth_matrix_bola_bfla_bopla_unauth_forced_browsing_graphql() ->
             actor=unauth,
             relationship=ActorRelationship.UNAUTH,
             target_resource_id="9001",
-            observation=_control_ok('{"export_id":"9001","owner":"alice@example.test"}', "9001"),
+            observation=_unauth(_control_ok('{"export_id":"9001","owner":"alice@example.test"}', "9001")),
             control_observation=_control_ok('{"export_id":"9001","owner":"alice@example.test"}', "9001"),
             owner_identity=alice,
         ),
@@ -220,7 +233,7 @@ def test_ground_truth_matrix_bola_bfla_bopla_unauth_forced_browsing_graphql() ->
             actor=bob,
             relationship=ActorRelationship.SAME_ROLE_OTHER,
             target_resource_id="ord-777",
-            observation=ResponseObservation(
+            observation=_obs(
                 status_code=200,
                 headers={"Content-Type": "application/json"},
                 body='{"data":{"order":{"id":"ord-777","ownerEmail":"alice@example.test"}}}',
@@ -256,7 +269,7 @@ def test_ground_truth_matrix_bola_bfla_bopla_unauth_forced_browsing_graphql() ->
             actor=bob,
             relationship=ActorRelationship.SAME_ROLE_OTHER,
             target_resource_id="1001",
-            observation=ResponseObservation(status_code=403, denial_reason="authorization_denied"),
+            observation=_obs(status_code=403, denial_reason="authorization_denied"),
             control_observation=_control_ok('{"order_id":"1001"}', "1001"),
             owner_identity=alice,
         ),
@@ -266,7 +279,8 @@ def test_ground_truth_matrix_bola_bfla_bopla_unauth_forced_browsing_graphql() ->
             actor=unauth,
             relationship=ActorRelationship.UNAUTH,
             target_resource_id="9001",
-            observation=ResponseObservation(
+            observation=_obs(
+                auth_state=AuthState.UNAUTHENTICATED,
                 status_code=200,
                 headers={"Content-Type": "text/html"},
                 body='<!doctype html><html><body><div id="root"></div></body></html>',
@@ -280,7 +294,8 @@ def test_ground_truth_matrix_bola_bfla_bopla_unauth_forced_browsing_graphql() ->
             actor=unauth,
             relationship=ActorRelationship.UNAUTH,
             target_resource_id="9001",
-            observation=ResponseObservation(
+            observation=_obs(
+                auth_state=AuthState.UNAUTHENTICATED,
                 status_code=200,
                 headers={"Content-Type": "text/html"},
                 body='<html><form><input type="password" name="pw">Please Sign In</form></html>',
@@ -294,7 +309,8 @@ def test_ground_truth_matrix_bola_bfla_bopla_unauth_forced_browsing_graphql() ->
             actor=unauth,
             relationship=ActorRelationship.UNAUTH,
             target_resource_id="9001",
-            observation=ResponseObservation(
+            observation=_obs(
+                auth_state=AuthState.UNAUTHENTICATED,
                 status_code=200,
                 headers={"Content-Type": "application/json"},
                 body='{"message":"Resource not found"}',
@@ -308,7 +324,7 @@ def test_ground_truth_matrix_bola_bfla_bopla_unauth_forced_browsing_graphql() ->
             actor=bob,
             relationship=ActorRelationship.SAME_ROLE_OTHER,
             target_resource_id="1001",
-            observation=ResponseObservation(
+            observation=_obs(
                 status_code=200,
                 headers={"Content-Type": "application/json"},
                 body='{"status":"ok","items":[]}',
@@ -322,7 +338,7 @@ def test_ground_truth_matrix_bola_bfla_bopla_unauth_forced_browsing_graphql() ->
             actor=unauth,
             relationship=ActorRelationship.UNAUTH,
             target_resource_id="42",
-            observation=_control_ok('{"id":"42","owner":"alice@example.test"}', "42"),
+            observation=_unauth(_control_ok('{"id":"42","owner":"alice@example.test"}', "42")),
             control_observation=_control_ok('{"id":"42"}', "42"),
             owner_identity=alice,
         ),
@@ -332,7 +348,7 @@ def test_ground_truth_matrix_bola_bfla_bopla_unauth_forced_browsing_graphql() ->
             actor=bob,
             relationship=ActorRelationship.OWNER,
             target_resource_id="user-bob",
-            observation=ResponseObservation(
+            observation=_obs(
                 status_code=200,
                 headers={"Content-Type": "application/json"},
                 body='{"id":"user-bob","email":"bob@example.test"}',
@@ -368,19 +384,19 @@ def test_inconclusive_axes_never_recorded_as_denied_confirmed() -> None:
 
     cases = [
         (
-            ResponseObservation(status_code=403, token_validity=TokenValidity.EXPIRED),
+            _obs(status_code=403, token_validity=TokenValidity.EXPIRED),
             AuthorizationVerdict.INCONCLUSIVE_TOKEN_EXPIRED,
         ),
         (
-            ResponseObservation(status_code=401, auth_state=AuthState.AUTH_FAILED),
+            _obs(status_code=401, auth_state=AuthState.AUTH_FAILED),
             AuthorizationVerdict.INCONCLUSIVE_AUTH_FAILED,
         ),
         (
-            ResponseObservation(status_code=409, precondition_state=PreconditionState.UNMET),
+            _obs(status_code=409, precondition_state=PreconditionState.UNMET),
             AuthorizationVerdict.INCONCLUSIVE_PRECONDITION_UNMET,
         ),
         (
-            ResponseObservation(status_code=403, denial_reason="unknown"),
+            _obs(status_code=403, denial_reason="unknown"),
             AuthorizationVerdict.INCONCLUSIVE_UNKNOWN_REASON,
         ),
     ]
@@ -512,7 +528,7 @@ def test_secret_and_pii_redaction_across_outputs() -> None:
         actor=bob,
         relationship=ActorRelationship.SAME_ROLE_OTHER,
         target_resource_id="1001",
-        observation=ResponseObservation(
+        observation=_obs(
             status_code=200,
             headers={
                 "Content-Type": "application/json",
@@ -545,23 +561,23 @@ def test_secret_and_pii_redaction_across_outputs() -> None:
 def test_validation_rejects_malformed_inputs_cleanly() -> None:
     # bool as int
     with pytest.raises(AuthorizationEngineValidationError):
-        ResponseObservation(status_code=True)  # type: ignore[arg-type]
+        _obs(status_code=True)  # type: ignore[arg-type]
 
     # NaN / Inf in json_payload
     with pytest.raises(AuthorizationEngineValidationError):
-        ResponseObservation(status_code=200, json_payload={"score": math.nan})
+        _obs(status_code=200, json_payload={"score": math.nan})
     with pytest.raises(AuthorizationEngineValidationError):
-        ResponseObservation(status_code=200, json_payload={"score": math.inf})
+        _obs(status_code=200, json_payload={"score": math.inf})
 
     # Oversized int (>63-bit)
     with pytest.raises(AuthorizationEngineValidationError):
-        ResponseObservation(status_code=200, json_payload={"big": 10**400})
+        _obs(status_code=200, json_payload={"big": 10**400})
 
     # Circular dict
     circ: dict = {}
     circ["self"] = circ
     with pytest.raises(AuthorizationEngineValidationError):
-        ResponseObservation(status_code=200, json_payload=circ)
+        _obs(status_code=200, json_payload=circ)
 
     # Excessively deep nesting
     deep: dict = {}
@@ -571,7 +587,7 @@ def test_validation_rejects_malformed_inputs_cleanly() -> None:
         cur["a"] = nxt
         cur = nxt
     with pytest.raises(AuthorizationEngineValidationError):
-        ResponseObservation(status_code=200, json_payload=deep)
+        _obs(status_code=200, json_payload=deep)
 
     # None where required
     with pytest.raises(AuthorizationEngineValidationError):
@@ -642,7 +658,7 @@ def test_ambiguous_4xx_statuses_are_never_denied_confirmed() -> None:
                 actor=bob,
                 relationship=ActorRelationship.SAME_ROLE_OTHER,
                 target_resource_id="1001",
-                observation=ResponseObservation(status_code=code),
+                observation=_obs(status_code=code),
                 owner_identity=alice,
             )
         )
@@ -655,7 +671,7 @@ def test_ambiguous_4xx_statuses_are_never_denied_confirmed() -> None:
             actor=bob,
             relationship=ActorRelationship.SAME_ROLE_OTHER,
             target_resource_id="1001",
-            observation=ResponseObservation(status_code=404, denial_reason="authorization_denied"),
+            observation=_obs(status_code=404, denial_reason="authorization_denied"),
             control_observation=_control_ok('{"order_id":"1001"}', "1001"),
             owner_identity=alice,
         )
@@ -676,7 +692,7 @@ def test_expired_control_observation_is_rejected() -> None:
             relationship=ActorRelationship.SAME_ROLE_OTHER,
             target_resource_id="1001",
             observation=_control_ok('{"order_id":"1001","owner":"alice@example.test"}', "1001"),
-            control_observation=ResponseObservation(
+            control_observation=_obs(
                 status_code=200,
                 auth_state=AuthState.EXPIRED,
                 body='{"order_id":"1001"}',
@@ -702,7 +718,7 @@ def test_no_substring_object_id_proof_and_no_3xx_vulnerability() -> None:
             actor=_same_role_bob(),
             relationship=ActorRelationship.SAME_ROLE_OTHER,
             target_resource_id="1",
-            observation=ResponseObservation(
+            observation=_obs(
                 status_code=200,
                 headers={"Content-Type": "text/plain"},
                 body="Request 123 queued",
@@ -721,7 +737,7 @@ def test_no_substring_object_id_proof_and_no_3xx_vulnerability() -> None:
             actor=_same_role_bob(),
             relationship=ActorRelationship.SAME_ROLE_OTHER,
             target_resource_id="1001",
-            observation=ResponseObservation(
+            observation=_obs(
                 status_code=302,
                 headers={"Location": "/login"},
                 observed_object_ids=("1001",),
@@ -754,7 +770,7 @@ def test_bopla_requires_valid_control_observation() -> None:
             actor=_same_role_bob(),
             relationship=ActorRelationship.OWNER,
             target_resource_id="user-bob",
-            observation=ResponseObservation(
+            observation=_obs(
                 status_code=200,
                 json_payload={"id": "user-bob", "email": "bob@example.test", "internal_flags": True},
             ),
@@ -784,7 +800,7 @@ def test_secret_redaction_covers_composite_key_and_carrier_secrets() -> None:
             actor=actor,
             relationship=ActorRelationship.SAME_ROLE_OTHER,
             target_resource_id="1001",
-            observation=ResponseObservation(
+            observation=_obs(
                 status_code=200,
                 headers={"Authorization": "Bearer CARRIER_TOK_42"},
                 observed_object_ids=("1001",),
@@ -904,7 +920,7 @@ def test_whole_segment_only_path_id_swapping() -> None:
 
 def test_strict_validation_rejects_non_mapping_json_payload_and_none_parameters() -> None:
     with pytest.raises(AuthorizationEngineValidationError):
-        ResponseObservation(status_code=200, json_payload=7)  # type: ignore[arg-type]
+        _obs(status_code=200, json_payload=7)  # type: ignore[arg-type]
 
     with pytest.raises(AuthorizationEngineValidationError):
         extract_operation_from_openapi_item(
@@ -922,11 +938,11 @@ def test_401_and_403_require_valid_control_before_denied_confirmed() -> None:
     engine = AuthorizationEngine(matrix)
     invalid_controls = [
         None,
-        ResponseObservation(status_code=200, auth_state=AuthState.EXPIRED, body='{"id":"1"}'),
-        ResponseObservation(status_code=200, token_validity=TokenValidity.EXPIRED, body='{"id":"1"}'),
-        ResponseObservation(status_code=200, precondition_state=PreconditionState.UNMET, body='{"id":"1"}'),
-        ResponseObservation(status_code=500, body="error"),
-        ResponseObservation(
+        _obs(status_code=200, auth_state=AuthState.EXPIRED, body='{"id":"1"}'),
+        _obs(status_code=200, token_validity=TokenValidity.EXPIRED, body='{"id":"1"}'),
+        _obs(status_code=200, precondition_state=PreconditionState.UNMET, body='{"id":"1"}'),
+        _obs(status_code=500, body="error"),
+        _obs(
             status_code=200,
             headers={"Content-Type": "text/html"},
             body='<html><div id="root"></div></html>',
@@ -940,7 +956,7 @@ def test_401_and_403_require_valid_control_before_denied_confirmed() -> None:
                     actor=_same_role_bob(),
                     relationship=ActorRelationship.SAME_ROLE_OTHER,
                     target_resource_id="1001",
-                    observation=ResponseObservation(
+                    observation=_obs(
                         status_code=status_code,
                         denial_reason="authorization_denied",
                     ),
@@ -960,17 +976,17 @@ def test_unknown_observation_axes_fail_closed() -> None:
     ctrl = _control_ok('{"order_id":"1001"}', "1001")
 
     for obs in (
-        ResponseObservation(
+        _obs(
             status_code=200,
             observed_object_ids=("1001",),
             token_validity=TokenValidity.UNKNOWN,
         ),
-        ResponseObservation(
+        _obs(
             status_code=200,
             observed_object_ids=("1001",),
             precondition_state=PreconditionState.UNKNOWN,
         ),
-        ResponseObservation(
+        _obs(
             status_code=200,
             observed_object_ids=("1001",),
             auth_state=AuthState.UNKNOWN,
@@ -1070,7 +1086,7 @@ def test_url_credentials_redacted_in_conflict_diagnostics(url_template, raw, ech
             actor=_same_role_bob(),
             relationship=ActorRelationship.SAME_ROLE_OTHER,
             target_resource_id="1001",
-            observation=ResponseObservation(status_code=409, denial_reason=echo),
+            observation=_obs(status_code=409, denial_reason=echo),
             request_url=url_template.format(raw),
         ))
         assert result.diagnostics["denial_reason"] == REDACTED
@@ -1116,3 +1132,245 @@ def test_adapter_keeps_delimiter_and_relationship_variants_distinct():
         )))
     keys = [finding_dedup_key_for(Finding(**p)) for p in build_finding_payloads(results * 2)]
     assert len(keys) == len(set(keys)) == len(results)
+
+
+# ---------------------------------------------------------------------------
+# 独立レビュー指摘の回帰（fragment・dedup・repr・例外・認証軸・資源上限・GraphQL）
+# ---------------------------------------------------------------------------
+
+
+def _deny_engine(op: OperationDescriptor, *rels: ActorRelationship) -> AuthorizationEngine:
+    return AuthorizationEngine(AuthorizationMatrix([
+        PolicyRule(op.operation_key(), ExpectedDecision.DENY, relationship=rel)
+        for rel in (rels or (ActorRelationship.SAME_ROLE_OTHER,))
+    ]))
+
+
+@pytest.mark.parametrize("url_template", [
+    "https://app.example.test/orders#{}",
+    "https://app.example.test/orders#access_token={}&state=s1",
+])
+@pytest.mark.parametrize(("raw", "echoes"), [
+    ("paper%40mint", ("paper@mint", "paper%40mint")),
+    ("paper%2540mint", ("paper@mint", "paper%40mint", "paper%2540mint")),
+])
+def test_url_fragment_secrets_redacted_in_diagnostics(url_template, raw, echoes):
+    op = extract_operation_from_openapi_item(method="GET", path_template="/orders")
+    engine = _deny_engine(op)
+    for echo in echoes:
+        result = engine.evaluate(AuthorizationEvaluationRequest(
+            operation=op,
+            actor=_same_role_bob(),
+            relationship=ActorRelationship.SAME_ROLE_OTHER,
+            target_resource_id="1001",
+            observation=_obs(status_code=409, denial_reason=echo),
+            request_url=url_template.format(raw),
+        ))
+        assert result.diagnostics["denial_reason"] == REDACTED
+        for spelling in (raw, *echoes):
+            assert spelling not in result.to_json()
+
+
+def test_dedup_keeps_distinct_secret_actor_ids_without_exposing_them():
+    from wscan.scanners.base import Finding, finding_dedup_key_for
+
+    op = extract_operation_from_openapi_item(method="GET", path_template="/orders/{id}")
+    engine = _deny_engine(op)
+    results = []
+    for actor_id in ("actor-secret-one", "actor-secret-two"):
+        actor = replace(_same_role_bob(), identity_id=actor_id, known_secrets=(actor_id,))
+        results.append(engine.evaluate(AuthorizationEvaluationRequest(
+            operation=op,
+            actor=actor,
+            relationship=ActorRelationship.SAME_ROLE_OTHER,
+            target_resource_id="1001",
+            observation=_control_ok('{"order_id":"1001"}', "1001"),
+            control_observation=_control_ok('{"order_id":"1001"}', "1001"),
+            request_url="https://app.example.test/orders/1001",
+        )))
+    assert results[0].composite_key == results[1].composite_key  # 表示は同じ伏せ字
+    assert dedup_key_for_result(results[0]) != dedup_key_for_result(results[1])
+    payloads = build_finding_payloads(results)
+    assert len(payloads) == 2
+    keys = {finding_dedup_key_for(Finding(**p)) for p in payloads}
+    assert len(keys) == 2
+    dumped = json.dumps(payloads) + repr(results) + "".join(r.to_json() for r in results)
+    assert "actor-secret-one" not in dumped and "actor-secret-two" not in dumped
+    # 同じ actor の再評価は同じキー（同一 run 内で安定）
+    again = engine.evaluate(AuthorizationEvaluationRequest(
+        operation=op,
+        actor=replace(_same_role_bob(), identity_id="actor-secret-one", known_secrets=("actor-secret-one",)),
+        relationship=ActorRelationship.SAME_ROLE_OTHER,
+        target_resource_id="1001",
+        observation=_control_ok('{"order_id":"1001"}', "1001"),
+        control_observation=_control_ok('{"order_id":"1001"}', "1001"),
+        request_url="https://app.example.test/orders/1001",
+    ))
+    assert dedup_key_for_result(again) == dedup_key_for_result(results[0])
+
+
+def test_input_dataclass_repr_hides_secrets():
+    secret = "repr-secret-token-42"
+    op = extract_operation_from_http_observation(
+        method="GET",
+        url=f"https://app.example.test/orders/1001?token={secret}",
+        headers={"X-Account-Id": secret},
+    )
+    actor = replace(_same_role_bob(), known_secrets=(secret,))
+    obs = _obs(
+        status_code=200,
+        headers={"Authorization": f"Bearer {secret}"},
+        body=f'{{"token":"{secret}"}}',
+        json_payload={"token": secret},
+        denial_reason=secret,
+        soft_404_baseline_body=secret,
+        graphql_field_responses={"x": secret},
+    )
+    req = AuthorizationEvaluationRequest(
+        operation=op,
+        actor=actor,
+        relationship=ActorRelationship.SAME_ROLE_OTHER,
+        target_resource_id="1001",
+        observation=obs,
+        control_observation=obs,
+        owner_identity=actor,
+        request_url=f"https://app.example.test/orders/1001#{secret}",
+    )
+    for obj in (op, actor, obs, req):
+        assert secret not in repr(obj)
+
+
+def test_validation_errors_do_not_echo_raw_input():
+    secret = "err-secret-value-77"
+    bad_inputs = [
+        lambda: _obs(status_code=200, json_payload={secret: float("nan")}),
+        lambda: _obs(status_code=200, json_payload={"a": {secret: object()}}),
+        lambda: _obs(status_code=200, headers={secret: 1}),
+        lambda: OperationDescriptor(
+            operation_id="x", method="GET", canonical_path_template="/x", source=secret,
+        ),
+        lambda: OperationDescriptor(
+            operation_id="x", method="GET", canonical_path_template="/x",
+            object_identifiers={secret: {"k": float("inf")}},
+        ),
+        lambda: extract_operation_from_openapi_item(
+            method="GET", path_template="/x",
+            parameters=[{"in": "query", "name": secret, "example": float("nan")}],
+        ),
+        lambda: extract_operation_from_graphql_observation(
+            endpoint_path="/graphql", query="query A { a }", operation_name=secret,
+        ),
+    ]
+    for make in bad_inputs:
+        with pytest.raises(AuthorizationEngineValidationError) as exc:
+            make()
+        assert secret not in str(exc.value)
+
+
+def _authz_request(actor, relationship, obs):
+    op = extract_operation_from_openapi_item(method="GET", path_template="/orders/{id}")
+    return op, AuthorizationEvaluationRequest(
+        operation=op,
+        actor=actor,
+        relationship=relationship,
+        target_resource_id="1001",
+        observation=obs,
+        control_observation=_control_ok('{"order_id":"1001"}', "1001"),
+        owner_identity=_owner_alice(),
+    )
+
+
+@pytest.mark.parametrize(("relationship", "auth_state", "actor_authenticated"), [
+    (ActorRelationship.UNAUTH, AuthState.AUTHENTICATED, False),
+    (ActorRelationship.UNAUTH, AuthState.AUTH_FAILED, False),
+    (ActorRelationship.UNAUTH, AuthState.EXPIRED, False),
+    (ActorRelationship.UNAUTH, AuthState.UNAUTHENTICATED, True),
+    (ActorRelationship.SAME_ROLE_OTHER, AuthState.UNAUTHENTICATED, True),
+    (ActorRelationship.SAME_ROLE_OTHER, AuthState.AUTHENTICATED, False),
+    (ActorRelationship.LOWER_ROLE, AuthState.UNAUTHENTICATED, True),
+])
+def test_contradictory_auth_axes_fail_closed(relationship, auth_state, actor_authenticated):
+    actor = replace(_same_role_bob(), is_authenticated=actor_authenticated)
+    obs = _obs(
+        status_code=200,
+        body='{"order_id":"1001","owner":"alice@example.test"}',
+        observed_object_ids=("1001",),
+        observed_owner_markers=("alice@example.test",),
+        auth_state=auth_state,
+    )
+    op, req = _authz_request(actor, relationship, obs)
+    res = _deny_engine(op, relationship).evaluate(req)
+    assert not res.is_vulnerable
+    assert res.is_inconclusive
+
+
+def test_omitted_axes_default_to_unknown_and_never_confirm():
+    obs = ResponseObservation(
+        status_code=200,
+        body='{"order_id":"1001","owner":"alice@example.test"}',
+        observed_object_ids=("1001",),
+        observed_owner_markers=("alice@example.test",),
+    )
+    assert obs.auth_state == AuthState.UNKNOWN
+    assert obs.token_validity == TokenValidity.UNKNOWN
+    assert obs.precondition_state == PreconditionState.UNKNOWN
+    op, req = _authz_request(_same_role_bob(), ActorRelationship.SAME_ROLE_OTHER, obs)
+    res = _deny_engine(op).evaluate(req)
+    assert res.verdict == AuthorizationVerdict.INCONCLUSIVE_UNKNOWN_REASON
+    # 省略軸の対照観測は有効な baseline にならない
+    _, req2 = _authz_request(_same_role_bob(), ActorRelationship.SAME_ROLE_OTHER, obs)
+    req2 = replace(req2, observation=_control_ok('{"order_id":"1001"}', "1001"),
+                   control_observation=ResponseObservation(status_code=200, observed_object_ids=("1001",)))
+    assert not _deny_engine(op).evaluate(req2).is_vulnerable
+
+
+def test_resource_limits_on_url_decode_and_redaction():
+    from wscan.authorization_engine import redact_text
+
+    op = extract_operation_from_openapi_item(method="GET", path_template="/orders")
+    base = dict(
+        operation=op,
+        actor=_same_role_bob(),
+        relationship=ActorRelationship.SAME_ROLE_OTHER,
+        target_resource_id="1001",
+        observation=_obs(status_code=409),
+    )
+    with pytest.raises(AuthorizationEngineValidationError):
+        AuthorizationEvaluationRequest(**base, request_url="https://app.example.test/?" + "a" * 20000)
+    with pytest.raises(AuthorizationEngineValidationError):
+        extract_operation_from_http_observation(method="GET", url="https://a.test/" + "a" * 20000)
+    deep = "x"
+    for _ in range(20):
+        deep = deep.replace("%", "%25") if "%" in deep else "%78"
+    with pytest.raises(AuthorizationEngineValidationError):
+        AuthorizationEvaluationRequest(**base, request_url=f"https://app.example.test/?t={deep}")
+    # redact_text は上限超の入力を丸ごと伏せる
+    assert redact_text("a" * 1_000_000) == REDACTED
+    # 改行の連続で複数行正規表現が二次的に再試行しない
+    import time
+    started = time.perf_counter()
+    redact_text("\n" * 30000 + "x")
+    assert time.perf_counter() - started < 1.0
+
+
+@pytest.mark.parametrize("query", [
+    "x" * 300_000,
+    "{a}" * 30_000,
+], ids=["too-long", "too-many-tokens"])
+def test_graphql_input_limits(query):
+    with pytest.raises(AuthorizationEngineValidationError):
+        extract_operation_from_graphql_observation(endpoint_path="/graphql", query=query)
+
+
+@pytest.mark.parametrize("query", [
+    'query A { a(x: "unterminated) { id } }',
+    'query A { a(x: """unterminated) { id } }',
+    "query A { a { id }",
+    "{ a { id }",
+    "query A",
+    "fragment F on T { id }",
+    "garbage tokens only",
+])
+def test_graphql_malformed_documents_are_input_errors(query):
+    with pytest.raises(AuthorizationEngineValidationError):
+        extract_operation_from_graphql_observation(endpoint_path="/graphql", query=query)

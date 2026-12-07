@@ -22,18 +22,21 @@ Design invariants:
    an atomically consumable thread-safe ``request_budget``).
 5. All serialized outputs — including ``composite_key``, ``operation_key``,
    ``request_url``, ``reason``, ``evidence``, and ``diagnostics`` — redact
-   credential headers, URL userinfo/query parameters, and caller-declared
+   credential headers, URL userinfo/query/fragment values, and caller-declared
    secrets/PII without mutating caller inputs.
 """
 from __future__ import annotations
 
 import copy
 from dataclasses import dataclass, field
+import hashlib
+import hmac
 from difflib import SequenceMatcher
 from enum import Enum
 import json
 import math
 import re
+import secrets as _secrets
 import threading
 from typing import Any, Iterable, Mapping, Optional, Sequence
 from urllib.parse import parse_qsl, unquote, unquote_plus, urlsplit, urlunsplit
@@ -51,6 +54,14 @@ class AuthorizationEngineValidationError(ValueError):
 _MAX_INT64: int = (1 << 63) - 1
 _MIN_INT64: int = -(1 << 63)
 _MAX_NESTING_DEPTH: int = 32
+# 資源上限（超過は入力エラー、または redact_text では丸ごと伏せる）
+_MAX_URL_LENGTH: int = 8192
+_MAX_URL_DECODE_ROUNDS: int = 4
+_MAX_REDACT_INPUT_LENGTH: int = 65536
+_MAX_GRAPHQL_LENGTH: int = 100_000
+_MAX_GRAPHQL_TOKENS: int = 20_000
+# dedup 用の非可逆識別子の鍵。プロセス内でのみ安定（run 内の重複抑止用）。
+_DEDUP_HMAC_KEY: bytes = _secrets.token_bytes(32)
 REDACTED: str = "[REDACTED]"
 
 VALID_OPERATION_SOURCES: frozenset[str] = frozenset({
@@ -100,12 +111,12 @@ _SENSITIVE_HEADER_NAMES: frozenset[str] = frozenset({
 })
 
 _HEADER_LINE_REDACT_RE = re.compile(
-    r"(?im)^(\s*(?:authorization|proxy-authorization|set-cookie|cookie|"
-    r"x-api-key|x-csrf-token|x-xsrf-token|x-auth-token|x-access-token)\s*:\s*)([^\r\n]+)"
+    r"(?im)^([ \t]*(?:authorization|proxy-authorization|set-cookie|cookie|"
+    r"x-api-key|x-csrf-token|x-xsrf-token|x-auth-token|x-access-token)[ \t]*:[ \t]*)([^\r\n]+)"
 )
 _INLINE_HEADER_REDACT_RE = re.compile(
     r"(?i)\b(authorization|proxy-authorization|set-cookie|cookie|"
-    r"x-api-key|x-csrf-token|x-xsrf-token)\s*:\s*([^\r\n]+)"
+    r"x-api-key|x-csrf-token|x-xsrf-token)[ \t]*:[ \t]*([^\r\n]+)"
 )
 _URL_REDACT_RE = re.compile(r"(https?://[^\s\"'<>]+)", re.IGNORECASE)
 
@@ -279,7 +290,7 @@ def _validate_int(
         )
     if value < min_value or value > max_value:
         raise AuthorizationEngineValidationError(
-            f"{name} must be between {min_value} and {max_value}, got {value}"
+            f"{name} must be between {min_value} and {max_value}"
         )
     return value
 
@@ -346,13 +357,13 @@ def _validate_json_value(
         _seen.add(obj_id)
         try:
             validated: dict[str, Any] = {}
-            for k, v in value.items():
+            for i, (k, v) in enumerate(value.items()):
                 if not isinstance(k, str):
                     raise AuthorizationEngineValidationError(
                         f"{name} mapping keys must be str, got {type(k).__name__}"
                     )
                 validated[k] = _validate_json_value(
-                    v, f"{name}.{k}", _seen=_seen, _depth=_depth + 1
+                    v, f"{name}{{#{i}}}", _seen=_seen, _depth=_depth + 1
                 )
             return validated
         finally:
@@ -379,9 +390,9 @@ def _validate_json_value(
 def _validate_headers(headers: Any, name: str = "headers") -> dict[str, str]:
     mapping = _validate_mapping(headers, name)
     out: dict[str, str] = {}
-    for k, v in mapping.items():
+    for i, (k, v) in enumerate(mapping.items()):
         ks = _validate_str(k, f"{name} key", allow_empty=False)
-        vs = _validate_str(v, f"{name}[{ks}]")
+        vs = _validate_str(v, f"{name}{{#{i}}}")
         out[ks] = vs
     return out
 
@@ -431,24 +442,49 @@ def _extract_carrier_secrets(
             parts = None
         if parts is not None:
             # Keep wire spellings as well as values echoed after URL/form decoding.
-            tokens = [parts.username, parts.password]
-            tokens.extend(pair.partition("=")[2] for pair in parts.query.split("&"))
+            # fragment は全体と `k=v` の値の両方を候補にする（implicit flow の token 等）。
+            tokens = [parts.username, parts.password, parts.fragment]
+            for section in (parts.query, parts.fragment):
+                tokens.extend(pair.partition("=")[2] for pair in section.split("&"))
             for token in tokens:
                 if not token:
                     continue
                 found.append(token)
                 for decode in (unquote, unquote_plus):
-                    value = token
-                    while (decoded := decode(value)) != value:
-                        found.append(decoded)
-                        value = decoded
+                    found.extend(_bounded_decode_stages(token, decode))
     return found
+
+
+def _bounded_decode_stages(token: str, decode: Any) -> list[str]:
+    """多重デコードの各段階を返す。上限を超えて更にデコードできる値は入力エラー。"""
+    stages: list[str] = []
+    value = token
+    for _ in range(_MAX_URL_DECODE_ROUNDS):
+        decoded = decode(value)
+        if decoded == value:
+            return stages
+        stages.append(decoded)
+        value = decoded
+    if decode(value) != value:
+        raise AuthorizationEngineValidationError("URL value exceeds maximum decode depth")
+    return stages
+
+
+def _validate_url(value: Any, name: str, *, allow_empty: bool = True) -> str:
+    url = _validate_str(value, name, allow_empty=allow_empty)
+    if len(url) > _MAX_URL_LENGTH:
+        raise AuthorizationEngineValidationError(f"{name} exceeds maximum length ({_MAX_URL_LENGTH})")
+    # 秘匿候補の抽出が上限内で終わることを構築時に確かめる（評価時に例外にしない）。
+    _extract_carrier_secrets({}, url)
+    return url
 
 
 def redact_text(text: str, *, known_secrets: Sequence[str] = ()) -> str:
     """Redact credential headers, URL userinfo/query, and known secrets."""
     if not text:
         return text
+    if len(text) > _MAX_REDACT_INPUT_LENGTH:
+        return REDACTED
     result = _HEADER_LINE_REDACT_RE.sub(r"\1" + REDACTED, text)
     result = _INLINE_HEADER_REDACT_RE.sub(r"\1: " + REDACTED, result)
     result = _URL_REDACT_RE.sub(lambda m: _redact_url(m.group(1)), result)
@@ -539,7 +575,7 @@ class OperationDescriptor:
     operation_id: str
     method: str
     canonical_path_template: str
-    object_identifiers: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    object_identifiers: Mapping[str, Mapping[str, Any]] = field(default_factory=dict, repr=False)
     body_properties: tuple[str, ...] = ()
     graphql_operation_name: Optional[str] = None
     graphql_field: Optional[str] = None
@@ -560,7 +596,7 @@ class OperationDescriptor:
         source = _validate_str(self.source, "source", allow_empty=False)
         if source not in VALID_OPERATION_SOURCES:
             raise AuthorizationEngineValidationError(
-                f"source must be one of {sorted(VALID_OPERATION_SOURCES)}, got {source!r}"
+                f"source must be one of {sorted(VALID_OPERATION_SOURCES)}"
             )
         is_write = _validate_bool(self.is_write, "is_write")
         is_gql_mut = _validate_bool(self.is_graphql_mutation, "is_graphql_mutation")
@@ -574,10 +610,10 @@ class OperationDescriptor:
 
         raw_ids = _validate_mapping(self.object_identifiers, "object_identifiers")
         validated_ids: dict[str, dict[str, Any]] = {}
-        for carrier, entries in raw_ids.items():
+        for i, (carrier, entries) in enumerate(raw_ids.items()):
             ck = _validate_str(carrier, "object_identifiers carrier", allow_empty=False)
-            em = _validate_mapping(entries, f"object_identifiers[{ck!r}]")
-            validated_ids[ck] = _validate_json_value(dict(em), f"object_identifiers[{ck!r}]")
+            em = _validate_mapping(entries, f"object_identifiers{{#{i}}}")
+            validated_ids[ck] = _validate_json_value(dict(em), f"object_identifiers{{#{i}}}")
 
         object.__setattr__(self, "operation_id", op_id)
         object.__setattr__(self, "method", method)
@@ -613,8 +649,8 @@ class IdentityContext:
     identity_id: str
     role: str
     tenant_id: str = "default"
-    owner_markers: tuple[str, ...] = ()
-    known_secrets: tuple[str, ...] = ()
+    owner_markers: tuple[str, ...] = field(default=(), repr=False)
+    known_secrets: tuple[str, ...] = field(default=(), repr=False)
     is_authenticated: bool = True
 
     def __post_init__(self) -> None:
@@ -876,6 +912,10 @@ def _tokenize_graphql(query: str) -> list[tuple[str, str]]:
     i = 0
     n = len(query)
     while i < n:
+        if len(tokens) > _MAX_GRAPHQL_TOKENS:
+            raise AuthorizationEngineValidationError(
+                f"GraphQL document exceeds maximum token count ({_MAX_GRAPHQL_TOKENS})"
+            )
         ch = query[i]
         # Whitespace & insignificant commas
         if ch in " \t\r\n,":
@@ -889,26 +929,36 @@ def _tokenize_graphql(query: str) -> list[tuple[str, str]]:
         # Block string """...""" (respects \""" escape)
         if query[i : i + 3] == '"""':
             i += 3
+            closed = False
             while i < n:
                 if query[i : i + 4] == '\\"""':
                     i += 4
                     continue
                 if query[i : i + 3] == '"""':
                     i += 3
+                    closed = True
                     break
                 i += 1
+            if not closed:
+                raise AuthorizationEngineValidationError("GraphQL block string is not terminated")
             tokens.append(("STRING", ""))
             continue
         # Single-line string "..." (respects \\ and \" escapes)
         if ch == '"':
             i += 1
+            closed = False
             while i < n:
                 c = query[i]
                 i += 1
                 if c == "\\" and i < n:
                     i += 1
                 elif c == '"':
+                    closed = True
                     break
+                elif c in "\r\n":
+                    break
+            if not closed:
+                raise AuthorizationEngineValidationError("GraphQL string is not terminated")
             tokens.append(("STRING", ""))
             continue
         # Spread operator ...
@@ -944,7 +994,7 @@ def _parse_graphql_operations(
     def _consume_selection_set(idx: int) -> tuple[int, Optional[str]]:
         """Consume a `{ ... }` block starting at ``idx`` and return (next_idx, first_root_field)."""
         if idx >= n or tokens[idx] != ("PUNCT", "{"):
-            return idx, None
+            raise AuthorizationEngineValidationError("GraphQL selection set is missing")
         depth = 0
         paren_depth = 0
         first_field: Optional[str] = None
@@ -995,6 +1045,8 @@ def _parse_graphql_operations(
                     idx += 1
                     continue
             idx += 1
+        if depth != 0:
+            raise AuthorizationEngineValidationError("GraphQL selection set is not closed")
         return idx, first_field
 
     while i < n:
@@ -1060,7 +1112,7 @@ def extract_operation_from_openapi_item(
         loc = _validate_str(pm.get("in", "query"), f"parameters[{idx}].in", allow_empty=False)
         pname = _validate_str(pm.get("name", ""), f"parameters[{idx}].name", allow_empty=False)
         sample = pm.get("example", pm.get("default", ""))
-        obj_ids.setdefault(loc, {})[pname] = _validate_json_value(sample, f"parameter.{pname}")
+        obj_ids.setdefault(loc, {})[pname] = _validate_json_value(sample, f"parameters[{idx}].example")
     is_write = m in WRITE_METHODS
     op_id = (
         _validate_str(operation_id, "operation_id", allow_empty=False)
@@ -1095,8 +1147,15 @@ def extract_operation_from_graphql_observation(
     op_name_arg = _validate_optional_str(operation_name, "operation_name")
     resolver_arg = _validate_optional_str(resolver_name, "resolver_name")
 
+    if len(q) > _MAX_GRAPHQL_LENGTH:
+        raise AuthorizationEngineValidationError(
+            f"GraphQL query exceeds maximum length ({_MAX_GRAPHQL_LENGTH})"
+        )
     tokens = _tokenize_graphql(q)
     parsed_ops = _parse_graphql_operations(tokens)
+    if not parsed_ops:
+        # 操作を解析できない文書から既定の query descriptor を作らない
+        raise AuthorizationEngineValidationError("GraphQL document contains no operation")
 
     selected_kind = "query"
     selected_op_name: Optional[str] = None
@@ -1106,7 +1165,7 @@ def extract_operation_from_graphql_observation(
         matched = [op for op in parsed_ops if op[1] == op_name_arg]
         if not matched:
             raise AuthorizationEngineValidationError(
-                f"GraphQL operation {op_name_arg!r} not found in document"
+                "requested GraphQL operation_name not found in document"
             )
         selected_kind, selected_op_name, gql_field = matched[0]
     elif parsed_ops:
@@ -1154,7 +1213,7 @@ def extract_operation_from_http_observation(
 ) -> OperationDescriptor:
     """Build an OperationDescriptor from an observed HTTP request (crawl/HAR/forced_browsing)."""
     m = _validate_str(method, "method", allow_empty=False).upper()
-    raw_url = _validate_str(url, "url", allow_empty=False)
+    raw_url = _validate_url(url, "url", allow_empty=False)
     parts = urlsplit(raw_url)
     path_tpl, path_ids = _canonicalize_path(parts.path or "/")
     obj_ids: dict[str, dict[str, Any]] = {}
@@ -1237,7 +1296,7 @@ class TypePreservingIdSwapper:
             if validated_rep.strip().lstrip("-").isdigit():
                 return _validate_int(int(validated_rep.strip()), "replacement")
             raise AuthorizationEngineValidationError(
-                f"cannot preserve int type for replacement {replacement!r}"
+                "cannot preserve int type for replacement"
             )
 
         if isinstance(original, str):
@@ -1245,7 +1304,7 @@ class TypePreservingIdSwapper:
             if _UUID_RE.match(original):
                 if not _UUID_RE.match(rep_str):
                     raise AuthorizationEngineValidationError(
-                        f"cannot preserve UUID type for replacement {replacement!r}"
+                        "cannot preserve UUID type for replacement"
                     )
                 return rep_str
             m = _PREFIXED_ID_RE.match(original)
@@ -1448,21 +1507,22 @@ class ResponseObservation:
     """Observed response and independent state axes for an evaluation."""
 
     status_code: int
-    headers: Mapping[str, str] = field(default_factory=dict)
-    body: str = ""
-    json_payload: Optional[Mapping[str, Any]] = None
-    observed_object_ids: tuple[str, ...] = ()
-    observed_owner_markers: tuple[str, ...] = ()
+    headers: Mapping[str, str] = field(default_factory=dict, repr=False)
+    body: str = field(default="", repr=False)
+    json_payload: Optional[Mapping[str, Any]] = field(default=None, repr=False)
+    observed_object_ids: tuple[str, ...] = field(default=(), repr=False)
+    observed_owner_markers: tuple[str, ...] = field(default=(), repr=False)
     response_properties: tuple[str, ...] = ()
     state_delta_confirmed: bool = False
     state_before_hash: Optional[str] = None
     state_after_hash: Optional[str] = None
-    auth_state: AuthState = AuthState.AUTHENTICATED
-    token_validity: TokenValidity = TokenValidity.VALID
-    precondition_state: PreconditionState = PreconditionState.MET
-    denial_reason: Optional[str] = None
-    soft_404_baseline_body: Optional[str] = None
-    graphql_field_responses: Optional[Mapping[str, Any]] = None
+    # 省略した軸は UNKNOWN（認証済み・有効・前提充足とは見なさない＝fail-closed）
+    auth_state: AuthState = AuthState.UNKNOWN
+    token_validity: TokenValidity = TokenValidity.UNKNOWN
+    precondition_state: PreconditionState = PreconditionState.UNKNOWN
+    denial_reason: Optional[str] = field(default=None, repr=False)
+    soft_404_baseline_body: Optional[str] = field(default=None, repr=False)
+    graphql_field_responses: Optional[Mapping[str, Any]] = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         sc = _validate_int(self.status_code, "status_code", min_value=100, max_value=599)
@@ -1528,7 +1588,7 @@ class AuthorizationEvaluationRequest:
     owner_identity: Optional[IdentityContext] = None
     workflow_state: str = "default"
     write_policy: Optional[WriteSafetyPolicy] = None
-    request_url: str = ""
+    request_url: str = field(default="", repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.operation, OperationDescriptor):
@@ -1552,7 +1612,7 @@ class AuthorizationEvaluationRequest:
         wf = _validate_str(self.workflow_state, "workflow_state", allow_empty=False)
         if self.write_policy is not None and not isinstance(self.write_policy, WriteSafetyPolicy):
             raise AuthorizationEngineValidationError("write_policy must be WriteSafetyPolicy or None")
-        req_url = _validate_str(self.request_url, "request_url")
+        req_url = _validate_url(self.request_url, "request_url")
         object.__setattr__(self, "relationship", rel)
         object.__setattr__(self, "target_resource_id", res_id)
         object.__setattr__(self, "workflow_state", wf)
@@ -1590,6 +1650,9 @@ class AuthorizationEvaluationResult:
     evidence: Mapping[str, Any] = field(default_factory=dict)
     diagnostics: Mapping[str, Any] = field(default_factory=dict)
     request_url: str = ""
+    # (operation_key, *composite_key) と同じ並び。伏せ字にした要素だけ非可逆な鍵付きハッシュ、
+    # それ以外は空文字。表示用の伏せ字が同じでも元の値が違う結果を dedup で潰さないために使う。
+    secret_digests: tuple[str, ...] = field(default=(), repr=False)
 
     @property
     def is_vulnerable(self) -> bool:
@@ -1653,6 +1716,12 @@ class BatchEvaluationResult:
             "inconclusive_count": len(self.inconclusive),
             "verdict_counts": counts,
         }
+
+
+def _secret_digest(value: str) -> str:
+    """秘密を含む値の非可逆な識別子（プロセス内鍵の HMAC。鍵なしハッシュは総当たりで戻せる）。"""
+    # 鍵はプロセスごと。run を跨ぐ dedup が要るなら呼び出し側から鍵を渡す。
+    return "hmac:" + hmac.new(_DEDUP_HMAC_KEY, value.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
 
 
 class AuthorizationEngine:
@@ -1769,10 +1838,14 @@ class AuthorizationEngine:
         diagnostics: Mapping[str, Any],
     ) -> AuthorizationEvaluationResult:
         secrets = self._collect_secrets(req)
-        redacted_composite = tuple(
-            redact_text(part, known_secrets=secrets) for part in req.composite_key()
+        raw_parts = (req.operation.operation_key(), *req.composite_key())
+        redacted_parts = tuple(redact_text(part, known_secrets=secrets) for part in raw_parts)
+        digests = tuple(
+            "" if red == raw else _secret_digest(raw)
+            for raw, red in zip(raw_parts, redacted_parts)
         )
-        redacted_op_key = redact_text(req.operation.operation_key(), known_secrets=secrets)
+        redacted_op_key, *composite_list = redacted_parts
+        redacted_composite = tuple(composite_list)
         redacted_reason = redact_text(reason, known_secrets=secrets)
         redacted_evidence = redact_structure(dict(evidence), known_secrets=secrets)
         redacted_diag = redact_structure(dict(diagnostics), known_secrets=secrets)
@@ -1795,6 +1868,7 @@ class AuthorizationEngine:
             evidence=redacted_evidence,
             diagnostics=redacted_diag,
             request_url=redacted_url,
+            secret_digests=digests if any(digests) else (),
         )
 
     def evaluate(self, request: AuthorizationEvaluationRequest) -> AuthorizationEvaluationResult:
@@ -1847,9 +1921,7 @@ class AuthorizationEngine:
                 diagnostics={"status_code": obs.status_code},
             )
 
-        if obs.auth_state in (AuthState.AUTH_FAILED, AuthState.EXPIRED) and (
-            request.relationship != ActorRelationship.UNAUTH
-        ):
+        if obs.auth_state in (AuthState.AUTH_FAILED, AuthState.EXPIRED):
             return self._make_result(
                 request,
                 verdict=AuthorizationVerdict.INCONCLUSIVE_AUTH_FAILED,
@@ -1868,6 +1940,20 @@ class AuthorizationEngine:
                 reachability_state=ReachabilityState.REACHABLE,
                 execution_outcome=ExecutionOutcome.UNKNOWN,
                 reason="Actor authentication state is UNKNOWN; failing closed",
+                evidence={},
+                diagnostics={"status_code": obs.status_code},
+            )
+        # 関係・actor・観測の認証状態が食い違う入力は確証に使わない
+        is_unauth = request.relationship == ActorRelationship.UNAUTH
+        expected_auth = AuthState.UNAUTHENTICATED if is_unauth else AuthState.AUTHENTICATED
+        if obs.auth_state != expected_auth or request.actor.is_authenticated == is_unauth:
+            return self._make_result(
+                request,
+                verdict=AuthorizationVerdict.INCONCLUSIVE_UNKNOWN_REASON,
+                expected_policy=expected,
+                reachability_state=ReachabilityState.REACHABLE,
+                execution_outcome=ExecutionOutcome.UNKNOWN,
+                reason="Authentication state contradicts actor relationship; failing closed",
                 evidence={},
                 diagnostics={"status_code": obs.status_code},
             )
@@ -2089,7 +2175,7 @@ class AuthorizationEngine:
         if op.source == "forced_browsing":
             verdict = AuthorizationVerdict.VULNERABLE_FORCED_BROWSING
             reason = "Forced browsing confirmed access to restricted resource outside policy"
-        elif request.relationship == ActorRelationship.UNAUTH or not request.actor.is_authenticated:
+        elif request.relationship == ActorRelationship.UNAUTH:
             verdict = AuthorizationVerdict.VULNERABLE_UNAUTH
             reason = "Unauthenticated access confirmed against authorized control baseline"
         elif request.relationship in (
@@ -2154,6 +2240,7 @@ def dedup_key_for_result(result: AuthorizationEvaluationResult) -> tuple[str, ..
         check_type,
         result.verdict.value,
         *result.composite_key,
+        *result.secret_digests,
     )
 
 
@@ -2182,7 +2269,9 @@ def build_finding_payloads(
             res.verdict.value
         ]
         composite_field_name = json.dumps(
-            (res.operation_key, *res.composite_key), ensure_ascii=False, separators=(",", ":")
+            (res.operation_key, *res.composite_key, *res.secret_digests),
+            ensure_ascii=False,
+            separators=(",", ":"),
         )
         payloads.append({
             "check_type": check_type,

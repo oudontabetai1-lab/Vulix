@@ -21,7 +21,7 @@ Introduce a standalone, pure-Python, zero-network `AuthorizationEngine` service 
 ### 1. Service Boundaries & Dependency Direction
 
 - `wscan/authorization_engine.py` is a pure domain service with **no** network I/O, **no** browser dependency, and **no** dependency on `ScanEngine` or `BaseScanner`.
-- Scanners (`wscan/scanners/privesc.py`, `wscan/scanners/mass_assignment.py`, and future GraphQL/API authorization adapters) depend **on** `AuthorizationEngine` by submitting typed `AuthorizationEvaluationRequest` objects and consuming `AuthorizationEvaluationResult` records.
+- Dependency direction (target state, **not yet implemented**): scanners (`wscan/scanners/privesc.py`, `wscan/scanners/mass_assignment.py`, and future GraphQL/API authorization adapters) will depend **on** `AuthorizationEngine` by submitting typed `AuthorizationEvaluationRequest` objects and consuming `AuthorizationEvaluationResult` records. In Phase 1 no scanner, `ScanEngine`, or CLI path imports this module.
 - This prevents creating a competing parallel scanner engine while unifying verdict semantics, evidence requirements, coverage accounting, and redaction.
 
 ### 2. Integration Interfaces
@@ -31,7 +31,7 @@ Introduce a standalone, pure-Python, zero-network `AuthorizationEngine` service 
 | **Identity / Role Registry** | Supplies `IdentityContext` (`identity_id`, `role`, `tenant_id`, `owner_markers`, `known_secrets`). `owner_markers` (e.g. account handles, org IDs) are kept strictly separate from `known_secrets` (tokens, cookies, PII) so evidence matching never leaks credentials. |
 | **Expected Policy Matrix** | `AuthorizationMatrix` maps `(operation_key, identity/role/unauth, ActorRelationship)` to `ExpectedDecision` (`ALLOW`, `DENY`, `UNKNOWN`). `UNKNOWN` policy never fabricates a vulnerable finding from ungrounded privilege guesses. |
 | **State / Workflow Precondition** | `ResponseObservation.precondition_state` (`MET`, `UNMET`, `UNKNOWN`) separates workflow-state rejections from authorization denials. |
-| **Token Lifecycle / CSRF Recovery** | `ResponseObservation.token_validity` (`VALID`, `EXPIRED`, `MISSING`, `UNKNOWN`) integrates with `wscan/csrf_recovery.py` signals so expired CSRF/anti-forgery tokens are never misclassified as authorization denials. |
+| **Token Lifecycle / CSRF Recovery** | `ResponseObservation.token_validity` (`VALID`, `EXPIRED`, `MISSING`, `UNKNOWN`) is the axis through which `wscan/csrf_recovery.py` signals are intended to flow (wiring is future work, not implemented in Phase 1) so expired CSRF/anti-forgery tokens are never misclassified as authorization denials. |
 | **Common Transport / Discovery** | Deterministic operation extractors normalize OpenAPI/Postman items, HTTP crawl/HAR observations, forced-browsing candidates, and GraphQL operations (without requiring introspection) into `OperationDescriptor`. GraphQL extraction tokenizes documents while skipping comments, single-line strings, and `"""..."""` block strings, parses only top-level operation definitions, extracts `graphql_field`/`operation_id` strictly from the selected operation's own selection set, raises `AuthorizationEngineValidationError` if a requested `operation_name` is absent, and conservatively marks multi-operation documents with an omitted `operation_name` as `is_write=True` if any top-level `mutation` is present. |
 | **Finding / Coverage Evidence** | Adapter helpers (`build_finding_payloads`, `dedup_key_for_result`) emit `Finding`-compatible payloads and deduplication keys aligned with `wscan/scanners/base.py` and `wscan/scanners/privesc.py`, plus `coverage_summary()` aligned with fail-closed coverage accounting. |
 
@@ -40,11 +40,12 @@ Introduce a standalone, pure-Python, zero-network `AuthorizationEngine` service 
 Every evaluation is keyed by a deterministic composite tuple:
 
 ```text
-(operation_id, method, canonical_path_template, identity_id, role, tenant_id, resource_id, action, workflow_state)
+(operation_id, method, canonical_path_template, identity_id, role, tenant_id, resource_id, action, workflow_state, relationship)
 ```
 
 - Operations are **never** filtered out by privileged-looking URL regexes (such as `admin`).
-- Evaluations are **never** deduplicated by URL-only `seen` sets; the same path template evaluated under different methods, identities, roles, tenants, resource IDs, actions, or workflow states remains distinct.
+- Evaluations are **never** deduplicated by URL-only `seen` sets; the same path template evaluated under different methods, identities, roles, tenants, resource IDs, actions, workflow states, or relationships remains distinct.
+- Displayed key components are redacted. When a component contains a known secret, the result also carries a non-reversible keyed digest (process-local HMAC) of the raw component, and the Finding dedup key includes it, so distinct secret-bearing identities never collapse into one finding while the raw value is never emitted.
 
 ### 4. Independent Observation Axes & Explicit Verdicts
 
@@ -73,13 +74,14 @@ These resolve into an explicit `AuthorizationVerdict`:
   - `INCONCLUSIVE_AUTH_FAILED`
   - `INCONCLUSIVE_SOFT_404_OR_SHELL`
   - `INCONCLUSIVE_UNKNOWN_REASON`
-  - `OUT_OF_POLICY_EVIDENCE` (policy is `UNKNOWN` or control baseline is missing/invalid)
+  - `OUT_OF_POLICY_EVIDENCE` (policy is `UNKNOWN`, or expected `ALLOW` is satisfied without excessive properties). A missing or invalid control baseline yields `INCONCLUSIVE_UNKNOWN_REASON`, not `OUT_OF_POLICY_EVIDENCE`.
 
 ### 5. Non-Negative & Fail-Closed Axis Invariants
 
 - Token expiry, authentication failure, unmet workflow preconditions, soft-404 / SPA-shell / login-page HTTP 200 responses, HTTP `3xx` redirects, ambiguous HTTP `4xx`/`5xx` statuses (`400`, `409`, `429`, or `404` without explicit authorization-denial semantics), or unknown rejection reasons **must never** be recorded as `DENIED_CONFIRMED` and **must never** be promoted to a vulnerable verdict.
 - **Control Baseline Required for Confirmed Negatives**: `DENIED_CONFIRMED` on HTTP `401`, `403`, or `404` requires a valid passing `control_observation` (`200 <= status_code < 300`, `AuthState.AUTHENTICATED`, `TokenValidity.VALID`, `PreconditionState.MET`, non-shell). Missing or invalid controls always yield `INCONCLUSIVE_UNKNOWN_REASON`.
-- **Fail-Closed on `UNKNOWN` Axes**: `TokenValidity.UNKNOWN`, `PreconditionState.UNKNOWN`, or `AuthState.UNKNOWN` always fail closed to `INCONCLUSIVE_UNKNOWN_REASON` (never `VULNERABLE_*` or `DENIED_CONFIRMED`). `AuthState.UNAUTHENTICATED` remains valid specifically when `relationship == ActorRelationship.UNAUTH`.
+- **Fail-Closed on `UNKNOWN` Axes**: `TokenValidity.UNKNOWN`, `PreconditionState.UNKNOWN`, or `AuthState.UNKNOWN` always fail closed to `INCONCLUSIVE_UNKNOWN_REASON` (never `VULNERABLE_*` or `DENIED_CONFIRMED`). Omitted `ResponseObservation` axes default to `UNKNOWN`; callers must state authenticated/valid/met explicitly.
+- **Fail-Closed on Contradictory Axes**: `AUTH_FAILED` / `EXPIRED` yield `INCONCLUSIVE_AUTH_FAILED` for every relationship. `relationship == UNAUTH` requires `AuthState.UNAUTHENTICATED` and an actor with `is_authenticated=False`; every other relationship requires `AuthState.AUTHENTICATED` and an authenticated actor. Any mismatch yields `INCONCLUSIVE_UNKNOWN_REASON`.
 - Batch evaluation (`evaluate_batch`) evaluates **all** submitted candidates without stopping at the first finding, returning every confirmed finding alongside every inconclusive coverage record.
 
 ### 6. Write Safety Contract
@@ -99,7 +101,9 @@ These resolve into an explicit `AuthorizationVerdict`:
   2. A valid authorized control/baseline observation (`200 <= status_code < 300`, `AuthState.AUTHENTICATED`, `TokenValidity.VALID`, `PreconditionState.MET`, and non-shell), and
   3. Concrete structured resource evidence (exact object ID match in `observed_object_ids` or `json_payload`, owner marker match, sensitive/excessive schema property diff, GraphQL field data, or confirmed state delta) — never raw substring containment, HTTP status code, or content-length similarity alone.
 - `build_finding_payloads` emits exact `wscan.scanners.base.Finding(**payload)` keyword dictionaries (`check_type`, `severity`, `url`, `field_name`, `payload`, `evidence`, `confidence`, `evidence_type`, `evidence_details`, `cvss_score_override`, `cvss_vector_override`), encoding the redacted composite key into `field_name` so `wscan.scanners.base.finding_dedup_key` preserves full composite identity across distinct actors, tenants, roles, resources, and workflow states.
-- All serialized outputs — including `composite_key`, `operation_key`, `request_url`, `reason`, `evidence`, `diagnostics`, `to_dict()`, and `to_json(allow_nan=False)` — redact full-line credential headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`, `X-CSRF-Token`, `X-XSRF-Token`), carrier-derived header/URL secrets, URL userinfo and query parameters, and caller-declared `known_secrets` / PII values without mutating caller inputs.
+- All serialized outputs — including `composite_key`, `operation_key`, `request_url`, `reason`, `evidence`, `diagnostics`, `to_dict()`, and `to_json(allow_nan=False)` — redact full-line credential headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`, `X-CSRF-Token`, `X-XSRF-Token`), carrier-derived header/URL secrets, URL userinfo, query parameters, and fragment (raw and decoded spellings), and caller-declared `known_secrets` / PII values without mutating caller inputs.
+- Input dataclasses exclude secret-bearing fields (`known_secrets`, observation headers/bodies, request URL, object identifiers) from `repr`, and validation errors never echo raw input keys or string values.
+- Resource limits: URL length 8,192, at most 4 URL decode rounds (deeper encodings are rejected as input errors), `redact_text` input 65,536 characters (longer input is fully redacted), GraphQL documents 100,000 characters / 20,000 tokens. Unterminated GraphQL strings, unclosed or missing selection sets, and documents without any operation are input errors.
 
 ## Migration Path
 
