@@ -33,6 +33,7 @@ tests/test_agent_auth_claim_label.py # excluded from required CI selection
 tests/test_agent_auth_secrets.py # excluded from required CI selection
 tests/test_agent_browser_cancellation.py # excluded from required CI selection
 tests/test_agent_browser_lifecycle.py # excluded from required CI selection
+tests/test_authorization_engine.py # excluded from required CI selection
 tests/test_agent_eval_emitters.py # excluded from required CI selection
 tests/test_agent_eval_runner.py # excluded from required CI selection
 tests/test_agent_failure_integrity.py # excluded from required CI selection

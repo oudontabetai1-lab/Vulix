@@ -1,0 +1,102 @@
+# Architecture Decision Record: Independent Authorization Engine
+
+## Status
+
+Accepted (Phase 1: Pure deterministic foundation, typed contracts, and adapter helpers)
+
+## Context
+
+Access-control defects — Broken Object Level Authorization (BOLA / IDOR), Broken Function Level Authorization (BFLA / vertical privilege escalation), Broken Object Property Level Authorization (BOPLA / excessive data exposure and mass assignment), unauthenticated access, and forced browsing — cannot be reliably evaluated by ad-hoc URL regex heuristics or HTTP status/length comparisons alone.
+
+Existing privilege-escalation scanning (`wscan/scanners/privesc.py`) couples HTTP transport, URL-name heuristics (`PROTECTED_PATH_RE`), and inline response comparison. This creates three structural gaps:
+
+1. **False negatives on normal API paths**: Filtering by privileged-looking path segments (such as `admin`) skips standard object-level API routes like `/api/v1/orders/{order_id}` or GraphQL resolvers.
+2. **False positives on HTTP 200 shells**: Comparing only status codes or response lengths misclassifies login pages, SPA fallback shells, and soft-404 responses as authorized resource access.
+3. **False negatives in coverage reporting**: Treating CSRF token expiry, authentication expiry, unmet workflow preconditions, or unknown denial reasons as clean authorization denials hides untested surfaces.
+
+## Decision
+
+Introduce a standalone, pure-Python, zero-network `AuthorizationEngine` service in `wscan/authorization_engine.py` that acts as the single deterministic evaluation contract shared across Normal, Agent, Hybrid, and manual differential workflows.
+
+### 1. Service Boundaries & Dependency Direction
+
+- `wscan/authorization_engine.py` is a pure domain service with **no** network I/O, **no** browser dependency, and **no** dependency on `ScanEngine` or `BaseScanner`.
+- Scanners (`wscan/scanners/privesc.py`, `wscan/scanners/mass_assignment.py`, and future GraphQL/API authorization adapters) depend **on** `AuthorizationEngine` by submitting typed `AuthorizationEvaluationRequest` objects and consuming `AuthorizationEvaluationResult` records.
+- This prevents creating a competing parallel scanner engine while unifying verdict semantics, evidence requirements, coverage accounting, and redaction.
+
+### 2. Integration Interfaces
+
+| Subsystem | Integration Contract |
+|---|---|
+| **Identity / Role Registry** | Supplies `IdentityContext` (`identity_id`, `role`, `tenant_id`, `owner_markers`, `known_secrets`). `owner_markers` (e.g. account handles, org IDs) are kept strictly separate from `known_secrets` (tokens, cookies, PII) so evidence matching never leaks credentials. |
+| **Expected Policy Matrix** | `AuthorizationMatrix` maps `(operation_key, identity/role/unauth, ActorRelationship)` to `ExpectedDecision` (`ALLOW`, `DENY`, `UNKNOWN`). `UNKNOWN` policy never fabricates a vulnerable finding from ungrounded privilege guesses. |
+| **State / Workflow Precondition** | `ResponseObservation.precondition_state` (`MET`, `UNMET`, `UNKNOWN`) separates workflow-state rejections from authorization denials. |
+| **Token Lifecycle / CSRF Recovery** | `ResponseObservation.token_validity` (`VALID`, `EXPIRED`, `MISSING`, `UNKNOWN`) integrates with `wscan/csrf_recovery.py` signals so expired CSRF/anti-forgery tokens are never misclassified as authorization denials. |
+| **Common Transport / Discovery** | Deterministic operation extractors normalize OpenAPI/Postman items, HTTP crawl/HAR observations, forced-browsing candidates, and GraphQL operations (without requiring introspection) into `OperationDescriptor`. |
+| **Finding / Coverage Evidence** | Adapter helpers (`build_finding_payloads`, `dedup_key_for_result`) emit `Finding`-compatible payloads and deduplication keys aligned with `wscan/scanners/base.py` and `wscan/scanners/privesc.py`, plus `coverage_summary()` aligned with fail-closed coverage accounting. |
+
+### 3. Stable Composite Key
+
+Every evaluation is keyed by a deterministic composite tuple:
+
+```text
+(operation_id, method, canonical_path_template, identity_id, role, tenant_id, resource_id, action, workflow_state)
+```
+
+- Operations are **never** filtered out by privileged-looking URL regexes (such as `admin`).
+- Evaluations are **never** deduplicated by URL-only `seen` sets; the same path template evaluated under different methods, identities, roles, tenants, resource IDs, actions, or workflow states remains distinct.
+
+### 4. Independent Observation Axes & Explicit Verdicts
+
+`AuthorizationEngine` evaluates six independent axes:
+
+1. `expected_policy` (`ALLOW`, `DENY`, `UNKNOWN`)
+2. `auth_state` (`AUTHENTICATED`, `UNAUTHENTICATED`, `AUTH_FAILED`, `EXPIRED`, `UNKNOWN`)
+3. `token_validity` (`VALID`, `EXPIRED`, `MISSING`, `UNKNOWN`)
+4. `precondition_state` (`MET`, `UNMET`, `UNKNOWN`)
+5. `reachability_state` (`REACHABLE`, `SOFT_404_OR_SHELL`, `UNREACHABLE`, `UNKNOWN`)
+6. `execution_outcome` (`ALLOWED`, `DENIED`, `ERROR`, `UNKNOWN`)
+
+These resolve into an explicit `AuthorizationVerdict`:
+
+- **Confirmed Vulnerabilities**:
+  - `VULNERABLE_BOLA` — Horizontal or cross-tenant object-level unauthorized access with control baseline and concrete object/owner/state proof.
+  - `VULNERABLE_BFLA` — Vertical function-level unauthorized execution by a lower-privilege identity confirmed against control baseline and policy.
+  - `VULNERABLE_BOPLA` — Excessive property exposure (schema/property diff against authorized baseline) or confirmed unauthorized property mutation.
+  - `VULNERABLE_UNAUTH` — Unauthenticated access to a protected operation confirmed against an authorized control baseline and concrete evidence.
+  - `VULNERABLE_FORCED_BROWSING` — Discovered non-public resource confirmed accessible outside policy after passing the soft-404 / SPA-shell / login-page filter and control baseline check.
+- **Confirmed Negative**:
+  - `DENIED_CONFIRMED` — Explicit authorization denial with valid authentication, valid CSRF/anti-forgery token, met workflow precondition, and known denial reason.
+- **Inconclusive / Untested (Non-Negative Invariant)**:
+  - `INCONCLUSIVE_TOKEN_EXPIRED`
+  - `INCONCLUSIVE_PRECONDITION_UNMET`
+  - `INCONCLUSIVE_AUTH_FAILED`
+  - `INCONCLUSIVE_SOFT_404_OR_SHELL`
+  - `INCONCLUSIVE_UNKNOWN_REASON`
+  - `OUT_OF_POLICY_EVIDENCE` (policy is `UNKNOWN` or control baseline is missing/invalid)
+
+### 5. Non-Negative Invariant
+
+Token expiry, authentication failure, unmet workflow preconditions, soft-404 / SPA-shell / login-page HTTP 200 responses, or unknown rejection reasons **must never** be recorded as `DENIED_CONFIRMED` and **must never** be promoted to a vulnerable verdict. They are always recorded in coverage as inconclusive/untested.
+
+Similarly, batch evaluation (`evaluate_batch`) evaluates **all** submitted candidates without stopping at the first finding, returning every confirmed finding alongside every inconclusive coverage record.
+
+### 6. Write Safety Contract
+
+- Read-only operations (`GET`, `HEAD`) are default-eligible for differential authorization checks.
+- Write/mutating operations (`POST`, `PUT`, `PATCH`, `DELETE`, or GraphQL mutations) are **blocked by default** unless an explicit `WriteSafetyPolicy` grants:
+  - `allow_write=True`
+  - A non-empty `test_data_marker` identifying dedicated test data
+  - A non-empty `cleanup_contract` describing rollback/cleanup responsibility
+  - A positive `request_budget`
+- Property-level write mutation planning (`plan_bopla_mutations`) generates single-property mutation candidates (one `readonly`/`owner`/`admin` field mutated at a time) strictly gated by `WriteSafetyPolicy`, designed to integrate with `wscan/scanners/mass_assignment.py`.
+
+### 7. Evidence & Redaction Invariants
+
+- Vulnerability confirmation requires both a valid authorized control/baseline observation (for horizontal/vertical/unauth/forced-browsing disclosure) and concrete resource evidence (`owner_marker_match`, `target_object_id_match`, `sensitive_schema_fields_exposed`, or `state_delta_confirmed`). HTTP status code or content-length similarity alone is never sufficient.
+- All outputs (`reason`, `evidence`, `diagnostics`, `to_dict()`, `to_json(allow_nan=False)`) redact full-line credential headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`, `X-CSRF-Token`, `X-XSRF-Token`), URL userinfo and query parameters, and caller-declared `known_secrets` / PII values without mutating caller inputs.
+
+## Migration Path
+
+- **Phase 1 (Current)**: Pure deterministic `AuthorizationEngine`, typed models, operation extractors, type-preserving ID swapper, soft-404/SPA/login classifier, BOPLA property diff & gated write mutation planner, redaction, coverage summary, and non-breaking `privesc`/Finding adapter helpers. Existing `wscan/scanners/privesc.py` behavior and tests remain untouched.
+- **Phase 2 (Follow-up)**: Wire live HTTP/GraphQL transport adapters in `wscan/scanners/privesc.py` and `wscan/scanners/mass_assignment.py` to submit `AuthorizationEvaluationRequest`s to `AuthorizationEngine`, replacing ad-hoc URL regex filtering and inline status/length heuristics while preserving Finding compatibility.
