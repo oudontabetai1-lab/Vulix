@@ -24,6 +24,13 @@
       return null;
     }
   })() : null);
+  const STATE_CONSISTENCY = global.VulixStateConsistency || (typeof require === 'function' && typeof process !== 'undefined' ? (function () {
+    try {
+      return require(process.cwd() + '/templates/ui/state-consistency.js');
+    } catch (_) {
+      return null;
+    }
+  })() : null);
   const SCHEMA_VERSION = '1.0.0';
   const MANIFEST_KIND = 'settings_schema';
 
@@ -2713,10 +2720,269 @@
       // Build byte-for-byte equivalent payload
       const payload = buildScanPayload(currentMode, { document: doc });
 
-      if (typeof options.onStartScan === 'function') {
-        options.onStartScan(payload);
-      }
+      executeStartScan(payload);
     });
+
+    const consistencyMod = options.stateConsistency || global.VulixStateConsistency || STATE_CONSISTENCY;
+    const startScanHandshake = consistencyMod && typeof consistencyMod.createStartScanHandshake === 'function'
+      ? consistencyMod.createStartScanHandshake({
+        timeoutMs: options.startTimeoutMs || 10000,
+        requireScanId: options.requireScanId !== false,
+      })
+      : null;
+
+    function getOrCreateStartErrorEl() {
+      let errBox = typeof doc.getElementById === 'function' ? doc.getElementById('setupStartError') : null;
+      if (!errBox && typeof container.querySelector === 'function') {
+        errBox = container.querySelector('#setupStartError');
+      }
+      if (!errBox) {
+        errBox = doc.createElement('div');
+        errBox.id = 'setupStartError';
+        errBox.className = 'setup-start-error ui-status error';
+        errBox.setAttribute('role', 'alert');
+        errBox.hidden = true;
+        if (header.parentNode && typeof header.parentNode.insertBefore === 'function') {
+          header.parentNode.insertBefore(errBox, header.nextSibling);
+        } else {
+          root.appendChild(errBox);
+        }
+      }
+      return errBox;
+    }
+
+    function showStartError(text) {
+      const errBox = getOrCreateStartErrorEl();
+      errBox.textContent = text || '';
+      errBox.hidden = !text;
+    }
+
+    function clearStartError() {
+      const errBox = (typeof doc.getElementById === 'function' ? doc.getElementById('setupStartError') : null) ||
+        (typeof container.querySelector === 'function' ? container.querySelector('#setupStartError') : null);
+      if (errBox) {
+        errBox.textContent = '';
+        errBox.hidden = true;
+      }
+    }
+
+    function navigateOnAccepted(targetRoute, scanId) {
+      if (typeof options.onNavigate === 'function') {
+        options.onNavigate(targetRoute, scanId);
+        return;
+      }
+      const loc = options.location || (doc && doc.defaultView && doc.defaultView.location) || (global && global.location) || null;
+      if (loc) {
+        loc.hash = targetRoute;
+      }
+    }
+
+    function setStartButtonBusy(busy) {
+      startBtn.disabled = Boolean(busy);
+      if (busy) {
+        startBtn.setAttribute('aria-busy', 'true');
+      } else if (typeof startBtn.removeAttribute === 'function') {
+        startBtn.removeAttribute('aria-busy');
+      }
+    }
+
+    function applyHandshakeFailure(snap, prefix) {
+      setStartButtonBusy(false);
+      const msg = (snap && snap.error && snap.error.message) || 'スキャンを開始できませんでした。';
+      showStartError(prefix ? `${prefix}: ${msg}` : msg);
+    }
+
+    function executeStartScan(payload) {
+      if (startScanHandshake && startScanHandshake.isInFlight()) {
+        return false;
+      }
+
+      // Synchronous custom callback compatibility when no async/API start path is wired
+      if (typeof options.onStartScan === 'function' && !options.startScanRequest) {
+        if (!startScanHandshake) {
+          options.onStartScan(payload);
+          return true;
+        }
+        clearStartError();
+        const begun = startScanHandshake.beginRequest();
+        if (!begun.allowed) return false;
+        setStartButtonBusy(true);
+
+        const controller = {
+          accept: (resp) => {
+            const snap = startScanHandshake.accept(resp);
+            setStartButtonBusy(false);
+            if (snap.canNavigate) {
+              clearStartError();
+            } else {
+              applyHandshakeFailure(snap);
+            }
+            return snap;
+          },
+          reject: (reason) => {
+            const snap = startScanHandshake.reject(reason);
+            applyHandshakeFailure(snap, 'スキャン開始が拒否されました');
+            return snap;
+          },
+          fail: (reason) => {
+            const snap = startScanHandshake.fail(reason);
+            applyHandshakeFailure(snap);
+            return snap;
+          },
+          timeout: (reason) => {
+            const snap = startScanHandshake.timeout(reason);
+            applyHandshakeFailure(snap);
+            return snap;
+          },
+          disconnect: (reason) => {
+            const snap = startScanHandshake.disconnect(reason);
+            applyHandshakeFailure(snap);
+            return snap;
+          },
+          reset: () => {
+            setStartButtonBusy(false);
+            return startScanHandshake.reset();
+          },
+        };
+
+        let result;
+        try {
+          result = options.onStartScan(payload, controller);
+        } catch (err) {
+          controller.fail(err && err.message ? err.message : 'スキャン開始処理中にエラーが発生しました。');
+          return false;
+        }
+
+        if (result && typeof result.then === 'function') {
+          result.then((res) => {
+            if (!startScanHandshake.isInFlight()) return;
+            if (res && typeof res === 'object' && (res.ok === false || res.rejected || (typeof res.status === 'number' && res.status >= 400))) {
+              controller.reject(res);
+              return;
+            }
+            const snap = controller.accept(res);
+            if (snap.canNavigate && options.navigateOnAccept !== false) {
+              navigateOnAccepted(snap.targetRoute, snap.scanId);
+            }
+          }, (err) => {
+            if (!startScanHandshake.isInFlight()) return;
+            controller.fail(err && err.message ? err.message : String(err));
+          });
+          return true;
+        }
+
+        // Legacy synchronous onStartScan(payload) callers settle immediately unless they keep controller in-flight
+        if (startScanHandshake.isInFlight() && options.onStartScan.length < 2) {
+          setStartButtonBusy(false);
+          startScanHandshake.reset();
+        }
+        return true;
+      }
+
+      // Managed handshake path (startScanRequest or options.api.post('/api/v1/scan'))
+      const wsDisconnected = typeof options.isTransportConnected === 'function' && !options.isTransportConnected();
+      if (startScanHandshake) {
+        const begun = startScanHandshake.beginRequest({
+          wsConnected: !wsDisconnected,
+          onTimeout: (snap) => {
+            applyHandshakeFailure(snap);
+          },
+        });
+        if (!begun.allowed) {
+          if (begun.blockedReason === 'ws_disconnected') {
+            applyHandshakeFailure(begun);
+          }
+          return false;
+        }
+      } else if (wsDisconnected) {
+        showStartError('WebSocket未接続。スキャンを開始できませんでした。');
+        return false;
+      }
+
+      clearStartError();
+      setStartButtonBusy(true);
+
+      const performRequest = typeof options.startScanRequest === 'function'
+        ? () => Promise.resolve().then(() => options.startScanRequest(payload))
+        : (options.api && typeof options.api.post === 'function'
+          ? () => Promise.resolve().then(() => options.api.post(options.scanEndpoint || '/api/v1/scan', { config: payload }))
+          : null);
+
+      if (!performRequest) {
+        if (startScanHandshake) {
+          const snap = startScanHandshake.disconnect('スキャン開始クライアントが接続されていません。');
+          applyHandshakeFailure(snap);
+        } else {
+          setStartButtonBusy(false);
+          showStartError('スキャン開始クライアントが接続されていません。');
+        }
+        return false;
+      }
+
+      performRequest().then((res) => {
+        if (startScanHandshake && !startScanHandshake.isInFlight()) return;
+        const isApiFailure = !res || res.ok === false || res.rejected === true ||
+          (typeof res.status === 'number' && res.status >= 400) ||
+          (typeof res.httpStatus === 'number' && res.httpStatus >= 400);
+        if (isApiFailure) {
+          const errPayload = res && typeof res === 'object'
+            ? {
+              httpStatus: typeof res.httpStatus === 'number' ? res.httpStatus : (typeof res.status === 'number' ? res.status : null),
+              message: res.errorMessage || res.message || (res.data && (res.data.error || res.data.message)) || res.error || '',
+              code: res.kind || res.code || '',
+            }
+            : 'スキャン開始リクエストが拒否されました。';
+          if (startScanHandshake) {
+            const kind = res && res.kind;
+            const snap = (kind === 'network_error' || (errPayload.httpStatus && errPayload.httpStatus >= 500))
+              ? startScanHandshake.fail(errPayload)
+              : startScanHandshake.reject(errPayload);
+            applyHandshakeFailure(snap, snap.state === 'rejected' ? 'スキャン開始が拒否されました' : '');
+          } else {
+            setStartButtonBusy(false);
+            showStartError(typeof errPayload === 'string' ? errPayload : (errPayload.message || 'スキャン開始に失敗しました。'));
+          }
+          return;
+        }
+
+        const body = (res && typeof res.data === 'object' && res.data !== null) ? res.data : res;
+        if (startScanHandshake) {
+          const snap = startScanHandshake.accept(body);
+          setStartButtonBusy(false);
+          if (snap.canNavigate) {
+            clearStartError();
+            if (typeof options.onScanAccepted === 'function') {
+              options.onScanAccepted(snap.scanId, snap);
+            }
+            navigateOnAccepted(snap.targetRoute, snap.scanId);
+          } else {
+            applyHandshakeFailure(snap);
+          }
+        } else {
+          setStartButtonBusy(false);
+          clearStartError();
+          const rawId = body && (body.scanId || body.scan_id);
+          const route = rawId ? `#/monitor?scan=${encodeURIComponent(String(rawId))}` : '#/monitor';
+          navigateOnAccepted(route, rawId || null);
+        }
+      }, (err) => {
+        if (startScanHandshake && !startScanHandshake.isInFlight()) return;
+        const msg = err && err.message ? err.message : 'スキャン開始リクエストに失敗しました。';
+        if (startScanHandshake) {
+          const isTimeout = /timeout|timed\s*out|タイムアウト/i.test(msg);
+          const isDisc = /disconnect|websocket|closed|未接続/i.test(msg);
+          const snap = isTimeout
+            ? startScanHandshake.timeout(msg)
+            : (isDisc ? startScanHandshake.disconnect(msg) : startScanHandshake.fail(msg));
+          applyHandshakeFailure(snap);
+        } else {
+          setStartButtonBusy(false);
+          showStartError(msg);
+        }
+      });
+
+      return true;
+    }
 
     // ─── Readiness / Preflight On-Demand Handlers ─────────────────
     let lastPreflightPayload = null;
@@ -3041,6 +3307,12 @@
       updatePrelaunchSummary: updatePrelaunchSummary,
       getPrelaunchState: () => currentPrelaunchState,
       markConfigDirty: handleConfigChange,
+      getHandshakeState: () => (startScanHandshake ? startScanHandshake.getState() : null),
+      resetHandshake: () => {
+        setStartButtonBusy(false);
+        clearStartError();
+        return startScanHandshake ? startScanHandshake.reset() : null;
+      },
     };
   }
 

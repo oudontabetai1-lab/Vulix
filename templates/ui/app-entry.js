@@ -823,6 +823,9 @@
         clearMessage();
         clearSetupError();
         setupSurface._scanStartInFlight = false;
+        if (setupSurface._setupInstance && typeof setupSurface._setupInstance.resetHandshake === 'function') {
+          setupSurface._setupInstance.resetHandshake();
+        }
         const existingBtn = getSetupStartBtn();
         if (existingBtn) existingBtn.disabled = false;
         setupSurface.hidden = false;
@@ -861,7 +864,7 @@
             }
           });
         },
-        onStartScan: (config) => {
+        onStartScan: (config, handshakeCtrl) => {
           if (setupSurface && setupSurface._scanStartInFlight) return;
           if (setupSurface) setupSurface._scanStartInFlight = true;
           const startBtn = getSetupStartBtn();
@@ -881,6 +884,9 @@
                 const btn = getSetupStartBtn();
                 if (btn) btn.disabled = false;
                 clearSetupError();
+                if (handshakeCtrl && typeof handshakeCtrl.accept === 'function') {
+                  handshakeCtrl.accept({ status: 'accepted', scanId: scanId || '' });
+                }
                 if (scanId) {
                   renderScanStatusBar({ scan_id: scanId, status: 'scanning' });
                 }
@@ -888,11 +894,20 @@
               },
               onRejected: (rejectionMsg) => {
                 resetInFlight();
-                showSetupError(`スキャン開始が拒否されました: ${rejectionMsg || ''}`);
-                context.textContent = `スキャン開始拒否: ${rejectionMsg || ''}`;
+                if (handshakeCtrl && typeof handshakeCtrl.reject === 'function') {
+                  handshakeCtrl.reject(rejectionMsg || '');
+                }
+                const safeMsg = global.VulixStateConsistency && typeof global.VulixStateConsistency.redactDiagnosticText === 'function'
+                  ? global.VulixStateConsistency.redactDiagnosticText(rejectionMsg || '')
+                  : (rejectionMsg || '');
+                showSetupError(`スキャン開始が拒否されました: ${safeMsg}`);
+                context.textContent = `スキャン開始拒否: ${safeMsg}`;
               },
               onTimeout: () => {
                 resetInFlight();
+                if (handshakeCtrl && typeof handshakeCtrl.timeout === 'function') {
+                  handshakeCtrl.timeout();
+                }
                 showSetupError('スキャン開始リクエストがタイムアウトしました。');
                 context.textContent = 'スキャン開始タイムアウト';
               },
@@ -925,6 +940,9 @@
 
             if (!started) {
               resetInFlight();
+              if (handshakeCtrl && typeof handshakeCtrl.disconnect === 'function') {
+                handshakeCtrl.disconnect('WebSocket未接続。スキャンを開始できませんでした。');
+              }
               showSetupError('WebSocket未接続。スキャンを開始できませんでした。');
               context.textContent = 'WebSocket未接続';
               return;
@@ -934,6 +952,7 @@
       }).then((ok) => {
         if (activeScope !== scope || registry.getActiveId() !== 'setup') return;
         if (ok && setupSurface) {
+          if (typeof ok === 'object') setupSurface._setupInstance = ok;
           clearMessage();
           clearSetupError();
           setupSurface._scanStartInFlight = false;
