@@ -127,6 +127,7 @@ tests/test_deserialization_false_confirm.py # excluded from required CI selectio
 tests/test_design_system_contract.py # excluded from required CI selection
 tests/test_detection_accuracy.py # excluded from required CI selection
 tests/test_detection_evidence.py # excluded from required CI selection
+tests/test_detection_gate.py # excluded from required CI selection
 tests/test_direct_http_auth_headers.py # excluded from required CI selection
 tests/test_directory_artifacts.py # excluded from required CI selection
 tests/test_dispatch_facade.py # excluded from required CI selection
