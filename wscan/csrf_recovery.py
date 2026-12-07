@@ -1157,6 +1157,10 @@ def reconstruct_request_with_token(
 
     All non-token headers, form fields, JSON fields, and cookies are preserved.
     """
+    if not isinstance(request, ProbeRequest):
+        raise CsrfRecoveryValidationError(
+            f"request must be ProbeRequest, got {type(request).__name__}"
+        )
     _validate_str(new_token_value, "new_token_value", allow_empty=False)
     headers = dict(request.headers)
     form_fields = dict(request.form_fields)
@@ -1191,6 +1195,32 @@ def reconstruct_request_with_token(
         server_applied_state=request.server_applied_state,
         idempotency_evidence=request.idempotency_evidence,
     )
+
+
+def _collect_request_secrets(
+    request: ProbeRequest,
+    old_token_value: str = "",
+) -> list[str]:
+    """Collect known secret values from old_token_value and request token carriers."""
+    secrets: list[str] = []
+    if old_token_value:
+        secrets.append(old_token_value)
+    for v in request.cookies.values():
+        if isinstance(v, str) and v:
+            secrets.append(v)
+
+    target_names = {request.token_name.lower()}
+    if request.cookie_token_name:
+        target_names.add(request.cookie_token_name.lower())
+
+    for mapping in (request.headers, request.form_fields, request.json_body or {}):
+        for k, v in mapping.items():
+            if not isinstance(v, str) or not v:
+                continue
+            low_k = str(k).lower()
+            if low_k in target_names or "csrf" in low_k or "xsrf" in low_k:
+                secrets.append(v)
+    return secrets
 
 
 class CsrfRecoveryCoordinator:
@@ -1244,12 +1274,13 @@ class CsrfRecoveryCoordinator:
             evidence.sent_token_ref
             or (derive_token_ref_id(old_token_value) if old_token_value else "")
         )
-        secrets_to_redact: list[str] = []
-        if old_token_value:
-            secrets_to_redact.append(old_token_value)
-        for v in request.cookies.values():
-            if v:
-                secrets_to_redact.append(str(v))
+        secrets_to_redact = _collect_request_secrets(request, old_token_value)
+
+        def _safe_probe_id() -> str:
+            return _sanitize_free_text(request.probe_id, secrets=secrets_to_redact)
+
+        def _safe_reason(text: str) -> str:
+            return _sanitize_free_text(text, secrets=secrets_to_redact)
 
         classification = classify_token_failure(evidence)
         decision = evaluate_retry_eligibility(
@@ -1272,13 +1303,13 @@ class CsrfRecoveryCoordinator:
 
         if not decision.eligible:
             return RecoveryOutcome(
-                probe_id=request.probe_id,
+                probe_id=_safe_probe_id(),
                 recovered=False,
                 action=decision.action,
                 category=classification.category,
                 coverage_status=decision.coverage_status,
                 attempts_used=self.budget.probe_attempts(request.probe_id),
-                reason=decision.reason,
+                reason=_safe_reason(decision.reason),
                 wait_seconds=decision.wait_seconds,
                 old_token_ref=old_ref,
                 diagnostics=sanitize_audit_payload(base_diag, secrets=secrets_to_redact),
@@ -1289,13 +1320,13 @@ class CsrfRecoveryCoordinator:
         )
         if not consumed:
             return RecoveryOutcome(
-                probe_id=request.probe_id,
+                probe_id=_safe_probe_id(),
                 recovered=False,
                 action=RecoveryAction.BUDGET_EXHAUSTED,
                 category=classification.category,
                 coverage_status=CoverageStatus.UNTESTED,
                 attempts_used=self.budget.probe_attempts(request.probe_id),
-                reason=consume_reason,
+                reason=_safe_reason(consume_reason),
                 old_token_ref=old_ref,
                 diagnostics=sanitize_audit_payload(base_diag, secrets=secrets_to_redact),
             )
@@ -1308,13 +1339,13 @@ class CsrfRecoveryCoordinator:
         except Exception as exc:
             base_diag["refresh_error"] = type(exc).__name__
             return RecoveryOutcome(
-                probe_id=request.probe_id,
+                probe_id=_safe_probe_id(),
                 recovered=False,
                 action=RecoveryAction.REFRESH_FAILED,
                 category=classification.category,
                 coverage_status=CoverageStatus.UNTESTED,
                 attempts_used=self.budget.probe_attempts(request.probe_id),
-                reason=f"refresh_exception:{type(exc).__name__}",
+                reason=_safe_reason(f"refresh_exception:{type(exc).__name__}"),
                 wait_seconds=decision.wait_seconds,
                 old_token_ref=old_ref,
                 diagnostics=sanitize_audit_payload(base_diag, secrets=secrets_to_redact),
@@ -1322,7 +1353,7 @@ class CsrfRecoveryCoordinator:
 
         if refreshed is None or not isinstance(refreshed, RefreshedToken):
             return RecoveryOutcome(
-                probe_id=request.probe_id,
+                probe_id=_safe_probe_id(),
                 recovered=False,
                 action=RecoveryAction.REFRESH_FAILED,
                 category=classification.category,
@@ -1341,13 +1372,13 @@ class CsrfRecoveryCoordinator:
         if not binding_ok:
             base_diag["refreshed_binding"] = refreshed.binding.to_dict()
             return RecoveryOutcome(
-                probe_id=request.probe_id,
+                probe_id=_safe_probe_id(),
                 recovered=False,
                 action=RecoveryAction.BLOCKED_SESSION_MISMATCH,
                 category=classification.category,
                 coverage_status=CoverageStatus.INCONCLUSIVE,
                 attempts_used=self.budget.probe_attempts(request.probe_id),
-                reason=binding_reason,
+                reason=_safe_reason(binding_reason),
                 wait_seconds=decision.wait_seconds,
                 old_token_ref=old_ref,
                 new_token_ref=new_ref,
@@ -1356,7 +1387,7 @@ class CsrfRecoveryCoordinator:
 
         if old_ref and new_ref == old_ref:
             return RecoveryOutcome(
-                probe_id=request.probe_id,
+                probe_id=_safe_probe_id(),
                 recovered=False,
                 action=RecoveryAction.TOKEN_UNCHANGED,
                 category=classification.category,
@@ -1379,7 +1410,7 @@ class CsrfRecoveryCoordinator:
         )
         if replay_result.succeeded:
             return RecoveryOutcome(
-                probe_id=request.probe_id,
+                probe_id=_safe_probe_id(),
                 recovered=True,
                 action=RecoveryAction.RECOVERED,
                 category=classification.category,
@@ -1393,12 +1424,11 @@ class CsrfRecoveryCoordinator:
                 diagnostics=sanitize_audit_payload(base_diag, secrets=secrets_to_redact),
             )
 
-        sanitized_replay_reason = _sanitize_free_text(
-            replay_result.reason or "replay_rejected_after_refresh",
-            secrets=secrets_to_redact,
+        sanitized_replay_reason = _safe_reason(
+            replay_result.reason or "replay_rejected_after_refresh"
         )
         return RecoveryOutcome(
-            probe_id=request.probe_id,
+            probe_id=_safe_probe_id(),
             recovered=False,
             action=RecoveryAction.REPLAY_FAILED,
             category=classification.category,

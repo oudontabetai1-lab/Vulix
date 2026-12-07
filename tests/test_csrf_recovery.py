@@ -647,3 +647,50 @@ def test_malformed_mappings_and_circular_structures_raise_validation_error() -> 
     circular_list.append(circular_list)
     with pytest.raises(CsrfRecoveryValidationError):
         sanitize_audit_payload(circular_list)
+
+
+# 20. Regression: request carrier CSRF token redacted even when old_token_value is omitted
+def test_carrier_csrf_token_redacted_without_old_token_value() -> None:
+    req = ProbeRequest(
+        probe_id="probe-carrier-secret",
+        method="POST",
+        url="https://app.example.test/api/items",
+        headers={"X-CSRF-Token": "OLDSECRET", "X-Debug": "echo OLDSECRET"},
+    )
+    coord = CsrfRecoveryCoordinator(RetryPolicyConfig())
+    outcome = coord.recover_and_retry(
+        request=req,
+        evidence=ResponseEvidence(status_code=403, body="CSRF token mismatch"),
+        expected_binding=_binding(),
+        refresh_fn=lambda _r, b: RefreshedToken("NEWSECRET", b),
+        replay_fn=lambda _r: ReplayResult(
+            succeeded=False, status_code=403, reason="rejected OLDSECRET"
+        ),
+    )
+    serialized = outcome.to_json()
+    assert "OLDSECRET" not in outcome.reason
+    assert "OLDSECRET" not in str(outcome.diagnostics)
+    assert "OLDSECRET" not in serialized
+
+
+# 21. Regression: probe_id containing or equalling fresh/stale token is redacted
+def test_probe_id_matching_secret_token_is_redacted() -> None:
+    req = _request(probe_id="NEWSECRET")
+    coord = CsrfRecoveryCoordinator(RetryPolicyConfig())
+    outcome = coord.recover_and_retry(
+        request=req,
+        evidence=ResponseEvidence(status_code=403, body="CSRF token mismatch"),
+        expected_binding=_binding(),
+        old_token_value="OLDSECRET",
+        refresh_fn=lambda _r, b: RefreshedToken("NEWSECRET", b),
+        replay_fn=lambda _r: ReplayResult(succeeded=True, status_code=200),
+    )
+    assert "NEWSECRET" not in outcome.probe_id
+    assert "NEWSECRET" not in str(outcome.to_dict())
+    assert "NEWSECRET" not in outcome.to_json()
+
+
+# 22. Regression: reconstruct_request_with_token(None, "new") raises CsrfRecoveryValidationError
+def test_reconstruct_request_with_none_raises_validation_error() -> None:
+    with pytest.raises(CsrfRecoveryValidationError):
+        reconstruct_request_with_token(None, "new")  # type: ignore[arg-type]
