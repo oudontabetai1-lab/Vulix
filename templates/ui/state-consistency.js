@@ -104,8 +104,8 @@
     text = text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#@]+@/gi, '$1<redacted>@');
     // Redact Bearer / Basic header values
     text = text.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 <redacted>');
-    // Redact Cookie / Set-Cookie / Authorization header lines
-    text = text.replace(/\b(Cookie|Set-Cookie|Authorization|X-API-Key)\s*:\s*[^\r\n;]+/gi, '$1: <redacted>');
+    // Redact Cookie / Set-Cookie / Authorization header lines through end-of-line
+    text = text.replace(/\b(Cookie|Set-Cookie|Authorization|X-API-Key)\s*:\s*[^\r\n]+/gi, '$1: <redacted>');
     // Redact query or free-text key=value pairs for sensitive keys
     text = text.replace(/([?&#\s]|^)([A-Za-z0-9_.-]+)\s*=\s*([^\s&#;]+)/g, (match, prefix, key) => {
       if (SECRET_KEY_RE.test(key)) {
@@ -268,9 +268,16 @@
         if (httpStatus !== null && httpStatus >= 400) {
           return reject(response);
         }
+        const statusStr = typeof response.status === 'string' ? response.status.trim().toLowerCase() : '';
+        const explicitNegativeStatuses = new Set([
+          'rejected', 'failed', 'error', 'canceled', 'cancelled', 'aborted',
+          'denied', 'forbidden', 'unauthorized', 'timeout', 'disconnected',
+        ]);
+        if (response.accepted === false || response.ok === false || explicitNegativeStatuses.has(statusStr)) {
+          return reject(response);
+        }
         const rawId = response.scanId !== undefined ? response.scanId : response.scan_id;
         candidateId = normalizeScanId(rawId);
-        const statusStr = typeof response.status === 'string' ? response.status.trim().toLowerCase() : '';
         if (response.accepted === true || statusStr === 'accepted' || statusStr === 'scanning' || statusStr === 'started') {
           statusConfirmed = true;
         } else if (candidateId && (httpStatus === null || (httpStatus >= 200 && httpStatus < 300))) {
@@ -1074,20 +1081,46 @@
       ? rawCompleted
       : (hasValidDenominator ? 0 : null);
 
-    const explicitPendingUnits = hasOwn(src, 'pendingUnits')
+    function isInvalidOptionalNonNegInt(present, value) {
+      return present && value !== undefined && value !== null && !isNonNegativeSafeInt(value);
+    }
+
+    const hasPendingUnits = hasOwn(src, 'pendingUnits');
+    const hasVerificationPending = hasOwn(src, 'verificationPending');
+    const hasSkippedUnits = hasOwn(src, 'skippedUnits') || hasOwn(src, 'skipped_units');
+    const hasFailedUnits = hasOwn(src, 'failedUnits') || hasOwn(src, 'failed_units');
+    const hasBlockedUnits = hasOwn(src, 'blockedUnits') || hasOwn(src, 'blocked_units');
+    const hasScanGapCount = hasOwn(src, 'scanGapCount') || hasOwn(src, 'scan_gap_count');
+
+    const rawSkipped = hasOwn(src, 'skippedUnits') ? src.skippedUnits : src.skipped_units;
+    const rawFailed = hasOwn(src, 'failedUnits') ? src.failedUnits : src.failed_units;
+    const rawBlocked = hasOwn(src, 'blockedUnits') ? src.blockedUnits : src.blocked_units;
+    const rawScanGap = hasOwn(src, 'scanGapCount') ? src.scanGapCount : src.scan_gap_count;
+
+    const hasInvalidProgressField = (
+      isInvalidOptionalNonNegInt(hasPendingUnits, src.pendingUnits) ||
+      isInvalidOptionalNonNegInt(hasVerificationPending, src.verificationPending) ||
+      isInvalidOptionalNonNegInt(hasSkippedUnits, rawSkipped) ||
+      isInvalidOptionalNonNegInt(hasFailedUnits, rawFailed) ||
+      isInvalidOptionalNonNegInt(hasBlockedUnits, rawBlocked) ||
+      isInvalidOptionalNonNegInt(hasScanGapCount, rawScanGap)
+    );
+
+    const explicitPendingUnits = hasPendingUnits
       ? (isNonNegativeSafeInt(src.pendingUnits) ? src.pendingUnits : null)
       : (hasValidDenominator && completedUnits !== null ? Math.max(0, rawPlanned - completedUnits) : null);
 
-    const verificationPending = hasOwn(src, 'verificationPending')
+    const verificationPending = hasVerificationPending
       ? (isNonNegativeSafeInt(src.verificationPending) ? src.verificationPending : null)
       : 0;
 
-    const skippedUnits = safeActivityCount(src.skippedUnits !== undefined ? src.skippedUnits : src.skipped_units);
-    const failedUnits = safeActivityCount(src.failedUnits !== undefined ? src.failedUnits : src.failed_units);
-    const blockedUnits = safeActivityCount(src.blockedUnits !== undefined ? src.blockedUnits : src.blocked_units);
-    const scanGapCount = safeActivityCount(src.scanGapCount !== undefined ? src.scanGapCount : src.scan_gap_count);
+    const skippedUnits = safeActivityCount(rawSkipped);
+    const failedUnits = safeActivityCount(rawFailed);
+    const blockedUnits = safeActivityCount(rawBlocked);
+    const scanGapCount = safeActivityCount(rawScanGap);
 
     const hasIncompleteWork = (
+      hasInvalidProgressField ||
       (explicitPendingUnits !== null && explicitPendingUnits > 0) ||
       (verificationPending === null || verificationPending > 0) ||
       skippedUnits > 0 ||
@@ -1103,6 +1136,7 @@
     ]);
 
     const blockedFromCompletion = (
+      hasInvalidProgressField ||
       nonCompletedStatuses.has(scanState) ||
       isDisconnected ||
       isStale ||
@@ -1112,7 +1146,7 @@
     let mode = 'indeterminate';
     let percent = null;
 
-    if (hasValidDenominator && completedUnits !== null) {
+    if (!hasInvalidProgressField && hasValidDenominator && completedUnits !== null) {
       mode = 'determinate';
       const clampedCompleted = Math.min(completedUnits, rawPlanned);
       const rawPct = (clampedCompleted / rawPlanned) * 100;
@@ -1125,6 +1159,7 @@
     }
 
     const isVerifiedCompleted = (
+      !hasInvalidProgressField &&
       scanState === 'done' &&
       !blockedFromCompletion &&
       (hasValidDenominator ? completedUnits === rawPlanned : src.checksExecuted !== false)
@@ -1132,7 +1167,9 @@
 
     // Explicit classification of completion & zero-findings truth
     let completionState = 'in_progress';
-    if (scanState === 'idle' || scanState === 'unexecuted' || (scanState === 'done' && src.checksExecuted === false) || (hasValidDenominator && completedUnits === 0 && scanState !== 'running' && scanState !== 'paused')) {
+    if (hasInvalidProgressField) {
+      completionState = 'invalid_progress';
+    } else if (scanState === 'idle' || scanState === 'unexecuted' || (scanState === 'done' && src.checksExecuted === false) || (hasValidDenominator && completedUnits === 0 && scanState !== 'running' && scanState !== 'paused')) {
       completionState = 'unexecuted';
     } else if (isVerifiedCompleted) {
       completionState = 'completed';

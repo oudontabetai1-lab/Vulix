@@ -446,6 +446,21 @@
     const bar = document.createElement('span');
     bar.className = 'scan-status-bar';
     bar.setAttribute('data-testid', 'scan-status-bar');
+    if (global.VulixStateConsistency && typeof global.VulixStateConsistency.classifyCanonicalProgress === 'function') {
+      const canonical = global.VulixStateConsistency.classifyCanonicalProgress(
+        Object.assign({}, currentScanStatus || {}, {
+          status: rawStatus,
+          connection: streamInfo && streamInfo.connection ? streamInfo.connection : 'connected',
+          freshness: state.freshness || (currentScanStatus && currentScanStatus.freshness) || 'fresh',
+        })
+      );
+      bar.setAttribute('data-canonical-progress-mode', canonical.mode);
+      bar.setAttribute('data-canonical-completion-state', canonical.completionState);
+      bar.setAttribute('data-canonical-findings-disposition', canonical.findingsDisposition);
+      if (canonical.percent !== null) {
+        bar.setAttribute('data-canonical-progress-percent', String(canonical.percent));
+      }
+    }
 
     // Main status text: Scan <id> · <status> (preserves exact substrings for tests)
     const main = document.createElement('span');
@@ -880,17 +895,32 @@
 
             const callbacks = {
               onAccepted: (scanId) => {
-                if (setupSurface) setupSurface._scanStartInFlight = false;
-                const btn = getSetupStartBtn();
-                if (btn) btn.disabled = false;
-                clearSetupError();
+                resetInFlight();
+                const sc = global.VulixStateConsistency;
+                let acceptRes = null;
                 if (handshakeCtrl && typeof handshakeCtrl.accept === 'function') {
-                  handshakeCtrl.accept({ status: 'accepted', scanId: scanId || '' });
+                  acceptRes = handshakeCtrl.accept({ status: 'accepted', scanId: scanId || '' });
                 }
-                if (scanId) {
-                  renderScanStatusBar({ scan_id: scanId, status: 'scanning' });
+                const normalizedId = sc && typeof sc.normalizeScanId === 'function'
+                  ? sc.normalizeScanId(scanId)
+                  : (typeof scanId === 'string' && scanId.trim() ? scanId.trim() : null);
+                const accepted = acceptRes
+                  ? Boolean(acceptRes.canNavigate && acceptRes.state === 'accepted' && acceptRes.scanId)
+                  : Boolean(normalizedId);
+                if (!accepted) {
+                  const rawReason = (acceptRes && acceptRes.error && acceptRes.error.message)
+                    || 'サーバー応答に有効な scan_id が含まれていないため開始を確定できません。';
+                  const safeMsg = sc && typeof sc.redactDiagnosticText === 'function'
+                    ? sc.redactDiagnosticText(rawReason)
+                    : rawReason;
+                  showSetupError(`スキャン開始が確定できませんでした: ${safeMsg}`);
+                  context.textContent = `スキャン開始エラー: ${safeMsg}`;
+                  return;
                 }
-                global.location.hash = '#/monitor';
+                clearSetupError();
+                const confirmedScanId = (acceptRes && acceptRes.scanId) || normalizedId;
+                renderScanStatusBar({ scan_id: confirmedScanId, status: 'scanning' });
+                global.location.hash = (acceptRes && acceptRes.targetRoute) || '#/monitor';
               },
               onRejected: (rejectionMsg) => {
                 resetInFlight();

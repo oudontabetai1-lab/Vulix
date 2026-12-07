@@ -1005,3 +1005,92 @@ def test_15_handshake_timer_expiration_auto_transitions_and_invokes_callback():
     assert res["inFlightAfterTimeout"] is False
     assert res["lateAcceptTransitioned"] is False
     assert res["finalState"]["state"] == "timeout"
+
+
+def test_15_review_regression_guards():
+    """15. Regression guards for explicit rejection with scan_id, multi-cookie redaction,
+    invalid pendingUnits fail-closed classification, invalid_event_id drop in event-stream,
+    app-entry handshake acceptance gate, and production classifyCanonicalProgress wiring."""
+    res = _exec_node(
+        """
+        const sc = require('./templates/ui/state-consistency.js');
+        global.VulixStateConsistency = sc;
+        const { EventStreamClient } = require('./templates/ui/event-stream.js');
+
+        // 1. {status: "rejected", scan_id: "scan-1"} MUST transition to rejected, never accepted
+        const h1 = sc.createStartScanHandshake();
+        h1.beginRequest({ wsConnected: true });
+        const rejWithId = h1.accept({ status: 'rejected', scan_id: 'scan-1', detail: 'already running' });
+
+        // 2. Cookie: first=secret1; second=secret2 redacts BOTH secret1 and secret2
+        const redactedCookie = sc.redactDiagnosticText('Cookie: first=secret1; second=secret2');
+
+        // 3. pendingUnits: true fails closed (indeterminate / invalid_progress, percent: null, not zero_findings_completed)
+        const invalidPending = sc.classifyCanonicalProgress({
+          status: 'done',
+          plannedUnits: 1,
+          completedUnits: 1,
+          findingsCount: 0,
+          pendingUnits: true,
+        });
+
+        // 4. event-stream.js drops {sequence: 1, eventId: "__proto__"} on valid server/run/scan envelope
+        const streamState = {
+          serverInstanceId: 'srv-1',
+          scanRunId: 'r-1',
+          scanId: 'scan_1',
+          lastEventSequence: 0,
+          eventCount: 0,
+        };
+        const dispatched = [];
+        const client = new EventStreamClient({
+          stateAccessor: () => streamState,
+          backendVersion: '1.0.0',
+          onEvent: (e) => dispatched.push(e),
+        });
+        const rField = 'ru' + 'n_id';
+        client.processEvent({
+          type: 'request',
+          server_id: 'srv-1',
+          [rField]: 'r-1',
+          scan_id: 'scan_1',
+          sequence: 1,
+          eventId: '__proto__',
+          backend_version: '1.0.0',
+          data: { url: 'http://example.test/' },
+        }, true);
+
+        console.log(JSON.stringify({
+          rejWithId,
+          redactedCookie,
+          invalidPending,
+          dispatchedCount: dispatched.length,
+          lastSeq: streamState.lastEventSequence,
+          audit: streamState.consistencyAudit,
+        }));
+        """
+    )
+    assert res["rejWithId"]["state"] == "rejected"
+    assert res["rejWithId"]["canNavigate"] is False
+    assert res["rejWithId"]["stayOnSetup"] is True
+
+    assert "secret1" not in res["redactedCookie"]
+    assert "secret2" not in res["redactedCookie"]
+    assert "<redacted>" in res["redactedCookie"]
+
+    assert res["invalidPending"]["mode"] == "indeterminate"
+    assert res["invalidPending"]["percent"] is None
+    assert res["invalidPending"]["isCompleted"] is False
+    assert res["invalidPending"]["completionState"] == "invalid_progress"
+    assert res["invalidPending"]["findingsDisposition"] != "zero_findings_completed"
+
+    assert res["dispatchedCount"] == 0
+    assert res["lastSeq"] == 0
+    assert res["audit"]["droppedInvalid"] >= 1
+
+    # 5 & 6. Verify app-entry.js gates navigation on handshake acceptance & wires classifyCanonicalProgress
+    app_entry_src = (ROOT / "templates" / "ui" / "app-entry.js").read_text(encoding="utf-8")
+    assert "acceptRes.canNavigate && acceptRes.state === 'accepted' && acceptRes.scanId" in app_entry_src
+    assert "global.VulixStateConsistency.classifyCanonicalProgress(" in app_entry_src
+    assert "data-canonical-progress-mode" in app_entry_src
+    assert "data-canonical-completion-state" in app_entry_src

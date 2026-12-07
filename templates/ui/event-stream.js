@@ -339,11 +339,22 @@
         if (this.monotonicGuard) {
           const gRes = this.monotonicGuard.evaluate(event);
           state.consistencyAudit = gRes.audit;
-          if (!gRes.accept && gRes.reason === 'duplicate_event_id') {
-            return { action: 'drop', reason: 'duplicate_event_id', eventId: gRes.eventId };
-          }
-          if (!gRes.accept && gRes.reason === 'stale_plan_version') {
-            return { action: 'drop', reason: 'stale_plan_version' };
+          if (!gRes.accept) {
+            if (gRes.action === 'resync_required') {
+              state.needsResync = true;
+              return {
+                action: 'reconnect_on_gap',
+                expected: gRes.expectedSequence,
+                actual: gRes.actualSequence,
+                needsResync: true,
+              };
+            }
+            const dropResult = {
+              action: 'drop',
+              reason: gRes.reason === 'out_of_order_sequence' ? 'duplicate' : (gRes.reason || 'rejected'),
+            };
+            if (gRes.eventId !== undefined) dropResult.eventId = gRes.eventId;
+            return dropResult;
           }
         }
 
