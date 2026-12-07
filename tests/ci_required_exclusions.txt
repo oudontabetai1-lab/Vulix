@@ -110,6 +110,7 @@ tests/test_crawl_findings_cross_links.py # excluded from required CI selection
 tests/test_crawl_graph.py # excluded from required CI selection
 tests/test_crawl_review_resume.py # excluded from required CI selection
 tests/test_crawl_skip_signout.py # excluded from required CI selection
+tests/test_csrf_recovery.py # excluded from required CI selection
 tests/test_csrf_scanner_context.py # excluded from required CI selection
 tests/test_dashboard_audit_log.py # excluded from required CI selection
 tests/test_dashboard_carrier_coverage.py # excluded from required CI selection
