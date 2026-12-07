@@ -232,6 +232,14 @@ class RequestSmugglingScanner(BaseScanner):
         if callable(getattr(logger, "log_httpx_submission", None)):
             # Capture the body after get/post returns, rather than a header-only response hook.
             kwargs["event_hooks"] = {"request": [logger.log_httpx_submission]}
+        # 共通 kwargs を通らないため、送信直前の scope 判定だけ明示的に足す。
+        make_hook = getattr(self.engine, "runtime_scope_request_hook", None)
+        scope_hook = make_hook() if callable(make_hook) else None
+        from wscan.runtime_scope_guard import RuntimeScopeGuardHook
+        if isinstance(scope_hook, RuntimeScopeGuardHook):
+            hooks = dict(kwargs.get("event_hooks") or {})
+            hooks["request"] = [scope_hook, *(hooks.get("request") or [])]
+            kwargs["event_hooks"] = hooks
         return httpx.AsyncClient(**kwargs)
 
     def _evidence_gap(self, reason: str) -> None:

@@ -483,6 +483,7 @@ python3 main.py scan URL [URL ...] [options]
 
 > **実行時リダイレクトのスコープ検証と除外優先**
 > HTTP クライアント経由のリダイレクト（Location ヘッダによる追従）は、送信直前の各 hop ごとに宛先がターゲット・アクセス・ログイン等の許可スコープ内にあるかを実行時に厳格に検証し、スコープ外宛先への通信流出を自動遮断します。また、`exclude_urls`（`--exclude-urls-file`）による除外設定は `allow_external` や許可スコープよりも常に優先され、除外対象へのリダイレクトは安全側に倒して即座にブロックされます。
+> 通常スキャンでは、内蔵ブラウザ（Playwright）の遷移・ポップアップ・iframe・フォーム送信・fetch/XHR も同じ判定を送信前に通り、スコープ外宛先は送られずに止まります。ただしブラウザが内部で追うリダイレクト（30x）の転送先は判定できません（HTTP クライアント側は各 hop を判定します）。CDN などスコープ外の静的資産（script・CSS・画像・フォント等）の GET は受動的な読み込みとして通します（除外設定に一致するものは止めます）。ログイン処理中は、ログインしているブラウザだけ判定を止めます（SSO の認証サーバーへの遷移を壊さないため）。止めた宛先は理由・送信元の操作・送信元（httpx/Playwright）とともに `scope_blocks.jsonl` とレポートの観測性セクション（`scope_guard_blocked`）に残ります。
 
 検査制御・出力:
 
@@ -950,6 +951,7 @@ output/<timestamp>/
 ├── http_requests.jsonl
 ├── payloads.jsonl
 ├── llm_calls.jsonl      # LLM 呼び出しの監査（provider/role/所要時間/失敗種別・本文なし）
+├── scope_blocks.jsonl   # 送信前に止めたスコープ外宛先（宛先は伏字化）
 └── screenshots/
 ```
 
@@ -963,6 +965,7 @@ output/<timestamp>/
 | `report.sarif` | SARIF 2.1.0。全 Finding を result 化し、未確証は `level: note`。`properties.source` 等を含む |
 | `remediation_plan.md`, `remediation_tasks.json` | 修正計画とタスク |
 | `http_requests.jsonl`, `payloads.jsonl` | 通信・投入ペイロード監査ログ。秘匿ヘッダ等はマスク |
+| `scope_blocks.jsonl` | 送信前に止めたスコープ外宛先と理由・送信元の操作（redirect/navigation/fetch 等）。宛先の秘匿値は伏字 |
 | `probe_attempts.jsonl`, `probe_attempts_manifest.json` | 相関付きの送信・観測・判定と、計画した検査単位ごとの証跡完了状態 |
 | `scan_config.json` | 実行設定スナップショット。秘匿値は伏字 |
 

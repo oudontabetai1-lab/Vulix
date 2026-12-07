@@ -993,27 +993,76 @@ class BrowserManager:
         # Set up dialog handler (for XSS detection)
         self.page.on("dialog", lambda dialog, page=self.page: self._capture_dialog(dialog, page))
 
-    async def install_runtime_scope_guard(self, policy, *, on_block=None) -> bool:
-        """Enforce target-only scope on every Playwright request and redirect hop."""
+    # 受動的な静的資産（CDN の script/CSS/画像等）。allow_passive_assets 時だけ scope 外 GET を通す。
+    _PASSIVE_RESOURCE_TYPES = frozenset({"stylesheet", "image", "media", "font", "script", "texttrack", "manifest"})
+
+    async def install_runtime_scope_guard(self, policy, *, on_block=None, target_only: bool = True,
+                                          allow_passive_assets: bool = False) -> bool:
+        """Playwright の全リクエストと redirect hop を送信前に scope 判定する（context route）。
+
+        判定は httpx と共通の ``runtime_scope_decision``。popup・iframe・form submit も同じ
+        context を通るため捕捉する。parallel worker の context にも ``create_worker`` が張る。
+        ``_runtime_scope_paused_contexts`` にある context（ログイン中）は判定せず通す。
+        限界: Playwright の route は redirect chain の最初の URL でしか呼ばれないため、
+        ブラウザが内部で追う 30x の転送先はここでは判定できない（httpx は hop ごとに判定）。
+        判定は ``_runtime_scope_check`` としても保持し、chain を終端するヘッダ route も先に呼ぶ。
+        """
         if self._context is None:
             return False
-        from wscan.runtime_scope_guard import evaluate_scope, _matches_scope_list
+        from wscan.runtime_scope_guard import runtime_scope_decision
         from wscan.request_logger import redact_url
+
+        manager = self
+
+        def _allowed(request) -> bool:
+            """許可なら True。拒否は on_block に記録する。判定例外は拒否（fail-closed）。"""
+            try:
+                paused = getattr(manager, "_runtime_scope_paused_contexts", None)
+                if paused:
+                    # ログイン中の context だけ止める。context が特定できなければ判定する。
+                    try:
+                        if request.frame.page.context in paused:
+                            return True
+                    except Exception:
+                        pass
+                url = str(request.url)
+                resource_type = str(getattr(request, "resource_type", "") or "")
+                passive = (
+                    allow_passive_assets
+                    and resource_type in BrowserManager._PASSIVE_RESOURCE_TYPES
+                    and str(getattr(request, "method", "GET")).upper() in ("GET", "HEAD")
+                )
+                if getattr(request, "redirected_from", None) is not None:
+                    source_action = "redirect"
+                elif callable(getattr(request, "is_navigation_request", None)) and request.is_navigation_request():
+                    source_action = "navigation"
+                else:
+                    source_action = resource_type or "fetch"
+                decision = runtime_scope_decision(
+                    url, policy, target_only=target_only,
+                    source_action=source_action, actor="playwright",
+                )
+            except Exception:
+                return False
+            if passive and decision.reason == "out_of_scope_destination":
+                # 受動的な静的資産は scope 外でも読む。除外・正規化失敗は止めたまま。
+                return True
+            if not decision.allowed and on_block is not None:
+                try:
+                    on_block(redact_url(url), decision.reason, source_action)
+                except TypeError:
+                    # 旧来の 2 引数 callback 互換。
+                    try:
+                        on_block(redact_url(url), decision.reason)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+            return decision.allowed
 
         async def _scope_route(route):
             try:
-                url = str(route.request.url)
-                decision = evaluate_scope(url, policy)
-                access_only = _matches_scope_list(url, policy.access_urls)
-                allowed = not access_only and decision.allowed and decision.reason in {
-                    "target_url", "target_url_no_frag", "target_url_no_query",
-                }
-                if not allowed:
-                    if on_block is not None:
-                        try:
-                            on_block(redact_url(url), "access_url" if access_only else decision.reason)
-                        except Exception:
-                            pass
+                if not _allowed(route.request):
                     await route.abort()
                     return
                 fallback = getattr(route, "fallback", None)
@@ -1030,6 +1079,7 @@ class BrowserManager:
         try:
             await self._context.route("**/*", _scope_route)
             self._runtime_scope_route = (self._context, _scope_route)
+            self._runtime_scope_check = _allowed
             return True
         except Exception:
             self._runtime_scope_route = None
@@ -1041,6 +1091,7 @@ class BrowserManager:
             return
         context, handler = runtime_scope_route
         self._runtime_scope_route = None
+        self._runtime_scope_check = None
         try:
             await context.unroute("**/*", handler)
         except Exception:
@@ -1530,6 +1581,14 @@ class BrowserManager:
         """
         headers = None
         attempted_fetch = False
+        # route の登録順に依存せず、chain を終端する前に scope 判定を通す。
+        scope_check = getattr(self, "_runtime_scope_check", None)
+        if scope_check is not None and not scope_check(route.request):
+            try:
+                await route.abort()
+            except Exception:
+                pass
+            return
         try:
             if not headers_allowed_for_url(request.url, self.header_scope_origins):
                 await route.continue_()
@@ -3542,6 +3601,14 @@ class BrowserManager:
                     await worker_ctx.route("**/*", self._auth_header_route)
                 except Exception:
                     pass
+            scope_guard = getattr(self, "_runtime_scope_route", None)
+            if scope_guard:
+                # ヘッダ付与 route の後に張り、先に scope 判定させる（fail-closed）。
+                try:
+                    await worker_ctx.route("**/*", scope_guard[1])
+                except Exception:
+                    await worker_ctx.close()
+                    raise
 
             page = await worker_ctx.new_page()
             worker = WorkerBrowser(self, page, context=worker_ctx)

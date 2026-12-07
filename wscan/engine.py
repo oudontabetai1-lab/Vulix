@@ -2232,33 +2232,11 @@ class ScanEngine:
                 hooks["response"] = [*(hooks.get("response") or []), response_hook]
 
         # Scope Guard Hook: pre-send destination check for direct and redirect hops
-        from .runtime_scope_guard import ScopePolicy, RuntimeScopeGuardHook
-        scope_policy = ScopePolicy.from_engine(self, **overrides)
-        if scope_policy.is_configured:
-            def _on_scope_block(request, decision):
-                raw_dest = str(request.url)
-                dest = url_scope.redact_url(raw_dest, drop_userinfo=True)
-                if hasattr(self, "wave_errors") and isinstance(self.wave_errors, list):
-                    try:
-                        self.wave_errors.append(f"scope_guard_blocked:{dest}:{decision.reason}")
-                    except Exception:
-                        pass
-                if logger is not None:
-                    ledger = getattr(logger, "probe_ledger", None)
-                    if ledger is not None:
-                        try:
-                            ledger.manifest.note_gap(f"scope_blocked:{dest}")
-                        except Exception:
-                            pass
-                cb = getattr(self, "_runtime_scope_block_callback", None)
-                if callable(cb):
-                    try:
-                        cb(dest, decision.reason)
-                    except Exception:
-                        pass
-
-            target_only = bool(overrides.get("target_only", getattr(self, "target_only", False)))
-            request_hooks.insert(0, RuntimeScopeGuardHook(scope_policy, on_block=_on_scope_block, target_only=target_only))
+        # preflight は SimpleNamespace を self に渡すためクラス経由で呼ぶ。
+        scope_hook = ScanEngine.runtime_scope_request_hook(self, **overrides)
+        if scope_hook is not None:
+            request_hooks.insert(0, scope_hook)
+            hooks["response"] = [scope_hook.on_response, *(hooks.get("response") or [])]
 
         # Remove Scope-guard-only overrides before passing to httpx.Client/AsyncClient
         for key in (
@@ -2276,6 +2254,64 @@ class ScanEngine:
             hooks["request"] = request_hooks
             kwargs["event_hooks"] = hooks
         return kwargs
+
+    def runtime_scope_request_hook(self, **overrides):
+        """送信直前に宛先を判定する httpx request hook を返す（scope 未設定なら None）。
+
+        ``httpx_client_kwargs`` を通らない httpx 生成箇所もこれを request hook に足す。
+        """
+        from .runtime_scope_guard import ScopePolicy, RuntimeScopeGuardHook
+        scope_policy = ScopePolicy.from_engine(self, **overrides)
+        if not scope_policy.is_configured:
+            return None
+        target_only = bool(overrides.get("target_only", getattr(self, "target_only", False)))
+        hook = RuntimeScopeGuardHook(scope_policy, target_only=target_only)
+
+        def _on_scope_block(request, decision):
+            block = hook.last_block
+            ScanEngine.record_runtime_scope_block(
+                self, str(request.url), decision.reason,
+                source_action=getattr(block, "source_action", "http"),
+                actor="httpx", transport="httpx",
+                correlation_id=getattr(block, "correlation_id", ""),
+            )
+
+        hook.on_block = _on_scope_block
+        return hook
+
+    def record_runtime_scope_block(self, url: str, reason: str, *, source_action: str = "",
+                                   actor: str = "", transport: str = "", correlation_id: str = "") -> None:
+        """送信前に止めた宛先を観測可能にする（wave_errors・probe ledger・監査ログ）。
+
+        記録だけで挙動は変えない。monitor 非依存。
+        """
+        dest = url_scope.redact_url(str(url or ""), drop_userinfo=True)
+        if hasattr(self, "wave_errors") and isinstance(self.wave_errors, list):
+            try:
+                self.wave_errors.append(f"scope_guard_blocked:{dest}:{reason}")
+            except Exception:
+                pass
+        logger = getattr(self, "request_logger", None)
+        if logger is not None:
+            ledger = getattr(logger, "probe_ledger", None)
+            if ledger is not None:
+                try:
+                    ledger.manifest.note_gap(f"scope_blocked:{dest}")
+                except Exception:
+                    pass
+            log_block = getattr(logger, "log_scope_block", None)
+            if callable(log_block):
+                try:
+                    log_block(destination=dest, reason=reason, source_action=source_action,
+                              actor=actor, transport=transport, correlation_id=correlation_id)
+                except Exception:
+                    pass
+        cb = getattr(self, "_runtime_scope_block_callback", None)
+        if callable(cb):
+            try:
+                cb(dest, reason)
+            except Exception:
+                pass
 
     @staticmethod
     def _origin_for(url: str) -> str:
@@ -3560,6 +3596,33 @@ class ScanEngine:
         except Exception:
             return None, "", False
 
+    async def _install_browser_scope_guard(self) -> None:
+        """main browser の全リクエストへ送信前 scope 判定を張る（httpx と同じ判定）。
+
+        通常スキャンは access_urls・login_url も許可し、scope 外の静的資産 GET（CDN 等）は
+        受動的なので通す。張れなければ記録だけ残してスキャンは続ける（従来挙動）。
+        """
+        from .runtime_scope_guard import ScopePolicy
+        browser = getattr(self, "_browser", None)
+        install = getattr(browser, "install_runtime_scope_guard", None)
+        if not callable(install) or getattr(browser, "_runtime_scope_route", None):
+            return
+        policy = ScopePolicy.from_engine(self)
+        if not policy.is_configured:
+            return
+
+        def _on_block(url, reason, source_action=""):
+            self.record_runtime_scope_block(
+                url, reason, source_action=source_action, actor="playwright", transport="playwright",
+            )
+
+        try:
+            ok = await install(policy, on_block=_on_block, target_only=False, allow_passive_assets=True)
+        except Exception:
+            ok = False
+        if not ok:
+            self.wave_errors.append("scope_guard_unavailable:playwright")
+
     async def _auto_login(self, browser) -> bool:
         """Normal login uses one scoped resource and the scanner's HTTP session."""
         from . import login_surface as ls
@@ -3606,10 +3669,28 @@ class ScanEngine:
                     proof, reason = "unknown", "browser_token_context_unsupported"
             return proof, reason
 
-        success = await browser.auto_login(
-            self.login_url, user_field=self.login_user_field, pass_field=self.login_pass_field,
-            success_indicator=self.login_success_indicator, logged_in_marker=self.logged_in_marker,
-            protected_access_check=check)
+        # ログイン（SSO の IdP 等への遷移を含む）は利用者が設定した経路なので、ログインする
+        # context だけ scope 判定を止める（他 worker の context は判定を続ける）。
+        guard_owner = getattr(browser, "_real", None) or browser
+        login_context = getattr(browser, "_context", None)
+        paused = getattr(guard_owner, "_runtime_scope_paused_contexts", None)
+        if not isinstance(paused, set):
+            paused = set()
+            try:
+                guard_owner._runtime_scope_paused_contexts = paused
+            except Exception:
+                pass
+        newly_paused = login_context is not None and login_context not in paused
+        if newly_paused:
+            paused.add(login_context)
+        try:
+            success = await browser.auto_login(
+                self.login_url, user_field=self.login_user_field, pass_field=self.login_pass_field,
+                success_indicator=self.login_success_indicator, logged_in_marker=self.logged_in_marker,
+                protected_access_check=check)
+        finally:
+            if newly_paused:
+                paused.discard(login_context)
         assessment = getattr(browser, "last_login_assessment", None)
         self.authentication_state = {
             "state": ("configured" if success and proof != "verified" else assessment.state) if assessment else "incomplete",
@@ -4070,6 +4151,7 @@ class ScanEngine:
             _configure_network_coverage_hosts(
                 self._browser, getattr(self, "_coverage_hosts", set())
             )
+            await self._install_browser_scope_guard()
             if self.cookies:
                 await self._browser.set_cookies(self.cookies, self.target_url)
             if self.cookie_list:

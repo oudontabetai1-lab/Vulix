@@ -102,6 +102,7 @@ tests/test_probe_evidence_ledger.py # pure synthetic append-only evidence/artifa
 tests/test_schema_versioning.py # pure synthetic schema registry, migration, rollback, and compatibility contract tests run separately
 tests/test_agent_experience_memory.py # pure synthetic three-tier memory, redaction, retrieval, lifecycle, and provenance tests run separately
 tests/test_runtime_scope_sentinel.py # pure synthetic runtime scope boundary tests; required focused suite runs separately
+tests/test_runtime_scope_wiring.py # synthetic transport wiring for the runtime scope boundary (mock httpx / fake routes); required focused suite runs separately
 tests/test_plugin_sdk.py # pure synthetic plugin contract and runtime boundary tests run separately
 tests/test_context_mutator.py # excluded from required CI selection
 tests/test_cookie_sync.py # excluded from required CI selection

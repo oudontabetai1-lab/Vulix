@@ -227,6 +227,12 @@ class RuntimeScopeSentinel:
             denies = [r for r in self.rules if r.action == "deny" and _matches(normalized, r.destination)]
             if self.policy and getattr(self.policy, "exclude_urls", ()):
                 denies.extend(ScopeRule("deny", item, "excluded_url") for item in self.policy.exclude_urls if _matches(normalized, item))
+                if not denies:
+                    # engine の除外規約（ワイルドカード・query 固有 URL）とも揃える。
+                    from .engine import is_url_excluded
+
+                    if is_url_excluded(normalized.url, self.policy.exclude_urls):
+                        denies.append(ScopeRule("deny", "", "excluded_url"))
             if denies:
                 reason = next((r.reason for r in denies if r.reason), "explicit_deny")
                 return self._emit(SentinelDecision(False, "deny", reason, normalized.url, source_action, actor, correlation_id))
