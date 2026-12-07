@@ -510,6 +510,7 @@
     'toggles.enable_payload_learning': 'ai',
     'toggles.enable_llm_web_browsing': 'ai',
     'toggles.agent_jit_context': 'ai',
+    'toggles.agent_grounding_tools': 'ai',
     'agent_vision': 'ai',
     'agent_model': 'ai',
     'agent_ollama_url': 'ai',
@@ -561,7 +562,7 @@
     'llm_max_retries', 'toggles.use_planner', 'toggles.interactive_plan',
     'toggles.enable_ai_analysis', 'toggles.enable_waf_detection',
     'toggles.enable_payload_learning', 'toggles.enable_llm_web_browsing',
-    'toggles.agent_jit_context',
+    'toggles.agent_jit_context', 'toggles.agent_grounding_tools',
     'agent_ollama_url', 'agent_max_steps', 'hybrid_ollama_url', 'hybrid_max_steps',
 
     // Advanced tab advanced
@@ -960,6 +961,7 @@
         ...buildAuthHeaderFields(getVal),
         ...buildTimeWindowFields(getVal),
         agent_jit_context: Boolean(toggles.agent_jit_context),
+        agent_grounding_tools: toggles.agent_grounding_tools !== false,
         headless: true,
         open_report: true,
       };
@@ -1018,6 +1020,7 @@
         enable_component_intel: Boolean(toggles.component_intel),
         enable_tls_scan: Boolean(toggles.tls_scan),
         agent_jit_context: Boolean(toggles.agent_jit_context),
+        agent_grounding_tools: toggles.agent_grounding_tools !== false,
         max_payloads: parseIntOrDefault(getVal('cfgMaxPayloads'), 0),
         state_profile: getVal('cfgStateProfile') || 'unrestricted',
         allow_state_changing_probes: Boolean(toggles.allow_state_changing_probes),

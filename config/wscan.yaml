@@ -304,6 +304,11 @@ features:
   # Agent の JIT コンテキストと構造化ノート（最小の高signal証拠のみを上限付きで供給、既定: false）
   agent_jit_context: false
 
+  # Agent に決定論の確認ツールを渡す（confirm_injection / analyze_js_dataflow /
+  # get_bypass_variants / fingerprint_tech）。純粋関数のみ・通信なし・scope 外 URL は拒否。
+  # 一致は Finding に「決定論オラクル一致」として注記するだけで、Finding を消さない（既定: true）
+  agent_grounding_tools: true
+
   # 以下は CLI フラグで制御する運用機能（設定ファイルでは管理しない）:
   #   --api-spec FILE            API ファースト検査（OpenAPI/Swagger/Postman 取り込み）
   #   --resume DIR / --no-checkpoint  再開可能スキャン（checkpoint.json）

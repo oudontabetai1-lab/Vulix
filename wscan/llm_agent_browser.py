@@ -660,6 +660,8 @@ class AgentFinding:
     agent_verified: bool = False
     dynamic_verified: bool = False
     deterministic_confirmed: bool = False
+    # Agent が観測した応答で決定論オラクルが一致した（独立再現ではない＝加点注記のみ）
+    grounding_confirmed: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -673,6 +675,7 @@ class AgentFinding:
             "agent_verified": self.agent_verified,
             "dynamic_verified": self.dynamic_verified,
             "deterministic_confirmed": self.deterministic_confirmed,
+            "grounding_confirmed": self.grounding_confirmed,
         }
 
 
@@ -863,6 +866,26 @@ def _parse_findings_from_text(text: str, nonce: str = "") -> list[AgentFinding]:
     return findings
 
 
+def _grounding_url_key(url: str) -> str:
+    parts = urlparse(str(url or "").strip())
+    return f"{parts.scheme.lower()}://{parts.netloc.lower()}{parts.path.rstrip('/')}"
+
+
+def apply_grounding_confirmations(
+    findings: list[AgentFinding], confirmations: set[tuple[str, str]]
+) -> None:
+    """grounding の一致を Finding に注記する。Finding は消さず、確度も上げない。
+
+    confirmations は (check_type, URL キー)。check_type が空の記録は同 URL の全 Finding に効く。
+    """
+    if not confirmations:
+        return
+    for finding in findings:
+        key = _grounding_url_key(finding.url)
+        if (finding.check_type, key) in confirmations or ("", key) in confirmations:
+            finding.grounding_confirmed = True
+
+
 def _candidate_id(finding: AgentFinding) -> str:
     raw = "\0".join((finding.check_type, finding.url, finding.field_name))
     return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:20]
@@ -872,6 +895,7 @@ def _finding_from_checkpoint(data: dict) -> AgentFinding:
     fields = {
         "check_type", "severity", "url", "field_name", "payload", "evidence",
         "source", "agent_verified", "dynamic_verified", "deterministic_confirmed",
+        "grounding_confirmed",
     }
     return AgentFinding(**{key: value for key, value in data.items() if key in fields})
 
@@ -1041,9 +1065,39 @@ class AgentBrowserScanner:
         # 成否を変えない observability 記録（engine.wave_errors へ渡す）
         self._observability_notes: list[str] = []
         self._scanner_tools = None
+        # grounding ツールで決定論オラクルが一致した (check_type, URL) の集合
+        self._grounding_confirmations: set[tuple[str, str]] = set()
         self._network_guard_policy = ScopePolicy(
             target_urls=tuple(self.target_urls), access_urls=tuple(self.access_urls),
             exclude_urls=tuple(self.exclude_urls), login_url=self.login_url,
+        )
+
+    def _maybe_register_grounding_tools(self, controller) -> None:
+        """grounding_tools 有効時だけ決定論ツールを Controller へ登録する。"""
+        if not self.grounding_tools:
+            return
+        from wscan.agent_grounding_tools import (
+            GroundingDispatcher,
+            register_grounding_controller_actions,
+        )
+        register_grounding_controller_actions(
+            controller,
+            GroundingDispatcher(scope_policy=self._network_guard_policy),
+            on_result=self._record_grounding_result,
+        )
+
+    def _record_grounding_result(self, tool_name: str, args: dict, result) -> None:
+        """攻撃対象 URL 上で confirm_injection が一致した記録だけを残す（加点注記用）。"""
+        if tool_name != "confirm_injection" or getattr(result, "status", "") != "confirmed":
+            return
+        url = str(args.get("url") or "")
+        if not url:
+            return
+        decision = evaluate_scope(url, self._network_guard_policy)
+        if not decision.reason.startswith("target_url"):
+            return
+        self._grounding_confirmations.add(
+            (str(args.get("check_type") or "").strip().lower(), _grounding_url_key(url))
         )
 
     def _warn_missing_header_url_api(self) -> None:
@@ -2137,15 +2191,7 @@ class AgentBrowserScanner:
                 agent_kwargs["sensitive_data"] = sensitive_data
             controller = _build_agent_controller(Controller)
             agent_kwargs["controller"] = controller
-            if self.grounding_tools:
-                from wscan.agent_grounding_tools import (
-                    GroundingDispatcher,
-                    register_grounding_controller_actions,
-                )
-                register_grounding_controller_actions(
-                    controller,
-                    GroundingDispatcher(scope_policy=self._network_guard_policy),
-                )
+            self._maybe_register_grounding_tools(controller)
             if self._harness:
                 agent_kwargs["register_should_stop_callback"] = self._harness_should_stop
                 from wscan.agent_scanner_tools import AgentScannerTools
@@ -2622,6 +2668,7 @@ class AgentBrowserScanner:
                     if key not in existing:
                         result.findings.append(finding)
                         existing.add(key)
+            apply_grounding_confirmations(result.findings, self._grounding_confirmations)
             result.cookies = self.captured_cookies
             result.storage_state = self.captured_storage_state
 
