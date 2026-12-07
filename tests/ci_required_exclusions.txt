@@ -398,6 +398,7 @@ tests/test_ui_settings_view.py # excluded from required CI selection
 tests/test_ui_results_navigation.py # browser-independent result CTA/deep-link state contracts run separately
 tests/test_ui_sidebar_navigation.py # synthetic sidebar grouping, breadcrumb, keyboard, and XSS contract tests run separately
 tests/test_ui_smoke.py # excluded from required CI selection
+tests/test_ui_state_consistency.py # excluded from required CI selection
 tests/test_unsupported_carrier_dispatch_contract.py # excluded from required CI selection
 tests/test_url_extraction.py # excluded from required CI selection
 tests/test_url_normalize.py # excluded from required CI selection

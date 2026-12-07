@@ -19,6 +19,14 @@
 (function (global) {
   'use strict';
 
+  const STATE_CONSISTENCY = global.VulixStateConsistency || (typeof require === 'function' && typeof process !== 'undefined' ? (function () {
+    try {
+      return require(process.cwd() + '/templates/ui/state-consistency.js');
+    } catch (_) {
+      return null;
+    }
+  })() : null);
+
   function _raf(cb) {
     if (typeof requestAnimationFrame === 'function') {
       return requestAnimationFrame(cb);
@@ -180,9 +188,35 @@
   class CursorProjection {
     /**
      * @param {Function|Object} stateAccessor - function returning current state or state object
+     * @param {Object} [options]
      */
-    constructor(stateAccessor) {
+    constructor(stateAccessor, options = {}) {
       this._stateAccessor = typeof stateAccessor === 'function' ? stateAccessor : (() => stateAccessor);
+      const consistencyMod = (options && options.stateConsistency) || global.VulixStateConsistency || STATE_CONSISTENCY;
+      this.monotonicGuard = (options && options.monotonicGuard) || (
+        consistencyMod && typeof consistencyMod.createMonotonicScanStateGuard === 'function'
+          ? consistencyMod.createMonotonicScanStateGuard(options.guardOptions || {})
+          : null
+      );
+    }
+
+    _syncGuardFromState(state) {
+      if (!this.monotonicGuard || !state) return;
+      const guardState = this.monotonicGuard.getState();
+      const stateScanId = typeof state.scanId === 'string' && state.scanId ? state.scanId : null;
+      if (stateScanId && guardState.activeScanId !== stateScanId) {
+        this.monotonicGuard.setActiveScanId(stateScanId);
+      }
+      const stateSeq = Number.isSafeInteger(state.lastEventSequence) && state.lastEventSequence >= 0
+        ? state.lastEventSequence
+        : null;
+      const updated = this.monotonicGuard.getState();
+      if (stateSeq !== null && updated.lastSequence === null && stateSeq > 0) {
+        this.monotonicGuard.applySnapshot({
+          scan_id: stateScanId || updated.activeScanId,
+          sequence: stateSeq,
+        });
+      }
     }
 
     /**
@@ -199,7 +233,7 @@
      * @returns {Object}
      */
     evaluate(event) {
-      if (!event || typeof event !== 'object') {
+      if (!event || typeof event !== 'object' || Array.isArray(event)) {
         return { action: 'drop', reason: 'invalid_event' };
       }
 
@@ -217,7 +251,33 @@
         return { action: 'process', advanceCount: type !== 'manual_crawl_frame' };
       }
 
-      if (event.server_id && Number.isInteger(event.sequence)) {
+      this._syncGuardFromState(state);
+
+      // Cross-scan isolation when active scanId is known (except scan_started transitioning to a new scan)
+      const eventScanId = (typeof event.scanId === 'string' && event.scanId) ? event.scanId
+        : ((typeof event.scan_id === 'string' && event.scan_id) ? event.scan_id : null);
+      if (eventScanId && state.scanId && eventScanId !== state.scanId && type !== 'scan_started') {
+        if (this.monotonicGuard) {
+          this.monotonicGuard.evaluate(event);
+          state.consistencyAudit = this.monotonicGuard.getAuditCounts();
+        }
+        return {
+          action: 'drop',
+          reason: 'cross_scan_mismatch',
+          expected: state.scanId,
+          actual: eventScanId,
+        };
+      }
+
+      // Event-ID deduplication via VulixStateConsistency monotonic guard when eventId metadata is present
+      const hasEventId = (event.eventId !== undefined && event.eventId !== null) ||
+        (event.event_id !== undefined && event.event_id !== null) ||
+        (event.data && typeof event.data === 'object' && (
+          (event.data.eventId !== undefined && event.data.eventId !== null) ||
+          (event.data.event_id !== undefined && event.data.event_id !== null)
+        ));
+
+      if (event.server_id && typeof event.sequence === 'number' && Number.isSafeInteger(event.sequence)) {
         if (state.serverInstanceId && event.server_id !== state.serverInstanceId) {
           return { action: 'drop', reason: 'server_instance_mismatch', expected: state.serverInstanceId, actual: event.server_id };
         }
@@ -232,30 +292,97 @@
             return { action: 'drop', reason: 'duplicate', sequence: event.sequence, lastSeq: 0 };
           }
           if (event.sequence !== 1) {
+            state.needsResync = true;
             return {
               action: 'reconnect_on_gap',
               expected: 1,
               actual: event.sequence,
+              needsResync: true,
             };
+          }
+          if (this.monotonicGuard) {
+            this.monotonicGuard.reset();
+            if (eventScanId) this.monotonicGuard.setActiveScanId(eventScanId);
+            const gRes = this.monotonicGuard.evaluate(event);
+            state.consistencyAudit = gRes.audit;
+            if (!gRes.accept) {
+              return { action: 'drop', reason: gRes.reason };
+            }
           }
           return { action: 'reset_and_process', incomingRunId: incomingRunId, advanceCursor: true };
         }
 
         const lastSeq = Number.isInteger(state.lastEventSequence) ? state.lastEventSequence : 0;
         if (event.sequence <= lastSeq) {
+          if (this.monotonicGuard) {
+            this.monotonicGuard.evaluate(event);
+            state.consistencyAudit = this.monotonicGuard.getAuditCounts();
+          }
           return { action: 'drop', reason: 'duplicate', sequence: event.sequence, lastSeq: lastSeq };
         }
 
         if (event.sequence !== lastSeq + 1) {
           // A sequence gap means some live state was missed; reconnect for a fresh snapshot.
+          state.needsResync = true;
+          if (this.monotonicGuard) {
+            this.monotonicGuard.evaluate(event);
+            state.consistencyAudit = this.monotonicGuard.getAuditCounts();
+          }
           return {
             action: 'reconnect_on_gap',
             expected: lastSeq + 1,
             actual: event.sequence,
+            needsResync: true,
           };
         }
 
+        if (this.monotonicGuard) {
+          const gRes = this.monotonicGuard.evaluate(event);
+          state.consistencyAudit = gRes.audit;
+          if (!gRes.accept) {
+            if (gRes.action === 'resync_required') {
+              state.needsResync = true;
+              return {
+                action: 'reconnect_on_gap',
+                expected: gRes.expectedSequence,
+                actual: gRes.actualSequence,
+                needsResync: true,
+              };
+            }
+            const dropResult = {
+              action: 'drop',
+              reason: gRes.reason === 'out_of_order_sequence' ? 'duplicate' : (gRes.reason || 'rejected'),
+            };
+            if (gRes.eventId !== undefined) dropResult.eventId = gRes.eventId;
+            return dropResult;
+          }
+        }
+
         return { action: 'process', advanceCursor: true, incomingRunId: incomingRunId };
+      }
+
+      // Guard standalone sequence / scanId / eventId metadata when server_id is omitted
+      if (this.monotonicGuard && (event.sequence !== undefined || eventScanId || hasEventId)) {
+        const gRes = this.monotonicGuard.evaluate(event);
+        state.consistencyAudit = gRes.audit;
+        if (gRes.action === 'resync_required') {
+          state.needsResync = true;
+          return {
+            action: 'reconnect_on_gap',
+            expected: gRes.expectedSequence,
+            actual: gRes.actualSequence,
+            needsResync: true,
+          };
+        }
+        if (!gRes.accept) {
+          return {
+            action: 'drop',
+            reason: gRes.reason === 'out_of_order_sequence' ? 'duplicate' : gRes.reason,
+          };
+        }
+        if (typeof event.sequence === 'number' && Number.isSafeInteger(event.sequence)) {
+          return { action: 'process', advanceCursor: true, incomingRunId: state.scanRunId || null };
+        }
       }
 
       return {
@@ -273,21 +400,39 @@
       const state = this._stateAccessor();
       if (!state) return;
 
+      const resolvedScanId = event.scan_id || event.scanId || state.scanId || null;
       if (evaluation.action === 'reset_and_process') {
         state.serverInstanceId = event.server_id;
         state.scanRunId = evaluation.incomingRunId;
-        state.scanId = event.scan_id || null;
+        state.scanId = event.scan_id || event.scanId || null;
         state.lastEventSequence = event.sequence;
         state.eventCount = event.sequence;
+        state.needsResync = false;
       } else if (evaluation.advanceCursor) {
-        state.serverInstanceId = event.server_id;
+        if (event.server_id !== undefined) state.serverInstanceId = event.server_id;
         state.scanRunId = evaluation.incomingRunId !== undefined ? evaluation.incomingRunId : (event.run_id || null);
-        state.scanId = event.scan_id || null;
+        state.scanId = event.scan_id !== undefined ? (event.scan_id || null) : (event.scanId !== undefined ? (event.scanId || null) : resolvedScanId);
         state.lastEventSequence = event.sequence;
         state.eventCount = event.sequence;
+        state.needsResync = false;
       } else if (evaluation.advanceCount) {
         state.eventCount = (Number(state.eventCount) || 0) + 1;
       }
+    }
+
+    applySnapshot(snapshot) {
+      const state = this._stateAccessor();
+      if (state) {
+        state.needsResync = false;
+      }
+      if (this.monotonicGuard) {
+        const res = this.monotonicGuard.applySnapshot(snapshot);
+        if (state) {
+          state.consistencyAudit = this.monotonicGuard.getAuditCounts();
+        }
+        return res;
+      }
+      return { applied: true };
     }
   }
 
@@ -511,7 +656,13 @@
       if (evaluation.action === 'apply_snapshot') {
         this._wireStale = false;
         const state = this.stateAccessor();
-        if (state) state.eventStreamStale = null;
+        if (state) {
+          state.eventStreamStale = null;
+          state.needsResync = false;
+        }
+        if (this.cursorProjection && typeof this.cursorProjection.applySnapshot === 'function') {
+          this.cursorProjection.applySnapshot(event);
+        }
         if (this.onApplySnapshot) {
           this.onApplySnapshot(event);
         }
@@ -519,7 +670,11 @@
       }
 
       if (evaluation.action === 'reconnect_on_gap') {
-        // Sequence gap means live state was missed; reconnect for fresh snapshot
+        // Sequence gap means live state was missed; flag needsResync and reconnect for fresh snapshot
+        const state = this.stateAccessor();
+        if (state) {
+          state.needsResync = true;
+        }
         this.reconnect();
         return;
       }

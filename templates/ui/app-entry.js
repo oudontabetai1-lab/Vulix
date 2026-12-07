@@ -446,6 +446,21 @@
     const bar = document.createElement('span');
     bar.className = 'scan-status-bar';
     bar.setAttribute('data-testid', 'scan-status-bar');
+    if (global.VulixStateConsistency && typeof global.VulixStateConsistency.classifyCanonicalProgress === 'function') {
+      const canonical = global.VulixStateConsistency.classifyCanonicalProgress(
+        Object.assign({}, currentScanStatus || {}, {
+          status: rawStatus,
+          connection: streamInfo && streamInfo.connection ? streamInfo.connection : 'connected',
+          freshness: state.freshness || (currentScanStatus && currentScanStatus.freshness) || 'fresh',
+        })
+      );
+      bar.setAttribute('data-canonical-progress-mode', canonical.mode);
+      bar.setAttribute('data-canonical-completion-state', canonical.completionState);
+      bar.setAttribute('data-canonical-findings-disposition', canonical.findingsDisposition);
+      if (canonical.percent !== null) {
+        bar.setAttribute('data-canonical-progress-percent', String(canonical.percent));
+      }
+    }
 
     // Main status text: Scan <id> · <status> (preserves exact substrings for tests)
     const main = document.createElement('span');
@@ -823,6 +838,9 @@
         clearMessage();
         clearSetupError();
         setupSurface._scanStartInFlight = false;
+        if (setupSurface._setupInstance && typeof setupSurface._setupInstance.resetHandshake === 'function') {
+          setupSurface._setupInstance.resetHandshake();
+        }
         const existingBtn = getSetupStartBtn();
         if (existingBtn) existingBtn.disabled = false;
         setupSurface.hidden = false;
@@ -861,7 +879,7 @@
             }
           });
         },
-        onStartScan: (config) => {
+        onStartScan: (config, handshakeCtrl) => {
           if (setupSurface && setupSurface._scanStartInFlight) return;
           if (setupSurface) setupSurface._scanStartInFlight = true;
           const startBtn = getSetupStartBtn();
@@ -877,22 +895,49 @@
 
             const callbacks = {
               onAccepted: (scanId) => {
-                if (setupSurface) setupSurface._scanStartInFlight = false;
-                const btn = getSetupStartBtn();
-                if (btn) btn.disabled = false;
-                clearSetupError();
-                if (scanId) {
-                  renderScanStatusBar({ scan_id: scanId, status: 'scanning' });
+                resetInFlight();
+                const sc = global.VulixStateConsistency;
+                let acceptRes = null;
+                if (handshakeCtrl && typeof handshakeCtrl.accept === 'function') {
+                  acceptRes = handshakeCtrl.accept({ status: 'accepted', scanId: scanId || '' });
                 }
-                global.location.hash = '#/monitor';
+                const normalizedId = sc && typeof sc.normalizeScanId === 'function'
+                  ? sc.normalizeScanId(scanId)
+                  : (typeof scanId === 'string' && scanId.trim() ? scanId.trim() : null);
+                const accepted = acceptRes
+                  ? Boolean(acceptRes.canNavigate && acceptRes.state === 'accepted' && acceptRes.scanId)
+                  : Boolean(normalizedId);
+                if (!accepted) {
+                  const rawReason = (acceptRes && acceptRes.error && acceptRes.error.message)
+                    || 'サーバー応答に有効な scan_id が含まれていないため開始を確定できません。';
+                  const safeMsg = sc && typeof sc.redactDiagnosticText === 'function'
+                    ? sc.redactDiagnosticText(rawReason)
+                    : rawReason;
+                  showSetupError(`スキャン開始が確定できませんでした: ${safeMsg}`);
+                  context.textContent = `スキャン開始エラー: ${safeMsg}`;
+                  return;
+                }
+                clearSetupError();
+                const confirmedScanId = (acceptRes && acceptRes.scanId) || normalizedId;
+                renderScanStatusBar({ scan_id: confirmedScanId, status: 'scanning' });
+                global.location.hash = (acceptRes && acceptRes.targetRoute) || '#/monitor';
               },
               onRejected: (rejectionMsg) => {
                 resetInFlight();
-                showSetupError(`スキャン開始が拒否されました: ${rejectionMsg || ''}`);
-                context.textContent = `スキャン開始拒否: ${rejectionMsg || ''}`;
+                if (handshakeCtrl && typeof handshakeCtrl.reject === 'function') {
+                  handshakeCtrl.reject(rejectionMsg || '');
+                }
+                const safeMsg = global.VulixStateConsistency && typeof global.VulixStateConsistency.redactDiagnosticText === 'function'
+                  ? global.VulixStateConsistency.redactDiagnosticText(rejectionMsg || '')
+                  : (rejectionMsg || '');
+                showSetupError(`スキャン開始が拒否されました: ${safeMsg}`);
+                context.textContent = `スキャン開始拒否: ${safeMsg}`;
               },
               onTimeout: () => {
                 resetInFlight();
+                if (handshakeCtrl && typeof handshakeCtrl.timeout === 'function') {
+                  handshakeCtrl.timeout();
+                }
                 showSetupError('スキャン開始リクエストがタイムアウトしました。');
                 context.textContent = 'スキャン開始タイムアウト';
               },
@@ -925,6 +970,9 @@
 
             if (!started) {
               resetInFlight();
+              if (handshakeCtrl && typeof handshakeCtrl.disconnect === 'function') {
+                handshakeCtrl.disconnect('WebSocket未接続。スキャンを開始できませんでした。');
+              }
               showSetupError('WebSocket未接続。スキャンを開始できませんでした。');
               context.textContent = 'WebSocket未接続';
               return;
@@ -934,6 +982,7 @@
       }).then((ok) => {
         if (activeScope !== scope || registry.getActiveId() !== 'setup') return;
         if (ok && setupSurface) {
+          if (typeof ok === 'object') setupSurface._setupInstance = ok;
           clearMessage();
           clearSetupError();
           setupSurface._scanStartInFlight = false;
