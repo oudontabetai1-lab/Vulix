@@ -36,7 +36,7 @@ import math
 import re
 import threading
 from typing import Any, Iterable, Mapping, Optional, Sequence
-from urllib.parse import parse_qsl, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, unquote_plus, urlsplit, urlunsplit
 
 
 # ---------------------------------------------------------------------------
@@ -430,13 +430,18 @@ def _extract_carrier_secrets(
         except ValueError:
             parts = None
         if parts is not None:
-            if parts.password:
-                found.append(parts.password)
-            if parts.username:
-                found.append(parts.username)
-            for _, qv in parse_qsl(parts.query, keep_blank_values=False):
-                if qv:
-                    found.append(qv)
+            # Keep wire spellings as well as values echoed after URL/form decoding.
+            tokens = [parts.username, parts.password]
+            tokens.extend(pair.partition("=")[2] for pair in parts.query.split("&"))
+            for token in tokens:
+                if not token:
+                    continue
+                found.append(token)
+                for decode in (unquote, unquote_plus):
+                    value = token
+                    while (decoded := decode(value)) != value:
+                        found.append(decoded)
+                        value = decoded
     return found
 
 
@@ -1564,6 +1569,7 @@ class AuthorizationEvaluationRequest:
             self.target_resource_id,
             self.operation.action,
             self.workflow_state,
+            self.relationship.value,
         )
 
 
@@ -2175,7 +2181,9 @@ def build_finding_payloads(
         check_type, severity, cvss_vector, cvss_score = _VERDICT_TO_PRIVESC_CHECK[
             res.verdict.value
         ]
-        composite_field_name = f"{res.operation_key}|{'|'.join(res.composite_key)}"
+        composite_field_name = json.dumps(
+            (res.operation_key, *res.composite_key), ensure_ascii=False, separators=(",", ":")
+        )
         payloads.append({
             "check_type": check_type,
             "severity": severity,

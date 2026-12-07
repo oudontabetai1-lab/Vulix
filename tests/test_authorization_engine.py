@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+from dataclasses import replace
 import pytest
 
 from wscan.authorization_engine import (
@@ -1046,3 +1047,72 @@ def test_swapper_validates_replacement_scalar_before_string_conversion() -> None
                 source_path_id="1",
                 replacement=bad,
             )
+
+
+@pytest.mark.parametrize("url_template", [
+    "https://user:{}@app.example.test/orders",
+    "https://{}@app.example.test/orders",
+    "https://app.example.test/orders?token={}&token=other",
+])
+@pytest.mark.parametrize(("raw", "echoes"), [
+    ("paper%40mint", ("paper@mint", "paper%40mint")),
+    ("paper%2540mint", ("paper@mint", "paper%40mint", "paper%2540mint")),
+    ("paper%2Bmint+leaf", ("paper+mint+leaf", "paper+mint leaf", "paper mint leaf")),
+])
+def test_url_credentials_redacted_in_conflict_diagnostics(url_template, raw, echoes):
+    op = extract_operation_from_openapi_item(method="GET", path_template="/orders")
+    engine = AuthorizationEngine(AuthorizationMatrix([
+        PolicyRule(op.operation_key(), ExpectedDecision.DENY, relationship=ActorRelationship.SAME_ROLE_OTHER),
+    ]))
+    for echo in echoes:
+        result = engine.evaluate(AuthorizationEvaluationRequest(
+            operation=op,
+            actor=_same_role_bob(),
+            relationship=ActorRelationship.SAME_ROLE_OTHER,
+            target_resource_id="1001",
+            observation=ResponseObservation(status_code=409, denial_reason=echo),
+            request_url=url_template.format(raw),
+        ))
+        assert result.diagnostics["denial_reason"] == REDACTED
+        for spelling in (raw, *echoes):
+            assert spelling not in result.to_json()
+
+
+def test_adapter_keeps_delimiter_and_relationship_variants_distinct():
+    from wscan.scanners.base import Finding, finding_dedup_key_for
+
+    op = extract_operation_from_openapi_item(method="GET", path_template="/orders/{id}")
+    relationships = (ActorRelationship.SAME_ROLE_OTHER, ActorRelationship.CROSS_TENANT)
+    engine = AuthorizationEngine(AuthorizationMatrix([
+        PolicyRule(op.operation_key(), ExpectedDecision.DENY, relationship=rel)
+        for rel in relationships
+    ]))
+    request = AuthorizationEvaluationRequest(
+        operation=op,
+        actor=_same_role_bob(),
+        relationship=relationships[0],
+        target_resource_id="1001",
+        observation=_control_ok('{"order_id":"1001"}', "1001"),
+        control_observation=_control_ok('{"order_id":"1001"}', "1001"),
+        request_url="https://app.example.test/orders/1001",
+    )
+    results = [
+        engine.evaluate(replace(request, actor=replace(request.actor, identity_id=actor, role=role),
+                                relationship=rel))
+        for actor, role in [("a|b", "c"), ("a", "b|c"), ("a%7Cb", "c"),
+                            ("a:,b", "c"), ("a", "b:,c")]
+        for rel in relationships
+    ]
+    # Shift a delimiter across the operation key / operation ID boundary.
+    base = results[0]
+    results.extend([
+        replace(base, operation_key="op|part", composite_key=("id", *base.composite_key[1:])),
+        replace(base, operation_key="op", composite_key=("part|id", *base.composite_key[1:])),
+    ])
+    # The tenant and target ID are adjacent components as well.
+    for tenant, target in [("west|1001", "detail"), ("west", "1001|detail")]:
+        results.append(replace(base, composite_key=(
+            *base.composite_key[:5], tenant, target, *base.composite_key[7:],
+        )))
+    keys = [finding_dedup_key_for(Finding(**p)) for p in build_finding_payloads(results * 2)]
+    assert len(keys) == len(set(keys)) == len(results)
