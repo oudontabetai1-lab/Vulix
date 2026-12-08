@@ -310,7 +310,7 @@ def test_embedded_monitor_shows_state_only_in_shared_header(open_monitor):
         assert page.locator(f"#monitorModule {selector}").is_hidden(), selector
     # 旧ヘッダーにしか無い値と操作は残る。
     for selector in ["#statPages", "#statCurrent", "#statFindings", "#statElapsed",
-                     ".layout-preset-btn[data-preset='log-focused']", "a[title='管理画面(ポータル)へ戻る']"]:
+                     ".layout-preset-btn[data-preset='log_focus']", "a[title='管理画面(ポータル)へ戻る']"]:
         assert page.locator(f"#monitorModule {selector}").is_visible(), selector
     assert page.locator("#scanContext .scan-status-message").inner_text() == "スキャン中: http://mock.invalid"
     assert page.locator("#scanContext .scan-target-url").inner_text() == "http://mock.invalid"
@@ -358,8 +358,8 @@ def test_embedded_monitor_operations_reach_the_stream(open_monitor):
     module.locator(".ib-btn.abort").click()
     wait_sent("abort")
     page.wait_for_function("() => document.querySelector('#scanContext .scan-status-message')?.textContent === '中断処理中...'")
-    module.locator(".layout-preset-btn[data-preset='log-focused']").click()
-    assert module.locator(".layout-preset-btn[data-preset='log-focused']").get_attribute("aria-pressed") == "true"
+    module.locator(".layout-preset-btn[data-preset='log_focus']").click()
+    assert module.locator(".layout-preset-btn[data-preset='log_focus']").get_attribute("aria-pressed") == "true"
     stream.sockets[-1].send(stream.envelope("scan_complete", 3, {
         "status": "done", "scan_id": SCAN_ID, "findings": [], "total_findings": 0}))
     for selector in ["#openReportBtn", "#downloadZipBtn"]:

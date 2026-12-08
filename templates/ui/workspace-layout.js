@@ -3,22 +3,29 @@
   'use strict';
 
   const PANE_NAMES = Object.freeze(['browser', 'inspector', 'logs']);
+  // Monitor の左/中央/右 = Event Log / Scan Workspace(ブラウザ) / Findings(詳細)。
   const PANE_ALIASES = Object.freeze({
     browser: 'browser',
     inspector: 'inspector',
     logs: 'logs',
-    left: 'browser',
-    center: 'inspector',
-    right: 'logs',
+    left: 'logs',
+    center: 'browser',
+    right: 'inspector',
   });
   const VIEWS = new Set(['portal', 'setup', 'monitor', 'findings', 'crawl', 'traffic', 'agent-skills', 'settings', 'audit']);
   const ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
   const STORAGE_KEYS = new Set(['preset', 'ratios', 'collapsed', 'maximized', 'filters', 'activeTab']);
-  const DEFAULT_RATIOS = Object.freeze({ browser: 34, inspector: 42, logs: 24 });
+  const DEFAULT_RATIOS = Object.freeze({ browser: 56, inspector: 22, logs: 22 });
   const PRESETS = Object.freeze({
-    standard: Object.freeze({ browser: 34, inspector: 42, logs: 24 }),
-    browser_focus: Object.freeze({ browser: 56, inspector: 28, logs: 16 }),
-    log_focus: Object.freeze({ browser: 24, inspector: 28, logs: 48 }),
+    standard: Object.freeze({ browser: 56, inspector: 22, logs: 22 }),
+    browser_focus: Object.freeze({ browser: 66, inspector: 22, logs: 12 }),
+    log_focus: Object.freeze({ browser: 42, inspector: 18, logs: 40 }),
+  });
+  // プリセットが畳むペイン（ブラウザ重視は Event Log、ログ重視は Findings を畳む）。
+  const PRESET_COLLAPSED = Object.freeze({
+    standard: Object.freeze([]),
+    browser_focus: Object.freeze(['logs']),
+    log_focus: Object.freeze(['inspector']),
   });
   const RATIO_BOUNDS = Object.freeze({
     browser: Object.freeze({ min: 16, max: 70 }),
@@ -92,7 +99,7 @@
   function cleanPreferences(value) {
     if (!isPlainObject(value)) return {};
     const result = {};
-    if (typeof value.preset === 'string' && Object.prototype.hasOwnProperty.call(PRESETS, value.preset)) {
+    if (value.preset === 'custom' || (typeof value.preset === 'string' && Object.prototype.hasOwnProperty.call(PRESETS, value.preset))) {
       result.preset = value.preset;
     }
     if (isPlainObject(value.ratios)) result.ratios = normalizeRatios(value.ratios);
@@ -159,6 +166,7 @@
     next.preset = name;
     next.ratios = normalizeRatios(PRESETS[name]);
     next.collapsed = { browser: false, inspector: false, logs: false };
+    for (const pane of PRESET_COLLAPSED[name]) next.collapsed[pane] = true;
     next.maximized = null;
     return next;
   }
@@ -169,8 +177,11 @@
     if (!target || !finiteNumber(value) || value < 0) return next;
     const bounds = RATIO_BOUNDS[target];
     const desired = Math.min(bounds.max, Math.max(bounds.min, value));
-    const others = PANE_NAMES.filter((name) => name !== target);
-    const available = 100 - desired;
+    // 端のペインは中央(browser)との境界を動かすので、差分は browser だけが吸収する。
+    const others = target === 'browser' ? PANE_NAMES.filter((name) => name !== target) : ['browser'];
+    const fixed = PANE_NAMES.filter((name) => name !== target && !others.includes(name))
+      .reduce((sum, name) => sum + next.ratios[name], 0);
+    const available = 100 - desired - fixed;
     const otherTotal = others.reduce((sum, name) => sum + next.ratios[name], 0);
     next.ratios[target] = desired;
     if (!finiteNumber(otherTotal) || otherTotal <= 0) {
@@ -205,10 +216,52 @@
     return next;
   }
 
+  const LEGACY_MONITOR_KEY = 'vulix:monitor-layout:v1';
+  const LEGACY_PRESETS = Object.freeze({ standard: 'standard', 'browser-focused': 'browser_focus', 'log-focused': 'log_focus' });
+
+  // 旧 Monitor 形式（px 幅・left/center/right）を共通形式へ変換する。壊れた値は既定へ。
+  function migrateLegacyMonitorLayout(raw, containerWidth = 1280) {
+    let old = null;
+    try { old = typeof raw === 'string' ? JSON.parse(raw) : null; } catch (_) { old = null; }
+    if (!isPlainObject(old) || old.version !== 1) return defaultLayout();
+    if (typeof old.preset === 'string' && Object.prototype.hasOwnProperty.call(LEGACY_PRESETS, old.preset)) {
+      return applyPreset(LEGACY_PRESETS[old.preset], defaultLayout());
+    }
+    const width = finiteNumber(containerWidth) && containerWidth > 0 ? containerWidth : 1280;
+    const pct = (px, fallback) => (finiteNumber(px) && px > 0 ? (px / width) * 100 : fallback);
+    const logs = pct(old.leftWidth, DEFAULT_RATIOS.logs);
+    const inspector = pct(old.rightWidth, DEFAULT_RATIOS.inspector);
+    const collapsed = {};
+    const max = isPlainObject(old.collapsed) ? old.collapsed : {};
+    for (const side of ['left', 'center', 'right']) collapsed[PANE_ALIASES[side]] = max[side] === true;
+    return safeLayout({
+      preset: 'custom',
+      ratios: { logs, inspector, browser: Math.max(0, 100 - logs - inspector) },
+      collapsed,
+      maximized: canonicalPane(old.maximized),
+    });
+  }
+
+  function initialLayout(storage, storageKey, legacyKey, legacyWidth) {
+    if (legacyKey && storage) {
+      try {
+        const legacy = storage.getItem(legacyKey);
+        if (legacy != null) {
+          // 旧キーは 1 回だけ読む。新キーが既にあればそちらを優先して旧キーを捨てる。
+          if (storage.getItem(storageKey) == null) {
+            saveLayoutPreference(storage, migrateLegacyMonitorLayout(legacy, legacyWidth), storageKey);
+          }
+          if (typeof storage.removeItem === 'function') storage.removeItem(legacyKey);
+        }
+      } catch (_) { /* storage 不可でも既定で続行 */ }
+    }
+    return loadLayoutPreference(storage, storageKey);
+  }
+
   function createMonitorLayoutController(options = {}) {
     const storage = options.storage || null;
     const storageKey = options.storageKey || 'vulix:workspace-layout:v1';
-    let state = loadLayoutPreference(storage, storageKey);
+    let state = initialLayout(storage, storageKey, options.legacyKey, options.legacyWidth);
     const listeners = new Set();
     const notify = () => listeners.forEach((listener) => listener(getState()));
     const setState = (next) => {
@@ -397,7 +450,11 @@
   const exported = {
     PANE_NAMES,
     PRESETS,
+    PRESET_COLLAPSED,
     RATIO_BOUNDS,
+    LEGACY_MONITOR_KEY,
+    canonicalPane,
+    migrateLegacyMonitorLayout,
     defaultLayout,
     normalizeRatios,
     clampRatios,

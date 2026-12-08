@@ -367,16 +367,16 @@ def test_app_monitor_screen_panes_and_live_channel(e2e_harness: UIHarness):
         val_after_right = page.evaluate(
             "() => Number(document.querySelector('#monitorModule').shadowRoot.querySelector('#sepLeft').getAttribute('aria-valuenow'))"
         )
-        assert val_after_right == 340
+        assert val_after_right == 24
 
         page.keyboard.press("ArrowLeft")
         val_after_left = page.evaluate(
             "() => Number(document.querySelector('#monitorModule').shadowRoot.querySelector('#sepLeft').getAttribute('aria-valuenow'))"
         )
-        assert val_after_left == 320
+        assert val_after_left == 22
 
         # 2. Preset switching
-        page.evaluate("() => document.querySelector('#monitorModule').shadowRoot.querySelector('[data-preset=\"browser-focused\"]').click()")
+        page.evaluate("() => document.querySelector('#monitorModule').shadowRoot.querySelector('[data-preset=\"browser_focus\"]').click()")
         is_left_collapsed = page.evaluate(
             "() => document.querySelector('#monitorModule').shadowRoot.querySelectorAll('.panel')[0].classList.contains('is-collapsed')"
         )
@@ -389,7 +389,7 @@ def test_app_monitor_screen_panes_and_live_channel(e2e_harness: UIHarness):
         assert is_left_collapsed_std is False
 
         # 3. Reload restores layout preferences from localStorage
-        page.evaluate("() => document.querySelector('#monitorModule').shadowRoot.querySelector('[data-preset=\"log-focused\"]').click()")
+        page.evaluate("() => document.querySelector('#monitorModule').shadowRoot.querySelector('[data-preset=\"log_focus\"]').click()")
         page.reload(wait_until="domcontentloaded")
         page.wait_for_function("""() => {
             const frame = document.querySelector('#monitorFrame')?.contentWindow;

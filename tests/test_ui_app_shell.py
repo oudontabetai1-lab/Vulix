@@ -617,9 +617,9 @@ def test_app_monitor_pane_layout_adjustable_accessible_and_persisted(ui_harness:
     assert sep_left["role"] == "separator"
     assert sep_left["tabindex"] == "0"
     assert sep_left["orientation"] == "vertical"
-    assert sep_left["valuenow"] == 320
-    assert sep_left["valuemin"] == 160
-    assert sep_left["valuemax"] >= 700
+    assert sep_left["valuenow"] == 22
+    assert sep_left["valuemin"] == 12
+    assert sep_left["valuemax"] == 60
 
     # 2. Keyboard resize on separator
     page.evaluate("() => document.querySelector('#monitorModule').shadowRoot.querySelector('#sepLeft').focus()")
@@ -627,17 +627,17 @@ def test_app_monitor_pane_layout_adjustable_accessible_and_persisted(ui_harness:
     val_after_right = page.evaluate(
         "() => Number(document.querySelector('#monitorModule').shadowRoot.querySelector('#sepLeft').getAttribute('aria-valuenow'))"
     )
-    assert val_after_right == 340
+    assert val_after_right == 24
 
     page.keyboard.press("ArrowLeft")
     val_after_left = page.evaluate(
         "() => Number(document.querySelector('#monitorModule').shadowRoot.querySelector('#sepLeft').getAttribute('aria-valuenow'))"
     )
-    assert val_after_left == 320
+    assert val_after_left == 22
 
     # 3. Presets application without remount
     # Browser-focused preset
-    page.evaluate("() => document.querySelector('#monitorModule').shadowRoot.querySelector('[data-preset=\"browser-focused\"]').click()")
+    page.evaluate("() => document.querySelector('#monitorModule').shadowRoot.querySelector('[data-preset=\"browser_focus\"]').click()")
     is_left_col = page.evaluate(
         "() => document.querySelector('#monitorModule').shadowRoot.querySelectorAll('.panel')[0].classList.contains('is-collapsed')"
     )
@@ -651,7 +651,7 @@ def test_app_monitor_pane_layout_adjustable_accessible_and_persisted(ui_harness:
     assert is_left_col_std is False
 
     # Log-focused preset
-    page.evaluate("() => document.querySelector('#monitorModule').shadowRoot.querySelector('[data-preset=\"log-focused\"]').click()")
+    page.evaluate("() => document.querySelector('#monitorModule').shadowRoot.querySelector('[data-preset=\"log_focus\"]').click()")
     is_right_col = page.evaluate(
         "() => document.querySelector('#monitorModule').shadowRoot.querySelectorAll('.panel')[2].classList.contains('is-collapsed')"
     )
@@ -691,15 +691,15 @@ def test_app_monitor_pane_layout_adjustable_accessible_and_persisted(ui_harness:
     wait_for_websocket_count(page, sockets, 1)
     assert len(sockets) == 1, f"expected 1 persistent websocket before reload, found {len(sockets)}"
 
-    stored_str = page.evaluate("() => localStorage.getItem('vulix:monitor-layout:v1')")
+    stored_str = page.evaluate("() => localStorage.getItem('vulix:workspace-layout:v1')")
     assert stored_str is not None
     stored = json.loads(stored_str)
-    assert stored["version"] == 1
+    assert stored["preset"] in ("standard", "custom")
     assert "token" not in stored_str
     assert "password" not in stored_str
 
-    # Select browser-focused preset and reload to verify restore
-    page.evaluate("() => document.querySelector('#monitorModule').shadowRoot.querySelector('[data-preset=\"browser-focused\"]').click()")
+    # Select browser_focus preset and reload to verify restore
+    page.evaluate("() => document.querySelector('#monitorModule').shadowRoot.querySelector('[data-preset=\"browser_focus\"]').click()")
     page.reload(wait_until="domcontentloaded")
     page.wait_for_function(
         "() => Boolean(document.querySelector('#monitorModule')?.shadowRoot?.querySelector('#sepLeft'))"
@@ -711,15 +711,15 @@ def test_app_monitor_pane_layout_adjustable_accessible_and_persisted(ui_harness:
     active_preset = page.evaluate(
         "() => document.querySelector('#monitorModule').shadowRoot.querySelector('.layout-preset-btn.active')?.dataset?.preset"
     )
-    assert active_preset == "browser-focused"
+    assert active_preset == "browser_focus"
 
     # 6. Narrow screens (< 768px) stack without losing state
     page.set_viewport_size({"width": 640, "height": 800})
     page.wait_for_function(
         "() => window.getComputedStyle(document.querySelector('#monitorModule').shadowRoot.querySelector('#sepLeft')).display === 'none'"
     )
-    stored_after_narrow = json.loads(page.evaluate("() => localStorage.getItem('vulix:monitor-layout:v1')"))
-    assert stored_after_narrow["preset"] == "browser-focused"
+    stored_after_narrow = json.loads(page.evaluate("() => localStorage.getItem('vulix:workspace-layout:v1')"))
+    assert stored_after_narrow["preset"] == "browser_focus"
 
     # Restore viewport width
     page.set_viewport_size({"width": 1440, "height": 800})
