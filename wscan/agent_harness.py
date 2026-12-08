@@ -1769,7 +1769,8 @@ class AgentHarness:
 
     def record_episode_outcome(self, outcome: EpisodeOutcome) -> EpisodeOutcome:
         data = outcome.to_dict()
-        data["detail"] = self._sanitize_value(data["detail"])
+        # 伏せてから切り詰める（先に切ると境界をまたぐ秘密が一致せず一部が残る）
+        data["detail"] = self._sanitize_value(data["detail"])[:200]
         self.state.episode_outcomes.append(data)
         self.checkpoint()
         return outcome
@@ -1843,6 +1844,9 @@ class AgentHarness:
                     self.state.stop_reason = f"episode_incomplete:{episode_gaps[0]}"
                 else:
                     self.state.stop_reason = "agent_incomplete"
+            if self.state.stop_reason.startswith("episode_incomplete:"):
+                # 結果の理由が空にならないよう gap としても残す
+                self.state.coverage_gaps = _unique([*self.state.coverage_gaps, self.state.stop_reason])
         checkpoint_ok = self.checkpoint()
         if not checkpoint_ok:
             self.state.status = AgentRunStatus.EVIDENCE_INCOMPLETE

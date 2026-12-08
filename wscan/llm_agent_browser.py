@@ -1143,7 +1143,7 @@ class AgentBrowserScanner:
             steps_used=steps_used,
             step_budget=int(episode_budget or 0),
             evidence_refs=tuple(work.evidence_ids),
-            detail=error[:200],
+            detail=error,
         ))
 
     def _record_grounding_result(self, tool_name: str, args: dict, result) -> None:

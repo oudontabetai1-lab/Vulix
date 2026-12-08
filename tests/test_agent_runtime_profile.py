@@ -297,3 +297,34 @@ def test_episode_outcomes_survive_resume_and_old_checkpoints_load(tmp_path):
     legacy = resumed.state.to_dict()
     legacy.pop("episode_outcomes")
     assert AgentRunState.from_dict(legacy).episode_outcomes == []
+
+
+def test_episode_error_detail_is_redacted_before_truncation(tmp_path):
+    secret = "Sk9-registered-secret-value"
+    harness = AgentHarness(tmp_path, _spec(), secret_values=(secret,))
+    work = harness.enqueue(AgentRole.EXPLORER, "http://fixture.test")
+    harness.next_work()
+    scanner = AgentBrowserScanner("http://fixture.test/")
+    scanner._harness = harness
+    scanner._active_episode_id = f"{work.work_id}:1"
+    # 秘密が 200 字の境界をまたぐ位置に来る
+    scanner._record_episode_outcome(None, 0, error="x" * 190 + secret + " trailing")
+    detail = harness.state.episode_outcomes[-1]["detail"]
+    assert len(detail) <= 200
+    assert secret[:6] not in detail and "<redacted" in detail
+    assert secret[:6] not in (tmp_path / "agent_state.json").read_text()
+
+
+def test_episode_gate_alone_gives_a_visible_reason(tmp_path):
+    from wscan.terminal_outcome import agent_result_outcome
+    harness, work_id = _completed_harness(tmp_path)
+    harness.record_episode_outcome(EpisodeOutcome(
+        f"{work_id}:1", work_id, "explorer", OutcomeStatus.PARTIAL, EpisodeEndReason.BUDGET_EXHAUSTED,
+    ))
+    assert harness.finalize(success=True, coverage_complete=True) is AgentRunStatus.PARTIAL
+    gap = "episode_incomplete:explorer:budget_exhausted"
+    assert harness.state.coverage_gaps == [gap]
+    result = SimpleNamespace(error=None, harness_status="partial", success=True,
+                             coverage_gaps=list(harness.state.coverage_gaps), findings=[])
+    outcome = agent_result_outcome(result)
+    assert outcome["reason"] == gap and outcome["exit_code"] != 0
