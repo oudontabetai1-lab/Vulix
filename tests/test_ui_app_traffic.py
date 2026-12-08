@@ -113,6 +113,8 @@ def test_traffic_module_no_data_export_api():
         "buildFindingsLink",
         "formatFindingsCount",
         "resolveTrafficActions",
+        "renderTrafficEntryViewer",
+        "renderTrafficDetailBody",
         "filterTraffic",
         "computeTrafficCounts",
         "renderTrafficView",

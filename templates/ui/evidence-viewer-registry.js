@@ -53,22 +53,31 @@
     return 'fallback';
   }
 
-  function render(finding, helpers) {
+  // options.resolve(kind, hasLocalViewer) -> {dedicated, label}: 画面が manifest 照会の結果を渡す。
+  // 専用でなければ汎用表示に落とし「専用表示なし」と理由を出す（未指定時は従来どおり）。
+  function render(finding, helpers, options) {
     const safeFinding = clean(finding, '', helpers);
     delete safeFinding.screenshot_b64;
     const safe = safeFinding.evidence_details || {};
     const context = { finding: safeFinding, safe, escape };
     const type = String(finding.evidence_type || finding.check_type || '').toLowerCase();
     const kind = viewers.has(type) ? type : evidenceKind(finding);
-    const custom = viewers.get(kind);
-    const renderer = custom || builtins.get(kind) || builtins.get('fallback');
+    const resolve = options && typeof options.resolve === 'function' ? options.resolve : null;
+    const decision = resolve ? resolve(kind, viewers.has(kind)) : null;
+    const generic = Boolean(decision && !decision.dedicated);
+    const custom = generic ? null : viewers.get(kind);
+    const renderer = custom || (generic ? null : builtins.get(kind)) || builtins.get('fallback');
     let html = renderer(context);
     if (custom) html = `<div class="fc-viewer-custom-text">${escape(String(html ?? ''))}</div>`;
     else if (typeof html !== 'string') html = escape(String(html ?? ''));
+    const note = generic
+      ? `<p class="evidence-viewer-generic-note" role="note">専用表示なし（汎用表示）: ${escape(decision.label || decision.reason || '')}</p>`
+      : '';
     const req = finding.request ? row('Request', clean(finding.request, 'request', helpers)) : '';
     const resp = finding.response ? row('Response', clean(finding.response, 'response', helpers)) : '';
     const details = Object.keys(safe).length ? row('Details', safe) : '';
-    return `<section class="evidence-viewer" data-evidence-kind="${escape(kind)}">${html}${req}${resp}${details}</section>`;
+    const viewerAttr = resolve ? ` data-viewer="${generic ? 'generic' : 'dedicated'}"` : '';
+    return `<section class="evidence-viewer" data-evidence-kind="${escape(kind)}"${viewerAttr}>${note}${html}${req}${resp}${details}</section>`;
   }
 
   function cleanText(value, key, helpers) {

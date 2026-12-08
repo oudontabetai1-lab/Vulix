@@ -262,6 +262,137 @@
   /**
    * DOM Renderer for the Traffic screen.
    */
+  /**
+   * Traffic viewer: 1 件のリクエスト/レスポンス詳細を描く。画面 viewer registry に 'traffic' として登録し、
+   * Traffic 画面は registry 照会（resolveViewer）を経てこれを使う。値は registry 側で key ベース redact 済み。
+   */
+  function renderTrafficEntryViewer(entry) {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'traffic-viewer';
+    wrapper.dataset.viewer = 'traffic';
+    // 従来どおり各カードを詳細ペインの flex 子として並べる
+    wrapper.style.display = 'contents';
+
+    // Request Metadata Card
+    const reqCard = document.createElement('div');
+    reqCard.className = 'traffic-card';
+    const reqTitle = document.createElement('div');
+    reqTitle.className = 'traffic-card-title';
+    reqTitle.textContent = 'リクエスト詳細 (Request)';
+    reqCard.appendChild(reqTitle);
+
+    const reqMeta = document.createElement('div');
+    reqMeta.className = 'traffic-meta-line';
+    reqMeta.textContent = `Method: ${entry.method} | Size: ${formatBytes(entry.request_size)} | Type: ${escapeHtml(entry.request_content_type || '—')}`;
+    reqCard.appendChild(reqMeta);
+
+    if (entry.request_headers && Object.keys(entry.request_headers).length > 0) {
+      const hTitle = document.createElement('div');
+      hTitle.className = 'traffic-subheading';
+      hTitle.textContent = 'Headers:';
+      const hTable = document.createElement('table');
+      hTable.className = 'ui-table traffic-subtable';
+      const hTbody = document.createElement('tbody');
+      Object.entries(entry.request_headers).forEach(([hk, hv]) => {
+        const tr = document.createElement('tr');
+        const tdK = document.createElement('td');
+        tdK.className = 'traffic-header-key';
+        tdK.textContent = hk;
+        const tdV = document.createElement('td');
+        tdV.className = 'traffic-header-val';
+        tdV.textContent = redactDisplayText(hv);
+        tr.append(tdK, tdV);
+        hTbody.appendChild(tr);
+      });
+      hTable.appendChild(hTbody);
+      reqCard.append(hTitle, hTable);
+    }
+
+    if (entry.post_data_preview) {
+      const bTitle = document.createElement('div');
+      bTitle.className = 'traffic-subheading';
+      bTitle.textContent = 'Body Preview (伏字・上限長):';
+      const pre = document.createElement('pre');
+      pre.className = 'traffic-body-pre';
+      pre.textContent = redactDisplayText(entry.post_data_preview);
+      reqCard.append(bTitle, pre);
+    }
+    wrapper.appendChild(reqCard);
+
+    // Response Metadata Card
+    const respCard = document.createElement('div');
+    respCard.className = 'traffic-card';
+    const respTitle = document.createElement('div');
+    respTitle.className = 'traffic-card-title';
+    respTitle.textContent = 'レスポンス詳細 (Response)';
+    respCard.appendChild(respTitle);
+
+    const respMeta = document.createElement('div');
+    respMeta.className = 'traffic-meta-line';
+    respMeta.textContent = `Status: ${entry.status != null ? entry.status : '—'} | Size: ${formatBytes(entry.response_size)} | Type: ${escapeHtml(entry.response_content_type || '—')}`;
+    respCard.appendChild(respMeta);
+
+    if (entry.response_headers && Object.keys(entry.response_headers).length > 0) {
+      const rhTitle = document.createElement('div');
+      rhTitle.className = 'traffic-subheading';
+      rhTitle.textContent = 'Headers:';
+      const rhTable = document.createElement('table');
+      rhTable.className = 'ui-table traffic-subtable';
+      const rhTbody = document.createElement('tbody');
+      Object.entries(entry.response_headers).forEach(([hk, hv]) => {
+        const tr = document.createElement('tr');
+        const tdK = document.createElement('td');
+        tdK.className = 'traffic-header-key';
+        tdK.textContent = hk;
+        const tdV = document.createElement('td');
+        tdV.className = 'traffic-header-val';
+        tdV.textContent = redactDisplayText(hv);
+        tr.append(tdK, tdV);
+        rhTbody.appendChild(tr);
+      });
+      rhTable.appendChild(rhTbody);
+      respCard.append(rhTitle, rhTable);
+    }
+
+    if (entry.response_preview) {
+      const rbTitle = document.createElement('div');
+      rbTitle.className = 'traffic-subheading';
+      rbTitle.textContent = 'Body Preview (伏字・上限長):';
+      const pre = document.createElement('pre');
+      pre.className = 'traffic-body-pre';
+      pre.textContent = redactDisplayText(entry.response_preview);
+      respCard.append(rbTitle, pre);
+    }
+    wrapper.appendChild(respCard);
+    return wrapper;
+  }
+
+  function registerTrafficViewer() {
+    const reg = global.VulixFeatureViewerRegistry;
+    if (reg && reg.screenViewers && typeof reg.screenViewers.register === 'function') {
+      reg.screenViewers.register('traffic', renderTrafficEntryViewer);
+    }
+  }
+  registerTrafficViewer();
+
+  /**
+   * 詳細ペインの本体を registry 照会で選ぶ。専用 viewer が使えなければ、伏字済みの要約だけを
+   * 「専用表示なし（汎用表示）」として出す（本文プレビューやヘッダ値は出さない）。
+   */
+  function renderTrafficDetailBody(entry, viewerState) {
+    const reg = global.VulixFeatureViewerRegistry;
+    if (!reg || typeof reg.resolveViewer !== 'function') return renderTrafficEntryViewer(entry);
+    const resolution = reg.resolveViewer(viewerState, 'traffic');
+    if (resolution.dedicated && reg.screenViewers) return reg.screenViewers.render('traffic', entry);
+    return reg.renderGenericViewer('traffic', {
+      method: entry && entry.method,
+      url: redactDisplayUrl(entry && entry.url),
+      status: entry && entry.status,
+      request_size: entry && entry.request_size,
+      response_size: entry && entry.response_size,
+    }, resolution);
+  }
+
   function renderTrafficView(container, options) {
     options = options || {};
     const api = options.api || (global.VulixApiClient && new global.VulixApiClient.ApiClient());
@@ -270,6 +401,7 @@
     let allScans = [];
     let currentScanId = '';
     let allEntries = [];
+    let viewerState = null;
     let backendAvailable = true;
     let backendReason = '';
     let isTruncated = false;
@@ -492,97 +624,7 @@
       ipCard.appendChild(ipGrid);
       detailPane.appendChild(ipCard);
 
-      // Request Metadata Card
-      const reqCard = document.createElement('div');
-      reqCard.className = 'traffic-card';
-      const reqTitle = document.createElement('div');
-      reqTitle.className = 'traffic-card-title';
-      reqTitle.textContent = 'リクエスト詳細 (Request)';
-      reqCard.appendChild(reqTitle);
-
-      const reqMeta = document.createElement('div');
-      reqMeta.className = 'traffic-meta-line';
-      reqMeta.textContent = `Method: ${entry.method} | Size: ${formatBytes(entry.request_size)} | Type: ${escapeHtml(entry.request_content_type || '—')}`;
-      reqCard.appendChild(reqMeta);
-
-      if (entry.request_headers && Object.keys(entry.request_headers).length > 0) {
-        const hTitle = document.createElement('div');
-        hTitle.className = 'traffic-subheading';
-        hTitle.textContent = 'Headers:';
-        const hTable = document.createElement('table');
-        hTable.className = 'ui-table traffic-subtable';
-        const hTbody = document.createElement('tbody');
-        Object.entries(entry.request_headers).forEach(([hk, hv]) => {
-          const tr = document.createElement('tr');
-          const tdK = document.createElement('td');
-          tdK.className = 'traffic-header-key';
-          tdK.textContent = hk;
-          const tdV = document.createElement('td');
-          tdV.className = 'traffic-header-val';
-          tdV.textContent = redactDisplayText(hv);
-          tr.append(tdK, tdV);
-          hTbody.appendChild(tr);
-        });
-        hTable.appendChild(hTbody);
-        reqCard.append(hTitle, hTable);
-      }
-
-      if (entry.post_data_preview) {
-        const bTitle = document.createElement('div');
-        bTitle.className = 'traffic-subheading';
-        bTitle.textContent = 'Body Preview (伏字・上限長):';
-        const pre = document.createElement('pre');
-        pre.className = 'traffic-body-pre';
-        pre.textContent = redactDisplayText(entry.post_data_preview);
-        reqCard.append(bTitle, pre);
-      }
-      detailPane.appendChild(reqCard);
-
-      // Response Metadata Card
-      const respCard = document.createElement('div');
-      respCard.className = 'traffic-card';
-      const respTitle = document.createElement('div');
-      respTitle.className = 'traffic-card-title';
-      respTitle.textContent = 'レスポンス詳細 (Response)';
-      respCard.appendChild(respTitle);
-
-      const respMeta = document.createElement('div');
-      respMeta.className = 'traffic-meta-line';
-      respMeta.textContent = `Status: ${entry.status != null ? entry.status : '—'} | Size: ${formatBytes(entry.response_size)} | Type: ${escapeHtml(entry.response_content_type || '—')}`;
-      respCard.appendChild(respMeta);
-
-      if (entry.response_headers && Object.keys(entry.response_headers).length > 0) {
-        const rhTitle = document.createElement('div');
-        rhTitle.className = 'traffic-subheading';
-        rhTitle.textContent = 'Headers:';
-        const rhTable = document.createElement('table');
-        rhTable.className = 'ui-table traffic-subtable';
-        const rhTbody = document.createElement('tbody');
-        Object.entries(entry.response_headers).forEach(([hk, hv]) => {
-          const tr = document.createElement('tr');
-          const tdK = document.createElement('td');
-          tdK.className = 'traffic-header-key';
-          tdK.textContent = hk;
-          const tdV = document.createElement('td');
-          tdV.className = 'traffic-header-val';
-          tdV.textContent = redactDisplayText(hv);
-          tr.append(tdK, tdV);
-          rhTbody.appendChild(tr);
-        });
-        rhTable.appendChild(rhTbody);
-        respCard.append(rhTitle, rhTable);
-      }
-
-      if (entry.response_preview) {
-        const rbTitle = document.createElement('div');
-        rbTitle.className = 'traffic-subheading';
-        rbTitle.textContent = 'Body Preview (伏字・上限長):';
-        const pre = document.createElement('pre');
-        pre.className = 'traffic-body-pre';
-        pre.textContent = redactDisplayText(entry.response_preview);
-        respCard.append(rbTitle, pre);
-      }
-      detailPane.appendChild(respCard);
+      detailPane.appendChild(renderTrafficDetailBody(entry, viewerState));
     }
 
     function renderList() {
@@ -888,6 +930,11 @@
 
     async function initScansAndLoad(routeParams) {
       routeParams = routeParams || {};
+      // viewer manifest は一覧取得と並行に読み、詳細を描く前に揃える
+      const featureReg = global.VulixFeatureViewerRegistry;
+      const viewerReady = featureReg && typeof featureReg.loadViewerManifest === 'function'
+        ? featureReg.loadViewerManifest((path) => (scope ? scope.request(path) : api.request(path)))
+        : Promise.resolve(null);
       try {
         const res = await (scope ? scope.request('/api/v1/scans') : api.request('/api/v1/scans'));
         if (res && res.isSuccess() && res.data) {
@@ -936,6 +983,7 @@
       if (routeParams.type) typeSelect.value = routeParams.type;
       if (routeParams.search) searchInput.value = routeParams.search;
 
+      viewerState = await viewerReady;
       if (currentScanId) {
         await loadTrafficForScan(currentScanId);
         loadFindingsForScan(currentScanId);
@@ -1015,6 +1063,8 @@
     buildFindingsLink: buildFindingsLink,
     formatFindingsCount: formatFindingsCount,
     resolveTrafficActions: resolveTrafficActions,
+    renderTrafficEntryViewer: renderTrafficEntryViewer,
+    renderTrafficDetailBody: renderTrafficDetailBody,
     filterTraffic: filterTraffic,
     computeTrafficCounts: computeTrafficCounts,
     renderTrafficView: renderTrafficView,

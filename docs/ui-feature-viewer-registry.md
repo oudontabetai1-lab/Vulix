@@ -28,6 +28,28 @@ manifests render a structured fallback card. Fallbacks preserve the type and
 availability state while redacting fields such as authorization, cookies, tokens,
 secrets, passwords, credentials, and API keys.
 
+## Screen consumption
+
+The manifest lists the screen viewers in `viewers` (`evidence`, `traffic`). The
+Findings, Crawl, and Traffic screens of `/app` load the manifest once per page
+(`loadViewerManifest`; a failed load is not cached and is retried on the next
+mount) and ask `resolveViewer(state, viewerId, kind)` which viewer to use:
+
+- Findings: the evidence block keeps the existing kind selection
+  (`EvidenceViewerRegistry.evidenceKind` or an explicitly registered custom viewer)
+  and renders it with the dedicated viewer only when the manifest declares that
+  evidence type. Otherwise it renders the generic viewer with a visible
+  "専用表示なし（汎用表示）" note and the reason. The evidence text is kept.
+- Crawl: each finding card in the node detail shows the resolved evidence viewer
+  (`証跡表示: DOM` or the same "専用表示なし" text). The manifest loads in the
+  background so the graph is not delayed.
+- Traffic: the request/response cards are the `traffic` viewer registered on the
+  shared `screenViewers` instance. If it cannot be used, the screen shows a
+  generic card with only method, redacted URL, status, and sizes.
+
+Reasons are `manifest_unavailable`, `viewer_unregistered`, and
+`type_unregistered`. A missing manifest never makes a viewer look supported.
+
 ## Capability and workspace gating
 
 Feature, action, and viewer controls are enabled only when the manifest declares

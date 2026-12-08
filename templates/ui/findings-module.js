@@ -554,14 +554,41 @@
     return hash;
   }
 
+  // viewer manifest の照会結果。mount 時に読み込み、未取得なら汎用表示へ落とす。
+  let evidenceViewerState = null;
+
+  /**
+   * 証跡 viewer の選択を VulixFeatureViewerRegistry の照会に委ねる resolve を返す。
+   * registry スクリプトが無い環境（単体テスト等）では undefined＝従来の選択。
+   */
+  function evidenceViewerOptions(state) {
+    const reg = global.VulixFeatureViewerRegistry;
+    if (!reg || typeof reg.resolveViewer !== 'function') return undefined;
+    return {
+      resolve: function (kind, hasLocalViewer) {
+        return reg.resolveViewer(state, 'evidence', kind, { localViewer: hasLocalViewer });
+      },
+    };
+  }
+
+  function loadEvidenceViewerManifest(scope) {
+    const reg = global.VulixFeatureViewerRegistry;
+    if (!reg || typeof reg.loadViewerManifest !== 'function') return Promise.resolve(null);
+    return reg.loadViewerManifest(function (path) { return scope.get(path); }).then(function (state) {
+      evidenceViewerState = state;
+      return state;
+    });
+  }
+
   /**
    * Render evidence block through EvidenceViewerRegistry.
    */
-  function renderEvidenceContent(finding) {
+  function renderEvidenceContent(finding, viewerState) {
     const reg = global.EvidenceViewerRegistry;
     if (reg && typeof reg.render === 'function') {
       try {
-        return reg.render(finding, findingViewerHelpers);
+        const state = viewerState === undefined ? evidenceViewerState : viewerState;
+        return reg.render(finding, findingViewerHelpers, evidenceViewerOptions(state));
       } catch (err) {
         return `<section class="evidence-viewer"><h4>Evidence</h4><div>${escapeHtml(finding.evidence || '')}</div></section>`;
       }
@@ -794,6 +821,7 @@
     let activeUrlFilter = null;
     let checkCatalog = {};
     let checkCatalogLang = 'ja';
+    let viewerReady = Promise.resolve(null);
     let currentManifest = options.manifest || (global.VulixCapabilityReader && global.VulixCapabilityReader.defaultReader && global.VulixCapabilityReader.defaultReader.manifest) || null;
 
     async function loadCapabilityManifest() {
@@ -1428,7 +1456,11 @@
       dom.listContent.replaceChildren();
 
       try {
-        const res = await scope.get(`/api/v1/scans/${encodeURIComponent(scanId)}/findings`);
+        // 証跡 viewer の照会結果が揃ってから描く（manifest は一覧取得と並行に読む）
+        const [res] = await Promise.all([
+          scope.get(`/api/v1/scans/${encodeURIComponent(scanId)}/findings`),
+          viewerReady,
+        ]);
         dom.listStatus.hidden = true;
 
         // データ欠落（evidence.json 無し等・API は 404/500 で findings_available:false を返す）と
@@ -1486,6 +1518,7 @@
     }
 
     async function initScansAndLoad(route) {
+      viewerReady = loadEvidenceViewerManifest(scope);
       const targetScanId = route && route.scanId ? route.scanId : null;
       const targetFindingId = route && route.findingId ? route.findingId : null;
       const targetUrl = route && route.url ? route.url : null;
@@ -1713,6 +1746,8 @@
     buildTrafficLink: buildTrafficLink,
     resolveFindingActions: resolveFindingActions,
     renderEvidenceContent: renderEvidenceContent,
+    evidenceViewerOptions: evidenceViewerOptions,
+    loadEvidenceViewerManifest: loadEvidenceViewerManifest,
     buildFindingsDOM: buildFindingsDOM,
     renderFindingsView: renderFindingsView,
     createFindingsModule: createFindingsModule,

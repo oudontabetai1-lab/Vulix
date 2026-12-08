@@ -8,6 +8,8 @@ from typing import Any
 UI_REGISTRY_API_VERSION = "1.0"
 UI_REGISTRY_KIND = "ui_feature_viewer_registry"
 BUILTIN_EVIDENCE_TYPES = ("http", "json", "dom", "screenshot", "timeline")
+# 画面が照会する viewer（Findings/Crawl の証跡表示と Traffic の詳細表示）
+BUILTIN_SCREEN_VIEWERS = ("evidence", "traffic")
 DEFAULT_SCOPES = ("portal", "scan", "inspection", "admin")
 DEFAULT_MODES = ("normal", "agent", "hybrid")
 DEFAULT_RUNTIME_PROFILES = {
@@ -124,6 +126,7 @@ def build_ui_capability_manifest(
             "check_catalog_version": check_catalog_version,
         },
         "evidence_types": list(BUILTIN_EVIDENCE_TYPES),
+        "viewers": list(BUILTIN_SCREEN_VIEWERS),
         "plugins": plugins,
         "agent_skills": _skill_metadata(agent_skills),
         "runtime_profiles": _redact(profiles),

@@ -447,6 +447,8 @@ Hybrid では Event Log に Phase 1 の URL 数と Agent Finding 数、Phase 2 �
 
 統合画面の Findings（`/app#/findings`）では、過去および最新スキャンの脆弱性一覧を重大度・検査種別・確証状態・出自（決定論スキャナ / Agent独自解釈）で絞り込み、詳細なエビデンスビューアや証跡を確認できます。
 
+Findings・Crawl・Traffic の証跡や通信の表示形式は、サーバーの viewer 定義（`/api/ui/feature-viewer-registry`）を照会して選びます。専用表示が無い証跡種別や、viewer 定義を取得できなかったときは、汎用表示に切り替えて「専用表示なし（汎用表示）」と理由を示します（証跡本文は残し、秘密値は伏せたままです）。Crawl のノード詳細では各 Finding に「証跡表示: DOM」などの表示形式を併記します。
+
 ![統合画面の Findings](images/app-findings.png)
 
 従来のライブモニター内 Findings パネル（`/monitor`）でも同様の結果を確認できます。

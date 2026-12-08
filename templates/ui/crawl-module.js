@@ -97,6 +97,24 @@
   }
 
   /**
+   * Finding の証跡表示を viewer registry に照会する（純粋）。
+   * 種別は EvidenceViewerRegistry.evidenceKind、専用/汎用は VulixFeatureViewerRegistry.resolveViewer が決める。
+   * どちらかが無い・manifest 未取得なら「専用表示なし（汎用表示）」と理由を返す。
+   * @returns {{ kind: string, generic: boolean, text: string }}
+   */
+  function describeFindingViewer(finding, viewerState) {
+    const evidenceReg = global.EvidenceViewerRegistry;
+    const featureReg = global.VulixFeatureViewerRegistry;
+    const kind = evidenceReg && typeof evidenceReg.evidenceKind === 'function'
+      ? evidenceReg.evidenceKind(finding || {}) : 'fallback';
+    const resolution = featureReg && typeof featureReg.resolveViewer === 'function'
+      ? featureReg.resolveViewer(viewerState, 'evidence', kind)
+      : { dedicated: false, label: 'viewer 定義を取得できません' };
+    if (resolution.dedicated) return { kind: kind, generic: false, text: `証跡表示: ${kind.toUpperCase()}` };
+    return { kind: kind, generic: true, text: `証跡表示: 専用表示なし（汎用表示）— ${resolution.label || resolution.reason || ''}` };
+  }
+
+  /**
    * Format finding count and availability for a crawl node.
    * Invariant: unknown / not loaded is never presented as 0.
    *
@@ -588,6 +606,37 @@
     let currentKindFilter = options.kind || 'all';
     let searchQuery = options.search || '';
     let selectedNodeId = null;
+    let viewerState = null;
+    // 表示中の証跡表示ラベル → finding（viewer manifest の到着時に再評価する）
+    const viewerLabelTargets = new Map();
+
+    function applyFindingViewerLabel(el, finding) {
+      if (!viewerState) {
+        el.className = 'crawl-finding-viewer';
+        el.textContent = '証跡表示: viewer 定義を確認中';
+        return;
+      }
+      const info = describeFindingViewer(finding, viewerState);
+      el.className = info.generic ? 'crawl-finding-viewer crawl-finding-viewer-generic' : 'crawl-finding-viewer';
+      el.dataset.evidenceKind = info.kind;
+      el.textContent = info.text;
+    }
+
+    // グラフ表示を待たせないよう manifest は非同期に読み、到着後に表示中ラベルだけ更新する
+    function loadViewerState() {
+      const featureReg = global.VulixFeatureViewerRegistry;
+      if (!featureReg || typeof featureReg.loadViewerManifest !== 'function') {
+        viewerState = { status: 'unavailable', manifest: null };
+        return;
+      }
+      featureReg.loadViewerManifest((path) => api.get(path)).then((state) => {
+        viewerState = state;
+        viewerLabelTargets.forEach((finding, el) => {
+          if (el.isConnected === false) viewerLabelTargets.delete(el);
+          else applyFindingViewerLabel(el, finding);
+        });
+      });
+    }
 
     let viewScale = 1.0;
     let viewTx = 0;
@@ -860,6 +909,7 @@
 
     // ── Helper: Render Node Detail into a Container ──
     function renderNodeDetailContent(targetContainer, node, notInGraphTarget) {
+      viewerLabelTargets.clear();
       if (typeof targetContainer.replaceChildren === 'function') {
         targetContainer.replaceChildren();
       } else {
@@ -1099,6 +1149,11 @@
           const fCheck = doc.createElement('strong');
           fCheck.textContent = ` ${f.check_type || 'finding'}`;
           card.appendChild(fCheck);
+
+          const fViewer = doc.createElement('div');
+          viewerLabelTargets.set(fViewer, f);
+          applyFindingViewerLabel(fViewer, f);
+          card.appendChild(fViewer);
 
           // Plain text ID display (no deep link invented)
           const fId = doc.createElement('div');
@@ -1561,6 +1616,8 @@
 
       try {
         const result = await api.get(endpoint);
+        // manifest の初回生成でグラフ応答を遅らせないよう、グラフ取得後に読む
+        loadViewerState();
         if (!result.ok || !result.data) {
           showBanner('error', `クロールグラフの取得に失敗しました (${result.errorMessage || 'HTTP ' + result.status})。`, '再試行', () => {
             loadCrawlGraph(initialScanId);
@@ -1812,6 +1869,7 @@
     SCHEMA_VERSION: SCHEMA_VERSION,
     formatCompleteness: formatCompleteness,
     formatNodeFindingCount: formatNodeFindingCount,
+    describeFindingViewer: describeFindingViewer,
     formatNodeDetail: formatNodeDetail,
     searchNodes: searchNodes,
     filterNodesByKind: filterNodesByKind,
