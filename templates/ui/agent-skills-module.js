@@ -241,7 +241,7 @@
   function buildTable(doc, headers, rows, label) {
     const card = el(doc, 'div', 'agent-skills-table-card');
     const scroll = el(doc, 'div', 'agent-skills-table-scroll');
-    const table = el(doc, 'table', 'agent-skills-table');
+    const table = el(doc, 'table', 'agent-skill-selection-table');
     setAttr(table, 'aria-label', label);
     const thead = doc.createElement('thead');
     const hr = doc.createElement('tr');
