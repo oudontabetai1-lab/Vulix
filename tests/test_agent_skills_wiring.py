@@ -201,3 +201,33 @@ def test_agent_skills_api_lists_bundled_skills_and_last_selection():
     }
     monitor.agent_skill_selection = {"role": "agent", "selected": [], "omitted": []}
     assert client.get("/api/v1/agent-skills").json()["last_selection"]["role"] == "agent"
+
+
+def test_unreadable_skill_reports_reason_code_without_local_path(tmp_path, monkeypatch):
+    """読めない SKILL.md の省略理由は理由コードだけで、API・記録にローカルパスや例外文を出さない。"""
+    import os
+    root = tmp_path / "skills"
+    _write_skill(root, "locked", ["xss"], [], "Locked body.")
+    locked = root / "locked" / "SKILL.md"
+    os.chmod(locked, 0)
+    try:
+        import wscan.agent_skills as agent_skills
+        monkeypatch.setattr(agent_skills, "default_skills_root", lambda: root)
+        monitor = MonitorServer()
+        scanner = AgentBrowserScanner("http://fixture.test/", checks=["xss"], monitor=monitor)
+        scanner._harness = AgentHarness(tmp_path / "run", _spec())
+        asyncio.run(scanner._select_skills())
+        scanner._harness._write_manifest(coverage_complete=False)
+        api = TestClient(monitor.app).get("/api/agent-skills").json()
+        records = {
+            "api": json.dumps(api),
+            "jsonl": (tmp_path / "run" / "agent_tool_calls.jsonl").read_text(),
+            "manifest": scanner._harness.manifest_path.read_text(),
+        }
+    finally:
+        os.chmod(locked, 0o600)
+    for where, text in records.items():
+        assert str(tmp_path) not in text, where
+        assert "Errno" not in text and "PermissionError" not in text, where
+    assert api["last_selection"]["omitted"] == [{"name": "locked", "reason": "unreadable"}]
+    assert api["load_errors"] == [{"name": "locked", "reason": "unreadable"}]

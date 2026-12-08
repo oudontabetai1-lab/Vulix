@@ -196,7 +196,9 @@ class SkillRegistry:
                 self.register_dict(data, body_loader=loader)
             except (OSError, UnicodeError, ValueError, yaml.YAMLError) as exc:
                 reason = "policy_blocked" if "escapes root" in str(exc) else "unreadable"
-                omissions.append(SkillOmission(path.name, reason, f"{type(exc).__name__}: {exc}"))
+                # SKILL.md はディレクトリ名（公開してよい識別子）で示す
+                name = path.parent.name if path.name == "SKILL.md" else path.name
+                omissions.append(SkillOmission(name, reason, f"{type(exc).__name__}: {exc}"))
         return omissions
 
     def select(
@@ -434,7 +436,10 @@ def selection_summary(
         "runtime_profile": runtime_profile,
         "registered_tools": registered,
         "selected": selected,
-        "omitted": [dataclasses.asdict(item) for item in (*load_errors, *selection.omitted)],
+        # detail（例外の生メッセージ。ローカルパスを含みうる）は出さず、理由コードだけにする
+        "omitted": [
+            {"name": item.name, "reason": item.reason} for item in (*load_errors, *selection.omitted)
+        ],
         "token_budget": selection.token_budget,
         "tokens_used": selection.tokens_used,
     }
