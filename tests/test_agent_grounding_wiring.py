@@ -128,14 +128,14 @@ def test_enabled_flag_registers_actions_that_run_inside_event_loop():
     assert bad["status"] == "unsupported"
 
 
-def _sql_confirm_params(url: str) -> dict:
+def _sql_confirm_params(url: str, field_name: str = "id") -> dict:
     marker = "zab" + "cdq"
     return {
         "probe_context": "sql",
         "marker_left": "zab",
         "marker_right": "cdq",
         "url": url,
-        "check_type": "sqli",
+        "field_name": field_name,
         "responses_json": json.dumps({
             "baseline": f"result {marker}",
             "adjacent": f"result {marker}",
@@ -176,4 +176,48 @@ def test_confirm_injection_outside_scope_is_denied_and_not_recorded():
 
     denied = _act(controller, "confirm_injection", _sql_confirm_params("http://outside.test/item?id=1"))
     assert denied["status"] == "denied"
+    assert scanner._grounding_confirmations == set()
+
+
+def _confirmed_scanner(field_name: str = "id") -> AgentBrowserScanner:
+    controller = _controller()
+    scanner = AgentBrowserScanner("http://fixture.test/", grounding_tools=True)
+    scanner._maybe_register_grounding_tools(controller)
+    result = _act(controller, "confirm_injection", _sql_confirm_params("http://fixture.test/item?id=1", field_name))
+    assert result["status"] == "confirmed"
+    return scanner
+
+
+def test_confirmation_pairs_only_exact_check_type_path_and_field():
+    scanner = _confirmed_scanner("id")
+    exact = AgentFinding("sqli", "high", "http://fixture.test/item", "id", "x", "e")
+    other_type = AgentFinding("xss", "medium", "http://fixture.test/item", "id", "x", "e")
+    other_field = AgentFinding("sqli", "high", "http://fixture.test/item", "name", "x", "e")
+    no_field = AgentFinding("sqli", "high", "http://fixture.test/item", "", "x", "e")
+    findings = [exact, other_type, other_field, no_field]
+    apply_grounding_confirmations(findings, scanner._grounding_confirmations)
+    assert [f.grounding_confirmed for f in findings] == [True, False, False, False]
+
+
+def test_check_type_is_derived_from_probe_context():
+    # sql プローブの一致は sqli にだけ紐づく（LLM の申告した種別は使わない）
+    scanner = _confirmed_scanner("id")
+    assert {key[0] for key in scanner._grounding_confirmations} == {"sqli"}
+
+
+def test_empty_check_type_confirmation_pairs_with_nothing():
+    findings = [
+        AgentFinding("sqli", "high", "http://fixture.test/item", "id", "x", "e"),
+        AgentFinding("xss", "medium", "http://fixture.test/item", "", "x", "e"),
+    ]
+    apply_grounding_confirmations(
+        findings, {("", "http://fixture.test/item", "id"), ("", "http://fixture.test/item", "")}
+    )
+    assert not any(f.grounding_confirmed for f in findings)
+
+    scanner = AgentBrowserScanner("http://fixture.test/", grounding_tools=True)
+    confirmed = SimpleNamespace(status="confirmed")
+    scanner._record_grounding_result(
+        "confirm_injection", {"url": "http://fixture.test/item", "check_type": "", "field_name": "id"}, confirmed,
+    )
     assert scanner._grounding_confirmations == set()

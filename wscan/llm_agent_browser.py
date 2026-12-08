@@ -872,17 +872,18 @@ def _grounding_url_key(url: str) -> str:
 
 
 def apply_grounding_confirmations(
-    findings: list[AgentFinding], confirmations: set[tuple[str, str]]
+    findings: list[AgentFinding], confirmations: set[tuple[str, str, str]]
 ) -> None:
     """grounding の一致を Finding に注記する。Finding は消さず、確度も上げない。
 
-    confirmations は (check_type, URL キー)。check_type が空の記録は同 URL の全 Finding に効く。
+    confirmations は (check_type, URL キー, field_name)。3 つが完全一致した Finding だけに付ける。
+    check_type が空の記録はどれにも紐づけない。
     """
-    if not confirmations:
-        return
     for finding in findings:
-        key = _grounding_url_key(finding.url)
-        if (finding.check_type, key) in confirmations or ("", key) in confirmations:
+        if not finding.check_type:
+            continue
+        key = (finding.check_type, _grounding_url_key(finding.url), str(finding.field_name or "").strip())
+        if key in confirmations:
             finding.grounding_confirmed = True
 
 
@@ -1065,8 +1066,8 @@ class AgentBrowserScanner:
         # 成否を変えない observability 記録（engine.wave_errors へ渡す）
         self._observability_notes: list[str] = []
         self._scanner_tools = None
-        # grounding ツールで決定論オラクルが一致した (check_type, URL) の集合
-        self._grounding_confirmations: set[tuple[str, str]] = set()
+        # grounding ツールで決定論オラクルが一致した (check_type, URL, field) の集合
+        self._grounding_confirmations: set[tuple[str, str, str]] = set()
         self._network_guard_policy = ScopePolicy(
             target_urls=tuple(self.target_urls), access_urls=tuple(self.access_urls),
             exclude_urls=tuple(self.exclude_urls), login_url=self.login_url,
@@ -1091,13 +1092,14 @@ class AgentBrowserScanner:
         if tool_name != "confirm_injection" or getattr(result, "status", "") != "confirmed":
             return
         url = str(args.get("url") or "")
-        if not url:
+        check_type = str(args.get("check_type") or "").strip().lower()
+        if not url or not check_type:
             return
         decision = evaluate_scope(url, self._network_guard_policy)
         if not decision.reason.startswith("target_url"):
             return
         self._grounding_confirmations.add(
-            (str(args.get("check_type") or "").strip().lower(), _grounding_url_key(url))
+            (check_type, _grounding_url_key(url), str(args.get("field_name") or "").strip())
         )
 
     def _warn_missing_header_url_api(self) -> None:

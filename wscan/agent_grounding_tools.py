@@ -389,6 +389,8 @@ _PROBE_SET_BUILDERS = {
     "html_attr": html_attr_probe_set,
     "js_string": js_string_probe_set,
 }
+# probe 文脈から検査種別を決める（LLM の申告した種別は使わない）
+_PROBE_CHECK_TYPES = {"sql": "sqli", "html_attr": "xss", "js_string": "xss"}
 
 
 def _json_object(raw: str) -> dict[str, str] | None:
@@ -436,7 +438,7 @@ def register_grounding_controller_actions(
         "Call first with only probe_context, marker_left and marker_right (short alphanumeric strings) "
         "to receive probe values; submit each probe value to the field yourself, then call again "
         "with responses_json = JSON object {probe_name: response body}. "
-        "probe_context: sql | html_attr | js_string. url and check_type identify the finding."
+        "probe_context: sql | html_attr | js_string. url and field_name identify the tested input."
     )
     async def confirm_injection(
         probe_context: str,
@@ -444,10 +446,15 @@ def register_grounding_controller_actions(
         marker_right: str,
         responses_json: str = "",
         url: str = "",
-        check_type: str = "",
+        field_name: str = "",
     ) -> str:
-        args = {"url": url, "check_type": check_type, "context": probe_context}
-        builder = _PROBE_SET_BUILDERS.get(str(probe_context).strip().lower())
+        probe_context = str(probe_context).strip().lower()
+        args = {
+            "url": url,
+            "check_type": _PROBE_CHECK_TYPES.get(probe_context, ""),
+            "field_name": str(field_name).strip(),
+        }
+        builder = _PROBE_SET_BUILDERS.get(probe_context)
         left, right = str(marker_left).strip(), str(marker_right).strip()
         if builder is None or not (left.isalnum() and right.isalnum()):
             result = GroundingResult(
