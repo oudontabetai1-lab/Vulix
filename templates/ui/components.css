@@ -905,6 +905,11 @@
   min-width: 0;
 }
 .findings-actions-row .findings-action-btn { min-height: 32px; }
+.findings-cross-links { margin-top: 8px; font-size: 0.8rem; }
+.findings-cross-links-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.findings-cross-links-list li { overflow-wrap: anywhere; }
+.findings-cross-link-label { color: var(--text-muted); }
+.findings-cross-link-reason { color: var(--text-muted); font-style: italic; }
 .crawl-traffic-link { margin-left: 8px; font-size: 0.76rem; padding: 3px 8px; text-decoration: none; display: inline-flex; align-items: center; }
 .setup-search-hidden { display: none !important; }
 .setup-check-item { display: flex; align-items: center; gap: 6px; min-width: 0; }

@@ -615,3 +615,81 @@ def test_crawl_action_item_rendering_traffic_link():
     assert res["hasTrafficLink"] is True
     assert res["trafficHref"] == "#/traffic?scan=scan_crawl_01&url=http%3A%2F%2Fexample.com%2Fapi%2Fsubmit&method=POST"
     assert "通信履歴を表示" in res["trafficText"]
+
+
+def test_finding_cross_links_resolve_node_and_traffic_row_with_reasons():
+    """Finding 詳細→Crawl ノード / Traffic 行: workspace-layout の validId 規則で組み、無いときは理由だけ返す。"""
+    script = f"""
+    const f = require('{FINDINGS_MODULE_JS}');
+    const r = f.resolveFindingCrossLinks;
+    const ok = (nodes, entries, truncated=false) => ({{scanId: 's1', crawl: {{state: 'ok', nodes}}, traffic: {{state: 'ok', entries, truncated}}}});
+    const finding = {{url: 'http://a.local/search?q=1', method: 'POST'}};
+    console.log(JSON.stringify({{
+      hit: r(finding, ok([{{id: 'n:1', url: 'http://a.local/search/'}}],
+        [{{id: 't1', url: 'http://a.local/search?q=1', method: 'GET'}}, {{id: 't2', url: 'http://a.local/search?q=1', method: 'POST'}},
+         {{id: 't3', url: 'http://a.local/search?q=1', method: 'GET'}}])),
+      noScan: r(finding, {{}}),
+      noUrl: r({{}}, ok([], [])),
+      loading: r(finding, {{scanId: 's1', crawl: {{state: 'loading'}}, traffic: {{state: 'loading'}}}}),
+      failed: r(finding, {{scanId: 's1', crawl: {{state: 'error'}}, traffic: {{state: 'error'}}}}),
+      missing: r(finding, ok([{{id: 'n2', url: 'http://a.local/searchx'}}], [], true)),
+      badIds: r(finding, ok([{{id: '<script>', url: 'http://a.local/search'}}], [{{id: '../x', url: 'http://a.local/search?q=1'}}])),
+    }}));
+    """
+    res = _run_node(script)
+    assert res["hit"]["crawl"] == {"href": "#/crawl?scan=s1&node=n%3A1", "reason": None}
+    assert res["hit"]["traffic"] == {"href": "#/traffic?scan=s1&entry=t2", "reason": None}
+    for key, needle in (("noScan", "スキャン ID"), ("noUrl", "対象 URL"), ("loading", "確認中"), ("failed", "取得できません")):
+        for side in ("crawl", "traffic"):
+            assert res[key][side]["href"] is None and needle in res[key][side]["reason"], (key, side)
+    # 部分一致ではつながない（取り違え防止）。上限で切られた履歴はその旨を出す。
+    assert res["missing"]["crawl"]["reason"] == "この URL は Crawl グラフにありません"
+    assert "上限" in res["missing"]["traffic"]["reason"]
+    assert "規則" in res["badIds"]["crawl"]["reason"] and "規則" in res["badIds"]["traffic"]["reason"]
+    assert res["badIds"]["crawl"]["href"] is None and res["badIds"]["traffic"]["href"] is None
+
+
+def test_browser_finding_detail_links_to_crawl_node_and_traffic_row(ui_harness):
+    """実ブラウザ: Finding 詳細→Crawl ノード→戻る→Traffic 行。該当なしは理由の文で、リンクにしない。"""
+    pytest.importorskip("playwright")
+    from tests.ui_harness import require_browser, STANDARD_VIEWPORTS
+
+    require_browser()
+    scan = ui_harness.seed_representative_scans()["normal_done"]
+    entry = {"id": "req_cross_1", "method": "GET", "status": 200, "ts": 1700000010.0,
+             "url": "http://store.internal.local/search?q=test", "request_headers": {"Accept": "text/html"}}
+    (ui_harness.output_dir / scan / "http_requests.jsonl").write_text(json.dumps(entry), encoding="utf-8")
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1440])
+    base = ui_harness.server_url
+    crawl_link = "#findingsDetailContent [data-cross-link='crawl'] a.findings-cross-link"
+    traffic_link = "#findingsDetailContent [data-cross-link='traffic'] a.findings-cross-link"
+    try:
+        page.goto(f"{base}/app#/findings?scan={scan}&finding=f_xss_01", wait_until="domcontentloaded")
+        page.wait_for_selector(crawl_link)
+        page.wait_for_selector(traffic_link)
+        node_href = page.get_attribute(crawl_link, "href")
+        assert node_href.startswith(f"#/crawl?scan={scan}&node=")
+        assert page.get_attribute(traffic_link, "href") == f"#/traffic?scan={scan}&entry=req_cross_1"
+
+        page.click(crawl_link)
+        page.wait_for_function("() => location.hash.startsWith('#/crawl')")
+        page.wait_for_selector(".crawl-detail-drawer:not([hidden]), [class*='crawl'][class*='drawer']:not([hidden])")
+        assert "search" in page.locator("#crawlSurface").inner_text()
+
+        page.go_back()
+        page.wait_for_selector(traffic_link)
+        page.click(traffic_link)
+        page.wait_for_function("() => location.hash.includes('entry=req_cross_1')")
+        page.wait_for_selector("#trafficSurface tr[data-entry-id='req_cross_1']")
+        page.wait_for_function(
+            "() => /selected|active/.test(document.querySelector(\"#trafficSurface tr[data-entry-id='req_cross_1']\").className)"
+            " || document.querySelector(\"#trafficSurface tr[data-entry-id='req_cross_1']\").getAttribute('aria-selected') === 'true'")
+
+        # 通信履歴の無い Finding: Traffic はリンクにせず理由を出す
+        page.goto(f"{base}/app#/findings?scan={scan}&finding=f_cors_01", wait_until="domcontentloaded")
+        reason = "#findingsDetailContent [data-cross-link='traffic'] .findings-cross-link-reason"
+        page.wait_for_function(f"() => (document.querySelector(\"{reason}\")?.textContent || '').includes('通信履歴がありません')")
+        assert page.locator("#findingsDetailContent [data-cross-link='traffic'] a").count() == 0
+        ui_harness.assert_no_errors(page)
+    finally:
+        page.close()

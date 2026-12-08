@@ -6,10 +6,11 @@ Measures render/update time and DOM/memory bounds in Chromium for:
 2. Findings list loaded with 10,000+ entries (local fixtures, no network).
    - Threshold: initial render time <= 250 ms, DOM count bounded <= 100 items.
    - Memory and DOM remain strictly bounded via incremental rendering.
-3. Long URLs, request bodies, and payloads stress test:
+3. Crawl graph with 2,000 nodes (render, re-fetch, search): render/re-fetch <= 250 ms, search <= 100 ms.
+4. Long URLs, request bodies, and payloads stress test:
    - Layout integrity: no unbounded horizontal overflow at 1440, 1280, 768 viewports.
    - Full value remains available (accessible in DOM, code block, or detail panel).
-4. Responsive screenshot capture and dimension comparison at 1440/1280/768:
+5. Responsive screenshot capture and dimension comparison at 1440/1280/768:
    - Written exclusively to temporary directories as test artefacts.
 """
 from __future__ import annotations
@@ -256,6 +257,51 @@ def test_findings_list_10k_entries_benchmark(perf_harness: UIHarness):
         # Incremental load duration expected < 10 ms; after load cards count increased
         assert res["scrollDurationMs"] < 50.0
         assert res["afterLoadCardCount"] == 100
+    finally:
+        page.close()
+
+
+def test_crawl_graph_2k_nodes_benchmark(perf_harness: UIHarness):
+    """長時間スキャン相当の Crawl グラフ（2,000 ノード）を描画・再取得・検索しても上限内に収まる。"""
+    require_browser()
+    page = perf_harness.new_page(**STANDARD_VIEWPORTS[1440])
+    try:
+        page.goto(f"{perf_harness.server_url}/app#/crawl")
+        page.wait_for_selector("#crawlSurface", state="visible")
+        res = page.evaluate("""async () => {
+            const nodes = [], edges = [];
+            for (let i = 0; i < 2000; i++) {
+                nodes.push({ id: 'n' + i, url: 'http://store.internal.local/p/' + i + '?q=' + 'x'.repeat(i % 40),
+                  kind: i % 5 === 0 ? 'form' : 'page', metadata: { depth: Math.floor(Math.log2(i + 1)) } });
+                if (i > 0) edges.push({ source: 'n' + Math.floor((i - 1) / 2), target: 'n' + i, kind: 'link' });
+            }
+            const graph = { scan_id: 'bench_crawl', nodes, edges, completeness: 'complete', completeness_reasons: [] };
+            const api = { get: async (path) => path.includes('crawl-graph')
+                ? { ok: true, data: graph } : { ok: true, data: { scans: [{ id: 'bench_crawl' }] } } };
+            const surface = document.getElementById('crawlSurface');
+            const t0 = performance.now();
+            const view = VulixCrawlModule.renderCrawlView(surface, { api, scanId: 'bench_crawl' });
+            await view.loadCrawlGraph('bench_crawl');
+            const renderMs = performance.now() - t0;
+            // ライブ更新相当: 同じ規模の再取得
+            const t1 = performance.now();
+            await view.loadCrawlGraph('bench_crawl');
+            const reloadMs = performance.now() - t1;
+            const search = surface.querySelector('input[type="search"], .crawl-search-input');
+            const t2 = performance.now();
+            if (search) { search.value = '/p/19'; search.dispatchEvent(new Event('input', { bubbles: true })); }
+            const searchMs = performance.now() - t2;
+            const domCount = surface.querySelectorAll('*').length;
+            view.destroy();
+            return { renderMs, reloadMs, searchMs, searched: Boolean(search), domCount };
+        }""")
+        print(f"Crawl 2k nodes: render={res['renderMs']:.2f} ms; reload={res['reloadMs']:.2f} ms; "
+              f"search={res['searchMs']:.2f} ms; dom={res['domCount']}")
+        assert res["searched"]
+        # 実測 render≈30 ms / reload≈13 ms / search≈2 ms（1440px, Chromium）。CI の遅さを見込んで約 8 倍の上限。
+        assert res["renderMs"] < 250.0, res
+        assert res["reloadMs"] < 250.0, res
+        assert res["searchMs"] < 100.0, res
     finally:
         page.close()
 
