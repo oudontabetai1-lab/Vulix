@@ -402,6 +402,9 @@
     let currentScanId = '';
     let allEntries = [];
     let viewerState = null;
+    // 表示中の詳細本体（viewer manifest の到着時にここだけ差し替える）
+    let shownBody = null;
+    let shownBodyEntry = null;
     let backendAvailable = true;
     let backendReason = '';
     let isTruncated = false;
@@ -624,7 +627,9 @@
       ipCard.appendChild(ipGrid);
       detailPane.appendChild(ipCard);
 
-      detailPane.appendChild(renderTrafficDetailBody(entry, viewerState));
+      shownBody = renderTrafficDetailBody(entry, viewerState);
+      shownBodyEntry = entry;
+      detailPane.appendChild(shownBody);
     }
 
     function renderList() {
@@ -930,11 +935,19 @@
 
     async function initScansAndLoad(routeParams) {
       routeParams = routeParams || {};
-      // viewer manifest は一覧取得と並行に読み、詳細を描く前に揃える
+      // 一覧は viewer manifest を待たずに描く。待つ間の詳細は「確認中」の汎用表示で、届いたら本体だけ差し替える
       const featureReg = global.VulixFeatureViewerRegistry;
-      const viewerReady = featureReg && typeof featureReg.loadViewerManifest === 'function'
-        ? featureReg.loadViewerManifest((path) => (scope ? scope.request(path) : api.request(path)))
-        : Promise.resolve(null);
+      if (featureReg && typeof featureReg.loadViewerManifest === 'function') {
+        viewerState = featureReg.VIEWER_STATE_PENDING;
+        featureReg.loadViewerManifest((path) => (scope ? scope.request(path) : api.request(path))).then((state) => {
+          viewerState = state;
+          if (shownBody && shownBodyEntry && shownBody.parentNode === detailPane) {
+            const next = renderTrafficDetailBody(shownBodyEntry, viewerState);
+            detailPane.replaceChild(next, shownBody);
+            shownBody = next;
+          }
+        });
+      }
       try {
         const res = await (scope ? scope.request('/api/v1/scans') : api.request('/api/v1/scans'));
         if (res && res.isSuccess() && res.data) {
@@ -983,7 +996,6 @@
       if (routeParams.type) typeSelect.value = routeParams.type;
       if (routeParams.search) searchInput.value = routeParams.search;
 
-      viewerState = await viewerReady;
       if (currentScanId) {
         await loadTrafficForScan(currentScanId);
         loadFindingsForScan(currentScanId);

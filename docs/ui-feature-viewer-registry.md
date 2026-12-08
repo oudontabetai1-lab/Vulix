@@ -47,7 +47,12 @@ mount) and ask `resolveViewer(state, viewerId, kind)` which viewer to use:
   shared `screenViewers` instance. If it cannot be used, the screen shows a
   generic card with only method, redacted URL, status, and sizes.
 
-Reasons are `manifest_unavailable`, `viewer_unregistered`, and
+Screens never wait for the manifest before drawing their lists. Until it
+arrives, evidence and traffic details show the generic viewer with the reason
+`manifest_pending`; when it arrives, only that block is redrawn. A manifest that
+does not answer within 5 seconds counts as `manifest_unavailable`.
+
+Reasons are `manifest_pending`, `manifest_unavailable`, `viewer_unregistered`, and
 `type_unregistered`. A missing manifest never makes a viewer look supported.
 
 ## Capability and workspace gating

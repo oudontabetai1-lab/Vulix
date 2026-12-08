@@ -232,10 +232,14 @@
   // 未登録の種別・manifest 取得失敗は汎用表示に落とし、「専用表示なし」と理由を明示する。
   const VIEWER_MANIFEST_PATH = '/api/ui/feature-viewer-registry';
   const GENERIC_REASON_LABELS = Object.freeze({
+    manifest_pending: 'viewer 定義を確認中です',
     manifest_unavailable: 'viewer 定義を取得できません',
     viewer_unregistered: 'この画面の viewer は未登録です',
     type_unregistered: '未登録の証跡種別です',
   });
+  // 応答しない manifest で画面の再描画が止まり続けないよう、この時間で取得失敗として扱う
+  const VIEWER_MANIFEST_TIMEOUT_MS = 5000;
+  const VIEWER_STATE_PENDING = Object.freeze({ status: 'pending', manifest: null });
   let viewerManifestLoad = null;
 
   function viewerStateFrom(data) {
@@ -246,16 +250,22 @@
 
   // fetcher は ApiClient scope の get 相当（{ok|isSuccess(), data} を返す）。成功時だけページ内で共有し、
   // 失敗（画面遷移による取消を含む）は保持せず次回の照会で取り直す。
-  function loadViewerManifest(fetcher) {
+  // 画面は結果を待たずに一覧を描き、届いた時点で証跡表示だけを描き直す（待つ間は manifest_pending）。
+  function loadViewerManifest(fetcher, options) {
     if (viewerManifestLoad) return viewerManifestLoad;
-    const pending = Promise.resolve()
-      .then(() => fetcher(VIEWER_MANIFEST_PATH))
+    const timeoutMs = options && options.timeoutMs > 0 ? options.timeoutMs : VIEWER_MANIFEST_TIMEOUT_MS;
+    let timer = null;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('viewer manifest timeout')), timeoutMs);
+    });
+    const pending = Promise.race([Promise.resolve().then(() => fetcher(VIEWER_MANIFEST_PATH)), timeout])
       .then(res => {
         const success = res && (typeof res.isSuccess === 'function' ? res.isSuccess() : res.ok);
         return viewerStateFrom(success ? res.data : null);
       })
       .catch(() => ({ status: 'unavailable', manifest: null }))
       .then(state => {
+        clearTimeout(timer);
         if (state.status !== 'ready' && viewerManifestLoad === pending) viewerManifestLoad = null;
         return state;
       });
@@ -272,6 +282,7 @@
   function resolveViewer(state, viewerId, kind, options) {
     const opts = options || {};
     const generic = reason => ({ dedicated: false, reason: reason, label: GENERIC_REASON_LABELS[reason] });
+    if (state && state.status === 'pending') return generic('manifest_pending');
     if (!state || state.status !== 'ready' || !state.manifest) return generic('manifest_unavailable');
     const viewers = Array.isArray(state.manifest.viewers) ? state.manifest.viewers : [];
     if (!viewers.includes(viewerId)) return generic('viewer_unregistered');
@@ -302,6 +313,7 @@
     EvidenceViewerRegistry,
     GENERIC_REASON_LABELS,
     VIEWER_MANIFEST_PATH,
+    VIEWER_STATE_PENDING,
     gateCapability,
     loadViewerManifest,
     renderGenericViewer,

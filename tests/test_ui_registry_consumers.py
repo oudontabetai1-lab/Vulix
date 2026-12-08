@@ -11,6 +11,8 @@ import json
 from pathlib import Path
 import subprocess
 
+import pytest
+
 from tests.ui_harness import UIHarness, require_browser, STANDARD_VIEWPORTS, ui_harness  # noqa: F401
 from wscan.ui_registry import build_ui_capability_manifest
 
@@ -219,5 +221,74 @@ def test_browser_manifest_failure_falls_back_to_generic_viewers(ui_harness: UIHa
         assert page.locator('#trafficSurface [data-viewer="traffic"]').count() == 0
         _assert_no_secret(page)
         ui_harness.assert_no_horizontal_overflow(page)
+    finally:
+        page.close()
+
+
+def test_manifest_load_times_out_to_unavailable_and_pending_has_reason():
+    result = _node("""
+const never = () => new Promise(() => {});
+const started = Date.now();
+const state = await R.loadViewerManifest(never, {timeoutMs: 50});
+console.log(JSON.stringify({
+  status: state.status, quick: Date.now() - started < 2000,
+  pending: R.resolveViewer(R.VIEWER_STATE_PENDING, 'traffic'),
+}));
+""")
+    assert result["status"] == "unavailable" and result["quick"] is True
+    assert result["pending"]["dedicated"] is False
+    assert result["pending"]["reason"] == "manifest_pending" and "確認中" in result["pending"]["label"]
+
+
+_SCREENS = {
+    # 一覧のセレクタ、証跡表示のセレクタ、確認中/失敗の文言を読む要素、専用表示のセレクタ
+    "findings": dict(
+        route=f"/app#/findings?scan={NORMAL_SCAN}&finding=f_xss_01",
+        list="#findingsListContent .findings-list-card",
+        generic="#findingsDetailContent .evidence-viewer[data-viewer='generic']",
+        note="#findingsDetailContent .evidence-viewer-generic-note",
+        dedicated="#findingsDetailContent .evidence-viewer[data-viewer='dedicated']",
+    ),
+    "traffic": dict(
+        route=f"/app#/traffic?scan={NORMAL_SCAN}",
+        list="#trafficSurface .traffic-row",
+        generic="#trafficSurface .ui-registry-generic[role='note']",
+        note="#trafficSurface .ui-registry-generic",
+        dedicated='#trafficSurface [data-viewer="traffic"] .traffic-card',
+    ),
+}
+
+
+@pytest.mark.parametrize("screen", sorted(_SCREENS))
+@pytest.mark.parametrize("outcome", ["succeeds", "fails"])
+def test_browser_list_renders_while_manifest_is_pending(ui_harness: UIHarness, screen, outcome):  # noqa: F811
+    """manifest が遅くても一覧はすぐ出て、届いたら（失敗なら汎用のまま）証跡表示だけ更新される。"""
+    require_browser()
+    ui_harness.seed_representative_scans()
+    _seed_traffic(ui_harness)
+    s = _SCREENS[screen]
+    held = []
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1440])
+    page.route("**/api/ui/feature-viewer-registry", lambda route: held.append(route))
+    try:
+        page.goto(ui_harness.server_url + s["route"], wait_until="domcontentloaded")
+        # manifest を保留したまま、一覧と詳細（確認中の汎用表示）が出る
+        page.wait_for_selector(s["list"], timeout=3000)
+        page.wait_for_selector(s["generic"], timeout=3000)
+        assert "確認中" in page.locator(s["note"]).first.inner_text()
+        assert held, "manifest request should be in flight"
+
+        if outcome == "succeeds":
+            held[0].continue_()
+            page.wait_for_selector(s["dedicated"], timeout=5000)
+            assert page.locator(s["generic"]).count() == 0
+        else:
+            held[0].fulfill(status=503, body="{}")
+            page.wait_for_function(
+                "([sel]) => (document.querySelector(sel)?.innerText || '').includes('取得できません')",
+                arg=[s["note"]], timeout=5000)
+            assert page.locator(s["dedicated"]).count() == 0
+        assert page.locator(s["list"]).count() >= 1
+        _assert_no_secret(page)
     finally:
         page.close()

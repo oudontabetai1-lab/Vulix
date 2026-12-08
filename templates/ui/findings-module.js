@@ -821,7 +821,32 @@
     let activeUrlFilter = null;
     let checkCatalog = {};
     let checkCatalogLang = 'ja';
-    let viewerReady = Promise.resolve(null);
+    // 表示中の証跡ブロック（viewer manifest の到着時にここだけ描き直す）
+    let shownEvidence = null;
+
+    function fillEvidence(container, finding) {
+      container.replaceChildren();
+      const evidenceMarkup = renderEvidenceContent(finding);
+      if (document.createRange) {
+        const range = document.createRange();
+        range.selectNodeContents(container);
+        container.appendChild(range.createContextualFragment(evidenceMarkup));
+      } else {
+        container.textContent = evidenceMarkup;
+      }
+    }
+
+    // 一覧は manifest を待たずに描く。待つ間の証跡は「確認中」の汎用表示で、届いたら証跡だけ描き直す
+    function startEvidenceViewerLoad() {
+      const reg = global.VulixFeatureViewerRegistry;
+      if (!reg || typeof reg.loadViewerManifest !== 'function') return;
+      if (!evidenceViewerState || evidenceViewerState.status !== 'ready') evidenceViewerState = reg.VIEWER_STATE_PENDING;
+      loadEvidenceViewerManifest(scope).then(function () {
+        if (shownEvidence && shownEvidence.container.isConnected !== false) {
+          fillEvidence(shownEvidence.container, shownEvidence.finding);
+        }
+      });
+    }
     let currentManifest = options.manifest || (global.VulixCapabilityReader && global.VulixCapabilityReader.defaultReader && global.VulixCapabilityReader.defaultReader.manifest) || null;
 
     async function loadCapabilityManifest() {
@@ -921,6 +946,7 @@
 
     function renderDetail(finding, notFoundId, renderOpts) {
       dom.detailContent.replaceChildren();
+      shownEvidence = null;
 
       if (notFoundId) {
         dom.detailEmpty.hidden = true;
@@ -1154,14 +1180,8 @@
 
       const evContainer = document.createElement('div');
       evContainer.className = 'findings-evidence-wrap';
-      const evidenceMarkup = renderEvidenceContent(finding);
-      if (document.createRange) {
-        const range = document.createRange();
-        range.selectNodeContents(evContainer);
-        evContainer.appendChild(range.createContextualFragment(evidenceMarkup));
-      } else {
-        evContainer.textContent = evidenceMarkup;
-      }
+      fillEvidence(evContainer, finding);
+      shownEvidence = { container: evContainer, finding: finding };
       evSection.appendChild(evContainer);
 
       dom.detailContent.appendChild(evSection);
@@ -1456,11 +1476,7 @@
       dom.listContent.replaceChildren();
 
       try {
-        // 証跡 viewer の照会結果が揃ってから描く（manifest は一覧取得と並行に読む）
-        const [res] = await Promise.all([
-          scope.get(`/api/v1/scans/${encodeURIComponent(scanId)}/findings`),
-          viewerReady,
-        ]);
+        const res = await scope.get(`/api/v1/scans/${encodeURIComponent(scanId)}/findings`);
         dom.listStatus.hidden = true;
 
         // データ欠落（evidence.json 無し等・API は 404/500 で findings_available:false を返す）と
@@ -1518,7 +1534,7 @@
     }
 
     async function initScansAndLoad(route) {
-      viewerReady = loadEvidenceViewerManifest(scope);
+      startEvidenceViewerLoad();
       const targetScanId = route && route.scanId ? route.scanId : null;
       const targetFindingId = route && route.findingId ? route.findingId : null;
       const targetUrl = route && route.url ? route.url : null;
