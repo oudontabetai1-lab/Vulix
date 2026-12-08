@@ -32,6 +32,7 @@ LLM_CALLS_FILENAME = "llm_calls.jsonl"
 PROBE_ATTEMPTS_FILENAME = "probe_attempts.jsonl"
 VERIFICATION_RESULTS_FILENAME = "verification_results.jsonl"
 EVENTS_FILENAME = "agent_events.jsonl"
+TOOL_CALLS_FILENAME = "agent_tool_calls.jsonl"
 SCHEMA_VERSION = 1
 _INTERNAL_ID_KEYS = frozenset({
     "candidate_id",
@@ -49,6 +50,7 @@ _INTERNAL_ID_KEYS = frozenset({
     "injection_point_id",
     "parent_step_id",
     "parent_hypothesis_id",
+    "invocation_id",
 })
 
 # 1000 字超で切り詰めた文字列に付す番兵。切り詰めた候補 URL/payload は元の実行値と異なるため、
@@ -348,6 +350,226 @@ def _auth_fingerprint(material: str, salt: str) -> str:
     ).hex()
 
 
+class RuntimeProfile(str, Enum):
+    MINIMAL = "minimal"
+    STANDARD = "standard"
+    EXPERIMENTAL = "experimental"
+
+
+@dataclass(frozen=True)
+class RuntimeProfileSpec:
+    """profile ごとの実験機能と budget の上限。None は「設定値に従う」。
+
+    scope・認証・secret・証跡のガードと決定論 scanner ツールは profile に依存しない
+    （どの profile でも弱めない）。
+    """
+    grounding_tools: bool | None
+    jit_context: bool | None
+    information_gain_shadow: bool | None
+    max_steps_cap: int = 0  # 0 = 上限なし
+
+
+RUNTIME_PROFILES: dict[RuntimeProfile, RuntimeProfileSpec] = {
+    # 実験機能をすべて外し、budget をダッシュボード既定（50）までに抑える。
+    RuntimeProfile.MINIMAL: RuntimeProfileSpec(False, False, False, max_steps_cap=50),
+    # 既定。従来どおり各フラグの設定値をそのまま使う（挙動を変えない）。
+    RuntimeProfile.STANDARD: RuntimeProfileSpec(None, None, None),
+    # 実験機能をすべて有効にする（A/B 評価用）。
+    RuntimeProfile.EXPERIMENTAL: RuntimeProfileSpec(True, True, True),
+}
+
+
+def parse_runtime_profile(value) -> RuntimeProfile:
+    """空は standard。未知の値は ValueError（入力エラー）。"""
+    text = str(value or "").strip().lower() or RuntimeProfile.STANDARD.value
+    try:
+        return RuntimeProfile(text)
+    except ValueError:
+        raise ValueError(
+            "agent runtime profile must be one of: "
+            + ", ".join(p.value for p in RuntimeProfile)
+        ) from None
+
+
+def resolve_runtime_options(
+    profile,
+    *,
+    grounding_tools: bool,
+    agent_jit_context: bool,
+    information_gain_shadow: bool,
+    max_steps: int,
+) -> dict:
+    """profile を設定値へ適用した実効値を返す（純粋）。"""
+    spec = RUNTIME_PROFILES[parse_runtime_profile(profile)]
+
+    def pick(forced, configured):
+        return bool(configured) if forced is None else forced
+
+    steps = int(max_steps)
+    if spec.max_steps_cap:
+        steps = min(steps, spec.max_steps_cap)
+    return {
+        "grounding_tools": pick(spec.grounding_tools, grounding_tools),
+        "agent_jit_context": pick(spec.jit_context, agent_jit_context),
+        "information_gain_shadow": pick(spec.information_gain_shadow, information_gain_shadow),
+        "max_steps": steps,
+    }
+
+
+# ── 型付きのツール呼び出し・結果・episode 終了 ───────────────────────────────
+
+class OutcomeStatus(str, Enum):
+    """ツール結果と episode の共通状態。completed だけが成功。"""
+    ATTEMPTED = "attempted"   # 受け付けたが未実行（キュー投入など）
+    EXECUTED = "executed"     # 実行し結果を得た（陰性を含む）
+    COMPLETED = "completed"
+    PARTIAL = "partial"
+    BLOCKED = "blocked"
+    FAILED = "failed"
+
+
+class EpisodeEndReason(str, Enum):
+    COMPLETED = "completed"
+    BUDGET_EXHAUSTED = "budget_exhausted"
+    LOOP_DETECTED = "loop_detected"
+    AUTH_FAILED = "auth_failed"
+    ERROR = "error"
+    INCOMPLETE = "incomplete"
+
+
+# 既存ツール（scanner ツール・grounding ツール）の status 文字列 → 共通状態
+_TOOL_STATUS_MAP: dict[str, OutcomeStatus] = {
+    "completed": OutcomeStatus.COMPLETED,
+    "complete": OutcomeStatus.COMPLETED,
+    "confirmed": OutcomeStatus.COMPLETED,
+    "reproduced": OutcomeStatus.COMPLETED,
+    "matched": OutcomeStatus.EXECUTED,
+    "no_match": OutcomeStatus.EXECUTED,
+    "rejected": OutcomeStatus.EXECUTED,
+    "supported": OutcomeStatus.EXECUTED,
+    "planned": OutcomeStatus.ATTEMPTED,
+    "already_scheduled": OutcomeStatus.ATTEMPTED,
+    "inconclusive": OutcomeStatus.PARTIAL,
+    "evidence_missing": OutcomeStatus.PARTIAL,
+    "blocked": OutcomeStatus.BLOCKED,
+    "denied": OutcomeStatus.BLOCKED,
+    "unsupported": OutcomeStatus.BLOCKED,
+    "failed": OutcomeStatus.FAILED,
+    "timeout": OutcomeStatus.FAILED,
+    "error": OutcomeStatus.FAILED,
+}
+
+
+def tool_outcome_status(raw_status) -> OutcomeStatus:
+    """ツールが返す status 文字列を共通状態へ写す。無しは executed、未知は partial（成功扱いしない）。"""
+    text = str(raw_status or "").strip().lower()
+    if not text:
+        return OutcomeStatus.EXECUTED
+    return _TOOL_STATUS_MAP.get(text, OutcomeStatus.PARTIAL)
+
+
+@dataclass(frozen=True)
+class ToolInvocation:
+    """実行前の提案（引数は redaction 済み）。"""
+    invocation_id: str
+    tool_name: str
+    arguments: dict
+    episode_id: str = ""
+    correlation_id: str = ""
+
+    def to_dict(self) -> dict:
+        return {"kind": "invocation", **asdict(self)}
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    """実行後の結果。提案（ToolInvocation）とは別に記録する。"""
+    invocation_id: str
+    tool_name: str
+    status: OutcomeStatus
+    reason: str = ""
+    evidence_refs: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict:
+        return {"kind": "result", **asdict(self), "status": self.status.value}
+
+
+@dataclass(frozen=True)
+class EpisodeOutcome:
+    episode_id: str
+    work_id: str
+    role: str
+    status: OutcomeStatus
+    reason: EpisodeEndReason
+    steps_used: int = 0
+    step_budget: int = 0
+    evidence_refs: tuple[str, ...] = ()
+    detail: str = ""
+
+    def to_dict(self) -> dict:
+        data = asdict(self)
+        data["status"] = self.status.value
+        data["reason"] = self.reason.value
+        data["evidence_refs"] = list(self.evidence_refs)
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "EpisodeOutcome":
+        return cls(
+            episode_id=str(data.get("episode_id", "")),
+            work_id=str(data.get("work_id", "")),
+            role=str(data.get("role", "")),
+            status=OutcomeStatus(data.get("status", OutcomeStatus.FAILED.value)),
+            reason=EpisodeEndReason(data.get("reason", EpisodeEndReason.ERROR.value)),
+            steps_used=int(data.get("steps_used", 0) or 0),
+            step_budget=int(data.get("step_budget", 0) or 0),
+            evidence_refs=tuple(str(x) for x in data.get("evidence_refs", ()) or ()),
+            detail=str(data.get("detail", "")),
+        )
+
+
+def classify_episode_end(
+    *,
+    history_success: bool,
+    completion_claimed: bool,
+    stop_reason: str = "",
+    error: str = "",
+    is_authenticator: bool = False,
+    auth_verified: bool = True,
+    steps_used: int = 0,
+    step_budget: int = 0,
+) -> tuple[OutcomeStatus, EpisodeEndReason]:
+    """episode の終了状態と理由を決める（純粋）。完了マーカーの自己申告だけでは completed にしない。"""
+    if error:
+        return OutcomeStatus.FAILED, EpisodeEndReason.ERROR
+    if stop_reason == "loop_detected":
+        return OutcomeStatus.PARTIAL, EpisodeEndReason.LOOP_DETECTED
+    succeeded = history_success and completion_claimed
+    if is_authenticator and not (succeeded and auth_verified):
+        return OutcomeStatus.PARTIAL, EpisodeEndReason.AUTH_FAILED
+    if succeeded:
+        return OutcomeStatus.COMPLETED, EpisodeEndReason.COMPLETED
+    if stop_reason == "budget_exhausted" or (step_budget and steps_used >= step_budget):
+        return OutcomeStatus.PARTIAL, EpisodeEndReason.BUDGET_EXHAUSTED
+    return OutcomeStatus.PARTIAL, EpisodeEndReason.INCOMPLETE
+
+
+def unsettled_episodes(outcomes: Iterable[dict]) -> list[str]:
+    """work ごとの最後の episode が completed でないものの理由（`role:reason`）。
+
+    再試行で同じ work が後から完了した場合は最後の結果を正とする。
+    """
+    last: dict[str, dict] = {}
+    for item in outcomes:
+        key = str(item.get("work_id") or item.get("episode_id") or "")
+        last[key] = item
+    return [
+        f"{item.get('role', '')}:{item.get('reason', '')}"
+        for item in last.values()
+        if item.get("status") != OutcomeStatus.COMPLETED.value
+    ]
+
+
 @dataclass(frozen=True)
 class AgentRunSpec:
     mode: str
@@ -362,8 +584,10 @@ class AgentRunSpec:
     max_steps: int
     auth_context_hash: str = ""
     proxy: str = ""
+    profile: str = RuntimeProfile.STANDARD.value
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "profile", parse_runtime_profile(self.profile).value)
         if self.max_steps < 1:
             raise ValueError("max_steps must be at least 1")
         if not str(self.provider).strip():
@@ -380,8 +604,12 @@ class AgentRunSpec:
 
     @property
     def spec_hash(self) -> str:
+        data = self.to_dict()
+        # standard は hash に含めない（profile 導入前の checkpoint を resume できるように）
+        if data.get("profile") == RuntimeProfile.STANDARD.value:
+            data.pop("profile")
         payload = json.dumps(
-            self.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            data, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
@@ -413,6 +641,8 @@ class AgentRunState:
     auth_salt: str = ""
     auth_fingerprint: str = ""
     notes: dict = field(default_factory=dict)
+    # EpisodeOutcome.to_dict() の列（古い checkpoint には無い＝空）
+    episode_outcomes: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         data = asdict(self)
@@ -697,6 +927,7 @@ class AgentHarness:
         self.probe_attempts_path = self.output_dir / PROBE_ATTEMPTS_FILENAME
         self.verification_results_path = self.output_dir / VERIFICATION_RESULTS_FILENAME
         self.events_path = self.output_dir / EVENTS_FILENAME
+        self.tool_calls_path = self.output_dir / TOOL_CALLS_FILENAME
         self._base_consumed = 0
         self._last_signature = None
         self._last_episode_id = None
@@ -1507,6 +1738,42 @@ class AgentHarness:
         self._append_jsonl(self.events_path, record.to_dict())
         return record
 
+    def record_tool_invocation(
+        self, tool_name: str, arguments: dict | None = None, *,
+        episode_id: str = "", correlation_id: str = "",
+    ) -> ToolInvocation:
+        """実行前の提案を残す。引数は既存の redaction を通す。"""
+        invocation = ToolInvocation(
+            invocation_id=f"tool-{uuid.uuid4().hex[:16]}",
+            tool_name=str(tool_name),
+            arguments=self._sanitize_value(dict(arguments or {})),
+            episode_id=str(episode_id or ""),
+            correlation_id=str(correlation_id or ""),
+        )
+        self._append_jsonl(self.tool_calls_path, invocation.to_dict())
+        return invocation
+
+    def record_tool_result(
+        self, invocation: ToolInvocation, raw_status, *, reason: str = "",
+        evidence_refs: Iterable[str] = (),
+    ) -> ToolResult:
+        result = ToolResult(
+            invocation_id=invocation.invocation_id,
+            tool_name=invocation.tool_name,
+            status=tool_outcome_status(raw_status),
+            reason=self._sanitize_value(str(reason or "")),
+            evidence_refs=tuple(str(x) for x in evidence_refs if str(x)),
+        )
+        self._append_jsonl(self.tool_calls_path, result.to_dict())
+        return result
+
+    def record_episode_outcome(self, outcome: EpisodeOutcome) -> EpisodeOutcome:
+        data = outcome.to_dict()
+        data["detail"] = self._sanitize_value(data["detail"])
+        self.state.episode_outcomes.append(data)
+        self.checkpoint()
+        return outcome
+
     def _append_jsonl(self, path: Path, data: dict) -> None:
         if self._evidence_failed:
             return
@@ -1548,6 +1815,8 @@ class AgentHarness:
         cancelled: bool = False,
     ) -> AgentRunStatus:
         coverage_complete = coverage_complete and not self.state.reviewer_gaps
+        # 完了ゲート: 最後の episode が completed でない work が残れば完了にしない
+        episode_gaps = unsettled_episodes(self.state.episode_outcomes)
         self.state.phase = AgentPhase.FINALIZING
         if cancelled:
             self.state.status = AgentRunStatus.CANCELLED
@@ -1558,7 +1827,10 @@ class AgentHarness:
             self.state.last_error = redact_text(safe_error)
         elif self._evidence_failed or self.state.evidence_errors:
             self.state.status = AgentRunStatus.EVIDENCE_INCOMPLETE
-        elif success and coverage_complete and not self.state.coverage_gaps and not self.state.stop_reason:
+        elif (
+            success and coverage_complete and not self.state.coverage_gaps
+            and not self.state.stop_reason and not episode_gaps
+        ):
             self.state.status = AgentRunStatus.COMPLETE
         else:
             self.state.status = AgentRunStatus.PARTIAL
@@ -1567,6 +1839,8 @@ class AgentHarness:
                     self.state.stop_reason = "budget_exhausted"
                 elif self.state.coverage_gaps or self.state.reviewer_gaps:
                     self.state.stop_reason = "coverage_incomplete"
+                elif episode_gaps:
+                    self.state.stop_reason = f"episode_incomplete:{episode_gaps[0]}"
                 else:
                     self.state.stop_reason = "agent_incomplete"
         checkpoint_ok = self.checkpoint()
@@ -1650,6 +1924,7 @@ class AgentHarness:
             "status": self.state.status.value,
             "resolved_provider": self.spec.provider,
             "resolved_model": self.spec.model,
+            "runtime_profile": self.spec.profile,
             "max_steps": self.spec.max_steps,
             "consumed_steps": self.state.consumed_steps,
             "remaining_steps": self.remaining_steps,
@@ -1669,6 +1944,8 @@ class AgentHarness:
             "probe_attempts": PROBE_ATTEMPTS_FILENAME,
             "verification_results": VERIFICATION_RESULTS_FILENAME,
             "events": EVENTS_FILENAME,
+            "tool_calls": TOOL_CALLS_FILENAME,
+            "episode_outcomes": list(self.state.episode_outcomes),
         }
         if self.agent_jit_context and self.state.notes:
             payload["notes"] = dict(self.state.notes)

@@ -58,8 +58,12 @@ from .agent_harness import (
     AgentPhase,
     AgentRole,
     AgentRunSpec,
+    EpisodeOutcome,
     TRUNCATION_MARKER,
     WorkStatus,
+    classify_episode_end,
+    parse_runtime_profile,
+    resolve_runtime_options,
 )
 from .content_provenance import (
     AGENT_PROVENANCE_INVARIANT,
@@ -925,6 +929,7 @@ class AgentBrowserScanner:
     access_urls     : 訪問・認証のみ許可し、security probe は禁止する URL
     exclude_urls    : 訪問は可能だが security probe を禁止する URL パターン
     exclude_fields  : security probe を禁止するフィールド名
+    runtime_profile : minimal | standard | experimental（実験機能と budget の上限）
     """
 
     def __init__(
@@ -958,6 +963,7 @@ class AgentBrowserScanner:
         agent_jit_context: bool = False,
         information_gain_shadow: bool = False,
         grounding_tools: bool = False,
+        runtime_profile: str = "standard",
     ):
         # CDP / SecurityWatchdog が scheme 無し URL を拒否するため補完する。
         raw_target_url = str(target_url or "").strip()
@@ -972,6 +978,17 @@ class AgentBrowserScanner:
         self.agent_jit_context = bool(agent_jit_context)
         self.information_gain_shadow = bool(information_gain_shadow)
         self.grounding_tools = bool(grounding_tools)
+        # 未知の profile は ValueError（入力エラー）。profile が実験機能と budget の上限を決める
+        self.runtime_profile = parse_runtime_profile(runtime_profile).value
+        _effective = resolve_runtime_options(
+            self.runtime_profile, grounding_tools=self.grounding_tools,
+            agent_jit_context=self.agent_jit_context,
+            information_gain_shadow=self.information_gain_shadow, max_steps=max_steps,
+        )
+        self.grounding_tools = _effective["grounding_tools"]
+        self.agent_jit_context = _effective["agent_jit_context"]
+        self.information_gain_shadow = _effective["information_gain_shadow"]
+        max_steps = _effective["max_steps"]
         decide_agent_vision(agent_vision)
         self.llm_provider = llm_provider
         self.llm_model = llm_model
@@ -1087,8 +1104,58 @@ class AgentBrowserScanner:
             on_result=self._record_grounding_result,
         )
 
+    def _record_episode_outcome(
+        self, work, episode_budget: int, *, history_success: bool = False,
+        completion_claimed: bool = False, error: str = "",
+    ) -> None:
+        """実行中 episode の終了を EpisodeOutcome として harness に残す。
+
+        例外時（work=None）は実行中だった episode を error として残す。episode 外の例外は残さない。
+        """
+        harness = self._harness
+        if harness is None:
+            return
+        if work is None:
+            work_id = self._active_episode_id.rsplit(":", 1)[0]
+            work = next((item for item in harness.state.work_queue if item.work_id == work_id), None)
+            if work is None or any(
+                o.get("episode_id") == self._active_episode_id for o in harness.state.episode_outcomes
+            ):
+                return
+        auth = self._auth_verification
+        steps_used = max(0, harness.session_consumed_steps - self._episode_offset)
+        status, reason = classify_episode_end(
+            history_success=history_success,
+            completion_claimed=completion_claimed,
+            stop_reason=harness.state.stop_reason,
+            error=error,
+            is_authenticator=work.role == AgentRole.AUTHENTICATOR,
+            auth_verified=auth is not None and auth.status == "verified",
+            steps_used=steps_used,
+            step_budget=episode_budget,
+        )
+        harness.record_episode_outcome(EpisodeOutcome(
+            episode_id=self._active_episode_id,
+            work_id=work.work_id,
+            role=work.role.value,
+            status=status,
+            reason=reason,
+            steps_used=steps_used,
+            step_budget=int(episode_budget or 0),
+            evidence_refs=tuple(work.evidence_ids),
+            detail=error[:200],
+        ))
+
     def _record_grounding_result(self, tool_name: str, args: dict, result) -> None:
-        """攻撃対象 URL 上で confirm_injection が一致した記録だけを残す（加点注記用）。"""
+        """grounding ツールの実行を型付きで残し、攻撃対象 URL 上で confirm_injection が
+        一致した記録だけを加点注記用に保持する。"""
+        if self._harness is not None:
+            invocation = self._harness.record_tool_invocation(
+                tool_name, args, episode_id=self._active_episode_id,
+            )
+            self._harness.record_tool_result(
+                invocation, getattr(result, "status", ""), reason=str(getattr(result, "error", "") or ""),
+            )
         if tool_name != "confirm_injection" or getattr(result, "status", "") != "confirmed":
             return
         url = str(args.get("url") or "")
@@ -1970,6 +2037,7 @@ class AgentBrowserScanner:
             f"  [bold]LLM:[/bold] {self.llm_provider} / {self.llm_model or '(default)'}\n"
             f"  [bold]Checks:[/bold] {', '.join(self.checks)}\n"
             f"  [bold]Max steps:[/bold] {self.max_steps}\n"
+            f"  [bold]Profile:[/bold] {self.runtime_profile}\n"
         )
 
         result = AgentScanResult(target_url=self.target_url)
@@ -2023,6 +2091,7 @@ class AgentBrowserScanner:
                 max_steps=self.max_steps,
                 auth_context_hash=self._auth_context_hash(),
                 proxy=self.proxy,
+                profile=self.runtime_profile,
             )
             try:
                 self._harness = AgentHarness(
@@ -2434,6 +2503,11 @@ class AgentBrowserScanner:
                     self._harness.finish_work(
                         work.work_id, terminal, summary=episode_text
                     )
+                    self._record_episode_outcome(
+                        work, episode_budget,
+                        history_success=history.is_successful(),
+                        completion_claimed=self._work_completion_claimed(work, final),
+                    )
 
                     if work.role == AgentRole.EXPLORER:
                         page_found_re = re.compile(r"PAGE_FOUND:\s*(https?://\S+)", re.IGNORECASE)
@@ -2620,6 +2694,7 @@ class AgentBrowserScanner:
         except Exception as exc:
             result.error = str(exc)
             if self._harness:
+                self._record_episode_outcome(None, 0, error=result.error)
                 # probe 後の verifier/reviewer 例外でも、atomic checkpoint 済みの
                 # 仮説を evidence/reproduction package から失わない。
                 result.findings = [

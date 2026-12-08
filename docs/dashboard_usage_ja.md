@@ -254,6 +254,7 @@ mTLS では PEM のクライアント証明書/秘密鍵、または Playwright 
 - LLM provider: Claude / OpenAI / Ollama
 - モデル名: 空なら provider 既定
 - 最大ステップ数: 既定 `100`
+- Runtime Profile: 既定 `standard`（後述）
 - 検査項目: Agent 対応種別から選択
 - ログイン URL、ユーザー名、パスワード
 
@@ -281,6 +282,20 @@ URL を指定した呼び出しは Agent のスコープで再確認し、対象
 
 - **既定は on**（`features.agent_grounding_tools: true`）です。CLI の補助入口では `agent --no-grounding-tools` で無効にできます。
 - **未確認**: 実際の LLM がどの程度ツールを使うか、発見件数や確証率への影響は、まだ計測していません。
+
+#### Runtime Profile（Agent / Hybrid）
+
+「Agent Browser」タブの **Runtime Profile**（`/app` の Scan Setup では「AI・自律探索」タブ）で、Agent の実験機能と step 予算の上限をまとめて切り替えます。Hybrid の偵察にも同じ値を使います。
+
+| profile | 決定論確認ツール・JIT コンテキスト・情報利得の観測 | 最大ステップ |
+|---|---|---|
+| `standard`（既定） | 各機能フラグの設定どおり | 設定どおり |
+| `minimal` | すべて無効 | 50 まで |
+| `experimental` | すべて有効 | 設定どおり |
+
+- scope・認証・秘密情報・証跡のガードと、決定論 scanner ツールは、どの profile でも同じです。
+- 設定ファイルでは `agent_runtime_profile`、CLI では `agent --runtime-profile` で指定します。未知の値は入力エラーです。
+- 再開（`--resume`）するときは、元の run と同じ profile を指定してください。
 
 ### Hybrid
 
