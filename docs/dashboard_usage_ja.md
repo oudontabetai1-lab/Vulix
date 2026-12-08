@@ -268,6 +268,20 @@ Bearer/カスタムヘッダは「認証・Cookie」の設定を引き継ぎま�
 - **既定は off**（`features.agent_jit_context: false`）です。CLI の補助入口では `agent --jit-context` で有効にできます。設定の詳細は [README](../README.md) の Agent オプション表を参照してください。
 - **未確認**: 実際の LLM でトークン削減量や発見件数への影響は、まだ計測していません。fixture を使ったリプレイテストで上限と挙動を確認しただけです。効果を確かめるまでは、重要なスキャンでは off のまま使うか、off/on を比較してください。
 
+#### Agent 決定論確認ツール（既定 on）
+
+「機能フラグ」タブの **Agent 決定論確認ツール**（`/app` の Scan Setup では「AI・自律探索」タブ）は、Agent モードと Hybrid の偵察で、LLM が次の 4 つの決定論ツールを呼べるようにします。どれも LLM を使わない純粋関数で、ツール自身は通信しません。
+
+- `confirm_injection`: 文字列連結の等価性プローブで、SQL・HTML 属性・JS 文字列への注入を判定します。1 回目の呼び出しで送る値を返し、Agent が実際に送った応答を 2 回目で判定します。
+- `analyze_js_dataflow`: Agent が読んだ JavaScript を実行せずに解析し、source→sink の流れを返します。
+- `get_bypass_variants`: フィルタされた payload から、上限付きのバイパス変種を作ります。
+- `fingerprint_tech`: 観測済みのヘッダと HTML から CMS とコンポーネントの版を特定します。
+
+URL を指定した呼び出しは Agent のスコープで再確認し、対象外なら拒否します。攻撃対象 URL で `confirm_injection` が一致すると、検査種別（プローブの文脈から決まり、`sql` は sqli、`html_attr` と `js_string` は xss）・URL のパス・フィールド名の 3 つがすべて一致する Agent Finding にだけ「決定論オラクルが一致（独立再現ではない）」と注記します。フィールド名が違う Finding や、フィールド名のない Finding には注記しません。判定の材料は Agent が渡した応答なので、Finding を消したり確度（tentative）を上げたりはしません。
+
+- **既定は on**（`features.agent_grounding_tools: true`）です。CLI の補助入口では `agent --no-grounding-tools` で無効にできます。
+- **未確認**: 実際の LLM がどの程度ツールを使うか、発見件数や確証率への影響は、まだ計測していません。
+
 ### Hybrid
 
 「ハイブリッド」タブでは、偵察用 provider、モデル、最大ステップ数（既定 `30`）、Ollama URL を設定します。ログイン情報、TOTP シークレット、保存済みストレージ状態（storage_state）、Bearer/カスタムヘッダとチェック種別は「認証・Cookie」「検査項目」の設定を引き継ぎます。

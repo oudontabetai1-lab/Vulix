@@ -3,3 +3,4 @@
 tests/test_normal_smoke.py # synthetic normal-operation smoke; no scan
 tests/test_authorization_engine.py # pure deterministic authorization engine unit tests; no scan
 tests/test_runtime_scope_wiring.py # synthetic runtime scope boundary wiring (mock httpx transport, fake Playwright routes, tmp_path); no scan
+tests/test_agent_grounding_wiring.py # Agent grounding flag wiring and real Controller registration with synthetic data; no network, no scan

@@ -123,6 +123,9 @@ def _convert_agent_findings(agent_findings: list) -> list:
                 else "Independent Agent dynamic replay observed; "
                 "deterministic scanner verification is still pending."
                 if getattr(af, "dynamic_verified", False)
+                else "Deterministic oracle matched responses the Agent observed (grounding tool); "
+                "not independently reproduced."
+                if getattr(af, "grounding_confirmed", False)
                 else ""
             ),
             source=getattr(af, "source", "agent"),
@@ -191,6 +194,7 @@ class AgentEngine:
         llm_timeout_seconds: float = 30.0,
         agent_vision: str = "auto",
         agent_jit_context: bool = False,
+        grounding_tools: bool = True,
     ):
         self.url = url.rstrip("/")
         from .i18n import normalize_lang
@@ -206,6 +210,7 @@ class AgentEngine:
         self.login_url = login_url
         self.agent_vision = agent_vision
         self.agent_jit_context = bool(agent_jit_context)
+        self.grounding_tools = bool(grounding_tools)
         self.max_steps = max_steps
         self.open_report = open_report
         self.monitor = monitor
@@ -314,6 +319,7 @@ class AgentEngine:
             proxy=self.proxy,
             llm_timeout_seconds=self.llm_timeout_seconds,
             agent_jit_context=self.agent_jit_context,
+            grounding_tools=self.grounding_tools,
         )
 
         result: AgentScanResult = await scanner.run()
@@ -539,6 +545,7 @@ class AgentEngine:
             proxy=self.proxy,
             llm_timeout_seconds=self.llm_timeout_seconds,
             agent_jit_context=self.agent_jit_context,
+            grounding_tools=self.grounding_tools,
         )
 
         result = await scanner.run()

@@ -38,6 +38,9 @@ def test_agent_and_hybrid_phase1_kwargs_propagation(tmp_path, monkeypatch, mode)
         "exclude_urls": ["http://fixture.test/logout"],
         "exclude_fields": ["csrf_token"],
     }
+    if not is_agent:
+        # ダッシュボードで切った決定論確認ツールが Hybrid 偵察まで届くこと
+        scan_data["agent_grounding_tools"] = False
 
     submitted = False
 
@@ -105,6 +108,8 @@ def test_agent_and_hybrid_phase1_kwargs_propagation(tmp_path, monkeypatch, mode)
     assert kw["access_urls"] == ["http://fixture.test/login"]
     assert kw["exclude_urls"] == ["http://fixture.test/logout"]
     assert kw["exclude_fields"] == ["csrf_token"]
+    # 未指定なら既定で有効、指定すれば無効化が届く
+    assert kw["grounding_tools"] is is_agent
     if mode == "hybrid":
         assert fake_scan_engines[0].wave_errors == [
             "hybrid_agent_recon_incomplete:coverage_incomplete",

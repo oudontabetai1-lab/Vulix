@@ -1,8 +1,9 @@
 """Deterministic, side-effect-free grounding tools for the Agent layer.
 
 The functions in this module only inspect caller-provided data.  They never
-make network requests or execute supplied source code.  The dispatcher is
-intentionally opt-in so existing Agent and normal scan paths remain unchanged.
+make network requests or execute supplied source code.  They are registered
+only on the Agent controller (``features.agent_grounding_tools``); normal scan
+paths never use them.
 """
 from __future__ import annotations
 
@@ -16,7 +17,13 @@ from typing import Any, Callable, Literal, Mapping, Optional
 from .cms_detect import detect_cms
 from .component_intel import evaluate_eol, match_cycle, parse_components_from_headers
 from .context_mutator import mutate as mutate_context
-from .equivalence_probe import ProbeSet, evaluate as evaluate_probe
+from .equivalence_probe import (
+    ProbeSet,
+    evaluate as evaluate_probe,
+    html_attr_probe_set,
+    js_string_probe_set,
+    sql_probe_set,
+)
 from .js_analysis import JsRisk, analyze_js
 from .payload_mutator import mutation_payloads
 from .runtime_scope_guard import ScopePolicy, evaluate_scope
@@ -377,27 +384,130 @@ class GroundingDispatcher:
         return asyncio.run(self.dispatch(tool_name, correlation=correlation, **kwargs))
 
 
-def register_grounding_controller_actions(controller: Any, dispatcher: GroundingDispatcher) -> None:
-    """Register browser-use actions only when explicitly requested by the caller."""
-    def _register(name: str, description: str):
-        def decorator(fn):
-            controller.action(description)(fn)
-            return fn
-        return decorator
+_PROBE_SET_BUILDERS = {
+    "sql": sql_probe_set,
+    "html_attr": html_attr_probe_set,
+    "js_string": js_string_probe_set,
+}
+# probe 文脈から検査種別を決める（LLM の申告した種別は使わない）
+_PROBE_CHECK_TYPES = {"sql": "sqli", "html_attr": "xss", "js_string": "xss"}
 
-    @_register("confirm_injection", "Confirm an injection hypothesis using supplied responses.")
-    def confirm_injection_action(**kwargs):
-        return dispatcher.dispatch_sync("confirm_injection", **kwargs).to_dict()
 
-    @_register("analyze_js_dataflow", "Analyze supplied JavaScript source for source-to-sink flows.")
-    def analyze_js_dataflow_action(**kwargs):
-        return dispatcher.dispatch_sync("analyze_js_dataflow", **kwargs).to_dict()
+def _json_object(raw: str) -> dict[str, str] | None:
+    """LLM が渡す JSON 文字列を str→str の dict に解釈する（壊れていれば None）。"""
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return {str(k): str(v) for k, v in data.items()}
 
-    @_register("get_bypass_variants", "Generate bounded deterministic bypass variants.")
-    def get_bypass_variants_action(**kwargs):
-        return dispatcher.dispatch_sync("get_bypass_variants", **kwargs).to_dict()
 
-    @_register("fingerprint_tech", "Fingerprint technology from supplied headers and HTML.")
-    def fingerprint_tech_action(**kwargs):
-        return dispatcher.dispatch_sync("fingerprint_tech", **kwargs).to_dict()
+def register_grounding_controller_actions(
+    controller: Any,
+    dispatcher: GroundingDispatcher,
+    *,
+    on_result: Optional[Callable[[str, dict[str, Any], GroundingResult], None]] = None,
+) -> None:
+    """browser-use の Controller へ 4 ツールを登録する。
 
+    browser-use 0.12 は **kwargs の action を拒否するため、引数は明示する。
+    dict 引数は provider の strict schema で弾かれないよう JSON 文字列で受ける。
+    ``context`` 等は browser-use の予約引数名なので使わない。
+    ``on_result`` は呼び出し引数と結果を受け取る（Finding への注記用）。
+    """
+
+    async def _run(tool_name: str, args: dict[str, Any], **kwargs) -> str:
+        result = await dispatcher.dispatch(tool_name, **kwargs)
+        if on_result is not None:
+            try:
+                on_result(tool_name, args, result)
+            except Exception:
+                pass
+        return json.dumps(result.to_dict(), ensure_ascii=False, default=str)
+
+    def _bad_json(tool_name: str, field_name: str) -> str:
+        result = GroundingResult("unsupported", error=f"{field_name} must be a JSON object")
+        return json.dumps(dispatcher._emit(result, tool_name).to_dict(), ensure_ascii=False, default=str)
+
+    @controller.action(
+        "Deterministically confirm a SQL/HTML-attribute/JS-string injection hypothesis. "
+        "Call first with only probe_context, marker_left and marker_right (short alphanumeric strings) "
+        "to receive probe values; submit each probe value to the field yourself, then call again "
+        "with responses_json = JSON object {probe_name: response body}. "
+        "probe_context: sql | html_attr | js_string. url and field_name identify the tested input."
+    )
+    async def confirm_injection(
+        probe_context: str,
+        marker_left: str,
+        marker_right: str,
+        responses_json: str = "",
+        url: str = "",
+        field_name: str = "",
+    ) -> str:
+        probe_context = str(probe_context).strip().lower()
+        args = {
+            "url": url,
+            "check_type": _PROBE_CHECK_TYPES.get(probe_context, ""),
+            "field_name": str(field_name).strip(),
+        }
+        builder = _PROBE_SET_BUILDERS.get(probe_context)
+        left, right = str(marker_left).strip(), str(marker_right).strip()
+        if builder is None or not (left.isalnum() and right.isalnum()):
+            result = GroundingResult(
+                "unsupported",
+                error="probe_context must be sql|html_attr|js_string and markers alphanumeric",
+            )
+            return json.dumps(dispatcher._emit(result, "confirm_injection").to_dict(), ensure_ascii=False, default=str)
+        probe_set = builder((left, right, left + right))
+        responses = _json_object(responses_json)
+        if responses is None:
+            return _bad_json("confirm_injection", "responses_json")
+        if not responses:
+            # 送信する probe 値を返す（未判定。仮説は破棄しない）
+            result = GroundingResult(
+                "evidence_missing",
+                value={"probes": {p.name: p.value for p in probe_set.probes}},
+                error="submit each probe value and call again with responses_json",
+            )
+            return json.dumps(dispatcher._emit(result, "confirm_injection").to_dict(), ensure_ascii=False, default=str)
+        return await _run(
+            "confirm_injection", args, probe_set=probe_set, responses=responses, url=url,
+        )
+
+    @controller.action(
+        "Statically analyze JavaScript source text you already read for source-to-sink flows "
+        "(the code is never executed). url is where the script was loaded from."
+    )
+    async def analyze_js_dataflow(source: str, url: str = "") -> str:
+        return await _run(
+            "analyze_js_dataflow", {"url": url}, source=source, origin=url, url=url,
+        )
+
+    @controller.action(
+        "Generate bounded deterministic bypass variants for a check type "
+        "(e.g. sqli, xss, os, path_traversal). seeds are payloads that were filtered."
+    )
+    async def get_bypass_variants(
+        check_type: str, seeds: list[str] | None = None, url: str = "",
+    ) -> str:
+        return await _run(
+            "get_bypass_variants", {"url": url, "check_type": check_type},
+            check_type=check_type, seeds=list(seeds or []) or None, url=url,
+        )
+
+    @controller.action(
+        "Fingerprint CMS and disclosed component versions from response headers and HTML "
+        "you already observed. headers_json is a JSON object {header: value}."
+    )
+    async def fingerprint_tech(headers_json: str = "", html: str = "", url: str = "") -> str:
+        headers = _json_object(headers_json)
+        if headers is None:
+            return _bad_json("fingerprint_tech", "headers_json")
+        return await _run(
+            "fingerprint_tech", {"url": url},
+            headers=headers or None, html=html, url=url,
+        )

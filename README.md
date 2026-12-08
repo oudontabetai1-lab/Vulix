@@ -558,6 +558,7 @@ Agent / Hybrid 偵察はローカルのテキスト専用モデルでも DOM・�
 | `-o, --output DIR` | `output/agent_<timestamp>/` | 出力先 |
 | `--resume` | 無効 | `--output DIR` の checkpoint から、同一条件・残予算で再開 |
 | `--jit-context` | 無効 | Agent の JIT コンテキストと構造化ノートを有効化（`features.agent_jit_context`、既定: false） |
+| `--grounding-tools` / `--no-grounding-tools` | 有効 | Agent に決定論の確認ツール（注入オラクル・JS 静的解析・バイパス変種・技術特定）を渡す（`features.agent_grounding_tools`、既定: true）。通信しない純粋関数で、攻撃対象外の URL は拒否。一致は Finding に注記するだけで Finding を消さず確度も上げない |
 | `--report-lang ja\|en` | `output.language` (既定 `ja`) | Agent HTML レポートの出力言語 |
 | `--port PORT` | `8765` | モニターポート |
 | `--no-monitor`, `--no-open-report` | 無効 | モニター/自動表示を無効化（モニター有効時は `/app#/monitor?scan=<scan_id>` を自動表示） |
