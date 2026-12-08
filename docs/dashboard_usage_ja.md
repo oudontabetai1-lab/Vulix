@@ -276,6 +276,18 @@ Bearer/カスタムヘッダは「認証・Cookie」の設定を引き継ぎま�
 - **既定は off**（`features.agent_jit_context: false`）です。CLI の補助入口では `agent --jit-context` で有効にできます。設定の詳細は [README](../README.md) の Agent オプション表を参照してください。
 - **未確認**: 実際の LLM でトークン削減量や発見件数への影響は、まだ計測していません。fixture を使ったリプレイテストで上限と挙動を確認しただけです。効果を確かめるまでは、重要なスキャンでは off のまま使うか、off/on を比較してください。
 
+#### Agent 経験記憶（任意・既定 off）
+
+「機能フラグ」タブの **Agent 経験記憶**（`/app` の Scan Setup では「AI・自律探索」タブ）は、Agent の各 episode（Explorer・Probe・Verifier など。認証 episode は除く）が終わるたびに、「どの役割・check で何を試し、どう終わったか（完了・失敗・タイムアウト等）と、使った tool の結果」を 1 行の経験として出力先の `agent_experience_memory.jsonl` に残します。同じ対象の次の Explorer・Probe episode と、`--resume` で再開した run では、同じ役割・check の経験を「Past attempts on this target」として参考情報の枠（信頼しないデータ）で LLM に渡します。
+
+- **Agent モードと Hybrid の偵察の機能**です。通常モードの判定には影響せず、Agent の Finding を消したり格下げしたりしません。経験は確証ではなく、ヒントとして渡します。
+- 保存先は Agent の checkpoint（`agent_state.json`）と同じ出力先です。別の出力先の run には持ち越しません。保存前に、設定した認証情報やトークン類を既存の伏字処理で伏せます。1 行の各項目と件数（200 件）に上限があります。
+- 文脈の量は、Agent Skills と合わせて約 600 トークンまでです。skill を優先し、収まらない経験は省いて observability に `agent_memory_trimmed:<役割>:<件数>` を残します。
+- 7 日より古い経験、認証情報や LLM の設定が違う run の経験は使いません。ログインが必要な設定で認証を確認できていない episode では経験を載せず、`agent_memory_stale:<役割>:<件数>` を残します。
+- 記憶ファイルが壊れている、書き込めないなどの失敗では Agent を止めず、記憶なしで続けて `agent_memory_error:<open|read|write>:<例外名>` を残します。
+- **既定は off**（`features.agent_experience_memory: false`）です。Runtime Profile が `minimal` なら無効、`experimental` なら有効になります。CLI の補助入口では `agent --experience-memory` で有効にできます。
+- **未確認**: 実際の LLM で、重複 probe の削減や発見件数への効果はまだ計測していません（同じ予算での比較は未実施）。
+
 #### Agent 決定論確認ツール（既定 on）
 
 「機能フラグ」タブの **Agent 決定論確認ツール**（`/app` の Scan Setup では「AI・自律探索」タブ）は、Agent モードと Hybrid の偵察で、LLM が次の 4 つの決定論ツールを呼べるようにします。どれも LLM を使わない純粋関数で、ツール自身は通信しません。
@@ -294,7 +306,7 @@ URL を指定した呼び出しは Agent のスコープで再確認し、対象
 
 「Agent Browser」タブの **Runtime Profile**（`/app` の Scan Setup では「AI・自律探索」タブ）で、Agent の実験機能と step 予算の上限をまとめて切り替えます。Hybrid の偵察にも同じ値を使います。
 
-| profile | 決定論確認ツール・JIT コンテキスト・情報利得の観測 | 最大ステップ |
+| profile | 決定論確認ツール・JIT コンテキスト・情報利得の観測・経験記憶 | 最大ステップ |
 |---|---|---|
 | `standard`（既定） | 各機能フラグの設定どおり | 設定どおり |
 | `minimal` | すべて無効 | 50 まで |

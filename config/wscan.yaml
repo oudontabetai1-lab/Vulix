@@ -304,6 +304,10 @@ features:
   # Agent の JIT コンテキストと構造化ノート（最小の高signal証拠のみを上限付きで供給、既定: false）
   agent_jit_context: false
 
+  # Agent の経験記憶。episode の結果（何を試し、効いた／効かなかったか）を出力先へ残し、
+  # 同じ対象の次の episode と --resume で参考情報として文脈へ載せる（skill と合わせて上限付き、既定: false）
+  agent_experience_memory: false
+
   # Agent に決定論の確認ツールを渡す（confirm_injection / analyze_js_dataflow /
   # get_bypass_variants / fingerprint_tech）。純粋関数のみ・通信なし・scope 外 URL は拒否。
   # 一致は Finding に「決定論オラクル一致」として注記するだけで、Finding を消さない（既定: true）

@@ -194,6 +194,7 @@ class AgentEngine:
         llm_timeout_seconds: float = 30.0,
         agent_vision: str = "auto",
         agent_jit_context: bool = False,
+        agent_experience_memory: bool = False,
         grounding_tools: bool = True,
         runtime_profile: str = "standard",
     ):
@@ -214,6 +215,7 @@ class AgentEngine:
         self.login_url = login_url
         self.agent_vision = agent_vision
         self.agent_jit_context = bool(agent_jit_context)
+        self.agent_experience_memory = bool(agent_experience_memory)
         self.grounding_tools = bool(grounding_tools)
         self.max_steps = max_steps
         self.open_report = open_report
@@ -323,6 +325,7 @@ class AgentEngine:
             proxy=self.proxy,
             llm_timeout_seconds=self.llm_timeout_seconds,
             agent_jit_context=self.agent_jit_context,
+            experience_memory=self.agent_experience_memory,
             grounding_tools=self.grounding_tools,
             runtime_profile=self.runtime_profile,
         )
@@ -550,6 +553,7 @@ class AgentEngine:
             proxy=self.proxy,
             llm_timeout_seconds=self.llm_timeout_seconds,
             agent_jit_context=self.agent_jit_context,
+            experience_memory=self.agent_experience_memory,
             grounding_tools=self.grounding_tools,
             runtime_profile=self.runtime_profile,
         )

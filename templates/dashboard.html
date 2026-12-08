@@ -1997,6 +1997,7 @@ body { padding-left: 212px; }
           <div class="cfg-toggle off" id="tog-component_intel" onclick="toggleCfg('component_intel')">EOL コンポーネント検査 (endoflife.date・外部API)</div>
           <div class="cfg-toggle off" id="tog-tls_scan" onclick="toggleCfg('tls_scan')">TLS 設定不備検査 (sslyze・要 requirements-tls)</div>
           <div class="cfg-toggle off" id="tog-agent_jit_context" onclick="toggleCfg('agent_jit_context')" title="Agent の JIT コンテキストと構造化ノート（最小の高signal証拠のみを上限付きで供給）">Agent JIT コンテキスト</div>
+          <div class="cfg-toggle off" id="tog-agent_experience_memory" onclick="toggleCfg('agent_experience_memory')" title="Agent の経験記憶（過去 episode の結果を参考情報として文脈へ載せ、resume で引き継ぐ。skill と合わせて上限付き）">Agent 経験記憶</div>
           <div class="cfg-toggle on" id="tog-agent_grounding_tools" onclick="toggleCfg('agent_grounding_tools')" title="Agent に決定論の確認ツール（注入オラクル・JS 静的解析・バイパス変種・技術特定）を渡す。一致は Finding に注記するだけで消さない">Agent 決定論確認ツール</div>
           <div class="cfg-toggle on" id="tog-enable_sitemap_crawl" onclick="toggleCfg('enable_sitemap_crawl')">サイトマップ/robots.txtクロール</div>
           <div class="cfg-toggle off" id="tog-spa_crawl" onclick="toggleCfg('spa_crawl')">SPA クロール (React/Vue/Angular)</div>
@@ -3581,6 +3582,7 @@ const cfgToggles = {
   interactive_crawl_review: false,
   allow_state_changing_probes: false,
   agent_jit_context: false,
+  agent_experience_memory: false,
   agent_grounding_tools: true,
   header_scope_enforce: true,
   popup_header_intercept: false,
@@ -4739,6 +4741,7 @@ function submitAgentScan() {
     // 検査時間帯も Agent 単独スキャンへ引き継ぐ（枠外なら待機/中断される）。
     ...timeWindowFields(),
     agent_jit_context: Boolean(cfgToggles.agent_jit_context),
+    agent_experience_memory: Boolean(cfgToggles.agent_experience_memory),
     agent_grounding_tools: cfgToggles.agent_grounding_tools !== false,
     headless: true,
     open_report: true,
@@ -7486,6 +7489,7 @@ function submitHybridScan() {
     enable_component_intel: cfgToggles.component_intel,
     enable_tls_scan: cfgToggles.tls_scan,
     agent_jit_context: Boolean(cfgToggles.agent_jit_context),
+    agent_experience_memory: Boolean(cfgToggles.agent_experience_memory),
     agent_grounding_tools: cfgToggles.agent_grounding_tools !== false,
     max_payloads: parseInt(document.getElementById('cfgMaxPayloads')?.value) || 0,
     state_profile: (document.getElementById('cfgStateProfile')?.value || 'unrestricted'),
