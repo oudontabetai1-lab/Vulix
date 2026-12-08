@@ -762,6 +762,30 @@ class RequestLogger:
                 # ログ保存はベストエフォート。失敗してもスキャンは継続する。
                 return False
 
+    def log_scope_block(self, *, destination: str, reason: str, source_action: str = "",
+                        actor: str = "", transport: str = "", correlation_id: str = "") -> bool:
+        """送信前に止めた宛先を ``scope_blocks.jsonl`` へ残す（URL は伏せ字化）。
+
+        probe 実行中なら completion unit と直前 request id を添え、probe ledger と相関できる。
+        """
+        record = {
+            "timestamp": time.time(),
+            "destination": redact_url(str(destination or "")),
+            "reason": str(reason or ""),
+            "source_action": str(source_action or ""),
+            "actor": str(actor or ""),
+            "transport": str(transport or ""),
+            "correlation_id": str(correlation_id or ""),
+        }
+        try:
+            record["completion_unit"] = self.probe_ledger.current_unit()
+            context = current_probe(self)
+            if context is not None:
+                record["related_request_id"] = context.get("last_request_id") or ""
+        except Exception:
+            pass
+        return self._append(self.output_dir / "scope_blocks.jsonl", record)
+
     def log_http(self, pair: Optional[dict], *, record_probe=True) -> None:
         """NetworkCapture が組み立てた request/response ペアを記録する。"""
         if not self.enabled or not pair:

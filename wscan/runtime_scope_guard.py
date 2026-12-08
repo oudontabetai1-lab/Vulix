@@ -8,7 +8,7 @@ from __future__ import annotations
 import dataclasses
 import fnmatch
 from typing import Any, Callable, Optional
-from urllib.parse import urlparse, urlsplit
+from urllib.parse import urlparse, urlsplit, urlunsplit
 
 import httpx
 
@@ -218,8 +218,56 @@ def evaluate_scope(url: str, policy: ScopePolicy) -> ScopeDecision:
     return ScopeDecision(False, "out_of_scope_destination", clean_url)
 
 
+_TARGET_REASONS = frozenset({"target_url", "target_url_no_frag", "target_url_no_query"})
+
+
+def runtime_scope_decision(
+    url: str,
+    policy: ScopePolicy,
+    *,
+    target_only: bool = False,
+    source_action: str = "fetch",
+    actor: str = "runtime",
+    correlation_id: str = "",
+):
+    """httpx / Playwright 共通の送信直前判定（``RuntimeScopeSentinel`` へ委譲）。
+
+    target_only は攻撃対象（target_urls）だけを許し、access_urls に掛かる宛先は
+    target 側にも一致していても拒否する（従来の target-only 契約）。判定中の例外は
+    fail-closed（拒否）に倒す。
+    """
+    from .runtime_scope_sentinel import RuntimeScopeSentinel, SentinelDecision
+
+    url = str(url or "")
+    try:
+        # userinfo は宛先ではない（従来の evaluate_scope と同じく host で判定する）。
+        parts = urlsplit(url)
+        if "@" in parts.netloc:
+            url = urlunsplit(parts._replace(netloc=parts.netloc.rpartition("@")[2]))
+        effective = policy
+        if target_only:
+            if _matches_scope_list(url, policy.access_urls):
+                return SentinelDecision(False, "deny", "access_url", url, source_action, actor, correlation_id)
+            if not policy.target_urls:
+                return SentinelDecision(False, "deny", "out_of_scope_destination", url, source_action, actor, correlation_id)
+            effective = dataclasses.replace(
+                policy, access_urls=(), login_url="", allow_external=False, allowed_external_origins=(),
+            )
+        return RuntimeScopeSentinel(effective, actor=actor).check_request(
+            url, source_action=source_action, correlation_id=correlation_id,
+        )
+    except Exception as exc:
+        return SentinelDecision(
+            False, "deny", f"evaluation_failed:{type(exc).__name__}", url, source_action, actor, correlation_id,
+        )
+
+
 class RuntimeScopeGuardHook:
-    """HTTPX pre-send request event hook enforcing ScopePolicy before any network transmission."""
+    """HTTPX pre-send request event hook enforcing ScopePolicy before any network transmission.
+
+    httpx は redirect の各 hop でも request hook を呼ぶため、redirect 先も送信前に再判定する。
+    ``on_response`` を response hook に足すと redirect hop を ``source_action="redirect"`` で記録する。
+    """
 
     def __init__(
         self,
@@ -227,20 +275,39 @@ class RuntimeScopeGuardHook:
         *,
         on_block: Optional[Callable[[httpx.Request, ScopeDecision], None]] = None,
         target_only: bool = False,
+        actor: str = "httpx",
     ) -> None:
         self.policy = policy
         self.on_block = on_block
         self.target_only = target_only
+        self.actor = actor
+        self.last_block = None
+        # ponytail: redirect 先 URL を集合で持つだけ。hop の親子は request_logger 側で相関する。
+        self._redirect_targets: set[str] = set()
+
+    def on_response(self, response: httpx.Response) -> RuntimeScopeGuardHook:
+        try:
+            if response.has_redirect_location:
+                if len(self._redirect_targets) > 256:
+                    # follow_redirects=False では消費されないため上限で捨てる（ラベル用途のみ）。
+                    self._redirect_targets.clear()
+                self._redirect_targets.add(str(response.url.join(response.headers["location"])))
+        except Exception:
+            pass
+        return self
 
     def __call__(self, request: httpx.Request) -> RuntimeScopeGuardHook:
         url_str = str(request.url)
-        decision = evaluate_scope(url_str, self.policy)
-        access_only = _matches_scope_list(url_str, self.policy.access_urls) if self.target_only else False
-        is_target = decision.reason in {"target_url", "target_url_no_frag", "target_url_no_query"}
-        allowed = decision.allowed and (not self.target_only or (not access_only and is_target))
-        if not allowed:
-            reason = "access_url" if access_only else (decision.reason if not decision.allowed else "out_of_scope_destination")
+        source_action = "redirect" if url_str in self._redirect_targets else "http"
+        self._redirect_targets.discard(url_str)
+        decision = runtime_scope_decision(
+            url_str, self.policy, target_only=self.target_only,
+            source_action=source_action, actor=self.actor,
+        )
+        if not decision.allowed:
+            reason = decision.reason
             blocked_decision = ScopeDecision(False, reason, url_str)
+            self.last_block = decision
             if self.on_block is not None:
                 try:
                     self.on_block(request, blocked_decision)
