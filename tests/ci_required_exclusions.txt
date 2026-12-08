@@ -37,15 +37,14 @@ tests/test_agent_eval_emitters.py # excluded from required CI selection
 tests/test_agent_eval_runner.py # excluded from required CI selection
 tests/test_agent_failure_integrity.py # excluded from required CI selection
 tests/test_agent_finding_source.py # excluded from required CI selection
-tests/test_agent_harness.py # excluded from required CI selection
 tests/test_agent_headers.py # excluded from required CI selection
+tests/test_agent_profile_ab.py # deterministic Agent A/B against the in-process vulnerable/safe twin lab app (fake LLM, ASGI); uses a fixture app
 tests/test_agent_hybrid_auth_propagation.py # excluded from required CI selection
 tests/test_agent_jit_context.py # excluded from required CI selection
 tests/test_agent_lab_fixture.py # excluded from required CI selection
 tests/test_agent_proxy.py # excluded from required CI selection
 tests/test_agent_runtime_injection_boundary.py # excluded from required CI selection
 tests/test_agent_scanner_tools.py # excluded from required CI selection
-tests/test_agent_supervisor_integration.py # excluded from required CI selection
 tests/test_agent_vision.py # excluded from required CI selection
 tests/test_all_checks_cli.py # excluded from required CI selection
 tests/test_api_first_planner.py # excluded from required CI selection

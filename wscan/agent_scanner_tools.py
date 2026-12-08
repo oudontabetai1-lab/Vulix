@@ -21,12 +21,14 @@ from wscan.url_scope import same_origin as url_scope_same_origin
 class WrappedToolResult(dict):
     """Tool output dictionary with untrusted ProvenanceEnvelope tagged block formatting."""
 
-    def __init__(self, data: dict, wrapped_output: str, envelope=None):
+    def __init__(self, data: dict, wrapped_output: str, envelope=None, tool_result=None):
         payload = dict(data)
         payload["wrapped_output"] = wrapped_output
         super().__init__(payload)
         self.wrapped_output = wrapped_output
         self.envelope = envelope
+        # 型付きの実行結果（agent_harness.ToolResult）。harness が無いときは None
+        self.tool_result = tool_result
 
     def __str__(self) -> str:
         return self.wrapped_output
@@ -1827,8 +1829,13 @@ class AgentScannerTools:
     def agent_findings(self) -> list:
         return [finding for findings in self.findings.values() for finding in findings]
 
-    def wrap_tool_output(self, result: dict, *, tool_name: str = "", correlation_id: str = "") -> WrappedToolResult:
-        """Wrap tool return dictionary into an untrusted ProvenanceEnvelope tagged block."""
+    def wrap_tool_output(
+        self, result: dict, *, tool_name: str = "", correlation_id: str = "", arguments: dict | None = None,
+    ) -> WrappedToolResult:
+        """Wrap tool return dictionary into an untrusted ProvenanceEnvelope tagged block.
+
+        全ツール出力が通る箇所なので、ToolInvocation / ToolResult の型付き記録もここで残す。
+        """
         from wscan.content_provenance import (
             ContentSource,
             ContentType,
@@ -1852,7 +1859,26 @@ class AgentScannerTools:
             neutralize_injections=True,
         )
         tagged_block = envelope.format_tagged_block()
-        return WrappedToolResult(result, tagged_block, envelope=envelope)
+        return WrappedToolResult(
+            result, tagged_block, envelope=envelope,
+            tool_result=self._record_typed_result(tool_name, arguments, result, corr),
+        )
+
+    def _record_typed_result(self, tool_name: str, arguments, result: dict, correlation_id: str):
+        harness = getattr(self, "harness", None)
+        if harness is None or not tool_name or not hasattr(harness, "record_tool_invocation"):
+            return None
+        invocation = harness.record_tool_invocation(
+            tool_name, arguments,
+            episode_id=str(getattr(getattr(self, "scanner", None), "_active_episode_id", "") or ""),
+            correlation_id=correlation_id,
+        )
+        # 証拠参照は結果が指す work / hypothesis の ID（本文は持たない）
+        refs = [str(result.get(key) or "") for key in ("work_id", "hypothesis_id")]
+        return harness.record_tool_result(
+            invocation, result.get("status"), reason=str(result.get("reason") or ""),
+            evidence_refs=[ref for ref in refs if ref],
+        )
 
     def register_controller_actions(self, controller) -> None:
         async def list_scanner_capabilities():
@@ -1862,17 +1888,22 @@ class AgentScannerTools:
 
         def schedule_scanner(injection_point_id: str, check: str):
             res = self.schedule_scanner(injection_point_id, check)
-            wrapped = self.wrap_tool_output(res, tool_name="schedule_scanner")
+            wrapped = self.wrap_tool_output(
+                res, tool_name="schedule_scanner",
+                arguments={"injection_point_id": injection_point_id, "check": check},
+            )
             return _to_controller_action_result(wrapped)
 
         async def run_scanner_work(work_id: str):
             res = await self.run_scanner_work(work_id)
-            wrapped = self.wrap_tool_output(res, tool_name="run_scanner_work")
+            wrapped = self.wrap_tool_output(res, tool_name="run_scanner_work", arguments={"work_id": work_id})
             return _to_controller_action_result(wrapped)
 
         async def verify_hypothesis(hypothesis_id: str):
             res = await self.verify_hypothesis(hypothesis_id)
-            wrapped = self.wrap_tool_output(res, tool_name="verify_hypothesis")
+            wrapped = self.wrap_tool_output(
+                res, tool_name="verify_hypothesis", arguments={"hypothesis_id": hypothesis_id},
+            )
             return _to_controller_action_result(wrapped)
 
         controller.action("List server-discovered scanner injection points and capabilities.")(list_scanner_capabilities)
@@ -1902,7 +1933,9 @@ class AgentScannerTools:
                 reason=f"unauthorized tool: {tool_name}",
             )
             blocked_dict = {"status": "blocked", "reason": f"unauthorized tool: {tool_name}"}
-            return self.wrap_tool_output(blocked_dict, tool_name=tool_name, correlation_id=corr_id)
+            return self.wrap_tool_output(
+                blocked_dict, tool_name=tool_name, correlation_id=corr_id, arguments=kwargs,
+            )
 
         if tool_name == "list_scanner_capabilities":
             res = await self.list_scanner_capabilities(correlation_id=corr_id)
@@ -1925,7 +1958,7 @@ class AgentScannerTools:
         else:
             res = {"status": "blocked", "reason": "unknown tool"}
         if isinstance(res, dict) and not isinstance(res, WrappedToolResult):
-            return self.wrap_tool_output(res, tool_name=tool_name, correlation_id=corr_id)
+            return self.wrap_tool_output(res, tool_name=tool_name, correlation_id=corr_id, arguments=kwargs)
         return res
 
     async def observe_page(self, browser=None, current_url: str = "") -> None:

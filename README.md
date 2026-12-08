@@ -559,13 +559,14 @@ Agent / Hybrid 偵察はローカルのテキスト専用モデルでも DOM・�
 | `--resume` | 無効 | `--output DIR` の checkpoint から、同一条件・残予算で再開 |
 | `--jit-context` | 無効 | Agent の JIT コンテキストと構造化ノートを有効化（`features.agent_jit_context`、既定: false） |
 | `--grounding-tools` / `--no-grounding-tools` | 有効 | Agent に決定論の確認ツール（注入オラクル・JS 静的解析・バイパス変種・技術特定）を渡す（`features.agent_grounding_tools`、既定: true）。通信しない純粋関数で、攻撃対象外の URL は拒否。一致は Finding に注記するだけで Finding を消さず確度も上げない |
+| `--runtime-profile minimal\|standard\|experimental` | `agent_runtime_profile`（既定 `standard`） | Agent の Runtime Profile。`minimal` は実験機能（決定論確認ツール・JIT コンテキスト・情報利得の観測）を外し、最大ステップを 50 に抑える。`standard` は各フラグの設定どおり。`experimental` は実験機能をすべて有効にする。scope・認証・秘密情報・証跡のガードはどれも同じ。未知の値は入力エラー。`--resume` は元の run と同じ profile が必要 |
 | `--report-lang ja\|en` | `output.language` (既定 `ja`) | Agent HTML レポートの出力言語 |
 | `--port PORT` | `8765` | モニターポート |
 | `--no-monitor`, `--no-open-report` | 無効 | モニター/自動表示を無効化（モニター有効時は `/app#/monitor?scan=<scan_id>` を自動表示） |
 
 > 初期化や実行がハードエラー（LLM プロバイダ不在、`browser-use` 未導入など）で失敗した場合、Agent は「0 findings の正常完了」とは表示せず **FAILED を表示して終了コードを非0** にします（CI で失敗を検知できます）。設定ディレクトリ（`~/.config` 系）が書込み不可のときは起動前に案内を出します（`export XDG_CONFIG_HOME=/書込み可能な場所` で解消。案内は警告で、実行自体は継続し、実際に失敗すれば上記のとおり FAILED になります）。
 
-Agent は認証、全体探索、検査種別ごとの probe、独立再検証、敵対的レビューを別 episode として実行します。探索で発見した各ページ×各指定 check が work queue に残っている、再検証が未完了、レビューが coverage gap を示した、または step 予算を使い切った場合は `COMPLETE` ではなく `PARTIAL`（終了コード 2）です。`agent_state.json`、`agent_steps.jsonl`、`agent_manifest.json` に再開可能な状態と伏字済み証跡を保存します。
+Agent は認証、全体探索、検査種別ごとの probe、独立再検証、敵対的レビューを別 episode として実行します。探索で発見した各ページ×各指定 check が work queue に残っている、再検証が未完了、レビューが coverage gap を示した、または step 予算を使い切った場合は `COMPLETE` ではなく `PARTIAL`（終了コード 2）です。`agent_state.json`、`agent_steps.jsonl`、`agent_manifest.json` に再開可能な状態と伏字済み証跡を保存します。ツール呼び出しは実行前の提案と実行後の結果を分けて `agent_tool_calls.jsonl` に、各 episode の終了状態と理由（completed / budget_exhausted / loop_detected / auth_failed / error / incomplete）は `agent_manifest.json` の `episode_outcomes` に残します。作業ごとの最後の episode が completed でなければ、完了マーカーが出ていても `COMPLETE` にしません。
 
 通常スキャンと Agent のどちらも、出力先の `reproduction.json` と `reproduce.sh` に再現情報を出します。再現 JSON には前提条件、操作手順、期待挙動、陰性対照、検証状態を含みます。`<REDACTED>` は実行時に認可済みの値へ差し替えてください。
 

@@ -195,7 +195,11 @@ class AgentEngine:
         agent_vision: str = "auto",
         agent_jit_context: bool = False,
         grounding_tools: bool = True,
+        runtime_profile: str = "standard",
     ):
+        from .agent_harness import parse_runtime_profile
+        # 未知の profile は起動前に入力エラーにする
+        self.runtime_profile = parse_runtime_profile(runtime_profile).value
         self.url = url.rstrip("/")
         from .i18n import normalize_lang
         self.report_lang = normalize_lang(report_lang)
@@ -320,6 +324,7 @@ class AgentEngine:
             llm_timeout_seconds=self.llm_timeout_seconds,
             agent_jit_context=self.agent_jit_context,
             grounding_tools=self.grounding_tools,
+            runtime_profile=self.runtime_profile,
         )
 
         result: AgentScanResult = await scanner.run()
@@ -546,6 +551,7 @@ class AgentEngine:
             llm_timeout_seconds=self.llm_timeout_seconds,
             agent_jit_context=self.agent_jit_context,
             grounding_tools=self.grounding_tools,
+            runtime_profile=self.runtime_profile,
         )
 
         result = await scanner.run()

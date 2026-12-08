@@ -396,3 +396,10 @@ output:
 
 # Agent / Hybrid 画像入力: auto | on | off
 agent_vision: auto
+
+# Agent の Runtime Profile: minimal | standard | experimental（既定: standard）
+#   minimal      … 実験機能（決定論確認ツール・JIT コンテキスト・情報利得観測）を外し、最大 50 ステップ
+#   standard     … 各機能フラグの設定値どおり（従来の挙動）
+#   experimental … 実験機能をすべて有効にする（A/B 評価用）
+# scope・認証・秘密情報・証跡のガードはどの profile でも同じ
+agent_runtime_profile: standard

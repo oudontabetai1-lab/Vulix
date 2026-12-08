@@ -1,0 +1,330 @@
+"""Agent の Runtime Profile・型付きツール結果・EpisodeOutcome・完了ゲート（合成テスト）。
+
+通信・ブラウザ・fixture アプリは使わない。harness は tmp_path に書くだけ。
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import sys
+from dataclasses import asdict
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+import main
+from wscan.agent_engine import AgentEngine
+from wscan.agent_harness import (
+    AgentHarness,
+    AgentRole,
+    AgentRunSpec,
+    AgentRunState,
+    AgentRunStatus,
+    EpisodeEndReason,
+    EpisodeOutcome,
+    OutcomeStatus,
+    RuntimeProfile,
+    WorkStatus,
+    classify_episode_end,
+    parse_runtime_profile,
+    resolve_runtime_options,
+    tool_outcome_status,
+    unsettled_episodes,
+)
+from wscan.agent_scanner_tools import AgentScannerTools
+from wscan.llm_agent_browser import AgentBrowserScanner
+
+
+def _spec(**kwargs) -> AgentRunSpec:
+    values = dict(
+        mode="agent", target_url="http://fixture.test", target_urls=("http://fixture.test",),
+        access_urls=(), exclude_urls=(), exclude_fields=(), checks=("xss",),
+        provider="ollama", model="exact-model", max_steps=10,
+    )
+    values.update(kwargs)
+    return AgentRunSpec(**values)
+
+
+# ── Runtime Profile ──────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("raw, expected", [
+    (None, RuntimeProfile.STANDARD), ("", RuntimeProfile.STANDARD),
+    (" Minimal ", RuntimeProfile.MINIMAL), ("experimental", RuntimeProfile.EXPERIMENTAL),
+])
+def test_parse_runtime_profile(raw, expected):
+    assert parse_runtime_profile(raw) is expected
+
+
+@pytest.mark.parametrize("raw", ["turbo", "std", "minimal;rm"])
+def test_unknown_runtime_profile_is_input_error(raw):
+    with pytest.raises(ValueError, match="minimal, standard, experimental"):
+        parse_runtime_profile(raw)
+
+
+@pytest.mark.parametrize("profile, configured, expected", [
+    # standard は設定値をそのまま通す（従来の挙動）
+    ("standard", (True, False, False, 100), (True, False, False, 100)),
+    ("standard", (False, True, True, 7), (False, True, True, 7)),
+    # minimal は実験機能を外し、budget を 50 までに抑える（小さい値はそのまま）
+    ("minimal", (True, True, True, 100), (False, False, False, 50)),
+    ("minimal", (True, True, True, 20), (False, False, False, 20)),
+    # experimental は実験機能をすべて有効にする
+    ("experimental", (False, False, False, 100), (True, True, True, 100)),
+])
+def test_resolve_runtime_options(profile, configured, expected):
+    grounding, jit, shadow, steps = configured
+    resolved = resolve_runtime_options(
+        profile, grounding_tools=grounding, agent_jit_context=jit,
+        information_gain_shadow=shadow, max_steps=steps,
+    )
+    assert (resolved["grounding_tools"], resolved["agent_jit_context"],
+            resolved["information_gain_shadow"], resolved["max_steps"]) == expected
+
+
+def test_standard_spec_hash_matches_pre_profile_checkpoints():
+    spec = _spec()
+    assert spec.profile == "standard"
+    legacy = asdict(spec)
+    legacy.pop("profile")
+    legacy_hash = hashlib.sha256(json.dumps(
+        legacy, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")).hexdigest()
+    assert spec.spec_hash == legacy_hash
+    assert _spec(profile="minimal").spec_hash != spec.spec_hash
+    with pytest.raises(ValueError):
+        _spec(profile="turbo")
+
+
+def test_resume_rejects_a_different_profile(tmp_path):
+    AgentHarness(tmp_path, _spec(profile="minimal"))
+    with pytest.raises(ValueError, match="spec mismatch"):
+        AgentHarness(tmp_path, _spec(profile="experimental"), resume=True)
+
+
+def test_scanner_applies_profile_to_tools_and_budget():
+    minimal = AgentBrowserScanner(
+        "http://fixture.test/", grounding_tools=True, agent_jit_context=True,
+        max_steps=100, runtime_profile="minimal",
+    )
+    assert (minimal.grounding_tools, minimal.agent_jit_context, minimal.max_steps) == (False, False, 50)
+    experimental = AgentBrowserScanner(
+        "http://fixture.test/", grounding_tools=False, runtime_profile="experimental",
+    )
+    assert experimental.grounding_tools and experimental.agent_jit_context
+    assert experimental.information_gain_shadow
+    standard = AgentBrowserScanner("http://fixture.test/", grounding_tools=True, max_steps=100)
+    assert (standard.runtime_profile, standard.grounding_tools, standard.max_steps) == ("standard", True, 100)
+    with pytest.raises(ValueError):
+        AgentBrowserScanner("http://fixture.test/", runtime_profile="turbo")
+
+
+def _capturing_scanner(captured: dict):
+    class Scanner:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        async def run(self):
+            return SimpleNamespace(error="fixture stop", findings=[], preserve_existing_artifacts=True)
+
+    return Scanner
+
+
+def test_agent_engine_validates_and_forwards_profile(tmp_path):
+    with pytest.raises(ValueError):
+        AgentEngine("http://fixture.test", output_dir=str(tmp_path / "bad"), runtime_profile="turbo")
+    captured: dict = {}
+    engine = AgentEngine("http://fixture.test", output_dir=str(tmp_path), runtime_profile="MINIMAL")
+    with patch("wscan.llm_agent_browser.AgentBrowserScanner", _capturing_scanner(captured)):
+        asyncio.run(engine.run())
+    assert captured["runtime_profile"] == "minimal"
+
+
+@pytest.mark.parametrize("yaml_text, expected", [
+    ("{}\n", "standard"),
+    ("agent_runtime_profile: minimal\n", "minimal"),
+])
+def test_config_key_backward_compatible(tmp_path, yaml_text, expected):
+    path = tmp_path / "wscan.yaml"
+    path.write_text(yaml_text, encoding="utf-8")
+    assert main._load_config(path)["agent_runtime_profile"] == expected
+
+
+@pytest.mark.parametrize("configured, cli, expected", [
+    (None, [], "standard"),
+    ("experimental", [], "experimental"),
+    ("experimental", ["--runtime-profile", "minimal"], "minimal"),
+])
+def test_cli_uses_config_and_override(monkeypatch, configured, cli, expected):
+    if configured is None:
+        monkeypatch.delitem(main._CFG, "agent_runtime_profile", raising=False)
+    else:
+        monkeypatch.setitem(main._CFG, "agent_runtime_profile", configured)
+    monkeypatch.setattr(sys, "argv", ["main.py", "agent", "http://fixture.test", *cli])
+    assert main.parse_args().agent_runtime_profile == expected
+
+
+@pytest.mark.parametrize("configured, cli", [
+    ("standard", ["--runtime-profile", "turbo"]),
+    ("turbo", []),  # config の誤記も CLI の入力エラーになる
+])
+def test_cli_rejects_unknown_profile(monkeypatch, configured, cli):
+    monkeypatch.setitem(main._CFG, "agent_runtime_profile", configured)
+    monkeypatch.setattr(sys, "argv", ["main.py", "agent", "http://fixture.test", *cli])
+    with pytest.raises(SystemExit) as exc:
+        main.parse_args()
+    assert exc.value.code == 2
+
+
+# ── 型付きのツール結果 ───────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("raw, expected", [
+    ("completed", OutcomeStatus.COMPLETED), ("confirmed", OutcomeStatus.COMPLETED),
+    ("no_match", OutcomeStatus.EXECUTED), (None, OutcomeStatus.EXECUTED),
+    ("planned", OutcomeStatus.ATTEMPTED), ("inconclusive", OutcomeStatus.PARTIAL),
+    ("blocked", OutcomeStatus.BLOCKED), ("denied", OutcomeStatus.BLOCKED),
+    ("timeout", OutcomeStatus.FAILED), ("error", OutcomeStatus.FAILED),
+    ("something-new", OutcomeStatus.PARTIAL),  # 未知は成功扱いしない
+])
+def test_tool_outcome_status(raw, expected):
+    assert tool_outcome_status(raw) is expected
+
+
+def test_wrapped_tool_result_records_typed_invocation_and_result(tmp_path):
+    harness = AgentHarness(tmp_path, _spec(), secret_values=("s3cr3t-value",))
+    tools = AgentScannerTools(
+        SimpleNamespace(target_url="http://fixture.test", _active_episode_id="work-1:1"), harness,
+    )
+    wrapped = tools.wrap_tool_output(
+        {"status": "blocked", "reason": "token s3cr3t-value rejected", "work_id": "work-9"},
+        tool_name="run_scanner_work",
+        arguments={"work_id": "work-9", "password": "s3cr3t-value"},
+    )
+    assert wrapped.tool_result.status is OutcomeStatus.BLOCKED
+    assert wrapped.tool_result.evidence_refs == ("work-9",)
+    lines = [json.loads(line) for line in (tmp_path / "agent_tool_calls.jsonl").read_text().splitlines()]
+    assert [line["kind"] for line in lines] == ["invocation", "result"]
+    assert lines[0]["episode_id"] == "work-1:1"
+    assert lines[0]["invocation_id"] == lines[1]["invocation_id"]
+    assert "s3cr3t-value" not in json.dumps(lines)
+    # 旧来の dict 形・隔離テキストは変わらない
+    assert wrapped["status"] == "blocked" and str(wrapped) == wrapped.wrapped_output
+
+
+# ── EpisodeOutcome と完了ゲート ──────────────────────────────────────────────
+
+@pytest.mark.parametrize("kwargs, expected", [
+    ({"history_success": True, "completion_claimed": True},
+     (OutcomeStatus.COMPLETED, EpisodeEndReason.COMPLETED)),
+    # 完了マーカーだけ（history は非成功）では completed にしない
+    ({"history_success": False, "completion_claimed": True},
+     (OutcomeStatus.PARTIAL, EpisodeEndReason.INCOMPLETE)),
+    ({"history_success": True, "completion_claimed": True, "error": "boom"},
+     (OutcomeStatus.FAILED, EpisodeEndReason.ERROR)),
+    ({"history_success": True, "completion_claimed": True, "stop_reason": "loop_detected"},
+     (OutcomeStatus.PARTIAL, EpisodeEndReason.LOOP_DETECTED)),
+    ({"history_success": False, "completion_claimed": False, "steps_used": 5, "step_budget": 5},
+     (OutcomeStatus.PARTIAL, EpisodeEndReason.BUDGET_EXHAUSTED)),
+    ({"history_success": False, "completion_claimed": False, "stop_reason": "budget_exhausted"},
+     (OutcomeStatus.PARTIAL, EpisodeEndReason.BUDGET_EXHAUSTED)),
+    ({"history_success": True, "completion_claimed": True, "is_authenticator": True, "auth_verified": False},
+     (OutcomeStatus.PARTIAL, EpisodeEndReason.AUTH_FAILED)),
+    ({"history_success": True, "completion_claimed": True, "is_authenticator": True, "auth_verified": True},
+     (OutcomeStatus.COMPLETED, EpisodeEndReason.COMPLETED)),
+])
+def test_classify_episode_end(kwargs, expected):
+    assert classify_episode_end(**kwargs) == expected
+
+
+def _outcome(work_id, status, reason, episode="e"):
+    return EpisodeOutcome(f"{work_id}:{episode}", work_id, "explorer", status, reason).to_dict()
+
+
+def test_unsettled_episodes_uses_the_last_attempt_per_work():
+    failed = _outcome("w1", OutcomeStatus.PARTIAL, EpisodeEndReason.BUDGET_EXHAUSTED, "0")
+    retried = _outcome("w1", OutcomeStatus.COMPLETED, EpisodeEndReason.COMPLETED, "1")
+    loop = _outcome("w2", OutcomeStatus.PARTIAL, EpisodeEndReason.LOOP_DETECTED)
+    assert unsettled_episodes([failed, retried]) == []
+    assert unsettled_episodes([retried, failed]) == ["explorer:budget_exhausted"]
+    assert unsettled_episodes([failed, retried, loop]) == ["explorer:loop_detected"]
+
+
+def _completed_harness(path) -> tuple[AgentHarness, str]:
+    harness = AgentHarness(path, _spec())
+    work = harness.enqueue(AgentRole.EXPLORER, "http://fixture.test")
+    assert harness.next_work().work_id == work.work_id
+    harness.finish_work(work.work_id, WorkStatus.COMPLETE, summary="EXPLORATION COMPLETE")
+    return harness, work.work_id
+
+
+def test_finalize_does_not_complete_with_an_unsettled_episode(tmp_path):
+    harness, work_id = _completed_harness(tmp_path)
+    assert harness.coverage_complete
+    harness.record_episode_outcome(EpisodeOutcome(
+        f"{work_id}:1", work_id, "explorer", OutcomeStatus.PARTIAL, EpisodeEndReason.LOOP_DETECTED,
+    ))
+    status = harness.finalize(success=True, coverage_complete=True)
+    assert status is AgentRunStatus.PARTIAL
+    assert harness.state.stop_reason == "episode_incomplete:explorer:loop_detected"
+    manifest = json.loads((tmp_path / "agent_manifest.json").read_text())
+    assert manifest["runtime_profile"] == "standard"
+    assert manifest["episode_outcomes"][0]["reason"] == "loop_detected"
+    # 完了ゲート → Agent の結果判定 → 非 0 exit（findings があっても成功 exit にしない）
+    result = SimpleNamespace(error=None, harness_status=status.value, success=True,
+                             coverage_gaps=[], findings=[object()])
+    assert main._agent_exit_code(result) != 0
+
+
+def test_finalize_completes_when_every_last_episode_completed(tmp_path):
+    harness, work_id = _completed_harness(tmp_path)
+    harness.record_episode_outcome(EpisodeOutcome(
+        f"{work_id}:1", work_id, "explorer", OutcomeStatus.COMPLETED, EpisodeEndReason.COMPLETED,
+    ))
+    assert harness.finalize(success=True, coverage_complete=True) is AgentRunStatus.COMPLETE
+    result = SimpleNamespace(error=None, harness_status="complete", success=True, coverage_gaps=[], findings=[])
+    assert main._agent_exit_code(result) == 0
+
+
+def test_episode_outcomes_survive_resume_and_old_checkpoints_load(tmp_path):
+    harness, work_id = _completed_harness(tmp_path)
+    harness.record_episode_outcome(EpisodeOutcome(
+        f"{work_id}:1", work_id, "explorer", OutcomeStatus.FAILED, EpisodeEndReason.ERROR,
+        detail="token s3cr3t",
+    ))
+    resumed = AgentHarness(tmp_path, _spec(), resume=True)
+    assert EpisodeOutcome.from_dict(resumed.state.episode_outcomes[0]).reason is EpisodeEndReason.ERROR
+    legacy = resumed.state.to_dict()
+    legacy.pop("episode_outcomes")
+    assert AgentRunState.from_dict(legacy).episode_outcomes == []
+
+
+def test_episode_error_detail_is_redacted_before_truncation(tmp_path):
+    secret = "Sk9-registered-secret-value"
+    harness = AgentHarness(tmp_path, _spec(), secret_values=(secret,))
+    work = harness.enqueue(AgentRole.EXPLORER, "http://fixture.test")
+    harness.next_work()
+    scanner = AgentBrowserScanner("http://fixture.test/")
+    scanner._harness = harness
+    scanner._active_episode_id = f"{work.work_id}:1"
+    # 秘密が 200 字の境界をまたぐ位置に来る
+    scanner._record_episode_outcome(None, 0, error="x" * 190 + secret + " trailing")
+    detail = harness.state.episode_outcomes[-1]["detail"]
+    assert len(detail) <= 200
+    assert secret[:6] not in detail and "<redacted" in detail
+    assert secret[:6] not in (tmp_path / "agent_state.json").read_text()
+
+
+def test_episode_gate_alone_gives_a_visible_reason(tmp_path):
+    from wscan.terminal_outcome import agent_result_outcome
+    harness, work_id = _completed_harness(tmp_path)
+    harness.record_episode_outcome(EpisodeOutcome(
+        f"{work_id}:1", work_id, "explorer", OutcomeStatus.PARTIAL, EpisodeEndReason.BUDGET_EXHAUSTED,
+    ))
+    assert harness.finalize(success=True, coverage_complete=True) is AgentRunStatus.PARTIAL
+    gap = "episode_incomplete:explorer:budget_exhausted"
+    assert harness.state.coverage_gaps == [gap]
+    result = SimpleNamespace(error=None, harness_status="partial", success=True,
+                             coverage_gaps=list(harness.state.coverage_gaps), findings=[])
+    outcome = agent_result_outcome(result)
+    assert outcome["reason"] == gap and outcome["exit_code"] != 0

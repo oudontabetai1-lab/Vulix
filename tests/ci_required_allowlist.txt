@@ -5,3 +5,6 @@ tests/test_authorization_engine.py # pure deterministic authorization engine uni
 tests/test_runtime_scope_wiring.py # synthetic runtime scope boundary wiring (mock httpx transport, fake Playwright routes, tmp_path); no scan
 tests/test_agent_grounding_wiring.py # Agent grounding flag wiring and real Controller registration with synthetic data; no network, no scan
 tests/test_llm_evidence_summary.py # synthetic ledger rows and fake LLM; evidence summary and llm_calls audit fields; no scan
+tests/test_agent_harness.py # synthetic Agent harness state, budget, resume and redaction contracts (tmp_path only); no scan
+tests/test_agent_supervisor_integration.py # Agent role supervisor with fake browser-use (no browser, no network, no fixture app); no scan
+tests/test_agent_runtime_profile.py # synthetic Agent runtime profile, typed tool results and completion gate (tmp_path only); no scan

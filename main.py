@@ -98,6 +98,7 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
 
     from wscan.i18n import normalize_lang
     cfg["agent_vision"] = raw.get("agent_vision", "auto")
+    cfg["agent_runtime_profile"] = str(raw.get("agent_runtime_profile", "standard") or "standard")
     cfg["report_lang"] = normalize_lang(o.get("language", "ja"))
     cfg["checks"]                  = s.get("checks",    ["sqli", "xss", "os"])
     cfg["depth"]                   = int(s.get("depth",     2))
@@ -1909,6 +1910,12 @@ Examples:
     )
     agent.add_argument("--agent-vision", choices=("auto", "on", "off"),
                        default=_CFG.get("agent_vision", "auto"), help="Agent image input")
+    agent.add_argument(
+        "--runtime-profile", dest="agent_runtime_profile", type=_runtime_profile_arg,
+        default=_CFG.get("agent_runtime_profile", "standard"),
+        help="Agent の Runtime Profile: minimal（実験機能なし・最大50ステップ）/ standard（既定・設定どおり）"
+             " / experimental（実験機能をすべて有効）",
+    )
     agent.add_argument("url", help="Target URL (e.g. https://example.com)")
     agent.add_argument(
         "--proxy", metavar="URL", default=_CFG.get("proxy", ""),
@@ -2374,6 +2381,15 @@ def _checks_display(args) -> str:
     return ", ".join(checks) if checks else "all IPA checks"
 
 
+def _runtime_profile_arg(value: str) -> str:
+    """argparse 用。未知の profile は入力エラー（config 由来の既定値にも適用される）。"""
+    from wscan.agent_harness import parse_runtime_profile
+    try:
+        return parse_runtime_profile(value).value
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
 def _agent_exit_code(result) -> int:
     """Agent 結果だけを対象に CLI 終了コードを決める純粋関数。
 
@@ -2600,6 +2616,7 @@ async def run_agent(args):
             proxy=getattr(args, "proxy", "") or "",
             agent_jit_context=getattr(args, "agent_jit_context", _CFG.get("agent_jit_context", False)),
             grounding_tools=getattr(args, "agent_grounding_tools", _CFG.get("agent_grounding_tools", True)),
+            runtime_profile=getattr(args, "agent_runtime_profile", _CFG.get("agent_runtime_profile", "standard")),
         )
         return await engine.run()
 
@@ -2645,6 +2662,7 @@ async def run_agent(args):
                 proxy=getattr(args, "proxy", "") or "",
                 agent_jit_context=getattr(args, "agent_jit_context", _CFG.get("agent_jit_context", False)),
                 grounding_tools=getattr(args, "agent_grounding_tools", _CFG.get("agent_grounding_tools", True)),
+                runtime_profile=getattr(args, "agent_runtime_profile", _CFG.get("agent_runtime_profile", "standard")),
             )
             dashboard_url = get_dashboard_url(
                 args.port,
@@ -3426,6 +3444,7 @@ def _build_default_scan_cfg(cfg_dict=None) -> dict:
     return {
         "report_lang": c.get("report_lang", "ja"),
         "agent_vision": c.get("agent_vision", "auto"),
+        "agent_runtime_profile": c.get("agent_runtime_profile", "standard"),
         "checks": c.get("checks", ["sqli", "xss", "os"]),
         "depth": c.get("depth", 2),
         "timeout": c.get("timeout", 30),
@@ -3629,6 +3648,7 @@ async def run_serve(args):
     monitor.default_scan_cfg = {
         "report_lang": _CFG.get("report_lang", "ja"),
         "agent_vision": _CFG.get("agent_vision", "auto"),
+        "agent_runtime_profile": _CFG.get("agent_runtime_profile", "standard"),
         "checks": _CFG.get("checks", ["sqli", "xss", "os"]),
         "depth": _CFG.get("depth", 2),
         "timeout": _CFG.get("timeout", 30),
@@ -3873,6 +3893,7 @@ async def run_serve(args):
                     proxy=cfg.get("proxy", "") or "",
                     agent_jit_context=bool(cfg.get("agent_jit_context", _CFG.get("agent_jit_context", False))),
                     grounding_tools=bool(cfg.get("agent_grounding_tools", _CFG.get("agent_grounding_tools", True))),
+                    runtime_profile=cfg.get("agent_runtime_profile") or _CFG.get("agent_runtime_profile", "standard"),
                 )
                 agent_run_result, scan_aborted = await _run_with_abort_monitor(
                     lambda: _run_with_time_window_monitor(
@@ -3994,6 +4015,7 @@ async def run_serve(args):
                     proxy=cfg.get("proxy", "") or "",
                     agent_jit_context=bool(cfg.get("agent_jit_context", _CFG.get("agent_jit_context", False))),
                     grounding_tools=bool(cfg.get("agent_grounding_tools", _CFG.get("agent_grounding_tools", True))),
+                    runtime_profile=cfg.get("agent_runtime_profile") or _CFG.get("agent_runtime_profile", "standard"),
                 )
                 handoff, continue_to_phase2 = (
                     await _run_hybrid_recon_with_retries(
