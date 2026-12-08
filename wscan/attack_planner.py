@@ -600,6 +600,12 @@ Consider stored / second-order attacks carefully:
             except Exception:
                 pass
 
+        # 既に記録された試行（全 check の結果・block/error・未実行・欠落）を前置する。空なら従来 prompt。
+        from .probe_evidence_ledger import evidence_for_llm
+        evidence_block, evidence = evidence_for_llm(self.payload_gen, "planner", origin=url)
+        if evidence_block:
+            prompt = f"{evidence_block}\n\n{prompt}"
+
         raw: Optional[str] = None
         provider = self.payload_gen.provider
         import time as _time
@@ -659,6 +665,8 @@ Consider stored / second-order attacks carefully:
             response_chars=len(raw) if isinstance(raw, str) else 0,
             caller="attack_planner._llm_plan",
             exception_type=exc_type,
+            prompt_template_version=llm_client.template_version("planner", self._LLM_PROMPT),
+            input_evidence=evidence, output=raw,
         )
         if is_timeout:
             wave_errors = getattr(self.payload_gen, "wave_errors", None)

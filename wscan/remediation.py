@@ -286,11 +286,19 @@ async def generate_fix(finding: "Finding", payload_gen: "PayloadGenerator") -> t
         f"3. Prevention measures\n"
         f"Reply only with the remediation text, no preamble."
     )
+    # 同 check の試行要約（block/error・未検証・未実行を含む）を前置。空なら従来 prompt。
+    from .probe_evidence_ledger import evidence_for_llm
+    evidence_block, evidence = evidence_for_llm(
+        payload_gen, "remediation", check=check_type, origin=finding.url or "")
+    if evidence_block:
+        prompt = f"{evidence_block}\n\n{prompt}"
 
     try:
         # remediation は生テキストが欲しいので専用の呼び出しを使う
         # （_call_llm は payload 用に list[str] を返すため）
-        llm_text = await _call_llm_raw(payload_gen, prompt)
+        # 台帳が空なら従来の呼び出し形のまま（既存の差し替え実装と互換）。
+        llm_text = await (_call_llm_raw(payload_gen, prompt, evidence=evidence) if evidence
+                          else _call_llm_raw(payload_gen, prompt))
         if llm_text and len(llm_text) > 20:
             return llm_text.strip(), True
     except Exception:
@@ -300,7 +308,7 @@ async def generate_fix(finding: "Finding", payload_gen: "PayloadGenerator") -> t
     return static, False
 
 
-async def _call_llm_raw(payload_gen: "PayloadGenerator", prompt: str) -> str | None:
+async def _call_llm_raw(payload_gen: "PayloadGenerator", prompt: str, *, evidence=None) -> str | None:
     """LLM を呼び出して生テキストを返す (JSON パース不要)。"""
     from . import llm_client
     from contextlib import nullcontext
@@ -311,7 +319,10 @@ async def _call_llm_raw(payload_gen: "PayloadGenerator", prompt: str) -> str | N
     use_role = getattr(payload_gen, "use_role", None)
     ctx = use_role("report") if callable(use_role) else nullcontext()
     with ctx:
-        return await llm_client.complete_text(payload_gen, prompt, max_tokens=400)
+        return await llm_client.complete_text(
+            payload_gen, prompt, max_tokens=400,
+            prompt_template_version="remediation.generate_fix@1", evidence=evidence,
+        )
 
 
 def _get_static(check_type: str, lang: str = "ja") -> str:

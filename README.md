@@ -951,7 +951,7 @@ output/<timestamp>/
 ├── ai_finding_fixes.json
 ├── http_requests.jsonl
 ├── payloads.jsonl
-├── llm_calls.jsonl      # LLM 呼び出しの監査（provider/role/所要時間/失敗種別・本文なし）
+├── llm_calls.jsonl      # LLM 呼び出しの監査（provider/role/所要時間/失敗種別/prompt 版名/入力証跡・出力の hash・本文なし）
 ├── scope_blocks.jsonl   # 送信前に止めたスコープ外宛先（宛先は伏字化）
 └── screenshots/
 ```
