@@ -28,7 +28,7 @@ include = ["vulix*", "wscan*", "config", "templates"]
 namespaces = true
 
 [tool.setuptools.package-data]
-config = ["*.yaml"]
+config = ["*.yaml", "agent_skills/*/SKILL.md"]
 templates = ["*.html", "ui/*.css", "ui/*.js", "ui/*.png", "ui/*.ico"]
 
 [tool.setuptools.dynamic]

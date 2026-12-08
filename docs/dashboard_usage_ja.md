@@ -241,6 +241,13 @@ mTLS では PEM のクライアント証明書/秘密鍵、または Playwright 
 
 統合画面の「Agent Skills」画面（`/app#/agent-skills`）では、Agent が備えるブラウザ自律操作やスコープ制御などの機能一覧（マニフェスト）を確認できます。
 
+同じ画面の「Security Playbook (Skill)」欄には、同梱の Skill（`config/agent_skills/<name>/SKILL.md`）の一覧と、このサーバーで直近に動いた Agent / Hybrid 偵察が選んだ Skill を表示します（`GET /api/agent-skills`）。
+
+- **選び方（Agent / Hybrid）**: 実行開始時に、選択中の check と役割（Agent / Hybrid 偵察）に合う Skill を metadata だけで絞り、合うものだけ本文を読み込みます。本文は合計約 600 token までで、信頼しない参考資料として Agent のタスク文脈に入ります。probe 担当の episode には、その check に合う Skill だけを渡します。通常モードのスキャナには影響しません。
+- **tool の許可**: Agent に登録する tool は Runtime Profile で決まり、Skill は tool を追加も削除もしません。Skill が推奨する tool のうち未登録のもの（例: minimal profile での grounding tool）は「拒否した tool と理由」に出ます。
+- **記録**: 選んだ Skill の版・digest・許可/拒否した tool・選ばれなかった理由（irrelevant / token_budget_exceeded / policy_blocked / unreadable など）を `agent_tool_calls.jsonl` と Agent の manifest に残します。本文は保存しません。
+- Skill が無い・読めない・合わないときは、Skill 無しで従来どおり動きます。実行記録が無いときや API が使えないときは「unavailable」と表示します。
+
 ![統合画面の Agent Skills](images/app-agent-skills.png)
 
 従来のライブモニター内「Agent Browser」「ハイブリッド」設定タブ（`/monitor`）も引き続き利用可能です。

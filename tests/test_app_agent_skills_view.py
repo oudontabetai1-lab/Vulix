@@ -474,3 +474,73 @@ def test_js_mode_applicability_shown_as_declared():
     assert "Hybrid" in res["badgeTexts"]
     assert res["hasAgentClass"] is True
     assert res["hasHybridClass"] is True
+
+
+_MOCK_DOM = """
+class MockElement {
+  constructor(tagName) { this.tagName = String(tagName).toUpperCase(); this.children = []; this.textContent = ''; this.className = ''; this.attrs = {}; }
+  appendChild(child) { this.children.push(child); return child; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  replaceChildren(...items) { this.children = []; this.textContent = ''; for (const i of items) this.appendChild(i); }
+}
+const mockDoc = { createElement(tag) { return new MockElement(tag); } };
+function collect(el, out) { if (el.textContent) out.push(el.textContent); for (const c of el.children) collect(c, out); return out; }
+function attrs(el, out) { out.push(el.attrs || {}); for (const c of el.children) attrs(c, out); return out; }
+"""
+
+
+def test_js_skill_selection_renders_catalog_choice_and_reasons():
+    """Skill 一覧・直近の選択・tool 拒否理由・省略理由を表示し、a11y 属性を付ける。"""
+    script = f"""
+    const {{ loadAndRenderAgentSkills }} = require('{AGENT_SKILLS_MODULE_JS}');
+    {_MOCK_DOM}
+    (async () => {{
+      const c = new MockElement('div');
+      await loadAndRenderAgentSkills(c, {{
+        document: mockDoc,
+        manifest: {{ schema_version: '1.0.0', manifest_kind: 'scanner_capability_manifest',
+          agent_capabilities: [{{ id: 'a', name: 'A', description: 'd', applicable_modes: ['agent'], available: true }}] }},
+        skills: {{
+          skills: [{{ name: 'inj', version: '1', description: 'desc<b>', supported_checks: ['xss'], suggested_tools: ['confirm_injection'] }}],
+          last_selection: {{ role: 'recon', runtime_profile: 'minimal', checks: ['xss'], tokens_used: 10, token_budget: 600,
+            selected: [{{ name: 'inj', version: '1', digest: 'abcdef0123456789', allowed_tools: [],
+              denied_tools: [{{ tool: 'confirm_injection', reason: 'not registered under runtime profile minimal' }}] }}],
+            omitted: [{{ name: 'js', reason: 'irrelevant' }}] }},
+        }},
+      }});
+      console.log(JSON.stringify({{ text: collect(c, []).join(' | '), attrs: attrs(c, []) }}));
+    }})();
+    """
+    res = _run_node(script)
+    text = res["text"]
+    for expected in ("Skill 一覧", "inj v1", "desc<b>", "Hybrid 偵察", "minimal", "abcdef012345",
+                     "confirm_injection（not registered under runtime profile minimal）", "irrelevant"):
+        assert expected in text
+    assert "abcdef0123456789" not in text
+    flat = [a for a in res["attrs"] if a]
+    assert {"aria-live": "polite"} in flat
+    assert any(a.get("aria-label") == "直近の実行で選ばれた Skill" for a in flat)
+    assert any(a.get("scope") == "col" for a in flat)
+
+
+def test_js_skill_selection_unavailable_when_backend_absent():
+    script = f"""
+    const {{ renderSkillSelection, loadAndRenderAgentSkills }} = require('{AGENT_SKILLS_MODULE_JS}');
+    {_MOCK_DOM}
+    (async () => {{
+      const a = new MockElement('div');
+      renderSkillSelection(a, null, mockDoc);
+      const b = new MockElement('div');
+      renderSkillSelection(b, {{ skills: [], last_selection: null }}, mockDoc);
+      const c = new MockElement('div');
+      await loadAndRenderAgentSkills(c, {{ document: mockDoc, api: {{ async get() {{ return {{ ok: false }}; }} }} }});
+      console.log(JSON.stringify({{
+        a: collect(a, []).join(' '), b: collect(b, []).join(' '), c: collect(c, []).join(' '),
+      }}));
+    }})();
+    """
+    res = _run_node(script)
+    assert "Skill 情報が利用できません (unavailable)" in res["a"]
+    assert "同梱 Skill がありません (unavailable)" in res["b"]
+    assert "Agent 実行記録がありません (unavailable)" in res["b"]
+    assert "Skill 情報が利用できません (unavailable)" in res["c"]

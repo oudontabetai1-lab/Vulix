@@ -1085,6 +1085,9 @@ class AgentBrowserScanner:
         self._scanner_tools = None
         # grounding ツールで決定論オラクルが一致した (check_type, URL, field) の集合
         self._grounding_confirmations: set[tuple[str, str, str]] = set()
+        # skill 選択（_select_skills で決まる。無ければ文脈へ何も足さない）
+        self._skill_selection = None
+        self._skill_context = ""
         self._network_guard_policy = ScopePolicy(
             target_urls=tuple(self.target_urls), access_urls=tuple(self.access_urls),
             exclude_urls=tuple(self.exclude_urls), login_url=self.login_url,
@@ -1103,6 +1106,53 @@ class AgentBrowserScanner:
             GroundingDispatcher(scope_policy=self._network_guard_policy),
             on_result=self._record_grounding_result,
         )
+
+    def _registered_tool_names(self) -> tuple[str, ...]:
+        """Runtime Profile と harness の有無で実際に Controller へ登録する tool 名。"""
+        names: list[str] = []
+        if self.grounding_tools:
+            names += ["confirm_injection", "analyze_js_dataflow", "get_bypass_variants", "fingerprint_tech"]
+        if self._harness:
+            names += ["list_scanner_capabilities", "schedule_scanner", "run_scanner_work", "verify_hypothesis"]
+        return tuple(names)
+
+    async def _select_skills(self) -> None:
+        """同梱 skill から対象 check に合うものを選び、文脈と監査記録を用意する。
+
+        skill は tool を足しも減らしもしない（登録は profile が決める）。登録外の推奨 tool は
+        理由付きで denied として記録する。読み込み失敗でも Agent は skill 無しで続行する。
+        """
+        from wscan.agent_skills import (
+            load_registry, render_skill_context, select_for_agent, selection_summary,
+        )
+        role = "recon" if self.recon_mode else "agent"
+        tools = self._registered_tool_names()
+        try:
+            registry, errors = load_registry(registered_tools=tools)
+            selection = select_for_agent(registry, role=role, checks=self.checks)
+        except Exception as exc:  # skill 無しでも既存 Agent は動く
+            console.print(f"[yellow]Agent skills unavailable: {type(exc).__name__}[/yellow]")
+            return
+        self._skill_selection = selection
+        self._skill_context = render_skill_context(selection.selected)
+        summary = selection_summary(
+            selection, role=role, checks=self.checks, runtime_profile=self.runtime_profile,
+            registered_tools=tools, load_errors=errors,
+        )
+        if self._harness is not None:
+            summary = self._harness.record_skill_selection(summary)
+        if self.monitor is not None:
+            self.monitor.agent_skill_selection = summary
+        if selection.selected:
+            console.print(
+                "  [bold]Skills:[/bold] " + ", ".join(i.metadata.name for i in selection.selected)
+            )
+
+    def _skill_context_for(self, check: str = "") -> str:
+        if self._skill_selection is None or not check:
+            return self._skill_context
+        from wscan.agent_skills import render_skill_context, skills_for_check
+        return render_skill_context(skills_for_check(self._skill_selection, check))
 
     def _record_episode_outcome(
         self, work, episode_budget: int, *, history_success: bool = False,
@@ -2132,7 +2182,8 @@ class AgentBrowserScanner:
                     self._enqueue_work(AgentRole.AUTHENTICATOR, self.login_url)
                 self._enqueue_work(AgentRole.EXPLORER, self.target_url)
 
-        task = self._build_recon_task() if self.recon_mode else self._build_task()
+        await self._select_skills()
+        task = (self._build_recon_task() if self.recon_mode else self._build_task()) + self._skill_context
         browser = None
 
         capabilities = None
@@ -3066,7 +3117,7 @@ class AgentBrowserScanner:
                 "and client-side routes. Do not claim coverage complete while any discovered "
                 "link or input remains unvisited. Output EXPLORATION COMPLETE only after the "
                 "reachable frontier is empty."
-            ) + jit_suffix
+            ) + self._skill_context + jit_suffix
         if work.role == AgentRole.PROBE_SPECIALIST:
             target = self._work_target(work)
             return (
@@ -3076,7 +3127,7 @@ class AgentBrowserScanner:
                 "Report only directly observed hypotheses using the required nonce block. "
                 "Do not explore unrelated pages and do not test another vulnerability class. "
                 "Output PROBE COMPLETE only after every input on this page has a recorded result."
-            ) + jit_suffix
+            ) + self._skill_context_for(work.check_type) + jit_suffix
         if work.role == AgentRole.VERIFIER:
             candidate = self._candidate_for_work(work)
             candidate_json = json.dumps(

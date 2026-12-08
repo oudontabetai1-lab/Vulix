@@ -193,6 +193,7 @@ UI スクリプト（`templates/ui/*.js`）から実際に呼び出されるサ�
 | `POST` | `/api/v1/schedules/{id}/toggle` | `summary-modules.js` | スケジュールの有効/停止を切り替え。 |
 | `DELETE` | `/api/v1/schedules/{id}` | `summary-modules.js` | 定期実行スケジュールを削除。 |
 | `GET` | `/api/capability-manifest`<br>`/api/v1/capability-manifest` | `capability-reader.js`, `agent-skills-module.js` | スキャナおよび Agent の静的機能宣言マニフェストを返却（後述）。 |
+| `GET` | `/api/agent-skills`<br>`/api/v1/agent-skills` | `agent-skills-module.js` | 同梱 Agent Skill の metadata と、直近の Agent 実行での選択結果（無ければ `null`）。本文は返さない。 |
 | `GET` | `/api/v1/settings/schema` | `setup-module.js`, `settings-module.js` | 設定フォーム構築のための宣言的スキーマ（フィールド定義、型、制約、プロファイル）。 |
 | `GET` | `/api/v1/check-catalog?lang=ja|en` | `check-help.js`（Setup / Findings から利用） | 共有検査項目カタログから説明、制約、参考情報を返却。 |
 | `GET` | `/api/v1/settings/effective` | `setup-module.js`, `settings-module.js` | フォーム初期値（serve の `default_scan_cfg`）に選択プロファイルを適用した値と差分（秘密値は除外、宣言上の解決）。 |
