@@ -261,3 +261,23 @@ def test_header_route_applies_scope_check_regardless_of_route_order():
     browser._context.unroute = lambda *a: asyncio.sleep(0)
     asyncio.run(browser.clear_runtime_scope_guard())
     assert browser._runtime_scope_check is None
+
+
+def test_blocked_third_party_beacon_keeps_evidence_complete(tmp_path):
+    """ページ由来のスコープ外ビーコン遮断は境界の正常動作で、証跡の欠落ではない。"""
+    engine = _engine(tmp_path)
+    engine._browser = _browser()
+    engine.record_runtime_scope_block = lambda *a, **k: ScanEngine.record_runtime_scope_block(engine, *a, **k)
+    asyncio.run(ScanEngine._install_browser_scope_guard(engine))
+    beacon = _Req("https://www.google-analytics.com/g/collect", method="POST", resource_type="ping", nav=False)
+    assert _run_route(engine._browser, beacon) == "abort"
+    assert _blocks(tmp_path) and any(n.startswith("scope_guard_blocked:") for n in engine.wave_errors)
+    assert engine.request_logger.probe_ledger.evidence_incomplete is False
+
+
+def test_blocked_intended_probe_still_marks_evidence_gap(tmp_path):
+    """Vulix 自身が組み立てた httpx 送信の遮断は、検査が実行されなかった欠落として残す。"""
+    engine, sent = _engine(tmp_path), []
+    with pytest.raises(OutOfScopeUrlError):
+        asyncio.run(_get(engine, sent, "http://other.test/shop"))
+    assert engine.request_logger.probe_ledger.evidence_incomplete is True

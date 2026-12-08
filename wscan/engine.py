@@ -2280,10 +2280,13 @@ class ScanEngine:
         return hook
 
     def record_runtime_scope_block(self, url: str, reason: str, *, source_action: str = "",
-                                   actor: str = "", transport: str = "", correlation_id: str = "") -> None:
-        """送信前に止めた宛先を観測可能にする（wave_errors・probe ledger・監査ログ）。
+                                   actor: str = "", transport: str = "", correlation_id: str = "",
+                                   evidence_gap: bool = True) -> None:
+        """送信前に止めた宛先を観測可能にする（wave_errors・監査ログ、必要なら probe ledger）。
 
-        記録だけで挙動は変えない。monitor 非依存。
+        ``evidence_gap`` は「意図した probe/検査が実行されなかった」ときだけ True にする
+        （httpx は Vulix 自身が組み立てた送信）。ページ由来のスコープ外通信（ビーコン・CDN 等）
+        の遮断は境界の正常動作なので、証跡の完了ゲートを倒さない。記録だけで挙動は変えない。
         """
         dest = url_scope.redact_url(str(url or ""), drop_userinfo=True)
         if hasattr(self, "wave_errors") and isinstance(self.wave_errors, list):
@@ -2293,7 +2296,7 @@ class ScanEngine:
                 pass
         logger = getattr(self, "request_logger", None)
         if logger is not None:
-            ledger = getattr(logger, "probe_ledger", None)
+            ledger = getattr(logger, "probe_ledger", None) if evidence_gap else None
             if ledger is not None:
                 try:
                     ledger.manifest.note_gap(f"scope_blocked:{dest}")
@@ -3612,8 +3615,10 @@ class ScanEngine:
             return
 
         def _on_block(url, reason, source_action=""):
+            # ページ由来の通信が大半のため証跡欠落にはしない（scope_blocks.jsonl と wave_errors に残る）。
             self.record_runtime_scope_block(
                 url, reason, source_action=source_action, actor="playwright", transport="playwright",
+                evidence_gap=False,
             )
 
         try:
