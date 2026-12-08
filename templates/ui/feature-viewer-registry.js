@@ -227,11 +227,100 @@
       { valid: false, error: 'Select at least one check before starting.' };
   }
 
+  // ── 画面からの viewer 照会 ──
+  // 画面は manifest（/api/ui/feature-viewer-registry）を照会して専用 viewer の有無を決める。
+  // 未登録の種別・manifest 取得失敗は汎用表示に落とし、「専用表示なし」と理由を明示する。
+  const VIEWER_MANIFEST_PATH = '/api/ui/feature-viewer-registry';
+  const GENERIC_REASON_LABELS = Object.freeze({
+    manifest_pending: 'viewer 定義を確認中です',
+    manifest_unavailable: 'viewer 定義を取得できません',
+    viewer_unregistered: 'この画面の viewer は未登録です',
+    type_unregistered: '未登録の証跡種別です',
+  });
+  // 応答しない manifest で画面の再描画が止まり続けないよう、この時間で取得失敗として扱う
+  const VIEWER_MANIFEST_TIMEOUT_MS = 5000;
+  const VIEWER_STATE_PENDING = Object.freeze({ status: 'pending', manifest: null });
+  let viewerManifestLoad = null;
+
+  function viewerStateFrom(data) {
+    const ok = data && typeof data === 'object' && data.manifest_kind === 'ui_feature_viewer_registry' &&
+      Array.isArray(data.evidence_types);
+    return ok ? { status: 'ready', manifest: data } : { status: 'unavailable', manifest: null };
+  }
+
+  // fetcher は ApiClient scope の get 相当（{ok|isSuccess(), data} を返す）。成功時だけページ内で共有し、
+  // 失敗（画面遷移による取消を含む）は保持せず次回の照会で取り直す。
+  // 画面は結果を待たずに一覧を描き、届いた時点で証跡表示だけを描き直す（待つ間は manifest_pending）。
+  function loadViewerManifest(fetcher, options) {
+    if (viewerManifestLoad) return viewerManifestLoad;
+    const timeoutMs = options && options.timeoutMs > 0 ? options.timeoutMs : VIEWER_MANIFEST_TIMEOUT_MS;
+    let timer = null;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('viewer manifest timeout')), timeoutMs);
+    });
+    const pending = Promise.race([Promise.resolve().then(() => fetcher(VIEWER_MANIFEST_PATH)), timeout])
+      .then(res => {
+        const success = res && (typeof res.isSuccess === 'function' ? res.isSuccess() : res.ok);
+        return viewerStateFrom(success ? res.data : null);
+      })
+      .catch(() => ({ status: 'unavailable', manifest: null }))
+      .then(state => {
+        clearTimeout(timer);
+        if (state.status !== 'ready' && viewerManifestLoad === pending) viewerManifestLoad = null;
+        return state;
+      });
+    viewerManifestLoad = pending;
+    return pending;
+  }
+
+  function resetViewerManifest() {
+    viewerManifestLoad = null;
+  }
+
+  // 純粋関数: 画面 viewer（evidence/traffic）と証跡種別から、専用表示か汎用表示かを決める。
+  // localViewer は画面側で明示登録された拡張 viewer（manifest の組込み種別に無くても専用扱い）。
+  function resolveViewer(state, viewerId, kind, options) {
+    const opts = options || {};
+    const generic = reason => ({ dedicated: false, reason: reason, label: GENERIC_REASON_LABELS[reason] });
+    if (state && state.status === 'pending') return generic('manifest_pending');
+    if (!state || state.status !== 'ready' || !state.manifest) return generic('manifest_unavailable');
+    const viewers = Array.isArray(state.manifest.viewers) ? state.manifest.viewers : [];
+    if (!viewers.includes(viewerId)) return generic('viewer_unregistered');
+    if (kind !== undefined && kind !== null && !opts.localViewer &&
+        !state.manifest.evidence_types.includes(String(kind))) {
+      return generic('type_unregistered');
+    }
+    return { dedicated: true, reason: '', label: '' };
+  }
+
+  // 汎用表示のカード。見出しで「専用表示なし」と理由を示し、値は redact 済みの要約だけを出す。
+  function renderGenericViewer(kind, value, resolution) {
+    const reason = resolution && (resolution.label || resolution.reason) || GENERIC_REASON_LABELS.type_unregistered;
+    const root = card('専用表示なし（汎用表示）: ' + (kind || 'unknown'), {
+      reason: reason,
+      data: JSON.stringify(redact(value || {})),
+    }, 'ui-registry-fallback ui-registry-generic');
+    if (root.setAttribute) root.setAttribute('role', 'note');
+    return root;
+  }
+
+  // 画面 viewer の共有インスタンス（traffic-module が 'traffic' を登録する）。
+  const screenViewers = new EvidenceViewerRegistry();
+
   const api = Object.freeze({
     REGISTRY_API_VERSION,
     BUILTIN_EVIDENCE_TYPES,
     EvidenceViewerRegistry,
+    GENERIC_REASON_LABELS,
+    VIEWER_MANIFEST_PATH,
+    VIEWER_STATE_PENDING,
     gateCapability,
+    loadViewerManifest,
+    renderGenericViewer,
+    resetViewerManifest,
+    resolveViewer,
+    screenViewers,
+    viewerStateFrom,
     projectAgentRuntime,
     redact,
     resolveCheck,

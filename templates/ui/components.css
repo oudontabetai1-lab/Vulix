@@ -1154,3 +1154,28 @@
 }
 .crawl-cross-link-item { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .crawl-cross-link.is-disabled { opacity: 0.55; pointer-events: none; cursor: not-allowed; }
+
+/* viewer registry の汎用表示（専用 viewer なし）。長い値でも横にはみ出さない */
+.evidence-viewer-generic-note,
+.crawl-finding-viewer-generic {
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  margin: 4px 0;
+}
+.ui-registry-generic {
+  background: var(--surface2);
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  padding: 12px;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+.ui-registry-generic h3 {
+  font-size: 0.85rem;
+  margin: 0 0 8px 0;
+}
+.ui-registry-generic .ui-registry-row {
+  display: flex;
+  gap: 8px;
+  font-size: 0.78rem;
+}
