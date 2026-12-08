@@ -759,6 +759,12 @@ def test_app_settings_and_agent_skills_screens(e2e_harness: UIHarness):
         header_text = page.locator(".agent-skills-header").inner_text()
         assert "宣言" in header_text or "自律" in header_text or "スキル" in header_text
 
+        # 同梱 Skill の一覧と、実行記録が無いときの unavailable 表示
+        page.wait_for_selector(".agent-skills-selection")
+        selection_text = page.locator(".agent-skills-selection").inner_text()
+        assert "injection-hypothesis" in selection_text
+        assert "unavailable" in selection_text
+
         e2e_harness.assert_no_horizontal_overflow(page, max_allowed=1440 + 1)
         e2e_harness.assert_no_errors(page)
     finally:

@@ -217,12 +217,152 @@
     container.appendChild(errorBox);
   }
 
+
+  const SKILLS_ENDPOINT = '/api/agent-skills';
+  const SKILLS_UNAVAILABLE = 'Skill 情報が利用できません (unavailable)';
+
+  function setAttr(el, name, value) {
+    if (el && typeof el.setAttribute === 'function') el.setAttribute(name, value);
+  }
+
+  function textList(value) {
+    return Array.isArray(value)
+      ? value.filter((v) => typeof v === 'string' && v.trim()).map((v) => v.trim())
+      : [];
+  }
+
+  function el(doc, tag, className, text) {
+    const node = doc.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function buildTable(doc, headers, rows, label) {
+    const card = el(doc, 'div', 'agent-skills-table-card');
+    const scroll = el(doc, 'div', 'agent-skills-table-scroll');
+    const table = el(doc, 'table', 'agent-skills-table');
+    setAttr(table, 'aria-label', label);
+    const thead = doc.createElement('thead');
+    const hr = doc.createElement('tr');
+    headers.forEach((h) => {
+      const th = el(doc, 'th', '', h);
+      setAttr(th, 'scope', 'col');
+      hr.appendChild(th);
+    });
+    thead.appendChild(hr);
+    table.appendChild(thead);
+    const tbody = doc.createElement('tbody');
+    rows.forEach((cells) => {
+      const tr = doc.createElement('tr');
+      cells.forEach((c) => tr.appendChild(el(doc, 'td', '', c)));
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    scroll.appendChild(table);
+    card.appendChild(scroll);
+    return card;
+  }
+
+  /**
+   * Render bundled skill metadata and the last Agent run's selection.
+   * Absent backend values are shown as unavailable (never invented).
+   */
+  function renderSkillSelection(container, data, documentRef) {
+    const doc = documentRef || (typeof document !== 'undefined' ? document : null);
+    if (!doc || !container) return;
+    const section = el(doc, 'section', 'agent-skills-selection');
+    setAttr(section, 'aria-labelledby', 'agentSkillCatalogTitle');
+    const h2 = el(doc, 'h2', '', 'Security Playbook (Skill)');
+    h2.id = 'agentSkillCatalogTitle';
+    section.appendChild(h2);
+    section.appendChild(el(doc, 'p', '',
+      'Agent・Hybrid の偵察が対象 check に合わせて選ぶ参考手順です。Skill は tool を追加できません（登録は Runtime Profile で決まります）。'));
+    container.appendChild(section);
+
+    if (!data || typeof data !== 'object' || !Array.isArray(data.skills)) {
+      section.appendChild(el(doc, 'div', 'agent-skills-empty', SKILLS_UNAVAILABLE));
+      return;
+    }
+
+    section.appendChild(el(doc, 'h3', '', 'Skill 一覧'));
+    if (data.skills.length === 0) {
+      section.appendChild(el(doc, 'div', 'agent-skills-empty', '同梱 Skill がありません (unavailable)'));
+    } else {
+      section.appendChild(buildTable(doc, ['Skill', '対象 check', '推奨 tool', '説明'],
+        data.skills.map((s) => [
+          (typeof s.name === 'string' && s.name ? s.name : 'unknown') + (s.version ? ' v' + String(s.version) : ''),
+          textList(s.supported_checks).join(', ') || 'すべて',
+          textList(s.suggested_tools).join(', ') || '—',
+          typeof s.description === 'string' && s.description ? s.description : '—',
+        ]), 'Skill 一覧'));
+    }
+
+    section.appendChild(el(doc, 'h3', '', '直近の実行で選ばれた Skill'));
+    const sel = data.last_selection;
+    const live = el(doc, 'div', 'agent-skills-last');
+    setAttr(live, 'aria-live', 'polite');
+    section.appendChild(live);
+    if (!sel || typeof sel !== 'object') {
+      live.appendChild(el(doc, 'div', 'agent-skills-empty', 'このサーバーでの Agent 実行記録がありません (unavailable)'));
+      return;
+    }
+    const role = sel.role === 'recon' ? 'Hybrid 偵察' : (sel.role === 'agent' ? 'Agent' : 'unknown');
+    live.appendChild(el(doc, 'p', 'agent-skills-meta',
+      'モード: ' + role + ' / Profile: ' + (sel.runtime_profile || 'unknown') +
+      ' / check: ' + (textList(sel.checks).join(', ') || '—') +
+      ' / 使用 token: ' + String(sel.tokens_used ?? 'unknown') + ' / ' + String(sel.token_budget ?? 'unknown')));
+    const selected = Array.isArray(sel.selected) ? sel.selected : [];
+    if (selected.length === 0) {
+      live.appendChild(el(doc, 'div', 'agent-skills-empty', '選ばれた Skill はありません（Skill 無しで実行）'));
+    } else {
+      live.appendChild(buildTable(doc, ['Skill', 'digest', '許可した tool', '拒否した tool と理由'],
+        selected.map((s) => [
+          (s.name || 'unknown') + (s.version ? ' v' + String(s.version) : ''),
+          typeof s.digest === 'string' ? s.digest.slice(0, 12) : 'unknown',
+          textList(s.allowed_tools).join(', ') || '—',
+          (Array.isArray(s.denied_tools) ? s.denied_tools : [])
+            .map((d) => String((d && d.tool) || 'unknown') + '（' + String((d && d.reason) || 'unknown') + '）')
+            .join(', ') || '—',
+        ]), '直近の実行で選ばれた Skill'));
+    }
+    const omitted = Array.isArray(sel.omitted) ? sel.omitted : [];
+    if (omitted.length) {
+      live.appendChild(buildTable(doc, ['Skill', '選ばれなかった理由'],
+        omitted.map((o) => [String((o && o.name) || 'unknown'), String((o && o.reason) || 'unknown')]),
+        '選ばれなかった Skill'));
+    }
+  }
+
+  async function fetchSkills(options) {
+    if (options.skills !== undefined) return options.skills;
+    if (options.api && typeof options.api.get === 'function') {
+      const resp = await options.api.get(options.skillsEndpoint || SKILLS_ENDPOINT);
+      return resp && resp.ok ? resp.data : null;
+    }
+    if (typeof fetch === 'function') {
+      const resp = await fetch(options.skillsEndpoint || SKILLS_ENDPOINT);
+      return resp.ok ? await resp.json() : null;
+    }
+    return null;
+  }
+
+  async function appendSkillSelection(container, options, doc) {
+    let data = null;
+    try {
+      data = await fetchSkills(options);
+    } catch (_) {
+      data = null;
+    }
+    renderSkillSelection(container, data, doc);
+  }
+
   /**
    * Fetch capability manifest and render agent skills.
    * @param {HTMLElement} container
    * @param {Object} [options]
    */
-  async function loadAndRenderAgentSkills(container, options = {}) {
+  async function loadAndRenderCapabilities(container, options = {}) {
     const doc = options.document || (typeof document !== 'undefined' ? document : null);
     if (!doc || !container) return;
 
@@ -284,6 +424,16 @@
   }
 
   /**
+   * Render declared capabilities, then the Skill catalog and last selection.
+   */
+  async function loadAndRenderAgentSkills(container, options = {}) {
+    const doc = options.document || (typeof document !== 'undefined' ? document : null);
+    if (!doc || !container) return;
+    await loadAndRenderCapabilities(container, options);
+    await appendSkillSelection(container, options, doc);
+  }
+
+  /**
    * Create an app-shell compliant module definition.
    * @param {Object} [options]
    * @returns {Object}
@@ -339,6 +489,7 @@
     renderSkillsTable: renderSkillsTable,
     renderSkillsError: renderSkillsError,
     loadAndRenderAgentSkills: loadAndRenderAgentSkills,
+    renderSkillSelection: renderSkillSelection,
     createAgentSkillsModule: createAgentSkillsModule,
     registerAgentSkillsModule: registerAgentSkillsModule,
   };

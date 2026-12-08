@@ -1100,6 +1100,18 @@ class MonitorServer:
             from wscan.capability_manifest import get_capability_manifest
             return JSONResponse(get_capability_manifest())
 
+        @app.get("/api/agent-skills")
+        @app.get("/api/v1/agent-skills")
+        async def api_agent_skills():
+            """同梱 Agent skill の metadata と、直近の Agent 実行での選択結果（無ければ null）。"""
+            from wscan.agent_skills import describe_registry, load_registry
+            registry, errors = load_registry()
+            return JSONResponse({
+                "skills": describe_registry(registry),
+                "load_errors": [{"name": e.name, "reason": e.reason} for e in errors],
+                "last_selection": getattr(self, "agent_skill_selection", None),
+            })
+
         @app.get("/api/ui/feature-viewer-registry")
         @app.get("/api/v1/ui/feature-viewer-registry")
         async def api_ui_feature_viewer_registry():

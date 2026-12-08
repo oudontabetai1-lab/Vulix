@@ -1767,6 +1767,13 @@ class AgentHarness:
         self._append_jsonl(self.tool_calls_path, result.to_dict())
         return result
 
+    def record_skill_selection(self, summary: dict) -> dict:
+        """skill の選択結果（版・digest・tool 判定・省略理由）を tool_calls と manifest に残す。"""
+        data = self._sanitize_value(dict(summary or {}))
+        self.skill_selection = data
+        self._append_jsonl(self.tool_calls_path, {"kind": "skill_selection", **data})
+        return data
+
     def record_episode_outcome(self, outcome: EpisodeOutcome) -> EpisodeOutcome:
         data = outcome.to_dict()
         # 伏せてから切り詰める（先に切ると境界をまたぐ秘密が一致せず一部が残る）
@@ -1951,6 +1958,8 @@ class AgentHarness:
             "tool_calls": TOOL_CALLS_FILENAME,
             "episode_outcomes": list(self.state.episode_outcomes),
         }
+        if getattr(self, "skill_selection", None):
+            payload["skill_selection"] = self.skill_selection
         if self.agent_jit_context and self.state.notes:
             payload["notes"] = dict(self.state.notes)
         return self._atomic_write_json(self.manifest_path, payload)
