@@ -394,6 +394,11 @@ retry/失敗種別/エンドポイント処理を変えるときは同種の全 
   `engine._adaptive_llm_available` は adaptive 経路の収束（checkpoint 完了）用の mirror。
   `empty`/`transient`/`blocked` は倒さない（`--resume` で回収・LLM 全体生存）。
 - **プロンプトインジェクション防御**: `adaptive_payload._sanitize_untrusted_html`。
+- **台帳要約と監査**: `probe_evidence_ledger.evidence_for_llm(pg, purpose, check=)` が `ProbeLedger` から
+  check×outcome 件数・block/error・baseline 長差・verify・未完了・欠落だけの要約（本文/URL/payload なし、
+  上限付き、untrusted envelope）を返し、adaptive/planner/report/remediation の prompt へ前置する（台帳が空なら
+  従来 prompt）。`complete_text(..., prompt_template_version=, evidence=)` と streaming 経路の `record_llm_call`
+  が `llm_calls.jsonl` へ版名と入力証跡・出力の redact 後 sha256 を残す（本文は保存しない）。
 
 ### 拡張チェックリスト（新しく LLM を挟むとき）
 1. **どのモードか**を先に確定（通常＝確実性/Agent＝独自性/Hybrid＝中間）。基準はモードで変わる。

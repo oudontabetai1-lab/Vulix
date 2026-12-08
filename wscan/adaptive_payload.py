@@ -545,6 +545,11 @@ class AdaptivePayloadEngine:
             page_excerpt=page_excerpt,
             observations=observations,
         )
+        # 台帳の要約（同 check の送信・観測・判定・未実行）を前置する。台帳が空なら従来 prompt。
+        from .probe_evidence_ledger import evidence_for_llm
+        evidence_block, evidence = evidence_for_llm(self.pg, "adaptive", check=check_type, origin=clean_url)
+        if evidence_block:
+            prompt = f"{evidence_block}\n\n{prompt}"
 
         provider = self.pg.provider
         _adaptive_header(check_type, field_name, provider)
@@ -557,6 +562,8 @@ class AdaptivePayloadEngine:
                 temperature=0.8,
                 return_status=True,
                 caller="adaptive_payload.generate",
+                prompt_template_version=llm_client.template_version("adaptive.generate", _ADAPTIVE_PROMPT),
+                evidence=evidence,
             )
 
         _adaptive_footer()
@@ -633,6 +640,10 @@ class AdaptivePayloadEngine:
             cheatsheet=cheatsheet,
             seeds=seed_block,
         )
+        from .probe_evidence_ledger import evidence_for_llm
+        evidence_block, evidence = evidence_for_llm(self.pg, "adaptive", check=check_type, origin=clean_url_val)
+        if evidence_block:
+            prompt = f"{evidence_block}\n\n{prompt}"
 
         provider = self.pg.provider
         raw: Optional[str] = None
@@ -691,6 +702,8 @@ class AdaptivePayloadEngine:
             response_chars=len(raw) if isinstance(raw, str) else 0,
             caller="adaptive_payload.mutate_payload",
             exception_type=exc_type,
+            prompt_template_version=llm_client.template_version("adaptive.mutate", _MUTATION_PROMPT),
+            input_evidence=evidence, output=raw,
         )
         if is_timeout:
             wave_errors = getattr(self.pg, "wave_errors", None)

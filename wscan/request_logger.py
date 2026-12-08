@@ -860,6 +860,8 @@ class RequestLogger:
         retries=None, prompt_chars=None, response_chars=None,
         input_tokens=None, output_tokens=None, exception_type=None, caller: str = "",
         injection_signals=None, injection_signals_discarded_count=0,
+        prompt_template_version: str = "", input_evidence_sha256: str = "",
+        output_sha256: str = "",
     ) -> None:
         """LLM 呼び出し1回のメタデータを記録する（観測性）。
 
@@ -891,6 +893,10 @@ class RequestLogger:
             "exception_type": exception_type,
             "caller": caller,
             "injection_signals": sorted({item["pattern"] for item in normalized_signals}),
+            # 監査: 版名と、入力証跡要約・出力の redact 後 sha256（本文は保存しない）。
+            "prompt_template_version": prompt_template_version,
+            "input_evidence_sha256": input_evidence_sha256,
+            "output_sha256": output_sha256,
         }
         if discarded_count:
             record["injection_signals_discarded_count"] = discarded_count

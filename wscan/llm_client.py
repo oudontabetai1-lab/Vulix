@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import os
 import re
 from typing import Any, Literal
@@ -134,10 +136,29 @@ def _retry_after_seconds(response: Any, cap: float = 8.0) -> float | None:
     return min(cap, seconds)
 
 
+def template_version(name: str, template: str = "") -> str:
+    """prompt template の版名（純粋）。template 本文の hash 由来なので編集で自動的に変わる。"""
+    if not template:
+        return str(name)
+    return f"{name}@{hashlib.sha256(template.encode('utf-8', 'replace')).hexdigest()[:12]}"
+
+
+def audit_digest(value) -> str:
+    """監査用 sha256（純粋）。本文は保存せず、redact 済みの直列化に対する digest だけを返す。"""
+    if value is None or value == "":
+        return ""
+    from .request_logger import redact_text
+
+    text = value if isinstance(value, str) else json.dumps(
+        value, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(str(redact_text(text)).encode("utf-8", "replace")).hexdigest()
+
+
 def record_llm_call(
     pg, *, provider, role, model, timeout_seconds, elapsed_seconds, status,
     retries=0, prompt_chars=None, response_chars=None, caller="", exception_type=None,
     injection_signals=(), injection_signals_discarded_count=0,
+    prompt_template_version="", input_evidence=None, output=None,
 ) -> None:
     """LLM 呼び出しメタデータを ``pg.request_logger`` へ記録する。
 
@@ -157,6 +178,9 @@ def record_llm_call(
             response_chars=response_chars, caller=caller, exception_type=exception_type,
             injection_signals=injection_signals,
             injection_signals_discarded_count=injection_signals_discarded_count,
+            prompt_template_version=prompt_template_version or caller,
+            input_evidence_sha256=audit_digest(input_evidence),
+            output_sha256=audit_digest(output),
         )
     except Exception:
         pass
@@ -226,8 +250,14 @@ async def complete_text(
     retries=None,
     return_status=False,
     caller="complete_text",
+    prompt_template_version="",
+    evidence=None,
 ) -> str | None | tuple[str | None, CompletionStatus]:
-    """設定済みプロバイダへ問い合わせ、生テキストと任意の失敗種別を返す。"""
+    """設定済みプロバイダへ問い合わせ、生テキストと任意の失敗種別を返す。
+
+    ``prompt_template_version``/``evidence``（prompt へ入れた EvidenceSummary）は llm_calls
+    監査へ hash として残すだけで、送信内容・戻り値・失敗種別には影響しない。
+    """
     provider = getattr(pg, "provider", "none")
     # 恒久不備（provider none・provider 全体の恒久失敗）は即 unavailable。
     # 以降の呼び出し全て（report/triage 等 gate 無しの caller 含む）がここで打ち切られ、
@@ -312,6 +342,8 @@ async def complete_text(
             caller=caller, exception_type=exc_type,
             injection_signals=injection_signals,
             injection_signals_discarded_count=injection_signals_discarded_count,
+            prompt_template_version=prompt_template_version, input_evidence=evidence,
+            output=text if status == "ok" else None,
         )
         # 恒久失敗（4xx・キー/クライアント不在）は可用性を倒し、以降の同一鍵（provider
         # 全体もしくは role 解決済みモデル）の呼び出しが入口で打ち切られる。

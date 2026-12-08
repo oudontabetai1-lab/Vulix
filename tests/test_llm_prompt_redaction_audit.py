@@ -307,7 +307,7 @@ async def test_scan_report_ai_prompts_redact_target_and_finding_data(monkeypatch
     engine.all_findings = [finding]
     prompts = []
 
-    async def fake_llm_text(prompt):
+    async def fake_llm_text(prompt, **_kw):
         prompts.append(prompt)
         return "修正方針を示します。" * 4
 

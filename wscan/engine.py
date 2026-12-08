@@ -10275,9 +10275,15 @@ class ScanEngine:
             f"4. アプリケーション全体のリスク評価 (Critical/High/Medium/Low)"
             + chain_section
         )
+        # 未検出試行・block/error・未実行範囲を隠さないよう台帳要約を前置する（空なら従来 prompt）。
+        from .probe_evidence_ledger import evidence_for_llm
+        evidence_block, evidence = evidence_for_llm(self.payload_gen, "report", origin=self.target_url)
+        if evidence_block:
+            prompt = f"{evidence_block}\n\n{prompt}"
         full_text = ""
         try:
-            resp_text = await self._call_llm_text(prompt)
+            resp_text = await self._call_llm_text(
+                prompt, template="engine.report.analysis@1", evidence=evidence)
             if resp_text:
                 full_text += resp_text
         except Exception as e:
@@ -10314,7 +10320,12 @@ class ScanEngine:
                 f"Keep the response under 400 words."
             )
             try:
-                fix_text = await self._call_llm_text(fix_prompt)
+                fix_block, fix_evidence = evidence_for_llm(
+                    self.payload_gen, "report", check=f.check_type, origin=f.url or "")
+                if fix_block:
+                    fix_prompt = f"{fix_block}\n\n{fix_prompt}"
+                fix_text = await self._call_llm_text(
+                    fix_prompt, template="engine.report.finding_fix@1", evidence=fix_evidence)
                 if fix_text:
                     finding_fixes.append({
                         "check_type": f.check_type,
@@ -10349,7 +10360,7 @@ class ScanEngine:
 
         return full_text
 
-    async def _call_llm_text(self, prompt: str) -> str:
+    async def _call_llm_text(self, prompt: str, *, template: str = "", evidence=None) -> str:
         """Call the configured LLM and return raw text response."""
         from . import llm_client
 
@@ -10359,6 +10370,7 @@ class ScanEngine:
             text = await llm_client.complete_text(
                 self.payload_gen, prompt, max_tokens=1500,
                 timeout=self.payload_gen.llm_timeout_seconds,
+                prompt_template_version=template, evidence=evidence,
             )
         return text or ""
 
