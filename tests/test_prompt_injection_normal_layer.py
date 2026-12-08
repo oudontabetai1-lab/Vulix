@@ -239,7 +239,7 @@ async def test_engine_ai_analysis_report_adversarial_evidence(tmp_path: Path):
 
     captured_prompts: list[str] = []
 
-    async def mock_call_llm_text(prompt: str) -> str:
+    async def mock_call_llm_text(prompt: str, **_kw) -> str:
         captured_prompts.append(prompt)
         return "AI analysis response"
 

@@ -533,11 +533,24 @@ def summarize_probe_events(
             outcome_counts=shown_counts,
         )
 
+    def fits(s: EvidenceSummary) -> bool:
+        return len(json.dumps(s.to_dict(), ensure_ascii=False, separators=(",", ":"))) <= max_chars
+
     for limit, gap_limit, check_limit in ((12, 20, 40), (6, 10, 20), (3, 5, 10), (1, 3, 5), (0, 1, 3)):
         summary = build(limit, gap_limit, check_limit)
-        if len(json.dumps(summary.to_dict(), ensure_ascii=False, separators=(",", ":"))) <= max_chars:
-            break
-    return summary
+        if fits(summary):
+            return summary
+    # 語彙外 outcome の大量混入等で最終段も超える場合は、件数だけの痕跡に落として上限内へ収める。
+    return EvidenceSummary(
+        purpose=str(purpose)[:40],
+        generation=0,
+        baseline_delta=[{"truncated": sum(deltas.values())}] if deltas else [],
+        block_error=[{"truncated": sum(problems.values())}] if problems else [],
+        verification_state=[{"truncated": sum(verify.values())}] if verify else [],
+        coverage_gap=[f"+{len(gap_list)} gaps truncated"] if gap_list else [],
+        unexecuted=[f"+{sum(unexecuted.values())} units truncated"] if unexecuted else [],
+        outcome_counts={"_truncated_checks": {"count": len(ranked_checks)}},
+    )
 
 
 def render_evidence_block(summary: EvidenceSummary, *, origin: str = "") -> str:
@@ -562,10 +575,10 @@ def evidence_for_llm(pg, purpose: str, *, check: str = "", origin: str = "",
 
     台帳が無い・空・要約失敗は ("", None)＝従来 prompt のまま（LLM 呼び出しも probe も止めない）。
     """
-    ledger = getattr(getattr(pg, "request_logger", None), "probe_ledger", None)
-    if ledger is None:
-        return "", None
     try:
+        ledger = getattr(getattr(pg, "request_logger", None), "probe_ledger", None)
+        if ledger is None:
+            return "", None
         with ledger._lock:
             rows = list(ledger.events.values()) + [
                 r for unit_rows in ledger.recorded.values() for r in unit_rows
@@ -576,8 +589,9 @@ def evidence_for_llm(pg, purpose: str, *, check: str = "", origin: str = "",
         summary = summarize_probe_events(
             rows, purpose=purpose, planned=planned, gaps=gaps, check=check, max_chars=max_chars,
         )
+        if summary is None:
+            return "", None
+        return render_evidence_block(summary, origin=origin), summary.to_dict()
     except Exception:
+        # 要約・描画の失敗で prompt・攻撃入力・レポートを減らさない（従来 prompt へ戻す）。
         return "", None
-    if summary is None:
-        return "", None
-    return render_evidence_block(summary, origin=origin), summary.to_dict()

@@ -234,3 +234,84 @@ async def test_llm_failure_keeps_status_contract(tmp_path, monkeypatch):
     payloads, status = await AdaptivePayloadEngine(pg).generate(
         "sqli", "q", "https://t.test/", [], "", return_status=True)
     assert (payloads, status) == (None, "transient")  # resume 回収対象のまま
+
+
+def _report_engine(pg, finding, tmp_path, calls):
+    from wscan.engine import ScanEngine
+
+    engine = ScanEngine.__new__(ScanEngine)
+    engine.payload_gen = pg
+    pg._check_llm_available = lambda: _true()
+    engine.all_findings = [finding]
+    engine.target_url = "https://t.test/"
+    engine.output_dir = tmp_path
+
+    async def fake_text(prompt, *, template="", evidence=None):
+        calls.append((prompt, template, evidence))
+        return "分析結果です。" * 4
+
+    engine._call_llm_text = fake_text
+    return engine
+
+
+@pytest.mark.asyncio
+async def test_summary_failure_keeps_old_prompts_and_outputs(tmp_path, monkeypatch):
+    from wscan import llm_client, probe_evidence_ledger
+    from wscan.adaptive_payload import AdaptivePayloadEngine
+    from wscan.engine import ScanEngine
+    from wscan.remediation import generate_fix
+
+    def boom(*_a, **_k):
+        raise RuntimeError("render failed")
+
+    monkeypatch.setattr(probe_evidence_ledger, "render_evidence_block", boom)
+    pg = _pg(_ledger(tmp_path))
+    assert evidence_for_llm(pg, "report") == ("", None)
+
+    async def fake_complete(_pg, prompt, **kw):
+        assert "PROBE EVIDENCE SUMMARY" not in prompt and kw["evidence"] is None
+        return "' OR 1=1--", "ok"
+
+    monkeypatch.setattr(llm_client, "complete_text", fake_complete)
+    payloads, status = await AdaptivePayloadEngine(pg).generate(
+        "sqli", "q", "https://t.test/", [], "<p>x</p>", return_status=True)
+    assert status == "ok" and payloads  # 攻撃入力は減らない
+
+    seen = []
+
+    async def fake_raw(_pg, prompt):
+        seen.append(prompt)
+        return "入力をパラメータ化クエリで扱ってください。" * 2
+
+    monkeypatch.setattr("wscan.remediation._call_llm_raw", fake_raw)
+    finding = types.SimpleNamespace(check_type="sqli", url="https://t.test/", field_name="q",
+                                    payload="'", evidence="error", severity="high")
+    _text, is_ai = await generate_fix(finding, pg)
+    assert is_ai and "PROBE EVIDENCE SUMMARY" not in seen[0]
+
+    calls = []
+    out = await ScanEngine._ai_analysis_report(_report_engine(pg, finding, tmp_path, calls))
+    assert out and len(calls) == 2  # レポートも減らない
+    assert all("PROBE EVIDENCE SUMMARY" not in p and e is None for p, _t, e in calls)
+
+
+def test_out_of_vocabulary_outcomes_stay_within_cap():
+    rows = [{"check": "sqli", "outcome": f"weird_outcome_{i:04d}", "role": "attack"} for i in range(500)]
+    summary = summarize_probe_events(rows, purpose="report", gaps=["g"], max_chars=1600)
+    assert len(json.dumps(summary.to_dict(), separators=(",", ":"))) <= 1600
+    assert summary.outcome_counts == {"_truncated_checks": {"count": 1}}
+    assert summary.coverage_gap == ["+1 gaps truncated"]
+
+
+@pytest.mark.asyncio
+async def test_report_template_version_is_stable_with_or_without_ledger(tmp_path):
+    from wscan.engine import ScanEngine
+
+    finding = types.SimpleNamespace(check_type="sqli", url="https://t.test/", field_name="q",
+                                    payload="'", evidence="error", severity="high")
+    templates = []
+    for ledger in (None, _ledger(tmp_path)):
+        calls = []
+        await ScanEngine._ai_analysis_report(_report_engine(_pg(ledger), finding, tmp_path, calls))
+        templates.append([t for _p, t, _e in calls])
+    assert templates[0] == templates[1] == ["engine.report.analysis@1", "engine.report.finding_fix@1"]

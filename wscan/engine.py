@@ -10282,8 +10282,8 @@ class ScanEngine:
             prompt = f"{evidence_block}\n\n{prompt}"
         full_text = ""
         try:
-            resp_text = await self._call_llm_text(prompt, **(
-                {"template": "engine.report.analysis@1", "evidence": evidence} if evidence else {}))
+            resp_text = await self._call_llm_text(
+                prompt, template="engine.report.analysis@1", evidence=evidence)
             if resp_text:
                 full_text += resp_text
         except Exception as e:
@@ -10324,9 +10324,8 @@ class ScanEngine:
                     self.payload_gen, "report", check=f.check_type, origin=f.url or "")
                 if fix_block:
                     fix_prompt = f"{fix_block}\n\n{fix_prompt}"
-                fix_text = await self._call_llm_text(fix_prompt, **(
-                    {"template": "engine.report.finding_fix@1", "evidence": fix_evidence}
-                    if fix_evidence else {}))
+                fix_text = await self._call_llm_text(
+                    fix_prompt, template="engine.report.finding_fix@1", evidence=fix_evidence)
                 if fix_text:
                     finding_fixes.append({
                         "check_type": f.check_type,
