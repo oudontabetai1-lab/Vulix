@@ -296,6 +296,33 @@ def test_monitor_migrates_legacy_layout_key_once(ui_harness: UIHarness):
         page.close()
 
 
+def test_monitor_prototype_names_in_saved_layout_keep_all_panes_visible(ui_harness: UIHarness):
+    """保存値の maximized 等に __proto__ / constructor / toString が入っても 3 ペインとも表示し、既定へ戻す。"""
+    require_browser()
+    page = ui_harness.new_page(width=1440, height=900)
+    ready = '() => Boolean(document.querySelector("#monitorModule")?.shadowRoot?.querySelector("#sepLeft"))'
+    try:
+        page.goto(f"{ui_harness.server_url}/app#/portal", wait_until="domcontentloaded")
+        for name in ("__proto__", "constructor", "toString"):
+            page.evaluate("""(name) => {
+                localStorage.removeItem('vulix:monitor-layout:v1');
+                localStorage.setItem('vulix:workspace-layout:v1', JSON.stringify({preset: name, maximized: name}));
+            }""", name)
+            page.goto(f"{ui_harness.server_url}/app#/monitor", wait_until="domcontentloaded")
+            page.reload(wait_until="domcontentloaded")
+            page.wait_for_function(ready)
+            panes = page.evaluate("""() => [...document.querySelector('#monitorModule').shadowRoot
+                .querySelectorAll('.main > .panel')].map(p => ({display: getComputedStyle(p).display,
+                  max: p.classList.contains('is-maximized'), width: p.getBoundingClientRect().width}))""")
+            assert len(panes) == 3, name
+            for pane in panes:
+                assert pane["display"] != "none" and pane["width"] > 0 and not pane["max"], (name, panes)
+            assert page.locator("#monitorModule").locator('[data-preset="standard"]').get_attribute("aria-pressed") == "true", name
+            page.goto(f"{ui_harness.server_url}/app#/portal", wait_until="domcontentloaded")
+    finally:
+        page.close()
+
+
 def test_monitor_200_percent_zoom_reachability(ui_harness: UIHarness):
     """Verify effective widths at 200% zoom (720x450 and 640x400) maintain pane and toolbar reachability."""
     require_browser()

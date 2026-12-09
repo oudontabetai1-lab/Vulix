@@ -108,3 +108,27 @@ def test_presets_collapse_side_panes_and_aliases_follow_monitor_order():
     assert r["b"]["logs"] is True and r["l"]["inspector"] is True
     assert not any(r["st"].values())
     assert r["alias"] == ["logs", "browser", "inspector"]
+
+
+def test_prototype_names_in_saved_values_fall_back_to_default():
+    """保存値に __proto__ / constructor / toString 等が入っても、どのペインも最大化扱いにしない。"""
+    r = node("""
+      const names = ['__proto__', 'constructor', 'toString', 'hasOwnProperty', 'valueOf'];
+      const out = Object.create(null);
+      for (const k of names) {
+        const s = mem({[NEW]: JSON.stringify({maximized: k, preset: k, collapsed: {[k]: true}})});
+        const st = make(s).getState();
+        out[k] = {maximized: st.maximized, preset: st.preset, collapsed: st.collapsed, alias: w.canonicalPane(k),
+          toggled: make(s).toggleMaximize(k).maximized};
+      }
+      const legacy = mem({[OLD]: JSON.stringify({version: 1, preset: 'custom', leftWidth: 300, rightWidth: 200,
+        collapsed: {left: false, center: false, right: false}, maximized: '__proto__'})});
+      out.legacy = make(legacy).getState().maximized;
+      console.log(JSON.stringify(out));""")
+    assert r.pop("legacy") is None
+    for name, got in r.items():
+        assert got["maximized"] is None, name
+        assert got["alias"] is None, name
+        assert got["toggled"] is None, name
+        assert got["preset"] == "standard", name
+        assert got["collapsed"] == {"browser": False, "inspector": False, "logs": False}, name

@@ -41,8 +41,9 @@
     return typeof value === 'number' && Number.isFinite(value) && !Number.isNaN(value);
   }
 
+  // 自身のキーだけを見る（保存値や URL の __proto__・constructor 等で prototype を引かない）。
   function canonicalPane(pane) {
-    return typeof pane === 'string' ? PANE_ALIASES[pane] || null : null;
+    return typeof pane === 'string' && Object.prototype.hasOwnProperty.call(PANE_ALIASES, pane) ? PANE_ALIASES[pane] : null;
   }
 
   function normalizeRatios(input) {
