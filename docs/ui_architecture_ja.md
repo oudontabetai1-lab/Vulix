@@ -94,7 +94,7 @@ WebSocket（`/ws`）経由のリアルタイム通知を受信・処理するク
 |---|---|---|
 | **Portal** | `templates/ui/summary-modules.js` | サーバー全体の稼働概要、実行中スキャンの状態確認・中止、ストレージ使用状況、過去スキャンの保持ポリシー整理（Prune）、定期スケジュール設定の一覧・追加・切り替え・削除。 |
 | **Setup** | `templates/ui/setup-module.js` | 5 つのカテゴリタブ（クロール・スコープ、検査項目・ペイロード、認証・ネットワーク、AI・自律探索、高度な設定・フロー）によるスキャン構成作成。事前診断（Preflight）の実行。構成プロファイルの選択と実効差分表示。スキャン開始要求の発行。 |
-| **Monitor** | `templates/ui/monitor-module.js` | 3 ペイン（左: Event Log・Findings・Network、中央: 巡回マップ / ブラウザ / 進捗タブ、右: Scan Workspace）によるリアルタイムスキャン進捗監視。ペインのリサイズ、折りたたみ、最大化、レイアウトプリセットの保存。 |
+| **Monitor** | `templates/ui/monitor-module.js` | 3 ペイン（左: Event Log・Findings・Network、中央: 巡回マップ / ブラウザ / 進捗タブ、右: Scan Workspace）によるリアルタイムスキャン進捗監視。ペインのリサイズ、折りたたみ、最大化、レイアウトプリセットの保存（状態・保存・プリセットは `templates/ui/workspace-layout.js` の共通コントローラに委譲し、Monitor は DOM への反映だけを持つ）。 |
 | **Crawl** | `templates/ui/crawl-module.js` | サイト巡回構造の可視化。3 つの表示モード（SVG インタラクティブグラフ、ツリーエクスプローラー、テーブルリスト）。ノード詳細ドロワー（フォーム、入力パラメータ、検出脆弱性）。 |
 | **Findings** | `templates/ui/findings-module.js` | 検出脆弱性の一覧・詳細分割表示（2 ペイン）。重要度、検証状態（reproduced / assumed 等）、出自（通常スキャナ / Agent 発見）によるフィルタリングと検索。証拠ビューアの描画。 |
 | **Traffic** | `templates/ui/traffic-module.js` | スキャン中に記録された HTTP リクエスト/レスポンスログ（`http_requests.jsonl`）の読み取り専用閲覧。メソッド・ステータス・URL フィルタリング。機密パラメータのマスキング。 |

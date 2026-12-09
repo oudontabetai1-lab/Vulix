@@ -27,7 +27,7 @@ def _wait_for_websocket_count(page: Any, sockets: list[str], expected: int, time
 
 
 def test_narrow_monitor_can_reach_all_panes_repro(ui_harness: UIHarness):
-    """Reproduction and green verification: log-focused at 1440px -> resize to 640px keeps Findings and toolbar visible."""
+    """Reproduction and green verification: log_focus at 1440px -> resize to 640px keeps Findings and toolbar visible."""
     require_browser()
     page = ui_harness.new_page(width=1440, height=900)
     try:
@@ -37,8 +37,8 @@ def test_narrow_monitor_can_reach_all_panes_repro(ui_harness: UIHarness):
         )
         host = page.locator("#monitorModule")
 
-        # 1. Click log-focused preset at wide (1440px), which collapses right pane (Findings)
-        host.locator('[data-preset="log-focused"]').click()
+        # 1. Click log_focus preset at wide (1440px), which collapses right pane (Findings)
+        host.locator('[data-preset="log_focus"]').click()
         page.wait_for_timeout(100)
 
         # 2. Resize to narrow (640x800)
@@ -52,8 +52,8 @@ def test_narrow_monitor_can_reach_all_panes_repro(ui_harness: UIHarness):
         assert toolbar.is_visible(), "Preset toolbar must remain visible at narrow viewport (640px)"
         assert panel_right.is_visible(), "Saved collapsed pane must remain reachable/visible at narrow viewport (640px)"
 
-        # 4. Verify browser-focused preset (collapses left pane / Event Log)
-        host.locator('[data-preset="browser-focused"]').click()
+        # 4. Verify browser_focus preset (collapses left pane / Event Log)
+        host.locator('[data-preset="browser_focus"]').click()
         page.wait_for_timeout(100)
         panel_left = host.locator(".main > .panel").nth(0)
         assert panel_left.is_visible(), "Collapsed left pane must remain reachable/visible at narrow viewport"
@@ -73,8 +73,8 @@ def test_monitor_wide_narrow_restore_wide_cycle(ui_harness: UIHarness):
         )
         host = page.locator("#monitorModule")
 
-        # Step 1: Wide (1440px) - select log-focused preset (left wide, right collapsed)
-        host.locator('[data-preset="log-focused"]').click()
+        # Step 1: Wide (1440px) - select log_focus preset (left wide, right collapsed)
+        host.locator('[data-preset="log_focus"]').click()
         page.wait_for_timeout(100)
 
         is_right_col_wide = page.evaluate(
@@ -164,8 +164,8 @@ def test_monitor_keyboard_accessibility_and_focus(ui_harness: UIHarness):
         std_btn = host.locator('[data-preset="standard"]')
         assert std_btn.get_attribute("aria-pressed") == "true"
 
-        # 2. Switch to log-focused and test collapsed bar keyboard activation (Enter)
-        host.locator('[data-preset="log-focused"]').click()
+        # 2. Switch to log_focus and test collapsed bar keyboard activation (Enter)
+        host.locator('[data-preset="log_focus"]').click()
         page.wait_for_timeout(100)
 
         right_bar = host.locator('.pane-collapsed-bar[data-pane="right"]')
@@ -217,8 +217,8 @@ def test_monitor_persisted_layout_reload_and_no_leakage(ui_harness: UIHarness):
         )
         host = page.locator("#monitorModule")
 
-        # Select browser-focused preset
-        host.locator('[data-preset="browser-focused"]').click()
+        # Select browser_focus preset
+        host.locator('[data-preset="browser_focus"]').click()
         page.wait_for_timeout(100)
 
         # Verify single persistent websocket
@@ -226,12 +226,11 @@ def test_monitor_persisted_layout_reload_and_no_leakage(ui_harness: UIHarness):
         assert len(sockets) == 1
 
         # Check localStorage contents
-        stored_raw = page.evaluate("() => localStorage.getItem('vulix:monitor-layout:v1')")
+        stored_raw = page.evaluate("() => localStorage.getItem('vulix:workspace-layout:v1')")
         assert stored_raw is not None
         stored = json.loads(stored_raw)
-        assert stored["version"] == 1
-        assert stored["preset"] == "browser-focused"
-        assert stored["collapsed"]["left"] is True
+        assert stored["preset"] == "browser_focus"
+        assert stored["collapsed"]["logs"] is True
 
         # Safety: no secrets, scan IDs, or history mixed into layout key
         for forbidden in ("token", "password", "bearer", "scanId", "secret", "findings"):
@@ -245,15 +244,15 @@ def test_monitor_persisted_layout_reload_and_no_leakage(ui_harness: UIHarness):
         )
 
         host_after = page.locator("#monitorModule")
-        # Preserved browser-focused: left panel is collapsed but reachable via collapsed bar
+        # Preserved browser_focus: left panel is collapsed but reachable via collapsed bar
         left_bar = host_after.locator('.pane-collapsed-bar[data-pane="left"]')
         assert left_bar.is_visible()
         toolbar = host_after.locator(".monitor-layout-toolbar")
         assert toolbar.is_visible()
-        assert host_after.locator('[data-preset="browser-focused"]').get_attribute("aria-pressed") == "true"
+        assert host_after.locator('[data-preset="browser_focus"]').get_attribute("aria-pressed") == "true"
 
         # Corrupted storage recovery test
-        page.evaluate("() => localStorage.setItem('vulix:monitor-layout:v1', '{invalid json payload')")
+        page.evaluate("() => localStorage.setItem('vulix:workspace-layout:v1', '{invalid json payload')")
         page.reload(wait_until="domcontentloaded")
         page.wait_for_function(
             '() => Boolean(document.querySelector("#monitorModule")?.shadowRoot?.querySelector("#sepLeft"))'
@@ -261,6 +260,65 @@ def test_monitor_persisted_layout_reload_and_no_leakage(ui_harness: UIHarness):
         # Should gracefully fall back to standard preset without crash
         host_fallback = page.locator("#monitorModule")
         assert host_fallback.locator('[data-preset="standard"]').is_visible()
+    finally:
+        page.close()
+
+
+def test_monitor_migrates_legacy_layout_key_once(ui_harness: UIHarness):
+    """旧キーに保存したレイアウトを 1 回だけ共通キーへ移し、壊れた旧値でも画面を止めない。"""
+    require_browser()
+    page = ui_harness.new_page(width=1440, height=900)
+    ready = '() => Boolean(document.querySelector("#monitorModule")?.shadowRoot?.querySelector("#sepLeft"))'
+    try:
+        page.goto(f"{ui_harness.server_url}/app#/portal", wait_until="domcontentloaded")
+        page.evaluate("""() => {
+            localStorage.removeItem('vulix:workspace-layout:v1');
+            localStorage.setItem('vulix:monitor-layout:v1', JSON.stringify({version: 1, preset: 'log-focused',
+              leftWidth: 520, rightWidth: 260, collapsed: {left: false, center: false, right: true}, maximized: null}));
+        }""")
+        page.goto(f"{ui_harness.server_url}/app#/monitor", wait_until="domcontentloaded")
+        page.wait_for_function(ready)
+        host = page.locator("#monitorModule")
+        assert host.locator('[data-preset="log_focus"]').get_attribute("aria-pressed") == "true"
+        assert page.evaluate("() => document.querySelector('#monitorModule').shadowRoot"
+                             ".querySelectorAll('.panel')[2].classList.contains('is-collapsed')")
+        assert page.evaluate("() => localStorage.getItem('vulix:monitor-layout:v1')") is None
+        assert json.loads(page.evaluate("() => localStorage.getItem('vulix:workspace-layout:v1')"))["preset"] == "log_focus"
+
+        # 壊れた旧値は既定へ戻し、新キーがあれば新キーを優先する。
+        page.evaluate("() => { localStorage.removeItem('vulix:workspace-layout:v1');"
+                      " localStorage.setItem('vulix:monitor-layout:v1', '{broken'); }")
+        page.reload(wait_until="domcontentloaded")
+        page.wait_for_function(ready)
+        assert page.locator("#monitorModule").locator('[data-preset="standard"]').get_attribute("aria-pressed") == "true"
+        assert page.evaluate("() => localStorage.getItem('vulix:monitor-layout:v1')") is None
+    finally:
+        page.close()
+
+
+def test_monitor_prototype_names_in_saved_layout_keep_all_panes_visible(ui_harness: UIHarness):
+    """保存値の maximized 等に __proto__ / constructor / toString が入っても 3 ペインとも表示し、既定へ戻す。"""
+    require_browser()
+    page = ui_harness.new_page(width=1440, height=900)
+    ready = '() => Boolean(document.querySelector("#monitorModule")?.shadowRoot?.querySelector("#sepLeft"))'
+    try:
+        page.goto(f"{ui_harness.server_url}/app#/portal", wait_until="domcontentloaded")
+        for name in ("__proto__", "constructor", "toString"):
+            page.evaluate("""(name) => {
+                localStorage.removeItem('vulix:monitor-layout:v1');
+                localStorage.setItem('vulix:workspace-layout:v1', JSON.stringify({preset: name, maximized: name}));
+            }""", name)
+            page.goto(f"{ui_harness.server_url}/app#/monitor", wait_until="domcontentloaded")
+            page.reload(wait_until="domcontentloaded")
+            page.wait_for_function(ready)
+            panes = page.evaluate("""() => [...document.querySelector('#monitorModule').shadowRoot
+                .querySelectorAll('.main > .panel')].map(p => ({display: getComputedStyle(p).display,
+                  max: p.classList.contains('is-maximized'), width: p.getBoundingClientRect().width}))""")
+            assert len(panes) == 3, name
+            for pane in panes:
+                assert pane["display"] != "none" and pane["width"] > 0 and not pane["max"], (name, panes)
+            assert page.locator("#monitorModule").locator('[data-preset="standard"]').get_attribute("aria-pressed") == "true", name
+            page.goto(f"{ui_harness.server_url}/app#/portal", wait_until="domcontentloaded")
     finally:
         page.close()
 
@@ -281,8 +339,8 @@ def test_monitor_200_percent_zoom_reachability(ui_harness: UIHarness):
             page.set_viewport_size({"width": w, "height": h})
             page.wait_for_timeout(100)
 
-            # Select log-focused
-            host.locator('[data-preset="log-focused"]').click()
+            # Select log_focus
+            host.locator('[data-preset="log_focus"]').click()
             page.wait_for_timeout(100)
 
             panel_right = host.locator(".main > .panel").nth(2)

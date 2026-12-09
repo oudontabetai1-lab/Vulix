@@ -5,248 +5,13 @@
   const sameIdentity = (a, b) => a && b && ['server_id', 'run_id', 'scan_id']
     .every(key => typeof a[key] === 'string' && a[key] && a[key] === b[key]);
 
-  const STORAGE_KEY = 'vulix:monitor-layout:v1';
-
-  const DEFAULT_LAYOUT = Object.freeze({
-    version: 1,
-    preset: 'standard',
-    leftWidth: 320,
-    rightWidth: 300,
-    collapsed: Object.freeze({ left: false, center: false, right: false }),
-    maximized: null,
-  });
-
-  const PRESETS = Object.freeze({
-    'standard': Object.freeze({
-      version: 1,
-      preset: 'standard',
-      leftWidth: 320,
-      rightWidth: 300,
-      collapsed: Object.freeze({ left: false, center: false, right: false }),
-      maximized: null,
-    }),
-    'browser-focused': Object.freeze({
-      version: 1,
-      preset: 'browser-focused',
-      leftWidth: 200,
-      rightWidth: 260,
-      collapsed: Object.freeze({ left: true, center: false, right: false }),
-      maximized: null,
-    }),
-    'log-focused': Object.freeze({
-      version: 1,
-      preset: 'log-focused',
-      leftWidth: 520,
-      rightWidth: 260,
-      collapsed: Object.freeze({ left: false, center: false, right: true }),
-      maximized: null,
-    }),
-  });
-
-  const LAYOUT_BOUNDS = Object.freeze({
-    left: Object.freeze({ min: 160, max: 700 }),
-    right: Object.freeze({ min: 160, max: 700 }),
-    minCenter: 200,
-  });
-
-  function cloneLayout(layout) {
-    return {
-      version: 1,
-      preset: layout.preset || 'standard',
-      leftWidth: Number(layout.leftWidth) || 320,
-      rightWidth: Number(layout.rightWidth) || 300,
-      collapsed: {
-        left: Boolean(layout.collapsed && layout.collapsed.left),
-        center: Boolean(layout.collapsed && layout.collapsed.center),
-        right: Boolean(layout.collapsed && layout.collapsed.right),
-      },
-      maximized: layout.maximized || null,
-    };
-  }
-
-  const SECRET_OR_URL_PATTERN = /https?:|\/\/|token|secret|password|bearer|auth|scan_|payload/i;
-
-  function validateLayoutPreferences(obj) {
-    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
-      return cloneLayout(DEFAULT_LAYOUT);
+  // レイアウトの状態・保存・プリセット・最大化は workspace-layout.js が正本（ここは DOM への反映だけ）。
+  function layoutApi() {
+    if (global && global.VulixWorkspaceLayout) return global.VulixWorkspaceLayout;
+    if (typeof require === 'function') {
+      try { return require('./workspace-layout.js'); } catch (_) { return null; }
     }
-    if (obj.version !== 1) {
-      return cloneLayout(DEFAULT_LAYOUT);
-    }
-    const allowedKeys = new Set(['version', 'preset', 'leftWidth', 'rightWidth', 'collapsed', 'maximized']);
-    const keys = Object.keys(obj);
-    if (!keys.every(k => allowedKeys.has(k))) {
-      return cloneLayout(DEFAULT_LAYOUT);
-    }
-    const validPresets = new Set(['standard', 'browser-focused', 'log-focused', 'custom']);
-    if (typeof obj.preset !== 'string' || !validPresets.has(obj.preset)) {
-      return cloneLayout(DEFAULT_LAYOUT);
-    }
-    if (SECRET_OR_URL_PATTERN.test(obj.preset)) {
-      return cloneLayout(DEFAULT_LAYOUT);
-    }
-    if (typeof obj.leftWidth !== 'number' || !Number.isFinite(obj.leftWidth) ||
-        obj.leftWidth < LAYOUT_BOUNDS.left.min || obj.leftWidth > 1200) {
-      return cloneLayout(DEFAULT_LAYOUT);
-    }
-    if (typeof obj.rightWidth !== 'number' || !Number.isFinite(obj.rightWidth) ||
-        obj.rightWidth < LAYOUT_BOUNDS.right.min || obj.rightWidth > 1200) {
-      return cloneLayout(DEFAULT_LAYOUT);
-    }
-    if (!obj.collapsed || typeof obj.collapsed !== 'object' || Array.isArray(obj.collapsed)) {
-      return cloneLayout(DEFAULT_LAYOUT);
-    }
-    const colKeys = Object.keys(obj.collapsed);
-    const allowedColKeys = new Set(['left', 'center', 'right']);
-    if (!colKeys.every(k => allowedColKeys.has(k))) {
-      return cloneLayout(DEFAULT_LAYOUT);
-    }
-    for (const k of colKeys) {
-      if (typeof obj.collapsed[k] !== 'boolean') {
-        return cloneLayout(DEFAULT_LAYOUT);
-      }
-    }
-    const validMaximized = new Set([null, 'left', 'center', 'right']);
-    if (!validMaximized.has(obj.maximized)) {
-      return cloneLayout(DEFAULT_LAYOUT);
-    }
-    return cloneLayout(obj);
-  }
-
-  function parseLayoutPreferences(raw) {
-    if (typeof raw !== 'string' || !raw.trim()) {
-      return cloneLayout(DEFAULT_LAYOUT);
-    }
-    try {
-      if (SECRET_OR_URL_PATTERN.test(raw)) {
-        return cloneLayout(DEFAULT_LAYOUT);
-      }
-      const parsed = JSON.parse(raw);
-      return validateLayoutPreferences(parsed);
-    } catch (_) {
-      return cloneLayout(DEFAULT_LAYOUT);
-    }
-  }
-
-  function loadPreferences(storage, storageKey = STORAGE_KEY) {
-    try {
-      if (!storage) return cloneLayout(DEFAULT_LAYOUT);
-      const raw = storage.getItem(storageKey);
-      return parseLayoutPreferences(raw);
-    } catch (_) {
-      return cloneLayout(DEFAULT_LAYOUT);
-    }
-  }
-
-  function savePreferences(storage, layout, storageKey = STORAGE_KEY) {
-    try {
-      if (!storage) return false;
-      const validated = validateLayoutPreferences(layout);
-      const clean = {
-        version: 1,
-        preset: validated.preset,
-        leftWidth: Math.round(validated.leftWidth),
-        rightWidth: Math.round(validated.rightWidth),
-        collapsed: {
-          left: Boolean(validated.collapsed.left),
-          center: Boolean(validated.collapsed.center),
-          right: Boolean(validated.collapsed.right),
-        },
-        maximized: validated.maximized,
-      };
-      storage.setItem(storageKey, JSON.stringify(clean));
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  function applySeparatorKey(currentValue, key, options = {}) {
-    const { min = 160, max = 700, step = 20, invert = false } = options;
-    if (typeof currentValue !== 'number' || !Number.isFinite(currentValue)) {
-      currentValue = min;
-    }
-    if (key === 'ArrowLeft') {
-      const delta = invert ? step : -step;
-      return Math.min(Math.max(currentValue + delta, min), max);
-    }
-    if (key === 'ArrowRight') {
-      const delta = invert ? -step : step;
-      return Math.min(Math.max(currentValue + delta, min), max);
-    }
-    if (key === 'Home') return min;
-    if (key === 'End') return max;
-    return currentValue;
-  }
-
-  function applyPreset(presetName, currentLayout) {
-    if (PRESETS[presetName]) {
-      return cloneLayout(PRESETS[presetName]);
-    }
-    return currentLayout ? cloneLayout(currentLayout) : cloneLayout(DEFAULT_LAYOUT);
-  }
-
-  function togglePaneCollapse(layout, paneName) {
-    if (!['left', 'center', 'right'].includes(paneName)) {
-      return cloneLayout(layout || DEFAULT_LAYOUT);
-    }
-    const next = cloneLayout(layout || DEFAULT_LAYOUT);
-    if (next.maximized) next.maximized = null;
-    const currentVal = Boolean(next.collapsed[paneName]);
-    const nextVal = !currentVal;
-    if (nextVal) {
-      const allCollapsed = ['left', 'center', 'right']
-        .every(p => (p === paneName ? true : Boolean(next.collapsed[p])));
-      if (allCollapsed) return next;
-    }
-    next.collapsed[paneName] = nextVal;
-    next.preset = 'custom';
-    return next;
-  }
-
-  function togglePaneMaximize(layout, paneName) {
-    if (!['left', 'center', 'right'].includes(paneName)) {
-      return cloneLayout(layout || DEFAULT_LAYOUT);
-    }
-    const next = cloneLayout(layout || DEFAULT_LAYOUT);
-    if (next.maximized === paneName) {
-      next.maximized = null;
-    } else {
-      next.maximized = paneName;
-      next.collapsed[paneName] = false;
-    }
-    next.preset = 'custom';
-    return next;
-  }
-
-  function computePaneDimensions(layout, containerWidth = 1000, bounds = LAYOUT_BOUNDS) {
-    const safeLayout = validateLayoutPreferences(layout);
-    const max = safeLayout.maximized;
-
-    if (max) {
-      return {
-        left: { width: max === 'left' ? containerWidth : 0, collapsed: false, maximized: max === 'left', visible: max === 'left' },
-        center: { flex: max === 'center' ? 1 : 0, collapsed: false, maximized: max === 'center', visible: max === 'center' },
-        right: { width: max === 'right' ? containerWidth : 0, collapsed: false, maximized: max === 'right', visible: max === 'right' },
-        sepLeft: { visible: false, valueNow: safeLayout.leftWidth, valueMin: bounds.left.min, valueMax: bounds.left.max },
-        sepRight: { visible: false, valueNow: safeLayout.rightWidth, valueMin: bounds.right.min, valueMax: bounds.right.max },
-      };
-    }
-
-    const leftCol = Boolean(safeLayout.collapsed.left);
-    const centerCol = Boolean(safeLayout.collapsed.center);
-    const rightCol = Boolean(safeLayout.collapsed.right);
-
-    const leftW = leftCol ? 36 : Math.min(Math.max(safeLayout.leftWidth, bounds.left.min), bounds.left.max);
-    const rightW = rightCol ? 36 : Math.min(Math.max(safeLayout.rightWidth, bounds.right.min), bounds.right.max);
-
-    return {
-      left: { width: leftW, collapsed: leftCol, maximized: false, visible: true },
-      center: { flex: centerCol ? 0 : 1, width: centerCol ? 36 : null, collapsed: centerCol, maximized: false, visible: true },
-      right: { width: rightW, collapsed: rightCol, maximized: false, visible: true },
-      sepLeft: { visible: !leftCol && !centerCol, valueNow: Math.round(leftW), valueMin: bounds.left.min, valueMax: bounds.left.max },
-      sepRight: { visible: !rightCol && !centerCol, valueNow: Math.round(rightW), valueMin: bounds.right.min, valueMax: bounds.right.max },
-    };
+    return null;
   }
 
   function createMonitorModule(legacyDocument) {
@@ -358,7 +123,13 @@
       const storage = (host && host.ownerDocument && host.ownerDocument.defaultView && host.ownerDocument.defaultView.localStorage) ||
         (typeof localStorage !== 'undefined' ? localStorage : null);
 
-      let currentLayout = loadPreferences(storage);
+      const api = layoutApi();
+      if (!api) return;
+      const controller = api.createMonitorLayoutController({
+        storage,
+        legacyKey: api.LEGACY_MONITOR_KEY,
+        legacyWidth: main.getBoundingClientRect().width,
+      });
 
       // Create separators
       const sepLeft = legacyDocument.createElement('div');
@@ -426,103 +197,46 @@
       layoutToolbar.className = 'monitor-layout-toolbar monitor-toolbar-secondary';
       layoutToolbar.setAttribute('role', 'toolbar');
       layoutToolbar.setAttribute('aria-label', 'レイアウトプリセット');
-      layoutToolbar.innerHTML = '<button type="button" class="layout-preset-btn active" data-preset="standard" title="標準レイアウト" aria-pressed="true">標準</button><button type="button" class="layout-preset-btn" data-preset="browser-focused" title="ブラウザ優先レイアウト" aria-pressed="false">ブラウザ</button><button type="button" class="layout-preset-btn" data-preset="log-focused" title="ログ優先レイアウト" aria-pressed="false">ログ</button>';
+      layoutToolbar.innerHTML = '<button type="button" class="layout-preset-btn active" data-preset="standard" title="標準レイアウト" aria-pressed="true">標準</button><button type="button" class="layout-preset-btn" data-preset="browser_focus" title="ブラウザ優先レイアウト" aria-pressed="false">ブラウザ</button><button type="button" class="layout-preset-btn" data-preset="log_focus" title="ログ優先レイアウト" aria-pressed="false">ログ</button>';
 
       const headerTitle = shadowRoot.querySelector('#headerTitle');
       if (headerTitle && headerTitle.parentNode) {
         headerTitle.parentNode.insertBefore(layoutToolbar, headerTitle.nextSibling);
       }
 
-      function applyLayout(layout) {
-        const containerW = (main && main.getBoundingClientRect().width) || 1000;
-        const dims = computePaneDimensions(layout, containerW);
+      const panes = [[panelLeft, 'left'], [panelCenter, 'center'], [panelRight, 'right']];
 
+      function applyLayout(layout) {
         for (const btn of layoutToolbar.querySelectorAll('.layout-preset-btn')) {
           const isActive = btn.dataset.preset === layout.preset;
           btn.classList.toggle('active', isActive);
           btn.setAttribute('aria-pressed', String(isActive));
         }
-
-        if (dims.left.maximized) {
-          panelLeft.style.display = 'flex';
-          panelLeft.style.width = '100%';
-          panelLeft.style.flex = '1 1 100%';
-          panelLeft.classList.remove('is-collapsed');
-          panelLeft.classList.add('is-maximized');
-        } else if (dims.left.visible) {
-          panelLeft.style.display = 'flex';
-          if (dims.left.collapsed) {
-            panelLeft.style.width = '36px';
-            panelLeft.style.flex = '0 0 36px';
-            panelLeft.classList.add('is-collapsed');
-            panelLeft.classList.remove('is-maximized');
-          } else {
-            panelLeft.style.width = dims.left.width + 'px';
-            panelLeft.style.flex = '0 0 ' + dims.left.width + 'px';
-            panelLeft.classList.remove('is-collapsed', 'is-maximized');
-          }
-        } else {
-          panelLeft.style.display = 'none';
+        for (const [panel, side] of panes) {
+          const pane = api.canonicalPane(side);
+          const isMax = layout.maximized === pane;
+          const collapsed = !layout.maximized && Boolean(layout.collapsed[pane]);
+          const hidden = Boolean(layout.maximized) && !isMax;
+          panel.style.display = hidden ? 'none' : (side === 'right' && !collapsed ? 'grid' : 'flex');
+          // 比率をそのまま flex-grow にする（余白の配分＝保存した比率）。
+          panel.style.flex = isMax ? '1 1 100%' : (collapsed ? '0 0 36px' : `${layout.ratios[pane]} 1 0px`);
+          panel.style.width = isMax ? '100%' : (collapsed ? '36px' : '');
+          panel.style.minWidth = side === 'center' && !collapsed && !isMax ? '200px' : '';
+          panel.classList.toggle('is-collapsed', collapsed);
+          panel.classList.toggle('is-maximized', isMax);
+        }
+        for (const [sep, side] of [[sepLeft, 'left'], [sepRight, 'right']]) {
+          const pane = api.canonicalPane(side);
+          const visible = !layout.maximized && !layout.collapsed[pane] && !layout.collapsed.browser;
+          sep.style.display = visible ? 'flex' : 'none';
+          sep.setAttribute('aria-valuenow', String(Math.round(layout.ratios[pane])));
+          sep.setAttribute('aria-valuemin', String(api.RATIO_BOUNDS[pane].min));
+          sep.setAttribute('aria-valuemax', String(api.RATIO_BOUNDS[pane].max));
         }
 
-        if (dims.center.maximized) {
-          panelCenter.style.display = 'flex';
-          panelCenter.style.width = '100%';
-          panelCenter.style.flex = '1 1 100%';
-          panelCenter.classList.remove('is-collapsed');
-          panelCenter.classList.add('is-maximized');
-        } else if (dims.center.visible) {
-          panelCenter.style.display = 'flex';
-          if (dims.center.collapsed) {
-            panelCenter.style.width = '36px';
-            panelCenter.style.flex = '0 0 36px';
-            panelCenter.classList.add('is-collapsed');
-            panelCenter.classList.remove('is-maximized');
-          } else {
-            panelCenter.style.width = 'auto';
-            panelCenter.style.flex = '1 1 0';
-            panelCenter.style.minWidth = '200px';
-            panelCenter.classList.remove('is-collapsed', 'is-maximized');
-          }
-        } else {
-          panelCenter.style.display = 'none';
-        }
-
-        if (dims.right.maximized) {
-          panelRight.style.display = 'grid';
-          panelRight.style.width = '100%';
-          panelRight.style.flex = '1 1 100%';
-          panelRight.classList.remove('is-collapsed');
-          panelRight.classList.add('is-maximized');
-        } else if (dims.right.visible) {
-          if (dims.right.collapsed) {
-            panelRight.style.display = 'flex';
-            panelRight.style.width = '36px';
-            panelRight.style.flex = '0 0 36px';
-            panelRight.classList.add('is-collapsed');
-            panelRight.classList.remove('is-maximized');
-          } else {
-            panelRight.style.display = 'grid';
-            panelRight.style.width = dims.right.width + 'px';
-            panelRight.style.flex = '0 0 ' + dims.right.width + 'px';
-            panelRight.classList.remove('is-collapsed', 'is-maximized');
-          }
-        } else {
-          panelRight.style.display = 'none';
-        }
-
-        sepLeft.style.display = dims.sepLeft.visible ? 'flex' : 'none';
-        sepLeft.setAttribute('aria-valuenow', String(dims.sepLeft.valueNow));
-        sepLeft.setAttribute('aria-valuemin', String(dims.sepLeft.valueMin));
-        sepLeft.setAttribute('aria-valuemax', String(dims.sepLeft.valueMax));
-
-        sepRight.style.display = dims.sepRight.visible ? 'flex' : 'none';
-        sepRight.setAttribute('aria-valuenow', String(dims.sepRight.valueNow));
-        sepRight.setAttribute('aria-valuemin', String(dims.sepRight.valueMin));
-        sepRight.setAttribute('aria-valuemax', String(dims.sepRight.valueMax));
-
-        const updateBtnStates = (actionsEl, pane, labelText) => {
+        const updateBtnStates = (actionsEl, side, labelText) => {
           if (!actionsEl) return;
+          const pane = api.canonicalPane(side);
           const colBtn = actionsEl.querySelector('.btn-collapse');
           if (colBtn) {
             const isCol = Boolean(layout.collapsed[pane]);
@@ -545,10 +259,10 @@
         updateBtnStates(centerActions, 'center', 'Scan Workspace');
         updateBtnStates(rightActions, 'right', 'Findings');
       }
+      const unsubscribe = controller.subscribe(applyLayout);
 
       function setPreset(name) {
-        currentLayout = applyPreset(name, currentLayout);
-        if (name === 'browser-focused') {
+        if (name === 'browser_focus') {
           const browserTab = shadowRoot.querySelector('#ctab-browser');
           if (browserTab) {
             if (typeof global.switchCenterTab === 'function') {
@@ -558,20 +272,7 @@
             }
           }
         }
-        applyLayout(currentLayout);
-        savePreferences(storage, currentLayout);
-      }
-
-      function toggleCollapse(pane) {
-        currentLayout = togglePaneCollapse(currentLayout, pane);
-        applyLayout(currentLayout);
-        savePreferences(storage, currentLayout);
-      }
-
-      function toggleMaximize(pane) {
-        currentLayout = togglePaneMaximize(currentLayout, pane);
-        applyLayout(currentLayout);
-        savePreferences(storage, currentLayout);
+        controller.applyPreset(name);
       }
 
       function onToolbarClick(event) {
@@ -591,9 +292,9 @@
         event.preventDefault();
         event.stopPropagation();
         if (action === 'collapse' || action === 'expand') {
-          toggleCollapse(pane);
+          controller.toggleCollapse(pane);
         } else if (action === 'maximize') {
-          toggleMaximize(pane);
+          controller.toggleMaximize(pane);
         }
       }
       panelLeft.addEventListener('click', onPanelHeaderClick);
@@ -601,17 +302,16 @@
       panelRight.addEventListener('click', onPanelHeaderClick);
 
       function onCollapsedBarClick(event) {
-        const bar = event.currentTarget;
-        const pane = bar.dataset.pane;
+        const pane = event.currentTarget.dataset.pane;
         if (!pane) return;
         event.preventDefault();
-        toggleCollapse(pane);
+        controller.toggleCollapse(pane);
       }
       function onCollapsedBarKey(event) {
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
           const pane = event.currentTarget.dataset.pane;
-          if (pane) toggleCollapse(pane);
+          if (pane) controller.toggleCollapse(pane);
         }
       }
       for (const bar of [leftBar, centerBar, rightBar]) {
@@ -619,32 +319,22 @@
         bar.addEventListener('keydown', onCollapsedBarKey);
       }
 
-      function bindSeparatorDrag(sep, sepIndex) {
+      // 左の境界は Event Log、右の境界は Findings の幅を動かす（右は向きが逆）。
+      function bindSeparator(sep, side) {
+        const pane = api.canonicalPane(side);
+        const sign = side === 'right' ? -1 : 1;
         function onPointerDown(e) {
           if (e.button !== 0) return;
           e.preventDefault();
           try { sep.setPointerCapture(e.pointerId); } catch (_) {}
           sep.classList.add('is-active');
           main.classList.add('is-resizing');
-
           const startX = e.clientX;
-          const startLeft = currentLayout.leftWidth;
-          const startRight = currentLayout.rightWidth;
-          const containerW = (main && main.getBoundingClientRect().width) || 1000;
-
+          const start = controller.getState().ratios[pane];
+          const containerW = main.getBoundingClientRect().width || 1000;
           function onPointerMove(moveEvent) {
-            const delta = moveEvent.clientX - startX;
-            if (sepIndex === 0) {
-              const maxW = Math.min(LAYOUT_BOUNDS.left.max, Math.max(LAYOUT_BOUNDS.left.min, containerW - LAYOUT_BOUNDS.minCenter - (currentLayout.collapsed.right ? 36 : currentLayout.rightWidth)));
-              currentLayout.leftWidth = Math.min(Math.max(startLeft + delta, LAYOUT_BOUNDS.left.min), maxW);
-            } else {
-              const maxW = Math.min(LAYOUT_BOUNDS.right.max, Math.max(LAYOUT_BOUNDS.right.min, containerW - LAYOUT_BOUNDS.minCenter - (currentLayout.collapsed.left ? 36 : currentLayout.leftWidth)));
-              currentLayout.rightWidth = Math.min(Math.max(startRight - delta, LAYOUT_BOUNDS.right.min), maxW);
-            }
-            currentLayout.preset = 'custom';
-            applyLayout(currentLayout);
+            controller.resize(pane, start + sign * ((moveEvent.clientX - startX) / containerW) * 100);
           }
-
           function onPointerUp(upEvent) {
             try { sep.releasePointerCapture(upEvent.pointerId); } catch (_) {}
             sep.classList.remove('is-active');
@@ -652,59 +342,26 @@
             sep.removeEventListener('pointermove', onPointerMove);
             sep.removeEventListener('pointerup', onPointerUp);
             sep.removeEventListener('pointercancel', onPointerUp);
-            savePreferences(storage, currentLayout);
           }
-
           sep.addEventListener('pointermove', onPointerMove);
           sep.addEventListener('pointerup', onPointerUp);
           sep.addEventListener('pointercancel', onPointerUp);
         }
-
         function onKeyDown(e) {
           if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
           e.preventDefault();
-          const containerW = (main && main.getBoundingClientRect().width) || 1000;
-          if (sepIndex === 0) {
-            const maxW = Math.min(LAYOUT_BOUNDS.left.max, Math.max(LAYOUT_BOUNDS.left.min, containerW - LAYOUT_BOUNDS.minCenter - (currentLayout.collapsed.right ? 36 : currentLayout.rightWidth)));
-            currentLayout.leftWidth = applySeparatorKey(currentLayout.leftWidth, e.key, {
-              min: LAYOUT_BOUNDS.left.min,
-              max: maxW,
-              step: 20,
-              invert: false,
-            });
-          } else {
-            const maxW = Math.min(LAYOUT_BOUNDS.right.max, Math.max(LAYOUT_BOUNDS.right.min, containerW - LAYOUT_BOUNDS.minCenter - (currentLayout.collapsed.left ? 36 : currentLayout.leftWidth)));
-            currentLayout.rightWidth = applySeparatorKey(currentLayout.rightWidth, e.key, {
-              min: LAYOUT_BOUNDS.right.min,
-              max: maxW,
-              step: 20,
-              invert: true,
-            });
-          }
-          currentLayout.preset = 'custom';
-          applyLayout(currentLayout);
-          savePreferences(storage, currentLayout);
+          const flipped = { ArrowLeft: 'ArrowRight', ArrowRight: 'ArrowLeft' };
+          controller.keyboardResize(pane, sign < 0 ? (flipped[e.key] || e.key) : e.key, 2);
         }
-
         sep.addEventListener('pointerdown', onPointerDown);
         sep.addEventListener('keydown', onKeyDown);
       }
 
-      bindSeparatorDrag(sepLeft, 0);
-      bindSeparatorDrag(sepRight, 1);
-
-      function onWindowResize() {
-        applyLayout(currentLayout);
-      }
-      const win = host.ownerDocument.defaultView || global;
-      if (win && win.addEventListener) {
-        win.addEventListener('resize', onWindowResize);
-      }
+      bindSeparator(sepLeft, 'left');
+      bindSeparator(sepRight, 'right');
 
       layoutCleanups.push(() => {
-        if (win && win.removeEventListener) {
-          win.removeEventListener('resize', onWindowResize);
-        }
+        unsubscribe();
         sepLeft.remove();
         sepRight.remove();
         leftBar.remove();
@@ -729,7 +386,7 @@
         panelRight.classList.remove('is-collapsed', 'is-maximized');
       });
 
-      applyLayout(currentLayout);
+      applyLayout(controller.getState());
     }
 
     function unmount() {
@@ -1067,19 +724,6 @@
   const monitorModuleExport = {
     createMonitorModule,
     sameIdentity,
-    DEFAULT_LAYOUT,
-    PRESETS,
-    LAYOUT_BOUNDS,
-    STORAGE_KEY,
-    validateLayoutPreferences,
-    parseLayoutPreferences,
-    loadPreferences,
-    savePreferences,
-    applySeparatorKey,
-    applyPreset,
-    togglePaneCollapse,
-    togglePaneMaximize,
-    computePaneDimensions,
   };
 
   if (typeof module !== 'undefined' && module.exports) {

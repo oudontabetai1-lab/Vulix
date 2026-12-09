@@ -431,6 +431,93 @@
     return hash;
   }
 
+  // URL の比較用正規化（fragment・末尾 / を除き小文字化）。query は別段で比較する。
+  function normalizeLinkUrl(value) {
+    return String(value || '').trim().replace(/#.*$/, '').replace(/\/+$/, '').toLowerCase();
+  }
+  function stripQuery(value) {
+    return value.replace(/\?.*$/, '').replace(/\/+$/, '');
+  }
+
+  function workspaceLayout() {
+    if (global && global.VulixWorkspaceLayout) return global.VulixWorkspaceLayout;
+    if (typeof require === 'function') {
+      try { return require('./workspace-layout.js'); } catch (_) { return null; }
+    }
+    return null;
+  }
+
+  // 同じ URL の候補を、完全一致 → query 違いの順で探す（部分一致はしない＝取り違え防止）。
+  function matchByUrl(items, url, pick) {
+    const exact = items.filter((item) => item && normalizeLinkUrl(item.url) === url);
+    if (exact.length) return pick(exact);
+    const base = stripQuery(url);
+    const loose = items.filter((item) => item && item.url && stripQuery(normalizeLinkUrl(item.url)) === base);
+    return loose.length ? pick(loose) : null;
+  }
+
+  /**
+   * Finding 詳細から Crawl ノードと Traffic 行への深リンクを解決する（純粋関数）。
+   * 深リンクは Crawl→Finding と同じ workspace-layout の規則（validId）で組み、
+   * 作れないときは href を null にして理由を返す。
+   *
+   * @param {Object} finding
+   * @param {{scanId?: string, crawl?: {state: string, nodes?: Array}, traffic?: {state: string, entries?: Array, truncated?: boolean}}} data
+   * @returns {{crawl: {href: string|null, reason: string|null}, traffic: {href: string|null, reason: string|null}}}
+   */
+  function resolveFindingCrossLinks(finding, data = {}) {
+    const layout = workspaceLayout();
+    const scanId = data.scanId ? String(data.scanId) : '';
+    const url = normalizeLinkUrl(finding && finding.url);
+    const method = finding && finding.method ? String(finding.method).toUpperCase() : '';
+    const common = !layout ? '深リンクの部品を読み込めませんでした'
+      : !scanId ? 'スキャン ID がないため移動先を特定できません'
+        : !url ? 'この Finding には対象 URL がありません' : null;
+    const pending = (source, label) => {
+      if (!source || source.state === 'loading') return `${label}を確認中…`;
+      if (source.state !== 'ok') return `${label}を取得できませんでした`;
+      return null;
+    };
+    const link = (input, reason) => {
+      const href = input ? layout.buildWorkspaceDeepLink(input) : '';
+      return href ? { href, reason: null } : { href: null, reason };
+    };
+
+    let crawl;
+    const crawlWait = common || pending(data.crawl, 'Crawl データ');
+    if (crawlWait) {
+      crawl = { href: null, reason: crawlWait };
+    } else {
+      const node = matchByUrl(data.crawl.nodes || [], url, (list) => list[0]);
+      if (!node) crawl = { href: null, reason: 'この URL は Crawl グラフにありません' };
+      else if (!layout.validId(String(node.id || ''))) crawl = { href: null, reason: 'Crawl ノード ID が深リンクの規則に合いません' };
+      else crawl = link({ view: 'crawl', scanId, nodeId: String(node.id) }, 'Crawl への深リンクを作れません');
+    }
+
+    let traffic;
+    const trafficWait = common || pending(data.traffic, '通信履歴');
+    if (trafficWait) {
+      traffic = { href: null, reason: trafficWait };
+    } else {
+      // 同じ URL が複数あれば、method が合う最新の行を選ぶ。
+      const entry = matchByUrl(data.traffic.entries || [], url, (list) => {
+        const sameMethod = method ? list.filter((e) => String(e.method || '').toUpperCase() === method) : [];
+        const pool = sameMethod.length ? sameMethod : list;
+        return pool[pool.length - 1];
+      });
+      if (!entry) {
+        traffic = { href: null, reason: data.traffic.truncated
+          ? '取得済みの通信履歴（上限まで）に該当する行がありません'
+          : 'この URL の通信履歴がありません' };
+      } else if (!layout.validId(String(entry.id || ''))) {
+        traffic = { href: null, reason: '通信履歴の ID が深リンクの規則に合いません' };
+      } else {
+        traffic = link({ view: 'traffic', scanId, trafficId: String(entry.id) }, 'Traffic への深リンクを作れません');
+      }
+    }
+    return { crawl, traffic };
+  }
+
   /**
    * Pure function to resolve action entry points for a finding based on
    * implemented backend capabilities and finding data.
@@ -823,6 +910,72 @@
     let checkCatalogLang = 'ja';
     // 表示中の証跡ブロック（viewer manifest の到着時にここだけ描き直す）
     let shownEvidence = null;
+    // Finding→Crawl ノード / Traffic 行の解決用。スキャンごとに 1 回だけ取得する。
+    let crossData = { scanId: null, crawl: null, traffic: null };
+    let crossLoad = null;
+
+    function loadCrossData(scanId) {
+      if (crossData.scanId === scanId && crossLoad) return crossLoad;
+      const id = encodeURIComponent(scanId);
+      crossData = { scanId, crawl: { state: 'loading' }, traffic: { state: 'loading' } };
+      const mine = crossData;
+      const fetchOne = (path, read) => scope.get(path).then(
+        (res) => (res && res.ok && res.data ? read(res.data) : { state: 'error' }),
+        () => ({ state: 'error' }),
+      );
+      crossLoad = Promise.all([
+        fetchOne(`/api/v1/scans/${id}/crawl-graph`, (d) => ({ state: 'ok', nodes: Array.isArray(d.nodes) ? d.nodes : [] })),
+        fetchOne(`/api/v1/scans/${id}/traffic?limit=500`, (d) => (d.available === false
+          ? { state: 'error' }
+          : { state: 'ok', entries: Array.isArray(d.entries) ? d.entries : [], truncated: Boolean(d.truncated) })),
+      ]).then(([crawl, traffic]) => {
+        if (crossData === mine) Object.assign(crossData, { crawl, traffic });
+      });
+      return crossLoad;
+    }
+
+    // 移動先が無いときはリンクにせず、理由の文だけを出す。
+    function fillCrossLinks(section, finding) {
+      const links = resolveFindingCrossLinks(finding, crossData.scanId === currentScanId ? crossData : { scanId: currentScanId });
+      const list = document.createElement('ul');
+      list.className = 'findings-cross-links-list';
+      for (const [key, label] of [['crawl', 'Crawl ノード'], ['traffic', '通信履歴 (Traffic)']]) {
+        const item = document.createElement('li');
+        item.dataset.crossLink = key;
+        const name = document.createElement('span');
+        name.className = 'findings-cross-link-label';
+        name.textContent = `${label}: `;
+        item.appendChild(name);
+        if (links[key].href) {
+          const a = document.createElement('a');
+          a.className = 'findings-cross-link';
+          a.href = links[key].href;
+          a.textContent = `${label}を開く →`;
+          item.appendChild(a);
+        } else {
+          const reason = document.createElement('span');
+          reason.className = 'findings-cross-link-reason';
+          reason.textContent = links[key].reason;
+          item.appendChild(reason);
+        }
+        list.appendChild(item);
+      }
+      section.replaceChildren(list);
+    }
+
+    function renderCrossLinks(finding) {
+      const section = document.createElement('section');
+      section.className = 'findings-cross-links';
+      section.setAttribute('aria-label', '関連する Crawl ノードと通信履歴');
+      section.setAttribute('aria-live', 'polite');
+      fillCrossLinks(section, finding);
+      if (currentScanId && finding && finding.url) {
+        loadCrossData(currentScanId).then(() => {
+          if (section.isConnected && selectedFinding === finding) fillCrossLinks(section, finding);
+        });
+      }
+      return section;
+    }
 
     function fillEvidence(container, finding) {
       container.replaceChildren();
@@ -1107,6 +1260,7 @@
         }
       });
       header.appendChild(actionsRow);
+      header.appendChild(renderCrossLinks(finding));
 
       // Agent Callout banner if agent origin
       if (prov.isAgent) {
@@ -1761,6 +1915,7 @@
     buildCrawlLink: buildCrawlLink,
     buildTrafficLink: buildTrafficLink,
     resolveFindingActions: resolveFindingActions,
+    resolveFindingCrossLinks: resolveFindingCrossLinks,
     renderEvidenceContent: renderEvidenceContent,
     evidenceViewerOptions: evidenceViewerOptions,
     loadEvidenceViewerManifest: loadEvidenceViewerManifest,
