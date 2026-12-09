@@ -2840,7 +2840,8 @@ class AgentBrowserScanner:
         except Exception as exc:
             result.error = str(exc)
             if self._harness:
-                self._record_episode_outcome(None, 0, error=result.error)
+                # detail には例外の型名だけを残す（生メッセージはローカルパス等を含みうる）
+                self._record_episode_outcome(None, 0, error=type(exc).__name__)
                 # probe 後の verifier/reviewer 例外でも、atomic checkpoint 済みの
                 # 仮説を evidence/reproduction package から失わない。
                 result.findings = [

@@ -12,6 +12,7 @@ import ipaddress
 import json
 import os
 import re
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
@@ -234,8 +235,21 @@ class AgentExperienceMemory:
         return self.target.records + self.strategy.records
 
     def _load(self) -> None:
+        target, strategy, foreign = self._read_file(self.load_notes)
+        self.target.records.extend(target)
+        self.strategy.records.extend(strategy)
+        self._foreign.extend(foreign)
+        self._apply_retention()
+
+    def _read_file(
+        self, notes: list[str],
+    ) -> tuple[list[ExperienceRecord], list[ExperienceRecord], list[tuple[float, str]]]:
+        """ファイルを上限付きで読み、(自 scope の行, strategy の行, 別 scope の生の行) を返す。"""
+        target: list[ExperienceRecord] = []
+        strategy: list[ExperienceRecord] = []
+        foreign: list[tuple[float, str]] = []
         if not self.path.exists():
-            return
+            return target, strategy, foreign
         try:
             with self.path.open("rb") as stream:
                 size = stream.seek(0, os.SEEK_END)
@@ -243,14 +257,14 @@ class AgentExperienceMemory:
                 stream.seek(start)
                 data = stream.read()
         except OSError:
-            return
+            return target, strategy, foreign
         if start:
             # 途中から読んだ先頭の欠けた行は捨てる
             data = data.split(b"\n", 1)[1] if b"\n" in data else b""
-            self.load_notes.append(f"bytes_truncated:{start}")
+            notes.append(f"bytes_truncated:{start}")
         lines = data.decode("utf-8", errors="replace").splitlines()
         if len(lines) > MAX_LOAD_LINES:
-            self.load_notes.append(f"lines_truncated:{len(lines) - MAX_LOAD_LINES}")
+            notes.append(f"lines_truncated:{len(lines) - MAX_LOAD_LINES}")
             lines = lines[-MAX_LOAD_LINES:]
         for line in lines:
             try:
@@ -265,16 +279,29 @@ class AgentExperienceMemory:
                         anonymize_strategy_data(record.metadata)
                     except ValueError:
                         continue
-                    self.strategy.records.append(record)
+                    strategy.append(record)
                 elif record.target_scope_id == self.target_scope_id:
-                    self.target.records.append(record)
+                    target.append(record)
                 else:
-                    self._foreign.append((record.timestamp, line))
+                    foreign.append((record.timestamp, line))
             except (TypeError, ValueError, AttributeError, json.JSONDecodeError):
                 continue
-        self._apply_retention()
+        return target, strategy, foreign
+
+    def _merge_from_disk(self) -> None:
+        """書き換え直前に最新のファイルを読み直し、別プロセスが足した行を取り込む。
+
+        ponytail: 読み直しから置き換えまでの間は排他しない。同じ出力先へ同時に書くと
+        その隙間に書かれた行は失われうる（serve は同時 1 スキャン）。要るならファイルロックを足す。
+        """
+        target, strategy, foreign = self._read_file([])
+        self._foreign[:] = foreign
+        for mine, disk in ((self.target.records, target), (self.strategy.records, strategy)):
+            known = {(r.attempt_id, r.timestamp) for r in mine}
+            mine.extend(r for r in disk if (r.attempt_id, r.timestamp) not in known)
 
     def _append(self, record: ExperienceRecord) -> ExperienceRecord:
+        self._merge_from_disk()
         destination = self.strategy.records if record.tier == "strategy" else self.target.records
         destination.append(record)
         self._apply_retention()
@@ -474,9 +501,11 @@ class AgentExperienceMemory:
             for r in self.records
         ]
         rows.sort(key=lambda item: item[0])
-        tmp = self.path.with_name(self.path.name + ".tmp")
+        # 一時ファイル名は一意にする（同時に書く別プロセスと衝突させない）
+        fd, tmp_name = tempfile.mkstemp(dir=self.root, prefix=self.path.name + ".", suffix=".tmp")
+        tmp = Path(tmp_name)
         try:
-            with tmp.open("w", encoding="utf-8") as stream:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 stream.write("".join(line + "\n" for _, line in rows))
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -577,9 +606,18 @@ def episode_experience(
             "target": str(redact(str(target)))[:200],
             "steps": f"{int(outcome.get('steps_used', 0) or 0)}/{int(outcome.get('step_budget', 0) or 0)}",
             "tools": redact(top_tools),
-            "detail": str(redact(str(outcome.get("detail", ""))))[:200],
+            "detail": _detail_code(outcome.get("detail", "")),
         },
     }
+
+
+_DETAIL_CODE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.:-]{0,79}")
+
+
+def _detail_code(value: Any) -> str:
+    """detail は理由コード・例外の型名だけを残す。それ以外の文字列（生メッセージ）は捨てる。"""
+    text = str(value or "")
+    return text if _DETAIL_CODE_RE.fullmatch(text) else ("other" if text else "")
 
 
 def memory_token_budget(skill_context: str, total: int = AGENT_CONTEXT_TOKEN_BUDGET) -> int:

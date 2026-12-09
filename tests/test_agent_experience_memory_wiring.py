@@ -224,3 +224,88 @@ def test_without_skills_at_least_one_row_fits(tmp_path):
     text = scanner._experience_context(work, "")
     assert HEADER in text and '"attempt_id"' in text
     assert estimate_tokens(text) <= AGENT_CONTEXT_TOKEN_BUDGET
+
+
+LOCAL_PATH = "/Users/alice/Library/Caches/ms-playwright/chromium-1/chrome"
+
+
+def test_exception_message_with_local_path_reaches_neither_file_nor_prompt(tmp_path, monkeypatch):
+    """例外の生メッセージ（ローカルパス）は detail・記憶ファイル・次の prompt に出さない。"""
+    import asyncio
+    import sys
+    import types
+    from unittest.mock import patch
+
+    from tests.fixtures.agent_eval_fake import FakeController
+
+    class _FailingAgent:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def run(self, **_kwargs):
+            raise RuntimeError(f"BrowserType.launch: Executable doesn't exist at {LOCAL_PATH}")
+
+    class _FakeBrowser:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def stop(self):
+            return None
+
+    browser_use = types.ModuleType("browser_use")
+    browser_use.Controller = FakeController
+    browser_use.Agent = _FailingAgent
+    browser_use.Browser = _FakeBrowser
+    browser_use.BrowserSession = _FakeBrowser
+    profile = types.ModuleType("browser_use.browser.profile")
+    profile.BrowserProfile = type("FakeBrowserProfile", (), {"__init__": lambda self, **_kw: None})
+    monkeypatch.setitem(sys.modules, "browser_use", browser_use)
+    monkeypatch.setitem(sys.modules, "browser_use.browser.profile", profile)
+
+    scanner = AgentBrowserScanner(
+        target_url=TARGET, harness_output_dir=tmp_path, checks=["xss"],
+        experience_memory=True, llm_provider="ollama", llm_model="m", agent_vision="off",
+    )
+
+    async def ready(_session):
+        return True
+
+    monkeypatch.setattr(scanner, "_enable_request_scoped_headers", ready)
+    monkeypatch.setattr(scanner, "_enable_agent_network_guard", ready)
+    with patch("wscan.llm_agent_browser.check_agent_config_directory", return_value=(True, "")), \
+            patch("wscan.llm_agent_browser._build_llm", return_value=object()):
+        asyncio.run(scanner.run())
+
+    outcomes = scanner._harness.state.episode_outcomes
+    assert outcomes and outcomes[-1]["detail"] == "RuntimeError"
+    state = json.loads((tmp_path / "agent_state.json").read_text())
+    assert "/Users/alice" not in json.dumps(state["episode_outcomes"])
+    assert "/Users/alice" not in (tmp_path / MEMORY_FILENAME).read_text()
+    work = scanner._harness.enqueue(AgentRole.EXPLORER, TARGET)
+    assert "/Users/alice" not in scanner._build_work_task(work, [])
+
+
+def test_memory_keeps_only_code_like_detail():
+    from wscan.agent_experience_memory import episode_experience
+    raw = episode_experience({"status": "failed", "detail": f"open failed at {LOCAL_PATH}"},
+                             run_id="r", check="", target=TARGET, state="s")
+    code = episode_experience({"status": "failed", "detail": "TimeoutError"},
+                              run_id="r", check="", target=TARGET, state="s")
+    assert raw["metadata"]["detail"] == "other"
+    assert code["metadata"]["detail"] == "TimeoutError"
+
+
+def test_two_writers_on_same_output_keep_each_others_rows(tmp_path):
+    """別プロセス相当の 2 インスタンスが交互に書いても、相手の行を消さない。"""
+    common = dict(run_id="r", work_id="w", state_identity="", agent_version="", tool_version="",
+                  skill_version="", action="a")
+    first = AgentExperienceMemory(tmp_path, target_scope_id="A")
+    second = AgentExperienceMemory(tmp_path, target_scope_id="B")
+    same_scope = AgentExperienceMemory(tmp_path, target_scope_id="A")
+    for i in range(3):
+        first.record(**common, attempt_id=f"a{i}")
+        second.record(**common, attempt_id=f"b{i}")
+        same_scope.record(**common, attempt_id=f"c{i}")
+    ids = {json.loads(x)["attempt_id"] for x in (tmp_path / MEMORY_FILENAME).read_text().splitlines()}
+    assert ids == {f"{p}{i}" for p in "abc" for i in range(3)}
+    assert not list(tmp_path.glob("*.tmp"))
