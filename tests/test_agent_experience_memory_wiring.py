@@ -152,3 +152,75 @@ def test_flag_off_and_minimal_profile_write_nothing(tmp_path):
     assert minimal.experience_memory is False
     _finish_probe(minimal, "xss")
     assert not (tmp_path / "min" / MEMORY_FILENAME).exists()
+
+
+# ── レビュー指摘の回帰 ──────────────────────────────────────────────────────
+
+def test_secret_straddling_truncation_boundary_is_redacted(tmp_path):
+    """200 字の切れ目をまたぐ設定済み秘密も、先頭を残さない（伏せてから切る）。"""
+    scanner = _scanner(tmp_path)
+    _finish_probe(scanner, "xss", error="x" * 190 + SECRET)
+    raw = (tmp_path / MEMORY_FILENAME).read_text()
+    assert SECRET[:6] not in raw
+    work = scanner._harness.enqueue(AgentRole.PROBE_SPECIALIST, TARGET + "x", check_type="xss")
+    assert SECRET[:6] not in scanner._build_work_task(work, [])
+
+    from wscan.agent_experience_memory import episode_experience
+    fields = episode_experience(
+        {"status": "failed", "detail": "y" * 195 + SECRET}, run_id="r", check="xss",
+        target="http://t.test/" + "a" * 180 + SECRET, state="s",
+        redact=lambda v: v.replace(SECRET, "<redacted>") if isinstance(v, str) else v,
+    )
+    assert SECRET[:6] not in json.dumps(fields)
+
+
+def test_record_cap_and_ttl_apply_to_file_and_keep_other_scopes(tmp_path):
+    other = AgentExperienceMemory(tmp_path, target_scope_id="other")
+    other.record(run_id="r", work_id="w", state_identity="", agent_version="", tool_version="",
+                 skill_version="", action="a", attempt_id="foreign")
+    memory = AgentExperienceMemory(tmp_path, target_scope_id="mine", max_records=5,
+                                   retention_ttl_seconds=3600)
+    common = dict(run_id="r", work_id="w", state_identity="", agent_version="", tool_version="",
+                  skill_version="", action="a")
+    memory.record(**common, attempt_id="expired", timestamp=time.time() - 7200)
+    for i in range(20):
+        memory.record(**common, attempt_id=f"a{i}")
+    lines = (tmp_path / MEMORY_FILENAME).read_text().splitlines()
+    ids = [json.loads(x)["attempt_id"] for x in lines]
+    assert "expired" not in ids and "a0" not in ids and "a19" in ids
+    assert "foreign" in ids
+    assert len(lines) == 6  # 自 scope 5 件＋別 scope 1 件
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_oversized_file_is_read_from_tail_with_trace(tmp_path, monkeypatch):
+    import wscan.agent_experience_memory as mem
+    scope = target_scope_for(TARGET)
+    seed = AgentExperienceMemory(tmp_path / "seed", target_scope_id=scope)
+    seed.record(run_id="r", work_id="w", state_identity="", agent_version="", tool_version="",
+                skill_version="", action="a", attempt_id="last")
+    row = (tmp_path / "seed" / MEMORY_FILENAME).read_text()
+    (tmp_path / MEMORY_FILENAME).write_text("x" * 5000 + "\n" + "junk\n" * 50 + row)
+
+    monkeypatch.setattr(mem, "MAX_LOAD_BYTES", len(row) + 60)
+    loaded = AgentExperienceMemory(tmp_path, target_scope_id=scope)
+    assert any(n.startswith("bytes_truncated:") for n in loaded.load_notes)
+    assert [r.attempt_id for r in loaded.records] == ["last"]
+
+    monkeypatch.setattr(mem, "MAX_LOAD_BYTES", 10_000_000)
+    monkeypatch.setattr(mem, "MAX_LOAD_LINES", 3)
+    scanner = _scanner(tmp_path)
+    assert any(n.startswith("agent_memory_truncated:lines_truncated:")
+               for n in scanner._observability_notes)
+    assert [r.attempt_id for r in scanner._experience.records] == ["last"]
+
+
+def test_without_skills_at_least_one_row_fits(tmp_path):
+    scanner = _scanner(tmp_path)
+    # 行の大きさによっては、見出しの見積もり不足で描画後に上限を超え、全行が落ちていた
+    for _ in range(15):
+        _finish_probe(scanner, "xss", error="x" * 60)
+    work = scanner._harness.enqueue(AgentRole.PROBE_SPECIALIST, TARGET + "x", check_type="xss")
+    text = scanner._experience_context(work, "")
+    assert HEADER in text and '"attempt_id"' in text
+    assert estimate_tokens(text) <= AGENT_CONTEXT_TOKEN_BUDGET

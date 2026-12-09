@@ -281,8 +281,8 @@ Bearer/カスタムヘッダは「認証・Cookie」の設定を引き継ぎま�
 「機能フラグ」タブの **Agent 経験記憶**（`/app` の Scan Setup では「AI・自律探索」タブ）は、Agent の各 episode（Explorer・Probe・Verifier など。認証 episode は除く）が終わるたびに、「どの役割・check で何を試し、どう終わったか（完了・失敗・タイムアウト等）と、使った tool の結果」を 1 行の経験として出力先の `agent_experience_memory.jsonl` に残します。同じ対象の次の Explorer・Probe episode と、`--resume` で再開した run では、同じ役割・check の経験を「Past attempts on this target」として参考情報の枠（信頼しないデータ）で LLM に渡します。
 
 - **Agent モードと Hybrid の偵察の機能**です。通常モードの判定には影響せず、Agent の Finding を消したり格下げしたりしません。経験は確証ではなく、ヒントとして渡します。
-- 保存先は Agent の checkpoint（`agent_state.json`）と同じ出力先です。別の出力先の run には持ち越しません。保存前に、設定した認証情報やトークン類を既存の伏字処理で伏せます。1 行の各項目と件数（200 件）に上限があります。
-- 文脈の量は、Agent Skills と合わせて約 600 トークンまでです。skill を優先し、収まらない経験は省いて observability に `agent_memory_trimmed:<役割>:<件数>` を残します。
+- 保存先は Agent の checkpoint（`agent_state.json`）と同じ出力先です。別の出力先の run には持ち越しません。保存前に、設定した認証情報やトークン類を既存の伏字処理で伏せてから各項目を切り詰めます。件数（200 件）と 7 日の保存期間はファイルにも反映し、書き込むたびにファイルを原子的に書き換えます。読み込むファイルが大きすぎる（1 MB または 2000 行を超える）ときは新しい側だけを読み、`agent_memory_truncated:<bytes_truncated|lines_truncated>:<量>` を残します。
+- 文脈の量は、Agent Skills と合わせて約 600 トークンまでです。skill を優先し、描画した長さで数えて収まらない経験は省いて observability に `agent_memory_trimmed:<役割>:<件数>` を残します。
 - 7 日より古い経験、認証情報や LLM の設定が違う run の経験は使いません。ログインが必要な設定で認証を確認できていない episode では経験を載せず、`agent_memory_stale:<役割>:<件数>` を残します。
 - 記憶ファイルが壊れている、書き込めないなどの失敗では Agent を止めず、記憶なしで続けて `agent_memory_error:<open|read|write>:<例外名>` を残します。
 - **既定は off**（`features.agent_experience_memory: false`）です。Runtime Profile が `minimal` なら無効、`experimental` なら有効になります。CLI の補助入口では `agent --experience-memory` で有効にできます。

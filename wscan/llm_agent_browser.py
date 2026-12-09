@@ -1221,6 +1221,9 @@ class AgentBrowserScanner:
             )
         except Exception as exc:
             self._observability_notes.append(f"agent_memory_error:open:{type(exc).__name__}")
+            return
+        # 大きすぎるファイルは新しい側だけ読んだ。痕跡を残す
+        self._observability_notes += [f"agent_memory_truncated:{n}" for n in self._experience.load_notes]
 
     def _remember_episode(self, work, outcome) -> None:
         """EpisodeOutcome と同 episode の tool 結果を経験行として残す（認証 episode は残さない）。"""
@@ -1243,9 +1246,9 @@ class AgentBrowserScanner:
                     f"{i.metadata.name}@{i.metadata.version}"
                     for i in (self._skill_selection.selected if self._skill_selection else ())
                 ),
+                # harness の既存 redaction（設定済み秘密値＋一般パターン）。全文に掛けてから切る
+                redact=harness._sanitize_value,
             )
-            # 秘密は harness の既存 redaction（設定済み秘密値＋一般パターン）を通してから保存する
-            fields["metadata"] = harness._sanitize_value(fields["metadata"])
             memory.record(**fields)
         except Exception as exc:
             self._observability_notes.append(f"agent_memory_error:write:{type(exc).__name__}")
@@ -1257,7 +1260,7 @@ class AgentBrowserScanner:
             return ""
         from wscan.agent_experience_memory import (
             AGENT_CONTEXT_TOKEN_BUDGET, CONTEXT_FIELDS, WorkItem as MemoryWorkItem,
-            estimate_tokens, memory_token_budget, render_memory_context, target_scope_for,
+            fit_memory_context, memory_token_budget, target_scope_for,
         )
         try:
             auth = self._auth_verification
@@ -1275,12 +1278,11 @@ class AgentBrowserScanner:
                 auth_expired=needs_auth and (auth is None or auth.status != "verified"),
                 fields=CONTEXT_FIELDS,
             )
-            text, stale = render_memory_context(summary)
-            if text and estimate_tokens(skill_context) + estimate_tokens(text) > AGENT_CONTEXT_TOKEN_BUDGET:
-                self._observability_notes.append(f"agent_memory_trimmed:{work.role.value}:all")
-                return ""
-            if summary.omitted:
-                self._observability_notes.append(f"agent_memory_trimmed:{work.role.value}:{summary.omitted}")
+            # 描画後の長さで数え、skill と合わせて上限に収まるまで行を減らす
+            text, stale, cut = fit_memory_context(summary, skill_context, AGENT_CONTEXT_TOKEN_BUDGET)
+            trimmed = summary.omitted + cut
+            if trimmed:
+                self._observability_notes.append(f"agent_memory_trimmed:{work.role.value}:{trimmed}")
             if stale:
                 self._observability_notes.append(f"agent_memory_stale:{work.role.value}:{stale}")
             return text
