@@ -209,6 +209,7 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
     cfg["auto_spa_crawl"]          = bool(f.get("auto_spa_crawl",   True))
     cfg["interactive_crawl_review"] = bool(f.get("interactive_crawl_review", False))
     cfg["agent_jit_context"]       = bool(f.get("agent_jit_context", False))
+    cfg["agent_experience_memory"] = bool(f.get("agent_experience_memory", False))
     cfg["agent_grounding_tools"]   = bool(f.get("agent_grounding_tools", True))
 
     cfg["learning_file"]           = str(le.get("file", "") or "")
@@ -2042,6 +2043,11 @@ Examples:
         help="Agent の JIT コンテキストと構造化ノートを有効化（最小の高signal証拠のみを上限付きで供給）",
     )
     agent.add_argument(
+        "--experience-memory", "--agent-experience-memory", dest="agent_experience_memory",
+        action="store_true", default=_CFG.get("agent_experience_memory", False),
+        help="Agent の経験記憶を有効化（同じ出力先の過去 episode の結果を参考情報として文脈へ載せ、--resume で引き継ぐ）",
+    )
+    agent.add_argument(
         "--grounding-tools", dest="agent_grounding_tools", action=argparse.BooleanOptionalAction,
         default=_CFG.get("agent_grounding_tools", True),
         help="Agent に決定論の確認ツール（注入オラクル・JS 静的解析・バイパス変種・技術特定）を渡す"
@@ -2615,6 +2621,7 @@ async def run_agent(args):
             resume=getattr(args, "resume", False),
             proxy=getattr(args, "proxy", "") or "",
             agent_jit_context=getattr(args, "agent_jit_context", _CFG.get("agent_jit_context", False)),
+            agent_experience_memory=getattr(args, "agent_experience_memory", _CFG.get("agent_experience_memory", False)),
             grounding_tools=getattr(args, "agent_grounding_tools", _CFG.get("agent_grounding_tools", True)),
             runtime_profile=getattr(args, "agent_runtime_profile", _CFG.get("agent_runtime_profile", "standard")),
         )
@@ -2661,6 +2668,7 @@ async def run_agent(args):
                 resume=getattr(args, "resume", False),
                 proxy=getattr(args, "proxy", "") or "",
                 agent_jit_context=getattr(args, "agent_jit_context", _CFG.get("agent_jit_context", False)),
+                agent_experience_memory=getattr(args, "agent_experience_memory", _CFG.get("agent_experience_memory", False)),
                 grounding_tools=getattr(args, "agent_grounding_tools", _CFG.get("agent_grounding_tools", True)),
                 runtime_profile=getattr(args, "agent_runtime_profile", _CFG.get("agent_runtime_profile", "standard")),
             )
@@ -3726,6 +3734,7 @@ async def run_serve(args):
             "tls_verify": _CFG.get("tls_verify", False),
             "allow_state_changing_probes": _CFG.get("allow_state_changing_probes", False),
             "agent_jit_context": _CFG.get("agent_jit_context", False),
+            "agent_experience_memory": _CFG.get("agent_experience_memory", False),
             "agent_grounding_tools": _CFG.get("agent_grounding_tools", True),
         },
     }
@@ -3892,6 +3901,7 @@ async def run_serve(args):
                     storage_state=cfg.get("storage_state", "") or "",
                     proxy=cfg.get("proxy", "") or "",
                     agent_jit_context=bool(cfg.get("agent_jit_context", _CFG.get("agent_jit_context", False))),
+                    agent_experience_memory=bool(cfg.get("agent_experience_memory", _CFG.get("agent_experience_memory", False))),
                     grounding_tools=bool(cfg.get("agent_grounding_tools", _CFG.get("agent_grounding_tools", True))),
                     runtime_profile=cfg.get("agent_runtime_profile") or _CFG.get("agent_runtime_profile", "standard"),
                 )
@@ -4014,6 +4024,7 @@ async def run_serve(args):
                     storage_state=cfg.get("storage_state", "") or "",
                     proxy=cfg.get("proxy", "") or "",
                     agent_jit_context=bool(cfg.get("agent_jit_context", _CFG.get("agent_jit_context", False))),
+                    agent_experience_memory=bool(cfg.get("agent_experience_memory", _CFG.get("agent_experience_memory", False))),
                     grounding_tools=bool(cfg.get("agent_grounding_tools", _CFG.get("agent_grounding_tools", True))),
                     runtime_profile=cfg.get("agent_runtime_profile") or _CFG.get("agent_runtime_profile", "standard"),
                 )

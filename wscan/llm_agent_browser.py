@@ -964,6 +964,7 @@ class AgentBrowserScanner:
         information_gain_shadow: bool = False,
         grounding_tools: bool = False,
         runtime_profile: str = "standard",
+        experience_memory: bool = False,
     ):
         # CDP / SecurityWatchdog が scheme 無し URL を拒否するため補完する。
         raw_target_url = str(target_url or "").strip()
@@ -984,7 +985,9 @@ class AgentBrowserScanner:
             self.runtime_profile, grounding_tools=self.grounding_tools,
             agent_jit_context=self.agent_jit_context,
             information_gain_shadow=self.information_gain_shadow, max_steps=max_steps,
+            experience_memory=experience_memory,
         )
+        self.experience_memory = _effective["experience_memory"]
         self.grounding_tools = _effective["grounding_tools"]
         self.agent_jit_context = _effective["agent_jit_context"]
         self.information_gain_shadow = _effective["information_gain_shadow"]
@@ -1088,6 +1091,8 @@ class AgentBrowserScanner:
         # skill 選択（_select_skills で決まる。無ければ文脈へ何も足さない）
         self._skill_selection = None
         self._skill_context = ""
+        # 経験記憶（experience_memory 有効かつ harness 出力先があるときだけ開く）
+        self._experience = None
         self._network_guard_policy = ScopePolicy(
             target_urls=tuple(self.target_urls), access_urls=tuple(self.access_urls),
             exclude_urls=tuple(self.exclude_urls), login_url=self.login_url,
@@ -1184,7 +1189,7 @@ class AgentBrowserScanner:
             steps_used=steps_used,
             step_budget=episode_budget,
         )
-        harness.record_episode_outcome(EpisodeOutcome(
+        outcome = harness.record_episode_outcome(EpisodeOutcome(
             episode_id=self._active_episode_id,
             work_id=work.work_id,
             role=work.role.value,
@@ -1195,6 +1200,95 @@ class AgentBrowserScanner:
             evidence_refs=tuple(work.evidence_ids),
             detail=error,
         ))
+        self._remember_episode(work, outcome)
+
+    def _open_experience_memory(self) -> None:
+        """同じ出力先（--resume で再利用する checkpoint と同じ場所）の経験記憶を開く。
+
+        失敗しても Agent は記憶無しで続行し、理由だけを observability に残す。
+        """
+        if not (self.experience_memory and self._harness and self.harness_output_dir):
+            return
+        from wscan.agent_experience_memory import (
+            EXPERIENCE_MAX_RECORDS, EXPERIENCE_RETENTION_SECONDS, AgentExperienceMemory, target_scope_for,
+        )
+        try:
+            self._experience = AgentExperienceMemory(
+                self.harness_output_dir,
+                target_scope_id=target_scope_for(self.target_url),
+                retention_ttl_seconds=EXPERIENCE_RETENTION_SECONDS,
+                max_records=EXPERIENCE_MAX_RECORDS,
+            )
+        except Exception as exc:
+            self._observability_notes.append(f"agent_memory_error:open:{type(exc).__name__}")
+            return
+        # 大きすぎるファイルは新しい側だけ読んだ。痕跡を残す
+        self._observability_notes += [f"agent_memory_truncated:{n}" for n in self._experience.load_notes]
+
+    def _remember_episode(self, work, outcome) -> None:
+        """EpisodeOutcome と同 episode の tool 結果を経験行として残す（認証 episode は残さない）。"""
+        memory, harness = self._experience, self._harness
+        if memory is None or harness is None or work.role == AgentRole.AUTHENTICATOR:
+            return
+        from wscan import __version__ as wscan_version
+        from wscan.agent_experience_memory import episode_experience
+        try:
+            fields = episode_experience(
+                outcome.to_dict(),
+                run_id=harness.state.run_id,
+                check=work.check_type,
+                target=_agent_network_safe_url(work.target),
+                state=self._auth_context_hash(),
+                tool_statuses=harness.episode_tool_statuses.get(outcome.episode_id, ()),
+                agent_version=wscan_version,
+                tool_version=self.runtime_profile,
+                skill_version=",".join(
+                    f"{i.metadata.name}@{i.metadata.version}"
+                    for i in (self._skill_selection.selected if self._skill_selection else ())
+                ),
+                # harness の既存 redaction（設定済み秘密値＋一般パターン）。全文に掛けてから切る
+                redact=harness._sanitize_value,
+            )
+            memory.record(**fields)
+        except Exception as exc:
+            self._observability_notes.append(f"agent_memory_error:write:{type(exc).__name__}")
+
+    def _experience_context(self, work, skill_context: str) -> str:
+        """関係する過去の経験を、skill と合わせた予算内で untrusted として文脈に載せる。"""
+        memory = self._experience
+        if memory is None:
+            return ""
+        from wscan.agent_experience_memory import (
+            AGENT_CONTEXT_TOKEN_BUDGET, CONTEXT_FIELDS, WorkItem as MemoryWorkItem,
+            fit_memory_context, memory_token_budget, target_scope_for,
+        )
+        try:
+            auth = self._auth_verification
+            needs_auth = bool(self.login_url and (
+                self.auth_user or self.auth_pass or self.totp_secret or self.storage_state
+            ))
+            summary = memory.retrieve(
+                MemoryWorkItem(
+                    role=work.role.value, state=self._auth_context_hash(),
+                    check=work.check_type, transport="browser",
+                    target_scope_id=target_scope_for(self.target_url),
+                ),
+                token_budget=memory_token_budget(skill_context),
+                # ログインを要するのに認証が確認できていない episode では、過去の経験を載せない
+                auth_expired=needs_auth and (auth is None or auth.status != "verified"),
+                fields=CONTEXT_FIELDS,
+            )
+            # 描画後の長さで数え、skill と合わせて上限に収まるまで行を減らす
+            text, stale, cut = fit_memory_context(summary, skill_context, AGENT_CONTEXT_TOKEN_BUDGET)
+            trimmed = summary.omitted + cut
+            if trimmed:
+                self._observability_notes.append(f"agent_memory_trimmed:{work.role.value}:{trimmed}")
+            if stale:
+                self._observability_notes.append(f"agent_memory_stale:{work.role.value}:{stale}")
+            return text
+        except Exception as exc:
+            self._observability_notes.append(f"agent_memory_error:read:{type(exc).__name__}")
+            return ""
 
     def _record_grounding_result(self, tool_name: str, args: dict, result) -> None:
         """grounding ツールの実行を型付きで残し、攻撃対象 URL 上で confirm_injection が
@@ -2182,6 +2276,7 @@ class AgentBrowserScanner:
                     self._enqueue_work(AgentRole.AUTHENTICATOR, self.login_url)
                 self._enqueue_work(AgentRole.EXPLORER, self.target_url)
 
+        self._open_experience_memory()
         await self._select_skills()
         task = (self._build_recon_task() if self.recon_mode else self._build_task()) + self._skill_context
         browser = None
@@ -2745,7 +2840,8 @@ class AgentBrowserScanner:
         except Exception as exc:
             result.error = str(exc)
             if self._harness:
-                self._record_episode_outcome(None, 0, error=result.error)
+                # detail には例外の型名だけを残す（生メッセージはローカルパス等を含みうる）
+                self._record_episode_outcome(None, 0, error=type(exc).__name__)
                 # probe 後の verifier/reviewer 例外でも、atomic checkpoint 済みの
                 # 仮説を evidence/reproduction package から失わない。
                 result.findings = [
@@ -3117,9 +3213,10 @@ class AgentBrowserScanner:
                 "and client-side routes. Do not claim coverage complete while any discovered "
                 "link or input remains unvisited. Output EXPLORATION COMPLETE only after the "
                 "reachable frontier is empty."
-            ) + self._skill_context + jit_suffix
+            ) + self._skill_context + self._experience_context(work, self._skill_context) + jit_suffix
         if work.role == AgentRole.PROBE_SPECIALIST:
             target = self._work_target(work)
+            skills = self._skill_context_for(work.check_type)
             return (
                 f"Act only as the {work.check_type} probe specialist for {_agent_prompt_url(target)}. "
                 f"Navigate there and test every form field and URL parameter on that page for "
@@ -3127,7 +3224,7 @@ class AgentBrowserScanner:
                 "Report only directly observed hypotheses using the required nonce block. "
                 "Do not explore unrelated pages and do not test another vulnerability class. "
                 "Output PROBE COMPLETE only after every input on this page has a recorded result."
-            ) + self._skill_context_for(work.check_type) + jit_suffix
+            ) + skills + self._experience_context(work, skills) + jit_suffix
         if work.role == AgentRole.VERIFIER:
             candidate = self._candidate_for_work(work)
             candidate_json = json.dumps(

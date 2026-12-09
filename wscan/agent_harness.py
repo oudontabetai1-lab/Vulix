@@ -367,15 +367,16 @@ class RuntimeProfileSpec:
     jit_context: bool | None
     information_gain_shadow: bool | None
     max_steps_cap: int = 0  # 0 = 上限なし
+    experience_memory: bool | None = None
 
 
 RUNTIME_PROFILES: dict[RuntimeProfile, RuntimeProfileSpec] = {
     # 実験機能をすべて外し、budget をダッシュボード既定（50）までに抑える。
-    RuntimeProfile.MINIMAL: RuntimeProfileSpec(False, False, False, max_steps_cap=50),
+    RuntimeProfile.MINIMAL: RuntimeProfileSpec(False, False, False, max_steps_cap=50, experience_memory=False),
     # 既定。従来どおり各フラグの設定値をそのまま使う（挙動を変えない）。
     RuntimeProfile.STANDARD: RuntimeProfileSpec(None, None, None),
     # 実験機能をすべて有効にする（A/B 評価用）。
-    RuntimeProfile.EXPERIMENTAL: RuntimeProfileSpec(True, True, True),
+    RuntimeProfile.EXPERIMENTAL: RuntimeProfileSpec(True, True, True, experience_memory=True),
 }
 
 
@@ -398,6 +399,7 @@ def resolve_runtime_options(
     agent_jit_context: bool,
     information_gain_shadow: bool,
     max_steps: int,
+    experience_memory: bool = False,
 ) -> dict:
     """profile を設定値へ適用した実効値を返す（純粋）。"""
     spec = RUNTIME_PROFILES[parse_runtime_profile(profile)]
@@ -413,6 +415,7 @@ def resolve_runtime_options(
         "agent_jit_context": pick(spec.jit_context, agent_jit_context),
         "information_gain_shadow": pick(spec.information_gain_shadow, information_gain_shadow),
         "max_steps": steps,
+        "experience_memory": pick(spec.experience_memory, experience_memory),
     }
 
 
@@ -933,6 +936,7 @@ class AgentHarness:
         self._last_episode_id = None
         self._same_signature_count = 0
         self._episode_local_steps: dict[str, int] = {}
+        self.episode_tool_statuses: dict[str, list[str]] = {}
         self._authorized_deterministic_candidate: str | None = None
         self._evidence_failed = False
         self._secret_values = tuple(sorted(
@@ -1765,6 +1769,10 @@ class AgentHarness:
             evidence_refs=tuple(str(x) for x in evidence_refs if str(x)),
         )
         self._append_jsonl(self.tool_calls_path, result.to_dict())
+        # 経験記憶用に episode ごとの「tool:status」を保持する（process 内のみ・上限付き）
+        statuses = self.episode_tool_statuses.setdefault(invocation.episode_id, [])
+        if len(statuses) < 50:
+            statuses.append(f"{result.tool_name}:{result.status.value}")
         return result
 
     def record_skill_selection(self, summary: dict) -> dict:

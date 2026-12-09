@@ -9,3 +9,4 @@ tests/test_agent_harness.py # synthetic Agent harness state, budget, resume and 
 tests/test_agent_supervisor_integration.py # Agent role supervisor with fake browser-use (no browser, no network, no fixture app); no scan
 tests/test_agent_runtime_profile.py # synthetic Agent runtime profile, typed tool results and completion gate (tmp_path only); no scan
 tests/test_agent_skills_wiring.py # synthetic Agent skill selection, tool permission, audit record and API shape (tmp_path, fake monitor, TestClient); no scan
+tests/test_agent_experience_memory_wiring.py # synthetic Agent experience memory write/read/resume/redaction/budget wiring (tmp_path, no LLM, no browser); no scan
