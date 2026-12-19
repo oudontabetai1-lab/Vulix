@@ -1051,6 +1051,8 @@ class ScanEngine:
         # ①: SPA crawl enhancement
         spa_crawl: bool = False,
         auto_spa_crawl: bool = True,
+        # 常時受動観測（既定 false / fail closed）
+        passive_observation: bool | dict = False,
         # ハイブリッドモード: Agent偵察で発見したURLをクロールのシードに使う
         seed_urls: Optional[list] = None,
         handoff_cookies: Optional[list] = None,
@@ -1163,6 +1165,8 @@ class ScanEngine:
         # ①: SPA crawl
         self.spa_crawl = spa_crawl
         self.auto_spa_crawl = auto_spa_crawl
+        self.passive_observation = passive_observation
+        self.observation_pipeline = None
         self.detected_spa = None
         # 自動検出で spa_crawl を有効化したか（明示 --spa-crawl と区別）。
         # 自動有効化時はクリック探索を read-only 運用にし、状態変更しうる操作は
@@ -1535,6 +1539,32 @@ class ScanEngine:
         # SPA モード時は navigate() 成功後に描画確定待ち(settle_spa)を行う。crawl だけ
         # でなく attack フェーズの navigate でも待つことで、非同期描画フォームの取りこぼしを防ぐ。
         self._browser.spa_settle = bool(self.spa_crawl)
+        # 常時受動観測の配線（既定 off / fail closed）。有効時は明示スコープのみ受動記録し、
+        # 通信処理から分離された非同期パイプラインへ投入する（再送なし）。
+        if self.passive_observation:
+            from .passive_observation import ObservationConfig, PassiveObservationPipeline
+            if isinstance(self.passive_observation, dict):
+                obs_raw = dict(self.passive_observation)
+                obs_raw.setdefault("enabled", True)
+            else:
+                obs_raw = {"enabled": bool(self.passive_observation)}
+            obs_raw.setdefault("target_urls", list(self.target_urls or ([self.target_url] if self.target_url else [])))
+            obs_raw.setdefault("access_urls", list(self.access_urls or []))
+            obs_raw.setdefault("exclude_urls", list(self.exclude_urls or []))
+            obs_raw.setdefault("scan_id", str(self.output_dir.name if self.output_dir else ""))
+            obs_cfg = ObservationConfig.from_mapping(obs_raw)
+            if self.monitor is not None and getattr(self.monitor, "observation_pipeline", None) is not None:
+                self.observation_pipeline = self.monitor.observation_pipeline
+                self.observation_pipeline.configure(obs_cfg)
+            else:
+                self.observation_pipeline = PassiveObservationPipeline(
+                    obs_cfg,
+                    tls_config=self.tls_config,
+                    audit_logger=self.request_logger,
+                )
+            self._browser.network.observation_pipeline = self.observation_pipeline
+            if self.request_logger is not None:
+                self.request_logger.observation_pipeline = self.observation_pipeline
         # When the refresh task fetches a new token, push it into the browser
         # context so crawled pages immediately use the rotated header.
         async def _propagate_headers(new_headers: dict):
@@ -4151,6 +4181,8 @@ class ScanEngine:
         try:
             await self._browser.init()
             self._browser_ready = True  # init 成功後のみ browser 前提を「充足」とみなす
+            if self.observation_pipeline is not None:
+                await self.observation_pipeline.start()
             # coverage の blocked カウンタ用 origin フィルタは、pre-auth ログインフロー等の
             # 最初のトラフィックより前に main browser へ設定する。
             _configure_network_coverage_hosts(
@@ -4359,6 +4391,11 @@ class ScanEngine:
                     await self.header_manager.stop_background_refresh()
                 except Exception:
                     pass
+                if self.observation_pipeline is not None:
+                    try:
+                        await self.observation_pipeline.stop()
+                    except Exception:
+                        pass
                 try:
                     await self._browser.close()
                 finally:

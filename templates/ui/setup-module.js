@@ -434,6 +434,7 @@
     'toggles.spa_crawl': 'crawl',
     'toggles.auto_spa_crawl': 'crawl',
     'toggles.interactive_crawl_review': 'crawl',
+    'toggles.passive_observation': 'crawl',
 
     // Tab 2: checks
     'checks': 'checks',
@@ -537,6 +538,7 @@
     'exclude_urls', 'exclude_fields', 'manual_crawl_file', 'proxy_export_file',
     'toggles.enable_sitemap_crawl', 'toggles.spa_crawl',
     'toggles.auto_spa_crawl', 'toggles.interactive_crawl_review',
+    'toggles.passive_observation',
 
     // Checks tab advanced
     'state_profile', 'allow_state_changing_probes', 'toggles.allow_state_changing_probes',
@@ -1062,6 +1064,7 @@
         allow_state_changing_probes: Boolean(toggles.allow_state_changing_probes),
         spa_crawl: Boolean(toggles.spa_crawl),
         auto_spa_crawl: Boolean(toggles.auto_spa_crawl),
+        passive_observation: Boolean(toggles.passive_observation),
         enable_sitemap_crawl: Boolean(toggles.enable_sitemap_crawl),
         proxy: getVal('cfgProxy').trim(),
         tls_client_cert: getVal('cfgTlsClientCert').trim(),
@@ -1145,6 +1148,7 @@
       low_priv_cookies: getVal('cfgLowPrivCookies').trim(),
       interactive_plan: Boolean(toggles.interactive_plan),
       interactive_crawl_review: Boolean(toggles.interactive_crawl_review),
+      passive_observation: Boolean(toggles.passive_observation),
       allow_state_changing_probes: Boolean(toggles.allow_state_changing_probes),
       spa_crawl: Boolean(toggles.spa_crawl),
       auto_spa_crawl: Boolean(toggles.auto_spa_crawl),

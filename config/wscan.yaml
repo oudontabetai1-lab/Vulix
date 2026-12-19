@@ -296,6 +296,10 @@ features:
   # 巡回完了後に画面一覧を確認し、手動巡回や追加URLで再巡回できるようにするか
   interactive_crawl_review: false
 
+  # 常時受動観測（手動ブラウザ・Proxy・既存 Scanner の通信を共通 Envelope で受動記録）。
+  # 既定 false（fail closed: 明示された対象だけを記録し、観測目的の再送は行わない）。
+  passive_observation: false
+
   # EOL(サポート終了)コンポーネント検査。Server/X-Powered-By 等のバナーから製品+バージョンを
   # 抽出し、無料の endoflife.date API へ照会して EOL を検出する。**既定 off**（有効時のみ
   # スキャン中に外部 API へ製品名を送信する＝ネット非依存でなくなるため opt-in）。

@@ -208,6 +208,7 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
     cfg["spa_crawl"]               = bool(f.get("spa_crawl",        False))
     cfg["auto_spa_crawl"]          = bool(f.get("auto_spa_crawl",   True))
     cfg["interactive_crawl_review"] = bool(f.get("interactive_crawl_review", False))
+    cfg["passive_observation"]     = bool(f.get("passive_observation", False))
     cfg["agent_jit_context"]       = bool(f.get("agent_jit_context", False))
     cfg["agent_experience_memory"] = bool(f.get("agent_experience_memory", False))
     cfg["agent_grounding_tools"]   = bool(f.get("agent_grounding_tools", True))
@@ -1845,6 +1846,14 @@ Examples:
             "enablement. Explicit --spa-crawl remains enabled."
         ),
     )
+    scan.add_argument(
+        "--passive-observation", action="store_true",
+        default=_CFG.get("passive_observation", False),
+        help=(
+            "Enable passive observation envelope pipeline for configured scope "
+            "(fail closed by default; never resends requests)."
+        ),
+    )
 
     # I: Diff scan — previous output directory
     scan.add_argument(
@@ -3292,6 +3301,7 @@ async def run_scan(args):
             # ①: SPA crawl
             spa_crawl=getattr(args, "spa_crawl", False),
             auto_spa_crawl=getattr(args, "auto_spa_crawl", True),
+            passive_observation=getattr(args, "passive_observation", False),
             # I: 差分スキャン
             previous_scan_dir=getattr(args, "previous_scan", None),
             # N: リクエストレート制御
@@ -3526,6 +3536,7 @@ def _build_default_scan_cfg(cfg_dict=None) -> dict:
             "spa_crawl": c.get("spa_crawl", False),
             "auto_spa_crawl": c.get("auto_spa_crawl", True),
             "interactive_crawl_review": c.get("interactive_crawl_review", False),
+            "passive_observation": c.get("passive_observation", False),
             "ctf_mode": c.get("ctf_mode", False),
             "tls_verify": c.get("tls_verify", False),
             "allow_state_changing_probes": c.get("allow_state_changing_probes", False),
@@ -3730,6 +3741,7 @@ async def run_serve(args):
             "spa_crawl": _CFG.get("spa_crawl", False),
             "auto_spa_crawl": _CFG.get("auto_spa_crawl", True),
             "interactive_crawl_review": _CFG.get("interactive_crawl_review", False),
+            "passive_observation": _CFG.get("passive_observation", False),
             "ctf_mode": _CFG.get("ctf_mode", False),
             "tls_verify": _CFG.get("tls_verify", False),
             "allow_state_changing_probes": _CFG.get("allow_state_changing_probes", False),
@@ -4203,6 +4215,12 @@ async def run_serve(args):
                     cfg.get(
                         "auto_spa_crawl",
                         _CFG.get("auto_spa_crawl", True),
+                    )
+                ),
+                passive_observation=bool(
+                    cfg.get(
+                        "passive_observation",
+                        _CFG.get("passive_observation", False),
                     )
                 ),
                 fast_mode=bool(cfg.get("fast_mode", False)),

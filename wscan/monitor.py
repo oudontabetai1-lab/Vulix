@@ -378,6 +378,9 @@ class MonitorServer:
         # Optional RequestLogger (set by ScanEngine). Persists tested payloads
         # to payloads.jsonl alongside the HTTP request audit log.
         self.request_logger = None
+        # 常時受動観測パイプライン（既定は無効・fail closed。明示設定時のみ記録）。
+        from wscan.passive_observation import ObservationConfig, PassiveObservationPipeline
+        self.observation_pipeline = PassiveObservationPipeline(ObservationConfig(enabled=False))
 
     # ------------------------------------------------------------------
     # Authentication helpers
@@ -1383,6 +1386,60 @@ class MonitorServer:
             res["reason"] = "アクティブなスキャンまたは対象スキャンが指定されていません"
             return JSONResponse(res, status_code=200)
 
+        @app.get("/api/v1/observation/status")
+        async def api_observation_status():
+            """常時受動観測パイプラインの設定・統計・知識サマリを返す（LLM 非依存）。"""
+            return JSONResponse(self.observation_pipeline.status())
+
+        @app.post("/api/v1/observation/config")
+        async def api_observation_config(request: Request):
+            """検査単位の受動観測設定（ON/OFF・停止・範囲・保持）を更新する。"""
+            try:
+                body = await request.json()
+            except Exception:
+                return JSONResponse({"error": "Invalid JSON"}, status_code=400)
+            if not isinstance(body, dict):
+                return JSONResponse({"error": "JSON object required"}, status_code=400)
+            from wscan.passive_observation import ObservationConfig
+            merged = self.observation_pipeline.config.to_public_dict()
+            # 既存スコープの元 URL を保持しつつ差分適用
+            merged["target_urls"] = list(self.observation_pipeline.config.target_urls)
+            merged["access_urls"] = list(self.observation_pipeline.config.access_urls)
+            merged["exclude_urls"] = list(self.observation_pipeline.config.exclude_urls)
+            for k in (
+                "enabled", "paused", "sources", "target_urls", "access_urls", "exclude_urls",
+                "retention_max_events", "retention_ttl_seconds", "persist_to_audit_log",
+                "capture_bodies", "max_body_preview_chars", "scan_id", "session_id",
+            ):
+                if k in body:
+                    merged[k] = body[k]
+            cfg = ObservationConfig.from_mapping(merged)
+            self.observation_pipeline.configure(cfg)
+            if cfg.enabled and not cfg.paused:
+                await self.observation_pipeline.start()
+            elif not cfg.enabled:
+                await self.observation_pipeline.stop()
+            return JSONResponse(self.observation_pipeline.status())
+
+        @app.post("/api/v1/observation/purge")
+        async def api_observation_purge(request: Request):
+            """保持中の受動観測イベントを削除する。"""
+            body = {}
+            try:
+                parsed = await request.json()
+                if isinstance(parsed, dict):
+                    body = parsed
+            except Exception:
+                pass
+            scan_id = str(body.get("scan_id") or "").strip()
+            older_than = body.get("older_than")
+            try:
+                older_val = float(older_than) if older_than is not None else None
+            except (TypeError, ValueError):
+                return JSONResponse({"error": "invalid older_than"}, status_code=400)
+            removed = self.observation_pipeline.purge(scan_id=scan_id, older_than=older_val)
+            return JSONResponse({"removed": removed, "status": self.observation_pipeline.status()})
+
         @app.post("/api/v1/manual-crawl/start")
         async def api_manual_crawl_start(request: Request):
             """Start a visible manual crawl recorder."""
@@ -1412,6 +1469,7 @@ class MonitorServer:
                         status_code=409,
                     )
                 self.manual_crawl_session = ManualCrawlSession()
+                self.manual_crawl_session.observation_pipeline = self.observation_pipeline
                 status = await self.manual_crawl_session.start(
                     start_url=url,
                     output_path=output_path,

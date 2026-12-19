@@ -544,7 +544,7 @@ def thumbnail_clip(metrics: Any, default_width: int, default_height: int,
 class ManualCrawlSession:
     """Stateful visible-browser recorder used by CLI and dashboard APIs."""
 
-    def __init__(self) -> None:
+    def __init__(self, observation_pipeline=None) -> None:
         self.start_url = ""
         # 遅延 origin 昇格を採用してよい唯一のページ（起動時ナビゲーションのページ）。
         self._origin_page = None
@@ -560,6 +560,7 @@ class ManualCrawlSession:
         self.forms_by_url: dict[str, list[dict]] = {}
         self.cookies: list[dict] = []
         self.last_error = ""
+        self.observation_pipeline = observation_pipeline
 
         self._pw = None
         self._browser = None
@@ -853,6 +854,13 @@ class ManualCrawlSession:
                 # artifact に残さない。requestfinished と同じ same-origin 判定を記録前に適用。
                 if _same_origin(page.url, self.start_url):
                     self._record_url(page.url, "navigate")
+                    self._emit_passive_observation(
+                        event_kind="navigation",
+                        url=page.url,
+                        method="GET",
+                        action_type="navigate",
+                        action_target="main_frame",
+                    )
                     # 背景タブ（非アクティブ）でも same-origin なら form を snapshot する。active のみだと、
                     # 別 popup がアクティブな間に背景タブが新フォームを読み、そのまま停止すると
                     # forms_by_url に構造が残らず URL だけ保存される。
@@ -864,6 +872,13 @@ class ManualCrawlSession:
                 url = request.url.split("#")[0]
                 if _same_origin(url, self.start_url):
                     self._record_url(url, "request")
+                    self._emit_passive_observation(
+                        event_kind="http_exchange",
+                        url=url,
+                        method=getattr(request, "method", "GET") or "GET",
+                        request_headers=getattr(request, "headers", None) or {},
+                        capture_id=f"mc_{id(request)}",
+                    )
 
         page.on("framenavigated", on_navigate)
         page.on("requestfinished", on_request_finished)
@@ -1593,6 +1608,41 @@ class ManualCrawlSession:
         url = url or ""
         return url.startswith(("http://", "https://")) and not _same_origin(url, self.start_url)
 
+    def _emit_passive_observation(
+        self,
+        *,
+        event_kind: str,
+        url: str,
+        method: str = "GET",
+        status: int | None = None,
+        request_headers: dict | None = None,
+        response_headers: dict | None = None,
+        action_type: str = "",
+        action_target: str = "",
+        capture_id: str = "",
+    ) -> None:
+        """手動ブラウザの受動イベントを共通パイプラインへノンブロッキング投入する（再送なし）。"""
+        pipeline = self.observation_pipeline
+        if pipeline is None:
+            return
+        try:
+            from .passive_observation import from_manual_crawl_event
+            pipeline.ingest(
+                from_manual_crawl_event(
+                    event_kind=event_kind,
+                    url=url,
+                    method=method,
+                    status=status,
+                    request_headers=request_headers,
+                    response_headers=response_headers,
+                    action_type=action_type,
+                    action_target=action_target,
+                    capture_id=capture_id,
+                )
+            )
+        except Exception:
+            pass
+
     def _record_fill(self, data: dict) -> None:
         if self._step_out_of_scope(data.get("url", "")):
             return  # cross-origin の入力 step は一切残さない
@@ -1605,6 +1655,13 @@ class ManualCrawlSession:
             "ts": time.time(),
         }
         self.steps.append(step)
+        self._emit_passive_observation(
+            event_kind="browser_action",
+            url=step["url"],
+            method="ACTION",
+            action_type="fill",
+            action_target=step["selector"] or step["name"],
+        )
 
     def _record_click(self, data: dict) -> None:
         if self._step_out_of_scope(data.get("url", "")):
@@ -1621,5 +1678,12 @@ class ManualCrawlSession:
             "ts": time.time(),
         }
         self.steps.append(step)
+        self._emit_passive_observation(
+            event_kind="browser_action",
+            url=step["url"],
+            method="ACTION",
+            action_type="click",
+            action_target=step["selector"],
+        )
         if same_origin_href:
             self._record_url(href, "click")

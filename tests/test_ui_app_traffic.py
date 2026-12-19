@@ -481,3 +481,188 @@ def test_browser_traffic_view_mount_list_and_gating(ui_harness: UIHarness):
     unavail_box = page.locator(".traffic-unavailable-box")
     assert "unavailable" in unavail_box.inner_text().lower() or "利用できません" in unavail_box.inner_text()
     assert "http_requests.jsonl" in unavail_box.inner_text()
+
+
+def test_traffic_view_distinguishes_observation_capture_truncation_missing_and_storage(ui_harness: UIHarness):
+    """Traffic UI が取得済み・欠損・truncation・保存状況を区別して表示する。"""
+    require_browser()
+    scan_obs = "scan_obs_states"
+    scan_dir = ui_harness.output_dir / scan_obs
+    scan_dir.mkdir(parents=True, exist_ok=True)
+    (scan_dir / "report.html").write_text("<html><body>Observation states</body></html>", encoding="utf-8")
+    (scan_dir / "scan_config.json").write_text(json.dumps({"config": {"url": "http://127.0.0.1:9999"}}), encoding="utf-8")
+    (scan_dir / "evidence.json").write_text(
+        json.dumps({"status": "done", "target": "http://127.0.0.1:9999", "findings": []}),
+        encoding="utf-8",
+    )
+
+    records = [
+        {
+            "id": "obs_captured",
+            "method": "GET",
+            "url": "http://127.0.0.1:9999/captured",
+            "source": "manual_browser",
+            "status": 200,
+            "request_headers": {"Accept": "text/html"},
+            "response_headers": {"Content-Type": "text/html"},
+            "response_body": "<html>ok</html>",
+            "ts": 1700000100.0,
+            "observation": {
+                "capture_id": "obs_captured",
+                "source": "manual_browser",
+                "actor": "human",
+                "protocol": "http",
+                "protocol_supported": True,
+                "capture_status": {
+                    "state": "captured",
+                    "request_body_status": "not_applicable",
+                    "response_body_status": "captured",
+                    "missing_fields": [],
+                    "omitted_fields": [],
+                    "truncated_fields": [],
+                    "storage_status": "persisted",
+                },
+            },
+        },
+        {
+            "id": "obs_partial",
+            "method": "POST",
+            "url": "http://127.0.0.1:9999/partial",
+            "source": "proxy",
+            "status": 200,
+            "request_headers": {"Content-Type": "application/json"},
+            "response_headers": {"Content-Type": "application/json"},
+            "ts": 1700000101.0,
+            "observation": {
+                "capture_id": "obs_partial",
+                "source": "proxy",
+                "actor": "proxy",
+                "protocol": "http",
+                "protocol_supported": True,
+                "capture_status": {
+                    "state": "partial",
+                    "request_body_status": "missing",
+                    "response_body_status": "missing",
+                    "missing_fields": ["request_body", "response_body"],
+                    "omitted_fields": [],
+                    "truncated_fields": [],
+                    "storage_status": "persisted",
+                },
+            },
+        },
+        {
+            "id": "obs_truncated",
+            "method": "GET",
+            "url": "http://127.0.0.1:9999/truncated",
+            "source": "scanner",
+            "status": 200,
+            "request_headers": {"Accept": "text/plain"},
+            "response_headers": {"Content-Type": "text/plain"},
+            "response_body": "X" * 400,
+            "ts": 1700000102.0,
+            "observation": {
+                "capture_id": "obs_truncated",
+                "source": "scanner",
+                "actor": "scanner",
+                "protocol": "http",
+                "protocol_supported": True,
+                "capture_status": {
+                    "state": "truncated",
+                    "request_body_status": "not_applicable",
+                    "response_body_status": "truncated",
+                    "missing_fields": [],
+                    "omitted_fields": [],
+                    "truncated_fields": ["response_body"],
+                    "storage_status": "memory_only",
+                },
+            },
+        },
+    ]
+    with open(scan_dir / "http_requests.jsonl", "w", encoding="utf-8") as fp:
+        for rec in records:
+            fp.write(json.dumps(rec) + "\n")
+
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1440])
+    page.goto(f"{ui_harness.server_url}/app#/traffic?scan={scan_obs}", wait_until="domcontentloaded")
+    page.wait_for_function("() => location.hash.includes('/traffic')")
+    page.locator("#trafficSurface").wait_for(state="visible")
+    page.locator(".traffic-row").first.wait_for(state="visible")
+    rows = page.locator(".traffic-row")
+    assert rows.count() == 3
+
+    # 1. captured / persisted
+    rows.nth(0).click()
+    card0 = page.locator(".traffic-observation-card")
+    card0.wait_for(state="visible")
+    assert card0.get_attribute("data-capture-state") == "captured"
+    assert card0.get_attribute("data-storage-status") == "persisted"
+
+    # 2. partial / missing fields
+    rows.nth(1).click()
+    card1 = page.locator(".traffic-observation-card")
+    assert card1.get_attribute("data-capture-state") == "partial"
+    assert "欠損" in card1.inner_text()
+    assert "response_body" in card1.inner_text()
+
+    # 3. truncated / memory_only
+    rows.nth(2).click()
+    card2 = page.locator(".traffic-observation-card")
+    assert card2.get_attribute("data-capture-state") == "truncated"
+    assert card2.get_attribute("data-storage-status") == "memory_only"
+    assert "切詰め" in card2.inner_text()
+
+
+def test_passive_observation_e2e_zero_resend_with_real_browser(tmp_path: Path):
+    """実ブラウザ(Playwright) + NetworkCapture + PassiveObservationPipeline で余計な再送がゼロ。"""
+    require_browser()
+    import http.server
+    import threading
+    from playwright.sync_api import sync_playwright
+    from wscan.browser import NetworkCapture
+    from wscan.passive_observation import ObservationConfig, PassiveObservationPipeline
+    from wscan.request_logger import RequestLogger
+
+    hit_paths: list[str] = []
+
+    class _CountingHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            hit_paths.append(self.path)
+            body = b"<html><body><h1>Passive Zero Resend</h1></body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CountingHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        req_logger = RequestLogger(tmp_path, enabled=True)
+        pipeline = PassiveObservationPipeline(
+            ObservationConfig(enabled=True, target_urls=(base_url,), persist_to_audit_log=True),
+            audit_logger=req_logger,
+        )
+        net = NetworkCapture(logger=req_logger, observation_pipeline=pipeline)
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            context = browser.new_context()
+            page = context.new_page()
+            page.on("request", net.on_request)
+            page.on("response", net.on_response)
+            page.goto(f"{base_url}/target-page", wait_until="domcontentloaded")
+            browser.close()
+
+        # /target-page への到達は厳密に 1 回（観測による余計な再送がゼロ）
+        assert hit_paths.count("/target-page") == 1
+        assert pipeline.status()["stats"]["retained"] >= 1
+    finally:
+        server.shutdown()
+        server.server_close()

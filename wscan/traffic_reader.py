@@ -331,8 +331,92 @@ def project_traffic_entry(raw_record: dict[str, Any], index: int = 0) -> dict[st
 
     entry_id = str(raw_record.get("id") or f"traffic_{index}")
 
+    # 観測メタデータ（保存済み envelope があれば優先し、旧レコードは安全に導出する）
+    raw_obs = raw_record.get("observation") if isinstance(raw_record.get("observation"), Mapping) else None
+    if raw_obs and isinstance(raw_obs.get("capture_status"), Mapping):
+        obs_cs = dict(raw_obs["capture_status"])
+        capture_status = {
+            "state": str(obs_cs.get("state") or "captured"),
+            "request_body_status": str(obs_cs.get("request_body_status") or "not_applicable"),
+            "response_body_status": str(obs_cs.get("response_body_status") or "missing"),
+            "missing_fields": [str(x) for x in (obs_cs.get("missing_fields") or [])],
+            "omitted_fields": [str(x) for x in (obs_cs.get("omitted_fields") or [])],
+            "truncated_fields": [str(x) for x in (obs_cs.get("truncated_fields") or [])],
+            "storage_status": str(obs_cs.get("storage_status") or "persisted"),
+        }
+        protocol = str(raw_obs.get("protocol") or ("https" if redacted_url.startswith("https://") else "http"))
+        protocol_supported = bool(raw_obs.get("protocol_supported", True))
+        unsupported_reason = raw_obs.get("unsupported_reason")
+        actor = str(raw_obs.get("actor") or source)
+        capture_id = str(raw_obs.get("capture_id") or entry_id)
+        is_binary = bool(raw_obs.get("is_binary", False))
+        binary_metadata = raw_obs.get("binary_metadata")
+        is_redirect = bool(raw_obs.get("is_redirect", status is not None and 300 <= status < 400))
+        redirect_location = url_scope.redact_url(str(raw_obs["redirect_location"])) if raw_obs.get("redirect_location") else None
+    else:
+        missing_fields: list[str] = []
+        omitted_fields: list[str] = []
+        truncated_fields: list[str] = []
+        is_auth_masked = redacted_url == "[authentication]"
+        if is_auth_masked:
+            omitted_fields.extend(["auth_url", "auth_headers", "auth_body"])
+        if raw_post is None:
+            req_body_status = "omitted_auth" if is_auth_masked else ("not_applicable" if method in ("GET", "HEAD", "OPTIONS") else "missing")
+            if req_body_status == "missing":
+                missing_fields.append("request_body")
+        elif (isinstance(post_preview, str) and post_preview.endswith("...<truncated>")) or bool(raw_record.get("request_body_truncated")):
+            req_body_status = "truncated"
+            truncated_fields.append("request_body")
+        else:
+            req_body_status = "captured"
+        if raw_resp_body is None:
+            resp_body_status = "omitted_auth" if is_auth_masked else "missing"
+            if resp_body_status == "missing":
+                missing_fields.append("response_body")
+        elif isinstance(resp_preview, str) and resp_preview.endswith("...<truncated>"):
+            resp_body_status = "truncated"
+            truncated_fields.append("response_body")
+        else:
+            resp_body_status = "captured"
+        if not req_headers and not is_auth_masked:
+            missing_fields.append("request_headers")
+        if not resp_headers and status is not None and not is_auth_masked:
+            missing_fields.append("response_headers")
+        if truncated_fields:
+            overall_state = "truncated"
+        elif omitted_fields:
+            overall_state = "omitted"
+        elif missing_fields:
+            overall_state = "partial"
+        else:
+            overall_state = "captured"
+        capture_status = {
+            "state": overall_state,
+            "request_body_status": req_body_status,
+            "response_body_status": resp_body_status,
+            "missing_fields": missing_fields,
+            "omitted_fields": omitted_fields,
+            "truncated_fields": truncated_fields,
+            "storage_status": "persisted",
+        }
+        scheme = urllib.parse.urlsplit(redacted_url).scheme.lower() if redacted_url and not is_auth_masked else "http"
+        protocol = scheme or "http"
+        protocol_supported = protocol in ("http", "https")
+        unsupported_reason = None if protocol_supported else f"unsupported_protocol:{protocol}"
+        actor = str(raw_record.get("actor") or source)
+        capture_id = entry_id
+        is_binary = any(
+            (resp_ct or "").lower().startswith(p) or (req_ct or "").lower().startswith(p)
+            for p in ("image/", "audio/", "video/", "font/", "application/octet-stream", "application/pdf")
+        )
+        binary_metadata = {"content_type": (resp_ct or req_ct).split(";")[0].strip(), "size_bytes": resp_size} if is_binary else None
+        loc = next((v for k, v in resp_headers.items() if k.lower() == "location"), None)
+        is_redirect = bool((status is not None and 300 <= status < 400) or loc)
+        redirect_location = url_scope.redact_url(loc) if loc else None
+
     return {
         "id": entry_id,
+        "capture_id": capture_id,
         "index": index,
         "url": redacted_url,
         "method": method,
@@ -341,10 +425,19 @@ def project_traffic_entry(raw_record: dict[str, Any], index: int = 0) -> dict[st
         "timestamp_iso": iso_str,
         "time": time_str,
         "source": source,
+        "actor": actor,
+        "protocol": protocol,
+        "protocol_supported": protocol_supported,
+        "unsupported_reason": unsupported_reason,
         "request_content_type": req_ct,
         "request_size": req_size,
         "response_content_type": resp_ct,
         "response_size": resp_size,
+        "is_binary": is_binary,
+        "binary_metadata": binary_metadata,
+        "is_redirect": is_redirect,
+        "redirect_location": redirect_location,
+        "capture_status": capture_status,
         "input_points": input_points,
         "input_point_kinds": input_point_kinds,
         "input_point_counts": input_point_counts,
@@ -367,6 +460,7 @@ def parse_traffic_records(
     methods_count: dict[str, int] = {}
     statuses_count: dict[str, int] = {}
     sources_count: dict[str, int] = {}
+    capture_states_count: dict[str, int] = {}
     ip_counts: dict[str, int] = {
         "query": 0,
         "form": 0,
@@ -411,6 +505,9 @@ def parse_traffic_records(
         src = entry["source"]
         sources_count[src] = sources_count.get(src, 0) + 1
 
+        c_state = str((entry.get("capture_status") or {}).get("state") or "unknown")
+        capture_states_count[c_state] = capture_states_count.get(c_state, 0) + 1
+
         for kind, val in entry["input_point_kinds"].items():
             if val and kind in ip_counts:
                 ip_counts[kind] += 1
@@ -420,6 +517,7 @@ def parse_traffic_records(
         "methods": methods_count,
         "statuses": statuses_count,
         "sources": sources_count,
+        "capture_states": capture_states_count,
         "input_points": ip_counts,
     }
 

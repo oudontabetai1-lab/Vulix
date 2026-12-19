@@ -393,7 +393,7 @@ class NetworkCapture:
     # 認証ヘッダ退避スロットの origin 数上限（メモリ内のみ・scan 中ずっと保持）。
     _AUTH_HEADER_ORIGIN_LIMIT = 32
 
-    def __init__(self, logger=None):
+    def __init__(self, logger=None, observation_pipeline=None):
         self.pairs: list[dict] = []
         self.status_counts = collections.Counter()
         # None preserves the historical behaviour of counting every origin.
@@ -411,6 +411,7 @@ class NetworkCapture:
         # JSONL audit log. clear() wipes the in-memory list per page, so the
         # log is the only place a complete request history survives.
         self.logger = logger
+        self.observation_pipeline = observation_pipeline
         self.authentication_active = False
         self._probe_pending = {}
         # ログインフロー中は pairs の request を丸ごと伏せる（url/headers/post_data）。
@@ -541,6 +542,15 @@ class NetworkCapture:
             pass
         if self.logger is not None:
             self.logger.log_http(pair)
+        if self.observation_pipeline is not None:
+            try:
+                from .passive_observation import from_network_capture_pair
+                raw_obs = from_network_capture_pair(pair, source="browser", actor="browser")
+                if self.logger is not None and getattr(self.logger, "enabled", False):
+                    raw_obs["_already_logged_to_audit"] = True
+                self.observation_pipeline.ingest(raw_obs)
+            except Exception:
+                pass
 
     async def enrich_response(self, response: Response):
         """Asynchronously get response body text.
@@ -568,6 +578,14 @@ class NetworkCapture:
                         and pair["response"].get("_req_id") == id(response.request)
                         and pair["response"]["url"] == response.url):
                     pair["response"]["body"] = body[:50000]  # cap at 50KB
+                    if self.observation_pipeline is not None:
+                        try:
+                            from .passive_observation import from_network_capture_pair
+                            raw_obs = from_network_capture_pair(pair, source="browser", actor="browser")
+                            raw_obs["_already_logged_to_audit"] = True
+                            self.observation_pipeline.ingest(raw_obs)
+                        except Exception:
+                            pass
                     context = pair["request"].get("_probe_context")
                     if context and context.get("check") in {"browser_flow", "browser_recovery"} and self.logger:
                         from .probe_ledger import Transport
