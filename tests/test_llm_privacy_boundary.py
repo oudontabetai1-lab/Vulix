@@ -545,6 +545,7 @@ def _agent_decisions():
 
 
 def test_agent_structured_messages_pass_masked_with_types_and_output_format_kept():
+    pytest.importorskip("browser_use.llm.messages")  # CI は requirements-agent.txt 無し
     from browser_use.llm.messages import (
         AssistantMessage, ContentPartImageParam, ContentPartTextParam, ImageURL, SystemMessage, UserMessage,
     )
@@ -567,6 +568,7 @@ def test_agent_structured_messages_pass_masked_with_types_and_output_format_kept
 
 
 def test_agent_keyword_messages_and_str_content_are_protected():
+    pytest.importorskip("browser_use.llm.messages")  # CI は requirements-agent.txt 無し
     from browser_use.llm.messages import UserMessage
     local, _, _ = _agent_decisions()
     args, kwargs = _protect_agent_llm_input((), {"messages": [UserMessage(content='password="kw-secret" hi')], "output_format": None},
@@ -575,6 +577,7 @@ def test_agent_keyword_messages_and_str_content_are_protected():
 
 
 def test_agent_unknown_part_message_and_blocked_text_fail_closed():
+    pytest.importorskip("browser_use.llm.messages")  # CI は requirements-agent.txt 無し
     from browser_use.llm.messages import UserMessage
     local, _, _ = _agent_decisions()
     msg = UserMessage(content="x")
@@ -589,6 +592,7 @@ def test_agent_unknown_part_message_and_blocked_text_fail_closed():
 
 
 def test_agent_external_requires_explicit_allow_and_images_need_vision():
+    pytest.importorskip("browser_use.llm.messages")  # CI は requirements-agent.txt 無し
     from browser_use.llm.messages import ContentPartImageParam, ContentPartTextParam, ImageURL, UserMessage
     _, ext_ok, ext_no = _agent_decisions()
     url = "https://api.openai.com/v1"
@@ -664,6 +668,7 @@ def test_html_tag_boundary_survives_placeholder_values():
 
 
 def test_agent_name_tool_call_and_image_url_are_sanitized_or_rejected():
+    pytest.importorskip("browser_use.llm.messages")  # CI は requirements-agent.txt 無し
     from browser_use.llm.messages import (
         AssistantMessage, ContentPartImageParam, Function, ImageURL, ToolCall, UserMessage,
     )
@@ -785,6 +790,7 @@ async def test_planner_and_adaptive_errors_do_not_print_exception_text(monkeypat
 
 @pytest.mark.asyncio
 async def test_blocked_agent_call_is_logged_as_blocked_with_privacy_fields_and_gap(tmp_path, monkeypatch):
+    pytest.importorskip("browser_use.llm.messages")  # CI は requirements-agent.txt 無し
     from unittest.mock import AsyncMock, patch
     import sys
     from browser_use.llm.messages import UserMessage
@@ -893,3 +899,16 @@ def test_body_can_only_narrow_policy_and_allowlist(tmp_path, monkeypatch, fake_l
     client = _probe_client(tmp_path, monkeypatch, {"llm_send_policy": "local_only", "openai_base_url": ext})
     res = client.post(route, json={**base, "llm_send_policy": "external_explicit", "allow_external_llm": True})
     assert res.status_code == 403
+
+
+def test_agent_input_gate_fails_closed_when_browser_use_unavailable(monkeypatch):
+    # browser_use 未導入でも CI で走る（skip しない）: 構造を解釈できないなら fail-closed
+    import sys
+    from wscan.llm_agent_browser import _protect_agent_llm_input
+
+    local = _agent_decisions()[0]
+    monkeypatch.setitem(sys.modules, "browser_use", None)
+    monkeypatch.setitem(sys.modules, "browser_use.llm", None)
+    monkeypatch.setitem(sys.modules, "browser_use.llm.messages", None)
+    with pytest.raises(RuntimeError, match="agent_input_structure_unprotected"):
+        _protect_agent_llm_input((["x"],), {}, decision=local, endpoint="http://localhost:11434")
