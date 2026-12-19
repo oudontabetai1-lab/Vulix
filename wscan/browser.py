@@ -838,6 +838,8 @@ class BrowserManager:
         request_logger=None,
         mfa_solver=None,
     ):
+        from .browser_session import BrowserSession
+        self.browser_session = BrowserSession(actor="scanner", mode="scan")
         self.headless = headless
         self.timeout = timeout * 1000  # ms
         self.monitor = monitor

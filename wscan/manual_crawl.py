@@ -545,6 +545,8 @@ class ManualCrawlSession:
     """Stateful visible-browser recorder used by CLI and dashboard APIs."""
 
     def __init__(self, observation_pipeline=None) -> None:
+        from .browser_session import BrowserSession
+        self.browser_session = BrowserSession(actor="human", mode="inspection")
         self.start_url = ""
         # 遅延 origin 昇格を採用してよい唯一のページ（起動時ナビゲーションのページ）。
         self._origin_page = None
@@ -1629,8 +1631,11 @@ class ManualCrawlSession:
             return
         try:
             from .passive_observation import from_manual_crawl_event
-            pipeline.ingest(
-                from_manual_crawl_event(
+            from .browser_session import correlate_action
+            action = correlate_action(
+                self.browser_session, action_type or event_kind, action_target
+            )
+            envelope = from_manual_crawl_event(
                     event_kind=event_kind,
                     url=url,
                     method=method,
@@ -1640,8 +1645,11 @@ class ManualCrawlSession:
                     action_type=action_type,
                     action_target=action_target,
                     capture_id=capture_id,
+                    session_id=self.browser_session.session_id,
                 )
-            )
+            envelope["actor"] = action.actor
+            envelope["action_id"] = action.action_id
+            pipeline.ingest(envelope)
         except Exception as exc:
             import logging
             logging.getLogger(__name__).debug("manual_crawl observation ingest failed: %s", type(exc).__name__)
