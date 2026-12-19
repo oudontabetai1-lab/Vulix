@@ -156,6 +156,113 @@ def test_app_crawl_knowledge_and_task_views_reach_evidence(ui_harness: UIHarness
         page.close()
 
 
+def test_app_crawl_deep_links_evidence_links_focus_and_cached_search(ui_harness: UIHarness):
+    """RF-2 + NB-2 + NB-3: deep-linking to mode=knowledge&node=... and mode=tasks&task=...,
+    clicking [evidence] links, preserving keyboard focus on Enter, and filtering search in memory."""
+    require_browser()
+    scan_id = "scan-kt-deeplink-01"
+    sdir = ui_harness.output_dir / scan_id
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "evidence.json").write_text(
+        json.dumps({
+            "status": "done",
+            "target": "https://kt-dl.example.test/",
+            "findings": [
+                {
+                    "id": "find_dl_1",
+                    "url": "https://kt-dl.example.test/search",
+                    "check_type": "xss",
+                    "field_name": "q",
+                    "severity": "high",
+                    "verified": True,
+                    "source": "scanner",
+                    "attempt_ids": [f"{scan_id}:000001"],
+                }
+            ],
+            "page_graph": {"https://kt-dl.example.test/search": {"depth": 0, "status": "done"}},
+        }),
+        encoding="utf-8",
+    )
+    (sdir / "probe_attempts.jsonl").write_text(
+        json.dumps({
+            "scan_id": scan_id,
+            "attempt_id": f"{scan_id}:000001",
+            "role": "attack",
+            "check": "xss",
+            "outcome": "matched",
+            "request": {"method": "GET", "url": "https://kt-dl.example.test/search?q=1", "sent": True},
+            "response": {"status": 200},
+        }) + "\n",
+        encoding="utf-8",
+    )
+    (sdir / "agent_state.json").write_text(
+        json.dumps({
+            "run_id": scan_id,
+            "schema_version": 1,
+            "status": "complete",
+            "stop_reason": "goal_achieved",
+            "work_queue": [
+                {
+                    "work_id": "work_dl_1",
+                    "role": "explorer",
+                    "target": "https://kt-dl.example.test/search",
+                    "check_type": "xss",
+                    "status": "complete",
+                    "attempts": 1,
+                    "evidence_ids": [f"{scan_id}:000001"],
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1440])
+    kv_requests: list[str] = []
+    page.on("request", lambda req: kv_requests.append(req.url) if "/knowledge-view" in req.url else None)
+    try:
+        # 1. Direct deep-link to Knowledge View with entity node ID (must not fail parseRoute or open Crawl drawer)
+        page.goto(
+            f"{ui_harness.server_url}/app#/crawl?scan={scan_id}&mode=knowledge&node=find_dl_1",
+            wait_until="domcontentloaded",
+        )
+        page.locator(".kt-knowledge-root").wait_for(state="visible")
+        assert page.locator("#message").is_hidden()
+        assert page.locator(".crawl-detail-drawer").is_hidden()
+        assert page.locator(".kt-knowledge-root tr[data-entity-id='find_dl_1'].active").is_visible()
+
+        # 2. Keyboard focus preserved when pressing Enter on a Knowledge row (NB-2)
+        row = page.locator(".kt-knowledge-root tr[data-entity-id='find_dl_1']")
+        row.focus()
+        page.keyboard.press("Enter")
+        active_entity = page.evaluate("() => document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.entityId : null")
+        assert active_entity == "find_dl_1"
+
+        # 3. Search typing in Knowledge mode filters cached data without issuing extra HTTP GETs (NB-3)
+        initial_kv_reqs = len(kv_requests)
+        search_box = page.locator("#crawlSurface input.crawl-search-input")
+        search_box.fill("")
+        search_box.type("xss")
+        assert len(kv_requests) == initial_kv_reqs
+
+        # 4. Direct deep-link to Task View with task param (RF-2)
+        page.goto(
+            f"{ui_harness.server_url}/app#/crawl?scan={scan_id}&mode=tasks&task=work_dl_1",
+            wait_until="domcontentloaded",
+        )
+        page.locator(".kt-task-root").wait_for(state="visible")
+        assert page.locator("#message").is_hidden()
+        assert page.locator(".kt-task-root tr[data-work-id='work_dl_1'].active").is_visible()
+
+        # 5. Clicking [evidence] link inside Task View navigates cleanly to Knowledge View (RF-2)
+        ev_link = page.locator(".kt-task-root a[data-evidence-kind='evidence']").first
+        assert ev_link.is_visible()
+        ev_link.click()
+        page.locator(".kt-knowledge-root").wait_for(state="visible")
+        assert page.locator("#message").is_hidden()
+    finally:
+        page.close()
+
+
 def test_zero_network_calls_and_monitor_api_endpoints(tmp_path: Path, monkeypatch):
     import wscan.monitor as monitor_mod
 
@@ -193,6 +300,9 @@ def test_zero_network_calls_and_monitor_api_endpoints(tmp_path: Path, monkeypatc
     assert client.get(f"/api/v1/scans/{scan_id}/knowledge-view").status_code == 401
     assert client.get(f"/api/v1/scans/{scan_id}/task-view").status_code == 401
     assert client.get(f"/api/v1/scans/{scan_id}/dual-graph").status_code == 401
+    assert client.get("/api/v1/scan/knowledge-view").status_code == 401
+    assert client.get("/api/v1/scan/task-view").status_code == 401
+    assert client.get("/api/v1/scan/dual-graph").status_code == 401
 
     client.cookies.set(SESSION_COOKIE, _session_value("secret-tok"))
 
@@ -227,3 +337,6 @@ def test_zero_network_calls_and_monitor_api_endpoints(tmp_path: Path, monkeypatc
 
     assert client.get("/api/v1/scans/nonexistent-scan/knowledge-view").status_code == 404
     assert client.get("/api/v1/scans/nonexistent-scan/task-view").status_code == 404
+    for bad_id in ("uploads", "..", "a%2Fb", " "):
+        assert client.get(f"/api/v1/scans/{bad_id}/knowledge-view").status_code in (400, 404)
+        assert client.get(f"/api/v1/scans/{bad_id}/task-view").status_code in (400, 404)

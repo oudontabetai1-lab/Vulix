@@ -257,6 +257,7 @@
 
     const countSpan = doc.createElement('span');
     countSpan.className = 'kt-count-summary';
+    countSpan.setAttribute('aria-live', 'polite');
 
     filterRow.appendChild(kindSelect);
     filterRow.appendChild(provSelect);
@@ -405,12 +406,15 @@
 
       const tbody = doc.createElement('tbody');
       let selectedEntity = null;
+      const rowElements = [];
       filtered.forEach((ent) => {
         if (ent.id === selectedId) selectedEntity = ent;
         const tr = doc.createElement('tr');
-        tr.className = ent.id === selectedId ? 'kt-row active' : 'kt-row';
+        const isSelected = ent.id === selectedId;
+        tr.className = isSelected ? 'kt-row active' : 'kt-row';
         tr.tabIndex = 0;
         tr.dataset.entityId = ent.id;
+        tr.setAttribute('aria-selected', String(isSelected));
 
         const tdKind = doc.createElement('td');
         tdKind.textContent = ENTITY_KIND_LABELS[ent.kind] || ent.kind;
@@ -444,7 +448,12 @@
         tr.append(tdKind, tdLabel, tdProv, tdInsp, tdEv);
         const onSelect = () => {
           selectedId = ent.id;
-          renderList();
+          rowElements.forEach((row) => {
+            const active = row.dataset.entityId === selectedId;
+            row.classList.toggle('active', active);
+            row.setAttribute('aria-selected', String(active));
+          });
+          renderDetail(ent);
         };
         tr.addEventListener('click', onSelect);
         tr.addEventListener('keydown', (e) => {
@@ -453,11 +462,18 @@
             onSelect();
           }
         });
+        rowElements.push(tr);
         tbody.appendChild(tr);
       });
+      if (!selectedEntity && filtered.length > 0 && rowElements.length > 0) {
+        selectedEntity = filtered[0];
+        selectedId = selectedEntity.id;
+        rowElements[0].classList.add('active');
+        rowElements[0].setAttribute('aria-selected', 'true');
+      }
       table.appendChild(tbody);
       listPane.appendChild(table);
-      renderDetail(selectedEntity || filtered[0]);
+      renderDetail(selectedEntity);
     }
 
     kindSelect.addEventListener('change', () => { filters.kind = kindSelect.value; renderList(); });
@@ -474,7 +490,9 @@
 
     const view = data && typeof data === 'object' ? data : {};
     const goals = Array.isArray(view.goals) ? view.goals : [];
-    const workItems = Array.isArray(view.work_items) ? view.work_items : [];
+    const allWorkItems = Array.isArray(view.work_items) ? view.work_items : [];
+    const workItems = opts.query ? filterTaskItems(allWorkItems, { query: opts.query }) : allWorkItems;
+    const selectedTaskId = opts.selectedTaskId || '';
     const missing = Array.isArray(view.missing_observations) ? view.missing_observations : [];
     const completion = view.completion_summary && typeof view.completion_summary === 'object' ? view.completion_summary : {};
     const scanId = (view.context && view.context.scan_id) || opts.scanId || '';
@@ -549,7 +567,10 @@
       const tbody = doc.createElement('tbody');
       workItems.forEach((wi) => {
         const tr = doc.createElement('tr');
+        const isSelected = Boolean(selectedTaskId && wi.work_id === selectedTaskId);
+        tr.className = isSelected ? 'kt-row active' : 'kt-row';
         tr.dataset.workId = safeText(wi.work_id);
+        tr.setAttribute('aria-selected', String(isSelected));
 
         const tdTitle = doc.createElement('td');
         const tMain = doc.createElement('div');

@@ -30,7 +30,7 @@ from wscan.crawl_graph import (
     generate_node_id,
     project_crawl_graph,
 )
-from wscan.request_logger import redact_text, redact_url
+from wscan.request_logger import is_sensitive_header, redact_text, redact_url
 from wscan.schema_versioning import DEFAULT_SCHEMA_REGISTRY, SchemaMigrator
 from wscan.traffic_reader import project_traffic_entry, read_traffic_log
 from wscan.url_normalize import normalize_url_for_key
@@ -90,6 +90,68 @@ _INSPECTION_RANK: dict[str, int] = {
 }
 
 _MAX_JSONL_ROWS = 2000
+_MAX_JSON_BYTES = 8 * 1024 * 1024  # MonitorServer._PARTIAL_MAX_BYTES 相当の上限
+_MAX_KNOWLEDGE_REFS_PER_ITEM = 30
+_MAX_ENTITIES = 2000
+_MAX_EDGES = 5000
+_MAX_WORK_ITEMS = 2000
+_MAX_MISSING_OBSERVATIONS = 1000
+
+_ENTITY_KIND_REF_PRIORITY: dict[str, int] = {
+    "page": 0,
+    "endpoint": 1,
+    "operation": 2,
+    "finding": 3,
+    "test_surface_ref": 4,
+    "auth_state": 5,
+    "evidence": 6,
+    "traffic": 7,
+    "note": 8,
+    "alert": 9,
+}
+
+
+def _as_list(val: Any, diagnostics: list[str], label: str) -> list[Any]:
+    """型破損時も例外を投げずに list へ正規化する。"""
+    if val is None:
+        return []
+    if isinstance(val, list):
+        return val
+    if isinstance(val, tuple):
+        return list(val)
+    diagnostics.append(f"{label}: expected list, got {type(val).__name__}")
+    return []
+
+
+def _as_dict(val: Any, diagnostics: list[str], label: str) -> dict[str, Any]:
+    """型破損時も例外を投げずに dict へ正規化する。"""
+    if val is None:
+        return {}
+    if isinstance(val, Mapping):
+        return dict(val)
+    diagnostics.append(f"{label}: expected mapping, got {type(val).__name__}")
+    return {}
+
+
+def _as_int(val: Any, diagnostics: list[str], label: str, default: int = 0) -> int:
+    """型破損時も例外を投げずに int へ正規化する。"""
+    if val is None or val == "":
+        return default
+    if isinstance(val, bool):
+        diagnostics.append(f"{label}: expected int, got bool")
+        return default
+    if isinstance(val, int):
+        return val
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        diagnostics.append(f"{label}: expected int, got {type(val).__name__}")
+        return default
+
+
+def _redact_diagnostics(items: Sequence[Any]) -> list[str]:
+    """診断メッセージにも必ず秘匿化を適用する。"""
+    return [redact_text(str(item)) for item in items if item is not None and str(item)]
 
 
 def normalize_provenance(value: Any) -> str:
@@ -129,28 +191,22 @@ def normalize_inspection_status(value: Any) -> str:
 
 
 def _redact_value(data: Any) -> Any:
-    """Recursively redact sensitive keys, URLs, and strings."""
+    """Recursively redact sensitive keys, URLs, and strings using canonical helpers."""
     if isinstance(data, str):
-        if data.startswith(("http://", "https://", "ws://", "wss://")):
-            return redact_url(data)
+        if data.lower().startswith(("http://", "https://", "ws://", "wss://")):
+            return redact_text(redact_url(data))
         return redact_text(data)
     if isinstance(data, Mapping):
         out: dict[str, Any] = {}
         for k, v in data.items():
             key_str = str(k)
-            if is_sensitive_query_key(key_str) or key_str.lower() in {
-                "authorization",
-                "cookie",
-                "set-cookie",
-                "password",
-                "passwd",
-                "secret",
-                "token",
-                "api_key",
-                "apikey",
-                "credential",
-                "private_key",
-            }:
+            low = key_str.lower()
+            if (
+                is_sensitive_header(key_str)
+                or is_sensitive_query_key(key_str)
+                or "credential" in low
+                or "private_key" in low
+            ):
                 out[key_str] = "<redacted>"
             else:
                 out[key_str] = _redact_value(v)
@@ -312,11 +368,12 @@ def _extract_context(scan_data: Mapping[str, Any]) -> dict[str, Any]:
         or ctx_in.get("correlation_id")
         or (f"corr:{scan_id}" if scan_id else "")
     ).strip()
+    cp_obj = scan_data.get("checkpoint") if isinstance(scan_data.get("checkpoint"), Mapping) else {}
     timestamp = (
         scan_data.get("timestamp")
         or ctx_in.get("timestamp")
         or run_meta.get("created_at")
-        or (scan_data.get("checkpoint") or {}).get("updated_at")
+        or cp_obj.get("updated_at")
         or None
     )
 
@@ -461,6 +518,7 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
     entities: dict[str, dict[str, Any]] = {}
     edges_map: dict[tuple[str, str, str], dict[str, Any]] = {}
     page_by_norm_url: dict[str, str] = {}
+    proj_diagnostics: list[str] = list(_as_list(scan_data.get("diagnostics"), [], "diagnostics"))
 
     def _new_entity(
         *,
@@ -501,7 +559,11 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
         return _merge_entity(entities, ent)
 
     # 1. Reuse crawl_graph projection for Pages, Forms (Operations), and Params (TestSurfaceRefs)
-    crawl_snapshot = project_crawl_graph(scan_data)
+    try:
+        crawl_snapshot = project_crawl_graph(scan_data)
+    except Exception as exc:
+        proj_diagnostics.append(f"crawl_graph: projection fallback ({type(exc).__name__})")
+        crawl_snapshot = {"schema_version": "1.0.0", "nodes": [], "edges": []}
     crawl_ref_ver = f"crawl_graph:{crawl_snapshot.get('schema_version', '1.0.0')}"
 
     for node in crawl_snapshot.get("nodes", []):
@@ -991,15 +1053,15 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
 
     # 7. Alerts (agent events, guard records, wave_errors, evidence_errors)
     raw_alerts: list[tuple[str, Mapping[str, Any] | str]] = []
-    for ev in (scan_data.get("agent_events") or agent_state.get("events") or []):
+    for ev in _as_list(scan_data.get("agent_events") or agent_state.get("events"), proj_diagnostics, "agent_events"):
         if isinstance(ev, Mapping):
             raw_alerts.append(("agent_event", ev))
-    for gr in (agent_state.get("guard_records") or []):
+    for gr in _as_list(agent_state.get("guard_records"), proj_diagnostics, "agent_state.guard_records"):
         if isinstance(gr, Mapping):
             raw_alerts.append(("guard", gr))
-    for we in (scan_data.get("wave_errors") or []):
+    for we in _as_list(scan_data.get("wave_errors"), proj_diagnostics, "wave_errors"):
         raw_alerts.append(("wave_error", we if isinstance(we, Mapping) else {"message": str(we)}))
-    for ee in (agent_state.get("evidence_errors") or []):
+    for ee in _as_list(agent_state.get("evidence_errors"), proj_diagnostics, "agent_state.evidence_errors"):
         raw_alerts.append(("evidence_error", ee if isinstance(ee, Mapping) else {"message": str(ee)}))
 
     for idx, (akind, item) in enumerate(raw_alerts):
@@ -1026,9 +1088,9 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
         )
 
     # 8. Checkpoint units -> ensure tested/untested TestSurfaceRef inspection_status reflects checkpoint
-    cp = scan_data.get("checkpoint") if isinstance(scan_data.get("checkpoint"), Mapping) else {}
+    cp = _as_dict(scan_data.get("checkpoint"), proj_diagnostics, "checkpoint")
     cp_ver = f"checkpoint:{cp.get('schema_version') or cp.get('source_version') or cp.get('version') or 1}" if cp else ""
-    for raw_unit in (cp.get("completed_units") or []):
+    for raw_unit in _as_list(cp.get("completed_units"), proj_diagnostics, "checkpoint.completed_units"):
         parsed = _parse_checkpoint_unit(str(raw_unit))
         if not parsed["url"]:
             continue
@@ -1050,9 +1112,23 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
         if norm_u in page_by_norm_url:
             _add_edge(edges_map, page_by_norm_url[norm_u], surf_id, "has_test_surface", provenance="observed", correlation_id=default_corr, ref_version=cp_ver)
 
-    # Sort deterministically
+    # Sort deterministically and enforce projection bounds
     sorted_entities = sorted(entities.values(), key=lambda e: (e["kind"], e["id"]))
     sorted_edges = sorted(edges_map.values(), key=lambda e: (e["source"], e["target"], e["kind"]))
+
+    truncated = False
+    if len(sorted_entities) > _MAX_ENTITIES:
+        total_entities = len(sorted_entities)
+        sorted_entities = sorted_entities[:_MAX_ENTITIES]
+        kept_ids = {e["id"] for e in sorted_entities}
+        sorted_edges = [ed for ed in sorted_edges if ed["source"] in kept_ids and ed["target"] in kept_ids]
+        truncated = True
+        proj_diagnostics.append(f"knowledge_view: entities truncated at {_MAX_ENTITIES} (total {total_entities})")
+    if len(sorted_edges) > _MAX_EDGES:
+        total_edges = len(sorted_edges)
+        sorted_edges = sorted_edges[:_MAX_EDGES]
+        truncated = True
+        proj_diagnostics.append(f"knowledge_view: edges truncated at {_MAX_EDGES} (total {total_edges})")
 
     # Summary counts
     counts_by_kind = {k: 0 for k in sorted(KNOWN_ENTITY_KINDS)}
@@ -1063,14 +1139,28 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
         counts_by_provenance[ent["provenance"]] = counts_by_provenance.get(ent["provenance"], 0) + 1
         counts_by_inspection[ent["inspection_status"]] = counts_by_inspection.get(ent["inspection_status"], 0) + 1
 
+    scan_gaps_list = _as_list(scan_data.get("scan_gaps"), proj_diagnostics, "scan_gaps")
+    cov_gaps_list = _as_list(agent_state.get("coverage_gaps"), proj_diagnostics, "agent_state.coverage_gaps")
+    unscannable_list = _as_list(scan_data.get("unscannable_urls"), proj_diagnostics, "unscannable_urls")
+    trunc_counts = _as_dict(
+        scan_data.get("truncation_counts") if scan_data.get("truncation_counts") is not None else cp.get("truncation_counts"),
+        proj_diagnostics,
+        "truncation_counts",
+    )
+    exhausted_list = _as_list(
+        scan_data.get("exhausted_truncations") if scan_data.get("exhausted_truncations") is not None else cp.get("exhausted_truncations"),
+        proj_diagnostics,
+        "exhausted_truncations",
+    )
+
     completeness, completeness_reasons = determine_completeness(
         status=str(scan_data.get("status") or ""),
         phase=str(scan_data.get("phase") or ""),
         aborted=bool(scan_data.get("aborted", False)),
-        scan_gaps=list(scan_data.get("scan_gaps") or []) + list(agent_state.get("coverage_gaps") or []),
-        unscannable_urls=list(scan_data.get("unscannable_urls") or []),
-        truncation_counts=dict(scan_data.get("truncation_counts") or cp.get("truncation_counts") or {}),
-        exhausted_truncations=list(scan_data.get("exhausted_truncations") or cp.get("exhausted_truncations") or []),
+        scan_gaps=scan_gaps_list + cov_gaps_list,
+        unscannable_urls=unscannable_list,
+        truncation_counts=trunc_counts,
+        exhausted_truncations=exhausted_list,
         node_count=len(sorted_entities),
     )
 
@@ -1078,6 +1168,7 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
         "schema_id": KNOWLEDGE_VIEW_SCHEMA_ID,
         "schema_version": PROJECTION_SCHEMA_VERSION,
         "read_only": True,
+        "truncated": truncated,
         "context": context,
         "completeness": completeness,
         "completeness_reasons": completeness_reasons,
@@ -1086,11 +1177,12 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
         "summary": {
             "entity_count": len(sorted_entities),
             "edge_count": len(sorted_edges),
+            "truncated": truncated,
             "by_kind": counts_by_kind,
             "by_provenance": counts_by_provenance,
             "by_inspection_status": counts_by_inspection,
         },
-        "diagnostics": list(scan_data.get("diagnostics") or []),
+        "diagnostics": _redact_diagnostics(proj_diagnostics),
     }
 
 
@@ -1107,11 +1199,13 @@ def project_task_view(
     context = _extract_context(scan_data)
     scan_id = context["scan_id"]
     default_corr = context["correlation_id"]
+    proj_diagnostics: list[str] = list(_as_list(scan_data.get("diagnostics"), [], "diagnostics"))
 
-    # Build lookup index from Knowledge View so Task items reference exact stable Knowledge IDs
-    knowledge_by_url: dict[str, list[str]] = {}
+    # Build prioritized lookup index from Knowledge View so Task items reference
+    # representative stable Knowledge IDs in O(1) without O(K^2) explosion.
+    raw_by_url: dict[str, list[tuple[int, str]]] = {}
     knowledge_ids: set[str] = set()
-    for ent in kv.get("entities") or []:
+    for ent in _as_list(kv.get("entities"), proj_diagnostics, "knowledge_view.entities"):
         if not isinstance(ent, Mapping):
             continue
         eid = str(ent.get("id") or "")
@@ -1120,23 +1214,36 @@ def project_task_view(
         knowledge_ids.add(eid)
         eurl = str(ent.get("url") or "")
         if eurl:
-            knowledge_by_url.setdefault(normalize_url_for_key(eurl), []).append(eid)
+            prio = _ENTITY_KIND_REF_PRIORITY.get(str(ent.get("kind") or ""), 99)
+            raw_by_url.setdefault(normalize_url_for_key(eurl), []).append((prio, eid))
+
+    knowledge_by_url: dict[str, list[str]] = {}
+    for norm_u, pairs in raw_by_url.items():
+        pairs.sort(key=lambda pair: (pair[0], pair[1]))
+        knowledge_by_url[norm_u] = [eid for _prio, eid in pairs[:_MAX_KNOWLEDGE_REFS_PER_ITEM]]
 
     def _find_knowledge_refs(url: str = "", explicit_ids: Sequence[str] = ()) -> list[str]:
         refs: list[str] = []
+        seen: set[str] = set()
         for eid in explicit_ids:
             s = str(eid or "").strip()
-            if s and s in knowledge_ids and s not in refs:
+            if s and s in knowledge_ids and s not in seen:
+                seen.add(s)
                 refs.append(s)
+                if len(refs) >= _MAX_KNOWLEDGE_REFS_PER_ITEM:
+                    return refs
         if url:
             norm_u = normalize_url_for_key(redact_url(url))
-            for eid in knowledge_by_url.get(norm_u, []):
-                if eid not in refs:
+            for eid in knowledge_by_url.get(norm_u, ()):
+                if eid not in seen:
+                    seen.add(eid)
                     refs.append(eid)
+                    if len(refs) >= _MAX_KNOWLEDGE_REFS_PER_ITEM:
+                        return refs
         return refs
 
-    agent_state = scan_data.get("agent_state") if isinstance(scan_data.get("agent_state"), Mapping) else {}
-    cp = scan_data.get("checkpoint") if isinstance(scan_data.get("checkpoint"), Mapping) else {}
+    agent_state = _as_dict(scan_data.get("agent_state"), proj_diagnostics, "agent_state")
+    cp = _as_dict(scan_data.get("checkpoint"), proj_diagnostics, "checkpoint")
     agent_ver = f"agent_state:{agent_state.get('schema_version', 1)}" if agent_state else ""
     cp_ver = f"checkpoint:{cp.get('schema_version') or cp.get('source_version') or cp.get('version') or 1}" if cp else ""
 
@@ -1144,7 +1251,11 @@ def project_task_view(
     goals: list[dict[str, Any]] = []
     target_url = redact_url(str(scan_data.get("target_url") or cp.get("target_url") or ""))
     mode = str(scan_data.get("mode") or ("agent" if agent_state else "normal"))
-    checks = list(scan_data.get("checks") or cp.get("checks") or [])
+    checks = _as_list(
+        scan_data.get("checks") if scan_data.get("checks") is not None else cp.get("checks"),
+        proj_diagnostics,
+        "checks",
+    )
     if target_url or checks or agent_state:
         goal_id = _stable_id("goal", scan_id or context["run_id"], mode, target_url)
         goals.append({
@@ -1173,7 +1284,7 @@ def project_task_view(
             dependencies.append({"source": src, "target": tgt, "kind": kind})
 
     # 2a. AgentWorkItem entries
-    for idx, item in enumerate(agent_state.get("work_queue") or []):
+    for idx, item in enumerate(_as_list(agent_state.get("work_queue"), proj_diagnostics, "agent_state.work_queue")):
         if not isinstance(item, Mapping):
             continue
         wid = str(item.get("work_id") or "").strip() or _stable_id("work", item.get("role"), item.get("target"), item.get("check_type"), idx)
@@ -1183,9 +1294,9 @@ def project_task_view(
         w_status = str(item.get("status") or "planned")
         w_check = str(item.get("check_type") or "")
         w_corr = str(item.get("correlation_id") or default_corr)
-        ev_ids = [str(x) for x in (item.get("evidence_ids") or []) if str(x).strip()]
+        ev_ids = [str(x) for x in _as_list(item.get("evidence_ids"), proj_diagnostics, "work_item.evidence_ids") if str(x).strip()]
         parent_hyp = str(item.get("parent_hypothesis_id") or "").strip()
-        explicit_deps = [str(d) for d in (item.get("depends_on") or []) if str(d).strip()]
+        explicit_deps = [str(d) for d in _as_list(item.get("depends_on"), proj_diagnostics, "work_item.depends_on") if str(d).strip()]
         if parent_hyp and parent_hyp not in explicit_deps:
             explicit_deps.append(parent_hyp)
 
@@ -1201,6 +1312,7 @@ def project_task_view(
             ev_refs.append(_make_evidence_ref("traffic", wid, scan_id, url=w_target, ref_version=agent_ver, label=f"Traffic {safe_target}"))
 
         completion_reason = str(item.get("rejection_reason") or item.get("summary") or "")
+        w_attempts = _as_int(item.get("attempts"), proj_diagnostics, "work_item.attempts", default=0)
         work_items_by_id[wid] = {
             "work_id": wid,
             "title": f"[{w_role}] {w_check or 'explore'} {safe_target}".strip(),
@@ -1210,11 +1322,11 @@ def project_task_view(
             "dependencies": explicit_deps,
             "worker": w_role,
             "completion_reason": redact_text(completion_reason),
-            "attempts": int(item.get("attempts") or 0),
+            "attempts": w_attempts,
             "correlation_id": w_corr,
             "timestamp": item.get("timestamp") or context["timestamp"],
             "ref_version": agent_ver,
-            "provenance": "observed" if int(item.get("attempts") or 0) > 0 else "inferred",
+            "provenance": "observed" if w_attempts > 0 else "inferred",
             "knowledge_refs": k_refs,
             "evidence_refs": ev_refs,
             "source": "agent_work_queue",
@@ -1223,7 +1335,12 @@ def project_task_view(
             _add_dep(wid, dep, "depends_on")
 
     # 2b. Checkpoint completed & incomplete units
-    for raw_unit in sorted(str(u) for u in (cp.get("completed_units") or [])):
+    cp_completed = _as_list(cp.get("completed_units"), proj_diagnostics, "checkpoint.completed_units")
+    cp_trunc_counts = _as_dict(cp.get("truncation_counts"), proj_diagnostics, "checkpoint.truncation_counts")
+    cp_exhausted = _as_list(cp.get("exhausted_truncations"), proj_diagnostics, "checkpoint.exhausted_truncations")
+    cp_unrecovered = _as_list(cp.get("unrecovered_baseline"), proj_diagnostics, "checkpoint.unrecovered_baseline")
+
+    for raw_unit in sorted(str(u) for u in cp_completed):
         parsed = _parse_checkpoint_unit(raw_unit)
         wid = _stable_id("unit", raw_unit)
         if wid in work_items_by_id:
@@ -1249,7 +1366,7 @@ def project_task_view(
             "source": "checkpoint",
         }
 
-    for raw_unit in sorted(str(u) for u in (cp.get("exhausted_truncations") or [])):
+    for raw_unit in sorted(str(u) for u in cp_exhausted):
         parsed = _parse_checkpoint_unit(raw_unit)
         wid = _stable_id("unit", raw_unit)
         work_items_by_id[wid] = {
@@ -1261,7 +1378,7 @@ def project_task_view(
             "dependencies": [],
             "worker": "scanner",
             "completion_reason": "truncation_exhausted",
-            "attempts": int((cp.get("truncation_counts") or {}).get(raw_unit, 1) or 1),
+            "attempts": _as_int(cp_trunc_counts.get(raw_unit, 1), proj_diagnostics, "checkpoint.truncation_counts", default=1),
             "correlation_id": default_corr,
             "timestamp": cp.get("updated_at") or context["timestamp"],
             "ref_version": cp_ver,
@@ -1271,7 +1388,7 @@ def project_task_view(
             "source": "checkpoint",
         }
 
-    for raw_unit in sorted(str(u) for u in (cp.get("unrecovered_baseline") or [])):
+    for raw_unit in sorted(str(u) for u in cp_unrecovered):
         parsed = _parse_checkpoint_unit(raw_unit)
         wid = _stable_id("unit", raw_unit)
         if wid in work_items_by_id:
@@ -1296,12 +1413,16 @@ def project_task_view(
         }
 
     # 2c. Attack plans (planned items if not already represented)
-    for idx, plan in enumerate(scan_data.get("attack_plans") or []):
+    for idx, plan in enumerate(_as_list(scan_data.get("attack_plans"), proj_diagnostics, "attack_plans")):
         if not isinstance(plan, Mapping):
             continue
         p_url = str(plan.get("url") or "")
         p_field = str(plan.get("field_name") or plan.get("field") or "")
-        p_checks = plan.get("checks") or ([plan.get("check_type")] if plan.get("check_type") else [])
+        raw_p_checks = plan.get("checks")
+        if raw_p_checks is not None:
+            p_checks = _as_list(raw_p_checks, proj_diagnostics, "attack_plan.checks")
+        else:
+            p_checks = [plan.get("check_type")] if plan.get("check_type") else []
         wid = str(plan.get("plan_id") or _stable_id("plan", p_url, p_field, idx))
         if wid in work_items_by_id:
             continue
@@ -1313,7 +1434,7 @@ def project_task_view(
             "status": str(plan.get("status") or "planned"),
             "dependencies": [],
             "worker": "planner",
-            "completion_reason": str(plan.get("rationale") or ""),
+            "completion_reason": redact_text(str(plan.get("rationale") or "")),
             "attempts": 0,
             "correlation_id": default_corr,
             "timestamp": context["timestamp"],
@@ -1345,28 +1466,51 @@ def project_task_view(
             "knowledge_refs": _find_knowledge_refs(raw_t if raw_t.startswith(("http://", "https://")) else ""),
         })
 
-    for g in (scan_data.get("scan_gaps") or []):
+    for g in _as_list(scan_data.get("scan_gaps"), proj_diagnostics, "scan_gaps"):
         if isinstance(g, Mapping):
             _add_missing("scan_gap", g.get("url") or g.get("target") or "", str(g.get("reason") or "scan_gap"), "scan_gaps")
         else:
             _add_missing("scan_gap", str(g), "scan_gap", "scan_gaps")
-    for g in (agent_state.get("coverage_gaps") or []):
+    for g in _as_list(agent_state.get("coverage_gaps"), proj_diagnostics, "agent_state.coverage_gaps"):
         _add_missing("coverage_gap", str(g), "agent_coverage_gap", "agent_state", agent_ver)
-    for g in (agent_state.get("reviewer_gaps") or []):
+    for g in _as_list(agent_state.get("reviewer_gaps"), proj_diagnostics, "agent_state.reviewer_gaps"):
         _add_missing("reviewer_gap", str(g), "adversarial_reviewer_gap", "agent_state", agent_ver)
-    for e in (agent_state.get("evidence_errors") or []):
+    for e in _as_list(agent_state.get("evidence_errors"), proj_diagnostics, "agent_state.evidence_errors"):
         _add_missing("evidence_error", str(e), "evidence_integrity_gap", "agent_state", agent_ver)
-    for u in (scan_data.get("unscannable_urls") or []):
+    for u in _as_list(scan_data.get("unscannable_urls"), proj_diagnostics, "unscannable_urls"):
         _add_missing("unscannable_url", str(u), "unscannable_url", "crawl")
-    for raw_unit, count in (scan_data.get("truncation_counts") or cp.get("truncation_counts") or {}).items():
+    effective_trunc_counts = _as_dict(
+        scan_data.get("truncation_counts") if scan_data.get("truncation_counts") is not None else cp_trunc_counts,
+        proj_diagnostics,
+        "truncation_counts",
+    )
+    for raw_unit, count in effective_trunc_counts.items():
         parsed = _parse_checkpoint_unit(str(raw_unit))
         _add_missing("truncation", parsed["url"] or str(raw_unit), f"truncated_{count}_times", "checkpoint", cp_ver)
-    for raw_unit in (cp.get("unrecovered_baseline") or []):
+    for raw_unit in cp_unrecovered:
         parsed = _parse_checkpoint_unit(str(raw_unit))
         _add_missing("unrecovered_baseline", parsed["url"] or str(raw_unit), "baseline_recovery_pending", "checkpoint", cp_ver)
 
     sorted_work_items = sorted(work_items_by_id.values(), key=lambda w: (w["status"], w["work_id"]))
+    sorted_deps = sorted(dependencies, key=lambda d: (d["source"], d["target"], d["kind"]))
     sorted_missing = sorted(missing_obs, key=lambda m: (m["kind"], m["id"]))
+
+    truncated = bool(kv.get("truncated", False))
+    if len(sorted_work_items) > _MAX_WORK_ITEMS:
+        total_wi = len(sorted_work_items)
+        sorted_work_items = sorted_work_items[:_MAX_WORK_ITEMS]
+        truncated = True
+        proj_diagnostics.append(f"task_view: work_items truncated at {_MAX_WORK_ITEMS} (total {total_wi})")
+    if len(sorted_deps) > _MAX_EDGES:
+        total_deps = len(sorted_deps)
+        sorted_deps = sorted_deps[:_MAX_EDGES]
+        truncated = True
+        proj_diagnostics.append(f"task_view: dependencies truncated at {_MAX_EDGES} (total {total_deps})")
+    if len(sorted_missing) > _MAX_MISSING_OBSERVATIONS:
+        total_miss = len(sorted_missing)
+        sorted_missing = sorted_missing[:_MAX_MISSING_OBSERVATIONS]
+        truncated = True
+        proj_diagnostics.append(f"task_view: missing_observations truncated at {_MAX_MISSING_OBSERVATIONS} (total {total_miss})")
 
     by_status: dict[str, int] = {}
     by_worker: dict[str, int] = {}
@@ -1375,22 +1519,23 @@ def project_task_view(
         by_worker[wi["worker"]] = by_worker.get(wi["worker"], 0) + 1
 
     episodes = [
-        _redact_value(ep) for ep in (agent_state.get("episode_outcomes") or [])
+        _redact_value(ep) for ep in _as_list(agent_state.get("episode_outcomes"), proj_diagnostics, "agent_state.episode_outcomes")
         if isinstance(ep, Mapping)
     ]
-    cp_gen = int(agent_state.get("checkpoint_generation") or 0)
-    resumed = bool(scan_data.get("resumed", False) or cp_gen > 1 or bool(cp.get("completed_units")))
+    cp_gen = _as_int(agent_state.get("checkpoint_generation"), proj_diagnostics, "agent_state.checkpoint_generation", default=0)
+    resumed = bool(scan_data.get("resumed", False) or cp_gen > 1 or bool(cp_completed))
 
     return {
         "schema_id": TASK_VIEW_SCHEMA_ID,
         "schema_version": PROJECTION_SCHEMA_VERSION,
         "read_only": True,
+        "truncated": truncated,
         "context": context,
         "completeness": kv.get("completeness", "unknown"),
-        "completeness_reasons": list(kv.get("completeness_reasons") or []),
+        "completeness_reasons": list(_as_list(kv.get("completeness_reasons"), proj_diagnostics, "completeness_reasons")),
         "goals": goals,
         "work_items": sorted_work_items,
-        "dependencies": sorted(dependencies, key=lambda d: (d["source"], d["target"], d["kind"])),
+        "dependencies": sorted_deps,
         "missing_observations": sorted_missing,
         "completion_summary": {
             "status": str(agent_state.get("status") or scan_data.get("status") or "unknown"),
@@ -1404,12 +1549,13 @@ def project_task_view(
         "summary": {
             "goal_count": len(goals),
             "work_item_count": len(sorted_work_items),
-            "dependency_count": len(dependencies),
+            "dependency_count": len(sorted_deps),
             "missing_observation_count": len(sorted_missing),
+            "truncated": truncated,
             "by_status": by_status,
             "by_worker": by_worker,
         },
-        "diagnostics": list(scan_data.get("diagnostics") or []),
+        "diagnostics": _redact_diagnostics(proj_diagnostics),
     }
 
 
@@ -1430,10 +1576,20 @@ def project_dual_graph(scan_data: Mapping[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _read_json_safe(path: Path, diagnostics: list[str], label: str) -> dict[str, Any] | None:
+def _read_json_safe(
+    path: Path,
+    diagnostics: list[str],
+    label: str,
+    *,
+    max_bytes: int = _MAX_JSON_BYTES,
+) -> dict[str, Any] | None:
     if not path.is_file():
         return None
     try:
+        size = path.stat().st_size
+        if size > max_bytes:
+            diagnostics.append(f"{label}: skipped (size {size} exceeds {max_bytes} bytes)")
+            return None
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             return data
@@ -1523,24 +1679,25 @@ def load_scan_observation_data(
             data["aborted"] = bool(ev.get("aborted", False))
             data["target_url"] = ev.get("target") or ev.get("target_url") or ""
             data["mode"] = ev.get("mode") or data.get("mode") or "normal"
-            data["findings"] = list(ev.get("findings") or [])
+            data["findings"] = list(_as_list(ev.get("findings"), diagnostics, "evidence.json:findings"))
             if "findings_available" in ev:
                 data["findings_available"] = ev["findings_available"]
-            data["visited_urls"] = list(ev.get("visited_urls") or [])
-            data["attack_plans"] = list(ev.get("attack_plans") or [])
-            data["pages"] = list(ev.get("pages") or ev.get("crawled_pages") or [])
-            data["nodes"] = list(ev.get("nodes") or [])
-            data["edges"] = list(ev.get("edges") or [])
-            if isinstance(ev.get("page_graph"), dict):
-                data["page_graph"] = dict(ev["page_graph"])
-            if isinstance(ev.get("scan_gaps"), list):
-                data["scan_gaps"] = list(ev["scan_gaps"])
-            if isinstance(ev.get("unscannable_urls"), list):
-                data["unscannable_urls"] = list(ev["unscannable_urls"])
-            if isinstance(ev.get("wave_errors"), list):
-                data["wave_errors"] = list(ev["wave_errors"])
-            if isinstance(ev.get("auth_state"), dict):
-                data["auth_state"] = dict(ev["auth_state"])
+            data["visited_urls"] = list(_as_list(ev.get("visited_urls"), diagnostics, "evidence.json:visited_urls"))
+            data["attack_plans"] = list(_as_list(ev.get("attack_plans"), diagnostics, "evidence.json:attack_plans"))
+            raw_pages = ev.get("pages") if ev.get("pages") is not None else ev.get("crawled_pages")
+            data["pages"] = list(_as_list(raw_pages, diagnostics, "evidence.json:pages"))
+            data["nodes"] = list(_as_list(ev.get("nodes"), diagnostics, "evidence.json:nodes"))
+            data["edges"] = list(_as_list(ev.get("edges"), diagnostics, "evidence.json:edges"))
+            if ev.get("page_graph") is not None:
+                data["page_graph"] = _as_dict(ev.get("page_graph"), diagnostics, "evidence.json:page_graph")
+            if ev.get("scan_gaps") is not None:
+                data["scan_gaps"] = list(_as_list(ev.get("scan_gaps"), diagnostics, "evidence.json:scan_gaps"))
+            if ev.get("unscannable_urls") is not None:
+                data["unscannable_urls"] = list(_as_list(ev.get("unscannable_urls"), diagnostics, "evidence.json:unscannable_urls"))
+            if ev.get("wave_errors") is not None:
+                data["wave_errors"] = list(_as_list(ev.get("wave_errors"), diagnostics, "evidence.json:wave_errors"))
+            if ev.get("auth_state") is not None:
+                data["auth_state"] = _as_dict(ev.get("auth_state"), diagnostics, "evidence.json:auth_state")
 
         cp_raw = _read_json_safe(d / "checkpoint.json", diagnostics, "checkpoint.json")
         if cp_raw is not None:
@@ -1558,16 +1715,16 @@ def load_scan_observation_data(
             data["checkpoint"] = cp_data
             if not data.get("target_url"):
                 data["target_url"] = cp_data.get("target_url") or ""
-            if not data.get("checks") and cp_data.get("checks"):
-                data["checks"] = list(cp_data["checks"])
-            if not data["findings"] and cp_data.get("findings"):
-                data["findings"] = list(cp_data["findings"])
-            if cp_data.get("reached_urls"):
-                data["visited_urls"].extend(cp_data["reached_urls"])
-            if cp_data.get("truncation_counts"):
-                data["truncation_counts"] = dict(cp_data["truncation_counts"])
-            if cp_data.get("exhausted_truncations"):
-                data["exhausted_truncations"] = list(cp_data["exhausted_truncations"])
+            if not data.get("checks") and cp_data.get("checks") is not None:
+                data["checks"] = list(_as_list(cp_data.get("checks"), diagnostics, "checkpoint.json:checks"))
+            if not data["findings"] and cp_data.get("findings") is not None:
+                data["findings"] = list(_as_list(cp_data.get("findings"), diagnostics, "checkpoint.json:findings"))
+            if cp_data.get("reached_urls") is not None:
+                data["visited_urls"].extend(_as_list(cp_data.get("reached_urls"), diagnostics, "checkpoint.json:reached_urls"))
+            if cp_data.get("truncation_counts") is not None:
+                data["truncation_counts"] = _as_dict(cp_data.get("truncation_counts"), diagnostics, "checkpoint.json:truncation_counts")
+            if cp_data.get("exhausted_truncations") is not None:
+                data["exhausted_truncations"] = list(_as_list(cp_data.get("exhausted_truncations"), diagnostics, "checkpoint.json:exhausted_truncations"))
             if data["status"] == "unknown":
                 data["status"] = "partial"
 
@@ -1588,8 +1745,8 @@ def load_scan_observation_data(
             data["mode"] = "agent" if data.get("mode") in (None, "", "normal") else data["mode"]
             if data["status"] == "unknown" and ag_data.get("status"):
                 data["status"] = str(ag_data["status"])
-            if ag_data.get("visited_urls"):
-                data["visited_urls"].extend(ag_data["visited_urls"])
+            if ag_data.get("visited_urls") is not None:
+                data["visited_urls"].extend(_as_list(ag_data.get("visited_urls"), diagnostics, "agent_state.json:visited_urls"))
 
         data["probe_attempts"] = _read_jsonl_safe(d / "probe_attempts.jsonl", diagnostics, "probe_attempts.jsonl")
         data["verification_results"] = _read_jsonl_safe(d / "verification_results.jsonl", diagnostics, "verification_results.jsonl")

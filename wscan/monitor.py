@@ -2159,13 +2159,21 @@ class MonitorServer:
         if self.output_dir:
             active_ids.add(Path(self.output_dir).name)
 
+        def _merge_live(persisted: dict[str, Any], live: dict[str, Any]) -> dict[str, Any]:
+            for k, v in live.items():
+                if not v:
+                    continue
+                if k == "status" and v == "idle" and persisted.get("status") not in (None, "", "unknown", "idle"):
+                    continue
+                persisted[k] = v
+            return persisted
+
         if target_id:
             if target_id in active_ids:
                 live = self._get_live_crawl_graph_data()
                 if self.output_dir and Path(self.output_dir).is_dir():
                     persisted = load_scan_observation_data(Path(self.output_dir), scan_id=target_id)
-                    persisted.update({k: v for k, v in live.items() if v})
-                    return persisted, 200
+                    return _merge_live(persisted, live), 200
                 return live, 200
             d = self._scan_dir(target_id)
             if d is None or not d.is_dir():
@@ -2182,8 +2190,7 @@ class MonitorServer:
         active_id = self.api_scan_id or self.current_scan_id or ""
         if self.output_dir and Path(self.output_dir).is_dir():
             persisted = load_scan_observation_data(Path(self.output_dir), scan_id=active_id)
-            persisted.update({k: v for k, v in live.items() if v})
-            return persisted, 200
+            return _merge_live(persisted, live), 200
         return live, 200
 
     # checkpoint.json の途中経過を読む上限（超えたら件数不明のまま＝履歴一覧を重くしない）。

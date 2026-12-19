@@ -600,10 +600,13 @@
     const api = options.api;
     let initialScanId = options.scanId || null;
     let targetNodeId = options.nodeId || null;
+    let targetTaskId = options.taskId || null;
     let targetUrl = options.url || null;
     let currentData = null;
     let currentKnowledgeData = null;
     let currentTaskData = null;
+    let currentKnowledgeScanId = null;
+    let currentTaskScanId = null;
     let currentMode = (options.mode && ['graph', 'explorer', 'list', 'knowledge', 'tasks'].includes(options.mode)) ? options.mode : 'graph';
     let currentKindFilter = options.kind || 'all';
     let searchQuery = options.search || '';
@@ -890,11 +893,45 @@
     }
 
     // ── Helper: Load Knowledge / Task View (read-only) ──
-    async function loadKnowledgeOrTaskView(mode, selectedKnowledgeId) {
+    function renderCachedKnowledgeOrTask(mode, selectedKnowledgeId) {
+      const ktMod = global.VulixKnowledgeTaskView;
+      if (!ktMod) return false;
+      const scanKey = initialScanId || '';
+      if (mode === 'knowledge' && currentKnowledgeData && currentKnowledgeScanId === scanKey) {
+        hideBanner();
+        ktMod.renderKnowledgeView(knowledgeSurface, currentKnowledgeData, {
+          document: doc,
+          scanId: initialScanId,
+          selectedNodeId: selectedKnowledgeId || targetNodeId || '',
+          query: searchQuery,
+        });
+        return true;
+      }
+      if (mode === 'tasks' && currentTaskData && currentTaskScanId === scanKey) {
+        hideBanner();
+        ktMod.renderTaskView(taskSurface, currentTaskData, {
+          document: doc,
+          scanId: initialScanId,
+          selectedTaskId: targetTaskId || '',
+          query: searchQuery,
+          onSelectKnowledgeNode: (kid) => {
+            targetNodeId = kid;
+            setMode('knowledge', kid);
+          },
+        });
+        return true;
+      }
+      return false;
+    }
+
+    async function loadKnowledgeOrTaskView(mode, selectedKnowledgeId, forceReload) {
       const ktMod = global.VulixKnowledgeTaskView;
       const targetSurface = mode === 'knowledge' ? knowledgeSurface : taskSurface;
       if (!ktMod) {
         showBanner('error', 'Knowledge / Task ビューモジュールを読み込めませんでした。');
+        return;
+      }
+      if (!forceReload && renderCachedKnowledgeOrTask(mode, selectedKnowledgeId)) {
         return;
       }
       const endpoint = mode === 'knowledge'
@@ -908,8 +945,10 @@
           return;
         }
         hideBanner();
+        const scanKey = initialScanId || '';
         if (mode === 'knowledge') {
           currentKnowledgeData = res.data;
+          currentKnowledgeScanId = scanKey;
           ktMod.renderKnowledgeView(targetSurface, currentKnowledgeData, {
             document: doc,
             scanId: initialScanId,
@@ -918,9 +957,12 @@
           });
         } else {
           currentTaskData = res.data;
+          currentTaskScanId = scanKey;
           ktMod.renderTaskView(targetSurface, currentTaskData, {
             document: doc,
             scanId: initialScanId,
+            selectedTaskId: targetTaskId || '',
+            query: searchQuery,
             onSelectKnowledgeNode: (kid) => {
               targetNodeId = kid;
               setMode('knowledge', kid);
@@ -936,7 +978,9 @@
     function setMode(mode, selectedKnowledgeId) {
       currentMode = mode;
       [modeBtnGraph, modeBtnExplorer, modeBtnList, modeBtnKnowledge, modeBtnTasks].forEach((b) => {
-        b.classList.toggle('active', b.dataset.mode === mode);
+        const isActive = b.dataset.mode === mode;
+        b.classList.toggle('active', isActive);
+        b.setAttribute('aria-pressed', String(isActive));
       });
 
       graphSurface.hidden = mode !== 'graph';
@@ -1730,8 +1774,8 @@
         hideBanner();
         renderActiveMode();
 
-        // Node / URL lookup from options or route
-        if (targetUrl || targetNodeId) {
+        // Node / URL lookup from options or route (Crawl graph modes only; Knowledge/Task modes resolve their own IDs)
+        if ((targetUrl || targetNodeId) && ['graph', 'explorer', 'list'].includes(currentMode)) {
           const lookup = findCrawlNode(currentData.nodes, { url: targetUrl, nodeId: targetNodeId });
           if (lookup.found) {
             selectedNodeId = lookup.node.id;
@@ -1794,6 +1838,10 @@
     scanSelect.addEventListener('change', () => {
       const selectedId = scanSelect.value;
       initialScanId = selectedId || null;
+      currentKnowledgeData = null;
+      currentTaskData = null;
+      currentKnowledgeScanId = null;
+      currentTaskScanId = null;
       if (typeof window !== 'undefined' && window.location) {
         if (initialScanId) {
           window.location.hash = `#/crawl?scan=${encodeURIComponent(initialScanId)}`;
@@ -1805,6 +1853,10 @@
     });
 
     reloadBtn.addEventListener('click', () => {
+      currentKnowledgeData = null;
+      currentTaskData = null;
+      currentKnowledgeScanId = null;
+      currentTaskScanId = null;
       loadCrawlGraph(initialScanId);
     });
 
@@ -1863,7 +1915,9 @@
     loadScansList();
     if (currentMode === 'knowledge' || currentMode === 'tasks') {
       [modeBtnGraph, modeBtnExplorer, modeBtnList, modeBtnKnowledge, modeBtnTasks].forEach((b) => {
-        b.classList.toggle('active', b.dataset.mode === currentMode);
+        const isActive = b.dataset.mode === currentMode;
+        b.classList.toggle('active', isActive);
+        b.setAttribute('aria-pressed', String(isActive));
       });
       graphSurface.hidden = true;
       explorerSurface.hidden = true;
@@ -1926,6 +1980,7 @@
             api: activeScope,
             scanId: route && route.scanId ? route.scanId : null,
             nodeId: route && route.nodeId ? route.nodeId : null,
+            taskId: route && route.taskId ? route.taskId : null,
             url: route && route.url ? route.url : null,
             mode: route && route.mode ? route.mode : null,
             kind: route && route.kind ? route.kind : null,
