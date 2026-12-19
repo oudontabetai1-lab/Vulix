@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, replace
 from enum import Enum
 from itertools import count
@@ -40,14 +41,28 @@ class QueueResult:
 class BoundedJobQueue:
     """Stable priority queue with explicit bounded-capacity and state results."""
 
-    def __init__(self, capacity: int):
+    def __init__(self, capacity: int, history_limit: Optional[int] = None):
         if isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 1:
             raise ValueError("capacity must be a positive integer")
+        if history_limit is None:
+            history_limit = capacity
+        elif isinstance(history_limit, bool) or not isinstance(history_limit, int) or history_limit < 0:
+            raise ValueError("history_limit must be a non-negative integer")
         self.capacity = capacity
+        self.history_limit = history_limit
         self._jobs: dict[str, Job] = {}
         self._order: dict[str, int] = {}
+        self._terminal_order: deque[str] = deque()
         self._sequence = count()
         self._ids = count(1)
+
+    def _record_terminal(self, job_id: str) -> None:
+        # 終了済みジョブの保持上限を超えた分を古い順に破棄する
+        self._terminal_order.append(job_id)
+        while len(self._terminal_order) > self.history_limit:
+            evicted_id = self._terminal_order.popleft()
+            self._jobs.pop(evicted_id, None)
+            self._order.pop(evicted_id, None)
 
     def _active_duplicate(self, job: Job) -> Optional[Job]:
         for existing in self._jobs.values():
@@ -94,16 +109,32 @@ class BoundedJobQueue:
         if not job.cancelable:
             return QueueResult(False, job_id, "cancellation_forbidden")
         self._jobs[job_id] = replace(job, state=JobState.CANCELLED, cancelable=False)
+        self._record_terminal(job_id)
         return QueueResult(True, job_id)
 
-    def finish(self, job_id: str, *, result_id: Optional[str] = None, retryable: bool = False) -> QueueResult:
+    def finish(
+        self,
+        job_id: str,
+        *,
+        succeeded: bool,
+        result_id: Optional[str] = None,
+        retryable: bool = False,
+    ) -> QueueResult:
         job = self._jobs.get(job_id)
         if job is None:
             return QueueResult(False, reason="not_found")
         if job.state is not JobState.RUNNING:
             return QueueResult(False, job_id, "not_running")
-        state = JobState.FAILED if retryable else JobState.SUCCEEDED
-        self._jobs[job_id] = replace(job, state=state, result_id=result_id, retryable=retryable)
+        if succeeded and retryable:
+            return QueueResult(False, job_id, "retryable_on_success")
+        state = JobState.SUCCEEDED if succeeded else JobState.FAILED
+        self._jobs[job_id] = replace(
+            job,
+            state=state,
+            result_id=result_id,
+            retryable=False if succeeded else retryable,
+        )
+        self._record_terminal(job_id)
         return QueueResult(True, job_id)
 
     def retry(self, job_id: str) -> QueueResult:
@@ -114,11 +145,13 @@ class BoundedJobQueue:
             return QueueResult(False, job_id, "retry_forbidden")
         duplicate = self._active_duplicate(job)
         if duplicate:
+            self._jobs[job_id] = replace(job, retryable=False)
             return QueueResult(True, duplicate.id, deduplicated=True)
         if self._active_count() >= self.capacity:
             return QueueResult(False, reason="capacity_exceeded")
         new_id = f"job-{next(self._ids)}"
         retried = replace(job, id=new_id, state=JobState.QUEUED, result_id=None, retryable=False, cancelable=True)
+        self._jobs[job_id] = replace(job, retryable=False)
         self._jobs[new_id] = retried
         self._order[new_id] = next(self._sequence)
         return QueueResult(True, new_id)
