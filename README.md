@@ -561,6 +561,8 @@ Agent / Hybrid 偵察はローカルのテキスト専用モデルでも DOM・�
 | `--experience-memory` | 無効 | Agent の経験記憶を有効化。episode の結果を出力先へ残し、同じ対象の次の episode と `--resume` で参考情報として文脈へ載せる（Agent Skills と合わせて上限付き。`features.agent_experience_memory`、既定: false） |
 | `--grounding-tools` / `--no-grounding-tools` | 有効 | Agent に決定論の確認ツール（注入オラクル・JS 静的解析・バイパス変種・技術特定）を渡す（`features.agent_grounding_tools`、既定: true）。通信しない純粋関数で、攻撃対象外の URL は拒否。一致は Finding に注記するだけで Finding を消さず確度も上げない |
 | `--runtime-profile minimal\|standard\|experimental` | `agent_runtime_profile`（既定 `standard`） | Agent の Runtime Profile。`minimal` は実験機能（決定論確認ツール・JIT コンテキスト・情報利得の観測・経験記憶）を外し、capability manifest で任意の grounding / scanner tool を登録対象から除き、最大ステップを 50 に抑える。`standard` は各フラグの設定どおり。`experimental` は実験機能をすべて有効にする。scope・認証・秘密情報・証跡のガードはどれも同じ。未知の値は入力エラー。`--resume` は元の run と同じ profile が必要 |
+| `--execution-profile agent\|exploration_only\|advisor` | `agent` | 実行権限プロファイル。`exploration_only` は許可済みスコープ内の低影響な読み取り探索・観測のみ許可（能動スキャナ・状態変更・任意リクエスト/コマンド禁止）。`advisor` はローカル証跡の参照と助言のみ（ネットワーク送信・ブラウザ起動不可）。`exploration_only`/`advisor` は `features.exploration_only_profile` 有効時のみ起動可（未有効時は安全側に拒否）。詳細は [探索専用プロファイルと権限境界 ADR](docs/exploration-permission-boundary-adr.md) |
+| `--exploration-only-profile` / `--no-exploration-only-profile` | `features.exploration_only_profile`（既定: 無効） | 探索専用 / Advisor プロファイルの権限境界機能フラグを CLI から切り替える（ダッシュボードの「探索専用/Advisor 権限境界」トグルと共通） |
 | `--report-lang ja\|en` | `output.language` (既定 `ja`) | Agent HTML レポートの出力言語 |
 | `--port PORT` | `8765` | モニターポート |
 | `--no-monitor`, `--no-open-report` | 無効 | モニター/自動表示を無効化（モニター有効時は `/app#/monitor?scan=<scan_id>` を自動表示） |

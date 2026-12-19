@@ -411,14 +411,19 @@ def register_grounding_controller_actions(
     dispatcher: GroundingDispatcher,
     *,
     on_result: Optional[Callable[[str, dict[str, Any], GroundingResult], None]] = None,
+    allowed_tools: Optional[frozenset[str]] = None,
 ) -> None:
-    """browser-use の Controller へ 4 ツールを登録する。
+    """browser-use の Controller へ決定論確認ツールを登録する。
 
     browser-use 0.12 は **kwargs の action を拒否するため、引数は明示する。
     dict 引数は provider の strict schema で弾かれないよう JSON 文字列で受ける。
     ``context`` 等は browser-use の予約引数名なので使わない。
     ``on_result`` は呼び出し引数と結果を受け取る（Finding への注記用）。
+    ``allowed_tools`` が指定されたときは、その集合に含まれるツールだけを登録する。
     """
+
+    def _permitted(name: str) -> bool:
+        return allowed_tools is None or name in allowed_tools
 
     async def _run(tool_name: str, args: dict[str, Any], **kwargs) -> str:
         result = await dispatcher.dispatch(tool_name, **kwargs)
@@ -433,13 +438,6 @@ def register_grounding_controller_actions(
         result = GroundingResult("unsupported", error=f"{field_name} must be a JSON object")
         return json.dumps(dispatcher._emit(result, tool_name).to_dict(), ensure_ascii=False, default=str)
 
-    @controller.action(
-        "Deterministically confirm a SQL/HTML-attribute/JS-string injection hypothesis. "
-        "Call first with only probe_context, marker_left and marker_right (short alphanumeric strings) "
-        "to receive probe values; submit each probe value to the field yourself, then call again "
-        "with responses_json = JSON object {probe_name: response body}. "
-        "probe_context: sql | html_attr | js_string. url and field_name identify the tested input."
-    )
     async def confirm_injection(
         probe_context: str,
         marker_left: str,
@@ -478,19 +476,11 @@ def register_grounding_controller_actions(
             "confirm_injection", args, probe_set=probe_set, responses=responses, url=url,
         )
 
-    @controller.action(
-        "Statically analyze JavaScript source text you already read for source-to-sink flows "
-        "(the code is never executed). url is where the script was loaded from."
-    )
     async def analyze_js_dataflow(source: str, url: str = "") -> str:
         return await _run(
             "analyze_js_dataflow", {"url": url}, source=source, origin=url, url=url,
         )
 
-    @controller.action(
-        "Generate bounded deterministic bypass variants for a check type "
-        "(e.g. sqli, xss, os, path_traversal). seeds are payloads that were filtered."
-    )
     async def get_bypass_variants(
         check_type: str, seeds: list[str] | None = None, url: str = "",
     ) -> str:
@@ -499,10 +489,6 @@ def register_grounding_controller_actions(
             check_type=check_type, seeds=list(seeds or []) or None, url=url,
         )
 
-    @controller.action(
-        "Fingerprint CMS and disclosed component versions from response headers and HTML "
-        "you already observed. headers_json is a JSON object {header: value}."
-    )
     async def fingerprint_tech(headers_json: str = "", html: str = "", url: str = "") -> str:
         headers = _json_object(headers_json)
         if headers is None:
@@ -511,3 +497,30 @@ def register_grounding_controller_actions(
             "fingerprint_tech", {"url": url},
             headers=headers or None, html=html, url=url,
         )
+
+    if _permitted("confirm_injection"):
+        controller.action(
+            "Deterministically confirm a SQL/HTML-attribute/JS-string injection hypothesis. "
+            "Call first with only probe_context, marker_left and marker_right (short alphanumeric strings) "
+            "to receive probe values; submit each probe value to the field yourself, then call again "
+            "with responses_json = JSON object {probe_name: response body}. "
+            "probe_context: sql | html_attr | js_string. url and field_name identify the tested input."
+        )(confirm_injection)
+
+    if _permitted("analyze_js_dataflow"):
+        controller.action(
+            "Statically analyze JavaScript source text you already read for source-to-sink flows "
+            "(the code is never executed). url is where the script was loaded from."
+        )(analyze_js_dataflow)
+
+    if _permitted("get_bypass_variants"):
+        controller.action(
+            "Generate bounded deterministic bypass variants for a check type "
+            "(e.g. sqli, xss, os, path_traversal). seeds are payloads that were filtered."
+        )(get_bypass_variants)
+
+    if _permitted("fingerprint_tech"):
+        controller.action(
+            "Fingerprint CMS and disclosed component versions from response headers and HTML "
+            "you already observed. headers_json is a JSON object {header: value}."
+        )(fingerprint_tech)

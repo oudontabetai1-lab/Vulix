@@ -513,6 +513,7 @@
     'toggles.agent_jit_context': 'ai',
     'toggles.agent_experience_memory': 'ai',
     'toggles.agent_grounding_tools': 'ai',
+    'toggles.exploration_only_profile': 'ai',
     'agent_vision': 'ai',
     'agent_runtime_profile': 'ai',
     'agent_model': 'ai',
@@ -566,7 +567,7 @@
     'llm_max_retries', 'toggles.use_planner', 'toggles.interactive_plan',
     'toggles.enable_ai_analysis', 'toggles.enable_waf_detection',
     'toggles.enable_payload_learning', 'toggles.enable_llm_web_browsing',
-    'toggles.agent_jit_context', 'toggles.agent_experience_memory', 'toggles.agent_grounding_tools',
+    'toggles.agent_jit_context', 'toggles.agent_experience_memory', 'toggles.agent_grounding_tools', 'toggles.exploration_only_profile',
     'agent_ollama_url', 'agent_max_steps', 'hybrid_ollama_url', 'hybrid_max_steps',
 
     // Advanced tab advanced
@@ -981,6 +982,7 @@
         agent_jit_context: Boolean(toggles.agent_jit_context),
         agent_experience_memory: Boolean(toggles.agent_experience_memory),
         agent_grounding_tools: toggles.agent_grounding_tools !== false,
+        exploration_only_profile: Boolean(toggles.exploration_only_profile),
         headless: true,
         open_report: true,
       };
@@ -1059,6 +1061,7 @@
         agent_jit_context: Boolean(toggles.agent_jit_context),
         agent_experience_memory: Boolean(toggles.agent_experience_memory),
         agent_grounding_tools: toggles.agent_grounding_tools !== false,
+        exploration_only_profile: Boolean(toggles.exploration_only_profile),
         max_payloads: parseIntOrDefault(getVal('cfgMaxPayloads'), 0),
         state_profile: getVal('cfgStateProfile') || 'unrestricted',
         allow_state_changing_probes: Boolean(toggles.allow_state_changing_probes),

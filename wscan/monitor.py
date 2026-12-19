@@ -1103,6 +1103,25 @@ class MonitorServer:
             from wscan.capability_manifest import get_capability_manifest
             return JSONResponse(get_capability_manifest())
 
+        @app.get("/api/permission-boundary")
+        @app.get("/api/v1/permission-boundary")
+        async def api_permission_boundary():
+            """Return canonical execution profile permission matrix and denial reasons."""
+            from wscan.permission_boundary import (
+                DENIAL_REASON_MESSAGES,
+                permission_matrix_summary,
+            )
+            return JSONResponse({
+                "profiles": permission_matrix_summary(),
+                "denial_reasons": {
+                    reason.value: msg for reason, msg in DENIAL_REASON_MESSAGES.items()
+                },
+                "feature_flag": "features.exploration_only_profile",
+                "feature_enabled": bool(
+                    (self.default_scan_cfg.get("toggles") or {}).get("exploration_only_profile", False)
+                ),
+            })
+
         @app.get("/api/agent-skills")
         @app.get("/api/v1/agent-skills")
         async def api_agent_skills():

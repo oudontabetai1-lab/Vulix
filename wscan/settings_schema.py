@@ -248,6 +248,7 @@ FIELDS = (
     _field('toggles.agent_jit_context', 'Agent JIT コンテキスト', False, modes=('agent', 'hybrid')),
     _field('toggles.agent_experience_memory', 'Agent 経験記憶', False, modes=('agent', 'hybrid')),
     _field('toggles.agent_grounding_tools', 'Agent 決定論確認ツール', True, modes=('agent', 'hybrid')),
+    _field('toggles.exploration_only_profile', '探索専用/Advisor 権限境界', False, modes=('agent', 'hybrid')),
     _field("concurrency", "ブラウザ並列数", 1, constraints={"minimum": 0}),
     _field("max_payloads", "最大ペイロード数", 0, constraints={"minimum": 0}),
     _field("toggles.fast_mode", "高速モード", False),

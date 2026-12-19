@@ -83,9 +83,27 @@ _TARGET_HANDLER_TIMEOUT_SECONDS = 3.0
 
 
 def _agent_network_block_reason(request: dict, policy: ScopePolicy, *, auth_phase=False,
-                                login_url="", exclude_fields=()) -> str:
+                                login_url="", exclude_fields=(),
+                                permission_boundary=None) -> str:
     """CDP request pause 時の scope/mutation 判定。理由コードだけを返す純粋関数。"""
     url = str(request.get("url") or "")
+    raw_method = str(request.get("method") or "").strip().upper()
+    body = str(request.get("postData") or request.get("post_data") or "")
+    if permission_boundary is not None:
+        from .permission_boundary import ExecutionProfile
+        if (
+            permission_boundary.permissions is None
+            or permission_boundary.profile in (ExecutionProfile.EXPLORATION_ONLY, ExecutionProfile.ADVISOR)
+        ):
+            b_dec = permission_boundary.check_network_request(
+                url,
+                method=raw_method,
+                headers=request.get("headers") if isinstance(request.get("headers"), dict) else None,
+                body=body,
+                actor="llm",
+            )
+            if b_dec.denied:
+                return b_dec.reason_code
     decision = evaluate_scope(url, policy)
     if not decision.allowed:
         return decision.reason
@@ -454,6 +472,7 @@ def filter_probe_actions(
     scope_policy: Any | None = None,
     current_url: str = "",
     allowed_tools: frozenset[str] | None = None,
+    permission_boundary: Any | None = None,
 ) -> FilterActionResult:
     """Agent の action 列を実行時境界で検証し、不正なアクションを決定論的に遮断する。"""
     auth_values = frozenset(value for value in allowed_auth_values if value)
@@ -475,6 +494,34 @@ def filter_probe_actions(
 
         action_name = next(iter(action_data))
         action_params = action_data[action_name]
+
+        # 0. PermissionBoundary（exploration_only / advisor / 未構成・不正プロファイル）の厳格適用
+        if permission_boundary is not None:
+            from .permission_boundary import ExecutionProfile
+            if (
+                permission_boundary.permissions is None
+                or permission_boundary.profile in (ExecutionProfile.EXPLORATION_ONLY, ExecutionProfile.ADVISOR)
+            ):
+                b_url = ""
+                if isinstance(action_params, dict):
+                    b_url = str(action_params.get("url") or "")
+                elif isinstance(action_params, str) and action_name in _NAVIGATION_ACTIONS:
+                    b_url = action_params
+                b_dec = permission_boundary.check_tool_call(
+                    action_name,
+                    action_params if isinstance(action_params, dict) else {},
+                    url=b_url,
+                    actor="llm",
+                    operation_safety="read_only",
+                )
+                if b_dec.denied:
+                    blocked += 1
+                    blocked_reasons.append({
+                        "action": action_name,
+                        "reason": b_dec.reason_code,
+                        "details": b_dec.detail or b_dec.message,
+                    })
+                    continue
 
         # 1. スコープ変更要求の遮断
         if action_name in _SCOPE_MODIFICATION_ACTIONS:
@@ -985,6 +1032,8 @@ class AgentBrowserScanner:
         grounding_tools: bool = False,
         runtime_profile: str = "standard",
         experience_memory: bool = False,
+        execution_profile: str = "agent",
+        exploration_only_feature_enabled: bool = True,
     ):
         # CDP / SecurityWatchdog が scheme 無し URL を拒否するため補完する。
         raw_target_url = str(target_url or "").strip()
@@ -1118,13 +1167,33 @@ class AgentBrowserScanner:
             target_urls=tuple(self.target_urls), access_urls=tuple(self.access_urls),
             exclude_urls=tuple(self.exclude_urls), login_url=self.login_url,
         )
+        from .permission_boundary import (
+            BoundaryBudget,
+            ExecutionProfile,
+            PermissionBoundary,
+            parse_execution_profile,
+        )
+        self.execution_profile = parse_execution_profile(execution_profile).value
+        self._exploration_only_feature_enabled = bool(exploration_only_feature_enabled)
+        self._permission_boundary = PermissionBoundary(
+            self.execution_profile,
+            scope_policy=self._network_guard_policy,
+            budget=BoundaryBudget(
+                max_steps=max(1, int(self.max_steps)),
+                max_requests=0 if self.execution_profile == ExecutionProfile.ADVISOR.value else max(1, int(self.max_steps) * 10),
+            ),
+            feature_enabled=self._exploration_only_feature_enabled,
+        )
 
     def _maybe_register_grounding_tools(self, controller) -> None:
         """grounding_tools 有効かつ profile 許可時だけ決定論ツールを Controller へ登録する。"""
         if not self.grounding_tools:
             return
-        allowed = RUNTIME_PROFILE_CAPABILITIES[self.runtime_profile]
-        if not (_GROUNDING_AGENT_TOOLS & allowed):
+        perms = self._permission_boundary.permissions
+        allowed_grounding = (
+            perms.allowed_grounding_tools if perms is not None else frozenset()
+        ) & RUNTIME_PROFILE_CAPABILITIES[self.runtime_profile]
+        if not allowed_grounding:
             return
         from wscan.agent_grounding_tools import (
             GroundingDispatcher,
@@ -1134,6 +1203,7 @@ class AgentBrowserScanner:
             controller,
             GroundingDispatcher(scope_policy=self._network_guard_policy),
             on_result=self._record_grounding_result,
+            allowed_tools=allowed_grounding,
         )
 
     def _allowed_action_names(self) -> frozenset[str]:
@@ -1152,12 +1222,23 @@ class AgentBrowserScanner:
             raise RuntimeError("Agent capability manifest could not be enforced")
 
     def _registered_tool_names(self) -> tuple[str, ...]:
-        """Runtime Profile と harness の有無で実際に Controller へ登録する tool 名。"""
+        """Runtime Profile と権限境界、harness の有無で実際に Controller へ登録する tool 名。"""
         names: list[str] = []
+        perms = self._permission_boundary.permissions
+        if perms is None:
+            return ()
         if self.grounding_tools:
-            names += ["confirm_injection", "analyze_js_dataflow", "get_bypass_variants", "fingerprint_tech"]
+            for name in ("confirm_injection", "analyze_js_dataflow", "get_bypass_variants", "fingerprint_tech"):
+                if name in perms.allowed_grounding_tools:
+                    names.append(name)
         if self._harness:
-            names += ["list_scanner_capabilities", "schedule_scanner", "run_scanner_work", "verify_hypothesis"]
+            if "list_scanner_capabilities" in perms.allowed_scanner_tools:
+                names.append("list_scanner_capabilities")
+            if perms.allow_llm_active_scanner:
+                for name in ("schedule_scanner", "run_scanner_work", "verify_hypothesis"):
+                    if name in perms.allowed_scanner_tools:
+                        names.append(name)
+        # Runtime Profile の capability manifest と権限境界の積集合だけを登録する。
         allowed = RUNTIME_PROFILE_CAPABILITIES[self.runtime_profile]
         return tuple(name for name in names if name in allowed)
 
@@ -1535,6 +1616,7 @@ class AgentBrowserScanner:
                         request, self._network_guard_policy,
                         auth_phase=auth_phase, login_url=self.login_url,
                         exclude_fields=self.exclude_fields,
+                        permission_boundary=self._permission_boundary,
                     )
                     if block_reason:
                         await self._record_network_guard_error(block_reason, request_url)
@@ -2230,6 +2312,18 @@ class AgentBrowserScanner:
         )
 
         result = AgentScanResult(target_url=self.target_url)
+        from .permission_boundary import ExecutionProfile
+        if self.execution_profile in (
+            ExecutionProfile.EXPLORATION_ONLY.value,
+            ExecutionProfile.ADVISOR.value,
+        ):
+            launch_decision = self._permission_boundary.check_launch()
+            if launch_decision.denied:
+                result.error = f"{launch_decision.reason_code}: {launch_decision.message}"
+                return result
+            if self.execution_profile == ExecutionProfile.ADVISOR.value:
+                result.error = "network_forbidden: Advisor プロファイルはブラウザ起動・ネットワーク送信を行いません。"
+                return result
         config_ok, config_error = check_agent_config_directory()
         if not config_ok:
             # 起動前の actionable 案内は**警告**に留め、ここでは中断しない。設定領域の
@@ -2461,7 +2555,9 @@ class AgentBrowserScanner:
             if self._harness:
                 agent_kwargs["register_should_stop_callback"] = self._harness_should_stop
                 from wscan.agent_scanner_tools import AgentScannerTools
-                self._scanner_tools = AgentScannerTools(self, self._harness)
+                self._scanner_tools = AgentScannerTools(
+                    self, self._harness, permission_boundary=self._permission_boundary
+                )
                 if _SCANNER_AGENT_TOOLS & RUNTIME_PROFILE_CAPABILITIES[self.runtime_profile]:
                     self._scanner_tools.register_controller_actions(controller)
             self._apply_capability_manifest(controller)
@@ -3722,6 +3818,7 @@ class AgentBrowserScanner:
                 scope_policy=policy,
                 current_url=current_url,
                 allowed_tools=self._allowed_action_names(),
+                permission_boundary=self._permission_boundary,
             )
             filtered_actions, blocked_count = result
             if blocked_count:

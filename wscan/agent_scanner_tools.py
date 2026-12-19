@@ -501,10 +501,15 @@ def _verification_consistency_reason(
 class AgentScannerTools:
     """Expose ID-only scanner actions while keeping transport and secrets server-side."""
 
-    def __init__(self, scanner, harness, *, engine_factory=None):
+    def __init__(self, scanner, harness, *, engine_factory=None, permission_boundary=None):
         self.scanner = scanner
         self.harness = harness
         self.engine_factory = engine_factory or self._new_engine
+        self.permission_boundary = (
+            permission_boundary
+            if permission_boundary is not None
+            else getattr(scanner, "_permission_boundary", None)
+        )
         self.points: dict[str, dict] = {}
         self.findings: dict[str, object] = {}
         self.work_specs: dict[str, tuple[str, str]] = {}
@@ -838,6 +843,41 @@ class AgentScannerTools:
         )
         return {"capabilities": items}
 
+    def _check_boundary(
+        self,
+        tool_name: str,
+        arguments: dict | None = None,
+        *,
+        correlation_id: str = "",
+        work_id: str = "",
+    ) -> dict | None:
+        """Enforce PermissionBoundary when configured on this tool dispatcher."""
+        boundary = self.permission_boundary
+        if boundary is None:
+            return None
+        decision = boundary.check_tool_call(
+            tool_name,
+            arguments or {},
+            actor="llm",
+            operation_safety="read_only",
+            correlation_id=correlation_id,
+        )
+        if decision.denied:
+            self.harness.record_dispatch_event(
+                event_type="authorization_decision",
+                tool_name=tool_name,
+                work_id=work_id,
+                correlation_id=correlation_id,
+                allowed=False,
+                reason=decision.reason_code,
+            )
+            return {
+                "status": "blocked",
+                "reason": decision.reason_code,
+                "message": decision.message,
+            }
+        return None
+
     def schedule_scanner(self, injection_point_id: str, check: str, *, correlation_id: str = "") -> dict:
         """Queue an additional scanner work item without sending a request."""
         corr_id = str(correlation_id or f"corr_sched_{secrets.token_hex(4)}")
@@ -847,6 +887,13 @@ class AgentScannerTools:
             correlation_id=corr_id,
             details={"injection_point_id": injection_point_id, "check": check},
         )
+        denied = self._check_boundary(
+            "schedule_scanner",
+            {"injection_point_id": injection_point_id, "check": check},
+            correlation_id=corr_id,
+        )
+        if denied is not None:
+            return denied
         check = str(check or "").lower()
         point, metadata = self._resolve(injection_point_id)
         if check not in SUPPORTED_CHECKS:
@@ -932,6 +979,14 @@ class AgentScannerTools:
             work_id=work_id,
             correlation_id=corr_id,
         )
+        denied = self._check_boundary(
+            "run_scanner_work",
+            {"work_id": work_id},
+            correlation_id=corr_id,
+            work_id=work_id,
+        )
+        if denied is not None:
+            return denied
         if work is None:
             self.harness.record_dispatch_event(
                 event_type="authorization_decision",
@@ -1382,6 +1437,13 @@ class AgentScannerTools:
             correlation_id=corr_id,
             details={"hypothesis_id": str(hypothesis_id)},
         )
+        denied = self._check_boundary(
+            "verify_hypothesis",
+            {"hypothesis_id": str(hypothesis_id)},
+            correlation_id=corr_id,
+        )
+        if denied is not None:
+            return denied
         hypothesis_id = str(hypothesis_id)
         hypothesis = next((item for item in self.harness.state.hypotheses
                            if str(item.get("candidate_id", "")) == hypothesis_id), None)
@@ -1909,6 +1971,22 @@ class AgentScannerTools:
             )
             return _to_controller_action_result(wrapped)
 
+        boundary = self.permission_boundary
+        if boundary is not None:
+            perms = boundary.permissions
+            if perms is None:
+                return
+            if "list_scanner_capabilities" in perms.allowed_scanner_tools:
+                controller.action("List server-discovered scanner injection points and capabilities.")(list_scanner_capabilities)
+            if perms.allow_llm_active_scanner:
+                if "schedule_scanner" in perms.allowed_scanner_tools:
+                    controller.action("Queue deterministic scanner work by injection point ID and check name.")(schedule_scanner)
+                if "run_scanner_work" in perms.allowed_scanner_tools:
+                    controller.action("Run queued scanner work by work ID.")(run_scanner_work)
+                if "verify_hypothesis" in perms.allowed_scanner_tools:
+                    controller.action("Queue deterministic verification for a hypothesis ID.")(verify_hypothesis)
+            return
+
         controller.action("List server-discovered scanner injection points and capabilities.")(list_scanner_capabilities)
         controller.action("Queue deterministic scanner work by injection point ID and check name.")(schedule_scanner)
         controller.action("Run queued scanner work by work ID.")(run_scanner_work)
@@ -1917,6 +1995,17 @@ class AgentScannerTools:
     async def dispatch_tool(self, tool_name: str, **kwargs) -> dict:
         """Route tool invocation through authorization and lifecycle telemetry."""
         corr_id = str(kwargs.get("correlation_id") or f"corr_{secrets.token_hex(4)}")
+        if self.permission_boundary is not None:
+            denied = self._check_boundary(tool_name, kwargs, correlation_id=corr_id)
+            if denied is not None:
+                self.harness.record_dispatch_event(
+                    event_type="tool_request",
+                    tool_name=tool_name,
+                    correlation_id=corr_id,
+                )
+                return self.wrap_tool_output(
+                    denied, tool_name=tool_name, correlation_id=corr_id, arguments=kwargs,
+                )
         if tool_name not in {
             "list_scanner_capabilities",
             "schedule_scanner",

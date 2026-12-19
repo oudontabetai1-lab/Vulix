@@ -212,6 +212,7 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
     cfg["agent_jit_context"]       = bool(f.get("agent_jit_context", False))
     cfg["agent_experience_memory"] = bool(f.get("agent_experience_memory", False))
     cfg["agent_grounding_tools"]   = bool(f.get("agent_grounding_tools", True))
+    cfg["exploration_only_profile"] = bool(f.get("exploration_only_profile", False))
 
     cfg["learning_file"]           = str(le.get("file", "") or "")
 
@@ -1926,6 +1927,17 @@ Examples:
         help="Agent の Runtime Profile: minimal（実験機能なし・最大50ステップ）/ standard（既定・設定どおり）"
              " / experimental（実験機能をすべて有効）",
     )
+    agent.add_argument(
+        "--execution-profile", dest="execution_profile", type=_execution_profile_arg,
+        default="agent",
+        help="実行権限プロファイル: agent（既定）/ exploration_only（低影響探索専用）/ advisor（ローカル証跡助言専用）",
+    )
+    agent.add_argument(
+        "--exploration-only-profile", dest="exploration_only_profile",
+        action=argparse.BooleanOptionalAction,
+        default=_CFG.get("exploration_only_profile", False),
+        help="探索専用/Advisor プロファイルの機能フラグを有効化（既定: config features.exploration_only_profile）",
+    )
     agent.add_argument("url", help="Target URL (e.g. https://example.com)")
     agent.add_argument(
         "--proxy", metavar="URL", default=_CFG.get("proxy", ""),
@@ -2418,6 +2430,15 @@ def _runtime_profile_arg(value: str) -> str:
         raise argparse.ArgumentTypeError(str(exc)) from None
 
 
+def _execution_profile_arg(value: str) -> str:
+    """argparse 用。未知の実行権限プロファイルは入力エラーにする。"""
+    from wscan.permission_boundary import parse_execution_profile
+    try:
+        return parse_execution_profile(value).value
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
 def _agent_exit_code(result) -> int:
     """Agent 結果だけを対象に CLI 終了コードを決める純粋関数。
 
@@ -2646,6 +2667,10 @@ async def run_agent(args):
             agent_experience_memory=getattr(args, "agent_experience_memory", _CFG.get("agent_experience_memory", False)),
             grounding_tools=getattr(args, "agent_grounding_tools", _CFG.get("agent_grounding_tools", True)),
             runtime_profile=getattr(args, "agent_runtime_profile", _CFG.get("agent_runtime_profile", "standard")),
+            execution_profile=getattr(args, "execution_profile", "agent"),
+            exploration_only_feature_enabled=bool(
+                getattr(args, "exploration_only_profile", _CFG.get("exploration_only_profile", False))
+            ),
         )
         return await engine.run()
 
@@ -2693,6 +2718,10 @@ async def run_agent(args):
                 agent_experience_memory=getattr(args, "agent_experience_memory", _CFG.get("agent_experience_memory", False)),
                 grounding_tools=getattr(args, "agent_grounding_tools", _CFG.get("agent_grounding_tools", True)),
                 runtime_profile=getattr(args, "agent_runtime_profile", _CFG.get("agent_runtime_profile", "standard")),
+                execution_profile=getattr(args, "execution_profile", "agent"),
+                exploration_only_feature_enabled=bool(
+                    getattr(args, "exploration_only_profile", _CFG.get("exploration_only_profile", False))
+                ),
             )
             dashboard_url = get_dashboard_url(
                 args.port,
@@ -3761,6 +3790,7 @@ async def run_serve(args):
             "agent_jit_context": _CFG.get("agent_jit_context", False),
             "agent_experience_memory": _CFG.get("agent_experience_memory", False),
             "agent_grounding_tools": _CFG.get("agent_grounding_tools", True),
+            "exploration_only_profile": _CFG.get("exploration_only_profile", False),
         },
     }
     # /api/config/defaults はフォーム初期値として dashboard へ返るが、未認証 serve では
@@ -3929,6 +3959,10 @@ async def run_serve(args):
                     agent_experience_memory=bool(cfg.get("agent_experience_memory", _CFG.get("agent_experience_memory", False))),
                     grounding_tools=bool(cfg.get("agent_grounding_tools", _CFG.get("agent_grounding_tools", True))),
                     runtime_profile=cfg.get("agent_runtime_profile") or _CFG.get("agent_runtime_profile", "standard"),
+                    execution_profile=cfg.get("execution_profile") or "agent",
+                    exploration_only_feature_enabled=bool(
+                        cfg.get("exploration_only_profile", _CFG.get("exploration_only_profile", False))
+                    ),
                 )
                 agent_run_result, scan_aborted = await _run_with_abort_monitor(
                     lambda: _run_with_time_window_monitor(
@@ -4052,6 +4086,10 @@ async def run_serve(args):
                     agent_experience_memory=bool(cfg.get("agent_experience_memory", _CFG.get("agent_experience_memory", False))),
                     grounding_tools=bool(cfg.get("agent_grounding_tools", _CFG.get("agent_grounding_tools", True))),
                     runtime_profile=cfg.get("agent_runtime_profile") or _CFG.get("agent_runtime_profile", "standard"),
+                    execution_profile=cfg.get("execution_profile") or "hybrid",
+                    exploration_only_feature_enabled=bool(
+                        cfg.get("exploration_only_profile", _CFG.get("exploration_only_profile", False))
+                    ),
                 )
                 handoff, continue_to_phase2 = (
                     await _run_hybrid_recon_with_retries(
