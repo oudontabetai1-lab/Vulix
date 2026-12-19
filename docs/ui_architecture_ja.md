@@ -26,7 +26,8 @@ templates/
     ├── setup-module.js           # Scan Setup 画面モジュール（5タブ + Preflight）
     ├── findings-module.js        # Findings 画面モジュール（2ペイン一覧/詳細）
     ├── check-help.js             # Setup / Findings 共通の検査カタログ取得と説明ポップオーバー
-    ├── crawl-module.js           # Crawl 画面モジュール（Graph / Tree Explorer / List）
+    ├── knowledge-task-module.js  # 知識ビュー / タスクビュー（読み取り専用投影）
+    ├── crawl-module.js           # Crawl 画面モジュール（Graph / Tree Explorer / List / 知識ビュー / タスクビュー）
     ├── traffic-module.js         # HTTP トラフィック閲覧画面モジュール
     ├── settings-module.js        # Settings（設定・通知）画面モジュール
     ├── agent-skills-module.js    # Agent Skills 画面モジュール
@@ -95,7 +96,7 @@ WebSocket（`/ws`）経由のリアルタイム通知を受信・処理するク
 | **Portal** | `templates/ui/summary-modules.js` | サーバー全体の稼働概要、実行中スキャンの状態確認・中止、ストレージ使用状況、過去スキャンの保持ポリシー整理（Prune）、定期スケジュール設定の一覧・追加・切り替え・削除。 |
 | **Setup** | `templates/ui/setup-module.js` | 5 つのカテゴリタブ（クロール・スコープ、検査項目・ペイロード、認証・ネットワーク、AI・自律探索、高度な設定・フロー）によるスキャン構成作成。事前診断（Preflight）の実行。構成プロファイルの選択と実効差分表示。スキャン開始要求の発行。 |
 | **Monitor** | `templates/ui/monitor-module.js` | 3 ペイン（左: Event Log・Findings・Network、中央: 巡回マップ / ブラウザ / 進捗タブ、右: Scan Workspace）によるリアルタイムスキャン進捗監視。ペインのリサイズ、折りたたみ、最大化、レイアウトプリセットの保存（状態・保存・プリセットは `templates/ui/workspace-layout.js` の共通コントローラに委譲し、Monitor は DOM への反映だけを持つ）。 |
-| **Crawl** | `templates/ui/crawl-module.js` | サイト巡回構造の可視化。3 つの表示モード（SVG インタラクティブグラフ、ツリーエクスプローラー、テーブルリスト）。ノード詳細ドロワー（フォーム、入力パラメータ、検出脆弱性）。 |
+| **Crawl** | `templates/ui/crawl-module.js` | サイト巡回構造と観測投影の可視化。5 つの表示モード（SVG インタラクティブグラフ、ツリーエクスプローラー、テーブルリスト、知識ビュー、タスクビュー）。ノード詳細ドロワー（フォーム、入力パラメータ、検出脆弱性）と証跡参照リンク。 |
 | **Findings** | `templates/ui/findings-module.js` | 検出脆弱性の一覧・詳細分割表示（2 ペイン）。重要度、検証状態（reproduced / assumed 等）、出自（通常スキャナ / Agent 発見）によるフィルタリングと検索。証拠ビューアの描画。 |
 | **Traffic** | `templates/ui/traffic-module.js` | スキャン中に記録された HTTP リクエスト/レスポンスログ（`http_requests.jsonl`）の読み取り専用閲覧。メソッド・ステータス・URL フィルタリング。機密パラメータのマスキング。 |
 | **Settings** | `templates/ui/settings-module.js` | 設定スキーマと実効値の表示（プリセット選択を含む）、Webhook 通知設定（URL はマスク表示）、最小通知重要度、スキャン完了通知の有効/無効、設定の保存とテスト通知送信。 |
@@ -203,6 +204,9 @@ UI スクリプト（`templates/ui/*.js`）から実際に呼び出されるサ�
 | `POST` | `/api/v1/settings/test` | `settings-module.js` | 設定中の Webhook URL へテスト通知を送信。 |
 | `GET` | `/api/v1/scans/{id}/findings`<br>`/api/v1/scan/findings` | `findings-module.js`, `traffic-module.js` | 指定スキャン（`/api/v1/scans/{id}/findings`）は完了後に `output/<scan_id>/evidence.json` を読み取り、現行スキャン（`/api/v1/scan/findings`）はメモリ上の `self.api_findings` を返却。 |
 | `GET` | `/api/v1/scans/{id}/crawl-graph`<br>`/api/v1/scan/crawl-graph` | `crawl-module.js` | 指定スキャンまたは現行スキャンの巡回ノード・エッジ・完了状態を返却。 |
+| `GET` | `/api/v1/scans/{id}/knowledge-view`<br>`/api/v1/scan/knowledge-view` | `crawl-module.js`, `knowledge-task-module.js` | 取得済み観測データから生成する読み取り専用の知識ビュー（出自・検査状況・証跡参照付き）を返却。新規通信は発生しません。 |
+| `GET` | `/api/v1/scans/{id}/task-view`<br>`/api/v1/scan/task-view` | `crawl-module.js`, `knowledge-task-module.js` | 探索目的・WorkItem・依存・完了理由・欠落観測と知識エンティティ参照を含む読み取り専用のタスクビューを返却。 |
+| `GET` | `/api/v1/scans/{id}/dual-graph`<br>`/api/v1/scan/dual-graph` | 外部連携 / UI | 知識ビューとタスクビューを同一スナップショットからまとめて返却する読み取り専用エンドポイント。 |
 | `GET` | `/api/v1/scans/{id}/traffic?limit=500`<br>`/api/v1/scan/traffic?limit=500` | `traffic-module.js` | 記録された HTTP リクエスト/レスポンス履歴（`http_requests.jsonl`）を返却。 |
 
 スキャン終了時の公開 status は、HTTP API の status snapshot と WebSocket の `status` / `scan_complete` イベントで共通です。このリリースから `error` は `failed` として返ります。連携先では `failed` を失敗として判定し、旧サーバーとの移行期間には `error` も受け付けてください。

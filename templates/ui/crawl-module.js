@@ -602,7 +602,9 @@
     let targetNodeId = options.nodeId || null;
     let targetUrl = options.url || null;
     let currentData = null;
-    let currentMode = (options.mode && ['graph', 'explorer', 'list'].includes(options.mode)) ? options.mode : 'graph';
+    let currentKnowledgeData = null;
+    let currentTaskData = null;
+    let currentMode = (options.mode && ['graph', 'explorer', 'list', 'knowledge', 'tasks'].includes(options.mode)) ? options.mode : 'graph';
     let currentKindFilter = options.kind || 'all';
     let searchQuery = options.search || '';
     let selectedNodeId = null;
@@ -748,9 +750,23 @@
     modeBtnList.textContent = 'リスト';
     modeBtnList.dataset.mode = 'list';
 
+    const modeBtnKnowledge = doc.createElement('button');
+    modeBtnKnowledge.type = 'button';
+    modeBtnKnowledge.className = 'history-btn';
+    modeBtnKnowledge.textContent = '知識ビュー';
+    modeBtnKnowledge.dataset.mode = 'knowledge';
+
+    const modeBtnTasks = doc.createElement('button');
+    modeBtnTasks.type = 'button';
+    modeBtnTasks.className = 'history-btn';
+    modeBtnTasks.textContent = 'タスクビュー';
+    modeBtnTasks.dataset.mode = 'tasks';
+
     controlsGroup.appendChild(modeBtnGraph);
     controlsGroup.appendChild(modeBtnExplorer);
     controlsGroup.appendChild(modeBtnList);
+    controlsGroup.appendChild(modeBtnKnowledge);
+    controlsGroup.appendChild(modeBtnTasks);
 
     // Zoom buttons (for graph view)
     const zoomGroup = doc.createElement('div');
@@ -843,6 +859,16 @@
     listSurface.className = 'crawl-list-surface';
     listSurface.hidden = true;
 
+    // Surface 4: Knowledge View Surface (Read-only projection)
+    const knowledgeSurface = doc.createElement('div');
+    knowledgeSurface.className = 'crawl-knowledge-surface';
+    knowledgeSurface.hidden = true;
+
+    // Surface 5: Task View Surface (Read-only projection)
+    const taskSurface = doc.createElement('div');
+    taskSurface.className = 'crawl-task-surface';
+    taskSurface.hidden = true;
+
     // Node Detail Drawer / Popover (for Graph and List modes)
     const detailDrawer = doc.createElement('div');
     detailDrawer.className = 'crawl-detail-drawer';
@@ -851,6 +877,8 @@
     contentArea.appendChild(graphSurface);
     contentArea.appendChild(explorerSurface);
     contentArea.appendChild(listSurface);
+    contentArea.appendChild(knowledgeSurface);
+    contentArea.appendChild(taskSurface);
     contentArea.appendChild(detailDrawer);
     root.appendChild(contentArea);
     container.appendChild(root);
@@ -861,20 +889,69 @@
       svgViewport.setAttribute('transform', `translate(${viewTx},${viewTy}) scale(${viewScale})`);
     }
 
+    // ── Helper: Load Knowledge / Task View (read-only) ──
+    async function loadKnowledgeOrTaskView(mode, selectedKnowledgeId) {
+      const ktMod = global.VulixKnowledgeTaskView;
+      const targetSurface = mode === 'knowledge' ? knowledgeSurface : taskSurface;
+      if (!ktMod) {
+        showBanner('error', 'Knowledge / Task ビューモジュールを読み込めませんでした。');
+        return;
+      }
+      const endpoint = mode === 'knowledge'
+        ? (initialScanId ? `/api/v1/scans/${encodeURIComponent(initialScanId)}/knowledge-view` : '/api/v1/scan/knowledge-view')
+        : (initialScanId ? `/api/v1/scans/${encodeURIComponent(initialScanId)}/task-view` : '/api/v1/scan/task-view');
+      showBanner('loading', mode === 'knowledge' ? '知識ビューを読み込み中...' : 'タスクビューを読み込み中...');
+      try {
+        const res = await api.get(endpoint);
+        if (!res.ok || !res.data) {
+          showBanner('error', `ビューの取得に失敗しました (${res.errorMessage || 'HTTP ' + res.status})。`);
+          return;
+        }
+        hideBanner();
+        if (mode === 'knowledge') {
+          currentKnowledgeData = res.data;
+          ktMod.renderKnowledgeView(targetSurface, currentKnowledgeData, {
+            document: doc,
+            scanId: initialScanId,
+            selectedNodeId: selectedKnowledgeId || targetNodeId || '',
+            query: searchQuery,
+          });
+        } else {
+          currentTaskData = res.data;
+          ktMod.renderTaskView(targetSurface, currentTaskData, {
+            document: doc,
+            scanId: initialScanId,
+            onSelectKnowledgeNode: (kid) => {
+              targetNodeId = kid;
+              setMode('knowledge', kid);
+            },
+          });
+        }
+      } catch (err) {
+        showBanner('error', `通信エラーが発生しました: ${err.message || 'Error'}`);
+      }
+    }
+
     // ── Helper: Switch Mode ──
-    function setMode(mode) {
+    function setMode(mode, selectedKnowledgeId) {
       currentMode = mode;
-      [modeBtnGraph, modeBtnExplorer, modeBtnList].forEach((b) => {
+      [modeBtnGraph, modeBtnExplorer, modeBtnList, modeBtnKnowledge, modeBtnTasks].forEach((b) => {
         b.classList.toggle('active', b.dataset.mode === mode);
       });
 
       graphSurface.hidden = mode !== 'graph';
       explorerSurface.hidden = mode !== 'explorer';
       listSurface.hidden = mode !== 'list';
+      knowledgeSurface.hidden = mode !== 'knowledge';
+      taskSurface.hidden = mode !== 'tasks';
       zoomGroup.classList.toggle('crawl-hidden', mode !== 'graph');
 
-      if (mode === 'explorer') {
+      if (mode === 'explorer' || mode === 'knowledge' || mode === 'tasks') {
         detailDrawer.hidden = true;
+      }
+      if (mode === 'knowledge' || mode === 'tasks') {
+        loadKnowledgeOrTaskView(mode, selectedKnowledgeId);
+        return;
       }
       renderActiveMode();
     }
@@ -1584,6 +1661,10 @@
 
     // ── Helper: Render Active Mode ──
     function renderActiveMode() {
+      if (currentMode === 'knowledge' || currentMode === 'tasks') {
+        loadKnowledgeOrTaskView(currentMode);
+        return;
+      }
       if (!currentData) return;
       const allNodes = currentData.nodes || [];
       const searched = searchNodes(allNodes, searchQuery);
@@ -1697,6 +1778,8 @@
     modeBtnGraph.addEventListener('click', () => setMode('graph'));
     modeBtnExplorer.addEventListener('click', () => setMode('explorer'));
     modeBtnList.addEventListener('click', () => setMode('list'));
+    modeBtnKnowledge.addEventListener('click', () => setMode('knowledge'));
+    modeBtnTasks.addEventListener('click', () => setMode('tasks'));
 
     kindSelect.addEventListener('change', () => {
       currentKindFilter = kindSelect.value;
@@ -1778,6 +1861,17 @@
 
     // Initial fetch
     loadScansList();
+    if (currentMode === 'knowledge' || currentMode === 'tasks') {
+      [modeBtnGraph, modeBtnExplorer, modeBtnList, modeBtnKnowledge, modeBtnTasks].forEach((b) => {
+        b.classList.toggle('active', b.dataset.mode === currentMode);
+      });
+      graphSurface.hidden = true;
+      explorerSurface.hidden = true;
+      listSurface.hidden = true;
+      knowledgeSurface.hidden = currentMode !== 'knowledge';
+      taskSurface.hidden = currentMode !== 'tasks';
+      zoomGroup.classList.add('crawl-hidden');
+    }
     loadCrawlGraph(initialScanId);
 
     return {

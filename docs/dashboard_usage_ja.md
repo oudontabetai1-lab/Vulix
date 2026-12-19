@@ -520,6 +520,10 @@ HTML レポートのバッジ:
 - **Finding 詳細の関連リンク**: Finding 詳細の「Crawl ノード」「通信履歴 (Traffic)」から、同じ URL の Crawl ノード、および同じ URL（method が分かれば method も一致）の最新の通信行へ直接移動できます。該当するノードや通信行が無い、データを取得できない、スキャン ID が無いといった場合はリンクにせず、その理由を表示します。
 - **実装済み機能に限定したアクション入口**: 外部ブラウザで開くなどバックエンド実装が存在する操作のみ有効化され、未提供のアクション（リプレイ再生等）は理由（「not available in this version」）付きで無効化されます。
 - **URL Hash による状態保持**: 選択中の node ID、finding ID、URL フィルタ等の状態が URL hash に反映され、ブラウザの「戻る」「進む」や再読み込みでも表示状態を復元します。
+- **知識ビュー（Knowledge View）とタスクビュー（Task View）**: Crawl 画面のモード切替（「知識ビュー」「タスクビュー」）から、取得済み観測データの読み取り専用投影を閲覧できます（新規の外部通信は発生しません）。
+  - **知識ビュー**: Page / Operation / Endpoint / TestSurfaceRef / 認証状態 / Traffic / Evidence / Note / Alert / Finding を既存の安定 ID で関連付け、出自（Observed / Discovered / Inferred / Unknown）と検査状況（未検査・検査済・確証済・未確証等）を分離して表示します。各エンティティの証跡参照リンクから Findings・Traffic・Crawl へ直接移動できます。
+  - **タスクビュー**: 探索目的（Goals）、WorkItem（担当 Worker・状態・依存・完了理由）、欠落観測（未検査ギャップや切り詰め等）を表示し、知識ビューの該当エンティティや証跡へ参照リンクで移動できます。
+  - 同じ読み取り専用投影は API（`/api/v1/scan/knowledge-view`、`/api/v1/scan/task-view`、`/api/v1/scan/dual-graph` および `/api/v1/scans/{scan_id}/...`）からも取得できます。
 
 ### 統合画面（/app）での Traffic 画面（HTTP 通信ログ閲覧）
 

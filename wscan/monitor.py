@@ -1353,6 +1353,36 @@ class MonitorServer:
             data = self._get_live_crawl_graph_data()
             return JSONResponse(project_crawl_graph(data))
 
+        @app.get("/api/v1/scan/knowledge-view")
+        async def api_scan_knowledge_view(scan_id: Optional[str] = None):
+            """Return read-only Knowledge View projection for the active or requested scan."""
+            from wscan.knowledge_task_views import project_knowledge_view
+
+            data, status = self._resolve_observation_data(scan_id)
+            if status == 404:
+                return JSONResponse({"error": "not found"}, status_code=404)
+            return JSONResponse(project_knowledge_view(data))
+
+        @app.get("/api/v1/scan/task-view")
+        async def api_scan_task_view(scan_id: Optional[str] = None):
+            """Return read-only Task View projection for the active or requested scan."""
+            from wscan.knowledge_task_views import project_task_view
+
+            data, status = self._resolve_observation_data(scan_id)
+            if status == 404:
+                return JSONResponse({"error": "not found"}, status_code=404)
+            return JSONResponse(project_task_view(data))
+
+        @app.get("/api/v1/scan/dual-graph")
+        async def api_scan_dual_graph(scan_id: Optional[str] = None):
+            """Return combined read-only Knowledge View and Task View projection."""
+            from wscan.knowledge_task_views import project_dual_graph
+
+            data, status = self._resolve_observation_data(scan_id)
+            if status == 404:
+                return JSONResponse({"error": "not found"}, status_code=404)
+            return JSONResponse(project_dual_graph(data))
+
         @app.get("/api/v1/scan/traffic")
         async def api_scan_traffic(
             scan_id: Optional[str] = None,
@@ -1935,6 +1965,36 @@ class MonitorServer:
             data = self._load_crawl_graph_data_from_dir(d, target_id)
             return JSONResponse(project_crawl_graph(data))
 
+        @app.get("/api/v1/scans/{scan_id}/knowledge-view")
+        async def api_scans_knowledge_view(scan_id: str):
+            """Return read-only Knowledge View projection for a specific scan ID."""
+            from wscan.knowledge_task_views import project_knowledge_view
+
+            data, status = self._resolve_observation_data(scan_id, require_found=True)
+            if status == 404:
+                return JSONResponse({"error": "not found"}, status_code=404)
+            return JSONResponse(project_knowledge_view(data))
+
+        @app.get("/api/v1/scans/{scan_id}/task-view")
+        async def api_scans_task_view(scan_id: str):
+            """Return read-only Task View projection for a specific scan ID."""
+            from wscan.knowledge_task_views import project_task_view
+
+            data, status = self._resolve_observation_data(scan_id, require_found=True)
+            if status == 404:
+                return JSONResponse({"error": "not found"}, status_code=404)
+            return JSONResponse(project_task_view(data))
+
+        @app.get("/api/v1/scans/{scan_id}/dual-graph")
+        async def api_scans_dual_graph(scan_id: str):
+            """Return combined read-only Knowledge View and Task View projection for a scan ID."""
+            from wscan.knowledge_task_views import project_dual_graph
+
+            data, status = self._resolve_observation_data(scan_id, require_found=True)
+            if status == 404:
+                return JSONResponse({"error": "not found"}, status_code=404)
+            return JSONResponse(project_dual_graph(data))
+
         @app.get("/api/v1/scans/{scan_id}/traffic")
         async def api_scans_traffic(
             scan_id: str,
@@ -2084,6 +2144,47 @@ class MonitorServer:
         if "terminal_outcome" not in data:
             data["terminal_outcome"] = self._terminal_outcome(data["status"])
         return data
+
+    def _resolve_observation_data(
+        self,
+        scan_id: Optional[str] = None,
+        *,
+        require_found: bool = False,
+    ) -> tuple[dict[str, Any], int]:
+        """Resolve read-only observation data for live or persisted scan (zero network calls)."""
+        from wscan.knowledge_task_views import load_scan_observation_data
+
+        target_id = (scan_id or "").strip()
+        active_ids = {x for x in (self.current_scan_id, self.api_scan_id) if x}
+        if self.output_dir:
+            active_ids.add(Path(self.output_dir).name)
+
+        if target_id:
+            if target_id in active_ids:
+                live = self._get_live_crawl_graph_data()
+                if self.output_dir and Path(self.output_dir).is_dir():
+                    persisted = load_scan_observation_data(Path(self.output_dir), scan_id=target_id)
+                    persisted.update({k: v for k, v in live.items() if v})
+                    return persisted, 200
+                return live, 200
+            d = self._scan_dir(target_id)
+            if d is None or not d.is_dir():
+                return {}, 404
+            data = load_scan_observation_data(d, scan_id=target_id)
+            if "terminal_outcome" not in data:
+                data["terminal_outcome"] = self._terminal_outcome(data.get("status", "done"))
+            return data, 200
+
+        if require_found:
+            return {}, 404
+
+        live = self._get_live_crawl_graph_data()
+        active_id = self.api_scan_id or self.current_scan_id or ""
+        if self.output_dir and Path(self.output_dir).is_dir():
+            persisted = load_scan_observation_data(Path(self.output_dir), scan_id=active_id)
+            persisted.update({k: v for k, v in live.items() if v})
+            return persisted, 200
+        return live, 200
 
     # checkpoint.json の途中経過を読む上限（超えたら件数不明のまま＝履歴一覧を重くしない）。
     _PARTIAL_MAX_BYTES = 8 * 1024 * 1024

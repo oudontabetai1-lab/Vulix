@@ -20,6 +20,7 @@ def test_registry_inventory_and_manifest():
         "vulix.checkpoint", "vulix.agent_state", "vulix.finding",
         "vulix.probe_evidence", "vulix.runtime_event", "vulix.artifact_manifest",
         "vulix.api_payload", "vulix.ws_stream",
+        "vulix.knowledge_view", "vulix.task_view",
     }
     assert {spec.schema_id for spec in DEFAULT_SCHEMA_REGISTRY} == expected
     manifest = build_runtime_schema_manifest(

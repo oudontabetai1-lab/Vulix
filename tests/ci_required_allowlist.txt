@@ -16,3 +16,4 @@ tests/test_agent_skills_wiring.py # synthetic Agent skill selection, tool permis
 tests/test_agent_experience_memory.py # deterministic three-tier experience memory, redaction, retrieval, and lifecycle tests (tmp_path only); no browser, LLM, or scan
 tests/test_agent_experience_memory_wiring.py # synthetic Agent experience memory write/read/resume/redaction/budget wiring (tmp_path, no LLM, no browser); no scan
 tests/test_passive_observation.py # synthetic passive observation envelope, async pipeline, fail-closed gating, redaction, zero-resend mock transport and MonitorServer API (tmp_path, no LLM, no browser); no scan
+tests/test_knowledge_task_views.py # synthetic read-only Knowledge/Task dual-graph projection, storage/migration, and redaction tests (tmp_path); no scan

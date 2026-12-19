@@ -1,0 +1,1673 @@
+"""Read-only Knowledge View and Task View projections over existing Vulix models.
+
+Provides an ARTEX-style dual-graph projection without creating a duplicate database
+or a new canonical observation store. All entities, edges, work items, and missing
+observations are projected from existing scan artifacts, live monitor state,
+checkpoints, agent harness state, probe ledgers, traffic logs, and storage ports.
+
+INVARIANTS:
+- Read-only: never mutates files, stores, or triggers any network traffic.
+- Provenance separation: every entity explicitly distinguishes
+  observed / discovered / inferred / unknown.
+- Status separation: discovery provenance is never conflated with inspection or
+  verification status (untested / in_progress / tested / verified / unverified /
+  blocked / error / unknown).
+- Context preservation: Project > Assessment > Scan separation, actor, session,
+  timestamp, correlation ID, provenance, and source reference versions are kept.
+- Redaction: credentials, cookies, tokens, and sensitive query parameters are
+  always masked before entering IDs, labels, or payloads.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+from urllib.parse import quote, urlsplit
+
+from wscan.crawl_graph import (
+    determine_completeness,
+    generate_node_id,
+    project_crawl_graph,
+)
+from wscan.request_logger import redact_text, redact_url
+from wscan.schema_versioning import DEFAULT_SCHEMA_REGISTRY, SchemaMigrator
+from wscan.traffic_reader import project_traffic_entry, read_traffic_log
+from wscan.url_normalize import normalize_url_for_key
+from wscan.url_scope import is_sensitive_query_key
+
+KNOWLEDGE_VIEW_SCHEMA_ID = "vulix.knowledge_view"
+TASK_VIEW_SCHEMA_ID = "vulix.task_view"
+PROJECTION_SCHEMA_VERSION = 1
+
+KNOWN_ENTITY_KINDS: frozenset[str] = frozenset({
+    "page",
+    "operation",
+    "endpoint",
+    "test_surface_ref",
+    "auth_state",
+    "traffic",
+    "evidence",
+    "note",
+    "alert",
+    "finding",
+})
+
+PROVENANCE_VALUES: frozenset[str] = frozenset({
+    "observed",
+    "discovered",
+    "inferred",
+    "unknown",
+})
+
+INSPECTION_STATUS_VALUES: frozenset[str] = frozenset({
+    "untested",
+    "in_progress",
+    "tested",
+    "verified",
+    "unverified",
+    "blocked",
+    "error",
+    "unknown",
+})
+
+_PROVENANCE_RANK: dict[str, int] = {
+    "unknown": 0,
+    "inferred": 1,
+    "discovered": 2,
+    "observed": 3,
+}
+
+_INSPECTION_RANK: dict[str, int] = {
+    "unknown": 0,
+    "untested": 1,
+    "in_progress": 2,
+    "unverified": 3,
+    "blocked": 4,
+    "error": 5,
+    "tested": 6,
+    "verified": 7,
+}
+
+_MAX_JSONL_ROWS = 2000
+
+
+def normalize_provenance(value: Any) -> str:
+    """Normalize provenance into observed / discovered / inferred / unknown."""
+    raw = str(value or "").strip().lower()
+    if raw in PROVENANCE_VALUES:
+        return raw
+    if raw in {"http", "traffic", "probe", "scanner", "verified", "runtime", "browser", "dom"}:
+        return "observed"
+    if raw in {"crawl", "crawled", "recon", "sitemap", "api_spec", "seed", "form", "link"}:
+        return "discovered"
+    if raw in {"agent", "llm", "hypothesis", "heuristic", "predicted", "note", "memory"}:
+        return "inferred"
+    return "unknown"
+
+
+def normalize_inspection_status(value: Any) -> str:
+    """Normalize inspection/verification status without conflating with provenance."""
+    raw = str(value or "").strip().lower()
+    if raw in INSPECTION_STATUS_VALUES:
+        return raw
+    if raw in {"confirmed", "reproduced", "passed", "true"}:
+        return "verified"
+    if raw in {"done", "completed", "complete", "matched", "no_match", "attempted"}:
+        return "tested"
+    if raw in {"running", "scanning", "executing", "verifying", "verify_pending"}:
+        return "in_progress"
+    if raw in {"planned", "pending", "queued", "not_checked"}:
+        return "untested"
+    if raw in {"hypothesis", "candidate", "assumed", "unreproduced", "inconclusive", "false"}:
+        return "unverified"
+    if raw in {"scope_blocked", "denied", "skipped"}:
+        return "blocked"
+    if raw in {"failed", "timeout", "transport_error", "verification_error", "unreachable", "transient_failure"}:
+        return "error"
+    return "unknown"
+
+
+def _redact_value(data: Any) -> Any:
+    """Recursively redact sensitive keys, URLs, and strings."""
+    if isinstance(data, str):
+        if data.startswith(("http://", "https://", "ws://", "wss://")):
+            return redact_url(data)
+        return redact_text(data)
+    if isinstance(data, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in data.items():
+            key_str = str(k)
+            if is_sensitive_query_key(key_str) or key_str.lower() in {
+                "authorization",
+                "cookie",
+                "set-cookie",
+                "password",
+                "passwd",
+                "secret",
+                "token",
+                "api_key",
+                "apikey",
+                "credential",
+                "private_key",
+            }:
+                out[key_str] = "<redacted>"
+            else:
+                out[key_str] = _redact_value(v)
+        return out
+    if isinstance(data, (list, tuple)):
+        return [_redact_value(item) for item in data]
+    return data
+
+
+def _stable_id(prefix: str, *parts: Any) -> str:
+    """Build a deterministic, redacted stable ID."""
+    cleaned: list[str] = []
+    for part in parts:
+        text = str(part or "").strip()
+        if text.startswith(("http://", "https://", "ws://", "wss://")):
+            text = normalize_url_for_key(redact_url(text))
+        else:
+            text = redact_text(text)
+        cleaned.append(text)
+    seed = "|".join(cleaned)
+    digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
+    return f"{prefix}_{digest}"
+
+
+def _endpoint_key(method: str, url: str) -> tuple[str, str, str]:
+    """Return (stable_id, normalized_method, redacted_endpoint_url) for an HTTP endpoint."""
+    norm_method = str(method or "GET").strip().upper() or "GET"
+    safe_url = redact_url(url) if url else ""
+    try:
+        parts = urlsplit(safe_url)
+        base = f"{parts.scheme}://{parts.netloc}{parts.path or '/'}" if parts.scheme and parts.netloc else safe_url
+    except Exception:
+        base = safe_url
+    ep_id = _stable_id("endpoint", norm_method, base)
+    return ep_id, norm_method, base
+
+
+def _build_ui_link(kind: str, scan_id: str, *, ref_id: str = "", url: str = "", method: str = "") -> str:
+    """Build an in-app hash link to reach Findings, Traffic, Crawl, or Knowledge/Task views."""
+    params: list[str] = []
+    if scan_id:
+        params.append(f"scan={quote(scan_id, safe='')}")
+    if kind == "finding":
+        if ref_id:
+            params.append(f"finding={quote(ref_id, safe='')}")
+        if url:
+            params.append(f"url={quote(url, safe='')}")
+        return f"#/findings?{'&'.join(params)}" if params else "#/findings"
+    if kind == "traffic":
+        if url:
+            params.append(f"url={quote(url, safe='')}")
+        if method:
+            params.append(f"method={quote(method.upper(), safe='')}")
+        return f"#/traffic?{'&'.join(params)}" if params else "#/traffic"
+    if kind == "crawl":
+        if ref_id:
+            params.append(f"node={quote(ref_id, safe='')}")
+        if url:
+            params.append(f"url={quote(url, safe='')}")
+        return f"#/crawl?{'&'.join(params)}" if params else "#/crawl"
+    if kind == "knowledge":
+        params.append("mode=knowledge")
+        if ref_id:
+            params.append(f"node={quote(ref_id, safe='')}")
+        return f"#/crawl?{'&'.join(params)}"
+    if kind == "task":
+        params.append("mode=tasks")
+        if ref_id:
+            params.append(f"task={quote(ref_id, safe='')}")
+        return f"#/crawl?{'&'.join(params)}"
+    return "#/crawl"
+
+
+def _build_api_path(kind: str, scan_id: str) -> str:
+    """Build a read-only API path for reaching the backing evidence/view."""
+    encoded = quote(scan_id, safe="") if scan_id else ""
+    if kind == "finding":
+        return f"/api/v1/scans/{encoded}/findings" if encoded else "/api/v1/scan/findings"
+    if kind == "traffic":
+        return f"/api/v1/scans/{encoded}/traffic" if encoded else "/api/v1/scan/traffic"
+    if kind == "crawl":
+        return f"/api/v1/scans/{encoded}/crawl-graph" if encoded else "/api/v1/scan/crawl-graph"
+    if kind == "knowledge":
+        return f"/api/v1/scans/{encoded}/knowledge-view" if encoded else "/api/v1/scan/knowledge-view"
+    if kind == "task":
+        return f"/api/v1/scans/{encoded}/task-view" if encoded else "/api/v1/scan/task-view"
+    return f"/api/v1/scans/{encoded}/knowledge-view" if encoded else "/api/v1/scan/knowledge-view"
+
+
+def _make_evidence_ref(
+    kind: str,
+    ref_id: str,
+    scan_id: str,
+    *,
+    url: str = "",
+    method: str = "",
+    ref_version: str = "",
+    label: str = "",
+) -> dict[str, Any]:
+    safe_url = redact_url(url) if url else ""
+    link_kind = kind if kind in {"finding", "traffic", "crawl", "knowledge", "task"} else "knowledge"
+    return {
+        "kind": kind,
+        "ref_id": str(ref_id),
+        "label": redact_text(label) if label else str(ref_id),
+        "url": safe_url,
+        "ref_version": str(ref_version or ""),
+        "api_path": _build_api_path(link_kind, scan_id),
+        "ui_link": _build_ui_link(link_kind, scan_id, ref_id=str(ref_id), url=safe_url, method=method),
+    }
+
+
+def _extract_context(scan_data: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract Project > Assessment > Scan separation and provenance metadata."""
+    ctx_in = scan_data.get("context") if isinstance(scan_data.get("context"), Mapping) else {}
+    run_meta = scan_data.get("run_metadata") if isinstance(scan_data.get("run_metadata"), Mapping) else {}
+    agent_state = scan_data.get("agent_state") if isinstance(scan_data.get("agent_state"), Mapping) else {}
+
+    scan_id = str(
+        scan_data.get("scan_id")
+        or ctx_in.get("scan_id")
+        or run_meta.get("scan_id")
+        or ""
+    ).strip()
+    run_id = str(
+        scan_data.get("run_id")
+        or ctx_in.get("run_id")
+        or run_meta.get("run_id")
+        or agent_state.get("run_id")
+        or scan_id
+    ).strip()
+    project_id = str(
+        scan_data.get("project_id")
+        or ctx_in.get("project_id")
+        or run_meta.get("project_id")
+        or "default"
+    ).strip()
+    assessment_id = str(
+        scan_data.get("assessment_id")
+        or scan_data.get("inspection_id")
+        or ctx_in.get("assessment_id")
+        or ctx_in.get("inspection_id")
+        or run_meta.get("inspection_id")
+        or "default"
+    ).strip()
+    actor = str(
+        scan_data.get("actor")
+        or ctx_in.get("actor")
+        or ("agent" if agent_state else "scanner")
+    ).strip()
+    session_id = str(
+        scan_data.get("session_id")
+        or ctx_in.get("session_id")
+        or run_meta.get("manual_session_id")
+        or ""
+    ).strip()
+    correlation_id = str(
+        scan_data.get("correlation_id")
+        or ctx_in.get("correlation_id")
+        or (f"corr:{scan_id}" if scan_id else "")
+    ).strip()
+    timestamp = (
+        scan_data.get("timestamp")
+        or ctx_in.get("timestamp")
+        or run_meta.get("created_at")
+        or (scan_data.get("checkpoint") or {}).get("updated_at")
+        or None
+    )
+
+    source_versions: dict[str, Any] = {}
+    if isinstance(scan_data.get("source_versions"), Mapping):
+        source_versions.update({str(k): v for k, v in scan_data["source_versions"].items()})
+    if isinstance(run_meta.get("schema_set"), Mapping):
+        for k, v in run_meta["schema_set"].items():
+            source_versions.setdefault(str(k), v)
+    cp = scan_data.get("checkpoint")
+    if isinstance(cp, Mapping):
+        source_versions.setdefault(
+            "vulix.checkpoint",
+            cp.get("schema_version") or cp.get("source_version") or cp.get("version") or 1,
+        )
+    if agent_state:
+        source_versions.setdefault("vulix.agent_state", agent_state.get("schema_version", 1))
+        if agent_state.get("checkpoint_generation") is not None:
+            source_versions["agent_checkpoint_generation"] = agent_state.get("checkpoint_generation")
+
+    return {
+        "project_id": project_id,
+        "assessment_id": assessment_id,
+        "inspection_id": assessment_id,
+        "scan_id": scan_id,
+        "run_id": run_id,
+        "hierarchy": f"{project_id} > {assessment_id} > {scan_id or run_id or 'active'}",
+        "actor": actor,
+        "session_id": session_id,
+        "correlation_id": correlation_id,
+        "timestamp": timestamp,
+        "source_versions": source_versions,
+    }
+
+
+def _merge_entity(
+    entities: dict[str, dict[str, Any]],
+    entity: dict[str, Any],
+) -> dict[str, Any]:
+    """Insert or deterministically merge an entity by stable ID without losing provenance."""
+    eid = entity["id"]
+    if eid not in entities:
+        entities[eid] = entity
+        return entity
+
+    existing = entities[eid]
+    # Keep stronger provenance while recording all seen provenances in metadata
+    seen_provs = set(existing.get("provenance_sources") or [existing["provenance"]])
+    seen_provs.add(entity["provenance"])
+    existing["provenance_sources"] = sorted(seen_provs)
+    if _PROVENANCE_RANK.get(entity["provenance"], 0) > _PROVENANCE_RANK.get(existing["provenance"], 0):
+        existing["provenance"] = entity["provenance"]
+
+    if _INSPECTION_RANK.get(entity["inspection_status"], 0) > _INSPECTION_RANK.get(existing["inspection_status"], 0):
+        existing["inspection_status"] = entity["inspection_status"]
+
+    if not existing.get("url") and entity.get("url"):
+        existing["url"] = entity["url"]
+    if not existing.get("timestamp") and entity.get("timestamp"):
+        existing["timestamp"] = entity["timestamp"]
+    if not existing.get("correlation_id") and entity.get("correlation_id"):
+        existing["correlation_id"] = entity["correlation_id"]
+    if not existing.get("ref_version") and entity.get("ref_version"):
+        existing["ref_version"] = entity["ref_version"]
+
+    # Merge evidence_refs by (kind, ref_id)
+    ref_map = {(r["kind"], r["ref_id"]): r for r in existing.get("evidence_refs", [])}
+    for ref in entity.get("evidence_refs", []):
+        key = (ref["kind"], ref["ref_id"])
+        if key not in ref_map:
+            ref_map[key] = ref
+    existing["evidence_refs"] = sorted(ref_map.values(), key=lambda r: (r["kind"], r["ref_id"]))
+
+    # Merge metadata conservatively (don't overwrite non-empty values with empty ones)
+    for mk, mv in (entity.get("metadata") or {}).items():
+        if mk not in existing["metadata"] or existing["metadata"][mk] in (None, "", [], {}):
+            existing["metadata"][mk] = mv
+    return existing
+
+
+def _add_edge(
+    edges_map: dict[tuple[str, str, str], dict[str, Any]],
+    source: str,
+    target: str,
+    kind: str,
+    *,
+    provenance: str = "unknown",
+    correlation_id: str = "",
+    ref_version: str = "",
+) -> None:
+    if not source or not target:
+        return
+    key = (source, target, kind)
+    prov = normalize_provenance(provenance)
+    if key not in edges_map:
+        edges_map[key] = {
+            "source": source,
+            "target": target,
+            "kind": kind,
+            "provenance": prov,
+            "correlation_id": correlation_id,
+            "ref_version": str(ref_version or ""),
+        }
+    else:
+        cur = edges_map[key]
+        if _PROVENANCE_RANK.get(prov, 0) > _PROVENANCE_RANK.get(cur["provenance"], 0):
+            cur["provenance"] = prov
+
+
+def _parse_checkpoint_unit(raw_unit: str) -> dict[str, str]:
+    """Parse a checkpoint unit_key string (delimited by \\x1f) safely."""
+    parts = str(raw_unit or "").split("\x1f")
+    url = redact_url(parts[0]) if parts and parts[0] else ""
+    field_name = redact_text(parts[1]) if len(parts) > 1 else ""
+    form_index = parts[2] if len(parts) > 2 else ""
+    location = parts[3] if len(parts) > 3 else ""
+    check_type = parts[4] if len(parts) > 4 else ""
+    pointer = redact_text(parts[5]) if len(parts) > 5 else ""
+    return {
+        "url": url,
+        "field_name": field_name,
+        "form_index": form_index,
+        "location": location,
+        "check_type": check_type,
+        "pointer": pointer,
+    }
+
+
+def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
+    """Pure read-only projection building the Knowledge View from existing observations."""
+    if not isinstance(scan_data, Mapping):
+        scan_data = {}
+
+    context = _extract_context(scan_data)
+    scan_id = context["scan_id"]
+    default_actor = context["actor"]
+    default_session = context["session_id"]
+    default_corr = context["correlation_id"]
+    default_ts = context["timestamp"]
+    source_versions = context["source_versions"]
+
+    entities: dict[str, dict[str, Any]] = {}
+    edges_map: dict[tuple[str, str, str], dict[str, Any]] = {}
+    page_by_norm_url: dict[str, str] = {}
+
+    def _new_entity(
+        *,
+        eid: str,
+        kind: str,
+        label: str,
+        url: str = "",
+        provenance: str = "unknown",
+        inspection_status: str = "untested",
+        actor: str = "",
+        session_id: str = "",
+        timestamp: Any = None,
+        correlation_id: str = "",
+        ref_version: str = "",
+        evidence_refs: list[dict[str, Any]] | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        safe_url = redact_url(url) if url else ""
+        safe_label = redact_url(label) if str(label).startswith(("http://", "https://")) else redact_text(str(label))
+        prov = normalize_provenance(provenance)
+        insp = normalize_inspection_status(inspection_status)
+        ent = {
+            "id": eid,
+            "kind": kind if kind in KNOWN_ENTITY_KINDS else "note",
+            "label": safe_label or eid,
+            "url": safe_url,
+            "provenance": prov,
+            "provenance_sources": [prov],
+            "inspection_status": insp,
+            "actor": str(actor or default_actor),
+            "session_id": str(session_id or default_session),
+            "timestamp": timestamp if timestamp is not None else default_ts,
+            "correlation_id": str(correlation_id or default_corr),
+            "ref_version": str(ref_version or ""),
+            "evidence_refs": list(evidence_refs or []),
+            "metadata": _redact_value(dict(metadata or {})),
+        }
+        return _merge_entity(entities, ent)
+
+    # 1. Reuse crawl_graph projection for Pages, Forms (Operations), and Params (TestSurfaceRefs)
+    crawl_snapshot = project_crawl_graph(scan_data)
+    crawl_ref_ver = f"crawl_graph:{crawl_snapshot.get('schema_version', '1.0.0')}"
+
+    for node in crawl_snapshot.get("nodes", []):
+        if not isinstance(node, Mapping):
+            continue
+        nkind = str(node.get("kind") or "unknown")
+        nid = str(node.get("id") or "")
+        nurl = str(node.get("url") or "")
+        nlabel = str(node.get("label") or nurl or nid)
+        nmeta = dict(node.get("metadata") or {})
+        has_findings = bool(node.get("findings"))
+        insp_status = "tested" if has_findings else ("tested" if nmeta.get("status") == "done" else "untested")
+
+        if nkind == "page":
+            _new_entity(
+                eid=nid,
+                kind="page",
+                label=nlabel,
+                url=nurl,
+                provenance="discovered",
+                inspection_status=insp_status,
+                ref_version=crawl_ref_ver,
+                evidence_refs=[_make_evidence_ref("crawl", nid, scan_id, url=nurl, ref_version=crawl_ref_ver, label=nlabel)],
+                metadata=nmeta,
+            )
+            if nurl:
+                page_by_norm_url[normalize_url_for_key(nurl)] = nid
+            # Also project corresponding GET Endpoint for page URL
+            if nurl:
+                ep_id, ep_method, ep_base = _endpoint_key("GET", nurl)
+                _new_entity(
+                    eid=ep_id,
+                    kind="endpoint",
+                    label=f"{ep_method} {ep_base}",
+                    url=ep_base,
+                    provenance="discovered",
+                    inspection_status=insp_status,
+                    ref_version=crawl_ref_ver,
+                    evidence_refs=[_make_evidence_ref("crawl", nid, scan_id, url=nurl, ref_version=crawl_ref_ver)],
+                    metadata={"method": ep_method, "path_url": ep_base},
+                )
+                _add_edge(edges_map, nid, ep_id, "exposes_endpoint", provenance="discovered", correlation_id=default_corr, ref_version=crawl_ref_ver)
+
+        elif nkind == "form":
+            method = str(nmeta.get("method") or "GET").upper()
+            _new_entity(
+                eid=nid,
+                kind="operation",
+                label=nlabel,
+                url=nurl,
+                provenance="discovered",
+                inspection_status=insp_status,
+                ref_version=crawl_ref_ver,
+                evidence_refs=[_make_evidence_ref("crawl", nid, scan_id, url=nurl, ref_version=crawl_ref_ver, label=nlabel)],
+                metadata={**nmeta, "operation_kind": "form", "actions": node.get("actions", []), "inputs": node.get("inputs", [])},
+            )
+            parent_id = node.get("parent_id")
+            if parent_id:
+                _add_edge(edges_map, str(parent_id), nid, "has_operation", provenance="discovered", correlation_id=default_corr, ref_version=crawl_ref_ver)
+            if nurl:
+                ep_id, ep_method, ep_base = _endpoint_key(method, nurl)
+                _new_entity(
+                    eid=ep_id,
+                    kind="endpoint",
+                    label=f"{ep_method} {ep_base}",
+                    url=ep_base,
+                    provenance="discovered",
+                    inspection_status=insp_status,
+                    ref_version=crawl_ref_ver,
+                    evidence_refs=[_make_evidence_ref("crawl", nid, scan_id, url=nurl, ref_version=crawl_ref_ver)],
+                    metadata={"method": ep_method, "path_url": ep_base},
+                )
+                _add_edge(edges_map, nid, ep_id, "targets_endpoint", provenance="discovered", correlation_id=default_corr, ref_version=crawl_ref_ver)
+
+        elif nkind == "param":
+            _new_entity(
+                eid=nid,
+                kind="test_surface_ref",
+                label=nlabel,
+                url=nurl,
+                provenance="discovered",
+                inspection_status=insp_status,
+                ref_version=crawl_ref_ver,
+                evidence_refs=[_make_evidence_ref("crawl", nid, scan_id, url=nurl, ref_version=crawl_ref_ver, label=nlabel)],
+                metadata={**nmeta, "inputs": node.get("inputs", [])},
+            )
+            parent_id = node.get("parent_id")
+            if parent_id:
+                _add_edge(edges_map, str(parent_id), nid, "has_test_surface", provenance="discovered", correlation_id=default_corr, ref_version=crawl_ref_ver)
+
+        else:
+            # Unknown node kind from crawl_graph -> preserve explicitly with provenance="unknown"
+            _new_entity(
+                eid=nid,
+                kind="page" if nurl else "note",
+                label=nlabel,
+                url=nurl,
+                provenance="unknown",
+                inspection_status="unknown",
+                ref_version=crawl_ref_ver,
+                evidence_refs=[_make_evidence_ref("crawl", nid, scan_id, url=nurl, ref_version=crawl_ref_ver)],
+                metadata={**nmeta, "crawl_node_kind": nkind},
+            )
+
+    for edge in crawl_snapshot.get("edges", []):
+        if isinstance(edge, Mapping):
+            _add_edge(
+                edges_map,
+                str(edge.get("source") or ""),
+                str(edge.get("target") or ""),
+                str(edge.get("kind") or "related_to"),
+                provenance="discovered",
+                correlation_id=default_corr,
+                ref_version=crawl_ref_ver,
+            )
+
+    # 2. Traffic entries (observed HTTP requests/responses)
+    traffic_entries = scan_data.get("traffic_entries") or []
+    if isinstance(traffic_entries, Sequence):
+        for idx, raw_t in enumerate(traffic_entries):
+            if not isinstance(raw_t, Mapping):
+                continue
+            entry = raw_t if ("request" in raw_t and "response" in raw_t) else project_traffic_entry(dict(raw_t), index=idx)
+            req = entry.get("request") if isinstance(entry.get("request"), Mapping) else {}
+            resp = entry.get("response") if isinstance(entry.get("response"), Mapping) else {}
+            t_url = str(req.get("url") or raw_t.get("url") or "")
+            t_method = str(req.get("method") or raw_t.get("method") or "GET").upper()
+            t_status = resp.get("status") if resp.get("status") is not None else raw_t.get("status")
+            t_ts = entry.get("timestamp") or raw_t.get("timestamp")
+            raw_tid = str(entry.get("id") or raw_t.get("entry_id") or "")
+            tid = raw_tid if raw_tid.startswith("traffic_") else (f"traffic_{raw_tid}" if raw_tid else _stable_id("traffic", t_method, t_url, t_ts, idx))
+            t_ref_ver = f"traffic:{entry.get('schema_version', '1.0.0')}"
+
+            _new_entity(
+                eid=tid,
+                kind="traffic",
+                label=f"{t_method} {redact_url(t_url)} ({t_status if t_status is not None else 'n/a'})",
+                url=t_url,
+                provenance="observed",
+                inspection_status="tested",
+                actor=str(raw_t.get("actor") or default_actor),
+                timestamp=t_ts,
+                correlation_id=str(raw_t.get("correlation_id") or default_corr),
+                ref_version=t_ref_ver,
+                evidence_refs=[
+                    _make_evidence_ref("traffic", tid, scan_id, url=t_url, method=t_method, ref_version=t_ref_ver, label=f"{t_method} {redact_url(t_url)}")
+                ],
+                metadata={
+                    "method": t_method,
+                    "status": t_status,
+                    "input_points": entry.get("input_points") or {},
+                    "request_size": req.get("size"),
+                    "response_size": resp.get("size"),
+                },
+            )
+            if t_url:
+                ep_id, ep_method, ep_base = _endpoint_key(t_method, t_url)
+                _new_entity(
+                    eid=ep_id,
+                    kind="endpoint",
+                    label=f"{ep_method} {ep_base}",
+                    url=ep_base,
+                    provenance="observed",
+                    inspection_status="tested",
+                    timestamp=t_ts,
+                    ref_version=t_ref_ver,
+                    evidence_refs=[_make_evidence_ref("traffic", tid, scan_id, url=t_url, method=t_method, ref_version=t_ref_ver)],
+                    metadata={"method": ep_method, "path_url": ep_base},
+                )
+                _add_edge(edges_map, ep_id, tid, "observed_in_traffic", provenance="observed", correlation_id=default_corr, ref_version=t_ref_ver)
+                norm_u = normalize_url_for_key(redact_url(t_url))
+                if norm_u in page_by_norm_url:
+                    _add_edge(edges_map, page_by_norm_url[norm_u], tid, "has_traffic", provenance="observed", correlation_id=default_corr, ref_version=t_ref_ver)
+
+    # 3. Probe attempts & verification results (observed Evidence + TestSurfaceRef updates)
+    probe_attempts = scan_data.get("probe_attempts") or []
+    if isinstance(probe_attempts, Sequence):
+        for rec in probe_attempts:
+            if not isinstance(rec, Mapping):
+                continue
+            aid = str(rec.get("attempt_id") or rec.get("probe_id") or "").strip()
+            if not aid:
+                aid = _stable_id("evidence", rec.get("scan_id"), rec.get("check"), rec.get("started_at"), rec.get("injection_key"))
+            req = rec.get("request") if isinstance(rec.get("request"), Mapping) else {}
+            resp = rec.get("response") if isinstance(rec.get("response"), Mapping) else {}
+            p_url = str(req.get("url") or rec.get("url") or "")
+            p_method = str(req.get("method") or "GET").upper()
+            p_check = str(rec.get("check") or rec.get("check_type") or "")
+            p_outcome = str(rec.get("outcome") or "")
+            p_role = str(rec.get("role") or "")
+            p_actor = str(rec.get("actor") or default_actor)
+            p_corr = str(rec.get("correlation_id") or rec.get("parent_id") or default_corr)
+            p_ver = f"probe_evidence:{source_versions.get('vulix.probe_evidence', 1)}"
+            insp = normalize_inspection_status(p_outcome or ("in_progress" if req.get("sent") else "untested"))
+
+            ev_refs = [
+                _make_evidence_ref("evidence", aid, scan_id, url=p_url, method=p_method, ref_version=p_ver, label=f"{p_check or p_role}:{aid}")
+            ]
+            if p_url:
+                ev_refs.append(_make_evidence_ref("traffic", aid, scan_id, url=p_url, method=p_method, ref_version=p_ver, label=f"Traffic {p_method} {redact_url(p_url)}"))
+
+            _new_entity(
+                eid=aid,
+                kind="evidence",
+                label=f"Probe {p_check or p_role} ({p_outcome or 'recorded'})",
+                url=p_url,
+                provenance="observed",
+                inspection_status=insp,
+                actor=p_actor,
+                timestamp=rec.get("started_at") or rec.get("ended_at") or rec.get("timestamp"),
+                correlation_id=p_corr,
+                ref_version=p_ver,
+                evidence_refs=ev_refs,
+                metadata={
+                    "role": p_role,
+                    "check": p_check,
+                    "outcome": p_outcome,
+                    "status": resp.get("status"),
+                    "body_hash": resp.get("body_hash") or "",
+                    "decision_rule": rec.get("decision_rule") or "",
+                    "decision_version": rec.get("decision_version") or "",
+                    "injection_key": rec.get("injection_key") or "",
+                },
+            )
+            if p_url:
+                ep_id, ep_method, ep_base = _endpoint_key(p_method, p_url)
+                _new_entity(
+                    eid=ep_id,
+                    kind="endpoint",
+                    label=f"{ep_method} {ep_base}",
+                    url=ep_base,
+                    provenance="observed",
+                    inspection_status=insp,
+                    actor=p_actor,
+                    correlation_id=p_corr,
+                    ref_version=p_ver,
+                    evidence_refs=[_make_evidence_ref("evidence", aid, scan_id, url=p_url, method=p_method, ref_version=p_ver)],
+                    metadata={"method": ep_method, "path_url": ep_base},
+                )
+                _add_edge(edges_map, ep_id, aid, "has_evidence", provenance="observed", correlation_id=p_corr, ref_version=p_ver)
+                norm_u = normalize_url_for_key(redact_url(p_url))
+                if norm_u in page_by_norm_url:
+                    _add_edge(edges_map, page_by_norm_url[norm_u], aid, "has_evidence", provenance="observed", correlation_id=p_corr, ref_version=p_ver)
+
+            inj_key = str(rec.get("injection_key") or "").strip()
+            if inj_key:
+                surf_id = _stable_id("surface", p_url, inj_key)
+                _new_entity(
+                    eid=surf_id,
+                    kind="test_surface_ref",
+                    label=redact_text(inj_key),
+                    url=p_url,
+                    provenance="observed",
+                    inspection_status=insp,
+                    actor=p_actor,
+                    correlation_id=p_corr,
+                    ref_version=p_ver,
+                    evidence_refs=[_make_evidence_ref("evidence", aid, scan_id, url=p_url, ref_version=p_ver)],
+                    metadata={"injection_key": inj_key, "check": p_check},
+                )
+                _add_edge(edges_map, surf_id, aid, "probed_by", provenance="observed", correlation_id=p_corr, ref_version=p_ver)
+
+    verification_results = scan_data.get("verification_results") or []
+    if isinstance(verification_results, Sequence):
+        for vrec in verification_results:
+            if not isinstance(vrec, Mapping):
+                continue
+            vid = str(vrec.get("verification_id") or "").strip() or _stable_id(
+                "verify", vrec.get("hypothesis_id"), vrec.get("status"), vrec.get("timestamp")
+            )
+            v_status = str(vrec.get("status") or "")
+            v_corr = str(vrec.get("correlation_id") or default_corr)
+            v_ver = f"agent_state:{source_versions.get('vulix.agent_state', 1)}"
+            _new_entity(
+                eid=vid,
+                kind="evidence",
+                label=f"Verification ({v_status or 'unknown'})",
+                url=str(vrec.get("url") or ""),
+                provenance="observed",
+                inspection_status=normalize_inspection_status(v_status),
+                actor=str(vrec.get("actor") or "verifier"),
+                timestamp=vrec.get("timestamp"),
+                correlation_id=v_corr,
+                ref_version=v_ver,
+                evidence_refs=[_make_evidence_ref("evidence", vid, scan_id, ref_version=v_ver)],
+                metadata={
+                    "verification_status": v_status,
+                    "hypothesis_id": vrec.get("hypothesis_id") or "",
+                    "reason": vrec.get("reason") or "",
+                },
+            )
+            hyp_id = str(vrec.get("hypothesis_id") or "").strip()
+            if hyp_id:
+                _add_edge(edges_map, hyp_id, vid, "verified_by", provenance="observed", correlation_id=v_corr, ref_version=v_ver)
+
+    # 4. Findings & Agent Hypotheses (explicitly distinguishing provenance & verification status)
+    findings_list = scan_data.get("findings") or []
+    if isinstance(findings_list, Sequence):
+        for idx, f in enumerate(findings_list):
+            if not isinstance(f, Mapping):
+                continue
+            f_url = str(f.get("url") or "")
+            f_check = str(f.get("check_type") or f.get("type") or "")
+            f_field = str(f.get("field_name") or f.get("field") or "")
+            f_sev = str(f.get("severity") or "info").lower()
+            raw_fid = str(f.get("id") or f.get("finding_id") or f.get("hypothesis_id") or "").strip()
+            fid = raw_fid or _stable_id("finding", f_check, f_url, f_field, idx)
+
+            raw_source = str(f.get("source") or f.get("origin") or f.get("provenance") or "").lower()
+            is_agent = raw_source in {"agent", "llm", "hypothesis"} or bool(f.get("agent_hypothesis"))
+            verified = bool(f.get("verified", False))
+            ver_state = str(f.get("verification_state") or "").lower()
+
+            if verified or ver_state in {"confirmed", "reproduced"}:
+                insp = "verified"
+                prov = normalize_provenance(f.get("provenance")) if f.get("provenance") else ("observed" if not is_agent else "inferred")
+            elif is_agent:
+                insp = "unverified"
+                prov = "inferred"
+            else:
+                insp = normalize_inspection_status(ver_state or "unverified")
+                prov = normalize_provenance(f.get("provenance") or raw_source or "observed")
+
+            f_ver = f"finding:{source_versions.get('vulix.finding', 1)}"
+            f_corr = str(f.get("correlation_id") or default_corr)
+            ev_refs = [
+                _make_evidence_ref("finding", fid, scan_id, url=f_url, ref_version=f_ver, label=f"{f_check} ({f_sev})")
+            ]
+            if f_url:
+                ev_refs.append(_make_evidence_ref("traffic", fid, scan_id, url=f_url, ref_version=f_ver, label=f"Traffic {redact_url(f_url)}"))
+            for att_id in (f.get("attempt_ids") or f.get("evidence_refs") or []):
+                if isinstance(att_id, str) and att_id.strip():
+                    ev_refs.append(_make_evidence_ref("evidence", att_id.strip(), scan_id, url=f_url, ref_version=f_ver))
+                    _add_edge(edges_map, fid, att_id.strip(), "supported_by", provenance=prov, correlation_id=f_corr, ref_version=f_ver)
+
+            _new_entity(
+                eid=fid,
+                kind="finding",
+                label=f"{f_check or 'finding'}: {redact_text(f_field) or redact_url(f_url)}",
+                url=f_url,
+                provenance=prov,
+                inspection_status=insp,
+                actor=str(f.get("actor") or ("agent" if is_agent else "scanner")),
+                timestamp=f.get("timestamp"),
+                correlation_id=f_corr,
+                ref_version=f_ver,
+                evidence_refs=ev_refs,
+                metadata={
+                    "check_type": f_check,
+                    "severity": f_sev,
+                    "field_name": f_field,
+                    "verified": verified,
+                    "verification_state": ver_state or insp,
+                    "evidence_type": str(f.get("evidence_type") or ""),
+                    "source": raw_source or ("agent" if is_agent else "scanner"),
+                },
+            )
+            if f_url:
+                norm_u = normalize_url_for_key(redact_url(f_url))
+                page_id = page_by_norm_url.get(norm_u)
+                if page_id:
+                    _add_edge(edges_map, page_id, fid, "has_finding", provenance=prov, correlation_id=f_corr, ref_version=f_ver)
+                else:
+                    ep_id, _, _ = _endpoint_key(str(f.get("method") or "GET"), f_url)
+                    if ep_id in entities:
+                        _add_edge(edges_map, ep_id, fid, "has_finding", provenance=prov, correlation_id=f_corr, ref_version=f_ver)
+
+    # Agent state hypotheses (inferred, unverified unless explicitly verified)
+    agent_state = scan_data.get("agent_state") if isinstance(scan_data.get("agent_state"), Mapping) else {}
+    agent_ver = f"agent_state:{agent_state.get('schema_version', 1)}" if agent_state else ""
+    for idx, hyp in enumerate(agent_state.get("hypotheses") or []):
+        if not isinstance(hyp, Mapping):
+            continue
+        hid = str(hyp.get("hypothesis_id") or hyp.get("id") or "").strip() or _stable_id(
+            "hyp", hyp.get("check_type"), hyp.get("url"), idx
+        )
+        h_url = str(hyp.get("url") or hyp.get("target") or "")
+        h_check = str(hyp.get("check_type") or hyp.get("kind") or "hypothesis")
+        h_status = str(hyp.get("status") or "unverified")
+        _new_entity(
+            eid=hid,
+            kind="finding",
+            label=f"Hypothesis {h_check}: {redact_url(h_url)}",
+            url=h_url,
+            provenance="inferred",
+            inspection_status=normalize_inspection_status(h_status),
+            actor="agent",
+            timestamp=hyp.get("timestamp"),
+            correlation_id=str(hyp.get("correlation_id") or default_corr),
+            ref_version=agent_ver,
+            evidence_refs=[_make_evidence_ref("finding", hid, scan_id, url=h_url, ref_version=agent_ver, label=f"Hypothesis {h_check}")],
+            metadata={"check_type": h_check, "hypothesis": True, "status": h_status, "severity": str(hyp.get("severity") or "info")},
+        )
+        if h_url:
+            norm_u = normalize_url_for_key(redact_url(h_url))
+            if norm_u in page_by_norm_url:
+                _add_edge(edges_map, page_by_norm_url[norm_u], hid, "has_hypothesis", provenance="inferred", correlation_id=default_corr, ref_version=agent_ver)
+
+    # 5. Auth state (strictly redacted; never leaks password/cookie/token values)
+    auth_info = scan_data.get("auth_state") if isinstance(scan_data.get("auth_state"), Mapping) else {}
+    has_agent_auth = bool(agent_state.get("auth_fingerprint"))
+    if auth_info or has_agent_auth or scan_data.get("auth_status"):
+        auth_status = str(auth_info.get("status") or scan_data.get("auth_status") or ("authenticated" if has_agent_auth else "unknown"))
+        auth_id = str(auth_info.get("id") or _stable_id("auth", scan_id or context["run_id"], auth_status))
+        auth_prov = normalize_provenance(auth_info.get("provenance") or ("observed" if auth_status in {"authenticated", "success", "failed", "challenge"} else "unknown"))
+        _new_entity(
+            eid=auth_id,
+            kind="auth_state",
+            label=f"Auth State ({auth_status})",
+            url=str(auth_info.get("login_url") or ""),
+            provenance=auth_prov,
+            inspection_status="verified" if auth_status in {"authenticated", "success"} else ("error" if auth_status == "failed" else "unknown"),
+            actor=str(auth_info.get("actor") or "authenticator"),
+            session_id=str(auth_info.get("session_id") or default_session),
+            timestamp=auth_info.get("timestamp") or default_ts,
+            correlation_id=str(auth_info.get("correlation_id") or default_corr),
+            ref_version=agent_ver or crawl_ref_ver,
+            evidence_refs=[_make_evidence_ref("knowledge", auth_id, scan_id, url=str(auth_info.get("login_url") or ""), ref_version=agent_ver)],
+            metadata={
+                "status": auth_status,
+                "reason": str(auth_info.get("reason") or ""),
+                "has_auth_fingerprint": has_agent_auth,
+                "principal": redact_text(str(auth_info.get("principal") or auth_info.get("role") or "")),
+            },
+        )
+
+    # 6. Notes (from agent_state.notes and KnowledgeStore records)
+    raw_notes = agent_state.get("notes") if isinstance(agent_state.get("notes"), Mapping) else {}
+    for note_group, note_items in raw_notes.items():
+        items = note_items if isinstance(note_items, list) else ([note_items] if note_items else [])
+        for idx, item in enumerate(items):
+            if isinstance(item, Mapping):
+                ntext = str(item.get("summary") or item.get("text") or item.get("note") or json.dumps(_redact_value(item), ensure_ascii=False))
+                nurl = str(item.get("url") or "")
+                nid = str(item.get("id") or _stable_id("note", note_group, nurl, ntext, idx))
+                nprov = normalize_provenance(item.get("provenance") or "inferred")
+            else:
+                ntext = str(item)
+                nurl = ""
+                nid = _stable_id("note", note_group, ntext, idx)
+                nprov = "inferred"
+            _new_entity(
+                eid=nid,
+                kind="note",
+                label=f"[{note_group}] {redact_text(ntext)[:120]}",
+                url=nurl,
+                provenance=nprov,
+                inspection_status="unknown",
+                actor="agent",
+                ref_version=agent_ver,
+                evidence_refs=[_make_evidence_ref("knowledge", nid, scan_id, url=nurl, ref_version=agent_ver)],
+                metadata={"group": str(note_group), "text": redact_text(ntext)[:500]},
+            )
+            if nurl:
+                norm_u = normalize_url_for_key(redact_url(nurl))
+                if norm_u in page_by_norm_url:
+                    _add_edge(edges_map, page_by_norm_url[norm_u], nid, "has_note", provenance=nprov, correlation_id=default_corr, ref_version=agent_ver)
+
+    knowledge_records = scan_data.get("knowledge_records") or []
+    if isinstance(knowledge_records, Sequence):
+        for krec in knowledge_records:
+            if not isinstance(krec, Mapping):
+                continue
+            rid = str(krec.get("record_id") or "").strip() or _stable_id("note", krec.get("scope_key"), krec.get("created_at"))
+            payload = krec.get("payload") if isinstance(krec.get("payload"), Mapping) else {}
+            k_url = str(payload.get("url") or "")
+            k_kind = str(payload.get("entity_kind") or "note")
+            if k_kind not in KNOWN_ENTITY_KINDS:
+                k_kind = "note"
+            k_prov = normalize_provenance(payload.get("provenance") or "inferred")
+            k_insp = normalize_inspection_status(payload.get("inspection_status") or "unknown")
+            k_label = str(payload.get("label") or payload.get("summary") or krec.get("scope_key") or rid)
+            _new_entity(
+                eid=rid,
+                kind=k_kind,
+                label=k_label,
+                url=k_url,
+                provenance=k_prov,
+                inspection_status=k_insp,
+                actor=str(payload.get("actor") or default_actor),
+                timestamp=krec.get("created_at"),
+                correlation_id=str(payload.get("correlation_id") or default_corr),
+                ref_version="storage.knowledge:1",
+                evidence_refs=[_make_evidence_ref("knowledge", rid, scan_id, url=k_url, ref_version="storage.knowledge:1")],
+                metadata={"scope_key": krec.get("scope_key"), "payload": _redact_value(payload)},
+            )
+
+    # 7. Alerts (agent events, guard records, wave_errors, evidence_errors)
+    raw_alerts: list[tuple[str, Mapping[str, Any] | str]] = []
+    for ev in (scan_data.get("agent_events") or agent_state.get("events") or []):
+        if isinstance(ev, Mapping):
+            raw_alerts.append(("agent_event", ev))
+    for gr in (agent_state.get("guard_records") or []):
+        if isinstance(gr, Mapping):
+            raw_alerts.append(("guard", gr))
+    for we in (scan_data.get("wave_errors") or []):
+        raw_alerts.append(("wave_error", we if isinstance(we, Mapping) else {"message": str(we)}))
+    for ee in (agent_state.get("evidence_errors") or []):
+        raw_alerts.append(("evidence_error", ee if isinstance(ee, Mapping) else {"message": str(ee)}))
+
+    for idx, (akind, item) in enumerate(raw_alerts):
+        if not isinstance(item, Mapping):
+            continue
+        aid = str(item.get("event_id") or item.get("id") or "").strip() or _stable_id(
+            "alert", akind, item.get("event_type"), item.get("message") or item.get("reason"), idx
+        )
+        a_url = str(item.get("url") or item.get("target") or "")
+        a_msg = str(item.get("message") or item.get("reason") or item.get("event_type") or akind)
+        _new_entity(
+            eid=aid,
+            kind="alert",
+            label=f"[{akind}] {redact_text(a_msg)[:120]}",
+            url=a_url,
+            provenance="observed",
+            inspection_status="blocked" if akind == "guard" else "error",
+            actor=str(item.get("actor") or default_actor),
+            timestamp=item.get("timestamp"),
+            correlation_id=str(item.get("correlation_id") or default_corr),
+            ref_version=agent_ver or "runtime_event:1",
+            evidence_refs=[_make_evidence_ref("knowledge", aid, scan_id, url=a_url, ref_version=agent_ver or "runtime_event:1")],
+            metadata={"alert_source": akind, "detail": _redact_value(item)},
+        )
+
+    # 8. Checkpoint units -> ensure tested/untested TestSurfaceRef inspection_status reflects checkpoint
+    cp = scan_data.get("checkpoint") if isinstance(scan_data.get("checkpoint"), Mapping) else {}
+    cp_ver = f"checkpoint:{cp.get('schema_version') or cp.get('source_version') or cp.get('version') or 1}" if cp else ""
+    for raw_unit in (cp.get("completed_units") or []):
+        parsed = _parse_checkpoint_unit(str(raw_unit))
+        if not parsed["url"]:
+            continue
+        surf_id = _stable_id("surface", parsed["url"], parsed["field_name"], parsed["form_index"], parsed["location"])
+        _new_entity(
+            eid=surf_id,
+            kind="test_surface_ref",
+            label=f"{parsed['field_name'] or '(page)'} [{parsed['check_type']}]",
+            url=parsed["url"],
+            provenance="observed",
+            inspection_status="tested",
+            actor="scanner",
+            timestamp=cp.get("updated_at"),
+            ref_version=cp_ver,
+            evidence_refs=[_make_evidence_ref("crawl", surf_id, scan_id, url=parsed["url"], ref_version=cp_ver)],
+            metadata=parsed,
+        )
+        norm_u = normalize_url_for_key(parsed["url"])
+        if norm_u in page_by_norm_url:
+            _add_edge(edges_map, page_by_norm_url[norm_u], surf_id, "has_test_surface", provenance="observed", correlation_id=default_corr, ref_version=cp_ver)
+
+    # Sort deterministically
+    sorted_entities = sorted(entities.values(), key=lambda e: (e["kind"], e["id"]))
+    sorted_edges = sorted(edges_map.values(), key=lambda e: (e["source"], e["target"], e["kind"]))
+
+    # Summary counts
+    counts_by_kind = {k: 0 for k in sorted(KNOWN_ENTITY_KINDS)}
+    counts_by_provenance = {p: 0 for p in sorted(PROVENANCE_VALUES)}
+    counts_by_inspection = {s: 0 for s in sorted(INSPECTION_STATUS_VALUES)}
+    for ent in sorted_entities:
+        counts_by_kind[ent["kind"]] = counts_by_kind.get(ent["kind"], 0) + 1
+        counts_by_provenance[ent["provenance"]] = counts_by_provenance.get(ent["provenance"], 0) + 1
+        counts_by_inspection[ent["inspection_status"]] = counts_by_inspection.get(ent["inspection_status"], 0) + 1
+
+    completeness, completeness_reasons = determine_completeness(
+        status=str(scan_data.get("status") or ""),
+        phase=str(scan_data.get("phase") or ""),
+        aborted=bool(scan_data.get("aborted", False)),
+        scan_gaps=list(scan_data.get("scan_gaps") or []) + list(agent_state.get("coverage_gaps") or []),
+        unscannable_urls=list(scan_data.get("unscannable_urls") or []),
+        truncation_counts=dict(scan_data.get("truncation_counts") or cp.get("truncation_counts") or {}),
+        exhausted_truncations=list(scan_data.get("exhausted_truncations") or cp.get("exhausted_truncations") or []),
+        node_count=len(sorted_entities),
+    )
+
+    return {
+        "schema_id": KNOWLEDGE_VIEW_SCHEMA_ID,
+        "schema_version": PROJECTION_SCHEMA_VERSION,
+        "read_only": True,
+        "context": context,
+        "completeness": completeness,
+        "completeness_reasons": completeness_reasons,
+        "entities": sorted_entities,
+        "edges": sorted_edges,
+        "summary": {
+            "entity_count": len(sorted_entities),
+            "edge_count": len(sorted_edges),
+            "by_kind": counts_by_kind,
+            "by_provenance": counts_by_provenance,
+            "by_inspection_status": counts_by_inspection,
+        },
+        "diagnostics": list(scan_data.get("diagnostics") or []),
+    }
+
+
+def project_task_view(
+    scan_data: Mapping[str, Any],
+    *,
+    knowledge_view: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Pure read-only projection building the Exploration Task View with Knowledge references."""
+    if not isinstance(scan_data, Mapping):
+        scan_data = {}
+
+    kv = knowledge_view if isinstance(knowledge_view, Mapping) else project_knowledge_view(scan_data)
+    context = _extract_context(scan_data)
+    scan_id = context["scan_id"]
+    default_corr = context["correlation_id"]
+
+    # Build lookup index from Knowledge View so Task items reference exact stable Knowledge IDs
+    knowledge_by_url: dict[str, list[str]] = {}
+    knowledge_ids: set[str] = set()
+    for ent in kv.get("entities") or []:
+        if not isinstance(ent, Mapping):
+            continue
+        eid = str(ent.get("id") or "")
+        if not eid:
+            continue
+        knowledge_ids.add(eid)
+        eurl = str(ent.get("url") or "")
+        if eurl:
+            knowledge_by_url.setdefault(normalize_url_for_key(eurl), []).append(eid)
+
+    def _find_knowledge_refs(url: str = "", explicit_ids: Sequence[str] = ()) -> list[str]:
+        refs: list[str] = []
+        for eid in explicit_ids:
+            s = str(eid or "").strip()
+            if s and s in knowledge_ids and s not in refs:
+                refs.append(s)
+        if url:
+            norm_u = normalize_url_for_key(redact_url(url))
+            for eid in knowledge_by_url.get(norm_u, []):
+                if eid not in refs:
+                    refs.append(eid)
+        return refs
+
+    agent_state = scan_data.get("agent_state") if isinstance(scan_data.get("agent_state"), Mapping) else {}
+    cp = scan_data.get("checkpoint") if isinstance(scan_data.get("checkpoint"), Mapping) else {}
+    agent_ver = f"agent_state:{agent_state.get('schema_version', 1)}" if agent_state else ""
+    cp_ver = f"checkpoint:{cp.get('schema_version') or cp.get('source_version') or cp.get('version') or 1}" if cp else ""
+
+    # 1. Goals (exploration objectives)
+    goals: list[dict[str, Any]] = []
+    target_url = redact_url(str(scan_data.get("target_url") or cp.get("target_url") or ""))
+    mode = str(scan_data.get("mode") or ("agent" if agent_state else "normal"))
+    checks = list(scan_data.get("checks") or cp.get("checks") or [])
+    if target_url or checks or agent_state:
+        goal_id = _stable_id("goal", scan_id or context["run_id"], mode, target_url)
+        goals.append({
+            "goal_id": goal_id,
+            "title": f"{mode.upper()} exploration: {target_url or '(target unspecified)'}",
+            "mode": mode,
+            "target_url": target_url,
+            "checks": [str(c) for c in checks],
+            "status": str(agent_state.get("status") or scan_data.get("status") or "unknown"),
+            "provenance": "observed" if (agent_state or cp) else "discovered",
+            "ref_version": agent_ver or cp_ver or "scan:1",
+            "knowledge_refs": _find_knowledge_refs(target_url),
+        })
+
+    # 2. WorkItems (from agent_state.work_queue, checkpoint units, and attack_plans)
+    work_items_by_id: dict[str, dict[str, Any]] = {}
+    dependencies: list[dict[str, Any]] = []
+    dep_seen: set[tuple[str, str, str]] = set()
+
+    def _add_dep(src: str, tgt: str, kind: str) -> None:
+        if not src or not tgt or src == tgt:
+            return
+        key = (src, tgt, kind)
+        if key not in dep_seen:
+            dep_seen.add(key)
+            dependencies.append({"source": src, "target": tgt, "kind": kind})
+
+    # 2a. AgentWorkItem entries
+    for idx, item in enumerate(agent_state.get("work_queue") or []):
+        if not isinstance(item, Mapping):
+            continue
+        wid = str(item.get("work_id") or "").strip() or _stable_id("work", item.get("role"), item.get("target"), item.get("check_type"), idx)
+        w_target = str(item.get("target") or "")
+        safe_target = redact_url(w_target) if w_target.startswith(("http://", "https://")) else redact_text(w_target)
+        w_role = str(item.get("role") or "explorer")
+        w_status = str(item.get("status") or "planned")
+        w_check = str(item.get("check_type") or "")
+        w_corr = str(item.get("correlation_id") or default_corr)
+        ev_ids = [str(x) for x in (item.get("evidence_ids") or []) if str(x).strip()]
+        parent_hyp = str(item.get("parent_hypothesis_id") or "").strip()
+        explicit_deps = [str(d) for d in (item.get("depends_on") or []) if str(d).strip()]
+        if parent_hyp and parent_hyp not in explicit_deps:
+            explicit_deps.append(parent_hyp)
+
+        k_refs = _find_knowledge_refs(
+            w_target if w_target.startswith(("http://", "https://")) else "",
+            explicit_ids=[*ev_ids, *([parent_hyp] if parent_hyp else [])],
+        )
+        ev_refs = [
+            _make_evidence_ref("evidence", eid, scan_id, url=w_target if w_target.startswith(("http://", "https://")) else "", ref_version=agent_ver)
+            for eid in ev_ids
+        ]
+        if w_target.startswith(("http://", "https://")):
+            ev_refs.append(_make_evidence_ref("traffic", wid, scan_id, url=w_target, ref_version=agent_ver, label=f"Traffic {safe_target}"))
+
+        completion_reason = str(item.get("rejection_reason") or item.get("summary") or "")
+        work_items_by_id[wid] = {
+            "work_id": wid,
+            "title": f"[{w_role}] {w_check or 'explore'} {safe_target}".strip(),
+            "target": safe_target,
+            "check_type": w_check,
+            "status": w_status,
+            "dependencies": explicit_deps,
+            "worker": w_role,
+            "completion_reason": redact_text(completion_reason),
+            "attempts": int(item.get("attempts") or 0),
+            "correlation_id": w_corr,
+            "timestamp": item.get("timestamp") or context["timestamp"],
+            "ref_version": agent_ver,
+            "provenance": "observed" if int(item.get("attempts") or 0) > 0 else "inferred",
+            "knowledge_refs": k_refs,
+            "evidence_refs": ev_refs,
+            "source": "agent_work_queue",
+        }
+        for dep in explicit_deps:
+            _add_dep(wid, dep, "depends_on")
+
+    # 2b. Checkpoint completed & incomplete units
+    for raw_unit in sorted(str(u) for u in (cp.get("completed_units") or [])):
+        parsed = _parse_checkpoint_unit(raw_unit)
+        wid = _stable_id("unit", raw_unit)
+        if wid in work_items_by_id:
+            continue
+        k_refs = _find_knowledge_refs(parsed["url"])
+        ev_refs = [_make_evidence_ref("crawl", wid, scan_id, url=parsed["url"], ref_version=cp_ver)] if parsed["url"] else []
+        work_items_by_id[wid] = {
+            "work_id": wid,
+            "title": f"[scanner] {parsed['check_type'] or 'check'} {parsed['field_name'] or parsed['url']}",
+            "target": parsed["url"],
+            "check_type": parsed["check_type"],
+            "status": "complete",
+            "dependencies": [],
+            "worker": "scanner",
+            "completion_reason": "checkpoint_completed",
+            "attempts": 1,
+            "correlation_id": default_corr,
+            "timestamp": cp.get("updated_at") or context["timestamp"],
+            "ref_version": cp_ver,
+            "provenance": "observed",
+            "knowledge_refs": k_refs,
+            "evidence_refs": ev_refs,
+            "source": "checkpoint",
+        }
+
+    for raw_unit in sorted(str(u) for u in (cp.get("exhausted_truncations") or [])):
+        parsed = _parse_checkpoint_unit(raw_unit)
+        wid = _stable_id("unit", raw_unit)
+        work_items_by_id[wid] = {
+            "work_id": wid,
+            "title": f"[scanner] {parsed['check_type'] or 'check'} {parsed['field_name'] or parsed['url']}",
+            "target": parsed["url"],
+            "check_type": parsed["check_type"],
+            "status": "inconclusive",
+            "dependencies": [],
+            "worker": "scanner",
+            "completion_reason": "truncation_exhausted",
+            "attempts": int((cp.get("truncation_counts") or {}).get(raw_unit, 1) or 1),
+            "correlation_id": default_corr,
+            "timestamp": cp.get("updated_at") or context["timestamp"],
+            "ref_version": cp_ver,
+            "provenance": "observed",
+            "knowledge_refs": _find_knowledge_refs(parsed["url"]),
+            "evidence_refs": [_make_evidence_ref("crawl", wid, scan_id, url=parsed["url"], ref_version=cp_ver)] if parsed["url"] else [],
+            "source": "checkpoint",
+        }
+
+    for raw_unit in sorted(str(u) for u in (cp.get("unrecovered_baseline") or [])):
+        parsed = _parse_checkpoint_unit(raw_unit)
+        wid = _stable_id("unit", raw_unit)
+        if wid in work_items_by_id:
+            continue
+        work_items_by_id[wid] = {
+            "work_id": wid,
+            "title": f"[scanner] {parsed['check_type'] or 'baseline'} {parsed['field_name'] or parsed['url']}",
+            "target": parsed["url"],
+            "check_type": parsed["check_type"],
+            "status": "transient_failure",
+            "dependencies": [],
+            "worker": "scanner",
+            "completion_reason": "unrecovered_baseline_pending_resume",
+            "attempts": 1,
+            "correlation_id": default_corr,
+            "timestamp": cp.get("updated_at") or context["timestamp"],
+            "ref_version": cp_ver,
+            "provenance": "observed",
+            "knowledge_refs": _find_knowledge_refs(parsed["url"]),
+            "evidence_refs": [],
+            "source": "checkpoint",
+        }
+
+    # 2c. Attack plans (planned items if not already represented)
+    for idx, plan in enumerate(scan_data.get("attack_plans") or []):
+        if not isinstance(plan, Mapping):
+            continue
+        p_url = str(plan.get("url") or "")
+        p_field = str(plan.get("field_name") or plan.get("field") or "")
+        p_checks = plan.get("checks") or ([plan.get("check_type")] if plan.get("check_type") else [])
+        wid = str(plan.get("plan_id") or _stable_id("plan", p_url, p_field, idx))
+        if wid in work_items_by_id:
+            continue
+        work_items_by_id[wid] = {
+            "work_id": wid,
+            "title": f"[planner] {redact_text(p_field) or redact_url(p_url)}",
+            "target": redact_url(p_url),
+            "check_type": ",".join(str(c) for c in p_checks if c),
+            "status": str(plan.get("status") or "planned"),
+            "dependencies": [],
+            "worker": "planner",
+            "completion_reason": str(plan.get("rationale") or ""),
+            "attempts": 0,
+            "correlation_id": default_corr,
+            "timestamp": context["timestamp"],
+            "ref_version": "attack_plan:1",
+            "provenance": "inferred",
+            "knowledge_refs": _find_knowledge_refs(p_url),
+            "evidence_refs": [_make_evidence_ref("crawl", wid, scan_id, url=p_url, ref_version="attack_plan:1")] if p_url else [],
+            "source": "attack_plans",
+        }
+
+    # 3. Missing observations (gaps, reviewer gaps, evidence errors, unscannable URLs, truncations)
+    missing_obs: list[dict[str, Any]] = []
+    missing_seen: set[str] = set()
+
+    def _add_missing(kind: str, target: Any, reason: str, source: str, ref_ver: str = "") -> None:
+        raw_t = str(target or "")
+        safe_t = redact_url(raw_t) if raw_t.startswith(("http://", "https://")) else redact_text(raw_t)
+        mid = _stable_id("missing", kind, safe_t, reason, source)
+        if mid in missing_seen:
+            return
+        missing_seen.add(mid)
+        missing_obs.append({
+            "id": mid,
+            "kind": kind,
+            "target": safe_t,
+            "reason": redact_text(reason),
+            "source": source,
+            "ref_version": ref_ver,
+            "knowledge_refs": _find_knowledge_refs(raw_t if raw_t.startswith(("http://", "https://")) else ""),
+        })
+
+    for g in (scan_data.get("scan_gaps") or []):
+        if isinstance(g, Mapping):
+            _add_missing("scan_gap", g.get("url") or g.get("target") or "", str(g.get("reason") or "scan_gap"), "scan_gaps")
+        else:
+            _add_missing("scan_gap", str(g), "scan_gap", "scan_gaps")
+    for g in (agent_state.get("coverage_gaps") or []):
+        _add_missing("coverage_gap", str(g), "agent_coverage_gap", "agent_state", agent_ver)
+    for g in (agent_state.get("reviewer_gaps") or []):
+        _add_missing("reviewer_gap", str(g), "adversarial_reviewer_gap", "agent_state", agent_ver)
+    for e in (agent_state.get("evidence_errors") or []):
+        _add_missing("evidence_error", str(e), "evidence_integrity_gap", "agent_state", agent_ver)
+    for u in (scan_data.get("unscannable_urls") or []):
+        _add_missing("unscannable_url", str(u), "unscannable_url", "crawl")
+    for raw_unit, count in (scan_data.get("truncation_counts") or cp.get("truncation_counts") or {}).items():
+        parsed = _parse_checkpoint_unit(str(raw_unit))
+        _add_missing("truncation", parsed["url"] or str(raw_unit), f"truncated_{count}_times", "checkpoint", cp_ver)
+    for raw_unit in (cp.get("unrecovered_baseline") or []):
+        parsed = _parse_checkpoint_unit(str(raw_unit))
+        _add_missing("unrecovered_baseline", parsed["url"] or str(raw_unit), "baseline_recovery_pending", "checkpoint", cp_ver)
+
+    sorted_work_items = sorted(work_items_by_id.values(), key=lambda w: (w["status"], w["work_id"]))
+    sorted_missing = sorted(missing_obs, key=lambda m: (m["kind"], m["id"]))
+
+    by_status: dict[str, int] = {}
+    by_worker: dict[str, int] = {}
+    for wi in sorted_work_items:
+        by_status[wi["status"]] = by_status.get(wi["status"], 0) + 1
+        by_worker[wi["worker"]] = by_worker.get(wi["worker"], 0) + 1
+
+    episodes = [
+        _redact_value(ep) for ep in (agent_state.get("episode_outcomes") or [])
+        if isinstance(ep, Mapping)
+    ]
+    cp_gen = int(agent_state.get("checkpoint_generation") or 0)
+    resumed = bool(scan_data.get("resumed", False) or cp_gen > 1 or bool(cp.get("completed_units")))
+
+    return {
+        "schema_id": TASK_VIEW_SCHEMA_ID,
+        "schema_version": PROJECTION_SCHEMA_VERSION,
+        "read_only": True,
+        "context": context,
+        "completeness": kv.get("completeness", "unknown"),
+        "completeness_reasons": list(kv.get("completeness_reasons") or []),
+        "goals": goals,
+        "work_items": sorted_work_items,
+        "dependencies": sorted(dependencies, key=lambda d: (d["source"], d["target"], d["kind"])),
+        "missing_observations": sorted_missing,
+        "completion_summary": {
+            "status": str(agent_state.get("status") or scan_data.get("status") or "unknown"),
+            "terminal_outcome": scan_data.get("terminal_outcome"),
+            "stop_reason": redact_text(str(agent_state.get("stop_reason") or scan_data.get("stop_reason") or "")),
+            "checkpoint_generation": cp_gen,
+            "resumed": resumed,
+            "episode_count": len(episodes),
+            "episode_outcomes": episodes,
+        },
+        "summary": {
+            "goal_count": len(goals),
+            "work_item_count": len(sorted_work_items),
+            "dependency_count": len(dependencies),
+            "missing_observation_count": len(sorted_missing),
+            "by_status": by_status,
+            "by_worker": by_worker,
+        },
+        "diagnostics": list(scan_data.get("diagnostics") or []),
+    }
+
+
+def project_dual_graph(scan_data: Mapping[str, Any]) -> dict[str, Any]:
+    """Project both Knowledge View and Task View together from one consistent observation snapshot."""
+    knowledge = project_knowledge_view(scan_data)
+    tasks = project_task_view(scan_data, knowledge_view=knowledge)
+    return {
+        "read_only": True,
+        "context": knowledge["context"],
+        "knowledge_view": knowledge,
+        "task_view": tasks,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Read-only loaders (Scan directory + StorageBundle + SchemaMigrator)
+# ---------------------------------------------------------------------------
+
+
+def _read_json_safe(path: Path, diagnostics: list[str], label: str) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+        diagnostics.append(f"{label}: expected JSON object")
+    except Exception as exc:
+        diagnostics.append(f"{label}: unreadable ({type(exc).__name__})")
+    return None
+
+
+def _read_jsonl_safe(path: Path, diagnostics: list[str], label: str, max_rows: int = _MAX_JSONL_ROWS) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    bad_lines = 0
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if len(rows) >= max_rows:
+                    diagnostics.append(f"{label}: truncated at {max_rows} rows")
+                    break
+                text = line.strip()
+                if not text:
+                    continue
+                try:
+                    parsed = json.loads(text)
+                    if isinstance(parsed, dict):
+                        rows.append(parsed)
+                    else:
+                        bad_lines += 1
+                except json.JSONDecodeError:
+                    bad_lines += 1
+    except Exception as exc:
+        diagnostics.append(f"{label}: unreadable ({type(exc).__name__})")
+    if bad_lines:
+        diagnostics.append(f"{label}: skipped {bad_lines} malformed lines")
+    return rows
+
+
+def load_scan_observation_data(
+    scan_dir: Path | str | None = None,
+    *,
+    scan_id: str = "",
+    storage_bundle: Any | None = None,
+    project_id: str = "",
+    assessment_id: str = "",
+    migrator: SchemaMigrator | None = None,
+) -> dict[str, Any]:
+    """Read-only loader combining existing scan directory artifacts and optional StorageBundle.
+
+    Never writes files, never mutates stores, and never triggers network I/O.
+    Uses SchemaMigrator with allow_readonly_fallback=True so legacy and future
+    schema versions remain readable without mutation.
+    """
+    active_migrator = migrator or SchemaMigrator(DEFAULT_SCHEMA_REGISTRY)
+    diagnostics: list[str] = []
+    source_versions: dict[str, Any] = {}
+
+    data: dict[str, Any] = {
+        "scan_id": scan_id or (Path(scan_dir).name if scan_dir else ""),
+        "status": "unknown",
+        "findings": [],
+        "visited_urls": [],
+        "page_graph": {},
+        "pages": [],
+        "attack_plans": [],
+        "scan_gaps": [],
+        "unscannable_urls": [],
+        "traffic_entries": [],
+        "probe_attempts": [],
+        "verification_results": [],
+        "agent_events": [],
+        "knowledge_records": [],
+        "source_versions": source_versions,
+        "diagnostics": diagnostics,
+    }
+    if project_id:
+        data["project_id"] = project_id
+    if assessment_id:
+        data["assessment_id"] = assessment_id
+
+    # 1. Read from scan output directory (if present)
+    d = Path(scan_dir) if scan_dir is not None else None
+    if d is not None and d.is_dir():
+        ev = _read_json_safe(d / "evidence.json", diagnostics, "evidence.json")
+        if ev is not None:
+            data["status"] = ev.get("status") or ("aborted" if ev.get("aborted") else "done")
+            data["aborted"] = bool(ev.get("aborted", False))
+            data["target_url"] = ev.get("target") or ev.get("target_url") or ""
+            data["mode"] = ev.get("mode") or data.get("mode") or "normal"
+            data["findings"] = list(ev.get("findings") or [])
+            if "findings_available" in ev:
+                data["findings_available"] = ev["findings_available"]
+            data["visited_urls"] = list(ev.get("visited_urls") or [])
+            data["attack_plans"] = list(ev.get("attack_plans") or [])
+            data["pages"] = list(ev.get("pages") or ev.get("crawled_pages") or [])
+            data["nodes"] = list(ev.get("nodes") or [])
+            data["edges"] = list(ev.get("edges") or [])
+            if isinstance(ev.get("page_graph"), dict):
+                data["page_graph"] = dict(ev["page_graph"])
+            if isinstance(ev.get("scan_gaps"), list):
+                data["scan_gaps"] = list(ev["scan_gaps"])
+            if isinstance(ev.get("unscannable_urls"), list):
+                data["unscannable_urls"] = list(ev["unscannable_urls"])
+            if isinstance(ev.get("wave_errors"), list):
+                data["wave_errors"] = list(ev["wave_errors"])
+            if isinstance(ev.get("auth_state"), dict):
+                data["auth_state"] = dict(ev["auth_state"])
+
+        cp_raw = _read_json_safe(d / "checkpoint.json", diagnostics, "checkpoint.json")
+        if cp_raw is not None:
+            try:
+                cp_report = active_migrator.migrate(
+                    cp_raw, "vulix.checkpoint", allow_readonly_fallback=True
+                )
+                cp_data = cp_report.payload
+                source_versions["vulix.checkpoint"] = cp_report.to_version
+                if cp_report.diagnostics:
+                    diagnostics.extend(cp_report.diagnostics)
+            except Exception as exc:
+                cp_data = cp_raw
+                diagnostics.append(f"checkpoint.json: migration fallback ({type(exc).__name__})")
+            data["checkpoint"] = cp_data
+            if not data.get("target_url"):
+                data["target_url"] = cp_data.get("target_url") or ""
+            if not data.get("checks") and cp_data.get("checks"):
+                data["checks"] = list(cp_data["checks"])
+            if not data["findings"] and cp_data.get("findings"):
+                data["findings"] = list(cp_data["findings"])
+            if cp_data.get("reached_urls"):
+                data["visited_urls"].extend(cp_data["reached_urls"])
+            if cp_data.get("truncation_counts"):
+                data["truncation_counts"] = dict(cp_data["truncation_counts"])
+            if cp_data.get("exhausted_truncations"):
+                data["exhausted_truncations"] = list(cp_data["exhausted_truncations"])
+            if data["status"] == "unknown":
+                data["status"] = "partial"
+
+        ag_raw = _read_json_safe(d / "agent_state.json", diagnostics, "agent_state.json")
+        if ag_raw is not None:
+            try:
+                ag_report = active_migrator.migrate(
+                    ag_raw, "vulix.agent_state", allow_readonly_fallback=True
+                )
+                ag_data = ag_report.payload
+                source_versions["vulix.agent_state"] = ag_report.to_version
+                if ag_report.diagnostics:
+                    diagnostics.extend(ag_report.diagnostics)
+            except Exception as exc:
+                ag_data = ag_raw
+                diagnostics.append(f"agent_state.json: migration fallback ({type(exc).__name__})")
+            data["agent_state"] = ag_data
+            data["mode"] = "agent" if data.get("mode") in (None, "", "normal") else data["mode"]
+            if data["status"] == "unknown" and ag_data.get("status"):
+                data["status"] = str(ag_data["status"])
+            if ag_data.get("visited_urls"):
+                data["visited_urls"].extend(ag_data["visited_urls"])
+
+        data["probe_attempts"] = _read_jsonl_safe(d / "probe_attempts.jsonl", diagnostics, "probe_attempts.jsonl")
+        data["verification_results"] = _read_jsonl_safe(d / "verification_results.jsonl", diagnostics, "verification_results.jsonl")
+        data["agent_events"] = _read_jsonl_safe(d / "agent_events.jsonl", diagnostics, "agent_events.jsonl")
+
+        traffic_res = read_traffic_log(d, scan_id=data["scan_id"], offset=0, limit=500)
+        if traffic_res.get("available"):
+            data["traffic_entries"].extend(traffic_res.get("entries") or [])
+
+    # 2. Read from optional StorageBundle (strictly read-only queries)
+    if storage_bundle is not None:
+        target_scan_id = data["scan_id"]
+        run_store = getattr(storage_bundle, "runs", None)
+        if run_store is not None and target_scan_id:
+            try:
+                run_rec = run_store.get_run(target_scan_id)
+                if run_rec is None and hasattr(run_store, "list_runs"):
+                    matches = run_store.list_runs(scan_id=target_scan_id, limit=1)
+                    if matches:
+                        matched_run_id = matches[0].get("run_id")
+                        run_rec = run_store.get_run(str(matched_run_id)) if matched_run_id else matches[0]
+                if isinstance(run_rec, Mapping):
+                    data["run_metadata"] = dict(run_rec)
+                    if run_rec.get("project_id") and not data.get("project_id"):
+                        data["project_id"] = run_rec["project_id"]
+                    if run_rec.get("inspection_id") and not data.get("assessment_id"):
+                        data["assessment_id"] = run_rec["inspection_id"]
+                    if data["status"] == "unknown" and run_rec.get("status"):
+                        data["status"] = str(run_rec["status"])
+                cp_key = str((run_rec or {}).get("run_id") or target_scan_id)
+                cp_loaded = run_store.load_checkpoint(cp_key, allow_readonly_fallback=True)
+                if isinstance(cp_loaded, Mapping) and "checkpoint" not in data:
+                    data["checkpoint"] = dict(cp_loaded)
+            except Exception as exc:
+                diagnostics.append(f"run_store: read error ({type(exc).__name__})")
+
+        knowledge_store = getattr(storage_bundle, "knowledge", None)
+        if knowledge_store is not None:
+            try:
+                scope_filter = target_scan_id or None
+                records = knowledge_store.query_records(scope_key=scope_filter, limit=500, offset=0)
+                if not records and scope_filter:
+                    # Also check project/assessment scoped records if scan-specific is empty
+                    records = knowledge_store.query_records(limit=500, offset=0)
+                    records = [
+                        r for r in records
+                        if isinstance(r, Mapping)
+                        and (
+                            r.get("scope_key") == target_scan_id
+                            or (isinstance(r.get("payload"), Mapping) and r["payload"].get("scan_id") == target_scan_id)
+                        )
+                    ]
+                data["knowledge_records"].extend(records)
+            except Exception as exc:
+                diagnostics.append(f"knowledge_store: read error ({type(exc).__name__})")
+
+        traffic_store = getattr(storage_bundle, "traffic", None)
+        if traffic_store is not None and target_scan_id:
+            try:
+                stored_traffic = traffic_store.query_entries(scan_id=target_scan_id, limit=500, offset=0)
+                data["traffic_entries"].extend(stored_traffic)
+            except Exception as exc:
+                diagnostics.append(f"traffic_store: read error ({type(exc).__name__})")
+
+    return data
+
+
+__all__ = [
+    "KNOWLEDGE_VIEW_SCHEMA_ID",
+    "TASK_VIEW_SCHEMA_ID",
+    "PROJECTION_SCHEMA_VERSION",
+    "KNOWN_ENTITY_KINDS",
+    "PROVENANCE_VALUES",
+    "INSPECTION_STATUS_VALUES",
+    "normalize_provenance",
+    "normalize_inspection_status",
+    "project_knowledge_view",
+    "project_task_view",
+    "project_dual_graph",
+    "load_scan_observation_data",
+]
