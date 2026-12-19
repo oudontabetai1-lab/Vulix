@@ -405,6 +405,19 @@ EXCLUDED_BROWSER_USE_ACTIONS: tuple[str, ...] = (
     "save_as_pdf",
 )
 
+# Profile capability manifest: browser safety actions are governed by the scope
+# policy above; this manifest controls optional Agent tools exposed to the LLM.
+# Profile ごとの任意 tool。scope/auth/secret/audit の安全ガードは常に別管理。
+_OPTIONAL_AGENT_TOOLS = frozenset({
+    "confirm_injection", "analyze_js_dataflow", "get_bypass_variants", "fingerprint_tech",
+    "list_scanner_capabilities", "schedule_scanner", "run_scanner_work", "verify_hypothesis",
+})
+RUNTIME_PROFILE_CAPABILITIES: dict[str, frozenset[str]] = {
+    "minimal": frozenset(),
+    "standard": _OPTIONAL_AGENT_TOOLS,
+    "experimental": _OPTIONAL_AGENT_TOOLS,
+}
+
 
 def _build_agent_controller(controller_cls):
     """除外を確認できない browser-use では Agent を起動しない。"""
@@ -666,6 +679,9 @@ class AgentFinding:
     deterministic_confirmed: bool = False
     # Agent が観測した応答で決定論オラクルが一致した（独立再現ではない＝加点注記のみ）
     grounding_confirmed: bool = False
+    run_id: str = ""
+    episode_id: str = ""
+    correlation_id: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -680,6 +696,9 @@ class AgentFinding:
             "dynamic_verified": self.dynamic_verified,
             "deterministic_confirmed": self.deterministic_confirmed,
             "grounding_confirmed": self.grounding_confirmed,
+            "run_id": self.run_id,
+            "episode_id": self.episode_id,
+            "correlation_id": self.correlation_id,
         }
 
 
@@ -1073,6 +1092,7 @@ class AgentBrowserScanner:
         self._step_count = 0
         self._episode_offset = 0
         self._active_episode_id = "legacy"
+        self._active_correlation_id = "legacy"
         self._active_role: AgentRole | None = None
         self._harness: AgentHarness | None = None
         self._network_guard_failed = False
@@ -1112,6 +1132,15 @@ class AgentBrowserScanner:
             on_result=self._record_grounding_result,
         )
 
+    def _apply_capability_manifest(self, controller) -> None:
+        """Profile で許可されない任意 tool を Agent の登録集合から除く。"""
+        allowed = RUNTIME_PROFILE_CAPABILITIES[self.runtime_profile]
+        if allowed is None:
+            return
+        actions = controller.registry.registry.actions
+        for name in _OPTIONAL_AGENT_TOOLS - allowed:
+            actions.pop(name, None)
+
     def _registered_tool_names(self) -> tuple[str, ...]:
         """Runtime Profile と harness の有無で実際に Controller へ登録する tool 名。"""
         names: list[str] = []
@@ -1119,7 +1148,8 @@ class AgentBrowserScanner:
             names += ["confirm_injection", "analyze_js_dataflow", "get_bypass_variants", "fingerprint_tech"]
         if self._harness:
             names += ["list_scanner_capabilities", "schedule_scanner", "run_scanner_work", "verify_hypothesis"]
-        return tuple(names)
+        allowed = RUNTIME_PROFILE_CAPABILITIES[self.runtime_profile]
+        return tuple(name for name in names if name in allowed)
 
     async def _select_skills(self) -> None:
         """同梱 skill から対象 check に合うものを選び、文脈と監査記録を用意する。
@@ -1199,6 +1229,7 @@ class AgentBrowserScanner:
             step_budget=int(episode_budget or 0),
             evidence_refs=tuple(work.evidence_ids),
             detail=error,
+            run_id=str(harness.state.run_id or ""),
         ))
         self._remember_episode(work, outcome)
 
@@ -2361,6 +2392,10 @@ class AgentBrowserScanner:
                             response_chars=_resp_chars,
                             caller="llm_agent_browser",
                             exception_type=exc_type,
+                            run_id=str(getattr(getattr(self, "_harness", None), "state", None).run_id)
+                                if getattr(getattr(self, "_harness", None), "state", None) else "",
+                            episode_id=str(getattr(self, "_active_episode_id", "") or ""),
+                            correlation_id=str(getattr(self, "_active_correlation_id", "") or ""),
                         )
             llm.ainvoke = _logging_ainvoke
 
@@ -2414,6 +2449,7 @@ class AgentBrowserScanner:
                 from wscan.agent_scanner_tools import AgentScannerTools
                 self._scanner_tools = AgentScannerTools(self, self._harness)
                 self._scanner_tools.register_controller_actions(controller)
+            self._apply_capability_manifest(controller)
 
             # 通常実行でも CDP Fetch を必ず使うため、guard 対応 BrowserSession に固定する。
             browser_profile = self._build_browser_profile(BrowserProfile)
@@ -2512,6 +2548,7 @@ class AgentBrowserScanner:
                         )
                         continue
                     self._active_episode_id = f"{work.work_id}:{work.attempts}"
+                    self._active_correlation_id = str(work.correlation_id or work.work_id)
                     self._active_role = work.role
                     self._episode_offset = self._harness.session_consumed_steps
                     self._harness.set_phase(
@@ -2577,6 +2614,10 @@ class AgentBrowserScanner:
                         episode_findings = _parse_findings_from_text(
                             episode_text, nonce=self._session_nonce
                         )
+                        for finding in episode_findings:
+                            finding.run_id = self._harness.state.run_id
+                            finding.episode_id = self._active_episode_id
+                            finding.correlation_id = str(work.correlation_id or work.work_id)
                         checkpoint_findings = []
                         for finding in episode_findings:
                             data = finding.to_dict()

@@ -4,9 +4,11 @@ tests/test_normal_smoke.py # synthetic normal-operation smoke; no scan
 tests/test_authorization_engine.py # pure deterministic authorization engine unit tests; no scan
 tests/test_runtime_scope_wiring.py # synthetic runtime scope boundary wiring (mock httpx transport, fake Playwright routes, tmp_path); no scan
 tests/test_agent_grounding_wiring.py # Agent grounding flag wiring and real Controller registration with synthetic data; no network, no scan
+tests/test_agent_grounding_tools.py # deterministic pure Agent grounding tools with synthetic responses and scope policy; no network or scan
 tests/test_llm_evidence_summary.py # synthetic ledger rows and fake LLM; evidence summary and llm_calls audit fields; no scan
 tests/test_agent_harness.py # synthetic Agent harness state, budget, resume and redaction contracts (tmp_path only); no scan
 tests/test_agent_supervisor_integration.py # Agent role supervisor with fake browser-use (no browser, no network, no fixture app); no scan
 tests/test_agent_runtime_profile.py # synthetic Agent runtime profile, typed tool results and completion gate (tmp_path only); no scan
+tests/test_agent_skills_selector.py # synthetic skill metadata, provenance, scope, and budget boundary tests; no browser, LLM, or scan
 tests/test_agent_skills_wiring.py # synthetic Agent skill selection, tool permission, audit record and API shape (tmp_path, fake monitor, TestClient); no scan
 tests/test_agent_experience_memory_wiring.py # synthetic Agent experience memory write/read/resume/redaction/budget wiring (tmp_path, no LLM, no browser); no scan

@@ -35,6 +35,7 @@ from wscan.agent_harness import (
 )
 from wscan.agent_scanner_tools import AgentScannerTools
 from wscan.llm_agent_browser import AgentBrowserScanner
+from tests.fixtures.agent_eval_fake import FakeController
 
 
 def _spec(**kwargs) -> AgentRunSpec:
@@ -95,6 +96,30 @@ def test_standard_spec_hash_matches_pre_profile_checkpoints():
     assert _spec(profile="minimal").spec_hash != spec.spec_hash
     with pytest.raises(ValueError):
         _spec(profile="turbo")
+
+
+@pytest.mark.parametrize("profile, expected", [
+    ("minimal", False),
+    ("standard", True),
+    ("experimental", True),
+])
+def test_runtime_profile_capability_manifest_filters_registered_tools(profile, expected):
+    scanner = AgentBrowserScanner.__new__(AgentBrowserScanner)
+    scanner.runtime_profile = profile
+    scanner.grounding_tools = True
+    scanner._harness = object()
+    controller = FakeController()
+    controller.action("test tool")(lambda: None)
+    controller.registry.registry.actions["confirm_injection"] = lambda: None
+    controller.registry.registry.actions["schedule_scanner"] = lambda: None
+
+    scanner._apply_capability_manifest(controller)
+
+    actions = controller.registry.registry.actions
+    assert ("confirm_injection" in actions) is expected
+    assert ("schedule_scanner" in actions) is expected
+    assert "navigate" in actions  # Profile filtering does not weaken browser scope controls.
+    assert bool(scanner._registered_tool_names()) is expected
 
 
 def test_resume_rejects_a_different_profile(tmp_path):
@@ -294,9 +319,26 @@ def test_episode_outcomes_survive_resume_and_old_checkpoints_load(tmp_path):
     ))
     resumed = AgentHarness(tmp_path, _spec(), resume=True)
     assert EpisodeOutcome.from_dict(resumed.state.episode_outcomes[0]).reason is EpisodeEndReason.ERROR
+    assert EpisodeOutcome.from_dict(resumed.state.episode_outcomes[0]).run_id == harness.state.run_id
     legacy = resumed.state.to_dict()
     legacy.pop("episode_outcomes")
     assert AgentRunState.from_dict(legacy).episode_outcomes == []
+
+
+def test_tool_result_retains_run_episode_and_correlation_ids(tmp_path):
+    harness = AgentHarness(tmp_path, _spec())
+    invocation = harness.record_tool_invocation(
+        "scan", {}, episode_id="work-1:1", correlation_id="work-1",
+    )
+    result = harness.record_tool_result(invocation, "executed")
+
+    assert result.invocation_id == invocation.invocation_id
+    assert result.episode_id == "work-1:1"
+    assert result.correlation_id == "work-1"
+    assert result.run_id == harness.state.run_id
+    records = [json.loads(line) for line in (tmp_path / "agent_tool_calls.jsonl").read_text().splitlines()]
+    assert records[-1]["invocation_id"] == invocation.invocation_id
+    assert records[-1]["run_id"] == harness.state.run_id
 
 
 def test_episode_error_detail_is_redacted_before_truncation(tmp_path):

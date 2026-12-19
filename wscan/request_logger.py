@@ -862,6 +862,7 @@ class RequestLogger:
         injection_signals=None, injection_signals_discarded_count=0,
         prompt_template_version: str = "", input_evidence_sha256: str = "",
         output_sha256: str = "",
+        run_id: str = "", episode_id: str = "", correlation_id: str = "",
     ) -> None:
         """LLM 呼び出し1回のメタデータを記録する（観測性）。
 
@@ -897,6 +898,9 @@ class RequestLogger:
             "prompt_template_version": prompt_template_version,
             "input_evidence_sha256": input_evidence_sha256,
             "output_sha256": output_sha256,
+            "run_id": str(run_id or ""),
+            "episode_id": str(episode_id or ""),
+            "correlation_id": str(correlation_id or ""),
         }
         if discarded_count:
             record["injection_signals_discarded_count"] = discarded_count

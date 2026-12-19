@@ -159,6 +159,7 @@ def record_llm_call(
     retries=0, prompt_chars=None, response_chars=None, caller="", exception_type=None,
     injection_signals=(), injection_signals_discarded_count=0,
     prompt_template_version="", input_evidence=None, output=None,
+    run_id="", episode_id="", correlation_id="",
 ) -> None:
     """LLM 呼び出しメタデータを ``pg.request_logger`` へ記録する。
 
@@ -181,6 +182,8 @@ def record_llm_call(
             prompt_template_version=prompt_template_version or caller,
             input_evidence_sha256=audit_digest(input_evidence),
             output_sha256=audit_digest(output),
+            run_id=str(run_id or ""), episode_id=str(episode_id or ""),
+            correlation_id=str(correlation_id or ""),
         )
     except Exception:
         pass
