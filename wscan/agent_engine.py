@@ -199,10 +199,15 @@ class AgentEngine:
         agent_experience_memory: bool = False,
         grounding_tools: bool = True,
         runtime_profile: str = "standard",
+        execution_profile: str = "agent",
+        exploration_only_feature_enabled: bool = False,
     ):
         from .agent_harness import parse_runtime_profile
+        from .permission_boundary import parse_execution_profile
         # 未知の profile は起動前に入力エラーにする
         self.runtime_profile = parse_runtime_profile(runtime_profile).value
+        self.execution_profile = parse_execution_profile(execution_profile).value
+        self.exploration_only_feature_enabled = bool(exploration_only_feature_enabled)
         self.url = url.rstrip("/")
         from .i18n import normalize_lang
         self.report_lang = normalize_lang(report_lang)
@@ -330,6 +335,8 @@ class AgentEngine:
             experience_memory=self.agent_experience_memory,
             grounding_tools=self.grounding_tools,
             runtime_profile=self.runtime_profile,
+            execution_profile=self.execution_profile,
+            exploration_only_feature_enabled=self.exploration_only_feature_enabled,
         )
 
         result: AgentScanResult = await scanner.run()
@@ -558,6 +565,8 @@ class AgentEngine:
             experience_memory=self.agent_experience_memory,
             grounding_tools=self.grounding_tools,
             runtime_profile=self.runtime_profile,
+            execution_profile=self.execution_profile,
+            exploration_only_feature_enabled=self.exploration_only_feature_enabled,
         )
 
         result = await scanner.run()

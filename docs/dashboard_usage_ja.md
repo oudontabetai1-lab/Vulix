@@ -318,6 +318,10 @@ URL を指定した呼び出しは Agent のスコープで再確認し、対象
 - 設定ファイルでは `agent_runtime_profile`、CLI では `agent --runtime-profile` で指定します。未知の値は入力エラーです。
 - 再開（`--resume`）するときは、元の run と同じ profile を指定してください。
 
+#### 探索専用 / Advisor 権限境界（opt-in）
+
+「実行プロファイル（Agent）」で `agent`（通常の検査）、`exploration_only`（攻撃検査を行わない読み取り探索）、`advisor`（ローカル証跡の助言のみ）を選びます。`exploration_only` または `advisor` は「探索専用/Advisor 権限境界」トグル（`features.exploration_only_profile`、既定 off）を有効にした場合にだけ起動できます。exploration_onlyは既存の `storage_state` を使った認証済みセッションの参照を保ちますが、LLMにユーザー名・パスワード・TOTPを入力させる認証bootstrapは行いません。これらの秘密入力が設定されている場合はブラウザやネットワークを起動せず `auth_bootstrap_forbidden` で拒否します。未有効時も Agent へフォールバックせず、開始拒否と理由コードを画面に表示します。選択値は開始要求に含まれ、API（`/api/permission-boundary`）と CLI（`agent --execution-profile` / `--exploration-only-profile`）も同じ権限表を使います。設計の詳細は [docs/exploration-permission-boundary-adr.md](exploration-permission-boundary-adr.md) を参照してください。
+
 ### Hybrid
 
 「ハイブリッド」タブでは、偵察用 provider、モデル、最大ステップ数（既定 `30`）、Ollama URL を設定します。ログイン情報、TOTP シークレット、保存済みストレージ状態（storage_state）、Bearer/カスタムヘッダとチェック種別は「認証・Cookie」「検査項目」の設定を引き継ぎます。

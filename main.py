@@ -212,6 +212,7 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
     cfg["agent_jit_context"]       = bool(f.get("agent_jit_context", False))
     cfg["agent_experience_memory"] = bool(f.get("agent_experience_memory", False))
     cfg["agent_grounding_tools"]   = bool(f.get("agent_grounding_tools", True))
+    cfg["exploration_only_profile"] = bool(f.get("exploration_only_profile", False))
 
     cfg["learning_file"]           = str(le.get("file", "") or "")
 
@@ -1926,6 +1927,17 @@ Examples:
         help="Agent の Runtime Profile: minimal（実験機能なし・最大50ステップ）/ standard（既定・設定どおり）"
              " / experimental（実験機能をすべて有効）",
     )
+    agent.add_argument(
+        "--execution-profile", dest="execution_profile", type=_execution_profile_arg,
+        default="agent",
+        help="実行権限プロファイル: agent（既定）/ exploration_only（低影響探索専用）/ advisor（ローカル証跡助言専用）",
+    )
+    agent.add_argument(
+        "--exploration-only-profile", dest="exploration_only_profile",
+        action=argparse.BooleanOptionalAction,
+        default=_CFG.get("exploration_only_profile", False),
+        help="探索専用/Advisor プロファイルの機能フラグを有効化（既定: config features.exploration_only_profile）",
+    )
     agent.add_argument("url", help="Target URL (e.g. https://example.com)")
     agent.add_argument(
         "--proxy", metavar="URL", default=_CFG.get("proxy", ""),
@@ -2418,6 +2430,15 @@ def _runtime_profile_arg(value: str) -> str:
         raise argparse.ArgumentTypeError(str(exc)) from None
 
 
+def _execution_profile_arg(value: str) -> str:
+    """argparse 用。未知の実行権限プロファイルは入力エラーにする。"""
+    from wscan.permission_boundary import parse_execution_profile
+    try:
+        return parse_execution_profile(value).value
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
 def _agent_exit_code(result) -> int:
     """Agent 結果だけを対象に CLI 終了コードを決める純粋関数。
 
@@ -2646,6 +2667,10 @@ async def run_agent(args):
             agent_experience_memory=getattr(args, "agent_experience_memory", _CFG.get("agent_experience_memory", False)),
             grounding_tools=getattr(args, "agent_grounding_tools", _CFG.get("agent_grounding_tools", True)),
             runtime_profile=getattr(args, "agent_runtime_profile", _CFG.get("agent_runtime_profile", "standard")),
+            execution_profile=getattr(args, "execution_profile", "agent"),
+            exploration_only_feature_enabled=bool(
+                getattr(args, "exploration_only_profile", _CFG.get("exploration_only_profile", False))
+            ),
         )
         return await engine.run()
 
@@ -2693,6 +2718,10 @@ async def run_agent(args):
                 agent_experience_memory=getattr(args, "agent_experience_memory", _CFG.get("agent_experience_memory", False)),
                 grounding_tools=getattr(args, "agent_grounding_tools", _CFG.get("agent_grounding_tools", True)),
                 runtime_profile=getattr(args, "agent_runtime_profile", _CFG.get("agent_runtime_profile", "standard")),
+                execution_profile=getattr(args, "execution_profile", "agent"),
+                exploration_only_feature_enabled=bool(
+                    getattr(args, "exploration_only_profile", _CFG.get("exploration_only_profile", False))
+                ),
             )
             dashboard_url = get_dashboard_url(
                 args.port,
@@ -3476,6 +3505,7 @@ def _build_default_scan_cfg(cfg_dict=None) -> dict:
         "report_lang": c.get("report_lang", "ja"),
         "agent_vision": c.get("agent_vision", "auto"),
         "agent_runtime_profile": c.get("agent_runtime_profile", "standard"),
+        "execution_profile": "agent",
         "checks": c.get("checks", ["sqli", "xss", "os"]),
         "depth": c.get("depth", 2),
         "timeout": c.get("timeout", 30),
@@ -3553,6 +3583,7 @@ def _build_default_scan_cfg(cfg_dict=None) -> dict:
             "ctf_mode": c.get("ctf_mode", False),
             "tls_verify": c.get("tls_verify", False),
             "allow_state_changing_probes": c.get("allow_state_changing_probes", False),
+            "exploration_only_profile": c.get("exploration_only_profile", False),
         },
     }
 
@@ -3681,6 +3712,7 @@ async def run_serve(args):
         "report_lang": _CFG.get("report_lang", "ja"),
         "agent_vision": _CFG.get("agent_vision", "auto"),
         "agent_runtime_profile": _CFG.get("agent_runtime_profile", "standard"),
+        "execution_profile": "agent",
         "checks": _CFG.get("checks", ["sqli", "xss", "os"]),
         "depth": _CFG.get("depth", 2),
         "timeout": _CFG.get("timeout", 30),
@@ -3761,6 +3793,7 @@ async def run_serve(args):
             "agent_jit_context": _CFG.get("agent_jit_context", False),
             "agent_experience_memory": _CFG.get("agent_experience_memory", False),
             "agent_grounding_tools": _CFG.get("agent_grounding_tools", True),
+            "exploration_only_profile": _CFG.get("exploration_only_profile", False),
         },
     }
     # /api/config/defaults はフォーム初期値として dashboard へ返るが、未認証 serve では
@@ -3837,6 +3870,31 @@ async def run_serve(args):
                 "openai_base_url": cfg.get("openai_base_url", "") or "",
                 "role_models":  cfg.get("role_models", {}) or {},
             })
+        from wscan.permission_boundary import scan_config_launch_denial
+        _prelaunch_denial = scan_config_launch_denial(
+            cfg,
+            default_feature_enabled=bool(_CFG.get("exploration_only_profile", False)),
+        )
+        if _prelaunch_denial is not None:
+            args._scan_terminal_status = "failed"
+            _print_terminal_outcome(
+                console, "failed", f"Execution profile rejected: {_prelaunch_denial.reason_code}"
+            )
+            if monitor is not None:
+                rej_payload = {
+                    "message": _prelaunch_denial.message,
+                    "reason_code": _prelaunch_denial.reason_code,
+                }
+                if isinstance(cfg.get("_client_nonce"), str):
+                    rej_payload["_client_nonce"] = cfg["_client_nonce"]
+                await monitor.emit("scan_rejected", rej_payload)
+                await monitor.emit_status(
+                    f"実行プロファイルを拒否しました（{_prelaunch_denial.reason_code}）: "
+                    f"{_prelaunch_denial.message}",
+                    "error",
+                )
+            return
+
         # scan_started は WebSocket で配信され state snapshot にも保持されるため、
         # Bearer/TOTP/ヘッダ等の秘匿値を伏字化する（エンジンへはフルの cfg を
         # 別経路で渡すので機能には影響しない）。資格情報の値はエンジン構築前に
@@ -3896,6 +3954,37 @@ async def run_serve(args):
                 phase_label="Agent Browser スキャン",
             ):
                 return
+            from wscan.permission_boundary import browser_run_launch_denial
+            _profile_denial = browser_run_launch_denial(
+                cfg.get("execution_profile") or "agent",
+                feature_enabled=bool(
+                    cfg.get("exploration_only_profile", _CFG.get("exploration_only_profile", False))
+                ),
+                target_urls=cfg.get("target_urls") or [url],
+                access_urls=cfg.get("access_urls") or [],
+                auth_user=cfg.get("auth_user", "") or "",
+                auth_pass=cfg.get("auth_pass", "") or "",
+                totp_secret=cfg.get("mfa_totp_secret", "") or cfg.get("totp_secret", "") or "",
+            )
+            if _profile_denial is not None:
+                # 境界が効かないまま Agent を走らせないよう、起動前に理由コード付きで止める。
+                args._scan_terminal_status = "failed"
+                _print_terminal_outcome(
+                    console, "failed", f"Execution profile rejected: {_profile_denial.reason_code}"
+                )
+                await monitor.emit_status(
+                    f"実行プロファイルを拒否しました（{_profile_denial.reason_code}）: "
+                    f"{_profile_denial.message}",
+                    "error",
+                )
+                await monitor.emit("scan_complete", {
+                    "status": "failed",
+                    "total_findings": 0,
+                    "total_findings_count": 0,
+                    "findings": [],
+                    "completion_reasons": [_profile_denial.reason_code],
+                })
+                return
             await monitor.emit_status(f"Agent Browser: {url} をスキャン中", "running")
             try:
                 agent_engine = AgentEngine(
@@ -3929,6 +4018,10 @@ async def run_serve(args):
                     agent_experience_memory=bool(cfg.get("agent_experience_memory", _CFG.get("agent_experience_memory", False))),
                     grounding_tools=bool(cfg.get("agent_grounding_tools", _CFG.get("agent_grounding_tools", True))),
                     runtime_profile=cfg.get("agent_runtime_profile") or _CFG.get("agent_runtime_profile", "standard"),
+                    execution_profile=cfg.get("execution_profile") or "agent",
+                    exploration_only_feature_enabled=bool(
+                        cfg.get("exploration_only_profile", _CFG.get("exploration_only_profile", False))
+                    ),
                 )
                 agent_run_result, scan_aborted = await _run_with_abort_monitor(
                     lambda: _run_with_time_window_monitor(
@@ -4004,6 +4097,30 @@ async def run_serve(args):
         hybrid_recon_incomplete = False
         if cfg.get("hybrid_mode"):
             from wscan.agent_engine import AgentEngine
+            from wscan.permission_boundary import scan_config_launch_denial
+            _hybrid_denial = scan_config_launch_denial(
+                cfg,
+                default_feature_enabled=bool(_CFG.get("exploration_only_profile", False)),
+            )
+            if _hybrid_denial is not None:
+                # Hybrid で実行プロファイルが拒否された場合は Phase 2 へ落とさず終了する。
+                args._scan_terminal_status = "failed"
+                _print_terminal_outcome(
+                    console, "failed", f"Execution profile rejected: {_hybrid_denial.reason_code}"
+                )
+                await monitor.emit_status(
+                    f"実行プロファイルを拒否しました（{_hybrid_denial.reason_code}）: "
+                    f"{_hybrid_denial.message}",
+                    "error",
+                )
+                await monitor.emit("scan_complete", {
+                    "status": "failed",
+                    "total_findings": 0,
+                    "total_findings_count": 0,
+                    "findings": [],
+                    "completion_reasons": [_hybrid_denial.reason_code],
+                })
+                return
             # 偵察側の base URL は、偵察(hybrid_llm)が openai_compatible のときだけ渡す。
             # Phase2 が互換・偵察が公式 openai の場合に Phase2 用 URL を偵察へ誤適用しない。
             # 明示的に AgentEngine へ渡し、グローバル env は書き換えない。
@@ -4052,6 +4169,10 @@ async def run_serve(args):
                     agent_experience_memory=bool(cfg.get("agent_experience_memory", _CFG.get("agent_experience_memory", False))),
                     grounding_tools=bool(cfg.get("agent_grounding_tools", _CFG.get("agent_grounding_tools", True))),
                     runtime_profile=cfg.get("agent_runtime_profile") or _CFG.get("agent_runtime_profile", "standard"),
+                    execution_profile=cfg.get("execution_profile") or "hybrid",
+                    exploration_only_feature_enabled=bool(
+                        cfg.get("exploration_only_profile", _CFG.get("exploration_only_profile", False))
+                    ),
                 )
                 handoff, continue_to_phase2 = (
                     await _run_hybrid_recon_with_retries(
@@ -4078,6 +4199,23 @@ async def run_serve(args):
                         "⚠ Agent偵察は不完全です。Phase 2 の結果が 0 件でも安全・完了を意味しません。",
                         "warning",
                     )
+            except ValueError as exc:
+                # プロファイルや設定値の検証失敗時は Phase 2 へ落とさず fail-closed で停止する。
+                args._scan_terminal_status = "failed"
+                _print_terminal_outcome(
+                    console, "failed", f"Hybrid configuration rejected: {exc}"
+                )
+                await monitor.emit_status(
+                    f"ハイブリッド設定エラーのためスキャンを中止しました: {exc}",
+                    "error",
+                )
+                await monitor.emit("scan_complete", {
+                    "status": "failed",
+                    "total_findings": 0,
+                    "total_findings_count": 0,
+                    "findings": [],
+                })
+                return
             except Exception as exc:
                 if _scan_abort_requested(monitor):
                     await monitor.emit_status("ハイブリッド Phase 1 を中断しました。", "aborted")

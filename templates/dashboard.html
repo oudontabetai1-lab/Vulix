@@ -1999,6 +1999,7 @@ body { padding-left: 212px; }
           <div class="cfg-toggle off" id="tog-agent_jit_context" onclick="toggleCfg('agent_jit_context')" title="Agent の JIT コンテキストと構造化ノート（最小の高signal証拠のみを上限付きで供給）">Agent JIT コンテキスト</div>
           <div class="cfg-toggle off" id="tog-agent_experience_memory" onclick="toggleCfg('agent_experience_memory')" title="Agent の経験記憶（過去 episode の結果を参考情報として文脈へ載せ、resume で引き継ぐ。skill と合わせて上限付き）">Agent 経験記憶</div>
           <div class="cfg-toggle on" id="tog-agent_grounding_tools" onclick="toggleCfg('agent_grounding_tools')" title="Agent に決定論の確認ツール（注入オラクル・JS 静的解析・バイパス変種・技術特定）を渡す。一致は Finding に注記するだけで消さない">Agent 決定論確認ツール</div>
+          <div class="cfg-toggle off" id="tog-exploration_only_profile" onclick="toggleCfg('exploration_only_profile')" title="探索専用 / Advisor プロファイルの権限境界を有効化（opt-in。無効時は安全側に拒否）">探索専用/Advisor 権限境界</div>
           <div class="cfg-toggle on" id="tog-enable_sitemap_crawl" onclick="toggleCfg('enable_sitemap_crawl')">サイトマップ/robots.txtクロール</div>
           <div class="cfg-toggle off" id="tog-spa_crawl" onclick="toggleCfg('spa_crawl')">SPA クロール (React/Vue/Angular)</div>
           <div class="cfg-toggle on" id="tog-auto_spa_crawl" onclick="toggleCfg('auto_spa_crawl')">SPA自動有効化（検出時）</div>
@@ -2242,6 +2243,10 @@ https://example.com/search?q=test" style="width:100%;font-family:monospace;font-
           <div class="cfg-field">
             <label for="agentRuntimeProfile">Runtime Profile（Agent / Hybrid）</label>
             <select id="agentRuntimeProfile" title="minimal: 実験機能なし・最大50ステップ / standard: 設定どおり / experimental: 実験機能をすべて有効。scope・認証・秘密情報のガードはどれも同じ"><option value="standard">standard（既定）</option><option value="minimal">minimal（実験機能なし・最大50ステップ）</option><option value="experimental">experimental（実験機能をすべて有効）</option></select>
+          </div>
+          <div class="cfg-field">
+            <label for="agentExecutionProfile">実行プロファイル（Agent）</label>
+            <select id="agentExecutionProfile" title="agent: 従来の Agent 検査 / exploration_only: スコープ内の読み取り探索のみ（検査なし） / advisor: ローカル証跡の助言のみ（通信なし）。exploration_only と advisor は「探索専用/Advisor 権限境界」トグルが有効なときだけ起動でき、無効なら理由コード付きで拒否されます"><option value="agent">agent（既定）</option><option value="exploration_only">exploration_only（探索のみ・検査なし）</option><option value="advisor">advisor（ローカル証跡の助言のみ）</option></select>
           </div>
           <div class="cfg-field">
             <label>Ollama URL</label>
@@ -3586,6 +3591,7 @@ const cfgToggles = {
   agent_jit_context: false,
   agent_experience_memory: false,
   agent_grounding_tools: true,
+  exploration_only_profile: false,
   header_scope_enforce: true,
   popup_header_intercept: false,
 };
@@ -4731,6 +4737,7 @@ function submitAgentScan() {
     agent_model: document.getElementById('agentModel').value.trim(),
     agent_vision: document.getElementById('agentVision').value,
     agent_runtime_profile: document.getElementById('agentRuntimeProfile').value || 'standard',
+    execution_profile: document.getElementById('agentExecutionProfile')?.value || 'agent',
     agent_max_steps: parseInt(document.getElementById('agentMaxSteps').value) || 50,
     agent_ollama_url: document.getElementById('agentOllamaUrl').value.trim() || 'http://localhost:11434',
     llm_timeout_seconds: parseFloat(document.getElementById('agentLlmTimeout')?.value) || 30,
@@ -4746,6 +4753,7 @@ function submitAgentScan() {
     agent_jit_context: Boolean(cfgToggles.agent_jit_context),
     agent_experience_memory: Boolean(cfgToggles.agent_experience_memory),
     agent_grounding_tools: cfgToggles.agent_grounding_tools !== false,
+    exploration_only_profile: Boolean(cfgToggles.exploration_only_profile),
     headless: true,
     open_report: true,
   };
@@ -4769,7 +4777,7 @@ function submitAgentScan() {
 // フィールドは「明示的に列挙しない限り漏れない」。TLS の *_cert/_key/_pfx/_ca は
 // ファイルパスであり秘密そのものではないため保存する（cert_password のみ除外）。
 const CONFIG_SAVE_ALLOWLIST = [
-  'report_lang', 'agent_vision', 'agent_runtime_profile',
+  'report_lang', 'agent_vision', 'agent_runtime_profile', 'execution_profile',
   'url', 'restore_target', 'depth', 'timeout', 'llm_timeout_seconds', 'llm_stream_timeout_seconds',
   'max_forms', 'concurrency', 'max_payloads', 'request_delay', 'navigation_retries', 'proxy',
   'tls_client_cert', 'tls_client_key', 'tls_client_pfx', 'tls_ca_cert',
@@ -5000,6 +5008,7 @@ function saveConfigToStorage() {
       auto_register_count: document.getElementById('cfgAutoRegisterCount').value,
       agent_vision: document.getElementById('agentVision').value,
       agent_runtime_profile: document.getElementById('agentRuntimeProfile').value,
+      execution_profile: document.getElementById('agentExecutionProfile')?.value || 'agent',
       checks: getSelectedChecks(),
     };
     const cfg = {};
@@ -5019,6 +5028,7 @@ function loadConfigFromStorage() {
     if (cfg.timeout) document.getElementById('cfgTimeoutInput').value = cfg.timeout;
     if (cfg.agent_vision) { document.getElementById('agentVision').value = cfg.agent_vision; document.getElementById('hybridVision').value = cfg.agent_vision; }
     if (cfg.agent_runtime_profile) document.getElementById('agentRuntimeProfile').value = cfg.agent_runtime_profile;
+    if (cfg.execution_profile && document.getElementById('agentExecutionProfile')) document.getElementById('agentExecutionProfile').value = cfg.execution_profile;
     if (cfg.report_lang) document.getElementById('cfgReportLang').value = cfg.report_lang;
     if (cfg.llm_timeout_seconds != null) document.getElementById('cfgLlmTimeoutInput').value = cfg.llm_timeout_seconds;
     if (cfg.llm_stream_timeout_seconds != null) document.getElementById('cfgLlmStreamTimeoutInput').value = cfg.llm_stream_timeout_seconds;
@@ -5097,6 +5107,7 @@ async function loadDefaultConfigFromServer() {
     if (cfg.timeout != null) document.getElementById('cfgTimeoutInput').value = cfg.timeout;
     if (cfg.agent_vision) { document.getElementById('agentVision').value = cfg.agent_vision; document.getElementById('hybridVision').value = cfg.agent_vision; }
     if (cfg.agent_runtime_profile) document.getElementById('agentRuntimeProfile').value = cfg.agent_runtime_profile;
+    if (cfg.execution_profile && document.getElementById('agentExecutionProfile')) document.getElementById('agentExecutionProfile').value = cfg.execution_profile;
     if (cfg.report_lang) document.getElementById('cfgReportLang').value = cfg.report_lang;
     if (cfg.llm_timeout_seconds != null) document.getElementById('cfgLlmTimeoutInput').value = cfg.llm_timeout_seconds;
     if (cfg.llm_stream_timeout_seconds != null) document.getElementById('cfgLlmStreamTimeoutInput').value = cfg.llm_stream_timeout_seconds;
@@ -6309,7 +6320,7 @@ function dispatchLegacyEvent(event) {
           const cb = _activeStartScanAck.callbacks;
           _clearStartScanAck();
           if (cb && typeof cb.onRejected === 'function') {
-            cb.onRejected(data.message || '');
+          cb.onRejected(data.message || '', data.reason_code || '');
           }
         }
       }
@@ -7494,6 +7505,7 @@ function submitHybridScan() {
     agent_jit_context: Boolean(cfgToggles.agent_jit_context),
     agent_experience_memory: Boolean(cfgToggles.agent_experience_memory),
     agent_grounding_tools: cfgToggles.agent_grounding_tools !== false,
+    exploration_only_profile: Boolean(cfgToggles.exploration_only_profile),
     max_payloads: parseInt(document.getElementById('cfgMaxPayloads')?.value) || 0,
     state_profile: (document.getElementById('cfgStateProfile')?.value || 'unrestricted'),
     allow_state_changing_probes: Boolean(cfgToggles.allow_state_changing_probes),

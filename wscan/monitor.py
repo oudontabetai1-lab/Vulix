@@ -500,6 +500,17 @@ class MonitorServer:
                 return err
         return None
 
+    def _execution_profile_denial(self, config: dict):
+        """起動前の実行プロファイル／権限境界チェック（拒否時のみ BoundaryDecision を返す）。"""
+        from wscan.permission_boundary import scan_config_launch_denial
+        default_flag = bool(
+            (self.default_scan_cfg.get("toggles") or {}).get("exploration_only_profile", False)
+        )
+        return scan_config_launch_denial(
+            config or {},
+            default_feature_enabled=default_flag,
+        )
+
     @staticmethod
     def _flow_nav_urls(flows) -> list:
         """フロー定義から navigate 系ステップの URL を抽出する。"""
@@ -1103,6 +1114,25 @@ class MonitorServer:
             from wscan.capability_manifest import get_capability_manifest
             return JSONResponse(get_capability_manifest())
 
+        @app.get("/api/permission-boundary")
+        @app.get("/api/v1/permission-boundary")
+        async def api_permission_boundary():
+            """Return canonical execution profile permission matrix and denial reasons."""
+            from wscan.permission_boundary import (
+                DENIAL_REASON_MESSAGES,
+                permission_matrix_summary,
+            )
+            return JSONResponse({
+                "profiles": permission_matrix_summary(),
+                "denial_reasons": {
+                    reason.value: msg for reason, msg in DENIAL_REASON_MESSAGES.items()
+                },
+                "feature_flag": "features.exploration_only_profile",
+                "feature_enabled": bool(
+                    (self.default_scan_cfg.get("toggles") or {}).get("exploration_only_profile", False)
+                ),
+            })
+
         @app.get("/api/agent-skills")
         @app.get("/api/v1/agent-skills")
         async def api_agent_skills():
@@ -1214,6 +1244,25 @@ class MonitorServer:
             scope_err = self._config_scope_error(config)
             if scope_err:
                 return JSONResponse({"error": scope_err}, status_code=403)
+
+            profile_denial = self._execution_profile_denial(config)
+            if profile_denial is not None:
+                status_code = (
+                    400
+                    if profile_denial.reason_code in (
+                        "invalid_profile",
+                        "unconfigured_profile",
+                        "unconfigured_scope",
+                    )
+                    else 403
+                )
+                return JSONResponse(
+                    {
+                        "error": profile_denial.message,
+                        "reason_code": profile_denial.reason_code,
+                    },
+                    status_code=status_code,
+                )
 
             # Reject instead of silently dropping a scan submitted while another
             # one is already running in persistent serve mode.
@@ -2808,10 +2857,12 @@ class MonitorServer:
             cfg = msg.get("config", {}) or {}
             client_nonce = cfg.get("_client_nonce")
 
-            def rejection_data(message: str) -> dict:
+            def rejection_data(message: str, reason_code: str = "") -> dict:
                 # nonce だけを echo し、ブラウザが自分の拒否を識別できるようにする。
                 # config の認証情報などは拒否イベントへ載せない。
                 data = {"message": message}
+                if reason_code and reason_code.replace("_", "").isalnum():
+                    data["reason_code"] = reason_code
                 if isinstance(client_nonce, str):
                     data["_client_nonce"] = client_nonce
                 return data
@@ -2823,7 +2874,8 @@ class MonitorServer:
                         self.emit(
                             "scan_rejected",
                             rejection_data(
-                                "スキャンが既に実行中です。完了後に再試行してください。"
+                                "スキャンが既に実行中です。完了後に再試行してください。",
+                                "scan_already_running",
                             ),
                         )
                     )
@@ -2835,7 +2887,22 @@ class MonitorServer:
             if scope_err:
                 try:
                     asyncio.get_running_loop().create_task(
-                        self.emit("scan_rejected", rejection_data(scope_err))
+                        self.emit("scan_rejected", rejection_data(scope_err, "scope_rejected"))
+                    )
+                except RuntimeError:
+                    pass
+                return
+            profile_denial = self._execution_profile_denial(cfg)
+            if profile_denial is not None:
+                try:
+                    asyncio.get_running_loop().create_task(
+                        self.emit(
+                            "scan_rejected",
+                            rejection_data(
+                                profile_denial.message,
+                                profile_denial.reason_code,
+                            ),
+                        )
                     )
                 except RuntimeError:
                     pass

@@ -596,9 +596,16 @@ class AgentRunSpec:
     auth_context_hash: str = ""
     proxy: str = ""
     profile: str = RuntimeProfile.STANDARD.value
+    execution_profile: str = "agent"
 
     def __post_init__(self) -> None:
+        from wscan.permission_boundary import parse_execution_profile
         object.__setattr__(self, "profile", parse_runtime_profile(self.profile).value)
+        object.__setattr__(
+            self,
+            "execution_profile",
+            parse_execution_profile(self.execution_profile).value,
+        )
         if self.max_steps < 1:
             raise ValueError("max_steps must be at least 1")
         if not str(self.provider).strip():
@@ -616,9 +623,11 @@ class AgentRunSpec:
     @property
     def spec_hash(self) -> str:
         data = self.to_dict()
-        # standard は hash に含めない（profile 導入前の checkpoint を resume できるように）
+        # standard / agent は hash に含めない（導入前の checkpoint を resume できるように）
         if data.get("profile") == RuntimeProfile.STANDARD.value:
             data.pop("profile")
+        if data.get("execution_profile") == "agent":
+            data.pop("execution_profile")
         payload = json.dumps(
             data, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         )
