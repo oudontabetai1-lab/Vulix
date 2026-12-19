@@ -382,6 +382,8 @@ def test_build_sanitized_env(tmp_path: Path, monkeypatch):
     assert sanitized.get("PYTHONPATH") == str(tmp_path)
     assert sanitized.get("PYTHONUNBUFFERED") == "1"
     assert sanitized.get("PYTHONIOENCODING") == "utf-8"
+    assert sanitized.get("WSCAN_NO_AUTO_OPEN") == "1"
+    assert sanitized.get("PLAYWRIGHT_HTML_OPEN") == "never"
 
 
 def test_ui_harness_cleanup_on_enter_failure(monkeypatch):

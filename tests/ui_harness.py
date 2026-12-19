@@ -132,6 +132,9 @@ SAFE_PASSTHROUGH_KEYS = frozenset({
     # Playwright browser cache & home
     "HOME",
     "PLAYWRIGHT_BROWSERS_PATH",
+    "PLAYWRIGHT_HTML_OPEN",
+    # Auto-open suppression
+    "WSCAN_NO_AUTO_OPEN",
     # Windows system paths
     "SYSTEMROOT",
     "WINDIR",
@@ -274,6 +277,11 @@ def build_sanitized_env(
         for key, val in extra_env.items():
             if key in SAFE_EXTRA_ENV_KEYS and val is not None:
                 env[key] = str(val)
+
+    # 隔離サブプロセス内でのブラウザ・HTML レポート自動起動を常に抑止する。
+    # 親環境や extra_env で弱められないよう allowlist 適用後に固定値で強制する。
+    env["WSCAN_NO_AUTO_OPEN"] = "1"
+    env["PLAYWRIGHT_HTML_OPEN"] = "never"
 
     return env
 

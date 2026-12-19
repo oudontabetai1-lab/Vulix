@@ -9962,7 +9962,6 @@ class ScanEngine:
         return data
 
     def _generate_report(self):
-        import webbrowser
         report_path = self._render_report_templates()
 
         # D: CI/CD API — レポートパスを monitor に登録

@@ -24,6 +24,7 @@ jobs:
     timeout-minutes: 20
     env:
       WSCAN_NO_AUTO_OPEN: '1'
+      PLAYWRIGHT_HTML_OPEN: 'never'
     steps:
       - uses: actions/checkout@v4
 

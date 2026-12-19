@@ -59,7 +59,6 @@ tests/test_auth_detect.py # excluded from required CI selection
 tests/test_auth_fields.py # excluded from required CI selection
 tests/test_authenticated_resource_proof.py # excluded from required CI selection
 tests/test_auto_config_prompt_redaction.py # excluded from required CI selection
-tests/test_auto_open_policy.py # excluded from required CI selection
 tests/test_base_canonical_state.py # excluded from required CI selection
 tests/test_baseline_and_timing_guards.py # excluded from required CI selection
 tests/test_batch_reliability.py # excluded from required CI selection

@@ -1,6 +1,7 @@
 """Fail-closed runner for the required CI test allowlist."""
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -71,7 +72,10 @@ def main(root: Path = Path(__file__).resolve().parents[1]) -> int:
 
     allow = _read_entries(root / ALLOWLIST)
     command = [sys.executable, "-m", "pytest", "-q", *_pytest_args(allow)]
-    completed = subprocess.run(command, cwd=root)
+    env = os.environ.copy()
+    env["WSCAN_NO_AUTO_OPEN"] = "1"
+    env["PLAYWRIGHT_HTML_OPEN"] = "never"
+    completed = subprocess.run(command, cwd=root, env=env)
     return completed.returncode
 
 
