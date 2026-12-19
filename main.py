@@ -3787,8 +3787,7 @@ async def run_serve(args):
             return
 
         if (
-            not cfg.get("agent_mode")
-            and "checks" in cfg
+            "checks" in cfg
             and isinstance(cfg.get("checks"), list)
             and [c for c in cfg["checks"] if isinstance(c, str) and c.strip()] == []
         ):

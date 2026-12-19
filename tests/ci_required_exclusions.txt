@@ -418,3 +418,5 @@ tests/test_xml_injection_checks.py # excluded from required CI selection
 tests/test_ui_workspace_ux.py # excluded from required CI selection
 tests/test_storage_ports.py # excluded from required CI selection
 tests/test_ui_registry_consumers.py # excluded from required CI selection
+tests/test_setup_mode_matrix.py # excluded from required CI selection
+tests/test_setup_mode_matrix_e2e.py # excluded from required CI selection

@@ -410,6 +410,22 @@ const customFlows = [
   }},
 ];
 
+// /app で意図して足したキー（旧 UI の送信に無かったもの）。比較では除く。
+// 追加キー自体の有無・値はモード別マトリクスのテスト（test_setup_mode_matrix.py）が検証する。
+const NEW_UI_ONLY = {{
+  normal: ['llm_max_retries'],
+  agent: ['openai_base_url', 'proxy'],
+  hybrid: ['llm_max_retries', 'max_forms', 'request_delay', 'navigation_retries', 'skip_registration',
+    'open_report', 'use_planner', 'interactive_plan', 'interactive_crawl_review', 'enable_ai_analysis',
+    'enable_waf_detection', 'enable_payload_learning', 'enable_llm_web_browsing', 'ctf_mode',
+    'ctf_flag_pattern', 'output_dir', 'payloads_file'],
+}};
+const strip = (mode, payload) => {{
+  const out = Object.assign({{}}, payload);
+  NEW_UI_ONLY[mode].forEach((k) => delete out[k]);
+  return out;
+}};
+
 const results = [];
 
 inputSets.forEach((values, idx) => {{
@@ -419,7 +435,7 @@ inputSets.forEach((values, idx) => {{
   results.push({{
     mode: 'normal',
     set: idx + 1,
-    match: JSON.stringify(legN) === JSON.stringify(adpN),
+    match: JSON.stringify(legN) === JSON.stringify(strip('normal', adpN)),
   }});
 
   // Agent mode
@@ -428,7 +444,7 @@ inputSets.forEach((values, idx) => {{
   results.push({{
     mode: 'agent',
     set: idx + 1,
-    match: JSON.stringify(legA) === JSON.stringify(adpA),
+    match: JSON.stringify(legA) === JSON.stringify(strip('agent', adpA)),
   }});
 
   // Hybrid mode
@@ -437,7 +453,7 @@ inputSets.forEach((values, idx) => {{
   results.push({{
     mode: 'hybrid',
     set: idx + 1,
-    match: JSON.stringify(legH) === JSON.stringify(adpH),
+    match: JSON.stringify(legH) === JSON.stringify(strip('hybrid', adpH)),
   }});
 }});
 

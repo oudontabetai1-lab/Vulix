@@ -321,12 +321,12 @@ console.log(JSON.stringify({
     assert res["zeroNormalChecks"] == []  # Removed silent default fallback!
     assert res["hybridChecks"] == ["nosql", "xxe"]
     assert res["zeroHybridChecks"] == []  # Removed silent default fallback!
-    # Agent retains its declared agentChecks semantics
-    assert set(res["agentChecks"]) == {"xss", "sqli", "ssti", "os", "path_traversal", "ssrf"}
+    # Agent も空選択を既定へ戻さず、空のまま送る（開始前の検証で拒否される）
+    assert res["agentChecks"] == []
 
 
 def test_zero_checks_validation_and_mode_applicability_in_ui():
-    """Verify that zero checks blocks scan start in Normal/Hybrid but NOT in Agent mode."""
+    """Verify that zero checks blocks scan start in all three modes."""
     manifest = build_capability_manifest()
     schema = build_settings_schema()
 
@@ -456,11 +456,12 @@ startBtn.dispatch('click');
 const hybridBlocked = startedPayload === null;
 const hybridError = checksError.textContent;
 
-// 3. Switch to Agent mode, zero deterministic checks should NOT block
+// 3. Switch to Agent mode, zero selected checks should also block (3 モード共通)
 view.applyMode('agent');
 startedPayload = null;
 startBtn.dispatch('click');
-const agentStarted = startedPayload !== null;
+const agentBlocked = startedPayload === null;
+const agentError = checksError.textContent;
 
 console.log(JSON.stringify({{
   normalBlocked,
@@ -468,7 +469,8 @@ console.log(JSON.stringify({{
   normalAriaInvalid,
   hybridBlocked,
   hybridError,
-  agentStarted,
+  agentBlocked,
+  agentError,
 }}));
 """
     res = _run_node(script)
@@ -479,7 +481,8 @@ console.log(JSON.stringify({{
     assert res["hybridBlocked"] is True
     assert "検査項目を1つ以上選択してください" in res["hybridError"]
 
-    assert res["agentStarted"] is True
+    assert res["agentBlocked"] is True
+    assert "検査項目を1つ以上選択してください" in res["agentError"]
 
 
 def test_unavailable_manifest_shows_accessible_alert_and_blocks_normal_scan():
@@ -994,7 +997,9 @@ console.log(JSON.stringify({{
         ({"hybrid_mode": True, "checks": ["   "]}, True),
         ({}, False),
         ({"checks": None}, False),
-        ({"agent_mode": True, "checks": []}, False),
+        ({"agent_mode": True, "checks": []}, True),
+        ({"agent_mode": True, "checks": ["  "]}, True),
+        ({"agent_mode": True, "checks": ["xss"]}, False),
         # 定期スキャン経路: checks なしで保存＝portal の「既定」→ 拒否せず既定 checks で実行
         ({"_schedule_checks": []}, False),
         ({"_schedule_checks": None}, False),
@@ -1002,7 +1007,7 @@ console.log(JSON.stringify({{
     ],
 )
 def test_backend_run_one_scan_zero_checks_gate(tmp_path, monkeypatch, cfg_overrides, should_reject):
-    """Verify run_one_scan rejects explicit empty/whitespace checks in normal and hybrid modes before emit_scan_started, while allowing omitted checks and agent_mode."""
+    """Verify run_one_scan rejects explicit empty/whitespace checks in all three modes before emit_scan_started, while allowing omitted checks."""
     import asyncio
     import sys
     from unittest.mock import MagicMock
