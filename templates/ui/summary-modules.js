@@ -24,6 +24,12 @@
     if (['error', 'failed'].includes(status) && typeof scan.findings_count !== 'number') return false;
     return typeof scan.findings_count === 'number' || ['done', 'scanning', 'aborted', 'incomplete', 'interrupted'].includes(status);
   };
+  // REST で取った一覧は取得時点の値。実行中の scan があれば、件数が動くことを添える。
+  const fetchedAtNote = (date, running) => {
+    const time = date instanceof Date && Number.isFinite(date.getTime()) ? date.toLocaleTimeString('ja-JP', { hour12: false }) : '不明';
+    return running ? `${time} 時点の値（実行中の scan は「更新」で再取得）` : `${time} 時点の値`;
+  };
+  const isRunning = (scan) => Boolean(scan) && ['scanning', 'aborting', 'running', 'paused'].includes(String(scan.status || '').toLowerCase());
   const findingsHref = (scanId) => `#/findings?scan=${encodeURIComponent(String(scanId))}`;
   const findingsLabel = (scan) => {
     const count = knownCount(scan.findings_count);
@@ -91,7 +97,8 @@
         const statusCard = el('section', undefined, 'findings-detail-pane');
         statusCard.append(el('h2', '現在のスキャン'), el('p', status ? `${status.status || '不明'} · ${status.scan_id || '—'}` : '状態を取得できません。'));
         const target = el('p', status && status.target ? reader.redactDisplayUrl(status.target) : ''); statusCard.append(target);
-        const controls = el('div'); const start = el('a', '新規スキャン', 'history-btn'); start.href = '#/setup'; controls.append(start);
+        statusCard.append(el('p', fetchedAtNote(new Date(), isRunning(status)), 'summary-fetched-at'));
+        const controls = el('div'); controls.append(button('更新', () => portal.mount())); const start = el('a', '新規スキャン', 'history-btn'); start.href = '#/setup'; controls.append(start);
         const monitor = el('a', 'Monitor', 'history-btn'); monitor.href = '#/monitor'; controls.append(monitor);
         if (status && status.status === 'scanning') controls.append(button('停止', async () => { if (global.confirm('実行中のスキャンを停止しますか？現在までの結果で部分レポートが保存されます。')) await api.post('/api/v1/scan/abort'); }));
         statusCard.append(controls); summary.append(statusCard);
@@ -119,7 +126,7 @@
     };
     const history = {
       id: 'history', title: 'スキャン履歴', route: '#/history',
-      async mount() { const current = ++generation; show('スキャン履歴'); const card = el('section', undefined, 'findings-detail-pane'); const search = el('input'); search.type = 'search'; search.placeholder = '対象 / ID'; setAttr(search, 'aria-label', 'スキャン履歴検索'); const refresh = button('更新', () => history.mount()); card.append(search, refresh); const table = el('table'); const body = el('tbody'); table.append(body); card.append(table); surfaceEl.append(card); const data = await reader.scans(); if (current !== generation) return; const scans = data && data.scans || []; search.addEventListener('input', () => { body.replaceChildren(); addScanRows(body, scans.filter((s) => `${s.id || ''} ${reader.redactDisplayUrl(s.target || '')}`.toLowerCase().includes(search.value.toLowerCase()))); }); addScanRows(body, data && data.scans); },
+      async mount() { const current = ++generation; show('スキャン履歴'); const card = el('section', undefined, 'findings-detail-pane'); const search = el('input'); search.type = 'search'; search.placeholder = '対象 / ID'; setAttr(search, 'aria-label', 'スキャン履歴検索'); const refresh = button('更新', () => history.mount()); const fetched = el('p', '取得中', 'summary-fetched-at'); card.append(search, refresh, fetched); const table = el('table'); const body = el('tbody'); table.append(body); card.append(table); surfaceEl.append(card); const data = await reader.scans(); if (current !== generation) return; const scans = data && data.scans || []; fetched.textContent = fetchedAtNote(new Date(), scans.some(isRunning)); search.addEventListener('input', () => { body.replaceChildren(); addScanRows(body, scans.filter((s) => `${s.id || ''} ${reader.redactDisplayUrl(s.target || '')}`.toLowerCase().includes(search.value.toLowerCase()))); }); addScanRows(body, data && data.scans); },
       unmount() { generation++; surfaceEl.hidden = true; surfaceEl.replaceChildren(); },
     };
     const audit = {
@@ -129,5 +136,5 @@
     };
     return [portal, history, audit];
   }
-  global.VulixSummaryModules = { createSummaryModules, knownCount, validIp, canViewFindings, findingsHref };
+  global.VulixSummaryModules = { createSummaryModules, knownCount, validIp, canViewFindings, findingsHref, fetchedAtNote, isRunning };
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -890,3 +890,60 @@ def test_stopped_stream_leaves_no_live_values_on_saved_record(open_monitor, move
         page.wait_for_function("r => location.hash.startsWith('#/' + r)", arg=route)
         page.wait_for_timeout(500)
         check()
+
+
+RESYNC_JS = """() => {
+  const bar = document.querySelector('#scanContext .scan-status-bar');
+  const btn = bar && bar.querySelector('.scan-resync-btn');
+  return { stale: bar ? bar.dataset.stale || '' : null, shown: Boolean(btn && !btn.hidden),
+    text: btn ? btn.textContent : '', name: btn ? btn.tagName : '', type: btn ? btn.type : '' };
+}"""
+
+
+def _resync_state(page, shown, timeout=15):
+    deadline = time.monotonic() + timeout
+    while True:
+        state = page.evaluate(RESYNC_JS)
+        if state["shown"] == shown:
+            return state
+        assert time.monotonic() < deadline, state
+        page.wait_for_timeout(100)
+
+
+def test_stale_values_offer_resync_on_every_scan_screen(open_monitor):
+    """古い値は確定に見せず、どの画面でも同じ再同期操作を出す。再同期は再接続で snapshot を取り直す。"""
+    stream = MockStream()
+    page = open_monitor(stream)
+    _expect(page, stream, "connected", "fresh", "running")
+    assert _resync_state(page, False)["stale"] == ""
+
+    page.context.clock.fast_forward(31000)
+    _expect(page, stream, "connected", "stale", "running")
+    state = _resync_state(page, True)
+    assert state["stale"] == "true" and state["name"] == "BUTTON" and state["type"] == "button"
+    assert "未確定" in state["text"]
+
+    for route in ("findings", "crawl", "traffic", "history", "audit", "settings", "agent-skills"):
+        page.evaluate(f"() => {{ location.hash = '#/{route}?scan={SCAN_ID}'; }}")
+        _expect(page, stream, "connected", "stale", "running")
+        assert _resync_state(page, True)["stale"] == "true", route
+
+    # キーボードで押せる。押すと再接続し、届いた snapshot で fresh に戻る。
+    sockets = len(stream.sockets)
+    page.focus("#scanContext .scan-resync-btn")
+    page.keyboard.press("Enter")
+    deadline = time.monotonic() + 15
+    while len(stream.sockets) <= sockets:
+        assert time.monotonic() < deadline, "resync did not reconnect"
+        page.wait_for_timeout(100)
+    _expect(page, stream, "connected", "fresh", "running")
+    assert _resync_state(page, False)["stale"] == ""
+
+
+def test_resync_is_not_offered_when_login_is_required(open_monitor):
+    stream = MockStream()
+    page = open_monitor(stream)
+    _expect(page, stream, "connected", "fresh", "running")
+    stream.drop(code=4401)
+    _expect(page, stream, "auth_required", "stale", "running")
+    assert _resync_state(page, False)["shown"] is False

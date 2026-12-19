@@ -41,6 +41,17 @@
     return { freshness: 'fresh', reason: 'recent_event' };
   }
 
+  const RESYNC_NOTES = {
+    not_connected: '接続が切れています。表示中の値は確定ではありません',
+    no_recent_event: '更新が止まっています。表示中の値は確定ではありません',
+  };
+  /** 古い値を確定に見せないための注記と、再同期を促すか。
+      再ログインが要る切断(auth_required)は再接続では直らないので促さない。 */
+  function deriveResyncPrompt({ freshness, reason, connection }) {
+    if (freshness !== 'stale' || connection === 'auth_required') return { show: false, note: '' };
+    return { show: true, note: RESYNC_NOTES[reason] || '表示中の値は確定ではありません' };
+  }
+
   // 実行状態の記号と表示語。色が無くても取り違えないよう、紛らわしい状態には意味を添える。
   const STATE_VIEWS = {
     running: ['⟳'], paused: ['⏸'], done: ['✓'], completed: ['✓'],
@@ -83,7 +94,7 @@
     return { percent: value ? `推定 ${format(value)}` : '', basis: value ? reason : `進捗率: —（${reason}）` };
   }
 
-  const api = { STALE_AFTER_MS, deriveExecState, deriveConnectionState, deriveFreshness, describeState, describeProgress };
+  const api = { STALE_AFTER_MS, deriveExecState, deriveConnectionState, deriveFreshness, deriveResyncPrompt, describeState, describeProgress };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   global.VulixScanPresentation = api;
 })(typeof window !== 'undefined' ? window : globalThis);
