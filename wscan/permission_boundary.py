@@ -58,6 +58,7 @@ class DenialReason(str, Enum):
     UNAUTHORIZED_TOOL = "unauthorized_tool"
     BUDGET_EXHAUSTED = "budget_exhausted"
     UNOBSERVED_NAVIGATION = "unobserved_navigation"
+    AUTH_BOOTSTRAP_FORBIDDEN = "auth_bootstrap_forbidden"
     BOUNDARY_ERROR = "boundary_error"
 
 
@@ -78,6 +79,7 @@ DENIAL_REASON_MESSAGES: dict[DenialReason, str] = {
     DenialReason.UNAUTHORIZED_TOOL: "このプロファイルで許可されていないツール呼び出しを拒否しました。",
     DenialReason.BUDGET_EXHAUSTED: "ステップまたはリクエスト予算の上限に達したため停止しました。",
     DenialReason.UNOBSERVED_NAVIGATION: "seed URL でもページ上で観測したリンクでもない URL への遷移を拒否しました。",
+    DenialReason.AUTH_BOOTSTRAP_FORBIDDEN: "探索専用ではモデルによる認証情報入力を行えません。既存の認証済みセッションを指定してください。",
     DenialReason.BOUNDARY_ERROR: "権限境界の判定に失敗したため安全側に拒否しました。",
 }
 

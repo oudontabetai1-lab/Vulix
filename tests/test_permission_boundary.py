@@ -468,6 +468,53 @@ def test_feature_flag_disabled_fails_closed_without_downgrade():
     assert DenialReason.FEATURE_DISABLED.value in (result.error or "")
 
 
+@pytest.mark.parametrize("auth_kwargs", [
+    {"auth_user": "user"},
+    {"auth_pass": "secret-value"},
+    {"totp_secret": "totp-value"},
+])
+def test_exploration_only_rejects_model_auth_bootstrap_before_browser_or_network(auth_kwargs):
+    scanner = AgentBrowserScanner(
+        "https://app.example.test",
+        execution_profile="exploration_only",
+        exploration_only_feature_enabled=True,
+        login_url="https://app.example.test/login",
+        **auth_kwargs,
+    )
+    with patch("wscan.llm_agent_browser._build_llm") as mock_llm:
+        result = asyncio.run(scanner.run())
+    assert result.error.startswith(DenialReason.AUTH_BOOTSTRAP_FORBIDDEN.value)
+    mock_llm.assert_not_called()
+
+
+def test_exploration_only_keeps_existing_storage_state_session_reference():
+    scanner = AgentBrowserScanner(
+        "https://app.example.test",
+        execution_profile="exploration_only",
+        exploration_only_feature_enabled=True,
+        login_url="https://app.example.test/login",
+        storage_state="existing-session.json",
+    )
+    assert scanner._permission_boundary.check_launch().allowed
+    assert scanner.storage_state == "existing-session.json"
+    assert scanner.auth_user == scanner.auth_pass == scanner.totp_secret == ""
+    profile = scanner._build_browser_profile(lambda **options: options)
+    assert profile["storage_state"] == "existing-session.json"
+
+
+def test_agent_profile_keeps_authenticator_role_available():
+    scanner = AgentBrowserScanner(
+        "https://app.example.test",
+        execution_profile="agent",
+        login_url="https://app.example.test/login",
+        auth_user="regular-user",
+        auth_pass="regular-password",
+    )
+    prompt = scanner._build_role_system_prompt(AgentRole.AUTHENTICATOR, "nonce")
+    assert "Active Role: AUTHENTICATOR" in prompt
+    assert "Complete authorized login only" in prompt
+
+
 def test_config_backward_compat_and_cli_parsing(tmp_path, monkeypatch):
     minimal = tmp_path / "wscan.yaml"
     minimal.write_text("scan:\n  checks: [xss]\n", encoding="utf-8")

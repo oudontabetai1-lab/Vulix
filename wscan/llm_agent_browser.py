@@ -2365,6 +2365,13 @@ class AgentBrowserScanner:
             if self.execution_profile == ExecutionProfile.ADVISOR.value:
                 result.error = "network_forbidden: Advisor プロファイルはブラウザ起動・ネットワーク送信を行いません。"
                 return result
+        if self.execution_profile == ExecutionProfile.EXPLORATION_ONLY.value and (
+            self.auth_user or self.auth_pass or self.totp_secret
+        ):
+            from .permission_boundary import DenialReason, denial_message
+            reason = DenialReason.AUTH_BOOTSTRAP_FORBIDDEN
+            result.error = f"{reason.value}: {denial_message(reason)}"
+            return result
         config_ok, config_error = check_agent_config_directory()
         if not config_ok:
             # 起動前の actionable 案内は**警告**に留め、ここでは中断しない。設定領域の
@@ -2450,7 +2457,7 @@ class AgentBrowserScanner:
             if self.resume:
                 self._prepare_resume_work()
             if not self._harness.state.work_queue:
-                if self.login_url and (
+                if self.login_url and self.execution_profile != ExecutionProfile.EXPLORATION_ONLY.value and (
                     self.auth_user or self.auth_pass or self.totp_secret or self.storage_state
                 ):
                     self._enqueue_work(AgentRole.AUTHENTICATOR, self.login_url)

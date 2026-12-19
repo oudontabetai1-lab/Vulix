@@ -46,6 +46,7 @@ Establish `wscan/permission_boundary.py` as the single canonical source of truth
   - Allowed grounding tools: `analyze_js_dataflow`, `fingerprint_tech` (passive static/fingerprint analysis only; `confirm_injection` and `get_bypass_variants` are omitted and blocked).
   - Allowed scanner tools: `list_scanner_capabilities` (read-only metadata only; `schedule_scanner`, `run_scanner_work`, `verify_hypothesis` are omitted and blocked with `active_scanner_forbidden`).
   - Allowed HTTP methods: `GET`, `HEAD`, `OPTIONS` only, with no request body and no destructive target patterns. Known state-changing methods (`POST`, `PUT`, `PATCH`, `DELETE`) return `state_changing_operation`; unknown or empty methods return `unknown_operation_safety`.
+  - An existing browser `storage_state` may be reused for authenticated read-only observation. LLM-controlled login bootstrap using username, password, or TOTP is rejected before browser/network startup with `auth_bootstrap_forbidden`; the model does not submit authentication forms in this profile.
   - Mutating or unknown-mutability browser actions (`input_text`, `upload_file`, `click_element`, etc.) are denied at `filter_probe_actions`.
 - **`advisor`**:
   - Implemented by `LocalEvidenceAdvisor`, which holds no HTTP client, browser session, scanner engine, or subprocess runner.
