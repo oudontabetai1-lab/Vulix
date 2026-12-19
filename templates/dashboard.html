@@ -4777,7 +4777,7 @@ function submitAgentScan() {
 // フィールドは「明示的に列挙しない限り漏れない」。TLS の *_cert/_key/_pfx/_ca は
 // ファイルパスであり秘密そのものではないため保存する（cert_password のみ除外）。
 const CONFIG_SAVE_ALLOWLIST = [
-  'report_lang', 'agent_vision', 'agent_runtime_profile',
+  'report_lang', 'agent_vision', 'agent_runtime_profile', 'execution_profile',
   'url', 'restore_target', 'depth', 'timeout', 'llm_timeout_seconds', 'llm_stream_timeout_seconds',
   'max_forms', 'concurrency', 'max_payloads', 'request_delay', 'navigation_retries', 'proxy',
   'tls_client_cert', 'tls_client_key', 'tls_client_pfx', 'tls_ca_cert',
@@ -5008,6 +5008,7 @@ function saveConfigToStorage() {
       auto_register_count: document.getElementById('cfgAutoRegisterCount').value,
       agent_vision: document.getElementById('agentVision').value,
       agent_runtime_profile: document.getElementById('agentRuntimeProfile').value,
+      execution_profile: document.getElementById('agentExecutionProfile')?.value || 'agent',
       checks: getSelectedChecks(),
     };
     const cfg = {};
@@ -5027,6 +5028,7 @@ function loadConfigFromStorage() {
     if (cfg.timeout) document.getElementById('cfgTimeoutInput').value = cfg.timeout;
     if (cfg.agent_vision) { document.getElementById('agentVision').value = cfg.agent_vision; document.getElementById('hybridVision').value = cfg.agent_vision; }
     if (cfg.agent_runtime_profile) document.getElementById('agentRuntimeProfile').value = cfg.agent_runtime_profile;
+    if (cfg.execution_profile && document.getElementById('agentExecutionProfile')) document.getElementById('agentExecutionProfile').value = cfg.execution_profile;
     if (cfg.report_lang) document.getElementById('cfgReportLang').value = cfg.report_lang;
     if (cfg.llm_timeout_seconds != null) document.getElementById('cfgLlmTimeoutInput').value = cfg.llm_timeout_seconds;
     if (cfg.llm_stream_timeout_seconds != null) document.getElementById('cfgLlmStreamTimeoutInput').value = cfg.llm_stream_timeout_seconds;
@@ -5105,6 +5107,7 @@ async function loadDefaultConfigFromServer() {
     if (cfg.timeout != null) document.getElementById('cfgTimeoutInput').value = cfg.timeout;
     if (cfg.agent_vision) { document.getElementById('agentVision').value = cfg.agent_vision; document.getElementById('hybridVision').value = cfg.agent_vision; }
     if (cfg.agent_runtime_profile) document.getElementById('agentRuntimeProfile').value = cfg.agent_runtime_profile;
+    if (cfg.execution_profile && document.getElementById('agentExecutionProfile')) document.getElementById('agentExecutionProfile').value = cfg.execution_profile;
     if (cfg.report_lang) document.getElementById('cfgReportLang').value = cfg.report_lang;
     if (cfg.llm_timeout_seconds != null) document.getElementById('cfgLlmTimeoutInput').value = cfg.llm_timeout_seconds;
     if (cfg.llm_stream_timeout_seconds != null) document.getElementById('cfgLlmStreamTimeoutInput').value = cfg.llm_stream_timeout_seconds;

@@ -101,6 +101,7 @@ def _agent_network_block_reason(request: dict, policy: ScopePolicy, *, auth_phas
                 headers=request.get("headers") if isinstance(request.get("headers"), dict) else None,
                 body=body,
                 actor="llm",
+                consume_budget=True,
             )
             if b_dec.denied:
                 return b_dec.reason_code
@@ -529,6 +530,7 @@ def filter_probe_actions(
                     url=b_url,
                     actor="llm",
                     operation_safety="read_only",
+                    consume_budget=True,
                 )
                 if b_dec.denied:
                     blocked += 1
@@ -1086,7 +1088,7 @@ class AgentBrowserScanner:
         runtime_profile: str = "standard",
         experience_memory: bool = False,
         execution_profile: str = "agent",
-        exploration_only_feature_enabled: bool = True,
+        exploration_only_feature_enabled: bool = False,
     ):
         # CDP / SecurityWatchdog が scheme 無し URL を拒否するため補完する。
         raw_target_url = str(target_url or "").strip()
@@ -1305,6 +1307,8 @@ class AgentBrowserScanner:
         skill は tool を足しも減らしもしない（登録は profile が決める）。登録外の推奨 tool は
         理由付きで denied として記録する。読み込み失敗でも Agent は skill 無しで続行する。
         """
+        if self.execution_profile == "exploration_only":
+            return
         from wscan.agent_skills import (
             load_registry, render_skill_context, select_for_agent, selection_summary,
         )
@@ -1387,6 +1391,8 @@ class AgentBrowserScanner:
 
         失敗しても Agent は記憶無しで続行し、理由だけを observability に残す。
         """
+        if self.execution_profile == "exploration_only":
+            return
         if not (self.experience_memory and self._harness and self.harness_output_dir):
             return
         from wscan.agent_experience_memory import (
@@ -2439,6 +2445,7 @@ class AgentBrowserScanner:
                 auth_context_hash=self._auth_context_hash(),
                 proxy=self.proxy,
                 profile=self.runtime_profile,
+                execution_profile=self.execution_profile,
             )
             try:
                 self._harness = AgentHarness(
@@ -2466,9 +2473,13 @@ class AgentBrowserScanner:
                 self._observability_notes.append(
                     f"agent_notes_discarded:{self._harness.notes_discarded}"
                 )
-            if self.resume and not self.storage_state:
+            if (
+                self.resume
+                and not self.storage_state
+                and self.execution_profile != "exploration_only"
+            ):
                 # BrowserSession は process を跨いで cookie を保持しない。storage state が
-                # 無い resume では、完了済みでも認証 episode を必ずやり直す。
+                # 無い resume では、完了済みでも認証 episode を必ずやり直す（探索専用は除外）。
                 self._harness.requeue_role(AgentRole.AUTHENTICATOR)
             if self.resume:
                 self._prepare_resume_work()
@@ -2484,12 +2495,12 @@ class AgentBrowserScanner:
                     self._enqueue_work(AgentRole.AUTHENTICATOR, self.login_url)
                 self._enqueue_work(AgentRole.EXPLORER, self.target_url)
 
-        self._open_experience_memory()
-        await self._select_skills()
         if self.execution_profile == "exploration_only":
-            # skill・経験記憶は攻撃手順や payload を含みうるため探索専用では載せない。
+            # skill・経験記憶は攻撃手順や payload を含みうるため探索専用では開かず載せない。
             task = self._build_exploration_task()
         else:
+            self._open_experience_memory()
+            await self._select_skills()
             task = (self._build_recon_task() if self.recon_mode else self._build_task()) + self._skill_context
         browser = None
 
@@ -2794,7 +2805,10 @@ class AgentBrowserScanner:
                             evidence_ids=work.evidence_ids,
                         )
                     episode_findings = []
-                    if work.role in {AgentRole.EXPLORER, AgentRole.PROBE_SPECIALIST}:
+                    if (
+                        work.role in {AgentRole.EXPLORER, AgentRole.PROBE_SPECIALIST}
+                        and self.execution_profile != "exploration_only"
+                    ):
                         episode_findings = _parse_findings_from_text(
                             episode_text, nonce=self._session_nonce
                         )
@@ -2894,7 +2908,7 @@ class AgentBrowserScanner:
                             url = match.group(1).rstrip(".,;)")
                             if self.is_security_probe_allowed(url) and url not in discovered:
                                 discovered.append(url)
-                        if not self.recon_mode:
+                        if not self.recon_mode and self.execution_profile != "exploration_only":
                             for url in discovered:
                                 for check in self.checks:
                                     self._enqueue_work(
@@ -3178,6 +3192,10 @@ class AgentBrowserScanner:
     # ------------------------------------------------------------------
 
     def _enqueue_work(self, role: AgentRole, target: str, *, check_type: str = ""):
+        if self.execution_profile == "exploration_only" and role != AgentRole.EXPLORER:
+            raise ValueError(
+                f"role '{role.value}' cannot be enqueued in execution_profile 'exploration_only'"
+            )
         item = self._harness.enqueue(role, target, check_type=check_type)
         self._runtime_work_targets[item.work_id] = str(target)
         return item
@@ -3334,7 +3352,7 @@ class AgentBrowserScanner:
 
         新規に enqueue した work item 数を返す（>0 なら未レビューの ledger が増えたことを示す）。
         """
-        if not self._harness or self.recon_mode:
+        if not self._harness or self.recon_mode or self.execution_profile == "exploration_only":
             return 0
         known = {
             route_aware_identity(self._work_target(item) or item.target)
@@ -3363,7 +3381,11 @@ class AgentBrowserScanner:
         remaining = self._harness.remaining_steps if self._harness else self.max_steps
         if work.role == AgentRole.AUTHENTICATOR:
             return min(remaining, max(3, min(15, remaining // 5)))
-        if work.role == AgentRole.EXPLORER and not self.recon_mode:
+        if (
+            work.role == AgentRole.EXPLORER
+            and not self.recon_mode
+            and self.execution_profile != "exploration_only"
+        ):
             # 未発見ページ数はまだ不明なので、最低半分を後から生成する work に予約する。
             return min(remaining, max(3, min(25, remaining // 2)))
         return min(remaining, max(1, remaining // max(1, pending)))
@@ -3408,6 +3430,12 @@ class AgentBrowserScanner:
 
     def _build_work_task(self, work, prior_texts: list[str]) -> str:
         """役割を分離した短い episode task を生成する。"""
+        if self.execution_profile == "exploration_only":
+            if work.role != AgentRole.EXPLORER:
+                raise ValueError(
+                    f"role '{work.role.value}' is not permitted in execution_profile 'exploration_only'"
+                )
+            return self._build_exploration_task()
         if work.role == AgentRole.AUTHENTICATOR:
             if self.storage_state and not (self.auth_user and self.auth_pass):
                 return (
@@ -3432,8 +3460,6 @@ class AgentBrowserScanner:
             )
             jit_suffix = "\n\n" + builder.build_prompt_block()
 
-        if work.role == AgentRole.EXPLORER and self.execution_profile == "exploration_only":
-            return self._build_exploration_task()
         if work.role == AgentRole.EXPLORER:
             return self._build_recon_task() + (
                 "\nAct only as the Explorer. Enumerate navigation, forms, URL parameters, "
@@ -3559,8 +3585,9 @@ class AgentBrowserScanner:
             "   PAGE_FOUND: <full URL>\n"
             "4. Note forms and their field names, but never type into them or submit them.\n"
             "5. Do not construct, edit or append query strings yourself.\n"
-            "6. When no unvisited observed link remains or you reach the step limit, write a short "
-            "summary of the site structure and stop."
+            "6. When no unvisited observed link remains, write a short summary of the site "
+            "structure and output EXPLORATION COMPLETE on its own line. Do not output "
+            "EXPLORATION COMPLETE while any observed link remains unvisited."
         )
 
     def _build_task(self) -> str:
@@ -3738,6 +3765,10 @@ class AgentBrowserScanner:
 
     def _build_role_system_prompt(self, role: AgentRole, nonce: str) -> str:
         """役割に応じた system プロンプトを生成し、共通の provenance 不変条件を注入する。"""
+        if self.execution_profile == "exploration_only" and role != AgentRole.EXPLORER:
+            raise ValueError(
+                f"role '{role.value}' is not permitted in execution_profile 'exploration_only'"
+            )
         scope_policy = self._build_security_scope_policy()
         template = (
             _EXPLORATION_SYSTEM_PROMPT if self.execution_profile == "exploration_only"
@@ -3894,10 +3925,11 @@ class AgentBrowserScanner:
             self._runtime_observed_urls.append(current_url)
         if self._scanner_tools is not None:
             await self._scanner_tools.observe_page(self._active_session, current_url)
-        if self.execution_profile == "exploration_only":
-            self._permission_boundary.approve_navigation(observed_links_from_state(state))
         planned_actions = []
+        blocked_count = 0
         try:
+            if self.execution_profile == "exploration_only":
+                self._permission_boundary.approve_navigation(observed_links_from_state(state))
             planned_actions = (
                 output.action if isinstance(output.action, list) else [output.action]
             ) if getattr(output, "action", None) else []
@@ -3966,9 +3998,39 @@ class AgentBrowserScanner:
                         )
                     except Exception:
                         pass
-        except Exception:
-            # action 形式が想定外でも callback 自体で Agent を停止させない。
-            pass
+        except Exception as exc:
+            if (
+                self._permission_boundary.permissions is None
+                or self.execution_profile in ("exploration_only", "advisor")
+            ):
+                # 権限境界の検証で例外が発生した場合は操作を空にして安全側へ倒す。
+                blocked_count = len(planned_actions) or 1
+                try:
+                    output.action = []
+                except Exception:
+                    pass
+                self._observability_notes.append(
+                    f"boundary_error:on_step:{type(exc).__name__}"
+                )
+                if self._harness is not None:
+                    self._harness.record_guard_event("scope_violation", blocked=True, count=blocked_count)
+                    self._harness.record_dispatch_event(
+                        event_type="authorization_decision",
+                        tool_name="on_step",
+                        episode_id=self._active_episode_id,
+                        correlation_id=self._active_correlation_id,
+                        allowed=False,
+                        reason="boundary_error",
+                    )
+                if self.monitor:
+                    try:
+                        await self.monitor.emit_status(
+                            f"権限境界エラー (boundary_error) のため操作を停止しました: {type(exc).__name__}",
+                            "warning",
+                        )
+                    except Exception:
+                        pass
+            # 通常 Agent では action 形式が想定外でも callback 自体で Agent を停止させない。
 
         if self._harness:
             try:

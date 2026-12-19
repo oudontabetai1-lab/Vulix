@@ -40,7 +40,9 @@ def test_complete_form_declarations_and_defaults():
         f = fields[key]
         value = defaults["toggles"][key[8:]] if key.startswith("toggles.") else defaults[key]
         assert f["default"] == (None if f["redacted"] else value), key
-        assert f["label"] and f["type"] and f["applicable_modes"] and f["profiles"]
+        assert f["label"] and f["type"] and f["applicable_modes"]
+        if set(f["applicable_modes"]) & {"normal", "hybrid"}:
+            assert f["profiles"]
         assert isinstance(f["constraints"], dict)
     assert set(build_settings_schema()["profiles"]) == set(PROFILES)
     assert validate_settings_schema(build_settings_schema()) == []

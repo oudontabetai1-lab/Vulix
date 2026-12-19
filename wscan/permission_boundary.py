@@ -686,7 +686,7 @@ class PermissionBoundary:
         scope_policy: ScopePolicy | None = None,
         scope_guard: Any = None,
         budget: BoundaryBudget | None = None,
-        feature_enabled: bool = True,
+        feature_enabled: bool = False,
         audit_hook: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self._raw_profile = profile
@@ -1311,17 +1311,31 @@ class PermissionBoundary:
         return self._allow("llm_proposal", actor="llm", correlation_id=corr)
 
 
+def _normalize_config_url_list(value: Any) -> tuple[str, ...]:
+    """設定 dict の URL 項目（文字列または配列）を正規化して返す。"""
+    if isinstance(value, str):
+        return tuple(u.strip() for u in value.replace(",", "\n").splitlines() if u.strip())
+    if isinstance(value, (list, tuple, set)):
+        return tuple(str(u).strip() for u in value if u is not None and str(u).strip())
+    return ()
+
+
 def browser_run_launch_denial(
     profile: ExecutionProfile | str | None,
     *,
     feature_enabled: bool,
     target_urls: Iterable[str] = (),
     access_urls: Iterable[str] = (),
+    auth_user: str = "",
+    auth_pass: str = "",
+    totp_secret: str = "",
 ) -> BoundaryDecision | None:
     """ブラウザを使う Agent 実行を起動してよいか判定し、拒否時だけ理由付きの判定を返す。
 
     serve/ダッシュボードが起動前に理由コードを表示するために使う。Advisor は通信しないため、
     ブラウザ実行としては network_forbidden で拒否する（CLI の実行結果と同じ理由コード）。
+    探索専用で資格情報（auth_user/auth_pass/totp_secret）が指定された場合は
+    auth_bootstrap_forbidden で拒否する。
     """
     targets = tuple(u for u in target_urls if u)
     boundary = PermissionBoundary(
@@ -1332,7 +1346,129 @@ def browser_run_launch_denial(
     decision = boundary.check_launch()
     if decision.allowed and boundary.permissions is not None and not boundary.permissions.allow_read_only_network:
         decision = boundary.check_network_request(targets[0] if targets else "")
+    if (
+        decision.allowed
+        and boundary.profile == ExecutionProfile.EXPLORATION_ONLY
+        and bool(auth_user or auth_pass or totp_secret)
+    ):
+        decision = boundary._deny(
+            "launch",
+            DenialReason.AUTH_BOOTSTRAP_FORBIDDEN,
+            detail="exploration_only forbids model-driven authentication bootstrap",
+            actor="operator",
+        )
     return decision if decision.denied else None
+
+
+def scan_config_launch_denial(
+    cfg: Mapping[str, Any] | None,
+    *,
+    default_feature_enabled: bool = False,
+) -> BoundaryDecision | None:
+    """serve / WS / REST API のスキャン設定を起動前に権限境界で検証する純粋関数。
+
+    - Agent モード: execution_profile（既定 agent）に対して browser_run_launch_denial を適用。
+    - Hybrid モード: Phase 2 で能動スキャンを行うため、execution_profile が拒否または
+      hybrid 以外（exploration_only / advisor / normal / agent / 不正値）なら起動前に拒否する。
+    - 通常モード: execution_profile が明示され normal 以外なら起動前に拒否する（未指定・normal は許可）。
+    """
+    config = cfg if isinstance(cfg, Mapping) else {}
+    toggles = config.get("toggles") if isinstance(config.get("toggles"), Mapping) else {}
+    if "exploration_only_profile" in config:
+        feature_enabled = bool(config.get("exploration_only_profile"))
+    elif "exploration_only_profile" in toggles:
+        feature_enabled = bool(toggles.get("exploration_only_profile"))
+    else:
+        feature_enabled = bool(default_feature_enabled)
+
+    url = str(config.get("url") or "").strip()
+    targets = _normalize_config_url_list(config.get("target_urls"))
+    if not targets and url:
+        targets = (url,)
+    access = _normalize_config_url_list(config.get("access_urls"))
+    auth_user = str(config.get("auth_user") or "")
+    auth_pass = str(config.get("auth_pass") or "")
+    totp_secret = str(config.get("mfa_totp_secret") or config.get("totp_secret") or "")
+
+    raw_profile = config.get("execution_profile")
+    explicit_profile = (
+        str(raw_profile).strip()
+        if raw_profile is not None and str(raw_profile).strip()
+        else ""
+    )
+
+    if config.get("agent_mode"):
+        profile = explicit_profile or ExecutionProfile.AGENT.value
+        return browser_run_launch_denial(
+            profile,
+            feature_enabled=feature_enabled,
+            target_urls=targets,
+            access_urls=access,
+            auth_user=auth_user,
+            auth_pass=auth_pass,
+            totp_secret=totp_secret,
+        )
+
+    if config.get("hybrid_mode"):
+        profile = explicit_profile or ExecutionProfile.HYBRID.value
+        denial = browser_run_launch_denial(
+            profile,
+            feature_enabled=feature_enabled,
+            target_urls=targets,
+            access_urls=access,
+            auth_user=auth_user,
+            auth_pass=auth_pass,
+            totp_secret=totp_secret,
+        )
+        if denial is not None:
+            return denial
+        parsed = parse_execution_profile(profile)
+        if parsed != ExecutionProfile.HYBRID:
+            reason = (
+                DenialReason.ACTIVE_SCANNER_FORBIDDEN
+                if parsed == ExecutionProfile.EXPLORATION_ONLY
+                else DenialReason.INVALID_PROFILE
+            )
+            return BoundaryDecision(
+                allowed=False,
+                profile=parsed.value,
+                action="launch",
+                reason=reason,
+                detail=f"hybrid_mode does not permit execution_profile '{parsed.value}'",
+                actor="operator",
+            )
+        return None
+
+    # 通常モード: execution_profile が未指定または normal なら従来どおり許可。
+    if not explicit_profile:
+        return None
+    denial = browser_run_launch_denial(
+        explicit_profile,
+        feature_enabled=feature_enabled,
+        target_urls=targets,
+        access_urls=access,
+        auth_user=auth_user,
+        auth_pass=auth_pass,
+        totp_secret=totp_secret,
+    )
+    if denial is not None:
+        return denial
+    parsed = parse_execution_profile(explicit_profile)
+    if parsed != ExecutionProfile.NORMAL:
+        reason = (
+            DenialReason.ACTIVE_SCANNER_FORBIDDEN
+            if parsed == ExecutionProfile.EXPLORATION_ONLY
+            else DenialReason.INVALID_PROFILE
+        )
+        return BoundaryDecision(
+            allowed=False,
+            profile=parsed.value,
+            action="launch",
+            reason=reason,
+            detail=f"normal mode does not permit execution_profile '{parsed.value}'",
+            actor="operator",
+        )
+    return None
 
 
 class LocalEvidenceAdvisor:
@@ -1346,7 +1482,7 @@ class LocalEvidenceAdvisor:
     def __init__(
         self,
         *,
-        feature_enabled: bool = True,
+        feature_enabled: bool = False,
         budget: BoundaryBudget | None = None,
         audit_hook: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
@@ -1429,8 +1565,10 @@ __all__ = [
     "ProfilePermissions",
     "SAFE_READ_ONLY_HTTP_METHODS",
     "STANDARD_HTTP_METHODS",
+    "browser_run_launch_denial",
     "denial_message",
     "get_profile_permissions",
     "parse_execution_profile",
     "permission_matrix_summary",
+    "scan_config_launch_denial",
 ]

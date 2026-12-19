@@ -855,12 +855,18 @@ class AgentScannerTools:
         boundary = self.permission_boundary
         if boundary is None:
             return None
+        from wscan.permission_boundary import ExecutionProfile
+        consume = (
+            boundary.permissions is None
+            or boundary.profile in (ExecutionProfile.EXPLORATION_ONLY, ExecutionProfile.ADVISOR)
+        )
         decision = boundary.check_tool_call(
             tool_name,
             arguments or {},
             actor="llm",
             operation_safety="read_only",
             correlation_id=correlation_id,
+            consume_budget=consume,
         )
         if decision.denied:
             self.harness.record_dispatch_event(

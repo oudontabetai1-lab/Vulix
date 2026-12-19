@@ -200,7 +200,7 @@ class AgentEngine:
         grounding_tools: bool = True,
         runtime_profile: str = "standard",
         execution_profile: str = "agent",
-        exploration_only_feature_enabled: bool = True,
+        exploration_only_feature_enabled: bool = False,
     ):
         from .agent_harness import parse_runtime_profile
         from .permission_boundary import parse_execution_profile

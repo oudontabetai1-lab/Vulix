@@ -767,3 +767,641 @@ def test_on_step_passes_runtime_allowlist_and_permission_boundary(monkeypatch):
     asyncio.run(scanner._on_step(state, output, 1))
     assert captured["allowed_tools"] == scanner._allowed_action_names()
     assert captured["permission_boundary"] is scanner._permission_boundary
+
+
+# ── 8. 探索専用ハーネス隔離・role 拒否・resume・完了マーカー ──────────────────
+
+def test_exploration_only_rejects_non_explorer_roles_fail_closed(tmp_path):
+    scanner = _exploration_scanner()
+    scanner._harness = AgentHarness(tmp_path, _spec(execution_profile="exploration_only"))
+    for role in (
+        AgentRole.AUTHENTICATOR,
+        AgentRole.PROBE_SPECIALIST,
+        AgentRole.VERIFIER,
+        AgentRole.ADVERSARIAL_REVIEWER,
+    ):
+        work = AgentWorkItem(work_id=f"w_{role.value}", role=role, target="https://app.example.test/")
+        with pytest.raises(ValueError):
+            scanner._build_work_task(work, [])
+        with pytest.raises(ValueError):
+            scanner._build_role_system_prompt(role, "nonce")
+        with pytest.raises(ValueError):
+            scanner._enqueue_work(role, "https://app.example.test/")
+
+
+def test_exploration_only_task_completion_marker_matches_work_completion_claimed():
+    scanner = _exploration_scanner()
+    task_text = scanner._build_exploration_task()
+    assert "EXPLORATION COMPLETE" in task_text
+    work = AgentWorkItem(work_id="w_exp", role=AgentRole.EXPLORER, target="https://app.example.test/")
+    assert scanner._work_completion_claimed(work, "Site mapped.\nEXPLORATION COMPLETE") is True
+    assert scanner._work_completion_claimed(work, "Site mapped without marker.") is False
+
+
+def test_exploration_only_harness_loop_runs_explorer_to_completion_only(tmp_path, monkeypatch):
+    import types as _types
+    import wscan.llm_agent_browser as lab
+
+    episode_calls: list[dict] = []
+
+    class _FakeHistory:
+        def __init__(self, text: str) -> None:
+            self._text = text
+
+        def final_result(self) -> str:
+            return self._text
+
+        def extracted_content(self) -> list[str]:
+            return [self._text]
+
+        def is_successful(self) -> bool:
+            return True
+
+        def errors(self) -> list:
+            return []
+
+        def urls(self) -> list[str]:
+            return ["https://app.example.test/", "https://app.example.test/about"]
+
+        @property
+        def history(self) -> list:
+            return []
+
+    class _FakeAgent:
+        def __init__(self, **kwargs) -> None:
+            self.kwargs = kwargs
+            self.history = _FakeHistory("")
+
+        async def run(self, **run_kwargs):
+            episode_calls.append({"kwargs": self.kwargs, "run_kwargs": run_kwargs})
+            text = (
+                "PAGE_FOUND: https://app.example.test/about\n"
+                "Summary of observed links.\n"
+                "EXPLORATION COMPLETE"
+            )
+            self.history = _FakeHistory(text)
+            return self.history
+
+    class _FakeController:
+        def __init__(self, *args, **kwargs) -> None:
+            self.registry = SimpleNamespace(registry=SimpleNamespace(actions={}))
+
+        def action(self, _desc: str):
+            def decorator(fn):
+                self.registry.registry.actions[fn.__name__] = fn
+                return fn
+            return decorator
+
+    class _FakeBrowserProfile:
+        def __init__(self, **kwargs) -> None:
+            self.kwargs = kwargs
+
+    class _FakeBrowserSession:
+        def __init__(self, **kwargs) -> None:
+            self.kwargs = kwargs
+
+        async def kill(self) -> None:
+            pass
+
+        async def stop(self) -> None:
+            pass
+
+    fake_bu = _types.ModuleType("browser_use")
+    fake_bu.Agent = _FakeAgent
+    fake_bu.BrowserProfile = _FakeBrowserProfile
+    fake_bu.BrowserSession = _FakeBrowserSession
+    fake_bu.Controller = _FakeController
+    fake_bu_browser = _types.ModuleType("browser_use.browser")
+    fake_bu_profile = _types.ModuleType("browser_use.browser.profile")
+    fake_bu_profile.BrowserProfile = _FakeBrowserProfile
+    monkeypatch.setitem(sys.modules, "browser_use", fake_bu)
+    monkeypatch.setitem(sys.modules, "browser_use.browser", fake_bu_browser)
+    monkeypatch.setitem(sys.modules, "browser_use.browser.profile", fake_bu_profile)
+    monkeypatch.setattr(lab, "_build_llm", lambda *a, **kw: SimpleNamespace(model="fake-model"))
+    monkeypatch.setattr(lab.AgentBrowserScanner, "_enable_request_scoped_headers", lambda self, b: asyncio.sleep(0, result=True))
+    monkeypatch.setattr(lab.AgentBrowserScanner, "_enable_agent_network_guard", lambda self, b: asyncio.sleep(0, result=True))
+
+    async def _fail_select_skills(self):
+        raise AssertionError("_select_skills must not run in exploration_only")
+
+    def _fail_open_memory(self):
+        raise AssertionError("_open_experience_memory must not run in exploration_only")
+
+    monkeypatch.setattr(lab.AgentBrowserScanner, "_select_skills", _fail_select_skills)
+    monkeypatch.setattr(lab.AgentBrowserScanner, "_open_experience_memory", _fail_open_memory)
+
+    scanner = AgentBrowserScanner(
+        "https://app.example.test/",
+        checks=["xss", "sqli"],
+        harness_output_dir=tmp_path,
+        experience_memory=True,
+        execution_profile="exploration_only",
+        exploration_only_feature_enabled=True,
+    )
+    scanner._runtime_observed_urls.append("https://app.example.test/products")
+    result = asyncio.run(scanner.run())
+
+    assert not result.error
+    assert len(episode_calls) == 1
+    assert "EXPLORATION COMPLETE" in episode_calls[0]["kwargs"]["task"]
+    for marker in _ATTACK_MARKERS:
+        assert marker.lower() not in episode_calls[0]["kwargs"]["task"].lower()
+        assert marker.lower() not in episode_calls[0]["kwargs"]["extend_system_message"].lower()
+
+    assert scanner._harness is not None
+    roles = [item.role for item in scanner._harness.state.work_queue]
+    assert roles == [AgentRole.EXPLORER]
+    assert scanner._harness.state.work_queue[0].status.value == "complete"
+    assert scanner._enqueue_observed_probe_work() == 0
+    assert "https://app.example.test/about" in result.memory.visited_urls
+    assert scanner._experience is None
+    assert scanner._skill_selection is None
+
+    # AgentRunSpec に execution_profile が含まれ、別プロファイルでの resume を拒否する。
+    agent_spec = _spec(execution_profile="agent", provider="claude", model="fake-model", checks=("xss", "sqli"))
+    with pytest.raises(ValueError):
+        AgentHarness(tmp_path, agent_spec, resume=True)
+
+
+def test_exploration_only_resume_without_storage_state_does_not_requeue_authenticator(tmp_path, monkeypatch):
+    import types as _types
+    import wscan.llm_agent_browser as lab
+
+    requeued_roles: list[AgentRole] = []
+    orig_requeue = AgentHarness.requeue_role
+
+    def _spy_requeue(self, role):
+        requeued_roles.append(role)
+        return orig_requeue(self, role)
+
+    monkeypatch.setattr(AgentHarness, "requeue_role", _spy_requeue)
+
+    class _FakeHistory:
+        def final_result(self) -> str:
+            return "EXPLORATION COMPLETE"
+
+        def extracted_content(self) -> list[str]:
+            return ["EXPLORATION COMPLETE"]
+
+        def is_successful(self) -> bool:
+            return True
+
+        def errors(self) -> list:
+            return []
+
+        def urls(self) -> list[str]:
+            return ["https://app.example.test/", "https://app.example.test/about"]
+
+        @property
+        def history(self) -> list:
+            return []
+
+    class _FakeAgent:
+        def __init__(self, **kwargs) -> None:
+            self.history = _FakeHistory()
+
+        async def run(self, **run_kwargs):
+            return self.history
+
+    class _FakeController:
+        def __init__(self, *args, **kwargs) -> None:
+            self.registry = SimpleNamespace(registry=SimpleNamespace(actions={}))
+
+        def action(self, _desc: str):
+            def decorator(fn):
+                self.registry.registry.actions[fn.__name__] = fn
+                return fn
+            return decorator
+
+    class _FakeBrowserProfile:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+    class _FakeBrowserSession:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+        async def kill(self) -> None:
+            pass
+
+        async def stop(self) -> None:
+            pass
+
+    fake_bu = _types.ModuleType("browser_use")
+    fake_bu.Agent = _FakeAgent
+    fake_bu.BrowserProfile = _FakeBrowserProfile
+    fake_bu.BrowserSession = _FakeBrowserSession
+    fake_bu.Controller = _FakeController
+    fake_bu_browser = _types.ModuleType("browser_use.browser")
+    fake_bu_profile = _types.ModuleType("browser_use.browser.profile")
+    fake_bu_profile.BrowserProfile = _FakeBrowserProfile
+    monkeypatch.setitem(sys.modules, "browser_use", fake_bu)
+    monkeypatch.setitem(sys.modules, "browser_use.browser", fake_bu_browser)
+    monkeypatch.setitem(sys.modules, "browser_use.browser.profile", fake_bu_profile)
+    monkeypatch.setattr(lab, "_build_llm", lambda *a, **kw: SimpleNamespace(model="fake-model"))
+    monkeypatch.setattr(lab.AgentBrowserScanner, "_enable_request_scoped_headers", lambda self, b: asyncio.sleep(0, result=True))
+    monkeypatch.setattr(lab.AgentBrowserScanner, "_enable_agent_network_guard", lambda self, b: asyncio.sleep(0, result=True))
+
+    # 1 回目を完了させて checkpoint を作成し、storage_state 無しで resume する。
+    first = AgentBrowserScanner(
+        "https://app.example.test/",
+        harness_output_dir=tmp_path,
+        execution_profile="exploration_only",
+        exploration_only_feature_enabled=True,
+    )
+    first_res = asyncio.run(first.run())
+    assert not first_res.error
+
+    resumed = AgentBrowserScanner(
+        "https://app.example.test/",
+        harness_output_dir=tmp_path,
+        resume=True,
+        storage_state="",
+        execution_profile="exploration_only",
+        exploration_only_feature_enabled=True,
+    )
+    resumed_res = asyncio.run(resumed.run())
+    assert not resumed_res.error
+    assert AgentRole.AUTHENTICATOR not in requeued_roles
+
+
+# ── 9. monitor WS/HTTP 事前拒否・auth_bootstrap_forbidden・Hybrid・UI 同期 ───
+
+@pytest.mark.parametrize("auth_kwargs", [
+    {"auth_user": "alice"},
+    {"auth_pass": "secret-pass"},
+    {"totp_secret": "JBSWY3DPEHPK3PXP"},
+])
+def test_browser_run_launch_denial_enforces_auth_bootstrap_forbidden(auth_kwargs):
+    from wscan.permission_boundary import browser_run_launch_denial
+
+    denied = browser_run_launch_denial(
+        "exploration_only",
+        feature_enabled=True,
+        target_urls=["https://app.example.test"],
+        **auth_kwargs,
+    )
+    assert denied is not None
+    assert denied.reason is DenialReason.AUTH_BOOTSTRAP_FORBIDDEN
+
+    allowed = browser_run_launch_denial(
+        "exploration_only",
+        feature_enabled=True,
+        target_urls=["https://app.example.test"],
+    )
+    assert allowed is None
+
+
+@pytest.mark.parametrize("cfg, expected_code", [
+    (
+        {"url": "https://app.example.test", "agent_mode": True, "execution_profile": "exploration_only"},
+        "feature_disabled",
+    ),
+    (
+        {
+            "url": "https://app.example.test",
+            "agent_mode": True,
+            "execution_profile": "advisor",
+            "exploration_only_profile": True,
+        },
+        "network_forbidden",
+    ),
+    (
+        {
+            "url": "https://app.example.test",
+            "agent_mode": True,
+            "execution_profile": "exploration_only",
+            "exploration_only_profile": True,
+            "auth_user": "alice",
+        },
+        "auth_bootstrap_forbidden",
+    ),
+    (
+        {
+            "url": "https://app.example.test",
+            "hybrid_mode": True,
+            "execution_profile": "exploration_only",
+            "exploration_only_profile": True,
+        },
+        "active_scanner_forbidden",
+    ),
+])
+def test_monitor_ws_start_scan_rejects_denied_execution_profile_before_accept(cfg, expected_code):
+    import json as _json
+    from unittest.mock import AsyncMock
+
+    async def _run():
+        srv = MonitorServer(port=0, auth_token="")
+        srv.default_scan_cfg = {"toggles": {"exploration_only_profile": False}}
+        srv.emit = AsyncMock()
+        payload = dict(cfg)
+        payload["_client_nonce"] = "nonce-profile"
+        srv._handle_client_message(_json.dumps({"action": "start_scan", "config": payload}))
+        await asyncio.sleep(0)
+        assert not srv.scan_request_event.is_set()
+        assert srv.api_scan_status != "scanning"
+        srv.emit.assert_awaited_once()
+        event_type, data = srv.emit.await_args.args
+        assert event_type == "scan_rejected"
+        assert data["reason_code"] == expected_code
+        assert data["_client_nonce"] == "nonce-profile"
+        assert "auth_pass" not in data
+
+    asyncio.run(_run())
+
+
+def test_monitor_http_v1_scan_rejects_denied_profiles_with_reason_code_and_accepts_safe_twin():
+    srv = MonitorServer(port=0, auth_token="")
+    srv.default_scan_cfg = {"toggles": {"exploration_only_profile": False}}
+    client = TestClient(srv.app)
+
+    cases = [
+        (
+            {"url": "https://app.example.test", "agent_mode": True, "execution_profile": "exploration_only"},
+            403,
+            "feature_disabled",
+        ),
+        (
+            {
+                "url": "https://app.example.test",
+                "agent_mode": True,
+                "execution_profile": "advisor",
+                "exploration_only_profile": True,
+            },
+            403,
+            "network_forbidden",
+        ),
+        (
+            {
+                "url": "https://app.example.test",
+                "agent_mode": True,
+                "execution_profile": "exploration_only",
+                "exploration_only_profile": True,
+                "auth_pass": "secret-pass",
+            },
+            403,
+            "auth_bootstrap_forbidden",
+        ),
+        (
+            {"url": "https://app.example.test", "agent_mode": True, "execution_profile": "bogus"},
+            400,
+            "invalid_profile",
+        ),
+        (
+            {
+                "url": "https://app.example.test",
+                "hybrid_mode": True,
+                "execution_profile": "exploration_only",
+                "exploration_only_profile": True,
+            },
+            403,
+            "active_scanner_forbidden",
+        ),
+    ]
+    for payload, status_code, expected_code in cases:
+        resp = client.post("/api/v1/scan", json=payload)
+        assert resp.status_code == status_code
+        body = resp.json()
+        assert body["reason_code"] == expected_code
+        assert body.get("error")
+        assert not srv.scan_request_event.is_set()
+        assert srv.api_scan_status != "scanning"
+
+    # Safe twin: 許可済み探索専用は受理される。
+    ok = client.post(
+        "/api/v1/scan",
+        json={
+            "url": "https://app.example.test",
+            "agent_mode": True,
+            "execution_profile": "exploration_only",
+            "exploration_only_profile": True,
+        },
+    )
+    assert ok.status_code == 200
+    assert ok.json()["status"] == "accepted"
+    assert srv.scan_request_event.is_set()
+
+
+@pytest.mark.parametrize("cfg_extra, expected_code", [
+    ({"execution_profile": "exploration_only", "exploration_only_profile": False}, "feature_disabled"),
+    ({"execution_profile": "exploration_only", "exploration_only_profile": True}, "active_scanner_forbidden"),
+    ({"execution_profile": "advisor", "exploration_only_profile": True}, "network_forbidden"),
+    ({"execution_profile": "invalid_prof"}, "invalid_profile"),
+])
+def test_serve_hybrid_mode_denied_profile_does_not_fall_through_to_phase2(
+    monkeypatch, cfg_extra, expected_code
+):
+    from unittest.mock import AsyncMock
+    import uvicorn
+    import wscan.engine as engine_mod
+
+    server_done = asyncio.Event()
+    server_ref: list = []
+    emitted: list[tuple[str, dict]] = []
+    phase2_called = False
+
+    class _FailScanEngine:
+        def __init__(self, *args, **kwargs):
+            nonlocal phase2_called
+            phase2_called = True
+            raise AssertionError("Phase 2 ScanEngine must not run when hybrid execution_profile is denied")
+
+    class _FakeServer:
+        should_exit = False
+
+        def __init__(self, config):
+            server_ref.append(self)
+
+        async def serve(self):
+            await server_done.wait()
+
+    awaiting_calls = 0
+
+    async def _submit_one(monitor):
+        nonlocal awaiting_calls
+        awaiting_calls += 1
+        if awaiting_calls == 1:
+            orig_emit = monitor.emit
+
+            async def _capture_emit(event_type, data=None):
+                emitted.append((event_type, dict(data or {})))
+                return await orig_emit(event_type, data)
+
+            monitor.emit = _capture_emit
+            monitor.scan_request_data = {
+                "url": "https://app.example.test/",
+                "hybrid_mode": True,
+                "checks": ["xss"],
+                **cfg_extra,
+            }
+            monitor.scan_request_event.set()
+        else:
+            server_ref[0].should_exit = True
+            server_done.set()
+
+    monkeypatch.setattr(uvicorn, "Server", _FakeServer)
+    monkeypatch.setattr(engine_mod, "ScanEngine", _FailScanEngine)
+    monkeypatch.setattr(MonitorServer, "emit_awaiting_config", _submit_one)
+    monkeypatch.setattr(MonitorServer, "prune_old_scans", lambda _: [])
+    monkeypatch.setattr(MonitorServer, "trigger_due_schedules", lambda _: None)
+    monkeypatch.setattr(MonitorServer, "send_scan_complete_notification", AsyncMock())
+    monkeypatch.setattr(main.webbrowser, "open", lambda _: None)
+    monkeypatch.setattr(main, "_CFG", {"report_lang": "ja", "llm_provider": "none", "exploration_only_profile": False})
+
+    args = SimpleNamespace(
+        port=0,
+        host="127.0.0.1",
+        auth_token="",
+        insecure=False,
+        no_open_browser=True,
+        open_browser=False,
+        allowed_hosts=[],
+        denied_hosts=[],
+        retention_days=0,
+        retention_max_scans=0,
+        scan_timeout_minutes=0,
+        trust_proxy=False,
+        allowed_ws_origins=[],
+    )
+    asyncio.run(main.run_serve(args))
+
+    assert not phase2_called
+    event_types = [et for et, _ in emitted]
+    assert "scan_started" not in event_types
+    rejected = [data for et, data in emitted if et == "scan_rejected"]
+    assert rejected and rejected[0]["reason_code"] == expected_code
+
+
+def test_default_scan_cfg_and_dashboard_sync_execution_profile_and_toggle():
+    from pathlib import Path
+
+    defaults = main._build_default_scan_cfg({})
+    assert defaults["execution_profile"] == "agent"
+    assert defaults["toggles"]["exploration_only_profile"] is False
+    assert main._build_default_scan_cfg({"exploration_only_profile": True})["toggles"]["exploration_only_profile"] is True
+
+    dashboard = Path("templates/dashboard.html").read_text(encoding="utf-8")
+    assert "'agent_runtime_profile', 'execution_profile'" in dashboard
+    assert "execution_profile: document.getElementById('agentExecutionProfile')?.value || 'agent'" in dashboard
+    assert dashboard.count(
+        "if (cfg.execution_profile && document.getElementById('agentExecutionProfile')) "
+        "document.getElementById('agentExecutionProfile').value = cfg.execution_profile;"
+    ) == 2
+
+
+# ── 10. fail-closed 既定値・_on_step 例外遮断・実行時 budget 消費 ──────────────
+
+def test_feature_flag_defaults_are_fail_closed_false(tmp_path):
+    boundary = PermissionBoundary(ExecutionProfile.EXPLORATION_ONLY, scope_policy=_scope_policy())
+    assert boundary.check_launch().reason is DenialReason.FEATURE_DISABLED
+
+    advisor = LocalEvidenceAdvisor()
+    advise_res = advisor.advise([])
+    assert advise_res["allowed"] is False
+    assert advise_res["reason"] == DenialReason.FEATURE_DISABLED.value
+
+    engine = AgentEngine(
+        "https://app.example.test",
+        output_dir=str(tmp_path / "eng"),
+        execution_profile="exploration_only",
+    )
+    assert engine.exploration_only_feature_enabled is False
+
+    scanner = AgentBrowserScanner("https://app.example.test", execution_profile="exploration_only")
+    assert scanner._exploration_only_feature_enabled is False
+    assert scanner._permission_boundary.check_launch().reason is DenialReason.FEATURE_DISABLED
+
+
+@pytest.mark.parametrize("profile", ["exploration_only", "advisor"])
+def test_on_step_exception_fails_closed_for_restricted_profiles(tmp_path, monkeypatch, profile):
+    import wscan.llm_agent_browser as lab
+
+    scanner = AgentBrowserScanner(
+        "https://app.example.test/",
+        execution_profile=profile,
+        exploration_only_feature_enabled=True,
+    )
+    scanner._harness = AgentHarness(tmp_path, _spec(execution_profile=profile))
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("filter crash")
+
+    monkeypatch.setattr(lab, "filter_probe_actions", _boom)
+    state = SimpleNamespace(url="https://app.example.test/", tabs=[], dom_state=SimpleNamespace(selector_map={}))
+    output = SimpleNamespace(action=[{"navigate": {"url": "https://app.example.test/search?q=<script>"}}])
+    asyncio.run(scanner._on_step(state, output, 1))
+
+    assert output.action == []
+    assert any("boundary_error:on_step:RuntimeError" in note for note in scanner._observability_notes)
+    auth_events = [
+        ev for ev in scanner._harness.state.events
+        if ev.get("event_type") == "authorization_decision" and ev.get("reason") == "boundary_error"
+    ]
+    assert auth_events
+
+
+def test_runtime_budget_exhaustion_enforced_in_network_filter_and_scanner_tools(tmp_path):
+    # 1. CDP ネットワーク判定で max_requests が消費され枯渇する。
+    net_boundary = PermissionBoundary(
+        ExecutionProfile.EXPLORATION_ONLY,
+        scope_policy=_scope_policy(),
+        budget=BoundaryBudget(max_steps=5, max_requests=2),
+        feature_enabled=True,
+    )
+    req = {"url": "https://app.example.test/", "method": "GET"}
+    assert _agent_network_block_reason(req, _scope_policy(), permission_boundary=net_boundary) == ""
+    assert _agent_network_block_reason(req, _scope_policy(), permission_boundary=net_boundary) == ""
+    assert _agent_network_block_reason(req, _scope_policy(), permission_boundary=net_boundary) == "budget_exhausted"
+
+    # 2. filter_probe_actions で max_steps が消費され枯渇する。
+    step_boundary = PermissionBoundary(
+        ExecutionProfile.EXPLORATION_ONLY,
+        scope_policy=_scope_policy(),
+        budget=BoundaryBudget(max_steps=2, max_requests=5),
+        feature_enabled=True,
+    )
+    kept1, blocked1 = filter_probe_actions(
+        [{"extract_content": {}}],
+        scope_policy=_scope_policy(),
+        permission_boundary=step_boundary,
+    )
+    kept2, blocked2 = filter_probe_actions(
+        [{"extract_content": {}}],
+        scope_policy=_scope_policy(),
+        permission_boundary=step_boundary,
+    )
+    res3 = filter_probe_actions(
+        [{"extract_content": {}}],
+        scope_policy=_scope_policy(),
+        permission_boundary=step_boundary,
+    )
+    assert len(kept1) == 1 and blocked1 == 0
+    assert len(kept2) == 1 and blocked2 == 0
+    assert res3[0] == [] and res3[1] == 1
+    assert res3.blocked_reasons[0]["reason"] == "budget_exhausted"
+
+    # 3. AgentScannerTools._check_boundary で探索専用の max_steps が消費され枯渇する。
+    scanner = AgentBrowserScanner(
+        "https://app.example.test",
+        max_steps=1,
+        execution_profile="exploration_only",
+        exploration_only_feature_enabled=True,
+    )
+    harness = AgentHarness(tmp_path / "exp", _spec(execution_profile="exploration_only"))
+    scanner._harness = harness
+    tools = AgentScannerTools(scanner, harness, permission_boundary=scanner._permission_boundary)
+
+    first_cap = asyncio.run(tools.dispatch_tool("list_scanner_capabilities"))
+    assert first_cap.get("status") != "blocked"
+    second_cap = asyncio.run(tools.dispatch_tool("list_scanner_capabilities"))
+    assert second_cap["status"] == "blocked"
+    assert second_cap["reason"] == "budget_exhausted"
+
+    # Safe twin: 通常 agent プロファイルは BoundaryBudget 枯渇で既存挙動を壊さない。
+    agent_scanner = AgentBrowserScanner("https://app.example.test", max_steps=1, execution_profile="agent")
+    agent_harness = AgentHarness(tmp_path / "agent", _spec(execution_profile="agent"))
+    agent_scanner._harness = agent_harness
+    agent_tools = AgentScannerTools(agent_scanner, agent_harness, permission_boundary=agent_scanner._permission_boundary)
+    for _ in range(3):
+        cap = asyncio.run(agent_tools.dispatch_tool("list_scanner_capabilities"))
+        assert cap.get("status") != "blocked"

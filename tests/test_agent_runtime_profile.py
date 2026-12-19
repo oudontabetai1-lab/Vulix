@@ -97,15 +97,20 @@ def test_resolve_runtime_options(profile, configured, expected):
 def test_standard_spec_hash_matches_pre_profile_checkpoints():
     spec = _spec()
     assert spec.profile == "standard"
+    assert spec.execution_profile == "agent"
     legacy = asdict(spec)
     legacy.pop("profile")
+    legacy.pop("execution_profile", None)
     legacy_hash = hashlib.sha256(json.dumps(
         legacy, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")).hexdigest()
     assert spec.spec_hash == legacy_hash
     assert _spec(profile="minimal").spec_hash != spec.spec_hash
+    assert _spec(execution_profile="exploration_only").spec_hash != spec.spec_hash
     with pytest.raises(ValueError):
         _spec(profile="turbo")
+    with pytest.raises(ValueError):
+        _spec(execution_profile="unknown_profile")
 
 
 @pytest.mark.parametrize("profile, expected", [
