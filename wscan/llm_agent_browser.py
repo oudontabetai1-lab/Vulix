@@ -242,6 +242,22 @@ def _normalize_scope_urls(urls: list[str]) -> list[str]:
     return normalized
 
 
+def _should_enqueue_authenticator(
+    execution_profile: str,
+    login_url: str,
+    auth_user: str,
+    auth_pass: str,
+    totp_secret: str,
+    storage_state: str,
+) -> bool:
+    """認証roleは通常modeだけで起動し、探索専用は既存storage_stateを直接再利用する。"""
+    return bool(
+        execution_profile != "exploration_only"
+        and login_url
+        and (auth_user or auth_pass or totp_secret or storage_state)
+    )
+
+
 def build_agent_sensitive_data(
     login_url: str,
     auth_user: str = "",
@@ -2457,8 +2473,13 @@ class AgentBrowserScanner:
             if self.resume:
                 self._prepare_resume_work()
             if not self._harness.state.work_queue:
-                if self.login_url and self.execution_profile != ExecutionProfile.EXPLORATION_ONLY.value and (
-                    self.auth_user or self.auth_pass or self.totp_secret or self.storage_state
+                if _should_enqueue_authenticator(
+                    self.execution_profile,
+                    self.login_url,
+                    self.auth_user,
+                    self.auth_pass,
+                    self.totp_secret,
+                    self.storage_state,
                 ):
                     self._enqueue_work(AgentRole.AUTHENTICATOR, self.login_url)
                 self._enqueue_work(AgentRole.EXPLORER, self.target_url)

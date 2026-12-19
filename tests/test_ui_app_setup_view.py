@@ -1379,10 +1379,17 @@ def test_setup_start_scan_accepted_navigates_and_updates_context():
             page.locator("#cfgInputUrl").fill("http://127.0.0.1:18080")
             page.locator("#setupStartScanBtn").click()
 
-            # Wait for navigation to monitor
-            page.wait_for_function("() => location.hash === '#/monitor'", timeout=10000)
+            # The app contract carries the accepted scan ID in the monitor route query.
+            page.wait_for_function(
+                "() => { const route = new URLSearchParams(location.hash.split('?')[1] || ''); "
+                "return location.hash.startsWith('#/monitor?scan=') && /^[A-Za-z0-9._-]+$/.test(route.get('scan') || ''); }",
+                timeout=10000,
+            )
             current_hash = page.evaluate("() => location.hash")
-            assert current_hash == "#/monitor"
+            route = page.evaluate("() => { const parts = location.hash.split('?'); "
+                                  "return { pathname: parts[0], scan: new URLSearchParams(parts[1] || '').get('scan') }; }")
+            assert route["pathname"] == "#/monitor"
+            assert route["scan"] and re.fullmatch(r"[A-Za-z0-9._-]+", route["scan"])
 
             # Verify context bar reflects accepted scan ID
             page.wait_for_function(

@@ -20,6 +20,7 @@ from wscan.agent_harness import AgentRole, AgentWorkItem
 from wscan.llm_agent_browser import (
     AgentBrowserScanner,
     _agent_network_block_reason,
+    _should_enqueue_authenticator,
     filter_probe_actions,
     observed_links_from_state,
 )
@@ -500,6 +501,20 @@ def test_exploration_only_keeps_existing_storage_state_session_reference():
     assert scanner.auth_user == scanner.auth_pass == scanner.totp_secret == ""
     profile = scanner._build_browser_profile(lambda **options: options)
     assert profile["storage_state"] == "existing-session.json"
+    assert not _should_enqueue_authenticator(
+        "exploration_only", scanner.login_url, "", "", "", scanner.storage_state
+    )
+
+
+@pytest.mark.parametrize("auth_values", [
+    ("", "", "", ""),
+    ("", "", "", "existing-session.json"),
+])
+def test_exploration_only_login_url_does_not_start_authenticator(auth_values):
+    assert not _should_enqueue_authenticator(
+        "exploration_only", "https://app.example.test/login", *auth_values
+    )
+    assert not _should_enqueue_authenticator("exploration_only", "", *auth_values)
 
 
 def test_agent_profile_keeps_authenticator_role_available():
@@ -513,6 +528,9 @@ def test_agent_profile_keeps_authenticator_role_available():
     prompt = scanner._build_role_system_prompt(AgentRole.AUTHENTICATOR, "nonce")
     assert "Active Role: AUTHENTICATOR" in prompt
     assert "Complete authorized login only" in prompt
+    assert _should_enqueue_authenticator(
+        "agent", scanner.login_url, scanner.auth_user, scanner.auth_pass, "", ""
+    )
 
 
 def test_config_backward_compat_and_cli_parsing(tmp_path, monkeypatch):
