@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+from html import escape
 import json
 from pathlib import Path
 import time
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -24,6 +26,9 @@ from wscan.passive_observation import (
     from_network_capture_pair,
     from_proxy_item,
     analyze_passive_reflections,
+    trace_passive_marker,
+    sanitize_raw_event_for_queue,
+    summarize_token_headers,
 )
 from wscan.request_logger import RequestLogger
 from wscan.runtime_scope_guard import ScopePolicy
@@ -123,6 +128,115 @@ def test_passive_reflection_reports_truncated_response_without_finding():
                                          request_headers={}, response_body="needle", truncated=True)
     assert result[0]["truncated"] is True
     assert "finding" not in json.dumps(result).lower()
+
+
+def test_passive_redaction_masks_header_body_url_and_encoded_secret_forms():
+    secrets = ["COOKIE_SECRET_ABC123", "BASIC+SECRET/ABC123==", "SETCOOKIE<&SECRET_123",
+               "RESPONSE_CSRF_SECRET_123", 'BODY"CSRF\\SECRET_123', "URL+TOKEN/SECRET123"]
+    request_headers = {"Cookie": f"sid = {secrets[0]}", "Authorization": f"Basic {secrets[1]}",
+                       "csrf-token": secrets[4], "Content-Type": "application/json"}
+    response_headers = {"Set-Cookie": f"rot = {secrets[2]}; Path=/", "csrf-token": secrets[3]}
+    body = json.dumps({"echo": secrets[0], "escaped": escape(secrets[2]), "csrf": secrets[3],
+                       "post": secrets[4], "url": quote(secrets[5], safe="")})
+    safe = sanitize_raw_event_for_queue({"source": "proxy", "scan_id": "redact-scan",
+        "url": "https://app.example.test/?access_token=" + quote(secrets[5], safe=""),
+        "request_headers": request_headers, "response_headers": response_headers,
+        "post_data": json.dumps({"csrf_token": secrets[4]}), "response_body": body}, scan_id="redact-scan")
+    dumped = json.dumps(safe)
+    assert all(value not in dumped for value in secrets)
+    assert safe["request_headers"]["csrf-token"] == "<redacted>"
+    assert safe["response_headers"]["csrf-token"] == "<redacted>"
+    short = sanitize_raw_event_for_queue({"request_headers": {"Cookie": "theme=a"},
+                                          "response_body": "before <redacted> after a"})
+    assert "<redacted> after a" in short["response_body"]
+
+
+def test_reflection_limits_dom_only_surface_identity_and_marker_cap():
+    short = analyze_passive_reflections(url="https://app.example.test/?q=a", request_body=None,
+        request_headers={}, response_body="a")
+    assert short == []
+    many_inputs = "&".join(f"p{i}=LONGVALUE" for i in range(150))
+    matches = analyze_passive_reflections(url="https://app.example.test/?" + many_inputs,
+        request_body=None, request_headers={}, response_body="LONGVALUE " * 10000)
+    assert len(matches) <= 200 and all(row["truncated"] for row in matches)
+    dom_only = analyze_passive_reflections(url="https://app.example.test/?q=DOM_MARKER", request_body=None,
+        request_headers={}, response_body="", dom_body="<p>DOM_MARKER</p>")
+    assert dom_only and dom_only[0]["response_source"] == "dom"
+    distinct = analyze_passive_reflections(url="https://app.example.test/", request_body=None,
+        request_headers={"Cookie": "sid=SAMEVALUE", "X-Test": "SAMEVALUE"}, response_body="SAMEVALUE")
+    assert len({row["surface_ref_id"] for row in distinct}) == 2
+    same_form_get = analyze_passive_reflections(url="https://app.example.test/form", request_body="q=SAMEVALUE",
+        request_headers={"Content-Type": "application/x-www-form-urlencoded"}, response_body="SAMEVALUE", method="GET")
+    same_form_post = analyze_passive_reflections(url="https://app.example.test/form", request_body="q=SAMEVALUE",
+        request_headers={"Content-Type": "application/x-www-form-urlencoded"}, response_body="SAMEVALUE", method="POST")
+    assert same_form_get[0]["surface_ref_id"] != same_form_post[0]["surface_ref_id"]
+    trace = trace_passive_marker([{"capture_id": "many", "http": {"response_body_preview": "X" * 600}}], "X")
+    assert len(trace["occurrences"]) == 500 and trace["truncated"] is True
+    large_scan = trace_passive_marker(({"http": {}} for _ in range(5001)), "missing")
+    assert large_scan["coverage"]["observations_scanned"] == 5000 and large_scan["truncated"] is True
+
+
+def test_token_refs_follow_retention_and_max_age_whitespace():
+    pipeline = PassiveObservationPipeline(ObservationConfig(enabled=True,
+        target_urls=("https://app.example.test",), scan_id="retained-scan", retention_max_events=2))
+    for index in range(5):
+        pipeline.process_one({"source": "browser", "capture_id": f"token-{index}",
+            "url": f"https://app.example.test/{index}", "captured_at": index + 1,
+            "request_headers": {"Cookie": f"sid{index}=TOKEN_VALUE_{index}"}})
+    assert len(pipeline._token_refs) == 2
+    expired = summarize_token_headers({}, {"Set-Cookie": "sid =; Max-Age = -5"})
+    assert expired[0]["state"] == "expired"
+    spaced_cookie = summarize_token_headers({"Cookie": " sid = TOKEN_VALUE_12345 "}, {})[0]
+    plain_cookie = summarize_token_headers({"Cookie": "sid=TOKEN_VALUE_12345"}, {})[0]
+    assert spaced_cookie["name"] == "sid"
+    assert spaced_cookie["token_ref_id"] == plain_cookie["token_ref_id"]
+
+
+def test_async_ingest_propagates_scan_scope_and_body_capture_policy():
+    async def run():
+        pipeline = PassiveObservationPipeline(ObservationConfig(enabled=True,
+            target_urls=("https://app.example.test",), scan_id="configured-scan", capture_bodies=False))
+        await pipeline.start()
+        try:
+            assert pipeline.ingest({"source": "browser", "url": "https://app.example.test/?q=LONGVALUE",
+                                    "status": 200, "response_body": "LONGVALUE"})
+            await pipeline.drain()
+            event = pipeline.list_envelopes()[0]
+            assert event["scan_id"] == "configured-scan"
+            assert event["http"]["passive_reflections"] == []
+            assert event["http"]["response_body_preview"] is None
+        finally:
+            await pipeline.stop()
+        pipeline_on = PassiveObservationPipeline(ObservationConfig(enabled=True,
+            target_urls=("https://app.example.test",), scan_id="captured-scan", capture_bodies=True))
+        await pipeline_on.start()
+        try:
+            assert pipeline_on.ingest({"source": "browser", "url": "https://app.example.test/?q=LONGVALUE",
+                                       "status": 200, "response_body": "LONGVALUE"})
+            await pipeline_on.drain()
+            event = pipeline_on.list_envelopes()[0]
+            assert event["scan_id"] == "captured-scan"
+            assert event["http"]["passive_reflections"]
+            assert pipeline_on.ingest({"source": "browser", "capture_id": "binary-capture",
+                "url": "https://app.example.test/image", "status": 200,
+                "response_headers": {"Content-Type": "image/png"}, "response_body": b"\x89PNG\r\n\x1a\n"})
+            await pipeline_on.drain()
+            binary_event = next(row for row in pipeline_on.list_envelopes() if row["capture_id"] == "binary-capture")
+            assert binary_event["http"]["passive_reflections"] == []
+        finally:
+            await pipeline_on.stop()
+    asyncio.run(run())
+
+
+def test_merge_enrichment_updates_token_lifecycle_and_dom_truncation():
+    merged = PassiveObservationPipeline._merge_enrichment(
+        {"capture_status": {"response_body_status": "missing", "dom_truncated": False},
+         "http": {"response_body_preview": None, "dom_preview": None, "token_lifecycle": []}},
+        {"capture_status": {"response_body_status": "captured", "dom_truncated": True},
+         "http": {"response_body_preview": "body", "dom_preview": "dom",
+                  "token_lifecycle": [{"kind": "cookie", "state": "updated", "token_ref_id": "tok_ref_safe"}]}})
+    assert merged["http"]["token_lifecycle"][0]["state"] == "updated"
+    assert merged["capture_status"]["dom_truncated"] is True
 
 
 def test_envelope_http_compression_binary_redirect_and_tls_alignment():
@@ -512,6 +626,9 @@ def test_monitor_observation_api_endpoints():
     assert traced["authentication_status"] == "unconfirmed"
     assert "API_MARK_12345" not in json.dumps(traced)
     assert client.post("/api/v1/observation/marker-trace", json={"marker": "API_MARK_12345"}).status_code == 400
+    assert client.post("/api/v1/observation/marker-trace", json={"marker": "", "scan_id": "api-scan"}).status_code == 400
+    assert client.post("/api/v1/observation/marker-trace",
+                       json={"marker": "X" * 257, "scan_id": "api-scan"}).status_code == 400
 
     # purge で削除
     pr = client.post("/api/v1/observation/purge", json={})

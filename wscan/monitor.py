@@ -1642,6 +1642,9 @@ class MonitorServer:
                 return JSONResponse({"error": "Invalid JSON"}, status_code=400)
             if not isinstance(body, dict) or not isinstance(body.get("marker"), str):
                 return JSONResponse({"error": "marker string required"}, status_code=400)
+            from wscan.passive_observation import MAX_MARKER_LENGTH
+            if not body["marker"] or len(body["marker"]) > MAX_MARKER_LENGTH:
+                return JSONResponse({"error": "marker length out of range"}, status_code=400)
             scan_id = str(body.get("scan_id") or "").strip()
             if not scan_id:
                 return JSONResponse({"error": "scan_id required"}, status_code=400)

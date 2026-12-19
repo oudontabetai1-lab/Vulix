@@ -81,6 +81,7 @@ _SENSITIVE_HEADERS = frozenset({
     "authorization", "proxy-authorization", "authentication",
     "cookie", "set-cookie", "x-api-key", "api-key", "apikey",
     "x-auth-token", "x-access-token", "x-amz-security-token",
+    "csrf-token", "csrf_token", "xsrf-token", "xsrf_token",
     "x-csrf-token", "x-xsrf-token",
 })
 

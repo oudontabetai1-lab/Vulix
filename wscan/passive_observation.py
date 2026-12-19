@@ -21,14 +21,14 @@ from dataclasses import dataclass, field
 import datetime
 import hashlib
 import html
+import itertools
 import json
 import logging
 import re
 import threading
 import time
 from typing import Any, Callable, Iterable, Mapping, Optional
-from urllib.parse import urlsplit
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, unquote_plus, urlsplit
 
 from wscan import request_logger, url_scope
 from wscan.runtime_scope_guard import ScopePolicy, evaluate_scope
@@ -211,95 +211,160 @@ def _header_value(headers: Optional[Mapping[str, Any]], name: str) -> str:
 MAX_OBSERVED_HEADERS: int = 128
 MAX_HEADER_VALUE_LEN: int = 2048
 MAX_RETAINED_ENDPOINTS: int = 1000
+# ponytail: 64 KiB は capture envelope の総本文上限。必要なら preview/storage budget と fixture を揃えて上げる。
+MAX_OBSERVATION_TEXT_CHARS: int = 65536
+# ponytail: field 名256字・値4096字を解析境界にする。長い値を扱うならストリーミング比較と負荷fixtureを追加する。
+MAX_REFLECTION_FIELD_NAME_CHARS: int = 256
+MAX_REFLECTION_VALUE_CHARS: int = 4096
+# ponytail: 秘密値が4 KiBを超えたら本文全体を伏字化し、部分マスク漏れを防ぐ。拡張時は置換負荷fixtureも増やす。
+MAX_SECRET_VALUE_CHARS: int = 4096
+MIN_REFLECTION_VALUE_CHARS: int = url_scope.MIN_SECRET_LEN
+# ponytail: 入力128点・各20一致・全体200件で計算量とメタデータを制限。拡張時は比例上限も更新する。
+MAX_REFLECTION_INPUTS: int = 128
+MAX_REFLECTIONS_PER_FIELD: int = 20
+MAX_REFLECTIONS_PER_ENVELOPE: int = 200
+# ponytail: JSON は1024 node/深さ16までを観測する。大きな構造が必要なら fixture と負荷上限を更新する。
+MAX_JSON_SCAN_NODES: int = 1024
+MAX_JSON_SCAN_DEPTH: int = 16
+# ponytail: 1 envelope あたり128 token ref、保持中10000 scope refs。規模を上げるときは retention 試験も拡張する。
+MAX_TOKEN_OBSERVATIONS: int = 128
+MAX_TOKEN_REF_STATES: int = 10000
+# ponytail: 1本文128個まで置換候補にする。超過時は本文全体を伏字化し、拡張時は1-event置換コストも計測する。
+MAX_MASKED_SECRET_VALUES: int = MAX_TOKEN_OBSERVATIONS
+# ponytail: marker は500出現・5000 envelope まで検索。ページング導入時は cursor と併せて上限を見直す。
+MAX_MARKER_OCCURRENCES: int = 500
+MAX_MARKER_SCAN_ENVELOPES: int = 5000
+MAX_MARKER_LENGTH: int = 256
 
 
 def _request_values_for_observation(url: str, body: Any, headers: Mapping[str, Any]) -> list[tuple[str, str, str]]:
     """取得済みリクエストから値を一時抽出する（返却・保存対象は field 名と位置だけ）。"""
     values: list[tuple[str, str, str]] = []
     try:
-        values.extend(("query", key, val) for key, val in parse_qsl(urlsplit(url).query, keep_blank_values=True) if val)
+        values.extend(("query", key[:MAX_REFLECTION_FIELD_NAME_CHARS], val[:MAX_REFLECTION_VALUE_CHARS])
+                      for key, val in parse_qsl(urlsplit(str(url or "")[:MAX_OBSERVATION_TEXT_CHARS]).query,
+                                               keep_blank_values=True, max_num_fields=MAX_REFLECTION_INPUTS)
+                      if val and len(key) <= MAX_REFLECTION_FIELD_NAME_CHARS and len(val) <= MAX_REFLECTION_VALUE_CHARS)
     except Exception:
         pass
-    for key, raw in headers.items():
-        name, value = str(key).strip(), str(raw or "")
+    for key, raw in itertools.islice(headers.items(), MAX_OBSERVED_HEADERS):
+        name, value = str(key).strip(), str(raw or "")[:MAX_HEADER_VALUE_LEN]
         if name.lower() == "cookie":
             for pair in value.split(";"):
                 cookie_name, sep, cookie_value = pair.strip().partition("=")
                 if sep and cookie_value:
-                    values.append(("cookie", cookie_name, cookie_value))
+                    values.append(("cookie", cookie_name.strip(), cookie_value.strip()))
         elif name.lower() not in {"authorization", "proxy-authorization", "content-type", "content-length", "host", "user-agent"} and value:
             values.append(("header", name, value))
     if isinstance(body, bytes):
         body = body.decode("utf-8", errors="replace")
+    if isinstance(body, str):
+        body = body[:MAX_OBSERVATION_TEXT_CHARS]
     content_type = _header_value(headers, "content-type").lower()
     if isinstance(body, str) and body and "application/x-www-form-urlencoded" in content_type:
         try:
-            values.extend(("form", key, val) for key, val in parse_qsl(body, keep_blank_values=True) if val)
+            values.extend(("form", key, val) for key, val in parse_qsl(
+                body, keep_blank_values=True, max_num_fields=MAX_REFLECTION_INPUTS) if val)
         except Exception:
             pass
     if isinstance(body, str) and body and ("json" in content_type or body.lstrip().startswith(("{", "["))):
         try:
             parsed = json.loads(body)
+            budget = [MAX_JSON_SCAN_NODES]
             def walk(node: Any, path: str = "") -> None:
+                if budget[0] <= 0 or path.count("/") > MAX_JSON_SCAN_DEPTH:
+                    return
+                budget[0] -= 1
                 if isinstance(node, Mapping):
                     for key, value in node.items():
+                        if budget[0] <= 0:
+                            break
                         walk(value, f"{path}/{key}")
                 elif isinstance(node, list):
                     for idx, value in enumerate(node):
+                        if budget[0] <= 0:
+                            break
                         walk(value, f"{path}/{idx}")
                 elif node is not None and str(node):
                     values.append(("json", path or "/", str(node)))
             walk(parsed)
         except (ValueError, TypeError):
             pass
-    return list(dict.fromkeys(values))
+    bounded = ((kind, name[:MAX_REFLECTION_FIELD_NAME_CHARS], value)
+               for kind, name, value in values
+               if name and len(name) <= MAX_REFLECTION_FIELD_NAME_CHARS and len(value) <= MAX_REFLECTION_VALUE_CHARS)
+    return list(dict.fromkeys(bounded))[:MAX_REFLECTION_INPUTS]
 
 
 def analyze_passive_reflections(
     *, url: str, request_body: Any, request_headers: Mapping[str, Any], response_body: Any,
-    truncated: bool = False, scope_id: str = "",
+    truncated: bool = False, scope_id: str = "", dom_body: Any = None, dom_truncated: bool = False,
+    method: str = "",
 ) -> list[dict[str, Any]]:
     """取得済み通信の値一致位置を観測化する。脆弱性判定や Finding 生成はしない。"""
     if isinstance(response_body, bytes):
         response_body = response_body.decode("utf-8", errors="replace")
-    response = str(response_body or "")
-    if not response:
+    bodies: list[tuple[str, str, bool]] = []
+    if response_body is not None:
+        raw = response_body.decode("utf-8", errors="replace") if isinstance(response_body, bytes) else str(response_body)
+        bodies.append(("http_body", raw[:MAX_OBSERVATION_TEXT_CHARS], bool(truncated or len(raw) > MAX_OBSERVATION_TEXT_CHARS)))
+    if dom_body is not None:
+        raw_dom = dom_body.decode("utf-8", errors="replace") if isinstance(dom_body, bytes) else str(dom_body)
+        bodies.append(("dom", raw_dom[:MAX_OBSERVATION_TEXT_CHARS], bool(dom_truncated or len(raw_dom) > MAX_OBSERVATION_TEXT_CHARS)))
+    if not bodies:
         return []
     matches: list[dict[str, Any]] = []
     for kind, field_name, value in _request_values_for_observation(url, request_body, request_headers):
+        if len(value) < MIN_REFLECTION_VALUE_CHARS:
+            continue
         from wscan.injection_point import InjectionPoint
         location = {"query": "url_param", "form": "form", "json": "json_body", "cookie": "form", "header": "form"}.get(kind, "form")
+        point_method = str(method or ("GET" if kind == "query" else "POST")).upper()
         point = InjectionPoint(location=location, url=url, parameter_id=field_name,
-                               display_name=field_name, method="GET" if kind == "query" else "POST")
-        surface_key = "\0".join((*point.stable_key_parts(), scope_id))
+                               display_name=field_name, method=point_method)
+        surface_key = "\0".join((kind, point.method, *point.stable_key_parts(), scope_id))
         surface_id = "surface_" + hashlib.sha256(surface_key.encode()).hexdigest()[:16]
         variants = ((value, "exact"), (html.escape(value, quote=True), "html_escaped"))
-        seen: set[tuple[int, str]] = set()
-        for needle, match_kind in variants:
-            if not needle or needle == value and match_kind != "exact":
-                continue
-            start = 0
-            while (offset := response.find(needle, start)) >= 0:
-                key = (offset, match_kind)
-                if key not in seen:
-                    matches.append({"surface_ref_id": surface_id, "input_kind": kind,
-                                    "input_location": field_name, "response_source": "http_body",
-                                    "response_offset": offset, "match_kind": match_kind,
-                                    "truncated": bool(truncated), "confidence": "text_match_observation"})
-                    seen.add(key)
-                start = offset + max(1, len(needle))
+        for response_source, response, was_truncated in bodies:
+            seen: set[tuple[int, str]] = set()
+            field_count = 0
+            for needle, match_kind in variants:
+                if not needle or needle == value and match_kind != "exact":
+                    continue
+                start = 0
+                while (offset := response.find(needle, start)) >= 0:
+                    key = (offset, match_kind)
+                    if key not in seen:
+                        matches.append({"surface_ref_id": surface_id, "input_kind": kind,
+                                        "input_location": field_name, "response_source": response_source,
+                                        "response_offset": offset, "match_kind": match_kind,
+                                        "truncated": was_truncated, "confidence": "text_match_observation"})
+                        seen.add(key)
+                        field_count += 1
+                        if field_count >= MAX_REFLECTIONS_PER_FIELD or len(matches) >= MAX_REFLECTIONS_PER_ENVELOPE:
+                            break
+                    start = offset + max(1, len(needle))
+                if field_count >= MAX_REFLECTIONS_PER_FIELD or len(matches) >= MAX_REFLECTIONS_PER_ENVELOPE:
+                    break
+            if len(matches) >= MAX_REFLECTIONS_PER_ENVELOPE:
+                break
+        if len(matches) >= MAX_REFLECTIONS_PER_ENVELOPE:
+            break
     return sorted(matches, key=lambda item: (item["response_offset"], item["surface_ref_id"], item["match_kind"]))
 
 
 def trace_passive_marker(envelopes: Iterable[Mapping[str, Any]], marker: str) -> dict[str, Any]:
     """保持済み envelope の本文 preview に対する無害な marker の時系列照会。"""
-    inspected = list(envelopes)
     needle = str(marker or "")
-    if not needle or len(needle) > 256:
-        return {"marker_ref_id": "", "first_seen": None, "occurrences": [],
-                "coverage": {"observations_scanned": len(inspected)}}
+    if not needle or len(needle) > MAX_MARKER_LENGTH:
+        return {"marker_ref_id": "", "first_seen": None, "occurrences": [], "truncated": False,
+                "coverage": {"observations_scanned": 0}}
+    inspected_plus_one = list(itertools.islice(envelopes, MAX_MARKER_SCAN_ENVELOPES + 1))
+    scan_truncated = len(inspected_plus_one) > MAX_MARKER_SCAN_ENVELOPES
+    inspected = inspected_plus_one[:MAX_MARKER_SCAN_ENVELOPES]
     marker_id = "marker_" + hashlib.sha256(needle.encode("utf-8")).hexdigest()[:16]
     occurrences: list[dict[str, Any]] = []
+    occurrence_truncated = False
     for env in inspected:
         http = env.get("http") or {}
         for source, body, truncated in (
@@ -314,11 +379,20 @@ def trace_passive_marker(envelopes: Iterable[Mapping[str, Any]], marker: str) ->
                                     "captured_at": float(env.get("captured_at") or 0),
                                     "source": str(env.get("source") or "unknown"),
                                     "response_source": source, "offset": offset, "truncated": truncated})
+                if len(occurrences) >= MAX_MARKER_OCCURRENCES:
+                    occurrence_truncated = True
+                    break
                 start = offset + max(1, len(needle))
+            if occurrence_truncated:
+                break
+        if occurrence_truncated:
+            break
     occurrences.sort(key=lambda item: (item["captured_at"], item["observation_id"], item["offset"]))
     return {"marker_ref_id": marker_id, "first_seen": occurrences[0] if occurrences else None,
             "occurrences": occurrences,
+            "truncated": bool(scan_truncated or occurrence_truncated),
             "coverage": {"observations_scanned": len(inspected),
+                         "scan_truncated": scan_truncated,
                          "truncated_bodies": sum("response_body" in (e.get("capture_status") or {}).get("truncated_fields", []) for e in inspected),
                          "dom_truncated": sum(bool((e.get("capture_status") or {}).get("dom_truncated")) for e in inspected)}}
 
@@ -327,15 +401,19 @@ def summarize_token_headers(request_headers: Mapping[str, Any], response_headers
     """既存 token_lifecycle の安全な参照IDで取得済み token header を要約する。"""
     from wscan.token_lifecycle import derive_token_ref_id
     observations: list[dict[str, Any]] = []
-    for key, raw in request_headers.items():
+    for key, raw in itertools.islice(request_headers.items(), MAX_OBSERVED_HEADERS):
+        if len(observations) >= MAX_TOKEN_OBSERVATIONS:
+            break
         name = str(key).lower()
-        value = str(raw or "")
+        value = str(raw or "")[:MAX_HEADER_VALUE_LEN]
         if name == "cookie":
             for part in value.split(";"):
+                if len(observations) >= MAX_TOKEN_OBSERVATIONS:
+                    break
                 cookie_name, sep, cookie_value = part.strip().partition("=")
                 if sep and cookie_value:
-                    observations.append({"kind": "cookie", "name": cookie_name,
-                                         "token_ref_id": derive_token_ref_id(cookie_value), "state": "present"})
+                    observations.append({"kind": "cookie", "name": cookie_name.strip(),
+                                         "token_ref_id": derive_token_ref_id(cookie_value.strip()), "state": "present"})
         elif name == "authorization" and value.lower().startswith("bearer "):
             token = value[7:].strip()
             if token:
@@ -344,39 +422,160 @@ def summarize_token_headers(request_headers: Mapping[str, Any], response_headers
         elif name in {"x-csrf-token", "csrf-token", "x-xsrf-token"} and value:
             observations.append({"kind": "csrf", "name": name,
                                  "token_ref_id": derive_token_ref_id(value), "state": "present"})
-    for key, raw in response_headers.items():
+    for key, raw in itertools.islice(response_headers.items(), MAX_OBSERVED_HEADERS):
+        if len(observations) >= MAX_TOKEN_OBSERVATIONS:
+            break
         if str(key).lower() != "set-cookie":
             continue
-        value = str(raw or "")
+        value = str(raw or "")[:MAX_HEADER_VALUE_LEN]
         cookie_name, sep, cookie_value = value.partition("=")
         if not sep:
             continue
         attrs = cookie_value.split(";")
         actual_value = attrs[0].strip()
-        deleted = any(part.strip().lower() in {"max-age=0", "max-age=-1"} for part in attrs[1:])
+        max_age = next((match for part in attrs[1:]
+                        if (match := re.fullmatch(r"\s*max-age\s*=\s*(-?\d+)\s*", part, re.IGNORECASE))), None)
+        deleted = bool(max_age and int(max_age.group(1)) <= 0)
         observations.append({"kind": "cookie", "name": cookie_name.strip(),
                              "token_ref_id": derive_token_ref_id(actual_value) if actual_value else "",
                              "state": "expired" if deleted else "present"})
-    return observations
+    return observations[:MAX_TOKEN_OBSERVATIONS]
 
 
-def _mask_observed_token_values(text: Any, headers: Mapping[str, Any]) -> Any:
-    """捕捉本文から取得済み Cookie/Bearer/CSRF の生値を除去する。"""
+def _mask_observed_token_values(
+    text: Any, request_headers: Mapping[str, Any], response_headers: Mapping[str, Any] | None = None,
+    *, request_body: Any = None, url: str = "",
+) -> Any:
+    """取得済み通信から認識した秘密値とその符号化表現を本文から除去する。"""
     if not isinstance(text, (str, bytes)):
         return text
     raw = text.decode("utf-8", errors="replace") if isinstance(text, bytes) else text
+    raw = raw[:MAX_OBSERVATION_TEXT_CHARS]
     secrets: list[str] = []
-    for key, value in headers.items():
-        name, val = str(key).lower(), str(value or "")
-        if name == "cookie":
-            secrets.extend(part.strip().partition("=")[2] for part in val.split(";") if "=" in part)
-        elif name == "authorization" and val.lower().startswith("bearer "):
-            secrets.append(val[7:].strip())
-        elif name in {"x-csrf-token", "csrf-token", "x-xsrf-token"}:
-            secrets.append(val)
-    for secret in sorted((s for s in secrets if s), key=len, reverse=True):
-        for variant in {secret, html.escape(secret, quote=True)}:
-            raw = raw.replace(variant, "<redacted>")
+    oversized_sensitive_value = False
+    from wscan.token_lifecycle import is_token_field_name
+
+    def add_secret(value: Any) -> None:
+        nonlocal oversized_sensitive_value
+        secret = str(value or "")
+        if len(secret) > MAX_SECRET_VALUE_CHARS:
+            oversized_sensitive_value = True
+        elif secret:
+            secrets.append(secret)
+
+    def collect_headers(headers: Mapping[str, Any]) -> None:
+        for key, value in itertools.islice(headers.items(), MAX_OBSERVED_HEADERS):
+            name, val = str(key).strip().lower(), str(value or "")
+            sensitive = name in {"cookie", "set-cookie", "authorization", "proxy-authorization"} or request_logger.is_sensitive_header(name)
+            if len(val) > MAX_OBSERVATION_TEXT_CHARS and sensitive:
+                oversized_sensitive_value = True
+                continue
+            val = val[:MAX_OBSERVATION_TEXT_CHARS]
+            if name in {"cookie", "set-cookie"}:
+                for part in re.split(r";\s*", val):
+                    cookie_name, sep, cookie_value = part.partition("=")
+                    if sep and cookie_value.strip():
+                        add_secret(cookie_value.strip())
+            elif request_logger.is_sensitive_header(name):
+                credentials = val.split(None, 1)
+                add_secret(credentials[-1].strip() if credentials else val)
+                if name not in {"authorization", "proxy-authorization"}:
+                    add_secret(val.strip())
+            elif name in {"authorization", "proxy-authorization"} and val:
+                credentials = val.split(None, 1)
+                add_secret(credentials[-1].strip() if len(credentials) > 1 else val.strip())
+
+    req_headers = request_headers if isinstance(request_headers, Mapping) else {}
+    resp_headers = response_headers if isinstance(response_headers, Mapping) else {}
+    collect_headers(req_headers)
+    if len(secrets) > MAX_TOKEN_OBSERVATIONS:
+        oversized_sensitive_value = True
+    request_header_secrets = secrets[:MAX_TOKEN_OBSERVATIONS]
+    secrets.clear()
+    collect_headers(resp_headers)
+    if len(secrets) > MAX_TOKEN_OBSERVATIONS:
+        oversized_sensitive_value = True
+    response_header_secrets = secrets[:MAX_TOKEN_OBSERVATIONS]
+    secrets.clear()
+    try:
+        parsed_url = urlsplit(str(url or "")[:MAX_OBSERVATION_TEXT_CHARS])
+        if parsed_url.username:
+            add_secret(parsed_url.username)
+        if parsed_url.password:
+            add_secret(parsed_url.password)
+        for key, value in parse_qsl(parsed_url.query, keep_blank_values=True, max_num_fields=MAX_REFLECTION_INPUTS):
+            if value and url_scope.is_sensitive_query_key(key):
+                add_secret(value)
+    except Exception:
+        pass
+    url_secrets = secrets[:MAX_TOKEN_OBSERVATIONS]
+    if len(secrets) > MAX_TOKEN_OBSERVATIONS:
+        oversized_sensitive_value = True
+    secrets.clear()
+    body = request_body.decode("utf-8", errors="replace") if isinstance(request_body, bytes) else str(request_body or "")
+    body = body[:MAX_OBSERVATION_TEXT_CHARS]
+    content_type = _header_value(req_headers, "content-type").lower()
+    if "application/x-www-form-urlencoded" in content_type:
+        try:
+            for key, value in parse_qsl(body, keep_blank_values=True, max_num_fields=MAX_TOKEN_OBSERVATIONS):
+                if value and (url_scope.is_sensitive_query_key(key) or is_token_field_name(key)):
+                    add_secret(value)
+        except ValueError:
+            pass
+    if "json" in content_type or body.lstrip().startswith(("{", "[")):
+        try:
+            parsed = json.loads(body)
+            budget = [MAX_JSON_SCAN_NODES]
+            def walk_secret_fields(node: Any, field_name: str = "", depth: int = 0) -> None:
+                if budget[0] <= 0 or depth > MAX_JSON_SCAN_DEPTH:
+                    return
+                budget[0] -= 1
+                if isinstance(node, Mapping):
+                    for key, value in node.items():
+                        if budget[0] <= 0:
+                            break
+                        walk_secret_fields(value, str(key), depth + 1)
+                elif isinstance(node, list):
+                    for value in node:
+                        if budget[0] <= 0:
+                            break
+                        walk_secret_fields(value, field_name, depth + 1)
+                elif node is not None and (url_scope.is_sensitive_query_key(field_name) or is_token_field_name(field_name)):
+                    add_secret(node)
+            walk_secret_fields(parsed)
+        except (ValueError, TypeError):
+            pass
+
+    if oversized_sensitive_value:
+        return "<redacted:oversize-sensitive-value>"
+    body_secrets = secrets[:MAX_TOKEN_OBSERVATIONS]
+    secrets = request_header_secrets + response_header_secrets + url_secrets + body_secrets
+    if len(secrets) > MAX_MASKED_SECRET_VALUES:
+        return "<redacted:oversize-sensitive-value>"
+
+    # MIN_SECRET_LEN は意図的に短い値を本文全体から置換しない境界（例: theme=a）。
+    min_length = url_scope.MIN_SECRET_LEN
+    variants: set[str] = set()
+    for secret in secrets:
+        if len(secret) < min_length:
+            continue
+        json_escaped = json.dumps(secret, ensure_ascii=True)[1:-1]
+        decoded = (unquote(secret), unquote_plus(secret))
+        unicode_escaped = (json_escaped.replace("/", "\\/").replace("<", "\\u003c")
+                           .replace(">", "\\u003e").replace("&", "\\u0026"))
+        for variant in (secret, *decoded, html.escape(secret, quote=True), quote(secret, safe=""), quote_plus(secret), json_escaped, unicode_escaped):
+            if variant and len(variant) >= min_length:
+                variants.add(variant)
+                variants.add(variant.lower())
+
+    # 既存の redaction placeholder 中の断片（例: "dact"）を再置換しない。
+    parts = re.split(r"(<redacted>)", raw, flags=re.IGNORECASE)
+    for index in range(0, len(parts), 2):
+        segment = parts[index]
+        for variant in sorted(variants, key=len, reverse=True):
+            segment = segment.replace(variant, "<redacted>")
+        parts[index] = segment
+    raw = "".join(parts)
     return raw
 
 
@@ -432,9 +631,14 @@ def sanitize_raw_event_for_queue(
     raw_event: Mapping[str, Any],
     *,
     max_body_preview_chars: int = MAX_PREVIEW_LENGTH,
+    scan_id: str = "",
+    capture_bodies: bool = True,
 ) -> dict[str, Any]:
     """非同期キュー投入前に生秘匿値と巨大本文を同期的に伏字化・上限化する（純粋関数）。"""
     sanitized = dict(raw_event)
+    max_body_preview_chars = max(1, min(int(max_body_preview_chars), MAX_OBSERVATION_TEXT_CHARS))
+    if scan_id and not sanitized.get("scan_id"):
+        sanitized["scan_id"] = scan_id
     is_auth_masked = bool(sanitized.get("_authentication") or sanitized.get("authentication_active"))
 
     if not is_auth_masked:
@@ -443,31 +647,62 @@ def sanitize_raw_event_for_queue(
         raw_resp_hdrs = sanitized.get("response_headers") or {}
         raw_post = sanitized.get("post_data")
         raw_resp = sanitized.get("response_body", sanitized.get("body"))
+        raw_post_len = len(raw_post) if isinstance(raw_post, (str, bytes)) else 0
+        post_for_mask = raw_post[:max_body_preview_chars] if isinstance(raw_post, (str, bytes)) else raw_post
+        req_headers = raw_req_hdrs if isinstance(raw_req_hdrs, Mapping) else {}
+        resp_headers = raw_resp_hdrs if isinstance(raw_resp_hdrs, Mapping) else {}
+        req_is_binary, _ = extract_binary_metadata(_header_value(req_headers, "content-type"), raw_post)
+        resp_is_binary, _ = extract_binary_metadata(_header_value(resp_headers, "content-type"), raw_resp)
+        raw_dom = sanitized.get("dom_snapshot") or sanitized.get("dom")
         if isinstance(raw_resp, bytes):
             response_for_match = raw_resp[:max_body_preview_chars]
         else:
             response_for_match = str(raw_resp or "")[:max_body_preview_chars]
-        sanitized["_passive_reflections"] = analyze_passive_reflections(
-            url=raw_url, request_body=raw_post,
-            request_headers=raw_req_hdrs if isinstance(raw_req_hdrs, Mapping) else {},
-            response_body=response_for_match,
-            truncated=bool(raw_event.get("response_body_truncated")) or len(str(raw_resp or "")) > max_body_preview_chars,
-            scope_id=str(raw_event.get("assessment_id") or raw_event.get("scan_id") or raw_event.get("session_id") or ""),
-        )
+        raw_resp_len = len(raw_resp) if isinstance(raw_resp, (str, bytes)) else len(str(raw_resp or ""))
+        if (capture_bodies and not req_is_binary and not resp_is_binary
+                and str(sanitized.get("event_kind") or "http_exchange") == "http_exchange"):
+            sanitized["_passive_reflections"] = analyze_passive_reflections(
+                url=raw_url,
+                request_body=raw_post[:max_body_preview_chars] if isinstance(raw_post, (str, bytes)) else raw_post,
+                request_headers=req_headers,
+                response_body=response_for_match,
+                truncated=bool(raw_event.get("response_body_truncated")) or raw_resp_len > max_body_preview_chars,
+                scope_id=str(raw_event.get("assessment_id") or sanitized.get("scan_id") or raw_event.get("session_id") or ""),
+                dom_body=raw_dom[:max_body_preview_chars] if isinstance(raw_dom, (str, bytes)) else raw_dom,
+                dom_truncated=bool(raw_event.get("dom_truncated")) or len(str(raw_dom or "")) > max_body_preview_chars,
+                method=str(sanitized.get("method") or "GET"),
+            )
+        else:
+            sanitized["_passive_reflections"] = []
         sanitized["_token_observations"] = summarize_token_headers(
-            raw_req_hdrs if isinstance(raw_req_hdrs, Mapping) else {},
-            raw_resp_hdrs if isinstance(raw_resp_hdrs, Mapping) else {},
+            req_headers, resp_headers,
         )
-        if raw_resp is not None:
-            safe_resp = _mask_observed_token_values(raw_resp, raw_req_hdrs if isinstance(raw_req_hdrs, Mapping) else {})
+        if not capture_bodies:
+            sanitized["post_data"] = None
+            sanitized["response_body"] = None
+            sanitized.pop("body", None)
+            sanitized["dom_snapshot"] = None
+            sanitized.pop("dom", None)
+        elif raw_resp is not None:
+            resp_for_mask = raw_resp[:max_body_preview_chars] if isinstance(raw_resp, (str, bytes)) else raw_resp
+            safe_resp = _mask_observed_token_values(resp_for_mask, req_headers, resp_headers, request_body=post_for_mask, url=raw_url)
             if "response_body" in sanitized:
                 sanitized["response_body"] = safe_resp
             elif "body" in sanitized:
                 sanitized["body"] = safe_resp
-        raw_dom = sanitized.get("dom_snapshot") or sanitized.get("dom")
-        if raw_dom is not None:
-            safe_dom = _mask_observed_token_values(raw_dom, raw_req_hdrs if isinstance(raw_req_hdrs, Mapping) else {})
+            if raw_resp_len > max_body_preview_chars:
+                sanitized["response_body_truncated"] = True
+        if capture_bodies and raw_post is not None:
+            safe_post = _mask_observed_token_values(post_for_mask, req_headers, resp_headers, request_body=post_for_mask, url=raw_url)
+            sanitized["post_data"] = safe_post
+            if raw_post_len > max_body_preview_chars:
+                sanitized["request_body_truncated"] = True
+        if capture_bodies and raw_dom is not None:
+            dom_for_mask = raw_dom[:max_body_preview_chars] if isinstance(raw_dom, (str, bytes)) else raw_dom
+            safe_dom = _mask_observed_token_values(dom_for_mask, req_headers, resp_headers, request_body=post_for_mask, url=raw_url)
             sanitized["dom_snapshot"], sanitized["dom_truncated"] = _redact_preview(safe_dom, max_len=max_body_preview_chars)
+            if isinstance(raw_dom, (str, bytes)) and len(raw_dom) > max_body_preview_chars:
+                sanitized["dom_truncated"] = True
             sanitized.pop("dom", None)
 
     if is_auth_masked:
@@ -530,19 +765,26 @@ def sanitize_raw_event_for_queue(
 
 def _redact_preview(text: Any, *, max_len: int = MAX_PREVIEW_LENGTH) -> tuple[Optional[str], bool]:
     """本文を伏字化し、上限長で打ち切る。(preview, was_truncated) を返す。"""
+    try:
+        max_len = max(1, min(int(max_len), MAX_OBSERVATION_TEXT_CHARS))
+    except (TypeError, ValueError):
+        max_len = MAX_PREVIEW_LENGTH
     if text is None:
         return None, False
     if isinstance(text, bytes):
         try:
-            raw = text.decode("utf-8", errors="replace")
+            too_long = len(text) > MAX_OBSERVATION_TEXT_CHARS
+            raw = text[:MAX_OBSERVATION_TEXT_CHARS].decode("utf-8", errors="replace")
         except Exception:
             return None, False
     else:
-        raw = str(text)
+        full = str(text)
+        too_long = len(full) > MAX_OBSERVATION_TEXT_CHARS
+        raw = full[:MAX_OBSERVATION_TEXT_CHARS]
     if not raw:
         return "", False
 
-    already_truncated = raw.endswith("...<truncated>")
+    already_truncated = too_long or raw.endswith("...<truncated>")
     cleaned = request_logger.redact_text(raw)
     cleaned = url_scope.redact_kv_values(cleaned)
     cleaned = _RE_URL_USERINFO.sub(r"\1<redacted>@", cleaned)
@@ -763,6 +1005,7 @@ def build_observation_envelope(
 
     生シークレットは一切保持せず、欠損・省略・truncation・保存状態を明示的に区別する。
     """
+    max_body_preview_chars = max(1, min(int(max_body_preview_chars), MAX_OBSERVATION_TEXT_CHARS))
     source = normalize_source(raw_event.get("source") or raw_event.get("transport") or raw_event.get("origin"))
     actor = str(raw_event.get("actor") or ("human" if source == "manual_browser" else source) or "unknown").strip()
     event_kind = str(raw_event.get("event_kind") or "http_exchange").strip()
@@ -896,7 +1139,11 @@ def build_observation_envelope(
         if method in ("POST", "PUT", "PATCH"):
             missing_fields.append("request_body")
     else:
-        req_body_preview, req_trunc = _redact_preview(raw_post, max_len=max_body_preview_chars)
+        safe_req_body = _mask_observed_token_values(
+            raw_post, raw_req_headers if isinstance(raw_req_headers, Mapping) else {},
+            raw_resp_headers if isinstance(raw_resp_headers, Mapping) else {}, request_body=raw_post, url=raw_url,
+        )
+        req_body_preview, req_trunc = _redact_preview(safe_req_body, max_len=max_body_preview_chars)
         if req_trunc or bool(raw_event.get("request_body_truncated")):
             req_body_status = "truncated"
             truncated_fields.append("request_body")
@@ -921,7 +1168,10 @@ def build_observation_envelope(
         if event_kind == "http_exchange":
             missing_fields.append("response_body")
     else:
-        safe_resp_body = _mask_observed_token_values(raw_resp_body, raw_req_headers if isinstance(raw_req_headers, Mapping) else {})
+        safe_resp_body = _mask_observed_token_values(
+            raw_resp_body, raw_req_headers if isinstance(raw_req_headers, Mapping) else {},
+            raw_resp_headers if isinstance(raw_resp_headers, Mapping) else {}, request_body=raw_post, url=raw_url,
+        )
         resp_body_preview, resp_trunc = _redact_preview(safe_resp_body, max_len=max_body_preview_chars)
         if resp_trunc or bool(raw_event.get("response_body_truncated")):
             resp_body_status = "truncated"
@@ -971,26 +1221,37 @@ def build_observation_envelope(
             for k in ("query", "form", "json", "xml", "multipart", "cookie", "header", "graphql")
         }
     )
+    raw_dom = raw_event.get("dom_snapshot") or raw_event.get("dom")
     reflections = raw_event.get("_passive_reflections")
     if not isinstance(reflections, list):
-        reflections = analyze_passive_reflections(
-        url=raw_url, request_body=None if (is_auth_masked or req_is_bin) else raw_post,
-        request_headers=raw_req_headers if isinstance(raw_req_headers, Mapping) else {},
-        response_body=None if (is_auth_masked or resp_is_bin or not capture_bodies) else raw_resp_body,
-        truncated=resp_body_status == "truncated",
-        scope_id=str(raw_event.get("assessment_id") or raw_event.get("scan_id") or scan_id or raw_event.get("session_id") or session_id),
-        ) if event_kind == "http_exchange" and not is_auth_masked else []
+        reflections = []
+        if event_kind == "http_exchange" and not is_auth_masked and capture_bodies and not req_is_bin and not resp_is_bin:
+            reflections = analyze_passive_reflections(
+                url=raw_url,
+                request_body=raw_post[:max_body_preview_chars] if isinstance(raw_post, (str, bytes)) else raw_post,
+                request_headers=raw_req_headers if isinstance(raw_req_headers, Mapping) else {},
+                response_body=raw_resp_body[:max_body_preview_chars] if isinstance(raw_resp_body, (str, bytes)) else raw_resp_body,
+                truncated=resp_body_status == "truncated",
+                scope_id=str(raw_event.get("assessment_id") or raw_event.get("scan_id") or scan_id or raw_event.get("session_id") or session_id),
+                dom_body=raw_dom[:max_body_preview_chars] if isinstance(raw_dom, (str, bytes)) else raw_dom,
+                dom_truncated=bool(raw_event.get("dom_truncated")) or (isinstance(raw_dom, (str, bytes)) and len(raw_dom) > max_body_preview_chars),
+                method=method,
+            )
+    elif not capture_bodies or req_is_bin or resp_is_bin or event_kind != "http_exchange" or is_auth_masked:
+        reflections = []
     token_observations = raw_event.get("_token_observations")
     if not isinstance(token_observations, list):
         token_observations = summarize_token_headers(
             raw_req_headers if isinstance(raw_req_headers, Mapping) else {},
             raw_resp_headers if isinstance(raw_resp_headers, Mapping) else {},
         ) if event_kind == "http_exchange" and not is_auth_masked else []
-    raw_dom = raw_event.get("dom_snapshot") or raw_event.get("dom")
     dom_preview, dom_truncated = _redact_preview(
-        _mask_observed_token_values(raw_dom, raw_req_headers if isinstance(raw_req_headers, Mapping) else {}),
+        _mask_observed_token_values(
+            raw_dom, raw_req_headers if isinstance(raw_req_headers, Mapping) else {},
+            raw_resp_headers if isinstance(raw_resp_headers, Mapping) else {}, request_body=raw_post, url=raw_url,
+        ),
         max_len=max_body_preview_chars,
-    ) if raw_dom is not None and not is_auth_masked else (None, False)
+    ) if raw_dom is not None and not is_auth_masked and capture_bodies else (None, False)
 
     # ブラウザ操作メタデータ（入力生値は保持しない）
     browser_action = None
@@ -1360,6 +1621,8 @@ class PassiveObservationPipeline:
                 safe_event = sanitize_raw_event_for_queue(
                     raw_event,
                     max_body_preview_chars=cfg.max_body_preview_chars,
+                    scan_id=cfg.scan_id,
+                    capture_bodies=cfg.capture_bodies,
                 )
                 self._queue.put_nowait(safe_event)
                 return True
@@ -1437,21 +1700,10 @@ class PassiveObservationPipeline:
             if not envelope["protocol_supported"]:
                 self.unsupported_protocol_count += 1
 
-            # Stage 3: enrich + idempotent deduplication
-            dedup_key = envelope["dedup_key"]
-            existing = self._envelopes.get(dedup_key)
-            if existing is not None:
-                merged = self._merge_enrichment(existing, envelope)
-                self._envelopes[dedup_key] = merged
-                self._envelopes.move_to_end(dedup_key)
-                self.dedup_merged_count += 1
-                self._update_knowledge_locked(merged)
-                return merged
-
             http = envelope.get("http") or {}
-            token_events = []
             token_scope = str(envelope.get("scan_id") or envelope.get("session_id") or "")
-            for item in http.get("token_observations", []):
+            token_events = []
+            for item in http.get("token_observations", [])[:MAX_TOKEN_OBSERVATIONS]:
                 key = (token_scope, str(item.get("kind") or ""), str(item.get("name") or ""))
                 ref = str(item.get("token_ref_id") or "")
                 if not token_scope:
@@ -1461,6 +1713,8 @@ class PassiveObservationPipeline:
                     self._token_refs.pop(key, None)
                 elif not self._token_refs.get(key):
                     state = "first_seen"
+                    if len(self._token_refs) >= MAX_TOKEN_REF_STATES:
+                        self._token_refs.pop(next(iter(self._token_refs)))
                     self._token_refs[key] = ref
                 elif self._token_refs[key] != ref:
                     state = "updated"
@@ -1472,6 +1726,17 @@ class PassiveObservationPipeline:
                                      "captured_at": envelope.get("captured_at"),
                                      "authentication_status": "unconfirmed"})
             http["token_lifecycle"] = token_events
+
+            # Stage 3: enrich + idempotent deduplication
+            dedup_key = envelope["dedup_key"]
+            existing = self._envelopes.get(dedup_key)
+            if existing is not None:
+                merged = self._merge_enrichment(existing, envelope)
+                self._envelopes[dedup_key] = merged
+                self._envelopes.move_to_end(dedup_key)
+                self.dedup_merged_count += 1
+                self._update_knowledge_locked(merged)
+                return merged
 
             self._envelopes[dedup_key] = envelope
             self.processed_count += 1
@@ -1520,6 +1785,8 @@ class PassiveObservationPipeline:
             http["dom_preview"] = inc_http["dom_preview"]
         if inc_http.get("token_observations"):
             http["token_observations"] = list(inc_http["token_observations"])
+        if inc_http.get("token_lifecycle"):
+            http["token_lifecycle"] = list(inc_http["token_lifecycle"])
 
         merged["http"] = http
 
@@ -1539,6 +1806,7 @@ class PassiveObservationPipeline:
                 st["state"] = "omitted"
             elif not st["missing_fields"] and not st.get("truncated_fields") and not st.get("omitted_fields"):
                 st["state"] = "captured"
+        st["dom_truncated"] = bool(st.get("dom_truncated") or inc_st.get("dom_truncated"))
         merged["capture_status"] = st
         return merged
 
@@ -1593,6 +1861,23 @@ class PassiveObservationPipeline:
                 if str(a.get("capture_id") or "") in retained_cids
             ]
 
+    def _rebuild_token_refs_locked(self) -> None:
+        """保持中の token lifecycle 観測だけから assessment ごとの最新参照を再構築する。"""
+        self._token_refs.clear()
+        rows = sorted(self._envelopes.values(), key=lambda item: float(item.get("captured_at") or 0.0))
+        for env in rows:
+            scope = str(env.get("scan_id") or env.get("session_id") or "")
+            if not scope:
+                continue
+            for item in (env.get("http") or {}).get("token_lifecycle", [])[:MAX_TOKEN_OBSERVATIONS]:
+                key = (scope, str(item.get("kind") or ""), str(item.get("name") or ""))
+                if item.get("state") == "expired":
+                    self._token_refs.pop(key, None)
+                elif item.get("token_ref_id"):
+                    if key not in self._token_refs and len(self._token_refs) >= MAX_TOKEN_REF_STATES:
+                        self._token_refs.pop(next(iter(self._token_refs)))
+                    self._token_refs[key] = str(item["token_ref_id"])
+
     def _maybe_emit_alert_locked(self, envelope: Mapping[str, Any]) -> None:
         if not envelope.get("protocol_supported", True):
             self._alerts.append({
@@ -1631,6 +1916,7 @@ class PassiveObservationPipeline:
             self.purged_count += 1
             evicted += 1
         if evicted > 0:
+            self._rebuild_token_refs_locked()
             self._rebuild_knowledge_locked()
 
     def purge(self, *, scan_id: str = "", older_than: Optional[float] = None) -> int:
@@ -1650,8 +1936,7 @@ class PassiveObservationPipeline:
                 self._alerts.clear()
                 self._token_refs.clear()
             elif removed > 0:
-                if scan_id:
-                    self._token_refs = {key: value for key, value in self._token_refs.items() if key[0] != scan_id}
+                self._rebuild_token_refs_locked()
                 self._rebuild_knowledge_locked()
             return removed
 
@@ -1665,13 +1950,15 @@ class PassiveObservationPipeline:
 
     def trace_marker(self, marker: str, *, scan_id: str = "") -> dict[str, Any]:
         """保持済み観測だけを指定 assessment（scan）内で検索する。"""
+        if not isinstance(marker, str) or not marker or len(marker) > MAX_MARKER_LENGTH:
+            return trace_passive_marker((), marker if isinstance(marker, str) else "")
         with self._lock:
             self._apply_retention_locked()
             if not scan_id:
                 result = trace_passive_marker([], marker)
                 result["scope_required"] = True
                 return result
-            rows = [env for env in self._envelopes.values() if env.get("scan_id") == scan_id]
+            rows = (env for env in self._envelopes.values() if env.get("scan_id") == scan_id)
             return trace_passive_marker(rows, marker)
 
     def knowledge_snapshot(self) -> dict[str, Any]:
