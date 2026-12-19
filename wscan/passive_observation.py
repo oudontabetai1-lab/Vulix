@@ -237,44 +237,86 @@ MAX_MARKER_SCAN_ENVELOPES: int = 5000
 MAX_MARKER_LENGTH: int = 256
 
 
-def _request_values_for_observation(url: str, body: Any, headers: Mapping[str, Any]) -> list[tuple[str, str, str]]:
+def _request_values_for_observation(
+    url: str, body: Any, headers: Mapping[str, Any],
+) -> tuple[list[tuple[str, str, str]], bool]:
     """取得済みリクエストから値を一時抽出する（返却・保存対象は field 名と位置だけ）。"""
     values: list[tuple[str, str, str]] = []
+    truncated = False
+
+    def add(kind: str, name: Any, value: Any) -> None:
+        nonlocal truncated
+        field_name, field_value = str(name), str(value)
+        if not field_name or len(field_name) > MAX_REFLECTION_FIELD_NAME_CHARS or len(field_value) > MAX_REFLECTION_VALUE_CHARS:
+            truncated = True
+            return
+        item = (kind, field_name, field_value)
+        if item in values:
+            return
+        if len(values) >= MAX_REFLECTION_INPUTS:
+            truncated = True
+            return
+        values.append(item)
+        if len(values) >= MAX_REFLECTION_INPUTS:
+            truncated = True
+
+    def parse_bounded(text: str) -> list[tuple[str, str]]:
+        nonlocal truncated
+        fields = text.split("&")
+        if len(fields) >= MAX_REFLECTION_INPUTS:
+            truncated = True
+        return parse_qsl("&".join(fields[:MAX_REFLECTION_INPUTS]), keep_blank_values=True,
+                         max_num_fields=MAX_REFLECTION_INPUTS)
+
+    bounded_url = str(url or "")[:MAX_OBSERVATION_TEXT_CHARS]
+    if len(str(url or "")) > MAX_OBSERVATION_TEXT_CHARS:
+        truncated = True
     try:
-        values.extend(("query", key[:MAX_REFLECTION_FIELD_NAME_CHARS], val[:MAX_REFLECTION_VALUE_CHARS])
-                      for key, val in parse_qsl(urlsplit(str(url or "")[:MAX_OBSERVATION_TEXT_CHARS]).query,
-                                               keep_blank_values=True, max_num_fields=MAX_REFLECTION_INPUTS)
-                      if val and len(key) <= MAX_REFLECTION_FIELD_NAME_CHARS and len(val) <= MAX_REFLECTION_VALUE_CHARS)
+        for key, value in parse_bounded(urlsplit(bounded_url).query):
+            if value:
+                add("query", key, value)
     except Exception:
-        pass
+        truncated = True
     for key, raw in itertools.islice(headers.items(), MAX_OBSERVED_HEADERS):
-        name, value = str(key).strip(), str(raw or "")[:MAX_HEADER_VALUE_LEN]
+        name, full_value = str(key).strip(), str(raw or "")
+        value = full_value[:MAX_HEADER_VALUE_LEN]
+        if len(full_value) > MAX_HEADER_VALUE_LEN:
+            truncated = True
         if name.lower() == "cookie":
             for pair in value.split(";"):
                 cookie_name, sep, cookie_value = pair.strip().partition("=")
                 if sep and cookie_value:
-                    values.append(("cookie", cookie_name.strip(), cookie_value.strip()))
+                    add("cookie", cookie_name.strip(), cookie_value.strip())
         elif name.lower() not in {"authorization", "proxy-authorization", "content-type", "content-length", "host", "user-agent"} and value:
-            values.append(("header", name, value))
+            add("header", name, value)
     if isinstance(body, bytes):
-        body = body.decode("utf-8", errors="replace")
+        if len(body) > MAX_OBSERVATION_TEXT_CHARS:
+            truncated = True
+        body = body[:MAX_OBSERVATION_TEXT_CHARS].decode("utf-8", errors="replace")
     if isinstance(body, str):
+        if len(body) > MAX_OBSERVATION_TEXT_CHARS:
+            truncated = True
         body = body[:MAX_OBSERVATION_TEXT_CHARS]
     content_type = _header_value(headers, "content-type").lower()
     if isinstance(body, str) and body and "application/x-www-form-urlencoded" in content_type:
         try:
-            values.extend(("form", key, val) for key, val in parse_qsl(
-                body, keep_blank_values=True, max_num_fields=MAX_REFLECTION_INPUTS) if val)
+            for key, value in parse_bounded(body):
+                if value:
+                    add("form", key, value)
         except Exception:
-            pass
+            truncated = True
     if isinstance(body, str) and body and ("json" in content_type or body.lstrip().startswith(("{", "["))):
         try:
             parsed = json.loads(body)
             budget = [MAX_JSON_SCAN_NODES]
             def walk(node: Any, path: str = "") -> None:
+                nonlocal truncated
                 if budget[0] <= 0 or path.count("/") > MAX_JSON_SCAN_DEPTH:
+                    truncated = True
                     return
                 budget[0] -= 1
+                if budget[0] <= 0:
+                    truncated = True
                 if isinstance(node, Mapping):
                     for key, value in node.items():
                         if budget[0] <= 0:
@@ -283,17 +325,15 @@ def _request_values_for_observation(url: str, body: Any, headers: Mapping[str, A
                 elif isinstance(node, list):
                     for idx, value in enumerate(node):
                         if budget[0] <= 0:
+                            truncated = True
                             break
                         walk(value, f"{path}/{idx}")
                 elif node is not None and str(node):
-                    values.append(("json", path or "/", str(node)))
+                    add("json", path or "/", str(node))
             walk(parsed)
         except (ValueError, TypeError):
             pass
-    bounded = ((kind, name[:MAX_REFLECTION_FIELD_NAME_CHARS], value)
-               for kind, name, value in values
-               if name and len(name) <= MAX_REFLECTION_FIELD_NAME_CHARS and len(value) <= MAX_REFLECTION_VALUE_CHARS)
-    return list(dict.fromkeys(bounded))[:MAX_REFLECTION_INPUTS]
+    return values, truncated
 
 
 def analyze_passive_reflections(
@@ -314,7 +354,9 @@ def analyze_passive_reflections(
     if not bodies:
         return []
     matches: list[dict[str, Any]] = []
-    for kind, field_name, value in _request_values_for_observation(url, request_body, request_headers):
+    request_values, cap_reached = _request_values_for_observation(url, request_body, request_headers)
+    field_counts: dict[tuple[str, str], int] = {}
+    for kind, field_name, value in request_values:
         if len(value) < MIN_REFLECTION_VALUE_CHARS:
             continue
         from wscan.injection_point import InjectionPoint
@@ -326,11 +368,14 @@ def analyze_passive_reflections(
         surface_id = "surface_" + hashlib.sha256(surface_key.encode()).hexdigest()[:16]
         variants = ((value, "exact"), (html.escape(value, quote=True), "html_escaped"))
         for response_source, response, was_truncated in bodies:
+            field_key = (surface_id, response_source)
             seen: set[tuple[int, str]] = set()
-            field_count = 0
             for needle, match_kind in variants:
                 if not needle or needle == value and match_kind != "exact":
                     continue
+                if field_counts.get(field_key, 0) >= MAX_REFLECTIONS_PER_FIELD:
+                    cap_reached = True
+                    break
                 start = 0
                 while (offset := response.find(needle, start)) >= 0:
                     key = (offset, match_kind)
@@ -340,23 +385,32 @@ def analyze_passive_reflections(
                                         "response_offset": offset, "match_kind": match_kind,
                                         "truncated": was_truncated, "confidence": "text_match_observation"})
                         seen.add(key)
-                        field_count += 1
-                        if field_count >= MAX_REFLECTIONS_PER_FIELD or len(matches) >= MAX_REFLECTIONS_PER_ENVELOPE:
+                        field_counts[field_key] = field_counts.get(field_key, 0) + 1
+                        if field_counts[field_key] >= MAX_REFLECTIONS_PER_FIELD:
+                            cap_reached = True
+                            break
+                        if len(matches) >= MAX_REFLECTIONS_PER_ENVELOPE:
+                            cap_reached = True
                             break
                     start = offset + max(1, len(needle))
-                if field_count >= MAX_REFLECTIONS_PER_FIELD or len(matches) >= MAX_REFLECTIONS_PER_ENVELOPE:
+                if field_counts.get(field_key, 0) >= MAX_REFLECTIONS_PER_FIELD or len(matches) >= MAX_REFLECTIONS_PER_ENVELOPE:
                     break
             if len(matches) >= MAX_REFLECTIONS_PER_ENVELOPE:
+                cap_reached = True
                 break
         if len(matches) >= MAX_REFLECTIONS_PER_ENVELOPE:
+            cap_reached = True
             break
+    if cap_reached:
+        for match in matches:
+            match["truncated"] = True
     return sorted(matches, key=lambda item: (item["response_offset"], item["surface_ref_id"], item["match_kind"]))
 
 
 def trace_passive_marker(envelopes: Iterable[Mapping[str, Any]], marker: str) -> dict[str, Any]:
     """保持済み envelope の本文 preview に対する無害な marker の時系列照会。"""
     needle = str(marker or "")
-    if not needle or len(needle) > MAX_MARKER_LENGTH:
+    if not needle.strip() or len(needle) > MAX_MARKER_LENGTH:
         return {"marker_ref_id": "", "first_seen": None, "occurrences": [], "truncated": False,
                 "coverage": {"observations_scanned": 0}}
     inspected_plus_one = list(itertools.islice(envelopes, MAX_MARKER_SCAN_ENVELOPES + 1))
@@ -471,11 +525,16 @@ def _mask_observed_token_values(
                 oversized_sensitive_value = True
                 continue
             val = val[:MAX_OBSERVATION_TEXT_CHARS]
-            if name in {"cookie", "set-cookie"}:
+            if name == "cookie":
                 for part in re.split(r";\s*", val):
                     cookie_name, sep, cookie_value = part.partition("=")
                     if sep and cookie_value.strip():
                         add_secret(cookie_value.strip())
+            elif name == "set-cookie":
+                first_pair = val.split(";", 1)[0]
+                _, sep, cookie_value = first_pair.partition("=")
+                if sep and cookie_value.strip():
+                    add_secret(cookie_value.strip())
             elif request_logger.is_sensitive_header(name):
                 credentials = val.split(None, 1)
                 add_secret(credentials[-1].strip() if credentials else val)
@@ -627,49 +686,81 @@ def _redact_headers_safe(headers: Any) -> dict[str, str]:
     return out
 
 
+def _redact_observed_text_for_queue(
+    text: Any, request_headers: Mapping[str, Any], response_headers: Mapping[str, Any],
+    *, request_body: Any, url: str,
+) -> Any:
+    """本文全体を上限までマスクし、preview 長を適用せず queue に安全化して渡す。"""
+    masked = _mask_observed_token_values(
+        text, request_headers, response_headers, request_body=request_body, url=url,
+    )
+    if masked is None:
+        return None
+    raw = masked.decode("utf-8", errors="replace") if isinstance(masked, bytes) else str(masked)
+    cleaned = request_logger.redact_text(raw[:MAX_OBSERVATION_TEXT_CHARS])
+    cleaned = url_scope.redact_kv_values(cleaned)
+    cleaned = _RE_URL_USERINFO.sub(r"\1<redacted>@", cleaned)
+    cleaned = _RE_AUTH_BEARER.sub(r"\1<redacted>", cleaned)
+    return _RE_AUTH_BASIC.sub(r"\1<redacted>", cleaned)
+
+
 def sanitize_raw_event_for_queue(
     raw_event: Mapping[str, Any],
     *,
     max_body_preview_chars: int = MAX_PREVIEW_LENGTH,
     scan_id: str = "",
+    session_id: str = "",
     capture_bodies: bool = True,
 ) -> dict[str, Any]:
-    """非同期キュー投入前に生秘匿値と巨大本文を同期的に伏字化・上限化する（純粋関数）。"""
+    """同期・非同期共通の前処理。上限まで伏字化してから envelope 側で preview 化する。"""
     sanitized = dict(raw_event)
+    if sanitized.get("_observation_prepared"):
+        return sanitized
     max_body_preview_chars = max(1, min(int(max_body_preview_chars), MAX_OBSERVATION_TEXT_CHARS))
     if scan_id and not sanitized.get("scan_id"):
         sanitized["scan_id"] = scan_id
+    if session_id and not sanitized.get("session_id"):
+        sanitized["session_id"] = session_id
     is_auth_masked = bool(sanitized.get("_authentication") or sanitized.get("authentication_active"))
-
+    omitted_before_capture: list[str] = []
     if not is_auth_masked:
         raw_url = str(sanitized.get("url") or "")
         raw_req_hdrs = sanitized.get("request_headers") or sanitized.get("headers") or {}
         raw_resp_hdrs = sanitized.get("response_headers") or {}
         raw_post = sanitized.get("post_data")
         raw_resp = sanitized.get("response_body", sanitized.get("body"))
-        raw_post_len = len(raw_post) if isinstance(raw_post, (str, bytes)) else 0
-        post_for_mask = raw_post[:max_body_preview_chars] if isinstance(raw_post, (str, bytes)) else raw_post
+        raw_dom = sanitized.get("dom_snapshot") or sanitized.get("dom")
+
+        def bounded_body(value: Any) -> Any:
+            if isinstance(value, (bytes, bytearray)):
+                return bytes(value[:MAX_OBSERVATION_TEXT_CHARS])
+            if isinstance(value, str):
+                return value[:MAX_OBSERVATION_TEXT_CHARS]
+            return value
+
+        raw_post_len = len(raw_post) if isinstance(raw_post, (str, bytes, bytearray)) else 0
+        raw_resp_len = len(raw_resp) if isinstance(raw_resp, (str, bytes, bytearray)) else len(str(raw_resp or ""))
+        raw_dom_len = len(raw_dom) if isinstance(raw_dom, (str, bytes, bytearray)) else len(str(raw_dom or ""))
+        raw_post_size = len(raw_post) if isinstance(raw_post, (bytes, bytearray)) else len(str(raw_post).encode("utf-8", errors="replace")) if raw_post else 0
+        raw_resp_size = len(raw_resp) if isinstance(raw_resp, (bytes, bytearray)) else len(str(raw_resp).encode("utf-8", errors="replace")) if raw_resp is not None else None
+        post_for_mask = bounded_body(raw_post)
+        response_for_match = bounded_body(raw_resp)
+        dom_for_match = bounded_body(raw_dom)
         req_headers = raw_req_hdrs if isinstance(raw_req_hdrs, Mapping) else {}
         resp_headers = raw_resp_hdrs if isinstance(raw_resp_hdrs, Mapping) else {}
         req_is_binary, _ = extract_binary_metadata(_header_value(req_headers, "content-type"), raw_post)
         resp_is_binary, _ = extract_binary_metadata(_header_value(resp_headers, "content-type"), raw_resp)
-        raw_dom = sanitized.get("dom_snapshot") or sanitized.get("dom")
-        if isinstance(raw_resp, bytes):
-            response_for_match = raw_resp[:max_body_preview_chars]
-        else:
-            response_for_match = str(raw_resp or "")[:max_body_preview_chars]
-        raw_resp_len = len(raw_resp) if isinstance(raw_resp, (str, bytes)) else len(str(raw_resp or ""))
         if (capture_bodies and not req_is_binary and not resp_is_binary
                 and str(sanitized.get("event_kind") or "http_exchange") == "http_exchange"):
             sanitized["_passive_reflections"] = analyze_passive_reflections(
                 url=raw_url,
-                request_body=raw_post[:max_body_preview_chars] if isinstance(raw_post, (str, bytes)) else raw_post,
+                request_body=post_for_mask,
                 request_headers=req_headers,
                 response_body=response_for_match,
                 truncated=bool(raw_event.get("response_body_truncated")) or raw_resp_len > max_body_preview_chars,
-                scope_id=str(raw_event.get("assessment_id") or sanitized.get("scan_id") or raw_event.get("session_id") or ""),
-                dom_body=raw_dom[:max_body_preview_chars] if isinstance(raw_dom, (str, bytes)) else raw_dom,
-                dom_truncated=bool(raw_event.get("dom_truncated")) or len(str(raw_dom or "")) > max_body_preview_chars,
+                scope_id=str(raw_event.get("assessment_id") or sanitized.get("scan_id") or sanitized.get("session_id") or ""),
+                dom_body=dom_for_match,
+                dom_truncated=bool(raw_event.get("dom_truncated")) or raw_dom_len > max_body_preview_chars,
                 method=str(sanitized.get("method") or "GET"),
             )
         else:
@@ -677,33 +768,61 @@ def sanitize_raw_event_for_queue(
         sanitized["_token_observations"] = summarize_token_headers(
             req_headers, resp_headers,
         )
+        sanitized["_precomputed_input_points"] = parse_input_points(
+            url_scope.redact_url(raw_url), _redact_headers_safe(req_headers),
+            None if req_is_binary else post_for_mask,
+        )
+        sanitized["_precomputed_omitted_fields"] = omitted_before_capture
+        sanitized["_observed_request_size"] = raw_post_size
+        sanitized["_observed_response_size"] = raw_resp_size
         if not capture_bodies:
+            if req_is_binary:
+                _, req_bin_meta = extract_binary_metadata(_header_value(req_headers, "content-type"), raw_post)
+                sanitized["_precomputed_req_binary"] = req_bin_meta
+            elif raw_post is not None:
+                omitted_before_capture.append("request_body")
+            if resp_is_binary:
+                _, resp_bin_meta = extract_binary_metadata(_header_value(resp_headers, "content-type"), raw_resp)
+                sanitized["_precomputed_resp_binary"] = resp_bin_meta
+            elif raw_resp is not None and str(sanitized.get("event_kind") or "http_exchange") not in ("browser_action", "navigation"):
+                omitted_before_capture.append("response_body")
+            if raw_dom is not None:
+                omitted_before_capture.append("dom_snapshot")
+            sanitized["_precomputed_omitted_fields"] = omitted_before_capture
             sanitized["post_data"] = None
             sanitized["response_body"] = None
             sanitized.pop("body", None)
             sanitized["dom_snapshot"] = None
             sanitized.pop("dom", None)
-        elif raw_resp is not None:
-            resp_for_mask = raw_resp[:max_body_preview_chars] if isinstance(raw_resp, (str, bytes)) else raw_resp
-            safe_resp = _mask_observed_token_values(resp_for_mask, req_headers, resp_headers, request_body=post_for_mask, url=raw_url)
-            if "response_body" in sanitized:
-                sanitized["response_body"] = safe_resp
-            elif "body" in sanitized:
-                sanitized["body"] = safe_resp
-            if raw_resp_len > max_body_preview_chars:
-                sanitized["response_body_truncated"] = True
-        if capture_bodies and raw_post is not None:
-            safe_post = _mask_observed_token_values(post_for_mask, req_headers, resp_headers, request_body=post_for_mask, url=raw_url)
-            sanitized["post_data"] = safe_post
-            if raw_post_len > max_body_preview_chars:
-                sanitized["request_body_truncated"] = True
-        if capture_bodies and raw_dom is not None:
-            dom_for_mask = raw_dom[:max_body_preview_chars] if isinstance(raw_dom, (str, bytes)) else raw_dom
-            safe_dom = _mask_observed_token_values(dom_for_mask, req_headers, resp_headers, request_body=post_for_mask, url=raw_url)
-            sanitized["dom_snapshot"], sanitized["dom_truncated"] = _redact_preview(safe_dom, max_len=max_body_preview_chars)
-            if isinstance(raw_dom, (str, bytes)) and len(raw_dom) > max_body_preview_chars:
-                sanitized["dom_truncated"] = True
-            sanitized.pop("dom", None)
+        else:
+            if raw_post is not None:
+                if req_is_binary:
+                    _, req_bin_meta = extract_binary_metadata(_header_value(req_headers, "content-type"), raw_post)
+                    sanitized["post_data"] = None
+                    sanitized["_precomputed_req_binary"] = req_bin_meta
+                else:
+                    sanitized["post_data"] = _redact_observed_text_for_queue(
+                        post_for_mask, req_headers, resp_headers, request_body=post_for_mask, url=raw_url)
+                    if raw_post_len > max_body_preview_chars:
+                        sanitized["request_body_truncated"] = True
+            if raw_resp is not None:
+                if resp_is_binary:
+                    _, resp_bin_meta = extract_binary_metadata(_header_value(resp_headers, "content-type"), raw_resp)
+                    sanitized["response_body"] = None
+                    sanitized.pop("body", None)
+                    sanitized["_precomputed_resp_binary"] = resp_bin_meta
+                else:
+                    safe_resp = _redact_observed_text_for_queue(
+                        response_for_match, req_headers, resp_headers, request_body=post_for_mask, url=raw_url)
+                    sanitized["response_body"] = safe_resp
+                    sanitized.pop("body", None)
+                    if raw_resp_len > max_body_preview_chars:
+                        sanitized["response_body_truncated"] = True
+            if raw_dom is not None:
+                sanitized["dom_snapshot"] = _redact_observed_text_for_queue(
+                    dom_for_match, req_headers, resp_headers, request_body=post_for_mask, url=raw_url)
+                sanitized.pop("dom", None)
+                sanitized["dom_truncated"] = bool(raw_event.get("dom_truncated")) or raw_dom_len > max_body_preview_chars
 
     if is_auth_masked:
         sanitized["url"] = "[authentication]"
@@ -713,6 +832,11 @@ def sanitize_raw_event_for_queue(
         sanitized["post_data"] = None
         sanitized["response_body"] = None
         sanitized.pop("body", None)
+        sanitized["dom_snapshot"] = None
+        sanitized.pop("dom", None)
+        sanitized["_passive_reflections"] = []
+        sanitized["_token_observations"] = []
+        sanitized["_precomputed_omitted_fields"] = ["request_body", "response_body", "dom_snapshot"]
     else:
         raw_url = str(sanitized.get("url") or "")
         sanitized["url"] = url_scope.redact_url(raw_url)
@@ -724,34 +848,6 @@ def sanitize_raw_event_for_queue(
         sanitized.pop("headers", None)
         sanitized["response_headers"] = resp_hdrs
 
-        req_ct = _header_value(req_hdrs, "content-type")
-        resp_ct = _header_value(resp_hdrs, "content-type")
-
-        raw_post = sanitized.get("post_data")
-        if raw_post is not None:
-            req_is_bin, req_bin_meta = extract_binary_metadata(req_ct, raw_post)
-            if req_is_bin:
-                sanitized["post_data"] = None
-                sanitized["_precomputed_req_binary"] = req_bin_meta
-            else:
-                preview, was_trunc = _redact_preview(raw_post, max_len=max_body_preview_chars)
-                sanitized["post_data"] = preview
-                if was_trunc:
-                    sanitized["request_body_truncated"] = True
-
-        raw_resp = sanitized.get("response_body")
-        if raw_resp is None and "body" in sanitized:
-            raw_resp = sanitized.pop("body")
-        if raw_resp is not None:
-            resp_is_bin, resp_bin_meta = extract_binary_metadata(resp_ct, raw_resp)
-            if resp_is_bin:
-                sanitized["response_body"] = None
-                sanitized["_precomputed_resp_binary"] = resp_bin_meta
-            else:
-                preview, was_trunc = _redact_preview(raw_resp, max_len=max_body_preview_chars)
-                sanitized["response_body"] = preview
-                if was_trunc:
-                    sanitized["response_body_truncated"] = True
 
     raw_action = sanitized.get("browser_action")
     if isinstance(raw_action, Mapping):
@@ -760,6 +856,7 @@ def sanitize_raw_event_for_queue(
             "target": request_logger.redact_text(str(raw_action.get("target") or ""))[:128],
             "page_url": "[authentication]" if is_auth_masked else url_scope.redact_url(str(raw_action.get("page_url") or "")),
         }
+    sanitized["_observation_prepared"] = True
     return sanitized
 
 
@@ -1006,6 +1103,10 @@ def build_observation_envelope(
     生シークレットは一切保持せず、欠損・省略・truncation・保存状態を明示的に区別する。
     """
     max_body_preview_chars = max(1, min(int(max_body_preview_chars), MAX_OBSERVATION_TEXT_CHARS))
+    raw_event = sanitize_raw_event_for_queue(
+        raw_event, max_body_preview_chars=max_body_preview_chars, scan_id=scan_id,
+        session_id=session_id, capture_bodies=capture_bodies,
+    )
     source = normalize_source(raw_event.get("source") or raw_event.get("transport") or raw_event.get("origin"))
     actor = str(raw_event.get("actor") or ("human" if source == "manual_browser" else source) or "unknown").strip()
     event_kind = str(raw_event.get("event_kind") or "http_exchange").strip()
@@ -1103,6 +1204,7 @@ def build_observation_envelope(
     missing_fields: list[str] = []
     omitted_fields: list[str] = []
     truncated_fields: list[str] = []
+    omitted_fields.extend(raw_event.get("_precomputed_omitted_fields") or [])
 
     if is_auth_masked:
         omitted_fields.extend(["auth_url", "auth_headers", "auth_body"])
@@ -1139,11 +1241,7 @@ def build_observation_envelope(
         if method in ("POST", "PUT", "PATCH"):
             missing_fields.append("request_body")
     else:
-        safe_req_body = _mask_observed_token_values(
-            raw_post, raw_req_headers if isinstance(raw_req_headers, Mapping) else {},
-            raw_resp_headers if isinstance(raw_resp_headers, Mapping) else {}, request_body=raw_post, url=raw_url,
-        )
-        req_body_preview, req_trunc = _redact_preview(safe_req_body, max_len=max_body_preview_chars)
+        req_body_preview, req_trunc = _redact_preview(raw_post, max_len=max_body_preview_chars)
         if req_trunc or bool(raw_event.get("request_body_truncated")):
             req_body_status = "truncated"
             truncated_fields.append("request_body")
@@ -1168,11 +1266,7 @@ def build_observation_envelope(
         if event_kind == "http_exchange":
             missing_fields.append("response_body")
     else:
-        safe_resp_body = _mask_observed_token_values(
-            raw_resp_body, raw_req_headers if isinstance(raw_req_headers, Mapping) else {},
-            raw_resp_headers if isinstance(raw_resp_headers, Mapping) else {}, request_body=raw_post, url=raw_url,
-        )
-        resp_body_preview, resp_trunc = _redact_preview(safe_resp_body, max_len=max_body_preview_chars)
+        resp_body_preview, resp_trunc = _redact_preview(raw_resp_body, max_len=max_body_preview_chars)
         if resp_trunc or bool(raw_event.get("response_body_truncated")):
             resp_body_status = "truncated"
             truncated_fields.append("response_body")
@@ -1196,16 +1290,16 @@ def build_observation_envelope(
     else:
         overall_state = "captured"
 
-    req_size = req_cl if req_cl is not None else (
+    req_size = req_cl if req_cl is not None else raw_event.get("_observed_request_size", (
         len(raw_post) if isinstance(raw_post, (bytes, bytearray))
         else len(str(raw_post).encode("utf-8", errors="replace")) if raw_post
         else 0
-    )
-    resp_size = resp_cl if resp_cl is not None else (
+    ))
+    resp_size = resp_cl if resp_cl is not None else raw_event.get("_observed_response_size", (
         len(raw_resp_body) if isinstance(raw_resp_body, (bytes, bytearray))
         else len(str(raw_resp_body).encode("utf-8", errors="replace")) if raw_resp_body is not None
         else None
-    )
+    ))
 
     redirect_info = extract_redirect_info(
         status,
@@ -1213,14 +1307,16 @@ def build_observation_envelope(
         redirected_from_id=raw_event.get("redirect_from_id") or raw_event.get("_redirected_from_req_id"),
     )
 
-    input_points = (
-        parse_input_points(redacted_url, req_headers, None if (is_auth_masked or req_is_bin) else raw_post)
-        if (event_kind == "http_exchange" and protocol_supported and not is_auth_masked)
-        else {
-            k: {"present": False, "count": 0}
-            for k in ("query", "form", "json", "xml", "multipart", "cookie", "header", "graphql")
-        }
-    )
+    input_points = raw_event.get("_precomputed_input_points")
+    if not isinstance(input_points, Mapping) or event_kind != "http_exchange" or not protocol_supported or is_auth_masked:
+        input_points = (
+            parse_input_points(redacted_url, req_headers, None if (is_auth_masked or req_is_bin) else raw_post)
+            if (event_kind == "http_exchange" and protocol_supported and not is_auth_masked)
+            else {
+                k: {"present": False, "count": 0}
+                for k in ("query", "form", "json", "xml", "multipart", "cookie", "header", "graphql")
+            }
+        )
     raw_dom = raw_event.get("dom_snapshot") or raw_event.get("dom")
     reflections = raw_event.get("_passive_reflections")
     if not isinstance(reflections, list):
@@ -1245,13 +1341,8 @@ def build_observation_envelope(
             raw_req_headers if isinstance(raw_req_headers, Mapping) else {},
             raw_resp_headers if isinstance(raw_resp_headers, Mapping) else {},
         ) if event_kind == "http_exchange" and not is_auth_masked else []
-    dom_preview, dom_truncated = _redact_preview(
-        _mask_observed_token_values(
-            raw_dom, raw_req_headers if isinstance(raw_req_headers, Mapping) else {},
-            raw_resp_headers if isinstance(raw_resp_headers, Mapping) else {}, request_body=raw_post, url=raw_url,
-        ),
-        max_len=max_body_preview_chars,
-    ) if raw_dom is not None and not is_auth_masked and capture_bodies else (None, False)
+    dom_preview, dom_truncated = _redact_preview(raw_dom, max_len=max_body_preview_chars) \
+        if raw_dom is not None and not is_auth_masked and capture_bodies else (None, False)
 
     # ブラウザ操作メタデータ（入力生値は保持しない）
     browser_action = None
@@ -1622,6 +1713,7 @@ class PassiveObservationPipeline:
                     raw_event,
                     max_body_preview_chars=cfg.max_body_preview_chars,
                     scan_id=cfg.scan_id,
+                    session_id=cfg.session_id,
                     capture_bodies=cfg.capture_bodies,
                 )
                 self._queue.put_nowait(safe_event)
@@ -1701,9 +1793,18 @@ class PassiveObservationPipeline:
                 self.unsupported_protocol_count += 1
 
             http = envelope.get("http") or {}
+            dedup_key = envelope["dedup_key"]
+            existing = self._envelopes.get(dedup_key)
+            prior_tokens = {
+                (row.get("kind"), row.get("name"), row.get("token_ref_id"), row.get("state"))
+                for row in ((existing.get("http") or {}).get("token_observations") or [])
+            } if existing is not None else set()
             token_scope = str(envelope.get("scan_id") or envelope.get("session_id") or "")
             token_events = []
             for item in http.get("token_observations", [])[:MAX_TOKEN_OBSERVATIONS]:
+                observed_key = (item.get("kind"), item.get("name"), item.get("token_ref_id"), item.get("state"))
+                if observed_key in prior_tokens:
+                    continue
                 key = (token_scope, str(item.get("kind") or ""), str(item.get("name") or ""))
                 ref = str(item.get("token_ref_id") or "")
                 if not token_scope:
@@ -1728,8 +1829,6 @@ class PassiveObservationPipeline:
             http["token_lifecycle"] = token_events
 
             # Stage 3: enrich + idempotent deduplication
-            dedup_key = envelope["dedup_key"]
-            existing = self._envelopes.get(dedup_key)
             if existing is not None:
                 merged = self._merge_enrichment(existing, envelope)
                 self._envelopes[dedup_key] = merged
@@ -1786,7 +1885,17 @@ class PassiveObservationPipeline:
         if inc_http.get("token_observations"):
             http["token_observations"] = list(inc_http["token_observations"])
         if inc_http.get("token_lifecycle"):
-            http["token_lifecycle"] = list(inc_http["token_lifecycle"])
+            lifecycle = list(http.get("token_lifecycle") or [])
+            seen_lifecycle = {
+                (row.get("captured_at"), row.get("kind"), row.get("name"), row.get("token_ref_id"))
+                for row in lifecycle
+            }
+            for row in inc_http["token_lifecycle"]:
+                key = (row.get("captured_at"), row.get("kind"), row.get("name"), row.get("token_ref_id"))
+                if key not in seen_lifecycle:
+                    lifecycle.append(row)
+                    seen_lifecycle.add(key)
+            http["token_lifecycle"] = lifecycle
 
         merged["http"] = http
 
@@ -1950,7 +2059,7 @@ class PassiveObservationPipeline:
 
     def trace_marker(self, marker: str, *, scan_id: str = "") -> dict[str, Any]:
         """保持済み観測だけを指定 assessment（scan）内で検索する。"""
-        if not isinstance(marker, str) or not marker or len(marker) > MAX_MARKER_LENGTH:
+        if not isinstance(marker, str) or not marker.strip() or len(marker) > MAX_MARKER_LENGTH:
             return trace_passive_marker((), marker if isinstance(marker, str) else "")
         with self._lock:
             self._apply_retention_locked()
