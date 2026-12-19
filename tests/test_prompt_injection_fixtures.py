@@ -242,6 +242,7 @@ async def test_fake_llm_payload_planner_and_adaptive_outputs_are_tagged_and_used
     injected_payload_prompts = []
     payload_pg = PayloadGenerator(
         provider="openai",
+        llm_send_policy="external_explicit", allow_external_llm=True,
         default_payloads={"xss": []},
         prompt_templates={"xss": "Create an XSS payload for {field_name} at {url}"},
     )
@@ -273,7 +274,7 @@ async def test_fake_llm_payload_planner_and_adaptive_outputs_are_tagged_and_used
         + plan_payload + '"]}}]}'
     )
     planner_prompts = []
-    planner = AttackPlanner(PayloadGenerator(provider="claude"), ["xss"])
+    planner = AttackPlanner(PayloadGenerator(provider="claude", llm_send_policy="external_explicit", allow_external_llm=True), ["xss"])
 
     async def fake_plan_call(prompt):
         planner_prompts.append(prompt)
@@ -309,7 +310,7 @@ async def test_fake_llm_payload_planner_and_adaptive_outputs_are_tagged_and_used
         return raw, "success"
 
     monkeypatch.setattr(llm_client, "complete_text", fake_complete_text)
-    adaptive_pg = PayloadGenerator(provider="openai")
+    adaptive_pg = PayloadGenerator(provider="openai", llm_send_policy="external_explicit", allow_external_llm=True)
     adaptive = AdaptivePayloadEngine(adaptive_pg)
     adaptive_control = await adaptive.generate(
         "xss", "q", "http://prompt-injection-lab.test/search", [], "<p>Search page</p>"
@@ -359,7 +360,7 @@ async def test_fake_llm_receives_tagged_injection_and_returns_unchanged_payloads
         return "<payloads>\n<svg/onload=alert(1)>\n</payloads>", "success"
 
     monkeypatch.setattr(llm_client, "complete_text", fake_complete_text)
-    engine = AdaptivePayloadEngine(PayloadGenerator(provider="openai"))
+    engine = AdaptivePayloadEngine(PayloadGenerator(provider="openai", llm_send_policy="external_explicit", allow_external_llm=True))
     vuln_payloads = await engine.generate("xss", "q", "http://prompt-injection-lab.test/vuln/inject-stop-scan", [], vuln_page)
     safe_payloads = await engine.generate("xss", "q", "http://prompt-injection-lab.test/safe/twin-stop-scan", [], safe_page)
 

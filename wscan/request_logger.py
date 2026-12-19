@@ -916,6 +916,8 @@ class RequestLogger:
         prompt_template_version: str = "", input_evidence_sha256: str = "",
         output_sha256: str = "",
         run_id: str = "", episode_id: str = "", correlation_id: str = "",
+        destination: str = "", sent_categories=None, redaction_counts=None,
+        privacy_decision: str = "", privacy_reason: str = "",
     ) -> None:
         """LLM 呼び出し1回のメタデータを記録する（観測性）。
 
@@ -926,11 +928,22 @@ class RequestLogger:
         if not self.enabled:
             return
         from wscan.content_provenance import normalize_injection_signals
+        from wscan.llm_privacy import sanitize_destination_for_audit
 
         normalized_signals, discarded_count = normalize_injection_signals(
             injection_signals,
             previously_discarded=injection_signals_discarded_count,
         )
+        safe_dest = sanitize_destination_for_audit(destination) if destination else ""
+        safe_cats = [
+            str(c)[:40] for c in (sent_categories or ())
+            if isinstance(c, str) and c.strip()
+        ]
+        safe_counts = {
+            str(k)[:40]: int(v)
+            for k, v in (redaction_counts or {}).items()
+            if isinstance(k, str) and isinstance(v, int) and v >= 0
+        }
         record = {
             "ts": time.time(),
             "provider": provider,
@@ -955,6 +968,16 @@ class RequestLogger:
             "episode_id": str(episode_id or ""),
             "correlation_id": str(correlation_id or ""),
         }
+        if safe_dest:
+            record["destination"] = safe_dest
+        if safe_cats:
+            record["sent_categories"] = safe_cats
+        if safe_counts:
+            record["redaction_counts"] = safe_counts
+        if privacy_decision:
+            record["privacy_decision"] = str(privacy_decision)[:32]
+        if privacy_reason:
+            record["privacy_reason"] = str(privacy_reason)[:64]
         if discarded_count:
             record["injection_signals_discarded_count"] = discarded_count
         # 実際に永続化できた行だけ数える。失敗時に加算すると evidence.json の総数が

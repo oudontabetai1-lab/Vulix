@@ -148,7 +148,9 @@ class BatchRunner:
                     # auto_spa_crawl は既定 ON のため、global.auto_spa_crawl: false で
                     # opt-out できないと既存バッチが検出 SPA を勝手にクリックし始める。
                     # spa_crawl: true で明示 ON も可。
-                    "spa_crawl", "auto_spa_crawl"):
+                    "spa_crawl", "auto_spa_crawl",
+                    # LLM 送信ポリシー（未指定は呼び出し側で config 既定を補う）
+                    "llm_send_policy", "allow_external_llm", "allowed_llm_endpoints"):
             if key in global_cfg:
                 global_kwargs[key] = global_cfg[key]
 

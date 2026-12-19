@@ -113,7 +113,8 @@ def test_call_llm_uses_provided_system(monkeypatch):
             return _Resp()
 
     monkeypatch.setattr(httpx, "AsyncClient", _Client)
-    pg = types.SimpleNamespace(provider="ollama", ollama_url="http://x", ollama_model="m")
+    pg = types.SimpleNamespace(provider="ollama", ollama_url="http://x", ollama_model="m",
+                               llm_send_policy="external_explicit", allow_external_llm=True)
     out = asyncio.run(auto_config._call_llm(pg, "USERPROMPT", system="SETUPSYS"))
     assert out == "ok"
     assert captured["prompt"].startswith("SETUPSYS")   # 渡した system が使われる

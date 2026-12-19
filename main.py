@@ -22,6 +22,8 @@ from typing import Any
 # Ensure the wscan package is importable
 sys.path.insert(0, str(Path(__file__).parent))
 
+from wscan import llm_privacy as _llm_privacy  # noqa: E402
+
 # ──────────────────────────────────────────────────────────────────
 # Config file loader (config/wscan.yaml)
 # ──────────────────────────────────────────────────────────────────
@@ -136,6 +138,10 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
     cfg["llm_timeout_seconds"]     = _cfg_timeout(l.get("timeout_seconds"), 30.0)
     cfg["llm_stream_timeout_seconds"] = _cfg_timeout(l.get("stream_timeout_seconds"), 90.0)
     cfg["llm_max_retries"]         = int(l.get("max_retries", 2))
+    cfg["llm_send_policy"]         = str(l.get("send_policy", "local_only") or "local_only")
+    cfg["allow_external_llm"]      = _llm_privacy.strict_true(l.get("allow_external_llm", False))
+    # 不正な型の allowed_endpoints は番兵で全送信先を止める（黙って空＝制限なしにしない）
+    cfg["allowed_llm_endpoints"]   = list(_llm_privacy.normalize_allowed_endpoints(l.get("allowed_endpoints", [])))
     # 外部 OpenAI 互換 LLM（tsuzumi2 等）のベース URL。config ファイルの値のみを
     # CLI/ダッシュボードの既定にする。env(WSCAN_LLM_BASE_URL/OPENAI_BASE_URL)は
     # ここで畳み込まない — 畳み込むと --llm openai(公式) 実行時に env 値が「明示指定」
@@ -1143,6 +1149,40 @@ def _effective_mfa_type(args):
     return _CFG.get("mfa_type") or None
 
 
+def _add_llm_policy_args(p) -> None:
+    """LLM 送信ポリシーの CLI 引数（scan/agent/triage/setup 共通）。"""
+    p.add_argument(
+        "--llm-send-policy",
+        choices=["disabled", "local_only", "external_explicit"],
+        default=_CFG.get("llm_send_policy", "local_only"),
+        help="LLM 送信ポリシー: disabled(LLM無効) / local_only(ローカルのみ) / "
+             "external_explicit(--allow-external-llm と併用で外部許可)。",
+    )
+    p.add_argument(
+        "--allow-external-llm",
+        action="store_true",
+        default=_CFG.get("allow_external_llm", False),
+        help="外部 LLM（Claude/OpenAI/Gemini/外部 OpenAI 互換）への送信を明示的に許可する"
+             "（--llm-send-policy external_explicit と併用。既定: off）。",
+    )
+    p.add_argument(
+        "--allowed-llm-endpoints",
+        nargs="*",
+        default=_CFG.get("allowed_llm_endpoints", []),
+        metavar="URL",
+        help="送信を許可する LLM エンドポイント URL/オリジン一覧（空欄=プロバイダ既定）。",
+    )
+
+
+def _llm_policy_kwargs(src) -> dict:
+    """args（vars）/ダッシュボード cfg から送信ポリシー引数を作る。欠落は config 既定（local_only）。"""
+    return {
+        "llm_send_policy": src.get("llm_send_policy") or _CFG.get("llm_send_policy", "local_only"),
+        "allow_external_llm": _llm_privacy.strict_true(src.get("allow_external_llm", _CFG.get("allow_external_llm", False))),
+        "allowed_llm_endpoints": src.get("allowed_llm_endpoints", _CFG.get("allowed_llm_endpoints", [])),
+    }
+
+
 def _build_parser():
     parser = argparse.ArgumentParser(
         description="WScan - Web Security Scanner",
@@ -1303,6 +1343,7 @@ Examples:
         help="LLM streaming（planner・適応ペイロード変異）の1回応答上限秒（HTTP/ページ読み込み上限ではない）。"
              f"未指定は config llm.stream_timeout_seconds（既定 {_CFG.get('llm_stream_timeout_seconds', 90)}）。",
     )
+    _add_llm_policy_args(scan)
     scan.add_argument(
         "--max-forms", type=int, default=_CFG.get("max_forms", 50), metavar="N",
         help=f"Max forms to test per page (default: {_CFG.get('max_forms', 50)})",
@@ -1939,6 +1980,7 @@ Examples:
         help="探索専用/Advisor プロファイルの機能フラグを有効化（既定: config features.exploration_only_profile）",
     )
     agent.add_argument("url", help="Target URL (e.g. https://example.com)")
+    _add_llm_policy_args(agent)
     agent.add_argument(
         "--proxy", metavar="URL", default=_CFG.get("proxy", ""),
         help="HTTP proxy URL for the Agent browser (e.g. http://127.0.0.1:8080)",
@@ -2093,6 +2135,7 @@ Examples:
         help="Fast vulnerability assessment: crawl and analyse page structure without sending payloads",
     )
     triage.add_argument("url", help="Target URL")
+    _add_llm_policy_args(triage)
     triage.add_argument(
         "--depth", "-d", type=int, default=_CFG.get("depth", 2), metavar="N",
         help=f"Crawl depth (default: {_CFG.get('depth', 2)})",
@@ -2189,6 +2232,7 @@ Examples:
     setup = sub.add_parser("setup", help="Interactively configure scan options via natural language")
     setup.add_argument("description", nargs="?", default="",
                        help="Natural language description of the target")
+    _add_llm_policy_args(setup)
     setup.add_argument("--llm", choices=["ollama", "claude", "openai", "openai_compatible", "gemini", "none"],
                        default=_CFG.get("llm_provider", "ollama"),
                        help="LLM プロバイダー。openai_compatible は外部 OpenAI 互換 LLM（tsuzumi2 等）。")
@@ -2515,10 +2559,24 @@ async def _resolve_ollama_model(args, console) -> None:
     if getattr(args, "llm", "") != "ollama":
         return
 
+    # モデル一覧取得も LLM 接続なので送信ポリシー（local_only 既定・許可エンドポイント）を通す。
+    _tags_url = f"{str(getattr(args, 'ollama_url', 'http://localhost:11434')).rstrip('/')}/api/tags"
+    _decision = _llm_privacy.evaluate_egress_policy(
+        _llm_privacy.build_policy(
+            getattr(args, "llm_send_policy", None),
+            getattr(args, "allow_external_llm", None),
+            getattr(args, "allowed_llm_endpoints", None),
+        ),
+        provider="ollama", endpoint=_tags_url,
+    )
+    if not _decision.allowed:
+        console.print(f"[dim]Ollama モデル自動選択をスキップ: {_llm_privacy.describe_block_reason(_decision.reason)}[/dim]")
+        return
+
     try:
         import httpx
         async with httpx.AsyncClient(timeout=3.0) as client:
-            resp = await client.get(f"{getattr(args, 'ollama_url', 'http://localhost:11434')}/api/tags")
+            resp = await client.get(_tags_url, follow_redirects=False)
         if resp.status_code != 200:
             return
         names = [m.get("name", "") for m in resp.json().get("models", []) if m.get("name")]
@@ -2671,6 +2729,7 @@ async def run_agent(args):
             exploration_only_feature_enabled=bool(
                 getattr(args, "exploration_only_profile", _CFG.get("exploration_only_profile", False))
             ),
+            **_llm_policy_kwargs(vars(args)),
         )
         return await engine.run()
 
@@ -2722,6 +2781,7 @@ async def run_agent(args):
                 exploration_only_feature_enabled=bool(
                     getattr(args, "exploration_only_profile", _CFG.get("exploration_only_profile", False))
                 ),
+                **_llm_policy_kwargs(vars(args)),
             )
             dashboard_url = get_dashboard_url(
                 args.port,
@@ -3106,6 +3166,9 @@ async def run_scan(args):
             llm_timeout_seconds=(getattr(args, "llm_timeout", None) or _CFG.get("llm_timeout_seconds", 30)),
             llm_stream_timeout_seconds=(getattr(args, "llm_stream_timeout", None) or _CFG.get("llm_stream_timeout_seconds", 90)),
             llm_max_retries=_CFG.get("llm_max_retries", 2),
+            llm_send_policy=getattr(args, "llm_send_policy", _CFG.get("llm_send_policy", "local_only")),
+            allow_external_llm=_llm_privacy.strict_true(getattr(args, "allow_external_llm", _CFG.get("allow_external_llm", False))),
+            allowed_llm_endpoints=getattr(args, "allowed_llm_endpoints", _CFG.get("allowed_llm_endpoints", [])),
         )
         _wizard_result = await run_wizard(_pg)
         if _wizard_result is not None:
@@ -3269,6 +3332,9 @@ async def run_scan(args):
             llm_timeout_seconds=(getattr(args, "llm_timeout", None) or _CFG.get("llm_timeout_seconds", 30)),
             llm_stream_timeout_seconds=(getattr(args, "llm_stream_timeout", None) or _CFG.get("llm_stream_timeout_seconds", 90)),
             llm_max_retries=_CFG.get("llm_max_retries", 2),
+            llm_send_policy=getattr(args, "llm_send_policy", _CFG.get("llm_send_policy", "local_only")),
+            allow_external_llm=_llm_privacy.strict_true(getattr(args, "allow_external_llm", _CFG.get("allow_external_llm", False))),
+            allowed_llm_endpoints=getattr(args, "allowed_llm_endpoints", _CFG.get("allowed_llm_endpoints", [])),
             checks=checks_list,
             output_dir=args.output,
             timeout=args.timeout,
@@ -3533,6 +3599,9 @@ def _build_default_scan_cfg(cfg_dict=None) -> dict:
         "llm_timeout_seconds": c.get("llm_timeout_seconds", 30),
         "llm_stream_timeout_seconds": c.get("llm_stream_timeout_seconds", 90),
         "llm_max_retries": c.get("llm_max_retries", 2),
+        "llm_send_policy": c.get("llm_send_policy", "local_only"),
+        "allow_external_llm": c.get("allow_external_llm", False),
+        "allowed_llm_endpoints": c.get("allowed_llm_endpoints", []),
         "auth_user": c.get("auth_user", ""),
         "auth_pass": c.get("auth_pass", ""),
         "login_url": c.get("login_url", ""),
@@ -3740,6 +3809,9 @@ async def run_serve(args):
         "llm_timeout_seconds": _CFG.get("llm_timeout_seconds", 30),
         "llm_stream_timeout_seconds": _CFG.get("llm_stream_timeout_seconds", 90),
         "llm_max_retries": _CFG.get("llm_max_retries", 2),
+        "llm_send_policy": _CFG.get("llm_send_policy", "local_only"),
+        "allow_external_llm": _CFG.get("allow_external_llm", False),
+        "allowed_llm_endpoints": _CFG.get("allowed_llm_endpoints", []),
         "auth_user": _CFG.get("auth_user", ""),
         "auth_pass": _CFG.get("auth_pass", ""),
         "login_url": _CFG.get("login_url", ""),
@@ -3824,6 +3896,7 @@ async def run_serve(args):
         "openai_base_url": _CFG.get("openai_base_url", _llm_section.get("openai_base_url", "")),
         "role_models":  _CFG.get("role_models", _llm_section.get("models", {}) or {}),
         "llm_timeout_seconds": _CFG.get("llm_timeout_seconds", 30),
+        **_llm_policy_kwargs({}),
     }
     config = uvicorn.Config(app=monitor.app, host=host, port=port, log_level="error")
     server = uvicorn.Server(config)
@@ -3869,6 +3942,7 @@ async def run_serve(args):
                 "claude_model": cfg.get("claude_model", "claude-haiku-4-5-20251001"),
                 "openai_base_url": cfg.get("openai_base_url", "") or "",
                 "role_models":  cfg.get("role_models", {}) or {},
+                **_llm_policy_kwargs(cfg),
             })
         from wscan.permission_boundary import scan_config_launch_denial
         _prelaunch_denial = scan_config_launch_denial(
@@ -4022,6 +4096,7 @@ async def run_serve(args):
                     exploration_only_feature_enabled=bool(
                         cfg.get("exploration_only_profile", _CFG.get("exploration_only_profile", False))
                     ),
+                    **_llm_policy_kwargs(cfg),
                 )
                 agent_run_result, scan_aborted = await _run_with_abort_monitor(
                     lambda: _run_with_time_window_monitor(
@@ -4173,6 +4248,7 @@ async def run_serve(args):
                     exploration_only_feature_enabled=bool(
                         cfg.get("exploration_only_profile", _CFG.get("exploration_only_profile", False))
                     ),
+                    **_llm_policy_kwargs(cfg),
                 )
                 handoff, continue_to_phase2 = (
                     await _run_hybrid_recon_with_retries(
@@ -4293,6 +4369,9 @@ async def run_serve(args):
                 llm_timeout_seconds=_timeouts["llm_timeout"],
                 llm_stream_timeout_seconds=_timeouts["llm_stream_timeout"],
                 llm_max_retries=_serve_ints["llm_max_retries"],
+                llm_send_policy=cfg.get("llm_send_policy", _CFG.get("llm_send_policy", "local_only")),
+                allow_external_llm=_llm_privacy.strict_true(cfg.get("allow_external_llm", _CFG.get("allow_external_llm", False))),
+                allowed_llm_endpoints=cfg.get("allowed_llm_endpoints", _CFG.get("allowed_llm_endpoints", [])),
                 auth_user=cfg.get("auth_user", "") or "",
                 auth_pass=cfg.get("auth_pass", "") or "",
                 cookies=cfg.get("cookies", "") or "",
@@ -4641,6 +4720,7 @@ async def run_triage(args):
         openai_base_url=_effective_llm_base_url(args),
         role_models=getattr(args, "role_models", {}),
         llm_timeout_seconds=(getattr(args, "llm_timeout", None) or _CFG.get("llm_timeout_seconds", 30)),
+        **_llm_policy_kwargs(vars(args)),
     )
 
     report = await engine.run()
@@ -4710,6 +4790,7 @@ async def run_setup(args):
         claude_model=getattr(args, "claude_model", "claude-haiku-4-5-20251001"),
         openai_base_url=_effective_llm_base_url(args),
         role_models=getattr(args, "role_models", {}),
+        **_llm_policy_kwargs(vars(args)),
     )
 
     # LLM 応答を検証して提案へ反映する。妥当な JSON が得られなければ（無効応答・
@@ -4788,6 +4869,9 @@ async def run_batch(args):
     console.print(f"  定義ファイル: [cyan]{args.targets_file}[/cyan]")
 
     runner = BatchRunner.load_from_yaml(args.targets_file)
+    # 送信ポリシーは batch の global 指定 > config 既定（未指定でも fail closed の local_only）
+    for _k, _v in _llm_policy_kwargs(runner.global_kwargs).items():
+        runner.global_kwargs.setdefault(_k, _v)
     runner.global_kwargs["report_lang"] = getattr(args, "report_lang", _CFG.get("report_lang", "ja"))
     if getattr(args, "output", ""):
         runner.output_base = Path(args.output)

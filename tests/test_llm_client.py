@@ -38,6 +38,9 @@ def _payload_generator(provider, **overrides):
         "llm_timeout_seconds": 12,
         "llm_max_retries": 2,
         "_get_anthropic_client": lambda: None,
+        # fake の外部 endpoint へ送るため送信ポリシーを明示する（未設定は local_only）
+        "llm_send_policy": "external_explicit",
+        "allow_external_llm": True,
     }
     values.update(overrides)
     return types.SimpleNamespace(**values)

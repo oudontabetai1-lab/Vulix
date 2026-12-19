@@ -160,6 +160,8 @@ def record_llm_call(
     injection_signals=(), injection_signals_discarded_count=0,
     prompt_template_version="", input_evidence=None, output=None,
     run_id="", episode_id="", correlation_id="",
+    destination="", sent_categories=None, redaction_counts=None,
+    privacy_decision="", privacy_reason="",
 ) -> None:
     """LLM 呼び出しメタデータを ``pg.request_logger`` へ記録する。
 
@@ -171,20 +173,46 @@ def record_llm_call(
         logger = pg
     if logger is None:
         return
+    kwargs = dict(
+        provider=provider, role=role, model=model,
+        timeout_seconds=timeout_seconds, elapsed_seconds=elapsed_seconds,
+        status=status, retries=retries, prompt_chars=prompt_chars,
+        response_chars=response_chars, caller=caller, exception_type=exception_type,
+        injection_signals=injection_signals,
+        injection_signals_discarded_count=injection_signals_discarded_count,
+        prompt_template_version=prompt_template_version or caller,
+        input_evidence_sha256=audit_digest(input_evidence),
+        output_sha256=audit_digest(output),
+        run_id=str(run_id or ""), episode_id=str(episode_id or ""),
+        correlation_id=str(correlation_id or ""),
+    )
+    if destination:
+        kwargs["destination"] = destination
+    if sent_categories:
+        kwargs["sent_categories"] = list(sent_categories)
+    if redaction_counts:
+        kwargs["redaction_counts"] = dict(redaction_counts)
+    if privacy_decision:
+        kwargs["privacy_decision"] = privacy_decision
+    if privacy_reason:
+        kwargs["privacy_reason"] = privacy_reason
     try:
-        logger.log_llm_call(
-            provider=provider, role=role, model=model,
-            timeout_seconds=timeout_seconds, elapsed_seconds=elapsed_seconds,
-            status=status, retries=retries, prompt_chars=prompt_chars,
-            response_chars=response_chars, caller=caller, exception_type=exception_type,
-            injection_signals=injection_signals,
-            injection_signals_discarded_count=injection_signals_discarded_count,
-            prompt_template_version=prompt_template_version or caller,
-            input_evidence_sha256=audit_digest(input_evidence),
-            output_sha256=audit_digest(output),
-            run_id=str(run_id or ""), episode_id=str(episode_id or ""),
-            correlation_id=str(correlation_id or ""),
-        )
+        logger.log_llm_call(**kwargs)
+    except TypeError:
+        # 旧署名のカスタムテストロガーとの後方互換
+        for extra in ("destination", "sent_categories", "redaction_counts", "privacy_decision", "privacy_reason"):
+            kwargs.pop(extra, None)
+        try:
+            logger.log_llm_call(**kwargs)
+        except TypeError:
+            for extra in ("run_id", "episode_id", "correlation_id"):
+                kwargs.pop(extra, None)
+            try:
+                logger.log_llm_call(**kwargs)
+            except Exception:
+                pass
+        except Exception:
+            pass
     except Exception:
         pass
 
@@ -271,6 +299,35 @@ async def complete_text(
     if callable(_is_unavail) and _is_unavail():
         return _completion_result(None, "unavailable", return_status)
 
+    # 送信前の機密最小化・送信ポリシー検証（単一チョークポイント）
+    from . import llm_privacy
+    _role = pg.current_role() if hasattr(pg, "current_role") else ""
+    _model = getattr(pg, f"{provider}_model", "") or ""
+    egress = llm_privacy.prepare_llm_egress(
+        pg,
+        prompt,
+        caller=caller,
+        source_categories=("prompt",),
+    )
+    if not egress.allowed:
+        is_unclassifiable = egress.reason.startswith("unclassifiable_")
+        block_status: CompletionStatus = "blocked" if is_unclassifiable else "unavailable"
+        record_llm_call(
+            pg, provider=provider, role=_role, model=_model,
+            timeout_seconds=0.0, elapsed_seconds=0.0,
+            status="blocked", retries=0,
+            prompt_chars=len(prompt) if isinstance(prompt, str) else None,
+            response_chars=0, caller=caller,
+            prompt_template_version=prompt_template_version, input_evidence=evidence,
+            destination=egress.destination,
+            sent_categories=egress.sent_categories,
+            redaction_counts=egress.redaction_counts,
+            privacy_decision="blocked",
+            privacy_reason=egress.reason,
+        )
+        return _completion_result(None, block_status, return_status)
+    prompt = egress.sanitized_prompt
+
     request_timeout = (
         timeout if timeout is not None else getattr(pg, "llm_timeout_seconds", 30)
     )
@@ -310,8 +367,6 @@ async def complete_text(
     # LLM 呼び出しの観測性：実際に問い合わせる経路の結果を記録する。本文は保存せず
     # 文字数のみ。request_logger 未配線（triage の使い捨て pg 等）や記録失敗では no-op。
     import time as _time
-    _role = pg.current_role() if hasattr(pg, "current_role") else ""
-    _model = getattr(pg, f"{provider}_model", "") or ""
     # 鍵単位の short-circuit：この role が解決した model の鍵が既に恒久不達
     # （例: モデル不在 404）なら実試行せず打ち切る。鍵単位で倒れるため provider
     # 全体は生きており、別モデルを使う他 role の LLM 呼び出しは減らない。
@@ -347,6 +402,10 @@ async def complete_text(
             injection_signals_discarded_count=injection_signals_discarded_count,
             prompt_template_version=prompt_template_version, input_evidence=evidence,
             output=text if status == "ok" else None,
+            destination=egress.destination,
+            sent_categories=egress.sent_categories,
+            redaction_counts=egress.redaction_counts,
+            privacy_decision="allowed",
         )
         # 恒久失敗（4xx・キー/クライアント不在）は可用性を倒し、以降の同一鍵（provider
         # 全体もしくは role 解決済みモデル）の呼び出しが入口で打ち切られる。

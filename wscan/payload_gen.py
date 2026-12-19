@@ -88,8 +88,13 @@ class PayloadGenerator:
         llm_timeout_seconds: float = 30.0,
         llm_max_retries: int = 2,
         llm_stream_timeout_seconds: float = 90.0,
+        llm_send_policy: Optional[str] = None,
+        allow_external_llm: Optional[bool] = None,
+        allowed_llm_endpoints: Optional[list[str] | tuple[str, ...]] = None,
+        scan_id: str = "",
+        privacy_ref_store=None,
     ):
-        from . import llm_endpoint
+        from . import llm_endpoint, llm_privacy
         # このインスタンスが使うベース URL を **構築時にスナップショット** する。
         # グローバル env を呼び出し時に読み直すと、長時間 serve プロセスで別スキャン/
         # リクエストが env を書き換えた際に、進行中スキャンの後続 LLM 呼び出しが
@@ -137,6 +142,15 @@ class PayloadGenerator:
         # _provider_llm_unavailable / _llm_available で表す。
         self._provider_llm_unavailable: bool = False
         self._llm_unavailable_keys: set = set()
+        self.llm_send_policy = llm_send_policy
+        self.allow_external_llm = allow_external_llm
+        self.allowed_llm_endpoints = llm_privacy.normalize_allowed_endpoints(allowed_llm_endpoints)
+        self.scan_id = str(scan_id or "")
+        self.privacy_ref_store = (
+            privacy_ref_store
+            if privacy_ref_store is not None
+            else llm_privacy.LocalEvidenceRefStore(scan_id=self.scan_id or "default")
+        )
 
     @property
     def claude_model(self) -> str:
@@ -258,6 +272,22 @@ class PayloadGenerator:
         if self._llm_available is not None:
             return self._llm_available
         if self.provider == "none":
+            self._llm_available = False
+            return False
+        from . import llm_privacy
+        endpoint = llm_privacy.resolve_provider_endpoint(
+            self.provider,
+            openai_base_url=self.openai_base_url,
+            ollama_url=self.ollama_url,
+        )
+        decision = llm_privacy.evaluate_egress_policy(
+            llm_privacy.policy_from_pg(self),
+            provider=self.provider,
+            endpoint=endpoint,
+        )
+        if not decision.allowed:
+            # 送信ポリシーで止めた理由を wave_errors / console に残す（黙って既定 payload に落とさない）
+            llm_privacy.note_egress_block(self, decision.reason, "payload_gen")
             self._llm_available = False
             return False
         if self.provider == "claude":
@@ -550,6 +580,31 @@ class PayloadGenerator:
             "Reply in under 100 words. If no issues visible, reply 'No visible issues'."
         )
 
+        from . import llm_privacy
+        from .llm_client import record_llm_call
+        egress = llm_privacy.prepare_llm_egress(
+            self,
+            vision_prompt,
+            caller="payload_gen.analyze_screenshot",
+            source_categories=("screenshot", "http", "prompt"),
+        )
+        if not egress.allowed:
+            record_llm_call(
+                self, provider=self.provider, role=self.current_role(),
+                model=getattr(self, f"{self.provider}_model", "") or "",
+                timeout_seconds=0.0, elapsed_seconds=0.0,
+                status="blocked", retries=0,
+                prompt_chars=len(vision_prompt), response_chars=0,
+                caller="payload_gen.analyze_screenshot",
+                destination=egress.destination,
+                sent_categories=egress.sent_categories,
+                redaction_counts=egress.redaction_counts,
+                privacy_decision="blocked",
+                privacy_reason=egress.reason,
+            )
+            return None
+        vision_prompt = egress.sanitized_prompt
+
         if self.provider == "claude":
             client = self._get_anthropic_client()
             if not client:
@@ -580,7 +635,7 @@ class PayloadGenerator:
                 )
                 return msg.content[0].text if msg.content else None
             except Exception as exc:
-                console.print(f"[dim yellow]Screenshot analysis error (claude): {exc}[/dim yellow]")
+                console.print(f"[dim yellow]Screenshot analysis error (claude): {type(exc).__name__}[/dim yellow]")
                 return None
 
         elif self.provider == "openai":
@@ -613,7 +668,7 @@ class PayloadGenerator:
                     r.raise_for_status()
                     return r.json()["choices"][0]["message"]["content"]
             except Exception as exc:
-                console.print(f"[dim yellow]Screenshot analysis error (openai): {exc}[/dim yellow]")
+                console.print(f"[dim yellow]Screenshot analysis error (openai): {type(exc).__name__}[/dim yellow]")
                 return None
 
         # ollama / gemini / none: ビジョン未対応

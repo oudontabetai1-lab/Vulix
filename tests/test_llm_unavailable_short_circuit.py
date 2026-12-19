@@ -49,6 +49,8 @@ def _real_pg(provider="openai", role_models=None, **overrides):
             ollama_url="http://127.0.0.1:1",
             openai_model="gpt-test",
             role_models=role_models,
+            llm_send_policy="external_explicit",
+            allow_external_llm=True,
         )
     pg.wave_errors = []
     for k, v in overrides.items():

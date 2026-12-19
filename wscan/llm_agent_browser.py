@@ -852,15 +852,132 @@ def decide_agent_vision(mode: str = "auto", capabilities=None) -> bool:
     return "vision" in capabilities if isinstance(capabilities, list) else True
 
 
+_AGENT_IMAGE_DATA_URI_RE = re.compile(r"data:image/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+={0,2}")
+
+
+def _protect_agent_llm_input(args: tuple, kwargs: dict, *, decision, endpoint: str,
+                             allow_images: bool = False) -> tuple:
+    """Agent の LLM 入力を構造を保ったまま走査し、各テキストを sanitize して同じ型で組み直す。
+
+    browser-use の ``BaseChatModel.ainvoke(messages, output_format=None, **kwargs)`` は
+    Pydantic メッセージ（UserMessage/SystemMessage/AssistantMessage）の list を渡す。
+    content は str か、text/image(/refusal) part の list。``output_format`` と kwargs は保持する。
+
+    - 送信ポリシーが拒否（disabled / allowlist 外 / 外部未許可）なら ``agent_content_provenance_unavailable``。
+      外部 provider は ``external_explicit`` ＋ ``allow_external_llm`` の明示許可があるときだけ
+      ``decision.allowed`` になり、その場合も sanitize 後に送る（ローカルは endpoint がloopbackと実証済みのみ）。
+    - 画像 part（スクリーンショット）は sanitize できない。外部 provider へは明示許可に加え
+      vision が有効（``allow_images``）のときだけ送る。無効なら ``agent_image_not_sanitizable``。
+    - 未知のメッセージ/part 型・sanitize が blocked の場合は、その呼び出しだけ fail closed
+      （``agent_input_structure_unprotected`` / ``agent_input_part_unknown:<type>`` /
+      ``agent_input_privacy_blocked:<reason>``）。呼び出し側が理由を記録する。
+    """
+    from .llm_privacy import sanitize_for_llm
+    from .llm_privacy import is_local_endpoint
+    if not decision.allowed or (not decision.is_external and not is_local_endpoint(endpoint)):
+        raise RuntimeError("agent_content_provenance_unavailable")
+
+    def clean(text: str) -> str:
+        result = sanitize_for_llm(text)
+        if result.blocked:
+            raise RuntimeError(f"agent_input_privacy_blocked:{result.block_reason}")
+        return result.sanitized_text
+
+    # 旧来の「文字列 1 つ」呼び出しも同じ sanitize を通す。
+    if len(args) == 1 and not kwargs and isinstance(args[0], str):
+        return (clean(args[0]),), {}
+
+    try:
+        from browser_use.llm.messages import (
+            AssistantMessage, ContentPartImageParam, ContentPartRefusalParam,
+            ContentPartTextParam, SystemMessage, UserMessage,
+        )
+    except ImportError as exc:  # 型を確認できない入力は通さない
+        raise RuntimeError("agent_input_structure_unprotected") from exc
+    kwargs = dict(kwargs)
+    if args:
+        messages, rest = args[0], tuple(args[1:])
+    elif "messages" in kwargs:
+        messages, rest = kwargs.pop("messages"), ()
+    else:
+        raise RuntimeError("agent_input_structure_unprotected")
+    if not isinstance(messages, list):
+        raise RuntimeError("agent_input_structure_unprotected")
+
+    def clean_parts(parts: list) -> list:
+        out = []
+        for part in parts:
+            if isinstance(part, ContentPartTextParam):
+                out.append(part.model_copy(update={"text": clean(part.text)}))
+            elif isinstance(part, ContentPartRefusalParam):
+                out.append(part.model_copy(update={"refusal": clean(part.refusal)}))
+            elif isinstance(part, ContentPartImageParam):
+                if decision.is_external and not allow_images:
+                    raise RuntimeError("agent_image_not_sanitizable")
+                # 画像 URL は資格情報付き URL・非画像 data URI・外部取得（Ollama は URL を fetch）の経路になる。
+                # 埋め込み画像（data:image/<許可形式>;base64）だけを通し、それ以外は fail closed。
+                if not _AGENT_IMAGE_DATA_URI_RE.fullmatch(part.image_url.url or ""):
+                    raise RuntimeError("agent_image_url_not_allowed")
+                out.append(part)
+            else:
+                raise RuntimeError(f"agent_input_part_unknown:{type(part).__name__}")
+        return out
+
+    cleaned = []
+    for msg in messages:
+        if not isinstance(msg, (UserMessage, SystemMessage, AssistantMessage)):
+            raise RuntimeError("agent_input_structure_unprotected")
+        update: dict = {}
+        if msg.name is not None:  # OpenAI serializer が wire に送る
+            update["name"] = clean(msg.name)
+        content = msg.content
+        if isinstance(content, str):
+            update["content"] = clean(content)
+        elif isinstance(content, list):
+            update["content"] = clean_parts(content)
+        elif content is not None:
+            raise RuntimeError("agent_input_structure_unprotected")
+        if isinstance(msg, AssistantMessage):
+            if msg.refusal:
+                update["refusal"] = clean(msg.refusal)
+            if msg.tool_calls:
+                update["tool_calls"] = [
+                    tc.model_copy(update={"id": clean(tc.id), "function": tc.function.model_copy(
+                        update={"name": clean(tc.function.name), "arguments": clean(tc.function.arguments)})})
+                    for tc in msg.tool_calls
+                ]
+        cleaned.append(msg.model_copy(update=update))
+    return (cleaned, *rest), kwargs
+
+
 class _VisionUnsupported(BaseException):
     """browser-use の通常 retry を抜けて一度だけ再起動する。"""
 
 
 def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11434",
-               base_url: str = "", timeout: float | None = None):
+               base_url: str = "", timeout: float | None = None,
+               llm_send_policy: str | None = None,
+               allow_external_llm: bool | None = None,
+               allowed_llm_endpoints: tuple[str, ...] | list[str] | None = None):
     """
     browser-use の BaseChatModel インスタンスを provider 名から生成する。
     """
+    from . import llm_privacy, llm_endpoint as _ep
+    # 送信ポリシーは未指定でも既定（local_only）で必ず判定する（fail closed）。
+    # browser-use がページ内容を直接送るため、Agent では送信先の判定だけが境界になる。
+    resolved_base = _ep.resolve_instance_base(provider, base_url) if provider in ("openai", "openai_compatible") else base_url
+    endpoint = llm_privacy.resolve_provider_endpoint(
+        provider,
+        openai_base_url=resolved_base,
+        ollama_url=ollama_url,
+    )
+    policy = llm_privacy.build_policy(llm_send_policy, allow_external_llm, allowed_llm_endpoints)
+    decision = llm_privacy.evaluate_egress_policy(policy, provider=provider, endpoint=endpoint)
+    if not decision.allowed:
+        raise RuntimeError(
+            f"LLM 送信ポリシーによりブロックされました ({decision.reason}): "
+            f"{llm_privacy.describe_block_reason(decision.reason)}"
+        )
     if provider == "claude":
         from browser_use.llm import ChatAnthropic
         import os
@@ -1089,6 +1206,9 @@ class AgentBrowserScanner:
         experience_memory: bool = False,
         execution_profile: str = "agent",
         exploration_only_feature_enabled: bool = False,
+        llm_send_policy: str | None = None,
+        allow_external_llm: bool | None = None,
+        allowed_llm_endpoints: tuple[str, ...] | list[str] | None = None,
     ):
         # CDP / SecurityWatchdog が scheme 無し URL を拒否するため補完する。
         raw_target_url = str(target_url or "").strip()
@@ -1159,6 +1279,10 @@ class AgentBrowserScanner:
             self.llm_timeout_seconds = val if (_math.isfinite(val) and val > 0) else 30.0
         except (TypeError, ValueError):
             self.llm_timeout_seconds = 30.0
+        self.llm_send_policy = llm_send_policy
+        self.allow_external_llm = allow_external_llm
+        self.llm_input_block_gaps: list[str] = []
+        self.allowed_llm_endpoints = allowed_llm_endpoints
 
         from .request_logger import RequestLogger
         if request_logger is not None:
@@ -2406,7 +2530,10 @@ class AgentBrowserScanner:
 
         try:
             llm = _build_llm(self.llm_provider, self.llm_model, self.ollama_url,
-                             base_url=self.llm_base_url, timeout=self.llm_timeout_seconds)
+                             base_url=self.llm_base_url, timeout=self.llm_timeout_seconds,
+                             llm_send_policy=self.llm_send_policy,
+                             allow_external_llm=self.allow_external_llm,
+                             allowed_llm_endpoints=self.allowed_llm_endpoints)
         except (RuntimeError, ImportError) as e:
             # ImportError(ModuleNotFoundError 含む)= browser-use 未導入。`_build_llm` は
             # `from browser_use.llm import ...` を実行するため、後段の except ImportError より
@@ -2542,6 +2669,20 @@ class AgentBrowserScanner:
         )
         if hasattr(llm, "ainvoke"):
             orig_ainvoke = llm.ainvoke
+            from . import llm_privacy as _llm_privacy
+            from . import llm_endpoint as _llm_endpoint
+            _resolved_agent_endpoint = _llm_privacy.resolve_provider_endpoint(
+                self.llm_provider,
+                openai_base_url=_llm_endpoint.resolve_instance_base(self.llm_provider, self.llm_base_url)
+                    if self.llm_provider in ("openai", "openai_compatible") else "",
+                ollama_url=self.ollama_url,
+            )
+            _agent_policy = _llm_privacy.build_policy(
+                self.llm_send_policy, self.allow_external_llm, self.allowed_llm_endpoints,
+            )
+            _agent_decision = _llm_privacy.evaluate_egress_policy(
+                _agent_policy, provider=self.llm_provider, endpoint=_resolved_agent_endpoint,
+            )
             async def _logging_ainvoke(*args, **kwargs):
                 import time as _time
                 import httpx as _httpx
@@ -2550,15 +2691,40 @@ class AgentBrowserScanner:
                 _status = "ok"
                 _exc = None
                 _resp_chars = 0
+                _privacy_reason = ""
                 nonlocal vision_invocation_count
                 if episode_uses_vision:
                     vision_invocation_count += 1
                 try:
+                    # browser-use の history は BaseMessage/content block や画像を含み得る。
+                    # browser-use のメッセージ list を構造を保ったまま sanitize して渡す。
+                    # 未知 part・sanitize blocked・外部への画像（vision 無効時）はこの呼び出しだけ fail closed。
+                    try:
+                        args, kwargs = _protect_agent_llm_input(
+                            args, kwargs, decision=_agent_decision, endpoint=_resolved_agent_endpoint,
+                            allow_images=bool(use_vision and episode_uses_vision),
+                        )
+                    except RuntimeError as exc:
+                        _status = "blocked"
+                        _exc = exc
+                        # 止めた理由を coverage_gaps に残す（黙って 0 findings にしない）
+                        # harness が無い実行でも落とさないよう、スキャナ自身にも保持して結果へ合流させる。
+                        _gap = f"llm_input_blocked:{exc}"
+                        _privacy_reason = str(exc)
+                        if _gap not in self.llm_input_block_gaps:
+                            self.llm_input_block_gaps.append(_gap)
+                        _state = getattr(getattr(self, "_harness", None), "state", None)
+                        if _state is not None and _gap not in _state.coverage_gaps:
+                            _state.coverage_gaps.append(_gap)
+                        raise
                     res = await orig_ainvoke(*args, **kwargs)
                     if hasattr(res, "completion"):
                         _resp_chars = len(str(res.completion))
                     return res
                 except Exception as exc:
+                    if _status == "blocked":
+                        # 送信前に自分で止めた呼び出しを transient/timeout に上書きしない
+                        raise
                     if (vision_invocation_count == 1 and episode_uses_vision and use_vision
                             and self.llm_provider == "ollama" and self.agent_vision == "auto"
                             and "does not support multimodal" in str(exc).lower()):
@@ -2584,6 +2750,9 @@ class AgentBrowserScanner:
                             response_chars=_resp_chars,
                             caller="llm_agent_browser",
                             exception_type=exc_type,
+                            destination=_agent_decision.destination,
+                            privacy_decision="blocked" if _status == "blocked" else "allowed",
+                            privacy_reason=_privacy_reason,
                             run_id=str(getattr(getattr(self, "_harness", None), "state", None).run_id)
                                 if getattr(getattr(self, "_harness", None), "state", None) else "",
                             episode_id=str(getattr(self, "_active_episode_id", "") or ""),
@@ -3137,6 +3306,9 @@ class AgentBrowserScanner:
 
         # 実行失敗（例外）または history 上の非成功で 0 findings なら、「成功・0 findings」と
         # 誤表示しない。findings があれば不完全でも検出結果は有効なので表示する。
+        for _gap in self.llm_input_block_gaps:
+            if _gap not in result.coverage_gaps:
+                result.coverage_gaps.append(_gap)
         if announced_text_only:
             result.coverage_gaps.append("vision:text_only")
             result.final_summary = text_only_note + "\n" + result.final_summary

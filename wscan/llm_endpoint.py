@@ -68,6 +68,14 @@ def chat_completions_url(configured_base: str | None = None) -> str:
     return base + "/chat/completions"
 
 
+def models_url(configured_base: str | None = None) -> str:
+    """モデル一覧 API のフル URL。ベースが ``/chat/completions`` で終わる場合はそれを除いて ``/models`` を付ける。"""
+    base = resolve_base_url(configured_base)
+    if base.endswith("/chat/completions"):
+        base = base[: -len("/chat/completions")]
+    return base.rstrip("/") + "/models"
+
+
 def resolve_instance_base(provider: str | None, explicit: str | None = None) -> str:
     """インスタンス（PayloadGenerator 等）が使う **具体的な** ベース URL を確定する。
 

@@ -32,6 +32,8 @@ class PayloadGenerationRetryTests(unittest.TestCase):
         return PayloadGenerator(
             provider="openai",
             openai_model="gpt-test",
+            llm_send_policy="external_explicit",
+            allow_external_llm=True,
             default_payloads={"xss": ["default-payload"]},
             prompt_templates={"xss": "Generate for {field_name} at {url}"},
             llm_timeout_seconds=1.25,

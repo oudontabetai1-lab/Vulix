@@ -423,6 +423,11 @@ python3 main.py scan URL [URL ...] [options]
 | `--timeout SECS` | `30` | HTTP/ページ読み込みのタイムアウト（**LLM ではない**） |
 | `--llm-timeout SECS` | config `llm.timeout_seconds`（`30`） | LLM 1回（one-shot: baseline/adaptive本体/report/triage）の応答上限。正の有限値のみ |
 | `--llm-stream-timeout SECS` | config `llm.stream_timeout_seconds`（`90`） | LLM streaming（planner・適応ペイロード変異）の1回応答上限。正の有限値のみ |
+| `--llm-send-policy POLICY` | config `llm.send_policy`（`local_only`） | LLM 送信ポリシー（`disabled` / `local_only` / `external_explicit`） |
+| `--allow-external-llm` | `false` | 外部 LLM（Claude/OpenAI/Gemini/外部互換）への送信を明示許可 |
+| `--allowed-llm-endpoints URL...` | 空 | 送信を許可する LLM エンドポイント URL/オリジン一覧 |
+
+既存設定で通常スキャン等から外部 LLM を使う場合は、`llm.send_policy: external_explicit` と `llm.allow_external_llm: true` を明示してください（未設定時は `local_only`）。`allow_external_llm` は真偽値の `true` だけを有効とみなし（`"false"` などの文字列は無効）、`allowed_endpoints` に不正な型を指定した場合は全送信先を止めます。外部 LLM が止まった場合は、理由がコンソール警告とレポートの observability（`llm_policy_blocked:external_blocked_local_only` など）に記録されます。Agent/Hybrid は browser-use のメッセージ（テキスト／画像 part）を構造を保ったまま走査し、各テキストの機密を伏せてから送ります。外部 provider は上記の明示許可（`external_explicit` + `allow_external_llm`）があるときだけ送信され、許可が無ければ実行が停止します。スクリーンショット等の画像 part は伏せられないため、外部 provider へは明示許可に加えて vision が有効（`agent_vision` が `off` でない）のときだけ送られ、vision 無効時は画像を含む呼び出しを止めます。未知の part 型や判断不能な内容を含む呼び出しはその 1 回だけ止め、理由（`llm_input_blocked:<理由>`）をカバレッジの欠落として記録します。
 | `--max-forms N` | `50` | 1ページの最大フォーム数 |
 | `--flows FILE...` | なし | `record` で保存したフロー JSON を、その `navigate` 先が一致したクロール済みページの攻撃直前に再生（カート投入等のページ単位前提操作）。複数指定可。サイト全体の認証は `--cookie`/自動ログインを使う |
 
@@ -733,6 +738,9 @@ python3 main.py capability-matrix -o cap.md  # ファイルへ書き出し
 | `llm.openai_model` | str | `gpt-4o-mini` | `--openai-model` / LLM設定 |
 | `llm.openai_base_url` | str | `""` | `--llm-base-url` / LLM設定（OpenAI互換時） |
 | `llm.gemini_model` | str | `gemini-2.0-flash` | `--gemini-model` / LLM設定 |
+| `llm.send_policy` | str | `local_only` | `--llm-send-policy` / LLM設定（`disabled` / `local_only` / `external_explicit`） |
+| `llm.allow_external_llm` | bool | `false` | `--allow-external-llm` / LLM設定（外部 LLM の明示 ON） |
+| `llm.allowed_endpoints` | list[str] | `[]` | `--allowed-llm-endpoints` / LLM設定（許可エンドポイント一覧） |
 | `llm.models` | map[str,str] | `{}` | `--planner-model`, `--payload-model`, `--adaptive-model`, `--triage-model`, `--report-model` / LLM設定 |
 
 `llm.models` のキーは `planner`、`payload`、`adaptive`、`triage`、`report` です。未指定なら provider のモデルを使います。
@@ -824,6 +832,14 @@ export WSCAN_LLM_API_KEY="<api-key>"
 python3 main.py scan https://example.com \
   --llm openai_compatible --openai-model tsuzumi-2 --headless
 ```
+
+### LLM 送信前の機密最小化と送信ポリシー
+
+外部・ローカル接続を問わず、全 LLM 送信経路は共通の送信前サニタイズとポリシー検証を通ります（通常/Agent/Hybrid の各モードに適用）。
+
+- **送信ポリシー（既定 `local_only`）**: `disabled`（LLM 完全無効）、`local_only`（ローカル loopback のみ許可）、`external_explicit`（`allow_external_llm` を明示 ON にした場合のみ外部 LLM を許可）から検査ごとに選択できます。`allowed_endpoints` を指定すると一致する送信先のみ許可し、不正な設定や通信障害時は fail closed します（通常の手動/決定論検査は継続します）。
+- **機密最小化と参照 ID**: `Cookie` / `Set-Cookie` / `Authorization` / CSRF トークン / 資格情報 / PII（メールアドレス・電話番号・カード番号・秘密鍵など）を送信境界で検出し除去またはマスキングします。原文はスキャン単位で分離されたローカル証跡にのみ保持し、LLM へは安全な参照 ID のみを渡します。機密判断不能なバイナリや高エントロピー塊は送信を保留します。
+- **非信頼データの分離と監査**: DOM / HTTP / ノート / ツール出力は非信頼データとして指示から分離し provenance を付与します。`llm_calls.jsonl` には送信先・送信カテゴリ・マスク件数のみを記録し、生シークレットは残しません。ダッシュボード設定 API（`/api/v1/settings/llm/test`・`/api/v1/settings/llm/models`）から接続テストとモデル候補取得を行えます。
 
 ### `llm_client` による一元化
 

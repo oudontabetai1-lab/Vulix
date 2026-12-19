@@ -504,6 +504,9 @@
     'llm_timeout_seconds': 'ai',
     'llm_stream_timeout_seconds': 'ai',
     'llm_max_retries': 'ai',
+    'llm_send_policy': 'ai',
+    'allow_external_llm': 'ai',
+    'allowed_llm_endpoints': 'ai',
     'toggles.use_planner': 'ai',
     'toggles.interactive_plan': 'ai',
     'toggles.enable_ai_analysis': 'ai',
@@ -565,7 +568,8 @@
 
     // AI tab advanced
     'role_models', 'openai_base_url', 'llm_timeout_seconds', 'llm_stream_timeout_seconds',
-    'llm_max_retries', 'toggles.use_planner', 'toggles.interactive_plan',
+    'llm_max_retries', 'llm_send_policy', 'allow_external_llm', 'allowed_llm_endpoints',
+    'toggles.use_planner', 'toggles.interactive_plan',
     'toggles.enable_ai_analysis', 'toggles.enable_waf_detection',
     'toggles.enable_payload_learning', 'toggles.enable_llm_web_browsing',
     'toggles.agent_jit_context', 'toggles.agent_experience_memory', 'toggles.agent_grounding_tools', 'toggles.exploration_only_profile',
@@ -600,6 +604,9 @@
     'claude_model': 'cfgClaudeModel',
     'openai_base_url': 'cfgLlmBaseUrl',
     'llm_max_retries': 'cfgLlmMaxRetries',
+    'llm_send_policy': 'cfgLlmSendPolicy',
+    'allow_external_llm': 'cfgAllowExternalLlm',
+    'allowed_llm_endpoints': 'cfgAllowedLlmEndpoints',
     'auth_user': 'cfgAuthUser',
     'auth_pass': 'cfgAuthPass',
     'login_url': 'cfgLoginUrl',
@@ -901,6 +908,17 @@
       return '';
     };
 
+    const getBool = (id) => {
+      if (env.values && typeof env.values[id] !== 'undefined') {
+        return Boolean(env.values[id]);
+      }
+      if (doc && typeof doc.getElementById === 'function') {
+        const el = doc.getElementById(id);
+        if (el && typeof el.checked === 'boolean') return el.checked;
+      }
+      return false;
+    };
+
     const parseIntOrDefault = (raw, fallback) => {
       if (raw === '' || raw === null || raw === undefined) return fallback;
       const parsed = parseInt(raw, 10);
@@ -975,6 +993,12 @@
         agent_ollama_url: getVal('agentOllamaUrl').trim() || 'http://localhost:11434',
         llm_timeout_seconds: parseFloat(getVal('agentLlmTimeout') || getVal('cfgLlmTimeoutInput')) || 30,
         openai_base_url: ((getVal('agentLlm') || getVal('cfgLlm')) === 'openai_compatible' ? getVal('cfgLlmBaseUrl').trim() : ''),
+        llm_send_policy: getVal('cfgLlmSendPolicy') || 'local_only',
+        allow_external_llm: getBool('cfgAllowExternalLlm'),
+        allowed_llm_endpoints: getVal('cfgAllowedLlmEndpoints')
+          .split(/[\s,]+/)
+          .map((s) => s.trim())
+          .filter(Boolean),
         proxy: getVal('cfgProxy').trim(),
         checks: agentChecks,
         login_url: (getVal('agentLoginUrl') || getVal('cfgLoginUrl')).trim(),
@@ -1052,6 +1076,12 @@
         gemini_model: getVal('cfgGeminiModel').trim() || 'gemini-2.0-flash',
         claude_model: getVal('cfgClaudeModel').trim() || 'claude-haiku-4-5-20251001',
         openai_base_url: (getVal('cfgLlm') === 'openai_compatible' ? getVal('cfgLlmBaseUrl').trim() : ''),
+        llm_send_policy: getVal('cfgLlmSendPolicy') || 'local_only',
+        allow_external_llm: getBool('cfgAllowExternalLlm'),
+        allowed_llm_endpoints: getVal('cfgAllowedLlmEndpoints')
+          .split(/[\s,]+/)
+          .map((s) => s.trim())
+          .filter(Boolean),
         role_models: getRoleModels(),
         manual_crawl_file: getVal('cfgManualCrawlFile').trim(),
         proxy_export_file: getVal('cfgProxyExportFile').trim(),
@@ -1135,6 +1165,12 @@
       gemini_model: getVal('cfgGeminiModel').trim() || 'gemini-2.0-flash',
       claude_model: getVal('cfgClaudeModel').trim() || 'claude-haiku-4-5-20251001',
       openai_base_url: (getVal('cfgLlm') === 'openai_compatible' ? getVal('cfgLlmBaseUrl').trim() : ''),
+      llm_send_policy: getVal('cfgLlmSendPolicy') || 'local_only',
+      allow_external_llm: getBool('cfgAllowExternalLlm'),
+      allowed_llm_endpoints: getVal('cfgAllowedLlmEndpoints')
+        .split(/[\s,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
       role_models: getRoleModels(),
       auth_user: getVal('cfgAuthUser').trim(),
       auth_pass: getVal('cfgAuthPass'),

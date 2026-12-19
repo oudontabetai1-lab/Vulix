@@ -109,7 +109,10 @@ async def test_missing_browser_use_error_alias_is_published_as_failed(monkeypatc
     monitor = MonitorServer()
     monitor._begin_scan_snapshot()
     output = StringIO()
-    scanner = AgentBrowserScanner(target_url="http://fixture.test")
+    scanner = AgentBrowserScanner(
+        target_url="http://fixture.test",
+        llm_send_policy="external_explicit", allow_external_llm=True,
+    )
     with patch(
         "wscan.llm_agent_browser.check_agent_config_directory", return_value=(True, ""),
     ), patch(
