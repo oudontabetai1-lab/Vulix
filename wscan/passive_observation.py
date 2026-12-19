@@ -205,20 +205,124 @@ def _header_value(headers: Optional[Mapping[str, Any]], name: str) -> str:
     return ""
 
 
+MAX_OBSERVED_HEADERS: int = 128
+MAX_HEADER_VALUE_LEN: int = 2048
+MAX_RETAINED_ENDPOINTS: int = 1000
+
+
+def _normalize_timestamp(raw: Any) -> float:
+    """epoch 秒・ミリ秒・ISO-8601 文字列を epoch 秒（float）へ正規化する。"""
+    if raw is None or raw == "":
+        return time.time()
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if val > 1e12:
+            val /= 1000.0
+        return val if val > 0 else time.time()
+    text = str(raw).strip()
+    if not text:
+        return time.time()
+    try:
+        val = float(text)
+        if val > 1e12:
+            val /= 1000.0
+        return val if val > 0 else time.time()
+    except ValueError:
+        pass
+    try:
+        iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+        return datetime.datetime.fromisoformat(iso).timestamp()
+    except Exception:
+        return time.time()
+
+
 def _redact_headers_safe(headers: Any) -> dict[str, str]:
     if not isinstance(headers, Mapping):
         return {}
     out: dict[str, str] = {}
     for k, v in headers.items():
+        if len(out) >= MAX_OBSERVED_HEADERS:
+            break
         key = str(k).strip()
         if not key:
             continue
         val = "" if v is None else str(v)
         if request_logger.is_sensitive_header(key):
             out[key] = url_scope.REDACTED
+        elif key.lower() == "location":
+            redacted = url_scope.redact_url(val)
+            out[key] = redacted[:MAX_HEADER_VALUE_LEN]
         else:
-            out[key] = request_logger.redact_text(val)
+            cleaned = request_logger.redact_text(val)
+            out[key] = cleaned[:MAX_HEADER_VALUE_LEN]
     return out
+
+
+def sanitize_raw_event_for_queue(
+    raw_event: Mapping[str, Any],
+    *,
+    max_body_preview_chars: int = MAX_PREVIEW_LENGTH,
+) -> dict[str, Any]:
+    """非同期キュー投入前に生秘匿値と巨大本文を同期的に伏字化・上限化する（純粋関数）。"""
+    sanitized = dict(raw_event)
+    is_auth_masked = bool(sanitized.get("_authentication") or sanitized.get("authentication_active"))
+
+    if is_auth_masked:
+        sanitized["url"] = "[authentication]"
+        sanitized["request_headers"] = {}
+        sanitized.pop("headers", None)
+        sanitized["response_headers"] = {}
+        sanitized["post_data"] = None
+        sanitized["response_body"] = None
+        sanitized.pop("body", None)
+    else:
+        raw_url = str(sanitized.get("url") or "")
+        sanitized["url"] = url_scope.redact_url(raw_url)
+        raw_req_hdrs = sanitized.get("request_headers") or sanitized.get("headers") or {}
+        raw_resp_hdrs = sanitized.get("response_headers") or {}
+        req_hdrs = _redact_headers_safe(raw_req_hdrs)
+        resp_hdrs = _redact_headers_safe(raw_resp_hdrs)
+        sanitized["request_headers"] = req_hdrs
+        sanitized.pop("headers", None)
+        sanitized["response_headers"] = resp_hdrs
+
+        req_ct = _header_value(req_hdrs, "content-type")
+        resp_ct = _header_value(resp_hdrs, "content-type")
+
+        raw_post = sanitized.get("post_data")
+        if raw_post is not None:
+            req_is_bin, req_bin_meta = extract_binary_metadata(req_ct, raw_post)
+            if req_is_bin:
+                sanitized["post_data"] = None
+                sanitized["_precomputed_req_binary"] = req_bin_meta
+            else:
+                preview, was_trunc = _redact_preview(raw_post, max_len=max_body_preview_chars)
+                sanitized["post_data"] = preview
+                if was_trunc:
+                    sanitized["request_body_truncated"] = True
+
+        raw_resp = sanitized.get("response_body")
+        if raw_resp is None and "body" in sanitized:
+            raw_resp = sanitized.pop("body")
+        if raw_resp is not None:
+            resp_is_bin, resp_bin_meta = extract_binary_metadata(resp_ct, raw_resp)
+            if resp_is_bin:
+                sanitized["response_body"] = None
+                sanitized["_precomputed_resp_binary"] = resp_bin_meta
+            else:
+                preview, was_trunc = _redact_preview(raw_resp, max_len=max_body_preview_chars)
+                sanitized["response_body"] = preview
+                if was_trunc:
+                    sanitized["response_body_truncated"] = True
+
+    raw_action = sanitized.get("browser_action")
+    if isinstance(raw_action, Mapping):
+        sanitized["browser_action"] = {
+            "action_type": str(raw_action.get("action_type") or ""),
+            "target": request_logger.redact_text(str(raw_action.get("target") or ""))[:128],
+            "page_url": "[authentication]" if is_auth_masked else url_scope.redact_url(str(raw_action.get("page_url") or "")),
+        }
+    return sanitized
 
 
 def _redact_preview(text: Any, *, max_len: int = MAX_PREVIEW_LENGTH) -> tuple[Optional[str], bool]:
@@ -471,11 +575,8 @@ def build_observation_envelope(
     except (TypeError, ValueError):
         status = None
 
-    ts_raw = raw_event.get("captured_at") or raw_event.get("ts") or raw_event.get("timestamp") or time.time()
-    try:
-        captured_at = float(ts_raw)
-    except (TypeError, ValueError):
-        captured_at = time.time()
+    ts_raw = raw_event.get("captured_at") or raw_event.get("ts") or raw_event.get("timestamp")
+    captured_at = _normalize_timestamp(ts_raw)
     try:
         captured_at_iso = datetime.datetime.fromtimestamp(captured_at, tz=datetime.timezone.utc).isoformat()
     except Exception:
@@ -484,9 +585,13 @@ def build_observation_envelope(
     raw_req_headers = raw_event.get("request_headers") or raw_event.get("headers") or {}
     raw_resp_headers = raw_event.get("response_headers") or {}
 
-    protocol, protocol_supported, unsupported_reason = detect_protocol(raw_url, raw_req_headers)
-    if not protocol_supported and event_kind == "http_exchange":
-        event_kind = "unsupported_protocol"
+    if is_auth_masked:
+        # 認証マスク済みイベントは URL がプレースホルダとなるため未対応プロトコルへ誤分類しない
+        protocol, protocol_supported, unsupported_reason = "http", True, None
+    else:
+        protocol, protocol_supported, unsupported_reason = detect_protocol(raw_url, raw_req_headers)
+        if not protocol_supported and event_kind == "http_exchange":
+            event_kind = "unsupported_protocol"
 
     # スコープ判定（未設定・認証マスク時は安全側）
     if is_auth_masked:
@@ -557,8 +662,16 @@ def build_observation_envelope(
         omitted_fields.extend(["auth_url", "auth_headers", "auth_body"])
 
     # バイナリ判定（本文は展開せずメタデータのみ保持）
-    req_is_bin, req_bin_meta = extract_binary_metadata(req_ct, raw_post, req_cl)
-    resp_is_bin, resp_bin_meta = extract_binary_metadata(resp_ct, raw_resp_body, resp_cl)
+    pre_req_bin = raw_event.get("_precomputed_req_binary")
+    if isinstance(pre_req_bin, Mapping):
+        req_is_bin, req_bin_meta = True, dict(pre_req_bin)
+    else:
+        req_is_bin, req_bin_meta = extract_binary_metadata(req_ct, raw_post, req_cl)
+    pre_resp_bin = raw_event.get("_precomputed_resp_binary")
+    if isinstance(pre_resp_bin, Mapping):
+        resp_is_bin, resp_bin_meta = True, dict(pre_resp_bin)
+    else:
+        resp_is_bin, resp_bin_meta = extract_binary_metadata(resp_ct, raw_resp_body, resp_cl)
     is_binary = req_is_bin or resp_is_bin
     binary_metadata = resp_bin_meta or req_bin_meta
 
@@ -895,8 +1008,8 @@ class PassiveObservationPipeline:
 
         # dedup_key -> envelope（順序保持で上限超過時に古い項目から破棄）
         self._envelopes: "collections.OrderedDict[str, dict[str, Any]]" = collections.OrderedDict()
-        # LLM 非依存の決定論的知識投影
-        self._endpoints: dict[str, dict[str, Any]] = {}
+        # LLM 非依存の決定論的知識投影（LRU 上限付き）
+        self._endpoints: "collections.OrderedDict[str, dict[str, Any]]" = collections.OrderedDict()
         self._alerts: list[dict[str, Any]] = []
         self._subscribers: list[Callable[[dict[str, Any]], Any]] = []
 
@@ -910,11 +1023,26 @@ class PassiveObservationPipeline:
         self.unsupported_protocol_count: int = 0
         self.dropped_queue_full_count: int = 0
         self.purged_count: int = 0
+        self.ingest_error_count: int = 0
+        self.drain_timeout_count: int = 0
 
     @property
     def config(self) -> ObservationConfig:
         with self._lock:
             return self._config
+
+    def bind_runtime(self, *, tls_config: Optional[TLSConfig] = None, audit_logger: Any = None) -> None:
+        """共有パイプライン再利用時に実行時の TLSConfig / audit_logger を束縛する。"""
+        with self._lock:
+            self._tls_config = tls_config
+            self._audit_logger = audit_logger
+
+    def reset(self) -> None:
+        """スキャン終了時・非有効時に fail closed 状態へ戻しランタイム束縛を解除する。"""
+        with self._lock:
+            self._config = ObservationConfig(enabled=False)
+            self._tls_config = None
+            self._audit_logger = None
 
     def configure(self, config: ObservationConfig) -> dict[str, Any]:
         """検査単位の観測設定を更新する。"""
@@ -957,18 +1085,27 @@ class PassiveObservationPipeline:
         self._worker_task = asyncio.create_task(self._worker_loop(), name="passive-observation-worker")
 
     async def stop(self, *, drain_timeout: float = 2.0) -> None:
-        """保留イベントを処理しきってからワーカーを停止する。"""
+        """保留イベントを処理しきってからワーカーを停止する。タイムアウト時は残余を破棄する。"""
         if self._queue is not None:
             try:
                 await asyncio.wait_for(self._queue.join(), timeout=drain_timeout)
             except asyncio.TimeoutError:
-                pass
+                self.drain_timeout_count += 1
+                logger.debug("passive_observation stop drain timed out after %.2fs", drain_timeout)
         if self._worker_task is not None and not self._worker_task.done():
             self._worker_task.cancel()
             try:
                 await self._worker_task
             except asyncio.CancelledError:
                 pass
+        if self._queue is not None:
+            while not self._queue.empty():
+                try:
+                    self._queue.get_nowait()
+                    self._queue.task_done()
+                except asyncio.QueueEmpty:
+                    break
+            self._queue = None
         self._worker_task = None
 
     async def drain(self, *, timeout: float = 5.0) -> None:
@@ -979,9 +1116,8 @@ class PassiveObservationPipeline:
     def ingest(self, raw_event: Mapping[str, Any]) -> bool:
         """通信経路からノンブロッキングでイベントを投入する。
 
-        ワーカー稼働中はキューへ put_nowait して即座に返る（通信処理をブロックしない）。
-        ワーカー未起動かつ同期呼び出し時はその場で process_one を実行しない代わりに False を返すか、
-        明示的に process_one() を使う。ただしワーカー起動中のみキュー投入する。
+        ワーカー稼働中はキュー投入前に同期的に秘匿値伏字・本文サイズ制限を行ってから
+        put_nowait する（生シークレットや巨大本文をキューへ滞留させない）。
         """
         self.received_count += 1
         cfg = self.config
@@ -991,10 +1127,18 @@ class PassiveObservationPipeline:
 
         if self._queue is not None and self._worker_task is not None and not self._worker_task.done():
             try:
-                self._queue.put_nowait(dict(raw_event))
+                safe_event = sanitize_raw_event_for_queue(
+                    raw_event,
+                    max_body_preview_chars=cfg.max_body_preview_chars,
+                )
+                self._queue.put_nowait(safe_event)
                 return True
             except asyncio.QueueFull:
                 self.dropped_queue_full_count += 1
+                return False
+            except Exception as exc:
+                self.ingest_error_count += 1
+                logger.debug("passive_observation ingest error: %s", type(exc).__name__)
                 return False
 
         # 非同期ワーカー未起動時は同期処理へフォールバック（テスト・オフラインインポート向け）
@@ -1009,6 +1153,7 @@ class PassiveObservationPipeline:
                 if envelope is not None:
                     await self._notify_subscribers_async(envelope)
             except Exception as exc:
+                self.ingest_error_count += 1
                 logger.debug("passive_observation worker error: %s", type(exc).__name__)
             finally:
                 self._queue.task_done()
@@ -1155,6 +1300,8 @@ class PassiveObservationPipeline:
                 "last_seen": 0.0,
             }
             self._endpoints[ep_key] = ep
+        else:
+            self._endpoints.move_to_end(ep_key)
         src = str(envelope.get("source") or "unknown")
         if src not in ep["sources"]:
             ep["sources"].append(src)
@@ -1166,6 +1313,24 @@ class PassiveObservationPipeline:
                 ep["input_point_kinds"].append(kind)
         ep["seen_count"] += 1
         ep["last_seen"] = max(ep["last_seen"], float(envelope.get("captured_at") or 0.0))
+        max_eps = min(self._config.retention_max_events, MAX_RETAINED_ENDPOINTS)
+        while len(self._endpoints) > max_eps:
+            self._endpoints.popitem(last=False)
+
+    def _rebuild_knowledge_locked(self) -> None:
+        """残存 _envelopes に合わせて _endpoints と _alerts を整合再構築する。"""
+        self._endpoints.clear()
+        retained_cids: set[str] = set()
+        for env in self._envelopes.values():
+            cid = str(env.get("capture_id") or "")
+            if cid:
+                retained_cids.add(cid)
+            self._update_knowledge_locked(env)
+        if self._alerts:
+            self._alerts = [
+                a for a in self._alerts
+                if str(a.get("capture_id") or "") in retained_cids
+            ]
 
     def _maybe_emit_alert_locked(self, envelope: Mapping[str, Any]) -> None:
         if not envelope.get("protocol_supported", True):
@@ -1192,15 +1357,20 @@ class PassiveObservationPipeline:
 
     def _apply_retention_locked(self) -> None:
         cfg = self._config
+        evicted = 0
         if cfg.retention_ttl_seconds > 0:
             cutoff = time.time() - cfg.retention_ttl_seconds
             expired = [k for k, v in self._envelopes.items() if float(v.get("captured_at") or 0.0) < cutoff]
             for k in expired:
                 self._envelopes.pop(k, None)
                 self.purged_count += 1
+                evicted += 1
         while len(self._envelopes) > cfg.retention_max_events:
             self._envelopes.popitem(last=False)
             self.purged_count += 1
+            evicted += 1
+        if evicted > 0:
+            self._rebuild_knowledge_locked()
 
     def purge(self, *, scan_id: str = "", older_than: Optional[float] = None) -> int:
         """保持中の観測イベントを条件指定（または全件）で削除する。"""
@@ -1217,6 +1387,8 @@ class PassiveObservationPipeline:
             if not scan_id and older_than is None:
                 self._endpoints.clear()
                 self._alerts.clear()
+            elif removed > 0:
+                self._rebuild_knowledge_locked()
             return removed
 
     def list_envelopes(self, *, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
@@ -1272,6 +1444,8 @@ class PassiveObservationPipeline:
                     "unsupported_protocol": self.unsupported_protocol_count,
                     "dropped_queue_full": self.dropped_queue_full_count,
                     "purged": self.purged_count,
+                    "ingest_errors": self.ingest_error_count,
+                    "drain_timeouts": self.drain_timeout_count,
                 },
                 "knowledge": self.knowledge_snapshot(),
             }

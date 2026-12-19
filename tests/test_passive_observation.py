@@ -473,3 +473,255 @@ def test_proxy_and_manual_adapter_helpers():
     assert legacy["capture_status"]["state"] == "partial"
     assert "response_body" in legacy["capture_status"]["missing_fields"]
     assert legacy["capture_status"]["storage_status"] == "persisted"
+
+
+def test_scan_engine_init_and_monitor_reuse_and_teardown_reset(tmp_path: Path):
+    """ScanEngine(passive_observation=True) が exclude_urls 込みで起動でき、Monitor 再利用・終了時リセットが機能する。"""
+    from wscan.engine import ScanEngine
+
+    mon = MonitorServer()
+    out1 = tmp_path / "scan1"
+    engine1 = ScanEngine(
+        "https://app.example.test",
+        output_dir=str(out1),
+        monitor=mon,
+        passive_observation=True,
+        exclude_urls=["https://app.example.test/logout"],
+        tls_verify=True,
+        llm_provider="none",
+    )
+    assert engine1.observation_pipeline is mon.observation_pipeline
+    assert engine1._browser.network.observation_pipeline is mon.observation_pipeline
+    assert engine1.request_logger.observation_pipeline is mon.observation_pipeline
+
+    # Monitor 再利用時にも tls_config と audit_logger が束縛される
+    st = mon.observation_pipeline.status()
+    assert st["config"]["enabled"] is True
+    assert st["tls_policy"]["verify_tls"] is True
+    assert "https://app.example.test/logout" in st["config"]["exclude_urls"]
+
+    # 除外 URL は fail closed、スコープ内は監査ログへ永続化される
+    assert mon.observation_pipeline.ingest({"source": "proxy", "url": "https://app.example.test/logout", "method": "GET"}) is False
+    assert mon.observation_pipeline.ingest({"source": "proxy", "url": "https://app.example.test/ok", "method": "GET", "status": 200}) is True
+    assert (out1 / "http_requests.jsonl").is_file()
+    entries = read_traffic_log(out1, scan_id=out1.name)["entries"]
+    assert len(entries) == 1
+    assert entries[0]["capture_status"]["storage_status"] == "persisted"
+
+    # 後続の passive_observation=False スキャン開始時に fail closed へリセットされる
+    out2 = tmp_path / "scan2"
+    engine2 = ScanEngine(
+        "https://app.example.test",
+        output_dir=str(out2),
+        monitor=mon,
+        passive_observation=False,
+        llm_provider="none",
+    )
+    assert engine2.observation_pipeline is None
+    assert mon.observation_pipeline.config.enabled is False
+    assert mon.observation_pipeline.ingest({"source": "manual_browser", "url": "https://app.example.test/after", "method": "GET"}) is False
+
+
+def test_network_capture_authentication_active_omitted_without_false_alert(tmp_path: Path):
+    """authentication_active=True 中の通信（未マッチ応答含む）は omitted となり誤アラートを出さない。"""
+    req_logger = RequestLogger(tmp_path, enabled=True)
+    pipeline = PassiveObservationPipeline(
+        ObservationConfig(enabled=True, target_urls=("https://app.example.test",)),
+        audit_logger=req_logger,
+    )
+    net = NetworkCapture(logger=req_logger, observation_pipeline=pipeline)
+    net.authentication_active = True
+
+    class _AuthReq:
+        url = f"https://app.example.test/login?token={SENTINELS[1]}"
+        method = "POST"
+        resource_type = "document"
+        headers = {"Authorization": f"Bearer {SENTINELS[2]}", "Cookie": f"sid={SENTINELS[3]}"}
+        post_data = f"password={SENTINELS[6]}"
+        redirected_from = None
+
+    class _AuthResp:
+        request = _AuthReq()
+        url = f"https://app.example.test/login?token={SENTINELS[1]}"
+        status = 302
+        headers = {"Set-Cookie": f"sid={SENTINELS[4]}"}
+
+    # 1. 通常マッチ
+    net.on_request(_AuthResp.request)
+    net.on_response(_AuthResp())
+
+    # 2. _pending 未マッチのまま到着した応答
+    class _UnmatchedResp:
+        request = _AuthReq()
+        url = f"https://app.example.test/sso/callback?token={SENTINELS[7]}"
+        status = 200
+        headers = {"Set-Cookie": f"sid={SENTINELS[4]}"}
+
+    net.on_response(_UnmatchedResp())
+
+    envs = pipeline.list_envelopes()
+    assert len(envs) == 2
+    for env in envs:
+        assert env["event_kind"] == "http_exchange"
+        assert env["protocol_supported"] is True
+        assert env["capture_status"]["state"] == "omitted"
+        assert env["http"]["url"] == "[authentication]"
+    assert pipeline.status()["stats"]["unsupported_protocol"] == 0
+    assert pipeline.knowledge_snapshot()["alerts"] == []
+    _assert_secrets_redacted(envs)
+
+
+def test_httpx_scoped_probe_and_unscoped_both_persist_to_http_requests_jsonl(tmp_path: Path):
+    """scoped_probe 経由・非経由の双方の httpx 通信が観測され http_requests.jsonl へ実永続化される。"""
+    from wscan.probe_ledger import ProbeRole
+
+    sent_count = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal sent_count
+        sent_count += 1
+        return httpx.Response(200, headers={"Content-Type": "application/json"}, json={"ok": True})
+
+    async def _run():
+        req_logger = RequestLogger(tmp_path, enabled=True)
+        pipeline = PassiveObservationPipeline(
+            ObservationConfig(enabled=True, target_urls=("https://app.example.test",), persist_to_audit_log=True),
+            audit_logger=req_logger,
+        )
+        req_logger.observation_pipeline = pipeline
+        await pipeline.start()
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(_handler),
+                event_hooks={
+                    "request": [req_logger.log_httpx_submission],
+                    "response": [req_logger.log_httpx_response],
+                },
+            ) as client:
+                # 1. probe_scope（scoped probe）経路
+                with req_logger.probe_scope(None, "sqli"):
+                    r1 = await client.get("https://app.example.test/items?id=1")
+                    assert r1.status_code == 200
+                # 2. 非 scoped 経路
+                r2 = await client.get("https://app.example.test/health")
+                assert r2.status_code == 200
+            await pipeline.drain()
+
+            # 2 リクエストに対して実送信は厳密に 2 回（再送ゼロ）
+            assert sent_count == 2
+            assert pipeline.status()["stats"]["retained"] == 2
+            assert all(e["capture_status"]["storage_status"] == "persisted" for e in pipeline.list_envelopes())
+
+            # http_requests.jsonl に 2 行とも実際に永続化され Traffic Reader から読める
+            traffic = read_traffic_log(tmp_path, scan_id=tmp_path.name)
+            assert traffic["available"] is True
+            assert traffic["total"] == 2
+            urls = {e["url"] for e in traffic["entries"]}
+            assert "https://app.example.test/items?id=1" in urls
+            assert "https://app.example.test/health" in urls
+        finally:
+            await pipeline.stop()
+
+    asyncio.run(_run())
+
+
+def test_async_queue_pre_redacts_secrets_and_partial_purge_cleans_knowledge():
+    """非同期キュー投入前に生秘匿値が伏字化され、部分 purge/retention で endpoints・alerts も整合削除される。"""
+    from wscan import url_scope
+
+    async def _run():
+        secret_pw = "CONFIGURED_RUNTIME_SECRET_XYZ"
+        url_scope.register_secret_values([("password", secret_pw)])
+        pipeline = PassiveObservationPipeline(
+            ObservationConfig(
+                enabled=True,
+                target_urls=("https://app.example.test",),
+                retention_max_events=3,
+                scan_id="scan_a",
+            )
+        )
+        await pipeline.start()
+        try:
+            # ワーカーがまだ処理していない状態で投入し、キュー内要素に生秘密が無いことを確認
+            pipeline.ingest({
+                "capture_id": "q1",
+                "source": "proxy",
+                "method": "POST",
+                "url": f"https://admin:{SENTINELS[0]}@app.example.test/a?token={SENTINELS[1]}",
+                "request_headers": {
+                    "Authorization": f"Bearer {SENTINELS[2]}",
+                    "Cookie": f"sid={SENTINELS[3]}",
+                },
+                "post_data": f"pw={secret_pw}&password={SENTINELS[6]}",
+                "status": 200,
+                "response_headers": {"Set-Cookie": f"sid={SENTINELS[4]}"},
+                "response_body": f"echo {secret_pw}",
+                "scan_id": "scan_a",
+            })
+            # 投入直後に秘密値レジストリをクリアしても、キュー前伏字済みなので漏れない
+            url_scope.clear_secret_values()
+            await pipeline.drain()
+
+            envs = pipeline.list_envelopes()
+            assert len(envs) == 1
+            dumped = json.dumps(envs, ensure_ascii=False)
+            assert secret_pw not in dumped
+            _assert_secrets_redacted(envs)
+
+            # scan_a の未対応プロトコルアラートと scan_b の通常イベントを追加
+            pipeline.process_one({
+                "capture_id": "ws_a",
+                "source": "browser",
+                "method": "GET",
+                "url": "wss://app.example.test/ws-a",
+                "scan_id": "scan_a",
+            })
+            pipeline.process_one({
+                "capture_id": "b1",
+                "source": "proxy",
+                "method": "GET",
+                "url": "https://app.example.test/b",
+                "status": 200,
+                "scan_id": "scan_b",
+            })
+            assert len(pipeline.knowledge_snapshot()["alerts"]) == 1
+
+            # scan_a だけ部分 purge すると scan_a の endpoints と alerts が消え scan_b のみ残る
+            removed = pipeline.purge(scan_id="scan_a")
+            assert removed == 2
+            ks = pipeline.knowledge_snapshot()
+            assert ks["retained_count"] == 1
+            assert ks["alerts"] == []
+            assert [ep["url"] for ep in ks["endpoints"]] == ["https://app.example.test/b"]
+        finally:
+            url_scope.clear_secret_values()
+            await pipeline.stop()
+
+    asyncio.run(_run())
+
+
+def test_timestamp_normalization_and_monitor_scope_enforcement():
+    """ミリ秒/ISO タイムスタンプ正規化と MonitorServer 許可スコープ照合を確認する。"""
+    policy = ScopePolicy(target_urls=("https://app.example.test",))
+    env_ms = build_observation_envelope(
+        {"source": "proxy", "url": "https://app.example.test/ms", "captured_at": 1700000100000},
+        scope_policy=policy,
+    )
+    assert env_ms["captured_at"] == pytest.approx(1700000100.0)
+    assert env_ms["captured_at_iso"].startswith("2023-11-14T")
+
+    env_iso = build_observation_envelope(
+        {"source": "proxy", "url": "https://app.example.test/iso", "captured_at": "2026-01-02T03:04:05Z"},
+        scope_policy=policy,
+    )
+    assert env_iso["captured_at_iso"].startswith("2026-01-02T03:04:05")
+
+    mon = MonitorServer()
+    mon.allowed_target_hosts = ["allowed.example.test"]
+    client = TestClient(mon.app)
+    resp = client.post(
+        "/api/v1/observation/config",
+        json={"enabled": True, "target_urls": ["https://blocked.example.net"]},
+    )
+    assert resp.status_code == 403
+    assert mon.observation_pipeline.config.enabled is False

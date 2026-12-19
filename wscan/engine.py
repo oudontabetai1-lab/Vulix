@@ -1167,6 +1167,7 @@ class ScanEngine:
         self.auto_spa_crawl = auto_spa_crawl
         self.passive_observation = passive_observation
         self.observation_pipeline = None
+        self._reused_monitor_observation = False
         self.detected_spa = None
         # 自動検出で spa_crawl を有効化したか（明示 --spa-crawl と区別）。
         # 自動有効化時はクリック探索を read-only 運用にし、状態変更しうる操作は
@@ -1539,6 +1540,8 @@ class ScanEngine:
         # SPA モード時は navigate() 成功後に描画確定待ち(settle_spa)を行う。crawl だけ
         # でなく attack フェーズの navigate でも待つことで、非同期描画フォームの取りこぼしを防ぐ。
         self._browser.spa_settle = bool(self.spa_crawl)
+        self.exclude_fields: set = {f.lower() for f in (exclude_fields or [])}
+        self.exclude_urls: set = set(exclude_urls or [])
         # 常時受動観測の配線（既定 off / fail closed）。有効時は明示スコープのみ受動記録し、
         # 通信処理から分離された非同期パイプラインへ投入する（再送なし）。
         if self.passive_observation:
@@ -1555,7 +1558,12 @@ class ScanEngine:
             obs_cfg = ObservationConfig.from_mapping(obs_raw)
             if self.monitor is not None and getattr(self.monitor, "observation_pipeline", None) is not None:
                 self.observation_pipeline = self.monitor.observation_pipeline
+                self.observation_pipeline.bind_runtime(
+                    tls_config=self.tls_config,
+                    audit_logger=self.request_logger,
+                )
                 self.observation_pipeline.configure(obs_cfg)
+                self._reused_monitor_observation = True
             else:
                 self.observation_pipeline = PassiveObservationPipeline(
                     obs_cfg,
@@ -1565,6 +1573,9 @@ class ScanEngine:
             self._browser.network.observation_pipeline = self.observation_pipeline
             if self.request_logger is not None:
                 self.request_logger.observation_pipeline = self.observation_pipeline
+        elif self.monitor is not None and getattr(self.monitor, "observation_pipeline", None) is not None:
+            # 前回スキャンの有効状態やスコープが持ち越されないよう fail closed へ戻す
+            self.monitor.observation_pipeline.reset()
         # When the refresh task fetches a new token, push it into the browser
         # context so crawled pages immediately use the rotated header.
         async def _propagate_headers(new_headers: dict):
@@ -1620,9 +1631,6 @@ class ScanEngine:
             payload_gen=self.payload_gen,
             enabled_checks=self.checks,
         )
-
-        self.exclude_fields: set = {f.lower() for f in (exclude_fields or [])}
-        self.exclude_urls: set = set(exclude_urls or [])
 
         # A-2: WAF detection — feed custom headers through so authenticated
         # endpoints respond honestly during the probe.
@@ -4394,8 +4402,11 @@ class ScanEngine:
                 if self.observation_pipeline is not None:
                     try:
                         await self.observation_pipeline.stop()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        import logging
+                        logging.getLogger(__name__).debug("observation_pipeline stop failed: %s", type(exc).__name__)
+                    if self._reused_monitor_observation:
+                        self.observation_pipeline.reset()
                 try:
                     await self._browser.close()
                 finally:

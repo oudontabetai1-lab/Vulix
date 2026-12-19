@@ -701,17 +701,17 @@ class RequestLogger:
                     "url": str(response.url), "headers": dict(response.headers), "timestamp": time.time()}},
                     context.get("transport") or Transport.HTTPX)
                 response.extensions["vulix_probe_observation"] = (self, observation_id)
-                return
-            observation_id = self.log_probe(
-                role=ProbeRole.DISCOVER, transport=Transport.HTTPX, actor="transport_capture",
-                parent_id=attempt_id if owner is self and attempt_id else "", sent=True,
-                pair={"request": {"method": request.method, "url": str(request.url),
-                                  "headers": dict(request.headers)},
-                      "response": {"status": response.status_code, "url": str(response.url),
-                                   "headers": dict(response.headers), "timestamp": time.time()}},
-                rationale="HTTP response observed; detector role and outcome unknown",
-            )
-            response.extensions["vulix_probe_observation"] = (self, observation_id)
+            else:
+                observation_id = self.log_probe(
+                    role=ProbeRole.DISCOVER, transport=Transport.HTTPX, actor="transport_capture",
+                    parent_id=attempt_id if owner is self and attempt_id else "", sent=True,
+                    pair={"request": {"method": request.method, "url": str(request.url),
+                                      "headers": dict(request.headers)},
+                          "response": {"status": response.status_code, "url": str(response.url),
+                                       "headers": dict(response.headers), "timestamp": time.time()}},
+                    rationale="HTTP response observed; detector role and outcome unknown",
+                )
+                response.extensions["vulix_probe_observation"] = (self, observation_id)
             pipeline = getattr(self, "observation_pipeline", None)
             if pipeline is not None:
                 try:
@@ -726,10 +726,9 @@ class RequestLogger:
                         "status": response.status_code,
                         "response_headers": dict(response.headers),
                         "captured_at": time.time(),
-                        "_already_logged_to_audit": True,
                     })
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self.probe_ledger.manifest.note_gap(f"observation_ingest_error:{type(exc).__name__}")
         except Exception as exc:
             self.probe_ledger.manifest.note_gap(f"probe_observation_error:{type(exc).__name__}")
 

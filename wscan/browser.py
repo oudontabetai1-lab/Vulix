@@ -520,7 +520,8 @@ class NetworkCapture:
                 "timestamp": time.time(),
             },
         }
-        if req.get("_authentication"):
+        if req.get("_authentication") or self.authentication_active:
+            pair["request"]["_authentication"] = True
             pair["response"].update(url="[authentication]", headers={})
         self.pairs.append(pair)
         try:
@@ -549,8 +550,9 @@ class NetworkCapture:
                 if self.logger is not None and getattr(self.logger, "enabled", False):
                     raw_obs["_already_logged_to_audit"] = True
                 self.observation_pipeline.ingest(raw_obs)
-            except Exception:
-                pass
+            except Exception as exc:
+                import logging
+                logging.getLogger(__name__).debug("network capture observation ingest failed: %s", type(exc).__name__)
 
     async def enrich_response(self, response: Response):
         """Asynchronously get response body text.
@@ -584,8 +586,9 @@ class NetworkCapture:
                             raw_obs = from_network_capture_pair(pair, source="browser", actor="browser")
                             raw_obs["_already_logged_to_audit"] = True
                             self.observation_pipeline.ingest(raw_obs)
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            import logging
+                            logging.getLogger(__name__).debug("network capture enrich observation failed: %s", type(exc).__name__)
                     context = pair["request"].get("_probe_context")
                     if context and context.get("check") in {"browser_flow", "browser_recovery"} and self.logger:
                         from .probe_ledger import Transport

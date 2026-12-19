@@ -1413,6 +1413,9 @@ class MonitorServer:
             ):
                 if k in body:
                     merged[k] = body[k]
+            scope_err = self._config_scope_error(merged)
+            if scope_err:
+                return JSONResponse({"error": scope_err}, status_code=403)
             cfg = ObservationConfig.from_mapping(merged)
             self.observation_pipeline.configure(cfg)
             if cfg.enabled and not cfg.paused:

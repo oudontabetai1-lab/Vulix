@@ -561,6 +561,7 @@ class ManualCrawlSession:
         self.cookies: list[dict] = []
         self.last_error = ""
         self.observation_pipeline = observation_pipeline
+        self._obs_seq: int = 0
 
         self._pw = None
         self._browser = None
@@ -872,12 +873,13 @@ class ManualCrawlSession:
                 url = request.url.split("#")[0]
                 if _same_origin(url, self.start_url):
                     self._record_url(url, "request")
+                    self._obs_seq += 1
                     self._emit_passive_observation(
                         event_kind="http_exchange",
                         url=url,
                         method=getattr(request, "method", "GET") or "GET",
                         request_headers=getattr(request, "headers", None) or {},
-                        capture_id=f"mc_{id(request)}",
+                        capture_id=f"mc_{id(request)}_{self._obs_seq}",
                     )
 
         page.on("framenavigated", on_navigate)
@@ -1640,8 +1642,9 @@ class ManualCrawlSession:
                     capture_id=capture_id,
                 )
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).debug("manual_crawl observation ingest failed: %s", type(exc).__name__)
 
     def _record_fill(self, data: dict) -> None:
         if self._step_out_of_scope(data.get("url", "")):
