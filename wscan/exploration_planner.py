@@ -3,7 +3,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, asdict
 from enum import Enum
+import hashlib
 from typing import Any, Iterable, Mapping
+
+from .permission_boundary import EXPLORATION_METHODS, SAFE_READ_ONLY_HTTP_METHODS
+from .runtime_scope_guard import ScopePolicy, evaluate_scope
+from .state_profile import is_state_changing, looks_destructive
+from .request_logger import redact_text, redact_url
 
 
 class ObservationState(str, Enum):
@@ -28,13 +34,16 @@ class ExplorationWorkItem:
     completion_condition: str
     status: str = "planned"
     actor: str = "planner"
+    capability: str = "observe"
+    replan_reason: str = ""
 
 
-def build_plan(goal: str, allowed_targets: Iterable[str], method: str = "manual_observation") -> tuple[ExplorationWorkItem, ...]:
+def build_plan(goal: str, allowed_targets: Iterable[str], method: str = "") -> tuple[ExplorationWorkItem, ...]:
     """目標と許可対象から、安全な観測作業だけを決定論的に生成する。"""
-    if method not in {"http_crawler", "deterministic_browser_crawler", "llm_browser_agent", "manual_observation"}:
+    if method not in EXPLORATION_METHODS:
         return ()
-    targets = tuple(dict.fromkeys(allowed_targets))
+    targets = tuple(dict.fromkeys(redact_url(str(target)) for target in allowed_targets))
+    goal = redact_text(goal)
     if not targets:
         return (ExplorationWorkItem("explore-pending", "", method, 1,
                                     f"人間の探索目標: {goal}; 許可対象が未指定", "許可対象の指定", "incomplete"),)
@@ -45,19 +54,47 @@ def build_plan(goal: str, allowed_targets: Iterable[str], method: str = "manual_
     )
 
 
-def plan_with_llm(goal: str, allowed_targets: Iterable[str], method: str, planner: Any = None) -> tuple[ExplorationWorkItem, ...]:
+def plan_with_llm(goal: str, allowed_targets: Iterable[str], method: str, planner: Any = None, *, scope_policy: ScopePolicy | None = None, existing: Iterable[ExplorationWorkItem] = (), human_confirmations: list[dict] | None = None) -> tuple[ExplorationWorkItem, ...]:
     """LLM は提案に限り、失敗や空応答時は決定論計画へ戻す。"""
     targets = tuple(allowed_targets)
+    if method not in EXPLORATION_METHODS:
+        return tuple(existing)
     try:
         proposed = planner(goal, targets) if callable(planner) else None
         if proposed:
-            return tuple(proposed)
+            validated = validate_proposal(proposed, targets, method, scope_policy, human_confirmations)
+            return validated or tuple(existing) or build_plan(goal, targets, method)
     except PlannerTransientError:
-        return (ExplorationWorkItem("explore-pending", "", method, 1,
+        return tuple(existing) or (ExplorationWorkItem("explore-pending", "", method, 1,
                                     "LLM Planner 一時障害", "Planner の再試行", "incomplete"),)
     except Exception:
         pass
     return build_plan(goal, targets, method)
+
+
+def validate_proposal(proposed: Iterable[Any], allowed_targets: Iterable[str], method: str, scope_policy: ScopePolicy | None, human_confirmations: list[dict] | None = None) -> tuple[ExplorationWorkItem, ...]:
+    """LLM 提案を allowlist・scope・read-only capability に限定する。"""
+    allowed = {redact_url(str(url)) for url in allowed_targets}
+    accepted: dict[str, ExplorationWorkItem] = {}
+    confirmations = []
+    for raw in proposed:
+        data = raw if isinstance(raw, Mapping) else vars(raw) if hasattr(raw, "__dict__") else {}
+        target = str(data.get("target", ""))
+        operation = str(data.get("operation", "observe")).lower()
+        http_method = str(data.get("http_method", "GET")).upper()
+        if operation != "observe" or http_method not in SAFE_READ_ONLY_HTTP_METHODS or is_state_changing(http_method) or looks_destructive(method=http_method, action=target, labels=operation):
+            confirmations.append({"target": redact_url(target), "operation": redact_text(operation), "reason": "human_confirmation_required"})
+            continue
+        safe_target = redact_url(target)
+        if safe_target not in allowed or not scope_policy or not scope_policy.is_configured or not evaluate_scope(target, scope_policy).allowed:
+            continue
+        wid = "explore-" + hashlib.sha256(safe_target.encode("utf-8")).hexdigest()[:12]
+        accepted.setdefault(wid, ExplorationWorkItem(wid, safe_target, method, int(data.get("priority", 1)),
+            redact_text(str(data.get("rationale") or "LLM proposal")), redact_text(str(data.get("completion_condition") or "read observation")),
+            actor=redact_text(str(data.get("actor") or "llm_planner"))))
+    if human_confirmations is not None:
+        human_confirmations.extend(confirmations)
+    return tuple(accepted.values())
 
 
 def classify_observation(*, observed: bool = False, available: bool = True, in_scope: bool = True, budget_remaining: int = 1) -> ObservationState:
@@ -74,10 +111,15 @@ def replan(items: Iterable[ExplorationWorkItem], outcomes: Mapping[str, Observat
     """実観測だけを完了扱いにし、未完了項目は予算内で保持する。"""
     result = []
     for item in items:
+        if item.status == "complete":
+            result.append(item)
+            continue
         state = outcomes.get(item.item_id)
-        status = "complete" if state == ObservationState.OBSERVED else item.status
+        status = {ObservationState.OBSERVED: "complete", ObservationState.UNOBSERVED: "planned",
+                  ObservationState.UNAVAILABLE: "incomplete", ObservationState.OUT_OF_SCOPE: "blocked",
+                  ObservationState.BUDGET_EXHAUSTED: "budget_exhausted"}.get(state, item.status)
         if budget_remaining <= 0 and status != "complete":
             status = ObservationState.BUDGET_EXHAUSTED.value
         result.append(ExplorationWorkItem(**{**asdict(item), "status": status,
-                                            "rationale": f"{item.rationale}; 再計画: {reason}"}))
+                                            "replan_reason": redact_text(reason)}))
     return tuple(result)

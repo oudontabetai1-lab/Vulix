@@ -45,9 +45,9 @@ EXPLORATION_METHODS: frozenset[str] = frozenset({
 
 
 def configured_exploration_method(config: Mapping[str, Any] | None) -> str:
-    """既定値は安全な手動観測。未設定/不明な値を自動有効化しない。"""
-    raw = config.get("exploration_method", "manual_observation") if isinstance(config, Mapping) else "manual_observation"
-    return str(raw) if raw in EXPLORATION_METHODS else "manual_observation"
+    """未設定/不明な方式は空値（無効）として扱う。"""
+    raw = config.get("exploration_method") if isinstance(config, Mapping) else None
+    return str(raw) if raw in EXPLORATION_METHODS else ""
 
 
 class DenialReason(str, Enum):

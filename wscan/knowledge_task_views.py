@@ -1340,18 +1340,21 @@ def project_task_view(
         for idx, item in enumerate(_as_list(exploration_plan.get("items"), proj_diagnostics, "exploration_plan.items")):
             if not isinstance(item, Mapping):
                 continue
-            wid = str(item.get("item_id") or _stable_id("explore", item.get("target"), idx))
+            wid = _stable_id("explore", redact_url(str(item.get("target") or "")), idx)
             if wid in work_items_by_id:
                 continue
             target = str(item.get("target") or "")
             safe = redact_url(target) if target.startswith(("http://", "https://")) else redact_text(target)
+            method = redact_text(str(item.get("method") or "unknown"))
+            actor = redact_text(str(item.get("actor") or "planner"))
+            status = str(item.get("status") or "planned")
             work_items_by_id[wid] = {
-                "work_id": wid, "title": f"[exploration:{item.get('method', 'unknown')}] {safe}",
+                "work_id": wid, "title": f"[exploration:{method}] {safe}",
                 "target": safe, "check_type": "exploration", "status": str(item.get("status") or "planned"),
-                "dependencies": [], "worker": str(item.get("actor") or "planner"),
+                "dependencies": [], "worker": actor, "method": method,
                 "completion_reason": redact_text(str(item.get("rationale") or "")), "attempts": 0,
                 "correlation_id": default_corr, "timestamp": context["timestamp"], "ref_version": agent_ver,
-                "provenance": "inferred", "knowledge_refs": _find_knowledge_refs(target),
+                "provenance": "observed" if status == "complete" else "inferred", "knowledge_refs": _find_knowledge_refs(target),
                 "evidence_refs": [], "source": "exploration_planner",
             }
 

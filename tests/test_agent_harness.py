@@ -113,10 +113,13 @@ def test_exploration_plan_checkpoint_resume_deduplicates_and_keeps_completed_wor
     first.set_exploration_status("paused", reason="human pause")
     resumed = AgentHarness(tmp_path, spec(max_steps=5), resume=True)
     saved = resumed.state.exploration_plan
-    assert saved["status"] == "paused"
+    assert saved["status"] == "running"
     assert saved["remaining_budget"] == 3
-    assert [item["item_id"] for item in saved["items"]] == ["done", "todo"]
+    assert len({item["item_id"] for item in saved["items"]}) == 2
     assert saved["items"][0]["status"] == "complete"
+    persisted = json.loads((tmp_path / "agent_state.json").read_text())
+    assert "fixture.test" in persisted["exploration_plan"]["items"][0]["target"]
+    assert "secret" not in json.dumps(persisted["exploration_plan"])
 
 
 def test_resume_rejects_changed_authentication_context(tmp_path):

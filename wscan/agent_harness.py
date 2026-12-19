@@ -683,7 +683,7 @@ class AgentRunState:
         values = dict(data)
         values.pop("schema_version", None)
         values["reviewer_gaps"] = values.get("reviewer_gaps", [])
-        values["exploration_plan"] = values.get("exploration_plan", {})
+        values["exploration_plan"] = values.get("exploration_plan") or {}
         values["status"] = AgentRunStatus(values.get("status", "running"))
         values["phase"] = AgentPhase(values.get("phase", "initializing"))
         values["work_queue"] = [
@@ -983,6 +983,9 @@ class AgentHarness:
                 raise ValueError("Agent resume has no remaining step budget")
             self.state.status = AgentRunStatus.RUNNING
             self.state.stop_reason = ""
+            if isinstance(self.state.exploration_plan, dict) and self.state.exploration_plan.get("status") in {"paused", "running"}:
+                self.state.exploration_plan["status"] = "running"
+                self.state.exploration_plan["remaining_budget"] = self.remaining_steps
             self.state.last_error = ""
             self.state.phase = AgentPhase.INITIALIZING
             for item in self.state.work_queue:
@@ -1027,10 +1030,16 @@ class AgentHarness:
         for item in items:
             if not isinstance(item, dict) or not item.get("item_id"):
                 continue
-            unique.setdefault(str(item["item_id"]), dict(item))
+            safe_item = dict(item)
+            target = redact_url(str(safe_item.get("target") or ""))
+            safe_item["target"] = target
+            safe_item["item_id"] = "explore-" + hashlib.sha256(target.encode("utf-8")).hexdigest()[:12]
+            key = safe_item["item_id"]
+            if key not in unique or unique[key].get("status") != "complete":
+                unique[key] = safe_item
         normalized["items"] = list(unique.values())
-        normalized.setdefault("remaining_budget", self.remaining_steps)
-        self.state.exploration_plan = normalized
+        normalized["remaining_budget"] = self.remaining_steps
+        self.state.exploration_plan = self._sanitize_value(normalized)
         self.checkpoint()
 
     def set_exploration_status(self, status: str, *, reason: str = "") -> None:
@@ -1038,11 +1047,19 @@ class AgentHarness:
             raise ValueError("invalid exploration status")
         plan = dict(self.state.exploration_plan)
         plan.update(status=status, next_reason=reason, remaining_budget=self.remaining_steps)
+        if status == "paused":
+            plan["status"] = "paused"
+            self.state.stop_reason = "exploration_paused"
+        elif status == "stopped":
+            self.state.stop_reason = reason or "human_stop"
+            plan["status"] = "stopped"
+        else:
+            self.state.stop_reason = ""
+            plan["status"] = "running"
         self.save_exploration_plan(plan)
 
     def stop_exploration(self, reason: str = "human_stop") -> None:
-        self.state.stop_reason = reason
-        self.checkpoint()
+        self.set_exploration_status("stopped", reason=reason)
 
     def set_phase(self, phase: AgentPhase | str, *, force: bool = False) -> None:
         target_phase = AgentPhase(phase)
