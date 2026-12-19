@@ -435,9 +435,10 @@ const customFlows = [
 // /app で意図して足したキー（旧 UI の送信に無かったもの）。比較では除く。
 // 追加キー自体の有無・値はモード別マトリクスのテスト（test_setup_mode_matrix.py）が検証する。
 const NEW_UI_ONLY = {{
-  normal: ['llm_max_retries'],
-  agent: ['openai_base_url', 'proxy'],
-  hybrid: ['llm_max_retries', 'max_forms', 'request_delay', 'navigation_retries', 'skip_registration',
+  normal: ['llm_max_retries', 'llm_send_policy', 'allow_external_llm', 'allowed_llm_endpoints'],
+  agent: ['openai_base_url', 'proxy', 'llm_send_policy', 'allow_external_llm', 'allowed_llm_endpoints'],
+  hybrid: ['llm_max_retries', 'llm_send_policy', 'allow_external_llm', 'allowed_llm_endpoints',
+    'max_forms', 'request_delay', 'navigation_retries', 'skip_registration',
     'open_report', 'use_planner', 'interactive_plan', 'interactive_crawl_review', 'enable_ai_analysis',
     'enable_waf_detection', 'enable_payload_learning', 'enable_llm_web_browsing', 'ctf_mode',
     'ctf_flag_pattern', 'output_dir', 'payloads_file'],

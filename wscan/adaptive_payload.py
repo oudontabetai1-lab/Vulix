@@ -648,11 +648,39 @@ class AdaptivePayloadEngine:
         provider = self.pg.provider
         raw: Optional[str] = None
         import time as _time
+        from . import llm_privacy
         from .llm_client import record_llm_call
         _t0 = _time.monotonic()
         _resolved_model = ""
         self._last_call_timeout = False
         self._last_call_bad_status = None
+        egress = llm_privacy.prepare_llm_egress(
+            self.pg,
+            prompt,
+            caller="adaptive_payload.mutate_payload",
+            source_categories=("dom", "http", "prompt"),
+        )
+        if not egress.allowed:
+            with self.pg.use_role("adaptive"):
+                _resolved_model = getattr(self.pg, f"{provider}_model", "") or ""
+            record_llm_call(
+                self.pg, provider=provider, role="adaptive",
+                model=_resolved_model,
+                timeout_seconds=0.0, elapsed_seconds=0.0,
+                status="blocked", retries=0,
+                prompt_chars=len(prompt) if isinstance(prompt, str) else None,
+                response_chars=0,
+                caller="adaptive_payload.mutate_payload",
+                prompt_template_version=llm_client.template_version("adaptive.mutate", _MUTATION_PROMPT),
+                input_evidence=evidence,
+                destination=egress.destination,
+                sent_categories=egress.sent_categories,
+                redaction_counts=egress.redaction_counts,
+                privacy_decision="blocked",
+                privacy_reason=egress.reason,
+            )
+            return []
+        prompt = egress.sanitized_prompt
         with self.pg.use_role("adaptive"):
             # role モデルは context 内でのみ解決される（*_model は _active_role 依存の property）。
             # 監査に実際に使ったモデルを残すため context 内で捕捉する。
@@ -704,6 +732,10 @@ class AdaptivePayloadEngine:
             exception_type=exc_type,
             prompt_template_version=llm_client.template_version("adaptive.mutate", _MUTATION_PROMPT),
             input_evidence=evidence, output=raw,
+            destination=egress.destination,
+            sent_categories=egress.sent_categories,
+            redaction_counts=egress.redaction_counts,
+            privacy_decision="allowed",
         )
         if is_timeout:
             wave_errors = getattr(self.pg, "wave_errors", None)
@@ -775,7 +807,7 @@ class AdaptivePayloadEngine:
             self._last_call_timeout = True
             return full or None
         except Exception as e:
-            console.print(f"[yellow][AdaptiveAI] Ollama error: {e}[/yellow]")
+            console.print(f"[yellow][AdaptiveAI] Ollama error: {type(e).__name__}[/yellow]")
             return None
 
     async def _stream_openai(self, prompt: str) -> Optional[str]:
@@ -839,7 +871,7 @@ class AdaptivePayloadEngine:
             self._last_call_timeout = True
             return full or None
         except Exception as e:
-            console.print(f"[yellow][AdaptiveAI] OpenAI error: {e}[/yellow]")
+            console.print(f"[yellow][AdaptiveAI] OpenAI error: {type(e).__name__}[/yellow]")
             return None
 
     async def _stream_claude(self, prompt: str) -> Optional[str]:
@@ -878,7 +910,7 @@ class AdaptivePayloadEngine:
             _sc = getattr(e, "status_code", None)
             if isinstance(_sc, int):
                 self._last_call_bad_status = _sc
-            console.print(f"[yellow][AdaptiveAI] Claude error: {e}[/yellow]")
+            console.print(f"[yellow][AdaptiveAI] Claude error: {type(e).__name__}[/yellow]")
             return None
 
     async def _call_gemini(self, prompt: str) -> Optional[str]:
@@ -912,7 +944,7 @@ class AdaptivePayloadEngine:
             console.print("[yellow][AdaptiveAI] Gemini timeout[/yellow]")
             self._last_call_timeout = True
         except Exception as e:
-            console.print(f"[yellow][AdaptiveAI] Gemini error: {e}[/yellow]")
+            console.print(f"[yellow][AdaptiveAI] Gemini error: {type(e).__name__}[/yellow]")
         return None
 
 

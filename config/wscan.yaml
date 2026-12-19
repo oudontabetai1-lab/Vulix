@@ -139,6 +139,15 @@ llm:
   # Google Gemini (GEMINI_API_KEY 環境変数が必要)
   gemini_model: gemini-2.0-flash
 
+  # LLM 送信ポリシーと外部接続制御（既定: ローカルのみ・外部 LLM は明示 ON が必要）
+  #   disabled          : LLM を完全無効化（ローカル/外部とも送信しない）
+  #   local_only        : ローカル（loopback）エンドポイントのみ許可（機密案件向け既定）
+  #   external_explicit : allow_external_llm: true のときのみ外部 LLM を許可
+  send_policy: local_only
+  allow_external_llm: false
+  # 許可する LLM エンドポイント（空欄=プロバイダ既定。設定時は一致する送信先のみ許可）
+  allowed_endpoints: []
+
   # 役割別モデル上書き (空欄/未指定なら上のプロバイダーモデルを使用)
   # planner  : 攻撃計画のJSON生成
   # payload  : ペイロード生成

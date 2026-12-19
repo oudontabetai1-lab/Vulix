@@ -28,6 +28,8 @@ class _RetryPG:
     provider = "openai"
     openai_api_key = "test-key"
     openai_base_url = "https://openai.example/v1"
+    llm_send_policy = "external_explicit"
+    allow_external_llm = True
     openai_model = "test-model"
     llm_timeout_seconds = 3
     llm_max_retries = 1

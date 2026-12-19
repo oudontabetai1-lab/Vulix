@@ -193,6 +193,7 @@ class ContentSource(str, Enum):
     """Source origin of content processed by scanner and agent modules."""
     DOM = "dom"
     HTTP = "http"
+    NOTE = "note"
     WEBMCP = "webmcp"
     CONSOLE = "console"
     USER_CONFIG = "user_config"
@@ -252,6 +253,7 @@ _TRUSTED_SOURCES = frozenset({
 _UNTRUSTED_SOURCES = frozenset({
     ContentSource.DOM.value,
     ContentSource.HTTP.value,
+    ContentSource.NOTE.value,
     ContentSource.WEBMCP.value,
     ContentSource.CONSOLE.value,
     ContentSource.TOOL_DESCRIPTION.value,

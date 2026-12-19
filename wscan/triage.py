@@ -508,8 +508,14 @@ class TriageEngine:
         openai_base_url: str = "",
         role_models: Optional[dict] = None,
         llm_timeout_seconds: float = 30.0,
+        llm_send_policy: Optional[str] = None,
+        allow_external_llm: Optional[bool] = None,
+        allowed_llm_endpoints: Optional[list] = None,
     ):
         self.llm_timeout_seconds = llm_timeout_seconds
+        self.llm_send_policy = llm_send_policy
+        self.allow_external_llm = allow_external_llm
+        self.allowed_llm_endpoints = allowed_llm_endpoints
         self.target_url = url.rstrip("/")
         self.depth = depth
         self.headless = headless
@@ -653,6 +659,9 @@ class TriageEngine:
                 role_models=self.role_models,
                 # triage の LLM 呼び出しにも設定済み timeout を効かせる。
                 llm_timeout_seconds=getattr(self, "llm_timeout_seconds", 30.0),
+                llm_send_policy=getattr(self, "llm_send_policy", None),
+                allow_external_llm=getattr(self, "allow_external_llm", None),
+                allowed_llm_endpoints=getattr(self, "allowed_llm_endpoints", None),
             )
             if not await pg._check_llm_available():
                 return ""

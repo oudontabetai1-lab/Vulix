@@ -56,6 +56,7 @@ def _pg(ledger=None):
         provider="ollama", request_logger=logger, use_role=lambda _r: nullcontext(),
         current_role=lambda: "", ollama_model="m", ollama_url="http://llm.test",
         llm_timeout_seconds=5, llm_max_retries=0,
+        llm_send_policy="external_explicit", allow_external_llm=True,
     )
 
 

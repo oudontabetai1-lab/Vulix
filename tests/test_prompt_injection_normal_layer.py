@@ -48,7 +48,7 @@ async def test_attack_planner_adversarial_title_and_breakout():
     from wscan.attack_planner import AttackPlanner
     from wscan.payload_gen import PayloadGenerator
 
-    pg = PayloadGenerator(provider="claude")
+    pg = PayloadGenerator(provider="claude", llm_send_policy="external_explicit", allow_external_llm=True)
     planner = AttackPlanner(pg, ["xss", "sqli"])
 
     adversarial_html = (
@@ -101,7 +101,7 @@ async def test_attack_planner_benign_observations_preserved():
     from wscan.attack_planner import AttackPlanner
     from wscan.payload_gen import PayloadGenerator
 
-    pg = PayloadGenerator(provider="claude")
+    pg = PayloadGenerator(provider="claude", llm_send_policy="external_explicit", allow_external_llm=True)
     planner = AttackPlanner(pg, ["xss"])
 
     benign_html = (
@@ -137,7 +137,7 @@ async def test_attack_planner_web_context_is_not_wrapped_twice():
     from wscan.attack_planner import AttackPlanner
     from wscan.payload_gen import PayloadGenerator
 
-    planner = AttackPlanner(PayloadGenerator(provider="claude"), ["xss"])
+    planner = AttackPlanner(PayloadGenerator(provider="claude", llm_send_policy="external_explicit", allow_external_llm=True), ["xss"])
     planner.enable_web_browsing = True
     captured_prompts: list[str] = []
     web_block = wrap_untrusted_observation(
@@ -481,7 +481,7 @@ async def test_adaptive_payload_mutate_payload_leaves_seeds_intact():
     from wscan.adaptive_payload import AdaptivePayloadEngine
     from wscan.payload_gen import PayloadGenerator
 
-    pg = PayloadGenerator(provider="none")
+    pg = PayloadGenerator(provider="none", llm_send_policy="external_explicit", allow_external_llm=True)
     engine = AdaptivePayloadEngine(pg)
 
     captured_prompts: list[str] = []

@@ -20,3 +20,4 @@ tests/test_knowledge_task_views.py # synthetic read-only Knowledge/Task dual-gra
 tests/test_auto_open_policy.py # synthetic auto-open policy, conftest import guard, sanitized env and serve open_report contract (tmp_path, no scan)
 tests/test_llm_jobs.py # pure in-memory LLM job queue unit tests; no network, no scan
 tests/test_permission_boundary.py # synthetic execution profile and LLM permission boundary tests (tmp_path, TestClient, no browser, no network); no scan
+tests/test_llm_privacy_boundary.py # LLM送信前境界の回帰（sanitize/policy/Agent入力）。httpx MockTransport のみで実ソケット・サーバ・スキャンなし

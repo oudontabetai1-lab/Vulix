@@ -609,11 +609,39 @@ Consider stored / second-order attacks carefully:
         raw: Optional[str] = None
         provider = self.payload_gen.provider
         import time as _time
+        from . import llm_privacy
         from .llm_client import record_llm_call
         _t0 = _time.monotonic()
         _resolved_model = ""
         self._last_call_timeout = False
         self._last_call_bad_status = None
+        egress = llm_privacy.prepare_llm_egress(
+            self.payload_gen,
+            prompt,
+            caller="attack_planner._llm_plan",
+            source_categories=("dom", "http", "prompt"),
+        )
+        if not egress.allowed:
+            with self.payload_gen.use_role("planner"):
+                _resolved_model = getattr(self.payload_gen, f"{provider}_model", "") or ""
+            record_llm_call(
+                self.payload_gen, provider=provider, role="planner",
+                model=_resolved_model,
+                timeout_seconds=0.0, elapsed_seconds=0.0,
+                status="blocked", retries=0,
+                prompt_chars=len(prompt) if isinstance(prompt, str) else None,
+                response_chars=0,
+                caller="attack_planner._llm_plan",
+                prompt_template_version=llm_client.template_version("planner", self._LLM_PROMPT),
+                input_evidence=evidence,
+                destination=egress.destination,
+                sent_categories=egress.sent_categories,
+                redaction_counts=egress.redaction_counts,
+                privacy_decision="blocked",
+                privacy_reason=egress.reason,
+            )
+            return None
+        prompt = egress.sanitized_prompt
         with self.payload_gen.use_role("planner"):
             # role モデルは context 内でのみ解決される（claude_model 等は _active_role 依存の
             # property）。監査に「実際に使ったモデル」を残すため context 内で捕捉する。context を
@@ -667,6 +695,10 @@ Consider stored / second-order attacks carefully:
             exception_type=exc_type,
             prompt_template_version=llm_client.template_version("planner", self._LLM_PROMPT),
             input_evidence=evidence, output=raw,
+            destination=egress.destination,
+            sent_categories=egress.sent_categories,
+            redaction_counts=egress.redaction_counts,
+            privacy_decision="allowed",
         )
         if is_timeout:
             wave_errors = getattr(self.payload_gen, "wave_errors", None)
@@ -731,7 +763,7 @@ Consider stored / second-order attacks carefully:
             _sc = getattr(e, "status_code", None)
             if isinstance(_sc, int):
                 self._last_call_bad_status = _sc
-            console.print(f"[yellow][AttackPlanner] Claude error: {e}[/yellow]")
+            console.print(f"[yellow][AttackPlanner] Claude error: {type(e).__name__}[/yellow]")
             return None
 
     async def _call_ollama(self, prompt: str) -> Optional[str]:
@@ -789,7 +821,7 @@ Consider stored / second-order attacks carefully:
             return full if full else None
         except Exception as e:
             _thinking_footer()
-            console.print(f"[yellow][AttackPlanner] Ollama error: {e}[/yellow]")
+            console.print(f"[yellow][AttackPlanner] Ollama error: {type(e).__name__}[/yellow]")
         return None
 
     async def _call_openai(self, prompt: str) -> Optional[str]:
@@ -853,7 +885,7 @@ Consider stored / second-order attacks carefully:
             return full if full else None
         except Exception as e:
             _thinking_footer()
-            console.print(f"[yellow][AttackPlanner] OpenAI error: {e}[/yellow]")
+            console.print(f"[yellow][AttackPlanner] OpenAI error: {type(e).__name__}[/yellow]")
         return None
 
     async def _call_gemini(self, prompt: str) -> Optional[str]:
@@ -887,7 +919,7 @@ Consider stored / second-order attacks carefully:
             console.print("[yellow][AttackPlanner] Gemini timeout[/yellow]")
             self._last_call_timeout = True
         except Exception as e:
-            console.print(f"[yellow][AttackPlanner] Gemini error: {e}[/yellow]")
+            console.print(f"[yellow][AttackPlanner] Gemini error: {type(e).__name__}[/yellow]")
         _thinking_footer()
         return None
 

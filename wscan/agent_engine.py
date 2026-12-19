@@ -201,6 +201,9 @@ class AgentEngine:
         runtime_profile: str = "standard",
         execution_profile: str = "agent",
         exploration_only_feature_enabled: bool = False,
+        llm_send_policy: str | None = None,
+        allow_external_llm: bool | None = None,
+        allowed_llm_endpoints: tuple[str, ...] | list[str] | None = None,
     ):
         from .agent_harness import parse_runtime_profile
         from .permission_boundary import parse_execution_profile
@@ -215,6 +218,9 @@ class AgentEngine:
         self.llm_model = llm_model
         self.ollama_url = ollama_url
         self.llm_base_url = llm_base_url
+        self.llm_send_policy = llm_send_policy
+        self.allow_external_llm = allow_external_llm
+        self.allowed_llm_endpoints = allowed_llm_endpoints
         self.checks = checks if checks is not None else ["xss", "sqli", "ssti", "os", "path_traversal", "ssrf"]
         self.headless = headless
         self.auth_user = auth_user
@@ -331,6 +337,9 @@ class AgentEngine:
             resume=self.resume,
             proxy=self.proxy,
             llm_timeout_seconds=self.llm_timeout_seconds,
+            llm_send_policy=self.llm_send_policy,
+            allow_external_llm=self.allow_external_llm,
+            allowed_llm_endpoints=self.allowed_llm_endpoints,
             agent_jit_context=self.agent_jit_context,
             experience_memory=self.agent_experience_memory,
             grounding_tools=self.grounding_tools,
@@ -561,6 +570,9 @@ class AgentEngine:
             resume=self.resume,
             proxy=self.proxy,
             llm_timeout_seconds=self.llm_timeout_seconds,
+            llm_send_policy=self.llm_send_policy,
+            allow_external_llm=self.allow_external_llm,
+            allowed_llm_endpoints=self.allowed_llm_endpoints,
             agent_jit_context=self.agent_jit_context,
             experience_memory=self.agent_experience_memory,
             grounding_tools=self.grounding_tools,

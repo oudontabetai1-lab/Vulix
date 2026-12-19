@@ -869,6 +869,165 @@ class MonitorServer:
             except Exception as exc:
                 return JSONResponse({"error": str(exc)}, status_code=500)
 
+        @app.post("/api/v1/settings/llm/test")
+        async def api_test_llm_connection(request: Request):
+            """LLM エンドポイントへの接続テスト（送信ポリシー・許可エンドポイントを強制）。"""
+            try:
+                body = await request.json()
+            except Exception:
+                body = {}
+            if not isinstance(body, dict):
+                return JSONResponse({"ok": False, "error": "Invalid request body"}, status_code=400)
+            from wscan import llm_endpoint, llm_privacy
+            import httpx
+
+            ctx = self._llm_probe_context(body)
+            provider, endpoint, policy = ctx["provider"], ctx["endpoint"], ctx["policy"]
+            ollama_url = ctx["ollama_url"]
+            decision = llm_privacy.evaluate_egress_policy(
+                policy, provider=provider, endpoint=endpoint
+            )
+            self._audit(
+                "llm_connection_test",
+                detail=f"provider={provider} destination={decision.destination} allowed={decision.allowed} reason={decision.reason}",
+            )
+            if not decision.allowed:
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "provider": provider,
+                        "destination": decision.destination,
+                        "reason": decision.reason,
+                    },
+                    status_code=403,
+                )
+
+            canon = llm_endpoint.canonical_provider(provider)
+            try:
+                async with httpx.AsyncClient(timeout=8.0) as client:
+                    if canon == "ollama":
+                        resp = await client.get(endpoint, follow_redirects=False)
+                        ok = resp.status_code == 200
+                        return JSONResponse({
+                            "ok": ok,
+                            "provider": provider,
+                            "destination": decision.destination,
+                            "status_code": resp.status_code,
+                        }, status_code=200 if ok else 502)
+                    if canon == "openai":
+                        # サーバー保存の API キーは設定済み base URL と完全一致する送信先にだけ付ける。
+                        headers = {}
+                        if ctx["key_bound"]:
+                            api_key = llm_endpoint.resolve_api_key(provider)
+                            if not api_key:
+                                return JSONResponse({
+                                    "ok": False, "provider": provider,
+                                    "destination": decision.destination, "reason": "missing_api_key",
+                                }, status_code=400)
+                            headers["Authorization"] = f"Bearer {api_key}"
+                        resp = await client.get(endpoint, headers=headers, follow_redirects=False)
+                        ok = resp.status_code == 200
+                        return JSONResponse({
+                            "ok": ok,
+                            "provider": provider,
+                            "destination": decision.destination,
+                            "status_code": resp.status_code,
+                        }, status_code=200 if ok else 502)
+                    if canon == "claude":
+                        ok = bool(os.environ.get("ANTHROPIC_API_KEY"))
+                        return JSONResponse({
+                            "ok": ok,
+                            "provider": provider,
+                            "destination": decision.destination,
+                            "reason": "api_key_configured" if ok else "missing_api_key",
+                        }, status_code=200 if ok else 400)
+                    if canon == "gemini":
+                        ok = bool(os.environ.get("GEMINI_API_KEY"))
+                        return JSONResponse({
+                            "ok": ok,
+                            "provider": provider,
+                            "destination": decision.destination,
+                            "reason": "api_key_configured" if ok else "missing_api_key",
+                        }, status_code=200 if ok else 400)
+            except Exception as exc:
+                return JSONResponse({
+                    "ok": False,
+                    "provider": provider,
+                    "destination": decision.destination,
+                    "reason": f"connection_error:{type(exc).__name__}",
+                }, status_code=502)
+            return JSONResponse({"ok": False, "reason": "unsupported_provider"}, status_code=400)
+
+        @app.post("/api/v1/settings/llm/models")
+        async def api_list_llm_models(request: Request):
+            """許可された LLM エンドポイントからモデル候補一覧を取得する（fail closed）。"""
+            try:
+                body = await request.json()
+            except Exception:
+                body = {}
+            if not isinstance(body, dict):
+                return JSONResponse({"ok": False, "models": [], "error": "Invalid request body"}, status_code=400)
+            from wscan import llm_endpoint, llm_privacy
+            import httpx
+
+            ctx = self._llm_probe_context(body)
+            provider, endpoint, policy = ctx["provider"], ctx["endpoint"], ctx["policy"]
+            ollama_url = ctx["ollama_url"]
+            decision = llm_privacy.evaluate_egress_policy(
+                policy, provider=provider, endpoint=endpoint
+            )
+            self._audit(
+                "llm_models_fetch",
+                detail=f"provider={provider} destination={decision.destination} allowed={decision.allowed} reason={decision.reason}",
+            )
+            if not decision.allowed:
+                return JSONResponse({
+                    "ok": False,
+                    "models": [],
+                    "destination": decision.destination,
+                    "reason": decision.reason,
+                }, status_code=403)
+
+            canon = llm_endpoint.canonical_provider(provider)
+            try:
+                async with httpx.AsyncClient(timeout=8.0) as client:
+                    if canon == "ollama":
+                        resp = await client.get(endpoint, follow_redirects=False)
+                        if resp.status_code != 200:
+                            return JSONResponse({"ok": False, "models": [], "status_code": resp.status_code}, status_code=502)
+                        data = resp.json()
+                        models = [
+                            str(m.get("name"))
+                            for m in (data.get("models") or [])
+                            if isinstance(m, dict) and m.get("name")
+                        ]
+                        return JSONResponse({"ok": True, "models": models, "destination": decision.destination})
+                    if canon == "openai":
+                        headers = {}
+                        if ctx["key_bound"]:
+                            api_key = llm_endpoint.resolve_api_key(provider)
+                            if not api_key:
+                                return JSONResponse({"ok": False, "models": [], "reason": "missing_api_key"}, status_code=400)
+                            headers["Authorization"] = f"Bearer {api_key}"
+                        resp = await client.get(endpoint, headers=headers, follow_redirects=False)
+                        if resp.status_code != 200:
+                            return JSONResponse({"ok": False, "models": [], "status_code": resp.status_code}, status_code=502)
+                        data = resp.json()
+                        models = [
+                            str(m.get("id"))
+                            for m in (data.get("data") or [])
+                            if isinstance(m, dict) and m.get("id")
+                        ]
+                        return JSONResponse({"ok": True, "models": models, "destination": decision.destination})
+            except Exception as exc:
+                return JSONResponse({
+                    "ok": False,
+                    "models": [],
+                    "destination": decision.destination,
+                    "reason": f"connection_error:{type(exc).__name__}",
+                }, status_code=502)
+            return JSONResponse({"ok": False, "models": [], "reason": "discovery_not_supported"}, status_code=400)
+
         @app.get("/api/v1/settings/oob")
         async def api_get_oob_settings():
             """OOB メール受信設定を返す（パスワード生値は含めず、マスクヒントのみ）。"""
@@ -1197,6 +1356,10 @@ class MonitorServer:
                     # 選択/設定済み one-shot timeout を尊重する。空・不正値は PayloadGenerator の
                     # 正規化で既定に落ちる。
                     llm_timeout_seconds=cfg.get("llm_timeout_seconds"),
+                    # 送信ポリシー（未設定は fail closed の local_only）
+                    llm_send_policy=cfg.get("llm_send_policy"),
+                    allow_external_llm=cfg.get("allow_external_llm"),
+                    allowed_llm_endpoints=cfg.get("allowed_llm_endpoints"),
                 )
                 result = await generate_from_description(gen, description)
                 if result is None:
@@ -2555,6 +2718,57 @@ class MonitorServer:
     def _is_oob_env_active(self) -> bool:
         from wscan.oob_email import is_oob_env_set
         return is_oob_env_set()
+
+    def _llm_probe_context(self, body: dict) -> dict:
+        """接続テスト/モデル取得の判定コンテキストを作る（純粋寄り・ネットワークなし）。
+
+        ポリシーの正はサーバー側の設定（default_scan_cfg＝config/CLI/serve 既定）。リクエスト本文は
+        ポリシーを**狭める**方向にだけ効く: 送信ポリシーは弱い方、外部許可は双方 True のときだけ、
+        許可エンドポイントはサーバー許可リストとの積集合（サーバー側が空なら本文で制限を追加できる）。
+        サーバー保存の API キーは、設定済み base URL と完全一致する送信先にだけ付ける（key_bound）。
+        """
+        from wscan import llm_endpoint, llm_privacy
+        srv = self.default_scan_cfg or {}
+        rank = {"disabled": 0, "local_only": 1, "external_explicit": 2}
+        srv_mode = str(srv.get("llm_send_policy") or "local_only").strip()
+        mode_rank = rank.get(srv_mode, 0)  # 不正なサーバー設定は disabled（fail closed）
+        if "llm_send_policy" in body:
+            b = str(body.get("llm_send_policy") or "").strip()
+            mode_rank = min(mode_rank, rank.get(b, 0))
+        send_policy = next(k for k, v in rank.items() if v == mode_rank)
+        allow_external = llm_privacy.strict_true(srv.get("allow_external_llm", False))
+        if "allow_external_llm" in body:
+            allow_external = allow_external and llm_privacy.strict_true(body.get("allow_external_llm"))
+        allowed = llm_privacy.normalize_allowed_endpoints(srv.get("allowed_llm_endpoints"))
+        if "allowed_llm_endpoints" in body:
+            requested = llm_privacy.normalize_allowed_endpoints(body.get("allowed_llm_endpoints"))
+            if requested:
+                allowed = (
+                    tuple(e for e in requested if e in allowed) or (llm_privacy.INVALID_ALLOWLIST_SENTINEL,)
+                    if allowed else requested
+                )
+        provider = str(body.get("provider") or "ollama").strip()
+        ollama_url = str(body.get("ollama_url") or "http://localhost:11434").strip()
+        configured_base = str(srv.get("openai_base_url") or "").strip()
+        base_url = str(body.get("openai_base_url") or "").strip() or configured_base
+        is_openai = provider in ("openai", "openai_compatible")
+        resolved_base = llm_endpoint.resolve_instance_base(provider, base_url) if is_openai else ""
+        configured_resolved = llm_endpoint.resolve_instance_base(provider, configured_base) if is_openai else ""
+        # 判定は「実際にリクエストする URL」で行う。
+        canon = llm_endpoint.canonical_provider(provider)
+        endpoint = llm_privacy.resolve_provider_endpoint(
+            provider, openai_base_url=resolved_base, ollama_url=ollama_url)
+        if canon == "ollama":
+            endpoint = f"{ollama_url.rstrip('/')}/api/tags"
+        elif canon == "openai":
+            endpoint = llm_endpoint.models_url(resolved_base)
+        key_bound = bool(is_openai) and (
+            llm_endpoint.models_url(resolved_base) == llm_endpoint.models_url(configured_resolved)
+        )
+        policy = llm_privacy.LLMPrivacyPolicy(
+            send_policy=send_policy, allow_external_llm=allow_external, allowed_endpoints=allowed)
+        return {"provider": provider, "ollama_url": ollama_url, "endpoint": endpoint,
+                "policy": policy, "key_bound": key_bound}
 
     def _effective_oob_config(self):
         from wscan.oob_email import resolve_oob_config

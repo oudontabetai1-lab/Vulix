@@ -130,6 +130,66 @@ async def _call_llm(payload_gen, prompt: str, system: Optional[str] = None) -> O
     """
     provider = payload_gen.provider
     system = system or _SYSTEM_PROMPT
+    from . import llm_privacy
+    from .llm_client import record_llm_call
+    egress = llm_privacy.prepare_llm_egress(
+        payload_gen,
+        prompt,
+        caller="auto_config._call_llm",
+        source_categories=("note", "prompt"),
+    )
+    if not egress.allowed:
+        record_llm_call(
+            payload_gen, provider=provider, role="auto_config",
+            model=getattr(payload_gen, f"{provider}_model", "") or "",
+            timeout_seconds=0.0, elapsed_seconds=0.0,
+            status="blocked", retries=0,
+            prompt_chars=len(prompt) if isinstance(prompt, str) else None,
+            response_chars=0, caller="auto_config._call_llm",
+            destination=egress.destination,
+            sent_categories=egress.sent_categories,
+            redaction_counts=egress.redaction_counts,
+            privacy_decision="blocked",
+            privacy_reason=egress.reason,
+        )
+        return None
+    prompt = egress.sanitized_prompt
+    # 呼び出し側が渡す system も外部由来テキストを含みうるため prompt と同じ sanitize を通す
+    # （既定の固定 system は送信前処理不要）。
+    if system is not _SYSTEM_PROMPT:
+        sys_res = llm_privacy.sanitize_for_llm(system, ref_store=getattr(payload_gen, "privacy_ref_store", None))
+        if sys_res.blocked:
+            record_llm_call(
+                payload_gen, provider=provider, role="auto_config",
+                model=getattr(payload_gen, f"{provider}_model", "") or "",
+                timeout_seconds=0.0, elapsed_seconds=0.0, status="blocked", retries=0,
+                prompt_chars=len(prompt), response_chars=0, caller="auto_config._call_llm",
+                destination=egress.destination, sent_categories=egress.sent_categories,
+                redaction_counts=sys_res.redaction_counts,
+                privacy_decision="blocked", privacy_reason=sys_res.block_reason,
+            )
+            llm_privacy.note_egress_block(payload_gen, sys_res.block_reason, "auto_config._call_llm")
+            return None
+        system = sys_res.sanitized_text
+    import time as _time
+    _t0 = _time.monotonic()
+    text = await _dispatch_llm(payload_gen, provider, system, prompt)
+    record_llm_call(
+        payload_gen, provider=provider, role="auto_config",
+        model=getattr(payload_gen, f"{provider}_model", "") or "",
+        timeout_seconds=float(getattr(payload_gen, "llm_timeout_seconds", 60.0) or 60.0),
+        elapsed_seconds=_time.monotonic() - _t0,
+        status="ok" if text else "error", retries=0,
+        prompt_chars=len(prompt), response_chars=len(text or ""), caller="auto_config._call_llm",
+        destination=egress.destination, sent_categories=egress.sent_categories,
+        redaction_counts=egress.redaction_counts, privacy_decision="allowed",
+        output=text,
+    )
+    return text
+
+
+async def _dispatch_llm(payload_gen, provider: str, system: str, prompt: str) -> Optional[str]:
+    """送信前処理済みの system/prompt を provider へ送る（ゲート通過後だけ呼ぶ）。"""
     # auto-config も one-shot 呼び出し。固定 60s ではなく設定済み one-shot timeout を使う
     # （--llm-timeout / config を尊重）。
     _to = float(getattr(payload_gen, "llm_timeout_seconds", 60.0) or 60.0)
@@ -207,7 +267,7 @@ async def _call_llm(payload_gen, prompt: str, system: Optional[str] = None) -> O
                 if resp.status_code == 200:
                     return resp.json().get("response", "")
     except Exception as e:
-        console.print(f"  [yellow][AutoConfig] LLM エラー: {e}[/yellow]")
+        console.print(f"  [yellow][AutoConfig] LLM エラー: {type(e).__name__}[/yellow]")
     return None
 
 

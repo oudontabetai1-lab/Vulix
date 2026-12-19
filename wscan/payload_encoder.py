@@ -347,7 +347,7 @@ ENCODING_EXAMPLES: dict[str, str] = {
         '  %3Cscript%3Ealert(1)%3C/script%3E  (URL encoded)\n'
         '  &#60;script&#62;alert(1)&#60;/script&#62;  (HTML decimal)\n'
         '  <img src=x onerror=\\x61lert(1)>  (JS hex in event handler)\n'
-        '  <scr\x00ipt>alert(1)</scr\x00ipt>  (null byte in tag)\n'
+        '  <scr\\x00ipt>alert(1)</scr\\x00ipt>  (null byte in tag)\n'
     ),
     'sqli': (
         "## Encoding Techniques for SQLi WAF Bypass\n"
