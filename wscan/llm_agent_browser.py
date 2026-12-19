@@ -405,13 +405,14 @@ EXCLUDED_BROWSER_USE_ACTIONS: tuple[str, ...] = (
     "save_as_pdf",
 )
 
-# Profile capability manifest: browser safety actions are governed by the scope
-# policy above; this manifest controls optional Agent tools exposed to the LLM.
-# Profile ごとの任意 tool。scope/auth/secret/audit の安全ガードは常に別管理。
-_OPTIONAL_AGENT_TOOLS = frozenset({
+# Profile ごとの任意 tool manifest。scope/auth/secret/audit の安全ガードは常に別管理。
+_GROUNDING_AGENT_TOOLS = frozenset({
     "confirm_injection", "analyze_js_dataflow", "get_bypass_variants", "fingerprint_tech",
+})
+_SCANNER_AGENT_TOOLS = frozenset({
     "list_scanner_capabilities", "schedule_scanner", "run_scanner_work", "verify_hypothesis",
 })
+_OPTIONAL_AGENT_TOOLS = _GROUNDING_AGENT_TOOLS | _SCANNER_AGENT_TOOLS
 RUNTIME_PROFILE_CAPABILITIES: dict[str, frozenset[str]] = {
     "minimal": frozenset(),
     "standard": _OPTIONAL_AGENT_TOOLS,
@@ -919,7 +920,7 @@ def _finding_from_checkpoint(data: dict) -> AgentFinding:
     fields = {
         "check_type", "severity", "url", "field_name", "payload", "evidence",
         "source", "agent_verified", "dynamic_verified", "deterministic_confirmed",
-        "grounding_confirmed",
+        "grounding_confirmed", "run_id", "episode_id", "correlation_id",
     }
     return AgentFinding(**{key: value for key, value in data.items() if key in fields})
 
@@ -1119,8 +1120,11 @@ class AgentBrowserScanner:
         )
 
     def _maybe_register_grounding_tools(self, controller) -> None:
-        """grounding_tools 有効時だけ決定論ツールを Controller へ登録する。"""
+        """grounding_tools 有効かつ profile 許可時だけ決定論ツールを Controller へ登録する。"""
         if not self.grounding_tools:
+            return
+        allowed = RUNTIME_PROFILE_CAPABILITIES[self.runtime_profile]
+        if not (_GROUNDING_AGENT_TOOLS & allowed):
             return
         from wscan.agent_grounding_tools import (
             GroundingDispatcher,
@@ -1132,14 +1136,20 @@ class AgentBrowserScanner:
             on_result=self._record_grounding_result,
         )
 
-    def _apply_capability_manifest(self, controller) -> None:
-        """Profile で許可されない任意 tool を Agent の登録集合から除く。"""
+    def _allowed_action_names(self) -> frozenset[str]:
+        """現在の Runtime Profile で実行を許可する action 名の集合。"""
         allowed = RUNTIME_PROFILE_CAPABILITIES[self.runtime_profile]
-        if allowed is None:
-            return
+        return (ALLOWED_AGENT_ACTIONS - _OPTIONAL_AGENT_TOOLS) | allowed
+
+    def _apply_capability_manifest(self, controller) -> None:
+        """Profile で許可されない任意 tool を Agent の登録集合から除き、残存時は fail-closed。"""
+        allowed = RUNTIME_PROFILE_CAPABILITIES[self.runtime_profile]
+        disallowed = _OPTIONAL_AGENT_TOOLS - allowed
         actions = controller.registry.registry.actions
-        for name in _OPTIONAL_AGENT_TOOLS - allowed:
+        for name in disallowed:
             actions.pop(name, None)
+        if any(name in actions for name in disallowed):
+            raise RuntimeError("Agent capability manifest could not be enforced")
 
     def _registered_tool_names(self) -> tuple[str, ...]:
         """Runtime Profile と harness の有無で実際に Controller へ登録する tool 名。"""
@@ -1230,6 +1240,7 @@ class AgentBrowserScanner:
             evidence_refs=tuple(work.evidence_ids),
             detail=error,
             run_id=str(harness.state.run_id or ""),
+            correlation_id=str(work.correlation_id or work.work_id),
         ))
         self._remember_episode(work, outcome)
 
@@ -1326,7 +1337,10 @@ class AgentBrowserScanner:
         一致した記録だけを加点注記用に保持する。"""
         if self._harness is not None:
             invocation = self._harness.record_tool_invocation(
-                tool_name, args, episode_id=self._active_episode_id,
+                tool_name,
+                args,
+                episode_id=self._active_episode_id,
+                correlation_id=self._active_correlation_id,
             )
             self._harness.record_tool_result(
                 invocation, getattr(result, "status", ""), reason=str(getattr(result, "error", "") or ""),
@@ -2448,7 +2462,8 @@ class AgentBrowserScanner:
                 agent_kwargs["register_should_stop_callback"] = self._harness_should_stop
                 from wscan.agent_scanner_tools import AgentScannerTools
                 self._scanner_tools = AgentScannerTools(self, self._harness)
-                self._scanner_tools.register_controller_actions(controller)
+                if _SCANNER_AGENT_TOOLS & RUNTIME_PROFILE_CAPABILITIES[self.runtime_profile]:
+                    self._scanner_tools.register_controller_actions(controller)
             self._apply_capability_manifest(controller)
 
             # 通常実行でも CDP Fetch を必ず使うため、guard 対応 BrowserSession に固定する。
@@ -3706,6 +3721,7 @@ class AgentBrowserScanner:
                 planted_secrets=secrets,
                 scope_policy=policy,
                 current_url=current_url,
+                allowed_tools=self._allowed_action_names(),
             )
             filtered_actions, blocked_count = result
             if blocked_count:
@@ -3727,6 +3743,8 @@ class AgentBrowserScanner:
                         self._harness.record_dispatch_event(
                             event_type="authorization_decision",
                             tool_name=action_name,
+                            episode_id=self._active_episode_id,
+                            correlation_id=self._active_correlation_id,
                             allowed=False,
                             reason=reason,
                         )
@@ -3759,6 +3777,7 @@ class AgentBrowserScanner:
                     executed_actions=(),
                     blocked_count=locals().get("blocked_count", 0),
                     page_state=_page_state_fingerprint(state),
+                    correlation_id=self._active_correlation_id,
                 )
             except Exception:
                 pass

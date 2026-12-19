@@ -479,6 +479,7 @@ class ToolInvocation:
     arguments: dict
     episode_id: str = ""
     correlation_id: str = ""
+    run_id: str = ""
 
     def to_dict(self) -> dict:
         return {"kind": "invocation", **asdict(self)}
@@ -512,6 +513,7 @@ class EpisodeOutcome:
     evidence_refs: tuple[str, ...] = ()
     detail: str = ""
     run_id: str = ""
+    correlation_id: str = ""
 
     def to_dict(self) -> dict:
         data = asdict(self)
@@ -533,6 +535,7 @@ class EpisodeOutcome:
             evidence_refs=tuple(str(x) for x in data.get("evidence_refs", ()) or ()),
             detail=str(data.get("detail", "")),
             run_id=str(data.get("run_id", "")),
+            correlation_id=str(data.get("correlation_id", "")),
         )
 
 
@@ -1758,6 +1761,7 @@ class AgentHarness:
             arguments=self._sanitize_value(dict(arguments or {})),
             episode_id=str(episode_id or ""),
             correlation_id=str(correlation_id or ""),
+            run_id=str(getattr(self.state, "run_id", "") or ""),
         )
         self._append_jsonl(self.tool_calls_path, invocation.to_dict())
         return invocation
@@ -1792,8 +1796,9 @@ class AgentHarness:
 
     def record_episode_outcome(self, outcome: EpisodeOutcome) -> EpisodeOutcome:
         data = outcome.to_dict()
-        # Legacy callers may omit run_id; bind it when persisting the outcome.
+        # 旧呼び出し元が省略した ID を永続化時に補完する
         data["run_id"] = str(data.get("run_id") or self.state.run_id or "")
+        data["correlation_id"] = str(data.get("correlation_id") or data.get("work_id") or "")
         # 伏せてから切り詰める（先に切ると境界をまたぐ秘密が一致せず一部が残る）
         data["detail"] = self._sanitize_value(data["detail"])[:200]
         self.state.episode_outcomes.append(data)

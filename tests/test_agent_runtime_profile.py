@@ -15,7 +15,7 @@ from unittest.mock import patch
 import pytest
 
 import main
-from wscan.agent_engine import AgentEngine
+from wscan.agent_engine import AgentEngine, _convert_agent_findings
 from wscan.agent_harness import (
     AgentHarness,
     AgentRole,
@@ -34,7 +34,15 @@ from wscan.agent_harness import (
     unsettled_episodes,
 )
 from wscan.agent_scanner_tools import AgentScannerTools
-from wscan.llm_agent_browser import AgentBrowserScanner
+from wscan.llm_agent_browser import (
+    AgentBrowserScanner,
+    AgentFinding,
+    RUNTIME_PROFILE_CAPABILITIES,
+    _OPTIONAL_AGENT_TOOLS,
+    _build_agent_controller,
+    _finding_from_checkpoint,
+    filter_probe_actions,
+)
 from tests.fixtures.agent_eval_fake import FakeController
 
 
@@ -120,6 +128,44 @@ def test_runtime_profile_capability_manifest_filters_registered_tools(profile, e
     assert ("schedule_scanner" in actions) is expected
     assert "navigate" in actions  # Profile filtering does not weaken browser scope controls.
     assert bool(scanner._registered_tool_names()) is expected
+    allowed_actions = scanner._allowed_action_names()
+    assert ("confirm_injection" in allowed_actions) is expected
+    assert ("schedule_scanner" in allowed_actions) is expected
+    filtered_actions, blocked = filter_probe_actions(
+        [{"schedule_scanner": {"injection_point_id": "p1", "check": "xss"}}],
+        allow_mutation=True,
+        allowed_tools=allowed_actions,
+    )
+    assert (len(filtered_actions) == 1 and blocked == 0) is expected
+
+
+@pytest.mark.parametrize("profile, expected", [
+    ("minimal", False),
+    ("standard", True),
+    ("experimental", True),
+])
+def test_real_controller_respects_runtime_profile_capability_manifest(tmp_path, profile, expected):
+    try:
+        from browser_use import Controller
+    except Exception:
+        pytest.skip("browser-use unavailable")
+    scanner = AgentBrowserScanner(
+        "http://fixture.test/", grounding_tools=True, runtime_profile=profile,
+    )
+    harness = AgentHarness(tmp_path, _spec(profile=profile))
+    scanner._harness = harness
+    controller = _build_agent_controller(Controller)
+    scanner._maybe_register_grounding_tools(controller)
+    scanner_tools = AgentScannerTools(scanner, harness)
+    if RUNTIME_PROFILE_CAPABILITIES[profile]:
+        scanner_tools.register_controller_actions(controller)
+    scanner._apply_capability_manifest(controller)
+    registered_optional = set(controller.registry.registry.actions) & _OPTIONAL_AGENT_TOOLS
+    if expected:
+        assert registered_optional == _OPTIONAL_AGENT_TOOLS
+    else:
+        assert registered_optional == set()
+    assert "navigate" in controller.registry.registry.actions
 
 
 def test_resume_rejects_a_different_profile(tmp_path):
@@ -318,8 +364,16 @@ def test_episode_outcomes_survive_resume_and_old_checkpoints_load(tmp_path):
         detail="token s3cr3t",
     ))
     resumed = AgentHarness(tmp_path, _spec(), resume=True)
-    assert EpisodeOutcome.from_dict(resumed.state.episode_outcomes[0]).reason is EpisodeEndReason.ERROR
-    assert EpisodeOutcome.from_dict(resumed.state.episode_outcomes[0]).run_id == harness.state.run_id
+    loaded = EpisodeOutcome.from_dict(resumed.state.episode_outcomes[0])
+    assert loaded.reason is EpisodeEndReason.ERROR
+    assert loaded.run_id == harness.state.run_id
+    assert loaded.correlation_id == work_id
+    # 旧 agent_state.json（episode_outcomes / run_id / correlation_id なし）もそのまま読める
+    legacy_outcome = dict(resumed.state.episode_outcomes[0])
+    legacy_outcome.pop("run_id", None)
+    legacy_outcome.pop("correlation_id", None)
+    assert EpisodeOutcome.from_dict(legacy_outcome).run_id == ""
+    assert EpisodeOutcome.from_dict(legacy_outcome).correlation_id == ""
     legacy = resumed.state.to_dict()
     legacy.pop("episode_outcomes")
     assert AgentRunState.from_dict(legacy).episode_outcomes == []
@@ -332,13 +386,65 @@ def test_tool_result_retains_run_episode_and_correlation_ids(tmp_path):
     )
     result = harness.record_tool_result(invocation, "executed")
 
+    assert invocation.run_id == harness.state.run_id
     assert result.invocation_id == invocation.invocation_id
     assert result.episode_id == "work-1:1"
     assert result.correlation_id == "work-1"
     assert result.run_id == harness.state.run_id
     records = [json.loads(line) for line in (tmp_path / "agent_tool_calls.jsonl").read_text().splitlines()]
+    assert [row["kind"] for row in records[-2:]] == ["invocation", "result"]
+    assert records[-2]["run_id"] == harness.state.run_id
+    assert records[-2]["episode_id"] == "work-1:1"
+    assert records[-2]["correlation_id"] == "work-1"
     assert records[-1]["invocation_id"] == invocation.invocation_id
     assert records[-1]["run_id"] == harness.state.run_id
+    assert records[-1]["episode_id"] == "work-1:1"
+    assert records[-1]["correlation_id"] == "work-1"
+
+
+def test_correlation_ids_propagate_through_findings_and_grounding(tmp_path):
+    harness = AgentHarness(tmp_path, _spec())
+    scanner = AgentBrowserScanner("http://fixture.test/", runtime_profile="standard")
+    scanner._harness = harness
+    scanner._active_episode_id = "work-1:1"
+    scanner._active_correlation_id = "work-1"
+    scanner._record_grounding_result(
+        "confirm_injection", {"url": "http://fixture.test/q", "check_type": "xss"},
+        SimpleNamespace(status="no_match", error=""),
+    )
+    tool_rows = [json.loads(line) for line in (tmp_path / "agent_tool_calls.jsonl").read_text().splitlines()]
+    assert all(
+        (row["run_id"], row["episode_id"], row["correlation_id"])
+        == (harness.state.run_id, "work-1:1", "work-1")
+        for row in tool_rows
+    )
+
+    tools = AgentScannerTools(scanner, harness)
+    wrapped = tools.wrap_tool_output({"status": "ok"}, tool_name="list_scanner_capabilities")
+    assert wrapped.tool_result.correlation_id == "work-1"
+    assert wrapped.tool_result.run_id == harness.state.run_id
+
+    raw = AgentFinding(
+        check_type="xss", severity="high", url="http://fixture.test/xss",
+        field_name="q", payload="<x>", evidence="reflected",
+        run_id=harness.state.run_id, episode_id="work-1:1", correlation_id="work-1",
+    )
+    restored = _finding_from_checkpoint(raw.to_dict())
+    assert (restored.run_id, restored.episode_id, restored.correlation_id) == (
+        harness.state.run_id, "work-1:1", "work-1",
+    )
+    # 旧 checkpoint 形式（correlation ID なし）も互換読込できる
+    legacy_dict = raw.to_dict()
+    for key in ("run_id", "episode_id", "correlation_id"):
+        legacy_dict.pop(key)
+    legacy_finding = _finding_from_checkpoint(legacy_dict)
+    assert (legacy_finding.run_id, legacy_finding.episode_id, legacy_finding.correlation_id) == ("", "", "")
+
+    converted = _convert_agent_findings([restored])[0]
+    assert converted.source == "agent"
+    assert converted.evidence_details["run_id"] == harness.state.run_id
+    assert converted.evidence_details["episode_id"] == "work-1:1"
+    assert converted.evidence_details["correlation_id"] == "work-1"
 
 
 def test_episode_error_detail_is_redacted_before_truncation(tmp_path):

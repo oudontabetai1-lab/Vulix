@@ -33,17 +33,15 @@ tests/test_agent_browser_cancellation.py # excluded from required CI selection
 tests/test_agent_browser_lifecycle.py # excluded from required CI selection
 tests/test_agent_eval_emitters.py # excluded from required CI selection
 tests/test_agent_eval_runner.py # excluded from required CI selection
-tests/test_agent_failure_integrity.py # excluded from required CI selection
-tests/test_agent_finding_source.py # excluded from required CI selection
+tests/test_agent_failure_integrity.py # excluded from required CI selection; uses synthetic ASGI/server transport patterns
 tests/test_agent_headers.py # excluded from required CI selection
 tests/test_agent_hybrid_auth_propagation.py # excluded from required CI selection
-tests/test_agent_jit_context.py # excluded from required CI selection
+tests/test_agent_jit_context.py # excluded from required CI selection; imports agent_replay fixture module
 tests/test_agent_lab_fixture.py # excluded from required CI selection
 tests/test_agent_proxy.py # excluded from required CI selection
-tests/test_agent_runtime_injection_boundary.py # excluded from required CI selection
 tests/test_agent_profile_ab.py # deterministic but imports the attack fixture; run in dedicated Agent A/B command
 tests/test_agent_browser_chromium_e2e.py # opt-in WSCAN_E2E=1; launches Chromium and the vulnerable/safe attack fixture with a fake model
-tests/test_agent_scanner_tools.py # excluded from required CI selection
+tests/test_agent_scanner_tools.py # excluded from required CI selection; imports the vulnerable/safe attack fixture module
 tests/test_agent_vision.py # excluded from required CI selection
 tests/test_all_checks_cli.py # excluded from required CI selection
 tests/test_api_first_planner.py # excluded from required CI selection
@@ -98,7 +96,6 @@ tests/test_confirmed_nondialog_reproduced.py # excluded from required CI selecti
 tests/test_content_provenance_guard.py # pure synthetic provenance/guard tests; required focused suite runs separately
 tests/test_probe_evidence_ledger.py # pure synthetic append-only evidence/artifact/grounding tests; required focused suite runs separately
 tests/test_schema_versioning.py # pure synthetic schema registry, migration, rollback, and compatibility contract tests run separately
-tests/test_agent_experience_memory.py # pure synthetic three-tier memory, redaction, retrieval, lifecycle, and provenance tests run separately
 tests/test_runtime_scope_sentinel.py # pure synthetic runtime scope boundary tests; required focused suite runs separately
 tests/test_plugin_sdk.py # pure synthetic plugin contract and runtime boundary tests run separately
 tests/test_context_mutator.py # excluded from required CI selection

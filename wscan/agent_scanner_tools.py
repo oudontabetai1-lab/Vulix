@@ -1846,8 +1846,11 @@ class AgentScannerTools:
         except Exception:
             raw_text = str(result)
         state = getattr(getattr(self, "harness", None), "state", None)
-        corr = str(correlation_id or (state and getattr(state, "run_id", "")) or "")
         scanner = getattr(self, "scanner", None)
+        active_corr = str(getattr(scanner, "_active_correlation_id", "") or "")
+        if active_corr == "legacy":
+            active_corr = ""
+        corr = str(correlation_id or active_corr or (state and getattr(state, "run_id", "")) or "")
         origin = str((scanner and getattr(scanner, "target_url", "")) or "")
         envelope = wrap_untrusted_observation(
             raw_text,
