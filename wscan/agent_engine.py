@@ -104,19 +104,23 @@ def _convert_agent_findings(agent_findings: list) -> list:
     """Agent 独自形式の Finding を共通レポート形式へ変換する。"""
     from wscan.scanners.base import Finding
 
-    return [
-        Finding(
+    converted = []
+    for af in agent_findings:
+        details: dict = AgentEvidenceDetails(
+            agent_dynamic_reproduced=bool(getattr(af, "dynamic_verified", False))
+        )
+        for key in ("run_id", "episode_id", "correlation_id"):
+            value = str(getattr(af, key, "") or "")
+            if value:
+                details[key] = value
+        converted.append(Finding(
             check_type=af.check_type,
             severity=af.severity,
             url=af.url,
             field_name=af.field_name,
             payload=af.payload,
             evidence=af.evidence,
-            evidence_details=AgentEvidenceDetails(
-                agent_dynamic_reproduced=bool(
-                    getattr(af, "dynamic_verified", False)
-                )
-            ),
+            evidence_details=details,
             verification_note=(
                 "Deterministic scanner reproduced the hypothesis and verify_finding returned true."
                 if getattr(af, "deterministic_confirmed", False)
@@ -132,9 +136,8 @@ def _convert_agent_findings(agent_findings: list) -> list:
             agent_verified=getattr(af, "agent_verified", False),
             confidence=("confirmed" if getattr(af, "deterministic_confirmed", False) else "tentative"),
             verification_state=("reproduced" if getattr(af, "deterministic_confirmed", False) else "assumed"),
-        )
-        for af in agent_findings
-    ]
+        ))
+    return converted
 
 
 class AgentEngine:

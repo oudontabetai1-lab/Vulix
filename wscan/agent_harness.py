@@ -479,6 +479,7 @@ class ToolInvocation:
     arguments: dict
     episode_id: str = ""
     correlation_id: str = ""
+    run_id: str = ""
 
     def to_dict(self) -> dict:
         return {"kind": "invocation", **asdict(self)}
@@ -492,6 +493,9 @@ class ToolResult:
     status: OutcomeStatus
     reason: str = ""
     evidence_refs: tuple[str, ...] = ()
+    episode_id: str = ""
+    correlation_id: str = ""
+    run_id: str = ""
 
     def to_dict(self) -> dict:
         return {"kind": "result", **asdict(self), "status": self.status.value}
@@ -508,6 +512,8 @@ class EpisodeOutcome:
     step_budget: int = 0
     evidence_refs: tuple[str, ...] = ()
     detail: str = ""
+    run_id: str = ""
+    correlation_id: str = ""
 
     def to_dict(self) -> dict:
         data = asdict(self)
@@ -528,6 +534,8 @@ class EpisodeOutcome:
             step_budget=int(data.get("step_budget", 0) or 0),
             evidence_refs=tuple(str(x) for x in data.get("evidence_refs", ()) or ()),
             detail=str(data.get("detail", "")),
+            run_id=str(data.get("run_id", "")),
+            correlation_id=str(data.get("correlation_id", "")),
         )
 
 
@@ -1753,6 +1761,7 @@ class AgentHarness:
             arguments=self._sanitize_value(dict(arguments or {})),
             episode_id=str(episode_id or ""),
             correlation_id=str(correlation_id or ""),
+            run_id=str(getattr(self.state, "run_id", "") or ""),
         )
         self._append_jsonl(self.tool_calls_path, invocation.to_dict())
         return invocation
@@ -1767,6 +1776,9 @@ class AgentHarness:
             status=tool_outcome_status(raw_status),
             reason=self._sanitize_value(str(reason or "")),
             evidence_refs=tuple(str(x) for x in evidence_refs if str(x)),
+            episode_id=invocation.episode_id,
+            correlation_id=invocation.correlation_id,
+            run_id=str(getattr(self.state, "run_id", "") or ""),
         )
         self._append_jsonl(self.tool_calls_path, result.to_dict())
         # 経験記憶用に episode ごとの「tool:status」を保持する（process 内のみ・上限付き）
@@ -1784,6 +1796,9 @@ class AgentHarness:
 
     def record_episode_outcome(self, outcome: EpisodeOutcome) -> EpisodeOutcome:
         data = outcome.to_dict()
+        # 旧呼び出し元が省略した ID を永続化時に補完する
+        data["run_id"] = str(data.get("run_id") or self.state.run_id or "")
+        data["correlation_id"] = str(data.get("correlation_id") or data.get("work_id") or "")
         # 伏せてから切り詰める（先に切ると境界をまたぐ秘密が一致せず一部が残る）
         data["detail"] = self._sanitize_value(data["detail"])[:200]
         self.state.episode_outcomes.append(data)

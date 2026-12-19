@@ -311,10 +311,10 @@ URL を指定した呼び出しは Agent のスコープで再確認し、対象
 | profile | 決定論確認ツール・JIT コンテキスト・情報利得の観測・経験記憶 | 最大ステップ |
 |---|---|---|
 | `standard`（既定） | 各機能フラグの設定どおり | 設定どおり |
-| `minimal` | すべて無効 | 50 まで |
+| `minimal` | すべて無効。Agent に公開する任意の grounding / scanner tool は capability manifest で登録対象から外す | 50 まで |
 | `experimental` | すべて有効 | 設定どおり |
 
-- scope・認証・秘密情報・証跡のガードと、決定論 scanner ツールは、どの profile でも同じです。
+- scope・認証・秘密情報・証跡のガードは、どの profile でも同じです。`standard` と `experimental` の tool 登録は従来どおりで、`minimal` は任意 tool を LLM に公開しません。
 - 設定ファイルでは `agent_runtime_profile`、CLI では `agent --runtime-profile` で指定します。未知の値は入力エラーです。
 - 再開（`--resume`）するときは、元の run と同じ profile を指定してください。
 

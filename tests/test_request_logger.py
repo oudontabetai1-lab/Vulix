@@ -184,6 +184,17 @@ class CountExistingRecordsTests(unittest.TestCase):
 
 
 class UnterminatedTailTests(unittest.TestCase):
+    def test_llm_audit_record_keeps_agent_correlation_ids(self):
+        with tempfile.TemporaryDirectory() as d:
+            logger = RequestLogger(d)
+            logger.log_llm_call(
+                provider="ollama", status="ok", run_id="run-1",
+                episode_id="work-1:1", correlation_id="work-1",
+            )
+            row = _read_jsonl(Path(d) / "llm_calls.jsonl")[0]
+            self.assertEqual((row["run_id"], row["episode_id"], row["correlation_id"]),
+                             ("run-1", "work-1:1", "work-1"))
+
     def test_append_after_unterminated_tail_stays_valid_jsonl(self):
         # 改行無しで終わる再利用ファイルへの追記が前行と連結しない。
         for tail in (b'{"a": 1}', b'{"b": "\xe3\x81'):
