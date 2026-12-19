@@ -70,6 +70,26 @@
     if (el.title !== tooltip) el.title = tooltip;
   }
 
+  // 再同期の押下から、この時間は「再同期中」と表示して連打を防ぐ。
+  const RESYNC_PENDING_MS = 10000;
+  let resyncRequestedAt = 0;
+
+  // 再同期は配信元(Monitor)の再接続で行う。再接続すると scan_snapshot が届き、値を置き換える。
+  function requestResync() {
+    if (resyncRequestedAt && Date.now() - resyncRequestedAt < RESYNC_PENDING_MS) return;
+    resyncRequestedAt = Date.now();
+    const stream = monitor && monitor.contentWindow && monitor.contentWindow._eventStream;
+    if (stream && typeof stream.reconnect === 'function') stream.reconnect();
+    else if (monitor && !monitor.getAttribute('src')) monitor.src = '/monitor';
+    const notice = context.querySelector('.scan-stale-notice');
+    if (notice) notice.textContent = '再同期を要求しました。最新の値を取得しています';
+    refreshStreamBadges();
+  }
+  context.addEventListener('click', (event) => {
+    const target = event.target && event.target.closest && event.target.closest('.scan-resync-btn');
+    if (target) requestResync();
+  });
+
   function refreshStreamBadges() {
     if (!barView) return;
     // 最終受信時刻は、受信中の scan と表示中の scan が一致する場合だけ使う。
@@ -86,6 +106,23 @@
     const notice = context.querySelector('.scan-stale-notice');
     const noticeText = derived.reason === 'no_recent_event' ? `表示が古くなっています: ${FRESHNESS_REASONS.no_recent_event}` : '';
     if (notice && notice.textContent !== noticeText) notice.textContent = noticeText;
+    // 古い値は確定に見せない。バーに印を付け、再同期の操作を出す。
+    const prompt = presentation.deriveResyncPrompt({ freshness: derived.freshness, reason: derived.reason, connection });
+    const bar = context.querySelector('.scan-status-bar');
+    if (bar) {
+      if (prompt.show) bar.dataset.stale = 'true';
+      else delete bar.dataset.stale;
+    }
+    if (!prompt.show) resyncRequestedAt = 0;
+    const resync = context.querySelector('.scan-resync-btn');
+    if (resync) {
+      const pending = prompt.show && resyncRequestedAt > 0 && Date.now() - resyncRequestedAt < RESYNC_PENDING_MS;
+      const text = pending ? '↻ 再同期中…' : '↻ 再同期（表示値は未確定）';
+      if (resync.hidden !== !prompt.show) resync.hidden = !prompt.show;
+      if (resync.textContent !== text) resync.textContent = text;
+      if (resync.getAttribute('aria-disabled') !== String(pending)) resync.setAttribute('aria-disabled', String(pending));
+      if (resync.title !== prompt.note) resync.title = prompt.note;
+    }
     const time = context.querySelector('.scan-updated-at');
     if (!time) return;
     const text = lastEventAt
@@ -346,7 +383,7 @@
   }
 
   // 中身を refreshStreamBadges() が管理する要素と、listener を持つ説明ボタンはそのまま残す。
-  const KEPT = ['scan-conn-badge', 'scan-freshness-badge', 'scan-updated-at', 'scan-stale-notice', 'setup-check-info'];
+  const KEPT = ['scan-conn-badge', 'scan-freshness-badge', 'scan-updated-at', 'scan-stale-notice', 'scan-resync-btn', 'setup-check-info'];
 
   // 表示中のバーを next に合わせる。ノードを残すので、フォーカスと読み上げが無関係な更新で動かない。
   function patchElement(current, next) {
@@ -451,7 +488,10 @@
         Object.assign({}, currentScanStatus || {}, {
           status: rawStatus,
           connection: streamInfo && streamInfo.connection ? streamInfo.connection : 'connected',
-          freshness: state.freshness || (currentScanStatus && currentScanStatus.freshness) || 'fresh',
+          // 未指定のときは 'fresh' と決めつけず、接続と最終受信時刻から導く。
+          freshness: state.freshness || (currentScanStatus && currentScanStatus.freshness) || presentation.deriveFreshness({
+            execState, connection: streamInfo.connection,
+            lastEventAt: streamInfo.scanId === scanId ? streamInfo.lastEventAt : null, now: Date.now() }).freshness,
         })
       );
       bar.setAttribute('data-canonical-progress-mode', canonical.mode);
@@ -525,6 +565,13 @@
     const staleNotice = document.createElement('span');
     staleNotice.className = 'scan-stale-notice';
     meta.appendChild(staleNotice);
+    // 表示の有無と文言は refreshStreamBadges() が決める。押下は #scanContext への委譲で受ける。
+    const resyncBtn = document.createElement('button');
+    resyncBtn.type = 'button';
+    resyncBtn.className = 'scan-resync-btn';
+    resyncBtn.setAttribute('data-testid', 'scan-resync-btn');
+    resyncBtn.hidden = true;
+    meta.appendChild(resyncBtn);
 
     // State badge
     const stateBadge = document.createElement('span');

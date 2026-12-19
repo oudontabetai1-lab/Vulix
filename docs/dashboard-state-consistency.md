@@ -55,3 +55,49 @@ idle ──(beginRequest)──► start_requested ──┬──(accept + vali
 3. **Monotonicity**: Events with `sequence <= lastSequence` or `planVersion < currentPlanVersion` are dropped (`droppedOutOfOrder`), ensuring progress and phase state never roll backward.
 4. **Bounded Event-ID Deduplication**: Seen `eventId` / `event_id` tokens are tracked in a bounded FIFO window (default `512` entries). Retried or duplicate worker emissions are dropped (`droppedDuplicate`) so requests, probes, and findings are never double-counted.
 5. **Gap Detection & Atomic Snapshot Resync**: When `sequence > lastSequence + 1` (or `sequence > 1` on initial stream without prior cursor), the guard sets `needsResync = true` (`action: 'resync_required'` / `reconnect_on_gap`) without advancing `lastSequence`. Applying `scan_snapshot` via `applySnapshot(snapshot)` atomically replaces `activeScanId`, `lastSequence`, `planVersion`, activity counters, and deduplication state while clearing `needsResync`, leaving zero residue from previous scans.
+
+---
+
+## 4. Per-Screen Display ↔ Truth-Source Map
+
+Every `/app` screen that is opened with `?scan=<id>` also shows the shared status bar (`#scanContext`). The bar is the only place that renders live execution state, phase, progress, ETA, connection and freshness, so those values cannot diverge between screens. The screen bodies below are REST snapshots taken when the screen mounts (or when the user presses the screen's refresh button).
+
+| Screen | Displayed value | Truth source | Update trigger | Stale / not-final handling |
+|---|---|---|---|---|
+| **All screens with a scan** (status bar) | scan id, execution state, phase, progress %, plan basis (`processed n / total unit`), ETA, connection, freshness, last update | WS `scan_snapshot` + live events inside the Monitor iframe → `vulix:scan-context` postMessage (`publishAppScanContext`) | every accepted event; freshness re-evaluated every 2 s | `deriveFreshness` → `stale` when disconnected or no event for 30 s; then `deriveResyncPrompt` marks the bar `data-stale="true"` (progress/phase/ETA rendered as not final) and shows the **↻ 再同期** button. Not offered for `auth_required` (re-login is needed) or terminal `snapshot`. |
+| **Portal** | current scan status / id / target | `GET /api/v1/scan/status` | mount, **更新** button | shows `HH:MM:SS 時点の値`; when the scan is running, adds that the value is re-fetched with 更新 |
+| **Portal / History** | scan rows: id, start time, target, findings count, status | `GET /api/v1/scans` (`scans[].findings_count`, `partial`, `status`) | mount, 更新 button | same fetched-at note; counts of running/partial scans carry `件（実行中・途中）` / `件（途中）`; missing counts show `未取得` (never `0`) |
+| **Monitor** | event log, URL list, findings panel, carrier coverage | WS events after `createMonotonicScanStateGuard` / `CursorProjection` (dedupe, cross-scan drop, gap → resync) | each event | sequence gap → `reconnect_on_gap` → fresh `scan_snapshot` replaces state atomically |
+| **Findings** | finding list, count, severity, verification state | `GET /api/v1/scans/<id>/findings` | mount, ↻ 更新 | REST snapshot; while the scan runs, the status bar carries freshness and resync |
+| **Crawl** | crawl graph, completeness (`complete` / `partial` / `unknown`) | `GET /api/v1/scans/<id>/crawl-graph` (or `/api/v1/scan/crawl-graph` for the live scan) | mount, 更新 | completeness is shown as crawl completeness, never as scan completion |
+| **Traffic** | request rows (latest 500) | `GET /api/v1/scans/<id>/traffic?limit=500` | mount | bounded window; not a total request count |
+| **Agent Skills** | skill catalogue, capability manifest | `GET /api/agent-skills`, `GET /api/capability-manifest` | mount | static declarations; never shown as runtime coverage |
+| **Settings** | saved and effective settings | `GET /api/v1/settings`, `/api/v1/settings/effective` | mount, ↻ 更新 | not scan state |
+
+### 4.1 Shared definitions
+
+These definitions are shared by every screen and are checked by `tests/test_ui_cross_screen_contract.py`:
+
+- **requests** – accepted `request` events (deduplicated by `event_id`), or `requests_count` from the latest `scan_snapshot`. Activity volume only; never a completion ratio.
+- **findings** – accepted `finding` events, or `findings_count` from the snapshot / `GET /api/v1/scans`. History and Portal render it with the same `knownCount` helper (`未取得` when absent).
+- **phase** – latest `phase` from the snapshot or a later accepted event.
+- **coverage (plan progress)** – `progress.current / progress.total` in the reported unit, classified by `classifyCanonicalProgress`. `total_known === false` or a missing denominator yields `indeterminate` with no percentage on every screen.
+
+### 4.2 Causes of mismatch and where they are absorbed
+
+| Cause | Example | Absorbed by |
+|---|---|---|
+| **Delay** | no event for 30 s while still connected | `deriveFreshness` → `stale`; resync button |
+| **Lost events** | a gap in `sequence` | guard `resync_required` → reconnect → `scan_snapshot` |
+| **Out-of-order events** | `sequence <= lastSequence`, older `plan_version` | dropped (`droppedOutOfOrder`) |
+| **Duplicates / double counting** | worker retry re-emits the same `event_id` | bounded dedupe window (`droppedDuplicate`) |
+| **Other scan mixed in** | events of a previous or background scan | cross-scan drop; the status bar switches to `snapshot` when the stream moves to another scan |
+| **Reconnect** | socket closed or `reconnecting` | connection badge + `stale`; reconnect delivers a snapshot that replaces counters |
+| **Point-in-time REST data** | History count of a running scan | fetched-at note and 更新 button |
+| **Login expired** | close code `4401` | `auth_required`; resync is not offered, re-login is required |
+
+### 4.3 Known gaps
+
+- `vulix:scan-counts` (sidebar count badges) has a consumer in `app-entry.js` but no producer in the Monitor document, and the scan context does not carry counts; the sidebar badges are not a live source of truth.
+- A wire-level stale state caused by a backend version mismatch (`backend_version_*`) does not reconnect and is not forwarded to `/app`; the status bar only sees it as missing events (`stale` after 30 s).
+- Auditing against the timeline of a real fixture scan is not covered here.
