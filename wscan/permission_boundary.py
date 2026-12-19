@@ -39,6 +39,17 @@ class ExecutionProfile(str, Enum):
     ADVISOR = "advisor"
 
 
+EXPLORATION_METHODS: frozenset[str] = frozenset({
+    "http_crawler", "browser_crawler", "llm_browser_agent", "manual_observation",
+})
+
+
+def configured_exploration_method(config: Mapping[str, Any] | None) -> str:
+    """既定値は安全な手動観測。未設定/不明な値を自動有効化しない。"""
+    raw = config.get("exploration_method", "manual_observation") if isinstance(config, Mapping) else "manual_observation"
+    return str(raw) if raw in EXPLORATION_METHODS else "manual_observation"
+
+
 class DenialReason(str, Enum):
     """Canonical denial reason codes shared across Engine, CLI, API, UI, and audit."""
 

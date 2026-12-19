@@ -663,6 +663,8 @@ class AgentRunState:
     notes: dict = field(default_factory=dict)
     # EpisodeOutcome.to_dict() の列（古い checkpoint には無い＝空）
     episode_outcomes: list[dict] = field(default_factory=list)
+    # 探索 Planner の checkpoint。旧 checkpoint は空で読み込む。
+    exploration_plan: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         data = asdict(self)
@@ -681,6 +683,7 @@ class AgentRunState:
         values = dict(data)
         values.pop("schema_version", None)
         values["reviewer_gaps"] = values.get("reviewer_gaps", [])
+        values["exploration_plan"] = values.get("exploration_plan", {})
         values["status"] = AgentRunStatus(values.get("status", "running"))
         values["phase"] = AgentPhase(values.get("phase", "initializing"))
         values["work_queue"] = [
@@ -1011,6 +1014,17 @@ class AgentHarness:
     @property
     def should_stop(self) -> bool:
         return bool(self.state.stop_reason) or self.remaining_steps <= 0
+
+    def save_exploration_plan(self, plan: dict) -> None:
+        """Controller が編集/停止状態を含む Planner 状態を checkpoint に保存する。"""
+        if not isinstance(plan, dict):
+            raise TypeError("exploration plan must be a mapping")
+        self.state.exploration_plan = dict(plan)
+        self.checkpoint()
+
+    def stop_exploration(self, reason: str = "human_stop") -> None:
+        self.state.stop_reason = reason
+        self.checkpoint()
 
     def set_phase(self, phase: AgentPhase | str, *, force: bool = False) -> None:
         target_phase = AgentPhase(phase)

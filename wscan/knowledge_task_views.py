@@ -1334,6 +1334,27 @@ def project_task_view(
         for dep in explicit_deps:
             _add_dep(wid, dep, "depends_on")
 
+    # Planner 専用項目は checkpoint から出自を保持して Task view に投影する。
+    exploration_plan = agent_state.get("exploration_plan")
+    if isinstance(exploration_plan, Mapping):
+        for idx, item in enumerate(_as_list(exploration_plan.get("items"), proj_diagnostics, "exploration_plan.items")):
+            if not isinstance(item, Mapping):
+                continue
+            wid = str(item.get("item_id") or _stable_id("explore", item.get("target"), idx))
+            if wid in work_items_by_id:
+                continue
+            target = str(item.get("target") or "")
+            safe = redact_url(target) if target.startswith(("http://", "https://")) else redact_text(target)
+            work_items_by_id[wid] = {
+                "work_id": wid, "title": f"[exploration:{item.get('method', 'unknown')}] {safe}",
+                "target": safe, "check_type": "exploration", "status": str(item.get("status") or "planned"),
+                "dependencies": [], "worker": str(item.get("actor") or "planner"),
+                "completion_reason": redact_text(str(item.get("rationale") or "")), "attempts": 0,
+                "correlation_id": default_corr, "timestamp": context["timestamp"], "ref_version": agent_ver,
+                "provenance": "inferred", "knowledge_refs": _find_knowledge_refs(target),
+                "evidence_refs": [], "source": "exploration_planner",
+            }
+
     # 2b. Checkpoint completed & incomplete units
     cp_completed = _as_list(cp.get("completed_units"), proj_diagnostics, "checkpoint.completed_units")
     cp_trunc_counts = _as_dict(cp.get("truncation_counts"), proj_diagnostics, "checkpoint.truncation_counts")
