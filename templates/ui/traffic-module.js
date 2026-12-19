@@ -273,6 +273,76 @@
     // 従来どおり各カードを詳細ペインの flex 子として並べる
     wrapper.style.display = 'contents';
 
+    // Observation / Capture Status Card (取得・欠損・truncation・保存状況を区別して表示)
+    const capStatus = (entry && entry.capture_status && typeof entry.capture_status === 'object')
+      ? entry.capture_status
+      : null;
+    if (capStatus) {
+      const obsCard = document.createElement('div');
+      obsCard.className = 'traffic-card traffic-observation-card';
+      obsCard.dataset.captureState = String(capStatus.state || 'unknown');
+      obsCard.dataset.storageStatus = String(capStatus.storage_status || 'unknown');
+
+      const obsTitle = document.createElement('div');
+      obsTitle.className = 'traffic-card-title';
+      obsTitle.textContent = '観測・保存状態 (Observation Status)';
+      obsCard.appendChild(obsTitle);
+
+      const stateLabels = {
+        captured: '取得済み (captured)',
+        partial: '一部欠損 (partial)',
+        truncated: '切詰め (truncated)',
+        omitted: '省略 (omitted)',
+        unsupported: '未対応プロトコル (unsupported)',
+      };
+      const storageLabels = {
+        persisted: '監査ログ保存済み (persisted)',
+        memory_only: 'メモリ保持のみ (memory_only)',
+        discarded_out_of_scope: 'スコープ外破棄',
+        discarded_disabled: '観測停止中破棄',
+        deleted: '削除済み (deleted)',
+      };
+
+      const stateLine = document.createElement('div');
+      stateLine.className = 'traffic-meta-line';
+      const stateText = stateLabels[capStatus.state] || String(capStatus.state || 'unknown');
+      const storageText = storageLabels[capStatus.storage_status] || String(capStatus.storage_status || 'unknown');
+      stateLine.textContent = `取得状態: ${stateText} | 保存状況: ${storageText} | 出自: ${entry.source || 'browser'} | プロトコル: ${entry.protocol || 'http'}`;
+      obsCard.appendChild(stateLine);
+
+      const bodyLine = document.createElement('div');
+      bodyLine.className = 'traffic-meta-line';
+      bodyLine.textContent = `Req Body: ${capStatus.request_body_status || '—'} | Resp Body: ${capStatus.response_body_status || '—'}`;
+      obsCard.appendChild(bodyLine);
+
+      const flags = [];
+      if (Array.isArray(capStatus.missing_fields) && capStatus.missing_fields.length > 0) {
+        flags.push(`欠損: ${capStatus.missing_fields.join(', ')}`);
+      }
+      if (Array.isArray(capStatus.truncated_fields) && capStatus.truncated_fields.length > 0) {
+        flags.push(`切詰め: ${capStatus.truncated_fields.join(', ')}`);
+      }
+      if (Array.isArray(capStatus.omitted_fields) && capStatus.omitted_fields.length > 0) {
+        flags.push(`省略: ${capStatus.omitted_fields.join(', ')}`);
+      }
+      if (entry.protocol_supported === false && entry.unsupported_reason) {
+        flags.push(`未対応理由: ${entry.unsupported_reason}`);
+      }
+      if (entry.is_binary && entry.binary_metadata) {
+        flags.push(`バイナリ: ${entry.binary_metadata.content_type || 'binary'} (${formatBytes(entry.binary_metadata.size_bytes)})`);
+      }
+      if (entry.is_redirect && entry.redirect_location) {
+        flags.push(`リダイレクト先: ${redactDisplayUrl(entry.redirect_location)}`);
+      }
+      if (flags.length > 0) {
+        const flagLine = document.createElement('div');
+        flagLine.className = 'traffic-meta-line traffic-observation-flags';
+        flagLine.textContent = flags.join(' / ');
+        obsCard.appendChild(flagLine);
+      }
+      wrapper.appendChild(obsCard);
+    }
+
     // Request Metadata Card
     const reqCard = document.createElement('div');
     reqCard.className = 'traffic-card';
@@ -440,7 +510,7 @@
 
     const sourceSelect = document.createElement('select');
     sourceSelect.className = 'ui-select traffic-filter-select';
-    sourceSelect.innerHTML = '<option value="all">すべての出自 (Source)</option><option value="browser">Browser</option><option value="scanner">Scanner</option><option value="replay">Replay</option>';
+    sourceSelect.innerHTML = '<option value="all">すべての出自 (Source)</option><option value="browser">Browser</option><option value="manual_browser">Manual Browser</option><option value="scanner">Scanner</option><option value="httpx">HTTPX</option><option value="proxy">Proxy</option><option value="replay">Replay</option>';
 
     const typeSelect = document.createElement('select');
     typeSelect.className = 'ui-select traffic-filter-select';
@@ -735,9 +805,12 @@
           .map(([k]) => k.toUpperCase());
         tdType.textContent = activeKinds.length > 0 ? activeKinds.slice(0, 2).join(',') : (e.request_content_type ? 'RAW' : '—');
 
-        // Source cell
+        // Source cell (取得状態が partial/truncated/omitted/unsupported の場合は併記)
         const tdSource = document.createElement('td');
-        tdSource.textContent = e.source || 'browser';
+        const capState = e.capture_status && e.capture_status.state ? String(e.capture_status.state) : '';
+        tdSource.textContent = (capState && capState !== 'captured')
+          ? `${e.source || 'browser'} (${capState})`
+          : (e.source || 'browser');
 
         // Size cell
         const tdSize = document.createElement('td');

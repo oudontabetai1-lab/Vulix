@@ -15,3 +15,4 @@ tests/test_agent_skills_selector.py # synthetic skill metadata, provenance, scop
 tests/test_agent_skills_wiring.py # synthetic Agent skill selection, tool permission, audit record and API shape (tmp_path, fake monitor, TestClient); no scan
 tests/test_agent_experience_memory.py # deterministic three-tier experience memory, redaction, retrieval, and lifecycle tests (tmp_path only); no browser, LLM, or scan
 tests/test_agent_experience_memory_wiring.py # synthetic Agent experience memory write/read/resume/redaction/budget wiring (tmp_path, no LLM, no browser); no scan
+tests/test_passive_observation.py # synthetic passive observation envelope, async pipeline, fail-closed gating, redaction, zero-resend mock transport and MonitorServer API (tmp_path, no LLM, no browser); no scan

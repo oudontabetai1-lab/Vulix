@@ -701,17 +701,34 @@ class RequestLogger:
                     "url": str(response.url), "headers": dict(response.headers), "timestamp": time.time()}},
                     context.get("transport") or Transport.HTTPX)
                 response.extensions["vulix_probe_observation"] = (self, observation_id)
-                return
-            observation_id = self.log_probe(
-                role=ProbeRole.DISCOVER, transport=Transport.HTTPX, actor="transport_capture",
-                parent_id=attempt_id if owner is self and attempt_id else "", sent=True,
-                pair={"request": {"method": request.method, "url": str(request.url),
-                                  "headers": dict(request.headers)},
-                      "response": {"status": response.status_code, "url": str(response.url),
-                                   "headers": dict(response.headers), "timestamp": time.time()}},
-                rationale="HTTP response observed; detector role and outcome unknown",
-            )
-            response.extensions["vulix_probe_observation"] = (self, observation_id)
+            else:
+                observation_id = self.log_probe(
+                    role=ProbeRole.DISCOVER, transport=Transport.HTTPX, actor="transport_capture",
+                    parent_id=attempt_id if owner is self and attempt_id else "", sent=True,
+                    pair={"request": {"method": request.method, "url": str(request.url),
+                                      "headers": dict(request.headers)},
+                          "response": {"status": response.status_code, "url": str(response.url),
+                                       "headers": dict(response.headers), "timestamp": time.time()}},
+                    rationale="HTTP response observed; detector role and outcome unknown",
+                )
+                response.extensions["vulix_probe_observation"] = (self, observation_id)
+            pipeline = getattr(self, "observation_pipeline", None)
+            if pipeline is not None:
+                try:
+                    pipeline.ingest({
+                        "capture_id": str(observation_id or attempt_id or ""),
+                        "source": "httpx",
+                        "actor": "scanner",
+                        "event_kind": "http_exchange",
+                        "method": request.method,
+                        "url": str(request.url),
+                        "request_headers": dict(request.headers),
+                        "status": response.status_code,
+                        "response_headers": dict(response.headers),
+                        "captured_at": time.time(),
+                    })
+                except Exception as exc:
+                    self.probe_ledger.manifest.note_gap(f"observation_ingest_error:{type(exc).__name__}")
         except Exception as exc:
             self.probe_ledger.manifest.note_gap(f"probe_observation_error:{type(exc).__name__}")
 
@@ -786,15 +803,47 @@ class RequestLogger:
             pass
         return self._append(self.output_dir / "scope_blocks.jsonl", record)
 
-    def log_http(self, pair: Optional[dict], *, record_probe=True) -> None:
+    def log_observation(self, envelope: dict) -> bool:
+        """共通 Observation Envelope を既存の http_requests.jsonl へ単一正本として記録する。
+
+        二重正本や新規 DB を作らず、既存 Traffic Reader と後方互換な行フォーマットに
+        ``observation`` メタデータを添えて追記する。
+        """
+        if not self.enabled or not isinstance(envelope, dict):
+            return False
+        from wscan.passive_observation import compact_envelope_for_audit_log
+        http = envelope.get("http") or {}
+        record = {
+            "id": envelope.get("capture_id", ""),
+            "ts": envelope.get("captured_at") or time.time(),
+            "method": http.get("method", "GET"),
+            "url": _redact_url(http.get("url", "")),
+            "source": envelope.get("source", "unknown"),
+            "actor": envelope.get("actor", "unknown"),
+            "transport_route": "proxy" if envelope.get("source") == "proxy" or self.configured_proxy else "direct",
+            "request_headers": _redact_headers(http.get("request_headers", {})),
+            "post_data": _redact_text(http.get("request_body_preview")),
+            "status": http.get("status"),
+            "response_headers": _redact_headers(http.get("response_headers", {})),
+            "response_body": _redact_text(http.get("response_body_preview")),
+            "observation": compact_envelope_for_audit_log(envelope),
+        }
+        if self._append(self.http_path, record):
+            self.http_count += 1
+            return True
+        return False
+
+    def log_http(self, pair: Optional[dict], *, record_probe=True, observation: Optional[dict] = None) -> None:
         """NetworkCapture が組み立てた request/response ペアを記録する。"""
         if not self.enabled or not pair:
             return
         req = pair.get("request", {}) or {}
         resp = pair.get("response", {}) or {}
         post_data = req.get("post_data")
+        post_truncated = False
         if isinstance(post_data, str) and len(post_data) > _MAX_POST_DATA:
             post_data = post_data[:_MAX_POST_DATA] + "...<truncated>"
+            post_truncated = True
         # 認証情報（Cookie/Authorization ヘッダ・パスワード等のボディ/クエリ）を
         # マスクしてから保存する。output/ は閲覧者へ配信されうるため。
         record = {
@@ -807,6 +856,10 @@ class RequestLogger:
             "status": resp.get("status"),
             "response_headers": _redact_headers(resp.get("headers", {})),
         }
+        if post_truncated:
+            record["request_body_truncated"] = True
+        if isinstance(observation, dict):
+            record["observation"] = observation
         self._append(self.http_path, record)
         self.http_count += 1
         if not record_probe:

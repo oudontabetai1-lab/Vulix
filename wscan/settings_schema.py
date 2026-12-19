@@ -241,6 +241,7 @@ FIELDS = (
     _field('toggles.spa_crawl', 'toggles.spa_crawl', False),
     _field('toggles.auto_spa_crawl', 'toggles.auto_spa_crawl', True),
     _field('toggles.interactive_crawl_review', 'toggles.interactive_crawl_review', False),
+    _field('toggles.passive_observation', '常時受動観測', False),
     _field('toggles.ctf_mode', 'toggles.ctf_mode', False),
     _field('toggles.tls_verify', 'toggles.tls_verify', False),
     _field('toggles.allow_state_changing_probes', 'toggles.allow_state_changing_probes', False),

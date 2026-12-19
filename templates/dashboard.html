@@ -2003,6 +2003,7 @@ body { padding-left: 212px; }
           <div class="cfg-toggle off" id="tog-spa_crawl" onclick="toggleCfg('spa_crawl')">SPA クロール (React/Vue/Angular)</div>
           <div class="cfg-toggle on" id="tog-auto_spa_crawl" onclick="toggleCfg('auto_spa_crawl')">SPA自動有効化（検出時）</div>
           <div class="cfg-toggle off" id="tog-interactive_crawl_review" onclick="toggleCfg('interactive_crawl_review')" title="巡回完了後に画面一覧を確認し、再巡回・手動巡回追加を選べる">🔍 巡回レビュー (検査前に画面確認)</div>
+          <div class="cfg-toggle off" id="tog-passive_observation" onclick="toggleCfg('passive_observation')" title="明示スコープの通信・手動ブラウザ操作を共通 Envelope で常時受動観測（既定 OFF・再送なし）">常時受動観測 (Passive Observation)</div>
           <div class="cfg-toggle off" id="tog-allow_state_changing_probes" onclick="toggleCfg('allow_state_changing_probes')" title="権限昇格やSPA等でPOST/PUT/PATCH等の状態変更を伴うプローブを許可（検証環境専用）">状態変更プローブ許可</div>
         </div>
         <div class="cfg-field" style="margin-top:16px;max-width:420px">
@@ -3580,6 +3581,7 @@ const cfgToggles = {
   tls_verify: false,
   auto_register: false,
   interactive_crawl_review: false,
+  passive_observation: false,
   allow_state_changing_probes: false,
   agent_jit_context: false,
   agent_experience_memory: false,
@@ -4451,6 +4453,7 @@ function submitScanConfig() {
     low_priv_cookies: document.getElementById('cfgLowPrivCookies').value.trim(),
     interactive_plan: cfgToggles.interactive_plan,
     interactive_crawl_review: cfgToggles.interactive_crawl_review,
+    passive_observation: Boolean(cfgToggles.passive_observation),
     allow_state_changing_probes: cfgToggles.allow_state_changing_probes,
     spa_crawl:    cfgToggles.spa_crawl,
     auto_spa_crawl: cfgToggles.auto_spa_crawl,
@@ -7496,6 +7499,7 @@ function submitHybridScan() {
     allow_state_changing_probes: Boolean(cfgToggles.allow_state_changing_probes),
     spa_crawl: Boolean(cfgToggles.spa_crawl),
     auto_spa_crawl: Boolean(cfgToggles.auto_spa_crawl),
+    passive_observation: Boolean(cfgToggles.passive_observation),
     enable_sitemap_crawl: Boolean(cfgToggles.enable_sitemap_crawl),
     proxy: (document.getElementById('cfgProxy')?.value || '').trim(),
     tls_client_cert: (document.getElementById('cfgTlsClientCert')?.value || '').trim(),
