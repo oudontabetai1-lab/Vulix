@@ -695,6 +695,16 @@
   }
 
   /**
+   * Helper: LLM 再試行回数。空欄は送らない（serve が設定ファイルの値を使う）。0 は有効値として送る。
+   */
+  function buildLlmRetryField(getVal) {
+    const raw = getVal('cfgLlmMaxRetries').trim();
+    if (raw === '') return {};
+    const n = parseInt(raw, 10);
+    return Number.isNaN(n) ? {} : { llm_max_retries: n };
+  }
+
+  /**
    * Helper: Collect time window fields matching legacy timeWindowFields.
    */
   function buildTimeWindowFields(getVal) {
@@ -955,10 +965,12 @@
         agent_model: getVal('agentModel').trim(),
         agent_vision: getVal('agentVision'),
         agent_runtime_profile: getVal('agentRuntimeProfile') || 'standard',
-        agent_max_steps: parseInt(getVal('agentMaxSteps'), 10) || 50,
+        agent_max_steps: parseIntOrDefault(getVal('agentMaxSteps'), 50),
         agent_ollama_url: getVal('agentOllamaUrl').trim() || 'http://localhost:11434',
         llm_timeout_seconds: parseFloat(getVal('agentLlmTimeout') || getVal('cfgLlmTimeoutInput')) || 30,
-        checks: agentChecks.length ? agentChecks : ['xss', 'sqli', 'ssti', 'os', 'path_traversal', 'ssrf'],
+        openai_base_url: ((getVal('agentLlm') || getVal('cfgLlm')) === 'openai_compatible' ? getVal('cfgLlmBaseUrl').trim() : ''),
+        proxy: getVal('cfgProxy').trim(),
+        checks: agentChecks,
         login_url: (getVal('agentLoginUrl') || getVal('cfgLoginUrl')).trim(),
         auth_user: (getVal('agentAuthUser') || getVal('cfgAuthUser')).trim(),
         auth_pass: getVal('agentAuthPass') || getVal('cfgAuthPass'),
@@ -993,6 +1005,23 @@
         llm_timeout_seconds: parseFloat(getVal('cfgLlmTimeoutInput')) || 30,
         llm_stream_timeout_seconds: parseFloat(getVal('cfgLlmStreamTimeoutInput')) || 90,
         concurrency: parseIntOrDefault(getVal('cfgConcurrency'), 1),
+        max_forms: parseIntOrDefault(getVal('cfgMaxForms'), 50),
+        request_delay: parseFloat(getVal('cfgDelay')) || 0,
+        navigation_retries: parseIntOrDefault(getVal('cfgNavigationRetries'), 0),
+        ...buildLlmRetryField(getVal),
+        skip_registration: Boolean(toggles.skip_registration),
+        open_report: Boolean(toggles.open_report),
+        use_planner: Boolean(toggles.use_planner),
+        interactive_plan: Boolean(toggles.interactive_plan),
+        interactive_crawl_review: Boolean(toggles.interactive_crawl_review),
+        enable_ai_analysis: Boolean(toggles.enable_ai_analysis),
+        enable_waf_detection: Boolean(toggles.enable_waf_detection),
+        enable_payload_learning: Boolean(toggles.enable_payload_learning),
+        enable_llm_web_browsing: Boolean(toggles.enable_llm_web_browsing),
+        ctf_mode: Boolean(toggles.ctf_mode),
+        ctf_flag_pattern: getVal('cfgCtfFlagPattern').trim(),
+        output_dir: getVal('cfgOutputDir').trim(),
+        payloads_file: getVal('cfgPayloadsFile').trim(),
         auth_user: getVal('cfgAuthUser').trim(),
         auth_pass: getVal('cfgAuthPass'),
         login_url: getVal('cfgLoginUrl').trim(),
@@ -1121,6 +1150,7 @@
       auto_spa_crawl: Boolean(toggles.auto_spa_crawl),
       fast_mode: Boolean(toggles.fast_mode),
       max_payloads: parseIntOrDefault(getVal('cfgMaxPayloads'), 0),
+      ...buildLlmRetryField(getVal),
       request_delay: parseFloat(getVal('cfgDelay')) || 0,
       navigation_retries: parseIntOrDefault(getVal('cfgNavigationRetries'), 0),
       output_dir: getVal('cfgOutputDir').trim(),
@@ -2485,6 +2515,24 @@
         startBtn.textContent = '▶ スキャン開始';
       }
 
+      // 入れ子の操作部品（アカウント/フローの追加・削除ボタン、検査一覧など）も同じ有効/無効に揃える。
+      const setNestedControlsDisabled = (control, disabled) => {
+        const subs = typeof control.querySelectorAll === 'function'
+          ? Array.from(control.querySelectorAll('input,select,textarea,button'))
+          : (Array.isArray(control.children)
+            ? control.children.map((c) => (c.children && c.children[0]) || c)
+            : []);
+        subs.forEach((sub) => {
+          if (!sub || sub.disabled === undefined) return;
+          sub.disabled = disabled;
+          if (disabled) {
+            if (typeof sub.setAttribute === 'function') sub.setAttribute('aria-disabled', 'true');
+          } else if (typeof sub.removeAttribute === 'function') {
+            sub.removeAttribute('aria-disabled');
+          }
+        });
+      };
+
       // Mode applicability: fields not applicable to the selected mode
       // are shown as not applicable with the reason from the declaration.
       fieldWrappers.forEach((wrapper) => {
@@ -2521,14 +2569,8 @@
             if (control.disabled !== undefined) {
               control.disabled = true;
               if (typeof control.setAttribute === 'function') control.setAttribute('aria-disabled', 'true');
-            } else if (Array.isArray(control.children)) {
-              control.children.forEach((c) => {
-                const sub = (c.children && c.children[0]) || c;
-                if (sub && sub.disabled !== undefined) {
-                  sub.disabled = true;
-                  if (typeof sub.setAttribute === 'function') sub.setAttribute('aria-disabled', 'true');
-                }
-              });
+            } else {
+              setNestedControlsDisabled(control, true);
             }
           }
         } else {
@@ -2543,14 +2585,8 @@
             if (control.disabled !== undefined) {
               control.disabled = false;
               if (typeof control.removeAttribute === 'function') control.removeAttribute('aria-disabled');
-            } else if (Array.isArray(control.children)) {
-              control.children.forEach((c) => {
-                const sub = (c.children && c.children[0]) || c;
-                if (sub && sub.disabled !== undefined) {
-                  sub.disabled = false;
-                  if (typeof sub.removeAttribute === 'function') sub.removeAttribute('aria-disabled');
-                }
-              });
+            } else {
+              setNestedControlsDisabled(control, false);
             }
           }
         }
@@ -2658,14 +2694,17 @@
         return;
       }
 
-      // Validate checks selection in normal and hybrid modes
-      if (currentMode !== 'agent') {
+      // 検査項目の空選択は 3 モード共通で開始前に拒否する（既定へ黙って戻さない）。
+      // Agent では決定論スキャナが全て非対応（無効表示）で、選択済みの項目が Agent の探索対象になる。
+      // そのため「適用可能」ではなく「選択済み」を数える。
+      {
         const allCheckInputs = (typeof doc.querySelectorAll === 'function')
           ? doc.querySelectorAll('#setupChecks input[type=checkbox][data-check]')
           : [];
         if (allCheckInputs.length > 0) {
           const checked = Array.from(allCheckInputs).filter((cb) => Boolean(cb.checked));
           const applicableChecked = checked.filter((cb) => {
+            if (currentMode === 'agent') return true;
             const checkId = cb.dataset.check || cb.value;
             if (capabilityReader && capabilityReader.isReady()) {
               return capabilityReader.isScannerApplicable(checkId, currentMode, getPermissions());
@@ -2674,7 +2713,7 @@
           });
           if (applicableChecked.length === 0) {
             if (checksErrorEl) {
-              checksErrorEl.textContent = '検査項目を1つ以上選択してください。';
+              checksErrorEl.textContent = '検査項目を1つ以上選択してください。' + (currentMode === 'agent' ? ' Agent は選択済みの項目を探索対象にします。通常または Hybrid に切り替えて選択してください。' : '');
               checksErrorEl.hidden = false;
             }
             if (checkListEl && typeof checkListEl.setAttribute === 'function') {

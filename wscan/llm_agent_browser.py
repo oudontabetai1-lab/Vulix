@@ -996,7 +996,7 @@ class AgentBrowserScanner:
         self.llm_provider = llm_provider
         self.llm_model = llm_model
         self.ollama_url = ollama_url
-        self.checks = checks or ["xss", "sqli", "ssti", "os", "path_traversal", "ssrf"]
+        self.checks = checks if checks is not None else ["xss", "sqli", "ssti", "os", "path_traversal", "ssrf"]
         self.headless = headless
         self.auth_user = auth_user
         self.auth_pass = auth_pass
