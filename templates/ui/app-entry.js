@@ -1283,7 +1283,7 @@
       '/setup': ['scan'],
       '/monitor': ['scan'],
       '/findings': ['scan', 'finding', 'url', 'search', 'severity', 'checkType', 'verification', 'provenance'],
-      '/crawl': ['scan', 'node', 'action', 'url', 'mode', 'kind', 'search'],
+      '/crawl': ['scan', 'node', 'task', 'action', 'url', 'mode', 'kind', 'search'],
       '/traffic': ['scan', 'entry', 'url', 'method', 'status', 'source', 'type', 'search'],
       '/agent-skills': ['scan'],
       '/settings': ['scan'],
@@ -1308,6 +1308,10 @@
     if (nodeId !== null && (!nodeId || nodeId.length > 256)) return null;
     if (nodeId !== null && route !== '/crawl') return null;
 
+    const taskId = params.get('task');
+    if (taskId !== null && (!taskId || taskId.length > 256)) return null;
+    if (taskId !== null && route !== '/crawl') return null;
+
     const actionId = params.get('action');
     if (actionId !== null && (!actionId || actionId.length > 128)) return null;
     if (actionId !== null && route !== '/crawl') return null;
@@ -1319,7 +1323,7 @@
     if (url !== null && route !== '/crawl' && route !== '/findings' && route !== '/traffic') return null;
 
     const mode = params.get('mode');
-    if (mode !== null && !['graph', 'explorer', 'list'].includes(mode)) return null;
+    if (mode !== null && !['graph', 'explorer', 'list', 'knowledge', 'tasks'].includes(mode)) return null;
     if (mode !== null && route !== '/crawl') return null;
 
     const kind = params.get('kind');
@@ -1364,6 +1368,7 @@
     const result = { id: route.slice(1), scanId, findingId };
     if (entryId !== null) result.entryId = entryId;
     if (nodeId !== null) result.nodeId = nodeId;
+    if (taskId !== null) result.taskId = taskId;
     if (actionId !== null) result.actionId = actionId;
     if (url !== null) result.url = url;
     if (mode !== null) result.mode = mode;

@@ -125,6 +125,10 @@ def _make_default_registry() -> SchemaRegistry:
                    "stable", "preserve", description="API request and response envelopes."),
         SchemaSpec("vulix.ws_stream", 1, 1, "runtime platform",
                    "stable", "preserve", description="WebSocket stream envelopes and identity."),
+        SchemaSpec("vulix.knowledge_view", 1, 1, "knowledge platform",
+                   "stable", "preserve", description="Read-only knowledge graph projection."),
+        SchemaSpec("vulix.task_view", 1, 1, "knowledge platform",
+                   "stable", "preserve", description="Read-only exploration task graph projection."),
     ))
 
 
