@@ -94,7 +94,8 @@ def _run_node(script: str) -> dict:
 def test_every_declared_key_reachable_in_some_tab():
     """Verify that every key in FIELDS is reachable in one of the 5 tabs or top header."""
     declared_keys = {f["key"] for f in FIELDS}
-    assert len(declared_keys) == 106
+    assert len(declared_keys) == len(FIELDS)
+    assert "execution_profile" in declared_keys
 
     script = f"""
 const {{ TAB_DEFINITIONS, FIELD_TAB_MAP }} = require('./templates/ui/setup-module.js');
@@ -128,6 +129,27 @@ console.log(JSON.stringify({{
     assert result["missingKeys"] == []
     assert result["invalidTabKeys"] == []
     assert result["totalMapped"] == len(declared_keys)
+
+
+def test_execution_profile_is_exposed_and_sent_in_agent_start_payload():
+    script = """
+const { buildScanPayload } = require('./templates/ui/setup-module.js');
+const payload = buildScanPayload('agent', { values: {
+  cfgInputUrl: 'https://app.example.test',
+  agentExecutionProfile: 'exploration_only'
+}, toggles: { exploration_only_profile: true } });
+console.log(JSON.stringify({ execution_profile: payload.execution_profile }));
+"""
+    result = _run_node(script)
+    assert result["execution_profile"] == "exploration_only"
+
+
+def test_setup_surface_displays_safe_rejection_reason_code():
+    app_entry = (ROOT / "templates" / "ui" / "app-entry.js").read_text(encoding="utf-8")
+    dashboard = DASHBOARD_HTML.read_text(encoding="utf-8")
+    assert "data.reason_code" in dashboard
+    assert "onRejected: (rejectionMsg, reasonCode)" in app_entry
+    assert "スキャン開始が拒否されました${safeCode}" in app_entry
 
 
 def test_payload_equivalence_vs_legacy_builder():

@@ -3505,6 +3505,7 @@ def _build_default_scan_cfg(cfg_dict=None) -> dict:
         "report_lang": c.get("report_lang", "ja"),
         "agent_vision": c.get("agent_vision", "auto"),
         "agent_runtime_profile": c.get("agent_runtime_profile", "standard"),
+        "execution_profile": "agent",
         "checks": c.get("checks", ["sqli", "xss", "os"]),
         "depth": c.get("depth", 2),
         "timeout": c.get("timeout", 30),
@@ -3710,6 +3711,7 @@ async def run_serve(args):
         "report_lang": _CFG.get("report_lang", "ja"),
         "agent_vision": _CFG.get("agent_vision", "auto"),
         "agent_runtime_profile": _CFG.get("agent_runtime_profile", "standard"),
+        "execution_profile": "agent",
         "checks": _CFG.get("checks", ["sqli", "xss", "os"]),
         "depth": _CFG.get("depth", 2),
         "timeout": _CFG.get("timeout", 30),
@@ -3925,6 +3927,27 @@ async def run_serve(args):
                 cfg.get("forbidden_hours") or None,
                 phase_label="Agent Browser スキャン",
             ):
+                return
+            from wscan.permission_boundary import browser_run_launch_denial
+            _profile_denial = browser_run_launch_denial(
+                cfg.get("execution_profile") or "agent",
+                feature_enabled=bool(
+                    cfg.get("exploration_only_profile", _CFG.get("exploration_only_profile", False))
+                ),
+                target_urls=cfg.get("target_urls") or [url],
+                access_urls=cfg.get("access_urls") or [],
+            )
+            if _profile_denial is not None:
+                # 境界が効かないまま Agent を走らせないよう、起動前に理由コード付きで止める。
+                args._scan_terminal_status = "failed"
+                _print_terminal_outcome(
+                    console, "failed", f"Execution profile rejected: {_profile_denial.reason_code}"
+                )
+                await monitor.emit_status(
+                    f"実行プロファイルを拒否しました（{_profile_denial.reason_code}）: "
+                    f"{_profile_denial.message}",
+                    "error",
+                )
                 return
             await monitor.emit_status(f"Agent Browser: {url} をスキャン中", "running")
             try:

@@ -16,10 +16,12 @@ import main
 from wscan.agent_engine import AgentEngine
 from wscan.agent_harness import AgentHarness, AgentRunSpec
 from wscan.agent_scanner_tools import AgentScannerTools
+from wscan.agent_harness import AgentRole, AgentWorkItem
 from wscan.llm_agent_browser import (
     AgentBrowserScanner,
     _agent_network_block_reason,
     filter_probe_actions,
+    observed_links_from_state,
 )
 from wscan.monitor import MonitorServer
 from wscan.permission_boundary import (
@@ -119,6 +121,7 @@ def test_exploration_only_allows_safe_readonly_navigation_and_observation():
         feature_enabled=True,
     )
     assert boundary.check_launch().allowed
+    boundary.approve_navigation(["https://app.example.test/products"])
     assert boundary.check_network_request("https://app.example.test/products", method="GET").allowed
     assert boundary.check_network_request("https://app.example.test/products", method="HEAD").allowed
     assert boundary.check_network_request("https://app.example.test/products", method="OPTIONS").allowed
@@ -555,3 +558,147 @@ def test_human_initiated_inspection_and_existing_modes_remain_compatible(tmp_pat
         asyncio.run(eng.run())
     assert captured["execution_profile"] == "exploration_only"
     assert captured["exploration_only_feature_enabled"] is True
+
+
+# ── 探索専用: 観測専用プロンプトと観測済みリンク限定の遷移 ─────────────────────
+
+_PAYLOAD_NAV_URLS = (
+    "https://app.example.test/search?q=<script>alert(1)</script>",
+    "https://app.example.test/item?id=1' OR '1'='1",
+    "https://app.example.test/file?path=../../../../etc/passwd",
+)
+
+
+def _exploration_scanner() -> AgentBrowserScanner:
+    return AgentBrowserScanner(
+        "https://app.example.test/",
+        execution_profile="exploration_only",
+        exploration_only_feature_enabled=True,
+    )
+
+
+@pytest.mark.parametrize("url", _PAYLOAD_NAV_URLS)
+def test_exploration_only_denies_payload_bearing_get_navigation(url):
+    scanner = _exploration_scanner()
+    decision = scanner._permission_boundary.check_tool_call("navigate", {"url": url})
+    assert decision.reason is DenialReason.UNOBSERVED_NAVIGATION
+    result = filter_probe_actions(
+        [{"navigate": {"url": url}}],
+        scope_policy=scanner._network_guard_policy,
+        current_url="https://app.example.test/",
+        allowed_tools=scanner._allowed_action_names(),
+        permission_boundary=scanner._permission_boundary,
+    )
+    kept, blocked = result
+    assert kept == [] and blocked == 1
+    assert result.blocked_reasons[0]["reason"] == "unobserved_navigation"
+
+
+def test_exploration_only_allows_seed_and_observed_link_navigation():
+    scanner = _exploration_scanner()
+    boundary = scanner._permission_boundary
+    assert boundary.check_tool_call("navigate", {"url": "https://app.example.test/"}).allowed
+    observed = "https://app.example.test/search?q=shoes"
+    assert boundary.check_tool_call("navigate", {"url": observed}).reason is DenialReason.UNOBSERVED_NAVIGATION
+    state = SimpleNamespace(
+        url="https://app.example.test/",
+        tabs=[],
+        dom_state=SimpleNamespace(selector_map={
+            1: SimpleNamespace(attributes={"href": "/search?q=shoes#top"}),
+            2: SimpleNamespace(attributes={"href": "javascript:void(0)"}),
+        }),
+    )
+    boundary.approve_navigation(observed_links_from_state(state))
+    kept, blocked = filter_probe_actions(
+        [{"navigate": {"url": observed}}],
+        scope_policy=scanner._network_guard_policy,
+        current_url="https://app.example.test/",
+        allowed_tools=scanner._allowed_action_names(),
+        permission_boundary=boundary,
+    )
+    assert blocked == 0 and len(kept) == 1
+    # 観測済みでもスコープ外は従来どおり拒否する。
+    boundary.approve_navigation(["https://evil.example.test/"])
+    assert boundary.check_tool_call(
+        "navigate", {"url": "https://evil.example.test/"}
+    ).reason is DenialReason.OUT_OF_SCOPE
+
+
+def test_observed_links_from_state_resolves_relative_and_skips_script_links():
+    state = SimpleNamespace(
+        url="https://app.example.test/a/",
+        tabs=[SimpleNamespace(url="https://app.example.test/tab")],
+        dom_state=SimpleNamespace(selector_map={
+            1: SimpleNamespace(attributes={"href": "b?x=1"}),
+            2: SimpleNamespace(attributes={"href": "javascript:alert(1)"}),
+            3: SimpleNamespace(attributes={"href": "data:text/html,hi"}),
+            4: SimpleNamespace(attributes={}),
+        }),
+    )
+    assert observed_links_from_state(state) == [
+        "https://app.example.test/a/",
+        "https://app.example.test/tab",
+        "https://app.example.test/a/b?x=1",
+    ]
+    assert observed_links_from_state(SimpleNamespace()) == []
+
+
+_ATTACK_MARKERS = (
+    "<script", "alert(", "' OR", "../", "{{7*7}}", "penetration", "payload",
+    "VULNERABILITY FOUND", "probe",
+)
+
+
+def test_exploration_only_prompts_contain_no_attack_instructions():
+    scanner = _exploration_scanner()
+    texts = [
+        scanner._build_exploration_task(),
+        scanner._build_role_system_prompt(AgentRole.EXPLORER, "nonce123"),
+        scanner._build_work_task(
+            AgentWorkItem(work_id="w1", role=AgentRole.EXPLORER, target="https://app.example.test/"),
+            [],
+        ),
+    ]
+    for text in texts:
+        lowered = text.lower()
+        for marker in _ATTACK_MARKERS:
+            assert marker.lower() not in lowered, (marker, text)
+    # agent プロファイルは従来の攻撃タスクのまま（互換）。
+    agent = AgentBrowserScanner("https://app.example.test/")
+    assert "<script>alert(1)</script>" in agent._build_task()
+
+
+@pytest.mark.parametrize("runtime_profile, expected", [
+    ("minimal", set()),
+    ("standard", {"analyze_js_dataflow", "fingerprint_tech"}),
+])
+def test_runtime_profile_and_boundary_allowlists_are_intersected(runtime_profile, expected):
+    scanner = AgentBrowserScanner(
+        "https://app.example.test/",
+        grounding_tools=True,
+        runtime_profile=runtime_profile,
+        execution_profile="exploration_only",
+        exploration_only_feature_enabled=True,
+    )
+    controller = _DummyController()
+    scanner._maybe_register_grounding_tools(controller)
+    assert set(controller.registered) == expected
+    assert set(scanner._registered_tool_names()) == expected
+
+
+def test_on_step_passes_runtime_allowlist_and_permission_boundary(monkeypatch):
+    import wscan.llm_agent_browser as lab
+
+    scanner = _exploration_scanner()
+    captured = {}
+
+    def fake_filter(actions, **kwargs):
+        captured.update(kwargs)
+        return lab.FilterActionResult(list(actions), 0, [])
+
+    monkeypatch.setattr(lab, "filter_probe_actions", fake_filter)
+    state = SimpleNamespace(url="https://app.example.test/", tabs=[], dom_state=SimpleNamespace(selector_map={}))
+    output = SimpleNamespace(action=[{"navigate": {"url": "https://app.example.test/"}}])
+    asyncio.run(scanner._on_step(state, output, 1))
+    assert captured["allowed_tools"] == scanner._allowed_action_names()
+    assert captured["permission_boundary"] is scanner._permission_boundary

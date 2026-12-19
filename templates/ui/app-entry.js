@@ -969,7 +969,7 @@
                 renderScanStatusBar({ scan_id: confirmedScanId, status: 'scanning' });
                 global.location.hash = (acceptRes && acceptRes.targetRoute) || '#/monitor';
               },
-              onRejected: (rejectionMsg) => {
+              onRejected: (rejectionMsg, reasonCode) => {
                 resetInFlight();
                 if (handshakeCtrl && typeof handshakeCtrl.reject === 'function') {
                   handshakeCtrl.reject(rejectionMsg || '');
@@ -977,8 +977,10 @@
                 const safeMsg = global.VulixStateConsistency && typeof global.VulixStateConsistency.redactDiagnosticText === 'function'
                   ? global.VulixStateConsistency.redactDiagnosticText(rejectionMsg || '')
                   : (rejectionMsg || '');
-                showSetupError(`スキャン開始が拒否されました: ${safeMsg}`);
-                context.textContent = `スキャン開始拒否: ${safeMsg}`;
+                const safeCode = /^[a-z][a-z0-9_]{0,63}$/.test(String(reasonCode || ''))
+                  ? ` (${reasonCode})` : '';
+                showSetupError(`スキャン開始が拒否されました${safeCode}: ${safeMsg}`);
+                context.textContent = `スキャン開始拒否${safeCode}: ${safeMsg}`;
               },
               onTimeout: () => {
                 resetInFlight();

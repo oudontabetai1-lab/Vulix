@@ -57,6 +57,7 @@ class DenialReason(str, Enum):
     PERMISSION_ESCALATION_FORBIDDEN = "permission_escalation_forbidden"
     UNAUTHORIZED_TOOL = "unauthorized_tool"
     BUDGET_EXHAUSTED = "budget_exhausted"
+    UNOBSERVED_NAVIGATION = "unobserved_navigation"
     BOUNDARY_ERROR = "boundary_error"
 
 
@@ -76,8 +77,22 @@ DENIAL_REASON_MESSAGES: dict[DenialReason, str] = {
     DenialReason.PERMISSION_ESCALATION_FORBIDDEN: "権限・スコープ・予算の変更要求は拒否されました。",
     DenialReason.UNAUTHORIZED_TOOL: "このプロファイルで許可されていないツール呼び出しを拒否しました。",
     DenialReason.BUDGET_EXHAUSTED: "ステップまたはリクエスト予算の上限に達したため停止しました。",
+    DenialReason.UNOBSERVED_NAVIGATION: "seed URL でもページ上で観測したリンクでもない URL への遷移を拒否しました。",
     DenialReason.BOUNDARY_ERROR: "権限境界の判定に失敗したため安全側に拒否しました。",
 }
+
+
+def navigation_key(url: str) -> str:
+    """遷移許可の照合キー。scheme/host を小文字化し fragment を除く（query は保持）。"""
+    try:
+        parts = urlsplit(str(url or "").strip())
+    except ValueError:
+        return ""
+    if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+        return ""
+    return f"{parts.scheme.lower()}://{parts.netloc.lower()}{parts.path or '/'}" + (
+        f"?{parts.query}" if parts.query else ""
+    )
 
 # Safe read-only HTTP methods allowed in exploration_only.
 SAFE_READ_ONLY_HTTP_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
@@ -693,6 +708,18 @@ class PermissionBoundary:
         self._budget = budget if budget is not None else BoundaryBudget(max_steps=50, max_requests=200)
         self._feature_enabled = bool(feature_enabled)
         self._audit_hook = audit_hook
+        # exploration_only で遷移を許す URL（seed とページ上で観測したリンク）。登録はエンジンだけが行う。
+        self._approved_navigation: set[str] = set()
+
+    def approve_navigation(self, urls: Iterable[str]) -> None:
+        """seed URL やページ上で観測したリンクを遷移許可集合へ加える（LLM からは呼べない）。"""
+        for url in urls:
+            key = navigation_key(url)
+            if key:
+                self._approved_navigation.add(key)
+
+    def is_approved_navigation(self, url: str) -> bool:
+        return navigation_key(url) in self._approved_navigation
 
     @property
     def profile(self) -> ExecutionProfile | None:
@@ -1192,6 +1219,20 @@ class PermissionBoundary:
                     scope_denied = self._check_scope(target_url, norm_tool, actor=actor, correlation_id=corr)
                     if scope_denied is not None:
                         return scope_denied
+                    # 探索専用では LLM が URL を組み立てて GET で payload を送れないよう、
+                    # seed と観測済みリンク以外への遷移を拒否する。
+                    if (
+                        self._profile == ExecutionProfile.EXPLORATION_ONLY
+                        and norm_tool in NAVIGATION_ACTIONS
+                        and not self.is_approved_navigation(target_url)
+                    ):
+                        return self._deny(
+                            norm_tool,
+                            DenialReason.UNOBSERVED_NAVIGATION,
+                            detail="navigation target is neither a seed URL nor an observed link",
+                            actor=actor,
+                            correlation_id=corr,
+                        )
                 elif norm_tool in NAVIGATION_ACTIONS and not target_url:
                     return self._deny(
                         norm_tool,
@@ -1266,6 +1307,30 @@ class PermissionBoundary:
                 correlation_id=corr,
             )
         return self._allow("llm_proposal", actor="llm", correlation_id=corr)
+
+
+def browser_run_launch_denial(
+    profile: ExecutionProfile | str | None,
+    *,
+    feature_enabled: bool,
+    target_urls: Iterable[str] = (),
+    access_urls: Iterable[str] = (),
+) -> BoundaryDecision | None:
+    """ブラウザを使う Agent 実行を起動してよいか判定し、拒否時だけ理由付きの判定を返す。
+
+    serve/ダッシュボードが起動前に理由コードを表示するために使う。Advisor は通信しないため、
+    ブラウザ実行としては network_forbidden で拒否する（CLI の実行結果と同じ理由コード）。
+    """
+    targets = tuple(u for u in target_urls if u)
+    boundary = PermissionBoundary(
+        profile,
+        scope_policy=ScopePolicy(target_urls=targets, access_urls=tuple(u for u in access_urls if u)),
+        feature_enabled=feature_enabled,
+    )
+    decision = boundary.check_launch()
+    if decision.allowed and boundary.permissions is not None and not boundary.permissions.allow_read_only_network:
+        decision = boundary.check_network_request(targets[0] if targets else "")
+    return decision if decision.denied else None
 
 
 class LocalEvidenceAdvisor:

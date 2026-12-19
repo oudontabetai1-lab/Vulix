@@ -2245,6 +2245,10 @@ https://example.com/search?q=test" style="width:100%;font-family:monospace;font-
             <select id="agentRuntimeProfile" title="minimal: 実験機能なし・最大50ステップ / standard: 設定どおり / experimental: 実験機能をすべて有効。scope・認証・秘密情報のガードはどれも同じ"><option value="standard">standard（既定）</option><option value="minimal">minimal（実験機能なし・最大50ステップ）</option><option value="experimental">experimental（実験機能をすべて有効）</option></select>
           </div>
           <div class="cfg-field">
+            <label for="agentExecutionProfile">実行プロファイル（Agent）</label>
+            <select id="agentExecutionProfile" title="agent: 従来の Agent 検査 / exploration_only: スコープ内の読み取り探索のみ（検査なし） / advisor: ローカル証跡の助言のみ（通信なし）。exploration_only と advisor は「探索専用/Advisor 権限境界」トグルが有効なときだけ起動でき、無効なら理由コード付きで拒否されます"><option value="agent">agent（既定）</option><option value="exploration_only">exploration_only（探索のみ・検査なし）</option><option value="advisor">advisor（ローカル証跡の助言のみ）</option></select>
+          </div>
+          <div class="cfg-field">
             <label>Ollama URL</label>
             <input type="text" id="agentOllamaUrl" value="http://localhost:11434" placeholder="http://localhost:11434">
           </div>
@@ -4733,6 +4737,7 @@ function submitAgentScan() {
     agent_model: document.getElementById('agentModel').value.trim(),
     agent_vision: document.getElementById('agentVision').value,
     agent_runtime_profile: document.getElementById('agentRuntimeProfile').value || 'standard',
+    execution_profile: document.getElementById('agentExecutionProfile')?.value || 'agent',
     agent_max_steps: parseInt(document.getElementById('agentMaxSteps').value) || 50,
     agent_ollama_url: document.getElementById('agentOllamaUrl').value.trim() || 'http://localhost:11434',
     llm_timeout_seconds: parseFloat(document.getElementById('agentLlmTimeout')?.value) || 30,
@@ -6312,7 +6317,7 @@ function dispatchLegacyEvent(event) {
           const cb = _activeStartScanAck.callbacks;
           _clearStartScanAck();
           if (cb && typeof cb.onRejected === 'function') {
-            cb.onRejected(data.message || '');
+          cb.onRejected(data.message || '', data.reason_code || '');
           }
         }
       }

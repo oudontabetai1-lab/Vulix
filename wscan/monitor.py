@@ -2827,10 +2827,12 @@ class MonitorServer:
             cfg = msg.get("config", {}) or {}
             client_nonce = cfg.get("_client_nonce")
 
-            def rejection_data(message: str) -> dict:
+            def rejection_data(message: str, reason_code: str = "") -> dict:
                 # nonce だけを echo し、ブラウザが自分の拒否を識別できるようにする。
                 # config の認証情報などは拒否イベントへ載せない。
                 data = {"message": message}
+                if reason_code and reason_code.replace("_", "").isalnum():
+                    data["reason_code"] = reason_code
                 if isinstance(client_nonce, str):
                     data["_client_nonce"] = client_nonce
                 return data
@@ -2842,7 +2844,8 @@ class MonitorServer:
                         self.emit(
                             "scan_rejected",
                             rejection_data(
-                                "スキャンが既に実行中です。完了後に再試行してください。"
+                                "スキャンが既に実行中です。完了後に再試行してください。",
+                                "scan_already_running",
                             ),
                         )
                     )
@@ -2854,7 +2857,7 @@ class MonitorServer:
             if scope_err:
                 try:
                     asyncio.get_running_loop().create_task(
-                        self.emit("scan_rejected", rejection_data(scope_err))
+                        self.emit("scan_rejected", rejection_data(scope_err, "scope_rejected"))
                     )
                 except RuntimeError:
                     pass

@@ -320,7 +320,7 @@ URL を指定した呼び出しは Agent のスコープで再確認し、対象
 
 #### 探索専用 / Advisor 権限境界（opt-in）
 
-ダッシュボードの「探索専用/Advisor 権限境界」トグル（`features.exploration_only_profile`、既定 off）を有効にすると、低影響な読み取り探索に限定した `exploration_only` プロファイルと、ローカル証跡の参照・助言のみを行う `advisor` プロファイル（ネットワーク送信不可）が利用可能になります。無効または未設定のまま要求した場合は、既存の `agent` モードへフォールバックせず安全側に拒否されます。API（`/api/permission-boundary`）と CLI（`agent --execution-profile` / `--exploration-only-profile`）でも同じ権限表と拒否理由コードを使用します。設計の詳細は [docs/exploration-permission-boundary-adr.md](exploration-permission-boundary-adr.md) を参照してください。
+「実行プロファイル（Agent）」で `agent`（通常の検査）、`exploration_only`（攻撃検査を行わない読み取り探索）、`advisor`（ローカル証跡の助言のみ）を選びます。`exploration_only` または `advisor` は「探索専用/Advisor 権限境界」トグル（`features.exploration_only_profile`、既定 off）を有効にした場合にだけ起動できます。未有効時は Agent へフォールバックせず、開始拒否と理由コードを画面に表示します。選択値は開始要求に含まれ、API（`/api/permission-boundary`）と CLI（`agent --execution-profile` / `--exploration-only-profile`）も同じ権限表を使います。設計の詳細は [docs/exploration-permission-boundary-adr.md](exploration-permission-boundary-adr.md) を参照してください。
 
 ### Hybrid
 

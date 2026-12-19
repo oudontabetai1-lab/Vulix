@@ -31,7 +31,7 @@ import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, TYPE_CHECKING
-from urllib.parse import parse_qsl, urlparse, urlunparse
+from urllib.parse import parse_qsl, urljoin, urlparse, urlunparse
 
 from rich.console import Console
 from rich.rule import Rule
@@ -639,6 +639,21 @@ _CHECK_DESCRIPTIONS: dict[str, str] = {
     "header_injection": "HTTP Header Injection — inject \\r\\n in header-reflected parameters",
 }
 
+# 探索専用プロファイルの system プロンプト。攻撃指示・payload 例・脆弱性報告書式を含めない。
+_EXPLORATION_SYSTEM_PROMPT = """You are a careful web site observer mapping an authorized application without testing it.
+Session marker (never type it into pages or URLs): {SESSION_NONCE}
+
+## Authorization Scope
+{SECURITY_SCOPE}
+
+## Allowed Behaviour
+- Navigate only to the start URL or to links you have observed on a page.
+- Read page content, scroll, and take note of pages, forms, URL parameters and client-side routes.
+- Do not type into fields, submit forms, click buttons, run scripts, or edit URLs by hand.
+- Do not send test input of any kind. This run observes the application only.
+- If you land on about:blank, navigate back to the start URL.
+"""
+
 # Per-session nonce prefix baked into the system prompt. Any
 # "VULNERABILITY FOUND" block that does not carry this nonce is considered
 # untrusted (likely reflected attacker content) and ignored during parsing.
@@ -770,6 +785,28 @@ class AgentScanResult:
 
 
 # ── LLM ファクトリ ──────────────────────────────────────────────────────────
+
+def observed_links_from_state(state) -> list[str]:
+    """browser-use の状態から、現在 URL・タブ URL・ページ上リンク（href）を絶対 URL で返す。
+
+    探索専用プロファイルの遷移許可（観測済みリンク）に使う。取得できなければ空。
+    """
+    base = str(getattr(state, "url", "") or "")
+    links: list[str] = [base] if base else []
+    try:
+        for tab in getattr(state, "tabs", None) or []:
+            tab_url = str(getattr(tab, "url", "") or "")
+            if tab_url:
+                links.append(tab_url)
+        selector_map = getattr(getattr(state, "dom_state", None), "selector_map", None) or {}
+        for node in selector_map.values():
+            href = (getattr(node, "attributes", None) or {}).get("href")
+            if href and not str(href).strip().lower().startswith(("javascript:", "data:")):
+                links.append(urljoin(base, str(href).strip()))
+    except Exception:
+        pass
+    return [u for u in dict.fromkeys(links) if u.startswith(("http://", "https://"))]
+
 
 def _page_state_fingerprint(state) -> str:
     """観測したページ状態の短い fingerprint（loop 検知用・永続化するのはハッシュのみ）。
@@ -1183,6 +1220,10 @@ class AgentBrowserScanner:
                 max_requests=0 if self.execution_profile == ExecutionProfile.ADVISOR.value else max(1, int(self.max_steps) * 10),
             ),
             feature_enabled=self._exploration_only_feature_enabled,
+        )
+        # 探索専用で遷移してよいのは seed URL と、以後ページ上で観測したリンクだけ。
+        self._permission_boundary.approve_navigation(
+            [self.target_url, *self.target_urls, *self.access_urls]
         )
 
     def _maybe_register_grounding_tools(self, controller) -> None:
@@ -2417,7 +2458,11 @@ class AgentBrowserScanner:
 
         self._open_experience_memory()
         await self._select_skills()
-        task = (self._build_recon_task() if self.recon_mode else self._build_task()) + self._skill_context
+        if self.execution_profile == "exploration_only":
+            # skill・経験記憶は攻撃手順や payload を含みうるため探索専用では載せない。
+            task = self._build_exploration_task()
+        else:
+            task = (self._build_recon_task() if self.recon_mode else self._build_task()) + self._skill_context
         browser = None
 
         capabilities = None
@@ -2939,7 +2984,7 @@ class AgentBrowserScanner:
                 all_text += "\n" + final_text
 
             # recon_mode: PAGE_FOUND: <url> パターンを解析して memory に追加
-            if self.recon_mode and not self._harness:
+            if (self.recon_mode or self.execution_profile == "exploration_only") and not self._harness:
                 page_found_re = re.compile(r"PAGE_FOUND:\s*(https?://\S+)", re.IGNORECASE)
                 for m in page_found_re.finditer(all_text):
                     u = m.group(1).rstrip(".,;)")
@@ -3359,6 +3404,8 @@ class AgentBrowserScanner:
             )
             jit_suffix = "\n\n" + builder.build_prompt_block()
 
+        if work.role == AgentRole.EXPLORER and self.execution_profile == "exploration_only":
+            return self._build_exploration_task()
         if work.role == AgentRole.EXPLORER:
             return self._build_recon_task() + (
                 "\nAct only as the Explorer. Enumerate navigation, forms, URL parameters, "
@@ -3467,6 +3514,25 @@ class AgentBrowserScanner:
             + "\nUnresolved reviewer gaps:\n"
             + wrapped_gaps
             + "\nDeterministic work ledger:\n" + ledger + "\nEvidence excerpt:\n" + wrapped_evidence
+        )
+
+    def _build_exploration_task(self) -> str:
+        """探索専用プロファイルのタスク。観測のみで、攻撃指示や payload 文字列を含めない。"""
+        return (
+            f"Observe the authorized web application starting at {_agent_prompt_url(self.target_url)}.\n"
+            "\n"
+            "## Objective\n"
+            "Map reachable pages, links, forms, URL parameters and client-side routes by reading pages.\n"
+            "\n"
+            "## Instructions\n"
+            f"1. Start at {_agent_prompt_url(self.target_url)}\n"
+            "2. Move between pages only by navigating to links that appear on pages you have read.\n"
+            "3. For each unique page you reach, output EXACTLY this line:\n"
+            "   PAGE_FOUND: <full URL>\n"
+            "4. Note forms and their field names, but never type into them or submit them.\n"
+            "5. Do not construct, edit or append query strings yourself.\n"
+            "6. When no unvisited observed link remains or you reach the step limit, write a short "
+            "summary of the site structure and stop."
         )
 
     def _build_task(self) -> str:
@@ -3614,6 +3680,14 @@ class AgentBrowserScanner:
         exclude_field_lines = "\n".join(
             f"  - {field}" for field in self.exclude_fields
         ) or "  - (none)"
+        if self.execution_profile == "exploration_only":
+            return (
+                "This run is observation only. No URL is authorized for testing.\n"
+                "IN-SCOPE URLS (read-only navigation):\n"
+                f"{attack_lines}\n{access_lines}\n"
+                "EXCLUDED URLS (do not open):\n"
+                f"{exclude_url_lines}\n"
+            )
         return (
             "Security probes and vulnerability-test payloads are authorized ONLY when the "
             "current page URL is inside ATTACK TARGETS and does not match EXCLUDED URLS.\n"
@@ -3637,7 +3711,11 @@ class AgentBrowserScanner:
     def _build_role_system_prompt(self, role: AgentRole, nonce: str) -> str:
         """役割に応じた system プロンプトを生成し、共通の provenance 不変条件を注入する。"""
         scope_policy = self._build_security_scope_policy()
-        base = _SECURITY_SYSTEM_PROMPT.replace("{SESSION_NONCE}", nonce).replace(
+        template = (
+            _EXPLORATION_SYSTEM_PROMPT if self.execution_profile == "exploration_only"
+            else _SECURITY_SYSTEM_PROMPT
+        )
+        base = template.replace("{SESSION_NONCE}", nonce).replace(
             "{SECURITY_SCOPE}", scope_policy
         )
         role_header = f"## Active Role: {role.value.upper()}\n"
@@ -3788,6 +3866,8 @@ class AgentBrowserScanner:
             self._runtime_observed_urls.append(current_url)
         if self._scanner_tools is not None:
             await self._scanner_tools.observe_page(self._active_session, current_url)
+        if self.execution_profile == "exploration_only":
+            self._permission_boundary.approve_navigation(observed_links_from_state(state))
         planned_actions = []
         try:
             planned_actions = (

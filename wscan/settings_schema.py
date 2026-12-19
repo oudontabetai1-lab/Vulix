@@ -266,6 +266,8 @@ FIELDS = (
            constraints={"enum": ["auto", "on", "off"]}),
     _field("agent_runtime_profile", "Agent Runtime Profile", "standard", modes=("agent", "hybrid"),
            constraints={"enum": ["minimal", "standard", "experimental"]}),
+    _field("execution_profile", "実行プロファイル", "agent", modes=("agent",),
+           constraints={"enum": ["agent", "exploration_only", "advisor"]}),
     _field("agent_model", "Agent モデル", "", modes=("agent",), redacted=True),
     _field("agent_ollama_url", "Agent Ollama URL", "", modes=("agent",), redacted=True),
     _field("agent_max_steps", "Agent 最大ステップ", 50, modes=("agent",), constraints={"minimum": 0}),

@@ -14,6 +14,8 @@ from unittest.mock import patch
 
 import pytest
 
+from wscan.permission_boundary import PermissionBoundary
+
 import main
 from wscan.agent_engine import AgentEngine, _convert_agent_findings
 from wscan.agent_harness import (
@@ -116,6 +118,7 @@ def test_runtime_profile_capability_manifest_filters_registered_tools(profile, e
     scanner.runtime_profile = profile
     scanner.grounding_tools = True
     scanner._harness = object()
+    scanner._permission_boundary = PermissionBoundary("agent")
     controller = FakeController()
     controller.action("test tool")(lambda: None)
     controller.registry.registry.actions["confirm_injection"] = lambda: None
