@@ -881,34 +881,9 @@ class MonitorServer:
             from wscan import llm_endpoint, llm_privacy
             import httpx
 
-            provider = str(body.get("provider") or "ollama").strip()
-            ollama_url = str(body.get("ollama_url") or "http://localhost:11434").strip()
-            base_url = str(body.get("openai_base_url") or "").strip()
-            send_policy = str(body.get("llm_send_policy") or "local_only").strip()
-            allow_external = llm_privacy.strict_true(body.get("allow_external_llm", False))
-            allowed_endpoints = llm_privacy.normalize_allowed_endpoints(
-                body.get("allowed_llm_endpoints")
-            )
-            resolved_base = (
-                llm_endpoint.resolve_instance_base(provider, base_url)
-                if provider in ("openai", "openai_compatible")
-                else ""
-            )
-            endpoint = llm_privacy.resolve_provider_endpoint(
-                provider, openai_base_url=resolved_base, ollama_url=ollama_url
-            )
-            # 判定は「実際にリクエストする URL」で行う（chat/generate 用の URL で判定して
-            # /api/tags や /models を叩くと、パス付き allowlist や監査の destination とずれる）。
-            _canon = llm_endpoint.canonical_provider(provider)
-            if _canon == "ollama":
-                endpoint = f"{ollama_url.rstrip('/')}/api/tags"
-            elif _canon == "openai":
-                endpoint = llm_endpoint.models_url(resolved_base)
-            policy = llm_privacy.LLMPrivacyPolicy(
-                send_policy=send_policy,
-                allow_external_llm=allow_external,
-                allowed_endpoints=allowed_endpoints,
-            )
+            ctx = self._llm_probe_context(body)
+            provider, endpoint, policy = ctx["provider"], ctx["endpoint"], ctx["policy"]
+            ollama_url = ctx["ollama_url"]
             decision = llm_privacy.evaluate_egress_policy(
                 policy, provider=provider, endpoint=endpoint
             )
@@ -940,17 +915,17 @@ class MonitorServer:
                             "status_code": resp.status_code,
                         }, status_code=200 if ok else 502)
                     if canon == "openai":
-                        api_key = llm_endpoint.resolve_api_key(provider)
-                        if not api_key:
-                            return JSONResponse({
-                                "ok": False, "provider": provider,
-                                "destination": decision.destination, "reason": "missing_api_key",
-                            }, status_code=400)
-                        resp = await client.get(
-                            endpoint,
-                            headers={"Authorization": f"Bearer {api_key}"},
-                            follow_redirects=False,
-                        )
+                        # サーバー保存の API キーは設定済み base URL と完全一致する送信先にだけ付ける。
+                        headers = {}
+                        if ctx["key_bound"]:
+                            api_key = llm_endpoint.resolve_api_key(provider)
+                            if not api_key:
+                                return JSONResponse({
+                                    "ok": False, "provider": provider,
+                                    "destination": decision.destination, "reason": "missing_api_key",
+                                }, status_code=400)
+                            headers["Authorization"] = f"Bearer {api_key}"
+                        resp = await client.get(endpoint, headers=headers, follow_redirects=False)
                         ok = resp.status_code == 200
                         return JSONResponse({
                             "ok": ok,
@@ -995,34 +970,9 @@ class MonitorServer:
             from wscan import llm_endpoint, llm_privacy
             import httpx
 
-            provider = str(body.get("provider") or "ollama").strip()
-            ollama_url = str(body.get("ollama_url") or "http://localhost:11434").strip()
-            base_url = str(body.get("openai_base_url") or "").strip()
-            send_policy = str(body.get("llm_send_policy") or "local_only").strip()
-            allow_external = llm_privacy.strict_true(body.get("allow_external_llm", False))
-            allowed_endpoints = llm_privacy.normalize_allowed_endpoints(
-                body.get("allowed_llm_endpoints")
-            )
-            resolved_base = (
-                llm_endpoint.resolve_instance_base(provider, base_url)
-                if provider in ("openai", "openai_compatible")
-                else ""
-            )
-            endpoint = llm_privacy.resolve_provider_endpoint(
-                provider, openai_base_url=resolved_base, ollama_url=ollama_url
-            )
-            # 判定は「実際にリクエストする URL」で行う（chat/generate 用の URL で判定して
-            # /api/tags や /models を叩くと、パス付き allowlist や監査の destination とずれる）。
-            _canon = llm_endpoint.canonical_provider(provider)
-            if _canon == "ollama":
-                endpoint = f"{ollama_url.rstrip('/')}/api/tags"
-            elif _canon == "openai":
-                endpoint = llm_endpoint.models_url(resolved_base)
-            policy = llm_privacy.LLMPrivacyPolicy(
-                send_policy=send_policy,
-                allow_external_llm=allow_external,
-                allowed_endpoints=allowed_endpoints,
-            )
+            ctx = self._llm_probe_context(body)
+            provider, endpoint, policy = ctx["provider"], ctx["endpoint"], ctx["policy"]
+            ollama_url = ctx["ollama_url"]
             decision = llm_privacy.evaluate_egress_policy(
                 policy, provider=provider, endpoint=endpoint
             )
@@ -1053,14 +1003,13 @@ class MonitorServer:
                         ]
                         return JSONResponse({"ok": True, "models": models, "destination": decision.destination})
                     if canon == "openai":
-                        api_key = llm_endpoint.resolve_api_key(provider)
-                        if not api_key:
-                            return JSONResponse({"ok": False, "models": [], "reason": "missing_api_key"}, status_code=400)
-                        resp = await client.get(
-                            endpoint,
-                            headers={"Authorization": f"Bearer {api_key}"},
-                            follow_redirects=False,
-                        )
+                        headers = {}
+                        if ctx["key_bound"]:
+                            api_key = llm_endpoint.resolve_api_key(provider)
+                            if not api_key:
+                                return JSONResponse({"ok": False, "models": [], "reason": "missing_api_key"}, status_code=400)
+                            headers["Authorization"] = f"Bearer {api_key}"
+                        resp = await client.get(endpoint, headers=headers, follow_redirects=False)
                         if resp.status_code != 200:
                             return JSONResponse({"ok": False, "models": [], "status_code": resp.status_code}, status_code=502)
                         data = resp.json()
@@ -2769,6 +2718,57 @@ class MonitorServer:
     def _is_oob_env_active(self) -> bool:
         from wscan.oob_email import is_oob_env_set
         return is_oob_env_set()
+
+    def _llm_probe_context(self, body: dict) -> dict:
+        """接続テスト/モデル取得の判定コンテキストを作る（純粋寄り・ネットワークなし）。
+
+        ポリシーの正はサーバー側の設定（default_scan_cfg＝config/CLI/serve 既定）。リクエスト本文は
+        ポリシーを**狭める**方向にだけ効く: 送信ポリシーは弱い方、外部許可は双方 True のときだけ、
+        許可エンドポイントはサーバー許可リストとの積集合（サーバー側が空なら本文で制限を追加できる）。
+        サーバー保存の API キーは、設定済み base URL と完全一致する送信先にだけ付ける（key_bound）。
+        """
+        from wscan import llm_endpoint, llm_privacy
+        srv = self.default_scan_cfg or {}
+        rank = {"disabled": 0, "local_only": 1, "external_explicit": 2}
+        srv_mode = str(srv.get("llm_send_policy") or "local_only").strip()
+        mode_rank = rank.get(srv_mode, 0)  # 不正なサーバー設定は disabled（fail closed）
+        if "llm_send_policy" in body:
+            b = str(body.get("llm_send_policy") or "").strip()
+            mode_rank = min(mode_rank, rank.get(b, 0))
+        send_policy = next(k for k, v in rank.items() if v == mode_rank)
+        allow_external = llm_privacy.strict_true(srv.get("allow_external_llm", False))
+        if "allow_external_llm" in body:
+            allow_external = allow_external and llm_privacy.strict_true(body.get("allow_external_llm"))
+        allowed = llm_privacy.normalize_allowed_endpoints(srv.get("allowed_llm_endpoints"))
+        if "allowed_llm_endpoints" in body:
+            requested = llm_privacy.normalize_allowed_endpoints(body.get("allowed_llm_endpoints"))
+            if requested:
+                allowed = (
+                    tuple(e for e in requested if e in allowed) or (llm_privacy.INVALID_ALLOWLIST_SENTINEL,)
+                    if allowed else requested
+                )
+        provider = str(body.get("provider") or "ollama").strip()
+        ollama_url = str(body.get("ollama_url") or "http://localhost:11434").strip()
+        configured_base = str(srv.get("openai_base_url") or "").strip()
+        base_url = str(body.get("openai_base_url") or "").strip() or configured_base
+        is_openai = provider in ("openai", "openai_compatible")
+        resolved_base = llm_endpoint.resolve_instance_base(provider, base_url) if is_openai else ""
+        configured_resolved = llm_endpoint.resolve_instance_base(provider, configured_base) if is_openai else ""
+        # 判定は「実際にリクエストする URL」で行う。
+        canon = llm_endpoint.canonical_provider(provider)
+        endpoint = llm_privacy.resolve_provider_endpoint(
+            provider, openai_base_url=resolved_base, ollama_url=ollama_url)
+        if canon == "ollama":
+            endpoint = f"{ollama_url.rstrip('/')}/api/tags"
+        elif canon == "openai":
+            endpoint = llm_endpoint.models_url(resolved_base)
+        key_bound = bool(is_openai) and (
+            llm_endpoint.models_url(resolved_base) == llm_endpoint.models_url(configured_resolved)
+        )
+        policy = llm_privacy.LLMPrivacyPolicy(
+            send_policy=send_policy, allow_external_llm=allow_external, allowed_endpoints=allowed)
+        return {"provider": provider, "ollama_url": ollama_url, "endpoint": endpoint,
+                "policy": policy, "key_bound": key_bound}
 
     def _effective_oob_config(self):
         from wscan.oob_email import resolve_oob_config

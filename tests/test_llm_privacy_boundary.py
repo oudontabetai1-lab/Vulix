@@ -31,7 +31,8 @@ class _FakeLLMEndpoint:
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if request.method == "GET":
-            self.requests.append({"method": "GET", "path": path, "body": ""})
+            self.requests.append({"method": "GET", "path": path, "body": "", "host": request.url.host,
+                                  "headers": dict(request.headers)})
             if path == "/api/tags":
                 return httpx.Response(200, json={"models": [{"name": "llama3:latest"}, {"name": "qwen2.5:7b"}]})
             if path.endswith("/models"):
@@ -830,3 +831,65 @@ async def test_blocked_agent_call_is_logged_as_blocked_with_privacy_fields_and_g
     assert logged[0]["destination"]
     assert any(g.startswith("llm_input_blocked:agent_input_part_unknown") for g in scanner.llm_input_block_gaps)
     assert any(g.startswith("llm_input_blocked:") for g in result.coverage_gaps)
+
+
+# ── 設定 API（接続テスト/モデル取得）: サーバー設定が正、本文は狭める方向のみ、キーは設定済み base のみ ──
+def _probe_client(tmp_path, monkeypatch, server_cfg):
+    import wscan.monitor as monitor_mod
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    monkeypatch.setenv("WSCAN_LLM_API_KEY", "sk-server-secret-key-424242")
+    srv = MonitorServer(port=0, auth_token="")
+    srv.default_scan_cfg = dict(server_cfg)
+    return TestClient(srv.app)
+
+
+@pytest.mark.parametrize("route", ["/api/v1/settings/llm/test", "/api/v1/settings/llm/models"])
+def test_body_cannot_widen_policy_or_exfiltrate_server_key(tmp_path, monkeypatch, fake_llm, route):
+    attacker = "https://attacker.example/v1"
+    # サーバーは既定(local_only): 本文で外部許可・攻撃者 URL を指定しても止まり、何も送られない
+    client = _probe_client(tmp_path, monkeypatch, {})
+    res = client.post(route, json={
+        "provider": "openai_compatible", "openai_base_url": attacker,
+        "llm_send_policy": "external_explicit", "allow_external_llm": True,
+        "allowed_llm_endpoints": [attacker],
+    })
+    assert res.status_code == 403 and fake_llm.requests == []
+    # サーバー側が外部を許可していても、設定済み base 以外にはキーを付けない
+    configured = "https://configured.example/v1"
+    client = _probe_client(tmp_path, monkeypatch, {
+        "llm_send_policy": "external_explicit", "allow_external_llm": True, "openai_base_url": configured})
+    res = client.post(route, json={"provider": "openai_compatible", "openai_base_url": attacker})
+    assert res.status_code == 200
+    assert fake_llm.requests[-1]["host"] == "attacker.example"
+    assert "authorization" not in {k.lower() for k in fake_llm.requests[-1]["headers"]}
+    assert "sk-server-secret-key-424242" not in json.dumps(fake_llm.requests)
+    # 設定済み base では従来どおりキーを付けて動く（本文で base 省略でも同じ）
+    for body in ({"provider": "openai_compatible", "openai_base_url": configured},
+                 {"provider": "openai_compatible"}):
+        res = client.post(route, json=body)
+        assert res.status_code == 200
+        assert fake_llm.requests[-1]["host"] == "configured.example"
+        assert fake_llm.requests[-1]["headers"]["authorization"] == "Bearer sk-server-secret-key-424242"
+
+
+def test_body_can_only_narrow_policy_and_allowlist(tmp_path, monkeypatch, fake_llm):
+    route = "/api/v1/settings/llm/models"
+    ext = "https://configured.example/v1"
+    other = "https://other.example/v1"
+    srv = {"llm_send_policy": "external_explicit", "allow_external_llm": True,
+           "openai_base_url": ext, "allowed_llm_endpoints": [ext]}
+    client = _probe_client(tmp_path, monkeypatch, srv)
+    base = {"provider": "openai_compatible", "openai_base_url": ext}
+    assert client.post(route, json=base).status_code == 200
+    # 本文の allowlist 拡張・別 endpoint は不可
+    assert client.post(route, json={**base, "allowed_llm_endpoints": [ext, other]}).status_code == 200  # 積集合=ext
+    assert client.post(route, json={**base, "openai_base_url": other, "allowed_llm_endpoints": [other]}).status_code == 403
+    assert client.post(route, json={**base, "openai_base_url": other}).status_code == 403
+    # 本文は狭められる: ポリシーを local_only に下げる / 外部許可を False にする
+    assert client.post(route, json={**base, "llm_send_policy": "local_only"}).status_code == 403
+    assert client.post(route, json={**base, "allow_external_llm": False}).status_code == 403
+    assert client.post(route, json={**base, "allow_external_llm": "true"}).status_code == 403
+    # サーバーが local_only なら本文の external_explicit は無効
+    client = _probe_client(tmp_path, monkeypatch, {"llm_send_policy": "local_only", "openai_base_url": ext})
+    res = client.post(route, json={**base, "llm_send_policy": "external_explicit", "allow_external_llm": True})
+    assert res.status_code == 403
