@@ -81,8 +81,6 @@
     const stream = monitor && monitor.contentWindow && monitor.contentWindow._eventStream;
     if (stream && typeof stream.reconnect === 'function') stream.reconnect();
     else if (monitor && !monitor.getAttribute('src')) monitor.src = '/monitor';
-    const notice = context.querySelector('.scan-stale-notice');
-    if (notice) notice.textContent = '再同期を要求しました。最新の値を取得しています';
     refreshStreamBadges();
   }
   context.addEventListener('click', (event) => {
@@ -102,10 +100,6 @@
     setBadge('.scan-conn-badge', 'scan-conn-badge', 'conn', connection, CONNECTION_LABELS[connection], 'ダッシュボードとサーバの接続状態');
     setBadge('.scan-freshness-badge', 'scan-freshness-badge', 'freshness', derived.freshness,
       FRESHNESS_LABELS[derived.freshness] || derived.freshness, FRESHNESS_REASONS[derived.reason]);
-    // 接続中のまま古くなった変化だけを 1 回読み上げる（切断は接続バッジが伝える）。
-    const notice = context.querySelector('.scan-stale-notice');
-    const noticeText = derived.reason === 'no_recent_event' ? `表示が古くなっています: ${FRESHNESS_REASONS.no_recent_event}` : '';
-    if (notice && notice.textContent !== noticeText) notice.textContent = noticeText;
     // 古い値は確定に見せない。バーに印を付け、再同期の操作を出す。
     const prompt = presentation.deriveResyncPrompt({ freshness: derived.freshness, reason: derived.reason, connection });
     const bar = context.querySelector('.scan-status-bar');
@@ -114,9 +108,15 @@
       else delete bar.dataset.stale;
     }
     if (!prompt.show) resyncRequestedAt = 0;
+    const pending = prompt.show && resyncRequestedAt > 0 && Date.now() - resyncRequestedAt < RESYNC_PENDING_MS;
+    // 接続中のまま古くなった変化と再同期要求だけを 1 回読み上げる（切断は接続バッジが伝える）。
+    const notice = context.querySelector('.scan-stale-notice');
+    const noticeText = pending
+      ? '再同期を要求しました。最新の値を取得しています'
+      : (derived.reason === 'no_recent_event' ? `表示が古くなっています: ${FRESHNESS_REASONS.no_recent_event}` : '');
+    if (notice && notice.textContent !== noticeText) notice.textContent = noticeText;
     const resync = context.querySelector('.scan-resync-btn');
     if (resync) {
-      const pending = prompt.show && resyncRequestedAt > 0 && Date.now() - resyncRequestedAt < RESYNC_PENDING_MS;
       const text = pending ? '↻ 再同期中…' : '↻ 再同期（表示値は未確定）';
       if (resync.hidden !== !prompt.show) resync.hidden = !prompt.show;
       if (resync.textContent !== text) resync.textContent = text;
