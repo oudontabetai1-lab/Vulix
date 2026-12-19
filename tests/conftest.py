@@ -5,8 +5,35 @@
 state_paths の既定解決を検証するテストは自前で env を指定するので影響しない。
 """
 
-import pytest
+import os
 import webbrowser
+
+import pytest
+
+from wscan.open_policy import NO_AUTO_OPEN_ENV
+
+# import 時点（テスト収集・module/session fixture 実行前）から自動起動を抑止する。
+for _k, _v in NO_AUTO_OPEN_ENV.items():
+    os.environ[_k] = _v
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _guard_browser_open_for_session():
+    """セッション全体（module/class fixture を含む）で既定ブラウザ起動を遮断する。"""
+    mp = pytest.MonkeyPatch()
+    for key, val in NO_AUTO_OPEN_ENV.items():
+        mp.setenv(key, val)
+
+    def blocked_open(target, *args, **kwargs):
+        raise AssertionError(f"Test session attempted to open a browser: {target}")
+
+    mp.setattr(webbrowser, "open", blocked_open)
+    mp.setattr(webbrowser, "open_new", blocked_open)
+    mp.setattr(webbrowser, "open_new_tab", blocked_open)
+    try:
+        yield
+    finally:
+        mp.undo()
 
 
 @pytest.fixture(autouse=True)
@@ -17,7 +44,8 @@ def _isolate_wscan_state_dir(tmp_path, monkeypatch):
 @pytest.fixture(autouse=True)
 def _prevent_browser_open_during_tests(monkeypatch, request):
     """Propagate no-open policy and fail if code bypasses the shared guard."""
-    monkeypatch.setenv("WSCAN_NO_AUTO_OPEN", "1")
+    for key, val in NO_AUTO_OPEN_ENV.items():
+        monkeypatch.setenv(key, val)
     attempted = []
 
     def blocked_open(target, *args, **kwargs):

@@ -2343,6 +2343,19 @@ def _effective_open_report(args) -> bool:
     return True
 
 
+def _effective_serve_open_report(open_browser: bool, requested: bool = True, env=None) -> bool:
+    """serve 経由で起動したスキャンの HTML レポート自動オープンの実効値を返す。
+
+    - テスト/CI の no-auto-open ポリシー下、または ``--no-open-browser``（非ローカルバインド等）
+      の場合は開かない。
+    - それ以外は設定値（``cfg.get("open_report", True)``）に従う。
+    """
+    from wscan.open_policy import auto_open_disabled
+    if auto_open_disabled(env) or not open_browser:
+        return False
+    return bool(requested)
+
+
 def get_dashboard_url(
     port: int,
     scan_id: str | None = None,
@@ -3904,7 +3917,8 @@ async def run_serve(args):
                     exclude_fields=cfg.get("exclude_fields", []) or [],
                     max_steps=_serve_ints["agent_max_steps"],
                     agent_vision=cfg.get("agent_vision", "auto"),
-                    open_report=bool(cfg.get("open_report", True)),
+                    # --no-open-browser（または非ローカルバインド）時は serve 経由のスキャンでも開かない
+                    open_report=_effective_serve_open_report(open_browser, cfg.get("open_report", True)),
                     monitor=monitor,
                     port=port,
                     extra_headers=_hdrs,
@@ -4189,7 +4203,8 @@ async def run_serve(args):
                 interactive_plan=bool(cfg.get("interactive_plan", False)),
                 interactive_crawl_review=bool(cfg.get("interactive_crawl_review", False)),
                 skip_registration=bool(cfg.get("skip_registration", True)),
-                open_report=bool(cfg.get("open_report", True)),
+                # --no-open-browser（または非ローカルバインド）時は serve 経由のスキャンでも開かない
+                open_report=_effective_serve_open_report(open_browser, cfg.get("open_report", True)),
                 enable_ai_analysis=bool(cfg.get("enable_ai_analysis", True)),
                 enable_waf_detection=bool(cfg.get("enable_waf_detection", True)),
                 enable_payload_learning=bool(cfg.get("enable_payload_learning", True)),
