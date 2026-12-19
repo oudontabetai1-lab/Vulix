@@ -23,6 +23,7 @@ from wscan.passive_observation import (
     from_manual_crawl_event,
     from_network_capture_pair,
     from_proxy_item,
+    analyze_passive_reflections,
 )
 from wscan.request_logger import RequestLogger
 from wscan.runtime_scope_guard import ScopePolicy
@@ -60,6 +61,68 @@ def test_observation_config_backward_compatible_and_fail_closed():
     assert cfg_partial.scope_policy().is_configured is False
     assert cfg_partial.retention_max_events == 5000
     assert cfg_partial.persist_to_audit_log is True
+
+
+def test_passive_reflection_exact_and_escaped_safe_twin_are_observations_only():
+    marker_secret = "SENTINEL_REFLECT_SECRET_12345"
+    reflected = analyze_passive_reflections(
+        url="https://app.example.test/search?q=%3Ctag%3E", request_body=None,
+        request_headers={}, response_body="<p><tag></p>", scope_id="assessment-a",
+    )
+    safe_twin = analyze_passive_reflections(
+        url="https://app.example.test/search?q=%3Ctag%3E", request_body=None,
+        request_headers={}, response_body="<p>&lt;tag&gt;</p>", scope_id="assessment-a",
+    )
+    assert reflected and reflected[0]["match_kind"] == "exact"
+    assert safe_twin and safe_twin[0]["match_kind"] == "html_escaped"
+    assert all(item["confidence"] == "text_match_observation" for item in reflected + safe_twin)
+    secret_obs = analyze_passive_reflections(
+        url="https://app.example.test/search?q=" + marker_secret, request_body=None,
+        request_headers={}, response_body="echo " + marker_secret,
+    )
+    assert secret_obs and marker_secret not in json.dumps(secret_obs)
+
+
+def test_passive_marker_trace_orders_occurrences_and_keeps_assessments_separate():
+    cfg = ObservationConfig(enabled=True, target_urls=("https://app.example.test",), scan_id="assessment-a")
+    pipeline = PassiveObservationPipeline(cfg)
+    first = pipeline.process_one({"source": "browser", "url": "https://app.example.test/a", "status": 200,
+                                 "captured_at": 10, "response_body": "first SAFE_MARK"})
+    second = pipeline.process_one({"source": "browser", "url": "https://app.example.test/b", "status": 200,
+                                  "captured_at": 20, "response_body": "second SAFE_MARK", "dom_snapshot": "<p>SAFE_MARK</p>"})
+    assert first and second
+    result = pipeline.trace_marker("SAFE_MARK", scan_id="assessment-a")
+    assert len(result["occurrences"]) == 3
+    assert result["first_seen"]["observation_id"] == first["capture_id"]
+    assert {item["response_source"] for item in result["occurrences"]} == {"http_body_preview", "dom_preview"}
+    other = pipeline.process_one({"source": "browser", "scan_id": "assessment-b", "url": "https://app.example.test/c",
+                                  "status": 200, "captured_at": 30, "response_body": "SAFE_MARK"})
+    assert other and len(pipeline.trace_marker("SAFE_MARK", scan_id="assessment-b")["occurrences"]) == 1
+    assert len(pipeline.trace_marker("SAFE_MARK", scan_id="assessment-a")["occurrences"]) == 3
+
+
+def test_passive_token_observation_uses_refs_and_reports_rotation_and_expiry():
+    cfg = ObservationConfig(enabled=True, target_urls=("https://app.example.test",), scan_id="assessment-token")
+    pipeline = PassiveObservationPipeline(cfg)
+    secret1, secret2 = "SENTINEL_COOKIE_VALUE_11111", "SENTINEL_COOKIE_VALUE_22222"
+    observations = []
+    for idx, (cookie, response_headers) in enumerate(((secret1, {}), (secret2, {}), ("", {"Set-Cookie": "sid=; Max-Age=0"})), 1):
+        event = pipeline.process_one({"source": "browser", "url": f"https://app.example.test/{idx}", "status": 200,
+                                      "captured_at": idx, "request_headers": {"Cookie": f"sid={cookie}"} if cookie else {},
+                                      "response_headers": response_headers, "response_body": cookie or "cleared",
+                                      "dom_snapshot": cookie or "cleared", "capture_id": f"token-{idx}"})
+        observations.extend((event or {}).get("http", {}).get("token_lifecycle", []))
+    assert [row["state"] for row in observations] == ["first_seen", "updated", "expired"]
+    dumped = json.dumps(pipeline.list_envelopes())
+    assert secret1 not in dumped and secret2 not in dumped
+    assert all(row["authentication_status"] == "unconfirmed" for row in observations)
+
+
+def test_passive_reflection_reports_truncated_response_without_finding():
+    result = analyze_passive_reflections(url="https://app.example.test/?q=needle", request_body=None,
+                                         request_headers={}, response_body="needle", truncated=True)
+    assert result[0]["truncated"] is True
+    assert "finding" not in json.dumps(result).lower()
 
 
 def test_envelope_http_compression_binary_redirect_and_tls_alignment():
@@ -429,6 +492,7 @@ def test_monitor_observation_api_endpoints():
             "target_urls": ["https://app.example.test"],
             "sources": ["manual_browser", "proxy", "scanner"],
             "retention_max_events": 100,
+            "scan_id": "api-scan",
         },
     )
     assert st1.status_code == 200
@@ -438,10 +502,16 @@ def test_monitor_observation_api_endpoints():
 
     # proxy item を 1 件処理して状態確認
     mon.observation_pipeline.process_one(
-        from_proxy_item({"id": "p1", "method": "POST", "url": "https://app.example.test/api/v1", "status": 201})
+        {"source": "proxy", "capture_id": "p1", "method": "POST", "url": "https://app.example.test/api/v1",
+         "status": 201, "response_body": "observed API_MARK_12345"}
     )
     st2 = client.get("/api/v1/observation/status").json()
     assert st2["stats"]["retained"] == 1
+    traced = client.post("/api/v1/observation/marker-trace", json={"marker": "API_MARK_12345", "scan_id": "api-scan"}).json()
+    assert traced["first_seen"]["observation_id"] == "p1"
+    assert traced["authentication_status"] == "unconfirmed"
+    assert "API_MARK_12345" not in json.dumps(traced)
+    assert client.post("/api/v1/observation/marker-trace", json={"marker": "API_MARK_12345"}).status_code == 400
 
     # purge で削除
     pr = client.post("/api/v1/observation/purge", json={})

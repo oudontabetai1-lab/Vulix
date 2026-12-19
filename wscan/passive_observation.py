@@ -20,12 +20,15 @@ import collections
 from dataclasses import dataclass, field
 import datetime
 import hashlib
+import html
+import json
 import logging
 import re
 import threading
 import time
 from typing import Any, Callable, Iterable, Mapping, Optional
 from urllib.parse import urlsplit
+from urllib.parse import parse_qsl
 
 from wscan import request_logger, url_scope
 from wscan.runtime_scope_guard import ScopePolicy, evaluate_scope
@@ -210,6 +213,173 @@ MAX_HEADER_VALUE_LEN: int = 2048
 MAX_RETAINED_ENDPOINTS: int = 1000
 
 
+def _request_values_for_observation(url: str, body: Any, headers: Mapping[str, Any]) -> list[tuple[str, str, str]]:
+    """取得済みリクエストから値を一時抽出する（返却・保存対象は field 名と位置だけ）。"""
+    values: list[tuple[str, str, str]] = []
+    try:
+        values.extend(("query", key, val) for key, val in parse_qsl(urlsplit(url).query, keep_blank_values=True) if val)
+    except Exception:
+        pass
+    for key, raw in headers.items():
+        name, value = str(key).strip(), str(raw or "")
+        if name.lower() == "cookie":
+            for pair in value.split(";"):
+                cookie_name, sep, cookie_value = pair.strip().partition("=")
+                if sep and cookie_value:
+                    values.append(("cookie", cookie_name, cookie_value))
+        elif name.lower() not in {"authorization", "proxy-authorization", "content-type", "content-length", "host", "user-agent"} and value:
+            values.append(("header", name, value))
+    if isinstance(body, bytes):
+        body = body.decode("utf-8", errors="replace")
+    content_type = _header_value(headers, "content-type").lower()
+    if isinstance(body, str) and body and "application/x-www-form-urlencoded" in content_type:
+        try:
+            values.extend(("form", key, val) for key, val in parse_qsl(body, keep_blank_values=True) if val)
+        except Exception:
+            pass
+    if isinstance(body, str) and body and ("json" in content_type or body.lstrip().startswith(("{", "["))):
+        try:
+            parsed = json.loads(body)
+            def walk(node: Any, path: str = "") -> None:
+                if isinstance(node, Mapping):
+                    for key, value in node.items():
+                        walk(value, f"{path}/{key}")
+                elif isinstance(node, list):
+                    for idx, value in enumerate(node):
+                        walk(value, f"{path}/{idx}")
+                elif node is not None and str(node):
+                    values.append(("json", path or "/", str(node)))
+            walk(parsed)
+        except (ValueError, TypeError):
+            pass
+    return list(dict.fromkeys(values))
+
+
+def analyze_passive_reflections(
+    *, url: str, request_body: Any, request_headers: Mapping[str, Any], response_body: Any,
+    truncated: bool = False, scope_id: str = "",
+) -> list[dict[str, Any]]:
+    """取得済み通信の値一致位置を観測化する。脆弱性判定や Finding 生成はしない。"""
+    if isinstance(response_body, bytes):
+        response_body = response_body.decode("utf-8", errors="replace")
+    response = str(response_body or "")
+    if not response:
+        return []
+    matches: list[dict[str, Any]] = []
+    for kind, field_name, value in _request_values_for_observation(url, request_body, request_headers):
+        from wscan.injection_point import InjectionPoint
+        location = {"query": "url_param", "form": "form", "json": "json_body", "cookie": "form", "header": "form"}.get(kind, "form")
+        point = InjectionPoint(location=location, url=url, parameter_id=field_name,
+                               display_name=field_name, method="GET" if kind == "query" else "POST")
+        surface_key = "\0".join((*point.stable_key_parts(), scope_id))
+        surface_id = "surface_" + hashlib.sha256(surface_key.encode()).hexdigest()[:16]
+        variants = ((value, "exact"), (html.escape(value, quote=True), "html_escaped"))
+        seen: set[tuple[int, str]] = set()
+        for needle, match_kind in variants:
+            if not needle or needle == value and match_kind != "exact":
+                continue
+            start = 0
+            while (offset := response.find(needle, start)) >= 0:
+                key = (offset, match_kind)
+                if key not in seen:
+                    matches.append({"surface_ref_id": surface_id, "input_kind": kind,
+                                    "input_location": field_name, "response_source": "http_body",
+                                    "response_offset": offset, "match_kind": match_kind,
+                                    "truncated": bool(truncated), "confidence": "text_match_observation"})
+                    seen.add(key)
+                start = offset + max(1, len(needle))
+    return sorted(matches, key=lambda item: (item["response_offset"], item["surface_ref_id"], item["match_kind"]))
+
+
+def trace_passive_marker(envelopes: Iterable[Mapping[str, Any]], marker: str) -> dict[str, Any]:
+    """保持済み envelope の本文 preview に対する無害な marker の時系列照会。"""
+    inspected = list(envelopes)
+    needle = str(marker or "")
+    if not needle or len(needle) > 256:
+        return {"marker_ref_id": "", "first_seen": None, "occurrences": [],
+                "coverage": {"observations_scanned": len(inspected)}}
+    marker_id = "marker_" + hashlib.sha256(needle.encode("utf-8")).hexdigest()[:16]
+    occurrences: list[dict[str, Any]] = []
+    for env in inspected:
+        http = env.get("http") or {}
+        for source, body, truncated in (
+            ("http_body_preview", http.get("response_body_preview"), "response_body" in (env.get("capture_status") or {}).get("truncated_fields", [])),
+            ("dom_preview", http.get("dom_preview"), bool((env.get("capture_status") or {}).get("dom_truncated"))),
+        ):
+            if not isinstance(body, str):
+                continue
+            start = 0
+            while (offset := body.find(needle, start)) >= 0:
+                occurrences.append({"observation_id": str(env.get("capture_id") or ""),
+                                    "captured_at": float(env.get("captured_at") or 0),
+                                    "source": str(env.get("source") or "unknown"),
+                                    "response_source": source, "offset": offset, "truncated": truncated})
+                start = offset + max(1, len(needle))
+    occurrences.sort(key=lambda item: (item["captured_at"], item["observation_id"], item["offset"]))
+    return {"marker_ref_id": marker_id, "first_seen": occurrences[0] if occurrences else None,
+            "occurrences": occurrences,
+            "coverage": {"observations_scanned": len(inspected),
+                         "truncated_bodies": sum("response_body" in (e.get("capture_status") or {}).get("truncated_fields", []) for e in inspected),
+                         "dom_truncated": sum(bool((e.get("capture_status") or {}).get("dom_truncated")) for e in inspected)}}
+
+
+def summarize_token_headers(request_headers: Mapping[str, Any], response_headers: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """既存 token_lifecycle の安全な参照IDで取得済み token header を要約する。"""
+    from wscan.token_lifecycle import derive_token_ref_id
+    observations: list[dict[str, Any]] = []
+    for key, raw in request_headers.items():
+        name = str(key).lower()
+        value = str(raw or "")
+        if name == "cookie":
+            for part in value.split(";"):
+                cookie_name, sep, cookie_value = part.strip().partition("=")
+                if sep and cookie_value:
+                    observations.append({"kind": "cookie", "name": cookie_name,
+                                         "token_ref_id": derive_token_ref_id(cookie_value), "state": "present"})
+        elif name == "authorization" and value.lower().startswith("bearer "):
+            token = value[7:].strip()
+            if token:
+                observations.append({"kind": "bearer", "name": "authorization",
+                                     "token_ref_id": derive_token_ref_id(token), "state": "present"})
+        elif name in {"x-csrf-token", "csrf-token", "x-xsrf-token"} and value:
+            observations.append({"kind": "csrf", "name": name,
+                                 "token_ref_id": derive_token_ref_id(value), "state": "present"})
+    for key, raw in response_headers.items():
+        if str(key).lower() != "set-cookie":
+            continue
+        value = str(raw or "")
+        cookie_name, sep, cookie_value = value.partition("=")
+        if not sep:
+            continue
+        attrs = cookie_value.split(";")
+        actual_value = attrs[0].strip()
+        deleted = any(part.strip().lower() in {"max-age=0", "max-age=-1"} for part in attrs[1:])
+        observations.append({"kind": "cookie", "name": cookie_name.strip(),
+                             "token_ref_id": derive_token_ref_id(actual_value) if actual_value else "",
+                             "state": "expired" if deleted else "present"})
+    return observations
+
+
+def _mask_observed_token_values(text: Any, headers: Mapping[str, Any]) -> Any:
+    """捕捉本文から取得済み Cookie/Bearer/CSRF の生値を除去する。"""
+    if not isinstance(text, (str, bytes)):
+        return text
+    raw = text.decode("utf-8", errors="replace") if isinstance(text, bytes) else text
+    secrets: list[str] = []
+    for key, value in headers.items():
+        name, val = str(key).lower(), str(value or "")
+        if name == "cookie":
+            secrets.extend(part.strip().partition("=")[2] for part in val.split(";") if "=" in part)
+        elif name == "authorization" and val.lower().startswith("bearer "):
+            secrets.append(val[7:].strip())
+        elif name in {"x-csrf-token", "csrf-token", "x-xsrf-token"}:
+            secrets.append(val)
+    for secret in sorted((s for s in secrets if s), key=len, reverse=True):
+        for variant in {secret, html.escape(secret, quote=True)}:
+            raw = raw.replace(variant, "<redacted>")
+    return raw
+
+
 def _normalize_timestamp(raw: Any) -> float:
     """epoch 秒・ミリ秒・ISO-8601 文字列を epoch 秒（float）へ正規化する。"""
     if raw is None or raw == "":
@@ -266,6 +436,39 @@ def sanitize_raw_event_for_queue(
     """非同期キュー投入前に生秘匿値と巨大本文を同期的に伏字化・上限化する（純粋関数）。"""
     sanitized = dict(raw_event)
     is_auth_masked = bool(sanitized.get("_authentication") or sanitized.get("authentication_active"))
+
+    if not is_auth_masked:
+        raw_url = str(sanitized.get("url") or "")
+        raw_req_hdrs = sanitized.get("request_headers") or sanitized.get("headers") or {}
+        raw_resp_hdrs = sanitized.get("response_headers") or {}
+        raw_post = sanitized.get("post_data")
+        raw_resp = sanitized.get("response_body", sanitized.get("body"))
+        if isinstance(raw_resp, bytes):
+            response_for_match = raw_resp[:max_body_preview_chars]
+        else:
+            response_for_match = str(raw_resp or "")[:max_body_preview_chars]
+        sanitized["_passive_reflections"] = analyze_passive_reflections(
+            url=raw_url, request_body=raw_post,
+            request_headers=raw_req_hdrs if isinstance(raw_req_hdrs, Mapping) else {},
+            response_body=response_for_match,
+            truncated=bool(raw_event.get("response_body_truncated")) or len(str(raw_resp or "")) > max_body_preview_chars,
+            scope_id=str(raw_event.get("assessment_id") or raw_event.get("scan_id") or raw_event.get("session_id") or ""),
+        )
+        sanitized["_token_observations"] = summarize_token_headers(
+            raw_req_hdrs if isinstance(raw_req_hdrs, Mapping) else {},
+            raw_resp_hdrs if isinstance(raw_resp_hdrs, Mapping) else {},
+        )
+        if raw_resp is not None:
+            safe_resp = _mask_observed_token_values(raw_resp, raw_req_hdrs if isinstance(raw_req_hdrs, Mapping) else {})
+            if "response_body" in sanitized:
+                sanitized["response_body"] = safe_resp
+            elif "body" in sanitized:
+                sanitized["body"] = safe_resp
+        raw_dom = sanitized.get("dom_snapshot") or sanitized.get("dom")
+        if raw_dom is not None:
+            safe_dom = _mask_observed_token_values(raw_dom, raw_req_hdrs if isinstance(raw_req_hdrs, Mapping) else {})
+            sanitized["dom_snapshot"], sanitized["dom_truncated"] = _redact_preview(safe_dom, max_len=max_body_preview_chars)
+            sanitized.pop("dom", None)
 
     if is_auth_masked:
         sanitized["url"] = "[authentication]"
@@ -718,7 +921,8 @@ def build_observation_envelope(
         if event_kind == "http_exchange":
             missing_fields.append("response_body")
     else:
-        resp_body_preview, resp_trunc = _redact_preview(raw_resp_body, max_len=max_body_preview_chars)
+        safe_resp_body = _mask_observed_token_values(raw_resp_body, raw_req_headers if isinstance(raw_req_headers, Mapping) else {})
+        resp_body_preview, resp_trunc = _redact_preview(safe_resp_body, max_len=max_body_preview_chars)
         if resp_trunc or bool(raw_event.get("response_body_truncated")):
             resp_body_status = "truncated"
             truncated_fields.append("response_body")
@@ -767,6 +971,26 @@ def build_observation_envelope(
             for k in ("query", "form", "json", "xml", "multipart", "cookie", "header", "graphql")
         }
     )
+    reflections = raw_event.get("_passive_reflections")
+    if not isinstance(reflections, list):
+        reflections = analyze_passive_reflections(
+        url=raw_url, request_body=None if (is_auth_masked or req_is_bin) else raw_post,
+        request_headers=raw_req_headers if isinstance(raw_req_headers, Mapping) else {},
+        response_body=None if (is_auth_masked or resp_is_bin or not capture_bodies) else raw_resp_body,
+        truncated=resp_body_status == "truncated",
+        scope_id=str(raw_event.get("assessment_id") or raw_event.get("scan_id") or scan_id or raw_event.get("session_id") or session_id),
+        ) if event_kind == "http_exchange" and not is_auth_masked else []
+    token_observations = raw_event.get("_token_observations")
+    if not isinstance(token_observations, list):
+        token_observations = summarize_token_headers(
+            raw_req_headers if isinstance(raw_req_headers, Mapping) else {},
+            raw_resp_headers if isinstance(raw_resp_headers, Mapping) else {},
+        ) if event_kind == "http_exchange" and not is_auth_masked else []
+    raw_dom = raw_event.get("dom_snapshot") or raw_event.get("dom")
+    dom_preview, dom_truncated = _redact_preview(
+        _mask_observed_token_values(raw_dom, raw_req_headers if isinstance(raw_req_headers, Mapping) else {}),
+        max_len=max_body_preview_chars,
+    ) if raw_dom is not None and not is_auth_masked else (None, False)
 
     # ブラウザ操作メタデータ（入力生値は保持しない）
     browser_action = None
@@ -837,6 +1061,9 @@ def build_observation_envelope(
             "request_body_preview": req_body_preview,
             "response_body_preview": resp_body_preview,
             "input_points": input_points,
+            "passive_reflections": reflections,
+            "dom_preview": dom_preview,
+            "token_observations": token_observations,
         },
         "browser_action": browser_action,
         "capture_status": {
@@ -846,6 +1073,7 @@ def build_observation_envelope(
             "missing_fields": list(dict.fromkeys(missing_fields)),
             "omitted_fields": list(dict.fromkeys(omitted_fields)),
             "truncated_fields": list(dict.fromkeys(truncated_fields)),
+            "dom_truncated": bool(dom_truncated or raw_event.get("dom_truncated")),
             "storage_status": storage_status,
         },
     }
@@ -1012,6 +1240,7 @@ class PassiveObservationPipeline:
         self._endpoints: "collections.OrderedDict[str, dict[str, Any]]" = collections.OrderedDict()
         self._alerts: list[dict[str, Any]] = []
         self._subscribers: list[Callable[[dict[str, Any]], Any]] = []
+        self._token_refs: dict[tuple[str, str, str], str] = {}
 
         # 統計カウンタ
         self.received_count: int = 0
@@ -1043,6 +1272,7 @@ class PassiveObservationPipeline:
             self._config = ObservationConfig(enabled=False)
             self._tls_config = None
             self._audit_logger = None
+            self._token_refs.clear()
 
     def configure(self, config: ObservationConfig) -> dict[str, Any]:
         """検査単位の観測設定を更新する。"""
@@ -1218,6 +1448,31 @@ class PassiveObservationPipeline:
                 self._update_knowledge_locked(merged)
                 return merged
 
+            http = envelope.get("http") or {}
+            token_events = []
+            token_scope = str(envelope.get("scan_id") or envelope.get("session_id") or "")
+            for item in http.get("token_observations", []):
+                key = (token_scope, str(item.get("kind") or ""), str(item.get("name") or ""))
+                ref = str(item.get("token_ref_id") or "")
+                if not token_scope:
+                    state = "unscoped"
+                elif item.get("state") == "expired":
+                    state = "expired"
+                    self._token_refs.pop(key, None)
+                elif not self._token_refs.get(key):
+                    state = "first_seen"
+                    self._token_refs[key] = ref
+                elif self._token_refs[key] != ref:
+                    state = "updated"
+                    self._token_refs[key] = ref
+                else:
+                    state = "present"
+                token_events.append({"kind": item.get("kind"), "name": item.get("name"),
+                                     "token_ref_id": ref, "state": state,
+                                     "captured_at": envelope.get("captured_at"),
+                                     "authentication_status": "unconfirmed"})
+            http["token_lifecycle"] = token_events
+
             self._envelopes[dedup_key] = envelope
             self.processed_count += 1
             self._apply_retention_locked()
@@ -1259,6 +1514,12 @@ class PassiveObservationPipeline:
         if not http.get("is_binary") and inc_http.get("is_binary"):
             http["is_binary"] = True
             http["binary_metadata"] = inc_http.get("binary_metadata")
+        if not http.get("passive_reflections") and inc_http.get("passive_reflections"):
+            http["passive_reflections"] = list(inc_http["passive_reflections"])
+        if http.get("dom_preview") is None and inc_http.get("dom_preview") is not None:
+            http["dom_preview"] = inc_http["dom_preview"]
+        if inc_http.get("token_observations"):
+            http["token_observations"] = list(inc_http["token_observations"])
 
         merged["http"] = http
 
@@ -1387,7 +1648,10 @@ class PassiveObservationPipeline:
             if not scan_id and older_than is None:
                 self._endpoints.clear()
                 self._alerts.clear()
+                self._token_refs.clear()
             elif removed > 0:
+                if scan_id:
+                    self._token_refs = {key: value for key, value in self._token_refs.items() if key[0] != scan_id}
                 self._rebuild_knowledge_locked()
             return removed
 
@@ -1398,6 +1662,17 @@ class PassiveObservationPipeline:
             safe_offset = max(0, int(offset))
             safe_limit = max(1, min(500, int(limit)))
             return items[safe_offset : safe_offset + safe_limit]
+
+    def trace_marker(self, marker: str, *, scan_id: str = "") -> dict[str, Any]:
+        """保持済み観測だけを指定 assessment（scan）内で検索する。"""
+        with self._lock:
+            self._apply_retention_locked()
+            if not scan_id:
+                result = trace_passive_marker([], marker)
+                result["scope_required"] = True
+                return result
+            rows = [env for env in self._envelopes.values() if env.get("scan_id") == scan_id]
+            return trace_passive_marker(rows, marker)
 
     def knowledge_snapshot(self) -> dict[str, Any]:
         """LLM 非依存の決定論的観測サマリ（エンドポイント・状態・アラート）を返す。"""
