@@ -1019,8 +1019,26 @@ class AgentHarness:
         """Controller が編集/停止状態を含む Planner 状態を checkpoint に保存する。"""
         if not isinstance(plan, dict):
             raise TypeError("exploration plan must be a mapping")
-        self.state.exploration_plan = dict(plan)
+        normalized = dict(plan)
+        items = normalized.get("items", [])
+        if not isinstance(items, list):
+            raise ValueError("exploration plan items must be a list")
+        unique = {}
+        for item in items:
+            if not isinstance(item, dict) or not item.get("item_id"):
+                continue
+            unique.setdefault(str(item["item_id"]), dict(item))
+        normalized["items"] = list(unique.values())
+        normalized.setdefault("remaining_budget", self.remaining_steps)
+        self.state.exploration_plan = normalized
         self.checkpoint()
+
+    def set_exploration_status(self, status: str, *, reason: str = "") -> None:
+        if status not in {"running", "paused", "stopped"}:
+            raise ValueError("invalid exploration status")
+        plan = dict(self.state.exploration_plan)
+        plan.update(status=status, next_reason=reason, remaining_budget=self.remaining_steps)
+        self.save_exploration_plan(plan)
 
     def stop_exploration(self, reason: str = "human_stop") -> None:
         self.state.stop_reason = reason

@@ -1,5 +1,5 @@
 from wscan.exploration_planner import (
-    ExplorationWorkItem, ObservationState, build_plan, classify_observation, plan_with_llm, replan,
+    ExplorationWorkItem, ObservationState, PlannerTransientError, build_plan, classify_observation, plan_with_llm, replan,
 )
 from wscan.permission_boundary import configured_exploration_method
 
@@ -32,6 +32,9 @@ def test_duplicate_work_and_llm_failure_fall_back_to_rule_plan():
                          lambda *_: (_ for _ in ()).throw(RuntimeError("offline")))
     assert len(plan) == 1
     assert plan[0].method == "http_crawler"
+    transient = plan_with_llm("map", ["https://example.test"], "http_crawler",
+                              lambda *_: (_ for _ in ()).throw(PlannerTransientError()))
+    assert transient[0].status == "incomplete"
 
 
 def test_method_config_is_backward_compatible_and_fails_closed():

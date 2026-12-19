@@ -14,6 +14,10 @@ class ObservationState(str, Enum):
     BUDGET_EXHAUSTED = "budget_exhausted"
 
 
+class PlannerTransientError(Exception):
+    """再試行可能な Planner 障害。計画を完了扱いにしない。"""
+
+
 @dataclass(frozen=True)
 class ExplorationWorkItem:
     item_id: str
@@ -43,13 +47,17 @@ def build_plan(goal: str, allowed_targets: Iterable[str], method: str = "manual_
 
 def plan_with_llm(goal: str, allowed_targets: Iterable[str], method: str, planner: Any = None) -> tuple[ExplorationWorkItem, ...]:
     """LLM は提案に限り、失敗や空応答時は決定論計画へ戻す。"""
+    targets = tuple(allowed_targets)
     try:
-        proposed = planner(goal, tuple(allowed_targets)) if callable(planner) else None
+        proposed = planner(goal, targets) if callable(planner) else None
         if proposed:
             return tuple(proposed)
+    except PlannerTransientError:
+        return (ExplorationWorkItem("explore-pending", "", method, 1,
+                                    "LLM Planner 一時障害", "Planner の再試行", "incomplete"),)
     except Exception:
         pass
-    return build_plan(goal, allowed_targets, method)
+    return build_plan(goal, targets, method)
 
 
 def classify_observation(*, observed: bool = False, available: bool = True, in_scope: bool = True, budget_remaining: int = 1) -> ObservationState:

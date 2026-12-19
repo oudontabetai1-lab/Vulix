@@ -101,6 +101,24 @@ def test_resume_preserves_global_budget_and_rejects_spec_drift(tmp_path):
         AgentHarness(tmp_path, spec(model="different", max_steps=5), resume=True)
 
 
+def test_exploration_plan_checkpoint_resume_deduplicates_and_keeps_completed_work(tmp_path):
+    first = AgentHarness(tmp_path, spec(max_steps=5))
+    first.record_step(episode_id="e", local_step=2, url="http://fixture.test/", proposed_actions=[], executed_actions=[])
+    plan = {"items": [
+        {"item_id": "done", "status": "complete", "target": "http://fixture.test/a"},
+        {"item_id": "todo", "status": "planned", "target": "http://fixture.test/b"},
+        {"item_id": "todo", "status": "planned", "target": "http://fixture.test/b"},
+    ]}
+    first.save_exploration_plan(plan)
+    first.set_exploration_status("paused", reason="human pause")
+    resumed = AgentHarness(tmp_path, spec(max_steps=5), resume=True)
+    saved = resumed.state.exploration_plan
+    assert saved["status"] == "paused"
+    assert saved["remaining_budget"] == 3
+    assert [item["item_id"] for item in saved["items"]] == ["done", "todo"]
+    assert saved["items"][0]["status"] == "complete"
+
+
 def test_resume_rejects_changed_authentication_context(tmp_path):
     original = spec(max_steps=5, auth_context_hash="account-a")
     AgentHarness(tmp_path, original)
