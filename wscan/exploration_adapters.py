@@ -5,8 +5,11 @@ from dataclasses import dataclass, field
 import hashlib
 from typing import Any, Iterable, Mapping
 from urllib.parse import urlsplit, urlunsplit
+import asyncio
+import httpx
 
 from .permission_boundary import SAFE_READ_ONLY_HTTP_METHODS
+from .exploration_planner import ObservationState, classify_observation, replan
 
 
 @dataclass(frozen=True)
@@ -32,6 +35,134 @@ class AdapterEvent:
     evidence: Mapping[str, Any] = field(default_factory=dict)
     status_code: int | None = None
     error: str = ""
+
+
+@dataclass
+class CrawlState:
+    """再開可能な軽量状態。資格情報やレスポンス本文を保存しない。"""
+    pending: list[str] = field(default_factory=list)
+    visited: set[str] = field(default_factory=set)
+    stopped_reason: str = ""
+    failures: int = 0
+
+
+class HttpCrawlerAdapter:
+    """明示承認と permission callback を毎送信直前に検査する HTTP 読取 Adapter。"""
+    def __init__(self, *, client: httpx.AsyncClient, approved: bool, in_scope, permission,
+                 pipeline=None, session_id: str = "", max_requests: int = 20, failure_limit: int = 3):
+        self.client, self.approved, self.in_scope, self.permission = client, approved, in_scope, permission
+        self.pipeline, self.session_id = pipeline, session_id
+        self.max_requests, self.failure_limit = max_requests, failure_limit
+        self.state = CrawlState()
+
+    async def run(self, urls: Iterable[str], *, state: CrawlState | None = None) -> tuple[AdapterEvent, ...]:
+        state = state or self.state
+        if not state.pending:
+            state.pending.extend(_canonical_url(x) for x in urls if _canonical_url(x))
+        events = []
+        while state.pending:
+            reason = stop_reason(budget_remaining=self.max_requests, failures=state.failures,
+                                 failure_limit=self.failure_limit)
+            if reason:
+                state.stopped_reason = reason
+                break
+            url = state.pending.pop(0)
+            if url in state.visited:
+                continue
+            denied = exclusion_reason(explicitly_approved=self.approved, in_scope=bool(self.in_scope(url)),
+                                      method="GET", operation="fetch")
+            if denied or not self.permission(url, "GET"):
+                events.append(AdapterEvent("excluded", url, adapter="http_crawler", session_id=self.session_id,
+                                           error=denied or "permission_boundary_denied"))
+                state.visited.add(url)
+                continue
+            try:
+                response = await self.client.get(url)
+                max_req_remaining = max(0, self.max_requests - 1)
+                state.visited.add(url)
+                event = AdapterEvent("http_exchange", url, adapter="http_crawler", session_id=self.session_id,
+                                     status_code=response.status_code,
+                                     evidence={"content_type": response.headers.get("content-type", ""),
+                                               "request_count_remaining": max_req_remaining})
+                events.append(event)
+                if self.pipeline is not None:
+                    self.pipeline.ingest({"source": "httpx", "event_kind": "http_exchange", "url": url,
+                                          "method": "GET", "status": response.status_code,
+                                          "session_id": self.session_id, "actor": "crawler",
+                                          "exploration_method": "http_crawler", "evidence_provenance": "observed"})
+                if response.status_code == 429:
+                    state.stopped_reason = "http_429"
+                    break
+            except asyncio.CancelledError:
+                state.pending.insert(0, url)
+                state.stopped_reason = "cancelled"
+                raise
+            except Exception as exc:
+                state.failures += 1
+                state.visited.add(url)
+                events.append(AdapterEvent("failed", url, adapter="http_crawler", session_id=self.session_id,
+                                           error=type(exc).__name__))
+        return tuple(events)
+
+
+class BrowserCrawlerAdapter:
+    """BrowserManager を使う決定論的 read-only navigation。ページの既発生通信は再送しない。"""
+    def __init__(self, *, browser, approved: bool, in_scope, permission, pipeline=None, session_id: str = ""):
+        self.browser, self.approved, self.in_scope, self.permission = browser, approved, in_scope, permission
+        self.pipeline, self.session_id = pipeline, session_id
+        self.state = CrawlState()
+
+    async def run(self, urls: Iterable[str], *, state: CrawlState | None = None) -> tuple[AdapterEvent, ...]:
+        state = state or self.state
+        if not state.pending:
+            state.pending.extend(_canonical_url(x) for x in urls if _canonical_url(x))
+        events = []
+        while state.pending:
+            url = state.pending.pop(0)
+            if url in state.visited: continue
+            denied = exclusion_reason(explicitly_approved=self.approved, in_scope=bool(self.in_scope(url)),
+                                      method="GET", operation="navigate")
+            if denied or not self.permission(url, "GET"):
+                events.append(AdapterEvent("excluded", url, adapter="browser_crawler", session_id=self.session_id,
+                                           error=denied or "permission_boundary_denied"))
+                state.visited.add(url)
+                continue
+            try:
+                ok = await self.browser.navigate(url, retries=0)
+                state.visited.add(url)
+                content = await self.browser.page.content() if ok else ""
+                title = await self.browser.page.title() if ok else ""
+                state_key = page_state_key(url, {"title": title, "dom": hashlib.sha256(content.encode()).hexdigest()})
+                event = AdapterEvent("page" if ok else "failed", url, adapter="browser_crawler",
+                                     session_id=self.session_id, state_key=state_key,
+                                     error="" if ok else str(getattr(self.browser, "last_navigation_error", "navigation_failed")))
+                events.append(event)
+                if self.pipeline is not None and ok:
+                    self.pipeline.ingest({"source": "browser", "event_kind": "browser_action", "url": url,
+                                          "method": "GET", "session_id": self.session_id,
+                                          "actor": "crawler", "exploration_method": "browser_crawler",
+                                          "state_key": state_key, "evidence_provenance": "observed"})
+            except Exception as exc:
+                state.failures += 1
+                state.visited.add(url)
+                events.append(AdapterEvent("failed", url, adapter="browser_crawler", session_id=self.session_id,
+                                           error=type(exc).__name__))
+        return tuple(events)
+
+
+def apply_adapter_events(items, events: Iterable[AdapterEvent], *, budget_remaining: int):
+    """Adapter の結果を既存 planner の再計画契約へ渡す。"""
+    outcomes = {}
+    by_url = {_canonical_url(event.url): event for event in events if event.adapter}
+    for item in items:
+        event = by_url.get(_canonical_url(item.target))
+        if event is None:
+            continue
+        outcome = classify_observation(observed=event.kind in {"page", "http_exchange"},
+                                      available=event.kind != "failed",
+                                      in_scope=event.kind != "excluded", budget_remaining=budget_remaining)
+        outcomes[item.item_id] = outcome
+    return replan(items, outcomes, budget_remaining=budget_remaining, reason="crawler adapter event")
 
 
 def _canonical_url(value: str) -> str:

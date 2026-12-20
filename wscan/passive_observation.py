@@ -1111,6 +1111,11 @@ def build_observation_envelope(
     )
     source = normalize_source(raw_event.get("source") or raw_event.get("transport") or raw_event.get("origin"))
     actor = str(raw_event.get("actor") or ("human" if source == "manual_browser" else source) or "unknown").strip()
+    exploration = {
+        key: raw_event[key]
+        for key in ("exploration_method", "state_key", "evidence_provenance")
+        if raw_event.get(key) not in (None, "")
+    }
     action_id = str(raw_event.get("action_id") or "")
     if not re.fullmatch(r"act_[0-9a-f]{32}", action_id):
         action_id = ""
@@ -1392,6 +1397,7 @@ def build_observation_envelope(
         "protocol_supported": protocol_supported,
         "unsupported_reason": unsupported_reason,
         "actor": actor,
+        **exploration,
         "scope": scope_info,
         "scan_id": eff_scan_id,
         "session_id": eff_session_id,
@@ -1940,6 +1946,11 @@ class PassiveObservationPipeline:
                 "method": method,
                 "url": url.split("?")[0],
                 "sources": [],
+                "exploration_methods": [],
+                "session_ids": [],
+                "actors": [],
+                "state_keys": [],
+                "evidence_provenance": [],
                 "statuses": [],
                 "input_point_kinds": [],
                 "seen_count": 0,
@@ -1951,6 +1962,13 @@ class PassiveObservationPipeline:
         src = str(envelope.get("source") or "unknown")
         if src not in ep["sources"]:
             ep["sources"].append(src)
+        for field, value in (("exploration_methods", envelope.get("exploration_method")),
+                             ("session_ids", envelope.get("session_id")),
+                             ("actors", envelope.get("actor")),
+                             ("state_keys", envelope.get("state_key")),
+                             ("evidence_provenance", envelope.get("evidence_provenance"))):
+            if value and value not in ep[field]:
+                ep[field].append(value)
         status = http.get("status")
         if status is not None and status not in ep["statuses"]:
             ep["statuses"].append(status)

@@ -1,6 +1,8 @@
 from wscan.exploration_adapters import (
-    AdapterEvent, exclusion_reason, merge_candidates, page_state_key, stop_reason,
+    AdapterEvent, HttpCrawlerAdapter, exclusion_reason, merge_candidates, page_state_key, stop_reason,
 )
+import httpx
+import pytest
 
 
 def test_candidates_merge_provenance_without_merging_distinct_spa_states():
@@ -32,3 +34,38 @@ def test_stop_conditions_and_spa_state_identity_are_deterministic():
     assert page_state_key("https://example.test/app", {"tab": "a"}) == page_state_key("https://example.test/app", {"tab": "a"})
     assert page_state_key("https://example.test/app", {"tab": "a"}) != page_state_key("https://example.test/app", {"tab": "b"})
     assert AdapterEvent(kind="page", url="https://example.test").adapter == "http_crawler"
+
+
+@pytest.mark.asyncio
+async def test_http_adapter_audits_denial_and_stops_on_429_without_followup():
+    calls = []
+    async def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(429)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        adapter = HttpCrawlerAdapter(client=client, approved=True, in_scope=lambda _: True,
+                                     permission=lambda _url, method: method == "GET", max_requests=5)
+        events = await adapter.run(["https://example.test/a", "https://example.test/b"])
+        assert calls == ["/a"]
+        assert adapter.state.stopped_reason == "http_429"
+        assert len(events) == 1 and events[0].status_code == 429
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_http_adapter_never_sends_when_scope_denies():
+    calls = []
+    async def handler(request):
+        calls.append(request.url)
+        return httpx.Response(200)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        adapter = HttpCrawlerAdapter(client=client, approved=True, in_scope=lambda _: False,
+                                     permission=lambda _url, _method: True)
+        events = await adapter.run(["https://example.test/private"])
+        assert not calls
+        assert events[0].error == "out_of_scope"
+    finally:
+        await client.aclose()
