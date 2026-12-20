@@ -1,12 +1,11 @@
 """LLM 探索専用の隔離 Playwright Adapter。Crawler とは独立した実行面。"""
 from __future__ import annotations
 
+from html.parser import HTMLParser
 import json
 from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urljoin, urlsplit
-
-from bs4 import BeautifulSoup
 
 from .browser import BrowserManager, is_signout_url, prepare_cloned_storage_state
 from .browser_session import BrowserSession, new_id
@@ -82,6 +81,41 @@ def _response_header(headers: Any, name: str) -> str:
         if str(key).lower() == target and value is not None:
             return str(value).strip()
     return ""
+
+
+class _AnchorLinkParser(HTMLParser):
+    """HTML から <a href> の http/https リンクだけを安全に抽出する（外部依存なし）。"""
+
+    def __init__(self, base_url: str, *, limit: int = 200) -> None:
+        super().__init__(convert_charrefs=True)
+        self._base_url = str(base_url or "")
+        self._limit = max(0, int(limit))
+        self.links: dict[str, None] = {}
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() != "a" or len(self.links) >= self._limit:
+            return
+        for key, value in attrs:
+            if str(key).lower() != "href" or value is None:
+                continue
+            try:
+                resolved = urljoin(self._base_url, str(value))
+                if urlsplit(resolved).scheme in {"http", "https"}:
+                    self.links[resolved] = None
+            except ValueError:
+                pass
+            break
+
+
+def extract_http_links(body: str, base_url: str, *, limit: int = 200) -> list[str]:
+    """HTML 本文から http/https リンクだけを相対解決・重複除去して抽出する（純粋）。"""
+    parser = _AnchorLinkParser(base_url, limit=limit)
+    try:
+        parser.feed(str(body or ""))
+        parser.close()
+    except Exception:
+        pass
+    return list(parser.links)
 
 
 class LLMExplorationAdapter:
@@ -377,11 +411,7 @@ class LLMExplorationAdapter:
             await self.handoff("human")
             raise ExplorationAdapterDenied("session_expired")
         # JS evaluate を使わず、既に取得した HTML のリンクだけを観測する。
-        raw_links = list(dict.fromkeys(
-            urljoin(effective_url, element["href"])
-            for element in BeautifulSoup(body, "html.parser").select("a[href]")
-            if urlsplit(urljoin(effective_url, element["href"])).scheme in {"http", "https"}
-        ))[:200]
+        raw_links = extract_http_links(body, effective_url, limit=200)
         accumulated = dict.fromkeys(self.links)
         for link in raw_links:
             if not is_signout_url(link):

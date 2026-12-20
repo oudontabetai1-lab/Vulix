@@ -8,6 +8,7 @@ from wscan.browser_session import require_capability
 from wscan.llm_exploration_adapter import (
     ExplorationAdapterDenied,
     LLMExplorationAdapter,
+    extract_http_links,
     parse_isolated_storage_state,
     resolve_redirect_target,
     validate_adapter_launch,
@@ -252,6 +253,26 @@ def test_paused_session_and_request_guard_exception_fail_closed():
     route.request.post_data = "arbitrary-body"
     asyncio.run(adapter._route(route))
     assert route.aborted and not route.sent
+
+
+def test_extract_http_links_resolves_relative_filters_schemes_and_handles_malformed_html():
+    html = (
+        '<a href="/docs">Docs</a>'
+        '<A HREF="../about?x=1&amp;y=2">About</A>'
+        '<a href="/docs">Dup</a>'
+        '<a href="javascript:alert(1)">JS</a>'
+        '<a href="mailto:user@example.test">Mail</a>'
+        '<a href="data:text/html,hi">Data</a>'
+        '<a href="http://[::1">BrokenIPv6</a>'
+        '<a href="https://fixture.test/ok">OK'
+        '<div unclosed="attr'
+    )
+    links = extract_http_links(html, "https://fixture.test/dir/page")
+    assert links == [
+        "https://fixture.test/docs",
+        "https://fixture.test/about?x=1&y=2",
+        "https://fixture.test/ok",
+    ]
 
 
 def test_navigate_consumes_step_budget_and_observe_filters_signout():
