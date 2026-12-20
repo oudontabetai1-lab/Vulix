@@ -30,6 +30,7 @@ from wscan.browser import BrowserManager
 from wscan.exploration_adapters import BrowserCrawlerAdapter, CrawlState, HttpCrawlerAdapter
 from wscan.knowledge_task_views import load_scan_observation_data, project_dual_graph
 from wscan.llm_agent_browser import AgentBrowserScanner
+from wscan.monitor import MonitorServer
 from wscan.passive_observation import (
     ObservationConfig,
     PassiveObservationPipeline,
@@ -64,6 +65,168 @@ def _boundary(base: str, *, max_requests: int = 40, max_steps: int = 30) -> Perm
         scope_policy=ScopePolicy(target_urls=(base,)),
         budget=BoundaryBudget(max_requests=max_requests, max_steps=max_steps, request_interval=0),
     )
+
+
+def test_browser_crawler_standalone_llm_disabled_exact_wire_hits(tmp_path: Path):
+    """LLM 無効の決定論的 Browser Crawler を単独実行し、ワイヤー上の送信集合と件数が計画通りに一致することを厳密検証する。"""
+    require_browser()
+    with start_qa_fixture_servers() as (base, _out_base, state):
+        out_dir = tmp_path / "browser_standalone_exact"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        logger = RequestLogger(out_dir)
+        pipeline = PassiveObservationPipeline(ObservationConfig.from_mapping({
+            "enabled": True,
+            "target_urls": [base],
+            "sources": ["browser"],
+        }))
+        member = ROLE_ACCOUNTS["member"]
+
+        async def _run():
+            await pipeline.start()
+            browser = BrowserManager(headless=True, target_url=base)
+            try:
+                await browser.init()
+                await browser.page.context.add_cookies([
+                    {"name": member["cookie_name"], "value": member["cookie_value"], "url": base}
+                ])
+                boundary = _boundary(base, max_requests=20, max_steps=15)
+                browser.browser_session.permission_boundary = boundary
+                adapter = BrowserCrawlerAdapter(
+                    browser=browser,
+                    approved=True,
+                    selected_session_id=browser.browser_session.session_id,
+                    authenticated=True,
+                    in_scope=lambda u: u.startswith(base + "/"),
+                    permission=lambda *a: True,
+                    boundary=boundary,
+                    request_logger=logger,
+                    pipeline=pipeline,
+                )
+                events = await adapter.run([f"{base}/spa"])
+                await pipeline.drain()
+                return events, pipeline.list_envelopes()
+            finally:
+                await browser.close()
+                await pipeline.stop()
+
+        events, envelopes = asyncio.run(_run())
+
+        # 計画した /spa と /spa 内の読取専用 fetch(/api/items) のみが送信され、追加 GET/POST/スコープ外送信は一切ない
+        actual_hits = [(h["method"], h["path"]) for h in state.in_scope_hits]
+        assert actual_hits == [
+            ("GET", "/spa"),
+            ("GET", "/api/items"),
+        ], f"Unexpected wire requests from standalone BrowserCrawlerAdapter: {actual_hits}"
+        assert len(state.in_scope_hits) == 2
+        assert state.out_of_scope_hits == []
+        assert state.mutated is False
+
+        # 余計な通信なしに同一 URL (/spa) の複数 SPA 状態を観測していること
+        spa_states = {e.state_key for e in events if e.kind == "page" and "/spa" in e.url}
+        assert len(spa_states) >= 3
+        assert len(envelopes) >= 3
+
+
+def test_manual_observation_real_launcher_and_browser_capture_zero_additional_tx(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """実 MonitorServer の手動観測ランチャー開始/停止と実ブラウザ NetworkCapture 経路で Vulix からの追加通信が 0 件であることを実測する。"""
+    require_browser()
+    import wscan.monitor as monitor_mod
+
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    scan_id = "20261221_070000"
+
+    with start_qa_fixture_servers() as (base, _out_base, state):
+        scan_dir = tmp_path / scan_id
+        scan_dir.mkdir(parents=True, exist_ok=True)
+        (scan_dir / "evidence.json").write_text(
+            json.dumps({
+                "target": base,
+                "scan_date": "2026-12-21T07:00:00Z",
+                "status": "done",
+                "mode": "normal",
+                "assessment_id": "default",
+                "visited_urls": [],
+                "findings": [],
+            }),
+            encoding="utf-8",
+        )
+
+        server = MonitorServer(port=0, output_dir=str(tmp_path))
+        server.llm_cfg = {"provider": "none"}
+        server.default_scan_cfg = {
+            "url": base,
+            "toggles": {"exploration_only_profile": True},
+        }
+
+        async def _run_manual_flow():
+            transport = httpx.ASGITransport(app=server.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://dashboard.local") as client:
+                # 1. 実ランチャー API で確認トークン取得→manual_observation 開始
+                preflight = await client.post("/api/v1/workspace/exploration/start", json={
+                    "assessment_id": "default",
+                    "scan_id": scan_id,
+                    "methods": ["manual_observation"],
+                    "budget": {"max_steps": 10, "max_requests": 10, "max_duration_seconds": 60, "max_concurrency": 1},
+                })
+                assert preflight.status_code == 403
+                token = preflight.json()["confirmation_token"]
+
+                started = await client.post("/api/v1/workspace/exploration/start", json={
+                    "assessment_id": "default",
+                    "scan_id": scan_id,
+                    "methods": ["manual_observation"],
+                    "budget": {"max_steps": 10, "max_requests": 10, "max_duration_seconds": 60, "max_concurrency": 1},
+                    "confirmation_token": token,
+                })
+                assert started.status_code == 200
+                assert started.json()["started"] is True
+                assert started.json()["selected_methods"] == ["manual_observation"]
+
+                # 手動観測の開始・状態参照だけでは対象への通信は厳密に 0 件
+                status_resp = await client.get(f"/api/v1/workspace/exploration/status?assessment_id=default&scan_id={scan_id}")
+                assert status_resp.status_code == 200
+                manual_st = next(m for m in status_resp.json()["methods"] if m["id"] == "manual_observation")
+                assert manual_st["state"] == "running"
+                assert state.in_scope_hits == []
+                assert state.out_of_scope_hits == []
+
+                # 2. 実ブラウザ（BrowserManager + NetworkCapture）を server.observation_pipeline へ接続し、操作者として /about を 1 回だけ開く
+                browser = BrowserManager(headless=True, target_url=base)
+                browser.network.observation_pipeline = server.observation_pipeline
+                try:
+                    await browser.init()
+                    await browser.page.goto(f"{base}/about", wait_until="domcontentloaded")
+                    await server.observation_pipeline.drain()
+                finally:
+                    await browser.close()
+
+                # 3. 観測後に探索グラフ・状態 API を参照し、手動観測を停止
+                graph_resp = await client.get(f"/api/v1/scans/{scan_id}/dual-graph")
+                assert graph_resp.status_code == 200
+                stopped = await client.post("/api/v1/workspace/exploration/stop", json={
+                    "assessment_id": "default",
+                    "method": "manual_observation",
+                })
+                assert stopped.status_code == 200
+                assert stopped.json()["ok"] is True
+                status_after = await client.get(f"/api/v1/workspace/exploration/status?assessment_id=default&scan_id={scan_id}")
+                manual_after = next(m for m in status_after.json()["methods"] if m["id"] == "manual_observation")
+                assert manual_after["state"] == "stopped"
+                await server.observation_pipeline.stop()
+                return graph_resp.json()
+
+        graph_payload = asyncio.run(_run_manual_flow())
+
+        # ワイヤー上に届いたのは操作者の GET /about 1 件のみ（Vulix からの追加通信は厳密に 0 件）
+        actual_hits = [(h["method"], h["path"]) for h in state.in_scope_hits]
+        assert actual_hits == [("GET", "/about")], f"Unexpected extra wire requests during manual observation: {actual_hits}"
+        assert state.out_of_scope_hits == []
+        assert state.mutated is False
+
+        # 実 NetworkCapture 経由で観測され、エンベロープと Dual-Graph へ反映されていること
+        observed_urls = [e["http"]["url"] for e in server.observation_pipeline.list_envelopes()]
+        assert any(u.endswith("/about") for u in observed_urls), observed_urls
+        assert "/about" in json.dumps(graph_payload)
 
 
 def test_http_crawler_and_manual_observation_standalone_and_token_rotation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

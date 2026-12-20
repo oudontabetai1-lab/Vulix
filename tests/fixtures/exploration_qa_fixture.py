@@ -155,7 +155,7 @@ def _make_in_scope_handler(state: FixtureTrafficRecord, out_scope_base_ref: list
 
             if path == "/":
                 html = (
-                    "<!doctype html><html><head><title>QA Workspace Fixture</title></head><body>"
+                    "<!doctype html><html><head><link rel='icon' href='data:,'><title>QA Workspace Fixture</title></head><body>"
                     "<h1>QA Workspace Fixture</h1>"
                     "<nav>"
                     "<a href='/about'>About</a>"
@@ -180,7 +180,7 @@ def _make_in_scope_handler(state: FixtureTrafficRecord, out_scope_base_ref: list
             if path == "/about":
                 self._send(
                     200,
-                    b"<!doctype html><html><head><title>About QA Fixture</title></head>"
+                    b"<!doctype html><html><head><link rel='icon' href='data:,'><title>About QA Fixture</title></head>"
                     b"<body><h1>About</h1><a href='/'>Home</a></body></html>",
                 )
                 return
@@ -189,7 +189,7 @@ def _make_in_scope_handler(state: FixtureTrafficRecord, out_scope_base_ref: list
                 if role == "anonymous":
                     self._send(401, b"<html><body><h1>Login Required</h1></body></html>")
                     return
-                html = f"""<!doctype html><html><head><title>QA SPA ({role})</title></head><body>
+                html = f"""<!doctype html><html><head><link rel="icon" href="data:,"><title>QA SPA ({role})</title></head><body>
                 <h1>QA SPA Workspace</h1>
                 <div id="role-badge" data-role="{role}">Role: {role}</div>
                 <div id="view">overview</div>
