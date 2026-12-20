@@ -2355,17 +2355,32 @@ class MonitorServer:
             assessment_id: str = "",
             scan_id: str = "",
         ):
-            """指定スコープの会話一覧を返す。"""
+            """指定スコープの会話一覧を返す（assessment_id と scan_id の両方を必須検証）。"""
+            from wscan.context_chat import make_scope
+
             req_a = (assessment_id or "").strip()
             req_s = (scan_id or "").strip()
-            if req_a and req_s:
-                _scan_data, http_status, err_reason = self._load_context_chat_scan_data(req_s, req_a)
-                if http_status == 403:
-                    return JSONResponse({"error": "他の Assessment または Scan の会話一覧は参照できません。", "reason": err_reason}, status_code=403)
+            scope = make_scope(req_a, req_s)
+            if not scope.is_valid():
+                return JSONResponse(
+                    {"error": "有効な assessment_id と scan_id を両方指定してください。", "reason": "invalid_scope"},
+                    status_code=400,
+                )
+            _scan_data, http_status, err_reason = self._load_context_chat_scan_data(scope.scan_id, scope.assessment_id)
+            if http_status == 403:
+                return JSONResponse(
+                    {"error": "他の Assessment または Scan の会話一覧は参照できません。", "reason": err_reason},
+                    status_code=403,
+                )
+            if http_status == 404:
+                return JSONResponse(
+                    {"error": "指定されたスキャンが見つかりません。", "reason": err_reason},
+                    status_code=404,
+                )
             store = self._get_context_chat_store()
             convs = store.list_conversations(
-                assessment_id=req_a,
-                scan_id=req_s,
+                assessment_id=scope.assessment_id,
+                scan_id=scope.scan_id,
             )
             return JSONResponse({"conversations": convs})
 
@@ -2495,10 +2510,24 @@ class MonitorServer:
             elif action == "detach":
                 kind = str(body.get("kind") or (body.get("item") or {}).get("kind") or "").strip().lower()
                 item_id = str(body.get("item_id") or (body.get("item") or {}).get("item_id") or "").strip()
-                next_items = [
-                    it for it in cur_items
-                    if not (str(it.get("kind") or "").lower() == kind and str(it.get("item_id") or "") == item_id)
-                ]
+                # 元の item_id または解決後の正規 item_id（dedup key → finding_<hash> 等）の両方で取り外せるようにする
+                cur_resolved = resolve_context(scope, cur_items, scan_data, now_ts=time.time())
+                canonical_aliases = {
+                    (r.kind, r.item_id)
+                    for r in cur_resolved.items
+                    if r.kind == kind and r.item_id == item_id
+                }
+                next_items = []
+                for it in cur_items:
+                    it_kind = str(it.get("kind") or "").lower()
+                    it_id = str(it.get("item_id") or "")
+                    if it_kind == kind and it_id == item_id:
+                        continue
+                    if canonical_aliases and it_kind == kind:
+                        single_res = resolve_context(scope, [it], scan_data, now_ts=time.time())
+                        if single_res.items and (single_res.items[0].kind, single_res.items[0].item_id) in canonical_aliases:
+                            continue
+                    next_items.append(it)
             else:
                 raw_items = body.get("attached_items")
                 if not isinstance(raw_items, list):

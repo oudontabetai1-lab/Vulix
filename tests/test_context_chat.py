@@ -962,14 +962,47 @@ def test_context_chat_api_adversarial_scan_id_substitution_preserves_saved_conte
     assert _stored_conv()["attached_items"] == expected_attached
     assert _stored_conv()["messages"] == []
 
-    # 3. delete / export / get / list で片側のクエリパラメータのみすり替えても 403 で保護される
+    # 3. delete / export / get / list で片側のクエリパラメータのみすり替えても 403 / 400 で保護される
     assert client.delete(f"/api/v1/context-chat/conversations/{conv_id}?scan_id=scan_alpha_2").status_code == 403
     assert client.delete(f"/api/v1/context-chat/conversations/{conv_id}?assessment_id=assess_beta").status_code == 403
     assert _stored_conv()["attached_items"] == expected_attached
     assert client.get(f"/api/v1/context-chat/conversations/{conv_id}/export?scan_id=scan_alpha_2").status_code == 403
     assert client.get(f"/api/v1/context-chat/conversations/{conv_id}/export?assessment_id=assess_beta").status_code == 403
     assert client.get(f"/api/v1/context-chat/conversations/{conv_id}?scan_id=scan_alpha_2").status_code == 403
-    assert client.get("/api/v1/context-chat/conversations?assessment_id=assess_alpha&scan_id=scan_beta_1").status_code == 403
+
+    # 3b. list (GET /conversations) は assessment_id と scan_id の両方が必須かつ所有検証を通る必要がある
+    # 別案件・別スキャンにも会話を作成し、未検証境界を跨いで漏れないことを確認する
+    r_create_beta = client.post(
+        "/api/v1/context-chat/conversations",
+        json={"assessment_id": "assess_beta", "scan_id": "scan_beta_1", "title": "Beta Secret Conv"},
+    )
+    assert r_create_beta.status_code == 201
+    r_create_a2 = client.post(
+        "/api/v1/context-chat/conversations",
+        json={"assessment_id": "assess_alpha", "scan_id": "scan_alpha_2", "title": "Alpha Scan2 Conv"},
+    )
+    assert r_create_a2.status_code == 201
+
+    # どちらも未指定 -> 400
+    assert client.get("/api/v1/context-chat/conversations").status_code == 400
+    # assessment_id のみ指定 -> 400
+    assert client.get("/api/v1/context-chat/conversations?assessment_id=assess_alpha").status_code == 400
+    # scan_id のみ指定 -> 400
+    assert client.get("/api/v1/context-chat/conversations?scan_id=scan_alpha_1").status_code == 400
+    # 他案件の scan を指定 -> 403
+    r_list_cross_1 = client.get("/api/v1/context-chat/conversations?assessment_id=assess_alpha&scan_id=scan_beta_1")
+    assert r_list_cross_1.status_code == 403
+    assert r_list_cross_1.json()["reason"] == "cross_assessment_denied"
+    r_list_cross_2 = client.get("/api/v1/context-chat/conversations?assessment_id=assess_beta&scan_id=scan_alpha_1")
+    assert r_list_cross_2.status_code == 403
+    assert r_list_cross_2.json()["reason"] == "cross_assessment_denied"
+    # 存在しない scan を指定 -> 404
+    assert client.get("/api/v1/context-chat/conversations?assessment_id=assess_alpha&scan_id=scan_missing_999").status_code == 404
+    # 正しい (assessment_id, scan_id) のみ 200 で当該スコープの会話だけを返す
+    r_list_ok = client.get("/api/v1/context-chat/conversations?assessment_id=assess_alpha&scan_id=scan_alpha_1")
+    assert r_list_ok.status_code == 200
+    listed_ids = [c["id"] for c in r_list_ok.json()["conversations"]]
+    assert listed_ids == [conv_id]
 
     # 4. 対象スキャンが削除済み（404）のときも、update-context / message が 404 を返し保存済み文脈を上書きしない
     shutil.rmtree(scan1_dir)

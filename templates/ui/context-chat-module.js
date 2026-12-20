@@ -169,9 +169,11 @@
       // Advisor / LLM status banner
       const statusBanner = doc.createElement('div');
       statusBanner.id = 'ctxChatAdvisorBanner';
-      statusBanner.className = 'ctx-chat-advisor-banner';
+      statusBanner.className = 'ctx-chat-advisor-banner ctx-state-unknown';
+      statusBanner.dataset.state = 'loading';
       statusBanner.setAttribute('role', 'status');
       statusBanner.setAttribute('aria-live', 'polite');
+      statusBanner.textContent = 'Advisor 状態を確認中...';
       panel.appendChild(statusBanner);
 
       // Scope selector (Assessment + Scan)
@@ -467,11 +469,13 @@
       banner.replaceChildren();
       if (!advisorStatus) {
         banner.className = 'ctx-chat-advisor-banner ctx-state-unknown';
+        banner.dataset.state = 'loading';
         banner.textContent = 'Advisor 状態を確認中...';
         return;
       }
       const st = advisorStatus.state || 'disabled';
       banner.className = `ctx-chat-advisor-banner ctx-state-${st}`;
+      banner.dataset.state = st;
 
       const badge = doc.createElement('span');
       badge.className = 'ctx-chat-state-badge';

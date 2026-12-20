@@ -76,10 +76,12 @@ def test_context_chat_panel_a11y_attach_detach_and_conversations(ui_harness: UIH
         assert panel.get_attribute("role") == "region"
         assert panel.get_attribute("aria-label") == "コンテキストチャット（Advisor）"
 
-        # 2. Advisor 状態バナーが明示表示される（送信ポリシー・利用可否）
+        # 2. Advisor 状態バナーが初期表示・取得後ともに空にならず、状態が明示表示される
+        page.wait_for_selector('#ctxChatAdvisorBanner[data-state]:not([data-state="loading"])')
         banner = page.locator("#ctxChatAdvisorBanner")
         banner.wait_for(state="visible")
-        banner_text = banner.text_content() or ""
+        banner_text = (banner.text_content() or "").strip()
+        assert banner_text, "Advisor banner text must not be empty"
         assert "Advisor" in banner_text or "LLM" in banner_text
 
         # 3. 添付チップに証跡 ID（ev:finding:...）が表示される
@@ -116,13 +118,13 @@ def test_context_chat_panel_a11y_attach_detach_and_conversations(ui_harness: UIH
 
         # 6. 取り外し操作が動作する
         page.locator("#ctxChatAttachedList .ctx-chat-mini-btn").first.click()
-        page.wait_for_timeout(100)
+        page.wait_for_function("() => document.querySelectorAll('.ctx-chat-chip').length === 0")
         assert page.locator(".ctx-chat-chip").count() == 0
 
         # 7. 会話一覧タブで複数会話を作成できる
         page.locator("#ctxChatTab-conversations").click()
         page.locator("#ctxChatNewConvBtn").click()
-        page.wait_for_timeout(150)
+        page.wait_for_function("() => document.querySelectorAll('#ctxChatConvList .ctx-chat-item-card').length >= 2")
         assert page.locator("#ctxChatConvList .ctx-chat-item-card").count() >= 2
 
         # 8. Escape キーでパネルが閉じてトグルボタンへフォーカスが戻る（トラップなし）
