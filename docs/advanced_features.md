@@ -6,6 +6,32 @@
 
 ## 概要
 
+### LLM を使わない許可済み探索（通常・Hybrid のバックエンド）
+
+`wscan.exploration_adapters` の HTTP / Browser Crawler は、明示承認された
+`exploration_only` の範囲で読み取り専用の探索を行う内部 API です。
+CLI・ダッシュボードからの選択機能はまだ提供していません。
+取得済みページのリンク、sitemap、OpenAPI JSON、登録済み結果から候補を作る処理は
+送信権限から独立しており、候補を列挙するだけでは通信しません。
+
+実行には `PermissionBoundary` が必須です。HTTP と Browser は同じ boundary を
+共有して順番に実行でき、request / step 予算と worker 上限、送信間隔を共有します。
+送信間隔は `BoundaryBudget(request_interval=0.5)` が既定で、既存の診断側の
+実効 delay を使用する場合は同じ値を渡します。429・失効・取消・取得失敗では
+未完了 URL を残し、`CrawlState.checkpoint()` / `restore()` で再開できます。
+未送信・除外・失敗も観測結果に残ります。
+
+Browser は active な認証済み `BrowserSession`、一致する `selected_session_id`、
+`authenticated=True`、同じ `permission_boundary` を必要とします。
+選択されたセッションの storage state を Service Worker 無効の隔離 context に複製し、
+タブ・ダイアログ・メニューの意味が明示された非 submit button だけを操作します。
+WebSocket、POST、本文付きリクエスト、scope 外や別 origin への redirect は拒否します。
+失効時は人間へ引き継ぎ、自動ログインしません。sessionStorage の複製は未対応です。
+
+同一 URL の画面状態を区別し、DOM と既発生通信を関連付けて保存します。
+`run(..., observed=...)` に実観測済みページ（`observed=True`）を渡すと再送しません。
+機密情報を含む URL は状態へ保存する前に伏せ字化し、実行には再選択を要求します。
+
 | ID | 機能名 | 実装ファイル | 状態 |
 |----|--------|-------------|------|
 | A | 重複ページスキップ | `wscan/engine.py` | 実装済み |
