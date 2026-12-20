@@ -1,6 +1,12 @@
+import asyncio
+import json
+
+import pytest
+
 from wscan.llm_jobs import BoundedJobQueue
 from wscan.page_analysis import (
     PageAnalysisStore,
+    analyze_with_llm,
     build_analysis,
     enqueue_analysis,
     extract_page_facts,
@@ -68,3 +74,90 @@ def test_hash_tracks_recorded_dom_changes_beyond_extracted_title():
     second = _observation()
     second["http"]["dom_preview"] += '<button id="dangerous-action">Deploy</button>'
     assert input_hash([first]) != input_hash([second])
+
+
+@pytest.mark.parametrize(
+    ("completion_status", "expected_status"),
+    [
+        ("empty", "llm_empty"),
+        ("transient", "llm_transient"),
+        ("unavailable", "llm_unavailable"),
+        ("permanent", "llm_permanent"),
+        ("blocked", "llm_blocked"),
+    ],
+)
+def test_completion_failures_remain_visible_and_keep_deterministic_facts(monkeypatch, completion_status, expected_status):
+    from wscan import llm_client
+
+    async def fake_complete_text(*args, **kwargs):
+        return None, completion_status
+
+    monkeypatch.setattr(llm_client, "complete_text", fake_complete_text)
+    observation = _observation()
+    result = asyncio.run(analyze_with_llm(object(), [observation], subject_id="page"))
+    assert result.llm_status == expected_status
+    assert result.deterministic["pages"][0]["purpose"] == "Observed page: Account"
+    assert result.llm_hypotheses == []
+
+
+@pytest.mark.parametrize("response", ["not json", '{"hypothesis": "wrong"}', "null", "42"])
+def test_invalid_or_non_array_llm_json_is_discarded(monkeypatch, response):
+    from wscan import llm_client
+
+    async def fake_complete_text(*args, **kwargs):
+        return response, "ok"
+
+    monkeypatch.setattr(llm_client, "complete_text", fake_complete_text)
+    result = asyncio.run(analyze_with_llm(object(), [_observation()], subject_id="page"))
+    assert result.llm_status == "llm_invalid_response"
+    assert result.llm_hypotheses == []
+    assert result.deterministic["pages"][0]["purpose"] == "Observed page: Account"
+
+
+def test_fake_llm_prompt_is_untrusted_bounded_and_redacted_for_prompt_and_store(monkeypatch, tmp_path):
+    from wscan import llm_client
+
+    seen = {}
+    async def fake_complete_text(_pg, prompt, **kwargs):
+        seen["prompt"] = prompt
+        seen["kwargs"] = kwargs
+        return '["Contradiction: this is an admin page"]', "ok"
+
+    monkeypatch.setattr(llm_client, "complete_text", fake_complete_text)
+    observation = _observation()
+    observation["http"]["url"] = (
+        "https://example.test/account?cookie=fixture-cookie&authorization=fixture-auth"
+        "&access_token=fixture-token"
+    )
+    observation["http"]["auth_state"] = {
+        "authenticated": True,
+        "Cookie": "fixture-cookie",
+        "Authorization": "fixture-auth",
+        "token": "fixture-token",
+    }
+    observation["http"]["dom_preview"] = '<title>Account</title>' + ("<p>content</p>" * 7000)
+    result = asyncio.run(analyze_with_llm(object(), [observation], subject_id="page"))
+    assert result.llm_status == "ok"
+    assert result.llm_hypotheses[0]["origin"] == "unconfirmed"
+    assert result.deterministic["pages"][0]["purpose"] == "Observed page: Account"
+    assert "dom_or_body_incomplete" in result.deterministic["pages"][0]["missing_information"]
+    assert len(seen["prompt"]) <= 12000 + 1000
+    assert 'trust_class="untrusted"' in seen["prompt"]
+    assert "fixture-cookie" not in seen["prompt"]
+    assert "fixture-auth" not in seen["prompt"]
+    assert "fixture-token" not in seen["prompt"]
+    assert seen["kwargs"]["caller"] == "page_analysis"
+    store = PageAnalysisStore(tmp_path / "analysis.json")
+    save_analysis(store, [observation], subject_id="page", llm_hypotheses=["safe guess"])
+    saved_text = (tmp_path / "analysis.json").read_text(encoding="utf-8")
+    assert all(value not in saved_text for value in ("fixture-cookie", "fixture-auth", "fixture-token"))
+
+
+def test_empty_input_and_full_queue_are_explicit():
+    empty = build_analysis([], subject_id="empty")
+    assert empty.deterministic == {"pages": [], "evidence_refs": []}
+    queue = BoundedJobQueue(1)
+    assert enqueue_analysis(queue, "first", [_observation()]).accepted
+    full = enqueue_analysis(queue, "second", [_observation(title="Other")])
+    assert full.accepted is False
+    assert full.reason == "capacity_exceeded"

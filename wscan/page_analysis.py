@@ -56,7 +56,10 @@ def _safe_ref(value: Any) -> str:
 
 
 def _safe_url(value: Any) -> str:
-    return redact_url(str(value or ""))[:2048]
+    from wscan.llm_privacy import sanitize_for_llm
+
+    safe = sanitize_for_llm(redact_url(str(value or "")))
+    return safe.sanitized_text[:2048]
 
 
 def extract_page_facts(observation: Mapping[str, Any]) -> dict[str, Any]:
@@ -68,6 +71,8 @@ def extract_page_facts(observation: Mapping[str, Any]) -> dict[str, Any]:
     method = str(http.get("method") or observation.get("method") or "GET").upper()[:16]
     dom = http.get("dom_preview") or observation.get("dom_preview") or ""
     body_missing = not isinstance(dom, str) or not dom
+    if isinstance(dom, str) and len(dom) > 65536:
+        body_missing = True
     dom = dom[:65536] if isinstance(dom, str) else ""
     parser = _PageParser()
     try:
@@ -193,7 +198,7 @@ def enqueue_analysis(queue: BoundedJobQueue, subject_id: str, observations: list
 
 
 async def infer_hypotheses(pg: Any, facts: Mapping[str, Any]) -> tuple[list[str], str]:
-    """Optional advisory call; complete_text enforces #504 masking and egress policy."""
+    """Optional advisory call; complete_text enforces the existing egress boundary."""
     from wscan import llm_client
     from wscan.content_provenance import ContentSource, ContentType, wrap_untrusted_observation
 
@@ -215,3 +220,10 @@ async def infer_hypotheses(pg: Any, facts: Mapping[str, Any]) -> tuple[list[str]
         return [], "llm_invalid_response"
     except (TypeError, ValueError):
         return [], "llm_invalid_response"
+
+
+async def analyze_with_llm(pg: Any, observations: list[Mapping[str, Any]], *, subject_id: str) -> PageAnalysisResult:
+    """Combine recorded facts with optional advisory hypotheses without mixing fields."""
+    baseline = build_analysis(observations, subject_id=subject_id)
+    hypotheses, status = await infer_hypotheses(pg, baseline.deterministic)
+    return build_analysis(observations, subject_id=subject_id, llm_hypotheses=hypotheses, llm_status=status)
