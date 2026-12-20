@@ -422,20 +422,24 @@ def _merge_entity(
         return entity
 
     existing = entities[eid]
-    methods = set(existing.get("metadata", {}).get("exploration_methods") or [])
-    methods.update(entity.get("metadata", {}).get("exploration_methods") or [])
-    if methods:
-        existing["metadata"]["exploration_methods"] = sorted(methods)
-    actors = set(existing.get("metadata", {}).get("actors") or [existing.get("actor", "unknown")])
-    actors.update(entity.get("metadata", {}).get("actors") or [entity.get("actor", "unknown")])
-    existing["metadata"]["actors"] = sorted(actors)
-    # 古い観測は証跡だけ統合し、現在の実行状態を巻き戻さない。
-    old_ts, new_ts = existing.get("timestamp"), entity.get("timestamp")
-    if isinstance(old_ts, (int, float)) and isinstance(new_ts, (int, float)) and new_ts > old_ts:
-        existing["metadata"].update(entity.get("metadata") or {})
-        existing["metadata"]["exploration_methods"] = sorted(methods)
-        existing["metadata"]["actors"] = sorted(actors)
-        existing["timestamp"] = new_ts
+    metadata = entity.get("metadata") or {}
+    if entity["kind"] == "page" and any(
+        key in existing["metadata"] or key in metadata
+        for key in ("state_key", "exploration_method", "exploration_methods")
+    ):
+        methods = set(existing["metadata"].get("exploration_methods") or [])
+        methods.update(metadata.get("exploration_methods") or [])
+        actors = set(existing["metadata"].get("actors") or [existing.get("actor", "")])
+        actors.update(metadata.get("actors") or [entity.get("actor", "")])
+        # 新しい画面観測の非空値だけ反映し、古い観測の証跡も保持する。
+        old_ts, new_ts = existing.get("timestamp"), entity.get("timestamp")
+        if isinstance(old_ts, (int, float)) and isinstance(new_ts, (int, float)) and new_ts > old_ts:
+            existing["metadata"].update({k: v for k, v in metadata.items() if v not in (None, "", [], {})})
+            existing["timestamp"] = new_ts
+        if methods:
+            existing["metadata"]["exploration_methods"] = sorted(methods)
+        if actors - {""}:
+            existing["metadata"]["actors"] = sorted(actors - {""})
     # Keep stronger provenance while recording all seen provenances in metadata
     seen_provs = set(existing.get("provenance_sources") or [existing["provenance"]])
     seen_provs.add(entity["provenance"])
@@ -465,7 +469,7 @@ def _merge_entity(
 
     # Merge metadata conservatively (don't overwrite non-empty values with empty ones)
     for mk, mv in (entity.get("metadata") or {}).items():
-        if mk not in existing["metadata"] or existing["metadata"][mk] in (None, "", [], {}):
+        if mv not in (None, "", [], {}) and (mk not in existing["metadata"] or existing["metadata"][mk] in (None, "", [], {})):
             existing["metadata"][mk] = mv
     return existing
 
@@ -749,7 +753,7 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
             if exploration["state_key"] or exploration["exploration_method"] or exploration["source"] == "manual_browser":
                 state_id = _stable_id("screen", t_url, exploration["state_key"], t_session_id, exploration["auth_state"])
                 _new_entity(
-                    eid=state_id, kind="page", label=f"{redact_url(t_url)} [{exploration['state_key'] or 'default'}]",
+                    eid=state_id, kind="page", label=f"[{redact_text(redact_url(exploration['state_key'])) or 'default'}] {redact_url(t_url)}",
                     url=t_url, provenance=normalize_provenance(exploration["evidence_provenance"] or ("observed" if t_status is not None else "unknown")),
                     inspection_status="untested", actor=str(raw_t.get("actor") or obs_meta.get("actor") or default_actor),
                     session_id=t_session_id, timestamp=t_ts, evidence_refs=[t_ev_ref], metadata=exploration,

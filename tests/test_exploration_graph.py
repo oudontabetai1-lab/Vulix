@@ -9,11 +9,69 @@ from fastapi.testclient import TestClient
 
 from tests.ui_harness import UIHarness, require_browser, ui_harness
 from wscan.exploration_graph import classify_work_status
-from wscan.knowledge_task_views import project_dual_graph
+from wscan.knowledge_task_views import _merge_entity, project_dual_graph
 from wscan.monitor import MonitorServer, SESSION_COOKIE, _session_value
 from wscan.passive_observation import build_observation_envelope, compact_envelope_for_audit_log
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_execution_filter_complete_excludes_incomplete():
+    js = """
+    const m = require('./templates/ui/crawl-module.js');
+    const dual = {task_view:{work_items:['complete','incomplete','running'].map(status => ({work_id:status,status}))}};
+    const ids = m.projectGraphLayer(dual,'tasks',{execution:'complete'}).nodes.map(n => n.id);
+    console.log(JSON.stringify(ids));
+    """
+    result = subprocess.run(["node", "-e", js], cwd=ROOT, check=True, capture_output=True, text=True)
+    assert json.loads(result.stdout) == ["complete"]
+
+
+@pytest.mark.parametrize("filters,expected", [
+    ({"kind": "age"}, []), ({"provenance": "observed"}, []),
+    ({"session_id": "session-a"}, []), ({"session_id": "SESSION-AB"}, []),
+    ({"actor": "CRAWL"}, ["screen"]),
+])
+def test_enumerated_filters_are_exact_and_actor_is_free_text(filters, expected):
+    js = """
+    const m = require('./templates/ui/crawl-module.js');
+    const dual = {knowledge_view:{entities:[{id:'screen',kind:'page',provenance:'unobserved',session_id:'session-ab',actor:'crawler'}]}};
+    console.log(JSON.stringify(m.projectGraphLayer(dual,'knowledge',FILTERS).nodes.map(n => n.id)));
+    """.replace("FILTERS", json.dumps(filters))
+    result = subprocess.run(["node", "-e", js], cwd=ROOT, check=True, capture_output=True, text=True)
+    assert json.loads(result.stdout) == expected
+
+
+@pytest.mark.parametrize("kind", ["page", "traffic"])
+def test_newer_entity_keeps_nonempty_metadata_without_exploration_noise(kind):
+    def entity(timestamp, metadata):
+        return {"id": "entity", "kind": kind, "timestamp": timestamp, "metadata": metadata,
+                "actor": "crawler", "provenance": "observed", "inspection_status": "untested", "evidence_refs": []}
+    entities = {}
+    old = {"input_points": {"q": 1}, "exploration_error": "denied", "exploration_status": "excluded"}
+    new = {"input_points": {}, "exploration_error": "", "exploration_status": "page"}
+    if kind == "page":
+        old["state_key"] = new["state_key"] = "cart"
+    _merge_entity(entities, entity(1, old))
+    merged = _merge_entity(entities, entity(2, new))
+    assert merged["metadata"]["input_points"] == {"q": 1}
+    assert merged["metadata"]["exploration_error"] == "denied"
+    assert "exploration_methods" not in merged["metadata"]
+    assert merged["metadata"]["exploration_status"] == ("page" if kind == "page" else "excluded")
+    assert merged["timestamp"] == (2 if kind == "page" else 1)
+    if kind == "traffic":
+        assert "actors" not in merged["metadata"]
+
+
+def test_screen_label_keeps_state_key_and_redacts_secrets():
+    record = observation("label", "cart")
+    record["url"] += "?token=fixture-sensitive"
+    screen = next(e for e in project_dual_graph({"traffic_entries": [record]})["knowledge_view"]["entities"] if e["id"].startswith("screen_"))
+    assert "cart" in screen["label"]
+    assert "fixture-sensitive" not in screen["label"]
+    record["observation"]["state_key"] = "token=fixture-state-sensitive"
+    screen = next(e for e in project_dual_graph({"traffic_entries": [record]})["knowledge_view"]["entities"] if e["id"].startswith("screen_"))
+    assert "fixture-state-sensitive" not in screen["label"]
 
 
 def test_observation_metadata_survives_durable_format():
@@ -112,6 +170,7 @@ def test_saved_graph_ui_and_resume(ui_harness: UIHarness):
         page.locator('[data-graph-filter="entityKind"]').select_option("page")
         page.wait_for_function("document.querySelectorAll('.crawl-svg-node').length === 2")
         assert "残予算 12" in page.locator('.crawl-exploration-summary').inner_text()
+        assert "checkpoint時刻" in page.locator('.crawl-exploration-summary').inner_text()
         page.locator('.crawl-svg-node').first.focus()
         page.keyboard.press('Enter')
         assert page.locator('.crawl-detail-drawer a').count() > 0

@@ -40,7 +40,9 @@
         reason: item.replan_reason || meta.exploration_error || '',
         original: item, projectionLayer: layer });
     }).filter((node) => Object.entries(filters).every(([key, value]) => !value || value === 'all' ||
-      (key === 'source' ? node.sources.includes(value) : String(key === 'actor' ? node.actors.join(' ') : node[key] || '').toLowerCase().includes(value.toLowerCase()))));
+      (key === 'source' ? node.sources.includes(value)
+        : key === 'actor' ? node.actors.join(' ').toLowerCase().includes(value.toLowerCase())
+          : String(node[key] || '') === value)));
     const edges = layer === 'tasks' ? tasks.dependencies || [] : knowledge.edges || [];
     return { nodes, edges };
   }
@@ -1890,7 +1892,7 @@
         const nodes = searchNodes(projected.nodes, searchQuery);
         const visible = nodes.slice(0, Math.min(graphLimit, 1000));
         const s = dualData.exploration || {};
-        graphSummary.textContent = `探索候補 ${s.candidate_count ?? '不明'} 件（母数不明・変動中${s.truncated ? '・切詰めあり' : ''}） ${JSON.stringify(s.by_status || {})} / 検査 Coverage（TestSurfaceRef 状態件数） ${JSON.stringify(s.inspection_by_status || {})} / 残予算 ${s.remaining_budget ?? '不明'} / 再計画 ${s.replan_reason || '記録なし'} / 最終更新 ${s.updated_at ? new Date(s.updated_at * 1000).toISOString() : '不明'} / revision ${s.revision ?? '不明'} / 表示 ${visible.length}/${nodes.length}（最大1000）`;
+        graphSummary.textContent = `探索候補 ${s.candidate_count ?? '不明'} 件（母数不明・変動中${s.truncated ? '・切詰めあり' : ''}） ${JSON.stringify(s.by_status || {})} / 検査 Coverage（TestSurfaceRef 状態件数） ${JSON.stringify(s.inspection_by_status || {})} / 残予算 ${s.remaining_budget ?? '不明'} / 再計画 ${s.replan_reason || '記録なし'} / checkpoint時刻 ${s.updated_at ? new Date(s.updated_at * 1000).toISOString() : '不明'} / revision ${s.revision ?? '不明'} / 表示 ${visible.length}/${nodes.length}（最大1000）`;
         expandGraph.disabled = visible.length >= nodes.length || visible.length >= 1000;
         hideBanner(); renderGraphView(visible, projected.edges); return;
       }
