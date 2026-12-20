@@ -1490,9 +1490,25 @@
         renderScanStatusBar(incoming);
       } else if (follows && wasLive) {
         // 配信が別の scan へ移った。最後の状態を実行中として残さない。
+        if (workspace && typeof workspace.recordLateResult === 'function' && incoming.scan_id) {
+          workspace.recordLateResult({
+            scan_id: incoming.scan_id,
+            run_id: incoming.run_id || '',
+            assessment_id: incoming.assessment_id || 'default',
+            payload: incoming,
+          });
+        }
         currentScanStatus = null;
         renderScanStatusBar({ scan_id: shownId, status: 'snapshot', freshness: 'snapshot' });
       } else {
+        if (workspace && typeof workspace.recordLateResult === 'function' && incoming.scan_id && shownId && incoming.scan_id !== shownId) {
+          workspace.recordLateResult({
+            scan_id: incoming.scan_id,
+            run_id: incoming.run_id || '',
+            assessment_id: incoming.assessment_id || 'default',
+            payload: incoming,
+          });
+        }
         refreshStreamBadges();
       }
     }

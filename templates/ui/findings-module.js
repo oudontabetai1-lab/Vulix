@@ -1752,7 +1752,10 @@
       dom.listStatus.textContent = 'スキャン履歴を確認中…';
 
       try {
-        const res = await scope.get('/api/v1/scans');
+        const scansUrl = (global.VulixWorkspace && typeof global.VulixWorkspace.scansEndpoint === 'function')
+          ? global.VulixWorkspace.scansEndpoint()
+          : '/api/v1/scans';
+        const res = await scope.get(scansUrl);
         if (!res.ok || !res.data || !Array.isArray(res.data.scans)) {
           dom.listStatus.className = 'ui-status error';
           dom.listStatus.textContent = 'スキャン一覧を取得できませんでした。';

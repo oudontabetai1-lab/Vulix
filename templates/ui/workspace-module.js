@@ -1,5 +1,5 @@
 /**
- * workspace-module.js — 共通ワークスペース（ヘッダー・作業ビュー往来・支援方式・移行プレビュー・隔離）
+ * workspace-module.js — 共通ワークスペース（ヘッダー・作業ビュー往来・支援方式・移行プレビューとロールバック・隔離）
  *
  * 既存 /app シェル・デザインシステム・各画面（Crawl / Knowledge / Task / Traffic / Findings /
  * Setup / Monitor / Advisor カード / Context Chat）を再利用し、同一 Assessment 内で
@@ -10,8 +10,9 @@
  * - 通信中・待機中に観測またはレビューへ移るときは停止と完了確認を行い、不可/不明なら保留する。
  * - 戻っても自動再開しない。
  * - 支援方式と作業ビューを組み合わせても権限を合算しない（Hybrid は独立選択肢に含めない）。
+ * - 権限昇格はサーバー発行 nonce トークン確認＋サーバー側スコープ再検証を通す。
  * - コパイロットは全ビューで任意かつ読取専用（LLM 無効でも基本操作可）。
- * - 別 Assessment・別認証主体には選択・機密・下書き・権限許可を持ち越さない。
+ * - 別 Assessment・別認証主体へ切り替えるときは URL・選択・証跡・下書き・権限許可をすべて隔離・再読込する。
  * - 遅れて届いた結果は常に元の実行に紐づける。
  * - 色は tokens.css / components.css のトークンのみ使用（ハードコード色なし）。
  */
@@ -161,7 +162,7 @@
 
   /**
    * Assessment × Principal 単位で隔離されたメモリ内ビュー状態ストア。
-   * 選択・絞り込み・スクロール位置・下書き・権限確認状態を分離保持し、
+   * 同一 Assessment 内では共有ノート・各ビューの選択/フィルタ/スクロールを復元し、
    * 別 Assessment / 別認証主体へ一切持ち越さない。
    */
   function createScopedViewMemory() {
@@ -180,6 +181,7 @@
           assessmentId: safeAssessmentId(assessmentId),
           currentView: 'observe',
           currentAssistance: 'manual',
+          sharedNotes: '',
           views: Object.create(null),
           permissionGrants: Object.create(null),
         });
@@ -195,6 +197,7 @@
           assessmentId: s.assessmentId,
           currentView: s.currentView,
           currentAssistance: s.currentAssistance,
+          sharedNotes: s.sharedNotes,
           views: Object.assign({}, s.views),
           permissionGrants: Object.assign({}, s.permissionGrants),
         };
@@ -211,12 +214,23 @@
           draft: typeof clean.draft === 'string' ? clean.draft.slice(0, 4000) : '',
         };
         s.views[viewId] = normalized;
+        if (typeof clean.draft === 'string') {
+          s.sharedNotes = normalized.draft;
+        }
         return Object.assign({}, normalized);
       },
       getViewState(principalId, assessmentId, viewId) {
         if (!WORK_VIEW_ORDER.includes(viewId)) return null;
         const s = ensureScope(principalId, assessmentId);
         return s.views[viewId] ? Object.assign({}, s.views[viewId]) : null;
+      },
+      setSharedNotes(principalId, assessmentId, notes) {
+        const s = ensureScope(principalId, assessmentId);
+        s.sharedNotes = redactWorkspaceText(typeof notes === 'string' ? notes : '').slice(0, 4000);
+        return s.sharedNotes;
+      },
+      getSharedNotes(principalId, assessmentId) {
+        return ensureScope(principalId, assessmentId).sharedNotes;
       },
       setActiveMode(principalId, assessmentId, workView, assistanceMode) {
         const s = ensureScope(principalId, assessmentId);
@@ -238,11 +252,13 @@
         const binding = bindLateResultClient(result, activeContext);
         const originKey = `${binding.originPrincipalId}::${binding.originAssessmentId}::${binding.originScanId}`;
         if (!lateResults.has(originKey)) lateResults.set(originKey, []);
-        lateResults.get(originKey).push({
+        const bucket = lateResults.get(originKey);
+        bucket.push({
           originRunId: binding.originRunId,
           originScanId: binding.originScanId,
           payload: redactWorkspaceState(result && result.payload ? result.payload : {}),
         });
+        if (bucket.length > 100) bucket.splice(0, bucket.length - 100);
         return binding;
       },
       getOriginResults(principalId, assessmentId, scanId) {
@@ -261,6 +277,13 @@
     return `${parts[0]}?${params.toString()}`;
   }
 
+  function extractScanIdFromHash(hash) {
+    const raw = typeof hash === 'string' ? hash : '';
+    const idx = raw.indexOf('?');
+    if (idx < 0) return '';
+    return new URLSearchParams(raw.slice(idx + 1)).get('scan') || '';
+  }
+
   function createWorkspaceController(options = {}) {
     const doc = options.document || global.document;
     const win = options.window || global;
@@ -274,8 +297,12 @@
     let principalId = 'local-unauthenticated';
     let assessmentId = 'default';
     let assessments = ['default'];
+    let scansInAssessment = [];
+    let migrationSources = [];
+    let migrationRollbackRecord = null;
     let currentView = 'observe';
     let currentAssistance = 'manual';
+    let userTouchedMode = false;
     let descriptor = null;
     let communication = { state: 'idle', active_communication: false, pending_jobs: 0, running_job: null, reason: '' };
     let activeTarget = '';
@@ -283,14 +310,18 @@
     let pendingRaf = 0;
     let destroyed = false;
     let dialogReturnFocusEl = null;
+    let assessmentSwitchSeq = 0;
     const cleanups = [];
 
     if (!doc) {
       return {
         memory,
         getState() { return { principalId, assessmentId, currentView, currentAssistance, communication }; },
+        getActiveAssessmentId() { return assessmentId; },
+        scansEndpoint() { return assessmentId === 'default' ? '/api/v1/scans' : `/api/v1/scans?assessment_id=${encodeURIComponent(assessmentId)}`; },
         syncRoute() {},
         syncScanContext() {},
+        recordLateResult(result) { return memory.recordLateResult(result, { principal_id: principalId, assessment_id: assessmentId, scan_id: '' }); },
         destroy() { destroyed = true; },
       };
     }
@@ -395,7 +426,9 @@
     function scheduleRestoreDomState(restored) {
       if (!restored || destroyed) return;
       if (draftInput) {
-        draftInput.value = typeof restored.draft === 'string' ? restored.draft : '';
+        const shared = memory.getSharedNotes(principalId, assessmentId);
+        const nextNote = typeof restored.draft === 'string' && restored.draft ? restored.draft : shared;
+        draftInput.value = nextNote || '';
       }
       const applyScroll = () => {
         pendingRaf = 0;
@@ -600,7 +633,7 @@
         if (memStatus && !memStatus.available && memStatus.reason) {
           draftHintEl.textContent = memStatus.reason;
         } else {
-          draftHintEl.textContent = `Assessment「${assessmentId}」専用の下書き（機密値は保存時に自動除去・他 Assessment へ持ち越しません）`;
+          draftHintEl.textContent = `Assessment「${assessmentId}」共有ノート（全作業ビューで共有・機密値は自動除去・他 Assessment へ持ち越しません）`;
         }
       }
     }
@@ -614,7 +647,6 @@
       renderContextStrip();
     }
 
-    // ── Modal Dialog helpers (accessible, Escape closes & restores focus) ───
     function closeDialog() {
       if (!dialogEl) return;
       dialogEl.hidden = true;
@@ -658,6 +690,7 @@
         btn.className = act.primary ? 'ws-btn-primary' : 'ws-btn-secondary';
         btn.textContent = act.label;
         if (act.id) btn.id = act.id;
+        if (act.disabled) btn.disabled = true;
         btn.addEventListener('click', () => {
           if (typeof act.onClick === 'function') act.onClick();
         });
@@ -667,7 +700,7 @@
       card.append(hdr, body, footer);
       dialogEl.appendChild(card);
       dialogEl.hidden = false;
-      const focusTarget = footer.querySelector('button') || closeBtn;
+      const focusTarget = footer.querySelector('button:not(:disabled)') || closeBtn;
       if (focusTarget && typeof focusTarget.focus === 'function') {
         focusTarget.focus();
       }
@@ -708,26 +741,43 @@
       return { ok: false, status: 0, data: null };
     }
 
-    async function loadDescriptor() {
-      const scanId = getActiveScanId() || '';
-      const q = new URLSearchParams({ assessment_id: assessmentId });
+    async function loadDescriptor(explicitScanId) {
+      const targetAid = assessmentId;
+      const scanId = explicitScanId !== undefined ? explicitScanId : (getActiveScanId() || '');
+      const q = new URLSearchParams({ assessment_id: targetAid });
       if (scanId) q.set('scan_id', scanId);
       try {
         const res = await getJson(`/api/v1/workspace/descriptor?${q.toString()}`);
-        if (destroyed || !res || !res.ok || !res.data) {
+        if (destroyed || targetAid !== assessmentId || !res || !res.ok || !res.data) {
           renderAll();
-          return;
+          return null;
         }
         const data = res.data;
         const incomingPrincipal = String(data.principal_id || 'local-unauthenticated');
         if (incomingPrincipal !== principalId) {
-          // 認証主体が変わった場合は前主体の下書き・入力を画面から確実に消去する
           principalId = incomingPrincipal;
           if (draftInput) draftInput.value = '';
         }
         descriptor = data;
         if (Array.isArray(data.assessments) && data.assessments.length > 0) {
           assessments = data.assessments.slice();
+        }
+        scansInAssessment = Array.isArray(data.scans_in_assessment) ? data.scans_in_assessment.slice() : [];
+        migrationSources = Array.isArray(data.migration_sources) ? data.migration_sources.slice() : [];
+        migrationRollbackRecord = (data.scope_state && data.scope_state.migration_rollback) || null;
+        if (!userTouchedMode && data.workspace_defaults) {
+          if (WORK_VIEW_ORDER.includes(data.workspace_defaults.default_view)) {
+            currentView = data.workspace_defaults.default_view;
+          }
+          if (ASSISTANCE_ORDER.includes(data.workspace_defaults.default_assistance)) {
+            currentAssistance = data.workspace_defaults.default_assistance;
+          }
+        }
+        if (data.scope_state && typeof data.scope_state.shared_notes === 'string') {
+          memory.setSharedNotes(principalId, assessmentId, data.scope_state.shared_notes);
+          if (draftInput && !draftInput.value) {
+            draftInput.value = data.scope_state.shared_notes;
+          }
         }
         if (data.communication && typeof data.communication === 'object') {
           communication = data.communication;
@@ -737,12 +787,100 @@
         }
         backendStatus = data.backend_status || {};
         renderAll();
+        return data;
       } catch (_) {
         renderAll();
+        return null;
       }
     }
 
-    async function performTransition({ toView, toAssistance, requestStop = false, requestedProfileChange = null, userConfirmedPermission = false, triggerEl = null }) {
+    function clearMountedSurfacesForIsolation() {
+      ['findingsSurface', 'trafficSurface', 'crawlSurface', 'summarySurface'].forEach((id) => {
+        const el = doc.getElementById(id);
+        if (el) {
+          if (typeof el.replaceChildren === 'function') el.replaceChildren();
+          else el.textContent = '';
+        }
+      });
+      if (global.VulixAppEntry && typeof global.VulixAppEntry.renderScanStatusBar === 'function') {
+        global.VulixAppEntry.renderScanStatusBar(null);
+      }
+    }
+
+    async function switchAssessment(nextAssessmentId) {
+      const seq = ++assessmentSwitchSeq;
+      const prevState = captureCurrentDomState();
+      memory.saveViewState(principalId, assessmentId, currentView, prevState);
+
+      assessmentId = safeAssessmentId(nextAssessmentId);
+      userTouchedMode = true;
+      const scoped = memory.getScope(principalId, assessmentId);
+      currentView = scoped.currentView;
+      currentAssistance = scoped.currentAssistance;
+      activeTarget = '';
+
+      // 旧 Assessment の画面内容・下書き・ステータス・チャットを即時クリア（混入防止）
+      if (draftInput) {
+        draftInput.value = scoped.sharedNotes || '';
+      }
+      clearMountedSurfacesForIsolation();
+      const cc = getContextChat();
+      if (cc && typeof cc.syncActiveScope === 'function') {
+        cc.syncActiveScope(assessmentId, '');
+      }
+      renderAll();
+
+      // 新 Assessment のスキャン一覧と状態をサーバーから取得して安全に遷移・再読込する
+      const data = await loadDescriptor('');
+      if (destroyed || seq !== assessmentSwitchSeq) return;
+
+      if (data && data.scope_state) {
+        if (WORK_VIEW_ORDER.includes(data.scope_state.current_view)) {
+          currentView = data.scope_state.current_view;
+        }
+        if (ASSISTANCE_ORDER.includes(data.scope_state.current_assistance)) {
+          currentAssistance = data.scope_state.current_assistance;
+        }
+        if (draftInput) {
+          draftInput.value = data.scope_state.shared_notes || '';
+        }
+      }
+
+      const validScanIds = new Set(scansInAssessment.map((s) => String(s && s.scan_id ? s.scan_id : '')).filter(Boolean));
+      const savedTarget = memory.getViewState(principalId, assessmentId, currentView);
+      const savedScanId = savedTarget ? extractScanIdFromHash(savedTarget.routeHash) : '';
+
+      let targetHash = '';
+      if (savedTarget && savedTarget.routeHash && (!savedScanId || validScanIds.has(savedScanId))) {
+        targetHash = savedTarget.routeHash;
+      } else if (scansInAssessment.length > 0 && scansInAssessment[0].scan_id) {
+        const firstScanId = String(scansInAssessment[0].scan_id);
+        const curRoute = ((win.location && win.location.hash) || '#/findings').split('?')[0];
+        const baseRoute = ['#/findings', '#/traffic', '#/crawl', '#/portal', '#/setup', '#/monitor'].includes(curRoute)
+          ? curRoute
+          : (DEFAULT_WORK_VIEWS[currentView] || DEFAULT_WORK_VIEWS.observe).defaultHash;
+        targetHash = buildHashWithScan(baseRoute, firstScanId);
+        if (cc && typeof cc.syncActiveScope === 'function') {
+          cc.syncActiveScope(assessmentId, firstScanId);
+        }
+      } else {
+        // この Assessment にスキャンが 0 件のときは、他 Assessment の結果を表示しない clean 画面へ移る
+        targetHash = '#/setup';
+      }
+
+      if (win.location) {
+        if (win.location.hash !== targetHash) {
+          win.location.hash = targetHash;
+        } else if (typeof win.dispatchEvent === 'function') {
+          win.dispatchEvent(new Event('hashchange'));
+        }
+      }
+
+      renderAll();
+      announce(`Assessment を「${assessmentId}」へ切り替えました（前 Assessment の選択・証跡・機密・下書き・許可は持ち越しません）。`, 'info');
+    }
+
+    async function performTransition({ toView, toAssistance, requestStop = false, requestedProfileChange = null, confirmationToken = '', triggerEl = null }) {
       const savedBefore = captureCurrentDomState();
       memory.saveViewState(principalId, assessmentId, currentView, savedBefore);
 
@@ -763,15 +901,13 @@
       };
       if (requestedProfileChange !== null) {
         payload.requested_profile_change = requestedProfileChange;
-        payload.user_confirmed_permission = Boolean(userConfirmedPermission);
-        if (activeTarget) payload.scope_target_url = activeTarget;
+        if (confirmationToken) payload.confirmation_token = confirmationToken;
       }
 
       const res = await postJson('/api/v1/workspace/transition', payload);
       if (destroyed) return false;
       const data = res && res.data;
       if (!data) {
-        // サーバー未応答時: 受動ビューへ移るのに通信中/不明なら安全側に保留
         const commBusy = communication && (communication.active_communication === true || communication.active_communication === 'unknown' || Number(communication.pending_jobs) > 0);
         if (PASSIVE_VIEWS.has(toView) && commBusy) {
           announce('通信停止をサーバーで確認できないため、安全側に切替を保留しました。', 'warning');
@@ -828,13 +964,14 @@
       if (data.status === 'rejected' && data.requires_confirmation) {
         announce(data.reason || '権限変更の確認が必要です。元の状態を維持しました。', 'warning');
         renderAll();
+        const issuedToken = typeof data.confirmation_token === 'string' ? data.confirmation_token : '';
         const scopeP = doc.createElement('p');
         scopeP.textContent = `範囲: ${data.confirmation_scope || ''}`;
         const impactP = doc.createElement('p');
         impactP.textContent = `影響: ${data.confirmation_impact || ''}`;
         const warnP = doc.createElement('p');
         warnP.className = 'ws-dialog-note';
-        warnP.textContent = '確認後、サーバー側の権限境界（PermissionBoundary）でも再検証します。拒否された場合は元の状態を保持します。';
+        warnP.textContent = '確認後、サーバー発行トークンとサーバー側スコープ・PermissionBoundary で再検証します。拒否された場合は元の状態を保持します。';
         openDialog({
           title: '権限変更の確認',
           bodyNodes: [scopeP, impactP, warnP],
@@ -850,7 +987,7 @@
                   toView,
                   toAssistance,
                   requestedProfileChange,
-                  userConfirmedPermission: true,
+                  confirmationToken: issuedToken,
                   triggerEl,
                 });
               },
@@ -876,10 +1013,14 @@
         return false;
       }
 
+      userTouchedMode = true;
       const prevView = currentView;
       currentView = data.effective_view || toView;
       currentAssistance = data.effective_assistance || toAssistance;
       memory.setActiveMode(principalId, assessmentId, currentView, currentAssistance);
+      if (data.scope_state && typeof data.scope_state.shared_notes === 'string') {
+        memory.setSharedNotes(principalId, assessmentId, data.scope_state.shared_notes);
+      }
 
       const restoredLocal = memory.getViewState(principalId, assessmentId, currentView);
       const restoredServer = data.restored_view_state;
@@ -888,7 +1029,7 @@
         selection: restoredServer.selection || {},
         filters: restoredServer.filters || {},
         scrollTop: restoredServer.scroll_top || 0,
-        draft: restoredServer.draft || '',
+        draft: restoredServer.draft || (data.scope_state && data.scope_state.shared_notes) || '',
       } : null);
 
       renderAll();
@@ -901,7 +1042,7 @@
         if (win.location && targetHash && win.location.hash !== targetHash) {
           win.location.hash = targetHash;
         }
-        scheduleRestoreDomState(restored || { draft: '', scrollTop: 0, filters: {} });
+        scheduleRestoreDomState(restored || { draft: memory.getSharedNotes(principalId, assessmentId), scrollTop: 0, filters: {} });
         const msg = data.communication_stopped
           ? `通信停止を確認し「${viewMeta.label}」へ切り替えました（戻っても自動再開しません）。`
           : `作業ビューを「${viewMeta.label}」へ切り替えました（自動開始・再送・権限変更なし）。`;
@@ -931,28 +1072,30 @@
       renderAll();
     }
 
-    function openMigrationPreviewDialog(triggerEl) {
+    async function openMigrationPreviewDialog(triggerEl) {
+      await loadDescriptor();
+      if (destroyed) return;
+
       const intro = doc.createElement('p');
-      intro.textContent = '旧 Normal / Agent / Hybrid の設定・履歴・出自を上書きせず、共通ワークスペースへの対応と切り戻し可否をプレビューします。未対応の値は実行せず再選択を促します。';
+      intro.textContent = '現在のダッシュボード設定およびこの Assessment 内の保存済みスキャン履歴をもとに、旧設定を上書きせず共通ワークスペース表示への対応と切り戻し可否をプレビューします。未対応の値は実行せず再選択を促します。';
 
       const formRow = doc.createElement('div');
       formRow.className = 'ws-migration-row';
       const label = doc.createElement('label');
       label.htmlFor = 'wsMigrationModeSelect';
-      label.textContent = 'プレビュー対象（旧モード / 未対応値）';
+      label.textContent = '移行プレビュー対象（実際の設定・保存済みスキャン履歴）';
       const select = doc.createElement('select');
       select.id = 'wsMigrationModeSelect';
       select.className = 'ws-select';
-      select.setAttribute('aria-label', '移行プレビュー対象の旧モード');
-      [
-        ['normal', 'Normal（通常スキャン）'],
-        ['agent', 'Agent（自律探索）'],
-        ['hybrid', 'Hybrid（旧ハイブリッド）'],
-        ['unsupported_legacy', '未対応値テスト（再選択確認）'],
-      ].forEach(([val, text]) => {
+      select.setAttribute('aria-label', '移行プレビュー対象の実設定またはスキャン履歴');
+
+      const sources = migrationSources.length > 0
+        ? migrationSources
+        : [{ source_id: 'current_config', label: '現在のダッシュボード設定' }];
+      sources.forEach((src) => {
         const opt = doc.createElement('option');
-        opt.value = val;
-        opt.textContent = text;
+        opt.value = src.source_id;
+        opt.textContent = src.label;
         select.appendChild(opt);
       });
       formRow.append(label, select);
@@ -963,25 +1106,40 @@
       previewBox.setAttribute('aria-live', 'polite');
       previewBox.textContent = 'プレビューを読み込み中…';
 
+      let lastPreview = null;
+
+      const updateButtons = () => {
+        const applyBtn = dialogEl && dialogEl.querySelector('#wsMigrationApplyBtn');
+        const rollbackBtn = dialogEl && dialogEl.querySelector('#wsMigrationRollbackBtn');
+        if (applyBtn) {
+          applyBtn.disabled = !(lastPreview && lastPreview.executable && lastPreview.rollback_available);
+        }
+        if (rollbackBtn) {
+          rollbackBtn.disabled = !migrationRollbackRecord;
+        }
+      };
+
       const runPreview = async () => {
-        const selected = select.value;
-        const sampleConfig = selected === 'unsupported_legacy'
-          ? { mode: 'legacy_five_mode', assistance_mode: 'hybrid' }
-          : { mode: selected, llm: 'ollama', toggles: { use_planner: true } };
-        const res = await postJson('/api/v1/workspace/migration-preview', { config: sampleConfig });
+        const sourceId = select.value;
+        const res = await postJson('/api/v1/workspace/migration-preview', {
+          assessment_id: assessmentId,
+          source_id: sourceId,
+        });
         if (destroyed) return;
         const data = res && res.data;
+        lastPreview = data;
         previewBox.replaceChildren();
         if (!data) {
           const err = doc.createElement('p');
           err.textContent = '移行プレビューを取得できませんでした。';
           previewBox.appendChild(err);
+          updateButtons();
           return;
         }
         const statusLine = doc.createElement('p');
         statusLine.className = data.executable ? 'ws-mig-ok' : 'ws-mig-warn';
         statusLine.textContent = data.executable
-          ? `実行可能: 旧データ上書きなし・切り戻し可能 ／ 出自保持: ${data.provenance_label || data.legacy_mode}`
+          ? `実行可能: 旧データ上書きなし・${data.rollback_available ? '切り戻し可能' : 'プレビュー専用'} ／ 出自保持: ${data.provenance_label || data.legacy_mode}`
           : `実行不可（再選択が必要）: ${data.reason || '未対応の値です'}`;
         previewBox.appendChild(statusLine);
 
@@ -989,7 +1147,7 @@
           const mapLine = doc.createElement('p');
           const vLabel = (DEFAULT_WORK_VIEWS[data.display_state.work_view] || {}).label || data.display_state.work_view;
           const aLabel = (DEFAULT_ASSISTANCE_MODES[data.display_state.assistance_mode] || {}).label || data.display_state.assistance_mode;
-          mapLine.textContent = `表示状態の対応: 作業ビュー「${vLabel}」＋ 支援方式「${aLabel}」（実行設定 mode="${data.legacy_mode}" とは分離して保持）`;
+          mapLine.textContent = `表示状態の対応: 作業ビュー「${vLabel}」＋ 支援方式「${aLabel}」（元の実行設定 mode="${data.legacy_mode}" / 参照: ${data.original_source_ref || 'なし'} は不変）`;
           previewBox.appendChild(mapLine);
         }
         if (Array.isArray(data.notes) && data.notes.length > 0) {
@@ -1002,18 +1160,63 @@
           });
           previewBox.appendChild(ul);
         }
+        updateButtons();
       };
 
       select.addEventListener('change', runPreview);
       openDialog({
-        title: '旧モード移行プレビュー（非破壊・切り戻し可能）',
+        title: '旧モード移行プレビュー（実設定・履歴ベース / 切り戻し可能）',
         bodyNodes: [intro, formRow, previewBox],
         triggerEl,
         actions: [
           {
-            id: 'wsMigrationCloseBtn',
-            label: '閉じる（旧データを維持）',
+            id: 'wsMigrationApplyBtn',
+            label: '表示状態のみ適用（旧設定は不変）',
             primary: true,
+            disabled: true,
+            onClick: async () => {
+              const res = await postJson('/api/v1/workspace/migration-apply', {
+                assessment_id: assessmentId,
+                source_id: select.value,
+              });
+              if (destroyed || !res || !res.ok || !res.data) return;
+              const st = res.data.scope_state;
+              if (st) {
+                currentView = st.current_view;
+                currentAssistance = st.current_assistance;
+                migrationRollbackRecord = st.migration_rollback || null;
+                userTouchedMode = true;
+              }
+              renderAll();
+              updateButtons();
+              announce('表示状態のみ移行適用しました（元の設定・履歴は不変・いつでも切り戻し可能）。', 'info');
+            },
+          },
+          {
+            id: 'wsMigrationRollbackBtn',
+            label: '元の表示状態へ切り戻す',
+            primary: false,
+            disabled: !migrationRollbackRecord,
+            onClick: async () => {
+              const res = await postJson('/api/v1/workspace/migration-rollback', {
+                assessment_id: assessmentId,
+              });
+              if (destroyed || !res || !res.ok || !res.data) return;
+              const st = res.data.scope_state;
+              if (st) {
+                currentView = st.current_view;
+                currentAssistance = st.current_assistance;
+                migrationRollbackRecord = st.migration_rollback || null;
+              }
+              renderAll();
+              updateButtons();
+              announce('移行適用を取り消し、元の表示状態へ切り戻しました（元の実行設定は不変）。', 'info');
+            },
+          },
+          {
+            id: 'wsMigrationCloseBtn',
+            label: '閉じる',
+            primary: false,
             onClick: closeDialog,
           },
         ],
@@ -1054,24 +1257,7 @@
 
     if (assessmentSelect) {
       addListener(assessmentSelect, 'change', () => {
-        const prevState = captureCurrentDomState();
-        memory.saveViewState(principalId, assessmentId, currentView, prevState);
-
-        // 別 Assessment へ切替: 選択・下書き・権限確認を持ち越さず隔離する
-        assessmentId = safeAssessmentId(assessmentSelect.value);
-        const scoped = memory.getScope(principalId, assessmentId);
-        currentView = scoped.currentView;
-        currentAssistance = scoped.currentAssistance;
-        if (draftInput) {
-          const restored = memory.getViewState(principalId, assessmentId, currentView);
-          draftInput.value = restored && restored.draft ? restored.draft : '';
-        }
-        const cc = getContextChat();
-        if (cc && typeof cc.syncActiveScope === 'function') {
-          cc.syncActiveScope(assessmentId, '');
-        }
-        announce(`Assessment を「${assessmentId}」へ切り替えました（前 Assessment の選択・機密・下書き・許可は持ち越しません）。`, 'info');
-        loadDescriptor();
+        switchAssessment(assessmentSelect.value);
       });
     }
 
@@ -1097,6 +1283,20 @@
         const snap = captureCurrentDomState();
         memory.saveViewState(principalId, assessmentId, currentView, snap);
       });
+      addListener(draftInput, 'blur', () => {
+        const snap = captureCurrentDomState();
+        postJson('/api/v1/workspace/view-state', {
+          assessment_id: assessmentId,
+          view_id: currentView,
+          state: {
+            route_hash: snap.routeHash,
+            selection: snap.selection,
+            filters: snap.filters,
+            scroll_top: snap.scrollTop,
+            draft: snap.draft,
+          },
+        }).catch(() => {});
+      });
     }
 
     renderAll();
@@ -1104,6 +1304,14 @@
 
     return {
       memory,
+      getActiveAssessmentId() {
+        return assessmentId;
+      },
+      scansEndpoint() {
+        return assessmentId === 'default'
+          ? '/api/v1/scans'
+          : `/api/v1/scans?assessment_id=${encodeURIComponent(assessmentId)}`;
+      },
       getState() {
         return {
           principalId,
