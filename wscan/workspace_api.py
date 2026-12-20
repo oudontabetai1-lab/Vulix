@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import asyncio
 import json
@@ -18,6 +19,7 @@ from wscan.permission_boundary import EXPLORATION_METHODS, ExecutionProfile, par
 from wscan.runtime_scope_guard import ScopePolicy
 from wscan.settings_schema import preview_workspace_migration
 from wscan.workspace_exploration import (
+    MANUAL_OBSERVATION_CONFLICT_MESSAGE,
     WorkspaceExplorationManager,
     build_exploration_preflight_summary,
     evaluate_exploration_methods,
@@ -42,6 +44,7 @@ from wscan.workspace_model import (
 from wscan.workspace_notifications import (
     AssessmentNotificationStore,
     collect_assessment_notifications_from_server,
+    collect_assessment_notifications_with_meta,
     filter_notifications,
 )
 
@@ -347,9 +350,9 @@ def _resolve_server_scope_policy(server: Any, assessment_id: str) -> tuple[Scope
         access_urls.extend(_extract_urls(stored.get("access_urls")))
         exclude_urls.extend(_extract_urls(stored.get("exclude_urls")))
 
-    # サーバーのアクティブ設定・既定設定に含まれるスコープ（現在の Assessment に属する場合または既定設定）
+    # サーバーの既定設定は default Assessment のスコープ。他の Assessment の探索へ持ち込まない。
     defaults = getattr(server, "default_scan_cfg", None) or {}
-    if isinstance(defaults, dict):
+    if isinstance(defaults, dict) and assessment_id == "default":
         target_urls.extend(_extract_urls(defaults.get("url")))
         target_urls.extend(_extract_urls(defaults.get("target_urls")))
         access_urls.extend(_extract_urls(defaults.get("access_urls")))
@@ -520,7 +523,8 @@ def register_workspace_routes(app: Any, server: Any) -> None:
         llm_cfg = _effective_llm_cfg(server)
         notif_store = _notification_store_for(server)
         read_ids, notif_prefs = notif_store.get_state(principal, safe_aid)
-        all_notifs = collect_assessment_notifications_from_server(server, safe_aid)
+        # ファイル読取とサニタイズはイベントループ外で行う（結果は mtime/サイズ単位でキャッシュ）。
+        all_notifs = await asyncio.to_thread(collect_assessment_notifications_from_server, server, safe_aid)
         unread_count = sum(1 for item in all_notifs if item["id"] not in read_ids)
 
         migration_sources = await asyncio.to_thread(_list_migration_sources, server, safe_aid, scoped_scans)
@@ -973,16 +977,21 @@ def register_workspace_routes(app: Any, server: Any) -> None:
         source: str = "",
         min_severity: str = "",
         unread_only: str = "",
+        limit: int = 50,
+        offset: int = 0,
     ):
         try:
             safe_aid = safe_assessment_id(assessment_id)
         except ValueError:
             return JSONResponse({"error": "assessment_id が不正です。"}, status_code=400)
+        limit = max(1, min(int(limit), 200))
+        offset = max(0, int(offset))
 
         principal = principal_digest(getattr(server, "auth_token", ""))
         notif_store = _notification_store_for(server)
         read_ids, prefs = notif_store.get_state(principal, safe_aid)
-        all_items = collect_assessment_notifications_from_server(server, safe_aid, scan_id=scan_id.strip())
+        all_items, source_meta = await asyncio.to_thread(
+            collect_assessment_notifications_with_meta, server, safe_aid, scan_id=scan_id.strip())
 
         eff_source = source.strip().lower() if source.strip() else prefs["source_filter"]
         eff_sev = min_severity.strip().lower() if min_severity.strip() else prefs["min_severity"]
@@ -1004,7 +1013,10 @@ def register_workspace_routes(app: Any, server: Any) -> None:
             "scan_id": scan_id.strip(),
             "status": "available" if all_items else "no_data",
             "reason": "" if all_items else "データなし: この Assessment の受動アラートや分析通知はまだありません。",
-            "notifications": filtered,
+            "notifications": filtered[offset:offset + limit],
+            "has_more": offset + limit < len(filtered),
+            "next_offset": offset + limit if offset + limit < len(filtered) else None,
+            "source_truncated": bool(source_meta.get("truncated")),
             "delivery": notif_store.delivery(principal, safe_aid, filtered),
             "total": len(all_items),
             "unread_count": unread_total,
@@ -1029,7 +1041,7 @@ def register_workspace_routes(app: Any, server: Any) -> None:
         notif_store = _notification_store_for(server)
         ids_to_mark: list[str] = []
         if body.get("all") is True:
-            all_items = collect_assessment_notifications_from_server(server, safe_aid)
+            all_items = await asyncio.to_thread(collect_assessment_notifications_from_server, server, safe_aid)
             ids_to_mark = [item["id"] for item in all_items]
         else:
             single = str(body.get("notification_id") or "").strip()
@@ -1187,6 +1199,16 @@ def register_workspace_routes(app: Any, server: Any) -> None:
                 "preflight": preflight,
             }, status_code=403)
 
+        if "manual_observation" in selected_methods:
+            conflict = _exploration_manager_for(server).manual_observation_conflict(principal, safe_aid)
+            if conflict:
+                # 前提条件の失敗では確認トークンを消費しない（解消後に同じ確認で再開始できる）。
+                return JSONResponse({
+                    "started": False,
+                    "error": conflict,
+                    "reason_code": "manual_observation_owned_by_another_assessment",
+                }, status_code=409)
+
         store = _store_for(server)
         scope_state = store.get_scope_state(principal, safe_aid)
         current_profile = scope_state.get("current_profile", ExecutionProfile.ADVISOR.value)
@@ -1227,15 +1249,24 @@ def register_workspace_routes(app: Any, server: Any) -> None:
             }, status_code=403)
 
         mgr = _exploration_manager_for(server)
-        run_info = await mgr.start_methods(
-            principal=principal,
-            assessment_id=safe_aid,
-            scan_id=scan_id,
-            methods=selected_methods,
-            scope_policy=scope_policy,
-            budget=budget,
-            exploration_only_enabled=exp_enabled,
-        )
+        try:
+            run_info = await mgr.start_methods(
+                principal=principal,
+                assessment_id=safe_aid,
+                scan_id=scan_id,
+                methods=selected_methods,
+                scope_policy=scope_policy,
+                budget=budget,
+                exploration_only_enabled=exp_enabled,
+            )
+        except ValueError as exc:
+            if str(exc) != "manual_observation_owned_by_another_assessment":
+                raise
+            return JSONResponse({
+                "started": False,
+                "error": MANUAL_OBSERVATION_CONFLICT_MESSAGE,
+                "reason_code": str(exc),
+            }, status_code=409)
         store.set_active_mode(principal, safe_aid, work_view="explore",
                               assistance_mode=scope_state.get("current_assistance", "manual"),
                               profile=ExecutionProfile.EXPLORATION_ONLY.value)

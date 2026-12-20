@@ -38,6 +38,7 @@ from wscan.permission_boundary import (
     denial_message,
 )
 from wscan.runtime_scope_guard import ScopePolicy, evaluate_scope
+from wscan.url_scope import redact_url
 from wscan.workspace_model import (
     evaluate_llm_governance,
     redact_workspace_state,
@@ -271,15 +272,13 @@ def build_exploration_preflight_summary(
     llm_governance: Mapping[str, Any],
 ) -> dict[str, Any]:
     """開始前に明示する許可対象・操作範囲・認証済みセッション・予算の要約を作る（純粋関数）。"""
-    safe_targets = [
-        redact_workspace_state(u) for u in (scope_policy.target_urls if scope_policy else ())
-    ]
-    safe_access = [
-        redact_workspace_state(u) for u in (scope_policy.access_urls if scope_policy else ())
-    ]
-    safe_exclude = [
-        redact_workspace_state(u) for u in (scope_policy.exclude_urls if scope_policy else ())
-    ]
+    def _display_url(u: str) -> str:
+        # userinfo・query・fragment の資格情報値は正典の URL 秘匿（url_scope）で伏せてから表示する。
+        return redact_workspace_state(redact_url(u))
+
+    safe_targets = [_display_url(u) for u in (scope_policy.target_urls if scope_policy else ())]
+    safe_access = [_display_url(u) for u in (scope_policy.access_urls if scope_policy else ())]
+    safe_exclude = [_display_url(u) for u in (scope_policy.exclude_urls if scope_policy else ())]
     methods = [m for m in selected_methods if m in EXPLORATION_METHODS]
     manual_only = bool(methods) and set(methods) == {"manual_observation"}
 
@@ -321,6 +320,11 @@ def methods_fingerprint(methods: Sequence[str], budget: Mapping[str, int]) -> st
         sort_keys=True,
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+MANUAL_OBSERVATION_CONFLICT_MESSAGE = (
+    "手動観測は別の Assessment で実行中です。そちらを停止してから開始してください。"
+)
 
 
 class WorkspaceExplorationManager:
@@ -421,6 +425,14 @@ class WorkspaceExplorationManager:
             if len(bucket) > MAX_EXPLORATION_OBSERVATIONS:
                 del bucket[:-MAX_EXPLORATION_OBSERVATIONS]
 
+    def manual_observation_conflict(self, principal: str, assessment_id: str) -> str:
+        """手動観測の受信元が別 Assessment に使われていれば、その理由文を返す（なければ空）。"""
+        if self.server is None or not self._manual_sources:
+            return ""
+        if (principal, safe_assessment_id(assessment_id)) in self._manual_sources:
+            return ""
+        return MANUAL_OBSERVATION_CONFLICT_MESSAGE
+
     async def start_methods(
         self,
         *,
@@ -433,6 +445,8 @@ class WorkspaceExplorationManager:
         exploration_only_enabled: bool,
     ) -> dict[str, Any]:
         safe_aid = safe_assessment_id(assessment_id)
+        if "manual_observation" in methods and self.manual_observation_conflict(principal, safe_aid):
+            raise ValueError("manual_observation_owned_by_another_assessment")
         run_id = f"exp-{int(time.time() * 1000)}"
         now = time.time()
         if "manual_observation" in methods and self.server is not None:

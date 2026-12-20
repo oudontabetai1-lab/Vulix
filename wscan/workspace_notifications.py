@@ -33,6 +33,11 @@ SEVERITY_RANK: dict[str, int] = {sev: idx for idx, sev in enumerate(SEVERITY_ORD
 MAX_NOTIFICATIONS_PER_ASSESSMENT = 200
 MAX_READ_IDS_PER_SCOPE = 500
 MAX_JSON_BYTES = 4 * 1024 * 1024
+# サニタイズ前に読む生アラート行の上限。Scan 数が多くても 1 回の計算量を一定に保つ。
+MAX_SOURCE_ROWS_TOTAL = 2000
+MAX_SOURCE_ROWS_PER_SCAN = 500
+MAX_NOTIFICATION_ID_LENGTH = 80
+MAX_CACHE_ENTRIES = 32
 
 DEFAULT_NOTIFICATION_PREFERENCES: dict[str, Any] = {
     "frequency": "immediate",
@@ -111,7 +116,11 @@ def aggregate_notifications(
     advisor_events: Sequence[Mapping[str, Any]] = (),
     limit: int = MAX_NOTIFICATIONS_PER_ASSESSMENT,
 ) -> list[dict[str, Any]]:
-    """単一 Assessment の受動アラートと Advisor 分析結果を重複抑制・秘匿化して集約する（純粋関数）。"""
+    """単一 Assessment の受動アラートと Advisor 分析結果を重複抑制・秘匿化して集約する（純粋関数）。
+
+    件数上限は重要度順に並べた後で適用する（読み取り順で打ち切ると、後から読んだ重要な通知が落ちる）。
+    入力行数は呼び出し側（collect_*）が上限を掛けている。
+    """
     safe_aid = safe_assessment_id(assessment_id)
     merged: dict[str, dict[str, Any]] = {}
 
@@ -143,8 +152,6 @@ def aggregate_notifications(
             existing["occurrence_count"] += 1
             if latest_at and latest_at > existing["latest_at"]:
                 existing["latest_at"] = latest_at
-            continue
-        if len(merged) >= limit:
             continue
 
         ui_link = f"#/traffic?scan={scan_id}" if scan_id else "#/traffic"
@@ -199,8 +206,6 @@ def aggregate_notifications(
             existing["occurrence_count"] += 1
             if latest_at and latest_at > existing["latest_at"]:
                 existing["latest_at"] = latest_at
-            continue
-        if len(merged) >= limit:
             continue
 
         ui_link = f"#/crawl?mode=tasks&scan={scan_id}" if scan_id else "#/crawl?mode=tasks"
@@ -303,6 +308,8 @@ class AssessmentNotificationStore:
             seen = set(b["read_ids"])
             for nid in notification_ids:
                 val = str(nid or "").strip()
+                if len(val) > MAX_NOTIFICATION_ID_LENGTH:
+                    continue
                 if val and val not in seen:
                     b["read_ids"].append(val)
                     seen.add(val)
@@ -341,63 +348,112 @@ class AssessmentNotificationStore:
             return deepcopy(clean)
 
 
+def _file_signature(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _tail_rows(rows: Sequence[Any], limit: int) -> tuple[list[Any], bool]:
+    kept = [r for r in rows if isinstance(r, Mapping)]
+    return (kept[-limit:], True) if len(kept) > limit else (kept, False)
+
+
+def collect_assessment_notifications_with_meta(
+    server: Any,
+    assessment_id: str,
+    *,
+    scan_id: str = "",
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """指定 Assessment に属するスキャン成果物のみから通知を安全に読み取る（対象通信ゼロ）。
+
+    同期のファイル読取とサニタイズを行うので、イベントループ上で直接呼ばず ``asyncio.to_thread`` 経由で使う。
+    ファイルの mtime/サイズが変わらない間は前回の集約結果を再利用し、読む行数は Scan 数に関わらず
+    ``MAX_SOURCE_ROWS_TOTAL`` で打ち切る（各 Scan は最新の行を公平に配分して読む）。
+    """
+    safe_aid = safe_assessment_id(assessment_id)
+    scopes = server._list_context_chat_scopes() if hasattr(server, "_list_context_chat_scopes") else []
+    scan_dirs: list[tuple[str, Path]] = []
+    for item in scopes:
+        if not isinstance(item, Mapping):
+            continue
+        if str(item.get("assessment_id") or "default") != safe_aid:
+            continue
+        sid = str(item.get("scan_id") or "").strip()
+        if not sid or (scan_id and sid != scan_id) or not hasattr(server, "_scan_dir"):
+            continue
+        scan_dir = server._scan_dir(sid)
+        if scan_dir is not None and scan_dir.is_dir():
+            scan_dirs.append((sid, scan_dir))
+
+    fingerprint = tuple(
+        (sid, _file_signature(d / "passive_alerts.json"), _file_signature(d / "advisor_reviews.jsonl"))
+        for sid, d in scan_dirs
+    )
+    cache = getattr(server, "_workspace_notification_cache", None)
+    if cache is None:
+        cache = server._workspace_notification_cache = {"lock": threading.Lock(), "entries": {}}
+    key = (safe_aid, scan_id)
+    with cache["lock"]:
+        hit = cache["entries"].get(key)
+        if hit is not None and hit[0] == fingerprint:
+            return deepcopy(hit[1]), dict(hit[2])
+
+    per_scan = max(10, min(MAX_SOURCE_ROWS_PER_SCAN, MAX_SOURCE_ROWS_TOTAL // max(1, len(scan_dirs))))
+    passive_rows: list[dict[str, Any]] = []
+    advisor_rows: list[dict[str, Any]] = []
+    truncated = False
+
+    for sid, scan_dir in scan_dirs:
+        alerts_file = scan_dir / "passive_alerts.json"
+        signature = _file_signature(alerts_file)
+        if signature is not None and signature[1] <= MAX_JSON_BYTES:
+            try:
+                loaded = json.loads(alerts_file.read_text(encoding="utf-8"))
+                rows = loaded.get("alerts") if isinstance(loaded, dict) else (loaded if isinstance(loaded, list) else [])
+                kept, cut = _tail_rows(rows or [], per_scan)
+                truncated = truncated or cut
+                passive_rows.extend({**dict(r), "assessment_id": safe_aid, "scan_id": sid} for r in kept)
+            except Exception:
+                pass
+
+        reviews_file = scan_dir / "advisor_reviews.jsonl"
+        signature = _file_signature(reviews_file)
+        if signature is not None and signature[1] <= MAX_JSON_BYTES:
+            try:
+                for line in reviews_file.read_text(encoding="utf-8").splitlines()[:200]:
+                    if not line.strip():
+                        continue
+                    rec = json.loads(line)
+                    if isinstance(rec, Mapping):
+                        advisor_rows.append({**dict(rec), "assessment_id": safe_aid, "scan_id": sid})
+            except Exception:
+                pass
+
+    items = aggregate_notifications(
+        assessment_id=safe_aid,
+        passive_alerts=passive_rows,
+        advisor_events=advisor_rows,
+    )
+    meta = {"truncated": truncated, "rows_read_limit_per_scan": per_scan}
+    with cache["lock"]:
+        entries = cache["entries"]
+        if len(entries) >= MAX_CACHE_ENTRIES:
+            entries.pop(next(iter(entries)))
+        entries[key] = (fingerprint, deepcopy(items), dict(meta))
+    return items, meta
+
+
 def collect_assessment_notifications_from_server(
     server: Any,
     assessment_id: str,
     *,
     scan_id: str = "",
 ) -> list[dict[str, Any]]:
-    """指定 Assessment に属するスキャン成果物のみから通知を安全に読み取る（対象通信ゼロ）。"""
-    safe_aid = safe_assessment_id(assessment_id)
-    scopes = server._list_context_chat_scopes() if hasattr(server, "_list_context_chat_scopes") else []
-    scoped_scans = [
-        item for item in scopes
-        if isinstance(item, Mapping)
-        and str(item.get("assessment_id") or "default") == safe_aid
-        and (not scan_id or str(item.get("scan_id") or "") == scan_id)
-    ]
-
-    passive_rows: list[dict[str, Any]] = []
-    advisor_rows: list[dict[str, Any]] = []
-
-    for sc in scoped_scans:
-        sid = str(sc.get("scan_id") or "").strip()
-        if not sid or not hasattr(server, "_scan_dir"):
-            continue
-        scan_dir = server._scan_dir(sid)
-        if scan_dir is None or not scan_dir.is_dir():
-            continue
-
-        alerts_file = scan_dir / "passive_alerts.json"
-        if alerts_file.is_file():
-            try:
-                if alerts_file.stat().st_size <= MAX_JSON_BYTES:
-                    loaded = json.loads(alerts_file.read_text(encoding="utf-8"))
-                    rows = loaded.get("alerts") if isinstance(loaded, dict) else (loaded if isinstance(loaded, list) else [])
-                    for r in rows or []:
-                        if isinstance(r, Mapping):
-                            passive_rows.append({**dict(r), "assessment_id": safe_aid, "scan_id": sid})
-            except Exception:
-                pass
-
-        reviews_file = scan_dir / "advisor_reviews.jsonl"
-        if reviews_file.is_file():
-            try:
-                if reviews_file.stat().st_size <= MAX_JSON_BYTES:
-                    for line in reviews_file.read_text(encoding="utf-8").splitlines()[:200]:
-                        if not line.strip():
-                            continue
-                        rec = json.loads(line)
-                        if isinstance(rec, Mapping):
-                            advisor_rows.append({**dict(rec), "assessment_id": safe_aid, "scan_id": sid})
-            except Exception:
-                pass
-
-    return aggregate_notifications(
-        assessment_id=safe_aid,
-        passive_alerts=passive_rows,
-        advisor_events=advisor_rows,
-    )
+    """``collect_assessment_notifications_with_meta`` の通知一覧だけを返す。"""
+    return collect_assessment_notifications_with_meta(server, assessment_id, scan_id=scan_id)[0]
 
 
 __all__ = [
@@ -408,6 +464,7 @@ __all__ = [
     "SEVERITY_ORDER",
     "aggregate_notifications",
     "collect_assessment_notifications_from_server",
+    "collect_assessment_notifications_with_meta",
     "filter_notifications",
     "normalize_preferences",
     "notification_dedup_key",

@@ -620,3 +620,43 @@ console.log(JSON.stringify({
     assert res["clampedSmall"] >= 320
     assert res["clampedLarge"] <= 720
     assert res["clampedMobile"] <= 768
+
+
+def test_assessment_exploration_never_crawls_the_default_config_target(tmp_path: Path, monkeypatch):
+    """別 Assessment の探索は、サーバー既定設定の対象へ通信しない（自身の Scan 由来スコープのみ）。"""
+    import wscan.monitor as monitor_mod
+
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    default_srv, default_url, default_hits = _start_counting_target_server()
+    beta_srv, beta_url, beta_hits = _start_counting_target_server()
+    beta_dir = tmp_path / "20261221_020000"
+    beta_dir.mkdir()
+    (beta_dir / "evidence.json").write_text(json.dumps({
+        "target": beta_url, "scan_date": "2026-12-21T02:00:00Z", "status": "done", "mode": "normal",
+        "assessment_id": "assessment_beta", "visited_urls": [beta_url], "findings": [],
+    }), encoding="utf-8")
+    server = MonitorServer(port=0, output_dir=str(tmp_path))
+    server.default_scan_cfg = {"url": default_url, "toggles": {"exploration_only_profile": True}}
+    client = TestClient(server.app)
+    client.__enter__()
+    try:
+        body = {"assessment_id": "assessment_beta", "methods": ["http_crawler"],
+                "budget": {"max_steps": 3, "max_requests": 5, "max_duration_seconds": 30, "max_concurrency": 1}}
+        pre = client.post("/api/v1/workspace/exploration/start", json=body)
+        targets = pre.json()["preflight"]["allowed_targets"]["target_urls"]
+        assert targets == [beta_url]
+        assert client.post("/api/v1/workspace/exploration/start",
+                           json={**body, "confirmation_token": pre.json()["confirmation_token"]}).status_code == 200
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            state = client.get("/api/v1/workspace/exploration/status?assessment_id=assessment_beta").json()
+            if next(m for m in state["methods"] if m["id"] == "http_crawler")["state"] != "running":
+                break
+            time.sleep(0.05)
+        assert beta_hits
+        assert default_hits == []
+    finally:
+        client.__exit__(None, None, None)
+        for srv in (default_srv, beta_srv):
+            srv.shutdown()
+            srv.server_close()

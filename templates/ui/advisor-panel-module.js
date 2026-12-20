@@ -67,7 +67,7 @@
       list.replaceChildren();
       if (!r.ok) { node('p', '通知を取得できません。', list); return; }
       Object.entries(prefs).forEach(([k, el]) => { el.value = r.data.preferences[k]; });
-      node('p', `未読 ${r.data.unread_count} 件 / ${r.data.reason || '重複をまとめて表示'}`, list);
+      node('p', `未読 ${r.data.unread_count} 件 / ${r.data.reason || '重複をまとめて表示'}${r.data.has_more ? ` / 重要度順に先頭 ${(r.data.notifications || []).length} 件を表示（全 ${r.data.total} 件）` : ''}${r.data.source_truncated ? ' / 読取上限のため各 Scan の最新分のみ' : ''}`, list);
       (r.data.notifications || []).forEach(n => {
         const row = node('details', '', list); node('summary', `${n.read ? '既読' : '未読'} ${n.title}`, row);
         node('p', n.summary, row);
