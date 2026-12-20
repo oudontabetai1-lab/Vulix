@@ -1419,6 +1419,9 @@
         renderScanStatusBar(null);
       }
       activateRoute(route.id);
+      if (contextChat && typeof contextChat.syncActiveScan === 'function' && selected) {
+        contextChat.syncActiveScan(selected);
+      }
       if (global.VulixContextHelp && typeof global.VulixContextHelp.attachContextHelp === 'function') {
         global.VulixContextHelp.attachContextHelp(document, { locale: document.documentElement.lang || 'ja' });
       }
@@ -1438,6 +1441,13 @@
       }
     });
   });
+  const contextChat = (global.VulixContextChatModule && typeof global.VulixContextChatModule.createContextChatController === 'function')
+    ? global.VulixContextChatModule.createContextChatController({ api, getActiveScanId })
+    : null;
+  if (contextChat) {
+    global.VulixContextChat = contextChat;
+  }
+
   initializeNavGroups();
   if (global.VulixContextHelp && typeof global.VulixContextHelp.attachContextHelp === 'function') {
     global.VulixContextHelp.attachContextHelp(document, { locale: document.documentElement.lang || 'ja' });
@@ -1447,6 +1457,7 @@
     global.removeEventListener('hashchange', renderRoute);
     stopContextSubscription();
     registry.destroy();
+    if (contextChat && typeof contextChat.destroy === 'function') contextChat.destroy();
     if (activeScope) activeScope.cancelAll('App shell unloaded');
   }, { once: true });
   global.addEventListener('message', (event) => {

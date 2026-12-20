@@ -1259,6 +1259,20 @@
           actionsRow.appendChild(btn);
         }
       });
+      if (global.VulixContextChat && typeof global.VulixContextChat.attachItem === 'function' && currentScanId) {
+        const attachBtn = document.createElement('button');
+        attachBtn.type = 'button';
+        attachBtn.className = 'history-btn findings-action-btn ctx-attach-btn';
+        attachBtn.textContent = '💬 チャットへ添付';
+        attachBtn.addEventListener('click', function () {
+          global.VulixContextChat.attachItem({
+            kind: 'finding',
+            item_id: selectedFindingId || getFindingId(finding),
+            scan_id: currentScanId,
+          });
+        });
+        actionsRow.appendChild(attachBtn);
+      }
       header.appendChild(actionsRow);
       header.appendChild(renderCrossLinks(finding));
 

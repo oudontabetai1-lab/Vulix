@@ -208,6 +208,13 @@ UI スクリプト（`templates/ui/*.js`）から実際に呼び出されるサ�
 | `GET` | `/api/v1/scans/{id}/task-view`<br>`/api/v1/scan/task-view` | `crawl-module.js`, `knowledge-task-module.js` | 探索目的・WorkItem・依存・完了理由・欠落観測と知識エンティティ参照を含む読み取り専用のタスクビューを返却。 |
 | `GET` | `/api/v1/scans/{id}/dual-graph`<br>`/api/v1/scan/dual-graph` | 外部連携 / UI | 知識ビューとタスクビューを同一スナップショットからまとめて返却する読み取り専用エンドポイント。 |
 | `GET` | `/api/v1/scans/{id}/traffic?limit=500`<br>`/api/v1/scan/traffic?limit=500` | `traffic-module.js` | 記録された HTTP リクエスト/レスポンス履歴（`http_requests.jsonl`）を返却。 |
+| `GET` | `/api/v1/context-chat/status` | `context-chat-module.js` | Advisor 権限境界・LLM 利用可否・送信ポリシー状態・選択可能な `(assessment_id, scan_id)` スコープ一覧を返却。 |
+| `GET` | `/api/v1/context-chat/catalog` | `context-chat-module.js` | 指定 `(assessment_id, scan_id)` 内で添付可能な通信・画面・Finding・受動アラート・Check Catalog・要約一覧を返却（他案件は 403）。 |
+| `POST` | `/api/v1/context-chat/resolve` | `context-chat-module.js` | 選択アイテムを解決・最小化し、証跡 ID・鮮度・欠損・上限省略内訳を返却。 |
+| `GET` / `POST` / `DELETE` | `/api/v1/context-chat/conversations`<br>`/api/v1/context-chat/conversations/{id}` | `context-chat-module.js` | 指定 `(assessment_id, scan_id)` に隔離された複数会話の一覧・作成・取得・削除。 |
+| `PUT` | `/api/v1/context-chat/conversations/{id}/context` | `context-chat-module.js` | 会話への資料添付・取り外し・置換（他案件項目の添付は 403）。 |
+| `POST` | `/api/v1/context-chat/conversations/{id}/messages` | `context-chat-module.js` | 既存の非同期 LLM 分析ランタイム（手動質問優先）経由で Advisor 回答を生成し、スキーマ検証・架空証跡 ID 拒否・マスキング後に保存。 |
+| `GET` | `/api/v1/context-chat/conversations/{id}/export` | `context-chat-module.js` | マスキング済み会話の JSON / Markdown エクスポート。 |
 
 スキャン終了時の公開 status は、HTTP API の status snapshot と WebSocket の `status` / `scan_complete` イベントで共通です。このリリースから `error` は `failed` として返ります。連携先では `failed` を失敗として判定し、旧サーバーとの移行期間には `error` も受け付けてください。
 

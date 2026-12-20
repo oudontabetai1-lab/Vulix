@@ -632,6 +632,20 @@
           actionsCard.appendChild(btn);
         }
       });
+      if (global.VulixContextChat && typeof global.VulixContextChat.attachItem === 'function' && currentScanId && entry.id) {
+        const attachBtn = document.createElement('button');
+        attachBtn.type = 'button';
+        attachBtn.className = 'history-btn traffic-action-btn ctx-attach-btn';
+        attachBtn.textContent = '💬 チャットへ添付';
+        attachBtn.addEventListener('click', function () {
+          global.VulixContextChat.attachItem({
+            kind: 'traffic',
+            item_id: entry.id,
+            scan_id: currentScanId,
+          });
+        });
+        actionsCard.appendChild(attachBtn);
+      }
       detailPane.appendChild(actionsCard);
 
       // Cross-links Card (Crawl & Findings)

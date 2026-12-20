@@ -33,3 +33,4 @@ tests/test_passive_alerts.py # pure passive alert rule, aggregation, redaction, 
 tests/test_browser_session_regressions.py # Browser correlation, lifecycle and observation isolation regressions
 
 tests/test_advisor_cards.py # synthetic Advisor pure functions and TestClient API; no server or network
+tests/test_context_chat.py # pure Context Resolver, minimization, citation grounding, injection neutralization, scope isolation, persistence/export, and TestClient API tests (fake LLM only, no network or server)

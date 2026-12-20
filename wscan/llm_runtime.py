@@ -653,6 +653,17 @@ def _check_field_type(
             if cleaned:
                 out.append(cleaned)
         return out, None
+    if expected == "list[dict]":
+        if not isinstance(value, list):
+            return None, f"field_{key}_not_list"
+        if len(value) > max_list_items:
+            return None, f"field_{key}_too_many_items"
+        out_dicts: list[dict[str, Any]] = []
+        for idx, item in enumerate(value):
+            if not isinstance(item, dict):
+                return None, f"field_{key}_item_{idx}_not_dict"
+            out_dicts.append(_sanitize_output_value(item, max_len=max_string_length))
+        return out_dicts, None
     if expected == "bool":
         if not isinstance(value, bool):
             return None, f"field_{key}_not_bool"
