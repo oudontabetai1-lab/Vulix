@@ -156,6 +156,36 @@ llm:
   # report   : レポート文章化
   models: {}
 
+  # 非同期 LLM 分析ランタイム（有界キュー・利用量と予算・同時実行・バックグラウンド制御）
+  # 古い config にこのブロックが無い場合も下の既定値で動作する。
+  runtime:
+    enabled: true
+    queue_capacity: 64
+    history_limit: 256
+    max_concurrency: 2
+    background_concurrency: 1
+    background_enabled: true
+    background_paused: false
+    preempt_background_for_manual: true
+    default_timeout_seconds: 30.0
+    max_retries: 2
+    max_requests_per_minute: 30
+    max_total_tokens: 200000
+    max_cost_usd: 2.0
+    max_total_time_seconds: 600.0
+    default_input_cost_per_1k: 0.0
+    default_output_cost_per_1k: 0.0
+    # モデル別の予算・単価上書き
+    # 例:
+    #   gpt-4o-mini:
+    #     max_requests_per_minute: 20
+    #     max_total_tokens: 100000
+    #     max_cost_usd: 1.0
+    #     max_total_time_seconds: 300.0
+    #     input_cost_per_1k: 0.00015
+    #     output_cost_per_1k: 0.0006
+    model_budgets: {}
+
 # ──────────────────────────────────────────────────────────
 # モニタリングダッシュボード
 # ──────────────────────────────────────────────────────────

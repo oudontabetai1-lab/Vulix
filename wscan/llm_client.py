@@ -156,7 +156,8 @@ def audit_digest(value) -> str:
 
 def record_llm_call(
     pg, *, provider, role, model, timeout_seconds, elapsed_seconds, status,
-    retries=0, prompt_chars=None, response_chars=None, caller="", exception_type=None,
+    retries=0, prompt_chars=None, response_chars=None,
+    input_tokens=None, output_tokens=None, caller="", exception_type=None,
     injection_signals=(), injection_signals_discarded_count=0,
     prompt_template_version="", input_evidence=None, output=None,
     run_id="", episode_id="", correlation_id="",
@@ -186,6 +187,10 @@ def record_llm_call(
         run_id=str(run_id or ""), episode_id=str(episode_id or ""),
         correlation_id=str(correlation_id or ""),
     )
+    if input_tokens is not None:
+        kwargs["input_tokens"] = int(input_tokens)
+    if output_tokens is not None:
+        kwargs["output_tokens"] = int(output_tokens)
     if destination:
         kwargs["destination"] = destination
     if sent_categories:
@@ -200,7 +205,11 @@ def record_llm_call(
         logger.log_llm_call(**kwargs)
     except TypeError:
         # 旧署名のカスタムテストロガーとの後方互換
-        for extra in ("destination", "sent_categories", "redaction_counts", "privacy_decision", "privacy_reason"):
+        for extra in (
+            "input_tokens", "output_tokens",
+            "destination", "sent_categories", "redaction_counts",
+            "privacy_decision", "privacy_reason",
+        ):
             kwargs.pop(extra, None)
         try:
             logger.log_llm_call(**kwargs)

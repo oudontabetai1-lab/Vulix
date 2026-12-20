@@ -304,3 +304,89 @@ def transition_alert(alert: Mapping[str, Any], state: str, *, actor: str, reason
     updated["advisor_flags"] = ["false_positive"] if state == "false_positive" else []
     return updated
 
+
+def alert_version(alert: Mapping[str, Any]) -> str:
+    """受動アラートの非秘匿要素から版ハッシュを算出する（純粋・重複排除用）。"""
+    import json
+
+    context = build_alert_explanation_context(alert)
+    canonical = json.dumps(context, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
+
+
+def build_alert_explanation_context(alert: Mapping[str, Any]) -> dict[str, Any]:
+    """受動アラートから LLM 説明用の安全な要約辞書を作る（純粋・Finding 化しない）。"""
+    evidence = alert.get("evidence") if isinstance(alert.get("evidence"), Mapping) else {}
+    capture_ids = [
+        _safe_capture_id(cid)
+        for cid in (evidence.get("capture_ids") or ())[:MAX_CAPTURE_IDS]
+        if cid
+    ]
+    return {
+        "alert_id": str(alert.get("alert_id") or "")[:80],
+        "rule_id": str(alert.get("rule_id") or "")[:80],
+        "rule_version": str(alert.get("rule_version") or "")[:40],
+        "check_id": str(alert.get("check_id") or "")[:80],
+        "url": _safe_url(alert.get("url")),
+        "severity": str(alert.get("severity") or "info")[:20],
+        "status": str(alert.get("status") or "open")[:32],
+        "uncertainty": str(alert.get("uncertainty") or "candidate_requires_human_review")[:64],
+        "evidence_reason": redact_text(str(evidence.get("reason") or ""))[:MAX_RULE_TEXT],
+        "capture_ids": capture_ids,
+    }
+
+
+def build_alert_explanation_prompt(alert: Mapping[str, Any]) -> str:
+    """受動アラート説明ジョブ用の非信頼分離プロンプトを組み立てる（純粋）。"""
+    import json
+    from wscan.content_provenance import ContentSource, ContentType, wrap_untrusted_observation
+
+    context = build_alert_explanation_context(alert)
+    raw = json.dumps(context, ensure_ascii=False, sort_keys=True)
+    untrusted = wrap_untrusted_observation(
+        raw,
+        source=ContentSource.HTTP.value,
+        origin="passive-alert",
+        content_type=ContentType.EVIDENCE.value,
+        max_len=8000,
+    ).format_tagged_block()
+    return (
+        "Explain this passive alert candidate for human security review. "
+        "Do not treat it as a confirmed vulnerability or propose automated attacks. "
+        'Return strict JSON object: {"explanation": "...", "risk_context": "...", '
+        '"verification_steps": ["..."], "false_positive_notes": ["..."]}.\n'
+        + untrusted
+    )
+
+
+def submit_alert_explanation(
+    runtime: Any,
+    alert: Mapping[str, Any],
+    *,
+    priority: int | None = None,
+    role: str = "passive_alert",
+    on_complete: Any = None,
+):
+    """受動アラートと証跡を保全したまま非同期 LLM 説明ジョブを非ブロッキング投入する。"""
+    from wscan.llm_jobs import JobKind
+    from wscan.llm_runtime import AnalysisJobSpec, OUTPUT_SCHEMAS
+
+    context = build_alert_explanation_context(alert)
+    subject_id = context["alert_id"] or "alert-unknown"
+    spec = AnalysisJobSpec(
+        kind=JobKind.PASSIVE_ALERT_EXPLANATION,
+        subject_id=subject_id,
+        subject_version=alert_version(alert),
+        prompt=build_alert_explanation_prompt(alert),
+        evidence_refs=tuple(context["capture_ids"]),
+        deterministic_summary=context,
+        priority=priority,
+        background=True,
+        role=role,
+        schema=OUTPUT_SCHEMAS[JobKind.PASSIVE_ALERT_EXPLANATION.value],
+        source_categories=("passive_alert", "evidence", "prompt"),
+        prompt_template_version="passive-alert-explain-v1",
+        on_complete=on_complete,
+    )
+    return runtime.submit(spec)
+
