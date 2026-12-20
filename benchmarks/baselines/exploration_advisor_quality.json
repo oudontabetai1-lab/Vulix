@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "suite_id": "exploration_observation_advisor_quality",
+  "mode": "deterministic_local_benchmark",
+  "metadata": {
+    "native_only": true,
+    "llm_mode": "deterministic_fake",
+    "external_network": false,
+    "measured_by": "tests/benchmarks/test_exploration_quality_gate.py"
+  },
+  "baseline": {
+    "plan_completion_rate": 1.0,
+    "evidence_grounding_rate": 1.0,
+    "observation_loss_rate": 0.0,
+    "observation_drops": 0,
+    "false_assertion_count": 0,
+    "duplicate_notification_count": 0,
+    "duplicate_notification_rate": 0.0,
+    "response_time_ms": {
+      "dual_graph_projection": 23.0,
+      "notification_aggregation": 15.0,
+      "context_resolution": 7.0,
+      "context_chat_turn_fake_llm": 30.0,
+      "advisor_card_generation": 250.0,
+      "total_pipeline": 360.0
+    },
+    "memory_peak_delta_kb": 3100.0,
+    "token_consumption": {
+      "input_tokens": 995,
+      "output_tokens": 78,
+      "total_tokens": 1073
+    }
+  },
+  "thresholds": {
+    "min_plan_completion_rate": 0.95,
+    "min_evidence_grounding_rate": 1.0,
+    "max_observation_loss_rate": 0.0,
+    "max_observation_drops": 0,
+    "max_false_assertion_count": 0,
+    "max_duplicate_notification_count": 0,
+    "max_duplicate_notification_rate": 0.0,
+    "max_response_time_ms": {
+      "dual_graph_projection": 500.0,
+      "notification_aggregation": 300.0,
+      "context_resolution": 300.0,
+      "context_chat_turn_fake_llm": 600.0,
+      "advisor_card_generation": 2000.0,
+      "total_pipeline": 3500.0
+    },
+    "max_memory_peak_delta_kb": 24576.0,
+    "max_token_increase_ratio": 0.25,
+    "max_total_tokens": 1342
+  }
+}
