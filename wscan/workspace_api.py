@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from typing import Any
 
 from fastapi import Request
@@ -18,6 +19,7 @@ from wscan.settings_schema import preview_workspace_migration
 from wscan.workspace_model import (
     AssessmentWorkspaceStore,
     PASSIVE_WORK_VIEWS,
+    _assert_finite_json_value,
     build_workspace_descriptor,
     combine_permissions_non_additive,
     evaluate_view_transition,
@@ -33,10 +35,28 @@ def _reject_non_finite_constant(token: str) -> Any:
     raise ValueError(f"non-finite JSON number constant is not allowed: {token}")
 
 
-async def _parse_strict_json_object(request: Request) -> tuple[dict[str, Any] | None, JSONResponse | None]:
+def _parse_finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("out-of-range float literal is not allowed")
+    return value
+
+
+async def _parse_strict_json_object(
+    request: Request,
+    *,
+    allow_empty: bool = False,
+) -> tuple[dict[str, Any] | None, JSONResponse | None]:
     raw_bytes = await request.body()
+    if allow_empty and not raw_bytes.strip():
+        return {}, None
     try:
-        parsed = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_non_finite_constant)
+        parsed = json.loads(
+            raw_bytes.decode("utf-8"),
+            parse_constant=_reject_non_finite_constant,
+            parse_float=_parse_finite_float,
+        )
+        _assert_finite_json_value(parsed)
     except Exception:
         return None, JSONResponse({"error": "Invalid JSON or non-finite numeric value"}, status_code=400)
     if not isinstance(parsed, dict):
@@ -395,6 +415,7 @@ def register_workspace_routes(app: Any, server: Any) -> None:
             if origin_scan_id
             else []
         )
+        unbound_origin_results = store.get_unbound_results(principal=principal, scan_id=origin_scan_id)
 
         return JSONResponse({
             **descriptor,
@@ -412,12 +433,16 @@ def register_workspace_routes(app: Any, server: Any) -> None:
             "effective_permissions": effective_perms,
             "migration_sources": _list_migration_sources(server, safe_aid, scoped_scans),
             "origin_results": origin_results,
+            "unbound_origin_results": unbound_origin_results,
             "backend_status": _backend_status(server, scoped_scans),
         })
 
     @app.post("/api/v1/workspace/stop")
     async def api_workspace_stop(request: Request):
         """共通ヘッダーの停止操作。実行中スキャンと手動巡回を停止し、残処理を確認する。"""
+        _body, err_resp = await _parse_strict_json_object(request, allow_empty=True)
+        if err_resp is not None:
+            return err_resp
         stop_error = ""
         stop_requested = False
 

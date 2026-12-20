@@ -856,7 +856,7 @@
       } else if (scansInAssessment.length > 0 && scansInAssessment[0].scan_id) {
         const firstScanId = String(scansInAssessment[0].scan_id);
         const curRoute = ((win.location && win.location.hash) || '#/findings').split('?')[0];
-        const baseRoute = ['#/findings', '#/traffic', '#/crawl', '#/portal', '#/setup', '#/monitor'].includes(curRoute)
+        const baseRoute = ['#/findings', '#/traffic', '#/crawl', '#/portal', '#/history', '#/setup', '#/monitor'].includes(curRoute)
           ? curRoute
           : (DEFAULT_WORK_VIEWS[currentView] || DEFAULT_WORK_VIEWS.observe).defaultHash;
         targetHash = buildHashWithScan(baseRoute, firstScanId);

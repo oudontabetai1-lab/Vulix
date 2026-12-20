@@ -271,7 +271,7 @@ def test_common_workspace_navigation_restore_migration_rollback_and_responsive(u
         mig_texts = page.locator("#wsMigrationModeSelect option").evaluate_all("opts => opts.map(o => o.textContent || '')")
         assert not any("未対応値テスト" in t for t in mig_texts)
 
-        # 実保存の Hybrid スキャンをプレビュー -> 適用 -> 実ロールバック
+        # 実保存の Hybrid スキャン（秘密値含む）をプレビュー -> 適用 -> 実ロールバック
         page.locator("#wsMigrationModeSelect").select_option("scan:20261220_010000")
         page.wait_for_function("() => document.querySelector('#wsMigrationResult')?.textContent.includes('切り戻し可能')")
         assert "LEGACY_HYBRID_SECRET_KEEP_INTACT" not in page.locator("#wsDialog").inner_text()
@@ -384,6 +384,24 @@ def test_assessment_switch_clears_url_selection_and_evidence_completely(ui_harne
         assert page.locator("#wsDraftInput").input_value() == ""
         assert "beta.internal.local" in page.locator("#wsTargetValue").inner_text()
         assert page.locator("#findingsSurface .findings-list-card.active").count() == 0
+
+        # N1: beta のまま Portal (#/portal) と History (#/history) へ移っても alpha のスキャン・対象が一切出ない
+        page.locator('[data-route="portal"]').click()
+        page.locator("#summarySurface").wait_for(state="visible")
+        page.wait_for_function("() => document.querySelectorAll('#summarySurface table tbody tr').length >= 1")
+        portal_text = page.locator("#summarySurface").inner_text()
+        assert "beta.internal.local" in portal_text
+        assert "20261220_050000" not in portal_text, f"Alpha scan listed in beta Portal: {portal_text}"
+        assert "alpha.internal.local" not in portal_text, f"Alpha target listed in beta Portal: {portal_text}"
+
+        page.locator('[data-route="history"]').click()
+        page.locator("#summarySurface").wait_for(state="visible")
+        page.wait_for_function("() => document.querySelectorAll('#summarySurface table tbody tr').length >= 1")
+        history_text = page.locator("#summarySurface").inner_text()
+        assert "beta.internal.local" in history_text
+        assert "20261220_050000" not in history_text, f"Alpha scan listed in beta History: {history_text}"
+        assert "alpha.internal.local" not in history_text, f"Alpha target listed in beta History: {history_text}"
+
         ui_harness.assert_no_errors(page)
     finally:
         page.close()
@@ -402,6 +420,15 @@ def test_real_server_permission_nonce_confirmation_and_rejection_in_browser(ui_h
         # レビューへ移る（実サーバー）
         page.locator("#wsTabReview").click()
         page.wait_for_function("() => document.querySelector('#wsTabReview')?.getAttribute('aria-selected') === 'true'")
+
+        # 実保存スキャン（http://hybrid.internal.local）の移行プレビューダイアログを確認・ドキュメント用撮影
+        page.locator("#wsMigrationBtn").click()
+        page.locator("#wsDialog").wait_for(state="visible")
+        page.locator("#wsMigrationModeSelect").select_option("scan:20261026_103000")
+        page.wait_for_function("() => document.querySelector('#wsMigrationResult')?.textContent.includes('切り戻し可能')")
+        ui_harness.save_doc_image(page, "app-workspace-migration")
+        page.keyboard.press("Escape")
+        page.locator("#wsDialog").wait_for(state="hidden")
 
         # 権限昇格要求（advisor -> normal）: 実サーバーが 403 + 確認トークンを発行しダイアログを開く
         page.evaluate("() => window.VulixWorkspace.requestTransition({ toView: 'inspect', toAssistance: 'manual', requestedProfileChange: 'normal' })")

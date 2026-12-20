@@ -584,18 +584,44 @@ def test_server_scope_nonce_confirmation_downgrade_and_late_result_routing(tmp_p
     assert r_down2.status_code == 200
     assert r_down2.json()["scope_state"]["current_profile"] == "advisor"
 
-    # 本番 MonitorServer.emit 経由で遅れて届いた別スキャン結果が元実行へ隔離記録される
+    # 本番 MonitorServer.emit 経由で遅れて届いた別スキャン結果（payload に assessment_id 無し！）が
+    # サーバー側スキャン記録から元の Assessment へ解決され、default へ誤格納されないこと（N2）
+    alpha_dir = tmp_path / "20261220_alpha_01"
+    alpha_dir.mkdir(parents=True, exist_ok=True)
+    (alpha_dir / "scan_config.json").write_text(
+        json.dumps({"config": {"url": "https://alpha.internal.local", "mode": "normal", "assessment_id": "assessment_alpha"}}),
+        encoding="utf-8",
+    )
+    (alpha_dir / "evidence.json").write_text(
+        json.dumps({"target": "https://alpha.internal.local", "status": "done", "findings": [], "assessment_id": "assessment_alpha"}),
+        encoding="utf-8",
+    )
     server.current_scan_id = "20261220_090000"
-    asyncio.run(server.emit("finding", {
-        "scan_id": "20261220_old_scan",
-        "assessment_id": "default",
-        "id": "f_late_01",
-        "token": "SECRET_LATE_TOKEN",
+    asyncio.run(server.emit("scan_complete", {
+        "scan_id": "20261220_alpha_01",
+        "status": "done",
+        "findings": [{"id": "f_alpha_late", "token": "SECRET_LATE_TOKEN"}],
     }))
-    desc_old = client.get("/api/v1/workspace/descriptor?assessment_id=default&scan_id=20261220_old_scan").json()
-    assert len(desc_old["origin_results"]) == 1
-    assert desc_old["origin_results"][0]["origin_scan_id"] == "20261220_old_scan"
-    assert "SECRET_LATE_TOKEN" not in json.dumps(desc_old["origin_results"])
+    # assessment_alpha に紐づき、default や beta には一切格納されない
+    desc_alpha = client.get("/api/v1/workspace/descriptor?assessment_id=assessment_alpha&scan_id=20261220_alpha_01").json()
+    assert len(desc_alpha["origin_results"]) == 1
+    assert desc_alpha["origin_results"][0]["origin_scan_id"] == "20261220_alpha_01"
+    assert "SECRET_LATE_TOKEN" not in json.dumps(desc_alpha["origin_results"])
+
+    desc_default = client.get("/api/v1/workspace/descriptor?assessment_id=default&scan_id=20261220_alpha_01").json()
+    assert desc_default["origin_results"] == []
+
+    # Assessment をサーバー側で解決できない scan_id は他 Assessment（default 含む）へ入れず unbound として保持・露出
+    asyncio.run(server.emit("finding", {
+        "scan_id": "20261220_unrecorded_scan",
+        "id": "f_unbound_01",
+    }))
+    desc_def_unbound = client.get("/api/v1/workspace/descriptor?assessment_id=default&scan_id=20261220_unrecorded_scan").json()
+    assert desc_def_unbound["origin_results"] == []
+    assert any(
+        item.get("origin_scan_id") == "20261220_unrecorded_scan" and item.get("assessment_bound") is False
+        for item in desc_def_unbound.get("unbound_origin_results", [])
+    )
 
 
 def test_real_migration_sources_apply_rollback_and_view_state_bounds(tmp_path: Path, monkeypatch):
@@ -664,13 +690,17 @@ def test_real_migration_sources_apply_rollback_and_view_state_bounds(tmp_path: P
     assert client.get("/api/v1/workspace/descriptor?assessment_id=assess_x").json()["scope_state"]["shared_notes"] == "Assessment X 共有ノート"
     assert client.get("/api/v1/workspace/descriptor?assessment_id=assess_y").json()["scope_state"]["shared_notes"] == ""
 
-    # Finding 6: 非有限数値（Infinity）-> 400、過大 selection -> 400、Assessment 数の上限境界
-    resp_inf = client.post(
-        "/api/v1/workspace/view-state",
-        content='{"assessment_id":"default","view_id":"review","state":{"scroll_top":1e999}}',
-        headers={"Content-Type": "application/json"},
-    )
-    assert resp_inf.status_code == 400
+    # Finding 6 & N3: 非有限数値（1e999）を全ワークスペース JSON エンドポイントで 400 拒否（500 にしない）
+    for endpoint, raw_body in (
+        ("/api/v1/workspace/view-state", '{"assessment_id":"default","view_id":"review","state":{"scroll_top":1e999}}'),
+        ("/api/v1/workspace/migration-preview", '{"config":{"mode":"normal","depth":1e999}}'),
+        ("/api/v1/workspace/transition", '{"assessment_id":"default","from_view":"observe","to_view":"review","save_view_state":{"scroll_top":1e999}}'),
+        ("/api/v1/workspace/migration-apply", '{"assessment_id":"default","source_id":"current_config","extra":1e999}'),
+        ("/api/v1/workspace/migration-rollback", '{"assessment_id":"default","extra":1e999}'),
+        ("/api/v1/workspace/stop", '{"extra":1e999}'),
+    ):
+        resp_inf = client.post(endpoint, content=raw_body, headers={"Content-Type": "application/json"})
+        assert resp_inf.status_code == 400, f"{endpoint} returned {resp_inf.status_code} for 1e999"
 
     resp_huge = client.post("/api/v1/workspace/view-state", json={
         "assessment_id": "default",

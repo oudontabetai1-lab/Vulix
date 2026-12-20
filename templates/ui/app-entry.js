@@ -424,7 +424,10 @@
       entry.note = !scans ? '保存記録を取得できません' : entry.record ? '保存記録に無し' : '保存記録が見つかりません';
       if (barView && barView.scanId === scanId && barView.stored) renderScanStatusBar(barView.stored);
     };
-    api.get('/api/v1/scans').then(apply, () => apply(null));
+    const scansUrl = (workspace && typeof workspace.scansEndpoint === 'function')
+      ? workspace.scansEndpoint()
+      : '/api/v1/scans';
+    api.get(scansUrl).then(apply, () => apply(null));
     return entry;
   }
 

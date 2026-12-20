@@ -840,22 +840,30 @@ def bind_late_result(
     *,
     result_scan_id: str,
     result_run_id: str = "",
-    result_assessment_id: str = "default",
+    result_assessment_id: str | None = None,
     result_principal: str = "local-unauthenticated",
     active_scan_id: str = "",
     active_run_id: str = "",
     active_assessment_id: str = "default",
     active_principal: str = "local-unauthenticated",
 ) -> dict[str, Any]:
-    """遅れて届いた結果を常に元の実行に紐づけ、別 Assessment / 別認証主体への混入を防ぐ。"""
+    """遅れて届いた結果を常に元の実行に紐づけ、別 Assessment / 別認証主体への混入を防ぐ。
+
+    result_assessment_id がサーバー側で解決不能（None または空）のときは他 Assessment へ
+    フォールバック格納せず、未紐づけ（assessment_bound=False）として隔離する。
+    """
+    resolved_aid = str(result_assessment_id).strip() if isinstance(result_assessment_id, str) and result_assessment_id.strip() else None
     same_principal = str(result_principal) == str(active_principal)
-    same_assessment = str(result_assessment_id) == str(active_assessment_id)
+    assessment_bound = resolved_aid is not None
+    same_assessment = assessment_bound and resolved_aid == str(active_assessment_id)
     same_scan = bool(result_scan_id) and str(result_scan_id) == str(active_scan_id)
     same_run = (not result_run_id or not active_run_id) or (str(result_run_id) == str(active_run_id))
 
     visible_in_current = same_principal and same_assessment and same_scan and same_run
     if not same_principal:
         reason = "different_principal"
+    elif not assessment_bound:
+        reason = "assessment_unresolved"
     elif not same_assessment:
         reason = "different_assessment"
     elif not same_scan or not same_run:
@@ -865,9 +873,10 @@ def bind_late_result(
 
     return {
         "bound_to_origin": True,
+        "assessment_bound": assessment_bound,
         "origin_scan_id": str(result_scan_id or ""),
         "origin_run_id": str(result_run_id or ""),
-        "origin_assessment_id": str(result_assessment_id or "default"),
+        "origin_assessment_id": resolved_aid,
         "origin_principal": str(result_principal or "local-unauthenticated"),
         "display_in_current_view": visible_in_current,
         "isolated_reason": reason,
@@ -1050,6 +1059,7 @@ class AssessmentWorkspaceStore:
         self._defaults = load_workspace_config({"workspace": defaults} if isinstance(defaults, Mapping) else None)
         self._scopes: dict[tuple[str, str], dict[str, Any]] = {}
         self._late_results: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        self._unbound_late_results: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
     def _evict_scopes_if_needed_locked(self, principal: str) -> None:
         principal_keys = [k for k in self._scopes if k[0] == principal]
@@ -1307,7 +1317,7 @@ class AssessmentWorkspaceStore:
         *,
         result_scan_id: str,
         result_run_id: str,
-        result_assessment_id: str,
+        result_assessment_id: str | None,
         result_principal: str,
         active_scan_id: str,
         active_run_id: str,
@@ -1326,8 +1336,26 @@ class AssessmentWorkspaceStore:
             active_principal=active_principal,
         )
         clean_payload = redact_workspace_state(dict(payload))
-        key = (binding["origin_principal"], binding["origin_assessment_id"], binding["origin_scan_id"])
         with self._lock:
+            if not binding["assessment_bound"]:
+                ub_key = (binding["origin_principal"], binding["origin_scan_id"])
+                if ub_key not in self._unbound_late_results and len(self._unbound_late_results) >= MAX_LATE_RESULT_BUCKETS:
+                    oldest = next(iter(self._unbound_late_results))
+                    self._unbound_late_results.pop(oldest, None)
+                ub_entries = self._unbound_late_results.setdefault(ub_key, [])
+                ub_entries.append({
+                    "origin_run_id": binding["origin_run_id"],
+                    "origin_scan_id": binding["origin_scan_id"],
+                    "assessment_bound": False,
+                    "unbound_reason": binding["isolated_reason"] or "assessment_unresolved",
+                    "payload": clean_payload,
+                    "recorded_at": time.time(),
+                })
+                if len(ub_entries) > MAX_LATE_RESULTS_PER_ORIGIN:
+                    del ub_entries[:-MAX_LATE_RESULTS_PER_ORIGIN]
+                return binding
+
+            key = (binding["origin_principal"], binding["origin_assessment_id"], binding["origin_scan_id"])
             if key not in self._late_results and len(self._late_results) >= MAX_LATE_RESULT_BUCKETS:
                 oldest_key = next(iter(self._late_results))
                 self._late_results.pop(oldest_key, None)
@@ -1335,6 +1363,8 @@ class AssessmentWorkspaceStore:
             entries.append({
                 "origin_run_id": binding["origin_run_id"],
                 "origin_scan_id": binding["origin_scan_id"],
+                "origin_assessment_id": binding["origin_assessment_id"],
+                "assessment_bound": True,
                 "payload": clean_payload,
                 "recorded_at": time.time(),
             })
@@ -1352,6 +1382,21 @@ class AssessmentWorkspaceStore:
         key = (principal, safe_assessment_id(assessment_id), str(scan_id or ""))
         with self._lock:
             return deepcopy(self._late_results.get(key, []))
+
+    def get_unbound_results(
+        self,
+        *,
+        principal: str,
+        scan_id: str = "",
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            if scan_id:
+                return deepcopy(self._unbound_late_results.get((principal, str(scan_id)), []))
+            out: list[dict[str, Any]] = []
+            for (p, _sid), items in self._unbound_late_results.items():
+                if p == principal:
+                    out.extend(deepcopy(items))
+            return out
 
 
 __all__ = [

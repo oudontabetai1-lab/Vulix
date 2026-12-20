@@ -287,6 +287,7 @@ class MonitorServer:
         self._session_value: str = _session_value(self.auth_token) if self.auth_token else ""
         self.assessment_memory_config = dict(assessment_memory_config or {})
         self.workspace_cfg: dict = {}
+        self._scan_assessments: dict[str, str] = {}
         self.clients: Set[WebSocket] = set()
         self._ws_sync_buffers: dict[WebSocket, list[dict]] = {}
         self._queue: asyncio.Queue = asyncio.Queue()
@@ -1456,6 +1457,8 @@ class MonitorServer:
             self.scan_request_data = config
             self.scan_request_event.set()
             self.api_scan_id = str(int(time.time()))
+            if isinstance(config.get("assessment_id"), str) and config.get("assessment_id").strip():
+                self._scan_assessments[self.api_scan_id] = config["assessment_id"].strip()
             self._begin_scan_snapshot()
             self.api_scan_status = "scanning"
             self.api_findings = []
@@ -4062,12 +4065,44 @@ class MonitorServer:
             )
         return terminal_outcome(status or self.api_scan_status, reason)
 
+    def _resolve_scan_assessment_id_strict(self, scan_id: str) -> Optional[str]:
+        """scan_id の開始時または保存済み設定から元 Assessment を厳密解決する。
+
+        未記録・解決不能な場合は 'default' へ倒さず None を返す（他 Assessment への誤格納防止）。
+        """
+        sid = str(scan_id or "").strip()
+        if not sid:
+            return None
+        recorded = self._scan_assessments.get(sid)
+        if isinstance(recorded, str) and recorded.strip():
+            return recorded.strip()
+        d = self._scan_dir(sid)
+        if not d or not d.is_dir():
+            return None
+        for filename in ("assessment_meta.json", "scan_config.json", "evidence.json"):
+            path = d / filename
+            if not path.is_file():
+                continue
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(raw, dict):
+                continue
+            candidate = raw.get("assessment_id")
+            if not candidate and isinstance(raw.get("config"), dict):
+                candidate = raw["config"].get("assessment_id")
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+        return None
+
     async def emit(self, event_type: str, data: Any = None):
         """Send an event to all connected monitoring clients."""
         # 全イベントの単一の入口。履歴・WS 配信・派生状態（scan_gaps 等）に入る前に、設定済み資格情報の
         # 値を伏せる（ディスク出力と同じ値ベース redaction。画像は素通し）。
         event_data = redact_event_data(data or {})
-        # 遅れて届いた別スキャン/別実行の結果は元の実行へ紐づけて隔離記録する
+        # 遅れて届いた別スキャン/別実行の結果は、サーバー側スキャン記録から元 Assessment を解決して隔離記録する
+        # （解決不能時は他 Assessment や 'default' に入れず unbound として保持する）
         if event_type in ("finding", "scan_complete") and isinstance(event_data, dict):
             ev_scan_id = str(event_data.get("scan_id") or "").strip()
             ev_run_id = str(event_data.get("run_id") or "").strip()
@@ -4079,8 +4114,8 @@ class MonitorServer:
                 from wscan.workspace_api import _store_for
                 from wscan.workspace_model import principal_digest
                 p_id = principal_digest(self.auth_token)
-                ev_aid = str(event_data.get("assessment_id") or "default").strip() or "default"
-                active_aid = str((self._scan_config or {}).get("assessment_id") or "default").strip() or "default"
+                ev_aid = self._resolve_scan_assessment_id_strict(ev_scan_id)
+                active_aid = self._resolve_scan_assessment_id_strict(active_scan_id) or "default"
                 _store_for(self).record_late_result(
                     result_scan_id=ev_scan_id,
                     result_run_id=ev_run_id,
