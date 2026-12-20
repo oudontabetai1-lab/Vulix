@@ -117,6 +117,8 @@ def build_ui_capability_manifest(
             check_catalog_version = None
 
     profiles = copy.deepcopy(runtime_profiles or DEFAULT_RUNTIME_PROFILES)
+    from .workspace_model import build_workspace_descriptor
+
     return {
         "api_version": UI_REGISTRY_API_VERSION,
         "manifest_kind": UI_REGISTRY_KIND,
@@ -132,6 +134,7 @@ def build_ui_capability_manifest(
         "runtime_profiles": _redact(profiles),
         "workspace_scopes": list(dict.fromkeys(str(item) for item in scopes)),
         "modes": list(dict.fromkeys(str(item) for item in modes)),
+        "workspace": _redact(build_workspace_descriptor()),
         "redaction": {"sensitive_fields": list(_SENSITIVE_PARTS), "replacement": "[redacted]"},
     }
 

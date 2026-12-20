@@ -578,6 +578,8 @@ class MonitorServer:
         app = FastAPI(title="WScan Monitor", docs_url=None, redoc_url=None)
         from wscan.advisor_api import register_advisor_routes
         register_advisor_routes(app, self)
+        from wscan.workspace_api import register_workspace_routes
+        register_workspace_routes(app, self)
         from wscan.assessment_memory_api import assessment_memory_router
         app.include_router(assessment_memory_router(self))
         app.mount("/ui", StaticFiles(directory=str(TEMPLATES_DIR / "ui")), name="ui")
