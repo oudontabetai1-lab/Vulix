@@ -147,3 +147,59 @@ def test_async_routes_call_archive_readers_only_through_to_thread():
                     visit(child, inside)
             visit(fn)
     assert not offenders, offenders
+
+
+def test_context_chat_concurrent_turns_are_all_stored(tmp_path, monkeypatch):
+    """Routes run in worker threads, so one shared store must serialize read-modify-write."""
+    import wscan.monitor as module
+    monkeypatch.setattr(module, "OUTPUT_BASE", tmp_path)
+    (tmp_path / "0").mkdir()
+    (tmp_path / "0" / "evidence.json").write_text(json.dumps(
+        {"target": "http://example.invalid", "status": "done", "findings": []}))
+    monitor = MonitorServer(output_dir=tmp_path / "0", auth_token="tok")
+    assert monitor._get_context_chat_store() is monitor._get_context_chat_store()
+    turns = 24
+
+    async def exercise():
+        transport = httpx.ASGITransport(app=monitor.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test",
+                                     headers={"Authorization": "Bearer tok"}) as api:
+            created = await api.post("/api/v1/context-chat/conversations",
+                                     json={"assessment_id": "default", "scan_id": "0", "title": "t"})
+            conv_id = created.json()["conversation"]["id"]
+            query = {"assessment_id": "default", "scan_id": "0"}
+            results = await asyncio.gather(*[
+                api.post(f"/api/v1/context-chat/conversations/{conv_id}/messages", params=query,
+                         json={**query, "message": f"q{i}", "question": f"q{i}"})
+                for i in range(turns)], return_exceptions=True)
+            codes = [getattr(r, "status_code", repr(r)) for r in results]
+            stored = (await api.get(f"/api/v1/context-chat/conversations/{conv_id}", params=query)).json()
+            conversation = stored.get("conversation", stored)
+            # Every turn is either stored (200) or reported as failed; never 200 and lost.
+            assert all(code == 200 for code in codes), codes
+            assert len(conversation["messages"]) == 2 * turns, (len(conversation["messages"]), codes)
+            assert not list((tmp_path / "context_chat").glob("*.tmp"))
+    asyncio.run(exercise())
+
+
+def test_context_chat_turn_that_cannot_be_stored_is_not_reported_ok(tmp_path, monkeypatch):
+    import wscan.monitor as module
+    monkeypatch.setattr(module, "OUTPUT_BASE", tmp_path)
+    (tmp_path / "0").mkdir()
+    (tmp_path / "0" / "evidence.json").write_text(json.dumps(
+        {"target": "http://example.invalid", "status": "done", "findings": []}))
+    monitor = MonitorServer(output_dir=tmp_path / "0", auth_token="tok")
+    monkeypatch.setattr(type(monitor._get_context_chat_store()), "append_turn", lambda self, *a, **k: None)
+
+    async def exercise():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=monitor.app), base_url="http://test",
+                                     headers={"Authorization": "Bearer tok"}) as api:
+            created = await api.post("/api/v1/context-chat/conversations",
+                                     json={"assessment_id": "default", "scan_id": "0", "title": "t"})
+            conv_id = created.json()["conversation"]["id"]
+            query = {"assessment_id": "default", "scan_id": "0"}
+            response = await api.post(f"/api/v1/context-chat/conversations/{conv_id}/messages", params=query,
+                                      json={**query, "message": "q", "question": "q"})
+            assert response.status_code >= 400, response.text
+    asyncio.run(exercise())
+

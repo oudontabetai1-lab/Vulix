@@ -15,6 +15,7 @@ import secrets
 import shutil
 import tempfile
 import time
+import threading
 import uuid
 import zipfile
 from pathlib import Path
@@ -449,6 +450,9 @@ class MonitorServer:
         self.scan_observation_pipelines = {}
         # コンテキストチャット（Advisor 専用）ストアと非同期 LLM 分析ランタイム
         self._context_chat_store = None
+        # base_dir ごとに 1 インスタンスを共有する（RLock が同一ファイルの書き手を排他するため）。
+        self._context_chat_stores: dict[Path, Any] = {}
+        self._context_chat_stores_lock = threading.Lock()
         self.context_chat_runtime = None
         self._context_chat_runtime_auto = None
 
@@ -2857,6 +2861,12 @@ class MonitorServer:
                 assistant_message=assistant_msg,
                 title_if_default=question,
             )
+            if updated is None:
+                # 保存できなかったターンを成功として返さない（会話が消えた/読めない）。
+                return JSONResponse(
+                    {"error": "会話が見つからないか保存できませんでした。ターンは保存されていません。"},
+                    status_code=409,
+                )
             self._audit(
                 "context_chat_turn",
                 self._client_ip(request),
@@ -3157,7 +3167,12 @@ class MonitorServer:
 
         if self._context_chat_store is not None:
             return self._context_chat_store
-        return ContextChatStore(OUTPUT_BASE / "context_chat")
+        base = Path(OUTPUT_BASE / "context_chat")
+        with self._context_chat_stores_lock:
+            store = self._context_chat_stores.get(base)
+            if store is None:
+                store = self._context_chat_stores[base] = ContextChatStore(base)
+            return store
 
     def _build_context_chat_pg(self):
         """既存の llm_cfg / default_scan_cfg から Advisor 用の PayloadGenerator を構築する。"""
