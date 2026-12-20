@@ -2356,10 +2356,16 @@ class MonitorServer:
             scan_id: str = "",
         ):
             """指定スコープの会話一覧を返す。"""
+            req_a = (assessment_id or "").strip()
+            req_s = (scan_id or "").strip()
+            if req_a and req_s:
+                _scan_data, http_status, err_reason = self._load_context_chat_scan_data(req_s, req_a)
+                if http_status == 403:
+                    return JSONResponse({"error": "他の Assessment または Scan の会話一覧は参照できません。", "reason": err_reason}, status_code=403)
             store = self._get_context_chat_store()
             convs = store.list_conversations(
-                assessment_id=(assessment_id or "").strip(),
-                scan_id=(scan_id or "").strip(),
+                assessment_id=req_a,
+                scan_id=req_s,
             )
             return JSONResponse({"conversations": convs})
 
@@ -2414,29 +2420,28 @@ class MonitorServer:
             scan_id: str = "",
         ):
             """会話詳細と添付コンテキストの最新解決結果を返す（スコープ隔離を強制）。"""
-            from wscan.context_chat import compute_advisor_status, make_scope, resolve_context
+            from wscan.context_chat import compute_advisor_status, resolve_context
 
             store = self._get_context_chat_store()
-            req_scope = make_scope(assessment_id, scan_id) if (assessment_id and scan_id) else None
-            try:
-                conv = store.get_conversation(conv_id, scope=req_scope)
-            except PermissionError as exc:
-                return JSONResponse({"error": "他の Assessment または Scan の会話は参照できません。", "reason": str(exc)}, status_code=403)
+            conv = store.get_conversation(conv_id)
             if conv is None:
                 return JSONResponse({"error": "会話が見つかりません。"}, status_code=404)
 
-            c_scope_dict = conv.get("scope") or {}
-            if assessment_id and str(c_scope_dict.get("assessment_id") or "") != assessment_id:
-                return JSONResponse({"error": "他の Assessment の会話は参照できません。", "reason": "cross_assessment_denied"}, status_code=403)
-            if scan_id and str(c_scope_dict.get("scan_id") or "") != scan_id:
-                return JSONResponse({"error": "他の Scan の会話は参照できません。", "reason": "cross_scan_denied"}, status_code=403)
+            scope, scan_data, http_status, err_reason = self._verify_context_chat_access(
+                conv,
+                req_assessment=assessment_id,
+                req_scan=scan_id,
+                require_scan_exists=False,
+            )
+            if http_status == 403:
+                return JSONResponse({"error": "他の Assessment または Scan の会話は参照できません。", "reason": err_reason}, status_code=403)
+            if http_status == 400 or scope is None:
+                return JSONResponse({"error": "無効なスコープです。", "reason": err_reason}, status_code=400)
 
-            scope = make_scope(c_scope_dict.get("assessment_id", "default"), c_scope_dict.get("scan_id", ""))
-            scan_data, http_status, _err = self._load_context_chat_scan_data(scope.scan_id, scope.assessment_id)
             resolved = resolve_context(
                 scope,
                 conv.get("attached_items") or [],
-                scan_data if http_status == 200 else {},
+                scan_data,
                 now_ts=time.time(),
             )
             runtime = self._get_context_chat_runtime()
@@ -2448,8 +2453,8 @@ class MonitorServer:
 
         @app.put("/api/v1/context-chat/conversations/{conv_id}/context")
         async def api_context_chat_update_context(conv_id: str, request: Request):
-            """会話の添付コンテキストを更新する（添付・取り外し・置換）。"""
-            from wscan.context_chat import make_scope, resolve_context
+            """会話の添付コンテキストを更新する（対象スキャン存在・スコープ・所有を先に検証してから保存）。"""
+            from wscan.context_chat import resolve_context
 
             try:
                 body = await request.json()
@@ -2463,13 +2468,23 @@ class MonitorServer:
             if existing is None:
                 return JSONResponse({"error": "会話が見つかりません。"}, status_code=404)
 
-            ex_scope = existing.get("scope") or {}
-            req_assessment = str(body.get("assessment_id") or ex_scope.get("assessment_id") or "default").strip()
-            req_scan = str(body.get("scan_id") or ex_scope.get("scan_id") or "").strip()
-            scope = make_scope(req_assessment, req_scan)
-            if not scope.is_valid():
-                return JSONResponse({"error": "無効なスコープです。"}, status_code=400)
+            req_assessment = str(body.get("assessment_id") or "").strip()
+            req_scan = str(body.get("scan_id") or "").strip()
+            # 1. ストア変更前に対象スキャンの存在・Assessment 所有・会話スコープ一致を検証
+            scope, scan_data, http_status, err_reason = self._verify_context_chat_access(
+                existing,
+                req_assessment=req_assessment,
+                req_scan=req_scan,
+                require_scan_exists=True,
+            )
+            if http_status == 403:
+                return JSONResponse({"error": "他の Assessment または Scan の資料・会話は変更できません。", "reason": err_reason}, status_code=403)
+            if http_status == 404:
+                return JSONResponse({"error": "指定されたスキャンが見つかりません。", "reason": err_reason}, status_code=404)
+            if http_status == 400 or scope is None:
+                return JSONResponse({"error": "無効なスコープです。", "reason": err_reason}, status_code=400)
 
+            # 2. 更新内容の型と項目単位スコープを検証（不正ならストアを変更しない）
             action = str(body.get("action") or "replace").strip().lower()
             cur_items = list(existing.get("attached_items") or [])
             if action == "attach":
@@ -2490,6 +2505,7 @@ class MonitorServer:
                     return JSONResponse({"error": "attached_items list required"}, status_code=400)
                 next_items = raw_items
 
+            # 3. すべての検証が通った後でのみストアへ保存する
             try:
                 updated = store.update_attached_items(conv_id, scope, next_items)
             except PermissionError as exc:
@@ -2497,13 +2513,10 @@ class MonitorServer:
             if updated is None:
                 return JSONResponse({"error": "会話が見つかりません。"}, status_code=404)
 
-            scan_data, http_status, err_reason = self._load_context_chat_scan_data(scope.scan_id, scope.assessment_id)
-            if http_status == 403:
-                return JSONResponse({"error": "他の Assessment または Scan の資料は参照できません。", "reason": err_reason}, status_code=403)
             resolved = resolve_context(
                 scope,
                 updated.get("attached_items") or [],
-                scan_data if http_status == 200 else {},
+                scan_data,
                 now_ts=time.time(),
             )
             return JSONResponse({
@@ -2516,7 +2529,6 @@ class MonitorServer:
             """添付済みコンテキストだけで Advisor 質問を 1 ターン実行して保存する。"""
             from wscan.context_chat import (
                 _utc_now_iso,
-                make_scope,
                 run_context_chat_turn,
             )
 
@@ -2536,20 +2548,23 @@ class MonitorServer:
             if existing is None:
                 return JSONResponse({"error": "会話が見つかりません。"}, status_code=404)
 
-            ex_scope = existing.get("scope") or {}
-            req_assessment = str(body.get("assessment_id") or ex_scope.get("assessment_id") or "default").strip()
-            req_scan = str(body.get("scan_id") or ex_scope.get("scan_id") or "").strip()
-            scope = make_scope(req_assessment, req_scan)
-            if not scope.is_valid():
-                return JSONResponse({"error": "無効なスコープです。"}, status_code=400)
+            req_assessment = str(body.get("assessment_id") or "").strip()
+            req_scan = str(body.get("scan_id") or "").strip()
+            # 1. ストア変更前に対象スキャンの存在・Assessment 所有・会話スコープ一致を検証
+            scope, scan_data, http_status, err_reason = self._verify_context_chat_access(
+                existing,
+                req_assessment=req_assessment,
+                req_scan=req_scan,
+                require_scan_exists=True,
+            )
+            if http_status == 403:
+                return JSONResponse({"error": "他の Assessment または Scan の会話・資料は参照できません。", "reason": err_reason}, status_code=403)
+            if http_status == 404:
+                return JSONResponse({"error": "指定されたスキャンが見つかりません。", "reason": err_reason}, status_code=404)
+            if http_status == 400 or scope is None:
+                return JSONResponse({"error": "無効なスコープです。", "reason": err_reason}, status_code=400)
 
-            # 会話スコープの一致検証
-            if (
-                req_assessment != str(ex_scope.get("assessment_id") or "")
-                or req_scan != str(ex_scope.get("scan_id") or "")
-            ):
-                return JSONResponse({"error": "他の Assessment または Scan の会話へは送信できません。", "reason": "cross_scope_denied"}, status_code=403)
-
+            # 2. スキャン存在・所有確認後にのみ添付コンテキストを更新する
             selected_items = body.get("attached_items")
             if selected_items is not None:
                 if not isinstance(selected_items, list):
@@ -2559,12 +2574,6 @@ class MonitorServer:
                 except PermissionError as exc:
                     return JSONResponse({"error": "他の Assessment または Scan の項目は添付できません。", "reason": str(exc)}, status_code=403)
             items_to_use = list(existing.get("attached_items") or [])
-
-            scan_data, http_status, err_reason = self._load_context_chat_scan_data(scope.scan_id, scope.assessment_id)
-            if http_status == 403:
-                return JSONResponse({"error": "他の Assessment または Scan の資料は参照できません。", "reason": err_reason}, status_code=403)
-            if http_status == 404:
-                return JSONResponse({"error": "指定されたスキャンが見つかりません。", "reason": err_reason}, status_code=404)
 
             runtime = self._get_context_chat_runtime()
             turn_res = await run_context_chat_turn(
@@ -2628,15 +2637,24 @@ class MonitorServer:
             assessment_id: str = "",
             scan_id: str = "",
         ):
-            """会話を削除する。"""
-            from wscan.context_chat import make_scope
-
+            """会話を削除する（スコープ・所有を先に検証してから削除）。"""
             store = self._get_context_chat_store()
-            req_scope = make_scope(assessment_id, scan_id) if (assessment_id and scan_id) else None
-            try:
-                deleted = store.delete_conversation(conv_id, scope=req_scope)
-            except PermissionError as exc:
-                return JSONResponse({"error": "他の Assessment または Scan の会話は削除できません。", "reason": str(exc)}, status_code=403)
+            existing = store.get_conversation(conv_id)
+            if existing is None:
+                return JSONResponse({"error": "会話が見つかりません。"}, status_code=404)
+
+            scope, _scan_data, http_status, err_reason = self._verify_context_chat_access(
+                existing,
+                req_assessment=assessment_id,
+                req_scan=scan_id,
+                require_scan_exists=False,
+            )
+            if http_status == 403:
+                return JSONResponse({"error": "他の Assessment または Scan の会話は削除できません。", "reason": err_reason}, status_code=403)
+            if http_status == 400 or scope is None:
+                return JSONResponse({"error": "無効なスコープです。", "reason": err_reason}, status_code=400)
+
+            deleted = store.delete_conversation(conv_id, scope=scope)
             if not deleted:
                 return JSONResponse({"error": "会話が見つかりません。"}, status_code=404)
             self._audit("context_chat_delete", self._client_ip(request), conv_id)
@@ -2653,26 +2671,29 @@ class MonitorServer:
             from wscan.context_chat import (
                 _sanitize_conversation_payload,
                 export_conversation_markdown,
-                make_scope,
                 resolve_context,
             )
 
             store = self._get_context_chat_store()
-            req_scope = make_scope(assessment_id, scan_id) if (assessment_id and scan_id) else None
-            try:
-                conv = store.get_conversation(conv_id, scope=req_scope)
-            except PermissionError as exc:
-                return JSONResponse({"error": "他の Assessment または Scan の会話はエクスポートできません。", "reason": str(exc)}, status_code=403)
+            conv = store.get_conversation(conv_id)
             if conv is None:
                 return JSONResponse({"error": "会話が見つかりません。"}, status_code=404)
 
-            c_scope = conv.get("scope") or {}
-            scope = make_scope(c_scope.get("assessment_id", "default"), c_scope.get("scan_id", ""))
-            scan_data, http_status, _err = self._load_context_chat_scan_data(scope.scan_id, scope.assessment_id)
+            scope, scan_data, http_status, err_reason = self._verify_context_chat_access(
+                conv,
+                req_assessment=assessment_id,
+                req_scan=scan_id,
+                require_scan_exists=False,
+            )
+            if http_status == 403:
+                return JSONResponse({"error": "他の Assessment または Scan の会話はエクスポートできません。", "reason": err_reason}, status_code=403)
+            if http_status == 400 or scope is None:
+                return JSONResponse({"error": "無効なスコープです。", "reason": err_reason}, status_code=400)
+
             resolved = resolve_context(
                 scope,
                 conv.get("attached_items") or [],
-                scan_data if http_status == 200 else {},
+                scan_data,
                 now_ts=time.time(),
             )
             export_doc = _sanitize_conversation_payload({
@@ -2997,6 +3018,39 @@ class MonitorServer:
                 except Exception:
                     pass
         return data, 200, "ok"
+
+    def _verify_context_chat_access(
+        self,
+        conv: dict[str, Any],
+        *,
+        req_assessment: str = "",
+        req_scan: str = "",
+        require_scan_exists: bool = False,
+    ) -> tuple[Any, dict[str, Any], int, str]:
+        """会話のスコープ一致と対象スキャンの存在・Assessment 所有をストア変更前に検証する。"""
+        from wscan.context_chat import make_scope
+
+        ex_scope = conv.get("scope") if isinstance(conv.get("scope"), dict) else {}
+        conv_assessment = str(ex_scope.get("assessment_id") or "").strip()
+        conv_scan = str(ex_scope.get("scan_id") or "").strip()
+        req_a = (req_assessment or "").strip()
+        req_s = (req_scan or "").strip()
+
+        if req_a and req_a != conv_assessment:
+            return None, {}, 403, "cross_assessment_denied"
+        if req_s and req_s != conv_scan:
+            return None, {}, 403, "cross_scan_denied"
+
+        scope = make_scope(conv_assessment, conv_scan)
+        if not scope.is_valid():
+            return None, {}, 400, "invalid_scope"
+
+        scan_data, http_status, err_reason = self._load_context_chat_scan_data(scope.scan_id, scope.assessment_id)
+        if http_status == 403:
+            return None, {}, 403, err_reason
+        if http_status == 404 and require_scan_exists:
+            return None, {}, 404, err_reason
+        return scope, (scan_data if http_status == 200 else {}), 200, "ok"
 
     def _list_context_chat_scopes(self) -> list[dict[str, Any]]:
         """UI の対象切替用に、選択可能な (assessment_id, scan_id) スコープ一覧を返す。"""

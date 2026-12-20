@@ -839,6 +839,193 @@ def test_context_chat_api_end_to_end_and_cross_assessment_isolation(tmp_path: Pa
     assert client.get(f"/api/v1/context-chat/conversations/{conv_id}").status_code == 404
 
 
+def test_context_chat_api_adversarial_scan_id_substitution_preserves_saved_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """scan_id すり替え・欠損スキャン・他案件所有・部分クエリ指定で 403/404 を返し保存済み文脈を変えない。"""
+    import shutil
+
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    scan1_dir = _seed_scan_dir(tmp_path, "scan_alpha_1", "assess_alpha")
+    _seed_scan_dir(tmp_path, "scan_alpha_2", "assess_alpha")
+    _seed_scan_dir(tmp_path, "scan_beta_1", "assess_beta")
+
+    async def fake_complete(pg, prompt, **kwargs):
+        return (
+            json.dumps({
+                "observed_facts": [],
+                "inferences": [],
+                "verification_items": [],
+                "limitations": ["stub"],
+            }),
+            "ok",
+        )
+
+    srv = MonitorServer()
+    srv.context_chat_runtime = LLMAnalysisRuntime(
+        pg=_FakePG(),
+        config=LLMRuntimeConfig(enabled=True, max_retries=0),
+        complete_fn=fake_complete,
+    )
+    client = TestClient(srv.app)
+
+    # 元の会話を scan_alpha_1 に紐付けて traffic_0 を添付して保存する
+    r_create = client.post(
+        "/api/v1/context-chat/conversations",
+        json={
+            "assessment_id": "assess_alpha",
+            "scan_id": "scan_alpha_1",
+            "attached_items": [{"kind": "traffic", "item_id": "traffic_0"}],
+        },
+    )
+    assert r_create.status_code == 201
+    conv_id = r_create.json()["conversation"]["id"]
+    expected_attached = [
+        {
+            "kind": "traffic",
+            "item_id": "traffic_0",
+            "assessment_id": "assess_alpha",
+            "scan_id": "scan_alpha_1",
+        }
+    ]
+
+    def _stored_conv() -> dict[str, Any]:
+        store = srv._get_context_chat_store()
+        conv = store.get_conversation(conv_id)
+        assert conv is not None
+        return conv
+
+    # 1. 同一 Assessment 内の別 scan_id（存在）および存在しない scan_id へのすり替え
+    for spoofed_scan in ("scan_alpha_2", "scan_nonexistent_999"):
+        r_upd = client.put(
+            f"/api/v1/context-chat/conversations/{conv_id}/context",
+            json={
+                "assessment_id": "assess_alpha",
+                "scan_id": spoofed_scan,
+                "action": "replace",
+                "attached_items": [{"kind": "finding", "item_id": "f_sqli_1"}],
+            },
+        )
+        assert r_upd.status_code == 403
+        assert r_upd.json()["reason"] == "cross_scan_denied"
+        assert _stored_conv()["attached_items"] == expected_attached
+
+        r_msg = client.post(
+            f"/api/v1/context-chat/conversations/{conv_id}/messages",
+            json={
+                "assessment_id": "assess_alpha",
+                "scan_id": spoofed_scan,
+                "question": "すり替えテスト",
+                "attached_items": [{"kind": "finding", "item_id": "f_sqli_1"}],
+            },
+        )
+        assert r_msg.status_code == 403
+        assert r_msg.json()["reason"] == "cross_scan_denied"
+        assert _stored_conv()["attached_items"] == expected_attached
+        assert _stored_conv()["messages"] == []
+
+    # 2. 項目側の scan_id すり替え（同一 Assessment の別 scan）も 403 で文脈不変
+    r_item_upd = client.put(
+        f"/api/v1/context-chat/conversations/{conv_id}/context",
+        json={
+            "assessment_id": "assess_alpha",
+            "scan_id": "scan_alpha_1",
+            "action": "attach",
+            "item": {
+                "kind": "finding",
+                "item_id": "f_sqli_1",
+                "assessment_id": "assess_alpha",
+                "scan_id": "scan_alpha_2",
+            },
+        },
+    )
+    assert r_item_upd.status_code == 403
+    assert _stored_conv()["attached_items"] == expected_attached
+
+    r_item_msg = client.post(
+        f"/api/v1/context-chat/conversations/{conv_id}/messages",
+        json={
+            "assessment_id": "assess_alpha",
+            "scan_id": "scan_alpha_1",
+            "question": "項目すり替えテスト",
+            "attached_items": [
+                {
+                    "kind": "finding",
+                    "item_id": "f_sqli_1",
+                    "assessment_id": "assess_alpha",
+                    "scan_id": "scan_alpha_2",
+                }
+            ],
+        },
+    )
+    assert r_item_msg.status_code == 403
+    assert _stored_conv()["attached_items"] == expected_attached
+    assert _stored_conv()["messages"] == []
+
+    # 3. delete / export / get / list で片側のクエリパラメータのみすり替えても 403 で保護される
+    assert client.delete(f"/api/v1/context-chat/conversations/{conv_id}?scan_id=scan_alpha_2").status_code == 403
+    assert client.delete(f"/api/v1/context-chat/conversations/{conv_id}?assessment_id=assess_beta").status_code == 403
+    assert _stored_conv()["attached_items"] == expected_attached
+    assert client.get(f"/api/v1/context-chat/conversations/{conv_id}/export?scan_id=scan_alpha_2").status_code == 403
+    assert client.get(f"/api/v1/context-chat/conversations/{conv_id}/export?assessment_id=assess_beta").status_code == 403
+    assert client.get(f"/api/v1/context-chat/conversations/{conv_id}?scan_id=scan_alpha_2").status_code == 403
+    assert client.get("/api/v1/context-chat/conversations?assessment_id=assess_alpha&scan_id=scan_beta_1").status_code == 403
+
+    # 4. 対象スキャンが削除済み（404）のときも、update-context / message が 404 を返し保存済み文脈を上書きしない
+    shutil.rmtree(scan1_dir)
+    r_upd_404 = client.put(
+        f"/api/v1/context-chat/conversations/{conv_id}/context",
+        json={
+            "assessment_id": "assess_alpha",
+            "scan_id": "scan_alpha_1",
+            "action": "replace",
+            "attached_items": [{"kind": "finding", "item_id": "f_sqli_1"}],
+        },
+    )
+    assert r_upd_404.status_code == 404
+    assert _stored_conv()["attached_items"] == expected_attached
+
+    r_msg_404 = client.post(
+        f"/api/v1/context-chat/conversations/{conv_id}/messages",
+        json={
+            "assessment_id": "assess_alpha",
+            "scan_id": "scan_alpha_1",
+            "question": "削除済みスキャンへの送信",
+            "attached_items": [{"kind": "finding", "item_id": "f_sqli_1"}],
+        },
+    )
+    assert r_msg_404.status_code == 404
+    assert _stored_conv()["attached_items"] == expected_attached
+    assert _stored_conv()["messages"] == []
+
+    # 5. 同名スキャンが別 Assessment 所有として存在する場合も 403 で文脈不変
+    _seed_scan_dir(tmp_path, "scan_alpha_1", "assess_beta")
+    r_upd_403 = client.put(
+        f"/api/v1/context-chat/conversations/{conv_id}/context",
+        json={
+            "assessment_id": "assess_alpha",
+            "scan_id": "scan_alpha_1",
+            "action": "replace",
+            "attached_items": [{"kind": "finding", "item_id": "f_sqli_1"}],
+        },
+    )
+    assert r_upd_403.status_code == 403
+    assert _stored_conv()["attached_items"] == expected_attached
+
+    r_msg_403 = client.post(
+        f"/api/v1/context-chat/conversations/{conv_id}/messages",
+        json={
+            "assessment_id": "assess_alpha",
+            "scan_id": "scan_alpha_1",
+            "question": "他案件スキャンへの送信",
+            "attached_items": [{"kind": "finding", "item_id": "f_sqli_1"}],
+        },
+    )
+    assert r_msg_403.status_code == 403
+    assert _stored_conv()["attached_items"] == expected_attached
+    assert _stored_conv()["messages"] == []
+
+
 def test_app_html_integrates_context_chat_panel_with_a11y_attributes():
     srv = MonitorServer()
     client = TestClient(srv.app)
