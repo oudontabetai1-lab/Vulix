@@ -458,3 +458,16 @@ agent_vision: auto
 #   experimental … 実験機能をすべて有効にする（A/B 評価用）
 # scope・認証・秘密情報・証跡のガードはどの profile でも同じ
 agent_runtime_profile: standard
+
+# ──────────────────────────────────────────────────────────
+# 共通ワークスペース表示設定（実行権限・旧モード設定とは分離）
+# ──────────────────────────────────────────────────────────
+workspace:
+  # 初期作業ビュー: observe | explore | inspect | review
+  default_view: observe
+  # 初期支援方式: manual | rule_based | ai_assisted（Hybrid は新規選択肢に含めない）
+  default_assistance: manual
+  # 右側コパイロット（読取専用・任意）を初期状態で開くか
+  copilot_default_open: false
+  # 旧 Normal / Agent / Hybrid の設定・履歴・出自を保持するか
+  preserve_legacy_modes: true

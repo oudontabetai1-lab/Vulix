@@ -13,13 +13,17 @@
 - 外部送信の同意、機密最小化、予算は既存 llm_privacy / llm_runtime と独立判定する。
 - 別 Assessment・別認証主体へ選択・機密・下書き・許可を持ち越さない。
 - 遅れて届いた結果は常に元の実行に紐づける。
+- 権限を下げる（より狭いプロファイルへ戻す）遷移は常に許可する。
 """
 from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
+import json
+import math
 import re
+import secrets
 import threading
 import time
 from typing import Any, Mapping
@@ -46,6 +50,18 @@ ASSISTANCE_MODE_IDS: tuple[str, ...] = ("manual", "rule_based", "ai_assisted")
 
 # 旧実行モード（一括置換しない。移行プレビュー・出自保持・切り戻し対象）
 LEGACY_EXECUTION_MODES: tuple[str, ...] = ("normal", "agent", "hybrid")
+
+# メモリ内ストアと入力バリデーションの上限（無制限増加・異常値による 500 を防止）
+MAX_ASSESSMENTS_PER_PRINCIPAL = 64
+MAX_TOTAL_SCOPES = 256
+MAX_SELECTION_KEYS = 32
+MAX_FILTER_KEYS = 32
+MAX_FIELD_JSON_BYTES = 8192
+MAX_SCROLL_TOP = 10_000_000
+MAX_LATE_RESULTS_PER_ORIGIN = 100
+MAX_LATE_RESULT_BUCKETS = 128
+MAX_CONFIRMATION_TOKENS_PER_SCOPE = 16
+CONFIRMATION_TOKEN_TTL_SECONDS = 300.0
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _SECRET_KEY_RE = re.compile(
@@ -181,7 +197,7 @@ def load_workspace_config(raw_config: Mapping[str, Any] | None) -> dict[str, Any
     """
     if not isinstance(raw_config, Mapping):
         return deepcopy(DEFAULT_WORKSPACE_CONFIG)
-    section = raw_config.get("workspace", {})
+    section = raw_config.get("workspace", raw_config)
     if not isinstance(section, Mapping):
         section = {}
     default_view = section.get("default_view", DEFAULT_WORKSPACE_CONFIG["default_view"])
@@ -204,6 +220,34 @@ def load_workspace_config(raw_config: Mapping[str, Any] | None) -> dict[str, Any
         "copilot_default_open": bool(copilot_open) if isinstance(copilot_open, bool) else False,
         "preserve_legacy_modes": bool(preserve_legacy) if isinstance(preserve_legacy, bool) else True,
     }
+
+
+def is_privilege_downgrade(
+    from_profile: ExecutionProfile | str,
+    to_profile: ExecutionProfile | str,
+) -> bool:
+    """to_profile が from_profile 以下の権限（ダウングレードまたは同等）かを判定する。
+
+    権限を狭める遷移（例: normal/agent/hybrid -> exploration_only/advisor,
+    exploration_only -> advisor）はフラグや確認で妨げず常に許可するための純粋判定。
+    """
+    src = PERMISSION_MATRIX[parse_execution_profile(from_profile)]
+    dst = PERMISSION_MATRIX[parse_execution_profile(to_profile)]
+    if src.profile == dst.profile:
+        return True
+    if dst.allow_approved_navigation and not src.allow_approved_navigation:
+        return False
+    if dst.allow_read_only_network and not src.allow_read_only_network:
+        return False
+    if dst.allow_state_changing_network and not src.allow_state_changing_network:
+        return False
+    if dst.allow_llm_active_scanner and not src.allow_llm_active_scanner:
+        return False
+    if dst.allow_human_active_scanner and not src.allow_human_active_scanner:
+        return False
+    if not dst.allowed_http_methods.issubset(src.allowed_http_methods):
+        return False
+    return True
 
 
 def evaluate_llm_governance(
@@ -293,7 +337,6 @@ def evaluate_assistance_combinations(
 ) -> dict[str, dict[str, dict[str, Any]]]:
     """作業ビュー × 支援方式の許可マトリクスを返す。不可の組み合わせには理由を付与。"""
     gov = evaluate_llm_governance(llm_cfg, budget_remaining=budget_remaining)
-    llm_ok = gov["llm_enabled"] and gov["external_consent_allowed"] and gov["budget"]["ok"]
 
     def _ai_block_reason() -> tuple[str, str]:
         if not gov["llm_enabled"]:
@@ -326,7 +369,6 @@ def evaluate_assistance_combinations(
                 }
                 continue
 
-            # assist_id == "ai_assisted"
             block_code, block_reason = _ai_block_reason()
             if block_code:
                 matrix[view_id][assist_id] = {
@@ -364,7 +406,6 @@ def evaluate_assistance_combinations(
                     "requires_explicit_confirmation": False,
                 }
             else:
-                # inspect + ai_assisted
                 matrix[view_id][assist_id] = {
                     "allowed": True,
                     "reason_code": "",
@@ -393,7 +434,6 @@ def combine_permissions_non_additive(
     view_ceiling = PERMISSION_MATRIX[parse_execution_profile(WORK_VIEWS[work_view]["permission_ceiling"])]
     granted = PERMISSION_MATRIX[parse_execution_profile(granted_profile)]
 
-    # 支援方式自体は新しいネットワーク権限・能動検査権限・任意実行権限を一切追加しない。
     effective_read_only_network = view_ceiling.allow_read_only_network and granted.allow_read_only_network
     effective_state_changing = (
         view_ceiling.allow_state_changing_network and granted.allow_state_changing_network
@@ -495,8 +535,9 @@ def evaluate_view_transition(
     - ビューを移るだけでは開始・再開・再送・権限変更のどれも起こらない（side_effects == ()）。
     - 通信中・待機処理残存・状態不明のまま観測/レビューへ移るときは停止確認まで保留する。
     - 戻っても自動再開しない（auto_resume は常に False）。
-    - 権限変更が要るときは範囲と影響を示して明示確認し、サーバー側 PermissionBoundary で再検証する。
-      拒否・未確認時は元の状態を保つ。
+    - 権限を下げる変更（ダウングレード）はフラグ有無に関わらず常に許可する。
+    - 権限を上げる変更には範囲と影響の明示確認（API 層ではサーバー発行 nonce 検証）と
+      サーバー側スコープ＋PermissionBoundary の再検証を要求する。拒否時は元状態を保つ。
     """
     cur_view = from_view if from_view in WORK_VIEW_IDS else "observe"
     cur_assist = from_assistance if from_assistance in ASSISTANCE_MODE_IDS else "manual"
@@ -609,10 +650,11 @@ def evaluate_view_transition(
         if stop_confirmed:
             comm_stopped = True
 
-    # 3. 権限変更要求がある場合は明示確認＋サーバー側 PermissionBoundary 再検証
+    # 3. 権限変更要求がある場合の処理
     if requested_profile_change is not None and requested_profile_change != current_profile:
         try:
             target_prof = parse_execution_profile(requested_profile_change)
+            cur_prof = parse_execution_profile(current_profile, default=ExecutionProfile.ADVISOR)
         except ValueError:
             return TransitionEvaluation(
                 status="rejected",
@@ -627,9 +669,26 @@ def evaluate_view_transition(
                 reason=denial_message(DenialReason.INVALID_PROFILE),
                 auto_resume=False,
             )
+
+        # 権限を下げる（ダウングレード）遷移は常に許可する（フラグや確認で妨げない）
+        if is_privilege_downgrade(cur_prof, target_prof):
+            return TransitionEvaluation(
+                status="allowed",
+                transitioned=True,
+                from_view=cur_view,
+                to_view=to_view,
+                effective_view=to_view,
+                from_assistance=cur_assist,
+                to_assistance=next_assist,
+                effective_assistance=next_assist,
+                communication_stopped=comm_stopped,
+                auto_resume=False,
+                side_effects=(),
+            )
+
         target_perms = PERMISSION_MATRIX[target_prof]
         scope_desc = (
-            f"プロファイル変更: {current_profile} → {target_prof.value} "
+            f"プロファイル変更: {cur_prof.value} → {target_prof.value} "
             f"（ビュー: {WORK_VIEWS[to_view]['label']} / 支援: {ASSISTANCE_MODES[next_assist]['label']}）"
         )
         impact_parts = []
@@ -642,6 +701,36 @@ def evaluate_view_transition(
         if not impact_parts:
             impact_parts.append("ローカル証跡参照のみ（対象通信なし）")
         impact_desc = "・".join(impact_parts)
+
+        # 昇格前にサーバー側の前提条件（フラグ・スコープ）を検証（不可なら確認トークン発行前でも拒否）
+        if target_perms.requires_feature_flag and not exploration_only_enabled:
+            return TransitionEvaluation(
+                status="rejected",
+                transitioned=False,
+                from_view=cur_view,
+                to_view=to_view,
+                effective_view=cur_view,
+                from_assistance=cur_assist,
+                to_assistance=cur_assist,
+                effective_assistance=cur_assist,
+                reason_code=DenialReason.FEATURE_DISABLED.value,
+                reason=denial_message(DenialReason.FEATURE_DISABLED),
+                auto_resume=False,
+            )
+        if target_perms.allow_read_only_network and (scope_policy is None or not scope_policy.is_configured):
+            return TransitionEvaluation(
+                status="rejected",
+                transitioned=False,
+                from_view=cur_view,
+                to_view=to_view,
+                effective_view=cur_view,
+                from_assistance=cur_assist,
+                to_assistance=cur_assist,
+                effective_assistance=cur_assist,
+                reason_code=DenialReason.UNCONFIGURED_SCOPE.value,
+                reason=denial_message(DenialReason.UNCONFIGURED_SCOPE),
+                auto_resume=False,
+            )
 
         if not user_confirmed_permission:
             return TransitionEvaluation(
@@ -661,35 +750,7 @@ def evaluate_view_transition(
                 auto_resume=False,
             )
 
-        # サーバー側再検証（PermissionBoundary を弱めない）
-        if target_perms.requires_feature_flag and not exploration_only_enabled:
-            return TransitionEvaluation(
-                status="rejected",
-                transitioned=False,
-                from_view=cur_view,
-                to_view=to_view,
-                effective_view=cur_view,
-                from_assistance=cur_assist,
-                to_assistance=cur_assist,
-                effective_assistance=cur_assist,
-                reason_code=DenialReason.FEATURE_DISABLED.value,
-                reason=denial_message(DenialReason.FEATURE_DISABLED),
-                auto_resume=False,
-            )
-        if target_perms.allow_read_only_network and scope_policy is None:
-            return TransitionEvaluation(
-                status="rejected",
-                transitioned=False,
-                from_view=cur_view,
-                to_view=to_view,
-                effective_view=cur_view,
-                from_assistance=cur_assist,
-                to_assistance=cur_assist,
-                effective_assistance=cur_assist,
-                reason_code=DenialReason.UNCONFIGURED_SCOPE.value,
-                reason=denial_message(DenialReason.UNCONFIGURED_SCOPE),
-                auto_resume=False,
-            )
+        # 確認後のサーバー側 PermissionBoundary 再検証
         boundary = PermissionBoundary(
             target_prof,
             scope_policy=scope_policy,
@@ -726,6 +787,19 @@ def evaluate_view_transition(
     )
 
 
+def _assert_finite_json_value(value: Any, *, depth: int = 0) -> None:
+    if depth > 6:
+        raise ValueError("nested payload too deep")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("non-finite float is not allowed")
+    if isinstance(value, Mapping):
+        for v in value.values():
+            _assert_finite_json_value(v, depth=depth + 1)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _assert_finite_json_value(item, depth=depth + 1)
+
+
 def redact_workspace_state(value: Any, *, _key: str = "") -> Any:
     """ワークスペース保持状態から機密キー値を除去する（選択・下書き・フィルタ保存用）。"""
     if _key and _SECRET_KEY_RE.search(_key):
@@ -739,7 +813,6 @@ def redact_workspace_state(value: Any, *, _key: str = "") -> Any:
     if isinstance(value, (list, tuple)):
         return [redact_workspace_state(item) for item in value]
     if isinstance(value, str):
-        # URL 埋め込み資格情報と Bearer/token 風文字列を念のため伏せる
         masked = re.sub(r"\b(https?://)[^\s/?#@]+(?::[^\s/?#@]*)?@", r"\1<redacted>@", value, flags=re.IGNORECASE)
         masked = re.sub(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}", r"\1 <redacted>", masked, flags=re.IGNORECASE)
         return masked
@@ -801,13 +874,21 @@ def bind_late_result(
     }
 
 
-def preview_legacy_migration(raw_config: Mapping[str, Any] | None) -> dict[str, Any]:
+def preview_legacy_migration(
+    raw_config: Mapping[str, Any] | None,
+    *,
+    original_source_ref: str = "",
+) -> dict[str, Any]:
     """旧 Normal / Agent / Hybrid 設定の非破壊移行プレビューと切り戻し情報を返す。
 
     - 入力 dict は一切変更しない（旧データを上書きしない）。
     - 表示状態（work_view / assistance_mode）と実行設定（execution_mode / provenance）を分離する。
+    - rollback_available は変更されない元ソース参照（original_source_ref）が存在する場合のみ True。
     - 未対応のモード・値が含まれる場合は executable=False, requires_reselection=True とし実行させない。
     """
+    source_ref = str(original_source_ref or "").strip()
+    has_original_ref = bool(source_ref)
+
     if not isinstance(raw_config, Mapping):
         return {
             "executable": False,
@@ -815,11 +896,11 @@ def preview_legacy_migration(raw_config: Mapping[str, Any] | None) -> dict[str, 
             "unsupported_values": ["config"],
             "reason": "設定オブジェクトが不正なため移行プレビューを生成できません。再選択してください。",
             "overwrites_legacy": False,
-            "rollback_available": True,
+            "rollback_available": False,
+            "original_source_ref": "",
             "rollback_snapshot": {},
         }
 
-    # 入力を一切書き換えないためディープコピー＋機密伏せ字でスナップショット生成
     original_snapshot = redact_workspace_state(deepcopy(dict(raw_config)))
 
     raw_mode = raw_config.get("mode")
@@ -858,7 +939,8 @@ def preview_legacy_migration(raw_config: Mapping[str, Any] | None) -> dict[str, 
             "legacy_mode": mode_str,
             "provenance_preserved": True,
             "overwrites_legacy": False,
-            "rollback_available": True,
+            "rollback_available": has_original_ref,
+            "original_source_ref": source_ref,
             "rollback_snapshot": original_snapshot,
             "display_state": None,
             "execution_config_preserved": original_snapshot,
@@ -887,14 +969,15 @@ def preview_legacy_migration(raw_config: Mapping[str, Any] | None) -> dict[str, 
             "表示状態は「検査」ビュー＋「AI 支援」に対応付けられます。実行には既存の明示開始操作が必要です。",
         ]
     else:
-        # hybrid: 独立した新規支援方式としては出さず、探索＋検査の段階利用としてプレビュー
         mapped_view = "explore"
         mapped_assist = "ai_assisted"
         notes = [
             "Hybrid は独立した新規支援方式の選択肢から外されました。",
             "既存の Hybrid 設定・履歴・結果の出自（hybrid: Phase 1 偵察＋Phase 2 決定論検査）は上書きせず保持します。",
             "新しい共通ワークスペースでは「探索」ビューで構造確認した後、「検査」ビューから明示的に決定論スキャンを実行する構成に対応します。",
-            "従来の Hybrid 実行設定へ切り戻すことも可能です。",
+            "表示状態の適用後も元の実行設定は変更されず、ロールバックで元の表示状態へ戻せます。"
+            if has_original_ref
+            else "保存済み参照がないアドホック入力のため、プレビュー専用（ロールバック対象なし）です。",
         ]
 
     return {
@@ -909,7 +992,8 @@ def preview_legacy_migration(raw_config: Mapping[str, Any] | None) -> dict[str, 
             "hybrid": "Hybrid（偵察＋決定論併記）",
         }[mode_str],
         "overwrites_legacy": False,
-        "rollback_available": True,
+        "rollback_available": has_original_ref,
+        "original_source_ref": source_ref,
         "rollback_snapshot": original_snapshot,
         "display_state": {
             "work_view": mapped_view,
@@ -918,6 +1002,7 @@ def preview_legacy_migration(raw_config: Mapping[str, Any] | None) -> dict[str, 
         "execution_config_preserved": {
             "mode": mode_str,
             "separate_from_display_state": True,
+            "original_source_ref": source_ref,
         },
         "notes": notes,
     }
@@ -951,39 +1036,85 @@ def build_workspace_descriptor(
 
 
 class AssessmentWorkspaceStore:
-    """(principal_digest, assessment_id) 単位で隔離された作業ビュー状態ストア（メモリ内）。
+    """(principal_digest, assessment_id) 単位で隔離された上限付きメモリ内状態ストア。
 
-    - 同一 Assessment 内では作業ビューを往来しても選択・フィルタ・スクロール・下書きを復元する。
+    - 同一 Assessment 内では作業ビューを往来しても選択・フィルタ・スクロール・共有ノートを復元する。
     - 別 Assessment または別認証主体には選択・機密・下書き・権限許可を一切持ち越さない。
+    - 権限昇格用の確認トークン（nonce）を発行・単回消費し、クライアント boolean 偽装を防ぐ。
+    - 移行適用と実ロールバック（元の表示状態への復帰＋不変の元ソース参照）を保持する。
     - 遅れて届いた結果は元の実行（origin_scan_id / origin_run_id）に紐づけて記録する。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, defaults: Mapping[str, Any] | None = None) -> None:
         self._lock = threading.Lock()
+        self._defaults = load_workspace_config({"workspace": defaults} if isinstance(defaults, Mapping) else None)
         self._scopes: dict[tuple[str, str], dict[str, Any]] = {}
         self._late_results: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
 
+    def _evict_scopes_if_needed_locked(self, principal: str) -> None:
+        principal_keys = [k for k in self._scopes if k[0] == principal]
+        while len(principal_keys) >= MAX_ASSESSMENTS_PER_PRINCIPAL:
+            oldest = min(principal_keys, key=lambda k: self._scopes[k]["updated_at"])
+            self._scopes.pop(oldest, None)
+            principal_keys.remove(oldest)
+        while len(self._scopes) >= MAX_TOTAL_SCOPES:
+            oldest = min(self._scopes.keys(), key=lambda k: self._scopes[k]["updated_at"])
+            self._scopes.pop(oldest, None)
+
     def _scope_bucket_locked(self, principal: str, assessment_id: str) -> dict[str, Any]:
-        key = (principal, safe_assessment_id(assessment_id))
+        safe_aid = safe_assessment_id(assessment_id)
+        key = (principal, safe_aid)
         bucket = self._scopes.get(key)
         if bucket is None:
+            self._evict_scopes_if_needed_locked(principal)
             bucket = {
                 "principal": principal,
-                "assessment_id": key[1],
-                "current_view": "observe",
-                "current_assistance": "manual",
+                "assessment_id": safe_aid,
+                "current_view": self._defaults["default_view"],
+                "current_assistance": self._defaults["default_assistance"],
                 "current_profile": ExecutionProfile.ADVISOR.value,
                 "views": {},
                 "shared_notes": "",
-                "permission_grants": {},
+                "permission_grants": [],
+                "_pending_tokens": {},
+                "migration_rollback": None,
                 "updated_at": time.time(),
             }
             self._scopes[key] = bucket
         return bucket
 
+    @staticmethod
+    def _public_bucket(bucket: Mapping[str, Any]) -> dict[str, Any]:
+        return deepcopy({k: v for k, v in bucket.items() if not str(k).startswith("_")})
+
     def get_scope_state(self, principal: str, assessment_id: str) -> dict[str, Any]:
         with self._lock:
-            return deepcopy(self._scope_bucket_locked(principal, assessment_id))
+            return self._public_bucket(self._scope_bucket_locked(principal, assessment_id))
+
+    @staticmethod
+    def _validate_bounded_mapping(raw: Any, *, name: str, max_keys: int) -> dict[str, Any]:
+        if raw is None:
+            return {}
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"{name} must be an object")
+        if len(raw) > max_keys:
+            raise ValueError(f"{name} exceeds maximum key count ({max_keys})")
+        _assert_finite_json_value(raw)
+        clean = redact_workspace_state(dict(raw))
+        encoded = json.dumps(clean, allow_nan=False, ensure_ascii=False).encode("utf-8")
+        if len(encoded) > MAX_FIELD_JSON_BYTES:
+            raise ValueError(f"{name} exceeds maximum serialized size")
+        return clean
+
+    @staticmethod
+    def _validate_scroll_top(raw: Any) -> int:
+        if raw is None:
+            return 0
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise ValueError("scroll_top must be a finite non-negative number")
+        if not math.isfinite(raw) or raw < 0 or raw > MAX_SCROLL_TOP:
+            raise ValueError("scroll_top must be a finite non-negative number within bounds")
+        return int(raw)
 
     def save_view_state(
         self,
@@ -994,20 +1125,122 @@ class AssessmentWorkspaceStore:
     ) -> dict[str, Any]:
         if view_id not in WORK_VIEW_IDS:
             raise ValueError("invalid view_id")
-        clean = redact_workspace_state(dict(state))
+        if not isinstance(state, Mapping):
+            raise ValueError("state must be an object")
+        scroll_top = self._validate_scroll_top(state.get("scroll_top", 0))
+        selection = self._validate_bounded_mapping(
+            state.get("selection"), name="selection", max_keys=MAX_SELECTION_KEYS
+        )
+        filters = self._validate_bounded_mapping(
+            state.get("filters"), name="filters", max_keys=MAX_FILTER_KEYS
+        )
+        raw_route = state.get("route_hash", "")
+        if raw_route is not None and not isinstance(raw_route, str):
+            raise ValueError("route_hash must be a string")
+        raw_draft = state.get("draft", "")
+        if raw_draft is not None and not isinstance(raw_draft, str):
+            raise ValueError("draft must be a string")
+        clean_route = redact_workspace_state(raw_route or "")[:512]
+        clean_draft = redact_workspace_state(raw_draft or "")[:4000]
+
         with self._lock:
             bucket = self._scope_bucket_locked(principal, assessment_id)
             bucket["views"][view_id] = {
-                "route_hash": str(clean.get("route_hash", "") or "")[:512],
-                "selection": clean.get("selection") if isinstance(clean.get("selection"), Mapping) else {},
-                "filters": clean.get("filters") if isinstance(clean.get("filters"), Mapping) else {},
-                "scroll_top": max(0, int(clean.get("scroll_top", 0) or 0))
-                if isinstance(clean.get("scroll_top", 0), (int, float))
-                else 0,
-                "draft": str(clean.get("draft", "") or "")[:4000],
+                "route_hash": clean_route,
+                "selection": selection,
+                "filters": filters,
+                "scroll_top": scroll_top,
+                "draft": clean_draft,
             }
+            # 同一 Assessment 内の共有ノートとしても同期保持（他ビューでも参照・復元可能）
+            if "draft" in state or "shared_notes" in state:
+                note_src = state.get("shared_notes") if isinstance(state.get("shared_notes"), str) else clean_draft
+                bucket["shared_notes"] = redact_workspace_state(note_src)[:4000]
             bucket["updated_at"] = time.time()
             return deepcopy(bucket["views"][view_id])
+
+    def issue_confirmation_token(
+        self,
+        principal: str,
+        assessment_id: str,
+        *,
+        from_profile: str,
+        to_profile: str,
+        to_view: str,
+        to_assistance: str,
+        scope_fingerprint: str,
+    ) -> str:
+        """サーバー側で特定の権限昇格に厳密バインドした単回確認トークンを発行する。"""
+        now = time.time()
+        token = secrets.token_urlsafe(24)
+        with self._lock:
+            bucket = self._scope_bucket_locked(principal, assessment_id)
+            tokens: dict[str, dict[str, Any]] = bucket["_pending_tokens"]
+            # 期限切れ・上限超過を掃除
+            for k in [tk for tk, meta in tokens.items() if meta["expires_at"] <= now]:
+                tokens.pop(k, None)
+            while len(tokens) >= MAX_CONFIRMATION_TOKENS_PER_SCOPE:
+                oldest = min(tokens.keys(), key=lambda tk: tokens[tk]["issued_at"])
+                tokens.pop(oldest, None)
+            tokens[token] = {
+                "from_profile": from_profile,
+                "to_profile": to_profile,
+                "to_view": to_view,
+                "to_assistance": to_assistance,
+                "scope_fingerprint": scope_fingerprint,
+                "issued_at": now,
+                "expires_at": now + CONFIRMATION_TOKEN_TTL_SECONDS,
+            }
+            bucket["updated_at"] = now
+        return token
+
+    def consume_confirmation_token(
+        self,
+        principal: str,
+        assessment_id: str,
+        token: str,
+        *,
+        from_profile: str,
+        to_profile: str,
+        to_view: str,
+        to_assistance: str,
+        scope_fingerprint: str,
+    ) -> bool:
+        """確認トークンが完全一致・期限内・未使用のときだけ消費して True を返す。"""
+        if not isinstance(token, str) or not token.strip():
+            return False
+        now = time.time()
+        with self._lock:
+            bucket = self._scope_bucket_locked(principal, assessment_id)
+            tokens: dict[str, dict[str, Any]] = bucket["_pending_tokens"]
+            meta = tokens.get(token)
+            if not meta:
+                return False
+            if meta["expires_at"] <= now:
+                tokens.pop(token, None)
+                return False
+            matched = (
+                meta["from_profile"] == from_profile
+                and meta["to_profile"] == to_profile
+                and meta["to_view"] == to_view
+                and meta["to_assistance"] == to_assistance
+                and meta["scope_fingerprint"] == scope_fingerprint
+            )
+            if not matched:
+                return False
+            tokens.pop(token, None)
+            bucket["permission_grants"].append({
+                "from_profile": from_profile,
+                "to_profile": to_profile,
+                "to_view": to_view,
+                "to_assistance": to_assistance,
+                "scope_fingerprint": scope_fingerprint,
+                "confirmed_at": now,
+            })
+            if len(bucket["permission_grants"]) > 32:
+                bucket["permission_grants"] = bucket["permission_grants"][-32:]
+            bucket["updated_at"] = now
+            return True
 
     def set_active_mode(
         self,
@@ -1025,7 +1258,49 @@ class AssessmentWorkspaceStore:
             if profile is not None:
                 bucket["current_profile"] = profile
             bucket["updated_at"] = time.time()
-            return deepcopy(bucket)
+            return self._public_bucket(bucket)
+
+    def apply_migration(
+        self,
+        principal: str,
+        assessment_id: str,
+        *,
+        target_view: str,
+        target_assistance: str,
+        original_source_ref: str,
+        legacy_mode: str,
+    ) -> dict[str, Any]:
+        """表示状態のみ移行適用し、元の表示状態と不変ソース参照をロールバック用に記録する。"""
+        if target_view not in WORK_VIEW_IDS or target_assistance not in ASSISTANCE_MODE_IDS:
+            raise ValueError("invalid target display state")
+        if not original_source_ref:
+            raise ValueError("original_source_ref is required for rollbackable migration")
+        with self._lock:
+            bucket = self._scope_bucket_locked(principal, assessment_id)
+            bucket["migration_rollback"] = {
+                "previous_view": bucket["current_view"],
+                "previous_assistance": bucket["current_assistance"],
+                "original_source_ref": original_source_ref,
+                "legacy_mode": legacy_mode,
+                "applied_at": time.time(),
+            }
+            bucket["current_view"] = target_view
+            bucket["current_assistance"] = target_assistance
+            bucket["updated_at"] = time.time()
+            return self._public_bucket(bucket)
+
+    def rollback_migration(self, principal: str, assessment_id: str) -> tuple[bool, dict[str, Any], dict[str, Any] | None]:
+        """直前の移行適用を取り消し、元の表示状態へ戻す（元の実行設定ファイルは不変のまま）。"""
+        with self._lock:
+            bucket = self._scope_bucket_locked(principal, assessment_id)
+            record = bucket.get("migration_rollback")
+            if not isinstance(record, dict):
+                return False, self._public_bucket(bucket), None
+            bucket["current_view"] = record["previous_view"]
+            bucket["current_assistance"] = record["previous_assistance"]
+            bucket["migration_rollback"] = None
+            bucket["updated_at"] = time.time()
+            return True, self._public_bucket(bucket), deepcopy(record)
 
     def record_late_result(
         self,
@@ -1053,6 +1328,9 @@ class AssessmentWorkspaceStore:
         clean_payload = redact_workspace_state(dict(payload))
         key = (binding["origin_principal"], binding["origin_assessment_id"], binding["origin_scan_id"])
         with self._lock:
+            if key not in self._late_results and len(self._late_results) >= MAX_LATE_RESULT_BUCKETS:
+                oldest_key = next(iter(self._late_results))
+                self._late_results.pop(oldest_key, None)
             entries = self._late_results.setdefault(key, [])
             entries.append({
                 "origin_run_id": binding["origin_run_id"],
@@ -1060,6 +1338,8 @@ class AssessmentWorkspaceStore:
                 "payload": clean_payload,
                 "recorded_at": time.time(),
             })
+            if len(entries) > MAX_LATE_RESULTS_PER_ORIGIN:
+                del entries[:-MAX_LATE_RESULTS_PER_ORIGIN]
         return binding
 
     def get_origin_results(
@@ -1081,6 +1361,10 @@ __all__ = [
     "COPILOT_CONTRACT",
     "DEFAULT_WORKSPACE_CONFIG",
     "LEGACY_EXECUTION_MODES",
+    "MAX_ASSESSMENTS_PER_PRINCIPAL",
+    "MAX_FILTER_KEYS",
+    "MAX_SCROLL_TOP",
+    "MAX_SELECTION_KEYS",
     "PASSIVE_WORK_VIEWS",
     "TransitionEvaluation",
     "WORKSPACE_MODEL_VERSION",
@@ -1092,6 +1376,7 @@ __all__ = [
     "evaluate_assistance_combinations",
     "evaluate_llm_governance",
     "evaluate_view_transition",
+    "is_privilege_downgrade",
     "load_workspace_config",
     "preview_legacy_migration",
     "principal_digest",
