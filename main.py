@@ -3898,6 +3898,7 @@ async def run_serve(args):
         "openai_base_url": _CFG.get("openai_base_url", _llm_section.get("openai_base_url", "")),
         "role_models":  _CFG.get("role_models", _llm_section.get("models", {}) or {}),
         "llm_timeout_seconds": _CFG.get("llm_timeout_seconds", 30),
+        "llm_runtime": _CFG.get("llm_runtime", {}),
         **_llm_policy_kwargs({}),
     }
     config = uvicorn.Config(app=monitor.app, host=host, port=port, log_level="error")

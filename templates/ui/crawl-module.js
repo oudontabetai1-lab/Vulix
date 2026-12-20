@@ -892,6 +892,58 @@
       svgViewport.setAttribute('transform', `translate(${viewTx},${viewTy}) scale(${viewScale})`);
     }
 
+    // Advisor は設定参照と人間レビューだけを持ち、検査は起動しない。
+    function renderTasksWithAdvisor(mod, surface, data, opts) {
+      mod.renderTaskView(surface, data, opts);
+      const section = doc.createElement('section');
+      section.className = 'kt-card';
+      const heading = doc.createElement('h3');
+      heading.textContent = 'Advisor 提案・結果レビュー';
+      section.appendChild(heading);
+      surface.appendChild(section);
+      const base = initialScanId ? `/api/v1/scans/${encodeURIComponent(initialScanId)}` : '/api/v1/scan';
+      api.get(base + '/advisor-cards').then(res => {
+        if (!res.ok) { heading.textContent += '（取得できません）'; return; }
+        const result = res.data;
+        (result.cards || []).forEach(card => {
+          const details = doc.createElement('details');
+          const summary = doc.createElement('summary');
+          summary.textContent = `${card.check_id} / ${card.kind} / ${card.review_status}`;
+          const body = doc.createElement('pre');
+          body.style.whiteSpace = 'pre-wrap';
+          body.textContent = JSON.stringify(card, null, 2);
+          const link = doc.createElement('a');
+          link.href = '#/setup';
+          link.textContent = 'Scanner 設定を参照';
+          details.append(summary, body, link);
+          const actor = doc.createElement('input');
+          actor.placeholder = 'レビュー担当'; actor.setAttribute('aria-label', 'レビュー担当');
+          const reason = doc.createElement('input');
+          reason.placeholder = '理由'; reason.setAttribute('aria-label', 'レビュー理由');
+          details.append(actor, reason);
+          [['adopt', '採用'], ['hold', '保留'], ['reject', '棄却'], ['reanalyze', '再分析']].forEach(([action, label]) => {
+            const button = doc.createElement('button');
+            button.textContent = label;
+            button.disabled = !result.review_available;
+            button.addEventListener('click', async () => {
+              button.disabled = true;
+              const reply = await api.post(`${base}/advisor-cards/${encodeURIComponent(card.id)}/review`, {
+                action, actor: actor.value, reason: reason.value, version: card.version,
+              });
+              if (reply.ok) {
+                summary.textContent = `${card.check_id} / ${card.kind} / ${reply.data.review_status}`;
+                body.textContent = JSON.stringify(reply.data, null, 2);
+              } else { summary.textContent = `${card.check_id}: レビュー失敗 (${reply.status})`; }
+              button.disabled = false;
+            });
+            details.appendChild(button);
+          });
+          section.appendChild(details);
+        });
+        if (result.omitted) heading.textContent += `（上限により ${result.omitted} 件省略）`;
+      }).catch(() => { heading.textContent += '（取得できません）'; });
+    }
+
     // ── Helper: Load Knowledge / Task View (read-only) ──
     function renderCachedKnowledgeOrTask(mode, selectedKnowledgeId) {
       const ktMod = global.VulixKnowledgeTaskView;
@@ -909,7 +961,7 @@
       }
       if (mode === 'tasks' && currentTaskData && currentTaskScanId === scanKey) {
         hideBanner();
-        ktMod.renderTaskView(taskSurface, currentTaskData, {
+        renderTasksWithAdvisor(ktMod, taskSurface, currentTaskData, {
           document: doc,
           scanId: initialScanId,
           selectedTaskId: targetTaskId || '',
@@ -958,7 +1010,7 @@
         } else {
           currentTaskData = res.data;
           currentTaskScanId = scanKey;
-          ktMod.renderTaskView(targetSurface, currentTaskData, {
+          renderTasksWithAdvisor(ktMod, targetSurface, currentTaskData, {
             document: doc,
             scanId: initialScanId,
             selectedTaskId: targetTaskId || '',
