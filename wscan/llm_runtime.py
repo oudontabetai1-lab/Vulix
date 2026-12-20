@@ -79,6 +79,7 @@ class LLMRuntimeConfig:
     background_paused: bool = False
     preempt_background_for_manual: bool = True
     default_timeout_seconds: float = 30.0
+    estimated_request_seconds: float = 1.0
     max_retries: int = 2
     max_requests_per_minute: int = 30
     max_total_tokens: int = 200_000
@@ -108,6 +109,7 @@ class LLMRuntimeConfig:
             "background_paused": self.background_paused,
             "preempt_background_for_manual": self.preempt_background_for_manual,
             "default_timeout_seconds": self.default_timeout_seconds,
+            "estimated_request_seconds": self.estimated_request_seconds,
             "max_retries": self.max_retries,
             "max_requests_per_minute": self.max_requests_per_minute,
             "max_total_tokens": self.max_total_tokens,
@@ -217,6 +219,7 @@ def runtime_config_from_mapping(raw: Optional[Mapping[str, Any]] = None) -> LLMR
         background_paused=_parse_bool(section.get("background_paused"), False),
         preempt_background_for_manual=_parse_bool(section.get("preempt_background_for_manual"), True),
         default_timeout_seconds=_parse_float(section.get("default_timeout_seconds"), 30.0, minimum=0.0, exclusive_min=True),
+        estimated_request_seconds=_parse_float(section.get("estimated_request_seconds"), 1.0, minimum=0.0),
         max_retries=_parse_int(section.get("max_retries"), 2, minimum=0),
         max_requests_per_minute=_parse_int(section.get("max_requests_per_minute"), 30, minimum=0),
         max_total_tokens=_parse_int(section.get("max_total_tokens"), 200_000, minimum=0),
@@ -261,6 +264,17 @@ class UsageTotals:
             elapsed_seconds=round(self.elapsed_seconds + max(0.0, float(elapsed_seconds)), 6),
         )
 
+    def add(self, other: "UsageTotals") -> "UsageTotals":
+        """2 つの利用量合計（確定済み＋予約中など）を加算する（純粋）。"""
+        return UsageTotals(
+            requests=self.requests + other.requests,
+            input_tokens=self.input_tokens + other.input_tokens,
+            output_tokens=self.output_tokens + other.output_tokens,
+            total_tokens=self.total_tokens + other.total_tokens,
+            cost_usd=round(self.cost_usd + other.cost_usd, 8),
+            elapsed_seconds=round(self.elapsed_seconds + other.elapsed_seconds, 6),
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "requests": self.requests,
@@ -270,6 +284,45 @@ class UsageTotals:
             "cost_usd": round(self.cost_usd, 8),
             "elapsed_seconds": round(self.elapsed_seconds, 6),
         }
+
+
+@dataclass(frozen=True)
+class BudgetReservation:
+    """await 前に原子的に確保する予算予約（応答後に精算または解放する）。"""
+
+    reservation_id: str
+    job_id: str
+    provider: str
+    model: str
+    input_tokens: int
+    output_tokens: int
+    cost_usd: float
+    elapsed_seconds: float
+    reserved_at: float
+
+    @property
+    def total_tokens(self) -> int:
+        return self.input_tokens + self.output_tokens
+
+
+def aggregate_reservations(
+    reservations: Iterable[BudgetReservation],
+    *,
+    model: Optional[str] = None,
+) -> UsageTotals:
+    """有効な予約一覧からグローバルまたはモデル別の予約合計を算出する（純粋）。"""
+    total = UsageTotals()
+    for res in reservations:
+        if model is not None and res.model != model:
+            continue
+        total = total.with_delta(
+            requests=1,
+            input_tokens=res.input_tokens,
+            output_tokens=res.output_tokens,
+            cost_usd=res.cost_usd,
+            elapsed_seconds=res.elapsed_seconds,
+        )
+    return total
 
 
 @dataclass(frozen=True)
@@ -343,8 +396,15 @@ def evaluate_budget(
     model_recent_timestamps: Sequence[float],
     now: float,
     window_seconds: float = 60.0,
+    estimated_elapsed_seconds: float = 0.0,
+    global_reserved: UsageTotals = UsageTotals(),
+    model_reserved: UsageTotals = UsageTotals(),
 ) -> BudgetDecision:
-    """グローバルおよびモデル別の予算・レート・バックグラウンド状態を純粋に判定する。"""
+    """グローバルおよびモデル別の予算・レート・バックグラウンド状態を純粋に判定する。
+
+    確定済み利用量と実行中予約（global_reserved / model_reserved）の合算に対して
+    今回の見積り（トークン・コスト・時間・レート）が収まるかを判定する。
+    """
     if not config.enabled:
         return BudgetDecision(False, "omit", "runtime_disabled", scope="global", model=model)
     if is_background and not config.background_enabled:
@@ -356,35 +416,45 @@ def evaluate_budget(
     est_out = max(0, int(estimated_output_tokens))
     est_tokens = est_in + est_out
     est_cost = estimate_cost_usd(provider, model, est_in, est_out, config)
+    est_time = max(0.0, float(estimated_elapsed_seconds))
+
+    eff_global = global_usage.add(global_reserved)
+    eff_model = model_usage.add(model_reserved)
 
     # 1. グローバル累積上限（トークン・コスト・時間）
     if config.max_total_tokens > 0 and (
-        global_usage.total_tokens >= config.max_total_tokens
-        or (global_usage.total_tokens + est_tokens) > config.max_total_tokens
+        eff_global.total_tokens >= config.max_total_tokens
+        or (eff_global.total_tokens + est_tokens) > config.max_total_tokens
     ):
         return BudgetDecision(False, "omit", "token_budget_exceeded", scope="global", model=model)
     if config.max_cost_usd > 0 and (
-        global_usage.cost_usd >= config.max_cost_usd - 1e-12
-        or (global_usage.cost_usd + est_cost) > config.max_cost_usd + 1e-12
+        eff_global.cost_usd >= config.max_cost_usd - 1e-12
+        or (eff_global.cost_usd + est_cost) > config.max_cost_usd + 1e-12
     ):
         return BudgetDecision(False, "omit", "cost_budget_exceeded", scope="global", model=model)
-    if config.max_total_time_seconds > 0 and global_usage.elapsed_seconds >= config.max_total_time_seconds:
+    if config.max_total_time_seconds > 0 and (
+        eff_global.elapsed_seconds >= config.max_total_time_seconds - 1e-9
+        or (eff_global.elapsed_seconds + est_time) > config.max_total_time_seconds + 1e-9
+    ):
         return BudgetDecision(False, "omit", "time_budget_exceeded", scope="global", model=model)
 
     # 2. モデル別累積上限
     mb = config.get_model_budget(model)
     if mb is not None:
         if mb.max_total_tokens is not None and mb.max_total_tokens > 0 and (
-            model_usage.total_tokens >= mb.max_total_tokens
-            or (model_usage.total_tokens + est_tokens) > mb.max_total_tokens
+            eff_model.total_tokens >= mb.max_total_tokens
+            or (eff_model.total_tokens + est_tokens) > mb.max_total_tokens
         ):
             return BudgetDecision(False, "omit", "model_token_budget_exceeded", scope="model", model=model)
         if mb.max_cost_usd is not None and mb.max_cost_usd > 0 and (
-            model_usage.cost_usd >= mb.max_cost_usd - 1e-12
-            or (model_usage.cost_usd + est_cost) > mb.max_cost_usd + 1e-12
+            eff_model.cost_usd >= mb.max_cost_usd - 1e-12
+            or (eff_model.cost_usd + est_cost) > mb.max_cost_usd + 1e-12
         ):
             return BudgetDecision(False, "omit", "model_cost_budget_exceeded", scope="model", model=model)
-        if mb.max_total_time_seconds is not None and mb.max_total_time_seconds > 0 and model_usage.elapsed_seconds >= mb.max_total_time_seconds:
+        if mb.max_total_time_seconds is not None and mb.max_total_time_seconds > 0 and (
+            eff_model.elapsed_seconds >= mb.max_total_time_seconds - 1e-9
+            or (eff_model.elapsed_seconds + est_time) > mb.max_total_time_seconds + 1e-9
+        ):
             return BudgetDecision(False, "omit", "model_time_budget_exceeded", scope="model", model=model)
 
     # 3. グローバルレート上限（スライディングウィンドウ）
@@ -724,6 +794,8 @@ class AnalysisJobSpec:
     temperature: float = 0.2
     timeout_seconds: Optional[float] = None
     max_retries: Optional[int] = None
+    estimated_output_tokens: Optional[int] = None
+    estimated_elapsed_seconds: Optional[float] = None
     on_complete: Optional[Callable[["AnalysisRecord"], None]] = None
 
 
@@ -881,6 +953,8 @@ def build_runtime_snapshot(
     counters: Mapping[str, int],
     results: Sequence[AnalysisRecord],
     preserved_evidence_count: int,
+    reserved_global: UsageTotals = UsageTotals(),
+    reserved_by_model: Optional[Mapping[str, UsageTotals]] = None,
 ) -> dict[str, Any]:
     """UI/API 露出に依存しない純粋な非秘匿ランタイムスナップショットを構築する。"""
     return {
@@ -901,6 +975,11 @@ def build_runtime_snapshot(
             "by_model": {
                 model: usage.to_dict()
                 for model, usage in sorted(model_usage.items())
+            },
+            "reserved_global": reserved_global.to_dict(),
+            "reserved_by_model": {
+                model: usage.to_dict()
+                for model, usage in sorted((reserved_by_model or {}).items())
             },
         },
         "counters": {str(k): int(v) for k, v in sorted(counters.items())},
@@ -954,6 +1033,8 @@ class LLMAnalysisRuntime:
         self._model_usage: dict[str, UsageTotals] = {}
         self._global_timestamps: list[float] = []
         self._model_timestamps: dict[str, list[float]] = {}
+        self._active_reservations: dict[str, BudgetReservation] = {}
+        self._reservation_ids = count(1)
         self._audit_events: deque[dict[str, Any]] = deque(maxlen=self._audit_limit)
         self._counters: dict[str, int] = {
             "submitted": 0,
@@ -1153,6 +1234,100 @@ class LLMAnalysisRuntime:
                 pass
         return record
 
+    def _try_reserve_budget(
+        self,
+        *,
+        job_id: str,
+        is_background: bool,
+        provider: str,
+        model: str,
+        estimated_input_tokens: int,
+        estimated_output_tokens: int,
+        estimated_elapsed_seconds: float,
+        now: float,
+    ) -> BudgetReservation | BudgetDecision:
+        """await の前にグローバル・モデル別の予算とレート枠を原子的に予約する（同期・非中断）。"""
+        active = tuple(self._active_reservations.values())
+        global_reserved = aggregate_reservations(active)
+        model_reserved = aggregate_reservations(active, model=model)
+        global_ts = [*self._global_timestamps, *(r.reserved_at for r in active)]
+        model_ts = [
+            *self._model_timestamps.get(model, ()),
+            *(r.reserved_at for r in active if r.model == model),
+        ]
+        decision = evaluate_budget(
+            config=self._config,
+            is_background=is_background,
+            provider=provider,
+            model=model,
+            estimated_input_tokens=estimated_input_tokens,
+            estimated_output_tokens=estimated_output_tokens,
+            global_usage=self._global_usage,
+            model_usage=self._model_usage.get(model, UsageTotals()),
+            global_recent_timestamps=global_ts,
+            model_recent_timestamps=model_ts,
+            now=now,
+            estimated_elapsed_seconds=estimated_elapsed_seconds,
+            global_reserved=global_reserved,
+            model_reserved=model_reserved,
+        )
+        if not decision.allowed:
+            return decision
+        est_in = max(0, int(estimated_input_tokens))
+        est_out = max(0, int(estimated_output_tokens))
+        est_cost = estimate_cost_usd(provider, model, est_in, est_out, self._config)
+        est_time = max(0.0, float(estimated_elapsed_seconds))
+        reservation = BudgetReservation(
+            reservation_id=f"rsv-{next(self._reservation_ids)}",
+            job_id=job_id,
+            provider=provider,
+            model=model,
+            input_tokens=est_in,
+            output_tokens=est_out,
+            cost_usd=est_cost,
+            elapsed_seconds=est_time,
+            reserved_at=float(now),
+        )
+        self._active_reservations[reservation.reservation_id] = reservation
+        return reservation
+
+    def _settle_reservation(
+        self,
+        reservation: BudgetReservation,
+        *,
+        actual_input_tokens: int,
+        actual_output_tokens: int,
+        actual_elapsed_seconds: float,
+        finished_at: float,
+    ) -> float:
+        """予約を解放しつつ実績のトークン・コスト・時間・レートを確定反映する（冪等）。"""
+        popped = self._active_reservations.pop(reservation.reservation_id, None)
+        if popped is None:
+            return 0.0
+        return self._record_usage(
+            provider=popped.provider,
+            model=popped.model,
+            input_tokens=actual_input_tokens,
+            output_tokens=actual_output_tokens,
+            elapsed_seconds=actual_elapsed_seconds,
+            now=finished_at,
+            rate_timestamp=popped.reserved_at,
+        )
+
+    def _release_reservation(self, reservation: BudgetReservation) -> bool:
+        """失敗・timeout・cancel・blocked 時に予約を解放して残予算を戻す（冪等）。"""
+        return self._active_reservations.pop(reservation.reservation_id, None) is not None
+
+    def _release_reservations_for_job(self, job_id: str) -> int:
+        """指定ジョブに紐づく有効な予算予約を即座にすべて解放する（cancel 用）。"""
+        to_remove = [
+            rid for rid, res in self._active_reservations.items()
+            if res.job_id == job_id
+        ]
+        for rid in to_remove:
+            self._active_reservations.pop(rid, None)
+        return len(to_remove)
+
     def _record_usage(
         self,
         *,
@@ -1162,6 +1337,7 @@ class LLMAnalysisRuntime:
         output_tokens: int,
         elapsed_seconds: float,
         now: float,
+        rate_timestamp: Optional[float] = None,
     ) -> float:
         cost = estimate_cost_usd(provider, model, input_tokens, output_tokens, self._config)
         self._global_usage = self._global_usage.with_delta(
@@ -1179,10 +1355,11 @@ class LLMAnalysisRuntime:
             cost_usd=cost,
             elapsed_seconds=elapsed_seconds,
         )
+        ts = float(now if rate_timestamp is None else rate_timestamp)
         self._global_timestamps = list(prune_rate_window(self._global_timestamps, now))
-        self._global_timestamps.append(now)
+        self._global_timestamps.append(ts)
         prev_ts = prune_rate_window(self._model_timestamps.get(model, ()), now)
-        self._model_timestamps[model] = [*prev_ts, now]
+        self._model_timestamps[model] = [*prev_ts, ts]
         return cost
 
     def _log_llm_call_if_missing(
@@ -1572,12 +1749,14 @@ class LLMAnalysisRuntime:
             res = self.queue.cancel(job_id, allow_running=True, reason=reason)
             if not res.accepted:
                 return res
+            self._release_reservations_for_job(job_id)
             if task is not None and not task.done():
                 task.cancel()
         else:
             res = self.queue.cancel(job_id, reason=reason)
             if not res.accepted:
                 return res
+            self._release_reservations_for_job(job_id)
 
         self._counters["cancelled"] += 1
         spec = self._specs.get(job_id)
@@ -1784,22 +1963,6 @@ class LLMAnalysisRuntime:
         async def _run() -> None:
             while True:
                 self.dispatch_available()
-                if not self._running_tasks:
-                    # まだ手動ジョブや許可されたバックグラウンドジョブが QUEUED なら再ディスパッチ
-                    can_run, allow_bg = self._can_dispatch_more()
-                    if not can_run:
-                        break
-                    next_job = self.queue.dequeue(
-                        background_paused=self._config.background_paused,
-                        allow_background=allow_bg,
-                    )
-                    if next_job is None:
-                        break
-                    task = asyncio.create_task(self._execute_job(next_job))
-                    self._running_tasks[next_job.id] = task
-                    if next_job.background:
-                        self._running_background_ids.add(next_job.id)
-                    task.add_done_callback(lambda _t, jid=next_job.id: self._on_task_done(jid))
                 tasks = list(self._running_tasks.values())
                 if not tasks:
                     break
@@ -1952,24 +2115,31 @@ class LLMAnalysisRuntime:
 
                     sanitized_prompt = egress.sanitized_prompt
 
-                    # 3. 予算・レート・時間・モデル別上限チェック（送信前に判定）
+                    # 3. 予算・レート・時間・モデル別上限を await 前に原子的に予約する
                     now = float(self._clock())
                     est_in = estimate_tokens(sanitized_prompt)
-                    # 保守的見積り: 送信前には入力トークンで判定し、応答後に実出力トークンを加算
-                    budget = evaluate_budget(
-                        config=self._config,
+                    est_out = (
+                        max(0, int(spec.estimated_output_tokens))
+                        if spec.estimated_output_tokens is not None
+                        else max(0, int(spec.max_tokens))
+                    )
+                    est_time = (
+                        max(0.0, float(spec.estimated_elapsed_seconds))
+                        if spec.estimated_elapsed_seconds is not None
+                        else min(float(timeout_seconds), float(self._config.estimated_request_seconds))
+                    )
+                    reserved = self._try_reserve_budget(
+                        job_id=job.id,
                         is_background=job.background,
                         provider=provider,
                         model=model,
                         estimated_input_tokens=est_in,
-                        estimated_output_tokens=0,
-                        global_usage=self._global_usage,
-                        model_usage=self._model_usage.get(model, UsageTotals()),
-                        global_recent_timestamps=self._global_timestamps,
-                        model_recent_timestamps=self._model_timestamps.get(model, ()),
+                        estimated_output_tokens=est_out,
+                        estimated_elapsed_seconds=est_time,
                         now=now,
                     )
-                    if not budget.allowed:
+                    if isinstance(reserved, BudgetDecision):
+                        budget = reserved
                         if budget.disposition == "defer":
                             rec = self._save_result(
                                 job_id=job.id, spec=spec, status="deferred", reason=budget.reason,
@@ -1978,11 +2148,11 @@ class LLMAnalysisRuntime:
                                 output_tokens=total_output_tokens, cost_usd=total_cost,
                                 elapsed_seconds=total_elapsed,
                             )
-                            self.queue.defer(
+                            if self.queue.defer(
                                 job.id, reason=budget.reason, retryable=True,
                                 result_id=rec.result_id, model=model,
-                            )
-                            self._counters["deferred"] += 1
+                            ).accepted:
+                                self._counters["deferred"] += 1
                             self._record_audit(
                                 "job_deferred", job_id=job.id, kind=job.kind,
                                 subject_id=job.subject_id, subject_version=job.subject_version,
@@ -1997,11 +2167,11 @@ class LLMAnalysisRuntime:
                                 output_tokens=total_output_tokens, cost_usd=total_cost,
                                 elapsed_seconds=total_elapsed,
                             )
-                            self.queue.omit(
+                            if self.queue.omit(
                                 job.id, reason=budget.reason,
                                 result_id=rec.result_id, model=model,
-                            )
-                            self._counters["omitted"] += 1
+                            ).accepted:
+                                self._counters["omitted"] += 1
                             self._record_audit(
                                 "job_omitted", job_id=job.id, kind=job.kind,
                                 subject_id=job.subject_id, subject_version=job.subject_version,
@@ -2010,7 +2180,7 @@ class LLMAnalysisRuntime:
                             )
                         return
 
-                    # 4. complete_text 経由で 1 回実行（タイムアウト・例外保護）
+                    # 4. complete_text 経由で 1 回実行（タイムアウト・例外・キャンセル時は必ず予約を解放/精算）
                     logger = getattr(self.pg, "request_logger", None)
                     before_log_count = getattr(logger, "llm_call_count", None) if logger is not None else None
                     complete_callable = self._complete_fn or llm_client.complete_text
@@ -2020,63 +2190,84 @@ class LLMAnalysisRuntime:
                     prompt_for_call = (
                         spec.prompt if complete_callable is _REAL_COMPLETE_TEXT else sanitized_prompt
                     )
-                    started = float(self._clock())
+                    started = now
                     text: Optional[str] = None
                     status: str = "transient"
                     is_timeout = False
                     exc_type: Optional[str] = None
+                    reservation_finalized = False
 
                     try:
-                        raw_res = await asyncio.wait_for(
-                            complete_callable(
-                                self.pg,
-                                prompt_for_call,
-                                max_tokens=spec.max_tokens,
-                                temperature=spec.temperature,
+                        try:
+                            raw_res = await asyncio.wait_for(
+                                complete_callable(
+                                    self.pg,
+                                    prompt_for_call,
+                                    max_tokens=spec.max_tokens,
+                                    temperature=spec.temperature,
+                                    timeout=timeout_seconds,
+                                    retries=0,
+                                    return_status=True,
+                                    caller=caller,
+                                    prompt_template_version=spec.prompt_template_version or caller,
+                                    evidence=evidence_summary,
+                                ),
                                 timeout=timeout_seconds,
-                                retries=0,
-                                return_status=True,
-                                caller=caller,
-                                prompt_template_version=spec.prompt_template_version or caller,
-                                evidence=evidence_summary,
-                            ),
-                            timeout=timeout_seconds,
-                        )
-                        if isinstance(raw_res, tuple) and len(raw_res) == 2:
-                            text, status = raw_res[0], str(raw_res[1])
-                        else:
-                            text = raw_res if isinstance(raw_res, str) else None
-                            status = "ok" if (text and text.strip()) else "empty"
-                    except asyncio.TimeoutError:
-                        is_timeout = True
-                        status = "transient"
-                        exc_type = "TimeoutError"
-                        self._counters["timeouts"] += 1
-                        wave_errors = getattr(self.pg, "wave_errors", None)
-                        if isinstance(wave_errors, list):
-                            wave_errors.append(f"llm_timeout:{caller}:{role or provider}")
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        status = "transient" if llm_client.is_retryable(exc) else "permanent"
-                        exc_type = type(exc).__name__
+                            )
+                            if isinstance(raw_res, tuple) and len(raw_res) == 2:
+                                text, status = raw_res[0], str(raw_res[1])
+                            else:
+                                text = raw_res if isinstance(raw_res, str) else None
+                                status = "ok" if (text and text.strip()) else "empty"
+                        except asyncio.TimeoutError:
+                            is_timeout = True
+                            status = "transient"
+                            exc_type = "TimeoutError"
+                            self._counters["timeouts"] += 1
+                            wave_errors = getattr(self.pg, "wave_errors", None)
+                            if isinstance(wave_errors, list):
+                                wave_errors.append(f"llm_timeout:{caller}:{role or provider}")
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            status = "transient" if llm_client.is_retryable(exc) else "permanent"
+                            exc_type = type(exc).__name__
 
-                    finished = float(self._clock())
-                    elapsed = max(0.0, finished - started)
-                    in_toks = est_in
-                    out_toks = estimate_tokens(text) if (status == "ok" and isinstance(text, str)) else 0
-                    attempt_cost = self._record_usage(
-                        provider=provider,
-                        model=model,
-                        input_tokens=in_toks,
-                        output_tokens=out_toks,
-                        elapsed_seconds=elapsed,
-                        now=finished,
-                    )
-                    total_input_tokens += in_toks
-                    total_output_tokens += out_toks
-                    total_cost = round(total_cost + attempt_cost, 8)
-                    total_elapsed = round(total_elapsed + elapsed, 6)
+                        finished = float(self._clock())
+                        elapsed = max(0.0, finished - started)
+
+                        # await 中に外部から cancel() されていた場合、予約を解放してキャンセル状態を上書きしない
+                        after_await = self.queue.get(job.id)
+                        if after_await is None or after_await.state is not JobState.RUNNING:
+                            self._release_reservation(reserved)
+                            reservation_finalized = True
+                            return
+
+                        if status == "ok":
+                            in_toks = est_in
+                            out_toks = estimate_tokens(text) if isinstance(text, str) else 0
+                            attempt_cost = self._settle_reservation(
+                                reserved,
+                                actual_input_tokens=in_toks,
+                                actual_output_tokens=out_toks,
+                                actual_elapsed_seconds=elapsed,
+                                finished_at=finished,
+                            )
+                            reservation_finalized = True
+                            total_input_tokens += in_toks
+                            total_output_tokens += out_toks
+                            total_cost = round(total_cost + attempt_cost, 8)
+                            total_elapsed = round(total_elapsed + elapsed, 6)
+                        else:
+                            # 失敗・timeout・blocked・empty・unavailable・permanent は予約を解放して残予算を戻す
+                            self._release_reservation(reserved)
+                            reservation_finalized = True
+                            in_toks = 0
+                            out_toks = 0
+                            attempt_cost = 0.0
+                    finally:
+                        if not reservation_finalized:
+                            self._release_reservation(reserved)
 
                     # complete_text 自身が llm_calls.jsonl へ書かなかった場合（fake / timeout 等）も確実に監査
                     self._log_llm_call_if_missing(
@@ -2329,7 +2520,19 @@ class LLMAnalysisRuntime:
     def snapshot(self) -> dict[str, Any]:
         """UI/API 非依存の純粋な状態スナップショットを返す。"""
         now = float(self._clock())
-        recent_global = len(prune_rate_window(self._global_timestamps, now))
+        active = tuple(self._active_reservations.values())
+        recent_global = len(
+            prune_rate_window(
+                [*self._global_timestamps, *(r.reserved_at for r in active)],
+                now,
+            )
+        )
+        reserved_global = aggregate_reservations(active)
+        reserved_models = sorted({r.model for r in active if r.model})
+        reserved_by_model = {
+            m: aggregate_reservations(active, model=m)
+            for m in reserved_models
+        }
         unavail_keys = getattr(self.pg, "_llm_unavailable_keys", set()) if self.pg is not None else set()
         unavailable_models = [
             key[2] for key in unavail_keys
@@ -2358,4 +2561,6 @@ class LLMAnalysisRuntime:
             counters=self._counters,
             results=recent_results,
             preserved_evidence_count=self.evidence_store.count(),
+            reserved_global=reserved_global,
+            reserved_by_model=reserved_by_model,
         )

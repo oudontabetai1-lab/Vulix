@@ -168,6 +168,7 @@ llm:
     background_paused: false
     preempt_background_for_manual: true
     default_timeout_seconds: 30.0
+    estimated_request_seconds: 1.0
     max_retries: 2
     max_requests_per_minute: 30
     max_total_tokens: 200000

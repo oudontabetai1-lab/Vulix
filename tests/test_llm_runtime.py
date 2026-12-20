@@ -17,11 +17,13 @@ from wscan import llm_client
 from wscan.llm_jobs import JobKind, JobPriority, JobState
 from wscan.llm_runtime import (
     AnalysisJobSpec,
+    BudgetReservation,
     LLMAnalysisRuntime,
     LLMRuntimeConfig,
     ModelBudget,
     OUTPUT_SCHEMAS,
     UsageTotals,
+    aggregate_reservations,
     classify_completion_status,
     estimate_cost_usd,
     estimate_tokens,
@@ -739,25 +741,25 @@ def test_fixture_rate_limit_budget_exceedance_and_model_switch_recovery(tmp_path
         max_cost_usd=0.05,
         max_total_time_seconds=60.0,
         model_budgets=(
-            ("model-a", ModelBudget(max_cost_usd=0.01, input_cost_per_1k=0.5, output_cost_per_1k=0.5)),
+            ("model-a", ModelBudget(max_cost_usd=0.025, input_cost_per_1k=0.5, output_cost_per_1k=0.5)),
             ("model-b", ModelBudget(max_cost_usd=0.04, input_cost_per_1k=0.1, output_cost_per_1k=0.1)),
         ),
     )
     runtime = LLMAnalysisRuntime(pg, config=cfg, clock=clock, sleeper=clock.sleep, complete_fn=fake_complete)
 
-    # 1. model-a で 1 件実行するとコスト上限 0.01 USD を消費する（40 文字プロンプト＋応答で >0.01）
+    # 1. model-a で 1 件実行すると残予算が次の見積りコスト (0.02) を下回り、2 件目は省略される
     s1 = runtime.submit(AnalysisJobSpec(
         kind=JobKind.PAGE_SUMMARY, subject_id="p1", subject_version="v1",
-        prompt="X" * 80, evidence_refs=("cap-1",),
+        prompt="X" * 80, max_tokens=20, evidence_refs=("cap-1",),
     ))
     s2 = runtime.submit(AnalysisJobSpec(
         kind=JobKind.PAGE_SUMMARY, subject_id="p2", subject_version="v1",
-        prompt="Y" * 80, evidence_refs=("cap-2",),
+        prompt="Y" * 80, max_tokens=20, evidence_refs=("cap-2",),
     ))
     asyncio.run(runtime.drain())
     r1 = runtime.get_job_result(s1.job_id)
     r2 = runtime.get_job_result(s2.job_id)
-    assert r1.status == "succeeded" and r1.cost_usd > 0.01
+    assert r1.status == "succeeded" and 0.01 < r1.cost_usd <= 0.025
     assert r2.status == "omitted" and r2.reason == "model_cost_budget_exceeded"
     assert runtime.evidence_store.get("page_summary", "p2", "v1")["evidence_refs"] == ["cap-2"]
 
@@ -765,12 +767,12 @@ def test_fixture_rate_limit_budget_exceedance_and_model_switch_recovery(tmp_path
     runtime.reconfigure(role_models={"page_analysis": "model-b"})
     s3 = runtime.submit(AnalysisJobSpec(
         kind=JobKind.PAGE_SUMMARY, subject_id="p2", subject_version="v1",
-        prompt="Y" * 80, evidence_refs=("cap-2",),
+        prompt="Y" * 80, max_tokens=20, evidence_refs=("cap-2",),
     ))
     # 3. 同一 60 秒窓で 3 回目のリクエストはグローバルレート上限 (2/min) で DEFERRED
     s4 = runtime.submit(AnalysisJobSpec(
         kind=JobKind.PAGE_SUMMARY, subject_id="p3", subject_version="v1",
-        prompt="Z" * 80, evidence_refs=("cap-3",),
+        prompt="Z" * 80, max_tokens=20, evidence_refs=("cap-3",),
     ))
     asyncio.run(runtime.drain())
     assert runtime.get_job_result(s3.job_id).status == "succeeded"
@@ -1003,3 +1005,286 @@ def test_fixture_dispatcher_lifecycle_resume_and_time_token_budgets(tmp_path):
     assert snap["counters"]["omitted"] == 1
     assert "queue" in snap and "limits" in snap and "results" in snap
     assert serialized
+
+
+# ── 4. 同時 dispatch の予算予約競合・精算・解放フィクスチャ ──────────────
+
+def test_pure_reservation_aggregation_and_evaluate_budget():
+    reservations = (
+        BudgetReservation("r1", "job-1", "openai", "m1", 20, 80, 0.02, 2.0, 100.0),
+        BudgetReservation("r2", "job-2", "openai", "m2", 10, 40, 0.01, 1.0, 100.0),
+    )
+    g_res = aggregate_reservations(reservations)
+    m1_res = aggregate_reservations(reservations, model="m1")
+    assert g_res.requests == 2 and g_res.total_tokens == 150
+    assert g_res.cost_usd == pytest.approx(0.03) and g_res.elapsed_seconds == pytest.approx(3.0)
+    assert m1_res.requests == 1 and m1_res.total_tokens == 100
+
+    cfg = LLMRuntimeConfig(
+        max_total_tokens=200,
+        max_cost_usd=0.04,
+        max_total_time_seconds=4.0,
+        default_input_cost_per_1k=0.1,
+        default_output_cost_per_1k=0.1,
+    )
+    # 予約分と合算すると時間上限 (3.0 + 2.0 > 4.0) に達するため拒否される
+    d_time = evaluate_budget(
+        config=cfg, is_background=True, provider="openai", model="m1",
+        estimated_input_tokens=10, estimated_output_tokens=10,
+        estimated_elapsed_seconds=2.0,
+        global_usage=UsageTotals(), model_usage=UsageTotals(),
+        global_reserved=g_res, model_reserved=m1_res,
+        global_recent_timestamps=(), model_recent_timestamps=(), now=100.0,
+    )
+    assert not d_time.allowed and d_time.reason == "time_budget_exceeded"
+
+
+@pytest.mark.parametrize(
+    ("dimension", "scope", "expected_reason", "release_mode"),
+    [
+        ("cost", "global", "cost_budget_exceeded", "cancel"),
+        ("cost", "model", "model_cost_budget_exceeded", "transient"),
+        ("tokens", "global", "token_budget_exceeded", "blocked"),
+        ("tokens", "model", "model_token_budget_exceeded", "cancel"),
+        ("time", "global", "time_budget_exceeded", "timeout"),
+        ("time", "model", "model_time_budget_exceeded", "transient"),
+        ("rate", "global", "rate_limit_exceeded", "cancel"),
+        ("rate", "model", "model_rate_limit_exceeded", "blocked"),
+    ],
+)
+def test_fixture_concurrent_dispatch_atomic_budget_reservation_and_release(
+    tmp_path, dimension, scope, expected_reason, release_mode,
+):
+    """予算が N=2 件分のとき N+3=5 件を同時 dispatch しても送信は 2 件以下、解放後に再び使える。"""
+    clock = FakeClock(start=2000.0)
+    pg = _make_pg(
+        tmp_path,
+        provider="openai",
+        openai_model="m-race",
+        role_models={"page_analysis": "m-race"},
+        send_policy="external_explicit",
+        allow_external_llm=True,
+        openai_api_key="sk-fake-race-key-1234567890",
+    )
+
+    # 各ジョブ見積り: prompt 80 文字 (20 tok) + max_tokens 80 = 100 tok, 単価 $0.20/1k -> $0.02, 時間 2.0s
+    mb_kwargs: dict[str, Any] = {"input_cost_per_1k": 0.2, "output_cost_per_1k": 0.2}
+    cfg_kwargs: dict[str, Any] = {
+        "max_concurrency": 5,
+        "background_concurrency": 5,
+        "max_retries": 0,
+        "estimated_request_seconds": 2.0,
+        "default_timeout_seconds": 10.0,
+        "max_requests_per_minute": 100,
+        "max_total_tokens": 100_000,
+        "max_cost_usd": 10.0,
+        "max_total_time_seconds": 100.0,
+    }
+    if dimension == "cost":
+        if scope == "global":
+            cfg_kwargs["max_cost_usd"] = 0.04  # N=2 件分 (2 * 0.02)
+        else:
+            mb_kwargs["max_cost_usd"] = 0.04
+    elif dimension == "tokens":
+        if scope == "global":
+            cfg_kwargs["max_total_tokens"] = 200  # N=2 件分 (2 * 100)
+        else:
+            mb_kwargs["max_total_tokens"] = 200
+    elif dimension == "time":
+        if scope == "global":
+            cfg_kwargs["max_total_time_seconds"] = 4.0  # N=2 件分 (2 * 2.0)
+        else:
+            mb_kwargs["max_total_time_seconds"] = 4.0
+    elif dimension == "rate":
+        if scope == "global":
+            cfg_kwargs["max_requests_per_minute"] = 2  # N=2 件分
+        else:
+            mb_kwargs["max_requests_per_minute"] = 2
+
+    cfg = LLMRuntimeConfig(
+        **cfg_kwargs,
+        model_budgets=(("m-race", ModelBudget(**mb_kwargs)),),
+    )
+
+    sent_prompts: list[str] = []
+    two_in_flight = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def fake_complete(_pg, prompt, **kwargs):
+        idx = len(sent_prompts)
+        sent_prompts.append(prompt)
+        if len(sent_prompts) == 2:
+            two_in_flight.set()
+        if idx == 0 and release_mode == "timeout":
+            await asyncio.sleep(5.0)
+            return '{"summary": "late", "hypotheses": ["h"]}', "ok"
+        if idx < 2:
+            await gate.wait()
+        if idx == 0:
+            if release_mode == "transient":
+                return None, "transient"
+            if release_mode == "blocked":
+                return None, "blocked"
+        # 実績は予約より小さい（応答 10 tok, 経過 0.5s）
+        clock.advance(0.5)
+        return '{"summary": "OK", "hypotheses": ["h"]}', "ok"
+
+    runtime = LLMAnalysisRuntime(pg, config=cfg, clock=clock, sleeper=clock.sleep, complete_fn=fake_complete)
+
+    async def scenario():
+        # N+3 = 5 件を同時に投入して一斉 dispatch
+        subs = [
+            runtime.submit(AnalysisJobSpec(
+                kind=JobKind.PAGE_SUMMARY,
+                subject_id=f"p-{i}",
+                subject_version="v1",
+                prompt=f"P{i}-" + ("A" * 77),
+                max_tokens=80,
+                timeout_seconds=(0.02 if (i == 0 and release_mode == "timeout") else 10.0),
+                evidence_refs=(f"cap-{i}",),
+            ))
+            for i in range(5)
+        ]
+        assert all(s.accepted for s in subs)
+
+        runtime.dispatch_available()
+        await asyncio.wait_for(two_in_flight.wait(), timeout=2.0)
+        # 残り 3 件のタスクが予算予約チェックで即座に省略/保留されるまで 1 tick 進める
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+        # 上限 N=2 を超えて送信されていないこと
+        assert len(sent_prompts) == 2
+        overflow_records = [runtime.get_job_result(s.job_id) for s in subs[2:]]
+        assert all(rec is not None and rec.reason == expected_reason for rec in overflow_records)
+
+        # 実行中スナップショットに予約が反映されていること
+        mid_snap = runtime.snapshot()
+        assert mid_snap["usage"]["reserved_global"]["requests"] == 2
+        assert mid_snap["usage"]["reserved_by_model"]["m-race"]["requests"] == 2
+
+        # 1 件目を cancel / transient / blocked / timeout で解放させる
+        if release_mode == "cancel":
+            assert runtime.cancel(subs[0].job_id, reason="operator_cancel").accepted is True
+            # cancel 直後に同期で予約が 1 件分減っていること
+            assert runtime.snapshot()["usage"]["reserved_global"]["requests"] == 1
+        gate.set()
+        await runtime.drain()
+
+        # 全完了後、予約リークが 0 であること
+        end_snap = runtime.snapshot()
+        assert end_snap["usage"]["reserved_global"]["requests"] == 0
+        assert end_snap["usage"]["reserved_by_model"] == {}
+
+        # 1 件目が解放されたので残予算が 1 件分あり、新規ジョブ（または rate の再投入）が通ること
+        if dimension == "rate":
+            retried = runtime.retry_deferred(reasons=(expected_reason,))
+            assert len(retried) == 3
+            await runtime.drain()
+            # 1 件成功済み + 解放枠 1 件分 = 合計 2 件成功（3 件目以降は再び rate_limit_exceeded）
+            assert len(sent_prompts) == 3
+            assert runtime.snapshot()["counters"]["succeeded"] == 2
+        else:
+            recovery = runtime.submit(AnalysisJobSpec(
+                kind=JobKind.PAGE_SUMMARY,
+                subject_id="p-recovered",
+                subject_version="v1",
+                prompt="R-" + ("B" * 78),
+                max_tokens=80,
+                evidence_refs=("cap-rec",),
+            ))
+            assert recovery.accepted is True
+            await runtime.drain()
+            rec_res = runtime.get_job_result(recovery.job_id)
+            assert rec_res is not None and rec_res.status == "succeeded"
+            assert len(sent_prompts) == 3
+
+    asyncio.run(scenario())
+
+
+def test_fixture_settlement_frees_surplus_and_cancel_cannot_be_overwritten_post_await(tmp_path):
+    """実績精算で余剰予約が戻ること、および await 中の cancel 後に完了結果で上書きされないことを検証。"""
+    clock = FakeClock(start=3000.0)
+    pg = _make_pg(
+        tmp_path,
+        provider="openai",
+        openai_model="m-surplus",
+        role_models={"page_analysis": "m-surplus"},
+        send_policy="external_explicit",
+        allow_external_llm=True,
+        openai_api_key="sk-fake-surplus-key-1234567890",
+    )
+
+    # 予約は 20+80=100 tok ($0.02)。2 件同時には入らない上限 (150 tok / $0.03) だが、
+    # 1 件目の実績が 20+10=30 tok ($0.006) で精算されれば余剰が戻り、2 件目が直後に成功できる。
+    cfg = LLMRuntimeConfig(
+        max_concurrency=2,
+        background_concurrency=2,
+        max_total_tokens=150,
+        max_cost_usd=0.03,
+        max_total_time_seconds=10.0,
+        estimated_request_seconds=1.0,
+        model_budgets=(("m-surplus", ModelBudget(input_cost_per_1k=0.2, output_cost_per_1k=0.2)),),
+    )
+
+    started = asyncio.Event()
+    proceed = asyncio.Event()
+
+    async def fake_complete(_pg, prompt, **kwargs):
+        if "SWALLOW_CANCEL" in prompt:
+            started.set()
+            try:
+                await proceed.wait()
+            except asyncio.CancelledError:
+                # 仮に下位実装がキャンセルを握りつぶして ok を返しても、runtime 側が上書きしないこと
+                return '{"summary": "Stale ok", "hypotheses": ["h"]}', "ok"
+        clock.advance(0.1)
+        return '{"summary": "Short", "hypotheses": ["h"]}', "ok"
+
+    runtime = LLMAnalysisRuntime(pg, config=cfg, clock=clock, sleeper=clock.sleep, complete_fn=fake_complete)
+
+    async def scenario():
+        # 1. 精算余剰の解放確認
+        s1 = runtime.submit(AnalysisJobSpec(
+            kind=JobKind.PAGE_SUMMARY, subject_id="p-surplus-1", subject_version="v1",
+            prompt="S1-" + ("A" * 77), max_tokens=80, evidence_refs=("cap-1",),
+        ))
+        await runtime.drain()
+        r1 = runtime.get_job_result(s1.job_id)
+        assert r1 is not None and r1.status == "succeeded"
+        assert r1.input_tokens + r1.output_tokens < 50
+
+        s2 = runtime.submit(AnalysisJobSpec(
+            kind=JobKind.PAGE_SUMMARY, subject_id="p-surplus-2", subject_version="v1",
+            prompt="S2-" + ("B" * 77), max_tokens=80, evidence_refs=("cap-2",),
+        ))
+        await runtime.drain()
+        r2 = runtime.get_job_result(s2.job_id)
+        assert r2 is not None and r2.status == "succeeded"
+
+        # 2. await 中に cancel されたジョブは、仮に下位が ok を返しても CANCELLED を維持し予約リーク 0
+        # 2 件分確定済みのため上限に余裕を持たせて検証
+        runtime.reconfigure(config=LLMRuntimeConfig(
+            max_concurrency=2, background_concurrency=2,
+            max_total_tokens=1000, max_cost_usd=1.0,
+            model_budgets=(("m-surplus", ModelBudget(input_cost_per_1k=0.2, output_cost_per_1k=0.2)),),
+        ))
+        sc = runtime.submit(AnalysisJobSpec(
+            kind=JobKind.PAGE_SUMMARY, subject_id="p-cancel-race", subject_version="v1",
+            prompt="SWALLOW_CANCEL " + ("C" * 60), max_tokens=80, evidence_refs=("cap-c",),
+        ))
+        runtime.dispatch_available()
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        assert runtime.cancel(sc.job_id, reason="user_abort").accepted is True
+        proceed.set()
+        await runtime.drain()
+
+        assert runtime.queue.get(sc.job_id).state is JobState.CANCELLED
+        assert runtime.get_job_result(sc.job_id).status == "cancelled"
+        assert runtime.get_job_result(sc.job_id).reason == "user_abort"
+        snap = runtime.snapshot()
+        assert snap["counters"]["succeeded"] == 2
+        assert snap["counters"]["cancelled"] == 1
+        assert snap["usage"]["reserved_global"]["requests"] == 0
+
+    asyncio.run(scenario())
