@@ -278,12 +278,14 @@ def _completion_status_message(status: str) -> str:
 class MonitorServer:
     """Real-time monitoring server for scan progress."""
 
-    def __init__(self, port: int = 8765, auth_token: str = "", output_dir: Optional[Any] = None):
+    def __init__(self, port: int = 8765, auth_token: str = "", output_dir: Optional[Any] = None,
+                 assessment_memory_config: Optional[dict] = None):
         self.port = port
         self.output_dir: Optional[Path] = Path(output_dir) if output_dir else None
         # Shared access token. Empty string => authentication disabled.
         self.auth_token: str = (auth_token or "").strip()
         self._session_value: str = _session_value(self.auth_token) if self.auth_token else ""
+        self.assessment_memory_config = dict(assessment_memory_config or {})
         self.clients: Set[WebSocket] = set()
         self._ws_sync_buffers: dict[WebSocket, list[dict]] = {}
         self._queue: asyncio.Queue = asyncio.Queue()
@@ -576,6 +578,8 @@ class MonitorServer:
         app = FastAPI(title="WScan Monitor", docs_url=None, redoc_url=None)
         from wscan.advisor_api import register_advisor_routes
         register_advisor_routes(app, self)
+        from wscan.assessment_memory_api import assessment_memory_router
+        app.include_router(assessment_memory_router(self))
         app.mount("/ui", StaticFiles(directory=str(TEMPLATES_DIR / "ui")), name="ui")
 
         @app.middleware("http")

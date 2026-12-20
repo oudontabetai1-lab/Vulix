@@ -87,6 +87,8 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
         return cfg
 
     # ── Flatten into a single namespace ──────────────────────────
+    memory_cfg = raw.get("assessment_memory", {})
+    cfg["assessment_memory"] = memory_cfg if isinstance(memory_cfg, dict) else {}
     s   = raw.get("scan",     {})
     b   = raw.get("browser",  {})
     l   = raw.get("llm",      {})
@@ -3742,7 +3744,8 @@ async def run_serve(args):
         border_style="cyan",
     ))
 
-    monitor = MonitorServer(port=port, auth_token=auth_token)
+    monitor = MonitorServer(port=port, auth_token=auth_token,
+                            assessment_memory_config=_CFG.get("assessment_memory", {}))
     _apply_ws_origins(monitor)
     # 出力の保持ポリシー（env が優先、無ければ config/wscan.yaml の値）。
     try:

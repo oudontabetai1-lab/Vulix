@@ -1,5 +1,11 @@
 # Vulix — self-learning browser security exploration engine
 
+検査ごとのノート・観測・会話・レビューを保存するバックエンド API は
+`/api/v1/projects/{project_id}/assessments/{assessment_id}/memory` です。
+通常・Agent・Hybrid 共通で利用でき、確証・承認・スコープは変更しません。
+認証を有効にした serve が必要です。既定の保有期限は30日、共通知識への共有候補の取得は既定で無効です。
+使い方と保存・秘匿化の範囲は [検査メモリ API](docs/assessment-memory.md) を参照してください。
+
 **Vulix**（VULIX = Vulnerability Understanding, Learning & Intelligent eXploration）は、対象アプリと対話しながら状態を理解し、観測結果で次の行動を決める **security exploration engine** です（旧称 WScan）。Playwright による実ブラウザ操作、決定論スキャナ、LLM を組み合わせ、用途に応じて、再現性と確証を重視する **通常モード (`scan`)**、LLM の独自解釈と探索力を重視する **Agent モード (`agent`)**、両者を両立する **Hybrid モード（ダッシュボード）**を使い分けます。Hybrid は Agent を URL 偵察だけに使うのではなく、Agent が見つけた脆弱性仮説も最終レポートへラベル付きで併記します。
 
 > **exploration engine への進化は段階的**です。現行の実装・CLI（`python3 main.py …`・内部パッケージ `wscan/`）はそのまま利用でき、Vulix ブランドと新しいエンジン語彙（Observer/Mapper/Planner/Executor/Evaluator/Learner）へ加算的に移行します。
