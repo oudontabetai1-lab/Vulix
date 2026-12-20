@@ -446,6 +446,11 @@
           "kind": "CWE",
           "id": "200.html",
           "url": "https://cwe.mitre.org/data/definitions/200.html"
+        },
+        {
+          "kind": "OWASP",
+          "id": "WSTG-INFO-05",
+          "url": "https://owasp.org/www-project-web-security-testing-guide/latest/05-Information_Gathering/05-Review_Web_Page_Content_for_Information_Leakage/"
         }
       ],
       "en": {
@@ -525,7 +530,13 @@
         "remediation_overview": "該当する入力を検証し、安全なAPIや制限的な設定を適用します。",
         "limitations": "検査対象の入力・ページと観測できた応答の範囲に限られ、未検査や観測不能な経路の安全性は示しません。"
       },
-      "references": [],
+      "references": [
+        {
+          "kind": "OWASP",
+          "id": "WSTG-CONF-07",
+          "url": "https://owasp.org/www-project-web-security-testing-guide/latest/02-Configuration_and_Deployment_Management/07-Test_HTTP_Strict_Transport_Security/"
+        }
+      ],
       "en": {
         "title": "Http security header configuration",
         "short_description": "HTTP security header configuration",
