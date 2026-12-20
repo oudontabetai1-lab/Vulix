@@ -2205,6 +2205,7 @@ https://example.com/search?q=test" style="width:100%;font-family:monospace;font-
           <button type="button" id="fillRemoteTotpBtn" onclick="fillRemoteTotp()">TOTPを再入力</button>
           <button onclick="startRemoteBrowser()" style="padding:7px 14px;background:var(--accent);color:#fff;border:none;border-radius:4px;cursor:pointer;font-size:0.82rem">遠隔ブラウザを起動</button>
           <input type="text" id="remoteNavUrl" placeholder="https://example.com/page へ移動" style="flex:1;min-width:200px">
+          <button type="button" class="history-btn" title="共通ワークスペース内で、選択 URL に一致する保存済み画面の証跡を添付します" onclick="attachRemoteToAdvisor()">Advisor へ添付（読取専用）</button>
           <button onclick="remoteNavigate()" style="padding:7px 12px;background:var(--surface2);color:var(--text);border:1px solid var(--border);border-radius:4px;cursor:pointer;font-size:0.82rem">移動</button>
         </div>
         <div id="remoteScreenWrap" style="display:none;border:1px solid var(--border);border-radius:6px;overflow:hidden;background:#000;position:relative;max-width:1280px">
@@ -4197,6 +4198,14 @@ function remoteNavigate() {
   const url = document.getElementById('remoteNavUrl').value.trim();
   if (!url.startsWith('http')) { alert('http(s) のURLを入力してください。'); return; }
   _wsSend({action: 'manual_crawl_input', event: {type: 'navigate', url}});
+}
+
+function attachRemoteToAdvisor() {
+  if (window.parent === window) {
+    alert('共通ワークスペース（/app）の Monitor から開いてください。対象への通信は行いません。');
+    return;
+  }
+  window.parent.postMessage({type: 'vulix:advisor-browser', url: document.getElementById('remoteNavUrl').value}, window.location.origin);
 }
 
 let _selectingMfaField = false;

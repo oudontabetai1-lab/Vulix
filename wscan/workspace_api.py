@@ -14,21 +14,35 @@ from typing import Any
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
-from wscan.permission_boundary import ExecutionProfile, parse_execution_profile
+from wscan.permission_boundary import EXPLORATION_METHODS, ExecutionProfile, parse_execution_profile
 from wscan.runtime_scope_guard import ScopePolicy
 from wscan.settings_schema import preview_workspace_migration
+from wscan.workspace_exploration import (
+    WorkspaceExplorationManager,
+    build_exploration_preflight_summary,
+    evaluate_exploration_methods,
+    methods_fingerprint,
+    normalize_exploration_budget,
+    summarize_auth_session_status,
+)
 from wscan.workspace_model import (
     AssessmentWorkspaceStore,
     PASSIVE_WORK_VIEWS,
     _assert_finite_json_value,
     build_workspace_descriptor,
     combine_permissions_non_additive,
+    evaluate_llm_governance,
     evaluate_view_transition,
     is_privilege_downgrade,
     load_workspace_config,
     principal_digest,
     redact_workspace_state,
     safe_assessment_id,
+)
+from wscan.workspace_notifications import (
+    AssessmentNotificationStore,
+    collect_assessment_notifications_from_server,
+    filter_notifications,
 )
 
 
@@ -94,7 +108,10 @@ def _comm_snapshot(server: Any) -> dict[str, Any]:
                 "reason": "手動巡回の状態を取得できないため通信状態が不明です。",
             }
 
-    active_comm = scan_in_progress or manual_running
+    exp_mgr = getattr(server, "_workspace_exploration_manager", None)
+    exp_active, exp_job = exp_mgr.has_active_network_exploration() if exp_mgr is not None else (False, None)
+
+    active_comm = scan_in_progress or manual_running or exp_active
     pending_jobs = (1 if scan_queued else 0) + (1 if aborting else 0)
     if scan_in_progress:
         running_job = {
@@ -110,6 +127,8 @@ def _comm_snapshot(server: Any) -> dict[str, Any]:
             "status": "pending",
             "target": str(getattr(server, "api_target", "") or ""),
         }
+    elif exp_active and exp_job is not None:
+        running_job = exp_job
     elif manual_running:
         running_job = {
             "kind": "manual_crawl",
@@ -168,25 +187,93 @@ def _store_for(server: Any) -> AssessmentWorkspaceStore:
     return store
 
 
+def _notification_store_for(server: Any) -> AssessmentNotificationStore:
+    store = getattr(server, "_workspace_notification_store", None)
+    if store is None:
+        store = AssessmentNotificationStore()
+        server._workspace_notification_store = store
+    return store
+
+
+def _exploration_manager_for(server: Any) -> WorkspaceExplorationManager:
+    mgr = getattr(server, "_workspace_exploration_manager", None)
+    if mgr is None:
+        mgr = WorkspaceExplorationManager(server)
+        server._workspace_exploration_manager = mgr
+    return mgr
+
+
+def _observation_enabled(server: Any) -> bool:
+    pipeline = getattr(server, "observation_pipeline", None)
+    if pipeline is not None and hasattr(pipeline, "config"):
+        return bool(getattr(pipeline.config, "enabled", False))
+    defaults = getattr(server, "default_scan_cfg", None) or {}
+    toggles = defaults.get("toggles") if isinstance(defaults, dict) else {}
+    return bool(isinstance(toggles, dict) and toggles.get("passive_observation", False))
+
+
+def _analysis_status_summary(server: Any, llm_cfg: Mapping[str, Any]) -> dict[str, Any]:
+    gov = evaluate_llm_governance(llm_cfg)
+    rt = getattr(server, "advisor_runtime", None) or getattr(server, "context_chat_runtime", None) or getattr(server, "_context_chat_runtime_auto", None)
+    running = 0
+    queued = 0
+    if rt is not None and hasattr(rt, "snapshot"):
+        try:
+            snap = rt.snapshot()
+            running = int(snap.get("running", 0) or 0)
+            queued = int(snap.get("queued", 0) or 0)
+        except Exception:
+            pass
+    if not gov["llm_enabled"]:
+        state = "degraded"
+        label = "縮退（LLM 無効・基本操作可）"
+    elif not gov["external_consent_allowed"]:
+        state = "policy_blocked"
+        label = "送信ポリシー制限中"
+    elif running > 0 or queued > 0:
+        state = "running"
+        label = f"分析中（実行 {running} / 待機 {queued}）"
+    else:
+        state = "idle"
+        label = "待機中（手動分析・質問可能）"
+    return {
+        "state": state,
+        "label": label,
+        "running": running,
+        "queued": queued,
+        "llm_enabled": gov["llm_enabled"],
+    }
+
+
 def _backend_status(server: Any, scopes: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """未実装・権限不足・データなしの理由を明示する（UI が先に進めるようにする）。"""
     has_auth = bool(getattr(server, "auth_token", ""))
     has_scans = len(scopes) > 0
+    exp_flag = _exploration_flag_enabled(server)
     return {
         "assessment_memory": {
             "available": has_auth,
             "status": "available" if has_auth else "insufficient_permission",
-            "reason": "" if has_auth else "権限不足: サーバー認証トークン設定時のみサーバー永続化を利用できます（現在は Assessment 共有メモリ下書きのみ）。",
+            "reason": "" if has_auth else "権限不足: サーバー認証トークン設定時のみ Assessment Memory へ永続保存できます。",
         },
         "exploration_launcher": {
+            "available": True,
+            "status": "available" if exp_flag else "insufficient_permission",
+            "reason": (
+                "探索専用プロファイル（4 方式）の開始・停止を利用できます。"
+                if exp_flag
+                else "権限不足: 能動探索方式の開始には features.exploration_only_profile が必要です（手動観測は利用可能）。"
+            ),
+        },
+        "direct_request_replay": {
             "available": False,
             "status": "not_implemented",
-            "reason": "未実装: 共通ワークスペースからの直接探索ジョブ起動は後続対応です。既存の Crawl / Knowledge / Task ビューを参照できます。",
+            "reason": "未実装: コパイロットや通知からの直接リクエスト送信・リプレイは提供していません（読取専用）。",
         },
         "copilot_content": {
             "available": True,
             "status": "readonly_frame",
-            "reason": "読取専用コパイロット枠（コンテキストチャット連携・任意・対象通信なし）。",
+            "reason": "読取専用コパイロット（コンテキストチャット・Advisor カード・Assessment Memory・通知連携・対象通信なし）。",
         },
         "scan_data": {
             "available": has_scans,
@@ -373,6 +460,12 @@ def _load_migration_source_config(
 def register_workspace_routes(app: Any, server: Any) -> None:
     """MonitorServer の FastAPI app へ共通ワークスペース API を登録する。"""
 
+    @app.on_event("shutdown")
+    async def shutdown_workspace_exploration():
+        manager = getattr(server, "_workspace_exploration_manager", None)
+        if manager is not None:
+            await manager.stop_all()
+
     @app.get("/api/v1/workspace/descriptor")
     async def api_workspace_descriptor(assessment_id: str = "default", scan_id: str = ""):
         try:
@@ -424,6 +517,11 @@ def register_workspace_routes(app: Any, server: Any) -> None:
             principal=principal,
             scan_id=scan_id.strip(),
         )
+        llm_cfg = _effective_llm_cfg(server)
+        notif_store = _notification_store_for(server)
+        read_ids, notif_prefs = notif_store.get_state(principal, safe_aid)
+        all_notifs = collect_assessment_notifications_from_server(server, safe_aid)
+        unread_count = sum(1 for item in all_notifs if item["id"] not in read_ids)
 
         migration_sources = await asyncio.to_thread(_list_migration_sources, server, safe_aid, scoped_scans)
         backend_status = await asyncio.to_thread(_backend_status, server, scoped_scans)
@@ -440,6 +538,13 @@ def register_workspace_routes(app: Any, server: Any) -> None:
                 getattr(server, "api_target", "") if safe_aid == "default" else ""
             ) or "",
             "communication": comm,
+            "observation_enabled": _observation_enabled(server),
+            "analysis_status": _analysis_status_summary(server, llm_cfg),
+            "notifications_summary": {
+                "total": len(all_notifs),
+                "unread": unread_count,
+                "frequency": notif_prefs.get("frequency", "immediate"),
+            },
             "scope_state": scope_state,
             "effective_permissions": effective_perms,
             "migration_sources": migration_sources,
@@ -482,6 +587,12 @@ def register_workspace_routes(app: Any, server: Any) -> None:
                     st = manual_sess.status()
                     if isinstance(st, dict) and st.get("running"):
                         await manual_sess.stop()
+                        stop_requested = True
+                exp_mgr = getattr(server, "_workspace_exploration_manager", None)
+                if exp_mgr is not None:
+                    exp_active, _ = exp_mgr.has_active_network_exploration()
+                    if exp_active:
+                        await exp_mgr.stop_all()
                         stop_requested = True
             except Exception as exc:
                 stop_error = str(exc)
@@ -582,6 +693,9 @@ def register_workspace_routes(app: Any, server: Any) -> None:
                         st = manual_sess.status()
                         if isinstance(st, dict) and st.get("running"):
                             await manual_sess.stop()
+                    exp_mgr = getattr(server, "_workspace_exploration_manager", None)
+                    if exp_mgr is not None:
+                        await exp_mgr.stop_all()
                     stop_confirmed = True
                 except Exception as exc:
                     stop_error = str(exc)
@@ -848,4 +962,312 @@ def register_workspace_routes(app: Any, server: Any) -> None:
                 scope_state["current_assistance"],
                 granted_profile=scope_state.get("current_profile", ExecutionProfile.ADVISOR.value),
             ),
+        })
+
+    # ── Advisor 通知 API（Assessment 隔離・読取専用・対象通信ゼロ） ─────────
+
+    @app.get("/api/v1/workspace/notifications")
+    async def api_workspace_notifications(
+        assessment_id: str = "default",
+        scan_id: str = "",
+        source: str = "",
+        min_severity: str = "",
+        unread_only: str = "",
+    ):
+        try:
+            safe_aid = safe_assessment_id(assessment_id)
+        except ValueError:
+            return JSONResponse({"error": "assessment_id が不正です。"}, status_code=400)
+
+        principal = principal_digest(getattr(server, "auth_token", ""))
+        notif_store = _notification_store_for(server)
+        read_ids, prefs = notif_store.get_state(principal, safe_aid)
+        all_items = collect_assessment_notifications_from_server(server, safe_aid, scan_id=scan_id.strip())
+
+        eff_source = source.strip().lower() if source.strip() else prefs["source_filter"]
+        eff_sev = min_severity.strip().lower() if min_severity.strip() else prefs["min_severity"]
+        eff_unread = (
+            unread_only.strip().lower() in {"1", "true", "yes"}
+            if unread_only.strip()
+            else bool(prefs["unread_only"])
+        )
+        filtered = filter_notifications(
+            all_items,
+            read_ids=read_ids,
+            source=eff_source,
+            min_severity=eff_sev,
+            unread_only=eff_unread,
+        )
+        unread_total = sum(1 for item in all_items if item["id"] not in read_ids)
+        return JSONResponse({
+            "assessment_id": safe_aid,
+            "scan_id": scan_id.strip(),
+            "status": "available" if all_items else "no_data",
+            "reason": "" if all_items else "データなし: この Assessment の受動アラートや分析通知はまだありません。",
+            "notifications": filtered,
+            "delivery": notif_store.delivery(principal, safe_aid, filtered),
+            "total": len(all_items),
+            "unread_count": unread_total,
+            "preferences": prefs,
+            "read_only": True,
+            "triggers_network": False,
+        })
+
+    @app.post("/api/v1/workspace/notifications/read")
+    async def api_workspace_notifications_read(request: Request):
+        body, err_resp = await _parse_strict_json_object(request)
+        if err_resp is not None:
+            return err_resp
+        assert body is not None
+
+        try:
+            safe_aid = safe_assessment_id(body.get("assessment_id", "default"))
+        except ValueError:
+            return JSONResponse({"error": "assessment_id が不正です。"}, status_code=400)
+
+        principal = principal_digest(getattr(server, "auth_token", ""))
+        notif_store = _notification_store_for(server)
+        ids_to_mark: list[str] = []
+        if body.get("all") is True:
+            all_items = collect_assessment_notifications_from_server(server, safe_aid)
+            ids_to_mark = [item["id"] for item in all_items]
+        else:
+            single = str(body.get("notification_id") or "").strip()
+            if single:
+                ids_to_mark.append(single)
+            raw_list = body.get("notification_ids")
+            if isinstance(raw_list, list):
+                ids_to_mark.extend(str(x).strip() for x in raw_list if isinstance(x, str) and x.strip())
+        read_ids = notif_store.mark_read(principal, safe_aid, ids_to_mark)
+        return JSONResponse({
+            "ok": True,
+            "assessment_id": safe_aid,
+            "read_ids": read_ids,
+            "read_only": True,
+            "triggers_network": False,
+        })
+
+    @app.post("/api/v1/workspace/notifications/preferences")
+    async def api_workspace_notifications_preferences(request: Request):
+        body, err_resp = await _parse_strict_json_object(request)
+        if err_resp is not None:
+            return err_resp
+        assert body is not None
+
+        try:
+            safe_aid = safe_assessment_id(body.get("assessment_id", "default"))
+            principal = principal_digest(getattr(server, "auth_token", ""))
+            notif_store = _notification_store_for(server)
+            prefs = notif_store.update_preferences(principal, safe_aid, body)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse({
+            "ok": True,
+            "assessment_id": safe_aid,
+            "preferences": prefs,
+            "read_only": True,
+            "triggers_network": False,
+        })
+
+    # ── 探索開始 API（4 方式・単回トークン確認・サーバー側スコープ・探索グラフ接続） ──
+
+    def _exploration_context(assessment_id: str, scan_id: str, selected_methods: list[str] | None = None, budget: dict[str, int] | None = None):
+        principal = principal_digest(getattr(server, "auth_token", ""))
+        scope_policy, scope_fp = _resolve_server_scope_policy(server, assessment_id)
+        llm_cfg = _effective_llm_cfg(server)
+        llm_gov = evaluate_llm_governance(llm_cfg)
+        exp_enabled = _exploration_flag_enabled(server)
+        defaults = getattr(server, "default_scan_cfg", None) or {}
+        manual_sess = getattr(server, "manual_crawl_session", None)
+        manual_active = False
+        if manual_sess is not None:
+            try:
+                st = manual_sess.status()
+                manual_active = bool(isinstance(st, dict) and st.get("running"))
+            except Exception:
+                manual_active = False
+        storage_state_path = str(defaults.get("storage_state", "") or "") if isinstance(defaults, dict) else ""
+        auth_session = summarize_auth_session_status(
+            defaults if isinstance(defaults, dict) else {},
+            manual_session_active=manual_active,
+            storage_state_path=storage_state_path,
+        )
+        method_evals = evaluate_exploration_methods(
+            llm_cfg=llm_cfg,
+            exploration_only_enabled=exp_enabled,
+            scope_policy=scope_policy,
+            auth_session=auth_session,
+            browser_runtime_available=True,
+        )
+        mgr = _exploration_manager_for(server)
+        runtime_states = mgr.get_method_states(principal, assessment_id)
+        merged_methods = []
+        for ev in method_evals:
+            rt = runtime_states.get(ev["id"], {})
+            merged_methods.append({
+                **ev,
+                "state": rt.get("state", "idle") if ev["available"] else "unavailable",
+                "started_at": rt.get("started_at"),
+                "stopped_at": rt.get("stopped_at"),
+                "observed_count": int(rt.get("observed_count", 0) or 0),
+                "last_reason": rt.get("last_reason", ""),
+            })
+        eff_budget = budget or normalize_exploration_budget(None)
+        eff_selected = selected_methods if selected_methods is not None else [
+            m["id"] for m in merged_methods if m["available"] and m["id"] == "manual_observation"
+        ]
+        preflight = build_exploration_preflight_summary(
+            assessment_id=assessment_id,
+            scan_id=scan_id,
+            scope_policy=scope_policy,
+            auth_session=auth_session,
+            budget=eff_budget,
+            selected_methods=eff_selected,
+            llm_governance=llm_gov,
+        )
+        return principal, scope_policy, scope_fp, exp_enabled, llm_gov, merged_methods, preflight
+
+    @app.get("/api/v1/workspace/exploration/status")
+    async def api_workspace_exploration_status(assessment_id: str = "default", scan_id: str = ""):
+        try:
+            safe_aid = safe_assessment_id(assessment_id)
+        except ValueError:
+            return JSONResponse({"error": "assessment_id が不正です。"}, status_code=400)
+        _principal, _policy, _fp, exp_enabled, llm_gov, methods, preflight = _exploration_context(safe_aid, scan_id.strip())
+        return JSONResponse({
+            "assessment_id": safe_aid,
+            "scan_id": scan_id.strip(),
+            "exploration_only_enabled": exp_enabled,
+            "llm_governance": llm_gov,
+            "methods": methods,
+            "preflight": preflight,
+            "graph_link": preflight["graph_link"],
+        })
+
+    @app.post("/api/v1/workspace/exploration/start")
+    async def api_workspace_exploration_start(request: Request):
+        body, err_resp = await _parse_strict_json_object(request)
+        if err_resp is not None:
+            return err_resp
+        assert body is not None
+
+        try:
+            safe_aid = safe_assessment_id(body.get("assessment_id", "default"))
+            budget = normalize_exploration_budget(body.get("budget"))
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+        raw_methods = body.get("methods")
+        if not isinstance(raw_methods, list) or not raw_methods:
+            return JSONResponse({"error": "開始する探索方式を 1 つ以上選択してください。"}, status_code=400)
+        selected_methods = list(dict.fromkeys(str(m).strip() for m in raw_methods if isinstance(m, str) and m.strip()))
+        invalid_methods = [m for m in selected_methods if m not in EXPLORATION_METHODS]
+        if invalid_methods or not selected_methods:
+            return JSONResponse({"error": f"未対応の探索方式が含まれています: {', '.join(invalid_methods)}"}, status_code=400)
+
+        scan_id = str(body.get("scan_id") or "").strip()
+        if scan_id:
+            scopes = server._list_context_chat_scopes()
+            if not any(str(s.get("scan_id")) == scan_id and str(s.get("assessment_id") or "default") == safe_aid for s in scopes):
+                return JSONResponse({"error": "この Assessment に属する Scan がありません。"}, status_code=404)
+        principal, scope_policy, scope_fp, exp_enabled, _llm_gov, methods, preflight = _exploration_context(
+            safe_aid, scan_id, selected_methods=selected_methods, budget=budget
+        )
+        methods_map = {m["id"]: m for m in methods}
+        unavailable = [methods_map[m] for m in selected_methods if not methods_map[m]["available"]]
+        if any(methods_map[m]["state"] == "running" for m in selected_methods):
+            return JSONResponse({"error": "選択方式は実行中です。停止または完了を待ってください。"}, status_code=403)
+        if unavailable:
+            reasons = " ／ ".join(f"{m['label']}: {m['reason']}" for m in unavailable)
+            return JSONResponse({
+                "started": False,
+                "requires_confirmation": False,
+                "error": reasons,
+                "unavailable_methods": unavailable,
+                "preflight": preflight,
+            }, status_code=403)
+
+        store = _store_for(server)
+        scope_state = store.get_scope_state(principal, safe_aid)
+        current_profile = scope_state.get("current_profile", ExecutionProfile.ADVISOR.value)
+        m_fp = methods_fingerprint(selected_methods, {**budget, "scan_id": scan_id})
+        raw_token = body.get("confirmation_token")
+        confirmed = False
+        if isinstance(raw_token, str) and raw_token.strip():
+            confirmed = store.consume_confirmation_token(
+                principal,
+                safe_aid,
+                raw_token.strip(),
+                from_profile=current_profile,
+                to_profile=ExecutionProfile.EXPLORATION_ONLY.value,
+                to_view="explore",
+                to_assistance=m_fp,
+                scope_fingerprint=scope_fp,
+            )
+
+        if not confirmed:
+            token = store.issue_confirmation_token(
+                principal,
+                safe_aid,
+                from_profile=current_profile,
+                to_profile=ExecutionProfile.EXPLORATION_ONLY.value,
+                to_view="explore",
+                to_assistance=m_fp,
+                scope_fingerprint=scope_fp,
+            )
+            labels = "・".join(methods_map[m]["label"] for m in selected_methods)
+            return JSONResponse({
+                "started": False,
+                "requires_confirmation": True,
+                "confirmation_token": token,
+                "confirmation_scope": f"探索方式: {labels} ／ Assessment: {safe_aid}",
+                "confirmation_impact": preflight["operation_scope"]["description"],
+                "zero_additional_tx": preflight["zero_additional_tx"],
+                "preflight": preflight,
+            }, status_code=403)
+
+        mgr = _exploration_manager_for(server)
+        run_info = await mgr.start_methods(
+            principal=principal,
+            assessment_id=safe_aid,
+            scan_id=scan_id,
+            methods=selected_methods,
+            scope_policy=scope_policy,
+            budget=budget,
+            exploration_only_enabled=exp_enabled,
+        )
+        store.set_active_mode(principal, safe_aid, work_view="explore",
+                              assistance_mode=scope_state.get("current_assistance", "manual"),
+                              profile=ExecutionProfile.EXPLORATION_ONLY.value)
+        return JSONResponse({
+            "started": True,
+            "run_id": run_info["run_id"],
+            "assessment_id": safe_aid,
+            "scan_id": scan_id,
+            "selected_methods": selected_methods,
+            "zero_additional_tx": preflight["zero_additional_tx"],
+            "preflight": preflight,
+            "methods_state": run_info["methods"],
+            "graph_link": preflight["graph_link"],
+        })
+
+    @app.post("/api/v1/workspace/exploration/stop")
+    async def api_workspace_exploration_stop(request: Request):
+        body, err_resp = await _parse_strict_json_object(request, allow_empty=True)
+        if err_resp is not None:
+            return err_resp
+        assert body is not None
+
+        try:
+            safe_aid = safe_assessment_id(body.get("assessment_id", "default"))
+            method = str(body.get("method") or "all").strip()
+            principal = principal_digest(getattr(server, "auth_token", ""))
+            mgr = _exploration_manager_for(server)
+            res = await mgr.stop_methods(principal=principal, assessment_id=safe_aid, method=method)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse({
+            "ok": True,
+            "assessment_id": safe_aid,
+            **res,
         })

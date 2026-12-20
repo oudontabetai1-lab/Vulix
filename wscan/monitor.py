@@ -3148,6 +3148,12 @@ class MonitorServer:
             data = load_scan_observation_data(d, scan_id=target_id)
             if "terminal_outcome" not in data:
                 data["terminal_outcome"] = self._terminal_outcome(data.get("status", "done"))
+            exp_mgr = getattr(self, "_workspace_exploration_manager", None)
+            if exp_mgr is not None:
+                aid = self._read_scan_assessment_id(d, data)
+                exp_obs = exp_mgr.get_observations(aid, target_id)
+                if exp_obs:
+                    data["traffic_entries"] = list(data.get("traffic_entries") or []) + exp_obs
             return data, 200
 
         if require_found:
@@ -3157,7 +3163,19 @@ class MonitorServer:
         active_id = self.api_scan_id or self.current_scan_id or ""
         if self.output_dir and Path(self.output_dir).is_dir():
             persisted = load_scan_observation_data(Path(self.output_dir), scan_id=active_id)
-            return _merge_live(persisted, live), 200
+            merged = _merge_live(persisted, live)
+            exp_mgr = getattr(self, "_workspace_exploration_manager", None)
+            if exp_mgr is not None:
+                exp_obs = exp_mgr.get_observations("default", active_id)
+                if exp_obs:
+                    merged["traffic_entries"] = list(merged.get("traffic_entries") or []) + exp_obs
+            return merged, 200
+        exp_mgr = getattr(self, "_workspace_exploration_manager", None)
+        if exp_mgr is not None:
+            exp_obs = exp_mgr.get_observations("default", active_id)
+            if exp_obs:
+                live = dict(live)
+                live["traffic_entries"] = list(live.get("traffic_entries") or []) + exp_obs
         return live, 200
 
     # ── Context Chat (Advisor) ヘルパー ─────────────────────────────────

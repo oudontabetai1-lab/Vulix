@@ -1464,6 +1464,12 @@
     global.VulixWorkspace = workspace;
   }
 
+  const explorationLaunch = global.VulixExplorationLaunch
+    ? global.VulixExplorationLaunch.createExplorationLaunchController({ api, getActiveScanId }) : null;
+  const notifications = global.VulixAdvisorPanel
+    ? global.VulixAdvisorPanel.createNotifications({ api, document,
+      getAssessmentId: () => workspace ? workspace.getActiveAssessmentId() : 'default',
+      open: () => contextChat && contextChat.open() }) : null;
   initializeNavGroups();
   if (global.VulixContextHelp && typeof global.VulixContextHelp.attachContextHelp === 'function') {
     global.VulixContextHelp.attachContextHelp(document, { locale: document.documentElement.lang || 'ja' });
@@ -1472,12 +1478,20 @@
   global.addEventListener('pagehide', () => {
     global.removeEventListener('hashchange', renderRoute);
     stopContextSubscription();
+    if (explorationLaunch) explorationLaunch.destroy();
+    if (notifications) notifications.destroy();
     registry.destroy();
     if (contextChat && typeof contextChat.destroy === 'function') contextChat.destroy();
     if (workspace && typeof workspace.destroy === 'function') workspace.destroy();
     if (activeScope) activeScope.cancelAll('App shell unloaded');
   }, { once: true });
   global.addEventListener('message', (event) => {
+    if (event.origin === global.location.origin && event.source === monitor.contentWindow &&
+        event.data && event.data.type === 'vulix:advisor-browser' && contextChat) {
+      contextChat.syncActiveScope(workspace ? workspace.getActiveAssessmentId() : 'default', getActiveScanId());
+      contextChat.attachPageUrl(typeof event.data.url === 'string' ? event.data.url.slice(0, 4096) : '');
+      return;
+    }
     if (event.origin !== global.location.origin) return;
     // Monitor 以外の画面を表示中でも、接続状態と最終受信時刻は追従する。
     if (event.source === monitor.contentWindow && event.data && event.data.type === 'vulix:scan-context') {
@@ -1519,6 +1533,8 @@
       updateNavCounts(event.data.counts || event.data);
     }
     if (event.source !== monitor.contentWindow || !event.data || event.data.type !== 'vulix:auth-required') return;
+    if (explorationLaunch) explorationLaunch.destroy();
+    if (notifications) notifications.destroy();
     registry.destroy();
     unavailable('認証セッションの再確認が必要です。ログイン後に /app を開き直してください。');
     const login = document.createElement('a');

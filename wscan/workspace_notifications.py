@@ -1,0 +1,414 @@
+"""共通ワークスペースの Advisor 通知モデル（受動アラート・分析結果の重複抑制・既読・フィルタ・頻度・Assessment 隔離）。
+
+不変条件:
+- 読取専用の集約モデル。対象サイトへの通信や検査の開始を一切行わない。
+- 常に現在の (principal, assessment_id) に厳密限定し、別 Assessment の通知・内容を混入させない。
+- 秘密値・Cookie・認証ヘッダ・トークンは llm_privacy / redact 境界で必ず除去する。
+- 重複通知は決定論キーで 1 件へ集約し、occurrence_count と最新時刻だけを保持する。
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+import hashlib
+import json
+from pathlib import Path
+import threading
+import time
+from typing import Any, Mapping, Sequence
+
+from wscan.llm_privacy import sanitize_for_llm
+from wscan.request_logger import redact_text, redact_url
+from wscan.workspace_model import (
+    MAX_ASSESSMENTS_PER_PRINCIPAL,
+    MAX_TOTAL_SCOPES,
+    redact_workspace_state,
+    safe_assessment_id,
+)
+
+NOTIFICATION_FREQUENCIES: tuple[str, ...] = ("immediate", "digest", "muted")
+NOTIFICATION_SOURCES: tuple[str, ...] = ("all", "passive_alert", "advisor_analysis")
+SEVERITY_ORDER: tuple[str, ...] = ("info", "low", "medium", "high", "critical")
+SEVERITY_RANK: dict[str, int] = {sev: idx for idx, sev in enumerate(SEVERITY_ORDER)}
+
+MAX_NOTIFICATIONS_PER_ASSESSMENT = 200
+MAX_READ_IDS_PER_SCOPE = 500
+MAX_JSON_BYTES = 4 * 1024 * 1024
+
+DEFAULT_NOTIFICATION_PREFERENCES: dict[str, Any] = {
+    "frequency": "immediate",
+    "min_severity": "all",
+    "source_filter": "all",
+    "unread_only": False,
+}
+
+
+def _safe_text(value: Any, *, max_len: int = 320) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    masked = redact_text(redact_url(raw))
+    sanitized = sanitize_for_llm(masked, allow_unclassifiable=True)
+    return redact_workspace_state(sanitized.sanitized_text).strip()[:max_len]
+
+
+def _normalize_severity(value: Any) -> str:
+    raw = str(value or "info").strip().lower()
+    return raw if raw in SEVERITY_RANK else "info"
+
+
+def normalize_preferences(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    """通知設定を厳密検証・正規化する（純粋関数）。不正値は ValueError。"""
+    if raw is None:
+        return deepcopy(DEFAULT_NOTIFICATION_PREFERENCES)
+    if not isinstance(raw, Mapping):
+        raise ValueError("preferences must be an object")
+    out = deepcopy(DEFAULT_NOTIFICATION_PREFERENCES)
+    if "frequency" in raw and raw["frequency"] is not None:
+        freq = str(raw["frequency"]).strip().lower()
+        if freq not in NOTIFICATION_FREQUENCIES:
+            raise ValueError(f"unsupported notification frequency: {freq!r}")
+        out["frequency"] = freq
+    if "min_severity" in raw and raw["min_severity"] is not None:
+        sev = str(raw["min_severity"]).strip().lower()
+        if sev != "all" and sev not in SEVERITY_RANK:
+            raise ValueError(f"unsupported min_severity: {sev!r}")
+        out["min_severity"] = sev
+    if "source_filter" in raw and raw["source_filter"] is not None:
+        src = str(raw["source_filter"]).strip().lower()
+        if src not in NOTIFICATION_SOURCES:
+            raise ValueError(f"unsupported source_filter: {src!r}")
+        out["source_filter"] = src
+    if "unread_only" in raw and raw["unread_only"] is not None:
+        if not isinstance(raw["unread_only"], bool):
+            raise ValueError("unread_only must be boolean")
+        out["unread_only"] = raw["unread_only"]
+    return out
+
+
+def notification_dedup_key(
+    *,
+    assessment_id: str,
+    source: str,
+    source_id: str,
+    rule_or_kind: str,
+    target_url: str,
+) -> str:
+    """重複通知を集約するための安定ハッシュキー（純粋関数）。"""
+    payload = "|".join((
+        safe_assessment_id(assessment_id),
+        str(source or ""),
+        str(source_id or ""),
+        str(rule_or_kind or ""),
+        _safe_text(target_url, max_len=512),
+    ))
+    return "ntf-" + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:20]
+
+
+def aggregate_notifications(
+    *,
+    assessment_id: str,
+    passive_alerts: Sequence[Mapping[str, Any]] = (),
+    advisor_events: Sequence[Mapping[str, Any]] = (),
+    limit: int = MAX_NOTIFICATIONS_PER_ASSESSMENT,
+) -> list[dict[str, Any]]:
+    """単一 Assessment の受動アラートと Advisor 分析結果を重複抑制・秘匿化して集約する（純粋関数）。"""
+    safe_aid = safe_assessment_id(assessment_id)
+    merged: dict[str, dict[str, Any]] = {}
+
+    for row in passive_alerts:
+        if not isinstance(row, Mapping):
+            continue
+        row_aid = str(row.get("assessment_id") or safe_aid).strip() or safe_aid
+        if row_aid != safe_aid:
+            continue
+        scan_id = str(row.get("scan_id") or "").strip()
+        alert_id = str(row.get("alert_id") or row.get("id") or "").strip()
+        rule_id = str(row.get("rule_id") or "passive_alert").strip()
+        url = _safe_text(row.get("url") or "", max_len=512)
+        sev = _normalize_severity(row.get("severity"))
+        evidence = row.get("evidence") if isinstance(row.get("evidence"), Mapping) else {}
+        reason = _safe_text(evidence.get("reason") or row.get("reason") or f"受動アラート: {rule_id}")
+        timestamps = evidence.get("timestamps") if isinstance(evidence.get("timestamps"), list) else []
+        latest_at = _safe_text(timestamps[-1] if timestamps else (row.get("timestamp") or ""), max_len=64)
+
+        dedup_id = notification_dedup_key(
+            assessment_id=safe_aid,
+            source="passive_alert",
+            source_id=alert_id or rule_id,
+            rule_or_kind=rule_id,
+            target_url=url,
+        )
+        existing = merged.get(dedup_id)
+        if existing is not None:
+            existing["occurrence_count"] += 1
+            if latest_at and latest_at > existing["latest_at"]:
+                existing["latest_at"] = latest_at
+            continue
+        if len(merged) >= limit:
+            continue
+
+        ui_link = f"#/traffic?scan={scan_id}" if scan_id else "#/traffic"
+        merged[dedup_id] = {
+            "id": dedup_id,
+            "assessment_id": safe_aid,
+            "scan_id": scan_id,
+            "source": "passive_alert",
+            "source_label": "受動アラート",
+            "source_id": alert_id or rule_id,
+            "rule_id": _safe_text(rule_id, max_len=80),
+            "severity": sev,
+            "title": _safe_text(f"受動アラート: {rule_id}", max_len=140),
+            "summary": reason,
+            "url": url,
+            "latest_at": latest_at,
+            "occurrence_count": 1,
+            "attach_ref": {"kind": "alert", "item_id": alert_id or rule_id, "scan_id": scan_id, "assessment_id": safe_aid},
+            "ui_link": ui_link,
+            "manual_setup_link": f"#/setup?scan={scan_id}" if scan_id else "#/setup",
+            "read_only": True,
+            "triggers_network": False,
+        }
+
+    for row in advisor_events:
+        if not isinstance(row, Mapping):
+            continue
+        row_aid = str(row.get("assessment_id") or safe_aid).strip() or safe_aid
+        if row_aid != safe_aid:
+            continue
+        scan_id = str(row.get("scan_id") or "").strip()
+        card_id = str(row.get("card_id") or row.get("id") or "").strip()
+        event = row.get("event") if isinstance(row.get("event"), Mapping) else row
+        action = str(event.get("action") or "analysis").strip()
+        if action not in {"analysis", "analysis_requested", "adopt", "hold", "reject", "reanalyze"}:
+            continue
+        llm_status = str(event.get("llm_status") or event.get("state") or "open").strip()
+        notes = event.get("notes") if isinstance(event.get("notes"), list) else []
+        summary_src = " / ".join(str(n) for n in notes[:2] if n) or str(event.get("reason") or event.get("llm_reason") or f"Advisor 状態: {llm_status}")
+        latest_at = _safe_text(event.get("timestamp") or "", max_len=64)
+        sev = "medium" if llm_status in {"succeeded", "accepted"} else ("low" if llm_status == "deferred" else "info")
+
+        dedup_id = notification_dedup_key(
+            assessment_id=safe_aid,
+            source="advisor_analysis",
+            source_id=card_id or "advisor",
+            rule_or_kind=f"{action}:{llm_status}",
+            target_url=scan_id,
+        )
+        existing = merged.get(dedup_id)
+        if existing is not None:
+            existing["occurrence_count"] += 1
+            if latest_at and latest_at > existing["latest_at"]:
+                existing["latest_at"] = latest_at
+            continue
+        if len(merged) >= limit:
+            continue
+
+        ui_link = f"#/crawl?mode=tasks&scan={scan_id}" if scan_id else "#/crawl?mode=tasks"
+        merged[dedup_id] = {
+            "id": dedup_id,
+            "assessment_id": safe_aid,
+            "scan_id": scan_id,
+            "source": "advisor_analysis",
+            "source_label": "Advisor 分析結果",
+            "source_id": card_id or "advisor",
+            "rule_id": _safe_text(action, max_len=80),
+            "severity": sev,
+            "title": _safe_text(f"Advisor 分析 ({llm_status}): {card_id[:16] or 'card'}", max_len=140),
+            "summary": _safe_text(summary_src),
+            "url": "",
+            "latest_at": latest_at,
+            "occurrence_count": 1,
+            "attach_ref": {"kind": "report", "item_id": "scan_summary", "scan_id": scan_id, "assessment_id": safe_aid},
+            "ui_link": ui_link,
+            "manual_setup_link": f"#/setup?scan={scan_id}" if scan_id else "#/setup",
+            "read_only": True,
+            "triggers_network": False,
+        }
+
+    items = list(merged.values())
+    items.sort(key=lambda item: (-SEVERITY_RANK.get(item["severity"], 0), item["latest_at"]), reverse=False)
+    items.sort(key=lambda item: (SEVERITY_RANK.get(item["severity"], 0), item["latest_at"]), reverse=True)
+    return items[:limit]
+
+
+def filter_notifications(
+    items: Sequence[Mapping[str, Any]],
+    *,
+    read_ids: set[str] | frozenset[str] = frozenset(),
+    source: str = "all",
+    min_severity: str = "all",
+    unread_only: bool = False,
+) -> list[dict[str, Any]]:
+    """通知一覧を既読・種別・重要度で絞り込む（純粋関数）。"""
+    src_filter = str(source or "all").strip().lower()
+    sev_filter = str(min_severity or "all").strip().lower()
+    min_rank = SEVERITY_RANK.get(sev_filter, -1) if sev_filter != "all" else -1
+    out: list[dict[str, Any]] = []
+    for raw in items:
+        item = deepcopy(dict(raw))
+        nid = str(item.get("id") or "")
+        is_read = nid in read_ids
+        item["read"] = is_read
+        if unread_only and is_read:
+            continue
+        if src_filter != "all" and item.get("source") != src_filter:
+            continue
+        if min_rank >= 0 and SEVERITY_RANK.get(str(item.get("severity") or "info"), 0) < min_rank:
+            continue
+        out.append(item)
+    return out
+
+
+class AssessmentNotificationStore:
+    """(principal, assessment_id) 単位で隔離された通知の既読・頻度設定ストア。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._scopes: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _evict_locked(self, principal: str) -> None:
+        p_keys = [k for k in self._scopes if k[0] == principal]
+        while len(p_keys) >= MAX_ASSESSMENTS_PER_PRINCIPAL:
+            oldest = min(p_keys, key=lambda k: self._scopes[k]["updated_at"])
+            self._scopes.pop(oldest, None)
+            p_keys.remove(oldest)
+        while len(self._scopes) >= MAX_TOTAL_SCOPES:
+            oldest = min(self._scopes.keys(), key=lambda k: self._scopes[k]["updated_at"])
+            self._scopes.pop(oldest, None)
+
+    def _bucket_locked(self, principal: str, assessment_id: str) -> dict[str, Any]:
+        safe_aid = safe_assessment_id(assessment_id)
+        key = (str(principal or "local-unauthenticated"), safe_aid)
+        bucket = self._scopes.get(key)
+        if bucket is None:
+            self._evict_locked(key[0])
+            bucket = {
+                "read_ids": [],
+                "delivered_ids": [],
+                "last_delivery": 0.0,
+                "preferences": deepcopy(DEFAULT_NOTIFICATION_PREFERENCES),
+                "updated_at": time.time(),
+            }
+            self._scopes[key] = bucket
+        return bucket
+
+    def get_state(self, principal: str, assessment_id: str) -> tuple[set[str], dict[str, Any]]:
+        with self._lock:
+            b = self._bucket_locked(principal, assessment_id)
+            return set(b["read_ids"]), deepcopy(b["preferences"])
+
+    def mark_read(self, principal: str, assessment_id: str, notification_ids: Sequence[str]) -> list[str]:
+        with self._lock:
+            b = self._bucket_locked(principal, assessment_id)
+            seen = set(b["read_ids"])
+            for nid in notification_ids:
+                val = str(nid or "").strip()
+                if val and val not in seen:
+                    b["read_ids"].append(val)
+                    seen.add(val)
+            if len(b["read_ids"]) > MAX_READ_IDS_PER_SCOPE:
+                b["read_ids"] = b["read_ids"][-MAX_READ_IDS_PER_SCOPE:]
+            b["updated_at"] = time.time()
+            return list(b["read_ids"])
+
+    def delivery(self, principal: str, assessment_id: str, items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        with self._lock:
+            b = self._bucket_locked(principal, assessment_id)
+            frequency = b["preferences"]["frequency"]
+            now = time.monotonic()
+            pending = [item for item in items if not item.get("read") and item["id"] not in b["delivered_ids"]]
+            due = frequency == "immediate" or (frequency == "digest" and now - b["last_delivery"] >= 60)
+            delivered = pending if due else []
+            if delivered:
+                b["last_delivery"] = now
+                b["delivered_ids"] = (b["delivered_ids"] + [item["id"] for item in delivered])[-MAX_READ_IDS_PER_SCOPE:]
+            return {"frequency": frequency, "count": len(delivered),
+                    "summary": (f"新しい通知 {len(delivered)} 件" if frequency == "digest"
+                                else (delivered[0]["title"] if delivered else ""))}
+
+    def update_preferences(
+        self,
+        principal: str,
+        assessment_id: str,
+        raw_prefs: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        with self._lock:
+            b = self._bucket_locked(principal, assessment_id)
+            merged = {**b["preferences"], **dict(raw_prefs)}
+            clean = normalize_preferences(merged)
+            b["preferences"] = clean
+            b["updated_at"] = time.time()
+            return deepcopy(clean)
+
+
+def collect_assessment_notifications_from_server(
+    server: Any,
+    assessment_id: str,
+    *,
+    scan_id: str = "",
+) -> list[dict[str, Any]]:
+    """指定 Assessment に属するスキャン成果物のみから通知を安全に読み取る（対象通信ゼロ）。"""
+    safe_aid = safe_assessment_id(assessment_id)
+    scopes = server._list_context_chat_scopes() if hasattr(server, "_list_context_chat_scopes") else []
+    scoped_scans = [
+        item for item in scopes
+        if isinstance(item, Mapping)
+        and str(item.get("assessment_id") or "default") == safe_aid
+        and (not scan_id or str(item.get("scan_id") or "") == scan_id)
+    ]
+
+    passive_rows: list[dict[str, Any]] = []
+    advisor_rows: list[dict[str, Any]] = []
+
+    for sc in scoped_scans:
+        sid = str(sc.get("scan_id") or "").strip()
+        if not sid or not hasattr(server, "_scan_dir"):
+            continue
+        scan_dir = server._scan_dir(sid)
+        if scan_dir is None or not scan_dir.is_dir():
+            continue
+
+        alerts_file = scan_dir / "passive_alerts.json"
+        if alerts_file.is_file():
+            try:
+                if alerts_file.stat().st_size <= MAX_JSON_BYTES:
+                    loaded = json.loads(alerts_file.read_text(encoding="utf-8"))
+                    rows = loaded.get("alerts") if isinstance(loaded, dict) else (loaded if isinstance(loaded, list) else [])
+                    for r in rows or []:
+                        if isinstance(r, Mapping):
+                            passive_rows.append({**dict(r), "assessment_id": safe_aid, "scan_id": sid})
+            except Exception:
+                pass
+
+        reviews_file = scan_dir / "advisor_reviews.jsonl"
+        if reviews_file.is_file():
+            try:
+                if reviews_file.stat().st_size <= MAX_JSON_BYTES:
+                    for line in reviews_file.read_text(encoding="utf-8").splitlines()[:200]:
+                        if not line.strip():
+                            continue
+                        rec = json.loads(line)
+                        if isinstance(rec, Mapping):
+                            advisor_rows.append({**dict(rec), "assessment_id": safe_aid, "scan_id": sid})
+            except Exception:
+                pass
+
+    return aggregate_notifications(
+        assessment_id=safe_aid,
+        passive_alerts=passive_rows,
+        advisor_events=advisor_rows,
+    )
+
+
+__all__ = [
+    "AssessmentNotificationStore",
+    "DEFAULT_NOTIFICATION_PREFERENCES",
+    "NOTIFICATION_FREQUENCIES",
+    "NOTIFICATION_SOURCES",
+    "SEVERITY_ORDER",
+    "aggregate_notifications",
+    "collect_assessment_notifications_from_server",
+    "filter_notifications",
+    "normalize_preferences",
+    "notification_dedup_key",
+]
