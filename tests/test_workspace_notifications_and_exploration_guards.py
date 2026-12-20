@@ -34,8 +34,8 @@ def test_notification_reads_are_cached_by_file_signature(tmp_path, monkeypatch):
     _seed_scans(tmp_path, count=40, alerts_per_scan=400)
     server = MonitorServer(port=0, output_dir=str(tmp_path))
     calls = []
-    original = notifications.aggregate_notifications
-    monkeypatch.setattr(notifications, "aggregate_notifications",
+    original = notifications.aggregate_notifications_counted
+    monkeypatch.setattr(notifications, "aggregate_notifications_counted",
                         lambda **kw: calls.append(1) or original(**kw))
     with TestClient(server.app) as client:
         first = client.get("/api/v1/workspace/notifications?assessment_id=default")
@@ -117,3 +117,67 @@ def test_manual_observation_owned_elsewhere_returns_409_and_keeps_token(tmp_path
         retried = start("assessment_beta", token)
         assert retried.status_code == 200, "the token must survive a failed precondition"
         client.post("/api/v1/workspace/exploration/stop", json={"assessment_id": "assessment_beta"})
+
+
+def _write_alerts(directory: Path, count: int, prefix: str = "a") -> None:
+    (directory / "passive_alerts.json").write_text(json.dumps({"alerts": [
+        {"alert_id": f"{prefix}-{j}", "rule_id": f"rule-{prefix}-{j}", "severity": "low",
+         "url": f"http://alpha.invalid/{prefix}/{j}", "evidence": {"reason": f"reason {j}"}}
+        for j in range(count)]}), encoding="utf-8")
+
+
+def _single_scan(tmp_path, monkeypatch, alerts: int):
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    _seed_scans(tmp_path, count=1, alerts_per_scan=0)
+    _write_alerts(tmp_path / "20261221_000000", alerts)
+    return MonitorServer(port=0, output_dir=str(tmp_path))
+
+
+def test_notification_total_and_remaining_are_reported_without_dropping(tmp_path, monkeypatch):
+    server = _single_scan(tmp_path, monkeypatch, 450)
+    with TestClient(server.app) as client:
+        first = client.get("/api/v1/workspace/notifications?assessment_id=default&limit=50").json()
+        assert first["total"] == 450 and first["unread_count"] == 450
+        assert first["not_shown"] == 400 and first["has_more"] is True
+        assert first["source_truncated"] is False
+        seen, offset = set(), 0
+        while True:
+            page = client.get(f"/api/v1/workspace/notifications?assessment_id=default&limit=200&offset={offset}").json()
+            seen.update(n["id"] for n in page["notifications"])
+            if page["next_offset"] is None:
+                break
+            offset = page["next_offset"]
+        assert len(seen) == 450
+
+
+def test_notification_source_row_cut_is_counted_and_flagged(tmp_path, monkeypatch):
+    server = _single_scan(tmp_path, monkeypatch, 1200)
+    with TestClient(server.app) as client:
+        body = client.get("/api/v1/workspace/notifications?assessment_id=default").json()
+        assert body["source_truncated"] is True
+        assert body["source_rows_not_read"] == 700 and body["total"] == 500
+        assert "上限" in body["reason"]
+
+
+def test_notification_cap_overflow_is_counted_and_flagged(tmp_path, monkeypatch):
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    _seed_scans(tmp_path, count=4, alerts_per_scan=0)
+    for i in range(4):
+        _write_alerts(tmp_path / f"20261221_{i:06d}", 500, prefix=f"s{i}")
+    server = MonitorServer(port=0, output_dir=str(tmp_path))
+    with TestClient(server.app) as client:
+        body = client.get("/api/v1/workspace/notifications?assessment_id=default&limit=10").json()
+        assert body["total"] == 2000 and body["omitted_by_cap"] == 1000
+        assert body["source_truncated"] is True and body["not_shown"] >= 1000
+
+
+def test_advisor_review_lines_beyond_the_read_limit_are_counted(tmp_path, monkeypatch):
+    server = _single_scan(tmp_path, monkeypatch, 0)
+    reviews = tmp_path / "20261221_000000" / "advisor_reviews.jsonl"
+    reviews.write_text("\n".join(json.dumps({"card_id": f"card-{i}", "action": "hold", "state": "open",
+                                             "timestamp": f"2026-12-21T01:{i % 60:02d}:00Z"})
+                                 for i in range(300)), encoding="utf-8")
+    with TestClient(server.app) as client:
+        body = client.get("/api/v1/workspace/notifications?assessment_id=default").json()
+        assert body["source_rows_not_read"] == 100 and body["source_truncated"] is True
+        assert body["total"] == 200

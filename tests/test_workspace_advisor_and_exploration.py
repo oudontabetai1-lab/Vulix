@@ -664,43 +664,60 @@ def test_assessment_exploration_never_crawls_the_default_config_target(tmp_path:
             srv.server_close()
 
 
-async def _max_loop_gap(app, paths) -> float:
-    """リクエスト処理中にイベントループが止まった最長時間を測る。"""
-    gap = 0.0
+async def _drive_with_loop_progress_probe(app, paths, module):
+    """通知の読取関数を包み、読取が (1) イベントループのスレッド外で走り (2) 読取のあとでもループが進行する
+    ことを確かめる。所要時間のしきい値ではなく進行の有無で判定するので、速度や GIL 競合に左右されない。
+    ループ上で同期実行されると、ループは進行できないため必ず検出される。"""
+    import threading
+
+    state = {"ticks": 0, "on_loop": 0, "progressed": [], "loop_thread": threading.get_ident()}
     stop = False
 
     async def heartbeat():
-        nonlocal gap
-        last = time.perf_counter()
         while not stop:
-            await asyncio.sleep(0.01)
-            now = time.perf_counter()
-            gap = max(gap, now - last - 0.01)
-            last = now
+            state["ticks"] += 1
+            await asyncio.sleep(0.005)
 
+    def probed(fn):
+        def inner(*args, **kwargs):
+            result = fn(*args, **kwargs)
+            if threading.get_ident() == state["loop_thread"]:
+                state["on_loop"] += 1
+                return result
+            start = state["ticks"]
+            deadline = time.monotonic() + 5
+            while state["ticks"] == start and time.monotonic() < deadline:
+                time.sleep(0.005)
+            state["progressed"].append(state["ticks"] > start)
+            return result
+        return inner
+
+    for name in ("collect_assessment_notifications_with_meta", "collect_assessment_notifications_from_server"):
+        setattr(module, name, probed(getattr(module, name)))
     task = asyncio.create_task(heartbeat())
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
             for path in paths:
-                response = await client.get(path)
-                assert response.status_code == 200
+                assert (await client.get(path)).status_code == 200
     finally:
         stop = True
         await task
-    return gap
-
+    return state
 
 
 def test_notification_reads_do_not_block_event_loop(tmp_path: Path, monkeypatch):
-    """大量の受動アラートがあっても、通知・descriptor の読取中にイベントループが止まらない。"""
-    import asyncio
+    """大量の受動アラートがあっても、通知・descriptor の読取はループ外で走りループを止めない。"""
     import wscan.monitor as monitor_mod
+    import wscan.workspace_api as workspace_api
     from tests.test_workspace_notifications_and_exploration_guards import _seed_scans
 
     monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    for name in ("collect_assessment_notifications_with_meta", "collect_assessment_notifications_from_server"):
+        monkeypatch.setattr(workspace_api, name, getattr(workspace_api, name))
     _seed_scans(tmp_path, count=40, alerts_per_scan=400)
     server = MonitorServer(port=0, output_dir=str(tmp_path))
     paths = ["/api/v1/workspace/notifications?assessment_id=default",
              "/api/v1/workspace/descriptor?assessment_id=default"]
-    gap = asyncio.run(_max_loop_gap(server.app, paths))
-    assert gap < 0.5, f"event loop stalled for {gap:.2f}s"
+    state = asyncio.run(_drive_with_loop_progress_probe(server.app, paths, workspace_api))
+    assert state["on_loop"] == 0, "notification reads ran on the event loop thread"
+    assert len(state["progressed"]) >= 2 and all(state["progressed"]), "event loop made no progress after a read"

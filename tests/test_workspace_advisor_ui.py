@@ -110,3 +110,28 @@ def test_advisor_review_buttons_popover_and_browser_workbench_bridge():
         page.wait_for_function(
             "() => document.querySelector('#ctxChatStatusRegion').textContent.includes('保存済み証跡がありません')")
         harness.assert_no_errors(page)
+
+
+def test_notification_panel_reports_remaining_and_loads_more():
+    require_browser()
+    import json
+    with UIHarness(auth_token="local-ui-fixture") as harness:
+        harness.seed_representative_scans()
+        (harness.output_dir / "20261026_100000" / "passive_alerts.json").write_text(json.dumps({"alerts": [
+            {"alert_id": f"ui-{i}", "rule_id": f"ui-rule-{i}", "severity": "low",
+             "url": f"http://store.internal.local/p/{i}", "evidence": {"reason": f"reason {i}"}}
+            for i in range(120)]}), encoding="utf-8")
+        page = _open_authenticated(harness, 1280, "#/findings?scan=20261026_100000")
+        page.locator(".ctx-attach-btn").first.click()
+        page.wait_for_selector(".ctx-chat-chip code")
+        page.locator("#contextChatPanel summary", has_text="通知（受動アラート・分析結果）").click()
+        panel = page.locator("#ctxAdvisorTools")
+        panel.get_by_text("あと 70 件は未表示です。").wait_for()
+        assert "全 120 件" in panel.text_content()
+        panel.get_by_role("button", name="さらに読み込む").click()
+        panel.get_by_text("あと 20 件は未表示です。").wait_for()
+        panel.get_by_role("button", name="さらに読み込む").click()
+        page.wait_for_function("() => !document.querySelector('#ctxAdvisorTools [data-more]')")
+        titles = panel.locator("details details summary", has_text="受動アラート")
+        assert titles.count() == 120
+        harness.assert_no_errors(page)

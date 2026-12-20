@@ -44,6 +44,7 @@ from wscan.workspace_model import (
 from wscan.workspace_notifications import (
     AssessmentNotificationStore,
     collect_assessment_notifications_from_server,
+    MAX_NOTIFICATIONS_PER_ASSESSMENT,
     collect_assessment_notifications_with_meta,
     filter_notifications,
 )
@@ -524,7 +525,7 @@ def register_workspace_routes(app: Any, server: Any) -> None:
         notif_store = _notification_store_for(server)
         read_ids, notif_prefs = notif_store.get_state(principal, safe_aid)
         # ファイル読取とサニタイズはイベントループ外で行う（結果は mtime/サイズ単位でキャッシュ）。
-        all_notifs = await asyncio.to_thread(collect_assessment_notifications_from_server, server, safe_aid)
+        all_notifs, notif_meta = await asyncio.to_thread(collect_assessment_notifications_with_meta, server, safe_aid)
         unread_count = sum(1 for item in all_notifs if item["id"] not in read_ids)
 
         migration_sources = await asyncio.to_thread(_list_migration_sources, server, safe_aid, scoped_scans)
@@ -545,7 +546,8 @@ def register_workspace_routes(app: Any, server: Any) -> None:
             "observation_enabled": _observation_enabled(server),
             "analysis_status": _analysis_status_summary(server, llm_cfg),
             "notifications_summary": {
-                "total": len(all_notifs),
+                "total": int(notif_meta.get("total", len(all_notifs))),
+                "truncated": bool(notif_meta.get("truncated")),
                 "unread": unread_count,
                 "frequency": notif_prefs.get("frequency", "immediate"),
             },
@@ -1008,17 +1010,30 @@ def register_workspace_routes(app: Any, server: Any) -> None:
             unread_only=eff_unread,
         )
         unread_total = sum(1 for item in all_items if item["id"] not in read_ids)
+        omitted = int(source_meta.get("omitted_by_cap", 0))
+        rows_not_read = int(source_meta.get("source_rows_not_read", 0))
+        remaining = max(0, len(filtered) - offset - limit)
+        if not all_items:
+            reason = "データなし: この Assessment の受動アラートや分析通知はまだありません。"
+        elif source_meta.get("truncated"):
+            reason = (f"上限のため一部を表示できません: 読み取り対象外 {rows_not_read} 行、"
+                      f"件数上限（{MAX_NOTIFICATIONS_PER_ASSESSMENT} 件）を超えた {omitted} 件。")
+        else:
+            reason = ""
         return JSONResponse({
             "assessment_id": safe_aid,
             "scan_id": scan_id.strip(),
             "status": "available" if all_items else "no_data",
-            "reason": "" if all_items else "データなし: この Assessment の受動アラートや分析通知はまだありません。",
+            "reason": reason,
             "notifications": filtered[offset:offset + limit],
-            "has_more": offset + limit < len(filtered),
-            "next_offset": offset + limit if offset + limit < len(filtered) else None,
+            "has_more": remaining > 0,
+            "next_offset": offset + limit if remaining > 0 else None,
+            "not_shown": remaining + omitted,
+            "omitted_by_cap": omitted,
+            "source_rows_not_read": rows_not_read,
             "source_truncated": bool(source_meta.get("truncated")),
             "delivery": notif_store.delivery(principal, safe_aid, filtered),
-            "total": len(all_items),
+            "total": int(source_meta.get("total", len(all_items))),
             "unread_count": unread_total,
             "preferences": prefs,
             "read_only": True,

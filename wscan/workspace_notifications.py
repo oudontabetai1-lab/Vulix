@@ -30,14 +30,15 @@ NOTIFICATION_SOURCES: tuple[str, ...] = ("all", "passive_alert", "advisor_analys
 SEVERITY_ORDER: tuple[str, ...] = ("info", "low", "medium", "high", "critical")
 SEVERITY_RANK: dict[str, int] = {sev: idx for idx, sev in enumerate(SEVERITY_ORDER)}
 
-MAX_NOTIFICATIONS_PER_ASSESSMENT = 200
+MAX_NOTIFICATIONS_PER_ASSESSMENT = 1000
+MAX_ADVISOR_LINES_PER_SCAN = 200
 MAX_READ_IDS_PER_SCOPE = 500
 MAX_JSON_BYTES = 4 * 1024 * 1024
 # サニタイズ前に読む生アラート行の上限。Scan 数が多くても 1 回の計算量を一定に保つ。
 MAX_SOURCE_ROWS_TOTAL = 2000
 MAX_SOURCE_ROWS_PER_SCAN = 500
 MAX_NOTIFICATION_ID_LENGTH = 80
-MAX_CACHE_ENTRIES = 32
+MAX_CACHE_ENTRIES = 8
 
 DEFAULT_NOTIFICATION_PREFERENCES: dict[str, Any] = {
     "frequency": "immediate",
@@ -116,10 +117,23 @@ def aggregate_notifications(
     advisor_events: Sequence[Mapping[str, Any]] = (),
     limit: int = MAX_NOTIFICATIONS_PER_ASSESSMENT,
 ) -> list[dict[str, Any]]:
+    """``aggregate_notifications_counted`` の件数上限適用後の一覧だけを返す。"""
+    return aggregate_notifications_counted(
+        assessment_id=assessment_id, passive_alerts=passive_alerts,
+        advisor_events=advisor_events, limit=limit)[0]
+
+
+def aggregate_notifications_counted(
+    *,
+    assessment_id: str,
+    passive_alerts: Sequence[Mapping[str, Any]] = (),
+    advisor_events: Sequence[Mapping[str, Any]] = (),
+    limit: int = MAX_NOTIFICATIONS_PER_ASSESSMENT,
+) -> tuple[list[dict[str, Any]], int]:
     """単一 Assessment の受動アラートと Advisor 分析結果を重複抑制・秘匿化して集約する（純粋関数）。
 
     件数上限は重要度順に並べた後で適用する（読み取り順で打ち切ると、後から読んだ重要な通知が落ちる）。
-    入力行数は呼び出し側（collect_*）が上限を掛けている。
+    入力行数は呼び出し側（collect_*）が上限を掛けている。戻り値は (上限適用後の一覧, 上限前の件数)。
     """
     safe_aid = safe_assessment_id(assessment_id)
     merged: dict[str, dict[str, Any]] = {}
@@ -233,7 +247,8 @@ def aggregate_notifications(
     items = list(merged.values())
     items.sort(key=lambda item: (-SEVERITY_RANK.get(item["severity"], 0), item["latest_at"]), reverse=False)
     items.sort(key=lambda item: (SEVERITY_RANK.get(item["severity"], 0), item["latest_at"]), reverse=True)
-    return items[:limit]
+    # 上限で切る前の重複排除後の件数も返し、呼び出し側が「何件隠れたか」を報告できるようにする。
+    return items[:limit], len(items)
 
 
 def filter_notifications(
@@ -356,9 +371,10 @@ def _file_signature(path: Path) -> tuple[int, int] | None:
     return (st.st_mtime_ns, st.st_size)
 
 
-def _tail_rows(rows: Sequence[Any], limit: int) -> tuple[list[Any], bool]:
+def _tail_rows(rows: Sequence[Any], limit: int) -> tuple[list[Any], int]:
+    """最新側 ``limit`` 行を残し、読まなかった行数を返す。"""
     kept = [r for r in rows if isinstance(r, Mapping)]
-    return (kept[-limit:], True) if len(kept) > limit else (kept, False)
+    return kept[-limit:], max(0, len(kept) - limit)
 
 
 def collect_assessment_notifications_with_meta(
@@ -404,7 +420,7 @@ def collect_assessment_notifications_with_meta(
     per_scan = max(10, min(MAX_SOURCE_ROWS_PER_SCAN, MAX_SOURCE_ROWS_TOTAL // max(1, len(scan_dirs))))
     passive_rows: list[dict[str, Any]] = []
     advisor_rows: list[dict[str, Any]] = []
-    truncated = False
+    rows_not_read = 0
 
     for sid, scan_dir in scan_dirs:
         alerts_file = scan_dir / "passive_alerts.json"
@@ -413,8 +429,8 @@ def collect_assessment_notifications_with_meta(
             try:
                 loaded = json.loads(alerts_file.read_text(encoding="utf-8"))
                 rows = loaded.get("alerts") if isinstance(loaded, dict) else (loaded if isinstance(loaded, list) else [])
-                kept, cut = _tail_rows(rows or [], per_scan)
-                truncated = truncated or cut
+                kept, skipped = _tail_rows(rows or [], per_scan)
+                rows_not_read += skipped
                 passive_rows.extend({**dict(r), "assessment_id": safe_aid, "scan_id": sid} for r in kept)
             except Exception:
                 pass
@@ -423,7 +439,10 @@ def collect_assessment_notifications_with_meta(
         signature = _file_signature(reviews_file)
         if signature is not None and signature[1] <= MAX_JSON_BYTES:
             try:
-                for line in reviews_file.read_text(encoding="utf-8").splitlines()[:200]:
+                lines = reviews_file.read_text(encoding="utf-8").splitlines()
+                # 追記型の履歴なので最新側を読み、読まなかった行数は数えて報告する。
+                rows_not_read += max(0, len(lines) - MAX_ADVISOR_LINES_PER_SCAN)
+                for line in lines[-MAX_ADVISOR_LINES_PER_SCAN:]:
                     if not line.strip():
                         continue
                     rec = json.loads(line)
@@ -432,12 +451,19 @@ def collect_assessment_notifications_with_meta(
             except Exception:
                 pass
 
-    items = aggregate_notifications(
+    items, total = aggregate_notifications_counted(
         assessment_id=safe_aid,
         passive_alerts=passive_rows,
         advisor_events=advisor_rows,
     )
-    meta = {"truncated": truncated, "rows_read_limit_per_scan": per_scan}
+    omitted = max(0, total - len(items))
+    meta = {
+        "total": total,
+        "omitted_by_cap": omitted,
+        "source_rows_not_read": rows_not_read,
+        "truncated": bool(rows_not_read or omitted),
+        "rows_read_limit_per_scan": per_scan,
+    }
     with cache["lock"]:
         entries = cache["entries"]
         if len(entries) >= MAX_CACHE_ENTRIES:
@@ -463,6 +489,7 @@ __all__ = [
     "NOTIFICATION_SOURCES",
     "SEVERITY_ORDER",
     "aggregate_notifications",
+    "aggregate_notifications_counted",
     "collect_assessment_notifications_from_server",
     "collect_assessment_notifications_with_meta",
     "filter_notifications",

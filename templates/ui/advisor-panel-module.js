@@ -61,14 +61,21 @@
       });
     }
     const list = node('div', '', notices);
-    async function refreshNotifications() {
-      const r = await api.get(`/api/v1/workspace/notifications?${q}`);
+    let loaded = 0;
+    async function refreshNotifications(append = false) {
+      const offset = append === true ? loaded : 0;
+      const r = await api.get(`/api/v1/workspace/notifications?${q}&offset=${offset}`);
       if (!isCurrent()) return;
-      list.replaceChildren();
+      if (!append) { list.replaceChildren(); loaded = 0; }
+      else list.querySelectorAll('[data-more]').forEach(el => el.remove());
       if (!r.ok) { node('p', '通知を取得できません。', list); return; }
       Object.entries(prefs).forEach(([k, el]) => { el.value = r.data.preferences[k]; });
-      node('p', `未読 ${r.data.unread_count} 件 / ${r.data.reason || '重複をまとめて表示'}${r.data.has_more ? ` / 重要度順に先頭 ${(r.data.notifications || []).length} 件を表示（全 ${r.data.total} 件）` : ''}${r.data.source_truncated ? ' / 読取上限のため各 Scan の最新分のみ' : ''}`, list);
-      (r.data.notifications || []).forEach(n => {
+      const items = r.data.notifications || [];
+      loaded = offset + items.length;
+      if (!append) {
+        node('p', `未読 ${r.data.unread_count} 件 / 全 ${r.data.total} 件 / ${r.data.reason || '重複をまとめて表示'}`, list);
+      }
+      items.forEach(n => {
         const row = node('details', '', list); node('summary', `${n.read ? '既読' : '未読'} ${n.title}`, row);
         node('p', n.summary, row);
         button('根拠を Advisor へ添付', () => isCurrent() && attachItem(n.attach_ref), row);
@@ -77,8 +84,15 @@
           await refreshNotifications();
         }, row);
       });
+      if (r.data.has_more) {
+        const more = node('div', '', list); more.dataset.more = '1';
+        node('p', `あと ${r.data.not_shown} 件は未表示です。`, more);
+        button(`さらに読み込む`, () => refreshNotifications(true), more);
+      } else if (r.data.not_shown > 0) {
+        const note = node('p', `上限のため ${r.data.not_shown} 件は表示できません。`, list); note.dataset.more = '1';
+      }
     }
-    button('通知を更新', refreshNotifications, notices);
+    button('通知を更新', () => refreshNotifications(), notices);
     await refreshNotifications();
     if (!isCurrent() || !scanId) return;
     const cards = node('details'); node('summary', '手動分析・再分析・提案レビュー', cards);
