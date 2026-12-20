@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import hashlib
 import os
 from pathlib import Path
 import platform
@@ -166,6 +167,9 @@ def child(args):
 
         @self.app.on_event("startup")
         async def start():
+            # run_serve installs config after __init__; override only after setup.
+            self.llm_cfg = {"provider": "none"}
+            self.default_scan_cfg.update({"provider": "none", "llm": "none"})
             self.synthetic_task = asyncio.create_task(produce())
 
         @self.app.on_event("shutdown")
@@ -176,7 +180,13 @@ def child(args):
 
         @self.app.get("/synthetic-metrics")
         async def metrics():
-            base = {"produced": self.synthetic_count, "persisted": self.synthetic_persisted}
+            base = {
+                "produced": self.synthetic_count, "persisted": self.synthetic_persisted,
+                "effective_llm": {
+                    "provider": self.llm_cfg.get("provider"),
+                    "model": self.default_scan_cfg.get("llm"),
+                },
+            }
             if hasattr(self, "monitor_metrics"):
                 return {**base, **self.monitor_metrics()}
             return {**base, "history_events": len(self.event_history)}
@@ -193,6 +203,19 @@ def measure(args):
     from playwright.sync_api import sync_playwright
     from tests.ui_harness import find_free_port
 
+    # Capture the source actually launched, even if the checkout changes during a soak.
+    provenance = {
+        "head": subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
+        ).strip(),
+        "tree": subprocess.check_output(
+            ["git", "rev-parse", "HEAD^{tree}"], cwd=ROOT, text=True
+        ).strip(),
+        "working_diff_sha256": hashlib.sha256(
+            subprocess.check_output(["git", "diff", "HEAD"], cwd=ROOT)
+        ).hexdigest(),
+        "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+    }
     args.output.mkdir(parents=True, exist_ok=True)
     args.port = find_free_port()
     env = {
@@ -368,14 +391,12 @@ def measure(args):
                             "seconds": round(time.monotonic() - start, 2),
                             "rate_requested": args.rate,
                             "evidence_every": args.evidence_every,
-                            "llm": "none (provider=none)",
+                            "llm": samples[-1]["server"]["effective_llm"],
                             "platform": sys.platform,
                             "machine": platform.machine(),
                             "cpu_count": os.cpu_count(),
                             "python": sys.version.split()[0],
-                            "head": subprocess.check_output(
-                                ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
-                            ).strip(),
+                            **provenance,
                             "summary": summary,
                         }
                         (args.output / "metadata.json").write_text(
