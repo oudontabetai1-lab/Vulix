@@ -14,7 +14,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from wscan.check_catalog import catalog_version, get_check_references
 from wscan.request_logger import redact_text, redact_url
-from wscan.scanners.info_disclosure import _CONTENT_PATTERNS, _TECH_HEADERS
+from wscan.scanners.info_disclosure import _CONTENT_PATTERNS, _TECH_HEADERS, _matches_content_pattern
 from wscan.scanners.security_headers import (
     _HEADER_CHECKS, SecurityHeadersScanner, evaluate_security_header_rules,
 )
@@ -65,8 +65,9 @@ def custom_rules_from_data(rows: Any) -> tuple[list[Rule], dict[str, Any]]:
             raw["selector"].startswith("http.response_headers.")
             and raw["selector"].removeprefix("http.response_headers.").lower() in ALLOWED_HEADERS
         )
-        if (not raw["rule_id"] or raw["rule_id"].startswith("passive.") or len(raw["rule_id"]) > 80 or not raw["version"] or len(raw["version"]) > 40
+        if (not raw["rule_id"].strip() or raw["rule_id"].casefold().startswith("passive.") or len(raw["rule_id"]) > 80 or not raw["version"].strip() or len(raw["version"]) > 40
                 or not selector_ok or raw["operator"] not in OPERATORS
+                or raw["selector"] == "http.response_headers" and raw["operator"] not in {"present", "missing"}
                 or len(raw["value"]) > MAX_RULE_TEXT or raw["severity"] not in {"critical", "high", "medium", "low", "info"}
                 or len(raw["reason"]) > MAX_RULE_TEXT or len(raw["check_id"]) > 80):
             invalid += 1
@@ -95,7 +96,17 @@ def _safe_url(value: Any) -> str:
 def _safe_capture_id(value: Any) -> str:
     """Capture ID は秘匿の可能性を排除するため、表示値では常に不可逆化する。"""
     raw = str(value or "")
-    return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:24] if raw else ""
+    if not raw:
+        return ""
+    if re.fullmatch(r"capture-sha256:[0-9a-f]{24}", raw):
+        return raw
+    return "capture-sha256:" + hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:24]
+
+
+def _legacy_capture_id(value: Any) -> str:
+    """旧版が保存した24桁hex digestは再ハッシュせず、新形式の接頭辞を付ける。"""
+    raw = str(value or "")
+    return "capture-sha256:" + raw if re.fullmatch(r"[0-9a-f]{24}", raw) else _safe_capture_id(raw)
 
 
 def _matches(actual: Any, rule: Rule) -> bool:
@@ -127,7 +138,8 @@ def _rule_value(envelope: Mapping[str, Any], selector: str) -> Any:
     if selector == "http.response_body_preview":
         return http.get("response_body_preview")
     if selector == "http.response_headers":
-        return http.get("response_headers") if isinstance(http.get("response_headers"), Mapping) else {}
+        headers = http.get("response_headers") if isinstance(http.get("response_headers"), Mapping) else {}
+        return {key: value for key, value in headers.items() if str(key).lower() in ALLOWED_HEADERS}
     if selector.startswith("http.response_headers."):
         headers = http.get("response_headers") if isinstance(http.get("response_headers"), Mapping) else {}
         return _header_value(headers, selector.removeprefix("http.response_headers."))
@@ -166,7 +178,7 @@ def _standard_rules(envelope: Mapping[str, Any]) -> list[Rule]:
     body = http.get("response_body_preview")
     if isinstance(body, str) and body and "html" in content_type:
         for pattern, label in _CONTENT_PATTERNS.items():
-            if re.search(pattern, body[:MAX_BODY_PREVIEW], re.IGNORECASE | re.DOTALL):
+            if _matches_content_pattern(pattern, body[:MAX_BODY_PREVIEW]):
                 result.append(Rule("info_error_pattern", "1", "passive", "http.response_body_preview", "present", "", "medium", f"Page content matched existing information disclosure rule: {label}.", "info_disclosure"))
                 break
     return result
@@ -183,12 +195,13 @@ def evaluate_envelopes(envelopes: Sequence[Mapping[str, Any]], custom_rules: Any
         if isinstance(old, Mapping) and isinstance(old.get("alert_id"), str):
             saved = deepcopy(dict(old))
             saved["url"] = _safe_url(saved.get("url"))
+            saved["finding"] = None
             saved_evidence = saved.get("evidence")
             if isinstance(saved_evidence, Mapping):
                 saved_evidence = dict(saved_evidence)
                 old_ids = saved_evidence.get("capture_ids", [])
                 if isinstance(old_ids, (list, tuple)):
-                    saved_evidence["capture_ids"] = [_safe_capture_id(value) for value in old_ids if value][:MAX_CAPTURE_IDS]
+                    saved_evidence["capture_ids"] = [_legacy_capture_id(value) for value in old_ids if value][:MAX_CAPTURE_IDS]
                     saved_evidence["capture_ids_truncated"] = bool(saved_evidence.get("capture_ids_truncated") or len(old_ids) > MAX_CAPTURE_IDS)
                 else:
                     saved_evidence["capture_ids_truncated"] = True
@@ -287,6 +300,7 @@ def transition_alert(alert: Mapping[str, Any], state: str, *, actor: str, reason
     history.append({"state": state, "actor": redact_text(actor)[:80], "reason": redact_text(reason)[:MAX_RULE_TEXT], "timestamp": redact_text(timestamp)[:64]})
     updated["history"] = history
     updated["status"] = state
+    updated["finding"] = None
     updated["advisor_flags"] = ["false_positive"] if state == "false_positive" else []
     return updated
 

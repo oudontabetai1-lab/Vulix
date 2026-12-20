@@ -36,6 +36,16 @@ def test_safe_url_and_capture_metadata_do_not_expose_secrets():
         assert secret not in result
 
 
+def test_capture_ids_are_idempotent_across_re_evaluation():
+    first = evaluate_envelopes([envelope()])["alerts"]
+    second = evaluate_envelopes([envelope()], existing_alerts=first)["alerts"]
+    third = evaluate_envelopes([envelope()], existing_alerts=second)["alerts"]
+    alert_id = first[0]["alert_id"]
+    captures = [next(a for a in rows if a["alert_id"] == alert_id)["evidence"]["capture_ids"] for rows in (first, second, third)]
+    assert captures[0] == captures[1] == captures[2]
+    assert not next(a for a in third if a["alert_id"] == alert_id)["evidence"]["capture_ids_truncated"]
+
+
 def test_custom_rule_caps_selector_language_defaults_and_namespace():
     rows = [{"rule_id": f"custom-{i}", "version": "1", "selector": "http.response_headers",
              "operator": "present", "value": ""} for i in range(101)]
@@ -49,6 +59,13 @@ def test_custom_rule_caps_selector_language_defaults_and_namespace():
         {"rule_id": "custom-eval", "version": "1", "selector": "__import__", "operator": "contains", "value": "os"},
     ]
     assert custom_rules_from_data(attacks)[0] == []
+    for selector in ("http.response_headers.set-cookie", "http.response_headers.cookie"):
+        rejected = {"rule_id": "custom-secret", "version": "1", "selector": selector, "operator": "contains", "value": "secret"}
+        assert custom_rules_from_data([rejected])[0] == []
+    aggregate_oracle = {"rule_id": "custom-oracle", "version": "1", "selector": "http.response_headers", "operator": "contains", "value": "secret"}
+    assert custom_rules_from_data([aggregate_oracle])[0] == []
+    for field in ("rule_id", "version"):
+        assert custom_rules_from_data([{"rule_id": "custom", "version": "1", "selector": "http.status", "operator": "present", "value": "", field: "   "}])[0] == []
 
 
 def test_limits_are_validated_outer_loop_stops_and_truncation_is_exact():
@@ -110,3 +127,11 @@ def test_re_evaluation_preserves_review_state_and_history():
     matching = next(a for a in updated if a["alert_id"] == reviewed[0]["alert_id"])
     assert matching["status"] == "on_hold"
     assert matching["history"] == reviewed[0]["history"]
+
+
+def test_existing_alerts_and_transitions_never_create_findings():
+    existing = dict(evaluate_envelopes([envelope()])["alerts"][0], finding={"check_type": "xss"})
+    loaded = evaluate_envelopes([], existing_alerts=[existing])["alerts"][0]
+    assert loaded["finding"] is None
+    updated = transition_alert(existing, "suppressed", actor="reviewer", reason="known safe", timestamp="now")
+    assert updated["finding"] is None

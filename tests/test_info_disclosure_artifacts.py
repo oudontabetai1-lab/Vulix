@@ -33,7 +33,7 @@ class ContentPatternTests(unittest.TestCase):
         patterns = {**m._CONTENT_PATTERNS, **m._ARTIFACT_PATTERNS}
         return [
             label for pat, label in patterns.items()
-            if re.search(pat, sample, re.IGNORECASE | re.DOTALL)
+            if m._matches_content_pattern(pat, sample)
         ]
 
     def test_git_head(self):
@@ -65,6 +65,31 @@ class ContentPatternTests(unittest.TestCase):
         # 既存の .env シグネチャは継続。
         self.assertIn(".env file content", self._matches("APP_KEY=base64:xxx\nDB_PASSWORD=secret"))
 
+    def test_multi_gap_signatures_match_and_reject_nonmatches(self):
+        cases = (
+            (r"root:.*:/bin/(?:bash|sh)", "root:x:0:0:root:/root:/bin/bash", "root:x:0:0:/bin/fizz"),
+            (r"(?i)fatal\s+error.*on\s+line\s+\d+", "Fatal error: database failed on line 42", "Fatal error: database failed on line unknown"),
+            (r"(?i)microsoft.*ole.*db.*provider.*error", "Microsoft OLE DB provider returned an error", "Microsoft OLE DB provider returned a warning"),
+            (r"(?i)syntax error.*near.*line \d+", "Syntax error near token on line 17", "Syntax error near token on line none"),
+        )
+        for pattern, positive, negative in cases:
+            with self.subTest(pattern=pattern):
+                self.assertTrue(m._matches_content_pattern(pattern, positive))
+                self.assertFalse(m._matches_content_pattern(pattern, negative))
+                self.assertEqual(m._matches_content_pattern(pattern, positive),
+                                 re.search(pattern, positive, re.IGNORECASE | re.DOTALL) is not None)
+                self.assertEqual(m._matches_content_pattern(pattern, negative),
+                                 re.search(pattern, negative, re.IGNORECASE | re.DOTALL) is not None)
+
+    def test_multi_gap_signatures_handle_tens_of_kb_adversarial_body_quickly(self):
+        import time
+
+        attack = "microsoft" + "x" * 8000 + "ole" + "x" * 8000 + "db" + "x" * 8000 + "provider" + "x" * 8000
+        started = time.monotonic()
+        self.assertFalse(m._matches_content_pattern(
+            r"(?i)microsoft.*ole.*db.*provider.*error", attack))
+        self.assertLess(time.monotonic() - started, 1.0)
+
 
 class PathCoverageTests(unittest.TestCase):
     def test_leftover_paths_registered(self):
@@ -93,7 +118,7 @@ class PatternSeparationTests(unittest.TestCase):
         # SQL チュートリアルの CREATE TABLE を含む通常ページ本文はエラー署名に一致しない。
         body = "<html><body><code>CREATE TABLE users (id INT);</code></body></html>"
         matched = [lab for pat, lab in m._CONTENT_PATTERNS.items()
-                   if re.search(pat, body, re.IGNORECASE | re.DOTALL)]
+                   if m._matches_content_pattern(pat, body)]
         self.assertEqual(matched, [])
 
 

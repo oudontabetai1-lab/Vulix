@@ -87,6 +87,104 @@ _CONTENT_PATTERNS: dict[str, str] = {
     r"(?i)(mysql|postgresql|sqlite|oracle)\s+error":            "Database error",
 }
 
+_LINEAR_ORDERED_PATTERNS = {
+    r"root:.*:/bin/(?:bash|sh)": ("root:", ":/bin/"),
+    r"(?i)fatal\s+error.*on\s+line\s+\d+": ("fatal", "error", "on", "line"),
+    r"(?i)microsoft.*ole.*db.*provider.*error": ("microsoft", "ole", "db", "provider", "error"),
+    r"(?i)syntax error.*near.*line \d+": ("syntax", "error", "near", "line"),
+}
+
+
+def _space_then(text: str, offset: int, token: str) -> int | None:
+    """指定位置の後に1個以上の空白と token が続く場合の token 位置。"""
+    end = offset
+    while end < len(text) and text[end].isspace():
+        end += 1
+    return end if end > offset and text.startswith(token, end) else None
+
+
+def _find_space_then(text: str, first: str, second: str, start: int) -> tuple[int | None, int]:
+    """str.find で first と空白付き second を順次探し、失敗位置から再走査しない。"""
+    cursor = start
+    while (found := text.find(first, cursor)) >= 0:
+        offset = found + len(first)
+        matched = _space_then(text, offset, second)
+        if matched is not None:
+            return matched + len(second), matched + len(second)
+        end = offset
+        while end < len(text) and text[end].isspace():
+            end += 1
+        cursor = max(offset, end)
+    return None, cursor
+
+
+def _digits_after_space(text: str, offset: int) -> bool:
+    end = offset
+    while end < len(text) and text[end].isspace():
+        end += 1
+    return end > offset and end < len(text) and text[end].isdigit()
+
+
+def _ordered_substrings(text: str, parts: tuple[str, ...]) -> bool:
+    """固定個数の部分文字列を str.find で順に探す（全文走査は線形）。"""
+    lowered = text.casefold()
+    offset = 0
+    for part in parts:
+        found = lowered.find(part, offset)
+        if found < 0:
+            return False
+        offset = found + len(part)
+    return True
+
+
+def _matches_linear_ordered_pattern(pattern: str, body: str) -> bool:
+    """複数の .* を含む既存署名を同じ順序条件の線形検索で評価する。"""
+    text = body.casefold()
+    if pattern == r"root:.*:/bin/(?:bash|sh)":
+        root = text.find("root:")
+        if root < 0:
+            return False
+        binary = text.find(":/bin/", root + len("root:"))
+        if binary < 0:
+            return False
+        tail = text[binary + len(":/bin/"):]
+        return tail.find("bash") >= 0 or tail.find("sh") >= 0
+    if pattern == r"(?i)microsoft.*ole.*db.*provider.*error":
+        return _ordered_substrings(text, _LINEAR_ORDERED_PATTERNS[pattern])
+    if pattern == r"(?i)fatal\s+error.*on\s+line\s+\d+":
+        error_end, _ = _find_space_then(text, "fatal", "error", 0)
+        if error_end is None:
+            return False
+        on_end, on_cursor = _find_space_then(text, "on", "line", error_end)
+        while on_end is not None:
+            line_start = on_end - len("line")
+            if _digits_after_space(text, line_start + len("line")):
+                return True
+            on_end, on_cursor = _find_space_then(text, "on", "line", on_cursor)
+        return False
+    if pattern == r"(?i)syntax error.*near.*line \d+":
+        error_end, _ = _find_space_then(text, "syntax", "error", 0)
+        if error_end is None:
+            return False
+        near = text.find("near", error_end)
+        if near < 0:
+            return False
+        line = text.find("line ", near + len("near"))
+        while line >= 0:
+            digit = line + len("line ")
+            if digit < len(text) and text[digit].isdigit():
+                return True
+            line = text.find("line ", digit)
+        return False
+    return False
+
+
+def _matches_content_pattern(pattern: str, body: str) -> bool:
+    """既存署名を評価し、複数の .* を含むものだけ線形 matcher へ回す。"""
+    if pattern in _LINEAR_ORDERED_PATTERNS:
+        return _matches_linear_ordered_pattern(pattern, body)
+    return re.search(pattern, body, re.IGNORECASE | re.DOTALL) is not None
+
 # 忘れ物 artifact（実際に配信されたファイル）の確定シグネチャ。これらは
 # _check_sensitive_files でのみ使う。_check_error_page（通常ページ HTML の監査）には
 # 混ぜない——SQL DDL やアーカイブ断片は正常ページにも現れ得て誤検知になるため。
@@ -503,7 +601,7 @@ class InfoDisclosureScanner(BaseScanner):
                     for pattern, label in {**_CONTENT_PATTERNS, **_ARTIFACT_PATTERNS}.items():
                         if not _label_applies(label, path):
                             continue
-                        if re.search(pattern, body, re.IGNORECASE | re.DOTALL):
+                        if _matches_content_pattern(pattern, body):
                             matched_label = label
                             break
 
@@ -739,7 +837,7 @@ class InfoDisclosureScanner(BaseScanner):
         for pattern, label in {**_CONTENT_PATTERNS, **_ARTIFACT_PATTERNS}.items():
             if path is not None and not _label_applies(label, path):
                 continue
-            if re.search(pattern, body, re.IGNORECASE | re.DOTALL):
+            if _matches_content_pattern(pattern, body):
                 return label
         if not soft404 and "html" not in content_type and len((body or "").strip()) > 20:
             return "non-HTML content (possible sensitive file)"
@@ -747,6 +845,6 @@ class InfoDisclosureScanner(BaseScanner):
 
     def _classify_error_body(self, body: str) -> str | None:
         for pattern, label in _CONTENT_PATTERNS.items():
-            if re.search(pattern, body, re.IGNORECASE | re.DOTALL):
+            if _matches_content_pattern(pattern, body):
                 return label
         return None
