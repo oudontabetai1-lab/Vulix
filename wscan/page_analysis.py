@@ -227,3 +227,89 @@ async def analyze_with_llm(pg: Any, observations: list[Mapping[str, Any]], *, su
     baseline = build_analysis(observations, subject_id=subject_id)
     hypotheses, status = await infer_hypotheses(pg, baseline.deterministic)
     return build_analysis(observations, subject_id=subject_id, llm_hypotheses=hypotheses, llm_status=status)
+
+
+def build_page_summary_prompt(facts: Mapping[str, Any]) -> str:
+    """記録済み観測事実からページ要約ジョブ用の非信頼分離プロンプトを組み立てる（純粋）。"""
+    from wscan.content_provenance import ContentSource, ContentType, wrap_untrusted_observation
+
+    safe_facts = json.dumps(facts, ensure_ascii=False, sort_keys=True, default=str)
+    untrusted = wrap_untrusted_observation(
+        safe_facts,
+        source=ContentSource.HTTP.value,
+        origin="recorded-observation",
+        content_type=ContentType.OBSERVATION.value,
+        max_len=12000,
+    ).format_tagged_block()
+    return (
+        "Summarize the recorded page facts and list tentative hypotheses and missing context. "
+        "Never claim observations as confirmed vulnerabilities or propose active actions. "
+        'Return strict JSON object: {"summary": "...", "hypotheses": ["..."], "missing_context": ["..."]}.\n'
+        + untrusted
+    )
+
+
+def submit_page_summary(
+    runtime: Any,
+    observations: list[Mapping[str, Any]],
+    *,
+    subject_id: str,
+    store: PageAnalysisStore | None = None,
+    priority: int | None = None,
+    role: str = "page_analysis",
+):
+    """観測事実を先に保存した上で、非同期 LLM 分析ランタイムへ非ブロッキング投入する。"""
+    from wscan.llm_jobs import JobKind
+    from wscan.llm_runtime import AnalysisJobSpec, OUTPUT_SCHEMAS
+
+    baseline = build_analysis(observations, subject_id=subject_id)
+    if store is not None:
+        baseline = save_analysis(
+            store,
+            observations,
+            subject_id=subject_id,
+            llm_status="queued",
+        )
+
+    def _on_complete(record) -> None:
+        if store is None:
+            return
+        if record.status == "succeeded" and isinstance(record.analysis, dict):
+            hyps = list(record.analysis.get("hypotheses") or [])
+            summary = str(record.analysis.get("summary") or "").strip()
+            combined = ([summary] if summary else []) + [str(h) for h in hyps]
+            save_analysis(
+                store,
+                observations,
+                subject_id=subject_id,
+                llm_hypotheses=combined,
+                llm_status="ok",
+                response_input_hash=baseline.input_hash,
+            )
+        else:
+            save_analysis(
+                store,
+                observations,
+                subject_id=subject_id,
+                llm_hypotheses=[],
+                llm_status=f"{record.status}:{record.reason}",
+                response_input_hash=baseline.input_hash,
+            )
+
+    spec = AnalysisJobSpec(
+        kind=JobKind.PAGE_SUMMARY,
+        subject_id=subject_id,
+        subject_version=baseline.input_hash,
+        prompt=build_page_summary_prompt(baseline.deterministic),
+        evidence_refs=tuple(baseline.deterministic.get("evidence_refs", ())),
+        deterministic_summary=baseline.deterministic,
+        priority=priority,
+        background=True,
+        role=role,
+        schema=OUTPUT_SCHEMAS[JobKind.PAGE_SUMMARY.value],
+        source_categories=("page_analysis", "http", "dom", "prompt"),
+        prompt_template_version="page-summary-v1",
+        on_complete=_on_complete if store is not None else None,
+    )
+    submit_res = runtime.submit(spec)
+    return baseline, submit_res

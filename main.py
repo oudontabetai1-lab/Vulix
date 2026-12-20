@@ -153,6 +153,8 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
         for k, v in (l.get("models", {}) or {}).items()
         if str(v).strip()
     }
+    from wscan.llm_runtime import runtime_config_from_mapping
+    cfg["llm_runtime"]             = runtime_config_from_mapping({"runtime": l.get("runtime", {})}).to_dict()
 
     cfg["monitor_enabled"]         = bool(m.get("enabled", True))
     cfg["port"]                    = int(m.get("port", 8765))

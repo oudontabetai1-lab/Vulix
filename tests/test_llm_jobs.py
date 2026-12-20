@@ -1,6 +1,19 @@
 import pytest
 
-from wscan.llm_jobs import BoundedJobQueue, JobState
+from wscan.llm_jobs import (
+    BoundedJobQueue,
+    Job,
+    JobKind,
+    JobPriority,
+    JobState,
+    can_transition,
+    dedup_key,
+    default_priority_for_kind,
+    default_role_for_kind,
+    is_manual_kind,
+    queue_snapshot,
+    select_next_job,
+)
 
 
 def test_empty_and_invalid_capacity():
@@ -120,3 +133,93 @@ def test_history_limit_evicts_oldest_terminal_jobs_and_preserves_active_jobs():
     assert queue.get(queued.job_id).state is JobState.QUEUED
     assert len(queue._jobs) == 4
     assert len(queue._order) == 4
+
+
+def test_job_kinds_priorities_dedup_and_state_transitions():
+    assert is_manual_kind(JobKind.MANUAL_QUESTION) is True
+    assert is_manual_kind(JobKind.PAGE_SUMMARY) is False
+    assert is_manual_kind(JobKind.PASSIVE_ALERT_EXPLANATION) is False
+    assert default_priority_for_kind(JobKind.MANUAL_QUESTION) == int(JobPriority.MANUAL)
+    assert default_priority_for_kind(JobKind.PASSIVE_ALERT_EXPLANATION) > default_priority_for_kind(JobKind.PAGE_SUMMARY)
+    assert default_role_for_kind(JobKind.PAGE_SUMMARY) == "page_analysis"
+    assert default_role_for_kind(JobKind.PASSIVE_ALERT_EXPLANATION) == "passive_alert"
+    assert default_role_for_kind(JobKind.MANUAL_QUESTION) == "manual_question"
+    assert dedup_key(JobKind.PAGE_SUMMARY, "p1", "v1") == ("page_summary", "p1", "v1")
+
+    assert can_transition(JobState.QUEUED, JobState.RUNNING) is True
+    assert can_transition(JobState.QUEUED, JobState.DEFERRED) is True
+    assert can_transition(JobState.QUEUED, JobState.OMITTED) is True
+    assert can_transition(JobState.RUNNING, JobState.DEFERRED) is True
+    assert can_transition(JobState.RUNNING, JobState.OMITTED) is True
+    assert can_transition(JobState.DEFERRED, JobState.QUEUED) is True
+    assert can_transition(JobState.DEFERRED, JobState.CANCELLED) is True
+    assert can_transition(JobState.DEFERRED, JobState.OMITTED) is True
+    assert can_transition(JobState.SUCCEEDED, JobState.RUNNING) is False
+    assert can_transition(JobState.OMITTED, JobState.QUEUED) is False
+
+
+def test_manual_priority_preempts_background_and_respects_background_pause():
+    queue = BoundedJobQueue(capacity=2, history_limit=4)
+    bg1 = queue.enqueue(JobKind.PAGE_SUMMARY, "page-1", "v1", 999)
+    bg2 = queue.enqueue(JobKind.PASSIVE_ALERT_EXPLANATION, "alert-1", "v1", 999)
+    assert bg1.accepted and bg2.accepted
+
+    # 満杯のバックグラウンドキューでも手動質問は 1 件退避して受理され、最優先で取り出される
+    manual = queue.enqueue(
+        JobKind.MANUAL_QUESTION,
+        "q-1",
+        "v1",
+        1,
+        preempt_background_on_full=True,
+    )
+    assert manual.accepted is True
+    assert manual.evicted_job_id is not None
+    assert queue.get(manual.evicted_job_id).state is JobState.OMITTED
+    assert queue.get(manual.evicted_job_id).reason == "preempted_by_manual"
+
+    picked = queue.dequeue(background_paused=True)
+    assert picked is not None and picked.id == manual.job_id
+    # バックグラウンド保留中は残りのバックグラウンドジョブを取り出さない
+    assert queue.dequeue(background_paused=True) is None
+    assert queue.dequeue(background_paused=False) is not None
+
+
+def test_defer_requeue_omit_running_cancel_and_snapshot():
+    queue = BoundedJobQueue(capacity=3, history_limit=5)
+    j1 = queue.enqueue(JobKind.PAGE_SUMMARY, "p1", "v1")
+    running = queue.dequeue()
+    assert running is not None and running.id == j1.job_id
+
+    # 保留中は重複排除対象となり、requeue / retry で待機に戻せる
+    assert queue.defer(j1.job_id, reason="rate_limit_exceeded", retryable=True).accepted
+    assert queue.get(j1.job_id).state is JobState.DEFERRED
+    dup = queue.enqueue(JobKind.PAGE_SUMMARY, "p1", "v1")
+    assert dup.deduplicated and dup.job_id == j1.job_id
+
+    assert queue.retry(j1.job_id).accepted
+    assert queue.get(j1.job_id).state is JobState.QUEUED
+
+    # 実行中キャンセル（allow_running=True）と省略（omit）
+    running_again = queue.dequeue()
+    assert running_again is not None and running_again.id == j1.job_id
+    assert queue.cancel(j1.job_id, allow_running=True, reason="stopped").accepted
+    assert queue.get(j1.job_id).state is JobState.CANCELLED
+
+    j2 = queue.enqueue(JobKind.PASSIVE_ALERT_EXPLANATION, "a1", "v1")
+    assert queue.omit(j2.job_id, reason="cost_budget_exceeded").accepted
+    assert queue.get(j2.job_id).state is JobState.OMITTED
+
+    snap = queue_snapshot(queue)
+    assert snap["capacity"] == 3
+    assert snap["active_count"] == 0
+    assert snap["counts"]["cancelled"] == 1
+    assert snap["counts"]["omitted"] == 1
+    assert len(snap["jobs"]) == 2
+
+    # select_next_job 純粋関数の境界確認
+    jobs = [
+        Job("b1", "page_summary", "p1", "v1", priority=50, background=True),
+        Job("m1", "manual_question", "q1", "v1", priority=0, background=False),
+    ]
+    assert select_next_job(jobs, {"b1": 0, "m1": 1}).id == "m1"
+    assert select_next_job([jobs[0]], {"b1": 0}, background_paused=True) is None
