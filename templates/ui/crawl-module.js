@@ -1158,6 +1158,24 @@
       title.textContent = formatted.label;
       header.appendChild(title);
 
+      if (formatted.kind === 'page' && global.VulixContextChat && typeof global.VulixContextChat.attachItem === 'function') {
+        const scanIdForAttach = (currentData && currentData.scan_id) || initialScanId || '';
+        if (scanIdForAttach && node && node.id) {
+          const attachBtn = doc.createElement('button');
+          attachBtn.type = 'button';
+          attachBtn.className = 'history-btn crawl-action-btn ctx-attach-btn';
+          attachBtn.textContent = '💬 チャットへ添付';
+          attachBtn.addEventListener('click', () => {
+            global.VulixContextChat.attachItem({
+              kind: 'page',
+              item_id: node.id,
+              scan_id: scanIdForAttach,
+            });
+          });
+          header.appendChild(attachBtn);
+        }
+      }
+
       targetContainer.appendChild(header);
 
       // URL row

@@ -52,7 +52,7 @@ _UPLOAD_ALLOWED_EXT = {
 }
 # OUTPUT_BASE 直下だが「スキャン成果物」ではない予約ディレクトリ。scan_id として
 # 解決させず、artifact 配信/削除ルートから隔離する（アップロードした秘匿ファイル保護）。
-_RESERVED_OUTPUT_NAMES = {"uploads"}
+_RESERVED_OUTPUT_NAMES = {"uploads", "context_chat"}
 ABORT_IDLE_MESSAGE = "実行中のスキャンはありません。"
 
 # Name of the session cookie set after a successful token login.
@@ -382,6 +382,10 @@ class MonitorServer:
         from wscan.passive_observation import ObservationConfig, PassiveObservationPipeline
         self.observation_pipeline = PassiveObservationPipeline(ObservationConfig(enabled=False))
         self.scan_observation_pipelines = {}
+        # コンテキストチャット（Advisor 専用）ストアと非同期 LLM 分析ランタイム
+        self._context_chat_store = None
+        self.context_chat_runtime = None
+        self._context_chat_runtime_auto = None
 
     # ------------------------------------------------------------------
     # Authentication helpers
@@ -2273,6 +2277,427 @@ class MonitorServer:
             self._audit("scan_delete", self._client_ip(request), scan_id)
             return JSONResponse({"status": "deleted", "scan_id": scan_id})
 
+        # ── Context Chat (Advisor 専用・読み取り専用・通信なし) ──────────
+
+        @app.get("/api/v1/context-chat/status")
+        async def api_context_chat_status():
+            """Advisor 権限境界・LLM 利用可否・選択可能スコープ一覧を返す。"""
+            from wscan.context_chat import compute_advisor_status
+
+            runtime = self._get_context_chat_runtime()
+            advisor = compute_advisor_status(getattr(runtime, "pg", None), runtime)
+            return JSONResponse({
+                "advisor": advisor,
+                "runtime": runtime.snapshot(),
+                "scopes": self._list_context_chat_scopes(),
+            })
+
+        @app.get("/api/v1/context-chat/catalog")
+        async def api_context_chat_catalog(
+            scan_id: str = "",
+            assessment_id: str = "default",
+            lang: str = "ja",
+        ):
+            """指定 Assessment / Scan 内で添付可能な読み取り専用資料一覧を返す。"""
+            from wscan.context_chat import list_attachable_catalog, make_scope
+
+            target_scan = (scan_id or "").strip() or self.current_scan_id or self.api_scan_id or ""
+            scope = make_scope(assessment_id or "default", target_scan)
+            if not scope.is_valid():
+                return JSONResponse({"error": "有効な assessment_id と scan_id を指定してください。"}, status_code=400)
+            scan_data, http_status, err_reason = self._load_context_chat_scan_data(scope.scan_id, scope.assessment_id)
+            if http_status == 403:
+                return JSONResponse({"error": "他の Assessment または Scan の資料は参照できません。", "reason": err_reason}, status_code=403)
+            if http_status == 404:
+                return JSONResponse({"error": "指定されたスキャンが見つかりません。", "reason": err_reason}, status_code=404)
+            catalog = list_attachable_catalog(scope, scan_data, now_ts=time.time(), lang=lang)
+            if not catalog.get("allowed"):
+                return JSONResponse({"error": "スコープ不一致のため参照できません。", "reason": catalog.get("reason", "cross_scope_denied")}, status_code=403)
+            return JSONResponse(catalog)
+
+        @app.post("/api/v1/context-chat/resolve")
+        async def api_context_chat_resolve(request: Request):
+            """選択アイテムを解決・最小化し、証跡 ID・鮮度・欠損・省略内訳を返す。"""
+            from wscan.context_chat import make_scope, resolve_context
+
+            try:
+                body = await request.json()
+            except Exception:
+                return JSONResponse({"error": "Invalid JSON"}, status_code=400)
+            if not isinstance(body, dict):
+                return JSONResponse({"error": "JSON object required"}, status_code=400)
+
+            scope = make_scope(body.get("assessment_id", "default"), body.get("scan_id", ""))
+            if not scope.is_valid():
+                return JSONResponse({"error": "有効な assessment_id と scan_id を指定してください。"}, status_code=400)
+            scan_data, http_status, err_reason = self._load_context_chat_scan_data(scope.scan_id, scope.assessment_id)
+            if http_status == 403:
+                return JSONResponse({"error": "他の Assessment または Scan の資料は参照できません。", "reason": err_reason}, status_code=403)
+            if http_status == 404:
+                return JSONResponse({"error": "指定されたスキャンが見つかりません。", "reason": err_reason}, status_code=404)
+
+            items = body.get("items") or body.get("attached_items") or []
+            if not isinstance(items, list):
+                return JSONResponse({"error": "items must be a list"}, status_code=400)
+            resolved = resolve_context(
+                scope,
+                items,
+                scan_data,
+                max_items=int(body.get("max_items", 12) or 12),
+                max_total_chars=int(body.get("max_total_chars", 10000) or 10000),
+                now_ts=time.time(),
+                lang=str(body.get("lang") or "ja"),
+            )
+            return JSONResponse(resolved.to_dict(include_summary=False))
+
+        @app.get("/api/v1/context-chat/conversations")
+        async def api_context_chat_list_conversations(
+            assessment_id: str = "",
+            scan_id: str = "",
+        ):
+            """指定スコープの会話一覧を返す。"""
+            store = self._get_context_chat_store()
+            convs = store.list_conversations(
+                assessment_id=(assessment_id or "").strip(),
+                scan_id=(scan_id or "").strip(),
+            )
+            return JSONResponse({"conversations": convs})
+
+        @app.post("/api/v1/context-chat/conversations")
+        async def api_context_chat_create_conversation(request: Request):
+            """指定 Assessment / Scan に拘束された新しい会話を作成する。"""
+            from wscan.context_chat import make_scope, resolve_context
+
+            try:
+                body = await request.json()
+            except Exception:
+                return JSONResponse({"error": "Invalid JSON"}, status_code=400)
+            if not isinstance(body, dict):
+                return JSONResponse({"error": "JSON object required"}, status_code=400)
+
+            scope = make_scope(body.get("assessment_id", "default"), body.get("scan_id", ""))
+            if not scope.is_valid():
+                return JSONResponse({"error": "有効な assessment_id と scan_id を指定してください。"}, status_code=400)
+            scan_data, http_status, err_reason = self._load_context_chat_scan_data(scope.scan_id, scope.assessment_id)
+            if http_status == 403:
+                return JSONResponse({"error": "他の Assessment または Scan の資料は参照できません。", "reason": err_reason}, status_code=403)
+            if http_status == 404:
+                return JSONResponse({"error": "指定されたスキャンが見つかりません。", "reason": err_reason}, status_code=404)
+
+            attached = body.get("attached_items") or []
+            if not isinstance(attached, list):
+                return JSONResponse({"error": "attached_items must be a list"}, status_code=400)
+
+            store = self._get_context_chat_store()
+            try:
+                conv = store.create_conversation(
+                    scope,
+                    title=str(body.get("title") or ""),
+                    attached_items=attached,
+                )
+            except PermissionError as exc:
+                return JSONResponse({"error": "他の Assessment または Scan の項目は添付できません。", "reason": str(exc)}, status_code=403)
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
+
+            resolved = resolve_context(scope, conv.get("attached_items") or [], scan_data, now_ts=time.time())
+            self._audit("context_chat_create", self._client_ip(request), f"{conv['id']} scan={scope.scan_id}")
+            return JSONResponse({
+                "conversation": conv,
+                "resolved_context": resolved.to_dict(include_summary=False),
+            }, status_code=201)
+
+        @app.get("/api/v1/context-chat/conversations/{conv_id}")
+        async def api_context_chat_get_conversation(
+            conv_id: str,
+            assessment_id: str = "",
+            scan_id: str = "",
+        ):
+            """会話詳細と添付コンテキストの最新解決結果を返す（スコープ隔離を強制）。"""
+            from wscan.context_chat import compute_advisor_status, make_scope, resolve_context
+
+            store = self._get_context_chat_store()
+            req_scope = make_scope(assessment_id, scan_id) if (assessment_id and scan_id) else None
+            try:
+                conv = store.get_conversation(conv_id, scope=req_scope)
+            except PermissionError as exc:
+                return JSONResponse({"error": "他の Assessment または Scan の会話は参照できません。", "reason": str(exc)}, status_code=403)
+            if conv is None:
+                return JSONResponse({"error": "会話が見つかりません。"}, status_code=404)
+
+            c_scope_dict = conv.get("scope") or {}
+            if assessment_id and str(c_scope_dict.get("assessment_id") or "") != assessment_id:
+                return JSONResponse({"error": "他の Assessment の会話は参照できません。", "reason": "cross_assessment_denied"}, status_code=403)
+            if scan_id and str(c_scope_dict.get("scan_id") or "") != scan_id:
+                return JSONResponse({"error": "他の Scan の会話は参照できません。", "reason": "cross_scan_denied"}, status_code=403)
+
+            scope = make_scope(c_scope_dict.get("assessment_id", "default"), c_scope_dict.get("scan_id", ""))
+            scan_data, http_status, _err = self._load_context_chat_scan_data(scope.scan_id, scope.assessment_id)
+            resolved = resolve_context(
+                scope,
+                conv.get("attached_items") or [],
+                scan_data if http_status == 200 else {},
+                now_ts=time.time(),
+            )
+            runtime = self._get_context_chat_runtime()
+            return JSONResponse({
+                "conversation": conv,
+                "resolved_context": resolved.to_dict(include_summary=False),
+                "advisor": compute_advisor_status(getattr(runtime, "pg", None), runtime),
+            })
+
+        @app.put("/api/v1/context-chat/conversations/{conv_id}/context")
+        async def api_context_chat_update_context(conv_id: str, request: Request):
+            """会話の添付コンテキストを更新する（添付・取り外し・置換）。"""
+            from wscan.context_chat import make_scope, resolve_context
+
+            try:
+                body = await request.json()
+            except Exception:
+                return JSONResponse({"error": "Invalid JSON"}, status_code=400)
+            if not isinstance(body, dict):
+                return JSONResponse({"error": "JSON object required"}, status_code=400)
+
+            store = self._get_context_chat_store()
+            existing = store.get_conversation(conv_id)
+            if existing is None:
+                return JSONResponse({"error": "会話が見つかりません。"}, status_code=404)
+
+            ex_scope = existing.get("scope") or {}
+            req_assessment = str(body.get("assessment_id") or ex_scope.get("assessment_id") or "default").strip()
+            req_scan = str(body.get("scan_id") or ex_scope.get("scan_id") or "").strip()
+            scope = make_scope(req_assessment, req_scan)
+            if not scope.is_valid():
+                return JSONResponse({"error": "無効なスコープです。"}, status_code=400)
+
+            action = str(body.get("action") or "replace").strip().lower()
+            cur_items = list(existing.get("attached_items") or [])
+            if action == "attach":
+                item = body.get("item")
+                if not isinstance(item, dict):
+                    return JSONResponse({"error": "item object required"}, status_code=400)
+                next_items = [*cur_items, item]
+            elif action == "detach":
+                kind = str(body.get("kind") or (body.get("item") or {}).get("kind") or "").strip().lower()
+                item_id = str(body.get("item_id") or (body.get("item") or {}).get("item_id") or "").strip()
+                next_items = [
+                    it for it in cur_items
+                    if not (str(it.get("kind") or "").lower() == kind and str(it.get("item_id") or "") == item_id)
+                ]
+            else:
+                raw_items = body.get("attached_items")
+                if not isinstance(raw_items, list):
+                    return JSONResponse({"error": "attached_items list required"}, status_code=400)
+                next_items = raw_items
+
+            try:
+                updated = store.update_attached_items(conv_id, scope, next_items)
+            except PermissionError as exc:
+                return JSONResponse({"error": "他の Assessment または Scan の資料は添付できません。", "reason": str(exc)}, status_code=403)
+            if updated is None:
+                return JSONResponse({"error": "会話が見つかりません。"}, status_code=404)
+
+            scan_data, http_status, err_reason = self._load_context_chat_scan_data(scope.scan_id, scope.assessment_id)
+            if http_status == 403:
+                return JSONResponse({"error": "他の Assessment または Scan の資料は参照できません。", "reason": err_reason}, status_code=403)
+            resolved = resolve_context(
+                scope,
+                updated.get("attached_items") or [],
+                scan_data if http_status == 200 else {},
+                now_ts=time.time(),
+            )
+            return JSONResponse({
+                "conversation": updated,
+                "resolved_context": resolved.to_dict(include_summary=False),
+            })
+
+        @app.post("/api/v1/context-chat/conversations/{conv_id}/messages")
+        async def api_context_chat_send_message(conv_id: str, request: Request):
+            """添付済みコンテキストだけで Advisor 質問を 1 ターン実行して保存する。"""
+            from wscan.context_chat import (
+                _utc_now_iso,
+                make_scope,
+                run_context_chat_turn,
+            )
+
+            try:
+                body = await request.json()
+            except Exception:
+                return JSONResponse({"error": "Invalid JSON"}, status_code=400)
+            if not isinstance(body, dict):
+                return JSONResponse({"error": "JSON object required"}, status_code=400)
+
+            question = str(body.get("question") or "").strip()
+            if not question:
+                return JSONResponse({"error": "質問内容を入力してください。"}, status_code=400)
+
+            store = self._get_context_chat_store()
+            existing = store.get_conversation(conv_id)
+            if existing is None:
+                return JSONResponse({"error": "会話が見つかりません。"}, status_code=404)
+
+            ex_scope = existing.get("scope") or {}
+            req_assessment = str(body.get("assessment_id") or ex_scope.get("assessment_id") or "default").strip()
+            req_scan = str(body.get("scan_id") or ex_scope.get("scan_id") or "").strip()
+            scope = make_scope(req_assessment, req_scan)
+            if not scope.is_valid():
+                return JSONResponse({"error": "無効なスコープです。"}, status_code=400)
+
+            # 会話スコープの一致検証
+            if (
+                req_assessment != str(ex_scope.get("assessment_id") or "")
+                or req_scan != str(ex_scope.get("scan_id") or "")
+            ):
+                return JSONResponse({"error": "他の Assessment または Scan の会話へは送信できません。", "reason": "cross_scope_denied"}, status_code=403)
+
+            selected_items = body.get("attached_items")
+            if selected_items is not None:
+                if not isinstance(selected_items, list):
+                    return JSONResponse({"error": "attached_items must be a list"}, status_code=400)
+                try:
+                    existing = store.update_attached_items(conv_id, scope, selected_items) or existing
+                except PermissionError as exc:
+                    return JSONResponse({"error": "他の Assessment または Scan の項目は添付できません。", "reason": str(exc)}, status_code=403)
+            items_to_use = list(existing.get("attached_items") or [])
+
+            scan_data, http_status, err_reason = self._load_context_chat_scan_data(scope.scan_id, scope.assessment_id)
+            if http_status == 403:
+                return JSONResponse({"error": "他の Assessment または Scan の資料は参照できません。", "reason": err_reason}, status_code=403)
+            if http_status == 404:
+                return JSONResponse({"error": "指定されたスキャンが見つかりません。", "reason": err_reason}, status_code=404)
+
+            runtime = self._get_context_chat_runtime()
+            turn_res = await run_context_chat_turn(
+                runtime=runtime,
+                scope=scope,
+                question=question,
+                selected_items=items_to_use,
+                scan_data=scan_data,
+                history=existing.get("messages") or [],
+                conversation_id=conv_id,
+                max_items=int(body.get("max_items", 12) or 12),
+                max_total_chars=int(body.get("max_total_chars", 10000) or 10000),
+                lang=str(body.get("lang") or "ja"),
+            )
+
+            now_iso = _utc_now_iso()
+            user_msg = {
+                "id": f"turn_{uuid.uuid4().hex[:12]}",
+                "role": "user",
+                "text": question,
+                "attached_evidence_ids": (turn_res.get("resolved_context") or {}).get("valid_evidence_ids", []),
+                "created_at": now_iso,
+            }
+            assistant_msg = {
+                "id": f"turn_{uuid.uuid4().hex[:12]}",
+                "role": "assistant",
+                "status": turn_res.get("status", "failed"),
+                "reason": turn_res.get("reason", ""),
+                "error_message": turn_res.get("error_message", ""),
+                "provider": turn_res.get("provider", ""),
+                "model": turn_res.get("model", ""),
+                "job_id": turn_res.get("job_id"),
+                "result_id": turn_res.get("result_id"),
+                "answer": turn_res.get("answer"),
+                "omission_notice": (turn_res.get("resolved_context") or {}).get("omission_notice", ""),
+                "created_at": now_iso,
+            }
+            updated = store.append_turn(
+                conv_id,
+                scope,
+                user_message=user_msg,
+                assistant_message=assistant_msg,
+                title_if_default=question,
+            )
+            self._audit(
+                "context_chat_turn",
+                self._client_ip(request),
+                f"{conv_id} status={turn_res.get('status')} items={len(items_to_use)}",
+            )
+            return JSONResponse({
+                "conversation": updated,
+                "turn": turn_res,
+                "resolved_context": turn_res.get("resolved_context"),
+                "advisor": turn_res.get("advisor_status"),
+            })
+
+        @app.delete("/api/v1/context-chat/conversations/{conv_id}")
+        async def api_context_chat_delete_conversation(
+            conv_id: str,
+            request: Request,
+            assessment_id: str = "",
+            scan_id: str = "",
+        ):
+            """会話を削除する。"""
+            from wscan.context_chat import make_scope
+
+            store = self._get_context_chat_store()
+            req_scope = make_scope(assessment_id, scan_id) if (assessment_id and scan_id) else None
+            try:
+                deleted = store.delete_conversation(conv_id, scope=req_scope)
+            except PermissionError as exc:
+                return JSONResponse({"error": "他の Assessment または Scan の会話は削除できません。", "reason": str(exc)}, status_code=403)
+            if not deleted:
+                return JSONResponse({"error": "会話が見つかりません。"}, status_code=404)
+            self._audit("context_chat_delete", self._client_ip(request), conv_id)
+            return JSONResponse({"status": "deleted", "id": conv_id})
+
+        @app.get("/api/v1/context-chat/conversations/{conv_id}/export")
+        async def api_context_chat_export_conversation(
+            conv_id: str,
+            format: str = "json",
+            assessment_id: str = "",
+            scan_id: str = "",
+        ):
+            """マスキング済みの会話を JSON または Markdown でエクスポートする。"""
+            from wscan.context_chat import (
+                _sanitize_conversation_payload,
+                export_conversation_markdown,
+                make_scope,
+                resolve_context,
+            )
+
+            store = self._get_context_chat_store()
+            req_scope = make_scope(assessment_id, scan_id) if (assessment_id and scan_id) else None
+            try:
+                conv = store.get_conversation(conv_id, scope=req_scope)
+            except PermissionError as exc:
+                return JSONResponse({"error": "他の Assessment または Scan の会話はエクスポートできません。", "reason": str(exc)}, status_code=403)
+            if conv is None:
+                return JSONResponse({"error": "会話が見つかりません。"}, status_code=404)
+
+            c_scope = conv.get("scope") or {}
+            scope = make_scope(c_scope.get("assessment_id", "default"), c_scope.get("scan_id", ""))
+            scan_data, http_status, _err = self._load_context_chat_scan_data(scope.scan_id, scope.assessment_id)
+            resolved = resolve_context(
+                scope,
+                conv.get("attached_items") or [],
+                scan_data if http_status == 200 else {},
+                now_ts=time.time(),
+            )
+            export_doc = _sanitize_conversation_payload({
+                **conv,
+                "resolved_items": resolved.to_dict(include_summary=False)["items"],
+                "omission_notice": resolved.omission_notice,
+            })
+
+            fmt = (format or "json").strip().lower()
+            if fmt in ("md", "markdown"):
+                md_text = export_conversation_markdown(export_doc)
+                return Response(
+                    content=md_text,
+                    media_type="text/markdown; charset=utf-8",
+                    headers={
+                        "Content-Disposition": f'attachment; filename="{conv_id}.md"',
+                    },
+                )
+            return JSONResponse(
+                export_doc,
+                headers={
+                    "Content-Disposition": f'attachment; filename="{conv_id}.json"',
+                },
+            )
+
         @app.get("/reports/{scan_id}/{file_path:path}")
         async def serve_report(scan_id: str, file_path: str = ""):
             """Serve report.html and its sibling assets straight from a scan's
@@ -2455,6 +2880,158 @@ class MonitorServer:
             return _merge_live(persisted, live), 200
         return live, 200
 
+    # ── Context Chat (Advisor) ヘルパー ─────────────────────────────────
+
+    def _get_context_chat_store(self):
+        from wscan.context_chat import ContextChatStore
+
+        if self._context_chat_store is not None:
+            return self._context_chat_store
+        return ContextChatStore(OUTPUT_BASE / "context_chat")
+
+    def _build_context_chat_pg(self):
+        """既存の llm_cfg / default_scan_cfg から Advisor 用の PayloadGenerator を構築する。"""
+        cfg: dict[str, Any] = {}
+        if isinstance(self.default_scan_cfg, dict):
+            cfg.update(self.default_scan_cfg)
+        if isinstance(self.llm_cfg, dict):
+            cfg.update(self.llm_cfg)
+        provider = str(cfg.get("provider") or "none").strip() or "none"
+        if provider == "none":
+            return None
+        from wscan.payload_gen import PayloadGenerator
+
+        base_url = (cfg.get("openai_base_url", "") or "") if provider == "openai_compatible" else ""
+        return PayloadGenerator(
+            provider=provider,
+            ollama_model=cfg.get("ollama_model", "llama3"),
+            ollama_url=cfg.get("ollama_url", "http://localhost:11434"),
+            openai_model=cfg.get("openai_model", "gpt-4o-mini"),
+            gemini_model=cfg.get("gemini_model", "gemini-2.0-flash"),
+            claude_model=cfg.get("claude_model", "claude-haiku-4-5-20251001"),
+            openai_base_url=base_url,
+            role_models=cfg.get("role_models", {}) or {},
+            llm_timeout_seconds=cfg.get("llm_timeout_seconds"),
+            llm_send_policy=cfg.get("llm_send_policy"),
+            allow_external_llm=cfg.get("allow_external_llm"),
+            allowed_llm_endpoints=cfg.get("allowed_llm_endpoints"),
+        )
+
+    def _get_context_chat_runtime(self):
+        """既存の LLMAnalysisRuntime を返す（テスト注入があればそのまま再利用）。"""
+        if self.context_chat_runtime is not None:
+            return self.context_chat_runtime
+        from wscan.llm_runtime import LLMAnalysisRuntime, runtime_config_from_mapping
+
+        pg = self._build_context_chat_pg()
+        rt_cfg = runtime_config_from_mapping(
+            self.llm_cfg if isinstance(self.llm_cfg, dict) else self.default_scan_cfg
+        )
+        if self._context_chat_runtime_auto is None:
+            self._context_chat_runtime_auto = LLMAnalysisRuntime(pg=pg, config=rt_cfg)
+        else:
+            self._context_chat_runtime_auto.reconfigure(pg=pg, config=rt_cfg)
+        return self._context_chat_runtime_auto
+
+    def _read_scan_assessment_id(self, d: Optional[Path], scan_data: dict[str, Any]) -> str:
+        """スキャン成果物から明示的な assessment_id / inspection_id を読み取る（無ければ 'default'）。"""
+        for key in ("assessment_id", "inspection_id"):
+            val = str(scan_data.get(key) or "").strip()
+            if val:
+                return val
+        if d is not None and d.is_dir():
+            for fname in ("run_metadata.json", "evidence.json", "scan_config.json"):
+                f = d / fname
+                if not f.is_file():
+                    continue
+                try:
+                    if f.stat().st_size > self._PARTIAL_MAX_BYTES:
+                        continue
+                    raw = json.loads(f.read_text(encoding="utf-8"))
+                    if not isinstance(raw, dict):
+                        continue
+                    for container in (raw, raw.get("context") if isinstance(raw.get("context"), dict) else {}, raw.get("config") if isinstance(raw.get("config"), dict) else {}):
+                        for key in ("assessment_id", "inspection_id"):
+                            val = str(container.get(key) or "").strip()
+                            if val:
+                                return val
+                except Exception:
+                    continue
+        return "default"
+
+    def _load_context_chat_scan_data(
+        self,
+        scan_id: str,
+        assessment_id: str,
+    ) -> tuple[dict[str, Any], int, str]:
+        """Advisor 用の読み取り専用 scan_data を解決し、Assessment 隔離を強制する。"""
+        target_id = (scan_id or "").strip()
+        req_assessment = (assessment_id or "default").strip() or "default"
+        data, status = self._resolve_observation_data(target_id, require_found=True)
+        if status == 404:
+            return {}, 404, "scan_not_found"
+
+        active_ids = {x for x in (self.current_scan_id, self.api_scan_id) if x}
+        if self.output_dir:
+            active_ids.add(Path(self.output_dir).name)
+        scan_dir = Path(self.output_dir) if (target_id in active_ids and self.output_dir) else self._scan_dir(target_id)
+
+        actual_assessment = self._read_scan_assessment_id(scan_dir, data)
+        if actual_assessment != req_assessment:
+            return {}, 403, "cross_assessment_denied"
+
+        data["assessment_id"] = actual_assessment
+        data["scan_id"] = target_id
+
+        # 受動アラートファイルがあれば読み取り専用で補完する
+        if scan_dir is not None and scan_dir.is_dir() and not data.get("alerts"):
+            alerts_file = scan_dir / "passive_alerts.json"
+            if alerts_file.is_file():
+                try:
+                    if alerts_file.stat().st_size <= self._PARTIAL_MAX_BYTES:
+                        loaded = json.loads(alerts_file.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict) and isinstance(loaded.get("alerts"), list):
+                            data["alerts"] = loaded["alerts"]
+                        elif isinstance(loaded, list):
+                            data["alerts"] = loaded
+                except Exception:
+                    pass
+        return data, 200, "ok"
+
+    def _list_context_chat_scopes(self) -> list[dict[str, Any]]:
+        """UI の対象切替用に、選択可能な (assessment_id, scan_id) スコープ一覧を返す。"""
+        scopes: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        active_id = (self.current_scan_id or self.api_scan_id or "").strip()
+        if active_id:
+            active_dir = Path(self.output_dir) if self.output_dir else self._scan_dir(active_id)
+            a_id = self._read_scan_assessment_id(active_dir, {})
+            seen.add((a_id, active_id))
+            scopes.append({
+                "assessment_id": a_id,
+                "scan_id": active_id,
+                "target": self.api_target or "",
+                "status": self.api_scan_status or "idle",
+                "active": True,
+            })
+        for sc in self._list_scans():
+            sid = str(sc.get("id") or "").strip()
+            if not sid:
+                continue
+            d = self._scan_dir(sid)
+            a_id = self._read_scan_assessment_id(d, {})
+            if (a_id, sid) in seen:
+                continue
+            seen.add((a_id, sid))
+            scopes.append({
+                "assessment_id": a_id,
+                "scan_id": sid,
+                "target": sc.get("target") or "",
+                "status": sc.get("status") or "unknown",
+                "active": False,
+            })
+        return scopes
+
     # checkpoint.json の途中経過を読む上限（超えたら件数不明のまま＝履歴一覧を重くしない）。
     _PARTIAL_MAX_BYTES = 8 * 1024 * 1024
 
@@ -2510,8 +3087,8 @@ class MonitorServer:
         for d in OUTPUT_BASE.iterdir():
             if not d.is_dir():
                 continue
-            # UI入力ファイルの保管領域はスキャン履歴・保持期限の対象にしない。
-            if d.name == "uploads":
+            # UI入力ファイル・コンテキストチャット保存領域はスキャン履歴・保持期限の対象にしない。
+            if d.name.lower() in _RESERVED_OUTPUT_NAMES:
                 continue
             info: dict[str, Any] = {
                 "id": d.name,
