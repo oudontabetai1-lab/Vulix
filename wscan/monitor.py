@@ -4127,9 +4127,9 @@ class MonitorServer:
         # 全イベントの単一の入口。履歴・WS 配信・派生状態（scan_gaps 等）に入る前に、設定済み資格情報の
         # 値を伏せる（ディスク出力と同じ値ベース redaction。画像は素通し）。
         event_data = redact_event_data(data or {})
-        # 遅れて届いた別スキャン/別実行の結果は、サーバー側スキャン記録から元 Assessment を解決して
-        # 追加記録する（解決不能時は他 Assessment や 'default' に入れず unbound として保持する）。
-        # 通常のスキャン状態更新・スナップショット処理は抑止・短絡しない。
+        # 明確に別スキャン/別実行に属する遅着イベントは、サーバー側スキャン記録から元 Assessment を解決して
+        # 隔離記録し、実行中スキャンの状態・履歴・WS 配信を変更しない（解決不能時は unbound として保持する）。
+        # 空の current_scan_id や暫定 ID 等の曖昧なイベントは通常経路へそのまま流す。
         if event_type in ("finding", "scan_complete") and isinstance(event_data, dict):
             ev_scan_id = str(event_data.get("scan_id") or "").strip()
             ev_run_id = str(event_data.get("run_id") or "").strip()
@@ -4151,6 +4151,7 @@ class MonitorServer:
                     active_principal=p_id,
                     payload={"event_type": event_type, **event_data},
                 )
+                return
         # スキャンが完了したら未解決のレビュー待ちは無効化する。
         # （非serve単発や異常終了で pending が残ったまま再接続→亡霊表示を防ぐ）
         if event_type == "scan_complete":

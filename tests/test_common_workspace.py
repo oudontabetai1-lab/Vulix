@@ -688,6 +688,87 @@ def test_scan_complete_with_empty_current_scan_id_and_provisional_api_scan_id(tm
     assert server2._scan_complete_data["scan_id"] == "1766250001"
 
 
+def test_genuine_late_events_leave_active_scan_unchanged_and_unbroadcast(tmp_path: Path, monkeypatch):
+    import wscan.monitor as monitor_mod
+
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    alpha_dir = tmp_path / "20261220_000000"
+    alpha_dir.mkdir(parents=True, exist_ok=True)
+    (alpha_dir / "scan_config.json").write_text(
+        json.dumps({"config": {"url": "https://alpha.internal.local", "mode": "normal", "assessment_id": "assessment_alpha"}}),
+        encoding="utf-8",
+    )
+
+    server = MonitorServer(port=0, output_dir=str(tmp_path))
+    server.current_scan_id = "20261221_050000"
+    server.api_scan_id = "20261221_050000"
+    server._begin_scan_snapshot()
+
+    sent_messages: list[str] = []
+
+    class _FakeWS:
+        async def send_text(self, text: str) -> None:
+            sent_messages.append(text)
+
+    server.clients.add(_FakeWS())
+
+    # 1. 別スキャン (20261220_000000) の遅着 scan_complete は実行中スキャンの状態・履歴・WS 配信を一切変えない
+    asyncio.run(server.emit("scan_complete", {
+        "scan_id": "20261220_000000",
+        "status": "done",
+        "total_findings": 3,
+        "report_path": "output/20261220_000000/report.html",
+        "findings": [{"id": "f_old_1"}],
+    }))
+    assert server.api_scan_status == "scanning"
+    assert server._scan_complete_data == {}
+    assert list(server.event_history) == []
+    assert sent_messages == []
+
+    # 2. 別スキャンの遅着 finding も event_history 追記や WS 配信を行わず元 Assessment へのみ記録する
+    asyncio.run(server.emit("finding", {
+        "scan_id": "20261220_000000",
+        "id": "f_old_2",
+        "url": "https://alpha.internal.local/secret",
+    }))
+    assert server.api_scan_status == "scanning"
+    assert server._scan_complete_data == {}
+    assert list(server.event_history) == []
+    assert sent_messages == []
+
+    # 3. 別 run_id の遅着イベントも current_scan_id 未設定時を含め現在スキャンを汚染しない
+    prev_current = server.current_scan_id
+    server.current_scan_id = ""
+    asyncio.run(server.emit("finding", {
+        "scan_id": "20261220_000000",
+        "run_id": "foreign-run-id-001",
+        "id": "f_old_3",
+    }))
+    server.current_scan_id = prev_current
+    assert server.api_scan_status == "scanning"
+    assert list(server.event_history) == []
+    assert sent_messages == []
+
+    client = TestClient(server.app)
+    desc_alpha = client.get("/api/v1/workspace/descriptor?assessment_id=assessment_alpha&scan_id=20261220_000000").json()
+    assert len(desc_alpha["origin_results"]) == 3
+    desc_default = client.get("/api/v1/workspace/descriptor?assessment_id=default&scan_id=20261220_000000").json()
+    assert desc_default["origin_results"] == []
+
+    # 4. 現在スキャン自身の scan_complete は正常に完了遷移・配信される
+    asyncio.run(server.emit("scan_complete", {
+        "scan_id": "20261221_050000",
+        "status": "done",
+        "total_findings": 0,
+        "report_path": "output/20261221_050000/report.html",
+        "findings": [],
+    }))
+    assert server.api_scan_status == "done"
+    assert server._scan_complete_data["scan_id"] == "20261221_050000"
+    assert any(ev["type"] == "scan_complete" for ev in server.event_history)
+    assert len(sent_messages) >= 1
+
+
 def test_real_migration_sources_apply_rollback_and_view_state_bounds(tmp_path: Path, monkeypatch):
     import wscan.monitor as monitor_mod
 
