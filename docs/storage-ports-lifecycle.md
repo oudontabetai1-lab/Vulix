@@ -1,5 +1,8 @@
 # Storage Ports & Data Lifecycle
 
+検査単位のノート・会話・観測・レビューも `KnowledgeStore` の lifecycle を使います。
+API、認証領域、保有期限とエクスポートの範囲は [検査メモリ](assessment-memory.md) を参照してください。
+
 This document specifies Vulix's storage port protocols (`RunStore`, `ArtifactStore`, `KnowledgeStore`, `TrafficStore`), the default stdlib-only file-backed implementation (`wscan/storage_ports.py`), and the data lifecycle and backend selection criteria.
 
 ## 1. Data Inventory

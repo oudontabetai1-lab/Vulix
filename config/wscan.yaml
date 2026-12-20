@@ -288,6 +288,9 @@ auth:
 # ──────────────────────────────────────────────────────────
 # 各機能のOn/Off
 # ──────────────────────────────────────────────────────────
+assessment_memory:
+  share_generalized: false  # 明示レビュー済みの一般化情報だけ API で共有候補にする
+
 features:
   # S-1: DOM-based XSS 検出 (dom_xss チェックを自動追加)
   dom_xss: false
