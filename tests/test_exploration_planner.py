@@ -1,5 +1,6 @@
 from wscan.exploration_planner import (
-    ExplorationWorkItem, ObservationState, PlannerTransientError, build_plan, classify_observation, plan_with_llm, replan,
+    ExplorationWorkItem, ObservationState, PlannerTransientError, build_plan, classify_observation,
+    plan_and_checkpoint, plan_with_llm, replan, replan_and_checkpoint,
 )
 from wscan.permission_boundary import configured_exploration_method
 from wscan.runtime_scope_guard import ScopePolicy
@@ -58,3 +59,23 @@ def test_llm_proposals_are_scope_checked_and_mutations_become_confirmations():
     # planner entry point validates and rejects out-of-scope URL, while edit ops do not become work.
     assert len(plan) == 1 and plan[0].item_id.startswith("explore-")
     assert confirmations[0]["operation"] == "submit"
+
+
+def test_state_changing_goal_is_checkpointed_as_deduplicated_confirmation(tmp_path):
+    from wscan.agent_harness import AgentHarness, AgentRunSpec
+
+    run_spec = AgentRunSpec(mode="agent", target_url="http://fixture.test", target_urls=("http://fixture.test",),
+                            access_urls=(), exclude_urls=(), exclude_fields=(), checks=(), provider="none",
+                            model="fixture", max_steps=5)
+    harness = AgentHarness(tmp_path, run_spec)
+    items = plan_and_checkpoint(harness, "delete user record", ["http://fixture.test/?token=secret-value"],
+                                "manual_observation")
+    assert items == ()
+    assert len(harness.state.exploration_plan["human_confirmations"]) == 1
+    assert "secret-value" not in str(harness.state.exploration_plan)
+    plan_and_checkpoint(harness, "delete user record", ["http://fixture.test/"], "manual_observation")
+    assert len(harness.state.exploration_plan["human_confirmations"]) == 1
+
+    resumed = AgentHarness(tmp_path, run_spec, resume=True)
+    replan_and_checkpoint(resumed, {}, reason="resume")
+    assert len(resumed.state.exploration_plan["human_confirmations"]) == 1

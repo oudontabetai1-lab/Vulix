@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, asdict
 from enum import Enum
 import hashlib
+import re
 from typing import Any, Iterable, Mapping
 
 from .permission_boundary import EXPLORATION_METHODS, SAFE_READ_ONLY_HTTP_METHODS
@@ -52,6 +53,71 @@ def build_plan(goal: str, allowed_targets: Iterable[str], method: str = "") -> t
                             f"人間の探索目標: {goal}", "対象の読取観測を記録する")
         for i, target in enumerate(targets, 1)
     )
+
+
+_CONFIRM_GOAL = re.compile(r"状態変更|変更|削除|作成|送信|登録|購入|検査|スキャン|test|scan|delete|modify|submit|attack|inject", re.I)
+
+
+def plan_and_checkpoint(harness: Any, goal: str, allowed_targets: Iterable[str], method: str,
+                        planner: Any = None, *, scope_policy: ScopePolicy | None = None) -> tuple[ExplorationWorkItem, ...]:
+    """目標/LLM の除外項目を確認事項と共に Harness checkpoint へ保存する。"""
+    confirmations: list[dict] = []
+    safe_goal = redact_text(goal)
+    if _CONFIRM_GOAL.search(goal):
+        confirmations.append({"target": "", "operation": safe_goal, "reason": "human_confirmation_required"})
+        items: tuple[ExplorationWorkItem, ...] = ()
+    elif callable(planner):
+        items = plan_with_llm(goal, allowed_targets, method, planner, scope_policy=scope_policy,
+                              existing=_items_from_checkpoint(harness), human_confirmations=confirmations)
+    else:
+        items = build_plan(goal, allowed_targets, method)
+    plan = dict(getattr(harness.state, "exploration_plan", {}) or {})
+    plan.update(goal=safe_goal, items=[asdict(item) for item in items],
+                human_confirmations=_merge_confirmations(plan.get("human_confirmations", []), confirmations))
+    harness.save_exploration_plan(plan)
+    return items
+
+
+def _items_from_checkpoint(harness: Any) -> tuple[ExplorationWorkItem, ...]:
+    plan = getattr(harness.state, "exploration_plan", {}) or {}
+    items = []
+    for item in plan.get("items", []) if isinstance(plan, Mapping) else []:
+        if isinstance(item, Mapping):
+            try:
+                items.append(ExplorationWorkItem(**{key: item[key] for key in ExplorationWorkItem.__dataclass_fields__ if key in item}))
+            except (TypeError, ValueError):
+                continue
+    return tuple(items)
+
+
+def _merge_confirmations(existing: Any, new: Iterable[Mapping[str, Any]]) -> list[dict]:
+    merged: dict[str, dict] = {}
+    for entry in [*(existing if isinstance(existing, list) else []), *new]:
+        if not isinstance(entry, Mapping):
+            continue
+        clean = {"target": redact_url(str(entry.get("target") or "")),
+                 "operation": redact_text(str(entry.get("operation") or "unknown")),
+                 "reason": redact_text(str(entry.get("reason") or "human_confirmation_required"))}
+        key = hashlib.sha256(repr(sorted(clean.items())).encode()).hexdigest()
+        merged.setdefault(key, clean)
+    return list(merged.values())
+
+
+def replan_and_checkpoint(harness: Any, outcomes: Mapping[str, ObservationState], *, reason: str) -> tuple[ExplorationWorkItem, ...]:
+    plan = dict(getattr(harness.state, "exploration_plan", {}) or {})
+    items = _items_from_checkpoint(harness)
+    confirmations = []
+    by_id = {item.item_id: item for item in items}
+    for item_id, state in outcomes.items():
+        if state in {ObservationState.OUT_OF_SCOPE, ObservationState.BUDGET_EXHAUSTED} and item_id in by_id:
+            item = by_id[item_id]
+            confirmations.append({"target": item.target, "operation": item.capability,
+                                  "reason": state.value})
+    updated = replan(items, outcomes, budget_remaining=harness.remaining_steps, reason=reason)
+    plan.update(items=[asdict(item) for item in updated], replan_reason=redact_text(reason),
+                human_confirmations=_merge_confirmations(plan.get("human_confirmations", []), confirmations))
+    harness.save_exploration_plan(plan)
+    return updated
 
 
 def plan_with_llm(goal: str, allowed_targets: Iterable[str], method: str, planner: Any = None, *, scope_policy: ScopePolicy | None = None, existing: Iterable[ExplorationWorkItem] = (), human_confirmations: list[dict] | None = None) -> tuple[ExplorationWorkItem, ...]:
