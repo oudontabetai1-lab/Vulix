@@ -69,7 +69,7 @@ def generate_cards(data: Mapping[str, Any], *, now: datetime, limit: int = 100) 
     skipped = {r.get('check') for r in prerequisites.get('state_profile_skipped', [])}
     missing = {r.get('check') for r in prerequisites.get('prerequisite_missing', [])}
     # Finding の自己申告参照は独立の証跡がある場合だけ採る。
-    known_evidence = {e['id'] for e in view.get('entities', []) if e.get('kind') in {'evidence', 'traffic'}}
+    known_evidence = {e['id']: e for e in view.get('entities', []) if e.get('kind') in {'evidence', 'traffic'}}
     findings = {}
     for index, f in enumerate(data.get('findings') or []):
         if isinstance(f, Mapping):
@@ -101,7 +101,8 @@ def generate_cards(data: Mapping[str, Any], *, now: datetime, limit: int = 100) 
             catalog = tuple(row for row in catalog if row[0] == check_id)
         for check, description in catalog:
             status, reason = classify_candidate(
-                evidence_refs=refs, is_fresh=fresh(timestamp, now),
+                evidence_refs=refs, is_fresh=fresh(timestamp, now) and all(
+                    fresh(known_evidence[ref].get('timestamp'), now) for ref in refs),
                 completion=completion.get(check, {}).get('status', ''),
                 excluded=check in skipped or (selected is not None and check not in selected),
                 prerequisites_missing=check in missing)
@@ -115,7 +116,8 @@ def generate_cards(data: Mapping[str, Any], *, now: datetime, limit: int = 100) 
                 continue
             seen.add(key)
             version = _hash([refs, timestamp, completion.get(check), status, meta,
-                             findings.get(target), TEMPLATE_VERSION, catalog_version()])
+                             findings.get(target), [known_evidence[ref] for ref in refs],
+                             TEMPLATE_VERSION, catalog_version()])
             cards.append({
                 'id': key, 'dedup_key': key, 'version': version,
                 'kind': card_kind, 'classification': status, 'reason': reason,

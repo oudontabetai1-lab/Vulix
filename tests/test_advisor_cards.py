@@ -218,3 +218,10 @@ def test_legacy_finding_uses_existing_oracle_without_an_id():
     data['findings'][0].update(source='scanner', verification_state='reproduced', verified=True)
     c = next(c for c in generate_cards(data, now=NOW)['cards'] if c['kind'] == 'finding_review')
     assert c['review']['oracle_confirmed']
+
+
+def test_old_supporting_observation_is_not_refreshed_by_new_scan_date():
+    data = observation()
+    data['probe_attempts'][0]['timestamp'] = (NOW - timedelta(days=2)).isoformat()
+    c = next(c for c in generate_cards(data, now=NOW)['cards'] if c['kind'] == 'finding_review')
+    assert c['classification'] == 'held'
