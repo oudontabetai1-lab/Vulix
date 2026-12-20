@@ -1633,6 +1633,25 @@ class MonitorServer:
             """常時受動観測パイプラインの設定・統計・知識サマリを返す（LLM 非依存）。"""
             return JSONResponse(self.observation_pipeline.status())
 
+        @app.post("/api/v1/observation/marker-trace")
+        async def api_observation_marker_trace(request: Request):
+            """保持済み HTTP/DOM 観測にある指定 marker の位置だけを返す（通信なし）。"""
+            try:
+                body = await request.json()
+            except Exception:
+                return JSONResponse({"error": "Invalid JSON"}, status_code=400)
+            if not isinstance(body, dict) or not isinstance(body.get("marker"), str):
+                return JSONResponse({"error": "marker string required"}, status_code=400)
+            from wscan.passive_observation import MAX_MARKER_LENGTH
+            if not body["marker"].strip() or len(body["marker"]) > MAX_MARKER_LENGTH:
+                return JSONResponse({"error": "marker length out of range"}, status_code=400)
+            scan_id = str(body.get("scan_id") or "").strip()
+            if not scan_id:
+                return JSONResponse({"error": "scan_id required"}, status_code=400)
+            result = self.observation_pipeline.trace_marker(body["marker"], scan_id=scan_id)
+            result["authentication_status"] = "unconfirmed"
+            return JSONResponse(result)
+
         @app.post("/api/v1/observation/config")
         async def api_observation_config(request: Request):
             """検査単位の受動観測設定（ON/OFF・停止・範囲・保持）を更新する。"""
