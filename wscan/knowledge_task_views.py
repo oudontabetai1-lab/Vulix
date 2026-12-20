@@ -30,6 +30,7 @@ from wscan.crawl_graph import (
     generate_node_id,
     project_crawl_graph,
 )
+from wscan.exploration_planner import exploration_item_id, sanitize_exploration_target
 from wscan.request_logger import is_sensitive_header, redact_text, redact_url
 from wscan.schema_versioning import DEFAULT_SCHEMA_REGISTRY, SchemaMigrator
 from wscan.traffic_reader import project_traffic_entry, read_traffic_log
@@ -1337,25 +1338,35 @@ def project_task_view(
     # Planner 専用項目は checkpoint から出自を保持して Task view に投影する。
     exploration_plan = agent_state.get("exploration_plan")
     if isinstance(exploration_plan, Mapping):
-        for idx, item in enumerate(_as_list(exploration_plan.get("items"), proj_diagnostics, "exploration_plan.items")):
+        for item in _as_list(exploration_plan.get("items"), proj_diagnostics, "exploration_plan.items"):
             if not isinstance(item, Mapping):
                 continue
-            wid = _stable_id("explore", redact_url(str(item.get("target") or "")), idx)
+            target = str(item.get("target") or "")
+            safe = sanitize_exploration_target(target)
+            wid = exploration_item_id(safe, fallback_key=str(item.get("item_id") or ""))
             if wid in work_items_by_id:
                 continue
-            target = str(item.get("target") or "")
-            safe = redact_url(target) if target.startswith(("http://", "https://")) else redact_text(target)
-            method = redact_text(str(item.get("method") or "unknown"))
-            actor = redact_text(str(item.get("actor") or "planner"))
-            status = str(item.get("status") or "planned")
+            method = redact_text(redact_url(str(item.get("method") or "unknown")))
+            actor = redact_text(redact_url(str(item.get("actor") or "planner")))
+            status = redact_text(str(item.get("status") or "planned"))
             work_items_by_id[wid] = {
-                "work_id": wid, "title": f"[exploration:{method}] {safe}",
-                "target": safe, "check_type": "exploration", "status": str(item.get("status") or "planned"),
-                "dependencies": [], "worker": actor, "method": method,
-                "completion_reason": redact_text(str(item.get("rationale") or "")), "attempts": 0,
-                "correlation_id": default_corr, "timestamp": context["timestamp"], "ref_version": agent_ver,
-                "provenance": "observed" if status == "complete" else "inferred", "knowledge_refs": _find_knowledge_refs(target),
-                "evidence_refs": [], "source": "exploration_planner",
+                "work_id": wid,
+                "title": f"[exploration:{method}] {safe}",
+                "target": safe,
+                "check_type": "exploration",
+                "status": status,
+                "dependencies": [],
+                "worker": actor,
+                "method": method,
+                "completion_reason": redact_text(redact_url(str(item.get("rationale") or ""))),
+                "attempts": 0,
+                "correlation_id": default_corr,
+                "timestamp": context["timestamp"],
+                "ref_version": agent_ver,
+                "provenance": "observed" if status == "complete" else "inferred",
+                "knowledge_refs": _find_knowledge_refs(safe),
+                "evidence_refs": [],
+                "source": "exploration_planner",
             }
 
     # 2b. Checkpoint completed & incomplete units

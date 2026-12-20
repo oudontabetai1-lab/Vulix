@@ -13,6 +13,7 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
 from pathlib import Path
@@ -21,8 +22,9 @@ from typing import Iterable
 from wscan.content_provenance import (
     detect_injection_signal_details, normalize_injection_signals,
 )
-from wscan.request_logger import _KEYS_ALT, redact_text, redact_url
+from wscan.request_logger import _KEYS_ALT, is_sensitive_header, redact_text, redact_url
 from wscan.url_normalize import normalize_proxy_endpoint
+from wscan.url_scope import is_sensitive_query_key
 
 
 STATE_FILENAME = "agent_state.json"
@@ -60,6 +62,54 @@ TRUNCATION_MARKER = "<wscan-truncated>"
 
 # 切り詰め境界で閉じ引用符が切れた機微 JSON 値（`"password": "SUPERS`）。
 _RE_JSON_TAIL = re.compile(rf'(?i)("(?:[^"\\]*(?:{_KEYS_ALT})[^"\\]*)"\s*:\s*)"(?:\\.|[^"\\])*$')
+
+
+_SENSITIVE_PLAN_KEY_TOKENS = (
+    "cookie", "auth", "token", "pass", "pwd", "secret", "header",
+    "credential", "api_key", "apikey", "sessionid", "session_id", "csrf", "xsrf",
+)
+_VALID_EXPLORATION_STATUSES = frozenset({"running", "paused", "stopped"})
+
+
+def _is_sensitive_plan_key(key: str) -> bool:
+    low = str(key or "").strip().lower()
+    if not low:
+        return False
+    return (
+        any(tok in low for tok in _SENSITIVE_PLAN_KEY_TOKENS)
+        or is_sensitive_header(low)
+        or is_sensitive_query_key(low)
+    )
+
+
+def _strip_sensitive_keys_recursive(value):
+    if isinstance(value, Mapping):
+        return {
+            str(k): _strip_sensitive_keys_recursive(v)
+            for k, v in value.items()
+            if not _is_sensitive_plan_key(str(k))
+        }
+    if isinstance(value, (list, tuple)):
+        return [_strip_sensitive_keys_recursive(item) for item in value]
+    return value
+
+
+def _sanitize_loaded_exploration_plan(raw_plan) -> dict:
+    """checkpoint から読み込んだ exploration_plan の破損値を安全な既定値へ正規化する。"""
+    if not isinstance(raw_plan, dict):
+        return {}
+    cleaned = _strip_sensitive_keys_recursive(raw_plan)
+    if "items" in cleaned:
+        raw_items = cleaned["items"]
+        cleaned["items"] = [dict(item) for item in raw_items if isinstance(item, dict)] if isinstance(raw_items, list) else []
+    if "human_confirmations" in cleaned:
+        raw_confs = cleaned["human_confirmations"]
+        cleaned["human_confirmations"] = [dict(c) for c in raw_confs if isinstance(c, dict)] if isinstance(raw_confs, list) else []
+    if "status" in cleaned:
+        raw_status = cleaned["status"]
+        if not isinstance(raw_status, str) or raw_status not in _VALID_EXPLORATION_STATUSES:
+            cleaned.pop("status", None)
+    return cleaned
 
 
 def _redact_bounded(text: str, limit: int = 1000) -> str:
@@ -683,7 +733,7 @@ class AgentRunState:
         values = dict(data)
         values.pop("schema_version", None)
         values["reviewer_gaps"] = values.get("reviewer_gaps", [])
-        values["exploration_plan"] = values.get("exploration_plan") or {}
+        values["exploration_plan"] = _sanitize_loaded_exploration_plan(values.get("exploration_plan"))
         values["status"] = AgentRunStatus(values.get("status", "running"))
         values["phase"] = AgentPhase(values.get("phase", "initializing"))
         values["work_queue"] = [
@@ -981,11 +1031,25 @@ class AgentHarness:
             self._base_consumed = self.state.consumed_steps
             if self.remaining_steps <= 0:
                 raise ValueError("Agent resume has no remaining step budget")
-            self.state.status = AgentRunStatus.RUNNING
-            self.state.stop_reason = ""
-            if isinstance(self.state.exploration_plan, dict) and self.state.exploration_plan.get("status") in {"paused", "running"}:
-                self.state.exploration_plan["status"] = "running"
-                self.state.exploration_plan["remaining_budget"] = self.remaining_steps
+            prev_stop_reason = self.state.stop_reason
+            plan = self.state.exploration_plan if isinstance(self.state.exploration_plan, dict) else {}
+            plan_status = str(plan.get("status") or "")
+            if plan_status == "stopped":
+                restored_reason = prev_stop_reason or str(plan.get("next_reason") or "") or "human_stop"
+                self.state.stop_reason = self._sanitize_stop_reason(restored_reason) or "human_stop"
+                self.state.status = AgentRunStatus.CANCELLED
+                plan["status"] = "stopped"
+                plan["next_reason"] = self.state.stop_reason
+                plan["remaining_budget"] = self.remaining_steps
+                self.state.exploration_plan = self._sanitize_exploration_value(plan)
+            else:
+                self.state.status = AgentRunStatus.RUNNING
+                self.state.stop_reason = ""
+                if plan:
+                    if plan_status in {"paused", "running"}:
+                        plan["status"] = "running"
+                    plan["remaining_budget"] = self.remaining_steps
+                    self.state.exploration_plan = self._sanitize_exploration_value(plan)
             self.state.last_error = ""
             self.state.phase = AgentPhase.INITIALIZING
             for item in self.state.work_queue:
@@ -1018,50 +1082,123 @@ class AgentHarness:
     def should_stop(self) -> bool:
         return bool(self.state.stop_reason) or self.remaining_steps <= 0
 
+    def _sanitize_stop_reason(self, reason: str) -> str:
+        raw = self._redact_runtime(str(reason or ""))
+        return _redact_bounded(redact_url(raw))
+
+    def _sanitize_exploration_value(self, value, _key=None):
+        if isinstance(value, Mapping):
+            cleaned = {}
+            for key, item in value.items():
+                key_str = str(key)
+                if _is_sensitive_plan_key(key_str):
+                    continue
+                cleaned[key_str] = self._sanitize_exploration_value(item, _key=key_str)
+            return cleaned
+        if isinstance(value, (list, tuple)):
+            return [self._sanitize_exploration_value(item) for item in value]
+        if isinstance(value, str):
+            redacted_full = redact_url(self._redact_runtime(value))
+            text = _redact_bounded(redacted_full)
+            if len(redacted_full) > 1000:
+                text = f"{text}{TRUNCATION_MARKER}"
+            return text
+        return value
+
     def save_exploration_plan(self, plan: dict) -> None:
-        """Controller が編集/停止状態を含む Planner 状態を checkpoint に保存する。"""
+        """既存の探索計画とマージし、完了済み項目の不変性と秘匿化を保って checkpoint に保存する。"""
         if not isinstance(plan, dict):
             raise TypeError("exploration plan must be a mapping")
-        normalized = dict(plan)
-        items = normalized.get("items", [])
-        if not isinstance(items, list):
+        from wscan.exploration_planner import (
+            _merge_confirmations,
+            exploration_item_id,
+            sanitize_exploration_target,
+        )
+
+        if "items" in plan and not isinstance(plan["items"], list):
             raise ValueError("exploration plan items must be a list")
-        unique = {}
-        previous = self.state.exploration_plan.get("items", []) if isinstance(self.state.exploration_plan, dict) else []
-        completed = {str(item.get("item_id")): item for item in previous
-                     if isinstance(item, dict) and item.get("status") == "complete"}
-        for item in items:
-            if not isinstance(item, dict) or not item.get("item_id"):
+
+        existing_plan = (
+            dict(self.state.exploration_plan)
+            if isinstance(self.state.exploration_plan, dict)
+            else {}
+        )
+        merged_plan = dict(existing_plan)
+        for key, value in plan.items():
+            if key in {"items", "human_confirmations", "remaining_budget"}:
+                continue
+            merged_plan[key] = value
+
+        merged_items: dict[str, dict] = {}
+        existing_items = existing_plan.get("items", []) if isinstance(existing_plan.get("items"), list) else []
+        for prev in existing_items:
+            if not isinstance(prev, dict):
+                continue
+            safe_prev = dict(prev)
+            safe_target = sanitize_exploration_target(self._redact_runtime(str(safe_prev.get("target") or "")))
+            raw_id = str(safe_prev.get("item_id") or "").strip()
+            if not safe_target and not raw_id:
+                continue
+            key = exploration_item_id(safe_target, fallback_key=raw_id)
+            safe_prev["target"] = safe_target
+            safe_prev["item_id"] = key
+            if key not in merged_items or merged_items[key].get("status") != "complete":
+                merged_items[key] = safe_prev
+
+        incoming_items = plan.get("items", []) if "items" in plan else []
+        for item in incoming_items:
+            if not isinstance(item, dict):
                 continue
             safe_item = dict(item)
-            target = redact_url(str(safe_item.get("target") or ""))
-            safe_item["target"] = target
-            safe_item["item_id"] = "explore-" + hashlib.sha256(target.encode("utf-8")).hexdigest()[:12]
-            key = safe_item["item_id"]
-            if key in completed:
-                unique[key] = completed[key]
+            safe_target = sanitize_exploration_target(self._redact_runtime(str(safe_item.get("target") or "")))
+            raw_id = str(safe_item.get("item_id") or "").strip()
+            if not safe_target and not raw_id:
                 continue
-            if key not in unique or unique[key].get("status") != "complete":
-                unique[key] = safe_item
-        normalized["items"] = list(unique.values())
-        normalized["remaining_budget"] = self.remaining_steps
-        self.state.exploration_plan = self._sanitize_value(normalized)
+            key = exploration_item_id(safe_target, fallback_key=raw_id)
+            safe_item["target"] = safe_target
+            safe_item["item_id"] = key
+            if key in merged_items and merged_items[key].get("status") == "complete":
+                continue
+            merged_items[key] = safe_item
+
+        merged_plan["items"] = list(merged_items.values())
+
+        existing_confs = (
+            existing_plan.get("human_confirmations", [])
+            if isinstance(existing_plan.get("human_confirmations"), list)
+            else []
+        )
+        incoming_confs = (
+            plan.get("human_confirmations", [])
+            if isinstance(plan.get("human_confirmations"), list)
+            else []
+        )
+        if "human_confirmations" in plan or existing_confs:
+            safe_existing = self._sanitize_exploration_value(existing_confs)
+            safe_incoming = self._sanitize_exploration_value(incoming_confs)
+            merged_plan["human_confirmations"] = _merge_confirmations(safe_existing, safe_incoming)
+
+        merged_plan["remaining_budget"] = self.remaining_steps
+        self.state.exploration_plan = self._sanitize_exploration_value(merged_plan)
         self.checkpoint()
 
     def set_exploration_status(self, status: str, *, reason: str = "") -> None:
-        if status not in {"running", "paused", "stopped"}:
+        if status not in _VALID_EXPLORATION_STATUSES:
             raise ValueError("invalid exploration status")
-        plan = dict(self.state.exploration_plan)
-        plan.update(status=status, next_reason=reason, remaining_budget=self.remaining_steps)
+        safe_reason = self._sanitize_stop_reason(reason)
+        plan = dict(self.state.exploration_plan) if isinstance(self.state.exploration_plan, dict) else {}
         if status == "paused":
-            plan["status"] = "paused"
+            plan.update(status="paused", next_reason=safe_reason, remaining_budget=self.remaining_steps)
             self.state.stop_reason = "exploration_paused"
         elif status == "stopped":
-            self.state.stop_reason = reason or "human_stop"
-            plan["status"] = "stopped"
+            stop_reason = safe_reason or "human_stop"
+            plan.update(status="stopped", next_reason=stop_reason, remaining_budget=self.remaining_steps)
+            self.state.stop_reason = stop_reason
+            self.state.status = AgentRunStatus.CANCELLED
         else:
+            plan.update(status="running", next_reason=safe_reason, remaining_budget=self.remaining_steps)
             self.state.stop_reason = ""
-            plan["status"] = "running"
+            self.state.status = AgentRunStatus.RUNNING
         self.save_exploration_plan(plan)
 
     def stop_exploration(self, reason: str = "human_stop") -> None:
@@ -1959,6 +2096,8 @@ class AgentHarness:
         return self.state.status
 
     def checkpoint(self, force: bool = False) -> bool:
+        if isinstance(self.state.exploration_plan, dict) and self.state.exploration_plan:
+            self.state.exploration_plan["remaining_budget"] = self.remaining_steps
         self.state.checkpoint_generation += 1
         return self._atomic_write_json(self.state_path, self.state.to_dict(), force=force)
 
