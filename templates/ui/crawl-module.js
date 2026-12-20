@@ -2105,6 +2105,8 @@
     const refreshTimer = global.setInterval ? global.setInterval(() => {
       if (currentMode === 'graph' && layerSelect.value !== 'crawl') loadDualGraph();
     }, 5000) : null;
+    // Node（テスト等）では未 destroy のタイマーがイベントループを保持し続けるため unref する（ブラウザの数値 ID には unref が無い）。
+    if (refreshTimer !== null && typeof refreshTimer.unref === 'function') refreshTimer.unref();
     loadScansList();
     if (currentMode === 'knowledge' || currentMode === 'tasks') {
       [modeBtnGraph, modeBtnExplorer, modeBtnList, modeBtnKnowledge, modeBtnTasks].forEach((b) => {
