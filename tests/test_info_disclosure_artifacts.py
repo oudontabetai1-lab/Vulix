@@ -67,19 +67,27 @@ class ContentPatternTests(unittest.TestCase):
 
     def test_multi_gap_signatures_match_and_reject_nonmatches(self):
         cases = (
-            (r"root:.*:/bin/(?:bash|sh)", "root:x:0:0:root:/root:/bin/bash", "root:x:0:0:/bin/fizz"),
-            (r"(?i)fatal\s+error.*on\s+line\s+\d+", "Fatal error: database failed on line 42", "Fatal error: database failed on line unknown"),
-            (r"(?i)microsoft.*ole.*db.*provider.*error", "Microsoft OLE DB provider returned an error", "Microsoft OLE DB provider returned a warning"),
-            (r"(?i)syntax error.*near.*line \d+", "Syntax error near token on line 17", "Syntax error near token on line none"),
+            (r"root:.*:/bin/(?:bash|sh)", (
+                "root:x:0:0:root:/root:/bin/bash", "ROOT:x:/bin/sh", "root:x:/bin/should",
+            ), ("root:x:0:0:/bin/fizz", "root:x:/bin/flash", "root:x:/bin/zsh", ":/bin/bash root:")),
+            (r"(?i)fatal\s+error.*on\s+line\s+\d+", (
+                "Fatal error: database failed on line 42", "FATAL\tERROR\ninfo on  line\t٣",
+            ), ("Fatal error: database failed on line unknown", "fatal error on line ²")),
+            (r"(?i)microsoft.*ole.*db.*provider.*error", (
+                "Microsoft OLE DB provider returned an error", "before MICROSOFT then OLE and DB provider ERROR",
+            ), ("Microsoft OLE DB provider returned a warning", "OLE Microsoft DB provider error")),
+            (r"(?i)syntax error.*near.*line \d+", (
+                "Syntax error near token on line 17", "SYNTAX error blah NEAR end line 0",
+            ), ("Syntax error near token on line none", "syntax\nerror near token line 17",
+                 "syntax   error near token line 17", "syntax error near token line ²")),
         )
-        for pattern, positive, negative in cases:
+        for pattern, positives, negatives in cases:
             with self.subTest(pattern=pattern):
-                self.assertTrue(m._matches_content_pattern(pattern, positive))
-                self.assertFalse(m._matches_content_pattern(pattern, negative))
-                self.assertEqual(m._matches_content_pattern(pattern, positive),
-                                 re.search(pattern, positive, re.IGNORECASE | re.DOTALL) is not None)
-                self.assertEqual(m._matches_content_pattern(pattern, negative),
-                                 re.search(pattern, negative, re.IGNORECASE | re.DOTALL) is not None)
+                for sample in (*positives, *negatives):
+                    expected = re.search(pattern, sample, re.IGNORECASE | re.DOTALL) is not None
+                    self.assertEqual(m._matches_content_pattern(pattern, sample), expected, sample)
+                self.assertTrue(all(m._matches_content_pattern(pattern, item) for item in positives))
+                self.assertFalse(any(m._matches_content_pattern(pattern, item) for item in negatives))
 
     def test_multi_gap_signatures_handle_tens_of_kb_adversarial_body_quickly(self):
         import time

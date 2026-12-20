@@ -122,7 +122,7 @@ def _digits_after_space(text: str, offset: int) -> bool:
     end = offset
     while end < len(text) and text[end].isspace():
         end += 1
-    return end > offset and end < len(text) and text[end].isdigit()
+    return end > offset and end < len(text) and text[end].isdecimal()
 
 
 def _ordered_substrings(text: str, parts: tuple[str, ...]) -> bool:
@@ -144,11 +144,8 @@ def _matches_linear_ordered_pattern(pattern: str, body: str) -> bool:
         root = text.find("root:")
         if root < 0:
             return False
-        binary = text.find(":/bin/", root + len("root:"))
-        if binary < 0:
-            return False
-        tail = text[binary + len(":/bin/"):]
-        return tail.find("bash") >= 0 or tail.find("sh") >= 0
+        after_root = root + len("root:")
+        return text.find(":/bin/bash", after_root) >= 0 or text.find(":/bin/sh", after_root) >= 0
     if pattern == r"(?i)microsoft.*ole.*db.*provider.*error":
         return _ordered_substrings(text, _LINEAR_ORDERED_PATTERNS[pattern])
     if pattern == r"(?i)fatal\s+error.*on\s+line\s+\d+":
@@ -163,16 +160,16 @@ def _matches_linear_ordered_pattern(pattern: str, body: str) -> bool:
             on_end, on_cursor = _find_space_then(text, "on", "line", on_cursor)
         return False
     if pattern == r"(?i)syntax error.*near.*line \d+":
-        error_end, _ = _find_space_then(text, "syntax", "error", 0)
-        if error_end is None:
+        syntax_error = text.find("syntax error")
+        if syntax_error < 0:
             return False
-        near = text.find("near", error_end)
+        near = text.find("near", syntax_error + len("syntax error"))
         if near < 0:
             return False
         line = text.find("line ", near + len("near"))
         while line >= 0:
             digit = line + len("line ")
-            if digit < len(text) and text[digit].isdigit():
+            if digit < len(text) and text[digit].isdecimal():
                 return True
             line = text.find("line ", digit)
         return False
