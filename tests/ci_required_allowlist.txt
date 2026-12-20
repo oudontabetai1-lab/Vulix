@@ -37,3 +37,4 @@ tests/test_advisor_cards.py # synthetic Advisor pure functions and TestClient AP
 tests/test_context_chat.py # pure Context Resolver, minimization, citation grounding, injection neutralization, scope isolation, persistence/export, and TestClient API tests (fake LLM only, no network or server)
 tests/test_common_workspace.py # pure common workspace model, non-additive permissions, stop-before-passive gate, Assessment/principal isolation, legacy migration preview, zero-tx RequestLogger check, TestClient API, and Node contracts (no browser or live server)
 tests/test_monitor_longrun.py # synthetic bounded delivery and existing evidence archive; no scans or external traffic
+tests/test_workspace_notifications_and_exploration_guards.py # synthetic notification cache/pagination/event-loop heartbeat, preflight redaction and manual-observation conflict via ASGI transport and TestClient (tmp_path, no server socket, browser, network or scan)

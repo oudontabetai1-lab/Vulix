@@ -14,10 +14,12 @@ from __future__ import annotations
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import httpx
 import shutil
 import subprocess
 import threading
 import time
+import asyncio
 
 import pytest
 from starlette.testclient import TestClient
@@ -660,3 +662,45 @@ def test_assessment_exploration_never_crawls_the_default_config_target(tmp_path:
         for srv in (default_srv, beta_srv):
             srv.shutdown()
             srv.server_close()
+
+
+async def _max_loop_gap(app, paths) -> float:
+    """リクエスト処理中にイベントループが止まった最長時間を測る。"""
+    gap = 0.0
+    stop = False
+
+    async def heartbeat():
+        nonlocal gap
+        last = time.perf_counter()
+        while not stop:
+            await asyncio.sleep(0.01)
+            now = time.perf_counter()
+            gap = max(gap, now - last - 0.01)
+            last = now
+
+    task = asyncio.create_task(heartbeat())
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
+            for path in paths:
+                response = await client.get(path)
+                assert response.status_code == 200
+    finally:
+        stop = True
+        await task
+    return gap
+
+
+
+def test_notification_reads_do_not_block_event_loop(tmp_path: Path, monkeypatch):
+    """大量の受動アラートがあっても、通知・descriptor の読取中にイベントループが止まらない。"""
+    import asyncio
+    import wscan.monitor as monitor_mod
+    from tests.test_workspace_notifications_and_exploration_guards import _seed_scans
+
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    _seed_scans(tmp_path, count=40, alerts_per_scan=400)
+    server = MonitorServer(port=0, output_dir=str(tmp_path))
+    paths = ["/api/v1/workspace/notifications?assessment_id=default",
+             "/api/v1/workspace/descriptor?assessment_id=default"]
+    gap = asyncio.run(_max_loop_gap(server.app, paths))
+    assert gap < 0.5, f"event loop stalled for {gap:.2f}s"
