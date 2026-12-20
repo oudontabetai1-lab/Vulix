@@ -25,3 +25,5 @@ tests/test_permission_boundary.py # synthetic execution profile and LLM permissi
 tests/test_llm_privacy_boundary.py # LLM送信前境界の回帰（sanitize/policy/Agent入力）。httpx MockTransport のみで実ソケット・サーバ・スキャンなし
 tests/test_exploration_planner.py # pure deterministic exploration planner state and replanning tests
 tests/test_passive_alerts.py # pure passive alert rule, aggregation, redaction, and append-only state transition tests; no scan or server
+
+tests/test_browser_session_regressions.py # Browser correlation, lifecycle and observation isolation regressions

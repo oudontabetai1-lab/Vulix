@@ -32,8 +32,22 @@ class BrowserSession:
     scope_policy: Any = None
     permission_boundary: Any = None
 
+    def __post_init__(self) -> None:
+        self.set_scope(self.scope)
+
     def set_scope(self, scope: Any) -> None:
-        self.scope = scope
+        from .url_scope import redact_url
+
+        def redact(value):
+            if isinstance(value, str):
+                return redact_url(value)
+            if isinstance(value, Mapping):
+                return {key: redact(item) for key, item in value.items()}
+            if isinstance(value, (list, tuple)):
+                return [redact(item) for item in value]
+            return None
+
+        self.scope = redact(scope)
 
     def activate(self) -> None:
         self.state = "active"
@@ -63,7 +77,9 @@ class BrowserAction:
 
 def correlate_action(session: BrowserSession, kind: str, target: str = "") -> BrowserAction:
     from .url_scope import redact_url
-    safe_target = redact_url(str(target or ""))[:256]
+    from urllib.parse import urlsplit
+    value = str(target or "")
+    safe_target = redact_url(value)[:256] if urlsplit(value).scheme in {"http", "https"} else ""
     return BrowserAction(new_action_id(), session.session_id, session.actor, kind, safe_target)
 
 

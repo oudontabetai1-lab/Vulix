@@ -558,8 +558,6 @@ class NetworkCapture:
                     pair, source="browser", actor=getattr(session, "actor", "browser"),
                     session_id=getattr(session, "session_id", ""),
                 )
-                if session is not None:
-                    raw_obs["action_id"] = session.active_action_id
                 if self.logger is not None and getattr(self.logger, "enabled", False):
                     raw_obs["_already_logged_to_audit"] = True
                 self.observation_pipeline.ingest(raw_obs)
@@ -601,8 +599,6 @@ class NetworkCapture:
                                 pair, source="browser", actor=getattr(session, "actor", "browser"),
                                 session_id=getattr(session, "session_id", ""),
                             )
-                            if session is not None:
-                                raw_obs["action_id"] = session.active_action_id
                             raw_obs["_already_logged_to_audit"] = True
                             self.observation_pipeline.ingest(raw_obs)
                         except Exception as exc:
@@ -990,7 +986,7 @@ class BrowserManager:
         if self.proxy:
             launch_kwargs["proxy"] = _playwright_proxy_options(self.proxy)
         self._browser = await self._playwright.chromium.launch(**launch_kwargs)
-        self.browser_session.engine = self._browser.browser_type.name
+        self.browser_session.engine = getattr(getattr(self._browser, "browser_type", None), "name", "chromium")
         capabilities = {"navigate", "click", "fill", "observe", "pause", "handoff", "resume"}
         if self.browser_session.engine == "chromium":
             capabilities.update({"cdp", "target_attach", "screencast"})
@@ -2151,54 +2147,53 @@ class BrowserManager:
         from .browser_session import begin_action, end_action
         begin_action(self.browser_session, "navigate", url)
         try:
-            self.network.clear()
-        except Exception:
-            pass
-        for attempt in range(attempts):
             try:
-                response = await self.page.goto(url, wait_until=wait_until, timeout=self.timeout)
-                self.last_navigation_status = response.status if response else None
-                if (
-                    response is not None
-                    and (response.status == 429 or response.status >= 500)
-                    and attempt + 1 < attempts
-                ):
-                    self.last_navigation_error = f"HTTP {response.status}"
+                self.network.clear()
+            except Exception:
+                pass
+            for attempt in range(attempts):
+                try:
+                    response = await self.page.goto(url, wait_until=wait_until, timeout=self.timeout)
+                    self.last_navigation_status = response.status if response else None
+                    if (
+                        response is not None
+                        and (response.status == 429 or response.status >= 500)
+                        and attempt + 1 < attempts
+                    ):
+                        self.last_navigation_error = f"HTTP {response.status}"
+                        await asyncio.sleep(retry_delay * (attempt + 1))
+                        continue
+                    if response is not None and response.status >= 400:
+                        self.last_navigation_error = f"HTTP {response.status}"
+                        return False
+                    self.last_navigation_error = ""
+                    # SPA モードでは navigate 成功後に描画確定を待つ。crawl だけでなく
+                    # attack フェーズ（_attack_one_page・各スキャナの fill_and_submit_form
+                    # 前 navigate）でも待つことで、非同期描画フォームが「発見済みだが未検査」に
+                    # ならないようにする。非SPA(spa_settle=False)では従来挙動のまま。
+                    if getattr(self, "spa_settle", False):
+                        try:
+                            await self.settle_spa()
+                        except Exception:
+                            pass
+                    # sessionStorage の復元は recreate_page が仕掛けた init script が
+                    # 遷移前に seed する（navigate 後の evaluate 復元は SPA bootstrap に間に合わない）。
+                    # 健全な navigate 成功時に sessionStorage を控えておく。recreate_page は
+                    # wedge した old page（本復旧の主因＝dialog 未解消で evaluate が返らない）から読むと
+                    # 空になり認証SPA が未認証化するため、この最新スナップショットを init script で seed する。
+                    await self._snapshot_session_storage()
+                    return True
+                except Exception as e:
+                    context = getattr(self.network, "probe_context", None)
+                    if context is not None:
+                        context["failure"] = "timeout" if type(e).__name__ == "TimeoutError" else "transport_error"
+                    self.last_navigation_error = f"{type(e).__name__}: {e}"
+                    if attempt + 1 >= attempts:
+                        return False
                     await asyncio.sleep(retry_delay * (attempt + 1))
-                    continue
-                if response is not None and response.status >= 400:
-                    self.last_navigation_error = f"HTTP {response.status}"
-                    end_action(self.browser_session)
-                    return False
-                self.last_navigation_error = ""
-                # SPA モードでは navigate 成功後に描画確定を待つ。crawl だけでなく
-                # attack フェーズ（_attack_one_page・各スキャナの fill_and_submit_form
-                # 前 navigate）でも待つことで、非同期描画フォームが「発見済みだが未検査」に
-                # ならないようにする。非SPA(spa_settle=False)では従来挙動のまま。
-                if getattr(self, "spa_settle", False):
-                    try:
-                        await self.settle_spa()
-                    except Exception:
-                        pass
-                # sessionStorage の復元は recreate_page が仕掛けた init script が
-                # 遷移前に seed する（navigate 後の evaluate 復元は SPA bootstrap に間に合わない）。
-                # 健全な navigate 成功時に sessionStorage を控えておく。recreate_page は
-                # wedge した old page（本復旧の主因＝dialog 未解消で evaluate が返らない）から読むと
-                # 空になり認証SPA が未認証化するため、この最新スナップショットを init script で seed する。
-                await self._snapshot_session_storage()
-                end_action(self.browser_session)
-                return True
-            except Exception as e:
-                context = getattr(self.network, "probe_context", None)
-                if context is not None:
-                    context["failure"] = "timeout" if type(e).__name__ == "TimeoutError" else "transport_error"
-                self.last_navigation_error = f"{type(e).__name__}: {e}"
-                if attempt + 1 >= attempts:
-                    end_action(self.browser_session)
-                    return False
-                await asyncio.sleep(retry_delay * (attempt + 1))
-        end_action(self.browser_session)
-        return False
+            return False
+        finally:
+            end_action(self.browser_session)
 
     async def settle_spa(self, *, timeout_ms: int = 8000) -> None:
         """SPA 描画の確定を待つ。失敗時は例外を外へ出さない。"""
@@ -2696,26 +2691,27 @@ class BrowserManager:
         """Fill a form field with payload and submit. Returns (page_source, network_pair)."""
         from .browser_session import begin_action, end_action
         begin_action(self.browser_session, "submit", field_name)
-        self.reset_dialog()
-        self.network.clear()
-        source, pair, meta, reqs_sent = await self._fill_and_submit_form_once(
-            form_index, field_name, payload, safe_values, bypass_validation=False
-        )
-        if not self.last_probe_delivered and should_retry_with_validation_bypass(
-            reqs_sent, meta, self.last_probe_delivery_reason
-        ):
-            # Evidence isolation: clear network captures and reset dialog between attempts
-            # so attempt 1 state never leaks into attempt 2 evidence.
+        try:
             self.reset_dialog()
             self.network.clear()
-            self.network.probe_context = None
-            bypass_source, bypass_pair, _, _ = await self._fill_and_submit_form_once(
-                form_index, field_name, payload, safe_values, bypass_validation=True
+            source, pair, meta, reqs_sent = await self._fill_and_submit_form_once(
+                form_index, field_name, payload, safe_values, bypass_validation=False
             )
+            if not self.last_probe_delivered and should_retry_with_validation_bypass(
+                reqs_sent, meta, self.last_probe_delivery_reason
+            ):
+                # Evidence isolation: clear network captures and reset dialog between attempts
+                # so attempt 1 state never leaks into attempt 2 evidence.
+                self.reset_dialog()
+                self.network.clear()
+                self.network.probe_context = None
+                bypass_source, bypass_pair, _, _ = await self._fill_and_submit_form_once(
+                    form_index, field_name, payload, safe_values, bypass_validation=True
+                )
+                return bypass_source, bypass_pair
+            return source, pair
+        finally:
             end_action(self.browser_session)
-            return bypass_source, bypass_pair
-        end_action(self.browser_session)
-        return source, pair
 
     async def fill_and_submit_form_multi(
         self,
@@ -4189,8 +4185,14 @@ class WorkerBrowser(BrowserManager):
         self._last_session_storage: dict[str, str] = {}
         # Inherit the audit logger so concurrent workers also persist traffic.
         self.request_logger = getattr(real_browser, "request_logger", None)
-        self.browser_session = real_browser.browser_session
-        self.network = NetworkCapture(logger=self.request_logger, browser_session=self.browser_session)
+        from dataclasses import replace
+        from .browser_session import new_id
+        self.browser_session = replace(
+            real_browser.browser_session, session_id=new_id("bs"),
+            active_action_id="", state="active",
+        )
+        self.network = NetworkCapture(logger=self.request_logger, browser_session=self.browser_session,
+                                      observation_pipeline=real_browser.network.observation_pipeline)
         self.dialog_fired: bool = False
         self.dialog_total: int = 0
         self.dialog_dismiss_failed: bool = False

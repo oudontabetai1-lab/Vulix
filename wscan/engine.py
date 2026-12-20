@@ -1170,7 +1170,6 @@ class ScanEngine:
         self.auto_spa_crawl = auto_spa_crawl
         self.passive_observation = passive_observation
         self.observation_pipeline = None
-        self._reused_monitor_observation = False
         self.detected_spa = None
         # 自動検出で spa_crawl を有効化したか（明示 --spa-crawl と区別）。
         # 自動有効化時はクリック探索を read-only 運用にし、状態変更しうる操作は
@@ -1562,6 +1561,8 @@ class ScanEngine:
             self.observation_pipeline = PassiveObservationPipeline(
                 obs_cfg, tls_config=self.tls_config, audit_logger=self.request_logger,
             )
+            if self.monitor is not None:
+                self.monitor.scan_observation_pipelines[self.output_dir.name] = self.observation_pipeline
             self._browser.network.observation_pipeline = self.observation_pipeline
             if self.request_logger is not None:
                 self.request_logger.observation_pipeline = self.observation_pipeline
@@ -4398,8 +4399,10 @@ class ScanEngine:
                     except Exception as exc:
                         import logging
                         logging.getLogger(__name__).debug("observation_pipeline stop failed: %s", type(exc).__name__)
-                    if self._reused_monitor_observation:
-                        self.observation_pipeline.reset()
+                if self.monitor is not None and self.observation_pipeline is not None:
+                    pipelines = self.monitor.scan_observation_pipelines
+                    if pipelines.get(self.output_dir.name) is self.observation_pipeline:
+                        pipelines.pop(self.output_dir.name)
                 try:
                     await self._browser.close()
                 finally:

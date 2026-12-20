@@ -1641,8 +1641,8 @@ class ManualCrawlSession:
             from .passive_observation import from_manual_crawl_event
             from .browser_session import correlate_action
             action = correlate_action(
-                self.browser_session, action_type or event_kind, action_target
-            )
+                self.browser_session, action_type, action_target
+            ) if action_type else None
             envelope = from_manual_crawl_event(
                     event_kind=event_kind,
                     url=url,
@@ -1651,12 +1651,12 @@ class ManualCrawlSession:
                     request_headers=request_headers,
                     response_headers=response_headers,
                     action_type=action_type,
-                    action_target=action_target,
+                    action_target=action.target if action is not None else "",
                     capture_id=capture_id,
                     session_id=self.browser_session.session_id,
                 )
-            envelope["actor"] = action.actor
-            envelope["action_id"] = action.action_id
+            envelope["actor"] = self.browser_session.actor
+            envelope["action_id"] = action.action_id if action is not None else ""
             pipeline.ingest(envelope)
         except Exception as exc:
             import logging

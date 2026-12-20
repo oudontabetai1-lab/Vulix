@@ -714,6 +714,8 @@ def sanitize_raw_event_for_queue(
 ) -> dict[str, Any]:
     """同期・非同期共通の前処理。上限まで伏字化してから envelope 側で preview 化する。"""
     sanitized = dict(raw_event)
+    action_id = str(sanitized.get("action_id") or "")
+    sanitized["action_id"] = action_id if re.fullmatch(r"act_[0-9a-f]{32}", action_id) else ""
     if sanitized.get("_observation_prepared"):
         return sanitized
     max_body_preview_chars = max(1, min(int(max_body_preview_chars), MAX_OBSERVATION_TEXT_CHARS))
@@ -1454,10 +1456,10 @@ def from_network_capture_pair(
     return {
         "capture_id": cid,
         "source": source,
-        "actor": actor,
+        "actor": pair.get("actor", actor),
         "event_kind": "http_exchange",
         "scan_id": scan_id,
-        "session_id": session_id,
+        "session_id": pair.get("session_id", session_id),
         "action_id": str(pair.get("action_id", "")),
         "method": req.get("method", "GET"),
         "url": req.get("url") or resp.get("url") or "",
@@ -2063,17 +2065,19 @@ class PassiveObservationPipeline:
             safe_limit = max(1, min(500, int(limit)))
             return items[safe_offset : safe_offset + safe_limit]
 
-    def trace_marker(self, marker: str, *, scan_id: str = "") -> dict[str, Any]:
+    def trace_marker(self, marker: str, *, scan_id: str = "", session_id: str = "") -> dict[str, Any]:
         """保持済み観測だけを指定 assessment（scan）内で検索する。"""
         if not isinstance(marker, str) or not marker.strip() or len(marker) > MAX_MARKER_LENGTH:
             return trace_passive_marker((), marker if isinstance(marker, str) else "")
         with self._lock:
             self._apply_retention_locked()
-            if not scan_id:
+            if not scan_id and not session_id:
                 result = trace_passive_marker([], marker)
                 result["scope_required"] = True
                 return result
-            rows = (env for env in self._envelopes.values() if env.get("scan_id") == scan_id)
+            rows = (env for env in self._envelopes.values()
+                    if (env.get("scan_id") == scan_id if scan_id
+                        else env.get("session_id") == session_id))
             return trace_passive_marker(rows, marker)
 
     def knowledge_snapshot(self) -> dict[str, Any]:
