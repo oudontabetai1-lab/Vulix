@@ -39,6 +39,17 @@ class ExecutionProfile(str, Enum):
     ADVISOR = "advisor"
 
 
+EXPLORATION_METHODS: frozenset[str] = frozenset({
+    "http_crawler", "browser_crawler", "llm_browser_agent", "manual_observation",
+})
+
+
+def configured_exploration_method(config: Mapping[str, Any] | None) -> str:
+    """未設定/不明な方式は空値（無効）として扱う。"""
+    raw = config.get("exploration_method") if isinstance(config, Mapping) else None
+    return str(raw) if raw in EXPLORATION_METHODS else ""
+
+
 class DenialReason(str, Enum):
     """Canonical denial reason codes shared across Engine, CLI, API, UI, and audit."""
 
@@ -1553,6 +1564,7 @@ __all__ = [
     "BoundaryDecision",
     "DENIAL_REASON_MESSAGES",
     "DenialReason",
+    "EXPLORATION_METHODS",
     "EXPLORATION_MUTATING_OR_UNKNOWN_ACTIONS",
     "EXPLORATION_ONLY_ALLOWED_ACTIONS",
     "ExecutionProfile",
@@ -1566,6 +1578,7 @@ __all__ = [
     "SAFE_READ_ONLY_HTTP_METHODS",
     "STANDARD_HTTP_METHODS",
     "browser_run_launch_denial",
+    "configured_exploration_method",
     "denial_message",
     "get_profile_permissions",
     "parse_execution_profile",

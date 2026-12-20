@@ -21,3 +21,4 @@ tests/test_auto_open_policy.py # synthetic auto-open policy, conftest import gua
 tests/test_llm_jobs.py # pure in-memory LLM job queue unit tests; no network, no scan
 tests/test_permission_boundary.py # synthetic execution profile and LLM permission boundary tests (tmp_path, TestClient, no browser, no network); no scan
 tests/test_llm_privacy_boundary.py # LLM送信前境界の回帰（sanitize/policy/Agent入力）。httpx MockTransport のみで実ソケット・サーバ・スキャンなし
+tests/test_exploration_planner.py # pure deterministic exploration planner state and replanning tests
