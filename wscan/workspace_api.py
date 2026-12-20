@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import hashlib
+import asyncio
 import json
 import math
 from typing import Any
@@ -381,7 +382,11 @@ def register_workspace_routes(app: Any, server: Any) -> None:
 
         principal = principal_digest(getattr(server, "auth_token", ""))
         store = _store_for(server)
-        scopes = server._list_context_chat_scopes() if hasattr(server, "_list_context_chat_scopes") else []
+        scopes = (
+            await asyncio.to_thread(server._list_context_chat_scopes)
+            if hasattr(server, "_list_context_chat_scopes")
+            else []
+        )
         assessment_ids = list(dict.fromkeys(["default"] + [
             str(item.get("assessment_id") or "default") for item in scopes if isinstance(item, dict)
         ]))
@@ -420,6 +425,9 @@ def register_workspace_routes(app: Any, server: Any) -> None:
             scan_id=scan_id.strip(),
         )
 
+        migration_sources = await asyncio.to_thread(_list_migration_sources, server, safe_aid, scoped_scans)
+        backend_status = await asyncio.to_thread(_backend_status, server, scoped_scans)
+
         return JSONResponse({
             **descriptor,
             "workspace_defaults": _workspace_defaults(server),
@@ -434,10 +442,10 @@ def register_workspace_routes(app: Any, server: Any) -> None:
             "communication": comm,
             "scope_state": scope_state,
             "effective_permissions": effective_perms,
-            "migration_sources": _list_migration_sources(server, safe_aid, scoped_scans),
+            "migration_sources": migration_sources,
             "origin_results": origin_results,
             "unbound_origin_summary": unbound_origin_summary,
-            "backend_status": _backend_status(server, scoped_scans),
+            "backend_status": backend_status,
         })
 
     @app.post("/api/v1/workspace/stop")
@@ -738,7 +746,7 @@ def register_workspace_routes(app: Any, server: Any) -> None:
 
         source_id = body.get("source_id")
         if isinstance(source_id, str) and source_id.strip():
-            raw_cfg, original_ref = _load_migration_source_config(server, safe_aid, source_id.strip())
+            raw_cfg, original_ref = await asyncio.to_thread(_load_migration_source_config, server, safe_aid, source_id.strip())
             if raw_cfg is None:
                 return JSONResponse({"error": "指定された移行元設定またはスキャンが見つかりません。"}, status_code=404)
             preview = preview_workspace_migration(raw_cfg, original_source_ref=original_ref)
@@ -765,7 +773,7 @@ def register_workspace_routes(app: Any, server: Any) -> None:
         if not source_id:
             return JSONResponse({"error": "source_id が必要です。"}, status_code=400)
 
-        raw_cfg, original_ref = _load_migration_source_config(server, safe_aid, source_id)
+        raw_cfg, original_ref = await asyncio.to_thread(_load_migration_source_config, server, safe_aid, source_id)
         if raw_cfg is None:
             return JSONResponse({"error": "指定された移行元設定またはスキャンが見つかりません。"}, status_code=404)
 

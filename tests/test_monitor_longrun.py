@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 import subprocess
 import time
 import tracemalloc
+import httpx
+import pytest
 
 from fastapi.testclient import TestClient
 
@@ -30,6 +33,100 @@ GATE_PASSIVE_OBS_EVICT_500_MAX_SECONDS = 1.0
 GATE_TRAFFIC_READER_5K_MAX_SECONDS = 2.0
 GATE_TRAFFIC_READER_5K_MAX_PEAK_BYTES = 8 * 1024 * 1024
 GATE_MANUAL_OP_MAX_MS = 200.0
+
+
+def test_large_scan_reads_share_loop_with_heartbeat(tmp_path, monkeypatch):
+    """Real large JSONL reads must yield to live delivery and manual operations."""
+    import wscan.monitor as module
+    import wscan.context_chat  # exclude one-time module initialization from the IO gate
+    import wscan.knowledge_task_views
+    monkeypatch.setattr(module, "OUTPUT_BASE", tmp_path)
+    for sid in ("active", "archived"):
+        directory = tmp_path / sid
+        directory.mkdir()
+        row = json.dumps({"method": "GET", "url": "http://example.invalid/", "status": 200}) + "\n"
+        (directory / "http_requests.jsonl").write_text(row * 140_000)
+    monitor = MonitorServer(output_dir=tmp_path / "active")
+    monitor.current_scan_id = monitor.api_scan_id = "active"
+
+    async def exercise():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=monitor.app), base_url="http://test") as api:
+            await monitor.emit("status", {"message": "warmup"})
+            await api.get("/api/v1/monitor/metrics")
+            for path in ("context-chat/catalog", "scan/knowledge-view", "scan/task-view", "scan/dual-graph", "scan/advisor-cards", "workspace/descriptor"):
+                for sid in ("active", "archived"):
+                    gaps = []
+                    async def heartbeat():
+                        last = time.perf_counter()
+                        while True:
+                            await asyncio.sleep(.005)
+                            now = time.perf_counter()
+                            gaps.append(now - last)
+                            last = now
+                    ticker = asyncio.create_task(heartbeat())
+                    try:
+                        await asyncio.sleep(.02)
+                        response = await api.get("/api/v1/" + path, params={"scan_id": sid})
+                        assert response.status_code == 200, (path, response.text)
+                        await asyncio.sleep(.02)
+                        assert max(gaps) < .25, (path, sid, max(gaps))
+                    finally:
+                        ticker.cancel()
+                        await asyncio.gather(ticker, return_exceptions=True)
+    asyncio.run(exercise())
+
+
+def test_threaded_scan_read_freezes_live_state(tmp_path, monkeypatch):
+    import threading
+    import wscan.knowledge_task_views as views
+    entered, release = threading.Event(), threading.Event()
+    def load(*args, **kwargs):
+        entered.set()
+        assert release.wait(3)
+        return {"findings": []}
+    monkeypatch.setattr(views, "load_scan_observation_data", load)
+    monitor = MonitorServer(output_dir=tmp_path)
+    monitor.current_scan_id = "live"
+    monitor.api_findings = [{"url": "before"}]
+    async def exercise():
+        request = asyncio.create_task(monitor._resolve_observation_data_async("live"))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            monitor.api_findings[0]["url"] = "after"
+            monitor.current_scan_id = "next"
+            release.set()
+            data, status = await request
+            assert status == 200
+            assert data["findings"] == [{"url": "before"}]
+        finally:
+            release.set()
+            await request
+    asyncio.run(exercise())
+
+
+@pytest.mark.skipif(os.environ.get("WSCAN_E2E") != "1", reason="WSCAN_E2E=1 opt-in real Chromium")
+def test_native_websocket_overflow_recovers():
+    from tests.ui_harness import UIHarness
+    with UIHarness() as harness:
+        page = harness.new_page()
+        page.goto(harness.server_url + "/monitor")
+        page.evaluate("""async () => {
+          const stream = window.overflowStream = new EventStreamClient({maxQueueSize:2, reconnectDelay:20});
+          stream.connect();
+          await new Promise(resolve => stream.ws.addEventListener('open', resolve));
+          await new Promise(resolve => setTimeout(resolve, 100));
+          window.oldOverflowSocket = stream.ws;
+          for (let i=0; i<4; i++) stream.enqueueMessage({type:'status'});
+        }""")
+        try:
+            page.wait_for_function("""() => {
+              const s = window.overflowStream;
+              return window.oldOverflowSocket.readyState === WebSocket.CLOSED &&
+                s.ws !== window.oldOverflowSocket && s.connected && !s._queueOverflow && !s._wireStale;
+            }""", timeout=5000)
+            assert page.evaluate("overflowStream.droppedMessages") == 4
+        finally:
+            page.evaluate("overflowStream.dispose()")
 
 
 def test_slow_client_does_not_block_observation_and_evidence(tmp_path: Path):
@@ -162,18 +259,22 @@ def test_websocket_snapshot_and_disconnect_cleanup():
 
 
 def test_browser_ingress_queue_is_bounded_without_browser():
-    """ブラウザ側受信キューが溢れたらドロップ計上し、既存ソケットを 1013 で閉じて再同期へ移る。"""
+    """ブラウザ側受信キューが溢れたらドロップ計上し、既存ソケットを 4000 で閉じて再同期へ移る。"""
     script = """
     const {EventStreamClient} = require('./templates/ui/event-stream.js');
     const stream = new EventStreamClient({backendVersion:'1', maxQueueSize: 500});
     let closedCodes = [];
-    stream.ws = {readyState: 1, close: (code) => { closedCodes.push(code); }};
+    stream.ws = {readyState: 1, close(code) {
+      if (code !== undefined && code !== 1000 && !(code >= 3000 && code <= 4999))
+        throw new DOMException("Invalid close code", "InvalidAccessError");
+      closedCodes.push(code); this.readyState = 3;
+    }};
     for (let i = 0; i < 5000; i++) {
       stream.enqueueMessage({type:'status', data:{message:'hello'}});
     }
     if (stream._msgQueue.length > 500) process.exit(2);
     if (stream.droppedMessages !== 5000) process.exit(3);
-    if (closedCodes.length !== 1 || closedCodes[0] !== 1013) process.exit(4);
+    if (closedCodes.length !== 1 || closedCodes[0] !== 4000) process.exit(4);
     if (stream.resyncCount !== 1) process.exit(5);
     if (!stream.lastReceivedAt) process.exit(6);
     stream.dispose();

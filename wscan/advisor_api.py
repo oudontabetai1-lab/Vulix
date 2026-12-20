@@ -1,4 +1,5 @@
 """Advisor の参照・人間レビュー API。Scanner の実行経路は持たない。"""
+import asyncio
 from datetime import datetime, timezone
 
 from fastapi import Request
@@ -45,23 +46,27 @@ def register_advisor_routes(app, server):
             await runtime.stop(cancel_running=True)
             await runtime.pg.aclose()
 
-    def resolve(scan_id):
-        data, status = server._resolve_observation_data(scan_id, require_found=bool(scan_id))
+    async def resolve(scan_id):
+        data, status = await server._resolve_observation_data_async(scan_id, require_found=bool(scan_id))
         if status == 404:
             return None, None
         actual = data.get('scan_id') or server.api_scan_id or server.current_scan_id
         directory = server._scan_dir(actual) if actual else None
-        journal = CardJournal(directory / 'advisor_reviews.jsonl') if directory and directory.is_dir() else None
-        result = generate_cards(data, now=datetime.now(timezone.utc))
-        if journal:
-            result['cards'] = [journal.project(card) for card in result['cards']]
-        result['review_available'] = journal is not None
-        return result, journal
+
+        def _project_cards():
+            journal = CardJournal(directory / 'advisor_reviews.jsonl') if directory and directory.is_dir() else None
+            result = generate_cards(data, now=datetime.now(timezone.utc))
+            if journal:
+                result['cards'] = [journal.project(card) for card in result['cards']]
+            result['review_available'] = journal is not None
+            return result, journal
+
+        return await asyncio.to_thread(_project_cards)
 
     @app.get('/api/v1/scan/advisor-cards')
     @app.get('/api/v1/scans/{scan_id}/advisor-cards')
     async def cards(scan_id: str = ''):
-        result, _ = resolve(scan_id)
+        result, _ = await resolve(scan_id)
         if result is None:
             return JSONResponse({'error': 'not found'}, status_code=404)
         return JSONResponse(result)
@@ -69,7 +74,7 @@ def register_advisor_routes(app, server):
     @app.post('/api/v1/scan/advisor-cards/{card_id}/review')
     @app.post('/api/v1/scans/{scan_id}/advisor-cards/{card_id}/review')
     async def review(card_id: str, request: Request, scan_id: str = ''):
-        result, journal = resolve(scan_id)
+        result, journal = await resolve(scan_id)
         if result is None:
             return JSONResponse({'error': 'not found'}, status_code=404)
         card = next((c for c in result['cards'] if c['id'] == card_id), None)

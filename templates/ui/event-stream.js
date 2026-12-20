@@ -605,7 +605,7 @@
 
     /** 読み取り専用: 切断後、自動再接続（待機中または接続試行中）が続いているか。 */
     get reconnecting() {
-      return !this.connected && !this._stopped && !this._disposed && !this.authRequired && !!this.ws;
+      return !this.connected && !this._stopped && !this._disposed && !this.authRequired && (!!this.ws || this._reconnectTimer !== null);
     }
 
     /**
@@ -622,9 +622,25 @@
         this._queueOverflow = true;
         this.resyncCount += 1;
         const staleWs = this.ws;
+        this.ws = null;
+        this.connected = false;
+        const st = this.stateAccessor();
+        if (st) st.connected = false;
+        this._generation++;
         this._markWireStale('queue_overflow', null, false);
-        if (staleWs && typeof staleWs.close === 'function') {
-          try { staleWs.close(1013, 'Resync required'); } catch (_) {}
+        if (staleWs) {
+          staleWs.onopen = null;
+          staleWs.onmessage = null;
+          staleWs.onclose = null;
+          staleWs.onerror = null;
+          if (typeof staleWs.close === 'function') {
+            // ブラウザ WebSocket.close は 1000 または 3000-4999 のみ許可される。
+            try {
+              staleWs.close(4000, 'Resync required');
+            } catch (_) {
+              try { staleWs.close(); } catch (_2) {}
+            }
+          }
         }
         if (!this._stopped && !this._disposed) {
           this._scheduleReconnect();
@@ -690,6 +706,7 @@
 
       if (evaluation.action === 'apply_snapshot') {
         this._wireStale = false;
+        this._queueOverflow = false;
         const state = this.stateAccessor();
         if (state) {
           state.eventStreamStale = null;
@@ -748,10 +765,19 @@
     reconnect() {
       if (this._disposed) return;
       this._clearReconnectTimer();
-      if (this.ws && (this.ws.readyState === 0 || this.ws.readyState === 1)) {
+      const staleWs = this.ws;
+      this.ws = null;
+      this.connected = false;
+      if (staleWs && (staleWs.readyState === 0 || staleWs.readyState === 1)) {
+        staleWs.onopen = null;
+        staleWs.onmessage = null;
+        staleWs.onclose = null;
+        staleWs.onerror = null;
         try {
-          this.ws.close();
-        } catch (_) {}
+          staleWs.close(4000, 'Resync required');
+        } catch (_) {
+          try { staleWs.close(); } catch (_2) {}
+        }
       }
       this.connect();
     }

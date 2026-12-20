@@ -1759,46 +1759,46 @@ class MonitorServer:
             target_id = (scan_id or "").strip()
             if target_id:
                 if target_id == self.current_scan_id or target_id == self.api_scan_id:
-                    data = self._get_live_crawl_graph_data()
-                    return JSONResponse(project_crawl_graph(data))
+                    data = copy.deepcopy(self._get_live_crawl_graph_data())
+                    return await asyncio.to_thread(lambda: JSONResponse(project_crawl_graph(data)))
                 d = self._scan_dir(target_id)
                 if d is None or not d.is_dir():
                     return JSONResponse({"error": "not found"}, status_code=404)
-                data = self._load_crawl_graph_data_from_dir(d, target_id)
-                return JSONResponse(project_crawl_graph(data))
+                data = await asyncio.to_thread(self._load_crawl_graph_data_from_dir, d, target_id)
+                return await asyncio.to_thread(lambda: JSONResponse(project_crawl_graph(data)))
 
-            data = self._get_live_crawl_graph_data()
-            return JSONResponse(project_crawl_graph(data))
+            data = copy.deepcopy(self._get_live_crawl_graph_data())
+            return await asyncio.to_thread(lambda: JSONResponse(project_crawl_graph(data)))
 
         @app.get("/api/v1/scan/knowledge-view")
         async def api_scan_knowledge_view(scan_id: Optional[str] = None):
             """Return read-only Knowledge View projection for the active or requested scan."""
             from wscan.knowledge_task_views import project_knowledge_view
 
-            data, status = self._resolve_observation_data(scan_id)
+            data, status = await self._resolve_observation_data_async(scan_id)
             if status == 404:
                 return JSONResponse({"error": "not found"}, status_code=404)
-            return JSONResponse(project_knowledge_view(data))
+            return await asyncio.to_thread(lambda: JSONResponse(project_knowledge_view(data)))
 
         @app.get("/api/v1/scan/task-view")
         async def api_scan_task_view(scan_id: Optional[str] = None):
             """Return read-only Task View projection for the active or requested scan."""
             from wscan.knowledge_task_views import project_task_view
 
-            data, status = self._resolve_observation_data(scan_id)
+            data, status = await self._resolve_observation_data_async(scan_id)
             if status == 404:
                 return JSONResponse({"error": "not found"}, status_code=404)
-            return JSONResponse(project_task_view(data))
+            return await asyncio.to_thread(lambda: JSONResponse(project_task_view(data)))
 
         @app.get("/api/v1/scan/dual-graph")
         async def api_scan_dual_graph(scan_id: Optional[str] = None):
             """Return combined read-only Knowledge View and Task View projection."""
             from wscan.knowledge_task_views import project_dual_graph
 
-            data, status = self._resolve_observation_data(scan_id)
+            data, status = await self._resolve_observation_data_async(scan_id)
             if status == 404:
                 return JSONResponse({"error": "not found"}, status_code=404)
-            return JSONResponse(project_dual_graph(data))
+            return await asyncio.to_thread(lambda: JSONResponse(project_dual_graph(data)))
 
         @app.get("/api/v1/scan/traffic")
         async def api_scan_traffic(
@@ -2104,7 +2104,7 @@ class MonitorServer:
         @app.get("/api/v1/scans")
         async def api_scans(assessment_id: str = ""):
             """List all scans found under the output directory (optionally filtered by assessment_id)."""
-            scans = self._list_scans()
+            scans = await asyncio.to_thread(self._list_scans)
             if assessment_id:
                 target_aid = assessment_id.strip()
                 filtered = []
@@ -2113,13 +2113,13 @@ class MonitorServer:
                     if not sid:
                         continue
                     d = self._scan_dir(sid)
-                    aid = self._read_scan_assessment_id(d, {})
+                    aid = await asyncio.to_thread(self._read_scan_assessment_id, d, {})
                     if aid == target_aid:
                         filtered.append(sc)
                 scans = filtered
             return JSONResponse({
                 "scans": scans,
-                "storage": self.storage_summary(scans),
+                "storage": await asyncio.to_thread(self.storage_summary, scans),
             })
 
         @app.post("/api/v1/scans/prune")
@@ -2131,7 +2131,7 @@ class MonitorServer:
                 "status": "ok",
                 "pruned": pruned,
                 "pruned_count": len(pruned),
-                "storage": self.storage_summary(),
+                "storage": await asyncio.to_thread(self.storage_summary),
             })
 
         @app.get("/api/v1/scans/{scan_id}/download")
@@ -2181,7 +2181,7 @@ class MonitorServer:
                 return JSONResponse({"error": "not found"}, status_code=404)
             from wscan.diff_scan import load_previous, diff as _diff
 
-            scans = self._list_scans()
+            scans = await asyncio.to_thread(self._list_scans)
             cur = next((s for s in scans if s["id"] == scan_id), None)
             target = (cur or {}).get("target", "")
             # 同一対象で、この scan より前(=id が小さい)・evidence ありの最新を探す。
@@ -2198,9 +2198,9 @@ class MonitorServer:
                     {"error": "比較対象（同一対象の前回スキャン）が見つかりません。", "target": target},
                     status_code=404,
                 )
-            new = load_previous(str(d))
+            new = await asyncio.to_thread(load_previous, str(d))
             prev_dir = self._scan_dir(prev["id"])
-            old = load_previous(str(prev_dir)) if prev_dir else []
+            old = await asyncio.to_thread(load_previous, str(prev_dir)) if prev_dir else []
             result = _diff(old, new)
             return JSONResponse({
                 "scan_id": scan_id,
@@ -2245,7 +2245,7 @@ class MonitorServer:
                 }, status_code=404)
 
             try:
-                data = json.loads(evidence_file.read_text(encoding="utf-8"))
+                data = await asyncio.to_thread(lambda: json.loads(evidence_file.read_text(encoding="utf-8")))
             except Exception as exc:
                 return JSONResponse({
                     "scan_id": scan_id,
@@ -2306,7 +2306,7 @@ class MonitorServer:
             if path is None or not path.is_file():
                 return JSONResponse({"error": "preflight result not found", "scan_id": scan_id}, status_code=404)
             try:
-                return JSONResponse(json.loads(path.read_text(encoding="utf-8")))
+                return JSONResponse(await asyncio.to_thread(lambda: json.loads(path.read_text(encoding="utf-8"))))
             except (OSError, json.JSONDecodeError):
                 return JSONResponse({"error": "preflight result unavailable", "scan_id": scan_id}, status_code=500)
 
@@ -2411,44 +2411,44 @@ class MonitorServer:
 
             target_id = (scan_id or "").strip()
             if target_id and (target_id == self.current_scan_id or target_id == self.api_scan_id):
-                data = self._get_live_crawl_graph_data()
-                return JSONResponse(project_crawl_graph(data))
+                data = copy.deepcopy(self._get_live_crawl_graph_data())
+                return await asyncio.to_thread(lambda: JSONResponse(project_crawl_graph(data)))
 
             d = self._scan_dir(target_id)
             if d is None or not d.is_dir():
                 return JSONResponse({"error": "not found"}, status_code=404)
-            data = self._load_crawl_graph_data_from_dir(d, target_id)
-            return JSONResponse(project_crawl_graph(data))
+            data = await asyncio.to_thread(self._load_crawl_graph_data_from_dir, d, target_id)
+            return await asyncio.to_thread(lambda: JSONResponse(project_crawl_graph(data)))
 
         @app.get("/api/v1/scans/{scan_id}/knowledge-view")
         async def api_scans_knowledge_view(scan_id: str):
             """Return read-only Knowledge View projection for a specific scan ID."""
             from wscan.knowledge_task_views import project_knowledge_view
 
-            data, status = self._resolve_observation_data(scan_id, require_found=True)
+            data, status = await self._resolve_observation_data_async(scan_id, require_found=True)
             if status == 404:
                 return JSONResponse({"error": "not found"}, status_code=404)
-            return JSONResponse(project_knowledge_view(data))
+            return await asyncio.to_thread(lambda: JSONResponse(project_knowledge_view(data)))
 
         @app.get("/api/v1/scans/{scan_id}/task-view")
         async def api_scans_task_view(scan_id: str):
             """Return read-only Task View projection for a specific scan ID."""
             from wscan.knowledge_task_views import project_task_view
 
-            data, status = self._resolve_observation_data(scan_id, require_found=True)
+            data, status = await self._resolve_observation_data_async(scan_id, require_found=True)
             if status == 404:
                 return JSONResponse({"error": "not found"}, status_code=404)
-            return JSONResponse(project_task_view(data))
+            return await asyncio.to_thread(lambda: JSONResponse(project_task_view(data)))
 
         @app.get("/api/v1/scans/{scan_id}/dual-graph")
         async def api_scans_dual_graph(scan_id: str):
             """Return combined read-only Knowledge View and Task View projection for a scan ID."""
             from wscan.knowledge_task_views import project_dual_graph
 
-            data, status = self._resolve_observation_data(scan_id, require_found=True)
+            data, status = await self._resolve_observation_data_async(scan_id, require_found=True)
             if status == 404:
                 return JSONResponse({"error": "not found"}, status_code=404)
-            return JSONResponse(project_dual_graph(data))
+            return await asyncio.to_thread(lambda: JSONResponse(project_dual_graph(data)))
 
         @app.get("/api/v1/scans/{scan_id}/traffic")
         async def api_scans_traffic(
@@ -2499,7 +2499,7 @@ class MonitorServer:
             return JSONResponse({
                 "advisor": advisor,
                 "runtime": runtime.snapshot(),
-                "scopes": self._list_context_chat_scopes(),
+                "scopes": await asyncio.to_thread(self._list_context_chat_scopes),
             })
 
         @app.get("/api/v1/context-chat/catalog")
@@ -2515,12 +2515,12 @@ class MonitorServer:
             scope = make_scope(assessment_id or "default", target_scan)
             if not scope.is_valid():
                 return JSONResponse({"error": "有効な assessment_id と scan_id を指定してください。"}, status_code=400)
-            scan_data, http_status, err_reason = self._load_context_chat_scan_data(scope.scan_id, scope.assessment_id)
+            scan_data, http_status, err_reason = await self._read_scan_snapshot("_load_context_chat_scan_data", scope.scan_id, scope.assessment_id)
             if http_status == 403:
                 return JSONResponse({"error": "他の Assessment または Scan の資料は参照できません。", "reason": err_reason}, status_code=403)
             if http_status == 404:
                 return JSONResponse({"error": "指定されたスキャンが見つかりません。", "reason": err_reason}, status_code=404)
-            catalog = list_attachable_catalog(scope, scan_data, now_ts=time.time(), lang=lang)
+            catalog = await asyncio.to_thread(list_attachable_catalog, scope, scan_data, now_ts=time.time(), lang=lang)
             if not catalog.get("allowed"):
                 return JSONResponse({"error": "スコープ不一致のため参照できません。", "reason": catalog.get("reason", "cross_scope_denied")}, status_code=403)
             return JSONResponse(catalog)
@@ -2540,7 +2540,7 @@ class MonitorServer:
             scope = make_scope(body.get("assessment_id", "default"), body.get("scan_id", ""))
             if not scope.is_valid():
                 return JSONResponse({"error": "有効な assessment_id と scan_id を指定してください。"}, status_code=400)
-            scan_data, http_status, err_reason = self._load_context_chat_scan_data(scope.scan_id, scope.assessment_id)
+            scan_data, http_status, err_reason = await self._read_scan_snapshot("_load_context_chat_scan_data", scope.scan_id, scope.assessment_id)
             if http_status == 403:
                 return JSONResponse({"error": "他の Assessment または Scan の資料は参照できません。", "reason": err_reason}, status_code=403)
             if http_status == 404:
@@ -2576,7 +2576,7 @@ class MonitorServer:
                     {"error": "有効な assessment_id と scan_id を両方指定してください。", "reason": "invalid_scope"},
                     status_code=400,
                 )
-            _scan_data, http_status, err_reason = self._load_context_chat_scan_data(scope.scan_id, scope.assessment_id)
+            _scan_data, http_status, err_reason = await self._read_scan_snapshot("_load_context_chat_scan_data", scope.scan_id, scope.assessment_id)
             if http_status == 403:
                 return JSONResponse(
                     {"error": "他の Assessment または Scan の会話一覧は参照できません。", "reason": err_reason},
@@ -2609,7 +2609,7 @@ class MonitorServer:
             scope = make_scope(body.get("assessment_id", "default"), body.get("scan_id", ""))
             if not scope.is_valid():
                 return JSONResponse({"error": "有効な assessment_id と scan_id を指定してください。"}, status_code=400)
-            scan_data, http_status, err_reason = self._load_context_chat_scan_data(scope.scan_id, scope.assessment_id)
+            scan_data, http_status, err_reason = await self._read_scan_snapshot("_load_context_chat_scan_data", scope.scan_id, scope.assessment_id)
             if http_status == 403:
                 return JSONResponse({"error": "他の Assessment または Scan の資料は参照できません。", "reason": err_reason}, status_code=403)
             if http_status == 404:
@@ -2652,7 +2652,7 @@ class MonitorServer:
             if conv is None:
                 return JSONResponse({"error": "会話が見つかりません。"}, status_code=404)
 
-            scope, scan_data, http_status, err_reason = self._verify_context_chat_access(
+            scope, scan_data, http_status, err_reason = await self._read_scan_snapshot("_verify_context_chat_access",
                 conv,
                 req_assessment=assessment_id,
                 req_scan=scan_id,
@@ -2696,7 +2696,7 @@ class MonitorServer:
             req_assessment = str(body.get("assessment_id") or "").strip()
             req_scan = str(body.get("scan_id") or "").strip()
             # 1. ストア変更前に対象スキャンの存在・Assessment 所有・会話スコープ一致を検証
-            scope, scan_data, http_status, err_reason = self._verify_context_chat_access(
+            scope, scan_data, http_status, err_reason = await self._read_scan_snapshot("_verify_context_chat_access",
                 existing,
                 req_assessment=req_assessment,
                 req_scan=req_scan,
@@ -2790,7 +2790,7 @@ class MonitorServer:
             req_assessment = str(body.get("assessment_id") or "").strip()
             req_scan = str(body.get("scan_id") or "").strip()
             # 1. ストア変更前に対象スキャンの存在・Assessment 所有・会話スコープ一致を検証
-            scope, scan_data, http_status, err_reason = self._verify_context_chat_access(
+            scope, scan_data, http_status, err_reason = await self._read_scan_snapshot("_verify_context_chat_access",
                 existing,
                 req_assessment=req_assessment,
                 req_scan=req_scan,
@@ -2882,7 +2882,7 @@ class MonitorServer:
             if existing is None:
                 return JSONResponse({"error": "会話が見つかりません。"}, status_code=404)
 
-            scope, _scan_data, http_status, err_reason = self._verify_context_chat_access(
+            scope, _scan_data, http_status, err_reason = await self._read_scan_snapshot("_verify_context_chat_access",
                 existing,
                 req_assessment=assessment_id,
                 req_scan=scan_id,
@@ -2918,7 +2918,7 @@ class MonitorServer:
             if conv is None:
                 return JSONResponse({"error": "会話が見つかりません。"}, status_code=404)
 
-            scope, scan_data, http_status, err_reason = self._verify_context_chat_access(
+            scope, scan_data, http_status, err_reason = await self._read_scan_snapshot("_verify_context_chat_access",
                 conv,
                 req_assessment=assessment_id,
                 req_scan=scan_id,
@@ -3091,6 +3091,16 @@ class MonitorServer:
         if pipeline is None:
             raise HTTPException(status_code=404, detail="observation pipeline not found")
         return pipeline
+
+    async def _read_scan_snapshot(self, method: str, *args, **kwargs):
+        """Freeze live graph inputs on their owner loop before disk reads in a thread."""
+        snapshot = copy.copy(self)
+        for name in ("api_findings", "_scan_gaps", "_scan_page_graph", "_scan_crawl_review_pages"):
+            setattr(snapshot, name, copy.deepcopy(getattr(self, name)))
+        return await asyncio.to_thread(getattr(snapshot, method), *args, **kwargs)
+
+    async def _resolve_observation_data_async(self, *args, **kwargs):
+        return await self._read_scan_snapshot("_resolve_observation_data", *args, **kwargs)
 
     def _resolve_observation_data(
         self,
