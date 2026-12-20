@@ -381,6 +381,7 @@ class MonitorServer:
         # 常時受動観測パイプライン（既定は無効・fail closed。明示設定時のみ記録）。
         from wscan.passive_observation import ObservationConfig, PassiveObservationPipeline
         self.observation_pipeline = PassiveObservationPipeline(ObservationConfig(enabled=False))
+        self.scan_observation_pipelines = {}
 
     # ------------------------------------------------------------------
     # Authentication helpers
@@ -1629,9 +1630,9 @@ class MonitorServer:
             return JSONResponse(res, status_code=200)
 
         @app.get("/api/v1/observation/status")
-        async def api_observation_status():
+        async def api_observation_status(request: Request):
             """常時受動観測パイプラインの設定・統計・知識サマリを返す（LLM 非依存）。"""
-            return JSONResponse(self.observation_pipeline.status())
+            return JSONResponse(self._select_observation_pipeline(dict(request.query_params)).status())
 
         @app.post("/api/v1/observation/marker-trace")
         async def api_observation_marker_trace(request: Request):
@@ -1646,9 +1647,11 @@ class MonitorServer:
             if not body["marker"].strip() or len(body["marker"]) > MAX_MARKER_LENGTH:
                 return JSONResponse({"error": "marker length out of range"}, status_code=400)
             scan_id = str(body.get("scan_id") or "").strip()
-            if not scan_id:
+            if not scan_id and body.get("owner") != "manual":
                 return JSONResponse({"error": "scan_id required"}, status_code=400)
-            result = self.observation_pipeline.trace_marker(body["marker"], scan_id=scan_id)
+            pipeline = self._select_observation_pipeline(body)
+            session_id = self.manual_crawl_session.browser_session.session_id if body.get("owner") == "manual" else ""
+            result = pipeline.trace_marker(body["marker"], scan_id=scan_id, session_id=session_id)
             result["authentication_status"] = "unconfirmed"
             return JSONResponse(result)
 
@@ -1662,11 +1665,12 @@ class MonitorServer:
             if not isinstance(body, dict):
                 return JSONResponse({"error": "JSON object required"}, status_code=400)
             from wscan.passive_observation import ObservationConfig
-            merged = self.observation_pipeline.config.to_public_dict()
+            pipeline = self._select_observation_pipeline(body, configuring=True)
+            merged = pipeline.config.to_public_dict()
             # 既存スコープの元 URL を保持しつつ差分適用
-            merged["target_urls"] = list(self.observation_pipeline.config.target_urls)
-            merged["access_urls"] = list(self.observation_pipeline.config.access_urls)
-            merged["exclude_urls"] = list(self.observation_pipeline.config.exclude_urls)
+            merged["target_urls"] = list(pipeline.config.target_urls)
+            merged["access_urls"] = list(pipeline.config.access_urls)
+            merged["exclude_urls"] = list(pipeline.config.exclude_urls)
             for k in (
                 "enabled", "paused", "sources", "target_urls", "access_urls", "exclude_urls",
                 "retention_max_events", "retention_ttl_seconds", "persist_to_audit_log",
@@ -1678,12 +1682,12 @@ class MonitorServer:
             if scope_err:
                 return JSONResponse({"error": scope_err}, status_code=403)
             cfg = ObservationConfig.from_mapping(merged)
-            self.observation_pipeline.configure(cfg)
+            pipeline.configure(cfg)
             if cfg.enabled and not cfg.paused:
-                await self.observation_pipeline.start()
+                await pipeline.start()
             elif not cfg.enabled:
-                await self.observation_pipeline.stop()
-            return JSONResponse(self.observation_pipeline.status())
+                await pipeline.stop()
+            return JSONResponse(pipeline.status())
 
         @app.post("/api/v1/observation/purge")
         async def api_observation_purge(request: Request):
@@ -1701,8 +1705,9 @@ class MonitorServer:
                 older_val = float(older_than) if older_than is not None else None
             except (TypeError, ValueError):
                 return JSONResponse({"error": "invalid older_than"}, status_code=400)
-            removed = self.observation_pipeline.purge(scan_id=scan_id, older_than=older_val)
-            return JSONResponse({"removed": removed, "status": self.observation_pipeline.status()})
+            pipeline = self._select_observation_pipeline(body)
+            removed = pipeline.purge(scan_id=scan_id, older_than=older_val)
+            return JSONResponse({"removed": removed, "status": pipeline.status()})
 
         @app.post("/api/v1/manual-crawl/start")
         async def api_manual_crawl_start(request: Request):
@@ -1733,7 +1738,10 @@ class MonitorServer:
                         status_code=409,
                     )
                 self.manual_crawl_session = ManualCrawlSession()
-                self.manual_crawl_session.observation_pipeline = self.observation_pipeline
+                from dataclasses import replace
+                from wscan.passive_observation import PassiveObservationPipeline
+                manual_config = replace(self.observation_pipeline.config, scan_id="")
+                self.manual_crawl_session.observation_pipeline = PassiveObservationPipeline(manual_config)
                 status = await self.manual_crawl_session.start(
                     start_url=url,
                     output_path=output_path,
@@ -2375,6 +2383,27 @@ class MonitorServer:
         if "terminal_outcome" not in data:
             data["terminal_outcome"] = self._terminal_outcome(data["status"])
         return data
+
+    def _select_observation_pipeline(self, selection, *, configuring=False):
+        from fastapi import HTTPException
+        owner = str(selection.get("owner") or "")
+        scan_id = str(selection.get("scan_id") or "")
+        if owner == "monitor":
+            pipeline = self.observation_pipeline
+        elif owner == "manual":
+            session = getattr(self, "manual_crawl_session", None)
+            pipeline = getattr(session, "observation_pipeline", None)
+        elif owner == "scan" or (not owner and scan_id):
+            pipeline = self.scan_observation_pipelines.get(scan_id)
+            if pipeline is None and not owner and (configuring or scan_id == self.observation_pipeline.config.scan_id):
+                pipeline = self.observation_pipeline
+        elif not owner:
+            pipeline = self.observation_pipeline
+        else:
+            pipeline = None
+        if pipeline is None:
+            raise HTTPException(status_code=404, detail="observation pipeline not found")
+        return pipeline
 
     def _resolve_observation_data(
         self,

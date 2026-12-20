@@ -545,6 +545,8 @@ class ManualCrawlSession:
     """Stateful visible-browser recorder used by CLI and dashboard APIs."""
 
     def __init__(self, observation_pipeline=None) -> None:
+        from .browser_session import BrowserSession
+        self.browser_session = BrowserSession(actor="human", mode="inspection")
         self.start_url = ""
         # 遅延 origin 昇格を採用してよい唯一のページ（起動時ナビゲーションのページ）。
         self._origin_page = None
@@ -665,6 +667,13 @@ class ManualCrawlSession:
                 "の後に `playwright install chromium` を実行してください。"
             ) from exc
 
+        from .browser_session import BrowserSession
+        self.browser_session = BrowserSession(
+            actor="human", mode="inspection", engine="chromium",
+            engine_capabilities=frozenset({"navigate", "click", "fill", "observe", "pause", "handoff", "resume", "cdp", "screencast"}),
+            scope={"start_url": start_url},
+        )
+        self.browser_session.activate()
         self.start_url = start_url
         self.output_path = output_path
         self.headless = headless
@@ -1441,6 +1450,7 @@ class ManualCrawlSession:
             self._frame_callback = None
 
     async def _cleanup_browser(self) -> None:
+        self.browser_session.close()
         await self._stop_screencast()
         self.streaming = False
         for task in list(self._snapshot_tasks):
@@ -1629,8 +1639,11 @@ class ManualCrawlSession:
             return
         try:
             from .passive_observation import from_manual_crawl_event
-            pipeline.ingest(
-                from_manual_crawl_event(
+            from .browser_session import correlate_action
+            action = correlate_action(
+                self.browser_session, action_type, action_target
+            ) if action_type else None
+            envelope = from_manual_crawl_event(
                     event_kind=event_kind,
                     url=url,
                     method=method,
@@ -1638,10 +1651,13 @@ class ManualCrawlSession:
                     request_headers=request_headers,
                     response_headers=response_headers,
                     action_type=action_type,
-                    action_target=action_target,
+                    action_target=action.target if action is not None else "",
                     capture_id=capture_id,
+                    session_id=self.browser_session.session_id,
                 )
-            )
+            envelope["actor"] = self.browser_session.actor
+            envelope["action_id"] = action.action_id if action is not None else ""
+            pipeline.ingest(envelope)
         except Exception as exc:
             import logging
             logging.getLogger(__name__).debug("manual_crawl observation ingest failed: %s", type(exc).__name__)

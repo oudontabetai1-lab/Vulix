@@ -857,6 +857,10 @@ class RequestLogger:
             "status": resp.get("status"),
             "response_headers": _redact_headers(resp.get("headers", {})),
         }
+        for key in ("session_id", "actor", "action_id"):
+            value = str(pair.get(key) or "")
+            if value and (key != "action_id" or re.fullmatch(r"act_[0-9a-f]{32}", value)):
+                record[key] = value
         if post_truncated:
             record["request_body_truncated"] = True
         if isinstance(observation, dict):
