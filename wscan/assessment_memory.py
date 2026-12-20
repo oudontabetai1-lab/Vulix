@@ -6,13 +6,17 @@ from dataclasses import dataclass
 import hashlib
 import ipaddress
 import json
+import math
 import re
 import threading
 import time
+import unicodedata
 import uuid
 from typing import Any, Mapping
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from wscan.agent_experience_memory import ExperienceRecord, anonymize_strategy_data
+from wscan.llm_privacy import sanitize_for_llm
 from wscan.storage_ports import (
     KnowledgeStore, StorageValidationError, redact_secrets, redact_url_secrets,
     validate_finite_number, validate_storage_id,
@@ -21,8 +25,14 @@ from wscan.url_scope import contains_secret_value, redact_event_data, redact_kv_
 
 KINDS = frozenset({"knowledge", "observation", "note", "attachment", "conversation", "review"})
 PROVENANCE = frozenset({"ai_generated", "human_edited", "rejected", "false_positive", "unconfirmed"})
-_URL_IN_TEXT = re.compile(r"(?:https?|wss?|ftp)://[^\s<>]+", re.I)
+MAX_RETENTION_SECONDS = 5 * 365 * 86400
+MAX_DECODE_PASSES = 4
+_URL_IN_TEXT = re.compile(r"(?:[a-z][a-z0-9+.-]*:)?//[^\s<>\"']+", re.I)
 _INLINE_HEADER = re.compile(r"\b(?:cookie|set-cookie|x-api-key|authorization|proxy-authorization)\s*:[^\r\n]*", re.I)
+_CREDENTIAL_VALUE = re.compile(r"\b(?:key|secret|token|password)\b\s*[:=]\s*[^\r\n]+", re.I)
+_OPAQUE_TOKEN = re.compile(r"[A-Za-z0-9_+./=~!$%&*-]{24,}")
+_ABSOLUTE_PATH = re.compile(r"(?<![\w:/\\])(?:[a-z]:[\\/]|\\\\|/(?!/))[^\s<>\"']*", re.I)
+_DOMAIN = re.compile(r"\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}\b", re.I)
 
 
 def validate_provenance(kind: str, provenance: str) -> None:
@@ -59,12 +69,64 @@ def expired(payload: Mapping[str, Any], now: float) -> bool:
     return float(payload["expires_at"]) <= now
 
 
+def _privacy_forms(text: str):
+    """原文・正規化後・有限回の復号後を検査し、上限超過は保留する。"""
+    yield text
+    current = unicodedata.normalize("NFKC", text)
+    if current != text:
+        yield current
+    for _ in range(MAX_DECODE_PASSES):
+        decoded = unicodedata.normalize("NFKC", unquote(current))
+        if decoded == current:
+            return
+        yield decoded
+        current = decoded
+    if unquote(current) != current:
+        raise ValueError("encoded text exceeds inspection limit")
+
+
+def _redact_url(text: str) -> str:
+    try:
+        safe = redact_url(redact_url_secrets(text), drop_userinfo=True)
+        parts = urlsplit(safe)
+        if not parts.netloc and parts.path.startswith("/"):
+            return "[REDACTED]"
+        return urlunsplit(parts._replace(netloc=parts.netloc.rpartition("@")[2]))
+    except ValueError:
+        return "[REDACTED]"
+
+
+def _redact_opaque(match: re.Match) -> str:
+    token = match[0]
+    entropy = -sum((token.count(ch) / len(token)) * math.log2(token.count(ch) / len(token))
+                   for ch in set(token))
+    return "[REDACTED]" if entropy >= 4 else token
+
+
+def _sanitize_text(text: str) -> str:
+    # userinfo は PII 処理で URL が部分置換される前に除去する。
+    result = sanitize_for_llm(_URL_IN_TEXT.sub(lambda m: _redact_url(m[0]), text))
+    if result.blocked:
+        return "[REDACTED]"
+    safe = redact_kv_values(redact_secrets(result.sanitized_text))
+    safe = _INLINE_HEADER.sub("[REDACTED]", safe)
+    safe = _URL_IN_TEXT.sub(lambda m: _redact_url(m[0]), safe)
+    safe = _ABSOLUTE_PATH.sub("[REDACTED]", safe)
+    safe = _CREDENTIAL_VALUE.sub("[REDACTED]", safe)
+    return _OPAQUE_TOKEN.sub(_redact_opaque, safe)
+
+
 def sanitize(value: Any) -> Any:
-    """自由文・URL・構造化データの既存秘匿化を重ねる。"""
+    """保存にも共有判定と同じプライバシー検査を適用する。"""
     if isinstance(value, str):
-        text = redact_kv_values(redact_secrets(value))
-        text = _INLINE_HEADER.sub("[REDACTED]", text)
-        return _URL_IN_TEXT.sub(lambda m: redact_url(redact_url_secrets(m[0]), drop_userinfo=True), text)
+        safe = _sanitize_text(value)
+        try:
+            for candidate in _privacy_forms(value):
+                if candidate != value and _sanitize_text(candidate) != candidate:
+                    return "[REDACTED]"
+        except ValueError:
+            return "[REDACTED]"
+        return safe
     if isinstance(value, list):
         return [sanitize(item) for item in value]
     if isinstance(value, Mapping):
@@ -74,18 +136,21 @@ def sanitize(value: Any) -> Any:
 
 def validate_generalized(text: str) -> str:
     """共有候補は秘匿化が必要な原文も拒否し、識別子を一般化させる。"""
-    if sanitize(text) != text or contains_secret_value(text) or _URL_IN_TEXT.search(text):
-        raise ValueError("generalized text contains sensitive data")
-    # URL に含まれない IPv6 も、圧縮表記・zone ID を含めて検査する。
-    for token in re.findall(r"[0-9a-fA-F:.]+(?:%[\w.-]+)?", text):
-        if token.count(":") < 2:
-            continue
-        try:
-            ipaddress.IPv6Address(token)
-        except ValueError:
-            continue
-        raise ValueError("generalized text contains an IP address")
-    return anonymize_strategy_data(text)
+    for candidate in _privacy_forms(text):
+        if (_sanitize_text(candidate) != candidate or contains_secret_value(candidate)
+                or _URL_IN_TEXT.search(candidate) or _DOMAIN.search(candidate)):
+            raise ValueError("generalized text contains sensitive data")
+        # URL に含まれない IPv6 も、圧縮表記・zone ID を含めて検査する。
+        for token in re.findall(r"[0-9a-fA-F:.]+(?:%[\w.-]+)?", candidate):
+            if token.count(":") < 2:
+                continue
+            try:
+                ipaddress.IPv6Address(token)
+            except ValueError:
+                continue
+            raise ValueError("generalized text contains an IP address")
+        anonymize_strategy_data(candidate)
+    return text
 
 
 def sharing_allowed(payload: Mapping[str, Any], config: Mapping[str, Any]) -> bool:
@@ -203,6 +268,8 @@ class AssessmentMemory:
             if not isinstance(merged.get("generalized", ""), str) or len(merged.get("generalized", "")) > 32000:
                 raise StorageValidationError("generalized must be bounded text")
             ttl = validate_finite_number(merged.get("retention_seconds", 30 * 86400), "retention_seconds", min_value=0, strict_min=True)
+            if ttl > MAX_RETENTION_SECONDS:
+                raise StorageValidationError("retention_seconds exceeds five years")
             history = list((old or {}).get("history", []))
             if len(history) >= 100:
                 raise StorageValidationError("history limit reached")

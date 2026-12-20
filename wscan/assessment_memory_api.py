@@ -10,6 +10,15 @@ from wscan.state_paths import default_state_dir
 from wscan.storage_ports import FileKnowledgeStore, StorageError
 
 
+def public_memory(value):
+    """認証用の内部識別値は履歴を含めてレスポンスから除く。"""
+    if isinstance(value, dict):
+        return {key: public_memory(item) for key, item in value.items() if key not in {"account_id", "actor"}}
+    if isinstance(value, list):
+        return [public_memory(item) for item in value]
+    return value
+
+
 def assessment_memory_router(server) -> APIRouter:
     router = APIRouter(prefix="/api/v1/projects/{project_id}/assessments/{assessment_id}/memory")
     memory = None
@@ -37,7 +46,7 @@ def assessment_memory_router(server) -> APIRouter:
     def execute(project_id, assessment_id, operation):
         try:
             ctx = context(project_id, assessment_id)
-            return operation(memory, ctx)
+            return public_memory(operation(memory, ctx))
         except KeyError:
             raise HTTPException(404, "Record not found") from None
         except (ValueError, StorageError):

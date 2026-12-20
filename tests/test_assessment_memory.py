@@ -3,6 +3,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import threading
+from urllib.parse import quote
 from unittest.mock import patch
 
 import pytest
@@ -326,3 +327,108 @@ def test_api_lazy_initialization_is_singleton(tmp_path, monkeypatch):
         with ThreadPoolExecutor(max_workers=2) as pool:
             assert list(pool.map(lambda _: get(), range(2))) == [200, 200]
     assert len(calls) == 1
+
+
+# すべて架空の値。プロバイダ形式・表現変換・ローカル識別子を境界の両側で確認する。
+_PRIVATE_VARIANTS = [
+    "ghp_" + "abcdefghijklmnopqrstuvwx",
+    "AKIA" + "ABCDEFGHIJKLMNOP",
+    "-----BEGIN PRIVATE KEY-----\nsynthetic-key-body\n-----END PRIVATE KEY-----",
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmaXh0dXJlIn0.c3ludGhldGljc2lnbmF0dXJl",
+    "xoxb-" + "1234567890-abcdefghijklmnop",
+    "sk_live_" + "abcdefghijklmnopqrstuvwx",
+    "mongodb://fixture-user:fixture-pass@fixture.test/db",
+    "postgres://fixture-user:fixture-pass@fixture.test/db",
+    "custom+db://fixture-user:fixture-pass@fixture.test/db",
+    "//fixture-user:fixture-pass@fixture.test/db",
+    quote("https://fixture-user:fixture-pass@fixture.test/", safe=""),
+    quote("password=fixture-private", safe=""),
+    quote(quote("password=fixture-private", safe=""), safe=""),
+    "ｈｔｔｐｓ://fixture-user:fixture-pass@fixture.test/",
+    "/home/fixture/.ssh/id_rsa",
+    "C:\\Users\\fixture\\private.txt",
+    "Basic Zml4dHVyZTpwcml2YXRl",
+    "https://fixture.test/?X-Amz-Signature=fixture-private",
+    "api key: fixture-private",
+    "api key: x",
+    "secret = x",
+    "token: x",
+    "password : x",
+    "abcdefghijklmnopqrstuvwx0123456789",
+    "vendor_" + "ABCDEFGHIJKLMNOP0123456789",
+    quote(quote("mongodb://fixture-user:fixture-pass@fixture.test/db", safe=""), safe=""),
+    "ｐａｓｓｗｏｒｄ＝fixture-private",
+    quote("ｐａｓｓｗｏｒｄ＝fixture-private", safe=""),
+]
+
+
+@pytest.mark.parametrize("text", _PRIVATE_VARIANTS, ids=lambda _: None)
+def test_common_privacy_variants_cannot_be_shared(memory, ctx, text):
+    payload = {"kind": "knowledge", "provenance": "human_edited", "reviewed": True,
+               "share_requested": True, "generalized": text}
+    assert not sharing_allowed(payload, {"share_generalized": True})
+    with pytest.raises(ValueError):
+        memory.put(ctx, payload)
+
+
+@pytest.mark.parametrize("text", _PRIVATE_VARIANTS, ids=lambda _: None)
+def test_common_privacy_variants_are_not_persisted(memory, ctx, text):
+    item = memory.put(ctx, {"kind": "note", "content": text, "references": [text]})
+    assert item["content"] != text
+    assert item["references"] != [text]
+    disk = memory.get(ctx, item["id"])
+    assert disk["content"] != text and disk["references"] != [text]
+
+
+@pytest.mark.parametrize("ttl", [5 * 365 * 86400 + 1, 1e308])
+def test_retention_has_five_year_limit(memory, ctx, ttl):
+    with pytest.raises(StorageValidationError):
+        memory.put(ctx, {"kind": "note", "retention_seconds": ttl})
+
+
+def test_api_does_not_expose_account_digest(tmp_path, monkeypatch):
+    from wscan.assessment_memory import digest
+    monkeypatch.setenv("WSCAN_STATE_DIR", str(tmp_path))
+    url = "/api/v1/projects/project/assessments/assessment/memory"
+    with TestClient(MonitorServer(auth_token="fixture").app, headers={"Authorization": "Bearer fixture"}) as client:
+        item = client.post(url, json={"kind": "review", "provenance": "human_edited"}).json()
+        updated = client.patch(url + "/" + item["id"], json={"content": "updated"}).json()
+        for body in [item, updated, client.get(url).json(), client.get(url + "/feedback").json()]:
+            assert digest("fixture") not in json.dumps(body)
+            assert "account_id" not in json.dumps(body)
+
+
+def test_encoded_inspection_limit_is_fail_closed(memory, ctx):
+    text = "password=fixture-private"
+    for _ in range(10):
+        text = quote(text, safe="")
+    assert sanitize(text) == "[REDACTED]"
+    assert not sharing_allowed({"generalized": text, "provenance": "human_edited", "reviewed": True,
+                                "share_requested": True}, {"share_generalized": True})
+    with pytest.raises(ValueError):
+        memory.put(ctx, {"kind": "knowledge", "generalized": text})
+
+
+def test_benign_normalized_text_and_five_year_retention(memory, ctx):
+    text = "Review generic missing controls"
+    assert sanitize(text) == text
+    encoded = quote(text)
+    item = memory.put(ctx, {"kind": "knowledge", "generalized": encoded, "reviewed": True,
+                            "share_requested": True, "provenance": "human_edited",
+                            "retention_seconds": 5 * 365 * 86400})
+    assert sharing_allowed(item, {"share_generalized": True})
+
+
+@pytest.mark.parametrize("text", ["fixture (at) example.test", "Review ｅｘａｍｐｌｅ.test"])
+def test_generalization_rejects_obfuscated_target_domains(memory, ctx, text):
+    with pytest.raises(ValueError):
+        memory.put(ctx, {"kind": "knowledge", "generalized": text})
+
+
+def test_registered_encoded_secret_is_redacted_and_not_shared(memory, ctx):
+    import wscan.url_scope as scope
+    text = quote("fixture-private-credential", safe="").replace("-", "%2D")
+    with patch.dict(scope._SECRET_VALUES, {"fixture-private-credential": "fixture"}):
+        assert sanitize(text) == "[REDACTED]"
+        with pytest.raises(ValueError):
+            memory.put(ctx, {"kind": "knowledge", "generalized": text})
