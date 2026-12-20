@@ -134,7 +134,7 @@ def test_fields_show_and_lock_per_mode_as_declared(session: Session):
                  na: w.dataset.notApplicable === 'true',
                  badge: (w.querySelector('.setup-na-badge:not([hidden])') || {}).textContent || '',
                  controls: [...w.querySelectorAll('input,select,textarea,button')]
-                   .filter((c) => !c.classList.contains('setup-check-info') && !c.closest('.setup-check-item'))
+                   .filter((c) => !c.classList.contains('setup-check-info') && !c.classList.contains('context-help-trigger') && !c.closest('.setup-check-item'))
                    .map((c) => ({disabled: c.disabled}))
                }))"""
         )
@@ -159,6 +159,41 @@ def test_fields_show_and_lock_per_mode_as_declared(session: Session):
                     and key not in {"accounts", "flows"}:
                 problems.append(f"{mode}: 対応キー {key} が編集できない")
     assert problems == [], "\n".join(problems)
+
+    # 非対応モードでロックされたトグルの context-help を開いて操作しても、
+    # 実チェックボックスが無効のまま値が変化しないことを検証する
+    for locked_mode, tab_id, toggle_name, help_id in (
+        ("normal", "ai", "exploration_only_profile", "setup.exploration_only_profile"),
+        ("agent", "crawl", "passive_observation", "setup.passive_observation"),
+    ):
+        session.mode(locked_mode)
+        page.locator(f"#setupTab-{tab_id}").click()
+        panel = page.locator(f"#setupPanel-{tab_id}")
+        panel.wait_for(state="visible")
+        disclosure = panel.locator("details.setup-disclosure")
+        if disclosure.get_attribute("open") is None:
+            disclosure.locator("summary").click()
+
+        checkbox = panel.locator(f'input[type="checkbox"][data-toggle="{toggle_name}"]')
+        checkbox.wait_for(state="visible")
+        assert checkbox.is_disabled() is True
+        assert checkbox.is_checked() is False
+
+        trigger = panel.locator(f'button.context-help-trigger[data-context-help-for="{help_id}"]')
+        trigger.wait_for(state="visible")
+        assert trigger.is_disabled() is False
+        trigger.click()
+
+        popover = page.locator("aside.context-help-popover[role='dialog']")
+        popover.wait_for(state="visible")
+        popover.locator("p").first.click()
+        assert checkbox.is_disabled() is True
+        assert checkbox.is_checked() is False
+
+        popover.locator("button.context-help-close").click()
+        popover.wait_for(state="detached")
+        assert checkbox.is_disabled() is True
+        assert checkbox.is_checked() is False
 
 
 # ── 2. 2 アカウントの追加/削除 ───────────────────────────────────
