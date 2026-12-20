@@ -1274,6 +1274,12 @@
     function onKeyDown(evt) {
       if (evt.key === 'Escape' && isOpen) {
         evt.preventDefault();
+        // 機能説明の Popover が開いていれば、まずそれだけを閉じる。
+        const popover = doc.getElementById('ctxAdvisorHelp');
+        if (popover && typeof popover.hidePopover === 'function' && popover.matches(':popover-open')) {
+          popover.hidePopover();
+          return;
+        }
         close();
         if (toggleBtn && typeof toggleBtn.focus === 'function') toggleBtn.focus();
       }

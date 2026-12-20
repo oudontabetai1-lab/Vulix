@@ -176,6 +176,7 @@ def summarize_auth_session_status(
         "credentials_configured": has_credentials_configured,
         "manual_session_active": bool(manual_session_active),
         "storage_state_selected": has_storage_state,
+        "storage_state_configured": bool(str(storage_state_path or "").strip()),
         "label": label,
         "values_exposed": False,
     }
@@ -222,6 +223,11 @@ def evaluate_exploration_methods(
                 status = "unavailable"
                 reason_code = "browser_runtime_unavailable"
                 reason = "利用不可: 決定論的 Browser Crawler のブラウザ実行環境が利用できません。"
+            elif method_id == "browser_crawler" and (auth_session or {}).get("storage_state_configured") and not auth_ready:
+                available = False
+                status = "insufficient_permission"
+                reason_code = "invalid_selected_session"
+                reason = "権限不足: 選択済み認証セッションを検証できません。設定を確認してください。"
             elif method_id == "llm_browser_agent":
                 if not gov["llm_enabled"]:
                     available = False
@@ -534,6 +540,15 @@ class WorkspaceExplorationManager:
                     from wscan.browser import BrowserManager
                     browser = BrowserManager(headless=True, target_url=seeds[0])
                     await browser.init()
+                    selected_state = str((self.server.default_scan_cfg or {}).get("storage_state", "")) if self.server else ""
+                    if selected_state:
+                        from wscan.llm_exploration_adapter import parse_isolated_storage_state
+                        state = parse_isolated_storage_state(selected_state)
+                        await browser._context.close()
+                        browser._context = await browser._browser.new_context(
+                            **{**browser._context_options(), "storage_state": state,
+                               "service_workers": "block", "accept_downloads": False})
+                        browser.page = await browser._context.new_page()
                     session = browser.browser_session
                     session.permission_boundary = boundary
                     adapter = BrowserCrawlerAdapter(browser=browser,

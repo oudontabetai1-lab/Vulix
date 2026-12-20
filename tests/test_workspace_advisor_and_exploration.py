@@ -57,6 +57,8 @@ def _start_counting_target_server():
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             hits.append(f"GET {self.path}")
+            if "selected_session=browser-fixture" in (self.headers.get("Cookie") or ""):
+                srv.selected_session_seen = True
             body = (
                 b"<html><body><h1>Target App</h1>"
                 b"<a href='/about'>About</a>"
@@ -78,6 +80,7 @@ def _start_counting_target_server():
             pass
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    srv.selected_session_seen = False
     port = srv.server_address[1]
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
@@ -549,6 +552,11 @@ def test_exploration_launch_4_methods_token_scope_zero_tx_and_graph_projection(t
             "methods": ["browser_crawler"],
             "budget": {"max_steps": 3, "max_requests": 8, "max_duration_seconds": 30, "max_concurrency": 1},
         }
+        selected_state = tmp_path / "selected-browser-state.json"
+        selected_state.write_text(json.dumps({"cookies": [
+            {"name": "selected_session", "value": "browser-fixture", "domain": "127.0.0.1", "path": "/"}
+        ], "origins": []}))
+        server.default_scan_cfg["storage_state"] = str(selected_state)
         issued = client.post("/api/v1/workspace/exploration/start", json=browser_body).json()
         launched = client.post("/api/v1/workspace/exploration/start", json={
             **browser_body, "confirmation_token": issued["confirmation_token"],
@@ -562,6 +570,7 @@ def test_exploration_launch_4_methods_token_scope_zero_tx_and_graph_projection(t
                 break
             time.sleep(0.05)
         assert browser_state["state"] == "completed", browser_state["last_reason"]
+        assert target_srv.selected_session_seen is True
         graph = client.get("/api/v1/scans/20261221_010000/dual-graph").json()
         assert any((e.get("metadata") or {}).get("state_key") and
                    "browser_crawler" in (e.get("metadata") or {}).get("exploration_methods", [])

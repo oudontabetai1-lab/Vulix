@@ -61,3 +61,52 @@ def test_exploration_preflight_manual_start_stop_and_unavailable_reasons():
         stop.click()
         page.wait_for_function("() => [...document.querySelectorAll('#workspaceExploration button')].some(b => b.textContent === '手動観測 を停止' && b.disabled)")
         harness.assert_no_errors(page)
+
+
+def _open_authenticated(harness, width, hash_path):
+    page = harness.new_page(**STANDARD_VIEWPORTS[width])
+    page.context.add_cookies([{"name": SESSION_COOKIE, "value": _session_value("local-ui-fixture"), "url": harness.server_url}])
+    page.goto(harness.server_url + "/app" + hash_path)
+    return page
+
+
+def test_advisor_review_buttons_popover_and_browser_workbench_bridge():
+    require_browser()
+    with UIHarness(auth_token="local-ui-fixture") as harness:
+        harness.seed_representative_scans()
+        page = _open_authenticated(harness, 1280, "#/findings?scan=20261026_100000")
+
+        page.locator(".ctx-attach-btn").first.click()
+        page.wait_for_selector(".ctx-chat-chip code")
+
+        # Popover は実クリックで開き、Escape で閉じる
+        page.get_by_role("button", name="Advisor の機能と権限", exact=True).click()
+        assert page.locator("#ctxAdvisorHelp").evaluate("el => el.matches(':popover-open')")
+        assert "対象への送信や検査は実行しません" in page.locator("#ctxAdvisorHelp").text_content()
+        page.keyboard.press("Escape")
+        assert not page.locator("#ctxAdvisorHelp").evaluate("el => el.matches(':popover-open')")
+
+        # 提案レビュー: 保留を実クリックし、履歴が保存されて状態表示が更新される
+        page.locator("#contextChatPanel summary", has_text="手動分析・再分析・提案レビュー").click()
+        first_card = page.locator("#ctxAdvisorTools details details").first
+        first_card.locator("summary").click()
+        first_card.get_by_label("分析・レビュー理由").fill("根拠を再確認するため保留")
+        first_card.get_by_role("button", name="保留", exact=True).click()
+        status = page.locator("#ctxAdvisorTools [role=status]").first
+        page.wait_for_function(
+            "() => document.querySelector('#ctxAdvisorTools [role=status]').textContent.includes('レビュー履歴を保存しました')")
+        assert "hold" in first_card.locator("pre").text_content()
+        assert status.text_content()
+
+        # Browser Workbench の「Advisor へ添付」。保存済みでない画面は理由が出る
+        page.goto(harness.server_url + "/app#/monitor?scan=20261026_100000")
+        page.reload()
+        page.wait_for_function("() => document.getElementById('monitorFrame').contentWindow.attachRemoteToAdvisor")
+        frame = next(f for f in page.frames if f != page.main_frame and f.url.endswith("/monitor"))
+        frame.evaluate("""() => {
+          document.getElementById('remoteNavUrl').value = 'http://unsaved.invalid/page';
+          attachRemoteToAdvisor();
+        }""")
+        page.wait_for_function(
+            "() => document.querySelector('#ctxChatStatusRegion').textContent.includes('保存済み証跡がありません')")
+        harness.assert_no_errors(page)

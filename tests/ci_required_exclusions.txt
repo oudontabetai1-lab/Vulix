@@ -426,3 +426,4 @@ tests/test_common_workspace_e2e.py # Playwright UIHarness browser and local targ
 tests/test_monitor_longrun_concurrency.py # shared-loop ASGITransport concurrency performance test; classified server/app and run in focused monitor tests
 tests/test_workspace_advisor_and_exploration.py # local loopback counting server and real browser exploration
 tests/test_workspace_advisor_ui.py # local UI server and Chromium end-to-end operations
+tests/test_workspace_exploration_ui_e2e.py # real Chromium, loopback dashboard and counting target server; excluded from required CI selection
