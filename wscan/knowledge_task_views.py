@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 from urllib.parse import quote, urlsplit
@@ -697,6 +698,31 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
             raw_tid = str(entry.get("id") or raw_t.get("entry_id") or "")
             tid = raw_tid if raw_tid.startswith("traffic_") else (f"traffic_{raw_tid}" if raw_tid else _stable_id("traffic", t_method, t_url, t_ts, idx))
             t_ref_ver = f"traffic:{entry.get('schema_version', '1.0.0')}"
+            obs_meta = raw_t.get("observation") if isinstance(raw_t.get("observation"), Mapping) else {}
+            t_session_id = str(raw_t.get("session_id") or entry.get("session_id") or obs_meta.get("session_id") or "")
+            raw_t_action_id = str(raw_t.get("action_id") or entry.get("action_id") or obs_meta.get("action_id") or "").strip()
+            t_action_id = raw_t_action_id if re.fullmatch(r"act_[0-9a-f]{32}", raw_t_action_id) else ""
+            t_corr = str(
+                raw_t.get("correlation_id")
+                or entry.get("correlation_id")
+                or obs_meta.get("correlation_id")
+                or t_action_id
+                or default_corr
+            )
+            t_ev_ref = _make_evidence_ref("traffic", tid, scan_id, url=t_url, method=t_method, ref_version=t_ref_ver, label=f"{t_method} {redact_url(t_url)}")
+            if t_session_id:
+                t_ev_ref["session_id"] = redact_text(t_session_id)
+            if t_action_id:
+                t_ev_ref["action_id"] = redact_text(t_action_id)
+            t_metadata: dict[str, Any] = {
+                "method": t_method,
+                "status": t_status,
+                "input_points": entry.get("input_points") or {},
+                "request_size": req.get("size"),
+                "response_size": resp.get("size"),
+            }
+            if t_action_id:
+                t_metadata["action_id"] = redact_text(t_action_id)
 
             _new_entity(
                 eid=tid,
@@ -705,20 +731,13 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
                 url=t_url,
                 provenance="observed",
                 inspection_status="tested",
-                actor=str(raw_t.get("actor") or default_actor),
+                actor=str(raw_t.get("actor") or obs_meta.get("actor") or default_actor),
+                session_id=t_session_id,
                 timestamp=t_ts,
-                correlation_id=str(raw_t.get("correlation_id") or default_corr),
+                correlation_id=t_corr,
                 ref_version=t_ref_ver,
-                evidence_refs=[
-                    _make_evidence_ref("traffic", tid, scan_id, url=t_url, method=t_method, ref_version=t_ref_ver, label=f"{t_method} {redact_url(t_url)}")
-                ],
-                metadata={
-                    "method": t_method,
-                    "status": t_status,
-                    "input_points": entry.get("input_points") or {},
-                    "request_size": req.get("size"),
-                    "response_size": resp.get("size"),
-                },
+                evidence_refs=[t_ev_ref],
+                metadata=t_metadata,
             )
             if t_url:
                 ep_id, ep_method, ep_base = _endpoint_key(t_method, t_url)
@@ -1073,6 +1092,9 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
         )
         a_url = str(item.get("url") or item.get("target") or "")
         a_msg = str(item.get("message") or item.get("reason") or item.get("event_type") or akind)
+        a_details = item.get("details") if isinstance(item.get("details"), Mapping) else {}
+        a_actor = str(item.get("actor") or a_details.get("actor") or default_actor)
+        a_session_id = str(item.get("session_id") or a_details.get("session_id") or "")
         _new_entity(
             eid=aid,
             kind="alert",
@@ -1080,7 +1102,8 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
             url=a_url,
             provenance="observed",
             inspection_status="blocked" if akind == "guard" else "error",
-            actor=str(item.get("actor") or default_actor),
+            actor=a_actor,
+            session_id=a_session_id,
             timestamp=item.get("timestamp"),
             correlation_id=str(item.get("correlation_id") or default_corr),
             ref_version=agent_ver or "runtime_event:1",
@@ -1349,6 +1372,13 @@ def project_task_view(
             method = redact_text(redact_url(str(item.get("method") or "unknown")))
             actor = redact_text(redact_url(str(item.get("actor") or "planner")))
             status = redact_text(str(item.get("status") or "planned"))
+            worker_observations = exploration_plan.get("worker_observations", {})
+            worker_refs = worker_observations.get(wid, []) if isinstance(worker_observations, Mapping) else []
+            worker_refs = [ref for ref in worker_refs if isinstance(ref, Mapping)] if isinstance(worker_refs, list) else []
+            latest_action_id = next(
+                (redact_text(str(ref.get("action_id") or "")) for ref in reversed(worker_refs) if ref.get("action_id")),
+                "",
+            )
             work_items_by_id[wid] = {
                 "work_id": wid,
                 "title": f"[exploration:{method}] {safe}",
@@ -1360,12 +1390,26 @@ def project_task_view(
                 "method": method,
                 "completion_reason": redact_text(redact_url(str(item.get("rationale") or ""))),
                 "attempts": 0,
-                "correlation_id": default_corr,
+                "correlation_id": latest_action_id or default_corr,
                 "timestamp": context["timestamp"],
                 "ref_version": agent_ver,
                 "provenance": "observed" if status == "complete" else "inferred",
                 "knowledge_refs": _find_knowledge_refs(safe),
-                "evidence_refs": [],
+                "evidence_refs": [
+                    {**_make_evidence_ref(
+                        "traffic",
+                        (
+                            str(ref.get("capture_id") or "")
+                            if str(ref.get("capture_id") or "").startswith("traffic_")
+                            else (f"traffic_{ref.get('capture_id')}" if ref.get("capture_id") else "")
+                        ),
+                        context["scan_id"], url=safe, ref_version=agent_ver),
+                     "actor": redact_text(str(ref.get("actor") or actor or "agent")),
+                     "session_id": redact_text(str(ref.get("session_id") or "")),
+                     "action_id": redact_text(str(ref.get("action_id") or "")),
+                     "worker": redact_text(str(ref.get("worker") or ""))}
+                    for ref in worker_refs
+                ],
                 "source": "exploration_planner",
             }
 

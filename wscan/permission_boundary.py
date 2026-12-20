@@ -566,10 +566,35 @@ class BoundaryDecision:
         }
 
 
+def exploration_worker_denial(
+    *,
+    state: str,
+    actor: str,
+    selected: bool,
+    authenticated: bool,
+    busy: bool,
+    mode: str = "agent",
+    live_context_shared: bool = False,
+) -> str:
+    """探索 Context の所有権と人間の選択を判定する（純粋）。"""
+    if live_context_shared:
+        return "live_context_sharing_unsupported"
+    if state != "active":
+        return "session_not_active"
+    if actor != "agent" or mode != "agent":
+        return "isolated_context_required"
+    if not selected:
+        return "human_session_selection_required"
+    if not authenticated:
+        return "authentication_handoff_required"
+    return "context_busy" if busy else ""
+
+
 class BoundaryBudget:
     """Thread-safe, monotonically consumed budget that LLM proposals cannot widen."""
 
-    def __init__(self, *, max_steps: int = 50, max_requests: int = 200) -> None:
+    def __init__(self, *, max_steps: int = 50, max_requests: int = 200,
+                 max_concurrent_workers: int = 1) -> None:
         self._lock = threading.Lock()
         self._max_steps = int(max_steps) if isinstance(max_steps, int) and not isinstance(max_steps, bool) else -1
         self._max_requests = (
@@ -577,6 +602,30 @@ class BoundaryBudget:
         )
         self._used_steps = 0
         self._used_requests = 0
+        if type(max_concurrent_workers) is not int or max_concurrent_workers < 1:
+            raise ValueError("max_concurrent_workers must be a positive integer")
+        self._max_concurrent_workers = max_concurrent_workers
+        self._running_workers = 0
+
+    def acquire_worker(self) -> bool:
+        with self._lock:
+            if self._running_workers >= self._max_concurrent_workers:
+                return False
+            self._running_workers += 1
+            return True
+
+    def release_worker(self) -> None:
+        with self._lock:
+            self._running_workers = max(0, self._running_workers - 1)
+
+    @property
+    def max_concurrent_workers(self) -> int:
+        return self._max_concurrent_workers
+
+    @property
+    def running_workers(self) -> int:
+        with self._lock:
+            return self._running_workers
 
     @property
     def max_steps(self) -> int:
@@ -638,6 +687,8 @@ class BoundaryBudget:
                 "used_steps": self._used_steps,
                 "max_requests": self._max_requests,
                 "used_requests": self._used_requests,
+                "max_concurrent_workers": self._max_concurrent_workers,
+                "running_workers": self._running_workers,
             }
 
 
@@ -747,6 +798,10 @@ class PermissionBoundary:
     @property
     def permissions(self) -> ProfilePermissions | None:
         return self._permissions
+
+    @property
+    def scope_policy(self) -> ScopePolicy | None:
+        return self._scope_policy
 
     @property
     def budget(self) -> BoundaryBudget:
@@ -1580,6 +1635,7 @@ __all__ = [
     "browser_run_launch_denial",
     "configured_exploration_method",
     "denial_message",
+    "exploration_worker_denial",
     "get_profile_permissions",
     "parse_execution_profile",
     "permission_matrix_summary",

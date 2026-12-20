@@ -829,6 +829,10 @@ class RequestLogger:
             "response_body": _redact_text(http.get("response_body_preview")),
             "observation": compact_envelope_for_audit_log(envelope),
         }
+        for key in ("session_id", "action_id"):
+            value = str(envelope.get(key) or "")
+            if value and (key != "action_id" or re.fullmatch(r"act_[0-9a-f]{32}", value)):
+                record[key] = value
         if self._append(self.http_path, record):
             self.http_count += 1
             return True

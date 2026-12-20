@@ -24,6 +24,8 @@ tests/test_page_analysis.py # synthetic recorded HTTP and DOM observation analys
 tests/test_permission_boundary.py # synthetic execution profile and LLM permission boundary tests (tmp_path, TestClient, no browser, no network); no scan
 tests/test_llm_privacy_boundary.py # LLM送信前境界の回帰（sanitize/policy/Agent入力）。httpx MockTransport のみで実ソケット・サーバ・スキャンなし
 tests/test_exploration_planner.py # pure deterministic exploration planner state and replanning tests
+tests/test_exploration_workers.py # synthetic exploration worker ownership, fake planner and fake adapter; no network or browser
+tests/test_llm_exploration_adapter.py # fake routes verify exploration transmission gates; no browser or network
 tests/test_passive_alerts.py # pure passive alert rule, aggregation, redaction, and append-only state transition tests; no scan or server
 
 tests/test_browser_session_regressions.py # Browser correlation, lifecycle and observation isolation regressions

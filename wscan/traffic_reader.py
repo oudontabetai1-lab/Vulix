@@ -24,7 +24,7 @@ from typing import Any, Iterable, Mapping, Optional
 import urllib.parse
 
 from wscan import url_scope
-from wscan.request_logger import is_sensitive_header
+from wscan.request_logger import is_sensitive_header, redact_text
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +32,8 @@ SCHEMA_VERSION: str = "1.0.0"
 MAX_PREVIEW_LENGTH: int = 256
 DEFAULT_PAGE_LIMIT: int = 100
 MAX_PAGE_LIMIT: int = 500
+
+_RE_ACTION_ID = re.compile(r"act_[0-9a-f]{32}")
 
 _RE_GRAPHQL_PATH = re.compile(r"(?i)/graphql(?:[/?#]|$)")
 _RE_XML_START = re.compile(r"^\s*<(?:\?xml|[A-Za-z_][\w:.-]*)")
@@ -414,6 +416,26 @@ def project_traffic_entry(raw_record: dict[str, Any], index: int = 0) -> dict[st
         is_redirect = bool((status is not None and 300 <= status < 400) or loc)
         redirect_location = url_scope.redact_url(loc) if loc else None
 
+    raw_session_id = str(
+        raw_record.get("session_id")
+        or (raw_obs.get("session_id") if raw_obs else "")
+        or ""
+    ).strip()
+    session_id = redact_text(raw_session_id) if raw_session_id else ""
+    raw_action_id = str(
+        raw_record.get("action_id")
+        or (raw_obs.get("action_id") if raw_obs else "")
+        or ""
+    ).strip()
+    action_id = raw_action_id if _RE_ACTION_ID.fullmatch(raw_action_id) else ""
+    raw_correlation_id = str(
+        raw_record.get("correlation_id")
+        or (raw_obs.get("correlation_id") if raw_obs else "")
+        or action_id
+        or ""
+    ).strip()
+    correlation_id = redact_text(raw_correlation_id) if raw_correlation_id else ""
+
     return {
         "id": entry_id,
         "capture_id": capture_id,
@@ -426,6 +448,9 @@ def project_traffic_entry(raw_record: dict[str, Any], index: int = 0) -> dict[st
         "time": time_str,
         "source": source,
         "actor": actor,
+        "session_id": session_id,
+        "action_id": action_id,
+        "correlation_id": correlation_id,
         "protocol": protocol,
         "protocol_supported": protocol_supported,
         "unsupported_reason": unsupported_reason,

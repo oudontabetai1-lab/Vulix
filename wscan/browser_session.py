@@ -31,6 +31,7 @@ class BrowserSession:
     active_action_id: str = ""
     scope_policy: Any = None
     permission_boundary: Any = None
+    operation_owner: str = ""
 
     def __post_init__(self) -> None:
         self.set_scope(self.scope)
