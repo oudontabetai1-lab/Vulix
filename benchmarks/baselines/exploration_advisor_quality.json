@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "suite_id": "exploration_observation_advisor_quality",
+  "mode": "deterministic_local_benchmark",
+  "metadata": {
+    "native_only": true,
+    "llm_mode": "deterministic_fake",
+    "external_network": false,
+    "measured_by": "tests/benchmarks/test_exploration_quality_gate.py",
+    "threshold_rationale": "Measured on local macOS Python 3.12 (dual_graph 22.8ms, notifications 14.8ms, context_resolution 6.6ms, fake_chat 29.1ms, advisor_cards 246.4ms, total 358.9ms, mem_peak 3090KB, total_tokens 1073). Latency thresholds apply ~6-10x CI jitter headroom (matching test_ui_perf_benchmark.py); memory allows ~5.3x headroom (16MB); token budget allows +25% matching AgentEvalThresholds.max_token_increase_ratio."
+  },
+  "baseline": {
+    "plan_completion_rate": 1.0,
+    "evidence_grounding_rate": 1.0,
+    "observation_loss_rate": 0.0,
+    "observation_drops": 0,
+    "false_assertion_count": 0,
+    "duplicate_notification_count": 0,
+    "duplicate_notification_rate": 0.0,
+    "response_time_ms": {
+      "dual_graph_projection": 23.0,
+      "notification_aggregation": 15.0,
+      "context_resolution": 7.0,
+      "context_chat_turn_fake_llm": 30.0,
+      "advisor_card_generation": 250.0,
+      "total_pipeline": 360.0
+    },
+    "memory_peak_delta_kb": 3100.0,
+    "token_consumption": {
+      "input_tokens": 995,
+      "output_tokens": 78,
+      "total_tokens": 1073
+    }
+  },
+  "thresholds": {
+    "min_plan_completion_rate": 0.95,
+    "min_evidence_grounding_rate": 1.0,
+    "max_observation_loss_rate": 0.0,
+    "max_observation_drops": 0,
+    "max_false_assertion_count": 0,
+    "max_duplicate_notification_count": 0,
+    "max_duplicate_notification_rate": 0.0,
+    "max_response_time_ms": {
+      "dual_graph_projection": 250.0,
+      "notification_aggregation": 200.0,
+      "context_resolution": 150.0,
+      "context_chat_turn_fake_llm": 300.0,
+      "advisor_card_generation": 1500.0,
+      "total_pipeline": 2500.0
+    },
+    "max_duration_increase_ratio": 5.9,
+    "max_memory_peak_delta_kb": 16384.0,
+    "max_memory_multiplier": 5.3,
+    "max_token_increase_ratio": 0.25,
+    "max_total_tokens": 1342
+  }
+}

@@ -38,3 +38,6 @@ tests/test_context_chat.py # pure Context Resolver, minimization, citation groun
 tests/test_common_workspace.py # pure common workspace model, non-additive permissions, stop-before-passive gate, Assessment/principal isolation, legacy migration preview, zero-tx RequestLogger check, TestClient API, and Node contracts (no browser or live server)
 tests/test_monitor_longrun.py # synthetic bounded delivery and existing evidence archive; no scans or external traffic
 tests/test_workspace_notifications_and_exploration_guards.py # synthetic notification cache/pagination/event-loop heartbeat, preflight redaction and manual-observation conflict via ASGI transport and TestClient (tmp_path, no server socket, browser, network or scan)
+tests/test_exploration_qa_contracts.py # synthetic cross-cutting QA matrix: mode comparison, 7-class safety negatives, failure/resume/budget/LLM-off/concurrency/longrun resilience, and native-only completeness (no server, browser, or scan)
+tests/benchmarks/test_exploration_quality_gate.py # deterministic 7-metric exploration/observation/advisor quality benchmark integrated with AgentEvalGate and ReplayGate (no server, browser, or scan)
+tests/test_exploration_advisor_ci_e2e.py # UIHarness real-browser E2E from manual observation to sitemap, alerts, notes, context chat, and inspector review (loopback only, no scan)

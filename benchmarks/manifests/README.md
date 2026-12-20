@@ -40,3 +40,14 @@ chain は、脆弱 / 安全 twin を持つが対応 capability / 複数状態 / 
 `gate: gap` を維持し、比較の `unmeasured` と capability 表の `null` に表示する。
 保存型 chain は DOM taint の実装を試すケースではないため `dom_taint` と誤分類しない。
 追加 capability は、それを実際に切り替える runner と採点可能な twin が揃ってから測定する。
+
+## 探索・常時観測・検査支援の品質ベンチマーク
+
+`benchmarks/baselines/exploration_advisor_quality.json` は、探索・常時観測・Advisor 支援の
+7 指標（計画完了率・根拠の実在率・観測欠損・誤った断定・重複通知・応答時間・
+メモリ/トークン消費量）の基準値と許容閾値を記録する。
+
+`tests/benchmarks/test_exploration_quality_gate.py` がこれらを決定論的に計測し、
+既存の `wscan.agent_eval_gate`（`evaluate_agent_eval_gate` / `evaluate_replay_gate`）と
+統合して必須 CI（`scripts/run_required_tests.py`）で検証する。外部ネットワークや
+外部クローラ（Katana / Crawlee 等）には依存せず、Native 構成とフェイク LLM のみで再現できる。
