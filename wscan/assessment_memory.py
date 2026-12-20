@@ -4,6 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
+import ipaddress
 import json
 import re
 import threading
@@ -13,13 +14,15 @@ from typing import Any, Mapping
 
 from wscan.agent_experience_memory import ExperienceRecord, anonymize_strategy_data
 from wscan.storage_ports import (
-    KnowledgeStore, StorageValidationError, redact_secrets,
+    KnowledgeStore, StorageValidationError, redact_secrets, redact_url_secrets,
     validate_finite_number, validate_storage_id,
 )
-from wscan.url_scope import redact_event_data, redact_kv_values, redact_url
+from wscan.url_scope import contains_secret_value, redact_event_data, redact_kv_values, redact_url
 
 KINDS = frozenset({"knowledge", "observation", "note", "attachment", "conversation", "review"})
 PROVENANCE = frozenset({"ai_generated", "human_edited", "rejected", "false_positive", "unconfirmed"})
+_URL_IN_TEXT = re.compile(r"(?:https?|wss?|ftp)://[^\s<>]+", re.I)
+_INLINE_HEADER = re.compile(r"\b(?:cookie|set-cookie|x-api-key|authorization|proxy-authorization)\s*:[^\r\n]*", re.I)
 
 
 def validate_provenance(kind: str, provenance: str) -> None:
@@ -47,7 +50,9 @@ class AssessmentContext:
 
 
 def belongs_to(record: Mapping[str, Any], context: AssessmentContext) -> bool:
-    return record.get("scope_key") == context.scope_key and record.get("payload", {}).get("context") == context.__dict__
+    payload = record.get("payload")
+    return (record.get("scope_key") == context.scope_key and isinstance(payload, Mapping)
+            and payload.get("context") == context.__dict__)
 
 
 def expired(payload: Mapping[str, Any], now: float) -> bool:
@@ -58,12 +63,29 @@ def sanitize(value: Any) -> Any:
     """自由文・URL・構造化データの既存秘匿化を重ねる。"""
     if isinstance(value, str):
         text = redact_kv_values(redact_secrets(value))
-        return re.sub(r"https?://[^\s<>]+", lambda m: redact_url(m[0], drop_userinfo=True), text)
+        text = _INLINE_HEADER.sub("[REDACTED]", text)
+        return _URL_IN_TEXT.sub(lambda m: redact_url(redact_url_secrets(m[0]), drop_userinfo=True), text)
     if isinstance(value, list):
         return [sanitize(item) for item in value]
     if isinstance(value, Mapping):
         return redact_event_data(redact_secrets({str(k): sanitize(v) for k, v in value.items()}))
     return value
+
+
+def validate_generalized(text: str) -> str:
+    """共有候補は秘匿化が必要な原文も拒否し、識別子を一般化させる。"""
+    if sanitize(text) != text or contains_secret_value(text) or _URL_IN_TEXT.search(text):
+        raise ValueError("generalized text contains sensitive data")
+    # URL に含まれない IPv6 も、圧縮表記・zone ID を含めて検査する。
+    for token in re.findall(r"[0-9a-fA-F:.]+(?:%[\w.-]+)?", text):
+        if token.count(":") < 2:
+            continue
+        try:
+            ipaddress.IPv6Address(token)
+        except ValueError:
+            continue
+        raise ValueError("generalized text contains an IP address")
+    return anonymize_strategy_data(text)
 
 
 def sharing_allowed(payload: Mapping[str, Any], config: Mapping[str, Any]) -> bool:
@@ -76,7 +98,7 @@ def sharing_allowed(payload: Mapping[str, Any], config: Mapping[str, Any]) -> bo
     if not eligible:
         return False
     try:
-        anonymize_strategy_data(payload["generalized"])
+        validate_generalized(payload["generalized"])
     except ValueError:
         return False
     return True
@@ -84,14 +106,15 @@ def sharing_allowed(payload: Mapping[str, Any], config: Mapping[str, Any]) -> bo
 
 def feedback_experience(payload: Mapping[str, Any]) -> ExperienceRecord | None:
     """原文を複製せず、既存 ExperienceRecord の advisory 参照だけを作る。"""
-    if payload["kind"] != "review" or payload["provenance"] == "ai_generated":
+    if payload["kind"] != "review" or payload["provenance"] not in {"human_edited", "rejected", "false_positive"}:
         return None
     return ExperienceRecord(
         run_id=payload["scan_id"], work_id=payload["id"], state_identity="assessment",
         agent_version="", tool_version="", skill_version="", action="human_feedback",
         attempt_id=payload["id"], outcome_ref=payload["id"], verification_ref="",
         reproduction_conditions=(), timestamp=payload["updated_at"], confidence=0,
-        target_scope_id=digest(*payload["context"].values()), human_correction=True,
+        target_scope_id=digest(*(payload["context"][key] for key in
+                                ("account_id", "project_id", "assessment_id"))), human_correction=True,
         outcome=payload["provenance"], metadata={"advisory_only": True},
     )
 
@@ -111,11 +134,15 @@ class AssessmentMemory:
         if record is None or not belongs_to(record, context):
             return None
         if expired(record["payload"], time.time()):
-            self.store.delete_record(record["record_id"])
+            if not getattr(self.store, "read_only", False):
+                self.store.delete_record(record["record_id"])
             return None
         return deepcopy(record["payload"])
 
     def list(self, context: AssessmentContext, *, scan_id: str = "", conversation_id: str = ""):
+        for name, value in (("scan_id", scan_id), ("conversation_id", conversation_id)):
+            if value != "":
+                validate_storage_id(value, name)
         result = []
         offset = 0
         while True:
@@ -133,7 +160,8 @@ class AssessmentMemory:
                     continue
                 result.append(deepcopy(payload))
         # 閲覧時も期限切れの物理削除を既存 lifecycle で行う。
-        self.store.prune_expired()
+        if not getattr(self.store, "read_only", False):
+            self.store.prune_expired()
         return result
 
     def put(self, context: AssessmentContext, data: Mapping[str, Any], *, item_id: str | None = None):
@@ -163,6 +191,8 @@ class AssessmentMemory:
                     validate_storage_id(value, field)
                 elif value != "":
                     raise StorageValidationError("invalid context identifier")
+                if old and old.get(field) and value != old[field]:
+                    raise StorageValidationError("context reference is immutable once set")
             if kind == "observation" and not merged.get("scan_id"):
                 raise StorageValidationError("observations require scan_id")
             if kind == "conversation" and not merged.get("conversation_id"):
@@ -195,7 +225,7 @@ class AssessmentMemory:
                 "generalized": data.get("generalized", ""),
             }
             if payload["generalized"]:
-                payload["generalized"] = anonymize_strategy_data(payload["generalized"])
+                payload["generalized"] = validate_generalized(payload["generalized"])
             self.store.put_record(self._key(context, payload["id"]), context.scope_key, payload, retention_seconds=ttl)
             return deepcopy(payload)
 
@@ -211,7 +241,7 @@ class AssessmentMemory:
                 for item in self.list(context)]
 
     def shared(self, context: AssessmentContext):
-        return [anonymize_strategy_data(item["generalized"]) for item in self.list(context)
+        return [validate_generalized(item["generalized"]) for item in self.list(context)
                 if sharing_allowed(item, self.config)]
 
     def feedback(self, context: AssessmentContext):

@@ -1,5 +1,8 @@
 """検査メモリの lifecycle・隔離。通信、ブラウザ、スキャンは使わない。"""
 import json
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import threading
 from unittest.mock import patch
 
 import pytest
@@ -8,6 +11,7 @@ from fastapi.testclient import TestClient
 from wscan.assessment_memory import (
     AssessmentContext, AssessmentMemory, belongs_to, expired, feedback_experience,
     sharing_allowed, validate_provenance,
+    sanitize,
 )
 from wscan.monitor import MonitorServer
 from wscan.storage_ports import FileKnowledgeStore, StorageValidationError
@@ -172,3 +176,153 @@ def test_config_backward_compatibility(tmp_path, section, expected):
     path = tmp_path / "config.yaml"
     path.write_text(section)
     assert _load_config(path).get("assessment_memory", {}) == expected
+
+
+def test_feedback_scope_stable_across_disk_and_key_order(memory, ctx):
+    item = memory.put(ctx, {"kind": "review", "provenance": "human_edited"})
+    before = feedback_experience(item).target_scope_id
+    assert memory.feedback(ctx)[0]["target_scope_id"] == before
+    reordered = {**item, "context": dict(reversed(list(item["context"].items())))}
+    assert feedback_experience(reordered).target_scope_id == before
+    swapped = {**item, "context": {"account_id": ctx.account_id,
+                                    "project_id": ctx.assessment_id, "assessment_id": ctx.project_id}}
+    assert feedback_experience(swapped).target_scope_id != before
+
+
+@pytest.mark.parametrize("text", [
+    "sk-" + "synthetic" * 4, "AIza" + "synthetic" * 4,
+    "ws://fixture.test/", "wss://fixture.test/", "socket at 2001:db8::1 is private",
+    "socket at [2001:db8::1]:443 is private", "private-fixture-credential",
+    "Cookie: opaque-cookie", "prefix X-API-Key: opaque-key",
+])
+@pytest.mark.parametrize("operation", ["decision", "put"])
+def test_generalized_rejects_secret_and_target_forms(memory, ctx, text, operation):
+    import wscan.url_scope as scope
+    with patch.dict(scope._SECRET_VALUES, {"private-fixture-credential": "fixture"}):
+        payload = {"kind": "knowledge", "provenance": "human_edited", "reviewed": True,
+                   "share_requested": True, "generalized": text}
+        if operation == "decision":
+            assert not sharing_allowed(payload, {"share_generalized": True})
+        else:
+            with pytest.raises(ValueError):
+                memory.put(ctx, payload)
+
+
+@pytest.mark.parametrize("scheme", ["HTTPS", "HtTp", "WSS", "ws", "ftp"])
+@pytest.mark.parametrize("query", ["session", "auth", "sig", "key"])
+def test_sanitize_url_protocols_and_query(scheme, query):
+    text = f"see {scheme}://fixture-user:fixture-pass@fixture.test/path?{query}=private-fixture"
+    clean = sanitize(text)
+    assert "fixture-user" not in clean and "fixture-pass" not in clean and "private-fixture" not in clean
+
+
+@pytest.mark.parametrize("header", ["Cookie", "Set-Cookie", "X-API-Key", "Authorization"])
+def test_sanitize_inline_headers(header):
+    assert "opaque-fixture" not in sanitize(f"response details {header}: opaque-fixture; other=value")
+
+
+@pytest.mark.parametrize("field", ["scan_id", "conversation_id"])
+def test_context_refs_cannot_move(memory, ctx, field):
+    item = memory.put(ctx, {"kind": "note", field: "original"})
+    for value in ("other", ""):
+        with pytest.raises(StorageValidationError):
+            memory.put(ctx, {field: value}, item_id=item["id"])
+    assert memory.get(ctx, item["id"])[field] == "original"
+
+
+@pytest.mark.parametrize("provenance, expected", [("unconfirmed", False), ("ai_generated", False),
+                                                  ("human_edited", True), ("rejected", True), ("false_positive", True)])
+def test_feedback_requires_explicit_human_judgment(memory, ctx, provenance, expected):
+    item = memory.put(ctx, {"kind": "review", "provenance": provenance})
+    assert (feedback_experience(item) is not None) is expected
+
+
+def test_assessment_state_is_gitignored():
+    assert "config/assessment_memory/" in Path(".gitignore").read_text().splitlines()
+
+
+@pytest.mark.parametrize("operation", ["get", "list"])
+def test_read_only_memory_never_cleans_up(memory, ctx, operation):
+    item = memory.put(ctx, {"kind": "note", "retention_seconds": 1})
+    readonly = AssessmentMemory(FileKnowledgeStore(memory.store.base_dir, read_only=True))
+    with patch("time.time", return_value=item["expires_at"] + 1):
+        if operation == "get":
+            assert readonly.get(ctx, item["id"]) is None
+        else:
+            assert readonly.list(ctx) == []
+    assert memory.store.get_record(memory._key(ctx, item["id"])) is not None
+
+
+def test_none_payload_is_not_in_scope(ctx):
+    assert not belongs_to({"scope_key": ctx.scope_key, "payload": None}, ctx)
+
+
+def test_none_payload_is_ignored_by_readers(memory, ctx):
+    row = {"scope_key": ctx.scope_key, "payload": None}
+    with patch.object(memory.store, "get_record", return_value=row):
+        assert memory.get(ctx, "item") is None
+    with patch.object(memory.store, "query_records", side_effect=[[row], []]):
+        assert memory.list(ctx) == []
+
+
+def test_sharing_rechecks_new_scan_secret_registration(memory, ctx):
+    import wscan.url_scope as scope
+    memory.config = {"share_generalized": True}
+    item = memory.put(ctx, {"kind": "knowledge", "provenance": "human_edited", "reviewed": True,
+                            "share_requested": True, "generalized": "generic-fixture-guidance"})
+    assert memory.shared(ctx) == [item["generalized"]]
+    with patch.dict(scope._SECRET_VALUES, {"generic-fixture-guidance": "fixture"}):
+        assert memory.shared(ctx) == []
+
+
+def test_api_auth_before_json_and_scope_mutations(tmp_path, monkeypatch):
+    monkeypatch.setenv("WSCAN_STATE_DIR", str(tmp_path))
+    url = "/api/v1/projects/project/assessments/assessment/memory"
+    with TestClient(MonitorServer().app) as client:
+        assert client.post(url, content="broken").status_code == 403
+        assert client.patch(url + "/item", content="broken").status_code == 403
+
+
+def test_api_scope_mutations_and_path_traversal(tmp_path, monkeypatch):
+    monkeypatch.setenv("WSCAN_STATE_DIR", str(tmp_path))
+    url = "/api/v1/projects/project/assessments/assessment/memory"
+    with TestClient(MonitorServer(auth_token="fixture").app, headers={"Authorization": "Bearer fixture"}) as client:
+        item = client.post(url, json={"kind": "note"}).json()
+        for foreign in (url.replace("/project/", "/other/"), url.replace("/assessment/", "/other/")):
+            assert client.patch(foreign + "/" + item["id"], json={"content": "changed"}).status_code == 404
+            assert client.delete(foreign + "/" + item["id"]).json() == {"deleted": False}
+        for query in ("scan_id", "conversation_id"):
+            for value in ("../escape", "bad/id", "bad\\id", "bad..id"):
+                assert client.get(url, params={query: value}).status_code == 400
+        assert client.patch(url + "/bad..id", json={"content": "changed"}).status_code == 400
+        assert client.delete(url + "/bad..id").status_code == 400
+        assert len(client.get(url).json()) == 1
+    with TestClient(MonitorServer(auth_token="another-fixture").app,
+                    headers={"Authorization": "Bearer another-fixture"}) as client:
+        assert client.patch(url + "/" + item["id"], json={"content": "changed"}).status_code == 404
+        assert client.delete(url + "/" + item["id"]).json() == {"deleted": False}
+
+
+def test_api_lazy_initialization_is_singleton(tmp_path, monkeypatch):
+    import wscan.assessment_memory_api as api
+    monkeypatch.setenv("WSCAN_STATE_DIR", str(tmp_path))
+    calls = []
+    second_entered = threading.Event()
+    real = api.AssessmentMemory
+
+    def factory(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            second_entered.set()
+        second_entered.wait(0.15)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(api, "AssessmentMemory", factory)
+    start = threading.Barrier(2)
+    with TestClient(MonitorServer(auth_token="fixture").app, headers={"Authorization": "Bearer fixture"}) as client:
+        def get():
+            start.wait(timeout=3)
+            return client.get("/api/v1/projects/project/assessments/assessment/memory").status_code
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            assert list(pool.map(lambda _: get(), range(2))) == [200, 200]
+    assert len(calls) == 1

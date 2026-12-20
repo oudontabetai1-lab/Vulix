@@ -1,6 +1,8 @@
 """認証済みローカル operator に固定した検査メモリ API。"""
 from __future__ import annotations
 
+import threading
+
 from fastapi import APIRouter, HTTPException, Request
 
 from wscan.assessment_memory import AssessmentContext, AssessmentMemory, digest
@@ -11,18 +13,25 @@ from wscan.storage_ports import FileKnowledgeStore, StorageError
 def assessment_memory_router(server) -> APIRouter:
     router = APIRouter(prefix="/api/v1/projects/{project_id}/assessments/{assessment_id}/memory")
     memory = None
+    init_lock = threading.Lock()
+
+    def require_auth(request: Request | None = None):
+        if not server.auth_token:
+            raise HTTPException(403, "Assessment memory requires server authentication")
+        if request is not None and not server._request_authorized(request):
+            raise HTTPException(401, "Authentication required")
 
     def context(project_id, assessment_id):
         nonlocal memory
         # account_id をリクエストから受け付けない。共有 token は単一 operator。
-        if not server.auth_token:
-            raise HTTPException(403, "Assessment memory requires server authentication")
+        require_auth()
         ctx = AssessmentContext(digest(server.auth_token), project_id, assessment_id)
-        if memory is None:
-            memory = AssessmentMemory(
-                FileKnowledgeStore(default_state_dir() / "assessment_memory"),
-                config=server.assessment_memory_config,
-            )
+        with init_lock:
+            if memory is None:
+                memory = AssessmentMemory(
+                    FileKnowledgeStore(default_state_dir() / "assessment_memory"),
+                    config=server.assessment_memory_config,
+                )
         return ctx
 
     def execute(project_id, assessment_id, operation):
@@ -40,6 +49,7 @@ def assessment_memory_router(server) -> APIRouter:
 
     @router.post("")
     async def create(project_id: str, assessment_id: str, request: Request):
+        require_auth(request)
         try:
             data = await request.json()
         except ValueError:
@@ -62,6 +72,7 @@ def assessment_memory_router(server) -> APIRouter:
 
     @router.patch("/{item_id}")
     async def update(project_id: str, assessment_id: str, item_id: str, request: Request):
+        require_auth(request)
         try:
             data = await request.json()
         except ValueError:

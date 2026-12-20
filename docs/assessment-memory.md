@@ -39,6 +39,7 @@ POST の例（認証ヘッダーは省略）:
 `attachment`（テキストまたは参照の記述）、`conversation`（conversation_id 必須）、`review` です。
 バイナリアップロードは提供しません。添付のリンク先は自動取得しません。
 `provenance` は `ai_generated`、`human_edited`、`rejected`、`false_positive`、`unconfirmed`（既定）。
+`scan_id` と `conversation_id` は一度設定すると、変更や空文字への解除はできません。
 AI の出力は呼出側が `ai_generated` を指定してください。未確認と確証済みは別です。
 認証された API 呼出者がレビューを登録します。AI が自分の出力を承認するための API ではありません。
 
@@ -55,12 +56,15 @@ AI の出力は呼出側が `ai_generated` を指定してください。未確�
 任意の自由文の秘密を自動識別しきることはできないため、本文に機密を貼り付けないでください。
 エクスポートは本文と履歴・URL を含めず、ID・種類・来歴・作成/更新/期限の日時だけを返します。
 フィードバックは本文を複製せず、期限内のレビューを advisory 参照として投影します。
+対象は人が明示的に判断した `human_edited`、`rejected`、`false_positive` のレビューだけです。
+未確認や AI 生成のレビューは学習フィードバックに含めません。
 元レビューの削除・期限切れに連動して消え、確証・承認・scope の変更には利用しません。
 
 `config/wscan.yaml` の `assessment_memory.share_generalized` は既定 `false` です。
 共有候補にするには `true` にしたうえで、記録に `share_requested: true`、`reviewed: true`、
 `provenance: human_edited`、機密を除去し一般化した `generalized` を明示します。
 URL・メール・IP・既知の秘密を含む一般化文は既存 Experience Memory の検査で拒否します。
+さらに秘匿化で変化する原文、登録済みの scan 資格情報、WebSocket URL、文中の IPv6 も拒否します。
 編集時にレビューと共有指定はリセットされます。再度レビューして明示してください。
 `/shared` はこの検査の候補だけを返し、外部送信や他検査への自動配信は行いません。
 既存 FileBackend と同様、単一サーバーでの利用を前提とします。
