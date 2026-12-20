@@ -2108,6 +2108,8 @@ class AgentHarness:
     def checkpoint(self, force: bool = False) -> bool:
         if isinstance(self.state.exploration_plan, dict) and self.state.exploration_plan:
             self.state.exploration_plan["remaining_budget"] = self.remaining_steps
+            self.state.exploration_plan["revision"] = self.state.checkpoint_generation + 1
+            self.state.exploration_plan["updated_at"] = time.time()
         self.state.checkpoint_generation += 1
         return self._atomic_write_json(self.state_path, self.state.to_dict(), force=force)
 
