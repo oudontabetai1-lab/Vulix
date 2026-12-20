@@ -45,15 +45,28 @@ class CrawlState:
     stopped_reason: str = ""
     failures: int = 0
 
+    def checkpoint(self) -> dict[str, Any]:
+        return {"pending": list(self.pending), "visited": sorted(self.visited),
+                "stopped_reason": self.stopped_reason, "failures": self.failures}
+
+    @classmethod
+    def restore(cls, value: Mapping[str, Any]) -> "CrawlState":
+        return cls([str(x) for x in value.get("pending", []) if _canonical_url(str(x))],
+                   {str(x) for x in value.get("visited", []) if _canonical_url(str(x))},
+                   str(value.get("stopped_reason") or ""), max(0, int(value.get("failures", 0))))
+
 
 class HttpCrawlerAdapter:
     """明示承認と permission callback を毎送信直前に検査する HTTP 読取 Adapter。"""
     def __init__(self, *, client: httpx.AsyncClient, approved: bool, in_scope, permission,
-                 pipeline=None, session_id: str = "", max_requests: int = 20, failure_limit: int = 3):
+                 pipeline=None, session_id: str = "", max_requests: int = 20, failure_limit: int = 3,
+                 boundary=None, request_logger=None):
         self.client, self.approved, self.in_scope, self.permission = client, approved, in_scope, permission
         self.pipeline, self.session_id = pipeline, session_id
         self.max_requests, self.failure_limit = max_requests, failure_limit
+        self.boundary, self.request_logger = boundary, request_logger
         self.state = CrawlState()
+        self._sent = 0
 
     async def run(self, urls: Iterable[str], *, state: CrawlState | None = None) -> tuple[AdapterEvent, ...]:
         state = state or self.state
@@ -61,7 +74,7 @@ class HttpCrawlerAdapter:
             state.pending.extend(_canonical_url(x) for x in urls if _canonical_url(x))
         events = []
         while state.pending:
-            reason = stop_reason(budget_remaining=self.max_requests, failures=state.failures,
+            reason = stop_reason(budget_remaining=self.max_requests - self._sent, failures=state.failures,
                                  failure_limit=self.failure_limit)
             if reason:
                 state.stopped_reason = reason
@@ -71,11 +84,21 @@ class HttpCrawlerAdapter:
                 continue
             denied = exclusion_reason(explicitly_approved=self.approved, in_scope=bool(self.in_scope(url)),
                                       method="GET", operation="fetch")
-            if denied or not self.permission(url, "GET"):
+            boundary = getattr(self, "boundary", None)
+            decision = boundary.check_network_request(url, method="GET", actor="crawler", consume_budget=True) if boundary else None
+            if denied or (decision is not None and not decision.allowed) or not self.permission(url, "GET"):
                 events.append(AdapterEvent("excluded", url, adapter="http_crawler", session_id=self.session_id,
                                            error=denied or "permission_boundary_denied"))
                 state.visited.add(url)
                 continue
+            self._sent += 1
+            if self.request_logger is not None:
+                hook = getattr(self.request_logger, "log_httpx_submission", None)
+                if callable(hook):
+                    request = httpx.Request("GET", url)
+                    result = hook(request)
+                    if asyncio.iscoroutine(result):
+                        await result
             try:
                 response = await self.client.get(url)
                 max_req_remaining = max(0, self.max_requests - 1)
@@ -107,10 +130,13 @@ class HttpCrawlerAdapter:
 
 class BrowserCrawlerAdapter:
     """BrowserManager を使う決定論的 read-only navigation。ページの既発生通信は再送しない。"""
-    def __init__(self, *, browser, approved: bool, in_scope, permission, pipeline=None, session_id: str = ""):
+    def __init__(self, *, browser, approved: bool, in_scope, permission, pipeline=None, session_id: str = "",
+                 boundary=None, request_logger=None, max_requests: int = 20, failure_limit: int = 3):
         self.browser, self.approved, self.in_scope, self.permission = browser, approved, in_scope, permission
         self.pipeline, self.session_id = pipeline, session_id
         self.state = CrawlState()
+        self.boundary, self.request_logger = boundary, request_logger
+        self.max_requests, self.failure_limit, self._sent = max_requests, failure_limit, 0
 
     async def run(self, urls: Iterable[str], *, state: CrawlState | None = None) -> tuple[AdapterEvent, ...]:
         state = state or self.state
@@ -118,15 +144,27 @@ class BrowserCrawlerAdapter:
             state.pending.extend(_canonical_url(x) for x in urls if _canonical_url(x))
         events = []
         while state.pending:
+            reason = stop_reason(budget_remaining=self.max_requests - self._sent,
+                                 failures=state.failures, failure_limit=self.failure_limit)
+            if reason:
+                state.stopped_reason = reason
+                break
             url = state.pending.pop(0)
             if url in state.visited: continue
             denied = exclusion_reason(explicitly_approved=self.approved, in_scope=bool(self.in_scope(url)),
                                       method="GET", operation="navigate")
-            if denied or not self.permission(url, "GET"):
+            decision = self.boundary.check_network_request(url, method="GET", actor="crawler", consume_budget=True) if self.boundary else None
+            if denied or (decision is not None and not decision.allowed) or not self.permission(url, "GET"):
                 events.append(AdapterEvent("excluded", url, adapter="browser_crawler", session_id=self.session_id,
                                            error=denied or "permission_boundary_denied"))
                 state.visited.add(url)
                 continue
+            self._sent += 1
+            if self.request_logger is not None:
+                hook = getattr(self.request_logger, "log_browser_submission", None)
+                if callable(hook):
+                    hook({"url": url, "method": "GET", "_session_id": self.session_id,
+                          "_actor": "crawler", "_exploration_method": "browser_crawler"})
             try:
                 ok = await self.browser.navigate(url, retries=0)
                 state.visited.add(url)
