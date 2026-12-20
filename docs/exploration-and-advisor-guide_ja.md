@@ -21,7 +21,7 @@ Vulix では、**観測・探索・検査・レビュー** の 4 つの作業ビ
 ### 6 つの概念の違い
 
 1. **許可対象（スコープ）**: サーバー側の `ScopePolicy`（`scan.target_urls` / `scan.access_urls` / `scan.exclude_urls`）および `monitor.allowed_target_hosts` / `monitor.denied_target_hosts` のみで解決します。API リクエスト本文の自己申告 URL や LLM 出力でスコープを広げることはできません。未設定時は `unconfigured_scope` で fail-closed します。
-2. **操作範囲**: `exploration_only` では許可済みスコープ内の `GET` / `HEAD` / `OPTIONS`（ボディなし）のみ許可されます。状態変更を伴う `POST` / `PUT` / `PATCH` / `DELETE` は `state_changing_operation`、状態変更の有無が不明な操作や未分類のブラウザ操作（フォーム入力・送信・汎用クリック等）は `unknown_operation_safety` として安全側に拒否します。
+2. **操作範囲**: `exploration_only` では許可済みスコープ内の `GET` / `HEAD` / `OPTIONS`（ボディなし）のみ許可されます。状態変更を伴う `POST` / `PUT` / `PATCH` / `DELETE`、破壊的 URL/ラベル、およびフォーム入力・送信系ブラウザ操作（`input_text` / `input` / `send_keys` / `upload_file` / `submit` / `submit_form`）は `state_changing_operation`（`LLMExplorationAdapter` の `fill` は `auth_bootstrap_forbidden`）、状態変更の有無が不明な操作や汎用ブラウザ操作（`click` / `click_element` / `click_element_by_index` / `select_dropdown_option` / `drag_drop` 等）は `unknown_operation_safety` として安全側に拒否します。
 3. **探索設定**: `features.exploration_only_profile` は既定 `false`（opt-in）です。無効のまま `exploration_only` / `advisor` を要求した場合、従来の `agent` へ黙ってフォールバックせず `feature_disabled` で拒否します。探索の予算（`max_steps` / `max_requests` / `max_duration_seconds` / `max_concurrency`）は開始時に固定され、LLM 提案で変更できません。
 4. **常時受動観測 ON / OFF**: `features.passive_observation`（既定 `false`、CLI `--passive-observation`、API `POST /api/v1/observation/config`）で切り替えます。**純粋受動**であり、観測を理由とした対象への再送・リプレイ・追加通信は一切発生しません。未設定・無効・停止中・スコープ外のイベントは記録しない（fail-closed）設計です。
 5. **Advisor の読取専用権限**: 常駐 Advisor パネル、コンテキストチャット、Advisor 提案カード、通知はすべて **読取専用・対象通信ゼロ** です。ネットワーク送信（`network_forbidden`）、ブラウザ起動、能動スキャナ起動（`active_scanner_forbidden`）、任意コマンド実行（`arbitrary_command_forbidden`）の経路を持ちません。提案カードを採用しても自動スキャンは起動せず、正本 Finding の確証状態も変わりません。
@@ -77,8 +77,21 @@ Katana / GoSpider / Hakrawler 等の外部 Crawler バイナリは **採用し�
 | `local_only`（既定） | loopback（`localhost` / `127.0.0.1` / `::1`）のローカル LLM のみ許可 | 機密案件向けの安全な既定値 |
 | `external_explicit` | `llm.allow_external_llm: true` を併用したときのみ外部 LLM を許可 | `llm.allowed_endpoints` 指定時は一致する送信先のみ許可 |
 
+- **LLM へ送信されるデータカテゴリ（`wscan/llm_privacy.py` と各呼び出し側）**: すべての LLM 送信は `prepare_llm_egress` を通過し、以下の `sent_categories`（`source_categories`）として記録されます。既定の `llm.send_policy: local_only` では **外部 LLM への送信は全カテゴリで既定禁止**（ローカル loopback LLM のみ許可）です。全カテゴリの一括無効化は `llm.send_policy: disabled`（CLI: `--llm-send-policy disabled`）または `llm.provider: none`（`scan` / `triage` / `setup`）で行えます。
+
+| 送信カテゴリ（`sent_categories`） | 主な送信経路・内容 | 既定の送信可否（`local_only` 時） | 個別・一括の無効化方法 |
+| --- | --- | --- | --- |
+| `prompt` | 全 LLM 呼び出し共通の指示プロンプト（`llm_client.py` / `llm_runtime.py` 等） | ローカル LLM のみ可、外部不可 | `llm.send_policy: disabled` / `llm.provider: none` |
+| `dom`, `http` | 攻撃計画（`attack_planner.py`）・適応ペイロード変異（`adaptive_payload.py`）向けの対象 DOM・HTTP 抜粋 | ローカル LLM のみ可（該当機能実行時）、外部不可 | `--no-planner` / `--fast` / `llm.send_policy: disabled` |
+| `screenshot` | スクリーンショット解析（`payload_gen.py` の `analyze_screenshot`、`http`・`prompt` を併用） | ローカル LLM のみ可（画面解析実行時）、外部不可 | vision 機能を使わない / `llm.send_policy: disabled` |
+| `note` | 自然言語セットアップ・メモ解析（`auto_config.py`、`prompt` を併用） | ローカル LLM のみ可（`setup` / `auto_config` 実行時）、外部不可 | `features.auto_config: false` / `llm.send_policy: disabled` |
+| `page_analysis` | ページ分析（`page_analysis.py`、`http`・`dom`・`prompt` を併用） | ローカル LLM のみ可（ページ分析実行時）、外部不可 | `llm.send_policy: disabled` |
+| `passive_alert`, `evidence` | 受動アラート分析・証跡要約（`passive_alerts.py`、`prompt` を併用） | ローカル LLM のみ可（受動アラート分析時）、外部不可 | `features.passive_observation: false` / `llm.send_policy: disabled` |
+| `observation`, `manual_question` | 手動質問・観測要約（`llm_runtime.py`、`prompt` を併用） | ローカル LLM のみ可（手動実行時）、外部不可 | 手動質問を実行しない / `llm.send_policy: disabled` |
+| `context_chat` | Advisor コンテキストチャット（`context_chat.py`、`manual_question`・`observation`・`prompt` を併用） | ローカル LLM のみ可（チャット送信時）、外部不可 | チャットを送信しない / `llm.send_policy: disabled` |
+
 - **機密最小化と参照 ID（`wscan/llm_privacy.py`）**: 全 LLM 送信経路で、`Cookie` / `Set-Cookie` / `Authorization` / `Bearer` / `JWT` / CSRF トークン / API キー / 秘密鍵 / 資格情報 / PII（メール・電話番号・カード番号等）を検出・マスクします。原文は `scan_id` 単位で分離されたローカル証跡（`LocalEvidenceRefStore`）にのみ保持し、LLM へは原文を含まない参照 ID（`ref_<category>_<seq>`）のみ渡します。判断不能なバイナリや高エントロピー塊は送信を保留します。
-- **非信頼データの分離と監査**: 対象サイト由来の DOM・HTTP・ノートは非信頼データとして指示から分離します。`llm_calls.jsonl` には送信先・送信カテゴリ・マスク件数・モデル・所要時間・失敗種別・sha256 ハッシュのみ記録し、プロンプト本文や生シークレットは保存しません。
+- **非信頼データの分離と監査**: 対象サイト由来の DOM・HTTP・ノートは非信頼データとして指示から分離します。`llm_calls.jsonl` には送信先・送信カテゴリ（`sent_categories`）・マスク件数・モデル・所要時間・失敗種別・sha256 ハッシュのみ記録し、プロンプト本文や生シークレットは保存しません。
 
 ### 予算と停止制御
 
@@ -155,13 +168,13 @@ python3 main.py serve --host 127.0.0.1 --port 18765 --auth-token verify-local-to
    - `GET /api/v1/workspace/exploration/status?assessment_id=default` — 4 方式（`http_crawler` / `browser_crawler` / `llm_browser_agent` / `manual_observation`）の可否と理由を確認（フラグ OFF 時も `manual_observation` は `available: true`・`zero_additional_tx: true`）。
    - `GET /api/v1/context-chat/status` — Advisor コンテキストチャットの読取専用状態と LLM 送信ポリシー状態を確認。
 3. **手動観測と Advisor の追加通信ゼロ確認**: `manual_observation` を開始（単回確認トークン付き `POST /api/v1/workspace/exploration/start`）し、コンテキストチャット・Advisor カード・通知を参照しても、ローカル fixture サーバー（`127.0.0.1:18080`）へのアクセスログが 0 件のままであることを確認します。
-4. **CLI 権限境界の fail-closed 確認**: フラグ OFF のまま `--execution-profile exploration_only` を指定すると安全側に拒否されること、また `--execution-profile exploration_only --exploration-only-profile` で明示 opt-in できることを確認します。
+4. **CLI 権限境界の fail-closed 確認**: フラグ OFF のまま `--execution-profile exploration_only` を指定すると安全側に拒否（`feature_disabled` で非 0 終了）されること、また `--execution-profile exploration_only --exploration-only-profile` で明示 opt-in できることを確認します（`main.py agent` の `--llm` は `claude` / `openai` / `openai_compatible` / `ollama` のみ受理するため、LLM 送信抑止は `--llm-send-policy disabled` を併用します）。
 
 ```bash
 python3 main.py agent http://127.0.0.1:18080 \
   --execution-profile exploration_only \
   --no-exploration-only-profile \
-  --llm none --no-monitor --no-open-report
+  --llm ollama --llm-send-policy disabled --no-monitor --no-open-report
 ```
 
 ### 設定・CLI・API・UI の対応表
@@ -169,7 +182,7 @@ python3 main.py agent http://127.0.0.1:18080 \
 | 関心事 | `config/wscan.yaml` | CLI (`main.py`) | API | UI (`/app`) |
 | --- | --- | --- | --- | --- |
 | 探索専用 / Advisor 権限境界 | `features.exploration_only_profile` | `agent --execution-profile` / `--exploration-only-profile` | `GET /api/v1/permission-boundary` | Scan Setup「探索専用/Advisor 権限境界」トグル |
-| 常時受動観測 ON / OFF | `features.passive_observation` | `scan --passive-observation` | `GET /api/v1/observation/status`, `POST /api/v1/observation/config`, `POST /api/v1/observation/purge` | Scan Setup「常時受動観測」トグル / 共通ワークスペースバー |
+| 常時受動観測 ON / OFF | `features.passive_observation` | `scan --passive-observation` | `GET /api/v1/observation/status`, `POST /api/v1/observation/config`, `POST /api/v1/observation/purge` | Scan Setup「常時受動観測」トグル（共通ワークスペースバーは通信状態表示のみ） |
 | 共通ワークスペース初期表示 | `workspace.default_view`, `workspace.default_assistance`, `workspace.copilot_default_open`, `workspace.preserve_legacy_modes` | — | `GET /api/v1/workspace/descriptor`, `POST /api/v1/workspace/transition`, `POST /api/v1/workspace/stop` | 上部共通ワークスペースバー（観測 / 探索 / 検査 / レビュー × 手動 / ルールベース / AI 支援） |
 | 旧モード移行・ロールバック | `workspace.preserve_legacy_modes` | — | `POST /api/v1/workspace/migration-preview`, `migration-apply`, `migration-rollback` | ヘッダー「旧モード移行」ダイアログ |
 | 探索 4 方式の開始・停止 | `features.exploration_only_profile` + `scan.target_urls` 等 | `agent --storage-state` | `GET /api/v1/workspace/exploration/status`, `POST .../start`, `POST .../stop` | 探索ビュー / Scan Setup 探索開始面 |

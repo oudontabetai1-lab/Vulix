@@ -124,6 +124,33 @@ def test_app_loads_context_help_after_check_help():
     source = (ROOT / "templates/app.html").read_text()
     assert source.index('/ui/check-help.js') < source.index('/ui/context-help.js') < source.index('/ui/app-entry.js')
     assert 'data-context-help="shell.navigation_groups"' in source
+    assert 'data-context-help="shell.workspace_views_and_assistance"' in source
+    assert 'data-context-help="shell.advisor_readonly"' in source
+
+
+def test_p2_workspace_and_setup_context_help_wiring():
+    setup_src = (ROOT / "templates/ui/setup-module.js").read_text()
+    assert "'toggles.exploration_only_profile': 'setup.exploration_only_profile'" in setup_src
+    assert "'toggles.passive_observation': 'setup.passive_observation'" in setup_src
+    result = node(r"""
+      const h = require('./templates/ui/context-help.js');
+      const ids = [
+        'setup.exploration_only_profile',
+        'setup.passive_observation',
+        'shell.workspace_views_and_assistance',
+        'shell.advisor_readonly',
+      ];
+      console.log(JSON.stringify(ids.map(id => {
+        const item = h.resolveContextHelp(id, { locale: 'ja' });
+        return { id: item.help_id, priority: item.priority, isFallback: item.isFallback, hasDesc: Boolean(item.short_description) };
+      })));
+    """)
+    assert result == [
+        {"id": "setup.exploration_only_profile", "priority": "P2", "isFallback": False, "hasDesc": True},
+        {"id": "setup.passive_observation", "priority": "P2", "isFallback": False, "hasDesc": True},
+        {"id": "shell.workspace_views_and_assistance", "priority": "P2", "isFallback": False, "hasDesc": True},
+        {"id": "shell.advisor_readonly", "priority": "P2", "isFallback": False, "hasDesc": True},
+    ]
 
 
 def test_disabled_adjacent_trigger_is_not_disabled():

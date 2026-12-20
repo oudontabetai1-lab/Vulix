@@ -661,6 +661,11 @@
     'hybrid_ollama_url': 'hybridOllamaUrl',
   };
 
+  const FIELD_CONTEXT_HELP_MAP = {
+    'toggles.exploration_only_profile': 'setup.exploration_only_profile',
+    'toggles.passive_observation': 'setup.passive_observation',
+  };
+
   const FIELD_HELP_TOPIC_MAP = {
     'depth': 'crawl_depth_concurrency',
     'crawl_depth': 'crawl_depth_concurrency',
@@ -1281,6 +1286,9 @@
         checkbox.checked = Boolean(field.default);
         const textSpan = doc.createElement('span');
         textSpan.textContent = field.label || key;
+        if (FIELD_CONTEXT_HELP_MAP[key]) {
+          textSpan.setAttribute('data-context-help', FIELD_CONTEXT_HELP_MAP[key]);
+        }
         checkLabel.appendChild(checkbox);
         checkLabel.appendChild(textSpan);
         if (FIELD_HELP_TOPIC_MAP[key] && CHECK_HELP && typeof CHECK_HELP.createHelpButton === 'function') {
@@ -3384,6 +3392,11 @@
 
     container.appendChild(root);
     applyMode('normal');
+    if (global.VulixContextHelp && typeof global.VulixContextHelp.attachContextHelp === 'function') {
+      global.VulixContextHelp.attachContextHelp(container, {
+        locale: (doc.documentElement && doc.documentElement.lang) || 'ja',
+      });
+    }
 
     return {
       root: root,

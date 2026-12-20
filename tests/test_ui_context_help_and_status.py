@@ -254,3 +254,38 @@ def test_scan_context_cross_route_transitions(ui_harness: UIHarness):
         assert len(ui_harness.get_errors(page)) == 0
     finally:
         page.close()
+
+
+def test_p2_workspace_and_setup_context_help_triggers_e2e(ui_harness: UIHarness):
+    """Verify the 4 P2 workspace/advisor/setup context-help triggers render and open popovers in /app."""
+    require_browser()
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1280])
+
+    try:
+        page.goto(f"{ui_harness.server_url}/app#/setup", wait_until="domcontentloaded")
+        page.locator("#setupSurface").wait_for(state="visible")
+        page.wait_for_selector('[data-context-help-for="setup.passive_observation"]', state="attached")
+        page.wait_for_selector('[data-context-help-for="setup.exploration_only_profile"]', state="attached")
+
+        for help_id, expected_title in (
+            ("shell.advisor_readonly", "Read-only Advisor"),
+            ("shell.workspace_views_and_assistance", "Workspace views and assistance"),
+        ):
+            trigger = page.locator(f'button.context-help-trigger[data-context-help-for="{help_id}"]')
+            trigger.wait_for(state="visible")
+            trigger.click()
+            popover = page.locator("aside.context-help-popover[role='dialog']")
+            popover.wait_for(state="visible")
+            assert expected_title in popover.locator("h3").inner_text()
+            popover.locator("button.context-help-close").click()
+            popover.wait_for(state="detached")
+
+        # Verify Scan Setup toggle context-help triggers are attached to their toggles
+        for help_id in ("setup.passive_observation", "setup.exploration_only_profile"):
+            trigger = page.locator(f'button.context-help-trigger[data-context-help-for="{help_id}"]')
+            assert trigger.count() == 1
+            assert trigger.get_attribute("type") == "button"
+
+        assert len(ui_harness.get_errors(page)) == 0
+    finally:
+        page.close()
