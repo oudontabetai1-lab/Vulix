@@ -69,3 +69,24 @@ async def test_http_adapter_never_sends_when_scope_denies():
         assert events[0].error == "out_of_scope"
     finally:
         await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_http_adapter_resumes_pending_without_resending_visited_urls():
+    calls = []
+    async def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(200)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        saved = {"pending": ["https://example.test/b"], "visited": ["https://example.test/a"],
+                 "stopped_reason": "http_429", "failures": 0}
+        state = __import__("wscan.exploration_adapters", fromlist=["CrawlState"]).CrawlState.restore(saved)
+        adapter = HttpCrawlerAdapter(client=client, approved=True, in_scope=lambda _: True,
+                                     permission=lambda _url, _method: True)
+        events = await adapter.run([], state=state)
+        assert calls == ["/b"]
+        assert [event.url for event in events] == ["https://example.test/b"]
+        assert "https://example.test/a" in state.visited
+    finally:
+        await client.aclose()
