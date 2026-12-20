@@ -667,6 +667,13 @@ class ManualCrawlSession:
                 "の後に `playwright install chromium` を実行してください。"
             ) from exc
 
+        from .browser_session import BrowserSession
+        self.browser_session = BrowserSession(
+            actor="human", mode="inspection", engine="chromium",
+            engine_capabilities=frozenset({"navigate", "click", "fill", "observe", "pause", "handoff", "resume", "cdp", "screencast"}),
+            scope={"start_url": start_url},
+        )
+        self.browser_session.activate()
         self.start_url = start_url
         self.output_path = output_path
         self.headless = headless
@@ -1443,6 +1450,7 @@ class ManualCrawlSession:
             self._frame_callback = None
 
     async def _cleanup_browser(self) -> None:
+        self.browser_session.close()
         await self._stop_screencast()
         self.streaming = False
         for task in list(self._snapshot_tasks):

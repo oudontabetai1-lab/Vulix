@@ -26,8 +26,30 @@ class BrowserSession:
     mode: Mode = "inspection"
     state: State = "new"
     scope: Any = None
-    engine: str = "playwright"
+    engine: str = "chromium"
     engine_capabilities: frozenset[str] = frozenset()
+    active_action_id: str = ""
+    scope_policy: Any = None
+    permission_boundary: Any = None
+
+    def set_scope(self, scope: Any) -> None:
+        self.scope = scope
+
+    def activate(self) -> None:
+        self.state = "active"
+
+    def close(self) -> None:
+        self.state = "closed"
+
+
+SUPPORTED_ENGINES = frozenset({"chromium", "firefox", "webkit"})
+
+
+def require_capability(session: BrowserSession, capability: str) -> None:
+    if session.engine not in SUPPORTED_ENGINES:
+        raise ValueError(f"unsupported browser engine: {session.engine}")
+    if capability not in session.engine_capabilities:
+        raise RuntimeError(f"browser capability is unavailable: {capability}")
 
 
 @dataclass(frozen=True)
@@ -40,10 +62,23 @@ class BrowserAction:
 
 
 def correlate_action(session: BrowserSession, kind: str, target: str = "") -> BrowserAction:
-    return BrowserAction(new_action_id(), session.session_id, session.actor, kind, target)
+    from .url_scope import redact_url
+    safe_target = redact_url(str(target or ""))[:256]
+    return BrowserAction(new_action_id(), session.session_id, session.actor, kind, safe_target)
+
+
+def begin_action(session: BrowserSession, kind: str, target: str = "") -> BrowserAction:
+    action = correlate_action(session, kind, target)
+    session.active_action_id = action.action_id
+    return action
+
+
+def end_action(session: BrowserSession) -> None:
+    session.active_action_id = ""
 
 
 class BrowserActionAdapter(Protocol):
+    """Minimal operation surface; implementations enforce session scope and permission boundary."""
     async def navigate(self, url: str) -> Any: ...
     async def click(self, selector: str) -> Any: ...
     async def fill(self, selector: str, value: str) -> Any: ...

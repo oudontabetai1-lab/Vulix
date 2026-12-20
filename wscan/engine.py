@@ -1559,26 +1559,12 @@ class ScanEngine:
             obs_raw.setdefault("exclude_urls", list(self.exclude_urls or []))
             obs_raw.setdefault("scan_id", str(self.output_dir.name if self.output_dir else ""))
             obs_cfg = ObservationConfig.from_mapping(obs_raw)
-            if self.monitor is not None and getattr(self.monitor, "observation_pipeline", None) is not None:
-                self.observation_pipeline = self.monitor.observation_pipeline
-                self.observation_pipeline.bind_runtime(
-                    tls_config=self.tls_config,
-                    audit_logger=self.request_logger,
-                )
-                self.observation_pipeline.configure(obs_cfg)
-                self._reused_monitor_observation = True
-            else:
-                self.observation_pipeline = PassiveObservationPipeline(
-                    obs_cfg,
-                    tls_config=self.tls_config,
-                    audit_logger=self.request_logger,
-                )
+            self.observation_pipeline = PassiveObservationPipeline(
+                obs_cfg, tls_config=self.tls_config, audit_logger=self.request_logger,
+            )
             self._browser.network.observation_pipeline = self.observation_pipeline
             if self.request_logger is not None:
                 self.request_logger.observation_pipeline = self.observation_pipeline
-        elif self.monitor is not None and getattr(self.monitor, "observation_pipeline", None) is not None:
-            # 前回スキャンの有効状態やスコープが持ち越されないよう fail closed へ戻す
-            self.monitor.observation_pipeline.reset()
         # When the refresh task fetches a new token, push it into the browser
         # context so crawled pages immediately use the rotated header.
         async def _propagate_headers(new_headers: dict):

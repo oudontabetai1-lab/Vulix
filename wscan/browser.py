@@ -393,7 +393,7 @@ class NetworkCapture:
     # 認証ヘッダ退避スロットの origin 数上限（メモリ内のみ・scan 中ずっと保持）。
     _AUTH_HEADER_ORIGIN_LIMIT = 32
 
-    def __init__(self, logger=None, observation_pipeline=None):
+    def __init__(self, logger=None, observation_pipeline=None, browser_session=None):
         self.pairs: list[dict] = []
         self.status_counts = collections.Counter()
         # None preserves the historical behaviour of counting every origin.
@@ -412,6 +412,7 @@ class NetworkCapture:
         # log is the only place a complete request history survives.
         self.logger = logger
         self.observation_pipeline = observation_pipeline
+        self.browser_session = browser_session
         self.authentication_active = False
         self._probe_pending = {}
         # ログインフロー中は pairs の request を丸ごと伏せる（url/headers/post_data）。
@@ -461,6 +462,9 @@ class NetworkCapture:
             "timestamp": time.time(),
             "_req_id": id(request),
             "_capture_sequence": self._requests_since_clear + 1,
+            "_session_id": getattr(self.browser_session, "session_id", ""),
+            "_actor": getattr(self.browser_session, "actor", "browser"),
+            "_action_id": getattr(self.browser_session, "active_action_id", ""),
             "_redirected_from_req_id": (
                 id(request.redirected_from)
                 if getattr(request, "redirected_from", None) is not None else None
@@ -520,6 +524,9 @@ class NetworkCapture:
                 "timestamp": time.time(),
             },
         }
+        pair["session_id"] = req.get("_session_id", "")
+        pair["actor"] = req.get("_actor", "browser")
+        pair["action_id"] = req.get("_action_id", "")
         if req.get("_authentication") or self.authentication_active:
             pair["request"]["_authentication"] = True
             pair["response"].update(url="[authentication]", headers={})
@@ -546,7 +553,13 @@ class NetworkCapture:
         if self.observation_pipeline is not None:
             try:
                 from .passive_observation import from_network_capture_pair
-                raw_obs = from_network_capture_pair(pair, source="browser", actor="browser")
+                session = self.browser_session
+                raw_obs = from_network_capture_pair(
+                    pair, source="browser", actor=getattr(session, "actor", "browser"),
+                    session_id=getattr(session, "session_id", ""),
+                )
+                if session is not None:
+                    raw_obs["action_id"] = session.active_action_id
                 if self.logger is not None and getattr(self.logger, "enabled", False):
                     raw_obs["_already_logged_to_audit"] = True
                 self.observation_pipeline.ingest(raw_obs)
@@ -583,7 +596,13 @@ class NetworkCapture:
                     if self.observation_pipeline is not None:
                         try:
                             from .passive_observation import from_network_capture_pair
-                            raw_obs = from_network_capture_pair(pair, source="browser", actor="browser")
+                            session = self.browser_session
+                            raw_obs = from_network_capture_pair(
+                                pair, source="browser", actor=getattr(session, "actor", "browser"),
+                                session_id=getattr(session, "session_id", ""),
+                            )
+                            if session is not None:
+                                raw_obs["action_id"] = session.active_action_id
                             raw_obs["_already_logged_to_audit"] = True
                             self.observation_pipeline.ingest(raw_obs)
                         except Exception as exc:
@@ -840,6 +859,7 @@ class BrowserManager:
     ):
         from .browser_session import BrowserSession
         self.browser_session = BrowserSession(actor="scanner", mode="scan")
+        self.browser_session.set_scope({"target_url": target_url})
         self.headless = headless
         self.timeout = timeout * 1000  # ms
         self.monitor = monitor
@@ -896,7 +916,7 @@ class BrowserManager:
         self._context: Optional[BrowserContext] = None
         self.page: Optional[Page] = None
         self.request_logger = request_logger
-        self.network = NetworkCapture(logger=request_logger)
+        self.network = NetworkCapture(logger=request_logger, browser_session=self.browser_session)
         self._runtime_scope_route = None
         self.dialog_fired: bool = False
         # 累積ダイアログ発火数（reset_dialog では戻さない）。stored-XSS flood の検知に使い、
@@ -966,6 +986,12 @@ class BrowserManager:
         if self.proxy:
             launch_kwargs["proxy"] = _playwright_proxy_options(self.proxy)
         self._browser = await self._playwright.chromium.launch(**launch_kwargs)
+        self.browser_session.engine = self._browser.browser_type.name
+        capabilities = {"navigate", "click", "fill", "observe", "pause", "handoff", "resume"}
+        if self.browser_session.engine == "chromium":
+            capabilities.update({"cdp", "target_attach", "screencast"})
+        self.browser_session.engine_capabilities = frozenset(capabilities)
+        self.browser_session.activate()
         ctx_kwargs = self._context_options()
         try:
             self._context = await self._browser.new_context(**ctx_kwargs)
@@ -2118,6 +2144,8 @@ class BrowserManager:
         self.last_navigation_error = ""
         self.last_navigation_status = None
         attempts = max(1, int(retries) + 1)
+        from .browser_session import begin_action, end_action
+        begin_action(self.browser_session, "navigate", url)
         try:
             self.network.clear()
         except Exception:
@@ -2136,6 +2164,7 @@ class BrowserManager:
                     continue
                 if response is not None and response.status >= 400:
                     self.last_navigation_error = f"HTTP {response.status}"
+                    end_action(self.browser_session)
                     return False
                 self.last_navigation_error = ""
                 # SPA モードでは navigate 成功後に描画確定を待つ。crawl だけでなく
@@ -2153,6 +2182,7 @@ class BrowserManager:
                 # wedge した old page（本復旧の主因＝dialog 未解消で evaluate が返らない）から読むと
                 # 空になり認証SPA が未認証化するため、この最新スナップショットを init script で seed する。
                 await self._snapshot_session_storage()
+                end_action(self.browser_session)
                 return True
             except Exception as e:
                 context = getattr(self.network, "probe_context", None)
@@ -2160,8 +2190,10 @@ class BrowserManager:
                     context["failure"] = "timeout" if type(e).__name__ == "TimeoutError" else "transport_error"
                 self.last_navigation_error = f"{type(e).__name__}: {e}"
                 if attempt + 1 >= attempts:
+                    end_action(self.browser_session)
                     return False
                 await asyncio.sleep(retry_delay * (attempt + 1))
+        end_action(self.browser_session)
         return False
 
     async def settle_spa(self, *, timeout_ms: int = 8000) -> None:
@@ -4038,6 +4070,7 @@ class BrowserManager:
 
     async def close(self):
         """Close browser and playwright."""
+        self.browser_session.close()
         from .browser_evidence import emit
         emit(self, "lifecycle", role="cleanup", outcome="skipped")
         try:
@@ -4148,7 +4181,8 @@ class WorkerBrowser(BrowserManager):
         self._last_session_storage: dict[str, str] = {}
         # Inherit the audit logger so concurrent workers also persist traffic.
         self.request_logger = getattr(real_browser, "request_logger", None)
-        self.network = NetworkCapture(logger=self.request_logger)
+        self.browser_session = real_browser.browser_session
+        self.network = NetworkCapture(logger=self.request_logger, browser_session=self.browser_session)
         self.dialog_fired: bool = False
         self.dialog_total: int = 0
         self.dialog_dismiss_failed: bool = False
@@ -4163,6 +4197,7 @@ class WorkerBrowser(BrowserManager):
 
     async def close(self):
         """Close this worker's page and context (not the whole browser)."""
+        self.browser_session.close()
         real = getattr(self, "_real", None)
         if real is not None and hasattr(real, "_unregister_worker"):
             try:

@@ -1733,7 +1733,10 @@ class MonitorServer:
                         status_code=409,
                     )
                 self.manual_crawl_session = ManualCrawlSession()
-                self.manual_crawl_session.observation_pipeline = self.observation_pipeline
+                from dataclasses import replace
+                from wscan.passive_observation import PassiveObservationPipeline
+                manual_config = replace(self.observation_pipeline.config, scan_id="")
+                self.manual_crawl_session.observation_pipeline = PassiveObservationPipeline(manual_config)
                 status = await self.manual_crawl_session.start(
                     start_url=url,
                     output_path=output_path,

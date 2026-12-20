@@ -750,8 +750,8 @@ def test_proxy_and_manual_adapter_helpers():
     assert legacy["capture_status"]["storage_status"] == "persisted"
 
 
-def test_scan_engine_init_and_monitor_reuse_and_teardown_reset(tmp_path: Path):
-    """ScanEngine(passive_observation=True) が exclude_urls 込みで起動でき、Monitor 再利用・終了時リセットが機能する。"""
+def test_scan_engine_pipeline_is_isolated_from_monitor_pipeline(tmp_path: Path):
+    """Scan pipeline lifecycle must not reset the Monitor/Manual inspection pipeline."""
     from wscan.engine import ScanEngine
 
     mon = MonitorServer()
@@ -765,25 +765,25 @@ def test_scan_engine_init_and_monitor_reuse_and_teardown_reset(tmp_path: Path):
         tls_verify=True,
         llm_provider="none",
     )
-    assert engine1.observation_pipeline is mon.observation_pipeline
-    assert engine1._browser.network.observation_pipeline is mon.observation_pipeline
-    assert engine1.request_logger.observation_pipeline is mon.observation_pipeline
+    assert engine1.observation_pipeline is not mon.observation_pipeline
+    assert engine1._browser.network.observation_pipeline is engine1.observation_pipeline
+    assert engine1.request_logger.observation_pipeline is engine1.observation_pipeline
 
     # Monitor 再利用時にも tls_config と audit_logger が束縛される
-    st = mon.observation_pipeline.status()
+    st = engine1.observation_pipeline.status()
     assert st["config"]["enabled"] is True
     assert st["tls_policy"]["verify_tls"] is True
     assert "https://app.example.test/logout" in st["config"]["exclude_urls"]
 
     # 除外 URL は fail closed、スコープ内は監査ログへ永続化される
-    assert mon.observation_pipeline.ingest({"source": "proxy", "url": "https://app.example.test/logout", "method": "GET"}) is False
-    assert mon.observation_pipeline.ingest({"source": "proxy", "url": "https://app.example.test/ok", "method": "GET", "status": 200}) is True
+    assert engine1.observation_pipeline.ingest({"source": "proxy", "url": "https://app.example.test/logout", "method": "GET"}) is False
+    assert engine1.observation_pipeline.ingest({"source": "proxy", "url": "https://app.example.test/ok", "method": "GET", "status": 200}) is True
     assert (out1 / "http_requests.jsonl").is_file()
     entries = read_traffic_log(out1, scan_id=out1.name)["entries"]
     assert len(entries) == 1
     assert entries[0]["capture_status"]["storage_status"] == "persisted"
 
-    # 後続の passive_observation=False スキャン開始時に fail closed へリセットされる
+    # Later scan setup must not reset the independently owned Monitor pipeline.
     out2 = tmp_path / "scan2"
     engine2 = ScanEngine(
         "https://app.example.test",
@@ -793,8 +793,8 @@ def test_scan_engine_init_and_monitor_reuse_and_teardown_reset(tmp_path: Path):
         llm_provider="none",
     )
     assert engine2.observation_pipeline is None
+    assert engine1.observation_pipeline.config.enabled is True
     assert mon.observation_pipeline.config.enabled is False
-    assert mon.observation_pipeline.ingest({"source": "manual_browser", "url": "https://app.example.test/after", "method": "GET"}) is False
 
 
 def test_network_capture_authentication_active_omitted_without_false_alert(tmp_path: Path):
