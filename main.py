@@ -4574,7 +4574,7 @@ async def run_serve(args):
 
         # 起動時に保持ポリシーを一度適用（前回までの古い成果物を整理）。
         try:
-            pruned = monitor.prune_old_scans()
+            pruned = await asyncio.to_thread(monitor.prune_old_scans)
             if pruned:
                 console.print(f"[dim]保持ポリシー: 古いスキャン {len(pruned)} 件を削除しました。[/dim]")
         except Exception:
@@ -4658,7 +4658,7 @@ async def run_serve(args):
                     pass
                 # 各 run 終了時に保持ポリシーを適用（実行中スキャンは保護）。
                 try:
-                    monitor.prune_old_scans()
+                    await asyncio.to_thread(monitor.prune_old_scans)
                 except Exception:
                     pass
                 # 通知等の伏字が必要な後処理が済んだ後に登録値を捨てる。エンジンを

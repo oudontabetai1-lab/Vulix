@@ -720,7 +720,7 @@ class MonitorServer:
             # Server front door: scan history, report viewing, scan management.
             html_path = TEMPLATES_DIR / "portal.html"
             if html_path.exists():
-                return html_path.read_text(encoding="utf-8")
+                return await asyncio.to_thread(html_path.read_text, encoding="utf-8")
             # Fall back to the live monitor if the portal template is missing.
             return RedirectResponse(url="/monitor", status_code=307)
 
@@ -728,14 +728,14 @@ class MonitorServer:
         async def dashboard():
             html_path = TEMPLATES_DIR / "dashboard.html"
             if html_path.exists():
-                return html_path.read_text(encoding="utf-8")
+                return await asyncio.to_thread(html_path.read_text, encoding="utf-8")
             return "<h1>Dashboard not found</h1>"
 
         @app.get("/app", response_class=HTMLResponse)
         async def app_shell():
             html_path = TEMPLATES_DIR / "app.html"
             if html_path.exists():
-                return html_path.read_text(encoding="utf-8")
+                return await asyncio.to_thread(html_path.read_text, encoding="utf-8")
             return HTMLResponse("<h1>Application unavailable</h1>", status_code=503)
 
         @app.websocket("/ws")
@@ -1201,7 +1201,7 @@ class MonitorServer:
             return JSONResponse({
                 "retention": policy,
                 "storage_root": str(storage_root_dir()),
-                "summary": self.storage_summary(),
+                "summary": await asyncio.to_thread(self.storage_summary),
             })
 
         @app.post("/api/v1/settings/retention")
@@ -1413,7 +1413,7 @@ class MonitorServer:
         @app.get("/api/v1/audit")
         async def api_get_audit():
             """管理操作の監査ログ（末尾200件、新しい順）を返す。"""
-            return JSONResponse({"audit": self.read_audit(200)})
+            return JSONResponse({"audit": await asyncio.to_thread(self.read_audit, 200)})
 
         @app.get("/api/auth-status")
         async def api_auth_status():
@@ -2125,7 +2125,7 @@ class MonitorServer:
         @app.post("/api/v1/scans/prune")
         async def api_scans_prune(request: Request):
             """保持ポリシーを今すぐ適用して古いスキャンを削除する（手動整理）。"""
-            pruned = self.prune_old_scans()
+            pruned = await asyncio.to_thread(self.prune_old_scans)
             self._audit("scans_prune", self._client_ip(request), f"{len(pruned)} 件")
             return JSONResponse({
                 "status": "ok",
@@ -2481,7 +2481,7 @@ class MonitorServer:
             if d is None or not d.is_dir():
                 return JSONResponse({"error": "not found"}, status_code=404)
             try:
-                shutil.rmtree(d)
+                await asyncio.to_thread(shutil.rmtree, d)
             except Exception as exc:
                 return JSONResponse({"error": str(exc)}, status_code=500)
             self._audit("scan_delete", self._client_ip(request), scan_id)
@@ -2588,7 +2588,7 @@ class MonitorServer:
                     status_code=404,
                 )
             store = self._get_context_chat_store()
-            convs = store.list_conversations(
+            convs = await asyncio.to_thread(store.list_conversations,
                 assessment_id=scope.assessment_id,
                 scan_id=scope.scan_id,
             )
@@ -2621,7 +2621,7 @@ class MonitorServer:
 
             store = self._get_context_chat_store()
             try:
-                conv = store.create_conversation(
+                conv = await asyncio.to_thread(store.create_conversation,
                     scope,
                     title=str(body.get("title") or ""),
                     attached_items=attached,
@@ -2648,7 +2648,7 @@ class MonitorServer:
             from wscan.context_chat import compute_advisor_status, resolve_context
 
             store = self._get_context_chat_store()
-            conv = store.get_conversation(conv_id)
+            conv = await asyncio.to_thread(store.get_conversation,conv_id)
             if conv is None:
                 return JSONResponse({"error": "会話が見つかりません。"}, status_code=404)
 
@@ -2689,7 +2689,7 @@ class MonitorServer:
                 return JSONResponse({"error": "JSON object required"}, status_code=400)
 
             store = self._get_context_chat_store()
-            existing = store.get_conversation(conv_id)
+            existing = await asyncio.to_thread(store.get_conversation,conv_id)
             if existing is None:
                 return JSONResponse({"error": "会話が見つかりません。"}, status_code=404)
 
@@ -2746,7 +2746,7 @@ class MonitorServer:
 
             # 3. すべての検証が通った後でのみストアへ保存する
             try:
-                updated = store.update_attached_items(conv_id, scope, next_items)
+                updated = await asyncio.to_thread(store.update_attached_items,conv_id, scope, next_items)
             except PermissionError as exc:
                 return JSONResponse({"error": "他の Assessment または Scan の資料は添付できません。", "reason": str(exc)}, status_code=403)
             if updated is None:
@@ -2783,7 +2783,7 @@ class MonitorServer:
                 return JSONResponse({"error": "質問内容を入力してください。"}, status_code=400)
 
             store = self._get_context_chat_store()
-            existing = store.get_conversation(conv_id)
+            existing = await asyncio.to_thread(store.get_conversation,conv_id)
             if existing is None:
                 return JSONResponse({"error": "会話が見つかりません。"}, status_code=404)
 
@@ -2809,7 +2809,7 @@ class MonitorServer:
                 if not isinstance(selected_items, list):
                     return JSONResponse({"error": "attached_items must be a list"}, status_code=400)
                 try:
-                    existing = store.update_attached_items(conv_id, scope, selected_items) or existing
+                    existing = await asyncio.to_thread(store.update_attached_items,conv_id, scope, selected_items) or existing
                 except PermissionError as exc:
                     return JSONResponse({"error": "他の Assessment または Scan の項目は添付できません。", "reason": str(exc)}, status_code=403)
             items_to_use = list(existing.get("attached_items") or [])
@@ -2850,7 +2850,7 @@ class MonitorServer:
                 "omission_notice": (turn_res.get("resolved_context") or {}).get("omission_notice", ""),
                 "created_at": now_iso,
             }
-            updated = store.append_turn(
+            updated = await asyncio.to_thread(store.append_turn,
                 conv_id,
                 scope,
                 user_message=user_msg,
@@ -2878,7 +2878,7 @@ class MonitorServer:
         ):
             """会話を削除する（スコープ・所有を先に検証してから削除）。"""
             store = self._get_context_chat_store()
-            existing = store.get_conversation(conv_id)
+            existing = await asyncio.to_thread(store.get_conversation,conv_id)
             if existing is None:
                 return JSONResponse({"error": "会話が見つかりません。"}, status_code=404)
 
@@ -2893,7 +2893,7 @@ class MonitorServer:
             if http_status == 400 or scope is None:
                 return JSONResponse({"error": "無効なスコープです。", "reason": err_reason}, status_code=400)
 
-            deleted = store.delete_conversation(conv_id, scope=scope)
+            deleted = await asyncio.to_thread(store.delete_conversation,conv_id, scope=scope)
             if not deleted:
                 return JSONResponse({"error": "会話が見つかりません。"}, status_code=404)
             self._audit("context_chat_delete", self._client_ip(request), conv_id)
@@ -2914,7 +2914,7 @@ class MonitorServer:
             )
 
             store = self._get_context_chat_store()
-            conv = store.get_conversation(conv_id)
+            conv = await asyncio.to_thread(store.get_conversation,conv_id)
             if conv is None:
                 return JSONResponse({"error": "会話が見つかりません。"}, status_code=404)
 
@@ -3569,6 +3569,9 @@ class MonitorServer:
         for sid in ids:
             d = self._scan_dir(sid)
             if d is None or not d.is_dir():
+                continue
+            # to_thread 実行中に始まったスキャンは protected 算出後なので再確認する。
+            if self.scan_in_progress and sid == self.current_scan_id:
                 continue
             try:
                 shutil.rmtree(d)
@@ -4384,15 +4387,16 @@ class MonitorServer:
                 from wscan.workspace_api import _store_for
                 from wscan.workspace_model import principal_digest
                 p_id = principal_digest(self.auth_token)
-                ev_aid = self._resolve_scan_assessment_id_strict(ev_scan_id)
-                active_aid = self._resolve_scan_assessment_id_strict(active_scan_id) or "default"
+                active_run_id = self._scan_run_id
+                ev_aid = await asyncio.to_thread(self._resolve_scan_assessment_id_strict, ev_scan_id)
+                active_aid = await asyncio.to_thread(self._resolve_scan_assessment_id_strict, active_scan_id) or "default"
                 _store_for(self).record_late_result(
                     result_scan_id=ev_scan_id,
                     result_run_id=ev_run_id,
                     result_assessment_id=ev_aid,
                     result_principal=p_id,
                     active_scan_id=active_scan_id,
-                    active_run_id=self._scan_run_id,
+                    active_run_id=active_run_id,
                     active_assessment_id=active_aid,
                     active_principal=p_id,
                     payload={"event_type": event_type, **event_data},

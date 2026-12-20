@@ -605,7 +605,7 @@ def register_workspace_routes(app: Any, server: Any) -> None:
 
         if requested_profile_change is not None and requested_profile_change != current_profile:
             # スコープは常にサーバー側の設定・保存済み Assessment から解決（リクエスト本文は使わない）
-            scope_policy, scope_fingerprint = _resolve_server_scope_policy(server, safe_aid)
+            scope_policy, scope_fingerprint = await asyncio.to_thread(_resolve_server_scope_policy, server, safe_aid)
             is_downgrade = False
             try:
                 is_downgrade = is_privilege_downgrade(

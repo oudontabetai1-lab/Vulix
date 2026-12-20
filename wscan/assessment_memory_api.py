@@ -1,6 +1,7 @@
 """認証済みローカル operator に固定した検査メモリ API。"""
 from __future__ import annotations
 
+import asyncio
 import threading
 
 from fastapi import APIRouter, HTTPException, Request
@@ -65,7 +66,7 @@ def assessment_memory_router(server) -> APIRouter:
             raise HTTPException(400, "Expected JSON") from None
         if not isinstance(data, dict):
             raise HTTPException(400, "Expected object")
-        return execute(project_id, assessment_id, lambda m, c: m.put(c, data))
+        return await asyncio.to_thread(execute, project_id, assessment_id, lambda m, c: m.put(c, data))
 
     @router.get("/export")
     def export(project_id: str, assessment_id: str):
@@ -88,7 +89,7 @@ def assessment_memory_router(server) -> APIRouter:
             raise HTTPException(400, "Expected JSON") from None
         if not isinstance(data, dict):
             raise HTTPException(400, "Expected object")
-        return execute(project_id, assessment_id, lambda m, c: m.put(c, data, item_id=item_id))
+        return await asyncio.to_thread(execute, project_id, assessment_id, lambda m, c: m.put(c, data, item_id=item_id))
 
     @router.delete("/{item_id}")
     def delete(project_id: str, assessment_id: str, item_id: str):
