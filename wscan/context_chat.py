@@ -2095,28 +2095,32 @@ class ContextChatStore:
         self.base_dir.mkdir(parents=True, exist_ok=True)
         safe_payload = _sanitize_conversation_payload(payload)
         data = json.dumps(safe_payload, ensure_ascii=False, indent=2)
-        tmp = path.with_suffix(".json.tmp")
-        if os.name == "posix":
-            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(data)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-            except Exception:
+        # 書き手ごとに一意な一時ファイル名（共有名だと並行書き込みが os.replace で衝突する）。
+        tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            if os.name == "posix":
+                fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 try:
-                    os.close(fd)
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(data)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                except Exception:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    raise
+                os.replace(tmp, path)
+                try:
+                    os.chmod(path, 0o600)
                 except OSError:
                     pass
-                raise
-            os.replace(tmp, path)
-            try:
-                os.chmod(path, 0o600)
-            except OSError:
-                pass
-        else:
-            tmp.write_text(data, encoding="utf-8")
-            os.replace(tmp, path)
+            else:
+                tmp.write_text(data, encoding="utf-8")
+                os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)  # 失敗時の取り残しを防ぐ（成功時は replace 済みで不在）
 
     def create_conversation(
         self,

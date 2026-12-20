@@ -411,6 +411,87 @@
     oobCard.appendChild(oobForm);
     root.appendChild(oobCard);
 
+    // ── 2.5. Retention Policy & Monitor Buffer Card ──
+    const retentionCard = document.createElement('div');
+    retentionCard.className = 'ui-card';
+    retentionCard.id = 'retentionCard';
+
+    const retentionTitle = document.createElement('h3');
+    retentionTitle.className = 'ui-card-title';
+    retentionTitle.textContent = '保持ポリシー・Monitor 配信バッファ設定';
+    retentionCard.appendChild(retentionTitle);
+
+    const retentionLoading = document.createElement('div');
+    retentionLoading.className = 'ui-status loading';
+    retentionLoading.id = 'retentionLoading';
+    retentionLoading.setAttribute('role', 'status');
+    retentionLoading.textContent = '保持ポリシーを読み込み中…';
+    retentionCard.appendChild(retentionLoading);
+
+    const retentionError = document.createElement('div');
+    retentionError.className = 'ui-status error';
+    retentionError.id = 'retentionError';
+    retentionError.setAttribute('role', 'status');
+    retentionError.hidden = true;
+    retentionCard.appendChild(retentionError);
+
+    const retentionForm = document.createElement('form');
+    retentionForm.className = 'ui-form';
+    retentionForm.id = 'retentionForm';
+    retentionForm.hidden = true;
+    retentionForm.setAttribute('onsubmit', 'return false;');
+
+    function addNumberField(id, labelText, minVal, stepVal, placeholderText) {
+      const grp = document.createElement('div');
+      grp.className = 'ui-form-group';
+      const lbl = document.createElement('label');
+      lbl.className = 'ui-label';
+      lbl.htmlFor = id;
+      lbl.textContent = labelText;
+      grp.appendChild(lbl);
+      const inp = document.createElement('input');
+      inp.type = 'number';
+      inp.id = id;
+      inp.className = 'ui-input';
+      inp.min = String(minVal);
+      if (stepVal) inp.step = String(stepVal);
+      inp.placeholder = placeholderText;
+      grp.appendChild(inp);
+      retentionForm.appendChild(grp);
+      return inp;
+    }
+
+    const retentionDaysInput = addNumberField('retentionDaysInput', '保持日数上限 (retention_days, 0=無制限)', 0, 'any', '0');
+    const retentionMaxScansInput = addNumberField('retentionMaxScansInput', '最大スキャン保持数 (retention_max_scans, 0=無制限)', 0, '1', '0');
+    const retentionMaxBytesInput = addNumberField('retentionMaxBytesInput', '合計サイズ上限 バイト (retention_max_bytes, 0=無制限)', 0, '1048576', '0');
+    const wsQueueLimitInput = addNumberField('wsQueueLimitInput', 'クライアント別 WebSocket 送信キュー上限 (ws_queue_limit)', 16, '1', '256');
+    const eventHistoryLimitInput = addNumberField('eventHistoryLimitInput', 'サーバ側インメモリ配信履歴上限 (event_history_limit)', 100, '1', '1000');
+
+    const retentionActionRow = document.createElement('div');
+    retentionActionRow.className = 'ui-actions';
+
+    const saveRetentionBtn = document.createElement('button');
+    saveRetentionBtn.type = 'button';
+    saveRetentionBtn.id = 'saveRetentionBtn';
+    saveRetentionBtn.className = 'history-btn primary';
+    saveRetentionBtn.textContent = '保持設定を保存';
+    retentionActionRow.appendChild(saveRetentionBtn);
+
+    const retentionStatusSpan = document.createElement('span');
+    retentionStatusSpan.id = 'retentionStatus';
+    retentionStatusSpan.className = 'ui-status-text';
+    retentionStatusSpan.setAttribute('aria-live', 'polite');
+    retentionActionRow.appendChild(retentionStatusSpan);
+    retentionForm.appendChild(retentionActionRow);
+
+    const retentionNote = document.createElement('p');
+    retentionNote.className = 'ui-note';
+    retentionNote.textContent = '配信キューとインメモリ履歴の上限は UI キャッシュのみを制限します。永続証跡（http_requests.jsonl / findings / checkpoint）は別管理され、保持ポリシーを超過しない限り削除されません。';
+    retentionForm.appendChild(retentionNote);
+
+    retentionCard.appendChild(retentionForm);
+    root.appendChild(retentionCard);
+
     // ── 3. Settings Declaration & Effective Config Card ──
     const configCard = document.createElement('div');
     configCard.className = 'ui-card';
@@ -577,6 +658,16 @@
       clearOobBtn: clearOobBtn,
       testOobBtn: testOobBtn,
       oobStatus: oobStatusSpan,
+      retentionLoading: retentionLoading,
+      retentionError: retentionError,
+      retentionForm: retentionForm,
+      retentionDaysInput: retentionDaysInput,
+      retentionMaxScansInput: retentionMaxScansInput,
+      retentionMaxBytesInput: retentionMaxBytesInput,
+      wsQueueLimitInput: wsQueueLimitInput,
+      eventHistoryLimitInput: eventHistoryLimitInput,
+      saveRetentionBtn: saveRetentionBtn,
+      retentionStatus: retentionStatusSpan,
       modeSelect: modeSelect,
       profileSelect: profileSelect,
       refreshConfigBtn: refreshBtn,
@@ -979,12 +1070,65 @@
       }
     }
 
+    async function loadRetentionSettings() {
+      dom.retentionLoading.hidden = false;
+      dom.retentionError.hidden = true;
+      dom.retentionForm.hidden = true;
+      try {
+        const res = await scope.get('/api/v1/settings/retention');
+        if (scope.getActiveCount() === 0 && res && !res.ok && res.isAborted && res.isAborted()) return;
+        dom.retentionLoading.hidden = true;
+        if (!res || !res.ok || !res.data || !res.data.retention) {
+          dom.retentionError.textContent = '保持ポリシー設定を取得できません（利用不可）。';
+          dom.retentionError.hidden = false;
+          return;
+        }
+        const r = res.data.retention;
+        dom.retentionForm.hidden = false;
+        dom.retentionDaysInput.value = String(r.retention_days ?? 0);
+        dom.retentionMaxScansInput.value = String(r.retention_max_scans ?? 0);
+        dom.retentionMaxBytesInput.value = String(r.retention_max_bytes ?? 0);
+        dom.wsQueueLimitInput.value = String(r.ws_queue_limit ?? 256);
+        dom.eventHistoryLimitInput.value = String(r.event_history_limit ?? 1000);
+      } catch (_) {
+        dom.retentionLoading.hidden = true;
+        dom.retentionError.textContent = '保持ポリシー設定を取得できません（利用不可）。';
+        dom.retentionError.hidden = false;
+      }
+    }
+
+    async function saveRetentionSettings() {
+      dom.retentionStatus.textContent = '保存中…';
+      const payload = {
+        retention: {
+          retention_days: Number(dom.retentionDaysInput.value || 0),
+          retention_max_scans: parseInt(dom.retentionMaxScansInput.value || '0', 10) || 0,
+          retention_max_bytes: parseInt(dom.retentionMaxBytesInput.value || '0', 10) || 0,
+          ws_queue_limit: parseInt(dom.wsQueueLimitInput.value || '256', 10) || 256,
+          event_history_limit: parseInt(dom.eventHistoryLimitInput.value || '1000', 10) || 1000,
+        },
+      };
+      try {
+        const res = await scope.post('/api/v1/settings/retention', payload);
+        if (!res || !res.ok) {
+          const err = (res && res.data && res.data.error) || (res && res.errorMessage) || '保存に失敗しました';
+          dom.retentionStatus.textContent = err;
+          return;
+        }
+        dom.retentionStatus.textContent = '保持設定を保存しました';
+        await loadRetentionSettings();
+      } catch (_) {
+        dom.retentionStatus.textContent = '保存に失敗しました';
+      }
+    }
+
     // Attach listeners
     dom.saveSettingsBtn.addEventListener('click', saveNotifications);
     dom.testNotificationBtn.addEventListener('click', testNotifications);
     dom.saveOobBtn.addEventListener('click', saveOobSettings);
     dom.clearOobBtn.addEventListener('click', clearOobSettings);
     dom.testOobBtn.addEventListener('click', testOobSettings);
+    dom.saveRetentionBtn.addEventListener('click', saveRetentionSettings);
     [dom.oobProtocol, dom.oobHost, dom.oobPort, dom.oobSsl, dom.oobUsername, dom.oobPassword, dom.oobMailbox, dom.oobDomain].forEach(function (el) {
       el.addEventListener('input', function () { oobDirty = true; });
       el.addEventListener('change', function () { oobDirty = true; });
@@ -1024,6 +1168,7 @@
     // Initial load
     loadNotifications();
     loadOobSettings();
+    loadRetentionSettings();
     loadConfigData();
 
     return {
@@ -1036,6 +1181,7 @@
       reload: function () {
         loadNotifications();
         loadOobSettings();
+        loadRetentionSettings();
         loadConfigData();
       },
     };

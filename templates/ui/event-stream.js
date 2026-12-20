@@ -450,6 +450,8 @@
       this.path = options.path || '/ws';
       this.reconnectDelay = options.reconnectDelay != null ? options.reconnectDelay : 3000;
       this.batchSize = options.batchSize || 50;
+      this.maxQueueSize = options.maxQueueSize || 1000;
+      this.deltaResync = Boolean(options.deltaResync);
 
       this.onEvent = typeof options.onEvent === 'function' ? options.onEvent : null;
       this.onStatusChange = typeof options.onStatusChange === 'function' ? options.onStatusChange : null;
@@ -468,6 +470,10 @@
       this._generation = 0;
       this._reconnectTimer = null;
       this._msgQueue = [];
+      this.droppedMessages = 0;
+      this.resyncCount = 0;
+      this.lastReceivedAt = null;
+      this._queueOverflow = false;
       this._pendingOutgoing = [];
       this._rafId = null;
       this._rafPending = false;
@@ -495,9 +501,21 @@
         return;
       }
 
+      this._msgQueue.length = 0;
+      this._queueOverflow = false;
       this._generation++;
       const currentGen = this._generation;
-      const url = `${this.protocol}://${this.host}${this.path}`;
+      let path = this.path;
+      if (this.deltaResync && !this._wireStale) {
+        const st = this.stateAccessor();
+        const lastSeq = st && Number.isInteger(st.lastEventSequence) ? st.lastEventSequence : 0;
+        const runId = st && st.scanRunId ? String(st.scanRunId) : '';
+        if (lastSeq > 0 && runId) {
+          const sep = path.includes('?') ? '&' : '?';
+          path = `${path}${sep}since_seq=${encodeURIComponent(String(lastSeq))}&run_id=${encodeURIComponent(runId)}`;
+        }
+      }
+      const url = `${this.protocol}://${this.host}${path}`;
 
       const WebSocketCtor = this.options.WebSocket || (typeof WebSocket !== 'undefined' ? WebSocket : null);
       if (!WebSocketCtor) {
@@ -587,7 +605,7 @@
 
     /** 読み取り専用: 切断後、自動再接続（待機中または接続試行中）が続いているか。 */
     get reconnecting() {
-      return !this.connected && !this._stopped && !this._disposed && !this.authRequired && !!this.ws;
+      return !this.connected && !this._stopped && !this._disposed && !this.authRequired && (!!this.ws || this._reconnectTimer !== null);
     }
 
     /**
@@ -596,6 +614,39 @@
      */
     enqueueMessage(message) {
       if (this._disposed) return;
+      if (this._queueOverflow) { this.droppedMessages++; return; }
+      this.lastReceivedAt = Date.now();
+      if (this._msgQueue.length >= this.maxQueueSize) {
+        this.droppedMessages += this._msgQueue.length + 1;
+        this._msgQueue.length = 0;
+        this._queueOverflow = true;
+        this.resyncCount += 1;
+        const staleWs = this.ws;
+        this.ws = null;
+        this.connected = false;
+        const st = this.stateAccessor();
+        if (st) st.connected = false;
+        this._generation++;
+        this._markWireStale('queue_overflow', null, false);
+        if (staleWs) {
+          staleWs.onopen = null;
+          staleWs.onmessage = null;
+          staleWs.onclose = null;
+          staleWs.onerror = null;
+          if (typeof staleWs.close === 'function') {
+            // ブラウザ WebSocket.close は 1000 または 3000-4999 のみ許可される。
+            try {
+              staleWs.close(4000, 'Resync required');
+            } catch (_) {
+              try { staleWs.close(); } catch (_2) {}
+            }
+          }
+        }
+        if (!this._stopped && !this._disposed) {
+          this._scheduleReconnect();
+        }
+        return;
+      }
       this._msgQueue.push(message);
       if (!this._rafPending) {
         this._rafPending = true;
@@ -655,6 +706,7 @@
 
       if (evaluation.action === 'apply_snapshot') {
         this._wireStale = false;
+        this._queueOverflow = false;
         const state = this.stateAccessor();
         if (state) {
           state.eventStreamStale = null;
@@ -713,10 +765,19 @@
     reconnect() {
       if (this._disposed) return;
       this._clearReconnectTimer();
-      if (this.ws && (this.ws.readyState === 0 || this.ws.readyState === 1)) {
+      const staleWs = this.ws;
+      this.ws = null;
+      this.connected = false;
+      if (staleWs && (staleWs.readyState === 0 || staleWs.readyState === 1)) {
+        staleWs.onopen = null;
+        staleWs.onmessage = null;
+        staleWs.onclose = null;
+        staleWs.onerror = null;
         try {
-          this.ws.close();
-        } catch (_) {}
+          staleWs.close(4000, 'Resync required');
+        } catch (_) {
+          try { staleWs.close(); } catch (_2) {}
+        }
       }
       this.connect();
     }

@@ -477,12 +477,80 @@ def project_traffic_entry(raw_record: dict[str, Any], index: int = 0) -> dict[st
     }
 
 
+def _summarize_traffic_record(raw_record: dict[str, Any]) -> tuple[str, str, str, str, dict[str, bool]]:
+    """ページ外レコード向けに集計用メタデータだけを軽量抽出する（純粋関数）。"""
+    raw_url = str(raw_record.get("url") or "")
+    method = str(raw_record.get("method") or "GET").upper()
+    status_raw = raw_record.get("status")
+    try:
+        status: Optional[int] = int(status_raw) if status_raw is not None else None
+    except (ValueError, TypeError):
+        status = None
+    status_key = str(status) if status is not None else "unknown"
+    source = str(
+        raw_record.get("source")
+        or raw_record.get("actor")
+        or raw_record.get("origin")
+        or raw_record.get("transport")
+        or "browser"
+    ).lower()
+
+    raw_obs = raw_record.get("observation") if isinstance(raw_record.get("observation"), Mapping) else None
+    if raw_obs and isinstance(raw_obs.get("capture_status"), Mapping):
+        c_state = str(raw_obs["capture_status"].get("state") or "captured")
+    else:
+        raw_post = raw_record.get("post_data")
+        if raw_post is None and "request" in raw_record and isinstance(raw_record["request"], dict):
+            raw_post = raw_record["request"].get("post_data")
+        raw_resp_body = raw_record.get("response_body") or raw_record.get("body")
+        req_headers = raw_record.get("request_headers") or raw_record.get("headers") or {}
+        resp_headers = raw_record.get("response_headers") or {}
+        is_auth_masked = raw_url == "[authentication]"
+        truncated = bool(raw_record.get("request_body_truncated"))
+        if not truncated and isinstance(raw_post, str) and len(raw_post) > MAX_PREVIEW_LENGTH:
+            truncated = True
+        if not truncated and isinstance(raw_resp_body, str) and len(raw_resp_body) > MAX_PREVIEW_LENGTH:
+            truncated = True
+        if truncated:
+            c_state = "truncated"
+        elif is_auth_masked:
+            c_state = "omitted"
+        elif (
+            (raw_post is None and method not in ("GET", "HEAD", "OPTIONS"))
+            or raw_resp_body is None
+            or not req_headers
+            or (not resp_headers and status is not None)
+        ):
+            c_state = "partial"
+        else:
+            c_state = "captured"
+
+    req_headers_raw = raw_record.get("request_headers") or raw_record.get("headers") or {}
+    raw_post_val = raw_record.get("post_data")
+    if raw_post_val is None and "request" in raw_record and isinstance(raw_record["request"], dict):
+        raw_post_val = raw_record["request"].get("post_data")
+    if raw_obs and isinstance(raw_obs.get("input_points"), Mapping):
+        ip_kinds = {
+            k: bool(isinstance(v, Mapping) and v.get("present"))
+            for k, v in raw_obs["input_points"].items()
+        }
+    else:
+        parsed_ip = parse_input_points(raw_url, req_headers_raw if isinstance(req_headers_raw, Mapping) else {}, raw_post_val)
+        ip_kinds = {k: v["present"] for k, v in parsed_ip.items()}
+    return method, status_key, source, c_state, ip_kinds
+
+
 def parse_traffic_records(
     lines_or_records: Iterable[str | dict[str, Any]],
+    *,
+    offset: int = 0,
+    limit: Optional[int] = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Parse multiple JSONL lines or record dicts into safe projected entries and summary counts.
 
     Pure function: returns (projected_entries, summary_counts).
+    When ``limit`` is provided, only entries inside ``[offset, offset + limit)`` are
+    projected and retained in memory while summary counts still cover the full stream.
     Corrupt or empty lines are skipped gracefully.
     """
     entries: list[dict[str, Any]] = []
@@ -500,6 +568,9 @@ def parse_traffic_records(
         "header": 0,
         "graphql": 0,
     }
+
+    safe_offset = max(0, int(offset))
+    window_end = (safe_offset + max(0, int(limit))) if limit is not None else None
 
     index = 0
     for item in lines_or_records:
@@ -520,29 +591,31 @@ def parse_traffic_records(
         if not rec:
             continue
 
-        entry = project_traffic_entry(rec, index=index)
-        entries.append(entry)
+        in_window = window_end is None or (safe_offset <= index < window_end)
+        if in_window:
+            entry = project_traffic_entry(rec, index=index)
+            entries.append(entry)
+            m = entry["method"]
+            s = str(entry["status"]) if entry["status"] is not None else "unknown"
+            src = entry["source"]
+            c_state = str((entry.get("capture_status") or {}).get("state") or "unknown")
+            ip_kinds = entry["input_point_kinds"]
+        else:
+            m, s, src, c_state, ip_kinds = _summarize_traffic_record(rec)
         index += 1
 
         # Aggregate counts
-        m = entry["method"]
         methods_count[m] = methods_count.get(m, 0) + 1
-
-        s = str(entry["status"]) if entry["status"] is not None else "unknown"
         statuses_count[s] = statuses_count.get(s, 0) + 1
-
-        src = entry["source"]
         sources_count[src] = sources_count.get(src, 0) + 1
-
-        c_state = str((entry.get("capture_status") or {}).get("state") or "unknown")
         capture_states_count[c_state] = capture_states_count.get(c_state, 0) + 1
 
-        for kind, val in entry["input_point_kinds"].items():
+        for kind, val in ip_kinds.items():
             if val and kind in ip_counts:
                 ip_counts[kind] += 1
 
     counts = {
-        "total": len(entries),
+        "total": index,
         "methods": methods_count,
         "statuses": statuses_count,
         "sources": sources_count,
@@ -615,7 +688,7 @@ def read_traffic_log(
     try:
         # Stream read line by line with replace decoding to avoid choking on partial UTF-8
         with open(log_file, "r", encoding="utf-8", errors="replace") as f:
-            all_entries, counts = parse_traffic_records(f)
+            paginated, counts = parse_traffic_records(f, offset=safe_offset, limit=safe_limit)
     except Exception as exc:
         logger.warning("Failed to read traffic log %s: %s", log_file, exc)
         return {
@@ -631,8 +704,7 @@ def read_traffic_log(
             "truncated": False,
         }
 
-    total = len(all_entries)
-    paginated = all_entries[safe_offset : safe_offset + safe_limit]
+    total = int(counts.get("total", 0))
     is_truncated = (safe_offset + len(paginated)) < total
 
     return {

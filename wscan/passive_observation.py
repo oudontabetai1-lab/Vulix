@@ -1613,6 +1613,7 @@ class PassiveObservationPipeline:
         self._alerts: list[dict[str, Any]] = []
         self._subscribers: list[Callable[[dict[str, Any]], Any]] = []
         self._token_refs: dict[tuple[str, str, str], str] = {}
+        self._knowledge_dirty: bool = False
 
         # 統計カウンタ
         self.received_count: int = 0
@@ -1854,7 +1855,8 @@ class PassiveObservationPipeline:
                 self._envelopes[dedup_key] = merged
                 self._envelopes.move_to_end(dedup_key)
                 self.dedup_merged_count += 1
-                self._update_knowledge_locked(merged)
+                if not self._knowledge_dirty:
+                    self._update_knowledge_locked(merged)
                 return merged
 
             self._envelopes[dedup_key] = envelope
@@ -1862,7 +1864,8 @@ class PassiveObservationPipeline:
             self._apply_retention_locked()
 
             # Stage 4: knowledge / alert（LLM 不要の決定論的投影）
-            self._update_knowledge_locked(envelope)
+            if not self._knowledge_dirty:
+                self._update_knowledge_locked(envelope)
             self._maybe_emit_alert_locked(envelope)
 
             # 任意: 既存監査ログへ永続化（二重正本を作らず http_requests.jsonl へ委譲）
@@ -2062,23 +2065,36 @@ class PassiveObservationPipeline:
             except Exception as exc:
                 logger.debug("passive_observation subscriber error: %s", type(exc).__name__)
 
+    def _ensure_knowledge_fresh_locked(self) -> None:
+        """退避で遅延された知識投影を、参照時に一度だけ再構築する。"""
+        if self._knowledge_dirty:
+            self._rebuild_knowledge_locked()
+            self._knowledge_dirty = False
+
     def _apply_retention_locked(self) -> None:
         cfg = self._config
         evicted = 0
+        token_evicted = False
         if cfg.retention_ttl_seconds > 0:
             cutoff = time.time() - cfg.retention_ttl_seconds
             expired = [k for k, v in self._envelopes.items() if float(v.get("captured_at") or 0.0) < cutoff]
             for k in expired:
-                self._envelopes.pop(k, None)
+                popped = self._envelopes.pop(k, None)
+                if popped is not None and ((popped.get("http") or {}).get("token_lifecycle")):
+                    token_evicted = True
                 self.purged_count += 1
                 evicted += 1
         while len(self._envelopes) > cfg.retention_max_events:
-            self._envelopes.popitem(last=False)
+            _, popped = self._envelopes.popitem(last=False)
+            if popped is not None and ((popped.get("http") or {}).get("token_lifecycle")):
+                token_evicted = True
             self.purged_count += 1
             evicted += 1
         if evicted > 0:
-            self._rebuild_token_refs_locked()
-            self._rebuild_knowledge_locked()
+            # 上限到達後の毎イベント全件再構築（O(N^2)）を避け、知識投影は参照時に遅延再構築する。
+            self._knowledge_dirty = True
+            if token_evicted:
+                self._rebuild_token_refs_locked()
 
     def purge(self, *, scan_id: str = "", older_than: Optional[float] = None) -> int:
         """保持中の観測イベントを条件指定（または全件）で削除する。"""
@@ -2096,9 +2112,11 @@ class PassiveObservationPipeline:
                 self._endpoints.clear()
                 self._alerts.clear()
                 self._token_refs.clear()
-            elif removed > 0:
+                self._knowledge_dirty = False
+            elif removed > 0 or self._knowledge_dirty:
                 self._rebuild_token_refs_locked()
                 self._rebuild_knowledge_locked()
+                self._knowledge_dirty = False
             return removed
 
     def list_envelopes(self, *, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
@@ -2128,6 +2146,7 @@ class PassiveObservationPipeline:
         """LLM 非依存の決定論的観測サマリ（エンドポイント・状態・アラート）を返す。"""
         with self._lock:
             self._apply_retention_locked()
+            self._ensure_knowledge_fresh_locked()
             states: dict[str, int] = {}
             sources: dict[str, int] = {}
             storage: dict[str, int] = {}
@@ -2162,6 +2181,7 @@ class PassiveObservationPipeline:
                     "received": self.received_count,
                     "processed": self.processed_count,
                     "retained": len(self._envelopes),
+                    "pending": self._queue.qsize() if self._queue is not None else 0,
                     "dedup_merged": self.dedup_merged_count,
                     "ignored_disabled": self.ignored_disabled_count,
                     "ignored_out_of_scope": self.ignored_out_of_scope_count,

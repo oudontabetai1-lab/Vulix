@@ -394,3 +394,54 @@ def test_long_urls_bodies_and_payloads_do_not_break_layout(perf_harness: UIHarne
                 assert "docs/images" not in str(screenshot_file)
             finally:
                 page.close()
+
+
+def test_monitor_longrun_dom_bounds_and_delivery_health(perf_harness: UIHarness):
+    """Verify long-run Monitor caps stored entries and URL list DOM while exposing a11y delivery health."""
+    require_browser()
+    page = perf_harness.new_page(**STANDARD_VIEWPORTS[1440])
+
+    try:
+        page.route_web_socket("**/ws", lambda websocket: None)
+        page.goto(f"{perf_harness.server_url}/monitor")
+        page.wait_for_selector("#monitorDeliveryHealth")
+        page.wait_for_function("() => typeof addEventLog === 'function' && typeof updateMonitorDeliveryHealth === 'function'")
+
+        res = page.evaluate("""async () => {
+            window._eventLogEntries.length = 0;
+            for (let i = 0; i < 25000; i++) {
+                addEventLog('status', `Longrun seq=${i}`);
+            }
+            for (let i = 0; i < 1000; i++) {
+                const u = `http://example.invalid/page/${i}`;
+                state.urlOrder.push(u);
+                state.urlStatuses[u] = i === 999 ? 'scanning' : 'done';
+            }
+            renderUrlList();
+            await updateMonitorDeliveryHealth();
+            await new Promise(requestAnimationFrame);
+
+            const health = document.getElementById('monitorDeliveryHealth');
+            return {
+                stored: window._eventLogEntries.length,
+                dom: document.querySelectorAll('#eventLog .event-item').length,
+                urlDom: document.querySelectorAll('#urlList .url-item').length,
+                healthRole: health.getAttribute('role'),
+                healthLive: health.getAttribute('aria-live'),
+                healthText: health.textContent || '',
+            };
+        }""")
+
+        assert res["stored"] <= 20000
+        assert res["dom"] == 500
+        assert res["urlDom"] <= 201
+        assert res["healthRole"] == "status"
+        assert res["healthLive"] == "polite"
+        assert "取りこぼし" in res["healthText"]
+        assert "未解析" in res["healthText"]
+        assert "鮮度" in res["healthText"]
+        assert "保留" in res["healthText"]
+        assert "0 件は検査完了・安全を意味しません" in res["healthText"]
+        perf_harness.assert_no_horizontal_overflow(page)
+    finally:
+        page.close()

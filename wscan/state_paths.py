@@ -45,3 +45,8 @@ def readable_state_file(name: str, install_config_dir: Path = INSTALL_CONFIG_DIR
     if not primary.exists() and legacy.exists():
         return legacy
     return primary
+
+
+def storage_root_dir(**kw) -> Path:
+    """永続ストア群（StorageBundle）の既定ルートディレクトリを返す。"""
+    return default_state_dir(**kw) / "storage"

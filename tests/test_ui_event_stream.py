@@ -752,6 +752,8 @@ class EventStreamNodeUnitTests(unittest.TestCase):
                 instances.push(this);
             }
             close(code) {
+                if (code !== undefined && code !== 1000 && !(code >= 3000 && code <= 4999))
+                    throw new DOMException("Invalid close code", "InvalidAccessError");
                 this.readyState = 3;
                 if (this.onclose) this.onclose({ code: code || 1000 });
             }
@@ -769,13 +771,14 @@ class EventStreamNodeUnitTests(unittest.TestCase):
 
         client.connect();
         const oldWs = client.ws;
+        const lateClose = oldWs.onclose;
         client.enqueueMessage({ type: 'page_start', server_id: 'srv-1', run_id: 'run-1', sequence: 7, backend_version: '1.0.0', data: { url: 'http://gap' } });
 
         setTimeout(() => {
             const afterGap = instances.length;
             const newWs = client.ws;
             // The replaced socket's close arrives late.
-            oldWs.onclose({ code: 1006 });
+            lateClose({ code: 1006 });
 
             setTimeout(() => {
                 console.log(JSON.stringify({
