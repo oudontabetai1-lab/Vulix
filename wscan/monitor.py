@@ -18,7 +18,7 @@ import time
 import uuid
 import zipfile
 from pathlib import Path
-from typing import Set, Any, Optional
+from typing import Set, Any, Iterable, Mapping, Optional
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, File, Request, UploadFile, WebSocket, WebSocketDisconnect
@@ -170,19 +170,49 @@ def _session_value(token: str) -> str:
     return hashlib.sha256(("wscan:" + token).encode("utf-8")).hexdigest()
 
 
+def select_resync_events(
+    history: Iterable[dict],
+    *,
+    since_seq: int,
+    run_id: str,
+    current_run_id: str,
+    current_seq: int,
+) -> dict:
+    """再接続クライアントの最後に受け取った seq から、差分再送または snapshot 再同期を選ぶ純粋関数。"""
+    if not run_id or run_id != current_run_id or since_seq < 0 or since_seq > current_seq:
+        return {"mode": "snapshot_required", "events": [], "current_seq": current_seq}
+    if since_seq == current_seq:
+        return {"mode": "up_to_date", "events": [], "current_seq": current_seq}
+    items = list(history)
+    if not items:
+        return {"mode": "snapshot_required", "events": [], "current_seq": current_seq}
+    oldest_seq = int(items[0].get("sequence") or 0)
+    if oldest_seq > since_seq + 1:
+        return {"mode": "snapshot_required", "events": [], "current_seq": current_seq}
+    delta = [
+        ev for ev in items
+        if ev.get("run_id") == current_run_id and int(ev.get("sequence") or 0) > since_seq
+    ]
+    if not delta:
+        return {"mode": "snapshot_required", "events": [], "current_seq": current_seq}
+    return {"mode": "delta", "events": delta, "current_seq": current_seq}
+
+
 def select_scans_to_prune(
     scans: list,
     *,
     max_age_days: float = 0,
     max_scans: int = 0,
+    max_total_bytes: int = 0,
     now_epoch: Optional[float] = None,
     protected_ids: Optional[set] = None,
 ) -> list:
     """保持ポリシーに基づき「削除対象スキャンの id」を返す純粋関数。
 
-    - ``max_age_days > 0`` … 経過日数がこれを超えるスキャンを削除対象にする。
-    - ``max_scans   > 0`` … 新しい順に ``max_scans`` 件を残し、超過分を削除対象にする。
-    - ``protected_ids``   … 実行中スキャン等、決して削除しない id の集合。
+    - ``max_age_days > 0``    … 経過日数がこれを超えるスキャンを削除対象にする。
+    - ``max_scans   > 0``     … 新しい順に ``max_scans`` 件を残し、超過分を削除対象にする。
+    - ``max_total_bytes > 0`` … 新しい順に合計サイズが上限以内になるよう古いスキャンを削除対象にする。
+    - ``protected_ids``       … 実行中スキャン等、決して削除しない id の集合。
     値が 0/未設定のポリシーは無効（＝何も削除しない。後方互換のため既定で無効）。
 
     ``scans`` の各要素は ``{"id", "started_at"}`` を持つ想定。スキャン id が
@@ -216,6 +246,22 @@ def select_scans_to_prune(
     if max_scans and max_scans > 0:
         for s in ordered[int(max_scans):]:
             doomed.add(str(s.get("id", "")))
+
+    if max_total_bytes and max_total_bytes > 0:
+        kept_bytes = sum(
+            max(0, int(s.get("size_bytes") or 0))
+            for s in ordered
+            if str(s.get("id", "")) in protected
+        )
+        for s in ordered:
+            sid = str(s.get("id", ""))
+            if sid in doomed or sid in protected:
+                continue
+            sz = max(0, int(s.get("size_bytes") or 0))
+            if kept_bytes + sz > int(max_total_bytes):
+                doomed.add(sid)
+            else:
+                kept_bytes += sz
 
     doomed -= protected
     doomed.discard("")
@@ -289,11 +335,24 @@ class MonitorServer:
         self.workspace_cfg: dict = {}
         self._scan_assessments: dict[str, str] = {}
         self.clients: Set[WebSocket] = set()
-        self._ws_sync_buffers: dict[WebSocket, list[dict]] = {}
+        self._ws_sync_buffers: dict[WebSocket, asyncio.Queue] = {}
+        self._ws_queue_limit = 256
+        self._ws_send_timeout = 2.0
+        self._event_history_limit = 1000
+        self._event_history_evicted = 0
+        self._ws_dropped = 0
+        self._ws_slow_disconnects = 0
+        self._ws_send_timeouts = 0
+        self._ws_queue_peak = 0
+        self._ws_delta_resyncs = 0
+        self._ws_snapshot_resyncs = 0
+        self._ws_max_delivery_delay_ms = 0.0
+        self._last_emitted_at = None
+        self._storage_bundle_cache = None
         self._queue: asyncio.Queue = asyncio.Queue()
         self.app = self._create_app()
         self._started = False
-        self.event_history: collections.deque = collections.deque(maxlen=1000)
+        self.event_history: collections.deque = collections.deque(maxlen=self._event_history_limit)
         self._server_instance_id = uuid.uuid4().hex
         self._scan_run_id = ""
         self._scan_sequence = 0
@@ -360,9 +419,11 @@ class MonitorServer:
         # 出力(output/)の保持ポリシー。0 = 無制限(既定・後方互換)。
         #   retention_days       … 経過日数を超えたスキャンを自動削除
         #   retention_max_scans  … 直近この件数のみ残し超過分を自動削除
+        #   retention_max_bytes  … 合計サイズ上限（超過分を古い順に整理）
         # serve 起動時と各 scan 終了時に prune_old_scans() が適用する。
         self.retention_days: float = 0
         self.retention_max_scans: int = 0
+        self.retention_max_bytes: int = 0
         # スキャン対象スコープ（共有サーバーでの誤爆・悪用防止）。0件なら無制限。
         self.allowed_target_hosts: list = []
         self.denied_target_hosts: list = []
@@ -691,49 +752,135 @@ class MonitorServer:
                 return
             await ws.accept()
             self.clients.add(ws)
-            self._ws_sync_buffers[ws] = []
-            snapshot = self._scan_snapshot_event()
-            try:
-                await ws.send_text(json.dumps(snapshot))
-                # Events emitted while the snapshot is in flight are buffered by
-                # emit() and delivered after its cursor, so state cannot race the snapshot.
-                while True:
-                    buffered = self._ws_sync_buffers.get(ws)
-                    if buffered is None:
-                        break
-                    if not buffered:
-                        self._ws_sync_buffers.pop(ws, None)
-                        break
-                    batch = list(buffered)
-                    buffered.clear()
-                    for event in batch:
-                        await ws.send_text(json.dumps(event))
-                # Keep connection alive and process incoming messages
-                while True:
+            queue = asyncio.Queue(maxsize=self._ws_queue_limit)
+            self._ws_sync_buffers[ws] = queue
+            raw_since = ws.query_params.get("since_seq")
+            req_run_id = (ws.query_params.get("run_id") or "").strip()
+            initial_payloads: list[str] = []
+            if raw_since is not None and raw_since != "":
+                try:
+                    since_seq = int(raw_since)
+                except ValueError:
+                    since_seq = -1
+                resync = select_resync_events(
+                    self.event_history,
+                    since_seq=since_seq,
+                    run_id=req_run_id,
+                    current_run_id=self._scan_run_id,
+                    current_seq=self._scan_sequence,
+                )
+                if resync["mode"] == "delta":
+                    self._ws_delta_resyncs += 1
+                    initial_payloads = [json.dumps(ev) for ev in resync["events"]]
+                elif resync["mode"] == "up_to_date":
+                    self._ws_delta_resyncs += 1
+                else:
+                    self._ws_snapshot_resyncs += 1
+                    initial_payloads = [json.dumps(self._scan_snapshot_event())]
+            else:
+                initial_payloads = [json.dumps(self._scan_snapshot_event())]
+
+            stop_marker = object()
+
+            async def writer():
+                try:
+                    for initial in initial_payloads:
+                        await asyncio.wait_for(ws.send_text(initial), self._ws_send_timeout)
+                    while True:
+                        try:
+                            item = await asyncio.wait_for(queue.get(), timeout=30)
+                        except asyncio.TimeoutError:
+                            item = (None, json.dumps({"type": "ping"}))
+                        if item is stop_marker:
+                            return
+                        if item is None:
+                            try:
+                                await asyncio.wait_for(ws.close(code=1013), self._ws_send_timeout)
+                            except Exception:
+                                pass
+                            return
+                        enqueued_at, payload = item if isinstance(item, tuple) else (None, item)
+                        if enqueued_at is not None:
+                            delay_ms = max(0.0, (time.monotonic() - enqueued_at) * 1000.0)
+                            if delay_ms > self._ws_max_delivery_delay_ms:
+                                self._ws_max_delivery_delay_ms = round(delay_ms, 2)
+                        await asyncio.wait_for(ws.send_text(payload), self._ws_send_timeout)
+                except asyncio.TimeoutError:
+                    self._ws_send_timeouts += 1
+                    self._ws_slow_disconnects += 1
+                    self._ws_dropped += queue.qsize() + 1
                     try:
-                        raw = await asyncio.wait_for(ws.receive_text(), timeout=30)
-                        ws_ip = (ws.client.host if ws.client else "") or "ws"
-                        rejection = self._handle_client_message(raw, ws_ip)
-                        if rejection:
-                            # Notify only the requesting tab; an idle rejection is not scan state.
-                            await ws.send_text(json.dumps({
-                                "type": "status",
-                                "timestamp": time.time(),
-                                "backend_version": self._capability_schema_version(),
-                                "data": {"message": rejection, "state": "warning"},
-                            }))
-                    except asyncio.TimeoutError:
-                        # Send ping to keep alive
-                        await ws.send_text(json.dumps({"type": "ping"}))
+                        await asyncio.wait_for(ws.close(code=1013), self._ws_send_timeout)
+                    except Exception:
+                        pass
+                except (WebSocketDisconnect, asyncio.CancelledError, Exception):
+                    return
+
+            writer_task = asyncio.create_task(writer())
+            try:
+                while True:
+                    raw = await ws.receive_text()
+                    ws_ip = (ws.client.host if ws.client else "") or "ws"
+                    rejection = self._handle_client_message(raw, ws_ip)
+                    if rejection:
+                        self._enqueue_ws(ws, json.dumps({
+                            "type": "status", "timestamp": time.time(),
+                            "backend_version": self._capability_schema_version(),
+                            "data": {"message": rejection, "state": "warning"},
+                        }))
             except (WebSocketDisconnect, Exception):
                 pass
             finally:
                 self._ws_sync_buffers.pop(ws, None)
                 self.clients.discard(ws)
+                if not writer_task.done():
+                    while queue.full():
+                        try:
+                            queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                    try:
+                        queue.put_nowait(stop_marker)
+                    except asyncio.QueueFull:
+                        pass
+                    try:
+                        await asyncio.wait_for(writer_task, timeout=self._ws_send_timeout)
+                    except Exception:
+                        writer_task.cancel()
+                        try:
+                            await writer_task
+                        except BaseException:
+                            pass
+                else:
+                    try:
+                        await writer_task
+                    except BaseException:
+                        pass
 
         @app.get("/health")
         async def health():
             return {"status": "ok", "clients": len(self.clients)}
+
+        @app.get("/api/v1/monitor/metrics")
+        async def monitor_metrics():
+            return self.monitor_metrics()
+
+        @app.get("/api/v1/monitor/events")
+        async def monitor_events_resync(since_seq: int = 0, run_id: str = ""):
+            """最後に受け取った seq からの差分イベント、または snapshot 再同期情報を返す。"""
+            resync = select_resync_events(
+                self.event_history,
+                since_seq=since_seq,
+                run_id=run_id.strip(),
+                current_run_id=self._scan_run_id,
+                current_seq=self._scan_sequence,
+            )
+            if resync["mode"] == "snapshot_required":
+                self._ws_snapshot_resyncs += 1
+                resync["snapshot"] = self._scan_snapshot_event()
+            else:
+                self._ws_delta_resyncs += 1
+            return JSONResponse(resync)
 
         @app.post("/api/v1/mfa/totp/preview")
         async def api_totp_preview(file: UploadFile = File(...)):
@@ -1042,6 +1189,45 @@ class MonitorServer:
                     "reason": f"connection_error:{type(exc).__name__}",
                 }, status_code=502)
             return JSONResponse({"ok": False, "models": [], "reason": "discovery_not_supported"}, status_code=400)
+
+        @app.get("/api/v1/settings/retention")
+        async def api_get_retention_settings():
+            """保持ポリシーと配信バッファ設定を返す。"""
+            saved = self._load_settings().get("retention")
+            merged = {**self.retention_policy(), **(saved if isinstance(saved, dict) else {})}
+            from wscan.storage_ports import RetentionPolicy
+            from wscan.state_paths import storage_root_dir
+            policy = RetentionPolicy.from_mapping(merged).to_dict()
+            return JSONResponse({
+                "retention": policy,
+                "storage_root": str(storage_root_dir()),
+                "summary": self.storage_summary(),
+            })
+
+        @app.post("/api/v1/settings/retention")
+        async def api_set_retention_settings(request: Request):
+            """保持ポリシーと配信バッファ上限を更新し、即時反映・保存する。"""
+            try:
+                body = await request.json()
+            except Exception:
+                return JSONResponse({"error": "Invalid JSON"}, status_code=400)
+            if not isinstance(body, dict):
+                return JSONResponse({"error": "JSON object required"}, status_code=400)
+            raw_policy = body.get("retention") if isinstance(body.get("retention"), dict) else body
+            merged = {**self.retention_policy(), **raw_policy}
+            applied = self.configure_retention(merged)
+            settings = self._load_settings()
+            settings["retention"] = applied
+            try:
+                self._save_settings(settings)
+            except Exception as exc:
+                return JSONResponse({"error": f"保存に失敗しました: {exc}"}, status_code=500)
+            self._audit(
+                "retention_update",
+                self._client_ip(request),
+                f"days={applied['retention_days']} scans={applied['retention_max_scans']} bytes={applied['retention_max_bytes']} ws_q={applied['ws_queue_limit']} hist={applied['event_history_limit']}",
+            )
+            return JSONResponse({"status": "ok", "retention": applied})
 
         @app.get("/api/v1/settings/oob")
         async def api_get_oob_settings():
@@ -1626,22 +1812,22 @@ class MonitorServer:
             target_id = (scan_id or "").strip()
             if target_id:
                 if (target_id == self.current_scan_id or target_id == self.api_scan_id or (self.output_dir and Path(self.output_dir).name == target_id)) and self.output_dir:
-                    return JSONResponse(read_traffic_log(self.output_dir, scan_id=target_id, offset=offset, limit=limit))
+                    return JSONResponse(await asyncio.to_thread(read_traffic_log, self.output_dir, scan_id=target_id, offset=offset, limit=limit))
                 d = self._scan_dir(target_id)
                 if d is None or not d.is_dir():
                     res = read_traffic_log(Path("nonexistent_dir"), scan_id=target_id, offset=offset, limit=limit)
                     res["reason"] = f"スキャン '{target_id}' が見つかりません"
                     return JSONResponse(res, status_code=404)
-                return JSONResponse(read_traffic_log(d, scan_id=target_id, offset=offset, limit=limit))
+                return JSONResponse(await asyncio.to_thread(read_traffic_log, d, scan_id=target_id, offset=offset, limit=limit))
 
             # Active scan fallback
             active_id = self.current_scan_id or self.api_scan_id or ""
             if self.output_dir and Path(self.output_dir).is_dir():
-                return JSONResponse(read_traffic_log(self.output_dir, scan_id=active_id, offset=offset, limit=limit))
+                return JSONResponse(await asyncio.to_thread(read_traffic_log, self.output_dir, scan_id=active_id, offset=offset, limit=limit))
             if active_id:
                 d = self._scan_dir(active_id)
                 if d is not None and d.is_dir():
-                    return JSONResponse(read_traffic_log(d, scan_id=active_id, offset=offset, limit=limit))
+                    return JSONResponse(await asyncio.to_thread(read_traffic_log, d, scan_id=active_id, offset=offset, limit=limit))
 
             res = read_traffic_log(Path("nonexistent_dir"), scan_id=active_id, offset=offset, limit=limit)
             res["reason"] = "アクティブなスキャンまたは対象スキャンが指定されていません"
@@ -2275,14 +2461,14 @@ class MonitorServer:
 
             target_id = (scan_id or "").strip()
             if target_id and (target_id == self.current_scan_id or target_id == self.api_scan_id or (self.output_dir and Path(self.output_dir).name == target_id)) and self.output_dir:
-                return JSONResponse(read_traffic_log(self.output_dir, scan_id=target_id, offset=offset, limit=limit))
+                return JSONResponse(await asyncio.to_thread(read_traffic_log, self.output_dir, scan_id=target_id, offset=offset, limit=limit))
 
             d = self._scan_dir(target_id)
             if d is None or not d.is_dir():
                 res = read_traffic_log(Path("nonexistent_dir"), scan_id=target_id, offset=offset, limit=limit)
                 res["reason"] = f"スキャン '{target_id}' が見つかりません"
                 return JSONResponse(res, status_code=404)
-            return JSONResponse(read_traffic_log(d, scan_id=target_id, offset=offset, limit=limit))
+            return JSONResponse(await asyncio.to_thread(read_traffic_log, d, scan_id=target_id, offset=offset, limit=limit))
 
         @app.delete("/api/v1/scans/{scan_id}")
         async def api_scan_delete(scan_id: str, request: Request):
@@ -3299,6 +3485,44 @@ class MonitorServer:
         scans.sort(key=lambda s: s["id"], reverse=True)
         return scans
 
+    def retention_policy(self) -> dict:
+        """現在の保持ポリシーと配信バッファ設定を辞書で返す。"""
+        from wscan.storage_ports import RetentionPolicy
+        return RetentionPolicy.from_mapping({
+            "retention_days": self.retention_days,
+            "retention_max_scans": self.retention_max_scans,
+            "retention_max_bytes": self.retention_max_bytes,
+            "ws_queue_limit": self._ws_queue_limit,
+            "event_history_limit": self._event_history_limit,
+            "ws_send_timeout_seconds": self._ws_send_timeout,
+        }).to_dict()
+
+    def configure_retention(self, raw: Mapping[str, Any]) -> dict:
+        """保持ポリシーと配信バッファ上限を検証して適用する。"""
+        from wscan.storage_ports import RetentionPolicy
+        policy = RetentionPolicy.from_mapping(raw)
+        self.retention_days = policy.retention_days
+        self.retention_max_scans = policy.retention_max_scans
+        self.retention_max_bytes = policy.retention_max_bytes
+        self._ws_queue_limit = policy.ws_queue_limit
+        self._ws_send_timeout = policy.ws_send_timeout_seconds
+        if policy.event_history_limit != self._event_history_limit:
+            self._event_history_limit = policy.event_history_limit
+            old_len = len(self.event_history)
+            self.event_history = collections.deque(self.event_history, maxlen=self._event_history_limit)
+            if old_len > len(self.event_history):
+                self._event_history_evicted += old_len - len(self.event_history)
+        self._storage_bundle_cache = None
+        return policy.to_dict()
+
+    def storage_bundle(self):
+        """state_paths に統合された StorageBundle を遅延構築して返す。"""
+        if self._storage_bundle_cache is None:
+            from wscan.storage_ports import StorageBundle
+            max_bytes = self.retention_max_bytes if self.retention_max_bytes > 0 else None
+            self._storage_bundle_cache = StorageBundle.from_state_paths(max_total_bytes=max_bytes)
+        return self._storage_bundle_cache
+
     def storage_summary(self, scans: Optional[list] = None) -> dict:
         """output/ の合計サイズ・件数・保持ポリシーを返す（ポータル表示用）。"""
         if scans is None:
@@ -3309,6 +3533,9 @@ class MonitorServer:
             "scan_count": len(scans),
             "retention_days": self.retention_days,
             "retention_max_scans": self.retention_max_scans,
+            "retention_max_bytes": self.retention_max_bytes,
+            "ws_queue_limit": self._ws_queue_limit,
+            "event_history_limit": self._event_history_limit,
         }
 
     def prune_old_scans(self) -> list:
@@ -3316,7 +3543,7 @@ class MonitorServer:
 
         ポリシー未設定（いずれも 0）なら何もしない。実行中スキャンは保護する。
         """
-        if not (self.retention_days or self.retention_max_scans):
+        if not (self.retention_days or self.retention_max_scans or self.retention_max_bytes):
             return []
         protected = set()
         if self.scan_in_progress and self.current_scan_id:
@@ -3325,6 +3552,7 @@ class MonitorServer:
             self._list_scans(),
             max_age_days=self.retention_days,
             max_scans=self.retention_max_scans,
+            max_total_bytes=self.retention_max_bytes,
             protected_ids=protected,
         )
         pruned: list = []
@@ -3337,6 +3565,14 @@ class MonitorServer:
                 pruned.append(sid)
             except Exception:
                 pass
+        # state_paths 配下の永続ストアが存在する場合も保持上限を適用する。
+        try:
+            from wscan.state_paths import storage_root_dir
+            from wscan.storage_ports import RetentionPolicy
+            if storage_root_dir().exists():
+                self.storage_bundle().enforce_retention(RetentionPolicy.from_mapping(self.retention_policy()))
+        except Exception:
+            pass
         return pruned
 
     # ------------------------------------------------------------------
@@ -4274,20 +4510,131 @@ class MonitorServer:
             "backend_version": self._capability_schema_version(),
             "data": event_data,
         }
+        if self.event_history.maxlen and len(self.event_history) >= self.event_history.maxlen:
+            self._event_history_evicted += 1
         self.event_history.append(event)
         if event_type == "scan_complete":
             self._scan_complete_event_emitted = True
-        dead = set()
+        self._last_emitted_at = event["timestamp"]
+        await self._publish_ws(json.dumps(event))
+
+    def monitor_metrics(self) -> dict:
+        obs_pipeline = self.observation_pipeline
+        if self.current_scan_id and self.current_scan_id in self.scan_observation_pipelines:
+            obs_pipeline = self.scan_observation_pipelines[self.current_scan_id]
+        obs_pending = 0
+        obs_dropped = 0
+        obs_received = 0
+        obs_processed = 0
+        obs_retained = 0
+        obs_enabled = False
+        obs_running = False
+        if obs_pipeline is not None:
+            q = getattr(obs_pipeline, "_queue", None)
+            obs_pending = q.qsize() if q is not None else 0
+            obs_dropped = int(getattr(obs_pipeline, "dropped_queue_full_count", 0))
+            obs_received = int(getattr(obs_pipeline, "received_count", 0))
+            obs_processed = int(getattr(obs_pipeline, "processed_count", 0))
+            obs_retained = len(getattr(obs_pipeline, "_envelopes", ()))
+            obs_enabled = bool(obs_pipeline.config.enabled)
+            wt = getattr(obs_pipeline, "_worker_task", None)
+            obs_running = bool(wt is not None and not wt.done())
+
+        runtime = self.context_chat_runtime or self._context_chat_runtime_auto
+        if runtime is not None:
+            snap = runtime.snapshot()
+            q_snap = snap.get("queue") or {}
+            counts = q_snap.get("counts") or {}
+            llm_queued = int(counts.get("queued", 0))
+            llm_running = int(counts.get("running", 0))
+            llm_deferred = int(counts.get("deferred", 0))
+            llm_omitted = int(counts.get("omitted", 0))
+            llm_failed = int(counts.get("failed", 0))
+            llm_unanalyzed = llm_queued + llm_deferred + llm_omitted + llm_failed
+            llm_info = {
+                "active": True,
+                "queued": llm_queued,
+                "running": llm_running,
+                "deferred": llm_deferred,
+                "omitted": llm_omitted,
+                "failed": llm_failed,
+                "active_jobs": int(q_snap.get("active_count", llm_queued + llm_running + llm_deferred)),
+                "unanalyzed_count": llm_unanalyzed,
+            }
+            unanalyzed_known = True
+            unanalyzed_total = obs_pending + obs_dropped + llm_unanalyzed
+        else:
+            llm_info = {
+                "active": False,
+                "queued": 0,
+                "running": 0,
+                "deferred": 0,
+                "omitted": 0,
+                "failed": 0,
+                "active_jobs": 0,
+                "unanalyzed_count": None,
+            }
+            unanalyzed_known = False
+            unanalyzed_total = obs_pending + obs_dropped
+
+        pending_deliveries = sum(q.qsize() for q in self._ws_sync_buffers.values())
+        return {
+            "dropped_deliveries": self._ws_dropped,
+            "dropped_total": self._ws_dropped + obs_dropped,
+            "slow_disconnects": self._ws_slow_disconnects,
+            "ws_send_timeouts": self._ws_send_timeouts,
+            "pending_deliveries": pending_deliveries,
+            "pending_total": pending_deliveries + obs_pending + int(llm_info["active_jobs"]),
+            "queue_peak": self._ws_queue_peak,
+            "queue_limit_per_client": self._ws_queue_limit,
+            "history_events": len(self.event_history),
+            "history_limit": self._event_history_limit,
+            "history_evicted": self._event_history_evicted,
+            "last_event_at": self._last_emitted_at,
+            "max_delivery_delay_ms": self._ws_max_delivery_delay_ms,
+            "resync_delta_count": self._ws_delta_resyncs,
+            "resync_snapshot_count": self._ws_snapshot_resyncs,
+            "unanalyzed_count": unanalyzed_total,
+            "unanalyzed_known": unanalyzed_known,
+            "observation": {
+                "enabled": obs_enabled,
+                "worker_running": obs_running,
+                "received": obs_received,
+                "processed": obs_processed,
+                "retained": obs_retained,
+                "pending": obs_pending,
+                "dropped_queue_full": obs_dropped,
+            },
+            "llm_analysis": llm_info,
+            "retention": self.retention_policy(),
+        }
+
+    def _enqueue_ws(self, client, payload: str):
+        queue = self._ws_sync_buffers.get(client)
+        if queue is None or client not in self.clients:
+            return
+        if queue.full():
+            # UI キャッシュだけを破棄。再接続時は差分または最新 snapshot で再同期する。
+            self._ws_dropped += queue.qsize() + 1
+            self._ws_slow_disconnects += 1
+            self.clients.discard(client)
+            while not queue.empty():
+                queue.get_nowait()
+            queue.put_nowait(None)
+            return
+        queue.put_nowait((time.monotonic(), payload))
+        self._ws_queue_peak = max(self._ws_queue_peak, queue.qsize())
+
+    async def _publish_ws(self, payload: str):
         for client in list(self.clients):
-            sync_buffer = self._ws_sync_buffers.get(client)
-            if sync_buffer is not None:
-                sync_buffer.append(event)
+            if client in self._ws_sync_buffers:
+                self._enqueue_ws(client, payload)
                 continue
+            # 埋め込み利用の互換経路にも送信期限を設ける。
             try:
-                await client.send_text(json.dumps(event))
+                await asyncio.wait_for(client.send_text(payload), self._ws_send_timeout)
             except Exception:
-                dead.add(client)
-        self.clients -= dead
+                self.clients.discard(client)
 
     @staticmethod
     def _capability_schema_version() -> str:
@@ -4302,17 +4649,7 @@ class MonitorServer:
         """
         event = {"type": event_type, "timestamp": time.time(), "data": data or {}}
         payload = json.dumps(event)
-        dead = set()
-        for client in list(self.clients):
-            sync_buffer = self._ws_sync_buffers.get(client)
-            if sync_buffer is not None:
-                sync_buffer.append(event)
-                continue
-            try:
-                await client.send_text(payload)
-            except Exception:
-                dead.add(client)
-        self.clients -= dead
+        await self._publish_ws(payload)
 
     async def _emit_manual_crawl_frame(self, frame: dict):
         """遠隔操作セッションの画面フレームをダッシュボードへ配信する。"""

@@ -764,15 +764,19 @@ python3 main.py capability-matrix -o cap.md  # ファイルへ書き出し
 | `monitor.port` | int | `8765` | `--port` / 表示のみ |
 | `monitor.host` | str | `0.0.0.0` | `serve --host` |
 | `monitor.auth_token` | str | `""` | `serve --auth-token` |
-| `monitor.retention_days` | number | `0` | ポータル保持ポリシー / `WSCAN_RETENTION_DAYS` |
-| `monitor.retention_max_scans` | int | `0` | ポータル保持ポリシー / `WSCAN_RETENTION_MAX_SCANS` |
+| `monitor.retention_days` | number | `0` | ポータル / Settings 保持ポリシー / `WSCAN_RETENTION_DAYS` |
+| `monitor.retention_max_scans` | int | `0` | ポータル / Settings 保持ポリシー / `WSCAN_RETENTION_MAX_SCANS` |
+| `monitor.retention_max_bytes` | int | `0` | Settings 保持ポリシー / `WSCAN_RETENTION_MAX_BYTES` |
+| `monitor.ws_queue_limit` | int | `256` | Settings 保持・配信バッファ / `WSCAN_WS_QUEUE_LIMIT` |
+| `monitor.event_history_limit` | int | `1000` | Settings 保持・配信バッファ / `WSCAN_EVENT_HISTORY_LIMIT` |
+| `monitor.ws_send_timeout_seconds` | number | `2.0` | WebSocket 1 フレーム送信タイムアウト秒 |
 | `monitor.allowed_target_hosts` | list[str] | `[]` | serve の対象制限 / `WSCAN_ALLOWED_HOSTS` |
 | `monitor.denied_target_hosts` | list[str] | `[]` | serve の拒否対象 / `WSCAN_DENIED_HOSTS` |
 | `monitor.scan_timeout_minutes` | number | `0` | watchdog / `WSCAN_SCAN_TIMEOUT_MIN` |
 | `monitor.trust_proxy` | bool | `false` | `WSCAN_TRUST_PROXY=1` |
 | `monitor.allowed_ws_origins` | list[str] | `[]` | `/ws` で追加で信頼する Origin / `WSCAN_ALLOWED_WS_ORIGINS` |
 
-`0` は保持日数・件数・watchdog の制限なしです。`denied_target_hosts` は `allowed_target_hosts` より優先します。`trust_proxy=true` は信頼できるリバースプロキシ配下でのみ使用してください。
+`0` は保持日数・件数・合計バイト数・watchdog の制限なしです。`ws_queue_limit` と `event_history_limit` は UI 配信キャッシュのみを制限し、永続証跡（`http_requests.jsonl`・findings・`checkpoint.json`）は別管理されます。遅い WebSocket クライアントはコード `1013` で切断され、再接続時に直前の `seq` からの差分取得（`/api/v1/monitor/events` / `/ws?since_seq=...`）または最新 `scan_snapshot` の取り直しで回復します。Monitor 画面の Event Log 上部には取りこぼし件数・未解析件数・鮮度（最終受信時刻）・保留件数が表示され（0 件は検査完了や安全を意味しません）、詳細と長時間稼働の許容基準は [ダッシュボード操作ガイド](docs/dashboard_usage_ja.md) を参照してください。`denied_target_hosts` は `allowed_target_hosts` より優先します。`trust_proxy=true` は信頼できるリバースプロキシ配下でのみ使用してください。
 
 ### `planner` / `auth`
 

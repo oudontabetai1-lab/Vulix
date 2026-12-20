@@ -36,3 +36,4 @@ tests/test_browser_session_regressions.py # Browser correlation, lifecycle and o
 tests/test_advisor_cards.py # synthetic Advisor pure functions and TestClient API; no server or network
 tests/test_context_chat.py # pure Context Resolver, minimization, citation grounding, injection neutralization, scope isolation, persistence/export, and TestClient API tests (fake LLM only, no network or server)
 tests/test_common_workspace.py # pure common workspace model, non-additive permissions, stop-before-passive gate, Assessment/principal isolation, legacy migration preview, zero-tx RequestLogger check, TestClient API, and Node contracts (no browser or live server)
+tests/test_monitor_longrun.py # synthetic bounded delivery and existing evidence archive; no scans or external traffic

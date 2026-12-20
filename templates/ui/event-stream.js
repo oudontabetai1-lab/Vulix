@@ -450,6 +450,8 @@
       this.path = options.path || '/ws';
       this.reconnectDelay = options.reconnectDelay != null ? options.reconnectDelay : 3000;
       this.batchSize = options.batchSize || 50;
+      this.maxQueueSize = options.maxQueueSize || 1000;
+      this.deltaResync = Boolean(options.deltaResync);
 
       this.onEvent = typeof options.onEvent === 'function' ? options.onEvent : null;
       this.onStatusChange = typeof options.onStatusChange === 'function' ? options.onStatusChange : null;
@@ -468,6 +470,10 @@
       this._generation = 0;
       this._reconnectTimer = null;
       this._msgQueue = [];
+      this.droppedMessages = 0;
+      this.resyncCount = 0;
+      this.lastReceivedAt = null;
+      this._queueOverflow = false;
       this._pendingOutgoing = [];
       this._rafId = null;
       this._rafPending = false;
@@ -495,9 +501,21 @@
         return;
       }
 
+      this._msgQueue.length = 0;
+      this._queueOverflow = false;
       this._generation++;
       const currentGen = this._generation;
-      const url = `${this.protocol}://${this.host}${this.path}`;
+      let path = this.path;
+      if (this.deltaResync && !this._wireStale) {
+        const st = this.stateAccessor();
+        const lastSeq = st && Number.isInteger(st.lastEventSequence) ? st.lastEventSequence : 0;
+        const runId = st && st.scanRunId ? String(st.scanRunId) : '';
+        if (lastSeq > 0 && runId) {
+          const sep = path.includes('?') ? '&' : '?';
+          path = `${path}${sep}since_seq=${encodeURIComponent(String(lastSeq))}&run_id=${encodeURIComponent(runId)}`;
+        }
+      }
+      const url = `${this.protocol}://${this.host}${path}`;
 
       const WebSocketCtor = this.options.WebSocket || (typeof WebSocket !== 'undefined' ? WebSocket : null);
       if (!WebSocketCtor) {
@@ -596,6 +614,23 @@
      */
     enqueueMessage(message) {
       if (this._disposed) return;
+      if (this._queueOverflow) { this.droppedMessages++; return; }
+      this.lastReceivedAt = Date.now();
+      if (this._msgQueue.length >= this.maxQueueSize) {
+        this.droppedMessages += this._msgQueue.length + 1;
+        this._msgQueue.length = 0;
+        this._queueOverflow = true;
+        this.resyncCount += 1;
+        const staleWs = this.ws;
+        this._markWireStale('queue_overflow', null, false);
+        if (staleWs && typeof staleWs.close === 'function') {
+          try { staleWs.close(1013, 'Resync required'); } catch (_) {}
+        }
+        if (!this._stopped && !this._disposed) {
+          this._scheduleReconnect();
+        }
+        return;
+      }
       this._msgQueue.push(message);
       if (!this._rafPending) {
         this._rafPending = true;

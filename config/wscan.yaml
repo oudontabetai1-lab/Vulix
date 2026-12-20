@@ -212,12 +212,20 @@ monitor:
 
   # 出力(output/)の保持ポリシー（serve モードで自動適用）。0 = 無制限（既定）。
   # 起動時とスキャン完了毎に、ポリシーを超えた古いスキャン成果物を自動削除します。
-  # ポータルの「整理」ボタンからも手動適用できます。
+  # ポータルの「整理」ボタンや Settings 画面からも調整・手動適用できます。
   #   retention_days      … 経過日数がこれを超えたスキャンを削除（例: 30）
   #   retention_max_scans … 直近この件数のみ残し超過分を削除（例: 100）
-  # 環境変数 WSCAN_RETENTION_DAYS / WSCAN_RETENTION_MAX_SCANS が優先されます。
+  #   retention_max_bytes … 合計サイズ上限（バイト。0=無制限）
+  #   ws_queue_limit      … クライアント毎の WebSocket 送信キュー上限（超過時は切断・再同期）
+  #   event_history_limit … サーバ側インメモリ配信履歴の保持上限（永続証跡は別管理）
+  #   ws_send_timeout_seconds … 1 フレームあたりの WebSocket 送信タイムアウト秒
+  # 環境変数 WSCAN_RETENTION_DAYS / WSCAN_RETENTION_MAX_SCANS / WSCAN_RETENTION_MAX_BYTES が優先されます。
   retention_days: 0
   retention_max_scans: 0
+  retention_max_bytes: 0
+  ws_queue_limit: 256
+  event_history_limit: 1000
+  ws_send_timeout_seconds: 2.0
 
   # スキャン対象スコープ（serve モードの誤爆・悪用防止）。空=無制限（既定）。
   # allowed を指定すると、そのホスト(サブドメイン含む)のみスキャン可能。

@@ -680,3 +680,61 @@ def test_oob_settings_ui_requires_save_before_testing_edits():
     res = _run_node(script)
     assert res["testCalls"] == 0
     assert "先に設定を保存" in res["status"]
+
+
+def test_retention_settings_ui_load_and_save():
+    """Verify Retention & Monitor Buffer settings card loads defaults and saves explicitly."""
+    script = f"""
+    {COMMON_DOM_STUB}
+    const settingsMod = require('{SETTINGS_MODULE_JS}');
+    const posts = [];
+    const mockApi = {{ createScope: () => ({{
+      getActiveCount: () => 1,
+      get: async (path) => {{
+        if (path === '/api/v1/settings/retention') {{
+          return {{
+            ok: true,
+            data: {{
+              retention: {{
+                retention_days: 7,
+                retention_max_scans: 20,
+                retention_max_bytes: 52428800,
+                ws_queue_limit: 256,
+                event_history_limit: 1000,
+              }},
+            }},
+          }};
+        }}
+        return {{ ok: true, data: {{ notifications: {{}} }} }};
+      }},
+      post: async (path, body) => {{
+        posts.push({{ path, body }});
+        return {{ ok: true, data: {{ status: 'ok', retention: body.retention }} }};
+      }},
+      cancelAll: () => {{}},
+    }}) }};
+    const view = settingsMod.renderSettingsView(document.createElement('div'), {{ api: mockApi }});
+    setTimeout(() => {{
+      const loadedDays = view.dom.retentionDaysInput.value;
+      const loadedQueue = view.dom.wsQueueLimitInput.value;
+      view.dom.retentionDaysInput.value = '30';
+      view.dom.wsQueueLimitInput.value = '512';
+      view.dom.saveRetentionBtn.trigger('click');
+      setTimeout(() => {{
+        console.log(JSON.stringify({{
+          loadedDays,
+          loadedQueue,
+          posts,
+          status: view.dom.retentionStatus.textContent,
+        }}));
+      }}, 20);
+    }}, 20);
+    """
+    res = _run_node(script)
+    assert res["loadedDays"] == "7"
+    assert res["loadedQueue"] == "256"
+    ret_posts = [p for p in res["posts"] if p["path"] == "/api/v1/settings/retention"]
+    assert len(ret_posts) == 1
+    assert ret_posts[0]["body"]["retention"]["retention_days"] == 30
+    assert ret_posts[0]["body"]["retention"]["ws_queue_limit"] == 512
+    assert "保存しました" in res["status"]

@@ -2502,6 +2502,7 @@ https://example.com/search?q=test" style="width:100%;font-family:monospace;font-
         <span id="eventLogNewEntryCount" aria-live="polite"></span> · jump to latest
       </button>
     </div>
+    <div id="monitorDeliveryHealth" role="status" aria-live="polite" style="padding:6px 10px;font-size:.75rem;line-height:1.4;border-bottom:1px solid var(--border);overflow-wrap:anywhere">配信状態: 未受信 · 取りこぼし: 0 · 保留: 0 · 未解析: 計測待ち（0 件は検査完了・安全を意味しません）</div>
     <div class="panel-content" id="eventLog" tabindex="0" aria-label="Event log">
       <div class="no-findings-msg">Waiting for scan to start...</div>
     </div>
@@ -6624,6 +6625,7 @@ function applyScanSnapshot(event) {
   if (data.pending_interactive) handleEvent(data.pending_interactive);
   state.eventCount = state.lastEventSequence;
   document.getElementById('eventCount').textContent = state.eventCount;
+  if (typeof scheduleMonitorDeliveryHealthRefresh === 'function') scheduleMonitorDeliveryHealthRefresh();
   publishAppScanContext();
 }
 
@@ -6638,6 +6640,7 @@ function updatePhaseBar(phase) {
   });
 }
 
+const _urlListMaxVisible = 200;
 function renderUrlList() {
   const panel = document.getElementById('urlListPanel');
   const el = document.getElementById('urlList');
@@ -6647,10 +6650,24 @@ function renderUrlList() {
   if (panel) panel.style.display = total > 0 ? 'block' : 'none';
   if (countEl) countEl.textContent = total;
   const LABELS = { pending: '待機中', scanning: '検査中', done: '完了', vuln: '発見あり', error: '未検査' };
-  el.innerHTML = state.urlOrder.map(url => {
+  let visibleUrls = state.urlOrder;
+  let omitted = 0;
+  if (total > _urlListMaxVisible) {
+    const active = state.urlOrder.filter(u => state.urlStatuses[u] === 'scanning');
+    const activeSet = new Set(active);
+    const tailBudget = Math.max(0, _urlListMaxVisible - active.length);
+    const recent = state.urlOrder.filter(u => !activeSet.has(u)).slice(-tailBudget);
+    visibleUrls = [...active, ...recent];
+    omitted = total - visibleUrls.length;
+  }
+  const rowsHtml = visibleUrls.map(url => {
     const st = state.urlStatuses[url] || 'pending';
     return `<div class="url-item"><span class="url-text" title="${escapeHtml(url)}">${escapeHtml(url)}</span><span class="url-badge url-badge-${st}">${LABELS[st] || st}</span></div>`;
   }).join('');
+  const noteHtml = omitted > 0
+    ? `<div class="url-item" style="font-size:.72rem;color:var(--text-muted)">全 ${total} 件中 最新・検査中 ${visibleUrls.length} 件を表示（他 ${omitted} 件は Traffic Reader / Crawl で参照）</div>`
+    : '';
+  el.innerHTML = noteHtml + rowsHtml;
   // Auto-scroll to scanning item
   const scanning = el.querySelector('.url-badge-scanning');
   if (scanning) scanning.scrollIntoView({ block: 'nearest' });
@@ -6721,19 +6738,54 @@ function timeStr(ts) {
 }
 
 const _eventLogEntries = [];
+let _eventLogEvicted = 0;
+const _eventLogMaxEntries = 20000;
+const _eventLogTrimTarget = 18000;
 let _eventLogWindowStart = 0;
+let _eventLogRenderedStart = 0;
+let _eventLogRenderedEnd = 0;
+let _eventLogVersion = 0;
+let _eventLogRenderedVersion = -1;
 const _eventLogWindowSize = 500;
 const _eventLogPageSize = 250;
 let _eventLogNewEntryCount = 0;
 let _eventLogFollowingLatest = true;
 let _eventLogRenderPending = false;
 function _renderEventLogWindow(log) {
-  const end = Math.min(_eventLogEntries.length, _eventLogWindowStart + _eventLogWindowSize);
-  const fragment = document.createDocumentFragment();
-  for (let i = _eventLogWindowStart; i < end; i++) {
-    fragment.appendChild(_makeEventLogItem(_eventLogEntries[i]));
+  const start = _eventLogWindowStart;
+  const end = Math.min(_eventLogEntries.length, start + _eventLogWindowSize);
+  const domCount = log.childElementCount;
+  const canDiff =
+    _eventLogRenderedVersion === _eventLogVersion &&
+    domCount > 0 &&
+    domCount === (_eventLogRenderedEnd - _eventLogRenderedStart) &&
+    start >= _eventLogRenderedStart &&
+    start < _eventLogRenderedEnd &&
+    end >= _eventLogRenderedEnd;
+  if (canDiff) {
+    // 差分更新: 先頭から押し出された要素だけを除去し、末尾の新着だけを追加する。
+    let toRemove = start - _eventLogRenderedStart;
+    while (toRemove > 0 && log.firstChild) {
+      log.removeChild(log.firstChild);
+      toRemove -= 1;
+    }
+    if (end > _eventLogRenderedEnd) {
+      const fragment = document.createDocumentFragment();
+      for (let i = _eventLogRenderedEnd; i < end; i++) {
+        fragment.appendChild(_makeEventLogItem(_eventLogEntries[i]));
+      }
+      log.appendChild(fragment);
+    }
+  } else {
+    const fragment = document.createDocumentFragment();
+    for (let i = start; i < end; i++) {
+      fragment.appendChild(_makeEventLogItem(_eventLogEntries[i]));
+    }
+    log.replaceChildren(fragment);
   }
-  log.replaceChildren(fragment);
+  _eventLogRenderedStart = start;
+  _eventLogRenderedEnd = end;
+  _eventLogRenderedVersion = _eventLogVersion;
 }
 function _makeEventLogItem(entry) {
   const item = document.createElement('div');
@@ -6767,6 +6819,13 @@ function addEventLog(type, message) {
   const ts = new Date().toTimeString().split(' ')[0];
   const entry = { type, message: String(message), ts };
   _eventLogEntries.push(entry);
+  if (_eventLogEntries.length > _eventLogMaxEntries) {
+    const removed = _eventLogEntries.length - _eventLogTrimTarget;
+    _eventLogEntries.splice(0, removed);
+    _eventLogEvicted += removed;
+    _eventLogWindowStart = Math.max(0, _eventLogWindowStart - removed);
+    _eventLogVersion += 1;
+  }
   if (!_eventLogFollowingLatest) _eventLogNewEntryCount += 1;
   if (_eventLogRenderPending) return;
   _eventLogRenderPending = true;
@@ -6788,6 +6847,52 @@ function addEventLog(type, message) {
     }
   });
 }
+
+async function updateMonitorDeliveryHealth() {
+  const element = document.getElementById('monitorDeliveryHealth');
+  if (!element) return;
+  try {
+    const response = await fetch('/api/v1/monitor/metrics');
+    if (!response.ok) throw new Error('unavailable');
+    const metrics = await response.json();
+    const stream = window._eventStream;
+    const receivedMs = stream?.lastReceivedAt || (metrics.last_event_at ? metrics.last_event_at * 1000 : null);
+    const freshnessText = receivedMs
+      ? `${new Date(receivedMs).toLocaleTimeString()}（${Math.max(0, Math.round((Date.now() - receivedMs) / 1000))}秒前）`
+      : '未受信';
+    const obs = metrics.observation || {};
+    const llm = metrics.llm_analysis || {};
+    const obsDropped = Number(obs.dropped_queue_full || 0);
+    const obsPending = Number(obs.pending || 0);
+    const serverDropped = Number(metrics.dropped_deliveries || 0);
+    const clientDropped = Number(stream?.droppedMessages || 0);
+    const serverPending = Number(metrics.pending_deliveries || 0);
+    const clientPending = Number(stream?._msgQueue?.length || 0);
+    const llmActive = Number(llm.active_jobs || 0);
+    const unanalyzedText = llm.active
+      ? `${Number(metrics.unanalyzed_count || 0)} 件（LLM 待機 ${Number(llm.queued || 0)} / 延期 ${Number(llm.deferred || 0)} / 省略 ${Number(llm.omitted || 0)} / 失敗 ${Number(llm.failed || 0)}・観測保留 ${obsPending}）`
+      : `観測保留 ${obsPending} 件（LLM 未稼働・未解析数は未計測）`;
+    element.textContent =
+      `取りこぼし: サーバー ${serverDropped} / 観測 ${obsDropped} / 画面 ${clientDropped}` +
+      ` · 未解析: ${unanalyzedText}` +
+      ` · 鮮度（最終受信）: ${freshnessText}` +
+      ` · 保留: WS ${serverPending} / 画面 ${clientPending} / 観測 ${obsPending} / LLM ${llmActive}` +
+      ` · キャッシュ除外: 画面 ${_eventLogEvicted} / 履歴 ${Number(metrics.history_evicted || 0)}` +
+      `（0 件は検査完了・安全を意味しません。全証跡は Traffic Reader / Findings を参照）`;
+  } catch (_) {
+    element.textContent = '配信状態: 取得不可 · 取りこぼし/未解析/保留: 不明（0 件とみなさないでください）';
+  }
+}
+let _monitorHealthRefreshTimer = null;
+function scheduleMonitorDeliveryHealthRefresh() {
+  if (_monitorHealthRefreshTimer) return;
+  _monitorHealthRefreshTimer = setTimeout(() => {
+    _monitorHealthRefreshTimer = null;
+    updateMonitorDeliveryHealth();
+  }, 200);
+}
+updateMonitorDeliveryHealth();
+setInterval(updateMonitorDeliveryHealth, 5000);
 
 function updateScreenshot(b64, label) {
   const area = document.getElementById('screenshotArea');
@@ -8842,7 +8947,7 @@ async function bootDashboard() {
 }
 
 Object.assign(window, {
-  _clearStartScanAck, publishAppScanContext, _markOwnScan, isSecretKeyName, sanitizeUrlForExport, sanitizeUrlListForExport, recursiveSanitizeNonsecret, hasCredentialsInConfig, _createNonsecretDescriptor, _sanitizeConfigForExport, containsRedactedValues, _discardRejectedPendingScan, _promotePendingScan, findingKey, computeVerification, isFindingConfirmed, updateFindingCounters, renderCheckGroups, initCheckGroups, loadScannerCapabilities, setScanMode, getSelectedChecks, selectAllChecks, setSelectedChecks, setCfgToggle, toggleCfg, showCfgTab, applyScanProfile, updateLlmModelField, collectRoleModels, restoreRoleModels, mfaImapFields, mfaImapPassword, applyMfaImap, mfaTotpFields, parseHeaderText, authHeaderFields, timeWindowFields, applyTimeWindows, applyMfaTotp, applyAuthHeaders, validateTotpReadiness, wireTotpQrPreview, uploadFile, wireUpload, renderManualCrawlStatus, startManualCrawl, stopManualCrawl, importManualCrawl, _wsSend, startRemoteBrowser, remoteNavigate, hasRemoteTotpConfig, armMfaFieldSelection, selectRemoteMfaField, fillRemoteTotp, bindRemoteScreen, useManualCrawlOutput, showPostScanActions, rerunLastScan, openManualCrawlAfterScan, submitScanConfig, _collectFullConfigForExport, _downloadJson, _filenameForConfig, exportConfigToFile, importConfigFromFile, applyImportedConfig, initConfigOverlay, updateAgentModelPlaceholder, submitAgentScan, hasSensitiveMatrixParam, safeUrlForStorage, safeUrlListForStorage, safeExcludeUrl, safeExcludeUrlsForStorage, saveConfigToStorage, loadConfigFromStorage, loadDefaultConfigFromServer, _esc, openScenarioBuilder, scnCloseBuilder, scnDefaultStep, scnAddStep, scnInsertStep, scnDeleteStep, scnDuplicateStep, scnMoveStep, scnChangeAction, scnSetField, scnLoadLoginTemplate, scnRender, scnStepSummary, scnRenderPreview, scnRenderPalette, scnPalNavigate, scnPalFill, scnPalAddForm, scnState_push, scnSaveBuilder, _scnSummaryCard, scnDeleteFlow, renderCfgFlows, renderReviewFlows, addAccount, collectAccounts, collectFlows, restoreFlows, formatDuration, extractServerEta, updateETA, _onEventStreamStatusChange, _onEventStreamAuthRequired, _onEventStreamWireStale, initEventStream, connect, handleEvent, dispatchLegacyEvent, resetLiveScanState, applyScanSnapshot, updatePhaseBar, renderUrlList, renderCheckCounters, updatePayloadDisplay, togglePayloadExpand, setStatus, timeStr, addEventLog, updateScreenshot, addFinding, replaceFindings, updateRequest, updateResponse, showNetTab, openLightbox, escapeHtml, sendIntervention, confirmAbort, setPauseState, showPlanModal, confirmPlan, filterFindings, closeInteractiveModals, beginCrawlReview, resetCrawlReviewDetailState, openCrawlReviewDetails, showCrawlReviewModal, renderCrawlReviewList, sendCrawlReview, openManualCrawlFromReview, toggleManualPayload, sendManualPayload, showAiAnalysis, runAutoConfig, applyAutoConfig, submitHybridScan, handleWafDetected, switchCenterTab, loadD3, initSiteMapD3, _smEl, _smShort, _smNorm, _smModel, _sitemapRerender, _smArrowDefs, _smApplyView, _smRenderCompact, _smRenderShots, _smHash, _smRenderExplorer, _smShowPopover, _smHidePopover, smSetMode, smOnSearch, smExpandAll, smZoom, smResetView, _smWirePan, _smNodeColor, addSiteMapNode, markSiteMapVuln, showSiteMapFallback, _updateSiteMapFallback, _showSmTooltip, _hideSmTooltip, updatePhaseTimingStrip, _showSubphase, renderCheckProgressBars, switchMainView, onHistorySearchInput, onHistoryFilterChange, isSensitiveKey, maskPathSecrets, hasUnmaskedSensitivePath, maskNestedKv, maskKv, redactDisplayUrl, formatHistoryBytes, formatHistoryDate, setHistoryViewState, cancelScanHistory, loadScanHistory, renderHistoryTable, getAuditActionMeta, onAuditSearchInput, onAuditFilterChange, formatAuditTimestamp, validateAndSanitizeClientIp, formatSafeAuditDetail, setAuditViewState, loadAuditLog, renderAuditTable, bootDashboard
+  _clearStartScanAck, publishAppScanContext, _markOwnScan, isSecretKeyName, sanitizeUrlForExport, sanitizeUrlListForExport, recursiveSanitizeNonsecret, hasCredentialsInConfig, _createNonsecretDescriptor, _sanitizeConfigForExport, containsRedactedValues, _discardRejectedPendingScan, _promotePendingScan, findingKey, computeVerification, isFindingConfirmed, updateFindingCounters, renderCheckGroups, initCheckGroups, loadScannerCapabilities, setScanMode, getSelectedChecks, selectAllChecks, setSelectedChecks, setCfgToggle, toggleCfg, showCfgTab, applyScanProfile, updateLlmModelField, collectRoleModels, restoreRoleModels, mfaImapFields, mfaImapPassword, applyMfaImap, mfaTotpFields, parseHeaderText, authHeaderFields, timeWindowFields, applyTimeWindows, applyMfaTotp, applyAuthHeaders, validateTotpReadiness, wireTotpQrPreview, uploadFile, wireUpload, renderManualCrawlStatus, startManualCrawl, stopManualCrawl, importManualCrawl, _wsSend, startRemoteBrowser, remoteNavigate, hasRemoteTotpConfig, armMfaFieldSelection, selectRemoteMfaField, fillRemoteTotp, bindRemoteScreen, useManualCrawlOutput, showPostScanActions, rerunLastScan, openManualCrawlAfterScan, submitScanConfig, _collectFullConfigForExport, _downloadJson, _filenameForConfig, exportConfigToFile, importConfigFromFile, applyImportedConfig, initConfigOverlay, updateAgentModelPlaceholder, submitAgentScan, hasSensitiveMatrixParam, safeUrlForStorage, safeUrlListForStorage, safeExcludeUrl, safeExcludeUrlsForStorage, saveConfigToStorage, loadConfigFromStorage, loadDefaultConfigFromServer, _esc, openScenarioBuilder, scnCloseBuilder, scnDefaultStep, scnAddStep, scnInsertStep, scnDeleteStep, scnDuplicateStep, scnMoveStep, scnChangeAction, scnSetField, scnLoadLoginTemplate, scnRender, scnStepSummary, scnRenderPreview, scnRenderPalette, scnPalNavigate, scnPalFill, scnPalAddForm, scnState_push, scnSaveBuilder, _scnSummaryCard, scnDeleteFlow, renderCfgFlows, renderReviewFlows, addAccount, collectAccounts, collectFlows, restoreFlows, formatDuration, extractServerEta, updateETA, _onEventStreamStatusChange, _onEventStreamAuthRequired, _onEventStreamWireStale, initEventStream, connect, handleEvent, dispatchLegacyEvent, resetLiveScanState, applyScanSnapshot, updatePhaseBar, renderUrlList, renderCheckCounters, updatePayloadDisplay, togglePayloadExpand, setStatus, timeStr, addEventLog, updateMonitorDeliveryHealth, updateScreenshot, addFinding, replaceFindings, updateRequest, updateResponse, showNetTab, openLightbox, escapeHtml, sendIntervention, confirmAbort, setPauseState, showPlanModal, confirmPlan, filterFindings, closeInteractiveModals, beginCrawlReview, resetCrawlReviewDetailState, openCrawlReviewDetails, showCrawlReviewModal, renderCrawlReviewList, sendCrawlReview, openManualCrawlFromReview, toggleManualPayload, sendManualPayload, showAiAnalysis, runAutoConfig, applyAutoConfig, submitHybridScan, handleWafDetected, switchCenterTab, loadD3, initSiteMapD3, _smEl, _smShort, _smNorm, _smModel, _sitemapRerender, _smArrowDefs, _smApplyView, _smRenderCompact, _smRenderShots, _smHash, _smRenderExplorer, _smShowPopover, _smHidePopover, smSetMode, smOnSearch, smExpandAll, smZoom, smResetView, _smWirePan, _smNodeColor, addSiteMapNode, markSiteMapVuln, showSiteMapFallback, _updateSiteMapFallback, _showSmTooltip, _hideSmTooltip, updatePhaseTimingStrip, _showSubphase, renderCheckProgressBars, switchMainView, onHistorySearchInput, onHistoryFilterChange, isSensitiveKey, maskPathSecrets, hasUnmaskedSensitivePath, maskNestedKv, maskKv, redactDisplayUrl, formatHistoryBytes, formatHistoryDate, setHistoryViewState, cancelScanHistory, loadScanHistory, renderHistoryTable, getAuditActionMeta, onAuditSearchInput, onAuditFilterChange, formatAuditTimestamp, validateAndSanitizeClientIp, formatSafeAuditDetail, setAuditViewState, loadAuditLog, renderAuditTable, bootDashboard
 });
 Object.assign(window, { _eventLogEntries });
 Object.defineProperty(window, '_eventLogWindowStart', { configurable: true, get: () => _eventLogWindowStart });

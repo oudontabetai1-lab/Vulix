@@ -164,9 +164,15 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
     cfg["port"]                    = int(m.get("port", 8765))
     cfg["host"]                    = str(m.get("host", "0.0.0.0"))
     cfg["auth_token"]              = str(m.get("auth_token", ""))
-    # 出力の保持ポリシー（0=無制限）。serve モードで自動削除に使う。
-    cfg["retention_days"]          = float(m.get("retention_days", 0) or 0)
-    cfg["retention_max_scans"]     = int(m.get("retention_max_scans", 0) or 0)
+    # 出力の保持ポリシーと配信バッファ上限（0=無制限）。serve モードで自動削除・有界化に使う。
+    from wscan.storage_ports import RetentionPolicy as _RetentionPolicy
+    _ret_policy = _RetentionPolicy.from_mapping(m)
+    cfg["retention_days"]          = _ret_policy.retention_days
+    cfg["retention_max_scans"]     = _ret_policy.retention_max_scans
+    cfg["retention_max_bytes"]     = _ret_policy.retention_max_bytes
+    cfg["ws_queue_limit"]          = _ret_policy.ws_queue_limit
+    cfg["event_history_limit"]     = _ret_policy.event_history_limit
+    cfg["ws_send_timeout_seconds"] = _ret_policy.ws_send_timeout_seconds
     # スキャン対象スコープ（serve モードの誤爆・悪用防止。空=無制限）。
     cfg["allowed_target_hosts"]    = list(m.get("allowed_target_hosts", []) or [])
     cfg["denied_target_hosts"]     = list(m.get("denied_target_hosts", []) or [])
@@ -3749,17 +3755,17 @@ async def run_serve(args):
     monitor = MonitorServer(port=port, auth_token=auth_token,
                             assessment_memory_config=_CFG.get("assessment_memory", {}))
     _apply_ws_origins(monitor)
-    # 出力の保持ポリシー（env が優先、無ければ config/wscan.yaml の値）。
-    try:
-        monitor.retention_days = float(
-            os.environ.get("WSCAN_RETENTION_DAYS", _CFG.get("retention_days", 0)) or 0
-        )
-        monitor.retention_max_scans = int(
-            os.environ.get("WSCAN_RETENTION_MAX_SCANS", _CFG.get("retention_max_scans", 0)) or 0
-        )
-    except (TypeError, ValueError):
-        monitor.retention_days = 0
-        monitor.retention_max_scans = 0
+    # 出力の保持ポリシー・配信バッファ上限（env > 保存済み設定 > config/wscan.yaml）。
+    saved_retention = monitor._load_settings().get("retention")
+    saved_retention = saved_retention if isinstance(saved_retention, dict) else {}
+    monitor.configure_retention({
+        "retention_days": os.environ.get("WSCAN_RETENTION_DAYS", saved_retention.get("retention_days", _CFG.get("retention_days", 0))),
+        "retention_max_scans": os.environ.get("WSCAN_RETENTION_MAX_SCANS", saved_retention.get("retention_max_scans", _CFG.get("retention_max_scans", 0))),
+        "retention_max_bytes": os.environ.get("WSCAN_RETENTION_MAX_BYTES", saved_retention.get("retention_max_bytes", _CFG.get("retention_max_bytes", 0))),
+        "ws_queue_limit": os.environ.get("WSCAN_WS_QUEUE_LIMIT", saved_retention.get("ws_queue_limit", _CFG.get("ws_queue_limit", 256))),
+        "event_history_limit": os.environ.get("WSCAN_EVENT_HISTORY_LIMIT", saved_retention.get("event_history_limit", _CFG.get("event_history_limit", 1000))),
+        "ws_send_timeout_seconds": saved_retention.get("ws_send_timeout_seconds", _CFG.get("ws_send_timeout_seconds", 2.0)),
+    })
 
     def _split_hosts(env_name: str, cfg_key: str) -> list:
         raw = os.environ.get(env_name, "")

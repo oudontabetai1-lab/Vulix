@@ -1668,10 +1668,118 @@ class FileTrafficStore(_BaseFileStore):
                 self._write_index_unlocked(idx)
             return len(to_delete)
 
+    def prune_to_max_bytes(
+        self, max_bytes: int, *, dry_run: bool = False
+    ) -> dict[str, Any]:
+        """総容量上限を超過した古いトラフィック記録を古い順に整理し、件数を明示返却する。"""
+        if not dry_run:
+            self._require_writable("prune_to_max_bytes")
+        cap = validate_non_bool_int(max_bytes, "max_bytes", min_value=0)
+        with self._lock:
+            current_bytes = _dir_size_bytes(self.base_dir)
+            if cap <= 0 or current_bytes <= cap:
+                return {
+                    "dry_run": bool(dry_run),
+                    "pruned_count": 0,
+                    "pruned_entry_ids": [],
+                    "remaining_bytes": current_bytes,
+                }
+            idx = self._load_index_unlocked()
+            ordered = sorted(
+                idx.values(),
+                key=lambda e: (float(e.get("created_at") or 0.0), str(e.get("entry_id") or "")),
+            )
+            pruned_ids: list[str] = []
+            projected_bytes = current_bytes
+            for item in ordered:
+                if projected_bytes <= cap:
+                    break
+                eid = str(item.get("entry_id") or "")
+                if not eid:
+                    continue
+                sz = _file_size_or_zero(self.base_dir / self._ENTRIES_DIR / f"{eid}.json")
+                pruned_ids.append(eid)
+                projected_bytes = max(0, projected_bytes - sz)
+            if not dry_run and pruned_ids:
+                for eid in pruned_ids:
+                    unlink_confined(self.base_dir, self._ENTRIES_DIR, f"{eid}.json")
+                    idx.pop(eid, None)
+                self._write_index_unlocked(idx)
+                projected_bytes = _dir_size_bytes(self.base_dir)
+            return {
+                "dry_run": bool(dry_run),
+                "pruned_count": len(pruned_ids),
+                "pruned_entry_ids": pruned_ids,
+                "remaining_bytes": projected_bytes,
+            }
+
 
 # ---------------------------------------------------------------------------
-# StorageBundle & Pure Benchmark Helper
+# RetentionPolicy & StorageBundle
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RetentionPolicy:
+    """保持上限と配信バッファ上限を表す純粋データモデル（後方互換 dict.get 読取）。"""
+
+    retention_days: float = 0.0
+    retention_max_scans: int = 0
+    retention_max_bytes: int = 0
+    ws_queue_limit: int = 256
+    event_history_limit: int = 1000
+    ws_send_timeout_seconds: float = 2.0
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any] | None = None) -> "RetentionPolicy":
+        src = raw if isinstance(raw, Mapping) else {}
+
+        def _nonneg_float(key: str, default: float, *, low: float = 0.0, high: float | None = None) -> float:
+            val = src.get(key, default)
+            if isinstance(val, bool) or val is None or val == "":
+                return default
+            try:
+                num = float(val)
+            except (TypeError, ValueError):
+                return default
+            if not math.isfinite(num) or num < low:
+                return default
+            if high is not None and num > high:
+                return high
+            return num
+
+        def _clamped_int(key: str, default: int, *, low: int = 0, high: int | None = None) -> int:
+            val = src.get(key, default)
+            if isinstance(val, bool) or val is None or val == "":
+                return default
+            try:
+                num = int(val)
+            except (TypeError, ValueError):
+                return default
+            if num < low:
+                return low
+            if high is not None and num > high:
+                return high
+            return num
+
+        return cls(
+            retention_days=_nonneg_float("retention_days", 0.0, low=0.0, high=36500.0),
+            retention_max_scans=_clamped_int("retention_max_scans", 0, low=0, high=100000),
+            retention_max_bytes=_clamped_int("retention_max_bytes", 0, low=0),
+            ws_queue_limit=_clamped_int("ws_queue_limit", 256, low=16, high=4096),
+            event_history_limit=_clamped_int("event_history_limit", 1000, low=100, high=20000),
+            ws_send_timeout_seconds=_nonneg_float("ws_send_timeout_seconds", 2.0, low=0.2, high=30.0),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "retention_days": self.retention_days,
+            "retention_max_scans": self.retention_max_scans,
+            "retention_max_bytes": self.retention_max_bytes,
+            "ws_queue_limit": self.ws_queue_limit,
+            "event_history_limit": self.event_history_limit,
+            "ws_send_timeout_seconds": self.ws_send_timeout_seconds,
+        }
 
 
 @dataclass
@@ -1698,6 +1806,45 @@ class StorageBundle:
             knowledge=FileKnowledgeStore(root / "knowledge_store", read_only=read_only, max_total_bytes=max_total_bytes),
             traffic=FileTrafficStore(root / "traffic_store", read_only=read_only, max_total_bytes=max_total_bytes),
         )
+
+    @classmethod
+    def from_state_paths(
+        cls,
+        *,
+        read_only: bool = False,
+        max_total_bytes: int | None = None,
+        **state_kw: Any,
+    ) -> "StorageBundle":
+        """state_paths.storage_root_dir() に統合された StorageBundle を構築する。"""
+        from wscan.state_paths import storage_root_dir
+
+        return cls.from_base_dir(
+            storage_root_dir(**state_kw),
+            read_only=read_only,
+            max_total_bytes=max_total_bytes,
+        )
+
+    def enforce_retention(
+        self,
+        policy: RetentionPolicy,
+        *,
+        now: float | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """期限切れ削除と総容量上限の整理を一括適用し、削除件数を返す。"""
+        traffic_expired = self.traffic.prune_expired(now=now, dry_run=dry_run)
+        knowledge_expired = self.knowledge.prune_expired(now=now, dry_run=dry_run)
+        traffic_bytes = (
+            self.traffic.prune_to_max_bytes(policy.retention_max_bytes, dry_run=dry_run)
+            if policy.retention_max_bytes > 0
+            else {"dry_run": bool(dry_run), "pruned_count": 0, "pruned_entry_ids": [], "remaining_bytes": _dir_size_bytes(self.traffic.base_dir)}
+        )
+        return {
+            "dry_run": bool(dry_run),
+            "traffic_expired": traffic_expired,
+            "knowledge_expired": knowledge_expired,
+            "traffic_bytes_pruned": traffic_bytes,
+        }
 
 
 def measure_file_backend_profile(
