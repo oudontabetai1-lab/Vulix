@@ -4098,21 +4098,43 @@ class MonitorServer:
                 return candidate.strip()
         return None
 
+    def _is_late_scan_event(self, ev_scan_id: str, ev_run_id: str) -> tuple[bool, str]:
+        """Determine whether an event clearly belongs to a different scan than the active one.
+
+        Compares against ``current_scan_id`` and ``api_scan_id`` consistently; an empty
+        ``current_scan_id`` or a provisional scan id counts as the same scan.
+        """
+        current_sid = str(self.current_scan_id or "").strip()
+        api_sid = str(self.api_scan_id or "").strip()
+        active_sid = current_sid or api_sid
+
+        if ev_run_id and self._scan_run_id:
+            if ev_run_id == self._scan_run_id:
+                return False, active_sid
+            return bool(ev_scan_id), active_sid
+
+        if not ev_scan_id or not current_sid or current_sid.isdigit() or ev_scan_id.isdigit():
+            return False, active_sid
+
+        known_current_ids = {sid for sid in (current_sid, api_sid) if sid}
+        if ev_scan_id in known_current_ids:
+            return False, active_sid
+
+        return True, current_sid
+
     async def emit(self, event_type: str, data: Any = None):
         """Send an event to all connected monitoring clients."""
         # 全イベントの単一の入口。履歴・WS 配信・派生状態（scan_gaps 等）に入る前に、設定済み資格情報の
         # 値を伏せる（ディスク出力と同じ値ベース redaction。画像は素通し）。
         event_data = redact_event_data(data or {})
-        # 遅れて届いた別スキャン/別実行の結果は、サーバー側スキャン記録から元 Assessment を解決して隔離記録する
-        # （解決不能時は他 Assessment や 'default' に入れず unbound として保持する）
+        # 遅れて届いた別スキャン/別実行の結果は、サーバー側スキャン記録から元 Assessment を解決して
+        # 追加記録する（解決不能時は他 Assessment や 'default' に入れず unbound として保持する）。
+        # 通常のスキャン状態更新・スナップショット処理は抑止・短絡しない。
         if event_type in ("finding", "scan_complete") and isinstance(event_data, dict):
             ev_scan_id = str(event_data.get("scan_id") or "").strip()
             ev_run_id = str(event_data.get("run_id") or "").strip()
-            active_scan_id = str(self.current_scan_id or self.api_scan_id or "").strip()
-            if ev_scan_id and active_scan_id and (
-                ev_scan_id != active_scan_id
-                or (ev_run_id and self._scan_run_id and ev_run_id != self._scan_run_id)
-            ):
+            is_late, active_scan_id = self._is_late_scan_event(ev_scan_id, ev_run_id)
+            if is_late:
                 from wscan.workspace_api import _store_for
                 from wscan.workspace_model import principal_digest
                 p_id = principal_digest(self.auth_token)
@@ -4129,7 +4151,6 @@ class MonitorServer:
                     active_principal=p_id,
                     payload={"event_type": event_type, **event_data},
                 )
-                return
         # スキャンが完了したら未解決のレビュー待ちは無効化する。
         # （非serve単発や異常終了で pending が残ったまま再接続→亡霊表示を防ぐ）
         if event_type == "scan_complete":

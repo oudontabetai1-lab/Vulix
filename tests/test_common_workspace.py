@@ -640,6 +640,54 @@ def test_server_scope_nonce_confirmation_downgrade_and_late_result_routing(tmp_p
     }
 
 
+def test_scan_complete_with_empty_current_scan_id_and_provisional_api_scan_id(tmp_path: Path, monkeypatch):
+    import wscan.monitor as monitor_mod
+
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    for provisional_id in ("1766250000", "provisional-run"):
+        server = MonitorServer(port=0, output_dir=str(tmp_path))
+        server.current_scan_id = ""
+        server.api_scan_id = provisional_id
+        server._begin_scan_snapshot()
+        server.api_findings = [{"check_type": "xss", "verified": True}]
+
+        asyncio.run(server.emit("scan_complete", {
+            "total_findings": 1,
+            "report_path": "output/20261221_040000/report.html",
+            "scan_id": "20261221_040000",
+            "findings": server.api_findings,
+        }))
+
+        assert server.api_scan_status == "done"
+        assert server._scan_complete_data["scan_id"] == "20261221_040000"
+        assert server._scan_complete_data["status"] == "done"
+
+        client = TestClient(server.app)
+        with client.websocket_connect("/ws") as ws:
+            snapshot = ws.receive_json()
+        assert snapshot["data"]["status"] == "done"
+        assert snapshot["data"]["complete"]["scan_id"] == "20261221_040000"
+        assert snapshot["data"]["complete"]["report_path"] == "output/20261221_040000/report.html"
+
+        desc = client.get("/api/v1/workspace/descriptor?assessment_id=default&scan_id=20261221_040000").json()
+        assert desc["origin_results"] == []
+        assert desc["unbound_origin_summary"] == {"count": 0, "reason": ""}
+
+    # current_scan_id と provisional api_scan_id の両方が設定されている場合でも同一スキャン扱いで通常処理を通す
+    server2 = MonitorServer(port=0, output_dir=str(tmp_path))
+    server2.current_scan_id = "20261221_040001"
+    server2.api_scan_id = "1766250001"
+    server2._begin_scan_snapshot()
+    asyncio.run(server2.emit("scan_complete", {
+        "total_findings": 0,
+        "report_path": "output/20261221_040001/report.html",
+        "scan_id": "1766250001",
+        "findings": [],
+    }))
+    assert server2.api_scan_status == "done"
+    assert server2._scan_complete_data["scan_id"] == "1766250001"
+
+
 def test_real_migration_sources_apply_rollback_and_view_state_bounds(tmp_path: Path, monkeypatch):
     import wscan.monitor as monitor_mod
 
