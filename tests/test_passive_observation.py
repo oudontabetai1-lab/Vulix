@@ -753,8 +753,13 @@ def test_proxy_and_manual_adapter_helpers():
 def test_scan_engine_pipeline_is_isolated_from_monitor_pipeline(tmp_path: Path):
     """Scan pipeline lifecycle must not reset the Monitor/Manual inspection pipeline."""
     from wscan.engine import ScanEngine
+    from dataclasses import replace
+    from wscan.passive_observation import PassiveObservationPipeline
+    from wscan.manual_crawl import ManualCrawlSession
 
     mon = MonitorServer()
+    manual = ManualCrawlSession()
+    manual.observation_pipeline = PassiveObservationPipeline(replace(mon.observation_pipeline.config, enabled=True))
     out1 = tmp_path / "scan1"
     engine1 = ScanEngine(
         "https://app.example.test",
@@ -766,6 +771,7 @@ def test_scan_engine_pipeline_is_isolated_from_monitor_pipeline(tmp_path: Path):
         llm_provider="none",
     )
     assert engine1.observation_pipeline is not mon.observation_pipeline
+    assert manual.observation_pipeline is not engine1.observation_pipeline
     assert engine1._browser.network.observation_pipeline is engine1.observation_pipeline
     assert engine1.request_logger.observation_pipeline is engine1.observation_pipeline
 
@@ -794,7 +800,26 @@ def test_scan_engine_pipeline_is_isolated_from_monitor_pipeline(tmp_path: Path):
     )
     assert engine2.observation_pipeline is None
     assert engine1.observation_pipeline.config.enabled is True
+    assert manual.observation_pipeline.config.enabled is True
     assert mon.observation_pipeline.config.enabled is False
+
+
+def test_action_id_survives_envelope_and_audit_compaction():
+    from wscan.passive_observation import build_observation_envelope, compact_envelope_for_audit_log, from_network_capture_pair
+
+    action_id = "act_" + "a" * 32
+    envelope = build_observation_envelope({
+        "source": "manual_browser", "event_kind": "http_exchange",
+        "url": "https://app.example.test/", "action_id": action_id,
+    })
+    assert envelope["action_id"] == action_id
+    assert compact_envelope_for_audit_log(envelope)["action_id"] == action_id
+    pair_raw = from_network_capture_pair({"action_id": action_id, "request": {"url": "https://app.example.test/"}, "response": {}})
+    assert build_observation_envelope(pair_raw)["action_id"] == action_id
+    invalid = build_observation_envelope({
+        "source": "manual_browser", "url": "https://app.example.test/", "action_id": "secret",
+    })
+    assert invalid["action_id"] == ""
 
 
 def test_network_capture_authentication_active_omitted_without_false_alert(tmp_path: Path):

@@ -860,6 +860,10 @@ class BrowserManager:
         from .browser_session import BrowserSession
         self.browser_session = BrowserSession(actor="scanner", mode="scan")
         self.browser_session.set_scope({"target_url": target_url})
+        from .runtime_scope_guard import ScopePolicy
+        self.browser_session.scope_policy = ScopePolicy(
+            target_urls=(target_url,) if target_url else (),
+        )
         self.headless = headless
         self.timeout = timeout * 1000  # ms
         self.monitor = monitor
@@ -2690,6 +2694,8 @@ class BrowserManager:
         safe_values: Optional[dict] = None,
     ) -> tuple[str, dict]:
         """Fill a form field with payload and submit. Returns (page_source, network_pair)."""
+        from .browser_session import begin_action, end_action
+        begin_action(self.browser_session, "submit", field_name)
         self.reset_dialog()
         self.network.clear()
         source, pair, meta, reqs_sent = await self._fill_and_submit_form_once(
@@ -2706,7 +2712,9 @@ class BrowserManager:
             bypass_source, bypass_pair, _, _ = await self._fill_and_submit_form_once(
                 form_index, field_name, payload, safe_values, bypass_validation=True
             )
+            end_action(self.browser_session)
             return bypass_source, bypass_pair
+        end_action(self.browser_session)
         return source, pair
 
     async def fill_and_submit_form_multi(

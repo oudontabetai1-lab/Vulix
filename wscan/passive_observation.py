@@ -1109,6 +1109,9 @@ def build_observation_envelope(
     )
     source = normalize_source(raw_event.get("source") or raw_event.get("transport") or raw_event.get("origin"))
     actor = str(raw_event.get("actor") or ("human" if source == "manual_browser" else source) or "unknown").strip()
+    action_id = str(raw_event.get("action_id") or "")
+    if not re.fullmatch(r"act_[0-9a-f]{32}", action_id):
+        action_id = ""
     event_kind = str(raw_event.get("event_kind") or "http_exchange").strip()
     is_auth_masked = bool(raw_event.get("_authentication") or raw_event.get("authentication_active"))
 
@@ -1390,6 +1393,7 @@ def build_observation_envelope(
         "scope": scope_info,
         "scan_id": eff_scan_id,
         "session_id": eff_session_id,
+        "action_id": action_id,
         "captured_at": captured_at,
         "captured_at_iso": captured_at_iso,
         "tls_policy": describe_tls_policy(tls_config),
@@ -1454,6 +1458,7 @@ def from_network_capture_pair(
         "event_kind": "http_exchange",
         "scan_id": scan_id,
         "session_id": session_id,
+        "action_id": str(pair.get("action_id", "")),
         "method": req.get("method", "GET"),
         "url": req.get("url") or resp.get("url") or "",
         "request_headers": req.get("headers") or {},
@@ -1547,6 +1552,7 @@ def compact_envelope_for_audit_log(envelope: Mapping[str, Any]) -> dict[str, Any
         "scope": envelope.get("scope", {}),
         "scan_id": envelope.get("scan_id", ""),
         "session_id": envelope.get("session_id", ""),
+        "action_id": envelope.get("action_id", ""),
         "captured_at": envelope.get("captured_at", 0.0),
         "captured_at_iso": envelope.get("captured_at_iso", ""),
         "tls_policy": envelope.get("tls_policy", {}),
