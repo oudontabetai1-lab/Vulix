@@ -193,7 +193,8 @@ async def test_denial_precedes_budget_and_empty_budget_never_visits():
         await adapter.run(["https://example.test/a"])
         assert boundary.budget.used_requests == 0
         boundary.budget.consume_request()
-        adapter.approved = True
+        adapter = HttpCrawlerAdapter(client=client, approved=True, boundary=boundary,
+            in_scope=lambda _: True, permission=lambda *args: True)
         await adapter.run(["https://example.test/a", "https://example.test/b"])
         assert adapter.state.stopped_reason == "budget_exhausted"
         assert not adapter.state.visited
@@ -303,3 +304,77 @@ async def test_manual_pipeline_observation_skips_send_automatically():
             in_scope=lambda _: True, permission=lambda *args: True, pipeline=pipeline)
         await adapter.run(["https://example.test/a"])
         assert adapter.state.visited == {"https://example.test/a"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,method,status,observed", [
+    ("navigation", "GET", None, True),
+    ("http_exchange", "GET", None, True),
+    ("http_exchange", "GET", 200, True),
+    ("http_exchange", "GET", 500, False),
+    ("http_exchange", "POST", 200, False),
+    ("browser_action", "GET", 200, True),
+    ("browser_action", "GET", None, False),
+])
+async def test_real_manual_events_do_not_replay(kind, method, status, observed):
+    from wscan.passive_observation import PassiveObservationPipeline, ObservationConfig, from_manual_crawl_event
+    pipeline = PassiveObservationPipeline(ObservationConfig.from_mapping({
+        "enabled": True, "target_urls": ["https://example.test"], "sources": ["manual_browser"]}))
+    pipeline.process_one(from_manual_crawl_event(event_kind=kind, url="https://example.test/a",
+        method=method, status=status, action_type="click" if kind == "browser_action" else ""))
+    calls = []
+    async def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(200)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        adapter = HttpCrawlerAdapter(client=client, approved=True, boundary=make_boundary(),
+            in_scope=lambda _: True, permission=lambda *args: True, pipeline=pipeline)
+        await adapter.run(["https://example.test/a"])
+    assert calls == ([] if observed else ["/a"])
+
+
+@pytest.mark.asyncio
+async def test_manual_skip_paginates_past_500_envelopes():
+    from wscan.passive_observation import PassiveObservationPipeline, ObservationConfig, from_manual_crawl_event
+    pipeline = PassiveObservationPipeline(ObservationConfig.from_mapping({
+        "enabled": True, "target_urls": ["https://example.test"], "sources": ["manual_browser"]}))
+    for index in range(501):
+        pipeline.process_one(from_manual_crawl_event(event_kind="navigation",
+            url=f"https://example.test/page/{index}"))
+    calls = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: calls.append(r) or httpx.Response(200))) as client:
+        adapter = HttpCrawlerAdapter(client=client, approved=True, boundary=make_boundary(),
+            in_scope=lambda _: True, permission=lambda *args: True, pipeline=pipeline)
+        await adapter.run(["https://example.test/page/500"])
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_excluded_links_stay_excluded_after_discovery_and_restore():
+    from wscan.exploration_adapters import CrawlState
+    calls = []
+    async def handler(request):
+        calls.append(request.url.path)
+        if request.url.path == "/redir":
+            return httpx.Response(302, headers={"location": "https://elsewhere.test/"})
+        return httpx.Response(200, text='<a href="/redir">excluded</a>')
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        adapter = HttpCrawlerAdapter(client=client, approved=True, boundary=make_boundary(),
+            in_scope=lambda u: u.startswith("https://example.test/"), permission=lambda *args: True)
+        await adapter.run(["https://example.test/redir", "https://example.test/page"])
+        assert calls == ["/redir", "/page"]
+        restored = CrawlState.restore(adapter.state.checkpoint())
+        assert restored.excluded == {"https://example.test/redir"}
+        await adapter.run(["https://example.test/redir"], state=restored)
+        assert calls == ["/redir", "/page"]
+
+
+@pytest.mark.asyncio
+async def test_redacted_word_is_a_valid_url_but_placeholders_are_denied():
+    calls = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: calls.append(r.url.path) or httpx.Response(200))) as client:
+        adapter = HttpCrawlerAdapter(client=client, approved=True, boundary=make_boundary(),
+            in_scope=lambda _: True, permission=lambda *args: True)
+        await adapter.run(["https://example.test/redacted-report", "https://example.test/<redacted>",
+                           "https://example.test/%3Credacted%3E"])
+    assert calls == ["/redacted-report"]

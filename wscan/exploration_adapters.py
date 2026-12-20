@@ -58,21 +58,25 @@ class CrawlState:
     visited: set[str] = field(default_factory=set)
     stopped_reason: str = ""
     failures: int = 0
+    excluded: set[str] = field(default_factory=set)
 
     def __post_init__(self):
         self.pending = [_canonical_url(x) for x in self.pending if _canonical_url(x)]
         self.visited = {_canonical_url(x) for x in self.visited if _canonical_url(x)}
+        self.excluded = {_canonical_url(x) for x in self.excluded if _canonical_url(x)}
         self.stopped_reason = redact_text(redact_url(self.stopped_reason))[:256]
 
     def checkpoint(self) -> dict[str, Any]:
         return {"pending": [redact_url(x) for x in self.pending], "visited": sorted(redact_url(x) for x in self.visited),
-                "stopped_reason": self.stopped_reason, "failures": self.failures}
+                "stopped_reason": self.stopped_reason, "failures": self.failures,
+                "excluded": sorted(redact_url(x) for x in self.excluded)}
 
     @classmethod
     def restore(cls, value: Mapping[str, Any]) -> "CrawlState":
         return cls([_canonical_url(str(x)) for x in value.get("pending", []) if _canonical_url(str(x))],
                    {_canonical_url(str(x)) for x in value.get("visited", []) if _canonical_url(str(x))},
-                   str(value.get("stopped_reason") or ""), max(0, int(value.get("failures", 0))))
+                   str(value.get("stopped_reason") or ""), max(0, int(value.get("failures", 0))),
+                   {_canonical_url(str(x)) for x in value.get("excluded", []) if _canonical_url(str(x))})
 
 
 def _safe_value(value):
@@ -154,7 +158,8 @@ class HttpCrawlerAdapter:
         reason = reason or ("request_body_forbidden" if body else "")
         reason = reason or ("cross_origin_redirect" if origin and not same_origin(origin, url) else "")
         reason = reason or ("signout_url_forbidden" if is_signout_url(url) else "")
-        reason = reason or ("sensitive_url_requires_reselection" if redact_url(url) != url or "redacted" in url.lower() else "")
+        reason = reason or ("sensitive_url_requires_reselection" if redact_url(url) != url or
+                            any(marker in url.lower() for marker in ("<redacted>", "%3credacted%3e")) else "")
         reason = reason or self._session_reason()
         if not reason and (self.boundary is None or self.boundary.profile_name != "exploration_only"):
             reason = "exploration_profile_required"
@@ -188,8 +193,31 @@ class HttpCrawlerAdapter:
         found = discover_candidates(pages=[{"url": url, "body": body, "source": self.adapter}])
         self.candidates = merge_candidates([vars(x) for x in self.candidates], [vars(x) for x in found])
         for candidate in found:
-            if candidate.url not in self.state.visited and candidate.url not in self.state.pending:
+            if (candidate.url not in self.state.visited and candidate.url not in self.state.pending
+                    and candidate.url not in self.state.excluded):
                 self.state.pending.append(candidate.url)
+
+    def _manually_observed(self, url):
+        if self.pipeline is None:
+            return False
+        offset = 0
+        while True:
+            events = self.pipeline.list_envelopes(limit=500, offset=offset)
+            for event in events:
+                http = event.get("http") or {}
+                if event.get("source") != "manual_browser" or _canonical_url(http.get("url", "")) != url:
+                    continue
+                status = http.get("status")
+                successful = isinstance(status, int) and 200 <= status < 300
+                kind = event.get("event_kind")
+                if (kind == "navigation" or
+                        (kind == "http_exchange" and http.get("method", "").upper() == "GET"
+                         and (status is None or successful)) or
+                        (kind == "browser_action" and (http.get("dom_preview") or successful))):
+                    return True
+            if len(events) < 500:
+                return False
+            offset += len(events)
 
     async def _exchange(self, url):
         original = url
@@ -229,9 +257,11 @@ class HttpCrawlerAdapter:
                                   if row.get("observed") and row.get("url"))
         for url in urls:
             safe = _canonical_url(url)
-            if safe and safe not in self.state.visited and safe not in self.state.pending:
+            if (safe and safe not in self.state.visited and safe not in self.state.pending
+                    and safe not in self.state.excluded):
                 if redact_url(str(url)) != str(url):
                     self._deny(str(url), "sensitive_url_requires_reselection")
+                    self.state.excluded.add(safe)
                 else:
                     self.state.pending.append(safe)
         budget = self.boundary.budget if self.boundary else None
@@ -256,14 +286,9 @@ class HttpCrawlerAdapter:
                     self.state.stopped_reason = reason
                     break
                 url = self.state.pending[0]
-                if self.pipeline is not None:
-                    for event in self.pipeline.list_envelopes(limit=10000):
-                        if (event.get("source") == "manual_browser" and event.get("event_kind") == "browser_action"
-                                and (event.get("http", {}).get("dom_preview") or
-                                     200 <= (event.get("http", {}).get("status") or 0) < 300)
-                                and _canonical_url(event.get("http", {}).get("url", "")) == url):
-                            self.state.visited.add(url)
-                if url in self.state.visited:
+                if self._manually_observed(url):
+                    self.state.visited.add(url)
+                if url in self.state.visited or url in self.state.excluded:
                     self.state.pending.pop(0)
                     continue
                 try:
@@ -279,6 +304,7 @@ class HttpCrawlerAdapter:
                 except _Stopped as exc:
                     if self.state.stopped_reason:
                         break
+                    self.state.excluded.add(url)
                     self.state.pending.pop(0)
                     continue
                 except Exception as exc:
@@ -324,6 +350,7 @@ class BrowserCrawlerAdapter(HttpCrawlerAdapter):
         self.browser = browser
         self.context = None
         self._route_failure = ""
+        self._transport_failure = ""
 
     async def _prepare(self):
         session = self.browser_session
@@ -361,6 +388,7 @@ class BrowserCrawlerAdapter(HttpCrawlerAdapter):
     async def _route(self, route):
         request = route.request
         url, original = request.url, request.url
+        is_document = request.resource_type == "document"
         try:
             for hop in range(6):
                 self._guard(url, request.method, request.post_data or "", headers=request.headers, origin=original if hop else "", consume=False)
@@ -389,13 +417,16 @@ class BrowserCrawlerAdapter(HttpCrawlerAdapter):
                 await route.fulfill(response=response)
                 return
         except _Stopped as exc:
-            self._route_failure = str(exc)
+            if is_document:
+                self._route_failure = str(exc)
             if not self.events or self.events[-1].kind != "excluded" or self.events[-1].error != str(exc):
                 self._deny(url, str(exc))
             await route.abort()
         except Exception:
-            self._route_failure = "request_guard_failed"
-            self._deny(url, self._route_failure)
+            if is_document:
+                self._transport_failure = "request_guard_failed"
+            else:
+                self._emit("failed", url, error="request_guard_failed")
             await route.abort()
 
     def _session_reason_or_raise(self):
@@ -417,16 +448,21 @@ class BrowserCrawlerAdapter(HttpCrawlerAdapter):
         self._guard(url, consume=False)
         self._document_url = url
         self._route_failure = ""
+        self._transport_failure = ""
         begin_action(self.browser_session, "navigate", url)
         try:
             ok = await self.browser.navigate(url, retries=0)
             if self.state.stopped_reason:
                 raise _Stopped(self.state.stopped_reason)
+            if self._transport_failure:
+                raise RuntimeError(self._transport_failure)
             if not ok:
                 status = getattr(self.browser, "last_navigation_status", None)
                 if status == 429:
                     self.state.stopped_reason = "http_429"
                     raise _Stopped("http_429")
+                if status is not None and status >= 400:
+                    raise RuntimeError("navigation_failed")
                 if self._route_failure:
                     # abort のエラーページが次の goto を中断しないよう破棄する。
                     old_page = self.browser.page
@@ -447,12 +483,12 @@ class BrowserCrawlerAdapter(HttpCrawlerAdapter):
                     raise _Stopped(self.state.stopped_reason)
                 self._session_reason_or_raise()
                 self._guard(url, consume=False)
-                if not self.boundary.budget.consume_step():
-                    self.state.stopped_reason = "budget_exhausted"
-                    raise _Stopped("budget_exhausted")
                 control = controls.nth(index)
                 if not await control.is_visible():
                     continue
+                if not self.boundary.budget.consume_step():
+                    self.state.stopped_reason = "budget_exhausted"
+                    raise _Stopped("budget_exhausted")
                 await control.click(timeout=1000)
                 await self.browser.settle_spa()
                 await self._snapshot(effective_url, f"control:{index}")

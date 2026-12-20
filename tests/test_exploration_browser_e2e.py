@@ -35,6 +35,10 @@ def servers():
                         self.end_headers()
                         return
                     body = '<a href="/linked">next</a>'
+                    if self.path == '/failure':
+                        body += f'<img src="http://127.0.0.1:{servers[1].server_port}/forbidden">'
+                    if self.path == '/hidden':
+                        body = '<button hidden type="button" role="tab">hidden tab</button>'
                     if self.path == '/spa':
                         other = f'http://127.0.0.1:{servers[1].server_port}'
                         body += f'''<img src="{other}/pixel"><img src="/asset-redir"><script>
@@ -48,7 +52,7 @@ def servers():
                         <button type="button" aria-haspopup="menu" onclick="document.querySelector('#menu').hidden=false">Menu</button>
                         <dialog>dialog state</dialog><div id="menu" hidden>menu state</div>
                         <div id="view">initial</div>'''
-                    self.send_response(401 if self.path == '/expired' else 200)
+                    self.send_response(500 if self.path == '/failure' else 401 if self.path == '/expired' else 200)
                     self.send_header('Content-Type', 'text/html')
                     self.end_headers()
                     self.wfile.write(body.encode())
@@ -180,5 +184,65 @@ async def test_browser_expiry_hands_off_and_retains_pending(servers):
         assert [path for _, path, _ in hits[0]] == ['/expired']
         assert boundary.budget.running_workers == 0
         assert browser.browser_session.operation_owner == ''
+    finally:
+        await browser.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.environ.get('WSCAN_E2E') != '1', reason='WSCAN_E2E=1 required')
+@pytest.mark.parametrize('failure', ['connection_refused', 'server_error'])
+async def test_browser_transport_and_500_failures_keep_pending(servers, failure):
+    import socket
+    from wscan.browser import BrowserManager
+    bases, hits = servers
+    # listen しない予約済み port で接続拒否を決定論的に作る。
+    with socket.socket() as reserved:
+        reserved.bind(('127.0.0.1', 0))
+        base = f'http://127.0.0.1:{reserved.getsockname()[1]}' if failure == 'connection_refused' else bases[0]
+        urls = [base + '/failure', base + '/later']
+        browser = BrowserManager(headless=True, target_url=base)
+        boundary = boundary_for(base)
+        try:
+            await browser.init()
+            browser.browser_session.permission_boundary = boundary
+            adapter = BrowserCrawlerAdapter(browser=browser, approved=True, boundary=boundary,
+                selected_session_id=browser.browser_session.session_id, authenticated=True,
+                in_scope=lambda u: u.startswith(base + '/'), permission=lambda *args: True,
+                failure_limit=1)
+            events = await adapter.run(urls)
+            assert adapter.state.failures == 1
+            assert adapter.state.stopped_reason == 'failure_limit'
+            assert adapter.state.pending == urls
+            assert not adapter.state.visited
+            assert any(e.kind == 'failed' and e.url == urls[0] for e in events)
+            assert not any(e.kind == 'excluded' and e.url == urls[0] for e in events)
+            assert not any(path == '/later' for _, path, _ in hits[0])
+            assert hits[1] == []
+            assert boundary.budget.running_workers == 0
+        finally:
+            await browser.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.environ.get('WSCAN_E2E') != '1', reason='WSCAN_E2E=1 required')
+async def test_hidden_controls_do_not_consume_step_budget(servers):
+    from wscan.browser import BrowserManager
+    bases, _ = servers
+    base = bases[0]
+    browser = BrowserManager(headless=True, target_url=base)
+    boundary = PermissionBoundary('exploration_only', feature_enabled=True,
+        scope_policy=ScopePolicy(target_urls=(base,)),
+        budget=BoundaryBudget(max_steps=1, request_interval=0))
+    try:
+        await browser.init()
+        browser.browser_session.permission_boundary = boundary
+        adapter = BrowserCrawlerAdapter(browser=browser, approved=True, boundary=boundary,
+            selected_session_id=browser.browser_session.session_id, authenticated=True,
+            in_scope=lambda u: u.startswith(base + '/'), permission=lambda *args: True)
+        await adapter.run([base + '/hidden'])
+        assert adapter.state.visited == {base + '/hidden'}
+        assert adapter.state.pending == []
+        assert adapter.state.stopped_reason == ''
+        assert boundary.budget.used_steps == 1
     finally:
         await browser.close()

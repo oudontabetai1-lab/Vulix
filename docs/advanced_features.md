@@ -30,6 +30,9 @@ WebSocket、POST、本文付きリクエスト、scope 外や別 origin への r
 
 同一 URL の画面状態を区別し、DOM と既発生通信を関連付けて保存します。
 `run(..., observed=...)` に実観測済みページ（`observed=True`）を渡すと再送しません。
+手動観測 pipeline にある navigation、GET 通信、取得済み画面も自動で照合します。
+policy で除外された URL は checkpoint の `excluded` に保存し、リンクの再発見でも
+再送しません。再承認後に再評価する場合は、新しい `CrawlState` を渡します。
 機密情報を含む URL は状態へ保存する前に伏せ字化し、実行には再選択を要求します。
 
 | ID | 機能名 | 実装ファイル | 状態 |
