@@ -203,3 +203,129 @@ def test_context_chat_turn_that_cannot_be_stored_is_not_reported_ok(tmp_path, mo
             assert response.status_code >= 400, response.text
     asyncio.run(exercise())
 
+
+def test_no_archive_sized_file_io_on_event_loop_thread(tmp_path, monkeypatch):
+    """Dynamic guard: trace file IO on the loop thread while the main routes run.
+
+    Complements the name-based AST guard: it also catches indirect helpers, open()-based
+    reads and store calls. Only paths under the synthetic archive/state are judged, so
+    bounded packaged files (templates, catalogs) stay out of scope.
+    """
+    import builtins
+    import io
+    import os
+    import shutil
+    import threading
+    import traceback
+    import wscan.monitor as module
+    from wscan.context_chat import ContextChatStore, ContextScope
+
+    state = tmp_path / "state"
+    state.mkdir()
+    monkeypatch.setenv("WSCAN_STATE_DIR", str(state))
+    monkeypatch.setattr(module, "OUTPUT_BASE", tmp_path)
+    evidence = json.dumps({"status": "done", "target": "http://example.invalid", "findings": [
+        {"severity": "info", "check": "xss", "url": f"http://example.invalid/{i}", "evidence": "x" * 100,
+         "title": f"t{i}"} for i in range(1500)]})
+    row = json.dumps({"method": "GET", "url": "http://example.invalid/", "status": 200}) + "\n"
+    for sid in ("0", "1", "active"):
+        directory = tmp_path / sid
+        directory.mkdir()
+        (directory / "evidence.json").write_text(evidence)
+        (directory / "http_requests.jsonl").write_text(row * 20_000)
+        (directory / "report.html").write_text("<html></html>")
+    monitor = MonitorServer(output_dir=tmp_path / "active", auth_token="tok")
+    monitor.current_scan_id = monitor.api_scan_id = "active"
+    # A conversation above the read threshold, so Context Chat store calls are visible.
+    scope = ContextScope(assessment_id="default", scan_id="0")
+    store = monitor._get_context_chat_store()
+    conv_id = store.create_conversation(scope, title="t")["id"]
+    for i in range(6):
+        store.append_turn(conv_id, scope, user_message={"role": "user", "content": "q"},
+                          assistant_message={"role": "assistant", "content": "a" * 4000})
+
+    THRESHOLD = 16 * 1024
+    roots = (str(tmp_path),)
+    loop_tid = threading.get_ident()
+    state_box = {"route": "", "on": False}
+    violations = []
+
+    def judge(kind, path, size=None):
+        if not state_box["on"] or threading.get_ident() != loop_tid:
+            return
+        if not isinstance(path, (str, os.PathLike)) or not str(path).startswith(roots):
+            return
+        if kind == "read" and (size or 0) < THRESHOLD:
+            return
+        site = [f"{os.path.basename(f.filename)}:{f.lineno}" for f in traceback.extract_stack()
+                if "/wscan/" in f.filename or f.filename.endswith("main.py")][-2:]
+        violations.append((state_box["route"], kind, str(path), size, site))
+
+    real_open = io.open
+
+    def traced_open(file, mode="r", *args, **kwargs):
+        if isinstance(file, (str, os.PathLike)) and "r" in mode and "+" not in mode:
+            try:
+                judge("read", file, os.path.getsize(file))
+            except OSError:
+                pass
+        return real_open(file, mode, *args, **kwargs)
+
+    def wrap(fn, kind):
+        def traced(path=".", *args, **kwargs):
+            judge(kind, path)
+            return fn(path, *args, **kwargs)
+        return traced
+
+    monkeypatch.setattr(io, "open", traced_open)
+    monkeypatch.setattr(builtins, "open", traced_open)
+    monkeypatch.setattr(os, "scandir", wrap(os.scandir, "dir"))
+    monkeypatch.setattr(os, "listdir", wrap(os.listdir, "dir"))
+    monkeypatch.setattr(os, "walk", wrap(os.walk, "dir"))
+    monkeypatch.setattr(shutil, "rmtree", wrap(shutil.rmtree, "rmtree"))
+    import pathlib
+    for attr in ("glob", "rglob", "iterdir"):
+        def path_wrap(original):
+            def traced(self, *args, **kwargs):
+                judge("dir", self)
+                return original(self, *args, **kwargs)
+            return traced
+        monkeypatch.setattr(pathlib.Path, attr, path_wrap(getattr(pathlib.Path, attr)))
+
+    gets = ["/api/v1/scans", "/api/v1/audit", "/api/v1/settings/retention", "/api/v1/scan/findings",
+            "/api/v1/scan/results", "/api/v1/scan/report", "/api/v1/context-chat/status",
+            "/api/v1/workspace/descriptor"]
+    for sid in ("active", "0", "1"):
+        for name in ("crawl-graph", "knowledge-view", "task-view", "dual-graph", "traffic", "advisor-cards"):
+            gets += [f"/api/v1/scans/{sid}/{name}", f"/api/v1/scan/{name}?scan_id={sid}"]
+        gets += [f"/api/v1/scans/{sid}/{name}" for name in ("download", "diff", "findings", "preflight")]
+        gets += [f"/api/v1/context-chat/catalog?scan_id={sid}", f"/api/v1/context-chat/conversations?scan_id={sid}",
+                 f"/reports/{sid}/report.html"]
+    query = "?assessment_id=default&scan_id=0"
+    calls = [("GET", url, None) for url in gets] + [
+        ("GET", f"/api/v1/context-chat/conversations{query}", None),
+        ("GET", f"/api/v1/context-chat/conversations/{conv_id}{query}", None),
+        ("GET", f"/api/v1/context-chat/conversations/{conv_id}/export{query}", None),
+        ("PUT", f"/api/v1/context-chat/conversations/{conv_id}/context{query}",
+         {"assessment_id": "default", "scan_id": "0", "attached_items": []}),
+        ("POST", f"/api/v1/context-chat/conversations/{conv_id}/messages{query}",
+         {"assessment_id": "default", "scan_id": "0", "message": "q", "question": "q"}),
+        ("POST", "/api/v1/workspace/transition", {"requested_profile_change": "normal"}),
+        ("POST", "/api/v1/projects/p/assessments/a/memory", {"kind": "note", "text": "x"}),
+        ("POST", "/api/v1/scans/prune", None),
+        ("DELETE", f"/api/v1/context-chat/conversations/{conv_id}{query}", None),
+        ("DELETE", "/api/v1/scans/1", None),
+    ]
+
+    async def exercise():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=monitor.app), base_url="http://test",
+                                     headers={"Authorization": "Bearer tok"}) as api:
+            for method, url, body in calls:
+                state_box.update(route=f"{method} {url}", on=True)
+                try:
+                    response = await asyncio.wait_for(api.request(method, url, json=body), 30)
+                    assert response.status_code < 500, (method, url, response.status_code, response.text[:200])
+                finally:
+                    state_box["on"] = False
+    asyncio.run(exercise())
+    assert not violations, violations[:8]
