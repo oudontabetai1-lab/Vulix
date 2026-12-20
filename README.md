@@ -42,6 +42,9 @@ Vulix のモジュール入口では `python -m vulix explore URL` を `scan` �
 | ドキュメント | 内容 |
 | --- | --- |
 | [ダッシュボード利用ガイド](docs/dashboard_usage_ja.md) | 画面操作をスクリーンショット付きで説明 |
+| [探索専用・Advisor・共通ワークスペース 導入・運用ガイド](docs/exploration-and-advisor-guide_ja.md) | 権限境界、探索 4 方式、常時受動観測、LLM ポリシー・予算、旧モード互換移行、ローカル fixture 検証 |
+| [探索専用プロファイルと権限境界 ADR](docs/exploration-permission-boundary-adr.md) | `exploration_only` / `advisor` の権限マトリクスと fail-closed 設計 |
+| [Advisor カード](docs/advisor-cards.md) / [検査メモリ API](docs/assessment-memory.md) | 証跡ベースの提案カードと Project > Assessment > Scan 単位の検査メモリ |
 | [UI アーキテクチャ](docs/ui_architecture_ja.md) | /app シェルのモジュール構造、API/WebSocket契約、設定優先順位 |
 | [Evidence completion](docs/evidence-completion.md) | 通常スキャンでの証拠完了状態と計測範囲 |
 | [実検査運用ガイド](docs/operation_guide_ja.md) | 認証、スコープ、検査強度、証跡、再検査 |
@@ -60,6 +63,17 @@ Vulix のモジュール入口では `python -m vulix explore URL` を `scan` �
 | Hybrid | ダッシュボードの「ハイブリッド」タブ | 確実性と独自性の中間 | Agent Finding と決定論 Finding を出自ラベル付きで併記 | SPA、複雑な認証導線、探索範囲と再現性を両方取りたい場合 |
 
 通常モードでは、LLM が利用できなくても既定・コミュニティ・決定論的変異ペイロードと静的修正テンプレートへフォールバックできます。Agent モードは LLM 自体が操作主体なので、対応プロバイダーと `browser-use` が必要です。
+
+### 共通ワークスペース・探索専用プロファイル・読取専用 Advisor
+
+`/app` の共通ワークスペースでは、同一 Assessment 内で **作業ビュー（観測 `observe` / 探索 `explore` / 検査 `inspect` / レビュー `review`）** と **支援方式（手動 `manual` / ルールベース `rule_based` / AI 支援 `ai_assisted`）** を独立して選択します。
+
+- **権限分離と非加算**: ビュー移動や支援方式の切替だけでは開始・再開・再送・権限変更は起きません。`features.exploration_only_profile`（既定 `false`、opt-in）を有効にした探索専用プロファイル（`exploration_only`）は許可範囲内の読取通信（`GET` / `HEAD` / `OPTIONS`）のみ許可し、状態変更・不明操作・能動スキャナ起動・自動ログイン（認証ブートストラップ）を境界で拒否します。
+- **探索 4 方式と LLM なし動作**: 探索開始面から **HTTP Crawler**・**決定論的 Browser Crawler**・**LLM Browser Agent**・**手動観測** を個別または併用で開始・停止できます。手動観測のみなら対象への追加通信は 0 件で、LLM 無効時も決定論的な 3 方式を利用できます。外部 Crawler バイナリは必須依存ではありません。
+- **常時受動観測と読取専用 Advisor**: 常時受動観測（`features.passive_observation`、既定 `false`）は追加通信なしの純粋受動記録です。Advisor パネル・コンテキストチャット・提案カード・通知はすべてローカル証跡の読取専用（対象通信ゼロ）であり、能動検査の開始は人間の明示操作として分離されています。
+- **既存 Normal / Agent / Hybrid 互換**: `hybrid` は新規ワークスペースの支援方式選択肢から外れていますが、従来の Normal / Agent / Hybrid の設定・履歴・出自・タブはそのまま維持され、ヘッダーの「旧モード移行」から非破壊のプレビュー・表示状態のみ適用・切り戻しが可能です。
+
+設定手順・4 方式の詳細・LLM 予算/機密最小化・データ保持/削除・ローカル fixture 検証手順は [探索専用・Advisor・共通ワークスペース 導入・運用ガイド](docs/exploration-and-advisor-guide_ja.md) を参照してください。
 
 通常層の確実性を保ちながら SPA の非同期 API を取りこぼさないため、Angular / React / Next.js / Vue / Nuxt の固有マーカー（本番ビルドの `self.__next_f`・`__NUXT_DATA__`・React SSR/RSC コメントマーカーや、空のマウント要素＋アプリバンドルの本番シェルを含む）を初回ページで検出すると SPA クロールを自動有効化します（既定 ON）。マウントに内容がある静的サイトや無関係な単発 script（analytics 等）では有効化せず、不要なクリック探索を避けます。フレームワーク固有のマーカーを一切出さない完全クライアント描画ページは自動判定できないため、その場合は `--spa-crawl` を明示してください。自動判定を使わない場合は `--no-auto-spa` を指定します（`batch` では `global.auto_spa_crawl: false`）。 自動有効化時のクリック探索と観測 JSON body（POST/PUT/PATCH）の攻撃再送は状態変更（削除/送信/管理操作）を起こしうるため既定では read-only（settle＋観測 GET/XHR の harvest のみ）で、クリックによるルート探索と非GET body 注入は明示 `--spa-crawl` か `--allow-state-changing-probes` を指定したときだけ行います。
 
@@ -542,6 +556,7 @@ python3 main.py scan URL [URL ...] [options]
 | `--spa-crawl` | `false` | SPA を検査（動的ルート探索＋描画確定待ち＋観測した GET API/XHR を攻撃対象化） |
 | `--no-auto-spa` | SPA 自動有効化有効 | フレームワーク固有マーカー検出時の SPA クロール自動有効化を無効化（明示 `--spa-crawl` は優先） |
 | `--previous-scan DIR` | なし | 前回 `evidence.json` と差分比較 |
+| `--passive-observation` | `features.passive_observation` (`false`) | 設定スコープに対する常時受動観測パイプラインを有効化（追加通信なし） |
 | `--auto-config / --no-auto-config` | `false` | 起動時の設定ウィザード |
 
 通常モードの自動ログインは設定した入力欄を優先し、フォーム単位の自動検出で単一画面・ユーザー名→パスワードの二段階・ログイン modal・SPA の送信ボタンを補います。登録・再設定・検索・プロフィール更新や複数候補は自動入力を止め、理由を観測性レポートに残します。成功文字列の指定がない場合は独立した成功証拠が2つ必要です（URL遷移だけでは成功扱いしません）。認証要求・応答の本文とヘッダは監査ログに保存しません。
@@ -753,6 +768,7 @@ python3 main.py capability-matrix -o cap.md  # ファイルへ書き出し
 | `llm.allow_external_llm` | bool | `false` | `--allow-external-llm` / LLM設定（外部 LLM の明示 ON） |
 | `llm.allowed_endpoints` | list[str] | `[]` | `--allowed-llm-endpoints` / LLM設定（許可エンドポイント一覧） |
 | `llm.models` | map[str,str] | `{}` | `--planner-model`, `--payload-model`, `--adaptive-model`, `--triage-model`, `--report-model` / LLM設定 |
+| `llm.runtime.*` | map | `enabled: true` 他 | 非同期 LLM ランタイムのキュー・並列数・RPM/トークン/コスト/時間予算・`model_budgets`（詳細は [導入・運用ガイド](docs/exploration-and-advisor-guide_ja.md#予算と停止制御)） |
 
 `llm.models` のキーは `planner`、`payload`、`adaptive`、`triage`、`report` です。未指定なら provider のモデルを使います。
 
@@ -814,6 +830,22 @@ python3 main.py capability-matrix -o cap.md  # ファイルへ書き出し
 | `features.spa_crawl` | bool | `false` | `--spa-crawl` / 機能フラグ |
 | `features.auto_spa_crawl` | bool | `true` | `--no-auto-spa` / 「SPA自動有効化（検出時）」 |
 | `features.interactive_crawl_review` | bool | `false` | ダッシュボードの巡回レビュー |
+| `features.passive_observation` | bool | `false` | `--passive-observation` / 「常時受動観測」（純粋受動・fail-closed） |
+| `features.component_intel` | bool | `false` | 「EOL コンポーネント検査」（opt-in） |
+| `features.agent_jit_context` | bool | `false` | `agent --jit-context` / 「Agent JIT コンテキスト」 |
+| `features.agent_experience_memory` | bool | `false` | `agent --experience-memory` / 「Agent 経験記憶」 |
+| `features.agent_grounding_tools` | bool | `true` | `agent --grounding-tools/--no-grounding-tools` / 「Agent 決定論確認ツール」 |
+| `features.exploration_only_profile` | bool | `false` | `agent --exploration-only-profile` / 「探索専用/Advisor 権限境界」（opt-in） |
+
+### `workspace` / `assessment_memory`
+
+| キー | 型 | 既定値 | 内容 |
+| --- | --- | --- | --- |
+| `workspace.default_view` | str | `observe` | 初期作業ビュー（`observe` / `explore` / `inspect` / `review`） |
+| `workspace.default_assistance` | str | `manual` | 初期支援方式（`manual` / `rule_based` / `ai_assisted`） |
+| `workspace.copilot_default_open` | bool | `false` | 右側読取専用コパイロットを初期状態で開くか |
+| `workspace.preserve_legacy_modes` | bool | `true` | 旧 Normal / Agent / Hybrid の設定・履歴・出自を保持するか |
+| `assessment_memory.share_generalized` | bool | `false` | 明示レビュー済みの一般化情報だけを `/shared` 候補にするか |
 
 ### `learning` / `ctf` / `output`
 
@@ -1218,6 +1250,10 @@ Depth、Max Forms、Max Payloads、Concurrency を下げ、Delay を増やしま
 ### ライセンス
 
 本ソフトウェアは MIT License の下で提供されます。全文はリポジトリ直下の [LICENSE](LICENSE) を参照してください。無保証で提供されます。
+
+### 設計参考元
+
+Knowledge / Task の二重グラフ投影、探索と能動検査の分離、および証跡に基づく読取専用 Advisor の概念設計では **ARTEX** および **FURTEX** を設計参考元としています。これらの実行基盤や攻撃機能の移植はなく、すべて Vulix 独自の MIT ライセンス実装であり、不要な外部依存は追加していません。
 
 `directory_artifacts` は `--checks directory_artifacts` または全 check 選択で有効になる加算的検査です。観測済み URL の親ディレクトリ、リンク・リダイレクト先と、観測済みファイル由来の `.bak`・`.old`・`.orig`・`~`・`.swp`・ZIP/TAR バックアップを同一 origin・許可 scope 内だけで GET 検査します。固定 wordlist の総当たりは追加しません。候補は origin ごとに最大 200 件、応答本文は最大 1 MB です。
 

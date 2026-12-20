@@ -32,6 +32,10 @@
     ['settings.secret_scope_and_audit', 'skills_settings', 'P1', 'Secret scope and audit', 'Secrets are scoped to execution and are redacted from explanatory UI.'],
     ['shell.navigation_groups', 'shell', 'P1', 'Navigation groups', 'Navigation groups organize views without changing scan scope.'],
     ['shell.active_scan_context', 'shell', 'P1', 'Active scan context', 'The shell context identifies which scan the current view describes.'],
+    ['setup.exploration_only_profile', 'setup', 'P2', 'Exploration-only profile', 'Opt-in read-only exploration boundary (GET/HEAD/OPTIONS within approved scope); active scanning remains an explicit human action.'],
+    ['setup.passive_observation', 'setup', 'P2', 'Passive observation', 'Passively records in-scope traffic with zero additional target requests; disabled by default (fail-closed).'],
+    ['shell.workspace_views_and_assistance', 'shell', 'P2', 'Workspace views and assistance', 'Observe, explore, inspect, and review views are independent of manual, rule-based, and AI assistance and never sum permissions.'],
+    ['shell.advisor_readonly', 'shell', 'P2', 'Read-only Advisor', 'Advisor cards, context chat, and notifications read local evidence only with zero target network traffic and never start scans.'],
   ];
 
   function localeEntry(label, description, lang) {

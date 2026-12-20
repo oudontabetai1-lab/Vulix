@@ -70,7 +70,7 @@ Establish `wscan/permission_boundary.py` as the single canonical source of truth
 - **Feature Flag Rollout**: `features.exploration_only_profile` defaults to `false`. Existing Normal, Agent, and Hybrid workflows are unaffected while the flag is off or on.
 - **Migration**:
   1. Phase 1 (this ADR): Canonical `PermissionBoundary`, opt-in feature flag, engine/tool/CDP boundary enforcement, `/api/permission-boundary`, CLI/dashboard wiring, and synthetic boundary tests.
-  2. Phase 2 (follow-up): Dedicated Exploration-only / Advisor workflows in the `/app` UI consuming `/api/permission-boundary` directly without duplicating permission logic in frontend code.
+  2. Phase 2 (implemented): Dedicated Exploration-only / Advisor workflows in the `/app` UI consuming `/api/permission-boundary` and `/api/v1/workspace/*` directly without duplicating permission logic in frontend code (see [Exploration-only, Advisor & Common Workspace Guide](exploration-and-advisor-guide_ja.md)).
 - **Regression Policy**:
   - `tests/test_permission_boundary.py` is registered in `tests/ci_required_allowlist.txt` and runs in required CI checks.
   - Every new tool or action exposed to an LLM must be classified in `wscan/permission_boundary.py` and accompanied by both an allowed safe-twin test and an explicit denial test for `exploration_only` and `advisor`.

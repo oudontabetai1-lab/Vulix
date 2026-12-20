@@ -9,8 +9,10 @@
 ### LLM を使わない許可済み探索（通常・Hybrid のバックエンド）
 
 `wscan.exploration_adapters` の HTTP / Browser Crawler は、明示承認された
-`exploration_only` の範囲で読み取り専用の探索を行う内部 API です。
-CLI・ダッシュボードからの選択機能はまだ提供していません。
+`exploration_only` の範囲で読み取り専用の探索を行う探索アダプタです。
+ダッシュボード（`/app` の探索ビューおよび Scan Setup 内の探索開始面、API `/api/v1/workspace/exploration/*`）から
+HTTP Crawler・決定論的 Browser Crawler・LLM Browser Agent・手動観測を個別または併用で選択・開始・停止できます
+（詳細は [探索専用・Advisor・共通ワークスペース 導入・運用ガイド](exploration-and-advisor-guide_ja.md) を参照）。
 取得済みページのリンク、sitemap、OpenAPI JSON、登録済み結果から候補を作る処理は
 送信権限から独立しており、候補を列挙するだけでは通信しません。
 
