@@ -68,7 +68,17 @@ _SENSITIVE_PLAN_KEY_TOKENS = (
     "cookie", "auth", "token", "pass", "pwd", "secret", "header",
     "credential", "api_key", "apikey", "sessionid", "session_id", "csrf", "xsrf",
 )
+_OPAQUE_BROWSER_SESSION_ID_RE = re.compile(r"bs_[0-9a-f]{32}")
 _VALID_EXPLORATION_STATUSES = frozenset({"running", "paused", "stopped"})
+
+
+def _is_opaque_browser_session_id(key: str, value) -> bool:
+    """内部生成の BrowserSession 相関 ID（bs_<32hex>）だけを安全とみなす。"""
+    return (
+        str(key or "").strip().lower() == "session_id"
+        and isinstance(value, str)
+        and bool(_OPAQUE_BROWSER_SESSION_ID_RE.fullmatch(value))
+    )
 
 
 def _is_sensitive_plan_key(key: str) -> bool:
@@ -87,7 +97,7 @@ def _strip_sensitive_keys_recursive(value):
         return {
             str(k): _strip_sensitive_keys_recursive(v)
             for k, v in value.items()
-            if not _is_sensitive_plan_key(str(k))
+            if _is_opaque_browser_session_id(str(k), v) or not _is_sensitive_plan_key(str(k))
         }
     if isinstance(value, (list, tuple)):
         return [_strip_sensitive_keys_recursive(item) for item in value]
@@ -1091,7 +1101,7 @@ class AgentHarness:
             cleaned = {}
             for key, item in value.items():
                 key_str = str(key)
-                if _is_sensitive_plan_key(key_str):
+                if _is_sensitive_plan_key(key_str) and not _is_opaque_browser_session_id(key_str, item):
                     continue
                 cleaned[key_str] = self._sanitize_exploration_value(item, _key=key_str)
             return cleaned

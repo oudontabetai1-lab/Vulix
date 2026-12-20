@@ -418,3 +418,4 @@ tests/test_setup_mode_matrix.py # excluded from required CI selection
 tests/test_setup_mode_matrix_e2e.py # excluded from required CI selection
 tests/test_ui_knowledge_task_views.py # excluded from required CI selection
 tests/test_permission_boundary_serve.py # serve hybrid permission-boundary denial test; uses uvicorn stub so excluded from required CI selection
+tests/test_exploration_workers_e2e.py # imports local FastAPI fixtures (agent_lab_app/login_surface_app) and opt-in WSCAN_E2E=1 Chromium E2E; excluded from required CI selection

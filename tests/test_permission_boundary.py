@@ -798,88 +798,93 @@ def test_exploration_only_task_completion_marker_matches_work_completion_claimed
     assert scanner._work_completion_claimed(work, "Site mapped without marker.") is False
 
 
-def test_exploration_only_harness_loop_runs_explorer_to_completion_only(tmp_path, monkeypatch):
-    import types as _types
+def test_exploration_only_requires_selected_session_before_llm_or_browser(tmp_path, monkeypatch):
     import wscan.llm_agent_browser as lab
 
-    episode_calls: list[dict] = []
+    def forbidden(*args, **kwargs):
+        raise AssertionError("unselected session must not start LLM or browser")
 
-    class _FakeHistory:
-        def __init__(self, text: str) -> None:
-            self._text = text
+    monkeypatch.setattr(lab, "_build_llm", forbidden)
+    scanner = AgentBrowserScanner("https://app.example.test/", harness_output_dir=tmp_path,
+        execution_profile="exploration_only", exploration_only_feature_enabled=True)
+    result = asyncio.run(scanner.run())
+    assert result.error == "human_session_selection_required"
+    assert not result.success
+    assert scanner._harness is None
 
-        def final_result(self) -> str:
-            return self._text
 
-        def extracted_content(self) -> list[str]:
-            return [self._text]
+def test_exploration_only_resume_still_requires_human_session_selection(tmp_path):
+    scanner = AgentBrowserScanner("https://app.example.test/", harness_output_dir=tmp_path,
+        execution_profile="exploration_only", exploration_only_feature_enabled=True, resume=True)
+    result = asyncio.run(scanner.run())
+    assert result.error == "human_session_selection_required"
+    assert scanner._harness is None
 
-        def is_successful(self) -> bool:
-            return True
 
-        def errors(self) -> list:
-            return []
+def test_exploration_only_runs_isolated_adapter_and_blocks_cross_profile_resume(tmp_path, monkeypatch):
+    import json as _json
+    import wscan.llm_agent_browser as lab
+    from wscan.browser_session import BrowserSession
+    from wscan.llm_exploration_adapter import LLMExplorationAdapter
+    from wscan.request_logger import RequestLogger
 
-        def urls(self) -> list[str]:
-            return ["https://app.example.test/", "https://app.example.test/about"]
+    storage = tmp_path / "selected_session.json"
+    storage.write_text(
+        _json.dumps({"cookies": [{"name": "sid", "value": "synth-cookie-9999", "domain": "app.example.test", "path": "/"}], "origins": []}),
+        encoding="utf-8",
+    )
 
-        @property
-        def history(self) -> list:
-            return []
+    class _FakeIsolatedAdapter:
+        consumes_step_budget = True
+        constraints = LLMExplorationAdapter.constraints
 
-    class _FakeAgent:
-        def __init__(self, **kwargs) -> None:
-            self.kwargs = kwargs
-            self.history = _FakeHistory("")
-
-        async def run(self, **run_kwargs):
-            episode_calls.append({"kwargs": self.kwargs, "run_kwargs": run_kwargs})
-            text = (
-                "PAGE_FOUND: https://app.example.test/about\n"
-                "Summary of observed links.\n"
-                "EXPLORATION COMPLETE"
+        def __init__(self, boundary):
+            self.boundary = boundary
+            self.browser_session = BrowserSession(
+                actor="agent", mode="agent", state="active",
+                scope_policy=boundary.scope_policy, permission_boundary=boundary,
             )
-            self.history = _FakeHistory(text)
-            return self.history
+            self.links = []
+            self.expired = False
+            self._current = ""
 
-    class _FakeController:
-        def __init__(self, *args, **kwargs) -> None:
-            self.registry = SimpleNamespace(registry=SimpleNamespace(actions={}))
+        async def navigate(self, url: str):
+            decision = self.boundary.check_tool_call("navigate", {"url": url}, actor="llm", consume_budget=True)
+            assert decision.allowed
+            self._current = url
 
-        def action(self, _desc: str):
-            def decorator(fn):
-                self.registry.registry.actions[fn.__name__] = fn
-                return fn
-            return decorator
+        async def observe(self):
+            if self._current.rstrip("/") == "https://app.example.test":
+                self.links = ["https://app.example.test/about"]
+                self.boundary.approve_navigation(self.links)
+            return {
+                "url": self._current,
+                "status": 200,
+                "events": [{"url": self._current, "status": 200, "method": "GET", "event_kind": "http_exchange", "capture_id": f"cap-{self._current}"}],
+                "event_kind": "browser_action",
+                "capture_id": f"act-{self._current}",
+            }
 
-    class _FakeBrowserProfile:
-        def __init__(self, **kwargs) -> None:
-            self.kwargs = kwargs
+        async def pause(self):
+            self.browser_session.state = "paused"
 
-    class _FakeBrowserSession:
-        def __init__(self, **kwargs) -> None:
-            self.kwargs = kwargs
+        async def handoff(self, actor):
+            self.browser_session.state = "handed_off"
+            self.browser_session.actor = actor
 
-        async def kill(self) -> None:
-            pass
+        async def close(self):
+            self.browser_session.close()
 
-        async def stop(self) -> None:
-            pass
+    async def _fake_create(cls, *, boundary, storage_state, audit, **kwargs):
+        assert storage_state == str(storage)
+        audit("adapter_ready", details={"constraints": list(cls.constraints)})
+        return _FakeIsolatedAdapter(boundary)
 
-    fake_bu = _types.ModuleType("browser_use")
-    fake_bu.Agent = _FakeAgent
-    fake_bu.BrowserProfile = _FakeBrowserProfile
-    fake_bu.BrowserSession = _FakeBrowserSession
-    fake_bu.Controller = _FakeController
-    fake_bu_browser = _types.ModuleType("browser_use.browser")
-    fake_bu_profile = _types.ModuleType("browser_use.browser.profile")
-    fake_bu_profile.BrowserProfile = _FakeBrowserProfile
-    monkeypatch.setitem(sys.modules, "browser_use", fake_bu)
-    monkeypatch.setitem(sys.modules, "browser_use.browser", fake_bu_browser)
-    monkeypatch.setitem(sys.modules, "browser_use.browser.profile", fake_bu_profile)
-    monkeypatch.setattr(lab, "_build_llm", lambda *a, **kw: SimpleNamespace(model="fake-model"))
-    monkeypatch.setattr(lab.AgentBrowserScanner, "_enable_request_scoped_headers", lambda self, b: asyncio.sleep(0, result=True))
-    monkeypatch.setattr(lab.AgentBrowserScanner, "_enable_agent_network_guard", lambda self, b: asyncio.sleep(0, result=True))
+    class _FakeLLM:
+        async def ainvoke(self, *args, **kwargs):
+            text = str(args[0][-1].content) if isinstance(args[0], list) else str(args[0])
+            urls = [u for u in ("https://app.example.test/", "https://app.example.test/about") if u in text]
+            return SimpleNamespace(completion=_json.dumps([{"target": u, "operation": "observe"} for u in urls]))
 
     async def _fail_select_skills(self):
         raise AssertionError("_select_skills must not run in exploration_only")
@@ -887,145 +892,40 @@ def test_exploration_only_harness_loop_runs_explorer_to_completion_only(tmp_path
     def _fail_open_memory(self):
         raise AssertionError("_open_experience_memory must not run in exploration_only")
 
+    monkeypatch.setattr(LLMExplorationAdapter, "create", classmethod(_fake_create))
+    monkeypatch.setattr(lab, "_build_llm", lambda *a, **kw: _FakeLLM())
     monkeypatch.setattr(lab.AgentBrowserScanner, "_select_skills", _fail_select_skills)
     monkeypatch.setattr(lab.AgentBrowserScanner, "_open_experience_memory", _fail_open_memory)
 
+    out_dir = tmp_path / "run_out"
+    logger = RequestLogger(out_dir)
     scanner = AgentBrowserScanner(
         "https://app.example.test/",
         checks=["xss", "sqli"],
-        harness_output_dir=tmp_path,
+        harness_output_dir=out_dir,
+        request_logger=logger,
+        storage_state=str(storage),
+        llm_provider="ollama",
+        llm_model="fake-model",
         experience_memory=True,
         execution_profile="exploration_only",
         exploration_only_feature_enabled=True,
     )
-    scanner._runtime_observed_urls.append("https://app.example.test/products")
     result = asyncio.run(scanner.run())
 
     assert not result.error
-    assert len(episode_calls) == 1
-    assert "EXPLORATION COMPLETE" in episode_calls[0]["kwargs"]["task"]
-    for marker in _ATTACK_MARKERS:
-        assert marker.lower() not in episode_calls[0]["kwargs"]["task"].lower()
-        assert marker.lower() not in episode_calls[0]["kwargs"]["extend_system_message"].lower()
-
-    assert scanner._harness is not None
-    roles = [item.role for item in scanner._harness.state.work_queue]
-    assert roles == [AgentRole.EXPLORER]
-    assert scanner._harness.state.work_queue[0].status.value == "complete"
-    assert scanner._enqueue_observed_probe_work() == 0
+    assert result.success is True
     assert "https://app.example.test/about" in result.memory.visited_urls
+    assert "live_context_sharing_unsupported" in result.coverage_gaps
     assert scanner._experience is None
     assert scanner._skill_selection is None
+    assert "synth-cookie-9999" not in (out_dir / "agent_state.json").read_text(encoding="utf-8")
 
     # AgentRunSpec に execution_profile が含まれ、別プロファイルでの resume を拒否する。
-    agent_spec = _spec(execution_profile="agent", provider="claude", model="fake-model", checks=("xss", "sqli"))
+    agent_spec = _spec(execution_profile="agent", provider="ollama", model="fake-model", checks=("xss", "sqli"))
     with pytest.raises(ValueError):
-        AgentHarness(tmp_path, agent_spec, resume=True)
+        AgentHarness(out_dir, agent_spec, resume=True)
 
-
-def test_exploration_only_resume_without_storage_state_does_not_requeue_authenticator(tmp_path, monkeypatch):
-    import types as _types
-    import wscan.llm_agent_browser as lab
-
-    requeued_roles: list[AgentRole] = []
-    orig_requeue = AgentHarness.requeue_role
-
-    def _spy_requeue(self, role):
-        requeued_roles.append(role)
-        return orig_requeue(self, role)
-
-    monkeypatch.setattr(AgentHarness, "requeue_role", _spy_requeue)
-
-    class _FakeHistory:
-        def final_result(self) -> str:
-            return "EXPLORATION COMPLETE"
-
-        def extracted_content(self) -> list[str]:
-            return ["EXPLORATION COMPLETE"]
-
-        def is_successful(self) -> bool:
-            return True
-
-        def errors(self) -> list:
-            return []
-
-        def urls(self) -> list[str]:
-            return ["https://app.example.test/", "https://app.example.test/about"]
-
-        @property
-        def history(self) -> list:
-            return []
-
-    class _FakeAgent:
-        def __init__(self, **kwargs) -> None:
-            self.history = _FakeHistory()
-
-        async def run(self, **run_kwargs):
-            return self.history
-
-    class _FakeController:
-        def __init__(self, *args, **kwargs) -> None:
-            self.registry = SimpleNamespace(registry=SimpleNamespace(actions={}))
-
-        def action(self, _desc: str):
-            def decorator(fn):
-                self.registry.registry.actions[fn.__name__] = fn
-                return fn
-            return decorator
-
-    class _FakeBrowserProfile:
-        def __init__(self, **kwargs) -> None:
-            pass
-
-    class _FakeBrowserSession:
-        def __init__(self, **kwargs) -> None:
-            pass
-
-        async def kill(self) -> None:
-            pass
-
-        async def stop(self) -> None:
-            pass
-
-    fake_bu = _types.ModuleType("browser_use")
-    fake_bu.Agent = _FakeAgent
-    fake_bu.BrowserProfile = _FakeBrowserProfile
-    fake_bu.BrowserSession = _FakeBrowserSession
-    fake_bu.Controller = _FakeController
-    fake_bu_browser = _types.ModuleType("browser_use.browser")
-    fake_bu_profile = _types.ModuleType("browser_use.browser.profile")
-    fake_bu_profile.BrowserProfile = _FakeBrowserProfile
-    monkeypatch.setitem(sys.modules, "browser_use", fake_bu)
-    monkeypatch.setitem(sys.modules, "browser_use.browser", fake_bu_browser)
-    monkeypatch.setitem(sys.modules, "browser_use.browser.profile", fake_bu_profile)
-    monkeypatch.setattr(lab, "_build_llm", lambda *a, **kw: SimpleNamespace(model="fake-model"))
-    monkeypatch.setattr(lab.AgentBrowserScanner, "_enable_request_scoped_headers", lambda self, b: asyncio.sleep(0, result=True))
-    monkeypatch.setattr(lab.AgentBrowserScanner, "_enable_agent_network_guard", lambda self, b: asyncio.sleep(0, result=True))
-
-    # 1 回目を完了させて checkpoint を作成し、storage_state 無しで resume する。
-    first = AgentBrowserScanner(
-        "https://app.example.test/",
-        harness_output_dir=tmp_path,
-        execution_profile="exploration_only",
-        exploration_only_feature_enabled=True,
-    )
-    first_res = asyncio.run(first.run())
-    assert not first_res.error
-
-    resumed = AgentBrowserScanner(
-        "https://app.example.test/",
-        harness_output_dir=tmp_path,
-        resume=True,
-        storage_state="",
-        execution_profile="exploration_only",
-        exploration_only_feature_enabled=True,
-    )
-    resumed_res = asyncio.run(resumed.run())
-    assert not resumed_res.error
-    assert AgentRole.AUTHENTICATOR not in requeued_roles
-
-
-# ── 9. monitor WS/HTTP 事前拒否・auth_bootstrap_forbidden・Hybrid・UI 同期 ───
 
 @pytest.mark.parametrize("auth_kwargs", [
     {"auth_user": "alice"},
