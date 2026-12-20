@@ -1655,7 +1655,7 @@
           dom.listStatus.className = dataUnavailable ? 'ui-status unavailable' : 'ui-status error';
           const reason = dataUnavailable && res.data && (res.data.findings_reason || res.data.error);
           dom.listStatus.textContent = reason
-            ? `検出結果を閲覧できません: ${redactDisplayText(String(reason))}`
+            ? `検出結果データは利用できません: ${redactDisplayText(String(reason))}`
             : dataUnavailable
               ? 'このスキャンの検出結果データは利用できません（evidence.json が存在しないか、読み取れません）。'
               : '検出結果エンドポイントとの通信に失敗しました。';

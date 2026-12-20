@@ -149,7 +149,7 @@
       heading.textContent = 'コンテキストチャット（Advisor 専用）';
       const sub = doc.createElement('div');
       sub.className = 'ctx-chat-subtitle';
-      sub.textContent = '取得済み資料のみ参照・対象への通信なし・ツール実行なし';
+      sub.textContent = '読取専用コパイロット（全ビュー任意・対象への通信なし・ツール実行なし・LLM無効でも基本操作可）';
       titleWrap.append(heading, sub);
 
       const closeBtn = doc.createElement('button');
@@ -1190,6 +1190,23 @@
       }
     }
 
+    function syncActiveScope(nextAssessmentId, nextScanId) {
+      const targetAid = nextAssessmentId || 'default';
+      if (targetAid !== currentAssessmentId || (nextScanId && nextScanId !== currentScanId)) {
+        currentAssessmentId = targetAid;
+        currentScanId = nextScanId || '';
+        activeConversation = null;
+        resolvedContext = null;
+        conversations = [];
+        catalog = null;
+        updateCountBadge();
+        if (isOpen) {
+          renderScopeSelectors();
+          loadScopeData();
+        }
+      }
+    }
+
     function onKeyDown(evt) {
       if (evt.key === 'Escape' && isOpen) {
         evt.preventDefault();
@@ -1217,6 +1234,7 @@
       attachItem,
       detachItem,
       syncActiveScan,
+      syncActiveScope,
       destroy,
     };
   }
