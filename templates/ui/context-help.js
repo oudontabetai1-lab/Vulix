@@ -210,17 +210,20 @@
       if (!host) return;
       const id = explicitId || host.getAttribute('data-context-help');
       if (!id) return;
-      const sibling = host.nextSibling;
+      // label 内に trigger/popover を入れない（クリックでチェックボックス等が切り替わるのを防ぐ）
+      const labelAncestor = (typeof host.closest === 'function') ? host.closest('label') : null;
+      const anchor = (labelAncestor && labelAncestor.parentNode) ? labelAncestor : host;
+      const sibling = anchor.nextSibling;
       if (sibling && sibling.className === 'context-help-trigger' &&
           sibling.getAttribute('data-context-help-for') === id) {
         buttons.push(sibling);
         return;
       }
-      const parent = host.parentElement || host.parentNode;
+      const parent = anchor.parentElement || anchor.parentNode;
       const existing = parent && parent.querySelector
         ? parent.querySelector(`[data-context-help-for="${id}"]`)
         : null;
-      if (existing && existing.previousSibling === host) {
+      if (existing && existing.previousSibling === anchor) {
         buttons.push(existing);
         return;
       }
@@ -251,7 +254,9 @@
           close.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); closePopover(true); });
           popover.appendChild(close);
         }
-        const hostParent = host.parentElement || doc.body;
+        const rawParent = anchor.parentElement || doc.body;
+        const labelParent = (rawParent && typeof rawParent.closest === 'function') ? rawParent.closest('label') : null;
+        const hostParent = (labelParent && labelParent.parentElement) || rawParent || doc.body;
         hostParent.appendChild(popover);
         trigger.setAttribute('aria-controls', dialogId);
         trigger.setAttribute('aria-describedby', dialogId);
@@ -277,10 +282,10 @@
         doc.__vulixContextHelpClose = closePopover;
       };
       trigger._openContextHelp = open;
-      if (host.parentNode && host.parentNode.insertBefore) {
-        host.parentNode.insertBefore(trigger, host.nextSibling);
-      } else if (host.appendChild) {
-        host.appendChild(trigger);
+      if (anchor.parentNode && anchor.parentNode.insertBefore) {
+        anchor.parentNode.insertBefore(trigger, anchor.nextSibling);
+      } else if (anchor.appendChild) {
+        anchor.appendChild(trigger);
       }
       buttons.push(trigger);
     };

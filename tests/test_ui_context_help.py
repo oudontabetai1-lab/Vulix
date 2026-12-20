@@ -297,3 +297,67 @@ def test_findings_detail_help_is_adjacent_and_idempotent():
       console.log(JSON.stringify({texts:detail.children.filter(x => x.attrs['data-context-help']).map(x => x.textContent), triggers:detail.children.filter(x => x.className === 'context-help-trigger').length}));
     """)
     assert result == {"texts": ["SQLI on q", "Agent", "reproduced"], "triggers": 3}
+
+
+def test_attach_context_help_keeps_trigger_and_popover_outside_label():
+    result = node(r"""
+      const h = require('./templates/ui/context-help.js');
+      class Node {
+        constructor(tag, doc) { this.tagName = tag; this.ownerDocument = doc; this.children = []; this.parentNode = null; this.parentElement = null; this.attrs = {}; this.listeners = {}; this.className = ''; this.nextSibling = null; this.previousSibling = null; }
+        setAttribute(k, v) { this.attrs[k] = String(v); }
+        getAttribute(k) { return this.attrs[k] || null; }
+        addEventListener(k, v) { this.listeners[k] = v; }
+        append(...items) { items.forEach(item => this.appendChild(item)); }
+        appendChild(child) { return this.insertBefore(child, null); }
+        insertBefore(child, before) {
+          const i = before == null ? this.children.length : this.children.indexOf(before);
+          this.children.splice(i, 0, child); child.parentNode = this; child.parentElement = this;
+          this.children.forEach((item, j) => { item.previousSibling = this.children[j - 1] || null; item.nextSibling = this.children[j + 1] || null; });
+          return child;
+        }
+        closest(sel) {
+          if (sel !== 'label') return null;
+          let cur = this;
+          while (cur) { if (cur.tagName === 'label') return cur; cur = cur.parentElement; }
+          return null;
+        }
+        remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(item => item !== this); }
+        contains(node) { return this === node || this.children.some(child => child.contains(node)); }
+        querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+        querySelectorAll(sel) {
+          const all = [];
+          const visit = item => item.children.forEach(child => {
+            if (sel === '[data-context-help]' && child.attrs['data-context-help']) all.push(child);
+            if (sel.startsWith('[data-context-help-for="') && child.attrs['data-context-help-for'] === sel.slice(24, -2)) all.push(child);
+            visit(child);
+          });
+          visit(this);
+          return all;
+        }
+        matches(sel) { return sel === '[data-context-help]' && !!this.attrs['data-context-help']; }
+      }
+      const doc = { createElement(tag) { return new Node(tag, doc); }, addEventListener(){}, removeEventListener(){}, body: null };
+      const row = new Node('div', doc);
+      const label = new Node('label', doc);
+      const span = new Node('span', doc); span.setAttribute('data-context-help', 'setup.passive_observation');
+      label.appendChild(span);
+      row.appendChild(label);
+      const t1 = h.attachContextHelp(row, { locale: 'ja' });
+      const t2 = h.attachContextHelp(row, { locale: 'ja' });
+      t1[0]._openContextHelp(true);
+      const popover = row.children.find(c => c.className === 'context-help-popover');
+      console.log(JSON.stringify({
+        triggerCount: row.children.filter(c => c.className === 'context-help-trigger').length,
+        sameTrigger: t1[0] === t2[0],
+        triggerInsideLabel: t1[0].closest('label') !== null,
+        popoverInsideLabel: popover ? popover.closest('label') !== null : true,
+        labelChildCount: label.children.length,
+      }));
+    """)
+    assert result == {
+        "triggerCount": 1,
+        "sameTrigger": True,
+        "triggerInsideLabel": False,
+        "popoverInsideLabel": False,
+        "labelChildCount": 1,
+    }

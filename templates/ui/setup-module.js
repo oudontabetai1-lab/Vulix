@@ -1286,15 +1286,21 @@
         checkbox.checked = Boolean(field.default);
         const textSpan = doc.createElement('span');
         textSpan.textContent = field.label || key;
-        if (FIELD_CONTEXT_HELP_MAP[key]) {
-          textSpan.setAttribute('data-context-help', FIELD_CONTEXT_HELP_MAP[key]);
-        }
         checkLabel.appendChild(checkbox);
         checkLabel.appendChild(textSpan);
         if (FIELD_HELP_TOPIC_MAP[key] && CHECK_HELP && typeof CHECK_HELP.createHelpButton === 'function') {
           checkLabel.appendChild(CHECK_HELP.createHelpButton(doc, fieldWrapper, FIELD_HELP_TOPIC_MAP[key], options.checkCatalogLang));
         }
-        fieldWrapper.appendChild(checkLabel);
+        if (FIELD_CONTEXT_HELP_MAP[key]) {
+          // label 内に context-help の trigger/popover を入れない（popover クリックでチェックが切り替わるのを防ぐ）
+          const checkboxRow = doc.createElement('div');
+          checkboxRow.className = 'setup-checkbox-row';
+          checkLabel.setAttribute('data-context-help', FIELD_CONTEXT_HELP_MAP[key]);
+          checkboxRow.appendChild(checkLabel);
+          fieldWrapper.appendChild(checkboxRow);
+        } else {
+          fieldWrapper.appendChild(checkLabel);
+        }
         fieldMap[key] = checkbox;
       } else if (key === 'checks') {
         // Scanner check boxes
