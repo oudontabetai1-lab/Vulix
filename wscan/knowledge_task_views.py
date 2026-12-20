@@ -1759,6 +1759,9 @@ def load_scan_observation_data(
             data["target_url"] = ev.get("target") or ev.get("target_url") or ""
             data["mode"] = ev.get("mode") or data.get("mode") or "normal"
             data["findings"] = list(_as_list(ev.get("findings"), diagnostics, "evidence.json:findings"))
+            data["coverage"] = _as_dict(ev.get("coverage"), diagnostics, "evidence.json:coverage")
+            data["observability"] = _as_dict(ev.get("observability"), diagnostics, "evidence.json:observability")
+            data["timestamp"] = ev.get("timestamp") or ev.get("created_at") or ev.get("scan_date")
             if "findings_available" in ev:
                 data["findings_available"] = ev["findings_available"]
             data["visited_urls"] = list(_as_list(ev.get("visited_urls"), diagnostics, "evidence.json:visited_urls"))

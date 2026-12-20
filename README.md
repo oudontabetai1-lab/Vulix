@@ -1209,3 +1209,12 @@ Depth、Max Forms、Max Payloads、Concurrency を下げ、Delay を増やしま
 Apache/nginx/IIS/Python の autoindex は見出し・親リンク・列・ファイル entry を組み合わせて分類します。単独 signal は tentative な証拠として保持し、再取得時の複合 signal と非存在リソースの control 比較を経て確定します。soft-404 の同一本文は抑止し、取得失敗や候補上限は安全とみなさず観測ログへ残します。`candidate_planned` / `candidate_executed` / `candidate_skipped` / `candidate_error` の scan notes は observability summary に集約されます。
 
 `sourceMappingURL`、派生 `.js.map` と inline JSON map を解析し、内部パスまたは `sourcesContent` の公開を検知します。内容は有効な `secret_leak` scanner にも渡しますが、artifact finding の証拠本文は秘密保護のため保存しません。ブラウザ E2E benchmark は未計測で、純粋関数と HTTP fixture の脆弱・安全ツインで検証します。
+
+### Advisor の提案カード
+
+`/app` の Crawl → Task View に、Check Catalog と取得済みの Coverage・証跡を参照する
+提案カードと Finding の結果レビューを表示します。観測と検査完了は別表示で、証跡不足は質問、
+時刻不明・24時間を超えた観測は保留になります。採用・保留・棄却・再分析には担当と理由を入力します。
+採用してもスキャンは起動せず、Finding の確証状態も変わりません。Scanner 設定へのリンクから、
+人間が別途設定・実行します。LLM 未設定時も決定論の候補と理由を表示します。
+詳細は [Advisor カード](docs/advisor-cards.md) を参照してください。
