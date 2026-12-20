@@ -415,7 +415,10 @@ def register_workspace_routes(app: Any, server: Any) -> None:
             if origin_scan_id
             else []
         )
-        unbound_origin_results = store.get_unbound_results(principal=principal, scan_id=origin_scan_id)
+        unbound_origin_summary = store.get_unbound_summary(
+            principal=principal,
+            scan_id=scan_id.strip(),
+        )
 
         return JSONResponse({
             **descriptor,
@@ -433,7 +436,7 @@ def register_workspace_routes(app: Any, server: Any) -> None:
             "effective_permissions": effective_perms,
             "migration_sources": _list_migration_sources(server, safe_aid, scoped_scans),
             "origin_results": origin_results,
-            "unbound_origin_results": unbound_origin_results,
+            "unbound_origin_summary": unbound_origin_summary,
             "backend_status": _backend_status(server, scoped_scans),
         })
 

@@ -1458,6 +1458,8 @@ class MonitorServer:
             self.scan_request_event.set()
             self.api_scan_id = str(int(time.time()))
             if isinstance(config.get("assessment_id"), str) and config.get("assessment_id").strip():
+                if len(self._scan_assessments) >= 256:
+                    self._scan_assessments.pop(next(iter(self._scan_assessments)), None)
                 self._scan_assessments[self.api_scan_id] = config["assessment_id"].strip()
             self._begin_scan_snapshot()
             self.api_scan_status = "scanning"

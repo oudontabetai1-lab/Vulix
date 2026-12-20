@@ -611,17 +611,33 @@ def test_server_scope_nonce_confirmation_downgrade_and_late_result_routing(tmp_p
     desc_default = client.get("/api/v1/workspace/descriptor?assessment_id=default&scan_id=20261220_alpha_01").json()
     assert desc_default["origin_results"] == []
 
-    # Assessment をサーバー側で解決できない scan_id は他 Assessment（default 含む）へ入れず unbound として保持・露出
+    # Assessment をサーバー側で解決できない scan_id は他 Assessment（default 含む）へ入れず、
+    # どの Assessment の descriptor からも payload を一切返さない（同一 principal + 明示 scan_id 時のみ件数と非機密理由）
     asyncio.run(server.emit("finding", {
-        "scan_id": "20261220_unrecorded_scan",
+        "scan_id": "ghost_scan",
         "id": "f_unbound_01",
+        "evidence": "GHOST_SECRET_EVIDENCE",
     }))
-    desc_def_unbound = client.get("/api/v1/workspace/descriptor?assessment_id=default&scan_id=20261220_unrecorded_scan").json()
-    assert desc_def_unbound["origin_results"] == []
-    assert any(
-        item.get("origin_scan_id") == "20261220_unrecorded_scan" and item.get("assessment_bound") is False
-        for item in desc_def_unbound.get("unbound_origin_results", [])
-    )
+    for aid in ("assessment_alpha", "assessment_beta", "default", "zzz"):
+        # 明示 scan_id=ghost_scan: どの Assessment でも payload を露出しない（件数＋非機密理由のみ）
+        desc_with_id = client.get(f"/api/v1/workspace/descriptor?assessment_id={aid}&scan_id=ghost_scan").json()
+        assert desc_with_id["origin_results"] == []
+        assert "unbound_origin_results" not in desc_with_id
+        assert "GHOST_SECRET_EVIDENCE" not in json.dumps(desc_with_id)
+        assert desc_with_id["unbound_origin_summary"] == {"count": 1, "reason": "assessment_unresolved"}
+
+        # scan_id 未指定: 空の Assessment（zzz 等）でも全バケットを返さない
+        desc_no_id = client.get(f"/api/v1/workspace/descriptor?assessment_id={aid}").json()
+        assert "unbound_origin_results" not in desc_no_id
+        assert "GHOST_SECRET_EVIDENCE" not in json.dumps(desc_no_id)
+        assert desc_no_id["unbound_origin_summary"] == {"count": 0, "reason": ""}
+
+    # 別 principal には未紐づけ件数すら見せない
+    other_principal = principal_digest("another-operator-token")
+    assert server._workspace_store.get_unbound_summary(principal=other_principal, scan_id="ghost_scan") == {
+        "count": 0,
+        "reason": "",
+    }
 
 
 def test_real_migration_sources_apply_rollback_and_view_state_bounds(tmp_path: Path, monkeypatch):

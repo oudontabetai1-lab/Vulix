@@ -1383,20 +1383,27 @@ class AssessmentWorkspaceStore:
         with self._lock:
             return deepcopy(self._late_results.get(key, []))
 
-    def get_unbound_results(
+    def get_unbound_summary(
         self,
         *,
         principal: str,
-        scan_id: str = "",
-    ) -> list[dict[str, Any]]:
+        scan_id: str,
+    ) -> dict[str, Any]:
+        """同一 principal かつ明示 scan_id の未紐づけ結果について件数と非機密理由だけを返す。
+
+        payload 本文は一切返さず、scan_id が空のときも全バケットを返さない。
+        """
+        sid = str(scan_id or "").strip()
+        if not sid:
+            return {"count": 0, "reason": ""}
         with self._lock:
-            if scan_id:
-                return deepcopy(self._unbound_late_results.get((principal, str(scan_id)), []))
-            out: list[dict[str, Any]] = []
-            for (p, _sid), items in self._unbound_late_results.items():
-                if p == principal:
-                    out.extend(deepcopy(items))
-            return out
+            items = self._unbound_late_results.get((principal, sid), [])
+            if not items:
+                return {"count": 0, "reason": ""}
+            return {
+                "count": len(items),
+                "reason": "assessment_unresolved",
+            }
 
 
 __all__ = [
