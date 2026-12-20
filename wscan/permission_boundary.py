@@ -17,7 +17,10 @@ Single source of truth for:
 from __future__ import annotations
 
 import dataclasses
+import asyncio
+import math
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping
 from enum import Enum
@@ -594,7 +597,7 @@ class BoundaryBudget:
     """Thread-safe, monotonically consumed budget that LLM proposals cannot widen."""
 
     def __init__(self, *, max_steps: int = 50, max_requests: int = 200,
-                 max_concurrent_workers: int = 1) -> None:
+                 max_concurrent_workers: int = 1, request_interval: float = 0.5) -> None:
         self._lock = threading.Lock()
         self._max_steps = int(max_steps) if isinstance(max_steps, int) and not isinstance(max_steps, bool) else -1
         self._max_requests = (
@@ -606,6 +609,19 @@ class BoundaryBudget:
             raise ValueError("max_concurrent_workers must be a positive integer")
         self._max_concurrent_workers = max_concurrent_workers
         self._running_workers = 0
+        if isinstance(request_interval, bool) or not isinstance(request_interval, (int, float)) or not math.isfinite(request_interval) or request_interval < 0:
+            raise ValueError("request_interval must be finite and non-negative")
+        self._request_interval = float(request_interval)
+        self._next_request_at = 0.0
+
+    async def pace_request(self) -> None:
+        """決定論的 Adapter 間で送信間隔を共有する。待機後に権限を再検査すること。"""
+        with self._lock:
+            now = time.monotonic()
+            scheduled = max(now, self._next_request_at)
+            self._next_request_at = scheduled + self._request_interval
+        if scheduled > now:
+            await asyncio.sleep(scheduled - now)
 
     def acquire_worker(self) -> bool:
         with self._lock:

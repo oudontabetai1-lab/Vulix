@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Local exploration fixture</title>
+<main>
+  <nav aria-label="Fixture menu"><button data-view="menu">Menu</button></nav>
+  <button data-view="tab">Details tab</button>
+  <button data-view="modal">Open dialog</button>
+  <section id="view" aria-live="polite">home</section>
+  <dialog id="dialog">dialog state</dialog>
+</main>
+<script>
+  const view = document.querySelector('#view');
+  document.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => {
+    if (button.dataset.view === 'modal') document.querySelector('#dialog').showModal();
+    else view.textContent = button.dataset.view;
+  }));
+</script>
