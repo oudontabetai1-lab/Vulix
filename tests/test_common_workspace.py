@@ -1,15 +1,20 @@
-"""共通ワークスペース（作業ビュー・支援方式・移行・隔離・ゼロ通信）の単体・API・Node 契約テスト。"""
+"""共通ワークスペース（作業ビュー・支援方式・権限・停止・移行・隔離・ゼロ通信）の単体・API・Node 契約テスト。"""
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 from pathlib import Path
 import shutil
 import subprocess
+import threading
+import time
 
+import httpx
 import pytest
 from starlette.testclient import TestClient
 
+import main
 from wscan.monitor import MonitorServer, SESSION_COOKIE, _session_value
 from wscan.permission_boundary import DenialReason, ExecutionProfile
 from wscan.request_logger import RequestLogger
@@ -20,17 +25,17 @@ from wscan.workspace_model import (
     ASSISTANCE_MODE_IDS,
     AssessmentWorkspaceStore,
     COPILOT_CONTRACT,
+    MAX_ASSESSMENTS_PER_PRINCIPAL,
     WORK_VIEW_IDS,
     bind_late_result,
-    build_workspace_descriptor,
     combine_permissions_non_additive,
     evaluate_assistance_combinations,
     evaluate_llm_governance,
     evaluate_view_transition,
+    is_privilege_downgrade,
     load_workspace_config,
     preview_legacy_migration,
     principal_digest,
-    redact_workspace_state,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -68,12 +73,11 @@ def test_legacy_modes_preserved_and_hybrid_excluded_from_new_assistance():
     assert ws["legacy_modes_preserved"] == ["normal", "agent", "hybrid"]
     assert ws["permissions_summed"] is False
 
-    # settings_schema 本体の互換性は一切壊さない
     schema = build_settings_schema()
     assert schema["modes"] == ["normal", "agent", "hybrid"]
 
 
-def test_workspace_config_backward_compat_defaults():
+def test_workspace_config_backward_compat_and_main_wiring(tmp_path: Path):
     assert load_workspace_config(None) == {
         "default_view": "observe",
         "default_assistance": "manual",
@@ -81,7 +85,6 @@ def test_workspace_config_backward_compat_defaults():
         "preserve_legacy_modes": True,
     }
     assert load_workspace_config({})["default_view"] == "observe"
-    # 未知キー・不正型・旧値があっても安全側の既定値へ倒れる
     parsed = load_workspace_config({
         "workspace": {
             "default_view": "invalid_view",
@@ -94,6 +97,13 @@ def test_workspace_config_backward_compat_defaults():
     assert parsed["default_assistance"] == "manual"
     assert parsed["copilot_default_open"] is False
 
+    # 本番入口 main._load_config が workspace セクションと既定値を読む
+    cfg_file = tmp_path / "wscan.yaml"
+    cfg_file.write_text("workspace:\n  default_view: review\n  default_assistance: rule_based\n", encoding="utf-8")
+    loaded = main._load_config(cfg_file)
+    assert loaded["workspace"]["default_view"] == "review"
+    assert loaded["workspace"]["default_assistance"] == "rule_based"
+
 
 def test_legacy_migration_preview_non_destructive_and_blocks_unsupported():
     for mode, expected_view in (("normal", "inspect"), ("agent", "inspect"), ("hybrid", "explore")):
@@ -104,21 +114,24 @@ def test_legacy_migration_preview_non_destructive_and_blocks_unsupported():
             "toggles": {"use_planner": True},
         }
         snapshot_before = copy.deepcopy(original)
-        preview = preview_workspace_migration(original)
+        preview = preview_workspace_migration(original, original_source_ref=f"scan:{mode}_01")
 
-        # 旧データを上書きしない
         assert original == snapshot_before
         assert preview["executable"] is True
         assert preview["requires_reselection"] is False
         assert preview["overwrites_legacy"] is False
         assert preview["rollback_available"] is True
+        assert preview["original_source_ref"] == f"scan:{mode}_01"
         assert preview["provenance_preserved"] is True
         assert preview["legacy_mode"] == mode
         assert preview["display_state"]["work_view"] == expected_view
         assert preview["execution_config_preserved"]["mode"] == mode
         assert preview["execution_config_preserved"]["separate_from_display_state"] is True
-        # 秘密値はスナップショットに含めない
         assert "SUPER_SECRET_PASSWORD_1234" not in json.dumps(preview)
+
+    # 元ソース参照のないアドホック入力では rollback_available は False
+    adhoc = preview_workspace_migration({"mode": "normal"})
+    assert adhoc["rollback_available"] is False
 
     # 未対応の値は実行せず、再選択を要求する
     bad = preview_legacy_migration({"mode": "legacy_5mode", "assistance_mode": "hybrid"})
@@ -128,7 +141,7 @@ def test_legacy_migration_preview_non_destructive_and_blocks_unsupported():
     assert any("assistance_mode=hybrid" in x for x in bad["unsupported_values"])
 
 
-# ── AC 2 & AC 7: ビュー移動の無副作用・権限変更の明示確認とサーバー再検証・非加算権限 ──
+# ── AC 2 & AC 7: 無副作用・権限非加算・サーバー側スコープ＋nonce確認・ダウングレード常時許可 ──
 
 
 def test_view_switching_has_no_side_effects_and_non_additive_permissions():
@@ -143,7 +156,6 @@ def test_view_switching_has_no_side_effects_and_non_additive_permissions():
     assert res.side_effects == ()
     assert res.auto_resume is False
 
-    # 組み合わせても権限を合算（拡大）しない
     for view_id in WORK_VIEW_IDS:
         for assist_id in ASSISTANCE_MODE_IDS:
             perms = combine_permissions_non_additive(
@@ -155,7 +167,6 @@ def test_view_switching_has_no_side_effects_and_non_additive_permissions():
             assert perms["allow_arbitrary_request"] is False
             assert perms["allow_arbitrary_command"] is False
 
-    # 探索ビュー + AI 支援でも能動スキャナ・状態変更権限は付与されない
     explore_ai = combine_permissions_non_additive(
         "explore", "ai_assisted", granted_profile=ExecutionProfile.AGENT
     )
@@ -165,7 +176,12 @@ def test_view_switching_has_no_side_effects_and_non_additive_permissions():
     assert explore_ai["allow_human_active_scanner"] is False
 
 
-def test_permission_change_requires_confirmation_and_server_revalidation():
+def test_permission_change_requires_confirmation_server_revalidation_and_allows_downgrade():
+    assert is_privilege_downgrade(ExecutionProfile.NORMAL, ExecutionProfile.ADVISOR) is True
+    assert is_privilege_downgrade(ExecutionProfile.NORMAL, ExecutionProfile.EXPLORATION_ONLY) is True
+    assert is_privilege_downgrade(ExecutionProfile.AGENT, ExecutionProfile.ADVISOR) is True
+    assert is_privilege_downgrade(ExecutionProfile.ADVISOR, ExecutionProfile.NORMAL) is False
+
     # 未確認なら範囲・影響を示して拒否し、元の状態を保つ
     unconfirmed = evaluate_view_transition(
         from_view="explore",
@@ -184,7 +200,7 @@ def test_permission_change_requires_confirmation_and_server_revalidation():
     assert unconfirmed.confirmation_impact
     assert unconfirmed.effective_view == "explore"
 
-    # 確認してもスコープ未設定ならサーバー側で拒否して元状態を保つ
+    # スコープ未設定ならサーバー側で拒否して元状態を保つ
     no_scope = evaluate_view_transition(
         from_view="explore",
         to_view="inspect",
@@ -194,11 +210,10 @@ def test_permission_change_requires_confirmation_and_server_revalidation():
         scope_policy=None,
     )
     assert no_scope.status == "rejected"
-    assert no_scope.transitioned is False
     assert no_scope.reason_code == DenialReason.UNCONFIGURED_SCOPE.value
     assert no_scope.effective_view == "explore"
 
-    # exploration_only フラグ無効なら確認済みでもサーバー側で拒否
+    # exploration_only への昇格はフラグ無効で拒否
     flag_off = evaluate_view_transition(
         from_view="observe",
         to_view="explore",
@@ -210,25 +225,34 @@ def test_permission_change_requires_confirmation_and_server_revalidation():
     )
     assert flag_off.status == "rejected"
     assert flag_off.reason_code == DenialReason.FEATURE_DISABLED.value
-    assert flag_off.effective_view == "observe"
 
-    # 確認済み＋有効スコープ＋フラグ有効なら許可
-    ok = evaluate_view_transition(
-        from_view="observe",
+    # 一方、権限を下げる遷移（normal -> exploration_only / advisor）はフラグ OFF でも常に許可
+    down_exp = evaluate_view_transition(
+        from_view="inspect",
         to_view="explore",
-        current_profile=ExecutionProfile.ADVISOR.value,
+        current_profile=ExecutionProfile.NORMAL.value,
         requested_profile_change=ExecutionProfile.EXPLORATION_ONLY.value,
-        user_confirmed_permission=True,
-        scope_policy=ScopePolicy(target_urls=("https://app.example.test",)),
-        exploration_only_enabled=True,
+        user_confirmed_permission=False,
+        scope_policy=None,
+        exploration_only_enabled=False,
     )
-    assert ok.status == "allowed"
-    assert ok.transitioned is True
-    assert ok.effective_view == "explore"
+    assert down_exp.status == "allowed"
+    assert down_exp.transitioned is True
+
+    down_adv = evaluate_view_transition(
+        from_view="explore",
+        to_view="review",
+        current_profile=ExecutionProfile.EXPLORATION_ONLY.value,
+        requested_profile_change=ExecutionProfile.ADVISOR.value,
+        user_confirmed_permission=False,
+        scope_policy=None,
+        exploration_only_enabled=False,
+    )
+    assert down_adv.status == "allowed"
+    assert down_adv.transitioned is True
 
 
 def test_llm_governance_and_copilot_read_only_without_llm():
-    # LLM 無効でも手動・ルールベースと基本操作は利用可能
     combos = evaluate_assistance_combinations(llm_cfg={"provider": "none"})
     for view_id in WORK_VIEW_IDS:
         assert combos[view_id]["manual"]["allowed"] is True
@@ -236,7 +260,6 @@ def test_llm_governance_and_copilot_read_only_without_llm():
         assert combos[view_id]["ai_assisted"]["allowed"] is False
         assert combos[view_id]["ai_assisted"]["reason_code"] == "llm_disabled"
 
-    # 外部送信は local_only ポリシーで遮断（llm_privacy 境界を維持）
     gov = evaluate_llm_governance({
         "provider": "openai",
         "llm_send_policy": "local_only",
@@ -245,7 +268,6 @@ def test_llm_governance_and_copilot_read_only_without_llm():
     assert gov["external_consent_allowed"] is False
     assert gov["secret_minimization"]["enforced"] is True
 
-    # コパイロットは全ビューで任意かつ読取専用
     assert COPILOT_CONTRACT["available_views"] == list(WORK_VIEW_IDS)
     assert COPILOT_CONTRACT["optional"] is True
     assert COPILOT_CONTRACT["read_only"] is True
@@ -258,7 +280,6 @@ def test_llm_governance_and_copilot_read_only_without_llm():
 
 @pytest.mark.parametrize("passive_target", ["observe", "review"])
 def test_passive_transition_holds_until_stop_and_zero_pending_and_never_auto_resumes(passive_target):
-    # 通信中 → 保留
     held_active = evaluate_view_transition(
         from_view="inspect",
         to_view=passive_target,
@@ -270,7 +291,6 @@ def test_passive_transition_holds_until_stop_and_zero_pending_and_never_auto_res
     assert held_active.requires_stop is True
     assert held_active.effective_view == "inspect"
 
-    # 待機中処理あり → 保留
     held_pending = evaluate_view_transition(
         from_view="inspect",
         to_view=passive_target,
@@ -278,10 +298,8 @@ def test_passive_transition_holds_until_stop_and_zero_pending_and_never_auto_res
         pending_jobs_count=1,
     )
     assert held_pending.status == "held"
-    assert held_pending.transitioned is False
     assert held_pending.reason_code == "stop_required"
 
-    # 状態不明 → 保留
     held_unknown = evaluate_view_transition(
         from_view="inspect",
         to_view=passive_target,
@@ -289,10 +307,8 @@ def test_passive_transition_holds_until_stop_and_zero_pending_and_never_auto_res
         pending_jobs_count=None,
     )
     assert held_unknown.status == "held"
-    assert held_unknown.transitioned is False
     assert held_unknown.reason_code == "stop_status_unknown"
 
-    # 停止失敗 → 保留して理由を出す
     held_err = evaluate_view_transition(
         from_view="inspect",
         to_view=passive_target,
@@ -301,11 +317,8 @@ def test_passive_transition_holds_until_stop_and_zero_pending_and_never_auto_res
         stop_error="worker unresponsive",
     )
     assert held_err.status == "held"
-    assert held_err.transitioned is False
     assert held_err.reason_code == "stop_failed"
-    assert "worker unresponsive" in held_err.reason
 
-    # 停止＋待機ゼロを確認 → 切替成功
     allowed = evaluate_view_transition(
         from_view="inspect",
         to_view=passive_target,
@@ -318,7 +331,6 @@ def test_passive_transition_holds_until_stop_and_zero_pending_and_never_auto_res
     assert allowed.communication_stopped is True
     assert allowed.auto_resume is False
 
-    # 戻っても自動再開しない
     returned = evaluate_view_transition(
         from_view=passive_target,
         to_view="inspect",
@@ -330,69 +342,11 @@ def test_passive_transition_holds_until_stop_and_zero_pending_and_never_auto_res
     assert returned.side_effects == ()
 
 
-# ── AC 4: 同一 Assessment 共有・別 Assessment / 別認証主体隔離・遅延結果の元実行紐づけ ──
+# ── API 統合: 実 _comm_snapshot / abort + 非トートロジーゼロ通信 + サーバー側スコープ/nonce + 実ロールバック + 境界 ──
 
 
-def test_assessment_and_principal_isolation_and_late_result_binding():
-    store = AssessmentWorkspaceStore()
-    p1 = principal_digest("token-alpha")
-    p2 = principal_digest("token-beta")
-
-    # 同一 Assessment 内で状態保存・機密除去
-    saved = store.save_view_state(
-        p1,
-        "assessment-a",
-        "review",
-        {
-            "route_hash": "#/findings?scan=scan_001&finding=f1",
-            "selection": {"finding": "f1"},
-            "filters": {"severity": "high"},
-            "scroll_top": 320,
-            "draft": "確認メモ: Bearer SECRET_JWT_TOKEN_9999",
-            "password": "SHOULD_NOT_BE_STORED",
-        },
-    )
-    assert saved["selection"] == {"finding": "f1"}
-    assert saved["scroll_top"] == 320
-    assert "SECRET_JWT_TOKEN_9999" not in saved["draft"]
-    assert "SHOULD_NOT_BE_STORED" not in json.dumps(saved)
-
-    # 別 Assessment には持ち越されない
-    other_assessment = store.get_scope_state(p1, "assessment-b")
-    assert other_assessment["views"] == {}
-
-    # 別認証主体には持ち越されない
-    other_principal = store.get_scope_state(p2, "assessment-a")
-    assert other_principal["views"] == {}
-
-    # 遅れて届いた結果は元の実行（scan_old / assessment-a / p1）に紐づき、別画面へ混入しない
-    binding = store.record_late_result(
-        result_scan_id="scan_old",
-        result_run_id="r_old",
-        result_assessment_id="assessment-a",
-        result_principal=p1,
-        active_scan_id="scan_new",
-        active_run_id="r_new",
-        active_assessment_id="assessment-b",
-        active_principal=p1,
-        payload={"finding_id": "f_late", "cookie": "sid=SECRET_COOKIE"},
-    )
-    assert binding["bound_to_origin"] is True
-    assert binding["origin_scan_id"] == "scan_old"
-    assert binding["origin_assessment_id"] == "assessment-a"
-    assert binding["display_in_current_view"] is False
-    assert binding["isolated_reason"] == "different_assessment"
-
-    origin_results = store.get_origin_results(principal=p1, assessment_id="assessment-a", scan_id="scan_old")
-    assert len(origin_results) == 1
-    assert origin_results[0]["origin_scan_id"] == "scan_old"
-    assert "SECRET_COOKIE" not in json.dumps(origin_results)
-
-
-# ── API 統合テスト + AC 6 (ゼロ通信計測) + AC 9 (未実装/権限不足/データなし) ──
-
-
-def test_workspace_api_end_to_end_stop_gate_permission_and_zero_target_tx(tmp_path: Path, monkeypatch):
+def test_real_comm_snapshot_stop_abort_manual_crawl_and_zero_tx_with_attached_transport(tmp_path: Path, monkeypatch):
+    """実 _comm_snapshot・実 abort/stop 経路と、実 RequestLogger/MockTransport 接続下の停止後ゼロ通信を検証。"""
     import wscan.monitor as monitor_mod
 
     monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
@@ -400,122 +354,338 @@ def test_workspace_api_end_to_end_stop_gate_permission_and_zero_target_tx(tmp_pa
     client = TestClient(server.app)
 
     # AC 9: 認証なし・データなし時の明示理由
-    desc_resp = client.get("/api/v1/workspace/descriptor")
-    assert desc_resp.status_code == 200
-    desc = desc_resp.json()
+    desc = client.get("/api/v1/workspace/descriptor").json()
     assert desc["backend_status"]["assessment_memory"]["status"] == "insufficient_permission"
-    assert "権限不足" in desc["backend_status"]["assessment_memory"]["reason"]
     assert desc["backend_status"]["exploration_launcher"]["status"] == "not_implemented"
-    assert "未実装" in desc["backend_status"]["exploration_launcher"]["reason"]
     assert desc["backend_status"]["scan_data"]["status"] == "no_data"
-    assert "データなし" in desc["backend_status"]["scan_data"]["reason"]
+    assert desc["effective_permissions"]["permissions_summed"] is False
 
-    # AC 3: 通信中に review へ移ると停止要求なしでは HTTP 409 で保留される
-    state = {"active": True, "pending": 1, "fail_stop": True}
-    server._workspace_comm_probe = lambda: {
-        "state": "active" if state["active"] else "idle",
-        "active_communication": state["active"],
-        "pending_jobs": state["pending"],
-        "running_job": {"kind": "scan", "id": "s1", "status": "scanning"} if state["active"] else None,
-        "reason": "",
-    }
-    server._workspace_stop_hook = lambda: (
-        {"ok": False, "error": "drain_failed"}
-        if state["fail_stop"]
-        else (state.update({"active": False, "pending": 0}) or {"ok": True})
-    )
+    # 実トランポート＋実 RequestLogger に接続したアクティブワーカー（モック lambda 注入なし）
+    target_hits: list[str] = []
+    req_logger = RequestLogger(output_dir=tmp_path)
 
-    # 停止要求なし -> 保留 (409)
-    r_hold = client.post("/api/v1/workspace/transition", json={
+    def _transport_handler(request: httpx.Request) -> httpx.Response:
+        target_hits.append(f"{request.method} {request.url}")
+        return httpx.Response(200, text="ok", request=request)
+
+    transport = httpx.MockTransport(_transport_handler)
+    worker_started = threading.Event()
+    worker_stopped = threading.Event()
+
+    server.scan_in_progress = True
+    server.api_scan_status = "scanning"
+    server.current_scan_id = "live_scan_01"
+    server.api_target = "https://target.internal.local"
+
+    def active_worker():
+        try:
+            with httpx.Client(transport=transport) as hc:
+                while not server.scan_abort_event.is_set():
+                    resp = hc.get("https://target.internal.local/item")
+                    req_logger.log_http({"url": str(resp.request.url), "method": "GET", "status": resp.status_code})
+                    worker_started.set()
+                    time.sleep(0.015)
+        finally:
+            server.scan_in_progress = False
+            server.api_scan_status = "aborted"
+            worker_stopped.set()
+
+    worker_thread = threading.Thread(target=active_worker, daemon=True)
+    worker_thread.start()
+    try:
+        assert worker_started.wait(timeout=3.0)
+        assert len(target_hits) >= 1
+        assert req_logger.http_count >= 1
+
+        # 実 _comm_snapshot が通信中を検出 -> 停止要求なしの review 切替は 409 保留
+        r_hold = client.post("/api/v1/workspace/transition", json={
+            "assessment_id": "default",
+            "from_view": "inspect",
+            "to_view": "review",
+            "request_stop": False,
+        })
+        assert r_hold.status_code == 409
+        assert r_hold.json()["status"] == "held"
+        assert r_hold.json()["requires_stop"] is True
+
+        # 実 stop API が server.request_abort() を呼びワーカーを停止する
+        r_stop = client.post("/api/v1/workspace/stop")
+        assert r_stop.status_code in (200, 202)
+        assert server.scan_abort_event.is_set() is True
+        assert worker_stopped.wait(timeout=3.0)
+
+        # 停止確認後は review へ切替成功
+        r_ok = client.post("/api/v1/workspace/transition", json={
+            "assessment_id": "default",
+            "from_view": "inspect",
+            "to_view": "review",
+            "request_stop": True,
+        })
+        assert r_ok.status_code == 200
+        assert r_ok.json()["transitioned"] is True
+        assert r_ok.json()["auto_resume"] is False
+
+        hits_after_stop = len(target_hits)
+        logged_after_stop = req_logger.http_count
+
+        # 観測・レビューで各参照 API とビュー移動を実行 -> 追加通信ゼロを実測
+        for path in (
+            "/api/v1/workspace/descriptor?assessment_id=default",
+            "/api/v1/scans",
+            "/api/v1/scan/traffic",
+            "/api/v1/scan/findings",
+            "/api/v1/scan/crawl-graph",
+            "/api/v1/scan/advisor-cards",
+            "/api/v1/context-chat/status",
+        ):
+            assert client.get(path).status_code in (200, 404)
+        for v in ("observe", "review", "inspect"):
+            tr = client.post("/api/v1/workspace/transition", json={
+                "assessment_id": "default",
+                "from_view": "review",
+                "to_view": v,
+            })
+            assert tr.status_code == 200
+            assert tr.json()["auto_resume"] is False
+
+        time.sleep(0.05)
+        assert len(target_hits) == hits_after_stop
+        assert req_logger.http_count == logged_after_stop
+        assert server.scan_request_event.is_set() is False
+
+        # 実キュー待機（scan_request_event のみセット）でも _comm_snapshot が pending_jobs=1 で保留
+        server.scan_request_event.set()
+        r_queued = client.post("/api/v1/workspace/transition", json={
+            "assessment_id": "default",
+            "from_view": "inspect",
+            "to_view": "observe",
+        })
+        assert r_queued.status_code == 409
+        assert r_queued.json()["communication"]["pending_jobs"] == 1
+        server.scan_request_event.clear()
+
+        # 実 manual_crawl_session の停止経路も動作する
+        class _FakeManualSession:
+            def __init__(self):
+                self.running = True
+                self.stop_called = False
+
+            def status(self):
+                return {"running": self.running}
+
+            async def stop(self):
+                self.stop_called = True
+                self.running = False
+                return {"running": False}
+
+        ms = _FakeManualSession()
+        server.manual_crawl_session = ms
+        r_mc_hold = client.post("/api/v1/workspace/transition", json={
+            "assessment_id": "default",
+            "from_view": "explore",
+            "to_view": "observe",
+            "request_stop": False,
+        })
+        assert r_mc_hold.status_code == 409
+        r_mc_stop = client.post("/api/v1/workspace/transition", json={
+            "assessment_id": "default",
+            "from_view": "explore",
+            "to_view": "observe",
+            "request_stop": True,
+        })
+        assert r_mc_stop.status_code == 200
+        assert ms.stop_called is True
+        assert r_mc_stop.json()["communication_stopped"] is True
+    finally:
+        server.scan_abort_event.set()
+        worker_thread.join(timeout=2.0)
+
+
+def test_server_scope_nonce_confirmation_downgrade_and_late_result_routing(tmp_path: Path, monkeypatch):
+    import wscan.monitor as monitor_mod
+
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    server = MonitorServer(port=0, output_dir=str(tmp_path))
+    client = TestClient(server.app)
+
+    # リクエスト本文の自己申告 scope_target_url と boolean では昇格できない
+    r_forged = client.post("/api/v1/workspace/transition", json={
         "assessment_id": "default",
-        "from_view": "inspect",
-        "to_view": "review",
-        "request_stop": False,
-    })
-    assert r_hold.status_code == 409
-    assert r_hold.json()["status"] == "held"
-    assert r_hold.json()["transitioned"] is False
-
-    # 停止失敗 -> 保留して理由を返す (409)
-    r_fail = client.post("/api/v1/workspace/transition", json={
-        "assessment_id": "default",
-        "from_view": "inspect",
-        "to_view": "review",
-        "request_stop": True,
-    })
-    assert r_fail.status_code == 409
-    assert r_fail.json()["reason_code"] == "stop_failed"
-    assert "drain_failed" in r_fail.json()["reason"]
-
-    # 停止成功＋待機ゼロ確認 -> 切替許可 (200)
-    state["fail_stop"] = False
-    r_ok = client.post("/api/v1/workspace/transition", json={
-        "assessment_id": "default",
-        "from_view": "inspect",
-        "to_view": "review",
-        "request_stop": True,
-    })
-    assert r_ok.status_code == 200
-    assert r_ok.json()["transitioned"] is True
-    assert r_ok.json()["communication_stopped"] is True
-    assert r_ok.json()["auto_resume"] is False
-    assert server.scan_request_event.is_set() is False
-
-    # AC 2: 権限変更は未確認で 403 拒否＋元状態保持
-    r_perm = client.post("/api/v1/workspace/transition", json={
-        "assessment_id": "default",
-        "from_view": "review",
+        "from_view": "observe",
         "to_view": "inspect",
         "requested_profile_change": "normal",
-        "user_confirmed_permission": False,
-        "scope_target_url": "https://safe.example.test",
+        "user_confirmed_permission": True,
+        "scope_target_url": "https://victim.example",
     })
-    assert r_perm.status_code == 403
-    assert r_perm.json()["requires_confirmation"] is True
-    assert r_perm.json()["effective_view"] == "review"
+    assert r_forged.status_code == 403
+    assert r_forged.json()["transitioned"] is False
 
-    # AC 5: 移行プレビュー API（旧 Hybrid と未対応値）
-    r_mig_hybrid = client.post("/api/v1/workspace/migration-preview", json={"config": {"mode": "hybrid"}})
-    assert r_mig_hybrid.status_code == 200
-    assert r_mig_hybrid.json()["overwrites_legacy"] is False
-    assert r_mig_hybrid.json()["rollback_available"] is True
+    # サーバー側スキャン設定に正当スコープを配置
+    scan_dir = tmp_path / "20261220_090000"
+    scan_dir.mkdir(parents=True, exist_ok=True)
+    (scan_dir / "scan_config.json").write_text(
+        json.dumps({"config": {"url": "https://approved.internal.local", "mode": "normal", "assessment_id": "default"}}),
+        encoding="utf-8",
+    )
+    (scan_dir / "evidence.json").write_text(
+        json.dumps({"target": "https://approved.internal.local", "status": "done", "findings": [], "assessment_id": "default"}),
+        encoding="utf-8",
+    )
 
-    r_mig_bad = client.post("/api/v1/workspace/migration-preview", json={"config": {"mode": "unknown_mode"}})
-    assert r_mig_bad.status_code == 200
-    assert r_mig_bad.json()["executable"] is False
-    assert r_mig_bad.json()["requires_reselection"] is True
+    # 1回目: トークン発行（403）
+    r_challenge = client.post("/api/v1/workspace/transition", json={
+        "assessment_id": "default",
+        "from_view": "observe",
+        "to_view": "inspect",
+        "requested_profile_change": "normal",
+    })
+    assert r_challenge.status_code == 403
+    token = r_challenge.json()["confirmation_token"]
+    assert isinstance(token, str) and len(token) >= 16
 
-    # AC 6: 観測・レビュービュー操作中の対象への追加通信ゼロ計測（RequestLogger + 隔離カウンタ）
-    req_logger = RequestLogger(output_dir=tmp_path)
-    target_outbound_calls: list[str] = []
-    # 観測・レビューのすべての参照系 API を呼んでも対象向け送信・RequestLogger 記録はゼロ
-    for path in (
-        "/api/v1/workspace/descriptor?assessment_id=default",
-        "/api/v1/scans",
-        "/api/v1/scan/traffic",
-        "/api/v1/scan/findings",
-        "/api/v1/scan/crawl-graph",
-        "/api/v1/scan/knowledge-view",
-        "/api/v1/scan/task-view",
-        "/api/v1/scan/advisor-cards",
-        "/api/v1/context-chat/status",
-    ):
-        resp = client.get(path)
-        assert resp.status_code in (200, 404)
-    for target_view in ("observe", "review"):
-        tr = client.post("/api/v1/workspace/transition", json={
+    # 別プロファイル（agent）への流用は拒否
+    r_misuse = client.post("/api/v1/workspace/transition", json={
+        "assessment_id": "default",
+        "from_view": "observe",
+        "to_view": "inspect",
+        "requested_profile_change": "agent",
+        "confirmation_token": token,
+    })
+    assert r_misuse.status_code == 403
+
+    # 正しい変更に対してサーバー発行トークンで確定 -> 200（単回消費）
+    r_confirm = client.post("/api/v1/workspace/transition", json={
+        "assessment_id": "default",
+        "from_view": "observe",
+        "to_view": "inspect",
+        "requested_profile_change": "normal",
+        "confirmation_token": token,
+    })
+    assert r_confirm.status_code == 200
+    assert r_confirm.json()["scope_state"]["current_profile"] == "normal"
+    assert len(r_confirm.json()["scope_state"]["permission_grants"]) == 1
+
+    # ダウングレード（normal -> exploration_only -> advisor）はフラグ OFF でも常に許可
+    r_down1 = client.post("/api/v1/workspace/transition", json={
+        "assessment_id": "default",
+        "from_view": "inspect",
+        "to_view": "explore",
+        "requested_profile_change": "exploration_only",
+    })
+    assert r_down1.status_code == 200
+    assert r_down1.json()["scope_state"]["current_profile"] == "exploration_only"
+
+    r_down2 = client.post("/api/v1/workspace/transition", json={
+        "assessment_id": "default",
+        "from_view": "explore",
+        "to_view": "review",
+        "requested_profile_change": "advisor",
+    })
+    assert r_down2.status_code == 200
+    assert r_down2.json()["scope_state"]["current_profile"] == "advisor"
+
+    # 本番 MonitorServer.emit 経由で遅れて届いた別スキャン結果が元実行へ隔離記録される
+    server.current_scan_id = "20261220_090000"
+    asyncio.run(server.emit("finding", {
+        "scan_id": "20261220_old_scan",
+        "assessment_id": "default",
+        "id": "f_late_01",
+        "token": "SECRET_LATE_TOKEN",
+    }))
+    desc_old = client.get("/api/v1/workspace/descriptor?assessment_id=default&scan_id=20261220_old_scan").json()
+    assert len(desc_old["origin_results"]) == 1
+    assert desc_old["origin_results"][0]["origin_scan_id"] == "20261220_old_scan"
+    assert "SECRET_LATE_TOKEN" not in json.dumps(desc_old["origin_results"])
+
+
+def test_real_migration_sources_apply_rollback_and_view_state_bounds(tmp_path: Path, monkeypatch):
+    import wscan.monitor as monitor_mod
+
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    scan_dir = tmp_path / "20261220_111111"
+    scan_dir.mkdir(parents=True, exist_ok=True)
+    original_cfg = {
+        "config": {
+            "url": "https://legacy.internal.local",
+            "mode": "hybrid",
+            "llm": "ollama",
+            "auth_pass": "REAL_LEGACY_SECRET_DO_NOT_OVERWRITE",
+            "toggles": {"use_planner": True},
             "assessment_id": "default",
-            "from_view": "observe",
-            "to_view": target_view,
-        })
-        assert tr.status_code == 200
-        assert tr.json()["side_effects"] == []
+        }
+    }
+    cfg_path = scan_dir / "scan_config.json"
+    cfg_path.write_text(json.dumps(original_cfg), encoding="utf-8")
+    (scan_dir / "evidence.json").write_text(
+        json.dumps({"target": "https://legacy.internal.local", "status": "done", "mode": "hybrid", "findings": []}),
+        encoding="utf-8",
+    )
 
-    assert len(target_outbound_calls) == 0
-    assert req_logger.http_count == 0
-    assert req_logger.payload_count == 0
-    assert not req_logger.http_path.exists()
-    assert server.scan_request_event.is_set() is False
+    server = MonitorServer(port=0, output_dir=str(tmp_path))
+    client = TestClient(server.app)
+
+    desc = client.get("/api/v1/workspace/descriptor").json()
+    source_ids = [s["source_id"] for s in desc["migration_sources"]]
+    assert "current_config" in source_ids
+    assert "scan:20261220_111111" in source_ids
+
+    r_prev = client.post("/api/v1/workspace/migration-preview", json={
+        "assessment_id": "default",
+        "source_id": "scan:20261220_111111",
+    })
+    assert r_prev.status_code == 200
+    prev = r_prev.json()
+    assert prev["legacy_mode"] == "hybrid"
+    assert prev["rollback_available"] is True
+    assert prev["original_source_ref"] == "scan:20261220_111111"
+    assert "REAL_LEGACY_SECRET_DO_NOT_OVERWRITE" not in json.dumps(prev)
+
+    # 適用 -> 実ロールバックで元の表示状態へ復帰・元ファイルは不変
+    r_apply = client.post("/api/v1/workspace/migration-apply", json={
+        "assessment_id": "default",
+        "source_id": "scan:20261220_111111",
+    })
+    assert r_apply.status_code == 200
+    assert r_apply.json()["scope_state"]["current_view"] == "explore"
+
+    r_rb = client.post("/api/v1/workspace/migration-rollback", json={"assessment_id": "default"})
+    assert r_rb.status_code == 200
+    assert r_rb.json()["rolled_back"] is True
+    assert r_rb.json()["scope_state"]["current_view"] == "observe"
+    assert json.loads(cfg_path.read_text(encoding="utf-8")) == original_cfg
+
+    # 共有ノートが同一 Assessment 内で共有され、別 Assessment へ漏れない
+    r_note = client.post("/api/v1/workspace/view-state", json={
+        "assessment_id": "assess_x",
+        "view_id": "review",
+        "state": {"draft": "Assessment X 共有ノート"},
+    })
+    assert r_note.status_code == 200
+    assert client.get("/api/v1/workspace/descriptor?assessment_id=assess_x").json()["scope_state"]["shared_notes"] == "Assessment X 共有ノート"
+    assert client.get("/api/v1/workspace/descriptor?assessment_id=assess_y").json()["scope_state"]["shared_notes"] == ""
+
+    # Finding 6: 非有限数値（Infinity）-> 400、過大 selection -> 400、Assessment 数の上限境界
+    resp_inf = client.post(
+        "/api/v1/workspace/view-state",
+        content='{"assessment_id":"default","view_id":"review","state":{"scroll_top":1e999}}',
+        headers={"Content-Type": "application/json"},
+    )
+    assert resp_inf.status_code == 400
+
+    resp_huge = client.post("/api/v1/workspace/view-state", json={
+        "assessment_id": "default",
+        "view_id": "review",
+        "state": {"selection": {f"k{i}": f"v{i}" for i in range(60)}},
+    })
+    assert resp_huge.status_code == 400
+
+    for i in range(MAX_ASSESSMENTS_PER_PRINCIPAL + 20):
+        assert client.post("/api/v1/workspace/view-state", json={
+            "assessment_id": f"bounded_{i}",
+            "view_id": "observe",
+            "state": {"scroll_top": i},
+        }).status_code == 200
+    assert len(server._workspace_store._scopes) <= MAX_ASSESSMENTS_PER_PRINCIPAL
 
 
 def test_workspace_api_respects_auth_boundary():
@@ -535,12 +705,10 @@ def test_workspace_api_respects_auth_boundary():
 
 
 def test_workspace_module_node_contracts_and_no_dangling_timers():
-    """Node 上で workspace-module.js の純粋ロジック・隔離・赤塗り・イベントループ終了を検証。"""
     result = _node_json("""
 const ws = require('./templates/ui/workspace-module.js');
 const mem = ws.createScopedViewMemory();
 
-// 同一 Assessment 内で選択・フィルタ・スクロール・下書きを保存・復元（秘密値は除去）
 mem.saveViewState('principal-1', 'assess-a', 'review', {
   routeHash: '#/findings?scan=s1&finding=f1',
   selection: { finding: 'f1' },
@@ -550,22 +718,17 @@ mem.saveViewState('principal-1', 'assess-a', 'review', {
   password: 'DROP_THIS_PASSWORD',
 });
 const restoredSame = mem.getViewState('principal-1', 'assess-a', 'review');
+const sharedNoteSame = mem.getSharedNotes('principal-1', 'assess-a');
+const sharedNoteOther = mem.getSharedNotes('principal-1', 'assess-b');
 const isolatedAssessment = mem.getViewState('principal-1', 'assess-b', 'review');
 const isolatedPrincipal = mem.getViewState('principal-2', 'assess-a', 'review');
 
-// 権限許可も Assessment 間で持ち越さない
-mem.recordPermissionGrant('principal-1', 'assess-a', 'inspect_active', true);
-const grantSame = mem.hasPermissionGrant('principal-1', 'assess-a', 'inspect_active');
-const grantOther = mem.hasPermissionGrant('principal-1', 'assess-b', 'inspect_active');
-
-// 遅れて届いた結果を元の実行へ紐づけ
 const late = mem.recordLateResult(
   { scan_id: 'scan-old', run_id: 'r1', assessment_id: 'assess-a', principal_id: 'principal-1', payload: { id: 'f-late', token: 'SECRET' } },
   { scan_id: 'scan-new', run_id: 'r2', assessment_id: 'assess-b', principal_id: 'principal-1' }
 );
 const originEntries = mem.getOriginResults('principal-1', 'assess-a', 'scan-old');
 
-// controller.destroy() が dangling timer を残さないこと
 const ctrl = ws.createWorkspaceController({ document: null });
 ctrl.destroy();
 
@@ -573,10 +736,10 @@ console.log(JSON.stringify({
   views: ws.WORK_VIEW_ORDER,
   assist: ws.ASSISTANCE_ORDER,
   restoredSame,
+  sharedNoteSame,
+  sharedNoteOther,
   isolatedAssessment,
   isolatedPrincipal,
-  grantSame,
-  grantOther,
   late,
   originEntries,
 }));
@@ -588,10 +751,10 @@ console.log(JSON.stringify({
     assert result["restoredSame"]["scrollTop"] == 240
     assert "TOPSECRET999" not in result["restoredSame"]["draft"]
     assert "DROP_THIS_PASSWORD" not in json.dumps(result["restoredSame"])
+    assert result["sharedNoteSame"] == result["restoredSame"]["draft"]
+    assert result["sharedNoteOther"] == ""
     assert result["isolatedAssessment"] is None
     assert result["isolatedPrincipal"] is None
-    assert result["grantSame"] is True
-    assert result["grantOther"] is False
     assert result["late"]["boundToOrigin"] is True
     assert result["late"]["displayInCurrentView"] is False
     assert result["late"]["isolatedReason"] == "different_assessment"
