@@ -68,14 +68,37 @@ _HEADER_CHECKS = [
     ),
 ]
 
+_PASSIVE_RULES = tuple("missing_" + h[0] for h in _HEADER_CHECKS) + (
+    "security_header_unsafe_csp", "security_header_short_hsts",
+)
+
+
+def evaluate_security_header_rules(headers, content_type: str = "") -> dict[str, bool] | None:
+    """受信済みレスポンスの受動ルールを評価する（HTTP送信なし）。
+
+    明示された非 HTML は None、評価可能な document は全 PASSIVE_RULES の真偽を返す。
+    Scanner と Alert が同じ判定結果を共有する。
+    """
+    if content_type and "html" not in str(content_type).lower():
+        return None
+    normalized = {str(key).lower(): value for key, value in (headers or {}).items()}
+    result = {rule: header not in normalized
+              for header, _description, _severity, _recommendation in _HEADER_CHECKS
+              for rule in ("missing_" + header,)}
+    csp = str(normalized.get("content-security-policy") or "")
+    result["security_header_unsafe_csp"] = bool(csp and "unsafe-inline" in csp.lower())
+    hsts = str(normalized.get("strict-transport-security") or "")
+    match = re.search(r"max-age\s*=\s*(\d+)", hsts, re.IGNORECASE) if hsts else None
+    result["security_header_short_hsts"] = bool(match and int(match.group(1)) < 86400)
+    return result
+
 
 class SecurityHeadersScanner(BaseScanner):
     """HTTP security headers audit scanner."""
 
     HAS_PAGE_LEVEL = True
     CHECK_TYPE = "security_headers"
-    PASSIVE_RULES = tuple("missing_" + h[0] for h in _HEADER_CHECKS) + (
-        "security_header_unsafe_csp", "security_header_short_hsts")
+    PASSIVE_RULES = _PASSIVE_RULES
     CONTRACT = ScannerContract(
         execution_kinds=frozenset({ExecutionKind.PAGE_ANALYSIS}),
         capabilities=(
@@ -168,21 +191,18 @@ class SecurityHeadersScanner(BaseScanner):
         # 脆弱ケースで、まさに本 scanner が報告すべき対象）。
         headers = {k.lower(): v for k, v in response.get("headers", {}).items()}
 
-        # CSP/HSTS/XFO 等の document セキュリティヘッダは **HTML document** に対して意味を持つ。
-        # crawl が nav アンカー等で拾った raw asset（.js/.css/.json/画像）を監査すると、これらを
-        # 持たない当然の非 document 応答を「未設定」と誤報する FP になる（clickjacking と同じガード）。
-        # content-type が **明示的に非 HTML** のときだけ skip し、欠落時は従来どおり
-        # 監査して FN を作らない。
         ctype = (headers.get("content-type", "") or "").lower()
-        if ctype and "html" not in ctype:
+        passive_results = evaluate_security_header_rules(headers, ctype)
+        if passive_results is None:
             for rule in self.PASSIVE_RULES:
                 self._passive_decision(pair, False, rule, outcome="skipped")
             return []
 
         findings = []
         for header, description, severity, recommendation in _HEADER_CHECKS:
-            attempt = self._passive_decision(pair, header not in headers, "missing_" + header)
-            if header not in headers:
+            matched = passive_results["missing_" + header]
+            attempt = self._passive_decision(pair, matched, "missing_" + header)
+            if matched:
                 finding = await self.record_finding(
                     url=url,
                     field_name=f"(Header: {header})",
@@ -207,9 +227,10 @@ class SecurityHeadersScanner(BaseScanner):
 
         # Special check: CSP present but allows unsafe-inline
         csp = headers.get("content-security-policy", "")
-        attempt = self._passive_decision(pair, bool(csp and "unsafe-inline" in csp.lower()),
+        unsafe_csp = passive_results["security_header_unsafe_csp"]
+        attempt = self._passive_decision(pair, unsafe_csp,
                                          "security_header_unsafe_csp")
-        if csp and "unsafe-inline" in csp.lower():
+        if unsafe_csp:
             finding = await self.record_finding(
                 url=url,
                 field_name="(Header: content-security-policy)",
@@ -240,10 +261,11 @@ class SecurityHeadersScanner(BaseScanner):
         # Special check: HSTS present but max-age is too short
         hsts = headers.get("strict-transport-security", "")
         m = re.search(r"max-age\s*=\s*(\d+)", hsts, re.IGNORECASE) if hsts else None
-        attempt = self._passive_decision(pair, bool(m and int(m.group(1)) < 86400),
+        short_hsts = passive_results["security_header_short_hsts"]
+        attempt = self._passive_decision(pair, short_hsts,
                                          "security_header_short_hsts")
         if hsts:
-            if m and int(m.group(1)) < 86400:  # Less than 1 day
+            if short_hsts and m:  # Less than 1 day
                 finding = await self.record_finding(
                     url=url,
                     field_name="(Header: strict-transport-security)",

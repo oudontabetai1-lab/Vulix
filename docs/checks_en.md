@@ -676,6 +676,7 @@ Coverage is limited to inspected inputs/pages and observable responses; untested
 **References:**
 
 - CWE 200\.html — `https://cwe.mitre.org/data/definitions/200.html`
+- OWASP WSTG\-INFO\-05 — `https://owasp.org/www-project-web-security-testing-guide/latest/05-Information_Gathering/05-Review_Web_Page_Content_for_Information_Leakage/`
 
 ## js\_static
 
@@ -1443,7 +1444,7 @@ Coverage is limited to inspected inputs/pages and observable responses; untested
 
 **References:**
 
-- None declared.
+- OWASP WSTG\-CONF\-07 — `https://owasp.org/www-project-web-security-testing-guide/latest/02-Configuration_and_Deployment_Management/07-Test_HTTP_Strict_Transport_Security/`
 
 ## session
 

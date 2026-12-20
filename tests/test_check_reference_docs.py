@@ -12,6 +12,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_checked_in_pages_match_generator_and_all_registry_metadata():
+    # Other catalog tests exercise unreadable catalogs; reload the checked-in source here.
+    import wscan.check_catalog as catalog
+    catalog._loaded = False
+    catalog._entries = ()
+    catalog._version = None
     generated = render_documents()
     manifest = build_capability_manifest()
     assert set(generated) == {"ja", "en"}

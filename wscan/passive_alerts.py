@@ -6,13 +6,18 @@ Alert はレビュー用の仮説であり、Finding へ変換しない。カス
 from __future__ import annotations
 
 from dataclasses import dataclass
+from copy import deepcopy
 import hashlib
-import json
+import re
 from typing import Any, Mapping, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
 from wscan.check_catalog import catalog_version, get_check_references
 from wscan.request_logger import redact_text, redact_url
+from wscan.scanners.info_disclosure import _CONTENT_PATTERNS, _TECH_HEADERS
+from wscan.scanners.security_headers import (
+    _HEADER_CHECKS, SecurityHeadersScanner, evaluate_security_header_rules,
+)
 
 ALERT_SCHEMA_VERSION = "1.0"
 MAX_CUSTOM_RULES = 100
@@ -20,10 +25,12 @@ MAX_RULE_TEXT = 256
 MAX_EVALUATIONS = 1000
 MAX_ALERTS = 5000
 MAX_HISTORY = 100
+MAX_CAPTURE_IDS = 100
+MAX_BODY_PREVIEW = 8192
 STATES = frozenset({"open", "suppressed", "false_positive", "on_hold", "recheck"})
 OPERATORS = frozenset({"equals", "contains", "starts_with", "ends_with", "present", "missing"})
 SELECTORS = frozenset({"http.status", "http.method", "http.response_headers", "http.response_body_preview"})
-ALLOWED_HEADERS = frozenset({"content-security-policy", "x-content-type-options", "strict-transport-security", "x-frame-options", "referrer-policy", "server"})
+ALLOWED_HEADERS = frozenset({"content-security-policy", "x-content-type-options", "strict-transport-security", "x-frame-options", "referrer-policy", "permissions-policy", "cross-origin-opener-policy", *_TECH_HEADERS})
 
 
 @dataclass(frozen=True)
@@ -53,17 +60,18 @@ def custom_rules_from_data(rows: Any) -> tuple[list[Rule], dict[str, Any]]:
         if any(not isinstance(raw[k], str) for k in raw):
             invalid += 1
             continue
+        raw["severity"] = raw["severity"] or "info"
         selector_ok = raw["selector"] in SELECTORS or (
             raw["selector"].startswith("http.response_headers.")
             and raw["selector"].removeprefix("http.response_headers.").lower() in ALLOWED_HEADERS
         )
-        if (not raw["rule_id"] or len(raw["rule_id"]) > 80 or not raw["version"] or len(raw["version"]) > 40
+        if (not raw["rule_id"] or raw["rule_id"].startswith("passive.") or len(raw["rule_id"]) > 80 or not raw["version"] or len(raw["version"]) > 40
                 or not selector_ok or raw["operator"] not in OPERATORS
                 or len(raw["value"]) > MAX_RULE_TEXT or raw["severity"] not in {"critical", "high", "medium", "low", "info"}
                 or len(raw["reason"]) > MAX_RULE_TEXT or len(raw["check_id"]) > 80):
             invalid += 1
             continue
-        accepted.append(Rule(raw["rule_id"], raw["version"], "custom", raw["selector"], raw["operator"], raw["value"], raw["severity"] or "info", raw["reason"], raw["check_id"] or "info_disclosure"))
+        accepted.append(Rule(raw["rule_id"], raw["version"], "custom", raw["selector"], raw["operator"], raw["value"], raw["severity"], raw["reason"], raw["check_id"] or "info_disclosure"))
     return accepted, {"invalid": invalid, "truncated": len(rows) > MAX_CUSTOM_RULES}
 
 
@@ -71,16 +79,30 @@ def _safe_url(value: Any) -> str:
     text = redact_url(str(value or ""))
     try:
         parts = urlsplit(text)
-        return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        if parts.port:
+            host = f"{host}:{parts.port}"
+        # Remove credentials even for scheme-relative URLs; matrix parameters can carry tokens.
+        path = "/".join(segment.split(";", 1)[0] + (";<redacted>" if ";" in segment else "")
+                         for segment in parts.path.split("/"))
+        return urlunsplit((parts.scheme, host, path, "", ""))
     except ValueError:
         return "[redacted-url]"
 
 
+def _safe_capture_id(value: Any) -> str:
+    """Capture ID は秘匿の可能性を排除するため、表示値では常に不可逆化する。"""
+    raw = str(value or "")
+    return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:24] if raw else ""
+
+
 def _matches(actual: Any, rule: Rule) -> bool:
     if rule.operator == "present":
-        return actual is not None and actual != ""
+        return bool(actual)
     if rule.operator == "missing":
-        return actual is None or actual == ""
+        return not bool(actual)
     if actual is None:
         return False
     left, right = str(actual).lower(), rule.value.lower()
@@ -104,6 +126,8 @@ def _rule_value(envelope: Mapping[str, Any], selector: str) -> Any:
         return http.get("method")
     if selector == "http.response_body_preview":
         return http.get("response_body_preview")
+    if selector == "http.response_headers":
+        return http.get("response_headers") if isinstance(http.get("response_headers"), Mapping) else {}
     if selector.startswith("http.response_headers."):
         headers = http.get("response_headers") if isinstance(http.get("response_headers"), Mapping) else {}
         return _header_value(headers, selector.removeprefix("http.response_headers."))
@@ -114,23 +138,87 @@ def _standard_rules(envelope: Mapping[str, Any]) -> list[Rule]:
     http = envelope.get("http") if isinstance(envelope.get("http"), Mapping) else {}
     headers = http.get("response_headers") if isinstance(http.get("response_headers"), Mapping) else {}
     result: list[Rule] = []
-    # Header omission is a review candidate only; CSP depends on application policy.
-    for header in ("content-security-policy", "x-content-type-options", "strict-transport-security"):
-        if not _header_value(headers, header):
-            result.append(Rule(f"passive.header_missing.{header}", "1", "passive", f"http.response_headers.{header}", "missing", "", "low", f"Observed response omitted {header}.", "security_headers"))
+    content_type = str(_header_value(headers, "content-type") or http.get("response_content_type") or "").lower()
+    checks = {header: (description, severity, recommendation) for header, description, severity, recommendation in _HEADER_CHECKS}
+    header_results = evaluate_security_header_rules(headers, content_type)
+    if header_results is not None:
+        for rule_id in SecurityHeadersScanner.PASSIVE_RULES:
+            if not header_results.get(rule_id):
+                continue
+            if rule_id.startswith("missing_"):
+                header = rule_id.removeprefix("missing_")
+                description, severity, _ = checks[header]
+                selector = f"http.response_headers.{header}"
+                reason = description
+                operator = "missing"
+            elif rule_id == "security_header_unsafe_csp":
+                selector, severity = "http.response_headers.content-security-policy", "medium"
+                reason = "Content-Security-Policy contains unsafe-inline."
+                operator = "contains"
+            else:
+                selector, severity = "http.response_headers.strict-transport-security", "low"
+                reason = "HSTS max-age is shorter than one day."
+                operator = "present"
+            result.append(Rule(rule_id, "1", "passive", selector, operator, "unsafe-inline" if operator == "contains" else "", severity, reason, "security_headers"))
+    for header in _TECH_HEADERS:
+        if _header_value(headers, header):
+            result.append(Rule("info_tech_headers", "1", "passive", f"http.response_headers.{header}", "present", "", "low", "Technology details appear in a response header.", "info_disclosure"))
     body = http.get("response_body_preview")
-    if isinstance(body, str):
-        for token in ("stack trace", "traceback", "exception at "):
-            if token in body.lower():
-                result.append(Rule("passive.error_detail", "1", "passive", "http.response_body_preview", "contains", token, "low", "Response preview resembles diagnostic error output.", "info_disclosure"))
+    if isinstance(body, str) and body and "html" in content_type:
+        for pattern, label in _CONTENT_PATTERNS.items():
+            if re.search(pattern, body[:MAX_BODY_PREVIEW], re.IGNORECASE | re.DOTALL):
+                result.append(Rule("info_error_pattern", "1", "passive", "http.response_body_preview", "present", "", "medium", f"Page content matched existing information disclosure rule: {label}.", "info_disclosure"))
+                break
     return result
 
 
-def evaluate_envelopes(envelopes: Sequence[Mapping[str, Any]], custom_rules: Any = None, *, max_evaluations: int = MAX_EVALUATIONS) -> dict[str, Any]:
-    """取得済み Envelope を評価し、安定 ID で重複をまとめた Alert を返す。"""
-    rules, config = custom_rules_from_data(custom_rules or [])
+def evaluate_envelopes(envelopes: Sequence[Mapping[str, Any]], custom_rules: Any = None, *, max_evaluations: int = MAX_EVALUATIONS, existing_alerts: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
+    """取得済み Envelope を評価し、再評価時は既存レビュー状態と履歴を引き継ぐ。"""
+    if type(max_evaluations) is not int or not 1 <= max_evaluations <= MAX_EVALUATIONS:
+        raise ValueError(f"max_evaluations must be between 1 and {MAX_EVALUATIONS}")
+    rules, config = custom_rules_from_data([] if custom_rules is None else custom_rules)
     alerts: dict[str, dict[str, Any]] = {}
+    existing_truncated = len(existing_alerts) > MAX_ALERTS
+    for old in existing_alerts[:MAX_ALERTS]:
+        if isinstance(old, Mapping) and isinstance(old.get("alert_id"), str):
+            saved = deepcopy(dict(old))
+            saved["url"] = _safe_url(saved.get("url"))
+            saved_evidence = saved.get("evidence")
+            if isinstance(saved_evidence, Mapping):
+                saved_evidence = dict(saved_evidence)
+                old_ids = saved_evidence.get("capture_ids", [])
+                if isinstance(old_ids, (list, tuple)):
+                    saved_evidence["capture_ids"] = [_safe_capture_id(value) for value in old_ids if value][:MAX_CAPTURE_IDS]
+                    saved_evidence["capture_ids_truncated"] = bool(saved_evidence.get("capture_ids_truncated") or len(old_ids) > MAX_CAPTURE_IDS)
+                else:
+                    saved_evidence["capture_ids_truncated"] = True
+                old_timestamps = saved_evidence.get("timestamps", [])
+                if isinstance(old_timestamps, (list, tuple)):
+                    saved_evidence["timestamps"] = [redact_text(str(value))[:64] for value in old_timestamps if value][:MAX_CAPTURE_IDS]
+                if "reason" in saved_evidence:
+                    saved_evidence["reason"] = redact_text(str(saved_evidence["reason"]))[:MAX_RULE_TEXT]
+                saved["evidence"] = saved_evidence
+            saved_history = saved.get("history", [])
+            if isinstance(saved_history, list):
+                sanitized_history = []
+                for event in saved_history:
+                    if isinstance(event, Mapping):
+                        sanitized_history.append({**dict(event),
+                            "actor": redact_text(str(event.get("actor", "")))[:80],
+                            "reason": redact_text(str(event.get("reason", "")))[:MAX_RULE_TEXT],
+                            "timestamp": redact_text(str(event.get("timestamp", "")))[:64]})
+                    else:
+                        sanitized_history.append(event)
+                        saved["history_integrity_warning"] = True
+                saved["history"] = sanitized_history
+            else:
+                saved["history_integrity_warning"] = True
+            alerts[saved["alert_id"]] = saved
     evaluations = 0
+    body_too_long = 0
+    evaluation_truncated = False
+    alert_truncated = existing_truncated
+    input_truncated = len(envelopes) > MAX_ALERTS
     for env in envelopes[:MAX_ALERTS]:
         if not isinstance(env, Mapping) or env.get("schema_version") != "1.0":
             continue
@@ -140,40 +228,64 @@ def evaluate_envelopes(envelopes: Sequence[Mapping[str, Any]], custom_rules: Any
         if scope.get("allowed") is not True or env.get("protocol_supported") is not True or capture.get("state") not in {"captured", "partial"}:
             continue
         applicable = _standard_rules(env) + rules
+        stop = False
         for rule in applicable:
             if evaluations >= max_evaluations:
+                evaluation_truncated = True
+                stop = True
                 break
-            evaluations += 1
             actual = _rule_value(env, rule.selector)
+            if rule.selector == "http.response_body_preview" and isinstance(actual, str) and len(actual) > MAX_BODY_PREVIEW:
+                body_too_long += 1
+                continue
+            evaluations += 1
             if not _matches(actual, rule):
                 continue
             url = _safe_url(http.get("url"))
-            group = hashlib.sha256(f"{rule.rule_id}|{url}|{rule.selector}".encode()).hexdigest()[:24]
+            group = hashlib.sha256(f"{rule.source}|{rule.rule_id}|{url}|{rule.selector}".encode()).hexdigest()[:24]
+            if group not in alerts and len(alerts) >= MAX_ALERTS:
+                alert_truncated = True
+                stop = True
+                break
             refs = [{"kind": ref.kind, "id": ref.id, "url": ref.url} for ref in get_check_references(rule.check_id)]
-            if rule.rule_id.startswith("passive.header_missing."):
-                refs.append({"kind": "OWASP", "id": "WSTG-CONF-07", "url": "https://owasp.org/www-project-web-security-testing-guide/latest/02-Configuration_and_Deployment_Management/02-Test_HTTP_Security_Headers/"})
             alert = alerts.setdefault(group, {
                 "schema_version": ALERT_SCHEMA_VERSION, "alert_id": group, "rule_id": rule.rule_id,
                 "rule_version": rule.version, "rule_source": rule.source, "check_id": rule.check_id,
                 "references": refs, "catalog_version": catalog_version(), "url": url,
                 "severity": rule.severity, "uncertainty": "candidate_requires_human_review",
-                "status": "open", "evidence": {"reason": redact_text(rule.reason or f"Observed condition: {rule.selector} {rule.operator}."), "capture_ids": []},
+                "status": "open", "evidence": {"reason": redact_text(rule.reason or f"Observed condition: {rule.selector} {rule.operator}."), "capture_ids": [], "capture_ids_truncated": False, "timestamps": []},
                 "advisor_flags": [], "history": [], "finding": None,
             })
-            cid = str(env.get("capture_id") or "")
-            if cid and cid not in alert["evidence"]["capture_ids"]:
-                alert["evidence"]["capture_ids"].append(cid)
-    return {"alerts": list(alerts.values()), "limits": {"evaluation_limit": max_evaluations, "evaluations": evaluations, "evaluation_truncated": evaluations >= max_evaluations, "alert_limit": MAX_ALERTS, "input_truncated": len(envelopes) > MAX_ALERTS, "custom_rule_limit": MAX_CUSTOM_RULES, **config}}
+            evidence = alert.setdefault("evidence", {"reason": "", "capture_ids": []})
+            capture_ids = evidence.setdefault("capture_ids", [])
+            seen = set(capture_ids)
+            cid = _safe_capture_id(env.get("capture_id"))
+            if cid and cid not in seen and len(capture_ids) < MAX_CAPTURE_IDS:
+                capture_ids.append(cid)
+            elif cid and cid not in seen:
+                evidence["capture_ids_truncated"] = True
+            timestamps = evidence.setdefault("timestamps", [])
+            observed_at = redact_text(str(env.get("captured_at_iso") or env.get("captured_at") or ""))[:64]
+            if observed_at and observed_at not in timestamps and len(timestamps) < MAX_CAPTURE_IDS:
+                timestamps.append(observed_at)
+        if stop:
+            break
+    return {"alerts": list(alerts.values()), "limits": {"evaluation_limit": max_evaluations, "evaluations": evaluations, "evaluation_truncated": evaluation_truncated, "alert_limit": MAX_ALERTS, "alert_truncated": alert_truncated, "input_truncated": input_truncated, "capture_id_limit": MAX_CAPTURE_IDS, "body_preview_limit": MAX_BODY_PREVIEW, "body_too_long": body_too_long, "custom_rule_limit": MAX_CUSTOM_RULES, **config}}
 
 
 def transition_alert(alert: Mapping[str, Any], state: str, *, actor: str, reason: str, timestamp: str) -> dict[str, Any]:
     """追記型状態更新。履歴を保持し、Finding は生成しない。"""
-    if state not in STATES or not actor or not reason:
+    if state not in STATES or not isinstance(actor, str) or not actor.strip() or not isinstance(reason, str) or not reason.strip() or not isinstance(timestamp, str) or not timestamp.strip():
         raise ValueError("valid state, actor, and reason are required")
-    updated = dict(alert)
-    history = list(alert.get("history") or [])
-    history.append({"state": state, "actor": redact_text(actor)[:80], "reason": redact_text(reason)[:MAX_RULE_TEXT], "timestamp": str(timestamp)[:64]})
-    updated["history"] = history[-MAX_HISTORY:]
+    updated = deepcopy(dict(alert))
+    raw_history = alert.get("history") or []
+    if not isinstance(raw_history, list):
+        raise ValueError("alert history must be a list")
+    history = list(raw_history)
+    if len(history) >= MAX_HISTORY:
+        raise ValueError(f"alert history is at its {MAX_HISTORY} event limit")
+    history.append({"state": state, "actor": redact_text(actor)[:80], "reason": redact_text(reason)[:MAX_RULE_TEXT], "timestamp": redact_text(timestamp)[:64]})
+    updated["history"] = history
     updated["status"] = state
     updated["advisor_flags"] = ["false_positive"] if state == "false_positive" else []
     return updated

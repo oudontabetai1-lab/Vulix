@@ -3,6 +3,7 @@ import unittest
 import httpx
 
 from tests.fixtures.header_matrix_app import SAFE_HEADERS, create_app
+from wscan.passive_alerts import evaluate_envelopes
 
 
 class HeaderMatrixFixtureTests(unittest.IsolatedAsyncioTestCase):
@@ -47,6 +48,26 @@ class HeaderMatrixFixtureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.headers["strict-transport-security"], "max-age=60")
         self.assertEqual(resp.headers["content-security-policy"], SAFE_HEADERS["Content-Security-Policy"])
+
+    async def test_passive_alerts_reuse_fixture_header_decisions(self):
+        """既存 safe twin と3危険ケースを Alert 変換で確認する。"""
+        alerts_by_path = {}
+        for path in ("/safe", "/missing", "/unsafe-csp", "/short-hsts"):
+            response = await self.client.get(path)
+            envelope = {
+                "schema_version": "1.0", "capture_id": path,
+                "protocol_supported": True, "scope": {"allowed": True},
+                "capture_status": {"state": "captured"},
+                "http": {"url": f"https://header-matrix.test{path}", "status": response.status_code,
+                         "method": "GET", "response_headers": dict(response.headers),
+                         "response_content_type": response.headers.get("content-type"),
+                         "response_body_preview": response.text},
+            }
+            alerts_by_path[path] = {a["rule_id"] for a in evaluate_envelopes([envelope])["alerts"]}
+        self.assertEqual(alerts_by_path["/safe"], set())
+        self.assertIn("missing_permissions-policy", alerts_by_path["/missing"])
+        self.assertIn("security_header_unsafe_csp", alerts_by_path["/unsafe-csp"])
+        self.assertIn("security_header_short_hsts", alerts_by_path["/short-hsts"])
 
 
 if __name__ == "__main__":
