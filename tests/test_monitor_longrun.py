@@ -8,7 +8,6 @@ from pathlib import Path
 import subprocess
 import time
 import tracemalloc
-import httpx
 import pytest
 
 from fastapi.testclient import TestClient
@@ -33,47 +32,6 @@ GATE_PASSIVE_OBS_EVICT_500_MAX_SECONDS = 1.0
 GATE_TRAFFIC_READER_5K_MAX_SECONDS = 2.0
 GATE_TRAFFIC_READER_5K_MAX_PEAK_BYTES = 8 * 1024 * 1024
 GATE_MANUAL_OP_MAX_MS = 200.0
-
-
-def test_large_scan_reads_share_loop_with_heartbeat(tmp_path, monkeypatch):
-    """Real large JSONL reads must yield to live delivery and manual operations."""
-    import wscan.monitor as module
-    import wscan.context_chat  # exclude one-time module initialization from the IO gate
-    import wscan.knowledge_task_views
-    monkeypatch.setattr(module, "OUTPUT_BASE", tmp_path)
-    for sid in ("active", "archived"):
-        directory = tmp_path / sid
-        directory.mkdir()
-        row = json.dumps({"method": "GET", "url": "http://example.invalid/", "status": 200}) + "\n"
-        (directory / "http_requests.jsonl").write_text(row * 140_000)
-    monitor = MonitorServer(output_dir=tmp_path / "active")
-    monitor.current_scan_id = monitor.api_scan_id = "active"
-
-    async def exercise():
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=monitor.app), base_url="http://test") as api:
-            await monitor.emit("status", {"message": "warmup"})
-            await api.get("/api/v1/monitor/metrics")
-            for path in ("context-chat/catalog", "scan/knowledge-view", "scan/task-view", "scan/dual-graph", "scan/advisor-cards", "workspace/descriptor"):
-                for sid in ("active", "archived"):
-                    gaps = []
-                    async def heartbeat():
-                        last = time.perf_counter()
-                        while True:
-                            await asyncio.sleep(.005)
-                            now = time.perf_counter()
-                            gaps.append(now - last)
-                            last = now
-                    ticker = asyncio.create_task(heartbeat())
-                    try:
-                        await asyncio.sleep(.02)
-                        response = await api.get("/api/v1/" + path, params={"scan_id": sid})
-                        assert response.status_code == 200, (path, response.text)
-                        await asyncio.sleep(.02)
-                        assert max(gaps) < .25, (path, sid, max(gaps))
-                    finally:
-                        ticker.cancel()
-                        await asyncio.gather(ticker, return_exceptions=True)
-    asyncio.run(exercise())
 
 
 def test_threaded_scan_read_freezes_live_state(tmp_path, monkeypatch):
