@@ -915,6 +915,9 @@ def test_exploration_only_runs_isolated_adapter_and_blocks_cross_profile_resume(
 
     assert not result.error
     assert result.success is True
+    assert result.harness_status == "complete"
+    assert (out_dir / "agent_manifest.json").is_file()
+    assert _json.loads((out_dir / "agent_state.json").read_text(encoding="utf-8"))["status"] == "complete"
     assert "https://app.example.test/about" in result.memory.visited_urls
     assert "live_context_sharing_unsupported" in result.coverage_gaps
     assert scanner._experience is None
@@ -925,6 +928,127 @@ def test_exploration_only_runs_isolated_adapter_and_blocks_cross_profile_resume(
     agent_spec = _spec(execution_profile="agent", provider="ollama", model="fake-model", checks=("xss", "sqli"))
     with pytest.raises(ValueError):
         AgentHarness(out_dir, agent_spec, resume=True)
+
+
+def test_exploration_only_finalizes_harness_on_handoff_denial_cancel_and_exception(tmp_path, monkeypatch):
+    import json as _json
+    import wscan.llm_agent_browser as lab
+    from wscan.browser_session import BrowserSession
+    from wscan.llm_exploration_adapter import ExplorationAdapterDenied, LLMExplorationAdapter
+    from wscan.request_logger import RequestLogger
+
+    storage = tmp_path / "selected.json"
+    storage.write_text(
+        _json.dumps({"cookies": [{"name": "sid", "value": "synth-cookie-4444", "domain": "app.example.test", "path": "/"}], "origins": []}),
+        encoding="utf-8",
+    )
+
+    def _make_scanner(sub: str):
+        out = tmp_path / sub
+        return out, AgentBrowserScanner(
+            "https://app.example.test/",
+            harness_output_dir=out,
+            request_logger=RequestLogger(out),
+            storage_state=str(storage),
+            llm_provider="ollama",
+            llm_model="fake-model",
+            execution_profile="exploration_only",
+            exploration_only_feature_enabled=True,
+        )
+
+    # 1. 拒否経路（ExplorationAdapterDenied）
+    async def _deny_create(cls, **kwargs):
+        raise ExplorationAdapterDenied("websocket_guard_unavailable")
+
+    monkeypatch.setattr(LLMExplorationAdapter, "create", classmethod(_deny_create))
+    out_deny, sc_deny = _make_scanner("deny")
+    res_deny = asyncio.run(sc_deny.run())
+    assert res_deny.error == "websocket_guard_unavailable"
+    assert res_deny.harness_status == "failed"
+    assert (out_deny / "agent_manifest.json").is_file()
+    state_deny = _json.loads((out_deny / "agent_state.json").read_text(encoding="utf-8"))
+    assert state_deny["status"] == "failed"
+    assert state_deny["last_error"] == "websocket_guard_unavailable"
+    assert any(ev.get("status") == "denied" and ev.get("reason") == "websocket_guard_unavailable" for ev in state_deny["events"])
+
+    # 2. 引き継ぎ経路（session 失効 -> handed_off）
+    class _ExpiringAdapter:
+        consumes_step_budget = True
+        constraints = LLMExplorationAdapter.constraints
+
+        def __init__(self, boundary):
+            self.boundary = boundary
+            self.browser_session = BrowserSession(
+                actor="agent", mode="agent", state="active",
+                scope_policy=boundary.scope_policy, permission_boundary=boundary,
+            )
+            self.links = []
+            self.expired = False
+
+        async def navigate(self, url):
+            self.expired = True
+            self.browser_session.state = "handed_off"
+            raise ExplorationAdapterDenied("session_expired")
+
+        async def observe(self):
+            return {}
+
+        async def handoff(self, actor):
+            self.browser_session.state = "handed_off"
+            self.browser_session.actor = actor
+
+        async def close(self):
+            self.browser_session.close()
+
+    async def _expiring_create(cls, *, boundary, **kwargs):
+        return _ExpiringAdapter(boundary)
+
+    class _OkLLM:
+        async def ainvoke(self, *args, **kwargs):
+            return SimpleNamespace(completion=_json.dumps([{"target": "https://app.example.test/", "operation": "observe"}]))
+
+    monkeypatch.setattr(LLMExplorationAdapter, "create", classmethod(_expiring_create))
+    monkeypatch.setattr(lab, "_build_llm", lambda *a, **kw: _OkLLM())
+    out_ho, sc_ho = _make_scanner("handoff")
+    res_ho = asyncio.run(sc_ho.run())
+    assert res_ho.error == "human_handoff_required"
+    assert res_ho.harness_status == "partial"
+    assert (out_ho / "agent_manifest.json").is_file()
+    state_ho = _json.loads((out_ho / "agent_state.json").read_text(encoding="utf-8"))
+    assert state_ho["status"] == "partial"
+    assert any(ev.get("status") == "paused" and ev.get("reason") == "human_handoff_required" for ev in state_ho["events"])
+
+    # 3. 一般例外経路（LLM 呼び出し失敗）— 生例外メッセージは漏らさず監査と manifest を残す
+    class _FailingLLM:
+        async def ainvoke(self, *args, **kwargs):
+            raise RuntimeError("secret-provider-error-xyz")
+
+    monkeypatch.setattr(lab, "_build_llm", lambda *a, **kw: _FailingLLM())
+    out_exc, sc_exc = _make_scanner("exc")
+    res_exc = asyncio.run(sc_exc.run())
+    assert res_exc.error == "exploration_failed:RuntimeError"
+    assert res_exc.harness_status == "failed"
+    assert (out_exc / "agent_manifest.json").is_file()
+    state_exc_raw = (out_exc / "agent_state.json").read_text(encoding="utf-8")
+    assert "secret-provider-error-xyz" not in state_exc_raw
+    state_exc = _json.loads(state_exc_raw)
+    assert state_exc["status"] == "failed"
+    assert state_exc["last_error"] == "exploration_failed:RuntimeError"
+    assert any(ev.get("status") == "failed" and ev.get("reason") == "exploration_failed:RuntimeError" for ev in state_exc["events"])
+
+    # 4. キャンセル経路（CancelledError）
+    class _CancelLLM:
+        async def ainvoke(self, *args, **kwargs):
+            raise asyncio.CancelledError()
+
+    monkeypatch.setattr(lab, "_build_llm", lambda *a, **kw: _CancelLLM())
+    out_cancel, sc_cancel = _make_scanner("cancel")
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(sc_cancel.run())
+    assert (out_cancel / "agent_manifest.json").is_file()
+    state_cancel = _json.loads((out_cancel / "agent_state.json").read_text(encoding="utf-8"))
+    assert state_cancel["status"] == "cancelled"
+    assert any(ev.get("status") == "cancelled" for ev in state_cancel["events"])
 
 
 @pytest.mark.parametrize("auth_kwargs", [

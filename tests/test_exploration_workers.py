@@ -12,11 +12,12 @@ from wscan.exploration_workers import (
     denial_to_observation_state,
     observation_worker,
 )
-from wscan.knowledge_task_views import project_dual_graph
+from wscan.knowledge_task_views import load_scan_observation_data, project_dual_graph
 from wscan.llm_exploration_adapter import ExplorationAdapterDenied
 from wscan.permission_boundary import BoundaryBudget, PermissionBoundary, exploration_worker_denial
 from wscan.request_logger import RequestLogger
 from wscan.runtime_scope_guard import ScopePolicy
+from wscan.traffic_reader import project_traffic_entry
 
 
 URL = "https://fixture.test/private"
@@ -387,3 +388,50 @@ def test_observations_correlate_across_checkpoint_logger_and_dual_graph(tmp_path
         for e in traffic_entities
     )
     assert secret not in json.dumps(dual)
+
+
+def test_load_scan_observation_data_to_dual_graph_round_trip(tmp_path):
+    """ディスク出力 -> load_scan_observation_data -> project_dual_graph の実経路で相関と traffic_ ref_id を検証する。"""
+    # project_traffic_entry は形式不正な action_id を拒否し、正当な correlation を保持する
+    bad_proj = project_traffic_entry({
+        "id": "cap-bad",
+        "url": URL,
+        "session_id": "bs_" + "1" * 32,
+        "action_id": "token=secret-not-action-id",
+    })
+    assert bad_proj["action_id"] == ""
+    assert bad_proj["session_id"] == "bs_" + "1" * 32
+
+    traffic_ev = {
+        "url": URL,
+        "status": 200,
+        "method": "GET",
+        "event_kind": "http_exchange",
+        "capture_id": "cap-rt-http",
+    }
+    runner, _, _ = runtime(tmp_path, use_real_logger=True, extra_events=[traffic_ev])
+    runner.plan("map pages", [URL], method="llm_browser_agent")
+    asyncio.run(runner.run())
+
+    loaded = load_scan_observation_data(tmp_path, scan_id="roundtrip-scan")
+    dual = project_dual_graph(loaded)
+
+    traffic_entities = [e for e in dual["knowledge_view"]["entities"] if e["kind"] == "traffic"]
+    assert len(traffic_entities) == 3
+    kv_ids = {e["id"] for e in traffic_entities}
+    for ent in traffic_entities:
+        assert ent["id"].startswith("traffic_")
+        assert ent["actor"] == "agent"
+        assert ent["session_id"] == runner.session.session_id
+        assert ent["metadata"].get("action_id", "").startswith("act_")
+        assert ent["correlation_id"] == ent["metadata"]["action_id"]
+
+    work_by_target = {w["target"]: w for w in dual["task_view"]["work_items"]}
+    work = work_by_target[URL]
+    assert len(work["evidence_refs"]) == 3
+    for ref in work["evidence_refs"]:
+        assert ref["ref_id"].startswith("traffic_")
+        assert ref["ref_id"] in kv_ids
+        assert ref["session_id"] == runner.session.session_id
+        assert ref["action_id"].startswith("act_")
+

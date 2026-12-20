@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
@@ -65,8 +65,28 @@ def parse_isolated_storage_state(storage_state: str) -> dict[str, Any]:
     return state
 
 
+def resolve_redirect_target(current_url: str, location: str) -> str:
+    """3xx の Location ヘッダを現在 URL 基準で解決する（純粋）。"""
+    loc = str(location or "").strip()
+    if not loc:
+        return ""
+    return urljoin(str(current_url or ""), loc)
+
+
+def _response_header(headers: Any, name: str) -> str:
+    """応答ヘッダから大小無視で値を取得する（純粋）。"""
+    if not isinstance(headers, Mapping):
+        return ""
+    target = name.lower()
+    for key, value in headers.items():
+        if str(key).lower() == target and value is not None:
+            return str(value).strip()
+    return ""
+
+
 class LLMExplorationAdapter:
     consumes_step_budget = True
+    MAX_REDIRECT_HOPS = 5
     constraints = (
         "isolated_storage_snapshot",
         "live_context_sharing_unsupported",
@@ -95,6 +115,7 @@ class LLMExplorationAdapter:
         audit,
         may_operate=lambda: True,
         logged_in_marker: str = "",
+        max_redirect_hops: int = MAX_REDIRECT_HOPS,
     ):
         self.manager = manager
         self.boundary = boundary
@@ -114,6 +135,9 @@ class LLMExplorationAdapter:
         self.expired = False
         self.may_operate = may_operate
         self.logged_in_marker = str(logged_in_marker or "")
+        self.max_redirect_hops = max(0, int(max_redirect_hops))
+        self._final_document_url = ""
+        self._last_route_denial = ""
 
     def _login_url(self) -> str:
         return str(getattr(self.boundary.scope_policy, "login_url", "") or "")
@@ -196,51 +220,102 @@ class LLMExplorationAdapter:
     async def _route(self, route):
         request = route.request
         session = self.browser_session
+        current_url = str(request.url or "")
+        current_method = str(request.method or "GET").upper()
+        current_body = request.post_data or ""
+        current_headers = getattr(request, "headers", None)
+        is_document = getattr(request, "resource_type", "") == "document"
+
+        async def _deny(reason: str, *, status: str = "denied") -> None:
+            self._last_route_denial = reason
+            self.audit(status, reason)
+            await route.abort()
+
         try:
-            if not self.is_active():
-                self.audit("denied", "session_not_active")
-                await route.abort()
+            for hop in range(self.max_redirect_hops + 1):
+                if not self.is_active():
+                    await _deny("session_not_active")
+                    return
+                decision = self.boundary.check_network_request(
+                    current_url,
+                    method=current_method,
+                    headers=current_headers,
+                    actor="llm",
+                    body=current_body,
+                    correlation_id=session.active_action_id,
+                    consume_budget=True,
+                )
+                if decision.denied:
+                    await _deny(decision.reason_code)
+                    return
+                if is_signout_url(current_url):
+                    await _deny("signout_url_forbidden")
+                    return
+                if looks_logged_out(
+                    status=None,
+                    final_url=current_url,
+                    body="",
+                    login_url=self._login_url(),
+                    logged_in_marker="",
+                ):
+                    self.expired = True
+                    session.state = "handed_off"
+                    await _deny("session_expired", status="paused")
+                    return
+                fetch_kwargs: dict[str, Any] = {"url": current_url, "max_redirects": 0}
+                if hop > 0:
+                    fetch_kwargs["method"] = current_method
+                response = await route.fetch(**fetch_kwargs)
+                status = int(response.status)
+                is_redirect = 300 <= status < 400
+                body = await response.text() if (is_document and not is_redirect) else ""
+                if looks_logged_out(
+                    status=status,
+                    final_url=current_url,
+                    body=body,
+                    login_url=self._login_url(),
+                    logged_in_marker=self.logged_in_marker,
+                ):
+                    self.expired = True
+                    session.state = "handed_off"
+                    await _deny("session_expired", status="paused")
+                    return
+                self.events.append({
+                    "url": current_url,
+                    "status": status,
+                    "method": current_method,
+                    "event_kind": "http_exchange",
+                    "capture_id": new_id("capture"),
+                })
+                if is_redirect:
+                    # 3xx 応答は絶対に fulfill せず、上限つき手動ループで hop ごとに再検証する。
+                    location = _response_header(getattr(response, "headers", None), "location")
+                    if not location:
+                        await _deny("redirect_location_missing")
+                        return
+                    if hop >= self.max_redirect_hops:
+                        await _deny("redirect_limit_exceeded")
+                        return
+                    next_url = resolve_redirect_target(current_url, location)
+                    if urlsplit(next_url).scheme not in {"http", "https"}:
+                        await _deny("out_of_scope")
+                        return
+                    current_url = next_url
+                    if status in (301, 302, 303):
+                        current_method = "GET"
+                    current_body = ""
+                    current_headers = None
+                    continue
+                if not self.is_active():
+                    await _deny("session_not_active")
+                    return
+                if is_document:
+                    self._final_document_url = current_url
+                await route.fulfill(response=response)
                 return
-            decision = self.boundary.check_network_request(
-                request.url,
-                method=request.method,
-                headers=getattr(request, "headers", None),
-                actor="llm",
-                body=request.post_data or "",
-                correlation_id=session.active_action_id,
-                consume_budget=True,
-            )
-            if decision.denied:
-                self.audit("denied", decision.reason_code)
-                await route.abort()
-                return
-            # 自動 redirect を切り、各 hop を再び context route に通す。
-            response = await route.fetch(max_redirects=0)
-            body = await response.text() if request.resource_type == "document" else ""
-            if looks_logged_out(
-                status=response.status,
-                final_url=request.url,
-                body=body,
-                login_url=self._login_url(),
-                logged_in_marker=self.logged_in_marker,
-            ):
-                self.expired = True
-                session.state = "handed_off"
-                self.audit("paused", "session_expired")
-                await route.abort()
-                return
-            self.events.append({
-                "url": request.url,
-                "status": response.status,
-                "method": request.method,
-                "event_kind": "http_exchange",
-                "capture_id": new_id("capture"),
-            })
-            if not self.is_active():
-                await route.abort()
-                return
-            await route.fulfill(response=response)
+            await _deny("redirect_limit_exceeded")
         except Exception:
+            self._last_route_denial = "request_guard_failed"
             self.audit("failed", "request_guard_failed")
             await route.abort()
 
@@ -258,16 +333,42 @@ class LLMExplorationAdapter:
         if decision.denied:
             self.audit("denied", decision.reason_code)
             raise ExplorationAdapterDenied(decision.reason_code)
-        response = await self.page.goto(url, wait_until="domcontentloaded")
+        self._final_document_url = ""
+        self._last_route_denial = ""
+        self.events.clear()
+        try:
+            response = await self.page.goto(url, wait_until="domcontentloaded")
+        except Exception:
+            if self.expired:
+                await self.handoff("human")
+                raise ExplorationAdapterDenied("session_expired") from None
+            if self._last_route_denial:
+                reason = self._last_route_denial
+                # abort 後の chrome-error:// 遷移が次回 goto を中断しないよう、同一隔離 context 上で新規 page へ切り替える。
+                if self.context is not None and callable(getattr(self.context, "new_page", None)):
+                    old_page = self.page
+                    try:
+                        self.page = await self.context.new_page()
+                        if self.manager is not None:
+                            self.manager.page = self.page
+                    finally:
+                        if old_page is not None and old_page is not self.page:
+                            try:
+                                await old_page.close()
+                            except Exception:
+                                pass
+                raise ExplorationAdapterDenied(reason) from None
+            raise
         self.status = response.status if response else None
 
     async def observe(self):
         if not self.is_active():
             raise ExplorationAdapterDenied("session_not_active")
         body = await self.page.content()
+        effective_url = self._final_document_url or self.page.url
         if looks_logged_out(
             status=self.status,
-            final_url=self.page.url,
+            final_url=effective_url,
             body=body,
             login_url=self._login_url(),
             logged_in_marker=self.logged_in_marker,
@@ -277,9 +378,9 @@ class LLMExplorationAdapter:
             raise ExplorationAdapterDenied("session_expired")
         # JS evaluate を使わず、既に取得した HTML のリンクだけを観測する。
         raw_links = list(dict.fromkeys(
-            urljoin(self.page.url, element["href"])
+            urljoin(effective_url, element["href"])
             for element in BeautifulSoup(body, "html.parser").select("a[href]")
-            if urlsplit(urljoin(self.page.url, element["href"])).scheme in {"http", "https"}
+            if urlsplit(urljoin(effective_url, element["href"])).scheme in {"http", "https"}
         ))[:200]
         accumulated = dict.fromkeys(self.links)
         for link in raw_links:
@@ -291,7 +392,7 @@ class LLMExplorationAdapter:
         self.boundary.approve_navigation(self.links)
         events, self.events = self.events, []
         return {
-            "url": self.page.url,
+            "url": effective_url,
             "status": self.status,
             "events": events,
             "event_kind": "browser_action",

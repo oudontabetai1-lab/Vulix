@@ -2673,21 +2673,80 @@ class AgentBrowserScanner:
                 and bool(plan.get("items"))
                 and all(item.get("status") == "complete" for item in plan.get("items", []))
             )
+            result.coverage_gaps = list(adapter.constraints)
+            result.memory.visited_urls = visited
             if adapter.browser_session.state != "active":
                 result.success = False
                 result.error = "human_handoff_required"
-            result.coverage_gaps = list(adapter.constraints)
-            result.memory.visited_urls = visited
+                if self._harness.state.exploration_plan.get("status") not in {"paused", "stopped"}:
+                    self._harness.set_exploration_status("paused", reason="human_handoff_required")
+                self._harness.record_dispatch_event(
+                    event_type="exploration_run",
+                    tool_name="exploration",
+                    status="paused",
+                    reason="human_handoff_required",
+                    details={"session_id": adapter.browser_session.session_id, "actor": "agent"},
+                )
+                result.harness_status = self._harness.finalize(
+                    success=False,
+                    coverage_complete=False,
+                ).value
+            else:
+                result.harness_status = self._harness.finalize(
+                    success=result.success,
+                    coverage_complete=result.success,
+                ).value
             return result
         except asyncio.CancelledError:
-            if self._harness:
+            if self._harness is not None:
                 self._harness.set_exploration_status("paused", reason="cancelled")
+                self._harness.record_dispatch_event(
+                    event_type="exploration_run",
+                    tool_name="exploration",
+                    status="cancelled",
+                    reason="cancelled",
+                )
+                result.steps_taken = self._harness.state.consumed_steps
+                result.harness_status = self._harness.finalize(
+                    success=False,
+                    coverage_complete=False,
+                    cancelled=True,
+                ).value
             raise
         except ExplorationAdapterDenied as exc:
+            result.success = False
             result.error = exc.reason
+            if self._harness is not None:
+                self._harness.record_dispatch_event(
+                    event_type="exploration_run",
+                    tool_name="exploration",
+                    status="denied",
+                    reason=exc.reason,
+                )
+                result.steps_taken = self._harness.state.consumed_steps
+                result.harness_status = self._harness.finalize(
+                    success=False,
+                    coverage_complete=False,
+                    error=exc.reason,
+                ).value
             return result
         except Exception as exc:
-            result.error = f"exploration_failed:{type(exc).__name__}"
+            err_code = f"exploration_failed:{type(exc).__name__}"
+            result.success = False
+            result.error = err_code
+            if self._harness is not None:
+                self._harness.record_dispatch_event(
+                    event_type="exploration_run",
+                    tool_name="exploration",
+                    status="failed",
+                    reason=err_code,
+                )
+                result.steps_taken = self._harness.state.consumed_steps
+                result.harness_status = self._harness.finalize(
+                    success=False,
+                    coverage_complete=False,
+                    error=err_code,
+                ).value
             return result
         finally:
             if adapter is not None:

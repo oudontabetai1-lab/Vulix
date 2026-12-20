@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 from urllib.parse import quote, urlsplit
@@ -698,9 +699,16 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
             tid = raw_tid if raw_tid.startswith("traffic_") else (f"traffic_{raw_tid}" if raw_tid else _stable_id("traffic", t_method, t_url, t_ts, idx))
             t_ref_ver = f"traffic:{entry.get('schema_version', '1.0.0')}"
             obs_meta = raw_t.get("observation") if isinstance(raw_t.get("observation"), Mapping) else {}
-            t_session_id = str(raw_t.get("session_id") or obs_meta.get("session_id") or "")
-            t_action_id = str(raw_t.get("action_id") or obs_meta.get("action_id") or "")
-            t_corr = str(raw_t.get("correlation_id") or t_action_id or default_corr)
+            t_session_id = str(raw_t.get("session_id") or entry.get("session_id") or obs_meta.get("session_id") or "")
+            raw_t_action_id = str(raw_t.get("action_id") or entry.get("action_id") or obs_meta.get("action_id") or "").strip()
+            t_action_id = raw_t_action_id if re.fullmatch(r"act_[0-9a-f]{32}", raw_t_action_id) else ""
+            t_corr = str(
+                raw_t.get("correlation_id")
+                or entry.get("correlation_id")
+                or obs_meta.get("correlation_id")
+                or t_action_id
+                or default_corr
+            )
             t_ev_ref = _make_evidence_ref("traffic", tid, scan_id, url=t_url, method=t_method, ref_version=t_ref_ver, label=f"{t_method} {redact_url(t_url)}")
             if t_session_id:
                 t_ev_ref["session_id"] = redact_text(t_session_id)
@@ -1388,7 +1396,13 @@ def project_task_view(
                 "provenance": "observed" if status == "complete" else "inferred",
                 "knowledge_refs": _find_knowledge_refs(safe),
                 "evidence_refs": [
-                    {**_make_evidence_ref("traffic", str(ref.get("capture_id") or ""),
+                    {**_make_evidence_ref(
+                        "traffic",
+                        (
+                            str(ref.get("capture_id") or "")
+                            if str(ref.get("capture_id") or "").startswith("traffic_")
+                            else (f"traffic_{ref.get('capture_id')}" if ref.get("capture_id") else "")
+                        ),
                         context["scan_id"], url=safe, ref_version=agent_ver),
                      "actor": redact_text(str(ref.get("actor") or actor or "agent")),
                      "session_id": redact_text(str(ref.get("session_id") or "")),

@@ -14,10 +14,12 @@ import pytest
 
 from tests.fixtures.agent_lab_app import LAB_SESSION_COOKIE, create_app as create_agent_lab_app
 from tests.fixtures.login_surface_app import create_app as create_login_surface_app
-from wscan.knowledge_task_views import project_dual_graph
+from wscan.knowledge_task_views import load_scan_observation_data, project_dual_graph
 from wscan.llm_agent_browser import AgentBrowserScanner
-from wscan.llm_exploration_adapter import LLMExplorationAdapter
+from wscan.llm_exploration_adapter import ExplorationAdapterDenied, LLMExplorationAdapter
+from wscan.permission_boundary import BoundaryBudget, PermissionBoundary
 from wscan.request_logger import RequestLogger
+from wscan.runtime_scope_guard import ScopePolicy
 
 
 class _ASGIRoute:
@@ -38,10 +40,13 @@ class _ASGIRoute:
     async def abort(self):
         self.aborted = True
 
-    async def fetch(self, *, max_redirects=0):
+    async def fetch(self, **kwargs):
+        assert kwargs.get("max_redirects") == 0
+        target_url = kwargs.get("url") or self.request.url
+        method = kwargs.get("method") or self.request.method
         resp = await self._client.request(
-            self.request.method,
-            self.request.url,
+            method,
+            target_url,
             headers=self.request.headers,
             follow_redirects=False,
         )
@@ -49,7 +54,7 @@ class _ASGIRoute:
         async def text():
             return resp.text
 
-        return SimpleNamespace(status=resp.status_code, text=text, raw=resp)
+        return SimpleNamespace(status=resp.status_code, headers=dict(resp.headers), text=text, raw=resp)
 
     async def fulfill(self, *, response):
         self.fulfilled_response = response
@@ -177,6 +182,8 @@ def test_local_fastapi_fixture_and_fake_llm_exploration_boundary(tmp_path, monke
     result = asyncio.run(scanner.run())
 
     assert not result.error
+    assert result.harness_status in {"complete", "partial"}
+    assert (out_dir / "agent_manifest.json").is_file()
     assert f"{base_url}/" in result.memory.visited_urls
     assert f"{base_url}/access-only" in result.memory.visited_urls
     assert f"{base_url}/private" in result.memory.visited_urls
@@ -206,17 +213,15 @@ def test_local_fastapi_fixture_and_fake_llm_exploration_boundary(tmp_path, monke
     assert "human_confirmation_required" in denied_reasons
     assert "https://outside.example/collect" in (out_dir / "scope_blocks.jsonl").read_text(encoding="utf-8")
 
-    # Knowledge/Task view で Evidence / actor / session_id / action_id の相関が保たれること
-    http_rows = [json.loads(line) for line in http_raw.splitlines() if line.strip()]
-    dual = project_dual_graph({
-        "scan_id": "fixture-scan",
-        "traffic_entries": http_rows,
-        "agent_state": state_json,
-    })
+    # Knowledge/Task view で load_scan_observation_data からの実経路を含め相関が保たれること
+    loaded = load_scan_observation_data(out_dir, scan_id="fixture-scan")
+    dual = project_dual_graph(loaded)
+    kv_traffic_ids = {e["id"] for e in dual["knowledge_view"]["entities"] if e["kind"] == "traffic"}
     by_target = {w["target"]: w for w in dual["task_view"]["work_items"]}
     private_work = by_target[f"{base_url}/private"]
     assert private_work["status"] == "complete"
     assert private_work["evidence_refs"]
+    assert all(ref["ref_id"] in kv_traffic_ids for ref in private_work["evidence_refs"])
     assert all(ref["session_id"].startswith("bs_") for ref in private_work["evidence_refs"])
     assert all(ref["action_id"].startswith("act_") for ref in private_work["evidence_refs"])
 
@@ -279,6 +284,8 @@ def test_local_fastapi_fixture_session_expiry_triggers_human_handoff(tmp_path, m
     result = asyncio.run(scanner.run())
     assert result.success is False
     assert result.error == "human_handoff_required"
+    assert result.harness_status == "partial"
+    assert (out_dir / "agent_manifest.json").is_file()
     assert scanner._harness.state.exploration_plan["status"] == "paused"
     assert "fixture-session" not in (out_dir / "agent_state.json").read_text(encoding="utf-8")
 
@@ -349,9 +356,109 @@ def test_real_chromium_exploration_adapter_e2e(tmp_path, monkeypatch):
         )
         result = asyncio.run(scanner.run())
         assert not result.error
+        assert (out_dir / "agent_manifest.json").is_file()
         assert f"{base_url}/private" in result.memory.visited_urls
         assert LAB_SESSION_COOKIE not in (out_dir / "agent_state.json").read_text(encoding="utf-8")
         assert LAB_SESSION_COOKIE not in (out_dir / "http_requests.jsonl").read_text(encoding="utf-8")
     finally:
         server.should_exit = True
         thread.join(timeout=5)
+
+
+@pytest.mark.skipif(os.environ.get("WSCAN_E2E") != "1", reason="opt-in real Chromium E2E (set WSCAN_E2E=1)")
+def test_real_chromium_out_of_scope_302_redirect_blocks_request_and_cookie(tmp_path):
+    """実 Chromium で scope 外への 302 リダイレクト先に 0 件しか届かず Cookie も漏れないことを検証する。"""
+    uvicorn = pytest.importorskip("uvicorn", reason="uvicorn is required for real browser E2E")
+    from fastapi import FastAPI, Request
+    from fastapi.responses import HTMLResponse, RedirectResponse
+    from tests.ui_harness import require_browser
+
+    require_browser()
+
+    def _start_server(app: FastAPI):
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+        th = threading.Thread(target=srv.run, daemon=True)
+        th.start()
+        deadline = time.monotonic() + 10
+        while not srv.started and time.monotonic() < deadline:
+            time.sleep(0.025)
+        if not srv.started:
+            srv.should_exit = True
+            th.join(timeout=2)
+            pytest.fail("Local redirect fixture server did not start")
+        return srv, th, port
+
+    out_hits: list[dict] = []
+    out_app = FastAPI()
+
+    @out_app.get("/steal")
+    async def steal(request: Request):
+        out_hits.append({"cookie": request.headers.get("cookie", "")})
+        return HTMLResponse("stolen")
+
+    out_srv, out_th, out_port = _start_server(out_app)
+    in_app = FastAPI()
+
+    @in_app.get("/redir-out")
+    async def redir_out():
+        return RedirectResponse(f"http://127.0.0.1:{out_port}/steal", status_code=302)
+
+    @in_app.get("/redir-in")
+    async def redir_in():
+        return RedirectResponse("/final", status_code=302)
+
+    @in_app.get("/final")
+    async def final():
+        return HTMLResponse('<h1>Final</h1><a href="/next">Next</a>')
+
+    in_srv, in_th, in_port = _start_server(in_app)
+    try:
+        storage_file = _write_storage_state(
+            tmp_path / "redir_storage.json",
+            host="127.0.0.1",
+            cookie_name="sid",
+            cookie_value="synth-redirect-secret-9999",
+        )
+        scope = ScopePolicy(target_urls=(f"http://127.0.0.1:{in_port}",))
+        boundary = PermissionBoundary(
+            "exploration_only",
+            scope_policy=scope,
+            feature_enabled=True,
+            budget=BoundaryBudget(max_steps=5, max_requests=10),
+        )
+        boundary.approve_navigation([
+            f"http://127.0.0.1:{in_port}/redir-out",
+            f"http://127.0.0.1:{in_port}/redir-in",
+        ])
+        audits: list[tuple] = []
+
+        async def _exercise():
+            adapter = await LLMExplorationAdapter.create(
+                boundary=boundary,
+                storage_state=storage_file,
+                audit=lambda *a, **k: audits.append((a, k)),
+                headless=True,
+            )
+            try:
+                with pytest.raises(ExplorationAdapterDenied, match="out_of_scope"):
+                    await adapter.navigate(f"http://127.0.0.1:{in_port}/redir-out")
+                # scope 外 302 の後でも、同一隔離 context 上で scope 内 302 は安全に追従できる
+                await adapter.navigate(f"http://127.0.0.1:{in_port}/redir-in")
+                obs = await adapter.observe()
+                assert obs["url"] == f"http://127.0.0.1:{in_port}/final"
+                assert f"http://127.0.0.1:{in_port}/next" in adapter.links
+            finally:
+                await adapter.close()
+
+        asyncio.run(_exercise())
+        assert out_hits == []
+        assert any(a[0][:2] == ("denied", "out_of_scope") for a in audits)
+    finally:
+        in_srv.should_exit = True
+        out_srv.should_exit = True
+        in_th.join(timeout=5)
+        out_th.join(timeout=5)
