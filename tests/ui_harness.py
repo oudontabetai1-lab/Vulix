@@ -1018,6 +1018,7 @@ class UIHarness:
 
             # 3. Launch python main.py serve --no-open-browser in isolated cwd with sanitized env
             env = build_sanitized_env(self.repo_root, extra_env=self.extra_env)
+            env["WSCAN_STATE_DIR"] = str(tmp_path / "state")
 
             cmd = [
                 sys.executable,

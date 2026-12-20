@@ -1,0 +1,137 @@
+"""右ペインと探索開始面を実ブラウザと実 API で操作する。"""
+import pytest
+from pathlib import Path
+
+from tests.ui_harness import UIHarness, STANDARD_VIEWPORTS, require_browser
+from wscan.monitor import SESSION_COOKIE, _session_value
+
+
+@pytest.mark.parametrize("width", [1440, 1280, 768])
+def test_advisor_attach_question_evidence_note_and_return(width):
+    require_browser()
+    with UIHarness(auth_token="local-ui-fixture") as harness:
+        harness.seed_representative_scans()
+        page = harness.new_page(**STANDARD_VIEWPORTS[width])
+        page.context.add_cookies([{"name": SESSION_COOKIE, "value": _session_value("local-ui-fixture"), "url": harness.server_url}])
+        page.goto(harness.server_url + "/app#/findings?scan=20261026_100000")
+        page.locator(".ctx-attach-btn").first.click()
+        page.wait_for_selector(".ctx-chat-chip code")
+        assert page.locator(".ctx-chat-chip code").first.text_content().startswith("ev:")
+        page.get_by_label("Advisor パネル幅").focus()
+        page.keyboard.press("ArrowRight")
+        assert page.locator("#contextChatPanel").bounding_box()["width"] <= width
+        page.locator("#ctxChatQuestionInput").fill("記録された根拠と不足している情報を教えてください")
+        page.locator("#ctxChatSendBtn").click()
+        page.wait_for_function("() => document.querySelector('#ctxChatStatusRegion').textContent.includes('回答状態:')")
+        page.get_by_text("ノート・証跡を追加", exact=True).click()
+        page.get_by_label("証跡またはノート", exact=True).fill("保存済み根拠を確認。次は手動検査設定を確認する。")
+        page.get_by_role("button", name="Assessment にノートを保存", exact=True).click()
+        page.wait_for_function("() => document.querySelector('#ctxAdvisorTools [role=status]').textContent === 'ノートを保存しました。'")
+        assert (Path(harness._temp_dir.name) / "state" / "assessment_memory").is_dir()
+        harness.save_doc_image(page, f"workspace-advisor-{width}")
+        page.get_by_role("link", name="手動検査の設定へ戻る", exact=True).click()
+        page.wait_for_url("**/app#/setup")
+        page.keyboard.press("Escape")
+        assert page.locator("#contextChatPanel").is_hidden()
+        harness.assert_no_errors(page)
+
+
+def test_exploration_preflight_manual_start_stop_and_unavailable_reasons():
+    require_browser()
+    with UIHarness() as harness:
+        page = harness.new_page(**STANDARD_VIEWPORTS[1440])
+        page.goto(harness.server_url + "/app#/setup")
+        host = page.locator("#workspaceExploration")
+        host.get_by_role("heading", name="探索専用プロファイル").wait_for()
+        choices = host.locator("input[type=checkbox]")
+        assert choices.count() == 4
+        assert choices.nth(2).is_disabled()
+        assert "権限不足" in host.text_content() or "LLM 無効" in host.text_content()
+        choices.nth(3).check()
+        host.get_by_role("button", name="選択方式の範囲を確認").click()
+        confirm = host.get_by_role("button", name="許可対象・操作範囲・セッション・予算を確認して開始")
+        confirm.wait_for()
+        assert '"zero_additional_tx": true' in host.text_content()
+        assert all("403" in error for error in harness.get_errors(page))
+        harness.clear_errors(page)
+        confirm.click()
+        stop = host.get_by_role("button", name="手動観測 を停止")
+        page.wait_for_function("() => [...document.querySelectorAll('#workspaceExploration button')].some(b => b.textContent === '手動観測 を停止' && !b.disabled)")
+        harness.save_doc_image(page, "workspace-exploration")
+        stop.click()
+        page.wait_for_function("() => [...document.querySelectorAll('#workspaceExploration button')].some(b => b.textContent === '手動観測 を停止' && b.disabled)")
+        harness.assert_no_errors(page)
+
+
+def _open_authenticated(harness, width, hash_path):
+    page = harness.new_page(**STANDARD_VIEWPORTS[width])
+    page.context.add_cookies([{"name": SESSION_COOKIE, "value": _session_value("local-ui-fixture"), "url": harness.server_url}])
+    page.goto(harness.server_url + "/app" + hash_path)
+    return page
+
+
+def test_advisor_review_buttons_popover_and_browser_workbench_bridge():
+    require_browser()
+    with UIHarness(auth_token="local-ui-fixture") as harness:
+        harness.seed_representative_scans()
+        page = _open_authenticated(harness, 1280, "#/findings?scan=20261026_100000")
+
+        page.locator(".ctx-attach-btn").first.click()
+        page.wait_for_selector(".ctx-chat-chip code")
+
+        # Popover は実クリックで開き、Escape で閉じる
+        page.get_by_role("button", name="Advisor の機能と権限", exact=True).click()
+        assert page.locator("#ctxAdvisorHelp").evaluate("el => el.matches(':popover-open')")
+        assert "対象への送信や検査は実行しません" in page.locator("#ctxAdvisorHelp").text_content()
+        page.keyboard.press("Escape")
+        assert not page.locator("#ctxAdvisorHelp").evaluate("el => el.matches(':popover-open')")
+
+        # 提案レビュー: 保留を実クリックし、履歴が保存されて状態表示が更新される
+        page.locator("#contextChatPanel summary", has_text="手動分析・再分析・提案レビュー").click()
+        first_card = page.locator("#ctxAdvisorTools details details").first
+        first_card.locator("summary").click()
+        first_card.get_by_label("分析・レビュー理由").fill("根拠を再確認するため保留")
+        first_card.get_by_role("button", name="保留", exact=True).click()
+        status = page.locator("#ctxAdvisorTools [role=status]").first
+        page.wait_for_function(
+            "() => document.querySelector('#ctxAdvisorTools [role=status]').textContent.includes('レビュー履歴を保存しました')")
+        assert "hold" in first_card.locator("pre").text_content()
+        assert status.text_content()
+
+        # Browser Workbench の「Advisor へ添付」。保存済みでない画面は理由が出る
+        page.goto(harness.server_url + "/app#/monitor?scan=20261026_100000")
+        page.reload()
+        page.wait_for_function("() => document.getElementById('monitorFrame').contentWindow.attachRemoteToAdvisor")
+        frame = next(f for f in page.frames if f != page.main_frame and f.url.endswith("/monitor"))
+        frame.evaluate("""() => {
+          document.getElementById('remoteNavUrl').value = 'http://unsaved.invalid/page';
+          attachRemoteToAdvisor();
+        }""")
+        page.wait_for_function(
+            "() => document.querySelector('#ctxChatStatusRegion').textContent.includes('保存済み証跡がありません')")
+        harness.assert_no_errors(page)
+
+
+def test_notification_panel_reports_remaining_and_loads_more():
+    require_browser()
+    import json
+    with UIHarness(auth_token="local-ui-fixture") as harness:
+        harness.seed_representative_scans()
+        (harness.output_dir / "20261026_100000" / "passive_alerts.json").write_text(json.dumps({"alerts": [
+            {"alert_id": f"ui-{i}", "rule_id": f"ui-rule-{i}", "severity": "low",
+             "url": f"http://store.internal.local/p/{i}", "evidence": {"reason": f"reason {i}"}}
+            for i in range(120)]}), encoding="utf-8")
+        page = _open_authenticated(harness, 1280, "#/findings?scan=20261026_100000")
+        page.locator(".ctx-attach-btn").first.click()
+        page.wait_for_selector(".ctx-chat-chip code")
+        page.locator("#contextChatPanel summary", has_text="通知（受動アラート・分析結果）").click()
+        panel = page.locator("#ctxAdvisorTools")
+        panel.get_by_text("あと 70 件は未表示です。").wait_for()
+        assert "全 120 件" in panel.text_content()
+        panel.get_by_role("button", name="さらに読み込む").click()
+        panel.get_by_text("あと 20 件は未表示です。").wait_for()
+        panel.get_by_role("button", name="さらに読み込む").click()
+        page.wait_for_function("() => !document.querySelector('#ctxAdvisorTools [data-more]')")
+        titles = panel.locator("details details summary", has_text="受動アラート")
+        assert titles.count() == 120
+        harness.assert_no_errors(page)

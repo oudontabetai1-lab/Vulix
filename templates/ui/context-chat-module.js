@@ -45,6 +45,10 @@
     error: 'LLM エラー',
   });
 
+  function clampPanelWidth(width, viewport) {
+    return Math.min(Math.max(320, Number(width) || 460), 720, Number(viewport) || 720);
+  }
+
   function safeUiHref(raw) {
     const text = typeof raw === 'string' ? raw.trim() : '';
     if (!text) return '#/portal';
@@ -165,6 +169,38 @@
 
       hdr.append(titleWrap, closeBtn);
       panel.appendChild(hdr);
+
+      const widthLabel = doc.createElement('label');
+      widthLabel.textContent = 'パネル幅';
+      widthLabel.className = 'ctx-chat-subtitle';
+      const width = doc.createElement('input');
+      width.type = 'range'; width.min = '320'; width.max = '720'; width.value = '460';
+      width.setAttribute('aria-label', 'Advisor パネル幅');
+      width.addEventListener('input', () => {
+        panel.style.width = `${clampPanelWidth(width.value, global.innerWidth)}px`;
+      });
+      widthLabel.appendChild(width);
+      panel.appendChild(widthLabel);
+      const manualLink = doc.createElement('a');
+      manualLink.href = '#/setup'; manualLink.textContent = '手動検査の設定へ戻る';
+      manualLink.className = 'history-btn ctx-chat-mini-btn';
+      panel.appendChild(manualLink);
+      const attachScan = doc.createElement('button');
+      attachScan.type = 'button'; attachScan.textContent = '現在の Scan 要約を添付';
+      attachScan.className = 'history-btn ctx-chat-mini-btn';
+      attachScan.addEventListener('click', () => {
+        if (!currentScanId) { announceStatus('データなし: Scan を選択してください。'); return; }
+        attachItem({ kind: 'report', item_id: currentScanId, scan_id: currentScanId, assessment_id: currentAssessmentId });
+      });
+      panel.appendChild(attachScan);
+      const help = doc.createElement('div'); help.id = 'ctxAdvisorHelp'; help.setAttribute('popover', 'auto');
+      const helpTitle = doc.createElement('button'); helpTitle.type = 'button'; helpTitle.textContent = 'Advisor の機能と権限';
+      helpTitle.className = 'history-btn ctx-chat-mini-btn'; helpTitle.setAttribute('popovertarget', help.id);
+      const helpBody = doc.createElement('p');
+      helpBody.textContent = '保存済み証跡を添付して質問できます。ノートとレビューは Assessment memory に保存されます。対象への送信や検査は実行しません。LLM 無効時も根拠の閲覧とノート保存は利用できます。';
+      help.append(helpBody); panel.append(helpTitle, help);
+      const tools = doc.createElement('section'); tools.id = 'ctxAdvisorTools';
+      panel.appendChild(tools);
 
       // Advisor / LLM status banner
       const statusBanner = doc.createElement('div');
@@ -966,6 +1002,15 @@
     }
 
     async function loadScopeData() {
+      const scopeAssessment = currentAssessmentId;
+      const scopeScan = currentScanId;
+      const tools = panel.querySelector('#ctxAdvisorTools');
+      if (tools) tools.replaceChildren();
+      if (global.VulixAdvisorPanel) global.VulixAdvisorPanel.render({
+        api: scopeClient, document: doc, host: tools,
+        assessmentId: scopeAssessment, scanId: scopeScan, attachItem,
+        isCurrent: () => isOpen && currentAssessmentId === scopeAssessment && currentScanId === scopeScan,
+      });
       if (!scopeClient || !currentScanId) {
         catalog = null;
         conversations = [];
@@ -980,6 +1025,7 @@
         scopeClient.get(`/api/v1/context-chat/catalog?${q}`),
         scopeClient.get(`/api/v1/context-chat/conversations?${q}`),
       ]);
+      if (scopeAssessment !== currentAssessmentId || scopeScan !== currentScanId) return;
       catalog = (catRes && catRes.isSuccess() && catRes.data) ? catRes.data : null;
       conversations = (convRes && convRes.isSuccess() && convRes.data && Array.isArray(convRes.data.conversations))
         ? convRes.data.conversations
@@ -1003,6 +1049,7 @@
       if (!scopeClient || !convId) return;
       const q = `assessment_id=${encodeURIComponent(currentAssessmentId)}&scan_id=${encodeURIComponent(currentScanId)}`;
       const res = await scopeClient.get(`/api/v1/context-chat/conversations/${encodeURIComponent(convId)}?${q}`);
+      if (q !== `assessment_id=${encodeURIComponent(currentAssessmentId)}&scan_id=${encodeURIComponent(currentScanId)}`) return;
       if (res && res.isSuccess() && res.data) {
         activeConversation = res.data.conversation || null;
         resolvedContext = res.data.resolved_context || null;
@@ -1027,11 +1074,13 @@
         announceStatus('先にスキャンを選択してください。');
         return null;
       }
+      const originAssessment = currentAssessmentId, originScan = currentScanId;
       const res = await scopeClient.post('/api/v1/context-chat/conversations', {
         assessment_id: currentAssessmentId,
         scan_id: currentScanId,
         attached_items: initialItems,
       });
+      if (originAssessment !== currentAssessmentId || originScan !== currentScanId) return null;
       if (res && res.isSuccess() && res.data && res.data.conversation) {
         activeConversation = res.data.conversation;
         resolvedContext = res.data.resolved_context || null;
@@ -1087,6 +1136,18 @@
       return false;
     }
 
+    async function attachPageUrl(url) {
+      await open();
+      const redact = global.VulixWorkspaceModule ? global.VulixWorkspaceModule.redactWorkspaceText : String;
+      const match = catalog && (catalog.pages || []).find(item => redact(item.url) === redact(url));
+      if (!match) {
+        announceStatus('データなし: 選択した画面の保存済み証跡がありません。「添付コンテキスト」で記録済みの画面を選択してください。');
+        switchTab('context');
+        return false;
+      }
+      return attachItem({ kind: 'page', item_id: match.item_id, scan_id: currentScanId, assessment_id: currentAssessmentId });
+    }
+
     async function detachItem(kind, itemId) {
       if (!activeConversation || !scopeClient) return;
       const res = await scopeClient.put(`/api/v1/context-chat/conversations/${encodeURIComponent(activeConversation.id)}/context`, {
@@ -1122,7 +1183,9 @@
     }
 
     async function sendQuestion(question, textarea) {
+      const originAssessment = currentAssessmentId, originScan = currentScanId;
       const conv = await ensureConversation();
+      if (originAssessment !== currentAssessmentId || originScan !== currentScanId) return;
       if (!conv || !scopeClient) return;
       isSending = true;
       const sendBtn = panel.querySelector('#ctxChatSendBtn');
@@ -1137,6 +1200,7 @@
           scan_id: currentScanId,
           question,
         });
+        if (originAssessment !== currentAssessmentId || originScan !== currentScanId) return;
         if (res && res.isSuccess() && res.data) {
           activeConversation = res.data.conversation || activeConversation;
           resolvedContext = res.data.resolved_context || resolvedContext;
@@ -1210,6 +1274,12 @@
     function onKeyDown(evt) {
       if (evt.key === 'Escape' && isOpen) {
         evt.preventDefault();
+        // 機能説明の Popover が開いていれば、まずそれだけを閉じる。
+        const popover = doc.getElementById('ctxAdvisorHelp');
+        if (popover && typeof popover.hidePopover === 'function' && popover.matches(':popover-open')) {
+          popover.hidePopover();
+          return;
+        }
         close();
         if (toggleBtn && typeof toggleBtn.focus === 'function') toggleBtn.focus();
       }
@@ -1232,6 +1302,7 @@
       close,
       toggle,
       attachItem,
+      attachPageUrl,
       detachItem,
       syncActiveScan,
       syncActiveScope,
@@ -1240,6 +1311,7 @@
   }
 
   const exported = Object.freeze({
+    clampPanelWidth,
     FRESHNESS_LABELS,
     KIND_LABELS,
     ADVISOR_STATE_LABELS,

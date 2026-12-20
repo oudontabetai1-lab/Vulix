@@ -356,7 +356,7 @@ def test_real_comm_snapshot_stop_abort_manual_crawl_and_zero_tx_with_attached_tr
     # AC 9: 認証なし・データなし時の明示理由
     desc = client.get("/api/v1/workspace/descriptor").json()
     assert desc["backend_status"]["assessment_memory"]["status"] == "insufficient_permission"
-    assert desc["backend_status"]["exploration_launcher"]["status"] == "not_implemented"
+    assert desc["backend_status"]["exploration_launcher"]["status"] == "insufficient_permission"
     assert desc["backend_status"]["scan_data"]["status"] == "no_data"
     assert desc["effective_permissions"]["permissions_summed"] is False
 
