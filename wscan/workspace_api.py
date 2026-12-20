@@ -1160,7 +1160,9 @@ def register_workspace_routes(app: Any, server: Any) -> None:
             safe_aid = safe_assessment_id(assessment_id)
         except ValueError:
             return JSONResponse({"error": "assessment_id が不正です。"}, status_code=400)
-        _principal, _policy, _fp, exp_enabled, llm_gov, methods, preflight = _exploration_context(safe_aid, scan_id.strip())
+        _principal, _policy, _fp, exp_enabled, llm_gov, methods, preflight = await asyncio.to_thread(
+            _exploration_context, safe_aid, scan_id.strip()
+        )
         return JSONResponse({
             "assessment_id": safe_aid,
             "scan_id": scan_id.strip(),
@@ -1194,11 +1196,11 @@ def register_workspace_routes(app: Any, server: Any) -> None:
 
         scan_id = str(body.get("scan_id") or "").strip()
         if scan_id:
-            scopes = server._list_context_chat_scopes()
+            scopes = await asyncio.to_thread(server._list_context_chat_scopes)
             if not any(str(s.get("scan_id")) == scan_id and str(s.get("assessment_id") or "default") == safe_aid for s in scopes):
                 return JSONResponse({"error": "この Assessment に属する Scan がありません。"}, status_code=404)
-        principal, scope_policy, scope_fp, exp_enabled, _llm_gov, methods, preflight = _exploration_context(
-            safe_aid, scan_id, selected_methods=selected_methods, budget=budget
+        principal, scope_policy, scope_fp, exp_enabled, _llm_gov, methods, preflight = await asyncio.to_thread(
+            _exploration_context, safe_aid, scan_id, selected_methods=selected_methods, budget=budget
         )
         methods_map = {m["id"]: m for m in methods}
         unavailable = [methods_map[m] for m in selected_methods if not methods_map[m]["available"]]

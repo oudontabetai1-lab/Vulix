@@ -294,7 +294,8 @@ def test_no_archive_sized_file_io_on_event_loop_thread(tmp_path, monkeypatch):
 
     gets = ["/api/v1/scans", "/api/v1/audit", "/api/v1/settings/retention", "/api/v1/scan/findings",
             "/api/v1/scan/results", "/api/v1/scan/report", "/api/v1/context-chat/status",
-            "/api/v1/workspace/descriptor"]
+            "/api/v1/workspace/descriptor", "/api/v1/workspace/notifications?assessment_id=default",
+            "/api/v1/workspace/exploration/status?assessment_id=default&scan_id=0"]
     for sid in ("active", "0", "1"):
         for name in ("crawl-graph", "knowledge-view", "task-view", "dual-graph", "traffic", "advisor-cards"):
             gets += [f"/api/v1/scans/{sid}/{name}", f"/api/v1/scan/{name}?scan_id={sid}"]
@@ -311,6 +312,8 @@ def test_no_archive_sized_file_io_on_event_loop_thread(tmp_path, monkeypatch):
         ("POST", f"/api/v1/context-chat/conversations/{conv_id}/messages{query}",
          {"assessment_id": "default", "scan_id": "0", "message": "q", "question": "q"}),
         ("POST", "/api/v1/workspace/transition", {"requested_profile_change": "normal"}),
+        ("POST", "/api/v1/workspace/exploration/start",
+         {"assessment_id": "default", "scan_id": "0", "methods": ["manual_observation"]}),
         ("POST", "/api/v1/projects/p/assessments/a/memory", {"kind": "note", "text": "x"}),
         ("POST", "/api/v1/scans/prune", None),
         ("DELETE", f"/api/v1/context-chat/conversations/{conv_id}{query}", None),
