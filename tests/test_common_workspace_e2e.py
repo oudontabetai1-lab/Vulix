@@ -3,11 +3,11 @@
 検証項目:
 - 共通ヘッダー（Assessment、対象、作業ビュー、支援方式、通信状態、実行中ジョブ、停止、コパイロット読取専用）
 - 観測・探索・検査・レビュー間の移動と、元のビューに戻った際の選択・絞り込み・スクロール・共有ノート復元
-- Finding 1: Assessment 切替で旧 Assessment の URL・選択・証跡・本文・下書きが一切残らないこと
-- Finding 2: 実計測 HTTP ターゲットサーバーへ実際に通信するワーカーを実 _comm_snapshot/stop/abort 経路で停止し、
+- Assessment 切替で旧 Assessment の URL・選択・証跡・本文・下書きが一切残らないこと
+- 実計測 HTTP ターゲットサーバーへ実際に通信するワーカーを実 _comm_snapshot/stop/abort 経路で停止し、
   停止後の観測・レビュー操作および検査復帰で追加通信が厳密にゼロであること
-- Finding 3: 実サーバーのサーバー側スコープ＋nonce 確認トークンによる権限確認と拒否時の元状態保持
-- Finding 5: 実ユーザー設定・実スキャン履歴からの移行プレビュー・適用・実ロールバック（本番 UI に「未対応値テスト」なし）
+- 実サーバーのサーバー側スコープ＋nonce 確認トークンによる権限確認と拒否時の元状態保持
+- 実ユーザー設定・実スキャン履歴からの移行プレビュー・適用・実ロールバック（本番 UI に「未対応値テスト」なし）
 - 1440 / 1280 / 768 のレスポンシブ崩れなし（水平はみ出しゼロ）・a11y（ラベル・tablist・Escape）
 """
 from __future__ import annotations
@@ -264,7 +264,7 @@ def test_common_workspace_navigation_restore_migration_rollback_and_responsive(u
         page.keyboard.press("Escape")
         page.locator("#contextChatPanel").wait_for(state="hidden")
 
-        # Finding 5: 実保存スキャンベースの移行プレビュー（ダミー選択肢なし・適用・実ロールバック・元ファイル不変）
+        # 実保存スキャンベースの移行プレビュー（ダミー選択肢なし・適用・実ロールバック・元ファイル不変）
         page.locator("#wsMigrationBtn").click()
         dialog = page.locator("#wsDialog")
         dialog.wait_for(state="visible")
@@ -302,7 +302,7 @@ def test_common_workspace_navigation_restore_migration_rollback_and_responsive(u
 
 
 def test_assessment_switch_clears_url_selection_and_evidence_completely(ui_harness: UIHarness):
-    """Finding 1 (HIGH): alpha で finding を選択後に beta へ切替 -> URL・本文・選択に alpha が一切残らない。"""
+    """alpha で finding を選択後に beta へ切替 -> URL・本文・選択に alpha が一切残らない。"""
     require_browser()
 
     dir_a = ui_harness.output_dir / "20261220_050000"
@@ -385,7 +385,7 @@ def test_assessment_switch_clears_url_selection_and_evidence_completely(ui_harne
         assert "beta.internal.local" in page.locator("#wsTargetValue").inner_text()
         assert page.locator("#findingsSurface .findings-list-card.active").count() == 0
 
-        # N1: beta のまま Portal (#/portal) と History (#/history) へ移っても alpha のスキャン・対象が一切出ない
+        # beta のまま Portal (#/portal) と History (#/history) へ移っても alpha のスキャン・対象が一切出ない
         page.locator('[data-route="portal"]').click()
         page.locator("#summarySurface").wait_for(state="visible")
         page.wait_for_function("() => document.querySelectorAll('#summarySurface table tbody tr').length >= 1")
@@ -408,7 +408,7 @@ def test_assessment_switch_clears_url_selection_and_evidence_completely(ui_harne
 
 
 def test_real_server_permission_nonce_confirmation_and_rejection_in_browser(ui_harness: UIHarness):
-    """Finding 3: page.route モックなしで実サーバーの nonce 確認ダイアログ・拒否時元状態保持・承認後昇格を検証。"""
+    """page.route モックなしで実サーバーの nonce 確認ダイアログ・拒否時元状態保持・承認後昇格を検証。"""
     require_browser()
     ui_harness.seed_representative_scans()
     page = ui_harness.new_page(**STANDARD_VIEWPORTS[1280])

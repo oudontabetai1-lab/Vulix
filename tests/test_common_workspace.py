@@ -584,8 +584,8 @@ def test_server_scope_nonce_confirmation_downgrade_and_late_result_routing(tmp_p
     assert r_down2.status_code == 200
     assert r_down2.json()["scope_state"]["current_profile"] == "advisor"
 
-    # 本番 MonitorServer.emit 経由で遅れて届いた別スキャン結果（payload に assessment_id 無し！）が
-    # サーバー側スキャン記録から元の Assessment へ解決され、default へ誤格納されないこと（N2）
+    # 本番 MonitorServer.emit 経由で遅れて届いた別スキャン結果（payload に assessment_id 無し）が
+    # サーバー側スキャン記録から元の Assessment へ解決され、default へ誤格納されないこと
     alpha_dir = tmp_path / "20261220_alpha_01"
     alpha_dir.mkdir(parents=True, exist_ok=True)
     (alpha_dir / "scan_config.json").write_text(
@@ -835,7 +835,7 @@ def test_real_migration_sources_apply_rollback_and_view_state_bounds(tmp_path: P
     assert client.get("/api/v1/workspace/descriptor?assessment_id=assess_x").json()["scope_state"]["shared_notes"] == "Assessment X 共有ノート"
     assert client.get("/api/v1/workspace/descriptor?assessment_id=assess_y").json()["scope_state"]["shared_notes"] == ""
 
-    # Finding 6 & N3: 非有限数値（1e999）を全ワークスペース JSON エンドポイントで 400 拒否（500 にしない）
+    # 非有限数値（1e999）を全ワークスペース JSON エンドポイントで 400 拒否（500 にしない）
     for endpoint, raw_body in (
         ("/api/v1/workspace/view-state", '{"assessment_id":"default","view_id":"review","state":{"scroll_top":1e999}}'),
         ("/api/v1/workspace/migration-preview", '{"config":{"mode":"normal","depth":1e999}}'),
