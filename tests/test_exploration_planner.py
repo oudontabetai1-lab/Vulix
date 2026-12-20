@@ -73,7 +73,7 @@ def test_budget_exhaustion_does_not_silently_drop_work():
     assert updated[0].status == "budget_exhausted"
 
 
-def test_llm_exceptions_preserve_existing_plan_without_build_plan_replacement():
+def test_llm_exceptions_and_empty_responses_preserve_existing_or_fallback_without_silent_empty(tmp_path):
     scope = ScopePolicy(target_urls=("https://example.test",))
     done_item = ExplorationWorkItem(
         exploration_item_id("https://example.test/done"),
@@ -85,8 +85,8 @@ def test_llm_exceptions_preserve_existing_plan_without_build_plan_replacement():
         status="complete",
     )
 
-    # 非一時例外（RuntimeError）でも既存計画を保持し、build_plan で置換しない
-    kept = plan_with_llm(
+    # 既存計画があるときの非一時例外・空応答は既存計画を保持し、build_plan で置換しない
+    kept_err = plan_with_llm(
         "map",
         ["https://example.test/new"],
         "http_crawler",
@@ -94,20 +94,90 @@ def test_llm_exceptions_preserve_existing_plan_without_build_plan_replacement():
         scope_policy=scope,
         existing=(done_item,),
     )
-    assert kept == (done_item,)
+    assert kept_err == (done_item,)
 
-    # 既存計画が空のときの非一時例外も build_plan で置換しない
-    empty_kept = plan_with_llm(
+    kept_empty = plan_with_llm(
         "map",
         ["https://example.test/new"],
+        "http_crawler",
+        lambda *_: [],
+        scope_policy=scope,
+        existing=(done_item,),
+    )
+    assert kept_empty == (done_item,)
+
+    # 初回（既存計画が空）で LLM が例外を出した場合は検証済み build_plan へフォールバックする
+    confs_err: list[dict] = []
+    fallback_err = plan_with_llm(
+        "map",
+        ["https://outside.test/x", "https://example.test/delete", "https://example.test/new"],
         "http_crawler",
         lambda *_: (_ for _ in ()).throw(RuntimeError("offline")),
         scope_policy=scope,
         existing=(),
+        human_confirmations=confs_err,
     )
-    assert empty_kept == ()
+    assert len(fallback_err) == 1
+    assert fallback_err[0].target == "https://example.test/new"
+    assert fallback_err[0].method == "http_crawler"
+    assert any(c["target"] == "https://outside.test/x" and c["reason"] == "out_of_scope" for c in confs_err)
+    assert any(c["target"] == "https://example.test/delete" for c in confs_err)
 
-    # 一時障害でも既存計画があれば保持する
+    # 初回で LLM が空応答を返した場合も検証済み build_plan へフォールバックする
+    fallback_empty = plan_with_llm(
+        "map",
+        ["https://example.test/new"],
+        "llm_browser_agent",
+        lambda *_: [],
+        scope_policy=scope,
+        existing=(),
+    )
+    assert len(fallback_empty) == 1
+    assert fallback_empty[0].target == "https://example.test/new"
+
+    # フォールバック先の build_plan も空になる場合は、理由付き incomplete 項目を1件残す（黙って空にしない）
+    confs_none: list[dict] = []
+    incomplete_err = plan_with_llm(
+        "map",
+        ["https://outside.test/x"],
+        "llm_browser_agent",
+        lambda *_: (_ for _ in ()).throw(RuntimeError("offline")),
+        scope_policy=scope,
+        existing=(),
+        human_confirmations=confs_none,
+    )
+    assert len(incomplete_err) == 1
+    assert incomplete_err[0].status == "incomplete"
+    assert "RuntimeError" in incomplete_err[0].rationale
+    assert any(c["target"] == "https://outside.test/x" for c in confs_none)
+
+    incomplete_empty = plan_with_llm(
+        "map",
+        ["https://outside.test/x"],
+        "llm_browser_agent",
+        lambda *_: [],
+        scope_policy=scope,
+        existing=(),
+    )
+    assert len(incomplete_empty) == 1
+    assert incomplete_empty[0].status == "incomplete"
+    assert incomplete_empty[0].rationale
+
+    # 初回 plan_and_checkpoint 経由でも LLM 例外・空応答で黙って空計画を保存しない
+    harness = AgentHarness(tmp_path, _run_spec("https://example.test", max_steps=5))
+    saved_items = plan_and_checkpoint(
+        harness,
+        "map pages",
+        ["https://example.test/a"],
+        "llm_browser_agent",
+        planner=lambda *_: [],
+        scope_policy=scope,
+    )
+    assert len(saved_items) == 1
+    assert saved_items[0].target == "https://example.test/a"
+    assert len(harness.state.exploration_plan["items"]) == 1
+
+    # 一時障害でも既存計画があれば保持、空のときは incomplete を返す
     transient_kept = plan_with_llm(
         "map",
         ["https://example.test/new"],
@@ -118,7 +188,6 @@ def test_llm_exceptions_preserve_existing_plan_without_build_plan_replacement():
     )
     assert transient_kept == (done_item,)
 
-    # 既存計画が空のときの一時障害は未完了（incomplete）として残す
     transient = plan_with_llm(
         "map",
         ["https://example.test/new"],
@@ -176,6 +245,33 @@ def test_llm_proposals_reject_unselected_method_scanner_bad_priority_and_out_of_
     assert "human_confirmation_required" in reasons
     assert "submit" in operations
     assert "schedule_scanner" in operations
+
+
+def test_allowlist_normalizes_root_trailing_slash_and_allows_exploration_actions():
+    scope = ScopePolicy(target_urls=("https://allowed.test",))
+    confirmations: list[dict] = []
+    proposed = [
+        {"target": "https://allowed.test/", "operation": "navigate", "capability": "go_to_url"},
+        {"target": "https://allowed.test/a", "operation": "extract", "capability": "extract_content"},
+        {"target": "https://allowed.test/a", "operation": "click", "capability": "observe"},
+        {"target": "https://allowed.test/b", "operation": "go_to_url", "capability": "observe"},
+    ]
+    plan = plan_with_llm(
+        "map",
+        ["https://allowed.test", "https://allowed.test/a"],
+        "llm_browser_agent",
+        lambda *_: proposed,
+        scope_policy=scope,
+        human_confirmations=confirmations,
+    )
+    by_target = {item.target: item for item in plan}
+    assert "https://allowed.test/" in by_target
+    assert by_target["https://allowed.test/"].capability == "go_to_url"
+    assert "https://allowed.test/a" in by_target
+    assert by_target["https://allowed.test/a"].capability == "extract_content"
+    assert "https://allowed.test/b" not in by_target
+    assert any(c["operation"] == "click" and c["reason"] == "human_confirmation_required" for c in confirmations)
+    assert any(c["target"] == "https://allowed.test/b" and c["reason"] == "out_of_scope" for c in confirmations)
 
 
 def test_all_rejected_llm_proposals_keep_existing_and_never_fallback_to_build_plan():

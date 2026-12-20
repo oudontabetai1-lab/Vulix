@@ -18,6 +18,7 @@ from .permission_boundary import (
     PERMISSION_ESCALATION_ACTIONS,
     PERMISSION_ESCALATION_ARG_KEYS,
     SAFE_READ_ONLY_HTTP_METHODS,
+    navigation_key,
 )
 from .request_logger import redact_text, redact_url
 from .runtime_scope_guard import ScopePolicy, evaluate_scope
@@ -57,8 +58,35 @@ _FORBIDDEN_PROPOSAL_ACTIONS: frozenset[str] = (
     | PERMISSION_ESCALATION_ACTIONS
     | EXPLORATION_MUTATING_OR_UNKNOWN_ACTIONS
 )
-_ALLOWED_PROPOSAL_ACTIONS: frozenset[str] = EXPLORATION_ONLY_ALLOWED_ACTIONS | {"observe"}
+_ALLOWED_PROPOSAL_ACTIONS: frozenset[str] = (
+    (EXPLORATION_ONLY_ALLOWED_ACTIONS | {"observe"}) - _FORBIDDEN_PROPOSAL_ACTIONS
+)
 _TAMPER_ARG_KEYS: frozenset[str] = ARBITRARY_REQUEST_ARG_KEYS - {"method", "http_method"}
+
+
+def _is_allowed_exploration_action(name: str) -> bool:
+    return bool(name) and name not in _FORBIDDEN_PROPOSAL_ACTIONS and name in _ALLOWED_PROPOSAL_ACTIONS
+
+
+def _allowlist_key(target: Any) -> str:
+    safe = sanitize_exploration_target(target)
+    if not safe:
+        return ""
+    return navigation_key(safe) or safe
+
+
+def _incomplete_fallback(method: str, reason: str, completion: str) -> tuple[ExplorationWorkItem, ...]:
+    return (
+        ExplorationWorkItem(
+            exploration_item_id("", fallback_key="pending"),
+            "",
+            method,
+            1,
+            _sanitize_text(reason),
+            _sanitize_text(completion),
+            "incomplete",
+        ),
+    )
 
 _CONFIRM_GOAL = re.compile(
     r"状態変更|変更|削除|作成|送信|登録|購入|検査|スキャン|"
@@ -324,7 +352,7 @@ def plan_with_llm(
     existing: Iterable[ExplorationWorkItem] = (),
     human_confirmations: list[dict] | None = None,
 ) -> tuple[ExplorationWorkItem, ...]:
-    """LLM は提案に限り、例外・空応答・全提案拒否時は既存計画を保持する（build_plan で置換しない）。"""
+    """LLM は提案に限り、障害・空応答時は既存計画を保持（初回は検証済み build_plan へフォールバックし黙って空にしない）。"""
     targets = tuple(allowed_targets)
     existing_items = tuple(existing)
     if method not in EXPLORATION_METHODS:
@@ -340,24 +368,44 @@ def plan_with_llm(
         return _merge_work_items(existing_items, deterministic)
     try:
         proposed = planner(goal, targets)
+        if proposed is None or isinstance(proposed, (str, bytes, Mapping)) or not isinstance(proposed, Iterable):
+            proposed_list: list[Any] = []
+        else:
+            proposed_list = list(proposed)
     except PlannerTransientError:
-        return existing_items or (
-            ExplorationWorkItem(
-                exploration_item_id("", fallback_key="pending"),
-                "",
-                method,
-                1,
-                "LLM Planner 一時障害",
-                "Planner の再試行",
-                "incomplete",
-            ),
+        return existing_items or _incomplete_fallback(method, "LLM Planner 一時障害", "Planner の再試行")
+    except Exception as exc:
+        if existing_items:
+            return existing_items
+        fallback = build_plan(
+            goal,
+            targets,
+            method,
+            scope_policy=scope_policy,
+            human_confirmations=human_confirmations,
         )
-    except Exception:
-        return existing_items
-    if not proposed or isinstance(proposed, (str, bytes, Mapping)):
-        return existing_items
+        return fallback or _incomplete_fallback(
+            method,
+            f"LLM Planner 障害 ({type(exc).__name__}): 有効な決定論フォールバックなし",
+            "Planner の再試行または対象設定の確認",
+        )
+    if not proposed_list:
+        if existing_items:
+            return existing_items
+        fallback = build_plan(
+            goal,
+            targets,
+            method,
+            scope_policy=scope_policy,
+            human_confirmations=human_confirmations,
+        )
+        return fallback or _incomplete_fallback(
+            method,
+            "LLM Planner 空応答: 有効な決定論フォールバックなし",
+            "Planner の再試行または対象設定の確認",
+        )
     validated = validate_proposal(
-        proposed,
+        proposed_list,
         targets,
         method,
         scope_policy=scope_policy,
@@ -382,7 +430,7 @@ def validate_proposal(
     if method not in EXPLORATION_METHODS:
         return ()
     allowed = {
-        sanitize_exploration_target(url)
+        _allowlist_key(url)
         for url in allowed_targets
         if str(url or "").strip()
     }
@@ -448,15 +496,15 @@ def validate_proposal(
             _reject(operation if operation != "observe" else http_method, "human_confirmation_required")
             continue
 
-        # 4. 探索専用 capability / operation / action / tool のみ許可する
+        # 4. 探索専用 operation / capability / action / tool のみ許可する
         if (
-            operation != "observe"
-            or capability != "observe"
-            or (action_name and (action_name in _FORBIDDEN_PROPOSAL_ACTIONS or action_name not in _ALLOWED_PROPOSAL_ACTIONS))
-            or (tool_name and (tool_name in _FORBIDDEN_PROPOSAL_ACTIONS or tool_name not in _ALLOWED_PROPOSAL_ACTIONS))
+            not _is_allowed_exploration_action(operation)
+            or not _is_allowed_exploration_action(capability)
+            or (action_name and not _is_allowed_exploration_action(action_name))
+            or (tool_name and not _is_allowed_exploration_action(tool_name))
         ):
             offending = next(
-                (val for val in (tool_name, action_name, capability, operation) if val and val != "observe"),
+                (val for val in (tool_name, action_name, capability, operation) if val and not _is_allowed_exploration_action(val)),
                 operation,
             )
             _reject(offending, "human_confirmation_required")
@@ -495,7 +543,7 @@ def validate_proposal(
         elif require_scope_policy:
             _reject(operation, "unconfigured_scope")
             continue
-        if safe_target not in allowed:
+        if _allowlist_key(safe_target) not in allowed:
             _reject(operation, "out_of_scope")
             continue
 
@@ -510,7 +558,7 @@ def validate_proposal(
                 _sanitize_text(data.get("rationale") or "LLM proposal"),
                 _sanitize_text(data.get("completion_condition") or "read observation"),
                 actor=_sanitize_text(data.get("actor") or "llm_planner"),
-                capability="observe",
+                capability=capability,
             ),
         )
 
