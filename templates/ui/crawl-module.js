@@ -18,6 +18,35 @@
   const SCHEMA_VERSION = '1.0.0';
   const SVG_NS = 'http://www.w3.org/2000/svg';
 
+  const SOURCE_LABELS = { http_crawler: 'HTTP Crawler', browser_crawler: '決定論的 Browser Crawler',
+    llm_browser_agent: 'LLM Browser Agent', manual_observation: '手動観測', unknown: '発見元不明' };
+
+  function acceptGraphResponse(request, latest, scan, selectedScan, revision, previousRevision) {
+    return request === latest && scan === selectedScan &&
+      !(Number.isFinite(revision) && Number.isFinite(previousRevision) && revision < previousRevision);
+  }
+
+  function projectGraphLayer(dual, layer, filters = {}) {
+    const knowledge = dual.knowledge_view || {};
+    const tasks = dual.task_view || {};
+    const raw = layer === 'tasks' ? tasks.work_items || [] : knowledge.entities || [];
+    const nodes = raw.map((item) => {
+      const meta = item.metadata || {};
+      const sources = (meta.exploration_methods || [meta.exploration_method || meta.source || item.method || 'unknown'])
+        .map(s => s === 'manual_browser' ? 'manual_observation' : s);
+      return Object.assign({}, item, { id: item.id || item.work_id, kind: item.kind || 'work_item',
+        label: item.label || item.title, url: item.url || item.target || '', actor: item.actor || item.worker || 'unknown',
+        sources, actors: meta.actors || [item.actor || item.worker || 'unknown'], execution: item.status || meta.exploration_status || 'unknown',
+        reason: item.replan_reason || meta.exploration_error || '',
+        original: item, projectionLayer: layer });
+    }).filter((node) => Object.entries(filters).every(([key, value]) => !value || value === 'all' ||
+      (key === 'source' ? node.sources.includes(value)
+        : key === 'actor' ? node.actors.join(' ').toLowerCase().includes(value.toLowerCase())
+          : String(node[key] || '') === value)));
+    const edges = layer === 'tasks' ? tasks.dependencies || [] : knowledge.edges || [];
+    return { nodes, edges };
+  }
+
   const KIND_LABELS = {
     page: 'ページ',
     form: 'フォーム',
@@ -603,6 +632,10 @@
     let targetTaskId = options.taskId || null;
     let targetUrl = options.url || null;
     let currentData = null;
+    let dualData = null;
+    let graphRequest = 0;
+    let destroyed = false;
+    let graphLimit = 200;
     let currentKnowledgeData = null;
     let currentTaskData = null;
     let currentKnowledgeScanId = null;
@@ -771,6 +804,55 @@
     controlsGroup.appendChild(modeBtnKnowledge);
     controlsGroup.appendChild(modeBtnTasks);
 
+    const graphFilters = {};
+    const graphControls = doc.createElement('div');
+    graphControls.className = 'crawl-toolbar crawl-projection-controls';
+    function graphSelect(key, label, entries) {
+      const select = doc.createElement('select');
+      select.setAttribute('aria-label', label);
+      select.dataset.graphFilter = key;
+      entries.forEach(([value, text]) => {
+        const opt = doc.createElement('option'); opt.value = value; opt.textContent = text; select.appendChild(opt);
+      });
+      graphControls.appendChild(select);
+      graphFilters[key] = select;
+      return select;
+    }
+    const layerSelect = graphSelect('layer', 'グラフの投影', [['crawl', 'Crawl'], ['knowledge', 'Knowledge グラフ・サイトマップ'], ['tasks', 'Task グラフ']]);
+    graphSelect('source', '発見元', [['all', '全発見元'], ...Object.entries(SOURCE_LABELS)]);
+    graphSelect('provenance', '観測状態', [['all', '全観測状態'], ...['observed', 'discovered', 'inferred', 'unknown'].map(x => [x, x])]);
+    graphSelect('execution', '実行状態', [['all', '全実行状態'], ...['planned', 'pending', 'running', 'in_progress', 'blocked', 'incomplete', 'budget_exhausted', 'cancelled', 'complete', 'failed', 'excluded', 'unavailable', 'out_of_scope', 'unknown', 'page', 'http_exchange'].map(x => [x, x])]);
+    graphSelect('entityKind', '要素の種類', [['all', '全要素'], ...['page', 'endpoint', 'test_surface_ref', 'traffic', 'work_item'].map(x => [x, x])]);
+    ['actor', 'session_id'].forEach(key => {
+      const input = doc.createElement('input'); input.placeholder = key; input.setAttribute('aria-label', key);
+      graphFilters[key] = input; graphControls.appendChild(input);
+    });
+    const graphSummary = doc.createElement('div');
+    graphSummary.className = 'crawl-exploration-summary'; graphSummary.setAttribute('aria-live', 'polite');
+    const expandGraph = doc.createElement('button'); expandGraph.type = 'button';
+    expandGraph.className = 'history-btn'; expandGraph.textContent = '次の 200 ノードを展開';
+    graphControls.appendChild(expandGraph);
+    expandGraph.addEventListener('click', () => { graphLimit += 200; renderActiveMode(); });
+    Object.entries(graphFilters).forEach(([key, control]) => control.addEventListener(control.tagName === 'INPUT' ? 'input' : 'change', () => {
+      graphLimit = 200;
+      if (key === 'layer' && !dualData && control.value !== 'crawl') loadDualGraph();
+      else renderActiveMode();
+    }));
+
+    async function loadDualGraph() {
+      const request = ++graphRequest;
+      const scan = initialScanId || '';
+      const endpoint = scan ? `/api/v1/scans/${encodeURIComponent(scan)}/dual-graph` : '/api/v1/scan/dual-graph';
+      try {
+        const result = await api.get(endpoint);
+        if (destroyed || !acceptGraphResponse(request, graphRequest, scan, initialScanId || '',
+          result.data?.exploration?.checkpoint_generation, dualData?.exploration?.checkpoint_generation)) return;
+        if (!result.ok || !result.data) { showBanner('error', '探索グラフ取得失敗。再読込してください。'); return; }
+        dualData = result.data;
+        renderActiveMode();
+      } catch (_) { if (!destroyed && request === graphRequest) showBanner('error', '探索グラフ取得失敗。再読込してください。'); }
+    }
+
     // Zoom buttons (for graph view)
     const zoomGroup = doc.createElement('div');
     zoomGroup.className = 'crawl-zoom-group';
@@ -800,6 +882,8 @@
 
     toolbar.appendChild(controlsGroup);
     root.appendChild(toolbar);
+    root.appendChild(graphControls);
+    root.appendChild(graphSummary);
 
     // ── 2. Content Surfaces ──
     const contentArea = doc.createElement('div');
@@ -1087,6 +1171,21 @@
         targetContainer.replaceChildren();
       } else {
         while (targetContainer.firstChild) targetContainer.removeChild(targetContainer.firstChild);
+      }
+
+      if (node && node.projectionLayer) {
+        const title = doc.createElement('h3'); title.textContent = node.label; targetContainer.appendChild(title);
+        const info = doc.createElement('p');
+        info.textContent = [node.provenance, node.inspection_status || '検査不明', node.execution,
+          node.sources.map(s => SOURCE_LABELS[s] || s).join(', '), node.actor, node.session_id,
+          node.original.metadata?.state_key, node.reason || '未観測理由: 記録なし'].filter(Boolean).join(' · ');
+        targetContainer.appendChild(info);
+        const details = doc.createElement('pre'); details.textContent = JSON.stringify(node.original, null, 2); targetContainer.appendChild(details);
+        const links = global.VulixKnowledgeTaskView?.extractEvidenceLinks(node.original) || [];
+        links.forEach(ref => { const link = doc.createElement('a'); link.href = ref.ui_link;
+          link.textContent = `証跡 ${ref.label || ref.ref_id} `; targetContainer.appendChild(link); });
+        if (!links.length) { const missing = doc.createElement('p'); missing.textContent = '証跡未記録'; targetContainer.appendChild(missing); }
+        return;
       }
 
       if (notInGraphTarget) {
@@ -1512,6 +1611,7 @@
           transform: `translate(${n.x},${n.y})`,
           class: `crawl-svg-node ${selectedNodeId === n.id ? 'selected' : ''}`,
           'data-id': n.id,
+          'tabindex': '0', 'role': 'button', 'aria-label': String(n.label || n.id),
         }, doc);
 
         const kindClass = KIND_CLASSES[n.kind] || KIND_CLASSES.unknown;
@@ -1540,7 +1640,7 @@
           y: String(n.height / 2 - 3),
           class: 'crawl-svg-title',
         }, doc);
-        const rawLabel = String(n.label || n.url || n.id);
+        const rawLabel = String(n.original?.metadata?.state_key || n.label || n.url || n.id);
         textTitle.textContent = rawLabel.length > 18 ? rawLabel.slice(0, 17) + '…' : rawLabel;
         g.appendChild(textTitle);
 
@@ -1554,6 +1654,7 @@
         textSub.textContent = findingsCount > 0
           ? `${inCount} in · ${findingsCount} vuln`
           : `${inCount} inputs`;
+        if (n.projectionLayer) textSub.textContent = `${n.provenance || ''} · ${n.execution} · ${n.inspection_status || 'unknown'}`;
         g.appendChild(textSub);
 
         g.addEventListener('click', (ev) => {
@@ -1562,6 +1663,9 @@
           // Highlight node in SVG
           svgViewport.querySelectorAll('.crawl-svg-node').forEach((el) => el.classList.remove('selected'));
           g.classList.add('selected');
+        });
+        g.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); openDetail(n); }
         });
 
         svgViewport.appendChild(g);
@@ -1780,6 +1884,19 @@
         return;
       }
       if (!currentData) return;
+      if (currentMode === 'graph' && layerSelect.value !== 'crawl') {
+        if (!dualData) return;
+        const filters = {};
+        Object.entries(graphFilters).forEach(([key, control]) => { if (key !== 'layer') filters[key === 'entityKind' ? 'kind' : key] = control.value; });
+        const projected = projectGraphLayer(dualData, layerSelect.value, filters);
+        const nodes = searchNodes(projected.nodes, searchQuery);
+        const visible = nodes.slice(0, Math.min(graphLimit, 1000));
+        const s = dualData.exploration || {};
+        graphSummary.textContent = `探索候補 ${s.candidate_count ?? '不明'} 件（母数不明・変動中${s.truncated ? '・切詰めあり' : ''}） ${JSON.stringify(s.by_status || {})} / 検査 Coverage（TestSurfaceRef 状態件数） ${JSON.stringify(s.inspection_by_status || {})} / 残予算 ${s.remaining_budget ?? '不明'} / 再計画 ${s.replan_reason || '記録なし'} / checkpoint時刻 ${s.updated_at ? new Date(s.updated_at * 1000).toISOString() : '不明'} / revision ${s.revision ?? '不明'} / 表示 ${visible.length}/${nodes.length}（最大1000）`;
+        expandGraph.disabled = visible.length >= nodes.length || visible.length >= 1000;
+        hideBanner(); renderGraphView(visible, projected.edges); return;
+      }
+      graphSummary.textContent = ''; expandGraph.disabled = true;
       const allNodes = currentData.nodes || [];
       const searched = searchNodes(allNodes, searchQuery);
       const filtered = filterNodesByKind(searched, currentKindFilter);
@@ -1906,6 +2023,7 @@
     });
 
     scanSelect.addEventListener('change', () => {
+      ++graphRequest; dualData = null;
       const selectedId = scanSelect.value;
       initialScanId = selectedId || null;
       currentKnowledgeData = null;
@@ -1920,9 +2038,11 @@
         }
       }
       loadCrawlGraph(initialScanId);
+      if (layerSelect.value !== 'crawl') loadDualGraph();
     });
 
     reloadBtn.addEventListener('click', () => {
+      if (layerSelect.value !== 'crawl') loadDualGraph();
       currentKnowledgeData = null;
       currentTaskData = null;
       currentKnowledgeScanId = null;
@@ -1982,6 +2102,11 @@
     doc.addEventListener('keydown', onKeyEscape);
 
     // Initial fetch
+    const refreshTimer = global.setInterval ? global.setInterval(() => {
+      if (currentMode === 'graph' && layerSelect.value !== 'crawl') loadDualGraph();
+    }, 5000) : null;
+    // Node（テスト等）では未 destroy のタイマーがイベントループを保持し続けるため unref する（ブラウザの数値 ID には unref が無い）。
+    if (refreshTimer !== null && typeof refreshTimer.unref === 'function') refreshTimer.unref();
     loadScansList();
     if (currentMode === 'knowledge' || currentMode === 'tasks') {
       [modeBtnGraph, modeBtnExplorer, modeBtnList, modeBtnKnowledge, modeBtnTasks].forEach((b) => {
@@ -2002,6 +2127,8 @@
       root: root,
       loadCrawlGraph: loadCrawlGraph,
       destroy: () => {
+        destroyed = true; ++graphRequest;
+        if (refreshTimer !== null) global.clearInterval(refreshTimer);
         doc.removeEventListener('keydown', onKeyEscape);
         if (typeof container.replaceChildren === 'function') {
           container.replaceChildren();
@@ -2086,6 +2213,7 @@
 
   const exportObj = {
     SCHEMA_VERSION: SCHEMA_VERSION,
+    projectGraphLayer, acceptGraphResponse,
     formatCompleteness: formatCompleteness,
     formatNodeFindingCount: formatNodeFindingCount,
     describeFindingViewer: describeFindingViewer,

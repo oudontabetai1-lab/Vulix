@@ -1557,6 +1557,8 @@ def compact_envelope_for_audit_log(envelope: Mapping[str, Any]) -> dict[str, Any
         "dedup_key": envelope.get("dedup_key", ""),
         "source": envelope.get("source", "unknown"),
         "event_kind": envelope.get("event_kind", "http_exchange"),
+        **{key: request_logger.redact_text(url_scope.redact_url(str(envelope.get(key) or "")))[:256]
+           for key in ("state_key", "exploration_method", "exploration_status", "exploration_error", "evidence_provenance")},
         "protocol": envelope.get("protocol", "http"),
         "protocol_supported": bool(envelope.get("protocol_supported", True)),
         "unsupported_reason": envelope.get("unsupported_reason"),

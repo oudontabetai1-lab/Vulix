@@ -265,7 +265,11 @@
     .crawl-graph-surface[hidden], .crawl-explorer-surface[hidden], .crawl-list-surface[hidden], .crawl-detail-drawer[hidden], .crawl-message-banner[hidden] { display: none !important; }
     .crawl-module-root { display: flex; flex-direction: column; height: 100%; background: var(--bg); overflow: hidden; }
     .crawl-toolbar { flex-shrink: 0; display: flex; align-items: center; gap: 10px; padding: 8px 16px; background: var(--surface); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
-    .crawl-toolbar-group { display: flex; align-items: center; gap: 8px; }
+    .crawl-toolbar-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+    .crawl-projection-controls select, .crawl-projection-controls input { min-width: 0; max-width: 100%; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 4px; padding: 6px; }
+    .crawl-exploration-summary { padding: 8px 16px; overflow-wrap: anywhere; font-size: 12px; }
+    .crawl-exploration-summary:empty { display: none; }
+    .crawl-detail-drawer pre { white-space: pre-wrap; overflow-wrap: anywhere; }
     .crawl-toolbar-right { margin-left: auto; }
     .crawl-badge { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 4px; font-size: 0.72rem; font-weight: 700; letter-spacing: 0.02em; }
     .crawl-badge-complete { background: var(--status-pass-bg); color: var(--status-pass); border: 1px solid var(--status-pass-border); }

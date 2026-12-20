@@ -451,6 +451,10 @@ def project_traffic_entry(raw_record: dict[str, Any], index: int = 0) -> dict[st
         "session_id": session_id,
         "action_id": action_id,
         "correlation_id": correlation_id,
+        "observation": {
+            key: redact_text(url_scope.redact_url(str(raw_obs.get(key) or "")))
+            for key in ("state_key", "exploration_method", "exploration_status", "exploration_error", "evidence_provenance", "source")
+        } if raw_obs else {},
         "protocol": protocol,
         "protocol_supported": protocol_supported,
         "unsupported_reason": unsupported_reason,

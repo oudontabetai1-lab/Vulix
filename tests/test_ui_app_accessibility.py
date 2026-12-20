@@ -87,7 +87,7 @@ def test_app_landmarks_and_roles(a11y_harness: UIHarness):
         page.wait_for_selector("nav[aria-label]")
 
         # 1. Navigation landmark
-        nav = page.locator("nav[aria-label]")
+        nav = page.get_by_role("navigation", name="Application", exact=True)
         assert nav.is_visible()
         assert nav.get_attribute("aria-label") == "Application"
 
@@ -253,7 +253,7 @@ def test_no_keyboard_traps_on_navigation(a11y_harness: UIHarness):
         visited_tags: list[str] = []
         for _ in range(15):
             page.keyboard.press("Tab")
-            focused_tag = page.evaluate("() => document.activeElement ? `${document.activeElement.tagName}#${document.activeElement.id || ''}.${document.activeElement.className || ''}` : 'none'")
+            focused_tag = page.evaluate("() => String(Array.from(document.querySelectorAll('*')).indexOf(document.activeElement))")
             visited_tags.append(focused_tag)
 
         # Check that focus moved through multiple distinct elements (not trapped in one element)
