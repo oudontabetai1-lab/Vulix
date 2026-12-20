@@ -88,6 +88,7 @@ def test_context_chat_panel_a11y_attach_detach_and_conversations(ui_harness: UIH
         page.wait_for_selector(".ctx-chat-chip code")
         ev_text = page.locator(".ctx-chat-chip code").first.text_content() or ""
         assert ev_text.startswith("ev:finding:")
+        ui_harness.save_doc_image(page, "app-context-chat")
 
         # 4. WAI-ARIA tablist の構造とキーボード操作（ArrowRight で「添付コンテキスト」タブへ切替）
         tablist = page.locator(".ctx-chat-tablist")
