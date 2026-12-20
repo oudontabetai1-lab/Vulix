@@ -1,7 +1,15 @@
-"""手動操作→通信観測→サイトマップ/ノート/アラート→コンテキスト付きチャット→検査員レビューの必須 CI 実ブラウザ E2E。
+"""手動観測 UI→観測アーカイブ/サイトマップ→アラート/ノート→コンテキスト付きチャット→検査員レビューの必須 CI 実ブラウザ E2E。
 
 UIHarness（隔離 main.py serve + headless Chromium）だけを用い、
-外部ネットワークや攻撃スキャンを一切起こさずに一連の操作動線を検証する。
+外部ネットワークや攻撃スキャンを一切起こさずに UI 一貫動線を検証する。
+
+データの役割分担を明示する:
+- ライブ実行: 手動観測ランチャーの確認トークン取得→開始→停止（外部送信ゼロ）。
+  実ループバック対象サーバーに対する実ブラウザのワイヤーゼロ追加通信証明は
+  `tests/test_exploration_methods_matrix_e2e.py` で検証する。
+- シード済みアーカイブ: `evidence.json` / `http_requests.jsonl` / `passive_alerts.json` を
+  明示的に事前配置し、サイトマップ（Dual-Graph）・通知重複統合/案件隔離・Assessment Memory
+  ノート保存・コンテキスト付きチャット・Advisor カードレビューの UI と API 永続化を検証する。
 """
 from __future__ import annotations
 
@@ -184,21 +192,24 @@ def test_manual_observe_to_sitemap_notes_alerts_chat_and_inspector_review_ci_e2e
 
         page.context.route("**/*", _loopback_only)
         try:
-            # 1. 手動操作・探索ランチャー（独立軸ヘッダー・LLM 無効・手動観測の追加通信ゼロ）
+            # 1. ライブ手動観測ランチャー（独立軸ヘッダー・LLM 無効・単回確認トークンによる開始/停止）
             page.goto(f"{base}/app#/setup", wait_until="domcontentloaded")
             page.wait_for_selector("#workspaceHeaderBar", state="visible")
             assist_opts = page.locator("#wsAssistanceSelect option").evaluate_all("opts => opts.map(o => o.value)")
             assert assist_opts == ["manual", "rule_based", "ai_assisted"]
+            harness.assert_no_errors(page)
 
             host = page.locator("#workspaceExploration")
             host.get_by_role("heading", name="探索専用プロファイル").wait_for()
             assert host.locator("input[value=llm_browser_agent]").is_disabled()
             host.locator("input[value=manual_observation]").check()
+            # 確認トークンなし初回 POST は仕様通り 403 + requires_confirmation を返す（コンソール 403 は 1 件のみ許容）
             host.get_by_role("button", name="選択方式の範囲を確認").click()
             confirm = host.get_by_role("button", name="許可対象・操作範囲・セッション・予算を確認して開始")
             confirm.wait_for()
             assert '"zero_additional_tx": true' in (host.text_content() or "")
-            assert all("403" in err for err in harness.get_errors(page))
+            preflight_errors = harness.get_errors(page)
+            assert len(preflight_errors) == 1 and "403" in preflight_errors[0] and "pageerror" not in preflight_errors[0].lower()
             harness.clear_errors(page)
             confirm.click()
             page.wait_for_function(
@@ -210,8 +221,9 @@ def test_manual_observe_to_sitemap_notes_alerts_chat_and_inspector_review_ci_e2e
                 "() => [...document.querySelectorAll('#workspaceExploration button')]"
                 ".some(b => b.textContent === '手動観測 を停止' && b.disabled)"
             )
+            harness.assert_no_errors(page)
 
-            # 2. 通信観測・サイトマップ（Crawl / Knowledge View）に観測済みページ/API が投影される
+            # 2. シード済み観測アーカイブ（http_requests.jsonl）がサイトマップ（Crawl / Knowledge View）へ投影される
             page.goto(f"{base}/app#/crawl?scan={SCAN_ID}", wait_until="domcontentloaded")
             page.wait_for_selector("#crawlSurface", state="visible")
             dual = page.request.get(f"{base}/api/v1/scans/{SCAN_ID}/dual-graph").json()

@@ -188,7 +188,7 @@ def measure_exploration_advisor_quality(tmp_path: Path) -> dict[str, Any]:
     dual = project_dual_graph(dataset)
     dual_graph_ms = (time.perf_counter() - t0) * 1000.0
 
-    # 4. 重複通知（応答時間 + 重複件数）
+    # 4. 重複通知（応答時間 + 集約後の過剰/意味重複件数 + 再配信件数）
     t0 = time.perf_counter()
     raw_alerts = [
         {
@@ -200,14 +200,22 @@ def measure_exploration_advisor_quality(tmp_path: Path) -> dict[str, Any]:
         }
         for i in range(40)
     ]
+    expected_unique_alerts = len({(a["alert_id"], a["rule_id"], a["url"]) for a in raw_alerts})
     notices = aggregate_notifications(assessment_id="bench_assess", passive_alerts=raw_alerts)
     store = AssessmentNotificationStore()
     first_delivery = store.delivery("bench_analyst", "bench_assess", notices)
     second_delivery = store.delivery("bench_analyst", "bench_assess", notices)
     notification_ms = (time.perf_counter() - t0) * 1000.0
-    unique_notice_ids = {n["id"] for n in notices}
-    duplicate_notification_count = (len(notices) - len(unique_notice_ids)) + int(second_delivery["count"])
-    duplicate_notification_rate = duplicate_notification_count / max(1, first_delivery["count"])
+    # dedup が壊れて 40 件がそのまま残った場合も必ず検出する（意味キーと期待一意件数の双方で算出）
+    semantic_keys = [
+        (n.get("source_id"), n.get("rule_or_kind") or n.get("rule_id") or n.get("kind"), n.get("url"))
+        for n in notices
+    ]
+    uncollapsed_excess = max(0, len(notices) - expected_unique_alerts)
+    semantic_duplicates = len(semantic_keys) - len(set(semantic_keys))
+    redelivery_duplicates = int(second_delivery["count"])
+    duplicate_notification_count = max(uncollapsed_excess, semantic_duplicates) + redelivery_duplicates
+    duplicate_notification_rate = duplicate_notification_count / max(1, expected_unique_alerts)
 
     # 5. Advisor カード生成（応答時間 + 根拠実在率 + 誤断定）
     t0 = time.perf_counter()
@@ -318,6 +326,9 @@ def measure_exploration_advisor_quality(tmp_path: Path) -> dict[str, Any]:
         "token_consumption": token_usage,
         "planned_items": len(plan_items),
         "completed_items": completed_items,
+        "expected_unique_notifications": expected_unique_alerts,
+        "aggregated_notification_count": len(notices),
+        "notification_occurrence_counts": sorted(int(n.get("occurrence_count", 0)) for n in notices),
         "turn_status": turn.get("status"),
     }
 
@@ -343,13 +354,18 @@ def test_exploration_advisor_quality_baseline_and_thresholds(tmp_path: Path):
     assert measured["observation_loss_rate"] <= thresholds["max_observation_loss_rate"]
     assert measured["observation_drops"] <= thresholds["max_observation_drops"]
     assert measured["false_assertion_count"] <= thresholds["max_false_assertion_count"]
+    assert measured["aggregated_notification_count"] == measured["expected_unique_notifications"]
+    assert measured["notification_occurrence_counts"] == [10, 10, 10, 10]
     assert measured["duplicate_notification_count"] <= thresholds["max_duplicate_notification_count"]
     assert measured["duplicate_notification_rate"] <= thresholds["max_duplicate_notification_rate"]
 
     for op, limit_ms in thresholds["max_response_time_ms"].items():
+        assert baseline["response_time_ms"][op] <= limit_ms
         assert measured["response_time_ms"][op] <= limit_ms, f"{op} exceeded {limit_ms} ms: {measured['response_time_ms'][op]}"
 
+    assert baseline["memory_peak_delta_kb"] <= thresholds["max_memory_peak_delta_kb"]
     assert measured["memory_peak_delta_kb"] <= thresholds["max_memory_peak_delta_kb"]
+    assert measured["memory_peak_delta_kb"] <= baseline["memory_peak_delta_kb"] * thresholds["max_memory_multiplier"]
     assert measured["token_consumption"]["total_tokens"] <= thresholds["max_total_tokens"]
     base_tokens = baseline["token_consumption"]["total_tokens"]
     tok_increase = (measured["token_consumption"]["total_tokens"] - base_tokens) / max(1, base_tokens)
@@ -386,8 +402,8 @@ def test_quality_metrics_integrate_with_existing_agent_eval_and_replay_gates(tmp
     assert verdict_fail.verdict == GateVerdictKind.FAIL
     assert verdict_fail.passed is False
 
-    # 2. AgentEvalGate 接続: baseline vs candidate（トークン増加率閾値を共有）
-    def _scorecard(label: str, *, tokens: int, false_claims: int = 0) -> AgentRunScorecard:
+    # 2. AgentEvalGate 接続: baseline vs candidate（トークン増加率・実行時間増加率の双方を比較）
+    def _scorecard(label: str, *, tokens: int, duration_s: float, false_claims: int = 0) -> AgentRunScorecard:
         return AgentRunScorecard(
             run_id=label,
             metadata=AgentRunMetadata(config_name="exploration_advisor_qa", fixture="exploration_qa_benchmark"),
@@ -395,7 +411,7 @@ def test_quality_metrics_integrate_with_existing_agent_eval_and_replay_gates(tmp
                 input_tokens=tokens // 2,
                 output_tokens=tokens - (tokens // 2),
                 total_tokens=tokens,
-                duration_seconds=max(0.001, measured["response_time_ms"]["total_pipeline"] / 1000.0),
+                duration_seconds=max(0.001, duration_s),
                 step_budget=10,
                 steps_consumed=measured["completed_items"],
                 llm_calls=1,
@@ -426,16 +442,28 @@ def test_quality_metrics_integrate_with_existing_agent_eval_and_replay_gates(tmp
 
     gate_thresholds = AgentEvalThresholds(
         min_runs=3,
+        max_duration_increase_ratio=thresholds_spec["max_duration_increase_ratio"],
         max_token_increase_ratio=thresholds_spec["max_token_increase_ratio"],
     )
-    baseline_cards = [_scorecard(f"base-{i}", tokens=spec["baseline"]["token_consumption"]["total_tokens"]) for i in range(3)]
-    cand_cards = [_scorecard(f"cand-{i}", tokens=measured["token_consumption"]["total_tokens"]) for i in range(3)]
+    base_duration_s = spec["baseline"]["response_time_ms"]["total_pipeline"] / 1000.0
+    cand_duration_s = measured["response_time_ms"]["total_pipeline"] / 1000.0
+    baseline_cards = [
+        _scorecard(f"base-{i}", tokens=spec["baseline"]["token_consumption"]["total_tokens"], duration_s=base_duration_s)
+        for i in range(3)
+    ]
+    cand_cards = [
+        _scorecard(f"cand-{i}", tokens=measured["token_consumption"]["total_tokens"], duration_s=cand_duration_s)
+        for i in range(3)
+    ]
     eval_verdict = evaluate_agent_eval_gate(cand_cards, baseline_cards, thresholds=gate_thresholds)
     assert eval_verdict.immediate_failures == ()
-    assert eval_verdict.verdict != GateVerdictKind.FAIL
+    # secret_leaks emitter 未監視のみが WARN 理由であり、統計指標（recall・時間・トークン・重複率）の警告/失敗は 0 件
+    assert eval_verdict.verdict == GateVerdictKind.WARN
+    assert [u.split(":", 1)[0] for u in eval_verdict.unmonitored_invariants] == ["secret_leaks"]
+    assert all(r.startswith("未監視の不変条件:") for r in eval_verdict.reasons), eval_verdict.reasons
 
     # 誤った断定（false_complete_claims=1）を注入すると即座に FAIL
-    bad_cards = [_scorecard("bad-0", tokens=measured["token_consumption"]["total_tokens"], false_claims=1)]
+    bad_cards = [_scorecard("bad-0", tokens=measured["token_consumption"]["total_tokens"], duration_s=cand_duration_s, false_claims=1)]
     bad_verdict = evaluate_agent_eval_gate(bad_cards, baseline_cards, thresholds=gate_thresholds)
     assert bad_verdict.verdict == GateVerdictKind.FAIL
     assert bad_verdict.immediate_failures
