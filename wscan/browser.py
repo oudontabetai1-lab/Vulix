@@ -2145,7 +2145,9 @@ class BrowserManager:
         self.last_navigation_status = None
         attempts = max(1, int(retries) + 1)
         from .browser_session import begin_action, end_action
-        begin_action(self.browser_session, "navigate", url)
+        session = getattr(self, "browser_session", None)
+        if session is not None:
+            begin_action(session, "navigate", url)
         try:
             try:
                 self.network.clear()
@@ -2193,7 +2195,8 @@ class BrowserManager:
                     await asyncio.sleep(retry_delay * (attempt + 1))
             return False
         finally:
-            end_action(self.browser_session)
+            if session is not None:
+                end_action(session)
 
     async def settle_spa(self, *, timeout_ms: int = 8000) -> None:
         """SPA 描画の確定を待つ。失敗時は例外を外へ出さない。"""
@@ -2690,7 +2693,9 @@ class BrowserManager:
     ) -> tuple[str, dict]:
         """Fill a form field with payload and submit. Returns (page_source, network_pair)."""
         from .browser_session import begin_action, end_action
-        begin_action(self.browser_session, "submit", field_name)
+        session = getattr(self, "browser_session", None)
+        if session is not None:
+            begin_action(session, "submit", field_name)
         try:
             self.reset_dialog()
             self.network.clear()
@@ -2711,7 +2716,8 @@ class BrowserManager:
                 return bypass_source, bypass_pair
             return source, pair
         finally:
-            end_action(self.browser_session)
+            if session is not None:
+                end_action(session)
 
     async def fill_and_submit_form_multi(
         self,

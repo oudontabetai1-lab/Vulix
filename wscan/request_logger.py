@@ -848,9 +848,6 @@ class RequestLogger:
         # 認証情報（Cookie/Authorization ヘッダ・パスワード等のボディ/クエリ）を
         # マスクしてから保存する。output/ は閲覧者へ配信されうるため。
         record = {
-            "session_id": str(pair.get("session_id") or ""),
-            "actor": str(pair.get("actor") or ""),
-            "action_id": str(pair.get("action_id") or "") if re.fullmatch(r"act_[0-9a-f]{32}", str(pair.get("action_id") or "")) else "",
             "ts": req.get("timestamp") or time.time(),
             "method": req.get("method", ""),
             "url": _redact_url(req.get("url", "")),
@@ -860,6 +857,10 @@ class RequestLogger:
             "status": resp.get("status"),
             "response_headers": _redact_headers(resp.get("headers", {})),
         }
+        for key in ("session_id", "actor", "action_id"):
+            value = str(pair.get(key) or "")
+            if value and (key != "action_id" or re.fullmatch(r"act_[0-9a-f]{32}", value)):
+                record[key] = value
         if post_truncated:
             record["request_body_truncated"] = True
         if isinstance(observation, dict):

@@ -72,6 +72,45 @@ def test_http_jsonl_keeps_correlation(tmp_path):
     assert {k: row[k] for k in identity} == identity
 
 
+@pytest.mark.parametrize("correlation", [{}, {"session_id": "", "actor": None, "action_id": ""}])
+def test_uncorrelated_http_jsonl_keeps_legacy_schema(tmp_path, correlation):
+    logger = RequestLogger(tmp_path)
+    logger.log_http({**correlation, "request": {"url": "https://example.test/", "method": "GET",
+                                              "timestamp": 1700000000}, "response": {"status": 200}})
+    row = json.loads(logger.http_path.read_text().splitlines()[0])
+    assert row == {"ts": 1700000000, "method": "GET", "url": "https://example.test/",
+                   "transport_route": "direct", "request_headers": {}, "post_data": None,
+                   "status": 200, "response_headers": {}}
+
+
+def test_http_jsonl_only_adds_present_correlation_values(tmp_path):
+    logger = RequestLogger(tmp_path)
+    logger.log_http({"actor": "scanner", "request": {"url": "https://example.test/"}, "response": {}})
+    row = json.loads(logger.http_path.read_text().splitlines()[0])
+    assert row["actor"] == "scanner"
+    assert "session_id" not in row and "action_id" not in row
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["navigate", "submit"])
+@pytest.mark.parametrize("session_missing", [False, True])
+async def test_browser_operations_without_session(operation, session_missing):
+    browser = BrowserManager()
+    if session_missing:
+        del browser.browser_session
+    else:
+        browser.browser_session = None
+    browser.page = SimpleNamespace(goto=AsyncMock(return_value=SimpleNamespace(status=200)))
+    browser._snapshot_session_storage = AsyncMock()
+    browser._fill_and_submit_form_once = AsyncMock(return_value=("source", {}, {}, 1))
+    if operation == "navigate":
+        assert await browser.navigate("https://example.test/") is True
+        browser.page.goto.assert_awaited_once()
+    else:
+        assert await browser.fill_and_submit_form(0, "field", "value") == ("source", {})
+        browser._fill_and_submit_form_once.assert_awaited_once()
+
+
 def test_non_url_action_target_is_redacted():
     action = correlate_action(BrowserSession(), "fill", "input[name=password][value=secret]")
     assert "secret" not in action.target
