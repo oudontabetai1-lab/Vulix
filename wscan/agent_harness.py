@@ -1027,6 +1027,9 @@ class AgentHarness:
         if not isinstance(items, list):
             raise ValueError("exploration plan items must be a list")
         unique = {}
+        previous = self.state.exploration_plan.get("items", []) if isinstance(self.state.exploration_plan, dict) else []
+        completed = {str(item.get("item_id")): item for item in previous
+                     if isinstance(item, dict) and item.get("status") == "complete"}
         for item in items:
             if not isinstance(item, dict) or not item.get("item_id"):
                 continue
@@ -1035,6 +1038,9 @@ class AgentHarness:
             safe_item["target"] = target
             safe_item["item_id"] = "explore-" + hashlib.sha256(target.encode("utf-8")).hexdigest()[:12]
             key = safe_item["item_id"]
+            if key in completed:
+                unique[key] = completed[key]
+                continue
             if key not in unique or unique[key].get("status") != "complete":
                 unique[key] = safe_item
         normalized["items"] = list(unique.values())
