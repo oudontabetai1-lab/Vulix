@@ -404,3 +404,13 @@ def build_effective_config(defaults: Mapping | None = None, *, mode="normal", pr
             "profile": profile, "values": values, "diff": diff,
             "redacted_keys": redacted, "invalid_keys": invalid,
             "resolution_scope": "serve_form_defaults_then_scan_profile"}
+
+
+def preview_workspace_migration(
+    raw_config: Mapping | None,
+    *,
+    original_source_ref: str = "",
+) -> dict:
+    """旧 Normal/Agent/Hybrid 設定を破壊せず共通ワークスペース移行をプレビューする。"""
+    from wscan.workspace_model import preview_legacy_migration
+    return preview_legacy_migration(raw_config, original_source_ref=original_source_ref)

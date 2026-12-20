@@ -95,8 +95,10 @@
         const status = await reader.status();
         if (current !== generation) return;
         const statusCard = el('section', undefined, 'findings-detail-pane');
-        statusCard.append(el('h2', '現在のスキャン'), el('p', status ? `${status.status || '不明'} · ${status.scan_id || '—'}` : '状態を取得できません。'));
-        const target = el('p', status && status.target ? reader.redactDisplayUrl(status.target) : ''); statusCard.append(target);
+        const statusHeading = el('h2', '現在のスキャン');
+        const statusLine = el('p', status ? `${status.status || '不明'} · ${status.scan_id || '—'}` : '状態を取得できません。');
+        const target = el('p', status && status.target ? reader.redactDisplayUrl(status.target) : '');
+        statusCard.append(statusHeading, statusLine, target);
         statusCard.append(el('p', fetchedAtNote(new Date(), isRunning(status)), 'summary-fetched-at'));
         const controls = el('div'); controls.append(button('更新', () => portal.mount())); const start = el('a', '新規スキャン', 'history-btn'); start.href = '#/setup'; controls.append(start);
         const monitor = el('a', 'Monitor', 'history-btn'); monitor.href = '#/monitor'; controls.append(monitor);
@@ -108,6 +110,16 @@
         for (const label of ['ID / 日時', '対象', '検出', '状態', '操作']) hr.append(el('th', label)); head.append(hr); table.append(head);
         const body = el('tbody'); table.append(body); historyCard.append(table); summary.append(historyCard);
         const data = await reader.scans(); if (current !== generation) return;
+        const activeAssessment = (global.VulixWorkspace && typeof global.VulixWorkspace.getActiveAssessmentId === 'function')
+          ? global.VulixWorkspace.getActiveAssessmentId()
+          : 'default';
+        if (activeAssessment !== 'default' && status && status.scan_id) {
+          const allowedIds = new Set((data && Array.isArray(data.scans) ? data.scans : []).map((s) => s && s.id));
+          if (!allowedIds.has(status.scan_id)) {
+            statusLine.textContent = 'idle · —';
+            target.textContent = '';
+          }
+        }
         storage.textContent = data && data.storage && typeof data.storage.total_bytes === 'number' ? `使用量 ${data.storage.total_bytes} B` : 'ストレージ情報を取得できません。';
         const prune = button('整理', async () => { if (global.confirm('保持ポリシーを適用して古いスキャンを削除しますか？')) { await api.post('/api/v1/scans/prune', {}); portal.mount(); } });
         prune.hidden = !(data && data.storage && (data.storage.retention_days || data.storage.retention_max_scans)); historyCard.append(prune);

@@ -1036,7 +1036,10 @@
         });
       }
       try {
-        const res = await (scope ? scope.request('/api/v1/scans') : api.request('/api/v1/scans'));
+        const scansUrl = (global.VulixWorkspace && typeof global.VulixWorkspace.scansEndpoint === 'function')
+          ? global.VulixWorkspace.scansEndpoint()
+          : '/api/v1/scans';
+        const res = await (scope ? scope.request(scansUrl) : api.request(scansUrl));
         if (res && res.isSuccess() && res.data) {
           if (Array.isArray(res.data.scans)) {
             allScans = res.data.scans;

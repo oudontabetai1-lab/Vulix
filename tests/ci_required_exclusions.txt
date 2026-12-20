@@ -422,3 +422,4 @@ tests/test_exploration_workers_e2e.py # imports local FastAPI fixtures (agent_la
 tests/test_exploration_browser_e2e.py # local HTTP adapter fixtures and opt-in WSCAN_E2E Chromium tests
 tests/test_context_chat_ui.py # Playwright UIHarness browser and Node contract tests for Context Chat panel; excluded from required CI selection
 tests/test_exploration_graph.py # projection and TestClient contracts plus opt-in WSCAN_E2E Chromium persistence checks
+tests/test_common_workspace_e2e.py # Playwright UIHarness browser and local target server zero-tx E2E tests for common workspace; excluded from required CI selection

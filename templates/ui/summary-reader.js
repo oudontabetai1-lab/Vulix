@@ -61,7 +61,13 @@
   const resultData = (result, key) => result && result.ok && result.data && Array.isArray(result.data[key]) ? result.data[key] : null;
   function createSummaryReader(api) {
     return {
-      async scans() { const result = await api.get('/api/v1/scans'); return resultData(result, 'scans') === null ? null : { scans: result.data.scans, storage: result.data.storage || null }; },
+      async scans() {
+        const endpoint = (global.VulixWorkspace && typeof global.VulixWorkspace.scansEndpoint === 'function')
+          ? global.VulixWorkspace.scansEndpoint()
+          : '/api/v1/scans';
+        const result = await api.get(endpoint);
+        return resultData(result, 'scans') === null ? null : { scans: result.data.scans, storage: result.data.storage || null };
+      },
       async audit() { const result = await api.get('/api/v1/audit'); return resultData(result, 'audit'); },
       async status() { const result = await api.get('/api/v1/scan/status'); return result && result.ok && result.data ? result.data : null; },
       async schedules() { const result = await api.get('/api/v1/schedules'); return resultData(result, 'schedules'); },

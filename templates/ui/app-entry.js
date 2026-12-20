@@ -25,6 +25,7 @@
   const breadcrumbScanWrap = document.getElementById('breadcrumbScanWrap');
   const breadcrumbScan = document.getElementById('breadcrumbScan');
   let currentScanStatus = null;
+  let workspace = null;
   const presentation = global.VulixScanPresentation;
   // 接続状態と最終受信時刻は WS 由来。scan 状態のキャッシュ(currentScanStatus)には混ぜない。
   let streamInfo = { connection: 'unknown', lastEventAt: null, scanId: '' };
@@ -423,7 +424,10 @@
       entry.note = !scans ? '保存記録を取得できません' : entry.record ? '保存記録に無し' : '保存記録が見つかりません';
       if (barView && barView.scanId === scanId && barView.stored) renderScanStatusBar(barView.stored);
     };
-    api.get('/api/v1/scans').then(apply, () => apply(null));
+    const scansUrl = (workspace && typeof workspace.scansEndpoint === 'function')
+      ? workspace.scansEndpoint()
+      : '/api/v1/scans';
+    api.get(scansUrl).then(apply, () => apply(null));
     return entry;
   }
 
@@ -702,6 +706,9 @@
     barView = { scanId, execState, freshness: state.freshness || null, stored: isStored ? input : null };
     updateBreadcrumb(parseRoute(global.location.hash)?.id || 'portal', scanId || getActiveScanId() || '');
     refreshStreamBadges();
+    if (workspace && typeof workspace.syncScanContext === 'function') {
+      workspace.syncScanContext(currentScanStatus || state);
+    }
   }
 
   let activeScope = null;
@@ -1422,6 +1429,9 @@
       if (contextChat && typeof contextChat.syncActiveScan === 'function' && selected) {
         contextChat.syncActiveScan(selected);
       }
+      if (workspace && typeof workspace.syncRoute === 'function') {
+        workspace.syncRoute(route);
+      }
       if (global.VulixContextHelp && typeof global.VulixContextHelp.attachContextHelp === 'function') {
         global.VulixContextHelp.attachContextHelp(document, { locale: document.documentElement.lang || 'ja' });
       }
@@ -1447,6 +1457,12 @@
   if (contextChat) {
     global.VulixContextChat = contextChat;
   }
+  workspace = (global.VulixWorkspaceModule && typeof global.VulixWorkspaceModule.createWorkspaceController === 'function')
+    ? global.VulixWorkspaceModule.createWorkspaceController({ api, getActiveScanId, getContextChat: () => contextChat })
+    : null;
+  if (workspace) {
+    global.VulixWorkspace = workspace;
+  }
 
   initializeNavGroups();
   if (global.VulixContextHelp && typeof global.VulixContextHelp.attachContextHelp === 'function') {
@@ -1458,6 +1474,7 @@
     stopContextSubscription();
     registry.destroy();
     if (contextChat && typeof contextChat.destroy === 'function') contextChat.destroy();
+    if (workspace && typeof workspace.destroy === 'function') workspace.destroy();
     if (activeScope) activeScope.cancelAll('App shell unloaded');
   }, { once: true });
   global.addEventListener('message', (event) => {
@@ -1476,9 +1493,25 @@
         renderScanStatusBar(incoming);
       } else if (follows && wasLive) {
         // 配信が別の scan へ移った。最後の状態を実行中として残さない。
+        if (workspace && typeof workspace.recordLateResult === 'function' && incoming.scan_id) {
+          workspace.recordLateResult({
+            scan_id: incoming.scan_id,
+            run_id: incoming.run_id || '',
+            assessment_id: incoming.assessment_id || 'default',
+            payload: incoming,
+          });
+        }
         currentScanStatus = null;
         renderScanStatusBar({ scan_id: shownId, status: 'snapshot', freshness: 'snapshot' });
       } else {
+        if (workspace && typeof workspace.recordLateResult === 'function' && incoming.scan_id && shownId && incoming.scan_id !== shownId) {
+          workspace.recordLateResult({
+            scan_id: incoming.scan_id,
+            run_id: incoming.run_id || '',
+            assessment_id: incoming.assessment_id || 'default',
+            payload: incoming,
+          });
+        }
         refreshStreamBadges();
       }
     }

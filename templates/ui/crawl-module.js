@@ -1985,7 +1985,10 @@
     // ── Load scan options into selector dropdown ──
     async function loadScansList() {
       try {
-        const result = await api.get('/api/v1/scans');
+        const scansUrl = (global.VulixWorkspace && typeof global.VulixWorkspace.scansEndpoint === 'function')
+          ? global.VulixWorkspace.scansEndpoint()
+          : '/api/v1/scans';
+        const result = await api.get(scansUrl);
         if (result.ok && result.data && Array.isArray(result.data.scans)) {
           // Keep the first default option
           while (scanSelect.children.length > 1) {

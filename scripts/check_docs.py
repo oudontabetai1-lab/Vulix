@@ -47,6 +47,7 @@ KNOWN_CONFIG_SECTIONS = {
     "output",
     "planner",
     "scan",
+    "workspace",
 }
 
 OPTIONAL_CONFIG_KEYS: dict[str, str] = {

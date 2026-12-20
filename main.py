@@ -89,6 +89,8 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
     # ── Flatten into a single namespace ──────────────────────────
     memory_cfg = raw.get("assessment_memory", {})
     cfg["assessment_memory"] = memory_cfg if isinstance(memory_cfg, dict) else {}
+    from wscan.workspace_model import load_workspace_config
+    cfg["workspace"] = load_workspace_config(raw)
     s   = raw.get("scan",     {})
     b   = raw.get("browser",  {})
     l   = raw.get("llm",      {})
@@ -3890,6 +3892,8 @@ async def run_serve(args):
         lang=monitor.default_scan_cfg["report_lang"],
     )
     # /api/auto-config エンドポイント用に LLM 設定をキャッシュ
+    from wscan.workspace_model import load_workspace_config as _load_ws_cfg
+    monitor.workspace_cfg = _load_ws_cfg(_CFG)
     _llm_section = _CFG.get("llm", {}) if isinstance(_CFG.get("llm"), dict) else {}
     monitor.llm_cfg = {
         "provider":     _CFG.get("llm_provider", _llm_section.get("provider", "none")),

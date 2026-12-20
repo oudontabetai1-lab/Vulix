@@ -286,6 +286,8 @@ class MonitorServer:
         self.auth_token: str = (auth_token or "").strip()
         self._session_value: str = _session_value(self.auth_token) if self.auth_token else ""
         self.assessment_memory_config = dict(assessment_memory_config or {})
+        self.workspace_cfg: dict = {}
+        self._scan_assessments: dict[str, str] = {}
         self.clients: Set[WebSocket] = set()
         self._ws_sync_buffers: dict[WebSocket, list[dict]] = {}
         self._queue: asyncio.Queue = asyncio.Queue()
@@ -578,6 +580,8 @@ class MonitorServer:
         app = FastAPI(title="WScan Monitor", docs_url=None, redoc_url=None)
         from wscan.advisor_api import register_advisor_routes
         register_advisor_routes(app, self)
+        from wscan.workspace_api import register_workspace_routes
+        register_workspace_routes(app, self)
         from wscan.assessment_memory_api import assessment_memory_router
         app.include_router(assessment_memory_router(self))
         app.mount("/ui", StaticFiles(directory=str(TEMPLATES_DIR / "ui")), name="ui")
@@ -1453,6 +1457,10 @@ class MonitorServer:
             self.scan_request_data = config
             self.scan_request_event.set()
             self.api_scan_id = str(int(time.time()))
+            if isinstance(config.get("assessment_id"), str) and config.get("assessment_id").strip():
+                if len(self._scan_assessments) >= 256:
+                    self._scan_assessments.pop(next(iter(self._scan_assessments)), None)
+                self._scan_assessments[self.api_scan_id] = config["assessment_id"].strip()
             self._begin_scan_snapshot()
             self.api_scan_status = "scanning"
             self.api_findings = []
@@ -1908,9 +1916,21 @@ class MonitorServer:
             return JSONResponse({"status": "aborting"})
 
         @app.get("/api/v1/scans")
-        async def api_scans():
-            """List all scans found under the output directory (history)."""
+        async def api_scans(assessment_id: str = ""):
+            """List all scans found under the output directory (optionally filtered by assessment_id)."""
             scans = self._list_scans()
+            if assessment_id:
+                target_aid = assessment_id.strip()
+                filtered = []
+                for sc in scans:
+                    sid = str(sc.get("id") or "").strip()
+                    if not sid:
+                        continue
+                    d = self._scan_dir(sid)
+                    aid = self._read_scan_assessment_id(d, {})
+                    if aid == target_aid:
+                        filtered.append(sc)
+                scans = filtered
             return JSONResponse({
                 "scans": scans,
                 "storage": self.storage_summary(scans),
@@ -4047,11 +4067,91 @@ class MonitorServer:
             )
         return terminal_outcome(status or self.api_scan_status, reason)
 
+    def _resolve_scan_assessment_id_strict(self, scan_id: str) -> Optional[str]:
+        """scan_id の開始時または保存済み設定から元 Assessment を厳密解決する。
+
+        未記録・解決不能な場合は 'default' へ倒さず None を返す（他 Assessment への誤格納防止）。
+        """
+        sid = str(scan_id or "").strip()
+        if not sid:
+            return None
+        recorded = self._scan_assessments.get(sid)
+        if isinstance(recorded, str) and recorded.strip():
+            return recorded.strip()
+        d = self._scan_dir(sid)
+        if not d or not d.is_dir():
+            return None
+        for filename in ("assessment_meta.json", "scan_config.json", "evidence.json"):
+            path = d / filename
+            if not path.is_file():
+                continue
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(raw, dict):
+                continue
+            candidate = raw.get("assessment_id")
+            if not candidate and isinstance(raw.get("config"), dict):
+                candidate = raw["config"].get("assessment_id")
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+        return None
+
+    def _is_late_scan_event(self, ev_scan_id: str, ev_run_id: str) -> tuple[bool, str]:
+        """Determine whether an event clearly belongs to a different scan than the active one.
+
+        Compares against ``current_scan_id`` and ``api_scan_id`` consistently; an empty
+        ``current_scan_id`` or a provisional scan id counts as the same scan.
+        """
+        current_sid = str(self.current_scan_id or "").strip()
+        api_sid = str(self.api_scan_id or "").strip()
+        active_sid = current_sid or api_sid
+
+        if ev_run_id and self._scan_run_id:
+            if ev_run_id == self._scan_run_id:
+                return False, active_sid
+            return bool(ev_scan_id), active_sid
+
+        if not ev_scan_id or not current_sid or current_sid.isdigit() or ev_scan_id.isdigit():
+            return False, active_sid
+
+        known_current_ids = {sid for sid in (current_sid, api_sid) if sid}
+        if ev_scan_id in known_current_ids:
+            return False, active_sid
+
+        return True, current_sid
+
     async def emit(self, event_type: str, data: Any = None):
         """Send an event to all connected monitoring clients."""
         # 全イベントの単一の入口。履歴・WS 配信・派生状態（scan_gaps 等）に入る前に、設定済み資格情報の
         # 値を伏せる（ディスク出力と同じ値ベース redaction。画像は素通し）。
         event_data = redact_event_data(data or {})
+        # 明確に別スキャン/別実行に属する遅着イベントは、サーバー側スキャン記録から元 Assessment を解決して
+        # 隔離記録し、実行中スキャンの状態・履歴・WS 配信を変更しない（解決不能時は unbound として保持する）。
+        # 空の current_scan_id や暫定 ID 等の曖昧なイベントは通常経路へそのまま流す。
+        if event_type in ("finding", "scan_complete") and isinstance(event_data, dict):
+            ev_scan_id = str(event_data.get("scan_id") or "").strip()
+            ev_run_id = str(event_data.get("run_id") or "").strip()
+            is_late, active_scan_id = self._is_late_scan_event(ev_scan_id, ev_run_id)
+            if is_late:
+                from wscan.workspace_api import _store_for
+                from wscan.workspace_model import principal_digest
+                p_id = principal_digest(self.auth_token)
+                ev_aid = self._resolve_scan_assessment_id_strict(ev_scan_id)
+                active_aid = self._resolve_scan_assessment_id_strict(active_scan_id) or "default"
+                _store_for(self).record_late_result(
+                    result_scan_id=ev_scan_id,
+                    result_run_id=ev_run_id,
+                    result_assessment_id=ev_aid,
+                    result_principal=p_id,
+                    active_scan_id=active_scan_id,
+                    active_run_id=self._scan_run_id,
+                    active_assessment_id=active_aid,
+                    active_principal=p_id,
+                    payload={"event_type": event_type, **event_data},
+                )
+                return
         # スキャンが完了したら未解決のレビュー待ちは無効化する。
         # （非serve単発や異常終了で pending が残ったまま再接続→亡霊表示を防ぐ）
         if event_type == "scan_complete":
