@@ -942,7 +942,7 @@ body {
 .scn-chip { display:inline-flex; align-items:center; gap:5px; padding:4px 9px; border-radius:14px; font-size:0.74rem;
             background:var(--bg); border:1px solid var(--border); color:var(--text); white-space:nowrap; }
 .scn-chip .scn-chip-ico { font-size:0.85rem; }
-.scn-chip .scn-chip-sub { color:var(--text-muted); font-size:0.68rem; max-width:160px; overflow:hidden; text-overflow:ellipsis; }
+.scn-chip .scn-chip-sub { color:var(--text-muted); font-size:var(--font-size-2xs, 0.7rem); max-width:160px; overflow:hidden; text-overflow:ellipsis; }
 .scn-arrow { color:var(--text-muted); font-size:0.8rem; }
 .scn-empty { color:var(--text-muted); font-size:0.8rem; padding:18px; text-align:center; border:1px dashed var(--border); border-radius:8px; }
 
@@ -960,7 +960,7 @@ body {
 .scn-pal-field { display:inline-block; font-size:0.7rem; padding:2px 7px; margin:2px 3px 2px 0; border-radius:10px;
                  background:var(--bg); border:1px solid var(--border); color:var(--text); cursor:pointer; }
 .scn-pal-field:hover { border-color:var(--accent); color:var(--accent); }
-.scn-pal-add { font-size:0.68rem; color:var(--accent); background:none; border:1px solid var(--accent); border-radius:5px; padding:2px 8px; cursor:pointer; }
+.scn-pal-add { font-size:var(--font-size-2xs, 0.7rem); color:var(--accent); background:none; border:1px solid var(--accent); border-radius:5px; padding:2px 8px; cursor:pointer; }
 
 .scn-editor { display:flex; flex-direction:column; gap:10px; }
 .scn-preview { border:1px solid var(--border); border-radius:8px; background:var(--bg); padding:10px 12px; }
@@ -982,7 +982,7 @@ body {
 .scn-step-ctrls button.del:hover { color:var(--critical); }
 .scn-step-fields { display:flex; gap:6px; flex-wrap:wrap; }
 .scn-step-fields input { background:var(--bg); border:1px solid var(--border); border-radius:5px; padding:4px 8px; color:var(--text); font-size:0.78rem; flex:1; min-width:120px; }
-.scn-step-hint { font-size:0.68rem; color:var(--text-muted); }
+.scn-step-hint { font-size:var(--font-size-2xs, 0.7rem); color:var(--text-muted); }
 .scn-add-row { display:flex; gap:6px; flex-wrap:wrap; align-items:center; padding-top:4px; }
 .scn-add-btn { font-size:0.74rem; padding:5px 11px; border-radius:14px; border:1px solid var(--border); background:var(--bg); color:var(--text); cursor:pointer; }
 .scn-add-btn:hover { border-color:var(--accent); color:var(--accent); }
@@ -1147,7 +1147,7 @@ body { padding-left: 212px; }
   gap: 4px;
   padding: 2px 8px;
   border-radius: 12px;
-  font-size: 0.68rem;
+  font-size: var(--font-size-2xs, 0.7rem);
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.04em;
@@ -1193,7 +1193,7 @@ body { padding-left: 212px; }
 .history-sev-pill {
   padding: 1px 6px;
   border-radius: 8px;
-  font-size: 0.68rem;
+  font-size: var(--font-size-2xs, 0.7rem);
   font-weight: 700;
   font-family: monospace;
 }
@@ -1417,7 +1417,7 @@ body { padding-left: 212px; }
   gap: 4px;
   padding: 2px 8px;
   border-radius: 12px;
-  font-size: 0.68rem;
+  font-size: var(--font-size-2xs, 0.7rem);
   font-weight: 700;
   letter-spacing: 0.04em;
   border: 1px solid transparent;
@@ -1483,7 +1483,7 @@ body { padding-left: 212px; }
 }
 
 .ws-rail .ws-cur{padding:12px 12px 2px}
-.ws-rail .ws-eyebrow{display:flex;align-items:center;gap:7px;font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:var(--text-muted);margin-bottom:5px}
+.ws-rail .ws-eyebrow{display:flex;align-items:center;gap:7px;font-size:var(--font-size-2xs, 0.7rem);letter-spacing:.1em;text-transform:uppercase;color:var(--text-muted);margin-bottom:5px}
 .ws-rail .pulse{width:6px;height:6px;border-radius:50%;background:var(--text-muted)}.ws-rail .pulse.running{background:var(--state-running);animation:wsPulseRail 1.8s ease-in-out infinite}.ws-rail .pulse.done{background:var(--state-completed)}.ws-rail .pulse.error{background:var(--state-failed)}.ws-rail .pulse.aborted{background:var(--state-paused)}.ws-rail .pulse.stale{background:var(--state-stale)}
 @keyframes wsPulseRail{0%,100%{opacity:1}50%{opacity:.35}}
 .ws-rail .ws-cur-status{font-size:12px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -3591,7 +3591,7 @@ function updateFindingCounters() {
   if (findCountEl) findCountEl.textContent = state.findingCount;
   if (state.hypothesisCount > 0) {
     if (statEl) {
-      statEl.innerHTML = `${state.confirmedCount}<span style="font-size:0.65rem;color:#facc15;font-weight:400" title="${state.confirmedCount} confirmed, ${state.hypothesisCount} hypothesis"> (${state.hypothesisCount} hyp)</span>`;
+      statEl.innerHTML = `${state.confirmedCount}<span style="font-size:var(--font-size-2xs, 0.7rem);color:#facc15;font-weight:400" title="${state.confirmedCount} confirmed, ${state.hypothesisCount} hypothesis"> (${state.hypothesisCount} hyp)</span>`;
     }
     if (hypEl) {
       hypEl.style.display = '';
@@ -7233,7 +7233,7 @@ function showPlanModal(plans) {
       rows += `
         <tr data-field="${escapeHtml(fp.name)}">
           <td><code style="color:var(--text)">${escapeHtml(fp.name)}</code>
-              ${fp.is_url_param ? '<span style="font-size:0.65rem;color:var(--text-muted)">[URL param]</span>' : ''}</td>
+              ${fp.is_url_param ? '<span style="font-size:var(--font-size-2xs, 0.7rem);color:var(--text-muted)">[URL param]</span>' : ''}</td>
           <td><input class="pm-risk-input" type="number" min="0" max="10" value="${fp.risk_score}" title="リスクスコア (0=スキップ)"></td>
           <td><input class="pm-checks-input" type="text" value="${escapeHtml(checksVal)}" placeholder="sqli xss os …"></td>
           <td class="pm-rationale">${escapeHtml(fp.rationale)}</td>

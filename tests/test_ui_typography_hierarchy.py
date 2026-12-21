@@ -109,3 +109,31 @@ def test_existing_shell_contracts_remain_present():
     assert "TAB_DEFINITIONS" in setup
     assert "role', 'tablist'" in setup
     assert "aria-controls" in setup
+
+
+def test_no_sub_2xs_font_sizes_in_templates():
+    """Static check: no CSS rule or inline style under templates/ declares a font-size below 0.7rem (11.2px)."""
+    # Keep this set empty unless a strictly non-body decorative pseudo-element requires an exception,
+    # and document the reason in a comment beside each entry.
+    allowed_exceptions: set[tuple[str, str]] = set()
+
+    font_size_pat = re.compile(r"font-size\s*:\s*([0-9]*\.?[0-9]+)\s*(rem|px|em)\b", re.IGNORECASE)
+    templates_dir = ROOT / "templates"
+    violations: list[str] = []
+
+    for path in sorted(templates_dir.rglob("*")):
+        if not path.is_file() or path.suffix not in {".html", ".css", ".js"}:
+            continue
+        rel = path.relative_to(ROOT).as_posix()
+        for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+            for match in font_size_pat.finditer(line):
+                val = float(match.group(1))
+                unit = match.group(2).lower()
+                is_below_min = (unit in ("rem", "em") and val < 0.7) or (unit == "px" and val < 11.2)
+                if not is_below_min:
+                    continue
+                if (rel, line.strip()) in allowed_exceptions:
+                    continue
+                violations.append(f"{rel}:{line_no}: font-size: {match.group(1)}{unit} ({line.strip()[:100]})")
+
+    assert not violations, "Found font-size below 0.7rem (11.2px) in templates/:\n" + "\n".join(violations)

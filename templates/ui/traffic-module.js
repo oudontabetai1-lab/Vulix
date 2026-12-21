@@ -779,7 +779,7 @@
       }
 
       let renderedCount = 0;
-      let sentinelTr = null;
+      let loadMoreTr = null;
 
       function createRow(e, idx) {
         const tr = document.createElement('tr');
@@ -876,8 +876,12 @@
             const allRows = Array.from(tbody.querySelectorAll('.traffic-row'));
             const idx = allRows.indexOf(tr);
             if (idx >= 0) {
-              const next = allRows[idx + (evt.key === 'ArrowDown' ? 1 : -1)];
-              if (next && typeof next.focus === 'function') next.focus();
+              if (evt.key === 'ArrowDown' && idx === allRows.length - 1 && loadMoreTr && loadMoreTr.parentNode) {
+                if (typeof loadMoreTr.focus === 'function') loadMoreTr.focus();
+              } else {
+                const next = allRows[idx + (evt.key === 'ArrowDown' ? 1 : -1)];
+                if (next && typeof next.focus === 'function') next.focus();
+              }
             }
           }
         });
@@ -885,39 +889,61 @@
         return tr;
       }
 
-      function updateSentinel() {
+      function updateLoadMoreRow() {
         if (renderedCount < filtered.length) {
-          if (!sentinelTr) {
-            sentinelTr = document.createElement('tr');
+          const statusText = `${filtered.length.toLocaleString()} 件中 ${renderedCount.toLocaleString()} 件を表示中（スクロールまたはクリックで追加）`;
+          const ariaLabel = `さらに読み込む（${filtered.length.toLocaleString()} 件中 ${renderedCount.toLocaleString()} 件を表示中）`;
+          if (!loadMoreTr) {
+            loadMoreTr = document.createElement('tr');
+            loadMoreTr.tabIndex = 0;
+            loadMoreTr.setAttribute('role', 'button');
+            loadMoreTr.setAttribute('aria-label', ariaLabel);
             const td = document.createElement('td');
             td.colSpan = 7;
-            td.className = 'traffic-sentinel-cell';
-            td.textContent = `${filtered.length.toLocaleString()} 件中 ${renderedCount.toLocaleString()} 件を表示中（スクロールまたはクリックで追加）`;
-            sentinelTr.appendChild(td);
-            sentinelTr.addEventListener('click', () => renderChunk(CHUNK_SIZE));
+            td.className = 'traffic-load-more-cell';
+            td.textContent = statusText;
+            loadMoreTr.appendChild(td);
+            loadMoreTr.addEventListener('click', () => renderChunk(CHUNK_SIZE, true));
+            loadMoreTr.addEventListener('keydown', (evt) => {
+              if (evt.key === 'Enter' || evt.key === ' ') {
+                evt.preventDefault();
+                renderChunk(CHUNK_SIZE, true);
+              } else if (evt.key === 'ArrowUp') {
+                evt.preventDefault();
+                const allRows = Array.from(tbody.querySelectorAll('.traffic-row'));
+                const lastRow = allRows[allRows.length - 1];
+                if (lastRow && typeof lastRow.focus === 'function') lastRow.focus();
+              }
+            });
           } else {
-            sentinelTr.firstChild.textContent = `${filtered.length.toLocaleString()} 件中 ${renderedCount.toLocaleString()} 件を表示中（スクロールまたはクリックで追加）`;
+            loadMoreTr.setAttribute('aria-label', ariaLabel);
+            loadMoreTr.firstChild.textContent = statusText;
           }
-          tbody.appendChild(sentinelTr);
-        } else if (sentinelTr && sentinelTr.parentNode) {
-          sentinelTr.remove();
-          sentinelTr = null;
+          tbody.appendChild(loadMoreTr);
+        } else if (loadMoreTr && loadMoreTr.parentNode) {
+          loadMoreTr.remove();
+          loadMoreTr = null;
         }
       }
 
-      function renderChunk(count) {
-        if (sentinelTr && sentinelTr.parentNode) {
-          sentinelTr.remove();
+      function renderChunk(count, focusFirstNew) {
+        if (loadMoreTr && loadMoreTr.parentNode) {
+          loadMoreTr.remove();
         }
         const frag = document.createDocumentFragment();
         const target = Math.min(filtered.length, renderedCount + count);
+        let firstNewRow = null;
         for (let i = renderedCount; i < target; i++) {
           const row = createRow(filtered[i], i);
+          if (!firstNewRow) firstNewRow = row;
           frag.appendChild(row);
         }
         renderedCount = target;
         tbody.appendChild(frag);
-        updateSentinel();
+        updateLoadMoreRow();
+        if (focusFirstNew && firstNewRow && typeof firstNewRow.focus === 'function') {
+          firstNewRow.focus();
+        }
       }
 
       let initialCount = CHUNK_SIZE;
