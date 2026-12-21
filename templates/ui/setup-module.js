@@ -2475,7 +2475,7 @@
           if (r === 'invalid_endpoint_scheme' || r === 'invalid_endpoint') {
             return 'Blocked: invalid endpoint URL or scheme (must use http or https). Check the base URL format.';
           }
-          const serverHint = 'Update server-side settings (config/wscan.yaml llm.send_policy / llm.allow_external_llm / llm.allowed_endpoints, or serve CLI flags --llm-send-policy / --allow-external-llm / --allowed-llm-endpoints) and restart; form values alone cannot widen permissions.';
+          const serverHint = 'Update config/wscan.yaml (llm.send_policy / llm.allow_external_llm / llm.allowed_endpoints) and restart the server; form values alone cannot widen permissions.';
           if (r === 'external_blocked_local_only') {
             return `Blocked by egress policy (protection, not a failure; local_only). ${serverHint}`;
           }
@@ -2493,7 +2493,7 @@
         if (r === 'invalid_endpoint_scheme' || r === 'invalid_endpoint') {
           return 'URL の形式またはスキーム（http/https）が不正なため送信を止めました。正しいベース URL を入力してください。';
         }
-        const serverHintJa = 'サーバー側設定（config/wscan.yaml の llm.send_policy / llm.allow_external_llm / llm.allowed_endpoints、または serve 起動オプション --llm-send-policy / --allow-external-llm / --allowed-llm-endpoints）を変更して再起動してください。フォームの値では許可範囲を広げられません。';
+        const serverHintJa = 'サーバー側設定（config/wscan.yaml の llm.send_policy / llm.allow_external_llm / llm.allowed_endpoints）を変更してサーバーを再起動してください。フォームの値では許可範囲を広げられません。';
         if (r === 'external_blocked_local_only') {
           return `ポリシーにより送信を保護・停止しました（失敗ではありません、local_only）。${serverHintJa}`;
         }

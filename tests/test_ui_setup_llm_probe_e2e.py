@@ -409,3 +409,19 @@ def test_setup_llm_stale_response_discarded_when_connection_changes(ui_harness: 
         ui_harness.assert_no_errors(page)
     finally:
         page.close()
+
+
+def test_setup_llm_policy_guidance_references_only_real_serve_config():
+    """Static check: 403 guidance in setup-module.js references config/wscan.yaml keys and no nonexistent serve CLI flags."""
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parents[1] / "templates/ui/setup-module.js").read_text(encoding="utf-8")
+    start = src.index("const formatPolicyGuidance =")
+    end = src.index("const formatUpstreamError =", start)
+    block = src[start:end]
+
+    for expected in ("config/wscan.yaml", "llm.send_policy", "llm.allow_external_llm", "llm.allowed_endpoints"):
+        assert expected in block, f"Missing expected config key {expected!r} in formatPolicyGuidance"
+    for nonexistent in ("--llm-send-policy", "--allow-external-llm", "--allowed-llm-endpoints"):
+        assert nonexistent not in block, f"Nonexistent serve CLI flag {nonexistent!r} found in formatPolicyGuidance"
+
