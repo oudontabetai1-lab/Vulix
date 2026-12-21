@@ -247,7 +247,7 @@
         effect_or_scope: 'ヘッダーおよび Monitor の ETA 表示に適用されます。',
         prerequisites: 'Scan が実行中であり、進捗サンプルが十分に得られていること。',
         risk_and_caveats: '新しいページや入力点が追加された場合や対象応答が遅くなった場合、ETA は大きく増減することがあります。',
-        status_meanings: 'estimating（推定中・時間表示）: 現在のスループットからの概算。未表示または「—」: 算出に必要なデータ不足または待機中。',
+        status_meanings: '算出中… / ETA算出中（十分なサンプルを収集中）または時間表示: 現在のスループットからの概算。「—」: 一時停止中・完了済み・待機中、または算出に必要なデータ不足で表示なし。',
       },
       en: {
         label: 'ETA uncertainty',
@@ -256,7 +256,7 @@
         effect_or_scope: 'Applies to ETA badges in the scan header and Monitor.',
         prerequisites: 'A scan must be running with enough progress samples to estimate throughput.',
         risk_and_caveats: 'Newly discovered pages, extra inputs, or slower target responses can significantly increase or shift the estimate.',
-        status_meanings: 'estimating (time shown): approximate projection from current throughput. Empty or "—": insufficient samples or idle.',
+        status_meanings: 'Calculating ("算出中…" / "ETA算出中") or time shown: approximate projection from current throughput. "—": paused, finished, idle, or insufficient samples to compute ETA.',
       },
     },
     'monitor.pause_resume_stop': {
@@ -307,7 +307,7 @@
         effect_or_scope: 'Findings 一覧カードおよび詳細ペインのバッジ・メタ情報に適用されます。',
         prerequisites: '確認対象の Finding が選択されていること。',
         risk_and_caveats: '高 Severity でも未再現（not reproduced / tentative）の場合があります。逆に低 Severity でも再現済み（reproduced）の事実として記録されます。',
-        status_meanings: 'Severity: critical / high / medium / low / info。Confidence: confirmed / tentative 等。Verification: reproduced / assumed / not reproduced / not tested / unknown / not verified。',
+        status_meanings: 'Severity: critical / high / medium / low / info。Confidence: confirmed / tentative 等。Verification: reproduced（再現済み） / assumed（推定） / not reproduced（未再現） / not tested（未検査） / unknown（未確定） / not verified（未確証）。Monitor カードでは skipped (needs review) も表示されます。',
       },
       en: {
         label: 'Severity, confidence, and verification',
@@ -316,7 +316,7 @@
         effect_or_scope: 'Applies to Finding badges and metadata in the Findings list and detail pane.',
         prerequisites: 'A Finding must be selected for inspection.',
         risk_and_caveats: 'A high-severity item may still be tentative or not reproduced, while a low-severity item may already be reproduced.',
-        status_meanings: 'Severity: critical / high / medium / low / info. Confidence: confirmed / tentative. Verification: reproduced / assumed / not reproduced / not tested / unknown / not verified.',
+        status_meanings: 'Severity: critical / high / medium / low / info. Confidence: confirmed / tentative. Verification: reproduced / assumed / not reproduced / not tested (untested) / unknown (indeterminate) / not verified (unconfirmed). Monitor cards may also show skipped (needs review).',
       },
     },
     'findings.hypothesis_vs_confirmed': {
@@ -501,7 +501,7 @@
     },
     'setup.passive_observation': {
       ja: {
-        label: '受動観測（Passive observation）',
+        label: '常時受動観測（Passive observation）',
         short_description: '許可スコープ内の通信を追加リクエストなしで受動記録します。既定では無効（fail-closed）です。',
         purpose: '対象サイトへ余分なトラフィックを送らずに、観測済みの通信や受動アラートを蓄積・整理します。',
         effect_or_scope: 'Scan Setup の受動観測トグルおよび観測パイプラインの記録対象に適用されます。',

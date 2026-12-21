@@ -239,7 +239,7 @@ def test_touch_setup_check_info_disabled_neighbor_and_no_accidental_actions(
         check_popover.wait_for(state="detached")
         assert checkbox.is_checked() == before_checked
 
-        # (b)(e) Tap context-help (i) beside a disabled/not-applicable toggle in AI tab
+        # (b)(e) Tap context-help (i) beside a not-applicable (disabled in normal mode) toggle in AI tab
         page.locator("#setupTab-ai").tap()
         ai_panel = page.locator("#setupPanel-ai")
         ai_panel.wait_for(state="visible")
@@ -247,6 +247,8 @@ def test_touch_setup_check_info_disabled_neighbor_and_no_accidental_actions(
         if disclosure.get_attribute("open") is None:
             disclosure.locator("summary").tap()
         expl_checkbox = ai_panel.locator("#field_toggles_exploration_only_profile")
+        assert expl_checkbox.is_disabled(), "exploration_only_profile checkbox must be disabled in normal mode"
+        assert expl_checkbox.evaluate("el => Boolean(el.closest('.not-applicable'))")
         expl_before = expl_checkbox.is_checked()
         expl_trigger = ai_panel.locator('button.context-help-trigger[data-context-help-for="setup.exploration_only_profile"]')
         expl_trigger.scroll_into_view_if_needed()
@@ -371,13 +373,18 @@ def test_touch_list_rows_select_and_open_details_monitor_crawl_traffic(
         page.wait_for_selector("#crawlSurface .crawl-tree-row", state="visible")
         crawl_rows = page.locator("#crawlSurface .crawl-tree-row")
         assert crawl_rows.count() >= 2
-        target_crawl_row = crawl_rows.nth(1)
+        target_crawl_row = crawl_rows.filter(has_text="/search").first
+        if target_crawl_row.count() == 0:
+            target_crawl_row = crawl_rows.nth(1)
+        tapped_row_text = target_crawl_row.inner_text().strip()
         target_crawl_row.scroll_into_view_if_needed()
         target_crawl_row.tap()
         detail_drawer = page.locator("#crawlSurface .crawl-explorer-detail").first
         detail_drawer.wait_for(state="visible")
         detail_text = detail_drawer.inner_text()
-        assert "store.internal.local" in detail_text, f"Crawl detail did not show tapped node URL: {detail_text!r}"
+        assert "/search" in detail_text or "/items" in detail_text, (
+            f"Crawl detail did not show tapped row-specific path (row={tapped_row_text!r}): {detail_text!r}"
+        )
 
         # 3. Traffic: tap a traffic row and verify selection + detail pane update
         page.goto(f"{ui_harness.server_url}/app#/traffic?scan={scan_id}", wait_until="domcontentloaded")
