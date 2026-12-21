@@ -363,19 +363,8 @@ def test_attach_context_help_keeps_trigger_and_popover_outside_label():
     }
 
 
-# Monitor P1 context-help IDs are intentionally deferred to the follow-up Monitor placement task.
-MONITOR_P1_DEFERRED_IDS = frozenset({
-    "monitor.scan_state_vs_ws_state",
-    "monitor.eta_uncertainty",
-    "monitor.pause_resume_stop",
-    "monitor.partial_or_unexecuted",
-    # 進捗率を表示するのは Monitor の進捗欄なので Monitor の作業で置く
-    "portal.progress_denominator",
-})
-
-
 def test_all_p1_help_ids_are_placed_in_ui_sources():
-    """Every P1 ID in HELP_METADATA (except deferred Monitor IDs) must be wired in at least one UI source."""
+    """Every P1 ID in HELP_METADATA must be wired in at least one UI source with no exclusions."""
     p1_ids = node("""
       const h = require('./templates/ui/context-help.js');
       console.log(JSON.stringify(
@@ -390,10 +379,6 @@ def test_all_p1_help_ids_are_placed_in_ui_sources():
     )
     combined = "\n".join(p.read_text(encoding="utf-8") for p in ui_sources)
 
-    missing = [
-        help_id
-        for help_id in p1_ids
-        if help_id not in MONITOR_P1_DEFERRED_IDS and help_id not in combined
-    ]
+    missing = [help_id for help_id in p1_ids if help_id not in combined]
     assert missing == [], f"Unplaced P1 context-help IDs in UI sources: {missing}"
 

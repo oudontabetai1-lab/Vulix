@@ -446,6 +446,11 @@
   gap: 8px;
   min-width: 0;
 }
+.header-stat .lbl {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
 .main {
   display: flex !important;
   flex-direction: row !important;
@@ -719,8 +724,29 @@
         root.appendChild(node);
       }
       setupPaneLayout(root);
+      setupContextHelpAnchors(root);
       for (const type of ['click', 'input', 'change']) root.addEventListener(type, onAction, true);
       host.hidden = false;
+    }
+
+    function setupContextHelpAnchors(shadowRoot) {
+      const ibLabel = shadowRoot.querySelector('#interventionBar .ib-label');
+      if (ibLabel) ibLabel.setAttribute('data-context-help', 'monitor.pause_resume_stop');
+
+      const findingCount = shadowRoot.getElementById('findingCount');
+      if (findingCount) findingCount.setAttribute('data-context-help', 'monitor.partial_or_unexecuted');
+
+      const statTests = shadowRoot.getElementById('statTests');
+      const fieldsLbl = statTests && statTests.parentElement && statTests.parentElement.querySelector('.lbl');
+      if (fieldsLbl && !fieldsLbl.querySelector('[data-context-help="portal.progress_denominator"]')) {
+        const text = (fieldsLbl.textContent || 'Fields Tested').trim();
+        const span = legacyDocument.createElement('span');
+        span.className = 'monitor-help-label';
+        span.setAttribute('data-context-help', 'portal.progress_denominator');
+        span.textContent = text;
+        fieldsLbl.textContent = '';
+        fieldsLbl.appendChild(span);
+      }
     }
 
     function updateContext() {

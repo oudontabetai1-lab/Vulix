@@ -522,3 +522,402 @@ def test_context_help_popover_and_tooltip_close_on_route_change(ui_harness: UIHa
         page.close()
 
 
+MONITOR_P1_HELP_IDS = (
+    "monitor.scan_state_vs_ws_state",
+    "monitor.eta_uncertainty",
+    "monitor.pause_resume_stop",
+    "monitor.partial_or_unexecuted",
+    "portal.progress_denominator",
+)
+
+
+def _open_monitor_with_live_events(page, server_url: str) -> None:
+    """Open /app#/monitor and dispatch scan_config, status, and progress (with ETA) events."""
+    page.goto(f"{server_url}/app#/monitor", wait_until="domcontentloaded")
+    page.wait_for_function(
+        '() => Boolean(document.querySelector("#monitorModule")?.shadowRoot?.querySelector("#interventionBar"))'
+    )
+    page.evaluate(
+        """() => {
+            const frame = document.getElementById('monitorFrame');
+            const w = frame && frame.contentWindow;
+            if (!w || typeof w.dispatchLegacyEvent !== 'function') {
+                throw new Error('dispatchLegacyEvent missing');
+            }
+            const now = Math.floor(Date.now() / 1000);
+            w.dispatchLegacyEvent({
+                type: 'scan_config',
+                timestamp: now,
+                data: {
+                    url: 'https://target.example.test/app',
+                    depth: 2,
+                    concurrency: 2,
+                    timeout: 15,
+                    checks: ['xss', 'sqli'],
+                },
+            });
+            w.dispatchLegacyEvent({
+                type: 'status',
+                timestamp: now + 1,
+                data: { state: 'running', message: 'Scanning target' },
+            });
+            w.dispatchLegacyEvent({
+                type: 'progress',
+                timestamp: now + 2,
+                data: {
+                    current: 5,
+                    total: 20,
+                    percent: 25,
+                    phase: 'attack',
+                    unit: 'fields',
+                    eta: {
+                        eta_seconds: 90,
+                        progress_percent: 25,
+                        confidence: 'medium',
+                        status_label: 'estimating',
+                        eta_range_seconds: [70, 120],
+                    },
+                },
+            });
+        }"""
+    )
+    page.wait_for_function("() => Boolean(document.querySelector('#scanContext .scan-eta-badge'))")
+
+
+def _count_help_id_across_app_and_monitor(page, help_id: str) -> int:
+    return int(
+        page.evaluate(
+            """(id) => {
+                const sel = `[data-context-help-id="${id}"]`;
+                const light = document.querySelectorAll(sel).length;
+                const sr = document.getElementById('monitorModule')?.shadowRoot;
+                const shadow = sr ? sr.querySelectorAll(sel).length : 0;
+                return light + shadow;
+            }""",
+            help_id,
+        )
+    )
+
+
+def _locate_monitor_help_trigger(page, help_id: str):
+    if help_id in ("monitor.scan_state_vs_ws_state", "monitor.eta_uncertainty"):
+        return page.locator(f'#scanContext [data-context-help-id="{help_id}"]')
+    return page.locator(f'#monitorModule [data-context-help-id="{help_id}"]')
+
+
+def _active_help_id_in_page(page) -> str | None:
+    return page.evaluate(
+        """() => {
+            let el = document.activeElement;
+            while (el && el.shadowRoot && el.shadowRoot.activeElement) {
+                el = el.shadowRoot.activeElement;
+            }
+            return el ? el.getAttribute('data-context-help-id') : null;
+        }"""
+    )
+
+
+def test_monitor_p1_context_help_placed_once_each(ui_harness: UIHarness):
+    """All 5 Monitor P1 context-help IDs appear exactly once across Monitor and its shell status bar."""
+    require_browser()
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1280])
+    page.route_web_socket("**/ws", lambda ws: None)
+
+    try:
+        _open_monitor_with_live_events(page, ui_harness.server_url)
+        for help_id in MONITOR_P1_HELP_IDS:
+            assert _count_help_id_across_app_and_monitor(page, help_id) == 1, (
+                f"Expected exactly 1 trigger for {help_id}"
+            )
+            trigger = _locate_monitor_help_trigger(page, help_id)
+            trigger.wait_for(state="visible")
+            assert trigger.get_attribute("type") == "button"
+        assert ui_harness.get_errors(page) == []
+    finally:
+        page.close()
+
+
+def test_monitor_p1_context_help_interactions_and_no_intervention_side_effects(ui_harness: UIHarness):
+    """Click/Enter opens, Escape closes and restores focus, and opening never triggers interventions or state/tab changes."""
+    require_browser()
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1280])
+    page.route_web_socket("**/ws", lambda ws: None)
+
+    try:
+        _open_monitor_with_live_events(page, ui_harness.server_url)
+
+        # Instrument intervention functions on monitorFrame to record any accidental invocation
+        page.evaluate(
+            """() => {
+                const w = document.getElementById('monitorFrame').contentWindow;
+                window.__recordedInterventions = [];
+                const origSend = w.sendIntervention;
+                w.sendIntervention = function(action) {
+                    window.__recordedInterventions.push({ fn: 'sendIntervention', action });
+                    return origSend ? origSend.apply(this, arguments) : undefined;
+                };
+                const origAbort = w.confirmAbort;
+                w.confirmAbort = function() {
+                    window.__recordedInterventions.push({ fn: 'confirmAbort' });
+                    return origAbort ? origAbort.apply(this, arguments) : undefined;
+                };
+            }"""
+        )
+
+        snapshot_state = """() => {
+            const w = document.getElementById('monitorFrame').contentWindow;
+            const sr = document.getElementById('monitorModule').shadowRoot;
+            const activeTab = sr.querySelector('.center-tab.active')?.id || null;
+            return {
+                status: w.state?.status || null,
+                paused: Boolean(w.state?.paused),
+                scanDone: Boolean(w.state?.scanDone),
+                activeTab,
+                url: location.href,
+            };
+        }"""
+        before = page.evaluate(snapshot_state)
+
+        for help_id in MONITOR_P1_HELP_IDS:
+            trigger = _locate_monitor_help_trigger(page, help_id)
+            trigger.scroll_into_view_if_needed()
+            trigger.wait_for(state="visible")
+
+            # Click opens pinned dialog
+            trigger.click()
+            popover = page.locator("aside.context-help-popover[role='dialog']")
+            popover.wait_for(state="visible")
+            assert popover.count() == 1
+
+            # Escape closes and restores focus to trigger
+            page.keyboard.press("Escape")
+            popover.wait_for(state="detached")
+            assert _active_help_id_in_page(page) == help_id, f"Focus not restored after click+Escape for {help_id}"
+
+            # Enter opens pinned dialog
+            trigger.focus()
+            page.keyboard.press("Enter")
+            popover.wait_for(state="visible")
+            assert popover.count() == 1
+
+            # Escape closes and restores focus to trigger
+            page.keyboard.press("Escape")
+            popover.wait_for(state="detached")
+            assert _active_help_id_in_page(page) == help_id, f"Focus not restored after Enter+Escape for {help_id}"
+
+        after = page.evaluate(snapshot_state)
+        assert after == before, f"Monitor state changed after help interaction: before={before}, after={after}"
+        assert page.evaluate("() => window.__recordedInterventions") == []
+        assert ui_harness.get_errors(page) == []
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(
+    "label,width,height,scale",
+    [
+        ("1440", 1440, 900, 1),
+        ("1280", 1280, 800, 1),
+        ("768", 768, 1024, 1),
+        ("zoom200", 640, 400, 2),
+    ],
+)
+def test_monitor_p1_context_help_popover_within_viewport(
+    ui_harness: UIHarness, label: str, width: int, height: int, scale: int
+):
+    """Monitor context-help popovers stay inside the viewport at 1440, 1280, 768, and 200% zoom (640x400@2x)."""
+    require_browser()
+    context = ui_harness._browser.new_context(
+        viewport={"width": width, "height": height},
+        device_scale_factor=scale,
+    )
+    page = context.new_page()
+    errors: list[str] = []
+    page.on("pageerror", lambda exc: errors.append(f"pageerror: {exc}"))
+    page.on("console", lambda msg: errors.append(f"console: {msg.text}") if msg.type == "error" else None)
+    page.route_web_socket("**/ws", lambda ws: None)
+
+    try:
+        _open_monitor_with_live_events(page, ui_harness.server_url)
+        for help_id in MONITOR_P1_HELP_IDS:
+            trigger = _locate_monitor_help_trigger(page, help_id)
+            trigger.scroll_into_view_if_needed()
+            trigger.wait_for(state="visible")
+            trigger.click()
+
+            popover = page.locator("aside.context-help-popover[role='dialog']")
+            popover.wait_for(state="visible")
+            box = popover.bounding_box()
+            assert box is not None, f"[{label}] Missing bounding box for {help_id}"
+            assert box["x"] >= 0, f"[{label}] {help_id} overflows left: x={box['x']}"
+            assert box["y"] >= 0, f"[{label}] {help_id} overflows top: y={box['y']}"
+            assert box["x"] + box["width"] <= width + 1, (
+                f"[{label}] {help_id} overflows right: {box['x'] + box['width']} > {width}"
+            )
+            assert box["y"] + box["height"] <= height + 1, (
+                f"[{label}] {help_id} overflows bottom: {box['y'] + box['height']} > {height}"
+            )
+
+            page.keyboard.press("Escape")
+            popover.wait_for(state="detached")
+
+        assert errors == [], f"[{label}] Unexpected page errors: {errors}"
+    finally:
+        context.close()
+
+
+def test_monitor_p1_context_help_no_duplicates_after_rerender_and_tab_switch(ui_harness: UIHarness):
+    """Repeated scan_config/progress events, center tab switches, and route re-entry never duplicate triggers."""
+    require_browser()
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1280])
+    page.route_web_socket("**/ws", lambda ws: None)
+
+    try:
+        _open_monitor_with_live_events(page, ui_harness.server_url)
+
+        # Replay scan_config and progress events multiple times
+        page.evaluate(
+            """() => {
+                const w = document.getElementById('monitorFrame').contentWindow;
+                const now = Math.floor(Date.now() / 1000);
+                for (let i = 0; i < 3; i++) {
+                    w.dispatchLegacyEvent({
+                        type: 'scan_config',
+                        timestamp: now + 10 + i,
+                        data: { url: 'https://target.example.test/app', depth: 2, concurrency: 2, timeout: 15, checks: ['xss', 'sqli'] },
+                    });
+                    w.dispatchLegacyEvent({
+                        type: 'progress',
+                        timestamp: now + 20 + i,
+                        data: {
+                            current: 6 + i,
+                            total: 20,
+                            percent: 30 + i * 5,
+                            phase: 'attack',
+                            unit: 'fields',
+                            eta: { eta_seconds: 80 - i * 10, progress_percent: 30 + i * 5, confidence: 'high', status_label: 'estimating' },
+                        },
+                    });
+                }
+            }"""
+        )
+
+        # Switch center tabs (browser -> progress -> sitemap)
+        for tab_id in ("ctab-browser", "ctab-progress", "ctab-sitemap"):
+            page.locator(f"#monitorModule #{tab_id}").click()
+
+        for help_id in MONITOR_P1_HELP_IDS:
+            assert _count_help_id_across_app_and_monitor(page, help_id) == 1, (
+                f"Duplicate trigger after events/tabs for {help_id}"
+            )
+
+        # Route switch away to Portal and back to Monitor, then replay progress event
+        page.evaluate("() => { location.hash = '#/portal'; }")
+        page.locator("#summarySurface").wait_for(state="visible")
+        page.evaluate("() => { location.hash = '#/monitor'; }")
+        page.wait_for_function(
+            '() => Boolean(document.querySelector("#monitorModule")?.shadowRoot?.querySelector("#interventionBar"))'
+        )
+        page.evaluate(
+            """() => {
+                const w = document.getElementById('monitorFrame').contentWindow;
+                w.dispatchLegacyEvent({
+                    type: 'progress',
+                    timestamp: Math.floor(Date.now() / 1000) + 30,
+                    data: {
+                        current: 10,
+                        total: 20,
+                        percent: 50,
+                        phase: 'attack',
+                        unit: 'fields',
+                        eta: { eta_seconds: 50, progress_percent: 50, confidence: 'high', status_label: 'estimating' },
+                    },
+                });
+            }"""
+        )
+        page.wait_for_function("() => Boolean(document.querySelector('#scanContext .scan-eta-badge'))")
+        for help_id in MONITOR_P1_HELP_IDS:
+            assert _count_help_id_across_app_and_monitor(page, help_id) == 1, (
+                f"Duplicate trigger after route re-entry for {help_id}"
+            )
+
+        # Verify trigger still opens cleanly after route re-entry
+        trigger = _locate_monitor_help_trigger(page, "monitor.pause_resume_stop")
+        trigger.click()
+        popover = page.locator("aside.context-help-popover[role='dialog']")
+        popover.wait_for(state="visible")
+        page.keyboard.press("Escape")
+        popover.wait_for(state="detached")
+
+        assert ui_harness.get_errors(page) == []
+    finally:
+        page.close()
+
+
+def test_context_help_escape_on_focus_tooltip_does_not_suppress_next_focus(ui_harness: UIHarness):
+    """Closing a focus-opened tooltip with Escape must not suppress the tooltip on the next focus."""
+    require_browser()
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1280])
+
+    try:
+        _open_route(page, ui_harness.server_url, "#/settings", "#settingsSurface")
+        trigger = page.locator('#settingsSurface [data-context-help-id="settings.secret_scope_and_audit"]')
+        trigger.wait_for(state="visible")
+        trigger.scroll_into_view_if_needed()
+
+        tooltip = page.locator("aside.context-help-popover[role='tooltip']")
+
+        # 1. Focus opens tooltip; trigger already has focus
+        trigger.focus()
+        tooltip.wait_for(state="visible")
+
+        # 2. Press Escape to dismiss focus-opened tooltip
+        page.keyboard.press("Escape")
+        tooltip.wait_for(state="detached")
+
+        # 3. Blur and focus again (simulating Tab away and Tab back) -> tooltip MUST appear immediately
+        page.evaluate("() => document.activeElement && document.activeElement.blur()")
+        trigger.focus()
+        tooltip.wait_for(state="visible", timeout=2000)
+        assert tooltip.count() == 1
+
+        page.keyboard.press("Escape")
+        tooltip.wait_for(state="detached")
+        assert ui_harness.get_errors(page) == []
+    finally:
+        page.close()
+
+
+def test_context_help_tooltip_is_hoverable_wcag_1_4_13(ui_harness: UIHarness):
+    """Hover tooltip remains open when pointer moves from trigger onto tooltip, and closes after leaving tooltip."""
+    require_browser()
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1280])
+
+    try:
+        _open_route(page, ui_harness.server_url, "#/portal", "#summarySurface")
+        trigger = page.locator('#summarySurface [data-context-help-id="portal.scan_id"]')
+        trigger.wait_for(state="visible")
+        trigger.scroll_into_view_if_needed()
+
+        tooltip = page.locator("aside.context-help-popover[role='tooltip']")
+
+        # 1. Hover trigger to open tooltip
+        trigger.hover()
+        tooltip.wait_for(state="visible")
+
+        # 2. Move pointer from trigger into tooltip -> tooltip must stay open
+        tbox = tooltip.bounding_box()
+        assert tbox is not None
+        page.mouse.move(tbox["x"] + tbox["width"] / 2, tbox["y"] + tbox["height"] / 2)
+        page.wait_for_timeout(250)
+        assert tooltip.is_visible() is True, "Tooltip closed when moving pointer onto it (WCAG 1.4.13)"
+
+        # 3. Move pointer away from both trigger and tooltip -> tooltip closes
+        page.mouse.move(5, 5)
+        tooltip.wait_for(state="detached", timeout=2000)
+
+        assert ui_harness.get_errors(page) == []
+    finally:
+        page.close()
+
+
