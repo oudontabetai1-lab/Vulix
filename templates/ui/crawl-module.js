@@ -490,6 +490,14 @@
       const n = byId.get(nodeId);
       if (!n) return 0;
 
+      if (n.projectionLayer === 'knowledge') {
+        let depth = ['page', 'form', 'param'].indexOf(n.kind);
+        try { depth = new URL(n.url).pathname.split('/').filter(Boolean).length; } catch (_) {}
+        depth = Math.max(0, depth);
+        depths.set(nodeId, depth);
+        return depth;
+      }
+
       if (n.metadata && typeof n.metadata.depth === 'number' && n.metadata.depth >= 0) {
         depths.set(nodeId, n.metadata.depth);
         return n.metadata.depth;
@@ -522,6 +530,7 @@
     let maxRows = 0;
     const layoutNodes = [];
 
+    let nextKnowledgeColumn = 0;
     sortedDepths.forEach((d) => {
       const colNodes = byDepth.get(d);
       colNodes.sort((a, b) => {
@@ -531,11 +540,15 @@
         return String(a.label || a.url || a.id).localeCompare(String(b.label || b.url || b.id));
       });
 
-      if (colNodes.length > maxRows) maxRows = colNodes.length;
+      const knowledge = colNodes.every(n => n.projectionLayer === 'knowledge');
+      const rows = knowledge ? Math.min(12, colNodes.length) : colNodes.length;
+      const column = knowledge ? Math.max(d, nextKnowledgeColumn) : d;
+      if (knowledge) nextKnowledgeColumn = column + Math.ceil(colNodes.length / 12);
+      if (rows > maxRows) maxRows = rows;
 
       colNodes.forEach((n, i) => {
-        const x = padX + d * colWidth;
-        const y = padY + i * rowHeight;
+        const x = padX + (column + (knowledge ? Math.floor(i / 12) : 0)) * colWidth;
+        const y = padY + (knowledge ? i % 12 : i) * rowHeight;
         layoutNodes.push(
           Object.assign({}, n, {
             x: x,
@@ -579,7 +592,7 @@
       });
     });
 
-    const totalWidth = Math.max(700, padX * 2 + sortedDepths.length * colWidth);
+    const totalWidth = Math.max(700, padX * 2 + Math.max(sortedDepths.length, nextKnowledgeColumn) * colWidth);
     const totalHeight = Math.max(480, padY * 2 + maxRows * rowHeight);
 
     return {

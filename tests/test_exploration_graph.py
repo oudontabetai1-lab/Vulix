@@ -253,3 +253,23 @@ def test_large_graph_bounded_and_responsive(ui_harness: UIHarness):
         assert "残予算 12" not in race
     finally:
         page.close()
+
+
+def test_knowledge_layout_uses_columns_and_wraps_tall_groups():
+    js = """
+    const m = require('./templates/ui/crawl-module.js');
+    const entities = Array.from({length:36}, (_,i) => ({id:String(i), kind:['page','form','param'][i%3], url:i<30?'https://example.test/a':'https://example.test/a/b/c'}));
+    entities.push({id:'no-url',kind:'form'});
+    const nodes=m.projectGraphLayer({knowledge_view:{entities}},'knowledge').nodes;
+    for (const layer of ['tasks', undefined]) {
+      const original = entities.map(n => ({...n, projectionLayer:layer}));
+      const placed = m.layoutGraph(original,[]).nodes;
+      if (new Set(placed.map(n => n.x)).size !== 1 || Math.max(...placed.map(n => n.y)) !== 40+36*68) throw Error('other layer changed');
+    }
+    console.log(JSON.stringify(m.layoutGraph(nodes,[]).nodes));
+    """
+    result = subprocess.run(["node", "-e", js], cwd=ROOT, check=True, capture_output=True, text=True)
+    nodes = json.loads(result.stdout)
+    assert len({n["x"] for n in nodes}) > 1
+    assert len({(n["x"], n["y"]) for n in nodes}) == 37
+    assert max(n["y"] for n in nodes) <= 40 + 11 * 68

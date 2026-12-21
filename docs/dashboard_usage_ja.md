@@ -753,3 +753,5 @@ python3 main.py serve --host 127.0.0.1 --port 8765
 ![Advisor パネル](images/workspace-advisor-1440.png)
 
 ![探索開始と停止](images/workspace-exploration.png)
+
+Knowledge グラフ・サイトマップ層は URL のパス階層ごとに列を分け、URL がない要素は種類で配置します。各列は12行で次の列へ折り返します。Crawl 層・Task 層の配置は従来どおりです。
