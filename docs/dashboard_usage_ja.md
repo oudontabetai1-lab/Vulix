@@ -568,6 +568,7 @@ HTML レポートのバッジ:
 - **Finding 詳細の関連リンク**: Finding 詳細の「Crawl ノード」「通信履歴 (Traffic)」から、同じ URL の Crawl ノード、および同じ URL（method が分かれば method も一致）の最新の通信行へ直接移動できます。該当するノードや通信行が無い、データを取得できない、スキャン ID が無いといった場合はリンクにせず、その理由を表示します。
 - **実装済み機能に限定したアクション入口**: 外部ブラウザで開くなどバックエンド実装が存在する操作のみ有効化され、未提供のアクション（リプレイ再生等）は理由（「not available in this version」）付きで無効化されます。
 - **URL Hash による状態保持**: 選択中の node ID、finding ID、URL フィルタ等の状態が URL hash に反映され、ブラウザの「戻る」「進む」や再読み込みでも表示状態を復元します。
+- **キーボード操作と狭い幅の表示**: Explorer のツリー行と一覧行は ArrowUp / ArrowDown で移動し、Enter / Space で選択できます（詳細ドロワーは Escape で閉じます）。画面幅 768px 以下では Explorer のツリーが上、詳細が下に縦並びで表示されます。
 - **知識ビュー（Knowledge View）とタスクビュー（Task View）**: Crawl 画面のモード切替（「知識ビュー」「タスクビュー」）から、取得済み観測データの読み取り専用投影を閲覧できます（新規の外部通信は発生しません）。
   - **知識ビュー**: Page / Operation / Endpoint / TestSurfaceRef / 認証状態 / Traffic / Evidence / Note / Alert / Finding を既存の安定 ID で関連付け、出自（Observed / Discovered / Inferred / Unknown）と検査状況（未検査・検査済・確証済・未確証等）を分離して表示します。各エンティティの証跡参照リンクから Findings・Traffic・Crawl へ直接移動できます。
   - **タスクビュー**: 探索目的（Goals）、WorkItem（担当 Worker・状態・依存・完了理由）、欠落観測（未検査ギャップや切り詰め等）を表示し、知識ビューの該当エンティティや証跡へ参照リンクで移動できます。
@@ -581,6 +582,7 @@ HTML レポートのバッジ:
 - **秘密値のマスク保護**: 認証ヘッダ（Authorization、Cookie 等）、URL userinfo、クエリやボディ内の機微な値は画面表示およびエクスポート時に自動的に伏字化（`<redacted>`）されます。
 - **Crawl / Findings との相互リンク**: 各通信行から対象 URL の Crawl ノードや Findings 画面へ遷移できます（Findings 件数はデータ未読込時は「unknown」と明示されます）。
 - **未提供機能の安全な無効化**: トラフィックの再送信（リプレイ）、改変送信（ミューテーション）、外部プロキシ連携は現バージョンでは未提供（not available in this version）のため無効化表示されます。
+- **キーボード操作と狭い幅の表示**: 通信一覧の行は ArrowUp / ArrowDown で移動し、Enter / Space で選択して詳細を表示できます。画面幅 900px 以下では一覧が上、詳細が下に縦並びで表示されます。
 
 ### 共通ワークスペースの作業ビューと支援方式
 
