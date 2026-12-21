@@ -802,6 +802,43 @@ def test_monitor_p1_context_help_no_duplicates_after_rerender_and_tab_switch(ui_
             }"""
         )
 
+        # Pause -> Resume -> Progress repeated 3 times must never duplicate monitor.eta_uncertainty
+        page.evaluate(
+            """() => {
+                const w = document.getElementById('monitorFrame').contentWindow;
+                const now = Math.floor(Date.now() / 1000);
+                for (let i = 0; i < 3; i++) {
+                    w.dispatchLegacyEvent({
+                        type: 'intervention_state',
+                        timestamp: now + 40 + i * 3,
+                        data: { paused: true },
+                    });
+                    w.dispatchLegacyEvent({
+                        type: 'intervention_state',
+                        timestamp: now + 41 + i * 3,
+                        data: { paused: false },
+                    });
+                    w.dispatchLegacyEvent({
+                        type: 'progress',
+                        timestamp: now + 42 + i * 3,
+                        data: {
+                            current: 11 + i,
+                            total: 20,
+                            percent: 55 + i * 5,
+                            phase: 'attack',
+                            unit: 'fields',
+                            eta: { eta_seconds: 60 - i * 10, progress_percent: 55 + i * 5, confidence: 'high', status_label: 'estimating' },
+                        },
+                    });
+                }
+            }"""
+        )
+        page.wait_for_function("() => Boolean(document.querySelector('#scanContext .scan-eta-finish'))")
+        for help_id in MONITOR_P1_HELP_IDS:
+            assert _count_help_id_across_app_and_monitor(page, help_id) == 1, (
+                f"Duplicate trigger after pause/resume/progress cycles for {help_id}"
+            )
+
         # Switch center tabs (browser -> progress -> sitemap)
         for tab_id in ("ctab-browser", "ctab-progress", "ctab-sitemap"):
             page.locator(f"#monitorModule #{tab_id}").click()

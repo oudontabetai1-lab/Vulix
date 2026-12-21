@@ -412,8 +412,9 @@
       if (!names.includes(key(child))) child.remove();
     }
     wanted.forEach((child, index) => {
-      const existing = Array.from(current.children).find((el) => key(el) === key(child));
-      if (!existing) current.insertBefore(child, current.children[index] || null);
+      const nonTriggers = Array.from(current.children).filter((el) => !el.classList.contains('context-help-trigger'));
+      const existing = nonTriggers.find((el) => key(el) === key(child));
+      if (!existing) current.insertBefore(child, nonTriggers[index] || null);
       else if (!KEPT.includes(key(child))) patchElement(existing, child);
     });
   }

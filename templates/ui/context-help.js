@@ -256,7 +256,7 @@
       const existing = parent && parent.querySelector
         ? parent.querySelector(`[data-context-help-for="${id}"]`)
         : null;
-      if (existing && existing.previousSibling === anchor) {
+      if (existing && (existing.parentNode === parent || existing.previousSibling === anchor)) {
         buttons.push(existing);
         return;
       }
