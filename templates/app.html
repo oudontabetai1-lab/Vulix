@@ -563,8 +563,9 @@
       .brand { padding: 0 6px 8px; }
       nav { display: flex; flex-direction: column; gap: 8px; }
       .nav-group { display: flex; flex-wrap: wrap; gap: 4px; }
-      .nav-group-label { width: 100%; padding: 4px 6px 2px; }
-      .nav-group-toggle { flex: 1 1 100%; }
+      .nav-group-heading { width: 100%; }
+      .nav-group-label { width: auto; min-width: 0; flex: 1 1 auto; padding: 4px 6px 2px; }
+      .nav-group-toggle { flex: 0 0 auto; width: auto; min-width: 28px; min-height: 28px; }
       nav button.history-btn { width: auto; flex: 1 1 calc(50% - 4px); min-width: 120px; justify-content: space-between; padding: 6px 8px; }
       .findings-split-view { grid-template-columns: 1fr; }
       .crawl-explorer-surface { flex-direction: column; }

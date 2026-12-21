@@ -817,3 +817,80 @@ def test_crawl_and_traffic_roving_tabindex(ui_harness: UIHarness):
         assert page.locator('.traffic-row[tabindex="0"]').count() == 1
     finally:
         page.close()
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "dsf"),
+    [
+        pytest.param(768, 1024, 1, id="768"),
+        pytest.param(640, 450, 2, id="640-dsf2-zoom200"),
+        pytest.param(390, 844, 3, id="390"),
+    ],
+)
+def test_narrow_sidebar_nav_group_labels_single_line_no_overlap(
+    ui_harness: UIHarness, width: int, height: int, dsf: int
+):
+    """At <=768px (including 640@2x and 390@3x), sidebar nav group labels stay single-line and never overlap toggles."""
+    require_browser()
+    ui_harness.seed_representative_scans()
+    ctx = ui_harness._browser.new_context(
+        viewport={"width": width, "height": height},
+        device_scale_factor=dsf,
+    )
+    ui_harness._contexts.append(ctx)
+    page = ctx.new_page()
+    page.route_web_socket("**/ws", lambda ws: None)
+    try:
+        for lang in ("ja", "en"):
+            page.goto(f"{ui_harness.server_url}/app#/portal", wait_until="domcontentloaded")
+            page.evaluate("(l) => { document.documentElement.lang = l; }", lang)
+            page.wait_for_selector(".nav-group-heading .nav-group-label", state="visible")
+            page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+
+            rows = page.evaluate("""() => {
+                return Array.from(document.querySelectorAll('.nav-group-heading')).map((heading) => {
+                    const label = heading.querySelector('.nav-group-label');
+                    const toggle = heading.querySelector('.nav-group-toggle');
+                    const lr = label.getBoundingClientRect();
+                    const tr = toggle.getBoundingClientRect();
+                    const cs = getComputedStyle(label);
+                    const lh = parseFloat(cs.lineHeight) || (parseFloat(cs.fontSize) * 1.4);
+                    const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+                    const range = document.createRange();
+                    range.selectNodeContents(label);
+                    const lineCount = range.getClientRects().length;
+                    const overlaps = (
+                        Math.min(lr.right, tr.right) > Math.max(lr.left, tr.left) + 1
+                        && Math.min(lr.bottom, tr.bottom) > Math.max(lr.top, tr.top) + 1
+                    );
+                    return {
+                        id: label.id,
+                        text: (label.textContent || '').trim(),
+                        lineCount,
+                        labelHeight: lr.height,
+                        maxSingleLineHeight: lh * 1.6 + padY + 2,
+                        scrollWidth: label.scrollWidth,
+                        clientWidth: label.clientWidth,
+                        overlaps,
+                        toggleWidth: tr.width,
+                        toggleHeight: tr.height,
+                    };
+                });
+            }""")
+            assert len(rows) >= 4
+            for r in rows:
+                assert r["lineCount"] == 1, f"[{lang} {width}@{dsf}x] {r['id']} wrapped to {r['lineCount']} lines: {r}"
+                assert r["labelHeight"] <= r["maxSingleLineHeight"], f"[{lang} {width}@{dsf}x] {r['id']} too tall: {r}"
+                assert r["scrollWidth"] <= r["clientWidth"] + 1, f"[{lang} {width}@{dsf}x] {r['id']} clipped: {r}"
+                assert not r["overlaps"], f"[{lang} {width}@{dsf}x] {r['id']} overlaps toggle: {r}"
+                assert r["toggleWidth"] >= 28 and r["toggleHeight"] >= 28, f"[{lang} {width}@{dsf}x] {r['id']} small tap target: {r}"
+
+        # Verify expand/collapse still works at narrow width
+        first_toggle = page.locator(".nav-group-toggle").first
+        assert first_toggle.get_attribute("aria-expanded") == "true"
+        first_toggle.click()
+        assert first_toggle.get_attribute("aria-expanded") == "false"
+        first_toggle.click()
+        assert first_toggle.get_attribute("aria-expanded") == "true"
+    finally:
+        ctx.close()
