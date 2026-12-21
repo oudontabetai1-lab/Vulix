@@ -16,6 +16,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from playwright.sync_api import expect
+
 from tests.ui_harness import STANDARD_VIEWPORTS, UIHarness, require_browser
 from wscan.monitor import SESSION_COOKIE, _session_value
 
@@ -212,15 +214,10 @@ def test_manual_observe_to_sitemap_notes_alerts_chat_and_inspector_review_ci_e2e
             assert len(preflight_errors) == 1 and "403" in preflight_errors[0] and "pageerror" not in preflight_errors[0].lower()
             harness.clear_errors(page)
             confirm.click()
-            page.wait_for_function(
-                "() => [...document.querySelectorAll('#workspaceExploration button')]"
-                ".some(b => b.textContent === '手動観測 を停止' && !b.disabled)"
-            )
-            host.get_by_role("button", name="手動観測 を停止").click()
-            page.wait_for_function(
-                "() => [...document.querySelectorAll('#workspaceExploration button')]"
-                ".some(b => b.textContent === '手動観測 を停止' && b.disabled)"
-            )
+            stop_btn = host.get_by_role("button", name="手動観測 を停止", exact=True)
+            expect(stop_btn).to_be_enabled()
+            stop_btn.click()
+            expect(stop_btn).to_be_disabled()
             harness.assert_no_errors(page)
 
             # 2. シード済み観測アーカイブ（http_requests.jsonl）がサイトマップ（Crawl / Knowledge View）へ投影される
@@ -239,50 +236,74 @@ def test_manual_observe_to_sitemap_notes_alerts_chat_and_inspector_review_ci_e2e
             page.goto(f"{base}/app#/findings?scan={SCAN_ID}", wait_until="domcontentloaded")
             page.wait_for_selector(".ctx-attach-btn", state="visible")
             page.locator(".ctx-attach-btn").first.click()
-            page.wait_for_selector(".ctx-chat-chip code")
-            assert (page.locator(".ctx-chat-chip code").first.text_content() or "").startswith("ev:finding:")
+            expect(page.locator(".ctx-chat-chip code")).to_have_text("ev:finding:f_e2e_1")
 
-            # アラート（重複統合＋他 Assessment 隔離）
-            page.locator("#contextChatPanel summary", has_text="通知（受動アラート・分析結果）").click()
-            tools = page.locator("#ctxAdvisorTools")
-            page.wait_for_function("() => (document.querySelector('#ctxAdvisorTools')?.textContent || '').includes('受動アラート')")
-            tools_text = tools.text_content() or ""
-            assert "OTHER_ASSESSMENT_MARKER" not in tools_text
-            assert tools.locator("details details summary", has_text="受動アラート").count() == 1
+            advisor_status = page.locator("#ctxAdvisorTools > p[role=status]")
+
+            # アラート（重複統合＋他 Assessment 隔離）: refreshNotifications() 完了後の実明細行を待機する
+            notices_section = page.locator("#ctxAdvisorTools > details", has_text="通知（受動アラート・分析結果）")
+            notices_section.locator("> summary").click()
+            notice_rows = notices_section.locator("details")
+            expect(notice_rows).to_have_count(1)
+            expect(notice_rows.locator("> summary")).to_contain_text("受動アラート")
+            assert "OTHER_ASSESSMENT_MARKER" not in (notices_section.text_content() or "")
 
             # ノート（Assessment Memory へ保存＋秘密値マスク）
-            page.get_by_text("ノート・証跡を追加", exact=True).click()
-            page.get_by_label("証跡またはノート", exact=True).fill(
+            notes_section = page.locator("#ctxAdvisorTools > details", has_text="ノート・証跡を追加")
+            notes_section.locator("> summary").click()
+            notes_section.get_by_label("証跡またはノート", exact=True).fill(
                 f"手動観測メモ: Cookie: qa_session={SYNTH_NOTE_SECRET} を除外して記録"
             )
-            page.get_by_role("button", name="Assessment にノートを保存", exact=True).click()
-            page.wait_for_function(
-                "() => [...document.querySelectorAll('#ctxAdvisorTools [role=status]')]"
-                ".some(el => (el.textContent || '').includes('ノートを保存しました'))"
-            )
+            save_note_btn = notes_section.get_by_role("button", name="Assessment にノートを保存", exact=True)
+            save_note_btn.click()
+            expect(advisor_status).to_have_text("ノートを保存しました。")
+            expect(save_note_btn).to_be_enabled()
             mem_resp = page.request.get(f"{base}/api/v1/projects/default/assessments/default/memory").text()
             assert SYNTH_NOTE_SECRET not in mem_resp
 
             # コンテキスト付きチャット（LLM 無効でも明示状態で安全に応答）
             page.locator("#ctxChatQuestionInput").fill("添付した根拠と不足している観測を教えてください")
             page.locator("#ctxChatSendBtn").click()
-            page.wait_for_function(
-                "() => (document.querySelector('#ctxChatStatusRegion')?.textContent || '').includes('回答状態:')"
-            )
+            expect(page.locator("#ctxChatStatusRegion")).to_contain_text("回答状態:")
             assert SYNTH_COOKIE not in (page.locator("#contextChatPanel").text_content() or "")
 
-            # 検査員レビュー（Advisor カード保留決定＋履歴保存）
+            # 検査員レビュー（対象 Advisor カードを位置ではなく card.id で特定し、非同期更新の完了を厳密待機する）
+            cards_resp = page.request.get(f"{base}/api/v1/scans/{SCAN_ID}/advisor-cards")
+            assert cards_resp.status == 200
+            target_card = next(
+                c for c in cards_resp.json()["cards"]
+                if c.get("kind") == "finding_review" and c.get("check_id") == "xss"
+            )
+            target_card_id = target_card["id"]
+
             review_section = page.locator("#ctxAdvisorTools > details", has_text="手動分析・再分析・提案レビュー")
             review_section.locator("> summary").click()
-            first_card = review_section.locator("details").first
-            first_card.locator("summary").click()
-            first_card.get_by_label("分析・レビュー理由").fill("再現手順を確認後に判断するため保留")
-            first_card.get_by_role("button", name="保留", exact=True).click()
-            page.wait_for_function(
-                "() => [...document.querySelectorAll('#ctxAdvisorTools [role=status]')]"
-                ".some(el => (el.textContent || '').includes('レビュー履歴を保存しました'))"
+            target_card_el = review_section.locator("details", has=page.locator("pre", has_text=target_card_id))
+            expect(target_card_el).to_have_count(1)
+            target_card_el.locator("> summary").click()
+            review_reason = "再現手順を確認後に判断するため保留"
+            target_card_el.get_by_label("分析・レビュー理由").fill(review_reason)
+            hold_btn = target_card_el.get_by_role("button", name="保留", exact=True)
+            hold_btn.click()
+
+            # advisor-panel-module.js は /review POST 直後に status を更新し、続く /memory POST 完了後に
+            # <pre> の JSON を書き換えてボタンを再度有効化する。よって <pre> とボタン有効化の両方を待機する。
+            expect(advisor_status).to_have_text("分析・レビュー履歴を保存しました。")
+            expect(target_card_el.locator("pre")).to_contain_text('"review_status": "deferred"')
+            expect(target_card_el.locator("pre")).to_contain_text('"action": "hold"')
+            expect(target_card_el.locator("pre")).to_contain_text(review_reason)
+            expect(hold_btn).to_be_enabled()
+
+            # 永続化されたカード状態と Assessment Memory のレビュー記録も API で突合する
+            updated_cards = page.request.get(f"{base}/api/v1/scans/{SCAN_ID}/advisor-cards").json()["cards"]
+            updated_card = next(c for c in updated_cards if c["id"] == target_card_id)
+            assert updated_card["review_status"] == "deferred"
+            assert any(
+                h.get("action") == "hold" and h.get("reason") == review_reason
+                for h in (updated_card.get("history") or [])
             )
-            assert "hold" in (first_card.locator("pre").text_content() or "")
+            mem_after_review = page.request.get(f"{base}/api/v1/projects/default/assessments/default/memory").text()
+            assert target_card_id in mem_after_review
 
             assert external_blocked == [], f"Unexpected external requests: {external_blocked}"
             harness.assert_no_errors(page)
