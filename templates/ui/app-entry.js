@@ -401,12 +401,20 @@
     const key = (el) => el.classList[0];
     const wanted = Array.from(next.children);
     const names = wanted.map(key);
+    const wantedHelpIds = new Set(wanted.map((el) => el.getAttribute && el.getAttribute('data-context-help')).filter(Boolean));
     for (const child of Array.from(current.children)) {
+      if (child.classList.contains('context-help-trigger')) {
+        const forId = child.getAttribute('data-context-help-for');
+        if (forId && wantedHelpIds.has(forId)) continue;
+        child.remove();
+        continue;
+      }
       if (!names.includes(key(child))) child.remove();
     }
     wanted.forEach((child, index) => {
-      const existing = Array.from(current.children).find((el) => key(el) === key(child));
-      if (!existing) current.insertBefore(child, current.children[index] || null);
+      const nonTriggers = Array.from(current.children).filter((el) => !el.classList.contains('context-help-trigger'));
+      const existing = nonTriggers.find((el) => key(el) === key(child));
+      if (!existing) current.insertBefore(child, nonTriggers[index] || null);
       else if (!KEPT.includes(key(child))) patchElement(existing, child);
     });
   }
@@ -582,6 +590,7 @@
     stateBadge.className = `scan-state-badge scan-state-${execState}`;
     stateBadge.setAttribute('data-testid', 'scan-state-badge');
     stateBadge.setAttribute('data-state', execState);
+    stateBadge.setAttribute('data-context-help', 'monitor.scan_state_vs_ws_state');
     stateBadge.textContent = terminalOutcome
       ? `${presentation.describeState(execState).split(' ')[0]} ${terminalOutcome.label}`
       : presentation.describeState(execState);
@@ -623,6 +632,7 @@
       const etaBadge = document.createElement('span');
       etaBadge.className = 'scan-eta-badge';
       etaBadge.setAttribute('data-testid', 'scan-eta-badge');
+      etaBadge.setAttribute('data-context-help', 'monitor.eta_uncertainty');
       if (confidence) etaBadge.setAttribute('data-confidence', confidence);
       if (statusLabel) etaBadge.setAttribute('data-status-label', statusLabel);
       if (reasonCode) etaBadge.setAttribute('data-reason-code', reasonCode);
@@ -706,6 +716,9 @@
     barView = { scanId, execState, freshness: state.freshness || null, stored: isStored ? input : null };
     updateBreadcrumb(parseRoute(global.location.hash)?.id || 'portal', scanId || getActiveScanId() || '');
     refreshStreamBadges();
+    if (global.VulixContextHelp && typeof global.VulixContextHelp.attachContextHelp === 'function') {
+      global.VulixContextHelp.attachContextHelp(context, { locale: document.documentElement.lang || 'ja' });
+    }
     if (workspace && typeof workspace.syncScanContext === 'function') {
       workspace.syncScanContext(currentScanStatus || state);
     }
@@ -799,6 +812,13 @@
     return !scanId || current.scan_id === scanId ? current : { scan_id: scanId, status: 'unavailable' };
   }
 
+  function attachMonitorContextHelp() {
+    if (monitorHost && monitorHost.shadowRoot &&
+        global.VulixContextHelp && typeof global.VulixContextHelp.attachContextHelp === 'function') {
+      global.VulixContextHelp.attachContextHelp(monitorHost.shadowRoot, { locale: document.documentElement.lang || 'ja' });
+    }
+  }
+
   function showMonitorSurface(surface, onReady, scanId) {
     clearMessage();
     if (findingsSurface) findingsSurface.hidden = true;
@@ -818,7 +838,10 @@
       if (onReady) onReady(bridge, current);
       else {
         monitor.hidden = false;
-        if (surface === 'monitor') bridge.mountMonitor(monitorHost);
+        if (surface === 'monitor') {
+          bridge.mountMonitor(monitorHost);
+          attachMonitorContextHelp();
+        }
       }
     });
   }
@@ -1111,6 +1134,7 @@
       if (monitorHost.hidden && !monitorHost.shadowRoot?.childElementCount) {
         monitor.contentWindow.VulixAppBridge.mountMonitor(monitorHost, route.scanId);
       }
+      attachMonitorContextHelp();
       monitorHost.hidden = false;
     };
     stopContextSubscription();

@@ -446,6 +446,29 @@
   gap: 8px;
   min-width: 0;
 }
+.header-stat .lbl {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.monitor-delivery-health-wrap {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+}
+.monitor-delivery-health-wrap > #monitorDeliveryHealth {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0 !important;
+  border-bottom: none !important;
+}
+.monitor-delivery-health-wrap > .context-help-trigger {
+  flex-shrink: 0;
+  margin-left: 0;
+  margin-top: 1px;
+}
 .main {
   display: flex !important;
   flex-direction: row !important;
@@ -719,8 +742,37 @@
         root.appendChild(node);
       }
       setupPaneLayout(root);
+      setupContextHelpAnchors(root);
       for (const type of ['click', 'input', 'change']) root.addEventListener(type, onAction, true);
       host.hidden = false;
+    }
+
+    function setupContextHelpAnchors(shadowRoot) {
+      const ibLabel = shadowRoot.querySelector('#interventionBar .ib-label');
+      if (ibLabel) ibLabel.setAttribute('data-context-help', 'monitor.pause_resume_stop');
+
+      const deliveryHealth = shadowRoot.getElementById('monitorDeliveryHealth');
+      if (deliveryHealth) {
+        if (!deliveryHealth.parentElement || !deliveryHealth.parentElement.classList.contains('monitor-delivery-health-wrap')) {
+          const wrap = legacyDocument.createElement('div');
+          wrap.className = 'monitor-delivery-health-wrap';
+          deliveryHealth.parentNode.insertBefore(wrap, deliveryHealth);
+          wrap.appendChild(deliveryHealth);
+        }
+        deliveryHealth.setAttribute('data-context-help', 'monitor.partial_or_unexecuted');
+      }
+
+      const statTests = shadowRoot.getElementById('statTests');
+      const fieldsLbl = statTests && statTests.parentElement && statTests.parentElement.querySelector('.lbl');
+      if (fieldsLbl && !fieldsLbl.querySelector('[data-context-help="portal.progress_denominator"]')) {
+        const text = (fieldsLbl.textContent || 'Fields Tested').trim();
+        const span = legacyDocument.createElement('span');
+        span.className = 'monitor-help-label';
+        span.setAttribute('data-context-help', 'portal.progress_denominator');
+        span.textContent = text;
+        fieldsLbl.textContent = '';
+        fieldsLbl.appendChild(span);
+      }
     }
 
     function updateContext() {

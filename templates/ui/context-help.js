@@ -256,7 +256,7 @@
       const existing = parent && parent.querySelector
         ? parent.querySelector(`[data-context-help-for="${id}"]`)
         : null;
-      if (existing && existing.previousSibling === anchor) {
+      if (existing && (existing.parentNode === parent || existing.previousSibling === anchor)) {
         buttons.push(existing);
         return;
       }
@@ -303,6 +303,24 @@
         }
         let closed = false;
         const win = doc.defaultView || (global && typeof global.addEventListener === 'function' ? global : null);
+        const triggerRoot = (typeof trigger.getRootNode === 'function') ? trigger.getRootNode() : doc;
+        const HOVER_CLOSE_DELAY_MS = 150;
+        let hoverCloseTimer = null;
+        const clearHoverCloseTimer = () => {
+          if (hoverCloseTimer !== null) {
+            const clearFn = (win && typeof win.clearTimeout === 'function') ? win.clearTimeout.bind(win) : clearTimeout;
+            clearFn(hoverCloseTimer);
+            hoverCloseTimer = null;
+          }
+        };
+        const scheduleHoverClose = () => {
+          clearHoverCloseTimer();
+          const setFn = (win && typeof win.setTimeout === 'function') ? win.setTimeout.bind(win) : setTimeout;
+          hoverCloseTimer = setFn(() => {
+            hoverCloseTimer = null;
+            closePopover(false);
+          }, HOVER_CLOSE_DELAY_MS);
+        };
         const isTriggerVisible = () => {
           if (trigger.isConnected === false) return false;
           if (typeof trigger.getClientRects === 'function' && trigger.getClientRects().length === 0) return false;
@@ -317,31 +335,50 @@
           positionPopover(trigger, popover, doc);
         };
         const onHashChange = () => closePopover(false);
-        const onTooltipLeave = () => closePopover(false);
+        const onTooltipBlur = () => closePopover(false);
+        const onPopoverMouseEnter = () => clearHoverCloseTimer();
+        const onPopoverMouseLeave = () => scheduleHoverClose();
         const closePopover = (restoreFocus) => {
           if (closed) return;
           closed = true;
+          clearHoverCloseTimer();
           if (popover.remove) popover.remove();
           doc.removeEventListener('pointerdown', outside);
           doc.removeEventListener('keydown', onKeyDown);
           doc.removeEventListener('scroll', reposition, true);
+          if (triggerRoot && triggerRoot !== doc && typeof triggerRoot.removeEventListener === 'function') {
+            triggerRoot.removeEventListener('scroll', reposition, true);
+          }
           if (win && typeof win.removeEventListener === 'function') {
             win.removeEventListener('resize', reposition);
             win.removeEventListener('hashchange', onHashChange);
           }
-          if (!pinned && typeof trigger.removeEventListener === 'function') {
-            trigger.removeEventListener('mouseleave', onTooltipLeave);
-            trigger.removeEventListener('blur', onTooltipLeave);
+          if (!pinned) {
+            if (typeof trigger.removeEventListener === 'function') {
+              trigger.removeEventListener('mouseleave', scheduleHoverClose);
+              trigger.removeEventListener('mouseenter', clearHoverCloseTimer);
+              trigger.removeEventListener('blur', onTooltipBlur);
+            }
+            if (typeof popover.removeEventListener === 'function') {
+              popover.removeEventListener('mouseenter', onPopoverMouseEnter);
+              popover.removeEventListener('mouseleave', onPopoverMouseLeave);
+            }
           }
           trigger.setAttribute('aria-expanded', 'false');
           if (restoreFocus && typeof trigger.focus === 'function') {
-            trigger._suppressNextFocusHelp = true;
-            trigger.focus();
+            const activeEl = (triggerRoot && 'activeElement' in triggerRoot)
+              ? triggerRoot.activeElement
+              : doc.activeElement;
+            if (activeEl !== trigger) {
+              trigger._suppressNextFocusHelp = true;
+              trigger.focus();
+            }
           }
           if (doc.__vulixContextHelpClose === closePopover) doc.__vulixContextHelpClose = null;
         };
         const outside = event => {
-          if (!popover.contains(event.target) && event.target !== trigger) closePopover(false);
+          const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
+          if (!popover.contains(event.target) && !path.includes(trigger)) closePopover(false);
         };
         const onKeyDown = event => {
           if (event.key === 'Escape') {
@@ -365,13 +402,23 @@
         doc.addEventListener('pointerdown', outside);
         doc.addEventListener('keydown', onKeyDown);
         doc.addEventListener('scroll', reposition, true);
+        if (triggerRoot && triggerRoot !== doc && typeof triggerRoot.addEventListener === 'function') {
+          triggerRoot.addEventListener('scroll', reposition, true);
+        }
         if (win && typeof win.addEventListener === 'function') {
           win.addEventListener('resize', reposition);
           win.addEventListener('hashchange', onHashChange);
         }
-        if (!pinned && typeof trigger.addEventListener === 'function') {
-          trigger.addEventListener('mouseleave', onTooltipLeave);
-          trigger.addEventListener('blur', onTooltipLeave);
+        if (!pinned) {
+          if (typeof trigger.addEventListener === 'function') {
+            trigger.addEventListener('mouseleave', scheduleHoverClose);
+            trigger.addEventListener('mouseenter', clearHoverCloseTimer);
+            trigger.addEventListener('blur', onTooltipBlur);
+          }
+          if (typeof popover.addEventListener === 'function') {
+            popover.addEventListener('mouseenter', onPopoverMouseEnter);
+            popover.addEventListener('mouseleave', onPopoverMouseLeave);
+          }
         }
         popover.closeContextHelp = closePopover;
         doc.__vulixContextHelpClose = closePopover;
