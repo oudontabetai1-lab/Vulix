@@ -14,12 +14,15 @@
       if (tag === 'label') el.className = 'ctx-chat-field';
       parent.appendChild(el); return el;
     };
+    let operationPending = false;
     const button = (text, action, parent) => {
       const el = node('button', text, parent); el.type = 'button';
       el.addEventListener('click', async () => {
+        if (operationPending) return;
+        operationPending = true;
         el.disabled = true;
         try { await action(); } catch (_) { status.textContent = '操作に失敗しました。権限と接続を確認してください。'; }
-        finally { el.disabled = false; }
+        finally { operationPending = false; el.disabled = false; }
       }); return el;
     };
     const status = node('p'); status.setAttribute('role', 'status');
@@ -110,13 +113,14 @@
           if (!isCurrent()) return;
           const res = await api.post(`${base}/${encodeURIComponent(card.id)}/review`, { action, actor: 'analyst', reason: reason.value, version: card.version });
           if (!isCurrent()) return;
-          status.textContent = res.ok ? '分析・レビュー履歴を保存しました。' : '実行不可: 権限不足または提案が更新されています。';
+          status.textContent = res.ok ? '提案履歴は保存済み。Assessment memory を保存中です。' : '実行不可: 権限不足または提案が更新されています。';
           if (res.ok) {
-            const memory = await api.post(`/api/v1/projects/default/assessments/${encodeURIComponent(assessmentId)}/memory`, {
+            let memory;
+            try { memory = await api.post(`/api/v1/projects/default/assessments/${encodeURIComponent(assessmentId)}/memory`, {
               scan_id: scanId, kind: 'review', provenance: 'human_edited', content: `${card.id}: ${action} ${reason.value}`,
-            });
+            }); } catch (_) { memory = { ok: false }; }
             if (!isCurrent()) return;
-            if (!memory.ok) status.textContent = '提案履歴は保存済み。Assessment memory 保存は権限不足または無効です。';
+            status.textContent = memory && memory.ok ? '分析・レビュー履歴を保存しました。' : '提案履歴は保存済み。Assessment memory 保存に失敗しました。権限と接続を確認してください。';
           }
           if (res.ok) { Object.assign(card, res.data); evidence.textContent = JSON.stringify(res.data, null, 2); }
         }, row); btn.disabled = !r.data.review_available;
