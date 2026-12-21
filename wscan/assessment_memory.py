@@ -4,6 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
+import html
 import ipaddress
 import json
 import math
@@ -76,12 +77,12 @@ def _privacy_forms(text: str):
     if current != text:
         yield current
     for _ in range(MAX_DECODE_PASSES):
-        decoded = unicodedata.normalize("NFKC", unquote(current))
+        decoded = unicodedata.normalize("NFKC", html.unescape(unquote(current)))
         if decoded == current:
             return
         yield decoded
         current = decoded
-    if unquote(current) != current:
+    if html.unescape(unquote(current)) != current:
         raise ValueError("encoded text exceeds inspection limit")
 
 
@@ -91,7 +92,8 @@ def _redact_url(text: str) -> str:
         parts = urlsplit(safe)
         if not parts.netloc and parts.path.startswith("/"):
             return "[REDACTED]"
-        return urlunsplit(parts._replace(netloc=parts.netloc.rpartition("@")[2]))
+        path = "/".join(_OPAQUE_TOKEN.sub(_redact_opaque, part) for part in parts.path.split("/"))
+        return urlunsplit(parts._replace(netloc=parts.netloc.rpartition("@")[2], path=path))
     except ValueError:
         return "[REDACTED]"
 
@@ -100,7 +102,10 @@ def _redact_opaque(match: re.Match) -> str:
     token = match[0]
     entropy = -sum((token.count(ch) / len(token)) * math.log2(token.count(ch) / len(token))
                    for ch in set(token))
-    return "[REDACTED]" if entropy >= 4 else token
+    is_hex = len(token) >= 32 and all(ch in "0123456789abcdefABCDEF" for ch in token)
+    if is_hex and re.search(r"\b(?:commit|sha|sha1|sha256)\s*[:=]?\s*$", match.string[:match.start()], re.I):
+        return token
+    return "[REDACTED]" if entropy >= 4 or (is_hex and entropy >= 3) else token
 
 
 def _sanitize_text(text: str) -> str:

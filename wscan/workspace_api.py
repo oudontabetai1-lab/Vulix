@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+from wscan.llm_privacy import _JWT_RE, _PROVIDER_KEY_RE
+
 import asyncio
 import hashlib
 import json
@@ -57,7 +59,7 @@ _STOP_BARE_KEY_RE = re.compile(
     r"\b(?:sk-ant-[A-Za-z0-9._-]{6,}|sk-[A-Za-z0-9._-]{12,}|AIza[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,})\b"
 )
 _STOP_ABS_PATH_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9._-])/(?:Users|home|private|var|tmp|opt|etc|root)/[^\s\"'<>]+|[A-Za-z]:\\[^\s\"'<>]+)"
+    r"(?:(?<![A-Za-z0-9._-])/(?:Users|home|private|var|tmp|opt|etc|root|Volumes|mnt|srv|workspace|run)/[^\s\"'<>]+|[A-Za-z]:\\[^\s\"'<>]+)"
 )
 
 
@@ -75,9 +77,11 @@ def _stop_timeout_seconds(server: Any) -> float:
 def _redact_stop_reason(text: str) -> str:
     """停止失敗理由から資格情報・API キー・ローカル絶対パスを除去する。"""
     cleaned = redact_workspace_state(_redact_secret_text(str(text or "")))
+    cleaned = _JWT_RE.sub("<redacted>", _PROVIDER_KEY_RE.sub("<redacted>", cleaned))
     cleaned = _STOP_BARE_KEY_RE.sub("<redacted>", cleaned)
     cleaned = _STOP_ABS_PATH_RE.sub("<redacted-path>", cleaned)
-    return cleaned.strip()[:300]
+    # API が付ける説明文の長さも上限内に収める。
+    return cleaned.strip()[:270]
 
 
 def _format_stop_exception(exc: BaseException) -> str:

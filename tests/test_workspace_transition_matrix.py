@@ -17,6 +17,8 @@ import asyncio
 from collections import Counter
 import copy
 import http.client
+import ipaddress
+import sys
 import json
 from pathlib import Path
 import shutil
@@ -64,6 +66,7 @@ class _CountingTargetTransport:
     def __init__(self, *, gate: threading.Event | None = None) -> None:
         self._lock = threading.Lock()
         self.total_hits: int = 0
+        self.socket_attempts = 0
         self.route_counts: Counter[str] = Counter()
         self.first_hit = threading.Event()
         self._gate = gate
@@ -97,6 +100,29 @@ class _CountingTargetTransport:
             if diff != 0:
                 route_delta[route] = diff
         return after_total - before_total, route_delta
+
+
+_active_socket_counter = None
+
+
+def _socket_audit_guard(event, args):
+    counter = _active_socket_counter
+    if event != "socket.connect" or counter is None:
+        return
+    _sock, address = args
+    if not isinstance(address, tuple):
+        return
+    try:
+        loopback = ipaddress.ip_address(address[0]).is_loopback
+    except ValueError:
+        loopback = address[0] == "localhost"
+    if not loopback:
+        with counter._lock:
+            counter.socket_attempts += 1
+        raise ConnectionRefusedError("blocked external socket connection")
+
+
+sys.addaudithook(_socket_audit_guard)
 
 
 class _AsyncGatedCountingTransport(httpx.AsyncBaseTransport):
@@ -133,6 +159,8 @@ def _install_outbound_http_counter(
     TestClient は Starlette の _TestClientTransport（httpx.BaseTransport 直接派生）を使うため、
     httpx.HTTPTransport / AsyncHTTPTransport のフックに干渉せず対象送信のみを厳密計測できる。
     """
+
+    monkeypatch.setattr(sys.modules[__name__], "_active_socket_counter", counter)
 
     def _sync_handle(self, request: httpx.Request) -> httpx.Response:
         return counter.handler(request)
@@ -307,6 +335,7 @@ def test_all_12_transitions_idle_no_side_effects_and_zero_tx(tmp_path: Path, mon
                 assert client.get(endpoint).status_code in (200, 404)
 
         total_delta, route_delta = counter.delta_since(before_tx)
+        assert counter.socket_attempts == 0
         assert total_delta == 0, f"{src}->{dst} sent unexpected target traffic: {route_delta}"
         assert route_delta == {}
 
@@ -441,6 +470,7 @@ def test_all_12_transitions_active_scan_pending_and_unknown_hold_stop_and_no_aut
             assert server.scan_request_event.is_set() is False
 
             total_delta, route_delta = counter.delta_since(snap_after_stop)
+            assert counter.socket_attempts == 0
             assert total_delta == 0, f"{src}->{dst}->{src} emitted traffic after stop: {route_delta}"
             assert route_delta == {}
             assert req_logger.http_count == log_after_stop
@@ -589,6 +619,7 @@ def test_active_exploration_blocks_passive_transitions_until_stopped_and_never_a
                 assert http_method["state"] != "running"
 
                 total_delta, route_delta = counter.delta_since(snap_after)
+                assert counter.socket_attempts == 0
                 assert total_delta == 0, f"exploration leaked requests after stop: {route_delta}"
                 assert route_delta == {}
         finally:
@@ -1523,3 +1554,47 @@ def test_representative_browser_transition_roundtrip_permission_llm_off_and_isol
             assert not unexpected, f"Unexpected page errors: {unexpected}"
         finally:
             page.close()
+
+
+@pytest.mark.parametrize("secret", ["AKIA" + "A1B2" * 4, "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.c2lnbmF0dXJl"] + ["/" + root + "/private-file" for root in ("Volumes", "mnt", "srv", "workspace", "run")])
+def test_stop_reason_hardening(secret):
+    from wscan.workspace_api import _redact_stop_reason
+    assert secret not in _redact_stop_reason("stop failed: " + secret)
+    assert _redact_stop_reason("Worker could not stop normally") == "Worker could not stop normally"
+
+
+@pytest.mark.parametrize("raises", [False, True])
+@pytest.mark.parametrize("sensitive", [False, True])
+def test_stop_hook_reason_privacy_and_length(tmp_path, monkeypatch, raises, sensitive):
+    server, client = _prepare_server(tmp_path, monkeypatch)
+    _set_view(server, "inspect", assistance="manual")
+    server.scan_in_progress = True
+    secret = "AKIA" + "A1B2" * 4
+    message = secret + " " + "failure " * 100 if sensitive else "Worker could not stop normally"
+    def hook():
+        if raises:
+            raise RuntimeError(message)
+        return {"ok": False, "error": message}
+    server._workspace_stop_hook = hook
+    responses = [client.post("/api/v1/workspace/transition", json={"assessment_id": "default", "from_view": "inspect", "to_view": "observe", "request_stop": True}), client.post("/api/v1/workspace/stop")]
+    for response, status in zip(responses, (409, 500)):
+        assert response.status_code == status
+        reason = response.json()["reason"]
+        assert reason and len(reason) <= 300
+        assert secret not in reason
+        if not sensitive:
+            assert reason.endswith(message)
+
+
+def test_socket_counter_blocks_external_and_preserves_loopback(monkeypatch):
+    counter = _CountingTargetTransport()
+    with monkeypatch.context() as scope:
+        _install_outbound_http_counter(scope, counter)
+        sys.audit("socket.connect", None, ("127.0.0.1", 80))
+        sys.audit("socket.connect", None, "local-socket")
+        assert counter.socket_attempts == 0
+        with pytest.raises(ConnectionRefusedError):
+            sys.audit("socket.connect", None, ("192.0.2.1", 80))
+        assert counter.socket_attempts == 1
+    sys.audit("socket.connect", None, ("192.0.2.1", 80))
+    assert counter.socket_attempts == 1
