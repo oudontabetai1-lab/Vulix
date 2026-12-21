@@ -398,3 +398,45 @@ def test_all_p1_help_ids_are_placed_in_ui_sources():
     missing = [help_id for help_id in p1_ids if help_id not in combined]
     assert missing == [], f"Unplaced P1 context-help IDs in UI sources: {missing}"
 
+
+def test_ja_labels_are_not_ascii_only_and_no_duplicate_punctuation():
+    """Static copy quality checks: no ASCII-only ja labels and no duplicated punctuation in ja/en."""
+    import re
+
+    metadata = node("""
+      const h = require('./templates/ui/context-help.js');
+      console.log(JSON.stringify(h.HELP_METADATA));
+    """)
+    copy_fields = (
+        "label",
+        "short_description",
+        "purpose",
+        "effect_or_scope",
+        "prerequisites",
+        "risk_and_caveats",
+        "status_meanings",
+    )
+    dup_punct = re.compile(r"(\.。|。\.|。。|\.\.|、。|。、|、、)")
+
+    ascii_only_ja_labels: list[str] = []
+    ascii_only_ja_descriptions: list[str] = []
+    punct_issues: list[str] = []
+
+    for help_id, entry in sorted(metadata.items()):
+        ja = entry["locales"]["ja"]
+        if ja["label"].isascii():
+            ascii_only_ja_labels.append(f"{help_id}: {ja['label']!r}")
+        if ja["short_description"].isascii():
+            ascii_only_ja_descriptions.append(f"{help_id}: {ja['short_description']!r}")
+        for lang in ("ja", "en"):
+            loc = entry["locales"][lang]
+            for field in copy_fields:
+                text = str(loc.get(field, ""))
+                if dup_punct.search(text):
+                    punct_issues.append(f"{help_id}.{lang}.{field}: {text!r}")
+
+    assert ascii_only_ja_labels == [], f"ASCII-only ja labels found: {ascii_only_ja_labels}"
+    assert ascii_only_ja_descriptions == [], f"ASCII-only ja short_description found: {ascii_only_ja_descriptions}"
+    assert punct_issues == [], f"Duplicate punctuation found: {punct_issues}"
+
+

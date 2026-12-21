@@ -7004,7 +7004,8 @@ function _syncFindingRovingTabindex(panel, preferredCard) {
   return target;
 }
 
-function addFinding(data) {
+function addFinding(data, opts) {
+  const syncTabindex = !opts || opts.syncTabindex !== false;
   // 重複抑止: 再接続/履歴再送で同じ finding が二重にカード化されるのを防ぐ。
   const key = findingKey(data);
   if (state.findingKeys.has(key)) return false;
@@ -7128,7 +7129,9 @@ function addFinding(data) {
     }
     panel.removeChild(removed);
   }
-  _syncFindingRovingTabindex(panel);
+  if (syncTabindex) {
+    _syncFindingRovingTabindex(panel);
+  }
   return true;
 }
 
@@ -7161,7 +7164,9 @@ function replaceFindings(findings) {
     }
     return;
   }
-  findings.slice().reverse().forEach(addFinding);
+  for (const item of findings.slice().reverse()) {
+    addFinding(item, { syncTabindex: false });
+  }
   const preferredCard = focusedKey ? state.findingCards.get(focusedKey) : null;
   if (wasFocusedCard) {
     const visibleCards = [...panel.querySelectorAll('.finding-card')].filter(c => c.style.display !== 'none');
