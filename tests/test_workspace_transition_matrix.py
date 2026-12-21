@@ -1306,6 +1306,7 @@ def test_llm_disabled_all_12_transitions_basic_ops_and_readonly_copilot(
     if "advisor" in msg_body:
         assert msg_body["advisor"]["read_only"] is True
         assert msg_body["advisor"]["target_network_allowed"] is False
+    assert counter.socket_attempts == 0
     assert counter.snapshot() == (0, {})
 
 
