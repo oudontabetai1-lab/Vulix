@@ -18,7 +18,7 @@ from collections import Counter
 import copy
 import http.client
 import ipaddress
-import socket
+import sys
 import json
 from pathlib import Path
 import shutil
@@ -102,6 +102,29 @@ class _CountingTargetTransport:
         return after_total - before_total, route_delta
 
 
+_active_socket_counter = None
+
+
+def _socket_audit_guard(event, args):
+    counter = _active_socket_counter
+    if event != "socket.connect" or counter is None:
+        return
+    _sock, address = args
+    if not isinstance(address, tuple):
+        return
+    try:
+        loopback = ipaddress.ip_address(address[0]).is_loopback
+    except ValueError:
+        loopback = address[0] == "localhost"
+    if not loopback:
+        with counter._lock:
+            counter.socket_attempts += 1
+        raise ConnectionRefusedError("blocked external socket connection")
+
+
+sys.addaudithook(_socket_audit_guard)
+
+
 class _AsyncGatedCountingTransport(httpx.AsyncBaseTransport):
     """イベントループを塞がずに探索リクエストを保留・計測する非同期カウント Transport。"""
 
@@ -137,31 +160,7 @@ def _install_outbound_http_counter(
     httpx.HTTPTransport / AsyncHTTPTransport のフックに干渉せず対象送信のみを厳密計測できる。
     """
 
-    original_connect = socket.socket.connect
-    original_create = socket.create_connection
-
-    def check_address(address):
-        if not isinstance(address, tuple):
-            return
-        try:
-            loopback = ipaddress.ip_address(address[0]).is_loopback
-        except ValueError:
-            loopback = address[0] == "localhost"
-        if not loopback:
-            with counter._lock:
-                counter.socket_attempts += 1
-            raise ConnectionRefusedError("blocked external socket connection")
-
-    def guarded_connect(sock, address):
-        check_address(address)
-        return original_connect(sock, address)
-
-    def guarded_create(address, *args, **kwargs):
-        check_address(address)
-        return original_create(address, *args, **kwargs)
-
-    monkeypatch.setattr(socket.socket, "connect", guarded_connect)
-    monkeypatch.setattr(socket, "create_connection", guarded_create)
+    monkeypatch.setattr(sys.modules[__name__], "_active_socket_counter", counter)
 
     def _sync_handle(self, request: httpx.Request) -> httpx.Response:
         return counter.handler(request)
@@ -1587,16 +1586,15 @@ def test_stop_hook_reason_privacy_and_length(tmp_path, monkeypatch, raises, sens
             assert reason.endswith(message)
 
 
-@pytest.mark.parametrize("api", ["connect", "create_connection"])
-def test_socket_counter_blocks_external_and_preserves_loopback(monkeypatch, api):
+def test_socket_counter_blocks_external_and_preserves_loopback(monkeypatch):
     counter = _CountingTargetTransport()
-    monkeypatch.setattr(socket.socket, "connect", lambda *args: None)
-    monkeypatch.setattr(socket, "create_connection", lambda *args, **kwargs: None)
-    _install_outbound_http_counter(monkeypatch, counter)
-    with socket.socket() as sock:
-        connect = sock.connect if api == "connect" else socket.create_connection
-        connect(("127.0.0.1", 80))
+    with monkeypatch.context() as scope:
+        _install_outbound_http_counter(scope, counter)
+        sys.audit("socket.connect", None, ("127.0.0.1", 80))
+        sys.audit("socket.connect", None, "local-socket")
         assert counter.socket_attempts == 0
         with pytest.raises(ConnectionRefusedError):
-            connect(("192.0.2.1", 80))
+            sys.audit("socket.connect", None, ("192.0.2.1", 80))
         assert counter.socket_attempts == 1
+    sys.audit("socket.connect", None, ("192.0.2.1", 80))
+    assert counter.socket_attempts == 1
