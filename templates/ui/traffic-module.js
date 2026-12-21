@@ -789,8 +789,14 @@
       let renderedCount = 0;
       let loadMoreTr = null;
 
-      function syncTrafficRoving(targetRow) {
+      function getRovingRows() {
         const allRows = Array.from(tbody.querySelectorAll('.traffic-row'));
+        if (loadMoreTr && loadMoreTr.parentNode) allRows.push(loadMoreTr);
+        return allRows;
+      }
+
+      function syncTrafficRoving(targetRow) {
+        const allRows = getRovingRows();
         allRows.forEach((r) => { r.tabIndex = -1; });
         const target = (targetRow && allRows.includes(targetRow)) ? targetRow : (allRows[0] || null);
         if (target) target.tabIndex = 0;
@@ -891,21 +897,17 @@
             syncTrafficRoving(tr);
           } else if (evt.key === 'ArrowDown' || evt.key === 'ArrowUp' || evt.key === 'Home' || evt.key === 'End') {
             evt.preventDefault();
-            const allRows = Array.from(tbody.querySelectorAll('.traffic-row'));
+            const allRows = getRovingRows();
             const idx = allRows.indexOf(tr);
             if (idx >= 0) {
-              if (evt.key === 'ArrowDown' && idx === allRows.length - 1 && loadMoreTr && loadMoreTr.parentNode) {
-                if (typeof loadMoreTr.focus === 'function') loadMoreTr.focus();
-              } else {
-                let next = null;
-                if (evt.key === 'ArrowDown') next = allRows[idx + 1];
-                else if (evt.key === 'ArrowUp') next = allRows[idx - 1];
-                else if (evt.key === 'Home') next = allRows[0];
-                else if (evt.key === 'End') next = allRows[allRows.length - 1];
-                if (next) {
-                  syncTrafficRoving(next);
-                  if (typeof next.focus === 'function') next.focus();
-                }
+              let next = null;
+              if (evt.key === 'ArrowDown') next = allRows[idx + 1];
+              else if (evt.key === 'ArrowUp') next = allRows[idx - 1];
+              else if (evt.key === 'Home') next = allRows[0];
+              else if (evt.key === 'End') next = allRows[allRows.length - 1];
+              if (next) {
+                syncTrafficRoving(next);
+                if (typeof next.focus === 'function') next.focus();
               }
             }
           }
@@ -920,7 +922,7 @@
           const ariaLabel = `さらに読み込む（${filtered.length.toLocaleString()} 件中 ${renderedCount.toLocaleString()} 件を表示中）`;
           if (!loadMoreTr) {
             loadMoreTr = document.createElement('tr');
-            loadMoreTr.tabIndex = 0;
+            loadMoreTr.tabIndex = -1;
             loadMoreTr.setAttribute('role', 'button');
             loadMoreTr.setAttribute('aria-label', ariaLabel);
             const td = document.createElement('td');
@@ -929,12 +931,14 @@
             td.textContent = statusText;
             loadMoreTr.appendChild(td);
             loadMoreTr.addEventListener('click', () => renderChunk(CHUNK_SIZE, true));
+            loadMoreTr.addEventListener('focus', () => syncTrafficRoving(loadMoreTr));
             loadMoreTr.addEventListener('keydown', (evt) => {
               if (evt.key === 'Enter' || evt.key === ' ') {
                 evt.preventDefault();
                 renderChunk(CHUNK_SIZE, true);
-              } else if (evt.key === 'ArrowUp' || evt.key === 'Home') {
+              } else if (evt.key === 'ArrowUp' || evt.key === 'Home' || evt.key === 'End') {
                 evt.preventDefault();
+                if (evt.key === 'End') return;
                 const allRows = Array.from(tbody.querySelectorAll('.traffic-row'));
                 const target = evt.key === 'Home' ? allRows[0] : allRows[allRows.length - 1];
                 if (target) {
