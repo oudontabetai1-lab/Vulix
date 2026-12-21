@@ -1880,6 +1880,7 @@
     }
 
     let currentMode = 'normal';
+    let onSetupModeChangedForProbe = null;
     const fieldMap = {};
     const fieldWrappers = [];
     const fieldsByKey = {};
@@ -2324,24 +2325,43 @@
         return Boolean(el && el.checked);
       };
       const activeModelInputFor = (provider) => {
+        if (currentMode === 'agent') {
+          const ag = byId('agentModel');
+          if (ag) return ag;
+        }
+        if (currentMode === 'hybrid') {
+          const hy = byId('hybridModel');
+          if (hy) return hy;
+        }
         if (provider === 'ollama') return byId('cfgOllamaModel');
         if (provider === 'openai' || provider === 'openai_compatible') return byId('cfgOpenaiModel');
         if (provider === 'gemini') return byId('cfgGeminiModel');
         if (provider === 'claude') return byId('cfgClaudeModel');
         return null;
       };
-      const connectionCacheKey = (provider) => {
-        if (provider === 'openai_compatible') return `${provider}::${getControlValue('cfgLlmBaseUrl').trim()}`;
-        if (provider === 'ollama') {
-          const url = (getControlValue('agentOllamaUrl') || getControlValue('hybridOllamaUrl') || 'http://localhost:11434').trim() || 'http://localhost:11434';
-          return `${provider}::${url}`;
+      const getEffectiveLlmConnection = () => {
+        let provider;
+        let ollamaUrl = 'http://localhost:11434';
+        if (currentMode === 'agent') {
+          provider = getControlValue('agentLlm') || getControlValue('cfgLlm') || 'ollama';
+          ollamaUrl = getControlValue('agentOllamaUrl').trim() || 'http://localhost:11434';
+        } else if (currentMode === 'hybrid') {
+          provider = getControlValue('hybridLlm') || getControlValue('cfgLlm') || 'claude';
+          ollamaUrl = getControlValue('hybridOllamaUrl').trim() || 'http://localhost:11434';
+        } else {
+          provider = getControlValue('cfgLlm') || 'ollama';
         }
-        return `${provider}::`;
+        const openaiBaseUrl = provider === 'openai_compatible' ? getControlValue('cfgLlmBaseUrl').trim() : '';
+        return { mode: currentMode, provider, ollamaUrl, openaiBaseUrl };
+      };
+      const connectionCacheKey = (conn) => {
+        const c = conn || getEffectiveLlmConnection();
+        if (c.provider === 'openai_compatible') return `${c.mode}::${c.provider}::${c.openaiBaseUrl}`;
+        if (c.provider === 'ollama') return `${c.mode}::${c.provider}::${c.ollamaUrl}`;
+        return `${c.mode}::${c.provider}::`;
       };
       const buildLlmProbePayload = () => {
-        const provider = getControlValue('cfgLlm') || 'ollama';
-        const ollamaUrl = (getControlValue('agentOllamaUrl') || getControlValue('hybridOllamaUrl') || 'http://localhost:11434').trim() || 'http://localhost:11434';
-        const openaiBaseUrl = provider === 'openai_compatible' ? getControlValue('cfgLlmBaseUrl').trim() : '';
+        const { provider, ollamaUrl, openaiBaseUrl } = getEffectiveLlmConnection();
         const sendPolicy = getControlValue('cfgLlmSendPolicy') || 'local_only';
         const allowExternal = getCheckboxValue('cfgAllowExternalLlm');
         const rawAllowed = getControlValue('cfgAllowedLlmEndpoints').trim();
@@ -2442,7 +2462,7 @@
       probeBox.appendChild(candidatesBox);
       aiPanel.appendChild(probeBox);
 
-      ['cfgOllamaModel', 'cfgOpenaiModel'].forEach((id) => {
+      ['cfgOllamaModel', 'cfgOpenaiModel', 'agentModel', 'hybridModel'].forEach((id) => {
         const inp = byId(id);
         if (inp && typeof inp.setAttribute === 'function') {
           inp.setAttribute('list', 'setupLlmModelsDatalist');
@@ -2452,33 +2472,50 @@
       const formatPolicyGuidance = (reason) => {
         const r = String(reason || '');
         if (isEn()) {
+          if (r === 'invalid_endpoint_scheme' || r === 'invalid_endpoint') {
+            return 'Blocked: invalid endpoint URL or scheme (must use http or https). Check the base URL format.';
+          }
+          const serverHint = 'Update server-side settings (config/wscan.yaml llm.send_policy / llm.allow_external_llm / llm.allowed_endpoints, or serve CLI flags --llm-send-policy / --allow-external-llm / --allowed-llm-endpoints) and restart; form values alone cannot widen permissions.';
           if (r === 'external_blocked_local_only') {
-            return 'Blocked by egress policy (protection, not a failure). To allow external LLM requests, set llm_send_policy to external_explicit and enable allow_external_llm.';
+            return `Blocked by egress policy (protection, not a failure; local_only). ${serverHint}`;
           }
           if (r === 'external_llm_not_enabled') {
-            return 'Blocked by egress policy (protection, not a failure). Enable allow_external_llm to permit external requests.';
+            return `Blocked by egress policy (protection, not a failure; external LLM not enabled). ${serverHint}`;
           }
           if (r === 'endpoint_not_allowed') {
-            return 'Blocked by egress policy (protection, not a failure). Add this destination to allowed_llm_endpoints.';
+            return `Blocked by egress policy (protection, not a failure; endpoint not in allowlist). ${serverHint}`;
           }
           if (r === 'policy_disabled') {
-            return 'Blocked by egress policy (protection, not a failure). llm_send_policy is currently disabled.';
+            return `Blocked by egress policy (protection, not a failure; send_policy is disabled). ${serverHint}`;
           }
-          return `Blocked by egress policy (protection, not a failure; reason: ${r || 'policy'}). Check llm_send_policy, allow_external_llm, and allowed_llm_endpoints.`;
+          return `Blocked by egress policy (protection, not a failure; reason: ${r || 'policy'}). ${serverHint}`;
         }
+        if (r === 'invalid_endpoint_scheme' || r === 'invalid_endpoint') {
+          return 'URL の形式またはスキーム（http/https）が不正なため送信を止めました。正しいベース URL を入力してください。';
+        }
+        const serverHintJa = 'サーバー側設定（config/wscan.yaml の llm.send_policy / llm.allow_external_llm / llm.allowed_endpoints、または serve 起動オプション --llm-send-policy / --allow-external-llm / --allowed-llm-endpoints）を変更して再起動してください。フォームの値では許可範囲を広げられません。';
         if (r === 'external_blocked_local_only') {
-          return 'ポリシーにより送信を保護・停止しました（失敗ではありません）。外部 LLM を使うには「LLM 送信ポリシー (llm_send_policy)」を external_explicit にし、「外部 LLM を明示許可 (allow_external_llm)」を有効にしてください。';
+          return `ポリシーにより送信を保護・停止しました（失敗ではありません、local_only）。${serverHintJa}`;
         }
         if (r === 'external_llm_not_enabled') {
-          return 'ポリシーにより送信を保護・停止しました（失敗ではありません）。「外部 LLM を明示許可 (allow_external_llm)」を有効にしてください。';
+          return `ポリシーにより送信を保護・停止しました（失敗ではありません、外部 LLM 未許可）。${serverHintJa}`;
         }
         if (r === 'endpoint_not_allowed') {
-          return 'ポリシーにより送信を保護・停止しました（失敗ではありません）。送信先を「許可 LLM エンドポイント (allowed_llm_endpoints)」へ追加してください。';
+          return `ポリシーにより送信を保護・停止しました（失敗ではありません、許可エンドポイント外）。${serverHintJa}`;
         }
         if (r === 'policy_disabled') {
-          return 'ポリシーにより送信を保護・停止しました（失敗ではありません）。「LLM 送信ポリシー (llm_send_policy)」が disabled です。';
+          return `ポリシーにより送信を保護・停止しました（失敗ではありません、send_policy=disabled）。${serverHintJa}`;
         }
-        return `ポリシーにより送信を保護・停止しました（失敗ではありません、理由: ${r || 'policy'}）。llm_send_policy・allow_external_llm・allowed_llm_endpoints の設定を確認してください。`;
+        return `ポリシーにより送信を保護・停止しました（失敗ではありません、理由: ${r || 'policy'}）。${serverHintJa}`;
+      };
+
+      const formatUpstreamError = (prefixJa, prefixEn, status, data) => {
+        const parts = [];
+        if (data && data.status_code) parts.push(`HTTP ${data.status_code}`);
+        else if (status) parts.push(`HTTP ${status}`);
+        if (data && (data.reason || data.error)) parts.push(String(data.reason || data.error));
+        const detail = parts.length ? parts.join(' / ') : 'network_error';
+        return isEn() ? `${prefixEn} (${detail}).` : `${prefixJa}（${detail}）。`;
       };
 
       const setStatusBox = (el, state, text) => {
@@ -2489,14 +2526,14 @@
       };
 
       const updateMissingModelWarning = () => {
-        const provider = getControlValue('cfgLlm') || 'ollama';
-        const key = connectionCacheKey(provider);
+        const conn = getEffectiveLlmConnection();
+        const key = connectionCacheKey(conn);
         if (!activeFetchedModels || activeFetchedKey !== key || activeFetchedModels.length === 0) {
           modelWarning.hidden = true;
           modelWarning.textContent = '';
           return;
         }
-        const inp = activeModelInputFor(provider);
+        const inp = activeModelInputFor(conn.provider);
         const current = inp && typeof inp.value === 'string' ? inp.value.trim() : '';
         if (current && !activeFetchedModels.includes(current)) {
           modelWarning.textContent = isEn()
@@ -2521,7 +2558,7 @@
           chip.className = 'setup-llm-model-chip';
           chip.textContent = modelName;
           chip.addEventListener('click', () => {
-            const provider = getControlValue('cfgLlm') || 'ollama';
+            const { provider } = getEffectiveLlmConnection();
             const inp = activeModelInputFor(provider);
             if (inp) {
               inp.value = modelName;
@@ -2552,7 +2589,7 @@
       };
 
       const syncProbeControlsForProvider = () => {
-        const provider = getControlValue('cfgLlm') || 'ollama';
+        const { provider } = getEffectiveLlmConnection();
         const en = isEn();
         testBtn.textContent = en ? 'Test connection' : '接続テスト';
         fetchBtn.textContent = en ? 'Fetch models' : 'モデル一覧を取得';
@@ -2579,6 +2616,7 @@
       };
 
       const applyFetchedModels = (key, models) => {
+        if (connectionCacheKey() !== key) return;
         activeFetchedKey = key;
         activeFetchedModels = models;
         if (typeof datalist.replaceChildren === 'function') datalist.replaceChildren();
@@ -2618,16 +2656,28 @@
 
       testBtn.addEventListener('click', async () => {
         if (llmTestInFlight) return;
-        const provider = getControlValue('cfgLlm') || 'ollama';
-        if (provider === 'none') return;
+        const conn = getEffectiveLlmConnection();
+        if (conn.provider === 'none') return;
+        const reqKey = connectionCacheKey(conn);
         llmTestInFlight = true;
         syncProbeControlsForProvider();
         setStatusBox(testStatus, 'loading', isEn() ? 'Testing connection...' : '接続テスト中...');
         try {
           const { status, data } = await postProbeJson('/api/v1/settings/llm/test', buildLlmProbePayload());
+          if (connectionCacheKey() !== reqKey) return;
           if (status === 200 && data && data.ok) {
-            const dest = data.destination || provider;
-            setStatusBox(testStatus, 'ok', isEn() ? `Connection succeeded (${dest}).` : `接続成功（${dest}）。`);
+            if (data.reason === 'api_key_configured') {
+              setStatusBox(
+                testStatus,
+                'ok',
+                isEn()
+                  ? `API key is configured on the server for ${conn.provider} (live endpoint connectivity not verified).`
+                  : `サーバー側に API キーが設定済みです（${conn.provider}、実通信は未確認）。`
+              );
+            } else {
+              const dest = data.destination || conn.provider;
+              setStatusBox(testStatus, 'ok', isEn() ? `Connection succeeded (${dest}).` : `接続成功（${dest}）。`);
+            }
           } else if (status === 403) {
             setStatusBox(testStatus, 'policy', formatPolicyGuidance(data && data.reason));
           } else if (status === 400 && data && data.reason === 'missing_api_key') {
@@ -2639,22 +2689,23 @@
                 : 'API キーが未設定です（環境変数を確認してください。画面には入力しません）。'
             );
           } else {
-            const detail = (data && (data.reason || data.error)) || (status ? `HTTP ${status}` : 'network_error');
             setStatusBox(
               testStatus,
               'error',
-              isEn()
-                ? `Endpoint unreachable or upstream error (${detail}).`
-                : `接続先に到達できないか上流エラーが発生しました（${detail}）。`
+              formatUpstreamError('接続先に到達できないか上流エラーが発生しました', 'Endpoint unreachable or upstream error', status, data)
             );
           }
         } catch (err) {
+          if (connectionCacheKey() !== reqKey) return;
           setStatusBox(
             testStatus,
             'error',
-            isEn()
-              ? `Endpoint unreachable or upstream error (${err && err.message ? err.message : 'network_error'}).`
-              : `接続先に到達できないか上流エラーが発生しました（${err && err.message ? err.message : 'network_error'}）。`
+            formatUpstreamError(
+              '接続先に到達できないか上流エラーが発生しました',
+              'Endpoint unreachable or upstream error',
+              0,
+              { reason: err && err.message ? err.message : 'network_error' }
+            )
           );
         } finally {
           llmTestInFlight = false;
@@ -2664,18 +2715,19 @@
 
       fetchBtn.addEventListener('click', async () => {
         if (llmModelsInFlight) return;
-        const provider = getControlValue('cfgLlm') || 'ollama';
-        if (!DISCOVERY_SUPPORTED.has(provider)) return;
-        const key = connectionCacheKey(provider);
+        const conn = getEffectiveLlmConnection();
+        if (!DISCOVERY_SUPPORTED.has(conn.provider)) return;
+        const reqKey = connectionCacheKey(conn);
         llmModelsInFlight = true;
         syncProbeControlsForProvider();
         setStatusBox(modelsStatus, 'loading', isEn() ? 'Fetching models...' : 'モデル一覧を取得中...');
         try {
           const { status, data } = await postProbeJson('/api/v1/settings/llm/models', buildLlmProbePayload());
+          if (connectionCacheKey() !== reqKey) return;
           if (status === 200 && data && data.ok && Array.isArray(data.models)) {
             const models = data.models.map((m) => String(m)).filter(Boolean);
-            llmModelsCache.set(key, models);
-            applyFetchedModels(key, models);
+            llmModelsCache.set(reqKey, models);
+            applyFetchedModels(reqKey, models);
             setStatusBox(
               modelsStatus,
               'ok',
@@ -2695,23 +2747,24 @@
             );
           } else {
             invalidateDisplayedModels();
-            const detail = (data && (data.reason || data.error)) || (status ? `HTTP ${status}` : 'network_error');
             setStatusBox(
               modelsStatus,
               'error',
-              isEn()
-                ? `Failed to fetch models (${detail}).`
-                : `モデル一覧の取得に失敗しました（${detail}）。`
+              formatUpstreamError('モデル一覧の取得に失敗しました', 'Failed to fetch models', status, data)
             );
           }
         } catch (err) {
+          if (connectionCacheKey() !== reqKey) return;
           invalidateDisplayedModels();
           setStatusBox(
             modelsStatus,
             'error',
-            isEn()
-              ? `Failed to fetch models (${err && err.message ? err.message : 'network_error'}).`
-              : `モデル一覧の取得に失敗しました（${err && err.message ? err.message : 'network_error'}）。`
+            formatUpstreamError(
+              'モデル一覧の取得に失敗しました',
+              'Failed to fetch models',
+              0,
+              { reason: err && err.message ? err.message : 'network_error' }
+            )
           );
         } finally {
           llmModelsInFlight = false;
@@ -2720,19 +2773,28 @@
       });
 
       const onConnectionChanged = () => {
-        invalidateDisplayedModels();
         testStatus.hidden = true;
         testStatus.textContent = '';
+        const conn = getEffectiveLlmConnection();
+        const key = connectionCacheKey(conn);
+        if (DISCOVERY_SUPPORTED.has(conn.provider) && llmModelsCache.has(key)) {
+          modelsStatus.hidden = true;
+          modelsStatus.textContent = '';
+          applyFetchedModels(key, llmModelsCache.get(key));
+        } else {
+          invalidateDisplayedModels();
+        }
         syncProbeControlsForProvider();
       };
-      ['cfgLlm', 'cfgLlmBaseUrl', 'agentOllamaUrl', 'hybridOllamaUrl'].forEach((id) => {
+      onSetupModeChangedForProbe = onConnectionChanged;
+      ['cfgLlm', 'cfgLlmBaseUrl', 'agentLlm', 'hybridLlm', 'agentOllamaUrl', 'hybridOllamaUrl'].forEach((id) => {
         const el = byId(id);
         if (el && typeof el.addEventListener === 'function') {
           el.addEventListener('change', onConnectionChanged);
           if (el.tagName === 'INPUT') el.addEventListener('input', onConnectionChanged);
         }
       });
-      ['cfgOllamaModel', 'cfgOpenaiModel'].forEach((id) => {
+      ['cfgOllamaModel', 'cfgOpenaiModel', 'agentModel', 'hybridModel'].forEach((id) => {
         const el = byId(id);
         if (el && typeof el.addEventListener === 'function') {
           el.addEventListener('input', updateMissingModelWarning);
@@ -2998,6 +3060,7 @@
     // ─── Mode Switching Logic ────────────────────────────────────
     function applyMode(mode) {
       currentMode = mode;
+      if (typeof onSetupModeChangedForProbe === 'function') onSetupModeChangedForProbe();
       modes.forEach((m) => {
         const btn = modeButtons[m.id];
         const isSelected = m.id === mode;

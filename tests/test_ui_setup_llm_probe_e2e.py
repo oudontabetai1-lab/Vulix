@@ -77,7 +77,7 @@ def test_setup_llm_connection_test_statuses_and_no_secret_in_payload(ui_harness:
         page.wait_for_function("() => document.querySelector('#setupLlmTestStatus')?.dataset.state === 'ok'")
         assert "接続成功" in status_el.inner_text()
 
-        # 2. 403 Policy blocked (protection, not failure + policy setting guidance)
+        # 2. 403 Policy blocked (protection, not failure + server-side config guidance)
         next_response["status"] = 403
         next_response["body"] = {
             "ok": False,
@@ -91,7 +91,19 @@ def test_setup_llm_connection_test_statuses_and_no_secret_in_payload(ui_harness:
         page.wait_for_function("() => document.querySelector('#setupLlmTestStatus')?.dataset.state === 'policy'")
         policy_text = status_el.inner_text()
         assert "失敗ではありません" in policy_text
-        assert "llm_send_policy" in policy_text or "外部 LLM" in policy_text
+        assert "config/wscan.yaml" in policy_text and "再起動" in policy_text and "広げられません" in policy_text
+
+        # 2b. 403 invalid_endpoint_scheme has specific URL/scheme guidance
+        next_response["status"] = 403
+        next_response["body"] = {
+            "ok": False,
+            "provider": "openai_compatible",
+            "destination": "",
+            "reason": "invalid_endpoint_scheme",
+        }
+        test_btn.click()
+        page.wait_for_function("() => document.querySelector('#setupLlmTestStatus')?.textContent.includes('スキーム')")
+        assert "スキーム" in status_el.inner_text()
 
         # 3. 400 missing_api_key
         next_response["status"] = 400
@@ -105,64 +117,84 @@ def test_setup_llm_connection_test_statuses_and_no_secret_in_payload(ui_harness:
         page.wait_for_function("() => document.querySelector('#setupLlmTestStatus')?.dataset.state === 'missing_key'")
         assert "API キー" in status_el.inner_text()
 
-        # 4. 502 upstream error
+        # 4. 502 upstream error includes upstream status_code (e.g., 401)
         next_response["status"] = 502
         next_response["body"] = {
             "ok": False,
             "provider": "openai_compatible",
             "destination": "https://example.test/v1/models",
-            "reason": "connection_error:ConnectError",
+            "status_code": 401,
         }
         test_btn.click()
         page.wait_for_function("() => document.querySelector('#setupLlmTestStatus')?.dataset.state === 'error'")
-        assert "到達" in status_el.inner_text() or "エラー" in status_el.inner_text()
+        assert "HTTP 401" in status_el.inner_text()
 
-        # Verify no secret / key fields were ever sent in any payload
-        assert len(recorded_payloads) == 4
+        # 5. Claude 200 api_key_configured reports key configured without claiming live connectivity
+        next_response["status"] = 200
+        next_response["body"] = {
+            "ok": True,
+            "provider": "claude",
+            "destination": "https://api.anthropic.com/v1/messages",
+            "reason": "api_key_configured",
+        }
+        page.locator("#cfgLlm").select_option("claude")
+        test_btn.click()
+        page.wait_for_function("() => document.querySelector('#setupLlmTestStatus')?.dataset.state === 'ok'")
+        assert "実通信は未確認" in status_el.inner_text()
+
+        # Verify no secret / key fields or dummy secret values ever appeared in payloads, DOM, console, or storage
+        dummy_secret = "sk-dummy-secret-9999"
+        assert len(recorded_payloads) == 6
         for payload in recorded_payloads:
+            serialized = json.dumps(payload)
+            assert dummy_secret not in serialized
             for k in payload.keys():
                 assert not any(tok in k.lower() for tok in ("key", "secret", "token", "password", "auth")), (
                     f"Secret-like key sent in payload: {payload}"
                 )
+        assert dummy_secret not in page.locator("#setupPanel-ai").inner_text()
+        assert dummy_secret not in page.evaluate("() => JSON.stringify(localStorage) + JSON.stringify(sessionStorage)")
+        assert all(dummy_secret not in err for err in ui_harness.get_errors(page))
         _assert_no_unexpected_errors(ui_harness, page)
     finally:
         page.close()
 
 
 def test_setup_llm_double_click_sends_single_request(ui_harness: UIHarness):
-    """Double-clicking the connection test button while in-flight sends only 1 POST request."""
+    """Low4: Two synchronous click dispatches while in-flight send only 1 POST (tests in-flight guard directly)."""
     require_browser()
     page = ui_harness.new_page(**STANDARD_VIEWPORTS[1280])
     page.route_web_socket("**/ws", lambda ws: None)
-
-    call_count = 0
-    gate = threading.Event()
-
-    def handle_test(route):
-        nonlocal call_count
-        call_count += 1
-        gate.wait(timeout=1.0)
-        route.fulfill(
-            status=200,
-            content_type="application/json",
-            body=json.dumps({"ok": True, "provider": "ollama", "destination": "http://localhost:11434/api/tags", "status_code": 200}),
-        )
-
-    page.route("**/api/v1/settings/llm/test", handle_test)
     try:
         _open_setup_ai_tab(page, ui_harness.server_url, lang="ja")
         page.locator("#cfgLlm").select_option("ollama")
-        page.evaluate("""() => {
+        sent_count = page.evaluate("""async () => {
+            let count = 0;
+            let resolveFetch;
+            const origFetch = window.fetch.bind(window);
+            window.fetch = (url, opts) => {
+                if (typeof url === 'string' && url.includes('/api/v1/settings/llm/test')) {
+                    count++;
+                    return new Promise((resolve) => { resolveFetch = resolve; });
+                }
+                return origFetch(url, opts);
+            };
             const btn = document.getElementById('setupLlmTestBtn');
-            btn.click();
-            btn.click();
+            // Dispatch two synchronous click events bypassing disabled attribute to verify llmTestInFlight guard
+            btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+            btn.disabled = false;
+            btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+            resolveFetch({
+                status: 200,
+                json: async () => ({ ok: true, provider: 'ollama', destination: 'http://localhost:11434/api/tags', status_code: 200 }),
+            });
+            await new Promise((r) => setTimeout(r, 20));
+            return count;
         }""")
-        gate.set()
+        assert sent_count == 1, f"Expected 1 in-flight request on synchronous double dispatch, got {sent_count}"
         page.wait_for_function("() => document.querySelector('#setupLlmTestStatus')?.dataset.state === 'ok'")
-        assert call_count == 1, f"Expected 1 in-flight request on double click, got {call_count}"
         ui_harness.assert_no_errors(page)
     finally:
-        gate.set()
         page.close()
 
 
@@ -248,12 +280,46 @@ def test_setup_llm_model_discovery_filter_cache_isolation_warning_and_unsupporte
         beta_chips = page.locator("#setupLlmModelCandidates .setup-llm-model-chip").all_inner_texts()
         assert beta_chips == ["beta-mini", "beta-pro"]
 
+        # 5b. Low1: Switching back to alpha restores alpha's memory-cached models WITHOUT re-fetching
+        calls_before_switch_back = len(fetch_calls)
+        page.locator("#cfgLlmBaseUrl").fill("https://alpha.example.test/v1")
+        restored_chips = page.locator("#setupLlmModelCandidates .setup-llm-model-chip").all_inner_texts()
+        assert restored_chips == ["alpha-fast", "alpha-smart", "shared-model"]
+        assert len(fetch_calls) == calls_before_switch_back
+
+        # 5c. Low4: /models 403 policy and 400 missing_api_key status handling
+        page.unroute("**/api/v1/settings/llm/models")
+        page.route(
+            "**/api/v1/settings/llm/models",
+            lambda route: route.fulfill(
+                status=403,
+                content_type="application/json",
+                body=json.dumps({"ok": False, "models": [], "reason": "endpoint_not_allowed"}),
+            ),
+        )
+        fetch_btn.click()
+        page.wait_for_function("() => document.querySelector('#setupLlmModelsStatus')?.dataset.state === 'policy'")
+        assert "config/wscan.yaml" in page.locator("#setupLlmModelsStatus").inner_text()
+
+        page.unroute("**/api/v1/settings/llm/models")
+        page.route(
+            "**/api/v1/settings/llm/models",
+            lambda route: route.fulfill(
+                status=400,
+                content_type="application/json",
+                body=json.dumps({"ok": False, "models": [], "reason": "missing_api_key"}),
+            ),
+        )
+        fetch_btn.click()
+        page.wait_for_function("() => document.querySelector('#setupLlmModelsStatus')?.dataset.state === 'missing_key'")
+        assert "API キー" in page.locator("#setupLlmModelsStatus").inner_text()
+
         # 6. localStorage must NOT contain fetched model lists or secret keys
         storage_dump = page.evaluate("() => JSON.stringify(localStorage)")
         for forbidden in ("alpha-fast", "alpha-smart", "beta-mini", "beta-pro"):
             assert forbidden not in storage_dump, f"Fetched model leaked into localStorage: {forbidden}"
 
-        ui_harness.assert_no_errors(page)
+        _assert_no_unexpected_errors(ui_harness, page)
     finally:
         page.close()
 
@@ -286,5 +352,60 @@ def test_setup_llm_probe_i18n_and_narrow_viewports(ui_harness: UIHarness, lang: 
             assert "policy" in status_text.lower()
         ui_harness.assert_no_horizontal_overflow(page)
         _assert_no_unexpected_errors(ui_harness, page)
+    finally:
+        page.close()
+
+
+def test_setup_llm_stale_response_discarded_when_connection_changes(ui_harness: UIHarness):
+    """Med1: Delayed /models and /test responses for alpha must be discarded if base URL changes to beta before arrival."""
+    require_browser()
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1280])
+    page.route_web_socket("**/ws", lambda ws: None)
+    try:
+        _open_setup_ai_tab(page, ui_harness.server_url, lang="ja")
+        page.evaluate("""() => {
+            window.__pendingProbes = {};
+            const origFetch = window.fetch.bind(window);
+            window.fetch = (url, opts) => {
+                if (typeof url === 'string' && (url.includes('/api/v1/settings/llm/models') || url.includes('/api/v1/settings/llm/test'))) {
+                    return new Promise((resolve) => {
+                        window.__pendingProbes[url] = resolve;
+                    });
+                }
+                return origFetch(url, opts);
+            };
+        }""")
+        page.locator("#cfgLlm").select_option("openai_compatible")
+        page.locator("#cfgLlmBaseUrl").fill("https://alpha.example.test/v1")
+
+        # Start both delayed probes for alpha
+        page.locator("#setupLlmFetchModelsBtn").click()
+        page.locator("#setupLlmTestBtn").click()
+        page.wait_for_function(
+            "() => Boolean(window.__pendingProbes['/api/v1/settings/llm/models'] && window.__pendingProbes['/api/v1/settings/llm/test'])"
+        )
+
+        # User switches base URL to beta while alpha responses are still in flight
+        page.locator("#cfgLlmBaseUrl").fill("https://beta.example.test/v1")
+
+        # Resolve stale alpha responses now that the form points to beta
+        page.evaluate("""() => {
+            window.__pendingProbes['/api/v1/settings/llm/models']({
+                status: 200,
+                json: async () => ({ ok: true, models: ['alpha-stale-1', 'alpha-stale-2'], destination: 'https://alpha.example.test/v1/models' }),
+            });
+            window.__pendingProbes['/api/v1/settings/llm/test']({
+                status: 200,
+                json: async () => ({ ok: true, provider: 'openai_compatible', destination: 'https://alpha.example.test/v1/models', status_code: 200 }),
+            });
+        }""")
+        page.wait_for_function("() => !document.getElementById('setupLlmFetchModelsBtn').disabled && !document.getElementById('setupLlmTestBtn').disabled")
+
+        # Stale alpha models and test result must NOT be rendered for beta
+        assert page.locator("#setupLlmModelCandidates .setup-llm-model-chip:visible").count() == 0
+        assert page.evaluate("() => document.querySelectorAll('#setupLlmModelsDatalist option').length") == 0
+        assert not page.locator("#setupLlmTestStatus").is_visible()
+        assert not page.locator("#setupLlmModelsStatus").is_visible()
+        ui_harness.assert_no_errors(page)
     finally:
         page.close()
