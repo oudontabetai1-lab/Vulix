@@ -1291,3 +1291,92 @@
 @media (max-width: 900px) {
   .kt-split-view { grid-template-columns: 1fr; }
 }
+
+/* Setup LLM Connection Test & Model Discovery */
+.setup-llm-probe {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface2);
+  box-sizing: border-box;
+  max-width: 100%;
+}
+.setup-llm-probe-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.setup-llm-probe-btn {
+  min-height: 30px;
+  padding: 5px 10px;
+}
+.setup-llm-probe-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.setup-llm-probe-note,
+.setup-llm-probe-status,
+.setup-llm-probe-warning {
+  font-size: 0.78rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.setup-llm-probe-ok { border-color: var(--status-pass-border, #2e7d32); color: var(--status-pass, #86efac); }
+.setup-llm-probe-policy { border-color: var(--status-warning-border, #b45309); color: var(--status-warning, #fcd34d); }
+.setup-llm-probe-missing_key,
+.setup-llm-probe-error { border-color: var(--status-fail-border, #b91c1c); color: var(--critical, #fca5a5); }
+.setup-llm-probe-warning { border-color: var(--status-warning-border, #b45309); color: var(--status-warning, #fcd34d); }
+.setup-llm-model-candidates {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 100%;
+}
+.setup-llm-filter-label {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+.setup-llm-filter-input {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.8rem;
+}
+.setup-llm-model-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 150px;
+  overflow-y: auto;
+}
+.setup-llm-model-chip {
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.76rem;
+  cursor: pointer;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.setup-llm-model-chip:hover,
+.setup-llm-model-chip:focus-visible {
+  border-color: var(--accent);
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}

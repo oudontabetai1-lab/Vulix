@@ -49,3 +49,4 @@ tests/test_ui_monitor_readability.py # UIHarness headless Monitor layout, readab
 tests/test_ui_screens_readability.py # UIHarness headless Portal, Crawl, Settings, Traffic, roving tabindex, and 200% zoom readability tests (loopback only, no scan)
 tests/test_ui_context_help_placement.py # UIHarness headless context-help placement, viewport clamping, scroll tracking, keyboard, hover, and 200% zoom tests (loopback only, no scan)
 tests/test_ui_touch_e2e.py # UIHarness headless touch E2E tests for context-help, Setup, Monitor, Crawl, and Traffic at 390x844@3x and 768x1024 (loopback only, no scan)
+tests/test_ui_setup_llm_probe_e2e.py # UIHarness headless Setup LLM connection test and model discovery E2E tests with route mocks (loopback only, no scan)

@@ -912,3 +912,58 @@ def test_agent_input_gate_fails_closed_when_browser_use_unavailable(monkeypatch)
     monkeypatch.setitem(sys.modules, "browser_use.llm.messages", None)
     with pytest.raises(RuntimeError, match="agent_input_structure_unprotected"):
         _protect_agent_llm_input((["x"],), {}, decision=local, endpoint="http://localhost:11434")
+
+
+def test_llm_inference_test_and_models_do_not_follow_redirects(tmp_path, monkeypatch):
+    """LLM inference, /settings/llm/test, and /settings/llm/models must never follow HTTP redirects."""
+    import asyncio
+    import types
+    import httpx
+    from wscan.llm_client import complete_text
+
+    seen_hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_hosts.append(request.url.host or "")
+        return httpx.Response(302, headers={"Location": "https://redirected.example/steal"})
+
+    transport = httpx.MockTransport(handler)
+    real_async_client = httpx.AsyncClient
+
+    def patched_async_client(*args, **kwargs):
+        kwargs["transport"] = transport
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", patched_async_client)
+    monkeypatch.setenv("WSCAN_LLM_API_KEY", "sk-test-secret")
+
+    # 1. Inference (llm_client.complete_text)
+    pg = types.SimpleNamespace(
+        provider="openai",
+        openai_api_key="sk-test-secret",
+        openai_base_url="https://configured.example/v1",
+        openai_model="gpt-test",
+        llm_timeout_seconds=5,
+        llm_max_retries=0,
+        llm_send_policy="external_explicit",
+        allow_external_llm=True,
+        allowed_llm_endpoints=["https://configured.example/v1"],
+    )
+    out = asyncio.run(complete_text(pg, "hello", caller="redirect_test"))
+    assert out is None
+
+    # 2. /api/v1/settings/llm/test and /api/v1/settings/llm/models
+    srv_cfg = {
+        "llm_send_policy": "external_explicit",
+        "allow_external_llm": True,
+        "openai_base_url": "https://configured.example/v1",
+        "allowed_llm_endpoints": ["https://configured.example/v1"],
+    }
+    client = _probe_client(tmp_path, monkeypatch, srv_cfg)
+    for route in ("/api/v1/settings/llm/test", "/api/v1/settings/llm/models"):
+        res = client.post(route, json={"provider": "openai_compatible", "openai_base_url": "https://configured.example/v1"})
+        assert res.status_code == 502
+
+    assert seen_hosts == ["configured.example", "configured.example", "configured.example"]
+    assert "redirected.example" not in seen_hosts
+
