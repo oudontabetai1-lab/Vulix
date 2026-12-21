@@ -4475,7 +4475,7 @@ class AgentBrowserScanner:
             try:
                 self._pending_step_record = self._harness.record_step(
                     episode_id=self._active_episode_id,
-                    local_step=self._step_count,
+                    local_step=self._pending_step_number,
                     url=current_url,
                     proposed_actions=planned_actions,
                     # callback は action 実行前。許可済み proposal としてのみ残し、

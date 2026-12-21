@@ -46,6 +46,7 @@ stdlib_imports:
 - difflib
 - email
 - enum
+- errno
 - fnmatch
 - functools
 - gzip
@@ -74,6 +75,7 @@ stdlib_imports:
 - shutil
 - socket
 - ssl
+- stat
 - statistics
 - subprocess
 - string
@@ -249,7 +251,10 @@ import_sources:
   cv2:
   - wscan/totp.py
   fastapi:
+  - wscan/advisor_api.py
+  - wscan/assessment_memory_api.py
   - wscan/monitor.py
+  - wscan/workspace_api.py
   httpx:
   - main.py
   - wscan/adaptive_payload.py
@@ -258,14 +263,17 @@ import_sources:
   - wscan/benchmark_runner.py
   - wscan/component_intel.py
   - wscan/engine.py
+  - wscan/exploration_adapters.py
   - wscan/llm_agent_browser.py
   - wscan/llm_client.py
   - wscan/llm_web_tools.py
+  - wscan/monitor.py
   - wscan/notification.py
   - wscan/payload_gen.py
   - wscan/payload_importer.py
   - wscan/preflight.py
   - wscan/request_logger.py
+  - wscan/runtime_scope_guard.py
   - wscan/scanners/base.py
   - wscan/scanners/cache_poisoning.py
   - wscan/scanners/cms.py
@@ -287,8 +295,8 @@ import_sources:
   - wscan/scanners/request_smuggling.py
   - wscan/scanners/transport_security.py
   - wscan/scanners/xxe.py
-  - wscan/runtime_scope_guard.py
   - wscan/waf_detector.py
+  - wscan/workspace_exploration.py
   laya:
   - wscan/laya_client.py
   mcp:
@@ -316,6 +324,7 @@ import_sources:
   - wscan/engine.py
   - wscan/flow_runner.py
   - wscan/llm_agent_browser.py
+  - wscan/llm_privacy.py
   - wscan/notification.py
   - wscan/payload_gen.py
   - wscan/triage.py
@@ -330,6 +339,7 @@ import_sources:
   - wscan/browser.py
   yaml:
   - main.py
+  - wscan/agent_skills.py
   - wscan/api_spec_importer.py
   - wscan/batch_runner.py
   - wscan/benchmark_model.py

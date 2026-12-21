@@ -308,6 +308,7 @@
     let activeTarget = '';
     let backendStatus = {};
     let pendingRaf = 0;
+    let restoreSeq = 0;
     let destroyed = false;
     let dialogReturnFocusEl = null;
     let assessmentSwitchSeq = 0;
@@ -423,43 +424,97 @@
       };
     }
 
+    function cancelPendingRestore() {
+      restoreSeq += 1;
+      if (pendingRaf && typeof win.cancelAnimationFrame === 'function') {
+        win.cancelAnimationFrame(pendingRaf);
+        pendingRaf = 0;
+      }
+    }
+
+    function normalizeRoutePrefix(hash) {
+      return typeof hash === 'string' ? hash.split('?')[0] : '';
+    }
+
     function scheduleRestoreDomState(restored) {
       if (!restored || destroyed) return;
+      cancelPendingRestore();
+      const mySeq = restoreSeq;
       if (draftInput) {
         const shared = memory.getSharedNotes(principalId, assessmentId);
         const nextNote = typeof restored.draft === 'string' && restored.draft ? restored.draft : shared;
         draftInput.value = nextNote || '';
       }
-      const applyScroll = () => {
+
+      const filters = (restored.filters && typeof restored.filters === 'object') ? restored.filters : {};
+      const targetScroll = Number.isFinite(Number(restored.scrollTop))
+        ? Math.max(0, Math.round(Number(restored.scrollTop)))
+        : 0;
+      const filterBindings = [
+        ['findingsSearch', 'findingsSearchInput'],
+        ['trafficSearch', 'trafficSearchInput'],
+        ['crawlSearch', 'crawlSearchInput'],
+      ].filter(([key]) => typeof filters[key] === 'string' && filters[key].length > 0);
+
+      const MAX_RESTORE_FRAMES = 90;
+      const MAX_RESTORE_MS = 2500;
+      const startedAt = Date.now();
+      let attempts = 0;
+      let stableFrames = 0;
+
+      const applyOnce = () => {
         pendingRaf = 0;
-        if (destroyed) return;
-        const scrollEl = getScrollContainer();
-        if (scrollEl && Number.isFinite(restored.scrollTop) && restored.scrollTop > 0) {
-          scrollEl.scrollTop = restored.scrollTop;
-        }
-        const filters = restored.filters || {};
-        const findingsSearch = doc.getElementById('findingsSearchInput');
-        if (findingsSearch && !findingsSearch.closest('[hidden]') && typeof filters.findingsSearch === 'string') {
-          if (findingsSearch.value !== filters.findingsSearch) {
-            findingsSearch.value = filters.findingsSearch;
-            findingsSearch.dispatchEvent(new Event('input', { bubbles: true }));
+        if (destroyed || mySeq !== restoreSeq) return;
+        attempts += 1;
+
+        let allFiltersApplied = true;
+        for (const [key, inputId] of filterBindings) {
+          const el = doc.getElementById(inputId);
+          if (!el || el.closest('[hidden]')) {
+            allFiltersApplied = false;
+            continue;
+          }
+          if (el.value !== filters[key]) {
+            el.value = filters[key];
+            el.dispatchEvent(new Event('input', { bubbles: true }));
           }
         }
-        const trafficSearch = doc.getElementById('trafficSearchInput');
-        if (trafficSearch && !trafficSearch.closest('[hidden]') && typeof filters.trafficSearch === 'string') {
-          if (trafficSearch.value !== filters.trafficSearch) {
-            trafficSearch.value = filters.trafficSearch;
-            trafficSearch.dispatchEvent(new Event('input', { bubbles: true }));
+
+        let scrollReady = targetScroll <= 0;
+        if (targetScroll > 0) {
+          const scrollEl = getScrollContainer();
+          if (scrollEl) {
+            const maxScroll = Math.max(0, (Number(scrollEl.scrollHeight) || 0) - (Number(scrollEl.clientHeight) || 0));
+            if (maxScroll >= targetScroll) {
+              if (Math.abs((Number(scrollEl.scrollTop) || 0) - targetScroll) <= 1) {
+                stableFrames += 1;
+              } else {
+                scrollEl.scrollTop = targetScroll;
+                stableFrames = Math.abs((Number(scrollEl.scrollTop) || 0) - targetScroll) <= 1 ? 1 : 0;
+              }
+              scrollReady = stableFrames >= 3;
+            } else if (maxScroll > 0 && (attempts >= MAX_RESTORE_FRAMES || (Date.now() - startedAt) >= MAX_RESTORE_MS)) {
+              scrollEl.scrollTop = maxScroll;
+              scrollReady = true;
+            } else {
+              stableFrames = 0;
+            }
+          } else {
+            stableFrames = 0;
           }
+        }
+
+        if (allFiltersApplied && scrollReady) return;
+        if (attempts >= MAX_RESTORE_FRAMES || (Date.now() - startedAt) >= MAX_RESTORE_MS) return;
+        if (typeof win.requestAnimationFrame === 'function') {
+          pendingRaf = win.requestAnimationFrame(applyOnce);
         }
       };
+
       if (typeof win.requestAnimationFrame === 'function') {
-        if (pendingRaf && typeof win.cancelAnimationFrame === 'function') {
-          win.cancelAnimationFrame(pendingRaf);
-        }
-        pendingRaf = win.requestAnimationFrame(applyScroll);
+        pendingRaf = win.requestAnimationFrame(applyOnce);
       } else {
-        applyScroll();
+        applyOnce();
       }
     }
 
@@ -765,12 +820,36 @@
         scansInAssessment = Array.isArray(data.scans_in_assessment) ? data.scans_in_assessment.slice() : [];
         migrationSources = Array.isArray(data.migration_sources) ? data.migration_sources.slice() : [];
         migrationRollbackRecord = (data.scope_state && data.scope_state.migration_rollback) || null;
-        if (!userTouchedMode && data.workspace_defaults) {
-          if (WORK_VIEW_ORDER.includes(data.workspace_defaults.default_view)) {
+        if (!userTouchedMode) {
+          const persistedView = data.scope_state && WORK_VIEW_ORDER.includes(data.scope_state.current_view)
+            ? data.scope_state.current_view
+            : null;
+          const persistedAssist = data.scope_state && ASSISTANCE_ORDER.includes(data.scope_state.current_assistance)
+            ? data.scope_state.current_assistance
+            : null;
+          if (persistedView) {
+            currentView = persistedView;
+          } else if (data.workspace_defaults && WORK_VIEW_ORDER.includes(data.workspace_defaults.default_view)) {
             currentView = data.workspace_defaults.default_view;
           }
-          if (ASSISTANCE_ORDER.includes(data.workspace_defaults.default_assistance)) {
+          if (persistedAssist) {
+            currentAssistance = persistedAssist;
+          } else if (data.workspace_defaults && ASSISTANCE_ORDER.includes(data.workspace_defaults.default_assistance)) {
             currentAssistance = data.workspace_defaults.default_assistance;
+          }
+        }
+        if (data.scope_state && data.scope_state.views && typeof data.scope_state.views === 'object') {
+          for (const vid of WORK_VIEW_ORDER) {
+            const sv = data.scope_state.views[vid];
+            if (sv && typeof sv === 'object' && !memory.getViewState(principalId, assessmentId, vid)) {
+              memory.saveViewState(principalId, assessmentId, vid, {
+                routeHash: sv.route_hash || '',
+                selection: sv.selection || {},
+                filters: sv.filters || {},
+                scrollTop: sv.scroll_top || 0,
+                draft: typeof sv.draft === 'string' ? sv.draft : (data.scope_state.shared_notes || ''),
+              });
+            }
           }
         }
         if (data.scope_state && typeof data.scope_state.shared_notes === 'string') {
@@ -787,6 +866,21 @@
         }
         backendStatus = data.backend_status || {};
         renderAll();
+        if (!userTouchedMode) {
+          const persistedForCurrent = memory.getViewState(principalId, assessmentId, currentView);
+          if (persistedForCurrent) {
+            const curHash = (win.location && typeof win.location.hash === 'string') ? win.location.hash : '';
+            const savedHash = persistedForCurrent.routeHash || '';
+            const curPrefix = normalizeRoutePrefix(curHash);
+            const savedPrefix = normalizeRoutePrefix(savedHash);
+            if ((!curHash || curHash === '#/') && savedHash && win.location) {
+              win.location.hash = savedHash;
+            }
+            if (!savedPrefix || !curPrefix || curPrefix === savedPrefix) {
+              scheduleRestoreDomState(persistedForCurrent);
+            }
+          }
+        }
         return data;
       } catch (_) {
         renderAll();
@@ -808,6 +902,7 @@
     }
 
     async function switchAssessment(nextAssessmentId) {
+      cancelPendingRestore();
       const seq = ++assessmentSwitchSeq;
       const prevState = captureCurrentDomState();
       memory.saveViewState(principalId, assessmentId, currentView, prevState);
@@ -1299,6 +1394,30 @@
       });
     }
 
+    addListener(win, 'pagehide', () => {
+      if (destroyed || !userTouchedMode || typeof win.fetch !== 'function') return;
+      const snap = captureCurrentDomState();
+      memory.saveViewState(principalId, assessmentId, currentView, snap);
+      try {
+        win.fetch('/api/v1/workspace/view-state', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          keepalive: true,
+          body: JSON.stringify({
+            assessment_id: assessmentId,
+            view_id: currentView,
+            state: {
+              route_hash: snap.routeHash,
+              selection: snap.selection,
+              filters: snap.filters,
+              scroll_top: snap.scrollTop,
+              draft: snap.draft,
+            },
+          }),
+        }).catch(() => {});
+      } catch (_) {}
+    });
+
     renderAll();
     loadDescriptor();
 
@@ -1362,10 +1481,7 @@
       refresh: loadDescriptor,
       destroy() {
         destroyed = true;
-        if (pendingRaf && typeof win.cancelAnimationFrame === 'function') {
-          win.cancelAnimationFrame(pendingRaf);
-          pendingRaf = 0;
-        }
+        cancelPendingRestore();
         cleanups.forEach((fn) => { try { fn(); } catch (_) {} });
         cleanups.length = 0;
         if (scopeClient && typeof scopeClient.cancelAll === 'function') {

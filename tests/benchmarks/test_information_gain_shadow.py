@@ -86,10 +86,10 @@ def test_mandatory_baseline_always_executes_regardless_of_ig_rank(tmp_path):
 def test_queue_state_to_ig_rank_is_meaningful(tmp_path):
     harness = AgentHarness(tmp_path, _spec(60))
     _seed(harness)
+    harness.record_verification("h-conf", reproduced=True, method="deterministic")
     verifiers = [w for w in harness.state.work_queue if w.role == AgentRole.VERIFIER]
     ranked = information_gain.rank_candidates(harness.information_gain_candidates(verifiers), mandatory_first=False)
     by_target = {w.work_id: w.target for w in verifiers}
-    # 部分的証拠 > 未検証 > 確証済み（確証済みを再 probe しても得る情報は小さい）
     assert [by_target[r.candidate_id] for r in ranked] == ["h-part", "h-new", "h-conf"]
 
 

@@ -37,7 +37,7 @@ def test_nav_groups_structure_and_accessibility_unit():
     for group_key, label_id in groups:
         assert label_id == f"nav-group-{group_key}"
         # Check label element exists
-        label_pattern = rf'<div class="nav-group-label" id="{label_id}">([^<]+)</div>'
+        label_pattern = rf'<div class="nav-group-label" id="{label_id}"[^>]*>([^<]+)</div>'
         match = re.search(label_pattern, content)
         assert match is not None, f"Missing label for group {group_key}"
         assert len(match.group(1).strip()) > 0
@@ -68,7 +68,7 @@ def test_nav_groups_structure_and_accessibility_unit():
         assert re.search(badge_pattern, content, re.DOTALL) is not None, f"Missing count badge in {route} button"
 
     # 4. Verify viewGroupBadge exists in header
-    assert '<span id="viewGroupBadge" class="view-group-badge">概要</span><strong id="viewTitle">' in content
+    assert '<span id="viewGroupBadge" class="view-group-badge">概要</span><strong id="viewTitle" data-context-help="shell.active_scan_context">' in content
 
 
 def test_typography_and_badge_tokens_unit():
@@ -276,6 +276,13 @@ def test_responsive_navigation_and_keyboard_a11y_e2e(ui_harness: UIHarness):
             # Tab through all 10 buttons
             for route in ["history", "setup", "monitor", "findings", "crawl", "traffic", "audit", "agent-skills", "settings"]:
                 page.keyboard.press("Tab")
+                for _ in range(4):
+                    active = page.locator(":focus")
+                    if active.get_attribute("data-route"):
+                        break
+                    assert active.is_visible()
+                    assert active.evaluate("el => el.matches(\".context-help-trigger, .nav-group-toggle\")")
+                    page.keyboard.press("Tab")
                 focused_route = page.evaluate("() => document.activeElement ? document.activeElement.getAttribute('data-route') : null")
                 assert focused_route == route, f"Expected focus on {route}, got {focused_route}"
                 ui_harness.assert_focus_visible(page, f'[data-route="{route}"]')
