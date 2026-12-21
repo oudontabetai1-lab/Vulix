@@ -413,3 +413,112 @@ def test_context_help_popover_clickable_beside_not_applicable_field(ui_harness: 
     finally:
         page.close()
 
+
+def test_context_help_pinned_focuses_close_and_tab_returns_to_trigger(ui_harness: UIHarness):
+    """Pinned popover moves focus to .context-help-close; Tab/Shift+Tab closes and restores focus to trigger; tooltip does not steal focus."""
+    require_browser()
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1280])
+
+    try:
+        _open_route(page, ui_harness.server_url, "#/settings", "#settingsSurface")
+        trigger = page.locator('#settingsSurface [data-context-help-id="settings.secret_scope_and_audit"]')
+        trigger.wait_for(state="visible")
+        trigger.scroll_into_view_if_needed()
+
+        # 1. Focus opens tooltip without stealing focus from trigger
+        trigger.focus()
+        tooltip = page.locator("aside.context-help-popover[role='tooltip']")
+        tooltip.wait_for(state="visible")
+        assert page.evaluate(
+            "() => document.activeElement && document.activeElement.getAttribute('data-context-help-id') === 'settings.secret_scope_and_audit'"
+        ) is True
+
+        # 2. Enter pins dialog and moves focus directly to .context-help-close
+        page.keyboard.press("Enter")
+        popover = page.locator("aside.context-help-popover[role='dialog']")
+        popover.wait_for(state="visible")
+        assert page.evaluate(
+            "() => document.activeElement && document.activeElement.classList.contains('context-help-close')"
+        ) is True
+
+        # 3. Tab from the close button closes the non-modal popover and restores focus to trigger
+        page.keyboard.press("Tab")
+        popover.wait_for(state="detached")
+        assert page.evaluate(
+            "() => document.activeElement && document.activeElement.getAttribute('data-context-help-id') === 'settings.secret_scope_and_audit'"
+        ) is True
+
+        # 4. Click pins dialog -> focus on close button -> Shift+Tab closes and restores focus to trigger
+        trigger.click()
+        popover.wait_for(state="visible")
+        assert page.evaluate(
+            "() => document.activeElement && document.activeElement.classList.contains('context-help-close')"
+        ) is True
+        page.keyboard.press("Shift+Tab")
+        popover.wait_for(state="detached")
+        assert page.evaluate(
+            "() => document.activeElement && document.activeElement.getAttribute('data-context-help-id') === 'settings.secret_scope_and_audit'"
+        ) is True
+
+        # 5. Focusing again opens tooltip and blurring closes it
+        page.evaluate("() => document.activeElement && document.activeElement.blur()")
+        trigger.focus()
+        tooltip.wait_for(state="visible")
+        page.evaluate("() => document.activeElement && document.activeElement.blur()")
+        tooltip.wait_for(state="detached")
+
+        assert ui_harness.get_errors(page) == []
+    finally:
+        page.close()
+
+
+def test_context_help_popover_and_tooltip_close_on_route_change(ui_harness: UIHarness):
+    """Switching routes closes any open pinned popover or hover tooltip so the next screen is unobstructed."""
+    require_browser()
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1280])
+
+    try:
+        # 1. Pinned popover open on Portal -> switch to Settings -> popover must be gone & Settings trigger clickable
+        _open_route(page, ui_harness.server_url, "#/portal", "#summarySurface")
+        portal_trigger = page.locator('#summarySurface [data-context-help-id="portal.scan_id"]')
+        portal_trigger.wait_for(state="visible")
+        portal_trigger.click()
+        popover = page.locator("aside.context-help-popover[role='dialog']")
+        popover.wait_for(state="visible")
+
+        page.evaluate("() => { location.hash = '#/settings'; }")
+        page.locator("#settingsSurface").wait_for(state="visible")
+        assert page.locator("aside.context-help-popover").count() == 0
+
+        settings_trigger = page.locator('#settingsSurface [data-context-help-id="settings.secret_scope_and_audit"]')
+        settings_trigger.wait_for(state="visible")
+        settings_trigger.scroll_into_view_if_needed()
+        settings_trigger.click(timeout=3000)
+        popover.wait_for(state="visible")
+        page.keyboard.press("Escape")
+        popover.wait_for(state="detached")
+
+        # 2. Hover tooltip open on Portal -> switch to Crawl -> tooltip must be gone & Crawl trigger clickable
+        page.evaluate("() => { location.hash = '#/portal'; }")
+        page.locator("#summarySurface").wait_for(state="visible")
+        portal_trigger.wait_for(state="visible")
+        portal_trigger.hover()
+        tooltip = page.locator("aside.context-help-popover[role='tooltip']")
+        tooltip.wait_for(state="visible")
+
+        page.evaluate("() => { location.hash = '#/crawl'; }")
+        page.locator("#crawlSurface").wait_for(state="visible")
+        assert page.locator("aside.context-help-popover").count() == 0
+
+        crawl_trigger = page.locator('#crawlSurface [data-context-help-id="crawl.scope_and_auth_boundary"]')
+        crawl_trigger.wait_for(state="visible")
+        crawl_trigger.click(timeout=3000)
+        popover.wait_for(state="visible")
+        page.keyboard.press("Escape")
+        popover.wait_for(state="detached")
+
+        assert ui_harness.get_errors(page) == []
+    finally:
+        page.close()
+
+

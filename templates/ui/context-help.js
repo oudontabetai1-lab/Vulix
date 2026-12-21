@@ -191,6 +191,10 @@
       if (typeof button._openContextHelp === 'function') button._openContextHelp(false);
     });
     button.addEventListener('focus', () => {
+      if (button._suppressNextFocusHelp) {
+        button._suppressNextFocusHelp = false;
+        return;
+      }
       if (typeof button._openContextHelp === 'function') button._openContextHelp(false);
     });
     return button;
@@ -270,6 +274,7 @@
         const heading = element(doc, 'h3', context.label);
         const summary = element(doc, 'p', context.short_description);
         popover.append(heading, summary);
+        let closeBtn = null;
         if (pinned) {
           [['purpose', context.purpose], ['effect_or_scope', context.effect_or_scope], ['prerequisites', context.prerequisites],
             ['risk_and_caveats', context.risk_and_caveats], ['status_meanings', context.status_meanings]].forEach(([key, value]) => {
@@ -282,6 +287,7 @@
           close.className = 'context-help-close';
           close.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); closePopover(true); });
           popover.appendChild(close);
+          closeBtn = close;
         }
         const rawParent = anchor.parentElement || doc.body;
         const labelParent = (rawParent && typeof rawParent.closest === 'function') ? rawParent.closest('label') : null;
@@ -292,34 +298,80 @@
         trigger.setAttribute('aria-controls', dialogId);
         trigger.setAttribute('aria-describedby', dialogId);
         trigger.setAttribute('aria-expanded', 'true');
+        if (pinned && closeBtn && typeof closeBtn.focus === 'function') {
+          closeBtn.focus();
+        }
         let closed = false;
         const win = doc.defaultView || (global && typeof global.addEventListener === 'function' ? global : null);
-        const reposition = () => {
-          if (!closed) positionPopover(trigger, popover, doc);
+        const isTriggerVisible = () => {
+          if (trigger.isConnected === false) return false;
+          if (typeof trigger.getClientRects === 'function' && trigger.getClientRects().length === 0) return false;
+          return true;
         };
+        const reposition = () => {
+          if (closed) return;
+          if (!isTriggerVisible()) {
+            closePopover(false);
+            return;
+          }
+          positionPopover(trigger, popover, doc);
+        };
+        const onHashChange = () => closePopover(false);
+        const onTooltipLeave = () => closePopover(false);
         const closePopover = (restoreFocus) => {
           if (closed) return;
           closed = true;
           if (popover.remove) popover.remove();
           doc.removeEventListener('pointerdown', outside);
-          doc.removeEventListener('keydown', escape);
+          doc.removeEventListener('keydown', onKeyDown);
           doc.removeEventListener('scroll', reposition, true);
           if (win && typeof win.removeEventListener === 'function') {
             win.removeEventListener('resize', reposition);
+            win.removeEventListener('hashchange', onHashChange);
+          }
+          if (!pinned && typeof trigger.removeEventListener === 'function') {
+            trigger.removeEventListener('mouseleave', onTooltipLeave);
+            trigger.removeEventListener('blur', onTooltipLeave);
           }
           trigger.setAttribute('aria-expanded', 'false');
-          if (restoreFocus && typeof trigger.focus === 'function') trigger.focus();
+          if (restoreFocus && typeof trigger.focus === 'function') {
+            trigger._suppressNextFocusHelp = true;
+            trigger.focus();
+          }
           if (doc.__vulixContextHelpClose === closePopover) doc.__vulixContextHelpClose = null;
         };
         const outside = event => {
           if (!popover.contains(event.target) && event.target !== trigger) closePopover(false);
         };
-        const escape = event => { if (event.key === 'Escape') closePopover(true); };
+        const onKeyDown = event => {
+          if (event.key === 'Escape') {
+            closePopover(true);
+            return;
+          }
+          if (pinned && event.key === 'Tab') {
+            const focusables = typeof popover.querySelectorAll === 'function'
+              ? Array.from(popover.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'))
+                  .filter(el => !el.disabled)
+              : (closeBtn ? [closeBtn] : []);
+            const first = focusables[0];
+            const last = focusables[focusables.length - 1];
+            const active = doc.activeElement;
+            if (!focusables.length || (event.shiftKey ? active === first : active === last) || !popover.contains(active)) {
+              event.preventDefault();
+              closePopover(true);
+            }
+          }
+        };
         doc.addEventListener('pointerdown', outside);
-        doc.addEventListener('keydown', escape);
+        doc.addEventListener('keydown', onKeyDown);
         doc.addEventListener('scroll', reposition, true);
         if (win && typeof win.addEventListener === 'function') {
           win.addEventListener('resize', reposition);
+          win.addEventListener('hashchange', onHashChange);
+        }
+        if (!pinned && typeof trigger.addEventListener === 'function') {
+          trigger.addEventListener('mouseleave', onTooltipLeave);
+          trigger.addEventListener('blur', onTooltipLeave);
         }
         popover.closeContextHelp = closePopover;
         doc.__vulixContextHelpClose = closePopover;
