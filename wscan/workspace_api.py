@@ -50,6 +50,30 @@ from wscan.workspace_notifications import (
 )
 
 
+DEFAULT_WORKSPACE_STOP_TIMEOUT_SECONDS = 15.0
+
+
+def _stop_timeout_seconds(server: Any) -> float:
+    raw = getattr(server, "_workspace_stop_timeout", DEFAULT_WORKSPACE_STOP_TIMEOUT_SECONDS)
+    try:
+        val = float(raw)
+        if math.isfinite(val) and val > 0:
+            return val
+    except (TypeError, ValueError):
+        pass
+    return DEFAULT_WORKSPACE_STOP_TIMEOUT_SECONDS
+
+
+def _format_stop_exception(exc: BaseException) -> str:
+    """停止処理の例外を空でない非機密な理由文へ正規化する。"""
+    if isinstance(exc, TimeoutError):
+        return "停止処理がタイムアウトしました。"
+    msg = redact_workspace_state(str(exc) or "").strip()
+    if not msg:
+        return "停止処理に失敗しました。"
+    return msg[:300]
+
+
 def _reject_non_finite_constant(token: str) -> Any:
     raise ValueError(f"non-finite JSON number constant is not allowed: {token}")
 
@@ -568,18 +592,20 @@ def register_workspace_routes(app: Any, server: Any) -> None:
         stop_error = ""
         stop_requested = False
 
+        stop_timeout = _stop_timeout_seconds(server)
         stopper = getattr(server, "_workspace_stop_hook", None)
         if callable(stopper):
             try:
                 res = stopper()
                 if hasattr(res, "__await__"):
-                    res = await res
+                    res = await asyncio.wait_for(res, timeout=stop_timeout)
                 if isinstance(res, dict) and not res.get("ok", True):
-                    stop_error = str(res.get("error") or "停止処理が拒否されました。")
+                    raw_err = redact_workspace_state(str(res.get("error") or "")).strip()
+                    stop_error = raw_err[:300] if raw_err else "停止処理が拒否されました。"
                 else:
                     stop_requested = True
             except Exception as exc:
-                stop_error = str(exc)
+                stop_error = _format_stop_exception(exc)
         else:
             try:
                 if hasattr(server, "abort_is_accepted") and server.abort_is_accepted():
@@ -592,16 +618,16 @@ def register_workspace_routes(app: Any, server: Any) -> None:
                 if manual_sess is not None:
                     st = manual_sess.status()
                     if isinstance(st, dict) and st.get("running"):
-                        await manual_sess.stop()
+                        await asyncio.wait_for(manual_sess.stop(), timeout=stop_timeout)
                         stop_requested = True
                 exp_mgr = getattr(server, "_workspace_exploration_manager", None)
                 if exp_mgr is not None:
                     exp_active, _ = exp_mgr.has_active_network_exploration()
                     if exp_active:
-                        await exp_mgr.stop_all()
+                        await asyncio.wait_for(exp_mgr.stop_all(), timeout=stop_timeout)
                         stop_requested = True
             except Exception as exc:
-                stop_error = str(exc)
+                stop_error = _format_stop_exception(exc)
 
         comm = _comm_snapshot(server)
         if stop_error:
@@ -677,18 +703,20 @@ def register_workspace_routes(app: Any, server: Any) -> None:
         stop_confirmed = False
 
         if to_view in PASSIVE_WORK_VIEWS and request_stop:
+            stop_timeout = _stop_timeout_seconds(server)
             stopper = getattr(server, "_workspace_stop_hook", None)
             if callable(stopper):
                 try:
                     res = stopper()
                     if hasattr(res, "__await__"):
-                        res = await res
+                        res = await asyncio.wait_for(res, timeout=stop_timeout)
                     if isinstance(res, dict) and not res.get("ok", True):
-                        stop_error = str(res.get("error") or "停止に失敗しました。")
+                        raw_err = redact_workspace_state(str(res.get("error") or "")).strip()
+                        stop_error = raw_err[:300] if raw_err else "停止に失敗しました。"
                     else:
                         stop_confirmed = True
                 except Exception as exc:
-                    stop_error = str(exc)
+                    stop_error = _format_stop_exception(exc)
             else:
                 try:
                     if hasattr(server, "abort_is_accepted") and server.abort_is_accepted():
@@ -698,13 +726,13 @@ def register_workspace_routes(app: Any, server: Any) -> None:
                     if manual_sess is not None:
                         st = manual_sess.status()
                         if isinstance(st, dict) and st.get("running"):
-                            await manual_sess.stop()
+                            await asyncio.wait_for(manual_sess.stop(), timeout=stop_timeout)
                     exp_mgr = getattr(server, "_workspace_exploration_manager", None)
                     if exp_mgr is not None:
-                        await exp_mgr.stop_all()
+                        await asyncio.wait_for(exp_mgr.stop_all(), timeout=stop_timeout)
                     stop_confirmed = True
                 except Exception as exc:
-                    stop_error = str(exc)
+                    stop_error = _format_stop_exception(exc)
 
         comm = _comm_snapshot(server)
         actually_stopped = (
