@@ -245,21 +245,29 @@ def test_no_archive_sized_file_io_on_event_loop_thread(tmp_path, monkeypatch):
                           assistant_message={"role": "assistant", "content": "a" * 4000})
 
     THRESHOLD = 16 * 1024
+    # 現行の対象 route 全件で loop 上の read は最大 0 件。少数の小 read は許容する。
+    MAX_SMALL_READS = 32
     roots = (str(tmp_path),)
     loop_tid = threading.get_ident()
     state_box = {"route": "", "on": False}
     violations = []
+    read_totals = {}
 
     def judge(kind, path, size=None):
         if not state_box["on"] or threading.get_ident() != loop_tid:
             return
         if not isinstance(path, (str, os.PathLike)) or not str(path).startswith(roots):
             return
-        if kind == "read" and (size or 0) < THRESHOLD:
-            return
+        if kind == "read":
+            totals = read_totals.setdefault(state_box["route"], [0, 0])
+            totals[0] += size or 0
+            totals[1] += 1
+            if totals[0] < THRESHOLD and totals[1] <= MAX_SMALL_READS:
+                return
         site = [f"{os.path.basename(f.filename)}:{f.lineno}" for f in traceback.extract_stack()
                 if "/wscan/" in f.filename or f.filename.endswith("main.py")][-2:]
-        violations.append((state_box["route"], kind, str(path), size, site))
+        violations.append((state_box["route"], kind, str(path), size,
+                           tuple(read_totals.get(state_box["route"], (0, 0))), site))
 
     real_open = io.open
 
