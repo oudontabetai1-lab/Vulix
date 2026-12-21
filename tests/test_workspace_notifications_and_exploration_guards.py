@@ -168,6 +168,15 @@ def test_notification_cap_overflow_is_counted_and_flagged(tmp_path, monkeypatch)
     with TestClient(server.app) as client:
         body = client.get("/api/v1/workspace/notifications?assessment_id=default&limit=10").json()
         assert body["total"] == 2000 and body["omitted_by_cap"] == 1000
+        assert body["unread_count"] == 1000
+        assert body["unread_count_is_lower_bound"] is True
+        item = body["notifications"][0]
+        assert client.post("/api/v1/workspace/notifications/read", json={
+            "assessment_id": "default", "notification_id": item["id"],
+        }).status_code == 200
+        after = client.get("/api/v1/workspace/notifications?assessment_id=default").json()
+        assert after["unread_count"] == 999
+        assert after["unread_count_is_lower_bound"] is True
         assert body["source_truncated"] is True and body["not_shown"] >= 1000
 
 

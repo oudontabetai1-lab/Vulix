@@ -6,6 +6,65 @@ from tests.ui_harness import UIHarness, STANDARD_VIEWPORTS, require_browser
 from wscan.monitor import SESSION_COOKIE, _session_value
 
 
+def test_notification_badge_marks_incomplete_unread_count():
+    require_browser()
+    with UIHarness() as harness:
+        page = harness.new_page(**STANDARD_VIEWPORTS[1280])
+        page.goto(harness.server_url + "/app")
+        page.add_script_tag(path=str(Path("templates/ui/advisor-panel-module.js").resolve()))
+        page.evaluate("""() => {
+            const button = document.getElementById('wsNotificationsBtn');
+            button.id = 'originalNotifications';
+            const badge = document.createElement('button'); badge.id = 'wsNotificationsBtn';
+            document.body.append(badge);
+            VulixAdvisorPanel.createNotifications({document, getAssessmentId:()=> 'default', open:()=>{},
+                api:{createScope:()=> ({get:async()=> ({ok:true, data:{unread_count:1000,
+                    unread_count_is_lower_bound:true, preferences:{frequency:'immediate'}, delivery:{}}})})}});
+        }""")
+        page.wait_for_function("() => document.getElementById('wsNotificationsBtn').textContent.includes('1000')")
+        assert page.locator("#wsNotificationsBtn").text_content() == "通知 1000+ 件"
+
+
+@pytest.mark.parametrize("outcome", ["failure", "exception", "success", "missing_data"])
+def test_advisor_review_does_not_report_success_before_memory_settles(outcome):
+    require_browser()
+    with UIHarness() as harness:
+        page = harness.new_page(**STANDARD_VIEWPORTS[1280])
+        page.goto(harness.server_url + "/app")
+        page.add_script_tag(path=str(Path("templates/ui/advisor-panel-module.js").resolve()))
+        page.evaluate("missing => { window.reviewMissingData = missing; }", outcome == "missing_data")
+        page.evaluate("""async () => {
+            const host = document.createElement('div'); host.id = 'save-test'; document.body.append(host);
+            const api = {
+                get: async path => path.includes('advisor-cards')
+                    ? {ok:true, data:{review_available:true, cards:[{id:'card', version:1}]}}
+                    : path.includes('notifications')
+                    ? {ok:true, data:{preferences:{}, notifications:[]}} : {ok:false},
+                post: async path => path.endsWith('/review') ? {ok:true, data:window.reviewMissingData ? undefined : {id:'card', version:2}}
+                    : new Promise((resolve, reject) => { window.finishMemory = resolve; window.rejectMemory = reject; }),
+            };
+            await VulixAdvisorPanel.render({api, document, host, assessmentId:'default',
+                scanId:'fixture', attachItem:()=>{}, isCurrent:()=>true});
+            host.querySelectorAll('details').forEach(el => el.open = true);
+        }""")
+        host = page.locator("#save-test")
+        host.get_by_role("button", name="保留", exact=True).click()
+        page.wait_for_function("() => typeof window.finishMemory === 'function'")
+        assert "保存しました" not in host.get_by_role("status").text_content()
+        host.get_by_label("証跡またはノート").fill("parallel note")
+        host.get_by_role("button", name="Assessment にノートを保存", exact=True).click()
+        assert "保存しました" not in host.get_by_role("status").text_content()
+        if outcome == "exception":
+            page.evaluate("() => { window.rejectMemory(new Error()); }")
+        else:
+            page.evaluate("ok => { window.finishMemory({ok}); }", outcome in {"success", "missing_data"})
+        if outcome in {"success", "missing_data"}:
+            page.wait_for_function("() => document.querySelector('#save-test [role=status]').textContent.includes('保存しました')")
+            return
+        page.wait_for_function("() => document.querySelector('#save-test [role=status]').textContent.includes('保存に失敗')")
+        assert "保存しました" not in host.get_by_role("status").text_content()
+
+
 @pytest.mark.parametrize("width", [1440, 1280, 768])
 def test_advisor_attach_question_evidence_note_and_return(width):
     require_browser()

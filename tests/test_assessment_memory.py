@@ -442,3 +442,17 @@ def test_privacy_hardening_secret(text):
 @pytest.mark.parametrize("text", ["Review the response manually", "commit a7c93e1f8b2460d5e9a3127cb48f06d2a1e935bc", "https://example.test/docs/getting-started"])
 def test_privacy_hardening_safe_twin(text):
     assert sanitize(text) == text
+
+
+def test_commit_url_path_preserves_public_revision():
+    text = "https://example.test/commit/a7c93e1f8b2460d5e9a3127cb48f06d2a1e935bc"
+    assert sanitize(text) == text
+
+
+@pytest.mark.parametrize("length", [32, 40, 64])
+def test_revision_context_only_preserves_standard_hash_lengths(length):
+    token = ("a7c93e1f8b2460d5e9a3127cb48f06d2a1e935bc" * 2)[:length]
+    url = "https://example.test/api/commit/" + token
+    assert (sanitize(url) == url) is (length in {40, 64})
+    text = "commit " + token
+    assert (sanitize(text) == text) is (length in {40, 64})

@@ -14,12 +14,15 @@
       if (tag === 'label') el.className = 'ctx-chat-field';
       parent.appendChild(el); return el;
     };
+    let operationPending = false;
     const button = (text, action, parent) => {
       const el = node('button', text, parent); el.type = 'button';
       el.addEventListener('click', async () => {
+        if (operationPending) return;
+        operationPending = true;
         el.disabled = true;
         try { await action(); } catch (_) { status.textContent = '操作に失敗しました。権限と接続を確認してください。'; }
-        finally { el.disabled = false; }
+        finally { operationPending = false; el.disabled = false; }
       }); return el;
     };
     const status = node('p'); status.setAttribute('role', 'status');
@@ -73,7 +76,7 @@
       const items = r.data.notifications || [];
       loaded = offset + items.length;
       if (!append) {
-        node('p', `未読 ${r.data.unread_count} 件 / 全 ${r.data.total} 件 / ${r.data.reason || '重複をまとめて表示'}`, list);
+        node('p', `未読 ${r.data.unread_count}${r.data.unread_count_is_lower_bound ? '+' : ''} 件 / 全 ${r.data.total} 件 / ${r.data.reason || '重複をまとめて表示'}`, list);
       }
       items.forEach(n => {
         const row = node('details', '', list); node('summary', `${n.read ? '既読' : '未読'} ${n.title}`, row);
@@ -110,13 +113,14 @@
           if (!isCurrent()) return;
           const res = await api.post(`${base}/${encodeURIComponent(card.id)}/review`, { action, actor: 'analyst', reason: reason.value, version: card.version });
           if (!isCurrent()) return;
-          status.textContent = res.ok ? '分析・レビュー履歴を保存しました。' : '実行不可: 権限不足または提案が更新されています。';
+          status.textContent = res.ok ? '提案履歴は保存済み。Assessment memory を保存中です。' : '実行不可: 権限不足または提案が更新されています。';
           if (res.ok) {
-            const memory = await api.post(`/api/v1/projects/default/assessments/${encodeURIComponent(assessmentId)}/memory`, {
+            let memory;
+            try { memory = await api.post(`/api/v1/projects/default/assessments/${encodeURIComponent(assessmentId)}/memory`, {
               scan_id: scanId, kind: 'review', provenance: 'human_edited', content: `${card.id}: ${action} ${reason.value}`,
-            });
+            }); } catch (_) { memory = { ok: false }; }
             if (!isCurrent()) return;
-            if (!memory.ok) status.textContent = '提案履歴は保存済み。Assessment memory 保存は権限不足または無効です。';
+            status.textContent = memory && memory.ok ? '分析・レビュー履歴を保存しました。' : '提案履歴は保存済み。Assessment memory 保存に失敗しました。権限と接続を確認してください。';
           }
           if (res.ok) { Object.assign(card, res.data); evidence.textContent = JSON.stringify(res.data, null, 2); }
         }, row); btn.disabled = !r.data.review_available;
@@ -131,7 +135,7 @@
       const aid = getAssessmentId();
       const r = await scope.get('/api/v1/workspace/notifications?assessment_id=' + encodeURIComponent(aid));
       if (destroyed || aid !== getAssessmentId() || !r.ok) return;
-      button.textContent = r.data.preferences.frequency === 'muted' ? '通知 OFF' : `通知 ${r.data.unread_count} 件`;
+      button.textContent = r.data.preferences.frequency === 'muted' ? '通知 OFF' : `通知 ${r.data.unread_count}${r.data.unread_count_is_lower_bound ? '+' : ''} 件`;
       button.title = r.data.delivery.summary || 'この Assessment の通知を確認';
     }
     function changed() { button.textContent = '通知'; button.title = ''; refresh(); }

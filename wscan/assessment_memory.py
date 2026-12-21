@@ -92,7 +92,13 @@ def _redact_url(text: str) -> str:
         parts = urlsplit(safe)
         if not parts.netloc and parts.path.startswith("/"):
             return "[REDACTED]"
-        path = "/".join(_OPAQUE_TOKEN.sub(_redact_opaque, part) for part in parts.path.split("/"))
+        segments = parts.path.split("/")
+        path = "/".join(
+            part if index and segments[index - 1].lower() in {"commit", "sha", "sha1", "sha256"}
+            and re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", part)
+            else _OPAQUE_TOKEN.sub(_redact_opaque, part)
+            for index, part in enumerate(segments)
+        )
         return urlunsplit(parts._replace(netloc=parts.netloc.rpartition("@")[2], path=path))
     except ValueError:
         return "[REDACTED]"
@@ -100,10 +106,13 @@ def _redact_url(text: str) -> str:
 
 def _redact_opaque(match: re.Match) -> str:
     token = match[0]
+    scheme = re.search(r"https?:$", match.string[:match.start()])
+    if scheme and token.startswith("//"):
+        return _redact_url(scheme[0] + token)[len(scheme[0]):]
     entropy = -sum((token.count(ch) / len(token)) * math.log2(token.count(ch) / len(token))
                    for ch in set(token))
     is_hex = len(token) >= 32 and all(ch in "0123456789abcdefABCDEF" for ch in token)
-    if is_hex and re.search(r"\b(?:commit|sha|sha1|sha256)\s*[:=]?\s*$", match.string[:match.start()], re.I):
+    if is_hex and len(token) in {40, 64} and re.search(r"\b(?:commit|sha|sha1|sha256)\s*[:=/]?\s*$", match.string[:match.start()], re.I):
         return token
     return "[REDACTED]" if entropy >= 4 or (is_hex and entropy >= 3) else token
 
