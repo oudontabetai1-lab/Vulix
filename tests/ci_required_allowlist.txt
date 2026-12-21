@@ -1,5 +1,6 @@
 # Required CI tests: only synthetic normal-operation smoke is permitted.
 # Keep this file explicit; unknown or newly added tests must be classified before CI use.
+tests/test_agent_episode_step_budget.py # synthetic callback-to-harness episode accounting; no browser, LLM, network or scan
 tests/test_assessment_memory.py # pure lifecycle, isolation and TestClient API; no server, network, browser or scan
 tests/test_normal_smoke.py # synthetic normal-operation smoke; no scan
 tests/test_browser_session.py # pure browser session identity and isolation contract

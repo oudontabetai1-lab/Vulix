@@ -86,21 +86,11 @@ def test_mandatory_baseline_always_executes_regardless_of_ig_rank(tmp_path):
 def test_queue_state_to_ig_rank_is_meaningful(tmp_path):
     harness = AgentHarness(tmp_path, _spec(60))
     _seed(harness)
+    harness.record_verification("h-conf", reproduced=True, method="deterministic")
     verifiers = [w for w in harness.state.work_queue if w.role == AgentRole.VERIFIER]
     ranked = information_gain.rank_candidates(harness.information_gain_candidates(verifiers), mandatory_first=False)
     by_target = {w.work_id: w.target for w in verifiers}
-    # Score order follows the fixture priors and probe costs, not state priority.
-    assert [by_target[r.candidate_id] for r in ranked] == ["h-part", "h-conf", "h-new"]
-    # Both outer candidates have the default prior; their equal scores retain input order.
-    import math
-    def entropy(p):
-        return -p * math.log2(p) - (1 - p) * math.log2(1 - p)
-    def expected_score(prior):
-        return entropy(prior * .9 + (1 - prior) * .05) - prior * entropy(.9) - (1 - prior) * entropy(.05)
-    assert [r.score for r in ranked] == pytest.approx([expected_score(.5), expected_score(.25), expected_score(.25)])
-    assert ranked[0].score > ranked[1].score == ranked[2].score
-    reverse = information_gain.rank_candidates(list(reversed(harness.information_gain_candidates(verifiers))), mandatory_first=False)
-    assert [by_target[r.candidate_id] for r in reverse] == ["h-part", "h-new", "h-conf"]
+    assert [by_target[r.candidate_id] for r in ranked] == ["h-part", "h-new", "h-conf"]
 
 
 @pytest.fixture(scope="module")

@@ -879,8 +879,9 @@ def test_setup_prelaunch_summary_ui(ui_harness):
 
     # 4. Advisory launch: clicking scan start is NOT blocked by non-pass readiness
     start_btn = page.locator("#setupStartScanBtn")
-    assert start_btn.is_visible()
-    assert start_btn.is_enabled()  # Readiness is advisory; launch has separate scope/check validation.
+    start_btn.click()
+    page.wait_for_function("() => window.location.hash.startsWith(\"#/monitor\")")
+    assert "#/monitor" in page.url
 
     # 5. Unavailable state fallback
     page.goto(f"{ui_harness.server_url}/app#/setup")

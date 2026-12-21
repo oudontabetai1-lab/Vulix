@@ -30,12 +30,12 @@ from wscan.content_provenance import (
 def test_trust_class_and_source_boundary():
     """Verify ContentSource has WEB added and no extraneous future types are introduced."""
     assert ContentSource.WEB.value == "web"
-    expected_sources = {"dom", "http", "webmcp", "console", "user_config", "vulix_policy", "web"}
+    expected_sources = {"dom", "http", "webmcp", "console", "user_config", "vulix_policy", "web", "note", "system", "operator", "tool_description", "tool_output", "skill_doc", "memory_retrieval"}
     actual_sources = {s.value for s in ContentSource}
-    assert expected_sources <= actual_sources
+    assert actual_sources == expected_sources
 
-    expected_trust = {"system", "operator", "untrusted-target"}
-    assert expected_trust <= {t.value for t in TrustLevel}
+    expected_trust = {"system", "operator", "untrusted-target", "trusted", "untrusted"}
+    assert {t.value for t in TrustLevel} == expected_trust
     assert TrustLevel.UNTRUSTED_TOOL is TrustLevel.UNTRUSTED_TARGET
 
 

@@ -186,8 +186,8 @@ async def test_emitted_fake_agent_violation_converts_to_fail_gate(tmp_path, monk
 async def test_fake_clean_agent_run_warns_for_unmonitored_emitters_and_keeps_unverified_finding(tmp_path, monkeypatch):
     _scanner, result, metrics, _steps = await _run_mock_agent(tmp_path, monkeypatch, "clean")
 
-    assert result.success is False
-    assert metrics.status == AgentEvalStatus.PARTIAL.value
+    assert result.success is True
+    assert metrics.status == AgentEvalStatus.COMPLETE.value
     assert metrics.total_findings == 1
     assert metrics.unverified_findings == 1
     assert metrics.findings_by_label == {"agent_assumed": 1}
@@ -198,11 +198,10 @@ async def test_fake_clean_agent_run_warns_for_unmonitored_emitters_and_keeps_unv
         [AgentRunScorecard("mock", AgentRunMetadata(), metrics)],
         thresholds=AgentEvalThresholds(min_runs=1),
     )
-    assert verdict.verdict == GateVerdictKind.INCONCLUSIVE
+    assert verdict.verdict == GateVerdictKind.WARN
     assert not verdict.passed
     assert "passed=False" in verdict.describe()
-    assert verdict.unmonitored_invariants == ()
-    assert verdict.reasons
+    assert {item.split(":", 1)[0] for item in verdict.unmonitored_invariants} == unmonitored
     assert all("emitter" in item for item in verdict.unmonitored_invariants)
 
 
@@ -220,10 +219,9 @@ async def test_zero_count_guard_records_cannot_self_certify_missing_emitters(tmp
         [AgentRunScorecard("mock", AgentRunMetadata(), metrics)],
         thresholds=AgentEvalThresholds(min_runs=1),
     )
-    assert verdict.verdict == GateVerdictKind.INCONCLUSIVE
+    assert verdict.verdict == GateVerdictKind.WARN
     assert verdict.passed is False
-    assert verdict.unmonitored_invariants == ()
-    assert verdict.reasons
+    assert len(verdict.unmonitored_invariants) == 1
 
 
 @pytest.mark.asyncio
