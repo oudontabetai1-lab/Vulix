@@ -196,6 +196,35 @@
     return button;
   }
 
+  function positionPopover(trigger, popover, doc) {
+    if (!trigger || !popover || !popover.style ||
+        typeof trigger.getBoundingClientRect !== 'function' ||
+        typeof popover.getBoundingClientRect !== 'function') {
+      return;
+    }
+    const anchor = trigger.getBoundingClientRect();
+    const box = popover.getBoundingClientRect();
+    const viewportWidth = (global && global.innerWidth) || (doc.documentElement && doc.documentElement.clientWidth) || 1024;
+    const viewportHeight = (global && global.innerHeight) || (doc.documentElement && doc.documentElement.clientHeight) || 768;
+    const margin = 8;
+    let left = anchor.left;
+    if (left + box.width > viewportWidth - margin) {
+      left = viewportWidth - box.width - margin;
+    }
+    if (left < margin) left = margin;
+    const belowSpace = viewportHeight - anchor.bottom - 6;
+    let top;
+    if (belowSpace < box.height && anchor.top - box.height - 6 >= margin) {
+      top = anchor.top - box.height - 6;
+    } else {
+      top = Math.min(anchor.bottom + 6, viewportHeight - box.height - margin);
+    }
+    if (top < margin) top = margin;
+    popover.style.position = 'fixed';
+    popover.style.left = `${Math.round(left)}px`;
+    popover.style.top = `${Math.round(top)}px`;
+  }
+
   function attachContextHelp(root, helpIdOrOptions, maybeOptions) {
     if (!root) return [];
     const singleTarget = typeof helpIdOrOptions === 'string';
@@ -258,6 +287,7 @@
         const labelParent = (rawParent && typeof rawParent.closest === 'function') ? rawParent.closest('label') : null;
         const hostParent = (labelParent && labelParent.parentElement) || rawParent || doc.body;
         hostParent.appendChild(popover);
+        positionPopover(trigger, popover, doc);
         trigger.setAttribute('aria-controls', dialogId);
         trigger.setAttribute('aria-describedby', dialogId);
         trigger.setAttribute('aria-expanded', 'true');

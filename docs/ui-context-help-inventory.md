@@ -4,24 +4,24 @@ This inventory covers concise explanations for non-check labels, controls, and r
 
 ## P1 inventory
 
-| Screen group | Items | Placement rationale |
-| --- | --- | --- |
-| Portal / history | `portal.scan_id`, `portal.progress_denominator`, `portal.confirmed_vs_total_findings`, `portal.latest_vs_history` | Beside scan identity, progress basis, finding totals, and the latest/history distinction. |
-| Scan setup | `setup.scan_mode`, `setup.scope_and_exclusions`, `setup.auth_configured_vs_authenticated`, `setup.preflight_readiness`, `setup.concurrency_and_limits` | Beside mode, scope, authentication, readiness, and resource controls. |
-| Live monitor | `monitor.scan_state_vs_ws_state`, `monitor.eta_uncertainty`, `monitor.pause_resume_stop`, `monitor.partial_or_unexecuted` | Beside lifecycle badges, ETA, lifecycle actions, and incomplete-work indicators. |
-| Findings | `findings.severity_confidence_verification`, `findings.hypothesis_vs_confirmed`, `findings.reverify_and_evidence` | Beside finding badges and evidence/reverification actions. |
-| Crawl / traffic | `crawl.scope_and_auth_boundary`, `traffic.empty_vs_failed_capture` | Beside scope/auth indicators and capture status. |
-| Agent skills / settings / audit | `skills.available_enabled_executed`, `settings.secret_scope_and_audit` | Beside capability status and secret/audit summaries. |
-| Common shell / navigation | `shell.navigation_groups`, `shell.active_scan_context` | Beside navigation group labels and the active scan context in the shell header. |
+| Screen group | Items | Placement status | Placement rationale |
+| --- | --- | --- | --- |
+| Portal / history | `portal.scan_id`, `portal.progress_denominator`, `portal.confirmed_vs_total_findings`, `portal.latest_vs_history` | 配置済み | Beside scan identity, progress basis, finding totals, and the latest/history distinction. |
+| Scan setup | `setup.scan_mode`, `setup.scope_and_exclusions`, `setup.auth_configured_vs_authenticated`, `setup.preflight_readiness`, `setup.concurrency_and_limits` | 配置済み | Beside mode, scope, authentication, readiness, and resource controls. |
+| Live monitor | `monitor.scan_state_vs_ws_state`, `monitor.eta_uncertainty`, `monitor.pause_resume_stop`, `monitor.partial_or_unexecuted` | 未配置（Monitor タスクで配置予定） | Beside lifecycle badges, ETA, lifecycle actions, and incomplete-work indicators. |
+| Findings | `findings.severity_confidence_verification`, `findings.hypothesis_vs_confirmed`, `findings.reverify_and_evidence` | 配置済み | Beside finding badges and evidence/reverification actions. |
+| Crawl / traffic | `crawl.scope_and_auth_boundary`, `traffic.empty_vs_failed_capture` | 配置済み | Beside scope/auth indicators and capture status. |
+| Agent skills / settings / audit | `skills.available_enabled_executed`, `settings.secret_scope_and_audit` | 配置済み | Beside capability status and secret/audit summaries. |
+| Common shell / navigation | `shell.navigation_groups`, `shell.active_scan_context` | 配置済み | Beside navigation group labels and the active scan context in the shell header. |
 
 P2 and P3 entries may be added for secondary terminology without changing the boundary above. Every entry must include a placement reason so that help remains adjacent to the user decision it explains.
 
 ## P2 inventory (Workspace, Exploration-only, Observation, and Advisor)
 
-| Screen group | Items | Placement rationale |
-| --- | --- | --- |
-| Scan setup | `setup.exploration_only_profile`, `setup.passive_observation` | Beside the opt-in Exploration-only/Advisor permission boundary toggle and passive observation ON/OFF toggle, clarifying allowed targets, read-only operation scope, zero-tx observation, and separation from human-initiated active scans. |
-| Common shell / navigation | `shell.workspace_views_and_assistance`, `shell.advisor_readonly` | Beside the common workspace view/assistance selectors and the read-only Advisor copilot toggle, clarifying non-additive permissions, zero target network egress in Advisor/observe/review, and legacy Normal/Agent/Hybrid compatibility. |
+| Screen group | Items | Placement status | Placement rationale |
+| --- | --- | --- | --- |
+| Scan setup | `setup.exploration_only_profile`, `setup.passive_observation` | 配置済み | Beside the opt-in Exploration-only/Advisor permission boundary toggle and passive observation ON/OFF toggle, clarifying allowed targets, read-only operation scope, zero-tx observation, and separation from human-initiated active scans. |
+| Common shell / navigation | `shell.workspace_views_and_assistance`, `shell.advisor_readonly` | 配置済み | Beside the common workspace view/assistance selectors and the read-only Advisor copilot toggle, clarifying non-additive permissions, zero target network egress in Advisor/observe/review, and legacy Normal/Agent/Hybrid compatibility. |
 
 ## Static and dynamic boundaries
 

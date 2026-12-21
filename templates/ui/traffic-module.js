@@ -530,6 +530,7 @@
     const countBadge = document.createElement('span');
     countBadge.className = 'traffic-count-badge';
     countBadge.textContent = '読み込み中...';
+    countBadge.setAttribute('data-context-help', 'traffic.empty_vs_failed_capture');
     summaryBar.appendChild(countBadge);
 
     // Main Split View
@@ -557,6 +558,11 @@
 
     splitView.append(listPane, detailPane);
     container.append(toolbar, summaryBar, splitView);
+    if (global.VulixContextHelp && typeof global.VulixContextHelp.attachContextHelp === 'function') {
+      global.VulixContextHelp.attachContextHelp(container, {
+        locale: (typeof document !== 'undefined' && document.documentElement && document.documentElement.lang) || 'ja',
+      });
+    }
 
     function getFilters() {
       return {

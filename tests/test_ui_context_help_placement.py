@@ -1,0 +1,327 @@
+"""Headless Chromium E2E tests for P1 Context Help placement across /app screens."""
+from __future__ import annotations
+
+import pytest
+
+from tests.ui_harness import (
+    STANDARD_VIEWPORTS,
+    UIHarness,
+    require_browser,
+    ui_harness,
+)
+
+
+def _open_route(page, server_url: str, route_hash: str, surface_selector: str) -> None:
+    page.goto(f"{server_url}/app{route_hash}", wait_until="domcontentloaded")
+    page.locator(surface_selector).wait_for(state="visible")
+
+
+def _assert_popover_interaction_no_side_effects(page, trigger, expected_help_id: str) -> None:
+    """Open via click & Enter, close via Escape with focus restoration, and verify URL stays unchanged."""
+    url_before = page.url
+    trigger.scroll_into_view_if_needed()
+    trigger.wait_for(state="visible")
+    assert trigger.get_attribute("type") == "button"
+    assert trigger.get_attribute("data-context-help-id") == expected_help_id
+
+    # 1. Open via click
+    trigger.click()
+    popover = page.locator("aside.context-help-popover[role='dialog']")
+    popover.wait_for(state="visible")
+    assert popover.count() == 1
+    assert page.url == url_before
+
+    # Close via Escape and verify focus restored to trigger
+    page.keyboard.press("Escape")
+    popover.wait_for(state="detached")
+    assert page.evaluate(
+        "(id) => document.activeElement && document.activeElement.getAttribute('data-context-help-id') === id",
+        expected_help_id,
+    ) is True
+    assert page.url == url_before
+
+    # 2. Open via Enter
+    trigger.focus()
+    page.keyboard.press("Enter")
+    popover.wait_for(state="visible")
+    assert popover.count() == 1
+    assert page.url == url_before
+
+    # Close via Escape and verify focus restored to trigger
+    page.keyboard.press("Escape")
+    popover.wait_for(state="detached")
+    assert page.evaluate(
+        "(id) => document.activeElement && document.activeElement.getAttribute('data-context-help-id') === id",
+        expected_help_id,
+    ) is True
+    assert page.url == url_before
+
+
+def test_p1_context_help_placed_once_per_screen(ui_harness: UIHarness):
+    """All 11 newly placed P1 context-help IDs appear exactly once on their respective screens."""
+    require_browser()
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1280])
+
+    try:
+        # 1. Portal (4 IDs)
+        _open_route(page, ui_harness.server_url, "#/portal", "#summarySurface")
+        page.wait_for_selector('#summarySurface [data-context-help-id="portal.scan_id"]', state="visible")
+        for help_id in (
+            "portal.scan_id",
+            "portal.progress_denominator",
+            "portal.confirmed_vs_total_findings",
+            "portal.latest_vs_history",
+        ):
+            assert page.locator(f'[data-context-help-id="{help_id}"]').count() == 1, f"Expected 1 trigger for {help_id}"
+
+        # 2. Setup (3 IDs across tabs)
+        _open_route(page, ui_harness.server_url, "#/setup", "#setupSurface")
+        page.wait_for_selector('#setupSurface [data-context-help-id="setup.scope_and_exclusions"]', state="visible")
+        for help_id in (
+            "setup.scope_and_exclusions",
+            "setup.auth_configured_vs_authenticated",
+            "setup.concurrency_and_limits",
+        ):
+            assert page.locator(f'#setupSurface [data-context-help-id="{help_id}"]').count() == 1, (
+                f"Expected 1 trigger for {help_id}"
+            )
+
+        # 3. Crawl (1 ID)
+        _open_route(page, ui_harness.server_url, "#/crawl", "#crawlSurface")
+        page.wait_for_selector('#crawlSurface [data-context-help-id="crawl.scope_and_auth_boundary"]', state="visible")
+        assert page.locator('#crawlSurface [data-context-help-id="crawl.scope_and_auth_boundary"]').count() == 1
+
+        # 4. Traffic (1 ID)
+        _open_route(page, ui_harness.server_url, "#/traffic", "#trafficSurface")
+        page.wait_for_selector('#trafficSurface [data-context-help-id="traffic.empty_vs_failed_capture"]', state="visible")
+        assert page.locator('#trafficSurface [data-context-help-id="traffic.empty_vs_failed_capture"]').count() == 1
+
+        # 5. Agent Skills (1 ID)
+        _open_route(page, ui_harness.server_url, "#/agent-skills", "#agentSkillsSurface")
+        page.wait_for_selector('#agentSkillsSurface [data-context-help-id="skills.available_enabled_executed"]', state="visible")
+        assert page.locator('#agentSkillsSurface [data-context-help-id="skills.available_enabled_executed"]').count() == 1
+
+        # 6. Settings (1 ID)
+        _open_route(page, ui_harness.server_url, "#/settings", "#settingsSurface")
+        page.wait_for_selector('#settingsSurface [data-context-help-id="settings.secret_scope_and_audit"]', state="visible")
+        assert page.locator('#settingsSurface [data-context-help-id="settings.secret_scope_and_audit"]').count() == 1
+
+        assert ui_harness.get_errors(page) == []
+    finally:
+        page.close()
+
+
+def test_p1_context_help_click_enter_escape_focus_and_no_side_effects(ui_harness: UIHarness):
+    """Opening with click/Enter and closing with Escape restores focus and does not mutate state or URL."""
+    require_browser()
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1280])
+
+    try:
+        # Portal
+        _open_route(page, ui_harness.server_url, "#/portal", "#summarySurface")
+        page.wait_for_selector('#summarySurface [data-context-help-id="portal.scan_id"]', state="visible")
+        for help_id in (
+            "portal.scan_id",
+            "portal.progress_denominator",
+            "portal.confirmed_vs_total_findings",
+            "portal.latest_vs_history",
+        ):
+            _assert_popover_interaction_no_side_effects(
+                page,
+                page.locator(f'#summarySurface [data-context-help-id="{help_id}"]'),
+                help_id,
+            )
+
+        # Setup (verify active tab & mode & URL input remain unchanged)
+        _open_route(page, ui_harness.server_url, "#/setup", "#setupSurface")
+        page.wait_for_selector('#setupSurface [data-context-help-id="setup.scope_and_exclusions"]', state="visible")
+        for tab_id, help_id in (
+            ("crawl", "setup.scope_and_exclusions"),
+            ("auth", "setup.auth_configured_vs_authenticated"),
+            ("advanced", "setup.concurrency_and_limits"),
+        ):
+            page.locator(f"#setupTab-{tab_id}").click()
+            page.locator(f"#setupPanel-{tab_id}").wait_for(state="visible")
+            mode_before = page.locator(".setup-mode-btn.active").get_attribute("data-mode")
+            _assert_popover_interaction_no_side_effects(
+                page,
+                page.locator(f'#setupPanel-{tab_id} [data-context-help-id="{help_id}"]'),
+                help_id,
+            )
+            assert page.locator(f"#setupTab-{tab_id}").get_attribute("aria-selected") == "true"
+            assert page.locator(".setup-mode-btn.active").get_attribute("data-mode") == mode_before
+
+        # Crawl
+        _open_route(page, ui_harness.server_url, "#/crawl", "#crawlSurface")
+        page.wait_for_selector('#crawlSurface [data-context-help-id="crawl.scope_and_auth_boundary"]', state="visible")
+        scan_val_before = page.locator("#crawlSurface select.crawl-select").first.input_value()
+        _assert_popover_interaction_no_side_effects(
+            page,
+            page.locator('#crawlSurface [data-context-help-id="crawl.scope_and_auth_boundary"]'),
+            "crawl.scope_and_auth_boundary",
+        )
+        assert page.locator("#crawlSurface select.crawl-select").first.input_value() == scan_val_before
+
+        # Traffic
+        _open_route(page, ui_harness.server_url, "#/traffic", "#trafficSurface")
+        page.wait_for_selector('#trafficSurface [data-context-help-id="traffic.empty_vs_failed_capture"]', state="visible")
+        method_before = page.locator("#trafficSurface select.traffic-filter-select").first.input_value()
+        _assert_popover_interaction_no_side_effects(
+            page,
+            page.locator('#trafficSurface [data-context-help-id="traffic.empty_vs_failed_capture"]'),
+            "traffic.empty_vs_failed_capture",
+        )
+        assert page.locator("#trafficSurface select.traffic-filter-select").first.input_value() == method_before
+
+        # Agent Skills
+        _open_route(page, ui_harness.server_url, "#/agent-skills", "#agentSkillsSurface")
+        page.wait_for_selector('#agentSkillsSurface [data-context-help-id="skills.available_enabled_executed"]', state="visible")
+        _assert_popover_interaction_no_side_effects(
+            page,
+            page.locator('#agentSkillsSurface [data-context-help-id="skills.available_enabled_executed"]'),
+            "skills.available_enabled_executed",
+        )
+
+        # Settings
+        _open_route(page, ui_harness.server_url, "#/settings", "#settingsSurface")
+        page.wait_for_selector('#settingsSurface [data-context-help-id="settings.secret_scope_and_audit"]', state="visible")
+        mode_select_before = page.locator("#configModeSelect").input_value()
+        _assert_popover_interaction_no_side_effects(
+            page,
+            page.locator('#settingsSurface [data-context-help-id="settings.secret_scope_and_audit"]'),
+            "settings.secret_scope_and_audit",
+        )
+        assert page.locator("#configModeSelect").input_value() == mode_select_before
+
+        assert ui_harness.get_errors(page) == []
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(
+    "label,width,height,scale",
+    [
+        ("1440", 1440, 900, 1),
+        ("1280", 1280, 800, 1),
+        ("768", 768, 1024, 1),
+        ("zoom200", 640, 400, 2),
+    ],
+)
+def test_p1_context_help_popover_stays_within_viewport(
+    ui_harness: UIHarness, label: str, width: int, height: int, scale: int
+):
+    """Context-help popovers stay inside the viewport at 1440, 1280, 768, and 200% zoom (640x400@2x)."""
+    require_browser()
+    context = ui_harness._browser.new_context(
+        viewport={"width": width, "height": height},
+        device_scale_factor=scale,
+    )
+    page = context.new_page()
+    errors: list[str] = []
+    page.on("pageerror", lambda exc: errors.append(f"pageerror: {exc}"))
+    page.on("console", lambda msg: errors.append(f"console: {msg.text}") if msg.type == "error" else None)
+
+    checks = [
+        ("#/portal", "#summarySurface", "portal.confirmed_vs_total_findings"),
+        ("#/setup", "#setupSurface", "setup.scope_and_exclusions"),
+        ("#/crawl", "#crawlSurface", "crawl.scope_and_auth_boundary"),
+        ("#/traffic", "#trafficSurface", "traffic.empty_vs_failed_capture"),
+        ("#/agent-skills", "#agentSkillsSurface", "skills.available_enabled_executed"),
+        ("#/settings", "#settingsSurface", "settings.secret_scope_and_audit"),
+    ]
+
+    try:
+        for route_hash, surface_sel, help_id in checks:
+            _open_route(page, ui_harness.server_url, route_hash, surface_sel)
+            trigger = page.locator(f'{surface_sel} [data-context-help-id="{help_id}"]')
+            trigger.wait_for(state="visible")
+            trigger.scroll_into_view_if_needed()
+            trigger.click()
+
+            popover = page.locator("aside.context-help-popover[role='dialog']")
+            popover.wait_for(state="visible")
+            box = popover.bounding_box()
+            assert box is not None, f"[{label}] Missing bounding box for {help_id}"
+            assert box["x"] >= 0, f"[{label}] {help_id} overflows left: x={box['x']}"
+            assert box["y"] >= 0, f"[{label}] {help_id} overflows top: y={box['y']}"
+            assert box["x"] + box["width"] <= width + 1, (
+                f"[{label}] {help_id} overflows right: {box['x'] + box['width']} > {width}"
+            )
+            assert box["y"] + box["height"] <= height + 1, (
+                f"[{label}] {help_id} overflows bottom: {box['y'] + box['height']} > {height}"
+            )
+
+            page.keyboard.press("Escape")
+            popover.wait_for(state="detached")
+
+        assert errors == [], f"[{label}] Unexpected page errors: {errors}"
+    finally:
+        context.close()
+
+
+def test_p1_context_help_no_duplicates_after_rerender(ui_harness: UIHarness):
+    """Re-rendering via refresh, mode/tab switches, scan switch, and route re-entry never duplicates triggers."""
+    require_browser()
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1280])
+
+    try:
+        # 1. Portal refresh
+        _open_route(page, ui_harness.server_url, "#/portal", "#summarySurface")
+        page.wait_for_selector('#summarySurface [data-context-help-id="portal.scan_id"]', state="visible")
+        page.locator('#summarySurface button:has-text("更新")').click()
+        page.wait_for_selector('#summarySurface [data-context-help-id="portal.scan_id"]', state="visible")
+        for help_id in (
+            "portal.scan_id",
+            "portal.progress_denominator",
+            "portal.confirmed_vs_total_findings",
+            "portal.latest_vs_history",
+        ):
+            assert page.locator(f'#summarySurface [data-context-help-id="{help_id}"]').count() == 1
+
+        # 2. Setup mode & tab switching
+        _open_route(page, ui_harness.server_url, "#/setup", "#setupSurface")
+        page.wait_for_selector('#setupSurface [data-context-help-id="setup.scope_and_exclusions"]', state="visible")
+        for mode in ("agent", "hybrid", "normal"):
+            page.locator(f'.setup-mode-btn[data-mode="{mode}"]').click()
+        for tab_id in ("auth", "advanced", "crawl"):
+            page.locator(f"#setupTab-{tab_id}").click()
+        for help_id in (
+            "setup.scope_and_exclusions",
+            "setup.auth_configured_vs_authenticated",
+            "setup.concurrency_and_limits",
+        ):
+            assert page.locator(f'#setupSurface [data-context-help-id="{help_id}"]').count() == 1
+
+        # 3. Crawl reload
+        _open_route(page, ui_harness.server_url, "#/crawl", "#crawlSurface")
+        page.wait_for_selector('#crawlSurface [data-context-help-id="crawl.scope_and_auth_boundary"]', state="visible")
+        page.locator('#crawlSurface button:has-text("更新")').click()
+        page.wait_for_selector('#crawlSurface [data-context-help-id="crawl.scope_and_auth_boundary"]', state="visible")
+        assert page.locator('#crawlSurface [data-context-help-id="crawl.scope_and_auth_boundary"]').count() == 1
+
+        # 4. Traffic filter change & route re-entry
+        _open_route(page, ui_harness.server_url, "#/traffic", "#trafficSurface")
+        page.wait_for_selector('#trafficSurface [data-context-help-id="traffic.empty_vs_failed_capture"]', state="visible")
+        page.locator("#trafficSurface select.traffic-filter-select").first.select_option("get")
+        page.locator("#trafficSurface select.traffic-filter-select").first.select_option("all")
+        assert page.locator('#trafficSurface [data-context-help-id="traffic.empty_vs_failed_capture"]').count() == 1
+
+        # 5. Route switch away and back for Agent Skills and Settings
+        _open_route(page, ui_harness.server_url, "#/agent-skills", "#agentSkillsSurface")
+        page.wait_for_selector('#agentSkillsSurface [data-context-help-id="skills.available_enabled_executed"]', state="visible")
+        page.evaluate("() => { location.hash = '#/settings'; }")
+        page.locator("#settingsSurface").wait_for(state="visible")
+        page.wait_for_selector('#settingsSurface [data-context-help-id="settings.secret_scope_and_audit"]', state="visible")
+        page.evaluate("() => { location.hash = '#/agent-skills'; }")
+        page.locator("#agentSkillsSurface").wait_for(state="visible")
+        page.wait_for_selector('#agentSkillsSurface [data-context-help-id="skills.available_enabled_executed"]', state="visible")
+        assert page.locator('#agentSkillsSurface [data-context-help-id="skills.available_enabled_executed"]').count() == 1
+
+        page.evaluate("() => { location.hash = '#/settings'; }")
+        page.locator("#settingsSurface").wait_for(state="visible")
+        page.wait_for_selector('#settingsSurface [data-context-help-id="settings.secret_scope_and_audit"]', state="visible")
+        assert page.locator('#settingsSurface [data-context-help-id="settings.secret_scope_and_audit"]').count() == 1
+
+        assert ui_harness.get_errors(page) == []
+    finally:
+        page.close()

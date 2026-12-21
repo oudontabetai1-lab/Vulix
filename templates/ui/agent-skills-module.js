@@ -101,7 +101,10 @@
     const header = doc.createElement('div');
     header.className = 'agent-skills-header';
     const title = doc.createElement('h2');
-    title.textContent = 'Agent 機能 (Skills)';
+    const titleLabel = doc.createElement('span');
+    titleLabel.textContent = 'Agent 機能 (Skills)';
+    setAttr(titleLabel, 'data-context-help', 'skills.available_enabled_executed');
+    title.appendChild(titleLabel);
     const desc = doc.createElement('p');
     desc.textContent = 'Agentモードおよびハイブリッドモードで自律探索・推論を行う各機能の宣言情報です（表示専用）。';
     header.appendChild(title);
@@ -209,7 +212,10 @@
     const errorBox = doc.createElement('div');
     errorBox.className = 'agent-skills-error';
     const h3 = doc.createElement('h3');
-    h3.textContent = '機能情報を読み込めませんでした';
+    const h3Label = doc.createElement('span');
+    h3Label.textContent = '機能情報を読み込めませんでした';
+    setAttr(h3Label, 'data-context-help', 'skills.available_enabled_executed');
+    h3.appendChild(h3Label);
     const p = doc.createElement('p');
     p.textContent = message || '機能情報が利用できません (unavailable)';
     errorBox.appendChild(h3);
@@ -431,6 +437,11 @@
     if (!doc || !container) return;
     await loadAndRenderCapabilities(container, options);
     await appendSkillSelection(container, options, doc);
+    if (global.VulixContextHelp && typeof global.VulixContextHelp.attachContextHelp === 'function') {
+      global.VulixContextHelp.attachContextHelp(container, {
+        locale: (doc && doc.documentElement && doc.documentElement.lang) || 'ja',
+      });
+    }
   }
 
   /**

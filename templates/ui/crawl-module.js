@@ -712,6 +712,7 @@
     completenessBadge.className = 'crawl-badge crawl-badge-unknown';
     completenessBadge.textContent = '読み込み中...';
     completenessBadge.setAttribute('role', 'status');
+    completenessBadge.setAttribute('data-context-help', 'crawl.scope_and_auth_boundary');
     statusGroup.appendChild(completenessBadge);
 
     const reasonsTooltip = doc.createElement('span');
@@ -2154,6 +2155,11 @@
       zoomGroup.classList.add('crawl-hidden');
     }
     loadCrawlGraph(initialScanId);
+    if (global.VulixContextHelp && typeof global.VulixContextHelp.attachContextHelp === 'function') {
+      global.VulixContextHelp.attachContextHelp(root, {
+        locale: (doc && doc.documentElement && doc.documentElement.lang) || 'ja',
+      });
+    }
 
     return {
       root: root,
