@@ -361,6 +361,21 @@ EXPECTED_COMPONENT_SELECTORS = [
     ".kt-empty",
     ".kt-edge-list, .kt-missing-list",
     ".kt-split-view",
+    ".setup-llm-probe",
+    ".setup-llm-probe-actions",
+    ".setup-llm-probe-btn",
+    ".setup-llm-probe-btn:disabled",
+    ".setup-llm-probe-note, .setup-llm-probe-status, .setup-llm-probe-warning",
+    ".setup-llm-probe-ok",
+    ".setup-llm-probe-policy",
+    ".setup-llm-probe-missing_key, .setup-llm-probe-error",
+    ".setup-llm-probe-warning",
+    ".setup-llm-model-candidates",
+    ".setup-llm-filter-label",
+    ".setup-llm-filter-input",
+    ".setup-llm-model-chip-list",
+    ".setup-llm-model-chip",
+    ".setup-llm-model-chip:hover, .setup-llm-model-chip:focus-visible",
 ]
 
 
