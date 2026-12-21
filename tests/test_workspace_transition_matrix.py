@@ -1530,3 +1530,26 @@ def test_stop_reason_hardening(secret):
     from wscan.workspace_api import _redact_stop_reason
     assert secret not in _redact_stop_reason("stop failed: " + secret)
     assert _redact_stop_reason("Worker could not stop normally") == "Worker could not stop normally"
+
+
+@pytest.mark.parametrize("raises", [False, True])
+@pytest.mark.parametrize("sensitive", [False, True])
+def test_stop_hook_reason_privacy_and_length(tmp_path, monkeypatch, raises, sensitive):
+    server, client = _prepare_server(tmp_path, monkeypatch)
+    _set_view(server, "inspect", assistance="manual")
+    server.scan_in_progress = True
+    secret = "AKIA" + "A1B2" * 4
+    message = secret + " " + "failure " * 100 if sensitive else "Worker could not stop normally"
+    def hook():
+        if raises:
+            raise RuntimeError(message)
+        return {"ok": False, "error": message}
+    server._workspace_stop_hook = hook
+    responses = [client.post("/api/v1/workspace/transition", json={"assessment_id": "default", "from_view": "inspect", "to_view": "observe", "request_stop": True}), client.post("/api/v1/workspace/stop")]
+    for response, status in zip(responses, (409, 500)):
+        assert response.status_code == status
+        reason = response.json()["reason"]
+        assert reason and len(reason) <= 300
+        assert secret not in reason
+        if not sensitive:
+            assert reason.endswith(message)

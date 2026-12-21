@@ -80,7 +80,8 @@ def _redact_stop_reason(text: str) -> str:
     cleaned = _JWT_RE.sub("<redacted>", _PROVIDER_KEY_RE.sub("<redacted>", cleaned))
     cleaned = _STOP_BARE_KEY_RE.sub("<redacted>", cleaned)
     cleaned = _STOP_ABS_PATH_RE.sub("<redacted-path>", cleaned)
-    return cleaned.strip()[:300]
+    # API が付ける説明文の長さも上限内に収める。
+    return cleaned.strip()[:270]
 
 
 def _format_stop_exception(exc: BaseException) -> str:
