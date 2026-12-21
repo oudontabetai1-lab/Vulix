@@ -432,3 +432,13 @@ def test_registered_encoded_secret_is_redacted_and_not_shared(memory, ctx):
         assert sanitize(text) == "[REDACTED]"
         with pytest.raises(ValueError):
             memory.put(ctx, {"kind": "knowledge", "generalized": text})
+
+
+@pytest.mark.parametrize("text", ["a7c93e1f8b2460d5e9a3127cb48f06d2a1e935bc", "&#x73;k-abcdefghijklmnopqrstuvwx", "&lt;&#x73;k-abcdefghijklmnopqrstuvwx&gt;", "https://example.test/reset/a7c93e1f8b2460d5e9a3127cb48f06d2a1e935bc"])
+def test_privacy_hardening_secret(text):
+    assert sanitize(text) != text
+
+
+@pytest.mark.parametrize("text", ["Review the response manually", "commit a7c93e1f8b2460d5e9a3127cb48f06d2a1e935bc", "https://example.test/docs/getting-started"])
+def test_privacy_hardening_safe_twin(text):
+    assert sanitize(text) == text
