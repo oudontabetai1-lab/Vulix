@@ -176,7 +176,19 @@ def test_saved_graph_ui_and_resume(ui_harness: UIHarness):
         assert page.locator('.crawl-detail-drawer a').count() > 0
         page.keyboard.press('Escape')
         if os.environ.get("UPDATE_EXPLORATION_SCREENSHOT") == "1":
-            page.screenshot(path=str(ROOT / 'docs/images/app-exploration-graph.png'), full_page=True)
+            records = []
+            for i in range(12):
+                record = observation(f"diagram-{i}", f"screen-{i}", ts=i + 10)
+                record["url"] = "https://example.test/" + "/".join(["catalog", "products", "details"][0:1 + i % 3]) + f"/item-{i}"
+                records.append(record)
+            with (directory / "http_requests.jsonl").open("a", encoding="utf-8") as output:
+                output.write("\n" + "\n".join(json.dumps(record) for record in records))
+            page.reload()
+            page.locator('[data-graph-filter="layer"]').select_option("knowledge")
+            page.locator('[data-graph-filter="entityKind"]').select_option("page")
+            page.wait_for_function("document.querySelectorAll('.crawl-svg-node').length >= 12")
+            page.locator('.crawl-svg-node').first.evaluate("el => el.blur()")
+            page.screenshot(path=str(ROOT / 'docs/images/app-exploration-graph.png'), full_page=False)
         state["checkpoint_generation"] = 3
         state["exploration_plan"].update(revision=3, remaining_budget=7, replan_reason="resumed")
         (directory / 'agent_state.json').write_text(json.dumps(state), encoding='utf-8')
