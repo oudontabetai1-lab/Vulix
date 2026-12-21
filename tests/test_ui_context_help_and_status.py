@@ -272,8 +272,8 @@ def test_p2_workspace_and_setup_context_help_triggers_e2e(ui_harness: UIHarness)
         page.wait_for_selector('[data-context-help-for="setup.exploration_only_profile"]', state="attached")
 
         for help_id, expected_title in (
-            ("shell.advisor_readonly", "Read-only Advisor"),
-            ("shell.workspace_views_and_assistance", "Workspace views and assistance"),
+            ("shell.advisor_readonly", "読取専用 Advisor"),
+            ("shell.workspace_views_and_assistance", "作業ビューと支援方式"),
         ):
             trigger = page.locator(f'button.context-help-trigger[data-context-help-for="{help_id}"]')
             trigger.wait_for(state="visible")
@@ -288,8 +288,8 @@ def test_p2_workspace_and_setup_context_help_triggers_e2e(ui_harness: UIHarness)
         # open popovers when disclosures are expanded, and clicking inside the
         # popover never flips the opt-in checkbox.
         setup_checks = [
-            (None, "crawl", "passive_observation", "setup.passive_observation", "Passive observation"),
-            ("agent", "ai", "exploration_only_profile", "setup.exploration_only_profile", "Exploration-only profile"),
+            (None, "crawl", "passive_observation", "setup.passive_observation", "受動観測（Passive observation）"),
+            ("agent", "ai", "exploration_only_profile", "setup.exploration_only_profile", "探索専用プロファイル（Exploration-only）"),
         ]
         for mode, tab_id, toggle_name, help_id, expected_title in setup_checks:
             if mode:
