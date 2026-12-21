@@ -41,3 +41,4 @@ tests/test_workspace_notifications_and_exploration_guards.py # synthetic notific
 tests/test_exploration_qa_contracts.py # synthetic cross-cutting QA matrix: mode comparison, 7-class safety negatives, failure/resume/budget/LLM-off/concurrency/longrun resilience, and native-only completeness (no server, browser, or scan)
 tests/benchmarks/test_exploration_quality_gate.py # deterministic 7-metric exploration/observation/advisor quality benchmark integrated with AgentEvalGate and ReplayGate (no server, browser, or scan)
 tests/test_exploration_advisor_ci_e2e.py # UIHarness real-browser E2E from manual observation to sitemap, alerts, notes, context chat, and inspector review (loopback only, no scan)
+tests/test_workspace_transition_matrix.py # full 12-direction workspace view transition matrix, stop/hold/timeout, permission revalidation, isolation, LLM-off, legacy compat, zero-tx MockTransport, and representative UIHarness browser path (loopback only, no scan)
