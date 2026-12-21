@@ -28,7 +28,7 @@
       'switchCenterTab', 'smOnSearch', 'smSetMode', 'smExpandAll', 'smZoom', 'smResetView',
       'sendCrawlReview', 'openCrawlReviewDetails', 'openManualCrawlFromReview',
       'renderCrawlReviewList', 'confirmPlan', 'filterFindings', 'showNetTab',
-      'togglePayloadExpand', 'openLightbox', '_smHidePopover', 'openScenarioBuilder',
+      'togglePayloadExpand', 'toggleUrlList', 'openLightbox', '_smHidePopover', 'openScenarioBuilder',
       'scnAddStep', 'scnLoadLoginTemplate', 'scnCloseBuilder', 'scnSaveBuilder',
       'scnSetField', 'scnChangeAction', 'scnMoveStep', 'scnDuplicateStep', 'scnDeleteStep',
       'scnPalFill', 'scnPalAddForm', 'scnPalNavigate', 'scnDeleteFlow',
@@ -432,7 +432,7 @@
 .hdr-view-toggle { display: none; }
 /* 状態表示の正本は /app の共通ヘッダー。この style は移植先だけに入るので単独 /monitor は不変。 */
 /* wsBadge は JS が className を書き換えるので id で指定する。 */
-.header .shell-duplicate, .header #wsBadge { display: none !important; }
+.shell-duplicate, .header #wsBadge { display: none !important; }
 .header { flex-wrap: wrap; gap: 6px 10px; }
 .header .monitor-toolbar-secondary {
   margin-left: auto;
@@ -560,6 +560,7 @@
   align-items: center;
   gap: 4px;
   margin-left: auto;
+  order: 1;
 }
 .pane-header-btn {
   background: transparent;
@@ -573,7 +574,7 @@
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  font-size: 11px;
+  font-size: var(--font-size-2xs, 0.7rem);
   line-height: 1;
 }
 .pane-header-btn:hover {
@@ -631,6 +632,11 @@
   .panel-header, .panel-header > div { flex-wrap: wrap; gap: 4px; }
 }
 @media (max-width: 767px) {
+  :host {
+    height: auto;
+    min-height: calc(100vh - 58px);
+    overflow: visible;
+  }
   .header {
     flex-wrap: wrap !important;
     gap: 6px 10px !important;
@@ -642,7 +648,11 @@
   }
   .main {
     flex-direction: column !important;
-    overflow-y: auto !important;
+    overflow-y: visible !important;
+    min-height: 280px !important;
+  }
+  .current-test {
+    max-height: 240px;
   }
   .pane-separator {
     display: none !important;

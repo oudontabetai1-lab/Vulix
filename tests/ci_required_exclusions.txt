@@ -431,3 +431,4 @@ tests/test_exploration_methods_matrix_e2e.py # local loopback fixture servers (e
 tests/test_workspace_transition_matrix_e2e.py # starts local ThreadingHTTPServer (SERVER_PATTERN -> server/app in ci_test_selection) and opt-in WSCAN_E2E=1 full 12-direction Chromium E2E; outbound zero-tx across all 12 transitions is enforced in CI-required tests/test_workspace_transition_matrix.py via wired HTTPTransport/AsyncHTTPTransport/http.client interception
 
 tests/test_ui_readability_audit.py # isolated headless readability measurements; run separately
+tests/test_ui_monitor_readability.py # isolated headless monitor readability measurements; run separately
