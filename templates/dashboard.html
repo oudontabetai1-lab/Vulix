@@ -6985,6 +6985,25 @@ function updateScreenshot(b64, label) {
   }
 }
 
+function _syncFindingRovingTabindex(panel, preferredCard) {
+  if (!panel) return null;
+  const allCards = [...panel.querySelectorAll('.finding-card')];
+  const visibleCards = allCards.filter(c => c.style.display !== 'none');
+  allCards.forEach(c => { c.tabIndex = -1; });
+  if (!visibleCards.length) return null;
+  const root = typeof panel.getRootNode === 'function' ? panel.getRootNode() : document;
+  const activeEl = root && root.activeElement;
+  let target = (preferredCard && visibleCards.includes(preferredCard)) ? preferredCard : null;
+  if (!target && activeEl && visibleCards.includes(activeEl)) target = activeEl;
+  if (!target && state.activeFindingKey && state.findingCards) {
+    const byKey = state.findingCards.get(state.activeFindingKey);
+    if (byKey && visibleCards.includes(byKey)) target = byKey;
+  }
+  if (!target) target = visibleCards.find(c => c.classList.contains('is-active')) || visibleCards[0];
+  target.tabIndex = 0;
+  return target;
+}
+
 function addFinding(data) {
   // 重複抑止: 再接続/履歴再送で同じ finding が二重にカード化されるのを防ぐ。
   const key = findingKey(data);
@@ -7012,28 +7031,49 @@ function addFinding(data) {
   ).join('');
   const card = document.createElement('div');
   card.className = 'finding-card';
-  card.tabIndex = 0;
+  card.tabIndex = -1;
   card.dataset.severity = sev;
   card.dataset.confidence = confidence;
   card.dataset.confirmed = isFindingConfirmed(data) ? 'true' : 'false';
   if (!panel.dataset.kbdBound) {
     panel.dataset.kbdBound = '1';
+    panel.addEventListener('focusin', (ev) => {
+      const cardEl = ev.target && ev.target.closest ? ev.target.closest('.finding-card') : null;
+      if (!cardEl || ev.target !== cardEl) return;
+      const cardKey = findingCardKeys.get(cardEl);
+      if (cardKey) state.activeFindingKey = cardKey;
+      _syncFindingRovingTabindex(panel, cardEl);
+    });
     panel.addEventListener('keydown', (ev) => {
       const current = ev.target.closest('.finding-card');
       if (!current || ev.target !== current) return;
       const visibleCards = [...panel.querySelectorAll('.finding-card')].filter(c => c.style.display !== 'none');
       const idx = visibleCards.indexOf(current);
+      let next = null;
       if (ev.key === 'ArrowDown' && idx >= 0 && idx < visibleCards.length - 1) {
-        ev.preventDefault();
-        visibleCards[idx + 1].focus();
+        next = visibleCards[idx + 1];
       } else if (ev.key === 'ArrowUp' && idx > 0) {
-        ev.preventDefault();
-        visibleCards[idx - 1].focus();
+        next = visibleCards[idx - 1];
+      } else if (ev.key === 'Home' && visibleCards.length > 0) {
+        next = visibleCards[0];
+      } else if (ev.key === 'End' && visibleCards.length > 0) {
+        next = visibleCards[visibleCards.length - 1];
       } else if (ev.key === 'Enter' || ev.key === ' ') {
         ev.preventDefault();
         visibleCards.forEach(c => c.classList.toggle('is-active', c === current));
+        const cardKey = findingCardKeys.get(current);
+        if (cardKey) state.activeFindingKey = cardKey;
+        _syncFindingRovingTabindex(panel, current);
         const det = current.querySelector('details.fc-details');
         if (det) det.open = !det.open;
+        return;
+      }
+      if (next) {
+        ev.preventDefault();
+        const cardKey = findingCardKeys.get(next);
+        if (cardKey) state.activeFindingKey = cardKey;
+        _syncFindingRovingTabindex(panel, next);
+        next.focus();
       }
     });
   }
@@ -7088,11 +7128,18 @@ function addFinding(data) {
     }
     panel.removeChild(removed);
   }
+  _syncFindingRovingTabindex(panel);
   return true;
 }
 
 function replaceFindings(findings) {
   const panel = document.getElementById('findingsPanel');
+  const panelRoot = panel && typeof panel.getRootNode === 'function' ? panel.getRootNode() : document;
+  const prevActive = panelRoot && panelRoot.activeElement;
+  const wasFocusedCard = Boolean(
+    panel && prevActive && panel.contains(prevActive) && prevActive.classList && prevActive.classList.contains('finding-card')
+  );
+  const focusedKey = wasFocusedCard ? findingCardKeys.get(prevActive) : null;
   panel.innerHTML = '';
   state.findingKeys = new Set();  // full re-sync: rebuild dedup index from scratch
   state.findingCards = new Map();  // カード参照も貼り直す
@@ -7115,6 +7162,14 @@ function replaceFindings(findings) {
     return;
   }
   findings.slice().reverse().forEach(addFinding);
+  const preferredCard = focusedKey ? state.findingCards.get(focusedKey) : null;
+  if (wasFocusedCard) {
+    const visibleCards = [...panel.querySelectorAll('.finding-card')].filter(c => c.style.display !== 'none');
+    const targetCard = _syncFindingRovingTabindex(panel, preferredCard || visibleCards[0] || null);
+    if (targetCard) targetCard.focus();
+  } else {
+    _syncFindingRovingTabindex(panel);
+  }
 }
 
 function updateRequest(req) {
@@ -7313,6 +7368,12 @@ function confirmPlan() {
 
 // ─── U-2: Finding filter ────────────────────────────────────────
 function filterFindings() {
+  const panel = document.getElementById('findingsPanel');
+  const panelRoot = panel && typeof panel.getRootNode === 'function' ? panel.getRootNode() : document;
+  const prevActive = panelRoot && panelRoot.activeElement;
+  const wasFocusedCard = Boolean(
+    panel && prevActive && panel.contains(prevActive) && prevActive.classList && prevActive.classList.contains('finding-card')
+  );
   const sev = (document.getElementById('filterSeverity')?.value || '').toLowerCase();
   const ver = (document.getElementById('filterVerification')?.value || '').toLowerCase();
   const q   = (document.getElementById('filterSearch')?.value || '').toLowerCase();
@@ -7325,6 +7386,10 @@ function filterFindings() {
     const searchOk = !q || text.includes(q);
     card.style.display = (sevOk && verOk && searchOk) ? '' : 'none';
   });
+  const target = _syncFindingRovingTabindex(panel);
+  if (wasFocusedCard && prevActive.style.display === 'none' && target) {
+    target.focus();
+  }
 }
 
 // ─── Crawl Review (pre-attack page list) ────────────────────────
@@ -7990,6 +8055,12 @@ function _smRenderExplorer(model) {
   _hideSmTooltip(); _smHidePopover();
   const tree = document.getElementById('smTree');
   const detail = document.getElementById('smDetail');
+  const treeRoot = tree && typeof tree.getRootNode === 'function' ? tree.getRootNode() : document;
+  const prevActive = treeRoot && treeRoot.activeElement;
+  const prevFocusedRow = prevActive && tree && tree.contains(prevActive) && prevActive.closest
+    ? prevActive.closest('.sm-trow')
+    : null;
+  const prevFocusedUrl = prevFocusedRow ? prevFocusedRow.getAttribute('data-u') : null;
   const { all, children, desc } = model;
   const visibleSet = new Set(model.visible.map(n => n.url));
   if (!state.smSelected || !all[state.smSelected]) {
@@ -8005,13 +8076,38 @@ function _smRenderExplorer(model) {
     const c = _smNodeColor(n);
     const caret = kids.length ? `<span class="sm-tcaret" data-act="toggle" data-u="${escapeHtml(u)}">${state.smCollapsed[u] ? '▶' : '▼'}</span>` : '<span class="sm-tcaret"></span>';
     const label = _smShort(u).replace(/^…?\/?/, '') || '/';
-    let html = `<div class="sm-trow ${u === state.smSelected ? 'sel' : ''}" role="treeitem" tabindex="0" aria-selected="${u === state.smSelected ? 'true' : 'false'}" style="padding-left:${ind * 14 + 4}px" data-act="sel" data-u="${escapeHtml(u)}">`
+    let html = `<div class="sm-trow ${u === state.smSelected ? 'sel' : ''}" role="treeitem" tabindex="-1" aria-selected="${u === state.smSelected ? 'true' : 'false'}" style="padding-left:${ind * 14 + 4}px" data-act="sel" data-u="${escapeHtml(u)}">`
       + caret + `<span class="sm-dot" style="background:${c}"></span><span>${escapeHtml(label)}</span>`
       + (kids.length ? `<span class="sm-tcount">${desc[u]}</span>` : '') + `</div>`;
     if (!state.smCollapsed[u]) kids.sort((a, b) => a.localeCompare(b)).forEach(k => { html += rowHtml(k, ind + 1); });
     return html;
   };
   tree.innerHTML = roots.map(r => rowHtml(r, 0)).join('') || '<div style="color:var(--text-muted);padding:8px">巡回待ち…</div>';
+  const syncTreeRoving = (preferredRow) => {
+    const rows = [...tree.querySelectorAll('.sm-trow')];
+    rows.forEach(r => { r.tabIndex = -1; });
+    if (!rows.length) return null;
+    let target = (preferredRow && rows.includes(preferredRow)) ? preferredRow : null;
+    if (!target && state.smSelected) {
+      target = rows.find(r => r.getAttribute('data-u') === state.smSelected) || null;
+    }
+    if (!target) target = rows[0];
+    target.tabIndex = 0;
+    return target;
+  };
+  if (prevFocusedRow) {
+    const renderedRows = [...tree.querySelectorAll('.sm-trow')];
+    const restoreRow = renderedRows.find(r => r.getAttribute('data-u') === prevFocusedUrl) || renderedRows[0] || null;
+    const target = syncTreeRoving(restoreRow);
+    if (target) target.focus();
+  } else {
+    syncTreeRoving(null);
+  }
+  tree.onfocusin = (ev) => {
+    const row = ev.target && ev.target.closest ? ev.target.closest('.sm-trow') : null;
+    if (!row) return;
+    syncTreeRoving(row);
+  };
   tree.onclick = (ev) => {
     const t = ev.target.closest('[data-act]'); if (!t) return;
     const u = t.getAttribute('data-u'); if (u == null) return;
@@ -8024,12 +8120,15 @@ function _smRenderExplorer(model) {
     if (!row) return;
     const rows = [...tree.querySelectorAll('.sm-trow')];
     const idx = rows.indexOf(row);
+    let next = null;
     if (ev.key === 'ArrowDown' && idx >= 0 && idx < rows.length - 1) {
-      ev.preventDefault();
-      rows[idx + 1].focus();
+      next = rows[idx + 1];
     } else if (ev.key === 'ArrowUp' && idx > 0) {
-      ev.preventDefault();
-      rows[idx - 1].focus();
+      next = rows[idx - 1];
+    } else if (ev.key === 'Home' && rows.length > 0) {
+      next = rows[0];
+    } else if (ev.key === 'End' && rows.length > 0) {
+      next = rows[rows.length - 1];
     } else if (ev.key === 'Enter' || ev.key === ' ') {
       ev.preventDefault();
       const u = row.getAttribute('data-u');
@@ -8037,8 +8136,17 @@ function _smRenderExplorer(model) {
         state.smSelected = u;
         _sitemapRerender();
         const nextRow = [...tree.querySelectorAll('.sm-trow')].find(el => el.getAttribute('data-u') === u);
-        if (nextRow) nextRow.focus();
+        if (nextRow) {
+          syncTreeRoving(nextRow);
+          nextRow.focus();
+        }
       }
+      return;
+    }
+    if (next) {
+      ev.preventDefault();
+      syncTreeRoving(next);
+      next.focus();
     }
   };
   // Right detail.

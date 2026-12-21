@@ -19,7 +19,7 @@ def test_readability_measurements(ui_harness: UIHarness, width, tmp_path):
             page.wait_for_selector("main")
             if route == "setup":
                 page.wait_for_selector("#setupSurface")
-            page.wait_for_timeout(300)
+            page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
             result = page.evaluate("""() => ({
                 overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
             })""")
@@ -41,8 +41,12 @@ def test_setup_check_rows_and_keyboard(ui_harness: UIHarness, tmp_path):
             page.wait_for_selector("#setupSurface")
             page.wait_for_selector('.setup-check-item', state='attached')
             for mode in ["normal", "agent", "hybrid", "exploration"]:
-                page.locator(f'.setup-mode-btn[data-mode="{mode if mode != "exploration" else "agent"}"]').click()
-                page.wait_for_timeout(100)
+                target_mode = mode if mode != "exploration" else "agent"
+                page.locator(f'.setup-mode-btn[data-mode="{target_mode}"]').click()
+                page.wait_for_function(
+                    "(m) => document.querySelector(`.setup-mode-btn[data-mode=\"${m}\"]`)?.getAttribute('aria-pressed') === 'true' || document.querySelector(`.setup-mode-btn[data-mode=\"${m}\"]`)?.classList.contains('active')",
+                    arg=target_mode,
+                )
                 if mode == "exploration":
                     page.locator('#field_toggles_exploration_only_profile').evaluate("e => {e.checked=true;e.dispatchEvent(new Event('change',{bubbles:true}));}")
                 page.evaluate("""() => {
@@ -72,7 +76,9 @@ def test_setup_check_rows_and_keyboard(ui_harness: UIHarness, tmp_path):
         assert all(m['rows'] for m in measurements), 'A matrix case has no visible check rows'
         assert all(not r['overlaps'] and not r['clipped'] and r['nameWidth'] >= 80 and 1 <= r['lines'] <= 8 for m in measurements for r in m['rows'])
         page.locator('.setup-mode-btn[data-mode="normal"]').click()
-        page.wait_for_timeout(100)
+        page.wait_for_function(
+            "() => document.querySelector('.setup-mode-btn[data-mode=\"normal\"]')?.getAttribute('aria-pressed') === 'true' || document.querySelector('.setup-mode-btn[data-mode=\"normal\"]')?.classList.contains('active')"
+        )
         row = page.locator('.setup-check-item').filter(has=page.locator('input:enabled')).first
         checkbox = row.locator('input')
         checkbox.focus()
@@ -113,20 +119,38 @@ def test_setup_llm_form_layout(ui_harness: UIHarness, tmp_path):
                     page.set_viewport_size(dict(width=width,height=1000))
                     result = page.evaluate("""() => {
                         const panel=document.querySelector('#cfgLlm').closest('[role=tabpanel]');
+                        const panelRect=panel.getBoundingClientRect();
                         const controls=[...panel.querySelectorAll('input,select')].filter(e=>e.getClientRects().length);
                         controls.forEach(e=>{if(e.tagName==='INPUT' && e.type!=='checkbox') e.value=e.id.includes('Url') ? 'https://example.test/'+'segment/'.repeat(40) : 'synthetic-model-'.repeat(6);});
                         const rect=e=>{const r=e.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height,right:r.right,bottom:r.bottom};};
                         return {overflow:document.documentElement.scrollWidth>document.documentElement.clientWidth,fields:controls.map(e=>{
                             const label=document.querySelector(`label[for="${e.id}"]`);
                             const a=rect(e),b=label?rect(label):null;
-                            return {id:e.id,input:a,label:b,overlap:b && Math.min(a.right,b.right)>Math.max(a.x,b.x)+1 && Math.min(a.bottom,b.bottom)>Math.max(a.y,b.y)+1,clipped:e.clientWidth<e.offsetWidth-8 || (label && label.scrollWidth>label.clientWidth+1)};
+                            // Compare control bounds to the tabpanel instead of clientWidth vs offsetWidth (Chromium 161 excludes horizontal padding from input.clientWidth).
+                            const inputClipped=a.width<=0 || a.height<=0 || a.right>panelRect.right+1 || a.x<panelRect.x-1;
+                            const labelClipped=Boolean(label && label.scrollWidth>label.clientWidth+1);
+                            return {id:e.id,input:a,label:b,overlap:Boolean(b && Math.min(a.right,b.right)>Math.max(a.x,b.x)+1 && Math.min(a.bottom,b.bottom)>Math.max(a.y,b.y)+1),inputClipped,labelClipped,clipped:inputClipped || labelClipped};
                         })};
                     }""")
                     results.append(dict(language=language,provider=provider,width=width,**result))
         (tmp_path/'llm-measurements.json').write_text(json.dumps(results))
         print(json.dumps(results))
         assert all(r['fields'] and not r['overflow'] for r in results)
-        assert all(not f['overlap'] and not f['clipped'] for r in results for f in r['fields'])
+        failing = [
+            {
+                'language': r['language'],
+                'provider': r['provider'],
+                'width': r['width'],
+                'id': f['id'],
+                'overlap': f['overlap'],
+                'inputClipped': f['inputClipped'],
+                'labelClipped': f['labelClipped'],
+            }
+            for r in results
+            for f in r['fields']
+            if f['overlap'] or f['clipped']
+        ]
+        assert not failing, f"LLM form layout overlap/clipping failures: {failing[:10]}"
         controls=page.locator('#cfgLlm').evaluate("""e => [...e.closest('[role=tabpanel]').querySelectorAll('input,select')].filter(e=>e.getClientRects().length && !e.disabled).map(e=>e.id)""")
         for first,second in zip(controls,controls[1:]):
             a=page.locator(f'#{first}').bounding_box()

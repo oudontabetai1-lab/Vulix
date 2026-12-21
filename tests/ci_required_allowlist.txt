@@ -43,3 +43,8 @@ tests/test_exploration_qa_contracts.py # synthetic cross-cutting QA matrix: mode
 tests/benchmarks/test_exploration_quality_gate.py # deterministic 7-metric exploration/observation/advisor quality benchmark integrated with AgentEvalGate and ReplayGate (no server, browser, or scan)
 tests/test_exploration_advisor_ci_e2e.py # UIHarness real-browser E2E from manual observation to sitemap, alerts, notes, context chat, and inspector review (loopback only, no scan)
 tests/test_workspace_transition_matrix.py # full 12-direction workspace view transition matrix, stop/hold/timeout, permission revalidation, isolation, LLM-off, legacy compat, zero-tx MockTransport, and representative UIHarness browser path (loopback only, no scan)
+tests/test_ui_context_help.py # deterministic context-help registry, i18n, and DOM contract unit tests (no browser, no network, no scan)
+tests/test_ui_readability_audit.py # UIHarness headless readability, Setup check row layout, and LLM form keyboard tests across viewports (loopback only, no scan)
+tests/test_ui_monitor_readability.py # UIHarness headless Monitor layout, readability, keyboard navigation, and roving tabindex tests (loopback only, no scan)
+tests/test_ui_screens_readability.py # UIHarness headless Portal, Crawl, Settings, Traffic, roving tabindex, and 200% zoom readability tests (loopback only, no scan)
+tests/test_ui_context_help_placement.py # UIHarness headless context-help placement, viewport clamping, scroll tracking, keyboard, hover, and 200% zoom tests (loopback only, no scan)

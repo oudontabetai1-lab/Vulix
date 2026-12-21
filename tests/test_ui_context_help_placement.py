@@ -355,7 +355,10 @@ def test_context_help_popover_repositions_on_scroll(ui_harness: UIHarness):
             return s.scrollTop;
         }""")
         assert scrolled >= 90, f"Expected #summarySurface to scroll, got scrollTop={scrolled}"
-        page.wait_for_timeout(100)
+        page.wait_for_function(
+            "(prevY) => { const p = document.querySelector('aside.context-help-popover'); return Boolean(p && Math.abs(p.getBoundingClientRect().y - prevY) > 50); }",
+            arg=before_popover["y"],
+        )
 
         after_trigger = trigger.bounding_box()
         after_popover = popover.bounding_box()
