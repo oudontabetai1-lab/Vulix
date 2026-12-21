@@ -38,9 +38,32 @@
     ['shell.advisor_readonly', 'shell', 'P2', 'Read-only Advisor', 'Advisor cards, context chat, and notifications read local evidence only with zero target network traffic and never start scans.'],
   ];
 
-  function localeEntry(label, description, lang) {
+  const LOCALE_OVERRIDES = {
+    'monitor.scan_state_vs_ws_state': {
+      ja: {
+        label: '実行状態と接続状態',
+        short_description: 'バックエンドのスキャン実行状態と、ダッシュボードの WebSocket 接続状態は独立しています。',
+        purpose: 'スキャンの実行状態（running / done / aborted / error）と、ブラウザ〜サーバ間のリアルタイム接続状態（connected / reconnecting / disconnected / 再ログインが必要 / unknown）を分けて示します。',
+        effect_or_scope: 'ヘッダーの実行状態バッジと接続状態バッジに適用されます。一時的なネットワーク切断（disconnected）が発生しても、バックエンドのスキャンは中断されずに継続するため、完了と誤認するのを防ぎます。',
+        prerequisites: '現在のスキャンコンテキストに表示される実行状態と接続状態の両方を確認してください。',
+        risk_and_caveats: 'disconnected 状態の間はダッシュボードの表示メトリクスが一時停止しますが、バックエンドのスキャンは継続しています。再接続成功時に最新スナップショットへ自動的に同期されます。',
+        status_meanings: '実行状態: running / done / aborted / error。接続状態: connected / reconnecting / disconnected / 再ログインが必要 / unknown。unknown は一度も接続できていない状態、再ログインが必要は認証が失効して再接続を止めた状態です。',
+      },
+      en: {
+        label: 'Scan state vs connection state',
+        short_description: 'Backend scan execution state and dashboard WebSocket connection state are independent.',
+        purpose: 'Separates backend scan execution status (running / done / aborted / error) from frontend WebSocket connection state (connected / reconnecting / disconnected / login required / unknown).',
+        effect_or_scope: 'Applies to the scan header execution and connection badges. Temporary network loss (disconnected) does not interrupt backend scan execution, preventing operators from mistaking disconnects for scan completion.',
+        prerequisites: 'Check both the execution state badge and the connection state badge in the current scan context.',
+        risk_and_caveats: 'Displayed metrics pause while disconnected even though backend scanning continues; metrics automatically resynchronize with the latest snapshot once the WebSocket reconnects.',
+        status_meanings: 'Execution: running / done / aborted / error. Connection: connected / reconnecting / disconnected / login required / unknown. unknown means never connected; login required means authentication expired and reconnecting has stopped.',
+      },
+    },
+  };
+
+  function localeEntry(id, label, description, lang) {
     const suffix = lang === 'en' ? '' : '。';
-    return {
+    const base = {
       label,
       short_description: description,
       purpose: description + suffix,
@@ -51,6 +74,8 @@
       related_help_ids: [],
       docs_url: '/docs/ui-context-help-inventory.md',
     };
+    const override = LOCALE_OVERRIDES[id] && LOCALE_OVERRIDES[id][lang];
+    return override ? Object.assign(base, override) : base;
   }
 
   const HELP_METADATA = Object.freeze(ITEMS.reduce((out, [id, screen, priority, label, description]) => {
@@ -61,8 +86,8 @@
       priority,
       placement_reason: 'Place beside the corresponding non-check label, status, or control.',
       locales: {
-        ja: localeEntry(label, description, 'ja'),
-        en: localeEntry(label, description, 'en'),
+        ja: localeEntry(id, label, description, 'ja'),
+        en: localeEntry(id, label, description, 'en'),
       },
     });
     return out;

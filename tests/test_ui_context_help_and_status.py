@@ -191,15 +191,19 @@ def test_scan_context_status_bar_rendering_and_redaction(ui_harness: UIHarness):
         assert "<redacted>@" in ctx_text or "<redacted>@" in full_html
         assert "auth_token=<redacted>" in ctx_text or "auth_token=<redacted>" in full_html
 
-        # 6. Status Help Button trigger
-        status_help = scan_ctx.locator(".setup-check-info")
+        # 6. Status Help Button trigger: single unified context-help (i), no duplicate check-help (i)
+        assert scan_ctx.locator(".setup-check-info").count() == 0
+        status_help = scan_ctx.locator('[data-context-help-id="monitor.scan_state_vs_ws_state"]')
         assert status_help.count() == 1
+        assert scan_ctx.locator('.setup-check-info, [data-context-help-id="monitor.scan_state_vs_ws_state"]').count() == 1
         status_help.click()
 
-        popover = page.locator(".setup-check-popover")
+        popover = page.locator(".context-help-popover")
         popover.wait_for(state="visible")
-        assert "実行状態と通信状態の分離" in popover.locator("h3").inner_text()
-        popover.locator(".setup-check-popover-close").click()
+        pop_text = popover.inner_text()
+        for expected in ("connected", "reconnecting", "disconnected", "再ログインが必要", "unknown", "再接続"):
+            assert expected in pop_text, f"Expected '{expected}' in header status help popover"
+        popover.locator(".context-help-close").click()
         popover.wait_for(state="detached")
 
         assert len(ui_harness.get_errors(page)) == 0

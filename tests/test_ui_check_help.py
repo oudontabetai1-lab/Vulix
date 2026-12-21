@@ -26,8 +26,7 @@ REQUIRED_TOPICS = [
     "provenance_deterministic_vs_agent",
     "verification_confirmed_vs_unconfirmed",
     "finding_triage_status",
-    # 5) Monitor / Connection / Freshness States
-    "status_execution_vs_connection",
+    # 5) Monitor / Freshness States
     "freshness_live_vs_stale",
     "partial_incomplete_scan",
 ]
@@ -40,7 +39,7 @@ def _run_node(code: str) -> dict:
 
 
 def test_feature_help_catalog_structure_and_completeness():
-    """Verify that all 15 required feature help topics exist in both Japanese and English."""
+    """Verify that all 14 required feature help topics exist in both Japanese and English."""
     script = """
     const { FEATURE_HELP_CATALOG } = require('./templates/ui/check-help.js');
     console.log(JSON.stringify(FEATURE_HELP_CATALOG));

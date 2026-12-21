@@ -512,7 +512,7 @@ def test_live_updates_keep_focus_and_announce_only_state_changes(open_monitor, r
     page.evaluate(f"() => {{ location.hash = '#/{route}?scan={SCAN_ID}'; }}")
     page.wait_for_function("r => document.querySelector('#viewTitle').textContent.toLowerCase() === r", arg=route)
     _expect(page, stream, "connected", "fresh", "running")
-    page.locator("#scanContext .setup-check-info").focus()
+    page.locator('#scanContext [data-context-help-id="monitor.scan_state_vs_ws_state"]').focus()
     page.evaluate(OBSERVE_JS)
     for i in range(5):
         stream.sockets[-1].send(stream.envelope("progress", 2 + i * 2, {
@@ -522,11 +522,11 @@ def test_live_updates_keep_focus_and_announce_only_state_changes(open_monitor, r
     page.wait_for_function("() => document.querySelector('#scanContext .scan-status-message').textContent === 'step 4'")
     assert page.locator("#scanContext .scan-progress-badge").inner_text() == "50%"
     assert page.evaluate("() => window.__announced") == []
-    assert page.evaluate("() => document.activeElement.classList.contains('setup-check-info')")
+    assert page.evaluate("() => document.activeElement.getAttribute('data-context-help-id') === 'monitor.scan_state_vs_ws_state'")
     stream.sockets[-1].send(stream.envelope("intervention_state", 12, {"paused": True}))
     _expect(page, stream, "connected", "fresh", "paused")
     assert any("paused" in text for text in page.evaluate("() => window.__announced"))
-    assert page.evaluate("() => document.activeElement.classList.contains('setup-check-info')")
+    assert page.evaluate("() => document.activeElement.getAttribute('data-context-help-id') === 'monitor.scan_state_vs_ws_state'")
 
 
 def test_status_message_masks_other_schemes_and_bare_pairs(open_monitor):

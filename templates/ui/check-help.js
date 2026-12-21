@@ -90,13 +90,6 @@
         impact: '次回スキャン実行時や差分スキャン（Diff Scan）時に、既知の受容済みリスクや対処済み項目との比較を正確に行えます。',
         limitations: 'トリアージ記録は検出重複キー（Dedup Key）に紐づくため、エンドポイントURLやパラメータ名が大きく改変されると再レビューが必要です。'
       },
-      status_execution_vs_connection: {
-        title: '実行状態と通信状態の分離 (Execution vs Connection)',
-        short_description: 'スキャンプロセスの実行状態とブラウザ-サーバ間のWebSocket通信状態の明確な区分',
-        meaning: 'スキャンの実行状態（running / done / aborted / error）と、ダッシュボードとサーバを結ぶリアルタイム通信状態（connected / reconnecting / disconnected / 再ログインが必要 / unknown）は独立しています。unknown は一度も接続できていない状態、再ログインが必要は認証が失効して再接続を止めた状態です。',
-        impact: '一時的なネットワーク切断やWi-Fi断（disconnected）が発生しても、バックエンドのスキャンは中断されずに継続していることを正しく把握でき、完了と誤認することを防ぎます。',
-        limitations: 'disconnected状態の間はダッシュボードの表示メトリクスが一時停止し、再接続成功時に最新スナップショットが同期されます。'
-      },
       freshness_live_vs_stale: {
         title: 'データ鮮度 (Data Freshness: Live vs Stale vs Snapshot)',
         short_description: '表示されているメトリクスがリアルタイム同期中か過去のスナップショットかの判別',
@@ -196,13 +189,6 @@
         meaning: 'Tracks each finding through unreviewed, confirmed, false_positive, accepted, and fixed statuses.',
         impact: 'Facilitates collaboration between security and engineering teams and informs diff scans against known accepted risks.',
         limitations: 'Triage records link to deduplication keys; substantial endpoint refactoring may require re-triaging.'
-      },
-      status_execution_vs_connection: {
-        title: 'Execution vs Connection State',
-        short_description: 'Explicit separation between backend scan execution and frontend WebSocket connection',
-        meaning: 'Scan execution status (running/done/aborted/error) is distinct from frontend WebSocket transport state (connected/reconnecting/disconnected/login required/unknown; unknown means never connected; login required means authentication expired and reconnecting has stopped).',
-        impact: 'Prevents operators from mistaking temporary network loss for scan completion, keeping status transparent.',
-        limitations: 'Metrics are paused while disconnected and will catch up automatically once the WebSocket reconnects.'
       },
       freshness_live_vs_stale: {
         title: 'Data Freshness (Live vs Stale vs Snapshot)',
