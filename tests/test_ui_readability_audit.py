@@ -119,20 +119,38 @@ def test_setup_llm_form_layout(ui_harness: UIHarness, tmp_path):
                     page.set_viewport_size(dict(width=width,height=1000))
                     result = page.evaluate("""() => {
                         const panel=document.querySelector('#cfgLlm').closest('[role=tabpanel]');
+                        const panelRect=panel.getBoundingClientRect();
                         const controls=[...panel.querySelectorAll('input,select')].filter(e=>e.getClientRects().length);
                         controls.forEach(e=>{if(e.tagName==='INPUT' && e.type!=='checkbox') e.value=e.id.includes('Url') ? 'https://example.test/'+'segment/'.repeat(40) : 'synthetic-model-'.repeat(6);});
                         const rect=e=>{const r=e.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height,right:r.right,bottom:r.bottom};};
                         return {overflow:document.documentElement.scrollWidth>document.documentElement.clientWidth,fields:controls.map(e=>{
                             const label=document.querySelector(`label[for="${e.id}"]`);
                             const a=rect(e),b=label?rect(label):null;
-                            return {id:e.id,input:a,label:b,overlap:b && Math.min(a.right,b.right)>Math.max(a.x,b.x)+1 && Math.min(a.bottom,b.bottom)>Math.max(a.y,b.y)+1,clipped:e.clientWidth<e.offsetWidth-8 || (label && label.scrollWidth>label.clientWidth+1)};
+                            // Compare control bounds to the tabpanel instead of clientWidth vs offsetWidth (Chromium 161 excludes horizontal padding from input.clientWidth).
+                            const inputClipped=a.width<=0 || a.height<=0 || a.right>panelRect.right+1 || a.x<panelRect.x-1;
+                            const labelClipped=Boolean(label && label.scrollWidth>label.clientWidth+1);
+                            return {id:e.id,input:a,label:b,overlap:Boolean(b && Math.min(a.right,b.right)>Math.max(a.x,b.x)+1 && Math.min(a.bottom,b.bottom)>Math.max(a.y,b.y)+1),inputClipped,labelClipped,clipped:inputClipped || labelClipped};
                         })};
                     }""")
                     results.append(dict(language=language,provider=provider,width=width,**result))
         (tmp_path/'llm-measurements.json').write_text(json.dumps(results))
         print(json.dumps(results))
         assert all(r['fields'] and not r['overflow'] for r in results)
-        assert all(not f['overlap'] and not f['clipped'] for r in results for f in r['fields'])
+        failing = [
+            {
+                'language': r['language'],
+                'provider': r['provider'],
+                'width': r['width'],
+                'id': f['id'],
+                'overlap': f['overlap'],
+                'inputClipped': f['inputClipped'],
+                'labelClipped': f['labelClipped'],
+            }
+            for r in results
+            for f in r['fields']
+            if f['overlap'] or f['clipped']
+        ]
+        assert not failing, f"LLM form layout overlap/clipping failures: {failing[:10]}"
         controls=page.locator('#cfgLlm').evaluate("""e => [...e.closest('[role=tabpanel]').querySelectorAll('input,select')].filter(e=>e.getClientRects().length && !e.disabled).map(e=>e.id)""")
         for first,second in zip(controls,controls[1:]):
             a=page.locator(f'#{first}').bounding_box()
