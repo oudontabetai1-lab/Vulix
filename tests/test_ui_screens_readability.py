@@ -1,0 +1,531 @@
+"""Headless readability, keyboard, and 200% zoom tests for Portal, Crawl, Settings, Traffic, and /app."""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+
+from tests.ui_harness import UIHarness, require_browser, ui_harness
+
+WIDTHS = [1440, 1280, 768, 640, 384]
+LONG_BASE = "https://enterprise-security-portal.example.test/tenant-alpha/v2/application-workspace/module-overview"
+LONG_CHECKS = [
+    "reflected_cross_site_scripting_extended_dom_context",
+    "sql_injection_time_based_blind_verification",
+    "server_side_template_injection_sandbox_escape",
+    "broken_object_level_authorization_idor_probe",
+    "cross_site_request_forgery_token_replay",
+]
+
+
+def _seed_heavy_screens_data(harness: UIHarness) -> str:
+    harness.seed_representative_scans()
+    scan_id = "20261026_200000"
+    d = harness.output_dir / scan_id
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "report.html").write_text("<html><body>Heavy Synthetic Report</body></html>", encoding="utf-8")
+    (d / "scan_config.json").write_text(
+        json.dumps({"config": {"url": LONG_BASE, "mode": "hybrid"}}),
+        encoding="utf-8",
+    )
+
+    visited = []
+    pages = []
+    findings = []
+    traffic_entries = []
+    severities = ["critical", "high", "medium", "low", "info"]
+    for i in range(18):
+        u = (
+            f"{LONG_BASE}/department-{i:02d}/nested/resource-collection/item-{i:03d}"
+            "?tenant_scope=extended_audit_context&filter=active_entries"
+        )
+        visited.append(u)
+        pages.append({
+            "url": u,
+            "depth": 1 if i < 6 else 2,
+            "forms": 2,
+            "form_details": [
+                {
+                    "action": f"{LONG_BASE}/department-{i:02d}/submit-form-endpoint",
+                    "method": "post",
+                    "fields": [
+                        {"name": f"organization_member_profile_custom_parameter_{i}", "type": "text"},
+                        {"name": "csrf_verification_nonce_token", "type": "hidden"},
+                    ],
+                }
+            ],
+        })
+        if i < 10:
+            findings.append({
+                "id": f"finding_heavy_{i:03d}",
+                "check_type": LONG_CHECKS[i % len(LONG_CHECKS)],
+                "severity": severities[i % len(severities)],
+                "url": u,
+                "field_name": f"organization_member_profile_custom_parameter_{i}",
+                "evidence": (
+                    f"Synthetic reflected payload observed unescaped in HTTP response "
+                    f"for parameter organization_member_profile_custom_parameter_{i}"
+                ),
+                "verified": i % 2 == 0,
+                "verification_state": "reproduced" if i % 2 == 0 else "assumed",
+                "source": "scanner" if i % 2 == 0 else "agent",
+            })
+        traffic_entries.append({
+            "id": f"req_heavy_{i:03d}",
+            "method": ["GET", "POST", "PUT", "DELETE"][i % 4],
+            "url": u,
+            "request_headers": {
+                "Content-Type": "application/json; charset=utf-8",
+                "X-Custom-Tenant-Correlation-Identifier": f"corr-tenant-alpha-heavy-synthetic-{i:03d}-abcdef0123456789",
+                "User-Agent": "Vulix-Audit-Synthetic-Agent/1.0",
+            },
+            "response_headers": {
+                "Content-Type": "application/json; charset=utf-8",
+                "X-Frame-Options": "DENY",
+            },
+            "post_data": json.dumps({
+                "organization_member_profile_custom_parameter": f"synthetic_value_{i}_" + "x" * 60,
+                "nested_scope": "audit_verification",
+            }) if i % 4 in (1, 2) else "",
+            "status": [200, 201, 302, 403, 500][i % 5],
+            "source": "scanner" if i % 2 == 0 else "browser",
+            "ts": 1700000000.0 + i * 15,
+        })
+
+    (d / "evidence.json").write_text(
+        json.dumps({
+            "target": LONG_BASE,
+            "scan_date": "2026-10-26T20:00:00",
+            "status": "done",
+            "mode": "hybrid",
+            "coverage": {"pages_crawled": len(visited), "forms_tested": len(visited) * 2},
+            "visited_urls": visited,
+            "pages": pages,
+            "findings": findings,
+        }, indent=2),
+        encoding="utf-8",
+    )
+    (d / "http_requests.jsonl").write_text(
+        "\n".join(json.dumps(e) for e in traffic_entries),
+        encoding="utf-8",
+    )
+
+    for k in range(1, 10):
+        sid = f"20261026_19{k:02d}00"
+        dk = harness.output_dir / sid
+        dk.mkdir(parents=True, exist_ok=True)
+        (dk / "report.html").write_text("<html><body>Report</body></html>", encoding="utf-8")
+        (dk / "evidence.json").write_text(
+            json.dumps({
+                "target": f"{LONG_BASE}/project-service-{k:02d}/dashboard/overview",
+                "scan_date": f"2026-10-26T19:{k:02d}:00",
+                "status": "done" if k % 3 else "aborted",
+                "coverage": {"pages_crawled": 5 + k, "forms_tested": k},
+                "findings": [],
+            }),
+            encoding="utf-8",
+        )
+    return scan_id
+
+
+def test_portal_readability_no_nested_scroll_and_keyboard(ui_harness: UIHarness):
+    """Portal has no page overflow, no nested card scroll inside #summarySurface, readable fonts, and Tab reachability."""
+    require_browser()
+    _seed_heavy_screens_data(ui_harness)
+    page = ui_harness.new_page(width=1440, height=900)
+    page.route_web_socket("**/ws", lambda ws: None)
+    try:
+        for lang in ("ja", "en"):
+            page.set_viewport_size({"width": 1440, "height": 900})
+            page.goto(f"{ui_harness.server_url}/app#/portal", wait_until="domcontentloaded")
+            page.evaluate(f"() => document.documentElement.lang = '{lang}'")
+            page.wait_for_selector("#summarySurface table tbody tr")
+            for width in WIDTHS:
+                height = 900 if width >= 1280 else (1024 if width == 768 else 800)
+                page.set_viewport_size({"width": width, "height": height})
+                page.wait_for_timeout(80)
+                m = page.evaluate("""() => {
+                    const vw = window.innerWidth;
+                    const surf = document.getElementById('summarySurface');
+                    const panes = [...surf.querySelectorAll('.findings-detail-pane')];
+                    const nestedScrollPanes = panes.filter(p => {
+                        const st = getComputedStyle(p);
+                        return (st.overflowY === 'auto' || st.overflowY === 'scroll') && p.scrollHeight > p.clientHeight + 2;
+                    }).length;
+                    const smallFonts = [];
+                    for (const el of surf.querySelectorAll('h2, th, td, p, button, a, input')) {
+                        const r = el.getBoundingClientRect();
+                        if (r.width === 0 || r.height === 0) continue;
+                        const fs = parseFloat(getComputedStyle(el).fontSize);
+                        if (fs < 11.2 - 0.05) smallFonts.push({ tag: el.tagName, fs });
+                    }
+                    const h2 = surf.querySelector('h2');
+                    const bodyFs = parseFloat(getComputedStyle(document.body).fontSize);
+                    const h2Fs = h2 ? parseFloat(getComputedStyle(h2).fontSize) : 0;
+                    const h2Fw = h2 ? parseInt(getComputedStyle(h2).fontWeight, 10) : 0;
+                    return {
+                        docOverflow: document.documentElement.scrollWidth > vw + 1,
+                        nestedScrollPanes,
+                        smallFonts,
+                        h2Fs,
+                        h2Fw,
+                        bodyFs,
+                    };
+                }""")
+                assert not m["docOverflow"], f"{lang}/{width}: Portal horizontal overflow"
+                assert m["nestedScrollPanes"] == 0, f"{lang}/{width}: Portal cards must not create nested scroll inside #summarySurface"
+                assert not m["smallFonts"], f"{lang}/{width}: Portal elements below 0.7rem: {m['smallFonts']}"
+                assert m["h2Fs"] > m["bodyFs"] and m["h2Fw"] >= 600, f"{lang}/{width}: Portal heading hierarchy inverted"
+
+        # Keyboard: Tab reaches primary controls in Portal
+        page.set_viewport_size({"width": 1280, "height": 800})
+        first_btn = page.locator("#summarySurface button").first
+        first_btn.focus()
+        assert first_btn.evaluate("el => el === document.activeElement")
+        reached_schedule_input = False
+        for _ in range(95):
+            page.keyboard.press("Tab")
+            if page.evaluate("() => document.activeElement?.getAttribute('aria-label') === '定期スキャン対象URL'"):
+                reached_schedule_input = True
+                break
+        assert reached_schedule_input, "Could not reach schedule URL input via sequential Tab"
+    finally:
+        page.close()
+
+
+def test_crawl_toolbar_explorer_drawer_readability_and_fonts(ui_harness: UIHarness):
+    """Crawl toolbar select, Explorer narrow layout, detail drawer actions, and badges stay readable without overflow."""
+    require_browser()
+    scan_id = _seed_heavy_screens_data(ui_harness)
+    page = ui_harness.new_page(width=1440, height=900)
+    page.route_web_socket("**/ws", lambda ws: None)
+    try:
+        for lang in ("ja", "en"):
+            page.set_viewport_size({"width": 1440, "height": 900})
+            page.goto(f"{ui_harness.server_url}/app#/crawl?scan={scan_id}", wait_until="domcontentloaded")
+            page.evaluate(f"() => document.documentElement.lang = '{lang}'")
+            page.wait_for_selector("#crawlSurface", state="visible")
+            page.wait_for_timeout(250)
+
+            # 1. Explorer mode with selected node across all widths
+            page.locator("button[data-mode='explorer']").click()
+            page.wait_for_selector(".crawl-tree-row")
+            page.locator(".crawl-tree-row").first.click()
+            page.wait_for_timeout(120)
+
+            for width in WIDTHS:
+                height = 900 if width >= 1280 else (1024 if width == 768 else 800)
+                page.set_viewport_size({"width": width, "height": height})
+                page.wait_for_timeout(100)
+                m = page.evaluate("""() => {
+                    const vw = window.innerWidth;
+                    const surf = document.getElementById('crawlSurface');
+                    const sel = surf.querySelector('.crawl-select');
+                    const selRect = sel ? sel.getBoundingClientRect() : null;
+                    const detail = surf.querySelector('.crawl-explorer-detail');
+                    const detailRect = detail ? detail.getBoundingClientRect() : null;
+                    const outOfVw = [];
+                    for (const el of surf.querySelectorAll('select, button, a')) {
+                        const r = el.getBoundingClientRect();
+                        if (r.width === 0 || r.height === 0 || getComputedStyle(el).visibility === 'hidden') continue;
+                        if (r.right > vw + 2) {
+                            outOfVw.push({ tag: el.tagName, cls: el.className, right: Math.round(r.right), vw });
+                        }
+                    }
+                    const smallFonts = [];
+                    for (const el of surf.querySelectorAll('.crawl-tree-vuln, .crawl-kind-badge, .crawl-method-badge, .crawl-sev-badge, .crawl-verified-pill, .action-disabled-tag')) {
+                        const r = el.getBoundingClientRect();
+                        if (r.width === 0 || r.height === 0) continue;
+                        const fs = parseFloat(getComputedStyle(el).fontSize);
+                        if (fs < 11.2 - 0.05) smallFonts.push({ cls: el.className, fs: Number(fs.toFixed(2)) });
+                    }
+                    return {
+                        docOverflow: document.documentElement.scrollWidth > vw + 1,
+                        selRight: selRect ? Math.round(selRect.right) : 0,
+                        detailW: detailRect ? Math.round(detailRect.width) : 0,
+                        outOfVw,
+                        smallFonts,
+                    };
+                }""")
+                assert not m["docOverflow"], f"{lang}/{width}: Crawl Explorer horizontal overflow"
+                assert m["selRight"] <= width + 2, f"{lang}/{width}: .crawl-select overflows viewport ({m['selRight']} > {width})"
+                assert not m["outOfVw"], f"{lang}/{width}: Crawl Explorer controls overflow viewport: {m['outOfVw']}"
+                assert m["detailW"] >= min(260, width - 40), f"{lang}/{width}: Explorer detail pane crushed ({m['detailW']}px)"
+                assert not m["smallFonts"], f"{lang}/{width}: Crawl badges below 0.7rem: {m['smallFonts']}"
+
+            # 2. List mode with detail drawer open (form node with long action URL)
+            page.set_viewport_size({"width": 1440, "height": 900})
+            page.locator("button[data-mode='list']").click()
+            page.wait_for_selector(".crawl-list-surface table tbody tr")
+            # Click a row that has actions (form row)
+            form_rows = page.locator(".crawl-list-surface table tbody tr", has_text="フォーム")
+            if form_rows.count() > 0:
+                form_rows.first.click()
+            else:
+                page.locator(".crawl-list-surface table tbody tr").first.click()
+            page.wait_for_selector(".crawl-detail-drawer", state="visible")
+
+            for width in WIDTHS:
+                height = 900 if width >= 1280 else (1024 if width == 768 else 800)
+                page.set_viewport_size({"width": width, "height": height})
+                page.wait_for_timeout(100)
+                dm = page.evaluate("""() => {
+                    const vw = window.innerWidth;
+                    const drawer = document.querySelector('.crawl-detail-drawer');
+                    const clipped = [];
+                    for (const sec of drawer.querySelectorAll('.crawl-detail-section')) {
+                        if (sec.scrollWidth > sec.clientWidth + 2) {
+                            clipped.push({ sw: Math.round(sec.scrollWidth), cw: Math.round(sec.clientWidth) });
+                        }
+                    }
+                    const outOfVw = [];
+                    for (const el of drawer.querySelectorAll('button, a')) {
+                        const r = el.getBoundingClientRect();
+                        if (r.width === 0 || r.height === 0) continue;
+                        if (r.right > vw + 2) {
+                            outOfVw.push({ tag: el.tagName, cls: el.className, right: Math.round(r.right), vw });
+                        }
+                    }
+                    const smallFonts = [];
+                    for (const el of drawer.querySelectorAll('.crawl-kind-badge, .crawl-method-badge, .crawl-sev-badge, .crawl-verified-pill, .action-disabled-tag')) {
+                        const r = el.getBoundingClientRect();
+                        if (r.width === 0 || r.height === 0) continue;
+                        const fs = parseFloat(getComputedStyle(el).fontSize);
+                        if (fs < 11.2 - 0.05) smallFonts.push({ cls: el.className, fs: Number(fs.toFixed(2)) });
+                    }
+                    return { clipped, outOfVw, smallFonts };
+                }""")
+                assert not dm["clipped"], f"{lang}/{width}: Crawl detail drawer section clipped: {dm['clipped']}"
+                assert not dm["outOfVw"], f"{lang}/{width}: Crawl detail drawer controls out of viewport: {dm['outOfVw']}"
+                assert not dm["smallFonts"], f"{lang}/{width}: Crawl drawer badges below 0.7rem: {dm['smallFonts']}"
+    finally:
+        page.close()
+
+
+def test_crawl_keyboard_navigation_tree_list_and_escape(ui_harness: UIHarness):
+    """Crawl Explorer tree and List rows support ArrowDown/ArrowUp/Enter/Space and Escape closes drawer."""
+    require_browser()
+    scan_id = _seed_heavy_screens_data(ui_harness)
+    page = ui_harness.new_page(width=1440, height=900)
+    page.route_web_socket("**/ws", lambda ws: None)
+    try:
+        page.goto(f"{ui_harness.server_url}/app#/crawl?scan={scan_id}", wait_until="domcontentloaded")
+        page.wait_for_selector("#crawlSurface", state="visible")
+
+        # Explorer tree ArrowDown + Enter
+        page.locator("button[data-mode='explorer']").click()
+        page.wait_for_selector(".crawl-tree-row")
+        rows = page.locator(".crawl-tree-row")
+        assert rows.count() >= 2
+        rows.nth(0).focus()
+        page.keyboard.press("ArrowDown")
+        assert rows.nth(1).evaluate("el => el === document.activeElement"), "ArrowDown must move focus to next tree row"
+        page.keyboard.press("Enter")
+        assert "selected" in (rows.nth(1).get_attribute("class") or "")
+
+        # List mode ArrowDown + Enter opens drawer, Escape closes it
+        page.locator("button[data-mode='list']").click()
+        page.wait_for_selector(".crawl-list-surface table tbody tr")
+        trows = page.locator(".crawl-list-surface table tbody tr")
+        assert trows.count() >= 2
+        trows.nth(0).focus()
+        page.keyboard.press("ArrowDown")
+        assert trows.nth(1).evaluate("el => el === document.activeElement"), "ArrowDown must move focus to next list row"
+        page.keyboard.press("Enter")
+        assert page.locator(".crawl-detail-drawer").is_visible()
+        page.keyboard.press("Escape")
+        assert not page.locator(".crawl-detail-drawer").is_visible()
+    finally:
+        page.close()
+
+
+def test_settings_readability_and_keyboard(ui_harness: UIHarness):
+    """Settings has no overflow/clipping/small fonts across widths and all primary controls are Tab-reachable."""
+    require_browser()
+    _seed_heavy_screens_data(ui_harness)
+    page = ui_harness.new_page(width=1440, height=900)
+    page.route_web_socket("**/ws", lambda ws: None)
+    try:
+        for lang in ("ja", "en"):
+            page.set_viewport_size({"width": 1440, "height": 900})
+            page.goto(f"{ui_harness.server_url}/app#/settings", wait_until="domcontentloaded")
+            page.evaluate(f"() => document.documentElement.lang = '{lang}'")
+            page.wait_for_selector("#settingsSurface #saveSettingsBtn", state="visible")
+            for width in WIDTHS:
+                height = 900 if width >= 1280 else (1024 if width == 768 else 800)
+                page.set_viewport_size({"width": width, "height": height})
+                page.wait_for_timeout(80)
+                m = page.evaluate("""() => {
+                    const vw = window.innerWidth;
+                    const surf = document.getElementById('settingsSurface');
+                    const smallFonts = [];
+                    for (const el of surf.querySelectorAll('h3, label, input, select, button, th, td, p, span')) {
+                        const r = el.getBoundingClientRect();
+                        if (r.width === 0 || r.height === 0) continue;
+                        let hasText = false;
+                        for (const n of el.childNodes) {
+                            if (n.nodeType === 3 && n.textContent.trim().length > 0) { hasText = true; break; }
+                        }
+                        if (!hasText) continue;
+                        const fs = parseFloat(getComputedStyle(el).fontSize);
+                        if (fs < 11.2 - 0.05) smallFonts.push({ tag: el.tagName, cls: el.className, fs });
+                    }
+                    const h3 = surf.querySelector('h3');
+                    const bodyFs = parseFloat(getComputedStyle(document.body).fontSize);
+                    return {
+                        docOverflow: document.documentElement.scrollWidth > vw + 1,
+                        smallFonts,
+                        h3Fs: h3 ? parseFloat(getComputedStyle(h3).fontSize) : 0,
+                        bodyFs,
+                    };
+                }""")
+                assert not m["docOverflow"], f"{lang}/{width}: Settings horizontal overflow"
+                assert not m["smallFonts"], f"{lang}/{width}: Settings text below 0.7rem: {m['smallFonts']}"
+                assert m["h3Fs"] > m["bodyFs"], f"{lang}/{width}: Settings heading hierarchy inverted"
+
+        # Keyboard Tab reachability across notification & retention controls
+        page.set_viewport_size({"width": 1280, "height": 800})
+        page.locator("#webhookUrlInput").focus()
+        reached = set()
+        for _ in range(30):
+            page.keyboard.press("Tab")
+            aid = page.evaluate("() => document.activeElement?.id || ''")
+            if aid:
+                reached.add(aid)
+        assert "saveSettingsBtn" in reached and "testNotificationBtn" in reached
+    finally:
+        page.close()
+
+
+def test_traffic_responsive_split_view_fonts_and_keyboard(ui_harness: UIHarness):
+    """Traffic stacks cleanly at narrow widths without clipping/overlap, respects min font sizes, and supports Arrow/Enter."""
+    require_browser()
+    scan_id = _seed_heavy_screens_data(ui_harness)
+    page = ui_harness.new_page(width=1440, height=900)
+    page.route_web_socket("**/ws", lambda ws: None)
+    try:
+        for lang in ("ja", "en"):
+            page.set_viewport_size({"width": 1440, "height": 900})
+            page.goto(f"{ui_harness.server_url}/app#/traffic?scan={scan_id}", wait_until="domcontentloaded")
+            page.evaluate(f"() => document.documentElement.lang = '{lang}'")
+            page.wait_for_selector(".traffic-row")
+            page.locator(".traffic-row").first.click()
+            page.wait_for_timeout(120)
+
+            for width in WIDTHS:
+                height = 900 if width >= 1280 else (1024 if width == 768 else 800)
+                page.set_viewport_size({"width": width, "height": height})
+                page.wait_for_timeout(100)
+                m = page.evaluate("""() => {
+                    const vw = window.innerWidth;
+                    const surf = document.getElementById('trafficSurface');
+                    const split = surf.querySelector('.traffic-split-view');
+                    const listPane = surf.querySelector('.traffic-list-pane');
+                    const detailPane = surf.querySelector('.traffic-detail-pane');
+                    const lr = listPane.getBoundingClientRect();
+                    const dr = detailPane.getBoundingClientRect();
+                    const panesOverlap = (
+                        Math.min(lr.right, dr.right) - Math.max(lr.left, dr.left) > 2 &&
+                        Math.min(lr.bottom, dr.bottom) - Math.max(lr.top, dr.top) > 2
+                    );
+                    const smallFonts = [];
+                    for (const el of surf.querySelectorAll('.traffic-badge, .traffic-ip-chip')) {
+                        const r = el.getBoundingClientRect();
+                        if (r.width === 0 || r.height === 0) continue;
+                        const fs = parseFloat(getComputedStyle(el).fontSize);
+                        if (fs < 11.2 - 0.05) smallFonts.push({ cls: el.className, fs: Number(fs.toFixed(2)) });
+                    }
+                    return {
+                        docOverflow: document.documentElement.scrollWidth > vw + 1,
+                        splitOverflow: split.scrollWidth > split.clientWidth + 2,
+                        detailRight: Math.round(dr.right),
+                        listW: Math.round(lr.width),
+                        panesOverlap,
+                        smallFonts,
+                    };
+                }""")
+                assert not m["docOverflow"], f"{lang}/{width}: Traffic horizontal overflow"
+                assert not m["splitOverflow"], f"{lang}/{width}: .traffic-split-view horizontal overflow"
+                assert m["detailRight"] <= width + 2, f"{lang}/{width}: .traffic-detail-pane overflows viewport ({m['detailRight']} > {width})"
+                assert m["listW"] >= min(280, width - 40), f"{lang}/{width}: .traffic-list-pane crushed ({m['listW']}px)"
+                assert not m["panesOverlap"], f"{lang}/{width}: Traffic list and detail panes overlap"
+                assert not m["smallFonts"], f"{lang}/{width}: Traffic badges below 0.7rem: {m['smallFonts']}"
+
+        # Verify narrow-width row click is not intercepted by detail pane
+        page.set_viewport_size({"width": 384, "height": 800})
+        page.locator(".traffic-row").nth(1).click()
+        assert "active" in (page.locator(".traffic-row").nth(1).get_attribute("class") or "")
+
+        # Keyboard: ArrowDown + Enter selects next row
+        page.set_viewport_size({"width": 1280, "height": 800})
+        rows = page.locator(".traffic-row")
+        rows.nth(0).focus()
+        page.keyboard.press("ArrowDown")
+        assert rows.nth(1).evaluate("el => el === document.activeElement"), "ArrowDown must move focus to next traffic row"
+        page.keyboard.press("Enter")
+        assert "active" in (rows.nth(1).get_attribute("class") or "")
+    finally:
+        page.close()
+
+
+def test_200_percent_zoom_across_nine_screens(ui_harness: UIHarness):
+    """200% CSS zoom (640x400 viewport @ device_scale_factor=2, equivalent to 1280x800 at 200%) has no horizontal overflow or offscreen primary controls across 9 screens."""
+    require_browser()
+    scan_id = _seed_heavy_screens_data(ui_harness)
+    # Create a 640x400 context with device_scale_factor=2 (exact 200% CSS zoom of 1280x800)
+    page = ui_harness.new_page(width=1280, height=800)
+    ctx = page.context.browser.new_context(viewport={"width": 640, "height": 400}, device_scale_factor=2)
+    zpage = ctx.new_page()
+    zpage.route_web_socket("**/ws", lambda ws: None)
+    try:
+        screens = [
+            ("portal", f"{ui_harness.server_url}/app#/portal", "#summarySurface"),
+            ("monitor", f"{ui_harness.server_url}/app#/monitor", "#monitorModule"),
+            ("findings", f"{ui_harness.server_url}/app#/findings?scan={scan_id}", "#findingsSurface"),
+            ("crawl", f"{ui_harness.server_url}/app#/crawl?scan={scan_id}", "#crawlSurface"),
+            ("setup", f"{ui_harness.server_url}/app#/setup", "#setupSurface"),
+            ("agent-skills", f"{ui_harness.server_url}/app#/agent-skills", "#agentSkillsSurface"),
+            ("settings", f"{ui_harness.server_url}/app#/settings", "#settingsSurface"),
+            ("history", f"{ui_harness.server_url}/app#/history", "#summarySurface"),
+            ("audit", f"{ui_harness.server_url}/app#/audit", "#summarySurface"),
+        ]
+        for name, url, surf_sel in screens:
+            zpage.goto(url, wait_until="domcontentloaded")
+            zpage.wait_for_selector(surf_sel, state="visible")
+            zpage.wait_for_timeout(250)
+            m = zpage.evaluate("""(sel) => {
+                const vw = window.innerWidth;
+                const surf = document.querySelector(sel);
+                const offscreen = [];
+                for (const el of surf.querySelectorAll('button, a, input, select')) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width === 0 || r.height === 0 || getComputedStyle(el).visibility === 'hidden') continue;
+                    // Ignore controls inside intentionally horizontally-scrollable tab strips / tables
+                    let cur = el.parentElement;
+                    let insideScrollX = false;
+                    while (cur && cur !== surf) {
+                        const ox = getComputedStyle(cur).overflowX;
+                        if ((ox === 'auto' || ox === 'scroll') && cur.scrollWidth > cur.clientWidth + 2) {
+                            insideScrollX = true;
+                            break;
+                        }
+                        cur = cur.parentElement;
+                    }
+                    if (!insideScrollX && r.right > vw + 2) {
+                        offscreen.push({ tag: el.tagName, id: el.id || '', cls: el.className, right: Math.round(r.right), vw });
+                    }
+                }
+                return {
+                    docOverflow: document.documentElement.scrollWidth > vw + 1,
+                    docSW: document.documentElement.scrollWidth,
+                    vw,
+                    offscreen,
+                };
+            }""", surf_sel)
+            assert not m["docOverflow"], f"200% zoom {name}: page horizontal overflow ({m['docSW']} > {m['vw']})"
+            assert not m["offscreen"], f"200% zoom {name}: primary controls offscreen: {m['offscreen']}"
+    finally:
+        zpage.close()
+        ctx.close()
+        page.close()

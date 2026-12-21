@@ -248,6 +248,8 @@
   font-size: var(--font-body);
   line-height: var(--lh-body);
   outline: none;
+  max-width: 100%;
+  min-width: 0;
   transition: border-color 0.15s;
 }
 .ui-select:focus-visible {
