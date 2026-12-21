@@ -723,6 +723,14 @@
     }
 
     function renderList() {
+      const tbodyRoot = typeof tbody.getRootNode === 'function' ? tbody.getRootNode() : document;
+      const prevActive = tbodyRoot && tbodyRoot.activeElement;
+      const wasFocusedRow = Boolean(
+        prevActive && typeof tbody.contains === 'function' && tbody.contains(prevActive)
+        && prevActive.classList && prevActive.classList.contains('traffic-row')
+      );
+      const prevFocusedId = wasFocusedRow && prevActive.dataset ? prevActive.dataset.entryId : null;
+
       tbody.replaceChildren();
 
       if (!backendAvailable) {
@@ -781,11 +789,19 @@
       let renderedCount = 0;
       let loadMoreTr = null;
 
+      function syncTrafficRoving(targetRow) {
+        const allRows = Array.from(tbody.querySelectorAll('.traffic-row'));
+        allRows.forEach((r) => { r.tabIndex = -1; });
+        const target = (targetRow && allRows.includes(targetRow)) ? targetRow : (allRows[0] || null);
+        if (target) target.tabIndex = 0;
+        return target;
+      }
+
       function createRow(e, idx) {
         const tr = document.createElement('tr');
         tr.className = 'traffic-row';
         tr.setAttribute('role', 'button');
-        tr.tabIndex = 0;
+        tr.tabIndex = -1;
         tr.dataset.entryId = e.id;
 
         const isCurrent = (selectedEntryId && e.id === selectedEntryId) ||
@@ -867,11 +883,13 @@
         }
 
         tr.addEventListener('click', selectThis);
+        tr.addEventListener('focus', () => syncTrafficRoving(tr));
         tr.addEventListener('keydown', function (evt) {
           if (evt.key === 'Enter' || evt.key === ' ') {
             evt.preventDefault();
             selectThis();
-          } else if (evt.key === 'ArrowDown' || evt.key === 'ArrowUp') {
+            syncTrafficRoving(tr);
+          } else if (evt.key === 'ArrowDown' || evt.key === 'ArrowUp' || evt.key === 'Home' || evt.key === 'End') {
             evt.preventDefault();
             const allRows = Array.from(tbody.querySelectorAll('.traffic-row'));
             const idx = allRows.indexOf(tr);
@@ -879,8 +897,15 @@
               if (evt.key === 'ArrowDown' && idx === allRows.length - 1 && loadMoreTr && loadMoreTr.parentNode) {
                 if (typeof loadMoreTr.focus === 'function') loadMoreTr.focus();
               } else {
-                const next = allRows[idx + (evt.key === 'ArrowDown' ? 1 : -1)];
-                if (next && typeof next.focus === 'function') next.focus();
+                let next = null;
+                if (evt.key === 'ArrowDown') next = allRows[idx + 1];
+                else if (evt.key === 'ArrowUp') next = allRows[idx - 1];
+                else if (evt.key === 'Home') next = allRows[0];
+                else if (evt.key === 'End') next = allRows[allRows.length - 1];
+                if (next) {
+                  syncTrafficRoving(next);
+                  if (typeof next.focus === 'function') next.focus();
+                }
               }
             }
           }
@@ -908,11 +933,14 @@
               if (evt.key === 'Enter' || evt.key === ' ') {
                 evt.preventDefault();
                 renderChunk(CHUNK_SIZE, true);
-              } else if (evt.key === 'ArrowUp') {
+              } else if (evt.key === 'ArrowUp' || evt.key === 'Home') {
                 evt.preventDefault();
                 const allRows = Array.from(tbody.querySelectorAll('.traffic-row'));
-                const lastRow = allRows[allRows.length - 1];
-                if (lastRow && typeof lastRow.focus === 'function') lastRow.focus();
+                const target = evt.key === 'Home' ? allRows[0] : allRows[allRows.length - 1];
+                if (target) {
+                  syncTrafficRoving(target);
+                  if (typeof target.focus === 'function') target.focus();
+                }
               }
             });
           } else {
@@ -942,6 +970,7 @@
         tbody.appendChild(frag);
         updateLoadMoreRow();
         if (focusFirstNew && firstNewRow && typeof firstNewRow.focus === 'function') {
+          syncTrafficRoving(firstNewRow);
           firstNewRow.focus();
         }
       }
@@ -951,6 +980,12 @@
         const selIdx = filtered.findIndex((e) => e.id === selectedEntryId);
         if (selIdx >= 0) {
           initialCount = Math.max(CHUNK_SIZE, selIdx + 1);
+        }
+      }
+      if (wasFocusedRow && prevFocusedId) {
+        const focIdx = filtered.findIndex((e) => e.id === prevFocusedId);
+        if (focIdx >= 0) {
+          initialCount = Math.max(initialCount, focIdx + 1);
         }
       }
 
@@ -968,6 +1003,18 @@
         }
       } else if (selectedEntry) {
         renderDetail(selectedEntry);
+      }
+
+      const renderedRows = Array.from(tbody.querySelectorAll('.traffic-row'));
+      let tabRow = null;
+      if (wasFocusedRow) {
+        tabRow = renderedRows.find((r) => r.dataset && r.dataset.entryId === prevFocusedId) || renderedRows[0] || null;
+      } else {
+        tabRow = renderedRows.find((r) => r.classList.contains('active')) || renderedRows[0] || null;
+      }
+      const syncedRow = syncTrafficRoving(tabRow);
+      if (wasFocusedRow && syncedRow && typeof syncedRow.focus === 'function') {
+        syncedRow.focus();
       }
     }
 

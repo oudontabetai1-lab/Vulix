@@ -662,3 +662,126 @@ def test_200_percent_zoom_across_nine_screens(ui_harness: UIHarness):
         zpage.close()
         ctx.close()
         page.close()
+
+
+def test_crawl_and_traffic_roving_tabindex(ui_harness: UIHarness):
+    """Crawl Explorer tree/list and Traffic rows maintain a single Tab stop, move tabindex on Arrow/Home/End, and preserve focus on re-render."""
+    require_browser()
+    scan_id = _seed_heavy_screens_data(ui_harness)
+    page = ui_harness.new_page(width=1440, height=900)
+    page.route_web_socket("**/ws", lambda ws: None)
+    try:
+        # --- 1. Crawl Explorer tree (.crawl-tree-row) ---
+        page.goto(f"{ui_harness.server_url}/app#/crawl?scan={scan_id}", wait_until="domcontentloaded")
+        page.wait_for_selector("#crawlSurface", state="visible")
+        page.locator("button[data-mode='explorer']").click()
+        page.wait_for_selector(".crawl-tree-row")
+
+        tree_rows = page.locator(".crawl-tree-row")
+        tree_count = tree_rows.count()
+        assert tree_count >= 3
+        assert page.locator('.crawl-tree-row[tabindex="0"]').count() == 1
+        assert page.locator('.crawl-tree-row[tabindex="-1"]').count() == tree_count - 1
+
+        page.locator('.crawl-tree-row[tabindex="0"]').focus()
+        page.keyboard.press("Home")
+        assert tree_rows.nth(0).evaluate("el => el === document.activeElement")
+        assert tree_rows.nth(0).get_attribute("tabindex") == "0"
+
+        page.keyboard.press("ArrowDown")
+        assert tree_rows.nth(1).evaluate("el => el === document.activeElement")
+        assert tree_rows.nth(1).get_attribute("tabindex") == "0"
+        assert tree_rows.nth(0).get_attribute("tabindex") == "-1"
+        assert page.locator('.crawl-tree-row[tabindex="0"]').count() == 1
+
+        page.keyboard.press("End")
+        assert tree_rows.nth(tree_count - 1).evaluate("el => el === document.activeElement")
+        assert tree_rows.nth(tree_count - 1).get_attribute("tabindex") == "0"
+
+        page.keyboard.press("ArrowUp")
+        assert tree_rows.nth(tree_count - 2).evaluate("el => el === document.activeElement")
+        focused_tree_id = tree_rows.nth(tree_count - 2).get_attribute("data-node-id")
+        assert focused_tree_id
+
+        # Trigger Explorer re-render via search input event without changing focus target
+        page.evaluate("""() => {
+            const inp = document.querySelector('#crawlSurface input[type="search"]');
+            if (inp) inp.dispatchEvent(new Event('input', { bubbles: true }));
+        }""")
+        assert page.locator(f'.crawl-tree-row[data-node-id="{focused_tree_id}"]').evaluate(
+            "el => el === document.activeElement"
+        ), "Focus must stay on the same Crawl tree row after re-render"
+        assert page.locator('.crawl-tree-row[tabindex="0"]').count() == 1
+
+        # --- 2. Crawl List view (.crawl-list-surface tbody tr.crawl-clickable) ---
+        page.locator("button[data-mode='list']").click()
+        page.wait_for_selector(".crawl-list-surface table tbody tr.crawl-clickable")
+        list_rows = page.locator(".crawl-list-surface table tbody tr.crawl-clickable")
+        list_count = list_rows.count()
+        assert list_count >= 3
+        assert page.locator('.crawl-list-surface table tbody tr.crawl-clickable[tabindex="0"]').count() == 1
+        assert page.locator('.crawl-list-surface table tbody tr.crawl-clickable[tabindex="-1"]').count() == list_count - 1
+
+        page.locator('.crawl-list-surface table tbody tr.crawl-clickable[tabindex="0"]').focus()
+        page.keyboard.press("Home")
+        assert list_rows.nth(0).evaluate("el => el === document.activeElement")
+        assert list_rows.nth(0).get_attribute("tabindex") == "0"
+
+        page.keyboard.press("End")
+        assert list_rows.nth(list_count - 1).evaluate("el => el === document.activeElement")
+        assert list_rows.nth(list_count - 1).get_attribute("tabindex") == "0"
+
+        page.keyboard.press("ArrowUp")
+        assert list_rows.nth(list_count - 2).evaluate("el => el === document.activeElement")
+        focused_list_id = list_rows.nth(list_count - 2).get_attribute("data-node-id")
+        assert focused_list_id
+
+        page.evaluate("""() => {
+            const inp = document.querySelector('#crawlSurface input[type="search"]');
+            if (inp) inp.dispatchEvent(new Event('input', { bubbles: true }));
+        }""")
+        assert page.locator(f'.crawl-list-surface table tbody tr.crawl-clickable[data-node-id="{focused_list_id}"]').evaluate(
+            "el => el === document.activeElement"
+        ), "Focus must stay on the same Crawl list row after re-render"
+        assert page.locator('.crawl-list-surface table tbody tr.crawl-clickable[tabindex="0"]').count() == 1
+
+        # --- 3. Traffic table rows (.traffic-row) ---
+        page.goto(f"{ui_harness.server_url}/app#/traffic?scan={scan_id}", wait_until="domcontentloaded")
+        page.wait_for_selector(".traffic-row")
+        t_rows = page.locator(".traffic-row")
+        t_count = t_rows.count()
+        assert t_count >= 3
+        assert page.locator('.traffic-row[tabindex="0"]').count() == 1
+        assert page.locator('.traffic-row[tabindex="-1"]').count() == t_count - 1
+
+        page.locator('.traffic-row[tabindex="0"]').focus()
+        page.keyboard.press("Home")
+        assert t_rows.nth(0).evaluate("el => el === document.activeElement")
+        assert t_rows.nth(0).get_attribute("tabindex") == "0"
+
+        page.keyboard.press("ArrowDown")
+        assert t_rows.nth(1).evaluate("el => el === document.activeElement")
+        assert t_rows.nth(1).get_attribute("tabindex") == "0"
+        assert t_rows.nth(0).get_attribute("tabindex") == "-1"
+        assert page.locator('.traffic-row[tabindex="0"]').count() == 1
+
+        page.keyboard.press("End")
+        assert t_rows.nth(t_count - 1).evaluate("el => el === document.activeElement")
+        assert t_rows.nth(t_count - 1).get_attribute("tabindex") == "0"
+
+        page.keyboard.press("ArrowUp")
+        assert t_rows.nth(t_count - 2).evaluate("el => el === document.activeElement")
+        focused_entry_id = t_rows.nth(t_count - 2).get_attribute("data-entry-id")
+        assert focused_entry_id
+
+        # Trigger Traffic re-render via search input event while row is focused -> focus stays on same entry
+        page.evaluate("""() => {
+            const inp = document.querySelector('#trafficSurface input[type="search"], #trafficSurface input[type="text"]');
+            if (inp) inp.dispatchEvent(new Event('input', { bubbles: true }));
+        }""")
+        assert page.locator(f'.traffic-row[data-entry-id="{focused_entry_id}"]').evaluate(
+            "el => el === document.activeElement"
+        ), "Focus must stay on the same Traffic row after re-render"
+        assert page.locator('.traffic-row[tabindex="0"]').count() == 1
+    finally:
+        page.close()

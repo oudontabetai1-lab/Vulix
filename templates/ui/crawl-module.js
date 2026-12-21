@@ -1690,6 +1690,16 @@
 
     // ── Render 2: Explorer (Tree + Detail) ──
     function renderExplorerView(filteredNodes) {
+      const treeRoot = typeof explorerTree.getRootNode === 'function' ? explorerTree.getRootNode() : doc;
+      const prevActive = treeRoot && treeRoot.activeElement;
+      const wasFocused = Boolean(
+        prevActive && typeof explorerTree.contains === 'function' && explorerTree.contains(prevActive)
+        && prevActive.classList && prevActive.classList.contains('crawl-tree-row')
+      );
+      const prevFocusedId = wasFocused && typeof prevActive.getAttribute === 'function'
+        ? prevActive.getAttribute('data-node-id')
+        : null;
+
       if (typeof explorerTree.replaceChildren === 'function') {
         explorerTree.replaceChildren();
       } else {
@@ -1718,6 +1728,14 @@
 
       const roots = filteredNodes.filter((n) => !n.parent_id || !byId.has(n.parent_id));
 
+      function syncExplorerRoving(targetRow) {
+        const allRows = Array.from(explorerTree.querySelectorAll('.crawl-tree-row'));
+        allRows.forEach((r) => r.setAttribute('tabindex', '-1'));
+        const target = (targetRow && allRows.includes(targetRow)) ? targetRow : (allRows[0] || null);
+        if (target) target.setAttribute('tabindex', '0');
+        return target;
+      }
+
       function buildTreeNode(nodeId, depth) {
         const n = byId.get(nodeId);
         if (!n) return null;
@@ -1725,8 +1743,10 @@
         const row = doc.createElement('div');
         row.className = `crawl-tree-row ${selectedNodeId === n.id ? 'selected' : ''}`;
         row.style.paddingLeft = `${depth * 16 + 8}px`;
-        row.setAttribute('tabindex', '0');
+        row.setAttribute('data-node-id', String(n.id));
+        row.setAttribute('tabindex', '-1');
         row.setAttribute('role', 'treeitem');
+        row.setAttribute('aria-selected', selectedNodeId === n.id ? 'true' : 'false');
         row.setAttribute('aria-label', String(n.label || n.url || n.id));
 
         const dot = doc.createElement('span');
@@ -1748,22 +1768,33 @@
 
         const onSelectRow = () => {
           selectedNodeId = n.id;
-          explorerTree.querySelectorAll('.crawl-tree-row').forEach((r) => r.classList.remove('selected'));
+          explorerTree.querySelectorAll('.crawl-tree-row').forEach((r) => {
+            r.classList.remove('selected');
+            r.setAttribute('aria-selected', 'false');
+          });
           row.classList.add('selected');
+          row.setAttribute('aria-selected', 'true');
+          syncExplorerRoving(row);
           renderNodeDetailContent(explorerDetail, n);
         };
         row.addEventListener('click', onSelectRow);
+        row.addEventListener('focus', () => syncExplorerRoving(row));
         row.addEventListener('keydown', (e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             onSelectRow();
-          } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
             e.preventDefault();
             const allRows = Array.from(explorerTree.querySelectorAll('.crawl-tree-row'));
             const idx = allRows.indexOf(row);
-            if (idx >= 0) {
-              const next = allRows[idx + (e.key === 'ArrowDown' ? 1 : -1)];
-              if (next && typeof next.focus === 'function') next.focus();
+            let next = null;
+            if (e.key === 'ArrowDown' && idx >= 0) next = allRows[idx + 1];
+            else if (e.key === 'ArrowUp' && idx > 0) next = allRows[idx - 1];
+            else if (e.key === 'Home' && allRows.length > 0) next = allRows[0];
+            else if (e.key === 'End' && allRows.length > 0) next = allRows[allRows.length - 1];
+            if (next) {
+              syncExplorerRoving(next);
+              if (typeof next.focus === 'function') next.focus();
             }
           }
         });
@@ -1791,10 +1822,39 @@
         selectedNodeId = activeNode.id;
         renderNodeDetailContent(explorerDetail, activeNode);
       }
+
+      const renderedRows = Array.from(explorerTree.querySelectorAll('.crawl-tree-row'));
+      renderedRows.forEach((r) => {
+        const isSel = selectedNodeId != null && r.getAttribute('data-node-id') === String(selectedNodeId);
+        r.classList.toggle('selected', isSel);
+        r.setAttribute('aria-selected', isSel ? 'true' : 'false');
+      });
+      let initialRow = null;
+      if (wasFocused) {
+        initialRow = renderedRows.find((r) => r.getAttribute('data-node-id') === prevFocusedId) || renderedRows[0] || null;
+      } else if (selectedNodeId != null) {
+        initialRow = renderedRows.find((r) => r.getAttribute('data-node-id') === String(selectedNodeId)) || renderedRows[0] || null;
+      } else {
+        initialRow = renderedRows[0] || null;
+      }
+      const targetRow = syncExplorerRoving(initialRow);
+      if (wasFocused && targetRow && typeof targetRow.focus === 'function') {
+        targetRow.focus();
+      }
     }
 
     // ── Render 3: List View (Table) ──
     function renderListView(filteredNodes) {
+      const listRoot = typeof listSurface.getRootNode === 'function' ? listSurface.getRootNode() : doc;
+      const prevActive = listRoot && listRoot.activeElement;
+      const wasFocused = Boolean(
+        prevActive && typeof listSurface.contains === 'function' && listSurface.contains(prevActive)
+        && prevActive.classList && prevActive.classList.contains('crawl-clickable')
+      );
+      const prevFocusedId = wasFocused && typeof prevActive.getAttribute === 'function'
+        ? prevActive.getAttribute('data-node-id')
+        : null;
+
       if (typeof listSurface.replaceChildren === 'function') {
         listSurface.replaceChildren();
       } else {
@@ -1826,11 +1886,20 @@
       table.appendChild(thead);
 
       const tbody = doc.createElement('tbody');
+      function syncListRoving(targetTr) {
+        const allRows = Array.from(tbody.querySelectorAll('tr.crawl-clickable'));
+        allRows.forEach((r) => r.setAttribute('tabindex', '-1'));
+        const target = (targetTr && allRows.includes(targetTr)) ? targetTr : (allRows[0] || null);
+        if (target) target.setAttribute('tabindex', '0');
+        return target;
+      }
+
       filteredNodes.forEach((n) => {
         const tr = doc.createElement('tr');
         tr.classList.add('crawl-clickable');
         if (selectedNodeId === n.id) tr.classList.add('selected-row');
-        tr.setAttribute('tabindex', '0');
+        tr.setAttribute('data-node-id', String(n.id));
+        tr.setAttribute('tabindex', '-1');
         tr.setAttribute('role', 'button');
         tr.setAttribute('aria-label', `${n.label || n.url || n.id} の詳細`);
 
@@ -1881,20 +1950,27 @@
           selectedNodeId = n.id;
           tbody.querySelectorAll('tr').forEach((row) => row.classList.remove('selected-row'));
           tr.classList.add('selected-row');
+          syncListRoving(tr);
           openDetail(n);
         };
         tr.addEventListener('click', onSelectTr);
+        tr.addEventListener('focus', () => syncListRoving(tr));
         tr.addEventListener('keydown', (e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             onSelectTr();
-          } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
             e.preventDefault();
-            const allRows = Array.from(tbody.querySelectorAll('tr'));
+            const allRows = Array.from(tbody.querySelectorAll('tr.crawl-clickable'));
             const idx = allRows.indexOf(tr);
-            if (idx >= 0) {
-              const next = allRows[idx + (e.key === 'ArrowDown' ? 1 : -1)];
-              if (next && typeof next.focus === 'function') next.focus();
+            let next = null;
+            if (e.key === 'ArrowDown' && idx >= 0) next = allRows[idx + 1];
+            else if (e.key === 'ArrowUp' && idx > 0) next = allRows[idx - 1];
+            else if (e.key === 'Home' && allRows.length > 0) next = allRows[0];
+            else if (e.key === 'End' && allRows.length > 0) next = allRows[allRows.length - 1];
+            if (next) {
+              syncListRoving(next);
+              if (typeof next.focus === 'function') next.focus();
             }
           }
         });
@@ -1905,6 +1981,20 @@
       table.appendChild(tbody);
       tableWrap.appendChild(table);
       listSurface.appendChild(tableWrap);
+
+      const renderedListRows = Array.from(tbody.querySelectorAll('tr.crawl-clickable'));
+      let initialTr = null;
+      if (wasFocused) {
+        initialTr = renderedListRows.find((r) => r.getAttribute('data-node-id') === prevFocusedId) || renderedListRows[0] || null;
+      } else if (selectedNodeId != null) {
+        initialTr = renderedListRows.find((r) => r.getAttribute('data-node-id') === String(selectedNodeId)) || renderedListRows[0] || null;
+      } else {
+        initialTr = renderedListRows[0] || null;
+      }
+      const targetTr = syncListRoving(initialTr);
+      if (wasFocused && targetTr && typeof targetTr.focus === 'function') {
+        targetTr.focus();
+      }
     }
 
     // ── Helper: Render Active Mode ──

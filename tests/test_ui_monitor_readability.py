@@ -529,3 +529,118 @@ def test_monitor_keyboard_toolbar_filters_and_lists(ui_harness: UIHarness):
         assert cards.nth(1).evaluate("el => el.classList.contains('is-active') || Boolean(el.querySelector('details')?.open)")
     finally:
         page.close()
+
+
+def test_monitor_roving_tabindex(ui_harness: UIHarness):
+    """Monitor findings cards and Crawl Map tree rows maintain a single Tab stop, support Arrow/Home/End, and preserve focus across re-renders."""
+    require_browser()
+    ui_harness.seed_representative_scans()
+    page = ui_harness.new_page(width=1440, height=900)
+    page.route_web_socket("**/ws", lambda ws: None)
+    try:
+        _open_populated_monitor(ui_harness, page, "ja")
+        host = page.locator("#monitorModule")
+
+        # --- 1. Crawl Map Explorer tree (#smTree .sm-trow) ---
+        host.locator("#smMode-explorer").click()
+        host.locator('[aria-label="全展開"]').click()
+        page.wait_for_function(
+            "() => (document.getElementById('monitorModule')?.shadowRoot?.querySelectorAll('#smTree .sm-trow').length || 0) >= 3"
+        )
+        rows = host.locator("#smTree .sm-trow")
+        row_count = rows.count()
+        assert row_count >= 3
+
+        # Exactly one Tab stop (tabindex=0) and all others tabindex=-1
+        assert host.locator('#smTree .sm-trow[tabindex="0"]').count() == 1
+        assert host.locator('#smTree .sm-trow[tabindex="-1"]').count() == row_count - 1
+
+        # Focus active tab stop, move with ArrowDown / End / Home / ArrowUp and verify tabindex follows
+        host.locator('#smTree .sm-trow[tabindex="0"]').focus()
+        page.keyboard.press("Home")
+        assert rows.nth(0).evaluate("el => el.getRootNode().activeElement === el")
+        assert rows.nth(0).get_attribute("tabindex") == "0"
+        assert host.locator('#smTree .sm-trow[tabindex="0"]').count() == 1
+
+        page.keyboard.press("ArrowDown")
+        assert rows.nth(1).evaluate("el => el.getRootNode().activeElement === el")
+        assert rows.nth(1).get_attribute("tabindex") == "0"
+        assert rows.nth(0).get_attribute("tabindex") == "-1"
+        assert host.locator('#smTree .sm-trow[tabindex="0"]').count() == 1
+
+        page.keyboard.press("End")
+        assert rows.nth(row_count - 1).evaluate("el => el.getRootNode().activeElement === el")
+        assert rows.nth(row_count - 1).get_attribute("tabindex") == "0"
+        assert host.locator('#smTree .sm-trow[tabindex="0"]').count() == 1
+
+        page.keyboard.press("ArrowUp")
+        assert rows.nth(row_count - 2).evaluate("el => el.getRootNode().activeElement === el")
+        assert rows.nth(row_count - 2).get_attribute("tabindex") == "0"
+        focused_url = rows.nth(row_count - 2).get_attribute("data-u")
+        assert focused_url
+
+        # Re-render Crawl Map tree while focused -> focus stays on the same data-u row
+        page.evaluate("() => document.getElementById('monitorFrame').contentWindow._sitemapRerender()")
+        assert host.locator(f'#smTree .sm-trow[data-u="{focused_url}"]').evaluate(
+            "el => el.getRootNode().activeElement === el"
+        ), "Focus must stay on the same Crawl Map tree row after re-render"
+        assert host.locator(f'#smTree .sm-trow[data-u="{focused_url}"]').get_attribute("tabindex") == "0"
+        assert host.locator('#smTree .sm-trow[tabindex="0"]').count() == 1
+
+        # --- 2. Findings panel (#findingsPanel .finding-card) ---
+        cards = host.locator("#findingsPanel .finding-card")
+        card_count = cards.count()
+        assert card_count >= 3
+
+        # Exactly one Tab stop (tabindex=0) and all others tabindex=-1
+        assert host.locator('#findingsPanel .finding-card[tabindex="0"]').count() == 1
+        assert host.locator('#findingsPanel .finding-card[tabindex="-1"]').count() == card_count - 1
+
+        host.locator('#findingsPanel .finding-card[tabindex="0"]').focus()
+        page.keyboard.press("Home")
+        assert cards.nth(0).evaluate("el => el.getRootNode().activeElement === el")
+        assert cards.nth(0).get_attribute("tabindex") == "0"
+
+        page.keyboard.press("ArrowDown")
+        assert cards.nth(1).evaluate("el => el.getRootNode().activeElement === el")
+        assert cards.nth(1).get_attribute("tabindex") == "0"
+        assert cards.nth(0).get_attribute("tabindex") == "-1"
+        assert host.locator('#findingsPanel .finding-card[tabindex="0"]').count() == 1
+
+        page.keyboard.press("End")
+        assert cards.nth(card_count - 1).evaluate("el => el.getRootNode().activeElement === el")
+        assert cards.nth(card_count - 1).get_attribute("tabindex") == "0"
+        assert host.locator('#findingsPanel .finding-card[tabindex="0"]').count() == 1
+
+        page.keyboard.press("ArrowUp")
+        assert cards.nth(card_count - 2).evaluate("el => el.getRootNode().activeElement === el")
+        assert cards.nth(card_count - 2).get_attribute("tabindex") == "0"
+        focused_url_text = cards.nth(card_count - 2).locator(".fc-url").inner_text()
+
+        # Re-render findings via replaceFindings with the same findings -> focus stays on the same card
+        finding_events = [ev["data"] for ev in _build_heavy_monitor_events() if ev["type"] == "finding"]
+        page.evaluate(
+            "(items) => document.getElementById('monitorFrame').contentWindow.replaceFindings(items)",
+            finding_events,
+        )
+        assert host.locator('#findingsPanel .finding-card[tabindex="0"]').count() == 1
+        active_card_url = page.evaluate("""() => {
+            const sr = document.getElementById('monitorModule').shadowRoot;
+            const el = sr.activeElement;
+            return el && el.classList.contains('finding-card') ? (el.querySelector('.fc-url')?.textContent || '') : null;
+        }""")
+        assert active_card_url == focused_url_text, "Focus must stay on the same finding card after replaceFindings"
+
+        # Re-render findings without the previously focused card -> focus falls back to first card
+        subset = [item for item in finding_events if item.get("url") != focused_url_text]
+        assert len(subset) < len(finding_events)
+        page.evaluate(
+            "(items) => document.getElementById('monitorFrame').contentWindow.replaceFindings(items)",
+            subset,
+        )
+        assert host.locator('#findingsPanel .finding-card[tabindex="0"]').count() == 1
+        assert host.locator("#findingsPanel .finding-card").nth(0).evaluate(
+            "el => el.getRootNode().activeElement === el"
+        ), "Focus must fall back to the first finding card when focused card is removed"
+    finally:
+        page.close()

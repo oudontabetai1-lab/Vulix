@@ -218,12 +218,13 @@ def test_keyboard_reachability_and_activation(a11y_harness: UIHarness):
 
         rows = page.locator(".crawl-list-surface table tbody tr")
         assert rows.count() > 0
-        first_row = rows.nth(0)
-        assert int(first_row.get_attribute("tabindex") or "-1") >= 0
-        assert first_row.get_attribute("role") == "button"
+        tab_stop_rows = page.locator('.crawl-list-surface table tbody tr[tabindex="0"]')
+        assert tab_stop_rows.count() == 1
+        active_row = tab_stop_rows.first
+        assert active_row.get_attribute("role") == "button"
 
         # Press Enter to open drawer
-        first_row.focus()
+        active_row.focus()
         page.keyboard.press("Enter")
         page.wait_for_timeout(50)
 
