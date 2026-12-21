@@ -93,3 +93,62 @@ def test_setup_check_rows_and_keyboard(ui_harness: UIHarness, tmp_path):
         page.wait_for_selector('.setup-check-popover', state='hidden')
     finally:
         page.close()
+
+
+def test_setup_llm_form_layout(ui_harness: UIHarness, tmp_path):
+    require_browser()
+    page = ui_harness.new_page(width=1440, height=1000)
+    results = []
+    try:
+        for language in ['ja', 'en']:
+            page.add_init_script(f"document.addEventListener('DOMContentLoaded', () => document.documentElement.lang = '{language}')")
+            page.goto(f'{ui_harness.server_url}/app#/setup')
+            page.wait_for_selector('#cfgLlm', state='attached')
+            page.evaluate("""() => {
+                const panel=document.querySelector('#cfgLlm').closest('[role=tabpanel]');
+                document.querySelector(`[aria-controls="${panel.id}"]`).click();
+                document.querySelectorAll('details').forEach(e=>e.open=true);
+            }""")
+            for provider in ['ollama','claude','openai','openai_compatible','gemini','none']:
+                page.locator('#cfgLlm').select_option(provider)
+                for width in [1440,1280,768,640,384]:
+                    page.set_viewport_size(dict(width=width,height=1000))
+                    result = page.evaluate("""() => {
+                        const panel=document.querySelector('#cfgLlm').closest('[role=tabpanel]');
+                        const controls=[...panel.querySelectorAll('input,select')].filter(e=>e.getClientRects().length);
+                        controls.forEach(e=>{if(e.tagName==='INPUT' && e.type!=='checkbox') e.value=e.id.includes('Url') ? 'https://example.test/'+'segment/'.repeat(40) : 'synthetic-model-'.repeat(6);});
+                        const rect=e=>{const r=e.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height,right:r.right,bottom:r.bottom};};
+                        return {overflow:document.documentElement.scrollWidth>document.documentElement.clientWidth,fields:controls.map(e=>{
+                            const label=document.querySelector(`label[for="${e.id}"]`);
+                            const a=rect(e),b=label?rect(label):null;
+                            return {id:e.id,input:a,label:b,overlap:b && Math.min(a.right,b.right)>Math.max(a.x,b.x)+1 && Math.min(a.bottom,b.bottom)>Math.max(a.y,b.y)+1,clipped:e.clientWidth<e.offsetWidth-8 || (label && label.scrollWidth>label.clientWidth+1)};
+                        })};
+                    }""")
+                    results.append(dict(language=language,provider=provider,width=width,**result))
+        (tmp_path/'llm-measurements.json').write_text(json.dumps(results))
+        print(json.dumps(results))
+        assert all(r['fields'] and not r['overflow'] for r in results)
+        assert all(not f['overlap'] and not f['clipped'] for r in results for f in r['fields'])
+        controls=page.locator('#cfgLlm').evaluate("""e => [...e.closest('[role=tabpanel]').querySelectorAll('input,select')].filter(e=>e.getClientRects().length && !e.disabled).map(e=>e.id)""")
+        for first,second in zip(controls,controls[1:]):
+            a=page.locator(f'#{first}').bounding_box()
+            b=page.locator(f'#{second}').bounding_box()
+            assert b['y'] >= a['y'] - 1
+            if abs(a['y']-b['y']) < 1:
+                assert b['x'] >= a['x']
+            page.locator(f'#{first}').focus()
+            for _ in range(20):
+                page.keyboard.press('Tab')
+                if page.locator(f'#{second}').evaluate('e=>e===document.activeElement'):
+                    break
+            else:
+                pytest.fail(f'Cannot reach {second} after {first}')
+        page.set_viewport_size(dict(width=1440,height=1000))
+        page.evaluate('() => {localStorage.clear();sessionStorage.clear();}')
+        page.goto(f'{ui_harness.server_url}/app#/setup')
+        page.wait_for_selector('.setup-check-item',state='attached')
+        page.locator('.setup-tab').first.click()
+        page.evaluate('''() => {window.scrollTo(0,0);document.querySelectorAll("details").forEach(e=>e.open=false);document.querySelectorAll(".setup-check-popover").forEach(e=>e.remove());const w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);while(w.nextNode()) w.currentNode.textContent=w.currentNode.textContent.replaceAll("admin.internal.local","example.test");}''')
+        ui_harness.save_doc_image(page,'app-setup')
+    finally:
+        page.close()
