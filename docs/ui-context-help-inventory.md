@@ -16,6 +16,13 @@ This inventory covers concise explanations for non-check labels, controls, and r
 
 P2 and P3 entries may be added for secondary terminology without changing the boundary above. Every entry must include a placement reason so that help remains adjacent to the user decision it explains.
 
+## P2 inventory (Workspace, Exploration-only, Observation, and Advisor)
+
+| Screen group | Items | Placement rationale |
+| --- | --- | --- |
+| Scan setup | `setup.exploration_only_profile`, `setup.passive_observation` | Beside the opt-in Exploration-only/Advisor permission boundary toggle and passive observation ON/OFF toggle, clarifying allowed targets, read-only operation scope, zero-tx observation, and separation from human-initiated active scans. |
+| Common shell / navigation | `shell.workspace_views_and_assistance`, `shell.advisor_readonly` | Beside the common workspace view/assistance selectors and the read-only Advisor copilot toggle, clarifying non-additive permissions, zero target network egress in Advisor/observe/review, and legacy Normal/Agent/Hybrid compatibility. |
+
 ## Static and dynamic boundaries
 
 Metadata is static, localized copy. Runtime context is a separate block containing capability status, an unavailable reason, effective value, mode, and redacted runtime state. `available` is the only ready state; `unavailable`, `unsupported`, `not_implemented`, and `prerequisite_missing` must remain visibly distinct. Unknown identifiers use the safe localized fallback and never reuse stale copy.

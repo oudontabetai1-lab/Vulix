@@ -254,3 +254,73 @@ def test_scan_context_cross_route_transitions(ui_harness: UIHarness):
         assert len(ui_harness.get_errors(page)) == 0
     finally:
         page.close()
+
+
+def test_p2_workspace_and_setup_context_help_triggers_e2e(ui_harness: UIHarness):
+    """Verify the 4 P2 workspace/advisor/setup context-help triggers render and open popovers in /app."""
+    require_browser()
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1280])
+
+    try:
+        page.goto(f"{ui_harness.server_url}/app#/setup", wait_until="domcontentloaded")
+        page.locator("#setupSurface").wait_for(state="visible")
+        page.wait_for_selector('[data-context-help-for="setup.passive_observation"]', state="attached")
+        page.wait_for_selector('[data-context-help-for="setup.exploration_only_profile"]', state="attached")
+
+        for help_id, expected_title in (
+            ("shell.advisor_readonly", "Read-only Advisor"),
+            ("shell.workspace_views_and_assistance", "Workspace views and assistance"),
+        ):
+            trigger = page.locator(f'button.context-help-trigger[data-context-help-for="{help_id}"]')
+            trigger.wait_for(state="visible")
+            trigger.click()
+            popover = page.locator("aside.context-help-popover[role='dialog']")
+            popover.wait_for(state="visible")
+            assert expected_title in popover.locator("h3").inner_text()
+            popover.locator("button.context-help-close").click()
+            popover.wait_for(state="detached")
+
+        # Verify Scan Setup toggle context-help triggers sit outside <label>,
+        # open popovers when disclosures are expanded, and clicking inside the
+        # popover never flips the opt-in checkbox.
+        setup_checks = [
+            (None, "crawl", "passive_observation", "setup.passive_observation", "Passive observation"),
+            ("agent", "ai", "exploration_only_profile", "setup.exploration_only_profile", "Exploration-only profile"),
+        ]
+        for mode, tab_id, toggle_name, help_id, expected_title in setup_checks:
+            if mode:
+                page.locator(f'.setup-mode-btn[data-mode="{mode}"]').click()
+            page.locator(f"#setupTab-{tab_id}").click()
+            panel = page.locator(f"#setupPanel-{tab_id}")
+            panel.wait_for(state="visible")
+            disclosure = panel.locator("details.setup-disclosure")
+            if disclosure.get_attribute("open") is None:
+                disclosure.locator("summary").click()
+
+            checkbox = panel.locator(f'input[type="checkbox"][data-toggle="{toggle_name}"]')
+            checkbox.wait_for(state="visible")
+            assert checkbox.is_checked() is False
+
+            trigger = panel.locator(f'button.context-help-trigger[data-context-help-for="{help_id}"]')
+            trigger.wait_for(state="visible")
+            assert trigger.count() == 1
+            assert trigger.get_attribute("type") == "button"
+            assert trigger.evaluate("el => el.closest('label') === null") is True
+
+            trigger.click()
+            popover = page.locator("aside.context-help-popover[role='dialog']")
+            popover.wait_for(state="visible")
+            assert expected_title in popover.locator("h3").inner_text()
+            assert popover.evaluate("el => el.closest('label') === null") is True
+
+            # Clicking paragraph text inside the open popover must not toggle the checkbox
+            popover.locator("p").first.click()
+            assert checkbox.is_checked() is False
+
+            popover.locator("button.context-help-close").click()
+            popover.wait_for(state="detached")
+            assert checkbox.is_checked() is False
+
+        assert len(ui_harness.get_errors(page)) == 0
+    finally:
+        page.close()

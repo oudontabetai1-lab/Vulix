@@ -25,3 +25,4 @@ LLM 出力は証跡 ID と限定されたレビュー観点だけを受理し、
 レビューの JSON は `action`（adopt/hold/reject/reanalyze）、`actor`、`reason`、取得時の `version` を指定します。
 現在の scan は `/api/v1/scan/advisor-cards` からも参照できます。既存の API 認証が適用されます。
 カードの参照・採用によって対象への通信や自動検査は行いません。
+探索専用・Advisor・共通ワークスペース全体の導入・運用手順は [探索専用・Advisor・共通ワークスペース 導入・運用ガイド](exploration-and-advisor-guide_ja.md) を参照してください。
