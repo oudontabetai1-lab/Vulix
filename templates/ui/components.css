@@ -720,7 +720,7 @@
   align-items: center;
   padding: 1px 6px;
   border-radius: 3px;
-  font-size: 0.68rem;
+  font-size: var(--font-size-2xs, 0.7rem);
   font-weight: 600;
   min-width: 48px;
   justify-content: center;
@@ -874,8 +874,8 @@
 .crawl-svg-node-rect.has-findings { stroke: var(--graph-node-findings); }
 .crawl-svg-node-rect.is-selected { stroke-width: 2.5; }
 .crawl-svg-kind-dot { fill: var(--crawl-kind-color); }
-.crawl-svg-title { fill: var(--graph-node-text); font-size: 10.5px; }
-.crawl-svg-subtitle { fill: var(--graph-node-subtext); font-size: 9px; }
+.crawl-svg-title { fill: var(--graph-node-text); font-size: var(--font-size-2xs, 0.7rem); }
+.crawl-svg-subtitle { fill: var(--graph-node-subtext); font-size: var(--font-size-2xs, 0.7rem); }
 .crawl-clickable { cursor: pointer; }
 .crawl-mt-14 { margin-top: 14px; }
 .crawl-mt-6 { margin-top: 6px; }

@@ -120,6 +120,22 @@ def test_source_uses_dom_text_and_no_dynamic_html():
     assert "textContent" in source
 
 
+def test_scan_state_vs_ws_state_migrated_details_in_ja_and_en():
+    result = node("""
+      const h = require('./templates/ui/context-help.js');
+      console.log(JSON.stringify({
+        ja: h.resolveContextHelp('monitor.scan_state_vs_ws_state', {locale: 'ja'}),
+        en: h.resolveContextHelp('monitor.scan_state_vs_ws_state', {locale: 'en'}),
+      }));
+    """)
+    ja_all = " ".join(str(result["ja"][k]) for k in ("purpose", "effect_or_scope", "risk_and_caveats", "status_meanings"))
+    for token in ("running", "done", "aborted", "error", "connected", "reconnecting", "disconnected", "再ログインが必要", "unknown", "継続", "再接続"):
+        assert token in ja_all, f"Missing '{token}' in ja monitor.scan_state_vs_ws_state"
+    en_all = " ".join(str(result["en"][k]) for k in ("purpose", "effect_or_scope", "risk_and_caveats", "status_meanings"))
+    for token in ("running", "done", "aborted", "error", "connected", "reconnecting", "disconnected", "login required", "unknown", "continues", "reconnects"):
+        assert token in en_all, f"Missing '{token}' in en monitor.scan_state_vs_ws_state"
+
+
 def test_app_loads_context_help_after_check_help():
     source = (ROOT / "templates/app.html").read_text()
     assert source.index('/ui/check-help.js') < source.index('/ui/context-help.js') < source.index('/ui/app-entry.js')

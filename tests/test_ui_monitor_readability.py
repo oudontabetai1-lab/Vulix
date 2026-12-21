@@ -426,13 +426,22 @@ def test_monitor_min_font_sizes(ui_harness: UIHarness):
             marker.className = 'sm-marker';
             sr.querySelector('#sitemapCanvas').appendChild(marker);
             const selectors = [
-                '.header-stat .lbl', '.header-stat .num', '.panel-header', '.panel-badge',
+                '.header-stat .lbl', '.header-stat .num', '#statFindings span', '#hypothesisCount',
+                '.panel-header', '.panel-badge',
                 '.ct-label', '.ct-meta-label', '.check-badge', '.check-counter',
                 '.sev-badge', '.fc-meta-label', '.fc-meta-value', '.fc-confidence',
                 '.fc-verified', '.fc-assumed', '.fc-detail-list', '.url-badge', '.ib-label', '.ib-btn',
                 '.layout-preset-btn', '.center-tab', '.net-tab', '.sitemap-pill', '.ph-subphase',
                 '.pane-header-btn', '#scanConfigBar', '#filterSeverity', '#filterVerification', '#filterSearch',
             ];
+            const hypSpan = sr.querySelector('#statFindings span');
+            const hypBadge = sr.querySelector('#hypothesisCount');
+            if (!hypSpan || !/\\d+\\s+hyp/.test(hypSpan.textContent || '')) {
+                return [{ sel: '#statFindings span', px: 0, error: 'missing hypothesis counter (>0 hyp)' }];
+            }
+            if (!hypBadge || !/\\d+\\s+hyp/.test(hypBadge.textContent || '')) {
+                return [{ sel: '#hypothesisCount', px: 0, error: 'missing hypothesis badge (>0 hyp)' }];
+            }
             const out = [];
             for (const sel of selectors) {
                 const el = sr.querySelector(sel);

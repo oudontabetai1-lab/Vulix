@@ -383,8 +383,8 @@
     return h + '時間' + (m % 60) + '分';
   }
 
-  // 中身を refreshStreamBadges() が管理する要素と、listener を持つ説明ボタンはそのまま残す。
-  const KEPT = ['scan-conn-badge', 'scan-freshness-badge', 'scan-updated-at', 'scan-stale-notice', 'scan-resync-btn', 'setup-check-info'];
+  // 中身を refreshStreamBadges() が管理する要素はそのまま残す。
+  const KEPT = ['scan-conn-badge', 'scan-freshness-badge', 'scan-updated-at', 'scan-stale-notice', 'scan-resync-btn'];
 
   // 表示中のバーを next に合わせる。ノードを残すので、フォーカスと読み上げが無関係な更新で動かない。
   function patchElement(current, next) {
@@ -684,13 +684,6 @@
         finishEl.textContent = finishText;
         progressGroup.appendChild(finishEl);
       }
-    }
-
-    // Help button for status_execution_vs_connection
-    const checkHelp = global.VulixCheckHelp || (typeof require === 'function' && typeof process !== 'undefined' ? require(process.cwd() + '/templates/ui/check-help.js') : null);
-    if (checkHelp && typeof checkHelp.createHelpButton === 'function') {
-      const helpBtn = checkHelp.createHelpButton(document, document.body, 'status_execution_vs_connection', 'ja');
-      meta.appendChild(helpBtn);
     }
 
     const primary = document.createElement('span');

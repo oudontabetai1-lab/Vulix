@@ -92,7 +92,7 @@
       if (bytes.length < 3 || bytes.charCodeAt(0) !== 0xff || bytes.charCodeAt(1) !== 0xd8 || bytes.charCodeAt(2) !== 0xff) return '';
     } catch (_) { return ''; }
     const border = dialogConfirmed ? 'border:2px solid var(--critical);box-shadow:0 0 8px rgba(226,112,143,0.4);' : '';
-    const alert = dialogConfirmed ? '<div style="position:absolute;top:6px;left:6px;background:rgba(220,38,38,0.9);color:white;font-size:0.65rem;font-weight:800;padding:3px 8px;border-radius:4px;letter-spacing:0.05em;">ALERT FIRED</div>' : '';
+    const alert = dialogConfirmed ? '<div style="position:absolute;top:6px;left:6px;background:rgba(220,38,38,0.9);color:white;font-size:var(--font-size-2xs, 0.7rem);font-weight:800;padding:3px 8px;border-radius:4px;letter-spacing:0.05em;">ALERT FIRED</div>' : '';
     return `<div style="position:relative"><button class="btn-show-shot" style="margin-top:6px;padding:4px 10px;font-size:0.75rem;background:var(--surface2);border:1px solid var(--border);border-radius:4px;color:var(--text-muted);cursor:pointer;" onclick="var img=this.nextElementSibling;img.src=this.dataset.src;img.style.display='block';this.style.display='none';" data-src="data:image/jpeg;base64,${value}">📷 Show screenshot</button><img class="fc-screenshot" style="${border}display:none" onclick="openLightbox(this.src)" alt="Screenshot" onload="this.style.display='block'">${alert}</div>`;
   }
 

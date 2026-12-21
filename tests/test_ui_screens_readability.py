@@ -469,6 +469,139 @@ def test_traffic_responsive_split_view_fonts_and_keyboard(ui_harness: UIHarness)
         page.close()
 
 
+def test_traffic_load_more_keyboard(ui_harness: UIHarness):
+    """Traffic load-more row is keyboard reachable via ArrowDown and loads more rows via Enter and Space."""
+    require_browser()
+    scan_id = "20261026_200050"
+    d = ui_harness.output_dir / scan_id
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "report.html").write_text("<html><body>Traffic Load More Report</body></html>", encoding="utf-8")
+    (d / "evidence.json").write_text(
+        json.dumps({
+            "target": LONG_BASE,
+            "scan_date": "2026-10-26T20:00:50",
+            "status": "done",
+            "mode": "normal",
+            "coverage": {"pages_crawled": 1, "forms_tested": 0},
+            "visited_urls": [LONG_BASE],
+            "pages": [],
+            "findings": [],
+        }),
+        encoding="utf-8",
+    )
+    entries = [
+        {
+            "id": f"req_chunk_{i:03d}",
+            "method": "GET",
+            "url": f"{LONG_BASE}/item/{i:03d}",
+            "request_headers": {},
+            "response_headers": {},
+            "post_data": "",
+            "status": 200,
+            "source": "browser",
+            "ts": 1700000000.0 + i,
+        }
+        for i in range(105)
+    ]
+    (d / "http_requests.jsonl").write_text(
+        "\n".join(json.dumps(e) for e in entries),
+        encoding="utf-8",
+    )
+
+    page = ui_harness.new_page(width=1280, height=800)
+    page.route_web_socket("**/ws", lambda ws: None)
+    try:
+        page.goto(f"{ui_harness.server_url}/app#/traffic?scan={scan_id}", wait_until="domcontentloaded")
+        page.wait_for_selector(".traffic-row")
+
+        rows = page.locator(".traffic-row")
+        assert rows.count() == 50
+
+        load_more_row = page.locator("tbody tr:has(.traffic-load-more-cell)")
+        assert load_more_row.count() == 1
+        assert load_more_row.get_attribute("tabindex") == "0"
+        assert load_more_row.get_attribute("role") == "button"
+        assert (load_more_row.get_attribute("aria-label") or "").strip() != ""
+
+        # ArrowDown from last rendered row moves focus to load-more row
+        rows.nth(49).focus()
+        page.keyboard.press("ArrowDown")
+        assert load_more_row.evaluate("el => el === document.activeElement"), "ArrowDown from last row must focus load-more row"
+
+        # Enter on load-more row loads next chunk and moves focus to first newly rendered row
+        page.keyboard.press("Enter")
+        assert rows.count() == 100
+        assert rows.nth(50).evaluate("el => el === document.activeElement"), "Enter on load-more row must focus first newly rendered row"
+
+        # ArrowDown from new last rendered row focuses load-more row again, Space loads remaining rows
+        rows.nth(99).focus()
+        page.keyboard.press("ArrowDown")
+        assert load_more_row.evaluate("el => el === document.activeElement"), "ArrowDown from row 100 must focus load-more row"
+        page.keyboard.press(" ")
+        assert rows.count() == 105
+        assert load_more_row.count() == 0
+        assert rows.nth(100).evaluate("el => el === document.activeElement"), "Space on load-more row must focus first newly rendered row"
+    finally:
+        page.close()
+
+
+def test_monitor_hypothesis_counter_min_font_size(ui_harness: UIHarness):
+    """Monitor header and badge hypothesis (>0 hyp) counters stay at or above 0.7rem (11.2px)."""
+    require_browser()
+    ui_harness.seed_representative_scans()
+    page = ui_harness.new_page(width=1280, height=800)
+    page.route_web_socket("**/ws", lambda ws: None)
+    try:
+        page.goto(f"{ui_harness.server_url}/app#/monitor", wait_until="domcontentloaded")
+        page.wait_for_function(
+            '() => Boolean(document.querySelector("#monitorModule")?.shadowRoot?.querySelector("#statFindings"))'
+        )
+        page.evaluate(
+            """() => {
+                const frame = document.getElementById('monitorFrame');
+                const w = frame && frame.contentWindow;
+                if (!w || typeof w.dispatchLegacyEvent !== 'function') {
+                    throw new Error('dispatchLegacyEvent missing');
+                }
+                w.dispatchLegacyEvent({
+                    type: 'finding',
+                    timestamp: 1700000300,
+                    data: {
+                        id: 'finding_hyp_001',
+                        check_type: 'xss',
+                        severity: 'medium',
+                        url: 'https://example.test/hyp',
+                        field_name: 'q',
+                        evidence: 'Agent hypothesis',
+                        verified: false,
+                        verification_state: 'assumed',
+                        source: 'agent',
+                    },
+                });
+            }"""
+        )
+        page.wait_for_timeout(120)
+        res = page.evaluate(
+            """() => {
+                const sr = document.getElementById('monitorModule').shadowRoot;
+                const hypSpan = sr.querySelector('#statFindings span');
+                const hypBadge = sr.querySelector('#hypothesisCount');
+                return {
+                    spanText: hypSpan ? hypSpan.textContent : '',
+                    spanFs: hypSpan ? parseFloat(getComputedStyle(hypSpan).fontSize) : 0,
+                    badgeText: hypBadge ? hypBadge.textContent : '',
+                    badgeFs: hypBadge ? parseFloat(getComputedStyle(hypBadge).fontSize) : 0,
+                };
+            }"""
+        )
+        assert "1 hyp" in res["spanText"], f"Expected '(1 hyp)' in #statFindings span, got {res}"
+        assert "1 hyp" in res["badgeText"], f"Expected '1 hyp' in #hypothesisCount, got {res}"
+        assert res["spanFs"] >= 11.2 - 0.05, f"#statFindings hyp span below 0.7rem: {res['spanFs']}px"
+        assert res["badgeFs"] >= 11.2 - 0.05, f"#hypothesisCount badge below 0.7rem: {res['badgeFs']}px"
+    finally:
+        page.close()
+
+
 def test_200_percent_zoom_across_nine_screens(ui_harness: UIHarness):
     """200% CSS zoom (640x400 viewport @ device_scale_factor=2, equivalent to 1280x800 at 200%) has no horizontal overflow or offscreen primary controls across 9 screens."""
     require_browser()
