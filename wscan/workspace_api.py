@@ -7,15 +7,16 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import asyncio
 import json
 import math
+import re
 from typing import Any
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
 from wscan.permission_boundary import EXPLORATION_METHODS, ExecutionProfile, parse_execution_profile
+from wscan.request_logger import redact_text as _redact_secret_text
 from wscan.runtime_scope_guard import ScopePolicy
 from wscan.settings_schema import preview_workspace_migration
 from wscan.workspace_exploration import (
@@ -52,6 +53,13 @@ from wscan.workspace_notifications import (
 
 DEFAULT_WORKSPACE_STOP_TIMEOUT_SECONDS = 15.0
 
+_STOP_BARE_KEY_RE = re.compile(
+    r"\b(?:sk-ant-[A-Za-z0-9._-]{6,}|sk-[A-Za-z0-9._-]{12,}|AIza[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,})\b"
+)
+_STOP_ABS_PATH_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9._-])/(?:Users|home|private|var|tmp|opt|etc|root)/[^\s\"'<>]+|[A-Za-z]:\\[^\s\"'<>]+)"
+)
+
 
 def _stop_timeout_seconds(server: Any) -> float:
     raw = getattr(server, "_workspace_stop_timeout", DEFAULT_WORKSPACE_STOP_TIMEOUT_SECONDS)
@@ -64,14 +72,22 @@ def _stop_timeout_seconds(server: Any) -> float:
     return DEFAULT_WORKSPACE_STOP_TIMEOUT_SECONDS
 
 
+def _redact_stop_reason(text: str) -> str:
+    """停止失敗理由から資格情報・API キー・ローカル絶対パスを除去する。"""
+    cleaned = redact_workspace_state(_redact_secret_text(str(text or "")))
+    cleaned = _STOP_BARE_KEY_RE.sub("<redacted>", cleaned)
+    cleaned = _STOP_ABS_PATH_RE.sub("<redacted-path>", cleaned)
+    return cleaned.strip()[:300]
+
+
 def _format_stop_exception(exc: BaseException) -> str:
     """停止処理の例外を空でない非機密な理由文へ正規化する。"""
     if isinstance(exc, TimeoutError):
         return "停止処理がタイムアウトしました。"
-    msg = redact_workspace_state(str(exc) or "").strip()
+    msg = _redact_stop_reason(str(exc) or "")
     if not msg:
         return "停止処理に失敗しました。"
-    return msg[:300]
+    return msg
 
 
 def _reject_non_finite_constant(token: str) -> Any:
@@ -600,8 +616,8 @@ def register_workspace_routes(app: Any, server: Any) -> None:
                 if hasattr(res, "__await__"):
                     res = await asyncio.wait_for(res, timeout=stop_timeout)
                 if isinstance(res, dict) and not res.get("ok", True):
-                    raw_err = redact_workspace_state(str(res.get("error") or "")).strip()
-                    stop_error = raw_err[:300] if raw_err else "停止処理が拒否されました。"
+                    raw_err = _redact_stop_reason(str(res.get("error") or ""))
+                    stop_error = raw_err if raw_err else "停止処理が拒否されました。"
                 else:
                     stop_requested = True
             except Exception as exc:
@@ -711,8 +727,8 @@ def register_workspace_routes(app: Any, server: Any) -> None:
                     if hasattr(res, "__await__"):
                         res = await asyncio.wait_for(res, timeout=stop_timeout)
                     if isinstance(res, dict) and not res.get("ok", True):
-                        raw_err = redact_workspace_state(str(res.get("error") or "")).strip()
-                        stop_error = raw_err[:300] if raw_err else "停止に失敗しました。"
+                        raw_err = _redact_stop_reason(str(res.get("error") or ""))
+                        stop_error = raw_err if raw_err else "停止に失敗しました。"
                     else:
                         stop_confirmed = True
                 except Exception as exc:

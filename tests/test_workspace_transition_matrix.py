@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 import copy
+import http.client
 import json
 from pathlib import Path
 import shutil
@@ -123,6 +124,37 @@ class _AsyncGatedCountingTransport(httpx.AsyncBaseTransport):
         return httpx.Response(200, text=body, headers={"Content-Type": "text/html"}, request=request)
 
 
+def _install_outbound_http_counter(
+    monkeypatch: pytest.MonkeyPatch,
+    counter: _CountingTargetTransport,
+) -> None:
+    """製品コードからの外部/対象 HTTP 送信（httpx 同期・非同期 / http.client / urllib）をすべて捕捉・計数する。
+
+    TestClient は Starlette の _TestClientTransport（httpx.BaseTransport 直接派生）を使うため、
+    httpx.HTTPTransport / AsyncHTTPTransport のフックに干渉せず対象送信のみを厳密計測できる。
+    """
+
+    def _sync_handle(self, request: httpx.Request) -> httpx.Response:
+        return counter.handler(request)
+
+    async def _async_handle(self, request: httpx.Request) -> httpx.Response:
+        return counter.handler(request)
+
+    def _httpclient_request(self, method: str, url: str, *args: Any, **kwargs: Any) -> None:
+        path = str(url or "/").split("?", 1)[0]
+        route_key = f"{str(method or 'GET').upper()} {path}"
+        with counter._lock:
+            counter.total_hits += 1
+            counter.route_counts[route_key] += 1
+        counter.first_hit.set()
+        raise ConnectionRefusedError(f"blocked outbound test request: {route_key}")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", _sync_handle)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", _async_handle)
+    monkeypatch.setattr(http.client.HTTPConnection, "request", _httpclient_request)
+    monkeypatch.setattr(http.client.HTTPSConnection, "request", _httpclient_request)
+
+
 def _wait_until(predicate, *, timeout: float = 3.0, interval: float = 0.005, message: str = "condition timed out") -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -223,14 +255,14 @@ def _prepare_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, auth_tok
 
 
 def test_all_12_transitions_idle_no_side_effects_and_zero_tx(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """通信なし状態で全 12 方向の遷移を検証: 開始・再開・再送・権限変更なし、対象通信ゼロ。"""
+    """通信なし状態で全 12 方向の遷移を検証: 開始・再開・再送・権限変更なし、対象送信ゼロ（実 HTTP 層捕捉）。"""
     assert len(ALL_12_TRANSITIONS) == 12
     assert len(PASSIVE_TARGET_TRANSITIONS) == 6
     assert len(ACTIVE_TARGET_TRANSITIONS) == 6
 
     server, client = _prepare_server(tmp_path, monkeypatch)
     counter = _CountingTargetTransport()
-    req_logger = RequestLogger(output_dir=tmp_path)
+    _install_outbound_http_counter(monkeypatch, counter)
 
     for src, dst in ALL_12_TRANSITIONS:
         _set_view(server, src)
@@ -238,7 +270,6 @@ def test_all_12_transitions_idle_no_side_effects_and_zero_tx(tmp_path: Path, mon
         before_profile = before_scope["current_profile"]
         before_grants = list(before_scope["permission_grants"])
         before_tx = counter.snapshot()
-        before_log = req_logger.http_count
 
         resp = client.post("/api/v1/workspace/transition", json={
             "assessment_id": "default",
@@ -278,7 +309,6 @@ def test_all_12_transitions_idle_no_side_effects_and_zero_tx(tmp_path: Path, mon
         total_delta, route_delta = counter.delta_since(before_tx)
         assert total_delta == 0, f"{src}->{dst} sent unexpected target traffic: {route_delta}"
         assert route_delta == {}
-        assert req_logger.http_count == before_log
 
 
 # ── AC 1 & AC 8: 全 12 方向遷移マトリクス（通信中: スキャン・探索・待機処理・不明） ──
@@ -291,6 +321,7 @@ def test_all_12_transitions_active_scan_pending_and_unknown_hold_stop_and_no_aut
     """スキャン実行中・待機処理あり・状態不明で全 12 方向を検証し、停止確認後の切替と自動再開禁止・ゼロ通信を確認。"""
     server, client = _prepare_server(tmp_path, monkeypatch)
     counter = _CountingTargetTransport()
+    _install_outbound_http_counter(monkeypatch, counter)
     transport = httpx.MockTransport(counter.handler)
     req_logger = RequestLogger(output_dir=tmp_path)
 
@@ -477,6 +508,7 @@ def test_active_exploration_blocks_passive_transitions_until_stopped_and_never_a
     server, _unused_client = _prepare_server(tmp_path, monkeypatch)
     gate = threading.Event()
     counter = _CountingTargetTransport(gate=gate)
+    _install_outbound_http_counter(monkeypatch, counter)
     real_async_client = httpx.AsyncClient
 
     def _patched_async_client(*args, **kwargs):
@@ -808,6 +840,52 @@ def test_bare_timeout_error_holds_even_when_comm_idle(
     assert "タイムアウト" in stop_body["reason"]
 
 
+def test_stop_failure_redacts_secrets_api_keys_and_local_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """停止フック失敗メッセージから token=/api_key=/sk-ant- やローカル絶対パスが個別に除去される。"""
+    server, client = _prepare_server(tmp_path, monkeypatch)
+    _set_view(server, "inspect", assistance="manual")
+    server.scan_in_progress = True
+    server.api_scan_status = "scanning"
+
+    unix_abs_path = "/".join(["", "Users", "example", "project", "worker.py"])
+    win_abs_path = "\\".join(["C:", "Users", "example", "app.py"])
+    cases = [
+        ("stop failed token=tok_secret_12345", "tok_secret_12345"),
+        ("stop failed api_key=key_secret_67890", "key_secret_67890"),
+        ("stop failed sk-ant-api03-RAWKEY987654321", "sk-ant-api03-RAWKEY987654321"),
+        ("stop failed Bearer BEARER_RAW_777", "BEARER_RAW_777"),
+        ("stop failed https://alice:pw999@target.local/x", "alice:pw999"),
+        (f"stop failed at {unix_abs_path}", unix_abs_path),
+        (f"stop failed at {win_abs_path}", win_abs_path),
+    ]
+
+    for msg, secret_fragment in cases:
+        def _leaky_hook(m: str = msg):
+            raise RuntimeError(m)
+
+        server._workspace_stop_hook = _leaky_hook
+
+        r_tr = client.post("/api/v1/workspace/transition", json={
+            "assessment_id": "default",
+            "from_view": "inspect",
+            "to_view": "observe",
+            "request_stop": True,
+        })
+        assert r_tr.status_code == 409
+        tr_reason = r_tr.json()["reason"]
+        assert tr_reason
+        assert secret_fragment not in tr_reason, f"Leaked {secret_fragment!r} in transition reason: {tr_reason!r}"
+
+        r_stop = client.post("/api/v1/workspace/stop")
+        assert r_stop.status_code == 500
+        stop_reason = r_stop.json()["reason"]
+        assert stop_reason
+        assert secret_fragment not in stop_reason, f"Leaked {secret_fragment!r} in stop reason: {stop_reason!r}"
+
+
 def test_manual_crawl_stop_timeout_holds_transition_and_preserves_state(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1119,6 +1197,7 @@ def test_llm_disabled_all_12_transitions_basic_ops_and_readonly_copilot(
     """LLM 無効（provider=none）でも全 12 遷移と基本操作ができ、コパイロットは読取専用かつゼロ通信を維持。"""
     server, client = _prepare_server(tmp_path, monkeypatch, llm_provider="none")
     counter = _CountingTargetTransport()
+    _install_outbound_http_counter(monkeypatch, counter)
 
     desc = client.get("/api/v1/workspace/descriptor?assessment_id=default").json()
     assert desc["llm_governance"]["llm_enabled"] is False

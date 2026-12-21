@@ -428,4 +428,4 @@ tests/test_workspace_advisor_and_exploration.py # local loopback counting server
 tests/test_workspace_advisor_ui.py # local UI server and Chromium end-to-end operations
 tests/test_workspace_exploration_ui_e2e.py # real Chromium, loopback dashboard and counting target server; excluded from required CI selection
 tests/test_exploration_methods_matrix_e2e.py # local loopback fixture servers (exploration_qa_fixture) and real Chromium 4-method standalone/combo E2E; excluded from required CI selection
-tests/test_workspace_transition_matrix_e2e.py # local loopback counting target server (ThreadingHTTPServer) across all 12 workspace transitions and opt-in WSCAN_E2E=1 full 12-direction Chromium E2E; excluded from required CI selection
+tests/test_workspace_transition_matrix_e2e.py # starts local ThreadingHTTPServer (SERVER_PATTERN -> server/app in ci_test_selection) and opt-in WSCAN_E2E=1 full 12-direction Chromium E2E; outbound zero-tx across all 12 transitions is enforced in CI-required tests/test_workspace_transition_matrix.py via wired HTTPTransport/AsyncHTTPTransport/http.client interception
