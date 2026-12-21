@@ -61,7 +61,10 @@ _STOP_BARE_KEY_RE = re.compile(
 _STOP_ABS_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9._/~-])(?:/[^/\s\"'<>]+/[^\s\"'<>]+|~/[^\s\"'<>]+|\\\\[^\\\s\"'<>]+\\[^\s\"'<>]+|[A-Za-z]:\\[^\s\"'<>]+)"
 )
-_STOP_URL_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>]+")
+_STOP_URL_RE = re.compile(r"\b(?:https?|wss?)://[^\s\"'<>]+", re.I)
+_STOP_OTHER_URL_RE = re.compile(
+    r"\b(?!(?:https?|wss?)://)([A-Za-z][A-Za-z0-9+.-]*:)//[^\s\"'<>]+", re.I
+)
 
 
 def _stop_timeout_seconds(server: Any) -> float:
@@ -81,7 +84,8 @@ def _redact_stop_reason(text: str) -> str:
     cleaned = redact_workspace_state(_redact_secret_text(cleaned))
     cleaned = _JWT_RE.sub("<redacted>", _PROVIDER_KEY_RE.sub("<redacted>", cleaned))
     cleaned = _STOP_BARE_KEY_RE.sub("<redacted>", cleaned)
-    # URL のパスは維持し、URL の外側だけをパスとして検査する。
+    cleaned = _STOP_OTHER_URL_RE.sub(lambda m: m[1] + '//<redacted-path>', cleaned)
+    # HTTP/WebSocket のパスは維持し、その外側だけをパスとして検査する。
     pieces = []
     end = 0
     for url in _STOP_URL_RE.finditer(cleaned):

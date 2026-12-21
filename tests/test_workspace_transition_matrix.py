@@ -1588,7 +1588,8 @@ def test_stop_reason_additional_credentials(secret):
 
 @pytest.mark.parametrize("text", [
     "the scan stopped at /step 3", "see https://example.test/usr/lib/docs", "and/or",
-    "see custom://example.test/usr/lib/docs",
+    "see ws://example.test/usr/lib/docs",
+    "see wss://example.test/usr/lib/docs",
 ])
 def test_stop_reason_path_safe_twins(text):
     from wscan.workspace_api import _redact_stop_reason
@@ -1630,3 +1631,11 @@ def test_socket_counter_blocks_external_and_preserves_loopback(monkeypatch):
         assert counter.socket_attempts == 1
     sys.audit("socket.connect", None, ("192.0.2.1", 80))
     assert counter.socket_attempts == 1
+
+
+@pytest.mark.parametrize("url", ["file:///Users/alice/proj/x", "file://host/share/x", "custom://host/share/x"])
+def test_stop_reason_non_network_url_paths_are_redacted(url):
+    from wscan.workspace_api import _redact_stop_reason
+    result = _redact_stop_reason(url)
+    assert "<redacted-path>" in result
+    assert "/proj/x" not in result and "/share/x" not in result
