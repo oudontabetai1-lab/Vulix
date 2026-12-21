@@ -912,7 +912,6 @@
 .findings-cross-link-reason { color: var(--text-muted); font-style: italic; }
 .crawl-traffic-link { margin-left: 8px; font-size: 0.76rem; padding: 3px 8px; text-decoration: none; display: inline-flex; align-items: center; }
 .setup-search-hidden { display: none !important; }
-.setup-checks-list { grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); }
 .setup-check-item { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; padding: 6px; }
 .setup-check-item > label { display: flex; flex: 1 0 100%; align-items: flex-start; gap: 6px; min-width: 0; cursor: pointer; }
 .setup-check-item input[type="checkbox"] { flex: 0 0 auto; }

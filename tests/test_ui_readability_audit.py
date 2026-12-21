@@ -20,14 +20,12 @@ def test_readability_measurements(ui_harness: UIHarness, width, tmp_path):
             if route == "setup":
                 page.wait_for_selector("#setupSurface")
             page.wait_for_timeout(300)
-            result = page.evaluate("""() => {
-                const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
-                const clipped = [...document.querySelectorAll('label, button, .setup-check-name')].filter(visible).filter(e => e.scrollWidth > e.clientWidth + 1 && getComputedStyle(e).textOverflow !== 'ellipsis').map(e => ({text:e.textContent.trim(),class:e.className}));
-                return {overflow:document.documentElement.scrollWidth > document.documentElement.clientWidth, clipped};
-            }""")
+            result = page.evaluate("""() => ({
+                overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+            })""")
             results.append(dict(route=route, width=width, **result))
+            assert not result["overflow"], f"Horizontal overflow on route={route} at width={width}"
         (tmp_path / "readability.json").write_text(json.dumps(results, ensure_ascii=False))
-        print(json.dumps(results, ensure_ascii=False))
     finally:
         page.close()
 

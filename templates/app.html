@@ -231,7 +231,7 @@
     .setup-disclosure-summary { font-size: 0.78rem; font-weight: 700; color: var(--accent); cursor: pointer; user-select: none; padding: 4px 0; outline: none; }
     .setup-disclosure-summary:hover { text-decoration: underline; }
     .setup-disclosure[open] .setup-disclosure-summary { margin-bottom: 12px; }
-    .setup-checks-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 6px; padding: 8px; border-radius: 6px; background: var(--surface2); border: 1px solid var(--border); max-height: 220px; overflow-y: auto; }
+    .setup-checks-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 6px; padding: 8px; border-radius: 6px; background: var(--surface2); border: 1px solid var(--border); max-height: 220px; overflow-y: auto; }
     .setup-check-item { display: flex; align-items: center; gap: 6px; font-size: 0.76rem; cursor: pointer; color: var(--text); }
     .setup-unavailable-banner { padding: 10px 14px; border-radius: 6px; background: var(--status-fail-bg); border: 1px solid var(--status-fail-border); color: var(--status-fail); font-size: 0.8rem; margin-bottom: 14px; }
     .setup-subgrid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
