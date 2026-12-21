@@ -482,17 +482,20 @@ def test_full_12_direction_browser_matrix_with_counting_server_e2e():
                 page.wait_for_function("() => document.querySelector('#wsTabReview')?.getAttribute('aria-selected') === 'true'")
                 page.wait_for_selector("#findingsSearchInput", state="visible")
                 page.wait_for_function("() => document.querySelector('#findingsSearchInput')?.value === 'item/1'")
+                page.wait_for_function("() => (document.querySelector('#findingsSurface .findings-list-pane')?.scrollTop || 0) === 110")
                 assert "finding=f_e2e_" in page.url
                 assert page.locator("#wsDraftInput").input_value() == "E2E 往復下書き"
                 desc_rt = page.request.get(f"{harness.server_url}/api/v1/workspace/descriptor?assessment_id=default").json()
                 assert desc_rt["scope_state"]["views"]["review"]["scroll_top"] == 110
 
-                # 再読込: URL 保持の選択・絞り込み、サーバー保存の下書き・views 状態が維持される
+                # 再読込: 作業ビュー・選択・絞り込み・DOM スクロール位置・下書きのすべてが復元される
                 page.reload(wait_until="domcontentloaded")
                 page.wait_for_selector("#workspaceHeaderBar", state="visible")
+                page.wait_for_function("() => document.querySelector('#wsTabReview')?.getAttribute('aria-selected') === 'true'")
                 page.wait_for_selector("#findingsSearchInput", state="visible")
                 page.wait_for_function("() => document.querySelector('#wsDraftInput')?.value === 'E2E 往復下書き'")
-                assert page.locator("#findingsSearchInput").input_value() == "item/1"
+                page.wait_for_function("() => document.querySelector('#findingsSearchInput')?.value === 'item/1'")
+                page.wait_for_function("() => (document.querySelector('#findingsSurface .findings-list-pane')?.scrollTop || 0) === 110")
                 assert "finding=f_e2e_" in page.url
 
                 desc = page.request.get(f"{harness.server_url}/api/v1/workspace/descriptor?assessment_id=default").json()

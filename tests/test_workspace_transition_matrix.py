@@ -685,14 +685,25 @@ console.log(JSON.stringify({
 
 
 @pytest.mark.parametrize("passive_target", ["observe", "review"])
-@pytest.mark.parametrize("failure_mode", ["raise_error", "return_false", "sync_timeout", "async_timeout"])
+@pytest.mark.parametrize(
+    "failure_mode",
+    [
+        "raise_error",
+        "return_false",
+        "sync_timeout",
+        "async_timeout",
+        "bare_sync_timeout",
+        "bare_async_timeout",
+        "hung_async_timeout",
+    ],
+)
 def test_stop_hook_failure_and_timeout_hold_transition_and_preserve_state(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     passive_target: str,
     failure_mode: str,
 ):
-    """停止フックの失敗またはタイムアウト時に 409 保留となり、ビュー・支援方式・権限が変わらない。"""
+    """停止フックの失敗・空メッセージ TimeoutError・ハングタイムアウト時に 409 保留となり、ビュー・支援方式・権限が変わらない。"""
     server, client = _prepare_server(tmp_path, monkeypatch)
     _set_view(server, "inspect", assistance="rule_based")
     server.scan_in_progress = True
@@ -700,16 +711,27 @@ def test_stop_hook_failure_and_timeout_hold_transition_and_preserve_state(
 
     if failure_mode == "raise_error":
         def _hook():
-            raise RuntimeError("worker stop hook failed")
+            raise RuntimeError("worker stop hook failed Bearer STOP_SECRET_999")
     elif failure_mode == "return_false":
         def _hook():
             return {"ok": False, "error": "drain confirmation failed"}
     elif failure_mode == "sync_timeout":
         def _hook():
             raise TimeoutError("stop hook timed out")
-    else:
+    elif failure_mode == "async_timeout":
         async def _hook():
             raise TimeoutError("async stop hook timed out")
+    elif failure_mode == "bare_sync_timeout":
+        def _hook():
+            raise TimeoutError()
+    elif failure_mode == "bare_async_timeout":
+        async def _hook():
+            raise asyncio.TimeoutError()
+    else:
+        server._workspace_stop_timeout = 0.05
+
+        async def _hook():
+            await asyncio.sleep(5.0)
 
     server._workspace_stop_hook = _hook
     before = client.get("/api/v1/workspace/descriptor?assessment_id=default").json()["scope_state"]
@@ -729,6 +751,7 @@ def test_stop_hook_failure_and_timeout_hold_transition_and_preserve_state(
     assert body["reason_code"] == "stop_failed"
     assert body["requires_stop"] is True
     assert body["reason"]
+    assert "STOP_SECRET_999" not in body["reason"]
     assert body["effective_view"] == "inspect"
     assert body["effective_assistance"] == "rule_based"
 
@@ -743,6 +766,46 @@ def test_stop_hook_failure_and_timeout_hold_transition_and_preserve_state(
     assert stop_body["ok"] is False
     assert stop_body["stopped"] is False
     assert stop_body["status"] == "failed"
+    assert stop_body["reason"]
+    assert "STOP_SECRET_999" not in stop_body["reason"]
+
+
+def test_bare_timeout_error_holds_even_when_comm_idle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """通信が直前に終了した状態でも停止フックが素の TimeoutError() を送出したら切替を保留する。"""
+    server, client = _prepare_server(tmp_path, monkeypatch)
+    _set_view(server, "inspect", assistance="manual")
+    server.scan_in_progress = False
+    server.api_scan_status = "idle"
+
+    def _bare_timeout():
+        raise TimeoutError()
+
+    server._workspace_stop_hook = _bare_timeout
+
+    for passive_target in ("observe", "review"):
+        r_tr = client.post("/api/v1/workspace/transition", json={
+            "assessment_id": "default",
+            "from_view": "inspect",
+            "to_view": passive_target,
+            "request_stop": True,
+        })
+        assert r_tr.status_code == 409
+        body = r_tr.json()
+        assert body["status"] == "held"
+        assert body["transitioned"] is False
+        assert body["reason_code"] == "stop_failed"
+        assert "タイムアウト" in body["reason"]
+        assert body["scope_state"]["current_view"] == "inspect"
+
+    r_stop = client.post("/api/v1/workspace/stop")
+    assert r_stop.status_code == 500
+    stop_body = r_stop.json()
+    assert stop_body["ok"] is False
+    assert stop_body["stopped"] is False
+    assert "タイムアウト" in stop_body["reason"]
 
 
 def test_manual_crawl_stop_timeout_holds_transition_and_preserves_state(
@@ -1328,6 +1391,9 @@ def test_representative_browser_transition_roundtrip_permission_llm_off_and_isol
             page.wait_for_function(
                 "() => document.querySelector('#findingsSearchInput')?.value === 'item/1'"
             )
+            page.wait_for_function(
+                "() => (document.querySelector('#findingsSurface .findings-list-pane')?.scrollTop || 0) === 100"
+            )
             assert page.evaluate("() => location.hash") == selected_hash
             assert page.locator("#wsDraftInput").input_value() == "代表経路レビュー下書き"
             desc_rt = page.request.get(f"{base}/api/v1/workspace/descriptor?assessment_id=default").json()
@@ -1335,6 +1401,18 @@ def test_representative_browser_transition_roundtrip_permission_llm_off_and_isol
             assert desc_rt["scope_state"]["views"]["review"]["filters"]["findingsSearch"] == "item/1"
             assert desc_rt["scope_state"]["views"]["review"]["selection"]["finding"].startswith("f_mat_")
             assert desc_rt["scope_state"]["views"]["review"]["draft"] == "代表経路レビュー下書き"
+
+            # 再読込（リロード後）でも現在の作業ビュー・選択・絞り込み・DOM スクロール位置・下書きが復元される
+            page.reload(wait_until="domcontentloaded")
+            page.wait_for_selector("#workspaceHeaderBar", state="visible")
+            page.wait_for_function("() => document.querySelector('#wsTabReview')?.getAttribute('aria-selected') === 'true'")
+            page.wait_for_selector("#findingsSearchInput", state="visible")
+            page.wait_for_function("() => document.querySelector('#findingsSearchInput')?.value === 'item/1'")
+            page.wait_for_function("() => document.querySelector('#wsDraftInput')?.value === '代表経路レビュー下書き'")
+            page.wait_for_function(
+                "() => (document.querySelector('#findingsSurface .findings-list-pane')?.scrollTop || 0) === 100"
+            )
+            assert page.evaluate("() => location.hash") == selected_hash
 
             # 権限昇格の拒否で元のレビュー状態を保つ
             page.evaluate(
