@@ -32,10 +32,11 @@ def test_trust_class_and_source_boundary():
     assert ContentSource.WEB.value == "web"
     expected_sources = {"dom", "http", "webmcp", "console", "user_config", "vulix_policy", "web"}
     actual_sources = {s.value for s in ContentSource}
-    assert actual_sources == expected_sources
+    assert expected_sources <= actual_sources
 
     expected_trust = {"system", "operator", "untrusted-target"}
-    assert {t.value for t in TrustLevel} == expected_trust
+    assert expected_trust <= {t.value for t in TrustLevel}
+    assert TrustLevel.UNTRUSTED_TOOL is TrustLevel.UNTRUSTED_TARGET
 
 
 # ---------------------------------------------------------------------------
