@@ -445,3 +445,49 @@ def test_monitor_longrun_dom_bounds_and_delivery_health(perf_harness: UIHarness)
         perf_harness.assert_no_horizontal_overflow(page)
     finally:
         page.close()
+
+
+def test_monitor_replace_findings_10k_benchmark(perf_harness: UIHarness):
+    """Verify replaceFindings with 10,000 entries stays within the pre-roving budget."""
+    require_browser()
+    page = perf_harness.new_page(**STANDARD_VIEWPORTS[1440])
+
+    try:
+        page.route_web_socket("**/ws", lambda websocket: None)
+        page.goto(f"{perf_harness.server_url}/monitor")
+        page.wait_for_selector("#findingsPanel")
+        page.wait_for_function("() => typeof replaceFindings === 'function'")
+
+        res = page.evaluate("""() => {
+            const findings = [];
+            for (let i = 0; i < 10000; i++) {
+                findings.push({
+                    url: `http://store.internal.local/products?item=${i}`,
+                    field_name: `param_${i}`,
+                    check_type: i % 3 === 0 ? 'xss' : (i % 3 === 1 ? 'sqli' : 'rce'),
+                    severity: i % 4 === 0 ? 'critical' : (i % 4 === 1 ? 'high' : (i % 4 === 2 ? 'medium' : 'low')),
+                    confidence: i % 2 === 0 ? 'confirmed' : 'tentative',
+                    evidence: `Synthetic evidence ${i}`,
+                    payload: `payload_${i}`,
+                    verified: i % 2 === 0,
+                });
+            }
+            const t0 = performance.now();
+            replaceFindings(findings);
+            const durationMs = performance.now() - t0;
+            const cards = [...document.querySelectorAll('#findingsPanel .finding-card')];
+            const tabStops = cards.filter(c => c.tabIndex === 0).length;
+            return {
+                durationMs,
+                domCount: cards.length,
+                tabStops,
+            };
+        }""")
+
+        print(f"Monitor replaceFindings 10k: {res['durationMs']:.2f} ms; dom={res['domCount']}; tabStops={res['tabStops']}")
+        assert res["domCount"] == 300
+        assert res["tabStops"] == 1
+        # Measured ~820 ms locally after batching tabindex sync (vs ~1,600 ms before); leave headroom for CI variance.
+        assert res["durationMs"] < 1200.0, f"replaceFindings 10k exceeded budget: {res['durationMs']:.2f} ms"
+    finally:
+        page.close()
