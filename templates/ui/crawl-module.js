@@ -1756,6 +1756,14 @@
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             onSelectRow();
+          } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            const allRows = Array.from(explorerTree.querySelectorAll('.crawl-tree-row'));
+            const idx = allRows.indexOf(row);
+            if (idx >= 0) {
+              const next = allRows[idx + (e.key === 'ArrowDown' ? 1 : -1)];
+              if (next && typeof next.focus === 'function') next.focus();
+            }
           }
         });
 
@@ -1879,6 +1887,14 @@
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             onSelectTr();
+          } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            const allRows = Array.from(tbody.querySelectorAll('tr'));
+            const idx = allRows.indexOf(tr);
+            if (idx >= 0) {
+              const next = allRows[idx + (e.key === 'ArrowDown' ? 1 : -1)];
+              if (next && typeof next.focus === 'function') next.focus();
+            }
           }
         });
 

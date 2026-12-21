@@ -865,6 +865,14 @@
           if (evt.key === 'Enter' || evt.key === ' ') {
             evt.preventDefault();
             selectThis();
+          } else if (evt.key === 'ArrowDown' || evt.key === 'ArrowUp') {
+            evt.preventDefault();
+            const allRows = Array.from(tbody.querySelectorAll('.traffic-row'));
+            const idx = allRows.indexOf(tr);
+            if (idx >= 0) {
+              const next = allRows[idx + (evt.key === 'ArrowDown' ? 1 : -1)];
+              if (next && typeof next.focus === 'function') next.focus();
+            }
           }
         });
 
