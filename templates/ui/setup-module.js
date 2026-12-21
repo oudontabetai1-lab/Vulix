@@ -2299,6 +2299,449 @@
       });
     });
 
+    // ─── LLM Connection Test & Model Discovery (AI Tab) ──────────
+    (function setupLlmProbeControls() {
+      const aiPanel = panelContainers && panelContainers.ai && panelContainers.ai.basic;
+      if (!aiPanel || typeof doc.createElement !== 'function') return;
+
+      const DISCOVERY_SUPPORTED = new Set(['ollama', 'openai', 'openai_compatible']);
+      const llmModelsCache = new Map(); // memory-only, keyed by "provider::baseUrl"
+      let activeFetchedKey = null;
+      let activeFetchedModels = null;
+      let llmTestInFlight = false;
+      let llmModelsInFlight = false;
+
+      const isEn = () => String((doc.documentElement && doc.documentElement.lang) || 'ja').toLowerCase().startsWith('en');
+      const byId = (id) => (typeof root.querySelector === 'function' ? root.querySelector(`#${id}`) : null) ||
+        (typeof container.querySelector === 'function' ? container.querySelector(`#${id}`) : null) ||
+        (typeof doc.getElementById === 'function' ? doc.getElementById(id) : null);
+      const getControlValue = (id) => {
+        const el = byId(id);
+        return el && typeof el.value === 'string' ? el.value : '';
+      };
+      const getCheckboxValue = (id) => {
+        const el = byId(id);
+        return Boolean(el && el.checked);
+      };
+      const activeModelInputFor = (provider) => {
+        if (provider === 'ollama') return byId('cfgOllamaModel');
+        if (provider === 'openai' || provider === 'openai_compatible') return byId('cfgOpenaiModel');
+        if (provider === 'gemini') return byId('cfgGeminiModel');
+        if (provider === 'claude') return byId('cfgClaudeModel');
+        return null;
+      };
+      const connectionCacheKey = (provider) => {
+        if (provider === 'openai_compatible') return `${provider}::${getControlValue('cfgLlmBaseUrl').trim()}`;
+        if (provider === 'ollama') {
+          const url = (getControlValue('agentOllamaUrl') || getControlValue('hybridOllamaUrl') || 'http://localhost:11434').trim() || 'http://localhost:11434';
+          return `${provider}::${url}`;
+        }
+        return `${provider}::`;
+      };
+      const buildLlmProbePayload = () => {
+        const provider = getControlValue('cfgLlm') || 'ollama';
+        const ollamaUrl = (getControlValue('agentOllamaUrl') || getControlValue('hybridOllamaUrl') || 'http://localhost:11434').trim() || 'http://localhost:11434';
+        const openaiBaseUrl = provider === 'openai_compatible' ? getControlValue('cfgLlmBaseUrl').trim() : '';
+        const sendPolicy = getControlValue('cfgLlmSendPolicy') || 'local_only';
+        const allowExternal = getCheckboxValue('cfgAllowExternalLlm');
+        const rawAllowed = getControlValue('cfgAllowedLlmEndpoints').trim();
+        const allowedEndpoints = rawAllowed ? rawAllowed.split(/[\s,]+/).filter(Boolean) : [];
+        const payload = {
+          provider,
+          llm_send_policy: sendPolicy,
+          allow_external_llm: allowExternal,
+          allowed_llm_endpoints: allowedEndpoints,
+        };
+        if (provider === 'ollama') payload.ollama_url = ollamaUrl;
+        if (provider === 'openai_compatible' && openaiBaseUrl) payload.openai_base_url = openaiBaseUrl;
+        return payload;
+      };
+
+      const probeBox = doc.createElement('div');
+      probeBox.className = 'setup-llm-probe';
+      probeBox.id = 'setupLlmProbeBox';
+
+      const actionsRow = doc.createElement('div');
+      actionsRow.className = 'setup-llm-probe-actions';
+
+      const testBtn = doc.createElement('button');
+      testBtn.type = 'button';
+      testBtn.id = 'setupLlmTestBtn';
+      testBtn.className = 'history-btn setup-llm-probe-btn';
+      testBtn.textContent = isEn() ? 'Test connection' : '接続テスト';
+
+      const fetchBtn = doc.createElement('button');
+      fetchBtn.type = 'button';
+      fetchBtn.id = 'setupLlmFetchModelsBtn';
+      fetchBtn.className = 'history-btn setup-llm-probe-btn';
+      fetchBtn.textContent = isEn() ? 'Fetch models' : 'モデル一覧を取得';
+
+      actionsRow.appendChild(testBtn);
+      actionsRow.appendChild(fetchBtn);
+      probeBox.appendChild(actionsRow);
+
+      const unsupportedNote = doc.createElement('div');
+      unsupportedNote.id = 'setupLlmModelsUnsupportedNote';
+      unsupportedNote.className = 'setup-llm-probe-note';
+      unsupportedNote.setAttribute('role', 'status');
+      unsupportedNote.setAttribute('aria-live', 'polite');
+      unsupportedNote.hidden = true;
+      probeBox.appendChild(unsupportedNote);
+
+      const testStatus = doc.createElement('div');
+      testStatus.id = 'setupLlmTestStatus';
+      testStatus.className = 'setup-llm-probe-status';
+      testStatus.setAttribute('role', 'status');
+      testStatus.setAttribute('aria-live', 'polite');
+      testStatus.hidden = true;
+      probeBox.appendChild(testStatus);
+
+      const modelsStatus = doc.createElement('div');
+      modelsStatus.id = 'setupLlmModelsStatus';
+      modelsStatus.className = 'setup-llm-probe-status';
+      modelsStatus.setAttribute('role', 'status');
+      modelsStatus.setAttribute('aria-live', 'polite');
+      modelsStatus.hidden = true;
+      probeBox.appendChild(modelsStatus);
+
+      const modelWarning = doc.createElement('div');
+      modelWarning.id = 'setupLlmModelWarning';
+      modelWarning.className = 'setup-llm-probe-warning';
+      modelWarning.setAttribute('role', 'status');
+      modelWarning.setAttribute('aria-live', 'polite');
+      modelWarning.hidden = true;
+      probeBox.appendChild(modelWarning);
+
+      const datalist = doc.createElement('datalist');
+      datalist.id = 'setupLlmModelsDatalist';
+      probeBox.appendChild(datalist);
+
+      const candidatesBox = doc.createElement('div');
+      candidatesBox.id = 'setupLlmModelCandidates';
+      candidatesBox.className = 'setup-llm-model-candidates';
+      candidatesBox.hidden = true;
+
+      const filterLabel = doc.createElement('label');
+      filterLabel.setAttribute('for', 'setupLlmModelFilter');
+      filterLabel.className = 'setup-llm-filter-label';
+      filterLabel.textContent = isEn() ? 'Filter fetched models' : 'モデル候補を絞り込み';
+
+      const filterInput = doc.createElement('input');
+      filterInput.type = 'search';
+      filterInput.id = 'setupLlmModelFilter';
+      filterInput.className = 'setup-llm-filter-input';
+      filterInput.placeholder = isEn() ? 'Filter by model name...' : 'モデル名で絞り込み...';
+
+      const chipList = doc.createElement('div');
+      chipList.id = 'setupLlmModelChipList';
+      chipList.className = 'setup-llm-model-chip-list';
+
+      candidatesBox.appendChild(filterLabel);
+      candidatesBox.appendChild(filterInput);
+      candidatesBox.appendChild(chipList);
+      probeBox.appendChild(candidatesBox);
+      aiPanel.appendChild(probeBox);
+
+      ['cfgOllamaModel', 'cfgOpenaiModel'].forEach((id) => {
+        const inp = byId(id);
+        if (inp && typeof inp.setAttribute === 'function') {
+          inp.setAttribute('list', 'setupLlmModelsDatalist');
+        }
+      });
+
+      const formatPolicyGuidance = (reason) => {
+        const r = String(reason || '');
+        if (isEn()) {
+          if (r === 'external_blocked_local_only') {
+            return 'Blocked by egress policy (protection, not a failure). To allow external LLM requests, set llm_send_policy to external_explicit and enable allow_external_llm.';
+          }
+          if (r === 'external_llm_not_enabled') {
+            return 'Blocked by egress policy (protection, not a failure). Enable allow_external_llm to permit external requests.';
+          }
+          if (r === 'endpoint_not_allowed') {
+            return 'Blocked by egress policy (protection, not a failure). Add this destination to allowed_llm_endpoints.';
+          }
+          if (r === 'policy_disabled') {
+            return 'Blocked by egress policy (protection, not a failure). llm_send_policy is currently disabled.';
+          }
+          return `Blocked by egress policy (protection, not a failure; reason: ${r || 'policy'}). Check llm_send_policy, allow_external_llm, and allowed_llm_endpoints.`;
+        }
+        if (r === 'external_blocked_local_only') {
+          return 'ポリシーにより送信を保護・停止しました（失敗ではありません）。外部 LLM を使うには「LLM 送信ポリシー (llm_send_policy)」を external_explicit にし、「外部 LLM を明示許可 (allow_external_llm)」を有効にしてください。';
+        }
+        if (r === 'external_llm_not_enabled') {
+          return 'ポリシーにより送信を保護・停止しました（失敗ではありません）。「外部 LLM を明示許可 (allow_external_llm)」を有効にしてください。';
+        }
+        if (r === 'endpoint_not_allowed') {
+          return 'ポリシーにより送信を保護・停止しました（失敗ではありません）。送信先を「許可 LLM エンドポイント (allowed_llm_endpoints)」へ追加してください。';
+        }
+        if (r === 'policy_disabled') {
+          return 'ポリシーにより送信を保護・停止しました（失敗ではありません）。「LLM 送信ポリシー (llm_send_policy)」が disabled です。';
+        }
+        return `ポリシーにより送信を保護・停止しました（失敗ではありません、理由: ${r || 'policy'}）。llm_send_policy・allow_external_llm・allowed_llm_endpoints の設定を確認してください。`;
+      };
+
+      const setStatusBox = (el, state, text) => {
+        el.dataset.state = state;
+        el.className = `setup-llm-probe-status setup-llm-probe-${state}`;
+        el.textContent = text;
+        el.hidden = !text;
+      };
+
+      const updateMissingModelWarning = () => {
+        const provider = getControlValue('cfgLlm') || 'ollama';
+        const key = connectionCacheKey(provider);
+        if (!activeFetchedModels || activeFetchedKey !== key || activeFetchedModels.length === 0) {
+          modelWarning.hidden = true;
+          modelWarning.textContent = '';
+          return;
+        }
+        const inp = activeModelInputFor(provider);
+        const current = inp && typeof inp.value === 'string' ? inp.value.trim() : '';
+        if (current && !activeFetchedModels.includes(current)) {
+          modelWarning.textContent = isEn()
+            ? `Configured model "${current}" was not found in the fetched list (kept unchanged).`
+            : `設定済みモデル「${current}」は取得一覧に見つかりませんでした（自動変更はしません）。`;
+          modelWarning.hidden = false;
+        } else {
+          modelWarning.hidden = true;
+          modelWarning.textContent = '';
+        }
+      };
+
+      const renderModelChips = (models, query) => {
+        const q = String(query || '').trim().toLowerCase();
+        if (typeof chipList.replaceChildren === 'function') chipList.replaceChildren();
+        else while (chipList.firstChild) chipList.removeChild(chipList.firstChild);
+
+        const filtered = (models || []).filter((m) => !q || String(m).toLowerCase().includes(q));
+        filtered.forEach((modelName) => {
+          const chip = doc.createElement('button');
+          chip.type = 'button';
+          chip.className = 'setup-llm-model-chip';
+          chip.textContent = modelName;
+          chip.addEventListener('click', () => {
+            const provider = getControlValue('cfgLlm') || 'ollama';
+            const inp = activeModelInputFor(provider);
+            if (inp) {
+              inp.value = modelName;
+              if (typeof inp.dispatchEvent === 'function' && typeof Event === 'function') {
+                inp.dispatchEvent(new Event('input', { bubbles: true }));
+                inp.dispatchEvent(new Event('change', { bubbles: true }));
+              }
+            }
+            updateMissingModelWarning();
+          });
+          chipList.appendChild(chip);
+        });
+      };
+
+      const invalidateDisplayedModels = () => {
+        activeFetchedKey = null;
+        activeFetchedModels = null;
+        if (typeof datalist.replaceChildren === 'function') datalist.replaceChildren();
+        else while (datalist.firstChild) datalist.removeChild(datalist.firstChild);
+        if (typeof chipList.replaceChildren === 'function') chipList.replaceChildren();
+        else while (chipList.firstChild) chipList.removeChild(chipList.firstChild);
+        filterInput.value = '';
+        candidatesBox.hidden = true;
+        modelWarning.hidden = true;
+        modelWarning.textContent = '';
+        modelsStatus.hidden = true;
+        modelsStatus.textContent = '';
+      };
+
+      const syncProbeControlsForProvider = () => {
+        const provider = getControlValue('cfgLlm') || 'ollama';
+        const en = isEn();
+        testBtn.textContent = en ? 'Test connection' : '接続テスト';
+        fetchBtn.textContent = en ? 'Fetch models' : 'モデル一覧を取得';
+        filterLabel.textContent = en ? 'Filter fetched models' : 'モデル候補を絞り込み';
+        filterInput.placeholder = en ? 'Filter by model name...' : 'モデル名で絞り込み...';
+
+        const canTest = provider !== 'none';
+        testBtn.disabled = llmTestInFlight || !canTest;
+        testBtn.setAttribute('aria-disabled', testBtn.disabled ? 'true' : 'false');
+
+        const canDiscover = DISCOVERY_SUPPORTED.has(provider);
+        fetchBtn.disabled = llmModelsInFlight || !canDiscover;
+        fetchBtn.setAttribute('aria-disabled', fetchBtn.disabled ? 'true' : 'false');
+
+        if (!canDiscover) {
+          unsupportedNote.textContent = provider === 'none'
+            ? (en ? 'Model discovery is unavailable when LLM is set to none.' : 'LLM が none のためモデル取得は利用できません。')
+            : (en ? `Model discovery is not supported for ${provider}. Enter the model name manually.` : `このプロバイダ（${provider}）はモデル一覧の自動取得に非対応です。モデル名を手動入力してください。`);
+          unsupportedNote.hidden = false;
+        } else {
+          unsupportedNote.hidden = true;
+          unsupportedNote.textContent = '';
+        }
+      };
+
+      const applyFetchedModels = (key, models) => {
+        activeFetchedKey = key;
+        activeFetchedModels = models;
+        if (typeof datalist.replaceChildren === 'function') datalist.replaceChildren();
+        else while (datalist.firstChild) datalist.removeChild(datalist.firstChild);
+        models.forEach((m) => {
+          const opt = doc.createElement('option');
+          opt.value = m;
+          datalist.appendChild(opt);
+        });
+        filterInput.value = '';
+        renderModelChips(models, '');
+        candidatesBox.hidden = models.length === 0;
+        updateMissingModelWarning();
+      };
+
+      filterInput.addEventListener('input', () => {
+        if (activeFetchedModels) renderModelChips(activeFetchedModels, filterInput.value);
+      });
+
+      const postProbeJson = async (path, payload) => {
+        if (typeof fetch !== 'function') {
+          return { status: 0, data: { ok: false, reason: 'fetch_unavailable' } };
+        }
+        const resp = await fetch(path, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        let data = {};
+        try {
+          data = await resp.json();
+        } catch (_) {
+          data = {};
+        }
+        return { status: resp.status, data };
+      };
+
+      testBtn.addEventListener('click', async () => {
+        if (llmTestInFlight) return;
+        const provider = getControlValue('cfgLlm') || 'ollama';
+        if (provider === 'none') return;
+        llmTestInFlight = true;
+        syncProbeControlsForProvider();
+        setStatusBox(testStatus, 'loading', isEn() ? 'Testing connection...' : '接続テスト中...');
+        try {
+          const { status, data } = await postProbeJson('/api/v1/settings/llm/test', buildLlmProbePayload());
+          if (status === 200 && data && data.ok) {
+            const dest = data.destination || provider;
+            setStatusBox(testStatus, 'ok', isEn() ? `Connection succeeded (${dest}).` : `接続成功（${dest}）。`);
+          } else if (status === 403) {
+            setStatusBox(testStatus, 'policy', formatPolicyGuidance(data && data.reason));
+          } else if (status === 400 && data && data.reason === 'missing_api_key') {
+            setStatusBox(
+              testStatus,
+              'missing_key',
+              isEn()
+                ? 'API key is not configured (set via environment variable; keys are not entered in the UI).'
+                : 'API キーが未設定です（環境変数を確認してください。画面には入力しません）。'
+            );
+          } else {
+            const detail = (data && (data.reason || data.error)) || (status ? `HTTP ${status}` : 'network_error');
+            setStatusBox(
+              testStatus,
+              'error',
+              isEn()
+                ? `Endpoint unreachable or upstream error (${detail}).`
+                : `接続先に到達できないか上流エラーが発生しました（${detail}）。`
+            );
+          }
+        } catch (err) {
+          setStatusBox(
+            testStatus,
+            'error',
+            isEn()
+              ? `Endpoint unreachable or upstream error (${err && err.message ? err.message : 'network_error'}).`
+              : `接続先に到達できないか上流エラーが発生しました（${err && err.message ? err.message : 'network_error'}）。`
+          );
+        } finally {
+          llmTestInFlight = false;
+          syncProbeControlsForProvider();
+        }
+      });
+
+      fetchBtn.addEventListener('click', async () => {
+        if (llmModelsInFlight) return;
+        const provider = getControlValue('cfgLlm') || 'ollama';
+        if (!DISCOVERY_SUPPORTED.has(provider)) return;
+        const key = connectionCacheKey(provider);
+        llmModelsInFlight = true;
+        syncProbeControlsForProvider();
+        setStatusBox(modelsStatus, 'loading', isEn() ? 'Fetching models...' : 'モデル一覧を取得中...');
+        try {
+          const { status, data } = await postProbeJson('/api/v1/settings/llm/models', buildLlmProbePayload());
+          if (status === 200 && data && data.ok && Array.isArray(data.models)) {
+            const models = data.models.map((m) => String(m)).filter(Boolean);
+            llmModelsCache.set(key, models);
+            applyFetchedModels(key, models);
+            setStatusBox(
+              modelsStatus,
+              'ok',
+              isEn() ? `Loaded ${models.length} model(s).` : `${models.length} 件のモデル候補を取得しました。`
+            );
+          } else if (status === 403) {
+            invalidateDisplayedModels();
+            setStatusBox(modelsStatus, 'policy', formatPolicyGuidance(data && data.reason));
+          } else if (status === 400 && data && data.reason === 'missing_api_key') {
+            invalidateDisplayedModels();
+            setStatusBox(
+              modelsStatus,
+              'missing_key',
+              isEn()
+                ? 'API key is not configured (set via environment variable; keys are not entered in the UI).'
+                : 'API キーが未設定です（環境変数を確認してください。画面には入力しません）。'
+            );
+          } else {
+            invalidateDisplayedModels();
+            const detail = (data && (data.reason || data.error)) || (status ? `HTTP ${status}` : 'network_error');
+            setStatusBox(
+              modelsStatus,
+              'error',
+              isEn()
+                ? `Failed to fetch models (${detail}).`
+                : `モデル一覧の取得に失敗しました（${detail}）。`
+            );
+          }
+        } catch (err) {
+          invalidateDisplayedModels();
+          setStatusBox(
+            modelsStatus,
+            'error',
+            isEn()
+              ? `Failed to fetch models (${err && err.message ? err.message : 'network_error'}).`
+              : `モデル一覧の取得に失敗しました（${err && err.message ? err.message : 'network_error'}）。`
+          );
+        } finally {
+          llmModelsInFlight = false;
+          syncProbeControlsForProvider();
+        }
+      });
+
+      const onConnectionChanged = () => {
+        invalidateDisplayedModels();
+        testStatus.hidden = true;
+        testStatus.textContent = '';
+        syncProbeControlsForProvider();
+      };
+      ['cfgLlm', 'cfgLlmBaseUrl', 'agentOllamaUrl', 'hybridOllamaUrl'].forEach((id) => {
+        const el = byId(id);
+        if (el && typeof el.addEventListener === 'function') {
+          el.addEventListener('change', onConnectionChanged);
+          if (el.tagName === 'INPUT') el.addEventListener('input', onConnectionChanged);
+        }
+      });
+      ['cfgOllamaModel', 'cfgOpenaiModel'].forEach((id) => {
+        const el = byId(id);
+        if (el && typeof el.addEventListener === 'function') {
+          el.addEventListener('input', updateMissingModelWarning);
+        }
+      });
+
+      syncProbeControlsForProvider();
+    })();
+
     // ─── Search Filtering Logic ──────────────────────────────────
     function filterFields(query) {
       const q = (query || '').trim().toLowerCase();
