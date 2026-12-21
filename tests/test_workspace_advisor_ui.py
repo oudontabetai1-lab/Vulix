@@ -6,6 +6,25 @@ from tests.ui_harness import UIHarness, STANDARD_VIEWPORTS, require_browser
 from wscan.monitor import SESSION_COOKIE, _session_value
 
 
+def test_notification_badge_marks_incomplete_unread_count():
+    require_browser()
+    with UIHarness() as harness:
+        page = harness.new_page(**STANDARD_VIEWPORTS[1280])
+        page.goto(harness.server_url + "/app")
+        page.add_script_tag(path=str(Path("templates/ui/advisor-panel-module.js").resolve()))
+        page.evaluate("""() => {
+            const button = document.getElementById('wsNotificationsBtn');
+            button.id = 'originalNotifications';
+            const badge = document.createElement('button'); badge.id = 'wsNotificationsBtn';
+            document.body.append(badge);
+            VulixAdvisorPanel.createNotifications({document, getAssessmentId:()=> 'default', open:()=>{},
+                api:{createScope:()=> ({get:async()=> ({ok:true, data:{unread_count:1000,
+                    unread_count_is_lower_bound:true, preferences:{frequency:'immediate'}, delivery:{}}})})}});
+        }""")
+        page.wait_for_function("() => document.getElementById('wsNotificationsBtn').textContent.includes('1000')")
+        assert page.locator("#wsNotificationsBtn").text_content() == "通知 1000+ 件"
+
+
 @pytest.mark.parametrize("outcome", ["failure", "exception", "success", "missing_data"])
 def test_advisor_review_does_not_report_success_before_memory_settles(outcome):
     require_browser()

@@ -76,7 +76,7 @@
       const items = r.data.notifications || [];
       loaded = offset + items.length;
       if (!append) {
-        node('p', `未読 ${r.data.unread_count} 件 / 全 ${r.data.total} 件 / ${r.data.reason || '重複をまとめて表示'}`, list);
+        node('p', `未読 ${r.data.unread_count}${r.data.unread_count_is_lower_bound ? '+' : ''} 件 / 全 ${r.data.total} 件 / ${r.data.reason || '重複をまとめて表示'}`, list);
       }
       items.forEach(n => {
         const row = node('details', '', list); node('summary', `${n.read ? '既読' : '未読'} ${n.title}`, row);
@@ -135,7 +135,7 @@
       const aid = getAssessmentId();
       const r = await scope.get('/api/v1/workspace/notifications?assessment_id=' + encodeURIComponent(aid));
       if (destroyed || aid !== getAssessmentId() || !r.ok) return;
-      button.textContent = r.data.preferences.frequency === 'muted' ? '通知 OFF' : `通知 ${r.data.unread_count} 件`;
+      button.textContent = r.data.preferences.frequency === 'muted' ? '通知 OFF' : `通知 ${r.data.unread_count}${r.data.unread_count_is_lower_bound ? '+' : ''} 件`;
       button.title = r.data.delivery.summary || 'この Assessment の通知を確認';
     }
     function changed() { button.textContent = '通知'; button.title = ''; refresh(); }

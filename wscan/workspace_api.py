@@ -1093,6 +1093,7 @@ def register_workspace_routes(app: Any, server: Any) -> None:
             "delivery": notif_store.delivery(principal, safe_aid, filtered),
             "total": int(source_meta.get("total", len(all_items))),
             "unread_count": unread_total,
+            "unread_count_is_lower_bound": bool(source_meta.get("truncated")),
             "preferences": prefs,
             "read_only": True,
             "triggers_network": False,
