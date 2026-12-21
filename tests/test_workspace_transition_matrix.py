@@ -17,6 +17,8 @@ import asyncio
 from collections import Counter
 import copy
 import http.client
+import ipaddress
+import socket
 import json
 from pathlib import Path
 import shutil
@@ -64,6 +66,7 @@ class _CountingTargetTransport:
     def __init__(self, *, gate: threading.Event | None = None) -> None:
         self._lock = threading.Lock()
         self.total_hits: int = 0
+        self.socket_attempts = 0
         self.route_counts: Counter[str] = Counter()
         self.first_hit = threading.Event()
         self._gate = gate
@@ -133,6 +136,32 @@ def _install_outbound_http_counter(
     TestClient は Starlette の _TestClientTransport（httpx.BaseTransport 直接派生）を使うため、
     httpx.HTTPTransport / AsyncHTTPTransport のフックに干渉せず対象送信のみを厳密計測できる。
     """
+
+    original_connect = socket.socket.connect
+    original_create = socket.create_connection
+
+    def check_address(address):
+        if not isinstance(address, tuple):
+            return
+        try:
+            loopback = ipaddress.ip_address(address[0]).is_loopback
+        except ValueError:
+            loopback = address[0] == "localhost"
+        if not loopback:
+            with counter._lock:
+                counter.socket_attempts += 1
+            raise ConnectionRefusedError("blocked external socket connection")
+
+    def guarded_connect(sock, address):
+        check_address(address)
+        return original_connect(sock, address)
+
+    def guarded_create(address, *args, **kwargs):
+        check_address(address)
+        return original_create(address, *args, **kwargs)
+
+    monkeypatch.setattr(socket.socket, "connect", guarded_connect)
+    monkeypatch.setattr(socket, "create_connection", guarded_create)
 
     def _sync_handle(self, request: httpx.Request) -> httpx.Response:
         return counter.handler(request)
@@ -307,6 +336,7 @@ def test_all_12_transitions_idle_no_side_effects_and_zero_tx(tmp_path: Path, mon
                 assert client.get(endpoint).status_code in (200, 404)
 
         total_delta, route_delta = counter.delta_since(before_tx)
+        assert counter.socket_attempts == 0
         assert total_delta == 0, f"{src}->{dst} sent unexpected target traffic: {route_delta}"
         assert route_delta == {}
 
@@ -441,6 +471,7 @@ def test_all_12_transitions_active_scan_pending_and_unknown_hold_stop_and_no_aut
             assert server.scan_request_event.is_set() is False
 
             total_delta, route_delta = counter.delta_since(snap_after_stop)
+            assert counter.socket_attempts == 0
             assert total_delta == 0, f"{src}->{dst}->{src} emitted traffic after stop: {route_delta}"
             assert route_delta == {}
             assert req_logger.http_count == log_after_stop
@@ -589,6 +620,7 @@ def test_active_exploration_blocks_passive_transitions_until_stopped_and_never_a
                 assert http_method["state"] != "running"
 
                 total_delta, route_delta = counter.delta_since(snap_after)
+                assert counter.socket_attempts == 0
                 assert total_delta == 0, f"exploration leaked requests after stop: {route_delta}"
                 assert route_delta == {}
         finally:
@@ -1553,3 +1585,18 @@ def test_stop_hook_reason_privacy_and_length(tmp_path, monkeypatch, raises, sens
         assert secret not in reason
         if not sensitive:
             assert reason.endswith(message)
+
+
+@pytest.mark.parametrize("api", ["connect", "create_connection"])
+def test_socket_counter_blocks_external_and_preserves_loopback(monkeypatch, api):
+    counter = _CountingTargetTransport()
+    monkeypatch.setattr(socket.socket, "connect", lambda *args: None)
+    monkeypatch.setattr(socket, "create_connection", lambda *args, **kwargs: None)
+    _install_outbound_http_counter(monkeypatch, counter)
+    with socket.socket() as sock:
+        connect = sock.connect if api == "connect" else socket.create_connection
+        connect(("127.0.0.1", 80))
+        assert counter.socket_attempts == 0
+        with pytest.raises(ConnectionRefusedError):
+            connect(("192.0.2.1", 80))
+        assert counter.socket_attempts == 1
