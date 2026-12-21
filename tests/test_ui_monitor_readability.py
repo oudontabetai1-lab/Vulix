@@ -52,6 +52,11 @@ def _build_heavy_monitor_events() -> list[dict[str, Any]]:
             },
         },
         {
+            "type": "subphase",
+            "timestamp": 1700000003,
+            "data": {"subphase": "3a", "label": "Payload injection"},
+        },
+        {
             "type": "phase",
             "timestamp": 1700000002,
             "data": {"phase": "crawl"},
@@ -128,6 +133,10 @@ def _build_heavy_monitor_events() -> list[dict[str, Any]]:
                     f"Synthetic reflected payload observed unescaped in HTTP response body "
                     f"for parameter organization_member_profile_custom_query_parameter_{i}"
                 ),
+                "reproduction_steps": [
+                    f"Navigate to {url}",
+                    f"Submit payload in organization_member_profile_custom_query_parameter_{i}",
+                ],
                 "verified": i % 2 == 0,
                 "verification_state": "reproduced" if i % 2 == 0 else "assumed",
                 "confidence": "confirmed" if i % 2 == 0 else "likely",
@@ -359,6 +368,47 @@ def test_monitor_right_pane_filters_and_buttons_not_clipped(ui_harness: UIHarnes
         page.close()
 
 
+def test_monitor_url_list_toggle_click_and_enter(ui_harness: UIHarness):
+    """URL list toggle opens and closes via click and Enter in /app#/monitor."""
+    require_browser()
+    ui_harness.seed_representative_scans()
+    page = ui_harness.new_page(width=1440, height=900)
+    page.route_web_socket("**/ws", lambda ws: None)
+    try:
+        _open_populated_monitor(ui_harness, page, "ja")
+        host = page.locator("#monitorModule")
+        toggle = host.locator("#urlListToggle")
+        url_list = host.locator("#urlList")
+        chevron = host.locator("#urlListChevron")
+        count = host.locator("#urlListCount")
+
+        assert count.inner_text().strip() == "20"
+        assert toggle.get_attribute("aria-expanded") == "false"
+        assert chevron.inner_text().strip() == "▸"
+        assert url_list.evaluate("el => getComputedStyle(el).display") == "none"
+
+        # Click to open
+        toggle.click()
+        assert toggle.get_attribute("aria-expanded") == "true"
+        assert chevron.inner_text().strip() == "▾"
+        assert url_list.evaluate("el => getComputedStyle(el).display") == "block"
+
+        # Press Enter to close
+        toggle.focus()
+        page.keyboard.press("Enter")
+        assert toggle.get_attribute("aria-expanded") == "false"
+        assert chevron.inner_text().strip() == "▸"
+        assert url_list.evaluate("el => getComputedStyle(el).display") == "none"
+
+        # Press Enter to open again
+        page.keyboard.press("Enter")
+        assert toggle.get_attribute("aria-expanded") == "true"
+        assert chevron.inner_text().strip() == "▾"
+        assert url_list.evaluate("el => getComputedStyle(el).display") == "block"
+    finally:
+        page.close()
+
+
 def test_monitor_min_font_sizes(ui_harness: UIHarness):
     """(f) Key Monitor labels and metrics respect the design system minimum font size (0.7rem / 11.2px)."""
     require_browser()
@@ -369,12 +419,18 @@ def test_monitor_min_font_sizes(ui_harness: UIHarness):
         _open_populated_monitor(ui_harness, page, "ja")
         small = page.evaluate("""() => {
             const sr = document.getElementById('monitorModule').shadowRoot;
+            const firstDet = sr.querySelector('details.fc-details');
+            if (firstDet) firstDet.open = true;
+            // Create a synthetic .sm-marker inside shadowRoot to measure ::after computed font-size
+            const marker = document.createElement('div');
+            marker.className = 'sm-marker';
+            sr.querySelector('#sitemapCanvas').appendChild(marker);
             const selectors = [
                 '.header-stat .lbl', '.header-stat .num', '.panel-header', '.panel-badge',
                 '.ct-label', '.ct-meta-label', '.check-badge', '.check-counter',
                 '.sev-badge', '.fc-meta-label', '.fc-meta-value', '.fc-confidence',
-                '.fc-verified', '.fc-assumed', '.url-badge', '.ib-label', '.ib-btn',
-                '.layout-preset-btn', '.center-tab', '.net-tab', '.sitemap-pill',
+                '.fc-verified', '.fc-assumed', '.fc-detail-list', '.url-badge', '.ib-label', '.ib-btn',
+                '.layout-preset-btn', '.center-tab', '.net-tab', '.sitemap-pill', '.ph-subphase',
                 '.pane-header-btn', '#scanConfigBar', '#filterSeverity', '#filterVerification', '#filterSearch',
             ];
             const out = [];
@@ -388,6 +444,11 @@ def test_monitor_min_font_sizes(ui_harness: UIHarness):
                     out.push({ sel, px: Number(px.toFixed(2)) });
                 }
             }
+            const markerAfterPx = parseFloat(getComputedStyle(marker, '::after').fontSize);
+            if (markerAfterPx < 11.2 - 0.05) {
+                out.push({ sel: '.sm-marker::after', px: Number(markerAfterPx.toFixed(2)) });
+            }
+            marker.remove();
             return out;
         }""")
         assert not small, f"Monitor labels below 11.2px (0.7rem): {small}"
@@ -433,6 +494,7 @@ def test_monitor_keyboard_toolbar_filters_and_lists(ui_harness: UIHarness):
         host.locator("#smMode-explorer").click()
         host.locator('[aria-label="全展開"]').click()
         page.wait_for_timeout(100)
+        assert host.locator("#smTree").get_attribute("role") == "tree"
         rows = host.locator("#smTree .sm-trow")
         assert rows.count() >= 2
         rows.nth(0).focus()
