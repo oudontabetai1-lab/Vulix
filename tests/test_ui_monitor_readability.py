@@ -196,7 +196,16 @@ def _open_populated_monitor(ui_harness: UIHarness, page: Any, language: str) -> 
         }""",
         events,
     )
-    page.wait_for_timeout(150)
+    page.wait_for_function(
+        """() => {
+            const sr = document.getElementById('monitorModule')?.shadowRoot;
+            return Boolean(
+                sr
+                && sr.querySelectorAll('#findingsPanel .finding-card').length >= 10
+                && sr.querySelector('#scanConfigBar')?.getBoundingClientRect().height > 0
+            );
+        }"""
+    )
 
 
 def test_monitor_workspace_area_and_top_chrome(ui_harness: UIHarness):
@@ -212,7 +221,8 @@ def test_monitor_workspace_area_and_top_chrome(ui_harness: UIHarness):
                 height = 900 if width >= 1280 else (1024 if width == 768 else 800)
                 page.set_viewport_size({"width": width, "height": height})
                 page.evaluate("() => window.scrollTo(0, 0)")
-                page.wait_for_timeout(100)
+                page.wait_for_function("(w) => window.innerWidth === w", arg=width)
+                page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
                 m = page.evaluate("""() => {
                     const host = document.getElementById('monitorModule');
                     const sr = host.shadowRoot;
@@ -284,7 +294,8 @@ def test_monitor_current_test_tags_no_overflow_or_overlap(ui_harness: UIHarness)
             for width in WIDTHS:
                 height = 900 if width >= 1280 else (1024 if width == 768 else 800)
                 page.set_viewport_size({"width": width, "height": height})
-                page.wait_for_timeout(100)
+                page.wait_for_function("(w) => window.innerWidth === w", arg=width)
+                page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
                 res = page.evaluate("""() => {
                     const sr = document.getElementById('monitorModule').shadowRoot;
                     const ct = sr.querySelector('.current-test');
@@ -337,7 +348,8 @@ def test_monitor_right_pane_filters_and_buttons_not_clipped(ui_harness: UIHarnes
             for width in WIDTHS:
                 height = 900 if width >= 1280 else (1024 if width == 768 else 800)
                 page.set_viewport_size({"width": width, "height": height})
-                page.wait_for_timeout(100)
+                page.wait_for_function("(w) => window.innerWidth === w", arg=width)
+                page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
                 issues = page.evaluate("""() => {
                     const vw = window.innerWidth;
                     const sr = document.getElementById('monitorModule').shadowRoot;
@@ -502,7 +514,9 @@ def test_monitor_keyboard_toolbar_filters_and_lists(ui_harness: UIHarness):
         # 2. Crawl Map Explorer list: ArrowDown + Enter selects the next tree row
         host.locator("#smMode-explorer").click()
         host.locator('[aria-label="全展開"]').click()
-        page.wait_for_timeout(100)
+        page.wait_for_function(
+            "() => (document.getElementById('monitorModule')?.shadowRoot?.querySelectorAll('#smTree .sm-trow').length || 0) >= 2"
+        )
         assert host.locator("#smTree").get_attribute("role") == "tree"
         rows = host.locator("#smTree .sm-trow")
         assert rows.count() >= 2
@@ -514,7 +528,10 @@ def test_monitor_keyboard_toolbar_filters_and_lists(ui_harness: UIHarness):
         second_url = rows.nth(1).get_attribute("data-u")
         assert second_url != first_url
         page.keyboard.press("Enter")
-        page.wait_for_timeout(50)
+        page.wait_for_function(
+            "(u) => Boolean(document.getElementById('monitorModule')?.shadowRoot?.querySelector(`#smTree .sm-trow.sel[data-u=\"${CSS.escape(u)}\"]`))",
+            arg=second_url,
+        )
         assert host.locator(f'#smTree .sm-trow.sel[data-u="{second_url}"]').count() == 1
 
         # 3. Findings list: ArrowDown moves focus between finding cards and Enter activates card details
@@ -525,7 +542,12 @@ def test_monitor_keyboard_toolbar_filters_and_lists(ui_harness: UIHarness):
         page.keyboard.press("ArrowDown")
         assert cards.nth(1).evaluate("el => el.getRootNode().activeElement === el"), "ArrowDown must move to next finding card"
         page.keyboard.press("Enter")
-        page.wait_for_timeout(50)
+        page.wait_for_function(
+            """() => {
+                const card = document.getElementById('monitorModule')?.shadowRoot?.querySelectorAll('#findingsPanel .finding-card')[1];
+                return Boolean(card && (card.classList.contains('is-active') || card.querySelector('details')?.open));
+            }"""
+        )
         assert cards.nth(1).evaluate("el => el.classList.contains('is-active') || Boolean(el.querySelector('details')?.open)")
     finally:
         page.close()

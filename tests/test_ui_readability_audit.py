@@ -19,7 +19,7 @@ def test_readability_measurements(ui_harness: UIHarness, width, tmp_path):
             page.wait_for_selector("main")
             if route == "setup":
                 page.wait_for_selector("#setupSurface")
-            page.wait_for_timeout(300)
+            page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
             result = page.evaluate("""() => ({
                 overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
             })""")
@@ -41,8 +41,12 @@ def test_setup_check_rows_and_keyboard(ui_harness: UIHarness, tmp_path):
             page.wait_for_selector("#setupSurface")
             page.wait_for_selector('.setup-check-item', state='attached')
             for mode in ["normal", "agent", "hybrid", "exploration"]:
-                page.locator(f'.setup-mode-btn[data-mode="{mode if mode != "exploration" else "agent"}"]').click()
-                page.wait_for_timeout(100)
+                target_mode = mode if mode != "exploration" else "agent"
+                page.locator(f'.setup-mode-btn[data-mode="{target_mode}"]').click()
+                page.wait_for_function(
+                    "(m) => document.querySelector(`.setup-mode-btn[data-mode=\"${m}\"]`)?.getAttribute('aria-pressed') === 'true' || document.querySelector(`.setup-mode-btn[data-mode=\"${m}\"]`)?.classList.contains('active')",
+                    arg=target_mode,
+                )
                 if mode == "exploration":
                     page.locator('#field_toggles_exploration_only_profile').evaluate("e => {e.checked=true;e.dispatchEvent(new Event('change',{bubbles:true}));}")
                 page.evaluate("""() => {
@@ -72,7 +76,9 @@ def test_setup_check_rows_and_keyboard(ui_harness: UIHarness, tmp_path):
         assert all(m['rows'] for m in measurements), 'A matrix case has no visible check rows'
         assert all(not r['overlaps'] and not r['clipped'] and r['nameWidth'] >= 80 and 1 <= r['lines'] <= 8 for m in measurements for r in m['rows'])
         page.locator('.setup-mode-btn[data-mode="normal"]').click()
-        page.wait_for_timeout(100)
+        page.wait_for_function(
+            "() => document.querySelector('.setup-mode-btn[data-mode=\"normal\"]')?.getAttribute('aria-pressed') === 'true' || document.querySelector('.setup-mode-btn[data-mode=\"normal\"]')?.classList.contains('active')"
+        )
         row = page.locator('.setup-check-item').filter(has=page.locator('input:enabled')).first
         checkbox = row.locator('input')
         checkbox.focus()

@@ -144,7 +144,8 @@ def test_portal_readability_no_nested_scroll_and_keyboard(ui_harness: UIHarness)
             for width in WIDTHS:
                 height = 900 if width >= 1280 else (1024 if width == 768 else 800)
                 page.set_viewport_size({"width": width, "height": height})
-                page.wait_for_timeout(80)
+                page.wait_for_function("(w) => window.innerWidth === w", arg=width)
+                page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
                 m = page.evaluate("""() => {
                     const vw = window.innerWidth;
                     const surf = document.getElementById('summarySurface');
@@ -206,18 +207,19 @@ def test_crawl_toolbar_explorer_drawer_readability_and_fonts(ui_harness: UIHarne
             page.goto(f"{ui_harness.server_url}/app#/crawl?scan={scan_id}", wait_until="domcontentloaded")
             page.evaluate(f"() => document.documentElement.lang = '{lang}'")
             page.wait_for_selector("#crawlSurface", state="visible")
-            page.wait_for_timeout(250)
+            page.wait_for_selector("button[data-mode='explorer']", state="visible")
 
             # 1. Explorer mode with selected node across all widths
             page.locator("button[data-mode='explorer']").click()
             page.wait_for_selector(".crawl-tree-row")
             page.locator(".crawl-tree-row").first.click()
-            page.wait_for_timeout(120)
+            page.wait_for_selector(".crawl-explorer-detail", state="visible")
 
             for width in WIDTHS:
                 height = 900 if width >= 1280 else (1024 if width == 768 else 800)
                 page.set_viewport_size({"width": width, "height": height})
-                page.wait_for_timeout(100)
+                page.wait_for_function("(w) => window.innerWidth === w", arg=width)
+                page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
                 m = page.evaluate("""() => {
                     const vw = window.innerWidth;
                     const surf = document.getElementById('crawlSurface');
@@ -269,7 +271,8 @@ def test_crawl_toolbar_explorer_drawer_readability_and_fonts(ui_harness: UIHarne
             for width in WIDTHS:
                 height = 900 if width >= 1280 else (1024 if width == 768 else 800)
                 page.set_viewport_size({"width": width, "height": height})
-                page.wait_for_timeout(100)
+                page.wait_for_function("(w) => window.innerWidth === w", arg=width)
+                page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
                 dm = page.evaluate("""() => {
                     const vw = window.innerWidth;
                     const drawer = document.querySelector('.crawl-detail-drawer');
@@ -355,7 +358,8 @@ def test_settings_readability_and_keyboard(ui_harness: UIHarness):
             for width in WIDTHS:
                 height = 900 if width >= 1280 else (1024 if width == 768 else 800)
                 page.set_viewport_size({"width": width, "height": height})
-                page.wait_for_timeout(80)
+                page.wait_for_function("(w) => window.innerWidth === w", arg=width)
+                page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
                 m = page.evaluate("""() => {
                     const vw = window.innerWidth;
                     const surf = document.getElementById('settingsSurface');
@@ -411,12 +415,13 @@ def test_traffic_responsive_split_view_fonts_and_keyboard(ui_harness: UIHarness)
             page.evaluate(f"() => document.documentElement.lang = '{lang}'")
             page.wait_for_selector(".traffic-row")
             page.locator(".traffic-row").first.click()
-            page.wait_for_timeout(120)
+            page.wait_for_selector(".traffic-detail-pane", state="visible")
 
             for width in WIDTHS:
                 height = 900 if width >= 1280 else (1024 if width == 768 else 800)
                 page.set_viewport_size({"width": width, "height": height})
-                page.wait_for_timeout(100)
+                page.wait_for_function("(w) => window.innerWidth === w", arg=width)
+                page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
                 m = page.evaluate("""() => {
                     const vw = window.innerWidth;
                     const surf = document.getElementById('trafficSurface');
@@ -580,7 +585,14 @@ def test_monitor_hypothesis_counter_min_font_size(ui_harness: UIHarness):
                 });
             }"""
         )
-        page.wait_for_timeout(120)
+        page.wait_for_function(
+            """() => {
+                const sr = document.getElementById('monitorModule')?.shadowRoot;
+                const hypSpan = sr?.querySelector('#statFindings span');
+                const hypBadge = sr?.querySelector('#hypothesisCount');
+                return Boolean(hypSpan?.textContent?.includes('1 hyp') && hypBadge?.textContent?.includes('1 hyp'));
+            }"""
+        )
         res = page.evaluate(
             """() => {
                 const sr = document.getElementById('monitorModule').shadowRoot;
@@ -626,7 +638,11 @@ def test_200_percent_zoom_across_nine_screens(ui_harness: UIHarness):
         for name, url, surf_sel in screens:
             zpage.goto(url, wait_until="domcontentloaded")
             zpage.wait_for_selector(surf_sel, state="visible")
-            zpage.wait_for_timeout(250)
+            zpage.wait_for_function(
+                "(sel) => { const s = document.querySelector(sel); return Boolean(s && (s.children.length > 0 || (s.shadowRoot && s.shadowRoot.children.length > 0))); }",
+                arg=surf_sel,
+            )
+            zpage.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
             m = zpage.evaluate("""(sel) => {
                 const vw = window.innerWidth;
                 const surf = document.querySelector(sel);
