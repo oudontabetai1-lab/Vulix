@@ -41,7 +41,7 @@ _ADVISORY_ONLY_ACTIONS = frozenset({
 # ── 機密・PII 検出パターン ───────────────────────────────────────────────
 
 _PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)",
     re.IGNORECASE,
 )
 _HEADER_COOKIE_RE = re.compile(
@@ -72,7 +72,7 @@ _PROVIDER_KEY_RE = re.compile(
     r"sk-[A-Za-z0-9_-]{16,}"
     r"|AIza[0-9A-Za-z_-]{20,}"
     r"|gh[pousr]_[A-Za-z0-9]{20,}"
-    r"|AKIA[0-9A-Z]{16}"
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
     r"|xox[baprs]-[0-9A-Za-z-]{12,}"
     r")\b"
 )

@@ -1563,6 +1563,37 @@ def test_stop_reason_hardening(secret):
     assert _redact_stop_reason("Worker could not stop normally") == "Worker could not stop normally"
 
 
+@pytest.mark.parametrize("path", [
+    "/usr/lib/x", "/Library/cache/file", "/System/lib/file", "/Applications/app/file",
+    "/proc/1/environ", "/dev/disk/device", "/app/config/file", "/data/cache/file",
+    "~/private-file", r"\\host\share\private-file",
+])
+def test_stop_reason_arbitrary_paths(path):
+    from wscan.workspace_api import _redact_stop_reason
+    assert _redact_stop_reason("stop failed: " + path) == "stop failed: <redacted-path>"
+
+
+@pytest.mark.parametrize("secret", [
+    "ASIA" + "A1B2" * 4,
+    "-----BEGIN RSA PRIVATE KEY-----\nfixture-private-material\n-----END RSA PRIVATE KEY-----",
+    "-----BEGIN PRIVATE KEY-----\nfixture-private-material",
+])
+def test_stop_reason_additional_credentials(secret):
+    from wscan.workspace_api import _redact_stop_reason
+    result = _redact_stop_reason("stop failed: " + secret)
+    assert "fixture-private-material" not in result
+    assert secret not in result
+
+
+@pytest.mark.parametrize("text", [
+    "the scan stopped at /step 3", "see https://example.test/usr/lib/docs", "and/or",
+    "see custom://example.test/usr/lib/docs",
+])
+def test_stop_reason_path_safe_twins(text):
+    from wscan.workspace_api import _redact_stop_reason
+    assert _redact_stop_reason(text) == text
+
+
 @pytest.mark.parametrize("raises", [False, True])
 @pytest.mark.parametrize("sensitive", [False, True])
 def test_stop_hook_reason_privacy_and_length(tmp_path, monkeypatch, raises, sensitive):
