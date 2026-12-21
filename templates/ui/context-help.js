@@ -285,7 +285,8 @@
         }
         const rawParent = anchor.parentElement || doc.body;
         const labelParent = (rawParent && typeof rawParent.closest === 'function') ? rawParent.closest('label') : null;
-        const hostParent = (labelParent && labelParent.parentElement) || rawParent || doc.body;
+        // body へ出すことで opacity/transform 等で切られた親の stacking context に閉じ込められないようにする
+        const hostParent = doc.body || (labelParent && labelParent.parentElement) || rawParent;
         hostParent.appendChild(popover);
         positionPopover(trigger, popover, doc);
         trigger.setAttribute('aria-controls', dialogId);

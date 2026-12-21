@@ -377,3 +377,39 @@ def test_context_help_popover_repositions_on_scroll(ui_harness: UIHarness):
         assert ui_harness.get_errors(page) == []
     finally:
         page.close()
+
+
+def test_context_help_popover_clickable_beside_not_applicable_field(ui_harness: UIHarness):
+    """Opening a popover from a .not-applicable Setup field must stay above sibling fields and accept clicks."""
+    require_browser()
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1280])
+
+    try:
+        _open_route(page, ui_harness.server_url, "#/setup", "#setupSurface")
+        # In normal mode, AI tab's exploration_only_profile sits in .setup-field.not-applicable (opacity: 0.6)
+        page.locator("#setupTab-ai").click()
+        panel = page.locator("#setupPanel-ai")
+        panel.wait_for(state="visible")
+        disclosure = panel.locator("details.setup-disclosure")
+        if disclosure.get_attribute("open") is None:
+            disclosure.locator("summary").click()
+
+        trigger = panel.locator('button.context-help-trigger[data-context-help-for="setup.exploration_only_profile"]')
+        trigger.wait_for(state="visible")
+        trigger.scroll_into_view_if_needed()
+        trigger.click()
+
+        popover = page.locator("aside.context-help-popover[role='dialog']")
+        popover.wait_for(state="visible")
+
+        # Clicking inside the open popover must not be intercepted by sibling .not-applicable inputs
+        # and must not close the popover.
+        popover.locator("p").first.click(timeout=3000)
+        assert popover.is_visible() is True
+
+        popover.locator("button.context-help-close").click(timeout=3000)
+        popover.wait_for(state="detached")
+        assert ui_harness.get_errors(page) == []
+    finally:
+        page.close()
+
