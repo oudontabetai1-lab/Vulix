@@ -1523,3 +1523,10 @@ def test_representative_browser_transition_roundtrip_permission_llm_off_and_isol
             assert not unexpected, f"Unexpected page errors: {unexpected}"
         finally:
             page.close()
+
+
+@pytest.mark.parametrize("secret", ["AKIA" + "A1B2" * 4, "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.c2lnbmF0dXJl"] + ["/" + root + "/private-file" for root in ("Volumes", "mnt", "srv", "workspace", "run")])
+def test_stop_reason_hardening(secret):
+    from wscan.workspace_api import _redact_stop_reason
+    assert secret not in _redact_stop_reason("stop failed: " + secret)
+    assert _redact_stop_reason("Worker could not stop normally") == "Worker could not stop normally"
