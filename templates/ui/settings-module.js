@@ -501,7 +501,10 @@
     configHeader.className = 'ui-card-header';
     const configTitle = document.createElement('h3');
     configTitle.className = 'ui-card-title';
-    configTitle.textContent = 'システム設定リファレンス（宣言・実効値）';
+    const configTitleLabel = document.createElement('span');
+    configTitleLabel.textContent = 'システム設定リファレンス（宣言・実効値）';
+    configTitleLabel.setAttribute('data-context-help', 'settings.secret_scope_and_audit');
+    configTitle.appendChild(configTitleLabel);
     configHeader.appendChild(configTitle);
     configCard.appendChild(configHeader);
 
@@ -798,6 +801,11 @@
 
     const scope = api.createScope();
     const dom = buildSettingsDOM(container);
+    if (global.VulixContextHelp && typeof global.VulixContextHelp.attachContextHelp === 'function') {
+      global.VulixContextHelp.attachContextHelp(container, {
+        locale: (typeof document !== 'undefined' && document.documentElement && document.documentElement.lang) || 'ja',
+      });
+    }
 
     let cachedSchema = null;
     let cachedEffective = null;

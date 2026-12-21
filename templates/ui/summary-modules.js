@@ -54,6 +54,12 @@
   function createSummaryModules({ api, surfaceEl, titleEl, contextEl, hideOthers, clearMessage }) {
     const reader = global.VulixSummaryReader.createSummaryReader(api);
     let generation = 0;
+    const attachHelp = (root) => {
+      if (root && global.VulixContextHelp && typeof global.VulixContextHelp.attachContextHelp === 'function') {
+        const locale = (typeof document !== 'undefined' && document.documentElement && document.documentElement.lang) || 'ja';
+        global.VulixContextHelp.attachContextHelp(root, { locale });
+      }
+    };
     const show = (title) => { hideOthers(); clearMessage(); surfaceEl.hidden = false; surfaceEl.replaceChildren(); titleEl.textContent = title; contextEl.textContent = ''; };
     function addScanRows(tableBody, scans) {
       if (!scans || !scans.length) { const row = el('tr'); const td = el('td', scans ? 'スキャン履歴はまだありません。' : 'スキャン履歴を取得できません。'); td.colSpan = 5; row.append(td); tableBody.append(row); return; }
@@ -95,7 +101,10 @@
         const status = await reader.status();
         if (current !== generation) return;
         const statusCard = el('section', undefined, 'findings-detail-pane');
-        const statusHeading = el('h2', '現在のスキャン');
+        const statusHeading = el('h2');
+        const statusHeadingLabel = el('span', '現在のスキャン');
+        setAttr(statusHeadingLabel, 'data-context-help', 'portal.scan_id');
+        statusHeading.append(statusHeadingLabel);
         const statusLine = el('p', status ? `${status.status || '不明'} · ${status.scan_id || '—'}` : '状態を取得できません。');
         const target = el('p', status && status.target ? reader.redactDisplayUrl(status.target) : '');
         statusCard.append(statusHeading, statusLine, target);
@@ -104,11 +113,29 @@
         const monitor = el('a', 'Monitor', 'history-btn'); monitor.href = '#/monitor'; controls.append(monitor);
         if (status && status.status === 'scanning') controls.append(button('停止', async () => { if (global.confirm('実行中のスキャンを停止しますか？現在までの結果で部分レポートが保存されます。')) await api.post('/api/v1/scan/abort'); }));
         statusCard.append(controls); summary.append(statusCard);
-        const historyCard = el('section', undefined, 'findings-detail-pane'); historyCard.append(el('h2', 'スキャン履歴'));
+        const historyCard = el('section', undefined, 'findings-detail-pane');
+        const historyHeading = el('h2');
+        const historyHeadingLabel = el('span', 'スキャン履歴');
+        setAttr(historyHeadingLabel, 'data-context-help', 'portal.latest_vs_history');
+        historyHeading.append(historyHeadingLabel);
+        historyCard.append(historyHeading);
         const storage = el('p', 'ストレージ情報を取得できません。'); historyCard.append(storage);
         const table = el('table'); const head = el('thead'); const hr = el('tr');
-        for (const label of ['ID / 日時', '対象', '検出', '状態', '操作']) hr.append(el('th', label)); head.append(hr); table.append(head);
+        const headerHelpIds = { '検出': 'portal.confirmed_vs_total_findings' };
+        for (const label of ['ID / 日時', '対象', '検出', '状態', '操作']) {
+          const th = el('th');
+          if (headerHelpIds[label]) {
+            const labelSpan = el('span', label);
+            setAttr(labelSpan, 'data-context-help', headerHelpIds[label]);
+            th.append(labelSpan);
+          } else {
+            th.textContent = label;
+          }
+          hr.append(th);
+        }
+        head.append(hr); table.append(head);
         const body = el('tbody'); table.append(body); historyCard.append(table); summary.append(historyCard);
+        attachHelp(surfaceEl);
         const data = await reader.scans(); if (current !== generation) return;
         const activeAssessment = (global.VulixWorkspace && typeof global.VulixWorkspace.getActiveAssessmentId === 'function')
           ? global.VulixWorkspace.getActiveAssessmentId()

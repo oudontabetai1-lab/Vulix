@@ -2177,6 +2177,12 @@
     const tabPanels = [];
     const panelContainers = {};
 
+    const PANEL_CONTEXT_HELP_MAP = {
+      crawl: 'setup.scope_and_exclusions',
+      auth: 'setup.auth_configured_vs_authenticated',
+      advanced: 'setup.concurrency_and_limits',
+    };
+
     TAB_DEFINITIONS.forEach((tabDef, idx) => {
       const tabBtn = doc.createElement('button');
       tabBtn.type = 'button';
@@ -2197,6 +2203,17 @@
       panel.setAttribute('aria-labelledby', `setupTab-${tabDef.id}`);
       panel.setAttribute('tabindex', '0');
       if (idx !== 0) panel.hidden = true;
+
+      if (PANEL_CONTEXT_HELP_MAP[tabDef.id]) {
+        const panelHeading = doc.createElement('div');
+        panelHeading.className = 'setup-panel-heading';
+        const panelLabel = doc.createElement('span');
+        panelLabel.className = 'setup-section-label';
+        panelLabel.setAttribute('data-context-help', PANEL_CONTEXT_HELP_MAP[tabDef.id]);
+        panelLabel.textContent = tabDef.label;
+        panelHeading.appendChild(panelLabel);
+        panel.appendChild(panelHeading);
+      }
 
       // Basic fields grid
       const basicGrid = doc.createElement('div');
