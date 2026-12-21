@@ -212,10 +212,7 @@
     const errorBox = doc.createElement('div');
     errorBox.className = 'agent-skills-error';
     const h3 = doc.createElement('h3');
-    const h3Label = doc.createElement('span');
-    h3Label.textContent = '機能情報を読み込めませんでした';
-    setAttr(h3Label, 'data-context-help', 'skills.available_enabled_executed');
-    h3.appendChild(h3Label);
+    h3.textContent = '機能情報を読み込めませんでした';
     const p = doc.createElement('p');
     p.textContent = message || '機能情報が利用できません (unavailable)';
     errorBox.appendChild(h3);

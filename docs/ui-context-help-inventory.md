@@ -6,7 +6,8 @@ This inventory covers concise explanations for non-check labels, controls, and r
 
 | Screen group | Items | Placement status | Placement rationale |
 | --- | --- | --- | --- |
-| Portal / history | `portal.scan_id`, `portal.progress_denominator`, `portal.confirmed_vs_total_findings`, `portal.latest_vs_history` | 配置済み | Beside scan identity, progress basis, finding totals, and the latest/history distinction. |
+| Portal / history | `portal.scan_id`, `portal.confirmed_vs_total_findings`, `portal.latest_vs_history` | 配置済み | Beside scan identity, finding totals, and the latest/history distinction. |
+| Portal / history (progress) | `portal.progress_denominator` | 未配置（Monitor タスクで配置予定） | Beside progress basis on the Monitor progress display (not the Portal status column). |
 | Scan setup | `setup.scan_mode`, `setup.scope_and_exclusions`, `setup.auth_configured_vs_authenticated`, `setup.preflight_readiness`, `setup.concurrency_and_limits` | 配置済み | Beside mode, scope, authentication, readiness, and resource controls. |
 | Live monitor | `monitor.scan_state_vs_ws_state`, `monitor.eta_uncertainty`, `monitor.pause_resume_stop`, `monitor.partial_or_unexecuted` | 未配置（Monitor タスクで配置予定） | Beside lifecycle badges, ETA, lifecycle actions, and incomplete-work indicators. |
 | Findings | `findings.severity_confidence_verification`, `findings.hypothesis_vs_confirmed`, `findings.reverify_and_evidence` | 配置済み | Beside finding badges and evidence/reverification actions. |

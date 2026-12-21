@@ -121,7 +121,7 @@
         historyCard.append(historyHeading);
         const storage = el('p', 'ストレージ情報を取得できません。'); historyCard.append(storage);
         const table = el('table'); const head = el('thead'); const hr = el('tr');
-        const headerHelpIds = { '検出': 'portal.confirmed_vs_total_findings', '状態': 'portal.progress_denominator' };
+        const headerHelpIds = { '検出': 'portal.confirmed_vs_total_findings' };
         for (const label of ['ID / 日時', '対象', '検出', '状態', '操作']) {
           const th = el('th');
           if (headerHelpIds[label]) {

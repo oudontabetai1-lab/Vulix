@@ -369,6 +369,8 @@ MONITOR_P1_DEFERRED_IDS = frozenset({
     "monitor.eta_uncertainty",
     "monitor.pause_resume_stop",
     "monitor.partial_or_unexecuted",
+    # 進捗率を表示するのは Monitor の進捗欄なので Monitor の作業で置く
+    "portal.progress_denominator",
 })
 
 

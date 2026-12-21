@@ -292,12 +292,20 @@
         trigger.setAttribute('aria-describedby', dialogId);
         trigger.setAttribute('aria-expanded', 'true');
         let closed = false;
+        const win = doc.defaultView || (global && typeof global.addEventListener === 'function' ? global : null);
+        const reposition = () => {
+          if (!closed) positionPopover(trigger, popover, doc);
+        };
         const closePopover = (restoreFocus) => {
           if (closed) return;
           closed = true;
           if (popover.remove) popover.remove();
           doc.removeEventListener('pointerdown', outside);
           doc.removeEventListener('keydown', escape);
+          doc.removeEventListener('scroll', reposition, true);
+          if (win && typeof win.removeEventListener === 'function') {
+            win.removeEventListener('resize', reposition);
+          }
           trigger.setAttribute('aria-expanded', 'false');
           if (restoreFocus && typeof trigger.focus === 'function') trigger.focus();
           if (doc.__vulixContextHelpClose === closePopover) doc.__vulixContextHelpClose = null;
@@ -308,6 +316,10 @@
         const escape = event => { if (event.key === 'Escape') closePopover(true); };
         doc.addEventListener('pointerdown', outside);
         doc.addEventListener('keydown', escape);
+        doc.addEventListener('scroll', reposition, true);
+        if (win && typeof win.addEventListener === 'function') {
+          win.addEventListener('resize', reposition);
+        }
         popover.closeContextHelp = closePopover;
         doc.__vulixContextHelpClose = closePopover;
       };

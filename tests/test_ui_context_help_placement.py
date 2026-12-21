@@ -58,21 +58,21 @@ def _assert_popover_interaction_no_side_effects(page, trigger, expected_help_id:
 
 
 def test_p1_context_help_placed_once_per_screen(ui_harness: UIHarness):
-    """All 11 newly placed P1 context-help IDs appear exactly once on their respective screens."""
+    """All 10 newly placed non-Monitor P1 context-help IDs appear exactly once on their respective screens."""
     require_browser()
     page = ui_harness.new_page(**STANDARD_VIEWPORTS[1280])
 
     try:
-        # 1. Portal (4 IDs)
+        # 1. Portal (3 IDs; portal.progress_denominator is deferred to Monitor)
         _open_route(page, ui_harness.server_url, "#/portal", "#summarySurface")
         page.wait_for_selector('#summarySurface [data-context-help-id="portal.scan_id"]', state="visible")
         for help_id in (
             "portal.scan_id",
-            "portal.progress_denominator",
             "portal.confirmed_vs_total_findings",
             "portal.latest_vs_history",
         ):
             assert page.locator(f'[data-context-help-id="{help_id}"]').count() == 1, f"Expected 1 trigger for {help_id}"
+        assert page.locator('[data-context-help-id="portal.progress_denominator"]').count() == 0
 
         # 2. Setup (3 IDs across tabs)
         _open_route(page, ui_harness.server_url, "#/setup", "#setupSurface")
@@ -122,7 +122,6 @@ def test_p1_context_help_click_enter_escape_focus_and_no_side_effects(ui_harness
         page.wait_for_selector('#summarySurface [data-context-help-id="portal.scan_id"]', state="visible")
         for help_id in (
             "portal.scan_id",
-            "portal.progress_denominator",
             "portal.confirmed_vs_total_findings",
             "portal.latest_vs_history",
         ):
@@ -132,7 +131,7 @@ def test_p1_context_help_click_enter_escape_focus_and_no_side_effects(ui_harness
                 help_id,
             )
 
-        # Setup (verify active tab & mode & URL input remain unchanged)
+        # Setup (verify active tab & mode remain unchanged)
         _open_route(page, ui_harness.server_url, "#/setup", "#setupSurface")
         page.wait_for_selector('#setupSurface [data-context-help-id="setup.scope_and_exclusions"]', state="visible")
         for tab_id, help_id in (
@@ -272,7 +271,6 @@ def test_p1_context_help_no_duplicates_after_rerender(ui_harness: UIHarness):
         page.wait_for_selector('#summarySurface [data-context-help-id="portal.scan_id"]', state="visible")
         for help_id in (
             "portal.scan_id",
-            "portal.progress_denominator",
             "portal.confirmed_vs_total_findings",
             "portal.latest_vs_history",
         ):
@@ -322,6 +320,60 @@ def test_p1_context_help_no_duplicates_after_rerender(ui_harness: UIHarness):
         page.wait_for_selector('#settingsSurface [data-context-help-id="settings.secret_scope_and_audit"]', state="visible")
         assert page.locator('#settingsSurface [data-context-help-id="settings.secret_scope_and_audit"]').count() == 1
 
+        assert ui_harness.get_errors(page) == []
+    finally:
+        page.close()
+
+
+def test_context_help_popover_repositions_on_scroll(ui_harness: UIHarness):
+    """Scrolling #summarySurface while a popover is open repositions the popover near its trigger."""
+    require_browser()
+    page = ui_harness.new_page(width=1280, height=900)
+
+    try:
+        _open_route(page, ui_harness.server_url, "#/portal", "#summarySurface")
+        trigger = page.locator('#summarySurface [data-context-help-id="portal.scan_id"]')
+        trigger.wait_for(state="visible")
+        trigger.click()
+
+        popover = page.locator("aside.context-help-popover[role='dialog']")
+        popover.wait_for(state="visible")
+
+        before_trigger = trigger.bounding_box()
+        before_popover = popover.bounding_box()
+        assert before_trigger is not None and before_popover is not None
+
+        scrolled = page.evaluate("""() => {
+            const s = document.getElementById('summarySurface');
+            if (!s) return 0;
+            if (s.scrollHeight - s.clientHeight < 150) {
+                const spacer = document.createElement('div');
+                spacer.style.height = '600px';
+                s.appendChild(spacer);
+            }
+            s.scrollTop = 100;
+            return s.scrollTop;
+        }""")
+        assert scrolled >= 90, f"Expected #summarySurface to scroll, got scrollTop={scrolled}"
+        page.wait_for_timeout(100)
+
+        after_trigger = trigger.bounding_box()
+        after_popover = popover.bounding_box()
+        assert after_trigger is not None and after_popover is not None
+        assert after_trigger["y"] < before_trigger["y"] - 70, "Expected trigger to move up on scroll"
+
+        # Popover must track the scrolled trigger and remain adjacent
+        assert abs(after_popover["y"] - before_popover["y"]) > 50, (
+            f"Popover did not reposition on scroll: before={before_popover['y']}, after={after_popover['y']}"
+        )
+        gap_below = abs(after_popover["y"] - (after_trigger["y"] + after_trigger["height"]))
+        gap_above = abs((after_popover["y"] + after_popover["height"]) - after_trigger["y"])
+        assert min(gap_below, gap_above) <= 16, (
+            f"Popover too far from trigger after scroll: trigger={after_trigger}, popover={after_popover}"
+        )
+
+        page.keyboard.press("Escape")
+        popover.wait_for(state="detached")
         assert ui_harness.get_errors(page) == []
     finally:
         page.close()
