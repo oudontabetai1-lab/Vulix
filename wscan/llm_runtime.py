@@ -1698,7 +1698,7 @@ class LLMAnalysisRuntime:
             if spec is not None:
                 rec = self._save_result(
                     job_id=job.id, spec=spec, status="deferred", reason=reason,
-                    provider=self._provider(), role=job.role, model=self._resolve_model(job.role),
+                    provider=self._provider(job.role), role=job.role, model=self._resolve_model(job.role),
                 )
                 rid = rec.result_id
             res = self.queue.defer(job.id, reason=reason, retryable=True, result_id=rid)
@@ -1709,7 +1709,7 @@ class LLMAnalysisRuntime:
                     "job_deferred", job_id=job.id, kind=job.kind,
                     subject_id=job.subject_id, subject_version=job.subject_version,
                     status=JobState.DEFERRED.value, reason=reason,
-                    provider=self._provider(), role=job.role,
+                    provider=self._provider(job.role), role=job.role,
                 )
         return deferred_ids
 
@@ -1738,7 +1738,7 @@ class LLMAnalysisRuntime:
                 if spec is not None:
                     rec = self._save_result(
                         job_id=job.id, spec=spec, status="omitted", reason=reason,
-                        provider=self._provider(), role=job.role, model=self._resolve_model(job.role),
+                        provider=self._provider(job.role), role=job.role, model=self._resolve_model(job.role),
                     )
                     rid = rec.result_id
                 res = self.queue.omit(job.id, reason=reason, result_id=rid)
@@ -1749,7 +1749,7 @@ class LLMAnalysisRuntime:
                         "job_omitted", job_id=job.id, kind=job.kind,
                         subject_id=job.subject_id, subject_version=job.subject_version,
                         status=JobState.OMITTED.value, reason=reason,
-                        provider=self._provider(), role=job.role,
+                        provider=self._provider(job.role), role=job.role,
                     )
                     self._signal_job(job.id)
             elif cancel_running and job.state is JobState.RUNNING:
@@ -1834,7 +1834,7 @@ class LLMAnalysisRuntime:
                 subject_id=job.subject_id if job else "",
                 subject_version=job.subject_version if job else "",
                 status=JobState.QUEUED.value, reason="manual_or_recovery_retry",
-                provider=self._provider(), role=job.role if job else "",
+                provider=self._provider(job.role if job else ""), role=job.role if job else "",
                 model=self._resolve_model(job.role) if job else "",
             )
             self._notify()

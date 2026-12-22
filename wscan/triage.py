@@ -641,7 +641,8 @@ class TriageEngine:
         apply_laya_shadow(self.report)
 
         # Optional LLM analysis
-        _has_triage_conn = isinstance(self.role_connections, dict) and bool(self.role_connections.get("triage"))
+        _role_conns = getattr(self, "role_connections", None)
+        _has_triage_conn = isinstance(_role_conns, dict) and bool(_role_conns.get("triage"))
         if self.llm_provider != "none" or _has_triage_conn:
             self.report.llm_insights = await self._llm_analyse()
         else:
@@ -663,8 +664,8 @@ class TriageEngine:
                     "claude_model": self.claude_model,
                     "openai_base_url": self.openai_base_url,
                     "role_models": self.role_models,
-                    "llm_connections": self.llm_connections,
-                    "role_connections": self.role_connections,
+                    "llm_connections": getattr(self, "llm_connections", None),
+                    "role_connections": getattr(self, "role_connections", None),
                     # triage の LLM 呼び出しにも設定済み timeout を効かせる。
                     "llm_timeout_seconds": getattr(self, "llm_timeout_seconds", 30.0),
                     "llm_send_policy": getattr(self, "llm_send_policy", None),
@@ -672,6 +673,7 @@ class TriageEngine:
                     "allowed_llm_endpoints": getattr(self, "allowed_llm_endpoints", None),
                 },
                 allow_none_provider=True,
+                gate_base_on_compat=False,
             )
             with pg.use_role("triage"):
                 if not await pg._check_llm_available():

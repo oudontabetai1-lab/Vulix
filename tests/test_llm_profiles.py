@@ -768,3 +768,153 @@ def test_l4_public_warnings_are_redacted_and_length_capped():
         assert leaked not in w
         assert len(w) <= 160
 
+
+@pytest.mark.asyncio
+async def test_h2_triage_preserves_explicit_openai_base_url(monkeypatch):
+    """H-2: triage + provider='openai' + 明示 openai_base_url が公式 API へ化けず維持される。"""
+    from wscan.triage import FieldRisk, TriageEngine
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-proxy-key")
+    recorded: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        recorded.append(str(request.url))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "proxy-ok"}}]})
+
+    orig_async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *a, **kw: orig_async_client(transport=transport, timeout=kw.get("timeout", 5.0)),
+    )
+
+    eng = TriageEngine(
+        url="http://target.test",
+        llm_provider="openai",
+        openai_base_url="http://127.0.0.1:8609/v1",
+        llm_send_policy="local_only",
+    )
+    eng.report.field_risks.append(
+        FieldRisk(
+            url="http://target.test/search",
+            field_name="q",
+            field_type="text",
+            form_action="http://target.test/search",
+            likely_vulns=["xss"],
+            risk_level="high",
+            payloads={},
+        )
+    )
+    insights = await eng._llm_analyse()
+    assert insights == "proxy-ok"
+    assert recorded == ["http://127.0.0.1:8609/v1/chat/completions"]
+
+
+@pytest.mark.asyncio
+async def test_m1_engine_adaptive_and_report_gates_evaluate_role_connection(monkeypatch, tmp_path):
+    """M-1: ScanEngine の adaptive / report ゲート自体が use_role 内で役割接続を評価する。"""
+    import asyncio
+    import types
+    from unittest.mock import AsyncMock, MagicMock
+    from wscan.checkpoint import CheckpointState
+    from wscan.engine import ScanEngine
+
+    pg = _make_multi_conn_pg(
+        monkeypatch,
+        connections=[
+            {
+                "id": "allowed_ext",
+                "provider": "openai_compatible",
+                "base_url": "https://allowed-ext.example.com/v1",
+                "model": "cloud-model",
+                "api_key_env": "KEY_CONN_X",
+            }
+        ],
+        role_connections={"adaptive": "allowed_ext", "report": "allowed_ext"},
+        send_policy="external_explicit",
+        allow_external_llm=True,
+        allowed_llm_endpoints=["https://allowed-ext.example.com/v1"],
+    )
+
+    # 1) ScanEngine._adaptive_attack_field のゲートが role='adaptive' の接続を評価し True になる
+    scanner = types.SimpleNamespace(
+        scan_field=AsyncMock(return_value=[]),
+        scan_injection_point=AsyncMock(return_value=[]),
+    )
+    adaptive_gen_mock = AsyncMock(return_value=(["<svg/onload=1>"], "ok"))
+    engine = types.SimpleNamespace(
+        scanners={"xss": scanner},
+        payload_gen=pg,
+        all_findings=[],
+        wave_errors=[],
+        flag_finder=None,
+        adaptive_enabled=True,
+        _adaptive_llm_available=None,
+        _adaptive_llm_availability_lock=asyncio.Lock(),
+        adaptive_engine=types.SimpleNamespace(generate=adaptive_gen_mock),
+        browser=types.SimpleNamespace(
+            page=types.SimpleNamespace(content=AsyncMock(return_value="<html></html>")),
+            get_page_source=AsyncMock(return_value="<html></html>"),
+        ),
+        waf_detector=types.SimpleNamespace(_detected=None),
+        completed_fields=0,
+        total_fields=1,
+        monitor=None,
+        _checkpoint_is_done=MagicMock(return_value=False),
+        _checkpoint_mark_done=MagicMock(),
+        _checkpoint_is_done_ip=MagicMock(return_value=False),
+        _checkpoint_mark_done_ip=MagicMock(),
+        _record_scan_matrix=MagicMock(),
+        _record_finding=MagicMock(),
+        _save_checkpoint=MagicMock(return_value=True),
+        enable_checkpoint=True,
+        checkpoint=CheckpointState(),
+        _dialog_wedged_since=lambda since: False,
+    )
+    engine._adaptive_attack_field = types.MethodType(ScanEngine._adaptive_attack_field, engine)
+    engine._injection_point_for = types.MethodType(ScanEngine._injection_point_for, engine)
+
+    await engine._adaptive_attack_field("https://target.test", 0, {"name": "q"}, False, ["xss"], None)
+    assert engine._adaptive_llm_available is True
+    assert adaptive_gen_mock.await_count == 1
+
+    # 2) ScanEngine._ai_analysis_report のゲートが role='report' の接続を評価し送信まで到達する
+    sent_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent_urls.append(str(request.url))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "report-analysis-ok"}}]})
+
+    orig_async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *a, **kw: orig_async_client(transport=transport, timeout=kw.get("timeout", 5.0)),
+    )
+
+    finding = types.SimpleNamespace(
+        severity="high",
+        check_type="xss",
+        url="https://target.test/search",
+        field_name="q",
+        evidence="reflected <script>",
+        payload="<script>alert(1)</script>",
+    )
+    rep_engine = types.SimpleNamespace(
+        payload_gen=pg,
+        all_findings=[finding],
+        target_url="https://target.test",
+        output_dir=tmp_path,
+        monitor=None,
+        report_lang="ja",
+    )
+    rep_engine._call_llm_text = types.MethodType(ScanEngine._call_llm_text, rep_engine)
+    rep_engine._ai_analysis_report = types.MethodType(ScanEngine._ai_analysis_report, rep_engine)
+
+    analysis = await rep_engine._ai_analysis_report()
+    assert "report-analysis-ok" in analysis
+    assert sent_urls and set(sent_urls) == {"https://allowed-ext.example.com/v1/chat/completions"}
+
+

@@ -73,12 +73,13 @@ def build_payload_generator_from_cfg(
     cfg: Optional[dict],
     *,
     allow_none_provider: bool = True,
+    gate_base_on_compat: bool = True,
     **overrides,
 ) -> Optional["PayloadGenerator"]:
     """設定辞書（llm_cfg / default_scan_cfg / triage 設定等）から PayloadGenerator を構築する共通ヘルパー。"""
     src = dict(cfg or {})
     provider = str(
-        overrides.pop("provider", src.get("provider", src.get("llm", "none"))) or "none"
+        overrides.pop("provider", src.get("provider", "none")) or "none"
     ).strip() or "none"
     connections = overrides.pop(
         "llm_connections", src.get("llm_connections", src.get("connections"))
@@ -94,7 +95,7 @@ def build_payload_generator_from_cfg(
     if not allow_none_provider and provider == "none" and not has_role_conns and not has_default_conn:
         return None
     raw_base = overrides.pop("openai_base_url", src.get("openai_base_url", "") or "")
-    eff_base = raw_base if provider == "openai_compatible" else ""
+    eff_base = raw_base if (not gate_base_on_compat or provider == "openai_compatible") else ""
     kwargs = dict(
         provider=provider,
         ollama_model=overrides.pop("ollama_model", src.get("ollama_model", "llama3") or "llama3"),
