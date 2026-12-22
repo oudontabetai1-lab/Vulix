@@ -1,6 +1,5 @@
 # Explicitly excluded from the required test job; run only in non-required suites.
 tests/benchmarks/test_agent_eval_gate.py # excluded from required CI selection
-tests/test_ui_feature_viewer_registry.py # excluded from required CI selection
 tests/benchmarks/test_agent_replay_gate.py # excluded from required CI selection
 tests/benchmarks/test_agent_scorecard_math.py # excluded from required CI selection
 tests/benchmarks/test_baseline_diff.py # excluded from required CI selection
@@ -76,8 +75,6 @@ tests/test_capability_manifest.py # excluded from required CI selection
 tests/test_capability_reader.py # excluded from required CI selection
 tests/test_carrier_implementation_contract.py # excluded from required CI selection
 tests/test_chain_scanner_element_detection.py # excluded from required CI selection
-tests/test_check_catalog.py # excluded from required CI selection
-tests/test_check_catalog_cli.py # excluded from required CI selection
 tests/test_check_coverage.py # excluded from required CI selection
 tests/test_check_docs.py # excluded from required CI selection
 tests/test_check_eval_artifact_safety.py # excluded from required CI selection
@@ -367,34 +364,13 @@ tests/test_transport_security.py # excluded from required CI selection
 tests/test_transport_security_evidence_wiring.py # excluded from required CI selection
 tests/test_triage_laya_shadow.py # excluded from required CI selection
 tests/test_triage_llm_text.py # excluded from required CI selection
-tests/test_ui_api_client.py # excluded from required CI selection
-tests/test_ui_app_accessibility.py # excluded from required CI selection
-tests/test_ui_app_screens_e2e.py # excluded from required CI selection
-tests/test_ui_app_setup_view.py # excluded from required CI selection
-tests/test_ui_app_shell.py # excluded from required CI selection
-tests/test_ui_app_traffic.py # excluded from required CI selection
-tests/test_ui_assets.py # excluded from required CI selection
-tests/test_ui_capability_browser.py # excluded from required CI selection
-tests/test_ui_check_help.py # excluded from required CI selection
-tests/test_ui_context_help_and_status.py # excluded from required CI selection
-tests/test_ui_event_stream.py # excluded from required CI selection
-tests/test_ui_evidence_viewer.py # excluded from required CI selection
-tests/test_ui_findings_view.py # excluded from required CI selection
-tests/test_ui_harness.py # excluded from required CI selection
-tests/test_ui_module_no_hardcoded_colors.py # excluded from required CI selection
-tests/test_ui_monitor_auth_expiry.py # requires local uvicorn and Chromium; excluded from required CI selection
-tests/test_ui_monitor_connection_state.py # excluded from required CI selection
-tests/test_ui_monitor_layout.py # excluded from required CI selection
-tests/test_ui_monitor_layout_browser.py # excluded from required CI selection
-tests/test_ui_navigation_and_hierarchy.py # excluded from required CI selection
-tests/test_ui_perf_benchmark.py # excluded from required CI selection
-tests/test_ui_typography_hierarchy.py # synthetic typography, hierarchy, and dense UI contract tests run in the focused UI suite
-tests/test_ui_settings_view.py # excluded from required CI selection
-tests/test_ui_results_navigation.py # browser-independent result CTA/deep-link state contracts run separately
-tests/test_ui_sidebar_navigation.py # synthetic sidebar grouping, breadcrumb, keyboard, and XSS contract tests run separately
-tests/test_ui_smoke.py # excluded from required CI selection
-tests/test_ui_state_consistency.py # excluded from required CI selection
-tests/test_ui_cross_screen_contract.py # synthetic Node cross-screen display contract (same source, perturbed delivery); run in the focused UI suite
+tests/test_ui_api_client.py # starts local uvicorn + Chromium in browser tests (server/app); nightly で実行（.github/workflows/nightly-ui.yml）
+tests/test_ui_app_traffic.py # starts local ThreadingHTTPServer + Chromium in E2E test (server/app); nightly で実行（.github/workflows/nightly-ui.yml）
+tests/test_ui_event_stream.py # starts local uvicorn + Chromium in integration tests (server/app); nightly で実行（.github/workflows/nightly-ui.yml）
+tests/test_ui_evidence_viewer.py # starts local uvicorn + Chromium in dashboard test (server/app); nightly で実行（.github/workflows/nightly-ui.yml）
+tests/test_ui_monitor_auth_expiry.py # requires local uvicorn and Chromium (server/app); nightly で実行（.github/workflows/nightly-ui.yml）
+tests/test_ui_monitor_connection_state.py # 52 Chromium cases (~46s local, ~60s+ on CI); nightly で実行（.github/workflows/nightly-ui.yml）
+tests/test_ui_perf_benchmark.py # wall-clock budgets vary on shared CI runners (10k findings 836ms local vs 1975ms on CI); nightly で実行（.github/workflows/nightly-ui.yml）
 tests/test_unsupported_carrier_dispatch_contract.py # excluded from required CI selection
 tests/test_url_extraction.py # excluded from required CI selection
 tests/test_url_normalize.py # excluded from required CI selection
@@ -410,12 +386,10 @@ tests/test_wave_degradation_observable.py # excluded from required CI selection
 tests/test_websocket_evidence.py # excluded from required CI selection
 tests/test_ws_origin.py # excluded from required CI selection
 tests/test_xml_injection_checks.py # excluded from required CI selection
-tests/test_ui_workspace_ux.py # excluded from required CI selection
 tests/test_storage_ports.py # excluded from required CI selection
-tests/test_ui_registry_consumers.py # excluded from required CI selection
 tests/test_setup_mode_matrix.py # excluded from required CI selection
 tests/test_setup_mode_matrix_e2e.py # excluded from required CI selection
-tests/test_ui_knowledge_task_views.py # excluded from required CI selection
+tests/test_ui_knowledge_task_views.py # monkeypatches socket.socket to assert zero network calls (server/app static gate); nightly で実行（.github/workflows/nightly-ui.yml）
 tests/test_permission_boundary_serve.py # serve hybrid permission-boundary denial test; uses uvicorn stub so excluded from required CI selection
 tests/test_exploration_workers_e2e.py # imports local FastAPI fixtures (agent_lab_app/login_surface_app) and opt-in WSCAN_E2E=1 Chromium E2E; excluded from required CI selection
 tests/test_exploration_browser_e2e.py # local HTTP adapter fixtures and opt-in WSCAN_E2E Chromium tests

@@ -1,0 +1,55 @@
+name: Nightly UI tests
+
+# 必須 CI から除外している UI テスト（ローカル uvicorn / HTTP サーバー起動を含む結合テスト、
+# およびケース数が多く CI 所要予算を超える Chromium テスト）を定期実行で回帰検証する。
+on:
+  schedule:
+    - cron: '30 18 * * *'   # 毎日 18:30 UTC
+  workflow_dispatch:        # 手動実行も可
+
+jobs:
+  ui-nightly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      WSCAN_NO_AUTO_OPEN: '1'
+      PLAYWRIGHT_HTML_OPEN: 'never'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest pytest-asyncio
+
+      # apt mirror の断続 403 対策に 3 回リトライし、失敗時は exit 1 で空振りを防ぐ。
+      - name: Install Chromium for Playwright
+        run: |
+          for i in 1 2 3; do
+            if playwright install --with-deps chromium; then
+              exit 0
+            fi
+            echo "playwright install failed (attempt $i/3); retrying..." >&2
+            sleep 15
+          done
+          echo "playwright install failed after 3 attempts" >&2
+          exit 1
+
+      - name: Nightly UI tests (blocking)
+        run: >-
+          pytest -q -s --durations=15
+          tests/test_ui_api_client.py
+          tests/test_ui_app_traffic.py
+          tests/test_ui_event_stream.py
+          tests/test_ui_evidence_viewer.py
+          tests/test_ui_knowledge_task_views.py
+          tests/test_ui_monitor_auth_expiry.py
+          tests/test_ui_monitor_connection_state.py
+          tests/test_ui_perf_benchmark.py
