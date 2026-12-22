@@ -77,6 +77,7 @@ tests/test_ui_sidebar_navigation.py # synthetic sidebar grouping, breadcrumb, ke
 tests/test_ui_smoke.py # UIHarness headless UI smoke tests across views (loopback only, no scan)
 tests/test_ui_state_consistency.py # synthetic UI state consistency contract tests (no browser, no network, no scan)
 tests/test_ui_typography_hierarchy.py # synthetic typography, hierarchy, and dense UI contract tests (no browser, no network, no scan)
+tests/test_sasori_control_proxy.py # pure unit and loopback proxy tests for Sasori control proxy decide/lifecycle/policy
 tests/test_sasori_exploration_method.py # pure unit and headless node UI contract tests for sasori_crawler exploration method
 tests/test_sasori_provider.py # pure unit tests for CrawlerProvider / SasoriProvider availability, loopback gate, and completeness
 tests/test_ui_workspace_ux.py # synthetic workspace UX and state contract tests (no browser, no network, no scan)

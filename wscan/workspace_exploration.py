@@ -33,6 +33,7 @@ from wscan.passive_observation import ObservationConfig, PassiveObservationPipel
 from wscan.sasori_provider import (
     SasoriProvider,
     check_sasori_availability,
+    is_https_url,
     is_loopback_target_url,
     resolve_sasori_dir,
 )
@@ -88,7 +89,7 @@ EXPLORATION_METHOD_METADATA: dict[str, dict[str, Any]] = {
     "sasori_crawler": {
         "id": "sasori_crawler",
         "label": "Sasori Browser Crawler",
-        "description": "OWASP Sasori 決定論的ブラウザクローラ（クリック・フォーム送信を行うため Phase 3a 制御プロキシ導入まで探索専用では利用不可）。",
+        "description": "OWASP Sasori 決定論的ブラウザクローラ（全通信をローカル制御プロキシ経由で強制し、GET/HEAD/OPTIONS のみ許可・本文付き/Upgrade/除外 URL/スコープ外/HTTPS は遮断。LLM 不要）。",
         "deterministic": True,
         "requires_llm": False,
         "zero_additional_tx": False,
@@ -208,9 +209,24 @@ _SASORI_UNAVAILABLE_MESSAGES: dict[str, str] = {
     "sasori_binary_missing": "利用不可: Sasori が未導入、または実行ファイルが見つかりません。",
     "unsupported_version": "利用不可: Sasori の版（SHA）が確認できないか固定版と一致しません。",
     "node_missing": "利用不可: Node.js 実行環境が見つかりません。",
-    "non_loopback_scope_unsupported": "利用不可: Phase 2 では loopback（127.0.0.1 / localhost）以外のスコープはサポートしていません。",
-    "control_proxy_required": "利用不可: Sasori はクリックやフォーム送信を行うため、Phase 3a の制御プロキシ（メソッド遮断・除外 URL 強制）導入まで探索方式として利用できません。",
+    "https_target_unsupported": "利用不可: HTTPS の対象は TLS 復号が未実装のため利用できません。",
+    "non_loopback_scope_unsupported": "利用不可: loopback（127.0.0.1 / localhost）以外のスコープはサポートしていません。",
+    "control_proxy_required": "利用不可: Sasori の制御プロキシが利用できないため探索方式として利用できません。",
 }
+
+
+def _scope_has_https_url(scope_policy: ScopePolicy | None) -> bool:
+    if scope_policy is None:
+        return False
+    urls = (
+        list(scope_policy.target_urls or ())
+        + list(scope_policy.access_urls or ())
+        + list(getattr(scope_policy, "allowed_external_origins", ()) or ())
+    )
+    login_url = str(getattr(scope_policy, "login_url", "") or "").strip()
+    if login_url:
+        urls.append(login_url)
+    return any(is_https_url(u) for u in urls)
 
 
 def _scope_urls_all_loopback(scope_policy: ScopePolicy | None) -> bool:
@@ -236,7 +252,7 @@ def evaluate_exploration_methods(
     sasori_crawl_enabled: bool = False,
     sasori_dir: str = "",
     sasori_node_executable: str | None = None,
-    sasori_control_proxy_available: bool = False,
+    sasori_control_proxy_available: bool = True,
 ) -> list[dict[str, Any]]:
     """探索専用プロファイルの 5 方式それぞれの利用可否と使えない理由を返す（純粋関数）。"""
     gov = evaluate_llm_governance(llm_cfg)
@@ -295,7 +311,12 @@ def evaluate_exploration_methods(
                     status = "unavailable"
                     reason_code = "non_loopback_scope_unsupported"
                     reason = _SASORI_UNAVAILABLE_MESSAGES["non_loopback_scope_unsupported"]
-                elif not sasori_control_proxy_available or bool(getattr(scope_policy, "exclude_urls", ())):
+                elif _scope_has_https_url(scope_policy):
+                    available = False
+                    status = "unavailable"
+                    reason_code = "https_target_unsupported"
+                    reason = _SASORI_UNAVAILABLE_MESSAGES["https_target_unsupported"]
+                elif not sasori_control_proxy_available:
                     available = False
                     status = "unavailable"
                     reason_code = "control_proxy_required"
@@ -373,8 +394,8 @@ def build_exploration_preflight_summary(
                 "手動観測のみ（受動記録・対象への追加通信ゼロ）"
                 if manual_only
                 else (
-                    "許可範囲内の読取専用探索（GET/HEAD/OPTIONS・能動スキャナおよび状態変更操作は禁止。"
-                    "Sasori はクリックやフォーム送信を行うため、Phase 3a の制御プロキシ導入まで探索方式として利用不可）"
+                    "許可範囲内の読取専用探索（GET/HEAD/OPTIONS のみ許可・能動スキャナおよび状態変更操作は禁止。"
+                    "Sasori の全通信はローカル制御プロキシを通し、本文付き・WebSocket/Upgrade・除外 URL・スコープ外・HTTPS を送信前に遮断します）"
                     if "sasori_crawler" in methods
                     else "許可範囲内の読取専用探索（GET/HEAD/OPTIONS・能動スキャナおよび状態変更操作は禁止）"
                 )
@@ -530,7 +551,7 @@ class WorkspaceExplorationManager:
         sasori_dir: str = "",
         sasori_required: bool = False,
         sasori_node_executable: str | None = None,
-        sasori_control_proxy_available: bool = False,
+        sasori_control_proxy_available: bool = True,
         sasori_provider_factory: Any = None,
     ) -> dict[str, Any]:
         safe_aid = safe_assessment_id(assessment_id)
@@ -739,7 +760,7 @@ class WorkspaceExplorationManager:
         sasori_dir: str = "",
         sasori_required: bool = False,
         sasori_node_executable: str | None = None,
-        sasori_control_proxy_available: bool = False,
+        sasori_control_proxy_available: bool = True,
         sasori_provider_factory: Any = None,
     ) -> None:
         """探索専用プロファイル境界（EXPLORATION_ONLY）下で SasoriProvider を実行する。"""
@@ -789,8 +810,17 @@ class WorkspaceExplorationManager:
                 })
                 return
 
-            # Phase 3a 制御プロキシ導入前は本番経路を fail-closed にする（exclude_urls 設定時も同様）
-            if not sasori_control_proxy_available or bool(getattr(scope_policy, "exclude_urls", ())):
+            if _scope_has_https_url(scope_policy):
+                self._update_sasori_state_if_current(principal, assessment_id, run_id, {
+                    "state": "failed",
+                    "stopped_at": time.time(),
+                    "completeness": "partial",
+                    "completeness_reasons": ["https_target_unsupported"],
+                    "last_reason": "https_target_unsupported",
+                })
+                return
+
+            if not sasori_control_proxy_available:
                 self._update_sasori_state_if_current(principal, assessment_id, run_id, {
                     "state": "failed",
                     "stopped_at": time.time(),
@@ -822,6 +852,9 @@ class WorkspaceExplorationManager:
                 "node_executable": sasori_node_executable,
                 "permission_boundary": boundary,
                 "controller": controller,
+                "scope_policy": scope_policy,
+                "allowed_methods": tuple(sorted(SAFE_READ_ONLY_HTTP_METHODS)),
+                "allow_request_body": False,
             }
             if callable(sasori_provider_factory):
                 provider = sasori_provider_factory(**provider_kwargs)

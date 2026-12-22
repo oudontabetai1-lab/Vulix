@@ -567,7 +567,7 @@ python3 main.py scan URL [URL ...] [options]
 | `--logged-in-marker TEXT` | `--login-success` を流用 | 認証済み判定文字列 |
 | `--spa-crawl` | `false` | SPA を検査（動的ルート探索＋描画確定待ち＋観測した GET API/XHR を攻撃対象化） |
 | `--no-auto-spa` | SPA 自動有効化有効 | フレームワーク固有マーカー検出時の SPA クロール自動有効化を無効化（明示 `--spa-crawl` は優先） |
-| `--sasori-crawl` | `features.sasori_crawl` (`false`) | 任意の OWASP Sasori ブラウザクローラ Provider を有効化（既定 OFF・Phase 2 は loopback 限定） |
+| `--sasori-crawl` | `features.sasori_crawl` (`false`) | 任意の OWASP Sasori ブラウザクローラ Provider を有効化（既定 OFF・ローカル制御プロキシ経由で HTTP loopback 対象を探索。HTTPS 対象は TLS 復号未実装のため `https_target_unsupported` で利用不可） |
 | `--sasori-required` | `browser.sasori_required` (`false`) | Sasori 利用不可・クラッシュ・タイムアウト時に既存 BFS へフォールバックせず中断扱いにする |
 | `--previous-scan DIR` | なし | 前回 `evidence.json` と差分比較 |
 | `--passive-observation` | `features.passive_observation` (`false`) | 設定スコープに対する常時受動観測パイプラインを有効化（追加通信なし） |
@@ -873,7 +873,7 @@ llm:
 | `features.agent_experience_memory` | bool | `false` | `agent --experience-memory` / 「Agent 経験記憶」 |
 | `features.agent_grounding_tools` | bool | `true` | `agent --grounding-tools/--no-grounding-tools` / 「Agent 決定論確認ツール」 |
 | `features.exploration_only_profile` | bool | `false` | `agent --exploration-only-profile` / 「探索専用/Advisor 権限境界」（opt-in） |
-| `features.sasori_crawl` | bool | `false` | `--sasori-crawl` / ダッシュボード「Sasori ブラウザクロール」・探索方式 `sasori_crawler`（現在は利用不可・任意・MIT License `Copyright (c) 2024 Karthik UJ`） |
+| `features.sasori_crawl` | bool | `false` | `--sasori-crawl` / ダッシュボード「Sasori ブラウザクロール」・探索方式 `sasori_crawler`（任意・MIT License `Copyright (c) 2024 Karthik UJ`）。ローカル制御プロキシ経由で `GET`/`HEAD`/`OPTIONS`・除外 URL・スコープを強制し、HTTPS 対象は TLS 復号未実装のため `https_target_unsupported` で利用不可 |
 
 ### `workspace` / `assessment_memory`
 

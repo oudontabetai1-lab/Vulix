@@ -244,7 +244,9 @@ def test_sasori_lifecycle_complete_relative_dir_and_env_isolation(tmp_path: Path
     assert result.node_count == 1
     meta = _assert_no_orphans_and_workdir_cleaned(state_file, state_base)
     assert meta["host"] == "127.0.0.1"
-    assert meta["payload"]["browser"]["proxy"]["enabled"] is False
+    assert meta["payload"]["browser"]["proxy"]["enabled"] is True
+    assert meta["payload"]["browser"]["proxy"]["host"] == "127.0.0.1"
+    assert int(meta["payload"]["browser"]["proxy"]["port"]) > 0
     assert "OPENAI_API_KEY" not in meta["env_keys"]
     assert "WSCAN_AUTH_TOKEN" not in meta["env_keys"]
 

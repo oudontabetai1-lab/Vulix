@@ -165,7 +165,7 @@ def test_sasori_crawler_availability_reason_order_and_control_proxy_gate(tmp_pat
         assert r5["sasori_crawler"]["reason_code"] == "non_loopback_scope_unsupported"
         assert str(valid_dir) not in json.dumps(r5["sasori_crawler"], ensure_ascii=False)
 
-    # 6. 本番既定（制御プロキシ未導入）-> control_proxy_required (H1)
+    # 6. 制御プロキシが無効化された場合のみ -> control_proxy_required
     r6 = _by_id(
         evaluate_exploration_methods(
             exploration_only_enabled=True,
@@ -173,13 +173,29 @@ def test_sasori_crawler_availability_reason_order_and_control_proxy_gate(tmp_pat
             sasori_crawl_enabled=True,
             sasori_dir=str(valid_dir),
             sasori_node_executable=str(fake_node),
+            sasori_control_proxy_available=False,
         )
     )
     assert not r6["sasori_crawler"]["available"]
     assert r6["sasori_crawler"]["reason_code"] == "control_proxy_required"
     assert str(valid_dir) not in json.dumps(r6["sasori_crawler"], ensure_ascii=False)
 
-    # 7. exclude_urls 設定時も control_proxy_required (H2)
+    # 7. HTTPS の loopback 対象 -> https_target_unsupported
+    https_loopback_scope = ScopePolicy(target_urls=("https://127.0.0.1:8443/",))
+    r_https = _by_id(
+        evaluate_exploration_methods(
+            exploration_only_enabled=True,
+            scope_policy=https_loopback_scope,
+            sasori_crawl_enabled=True,
+            sasori_dir=str(valid_dir),
+            sasori_node_executable=str(fake_node),
+        )
+    )
+    assert not r_https["sasori_crawler"]["available"]
+    assert r_https["sasori_crawler"]["reason_code"] == "https_target_unsupported"
+    assert "TLS 復号が未実装" in r_https["sasori_crawler"]["reason"]
+
+    # 8. 制御プロキシあり（既定）+ loopback + exclude_urls あり -> available
     r7 = _by_id(
         evaluate_exploration_methods(
             exploration_only_enabled=True,
@@ -187,13 +203,12 @@ def test_sasori_crawler_availability_reason_order_and_control_proxy_gate(tmp_pat
             sasori_crawl_enabled=True,
             sasori_dir=str(valid_dir),
             sasori_node_executable=str(fake_node),
-            sasori_control_proxy_available=True,
         )
     )
-    assert not r7["sasori_crawler"]["available"]
-    assert r7["sasori_crawler"]["reason_code"] == "control_proxy_required"
+    assert r7["sasori_crawler"]["available"] is True
+    assert r7["sasori_crawler"]["reason_code"] == ""
 
-    # 8. 制御プロキシあり + loopback + exclude_urls なし -> available
+    # 9. 制御プロキシあり + loopback + LLM 無効 -> available
     r8 = _by_id(
         evaluate_exploration_methods(
             llm_cfg={"provider": "none", "send_policy": "disabled"},
@@ -202,7 +217,6 @@ def test_sasori_crawler_availability_reason_order_and_control_proxy_gate(tmp_pat
             sasori_crawl_enabled=True,
             sasori_dir=str(valid_dir),
             sasori_node_executable=str(fake_node),
-            sasori_control_proxy_available=True,
         )
     )
     assert r8["sasori_crawler"]["available"] is True
@@ -216,7 +230,7 @@ def test_production_path_fail_closed_and_provider_construction_contract(monkeypa
         target_urls=("http://127.0.0.1:8000/", "http://127.0.0.1:8000/page2"),
     )
 
-    # 1. 本番既定（sasori_control_proxy_available=False）では起動しない
+    # 1. sasori_control_proxy_available=False では起動しない
     mgr = WorkspaceExplorationManager()
     called = []
 
@@ -235,6 +249,7 @@ def test_production_path_fail_closed_and_provider_construction_contract(monkeypa
             budget=DEFAULT_EXPLORATION_BUDGET,
             exploration_only_enabled=True,
             sasori_crawl_enabled=True,
+            sasori_control_proxy_available=False,
         )
     )
     st0 = mgr.get_method_states("p0", "default")["sasori_crawler"]

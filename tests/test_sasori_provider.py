@@ -220,10 +220,16 @@ def test_build_sasori_scan_payload_exact_upstream_keys():
         "elements",
         "maxChildren",
         "maxDepth",
+        "authentication",
         "includeRegexes",
         "excludeRegexes",
         "recordCrawlGraph",
+        "sitemap",
     }
+    assert crawler["authentication"]["basicAuth"]["enabled"] is False
+    assert crawler["authentication"]["recorderAuth"]["enabled"] is False
+    assert crawler["authentication"]["sessionCheck"]["enabled"] is False
+    assert crawler["sitemap"] == {"enabled": False}
     assert crawler["entryPoint"] == "http://127.0.0.1:8080/home"
     assert 1000 <= crawler["eventTimeout"] <= 300_000
     assert 1000 <= crawler["navigationTimeout"] <= 300_000

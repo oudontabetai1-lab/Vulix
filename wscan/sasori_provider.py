@@ -24,7 +24,7 @@ import socket
 import subprocess
 import tempfile
 import time
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 from urllib.parse import urlsplit
 import uuid
 import weakref
@@ -38,7 +38,9 @@ from .crawler_provider import (
     evaluate_provider_completeness,
 )
 from .intervention import AbortScan, ScanController
-from .permission_boundary import PermissionBoundary
+from .permission_boundary import PermissionBoundary, SAFE_READ_ONLY_HTTP_METHODS
+from .runtime_scope_guard import ScopePolicy
+from .sasori_control_proxy import ControlProxyPolicy, SasoriControlProxy
 from .state_paths import INSTALL_ROOT, default_state_dir
 
 SASORI_PROVIDER_NAME = "sasori"
@@ -168,6 +170,17 @@ def is_loopback_target_url(url: str) -> bool:
     return host in _LOOPBACK_HOSTS
 
 
+def is_https_url(url: str) -> bool:
+    """URL のスキームが ``https`` かどうかを返す（TLS 復号未実装の fail-closed 判定用）。"""
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    try:
+        return urlsplit(raw).scheme.lower() == "https"
+    except ValueError:
+        return False
+
+
 def build_phase2_include_regex(entry_url: str) -> str:
     """Phase 2 用の entry origin 固定 regex を生成する（既定ポート :80 / :443 も正規化）。"""
     if not is_loopback_target_url(entry_url):
@@ -184,6 +197,44 @@ def build_phase2_include_regex(entry_url: str) -> str:
     return f"^{re.escape(origin)}(?:[/?#]|$)"
 
 
+def build_phase3a_exclude_regexes(exclude_urls: Sequence[str]) -> list[str]:
+    """第 1 層（defense-in-depth）として ``exclude_urls`` を Sasori ``excludeRegexes`` へ変換する。
+
+    正典の強制判定は第 2 層（``SasoriControlProxy`` の ``decide``）が担う。
+    """
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in exclude_urls or ():
+        pat = str(raw or "").strip().replace("＊", "*")
+        if not pat:
+            continue
+        low = pat.lower()
+        is_full = low.startswith(("http://", "https://"))
+        if "*" in pat:
+            escaped = ".*".join(re.escape(part) for part in pat.split("*"))
+            if is_full:
+                rx = f"^{escaped}"
+            elif pat.startswith("/"):
+                rx = f"^https?://[^/?#]+{escaped}"
+            else:
+                rx = escaped
+        else:
+            trimmed = pat.rstrip("/")
+            if is_full:
+                rx = f"^{re.escape(trimmed)}(?:[/?#]|$)"
+            elif pat.startswith("/"):
+                if not trimmed:
+                    rx = r"^https?://[^/?#]+(?:/|$)"
+                else:
+                    rx = f"^https?://[^/?#]+{re.escape(trimmed)}(?:[/?#]|$)"
+            else:
+                rx = re.escape(pat)
+        if rx not in seen:
+            seen.add(rx)
+            result.append(rx)
+    return result
+
+
 def build_sasori_scan_payload(
     entry_url: str,
     *,
@@ -195,19 +246,24 @@ def build_sasori_scan_payload(
     navigation_timeout_ms: int = 30_000,
     event_wait_ms: int = 500,
     max_children: int = 100,
+    proxy_host: str = "",
+    proxy_port: int = 0,
+    include_regexes: Optional[Sequence[str]] = None,
+    exclude_regexes: Optional[Sequence[str]] = None,
 ) -> dict[str, Any]:
     """上流 ``configModel.ts`` 必須キーを満たす ``POST /api/v1/scans`` ペイロードを構築する。"""
     if not is_loopback_target_url(entry_url):
         raise ValueError("non_loopback_target_rejected")
-    include_regex = build_phase2_include_regex(entry_url)
+    include_list = list(include_regexes) if include_regexes else [build_phase2_include_regex(entry_url)]
+    proxy_enabled = bool(str(proxy_host or "").strip() and int(proxy_port or 0) > 0)
     return {
         "browser": {
             "headless": bool(headless),
             "maximize": False,
             "proxy": {
-                "enabled": False,
-                "host": "",
-                "port": 0,
+                "enabled": proxy_enabled,
+                "host": str(proxy_host).strip() if proxy_enabled else "",
+                "port": int(proxy_port) if proxy_enabled else 0,
             },
             "instances": 1,
         },
@@ -220,9 +276,15 @@ def build_sasori_scan_payload(
             "elements": list(_DEFAULT_CRAWLER_ELEMENTS),
             "maxChildren": max(0, min(1000, int(max_children))),
             "maxDepth": max(1, min(100, int(max_depth))),
-            "includeRegexes": [include_regex],
-            "excludeRegexes": [],
+            "authentication": {
+                "basicAuth": {"enabled": False, "username": "", "password": ""},
+                "recorderAuth": {"enabled": False, "pptrRecording": ""},
+                "sessionCheck": {"enabled": False},
+            },
+            "includeRegexes": include_list,
+            "excludeRegexes": list(exclude_regexes or []),
             "recordCrawlGraph": bool(record_crawl_graph),
+            "sitemap": {"enabled": False},
         },
     }
 
@@ -560,6 +622,10 @@ class SasoriProvider:
         state_base_dir: Optional[Path] = None,
         concurrency_semaphore: Optional[asyncio.Semaphore] = None,
         extra_env: Optional[Mapping[str, str]] = None,
+        scope_policy: Optional[ScopePolicy] = None,
+        allowed_methods: Optional[Sequence[str]] = None,
+        allow_request_body: bool = False,
+        control_proxy_factory: Any = None,
     ) -> None:
         self.feature_enabled = bool(feature_enabled)
         raw_dir = str(sasori_dir or "").strip()
@@ -577,6 +643,15 @@ class SasoriProvider:
         self.state_base_dir = state_base_dir
         self._sem = concurrency_semaphore or _SASORI_CONCURRENCY_SEM
         self._extra_env = dict(extra_env) if extra_env else None
+        self.scope_policy = scope_policy
+        self.allowed_methods = (
+            tuple(str(m).strip().upper() for m in allowed_methods if str(m).strip())
+            if allowed_methods is not None
+            else tuple(sorted(SAFE_READ_ONLY_HTTP_METHODS))
+        )
+        self.allow_request_body = bool(allow_request_body)
+        self._control_proxy_factory = control_proxy_factory
+        self._control_proxy: Optional[SasoriControlProxy] = None
 
         self.state = CrawlerProviderState.UNAVAILABLE
         self._proc: Optional[asyncio.subprocess.Process] = None
@@ -890,6 +965,8 @@ class SasoriProvider:
         )
         fallback = ""
         final_notes = list(notes)
+        if self._control_proxy is not None:
+            final_notes.extend(self._control_proxy.wave_errors())
         if self._ps_error:
             final_notes.append(f"sasori_process_tracking_unavailable:{self._ps_error}")
         provisional = CrawlerRunResult(
@@ -972,6 +1049,22 @@ class SasoriProvider:
                 notes=("sasori_rejected:non_loopback_target_rejected",),
             )
 
+        if is_https_url(entry_url) or (
+            self.scope_policy is not None
+            and any(
+                is_https_url(u)
+                for u in (
+                    *(self.scope_policy.target_urls or ()),
+                    *(self.scope_policy.access_urls or ()),
+                )
+            )
+        ):
+            return self._result(
+                state=CrawlerProviderState.UNAVAILABLE,
+                reason="https_target_unsupported",
+                notes=("sasori_unavailable:https_target_unsupported",),
+            )
+
         if self.controller is not None and self.controller.abort_requested():
             return self._result(
                 state=CrawlerProviderState.CANCELLED,
@@ -986,12 +1079,42 @@ class SasoriProvider:
             self.state = CrawlerProviderState.STARTING
             _ACTIVE_PROVIDERS.add(self)
             try:
+                proxy_policy = ControlProxyPolicy.from_scope(
+                    entry_url=entry_url,
+                    scope_policy=self.scope_policy,
+                    allowed_methods=self.allowed_methods,
+                    allow_request_body=self.allow_request_body,
+                    allow_https=False,
+                )
+                if callable(self._control_proxy_factory):
+                    proxy = self._control_proxy_factory(proxy_policy)
+                else:
+                    proxy = SasoriControlProxy(proxy_policy)
+                self._control_proxy = proxy
+                proxy_host, proxy_port = await proxy.start()
+
+                include_candidates: list[str] = [entry_url]
+                if self.scope_policy is not None:
+                    for u in (*(self.scope_policy.target_urls or ()), *(self.scope_policy.access_urls or ())):
+                        if is_loopback_target_url(u) and not is_https_url(u):
+                            include_candidates.append(u)
+                include_regexes = list(dict.fromkeys(
+                    build_phase2_include_regex(u) for u in include_candidates
+                ))
+                exclude_regexes = build_phase3a_exclude_regexes(
+                    self.scope_policy.exclude_urls if self.scope_policy is not None else ()
+                )
+
                 payload = build_sasori_scan_payload(
                     entry_url,
                     max_depth=max_depth,
                     max_duration_ms=int(max_duration_s * 1000),
                     record_crawl_graph=record_crawl_graph,
                     headless=headless,
+                    proxy_host=proxy_host,
+                    proxy_port=proxy_port,
+                    include_regexes=include_regexes,
+                    exclude_regexes=exclude_regexes,
                 )
                 self._workdir = self._create_workdir()
                 self._port = _pick_ephemeral_port(SASORI_BIND_HOST)
@@ -1029,6 +1152,17 @@ class SasoriProvider:
                         notes=(f"sasori_start_failed:{reason}",),
                     )
 
+                if not proxy.is_alive():
+                    proxy_reason = proxy.failure_reason or "control_proxy_crashed"
+                    return self._result(
+                        state=CrawlerProviderState.FAILED,
+                        reason="control_proxy_crashed",
+                        elapsed_seconds=time.monotonic() - started_at,
+                        scan_gaps=("control_proxy_crashed",),
+                        record_crawl_graph=record_crawl_graph,
+                        notes=(f"sasori_failed:control_proxy_crashed:{proxy_reason}",),
+                    )
+
                 record = await self._client.start_scan(payload)
                 scan_id = str(record.get("id") or record.get("scanId") or "").strip()
                 if not scan_id:
@@ -1046,6 +1180,17 @@ class SasoriProvider:
                 watchdog_deadline = started_at + max_duration_s + self.watchdog_grace_seconds
                 while True:
                     await self._track_descendants_async()
+                    if not proxy.is_alive():
+                        proxy_reason = proxy.failure_reason or "control_proxy_crashed"
+                        return self._result(
+                            state=CrawlerProviderState.FAILED,
+                            reason="control_proxy_crashed",
+                            scan_id=scan_id,
+                            elapsed_seconds=time.monotonic() - started_at,
+                            scan_gaps=("control_proxy_crashed",),
+                            record_crawl_graph=record_crawl_graph,
+                            notes=(f"sasori_failed:control_proxy_crashed:{proxy_reason}",),
+                        )
                     if self.controller is not None:
                         try:
                             await self.controller.wait_if_paused_or_abort()
@@ -1205,3 +1350,12 @@ class SasoriProvider:
                 except asyncio.CancelledError:
                     self._force_cleanup_sync()
                     raise
+                finally:
+                    if self._control_proxy is not None:
+                        try:
+                            await self._control_proxy.stop()
+                        except asyncio.CancelledError:
+                            self._control_proxy.force_close_sync()
+                            raise
+                        finally:
+                            self._control_proxy = None
