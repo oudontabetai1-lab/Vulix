@@ -873,7 +873,7 @@ llm:
 | `features.agent_experience_memory` | bool | `false` | `agent --experience-memory` / 「Agent 経験記憶」 |
 | `features.agent_grounding_tools` | bool | `true` | `agent --grounding-tools/--no-grounding-tools` / 「Agent 決定論確認ツール」 |
 | `features.exploration_only_profile` | bool | `false` | `agent --exploration-only-profile` / 「探索専用/Advisor 権限境界」（opt-in） |
-| `features.sasori_crawl` | bool | `false` | `--sasori-crawl` / ダッシュボード「Sasori ブラウザクロール」（任意・MIT License `Copyright (c) 2024 Karthik UJ`） |
+| `features.sasori_crawl` | bool | `false` | `--sasori-crawl` / ダッシュボード「Sasori ブラウザクロール」・探索方式 `sasori_crawler`（任意・MIT License `Copyright (c) 2024 Karthik UJ`） |
 
 ### `workspace` / `assessment_memory`
 

@@ -241,6 +241,18 @@ def _exploration_flag_enabled(server: Any) -> bool:
     return bool(isinstance(toggles, dict) and toggles.get("exploration_only_profile", False))
 
 
+def _sasori_crawl_flag_enabled(server: Any) -> bool:
+    defaults = getattr(server, "default_scan_cfg", None) or {}
+    toggles = defaults.get("toggles") if isinstance(defaults, dict) else {}
+    return bool(isinstance(toggles, dict) and toggles.get("sasori_crawl", False))
+
+
+def _sasori_required_flag_enabled(server: Any) -> bool:
+    defaults = getattr(server, "default_scan_cfg", None) or {}
+    toggles = defaults.get("toggles") if isinstance(defaults, dict) else {}
+    return bool(isinstance(toggles, dict) and toggles.get("sasori_required", False))
+
+
 def _store_for(server: Any) -> AssessmentWorkspaceStore:
     store = getattr(server, "_workspace_store", None)
     if store is None:
@@ -1182,12 +1194,17 @@ def register_workspace_routes(app: Any, server: Any) -> None:
             manual_session_active=manual_active,
             storage_state_path=storage_state_path,
         )
+        from wscan.sasori_provider import resolve_sasori_dir
+        sasori_enabled = _sasori_crawl_flag_enabled(server)
+        sasori_dir = resolve_sasori_dir(getattr(server, "_sasori_operator_cfg", None))
         method_evals = evaluate_exploration_methods(
             llm_cfg=llm_cfg,
             exploration_only_enabled=exp_enabled,
             scope_policy=scope_policy,
             auth_session=auth_session,
             browser_runtime_available=True,
+            sasori_crawl_enabled=sasori_enabled,
+            sasori_dir=sasori_dir,
         )
         mgr = _exploration_manager_for(server)
         runtime_states = mgr.get_method_states(principal, assessment_id)
@@ -1200,6 +1217,9 @@ def register_workspace_routes(app: Any, server: Any) -> None:
                 "started_at": rt.get("started_at"),
                 "stopped_at": rt.get("stopped_at"),
                 "observed_count": int(rt.get("observed_count", 0) or 0),
+                "completeness": rt.get("completeness", ""),
+                "completeness_reasons": list(rt.get("completeness_reasons") or []),
+                "notes": list(rt.get("notes") or []),
                 "last_reason": rt.get("last_reason", ""),
             })
         eff_budget = budget or normalize_exploration_budget(None)
@@ -1329,6 +1349,7 @@ def register_workspace_routes(app: Any, server: Any) -> None:
             }, status_code=403)
 
         mgr = _exploration_manager_for(server)
+        from wscan.sasori_provider import resolve_sasori_dir
         try:
             run_info = await mgr.start_methods(
                 principal=principal,
@@ -1338,6 +1359,9 @@ def register_workspace_routes(app: Any, server: Any) -> None:
                 scope_policy=scope_policy,
                 budget=budget,
                 exploration_only_enabled=exp_enabled,
+                sasori_crawl_enabled=_sasori_crawl_flag_enabled(server),
+                sasori_dir=resolve_sasori_dir(getattr(server, "_sasori_operator_cfg", None)),
+                sasori_required=_sasori_required_flag_enabled(server),
             )
         except ValueError as exc:
             if str(exc) != "manual_observation_owned_by_another_assessment":

@@ -26,8 +26,16 @@ from typing import Any, Mapping, Sequence
 
 import httpx
 
+from wscan.crawler_provider import CrawlerProviderState
 from wscan.exploration_adapters import BrowserCrawlerAdapter, HttpCrawlerAdapter
+from wscan.intervention import ScanController
 from wscan.passive_observation import ObservationConfig, PassiveObservationPipeline, compact_envelope_for_audit_log
+from wscan.sasori_provider import (
+    SasoriProvider,
+    check_sasori_availability,
+    is_loopback_target_url,
+    resolve_sasori_dir,
+)
 from wscan.permission_boundary import (
     BoundaryBudget,
     DenialReason,
@@ -49,6 +57,7 @@ from wscan.workspace_model import (
 EXPLORATION_METHOD_ORDER: tuple[str, ...] = (
     "http_crawler",
     "browser_crawler",
+    "sasori_crawler",
     "llm_browser_agent",
     "manual_observation",
 )
@@ -69,6 +78,17 @@ EXPLORATION_METHOD_METADATA: dict[str, dict[str, Any]] = {
         "id": "browser_crawler",
         "label": "決定論的 Browser Crawler",
         "description": "許可範囲をブラウザで決定論的に巡回し、画面遷移・DOM 構造を観測（LLM 不要）。",
+        "deterministic": True,
+        "requires_llm": False,
+        "zero_additional_tx": False,
+        "requires_exploration_flag": True,
+        "requires_scope": True,
+        "requires_authenticated_session": False,
+    },
+    "sasori_crawler": {
+        "id": "sasori_crawler",
+        "label": "Sasori Browser Crawler",
+        "description": "OWASP Sasori 決定論的ブラウザクローラ（任意・LLM 不要・Phase 2 は loopback 限定）。",
         "deterministic": True,
         "requires_llm": False,
         "zero_additional_tx": False,
@@ -183,6 +203,22 @@ def summarize_auth_session_status(
     }
 
 
+_SASORI_UNAVAILABLE_MESSAGES: dict[str, str] = {
+    "feature_disabled": "利用不可: features.sasori_crawl が無効です。",
+    "sasori_binary_missing": "利用不可: Sasori が未導入、または実行ファイルが見つかりません。",
+    "unsupported_version": "利用不可: Sasori の版（SHA）が確認できないか固定版と一致しません。",
+    "node_missing": "利用不可: Node.js 実行環境が見つかりません。",
+    "non_loopback_scope_unsupported": "利用不可: Phase 2 では loopback（127.0.0.1 / localhost）以外のスコープはサポートしていません。",
+}
+
+
+def _scope_urls_all_loopback(scope_policy: ScopePolicy | None) -> bool:
+    if scope_policy is None or not scope_policy.is_configured:
+        return False
+    urls = list(scope_policy.target_urls or ()) + list(scope_policy.access_urls or ())
+    return bool(urls) and all(is_loopback_target_url(u) for u in urls)
+
+
 def evaluate_exploration_methods(
     *,
     llm_cfg: Mapping[str, Any] | None = None,
@@ -190,8 +226,11 @@ def evaluate_exploration_methods(
     scope_policy: ScopePolicy | None = None,
     auth_session: Mapping[str, Any] | None = None,
     browser_runtime_available: bool = True,
+    sasori_crawl_enabled: bool = False,
+    sasori_dir: str = "",
+    sasori_node_executable: str | None = None,
 ) -> list[dict[str, Any]]:
-    """探索専用プロファイルの 4 方式それぞれの利用可否と使えない理由を返す（純粋関数）。"""
+    """探索専用プロファイルの 5 方式それぞれの利用可否と使えない理由を返す（純粋関数）。"""
     gov = evaluate_llm_governance(llm_cfg)
     scope_ok = bool(scope_policy is not None and scope_policy.is_configured)
     auth_ready = bool((auth_session or {}).get("authenticated_session_ready", False))
@@ -229,6 +268,25 @@ def evaluate_exploration_methods(
                 status = "insufficient_permission"
                 reason_code = "invalid_selected_session"
                 reason = "権限不足: 選択済み認証セッションを検証できません。設定を確認してください。"
+            elif method_id == "sasori_crawler":
+                sasori_avail = check_sasori_availability(
+                    feature_enabled=sasori_crawl_enabled,
+                    sasori_dir=sasori_dir,
+                    node_executable=sasori_node_executable,
+                )
+                if not sasori_avail.available:
+                    available = False
+                    status = "unavailable"
+                    reason_code = sasori_avail.reason
+                    reason = _SASORI_UNAVAILABLE_MESSAGES.get(
+                        sasori_avail.reason,
+                        f"利用不可: Sasori Provider を利用できません（{sasori_avail.reason}）。",
+                    )
+                elif not _scope_urls_all_loopback(scope_policy):
+                    available = False
+                    status = "unavailable"
+                    reason_code = "non_loopback_scope_unsupported"
+                    reason = _SASORI_UNAVAILABLE_MESSAGES["non_loopback_scope_unsupported"]
             elif method_id == "llm_browser_agent":
                 if not gov["llm_enabled"]:
                     available = False
@@ -335,6 +393,7 @@ class WorkspaceExplorationManager:
         self._lock = threading.Lock()
         self._runs: dict[tuple[str, str], dict[str, Any]] = {}
         self._tasks: dict[tuple[str, str, str], asyncio.Task[Any]] = {}
+        self._sasori_controllers: dict[tuple[str, str], ScanController] = {}
         self._observations: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self._projected: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self._manual_sources: dict[tuple[str, str], list[tuple[Any, Any]]] = {}
@@ -443,6 +502,11 @@ class WorkspaceExplorationManager:
         scope_policy: ScopePolicy | None,
         budget: Mapping[str, int],
         exploration_only_enabled: bool,
+        sasori_crawl_enabled: bool = False,
+        sasori_dir: str = "",
+        sasori_required: bool = False,
+        sasori_node_executable: str | None = None,
+        sasori_provider_factory: Any = None,
     ) -> dict[str, Any]:
         safe_aid = safe_assessment_id(assessment_id)
         if "manual_observation" in methods and self.manual_observation_conflict(principal, safe_aid):
@@ -515,6 +579,23 @@ class WorkspaceExplorationManager:
                         scope_policy=scope_policy,
                         budget=budget,
                         exploration_only_enabled=exploration_only_enabled,
+                    )
+                )
+                self._tasks[task_key] = task
+            elif mid == "sasori_crawler":
+                task = asyncio.create_task(
+                    self._run_sasori_crawler(
+                        principal=principal,
+                        assessment_id=safe_aid,
+                        scan_id=scan_id,
+                        scope_policy=scope_policy,
+                        budget=budget,
+                        exploration_only_enabled=exploration_only_enabled,
+                        sasori_crawl_enabled=sasori_crawl_enabled,
+                        sasori_dir=sasori_dir,
+                        sasori_required=sasori_required,
+                        sasori_node_executable=sasori_node_executable,
+                        sasori_provider_factory=sasori_provider_factory,
                     )
                 )
                 self._tasks[task_key] = task
@@ -600,6 +681,157 @@ class WorkspaceExplorationManager:
     async def _run_browser_crawler_safe(self, **kwargs):
         await self._run_http_crawler(method="browser_crawler", **kwargs)
 
+    async def _run_sasori_crawler(
+        self,
+        *,
+        principal: str,
+        assessment_id: str,
+        scan_id: str,
+        scope_policy: ScopePolicy | None,
+        budget: Mapping[str, int],
+        exploration_only_enabled: bool,
+        sasori_crawl_enabled: bool = False,
+        sasori_dir: str = "",
+        sasori_required: bool = False,
+        sasori_node_executable: str | None = None,
+        sasori_provider_factory: Any = None,
+    ) -> None:
+        """探索専用プロファイル境界（EXPLORATION_ONLY）下で SasoriProvider を実行する。"""
+        ctrl_key = (principal, assessment_id)
+        controller = ScanController()
+        self._sasori_controllers[ctrl_key] = controller
+        try:
+            if scope_policy is None or not scope_policy.is_configured:
+                with self._lock:
+                    self._bucket_locked(principal, assessment_id)["methods"]["sasori_crawler"].update(
+                        state="failed",
+                        stopped_at=time.time(),
+                        completeness="partial",
+                        completeness_reasons=["unconfigured_scope"],
+                        last_reason="unconfigured_scope",
+                    )
+                return
+
+            boundary = PermissionBoundary(
+                ExecutionProfile.EXPLORATION_ONLY,
+                scope_policy=scope_policy,
+                feature_enabled=exploration_only_enabled,
+                budget=BoundaryBudget(
+                    max_steps=budget["max_steps"],
+                    max_requests=budget["max_requests"],
+                    max_concurrent_workers=budget["max_concurrency"],
+                ),
+            )
+            launch_decision = boundary.check_launch()
+            if launch_decision.denied:
+                with self._lock:
+                    self._bucket_locked(principal, assessment_id)["methods"]["sasori_crawler"].update(
+                        state="failed",
+                        stopped_at=time.time(),
+                        completeness="partial",
+                        completeness_reasons=[launch_decision.reason_code],
+                        last_reason=launch_decision.reason_code,
+                    )
+                return
+
+            if not _scope_urls_all_loopback(scope_policy):
+                with self._lock:
+                    self._bucket_locked(principal, assessment_id)["methods"]["sasori_crawler"].update(
+                        state="failed",
+                        stopped_at=time.time(),
+                        completeness="partial",
+                        completeness_reasons=["non_loopback_scope_unsupported"],
+                        last_reason="non_loopback_scope_unsupported",
+                    )
+                return
+
+            seeds = list(scope_policy.target_urls or scope_policy.access_urls)
+            entry_url = seeds[0]
+            resolved_dir = sasori_dir or resolve_sasori_dir(
+                getattr(self.server, "_sasori_operator_cfg", None) if self.server is not None else None
+            )
+            max_concurrency = max(1, min(int(budget.get("max_concurrency", 1)), MAX_BUDGET_CONCURRENCY))
+            max_duration = max(5, min(int(budget.get("max_duration_seconds", DEFAULT_EXPLORATION_BUDGET["max_duration_seconds"])), MAX_BUDGET_DURATION_SECONDS))
+
+            if callable(sasori_provider_factory):
+                provider = sasori_provider_factory(
+                    feature_enabled=sasori_crawl_enabled,
+                    sasori_dir=resolved_dir,
+                    sasori_required=sasori_required,
+                    node_executable=sasori_node_executable,
+                    permission_boundary=boundary,
+                    controller=controller,
+                    concurrency_semaphore=asyncio.Semaphore(max_concurrency),
+                )
+            else:
+                provider = SasoriProvider(
+                    feature_enabled=sasori_crawl_enabled,
+                    sasori_dir=resolved_dir,
+                    sasori_required=sasori_required,
+                    node_executable=sasori_node_executable,
+                    permission_boundary=boundary,
+                    controller=controller,
+                    concurrency_semaphore=asyncio.Semaphore(max_concurrency),
+                )
+
+            result = await provider.run(
+                entry_url,
+                max_duration_seconds=float(max_duration),
+                record_crawl_graph=True,
+                headless=True,
+            )
+
+            # 偽の completed を出さないよう、CrawlerProviderState と completeness に厳密に従う
+            if result.state == CrawlerProviderState.COMPLETED and result.completeness == "complete":
+                ui_state = "completed"
+                reason_text = "完了"
+            elif result.state == CrawlerProviderState.PARTIAL:
+                ui_state = "partial"
+                reason_text = result.reason or "partial"
+            elif result.state == CrawlerProviderState.UNKNOWN:
+                ui_state = "unknown"
+                reason_text = result.reason or "empty_scan"
+            elif result.state == CrawlerProviderState.CANCELLED:
+                ui_state = "cancelled"
+                reason_text = result.reason or "ユーザー操作により停止"
+            else:
+                ui_state = "failed"
+                reason_text = result.reason or result.state.value
+
+            with self._lock:
+                self._bucket_locked(principal, assessment_id)["methods"]["sasori_crawler"].update(
+                    state=ui_state,
+                    stopped_at=time.time(),
+                    observed_count=int(result.node_count),
+                    completeness=result.completeness,
+                    completeness_reasons=list(result.completeness_reasons),
+                    fallback_provider=result.fallback_provider,
+                    notes=list(result.notes),
+                    last_reason=reason_text,
+                )
+        except asyncio.CancelledError:
+            with self._lock:
+                self._bucket_locked(principal, assessment_id)["methods"]["sasori_crawler"].update(
+                    state="cancelled",
+                    stopped_at=time.time(),
+                    completeness="partial",
+                    completeness_reasons=["scan_aborted"],
+                    last_reason="ユーザー操作により停止",
+                )
+            raise
+        except Exception as exc:
+            with self._lock:
+                self._bucket_locked(principal, assessment_id)["methods"]["sasori_crawler"].update(
+                    state="failed",
+                    stopped_at=time.time(),
+                    completeness="partial",
+                    completeness_reasons=["scan_error"],
+                    last_reason=type(exc).__name__,
+                )
+        finally:
+            if self._sasori_controllers.get(ctrl_key) is controller:
+                self._sasori_controllers.pop(ctrl_key, None)
+
     async def _run_llm(self, *, principal, assessment_id, scan_id, scope_policy, budget):
         try:
             from wscan.llm_agent_browser import AgentBrowserScanner
@@ -671,6 +903,10 @@ class WorkspaceExplorationManager:
         with self._lock:
             bucket = self._bucket_locked(principal, safe_aid)
             for mid in targets:
+                if mid == "sasori_crawler":
+                    ctrl = self._sasori_controllers.get((principal, safe_aid))
+                    if ctrl is not None:
+                        ctrl._abort = True
                 task = self._tasks.pop((principal, safe_aid, mid), None)
                 if task is not None and not task.done():
                     task.cancel()

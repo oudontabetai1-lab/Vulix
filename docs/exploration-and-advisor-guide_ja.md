@@ -39,12 +39,13 @@ Vulix では、**観測・探索・検査・レビュー** の 4 つの作業ビ
 | --- | --- | --- | --- | --- | --- | --- |
 | `http_crawler` | HTTP Crawler | 決定論 | **可** | あり（`GET`/`HEAD`/`OPTIONS` のみ） | `features.exploration_only_profile`、許可スコープ | 許可範囲内のリンク・ページ構造の低影響収集 |
 | `browser_crawler` | 決定論的 Browser Crawler | 決定論 | **可** | あり（読取ブラウザ巡回のみ） | `features.exploration_only_profile`、許可スコープ、Chromium | 画面遷移・DOM・SPA 状態の決定論的観測 |
+| `sasori_crawler` | Sasori Browser Crawler | 決定論 | **可** | あり（読取ブラウザ巡回・Phase 2 は loopback 限定） | `features.exploration_only_profile`、`features.sasori_crawl`、許可スコープ（loopback のみ）、導入済み Sasori（`browser.sasori_dir` / `WSCAN_SASORI_DIR`・固定 SHA 一致）、Node.js | OWASP Sasori（MIT License `Copyright (c) 2024 Karthik UJ`）による決定論的ブラウザ探索（他方式と独立選択・併用可） |
 | `llm_browser_agent` | LLM Browser Agent | LLM | 不可（理由表示） | あり（隔離ブラウザ・読取境界内） | `features.exploration_only_profile`、許可スコープ、有効な LLM 送信ポリシー、**人間が選択した認証済み `storage_state`** | 複雑な UI 導線の探索計画補助 |
 | `manual_observation` | 手動観測 | 決定論（受動） | **可** | **ゼロ（追加通信なし）** | なし（他 Assessment で占有中でないこと） | 人間のブラウザ操作を受動記録して Knowledge へ反映 |
 
 - **個別・併用と停止**: 複数の方式を同時に選択して開始でき、実行中は方式ごとに個別停止または全停止できます（`POST /api/v1/workspace/exploration/stop`）。通信中または待機中処理が残った状態で「観測」または「レビュー」ビューへ移ろうとすると、停止と完了確認が終わるまで切替を保留します（戻っても自動再開しません）。
 - **手動観測の追加通信ゼロと排他**: `manual_observation` のみを選択した場合、Vulix から対象サイトへの追加リクエストは厳密に 0 件です。手動観測の受信元を別 Assessment が使用中の場合は HTTP 409 で理由を返し、確認トークンは消費しません。
-- **LLM なしで動く方式**: `llm.provider: none` や `llm.send_policy: disabled` の環境でも、`http_crawler`、`browser_crawler`、`manual_observation` はそのまま利用できます。利用不可な方式（例: `llm_browser_agent`）には権限不足・LLM 無効・セッション未選択などの理由が表示されます。
+- **LLM なしで動く方式**: `llm.provider: none` や `llm.send_policy: disabled` の環境でも、`http_crawler`、`browser_crawler`、`sasori_crawler`（導入・フラグ有効時）、`manual_observation` はそのまま利用できます。利用不可な方式（例: `llm_browser_agent` や未導入時の `sasori_crawler`）には理由が表示されます（`browser.sasori_dir` のパスは UI に表示しません）。
 - **状態変更・不明操作の除外**: `http_crawler` / `browser_crawler` / `llm_browser_agent` のいずれも、POST/PUT/PATCH/DELETE・リクエスト本文付き送信・WebSocket・スコープ外リダイレクト・サインアウト系リンク・破壊的または状態変更有無が不明な操作を境界で遮断します。
 
 ### 認証済みセッションの選択と失効時の引継ぎ
