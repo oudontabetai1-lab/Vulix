@@ -677,6 +677,30 @@ class SasoriProvider:
             candidates[proc.pid] = self._child_lstart
         return _filter_verified_targets(candidates, table)
 
+    def _should_kill_own_pgid(
+        self,
+        table: Mapping[int, tuple[int, int, str]],
+        error: Optional[str],
+    ) -> bool:
+        """自プロセスグループ ``self._pgid`` へ安全に ``killpg`` できるか判定する。
+
+        - リーダーが未 reap（``returncode is None``）の間は PID/PGID が再利用されないため
+          ``ps`` 不在でも安全に ``killpg`` できる。
+        - reap 後は ``ps`` が取得できた場合に限り、リーダー PID が存在しない（同一グループの
+          残存子孫がいる間は POSIX 上 PGID が再利用されない）か、``lstart`` が一致する場合のみ許可する。
+        """
+        if os.name != "posix" or self._pgid <= 0:
+            return False
+        proc = self._proc
+        if proc is not None and proc.returncode is None:
+            return True
+        if error:
+            return False
+        leader_entry = table.get(self._pgid)
+        if leader_entry is None:
+            return True
+        return bool(self._child_lstart and leader_entry[2] == self._child_lstart)
+
     def _force_cleanup_sync(self) -> None:
         """プロセス終了時（atexit / SIGTERM）用の同期強制クリーンアップ（(pid, lstart) 検証付き）。"""
         proc = self._proc
@@ -685,6 +709,8 @@ class SasoriProvider:
             if proc is not None and proc.returncode is None:
                 self._update_tracked_from_table(table, err)
             verified_pids, verified_pgids = self._collect_verified_signal_targets(table, err)
+            if self._should_kill_own_pgid(table, err):
+                verified_pgids.add(self._pgid)
             for pgid in verified_pgids:
                 _signal_process_group(pgid, signal.SIGKILL)
             for pid in verified_pids:
@@ -757,10 +783,14 @@ class SasoriProvider:
         if proc is not None and proc.returncode is None:
             await self._track_descendants_async()
 
-        # 送信直前にプロセス表を取り直し、(pid, lstart) が一致するプロセス・PGID にのみ SIGTERM を送る
+        # 送信直前にプロセス表を取り直し、(pid, lstart) が一致するプロセス・PGID と
+        # 安全に killpg できる自プロセスグループに SIGTERM を送る
         if os.name == "posix":
             table, err = await asyncio.to_thread(_read_process_table)
             verified_pids, verified_pgids = self._collect_verified_signal_targets(table, err)
+            own_pgid_safe = self._should_kill_own_pgid(table, err)
+            if own_pgid_safe:
+                verified_pgids.add(self._pgid)
             if proc is not None and proc.returncode is None:
                 for pgid in verified_pgids:
                     _signal_process_group(pgid, signal.SIGTERM)
@@ -781,9 +811,11 @@ class SasoriProvider:
                 for pid in verified_pids:
                     _signal_pid(pid, signal.SIGTERM)
 
-            # 猶予後に再照合し、なお生存する一致プロセス・PGID に SIGKILL を送る
+            # 猶予後に再照合し、なお生存する一致プロセス・PGID と自プロセスグループに SIGKILL を送る
             table2, err2 = await asyncio.to_thread(_read_process_table)
             still_pids, still_pgids = self._collect_verified_signal_targets(table2, err2)
+            if self._should_kill_own_pgid(table2, err2) or (err2 is not None and own_pgid_safe):
+                still_pgids.add(self._pgid)
             if still_pids or still_pgids:
                 for pgid in still_pgids:
                     _signal_process_group(pgid, signal.SIGKILL)

@@ -370,6 +370,59 @@ def test_invalid_port_url_rejected_without_raising(tmp_path: Path):
     assert res.reason == "non_loopback_target_rejected"
 
 
+def test_sigterm_handler_wiring_sig_ign_and_force_cleanup_verification(monkeypatch):
+    """Low 1 + Low 3: SIGTERM 設置・cleanup 呼出し・run_serve finally・SIG_IGN 保持・強制 cleanup 検証。"""
+    import signal as _sig
+    import main as main_mod
+    import wscan.sasori_provider as sp_mod
+
+    # 1. main() と run_serve() の AST 配線確認（mutant 検出）
+    src = (INSTALL_ROOT / "main.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    main_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+    assert "_install_sigterm_sasori_cleanup" in ast.unparse(main_fn)
+    serve_fn = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "run_serve")
+    assert "cleanup_active_providers_sync" in ast.unparse(serve_fn)
+
+    # 2. SIG_IGN は上書きしない（Low 3）
+    if hasattr(_sig, "SIGTERM"):
+        prev_orig = _sig.getsignal(_sig.SIGTERM)
+        try:
+            _sig.signal(_sig.SIGTERM, _sig.SIG_IGN)
+            main_mod._install_sigterm_sasori_cleanup()
+            assert _sig.getsignal(_sig.SIGTERM) == _sig.SIG_IGN
+
+            # 3. 既存ハンドラへ連鎖しつつ cleanup_active_providers_sync を呼ぶ
+            events: list[str] = []
+            monkeypatch.setattr(
+                sp_mod, "cleanup_active_providers_sync", lambda: events.append("cleanup")
+            )
+            _sig.signal(_sig.SIGTERM, lambda s, f: events.append(f"prev:{s}"))
+            main_mod._install_sigterm_sasori_cleanup()
+            installed = _sig.getsignal(_sig.SIGTERM)
+            assert callable(installed)
+            installed(_sig.SIGTERM, None)
+            assert events == ["cleanup", f"prev:{int(_sig.SIGTERM)}"]
+        finally:
+            _sig.signal(_sig.SIGTERM, prev_orig)
+
+    # 4. _force_cleanup_sync は (pid, lstart) 不一致の PID を無検証で signal しない
+    signaled_pids: list[int] = []
+    signaled_pgids: list[int] = []
+    monkeypatch.setattr(sp_mod, "_signal_pid", lambda pid, sig: signaled_pids.append(pid))
+    monkeypatch.setattr(sp_mod, "_signal_process_group", lambda pgid, sig: signaled_pgids.append(pgid))
+    monkeypatch.setattr(
+        sp_mod,
+        "_read_process_table",
+        lambda: ({42424: (1, 42424, "Tue Dec 22 22:55:00 2026")}, None),
+    )
+    provider = SasoriProvider(feature_enabled=False)
+    provider._tracked_descendants[42424] = "Mon Jan  1 00:00:00 2000"  # 別時刻（PID 再利用）
+    provider._force_cleanup_sync()
+    assert signaled_pids == []
+    assert signaled_pgids == []
+
+
 def test_main_serve_keeps_sasori_dir_operator_only():
     """M6: main.py の serve 起動経路がリクエスト cfg から sasori_dir を受理しないことを保証する。"""
     src = (INSTALL_ROOT / "main.py").read_text(encoding="utf-8")

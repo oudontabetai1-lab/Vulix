@@ -5178,13 +5178,20 @@ def run_import_payloads(args):
 
 
 def _install_sigterm_sasori_cleanup() -> None:
-    """SIGTERM 受信時に起動中の Sasori 子プロセス・作業ディレクトリを回収する（既存ハンドラは維持）。"""
+    """SIGTERM 受信時に起動中の Sasori 子プロセス・作業ディレクトリを回収する（既存ハンドラは維持）。
+
+    前のハンドラが SIG_IGN の場合は無視設定を尊重して上書きしない。
+    SystemExit はイベントループ内の Playwright 受信タスクを壊してハングさせるため使わず、
+    同期回収後に SIG_DFL へ戻して再送出する。
+    """
     import signal
     if not hasattr(signal, "SIGTERM"):
         return
     try:
         prev = signal.getsignal(signal.SIGTERM)
     except Exception:
+        return
+    if prev == signal.SIG_IGN:
         return
 
     def _handle_sigterm(signum, frame):
@@ -5196,7 +5203,8 @@ def _install_sigterm_sasori_cleanup() -> None:
         if callable(prev):
             prev(signum, frame)
             return
-        raise SystemExit(128 + signum)
+        signal.signal(signum, signal.SIG_DFL)
+        signal.raise_signal(signum)
 
     try:
         signal.signal(signal.SIGTERM, _handle_sigterm)
@@ -5209,8 +5217,9 @@ def main():
     # payload snippets) on consoles whose native codec can't encode it.
     from wscan.textio import configure_console
     configure_console()
-    _install_sigterm_sasori_cleanup()
     args = parse_args()
+    if bool(getattr(args, "sasori_crawl", False)) or bool(_CFG.get("sasori_crawl", False)):
+        _install_sigterm_sasori_cleanup()
     try:
         if args.command == "setup":
             asyncio.run(run_setup(args))

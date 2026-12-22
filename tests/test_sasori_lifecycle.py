@@ -50,12 +50,13 @@ _MOCK_SASORI_SCRIPT = textwrap.dedent(
     state_file = os.environ["MOCK_SASORI_STATE_FILE"]
     mode = os.environ.get("MOCK_SASORI_MODE", "complete")
 
-    # 別セッション（detached: true の Chromium 相当）で孫プロセスを 1 つ生む
+    # 孫プロセスを 1 つ生む（MOCK_SASORI_SAME_GROUP=1 なら同一グループ、既定は別セッション）
+    same_group = os.environ.get("MOCK_SASORI_SAME_GROUP", "") == "1"
     grandchild = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(60)"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        start_new_session=(os.name == "posix"),
+        start_new_session=(os.name == "posix" and not same_group),
     )
     meta = {
         "host": host,
@@ -578,7 +579,7 @@ def test_scan_engine_run_sasori_unavailable_fallback_and_required_failed(tmp_pat
 
 
 def test_pid_reuse_does_not_kill_unrelated_process(tmp_path: Path):
-    """N1 回帰テスト: PID が再利用された（lstart 不一致）無関係プロセスを stop() が kill しない。"""
+    """N1 + Low 2 回帰テスト: stop() 直前に注入した stale PID（lstart 不一致）を signal 再照合で弾き kill しない。"""
     import subprocess as _sp
 
     root = _setup_mock_install(tmp_path)
@@ -602,8 +603,14 @@ def test_pid_reuse_does_not_kill_unrelated_process(tmp_path: Path):
             concurrency_semaphore=asyncio.Semaphore(1),
             extra_env={"MOCK_SASORI_STATE_FILE": str(state_file), "MOCK_SASORI_MODE": "complete"},
         )
-        # 異なる開始時刻で誤って記録された PID（PID 再利用を模擬）を注入
-        provider._tracked_descendants[unrelated.pid] = "Mon Jan  1 00:00:00 2000"
+        # run() 完了後・stop() の signal 送信直前に stale エントリを注入し、再照合経路を確実に通す
+        orig_stop = provider.stop
+
+        async def _stop_with_stale():
+            provider._tracked_descendants[unrelated.pid] = "Mon Jan  1 00:00:00 2000"
+            await orig_stop()
+
+        provider.stop = _stop_with_stale  # type: ignore[method-assign]
 
         result = asyncio.run(provider.run("http://127.0.0.1:9000/", max_duration_seconds=10.0))
         assert result.state == CrawlerProviderState.COMPLETED
@@ -616,8 +623,8 @@ def test_pid_reuse_does_not_kill_unrelated_process(tmp_path: Path):
             unrelated.wait(timeout=3)
 
 
-def test_ps_missing_records_tracking_unavailable_note(tmp_path: Path, monkeypatch):
-    """R4: ps が無い/失敗した場合は wave_errors 用 notes に記録する。"""
+def test_ps_missing_still_kills_same_group_grandchild_and_records_note(tmp_path: Path, monkeypatch):
+    """Med 1 + R4: ps 不在でも未 reap リーダーの killpg で同一グループの孫を回収し、note も残す。"""
     import wscan.sasori_provider as sp_mod
 
     root = _setup_mock_install(tmp_path)
@@ -633,19 +640,25 @@ def test_ps_missing_records_tracking_unavailable_note(tmp_path: Path, monkeypatc
         poll_interval_seconds=0.05,
         startup_timeout_seconds=5.0,
         concurrency_semaphore=asyncio.Semaphore(1),
-        extra_env={"MOCK_SASORI_STATE_FILE": str(state_file), "MOCK_SASORI_MODE": "complete"},
+        extra_env={
+            "MOCK_SASORI_STATE_FILE": str(state_file),
+            "MOCK_SASORI_MODE": "complete",
+            "MOCK_SASORI_SAME_GROUP": "1",
+        },
     )
     result = asyncio.run(provider.run("http://127.0.0.1:9000/", max_duration_seconds=10.0))
     assert "sasori_process_tracking_unavailable:ps_missing" in result.notes
-    # ps 不可時は別セッション孫を手動クリーンアップ
-    if state_file.is_file():
-        meta = json.loads(state_file.read_text(encoding="utf-8"))
-        for pid in (meta.get("child_pid", 0), meta.get("grandchild_pid", 0)):
-            if pid and _pid_alive(pid):
-                try:
-                    os.kill(pid, 9)
-                except OSError:
-                    pass
+    assert state_file.is_file()
+    meta = json.loads(state_file.read_text(encoding="utf-8"))
+    if os.name == "posix":
+        assert meta["grandchild_pgid"] == meta["child_pgid"]
+    deadline = time.monotonic() + 2.5
+    while time.monotonic() < deadline and (
+        _pid_alive(meta["child_pid"]) or _pid_alive(meta["grandchild_pid"])
+    ):
+        time.sleep(0.05)
+    assert not _pid_alive(meta["child_pid"])
+    assert not _pid_alive(meta["grandchild_pid"])
 
 
 def test_sigterm_on_parent_runner_cleans_up_sasori_child_grandchild_and_workdir(tmp_path: Path):
@@ -721,4 +734,76 @@ def test_monitor_crawler_providers_query_override_and_no_path_leak():
         assert d_on["feature_enabled"] is True
         assert d_on["providers"]["sasori"]["reason"] == "sasori_binary_missing"
         assert "/secret/operator/sasori" not in r_on.text
+
+
+def test_cli_scan_exits_promptly_on_sigterm_with_sasori_enabled(tmp_path: Path):
+    """High 1 回帰テスト: main.py scan --no-monitor --sasori-crawl が SIGTERM でハングせず数秒以内に終了する。"""
+    import signal as _sig
+    import subprocess as _sp
+    import threading as _th
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    if os.name != "posix":
+        pytest.skip("POSIX SIGTERM test")
+
+    hit_event = _th.Event()
+
+    class _SlowHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            return
+
+        def do_GET(self):
+            hit_event.set()
+            time.sleep(0.6)
+            body = b'<html><body><form action="/s"><input name="q"></form></body></html>'
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _SlowHandler)
+    port = server.server_address[1]
+    thread = _th.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+
+    repo_root = Path(__file__).resolve().parents[1]
+    cmd = [
+        sys.executable,
+        str(repo_root / "main.py"),
+        "scan",
+        f"http://127.0.0.1:{port}/",
+        "--no-monitor",
+        "--checks",
+        "xss",
+        "--llm",
+        "none",
+        "--no-planner",
+        "--no-ai-analysis",
+        "--no-waf-detection",
+        "--no-sitemap-crawl",
+        "--no-open-report",
+        "--no-sarif",
+        "--no-checkpoint",
+        "--headless",
+        "--sasori-crawl",
+        "--output",
+        str(tmp_path / "out"),
+    ]
+    proc = _sp.Popen(cmd, cwd=str(repo_root), stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+    try:
+        # ターゲットへ到達（Playwright が起動してスキャン進行中）まで待機
+        assert hit_event.wait(timeout=20.0), "CLI scan did not reach loopback fixture in time"
+        t0 = time.monotonic()
+        proc.send_signal(_sig.SIGTERM)
+        rc = proc.wait(timeout=5.0)
+        elapsed = time.monotonic() - t0
+        assert rc == -int(_sig.SIGTERM)
+        assert elapsed < 5.0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=3)
+        server.shutdown()
+        server.server_close()
 
