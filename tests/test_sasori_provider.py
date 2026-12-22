@@ -20,14 +20,17 @@ from wscan.crawler_provider import (
 )
 from wscan.permission_boundary import ExecutionProfile, PermissionBoundary
 from wscan.sasori_provider import (
+    _ACTIVE_PROVIDERS,
     SASORI_BIND_HOST,
     SASORI_PINNED_SHA,
     SasoriProvider,
     _default_sasori_state_base,
+    _filter_verified_targets,
     build_child_env,
     build_phase2_include_regex,
     build_sasori_scan_payload,
     check_sasori_availability,
+    cleanup_active_providers_sync,
     is_loopback_target_url,
     resolve_sasori_dir,
     should_fallback_to_bfs,
@@ -155,6 +158,9 @@ def test_resolve_sasori_dir_env_overrides_config():
         ("http://localhost@evil.example/", False),
         ("http://127.0.0.1:8000/a b", False),
         ("http://127.0.0.1:8000/\n", False),
+        ("http://localhost:99999/", False),
+        ("http://localhost:0/", False),
+        ("http://localhost:abc/", False),
         ("file:///etc/passwd", False),
         ("", False),
     ],
@@ -175,6 +181,17 @@ def test_phase2_include_regex_matches_origin_only():
 
     upper_rx = re.compile(build_phase2_include_regex("http://LOCALHOST:3000/"))
     assert upper_rx.search("http://localhost:3000/page")
+
+    # R7: 既定ポート :80 / :443 明示 URL の正規化
+    http80_rx = re.compile(build_phase2_include_regex("http://127.0.0.1:80/app"))
+    assert http80_rx.search("http://127.0.0.1/")
+    assert http80_rx.search("http://127.0.0.1:80/app")
+    assert not http80_rx.search("http://127.0.0.1:8080/")
+
+    https443_rx = re.compile(build_phase2_include_regex("https://localhost:443/"))
+    assert https443_rx.search("https://localhost/api")
+    assert https443_rx.search("https://localhost:443/api")
+    assert not https443_rx.search("https://localhost:4433/")
 
 
 def test_build_sasori_scan_payload_exact_upstream_keys():
@@ -242,11 +259,13 @@ def test_launch_command_pins_loopback_host_and_resolves_relative_dir(tmp_path: P
 
 
 def test_build_child_env_strips_secrets_and_keeps_runtime_allowlist():
-    """L3: 子プロセス env は最小 allowlist のみ継承し、API キー等を渡さない。"""
+    """L3 + R5: 子プロセス env は最小 allowlist のみ継承し、API キーや NODE_AUTH_TOKEN を渡さない。"""
     parent = {
         "PATH": "/usr/bin:/bin",
         "HOME": "/tmp/home",
         "NODE_OPTIONS": "--max-old-space-size=512",
+        "NODE_ENV": "production",
+        "NODE_AUTH_TOKEN": "npm-secret-token",
         "PUPPETEER_CACHE_DIR": "/tmp/pptr",
         "OPENAI_API_KEY": "sk-secret",
         "ANTHROPIC_API_KEY": "sk-ant-secret",
@@ -258,8 +277,10 @@ def test_build_child_env_strips_secrets_and_keeps_runtime_allowlist():
     assert child["PATH"] == "/usr/bin:/bin"
     assert child["HOME"] == "/tmp/home"
     assert child["NODE_OPTIONS"] == "--max-old-space-size=512"
+    assert child["NODE_ENV"] == "production"
     assert child["PUPPETEER_CACHE_DIR"] == "/tmp/pptr"
     for secret_key in (
+        "NODE_AUTH_TOKEN",
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
         "GEMINI_API_KEY",
@@ -269,10 +290,84 @@ def test_build_child_env_strips_secrets_and_keeps_runtime_allowlist():
         assert secret_key not in child
 
 
-def test_default_sasori_state_base_avoids_repo_checkout_config():
-    """L2: ソース checkout の config/ 配下へ作業ディレクトリを作らない。"""
+def test_default_sasori_state_base_and_workdir_avoid_repo_checkout_config(tmp_path: Path, monkeypatch):
+    """L2 + R6: WSCAN_STATE_DIR 未設定のソース checkout でも config/ 配下へ作業ディレクトリを作らない。"""
+    monkeypatch.delenv("WSCAN_STATE_DIR", raising=False)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg_state"))
     base = _default_sasori_state_base().resolve()
     assert base != (INSTALL_ROOT / "config").resolve()
+
+    provider = SasoriProvider(feature_enabled=False)
+    workdir = provider._create_workdir()
+    try:
+        assert (INSTALL_ROOT / "config").resolve() not in workdir.resolve().parents
+        assert (tmp_path / "xdg_state" / "vulix").resolve() in workdir.resolve().parents
+    finally:
+        provider._workdir = workdir
+        provider._cleanup_workdir()
+    assert not workdir.exists()
+
+
+def test_atexit_registration_and_cleanup_active_providers():
+    """R6: atexit に cleanup_active_providers_sync が登録され、起動中 provider を回収する。"""
+    src = (INSTALL_ROOT / "wscan" / "sasori_provider.py").read_text(encoding="utf-8")
+    assert "atexit.register(cleanup_active_providers_sync)" in src
+
+    called = []
+
+    class _FakeActive:
+        def _force_cleanup_sync(self):
+            called.append(True)
+
+    fake = _FakeActive()
+    _ACTIVE_PROVIDERS.add(fake)
+    try:
+        cleanup_active_providers_sync()
+    finally:
+        _ACTIVE_PROVIDERS.discard(fake)
+    assert called == [True]
+
+
+def test_filter_verified_targets_rejects_reused_pid_and_no_post_reap_discovery():
+    """N1: (pid, lstart) 不一致の再利用 PID と PGID を除外し、reap 済み親は探索しない。"""
+    tracked = {
+        2001: "Tue Dec 22 22:00:00 2026",
+        2002: "Tue Dec 22 22:00:01 2026",
+        2003: "Tue Dec 22 22:00:02 2026",
+    }
+    fresh_table = {
+        2001: (1000, 2001, "Tue Dec 22 22:00:00 2026"),  # 一致
+        2002: (1, 2002, "Tue Dec 22 22:05:00 2026"),     # 別時刻（PID 再利用）
+        # 2003 は既に終了
+    }
+    pids, pgids = _filter_verified_targets(tracked, fresh_table)
+    assert pids == {2001}
+    assert pgids == {2001}
+
+    provider = SasoriProvider(feature_enabled=False)
+
+    class _ReapedProc:
+        pid = 1000
+        returncode = 0
+
+    provider._proc = _ReapedProc()
+    provider._update_tracked_from_table(
+        {1000: (1, 1000, "Tue Dec 22 22:00:00 2026"), 2001: (1000, 2001, "Tue Dec 22 22:00:00 2026")},
+        None,
+    )
+    assert provider._tracked_descendants == {}
+
+
+def test_invalid_port_url_rejected_without_raising(tmp_path: Path):
+    """R1: 不正ポート URL でも run() から ValueError が抜けない。"""
+    root = _make_fake_sasori_dir(tmp_path, with_entry=True, sha=SASORI_PINNED_SHA)
+    fake_node = _make_fake_node(tmp_path)
+    provider = SasoriProvider(
+        feature_enabled=True, sasori_dir=str(root), node_executable=str(fake_node)
+    )
+    res = asyncio.run(provider.run("http://localhost:99999/"))
+    assert res.state == CrawlerProviderState.UNAVAILABLE
+    assert res.reason == "non_loopback_target_rejected"
 
 
 def test_main_serve_keeps_sasori_dir_operator_only():
@@ -291,8 +386,8 @@ def test_main_serve_keeps_sasori_dir_operator_only():
         assert "cfg.get" not in expr, f"リクエスト由来 cfg から sasori_dir を読んでいます: {expr}"
 
 
-def test_batch_runner_forwards_sasori_flags(tmp_path: Path):
-    """L5: batch_runner が global.sasori_crawl / sasori_required を配線すること。"""
+def test_batch_runner_forwards_sasori_flags_and_resolves_cfg_dir(tmp_path: Path, monkeypatch):
+    """L5 + R3: batch_runner が global に両フラグがあっても常に _CFG から sasori_dir を解決する。"""
     batch_file = tmp_path / "batch.yaml"
     batch_file.write_text(
         "global:\n"
@@ -305,6 +400,32 @@ def test_batch_runner_forwards_sasori_flags(tmp_path: Path):
     runner = BatchRunner.load_from_yaml(str(batch_file))
     assert runner.global_kwargs["sasori_crawl"] is True
     assert runner.global_kwargs["sasori_required"] is True
+
+    monkeypatch.delenv("WSCAN_SASORI_DIR", raising=False)
+    import main as main_mod
+    monkeypatch.setitem(main_mod._CFG, "sasori_dir", "/operator/cfg/sasori")
+
+    captured = {}
+
+    class _DummyEngine:
+        def __init__(self, **kw):
+            captured.update(kw)
+            self.all_findings = []
+            self.crawled_pages = []
+            self.wave_errors = []
+
+        async def run(self):
+            return None
+
+        def _terminal_status(self):
+            return "done"
+
+    import wscan.engine as engine_mod
+    monkeypatch.setattr(engine_mod, "ScanEngine", _DummyEngine)
+    asyncio.run(runner._run_one(runner.targets[0]))
+    assert captured["sasori_crawl"] is True
+    assert captured["sasori_required"] is True
+    assert captured["sasori_dir"] == "/operator/cfg/sasori"
 
 
 def test_completeness_invariants_never_false_complete():

@@ -575,3 +575,150 @@ def test_scan_engine_run_sasori_unavailable_fallback_and_required_failed(tmp_pat
     assert eng_required._terminal_status() == "failed"
     assert "sasori_unavailable:sasori_binary_missing" in eng_required.wave_errors
     assert stub_req.visited == []
+
+
+def test_pid_reuse_does_not_kill_unrelated_process(tmp_path: Path):
+    """N1 回帰テスト: PID が再利用された（lstart 不一致）無関係プロセスを stop() が kill しない。"""
+    import subprocess as _sp
+
+    root = _setup_mock_install(tmp_path)
+    state_file = tmp_path / "mock_state.json"
+    state_base = tmp_path / "state"
+
+    unrelated = _sp.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdout=_sp.DEVNULL,
+        stderr=_sp.DEVNULL,
+        start_new_session=(os.name == "posix"),
+    )
+    try:
+        provider = SasoriProvider(
+            feature_enabled=True,
+            sasori_dir=str(root),
+            node_executable=sys.executable,
+            state_base_dir=state_base,
+            poll_interval_seconds=0.05,
+            startup_timeout_seconds=5.0,
+            concurrency_semaphore=asyncio.Semaphore(1),
+            extra_env={"MOCK_SASORI_STATE_FILE": str(state_file), "MOCK_SASORI_MODE": "complete"},
+        )
+        # 異なる開始時刻で誤って記録された PID（PID 再利用を模擬）を注入
+        provider._tracked_descendants[unrelated.pid] = "Mon Jan  1 00:00:00 2000"
+
+        result = asyncio.run(provider.run("http://127.0.0.1:9000/", max_duration_seconds=10.0))
+        assert result.state == CrawlerProviderState.COMPLETED
+        # 無関係プロセスは SIGTERM/SIGKILL されず生存していること
+        assert unrelated.poll() is None
+        _assert_no_orphans_and_workdir_cleaned(state_file, state_base)
+    finally:
+        if unrelated.poll() is None:
+            unrelated.kill()
+            unrelated.wait(timeout=3)
+
+
+def test_ps_missing_records_tracking_unavailable_note(tmp_path: Path, monkeypatch):
+    """R4: ps が無い/失敗した場合は wave_errors 用 notes に記録する。"""
+    import wscan.sasori_provider as sp_mod
+
+    root = _setup_mock_install(tmp_path)
+    state_file = tmp_path / "mock_state.json"
+    state_base = tmp_path / "state"
+    monkeypatch.setattr(sp_mod, "_read_process_table", lambda: ({}, "ps_missing"))
+
+    provider = SasoriProvider(
+        feature_enabled=True,
+        sasori_dir=str(root),
+        node_executable=sys.executable,
+        state_base_dir=state_base,
+        poll_interval_seconds=0.05,
+        startup_timeout_seconds=5.0,
+        concurrency_semaphore=asyncio.Semaphore(1),
+        extra_env={"MOCK_SASORI_STATE_FILE": str(state_file), "MOCK_SASORI_MODE": "complete"},
+    )
+    result = asyncio.run(provider.run("http://127.0.0.1:9000/", max_duration_seconds=10.0))
+    assert "sasori_process_tracking_unavailable:ps_missing" in result.notes
+    # ps 不可時は別セッション孫を手動クリーンアップ
+    if state_file.is_file():
+        meta = json.loads(state_file.read_text(encoding="utf-8"))
+        for pid in (meta.get("child_pid", 0), meta.get("grandchild_pid", 0)):
+            if pid and _pid_alive(pid):
+                try:
+                    os.kill(pid, 9)
+                except OSError:
+                    pass
+
+
+def test_sigterm_on_parent_runner_cleans_up_sasori_child_grandchild_and_workdir(tmp_path: Path):
+    """R2: main の SIGTERM ハンドラ経由で子・別セッション孫・workdir が回収される。"""
+    import signal as _sig
+    import subprocess as _sp
+
+    if os.name != "posix":
+        pytest.skip("POSIX SIGTERM test")
+
+    root = _setup_mock_install(tmp_path)
+    state_file = tmp_path / "mock_state.json"
+    state_base = tmp_path / "state"
+
+    runner_code = textwrap.dedent(
+        f"""\
+        import asyncio, sys
+        import main
+        from pathlib import Path
+        from wscan.sasori_provider import SasoriProvider
+
+        main._install_sigterm_sasori_cleanup()
+        provider = SasoriProvider(
+            feature_enabled=True,
+            sasori_dir={str(root)!r},
+            node_executable=sys.executable,
+            state_base_dir=Path({str(state_base)!r}),
+            poll_interval_seconds=0.05,
+            startup_timeout_seconds=5.0,
+            extra_env={{"MOCK_SASORI_STATE_FILE": {str(state_file)!r}, "MOCK_SASORI_MODE": "hang_running"}},
+        )
+        asyncio.run(provider.run("http://127.0.0.1:9000/", max_duration_seconds=30.0))
+        """
+    )
+    parent = _sp.Popen([sys.executable, "-c", runner_code], stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+    try:
+        # モックが起動して孫 PID を書き出すまで待機
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not state_file.is_file():
+            time.sleep(0.05)
+        assert state_file.is_file()
+        # 親が子孫を追跡する 1 ポーリング分待つ
+        time.sleep(0.25)
+        parent.send_signal(_sig.SIGTERM)
+        parent.wait(timeout=5)
+        _assert_no_orphans_and_workdir_cleaned(state_file, state_base)
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=3)
+
+
+def test_monitor_crawler_providers_query_override_and_no_path_leak():
+    """R6 + L1: /api/crawler-providers?sasori_crawl=true|false がライブ反映され sasori_dir を露出しない。"""
+    from fastapi.testclient import TestClient
+    from wscan.monitor import MonitorServer
+
+    srv = MonitorServer(port=0)
+    srv.default_scan_cfg = {"toggles": {"sasori_crawl": False, "sasori_required": False}}
+    srv._sasori_operator_cfg = {"sasori_dir": "/secret/operator/sasori"}
+
+    with TestClient(srv.app) as client:
+        r_off = client.get("/api/crawler-providers")
+        assert r_off.status_code == 200
+        d_off = r_off.json()
+        assert d_off["providers"]["sasori"]["reason"] == "feature_disabled"
+        assert d_off["providers"]["sasori"]["install_reason"] == "sasori_binary_missing"
+        assert "/secret/operator/sasori" not in r_off.text
+
+        r_on = client.get("/api/crawler-providers", params={"sasori_crawl": "true"})
+        assert r_on.status_code == 200
+        d_on = r_on.json()
+        assert d_on["feature_enabled"] is True
+        assert d_on["providers"]["sasori"]["reason"] == "sasori_binary_missing"
+        assert "/secret/operator/sasori" not in r_on.text
+

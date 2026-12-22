@@ -198,19 +198,17 @@ class BatchRunner:
             from wscan.capability_manifest import get_default_checks as _get_default_checks
             from wscan.sasori_provider import resolve_sasori_dir as _resolve_sasori_dir
             kwargs = dict(self.global_kwargs)
-            # browser.sasori_dir はオペレーター専用（YAML / WSCAN_SASORI_DIR のみ）
+            # browser.sasori_dir はオペレーター専用（YAML / WSCAN_SASORI_DIR のみ）。
+            # global にフラグが両方あっても常に _CFG から解決する。
             kwargs.pop("sasori_dir", None)
-            if "sasori_crawl" not in kwargs or "sasori_required" not in kwargs:
-                try:
-                    import main as _main_mod
-                    _base_cfg = getattr(_main_mod, "_CFG", {}) or {}
-                except Exception:
-                    _base_cfg = {}
-                kwargs.setdefault("sasori_crawl", bool(_base_cfg.get("sasori_crawl", False)))
-                kwargs.setdefault("sasori_required", bool(_base_cfg.get("sasori_required", False)))
-                kwargs["sasori_dir"] = _resolve_sasori_dir(_base_cfg)
-            else:
-                kwargs["sasori_dir"] = _resolve_sasori_dir()
+            try:
+                import main as _main_mod
+                _base_cfg = getattr(_main_mod, "_CFG", {}) or {}
+            except Exception:
+                _base_cfg = {}
+            kwargs.setdefault("sasori_crawl", bool(_base_cfg.get("sasori_crawl", False)))
+            kwargs.setdefault("sasori_required", bool(_base_cfg.get("sasori_required", False)))
+            kwargs["sasori_dir"] = _resolve_sasori_dir(_base_cfg)
             kwargs.update({
                 "url":            target.url,
                 "depth":          target.depth,

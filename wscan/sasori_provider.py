@@ -6,9 +6,9 @@
 - 固定バインド ``127.0.0.1`` + OS 空きエフェメラルポート。``PATH`` 上の ``sasori`` は使わない。
 - Phase 2 では対象 URL が loopback（``127.0.0.1`` / ``localhost``）以外なら入口で拒否。
 - 起動前に ``dist/bin/index.js`` の存在と ``dist/.vulix-sasori-sha`` の一致を検証（fail-closed）。
-- 子プロセスは最小 env allowlist・プロセスグループで起動し、停止時は ``DELETE /api/v1/scans/:id``
-  の協調停止猶予後に SIGTERM → SIGKILL をプロセスグループおよび追跡済みの別セッション子孫
-  （detached Chromium 等）へ送り、孤児を残さない。
+- 子プロセスは最小 env allowlist・プロセスグループで起動し、追跡子孫は ``(pid, lstart)`` の組で
+  同一プロセスであることを送信直前に再検証したうえで ``DELETE /api/v1/scans/:id`` 猶予後に
+  SIGTERM → SIGKILL を送る（PID 再利用による無関係プロセスの誤 kill を防止）。
 - 作業ディレクトリはレポート出力ディレクトリ・ソース checkout 外の state 配下へ置き、終了時に削除する。
 """
 from __future__ import annotations
@@ -56,7 +56,7 @@ _DEFAULT_CRAWLER_ELEMENTS: tuple[str, ...] = (
     "[click]",
 )
 
-# 子プロセスへ渡す最小環境変数 allowlist（LLM API キーや WSCAN_* 秘匿値を継承しない）
+# 子プロセスへ渡す最小環境変数 allowlist（LLM API キー・NODE_AUTH_TOKEN・WSCAN_* 等を継承しない）
 _CHILD_ENV_EXACT_KEYS: frozenset[str] = frozenset({
     "PATH",
     "HOME",
@@ -79,17 +79,24 @@ _CHILD_ENV_EXACT_KEYS: frozenset[str] = frozenset({
     "COMSPEC",
     "LOCALAPPDATA",
     "APPDATA",
+    "NODE_OPTIONS",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_ENV",
+    "NODE_PATH",
+    "NODE_ICU_DATA",
+    "UV_THREADPOOL_SIZE",
 })
-_CHILD_ENV_PREFIXES: tuple[str, ...] = ("NODE_", "PUPPETEER_")
+_CHILD_ENV_PREFIXES: tuple[str, ...] = ("PUPPETEER_",)
 
 # 同時実行上限（Phase 2 は 1 並列から）
 _SASORI_CONCURRENCY_SEM = asyncio.Semaphore(1)
 
-# Vulix 本体終了時の残存子プロセス・作業ディレクトリ回収用レジストリ
+# Vulix 本体終了時（atexit / SIGTERM）の残存子プロセス・作業ディレクトリ回収用レジストリ
 _ACTIVE_PROVIDERS: "weakref.WeakSet[SasoriProvider]" = weakref.WeakSet()
 
 
-def _cleanup_active_providers_at_exit() -> None:
+def cleanup_active_providers_sync() -> None:
+    """起動中の SasoriProvider をすべて同期回収する（atexit / SIGTERM 用）。"""
     for provider in list(_ACTIVE_PROVIDERS):
         try:
             provider._force_cleanup_sync()
@@ -97,7 +104,7 @@ def _cleanup_active_providers_at_exit() -> None:
             pass
 
 
-atexit.register(_cleanup_active_providers_at_exit)
+atexit.register(cleanup_active_providers_sync)
 
 
 def build_child_env(
@@ -105,7 +112,7 @@ def build_child_env(
     *,
     extra_env: Optional[Mapping[str, str]] = None,
 ) -> dict[str, str]:
-    """子プロセスへ渡す最小の環境変数辞書を構築する（API キー等を除外）。"""
+    """子プロセスへ渡す最小の環境変数辞書を構築する（API キーや NODE_AUTH_TOKEN を除外）。"""
     source = os.environ if env is None else env
     filtered: dict[str, str] = {}
     for key, val in source.items():
@@ -138,8 +145,8 @@ def resolve_sasori_dir(
 def is_loopback_target_url(url: str) -> bool:
     """Phase 2 入口ガード: ``http(s)://127.0.0.1`` または ``localhost`` のみ許可する。
 
-    バックスラッシュ（``\\``）、空白・制御文字、userinfo（``user@host``）は
-    URL パーサ差による回避を防ぐため一律拒否する。
+    バックスラッシュ（``\\``）、空白・制御文字、userinfo（``user@host``）、
+    不正なポート番号はすべて拒否する。
     """
     raw = str(url or "")
     if not raw.strip():
@@ -148,9 +155,12 @@ def is_loopback_target_url(url: str) -> bool:
         return False
     try:
         parsed = urlsplit(raw)
+        port = parsed.port
     except ValueError:
         return False
     if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    if port is not None and not (1 <= port <= 65535):
         return False
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         return False
@@ -159,13 +169,18 @@ def is_loopback_target_url(url: str) -> bool:
 
 
 def build_phase2_include_regex(entry_url: str) -> str:
-    """Phase 2 用の entry origin 固定 regex（``^<escaped_origin>(?:[/?#]|$)``）を生成する。"""
+    """Phase 2 用の entry origin 固定 regex を生成する（既定ポート :80 / :443 も正規化）。"""
     if not is_loopback_target_url(entry_url):
         raise ValueError("invalid_entry_url")
     parsed = urlsplit(str(entry_url).strip())
+    scheme = parsed.scheme.lower()
     host = (parsed.hostname or "").lower()
-    netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
-    origin = f"{parsed.scheme.lower()}://{netloc}"
+    port = parsed.port
+    default_port = 80 if scheme == "http" else 443
+    if port is None or port == default_port:
+        origin_base = re.escape(f"{scheme}://{host}")
+        return f"^{origin_base}(?::{default_port})?(?:[/?#]|$)"
+    origin = f"{scheme}://{host}:{port}"
     return f"^{re.escape(origin)}(?:[/?#]|$)"
 
 
@@ -233,14 +248,7 @@ def check_sasori_availability(
     pinned_sha: str = SASORI_PINNED_SHA,
     node_executable: Optional[str] = None,
 ) -> ProviderAvailability:
-    """ADR §5 の判定順序に従い Sasori Provider の利用可否を検証する（純粋・fail-closed）。
-
-    判定順:
-    1. ``features.sasori_crawl`` が false → ``feature_disabled``
-    2. ``sasori_dir`` 未設定または ``dist/bin/index.js`` 欠如 → ``sasori_binary_missing``
-    3. ``dist/.vulix-sasori-sha`` 欠如または固定 SHA 不一致 → ``unsupported_version``
-    4. ``node`` 実行ファイル欠如（または実行権なし） → ``node_missing``
-    """
+    """ADR §5 の判定順序に従い Sasori Provider の利用可否を検証する（純粋・fail-closed）。"""
     if not feature_enabled:
         return ProviderAvailability(
             provider=SASORI_PROVIDER_NAME,
@@ -340,30 +348,6 @@ def _default_sasori_state_base() -> Path:
     return candidate
 
 
-def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
-
-def _process_group_alive(pgid: int) -> bool:
-    if os.name != "posix" or pgid <= 0:
-        return False
-    try:
-        os.killpg(pgid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
-
 def _signal_process_group(pgid: int, sig: int) -> None:
     if os.name != "posix" or pgid <= 0:
         return
@@ -391,28 +375,31 @@ def _signal_pid(pid: int, sig: int) -> None:
         pass
 
 
-def _discover_descendants(root_pid: int) -> tuple[set[int], set[int]]:
-    """POSIX ``ps`` で ``root_pid`` 配下の全子孫 PID と別セッションを含む PGID を収集する。"""
-    if os.name != "posix" or root_pid <= 0:
-        return set(), set()
+def _read_process_table() -> tuple[dict[int, tuple[int, int, str]], Optional[str]]:
+    """POSIX ``ps`` から ``{pid: (ppid, pgid, lstart)}`` を取得する。失敗時は理由を返す。"""
+    if os.name != "posix":
+        return {}, None
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C"}
     try:
         completed = subprocess.run(
-            ["ps", "-eo", "pid=,ppid=,pgid="],
+            ["ps", "-eo", "pid=,ppid=,pgid=,lstart="],
             capture_output=True,
             text=True,
             timeout=2.0,
             check=False,
+            env=env,
         )
+    except FileNotFoundError:
+        return {}, "ps_missing"
     except Exception:
-        return set(), set()
+        return {}, "ps_failed"
     if completed.returncode != 0:
-        return set(), set()
+        return {}, "ps_failed"
 
-    children: dict[int, list[int]] = {}
-    pgid_by_pid: dict[int, int] = {}
+    table: dict[int, tuple[int, int, str]] = {}
     for line in completed.stdout.splitlines():
-        parts = line.split()
-        if len(parts) < 3:
+        parts = line.split(None, 3)
+        if len(parts) < 4:
             continue
         try:
             pid = int(parts[0])
@@ -420,17 +407,25 @@ def _discover_descendants(root_pid: int) -> tuple[set[int], set[int]]:
             pgid = int(parts[2])
         except ValueError:
             continue
+        lstart = parts[3].strip()
+        if lstart:
+            table[pid] = (ppid, pgid, lstart)
+    return table, None
+
+
+def _discover_descendants_from_table(
+    root_pid: int,
+    table: Mapping[int, tuple[int, int, str]],
+) -> dict[int, str]:
+    """プロセス表から ``root_pid`` 配下の全子孫 ``{pid: lstart}`` を抽出する（純粋）。"""
+    if root_pid <= 0 or not table:
+        return {}
+    children: dict[int, list[int]] = {}
+    for pid, (ppid, _pgid, _lstart) in table.items():
         children.setdefault(ppid, []).append(pid)
-        pgid_by_pid[pid] = pgid
 
     self_pid = os.getpid()
-    try:
-        self_pgid = os.getpgid(0)
-    except OSError:
-        self_pgid = 0
-
-    found_pids: set[int] = set()
-    found_pgids: set[int] = set()
+    found: dict[int, str] = {}
     queue = [root_pid]
     seen = {root_pid}
     while queue:
@@ -439,12 +434,37 @@ def _discover_descendants(root_pid: int) -> tuple[set[int], set[int]]:
             if child in seen or child == self_pid:
                 continue
             seen.add(child)
-            found_pids.add(child)
-            c_pgid = pgid_by_pid.get(child, 0)
-            if c_pgid > 0 and c_pgid != self_pgid:
-                found_pgids.add(c_pgid)
+            found[child] = table[child][2]
             queue.append(child)
-    return found_pids, found_pgids
+    return found
+
+
+def _filter_verified_targets(
+    tracked: Mapping[int, str],
+    table: Mapping[int, tuple[int, int, str]],
+) -> tuple[set[int], set[int]]:
+    """送信直前のプロセス表と ``(pid, lstart)`` が一致する PID とその PGID だけを返す。"""
+    self_pid = os.getpid()
+    try:
+        self_pgid = os.getpgid(0)
+    except OSError:
+        self_pgid = 0
+
+    verified_pids: set[int] = set()
+    verified_pgids: set[int] = set()
+    for pid, expected_lstart in tracked.items():
+        if pid <= 0 or pid == self_pid or not expected_lstart:
+            continue
+        entry = table.get(pid)
+        if entry is None:
+            continue
+        _ppid, pgid, current_lstart = entry
+        if current_lstart != expected_lstart:
+            continue
+        verified_pids.add(pid)
+        if pgid > 0 and pgid != self_pgid:
+            verified_pgids.add(pgid)
+    return verified_pids, verified_pgids
 
 
 class SasoriApiClient:
@@ -565,8 +585,10 @@ class SasoriProvider:
         self._active_scan_id: str = ""
         self._workdir: Optional[Path] = None
         self._client: Optional[SasoriApiClient] = None
-        self._tracked_pids: set[int] = set()
-        self._tracked_pgids: set[int] = set()
+        # (pid -> lstart) で追跡し、PID 再利用時の誤 kill を防ぐ
+        self._child_lstart: str = ""
+        self._tracked_descendants: dict[int, str] = {}
+        self._ps_error: str = ""
 
     def check_availability(self) -> ProviderAvailability:
         return check_sasori_availability(
@@ -607,25 +629,69 @@ class SasoriProvider:
             shutil.rmtree(self._workdir, ignore_errors=True)
             self._workdir = None
 
-    def _track_descendants(self) -> None:
-        proc = self._proc
-        if proc is None or not proc.pid:
+    def _update_tracked_from_table(
+        self,
+        table: Mapping[int, tuple[int, int, str]],
+        error: Optional[str],
+    ) -> None:
+        if error:
+            self._ps_error = error
             return
-        pids, pgids = _discover_descendants(proc.pid)
-        self._tracked_pids.update(pids)
-        self._tracked_pgids.update(pgids)
+        proc = self._proc
+        # 親が終了・reap 済みなら新規の子孫探索はしない（PID 再利用防止）
+        if proc is None or not proc.pid or proc.returncode is not None:
+            return
+        if not self._child_lstart and proc.pid in table:
+            self._child_lstart = table[proc.pid][2]
+        # 既知の追跡対象のうち終了または別プロセスに変わったものは削除
+        stale = [
+            pid for pid, expected in self._tracked_descendants.items()
+            if pid not in table or table[pid][2] != expected
+        ]
+        for pid in stale:
+            self._tracked_descendants.pop(pid, None)
+        # 親が同一プロセスであることを確認した上で子孫を追記
+        if proc.pid in table and (not self._child_lstart or table[proc.pid][2] == self._child_lstart):
+            for pid, lstart in _discover_descendants_from_table(proc.pid, table).items():
+                self._tracked_descendants[pid] = lstart
+
+    async def _track_descendants_async(self) -> None:
+        proc = self._proc
+        if os.name != "posix" or proc is None or not proc.pid or proc.returncode is not None:
+            return
+        table, err = await asyncio.to_thread(_read_process_table)
+        self._update_tracked_from_table(table, err)
+
+    def _collect_verified_signal_targets(
+        self,
+        table: Mapping[int, tuple[int, int, str]],
+        error: Optional[str],
+    ) -> tuple[set[int], set[int]]:
+        """送信直前にプロセス表と ``(pid, lstart)`` を再照合し、一致する PID/PGID のみ返す。"""
+        if error:
+            self._ps_error = error
+            return set(), set()
+        candidates = dict(self._tracked_descendants)
+        proc = self._proc
+        if proc is not None and proc.pid and self._child_lstart:
+            candidates[proc.pid] = self._child_lstart
+        return _filter_verified_targets(candidates, table)
 
     def _force_cleanup_sync(self) -> None:
-        """プロセス終了時（atexit）用の同期強制クリーンアップ。"""
-        if self._pgid > 0:
-            _signal_process_group(self._pgid, signal.SIGKILL)
-        for pgid in list(self._tracked_pgids):
-            _signal_process_group(pgid, signal.SIGKILL)
-        for pid in list(self._tracked_pids):
-            _signal_pid(pid, signal.SIGKILL)
-        if self._proc is not None and self._proc.returncode is None:
+        """プロセス終了時（atexit / SIGTERM）用の同期強制クリーンアップ（(pid, lstart) 検証付き）。"""
+        proc = self._proc
+        if os.name == "posix":
+            table, err = _read_process_table()
+            if proc is not None and proc.returncode is None:
+                self._update_tracked_from_table(table, err)
+            verified_pids, verified_pgids = self._collect_verified_signal_targets(table, err)
+            for pgid in verified_pgids:
+                _signal_process_group(pgid, signal.SIGKILL)
+            for pid in verified_pids:
+                _signal_pid(pid, signal.SIGKILL)
+        if proc is not None and proc.returncode is None:
             try:
-                self._proc.kill()
+                proc.kill()
             except Exception:
                 pass
         self._cleanup_workdir()
@@ -635,10 +701,10 @@ class SasoriProvider:
         while time.monotonic() < deadline:
             if proc.returncode is not None:
                 return False
-            self._track_descendants()
+            await self._track_descendants_async()
             try:
                 if await client.health() and proc.returncode is None:
-                    self._track_descendants()
+                    await self._track_descendants_async()
                     return True
             except Exception:
                 pass
@@ -654,7 +720,7 @@ class SasoriProvider:
         """DELETE 応答後に上流の協調停止（ブラウザ終了等）が完了する猶予を待つ。"""
         deadline = time.monotonic() + self.cooperative_stop_grace_seconds
         while time.monotonic() < deadline:
-            self._track_descendants()
+            await self._track_descendants_async()
             if proc is not None and proc.returncode is not None:
                 return
             try:
@@ -667,13 +733,14 @@ class SasoriProvider:
             await asyncio.sleep(min(0.05, max(0.01, deadline - time.monotonic())))
 
     async def stop(self) -> None:
-        """協調停止（DELETE + 猶予）→ SIGTERM → SIGKILL を PGID と追跡子孫全体へ送り、作業ディレクトリを削除する。"""
+        """協調停止（DELETE + 猶予）→ ``(pid, lstart)`` 検証付き SIGTERM → SIGKILL と作業ディレクトリ削除。"""
         scan_id = self._active_scan_id
         self._active_scan_id = ""
         client = self._client
         proc = self._proc
 
-        self._track_descendants()
+        if proc is not None and proc.returncode is None:
+            await self._track_descendants_async()
 
         if scan_id and client is not None and (proc is None or proc.returncode is None):
             delete_ok = False
@@ -687,54 +754,74 @@ class SasoriProvider:
             if delete_ok:
                 await self._wait_cooperative_stop_grace(client, scan_id, proc)
 
-        self._track_descendants()
-        pgid = self._pgid
-        descendant_pgids = set(self._tracked_pgids)
-        descendant_pids = set(self._tracked_pids)
+        if proc is not None and proc.returncode is None:
+            await self._track_descendants_async()
 
-        if proc is not None:
-            if proc.returncode is None:
-                if os.name == "posix" and pgid > 0:
+        # 送信直前にプロセス表を取り直し、(pid, lstart) が一致するプロセス・PGID にのみ SIGTERM を送る
+        if os.name == "posix":
+            table, err = await asyncio.to_thread(_read_process_table)
+            verified_pids, verified_pgids = self._collect_verified_signal_targets(table, err)
+            if proc is not None and proc.returncode is None:
+                for pgid in verified_pgids:
                     _signal_process_group(pgid, signal.SIGTERM)
-                else:
+                for pid in verified_pids:
+                    _signal_pid(pid, signal.SIGTERM)
+                if not verified_pids and not verified_pgids:
                     try:
                         proc.terminate()
                     except ProcessLookupError:
                         pass
-                for d_pgid in descendant_pgids:
-                    _signal_process_group(d_pgid, signal.SIGTERM)
-                for d_pid in descendant_pids:
-                    _signal_pid(d_pid, signal.SIGTERM)
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=self.term_grace_seconds)
                 except asyncio.TimeoutError:
-                    if os.name == "posix" and pgid > 0:
-                        _signal_process_group(pgid, signal.SIGKILL)
-                    else:
-                        try:
-                            proc.kill()
-                        except ProcessLookupError:
-                            pass
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=self.term_grace_seconds)
-                    except asyncio.TimeoutError:
-                        pass
+                    pass
+            elif verified_pids or verified_pgids:
+                for pgid in verified_pgids:
+                    _signal_process_group(pgid, signal.SIGTERM)
+                for pid in verified_pids:
+                    _signal_pid(pid, signal.SIGTERM)
 
-        # 親終了後も残る同一 PGID・別セッション子孫（detached Chromium 等）を SIGKILL で回収
-        if os.name == "posix":
-            all_pgids = ({pgid} if pgid > 0 else set()) | descendant_pgids
-            for target_pgid in all_pgids:
-                if _process_group_alive(target_pgid):
-                    _signal_process_group(target_pgid, signal.SIGKILL)
-            for target_pid in descendant_pids:
-                if _pid_alive(target_pid):
-                    _signal_pid(target_pid, signal.SIGKILL)
-            deadline = time.monotonic() + self.term_grace_seconds
-            while time.monotonic() < deadline and (
-                any(_process_group_alive(g) for g in all_pgids)
-                or any(_pid_alive(p) for p in descendant_pids)
-            ):
-                await asyncio.sleep(0.05)
+            # 猶予後に再照合し、なお生存する一致プロセス・PGID に SIGKILL を送る
+            table2, err2 = await asyncio.to_thread(_read_process_table)
+            still_pids, still_pgids = self._collect_verified_signal_targets(table2, err2)
+            if still_pids or still_pgids:
+                for pgid in still_pgids:
+                    _signal_process_group(pgid, signal.SIGKILL)
+                for pid in still_pids:
+                    _signal_pid(pid, signal.SIGKILL)
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=self.term_grace_seconds)
+                except asyncio.TimeoutError:
+                    pass
+            if still_pids or still_pgids:
+                deadline = time.monotonic() + self.term_grace_seconds
+                while time.monotonic() < deadline:
+                    t_chk, e_chk = await asyncio.to_thread(_read_process_table)
+                    rem_pids, _ = self._collect_verified_signal_targets(t_chk, e_chk)
+                    if not rem_pids or e_chk:
+                        break
+                    await asyncio.sleep(0.05)
+        elif proc is not None and proc.returncode is None:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=self.term_grace_seconds)
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=self.term_grace_seconds)
+                except asyncio.TimeoutError:
+                    pass
 
         if client is not None:
             await client.close()
@@ -742,8 +829,8 @@ class SasoriProvider:
         self._proc = None
         self._pgid = 0
         self._port = 0
-        self._tracked_pids.clear()
-        self._tracked_pgids.clear()
+        self._child_lstart = ""
+        self._tracked_descendants.clear()
         _ACTIVE_PROVIDERS.discard(self)
         self._cleanup_workdir()
 
@@ -771,6 +858,8 @@ class SasoriProvider:
         )
         fallback = ""
         final_notes = list(notes)
+        if self._ps_error:
+            final_notes.append(f"sasori_process_tracking_unavailable:{self._ps_error}")
         provisional = CrawlerRunResult(
             provider=self.name,
             state=state,
@@ -812,6 +901,7 @@ class SasoriProvider:
         headless: bool = True,
     ) -> CrawlerRunResult:
         """Sasori を管理起動してクロールを監視実行する（Phase 2 ライフサイクル）。"""
+        self._ps_error = ""
         availability = self.check_availability()
         if not availability.available:
             return self._result(
@@ -858,19 +948,19 @@ class SasoriProvider:
             )
 
         max_duration_s = max(0.1, float(max_duration_seconds))
-        payload = build_sasori_scan_payload(
-            entry_url,
-            max_depth=max_depth,
-            max_duration_ms=int(max_duration_s * 1000),
-            record_crawl_graph=record_crawl_graph,
-            headless=headless,
-        )
 
         async with self._sem:
             started_at = time.monotonic()
             self.state = CrawlerProviderState.STARTING
             _ACTIVE_PROVIDERS.add(self)
             try:
+                payload = build_sasori_scan_payload(
+                    entry_url,
+                    max_depth=max_depth,
+                    max_duration_ms=int(max_duration_s * 1000),
+                    record_crawl_graph=record_crawl_graph,
+                    headless=headless,
+                )
                 self._workdir = self._create_workdir()
                 self._port = _pick_ephemeral_port(SASORI_BIND_HOST)
                 cmd = self._build_launch_command(self._port)
@@ -889,7 +979,7 @@ class SasoriProvider:
                 self._proc = await asyncio.create_subprocess_exec(*cmd, **popen_kwargs)
                 if os.name == "posix" and self._proc.pid:
                     self._pgid = self._proc.pid
-                self._track_descendants()
+                await self._track_descendants_async()
                 self._client = SasoriApiClient(
                     f"http://{SASORI_BIND_HOST}:{self._port}",
                     timeout=min(5.0, self.startup_timeout_seconds),
@@ -923,7 +1013,7 @@ class SasoriProvider:
 
                 watchdog_deadline = started_at + max_duration_s + self.watchdog_grace_seconds
                 while True:
-                    self._track_descendants()
+                    await self._track_descendants_async()
                     if self.controller is not None:
                         try:
                             await self.controller.wait_if_paused_or_abort()

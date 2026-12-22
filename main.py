@@ -4757,6 +4757,8 @@ async def run_serve(args):
                 await _c
             except asyncio.CancelledError:
                 pass
+        from wscan.sasori_provider import cleanup_active_providers_sync
+        cleanup_active_providers_sync()
 
 
 async def run_triage(args):
@@ -5175,11 +5177,39 @@ def run_import_payloads(args):
         console.print(f"  {check_type}: [cyan]{len(payloads)}[/cyan]")
 
 
+def _install_sigterm_sasori_cleanup() -> None:
+    """SIGTERM 受信時に起動中の Sasori 子プロセス・作業ディレクトリを回収する（既存ハンドラは維持）。"""
+    import signal
+    if not hasattr(signal, "SIGTERM"):
+        return
+    try:
+        prev = signal.getsignal(signal.SIGTERM)
+    except Exception:
+        return
+
+    def _handle_sigterm(signum, frame):
+        try:
+            from wscan.sasori_provider import cleanup_active_providers_sync
+            cleanup_active_providers_sync()
+        except Exception:
+            pass
+        if callable(prev):
+            prev(signum, frame)
+            return
+        raise SystemExit(128 + signum)
+
+    try:
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+    except Exception:
+        pass
+
+
 def main():
     # Make stdout/stderr tolerant of non-ASCII output (streaming LLM text,
     # payload snippets) on consoles whose native codec can't encode it.
     from wscan.textio import configure_console
     configure_console()
+    _install_sigterm_sasori_cleanup()
     args = parse_args()
     try:
         if args.command == "setup":
