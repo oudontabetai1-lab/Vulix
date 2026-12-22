@@ -7,6 +7,7 @@ import uvicorn
 from fastapi.testclient import TestClient
 
 import main
+import wscan.monitor as monitor_mod
 from tests.test_config_accounts_notifications import PASSWORD, USERNAME, WEBHOOK, YAML, _load
 from wscan.monitor import MonitorServer
 from wscan.notification import NotificationManager
