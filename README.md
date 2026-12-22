@@ -758,7 +758,7 @@ python3 main.py capability-matrix -o cap.md  # ファイルへ書き出し
 | `scan.request_delay` | float | `0.5` | `--delay` / 基本設定 |
 | `scan.navigation_retries` | int | `2` | `--navigation-retries` / 基本設定 |
 
-`scan.allow_state_changing_probes` は YAML でも有効なキーです（`config/wscan.yaml` の `scan:` 配下に `allow_state_changing_probes: true` を書くと読み込まれます。既定は `false`）。状態変更し得る権限昇格・SPAプローブが許可されるため、本番環境では `true` にしないでください。具体的には、権限昇格プローブに加えて、SPA 自動有効化時のクリック探索と、SPA 観測で取得した非 GET ボディ（状態変更リクエスト）の再送も解禁されます。検証環境で明示的に許可する場合は `--allow-state-changing-probes` またはダッシュボードの機能フラグでも指定できます。
+`scan.allow_state_changing_probes` は YAML でも有効なキーです（`config/wscan.yaml` の `scan:` 配下に `allow_state_changing_probes: true` を書くと読み込まれます。既定は `false`）。状態変更し得る権限昇格・SPAプローブが許可されるため、本番環境では `true` にしないでください。具体的には、権限昇格プローブに加えて、SPA 自動有効化時のクリック探索と、SPA 観測で取得した非 GET ボディ（状態変更リクエスト）の再送も解禁されます。`features.sasori_crawl` が有効な場合は、Sasori クローラからの `POST`/`PUT`/`PATCH`/`DELETE` も許可されます。検証環境で明示的に許可する場合は `--allow-state-changing-probes` またはダッシュボードの機能フラグでも指定できます。
 
 ### `browser`
 
@@ -883,7 +883,7 @@ llm:
 | `features.agent_experience_memory` | bool | `false` | `agent --experience-memory` / 「Agent 経験記憶」 |
 | `features.agent_grounding_tools` | bool | `true` | `agent --grounding-tools/--no-grounding-tools` / 「Agent 決定論確認ツール」 |
 | `features.exploration_only_profile` | bool | `false` | `agent --exploration-only-profile` / 「探索専用/Advisor 権限境界」（opt-in） |
-| `features.sasori_crawl` | bool | `false` | `--sasori-crawl` / ダッシュボード「Sasori ブラウザクロール」・探索方式 `sasori_crawler`（任意・MIT License `Copyright (c) 2024 Karthik UJ`）。ローカル制御プロキシ経由で `GET`/`HEAD`/`OPTIONS`・除外 URL・スコープを強制し、HTTPS 対象は TLS 復号未実装のため `https_target_unsupported` で利用不可 |
+| `features.sasori_crawl` | bool | `false` | `--sasori-crawl` / ダッシュボード「Sasori ブラウザクロール」・探索方式 `sasori_crawler`（任意・MIT License `Copyright (c) 2024 Karthik UJ`）。ローカル制御プロキシ経由で、既定では `GET`/`HEAD`/`OPTIONS`（`scan.allow_state_changing_probes` 有効時を除く）・除外 URL・スコープを強制し、HTTPS 対象は TLS 復号未実装のため `https_target_unsupported` で利用不可 |
 
 ### `workspace` / `assessment_memory`
 
