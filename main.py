@@ -23,6 +23,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).parent))
 
 from wscan import llm_privacy as _llm_privacy  # noqa: E402
+from wscan.request_paths import REQUEST_PATH_FIELDS, RequestPathError  # noqa: E402
 
 # ──────────────────────────────────────────────────────────────────
 # Config file loader (config/wscan.yaml)
@@ -271,6 +272,15 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
     cfg["notify_severity"] = severity if severity in ("critical", "high", "medium", "low") else "high"
 
     return cfg
+
+
+def _operator_paths(config: dict) -> dict[str, tuple]:
+    """serve の要求がそのまま送り返してよい、運用者指定のパス（項目名 → 値の並び）。"""
+    qr = (config.get("mfa_totp_qr", ""), os.environ.get("WSCAN_MFA_TOTP_QR", ""))
+    paths = {name: (config.get(name, ""),) for name in REQUEST_PATH_FIELDS}
+    paths["mfa_totp_qr"] = paths["totp_qr"] = qr
+    paths["proxy_export"] = paths["proxy_export_file"]
+    return paths
 
 
 def _config_accounts(entries) -> list[dict]:
@@ -3838,6 +3848,8 @@ async def run_serve(args):
     monitor = MonitorServer(port=port, auth_token=auth_token,
                             assessment_memory_config=_CFG.get("assessment_memory", {}))
     monitor._sasori_operator_cfg = {"sasori_dir": _CFG.get("sasori_dir", "")}
+    monitor.bind_host = host
+    monitor.operator_paths = _operator_paths(_CFG)
     # ポータルで未保存の通知設定は config の notifications を使う。
     monitor.notify_defaults = {
         "webhook_url": _CFG.get("notify_webhook", ""),
@@ -4063,6 +4075,22 @@ async def run_serve(args):
                 )
             return
 
+        # 保存済み・定期実行を含め、使う時点でもパスと URL を検査する。
+        try:
+            _paths = monitor.request_paths(cfg)
+            _rejected = monitor._config_scope_error(cfg)
+        except RequestPathError as exc:
+            _rejected = str(exc)
+        if _rejected:
+            args._scan_terminal_status = "failed"
+            _print_terminal_outcome(console, "failed", _rejected)
+            rejection = {"message": _rejected}
+            if isinstance(cfg.get("_client_nonce"), str):
+                rejection["_client_nonce"] = cfg["_client_nonce"]
+            await monitor.emit("scan_rejected", rejection)
+            await monitor.emit_status(_rejected, "error")
+            return
+
         checks = cfg.get("checks") or _get_default_checks()
         # ダッシュボードで選択された LLM 設定を auto-config エンドポイント用にも反映
         if cfg.get("llm"):
@@ -4107,6 +4135,8 @@ async def run_serve(args):
         # 別経路で渡すので機能には影響しない）。資格情報の値はエンジン構築前に
         # 値ベース redaction へ登録し、他のイベントと同じ経路で伏せる。
         await emit_scan_started(monitor, cfg)
+        # 以降は検査で得た解決済みのパスを使う。
+        cfg = {**cfg, **_paths}
 
         from wscan.timeout_validation import validate_scan_timeouts
         try:

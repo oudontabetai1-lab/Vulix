@@ -72,7 +72,7 @@ Vulix（旧称 WScan）のダッシュボードをサーバー上で常時起動
 | 対象スコープ(拒否) | （`config/wscan.yaml` の `denied_target_hosts`） | `WSCAN_DENIED_HOSTS` | 空 |
 | スキャンの上限時間(分) | （`config/wscan.yaml` の `scan_timeout_minutes`） | `WSCAN_SCAN_TIMEOUT_MIN` | `0`（無効） |
 | プロキシ配下のIP信頼 | （`config/wscan.yaml` の `trust_proxy`） | `WSCAN_TRUST_PROXY` | `false` |
-| WebSocket の追加の信頼 Origin | （`config/wscan.yaml` の `allowed_ws_origins`） | `WSCAN_ALLOWED_WS_ORIGINS` | 空（同一オリジンのみ） |
+| 追加の信頼 Origin と許可ホスト | （`config/wscan.yaml` の `allowed_ws_origins`） | `WSCAN_ALLOWED_WS_ORIGINS` | 空（同一オリジン。名前は `localhost` のみ） |
 
 > セキュリティ: 社内イントラネット利用を想定し、ループバックやプライベートIP
 > （`192.168.0.0/16` `10.0.0.0/8` `172.16.0.0/12` 等。`0.0.0.0` バインドは実 LAN IP で判定）
@@ -235,7 +235,8 @@ export WSCAN_ALLOWED_WS_ORIGINS="https://wscan.intra.example.com"   # 複数は�
 
 指定は `scheme://host[:port]` の完全一致で、ワイルドカードは使えません。拒否すると、サーバーの
 ログに `Rejected /ws connection from untrusted Origin` と Origin の値が出ます。
-この確認は DNS rebinding を防ぐものではないため、認証トークンは引き続き設定してください。
+この設定は WebSocket だけでなく、下の「状態を変える HTTP 要求の確認」と「接続先の名前の確認」にも
+効きます。
 
 ### 状態を変える HTTP 要求の確認
 
@@ -251,6 +252,57 @@ POST / PUT / PATCH / DELETE は、認証の有無にかかわらず次の条件�
 
 `header_refresh_cmd` はシェルでコマンドを実行するため、`serve` では要求から受け付けません
 （`scan --header-refresh-cmd` で使ってください）。
+
+### 接続先の名前の確認（トークン未設定時）
+
+認証トークンが無い場合は、要求の `Host` が次のどれかでなければ 403 で拒否します。画面・API・
+静的ファイル・レポート・WebSocket のすべてが対象です（DNS rebinding 対策）。
+
+- IP アドレス（`192.168.1.10`、`[::1]` など。ポートは問わない）
+- `localhost`
+- `monitor.allowed_ws_origins` / `WSCAN_ALLOWED_WS_ORIGINS` に指定した Origin のホスト名
+  （この確認では scheme とポートを見ない）
+- `serve --host` に指定した名前
+
+`Host` が無い・複数ある・解釈できない場合も拒否します。`X-Forwarded-Host` は参照しません。
+`scan` / `agent` / `batch` が起動するダッシュボードにも適用されます。
+
+社内 DNS 名、`hosts` に登録した名前、mDNS 名（`*.local`）、Docker のサービス名などで
+**トークンなし**のまま使っていた場合は、次のどちらかで移行してください。
+
+```bash
+export WSCAN_AUTH_TOKEN="$(openssl rand -hex 16)"             # 推奨: トークンを設定する
+export WSCAN_ALLOWED_WS_ORIGINS="http://scanner.internal:8765" # または許可ホストに足す
+```
+
+`config/wscan.yaml` の `monitor.allowed_ws_origins` でも指定できます。`docker compose` で使う場合は
+トークンの設定か YAML を使ってください（付属の compose ファイルはこの環境変数をコンテナへ
+渡しません）。コンテナのヘルスチェック（`127.0.0.1`）はそのまま通ります。
+
+### 画面・API から指定できるパス
+
+画面や API の要求に含まれるファイルパスは、トークンの有無にかかわらず次の範囲に限ります。
+範囲外は、項目名を示して拒否します（黙って無視はしません）。
+
+| 使い方 | 指定できる場所 |
+| --- | --- |
+| 書き込み（`output_dir`、手動巡回の保存先、`learning_file`） | 出力ディレクトリ `output/` の中。`uploads/`、監査ログ、保存済み設定などサーバー管理のファイルは不可 |
+| 読み込み（TLS 証明書・鍵・CA、TOTP の QR 画像、ペイロード、手動巡回 JSON、Proxy エクスポート、`storage_state`、API 仕様、アカウントファイル） | `output/`（アップロード先 `output/uploads/` を含む）の中 |
+
+- 解決した実体の場所で判定します（`..`、絶対パス、シンボリックリンクで範囲外を指せません）。
+  `~`、`$`、`%` を含む指定は受け付けません。
+- 手動巡回の保存先は拡張子 `.json` が必要です。画面の既定値は `output/flows/manual_crawl.json` に
+  変わりました。CLI の `manual-crawl` / `record` が `flows/` に作ったファイルを画面で使うには、
+  アップロードするか CLI で指定してください。
+- URL 欄（対象 URL、ログイン URL、フローの移動先など）は `http://` / `https://` に限ります。
+- CLI の引数と、運用者が `config/wscan.yaml` や環境変数で指定したパスはこれまでどおり使えます
+  （要求で別の値に上書きする場合は上の制限が掛かります）。
+- 保存済みの定期スキャンや再実行の設定に範囲外のパスが残っていると、実行時に拒否します。
+  パスを直して保存し直してください。
+
+移行するには、ファイルをアップロードする（または `output/` の中へ置く）か、CLI / 設定ファイルで
+指定してください。アップロードできる拡張子に `.xml` / `.har` は含まれないため、その形式の
+Proxy エクスポートは `output/` の中へ置くか、CLI の `--proxy-export` を使ってください。
 
 ---
 
@@ -286,7 +338,10 @@ curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/v1/scan/results"
 | --- | --- |
 | 他端末からアクセスできない | `--host 0.0.0.0` で起動しているか、サーバーのファイアウォールで該当ポートが開いているか確認 |
 | ログイン後すぐ弾かれる | トークンが一致しているか確認。Cookie をブロックしていないか確認 |
+| ログインの送信が 403 になる | プロキシが `Host` を書き換えていないか確認。書き換える場合は公開 URL の Origin を `allowed_ws_origins` に指定 |
+| どの画面も 403 で「接続先の名前は許可されていない」と出る | トークンを設定するか、その名前の Origin を `allowed_ws_origins` に指定（[接続先の名前の確認](#接続先の名前の確認トークン未設定時)） |
+| スキャン開始などが「画面や API から指定できるのは…」で拒否される | アップロードを使うか、`output/` の中のパス、または CLI / 設定ファイルで指定（[指定できるパス](#画面api-から指定できるパス)） |
 | WebSocket が切れる | リバースプロキシの `Upgrade`/`Connection` ヘッダと `proxy_read_timeout` を確認 |
-| WebSocket がつながらず再接続を繰り返す (403) | サーバーログに Origin の拒否が出ていれば、プロキシの `Host` か `allowed_ws_origins` を確認（[Origin の確認](#websocket-の接続元originの確認)） |
+| WebSocket がつながらず再接続を繰り返す (403) | サーバーログに Origin か `Host` の拒否が出ていれば、プロキシの `Host` か `allowed_ws_origins` を確認（[Origin の確認](#websocket-の接続元originの確認)） |
 | Chromium が起動しない (Docker) | `--shm-size=1g` を指定しているか確認 |
 | ブラウザがサーバー上で開く | `--no-open-browser` を付ける（Docker 起動時は既定で無効） |

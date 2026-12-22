@@ -34,7 +34,11 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
-from wscan.url_scope import cross_site_rejection, redact_event_data, ws_origin_allowed
+from wscan.request_paths import RequestPathError, resolve_request_path, resolve_request_paths
+from wscan.url_scope import (
+    cross_site_rejection, host_header_allowed, is_local_resource_url,
+    redact_event_data, ws_origin_allowed,
+)
 from wscan.eta_estimator import EtaEstimator, EtaEstimate
 
 
@@ -53,8 +57,47 @@ _UPLOAD_ALLOWED_EXT = {
 }
 # OUTPUT_BASE 直下だが「スキャン成果物」ではない予約ディレクトリ。scan_id として
 # 解決させず、artifact 配信/削除ルートから隔離する（アップロードした秘匿ファイル保護）。
-_RESERVED_OUTPUT_NAMES = {"uploads", "context_chat"}
+_RESERVED_OUTPUT_NAMES = {"uploads", "context_chat", "flows"}
 ABORT_IDLE_MESSAGE = "実行中のスキャンはありません。"
+_DEFAULT_CRAWL_OUTPUT = "output/flows/manual_crawl.json"
+_LOCAL_URL_MESSAGE = "URL には http:// か https:// を指定してください。"
+_HOST_REJECTED_MESSAGE = (
+    "この接続先の名前は許可されていないため拒否しました。認証トークンを設定する"
+    "（--auth-token / WSCAN_AUTH_TOKEN）か、このホストの Origin を許可ホストとして "
+    "monitor.allowed_ws_origins / WSCAN_ALLOWED_WS_ORIGINS に追加してください。"
+    "IP アドレスと localhost は追加なしで使えます。"
+)
+
+
+class _HostGuard:
+    """認証トークンが無いとき、``Host`` が想定外の要求を HTTP / WebSocket とも拒否する。
+
+    素の ASGI ミドルウェアを一番外側に置くので、mount・静的ファイル・WebSocket を含む
+    全経路に効く（``@app.middleware("http")`` は WebSocket を通らない）。
+    """
+
+    def __init__(self, app, server: "MonitorServer"):
+        self.app = app
+        self.server = server
+
+    async def __call__(self, scope, receive, send):
+        kind = scope["type"]
+        if kind not in ("http", "websocket") or self.server.auth_token:
+            return await self.app(scope, receive, send)
+        hosts = [v.decode("latin-1") for k, v in scope.get("headers", []) if k.lower() == b"host"]
+        if host_header_allowed(hosts, self.server.allowed_ws_origins, self.server.bind_host):
+            return await self.app(scope, receive, send)
+        # ログや応答へ出すのは、安全な文字だけに置き換えて切り詰めた値。
+        shown = re.sub(r"[^A-Za-z0-9._:\[\]-]", "?", ", ".join(hosts))[:100]
+        _logger.warning("Rejected %s request (403, Host %r). %s", kind, shown, _HOST_REJECTED_MESSAGE)
+        if kind == "websocket":
+            await receive()  # websocket.connect
+            return await send({"type": "websocket.close", "code": 4403})
+        response = JSONResponse(
+            {"error": _HOST_REJECTED_MESSAGE, "host": shown}, status_code=403,
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
+        await response(scope, receive, send)
 
 # Name of the session cookie set after a successful token login.
 SESSION_COOKIE = "wscan_session"
@@ -401,6 +444,10 @@ class MonitorServer:
         # LLM config for auto-config HTTP endpoint (set by main.py after init)
         self.llm_cfg: dict = {}
         self.default_scan_cfg: dict = {}
+        # serve の --host（名前を指定した場合は接続先として許可する）。
+        self.bind_host: str = ""
+        # 運用者が YAML / 環境変数で指定したパス（項目名 → 値の並び）。要求の同じ値は通す。
+        self.operator_paths: dict[str, tuple] = {}
         # config/wscan.yaml の notifications（serve が設定。保存値が無いときだけ使う）。
         self.notify_defaults: dict = {}
         # D: CI/CD REST API state
@@ -553,8 +600,6 @@ class MonitorServer:
         エンジンが実際にアクセス/攻撃するため、in-scope の url を指定しつつ
         ここに範囲外ホストを混ぜる回避を防ぐ。
         """
-        if not (self.allowed_target_hosts or self.denied_target_hosts):
-            return None
         config = config or {}
         urls: list = []
         if config.get("url"):
@@ -570,11 +615,22 @@ class MonitorServer:
         # 攻撃フロー/シナリオの navigate 先もブラウザが実際に開くため検査対象。
         # in-scope の url を指定しつつ、フローで範囲外へ navigate する回避を防ぐ。
         urls += self._flow_nav_urls(config.get("flows"))
+        if any(is_local_resource_url(str(u)) for u in urls):
+            return _LOCAL_URL_MESSAGE
+        if not (self.allowed_target_hosts or self.denied_target_hosts):
+            return None
         for u in urls:
             err = self._scope_error(u)
             if err:
                 return err
         return None
+
+    def request_paths(self, config: dict) -> dict[str, str]:
+        """要求の設定にあるパス項目を検査し、使う値を返す（拒否は RequestPathError）。"""
+        return resolve_request_paths(config, base=OUTPUT_BASE, operator=self.operator_paths)
+
+    def request_path(self, field: str, value) -> str:
+        return resolve_request_path(field, value, base=OUTPUT_BASE, operator=self.operator_paths)
 
     def _execution_profile_denial(self, config: dict):
         """起動前の実行プロファイル／権限境界チェック（拒否時のみ BoundaryDecision を返す）。"""
@@ -686,6 +742,9 @@ class MonitorServer:
                 status, request.headers.get("origin", "")[:200],
             )
             return JSONResponse({"error": message}, status_code=status)
+
+        # 最後に登録するので一番外側になり、認証や Origin の判定より先に効く。
+        app.add_middleware(_HostGuard, server=self)
 
         @app.get("/favicon.ico", include_in_schema=False)
         async def favicon():
@@ -1417,6 +1476,8 @@ class MonitorServer:
             checks = body.get("checks") or []
             if isinstance(checks, str):
                 checks = [c.strip() for c in checks.replace(",", " ").split() if c.strip()]
+            if is_local_resource_url(url):
+                return JSONResponse({"error": _LOCAL_URL_MESSAGE}, status_code=400)
             sched = self.add_schedule(url, checks, int(body.get("depth", 2) or 2), interval)
             self._audit("schedule_add", self._client_ip(request), f"{url} ({interval}h)")
             return JSONResponse({"status": "ok", "schedule": sched})
@@ -1666,6 +1727,10 @@ class MonitorServer:
             scope_err = self._config_scope_error(config)
             if scope_err:
                 return JSONResponse({"error": scope_err}, status_code=403)
+            try:
+                self.request_paths(config)
+            except RequestPathError as exc:
+                return JSONResponse({"error": str(exc), "field": exc.field}, status_code=400)
 
             profile_denial = self._execution_profile_denial(config)
             if profile_denial is not None:
@@ -1989,7 +2054,15 @@ class MonitorServer:
             scope_err = self._scope_error(url)
             if scope_err:
                 return JSONResponse({"error": scope_err}, status_code=403)
-            output_path = (body.get("output_path") or "flows/manual_crawl.json").strip()
+            try:
+                output_path = self.request_path(
+                    "output_path", body.get("output_path") or _DEFAULT_CRAWL_OUTPUT
+                )
+                totp_qr = self.request_path(
+                    "totp_qr", body.get("totp_qr") or body.get("mfa_totp_qr")
+                )
+            except RequestPathError as exc:
+                return JSONResponse({"error": str(exc), "field": exc.field}, status_code=400)
             headless = bool(body.get("headless", False))
             proxy = (body.get("proxy") or "").strip()
             # stream=True … サーバ上のヘッドレス Chromium を画面配信し、
@@ -2018,7 +2091,7 @@ class MonitorServer:
                     # 秘匿値は ManualCrawlSession のメモリ上だけに渡し、status/event へは含めない。
                     totp_uri=body.get("totp_uri") or body.get("mfa_totp_uri") or "",
                     totp_secret=body.get("totp_secret") or body.get("mfa_totp_secret") or "",
-                    totp_qr=body.get("totp_qr") or body.get("mfa_totp_qr") or "",
+                    totp_qr=totp_qr,
                     totp_digits=body.get("totp_digits", body.get("mfa_totp_digits", 6)),
                     totp_period=body.get("totp_period", body.get("mfa_totp_period", 30)),
                     totp_algorithm=body.get(
@@ -2123,7 +2196,12 @@ class MonitorServer:
                 if scope_err:
                     return JSONResponse({"error": scope_err}, status_code=403)
 
-            output_path = (body.get("output_path") or "flows/manual_crawl.json").strip()
+            try:
+                output_path = self.request_path(
+                    "output_path", body.get("output_path") or _DEFAULT_CRAWL_OUTPUT
+                )
+            except RequestPathError as exc:
+                return JSONResponse({"error": str(exc), "field": exc.field}, status_code=400)
             # 取込 URL はすべて _scope_error で検証済み。seed 正規化が start_url の
             # 同一オリジンだけに絞って許可ホストの URL を落とさないよう、許可スコープ
             # （未設定時は取込 URL のホスト集合）を渡す。
@@ -2395,6 +2473,15 @@ class MonitorServer:
                     {"error": "url is required and must be a non-empty string"},
                     status_code=400,
                 )
+
+            login = config.get("login_url")
+            if any(is_local_resource_url(str(u)) for u in (url, login) if u):
+                return JSONResponse({"error": _LOCAL_URL_MESSAGE}, status_code=400)
+            try:
+                paths = self.request_paths(config)
+            except RequestPathError as exc:
+                return JSONResponse({"error": str(exc), "field": exc.field}, status_code=400)
+            config = {**config, **paths}
 
             raw_checks = config.get("checks")
             if isinstance(raw_checks, list):
@@ -4030,6 +4117,8 @@ class MonitorServer:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- proxy が no-referrer を付けてもログインの POST が同一オリジンと分かるようにする。 -->
+<meta name="referrer" content="same-origin">
 <title>Vulix — ログイン</title>
 <link rel="icon" type="image/png" href="/ui/favicon.png">
 <link rel="apple-touch-icon" href="/ui/apple-touch-icon.png">
@@ -4171,6 +4260,16 @@ class MonitorServer:
                 except RuntimeError:
                     pass
                 return
+            try:
+                self.request_paths(cfg)
+            except RequestPathError as exc:
+                try:
+                    asyncio.get_running_loop().create_task(
+                        self.emit("scan_rejected", rejection_data(str(exc), "path_rejected"))
+                    )
+                except RuntimeError:
+                    pass
+                return
             profile_denial = self._execution_profile_denial(cfg)
             if profile_denial is not None:
                 try:
@@ -4206,7 +4305,15 @@ class MonitorServer:
             # Optional extra_urls (list[str]) and manual_crawl_file (str) are
             # consumed by the engine on resume.
             extra_urls = msg.get("extra_urls", []) or []
-            flows = msg.get("flows", []) or []
+            flows = [
+                f for f in (msg.get("flows", []) or [])
+                if not any(is_local_resource_url(u) for u in self._flow_nav_urls([f]))
+            ]
+            rejection = None
+            try:
+                manual_file = self.request_path("manual_crawl_file", msg.get("manual_crawl_file"))
+            except RequestPathError as exc:
+                manual_file, rejection = "", str(exc)
             # レビュー時に追加される URL / フローもスコープ検査し、範囲外は除外する
             # （スキャン本体と同じ allow/deny を後段の navigate にも効かせる）。
             if self.allowed_target_hosts or self.denied_target_hosts:
@@ -4218,13 +4325,14 @@ class MonitorServer:
             self.crawl_review_action = {
                 "command": msg.get("command", "continue"),
                 "extra_urls": extra_urls,
-                "manual_crawl_file": msg.get("manual_crawl_file", "") or "",
+                "manual_crawl_file": manual_file,
                 # Manual attack scenarios built in the dashboard scenario editor.
                 "flows": flows,
             }
             # 解決済み＝再接続時に巡回レビューを再表示しない。
             self._clear_pending_interactive("crawl_review")
             self.crawl_review_event.set()
+            return rejection
 
     # ------------------------------------------------------------------
     # Pending interactive (operator-awaited modal) state
