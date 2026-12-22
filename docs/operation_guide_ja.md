@@ -46,10 +46,11 @@ http://127.0.0.1:8765
 
 ```bash
 export WSCAN_AUTH_TOKEN="$(openssl rand -hex 16)"
-python3 main.py serve --host 0.0.0.0 --port 8765 --auth-token "$WSCAN_AUTH_TOKEN"
+echo "Token: $WSCAN_AUTH_TOKEN"   # ログインに使用
+python3 main.py serve --host 0.0.0.0 --port 8765
 ```
 
-公開範囲を広げるときは、`WSCAN_AUTH_TOKEN` による認証に加え、ファイアウォール等で接続元を制限してください。
+トークンは環境変数 `WSCAN_AUTH_TOKEN` で渡します（`--auth-token` をコマンドラインに書くとプロセス一覧に表示されるため）。公開範囲を広げるときは、`WSCAN_AUTH_TOKEN` による認証に加え、ファイアウォール等で接続元を制限してください。
 
 この起動方法では、Target URL や認証情報を画面で確認してから検査を開始できます。
 

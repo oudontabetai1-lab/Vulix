@@ -10,7 +10,7 @@
 
 > **exploration engine への進化は段階的**です。現行の実装・CLI（`python3 main.py …`・内部パッケージ `wscan/`）はそのまま利用でき、Vulix ブランドと新しいエンジン語彙（Observer/Mapper/Planner/Executor/Evaluator/Learner）へ加算的に移行します。
 
-> **基本の操作面はブラウザで開くダッシュボードです**（`python3 main.py serve`）。通常・Agent・Hybrid の起動、機能フラグの切り替え、進捗確認、結果閲覧までダッシュボードで完結します。`scan`・`agent` などの CLI サブコマンドは自動化・CI・スクリプト用の補助入口です。
+> **基本の操作面はブラウザで開くダッシュボードです**（`python3 main.py serve --host 127.0.0.1`）。通常・Agent・Hybrid の起動、機能フラグの切り替え、進捗確認、結果閲覧までダッシュボードで完結します。`scan`・`agent` などの CLI サブコマンドは自動化・CI・スクリプト用の補助入口です。
 
 Vulix のモジュール入口では `python -m vulix explore URL` を `scan` の別名として、`python -m vulix replay URL --flows FILE`（または `--har FILE`）を記録フロー/HAR 再生として利用できます（`replay` は `scan` の別名で、内部は同じ `--flows`/`--har` 経路）。利用可能な別名は `python -m vulix --help` にも表示されます。パッケージとして `pip install .` すると、同じ入口が `vulix <subcommand> ...` コマンドとしても使えます（`python -m vulix` と同等の委譲）。
 
@@ -183,7 +183,7 @@ Agent モードの CLI で選べる検査種別は `xss sqli ssti os path_traver
 
 ### 統合ダッシュボード (/app)
 
-Vulix の標準ダッシュボードは `/app` です。`python3 main.py serve` を起動すると、ブラウザで `/app`（ポータル表示）が既定で開きます。`main.py scan` および `main.py agent` コマンドでダッシュボードを起動する場合も `/app` シェルが標準となり、開始されたスキャンのライブ Monitor 画面（`/app#/monitor?scan=<scan_id>`）へ直接ディープリンクして表示・ブラウザオープンします。ポータルではなく該当スキャンのライブ監視画面へ直接着地するため、従来のライブモニターと同じ感覚で進捗を確認できます（`--no-monitor` 指定時および `batch` モード実行時はダッシュボードの起動・ブラウザオープンは行われません）。
+Vulix の標準ダッシュボードは `/app` です。`python3 main.py serve --host 127.0.0.1` を起動すると、ブラウザで `/app`（ポータル表示）が既定で開きます。`main.py scan` および `main.py agent` コマンドでダッシュボードを起動する場合も `/app` シェルが標準となり、開始されたスキャンのライブ Monitor 画面（`/app#/monitor?scan=<scan_id>`）へ直接ディープリンクして表示・ブラウザオープンします。ポータルではなく該当スキャンのライブ監視画面へ直接着地するため、従来のライブモニターと同じ感覚で進捗を確認できます（`--no-monitor` 指定時および `batch` モード実行時はダッシュボードの起動・ブラウザオープンは行われません）。
 
 `/app` の上部には **共通ワークスペースヘッダー** を常駐させ、同じ Assessment の中で **4 つの作業ビュー（観測・探索・検査・レビュー）** と **独立した支援方式（手動・ルールベース・AI 支援）** を往来できます。ヘッダーには Assessment、対象（資格情報マスク済み）、現在の作業ビュー、支援方式（利用不可の組み合わせは理由を表示。Hybrid は新規の独立選択肢には含めず、旧 Normal / Agent / Hybrid 設定の出自・履歴・切り戻しを維持した非破壊の移行プレビューを提供）、通信状態、実行中ジョブ、停止操作、および全ビューで任意・読取専用のコパイロット（コンテキストチャット連携・LLM 無効時でも基本操作は継続可能）を常に表示します。ビューを移るだけでは開始・再開・再送・権限変更のどれも起こらず、権限変更には範囲と影響の明示確認とサーバー側権限境界の再検証を通します。通信中に観測またはレビューへ移る際は追加通信と待機中処理の停止を確認してから切り替え（停止不能・状態不明時は理由を示して保留、戻っても自動再開なし）、観測・レビューでは対象への追加通信を行いません。同じ Assessment 内ではサイトマップ/グラフ・通信履歴・結果/証跡・会話・ノート・進捗を共有しつつ、別の Assessment や認証主体には選択・機密データ・下書き・許可を持ち越しません。詳細は [ダッシュボード利用ガイド](docs/dashboard_usage_ja.md#共通ワークスペースの作業ビューと支援方式) を参照してください。
 
@@ -203,7 +203,7 @@ Vulix の標準ダッシュボードは `/app` です。`python3 main.py serve` 
 
 ## 3. クイックスタート
 
-> 基本はダッシュボードです。`python3 main.py serve` で起動し、ブラウザから設定・実行するのが標準的な使い方です（[5. ダッシュボード](#5-ダッシュボード)）。以下の CLI 手順は自動化・最短確認用の補助です。
+> 基本はダッシュボードです。`python3 main.py serve --host 127.0.0.1` で起動し、ブラウザから設定・実行するのが標準的な使い方です（[5. ダッシュボード](#5-ダッシュボード)）。以下の CLI 手順は自動化・最短確認用の補助です。
 
 ### 通常モード — 最短手順
 
@@ -335,7 +335,7 @@ TOTP はネイティブ生成を利用でき、従来の `mcp-totp-authenticator
 python3 main.py serve --host 127.0.0.1 --port 8765
 ```
 
-- **統合ダッシュボード (`/app`)**: `python3 main.py serve` 実行時に既定で起動・表示される標準ダッシュボードです。公式ロゴ（`vulix-logo-mark.png`）を配した左ナビゲーションレイルと上部ヘッダー（現在タイトル・接続バッジ）を備え、ポータル、スキャン履歴、監査ログ、Scan Setup、Monitor、Findings、Crawl、Traffic、Agent Skills、Settings のすべての機能を1つの画面で完結して利用できます。`main.py scan` および `main.py agent` コマンドでダッシュボードを起動する場合も `/app` シェルのライブ Monitor 画面（`/app#/monitor?scan=<scan_id>`）へ直接ディープリンクして表示・ブラウザオープンします（`--no-monitor` 指定時および `batch` モード実行時はダッシュボードの起動・ブラウザオープンは行われません）。これは通常の Web 運用および `serve` によるダッシュボード操作面（UI シェル）であり、自律探索を行う Agent / Hybrid エンジン内部の自律動作そのものとは区別されます。Traffic 画面（`/app#/traffic`）はスキャン中に記録された HTTP トラフィックの読み取り専用閲覧を提供し、リプレイ・ミューテーション・プロキシ連携は未提供のため無効表示されます。
+- **統合ダッシュボード (`/app`)**: `python3 main.py serve --host 127.0.0.1` 実行時に既定で起動・表示される標準ダッシュボードです。公式ロゴ（`vulix-logo-mark.png`）を配した左ナビゲーションレイルと上部ヘッダー（現在タイトル・接続バッジ）を備え、ポータル、スキャン履歴、監査ログ、Scan Setup、Monitor、Findings、Crawl、Traffic、Agent Skills、Settings のすべての機能を1つの画面で完結して利用できます。`main.py scan` および `main.py agent` コマンドでダッシュボードを起動する場合も `/app` シェルのライブ Monitor 画面（`/app#/monitor?scan=<scan_id>`）へ直接ディープリンクして表示・ブラウザオープンします（`--no-monitor` 指定時および `batch` モード実行時はダッシュボードの起動・ブラウザオープンは行われません）。これは通常の Web 運用および `serve` によるダッシュボード操作面（UI シェル）であり、自律探索を行う Agent / Hybrid エンジン内部の自律動作そのものとは区別されます。Traffic 画面（`/app#/traffic`）はスキャン中に記録された HTTP トラフィックの読み取り専用閲覧を提供し、リプレイ・ミューテーション・プロキシ連携は未提供のため無効表示されます。
 - **3ペイン Monitor**: 統合画面内の Monitor は巡回マップ・ブラウザ画面・ログ/Findings の3ペイン構成で、境界セパレータのドラッグ操作およびキーボード（矢印キー）によるリサイズ、折りたたみ・最大化、3種のレイアウトプリセット（標準・ブラウザ優先・ログ優先）、localStorage へのレイアウト保持、狭小画面での縦積み表示に対応します。
 - **Scan Setup と事前診断パネル (Readiness Panel)**: 5つの設定タブ（クロール・スコープ、検査項目・ペイロード、認証・ネットワーク、AI・自律探索、高度な設定・フロー）に加え、スキャン開始前に準備状況（DNS、HTTP 到達性、Proxy、TLS、Chromium、出力先、認証、WebSocket、スキャナ前提条件）を診断する事前サマリーパネル（Setup readiness panel）を備え、非合格項目の確認や設定変更時の再診断に対応します。
 - **Crawl <-> Findings 相互連携**: Crawl グラフ上のノード詳細から該当 URL の Finding 一覧（件数表示、未読込時は「unknown」）へ遷移でき、Findings 詳細からは Crawl グラフ上の該当ノード（未検出時は「クロールグラフ未検出」）へ直接リンクできます。
@@ -758,7 +758,7 @@ python3 main.py capability-matrix -o cap.md  # ファイルへ書き出し
 | `scan.request_delay` | float | `0.5` | `--delay` / 基本設定 |
 | `scan.navigation_retries` | int | `2` | `--navigation-retries` / 基本設定 |
 
-`scan.allow_state_changing_probes` は YAML でも有効なキーです（`config/wscan.yaml` の `scan:` 配下に `allow_state_changing_probes: true` を書くと読み込まれます。既定は `false`）。状態変更し得る権限昇格プローブが許可されるため、本番環境では `true` にしないでください。検証環境で明示的に許可する場合は `--allow-state-changing-probes` またはダッシュボードの機能フラグでも指定できます。
+`scan.allow_state_changing_probes` は YAML でも有効なキーです（`config/wscan.yaml` の `scan:` 配下に `allow_state_changing_probes: true` を書くと読み込まれます。既定は `false`）。状態変更し得る権限昇格・SPAプローブが許可されるため、本番環境では `true` にしないでください。具体的には、権限昇格プローブに加えて、SPA 自動有効化時のクリック探索と、SPA 観測で取得した非 GET ボディ（状態変更リクエスト）の再送も解禁されます。検証環境で明示的に許可する場合は `--allow-state-changing-probes` またはダッシュボードの機能フラグでも指定できます。
 
 ### `browser`
 

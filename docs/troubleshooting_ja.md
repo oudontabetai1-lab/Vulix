@@ -237,7 +237,7 @@ python3 main.py scan https://app.example.com \
 ダッシュボードは WebSocket でリアルタイム更新します。ブラウザの再読み込み、サーバー再起動、別ポート起動を試してください。
 
 ```bash
-python3 main.py serve --port 8766
+python3 main.py serve --host 127.0.0.1 --port 8766
 ```
 
 最終結果は `output/<timestamp>/` のファイルを正とします。UI 表示が途切れた場合でも、`evidence.json`、`report.html`、`scan_config.json` を確認してください。
