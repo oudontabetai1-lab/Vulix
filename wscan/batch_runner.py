@@ -153,6 +153,7 @@ class BatchRunner:
                     # opt-out できないと既存バッチが検出 SPA を勝手にクリックし始める。
                     # spa_crawl: true で明示 ON も可。
                     "spa_crawl", "auto_spa_crawl",
+                    "sasori_crawl", "sasori_required",
                     # LLM 送信ポリシー（未指定は呼び出し側で config 既定を補う）
                     "llm_send_policy", "allow_external_llm", "allowed_llm_endpoints"):
             if key in global_cfg:
@@ -195,7 +196,21 @@ class BatchRunner:
         start = time.time()
         try:
             from wscan.capability_manifest import get_default_checks as _get_default_checks
+            from wscan.sasori_provider import resolve_sasori_dir as _resolve_sasori_dir
             kwargs = dict(self.global_kwargs)
+            # browser.sasori_dir はオペレーター専用（YAML / WSCAN_SASORI_DIR のみ）
+            kwargs.pop("sasori_dir", None)
+            if "sasori_crawl" not in kwargs or "sasori_required" not in kwargs:
+                try:
+                    import main as _main_mod
+                    _base_cfg = getattr(_main_mod, "_CFG", {}) or {}
+                except Exception:
+                    _base_cfg = {}
+                kwargs.setdefault("sasori_crawl", bool(_base_cfg.get("sasori_crawl", False)))
+                kwargs.setdefault("sasori_required", bool(_base_cfg.get("sasori_required", False)))
+                kwargs["sasori_dir"] = _resolve_sasori_dir(_base_cfg)
+            else:
+                kwargs["sasori_dir"] = _resolve_sasori_dir()
             kwargs.update({
                 "url":            target.url,
                 "depth":          target.depth,

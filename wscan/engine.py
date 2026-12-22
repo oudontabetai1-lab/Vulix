@@ -1124,6 +1124,7 @@ class ScanEngine:
         self.checks = list(checks) if checks else _get_default_checks()
         self.timeout = timeout
         self.max_forms = max_forms
+        self.headless = bool(headless)
         self.ctf_mode = ctf_mode
         self.max_payloads = max_payloads
         self.fast_mode = fast_mode
@@ -4656,7 +4657,7 @@ class ScanEngine:
             CrawlerProviderState.FAILED,
         ):
             self._execution_failed = True
-            raise AbortScan(f"Sasori required but unavailable/failed: {result.reason}")
+            raise RuntimeError(f"Sasori required but unavailable/failed: {result.reason}")
         return result
 
     async def _phase_crawl(self) -> list:

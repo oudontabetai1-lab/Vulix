@@ -1,12 +1,16 @@
 """Sasori Provider と CrawlerProvider 契約の純粋単体テスト（サーバー/サブプロセス不使用）。"""
 from __future__ import annotations
 
+import ast
 import asyncio
-import re
+import os
 from pathlib import Path
+import re
+import stat
 
 import pytest
 
+from wscan.batch_runner import BatchRunner
 from wscan.crawler_provider import (
     BuiltinCrawlerProvider,
     CrawlerProviderState,
@@ -16,8 +20,11 @@ from wscan.crawler_provider import (
 )
 from wscan.permission_boundary import ExecutionProfile, PermissionBoundary
 from wscan.sasori_provider import (
+    SASORI_BIND_HOST,
     SASORI_PINNED_SHA,
     SasoriProvider,
+    _default_sasori_state_base,
+    build_child_env,
     build_phase2_include_regex,
     build_sasori_scan_payload,
     check_sasori_availability,
@@ -25,9 +32,15 @@ from wscan.sasori_provider import (
     resolve_sasori_dir,
     should_fallback_to_bfs,
 )
+from wscan.state_paths import INSTALL_ROOT
 
 
-def _make_fake_sasori_dir(tmp_path: Path, *, with_entry: bool = True, sha: str | None = SASORI_PINNED_SHA) -> Path:
+def _make_fake_sasori_dir(
+    tmp_path: Path,
+    *,
+    with_entry: bool = True,
+    sha: str | None = SASORI_PINNED_SHA,
+) -> Path:
     root = tmp_path / "sasori"
     (root / "dist" / "bin").mkdir(parents=True, exist_ok=True)
     if with_entry:
@@ -35,6 +48,14 @@ def _make_fake_sasori_dir(tmp_path: Path, *, with_entry: bool = True, sha: str |
     if sha is not None:
         (root / "dist" / ".vulix-sasori-sha").write_text(sha + "\n", encoding="utf-8")
     return root
+
+
+def _make_fake_node(tmp_path: Path, *, executable: bool = True) -> Path:
+    fake_node = tmp_path / "fake_node"
+    fake_node.write_text("#!/bin/sh\n", encoding="utf-8")
+    mode = 0o755 if executable else 0o644
+    fake_node.chmod(mode)
+    return fake_node
 
 
 def test_availability_order_feature_disabled_first(tmp_path: Path):
@@ -62,25 +83,28 @@ def test_availability_binary_missing_when_dir_empty_or_no_index(tmp_path: Path):
 
 
 def test_availability_unsupported_version_when_sha_missing_or_mismatch(tmp_path: Path):
+    fake_node = _make_fake_node(tmp_path)
     root_missing_sha = _make_fake_sasori_dir(tmp_path / "a", with_entry=True, sha=None)
     avail1 = check_sasori_availability(
-        feature_enabled=True, sasori_dir=str(root_missing_sha), node_executable="/bin/sh"
+        feature_enabled=True, sasori_dir=str(root_missing_sha), node_executable=str(fake_node)
     )
     assert not avail1.available
     assert avail1.reason == "unsupported_version"
 
     root_wrong_sha = _make_fake_sasori_dir(tmp_path / "b", with_entry=True, sha="0" * 40)
     avail2 = check_sasori_availability(
-        feature_enabled=True, sasori_dir=str(root_wrong_sha), node_executable="/bin/sh"
+        feature_enabled=True, sasori_dir=str(root_wrong_sha), node_executable=str(fake_node)
     )
     assert not avail2.available
     assert avail2.reason == "unsupported_version"
 
 
-def test_availability_node_missing_and_available(tmp_path: Path):
+def test_availability_node_missing_non_executable_and_available(tmp_path: Path):
     root = _make_fake_sasori_dir(tmp_path, with_entry=True, sha=SASORI_PINNED_SHA)
-    fake_node = tmp_path / "fake_node"
-    fake_node.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_node_ok = _make_fake_node(tmp_path / "ok", executable=True) if False else _make_fake_node(tmp_path, executable=True)
+    non_exec = tmp_path / "non_exec_node"
+    non_exec.write_text("#!/bin/sh\n", encoding="utf-8")
+    non_exec.chmod(stat.S_IRUSR | stat.S_IWUSR)
 
     avail_no_node = check_sasori_availability(
         feature_enabled=True, sasori_dir=str(root), node_executable=""
@@ -88,8 +112,15 @@ def test_availability_node_missing_and_available(tmp_path: Path):
     assert not avail_no_node.available
     assert avail_no_node.reason == "node_missing"
 
+    if os.name == "posix" and os.geteuid() != 0:
+        avail_non_exec = check_sasori_availability(
+            feature_enabled=True, sasori_dir=str(root), node_executable=str(non_exec)
+        )
+        assert not avail_non_exec.available
+        assert avail_non_exec.reason == "node_missing"
+
     avail_ok = check_sasori_availability(
-        feature_enabled=True, sasori_dir=str(root), node_executable=str(fake_node)
+        feature_enabled=True, sasori_dir=str(root), node_executable=str(fake_node_ok)
     )
     assert avail_ok.available
     assert avail_ok.status == "available"
@@ -114,15 +145,21 @@ def test_resolve_sasori_dir_env_overrides_config():
     [
         ("http://127.0.0.1:8000/", True),
         ("http://localhost:3000/app", True),
+        ("http://LOCALHOST:3000/app", True),
         ("https://127.0.0.1/login", True),
         ("http://example.com/", False),
         ("https://192.168.1.10/", False),
         ("http://127.0.0.1.evil.test/", False),
+        ("http://evil.example\\@localhost/", False),
+        ("http://user:pass@127.0.0.1:8000/", False),
+        ("http://localhost@evil.example/", False),
+        ("http://127.0.0.1:8000/a b", False),
+        ("http://127.0.0.1:8000/\n", False),
         ("file:///etc/passwd", False),
         ("", False),
     ],
 )
-def test_is_loopback_target_url(url: str, expected: bool):
+def test_is_loopback_target_url_and_bypass_defenses(url: str, expected: bool):
     assert is_loopback_target_url(url) is expected
 
 
@@ -136,49 +173,165 @@ def test_phase2_include_regex_matches_origin_only():
     assert not rx.search("http://127.0.0.1:30001/")
     assert not rx.search("http://127.0.0.1:3000.evil.test/")
 
+    upper_rx = re.compile(build_phase2_include_regex("http://LOCALHOST:3000/"))
+    assert upper_rx.search("http://localhost:3000/page")
 
-def test_build_sasori_scan_payload_rejects_non_loopback():
+
+def test_build_sasori_scan_payload_exact_upstream_keys():
+    """H2: 上流 configModel.ts (bfaba964) の全必須キーと型・範囲を厳密に検証する。"""
     with pytest.raises(ValueError, match="non_loopback_target_rejected"):
         build_sasori_scan_payload("https://example.com/")
 
     payload = build_sasori_scan_payload("http://127.0.0.1:8080/home", max_depth=3)
-    assert payload["crawler"]["entryPoint"] == "http://127.0.0.1:8080/home"
-    assert payload["crawler"]["maxDepth"] == 3
-    assert payload["crawler"]["recordCrawlGraph"] is True
-    assert payload["browser"]["instances"] == 1
+    assert set(payload.keys()) == {"browser", "crawler"}
+
+    browser = payload["browser"]
+    assert set(browser.keys()) == {"headless", "maximize", "proxy", "instances"}
+    assert browser["headless"] is True
+    assert browser["maximize"] is False
+    assert browser["instances"] == 1
+    assert set(browser["proxy"].keys()) == {"enabled", "host", "port"}
+    assert browser["proxy"] == {"enabled": False, "host": "", "port": 0}
+
+    crawler = payload["crawler"]
+    assert set(crawler.keys()) == {
+        "entryPoint",
+        "eventTimeout",
+        "navigationTimeout",
+        "eventWait",
+        "maxDuration",
+        "elements",
+        "maxChildren",
+        "maxDepth",
+        "includeRegexes",
+        "excludeRegexes",
+        "recordCrawlGraph",
+    }
+    assert crawler["entryPoint"] == "http://127.0.0.1:8080/home"
+    assert 1000 <= crawler["eventTimeout"] <= 300_000
+    assert 1000 <= crawler["navigationTimeout"] <= 300_000
+    assert 0 <= crawler["eventWait"] <= 10_000
+    assert 1000 <= crawler["maxDuration"] <= 3_600_000
+    assert isinstance(crawler["elements"], list) and len(crawler["elements"]) >= 1
+    assert 0 <= crawler["maxChildren"] <= 1000
+    assert crawler["maxDepth"] == 3
+    assert len(crawler["includeRegexes"]) == 1
+    assert crawler["excludeRegexes"] == []
+    assert crawler["recordCrawlGraph"] is True
+
+
+def test_launch_command_pins_loopback_host_and_resolves_relative_dir(tmp_path: Path, monkeypatch):
+    """M4 + M6: 相対パス解決と --host 127.0.0.1 固定・PATH sasori 不使用を検証する。"""
+    root = _make_fake_sasori_dir(tmp_path, with_entry=True, sha=SASORI_PINNED_SHA)
+    fake_node = _make_fake_node(tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    provider = SasoriProvider(
+        feature_enabled=True,
+        sasori_dir="sasori",
+        node_executable=str(fake_node),
+    )
+    assert Path(provider.sasori_dir).is_absolute()
+    assert provider.sasori_dir == str(root.resolve())
+
+    cmd = provider._build_launch_command(18765)
+    assert cmd[0] == str(fake_node.resolve())
+    assert Path(cmd[1]).is_absolute()
+    assert cmd[2:] == ["api", "--host", SASORI_BIND_HOST, "--port", "18765"]
+    assert SASORI_BIND_HOST == "127.0.0.1"
+
+
+def test_build_child_env_strips_secrets_and_keeps_runtime_allowlist():
+    """L3: 子プロセス env は最小 allowlist のみ継承し、API キー等を渡さない。"""
+    parent = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": "/tmp/home",
+        "NODE_OPTIONS": "--max-old-space-size=512",
+        "PUPPETEER_CACHE_DIR": "/tmp/pptr",
+        "OPENAI_API_KEY": "sk-secret",
+        "ANTHROPIC_API_KEY": "sk-ant-secret",
+        "GEMINI_API_KEY": "gem-secret",
+        "WSCAN_AUTH_TOKEN": "tok-secret",
+        "WSCAN_SASORI_DIR": "/opt/sasori",
+    }
+    child = build_child_env(parent)
+    assert child["PATH"] == "/usr/bin:/bin"
+    assert child["HOME"] == "/tmp/home"
+    assert child["NODE_OPTIONS"] == "--max-old-space-size=512"
+    assert child["PUPPETEER_CACHE_DIR"] == "/tmp/pptr"
+    for secret_key in (
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "WSCAN_AUTH_TOKEN",
+        "WSCAN_SASORI_DIR",
+    ):
+        assert secret_key not in child
+
+
+def test_default_sasori_state_base_avoids_repo_checkout_config():
+    """L2: ソース checkout の config/ 配下へ作業ディレクトリを作らない。"""
+    base = _default_sasori_state_base().resolve()
+    assert base != (INSTALL_ROOT / "config").resolve()
+
+
+def test_main_serve_keeps_sasori_dir_operator_only():
+    """M6: main.py の serve 起動経路がリクエスト cfg から sasori_dir を受理しないことを保証する。"""
+    src = (INSTALL_ROOT / "main.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    found_sasori_dir_kw = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            for kw in node.keywords:
+                if kw.arg == "sasori_dir":
+                    found_sasori_dir_kw.append(ast.unparse(kw.value))
+    assert found_sasori_dir_kw, "ScanEngine 呼び出しに sasori_dir 配線が見つかりません"
+    for expr in found_sasori_dir_kw:
+        assert "_CFG" in expr, f"sasori_dir がオペレーター専用 _CFG 以外から渡されています: {expr}"
+        assert "cfg.get" not in expr, f"リクエスト由来 cfg から sasori_dir を読んでいます: {expr}"
+
+
+def test_batch_runner_forwards_sasori_flags(tmp_path: Path):
+    """L5: batch_runner が global.sasori_crawl / sasori_required を配線すること。"""
+    batch_file = tmp_path / "batch.yaml"
+    batch_file.write_text(
+        "global:\n"
+        "  sasori_crawl: true\n"
+        "  sasori_required: true\n"
+        "targets:\n"
+        "  - url: http://127.0.0.1:9000/\n",
+        encoding="utf-8",
+    )
+    runner = BatchRunner.load_from_yaml(str(batch_file))
+    assert runner.global_kwargs["sasori_crawl"] is True
+    assert runner.global_kwargs["sasori_required"] is True
 
 
 def test_completeness_invariants_never_false_complete():
-    # failed with 0 nodes -> partial (scan_error), never complete
     comp, reasons = evaluate_provider_completeness(CrawlerProviderState.FAILED, node_count=0)
     assert comp == "partial"
     assert "scan_error" in reasons
 
-    # cancelled -> partial (scan_aborted)
     comp, reasons = evaluate_provider_completeness(CrawlerProviderState.CANCELLED, node_count=5)
     assert comp == "partial"
     assert "scan_aborted" in reasons
 
-    # completed with 0 nodes -> unknown (empty_scan)
     comp, reasons = evaluate_provider_completeness(CrawlerProviderState.COMPLETED, node_count=0)
     assert comp == "unknown"
     assert "empty_scan" in reasons
 
-    # completed with duration exhausted -> partial
     comp, reasons = evaluate_provider_completeness(
         CrawlerProviderState.COMPLETED, node_count=3, duration_exhausted=True
     )
     assert comp == "partial"
     assert "scan_gaps_present" in reasons
 
-    # completed without crawl graph -> unknown (never complete)
     comp, reasons = evaluate_provider_completeness(
         CrawlerProviderState.COMPLETED, node_count=3, record_crawl_graph=False
     )
     assert comp == "unknown"
     assert "crawl_graph_not_recorded" in reasons
 
-    # completed with nodes and crawl graph -> complete
     comp, reasons = evaluate_provider_completeness(
         CrawlerProviderState.COMPLETED, node_count=3, record_crawl_graph=True
     )
@@ -207,10 +360,8 @@ def test_should_fallback_to_bfs_respects_sasori_required():
 
 def test_flag_off_and_non_loopback_and_advisor_boundary_do_not_launch(tmp_path: Path):
     root = _make_fake_sasori_dir(tmp_path, with_entry=True, sha=SASORI_PINNED_SHA)
-    fake_node = tmp_path / "fake_node"
-    fake_node.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_node = _make_fake_node(tmp_path)
 
-    # 1. flag off -> unavailable (feature_disabled), nothing launched
     p_off = SasoriProvider(
         feature_enabled=False, sasori_dir=str(root), node_executable=str(fake_node)
     )
@@ -220,7 +371,6 @@ def test_flag_off_and_non_loopback_and_advisor_boundary_do_not_launch(tmp_path: 
     assert res_off.fallback_provider == "playwright_bfs"
     assert res_off.completeness != "complete"
 
-    # 2. non-loopback rejected at provider entry
     p_on = SasoriProvider(
         feature_enabled=True, sasori_dir=str(root), node_executable=str(fake_node)
     )
@@ -229,7 +379,6 @@ def test_flag_off_and_non_loopback_and_advisor_boundary_do_not_launch(tmp_path: 
     assert res_ext.reason == "non_loopback_target_rejected"
     assert res_ext.completeness != "complete"
 
-    # 3. advisor permission boundary denies launch
     boundary = PermissionBoundary(ExecutionProfile.ADVISOR, feature_enabled=True)
     p_adv = SasoriProvider(
         feature_enabled=True,
@@ -252,7 +401,10 @@ def test_record_provider_notes_works_without_monitor():
             self.wave_errors.append(note)
 
     eng = _DummyEngine()
-    record_provider_notes(eng, ("sasori_unavailable:sasori_binary_missing", "sasori_fallback_to_bfs:sasori_binary_missing"))
+    record_provider_notes(
+        eng,
+        ("sasori_unavailable:sasori_binary_missing", "sasori_fallback_to_bfs:sasori_binary_missing"),
+    )
     assert eng.wave_errors == [
         "sasori_unavailable:sasori_binary_missing",
         "sasori_fallback_to_bfs:sasori_binary_missing",

@@ -1,15 +1,13 @@
-"""Sasori Provider のライフサイクル結合テスト（loopback モックサーバー＋偽子・孫プロセス）。
+"""Sasori Provider のライフサイクル結合テスト（loopback モックサーバー＋別セッション孫プロセス＋ScanEngine.run()）。
 
-Sasori 実体は使わず、``sys.executable`` で起動するモック REST サーバー＋孫プロセスを用いて
-以下を検証する:
-- 正常完了 / 0 件完了（unknown）
-- 起動失敗（crash / health 失敗）
-- 実行中クラッシュ
-- ウォッチドッグタイムアウト
-- ScanController 経由の取消（協調停止 DELETE → SIGTERM/SIGKILL）
-- 停止後に子・孫プロセス（および PGID）が孤児として残らないこと
-- 作業ディレクトリが state 配下に作られ、終了後に削除されること
-- ``sasori_required=true`` と ``false`` のフォールバック境界差
+Sasori 実体は使わず、``sys.executable`` で起動するモック REST サーバー＋別セッション孫プロセス
+（Puppeteer の ``detached: true`` Chromium 相当）を用いて以下を検証する:
+- 正常完了 / 0 件完了（unknown） / 相対 sasori_dir / env 秘匿隔離 / --host 127.0.0.1 固定
+- 起動失敗（crash / POST 400 例外捕捉と BFS フォールバック）
+- 実行中クラッシュ・タイムアウトでの別セッション孫プロセス回収（孤児ゼロ）
+- inventory / crawl-graph 取得失敗時に偽の complete を出さないこと
+- ScanController 経由の取消（DELETE 後の協調停止猶予 → SIGTERM/SIGKILL）
+- 実 ``ScanEngine.run()`` 配線（未導入→BFS 続行、required=true→failed）
 """
 from __future__ import annotations
 
@@ -20,10 +18,12 @@ from pathlib import Path
 import sys
 import textwrap
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from wscan.crawler_provider import CrawlerProviderState
+from wscan.engine import ScanEngine
 from wscan.intervention import ScanController
 from wscan.sasori_provider import SASORI_PINNED_SHA, SasoriProvider
 
@@ -34,11 +34,12 @@ _MOCK_SASORI_SCRIPT = textwrap.dedent(
     import signal
     import subprocess
     import sys
+    import threading
     import time
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     args = sys.argv[1:]
-    host = "127.0.0.1"
+    host = ""
     port = 0
     for idx, val in enumerate(args):
         if val == "--host" and idx + 1 < len(args):
@@ -49,18 +50,26 @@ _MOCK_SASORI_SCRIPT = textwrap.dedent(
     state_file = os.environ["MOCK_SASORI_STATE_FILE"]
     mode = os.environ.get("MOCK_SASORI_MODE", "complete")
 
-    # 孫プロセス（Chromium 相当）を 1 つ生み、PID と PGID を記録する
+    # 別セッション（detached: true の Chromium 相当）で孫プロセスを 1 つ生む
     grandchild = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(60)"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        start_new_session=(os.name == "posix"),
     )
     meta = {
+        "host": host,
+        "port": port,
         "child_pid": os.getpid(),
         "grandchild_pid": grandchild.pid,
-        "pgid": os.getpgid(0) if hasattr(os, "getpgid") else 0,
+        "child_pgid": os.getpgid(0) if hasattr(os, "getpgid") else 0,
+        "grandchild_pgid": os.getpgid(grandchild.pid) if hasattr(os, "getpgid") else 0,
         "cwd": os.getcwd(),
+        "env_keys": sorted(os.environ.keys()),
         "delete_called": False,
+        "delete_at": 0.0,
+        "stopped_at": 0.0,
+        "sigterm_at": 0.0,
         "payload": None,
     }
 
@@ -73,12 +82,16 @@ _MOCK_SASORI_SCRIPT = textwrap.dedent(
     if mode == "fail_start":
         sys.exit(2)
 
-    if mode == "health_hang":
-        time.sleep(60)
-        sys.exit(0)
-
     polls = {"count": 0}
     scan_status = {"value": "running"}
+
+    def _on_sigterm(signum, frame):
+        meta["sigterm_at"] = time.monotonic()
+        save_meta()
+        if mode != "ignore_sigterm":
+            os._exit(0)
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *a):
@@ -100,17 +113,23 @@ _MOCK_SASORI_SCRIPT = textwrap.dedent(
                 polls["count"] += 1
                 if mode == "crash_mid_scan" and polls["count"] >= 2:
                     os._exit(3)
-                if mode in ("complete", "empty") and polls["count"] >= 2:
+                if mode in ("complete", "empty", "inventory_500", "graph_500") and polls["count"] >= 2:
                     scan_status["value"] = "completed"
                 elif mode == "remote_failed" and polls["count"] >= 2:
                     scan_status["value"] = "failed"
                 self._send(200, {"id": "scan-1", "status": scan_status["value"]})
                 return
             if self.path == "/api/v1/scans/scan-1/inventory":
+                if mode == "inventory_500":
+                    self._send(500, {"error": "inventory_error"})
+                    return
                 states = [] if mode == "empty" else [{"url": "http://127.0.0.1:9000/", "crawlDepth": 0}]
                 self._send(200, {"stats": {"states": len(states)}, "states": states})
                 return
             if self.path == "/api/v1/scans/scan-1/crawl-graph":
+                if mode == "graph_500":
+                    self._send(500, {"error": "graph_error"})
+                    return
                 nodes = [] if mode == "empty" else [{"id": "n1", "url": "http://127.0.0.1:9000/"}]
                 self._send(200, {"nodes": nodes, "edges": []})
                 return
@@ -122,6 +141,9 @@ _MOCK_SASORI_SCRIPT = textwrap.dedent(
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 meta["payload"] = json.loads(raw.decode("utf-8"))
                 save_meta()
+                if mode == "post_400":
+                    self._send(400, {"error": "validation_failed"})
+                    return
                 self._send(201, {"id": "scan-1", "status": "running"})
                 return
             self._send(404, {"error": "not_found"})
@@ -129,14 +151,23 @@ _MOCK_SASORI_SCRIPT = textwrap.dedent(
         def do_DELETE(self):
             if self.path == "/api/v1/scans/scan-1":
                 meta["delete_called"] = True
+                meta["delete_at"] = time.monotonic()
+                save_meta()
+                if mode == "delayed_coop_stop":
+                    def _finish_stop():
+                        time.sleep(0.2)
+                        scan_status["value"] = "stopped"
+                        meta["stopped_at"] = time.monotonic()
+                        save_meta()
+                    threading.Thread(target=_finish_stop, daemon=True).start()
+                    self._send(202, {"id": "scan-1", "status": "stopping"})
+                    return
                 scan_status["value"] = "stopped"
+                meta["stopped_at"] = time.monotonic()
                 save_meta()
                 self._send(200, {"id": "scan-1", "status": "stopped"})
                 return
             self._send(404, {"error": "not_found"})
-
-    if mode == "ignore_sigterm":
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
     server = ThreadingHTTPServer((host, port), Handler)
     try:
@@ -170,53 +201,57 @@ def _pid_alive(pid: int) -> bool:
 def _assert_no_orphans_and_workdir_cleaned(state_file: Path, state_base: Path) -> dict:
     assert state_file.is_file()
     meta = json.loads(state_file.read_text(encoding="utf-8"))
-    # 子プロセス・孫プロセスともに残っていないこと
-    deadline = time.monotonic() + 2.0
+    if os.name == "posix":
+        # 孫が別セッション（detached）で起動されていることを確認（H4）
+        assert meta["grandchild_pgid"] != meta["child_pgid"]
+    deadline = time.monotonic() + 2.5
     while time.monotonic() < deadline and (
         _pid_alive(meta["child_pid"]) or _pid_alive(meta["grandchild_pid"])
     ):
         time.sleep(0.05)
     assert not _pid_alive(meta["child_pid"]), f"child orphan alive: {meta['child_pid']}"
     assert not _pid_alive(meta["grandchild_pid"]), f"grandchild orphan alive: {meta['grandchild_pid']}"
-    # 作業ディレクトリは state 配下に作られ、終了後に削除されていること
     cwd = Path(meta["cwd"])
     assert state_base.resolve() in cwd.resolve().parents
     assert not cwd.exists()
     return meta
 
 
-def test_sasori_lifecycle_complete_and_cleanup(tmp_path: Path, monkeypatch):
-    root = _setup_mock_install(tmp_path)
+def test_sasori_lifecycle_complete_relative_dir_and_env_isolation(tmp_path: Path, monkeypatch):
+    """正常完了・相対 sasori_dir (M4)・--host 127.0.0.1 固定 (M6)・API キー非継承 (L3)。"""
+    _setup_mock_install(tmp_path)
     state_file = tmp_path / "mock_state.json"
     state_base = tmp_path / "state"
-    monkeypatch.setenv("MOCK_SASORI_STATE_FILE", str(state_file))
-    monkeypatch.setenv("MOCK_SASORI_MODE", "complete")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-must-not-leak")
+    monkeypatch.setenv("WSCAN_AUTH_TOKEN", "tok-must-not-leak")
+    monkeypatch.chdir(tmp_path)
 
     provider = SasoriProvider(
         feature_enabled=True,
-        sasori_dir=str(root),
+        sasori_dir="mock_sasori",  # 相対パス
         node_executable=sys.executable,
         state_base_dir=state_base,
         poll_interval_seconds=0.05,
         startup_timeout_seconds=5.0,
         concurrency_semaphore=asyncio.Semaphore(1),
+        extra_env={"MOCK_SASORI_STATE_FILE": str(state_file), "MOCK_SASORI_MODE": "complete"},
     )
     result = asyncio.run(provider.run("http://127.0.0.1:9000/", max_duration_seconds=10.0))
 
     assert result.state == CrawlerProviderState.COMPLETED
     assert result.completeness == "complete"
     assert result.node_count == 1
-    assert result.fallback_provider == ""
     meta = _assert_no_orphans_and_workdir_cleaned(state_file, state_base)
-    assert meta["payload"]["crawler"]["entryPoint"] == "http://127.0.0.1:9000/"
+    assert meta["host"] == "127.0.0.1"
+    assert meta["payload"]["browser"]["proxy"]["enabled"] is False
+    assert "OPENAI_API_KEY" not in meta["env_keys"]
+    assert "WSCAN_AUTH_TOKEN" not in meta["env_keys"]
 
 
-def test_sasori_lifecycle_empty_scan_is_unknown(tmp_path: Path, monkeypatch):
+def test_sasori_lifecycle_empty_scan_is_unknown(tmp_path: Path):
     root = _setup_mock_install(tmp_path)
     state_file = tmp_path / "mock_state.json"
     state_base = tmp_path / "state"
-    monkeypatch.setenv("MOCK_SASORI_STATE_FILE", str(state_file))
-    monkeypatch.setenv("MOCK_SASORI_MODE", "empty")
 
     provider = SasoriProvider(
         feature_enabled=True,
@@ -226,6 +261,7 @@ def test_sasori_lifecycle_empty_scan_is_unknown(tmp_path: Path, monkeypatch):
         poll_interval_seconds=0.05,
         startup_timeout_seconds=5.0,
         concurrency_semaphore=asyncio.Semaphore(1),
+        extra_env={"MOCK_SASORI_STATE_FILE": str(state_file), "MOCK_SASORI_MODE": "empty"},
     )
     result = asyncio.run(provider.run("http://127.0.0.1:9000/", max_duration_seconds=10.0))
 
@@ -235,12 +271,39 @@ def test_sasori_lifecycle_empty_scan_is_unknown(tmp_path: Path, monkeypatch):
     _assert_no_orphans_and_workdir_cleaned(state_file, state_base)
 
 
-def test_sasori_lifecycle_start_failure_fallback_and_cleanup(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("mode,expected_note", [
+    ("inventory_500", "sasori_inventory_fetch_failed:"),
+    ("graph_500", "sasori_crawl_graph_fetch_failed:"),
+])
+def test_sasori_lifecycle_fetch_error_never_returns_complete(tmp_path: Path, mode: str, expected_note: str):
+    """M2: 完了後の inventory / crawl-graph 取得失敗を握りつぶさず partial とする。"""
     root = _setup_mock_install(tmp_path)
     state_file = tmp_path / "mock_state.json"
     state_base = tmp_path / "state"
-    monkeypatch.setenv("MOCK_SASORI_STATE_FILE", str(state_file))
-    monkeypatch.setenv("MOCK_SASORI_MODE", "fail_start")
+
+    provider = SasoriProvider(
+        feature_enabled=True,
+        sasori_dir=str(root),
+        node_executable=sys.executable,
+        state_base_dir=state_base,
+        poll_interval_seconds=0.05,
+        startup_timeout_seconds=5.0,
+        concurrency_semaphore=asyncio.Semaphore(1),
+        extra_env={"MOCK_SASORI_STATE_FILE": str(state_file), "MOCK_SASORI_MODE": mode},
+    )
+    result = asyncio.run(provider.run("http://127.0.0.1:9000/", max_duration_seconds=10.0))
+
+    assert result.state == CrawlerProviderState.PARTIAL
+    assert result.completeness == "partial"
+    assert any(n.startswith(expected_note) for n in result.notes)
+    _assert_no_orphans_and_workdir_cleaned(state_file, state_base)
+
+
+def test_sasori_lifecycle_post_400_falls_back_instead_of_raising(tmp_path: Path):
+    """H3: start_scan の HTTP 400 例外が抜けず FAILED + BFS フォールバックに変換される。"""
+    root = _setup_mock_install(tmp_path)
+    state_file = tmp_path / "mock_state.json"
+    state_base = tmp_path / "state"
 
     provider = SasoriProvider(
         feature_enabled=True,
@@ -249,24 +312,25 @@ def test_sasori_lifecycle_start_failure_fallback_and_cleanup(tmp_path: Path, mon
         node_executable=sys.executable,
         state_base_dir=state_base,
         poll_interval_seconds=0.05,
-        startup_timeout_seconds=2.0,
+        startup_timeout_seconds=5.0,
         concurrency_semaphore=asyncio.Semaphore(1),
+        extra_env={"MOCK_SASORI_STATE_FILE": str(state_file), "MOCK_SASORI_MODE": "post_400"},
     )
     result = asyncio.run(provider.run("http://127.0.0.1:9000/", max_duration_seconds=5.0))
 
     assert result.state == CrawlerProviderState.FAILED
     assert result.completeness == "partial"
     assert result.fallback_provider == "playwright_bfs"
+    assert any("HTTPStatusError" in n for n in result.notes)
     _assert_no_orphans_and_workdir_cleaned(state_file, state_base)
 
 
 @pytest.mark.parametrize("sasori_required", [False, True])
-def test_sasori_lifecycle_mid_scan_crash_and_required_policy(tmp_path: Path, monkeypatch, sasori_required: bool):
+def test_sasori_lifecycle_mid_scan_crash_kills_detached_grandchild(tmp_path: Path, sasori_required: bool):
+    """H4: 実行中クラッシュでも別セッションの孫プロセスが孤児として残らない。"""
     root = _setup_mock_install(tmp_path)
     state_file = tmp_path / "mock_state.json"
     state_base = tmp_path / "state"
-    monkeypatch.setenv("MOCK_SASORI_STATE_FILE", str(state_file))
-    monkeypatch.setenv("MOCK_SASORI_MODE", "crash_mid_scan")
 
     provider = SasoriProvider(
         feature_enabled=True,
@@ -277,25 +341,22 @@ def test_sasori_lifecycle_mid_scan_crash_and_required_policy(tmp_path: Path, mon
         poll_interval_seconds=0.05,
         startup_timeout_seconds=5.0,
         concurrency_semaphore=asyncio.Semaphore(1),
+        extra_env={"MOCK_SASORI_STATE_FILE": str(state_file), "MOCK_SASORI_MODE": "crash_mid_scan"},
     )
     result = asyncio.run(provider.run("http://127.0.0.1:9000/", max_duration_seconds=10.0))
 
     assert result.state == CrawlerProviderState.FAILED
     assert result.completeness == "partial"
-    if sasori_required:
-        assert result.fallback_provider == ""
-    else:
-        assert result.fallback_provider == "playwright_bfs"
+    assert result.fallback_provider == ("" if sasori_required else "playwright_bfs")
     _assert_no_orphans_and_workdir_cleaned(state_file, state_base)
 
 
 @pytest.mark.parametrize("sasori_required", [False, True])
-def test_sasori_lifecycle_timeout_sends_delete_and_kills_pgid(tmp_path: Path, monkeypatch, sasori_required: bool):
+def test_sasori_lifecycle_timeout_kills_detached_grandchild(tmp_path: Path, sasori_required: bool):
+    """H4: タイムアウト + SIGTERM 無視でも SIGKILL で別セッション孫プロセスまで回収される。"""
     root = _setup_mock_install(tmp_path)
     state_file = tmp_path / "mock_state.json"
     state_base = tmp_path / "state"
-    monkeypatch.setenv("MOCK_SASORI_STATE_FILE", str(state_file))
-    monkeypatch.setenv("MOCK_SASORI_MODE", "ignore_sigterm")
 
     provider = SasoriProvider(
         feature_enabled=True,
@@ -305,10 +366,11 @@ def test_sasori_lifecycle_timeout_sends_delete_and_kills_pgid(tmp_path: Path, mo
         state_base_dir=state_base,
         poll_interval_seconds=0.05,
         startup_timeout_seconds=5.0,
-        cooperative_stop_grace_seconds=0.5,
+        cooperative_stop_grace_seconds=0.3,
         term_grace_seconds=0.3,
         watchdog_grace_seconds=0.1,
         concurrency_semaphore=asyncio.Semaphore(1),
+        extra_env={"MOCK_SASORI_STATE_FILE": str(state_file), "MOCK_SASORI_MODE": "ignore_sigterm"},
     )
     result = asyncio.run(provider.run("http://127.0.0.1:9000/", max_duration_seconds=0.2))
 
@@ -324,12 +386,11 @@ def test_sasori_lifecycle_timeout_sends_delete_and_kills_pgid(tmp_path: Path, mo
     assert meta["delete_called"] is True
 
 
-def test_sasori_lifecycle_controller_cancel_triggers_cooperative_stop(tmp_path: Path, monkeypatch):
+def test_sasori_lifecycle_controller_cancel_waits_cooperative_grace(tmp_path: Path):
+    """M5: 取消時の DELETE 後に協調停止猶予を待ってから SIGTERM を送る。"""
     root = _setup_mock_install(tmp_path)
     state_file = tmp_path / "mock_state.json"
     state_base = tmp_path / "state"
-    monkeypatch.setenv("MOCK_SASORI_STATE_FILE", str(state_file))
-    monkeypatch.setenv("MOCK_SASORI_MODE", "hang_running")
 
     controller = ScanController()
 
@@ -342,13 +403,14 @@ def test_sasori_lifecycle_controller_cancel_triggers_cooperative_stop(tmp_path: 
             state_base_dir=state_base,
             poll_interval_seconds=0.05,
             startup_timeout_seconds=5.0,
-            cooperative_stop_grace_seconds=1.0,
+            cooperative_stop_grace_seconds=1.5,
             term_grace_seconds=0.5,
             concurrency_semaphore=asyncio.Semaphore(1),
+            extra_env={"MOCK_SASORI_STATE_FILE": str(state_file), "MOCK_SASORI_MODE": "delayed_coop_stop"},
         )
 
         async def _abort_soon():
-            await asyncio.sleep(0.4)
+            await asyncio.sleep(0.35)
             controller._abort = True
 
         task = asyncio.create_task(_abort_soon())
@@ -363,3 +425,153 @@ def test_sasori_lifecycle_controller_cancel_triggers_cooperative_stop(tmp_path: 
     assert "scan_aborted" in result.completeness_reasons
     meta = _assert_no_orphans_and_workdir_cleaned(state_file, state_base)
     assert meta["delete_called"] is True
+    assert meta["stopped_at"] >= meta["delete_at"] > 0
+    assert meta["sigterm_at"] >= meta["stopped_at"]
+
+
+class _StubBrowser:
+    """実ブラウザを起動せず ScanEngine.run() の Phase 1 配線と終端状態を検証するスタブ。"""
+
+    def __init__(self):
+        self.visited: list[str] = []
+        self.page = SimpleNamespace(
+            url="http://127.0.0.1:9000/",
+            context=SimpleNamespace(cookies=self._cookies, add_cookies=self._noop),
+        )
+        self.network = SimpleNamespace(
+            pairs=[],
+            clear=lambda: None,
+            set_scope_guard=lambda *a, **kw: None,
+        )
+
+    async def _cookies(self):
+        return []
+
+    async def _noop(self, *a, **kw):
+        return None
+
+    async def init(self):
+        return None
+
+    async def start(self):
+        return None
+
+    async def close(self):
+        return None
+
+    def set_scope_guard(self, *a, **kw):
+        return None
+
+    def set_coverage_origins(self, *a, **kw):
+        return None
+
+    async def set_cookies(self, *a, **kw):
+        return None
+
+    async def set_extra_headers(self, *a, **kw):
+        return None
+
+    async def get_links(self, *a, **kw):
+        return []
+
+    async def get_forms(self, *a, **kw):
+        return []
+
+    async def get_external_scripts(self, *a, **kw):
+        return []
+
+    async def get_screenshot_b64(self, *a, **kw):
+        return ""
+
+    async def get_cookies(self, *a, **kw):
+        return []
+
+    async def navigate(self, url: str, retries: int = 0) -> bool:
+        self.visited.append(url)
+        return True
+
+    async def get_page_source(self) -> str:
+        return "<html><body><h1>Home</h1></body></html>"
+
+    async def find_forms(self, max_forms: int = 50):
+        return []
+
+    async def get_url_params(self, url: str = ""):
+        return []
+
+    async def find_links(self):
+        return []
+
+    async def get_external_scripts(self):
+        return []
+
+    async def screenshot_b64(self, *a, **kw):
+        return ""
+
+    async def take_screenshot_b64(self):
+        return ""
+
+
+def test_scan_engine_run_sasori_unavailable_fallback_and_required_failed(tmp_path: Path, monkeypatch):
+    """H1 + M1 + M6: 実 ScanEngine.run() を通し、未導入→BFS 続行と required=true→failed を検証する。"""
+    monkeypatch.delenv("WSCAN_SASORI_DIR", raising=False)
+
+    # 1. sasori_required=False: 未導入でも AttributeError 等で落ちず wave_errors に記録して BFS 続行
+    eng_fallback = ScanEngine(
+        url="http://127.0.0.1:9000/",
+        depth=1,
+        checks=["xss"],
+        headless=True,
+        llm_provider="none",
+        use_planner=False,
+        enable_ai_analysis=False,
+        enable_waf_detection=False,
+        enable_sitemap_crawl=False,
+        open_report=False,
+        sarif=False,
+        enable_checkpoint=False,
+        output_dir=str(tmp_path / "out_fallback"),
+        sasori_crawl=True,
+        sasori_required=False,
+        sasori_dir="",
+    )
+    stub_fb = _StubBrowser()
+    eng_fallback._browser = stub_fb
+
+    asyncio.run(eng_fallback.run())
+    assert eng_fallback.headless is True
+    assert eng_fallback.sasori_last_result is not None
+    assert eng_fallback.sasori_last_result.state == CrawlerProviderState.UNAVAILABLE
+    assert "sasori_unavailable:sasori_binary_missing" in eng_fallback.wave_errors
+    assert "sasori_fallback_to_bfs:sasori_binary_missing" in eng_fallback.wave_errors
+    assert eng_fallback._terminal_status() == "done"
+    assert "http://127.0.0.1:9000/" in stub_fb.visited
+
+    # 2. sasori_required=True: フォールバックせず failed（aborted ではない）で中断する
+    eng_required = ScanEngine(
+        url="http://127.0.0.1:9000/",
+        depth=1,
+        checks=["xss"],
+        headless=True,
+        llm_provider="none",
+        use_planner=False,
+        enable_ai_analysis=False,
+        enable_waf_detection=False,
+        enable_sitemap_crawl=False,
+        open_report=False,
+        sarif=False,
+        enable_checkpoint=False,
+        output_dir=str(tmp_path / "out_required"),
+        sasori_crawl=True,
+        sasori_required=True,
+        sasori_dir="",
+    )
+    stub_req = _StubBrowser()
+    eng_required._browser = stub_req
+
+    with pytest.raises(RuntimeError, match="Sasori required"):
+        asyncio.run(eng_required.run())
+    assert eng_required.scan_aborted is False
+    assert eng_required._terminal_status() == "failed"
+    assert "sasori_unavailable:sasori_binary_missing" in eng_required.wave_errors
+    assert stub_req.visited == []

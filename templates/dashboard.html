@@ -3780,6 +3780,28 @@ function toggleCfg(key) {
   if (el) {
     el.className = 'cfg-toggle ' + (cfgToggles[key] ? 'on' : 'off');
   }
+  if (key === 'sasori_crawl' && typeof refreshSasoriProviderStatus === 'function') {
+    refreshSasoriProviderStatus(Boolean(cfgToggles.sasori_crawl));
+  }
+}
+
+async function refreshSasoriProviderStatus(flagOverride) {
+  const sasoriEl = document.getElementById('sasoriProviderStatus');
+  if (!sasoriEl) return;
+  try {
+    const q = typeof flagOverride === 'boolean' ? ('?sasori_crawl=' + (flagOverride ? 'true' : 'false')) : '';
+    const provResp = await fetch('/api/crawler-providers' + q);
+    if (!provResp.ok) return;
+    const provData = await provResp.json();
+    const sasoriInfo = provData && provData.providers && provData.providers.sasori;
+    if (!sasoriInfo) return;
+    const st = sasoriInfo.status || (sasoriInfo.available ? 'available' : 'unavailable');
+    const reason = sasoriInfo.reason ? ' (' + sasoriInfo.reason + ')' : '';
+    const installHint = (sasoriInfo.reason === 'feature_disabled' && sasoriInfo.install_status)
+      ? ' / install: ' + sasoriInfo.install_status + (sasoriInfo.install_reason ? ' (' + sasoriInfo.install_reason + ')' : '')
+      : '';
+    sasoriEl.textContent = 'Sasori Provider: ' + st + reason + installHint;
+  } catch(_e) {}
 }
 
 function showCfgTab(name, btn) {
@@ -5208,21 +5230,7 @@ async function loadDefaultConfigFromServer() {
         if (key in cfgToggles) setCfgToggle(key, val);
       });
     }
-    const sasoriEl = document.getElementById('sasoriProviderStatus');
-    if (sasoriEl) {
-      try {
-        const provResp = await fetch('/api/crawler-providers');
-        if (provResp.ok) {
-          const provData = await provResp.json();
-          const sasoriInfo = provData && provData.providers && provData.providers.sasori;
-          if (sasoriInfo) {
-            const st = sasoriInfo.status || (sasoriInfo.available ? 'available' : 'unavailable');
-            const reason = sasoriInfo.reason ? ' (' + sasoriInfo.reason + ')' : '';
-            sasoriEl.textContent = 'Sasori Provider: ' + st + reason;
-          }
-        }
-      } catch(_e) {}
-    }
+    await refreshSasoriProviderStatus(Boolean(cfgToggles.sasori_crawl));
   } catch(e) {}
 }
 
