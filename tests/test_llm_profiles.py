@@ -376,7 +376,8 @@ async def test_streaming_paths_planner_and_mutate_use_resolved_role_connection(m
             })
             sse = f"data: {json.dumps({'choices': [{'delta': {'content': plan_json}}]})}\n\ndata: [DONE]\n\n"
             return httpx.Response(200, content=sse.encode("utf-8"))
-        sse = f"data: {json.dumps({'choices': [{'delta': {'content': '<payloads>\n<svg/onload=1>\n</payloads>'}}]})}\n\ndata: [DONE]\n\n"
+        mutate_body = json.dumps({'choices': [{'delta': {'content': '<payloads>\n<svg/onload=1>\n</payloads>'}}]})
+        sse = f"data: {mutate_body}\n\ndata: [DONE]\n\n"
         return httpx.Response(200, content=sse.encode("utf-8"))
 
     orig_async_client = httpx.AsyncClient
