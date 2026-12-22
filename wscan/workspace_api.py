@@ -334,7 +334,7 @@ def _backend_status(server: Any, scopes: list[dict[str, Any]]) -> dict[str, dict
             "available": True,
             "status": "available" if exp_flag else "insufficient_permission",
             "reason": (
-                "探索専用プロファイル（4 方式）の開始・停止を利用できます。"
+                "探索専用プロファイル（5 方式）の開始・停止を利用できます。"
                 if exp_flag
                 else "権限不足: 能動探索方式の開始には features.exploration_only_profile が必要です（手動観測は利用可能）。"
             ),
@@ -1171,7 +1171,7 @@ def register_workspace_routes(app: Any, server: Any) -> None:
             "triggers_network": False,
         })
 
-    # ── 探索開始 API（4 方式・単回トークン確認・サーバー側スコープ・探索グラフ接続） ──
+    # ── 探索開始 API（5 方式・単回トークン確認・サーバー側スコープ・探索グラフ接続） ──
 
     def _exploration_context(assessment_id: str, scan_id: str, selected_methods: list[str] | None = None, budget: dict[str, int] | None = None):
         principal = principal_digest(getattr(server, "auth_token", ""))

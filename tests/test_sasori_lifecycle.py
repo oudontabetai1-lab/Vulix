@@ -709,6 +709,17 @@ def test_sigterm_on_parent_runner_cleans_up_sasori_child_grandchild_and_workdir(
         if parent.poll() is None:
             parent.kill()
             parent.wait(timeout=3)
+        if state_file.is_file():
+            try:
+                _meta = json.loads(state_file.read_text(encoding="utf-8"))
+                for _pid in (_meta.get("child_pid", 0), _meta.get("grandchild_pid", 0)):
+                    if _pid and _pid_alive(_pid):
+                        try:
+                            os.kill(_pid, _sig.SIGKILL)
+                        except OSError:
+                            pass
+            except Exception:
+                pass
 
 
 def test_monitor_crawler_providers_query_override_and_no_path_leak():

@@ -1,4 +1,4 @@
-"""共通ワークスペースの探索開始バックエンド（4 方式の可否判定・権限確認・実行/停止・探索グラフ連携）。
+"""共通ワークスペースの探索開始バックエンド（5 方式の可否判定・権限確認・実行/停止・探索グラフ連携）。
 
 既存の探索専用プロファイル権限境界（permission_boundary.ExecutionProfile.EXPLORATION_ONLY）、
 exploration_adapters（HttpCrawlerAdapter / BrowserCrawlerAdapter）、exploration_workers、
@@ -33,7 +33,6 @@ from wscan.passive_observation import ObservationConfig, PassiveObservationPipel
 from wscan.sasori_provider import (
     SasoriProvider,
     check_sasori_availability,
-    cleanup_active_providers_sync,
     is_loopback_target_url,
     resolve_sasori_dir,
 )
@@ -410,7 +409,7 @@ MANUAL_OBSERVATION_CONFLICT_MESSAGE = (
 
 
 class WorkspaceExplorationManager:
-    """Assessment ごとの 4 方式探索ランタイム状態と探索観測（探索グラフ投影用）を管理する。"""
+    """Assessment ごとの 5 方式探索ランタイム状態と探索観測（探索グラフ投影用）を管理する。"""
 
     def __init__(self, server=None) -> None:
         self.server = server
@@ -418,6 +417,7 @@ class WorkspaceExplorationManager:
         self._runs: dict[tuple[str, str], dict[str, Any]] = {}
         self._tasks: dict[tuple[str, str, str], asyncio.Task[Any]] = {}
         self._sasori_controllers: dict[tuple[str, str], ScanController] = {}
+        self._owned_sasori_providers: set[Any] = set()
         self._observations: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self._projected: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self._manual_sources: dict[tuple[str, str], list[tuple[Any, Any]]] = {}
@@ -746,6 +746,7 @@ class WorkspaceExplorationManager:
         ctrl_key = (principal, assessment_id)
         controller = ScanController()
         self._sasori_controllers[ctrl_key] = controller
+        provider = None
         try:
             if scope_policy is None or not scope_policy.is_configured:
                 self._update_sasori_state_if_current(principal, assessment_id, run_id, {
@@ -826,6 +827,8 @@ class WorkspaceExplorationManager:
                 provider = sasori_provider_factory(**provider_kwargs)
             else:
                 provider = SasoriProvider(**provider_kwargs)
+            with self._lock:
+                self._owned_sasori_providers.add(provider)
 
             result = await provider.run(
                 entry_url,
@@ -895,6 +898,9 @@ class WorkspaceExplorationManager:
                 "last_reason": type(exc).__name__,
             })
         finally:
+            if provider is not None:
+                with self._lock:
+                    self._owned_sasori_providers.discard(provider)
             if self._sasori_controllers.get(ctrl_key) is controller:
                 self._sasori_controllers.pop(ctrl_key, None)
 
@@ -1015,7 +1021,15 @@ class WorkspaceExplorationManager:
             for principal, aid in keys:
                 await self.stop_methods(principal=principal, assessment_id=aid, method="all")
         finally:
-            cleanup_active_providers_sync()
+            with self._lock:
+                owned = list(self._owned_sasori_providers)
+            for prov in owned:
+                try:
+                    force_fn = getattr(prov, "_force_cleanup_sync", None)
+                    if callable(force_fn):
+                        force_fn()
+                except Exception:
+                    pass
 
 
 __all__ = [

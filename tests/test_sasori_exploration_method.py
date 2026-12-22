@@ -1,6 +1,7 @@
 """sasori_crawler 探索方式の単体テストと headless UI コントラクトテスト（必須 CI・サーバー不使用）。"""
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 from pathlib import Path
@@ -13,7 +14,8 @@ import pytest
 from wscan.crawler_provider import CrawlerProviderState, CrawlerRunResult
 from wscan.permission_boundary import EXPLORATION_METHODS
 from wscan.runtime_scope_guard import ScopePolicy
-from wscan.sasori_provider import SASORI_PINNED_SHA
+from wscan.sasori_provider import _ACTIVE_PROVIDERS, SASORI_PINNED_SHA
+from wscan.state_paths import INSTALL_ROOT
 from wscan.workspace_api import _sasori_crawl_flag_enabled, _sasori_required_flag_enabled
 from wscan.workspace_exploration import (
     DEFAULT_EXPLORATION_BUDGET,
@@ -354,9 +356,22 @@ def test_run_id_guard_stop_abort_controller_stop_all_cleanup_and_api_flags(monke
     asyncio.run(mgr.stop_methods(principal="p1", assessment_id="default", method="sasori_crawler"))
     assert ctrl._abort is True
 
-    # L4: stop_all がタイムアウト/キャンセルされても cleanup_active_providers_sync を呼ぶ
-    cleaned: list[bool] = []
-    monkeypatch.setattr(we_mod, "cleanup_active_providers_sync", lambda: cleaned.append(True))
+    # L4 + N2: stop_all がタイムアウトしても自 manager 所有の provider のみ回収し、外部の通常スキャン provider を巻き込まない
+    owned_cleaned: list[bool] = []
+    foreign_cleaned: list[bool] = []
+
+    class _FakeOwned:
+        def _force_cleanup_sync(self):
+            owned_cleaned.append(True)
+
+    class _FakeForeign:
+        def _force_cleanup_sync(self):
+            foreign_cleaned.append(True)
+
+    owned_prov = _FakeOwned()
+    foreign_prov = _FakeForeign()
+    mgr._owned_sasori_providers.add(owned_prov)
+    _ACTIVE_PROVIDERS.add(foreign_prov)
 
     async def _slow_stop(**kw):
         await asyncio.sleep(5.0)
@@ -367,8 +382,13 @@ def test_run_id_guard_stop_abort_controller_stop_all_cleanup_and_api_flags(monke
         with pytest.raises(asyncio.TimeoutError):
             await asyncio.wait_for(mgr.stop_all(), timeout=0.05)
 
-    asyncio.run(_timeout_stop_all())
-    assert cleaned == [True]
+    try:
+        asyncio.run(_timeout_stop_all())
+    finally:
+        mgr._owned_sasori_providers.discard(owned_prov)
+        _ACTIVE_PROVIDERS.discard(foreign_prov)
+    assert owned_cleaned == [True]
+    assert foreign_cleaned == []
 
     # M5: workspace_api の sasori_crawl / sasori_required フラグヘルパー
     srv_off = SimpleNamespace(default_scan_cfg={"toggles": {"sasori_crawl": False, "sasori_required": False}})
@@ -390,6 +410,152 @@ def test_run_id_guard_stop_abort_controller_stop_all_cleanup_and_api_flags(monke
     )
     assert any("max_steps" in note and "max_requests" in note for note in pre["budget_notes"])
     assert "制御プロキシ" in pre["operation_scope"]["description"]
+
+
+def test_start_methods_gates_run_id_and_start_api_wiring(monkeypatch):
+    """N4 (必須 CI): start_methods 経由で既定 proxy=False、exclude_urls 拒否、run_id 保護、start API 配線を検証。"""
+    loopback_scope = ScopePolicy(target_urls=("http://127.0.0.1:8000/",))
+    exclude_scope = ScopePolicy(
+        target_urls=("http://127.0.0.1:8000/",),
+        exclude_urls=("http://127.0.0.1:8000/logout",),
+    )
+
+    instantiated: list[dict] = []
+
+    class _SpyProvider:
+        def __init__(self, **kw):
+            instantiated.append(kw)
+
+        async def run(self, entry_url, **kw):
+            await asyncio.sleep(0.2)
+            return CrawlerRunResult(
+                provider="sasori",
+                state=CrawlerProviderState.COMPLETED,
+                completeness="complete",
+                node_count=1,
+            )
+
+    monkeypatch.setattr(we_mod, "SasoriProvider", _SpyProvider)
+
+    async def _run_cases():
+        mgr = WorkspaceExplorationManager()
+
+        # 1. start_methods 既定（sasori_control_proxy_available 省略）-> fail-closed、起動しない
+        await mgr.start_methods(
+            principal="p_default",
+            assessment_id="default",
+            scan_id="",
+            methods=["sasori_crawler"],
+            scope_policy=loopback_scope,
+            budget=DEFAULT_EXPLORATION_BUDGET,
+            exploration_only_enabled=True,
+            sasori_crawl_enabled=True,
+        )
+        t1 = mgr._tasks.get(("p_default", "default", "sasori_crawler"))
+        if t1 is not None:
+            await t1
+        st_default = mgr.get_method_states("p_default", "default")["sasori_crawler"]
+        assert st_default["state"] == "failed"
+        assert st_default["last_reason"] == "control_proxy_required"
+        assert instantiated == []
+
+        # 2. start_methods + proxy=True でも exclude_urls があれば実行側 gate で fail-closed
+        await mgr.start_methods(
+            principal="p_excl",
+            assessment_id="default",
+            scan_id="",
+            methods=["sasori_crawler"],
+            scope_policy=exclude_scope,
+            budget=DEFAULT_EXPLORATION_BUDGET,
+            exploration_only_enabled=True,
+            sasori_crawl_enabled=True,
+            sasori_control_proxy_available=True,
+        )
+        t2 = mgr._tasks.get(("p_excl", "default", "sasori_crawler"))
+        if t2 is not None:
+            await t2
+        st_excl = mgr.get_method_states("p_excl", "default")["sasori_crawler"]
+        assert st_excl["state"] == "failed"
+        assert st_excl["last_reason"] == "control_proxy_required"
+        assert instantiated == []
+
+        # 3. start_methods が run_id を渡すため、旧 run の遅延終了・取消が新 run の running 状態を上書きしない
+        release_first = asyncio.Event()
+        started_count = 0
+
+        class _GateProvider:
+            def __init__(self, **kw):
+                nonlocal started_count
+                started_count += 1
+                self._idx = started_count
+
+            async def run(self, entry_url, **kw):
+                if self._idx == 1:
+                    try:
+                        await release_first.wait()
+                    except asyncio.CancelledError:
+                        await asyncio.sleep(0.05)
+                        raise
+                else:
+                    await asyncio.sleep(0.3)
+                return CrawlerRunResult(
+                    provider="sasori",
+                    state=CrawlerProviderState.COMPLETED,
+                    completeness="complete",
+                    node_count=1,
+                )
+
+        monkeypatch.setattr(we_mod, "SasoriProvider", _GateProvider)
+        await mgr.start_methods(
+            principal="p_race",
+            assessment_id="default",
+            scan_id="",
+            methods=["sasori_crawler"],
+            scope_policy=loopback_scope,
+            budget=DEFAULT_EXPLORATION_BUDGET,
+            exploration_only_enabled=True,
+            sasori_crawl_enabled=True,
+            sasori_control_proxy_available=True,
+        )
+        old_task = mgr._tasks[("p_race", "default", "sasori_crawler")]
+        await asyncio.sleep(0.02)
+        old_task.cancel()
+        # 1ms 以上ずらして新しい run_id で再開
+        await asyncio.sleep(0.01)
+        await mgr.start_methods(
+            principal="p_race",
+            assessment_id="default",
+            scan_id="",
+            methods=["sasori_crawler"],
+            scope_policy=loopback_scope,
+            budget=DEFAULT_EXPLORATION_BUDGET,
+            exploration_only_enabled=True,
+            sasori_crawl_enabled=True,
+            sasori_control_proxy_available=True,
+        )
+        try:
+            await old_task
+        except asyncio.CancelledError:
+            pass
+        assert mgr.get_method_states("p_race", "default")["sasori_crawler"]["state"] == "running"
+        await mgr.stop_methods(principal="p_race", assessment_id="default", method="sasori_crawler")
+
+    asyncio.run(_run_cases())
+
+    # 4. workspace_api.py の start_methods 呼び出しが sasori_required を渡し、proxy=True を渡していないこと
+    api_src = (INSTALL_ROOT / "wscan" / "workspace_api.py").read_text(encoding="utf-8")
+    api_tree = ast.parse(api_src)
+    start_calls = [
+        node for node in ast.walk(api_tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "start_methods"
+    ]
+    assert start_calls, "workspace_api.py に start_methods 呼び出しが見つかりません"
+    kw_map = {kw.arg: ast.unparse(kw.value) for kw in start_calls[0].keywords if kw.arg}
+    assert kw_map.get("sasori_required") == "_sasori_required_flag_enabled(server)"
+    assert kw_map.get("sasori_crawl_enabled") == "_sasori_crawl_flag_enabled(server)"
+    assert "sasori_control_proxy_available" not in kw_map
 
 
 def test_exploration_launch_ui_renders_sasori_crawler_and_hides_sasori_dir():

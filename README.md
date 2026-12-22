@@ -42,7 +42,7 @@ Vulix のモジュール入口では `python -m vulix explore URL` を `scan` �
 | ドキュメント | 内容 |
 | --- | --- |
 | [ダッシュボード利用ガイド](docs/dashboard_usage_ja.md) | 画面操作をスクリーンショット付きで説明 |
-| [探索専用・Advisor・共通ワークスペース 導入・運用ガイド](docs/exploration-and-advisor-guide_ja.md) | 権限境界、探索 4 方式、常時受動観測、LLM ポリシー・予算、旧モード互換移行、ローカル fixture 検証 |
+| [探索専用・Advisor・共通ワークスペース 導入・運用ガイド](docs/exploration-and-advisor-guide_ja.md) | 権限境界、探索 5 方式、常時受動観測、LLM ポリシー・予算、旧モード互換移行、ローカル fixture 検証 |
 | [探索専用プロファイルと権限境界 ADR](docs/exploration-permission-boundary-adr.md) | `exploration_only` / `advisor` の権限マトリクスと fail-closed 設計 |
 | [OWASP Sasori 統合 ADR](docs/sasori-integration-adr.md) | 決定論的 Browser Crawler としての Sasori 統合設計（実行形態・データ契約・障害/権限境界） |
 | [Advisor カード](docs/advisor-cards.md) / [検査メモリ API](docs/assessment-memory.md) | 証跡ベースの提案カードと Project > Assessment > Scan 単位の検査メモリ |
@@ -70,11 +70,11 @@ Vulix のモジュール入口では `python -m vulix explore URL` を `scan` �
 `/app` の共通ワークスペースでは、同一 Assessment 内で **作業ビュー（観測 `observe` / 探索 `explore` / 検査 `inspect` / レビュー `review`）** と **支援方式（手動 `manual` / ルールベース `rule_based` / AI 支援 `ai_assisted`）** を独立して選択します。
 
 - **権限分離と非加算**: ビュー移動や支援方式の切替だけでは開始・再開・再送・権限変更は起きません。`features.exploration_only_profile`（既定 `false`、opt-in）を有効にした探索専用プロファイル（`exploration_only`）は許可範囲内の読取通信（`GET` / `HEAD` / `OPTIONS`）のみ許可し、状態変更・不明操作・能動スキャナ起動・自動ログイン（認証ブートストラップ）を境界で拒否します。
-- **探索 4 方式と LLM なし動作**: 探索開始面から **HTTP Crawler**・**決定論的 Browser Crawler**・**LLM Browser Agent**・**手動観測** を個別または併用で開始・停止できます。手動観測のみなら対象への追加通信は 0 件で、LLM 無効時も決定論的な 3 方式を利用できます。外部 Crawler バイナリは必須依存ではありません。
+- **探索 5 方式と LLM なし動作**: 探索開始面から **HTTP Crawler**・**決定論的 Browser Crawler**・**Sasori Browser Crawler**（現在は Phase 3a 制御プロキシ導入まで利用不可）・**LLM Browser Agent**・**手動観測** を個別または併用で開始・停止できます。手動観測のみなら対象への追加通信は 0 件で、LLM 無効時も決定論的な方式を利用できます。外部 Crawler バイナリは必須依存ではありません。
 - **常時受動観測と読取専用 Advisor**: 常時受動観測（`features.passive_observation`、既定 `false`）は追加通信なしの純粋受動記録です。Advisor パネル・コンテキストチャット・提案カード・通知はすべてローカル証跡の読取専用（対象通信ゼロ）であり、能動検査の開始は人間の明示操作として分離されています。
 - **既存 Normal / Agent / Hybrid 互換**: `hybrid` は新規ワークスペースの支援方式選択肢から外れていますが、従来の Normal / Agent / Hybrid の設定・履歴・出自・タブはそのまま維持され、ヘッダーの「旧モード移行」から非破壊のプレビュー・表示状態のみ適用・切り戻しが可能です。
 
-設定手順・4 方式の詳細・LLM 予算/機密最小化・データ保持/削除・ローカル fixture 検証手順は [探索専用・Advisor・共通ワークスペース 導入・運用ガイド](docs/exploration-and-advisor-guide_ja.md) を参照してください。
+設定手順・5 方式の詳細・LLM 予算/機密最小化・データ保持/削除・ローカル fixture 検証手順は [探索専用・Advisor・共通ワークスペース 導入・運用ガイド](docs/exploration-and-advisor-guide_ja.md) を参照してください。
 
 通常層の確実性を保ちながら SPA の非同期 API を取りこぼさないため、Angular / React / Next.js / Vue / Nuxt の固有マーカー（本番ビルドの `self.__next_f`・`__NUXT_DATA__`・React SSR/RSC コメントマーカーや、空のマウント要素＋アプリバンドルの本番シェルを含む）を初回ページで検出すると SPA クロールを自動有効化します（既定 ON）。マウントに内容がある静的サイトや無関係な単発 script（analytics 等）では有効化せず、不要なクリック探索を避けます。フレームワーク固有のマーカーを一切出さない完全クライアント描画ページは自動判定できないため、その場合は `--spa-crawl` を明示してください。自動判定を使わない場合は `--no-auto-spa` を指定します（`batch` では `global.auto_spa_crawl: false`）。 自動有効化時のクリック探索と観測 JSON body（POST/PUT/PATCH）の攻撃再送は状態変更（削除/送信/管理操作）を起こしうるため既定では read-only（settle＋観測 GET/XHR の harvest のみ）で、クリックによるルート探索と非GET body 注入は明示 `--spa-crawl` か `--allow-state-changing-probes` を指定したときだけ行います。
 
@@ -873,7 +873,7 @@ llm:
 | `features.agent_experience_memory` | bool | `false` | `agent --experience-memory` / 「Agent 経験記憶」 |
 | `features.agent_grounding_tools` | bool | `true` | `agent --grounding-tools/--no-grounding-tools` / 「Agent 決定論確認ツール」 |
 | `features.exploration_only_profile` | bool | `false` | `agent --exploration-only-profile` / 「探索専用/Advisor 権限境界」（opt-in） |
-| `features.sasori_crawl` | bool | `false` | `--sasori-crawl` / ダッシュボード「Sasori ブラウザクロール」・探索方式 `sasori_crawler`（任意・MIT License `Copyright (c) 2024 Karthik UJ`） |
+| `features.sasori_crawl` | bool | `false` | `--sasori-crawl` / ダッシュボード「Sasori ブラウザクロール」・探索方式 `sasori_crawler`（現在は利用不可・任意・MIT License `Copyright (c) 2024 Karthik UJ`） |
 
 ### `workspace` / `assessment_memory`
 
@@ -1308,4 +1308,4 @@ Apache/nginx/IIS/Python の autoindex は見出し・親リンク・列・ファ
 人間が別途設定・実行します。LLM 未設定時も決定論の候補と理由を表示します。
 詳細は [Advisor カード](docs/advisor-cards.md) を参照してください。
 
-右側の Advisor パネルでは幅の変更、証跡を添付した質問、手動再分析、提案レビュー、Assessment memory へのノート保存ができます。通知は現在の Assessment の受動アラートと分析結果をまとめ、既読・通知元・重要度・頻度を設定できます。探索ビューと Scan Setup の探索開始面では 4 方式を併用選択し、許可範囲・セッション状態・予算を確認してから開始します。手動観測のみなら追加通信はありません。
+右側の Advisor パネルでは幅の変更、証跡を添付した質問、手動再分析、提案レビュー、Assessment memory へのノート保存ができます。通知は現在の Assessment の受動アラートと分析結果をまとめ、既読・通知元・重要度・頻度を設定できます。探索ビューと Scan Setup の探索開始面では 5 方式を併用選択し、許可範囲・セッション状態・予算を確認してから開始します。手動観測のみなら追加通信はありません。
