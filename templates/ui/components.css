@@ -1380,3 +1380,44 @@
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
+
+/* Setup LLM Effective Roles Read-Only Table */
+.setup-llm-effective-box {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface2);
+  box-sizing: border-box;
+  max-width: 100%;
+}
+.setup-llm-effective-title {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text);
+}
+.setup-llm-effective-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+.setup-llm-effective-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.78rem;
+  color: var(--text);
+}
+.setup-llm-effective-table th,
+.setup-llm-effective-table td {
+  text-align: left;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+.setup-llm-effective-table th {
+  color: var(--text-muted);
+  font-weight: 600;
+  white-space: nowrap;
+}

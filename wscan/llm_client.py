@@ -312,6 +312,9 @@ async def complete_text(
     from . import llm_privacy
     _role = pg.current_role() if hasattr(pg, "current_role") else ""
     _model = getattr(pg, f"{provider}_model", "") or ""
+    _key = availability_key(pg, model=_model)
+    if callable(_is_unavail) and _is_unavail(_key):
+        return _completion_result(None, "unavailable", return_status)
     egress = llm_privacy.prepare_llm_egress(
         pg,
         prompt,
@@ -345,7 +348,7 @@ async def complete_text(
         request_timeout = float(request_timeout)
         max_retries = max(0, int(max_retries))
     except (TypeError, ValueError):
-        _mark_pg_unavailable(pg, "unavailable", caller)
+        _mark_pg_unavailable(pg, "unavailable", caller, key=_key)
         return _completion_result(None, "unavailable", return_status)
 
     api_key = None
@@ -354,34 +357,28 @@ async def complete_text(
         if provider == "claude":
             anthropic_client = pg._get_anthropic_client()
             if not anthropic_client:
-                _mark_pg_unavailable(pg, "unavailable", caller)
+                _mark_pg_unavailable(pg, "unavailable", caller, key=_key)
                 return _completion_result(None, "unavailable", return_status)
         elif provider == "openai":
             api_key = getattr(pg, "openai_api_key", None)
             if not api_key:
-                _mark_pg_unavailable(pg, "unavailable", caller)
+                _mark_pg_unavailable(pg, "unavailable", caller, key=_key)
                 return _completion_result(None, "unavailable", return_status)
         elif provider == "gemini":
             api_key = os.environ.get("GEMINI_API_KEY")
             if not api_key:
-                _mark_pg_unavailable(pg, "unavailable", caller)
+                _mark_pg_unavailable(pg, "unavailable", caller, key=_key)
                 return _completion_result(None, "unavailable", return_status)
         elif provider != "ollama":
-            _mark_pg_unavailable(pg, "unavailable", caller)
+            _mark_pg_unavailable(pg, "unavailable", caller, key=_key)
             return _completion_result(None, "unavailable", return_status)
     except Exception:
-        _mark_pg_unavailable(pg, "unavailable", caller)
+        _mark_pg_unavailable(pg, "unavailable", caller, key=_key)
         return _completion_result(None, "unavailable", return_status)
 
     # LLM 呼び出しの観測性：実際に問い合わせる経路の結果を記録する。本文は保存せず
     # 文字数のみ。request_logger 未配線（triage の使い捨て pg 等）や記録失敗では no-op。
     import time as _time
-    # 鍵単位の short-circuit：この role が解決した model の鍵が既に恒久不達
-    # （例: モデル不在 404）なら実試行せず打ち切る。鍵単位で倒れるため provider
-    # 全体は生きており、別モデルを使う他 role の LLM 呼び出しは減らない。
-    _key = availability_key(pg, model=_model)
-    if callable(_is_unavail) and _is_unavail(_key):
-        return _completion_result(None, "unavailable", return_status)
     _t0 = _time.monotonic()
 
     def _finish(text, status, attempt=0, exc=None):

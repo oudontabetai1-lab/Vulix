@@ -15,24 +15,11 @@ def register_advisor_routes(app, server):
             await runtime.start()
             return runtime
         cfg = dict(server.llm_cfg or {})
-        if cfg.get('provider', 'none') == 'none':
-            return None
-        from wscan.payload_gen import PayloadGenerator
+        from wscan.payload_gen import build_payload_generator_from_cfg
         from wscan.llm_runtime import LLMAnalysisRuntime, runtime_config_from_mapping
-        gen = PayloadGenerator(
-            provider=cfg.get('provider', 'none'),
-            role_models=cfg.get('role_models', {}),
-            ollama_model=cfg.get('ollama_model', 'llama3'),
-            ollama_url=cfg.get('ollama_url', 'http://localhost:11434'),
-            openai_model=cfg.get('openai_model', 'gpt-4o-mini'),
-            gemini_model=cfg.get('gemini_model', 'gemini-2.0-flash'),
-            claude_model=cfg.get('claude_model', 'claude-haiku-4-5-20251001'),
-            openai_base_url=(cfg.get('openai_base_url', '') if cfg.get('provider') == 'openai_compatible' else ''),
-            llm_send_policy=cfg.get('llm_send_policy'),
-            allow_external_llm=cfg.get('allow_external_llm'),
-            allowed_llm_endpoints=cfg.get('allowed_llm_endpoints'),
-            llm_timeout_seconds=cfg.get('llm_timeout_seconds'),
-        )
+        gen = build_payload_generator_from_cfg(cfg, allow_none_provider=False)
+        if gen is None:
+            return None
         runtime = LLMAnalysisRuntime(gen, config=runtime_config_from_mapping(cfg.get('llm_runtime', {})))
         server.advisor_runtime = runtime
         server._advisor_owned_runtime = runtime

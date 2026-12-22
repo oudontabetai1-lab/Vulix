@@ -1085,9 +1085,18 @@ class LLMAnalysisRuntime:
         if job_id and job_id in self._job_events:
             self._job_events[job_id].set()
 
-    def _provider(self) -> str:
+    def _provider(self, role: str = "") -> str:
         if self.pg is None:
             return "none"
+        if role:
+            resolver = getattr(self.pg, "resolve_role", None)
+            if callable(resolver):
+                try:
+                    eff = resolver(role)
+                    if eff is not None and getattr(eff, "provider", None):
+                        return llm_endpoint.canonical_provider(eff.provider)
+                except Exception:
+                    pass
         return llm_endpoint.canonical_provider(getattr(self.pg, "provider", "none") or "none")
 
     def _resolve_model(self, role: str) -> str:
@@ -1099,13 +1108,13 @@ class LLMAnalysisRuntime:
                 return str(get_model(role) or "")
             except Exception:
                 pass
-        prov = self._provider()
+        prov = self._provider(role)
         return str(getattr(self.pg, f"{prov}_model", "") or "")
 
-    def _is_provider_unavailable(self) -> bool:
+    def _is_provider_unavailable(self, role: str = "") -> bool:
         if self.pg is None:
             return True
-        if self._provider() == "none":
+        if self._provider(role) == "none":
             return True
         if getattr(self.pg, "_llm_available", None) is False:
             return True
@@ -1119,12 +1128,15 @@ class LLMAnalysisRuntime:
                 return False
         return False
 
-    def _is_key_unavailable(self, model: str) -> bool:
-        if self._is_provider_unavailable():
+    def _is_key_unavailable(self, model: str, role: str = "") -> bool:
+        if self._is_provider_unavailable(role):
             return True
         fn = getattr(self.pg, "is_llm_unavailable", None)
         if callable(fn):
-            key = llm_client.availability_key(self.pg, model=model)
+            use_role = getattr(self.pg, "use_role", None)
+            ctx = use_role(role) if (role and callable(use_role)) else nullcontext()
+            with ctx:
+                key = llm_client.availability_key(self.pg, model=model)
             try:
                 return bool(fn(key))
             except TypeError:
@@ -1458,7 +1470,7 @@ class LLMAnalysisRuntime:
         self._counters["submitted"] += 1
         self._counters["evidence_preserved"] += 1
 
-        provider = self._provider()
+        provider = self._provider(role)
         model = self._resolve_model(role)
 
         # 2. ランタイム無効 / バックグラウンド停止 / LLM 無効時は省略理由を残して即返却
@@ -1501,8 +1513,8 @@ class LLMAnalysisRuntime:
             )
             return SubmitResult(False, None, JobState.OMITTED.value, "llm_disabled", result_id=rec.result_id)
 
-        if self._is_key_unavailable(model):
-            reason = "llm_unavailable" if self._is_provider_unavailable() else "llm_model_unavailable"
+        if self._is_key_unavailable(model, role):
+            reason = "llm_unavailable" if self._is_provider_unavailable(role) else "llm_model_unavailable"
             rec = self._save_result(
                 job_id=None, spec=spec, status="omitted", reason=reason,
                 provider=provider, role=role, model=model,
@@ -1686,7 +1698,7 @@ class LLMAnalysisRuntime:
             if spec is not None:
                 rec = self._save_result(
                     job_id=job.id, spec=spec, status="deferred", reason=reason,
-                    provider=self._provider(), role=job.role, model=self._resolve_model(job.role),
+                    provider=self._provider(job.role), role=job.role, model=self._resolve_model(job.role),
                 )
                 rid = rec.result_id
             res = self.queue.defer(job.id, reason=reason, retryable=True, result_id=rid)
@@ -1697,7 +1709,7 @@ class LLMAnalysisRuntime:
                     "job_deferred", job_id=job.id, kind=job.kind,
                     subject_id=job.subject_id, subject_version=job.subject_version,
                     status=JobState.DEFERRED.value, reason=reason,
-                    provider=self._provider(), role=job.role,
+                    provider=self._provider(job.role), role=job.role,
                 )
         return deferred_ids
 
@@ -1726,7 +1738,7 @@ class LLMAnalysisRuntime:
                 if spec is not None:
                     rec = self._save_result(
                         job_id=job.id, spec=spec, status="omitted", reason=reason,
-                        provider=self._provider(), role=job.role, model=self._resolve_model(job.role),
+                        provider=self._provider(job.role), role=job.role, model=self._resolve_model(job.role),
                     )
                     rid = rec.result_id
                 res = self.queue.omit(job.id, reason=reason, result_id=rid)
@@ -1737,7 +1749,7 @@ class LLMAnalysisRuntime:
                         "job_omitted", job_id=job.id, kind=job.kind,
                         subject_id=job.subject_id, subject_version=job.subject_version,
                         status=JobState.OMITTED.value, reason=reason,
-                        provider=self._provider(), role=job.role,
+                        provider=self._provider(job.role), role=job.role,
                     )
                     self._signal_job(job.id)
             elif cancel_running and job.state is JobState.RUNNING:
@@ -1771,7 +1783,7 @@ class LLMAnalysisRuntime:
 
         self._counters["cancelled"] += 1
         spec = self._specs.get(job_id)
-        provider = self._provider()
+        provider = self._provider(job.role)
         model = self._resolve_model(job.role)
         if spec is not None:
             rec = self._save_result(
@@ -1822,7 +1834,7 @@ class LLMAnalysisRuntime:
                 subject_id=job.subject_id if job else "",
                 subject_version=job.subject_version if job else "",
                 status=JobState.QUEUED.value, reason="manual_or_recovery_retry",
-                provider=self._provider(), role=job.role if job else "",
+                provider=self._provider(job.role if job else ""), role=job.role if job else "",
                 model=self._resolve_model(job.role) if job else "",
             )
             self._notify()
@@ -2047,19 +2059,19 @@ class LLMAnalysisRuntime:
                 if current is None or current.state is not JobState.RUNNING:
                     return
 
-                provider = self._provider()
                 role_ctx = self.pg.use_role(role) if (self.pg is not None and hasattr(self.pg, "use_role")) else nullcontext()
 
                 with role_ctx:
+                    provider = self._provider(role)
                     model = self._resolve_model(role)
                     key = llm_client.availability_key(self.pg, model=model) if self.pg is not None else ("none", "", "")
 
                     # 1. 可用性ショートサーキット
-                    if self.pg is None or provider == "none" or self._is_key_unavailable(model):
+                    if self.pg is None or provider == "none" or self._is_key_unavailable(model, role):
                         reason = (
                             "llm_disabled"
                             if (self.pg is None or provider == "none")
-                            else ("llm_unavailable" if self._is_provider_unavailable() else "llm_model_unavailable")
+                            else ("llm_unavailable" if self._is_provider_unavailable(role) else "llm_model_unavailable")
                         )
                         rec = self._save_result(
                             job_id=job.id, spec=spec, status="omitted", reason=reason,
@@ -2392,7 +2404,8 @@ class LLMAnalysisRuntime:
                         return
 
                     if outcome.flip_provider:
-                        llm_client._mark_pg_unavailable(self.pg, "unavailable", caller=caller, key=None)
+                        flip_key = key if getattr(self.pg, "_has_multi_connections", False) else None
+                        llm_client._mark_pg_unavailable(self.pg, "unavailable", caller=caller, key=flip_key)
                     elif outcome.flip_key:
                         llm_client._mark_pg_unavailable(self.pg, "permanent", caller=caller, key=key)
 
@@ -2467,7 +2480,7 @@ class LLMAnalysisRuntime:
             # cancel() 経由で既に CANCELLED の場合は二重記録しない
             current = self.queue.get(job.id)
             if current is not None and current.state is JobState.RUNNING:
-                provider = self._provider()
+                provider = self._provider(role)
                 model = self._resolve_model(role)
                 rec = self._save_result(
                     job_id=job.id, spec=spec, status="cancelled", reason="cancelled",
@@ -2491,7 +2504,7 @@ class LLMAnalysisRuntime:
         except Exception as exc:
             # 想定外例外でも通常スキャンや他ジョブの実行を止めず、型名だけを監査に残す
             exc_name = type(exc).__name__
-            provider = self._provider()
+            provider = self._provider(role)
             model = self._resolve_model(role)
             rec = self._save_result(
                 job_id=job.id, spec=spec, status="failed", reason=f"runtime_error:{exc_name}",

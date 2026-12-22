@@ -425,3 +425,48 @@ def test_setup_llm_policy_guidance_references_only_real_serve_config():
     for nonexistent in ("--llm-send-policy", "--allow-external-llm", "--allowed-llm-endpoints"):
         assert nonexistent not in block, f"Nonexistent serve CLI flag {nonexistent!r} found in formatPolicyGuidance"
 
+
+def test_setup_llm_effective_roles_readonly_table(ui_harness: UIHarness):
+    """Setup AI tab renders the read-only role-effective LLM table with 5 columns and no secret values."""
+    require_browser()
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1280])
+    page.route_web_socket("**/ws", lambda ws: None)
+
+    mock_roles = [
+        {"role": "planner", "connection_id": "fast", "provider": "openai", "model": "fast-1", "source": "role"},
+        {"role": "payload", "connection_id": "default", "provider": "ollama", "model": "llama3", "source": "legacy"},
+        {"role": "adaptive", "connection_id": "default", "provider": "ollama", "model": "llama3", "source": "legacy"},
+        {"role": "triage", "connection_id": "default", "provider": "ollama", "model": "llama3", "source": "legacy"},
+        {"role": "report", "connection_id": "default", "provider": "ollama", "model": "llama3", "source": "legacy"},
+    ]
+
+    def handle_defaults(route):
+        resp = route.fetch()
+        data = resp.json() if resp.ok else {}
+        data["llm_effective_roles"] = mock_roles
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(data),
+        )
+
+    page.route("**/api/config/defaults", handle_defaults)
+    try:
+        _open_setup_ai_tab(page, ui_harness.server_url, lang="ja")
+        table = page.locator("#setupLlmEffectiveTable")
+        table.wait_for(state="visible")
+        headers = [h.inner_text().strip() for h in table.locator("thead th").all()]
+        assert headers == ["役割", "接続 ID", "プロバイダ", "モデル", "出所"]
+        page.wait_for_function("() => document.querySelectorAll('#setupLlmEffectiveTbody tr[data-role]').length === 5")
+        planner_cells = [
+            td.inner_text().strip()
+            for td in table.locator("tbody tr[data-role='planner'] td").all()
+        ]
+        assert planner_cells == ["planner", "fast", "openai", "fast-1", "role"]
+        # Read-only: no input/select controls inside the effective table
+        assert table.locator("input, select, textarea").count() == 0
+        _assert_no_unexpected_errors(ui_harness, page)
+    finally:
+        page.close()
+
+

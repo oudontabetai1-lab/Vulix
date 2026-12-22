@@ -448,7 +448,14 @@ Consider stored / second-order attacks carefully:
         site_map: newline-separated summary of all crawled pages (for cross-page XSS awareness).
         Tries LLM first; falls back to heuristic analysis.
         """
-        if self.payload_gen.provider != "none" and await self.payload_gen._check_llm_available():
+        from contextlib import nullcontext
+        _use_role = getattr(self.payload_gen, "use_role", None)
+        with (_use_role("planner") if callable(_use_role) else nullcontext()):
+            _can_plan = (
+                self.payload_gen.provider != "none"
+                and await self.payload_gen._check_llm_available()
+            )
+        if _can_plan:
             plan = await self._llm_plan(
                 url, page_html, forms, url_params, site_map, fingerprint
             )
@@ -607,53 +614,51 @@ Consider stored / second-order attacks carefully:
             prompt = f"{evidence_block}\n\n{prompt}"
 
         raw: Optional[str] = None
-        provider = self.payload_gen.provider
         import time as _time
         from . import llm_privacy
         from .llm_client import record_llm_call
         _t0 = _time.monotonic()
         _resolved_model = ""
+        _avail_key = None
         self._last_call_timeout = False
         self._last_call_bad_status = None
-        egress = llm_privacy.prepare_llm_egress(
-            self.payload_gen,
-            prompt,
-            caller="attack_planner._llm_plan",
-            source_categories=("dom", "http", "prompt"),
-        )
-        if not egress.allowed:
-            with self.payload_gen.use_role("planner"):
-                _resolved_model = getattr(self.payload_gen, f"{provider}_model", "") or ""
-            record_llm_call(
-                self.payload_gen, provider=provider, role="planner",
-                model=_resolved_model,
-                timeout_seconds=0.0, elapsed_seconds=0.0,
-                status="blocked", retries=0,
-                prompt_chars=len(prompt) if isinstance(prompt, str) else None,
-                response_chars=0,
-                caller="attack_planner._llm_plan",
-                prompt_template_version=llm_client.template_version("planner", self._LLM_PROMPT),
-                input_evidence=evidence,
-                destination=egress.destination,
-                sent_categories=egress.sent_categories,
-                redaction_counts=egress.redaction_counts,
-                privacy_decision="blocked",
-                privacy_reason=egress.reason,
-            )
-            return None
-        prompt = egress.sanitized_prompt
-        with self.payload_gen.use_role("planner"):
-            # role モデルは context 内でのみ解決される（claude_model 等は _active_role 依存の
-            # property）。監査に「実際に使ったモデル」を残すため context 内で捕捉する。context を
-            # 抜けた後に読むと provider 既定に戻ってしまう。
+        from contextlib import nullcontext
+        _use_role = getattr(self.payload_gen, "use_role", None)
+        with (_use_role("planner") if callable(_use_role) else nullcontext()):
+            # role ごとの接続 (provider/base_url/model/key) は use_role コンテキスト内で
+            # 解決される。egress 判定・鍵チェック・実呼び出しのすべてを同じ解決結果で行う。
+            provider = self.payload_gen.provider
             _resolved_model = getattr(self.payload_gen, f"{provider}_model", "") or ""
-            # 鍵単位の short-circuit：この role の model が既に恒久不達（例: モデル不在
-            # 404）なら実試行せず打ち切る。provider 全体は生きているため、別モデルを
-            # 使う他 role（payload/adaptive/report 等）の LLM 呼び出しは減らない。
+            _avail_key = llm_client.availability_key(self.payload_gen, model=_resolved_model)
+            egress = llm_privacy.prepare_llm_egress(
+                self.payload_gen,
+                prompt,
+                caller="attack_planner._llm_plan",
+                source_categories=("dom", "http", "prompt"),
+            )
+            if not egress.allowed:
+                record_llm_call(
+                    self.payload_gen, provider=provider, role="planner",
+                    model=_resolved_model,
+                    timeout_seconds=0.0, elapsed_seconds=0.0,
+                    status="blocked", retries=0,
+                    prompt_chars=len(prompt) if isinstance(prompt, str) else None,
+                    response_chars=0,
+                    caller="attack_planner._llm_plan",
+                    prompt_template_version=llm_client.template_version("planner", self._LLM_PROMPT),
+                    input_evidence=evidence,
+                    destination=egress.destination,
+                    sent_categories=egress.sent_categories,
+                    redaction_counts=egress.redaction_counts,
+                    privacy_decision="blocked",
+                    privacy_reason=egress.reason,
+                )
+                return None
+            prompt = egress.sanitized_prompt
+            # 鍵単位の short-circuit：この role の接続/モデルが既に恒久不達（例: モデル不在
+            # 404）なら実試行せず打ち切る。他接続・別モデルを使う他 role は生かされる。
             _is_unavail = getattr(self.payload_gen, "is_llm_unavailable", None)
-            if callable(_is_unavail) and _is_unavail(
-                llm_client.availability_key(self.payload_gen, model=_resolved_model)
-            ):
+            if callable(_is_unavail) and _is_unavail(_avail_key):
                 return None
             if provider == "claude":
                 raw = await self._call_claude(prompt)
@@ -713,9 +718,7 @@ Consider stored / second-order attacks carefully:
                 mark(
                     "permanent",
                     caller="attack_planner._llm_plan",
-                    key=llm_client.availability_key(
-                        self.payload_gen, model=_resolved_model
-                    ),
+                    key=_avail_key,
                 )
 
         if not raw:

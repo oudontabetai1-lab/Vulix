@@ -471,7 +471,11 @@ class AdaptivePayloadEngine:
         ``return_status=True`` のときだけ、engine の可用性キャッシュ更新用に
         ``(payloads, status)`` を返す。既定の戻り値は従来どおり。
         """
-        if self.pg.provider == "none":
+        from contextlib import nullcontext
+        _use_role = getattr(self.pg, "use_role", None)
+        with (_use_role("adaptive") if callable(_use_role) else nullcontext()):
+            _adaptive_provider = self.pg.provider
+        if _adaptive_provider == "none":
             result: Optional[list[str]] = []
             return (result, "unavailable") if return_status else result
 
@@ -551,8 +555,7 @@ class AdaptivePayloadEngine:
         if evidence_block:
             prompt = f"{evidence_block}\n\n{prompt}"
 
-        provider = self.pg.provider
-        _adaptive_header(check_type, field_name, provider)
+        _adaptive_header(check_type, field_name, _adaptive_provider)
 
         with self.pg.use_role("adaptive"):
             raw, status = await llm_client.complete_text(
@@ -607,10 +610,15 @@ class AdaptivePayloadEngine:
         プロバイダが ``none`` または LLM 不在のときは空 list を返す（呼び出し側は
         従来挙動へフォールバック）。
         """
-        if self.pg.provider == "none" or not seeds:
+        if not seeds:
             return []
-        if not await self.pg._check_llm_available():
-            return []
+        from contextlib import nullcontext
+        _use_role = getattr(self.pg, "use_role", None)
+        with (_use_role("adaptive") if callable(_use_role) else nullcontext()):
+            if self.pg.provider == "none":
+                return []
+            if not await self.pg._check_llm_available():
+                return []
 
         from .content_provenance import _redact_prompt_observation, _redact_prompt_origin
         from . import url_scope
@@ -645,52 +653,50 @@ class AdaptivePayloadEngine:
         if evidence_block:
             prompt = f"{evidence_block}\n\n{prompt}"
 
-        provider = self.pg.provider
         raw: Optional[str] = None
         import time as _time
         from . import llm_privacy
         from .llm_client import record_llm_call
         _t0 = _time.monotonic()
         _resolved_model = ""
+        _avail_key = None
         self._last_call_timeout = False
         self._last_call_bad_status = None
-        egress = llm_privacy.prepare_llm_egress(
-            self.pg,
-            prompt,
-            caller="adaptive_payload.mutate_payload",
-            source_categories=("dom", "http", "prompt"),
-        )
-        if not egress.allowed:
-            with self.pg.use_role("adaptive"):
-                _resolved_model = getattr(self.pg, f"{provider}_model", "") or ""
-            record_llm_call(
-                self.pg, provider=provider, role="adaptive",
-                model=_resolved_model,
-                timeout_seconds=0.0, elapsed_seconds=0.0,
-                status="blocked", retries=0,
-                prompt_chars=len(prompt) if isinstance(prompt, str) else None,
-                response_chars=0,
-                caller="adaptive_payload.mutate_payload",
-                prompt_template_version=llm_client.template_version("adaptive.mutate", _MUTATION_PROMPT),
-                input_evidence=evidence,
-                destination=egress.destination,
-                sent_categories=egress.sent_categories,
-                redaction_counts=egress.redaction_counts,
-                privacy_decision="blocked",
-                privacy_reason=egress.reason,
-            )
-            return []
-        prompt = egress.sanitized_prompt
-        with self.pg.use_role("adaptive"):
-            # role モデルは context 内でのみ解決される（*_model は _active_role 依存の property）。
-            # 監査に実際に使ったモデルを残すため context 内で捕捉する。
+        with (_use_role("adaptive") if callable(_use_role) else nullcontext()):
+            # role ごとの接続 (provider/base_url/model/key) は use_role コンテキスト内で
+            # 解決される。egress 判定・鍵チェック・実呼び出しのすべてを同じ解決結果で行う。
+            provider = self.pg.provider
             _resolved_model = getattr(self.pg, f"{provider}_model", "") or ""
-            # 鍵単位の short-circuit：この role の model が既に恒久不達なら実試行せず
-            # 打ち切る。provider 全体は生きているため別モデルを使う他 role は生かされる。
+            _avail_key = llm_client.availability_key(self.pg, model=_resolved_model)
+            egress = llm_privacy.prepare_llm_egress(
+                self.pg,
+                prompt,
+                caller="adaptive_payload.mutate_payload",
+                source_categories=("dom", "http", "prompt"),
+            )
+            if not egress.allowed:
+                record_llm_call(
+                    self.pg, provider=provider, role="adaptive",
+                    model=_resolved_model,
+                    timeout_seconds=0.0, elapsed_seconds=0.0,
+                    status="blocked", retries=0,
+                    prompt_chars=len(prompt) if isinstance(prompt, str) else None,
+                    response_chars=0,
+                    caller="adaptive_payload.mutate_payload",
+                    prompt_template_version=llm_client.template_version("adaptive.mutate", _MUTATION_PROMPT),
+                    input_evidence=evidence,
+                    destination=egress.destination,
+                    sent_categories=egress.sent_categories,
+                    redaction_counts=egress.redaction_counts,
+                    privacy_decision="blocked",
+                    privacy_reason=egress.reason,
+                )
+                return []
+            prompt = egress.sanitized_prompt
+            # 鍵単位の short-circuit：この role の接続/モデルが既に恒久不達なら実試行せず
+            # 打ち切る。他接続・別モデルを使う他 role は生かされる。
             _is_unavail = getattr(self.pg, "is_llm_unavailable", None)
-            if callable(_is_unavail) and _is_unavail(
-                llm_client.availability_key(self.pg, model=_resolved_model)
-            ):
+            if callable(_is_unavail) and _is_unavail(_avail_key):
                 return []
             if provider == "claude":
                 raw = await self._stream_claude(prompt)
@@ -749,7 +755,7 @@ class AdaptivePayloadEngine:
                 mark(
                     "permanent",
                     caller="adaptive_payload.mutate_payload",
-                    key=llm_client.availability_key(self.pg, model=_resolved_model),
+                    key=_avail_key,
                 )
 
         if not raw:

@@ -151,6 +151,15 @@ llm:
   # report   : レポート文章化
   models: {}
 
+  # 複数 LLM 接続プロファイル（省略時は上の単一プロバイダ設定から暗黙の default を生成）
+  # 各要素: {id, provider, base_url?, model?, api_key_env?, enabled?}
+  # api_key_env は OpenAI 互換接続のみ有効（値は環境変数名のみ、キー本体は書かない）。
+  connections: []
+
+  # 役割別の接続プロファイル割当（{role: connection_id}）
+  # 優先順: role_connections -> models(モデル名のみ) -> default 接続
+  role_connections: {}
+
   # 非同期 LLM 分析ランタイム（有界キュー・利用量と予算・同時実行・バックグラウンド制御）
   # 古い config にこのブロックが無い場合も下の既定値で動作する。
   runtime:

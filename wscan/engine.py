@@ -978,6 +978,8 @@ class ScanEngine:
         claude_model: str = "claude-haiku-4-5-20251001",
         openai_base_url: str = "",
         role_models: Optional[dict] = None,
+        llm_connections: Optional[list] = None,
+        role_connections: Optional[dict] = None,
         llm_timeout_seconds: float = 30.0,
         llm_stream_timeout_seconds: float = 90.0,
         llm_max_retries: int = 2,
@@ -1598,6 +1600,8 @@ class ScanEngine:
             claude_model=claude_model,
             openai_base_url=openai_base_url,
             role_models=role_models,
+            llm_connections=llm_connections,
+            role_connections=role_connections,
             llm_timeout_seconds=llm_timeout_seconds,
             llm_stream_timeout_seconds=llm_stream_timeout_seconds,
             llm_max_retries=llm_max_retries,
@@ -8690,9 +8694,12 @@ class ScanEngine:
         if _needs_adaptive_generation and self._adaptive_llm_available is None:
             async with self._adaptive_llm_availability_lock:
                 if self._adaptive_llm_available is None:
-                    self._adaptive_llm_available = (
-                        await self.payload_gen._check_llm_available()
-                    )
+                    from contextlib import nullcontext
+                    _use_role = getattr(self.payload_gen, "use_role", None)
+                    with (_use_role("adaptive") if callable(_use_role) else nullcontext()):
+                        self._adaptive_llm_available = (
+                            await self.payload_gen._check_llm_available()
+                        )
                     if self.monitor:
                         availability = "利用可能" if self._adaptive_llm_available else "利用不可"
                         await self.monitor.emit_status(
@@ -10283,8 +10290,11 @@ class ScanEngine:
         """
         if not self.all_findings:
             return ""
-        if not await self.payload_gen._check_llm_available():
-            return ""
+        from contextlib import nullcontext
+        _use_role = getattr(self.payload_gen, "use_role", None)
+        with (_use_role("report") if callable(_use_role) else nullcontext()):
+            if not await self.payload_gen._check_llm_available():
+                return ""
 
         from .content_provenance import ContentSource, ContentType, wrap_untrusted_observation
 

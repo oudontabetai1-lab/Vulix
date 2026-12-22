@@ -780,9 +780,30 @@ python3 main.py capability-matrix -o cap.md  # ファイルへ書き出し
 | `llm.allow_external_llm` | bool | `false` | `--allow-external-llm` / LLM設定（外部 LLM の明示 ON） |
 | `llm.allowed_endpoints` | list[str] | `[]` | `--allowed-llm-endpoints` / LLM設定（許可エンドポイント一覧） |
 | `llm.models` | map[str,str] | `{}` | `--planner-model`, `--payload-model`, `--adaptive-model`, `--triage-model`, `--report-model` / LLM設定 |
+| `llm.connections` | list[map] | `[]` | 複数 LLM 接続プロファイル（`id` / `provider` / `base_url` / `model` / `api_key_env` / `enabled`）。未指定時は既存単一設定から暗黙の `default` を構築 |
+| `llm.role_connections` | map[str,str] | `{}` | 役割ごとの接続プロファイル割当（`{role: connection_id}`）。Setup の AI タブで実効値を読み取り専用表示 |
 | `llm.runtime.*` | map | `enabled: true` 他 | 非同期 LLM ランタイムのキュー・並列数・RPM/トークン/コスト/時間予算・`model_budgets`（詳細は [導入・運用ガイド](docs/exploration-and-advisor-guide_ja.md#予算と停止制御)） |
 
-`llm.models` のキーは `planner`、`payload`、`adaptive`、`triage`、`report` です。未指定なら provider のモデルを使います。
+`llm.models` のキーは `planner`、`payload`、`adaptive`、`triage`、`report` です。未指定なら provider のモデルを使います。複数接続を使う場合は `llm.connections` と `llm.role_connections` を `config/wscan.yaml` に設定します（解決の優先順は `role_connections` → `models` → `default` 接続。`role_connections` で割り当てた接続に `model` が指定されている場合は `llm.models[role]` より接続側の `model` が優先され、接続側が `model` 未指定のときのみ `llm.models[role]` を使います。また `llm.connections` に `id: default` を明示すると、ダッシュボード上の単一 provider 選択より `config/wscan.yaml` の `default` 接続が優先されます。`api_key_env` は OpenAI 互換接続でのみ環境変数名を指定し、API キー本体は書かないでください）。
+
+```yaml
+llm:
+  provider: ollama
+  ollama_model: llama3
+  connections:
+    - id: default
+      provider: ollama
+      base_url: http://localhost:11434
+      model: llama3
+    - id: fast_compat
+      provider: openai_compatible
+      base_url: http://127.0.0.1:8080/v1
+      model: local-coder
+      api_key_env: WSCAN_LLM_API_KEY
+  role_connections:
+    planner: fast_compat
+    payload: default
+```
 
 ### `monitor`
 
