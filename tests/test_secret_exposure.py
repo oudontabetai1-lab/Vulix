@@ -174,6 +174,9 @@ def test_malformed_userinfo_never_survives(tmp_path, monkeypatch, url):
     "http://app.test/p?a=1;token=Zz9Secret",
     "http://app.test/p?key=ab;Zz9Secret",
     'http://app.test/p?q={"password":"Zz9Secret"}',
+    "http://app.test/p?key=ab;Zz9Secret==",
+    "http://app.test/p?pass=ab;cd=Zz9Secret",
+    "http://app.test/p?key=ab;;Zz9Secret",
 ])
 def test_config_url_redaction_covers_semicolon_and_json_values(url):
     shown = redact_config_url(url)
@@ -184,6 +187,8 @@ def test_config_url_redaction_covers_semicolon_and_json_values(url):
 @pytest.mark.parametrize("real", [
     "puser:DummyPw@login.test/login",
     "http://puser:Dummy/Pw@login.test/login",
+    "http://puser:12,Dummy@login.test/login",
+    "aa,Dummy,puser@login.test/login",
 ])
 def test_scope_error_never_echoes_restored_url(real):
     monitor = MonitorServer()

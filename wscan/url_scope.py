@@ -647,16 +647,21 @@ def redact_config_url(url):
     if parts is None:
         return REDACTED
     scheme, host, path, tail = parts
-    pieces = re.split(r"([?&#;])", tail)
+    pieces = re.split(r"([?&#])", tail)
     redacting = False
     for i in range(0, len(pieces), 2):
-        key, eq, _value = pieces[i].partition("=")
-        if eq and _CONFIG_SENSITIVE_URL_KEY.search(unquote_plus(key)):
-            pieces[i], redacting = f"{key}={REDACTED}", True
-        elif redacting and not eq and pieces[i] and pieces[i - 1] in ("?", "#", ";"):
-            pieces[i - 1] = pieces[i] = ""  # 値に含まれる未エンコードの ? # ; の後ろも値の一部
+        # ``a=1;token=x`` の形があるので ``;`` 区切りでも名前を探し、機微な名前から区画の末尾までを伏せる。
+        params = pieces[i].split(";")
+        for j, param in enumerate(params):
+            key, eq, _value = param.partition("=")
+            if eq and _CONFIG_SENSITIVE_URL_KEY.search(unquote_plus(key)):
+                pieces[i], redacting = ";".join(params[:j] + [f"{key}={REDACTED}"]), True
+                break
         else:
-            redacting = False
+            if redacting and "=" not in pieces[i] and pieces[i] and pieces[i - 1] in ("?", "#"):
+                pieces[i - 1] = pieces[i] = ""  # 値に含まれる未エンコードの ? # の後ろも値の一部
+            else:
+                redacting = False
     query, hsep, frag = "".join(pieces).partition("#")
     # 値の中の JSON（``?q={"password":"…"}``）などは、監査ログと同じ規則でも伏せる。
     return scheme + host + path + _redact_kv_patterns(query) + hsep + _redact_kv_patterns(frag)

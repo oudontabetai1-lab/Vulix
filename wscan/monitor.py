@@ -545,10 +545,7 @@ class MonitorServer:
         """対象URLが許可スコープ外なら理由文字列、許可内なら None。"""
         if target_in_scope(url, self.allowed_target_hosts, self.denied_target_hosts):
             return None
-        # URL は実値に戻した後の値なので、エラー文にはホストだけを載せる。
-        parts = split_config_url(str(url))
-        host = (_host_of(url) or parts[1]) if parts else "<redacted>"
-        return f"対象ホストがスキャン許可スコープ外です: {host}"
+        return f"対象ホストがスキャン許可スコープ外です: {_host_of(url) or url}"
 
     def _resolve_config_urls(self, config: dict) -> tuple[dict, Optional[str]]:
         """画面が伏せた URL を実値へ戻す。伏字が残るなら拒否理由も返す。"""
@@ -560,6 +557,13 @@ class MonitorServer:
             f"URL に伏字 <redacted> が残っています（{', '.join(keys)}）。"
             "伏せた URL を書き換える場合は、資格情報を含む URL 全体を入力し直してください。"
         )
+
+    def _restored_scope_error(self, submitted: dict, resolved: dict) -> Optional[str]:
+        """実値へ戻した設定をスコープ検査する。戻した値はエラー文に一切載せない。"""
+        err = self._config_scope_error(resolved)
+        if err and resolved != submitted:
+            return "対象ホストがスキャン許可スコープ外です（サーバー設定の URL を含むため詳細は表示しません）。"
+        return err
 
     def _config_scope_error(self, config: dict) -> Optional[str]:
         """スキャン設定に含まれる全ての対象URLをスコープ検査する。
@@ -1669,7 +1673,7 @@ class MonitorServer:
                 return JSONResponse(
                     {"error": url_err, "reason_code": "redacted_url"}, status_code=400
                 )
-            scope_err = self._config_scope_error(resolved)
+            scope_err = self._restored_scope_error(config, resolved)
             if scope_err:
                 return JSONResponse({"error": scope_err}, status_code=403)
 
@@ -4185,7 +4189,7 @@ class MonitorServer:
                 except RuntimeError:
                     pass
                 return
-            scope_err = self._config_scope_error(resolved)
+            scope_err = self._restored_scope_error(cfg, resolved)
             if scope_err:
                 try:
                     asyncio.get_running_loop().create_task(
