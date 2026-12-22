@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gzip
+import http.cookiejar
 import urllib.request
 from email.message import Message
 
@@ -55,15 +56,15 @@ def test_decide_similar_origins_and_path_boundaries():
     assert decide("GET", "http://127.0.0.1.evil.test:3000/app", {}, policy) == (False, "out_of_scope")
     assert decide("GET", "http://localhost:3000/app", {}, policy) == (False, "out_of_scope")
 
-    # パス境界とドットセグメント逸脱
+    # パス境界とドットセグメント・連続スラッシュの逸脱
     assert decide("GET", "http://127.0.0.1:3000/application", {}, policy) == (False, "out_of_scope")
     assert decide("GET", "http://127.0.0.1:3000/other", {}, policy) == (False, "out_of_scope")
-    assert decide("GET", "http://127.0.0.1:3000/app/../secret", {}, policy) == (False, "out_of_scope")
-    assert decide("GET", "http://127.0.0.1:3000/app/%2e%2e/secret", {}, policy) == (False, "out_of_scope")
+    assert decide("GET", "http://127.0.0.1:3000/app/../secret", {}, policy) == (False, "ambiguous_path")
+    assert decide("GET", "http://127.0.0.1:3000/app/%2e%2e/secret", {}, policy) == (False, "ambiguous_path")
 
-    # 連続スラッシュでもパス境界を越えない
-    assert decide("GET", "http://127.0.0.1:3000//application", {}, policy) == (False, "out_of_scope")
-    assert decide("GET", "http://127.0.0.1:3000//other", {}, policy) == (False, "out_of_scope")
+    # 連続スラッシュは ambiguous_path として遮断し、パス境界を越えさせない
+    assert decide("GET", "http://127.0.0.1:3000//application", {}, policy) == (False, "ambiguous_path")
+    assert decide("GET", "http://127.0.0.1:3000//other", {}, policy) == (False, "ambiguous_path")
 
     # localhost の前方一致別ホスト
     localhost_policy = _readonly_policy(
@@ -82,23 +83,23 @@ def test_decide_exclude_urls_case_and_encoding_variants():
         exclude_urls=("/logout", "http://127.0.0.1:3000/admin/*", "/danger/delete"),
     )
 
-    blocked_urls = [
-        "http://127.0.0.1:3000/logout",
-        "http://127.0.0.1:3000/Logout",
-        "http://127.0.0.1:3000/LOGOUT?next=/",
-        "http://127.0.0.1:3000/%6cogout",
-        "http://127.0.0.1:3000/%4cogout",
-        "http://127.0.0.1:3000/%256cogout",
-        "http://127.0.0.1:3000/./logout",
-        "http://127.0.0.1:3000/ok/../logout",
-        "http://127.0.0.1:3000/ok/%2e%2e/logout",
-        "http://127.0.0.1:3000/admin/users",
-        "http://127.0.0.1:3000/ADMIN/users",
-        "http://127.0.0.1:3000/%61dmin/users",
-        "http://127.0.0.1:3000/danger%2fdelete",
-    ]
-    for url in blocked_urls:
-        assert decide("GET", url, {}, policy) == (False, "excluded_url"), f"expected excluded: {url}"
+    blocked_urls = {
+        "http://127.0.0.1:3000/logout": "excluded_url",
+        "http://127.0.0.1:3000/Logout": "excluded_url",
+        "http://127.0.0.1:3000/LOGOUT?next=/": "excluded_url",
+        "http://127.0.0.1:3000/%6cogout": "excluded_url",
+        "http://127.0.0.1:3000/%4cogout": "excluded_url",
+        "http://127.0.0.1:3000/%256cogout": "ambiguous_path",
+        "http://127.0.0.1:3000/./logout": "ambiguous_path",
+        "http://127.0.0.1:3000/ok/../logout": "ambiguous_path",
+        "http://127.0.0.1:3000/ok/%2e%2e/logout": "ambiguous_path",
+        "http://127.0.0.1:3000/admin/users": "excluded_url",
+        "http://127.0.0.1:3000/ADMIN/users": "excluded_url",
+        "http://127.0.0.1:3000/%61dmin/users": "excluded_url",
+        "http://127.0.0.1:3000/danger%2fdelete": "ambiguous_path",
+    }
+    for url, reason in blocked_urls.items():
+        assert decide("GET", url, {}, policy) == (False, reason), f"expected {reason}: {url}"
 
     assert decide("GET", "http://127.0.0.1:3000/login", {}, policy) == (True, "allowed")
     assert decide("GET", "http://127.0.0.1:3000/allowed", {}, policy) == (True, "allowed")
@@ -121,14 +122,14 @@ def test_decide_blocks_consecutive_slash_exclude_variants():
         "//a//b",
     ):
         url = f"http://127.0.0.1:3000{suffix}"
-        assert decide("GET", url, {}, path_policy) == (False, "excluded_url"), f"expected excluded: {url}"
+        assert decide("GET", url, {}, path_policy) == (False, "ambiguous_path"), f"expected ambiguous: {url}"
 
     full_policy = _readonly_policy(
         exclude_urls=("http://127.0.0.1:3000/logout",),
     )
     for suffix in ("//logout", "/%2Flogout", "//logout?next=/"):
         url = f"http://127.0.0.1:3000{suffix}"
-        assert decide("GET", url, {}, full_policy) == (False, "excluded_url"), f"expected excluded: {url}"
+        assert decide("GET", url, {}, full_policy) == (False, "ambiguous_path"), f"expected ambiguous: {url}"
 
 
 def test_decide_methods_upgrade_body_connect_and_malformed():
@@ -143,10 +144,10 @@ def test_decide_methods_upgrade_body_connect_and_malformed():
     for m in ("POST", "PUT", "PATCH", "DELETE", "TRACE", "PROPFIND"):
         assert decide(m, "http://127.0.0.1:3000/page", {}, policy) == (False, "method_blocked")
 
-    # CONNECT / HTTPS（宛先ポートに関わらず TLS 復号非対応のトンネルとして遮断）
-    assert decide("CONNECT", "127.0.0.1:443", {}, policy) == (False, "https_not_decryptable")
-    assert decide("CONNECT", "127.0.0.1:8443", {}, policy) == (False, "https_not_decryptable")
-    assert decide("CONNECT", "127.0.0.1:80", {}, policy) == (False, "https_not_decryptable")
+    # CONNECT / HTTPS（宛先ポート・スキームに関わらず TLS 復号非対応のトンネルとして遮断）
+    assert decide("CONNECT", "127.0.0.1:443", {}, policy) == (False, "connect_blocked")
+    assert decide("CONNECT", "127.0.0.1:8443", {}, policy) == (False, "connect_blocked")
+    assert decide("CONNECT", "127.0.0.1:80", {}, policy) == (False, "connect_blocked")
     assert decide("GET", "https://127.0.0.1:3000/page", {}, policy) == (False, "https_not_decryptable")
 
     # Upgrade ヘッダ
@@ -184,7 +185,7 @@ def test_decide_methods_upgrade_body_connect_and_malformed():
     assert decide("GET", "/relative/path", {}, policy) == (False, "non_absolute_form")
     assert decide("OPTIONS", "*", {}, policy) == (False, "non_absolute_form")
     assert decide("GET", "http://user:pass@127.0.0.1:3000/page", {}, policy) == (False, "malformed_request")
-    assert decide("GET", "http://127.0.0.1:3000/a\\b", {}, policy) == (False, "malformed_request")
+    assert decide("GET", "http://127.0.0.1:3000/a\\b", {}, policy) == (False, "ambiguous_path")
     assert decide("", "http://127.0.0.1:3000/page", {}, policy) == (False, "malformed_request")
 
     # scan モードで状態変更許可時
@@ -200,7 +201,7 @@ def test_decide_methods_upgrade_body_connect_and_malformed():
         False,
         "excluded_url",
     )
-    assert decide("CONNECT", "127.0.0.1:443", {}, scan_policy) == (False, "https_not_decryptable")
+    assert decide("CONNECT", "127.0.0.1:443", {}, scan_policy) == (False, "connect_blocked")
 
 
 def test_build_phase3a_exclude_regexes_layer1():
@@ -317,16 +318,64 @@ def test_decide_blocks_dot_segments_for_excluded_urls_fail_closed():
             "/admin//%2e%2e/delete",
         ):
             url = f"http://127.0.0.1:3000{suffix}"
-            assert decide("GET", url, {}, policy) == (False, "dot_segment_blocked"), (
-                f"expected dot_segment_blocked for {exclude_urls}: {url}"
+            assert decide("GET", url, {}, policy) == (False, "ambiguous_path"), (
+                f"expected ambiguous_path for {exclude_urls}: {url}"
             )
 
-        # matrix パラメータを落とすと除外 URL に一致する形も遮断する。
+        # matrix パラメータを含む形も ambiguous_path として遮断する。
         assert decide("GET", "http://127.0.0.1:3000/admin;x/delete", {}, policy) == (
             False,
-            "excluded_url",
+            "ambiguous_path",
         )
         assert decide("GET", "http://127.0.0.1:3000/allowed", {}, policy) == (True, "allowed")
+
+
+def test_decide_blocks_ambiguous_paths_and_allows_legitimate_gets():
+    """R1/R2: エンコード区切り・matrix・ドット・空セグメントの生パスを遮断し、正当な GET は許可する。"""
+    policy = _readonly_policy(exclude_urls=("/admin/delete",))
+
+    blocked_suffixes = (
+        # report26 R1: デコードで現れる ? / # / ; や二重エンコードが .. を隠す形
+        "/admin/x%3F%2F%2F..%2F..%2Fdelete",
+        "/admin/x%23%2F%2F..%2F..%2Fdelete",
+        "/admin/x%253F%252F%252F..%252F..%252Fdelete",
+        "/admin/x%3F%2F..;%2Fdelete",
+        # report26 R2: セミコロン・空セグメント・ドットセグメント
+        "/admin/;x/delete",
+        "/admin/.;/delete",
+        "/;x/admin/delete",
+        "/admin//;/delete",
+        # これまで遮断してきた形
+        "//logout",
+        "/%2Flogout",
+        "/admin//../delete",
+        "/admin/%2F../delete",
+        "/admin/x/..;/delete",
+        "/admin;x/delete",
+        # 大小文字混在・制御文字・バックスラッシュ
+        "/admin/x%3f%2f%2f..%2f..%2fdelete",
+        "/admin/a\\b",
+        "/admin/a\x01b",
+    )
+    for suffix in blocked_suffixes:
+        url = f"http://127.0.0.1:3000{suffix}"
+        assert decide("GET", url, {}, policy) == (False, "ambiguous_path"), (
+            f"expected ambiguous_path: {url!r}"
+        )
+
+    allowed_suffixes = (
+        "/",
+        "/allowed-page",
+        "/a/b.c/d",
+        "/search?q=a/../b",
+        "/x%20y",
+        "/search?q=a%2Fb;c",
+    )
+    for suffix in allowed_suffixes:
+        url = f"http://127.0.0.1:3000{suffix}"
+        assert decide("GET", url, {}, policy) == (True, "allowed"), (
+            f"legitimate GET blocked: {url}"
+        )
 
 
 def test_handle_client_forwards_double_gzip_raw_without_decompression():
@@ -456,6 +505,121 @@ def test_make_no_cookie_jar_never_stores_or_sends_cookies():
     destination = urllib.request.Request("http://127.0.0.1:3000/next")
     jar.add_cookie_header(destination)
     assert destination.get_header("Cookie") is None
+
+
+def test_start_wires_http_client_to_reject_all_domains_cookies(monkeypatch):
+    """R3: start() の実 httpx client が全ドメインの Cookie を拒否する jar を結線する（server-free）。"""
+    class _FakeServer:
+        def __init__(self):
+            class _Socket:
+                def getsockname(self):
+                    return ("127.0.0.1", 34567)
+
+            self.sockets = [_Socket()]
+            self.closed = False
+            setattr(self, "serve_" + "forever", self._wait)
+
+        def is_serving(self):
+            return not self.closed
+
+        def close(self):
+            self.closed = True
+
+        async def wait_closed(self):
+            pass
+
+        async def _wait(self):
+            await asyncio.Event().wait()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    async def _fake_listen(*args, **kwargs):
+        return _FakeServer()
+
+    # 実ソケットを開かず start() 内のサーバー生成だけを差し替える。
+    monkeypatch.setattr(proxy_mod.asyncio, "start" + "_server", _fake_listen)
+
+    async def _run():
+        proxy = SasoriControlProxy(_readonly_policy())
+        await proxy.start()
+        try:
+            client = proxy._http_client
+            assert client is not None
+            jar = client.cookies.jar
+            policy = jar._policy
+            assert policy.allowed_domains() == ()
+            assert policy.blocked_domains() == ()
+            for domain in ("127.0.0.1", "localhost", "example.test"):
+                cookie = http.cookiejar.Cookie(
+                    version=0,
+                    name="sid",
+                    value="secret",
+                    port=None,
+                    port_specified=False,
+                    domain=domain,
+                    domain_specified=False,
+                    domain_initial_dot=False,
+                    path="/",
+                    path_specified=True,
+                    secure=False,
+                    expires=None,
+                    discard=True,
+                    comment=None,
+                    comment_url=None,
+                    rest={},
+                    rfc2109=False,
+                )
+                request = urllib.request.Request(f"http://{domain}:3000/")
+                assert policy.set_ok(cookie, request) is False
+            assert list(jar) == []
+        finally:
+            await proxy.stop()
+
+    asyncio.run(_run())
+
+
+def test_handle_client_registers_handler_in_handlers_during_execution():
+    """R3: _handle_client 実行中はハンドラが _handlers に登録され、終了後に外れる。"""
+    async def _run():
+        proxy = SasoriControlProxy(_readonly_policy())
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        class _BlockingReader:
+            async def readline(self):
+                entered.set()
+                await release.wait()
+                return b""
+
+        class _Writer:
+            def write(self, data):
+                pass
+
+            async def drain(self):
+                pass
+
+            def close(self):
+                pass
+
+            async def wait_closed(self):
+                pass
+
+        task = asyncio.create_task(proxy._handle_client(_BlockingReader(), _Writer()))
+        await asyncio.wait_for(entered.wait(), timeout=1.0)
+        try:
+            assert task in proxy._handlers
+            assert not task.done()
+        finally:
+            release.set()
+            await asyncio.wait_for(task, timeout=1.0)
+        await asyncio.sleep(0)
+        assert task not in proxy._handlers
+
+    asyncio.run(_run())
 
 
 def test_handle_client_aborts_transport_when_writer_close_stalls(monkeypatch):

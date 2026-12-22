@@ -78,6 +78,7 @@ class _RecordingServer:
   <a id="link-allowed" href="/allowed-page">Allowed Page</a>
   <a id="link-excluded" href="/excluded">Excluded Link</a>
   <a id="link-double-slash-excluded" href="http://127.0.0.1:{port}//excluded">Double Slash Excluded Link</a>
+  <a id="link-ambiguous-path" href="/admin/x%3F%2F%2F..%2F..%2Fdelete">Ambiguous Encoded Path Link</a>
   <a id="link-redir-excluded" href="/redirect-excluded">Redirect to Excluded</a>
   <a id="link-redir-oos" href="/redirect-oos">Redirect Out of Scope</a>
   <a id="link-https" href="https://127.0.0.1:{port}/secure">HTTPS Link</a>
@@ -248,6 +249,15 @@ def test_real_chromium_enforces_control_proxy_and_fail_closed():
                     )
                     assert r_ds is not None and r_ds.status == 403
 
+                    # 4c. %3F 形（デコードで .. を隠す）の曖昧パスリンクもプロキシで 403
+                    await page.goto(entry_url, wait_until="domcontentloaded")
+                    async with page.expect_response(
+                        lambda r: "X%3F" in r.url.upper(), timeout=5000
+                    ) as resp_info_amb:
+                        await page.click("#link-ambiguous-path")
+                    r_amb = await resp_info_amb.value
+                    assert r_amb.status == 403
+
                     # 5. 除外 URL へ 302 するリンク（1 ホップ目 302 は許可、2 ホップ目 /excluded はプロキシで 403）
                     r_r1 = await page.goto(f"http://127.0.0.1:{target_srv.port}/redirect-excluded", wait_until="domcontentloaded")
                     assert r_r1 is not None and r_r1.status == 403
@@ -298,8 +308,12 @@ def test_real_chromium_enforces_control_proxy_and_fail_closed():
                     notes = proxy.wave_errors()
                     assert any("control_proxy_blocked:method_blocked:" in n for n in notes)
                     assert any("control_proxy_blocked:excluded_url:" in n for n in notes)
+                    assert any("control_proxy_blocked:ambiguous_path:" in n for n in notes)
                     assert any("control_proxy_blocked:out_of_scope:" in n for n in notes)
-                    assert any("control_proxy_blocked:https_not_decryptable:" in n for n in notes)
+                    assert any("control_proxy_blocked:connect_blocked:" in n for n in notes)
+                    assert not [
+                        r for r in target_records if "X%3F" in r["path"].upper()
+                    ], f"ambiguous path reached server: {target_records}"
 
                     # 11. fail-closed: プロキシ停止後に操作を続けても DIRECT フォールバックせず受信 0 件
                     await proxy.stop()

@@ -30,7 +30,12 @@ from .runtime_scope_guard import ScopePolicy, evaluate_scope
 from .url_scope import redact_url
 
 _HTTP_TOKEN_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$")
+_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
 _MULTI_SLASH_RE = re.compile(r"/{2,}")
+# パス内に現れると判定不能・解釈差の原因になるエンコード（大小文字を問わない）。
+_AMBIGUOUS_PATH_ENCODING_RE = re.compile(
+    r"%(?:2f|5c|3f|23|3b|2e|25)", re.IGNORECASE
+)
 _MAX_REQUEST_LINE_BYTES = 8 * 1024
 _MAX_HEADER_BYTES = 64 * 1024
 _MAX_HEADER_COUNT = 200
@@ -149,72 +154,48 @@ def _collapse_slashes_and_normalize(path: str) -> str:
     return _normalize_path(collapsed)
 
 
-def _candidate_urls_for_matching(url: str) -> tuple[str, ...]:
-    """raw・ドットセグメント正規化・連続スラッシュ畳み込み・URL デコード（最大 2 段）の候補 URL 群を返す。
-
-    大小文字や ``//logout``・``/%2Flogout``・``%6c``・``%2e%2e`` などの差分で
-    ``exclude_urls`` やパス制限をすり抜けるのを防ぐ。
-    """
-    parsed = urlsplit(url)
-    base_scheme = parsed.scheme.lower()
-    base_netloc = parsed.netloc
-    raw_path = parsed.path or "/"
-    query = parsed.query
-
-    candidates: list[str] = []
-
-    def _add(p: str, q: str) -> None:
-        built = urlunsplit((base_scheme, base_netloc, p, q, ""))
-        if built not in candidates:
-            candidates.append(built)
-
-    def _add_path_variants(p: str, q: str) -> None:
-        _add(p, q)
-        norm = _normalize_path(p)
-        _add(norm, q)
-        _add(_MULTI_SLASH_RE.sub("/", norm), q)
-        _add(_collapse_slashes_and_normalize(p), q)
-
-    _add_path_variants(raw_path, query)
-
-    decoded_path = raw_path
-    decoded_query = query
-    for _ in range(2):
-        next_path = unquote(decoded_path).replace("\\", "/")
-        next_query = unquote(decoded_query)
-        if next_path == decoded_path and next_query == decoded_query:
+def _raw_path_for_ambiguity_check(raw_url: str) -> str:
+    """URL 文字列からパス部分を生のまま取り出す（クエリ・fragment は含めない）。"""
+    scheme_sep = raw_url.find("://")
+    if scheme_sep <= 0 or not _SCHEME_RE.fullmatch(raw_url[:scheme_sep]):
+        return ""
+    path_start = -1
+    for idx in range(scheme_sep + 3, len(raw_url)):
+        ch = raw_url[idx]
+        if ch == "/":
+            path_start = idx
             break
-        decoded_path = next_path
-        decoded_query = next_query
-        _add_path_variants(decoded_path, decoded_query)
-
-    return tuple(candidates)
-
-
-def _matrix_param_stripped_candidates(candidates: Sequence[str]) -> tuple[str, ...]:
-    """各パスセグメントの ``;...``（matrix パラメータ）を落とした候補 URL を返す。"""
-    out: list[str] = []
-    for candidate in candidates:
-        parsed = urlsplit(candidate)
-        raw_path = parsed.path or "/"
-        stripped = "/".join(seg.split(";", 1)[0] for seg in raw_path.split("/"))
-        built = urlunsplit(
-            (parsed.scheme, parsed.netloc, stripped, parsed.query, parsed.fragment)
-        )
-        if built not in out:
-            out.append(built)
-    return tuple(out)
+        if ch in "?#":
+            break
+    if path_start < 0:
+        return ""
+    path_end = len(raw_url)
+    for idx in range(path_start, len(raw_url)):
+        if raw_url[idx] in "?#":
+            path_end = idx
+            break
+    return raw_url[path_start:path_end]
 
 
-def _is_excluded_any(candidates: Sequence[str], exclude_urls: Sequence[str]) -> bool:
+def _is_ambiguous_raw_path(path: str) -> bool:
+    """正規化・解釈が食い違い得る形の生パスを fail-closed 判定する。"""
+    if not path:
+        return False
+    if "\\" in path or ";" in path or "//" in path:
+        return True
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
+        return True
+    if _AMBIGUOUS_PATH_ENCODING_RE.search(path):
+        return True
+    return any(segment in (".", "..") for segment in path.split("/"))
+
+
+def _is_excluded_url(candidate_url: str, exclude_urls: Sequence[str]) -> bool:
     if not exclude_urls:
         return False
     from .engine import is_url_excluded
 
-    for cand in candidates:
-        if is_url_excluded(cand, exclude_urls):
-            return True
-    return False
+    return is_url_excluded(candidate_url, exclude_urls)
 
 
 def _matches_origin_and_path(candidate_url: str, scope_url: str, *, origin_only: bool = False) -> bool:
@@ -229,7 +210,7 @@ def _matches_origin_and_path(candidate_url: str, scope_url: str, *, origin_only:
     return url_scope.path_within(cand_path, scope_path)
 
 
-def _is_in_scope_all(candidates: Sequence[str], policy: ControlProxyPolicy) -> bool:
+def _is_in_scope(candidate_url: str, policy: ControlProxyPolicy) -> bool:
     explicit_scopes = tuple(u for u in (*policy.target_urls, *policy.access_urls) if u)
     if explicit_scopes:
         scope_policy = ScopePolicy(
@@ -238,26 +219,23 @@ def _is_in_scope_all(candidates: Sequence[str], policy: ControlProxyPolicy) -> b
             exclude_urls=policy.exclude_urls,
             allow_external=False,
         )
-        for cand in candidates:
-            if not any(_matches_origin_and_path(cand, s, origin_only=False) for s in explicit_scopes):
-                return False
-            if not evaluate_scope(cand, scope_policy).allowed:
-                return False
-        return True
+        if not any(
+            _matches_origin_and_path(candidate_url, s, origin_only=False)
+            for s in explicit_scopes
+        ):
+            return False
+        return evaluate_scope(candidate_url, scope_policy).allowed
 
     entry = str(policy.entry_url or "").strip()
     if not entry:
         return False
-    for cand in candidates:
-        if not _matches_origin_and_path(cand, entry, origin_only=True):
-            return False
-    return True
+    return _matches_origin_and_path(candidate_url, entry, origin_only=True)
 
 
 def _connect_reason_code(target: str) -> str:
-    """CONNECT は宛先ポートに関わらず TLS 復号非対応の HTTPS/WSS トンネルとして記録する。"""
+    """CONNECT は HTTPS/WSS いずれのトンネルも TLS 復号非対応として遮断する（中立な理由コード）。"""
     del target
-    return "https_not_decryptable"
+    return "connect_blocked"
 
 
 def decide(
@@ -279,6 +257,10 @@ def decide(
         return False, _connect_reason_code(url)
 
     raw_url = str(url or "")
+    raw_path = _raw_path_for_ambiguity_check(raw_url)
+    if _is_ambiguous_raw_path(raw_path):
+        return False, "ambiguous_path"
+
     if not raw_url or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in raw_url) or "\\" in raw_url:
         return False, "malformed_request"
 
@@ -333,23 +315,17 @@ def decide(
         if len(set(content_lengths)) > 1:
             return False, "malformed_request"
 
-    candidates = _candidate_urls_for_matching(raw_url)
-    exclude_candidates = candidates + _matrix_param_stripped_candidates(candidates)
+    # 生パスは上の ambiguous_path 検査を通っているため、通常の 1 段デコードと正規化だけで
+    # 除外・スコープ照合に足りる（候補を多段生成しない）。
+    decoded_path = unquote(parsed.path or "/")
+    normalized_path = _collapse_slashes_and_normalize(decoded_path)
+    candidate_url = urlunsplit((scheme, parsed.netloc, normalized_path, parsed.query, ""))
 
-    if _is_excluded_any(exclude_candidates, policy.exclude_urls):
+    if _is_excluded_url(candidate_url, policy.exclude_urls):
         return False, "excluded_url"
 
-    if not _is_in_scope_all(candidates, policy):
+    if not _is_in_scope(candidate_url, policy):
         return False, "out_of_scope"
-
-    # 生パス・デコード後候補のいずれかに `..` セグメント（`..;` を含む）が残る場合は
-    # 判定と転送の解釈差・サーバー側のパス解決差による除外すり抜けを防ぐため fail-closed。
-    if any(
-        seg.split(";", 1)[0] == ".."
-        for cand in candidates
-        for seg in (urlsplit(cand).path or "/").split("/")
-    ):
-        return False, "dot_segment_blocked"
 
     return True, "allowed"
 
