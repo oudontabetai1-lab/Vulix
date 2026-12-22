@@ -35,7 +35,8 @@ from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
 from wscan.url_scope import (
-    redact_config_urls, redact_event_data, restore_config_urls, ws_origin_allowed,
+    redact_config_urls, redact_event_data, restore_config_urls, split_config_url,
+    unrestored_config_url_keys, ws_origin_allowed,
 )
 from wscan.eta_estimator import EtaEstimator, EtaEstimate
 
@@ -546,6 +547,17 @@ class MonitorServer:
             return None
         return f"対象ホストがスキャン許可スコープ外です: {_host_of(url) or url}"
 
+    def _resolve_config_urls(self, config: dict) -> tuple[dict, Optional[str]]:
+        """画面が伏せた URL を実値へ戻す。伏字が残るなら拒否理由も返す。"""
+        resolved = restore_config_urls(config, self.default_scan_cfg)
+        keys = unrestored_config_url_keys(resolved)
+        if not keys:
+            return resolved, None
+        return resolved, (
+            f"URL に伏字 <redacted> が残っています（{', '.join(keys)}）。"
+            "伏せた URL を書き換える場合は、資格情報を含む URL 全体を入力し直してください。"
+        )
+
     def _config_scope_error(self, config: dict) -> Optional[str]:
         """スキャン設定に含まれる全ての対象URLをスコープ検査する。
 
@@ -1049,6 +1061,9 @@ class MonitorServer:
             from wscan import llm_endpoint, llm_privacy
             import httpx
 
+            url_err = self._resolve_config_urls(body)[1]
+            if url_err:
+                return JSONResponse({"ok": False, "error": url_err, "reason": "redacted_url"}, status_code=400)
             ctx = self._llm_probe_context(body)
             provider, endpoint, policy = ctx["provider"], ctx["endpoint"], ctx["policy"]
             ollama_url = ctx["ollama_url"]
@@ -1138,6 +1153,9 @@ class MonitorServer:
             from wscan import llm_endpoint, llm_privacy
             import httpx
 
+            url_err = self._resolve_config_urls(body)[1]
+            if url_err:
+                return JSONResponse({"ok": False, "error": url_err, "reason": "redacted_url"}, status_code=400)
             ctx = self._llm_probe_context(body)
             provider, endpoint, policy = ctx["provider"], ctx["endpoint"], ctx["policy"]
             ollama_url = ctx["ollama_url"]
@@ -1643,11 +1661,16 @@ class MonitorServer:
                     status_code=400,
                 )
 
-            scope_err = self._config_scope_error(config)
+            resolved, url_err = self._resolve_config_urls(config)
+            if url_err:
+                return JSONResponse(
+                    {"error": url_err, "reason_code": "redacted_url"}, status_code=400
+                )
+            scope_err = self._config_scope_error(resolved)
             if scope_err:
                 return JSONResponse({"error": scope_err}, status_code=403)
 
-            profile_denial = self._execution_profile_denial(config)
+            profile_denial = self._execution_profile_denial(resolved)
             if profile_denial is not None:
                 status_code = (
                     400
@@ -1971,7 +1994,10 @@ class MonitorServer:
                 return JSONResponse({"error": scope_err}, status_code=403)
             output_path = (body.get("output_path") or "flows/manual_crawl.json").strip()
             headless = bool(body.get("headless", False))
-            proxy = (restore_config_urls(body, self.default_scan_cfg).get("proxy") or "").strip()
+            resolved, url_err = self._resolve_config_urls(body)
+            if url_err:
+                return JSONResponse({"error": url_err}, status_code=400)
+            proxy = (resolved.get("proxy") or "").strip()
             # stream=True … サーバ上のヘッドレス Chromium を画面配信し、
             # ダッシュボードから座標入力で遠隔操作するモード。
             stream = bool(body.get("stream", False))
@@ -2376,7 +2402,9 @@ class MonitorServer:
                     status_code=400,
                 )
 
-            config = restore_config_urls(config, self.default_scan_cfg)
+            config, url_err = self._resolve_config_urls(config)
+            if url_err:
+                return JSONResponse({"error": url_err}, status_code=400)
             raw_checks = config.get("checks")
             if isinstance(raw_checks, list):
                 checks = [str(c) for c in raw_checks if isinstance(c, str)]
@@ -3833,14 +3861,10 @@ class MonitorServer:
     @classmethod
     def _mask_webhook_url(cls, url: str) -> str:
         """Webhook URL は scheme と host だけ示す（userinfo・path・query はトークンになり得る）。"""
-        try:
-            parts = urlparse(url or "")
-            host = parts.netloc.rpartition("@")[2]
-        except ValueError:
-            host = ""
-        if not host or not parts.scheme:
+        parts = split_config_url(url or "")
+        if not parts or "://" not in parts[0] or not parts[1]:
             return cls._mask_secret(url)
-        return f"{parts.scheme}://{host}/…"
+        return f"{parts[0]}{parts[1]}/…"
 
     async def send_scan_complete_notification(self) -> None:
         """ポータルで設定された Webhook へ終端状態通知を送る（serve モード）。"""
@@ -4149,7 +4173,16 @@ class MonitorServer:
                     pass
                 return
             # HTTP API と同様に対象スコープを検査（WS 経由でのスコープ回避を防ぐ）。
-            scope_err = self._config_scope_error(cfg)
+            resolved, url_err = self._resolve_config_urls(cfg)
+            if url_err:
+                try:
+                    asyncio.get_running_loop().create_task(
+                        self.emit("scan_rejected", rejection_data(url_err, "redacted_url"))
+                    )
+                except RuntimeError:
+                    pass
+                return
+            scope_err = self._config_scope_error(resolved)
             if scope_err:
                 try:
                     asyncio.get_running_loop().create_task(
@@ -4158,7 +4191,7 @@ class MonitorServer:
                 except RuntimeError:
                     pass
                 return
-            profile_denial = self._execution_profile_denial(cfg)
+            profile_denial = self._execution_profile_denial(resolved)
             if profile_denial is not None:
                 try:
                     asyncio.get_running_loop().create_task(

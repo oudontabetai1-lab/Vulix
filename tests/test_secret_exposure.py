@@ -73,3 +73,98 @@ def test_config_defaults_hide_url_credentials_and_keep_host_and_path():
         "proxy": "http://other.test:8080", "login_url": "",
         "target_urls": [_URL_CFG["target_urls"][0], "http://new.test/"],
     }
+
+
+@pytest.mark.parametrize("name", [
+    "key", "sig", "signature", "X-Amz-Signature", "api-key", "code", "auth", "jwt", "session", "sid", "pass", "pw",
+])
+def test_config_defaults_hide_secret_query_names(name):
+    monitor = MonitorServer()
+    url = f"http://app.test/login?{name}=Zz9Secret&page=2#{name}=Yy8Secret"
+    monitor.default_scan_cfg = {"login_url": url}
+    body = TestClient(monitor.app).get("/api/config/defaults").json()
+    assert "Zz9Secret" not in body["login_url"] and "Yy8Secret" not in body["login_url"]
+    assert body["login_url"].startswith("http://app.test/login?") and "page=2" in body["login_url"]
+    assert restore_config_urls(body, monitor.default_scan_cfg)["login_url"] == url
+
+
+_PREVIEW_CFG = {
+    "proxy": "socks5://puser:Pr0xyPw9@proxy.test:1080",
+    "login_url": "http://app.test/login?token=LoginTok99&key=KeyVal777#access_token=FragTok1",
+    "openai_base_url": "http://llm.test/v1?api_key=ApiKey123",
+    "target_urls": "http://app.test/?sig=SigVal222\nftp://tuser:TgtPw555@app.test/",
+    "url": "http://muser:MainPw66@app.test/",
+}
+_PREVIEW_SECRETS = ("Pr0xyPw9", "LoginTok99", "KeyVal777", "FragTok1", "ApiKey123", "SigVal222", "TgtPw555", "MainPw66")
+
+
+@pytest.mark.parametrize("source_id", ["current_config", "scan:s1"])
+def test_migration_preview_hides_url_credentials(monkeypatch, source_id):
+    monitor = MonitorServer()
+    monitor.default_scan_cfg = dict(_PREVIEW_CFG)
+    monkeypatch.setattr(monitor, "_list_context_chat_scopes", lambda: [{"scan_id": "s1"}])
+    monkeypatch.setattr("wscan.workspace_api._read_scan_stored_config", lambda _s, _i: dict(_PREVIEW_CFG))
+    client = TestClient(monitor.app)
+    resp = client.post("/api/v1/workspace/migration-preview", json={"source_id": source_id},
+                       headers={"origin": "http://testserver"})
+    assert resp.status_code == 200, resp.text
+    for secret in _PREVIEW_SECRETS:
+        assert secret not in resp.text
+    assert "socks5://proxy.test:1080" in resp.text
+    assert monitor.default_scan_cfg == _PREVIEW_CFG
+
+
+def test_config_url_redaction_does_not_depend_on_scan_secret_registry():
+    cfg = {"auth_user": "admin", "login_url": "http://admin.app.test/admin/login?token=LoginTok99"}
+    monitor = MonitorServer()
+    monitor.default_scan_cfg = dict(cfg)
+    client = TestClient(monitor.app)
+    main._register_scan_secret_values(cfg)
+    try:
+        during = client.get("/api/config/defaults").json()
+    finally:
+        main._clear_scan_secret_values()
+    assert during["login_url"] == client.get("/api/config/defaults").json()["login_url"]
+    assert during["login_url"].startswith("http://admin.app.test/admin/login?")
+    assert restore_config_urls(during, cfg)["login_url"] == cfg["login_url"]
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/api/v1/scan", lambda url: {"url": "http://app.test/", "login_url": url}),
+    ("/api/v1/preflight", lambda url: {"url": "http://app.test/", "login_url": url}),
+    ("/api/v1/settings/llm/test", lambda url: {"provider": "openai_compatible", "openai_base_url": url}),
+    ("/api/v1/settings/llm/models", lambda url: {"provider": "openai_compatible", "openai_base_url": url}),
+    ("/api/v1/manual-crawl/start", lambda url: {"url": "http://app.test/", "proxy": url}),
+])
+def test_edited_redacted_url_is_rejected(path, body):
+    monitor = _monitor_with_defaults()
+    client = TestClient(monitor.app)
+    edited = client.get("/api/config/defaults").json()["login_url"] + "&page=2"
+    resp = client.post(path, json=body(edited), headers={"origin": "http://testserver"})
+    assert resp.status_code == 400, resp.text
+    assert "<redacted>" in resp.json()["error"]
+    assert not monitor.scan_request_event.is_set()
+
+
+@pytest.mark.parametrize("url", [
+    "  http://user:Pa55word@host.test/p",
+    "//user:Pa55word@host.test/p",
+    "http://user:Pa55/word@host.test/p",
+    "http://user:Pa55?word@host.test/p",
+    "http://user:Pa55#word@host.test/p",
+    "http://user:Pa@55/word@host.test/p",
+    "user:Pa55/word@host.test:8080",
+    "http:/user:Pa55word@host.test/",
+])
+def test_malformed_userinfo_never_survives(tmp_path, monkeypatch, url):
+    cfg = {"proxy": url}
+    monitor = MonitorServer()
+    monitor.default_scan_cfg = dict(cfg)
+    monkeypatch.setattr(monitor, "_settings_path", lambda: tmp_path / "s.json")
+    client = TestClient(monitor.app)
+    shown = client.get("/api/config/defaults").json()["proxy"]
+    client.post("/api/v1/settings", json={"notifications": {"webhook_url": url}})
+    hint = client.get("/api/v1/settings").json()["notifications"]["webhook_hint"]
+    for text in (shown, hint):
+        assert "Pa55" not in text and "word" not in text and "Pa@55" not in text, text
+    assert restore_config_urls({"proxy": shown}, cfg)["proxy"] == url.strip()

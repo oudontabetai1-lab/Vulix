@@ -856,7 +856,7 @@ llm:
 | `auth.mfa_type` | str | `""` | `--mfa-type` / 認証・Cookie |
 | `auth.mfa_field` | str | `""` | `--mfa-field` / 認証・Cookie |
 
-平文パスワードを YAML に保存しないでください。ダッシュボードから送った秘匿フィールド（`auth_pass` だけでなくログインユーザー名 `auth_user`、Cookie、認証ヘッダ値など）は `scan_config.json` と WebSocket の `scan_started` で伏字化されます。追加アカウント（`accounts[]`）のユーザー名・パスワードや、シナリオ（flow）の入力値（ログイン欄のユーザー名・メールアドレス等を含む）も同じ基準で伏字化され、入力欄名・セレクタ・URL などの識別子は残ります。履歴や保存した `scan_config.json` からシナリオ（flow）を復元すると、資格情報の値は伏字のままなので再入力が必要です。そのため画面へは秘匿値を配信せず、認証欄が空のままスキャンを開始した場合はサーバー側の設定値（`config/wscan.yaml` など）が使われます。ユーザー名を変えたいときは画面の認証欄へ明示的に入力してください。設定ファイルの URL（プロキシ、ログイン URL、対象・巡回・除外 URL、LLM のベース URL など）も、画面の初期値では userinfo を除き、token や password などの query・fragment の値を伏せます。初期値を書き換えずに開始すれば、サーバー側の設定値がそのまま使われます。
+平文パスワードを YAML に保存しないでください。ダッシュボードから送った秘匿フィールド（`auth_pass` だけでなくログインユーザー名 `auth_user`、Cookie、認証ヘッダ値など）は `scan_config.json` と WebSocket の `scan_started` で伏字化されます。追加アカウント（`accounts[]`）のユーザー名・パスワードや、シナリオ（flow）の入力値（ログイン欄のユーザー名・メールアドレス等を含む）も同じ基準で伏字化され、入力欄名・セレクタ・URL などの識別子は残ります。履歴や保存した `scan_config.json` からシナリオ（flow）を復元すると、資格情報の値は伏字のままなので再入力が必要です。そのため画面へは秘匿値を配信せず、認証欄が空のままスキャンを開始した場合はサーバー側の設定値（`config/wscan.yaml` など）が使われます。ユーザー名を変えたいときは画面の認証欄へ明示的に入力してください。設定ファイルの URL（プロキシ、ログイン URL、対象・巡回・除外 URL、LLM のベース URL など）が画面の初期値として入るのは `/monitor` だけです（`/app` の Setup はこれらの欄を設定値で埋めず、空のまま開始するとサーバー設定の URL は使いません）。初期値と workspace の移行プレビューでは、userinfo を除き、token・password・secret・key・sig・signature・code・auth・jwt・session・sid・pass・pw などの名前を持つ query・fragment の値を伏せます。userinfo の区切りが判断できない URL は全体を伏せます。初期値を書き換えずに開始すれば、サーバー側の設定値がそのまま使われます。伏せた URL の一部を書き換えて `<redacted>` が残ると開始を拒否するので、資格情報を含む URL 全体を入力し直してください。
 
 ### `features`
 

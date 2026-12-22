@@ -10,7 +10,7 @@ HTTP/ブラウザには依存しない（判定だけを持つ）。解析不能
 from __future__ import annotations
 
 import re
-from urllib.parse import urlparse, urlsplit
+from urllib.parse import unquote_plus, urlparse, urlsplit
 
 # 既定ポート。``http://h:80`` と ``http://h`` を同一 origin として扱うために補完する。
 # ws/wss を含めないのは header_scope 由来の既存挙動（明示ポートをそのまま残す）を保つため。
@@ -601,14 +601,79 @@ def redact_url(url, *, drop_userinfo: bool = False):
 CONFIG_URL_KEYS = ("proxy", "login_url", "openai_base_url", "target_urls",
                    "access_urls", "exclude_urls", "allowed_llm_endpoints")
 
+# 設定 URL の表示で伏せる query/fragment 名。``templates/dashboard.html`` の
+# ``CONFIG_SENSITIVE_URL_KEY`` に code/pass/pw を足したもの。``SENSITIVE_KEY_TOKENS`` は
+# checkpoint のキーと証跡の形を決めるので広げない。
+_CONFIG_SENSITIVE_URL_KEY = re.compile(
+    r"(?:^key$|(?:api|access|auth)[_-]?key|password|passwd|pwd|secret|token|session[_-]?id|csrf|xsrf"
+    r"|credentials?|signature|samlresponse"
+    r"|(?:^|[._-])(?:sid|sessid|jwt|sig|jsessionid|phpsessid|bearer)(?:$|[._-])"
+    r"|(?:^|[._-])aspsessionid[a-z]*(?:$|[._-])"
+    r"|(?:^|[._-])(?:auth|authorization|session|otp|ticket|code|pass|pw)$)",
+    re.IGNORECASE,
+)
+_RE_CONFIG_URL = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*://|//)?([^/?#]*)([^?#]*)(.*)$", re.DOTALL)
+_RE_HOST_PORT = re.compile(r"^(?:\[[^\]]*\]|[^:\[\]]*)(?::\d*)?$")
+
+
+def split_config_url(url: str):
+    """設定 URL を ``(scheme, host[:port], path, query+fragment)`` に分ける。userinfo は捨てる。
+
+    パスワードに未エンコードの ``/ ? #`` があるなど、userinfo の終わりが判断できなければ ``None``。
+    """
+    scheme, authority, path, tail = _RE_CONFIG_URL.match(url.strip()).groups()
+    host = authority.rpartition("@")[2]
+    after = path + tail
+    if not _RE_HOST_PORT.match(host) or (
+        "@" in after and (":" in authority or ":" in after.partition("@")[0])
+    ):
+        return None
+    return scheme or "", host, path, tail
+
 
 def redact_config_url(url):
-    """既定値応答用。userinfo を除去し、機微な query/fragment 値を伏せる。``host:port`` 形も扱う。"""
-    if not isinstance(url, str) or not url:
+    """設定 URL の表示用。userinfo を除去し、機微な query/fragment 値を伏せる。
+
+    host と path は変えない。登録済みの秘密値（スキャン中だけ存在する）には依存しない。
+    判断できない形は値全体を ``REDACTED`` にする。
+    """
+    if not isinstance(url, str) or not url.strip():
         return url
-    if "://" in url:
-        return redact_url(url, drop_userinfo=True)
-    return redact_url("http://" + url, drop_userinfo=True)[len("http://"):]
+    parts = split_config_url(url)
+    if parts is None:
+        return REDACTED
+    scheme, host, path, tail = parts
+    pieces = re.split(r"([?&#])", tail)
+    redacting = False
+    for i in range(0, len(pieces), 2):
+        key, eq, _value = pieces[i].partition("=")
+        if eq and _CONFIG_SENSITIVE_URL_KEY.search(unquote_plus(key)):
+            pieces[i], redacting = f"{key}={REDACTED}", True
+        elif redacting and not eq and pieces[i] and pieces[i - 1] in ("?", "#"):
+            pieces[i - 1] = pieces[i] = ""  # 値に含まれる未エンコードの ? # の後ろも値の一部
+        else:
+            redacting = False
+    return scheme + host + path + "".join(pieces)
+
+
+def redact_nested_config_urls(value, key: str = ""):
+    """入れ子の設定で、URL 型のキー（``*url`` / ``*urls`` / ``CONFIG_URL_KEYS``）の値だけ伏せた複製を返す。"""
+    low = str(key).lower()
+    if isinstance(value, dict):
+        return {k: redact_nested_config_urls(v, str(k)) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact_nested_config_urls(v, key) for v in value]
+    if isinstance(value, str) and (low in CONFIG_URL_KEYS or low.endswith(("url", "urls"))):
+        return "\n".join(redact_config_url(line) for line in value.split("\n"))
+    return value
+
+
+def unrestored_config_url_keys(cfg: dict) -> list:
+    """実値へ戻した後も伏字が残る URL 設定キー（利用者が伏せた URL の一部を書き換えた）。"""
+    return [
+        key for key in CONFIG_URL_KEYS
+        if any(REDACTED in unquote_plus(line) for line in _config_url_lines((cfg or {}).get(key)))
+    ]
 
 
 def _config_url_lines(value) -> list:

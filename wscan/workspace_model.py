@@ -38,6 +38,7 @@ from wscan.permission_boundary import (
     parse_execution_profile,
 )
 from wscan.runtime_scope_guard import ScopePolicy
+from wscan.url_scope import redact_nested_config_urls
 
 WORKSPACE_MODEL_VERSION = "1.0"
 
@@ -910,7 +911,8 @@ def preview_legacy_migration(
             "rollback_snapshot": {},
         }
 
-    original_snapshot = redact_workspace_state(deepcopy(dict(raw_config)))
+    # プレビュー応答に出る設定の写し。表示専用で、移行の適用は元の設定を使う。
+    original_snapshot = redact_workspace_state(redact_nested_config_urls(deepcopy(dict(raw_config))))
 
     raw_mode = raw_config.get("mode")
     if raw_mode is None:
