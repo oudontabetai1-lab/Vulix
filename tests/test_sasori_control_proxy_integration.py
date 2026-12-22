@@ -12,12 +12,14 @@ import socket
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import httpx
 import pytest
 
-from wscan.crawler_provider import CrawlerProviderState
+from wscan.crawler_provider import CrawlerProviderState, CrawlerRunResult
+from wscan.passive_observation import ObservationConfig
 from wscan.permission_boundary import SAFE_READ_ONLY_HTTP_METHODS
 from wscan.runtime_scope_guard import ScopePolicy
 from wscan.sasori_control_proxy import ControlProxyPolicy, SasoriControlProxy, decide
@@ -27,7 +29,12 @@ from wscan.sasori_provider import (
     build_phase3a_exclude_regexes,
     build_sasori_scan_payload,
 )
-from wscan.workspace_exploration import DEFAULT_EXPLORATION_BUDGET, WorkspaceExplorationManager
+from wscan.workspace_exploration import (
+    DEFAULT_EXPLORATION_BUDGET,
+    WorkspaceExplorationManager,
+    evaluate_exploration_methods,
+    summarize_auth_session_status,
+)
 
 
 def _readonly_policy(**kwargs) -> ControlProxyPolicy:
@@ -259,6 +266,361 @@ def test_sasori_crawler_runs_independently_and_combined_with_http_and_manual(tmp
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+class _SimpleTargetServer:
+    """http_crawler と scope 用の最小 loopback HTML サーバー。"""
+
+    def __enter__(self) -> str:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                body = b"<html><body><a href='/p2'>p2</a></body></html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self._srv = HTTPServer(("127.0.0.1", 0), _Handler)
+        self._thread = threading.Thread(target=self._srv.serve_forever, daemon=True)
+        self._thread.start()
+        return f"http://127.0.0.1:{self._srv.server_address[1]}/"
+
+    def __exit__(self, *exc_info):
+        self._srv.shutdown()
+        self._srv.server_close()
+
+
+def _write_test_storage_state(path: Path) -> str:
+    """認証済みセッション選択として検証される最小 storage_state を書き出す。"""
+    path.write_text(
+        json.dumps({
+            "cookies": [{
+                "name": "sid",
+                "value": "test-session-value",
+                "domain": "127.0.0.1",
+                "path": "/",
+            }],
+            "origins": [],
+        }),
+        encoding="utf-8",
+    )
+    return str(path)
+
+
+class _StubObservationPipeline:
+    def __init__(self) -> None:
+        self.config = ObservationConfig(enabled=False)
+        self.started = False
+
+    async def start(self) -> None:
+        self.started = True
+
+    def configure(self, config: ObservationConfig) -> None:
+        self.config = config
+
+    def list_envelopes(self, limit: int = 0) -> list:
+        return []
+
+
+class _StubExplorationServer:
+    """WorkspaceExplorationManager の LLM 実行・手動観測・監査保存先を満たす最小サーバー。"""
+
+    def __init__(self, *, scan_dir: Path, storage_state_path: str) -> None:
+        self.scan_dir = scan_dir
+        self.llm_cfg = {"provider": "ollama", "ollama_model": "fake-local-model"}
+        self.default_scan_cfg = {
+            "toggles": {"exploration_only_profile": True},
+            "storage_state": storage_state_path,
+        }
+        self.observation_pipeline = _StubObservationPipeline()
+        self._sasori_operator_cfg = None
+
+    def _scan_dir(self, scan_id: str) -> Path | None:
+        return self.scan_dir if scan_id else None
+
+
+def _assert_llm_agent_available(server: _StubExplorationServer, scope: ScopePolicy) -> None:
+    auth = summarize_auth_session_status(
+        server.default_scan_cfg,
+        storage_state_path=server.default_scan_cfg["storage_state"],
+    )
+    methods = {
+        m["id"]: m
+        for m in evaluate_exploration_methods(
+            llm_cfg=server.llm_cfg,
+            exploration_only_enabled=True,
+            scope_policy=scope,
+            auth_session=auth,
+        )
+    }
+    assert methods["llm_browser_agent"]["available"] is True, methods["llm_browser_agent"]
+
+
+def _make_fake_agent_scanner(captured: list[dict], run_impl):
+    class _FakeAgentBrowserScanner:
+        def __init__(self, **kwargs):
+            captured.append(kwargs)
+
+        async def run(self):
+            return await run_impl()
+
+    return _FakeAgentBrowserScanner
+
+
+def _stub_sasori_provider(captured: list[dict]):
+    class _StubSasoriProvider:
+        def __init__(self, **kwargs):
+            captured.append(kwargs)
+
+        async def run(self, entry_url, **kwargs):
+            return CrawlerRunResult(
+                provider="sasori",
+                state=CrawlerProviderState.COMPLETED,
+                completeness="complete",
+                completeness_reasons=("scan_completed",),
+                node_count=2,
+            )
+
+    return _StubSasoriProvider
+
+
+def test_sasori_crawler_runs_independently_and_combined_with_llm_browser_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """sasori_crawler と llm_browser_agent を併用し、独立完了・状態非上書き・停止分離を確認する。"""
+    import wscan.llm_agent_browser as lab
+
+    with _SimpleTargetServer() as target_url:
+        scope = ScopePolicy(target_urls=(target_url,), exclude_urls=("/logout",))
+        storage_path = _write_test_storage_state(tmp_path / "combo_llm_storage.json")
+        scan_dir = tmp_path / "scan_combo_llm"
+        (scan_dir / "exploration").mkdir(parents=True)
+        server = _StubExplorationServer(scan_dir=scan_dir, storage_state_path=storage_path)
+        _assert_llm_agent_available(server, scope)
+
+        captured_scanner_kwargs: list[dict] = []
+        scanner_run_calls: list[bool] = []
+
+        async def _fake_run():
+            scanner_run_calls.append(True)
+            return SimpleNamespace(error=None)
+
+        monkeypatch.setattr(
+            lab,
+            "AgentBrowserScanner",
+            _make_fake_agent_scanner(captured_scanner_kwargs, _fake_run),
+        )
+        captured_provider_kwargs: list[dict] = []
+        provider_cls = _stub_sasori_provider(captured_provider_kwargs)
+
+        async def _run():
+            mgr = WorkspaceExplorationManager(server=server)
+            started = await mgr.start_methods(
+                principal="p1",
+                assessment_id="default",
+                scan_id="scan_combo_llm",
+                methods=["sasori_crawler", "llm_browser_agent"],
+                scope_policy=scope,
+                budget=DEFAULT_EXPLORATION_BUDGET,
+                exploration_only_enabled=True,
+                sasori_crawl_enabled=True,
+                sasori_provider_factory=lambda **kw: provider_cls(**kw),
+            )
+            assert started["methods"]["sasori_crawler"]["state"] == "running"
+            assert started["methods"]["llm_browser_agent"]["state"] == "running"
+            for mid in ("sasori_crawler", "llm_browser_agent"):
+                task = mgr._tasks.get(("p1", "default", mid))
+                assert task is not None
+                await asyncio.wait_for(task, timeout=10.0)
+
+            states = mgr.get_method_states("p1", "default")
+            assert states["sasori_crawler"]["state"] == "completed"
+            assert states["llm_browser_agent"]["state"] == "completed"
+            assert states["sasori_crawler"]["observed_count"] == 2
+            assert states["llm_browser_agent"]["last_reason"] == "完了"
+            assert states["http_crawler"]["state"] == "idle"
+            assert states["manual_observation"]["state"] == "idle"
+
+            # sasori_crawler を対象に停止しても llm_browser_agent の完了状態は上書きされない。
+            await mgr.stop_methods(
+                principal="p1", assessment_id="default", method="sasori_crawler"
+            )
+            after_stop = mgr.get_method_states("p1", "default")
+            assert after_stop["llm_browser_agent"]["state"] == "completed"
+            assert after_stop["llm_browser_agent"]["last_reason"] == "完了"
+            return states
+
+        states = asyncio.run(_run())
+        assert states["sasori_crawler"]["state"] == "completed"
+        assert states["llm_browser_agent"]["state"] == "completed"
+        assert scanner_run_calls == [True]
+        assert len(captured_scanner_kwargs) == 1
+        assert captured_scanner_kwargs[0]["target_url"] == scope.target_urls[0]
+        assert captured_scanner_kwargs[0]["execution_profile"] == "exploration_only"
+        assert captured_scanner_kwargs[0]["exploration_only_feature_enabled"] is True
+        assert captured_scanner_kwargs[0]["llm_provider"] == "ollama"
+        assert len(captured_provider_kwargs) == 1
+        assert captured_provider_kwargs[0]["scope_policy"] == scope
+        assert set(captured_provider_kwargs[0]["allowed_methods"]) == set(
+            SAFE_READ_ONLY_HTTP_METHODS
+        )
+        assert captured_provider_kwargs[0]["allow_request_body"] is False
+
+
+def test_sasori_crawler_runs_combined_with_http_llm_and_manual(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """HTTP・LLM・手動・Sasori の 4 方式を同時に開始し、相互に上書きせず完了/継続することを確認する。"""
+    import wscan.llm_agent_browser as lab
+
+    with _SimpleTargetServer() as target_url:
+        scope = ScopePolicy(target_urls=(target_url,), exclude_urls=("/logout",))
+        storage_path = _write_test_storage_state(tmp_path / "combo_all_storage.json")
+        scan_dir = tmp_path / "scan_combo_all"
+        (scan_dir / "exploration").mkdir(parents=True)
+        server = _StubExplorationServer(scan_dir=scan_dir, storage_state_path=storage_path)
+        _assert_llm_agent_available(server, scope)
+
+        captured_scanner_kwargs: list[dict] = []
+
+        async def _fake_run():
+            return SimpleNamespace(error=None)
+
+        monkeypatch.setattr(
+            lab,
+            "AgentBrowserScanner",
+            _make_fake_agent_scanner(captured_scanner_kwargs, _fake_run),
+        )
+        captured_provider_kwargs: list[dict] = []
+        provider_cls = _stub_sasori_provider(captured_provider_kwargs)
+
+        async def _run():
+            mgr = WorkspaceExplorationManager(server=server)
+            await mgr.start_methods(
+                principal="p1",
+                assessment_id="default",
+                scan_id="scan_combo_all",
+                methods=[
+                    "http_crawler",
+                    "llm_browser_agent",
+                    "manual_observation",
+                    "sasori_crawler",
+                ],
+                scope_policy=scope,
+                budget=DEFAULT_EXPLORATION_BUDGET,
+                exploration_only_enabled=True,
+                sasori_crawl_enabled=True,
+                sasori_provider_factory=lambda **kw: provider_cls(**kw),
+            )
+            for mid in ("http_crawler", "sasori_crawler", "llm_browser_agent"):
+                task = mgr._tasks.get(("p1", "default", mid))
+                if task is not None:
+                    await asyncio.wait_for(task, timeout=10.0)
+
+            states = mgr.get_method_states("p1", "default")
+            assert states["http_crawler"]["state"] == "completed"
+            assert states["http_crawler"]["observed_count"] >= 1
+            assert states["sasori_crawler"]["state"] == "completed"
+            assert states["sasori_crawler"]["observed_count"] == 2
+            assert states["llm_browser_agent"]["state"] == "completed"
+            assert states["llm_browser_agent"]["last_reason"] == "完了"
+            assert states["manual_observation"]["state"] == "running"
+            assert server.observation_pipeline.started is True
+
+            stopped = await mgr.stop_methods(
+                principal="p1", assessment_id="default", method="manual_observation"
+            )
+            assert stopped["methods"]["manual_observation"]["state"] == "stopped"
+            assert stopped["methods"]["http_crawler"]["state"] == "completed"
+            assert stopped["methods"]["sasori_crawler"]["state"] == "completed"
+            assert stopped["methods"]["llm_browser_agent"]["state"] == "completed"
+
+        asyncio.run(_run())
+        assert len(captured_scanner_kwargs) == 1
+        assert len(captured_provider_kwargs) == 1
+
+
+def test_stop_sasori_crawler_does_not_affect_running_llm_browser_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """実行中に sasori_crawler を停止しても、llm_browser_agent は影響を受けず完了する。"""
+    import wscan.llm_agent_browser as lab
+
+    with _SimpleTargetServer() as target_url:
+        scope = ScopePolicy(target_urls=(target_url,), exclude_urls=("/logout",))
+        storage_path = _write_test_storage_state(tmp_path / "stop_isolation_storage.json")
+        scan_dir = tmp_path / "scan_stop_isolation"
+        (scan_dir / "exploration").mkdir(parents=True)
+        server = _StubExplorationServer(scan_dir=scan_dir, storage_state_path=storage_path)
+        _assert_llm_agent_available(server, scope)
+        captured_scanner_kwargs: list[dict] = []
+
+        async def _run():
+            sasori_started = asyncio.Event()
+            llm_started = asyncio.Event()
+            llm_release = asyncio.Event()
+
+            async def _fake_run():
+                llm_started.set()
+                await llm_release.wait()
+                return SimpleNamespace(error=None)
+
+            monkeypatch.setattr(
+                lab,
+                "AgentBrowserScanner",
+                _make_fake_agent_scanner(captured_scanner_kwargs, _fake_run),
+            )
+
+            class _GatedSasoriProvider:
+                def __init__(self, **kwargs):
+                    self.kwargs = kwargs
+
+                async def run(self, entry_url, **kwargs):
+                    sasori_started.set()
+                    await asyncio.Event().wait()
+
+            mgr = WorkspaceExplorationManager(server=server)
+            await mgr.start_methods(
+                principal="p1",
+                assessment_id="default",
+                scan_id="scan_stop_isolation",
+                methods=["sasori_crawler", "llm_browser_agent"],
+                scope_policy=scope,
+                budget=DEFAULT_EXPLORATION_BUDGET,
+                exploration_only_enabled=True,
+                sasori_crawl_enabled=True,
+                sasori_provider_factory=lambda **kw: _GatedSasoriProvider(**kw),
+            )
+            llm_task = mgr._tasks.get(("p1", "default", "llm_browser_agent"))
+            sasori_task = mgr._tasks.get(("p1", "default", "sasori_crawler"))
+            assert llm_task is not None and sasori_task is not None
+            await asyncio.wait_for(
+                asyncio.gather(sasori_started.wait(), llm_started.wait()),
+                timeout=5.0,
+            )
+
+            stopped = await mgr.stop_methods(
+                principal="p1", assessment_id="default", method="sasori_crawler"
+            )
+            assert stopped["methods"]["sasori_crawler"]["state"] in ("cancelled", "stopped")
+            assert stopped["methods"]["llm_browser_agent"]["state"] == "running"
+            assert not llm_task.done()
+
+            llm_release.set()
+            await asyncio.wait_for(llm_task, timeout=5.0)
+            states = mgr.get_method_states("p1", "default")
+            assert states["llm_browser_agent"]["state"] == "completed"
+            assert states["sasori_crawler"]["state"] in ("cancelled", "stopped")
+            assert sasori_task.done()
+
+        asyncio.run(_run())
+        assert len(captured_scanner_kwargs) == 1
 
 
 def test_normal_scan_engine_path_enforces_exclude_and_scope_via_control_proxy(tmp_path: Path):
