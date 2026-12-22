@@ -392,6 +392,7 @@ def test_is_url_excluded_invariant_and_reported_bypasses_are_blocked():
         (("/users/%40me/delete",), "http://127.0.0.1:3000/users/%40me/delete"),
         (("/items/a%2Bb/delete",), "http://127.0.0.1:3000/items/a%2Bb/delete"),
         (("*/%E5%89%8A%E9%99%A4",), "http://127.0.0.1:3000/post/1/%E5%89%8A%E9%99%A4"),
+        (("*/%5Bid%5D",), "http://127.0.0.1:3000/_next/%5Bid%5D"),
         (
             ("http://127.0.0.1:3000/i?action=logout",),
             "http://127.0.0.1:3000/i?action=logout",
@@ -555,6 +556,51 @@ def test_decide_allows_descendants_of_encoded_scope_paths():
         assert decide("GET", "http://127.0.0.1:3000/other", {}, policy) == (
             False,
             "out_of_scope",
+        )
+
+
+def test_decide_encoded_scope_with_encoded_separator_stays_out_of_scope():
+    """N1: デコードで区切りが増える scope を広げず、別パスは out_of_scope にする。"""
+    for target, request_url in (
+        ("http://127.0.0.1:3000/C%23/", "http://127.0.0.1:3000/C/secret"),
+        ("http://127.0.0.1:3000/app/C%23/", "http://127.0.0.1:3000/app/C/secret"),
+        ("http://127.0.0.1:3000/q%3Fa/", "http://127.0.0.1:3000/q/secret"),
+        ("http://127.0.0.1:3000/a%2Fb/", "http://127.0.0.1:3000/a/b/x"),
+    ):
+        policy = _readonly_policy(
+            entry_url=target,
+            target_urls=(target,),
+            exclude_urls=(),
+        )
+        assert decide("GET", request_url, {}, policy) == (False, "out_of_scope"), (
+            f"encoded separator scope widened: {target} {request_url}"
+        )
+
+
+def test_decide_matches_form_encoded_query_equivalents_in_exclusions():
+    """N2: 除外クエリの + と %20 の言い換えを双方向で照合して遮断する。"""
+    for pattern, suffix in (
+        ("http://127.0.0.1:3000/i?action=delete+all", "/i?action=delete%20all"),
+        ("http://127.0.0.1:3000/i?action=delete%20all", "/i?action=delete+all"),
+    ):
+        policy = _readonly_policy(exclude_urls=(pattern,))
+        url = f"http://127.0.0.1:3000{suffix}"
+        assert decide("GET", url, {}, policy) == (False, "excluded_url"), (
+            f"form-encoded query equivalent allowed: {pattern} {url}"
+        )
+
+
+def test_decide_blocks_wildcard_exclusion_with_encoded_brackets_and_variants():
+    """N3: %5B を含むワイルドカード除外は [ を文字として扱い、言い換えも遮断する。"""
+    policy = _readonly_policy(exclude_urls=("*/_next/%5Bid%5D",))
+    for suffix in (
+        "/_next/%5Bid%5D",
+        "/%5fnext/%5Bid%5D",
+        "/_next/%5b%69d%5d",
+    ):
+        url = f"http://127.0.0.1:3000{suffix}"
+        assert decide("GET", url, {}, policy) == (False, "excluded_url"), (
+            f"expected excluded_url: {url}"
         )
 
 

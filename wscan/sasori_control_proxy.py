@@ -20,7 +20,7 @@ import http.cookiejar
 import posixpath
 import re
 from typing import Any, Callable, Mapping, Optional, Sequence
-from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit, unquote_plus
 
 import httpx
 
@@ -212,7 +212,16 @@ def _matches_origin_and_path(candidate_url: str, scope_url: str, *, origin_only:
 
 def _decode_scope_path(url: str) -> str:
     p = urlsplit(url)
-    return urlunsplit((p.scheme, p.netloc, unquote(p.path), p.query, p.fragment))
+    path = unquote(p.path)
+    if "?" in path or "#" in path or path.count("/") != p.path.count("/"):
+        return url
+    return urlunsplit((p.scheme, p.netloc, path, p.query, p.fragment))
+
+
+def _form_decoded_pattern(pattern: str) -> str:
+    """クエリの ``+`` を空白に、``%5B`` を fnmatch の文字 ``[`` にそろえた除外パターン。"""
+    head, sep, query = re.sub("(?i)%5b", "[[]", pattern).partition("?")
+    return unquote(head + sep + query.replace("+", " "))
 
 
 def _is_in_scope(candidate_url: str, policy: ControlProxyPolicy) -> bool:
@@ -330,9 +339,14 @@ def decide(
     normalized_path = _collapse_slashes_and_normalize(decoded_path)
     candidate_url = urlunsplit((scheme, parsed.netloc, normalized_path, parsed.query, ""))
 
-    patterns = (*policy.exclude_urls, *(unquote(p) for p in policy.exclude_urls))
+    patterns = (
+        *policy.exclude_urls,
+        *(unquote(p) for p in policy.exclude_urls),
+        *(_form_decoded_pattern(p) for p in policy.exclude_urls),
+    )
+    form_query_url = urlunsplit((scheme, parsed.netloc, normalized_path, unquote_plus(parsed.query), ""))
     decoded_query_url = urlunsplit((scheme, parsed.netloc, normalized_path, unquote(parsed.query), ""))
-    if any(_is_excluded_url(u, patterns) for u in (raw_url, candidate_url, decoded_query_url)):
+    if any(_is_excluded_url(u, patterns) for u in (raw_url, candidate_url, decoded_query_url, form_query_url)):
         return False, "excluded_url"
 
     if not _is_in_scope(candidate_url, policy):
