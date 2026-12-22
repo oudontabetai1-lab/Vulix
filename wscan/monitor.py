@@ -545,7 +545,10 @@ class MonitorServer:
         """対象URLが許可スコープ外なら理由文字列、許可内なら None。"""
         if target_in_scope(url, self.allowed_target_hosts, self.denied_target_hosts):
             return None
-        return f"対象ホストがスキャン許可スコープ外です: {_host_of(url) or url}"
+        # URL は実値に戻した後の値なので、エラー文にはホストだけを載せる。
+        parts = split_config_url(str(url))
+        host = (_host_of(url) or parts[1]) if parts else "<redacted>"
+        return f"対象ホストがスキャン許可スコープ外です: {host}"
 
     def _resolve_config_urls(self, config: dict) -> tuple[dict, Optional[str]]:
         """画面が伏せた URL を実値へ戻す。伏字が残るなら拒否理由も返す。"""

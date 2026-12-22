@@ -541,7 +541,11 @@ def redact_kv_values(text):
     キー名ベースに加え、登録済みの資格情報値はキー名に依らず伏せる。"""
     if not isinstance(text, str) or not text:
         return text
-    text = redact_secret_values(text)
+    return _redact_kv_patterns(redact_secret_values(text))
+
+
+def _redact_kv_patterns(text):
+    """キー名ベースの伏字だけ（秘密値の登録状態に依存しない）。"""
     def _redact_json(m):
         val = m.group(3)
         scheme_match = _RE_AUTH_SCHEME_PREFIX.match(val)
@@ -643,17 +647,19 @@ def redact_config_url(url):
     if parts is None:
         return REDACTED
     scheme, host, path, tail = parts
-    pieces = re.split(r"([?&#])", tail)
+    pieces = re.split(r"([?&#;])", tail)
     redacting = False
     for i in range(0, len(pieces), 2):
         key, eq, _value = pieces[i].partition("=")
         if eq and _CONFIG_SENSITIVE_URL_KEY.search(unquote_plus(key)):
             pieces[i], redacting = f"{key}={REDACTED}", True
-        elif redacting and not eq and pieces[i] and pieces[i - 1] in ("?", "#"):
-            pieces[i - 1] = pieces[i] = ""  # 値に含まれる未エンコードの ? # の後ろも値の一部
+        elif redacting and not eq and pieces[i] and pieces[i - 1] in ("?", "#", ";"):
+            pieces[i - 1] = pieces[i] = ""  # 値に含まれる未エンコードの ? # ; の後ろも値の一部
         else:
             redacting = False
-    return scheme + host + path + "".join(pieces)
+    query, hsep, frag = "".join(pieces).partition("#")
+    # 値の中の JSON（``?q={"password":"…"}``）などは、監査ログと同じ規則でも伏せる。
+    return scheme + host + path + _redact_kv_patterns(query) + hsep + _redact_kv_patterns(frag)
 
 
 def redact_nested_config_urls(value, key: str = ""):

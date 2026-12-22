@@ -4,7 +4,7 @@ from fastapi.testclient import TestClient
 
 import main
 from wscan.monitor import MonitorServer
-from wscan.url_scope import restore_config_urls
+from wscan.url_scope import redact_config_url, restore_config_urls
 
 _URL_CFG = {
     "proxy": "http://puser:Pr0xyPw9@proxy.test:8080",
@@ -168,3 +168,29 @@ def test_malformed_userinfo_never_survives(tmp_path, monkeypatch, url):
     for text in (shown, hint):
         assert "Pa55" not in text and "word" not in text and "Pa@55" not in text, text
     assert restore_config_urls({"proxy": shown}, cfg)["proxy"] == url.strip()
+
+
+@pytest.mark.parametrize("url", [
+    "http://app.test/p?a=1;token=Zz9Secret",
+    "http://app.test/p?key=ab;Zz9Secret",
+    'http://app.test/p?q={"password":"Zz9Secret"}',
+])
+def test_config_url_redaction_covers_semicolon_and_json_values(url):
+    shown = redact_config_url(url)
+    assert "Zz9Secret" not in shown
+    assert restore_config_urls({"login_url": shown}, {"login_url": url})["login_url"] == url
+
+
+@pytest.mark.parametrize("real", [
+    "puser:DummyPw@login.test/login",
+    "http://puser:Dummy/Pw@login.test/login",
+])
+def test_scope_error_never_echoes_restored_url(real):
+    monitor = MonitorServer()
+    monitor.allowed_target_hosts = ["app.test"]
+    monitor.default_scan_cfg = {"login_url": real}
+    client = TestClient(monitor.app)
+    resp = client.post("/api/v1/scan", headers={"origin": "http://testserver"},
+                       json={"url": "http://app.test/", "login_url": redact_config_url(real)})
+    assert resp.status_code == 403, resp.text
+    assert "Dummy" not in resp.text and "puser" not in resp.text
