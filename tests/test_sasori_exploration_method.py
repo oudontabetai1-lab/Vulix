@@ -165,7 +165,7 @@ def test_sasori_crawler_availability_reason_order_and_control_proxy_gate(tmp_pat
         assert r5["sasori_crawler"]["reason_code"] == "non_loopback_scope_unsupported"
         assert str(valid_dir) not in json.dumps(r5["sasori_crawler"], ensure_ascii=False)
 
-    # 6. 本番既定（制御プロキシ未導入）-> control_proxy_required (H1)
+    # 6. 制御プロキシが無効化された場合のみ -> control_proxy_required
     r6 = _by_id(
         evaluate_exploration_methods(
             exploration_only_enabled=True,
@@ -173,13 +173,29 @@ def test_sasori_crawler_availability_reason_order_and_control_proxy_gate(tmp_pat
             sasori_crawl_enabled=True,
             sasori_dir=str(valid_dir),
             sasori_node_executable=str(fake_node),
+            sasori_control_proxy_available=False,
         )
     )
     assert not r6["sasori_crawler"]["available"]
     assert r6["sasori_crawler"]["reason_code"] == "control_proxy_required"
     assert str(valid_dir) not in json.dumps(r6["sasori_crawler"], ensure_ascii=False)
 
-    # 7. exclude_urls 設定時も control_proxy_required (H2)
+    # 7. HTTPS の loopback 対象 -> https_target_unsupported
+    https_loopback_scope = ScopePolicy(target_urls=("https://127.0.0.1:8443/",))
+    r_https = _by_id(
+        evaluate_exploration_methods(
+            exploration_only_enabled=True,
+            scope_policy=https_loopback_scope,
+            sasori_crawl_enabled=True,
+            sasori_dir=str(valid_dir),
+            sasori_node_executable=str(fake_node),
+        )
+    )
+    assert not r_https["sasori_crawler"]["available"]
+    assert r_https["sasori_crawler"]["reason_code"] == "https_target_unsupported"
+    assert "TLS 復号が未実装" in r_https["sasori_crawler"]["reason"]
+
+    # 8. 制御プロキシあり（既定）+ loopback + exclude_urls あり -> available
     r7 = _by_id(
         evaluate_exploration_methods(
             exploration_only_enabled=True,
@@ -187,13 +203,12 @@ def test_sasori_crawler_availability_reason_order_and_control_proxy_gate(tmp_pat
             sasori_crawl_enabled=True,
             sasori_dir=str(valid_dir),
             sasori_node_executable=str(fake_node),
-            sasori_control_proxy_available=True,
         )
     )
-    assert not r7["sasori_crawler"]["available"]
-    assert r7["sasori_crawler"]["reason_code"] == "control_proxy_required"
+    assert r7["sasori_crawler"]["available"] is True
+    assert r7["sasori_crawler"]["reason_code"] == ""
 
-    # 8. 制御プロキシあり + loopback + exclude_urls なし -> available
+    # 9. 制御プロキシあり + loopback + LLM 無効 -> available
     r8 = _by_id(
         evaluate_exploration_methods(
             llm_cfg={"provider": "none", "send_policy": "disabled"},
@@ -202,7 +217,6 @@ def test_sasori_crawler_availability_reason_order_and_control_proxy_gate(tmp_pat
             sasori_crawl_enabled=True,
             sasori_dir=str(valid_dir),
             sasori_node_executable=str(fake_node),
-            sasori_control_proxy_available=True,
         )
     )
     assert r8["sasori_crawler"]["available"] is True
@@ -216,7 +230,7 @@ def test_production_path_fail_closed_and_provider_construction_contract(monkeypa
         target_urls=("http://127.0.0.1:8000/", "http://127.0.0.1:8000/page2"),
     )
 
-    # 1. 本番既定（sasori_control_proxy_available=False）では起動しない
+    # 1. sasori_control_proxy_available=False では起動しない
     mgr = WorkspaceExplorationManager()
     called = []
 
@@ -235,6 +249,7 @@ def test_production_path_fail_closed_and_provider_construction_contract(monkeypa
             budget=DEFAULT_EXPLORATION_BUDGET,
             exploration_only_enabled=True,
             sasori_crawl_enabled=True,
+            sasori_control_proxy_available=False,
         )
     )
     st0 = mgr.get_method_states("p0", "default")["sasori_crawler"]
@@ -415,7 +430,7 @@ def test_run_id_guard_stop_abort_controller_stop_all_cleanup_and_api_flags(monke
 
 
 def test_start_methods_gates_run_id_and_start_api_wiring(monkeypatch):
-    """N4 (必須 CI): start_methods 経由で既定 proxy=False、exclude_urls 拒否、run_id 保護、start API 配線を検証。"""
+    """N4 (必須 CI): start_methods 既定で proxy 有効・exclude_urls でも実行可、run_id 保護、M-B 初期化、start API 配線を検証。"""
     loopback_scope = ScopePolicy(target_urls=("http://127.0.0.1:8000/",))
     exclude_scope = ScopePolicy(
         target_urls=("http://127.0.0.1:8000/",),
@@ -442,7 +457,7 @@ def test_start_methods_gates_run_id_and_start_api_wiring(monkeypatch):
     async def _run_cases():
         mgr = WorkspaceExplorationManager()
 
-        # 1. start_methods 既定（sasori_control_proxy_available 省略）-> fail-closed、起動しない
+        # 1. start_methods 既定（sasori_control_proxy_available 省略）-> 制御プロキシ有効で実行
         await mgr.start_methods(
             principal="p_default",
             assessment_id="default",
@@ -454,14 +469,14 @@ def test_start_methods_gates_run_id_and_start_api_wiring(monkeypatch):
             sasori_crawl_enabled=True,
         )
         t1 = mgr._tasks.get(("p_default", "default", "sasori_crawler"))
-        if t1 is not None:
-            await t1
+        assert t1 is not None
+        await t1
         st_default = mgr.get_method_states("p_default", "default")["sasori_crawler"]
-        assert st_default["state"] == "failed"
-        assert st_default["last_reason"] == "control_proxy_required"
-        assert instantiated == []
+        assert st_default["state"] == "completed"
+        assert len(instantiated) == 1
+        assert instantiated[0]["scope_policy"] is loopback_scope
 
-        # 2. start_methods + proxy=True でも exclude_urls があれば実行側 gate で fail-closed
+        # 2. start_methods + exclude_urls でも実行可（除外は制御プロキシと excludeRegexes で強制）
         await mgr.start_methods(
             principal="p_excl",
             assessment_id="default",
@@ -474,12 +489,58 @@ def test_start_methods_gates_run_id_and_start_api_wiring(monkeypatch):
             sasori_control_proxy_available=True,
         )
         t2 = mgr._tasks.get(("p_excl", "default", "sasori_crawler"))
-        if t2 is not None:
-            await t2
+        assert t2 is not None
+        await t2
         st_excl = mgr.get_method_states("p_excl", "default")["sasori_crawler"]
-        assert st_excl["state"] == "failed"
-        assert st_excl["last_reason"] == "control_proxy_required"
-        assert instantiated == []
+        assert st_excl["state"] == "completed"
+        assert len(instantiated) == 2
+        assert instantiated[1]["scope_policy"] is exclude_scope
+        assert instantiated[1]["scope_policy"].exclude_urls == ("http://127.0.0.1:8000/logout",)
+
+        # 2b. M-B: 2 回目の実行中に前回の completeness / reasons / notes が残らない
+        with mgr._lock:
+            st = mgr._bucket_locked("p_reset", "default")["methods"]["sasori_crawler"]
+            st.update(
+                completeness="partial",
+                completeness_reasons=["scan_completed", "sasori_additional_seeds_skipped"],
+                notes=["old_note_from_previous_run"],
+            )
+        release = asyncio.Event()
+
+        class _SlowProvider:
+            def __init__(self, **kw):
+                pass
+
+            async def run(self, entry_url, **kw):
+                await release.wait()
+                return CrawlerRunResult(
+                    provider="sasori",
+                    state=CrawlerProviderState.COMPLETED,
+                    completeness="complete",
+                    node_count=1,
+                )
+
+        monkeypatch.setattr(we_mod, "SasoriProvider", _SlowProvider)
+        await mgr.start_methods(
+            principal="p_reset",
+            assessment_id="default",
+            scan_id="",
+            methods=["sasori_crawler"],
+            scope_policy=loopback_scope,
+            budget=DEFAULT_EXPLORATION_BUDGET,
+            exploration_only_enabled=True,
+            sasori_crawl_enabled=True,
+        )
+        reset_task = mgr._tasks[("p_reset", "default", "sasori_crawler")]
+        st_running = mgr.get_method_states("p_reset", "default")["sasori_crawler"]
+        assert st_running["state"] == "running"
+        assert st_running["completeness"] == ""
+        assert st_running["completeness_reasons"] == []
+        assert st_running["notes"] == []
+        release.set()
+        await reset_task
+
+        monkeypatch.setattr(we_mod, "SasoriProvider", _SpyProvider)
 
         # 3. start_methods が run_id を渡すため、旧 run の遅延終了・取消が新 run の running 状態を上書きしない
         release_first = asyncio.Event()
@@ -625,7 +686,7 @@ const api = {
           data: {
             methods: [
               { id: 'http_crawler', label: 'HTTP Crawler', available: true, state: 'idle', reason: '' },
-              { id: 'sasori_crawler', label: 'Sasori Browser Crawler', available: false, state: 'unavailable', reason_code: 'control_proxy_required', reason: '利用不可: Phase 3a の制御プロキシ導入まで探索方式として利用できません。' },
+              { id: 'sasori_crawler', label: 'Sasori Browser Crawler', available: false, state: 'unavailable', reason_code: 'control_proxy_required', reason: '利用不可: Sasori の制御プロキシが利用できないため探索方式として利用できません。' },
               { id: 'manual_observation', label: '手動観測', available: true, state: 'idle', reason: '' },
             ],
             preflight: { budget: { max_steps: 25, max_requests: 50, max_duration_seconds: 180, max_concurrency: 1 } },

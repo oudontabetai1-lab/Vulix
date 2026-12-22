@@ -1906,7 +1906,8 @@ Examples:
         default=_CFG.get("sasori_crawl", False),
         help=(
             "Enable optional OWASP Sasori browser crawler provider "
-            "(default: off; Phase 2 restricted to loopback targets)."
+            "(default: off; Phase 2 supports HTTP loopback targets only; "
+            "HTTPS targets are unsupported because TLS decryption is not implemented)."
         ),
     )
     scan.add_argument(

@@ -288,6 +288,8 @@ tests/test_runtime_state_token_migration.py # excluded from required CI selectio
 tests/test_sarif_catalog_rules.py # excluded from required CI selection
 tests/test_sarif_coverage.py # excluded from required CI selection
 tests/test_sarif_verification_note.py # excluded from required CI selection
+tests/test_sasori_control_proxy_browser.py # real headless Chromium and opt-in Sasori E2E tests for control proxy enforcement
+tests/test_sasori_control_proxy_integration.py # loopback server and subprocess integration tests for control proxy enforcement
 tests/test_sasori_exploration_lifecycle.py # workspace sasori_crawler lifecycle tests using mock loopback HTTP server and subprocesses
 tests/test_sasori_lifecycle.py # loopback mock HTTP server and child/grandchild subprocess lifecycle tests
 tests/test_scan_command_lifecycle.py # excluded from required CI selection

@@ -4631,17 +4631,29 @@ class ScanEngine:
         return urls
 
     async def _run_sasori_provider_phase2(self):
-        """Sasori Provider の Phase 2 ライフサイクル実行と障害・フォールバック記録。"""
+        """Sasori Provider の制御プロキシ付きライフサイクル実行と障害・フォールバック記録。"""
         from wscan.crawler_provider import CrawlerProviderState, record_provider_notes
         from wscan.intervention import AbortScan
+        from wscan.permission_boundary import SAFE_READ_ONLY_HTTP_METHODS
+        from wscan.runtime_scope_guard import ScopePolicy
         from wscan.sasori_provider import SasoriProvider, resolve_sasori_dir
 
         resolved_dir = resolve_sasori_dir({"sasori_dir": self.sasori_dir})
+        scope_policy = ScopePolicy.from_engine(self)
+        if getattr(self, "allow_state_changing_probes", False):
+            allowed_methods = ("GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE")
+            allow_body = True
+        else:
+            allowed_methods = tuple(sorted(SAFE_READ_ONLY_HTTP_METHODS))
+            allow_body = False
         provider = SasoriProvider(
             feature_enabled=self.sasori_crawl,
             sasori_dir=resolved_dir,
             sasori_required=self.sasori_required,
             controller=self.controller,
+            scope_policy=scope_policy,
+            allowed_methods=allowed_methods,
+            allow_request_body=allow_body,
         )
         result = await provider.run(
             self.target_url,

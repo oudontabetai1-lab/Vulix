@@ -276,6 +276,7 @@ import_sources:
   - wscan/preflight.py
   - wscan/request_logger.py
   - wscan/runtime_scope_guard.py
+  - wscan/sasori_control_proxy.py
   - wscan/sasori_provider.py
   - wscan/scanners/base.py
   - wscan/scanners/cache_poisoning.py

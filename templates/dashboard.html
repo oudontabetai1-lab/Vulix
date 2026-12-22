@@ -2040,7 +2040,7 @@ body { padding-left: 212px; }
           <div class="cfg-toggle on" id="tog-enable_sitemap_crawl" onclick="toggleCfg('enable_sitemap_crawl')">サイトマップ/robots.txtクロール</div>
           <div class="cfg-toggle off" id="tog-spa_crawl" onclick="toggleCfg('spa_crawl')">SPA クロール (React/Vue/Angular)</div>
           <div class="cfg-toggle on" id="tog-auto_spa_crawl" onclick="toggleCfg('auto_spa_crawl')">SPA自動有効化（検出時）</div>
-          <div class="cfg-toggle off" id="tog-sasori_crawl" onclick="toggleCfg('sasori_crawl')" title="OWASP Sasori 決定論的ブラウザクローラ Provider を有効化（既定 OFF・Phase 2 は loopback 限定）">Sasori ブラウザクロール</div>
+          <div class="cfg-toggle off" id="tog-sasori_crawl" onclick="toggleCfg('sasori_crawl')" title="OWASP Sasori 決定論的ブラウザクローラ Provider を有効化（既定 OFF・HTTP loopback 限定・HTTPS 対象は TLS 復号未実装のため利用不可）">Sasori ブラウザクロール</div>
           <div class="cfg-toggle off" id="tog-sasori_required" onclick="toggleCfg('sasori_required')" title="Sasori 利用不可・クラッシュ・タイムアウト時に既存 BFS へフォールバックせず中断扱いにする">Sasori 必須（フォールバックなし）</div>
           <div class="cfg-toggle off" id="tog-interactive_crawl_review" onclick="toggleCfg('interactive_crawl_review')" title="巡回完了後に画面一覧を確認し、再巡回・手動巡回追加を選べる">🔍 巡回レビュー (検査前に画面確認)</div>
           <div class="cfg-toggle off" id="tog-passive_observation" onclick="toggleCfg('passive_observation')" title="明示スコープの通信・手動ブラウザ操作を共通 Envelope で常時受動観測（既定 OFF・再送なし）">常時受動観測 (Passive Observation)</div>

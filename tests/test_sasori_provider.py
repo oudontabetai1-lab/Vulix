@@ -19,6 +19,7 @@ from wscan.crawler_provider import (
     record_provider_notes,
 )
 from wscan.permission_boundary import ExecutionProfile, PermissionBoundary
+from wscan.runtime_scope_guard import ScopePolicy
 from wscan.sasori_provider import (
     _ACTIVE_PROVIDERS,
     SASORI_BIND_HOST,
@@ -220,10 +221,16 @@ def test_build_sasori_scan_payload_exact_upstream_keys():
         "elements",
         "maxChildren",
         "maxDepth",
+        "authentication",
         "includeRegexes",
         "excludeRegexes",
         "recordCrawlGraph",
+        "sitemap",
     }
+    assert crawler["authentication"]["basicAuth"]["enabled"] is False
+    assert crawler["authentication"]["recorderAuth"]["enabled"] is False
+    assert crawler["authentication"]["sessionCheck"]["enabled"] is False
+    assert crawler["sitemap"] == {"enabled": False}
     assert crawler["entryPoint"] == "http://127.0.0.1:8080/home"
     assert 1000 <= crawler["eventTimeout"] <= 300_000
     assert 1000 <= crawler["navigationTimeout"] <= 300_000
@@ -494,19 +501,44 @@ def test_sigterm_handler_wiring_sig_ign_and_force_cleanup_verification(monkeypat
 
 
 def test_run_finally_calls_force_cleanup_sync_when_stop_is_cancelled(tmp_path: Path, monkeypatch):
-    """R1 (必須 CI): 後始末の stop() 中に CancelledError が入ったら _force_cleanup_sync() を呼んで再送出する。"""
+    """R1 (必須 CI): 後始末の stop() 中に CancelledError が入ったら _force_cleanup_sync() を呼んで再送出し、合成 finally のプロキシ停止も実行する。
+
+    起動処理は CancelledError ではなく RuntimeError で失敗させる（CancelledError を先に出すると
+    finally 内の握りつぶし変異を検出できないため）。
+    """
     root = _make_fake_sasori_dir(tmp_path, with_entry=True, sha=SASORI_PINNED_SHA)
     fake_node = _make_fake_node(tmp_path)
+    events: list[str] = []
+
+    class _FakeProxy:
+        def __init__(self, policy):
+            self.policy = policy
+
+        async def start(self):
+            return "127.0.0.1", 18081
+
+        def is_alive(self):
+            return True
+
+        def wave_errors(self):
+            return []
+
+        async def stop(self):
+            events.append("proxy_stop")
+
+        def force_close_sync(self):
+            events.append("proxy_force_close")
+
     provider = SasoriProvider(
         feature_enabled=True,
         sasori_dir=str(root),
         node_executable=str(fake_node),
         state_base_dir=tmp_path / "state",
+        control_proxy_factory=_FakeProxy,
     )
-    events: list[str] = []
 
     async def _fail_exec(*a, **kw):
-        raise asyncio.CancelledError()
+        raise RuntimeError("boom")
 
     async def _cancelled_stop():
         events.append("stop_called")
@@ -518,7 +550,144 @@ def test_run_finally_calls_force_cleanup_sync_when_stop_is_cancelled(tmp_path: P
 
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(provider.run("http://127.0.0.1:9000/"))
-    assert events == ["stop_called", "force_cleanup"]
+    assert events == ["stop_called", "force_cleanup", "proxy_stop"]
+    assert provider._control_proxy is None
+
+
+def test_run_stops_control_proxy_and_leaves_it_closed(tmp_path: Path, monkeypatch):
+    """M-C: run() 復帰時に制御プロキシを stop し、is_alive() が False（閉鎖済み）になっている。"""
+    import wscan.sasori_provider as sp_mod
+
+    root = _make_fake_sasori_dir(tmp_path, with_entry=True, sha=SASORI_PINNED_SHA)
+    fake_node = _make_fake_node(tmp_path)
+
+    class _FakeProxy:
+        def __init__(self, policy):
+            self.policy = policy
+            self.stop_calls = 0
+            self._alive = False
+
+        async def start(self):
+            self._alive = True
+            return "127.0.0.1", 18081
+
+        def is_alive(self):
+            return self._alive
+
+        def wave_errors(self):
+            return []
+
+        async def stop(self):
+            self.stop_calls += 1
+            self._alive = False
+
+    created: list[_FakeProxy] = []
+
+    def _factory(policy):
+        proxy = _FakeProxy(policy)
+        created.append(proxy)
+        return proxy
+
+    class _FakeProc:
+        pid = 424242
+        returncode = None
+
+    async def _fake_exec(*args, **kwargs):
+        return _FakeProc()
+
+    class _FakeApiClient:
+        def __init__(self, base_url, *, timeout=5.0):
+            self.base_url = base_url
+            self.timeout = timeout
+            self.closed = False
+
+        async def health(self):
+            return True
+
+        async def start_scan(self, payload):
+            return {"id": "s1"}
+
+        async def get_scan(self, scan_id):
+            return {"status": "completed"}
+
+        async def get_inventory(self, scan_id):
+            return {"states": [{"url": "http://127.0.0.1:9000/"}], "stats": {}}
+
+        async def get_crawl_graph(self, scan_id):
+            return {"nodes": [{"url": "http://127.0.0.1:9000/"}]}
+
+        async def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(sp_mod, "SasoriApiClient", _FakeApiClient)
+    monkeypatch.setattr(sp_mod, "_pick_ephemeral_port", lambda *a, **kw: 18081)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+
+    provider = SasoriProvider(
+        feature_enabled=True,
+        sasori_dir=str(root),
+        node_executable=str(fake_node),
+        state_base_dir=tmp_path / "state",
+        control_proxy_factory=_factory,
+    )
+
+    async def _fake_stop():
+        provider._proc = None
+        provider._cleanup_workdir()
+        if provider._client is not None:
+            await provider._client.close()
+            provider._client = None
+
+    monkeypatch.setattr(provider, "stop", _fake_stop)
+
+    result = asyncio.run(provider.run("http://127.0.0.1:9000/", max_duration_seconds=5.0))
+    assert result.state == CrawlerProviderState.COMPLETED
+    assert len(created) == 1
+    assert created[0].stop_calls >= 1
+    assert created[0].is_alive() is False
+
+
+def test_run_rejects_https_targets_without_starting_control_proxy(tmp_path: Path, monkeypatch):
+    """M-C: https 対象（entry または scope_policy 内）は https_target_unsupported で拒否し、プロキシを起動しない。"""
+    root = _make_fake_sasori_dir(tmp_path, with_entry=True, sha=SASORI_PINNED_SHA)
+    fake_node = _make_fake_node(tmp_path)
+    started = []
+
+    def _factory(policy):
+        started.append(policy)
+        raise AssertionError("control proxy factory must not be called for https target")
+
+    async def _forbid_exec(*args, **kwargs):
+        raise AssertionError("subprocess must not be spawned for https target")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _forbid_exec)
+
+    provider = SasoriProvider(
+        feature_enabled=True,
+        sasori_dir=str(root),
+        node_executable=str(fake_node),
+        control_proxy_factory=_factory,
+    )
+    res_https = asyncio.run(provider.run("https://127.0.0.1:8443/"))
+    assert res_https.state == CrawlerProviderState.UNAVAILABLE
+    assert res_https.reason == "https_target_unsupported"
+    assert started == []
+
+    scope = ScopePolicy(
+        target_urls=("http://127.0.0.1:8443/",),
+        access_urls=("https://127.0.0.1:8443/secure",),
+    )
+    provider_scope = SasoriProvider(
+        feature_enabled=True,
+        sasori_dir=str(root),
+        node_executable=str(fake_node),
+        scope_policy=scope,
+        control_proxy_factory=_factory,
+    )
+    res_scope = asyncio.run(provider_scope.run("http://127.0.0.1:8443/"))
+    assert res_scope.state == CrawlerProviderState.UNAVAILABLE
+    assert res_scope.reason == "https_target_unsupported"
+    assert started == []
 
 
 def test_main_serve_keeps_sasori_dir_operator_only():

@@ -273,7 +273,7 @@ def test_workspace_exploration_api_exposes_sasori_crawler_and_hides_sasori_dir(t
         assert methods["sasori_crawler"]["available"] is False
         assert methods["sasori_crawler"]["reason_code"] == "sasori_binary_missing"
 
-    # 導入済み + フラグ ON でも本番経路は制御プロキシ未導入で control_proxy_required (H1)
+    # 導入済み + フラグ ON + HTTP loopback なら制御プロキシ有効で利用可（node があれば available）
     root = _setup_mock_install(tmp_path)
     srv._sasori_operator_cfg = {"sasori_dir": str(root)}
     with TestClient(srv.app) as client:
@@ -281,8 +281,25 @@ def test_workspace_exploration_api_exposes_sasori_crawler_and_hides_sasori_dir(t
         assert resp2.status_code == 200
         assert str(root) not in resp2.text
         methods2 = {m["id"]: m for m in resp2.json()["methods"]}
-        assert methods2["sasori_crawler"]["available"] is False
-        assert methods2["sasori_crawler"]["reason_code"] in ("control_proxy_required", "node_missing")
+        if methods2["sasori_crawler"]["available"]:
+            assert methods2["sasori_crawler"]["reason_code"] == ""
+        else:
+            assert methods2["sasori_crawler"]["reason_code"] == "node_missing"
+
+    # HTTPS loopback は TLS 復号未実装のため https_target_unsupported で利用不可
+    srv.default_scan_cfg = {
+        "url": "https://127.0.0.1:9443/",
+        "toggles": {
+            "exploration_only_profile": True,
+            "sasori_crawl": True,
+        },
+    }
+    with TestClient(srv.app) as client:
+        resp3 = client.get("/api/v1/workspace/exploration/status")
+        assert resp3.status_code == 200
+        methods3 = {m["id"]: m for m in resp3.json()["methods"]}
+        assert methods3["sasori_crawler"]["available"] is False
+        assert methods3["sasori_crawler"]["reason_code"] in ("https_target_unsupported", "node_missing")
 
 
 def test_workspace_sasori_double_cancel_during_stop_all_leaves_no_orphans(tmp_path: Path):
