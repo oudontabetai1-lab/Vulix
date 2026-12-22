@@ -440,8 +440,9 @@ def test_check_registered_and_cli_defaults_preserved():
     assert SCANNERS["transport_security"] is TransportSecurityScanner
     with patch("sys.argv", ["vulix", "scan", "https://fixture.test", "--checks", "transport_security"]):
         assert main.parse_args().checks == ["transport_security"]
+    from wscan.capability_manifest import DEFAULT_CHECKS
     with patch("sys.argv", ["vulix", "scan", "https://fixture.test"]):
-        assert main.parse_args().checks == ["sqli", "xss", "os"]
+        assert main.parse_args().checks == list(DEFAULT_CHECKS)
 
 
 def test_anonymous_probe_policy_and_predicate():

@@ -81,7 +81,7 @@ except ImportError:
 
 # ── 定数 ────────────────────────────────────────────────────────────
 
-_ALL_CHECKS = {
+_ALL_CHECKS_DESCRIPTIONS = {
     "sqli":             "SQL インジェクション               (IPA 1.1)",
     "os":               "OS コマンドインジェクション         (IPA 1.2)",
     "path_traversal":   "ディレクトリトラバーサル            (IPA 1.3)",
@@ -109,7 +109,24 @@ _ALL_CHECKS = {
     "cms":              "CMS 固有脆弱性 (WordPress/Drupal 等)",
 }
 
-_DEFAULT_CHECKS = ["sqli", "xss", "os"]
+
+def _build_all_checks_map() -> dict[str, str]:
+    from wscan.check_catalog import get_check_description
+    from wscan.scanners import SCANNERS
+    result: dict[str, str] = {}
+    for check_id in SCANNERS.keys():
+        if check_id in _ALL_CHECKS_DESCRIPTIONS:
+            result[check_id] = _ALL_CHECKS_DESCRIPTIONS[check_id]
+        else:
+            desc = get_check_description(check_id, "ja")
+            result[check_id] = desc.title if desc is not None else check_id
+    return result
+
+
+from wscan.capability_manifest import get_default_checks as _get_default_checks
+
+_ALL_CHECKS = _build_all_checks_map()
+_DEFAULT_CHECKS = _get_default_checks()
 
 _LLM_INFO = {
     "none":   "LLM不使用  (デフォルトペイロードのみ)",
@@ -273,11 +290,11 @@ def _section_checks() -> list[str]:
         mark = "●" if k in _DEFAULT_CHECKS else "○"
         _print(f"    [{i:>2}] {mark} {k:<18} {_ALL_CHECKS[k]}")
 
-    raw = _ask(f"選択 (デフォルト: {' '.join(_DEFAULT_CHECKS)})", "")
+    raw = _ask(f"選択 (デフォルト: {len(_DEFAULT_CHECKS)} 項目)", "")
     if not raw:
         return list(_DEFAULT_CHECKS)
     if raw.strip().lower() == "all":
-        _ok("全 24 項目を選択しました")
+        _ok(f"全 {len(keys)} 項目を選択しました")
         return keys
 
     selected = []
@@ -288,7 +305,7 @@ def _section_checks() -> list[str]:
             selected.append(token)
 
     if not selected:
-        _warn("無効な入力です。デフォルト (sqli xss os) を使用します。")
+        _warn(f"無効な入力です。デフォルト ({len(_DEFAULT_CHECKS)} 項目) を使用します。")
         return list(_DEFAULT_CHECKS)
     _ok(f"選択: {', '.join(selected)}")
     return selected

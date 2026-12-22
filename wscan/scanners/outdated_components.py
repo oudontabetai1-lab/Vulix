@@ -86,6 +86,11 @@ class OutdatedComponentScanner(BaseScanner):
     """技術バナー→endoflife.date で EOL コンポーネントを検出する（page 観測系・opt-in）。"""
 
     HAS_PAGE_LEVEL = True
+    OPT_IN = True
+    OPT_IN_REASON = (
+        "外部 API 照会（endoflife.date / OSV.dev）を伴う opt-in 検査"
+        "（features.component_intel または --checks outdated_components で有効化）"
+    )
     CHECK_TYPE = "outdated_components"
     CONTRACT = ScannerContract(
         execution_kinds=frozenset({ExecutionKind.PAGE_ANALYSIS}),

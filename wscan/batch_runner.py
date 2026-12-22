@@ -122,12 +122,16 @@ class BatchRunner:
             raise FileNotFoundError(f"バッチファイルが見つかりません: {yaml_path}")
         data = yaml.safe_load(read_text_resilient(p)) or {}
         global_cfg: dict = data.get("global", {})
+        from wscan.capability_manifest import get_default_checks as _get_default_checks
+        default_checks = global_cfg.get("checks")
+        if default_checks is None:
+            default_checks = _get_default_checks()
         targets: list[BatchTarget] = []
         for t in data.get("targets", []):
             target = BatchTarget(
                 url=t["url"],
                 label=t.get("label", t["url"]),
-                checks=t.get("checks", global_cfg.get("checks", ["sqli", "xss"])),
+                checks=list(t["checks"]) if t.get("checks") is not None else list(default_checks),
                 depth=int(t.get("depth", global_cfg.get("depth", 2))),
                 max_forms=int(t.get("max_forms", global_cfg.get("max_forms", 50))),
                 timeout=int(t.get("timeout", global_cfg.get("timeout", 30))),
@@ -190,11 +194,12 @@ class BatchRunner:
 
         start = time.time()
         try:
+            from wscan.capability_manifest import get_default_checks as _get_default_checks
             kwargs = dict(self.global_kwargs)
             kwargs.update({
                 "url":            target.url,
                 "depth":          target.depth,
-                "checks":         target.checks or ["sqli", "xss"],
+                "checks":         target.checks or _get_default_checks(),
                 "max_forms":      target.max_forms,
                 "timeout":        target.timeout,
                 "headless":       target.headless,

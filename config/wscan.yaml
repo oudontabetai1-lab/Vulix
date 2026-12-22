@@ -8,17 +8,14 @@
 # スキャン対象 / スコープ
 # ──────────────────────────────────────────────────────────
 scan:
-  # 実施するセキュリティチェック (利用可能: sqli xss dom_xss os ssti
-  #   path_traversal csrf header_injection clickjacking
-  #   open_redirect session privesc
-  #   graphql jwt  ← 新規スキャナー (② ④))
-  # ※ mail_header (IPA 1.8) は再有効化済み: 確証は OOB メール受信 (env: WSCAN_OOB_*)
-  #    で行い、未設定時も反射/エラー漏えいのヒューリスティック検知が動く
-  #    (wscan/scanners/__init__.py / wscan/scanners/mail_header.py 参照)
-  checks:
-    - sqli
-    - xss
-    - os
+  # 実施するセキュリティチェック。
+  # 省略時は SCANNERS レジストリから状態変更を伴わず前提充足な検査を動的に選択します
+  # （単一の正本: wscan.capability_manifest.DEFAULT_CHECKS）。
+  # 特定の検査だけに絞りたい場合は以下のように明示指定してください:
+  # checks:
+  #   - sqli
+  #   - xss
+  #   - os
 
   # クロール深度 (1〜5 推奨)
   depth: 2

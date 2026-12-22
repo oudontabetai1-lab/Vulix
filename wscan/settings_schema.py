@@ -6,6 +6,7 @@ import json
 import math
 from typing import Any, Mapping
 
+from wscan.capability_manifest import DEFAULT_CHECKS
 from wscan.state_profile import VALID_PROFILES
 
 SCHEMA_VERSION = "1.0.0"
@@ -169,7 +170,7 @@ def _field(key, label, default, *, modes=SCAN_MODES, redacted=False, constraints
 # serve のフォーム初期値と同じキー。toggles はドット区切りで宣言する。
 FIELDS = (
     _field('report_lang', 'レポート言語', 'ja', modes=ALL_MODES, constraints={"enum": ['ja', 'en']}),
-    _field('checks', '検査項目', ['sqli', 'xss', 'os'], modes=ALL_MODES, constraints={"items": "scanner_id"}),
+    _field('checks', '検査項目', list(DEFAULT_CHECKS), modes=ALL_MODES, constraints={"items": "scanner_id"}),
     _field('depth', 'クロール深度', 2, constraints={'minimum': 0}),
     _field('timeout', 'HTTP タイムアウト秒', 30.0, constraints={'exclusiveMinimum': 0}),  # Agent は HTTP タイムアウトを使わない
     _field('max_forms', '最大フォーム数', 50, constraints={'minimum': 0}),

@@ -57,11 +57,12 @@ def test_capability_reader_browser_normal_and_agent_gating(ui_harness: UIHarness
         rendered_count = page.evaluate("() => document.querySelectorAll('.cfg-check-item').length")
         assert rendered_count == len(SCANNERS), f"Expected {len(SCANNERS)} scanners, got {rendered_count}"
 
-        # 2. Defaults must be strictly sqli, os, xss
+        # 2. Defaults must match backend single source of truth
+        from wscan.capability_manifest import DEFAULT_CHECKS
         checked_ids = page.evaluate(
             "() => [...document.querySelectorAll('.cfg-check-item.checked')].map(el => el.dataset.check)"
         )
-        assert set(checked_ids) == {"sqli", "os", "xss"}
+        assert set(checked_ids) == set(DEFAULT_CHECKS)
 
         # 3. Interactive testing: Click a non-default check (nosql) to toggle
         page.click('.cfg-check-item[data-check="nosql"]')
@@ -192,9 +193,10 @@ def test_capability_check_selection_retention_and_tabs(ui_harness: UIHarness):
         page.evaluate("() => window.showCfgTab('checks')")
         page.wait_for_function("() => document.querySelectorAll('.cfg-check-item').length > 0")
 
-        # 1. Defaults on initial fresh boot strictly sqli, os, xss
+        # 1. Defaults on initial fresh boot match backend single source of truth
+        from wscan.capability_manifest import DEFAULT_CHECKS
         initial_checked = set(page.evaluate("() => getSelectedChecks()"))
-        assert initial_checked == {"sqli", "os", "xss"}
+        assert initial_checked == set(DEFAULT_CHECKS)
 
         # 2. Custom selection: uncheck all, select csrf and sqli
         page.click('button[onclick="selectAllChecks(false)"]')
@@ -379,7 +381,8 @@ def test_capability_submission_guards_and_agent_nonregression(ui_harness: UIHarn
         sent_normal = page4.evaluate("() => window.__sentMessages")
         assert len(sent_normal) == 1
         assert sent_normal[0]["action"] == "start_scan"
-        assert set(sent_normal[0]["config"]["checks"]) == {"sqli", "os", "xss"}
+        from wscan.capability_manifest import DEFAULT_CHECKS
+        assert set(sent_normal[0]["config"]["checks"]) == set(DEFAULT_CHECKS)
 
         # Hybrid submission
         page4.evaluate("() => submitHybridScan()")

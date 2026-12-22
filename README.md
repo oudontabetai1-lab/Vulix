@@ -92,8 +92,8 @@ graphql jwt cms xxe ldap file_upload race_condition websocket secret_leak sri
 js_static prototype_pollution cache_poisoning mass_assignment http_methods tls_scan transport_security
 ```
 
-**`transport_security`（HTTP method・TLS 通信路の観測）**: `--checks transport_security` または
-`--all-checks` で実行します。既定の `sqli xss os` は変わりません。存在するページと不存在の
+**`transport_security`（HTTP method・TLS 通信路の観測）**: 非破壊・読取専用の検査のため既定
+チェックに含まれます（`--checks transport_security` や `--all-checks` でも指定可）。存在するページと不存在の
 同一オリジン control に GET/OPTIONS/TRACE/CONNECT/PROPFIND を送り、Allow 告知だけを確証にしません。
 TRACE の marker 反射、DAV XML の resource/capability、CONNECT の資源固有の受理を記録します。
 CONNECT は外部 tunnel を開きません。認証情報を追加せず匿名で probe するため、認証必須の資源や
@@ -428,8 +428,8 @@ python3 main.py scan URL [URL ...] [options]
 | --- | --- | --- |
 | `URL` | 必須 | 検査対象 URL（複数指定可。先頭がクロール起点、以降は追加攻撃スコープ） |
 | `-p, --payloads FILE` | `output.payloads_file` / なし | カスタムペイロード YAML |
-| `--checks CHECK...` | `sqli xss os` | 実行するチェック。選択肢は「対応チェック種別」参照 |
-| `--all-checks` | 無効 | 登録済みの全 scanner を実行（`--checks` を上書き）。全検査カバレッジを一度に得る |
+| `--checks CHECK...` | `SCANNERS` 由来の安全な非破壊・前提充足チェック一式 | 実行するチェック（状態変更を伴う検査・前提不足・opt-in 検査は既定から除外され、除外理由がカバレッジへ記録される）。選択肢は「対応チェック種別」参照 |
+| `--all-checks` | 無効 | 登録済みの全 scanner を実行（`--checks` を上書き）。状態変更を伴う検査や opt-in 検査も含めて全検査を実行する |
 | `-d, --depth N` | `2` | クロール深度 |
 | `--headless` | `browser.headless` (`false`) | ブラウザ非表示 |
 | `--no-monitor` | monitor 有効 | ライブモニターを無効化（HTML レポートの自動表示も抑止。有効時は `/app#/monitor?scan=<scan_id>` を自動表示） |
@@ -722,7 +722,7 @@ python3 main.py capability-matrix -o cap.md  # ファイルへ書き出し
 
 | キー | 型 | 既定値 | 対応 CLI / UI |
 | --- | --- | --- | --- |
-| `scan.checks` | list[str] | `[sqli, xss, os]` | `--checks` / 検査項目 |
+| `scan.checks` | list[str] | 省略時は `SCANNERS` 由来の安全な非破壊・前提充足チェック一式 | `--checks` / 検査項目（明示指定時はその一覧を優先） |
 | `scan.depth` | int | `2` | `--depth` / 基本設定 |
 | `scan.max_forms` | int | `50` | `--max-forms` / 基本設定 |
 | `scan.timeout` | int | `30` | `--timeout` / 基本設定 |

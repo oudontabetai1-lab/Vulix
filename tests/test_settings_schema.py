@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import main
+from wscan.capability_manifest import DEFAULT_CHECKS, get_default_checks
 from wscan.monitor import MonitorServer
 from wscan.settings_schema import (
     ALL_MODES, FIELDS, PROFILES, SCHEMA_VERSION, build_effective_config,
@@ -26,7 +27,8 @@ def serve_defaults(cfg):
         and any(isinstance(t, ast.Attribute) and t.attr == "default_scan_cfg" for t in n.targets)
     )
     return eval(compile(ast.Expression(declaration), "serve_defaults", "eval"),
-                {"_CFG": cfg, "_popup_header_intercept_default": lambda: False})
+                {"_CFG": cfg, "_popup_header_intercept_default": lambda: False,
+                 "_get_default_checks": get_default_checks})
 
 
 def test_complete_form_declarations_and_defaults():
@@ -174,7 +176,7 @@ def test_old_config_defaults(tmp_path, text):
     result = build_effective_config(serve_defaults(main._load_config(config)))
     assert result["values"]["depth"] == 2
     assert result["values"]["toggles.enable_waf_detection"] is True
-    assert result["values"]["checks"] == (["xss"] if "xss" in text else ["sqli", "xss", "os"])
+    assert result["values"]["checks"] == (["xss"] if "xss" in text else list(DEFAULT_CHECKS))
     assert result["invalid_keys"] == []
 
 

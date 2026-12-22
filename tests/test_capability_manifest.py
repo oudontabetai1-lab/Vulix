@@ -96,9 +96,10 @@ def test_declaration_invariants_no_execution_coverage():
 
 
 def test_default_checks_and_is_default_flag():
-    """sqli, xss, and os are default checks; others are marked is_default=False."""
+    """Default checks are dynamically derived from SCANNERS; is_default matches DEFAULT_CHECKS."""
     manifest = build_capability_manifest()
-    assert manifest["default_checks"] == ["sqli", "xss", "os"]
+    assert manifest["default_checks"] == list(DEFAULT_CHECKS)
+    assert {"sqli", "xss", "os"}.issubset(set(manifest["default_checks"]))
 
     for scanner_id, entry in manifest["scanners"].items():
         if scanner_id in DEFAULT_CHECKS:
@@ -295,14 +296,14 @@ def test_backward_compatibility_matrix_unchanged():
     html_ja_before = render_capability_matrix_html(matrix_before, lang="ja")
     html_en_before = render_capability_matrix_html(matrix_before, lang="en")
 
-    # Engine default checks baseline (must be ["sqli", "xss", "os"])
+    # Engine default checks baseline (derived from single source of truth DEFAULT_CHECKS)
     engine_before = ScanEngine("http://127.0.0.1:9")
     engine_default_checks_before = list(engine_before.checks)
 
     # Monitor server /api/config/defaults baseline
     server = MonitorServer()
     server.default_scan_cfg = {
-        "checks": ["sqli", "xss", "os"],
+        "checks": list(DEFAULT_CHECKS),
         "capability_matrix_html": html_ja_before,
     }
     client = TestClient(server.app)
@@ -335,13 +336,13 @@ def test_backward_compatibility_matrix_unchanged():
     assert html_en_before == html_en_after
 
     # 5. Invariance assertions: config defaults and engine default checks
-    assert engine_default_checks_before == ["sqli", "xss", "os"]
-    assert engine_default_checks_after == ["sqli", "xss", "os"]
+    assert engine_default_checks_before == list(DEFAULT_CHECKS)
+    assert engine_default_checks_after == list(DEFAULT_CHECKS)
     assert engine_default_checks_before == engine_default_checks_after
-    assert manifest_cached["default_checks"] == ["sqli", "xss", "os"]
+    assert manifest_cached["default_checks"] == list(DEFAULT_CHECKS)
     assert manifest_cached["default_checks"] == engine_default_checks_after
     assert cfg_defaults_before == cfg_defaults_after
-    assert cfg_defaults_after["checks"] == ["sqli", "xss", "os"]
+    assert cfg_defaults_after["checks"] == list(DEFAULT_CHECKS)
     assert cfg_defaults_after["capability_matrix_html"] == html_ja_after
 
     # 6. Negative assertions: manifest declaration-only metadata must not pollute legacy matrix

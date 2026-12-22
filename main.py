@@ -102,11 +102,13 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
     ct  = raw.get("ctf",      {})
     o   = raw.get("output",   {})
 
+    from wscan.capability_manifest import get_default_checks
     from wscan.i18n import normalize_lang
     cfg["agent_vision"] = raw.get("agent_vision", "auto")
     cfg["agent_runtime_profile"] = str(raw.get("agent_runtime_profile", "standard") or "standard")
     cfg["report_lang"] = normalize_lang(o.get("language", "ja"))
-    cfg["checks"]                  = s.get("checks",    ["sqli", "xss", "os"])
+    _cfg_checks = s.get("checks")
+    cfg["checks"]                  = list(_cfg_checks) if _cfg_checks is not None else get_default_checks()
     cfg["depth"]                   = int(s.get("depth",     2))
     cfg["max_forms"]               = int(s.get("max_forms", 50))
     cfg["timeout"]                 = int(s.get("timeout",   30))
@@ -1243,40 +1245,25 @@ Examples:
         default=_CFG.get("payloads_file") or None,
         help="Custom payloads YAML file (see config/default_payloads.yaml for format)",
     )
-    _ALL_CHECKS = [
-        # mail_header（IPA 1.8）は再有効化済み（wscan/scanners/__init__.py 参照）。
-        # 確証は OOB メール受信（env: WSCAN_OOB_*）で行い、未設定時も反射/エラー
-        # 漏えいのヒューリスティック検知が動く。
-        "sqli", "xss", "dom_xss", "stored_xss", "os", "path_traversal",
-        "session", "csrf", "header_injection", "mail_header",
-        "clickjacking", "open_redirect", "ssti", "privesc",
-        "cors", "info_disclosure", "host_header", "security_headers",
-        "nosql", "deserialization", "request_smuggling", "ssrf",
-        "graphql", "jwt", "cms", "xxe", "ldap", "file_upload",
-        "race_condition", "websocket", "secret_leak", "sri", "js_static",
-        # 新クラス
-        "prototype_pollution", "cache_poisoning", "mass_assignment",
-        "http_methods", "directory_artifacts", "transport_security",
-        # opt-in（外部 API 照会/OSS 依存が要る）検査。--checks で明示指定すると自動で有効化する。
-        "outdated_components",
-        "tls_scan",
-    ]
-    _default_checks = _CFG.get("checks", ["sqli", "xss", "os"])
+    from wscan.capability_manifest import get_default_checks as _get_default_checks
+    from wscan.scanners import SCANNERS as _REGISTERED_SCANNERS
+    _ALL_CHECKS = list(_REGISTERED_SCANNERS.keys())
+    _default_checks = list(_CFG.get("checks")) if _CFG.get("checks") is not None else _get_default_checks()
     scan.add_argument(
         "--checks", nargs="+",
         choices=_ALL_CHECKS,
         default=_default_checks,
         metavar="CHECK",
         help=(
-            f"Security checks to run (default from config: {' '.join(_default_checks)}). "
+            f"Security checks to run (default: {len(_default_checks)} safe checks derived from SCANNERS). "
             "Available: " + ", ".join(_ALL_CHECKS)
         ),
     )
     scan.add_argument(
         "--all-checks", action="store_true", default=False,
         help=(
-            "登録済みの全 scanner を実行する（--checks を上書き）。既定 scan は少数 check "
-            "だけなので、全検査カバレッジを一度に得たいときに使う。"
+            "登録済みの全 scanner を実行する（--checks を上書き）。状態変更を伴う検査や "
+            "opt-in 検査も含めて全検査を実行したいときに使う。"
         ),
     )
     scan.add_argument(
@@ -3060,10 +3047,11 @@ async def run_scan(args):
     # Apply defaults only for options the user did NOT explicitly set.
     # Explicit CLI flags always win over the preset.
     if getattr(args, "fast", False):
+        from wscan.capability_manifest import get_default_checks as _get_default_checks
         _DEPTH_DEFAULT    = 2
         _FORMS_DEFAULT    = 50
         _CONC_DEFAULT     = 1
-        _CHECKS_DEFAULT   = ["sqli", "xss", "os"]  # defined in add_argument default
+        _CHECKS_DEFAULT   = list(_CFG.get("checks")) if _CFG.get("checks") is not None else _get_default_checks()
         _LLM_DEFAULT      = "ollama"
         if args.depth       == _DEPTH_DEFAULT:  args.depth       = 1
         if args.max_forms   == _FORMS_DEFAULT:  args.max_forms   = 3
@@ -3578,13 +3566,14 @@ def _bind_is_intranet(host: str) -> bool:
 
 
 def _build_default_scan_cfg(cfg_dict=None) -> dict:
+    from wscan.capability_manifest import get_default_checks as _get_default_checks
     c = cfg_dict if cfg_dict is not None else _CFG
     return {
         "report_lang": c.get("report_lang", "ja"),
         "agent_vision": c.get("agent_vision", "auto"),
         "agent_runtime_profile": c.get("agent_runtime_profile", "standard"),
         "execution_profile": "agent",
-        "checks": c.get("checks", ["sqli", "xss", "os"]),
+        "checks": list(c["checks"]) if c.get("checks") is not None else _get_default_checks(),
         "depth": c.get("depth", 2),
         "timeout": c.get("timeout", 30),
         "max_forms": c.get("max_forms", 50),
@@ -3790,12 +3779,13 @@ async def run_serve(args):
     if monitor.denied_target_hosts:
         console.print(f"[dim]対象スコープ(拒否): {', '.join(monitor.denied_target_hosts)}[/dim]")
 
+    from wscan.capability_manifest import get_default_checks as _get_default_checks
     monitor.default_scan_cfg = {
         "report_lang": _CFG.get("report_lang", "ja"),
         "agent_vision": _CFG.get("agent_vision", "auto"),
         "agent_runtime_profile": _CFG.get("agent_runtime_profile", "standard"),
         "execution_profile": "agent",
-        "checks": _CFG.get("checks", ["sqli", "xss", "os"]),
+        "checks": list(_CFG["checks"]) if _CFG.get("checks") is not None else _get_default_checks(),
         "depth": _CFG.get("depth", 2),
         "timeout": _CFG.get("timeout", 30),
         "max_forms": _CFG.get("max_forms", 50),
@@ -3946,7 +3936,7 @@ async def run_serve(args):
                 )
             return
 
-        checks = cfg.get("checks", ["sqli", "xss", "os"]) or ["sqli", "xss", "os"]
+        checks = cfg.get("checks") or _get_default_checks()
         # ダッシュボードで選択された LLM 設定を auto-config エンドポイント用にも反映
         if cfg.get("llm"):
             monitor.llm_cfg.update({
@@ -4845,7 +4835,8 @@ async def run_setup(args):
     else:
         # Simple heuristic fallback（LLM 無効/無応答時の明示的な既定）
         console.print("\n[dim]LLM 応答が無効/利用不可のため既定ヒューリスティックを使用します。[/dim]")
-        checks = ["sqli", "xss", "os"]
+        from wscan.capability_manifest import get_default_checks as _get_default_checks
+        checks = _get_default_checks()
         depth = 2
         flags = []
         desc_lower = description.lower()

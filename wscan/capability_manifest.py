@@ -31,8 +31,111 @@ from wscan.scanners.base import _cvss_for
 
 SCHEMA_VERSION: str = "1.0.0"
 MANIFEST_KIND: str = "scanner_capability_manifest"
-DEFAULT_CHECKS: tuple[str, ...] = ("sqli", "xss", "os")
 DEFAULT_APPLICABLE_MODES: tuple[str, ...] = ("normal", "hybrid")
+
+# 通常スキャンで標準的に満たされる前提（engine.coverage_summary / check_coverage と整合）。
+DEFAULT_AVAILABLE_PREREQUISITES: frozenset[Prerequisite] = frozenset({
+    Prerequisite.BROWSER,
+    Prerequisite.SECOND_REQUEST,
+})
+
+_DEFAULT_EXCLUSION_UNKNOWN_STATE = (
+    "ScannerContract 未宣言のため状態変更性が不明（保守的に既定から除外）"
+)
+_DEFAULT_EXCLUSION_STATE_CHANGING = (
+    "状態変更を伴う検査（state_change=always）のため既定から除外"
+    "（必要時は --checks または --all-checks で明示指定）"
+)
+_DEFAULT_EXCLUSION_OPT_IN = (
+    "opt-in 検査のため既定から除外（対応する設定フラグまたは --checks で明示指定）"
+)
+
+
+def classify_default_checks(
+    registry: Mapping[str, type] | None = None,
+    *,
+    available_prerequisites: frozenset[Prerequisite] = DEFAULT_AVAILABLE_PREREQUISITES,
+) -> tuple[tuple[str, ...], dict[str, list[str]]]:
+    """SCANNERS から既定 checks と除外理由を動的に導出する（純粋関数・単一の正本）。
+
+    既定に含める条件:
+      1. ``ScannerContract`` が宣言されている（未宣言＝状態変更性が不明なため保守的に除外）。
+      2. 常に状態変更を行う検査ではない（``state_change != ALWAYS`` かつ ``ALWAYS_STATE_CHANGING`` が偽）。
+      3. 外部前提（OOB シンク・API 仕様・認証セッション・複数アカウント等）が不足していない。
+      4. ``OPT_IN`` 検査ではない（外部 API 照会・任意依存など明示 opt-in が必要な検査は除外）。
+
+    返り値: ``(default_checks, excluded_reasons)``
+      - ``default_checks``: ソート済みの既定 check ID タプル。
+      - ``excluded_reasons``: 既定から除外した check ID -> 除外理由リスト。
+    """
+    if registry is None:
+        from wscan.scanners import SCANNERS
+        registry = SCANNERS
+
+    from wscan.check_coverage import _PREREQUISITE_REASONS
+
+    included: list[str] = []
+    excluded: dict[str, list[str]] = {}
+
+    for scanner_id in sorted(registry.keys()):
+        scanner_cls = registry[scanner_id]
+        reasons: list[str] = []
+        contract: ScannerContract | None = getattr(scanner_cls, "CONTRACT", None)
+        if not isinstance(contract, ScannerContract):
+            reasons.append(_DEFAULT_EXCLUSION_UNKNOWN_STATE)
+        else:
+            always_state = bool(
+                getattr(scanner_cls, "ALWAYS_STATE_CHANGING", False)
+                or contract.always_state_changing
+                or contract.state_change == StateChangeClass.ALWAYS
+            )
+            if always_state:
+                reasons.append(_DEFAULT_EXCLUSION_STATE_CHANGING)
+            elif contract.state_change not in (
+                StateChangeClass.READ_ONLY,
+                StateChangeClass.CONDITIONAL,
+            ):
+                reasons.append(_DEFAULT_EXCLUSION_UNKNOWN_STATE)
+
+            unmet = sorted(
+                p.value
+                for p in (contract.prerequisites or frozenset())
+                if p not in available_prerequisites
+            )
+            for p_val in unmet:
+                reasons.append(_PREREQUISITE_REASONS.get(p_val, p_val))
+
+        if getattr(scanner_cls, "OPT_IN", False):
+            opt_reason = str(getattr(scanner_cls, "OPT_IN_REASON", "") or "").strip()
+            reasons.append(opt_reason or _DEFAULT_EXCLUSION_OPT_IN)
+
+        if reasons:
+            excluded[scanner_id] = reasons
+        else:
+            included.append(scanner_id)
+
+    return tuple(included), excluded
+
+
+def compute_default_checks(
+    registry: Mapping[str, type] | None = None,
+    *,
+    available_prerequisites: frozenset[Prerequisite] = DEFAULT_AVAILABLE_PREREQUISITES,
+) -> tuple[str, ...]:
+    """既定 checks の単一の正本（SCANNERS から動的に導出した安全な非破壊・前提充足 check）。"""
+    included, _ = classify_default_checks(
+        registry,
+        available_prerequisites=available_prerequisites,
+    )
+    return included
+
+
+def get_default_checks(registry: Mapping[str, type] | None = None) -> list[str]:
+    """既定 checks を新規 list[str] として返す（ミューテーション安全）。"""
+    return list(compute_default_checks(registry))
+
+
+DEFAULT_CHECKS: tuple[str, ...] = compute_default_checks()
 DECLARATION_DISCLAIMER: str = (
     "Static capability declaration derived from scanner registry and contract metadata. "
     "Represents declared static capabilities only; does NOT assert runtime execution "
@@ -292,7 +395,7 @@ def build_agent_capabilities() -> list[dict[str, Any]]:
 def build_capability_manifest(
     registry: Mapping[str, type] | None = None,
     *,
-    default_checks: Sequence[str] = DEFAULT_CHECKS,
+    default_checks: Sequence[str] | None = None,
     agent_capabilities: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build a versioned, static capability manifest from scanner registry.
@@ -301,7 +404,8 @@ def build_capability_manifest(
 
     Parameters:
         registry: check_type -> scanner class mapping. If None, imports SCANNERS.
-        default_checks: Sequence of check names considered default (sqli, xss, os).
+        default_checks: Optional sequence of check names considered default.
+            When None, dynamically derived from ``registry`` via ``compute_default_checks``.
         agent_capabilities: Optional custom agent capability declarations.
 
     Returns:
@@ -311,7 +415,11 @@ def build_capability_manifest(
         from wscan.scanners import SCANNERS
         registry = SCANNERS
 
-    defaults_list = list(default_checks)
+    defaults_list = (
+        list(compute_default_checks(registry))
+        if default_checks is None
+        else list(default_checks)
+    )
     scanners: dict[str, Any] = {}
     for scanner_id in sorted(registry.keys()):
         cls = registry[scanner_id]

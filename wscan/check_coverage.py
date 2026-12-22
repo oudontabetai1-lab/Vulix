@@ -1,8 +1,9 @@
 """check レベルの coverage 集計。純粋・副作用なし。
 
-registry の全 scanner のうちどれが scan 対象（selected）で、どれが未実行かを可視化する。
-既定 scan は少数の check だけ動く（例: sqli/xss/os）ため、残りの scanner が「実行されて
-いない＝未検査」であることを明示し、「0 findings＝安全」の誤解を防ぐ（CLAUDE.md 観測性）。
+registry の全 scanner のうちどれが scan 対象（selected）で、どれが未実行かを理由付きで
+可視化する。状態変更・前提不足・opt-in・明示的絞り込み等で未実行となった scanner が
+「実行されていない＝未検査」であることを明示し、「0 findings＝安全」の誤解を防ぐ
+（CLAUDE.md 観測性）。
 
 実行時の成否（error/skip）は engine の scan_matrix が別途持つ。本モジュールは *選択* の
 会計（in-scope か否か）に限定する。
@@ -56,22 +57,81 @@ def reconcile_evidence(planned: Mapping[str, dict], recorded: Mapping[str, list[
             "scope": "deterministic planned units; unknown paths remain incomplete"}
 
 
+_DEFAULT_AVAILABLE_PREREQS = frozenset({"browser", "second_request"})
+_REASON_UNKNOWN_STATE = "ScannerContract 未宣言のため状態変更性が不明（保守的に既定から除外）"
+_REASON_ALWAYS_STATE_CHANGING = (
+    "状態変更を伴う検査（state_change=always）のため既定から除外"
+    "（必要時は --checks または --all-checks で明示指定）"
+)
+_REASON_OPT_IN = "opt-in 検査のため既定から除外（対応する設定フラグまたは --checks で明示指定）"
+_REASON_USER_NOT_SELECTED = "実行対象として未選択（--checks 指定または設定による除外）"
+
+
+def _not_selected_reasons_for(
+    check: str,
+    *,
+    contracts: Mapping[str, Any] | None,
+    scanners: Mapping[str, type] | None,
+) -> list[str]:
+    """未選択 check 1件の理由リストを既存 metadata から導出する（純粋）。"""
+    reasons: list[str] = []
+    scanner_cls = (scanners or {}).get(check)
+    contract = (contracts or {}).get(check)
+    if contract is None and scanner_cls is not None:
+        contract = getattr(scanner_cls, "CONTRACT", None)
+
+    has_meta_source = contracts is not None or scanners is not None
+    if has_meta_source:
+        if contract is None:
+            reasons.append(_REASON_UNKNOWN_STATE)
+        else:
+            state_change = getattr(getattr(contract, "state_change", None), "value", "")
+            always_state = bool(
+                (scanner_cls is not None and getattr(scanner_cls, "ALWAYS_STATE_CHANGING", False))
+                or getattr(contract, "always_state_changing", False)
+                or state_change == "always"
+            )
+            if always_state:
+                reasons.append(_REASON_ALWAYS_STATE_CHANGING)
+            elif state_change not in ("read_only", "conditional"):
+                reasons.append(_REASON_UNKNOWN_STATE)
+
+            prereqs = sorted(
+                getattr(p, "value", str(p))
+                for p in (getattr(contract, "prerequisites", None) or ())
+            )
+            for p_val in prereqs:
+                if p_val not in _DEFAULT_AVAILABLE_PREREQS:
+                    reasons.append(_PREREQUISITE_REASONS.get(p_val, p_val))
+
+        if scanner_cls is not None and getattr(scanner_cls, "OPT_IN", False):
+            opt_reason = str(getattr(scanner_cls, "OPT_IN_REASON", "") or "").strip()
+            reasons.append(opt_reason or _REASON_OPT_IN)
+
+    if not reasons:
+        reasons.append(_REASON_USER_NOT_SELECTED)
+    return reasons
+
+
 def compute_check_coverage(
     registry_checks: Iterable[str],
     selected_checks: Iterable[str],
     *,
     contracts: Mapping[str, Any] | None = None,
+    scanners: Mapping[str, type] | None = None,
 ) -> dict:
-    """registry の各 check の選択状態を集計して返す（純粋）。
+    """registry の各 check の選択状態と未選択理由を集計して返す（純粋）。
 
     - ``registry_checks``: 利用可能な全 check 名（SCANNERS のキー）。
     - ``selected_checks``: 今回の scan で選択された check 名（engine.checks）。
     - ``contracts``: 任意。check -> ScannerContract。あれば state_change/prerequisites を文脈へ。
+    - ``scanners``: 任意。check -> scanner クラス。あれば OPT_IN / ALWAYS_STATE_CHANGING 等の
+      metadata から未選択理由を導出する。
 
     返り値の ``coverage_status``:
       - ``COMPLETE``  … registry の全 check が選択された
       - ``INCOMPLETE``… 1つも選択されていない
-      - ``PARTIAL``   … 一部のみ選択（既定 scan は通常これ）
+      - ``PARTIAL``   … 一部のみ選択（既定 scan は状態変更・opt-in 除外により通常これ）
     selected に registry 外の check があれば ``unknown_selected`` に出す（誤設定の可視化）。
     """
     registry = sorted({str(c) for c in registry_checks})
@@ -91,9 +151,13 @@ def compute_check_coverage(
         status = "PARTIAL"
 
     checks: dict[str, dict] = {}
+    not_selected_reasons: dict[str, list[str]] = {}
     for check in registry:
-        entry: dict[str, Any] = {"selected": check in selected_set}
+        is_selected = check in selected_set
+        entry: dict[str, Any] = {"selected": is_selected}
         contract = (contracts or {}).get(check)
+        if contract is None and scanners is not None and check in scanners:
+            contract = getattr(scanners[check], "CONTRACT", None)
         if contract is not None:
             entry["state_change"] = getattr(
                 getattr(contract, "state_change", None), "value", ""
@@ -102,6 +166,14 @@ def compute_check_coverage(
                 getattr(p, "value", str(p))
                 for p in getattr(contract, "prerequisites", set()) or set()
             )
+        if not is_selected:
+            reasons = _not_selected_reasons_for(
+                check,
+                contracts=contracts,
+                scanners=scanners,
+            )
+            entry["not_selected_reasons"] = reasons
+            not_selected_reasons[check] = reasons
         checks[check] = entry
 
     return {
@@ -110,6 +182,7 @@ def compute_check_coverage(
         "selected_count": len(in_scope),
         "not_selected": not_selected,
         "not_selected_count": len(not_selected),
+        "not_selected_reasons": not_selected_reasons,
         "unknown_selected": unknown_selected,
         "coverage_status": status,
         "checks": checks,
