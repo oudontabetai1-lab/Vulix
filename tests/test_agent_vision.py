@@ -6,6 +6,15 @@ import pytest
 from wscan.llm_agent_browser import AgentBrowserScanner, decide_agent_vision
 
 
+@pytest.fixture(autouse=True)
+def _load_real_message_types():
+    # 偽の browser_use を差し込むと未読込のサブモジュールを import できないため、先に本物を読み込む。
+    try:
+        import browser_use.llm.messages  # noqa: F401
+    except ImportError:
+        pass
+
+
 @pytest.mark.parametrize('capabilities,expected', [(['vision'], True), (['completion'], False), (None, True), ({'error': 'unavailable'}, True)])
 def test_capability_decision(capabilities, expected):
     assert decide_agent_vision('auto', capabilities) is expected
