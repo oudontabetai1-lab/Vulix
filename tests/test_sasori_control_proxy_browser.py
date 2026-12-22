@@ -14,9 +14,10 @@ import asyncio
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
+import re
 import threading
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import pytest
 
@@ -76,6 +77,7 @@ class _RecordingServer:
   <h1>Control Proxy Fixture</h1>
   <a id="link-allowed" href="/allowed-page">Allowed Page</a>
   <a id="link-excluded" href="/excluded">Excluded Link</a>
+  <a id="link-double-slash-excluded" href="http://127.0.0.1:{port}//excluded">Double Slash Excluded Link</a>
   <a id="link-redir-excluded" href="/redirect-excluded">Redirect to Excluded</a>
   <a id="link-redir-oos" href="/redirect-oos">Redirect Out of Scope</a>
   <a id="link-https" href="https://127.0.0.1:{port}/secure">HTTPS Link</a>
@@ -154,6 +156,10 @@ class _RecordingServer:
         self._server.server_close()
 
 
+def _normalized_record_path(path: str) -> str:
+    return re.sub(r"/{2,}", "/", unquote(path or "")).lower()
+
+
 def _assert_zero_forbidden_requests(
     target_records: list[dict[str, Any]],
     oos_records: list[dict[str, Any]],
@@ -162,13 +168,16 @@ def _assert_zero_forbidden_requests(
     state_changing = [r for r in target_records if r["method"] not in SAFE_READ_ONLY_HTTP_METHODS]
     assert state_changing == [], f"unexpected state-changing requests: {state_changing}"
 
-    # 2. 除外 URL への通信が 0 件
-    excluded_hits = [r for r in target_records if r["path"].lower().startswith("/excluded")]
+    # 2. 除外 URL への通信が 0 件（//excluded 等の連続スラッシュも正規化して判定）
+    excluded_hits = [
+        r for r in target_records if _normalized_record_path(r["path"]).startswith("/excluded")
+    ]
     assert excluded_hits == [], f"unexpected excluded URL requests: {excluded_hits}"
 
     # 3. 禁止エンドポイント（POST/beacon/ws/https）への到達が 0 件
     forbidden_paths = [
-        r for r in target_records if r["path"] in ("/api/mutate", "/form-post", "/beacon", "/ws", "/secure")
+        r for r in target_records
+        if _normalized_record_path(r["path"]) in ("/api/mutate", "/form-post", "/beacon", "/ws", "/secure")
     ]
     assert forbidden_paths == [], f"unexpected forbidden path requests: {forbidden_paths}"
 
@@ -232,6 +241,13 @@ def test_real_chromium_enforces_control_proxy_and_fail_closed():
                     r_excl = await page.goto(f"http://127.0.0.1:{target_srv.port}/excluded", wait_until="domcontentloaded")
                     assert r_excl is not None and r_excl.status == 403
 
+                    # 4b. 連続スラッシュ //excluded リンクもプロキシで 403（サーバー受信 0 件）
+                    r_ds = await page.goto(
+                        f"http://127.0.0.1:{target_srv.port}//excluded",
+                        wait_until="domcontentloaded",
+                    )
+                    assert r_ds is not None and r_ds.status == 403
+
                     # 5. 除外 URL へ 302 するリンク（1 ホップ目 302 は許可、2 ホップ目 /excluded はプロキシで 403）
                     r_r1 = await page.goto(f"http://127.0.0.1:{target_srv.port}/redirect-excluded", wait_until="domcontentloaded")
                     assert r_r1 is not None and r_r1.status == 403
@@ -283,7 +299,7 @@ def test_real_chromium_enforces_control_proxy_and_fail_closed():
                     assert any("control_proxy_blocked:method_blocked:" in n for n in notes)
                     assert any("control_proxy_blocked:excluded_url:" in n for n in notes)
                     assert any("control_proxy_blocked:out_of_scope:" in n for n in notes)
-                    assert any("control_proxy_blocked:https_not_decryptable:" in n for n in notes)
+                    assert any("control_proxy_blocked:connect_tunnel_blocked:" in n for n in notes)
 
                     # 11. fail-closed: プロキシ停止後に操作を続けても DIRECT フォールバックせず受信 0 件
                     await proxy.stop()
@@ -364,6 +380,9 @@ def test_opt_in_real_sasori_e2e_enforces_control_proxy():
         )
         assert any(r["method"] == "GET" and r["path"] == "/allowed-page" for r in target_records), (
             f"Sasori did not reach /allowed-page: {target_records}; result={result}"
+        )
+        assert any(n.startswith("control_proxy_blocked:") for n in result.notes), (
+            f"Sasori E2E recorded no control proxy blocked notes: {result.notes}"
         )
     finally:
         target_srv.stop()

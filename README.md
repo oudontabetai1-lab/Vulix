@@ -70,7 +70,7 @@ Vulix のモジュール入口では `python -m vulix explore URL` を `scan` �
 `/app` の共通ワークスペースでは、同一 Assessment 内で **作業ビュー（観測 `observe` / 探索 `explore` / 検査 `inspect` / レビュー `review`）** と **支援方式（手動 `manual` / ルールベース `rule_based` / AI 支援 `ai_assisted`）** を独立して選択します。
 
 - **権限分離と非加算**: ビュー移動や支援方式の切替だけでは開始・再開・再送・権限変更は起きません。`features.exploration_only_profile`（既定 `false`、opt-in）を有効にした探索専用プロファイル（`exploration_only`）は許可範囲内の読取通信（`GET` / `HEAD` / `OPTIONS`）のみ許可し、状態変更・不明操作・能動スキャナ起動・自動ログイン（認証ブートストラップ）を境界で拒否します。
-- **探索 5 方式と LLM なし動作**: 探索開始面から **HTTP Crawler**・**決定論的 Browser Crawler**・**Sasori Browser Crawler**（現在は Phase 3a 制御プロキシ導入まで利用不可）・**LLM Browser Agent**・**手動観測** を個別または併用で開始・停止できます。手動観測のみなら対象への追加通信は 0 件で、LLM 無効時も決定論的な方式を利用できます。外部 Crawler バイナリは必須依存ではありません。
+- **探索 5 方式と LLM なし動作**: 探索開始面から **HTTP Crawler**・**決定論的 Browser Crawler**・**Sasori Browser Crawler**（`features.sasori_crawl` 有効時、導入済み Sasori・HTTP loopback 対象で利用可能。HTTPS 対象は TLS 復号未実装のため `https_target_unsupported`）・**LLM Browser Agent**・**手動観測** を個別または併用で開始・停止できます。手動観測のみなら対象への追加通信は 0 件で、LLM 無効時も決定論的な方式を利用できます。外部 Crawler バイナリは必須依存ではありません。
 - **常時受動観測と読取専用 Advisor**: 常時受動観測（`features.passive_observation`、既定 `false`）は追加通信なしの純粋受動記録です。Advisor パネル・コンテキストチャット・提案カード・通知はすべてローカル証跡の読取専用（対象通信ゼロ）であり、能動検査の開始は人間の明示操作として分離されています。
 - **既存 Normal / Agent / Hybrid 互換**: `hybrid` は新規ワークスペースの支援方式選択肢から外れていますが、従来の Normal / Agent / Hybrid の設定・履歴・出自・タブはそのまま維持され、ヘッダーの「旧モード移行」から非破壊のプレビュー・表示状態のみ適用・切り戻しが可能です。
 
@@ -525,6 +525,10 @@ python3 main.py scan URL [URL ...] [options]
 
 > **実行時リダイレクトのスコープ検証と除外優先**
 > HTTP クライアント経由のリダイレクト（Location ヘッダによる追従）は、送信直前の各 hop ごとに宛先がターゲット・アクセス・ログイン等の許可スコープ内にあるかを実行時に厳格に検証し、スコープ外宛先への通信流出を自動遮断します。また、`exclude_urls`（`--exclude-urls-file`）による除外設定は `allow_external` や許可スコープよりも常に優先され、除外対象へのリダイレクトは安全側に倒して即座にブロックされます。
+>
+> **クエリ形式の除外指定の制限**: 既存の `is_url_excluded` 仕様では、`/` で始まるパス形式の除外パターンは URL のクエリ文字列を比較に使わず、URL のパスクエリで比較します。そのため `/i?action=logout` のようなパス形式のクエリ付き指定は除外として一致せず、効きません。パス部分だけの `/i` を指定するか、クエリを含む完全 URL 形式で指定してください。また、明示ポートを省いた正規形 URL と `:80` 明示指定のように表記が異なる完全 URL は一致しないことがあります。
+>
+> **Sasori Browser Crawler の制御プロキシ制限**: HTTP（および遮断対象の CONNECT / HTTPS）はローカル制御プロキシを経由して判定・遮断されますが、WebRTC の STUN/TURN が使う UDP は HTTP プロキシを通らないため制御プロキシでは止められません。固定コミットの Sasori（`browser.ts`）は Chromium の追加フラグを設定しないため、Sasori 側の設定でも WebRTC UDP を無効化できません。WebRTC を禁止する場合は Chromium のポリシー/起動フラグやネットワーク境界側で別途制限してください。
 > 通常スキャンでは、内蔵ブラウザ（Playwright）の遷移・ポップアップ・iframe・フォーム送信・fetch/XHR も同じ判定を送信前に通り、スコープ外宛先は送られずに止まります。ただしブラウザが内部で追うリダイレクト（30x）の転送先は判定できません（HTTP クライアント側は各 hop を判定します）。CDN などスコープ外の静的資産（script・CSS・画像・フォント等）の GET は受動的な読み込みとして通します（除外設定に一致するものは止めます）。ログイン処理中は、ログインしているブラウザだけ判定を止めます（SSO の認証サーバーへの遷移を壊さないため）。止めた宛先は理由・送信元の操作・送信元（httpx/Playwright）とともに `scope_blocks.jsonl` とレポートの観測性セクション（`scope_guard_blocked`）に残ります。
 
 検査制御・出力:

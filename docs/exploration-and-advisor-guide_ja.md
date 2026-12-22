@@ -47,6 +47,7 @@ Vulix では、**観測・探索・検査・レビュー** の 4 つの作業ビ
 - **手動観測の追加通信ゼロと排他**: `manual_observation` のみを選択した場合、Vulix から対象サイトへの追加リクエストは厳密に 0 件です。手動観測の受信元を別 Assessment が使用中の場合は HTTP 409 で理由を返し、確認トークンは消費しません。
 - **LLM なしで動く方式**: `llm.provider: none` や `llm.send_policy: disabled` の環境でも、`http_crawler`、`browser_crawler`、`sasori_crawler`（導入・フラグ有効時）、`manual_observation` はそのまま利用できます。利用不可な方式（例: `llm_browser_agent` や未導入時の `sasori_crawler`）には理由が表示されます（`browser.sasori_dir` のパスは UI に表示しません）。
 - **状態変更・不明操作の除外**: `http_crawler` / `browser_crawler` / `sasori_crawler` / `llm_browser_agent` のいずれも、POST/PUT/PATCH/DELETE・リクエスト本文付き送信・WebSocket・スコープ外リダイレクト・サインアウト系リンク・破壊的または状態変更有無が不明な操作を境界で遮断します。なお `sasori_crawler` は TLS 復号が未実装のため、HTTPS の対象（`https://`）は `https_target_unsupported` で利用不可とし、実行中の `CONNECT` / `https://` 通信も制御プロキシで fail-closed に遮断します。
+- **Sasori 制御プロキシの既知制限（WebRTC UDP・クエリ除外）**: `sasori_crawler` の HTTP 通信（および遮断対象の CONNECT / HTTPS）はローカル制御プロキシを通りますが、WebRTC の STUN/TURN が使う UDP は HTTP プロキシを経由しないため遮断できません。固定コミットの Sasori（`src/browser/browser.ts`）は Chromium の追加起動フラグを設定しないため、Sasori 側設定でも WebRTC UDP を停止することはできません。また、除外 URL の既存仕様 `is_url_excluded` では `/` で始まるパス形式パターンは URL のクエリ文字列を比較しないため、`/i?action=logout` のようなクエリ形式指定は効きません（パス部分のみ指定するか、クエリを含む完全 URL 形式で指定してください。`:80` など明示ポート付き完全 URL が正規形 URL に一致しない場合もあります）。
 
 ### 認証済みセッションの選択と失効時の引継ぎ
 

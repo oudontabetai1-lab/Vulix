@@ -8,12 +8,15 @@ Sasori が起動する Chromium の全ブラウザ通信（``--proxy-server`` + 
   無効化することでリクエスト境界の曖昧さとパーサ複雑性を避け、毎リクエストで確実に判定する。
 - TLS 復号（MITM）は範囲外のため、``CONNECT`` および ``https://`` は fail-closed で 403 遮断する。
 - リダイレクト（3xx）はプロキシ側で追跡せずそのままブラウザへ返し、次ホップも再判定させる。
-- 認証情報（Cookie / ヘッダ）の注入は行わない。
+- 認証情報（Cookie / ヘッダ）の注入・持ち越しは行わない（``httpx`` の cookie jar は無効化）。
+- リクエスト全体期限・応答サイズ上限・遮断ログ件数上限を設け、停止時は実行中ハンドラを即座に
+  キャンセルして SSE 等のストリーミング応答でも ``stop()`` が確実に復帰するようにする。
 """
 from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+import http.cookiejar
 import posixpath
 import re
 from typing import Any, Callable, Mapping, Optional, Sequence
@@ -27,10 +30,14 @@ from .runtime_scope_guard import ScopePolicy, evaluate_scope
 from .url_scope import redact_url
 
 _HTTP_TOKEN_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$")
+_MULTI_SLASH_RE = re.compile(r"/{2,}")
 _MAX_REQUEST_LINE_BYTES = 8 * 1024
 _MAX_HEADER_BYTES = 64 * 1024
 _MAX_HEADER_COUNT = 200
 _MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024  # 10 MiB (scan mode with body allowed)
+_DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MiB
+_DEFAULT_MAX_REQUEST_DURATION_SECONDS = 30.0
+_DEFAULT_MAX_NOTES = 200
 _CLIENT_READ_TIMEOUT_SECONDS = 15.0
 
 _HOP_BY_HOP_HEADERS: frozenset[str] = frozenset({
@@ -49,6 +56,10 @@ _RESPONSE_STRIP_HEADERS: frozenset[str] = _HOP_BY_HOP_HEADERS | frozenset({
     "content-encoding",
     "content-length",
 })
+
+
+class _ResponseTooLargeError(Exception):
+    """上流レスポンスが許容サイズ上限を超過したときに送出する内部例外。"""
 
 
 @dataclass(frozen=True)
@@ -108,6 +119,20 @@ def _iter_headers(
     return [(str(k).strip().lower(), str(v).strip()) for k, v in headers]
 
 
+def _is_ascii_digits(value: str) -> bool:
+    return bool(value) and value.isascii() and value.isdigit()
+
+
+def _parse_ascii_nonneg_int(value: str) -> Optional[int]:
+    """ASCII 数字列だけを非負整数へ変換する（非 ASCII・桁長超過は ``None``）。"""
+    if not _is_ascii_digits(value):
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
 def _normalize_path(path: str) -> str:
     raw = path or "/"
     trailing = raw.endswith("/") and raw != "/"
@@ -119,10 +144,15 @@ def _normalize_path(path: str) -> str:
     return norm
 
 
-def _candidate_urls_for_matching(url: str) -> tuple[str, ...]:
-    """raw・ドットセグメント正規化・URL デコード（最大 2 段）の候補 URL 群を返す。
+def _collapse_slashes_and_normalize(path: str) -> str:
+    collapsed = _MULTI_SLASH_RE.sub("/", path or "/")
+    return _normalize_path(collapsed)
 
-    大小文字や ``%6c`` / ``%2e%2e`` などのパーセントエンコード差分で
+
+def _candidate_urls_for_matching(url: str) -> tuple[str, ...]:
+    """raw・ドットセグメント正規化・連続スラッシュ畳み込み・URL デコード（最大 2 段）の候補 URL 群を返す。
+
+    大小文字や ``//logout``・``/%2Flogout``・``%6c``・``%2e%2e`` などの差分で
     ``exclude_urls`` やパス制限をすり抜けるのを防ぐ。
     """
     parsed = urlsplit(url)
@@ -138,8 +168,14 @@ def _candidate_urls_for_matching(url: str) -> tuple[str, ...]:
         if built not in candidates:
             candidates.append(built)
 
-    _add(raw_path, query)
-    _add(_normalize_path(raw_path), query)
+    def _add_path_variants(p: str, q: str) -> None:
+        _add(p, q)
+        norm = _normalize_path(p)
+        _add(norm, q)
+        _add(_MULTI_SLASH_RE.sub("/", norm), q)
+        _add(_collapse_slashes_and_normalize(p), q)
+
+    _add_path_variants(raw_path, query)
 
     decoded_path = raw_path
     decoded_query = query
@@ -150,8 +186,7 @@ def _candidate_urls_for_matching(url: str) -> tuple[str, ...]:
             break
         decoded_path = next_path
         decoded_query = next_query
-        _add(decoded_path, decoded_query)
-        _add(_normalize_path(decoded_path), decoded_query)
+        _add_path_variants(decoded_path, decoded_query)
 
     return tuple(candidates)
 
@@ -174,8 +209,8 @@ def _matches_origin_and_path(candidate_url: str, scope_url: str, *, origin_only:
         return False
     if origin_only:
         return True
-    cand_path = _normalize_path(urlsplit(candidate_url).path or "/")
-    scope_path = _normalize_path(urlsplit(scope_url).path or "/")
+    cand_path = _collapse_slashes_and_normalize(urlsplit(candidate_url).path or "/")
+    scope_path = _collapse_slashes_and_normalize(urlsplit(scope_url).path or "/")
     return url_scope.path_within(cand_path, scope_path)
 
 
@@ -204,6 +239,15 @@ def _is_in_scope_all(candidates: Sequence[str], policy: ControlProxyPolicy) -> b
     return True
 
 
+def _connect_reason_code(target: str) -> str:
+    """CONNECT 宛先のポートに応じて理由コードを分ける（:443 は HTTPS 復号不可、その他はトンネル遮断）。"""
+    raw = str(target or "").strip()
+    _host, sep, port = raw.rpartition(":")
+    if sep and port == "443":
+        return "https_not_decryptable"
+    return "connect_tunnel_blocked"
+
+
 def decide(
     method: str,
     url: str,
@@ -220,7 +264,7 @@ def decide(
     method_upper = raw_method.upper()
 
     if method_upper == "CONNECT":
-        return False, "https_not_decryptable"
+        return False, _connect_reason_code(url)
 
     raw_url = str(url or "")
     if not raw_url or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in raw_url) or "\\" in raw_url:
@@ -268,9 +312,9 @@ def decide(
             if k == "transfer-encoding":
                 return False, "request_body_blocked"
             if k == "content-length":
-                if not v.isdigit():
+                val = _parse_ascii_nonneg_int(v)
+                if val is None:
                     return False, "malformed_request"
-                val = int(v)
                 if val > 0:
                     return False, "request_body_blocked"
                 content_lengths.append(val)
@@ -325,6 +369,13 @@ def _build_plain_response(status_code: int, body_text: str) -> bytes:
     return header + body
 
 
+def _make_no_cookie_jar() -> http.cookiejar.CookieJar:
+    """Set-Cookie を一切保存・再送しない CookieJar を返す（プロキシによる認証持ち越し防止）。"""
+    return http.cookiejar.CookieJar(
+        policy=http.cookiejar.DefaultCookiePolicy(allowed_domains=[])
+    )
+
+
 class SasoriControlProxy:
     """127.0.0.1 エフェメラルポートで待ち受ける asyncio HTTP 制御プロキシ。
 
@@ -338,6 +389,9 @@ class SasoriControlProxy:
         *,
         host: str = "127.0.0.1",
         upstream_timeout: float = 15.0,
+        max_request_duration: float = _DEFAULT_MAX_REQUEST_DURATION_SECONDS,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+        max_notes: int = _DEFAULT_MAX_NOTES,
         client_read_timeout: float = _CLIENT_READ_TIMEOUT_SECONDS,
         on_note: Optional[Callable[[str], None]] = None,
     ) -> None:
@@ -345,11 +399,15 @@ class SasoriControlProxy:
         self.host = host
         self.port: int = 0
         self.upstream_timeout = max(0.5, float(upstream_timeout))
+        self.max_request_duration = max(0.2, float(max_request_duration))
+        self.max_response_bytes = max(1, int(max_response_bytes))
+        self.max_notes = max(1, int(max_notes))
         self.client_read_timeout = max(0.5, float(client_read_timeout))
         self._on_note = on_note
 
         self._server: Optional[asyncio.AbstractServer] = None
         self._serve_task: Optional[asyncio.Task[Any]] = None
+        self._handlers: set[asyncio.Task[Any]] = set()
         self._http_client: Optional[httpx.AsyncClient] = None
         self._stopping: bool = False
         self._failed: bool = False
@@ -360,9 +418,13 @@ class SasoriControlProxy:
         self.blocked_counts: dict[str, int] = {}
         self.upstream_error_count: int = 0
         self._notes: list[str] = []
+        self._suppressed_notes: int = 0
 
     def _record_note(self, note: str) -> None:
-        self._notes.append(note)
+        if len(self._notes) < self.max_notes:
+            self._notes.append(note)
+        else:
+            self._suppressed_notes += 1
         if callable(self._on_note):
             try:
                 self._on_note(note)
@@ -374,14 +436,17 @@ class SasoriControlProxy:
         safe_url = redact_url(target_url) if target_url else "<unknown>"
         self._record_note(f"control_proxy_blocked:{reason_code}:{safe_url}")
 
-    def _record_upstream_error(self, exc: Exception, target_url: str) -> None:
+    def _record_upstream_error(self, label: str, target_url: str) -> None:
         self.upstream_error_count += 1
         safe_url = redact_url(target_url) if target_url else "<unknown>"
-        self._record_note(f"control_proxy_upstream_error:{type(exc).__name__}:{safe_url}")
+        self._record_note(f"control_proxy_upstream_error:{label}:{safe_url}")
 
     def wave_errors(self) -> list[str]:
-        """記録済みの遮断・上流エラーログ（URL 秘匿済み）のコピーを返す。"""
-        return list(self._notes)
+        """記録済みの遮断・上流エラーログ（URL 秘匿済み・件数上限付き）のコピーを返す。"""
+        out = list(self._notes)
+        if self._suppressed_notes > 0:
+            out.append(f"control_proxy_notes_truncated:{self._suppressed_notes}")
+        return out
 
     def is_alive(self) -> bool:
         """プロキシが正常稼働中か。停止済み・異常終了・serve_task 終了時は False。"""
@@ -408,6 +473,7 @@ class SasoriControlProxy:
             follow_redirects=False,
             trust_env=False,
             timeout=self.upstream_timeout,
+            cookies=_make_no_cookie_jar(),
         )
         self._server = await asyncio.start_server(
             self._handle_client,
@@ -444,13 +510,41 @@ class SasoriControlProxy:
         self._record_note(f"control_proxy_failed:{reason}")
         self.failed_event.set()
 
+    def force_close_sync(self) -> None:
+        """二重キャンセル等で await できない経路向けの同期クローズ。"""
+        self._stopping = True
+        server = self._server
+        self._server = None
+        if server is not None:
+            try:
+                server.close()
+            except Exception:
+                pass
+        for handler in list(self._handlers):
+            if not handler.done():
+                handler.cancel()
+        task = self._serve_task
+        self._serve_task = None
+        if task is not None and not task.done():
+            task.cancel()
+        self.port = 0
+
     async def stop(self) -> None:
-        """プロキシを安全に停止し、ソケットと HTTP クライアントを閉じる。"""
+        """プロキシを安全に停止し、実行中ハンドラ・ソケット・HTTP クライアントを閉じる。"""
         self._stopping = True
         server = self._server
         self._server = None
         if server is not None:
             server.close()
+
+        # Python 3.12+ の wait_closed() は実行中ハンドラ終了まで待つため、
+        # SSE 等のストリーミング応答中ハンドラを待つ前に必ずキャンセルする。
+        handlers = [h for h in list(self._handlers) if not h.done()]
+        for handler in handlers:
+            handler.cancel()
+        if handlers:
+            await asyncio.gather(*handlers, return_exceptions=True)
+
         task = self._serve_task
         self._serve_task = None
         if task is not None and not task.done():
@@ -459,16 +553,18 @@ class SasoriControlProxy:
                 await task
             except (asyncio.CancelledError, Exception):
                 pass
-        if server is not None:
-            try:
-                await server.wait_closed()
-            except Exception:
-                pass
+
         client = self._http_client
         self._http_client = None
         if client is not None:
             try:
                 await client.aclose()
+            except Exception:
+                pass
+
+        if server is not None:
+            try:
+                await server.wait_closed()
             except Exception:
                 pass
         self.port = 0
@@ -528,9 +624,10 @@ class SasoriControlProxy:
         content_length = 0
         for name, value in headers:
             if name.lower() == "content-length":
-                if not value.isdigit():
+                parsed_length = _parse_ascii_nonneg_int(value)
+                if parsed_length is None:
                     raise ValueError("invalid_content_length")
-                content_length = int(value)
+                content_length = parsed_length
                 break
         if content_length <= 0:
             return b""
@@ -541,12 +638,47 @@ class SasoriControlProxy:
             timeout=self.client_read_timeout,
         )
 
+    async def _forward_upstream(
+        self,
+        client: httpx.AsyncClient,
+        method: str,
+        target: str,
+        forward_headers: list[tuple[str, str]],
+        body: bytes,
+    ) -> tuple[int, str, list[tuple[str, str]], bytes]:
+        """上流へ転送し、全体期限と応答サイズ上限を守ってステータス・ヘッダ・本文を返す。"""
+        async with asyncio.timeout(self.max_request_duration):
+            async with client.stream(
+                method=method,
+                url=target,
+                headers=forward_headers,
+                content=body if body else None,
+            ) as resp:
+                chunks: list[bytes] = []
+                total = 0
+                if method != "HEAD":
+                    async for chunk in resp.aiter_bytes():
+                        total += len(chunk)
+                        if total > self.max_response_bytes:
+                            raise _ResponseTooLargeError("response_too_large")
+                        chunks.append(chunk)
+                return (
+                    resp.status_code,
+                    resp.reason_phrase or _status_phrase(resp.status_code),
+                    list(resp.headers.multi_items()),
+                    b"".join(chunks),
+                )
+
     async def _handle_client(
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
         # 1 接続 1 リクエスト（Connection: close）: 完了後に必ずソケットを閉じる。
+        cur_task = asyncio.current_task()
+        if cur_task is not None:
+            self._handlers.add(cur_task)
+            cur_task.add_done_callback(self._handlers.discard)
         try:
             try:
                 head = await self._read_request_head(reader)
@@ -561,7 +693,10 @@ class SasoriControlProxy:
                 return
 
             method, target, _version, headers = head
-            allowed, reason_code = decide(method, target, headers, self.policy)
+            try:
+                allowed, reason_code = decide(method, target, headers, self.policy)
+            except Exception:
+                allowed, reason_code = False, "malformed_request"
             if not allowed:
                 self._record_blocked(reason_code, target)
                 writer.write(
@@ -582,11 +717,13 @@ class SasoriControlProxy:
                     await writer.drain()
                     return
 
+            # br/zstd デコーダ未導入環境で圧縮バイトを誤転送しないよう Accept-Encoding を identity に固定
             forward_headers = [
                 (k, v)
                 for k, v in headers
-                if k.lower() not in _HOP_BY_HOP_HEADERS and k.lower() != "host"
+                if k.lower() not in _HOP_BY_HOP_HEADERS and k.lower() not in ("host", "accept-encoding")
             ]
+            forward_headers.append(("Accept-Encoding", "identity"))
             forward_headers.append(("Connection", "close"))
 
             client = self._http_client
@@ -596,23 +733,32 @@ class SasoriControlProxy:
                 return
 
             try:
-                resp = await client.request(
-                    method=method.upper(),
-                    url=target,
-                    headers=forward_headers,
-                    content=body if body else None,
+                status_code, reason_phrase, resp_headers, resp_body = await self._forward_upstream(
+                    client,
+                    method.upper(),
+                    target,
+                    forward_headers,
+                    body,
                 )
+            except _ResponseTooLargeError:
+                self._record_upstream_error("response_too_large", target)
+                writer.write(_build_plain_response(502, "Upstream response exceeded size limit"))
+                await writer.drain()
+                return
+            except asyncio.TimeoutError:
+                self._record_upstream_error("request_deadline_exceeded", target)
+                writer.write(_build_plain_response(502, "Upstream request timed out"))
+                await writer.drain()
+                return
             except Exception as exc:
-                self._record_upstream_error(exc, target)
+                self._record_upstream_error(type(exc).__name__, target)
                 writer.write(_build_plain_response(502, "Upstream request failed"))
                 await writer.drain()
                 return
 
             self.allowed_count += 1
-            resp_body = resp.content
-            reason_phrase = resp.reason_phrase or _status_phrase(resp.status_code)
-            lines = [f"HTTP/1.1 {resp.status_code} {reason_phrase}"]
-            for hk, hv in resp.headers.multi_items():
+            lines = [f"HTTP/1.1 {status_code} {reason_phrase}"]
+            for hk, hv in resp_headers:
                 if hk.lower() in _RESPONSE_STRIP_HEADERS:
                     continue
                 safe_hk = hk.replace("\r", "").replace("\n", "")
@@ -630,7 +776,7 @@ class SasoriControlProxy:
         finally:
             try:
                 writer.close()
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
             except Exception:
                 pass
 

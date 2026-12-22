@@ -590,6 +590,9 @@ class WorkspaceExplorationManager:
                     "started_at": now,
                     "stopped_at": None,
                     "observed_count": 0,
+                    "completeness": "",
+                    "completeness_reasons": [],
+                    "notes": [],
                     "last_reason": "手動観測（受動記録のみ・追加通信なし）" if mid == "manual_observation" else "実行中",
                 })
 
