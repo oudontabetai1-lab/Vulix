@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 import main
 import wscan.monitor as monitor_mod
+from wscan import url_scope
 from wscan.monitor import MonitorServer
 from wscan.notification import NotificationManager
 
@@ -333,3 +334,64 @@ def test_notification_bodies_redact_url_credentials(monkeypatch):
         for secret in ("dummy-user-xyz", "dummy-pw-xyz", "dummy-token-xyz", "dummy-frag-xyz"):
             assert secret not in body
         assert "fixture.test/app/" in body and "page=2" in body
+
+
+def _bodies(text):
+    """指摘ごと（証拠・ペイロード）と完了通知（理由）の本文を JSON 文字列で返す。"""
+    from types import SimpleNamespace
+
+    finding = SimpleNamespace(
+        severity="high", check_type="xss", url="http://fixture.test/", field_name="q",
+        evidence=text, payload=text, cvss_score=0.0,
+    )
+    return [
+        json.dumps(NotificationManager._build_finding_payload(finding, "http://fixture.test/"),
+                   ensure_ascii=False),
+        json.dumps(NotificationManager._build_complete_payload(
+            {}, "http://fixture.test/", "", "", status="incomplete", status_reason=text,
+        ), ensure_ascii=False),
+    ]
+
+
+@pytest.mark.parametrize("sep", ['"', "'", "<", ">", "\n", "\r\n", "日本語", " ", "。"])
+@pytest.mark.parametrize("template", [
+    "x http://user:zzA{sep}zzB@h.test/p end",
+    "x http://zzA{sep}zzB@h.test end",
+    "x http://h.test/?token=zzA{sep}zzB end",
+    "x http://h.test/?q=1{sep}&token=zzA{sep}zzB",
+    "x http://h.test/?q=a{sep}b#access_token=zzA{sep}zzB",
+    "x http://h.test/a{sep}b?password=zzA{sep}zzB",
+    "http://a.test/ と{sep}http://u:zzA@b.test/ と http://c.test/?api_key=zzB{sep}",
+    "http://a.test/?token=zzA{sep}http://u:zzB@b.test/",
+    "http://a.test/?token={sep}http://zzA.test/zzB",
+])
+def test_free_text_never_leaks_url_secrets(sep, template):
+    for body in _bodies(template.format(sep=sep)):
+        assert "zzA" not in body and "zzB" not in body, body
+
+
+@pytest.mark.parametrize("password", ["zzA/zzB", "zzA?zzB", "zzA#zzB", "zzA/ zzB", "zzA?\nzzB"])
+def test_free_text_redacts_unencoded_password_delimiters(password):
+    for body in _bodies(f"x http://user:{password}@h.test/ end"):
+        assert "zzA" not in body and "zzB" not in body, body
+
+
+def test_free_text_redacts_registered_secrets():
+    url_scope.register_secret_values([("auth_password", PASSWORD)])
+    try:
+        for body in _bodies(f"login failed for {PASSWORD}"):
+            assert PASSWORD not in body
+    finally:
+        url_scope.clear_secret_values()
+
+
+@pytest.mark.parametrize("text", [
+    "<script>alert(1)</script>",
+    "\"><img src=x onerror=alert('xss')>",
+    "反射を確認: <svg onload=alert(1)> at http://h.test:8080/p?q=<s>&page=2\n次の行 'quoted'",
+    "http://h.test:8080/a?email=user@example.test を確認",
+])
+def test_free_text_without_secrets_stays_readable(text):
+    from wscan.notification import _safe_text
+
+    assert _safe_text(text) == text

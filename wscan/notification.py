@@ -23,7 +23,7 @@ import re
 import time
 from typing import TYPE_CHECKING
 
-from wscan.url_scope import redact_url
+from wscan.url_scope import redact_kv_values, redact_secret_values, redact_url
 
 if TYPE_CHECKING:
     from wscan.scanners.base import Finding
@@ -54,7 +54,9 @@ _SEVERITY_EMOJI: dict[str, str] = {
 }
 
 
-_RE_EMBEDDED_URL = re.compile(r"""[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s"'`<>]+""")
+# userinfo は引用符・空白・改行が混じっても "@" まで落とす。2 つ目は password に / ? # がある形
+# （"host:8080/..." の port は除く）。
+_RE_USERINFO = re.compile(r"://(?:[^/?#]*|[^/?#\s:]*:(?!\d+[/?#])[\s\S]*)@")
 
 
 def _safe_url(url: str) -> str:
@@ -63,8 +65,24 @@ def _safe_url(url: str) -> str:
 
 
 def _safe_text(text: str) -> str:
-    """自由文（証拠・理由など）に含まれる URL を 1 つずつ伏せる。"""
-    return _RE_EMBEDDED_URL.sub(lambda m: _safe_url(m.group(0)), text or "")
+    """自由文（証拠・ペイロード・理由など）の登録済み資格情報と、文中の URL の秘密を伏せる。
+
+    URL の終わりは推測しない（引用符や改行で切ると残りが漏れる）。最初の "://" 以降をまとめて扱い、
+    秘密系 key の値は次の "&" か文末まで伏せる（多めに伏せる側に倒す）。
+    """
+    text = redact_secret_values(text or "")
+    start = text.find("://")
+    if start < 0:
+        return text
+    head, tail = text[:start], _RE_USERINFO.sub("://", text[start:])
+    query = re.search(r"[?#]", tail)
+    if query:
+        rest = tail[query.end():]
+        flat = rest.replace("\r", " ").replace("\n", " ")  # 値が改行をまたいでも伏せる
+        masked = redact_kv_values(flat)
+        if masked != flat:
+            tail = tail[:query.end()] + masked
+    return head + tail
 
 
 class NotificationManager:
@@ -151,11 +169,12 @@ class NotificationManager:
         evidence = _safe_text(finding.evidence)[:200]
         payload_str = _safe_text(finding.payload)[:120]
         cvss = getattr(finding, "cvss_score", 0.0)
+        field_name = _safe_text(finding.field_name)
 
         text = f"{emoji} *{severity.upper()} — {check}* on `{short_url}`"
         details = []
-        if finding.field_name:
-            details.append(f"*フィールド*: `{finding.field_name}`")
+        if field_name:
+            details.append(f"*フィールド*: `{field_name}`")
         if evidence:
             details.append(f"*証拠*: {evidence}")
         if payload_str:
@@ -182,7 +201,7 @@ class NotificationManager:
             "severity":   severity,
             "check_type": finding.check_type,
             "url":        url,
-            "field_name": finding.field_name,
+            "field_name": field_name,
             "evidence":   evidence,
             "payload":    payload_str,
             "cvss_score": cvss,
