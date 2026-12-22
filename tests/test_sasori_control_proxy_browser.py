@@ -299,7 +299,7 @@ def test_real_chromium_enforces_control_proxy_and_fail_closed():
                     assert any("control_proxy_blocked:method_blocked:" in n for n in notes)
                     assert any("control_proxy_blocked:excluded_url:" in n for n in notes)
                     assert any("control_proxy_blocked:out_of_scope:" in n for n in notes)
-                    assert any("control_proxy_blocked:connect_tunnel_blocked:" in n for n in notes)
+                    assert any("control_proxy_blocked:https_not_decryptable:" in n for n in notes)
 
                     # 11. fail-closed: プロキシ停止後に操作を続けても DIRECT フォールバックせず受信 0 件
                     await proxy.stop()

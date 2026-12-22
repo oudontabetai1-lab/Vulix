@@ -385,7 +385,7 @@ features:
   # 無効または未設定のまま exploration_only / advisor を要求すると安全側に拒否される。
   exploration_only_profile: false
 
-  # OWASP Sasori 決定論的ブラウザクローラ Provider（既定: false、Phase 2 は loopback 限定）。
+  # OWASP Sasori 決定論的ブラウザクローラ Provider（既定: false、Phase 2 は HTTP loopback 限定、HTTPS 対象は TLS 復号未実装のため利用不可）。
   sasori_crawl: false
 
   # 以下は CLI フラグで制御する運用機能（設定ファイルでは管理しない）:

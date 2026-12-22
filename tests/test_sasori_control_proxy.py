@@ -6,12 +6,20 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import gzip
+import urllib.request
+from email.message import Message
 
+import pytest
+
+import wscan.sasori_control_proxy as proxy_mod
 from wscan.crawler_provider import CrawlerProviderState
 from wscan.permission_boundary import SAFE_READ_ONLY_HTTP_METHODS
 from wscan.sasori_control_proxy import (
     ControlProxyPolicy,
     SasoriControlProxy,
+    _make_no_cookie_jar,
     _matches_origin_and_path,
     decide,
 )
@@ -135,10 +143,10 @@ def test_decide_methods_upgrade_body_connect_and_malformed():
     for m in ("POST", "PUT", "PATCH", "DELETE", "TRACE", "PROPFIND"):
         assert decide(m, "http://127.0.0.1:3000/page", {}, policy) == (False, "method_blocked")
 
-    # CONNECT / HTTPS（:443 は HTTPS 復号不可、その他ポートはトンネル遮断）
+    # CONNECT / HTTPS（宛先ポートに関わらず TLS 復号非対応のトンネルとして遮断）
     assert decide("CONNECT", "127.0.0.1:443", {}, policy) == (False, "https_not_decryptable")
-    assert decide("CONNECT", "127.0.0.1:8443", {}, policy) == (False, "connect_tunnel_blocked")
-    assert decide("CONNECT", "127.0.0.1:80", {}, policy) == (False, "connect_tunnel_blocked")
+    assert decide("CONNECT", "127.0.0.1:8443", {}, policy) == (False, "https_not_decryptable")
+    assert decide("CONNECT", "127.0.0.1:80", {}, policy) == (False, "https_not_decryptable")
     assert decide("GET", "https://127.0.0.1:3000/page", {}, policy) == (False, "https_not_decryptable")
 
     # Upgrade ヘッダ
@@ -296,3 +304,286 @@ def test_scan_engine_sasori_method_policy_follows_allow_state_changing_probes(mo
         assert kw["scope_policy"].target_urls == ("http://127.0.0.1:8000",)
         assert kw["scope_policy"].access_urls == ("http://127.0.0.1:8000/extra",)
         assert kw["scope_policy"].exclude_urls == ("/logout",)
+
+
+def test_decide_blocks_dot_segments_for_excluded_urls_fail_closed():
+    """F1: 除外 URL へ解釈し得るドットセグメント・matrix パラメータ付きパスを fail-closed に遮断する。"""
+    for exclude_urls in (("/admin/delete",), ("http://127.0.0.1:3000/admin/delete",)):
+        policy = _readonly_policy(exclude_urls=exclude_urls)
+        for suffix in (
+            "/admin//../delete",
+            "/admin/%2F../delete",
+            "/admin/x/..;/delete",
+            "/admin//%2e%2e/delete",
+        ):
+            url = f"http://127.0.0.1:3000{suffix}"
+            assert decide("GET", url, {}, policy) == (False, "dot_segment_blocked"), (
+                f"expected dot_segment_blocked for {exclude_urls}: {url}"
+            )
+
+        # matrix パラメータを落とすと除外 URL に一致する形も遮断する。
+        assert decide("GET", "http://127.0.0.1:3000/admin;x/delete", {}, policy) == (
+            False,
+            "excluded_url",
+        )
+        assert decide("GET", "http://127.0.0.1:3000/allowed", {}, policy) == (True, "allowed")
+
+
+def test_handle_client_forwards_double_gzip_raw_without_decompression():
+    """F2: 二重 gzip 応答を展開せず素通しし、Content-Encoding を保持・上限は回線バイト数で判定する。"""
+    plain = b"A" * 4096
+    double_gzip = gzip.compress(gzip.compress(plain))
+    assert len(double_gzip) < len(plain)
+
+    calls: dict[str, object] = {}
+
+    class _Headers:
+        def multi_items(self):
+            return [
+                ("Content-Encoding", "gzip"),
+                ("Content-Length", str(len(double_gzip))),
+                ("X-Upstream", "kept"),
+            ]
+
+    class _StreamResponse:
+        status_code = 200
+        reason_phrase = "OK"
+        headers = _Headers()
+
+        async def aiter_raw(self):
+            calls["aiter_raw"] = True
+            midpoint = len(double_gzip) // 2
+            yield double_gzip[:midpoint]
+            yield double_gzip[midpoint:]
+
+        async def aiter_bytes(self):
+            calls["aiter_bytes"] = True
+            raise AssertionError("proxy must not decompress upstream bodies")
+
+    class _FakeClient:
+        def stream(self, **kwargs):
+            calls["forward_headers"] = list(kwargs.get("headers") or [])
+
+            @contextlib.asynccontextmanager
+            async def _cm():
+                yield _StreamResponse()
+
+            return _cm()
+
+    class _Transport:
+        def abort(self):
+            pass
+
+    class _Writer:
+        def __init__(self):
+            self.data = bytearray()
+            self.transport = _Transport()
+
+        def write(self, data):
+            self.data.extend(data)
+
+        async def drain(self):
+            pass
+
+        def close(self):
+            pass
+
+        async def wait_closed(self):
+            pass
+
+    async def _run():
+        proxy = SasoriControlProxy(_readonly_policy())
+        proxy._http_client = _FakeClient()
+        reader = asyncio.StreamReader()
+        reader.feed_data(
+            b"GET http://127.0.0.1:3000/data HTTP/1.1\r\n"
+            b"Host: 127.0.0.1:3000\r\n"
+            b"Accept-Encoding: gzip\r\n\r\n"
+        )
+        reader.feed_eof()
+        writer = _Writer()
+        await proxy._handle_client(reader, writer)
+        return bytes(writer.data), proxy
+
+    response, proxy = asyncio.run(_run())
+    head, sep, body = response.partition(b"\r\n\r\n")
+    assert sep
+    assert body == double_gzip
+    assert gzip.decompress(gzip.decompress(body)) == plain
+    head_lower = head.lower()
+    assert b"content-encoding: gzip" in head_lower
+    assert f"content-length: {len(double_gzip)}".encode("ascii") in head_lower
+    assert calls.get("aiter_raw") is True
+    assert "aiter_bytes" not in calls
+    forwarded = {k.lower(): v for k, v in calls["forward_headers"]}
+    assert forwarded["accept-encoding"] == "identity"
+    assert proxy.allowed_count == 1
+
+    # 上限は展開後ではなく回線上の圧縮バイト数へかかり、超過時は展開前に拒否する。
+    async def _over_limit():
+        proxy2 = SasoriControlProxy(_readonly_policy(), max_response_bytes=len(double_gzip) - 1)
+        with pytest.raises(proxy_mod._ResponseTooLargeError):
+            await proxy2._forward_upstream(
+                _FakeClient(),
+                "GET",
+                "http://127.0.0.1:3000/data",
+                [],
+                b"",
+            )
+
+    asyncio.run(_over_limit())
+
+
+def test_make_no_cookie_jar_never_stores_or_sends_cookies():
+    """L3: Set-Cookie を保存せず Cookie ヘッダも再送しない（既定 jar に戻す変異を検出）。"""
+    jar = _make_no_cookie_jar()
+
+    class _Response:
+        def __init__(self, set_cookie: str):
+            self._headers = Message()
+            self._headers.add_header("Set-Cookie", set_cookie)
+
+        def info(self):
+            return self._headers
+
+    source = urllib.request.Request("http://127.0.0.1:3000/set")
+    jar.extract_cookies(
+        _Response("session=SECRET; Path=/; Domain=127.0.0.1"),
+        source,
+    )
+    assert list(jar) == []
+
+    destination = urllib.request.Request("http://127.0.0.1:3000/next")
+    jar.add_cookie_header(destination)
+    assert destination.get_header("Cookie") is None
+
+
+def test_handle_client_aborts_transport_when_writer_close_stalls(monkeypatch):
+    """L1: 応答を読まないクライアントで writer.wait_closed() が終わらなくても abort して戻る。"""
+    monkeypatch.setattr(proxy_mod, "_WRITER_CLOSE_TIMEOUT_SECONDS", 0.05)
+
+    class _Transport:
+        def __init__(self):
+            self.aborted = False
+
+        def abort(self):
+            self.aborted = True
+
+    class _StuckWriter:
+        def __init__(self):
+            self.transport = _Transport()
+            self.closed = False
+
+        def write(self, data):
+            pass
+
+        async def drain(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+        async def wait_closed(self):
+            await asyncio.Future()
+
+    async def _run():
+        proxy = SasoriControlProxy(_readonly_policy())
+        reader = asyncio.StreamReader()
+        reader.feed_eof()
+        writer = _StuckWriter()
+        await asyncio.wait_for(proxy._handle_client(reader, writer), timeout=2.0)
+        return writer
+
+    writer = asyncio.run(_run())
+    assert writer.closed is True
+    assert writer.transport.aborted is True
+
+
+def test_stop_propagates_own_cancellation_after_cleanup():
+    """L2: stop() 自身のキャンセルを握りつぶさず、片付けを実行してから再送出する。"""
+    async def _run():
+        proxy = SasoriControlProxy(_readonly_policy())
+        release = asyncio.Event()
+        serve_cancelled = asyncio.Event()
+
+        async def _serve():
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                serve_cancelled.set()
+                await release.wait()
+
+        events: list[str] = []
+
+        class _Client:
+            async def aclose(self):
+                events.append("client_closed")
+
+        class _Server:
+            def close(self):
+                events.append("server_close")
+
+            async def wait_closed(self):
+                events.append("server_wait_closed")
+
+        proxy._serve_task = asyncio.create_task(_serve())
+        proxy._http_client = _Client()
+        proxy._server = _Server()
+        await asyncio.sleep(0)
+
+        stop_task = asyncio.create_task(proxy.stop())
+        try:
+            await asyncio.wait_for(serve_cancelled.wait(), timeout=1.0)
+            await asyncio.sleep(0)
+            assert not stop_task.done()
+            stop_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await stop_task
+            assert "client_closed" in events
+            assert "server_wait_closed" in events
+            assert proxy.port == 0
+        finally:
+            release.set()
+            await asyncio.gather(proxy._serve_task or asyncio.sleep(0), return_exceptions=True)
+            if not stop_task.done():
+                stop_task.cancel()
+                await asyncio.gather(stop_task, return_exceptions=True)
+
+    asyncio.run(_run())
+
+
+def test_stop_cancels_running_streaming_handler_before_wait_closed():
+    """L3: SSE 等の実行中ハンドラを stop() が直接キャンセルし、wait_closed より先に終了させる。"""
+    async def _run():
+        proxy = SasoriControlProxy(_readonly_policy())
+        cancelled = asyncio.Event()
+        wait_closed_saw_handler_done: list[bool] = []
+
+        async def _streaming_handler():
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        handler = asyncio.create_task(_streaming_handler())
+        proxy._handlers.add(handler)
+        handler.add_done_callback(proxy._handlers.discard)
+
+        class _Server:
+            def close(self):
+                pass
+
+            async def wait_closed(self):
+                wait_closed_saw_handler_done.append(handler.done())
+
+        proxy._server = _Server()
+        await asyncio.sleep(0)
+        assert not handler.done()
+
+        await asyncio.wait_for(proxy.stop(), timeout=1.0)
+        assert cancelled.is_set()
+        assert handler.cancelled()
+        assert wait_closed_saw_handler_done == [True]
+
+    asyncio.run(_run())

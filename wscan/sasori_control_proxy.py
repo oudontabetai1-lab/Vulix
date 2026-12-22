@@ -39,6 +39,7 @@ _DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MiB
 _DEFAULT_MAX_REQUEST_DURATION_SECONDS = 30.0
 _DEFAULT_MAX_NOTES = 200
 _CLIENT_READ_TIMEOUT_SECONDS = 15.0
+_WRITER_CLOSE_TIMEOUT_SECONDS = 1.0
 
 _HOP_BY_HOP_HEADERS: frozenset[str] = frozenset({
     "connection",
@@ -53,7 +54,6 @@ _HOP_BY_HOP_HEADERS: frozenset[str] = frozenset({
 })
 
 _RESPONSE_STRIP_HEADERS: frozenset[str] = _HOP_BY_HOP_HEADERS | frozenset({
-    "content-encoding",
     "content-length",
 })
 
@@ -191,6 +191,21 @@ def _candidate_urls_for_matching(url: str) -> tuple[str, ...]:
     return tuple(candidates)
 
 
+def _matrix_param_stripped_candidates(candidates: Sequence[str]) -> tuple[str, ...]:
+    """各パスセグメントの ``;...``（matrix パラメータ）を落とした候補 URL を返す。"""
+    out: list[str] = []
+    for candidate in candidates:
+        parsed = urlsplit(candidate)
+        raw_path = parsed.path or "/"
+        stripped = "/".join(seg.split(";", 1)[0] for seg in raw_path.split("/"))
+        built = urlunsplit(
+            (parsed.scheme, parsed.netloc, stripped, parsed.query, parsed.fragment)
+        )
+        if built not in out:
+            out.append(built)
+    return tuple(out)
+
+
 def _is_excluded_any(candidates: Sequence[str], exclude_urls: Sequence[str]) -> bool:
     if not exclude_urls:
         return False
@@ -240,12 +255,9 @@ def _is_in_scope_all(candidates: Sequence[str], policy: ControlProxyPolicy) -> b
 
 
 def _connect_reason_code(target: str) -> str:
-    """CONNECT 宛先のポートに応じて理由コードを分ける（:443 は HTTPS 復号不可、その他はトンネル遮断）。"""
-    raw = str(target or "").strip()
-    _host, sep, port = raw.rpartition(":")
-    if sep and port == "443":
-        return "https_not_decryptable"
-    return "connect_tunnel_blocked"
+    """CONNECT は宛先ポートに関わらず TLS 復号非対応の HTTPS/WSS トンネルとして記録する。"""
+    del target
+    return "https_not_decryptable"
 
 
 def decide(
@@ -322,12 +334,22 @@ def decide(
             return False, "malformed_request"
 
     candidates = _candidate_urls_for_matching(raw_url)
+    exclude_candidates = candidates + _matrix_param_stripped_candidates(candidates)
 
-    if _is_excluded_any(candidates, policy.exclude_urls):
+    if _is_excluded_any(exclude_candidates, policy.exclude_urls):
         return False, "excluded_url"
 
     if not _is_in_scope_all(candidates, policy):
         return False, "out_of_scope"
+
+    # 生パス・デコード後候補のいずれかに `..` セグメント（`..;` を含む）が残る場合は
+    # 判定と転送の解釈差・サーバー側のパス解決差による除外すり抜けを防ぐため fail-closed。
+    if any(
+        seg.split(";", 1)[0] == ".."
+        for cand in candidates
+        for seg in (urlsplit(cand).path or "/").split("/")
+    ):
+        return False, "dot_segment_blocked"
 
     return True, "allowed"
 
@@ -374,6 +396,35 @@ def _make_no_cookie_jar() -> http.cookiejar.CookieJar:
     return http.cookiejar.CookieJar(
         policy=http.cookiejar.DefaultCookiePolicy(allowed_domains=[])
     )
+
+
+def _abort_writer_transport(writer: Any) -> None:
+    transport = getattr(writer, "transport", None)
+    abort = getattr(transport, "abort", None)
+    if callable(abort):
+        try:
+            abort()
+        except Exception:
+            pass
+
+
+async def _close_writer(writer: Any) -> None:
+    try:
+        writer.close()
+    except Exception:
+        pass
+    try:
+        await asyncio.wait_for(
+            writer.wait_closed(),
+            timeout=_WRITER_CLOSE_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        _abort_writer_transport(writer)
+    except asyncio.CancelledError:
+        _abort_writer_transport(writer)
+        raise
+    except Exception:
+        pass
 
 
 class SasoriControlProxy:
@@ -542,32 +593,34 @@ class SasoriControlProxy:
         handlers = [h for h in list(self._handlers) if not h.done()]
         for handler in handlers:
             handler.cancel()
-        if handlers:
-            await asyncio.gather(*handlers, return_exceptions=True)
 
         task = self._serve_task
         self._serve_task = None
         if task is not None and not task.done():
             task.cancel()
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):
-                pass
 
         client = self._http_client
         self._http_client = None
-        if client is not None:
-            try:
-                await client.aclose()
-            except Exception:
-                pass
 
-        if server is not None:
-            try:
-                await server.wait_closed()
-            except Exception:
-                pass
-        self.port = 0
+        try:
+            if handlers:
+                await asyncio.gather(*handlers, return_exceptions=True)
+            if task is not None:
+                # task 自身のキャンセル結果と stop() 呼び出し側のキャンセルを混同しないよう
+                # await task ではなく asyncio.wait で完了を待つ。
+                await asyncio.wait({task})
+        finally:
+            if client is not None:
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
+            if server is not None:
+                try:
+                    await server.wait_closed()
+                except Exception:
+                    pass
+            self.port = 0
 
     async def _read_request_head(
         self,
@@ -657,7 +710,7 @@ class SasoriControlProxy:
                 chunks: list[bytes] = []
                 total = 0
                 if method != "HEAD":
-                    async for chunk in resp.aiter_bytes():
+                    async for chunk in resp.aiter_raw():
                         total += len(chunk)
                         if total > self.max_response_bytes:
                             raise _ResponseTooLargeError("response_too_large")
@@ -774,11 +827,7 @@ class SasoriControlProxy:
         except (ConnectionResetError, BrokenPipeError, OSError):
             pass
         finally:
-            try:
-                writer.close()
-                await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
-            except Exception:
-                pass
+            await _close_writer(writer)
 
 
 __all__ = [
