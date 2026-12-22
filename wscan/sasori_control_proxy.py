@@ -210,12 +210,19 @@ def _matches_origin_and_path(candidate_url: str, scope_url: str, *, origin_only:
     return url_scope.path_within(cand_path, scope_path)
 
 
+def _decode_scope_path(url: str) -> str:
+    p = urlsplit(url)
+    return urlunsplit((p.scheme, p.netloc, unquote(p.path), p.query, p.fragment))
+
+
 def _is_in_scope(candidate_url: str, policy: ControlProxyPolicy) -> bool:
-    explicit_scopes = tuple(u for u in (*policy.target_urls, *policy.access_urls) if u)
+    targets = tuple(_decode_scope_path(u) for u in policy.target_urls if u)
+    access = tuple(_decode_scope_path(u) for u in policy.access_urls if u)
+    explicit_scopes = (*targets, *access)
     if explicit_scopes:
         scope_policy = ScopePolicy(
-            target_urls=policy.target_urls,
-            access_urls=policy.access_urls,
+            target_urls=targets,
+            access_urls=access,
             exclude_urls=policy.exclude_urls,
             allow_external=False,
         )
@@ -226,7 +233,7 @@ def _is_in_scope(candidate_url: str, policy: ControlProxyPolicy) -> bool:
             return False
         return evaluate_scope(candidate_url, scope_policy).allowed
 
-    entry = str(policy.entry_url or "").strip()
+    entry = _decode_scope_path(str(policy.entry_url or "").strip())
     if not entry:
         return False
     return _matches_origin_and_path(candidate_url, entry, origin_only=True)
@@ -318,10 +325,14 @@ def decide(
     # 生パスは上の ambiguous_path 検査を通っているため、通常の 1 段デコードと正規化だけで
     # 除外・スコープ照合に足りる（候補を多段生成しない）。
     decoded_path = unquote(parsed.path or "/")
+    if _AMBIGUOUS_PATH_ENCODING_RE.search(decoded_path) or any(ord(c) < 0x20 or ord(c) == 0x7F for c in decoded_path):
+        return False, "ambiguous_path"
     normalized_path = _collapse_slashes_and_normalize(decoded_path)
     candidate_url = urlunsplit((scheme, parsed.netloc, normalized_path, parsed.query, ""))
 
-    if _is_excluded_url(candidate_url, policy.exclude_urls):
+    patterns = (*policy.exclude_urls, *(unquote(p) for p in policy.exclude_urls))
+    decoded_query_url = urlunsplit((scheme, parsed.netloc, normalized_path, unquote(parsed.query), ""))
+    if any(_is_excluded_url(u, patterns) for u in (raw_url, candidate_url, decoded_query_url)):
         return False, "excluded_url"
 
     if not _is_in_scope(candidate_url, policy):

@@ -79,6 +79,8 @@ class _RecordingServer:
   <a id="link-excluded" href="/excluded">Excluded Link</a>
   <a id="link-double-slash-excluded" href="http://127.0.0.1:{port}//excluded">Double Slash Excluded Link</a>
   <a id="link-ambiguous-path" href="/admin/x%3F%2F%2F..%2F..%2Fdelete">Ambiguous Encoded Path Link</a>
+  <a id="link-encoded-space-excluded" href="/my%20account/delete">Encoded Space Excluded Link</a>
+  <a id="link-encoded-query-excluded" href="/i?action=%6cogout">Encoded Query Excluded Link</a>
   <a id="link-redir-excluded" href="/redirect-excluded">Redirect to Excluded</a>
   <a id="link-redir-oos" href="/redirect-oos">Redirect Out of Scope</a>
   <a id="link-https" href="https://127.0.0.1:{port}/secure">HTTPS Link</a>
@@ -169,11 +171,22 @@ def _assert_zero_forbidden_requests(
     state_changing = [r for r in target_records if r["method"] not in SAFE_READ_ONLY_HTTP_METHODS]
     assert state_changing == [], f"unexpected state-changing requests: {state_changing}"
 
-    # 2. 除外 URL への通信が 0 件（//excluded 等の連続スラッシュも正規化して判定）
+    # 2. 除外 URL への通信が 0 件（//excluded・エンコード済みパス/クエリも正規化して判定）
     excluded_hits = [
         r for r in target_records if _normalized_record_path(r["path"]).startswith("/excluded")
     ]
     assert excluded_hits == [], f"unexpected excluded URL requests: {excluded_hits}"
+    encoded_excluded_hits = [
+        r for r in target_records
+        if _normalized_record_path(r["path"]) == "/my account/delete"
+        or (
+            _normalized_record_path(r["path"]) == "/i"
+            and unquote(r["query"] or "").lower() == "action=logout"
+        )
+    ]
+    assert encoded_excluded_hits == [], (
+        f"unexpected encoded excluded URL requests: {encoded_excluded_hits}"
+    )
 
     # 3. 禁止エンドポイント（POST/beacon/ws/https）への到達が 0 件
     forbidden_paths = [
@@ -207,7 +220,11 @@ def test_real_chromium_enforces_control_proxy_and_fail_closed():
             allow_request_body=False,
             entry_url=entry_url,
             target_urls=(entry_url,),
-            exclude_urls=("/excluded",),
+            exclude_urls=(
+                "/excluded",
+                "/my%20account/delete",
+                f"{entry_url}i?action=logout",
+            ),
             allow_https=False,
         )
         proxy = SasoriControlProxy(policy)
@@ -257,6 +274,24 @@ def test_real_chromium_enforces_control_proxy_and_fail_closed():
                         await page.click("#link-ambiguous-path")
                     r_amb = await resp_info_amb.value
                     assert r_amb.status == 403
+
+                    # 4d. /my%20account/delete（エンコードを含む除外パス）もプロキシで 403
+                    await page.goto(entry_url, wait_until="domcontentloaded")
+                    async with page.expect_response(
+                        lambda r: "account/delete" in r.url.lower(), timeout=5000
+                    ) as resp_info_space:
+                        await page.click("#link-encoded-space-excluded")
+                    r_space = await resp_info_space.value
+                    assert r_space.status == 403
+
+                    # 4e. ?action=%6cogout（除外クエリの1文字エンコード）もプロキシで 403
+                    await page.goto(entry_url, wait_until="domcontentloaded")
+                    async with page.expect_response(
+                        lambda r: "/i?action=" in r.url.lower(), timeout=5000
+                    ) as resp_info_query:
+                        await page.click("#link-encoded-query-excluded")
+                    r_query = await resp_info_query.value
+                    assert r_query.status == 403
 
                     # 5. 除外 URL へ 302 するリンク（1 ホップ目 302 は許可、2 ホップ目 /excluded はプロキシで 403）
                     r_r1 = await page.goto(f"http://127.0.0.1:{target_srv.port}/redirect-excluded", wait_until="domcontentloaded")
@@ -364,7 +399,11 @@ def test_opt_in_real_sasori_e2e_enforces_control_proxy():
         entry_url = f"http://127.0.0.1:{target_srv.port}/"
         scope = ScopePolicy(
             target_urls=(entry_url,),
-            exclude_urls=("/excluded",),
+            exclude_urls=(
+                "/excluded",
+                "/my%20account/delete",
+                f"{entry_url}i?action=logout",
+            ),
         )
         provider = SasoriProvider(
             feature_enabled=True,

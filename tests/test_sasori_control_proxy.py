@@ -378,6 +378,186 @@ def test_decide_blocks_ambiguous_paths_and_allows_legitimate_gets():
         )
 
 
+def test_is_url_excluded_invariant_and_reported_bypasses_are_blocked():
+    """H1/L1/L2: is_url_excluded が True なら拒否し、report23〜27 のすり抜け形も許可しない。"""
+    from wscan.engine import is_url_excluded
+
+    encoded_cases = (
+        (("/my%20account/delete",), "http://127.0.0.1:3000/my%20account/delete"),
+        (("/%E5%89%8A%E9%99%A4",), "http://127.0.0.1:3000/%E5%89%8A%E9%99%A4"),
+        (
+            ("http://127.0.0.1:3000/%E5%89%8A%E9%99%A4",),
+            "http://127.0.0.1:3000/%E5%89%8A%E9%99%A4",
+        ),
+        (("/users/%40me/delete",), "http://127.0.0.1:3000/users/%40me/delete"),
+        (("/items/a%2Bb/delete",), "http://127.0.0.1:3000/items/a%2Bb/delete"),
+        (("*/%E5%89%8A%E9%99%A4",), "http://127.0.0.1:3000/post/1/%E5%89%8A%E9%99%A4"),
+        (
+            ("http://127.0.0.1:3000/i?action=logout",),
+            "http://127.0.0.1:3000/i?action=logout",
+        ),
+        (
+            ("http://127.0.0.1:3000/i?action=%6cogout",),
+            "http://127.0.0.1:3000/i?action=%6cogout",
+        ),
+    )
+    for patterns, url in encoded_cases:
+        assert is_url_excluded(url, patterns) is True, (
+            f"is_url_excluded precondition failed: {patterns} {url}"
+        )
+        policy = _readonly_policy(exclude_urls=patterns)
+        assert decide("GET", url, {}, policy)[0] is False, (
+            f"is_url_excluded invariant violated: {patterns} {url}"
+        )
+
+    # パターンは元の形とデコードした形の両方で照合する（エンコード指定に実体値が届く形）。
+    decoded_pattern_cases = (
+        (("/users/%40me/delete",), "http://127.0.0.1:3000/users/@me/delete"),
+        (("/items/a%2Bb/delete",), "http://127.0.0.1:3000/items/a+b/delete"),
+        (("/%E5%89%8A%E9%99%A4",), "http://127.0.0.1:3000/削除"),
+        (
+            ("http://127.0.0.1:3000/i?action=%6cogout",),
+            "http://127.0.0.1:3000/i?action=logout",
+        ),
+    )
+    for patterns, url in decoded_pattern_cases:
+        policy = _readonly_policy(exclude_urls=patterns)
+        assert decide("GET", url, {}, policy) == (False, "excluded_url"), (
+            f"decoded pattern did not match: {patterns} {url}"
+        )
+
+    policy = _readonly_policy(
+        exclude_urls=(
+            "/admin/delete",
+            "/logout",
+            "/excluded",
+            "/x",
+            "/a/b",
+            "/my%20account/delete",
+            "/%E5%89%8A%E9%99%A4",
+            "http://127.0.0.1:3000/%E5%89%8A%E9%99%A4",
+            "/%E3%83%AD%E3%82%B0%E3%82%A2%E3%82%A6%E3%83%88",
+            "/users/%40me/delete",
+            "/items/a%2Bb/delete",
+            "*/%E5%89%8A%E9%99%A4",
+            "http://127.0.0.1:3000/i?action=logout",
+        ),
+    )
+    bypass_suffixes = (
+        # report23 H-B: 連続スラッシュ
+        "//logout",
+        "/%2Flogout",
+        "//admin/delete",
+        "//x",
+        "/%2Fx",
+        "//a//b",
+        # report25 F1: ドットセグメント・matrix パラメータ
+        "/admin//../delete",
+        "/admin///../../delete",
+        "//admin//../delete",
+        "/admin/%2F../delete",
+        "/admin/%252F../delete",
+        "/admin/y//..%2f..%2fdelete",
+        "/admin//%2e%2e/delete",
+        "/admin/x/..;/delete",
+        "/admin;x/delete",
+        # report26 R1/R2: ?/# で .. を隠す形・matrix 除去後の正規化漏れ
+        "/admin/x%2F%2F..%2F..%2Fdelete",
+        "/admin/x%3F%2F%2F..%2F..%2Fdelete",
+        "/admin/x%23%2F%2F..%2F..%2Fdelete",
+        "/admin/x%253F%252F%252F..%252F..%252Fdelete",
+        "/admin/x%3F%2F..;%2Fdelete",
+        "/admin/;x/delete",
+        "/admin/.;/delete",
+        "/;x/admin/delete",
+        "/admin//;/delete",
+        # report27 H1: エンコードを含むパス・クエリの除外指定
+        "/my%20account/delete",
+        "/%E5%89%8A%E9%99%A4",
+        "/%E3%83%AD%E3%82%B0%E3%82%A2%E3%82%A6%E3%83%88",
+        "/users/%40me/delete",
+        "/items/a%2Bb/delete",
+        "/post/1/%E5%89%8A%E9%99%A4",
+        "/i?action=%6cogout",
+        "/i?%61ction=logout",
+        "/i?action=log%6Fut",
+        "/i?action%3Dlogout",
+        # report27 L1/L2: 二重エンコードの %XX とエンコードされた制御文字
+        "/admin%%32%66delete",
+        "/a/%%32e%%32e/admin/delete",
+        "/ap%09p/x",
+    )
+    for suffix in bypass_suffixes:
+        url = f"http://127.0.0.1:3000{suffix}"
+        allowed, reason = decide("GET", url, {}, policy)
+        assert not allowed, f"reported bypass allowed ({reason}): {suffix}"
+
+
+def test_decide_blocks_encoded_query_exclusion_variants():
+    """H1: 完全 URL クエリの除外指定はクエリの1文字エンコード差でも漏れない。"""
+    policy = _readonly_policy(
+        exclude_urls=("http://127.0.0.1:3000/i?action=logout",),
+    )
+    for suffix in (
+        "/i?action=%6cogout",
+        "/i?%61ction=logout",
+        "/i?action=log%6Fut",
+        "/i?action%3Dlogout",
+    ):
+        url = f"http://127.0.0.1:3000{suffix}"
+        assert decide("GET", url, {}, policy) == (False, "excluded_url"), (
+            f"expected excluded_url: {url}"
+        )
+    assert decide("GET", "http://127.0.0.1:3000/i?action=login", {}, policy) == (True, "allowed")
+
+
+def test_decide_blocks_double_encoded_separators_after_one_decode():
+    """L1: %%32... の二重エンコードを1段デコードした残り %2f/%2e を ambiguous_path にする。"""
+    policy = _readonly_policy(exclude_urls=("/admin/delete",))
+    for suffix in ("/admin%%32%66delete", "/a/%%32e%%32e/admin/delete"):
+        url = f"http://127.0.0.1:3000{suffix}"
+        assert decide("GET", url, {}, policy) == (False, "ambiguous_path"), (
+            f"expected ambiguous_path: {url}"
+        )
+
+
+def test_decide_blocks_encoded_semicolon_and_backslash_separators():
+    """R1/R2 回帰: %3b と %5c のどちらか一方を検査から外す変異を各1行で検出する。"""
+    policy = _readonly_policy(exclude_urls=("/admin/delete",))
+    assert decide("GET", "http://127.0.0.1:3000/admin/x%3bdelete", {}, policy) == (False, "ambiguous_path")
+    assert decide("GET", "http://127.0.0.1:3000/admin/x%5cdelete", {}, policy) == (False, "ambiguous_path")
+
+
+def test_decide_blocks_encoded_control_char_in_path_under_scope():
+    """L2: デコードで制御文字が現れるパスは scope /app/ でも ambiguous_path にする。"""
+    policy = _readonly_policy(
+        entry_url="http://127.0.0.1:3000/app/",
+        target_urls=("http://127.0.0.1:3000/app/",),
+        exclude_urls=(),
+    )
+    assert decide("GET", "http://127.0.0.1:3000/ap%09p/x", {}, policy) == (False, "ambiguous_path")
+
+
+def test_decide_allows_descendants_of_encoded_scope_paths():
+    """L3: エンコードされた scope パスをデコードして配下を許可し、範囲外は許可しない。"""
+    for target, request_url in (
+        ("http://127.0.0.1:3000/%E6%97%A5/", "http://127.0.0.1:3000/%E6%97%A5/page"),
+        ("http://127.0.0.1:3000/my%20app/", "http://127.0.0.1:3000/my%20app/page"),
+    ):
+        policy = _readonly_policy(
+            entry_url=target,
+            target_urls=(target,),
+            exclude_urls=(),
+        )
+        assert decide("GET", request_url, {}, policy) == (True, "allowed"), (
+            f"encoded scope descendant blocked: {target} {request_url}"
+        )
+        assert decide("GET", "http://127.0.0.1:3000/other", {}, policy) == (
+            False,
+            "out_of_scope",
+        )
+
+
 def test_handle_client_forwards_double_gzip_raw_without_decompression():
     """F2: 二重 gzip 応答を展開せず素通しし、Content-Encoding を保持・上限は回線バイト数で判定する。"""
     plain = b"A" * 4096
