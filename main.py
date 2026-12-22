@@ -66,6 +66,13 @@ def _cfg_timeout(value, default: float) -> float:
     return v if math.isfinite(v) and v > 0 else default
 
 
+def _yaml_error_summary(exc: Exception) -> str:
+    """YAML 読み込み失敗の要約。例外文は該当行（秘密値を含み得る）を引用するので使わない。"""
+    mark = getattr(exc, "problem_mark", None)
+    where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+    return f"{type(exc).__name__}{where}"
+
+
 def _load_config(path: Path = _CONFIG_PATH) -> dict:
     """
     Load config/wscan.yaml and return a flat dict of resolved values.
@@ -81,7 +88,7 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
     except Exception as _yaml_exc:
         import sys
         print(
-            f"[wscan] WARNING: failed to parse {path}: {_yaml_exc} — using defaults.",
+            f"[wscan] WARNING: failed to parse {path}: {_yaml_error_summary(_yaml_exc)} — using defaults.",
             file=sys.stderr,
         )
         return cfg
@@ -637,9 +644,7 @@ def apply_config_secret_fallback(cfg: dict, config_defaults: dict) -> dict:
         config_value = defaults.get(config_key)
         if config_value not in ("", None):
             resolved[key] = config_value
-    # config の accounts セクション: 要求に値が無いときだけ使う。
-    if not resolved.get("accounts") and defaults.get("accounts"):
-        resolved["accounts"] = [dict(a) for a in defaults["accounts"]]
+    # accounts.list は補わない: 要求側が login_url を選べるので、資格情報を任意の先へ送れてしまう。
     for key in ("auto_register", "auto_register_count"):
         if resolved.get(key) is None and key in defaults:
             resolved[key] = defaults[key]
@@ -3354,7 +3359,7 @@ async def run_scan(args):
             _af_data = _yaml.safe_load(read_text_resilient(_accounts_file)) or {}
             _accounts_list.extend(_af_data.get("accounts", []))
         except Exception as _ex:
-            console.print(f"[yellow]Warning: Could not read accounts file: {_ex}[/yellow]")
+            console.print(f"[yellow]Warning: Could not read accounts file: {_yaml_error_summary(_ex)}[/yellow]")
     if _accounts_list:
         console.print(
             f"Accounts        : [cyan]{len(_accounts_list)} account(s) loaded for "
@@ -3979,8 +3984,6 @@ async def run_serve(args):
     # flows が存在するときだけ復元するため（config 由来の account/flow は serve の
     # 送信設定に載らない）。将来ここへ account/flow を載せる場合は空欄のフォールバックが要る。
     monitor.default_scan_cfg = _redact_secrets(monitor.default_scan_cfg, placeholder="")
-    # アカウントの値は配信せず、config にあるかどうかだけを示す（フォーム項目ではない）。
-    monitor.default_scan_cfg["accounts_from_config"] = bool(_CFG.get("accounts"))
     # report と同じ宣言 matrix を表示するだけで、実行カバレッジは再計算しない。
     from wscan.scanners import SCANNERS
     from wscan.scanner_contract import build_capability_matrix, render_capability_matrix_html

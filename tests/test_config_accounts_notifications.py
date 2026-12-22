@@ -9,7 +9,6 @@ from fastapi.testclient import TestClient
 
 import main
 import wscan.monitor as monitor_mod
-from wscan import url_scope
 from wscan.monitor import MonitorServer
 from wscan.notification import NotificationManager
 
@@ -130,9 +129,32 @@ def test_request_values_win_over_config():
     assert {k: resolved[k] for k in own} == own
 
 
-def test_serve_uses_config_without_exposing_secrets(tmp_path, monkeypatch, capsys):
+def test_serve_fallback_never_supplies_config_accounts():
+    defaults = {"accounts": [{"username": USERNAME, "password": PASSWORD}]}
+    for request in ({}, {"accounts": []}, {"login_url": "http://attacker.test/"}):
+        assert not main.apply_config_secret_fallback(request, defaults).get("accounts")
+
+
+def test_broken_yaml_warning_has_position_but_no_excerpt(tmp_path, capsys):
+    cfg = _load(tmp_path, f"accounts:\n  list:\n    - {{password: {PASSWORD}, : ]\n")
+    assert cfg == {}
+    err = capsys.readouterr().err
+    assert "line 3, column" in err and "Error" in err
+    assert PASSWORD not in err
+
+
+def test_broken_accounts_file_warning_has_no_excerpt(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "accounts.yaml"
+    path.write_text(f"accounts:\n  - {{password: {PASSWORD}, : ]\n", encoding="utf-8")
+    _run_scan_kwargs(tmp_path, monkeypatch, "--accounts-file", str(path))
+    out = capsys.readouterr().out
+    assert "Could not read accounts file" in out
+    assert PASSWORD not in out
+
+
+def test_serve_ignores_account_list_and_hides_secrets(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
-    captured, sent, monitors, servers, registered = {}, [], [], [], []
+    captured, sent, monitors, servers = {}, [], [], []
     done = asyncio.Event()
 
     class FakeServer:
@@ -158,7 +180,7 @@ def test_serve_uses_config_without_exposing_secrets(tmp_path, monkeypatch, capsy
             self.wave_errors = []
 
         async def run(self):
-            registered.extend(url_scope._SECRET_VALUES)
+            pass
 
         def _terminal_status(self):
             return "done"
@@ -182,11 +204,11 @@ def test_serve_uses_config_without_exposing_secrets(tmp_path, monkeypatch, capsy
 
     asyncio.run(asyncio.wait_for(main.run_serve(main.parse_args()), timeout=10))
 
-    # YAML の値は使われる
-    assert captured["accounts"] == cfg["accounts"]
+    # accounts.list は engine に渡らず、他の YAML の値は使われる
+    assert captured["accounts"] == []
+    assert PASSWORD not in repr(captured) and USERNAME not in repr(captured)
     assert captured["auto_register"] is True
     assert captured["auto_register_count"] == 3
-    assert PASSWORD in registered and USERNAME in registered
     assert sent == [WEBHOOK]
     assert monitors[0].api_scan_status != "error"
 
@@ -194,7 +216,6 @@ def test_serve_uses_config_without_exposing_secrets(tmp_path, monkeypatch, capsy
     monitor = monitors[0]
     client = TestClient(monitor.app)
     defaults = client.get("/api/config/defaults").json()
-    assert defaults["accounts_from_config"] is True
     assert defaults["toggles"]["auto_register"] is True
     assert defaults["auto_register_count"] == 3
     settings = client.get("/api/v1/settings").json()["notifications"]

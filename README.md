@@ -736,7 +736,7 @@ python3 main.py capability-matrix -o cap.md  # ファイルへ書き出し
 
 ## 7. 設定リファレンス
 
-`config/wscan.yaml` は CLI とダッシュボードの既定値です。明示した CLI/UI 値が優先します。型は YAML 上の型、既定値は現行ファイルの値です。`accounts:` と `notifications:` は `scan` と `serve` が読み込みます。YAML に書いたパスワードと webhook URL は平文で残るため、ファイルの権限に注意してください。アカウントは、なるべく `--accounts-file` で指定してください。
+`config/wscan.yaml` は CLI とダッシュボードの既定値です。明示した CLI/UI 値が優先します。型は YAML 上の型、既定値は現行ファイルの値です。`accounts:` と `notifications:` は `scan` と `serve` が読み込みます（`accounts.list` は `scan` だけ）。YAML に `auto_register: true` や `webhook_url` を書いていた場合は、今回から実際に有効になります。YAML に書いたパスワードと webhook URL は平文で残るため、ファイルの権限に注意してください。アカウントは、なるべく `--accounts-file` で指定してください。
 
 対応欄の「UI」はダッシュボード、「serve」はサーバー起動オプション、「—」は直接対応する CLI/UI がないことを示します。
 
@@ -916,7 +916,7 @@ llm:
 | `notifications.webhook_url` | str | `""` | `--notify-webhook` / ポータルの通知設定 |
 | `notifications.min_severity` | enum | `high` | `--notify-severity` / ポータルの通知設定 |
 
-`serve` では、スキャン要求にアカウントが無いとき（定期スキャンを含む）に `accounts.list` を使います。通知は、ポータルで保存した値が無いときだけ YAML の値を使います。
+serve（ダッシュボード）では `accounts.list` を使わない。理由: 任意のログイン URL へ資格情報を送れてしまうため。定期スキャンと preflight も同じです。通知は、ポータルで保存した値が無いときだけ YAML の値を使います。
 
 ## 8. LLM アーキテクチャ
 

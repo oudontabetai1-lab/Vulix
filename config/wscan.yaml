@@ -402,9 +402,11 @@ features:
 # ──────────────────────────────────────────────────────────
 # A: 複数アカウント権限昇格
 # ──────────────────────────────────────────────────────────
-# scan CLI と serve が読み込む。CLI（--accounts / --accounts-file /
-# --auto-register）やダッシュボードで指定した値があれば、そちらが優先する。
-# serve では、要求にアカウントが無いスキャン（定期スキャンを含む）でこの list を使う。
+# auto_register / auto_register_count は scan CLI と serve が読み込む。list は scan CLI だけ。
+# serve（ダッシュボード）では list を使わない。理由: 任意のログイン URL へ資格情報を
+# 送れてしまうため。
+# CLI（--accounts / --accounts-file / --auto-register）やダッシュボードで指定した
+# 値があれば、そちらが優先する。
 # 注意: ここに書くパスワードは平文で残る。ファイルの権限に注意し、
 # なるべく --accounts-file を使うこと。
 accounts:
