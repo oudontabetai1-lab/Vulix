@@ -114,7 +114,8 @@ python3 main.py serve --host 0.0.0.0 --port 8765 --no-open-browser
 
 ## 3. Docker / docker-compose（推奨）
 
-Chromium と依存ライブラリを同梱したコンテナとして配布できます。
+Chromium と依存ライブラリを同梱したコンテナとして配布できます。既定ではポートをホストの
+`127.0.0.1` にのみ公開するため、同じサーバー上のブラウザから `http://127.0.0.1:8765` で接続します。
 
 ```bash
 # 1) トークンを設定
@@ -123,13 +124,27 @@ export WSCAN_AUTH_TOKEN="$(openssl rand -hex 16)"
 # 2) ビルド & 起動（バックグラウンド）
 docker compose up -d --build
 
-# 3) アクセス
-#    http://<サーバーのLAN IP>:8765  （トークンでログイン）
+# 3) アクセス（既定はホストの loopback のみ公開）
+#    http://127.0.0.1:8765  （トークンでログイン）
 
 # ログ確認 / 停止
 docker compose logs -f
 docker compose down
 ```
+
+LAN 上の他端末から接続したい場合は、公開アドレスを `WSCAN_BIND_HOST` で明示します。
+
+```bash
+export WSCAN_AUTH_TOKEN="$(openssl rand -hex 16)"
+export WSCAN_BIND_HOST=0.0.0.0   # 特定の LAN IP に絞る場合はその IP を指定
+docker compose up -d --build
+# アクセス: http://<サーバーのLAN IP>:8765  （トークンでログイン）
+```
+
+> ⚠️ **公開範囲を広げるときの注意**
+> LAN など接続可能な範囲を広げる場合は、`WSCAN_AUTH_TOKEN` による認証と、ファイアウォール等による
+> 接続元の制限が必須です。認証トークンを未設定のまま公開すると、ポートに到達できる誰もが
+> スキャナーを操作できてしまいます。
 
 - 生成レポートはホストの `./output` に永続化されます。
 - `./config/wscan.yaml` を編集すればスキャン既定値を再ビルドなしで変更できます。
@@ -137,15 +152,18 @@ docker compose down
   環境変数として渡してください（`docker-compose.yml` 参照）。
 - Chromium 向けに `shm_size: 1gb` を指定済みです。
 
-`docker run` 単体で起動する場合:
+`docker run` 単体で起動する場合（既定は loopback のみ公開）:
 
 ```bash
 docker build -t wscan:latest .
-docker run -d --name wscan -p 8765:8765 --shm-size=1g \
+docker run -d --name wscan -p 127.0.0.1:8765:8765 --shm-size=1g \
   -e WSCAN_AUTH_TOKEN="$(openssl rand -hex 16)" \
   -v "$(pwd)/output:/app/output" \
   wscan:latest
 ```
+
+LAN へ公開するときは `-p 0.0.0.0:8765:8765`（または特定の LAN IP）とし、上記と同じく
+認証トークンとファイアウォール等の接続元制限を併用してください。
 
 ---
 

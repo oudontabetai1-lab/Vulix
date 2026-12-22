@@ -388,9 +388,9 @@ external_runtimes:
     install_commands:
     - python -m pip install uv
     launch_command: uvx mcp-email-server@latest stdio
-    setup: External ai-zerolab/mcp-email-server and uvx (uv) runner; configure account or IMAP environment
+    setup: External Wh1isper/mcp-email-server and uvx (uv) runner; configure account or IMAP environment
       before use. The default launcher resolves an unpinned external release.
-    source: https://github.com/ai-zerolab/mcp-email-server
+    source: https://github.com/Wh1isper/mcp-email-server
   http_proxy:
     install_commands: []
     setup: User-provided reachable HTTP proxy and optional credentials/CA. No bundled proxy server or

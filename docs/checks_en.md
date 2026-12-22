@@ -579,7 +579,7 @@ Coverage is limited to inspected inputs/pages and observable responses; untested
 
 **References:**
 
-- OWASP WSTG\-INJT\-16 — `https://wstg.owasp.org/latest/11-Injection/16-Host_Header_Injection/`
+- OWASP WSTG\-INPV\-17 — `https://wstg.owasp.org/v4.2/4-Web_Application_Security_Testing/07-Input_Validation_Testing/17-Testing_for_Host_Header_Injection/`
 
 ## http\_methods
 

@@ -30,17 +30,26 @@ WScan は、クロール、攻撃計画、ペイロード投入、証跡保存�
 
 ## 2. ダッシュボード起動
 
-通常は、先にダッシュボードだけを起動します。
+通常は、先にダッシュボードだけを起動します。ローカル利用では `--host 127.0.0.1` を明示して待ち受けをループバックに限定します。
 
 ```bash
-python3 main.py serve --port 8765
+python3 main.py serve --host 127.0.0.1 --port 8765
 ```
 
 ブラウザで開きます。
 
 ```text
-http://localhost:8765
+http://127.0.0.1:8765
 ```
+
+`serve` の `--host` の既定値は `0.0.0.0` です。トークンを指定せずにイントラネット向けのアドレスで起動すると、無認証で公開する旨の警告だけを表示して起動するため、意図せず他端末から操作可能にならないよう注意してください。LAN の他端末へ公開する場合は、認証トークンを併用します。
+
+```bash
+export WSCAN_AUTH_TOKEN="$(openssl rand -hex 16)"
+python3 main.py serve --host 0.0.0.0 --port 8765 --auth-token "$WSCAN_AUTH_TOKEN"
+```
+
+公開範囲を広げるときは、`WSCAN_AUTH_TOKEN` による認証に加え、ファイアウォール等で接続元を制限してください。
 
 この起動方法では、Target URL や認証情報を画面で確認してから検査を開始できます。
 
@@ -173,7 +182,7 @@ python3 main.py scan https://app.example.com \
   --mfa-type totp --mfa-totp-uri "$WSCAN_MFA_TOTP_URI"
 ```
 
-`--mfa-totp-secret BASE32` または `--mfa-totp-qr code.png` でも指定できます。QR 読み取りには任意依存の opencv（`pip install opencv-python-headless`）が必要です。シークレット、URI、Bearer トークンは保存されないため、毎回 CLI または環境変数で渡してください。
+`--mfa-totp-secret BASE32` または `--mfa-totp-qr code.png` でも指定できます。QR 読み取りには `qr` extra（`python3 -m pip install '.[qr]'` または `python3 -m pip install -r requirements-qr.txt`）が必要です。シークレット、URI、Bearer トークンは保存されないため、毎回 CLI または環境変数で渡してください。
 
 ## 5. 検査強度の決め方
 

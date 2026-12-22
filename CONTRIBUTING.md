@@ -14,7 +14,7 @@ We strive to create an open, welcoming, and productive environment. Please treat
 
 ### Prerequisites
 
-- Python 3.10 or higher
+- Python 3.11 or higher
 - Git
 
 ### Setup Steps
