@@ -110,6 +110,35 @@ def ws_origin_allowed(origin: str | None, host: str | None, ws_scheme: str, trus
     return got == _strict_origin(f"{scheme}://{host or ''}")
 
 
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+# multipart で受ける API。Content-Type の制限外（Origin の判定で守る）。
+_MULTIPART_PATHS = frozenset({"/api/v1/upload", "/api/v1/mfa/totp/preview"})
+
+
+def cross_site_rejection(method: str, path: str, headers, scheme: str, trusted=()) -> tuple[int, str] | None:
+    """状態を変える HTTP 要求を拒否するなら (status, 理由)、通すなら None。
+
+    *headers* は小文字キーで引けるマッピング。``Origin`` も ``Sec-Fetch-Site`` も無い
+    非ブラウザ（curl / CLI）は通す。``/api/`` は本文があるなら JSON に限り、
+    preflight の無い単純リクエストを受けない。
+    """
+    if method.upper() in _SAFE_METHODS:
+        return None
+    origin = headers.get("origin")
+    if origin is None:
+        if headers.get("sec-fetch-site", "").lower() == "cross-site":
+            return 403, "別サイトからの要求は受け付けません"
+    elif not ws_origin_allowed(origin, headers.get("host"), scheme, trusted):
+        return 403, "別オリジンからの要求は受け付けません（monitor.allowed_ws_origins を確認してください）"
+    if path.startswith("/api/") and path not in _MULTIPART_PATHS:
+        # 本文が無ければ通す（urllib は空 POST にも form の Content-Type を付ける）。
+        content_type = headers.get("content-type", "").split(";")[0].strip().lower()
+        has_body = headers.get("content-length", "0") != "0" or "transfer-encoding" in headers
+        if has_body and content_type != "application/json":
+            return 415, "Content-Type: application/json が必要です"
+    return None
+
+
 def host_matches(host: str, domain: str, *, allow_subdomain: bool = True) -> bool:
     """ホストが domain 自身か、その配下（サブドメイン）かを返す。
 

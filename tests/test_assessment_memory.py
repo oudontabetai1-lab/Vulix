@@ -17,6 +17,8 @@ from wscan.assessment_memory import (
 from wscan.monitor import MonitorServer
 from wscan.storage_ports import FileKnowledgeStore, StorageValidationError
 
+_JSON = {"Content-Type": "application/json"}
+
 
 @pytest.fixture
 def memory(tmp_path):
@@ -166,7 +168,7 @@ def test_api_conversation_scan_feedback_share_and_expiry(tmp_path, monkeypatch):
         with patch("time.time", return_value=review["expires_at"] + 5):
             assert client.get(url + "/feedback").json() == []
             assert client.get(url + "/export").json() == []
-        assert client.post(url, content="broken").status_code == 400
+        assert client.post(url, content="broken", headers=_JSON).status_code == 400
         assert client.post(url, json={"kind": []}).status_code == 400
 
 
@@ -280,8 +282,8 @@ def test_api_auth_before_json_and_scope_mutations(tmp_path, monkeypatch):
     monkeypatch.setenv("WSCAN_STATE_DIR", str(tmp_path))
     url = "/api/v1/projects/project/assessments/assessment/memory"
     with TestClient(MonitorServer().app) as client:
-        assert client.post(url, content="broken").status_code == 403
-        assert client.patch(url + "/item", content="broken").status_code == 403
+        assert client.post(url, content="broken", headers=_JSON).status_code == 403
+        assert client.patch(url + "/item", content="broken", headers=_JSON).status_code == 403
 
 
 def test_api_scope_mutations_and_path_traversal(tmp_path, monkeypatch):
