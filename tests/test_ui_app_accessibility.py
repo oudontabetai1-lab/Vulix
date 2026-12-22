@@ -316,12 +316,12 @@ def test_setup_check_catalog_missing_entry_and_failed_fetch_fallback(a11y_harnes
     )
     try:
         page.goto(f"{a11y_harness.server_url}/app#/setup")
-        page.wait_for_selector("#setupChecks input[data-check='dom_xss']", state="attached")
+        page.wait_for_selector("#setupChecks input[data-check='stored_xss']", state="attached")
         page.locator(".setup-tab").filter(has_text="検査項目").click()
-        checkbox = page.locator('#setupChecks input[data-check="dom_xss"]')
-        page.locator('#setupChecks [data-check-id="dom_xss"] .setup-check-info').click()
+        checkbox = page.locator('#setupChecks input[data-check="stored_xss"]')
+        page.locator('#setupChecks [data-check-id="stored_xss"] .setup-check-info').click()
         dialog = page.get_by_role("dialog")
-        assert dialog.locator("h3").inner_text() == "dom_xss"
+        assert dialog.locator("h3").inner_text() == "stored_xss"
         assert dialog.locator("p").inner_text() == "説明準備中"
         assert checkbox.is_checked() is False
         page.keyboard.press("Escape")

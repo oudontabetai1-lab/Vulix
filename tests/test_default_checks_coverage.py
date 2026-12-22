@@ -235,11 +235,16 @@ def test_all_entrypoints_return_same_default_checks(tmp_path):
 
 
 def test_explicit_config_and_cli_checks_are_still_respected(tmp_path):
-    """wscan.yaml の明示 checks と CLI の --checks 指定は後方互換としてそのまま尊重される。"""
+    """wscan.yaml の明示 checks と CLI の --checks 指定は後方互換として尊重され、null は既定の正本を使う。"""
     cfg_path = tmp_path / "wscan.yaml"
     cfg_path.write_text("scan:\n  checks:\n    - sqli\n    - xss\n", encoding="utf-8")
     loaded = main._load_config(cfg_path)
     assert loaded["checks"] == ["sqli", "xss"]
+
+    null_cfg_path = tmp_path / "wscan_null.yaml"
+    null_cfg_path.write_text("scan:\n  checks: null\n", encoding="utf-8")
+    loaded_null = main._load_config(null_cfg_path)
+    assert loaded_null["checks"] == list(EXPECTED_DEFAULT_CHECKS)
 
     with patch.object(sys, "argv", ["main.py", "scan", "http://127.0.0.1:9", "--checks", "sqli", "xss"]):
         args = main.parse_args()
