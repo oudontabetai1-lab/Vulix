@@ -29,22 +29,23 @@ Vulix では、**観測・探索・検査・レビュー** の 4 つの作業ビ
 
 > **探索と検査の区別**: 探索で発見した画面・URL・エンドポイント件数（母数不明・変動中）は、検査 Coverage や安全性（脆弱性なし）を意味しません。Knowledge / Task ビューでも発見元と検査状態は独立表示されます。
 
-## 2. 探索 4 方式の比較・併用・認証・SPA・共有 Knowledge
+## 2. 探索 5 方式の比較・併用・認証・SPA・共有 Knowledge
 
-`/app` の探索ビューおよび Scan Setup 内の探索開始面（API: `/api/v1/workspace/exploration/*`）では、探索専用プロファイルの 4 方式を個別または併用で選択し、サーバー発行の単回確認トークンを通したうえで開始・方式別停止できます。
+`/app` の探索ビューおよび Scan Setup 内の探索開始面（API: `/api/v1/workspace/exploration/*`）では、探索専用プロファイルの 5 方式を個別または併用で選択し、サーバー発行の単回確認トークンを通したうえで開始・方式別停止できます。
 
-### 4 方式の比較
+### 5 方式の比較
 
 | 方式 ID | 表示名 | 決定論 / LLM | LLM なし動作 | 対象への追加通信 | 必須前提 | 主な用途 |
 | --- | --- | --- | --- | --- | --- | --- |
 | `http_crawler` | HTTP Crawler | 決定論 | **可** | あり（`GET`/`HEAD`/`OPTIONS` のみ） | `features.exploration_only_profile`、許可スコープ | 許可範囲内のリンク・ページ構造の低影響収集 |
 | `browser_crawler` | 決定論的 Browser Crawler | 決定論 | **可** | あり（読取ブラウザ巡回のみ） | `features.exploration_only_profile`、許可スコープ、Chromium | 画面遷移・DOM・SPA 状態の決定論的観測 |
+| `sasori_crawler` | Sasori Browser Crawler | 決定論 | **可** | あり（クリック・フォーム送信を行うため Phase 3a 制御プロキシ導入まで探索専用では利用不可） | `features.exploration_only_profile`、`features.sasori_crawl`、許可スコープ（loopback のみ・`exclude_urls` 未設定）、導入済み Sasori（`browser.sasori_dir` / `WSCAN_SASORI_DIR`・固定 SHA 一致）、Node.js、**Phase 3a 制御プロキシ** | OWASP Sasori（MIT License `Copyright (c) 2024 Karthik UJ`）。Phase 3a の制御プロキシ（メソッド遮断・除外 URL 強制）導入までは fail-closed（`control_proxy_required`）で利用不可。予算は `max_duration_seconds` とプロセス全体の同時実行上限（1）のみ適用（`max_steps` / `max_requests` は非適用） |
 | `llm_browser_agent` | LLM Browser Agent | LLM | 不可（理由表示） | あり（隔離ブラウザ・読取境界内） | `features.exploration_only_profile`、許可スコープ、有効な LLM 送信ポリシー、**人間が選択した認証済み `storage_state`** | 複雑な UI 導線の探索計画補助 |
 | `manual_observation` | 手動観測 | 決定論（受動） | **可** | **ゼロ（追加通信なし）** | なし（他 Assessment で占有中でないこと） | 人間のブラウザ操作を受動記録して Knowledge へ反映 |
 
 - **個別・併用と停止**: 複数の方式を同時に選択して開始でき、実行中は方式ごとに個別停止または全停止できます（`POST /api/v1/workspace/exploration/stop`）。通信中または待機中処理が残った状態で「観測」または「レビュー」ビューへ移ろうとすると、停止と完了確認が終わるまで切替を保留します（戻っても自動再開しません）。
 - **手動観測の追加通信ゼロと排他**: `manual_observation` のみを選択した場合、Vulix から対象サイトへの追加リクエストは厳密に 0 件です。手動観測の受信元を別 Assessment が使用中の場合は HTTP 409 で理由を返し、確認トークンは消費しません。
-- **LLM なしで動く方式**: `llm.provider: none` や `llm.send_policy: disabled` の環境でも、`http_crawler`、`browser_crawler`、`manual_observation` はそのまま利用できます。利用不可な方式（例: `llm_browser_agent`）には権限不足・LLM 無効・セッション未選択などの理由が表示されます。
+- **LLM なしで動く方式**: `llm.provider: none` や `llm.send_policy: disabled` の環境でも、`http_crawler`、`browser_crawler`、`manual_observation` はそのまま利用できます。`sasori_crawler` はクリックやフォーム送信を行うため、Phase 3a の制御プロキシ導入までは利用不可（`control_proxy_required`）です。利用不可な方式（例: `llm_browser_agent` や `sasori_crawler`）には理由が表示されます（`browser.sasori_dir` のパスは UI に表示しません）。
 - **状態変更・不明操作の除外**: `http_crawler` / `browser_crawler` / `llm_browser_agent` のいずれも、POST/PUT/PATCH/DELETE・リクエスト本文付き送信・WebSocket・スコープ外リダイレクト・サインアウト系リンク・破壊的または状態変更有無が不明な操作を境界で遮断します。
 
 ### 認証済みセッションの選択と失効時の引継ぎ
@@ -165,7 +166,7 @@ python3 main.py serve --host 127.0.0.1 --port 18765 --auth-token verify-local-to
    - `GET /api/v1/permission-boundary` — 5 プロファイル（`normal` / `agent` / `hybrid` / `exploration_only` / `advisor`）の権限マトリクス、`denial_reasons`、`feature_flag: "features.exploration_only_profile"`、`feature_enabled` を確認。
    - `GET /api/v1/workspace/descriptor?assessment_id=default` — 4 作業ビュー（`observe` / `explore` / `inspect` / `review`）、3 支援方式（`manual` / `rule_based` / `ai_assisted`）、`effective_permissions`（非加算）、`copilot`（`read_only: true` / `zero_target_tx: true`）を確認。
    - `GET /api/v1/observation/status` — 既定で `config.enabled: false`（fail-closed）であることを確認。
-   - `GET /api/v1/workspace/exploration/status?assessment_id=default` — 4 方式（`http_crawler` / `browser_crawler` / `llm_browser_agent` / `manual_observation`）の可否と理由を確認（フラグ OFF 時も `manual_observation` は `available: true`・`zero_additional_tx: true`）。
+   - `GET /api/v1/workspace/exploration/status?assessment_id=default` — 5 方式（`http_crawler` / `browser_crawler` / `sasori_crawler` / `llm_browser_agent` / `manual_observation`）の可否と理由を確認（フラグ OFF 時も `manual_observation` は `available: true`・`zero_additional_tx: true`）。
    - `GET /api/v1/context-chat/status` — Advisor コンテキストチャットの読取専用状態と LLM 送信ポリシー状態を確認。
 3. **手動観測と Advisor の追加通信ゼロ確認**: `manual_observation` を開始（単回確認トークン付き `POST /api/v1/workspace/exploration/start`）し、コンテキストチャット・Advisor カード・通知を参照しても、ローカル fixture サーバー（`127.0.0.1:18080`）へのアクセスログが 0 件のままであることを確認します。
 4. **CLI 権限境界の fail-closed 確認**: フラグ OFF のまま `--execution-profile exploration_only` を指定すると安全側に拒否（`feature_disabled` で非 0 終了）されること、また `--execution-profile exploration_only --exploration-only-profile` で明示 opt-in できることを確認します（`main.py agent` の `--llm` は `claude` / `openai` / `openai_compatible` / `ollama` のみ受理するため、LLM 送信抑止は `--llm-send-policy disabled` を併用します）。
@@ -185,7 +186,7 @@ python3 main.py agent http://127.0.0.1:18080 \
 | 常時受動観測 ON / OFF | `features.passive_observation` | `scan --passive-observation` | `GET /api/v1/observation/status`, `POST /api/v1/observation/config`, `POST /api/v1/observation/purge` | Scan Setup「常時受動観測」トグル（共通ワークスペースバーは通信状態表示のみ） |
 | 共通ワークスペース初期表示 | `workspace.default_view`, `workspace.default_assistance`, `workspace.copilot_default_open`, `workspace.preserve_legacy_modes` | — | `GET /api/v1/workspace/descriptor`, `POST /api/v1/workspace/transition`, `POST /api/v1/workspace/stop` | 上部共通ワークスペースバー（観測 / 探索 / 検査 / レビュー × 手動 / ルールベース / AI 支援） |
 | 旧モード移行・ロールバック | `workspace.preserve_legacy_modes` | — | `POST /api/v1/workspace/migration-preview`, `migration-apply`, `migration-rollback` | ヘッダー「旧モード移行」ダイアログ |
-| 探索 4 方式の開始・停止 | `features.exploration_only_profile` + `scan.target_urls` 等 | `agent --storage-state` | `GET /api/v1/workspace/exploration/status`, `POST .../start`, `POST .../stop` | 探索ビュー / Scan Setup 探索開始面 |
+| 探索 5 方式の開始・停止 | `features.exploration_only_profile` + `scan.target_urls` 等 | `agent --storage-state` | `GET /api/v1/workspace/exploration/status`, `POST .../start`, `POST .../stop` | 探索ビュー / Scan Setup 探索開始面 |
 | LLM 送信ポリシー・予算 | `llm.send_policy`, `llm.allow_external_llm`, `llm.allowed_endpoints`, `llm.runtime.*` | `--llm-send-policy`, `--allow-external-llm`, `--allowed-llm-endpoints` | `/api/v1/settings/llm/test`, `/api/v1/context-chat/status` | Scan Setup LLM 設定 / Settings |
 | Advisor カード・チャット・メモリ・通知 | `assessment_memory.share_generalized` | — | `/api/v1/scans/{scan_id}/advisor-cards`, `/api/v1/context-chat/*`, `/api/v1/projects/{project_id}/assessments/{assessment_id}/memory`, `/api/v1/workspace/notifications` | 右側常駐 Advisor パネル / Crawl → Knowledge・Task ビュー |
 

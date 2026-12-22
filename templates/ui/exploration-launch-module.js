@@ -1,7 +1,7 @@
 /* 探索専用の開始面。Advisor と検査の実行から分離する。 */
 (function (global) {
   'use strict';
-  const METHOD_ORDER = ['http_crawler', 'browser_crawler', 'llm_browser_agent', 'manual_observation'];
+  const METHOD_ORDER = ['http_crawler', 'browser_crawler', 'sasori_crawler', 'llm_browser_agent', 'manual_observation'];
   function summarizeSelection(methods) {
     return { zeroAdditionalTx: methods.length > 0 && methods.every(m => m === 'manual_observation'), deterministicAvailableWhenLlmDisabled: true };
   }
@@ -38,7 +38,8 @@
         const row = node('div'), label = node('label', '', row), check = node('input', '', label);
         check.type = 'checkbox'; check.className = ''; check.value = m.id; check.disabled = !m.available;
         label.style.flexDirection = 'row';
-        label.appendChild(doc.createTextNode(`${m.label} / ${m.state} / ${m.reason || m.last_reason || '利用可能'}`));
+        const suffix = m.completeness ? ` (${m.completeness}, ${Number(m.observed_count || 0)}件)` : '';
+        label.appendChild(doc.createTextNode(`${m.label} / ${m.state}${suffix} / ${m.reason || m.last_reason || '利用可能'}`));
         selected.push(check);
         const stop = node('button', `${m.label} を停止`, row); stop.type = 'button'; stop.disabled = m.state !== 'running';
         stop.addEventListener('click', async () => {

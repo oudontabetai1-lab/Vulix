@@ -493,6 +493,34 @@ def test_sigterm_handler_wiring_sig_ign_and_force_cleanup_verification(monkeypat
     assert provider_reaped._should_kill_own_pgid({}, None) is True
 
 
+def test_run_finally_calls_force_cleanup_sync_when_stop_is_cancelled(tmp_path: Path, monkeypatch):
+    """R1 (必須 CI): 後始末の stop() 中に CancelledError が入ったら _force_cleanup_sync() を呼んで再送出する。"""
+    root = _make_fake_sasori_dir(tmp_path, with_entry=True, sha=SASORI_PINNED_SHA)
+    fake_node = _make_fake_node(tmp_path)
+    provider = SasoriProvider(
+        feature_enabled=True,
+        sasori_dir=str(root),
+        node_executable=str(fake_node),
+        state_base_dir=tmp_path / "state",
+    )
+    events: list[str] = []
+
+    async def _fail_exec(*a, **kw):
+        raise asyncio.CancelledError()
+
+    async def _cancelled_stop():
+        events.append("stop_called")
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fail_exec)
+    monkeypatch.setattr(provider, "stop", _cancelled_stop)
+    monkeypatch.setattr(provider, "_force_cleanup_sync", lambda: events.append("force_cleanup"))
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(provider.run("http://127.0.0.1:9000/"))
+    assert events == ["stop_called", "force_cleanup"]
+
+
 def test_main_serve_keeps_sasori_dir_operator_only():
     """M6: main.py の serve 起動経路がリクエスト cfg から sasori_dir を受理しないことを保証する。"""
     src = (INSTALL_ROOT / "main.py").read_text(encoding="utf-8")

@@ -43,7 +43,7 @@ class ExecutionProfile(str, Enum):
 
 
 EXPLORATION_METHODS: frozenset[str] = frozenset({
-    "http_crawler", "browser_crawler", "llm_browser_agent", "manual_observation",
+    "http_crawler", "browser_crawler", "sasori_crawler", "llm_browser_agent", "manual_observation",
 })
 
 

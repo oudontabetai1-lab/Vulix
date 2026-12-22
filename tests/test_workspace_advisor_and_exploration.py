@@ -424,7 +424,7 @@ def test_exploration_launch_4_methods_token_scope_zero_tx_and_graph_projection(t
         assert st_resp.status_code == 200
         st = st_resp.json()
         methods_by_id = {m["id"]: m for m in st["methods"]}
-        assert set(methods_by_id) == {"http_crawler", "browser_crawler", "llm_browser_agent", "manual_observation"}
+        assert set(methods_by_id) == {"http_crawler", "browser_crawler", "sasori_crawler", "llm_browser_agent", "manual_observation"}
         assert methods_by_id["http_crawler"]["available"] is True
         assert methods_by_id["manual_observation"]["available"] is True
         assert methods_by_id["manual_observation"]["zero_additional_tx"] is True
@@ -615,7 +615,7 @@ console.log(JSON.stringify({
   clampedMobile,
 }));
 """)
-    assert res["methodOrder"] == ["http_crawler", "browser_crawler", "llm_browser_agent", "manual_observation"]
+    assert res["methodOrder"] == ["http_crawler", "browser_crawler", "sasori_crawler", "llm_browser_agent", "manual_observation"]
     assert res["manualOnly"]["zeroAdditionalTx"] is True
     assert res["mixed"]["zeroAdditionalTx"] is False
     assert res["mixed"]["deterministicAvailableWhenLlmDisabled"] is True
