@@ -13,6 +13,13 @@ FIELDS = (
 )
 
 
+@pytest.fixture(autouse=True)
+def _restore_catalog_cache(monkeypatch):
+    # 読み込みキャッシュは3つで1組。_loaded だけ戻すと空や偽の _entries が後のテストに残る。
+    for name in ("_loaded", "_version", "_entries"):
+        monkeypatch.setattr(catalog, name, getattr(catalog, name))
+
+
 def test_catalog_matches_registry_and_has_plain_text_in_both_languages():
     data = json.loads(catalog._CATALOG_PATH.read_text(encoding="utf-8"))
     assert data["schema_version"] == "1.0.0"
