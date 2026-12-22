@@ -3973,6 +3973,10 @@ async def run_serve(args):
         Unlike the legacy one-shot flow, this never shuts the server down —
         the dashboard stays up so the operator can launch the next scan.
         """
+        # header_refresh_cmd はシェル実行なのでオペレーター専用（scan CLI のみ）。
+        # serve では REST・WS・定期実行のどの要求からも受け付けない。
+        if cfg.pop("header_refresh_cmd", None):
+            console.print("[yellow]要求の header_refresh_cmd は無視しました[/yellow]")
         url = cfg.get("url", "").strip()
         args._scan_terminal_status = None
         if not url:
@@ -4559,7 +4563,6 @@ async def run_serve(args):
                 manual_crawl_path=cfg.get("manual_crawl_file", "") or "",
                 proxy_export_path=cfg.get("proxy_export_file", "") or cfg.get("proxy_export", "") or "",
                 headers=_hdrs,
-                header_refresh_cmd=cfg.get("header_refresh_cmd", "") or "",
                 header_refresh_interval=float(cfg.get("header_refresh_interval", 0.0) or 0.0),
                 header_scope_enforce=cfg.get(
                     "header_scope_enforce",

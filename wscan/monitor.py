@@ -34,7 +34,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
-from wscan.url_scope import redact_event_data, ws_origin_allowed
+from wscan.url_scope import cross_site_rejection, redact_event_data, ws_origin_allowed
 from wscan.eta_estimator import EtaEstimator, EtaEstimate
 
 
@@ -668,6 +668,22 @@ class MonitorServer:
                 {"error": "認証が必要です。Authorization: Bearer <token> ヘッダーを付与してください。"},
                 status_code=401,
             )
+
+        # 後から登録した方が外側になるので、認証より先に（認証の有無に関係なく）効く。
+        @app.middleware("http")
+        async def _cross_site_middleware(request: Request, call_next):
+            rejected = cross_site_rejection(
+                request.method, request.url.path, request.headers,
+                request.url.scheme, self.allowed_ws_origins,
+            )
+            if rejected is None:
+                return await call_next(request)
+            status, message = rejected
+            _logger.warning(
+                "Rejected %s %r (%d, Origin %r)", request.method, request.url.path[:200],
+                status, request.headers.get("origin", "")[:200],
+            )
+            return JSONResponse({"error": message}, status_code=status)
 
         @app.get("/favicon.ico", include_in_schema=False)
         async def favicon():
