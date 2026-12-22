@@ -237,6 +237,21 @@ export WSCAN_ALLOWED_WS_ORIGINS="https://wscan.intra.example.com"   # 複数は�
 ログに `Rejected /ws connection from untrusted Origin` と Origin の値が出ます。
 この確認は DNS rebinding を防ぐものではないため、認証トークンは引き続き設定してください。
 
+### 状態を変える HTTP 要求の確認
+
+POST / PUT / PATCH / DELETE は、認証の有無にかかわらず次の条件で拒否します。
+
+- `Origin` があり、上の表で「拒否」になる（HTTP 403）。
+- `Origin` がなく、`Sec-Fetch-Site: cross-site`（HTTP 403）。
+- `/api/` で本文があり、`Content-Type` が `application/json` でない（HTTP 415）。
+  ファイルアップロードの API は対象外です。
+
+`Origin` も `Sec-Fetch-Site` もない要求（curl / CI）はこれまでどおり通りますが、JSON を送る
+ときは `Content-Type: application/json` を指定してください。
+
+`header_refresh_cmd` はシェルでコマンドを実行するため、`serve` では要求から受け付けません
+（`scan --header-refresh-cmd` で使ってください）。
+
 ---
 
 ## 5. API / CI からの利用
