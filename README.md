@@ -10,7 +10,7 @@
 
 > **exploration engine への進化は段階的**です。現行の実装・CLI（`python3 main.py …`・内部パッケージ `wscan/`）はそのまま利用でき、Vulix ブランドと新しいエンジン語彙（Observer/Mapper/Planner/Executor/Evaluator/Learner）へ加算的に移行します。
 
-> **基本の操作面はブラウザで開くダッシュボードです**（`python3 main.py serve`）。通常・Agent・Hybrid の起動、機能フラグの切り替え、進捗確認、結果閲覧までダッシュボードで完結します。`scan`・`agent` などの CLI サブコマンドは自動化・CI・スクリプト用の補助入口です。
+> **基本の操作面はブラウザで開くダッシュボードです**（`python3 main.py serve --host 127.0.0.1`）。通常・Agent・Hybrid の起動、機能フラグの切り替え、進捗確認、結果閲覧までダッシュボードで完結します。`scan`・`agent` などの CLI サブコマンドは自動化・CI・スクリプト用の補助入口です。
 
 Vulix のモジュール入口では `python -m vulix explore URL` を `scan` の別名として、`python -m vulix replay URL --flows FILE`（または `--har FILE`）を記録フロー/HAR 再生として利用できます（`replay` は `scan` の別名で、内部は同じ `--flows`/`--har` 経路）。利用可能な別名は `python -m vulix --help` にも表示されます。パッケージとして `pip install .` すると、同じ入口が `vulix <subcommand> ...` コマンドとしても使えます（`python -m vulix` と同等の委譲）。
 
@@ -54,6 +54,8 @@ Vulix のモジュール入口では `python -m vulix explore URL` を `scan` �
 | [チェックリファレンス（日本語）](docs/checks_ja.md) / [English](docs/checks_en.md) | カタログ説明と静的な capability 宣言 |
 | [OOB メール設定](docs/oob_email_ja.md) | blind XSS/SSRF、メールヘッダ注入の確証 |
 | [トラブルシューティング](docs/troubleshooting_ja.md) | アクセス失敗、認証、検出漏れの切り分け |
+| [コントリビューションガイド](CONTRIBUTING.md) | 開発環境、テスト、PR の手順 |
+| [セキュリティポリシー](SECURITY.md) | 脆弱性の非公開報告手順 |
 
 ## 1. 概要 — 3モードの使い分け
 
@@ -181,7 +183,7 @@ Agent モードの CLI で選べる検査種別は `xss sqli ssti os path_traver
 
 ### 統合ダッシュボード (/app)
 
-Vulix の標準ダッシュボードは `/app` です。`python3 main.py serve` を起動すると、ブラウザで `/app`（ポータル表示）が既定で開きます。`main.py scan` および `main.py agent` コマンドでダッシュボードを起動する場合も `/app` シェルが標準となり、開始されたスキャンのライブ Monitor 画面（`/app#/monitor?scan=<scan_id>`）へ直接ディープリンクして表示・ブラウザオープンします。ポータルではなく該当スキャンのライブ監視画面へ直接着地するため、従来のライブモニターと同じ感覚で進捗を確認できます（`--no-monitor` 指定時および `batch` モード実行時はダッシュボードの起動・ブラウザオープンは行われません）。
+Vulix の標準ダッシュボードは `/app` です。`python3 main.py serve --host 127.0.0.1` を起動すると、ブラウザで `/app`（ポータル表示）が既定で開きます。`main.py scan` および `main.py agent` コマンドでダッシュボードを起動する場合も `/app` シェルが標準となり、開始されたスキャンのライブ Monitor 画面（`/app#/monitor?scan=<scan_id>`）へ直接ディープリンクして表示・ブラウザオープンします。ポータルではなく該当スキャンのライブ監視画面へ直接着地するため、従来のライブモニターと同じ感覚で進捗を確認できます（`--no-monitor` 指定時および `batch` モード実行時はダッシュボードの起動・ブラウザオープンは行われません）。
 
 `/app` の上部には **共通ワークスペースヘッダー** を常駐させ、同じ Assessment の中で **4 つの作業ビュー（観測・探索・検査・レビュー）** と **独立した支援方式（手動・ルールベース・AI 支援）** を往来できます。ヘッダーには Assessment、対象（資格情報マスク済み）、現在の作業ビュー、支援方式（利用不可の組み合わせは理由を表示。Hybrid は新規の独立選択肢には含めず、旧 Normal / Agent / Hybrid 設定の出自・履歴・切り戻しを維持した非破壊の移行プレビューを提供）、通信状態、実行中ジョブ、停止操作、および全ビューで任意・読取専用のコパイロット（コンテキストチャット連携・LLM 無効時でも基本操作は継続可能）を常に表示します。ビューを移るだけでは開始・再開・再送・権限変更のどれも起こらず、権限変更には範囲と影響の明示確認とサーバー側権限境界の再検証を通します。通信中に観測またはレビューへ移る際は追加通信と待機中処理の停止を確認してから切り替え（停止不能・状態不明時は理由を示して保留、戻っても自動再開なし）、観測・レビューでは対象への追加通信を行いません。同じ Assessment 内ではサイトマップ/グラフ・通信履歴・結果/証跡・会話・ノート・進捗を共有しつつ、別の Assessment や認証主体には選択・機密データ・下書き・許可を持ち越しません。詳細は [ダッシュボード利用ガイド](docs/dashboard_usage_ja.md#共通ワークスペースの作業ビューと支援方式) を参照してください。
 
@@ -201,7 +203,7 @@ Vulix の標準ダッシュボードは `/app` です。`python3 main.py serve` 
 
 ## 3. クイックスタート
 
-> 基本はダッシュボードです。`python3 main.py serve` で起動し、ブラウザから設定・実行するのが標準的な使い方です（[5. ダッシュボード](#5-ダッシュボード)）。以下の CLI 手順は自動化・最短確認用の補助です。
+> 基本はダッシュボードです。`python3 main.py serve --host 127.0.0.1` で起動し、ブラウザから設定・実行するのが標準的な使い方です（[5. ダッシュボード](#5-ダッシュボード)）。以下の CLI 手順は自動化・最短確認用の補助です。
 
 ### 通常モード — 最短手順
 
@@ -265,8 +267,8 @@ python3 main.py serve --host 127.0.0.1 --port 8765
 Python 3.11 以上を推奨します。
 
 ```bash
-git clone https://github.com/oudontabetai1-lab/AutoXSScheckTool.git
-cd AutoXSScheckTool
+git clone https://github.com/oudontabetai1-lab/Vulix.git
+cd Vulix
 ```
 
 <!-- vulix-install:start -->
@@ -333,7 +335,7 @@ TOTP はネイティブ生成を利用でき、従来の `mcp-totp-authenticator
 python3 main.py serve --host 127.0.0.1 --port 8765
 ```
 
-- **統合ダッシュボード (`/app`)**: `python3 main.py serve` 実行時に既定で起動・表示される標準ダッシュボードです。公式ロゴ（`vulix-logo-mark.png`）を配した左ナビゲーションレイルと上部ヘッダー（現在タイトル・接続バッジ）を備え、ポータル、スキャン履歴、監査ログ、Scan Setup、Monitor、Findings、Crawl、Traffic、Agent Skills、Settings のすべての機能を1つの画面で完結して利用できます。`main.py scan` および `main.py agent` コマンドでダッシュボードを起動する場合も `/app` シェルのライブ Monitor 画面（`/app#/monitor?scan=<scan_id>`）へ直接ディープリンクして表示・ブラウザオープンします（`--no-monitor` 指定時および `batch` モード実行時はダッシュボードの起動・ブラウザオープンは行われません）。これは通常の Web 運用および `serve` によるダッシュボード操作面（UI シェル）であり、自律探索を行う Agent / Hybrid エンジン内部の自律動作そのものとは区別されます。Traffic 画面（`/app#/traffic`）はスキャン中に記録された HTTP トラフィックの読み取り専用閲覧を提供し、リプレイ・ミューテーション・プロキシ連携は未提供のため無効表示されます。
+- **統合ダッシュボード (`/app`)**: `python3 main.py serve --host 127.0.0.1` 実行時に既定で起動・表示される標準ダッシュボードです。公式ロゴ（`vulix-logo-mark.png`）を配した左ナビゲーションレイルと上部ヘッダー（現在タイトル・接続バッジ）を備え、ポータル、スキャン履歴、監査ログ、Scan Setup、Monitor、Findings、Crawl、Traffic、Agent Skills、Settings のすべての機能を1つの画面で完結して利用できます。`main.py scan` および `main.py agent` コマンドでダッシュボードを起動する場合も `/app` シェルのライブ Monitor 画面（`/app#/monitor?scan=<scan_id>`）へ直接ディープリンクして表示・ブラウザオープンします（`--no-monitor` 指定時および `batch` モード実行時はダッシュボードの起動・ブラウザオープンは行われません）。これは通常の Web 運用および `serve` によるダッシュボード操作面（UI シェル）であり、自律探索を行う Agent / Hybrid エンジン内部の自律動作そのものとは区別されます。Traffic 画面（`/app#/traffic`）はスキャン中に記録された HTTP トラフィックの読み取り専用閲覧を提供し、リプレイ・ミューテーション・プロキシ連携は未提供のため無効表示されます。
 - **3ペイン Monitor**: 統合画面内の Monitor は巡回マップ・ブラウザ画面・ログ/Findings の3ペイン構成で、境界セパレータのドラッグ操作およびキーボード（矢印キー）によるリサイズ、折りたたみ・最大化、3種のレイアウトプリセット（標準・ブラウザ優先・ログ優先）、localStorage へのレイアウト保持、狭小画面での縦積み表示に対応します。
 - **Scan Setup と事前診断パネル (Readiness Panel)**: 5つの設定タブ（クロール・スコープ、検査項目・ペイロード、認証・ネットワーク、AI・自律探索、高度な設定・フロー）に加え、スキャン開始前に準備状況（DNS、HTTP 到達性、Proxy、TLS、Chromium、出力先、認証、WebSocket、スキャナ前提条件）を診断する事前サマリーパネル（Setup readiness panel）を備え、非合格項目の確認や設定変更時の再診断に対応します。
 - **Crawl <-> Findings 相互連携**: Crawl グラフ上のノード詳細から該当 URL の Finding 一覧（件数表示、未読込時は「unknown」）へ遷移でき、Findings 詳細からは Crawl グラフ上の該当ノード（未検出時は「クロールグラフ未検出」）へ直接リンクできます。
@@ -463,10 +465,10 @@ python3 main.py scan URL [URL ...] [options]
 | `--llm-send-policy POLICY` | config `llm.send_policy`（`local_only`） | LLM 送信ポリシー（`disabled` / `local_only` / `external_explicit`） |
 | `--allow-external-llm` | `false` | 外部 LLM（Claude/OpenAI/Gemini/外部互換）への送信を明示許可 |
 | `--allowed-llm-endpoints URL...` | 空 | 送信を許可する LLM エンドポイント URL/オリジン一覧 |
-
-既存設定で通常スキャン等から外部 LLM を使う場合は、`llm.send_policy: external_explicit` と `llm.allow_external_llm: true` を明示してください（未設定時は `local_only`）。`allow_external_llm` は真偽値の `true` だけを有効とみなし（`"false"` などの文字列は無効）、`allowed_endpoints` に不正な型を指定した場合は全送信先を止めます。外部 LLM が止まった場合は、理由がコンソール警告とレポートの observability（`llm_policy_blocked:external_blocked_local_only` など）に記録されます。Agent/Hybrid は browser-use のメッセージ（テキスト／画像 part）を構造を保ったまま走査し、各テキストの機密を伏せてから送ります。外部 provider は上記の明示許可（`external_explicit` + `allow_external_llm`）があるときだけ送信され、許可が無ければ実行が停止します。スクリーンショット等の画像 part は伏せられないため、外部 provider へは明示許可に加えて vision が有効（`agent_vision` が `off` でない）のときだけ送られ、vision 無効時は画像を含む呼び出しを止めます。未知の part 型や判断不能な内容を含む呼び出しはその 1 回だけ止め、理由（`llm_input_blocked:<理由>`）をカバレッジの欠落として記録します。
 | `--max-forms N` | `50` | 1ページの最大フォーム数 |
 | `--flows FILE...` | なし | `record` で保存したフロー JSON を、その `navigate` 先が一致したクロール済みページの攻撃直前に再生（カート投入等のページ単位前提操作）。複数指定可。サイト全体の認証は `--cookie`/自動ログインを使う |
+
+既存設定で通常スキャン等から外部 LLM を使う場合は、`llm.send_policy: external_explicit` と `llm.allow_external_llm: true` を明示してください（未設定時は `local_only`）。`allow_external_llm` は真偽値の `true` だけを有効とみなし（`"false"` などの文字列は無効）、`allowed_endpoints` に不正な型を指定した場合は全送信先を止めます。外部 LLM が止まった場合は、理由がコンソール警告とレポートの observability（`llm_policy_blocked:external_blocked_local_only` など）に記録されます。Agent/Hybrid は browser-use のメッセージ（テキスト／画像 part）を構造を保ったまま走査し、各テキストの機密を伏せてから送ります。外部 provider は上記の明示許可（`external_explicit` + `allow_external_llm`）があるときだけ送信され、許可が無ければ実行が停止します。スクリーンショット等の画像 part は伏せられないため、外部 provider へは明示許可に加えて vision が有効（`agent_vision` が `off` でない）のときだけ送られ、vision 無効時は画像を含む呼び出しを止めます。未知の part 型や判断不能な内容を含む呼び出しはその 1 回だけ止め、理由（`llm_input_blocked:<理由>`）をカバレッジの欠落として記録します。
 
 スコープ・認証・通信:
 
@@ -498,7 +500,7 @@ python3 main.py scan URL [URL ...] [options]
 | `--mfa-selector CSS` | 空 | OTP 欄の完全 CSS selector（最優先）。曖昧・非表示なら入力しない |
 | `--mfa-totp-uri URI` | 空 | `otpauth://totp/...` からネイティブ TOTP を生成 |
 | `--mfa-totp-secret BASE32` | 空 | 生 Base32 シークレットからネイティブ TOTP を生成 |
-| `--mfa-totp-qr FILE` | 空 | QR 画像からネイティブ TOTP を生成（opencv は任意依存） |
+| `--mfa-totp-qr FILE` | 空 | QR 画像からネイティブ TOTP を生成（`qr` extra が必要） |
 | `--mfa-totp-digits N` | `6` | 生 Base32 / QR 用の TOTP 桁数 |
 | `--mfa-totp-period SEC` | `30` | 生 Base32 / QR 用の TOTP 周期秒 |
 | `--mfa-totp-algorithm ALG` | `SHA1` | 生 Base32 / QR 用のハッシュ（SHA1/SHA256/SHA512） |
@@ -543,7 +545,7 @@ python3 main.py scan URL [URL ...] [options]
 | `--no-open-report` | 自動表示有効 | 完了時の HTML 自動表示を無効化 |
 | `--open-report` | 自動表示（`--no-monitor` 時は抑止） | `--no-monitor` でも HTML レポートを強制的に開く |
 | `--learning-file FILE` | `<state>/payload_learning.json` | 学習データファイル（`<state>` は下記） |
-| `--dom-xss` | `false` | DOM-based XSS を追加 |
+| `--dom-xss` | `false` | `--checks` で検査項目を明示的に絞ったとき `dom_xss` を追加する互換フラグ（既定の 27 項目には `dom_xss` が含まれるため、既定スキャンでは指定不要。外したいときは `--checks` で明示指定） |
 | `--no-ai-analysis` | 有効 | スキャン後 AI 分析を無効化 |
 | `--no-waf-detection` | 有効 | WAF 検出を無効化 |
 | `--no-payload-learning` | 有効 | 成功率学習を無効化 |
@@ -577,6 +579,8 @@ python3 main.py scan URL [URL ...] [options]
 | `--previous-scan DIR` | なし | 前回 `evidence.json` と差分比較 |
 | `--passive-observation` | `features.passive_observation` (`false`) | 設定スコープに対する常時受動観測パイプラインを有効化（追加通信なし） |
 | `--auto-config / --no-auto-config` | `false` | 起動時の設定ウィザード |
+
+> **`features.dom_xss` / `--dom-xss` の挙動**: `dom_xss` は既定の 27 項目（`DEFAULT_CHECKS`）に含まれるため、`features.dom_xss: false` にしても既定スキャンでは実行されます。外したいときは `--checks` で実行する検査項目を明示的に指定してください。`--dom-xss` は `--checks` で絞った場合に `dom_xss` を追加するフラグです。
 
 通常モードの自動ログインは設定した入力欄を優先し、フォーム単位の自動検出で単一画面・ユーザー名→パスワードの二段階・ログイン modal・SPA の送信ボタンを補います。登録・再設定・検索・プロフィール更新や複数候補は自動入力を止め、理由を観測性レポートに残します。成功文字列の指定がない場合は独立した成功証拠が2つ必要です（URL遷移だけでは成功扱いしません）。認証要求・応答の本文とヘッダは監査ログに保存しません。
 
@@ -707,9 +711,9 @@ python3 main.py import-payloads [options]
 | `--output FILE` | `<state>/community_payloads.yaml` | 保存先（`<state>` は下記） |
 | `--allow-destructive` | 無効 | 既定で除外する破壊的パターンも保持 |
 | `--per-type-cap N` | なし | チェック種別ごとの上限 |
+| `--check xss,sqli` | 全対応ソース | 取り込む種別を限定 |
 
 > **`<state>`（学習データ・community payloads の置き場）**: `WSCAN_STATE_DIR` > ソース checkout なら従来どおり `config/` > `$XDG_STATE_HOME/vulix` > `~/.local/state/vulix`。`pip install .` 等の読取専用配置でも書込可能。読取は state に無ければインストール内 `config/` の既存ファイルを使う（後方互換）。書込不可なら警告を出して学習/取込のみスキップし、scan は継続する。
-| `--check xss,sqli` | 全対応ソース | 取り込む種別を限定 |
 
 取り込み時だけネットワークを使用し、スキャン時は生成済み YAML を読みます。
 
@@ -732,7 +736,7 @@ python3 main.py capability-matrix -o cap.md  # ファイルへ書き出し
 
 ## 7. 設定リファレンス
 
-`config/wscan.yaml` は CLI とダッシュボードの既定値です。明示した CLI/UI 値が優先します。型は YAML 上の型、既定値は現行ファイルの値です。`accounts:` と `notifications:` は設定ローダーへ接続されていないため、この表には載せません。複数アカウントは CLI/UI、通知は CLI またはポータルの通知設定を使用してください。
+`config/wscan.yaml` は CLI とダッシュボードの既定値です。明示した CLI/UI 値が優先します。型は YAML 上の型、既定値は現行ファイルの値です。`accounts:` と `notifications:` は現行版では設定ローダーに接続されておらず、記述しても読み込まれません（無視されます）。この表には載せません。平文パスワードを YAML に書かないでください。複数アカウントは CLI/UI、通知は CLI またはポータルの通知設定を使用してください。
 
 対応欄の「UI」はダッシュボード、「serve」はサーバー起動オプション、「—」は直接対応する CLI/UI がないことを示します。
 
@@ -750,10 +754,11 @@ python3 main.py capability-matrix -o cap.md  # ファイルへ書き出し
 | `scan.access_urls` | list[str] | `[]` | `--access-url`, `--access-urls-file` / スコープ・除外 |
 | `scan.manual_crawl_file` | str | `""` | `--manual-crawl` / 手動巡回 |
 | `scan.state_profile` | enum | `unrestricted` | `--state-profile` / 状態変更プロファイル |
+| `scan.allow_state_changing_probes` | bool | `false`（現行ファイルではコメントアウト） | `--allow-state-changing-probes` / ダッシュボード「状態変更プローブ許可」 |
 | `scan.request_delay` | float | `0.5` | `--delay` / 基本設定 |
 | `scan.navigation_retries` | int | `2` | `--navigation-retries` / 基本設定 |
 
-状態変更し得る権限昇格プローブは YAML の有効キーではなく、`--allow-state-changing-probes` またはダッシュボードで明示的に許可します。
+`scan.allow_state_changing_probes` は YAML でも有効なキーです（`config/wscan.yaml` の `scan:` 配下に `allow_state_changing_probes: true` を書くと読み込まれます。既定は `false`）。状態変更し得る権限昇格・SPAプローブが許可されるため、本番環境では `true` にしないでください。具体的には、権限昇格プローブに加えて、SPA 自動有効化時のクリック探索と、SPA 観測で取得した非 GET ボディ（状態変更リクエスト）の再送も解禁されます。`features.sasori_crawl` が有効な場合は、Sasori クローラからの `POST`/`PUT`/`PATCH`/`DELETE` も許可されます。検証環境で明示的に許可する場合は `--allow-state-changing-probes` またはダッシュボードの機能フラグでも指定できます。
 
 ### `browser`
 
@@ -857,7 +862,7 @@ llm:
 
 | キー | 型 | 既定値 | 対応 CLI / UI |
 | --- | --- | --- | --- |
-| `features.dom_xss` | bool | `false` | `--dom-xss` / 検査項目・機能フラグ |
+| `features.dom_xss` | bool | `false` | `--dom-xss` / 検査項目・機能フラグ（`dom_xss` は既定 27 項目に含まれるため、`false` でも既定では実行される。外すには `--checks` で明示指定） |
 | `features.ai_analysis` | bool | `true` | `--no-ai-analysis` / 機能フラグ |
 | `features.waf_detection` | bool | `true` | `--no-waf-detection` / 機能フラグ |
 | `features.payload_learning` | bool | `true` | `--no-payload-learning` / 機能フラグ |
@@ -878,7 +883,7 @@ llm:
 | `features.agent_experience_memory` | bool | `false` | `agent --experience-memory` / 「Agent 経験記憶」 |
 | `features.agent_grounding_tools` | bool | `true` | `agent --grounding-tools/--no-grounding-tools` / 「Agent 決定論確認ツール」 |
 | `features.exploration_only_profile` | bool | `false` | `agent --exploration-only-profile` / 「探索専用/Advisor 権限境界」（opt-in） |
-| `features.sasori_crawl` | bool | `false` | `--sasori-crawl` / ダッシュボード「Sasori ブラウザクロール」・探索方式 `sasori_crawler`（任意・MIT License `Copyright (c) 2024 Karthik UJ`）。ローカル制御プロキシ経由で `GET`/`HEAD`/`OPTIONS`・除外 URL・スコープを強制し、HTTPS 対象は TLS 復号未実装のため `https_target_unsupported` で利用不可 |
+| `features.sasori_crawl` | bool | `false` | `--sasori-crawl` / ダッシュボード「Sasori ブラウザクロール」・探索方式 `sasori_crawler`（任意・MIT License `Copyright (c) 2024 Karthik UJ`）。ローカル制御プロキシ経由で、既定では `GET`/`HEAD`/`OPTIONS`（`scan.allow_state_changing_probes` 有効時を除く）・除外 URL・スコープを強制し、HTTPS 対象は TLS 復号未実装のため `https_target_unsupported` で利用不可 |
 
 ### `workspace` / `assessment_memory`
 
@@ -1293,6 +1298,7 @@ Depth、Max Forms、Max Payloads、Concurrency を下げ、Delay を増やしま
 ### ライセンス
 
 本ソフトウェアは MIT License の下で提供されます。全文はリポジトリ直下の [LICENSE](LICENSE) を参照してください。無保証で提供されます。
+コントリビューションの手順は [CONTRIBUTING.md](CONTRIBUTING.md)、脆弱性の報告方法は [SECURITY.md](SECURITY.md) を参照してください。
 
 ### 設計参考元
 

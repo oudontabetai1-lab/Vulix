@@ -1614,8 +1614,9 @@ Examples:
     scan.add_argument(
         "--mfa-totp-qr", metavar="FILE",
         default="",
-        help="TOTPのQRコード画像ファイル（PNG等）。opencvが必要"
-             "（pip install opencv-python-headless）。未指定時は config / env WSCAN_MFA_TOTP_QR。",
+        help="TOTPのQRコード画像ファイル（PNG等）。QR読み取りには qr extra が必要"
+             "（python3 -m pip install '.[qr]' または -r requirements-qr.txt）。"
+             "未指定時は config / env WSCAN_MFA_TOTP_QR。",
     )
     # digits/period/algorithm は config(wscan.yaml)の値を既定として尊重する
     # （0/空だと ScanEngine が override を送らず 6/30/SHA1 に落ちるため。他の
@@ -1688,7 +1689,12 @@ Examples:
     # S-1: DOM XSS
     scan.add_argument(
         "--dom-xss", action="store_true", default=_CFG.get("dom_xss", False),
-        help="Enable DOM-based XSS detection (hooks browser DOM sinks via Playwright).",
+        help=(
+            "Add dom_xss to --checks when checks are explicitly selected. "
+            "dom_xss is already in the default 27 checks, so features.dom_xss: false "
+            "does not disable it; use --checks to exclude it. "
+            "(hooks browser DOM sinks via Playwright)"
+        ),
     )
     # Feature flags that can also be toggled via config
     scan.add_argument(

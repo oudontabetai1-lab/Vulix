@@ -2259,7 +2259,7 @@ https://example.com/search?q=test" style="width:100%;font-family:monospace;font-
         <div style="font-size:0.78rem;color:var(--text-muted);margin-bottom:14px;line-height:1.6">
           LLM が Playwright ブラウザを直接操作して自律的に脆弱性を探索します。<br>
           従来のクロール→攻撃パイプラインとは異なり、LLM 自身がページを観察し、ペイロードを選択し、結果を判断します。<br>
-          <strong style="color:var(--accent)">必要:</strong> <code>pip install browser-use</code> と LLM API キー（ANTHROPIC_API_KEY / OPENAI_API_KEY）
+          <strong style="color:var(--accent)">必要:</strong> <code>python3 -m pip install -r requirements-agent.txt</code>（または <code>pip install '.[agent]'</code>）と LLM の設定（Claude / OpenAI は API キー、Ollama は API キー不要）
         </div>
 
         <div class="cfg-grid">
@@ -2344,7 +2344,7 @@ https://example.com/search?q=test" style="width:100%;font-family:monospace;font-
           最終レポートには、Phase2 の決定論的Finding（確実性）と Phase1 の Agent発見（独自性）を
           出自ラベル付きで<strong>併記</strong>します＝確実性と独自性の中間。<br>
           複雑な認証フロー・SPA・動的ページの発見と、網羅的なペイロードテストを組み合わせます。<br>
-          <span style="color:var(--accent)">必要:</span> <code>pip install browser-use</code> と LLM API キー
+          <span style="color:var(--accent)">必要:</span> <code>python3 -m pip install -r requirements-agent.txt</code>（または <code>pip install '.[agent]'</code>）と LLM の設定（Claude / OpenAI は API キー、Ollama は API キー不要）
         </div>
 
         <div class="cfg-section-title">Agent偵察設定</div>

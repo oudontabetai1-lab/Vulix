@@ -505,8 +505,8 @@
       "references": [
         {
           "kind": "OWASP",
-          "id": "WSTG-INJT-16",
-          "url": "https://wstg.owasp.org/latest/11-Injection/16-Host_Header_Injection/"
+          "id": "WSTG-INPV-17",
+          "url": "https://wstg.owasp.org/v4.2/4-Web_Application_Security_Testing/07-Input_Validation_Testing/17-Testing_for_Host_Header_Injection/"
         }
       ],
       "en": {

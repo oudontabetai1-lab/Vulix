@@ -3,7 +3,12 @@
 # Usage:
 #   1. Set a token:   export WSCAN_AUTH_TOKEN="$(openssl rand -hex 16)"
 #   2. Start:         docker compose up -d --build
-#   3. Open:          http://<server-lan-ip>:8765  (log in with the token)
+#   3. Open:          http://127.0.0.1:8765  (log in with the token)
+#
+# By default the port is published only on host loopback (127.0.0.1).
+# To expose it on the LAN, set WSCAN_BIND_HOST=0.0.0.0 (or a specific LAN IP)
+# together with a strong WSCAN_AUTH_TOKEN, and restrict source addresses with
+# a firewall or equivalent network controls.
 #
 # Reports persist under ./output on the host. Drop a customized
 # config/wscan.yaml in place before building to change scan defaults.
