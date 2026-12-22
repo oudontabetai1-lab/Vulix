@@ -1645,6 +1645,10 @@ class MonitorServer:
                     status_code=409,
                 )
 
+            config = {
+                k: v for k, v in config.items()
+                if k not in ("llm_effective_roles", "llm_profile_warnings")
+            }
             self.scan_request_data = config
             self.scan_request_event.set()
             self.api_scan_id = str(int(time.time()))
@@ -3845,7 +3849,10 @@ class MonitorServer:
         """
         if self.scan_in_progress or self.scan_request_event.is_set():
             return False
-        self.scan_request_data = dict(config or {})
+        self.scan_request_data = {
+            k: v for k, v in dict(config or {}).items()
+            if k not in ("llm_effective_roles", "llm_profile_warnings")
+        }
         self.api_scan_id = str(int(time.time()))
         self._begin_scan_snapshot()
         self.api_scan_status = "scanning"
@@ -4121,7 +4128,10 @@ class MonitorServer:
                 except RuntimeError:
                     pass
                 return
-            self.scan_request_data = cfg
+            self.scan_request_data = {
+                k: v for k, v in cfg.items()
+                if k not in ("llm_effective_roles", "llm_profile_warnings")
+            }
             self.api_scan_id = str(int(time.time()))
             self._begin_scan_snapshot()
             self.api_scan_status = "scanning"

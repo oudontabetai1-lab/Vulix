@@ -272,7 +272,13 @@ def test_endpoints_versions_auth_readonly_and_legacy():
             assert client.post(url, headers=headers, json={}).status_code == 405
         for params in ({"mode": "unknown"}, {"profile": "unknown"}, {"mode": "agent", "profile": "read-only"}):
             assert client.get("/api/v1/settings/effective", headers=headers, params=params).status_code == 400
-        assert client.get("/api/config/defaults", headers=headers).json() == srv.default_scan_cfg
+        defaults_body = client.get("/api/config/defaults", headers=headers).json()
+        assert isinstance(defaults_body.get("llm_effective_roles"), list)
+        stripped_defaults = {
+            k: v for k, v in defaults_body.items()
+            if k not in ("llm_effective_roles", "llm_profile_warnings")
+        }
+        assert stripped_defaults == srv.default_scan_cfg
         assert set(client.get("/api/v1/settings", headers=headers).json()) == {"notifications"}
         result = client.get("/api/v1/settings/effective", headers=headers).json()
         assert result["values"]["depth"] == 4

@@ -437,6 +437,16 @@ def test_monitor_defaults_api_exposes_effective_roles_without_secrets(monkeypatc
     assert secret not in raw_text
     assert "api_key_env" not in raw_text
 
+    # /api/config/defaults の応答に url を足してそのまま /api/v1/scan へ渡しても、
+    # 派生表示用キーはスキャン設定として取り込まれない。
+    scan_payload = dict(body)
+    scan_payload["url"] = "http://127.0.0.1:8000"
+    scan_payload["llm_profile_warnings"] = ["dummy-warning"]
+    scan_resp = client.post("/api/v1/scan", json={"config": scan_payload})
+    assert scan_resp.status_code == 200
+    assert "llm_effective_roles" not in mon.scan_request_data
+    assert "llm_profile_warnings" not in mon.scan_request_data
+
 
 # ---------------------------------------------------------------------------
 # 3. レビュー指摘（M1〜M4・L4）の回帰テスト
