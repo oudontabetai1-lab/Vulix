@@ -402,7 +402,9 @@ features:
 # ──────────────────────────────────────────────────────────
 # A: 複数アカウント権限昇格
 # ──────────────────────────────────────────────────────────
-# auto_register / auto_register_count は scan CLI と serve が読み込む。list は scan CLI だけ。
+# auto_register / auto_register_count の値が既定値として効くのは、scan CLI、/monitor 画面、
+# キーを省いた REST 要求（定期スキャンを含む）。/app の Setup 画面では画面の値が使われる。
+# list は scan CLI だけが使う。
 # serve（ダッシュボード）では list を使わない。理由: 任意のログイン URL へ資格情報を
 # 送れてしまうため。
 # CLI（--accounts / --accounts-file / --auto-register）やダッシュボードで指定した

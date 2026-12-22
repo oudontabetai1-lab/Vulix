@@ -9734,6 +9734,7 @@ class ScanEngine:
         # 最大10リクエスト×60s×retries で数十分かかりうるため、先に決定論スキャンの成果物を確実に
         # 残し、途中中断でも core report を失わない。
         self._phase_report()
+        await self._drain_notifications()  # 完了通知（長い AI 分析の前に送り切る）
         # A-1: post-scan AI analysis（永続化後に実行）。その report-role 呼び出しは evidence.json の
         # llm_calls 集計後に llm_calls.jsonl へ追記されるため、完了後に集計値だけ refresh して
         # 監査ファイルと総数を一致させる（core report/report ファイルはそのまま）。
@@ -9929,8 +9930,9 @@ class ScanEngine:
             }
             try:
                 import asyncio as _asyncio
-                _loop = _asyncio.get_event_loop()
-                _loop.run_until_complete(
+                # ここは実行中ループ内の同期関数。task にして _phase_report_async が drain する。
+                _loop = _asyncio.get_running_loop()
+                self._notify_tasks.append(_loop.create_task(
                     self._notifier.notify_scan_complete(
                         _summary,
                         target_url=self.target_url,
@@ -9939,9 +9941,9 @@ class ScanEngine:
                         status=terminal_status,
                         status_reason="; ".join(self.wave_errors),
                     )
-                )
+                ))
             except Exception as _notify_err:
-                console.print(f"  [yellow][Notification] 完了通知失敗: {_notify_err}[/yellow]")
+                console.print(f"  [yellow][Notification] 完了通知失敗: {type(_notify_err).__name__}[/yellow]")
 
     def _render_report_templates(self):
         """audit/executive/developer の HTML を現在の state から描画し audit のパスを返す。

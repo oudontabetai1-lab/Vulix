@@ -263,3 +263,37 @@ def test_send_error_log_omits_url(monkeypatch, capsys):
     asyncio.run(NotificationManager(webhook_url=WEBHOOK)._send({}))
     out = capsys.readouterr().out
     assert "ConnectError" in out and "dummy-webhook-xyz" not in out
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_scan_completion_notification_is_sent_once(tmp_path, monkeypatch, capsys, fail):
+    import httpx
+    from wscan.engine import ScanEngine
+
+    posted = []
+
+    async def fake_post(self, url, **kwargs):
+        posted.append(url)
+        if fail:
+            raise httpx.ConnectError(f"cannot reach {url}")
+        return httpx.Response(204)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    engine = ScanEngine(
+        url="http://fixture.test/", output_dir=str(tmp_path), webhook_url=WEBHOOK,
+        llm_provider="none", enable_ai_analysis=False, enable_payload_learning=False,
+        open_report=False,
+    )
+    asyncio.run(engine._phase_report_async())
+
+    assert posted == [WEBHOOK]
+    out = capsys.readouterr().out
+    assert "dummy-webhook-xyz" not in out
+    assert ("ConnectError" in out) is fail
+
+
+def test_monitor_form_applies_configured_auto_register_count():
+    html = (main.Path(main.__file__).parent / "templates" / "dashboard.html").read_text(encoding="utf-8")
+    loader = html.split("async function loadDefaultConfigFromServer()", 1)[1]
+    loader = loader.split("Visual Attack Scenario Builder", 1)[0]
+    assert "cfg.auto_register_count" in loader
