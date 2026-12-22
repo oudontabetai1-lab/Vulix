@@ -19,8 +19,11 @@ Notification Manager
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from typing import TYPE_CHECKING
+
+from wscan.url_scope import redact_url
 
 if TYPE_CHECKING:
     from wscan.scanners.base import Finding
@@ -49,6 +52,19 @@ _SEVERITY_EMOJI: dict[str, str] = {
     "low":      "🟢",
     "info":     "🔵",
 }
+
+
+_RE_EMBEDDED_URL = re.compile(r"""[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s"'`<>]+""")
+
+
+def _safe_url(url: str) -> str:
+    """通知先へ出す URL の userinfo と秘密系 query/fragment を伏せる（host と path は残す）。"""
+    return redact_url(url, drop_userinfo=True)
+
+
+def _safe_text(text: str) -> str:
+    """自由文（証拠・理由など）に含まれる URL を 1 つずつ伏せる。"""
+    return _RE_EMBEDDED_URL.sub(lambda m: _safe_url(m.group(0)), text or "")
 
 
 class NotificationManager:
@@ -125,13 +141,15 @@ class NotificationManager:
     @staticmethod
     def _build_finding_payload(finding: "Finding", target_url: str) -> dict:
         """Slack Block Kit + 汎用 JSON ペイロードを生成する。"""
+        target_url = _safe_url(target_url)
+        url = _safe_url(finding.url)  # 短縮より先に伏せる
         severity = finding.severity
         emoji = _SEVERITY_EMOJI.get(severity, "⚠️")
         color = _SEVERITY_COLOR.get(severity, "#718096")
         check = finding.check_type.upper()
-        short_url = finding.url[:80] + ("..." if len(finding.url) > 80 else "")
-        evidence = (finding.evidence or "")[:200]
-        payload_str = (finding.payload or "")[:120]
+        short_url = url[:80] + ("..." if len(url) > 80 else "")
+        evidence = _safe_text(finding.evidence)[:200]
+        payload_str = _safe_text(finding.payload)[:120]
         cvss = getattr(finding, "cvss_score", 0.0)
 
         text = f"{emoji} *{severity.upper()} — {check}* on `{short_url}`"
@@ -154,7 +172,7 @@ class NotificationManager:
                 {
                     "color": color,
                     "title": f"{emoji} {severity.upper()}: {check}",
-                    "title_link": finding.url,
+                    "title_link": url,
                     "text": "\n".join(details),
                     "footer": "AutoXSScheckTool",
                     "ts": int(time.time()),
@@ -163,7 +181,7 @@ class NotificationManager:
             # 汎用フィールド (Slack 以外のエンドポイント向け)
             "severity":   severity,
             "check_type": finding.check_type,
-            "url":        finding.url,
+            "url":        url,
             "field_name": finding.field_name,
             "evidence":   evidence,
             "payload":    payload_str,
@@ -181,6 +199,10 @@ class NotificationManager:
         status_reason: str = "",
     ) -> dict:
         """終端状態サマリーペイロードを生成する。"""
+        target_url = _safe_url(target_url)
+        report_path = _safe_url(report_path)
+        sarif_path = _safe_url(sarif_path)
+        status_reason = _safe_text(status_reason)
         total = summary.get("total", 0)
         critical = summary.get("critical", 0)
         high = summary.get("high", 0)

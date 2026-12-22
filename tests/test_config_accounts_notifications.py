@@ -297,3 +297,39 @@ def test_monitor_form_applies_configured_auto_register_count():
     loader = html.split("async function loadDefaultConfigFromServer()", 1)[1]
     loader = loader.split("Visual Attack Scenario Builder", 1)[0]
     assert "cfg.auto_register_count" in loader
+
+
+def test_notification_bodies_redact_url_credentials(monkeypatch):
+    import httpx
+    from types import SimpleNamespace
+
+    bodies = []
+
+    async def fake_post(self, url, **kwargs):
+        bodies.append(json.dumps(kwargs["json"], ensure_ascii=False))
+        return httpx.Response(204)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    # 長い path で、短縮位置が資格情報にかかる場合も含める。
+    target = ("http://dummy-user-xyz:dummy-pw-xyz@fixture.test/app/" + "a" * 40
+              + "?token=dummy-token-xyz&page=2#access_token=dummy-frag-xyz")
+    finding = SimpleNamespace(
+        severity="high", check_type="xss", url=target, field_name="q", verified=True,
+        evidence=f"reflected at {target} end", payload=target, cvss_score=7.0,
+    )
+    manager = NotificationManager(webhook_url=WEBHOOK)
+
+    async def send():
+        await manager.notify_finding(finding, target)
+        await manager.notify_scan_complete(
+            {"total": 1, "high": 1}, target_url=target, report_path=target,
+            sarif_path=target, status="incomplete", status_reason=f"failed: {target} (retry)",
+        )
+
+    asyncio.run(send())
+
+    assert len(bodies) == 2
+    for body in bodies:
+        for secret in ("dummy-user-xyz", "dummy-pw-xyz", "dummy-token-xyz", "dummy-frag-xyz"):
+            assert secret not in body
+        assert "fixture.test/app/" in body and "page=2" in body
