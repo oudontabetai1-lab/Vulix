@@ -370,6 +370,7 @@ tests/test_ui_event_stream.py # starts local uvicorn + Chromium in integration t
 tests/test_ui_evidence_viewer.py # starts local uvicorn + Chromium in dashboard test (server/app); nightly で実行（.github/workflows/nightly-ui.yml）
 tests/test_ui_monitor_auth_expiry.py # requires local uvicorn and Chromium (server/app); nightly で実行（.github/workflows/nightly-ui.yml）
 tests/test_ui_monitor_connection_state.py # 52 Chromium cases (~46s local, ~60s+ on CI); nightly で実行（.github/workflows/nightly-ui.yml）
+tests/test_ui_perf_benchmark.py # wall-clock budgets vary on shared CI runners (10k findings 836ms local vs 1975ms on CI); nightly で実行（.github/workflows/nightly-ui.yml）
 tests/test_unsupported_carrier_dispatch_contract.py # excluded from required CI selection
 tests/test_url_extraction.py # excluded from required CI selection
 tests/test_url_normalize.py # excluded from required CI selection

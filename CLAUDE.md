@@ -530,7 +530,7 @@ retry/失敗種別/エンドポイント処理を変えるときは同種の全 
 
 ### UI パフォーマンスベンチマークとアクセシビリティ検証
 
-/app 画面（Portal, Monitor, Findings, Crawl, Setup, Agent Skills, Settings, History, Audit）の品質検証テスト（`test_ui_perf_benchmark.py`・`test_ui_app_accessibility.py` を含む軽量・headless な UI テスト群は必須 CI の `tests/ci_required_allowlist.txt` で毎回実行し、ローカル uvicorn/HTTP サーバー起動を含む結合テストおよび所要の大きい `test_ui_monitor_connection_state.py` は `.github/workflows/nightly-ui.yml` で定期実行する）：
+/app 画面（Portal, Monitor, Findings, Crawl, Setup, Agent Skills, Settings, History, Audit）の品質検証テスト（`test_ui_app_accessibility.py` を含む軽量・headless な UI テスト群は必須 CI の `tests/ci_required_allowlist.txt` で毎回実行し、ローカル uvicorn/HTTP サーバー起動を含む結合テスト、所要の大きい `test_ui_monitor_connection_state.py`、実行環境で時間が揺れる `test_ui_perf_benchmark.py` は `.github/workflows/nightly-ui.yml` で定期実行する）：
 
 1. **パフォーマンスベンチマーク**
    - 実行: `pytest -q tests/test_ui_perf_benchmark.py`

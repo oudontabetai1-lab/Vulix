@@ -52,3 +52,4 @@ jobs:
           tests/test_ui_knowledge_task_views.py
           tests/test_ui_monitor_auth_expiry.py
           tests/test_ui_monitor_connection_state.py
+          tests/test_ui_perf_benchmark.py

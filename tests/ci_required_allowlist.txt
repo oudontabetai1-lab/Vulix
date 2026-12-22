@@ -69,7 +69,6 @@ tests/test_ui_module_no_hardcoded_colors.py # static CSS/JS design token guard a
 tests/test_ui_monitor_layout.py # synthetic Monitor layout preset and state contract tests (no browser, no network, no scan)
 tests/test_ui_monitor_layout_browser.py # UIHarness headless Monitor layout and responsive viewport tests (loopback only, no scan)
 tests/test_ui_navigation_and_hierarchy.py # UIHarness headless navigation and visual hierarchy tests (loopback only, no scan)
-tests/test_ui_perf_benchmark.py # UIHarness headless UI performance benchmarks (10k log/findings, 2k crawl nodes, long-text layout) (loopback only, no scan)
 tests/test_ui_registry_consumers.py # UIHarness headless registry consumer consistency tests (loopback only, no scan)
 tests/test_ui_results_navigation.py # browser-independent result CTA/deep-link state contracts (no browser, no network, no scan)
 tests/test_ui_settings_view.py # synthetic Settings view state and validation contract tests (no browser, no network, no scan)
