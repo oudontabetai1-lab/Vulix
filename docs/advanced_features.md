@@ -499,6 +499,8 @@ python main.py scan --notify-webhook URL --notify-severity medium https://target
 
 ### バッチ定義 YAML フォーマット
 
+`checks` を省略したターゲットや `global` も、CLI・ダッシュボードと共通の既定の正本（27 項目）を使用します。従来の軽い実行にしたい場合は、以下の例のように `checks` を明示してください。
+
 ```yaml
 global:
   depth: 2

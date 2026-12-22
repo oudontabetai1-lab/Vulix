@@ -63,6 +63,12 @@ def classify_stored_marker(marker: str, payload: str, source: str) -> dict:
 class StoredXSSScanner(BaseScanner):
     """Stored / second-order XSS scanner."""
 
+    PERSISTENT_WRITE = True
+    PERSISTENT_WRITE_REASON = (
+        "一意マーカー付きペイロードを対象へ保存させる検査（persistent_write）のため既定から除外"
+        "（必要時は --checks stored_xss または --all-checks で明示指定）"
+    )
+
     HAS_PAGE_LEVEL = True
     CHECK_TYPE = "stored_xss"
     CONTRACT = ScannerContract(

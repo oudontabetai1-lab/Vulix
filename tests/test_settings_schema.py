@@ -176,7 +176,8 @@ def test_old_config_defaults(tmp_path, text):
     result = build_effective_config(serve_defaults(main._load_config(config)))
     assert result["values"]["depth"] == 2
     assert result["values"]["toggles.enable_waf_detection"] is True
-    assert result["values"]["checks"] == (["xss"] if "xss" in text else list(DEFAULT_CHECKS))
+    from tests.test_default_checks_coverage import EXPECTED_DEFAULT_CHECKS
+    assert result["values"]["checks"] == (["xss"] if "xss" in text else list(EXPECTED_DEFAULT_CHECKS))
     assert result["invalid_keys"] == []
 
 

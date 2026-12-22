@@ -57,60 +57,37 @@ def reconcile_evidence(planned: Mapping[str, dict], recorded: Mapping[str, list[
             "scope": "deterministic planned units; unknown paths remain incomplete"}
 
 
-_DEFAULT_AVAILABLE_PREREQS = frozenset({"browser", "second_request"})
-_REASON_UNKNOWN_STATE = "ScannerContract 未宣言のため状態変更性が不明（保守的に既定から除外）"
-_REASON_ALWAYS_STATE_CHANGING = (
-    "状態変更を伴う検査（state_change=always）のため既定から除外"
-    "（必要時は --checks または --all-checks で明示指定）"
-)
-_REASON_OPT_IN = "opt-in 検査のため既定から除外（対応する設定フラグまたは --checks で明示指定）"
 _REASON_USER_NOT_SELECTED = "実行対象として未選択（--checks 指定または設定による除外）"
 
 
-def _not_selected_reasons_for(
-    check: str,
+def _compute_default_exclusions(
+    registry: list[str],
     *,
     contracts: Mapping[str, Any] | None,
     scanners: Mapping[str, type] | None,
-) -> list[str]:
-    """未選択 check 1件の理由リストを既存 metadata から導出する（純粋）。"""
-    reasons: list[str] = []
-    scanner_cls = (scanners or {}).get(check)
-    contract = (contracts or {}).get(check)
-    if contract is None and scanner_cls is not None:
-        contract = getattr(scanner_cls, "CONTRACT", None)
+) -> dict[str, list[str]]:
+    """既定チェック除外理由の判定を capability_manifest.classify_default_checks へ一元委譲する。"""
+    if contracts is None and scanners is None:
+        return {}
+    from .capability_manifest import classify_default_checks
+    from .scanner_contract import ScannerContract
 
-    has_meta_source = contracts is not None or scanners is not None
-    if has_meta_source:
-        if contract is None:
-            reasons.append(_REASON_UNKNOWN_STATE)
+    proxy_registry: dict[str, Any] = {}
+    for check in registry:
+        if scanners is not None and check in scanners:
+            proxy_registry[check] = scanners[check]
         else:
-            state_change = getattr(getattr(contract, "state_change", None), "value", "")
-            always_state = bool(
-                (scanner_cls is not None and getattr(scanner_cls, "ALWAYS_STATE_CHANGING", False))
-                or getattr(contract, "always_state_changing", False)
-                or state_change == "always"
-            )
-            if always_state:
-                reasons.append(_REASON_ALWAYS_STATE_CHANGING)
-            elif state_change not in ("read_only", "conditional"):
-                reasons.append(_REASON_UNKNOWN_STATE)
+            contract = (contracts or {}).get(check)
+            # contracts のみ渡された呼び出しでは CONTRACT 属性だけを持つ軽量 proxy で委譲する。
+            attrs: dict[str, Any] = {}
+            if isinstance(contract, ScannerContract):
+                attrs["CONTRACT"] = contract
+            elif contract is not None:
+                attrs["CONTRACT"] = contract
+            proxy_registry[check] = type(f"_ContractProxy_{check}", (), attrs)
 
-            prereqs = sorted(
-                getattr(p, "value", str(p))
-                for p in (getattr(contract, "prerequisites", None) or ())
-            )
-            for p_val in prereqs:
-                if p_val not in _DEFAULT_AVAILABLE_PREREQS:
-                    reasons.append(_PREREQUISITE_REASONS.get(p_val, p_val))
-
-        if scanner_cls is not None and getattr(scanner_cls, "OPT_IN", False):
-            opt_reason = str(getattr(scanner_cls, "OPT_IN_REASON", "") or "").strip()
-            reasons.append(opt_reason or _REASON_OPT_IN)
-
-    if not reasons:
-        reasons.append(_REASON_USER_NOT_SELECTED)
-    return reasons
+    _, excluded = classify_default_checks(proxy_registry)
+    return excluded
 
 
 def compute_check_coverage(
@@ -125,13 +102,13 @@ def compute_check_coverage(
     - ``registry_checks``: 利用可能な全 check 名（SCANNERS のキー）。
     - ``selected_checks``: 今回の scan で選択された check 名（engine.checks）。
     - ``contracts``: 任意。check -> ScannerContract。あれば state_change/prerequisites を文脈へ。
-    - ``scanners``: 任意。check -> scanner クラス。あれば OPT_IN / ALWAYS_STATE_CHANGING 等の
-      metadata から未選択理由を導出する。
+    - ``scanners``: 任意。check -> scanner クラス。あれば OPT_IN / ALWAYS_STATE_CHANGING /
+      PERSISTENT_WRITE 等の metadata から未選択理由を単一正本（classify_default_checks）経由で導出する。
 
     返り値の ``coverage_status``:
       - ``COMPLETE``  … registry の全 check が選択された
       - ``INCOMPLETE``… 1つも選択されていない
-      - ``PARTIAL``   … 一部のみ選択（既定 scan は状態変更・opt-in 除外により通常これ）
+      - ``PARTIAL``   … 一部のみ選択（既定 scan は状態変更・永続書き込み・opt-in 除外により通常これ）
     selected に registry 外の check があれば ``unknown_selected`` に出す（誤設定の可視化）。
     """
     registry = sorted({str(c) for c in registry_checks})
@@ -150,6 +127,12 @@ def compute_check_coverage(
     else:
         status = "PARTIAL"
 
+    default_exclusions = _compute_default_exclusions(
+        registry,
+        contracts=contracts,
+        scanners=scanners,
+    )
+
     checks: dict[str, dict] = {}
     not_selected_reasons: dict[str, list[str]] = {}
     for check in registry:
@@ -167,11 +150,7 @@ def compute_check_coverage(
                 for p in getattr(contract, "prerequisites", set()) or set()
             )
         if not is_selected:
-            reasons = _not_selected_reasons_for(
-                check,
-                contracts=contracts,
-                scanners=scanners,
-            )
+            reasons = list(default_exclusions.get(check) or [_REASON_USER_NOT_SELECTED])
             entry["not_selected_reasons"] = reasons
             not_selected_reasons[check] = reasons
         checks[check] = entry

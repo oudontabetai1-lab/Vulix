@@ -65,6 +65,11 @@ class WebSocketScanner(BaseScanner):
     """WebSocket エンドポイントへのインジェクション脆弱性を検査するスキャナー。"""
 
     HAS_PAGE_LEVEL = True
+    PERSISTENT_WRITE = True
+    PERSISTENT_WRITE_REASON = (
+        "WebSocket メッセージ送信により対象へ検査用データが残り得るため（persistent_write）既定から除外"
+        "（必要時は --checks websocket または --all-checks で明示指定）"
+    )
     CHECK_TYPE = "websocket"
     CONTRACT = ScannerContract(
         execution_kinds=frozenset({ExecutionKind.PAGE_ANALYSIS, ExecutionKind.PROTOCOL_MESSAGE}),

@@ -1120,8 +1120,8 @@ def test_backend_run_one_scan_zero_checks_gate(tmp_path, monkeypatch, cfg_overri
             assert len(agent_engine_calls) == 1
         else:
             assert len(scan_engine_calls) == 1
-            from wscan.capability_manifest import DEFAULT_CHECKS
-            expected_checks = cfg_overrides.get("_schedule_checks") or list(DEFAULT_CHECKS)
+            from tests.test_default_checks_coverage import EXPECTED_DEFAULT_CHECKS
+            expected_checks = cfg_overrides.get("_schedule_checks") or list(EXPECTED_DEFAULT_CHECKS)
             assert scan_engine_calls[0]["checks"] == expected_checks
 
 

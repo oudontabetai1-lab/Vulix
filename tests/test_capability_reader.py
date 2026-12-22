@@ -84,7 +84,8 @@ def test_capability_reader_valid_manifest_scanners_equality_and_defaults():
     assert res["isUnavailable"] is False
     assert res["status"] == "ready"
     assert set(res["scannerIds"]) == set(SCANNERS)
-    assert set(res["defaultChecks"]) == set(DEFAULT_CHECKS)
+    from tests.test_default_checks_coverage import EXPECTED_DEFAULT_CHECKS
+    assert set(res["defaultChecks"]) == set(EXPECTED_DEFAULT_CHECKS)
 
 
 def test_capability_reader_safe_unavailable_on_401():

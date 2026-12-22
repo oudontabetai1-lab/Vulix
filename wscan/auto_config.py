@@ -35,11 +35,10 @@ def _wrap_user_context(value: str) -> tuple[str, bool]:
     )
     return envelope.format_tagged_block(), envelope.content != original
 
-# ── 利用可能なチェック一覧（SCANNERS レジストリと既定の正本から導出） ──
+# ── 利用可能なチェック一覧（LLM 提案は既定の正本＝安全な非状態変更・非 opt-in のみ許可） ──
 from .capability_manifest import get_default_checks as _get_default_checks
-from .scanners import SCANNERS as _REGISTERED_SCANNERS
 
-_ALL_CHECKS = list(_REGISTERED_SCANNERS.keys())
+_ALL_CHECKS = _get_default_checks()
 
 # ── LLM へのシステムプロンプト ─────────────────────────────────────
 _SYSTEM_PROMPT = """\
@@ -285,12 +284,13 @@ def _parse_llm_response(text: str) -> Optional[dict]:
 
 
 def _build_result(data: dict) -> WizardResult:
-    """LLM が返した dict を WizardResult に変換。"""
+    """LLM が返した dict を WizardResult に変換（既定の正本に含まれる安全な検査のみ許可）。"""
+    allowed = set(_get_default_checks())
     raw_checks = data.get("checks")
     if raw_checks is None:
         checks = _get_default_checks()
     else:
-        checks = [c for c in raw_checks if c in _ALL_CHECKS]
+        checks = [c for c in raw_checks if c in allowed]
     if not checks:
         checks = _get_default_checks()
     return WizardResult(

@@ -115,10 +115,10 @@ def test_dashboard_capability_reader_matches_scanner_registry():
     assert set(data["allGroupedIds"]) == set(SCANNERS)
     assert len(data["allGroupedIds"]) == len(set(data["allGroupedIds"]))
 
-    # Defaults must match backend single source of truth
-    from wscan.capability_manifest import DEFAULT_CHECKS
-    assert set(data["defaultChecks"]) == set(DEFAULT_CHECKS)
-    assert set(data["defaultsFromGroups"]) == set(DEFAULT_CHECKS)
+    # Defaults must match reviewed snapshot of backend single source of truth
+    from tests.test_default_checks_coverage import EXPECTED_DEFAULT_CHECKS
+    assert set(data["defaultChecks"]) == set(EXPECTED_DEFAULT_CHECKS)
+    assert set(data["defaultsFromGroups"]) == set(EXPECTED_DEFAULT_CHECKS)
     assert {check_id: entry["category"] for check_id, entry in manifest["scanners"].items()} == data["categoryById"]
 
 

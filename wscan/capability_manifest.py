@@ -49,6 +49,10 @@ _DEFAULT_EXCLUSION_STATE_CHANGING = (
 _DEFAULT_EXCLUSION_OPT_IN = (
     "opt-in 検査のため既定から除外（対応する設定フラグまたは --checks で明示指定）"
 )
+_DEFAULT_EXCLUSION_PERSISTENT_WRITE = (
+    "検査用データの永続書き込みを残し得るため（persistent_write）既定から除外"
+    "（必要時は --checks または --all-checks で明示指定）"
+)
 
 
 def classify_default_checks(
@@ -104,6 +108,10 @@ def classify_default_checks(
             )
             for p_val in unmet:
                 reasons.append(_PREREQUISITE_REASONS.get(p_val, p_val))
+
+        if getattr(scanner_cls, "PERSISTENT_WRITE", False):
+            pw_reason = str(getattr(scanner_cls, "PERSISTENT_WRITE_REASON", "") or "").strip()
+            reasons.append(pw_reason or _DEFAULT_EXCLUSION_PERSISTENT_WRITE)
 
         if getattr(scanner_cls, "OPT_IN", False):
             opt_reason = str(getattr(scanner_cls, "OPT_IN_REASON", "") or "").strip()

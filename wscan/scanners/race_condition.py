@@ -174,10 +174,11 @@ class RaceConditionScanner(BaseScanner):
             ),
         ),
         prerequisites=frozenset({Prerequisite.SECOND_REQUEST}),
-        state_change=StateChangeClass.CONDITIONAL,
+        state_change=StateChangeClass.ALWAYS,
         cost=CostClass.HIGH,
     )
 
+    ALWAYS_STATE_CHANGING = True
     SEVERITY = "high"
 
     def __init__(self, engine: "ScanEngine"):

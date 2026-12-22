@@ -125,7 +125,7 @@ Target URL を入力し、目的に近いプロファイルを選びます。統
 
 ![検査設定の入力例](images/dashboard-configured.png)
 
-「検査項目」タブでは、バックエンドの機能マニフェスト（`/api/capability-manifest`）から動的に取得された全 check をカテゴリ別に選択できます。各項目の「i」ボタンで検査内容、リスク、確認方法、対処の概要、制約を確認できます。既定で有効なのは、登録済みスキャナのうち状態変更を伴わず前提条件を満たす安全な検査一式です（状態変更を伴う検査・外部前提が必要な検査・opt-in 検査は既定で除外され、レポートのカバレッジへ除外理由が記録されます）。
+「検査項目」タブでは、バックエンドの機能マニフェスト（`/api/capability-manifest`）から動的に取得された全 check をカテゴリ別に選択できます。各項目の「i」ボタンで検査内容、リスク、確認方法、対処の概要、制約を確認できます。既定で有効なのは、状態を変える検査・検査用データを残す検査・前提不足・opt-in 検査を除いた 27 項目（`cache_poisoning` / `clickjacking` / `cms` / `cors` / `csrf` / `directory_artifacts` / `dom_xss` / `header_injection` / `host_header` / `http_methods` / `info_disclosure` / `js_static` / `jwt` / `ldap` / `open_redirect` / `os` / `path_traversal` / `privesc` / `secret_leak` / `security_headers` / `session` / `sqli` / `sri` / `ssrf` / `ssti` / `transport_security` / `xss`）です。除外された検査と理由はレポートの coverage に表示されます（なお、既定に含まれる注入検査はフォーム送信を伴います）。従来の 3 項目（`sqli` / `xss` / `os`）に比べて実行時間・リクエスト数が増加する（フィクスチャ実測で約 1.8 倍）ため、短時間で実行したい場合はプロファイル「高速トリアージ」や検査項目の絞り込み（CLI では `--checks sqli xss os` または `--fast`）を使用してください。
 
 Findings の詳細では、検査種別の「i」ボタンから同じカタログの説明を確認できます。
 

@@ -96,9 +96,10 @@ def test_declaration_invariants_no_execution_coverage():
 
 
 def test_default_checks_and_is_default_flag():
-    """Default checks are dynamically derived from SCANNERS; is_default matches DEFAULT_CHECKS."""
+    """Default checks match the reviewed snapshot; is_default matches EXPECTED_DEFAULT_CHECKS."""
+    from tests.test_default_checks_coverage import EXPECTED_DEFAULT_CHECKS
     manifest = build_capability_manifest()
-    assert manifest["default_checks"] == list(DEFAULT_CHECKS)
+    assert manifest["default_checks"] == list(EXPECTED_DEFAULT_CHECKS)
     assert {"sqli", "xss", "os"}.issubset(set(manifest["default_checks"]))
 
     for scanner_id, entry in manifest["scanners"].items():
@@ -336,13 +337,14 @@ def test_backward_compatibility_matrix_unchanged():
     assert html_en_before == html_en_after
 
     # 5. Invariance assertions: config defaults and engine default checks
-    assert engine_default_checks_before == list(DEFAULT_CHECKS)
-    assert engine_default_checks_after == list(DEFAULT_CHECKS)
+    from tests.test_default_checks_coverage import EXPECTED_DEFAULT_CHECKS
+    assert engine_default_checks_before == list(EXPECTED_DEFAULT_CHECKS)
+    assert engine_default_checks_after == list(EXPECTED_DEFAULT_CHECKS)
     assert engine_default_checks_before == engine_default_checks_after
-    assert manifest_cached["default_checks"] == list(DEFAULT_CHECKS)
+    assert manifest_cached["default_checks"] == list(EXPECTED_DEFAULT_CHECKS)
     assert manifest_cached["default_checks"] == engine_default_checks_after
     assert cfg_defaults_before == cfg_defaults_after
-    assert cfg_defaults_after["checks"] == list(DEFAULT_CHECKS)
+    assert cfg_defaults_after["checks"] == list(EXPECTED_DEFAULT_CHECKS)
     assert cfg_defaults_after["capability_matrix_html"] == html_ja_after
 
     # 6. Negative assertions: manifest declaration-only metadata must not pollute legacy matrix
