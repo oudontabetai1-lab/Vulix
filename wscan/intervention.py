@@ -125,6 +125,19 @@ class ScanController:
         False を返し、後処理の再投入を中断しない。"""
         return self._active and self._abort
 
+    def request_pause(self) -> bool:
+        """プログラムから一時停止する。再開を受け付けるリスナーが無ければ何もしない。"""
+        if not self._active:
+            return False
+        self._paused = True
+        self._pause_event.clear()
+        return True
+
+    def request_abort(self) -> None:
+        """プログラムから中断する（ダッシュボードの abort と同じ経路）。"""
+        self._abort = True
+        self._pause_event.set()
+
     def set_time_windows(self, allowed: Optional[list] = None, forbidden: Optional[list] = None) -> None:
         """検査を許可する/禁止する時間帯を設定する。
 

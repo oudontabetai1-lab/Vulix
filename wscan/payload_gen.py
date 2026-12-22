@@ -18,6 +18,8 @@ from .llm_client import complete_text
 console = Console()
 
 _active_role: ContextVar[str | None] = ContextVar("pg_active_role", default=None)
+# (PayloadGenerator, EffectiveLLM, API キー)。フォールバック候補を試す間だけ、タスク単位で有効。
+_active_fallback: ContextVar = ContextVar("wscan_llm_fallback", default=None)
 _baseline_completion_status: ContextVar[str] = ContextVar("pg_baseline_completion_status", default="ok")
 # LLM-001: 標準掃射で決定論 default を LLM より前に寄せる比率（default:LLM = N:1）。first-hit が
 # 強い決定論証拠で止まりやすくしつつ、小さい --max-payloads でも LLM が全滅しないよう交互配置する。
@@ -111,6 +113,7 @@ def build_payload_generator_from_cfg(
         role_models=overrides.pop("role_models", src.get("role_models", {}) or {}),
         llm_connections=connections,
         role_connections=role_connections,
+        llm_fallback=overrides.pop("llm_fallback", src.get("llm_fallback")),
         llm_timeout_seconds=overrides.pop("llm_timeout_seconds", src.get("llm_timeout_seconds", 30.0)),
         llm_send_policy=overrides.pop("llm_send_policy", src.get("llm_send_policy")),
         allow_external_llm=overrides.pop("allow_external_llm", src.get("allow_external_llm")),
@@ -118,6 +121,31 @@ def build_payload_generator_from_cfg(
     )
     kwargs.update(overrides)
     return PayloadGenerator(**kwargs)
+
+
+def agent_fallback_targets(cfg: dict, *, provider: str, model: str, ollama_url: str, base_url: str) -> list:
+    """Agent の起動前の候補選択に使う ``(EffectiveLLM, API キー)``。主接続は CLI/画面の指定。
+
+    候補順は ``llm.role_fallbacks.agent``、無ければ ``llm.fallback_connections``。
+    """
+    if not cfg.get("llm_fallback"):
+        return []
+    primary = {
+        "id": "agent-primary", "provider": provider, "model": model or "",
+        "base_url": ollama_url if provider == "ollama" else base_url,
+    }
+    pg = PayloadGenerator(
+        provider=cfg.get("llm_provider") or "ollama",
+        ollama_url=cfg.get("ollama_url") or "http://localhost:11434",
+        openai_base_url=cfg.get("openai_base_url") or "",
+        ollama_model=cfg.get("ollama_model") or "llama3",
+        openai_model=cfg.get("openai_model") or "gpt-4o-mini",
+        claude_model=cfg.get("claude_model") or "claude-haiku-4-5-20251001",
+        llm_connections=[*(cfg.get("llm_connections") or []), primary],
+        role_connections={"agent": "agent-primary"},
+        llm_fallback=cfg.get("llm_fallback"),
+    )
+    return pg.fallback_targets("agent")
 
 
 class PayloadGenerator:
@@ -146,6 +174,7 @@ class PayloadGenerator:
         privacy_ref_store=None,
         llm_connections: Optional[list] = None,
         role_connections: Optional[dict] = None,
+        llm_fallback: Optional[dict] = None,
     ):
         from . import llm_endpoint, llm_privacy, llm_profiles
         # 接続プロファイルと役割別割当を不変スナップショットへ解決する（秘密値は保持しない）。
@@ -160,7 +189,12 @@ class PayloadGenerator:
             role_models=role_models,
             connections=llm_connections,
             role_connections=role_connections,
+            fallback=llm_fallback,
         )
+        # 候補尽き（pause/stop）の通知先。engine が配線し、1 スキャンで 1 回だけ呼ぶ。
+        self.on_llm_exhausted_hook = None
+        self._llm_exhausted_reported = False
+        self._llm_fallback_notes: set[str] = set()
         self._has_multi_connections: bool = self.config_snapshot.has_multi_connections()
         # OpenAI 互換プロファイルごとの API キーを構築時にスナップショットする（env は書き換えない）。
         # ConfigSnapshot 自体にはキー値を入れない。
@@ -251,7 +285,7 @@ class PayloadGenerator:
         # _provider_llm_unavailable / _llm_available で表す。
         self._provider_llm_unavailable: bool = False
         self._llm_unavailable_keys: set = set()
-        self._connection_available: dict[tuple[str, str], bool] = {}
+        self._connection_available: dict[tuple[str, str, str], bool] = {}
         self.llm_send_policy = llm_send_policy
         self.allow_external_llm = allow_external_llm
         self.allowed_llm_endpoints = llm_privacy.normalize_allowed_endpoints(allowed_llm_endpoints)
@@ -262,8 +296,84 @@ class PayloadGenerator:
             else llm_privacy.LocalEvidenceRefStore(scan_id=self.scan_id or "default")
         )
 
+    def _fallback_override(self):
+        """試行中のフォールバック接続 ``(EffectiveLLM, API キー)``。無ければ None。"""
+        current = _active_fallback.get()
+        return (current[1], current[2]) if current and current[0] is self else None
+
+    @contextmanager
+    def use_connection(self, target):
+        """``fallback_targets`` の 1 件を現在のタスクだけに適用する。None は主接続へ戻す。"""
+        token = _active_fallback.set(None if target is None else (self, *target))
+        try:
+            yield
+        finally:
+            _active_fallback.reset(token)
+
+    def fallback_targets(self, role: str | None = None) -> list:
+        """役割の候補 ``(EffectiveLLM, API キー)`` を返す。主接続が none なら切り替えない。
+
+        ``api_key_env`` を持たない OpenAI 互換の候補は環境変数の既定キーを使うが、それが主接続と
+        同じ値で宛先の origin が違う場合は渡さない（主接続のキーを別の宛先へ送らない）。
+        """
+        from . import url_scope
+
+        role = self.current_role() if role is None else role
+        with self.use_connection(None), self.use_role(role):
+            if self.provider == "none":
+                return []
+            primary_key = self.openai_api_key if self.provider == "openai" else None
+            primary_origin = (
+                url_scope.origin_string(self.openai_base_url) if self.provider == "openai" else ""
+            )
+        targets = []
+        for eff in self.config_snapshot.fallback_targets(role):
+            key = None
+            if eff.provider == "openai":
+                conn = self.config_snapshot.get_connection(eff.connection_id)
+                key = self._connection_api_keys.get(eff.connection_id)
+                if (
+                    key and key == primary_key and not conn.explicit_api_key_env
+                    and url_scope.origin_string(eff.base_url) != primary_origin
+                ):
+                    console.print(
+                        f"[yellow]LLM fallback '{eff.connection_id}': 主接続と同じ API キーになるため"
+                        f"送りません。接続に api_key_env を指定してください[/yellow]"
+                    )
+                    key = None
+            targets.append((eff, key))
+        return targets
+
+    def active_connection_id(self) -> str:
+        """現在の試行先の接続 ID（監査ログ用）。"""
+        override = self._fallback_override()
+        return override[0].connection_id if override else self.resolve_role().connection_id
+
+    @property
+    def key_env_scope(self) -> str:
+        """同じ URL・モデルでも API キーが違う接続を、可用性の鍵で区別するための接尾辞。"""
+        eff = self._active_role_override()
+        if eff is None or eff.provider != "openai":
+            return ""
+        conn = self.config_snapshot.get_connection(eff.connection_id)
+        return f"|{conn.api_key_env}" if conn and conn.explicit_api_key_env else ""
+
+    async def report_llm_exhausted(self, reason: str) -> None:
+        """主接続と候補がすべて使えなかったことを 1 回だけ通知する。"""
+        if self.on_llm_exhausted_hook is None or self._llm_exhausted_reported:
+            return
+        if self.config_snapshot.on_llm_exhausted == "continue":
+            return
+        self._llm_exhausted_reported = True
+        await self.on_llm_exhausted_hook(
+            self.config_snapshot.on_llm_exhausted, self.current_role(), reason
+        )
+
     def _active_role_override(self):
-        """現在 active な role に role_connections の個別接続があれば EffectiveLLM を返す。"""
+        """現在の接続上書き（フォールバック候補、または role_connections の個別接続）を返す。"""
+        override = self._fallback_override()
+        if override is not None:
+            return override[0]
         role = _active_role.get()
         if role and self.config_snapshot.has_role_override(role):
             return self.config_snapshot.resolve_role(role)
@@ -271,6 +381,9 @@ class PayloadGenerator:
 
     def resolve_role(self, role: str | None = None):
         """指定役割（省略時は現在の active role）の実効 LLM 接続を返す。"""
+        override = self._fallback_override()
+        if override is not None:
+            return override[0]
         return self.config_snapshot.resolve_role(
             role if role is not None else self.current_role()
         )
@@ -308,6 +421,9 @@ class PayloadGenerator:
 
     @property
     def openai_api_key(self) -> Optional[str]:
+        override = self._fallback_override()
+        if override is not None:
+            return override[1]
         eff = self._active_role_override()
         if eff is not None and eff.provider == "openai":
             return self._connection_api_keys.get(eff.connection_id)
@@ -367,6 +483,9 @@ class PayloadGenerator:
 
     def get_model(self, role: str = "payload") -> str:
         """Return the configured model for a role, falling back to the provider default."""
+        override = self._fallback_override()
+        if override is not None:
+            return override[0].model
         if self.config_snapshot.has_role_override(role):
             return self.config_snapshot.resolve_role(role).model
         role_model = self.role_models.get(role) or self.role_models.get("default")
@@ -417,7 +536,10 @@ class PayloadGenerator:
                     # ここで無効化すると transient 失敗で即 None になり回帰する。
                     # complete_text は自前 retry を持つので、その呼び出し時だけ per-call で
                     # with_options(max_retries=0) にして監査 retries を正本化する。
-                    self._anthropic_client = anthropic.Anthropic(api_key=api_key)
+                    # SDK の既定はリダイレクトを追う。送信判定した宛先以外へ送らない。
+                    self._anthropic_client = anthropic.Anthropic(
+                        api_key=api_key, http_client=httpx.Client(follow_redirects=False)
+                    )
                 except ImportError:
                     pass
         return self._anthropic_client
@@ -435,7 +557,9 @@ class PayloadGenerator:
                 return None
             try:
                 import anthropic
-                self._async_anthropic_client = anthropic.AsyncAnthropic(api_key=api_key)
+                self._async_anthropic_client = anthropic.AsyncAnthropic(
+                    api_key=api_key, http_client=httpx.AsyncClient(follow_redirects=False)
+                )
             except ImportError:
                 return None
         return self._async_anthropic_client
@@ -448,13 +572,36 @@ class PayloadGenerator:
             await client.close()
 
     async def _check_llm_available(self) -> bool:
+        """主接続かフォールバック候補のどれかが使えるか。全滅なら候補尽きを通知する。"""
+        if await self._check_connection_available():
+            return True
+        if self.provider == "none":
+            return False
+        for target in self.fallback_targets():
+            with self.use_connection(target):
+                if await self._check_connection_available():
+                    return True
+        await self.report_llm_exhausted("unavailable")
+        return False
+
+    def is_probe_failed(self) -> bool:
+        """現在の接続が事前確認（鍵の有無・送信ポリシー・Ollama 到達）で使えないと判明済みか。"""
+        if not self._has_multi_connections:
+            return False
+        return self._connection_available.get(self._connection_cache_key()) is False
+
+    def _connection_cache_key(self) -> tuple[str, str, str]:
         prov = self.provider
         base = (
             self.openai_base_url
             if prov == "openai"
             else (self.ollama_url if prov == "ollama" else "")
         )
-        conn_key = (prov, base)
+        return (prov, base, self.active_connection_id())
+
+    async def _check_connection_available(self) -> bool:
+        prov = self.provider
+        conn_key = self._connection_cache_key()
         if self._has_multi_connections:
             if conn_key in self._connection_available:
                 return self._connection_available[conn_key]

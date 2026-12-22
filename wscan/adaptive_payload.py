@@ -653,18 +653,18 @@ class AdaptivePayloadEngine:
         if evidence_block:
             prompt = f"{evidence_block}\n\n{prompt}"
 
-        raw: Optional[str] = None
         import time as _time
         from . import llm_privacy
         from .llm_client import record_llm_call
-        _t0 = _time.monotonic()
-        _resolved_model = ""
-        _avail_key = None
-        self._last_call_timeout = False
-        self._last_call_bad_status = None
-        with (_use_role("adaptive") if callable(_use_role) else nullcontext()):
-            # role ごとの接続 (provider/base_url/model/key) は use_role コンテキスト内で
-            # 解決される。egress 判定・鍵チェック・実呼び出しのすべてを同じ解決結果で行う。
+
+        async def _attempt():
+            # 接続 1 件分。use_role / フォールバック接続内で呼ばれ、egress 判定・鍵チェック・
+            # 実呼び出し・監査のすべてを同じ解決結果で行う。prompt は毎回元から sanitize する。
+            _t0 = _time.monotonic()
+            self._last_call_timeout = False
+            self._last_call_bad_status = None
+            self._last_call_error = False
+            self._last_call_refused = False
             provider = self.pg.provider
             _resolved_model = getattr(self.pg, f"{provider}_model", "") or ""
             _avail_key = llm_client.availability_key(self.pg, model=_resolved_model)
@@ -691,72 +691,82 @@ class AdaptivePayloadEngine:
                     privacy_decision="blocked",
                     privacy_reason=egress.reason,
                 )
-                return []
-            prompt = egress.sanitized_prompt
+                blocked = egress.reason.startswith("unclassifiable_")
+                return None, "blocked" if blocked else "unavailable", egress.reason
+            safe_prompt = egress.sanitized_prompt
             # 鍵単位の short-circuit：この role の接続/モデルが既に恒久不達なら実試行せず
             # 打ち切る。他接続・別モデルを使う他 role は生かされる。
             _is_unavail = getattr(self.pg, "is_llm_unavailable", None)
             if callable(_is_unavail) and _is_unavail(_avail_key):
-                return []
+                return None, "unavailable", "unavailable"
             if provider == "claude":
-                raw = await self._stream_claude(prompt)
+                raw = await self._stream_claude(safe_prompt)
             elif provider == "openai":
-                raw = await self._stream_openai(prompt)
+                raw = await self._stream_openai(safe_prompt)
             elif provider == "gemini":
-                raw = await self._call_gemini(prompt)
+                raw = await self._call_gemini(safe_prompt)
             else:
-                raw = await self._stream_ollama(prompt)
-        # LLM 呼び出し観測性。mutate_payload は complete_text 非経由の自前ストリーミング。
-        # timeout_seconds は設定された実効 stream timeout（llm_stream_timeout_seconds）。
-        _adaptive_timeout = getattr(self.pg, "llm_stream_timeout_seconds", 90.0)
-        try:
-            _adaptive_timeout = float(_adaptive_timeout)
-        except (TypeError, ValueError):
-            _adaptive_timeout = 90.0
+                raw = await self._stream_ollama(safe_prompt)
+            # LLM 呼び出し観測性。mutate_payload は complete_text 非経由の自前ストリーミング。
+            # timeout_seconds は設定された実効 stream timeout（llm_stream_timeout_seconds）。
+            _adaptive_timeout = getattr(self.pg, "llm_stream_timeout_seconds", 90.0)
+            try:
+                _adaptive_timeout = float(_adaptive_timeout)
+            except (TypeError, ValueError):
+                _adaptive_timeout = 90.0
 
-        is_timeout = getattr(self, "_last_call_timeout", False)
-        # 自前 streaming は complete_text 非経由のため失敗種別をここで分類する。
-        # 4xx≠429 は恒久失敗＝complete_text と同じ基準で pg の共有可用性を倒す
-        # （wave 毎の mutate 呼び出しが失敗を繰り返さない）。一時失敗は倒さない。
-        _bad = getattr(self, "_last_call_bad_status", None)
-        _perm = llm_client.is_permanent_status(_bad)
-        status = "timeout" if is_timeout else (
-            "ok" if raw else ("permanent" if _perm else "empty")
-        )
-        exc_type = "TimeoutError" if is_timeout else None
-        record_llm_call(
-            self.pg, provider=provider, role="adaptive",
-            model=_resolved_model,
-            timeout_seconds=_adaptive_timeout, elapsed_seconds=_time.monotonic() - _t0,
-            status=status,
-            # Claude は Anthropic SDK が透過 retry しうるため実回数不明＝None。OpenAI/Gemini/Ollama の
-            # 自前 helper は httpx 1 回きりで retry ループを持たないので 0 と確定できる。
-            retries=(None if provider == "claude" else 0),
-            prompt_chars=len(prompt) if isinstance(prompt, str) else None,
-            response_chars=len(raw) if isinstance(raw, str) else 0,
-            caller="adaptive_payload.mutate_payload",
-            exception_type=exc_type,
-            prompt_template_version=llm_client.template_version("adaptive.mutate", _MUTATION_PROMPT),
-            input_evidence=evidence, output=raw,
-            destination=egress.destination,
-            sent_categories=egress.sent_categories,
-            redaction_counts=egress.redaction_counts,
-            privacy_decision="allowed",
-        )
-        if is_timeout:
-            wave_errors = getattr(self.pg, "wave_errors", None)
-            if wave_errors is not None:
-                wave_errors.append(f"llm_timeout:adaptive_mutate:{check_type}")
-        if _perm:
-            # 恒久失敗を鍵 (provider, base, model) 単位で pg の共有可用性へ反映。
-            # context 抜き後の flip なので context 内で捕捉した model を明示的に渡す。
-            mark = getattr(self.pg, "mark_llm_unavailable", None)
-            if callable(mark):
-                mark(
-                    "permanent",
-                    caller="adaptive_payload.mutate_payload",
-                    key=_avail_key,
-                )
+            is_timeout = getattr(self, "_last_call_timeout", False)
+            # 自前 streaming は complete_text 非経由のため失敗種別をここで分類する。
+            # 4xx≠429 は恒久失敗＝complete_text と同じ基準で pg の共有可用性を倒す
+            # （wave 毎の mutate 呼び出しが失敗を繰り返さない）。一時失敗は倒さない。
+            _bad = getattr(self, "_last_call_bad_status", None)
+            _perm = llm_client.is_permanent_status(_bad)
+            status = "timeout" if is_timeout else (
+                "ok" if raw else ("permanent" if _perm else "empty")
+            )
+            exc_type = "TimeoutError" if is_timeout else None
+            record_llm_call(
+                self.pg, provider=provider, role="adaptive",
+                model=_resolved_model,
+                timeout_seconds=_adaptive_timeout, elapsed_seconds=_time.monotonic() - _t0,
+                status=status,
+                # Claude は Anthropic SDK が透過 retry しうるため実回数不明＝None。OpenAI/Gemini/Ollama の
+                # 自前 helper は httpx 1 回きりで retry ループを持たないので 0 と確定できる。
+                retries=(None if provider == "claude" else 0),
+                prompt_chars=len(prompt) if isinstance(prompt, str) else None,
+                response_chars=len(raw) if isinstance(raw, str) else 0,
+                caller="adaptive_payload.mutate_payload",
+                exception_type=exc_type,
+                prompt_template_version=llm_client.template_version("adaptive.mutate", _MUTATION_PROMPT),
+                input_evidence=evidence, output=raw,
+                destination=egress.destination,
+                sent_categories=egress.sent_categories,
+                redaction_counts=egress.redaction_counts,
+                privacy_decision="allowed",
+            )
+            if is_timeout:
+                wave_errors = getattr(self.pg, "wave_errors", None)
+                if wave_errors is not None:
+                    wave_errors.append(f"llm_timeout:adaptive_mutate:{check_type}")
+            if _perm:
+                # 恒久失敗を鍵 (provider, base, model) 単位で pg の共有可用性へ反映。
+                mark = getattr(self.pg, "mark_llm_unavailable", None)
+                if callable(mark):
+                    mark(
+                        "permanent",
+                        caller="adaptive_payload.mutate_payload",
+                        key=_avail_key,
+                    )
+
+            switch_status = llm_client.stream_status(
+                self.pg, raw, timed_out=is_timeout, permanent=_perm,
+                bad_status=_bad, errored=getattr(self, "_last_call_error", False),
+                refused=getattr(self, "_last_call_refused", False),
+            )
+            return raw, switch_status, switch_status
+
+        with (_use_role("adaptive") if callable(_use_role) else nullcontext()):
+            raw, _status = await llm_client.run_with_fallback(self.pg, _attempt)
 
         if not raw:
             return []
@@ -813,6 +823,7 @@ class AdaptivePayloadEngine:
             self._last_call_timeout = True
             return full or None
         except Exception as e:
+            self._last_call_error = True
             console.print(f"[yellow][AdaptiveAI] Ollama error: {type(e).__name__}[/yellow]")
             return None
 
@@ -843,6 +854,9 @@ class AdaptivePayloadEngine:
                 ) as resp:
                     if resp.status_code != 200:
                         status_holder["bad"] = resp.status_code
+                        if resp.status_code == 400:
+                            body = (await resp.aread()).decode("utf-8", "replace")
+                            status_holder["refused"] = llm_client.is_content_refusal(400, body)
                         return
                     async for line in resp.aiter_lines():
                         if not line or not line.startswith("data:"):
@@ -869,6 +883,7 @@ class AdaptivePayloadEngine:
             await asyncio.wait_for(_run(), timeout=self.pg.llm_stream_timeout_seconds)
             if status_holder["bad"] is not None:
                 self._last_call_bad_status = status_holder["bad"]
+                self._last_call_refused = bool(status_holder.get("refused"))
                 console.print(f"[yellow][AdaptiveAI] OpenAI error {status_holder['bad']}[/yellow]")
                 return None
             return full or None
@@ -877,6 +892,7 @@ class AdaptivePayloadEngine:
             self._last_call_timeout = True
             return full or None
         except Exception as e:
+            self._last_call_error = True
             console.print(f"[yellow][AdaptiveAI] OpenAI error: {type(e).__name__}[/yellow]")
             return None
 
@@ -916,6 +932,8 @@ class AdaptivePayloadEngine:
             _sc = getattr(e, "status_code", None)
             if isinstance(_sc, int):
                 self._last_call_bad_status = _sc
+            self._last_call_error = True
+            self._last_call_refused = llm_client.is_content_refusal(_sc, e)
             console.print(f"[yellow][AdaptiveAI] Claude error: {type(e).__name__}[/yellow]")
             return None
 
@@ -938,18 +956,24 @@ class AdaptivePayloadEngine:
                     url,
                     json={"contents": [{"parts": [{"text": prompt}]}]},
                 )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    text = data["candidates"][0]["content"]["parts"][0]["text"]
-                    sys.stdout.write(text)
-                    sys.stdout.flush()
-                    return text
-                self._last_call_bad_status = resp.status_code
-                console.print(f"[yellow][AdaptiveAI] Gemini error {resp.status_code}[/yellow]")
+            # 判定結果は await（client の close）の後で書く（並行呼び出しに上書きさせない）。
+            if resp.status_code == 200:
+                data = resp.json()
+                if llm_client._gemini_block_reason(data) is not None:
+                    self._last_call_refused = True
+                    return None
+                text = data["candidates"][0]["content"]["parts"][0]["text"]
+                sys.stdout.write(text)
+                sys.stdout.flush()
+                return text
+            self._last_call_bad_status = resp.status_code
+            self._last_call_refused = llm_client.is_content_refusal(resp.status_code, resp.text)
+            console.print(f"[yellow][AdaptiveAI] Gemini error {resp.status_code}[/yellow]")
         except httpx.TimeoutException:
             console.print("[yellow][AdaptiveAI] Gemini timeout[/yellow]")
             self._last_call_timeout = True
         except Exception as e:
+            self._last_call_error = True
             console.print(f"[yellow][AdaptiveAI] Gemini error: {type(e).__name__}[/yellow]")
         return None
 

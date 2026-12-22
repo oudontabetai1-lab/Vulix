@@ -980,6 +980,7 @@ class ScanEngine:
         role_models: Optional[dict] = None,
         llm_connections: Optional[list] = None,
         role_connections: Optional[dict] = None,
+        llm_fallback: Optional[dict] = None,
         llm_timeout_seconds: float = 30.0,
         llm_stream_timeout_seconds: float = 90.0,
         llm_max_retries: int = 2,
@@ -1611,6 +1612,7 @@ class ScanEngine:
             role_models=role_models,
             llm_connections=llm_connections,
             role_connections=role_connections,
+            llm_fallback=llm_fallback,
             llm_timeout_seconds=llm_timeout_seconds,
             llm_stream_timeout_seconds=llm_stream_timeout_seconds,
             llm_max_retries=llm_max_retries,
@@ -1625,6 +1627,10 @@ class ScanEngine:
         # LLM 呼び出し観測性：complete_text がここから logger を getattr で拾う。
         self.payload_gen.request_logger = self.request_logger
         self.payload_gen.engine = self
+        self.payload_gen.on_llm_exhausted_hook = self._on_llm_exhausted
+        for warning in self.payload_gen.config_snapshot.warnings:
+            if warning.startswith(("llm.fallback", "llm.role_fallbacks", "llm.on_llm_exhausted")):
+                console.print(f"[yellow]{warning}[/yellow]", highlight=False)
 
         # Central registry lives in wscan/scanners/__init__.py
         from .scanners import SCANNERS as _SCANNERS
@@ -9777,6 +9783,26 @@ class ScanEngine:
             self._render_report_templates()
         except Exception:
             pass
+
+    async def _on_llm_exhausted(self, action: str, role: str, reason: str) -> None:
+        """LLM の主接続と候補が尽きたときの pause / stop（``llm.on_llm_exhausted``）。"""
+        if action == "pause" and self.monitor is None:
+            console.print(
+                "[yellow]on_llm_exhausted: pause は操作画面が無いため stop として扱います[/yellow]"
+            )
+            action = "stop"
+        self.wave_errors.append(f"llm_exhausted:{action}:{role or 'default'}:{reason}")
+        if action == "stop":
+            self.controller.request_abort()
+            message = "LLM の接続候補が尽きたため、スキャンを中断します"
+        elif self.controller.request_pause():
+            message = "LLM の接続候補が尽きたため一時停止しました。再開か中止を選んでください"
+            await self.monitor.emit_intervention_state(paused=True)
+        else:
+            return  # 検査ループ終了後（レポート生成中など）は止める対象が無い
+        console.print(f"[yellow]{message}[/yellow]")
+        if self.monitor:
+            await self.monitor.emit_status(message, "paused" if action == "pause" else "warning")
 
     def _terminal_status(self, *, scan_aborted: Optional[bool] = None) -> str:
         """暗号化された保存証明・live completion 共通の終端ステータス判定。

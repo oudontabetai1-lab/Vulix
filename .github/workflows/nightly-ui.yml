@@ -2,6 +2,7 @@ name: Nightly UI tests
 
 # 必須 CI から除外している UI テスト（ローカル uvicorn / HTTP サーバー起動を含む結合テスト、
 # およびケース数が多く CI 所要予算を超える Chromium テスト）を定期実行で回帰検証する。
+# serve 起動経路の秘密非出力テストと、loopback の模擬 LLM を使うテストも同じ扱い。
 on:
   schedule:
     - cron: '30 18 * * *'   # 毎日 18:30 UTC
@@ -53,3 +54,6 @@ jobs:
           tests/test_ui_monitor_auth_expiry.py
           tests/test_ui_monitor_connection_state.py
           tests/test_ui_perf_benchmark.py
+          tests/test_config_accounts_notifications_serve.py
+          tests/test_scan_start_derived_keys_serve.py
+          tests/test_llm_fallback.py

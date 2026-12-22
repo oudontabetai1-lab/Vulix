@@ -796,6 +796,9 @@ python3 main.py capability-matrix -o cap.md  # ファイルへ書き出し
 | `llm.models` | map[str,str] | `{}` | `--planner-model`, `--payload-model`, `--adaptive-model`, `--triage-model`, `--report-model` / LLM設定 |
 | `llm.connections` | list[map] | `[]` | 複数 LLM 接続プロファイル（`id` / `provider` / `base_url` / `model` / `api_key_env` / `enabled`）。未指定時は既存単一設定から暗黙の `default` を構築 |
 | `llm.role_connections` | map[str,str] | `{}` | 役割ごとの接続プロファイル割当（`{role: connection_id}`）。Setup の AI タブで実効値を読み取り専用表示 |
+| `llm.fallback_connections` | list[str] | `[]` | 全役割の既定のフォールバック候補（接続 ID の順）。Setup の AI タブに読み取り専用表示 |
+| `llm.role_fallbacks` | map[str,list] | `{}` | 役割別の候補順。空リストは「切り替えない」、キーが無ければ `fallback_connections` を継承 |
+| `llm.on_llm_exhausted` | str | `continue` | 候補が尽きたときの動作（`continue` / `pause` / `stop`） |
 | `llm.runtime.*` | map | `enabled: true` 他 | 非同期 LLM ランタイムのキュー・並列数・RPM/トークン/コスト/時間予算・`model_budgets`（詳細は [導入・運用ガイド](docs/exploration-and-advisor-guide_ja.md#予算と停止制御)） |
 
 `llm.models` のキーは `planner`、`payload`、`adaptive`、`triage`、`report` です。未指定なら provider のモデルを使います。複数接続を使う場合は `llm.connections` と `llm.role_connections` を `config/wscan.yaml` に設定します（解決の優先順は `role_connections` → `models` → `default` 接続。`role_connections` で割り当てた接続に `model` が指定されている場合は `llm.models[role]` より接続側の `model` が優先され、接続側が `model` 未指定のときのみ `llm.models[role]` を使います。また `llm.connections` に `id: default` を明示すると、ダッシュボード上の単一 provider 選択より `config/wscan.yaml` の `default` 接続が優先されます。`api_key_env` は OpenAI 互換接続でのみ環境変数名を指定し、API キー本体は書かないでください）。
@@ -817,7 +820,24 @@ llm:
   role_connections:
     planner: fast_compat
     payload: default
+  fallback_connections: [fast_compat]
+  role_fallbacks:
+    report: []          # report は切り替えない
+  on_llm_exhausted: continue
 ```
+
+#### 接続のフォールバック
+
+主接続が使えないとき、`llm.fallback_connections`（役割別は `llm.role_fallbacks`）に**書いた接続へだけ**、順に 1 度ずつ切り替えます。環境変数に別の API キーがあるだけでは切り替わりません。通常・Hybrid・Agent の各モードで同じ設定を使います。
+
+- **切り替える場合**: 再試行を使い切った一時エラー、恒久エラー（認証失敗・モデル不在など）、接続不能、送信ポリシーによる宛先の拒否。
+- **切り替えない場合**: 内容の安全判定による拒否（拒否された内容は別の宛先へ送りません）、内容を分類できず送れない場合、空応答。
+- **送信先の制御**: 候補ごとに `send_policy` / `allow_external_llm` / `allowed_endpoints` を適用し直し、機密最小化も元のプロンプトからやり直します。API キーはその候補のものだけを使います。候補に `api_key_env` が無く、主接続と同じキーが別の宛先へ渡ることになる場合は、キーを送りません。
+- **Agent モード**: 起動前に主接続へ接続できない・拒否される場合に候補を選ぶだけで、実行中は切り替えません（対応 provider は Claude・OpenAI（互換含む）・Ollama）。
+- **`on_llm_exhausted`**: `pause` は操作画面で再開か中止を選びます。`--no-monitor` など操作者がいない実行では `stop` として扱い、警告を出します。どちらも 1 スキャンにつき 1 回だけ働きます。
+- **記録**: `llm_calls.jsonl` に試した接続 ID と切り替え元・理由の種別、実行結果の観測情報に `llm_fallback:<元>-><先>:<理由>` を組ごとに 1 度残します。
+
+現在の制限: ウィザードの自動設定とスクリーンショットの画像解析は切り替えに対応しません。`batch` は接続プロファイルを使わないため候補は適用されません（`on_llm_exhausted` は有効です）。
 
 ### `monitor`
 

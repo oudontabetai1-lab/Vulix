@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Literal
 
 import httpx
@@ -44,6 +47,162 @@ def _prompt_injection_signals(prompt) -> list[str]:
 CompletionStatus = Literal[
     "ok", "empty", "unavailable", "transient", "permanent", "blocked"
 ]
+
+
+# 次の候補へ切り替える失敗。ok/empty/blocked（内容の安全判定・分類不能）は切り替えない。
+SWITCHABLE_STATUSES = frozenset({"transient", "permanent", "unavailable"})
+# 切り替え先で記録する (元の接続 ID, 理由の種別)。
+_fallback_trace: ContextVar[tuple[str, str] | None] = ContextVar("wscan_llm_fallback_trace", default=None)
+_CONTENT_REFUSAL = re.compile(r"content[ _-]?filter|content[ _]policy|content management policy", re.I)
+
+
+def is_content_refusal(status: Any, body: Any) -> bool:
+    """HTTP 400 で返る内容の安全判定（Azure の content_filter 等）か（純粋）。
+
+    通常の 4xx と区別し、拒否された内容を別の宛先へ回さないために使う。
+    """
+    return status == 400 and bool(_CONTENT_REFUSAL.search(str(body or "")))
+
+
+def _fallback_list(pg) -> list:
+    fn = getattr(pg, "fallback_targets", None)
+    targets = fn() if callable(fn) else []
+    return targets if isinstance(targets, list) else []
+
+
+def has_credentials(pg) -> bool:
+    """現在の接続に API キーがあるか（ollama はキー不要）。"""
+    provider = getattr(pg, "provider", "none")
+    if provider == "openai":
+        return bool(getattr(pg, "openai_api_key", None))
+    if provider == "claude":
+        return bool(os.environ.get("ANTHROPIC_API_KEY"))
+    if provider == "gemini":
+        return bool(os.environ.get("GEMINI_API_KEY"))
+    return provider == "ollama"
+
+
+def stream_status(
+    pg, raw, *, timed_out: bool, permanent: bool, bad_status, errored: bool, refused: bool,
+) -> CompletionStatus:
+    """自前 streaming 経路の 1 回分の結果を ``complete_text`` と同じ失敗種別にする。"""
+    if refused:
+        return "blocked"
+    if permanent:
+        return "permanent"
+    if raw and not (timed_out and fallback_count(pg)):
+        return "ok"
+    if not has_credentials(pg):
+        return "unavailable"
+    if timed_out or errored or bad_status is not None:
+        return "transient"
+    return "empty"
+
+
+def _known_unusable(pg) -> bool:
+    """現在の接続が、試すまでもなく使えないと分かっているか。"""
+    probe_failed = getattr(pg, "is_probe_failed", None)
+    if callable(probe_failed) and probe_failed():
+        return True
+    is_unavail = getattr(pg, "is_llm_unavailable", None)
+    return bool(callable(is_unavail) and is_unavail(availability_key(pg)))
+
+
+def _passes_precheck(pg) -> bool:
+    """送らずに分かる範囲で、現在の接続が使えるか（不達・キー・送信ポリシー）。"""
+    from . import llm_privacy
+
+    provider = getattr(pg, "provider", "none")
+    if _known_unusable(pg) or not has_credentials(pg):
+        return False
+    endpoint = llm_privacy.resolve_provider_endpoint(
+        provider,
+        openai_base_url=str(getattr(pg, "openai_base_url", "") or ""),
+        ollama_url=str(getattr(pg, "ollama_url", "") or ""),
+    )
+    return llm_privacy.evaluate_egress_policy(
+        llm_privacy.policy_from_pg(pg), provider=provider, endpoint=endpoint
+    ).allowed
+
+
+@contextmanager
+def usable_connection(pg):
+    """主接続が使えないと事前に分かる場合だけ、使える最初の候補を一時的に適用する。
+
+    ``complete_text`` の手前で可用性・送信可否を確かめる呼び出し側（runtime / advisor）用。
+    候補が無ければ何もしない。実際の切り替えと記録は ``run_with_fallback`` が主接続から行う。
+    """
+    chosen = None
+    targets = _fallback_list(pg)
+    if targets:
+        with pg.use_connection(None):
+            primary_ok = _passes_precheck(pg)
+        if not primary_ok:
+            for target in targets:
+                with pg.use_connection(target):
+                    if _passes_precheck(pg):
+                        chosen = target
+                        break
+    if chosen is None:
+        yield
+    else:
+        with pg.use_connection(chosen):
+            yield
+
+
+def fallback_count(pg) -> int:
+    return len(_fallback_list(pg))
+
+
+def _note_fallback(pg, source: str, target: str, reason: str) -> None:
+    notes = getattr(pg, "_llm_fallback_notes", None)
+    if notes is None or (source, target) in notes:
+        return
+    notes.add((source, target))
+    wave_errors = getattr(pg, "wave_errors", None)
+    if isinstance(wave_errors, list):
+        wave_errors.append(f"llm_fallback:{source}->{target}:{reason}")
+
+
+async def run_with_fallback(pg, attempt):
+    """主接続、明示された候補の順に ``attempt`` を呼び ``(value, status)`` を返す。
+
+    ``attempt()`` は現在の接続で 1 回分（再試行込み）を実行して
+    ``(value, status, reason)`` を返す。送信判定・機密最小化・キー解決は attempt 内で
+    毎回やり直すこと。呼び出し側は役割の ``use_role`` 内で呼ぶ。
+    切り替え時は前の接続の値（途中で切れた部分出力）を捨てる。
+    全滅時は transient が 1 つでもあれば transient（resume で回収できる状態）を返す。
+    """
+    targets = _fallback_list(pg)
+    if not targets:
+        value, status, reason = await attempt()
+    else:
+        value, reason, statuses, previous = None, "unavailable", [], None
+        for target in [None, *targets]:
+            with pg.use_connection(target):
+                connection_id = pg.active_connection_id()
+                if _known_unusable(pg):
+                    statuses.append("unavailable")
+                    previous = previous or (connection_id, "unavailable")
+                    continue
+                if previous:
+                    _note_fallback(pg, previous[0], connection_id, previous[1])
+                token = _fallback_trace.set(previous)
+                try:
+                    value, status, reason = await attempt()
+                finally:
+                    _fallback_trace.reset(token)
+            if status not in SWITCHABLE_STATUSES:
+                return value, status
+            statuses.append(status)
+            previous = (connection_id, reason)
+        value = None
+        status = "transient" if "transient" in statuses else statuses[0]
+    if status in SWITCHABLE_STATUSES and reason not in ("provider_none", "policy_disabled"):
+        report = getattr(pg, "report_llm_exhausted", None)
+        if inspect.iscoroutinefunction(report):
+            await report(reason)
+    return value, status
 
 
 def _gemini_block_reason(data: dict) -> str | None:
@@ -163,6 +322,7 @@ def record_llm_call(
     run_id="", episode_id="", correlation_id="",
     destination="", sent_categories=None, redaction_counts=None,
     privacy_decision="", privacy_reason="",
+    connection_id="", fallback_from="", fallback_reason="",
 ) -> None:
     """LLM 呼び出しメタデータを ``pg.request_logger`` へ記録する。
 
@@ -201,6 +361,15 @@ def record_llm_call(
         kwargs["privacy_decision"] = privacy_decision
     if privacy_reason:
         kwargs["privacy_reason"] = privacy_reason
+    active_id = getattr(pg, "active_connection_id", None)
+    if not connection_id and callable(active_id):
+        connection_id = str(active_id())
+    if connection_id:
+        kwargs["connection_id"] = connection_id
+    if not fallback_from:
+        fallback_from, fallback_reason = _fallback_trace.get() or ("", "")
+    if fallback_from:
+        kwargs["fallback_from"], kwargs["fallback_reason"] = fallback_from, fallback_reason
     try:
         logger.log_llm_call(**kwargs)
     except TypeError:
@@ -209,6 +378,7 @@ def record_llm_call(
             "input_tokens", "output_tokens",
             "destination", "sent_categories", "redaction_counts",
             "privacy_decision", "privacy_reason",
+            "connection_id", "fallback_from", "fallback_reason",
         ):
             kwargs.pop(extra, None)
         try:
@@ -243,7 +413,7 @@ def availability_key(pg, model=None) -> tuple[str, str, str]:
         base = ""
     if model is None:
         model = str(getattr(pg, f"{provider}_model", "") or "")
-    return (str(provider), base, str(model))
+    return (str(provider), base + str(getattr(pg, "key_env_scope", "") or ""), str(model))
 
 
 def _mark_pg_unavailable(pg, status: CompletionStatus, caller: str = "", key=None) -> None:
@@ -295,18 +465,38 @@ async def complete_text(
 ) -> str | None | tuple[str | None, CompletionStatus]:
     """設定済みプロバイダへ問い合わせ、生テキストと任意の失敗種別を返す。
 
+    役割にフォールバック候補があれば順に試し、どれかが成功すれば ``ok``。
     ``prompt_template_version``/``evidence``（prompt へ入れた EvidenceSummary）は llm_calls
     監査へ hash として残すだけで、送信内容・戻り値・失敗種別には影響しない。
     """
+    async def _attempt():
+        # 毎回元の prompt から送信判定と機密最小化をやり直す。
+        return await _complete_once(
+            pg, prompt, max_tokens=max_tokens, temperature=temperature, timeout=timeout,
+            retries=retries, caller=caller,
+            prompt_template_version=prompt_template_version, evidence=evidence,
+        )
+
+    text, status = await run_with_fallback(pg, _attempt)
+    return _completion_result(text, status, return_status)
+
+
+async def _complete_once(
+    pg, prompt, *, max_tokens, temperature, timeout, retries, caller,
+    prompt_template_version, evidence,
+) -> tuple[str | None, CompletionStatus, str]:
+    """現在の接続で 1 回分（再試行込み）を実行し ``(text, status, reason)`` を返す。"""
     provider = getattr(pg, "provider", "none")
     # 恒久不備（provider none・provider 全体の恒久失敗）は即 unavailable。
     # 以降の呼び出し全て（report/triage 等 gate 無しの caller 含む）がここで打ち切られ、
     # 使えない provider への実試行は scan 中 1 回までになる。
-    if provider == "none" or getattr(pg, "_llm_available", None) is False:
-        return _completion_result(None, "unavailable", return_status)
+    if provider == "none":
+        return None, "unavailable", "provider_none"
+    if getattr(pg, "_llm_available", None) is False:
+        return None, "unavailable", "unavailable"
     _is_unavail = getattr(pg, "is_llm_unavailable", None)
     if callable(_is_unavail) and _is_unavail():
-        return _completion_result(None, "unavailable", return_status)
+        return None, "unavailable", "unavailable"
 
     # 送信前の機密最小化・送信ポリシー検証（単一チョークポイント）
     from . import llm_privacy
@@ -314,7 +504,7 @@ async def complete_text(
     _model = getattr(pg, f"{provider}_model", "") or ""
     _key = availability_key(pg, model=_model)
     if callable(_is_unavail) and _is_unavail(_key):
-        return _completion_result(None, "unavailable", return_status)
+        return None, "unavailable", "unavailable"
     egress = llm_privacy.prepare_llm_egress(
         pg,
         prompt,
@@ -337,7 +527,7 @@ async def complete_text(
             privacy_decision="blocked",
             privacy_reason=egress.reason,
         )
-        return _completion_result(None, block_status, return_status)
+        return None, block_status, egress.reason
     prompt = egress.sanitized_prompt
 
     request_timeout = (
@@ -349,7 +539,7 @@ async def complete_text(
         max_retries = max(0, int(max_retries))
     except (TypeError, ValueError):
         _mark_pg_unavailable(pg, "unavailable", caller, key=_key)
-        return _completion_result(None, "unavailable", return_status)
+        return None, "unavailable", "unavailable"
 
     api_key = None
     anthropic_client = None
@@ -358,23 +548,23 @@ async def complete_text(
             anthropic_client = pg._get_anthropic_client()
             if not anthropic_client:
                 _mark_pg_unavailable(pg, "unavailable", caller, key=_key)
-                return _completion_result(None, "unavailable", return_status)
+                return None, "unavailable", "unavailable"
         elif provider == "openai":
             api_key = getattr(pg, "openai_api_key", None)
             if not api_key:
                 _mark_pg_unavailable(pg, "unavailable", caller, key=_key)
-                return _completion_result(None, "unavailable", return_status)
+                return None, "unavailable", "unavailable"
         elif provider == "gemini":
             api_key = os.environ.get("GEMINI_API_KEY")
             if not api_key:
                 _mark_pg_unavailable(pg, "unavailable", caller, key=_key)
-                return _completion_result(None, "unavailable", return_status)
+                return None, "unavailable", "unavailable"
         elif provider != "ollama":
             _mark_pg_unavailable(pg, "unavailable", caller, key=_key)
-            return _completion_result(None, "unavailable", return_status)
+            return None, "unavailable", "unavailable"
     except Exception:
         _mark_pg_unavailable(pg, "unavailable", caller, key=_key)
-        return _completion_result(None, "unavailable", return_status)
+        return None, "unavailable", "unavailable"
 
     # LLM 呼び出しの観測性：実際に問い合わせる経路の結果を記録する。本文は保存せず
     # 文字数のみ。request_logger 未配線（triage の使い捨て pg 等）や記録失敗では no-op。
@@ -421,7 +611,7 @@ async def complete_text(
             wave_errors = getattr(pg, "wave_errors", None)
             if wave_errors is not None:
                 wave_errors.append(f"llm_timeout:{caller}:{_role or provider}")
-        return _completion_result(text, status, return_status)
+        return text, status, status
 
     for attempt in range(max_retries + 1):
         retry_after = None
@@ -516,9 +706,13 @@ async def complete_text(
                 except (ValueError, TypeError, KeyError, IndexError) as exc:
                     raise _RetryableResponseError(str(exc)) from exc
 
+            if is_content_refusal(response.status_code, getattr(response, "text", "")):
+                return _finish(None, "blocked", attempt)
             failure: Any = response.status_code
             retry_after = _retry_after_seconds(response)
         except Exception as exc:
+            if is_content_refusal(getattr(exc, "status_code", None), exc):
+                return _finish(None, "blocked", attempt)
             failure = exc
 
         retryable = is_retryable(failure)

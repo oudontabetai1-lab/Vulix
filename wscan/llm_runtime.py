@@ -1135,7 +1135,10 @@ class LLMAnalysisRuntime:
         if callable(fn):
             use_role = getattr(self.pg, "use_role", None)
             ctx = use_role(role) if (role and callable(use_role)) else nullcontext()
-            with ctx:
+            with ctx, llm_client.usable_connection(self.pg):
+                # 主接続が使えずフォールバック候補を適用した場合は、その候補の鍵で判定する。
+                if getattr(self.pg, "active_connection_id", None) is not None:
+                    model = self._resolve_model(role)
                 key = llm_client.availability_key(self.pg, model=model)
             try:
                 return bool(fn(key))
@@ -2061,7 +2064,9 @@ class LLMAnalysisRuntime:
 
                 role_ctx = self.pg.use_role(role) if (self.pg is not None and hasattr(self.pg, "use_role")) else nullcontext()
 
-                with role_ctx:
+                # 主接続が送信不可・不達と分かっていれば、以下の事前判定は使える候補で行う。
+                # 実際の切り替えと記録は complete_text が主接続から行う。
+                with role_ctx, llm_client.usable_connection(self.pg):
                     provider = self._provider(role)
                     model = self._resolve_model(role)
                     key = llm_client.availability_key(self.pg, model=model) if self.pg is not None else ("none", "", "")
@@ -2235,7 +2240,8 @@ class LLMAnalysisRuntime:
                                     prompt_template_version=spec.prompt_template_version or caller,
                                     evidence=evidence_summary,
                                 ),
-                                timeout=timeout_seconds,
+                                # 各接続に timeout_seconds を与える（全体を1接続分で打ち切らない）。
+                                timeout=timeout_seconds * (1 + llm_client.fallback_count(self.pg)),
                             )
                             if isinstance(raw_res, tuple) and len(raw_res) == 2:
                                 text, status = raw_res[0], str(raw_res[1])
