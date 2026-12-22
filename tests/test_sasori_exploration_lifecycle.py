@@ -66,6 +66,7 @@ def test_workspace_sasori_complete_and_concurrent_with_manual_observation(tmp_pa
             sasori_crawl_enabled=True,
             sasori_dir=str(root),
             sasori_node_executable=sys.executable,
+            sasori_control_proxy_available=True,
             sasori_provider_factory=_factory,
         )
         # sasori_crawler の完了を待つ間、manual_observation は独立して running を維持
@@ -124,6 +125,7 @@ def test_workspace_sasori_failure_and_empty_never_report_completed(
             sasori_crawl_enabled=True,
             sasori_dir=str(root),
             sasori_node_executable=sys.executable,
+            sasori_control_proxy_available=True,
             sasori_provider_factory=_factory,
         )
         task = mgr._tasks.get(("p1", "default", "sasori_crawler"))
@@ -169,6 +171,7 @@ def test_workspace_sasori_cancel_via_stop_methods_triggers_cooperative_stop(tmp_
             sasori_crawl_enabled=True,
             sasori_dir=str(root),
             sasori_node_executable=sys.executable,
+            sasori_control_proxy_available=True,
             sasori_provider_factory=_factory,
         )
         deadline = time.monotonic() + 5.0
@@ -234,6 +237,7 @@ def test_workspace_sasori_timeout_reports_partial_and_no_orphans(tmp_path: Path)
             sasori_crawl_enabled=True,
             sasori_dir=str(root),
             sasori_node_executable=sys.executable,
+            sasori_control_proxy_available=True,
             sasori_provider_factory=_short_factory,
         )
         task = mgr._tasks.get(("p1", "default", "sasori_crawler"))
@@ -268,3 +272,14 @@ def test_workspace_exploration_api_exposes_sasori_crawler_and_hides_sasori_dir(t
         assert "sasori_crawler" in methods
         assert methods["sasori_crawler"]["available"] is False
         assert methods["sasori_crawler"]["reason_code"] == "sasori_binary_missing"
+
+    # 導入済み + フラグ ON でも本番経路は制御プロキシ未導入で control_proxy_required (H1)
+    root = _setup_mock_install(tmp_path)
+    srv._sasori_operator_cfg = {"sasori_dir": str(root)}
+    with TestClient(srv.app) as client:
+        resp2 = client.get("/api/v1/workspace/exploration/status")
+        assert resp2.status_code == 200
+        assert str(root) not in resp2.text
+        methods2 = {m["id"]: m for m in resp2.json()["methods"]}
+        assert methods2["sasori_crawler"]["available"] is False
+        assert methods2["sasori_crawler"]["reason_code"] in ("control_proxy_required", "node_missing")

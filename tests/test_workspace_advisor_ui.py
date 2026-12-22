@@ -103,10 +103,10 @@ def test_exploration_preflight_manual_start_stop_and_unavailable_reasons():
         host = page.locator("#workspaceExploration")
         host.get_by_role("heading", name="探索専用プロファイル").wait_for()
         choices = host.locator("input[type=checkbox]")
-        assert choices.count() == 4
-        assert choices.nth(2).is_disabled()
+        assert choices.count() == 5
+        assert host.locator('input[type=checkbox][value="llm_browser_agent"]').is_disabled()
         assert "権限不足" in host.text_content() or "LLM 無効" in host.text_content()
-        choices.nth(3).check()
+        host.locator('input[type=checkbox][value="manual_observation"]').check()
         host.get_by_role("button", name="選択方式の範囲を確認").click()
         confirm = host.get_by_role("button", name="許可対象・操作範囲・セッション・予算を確認して開始")
         confirm.wait_for()

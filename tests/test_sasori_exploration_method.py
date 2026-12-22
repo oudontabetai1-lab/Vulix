@@ -1,4 +1,4 @@
-"""sasori_crawler 探索方式の単体テストと headless UI コントラクトテスト（サーバー不使用）。"""
+"""sasori_crawler 探索方式の単体テストと headless UI コントラクトテスト（必須 CI・サーバー不使用）。"""
 from __future__ import annotations
 
 import asyncio
@@ -6,19 +6,24 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
+from wscan.crawler_provider import CrawlerProviderState, CrawlerRunResult
 from wscan.permission_boundary import EXPLORATION_METHODS
 from wscan.runtime_scope_guard import ScopePolicy
 from wscan.sasori_provider import SASORI_PINNED_SHA
+from wscan.workspace_api import _sasori_crawl_flag_enabled, _sasori_required_flag_enabled
 from wscan.workspace_exploration import (
     DEFAULT_EXPLORATION_BUDGET,
     EXPLORATION_METHOD_METADATA,
     EXPLORATION_METHOD_ORDER,
     WorkspaceExplorationManager,
+    build_exploration_preflight_summary,
     evaluate_exploration_methods,
 )
+import wscan.workspace_exploration as we_mod
 
 
 def _make_fake_sasori(tmp_path: Path, *, with_entry: bool = True, sha: str | None = SASORI_PINNED_SHA) -> Path:
@@ -53,12 +58,25 @@ def test_sasori_crawler_registered_in_methods_and_metadata():
     assert meta["zero_additional_tx"] is False
 
 
-def test_sasori_crawler_availability_reason_order_matches_adr(tmp_path: Path):
+def test_sasori_crawler_availability_reason_order_and_control_proxy_gate(tmp_path: Path):
+    """ADR §5 順序 + L1 (allowed_external_origins/login_url) + H1/H2 (control_proxy_required / exclude_urls)。"""
     loopback_scope = ScopePolicy(target_urls=("http://127.0.0.1:8000/",))
     external_scope = ScopePolicy(target_urls=("https://example.com/",))
     mixed_scope = ScopePolicy(
         target_urls=("http://127.0.0.1:8000/",),
         access_urls=("https://external.example.com/",),
+    )
+    ext_origin_scope = ScopePolicy(
+        target_urls=("http://127.0.0.1:8000/",),
+        allowed_external_origins=("https://cdn.example.com",),
+    )
+    ext_login_scope = ScopePolicy(
+        target_urls=("http://127.0.0.1:8000/",),
+        login_url="https://auth.example.com/login",
+    )
+    exclude_scope = ScopePolicy(
+        target_urls=("http://127.0.0.1:8000/",),
+        exclude_urls=("http://127.0.0.1:8000/logout",),
     )
     fake_node = _make_fake_node(tmp_path)
 
@@ -80,7 +98,7 @@ def test_sasori_crawler_availability_reason_order_matches_adr(tmp_path: Path):
     assert not r1["sasori_crawler"]["available"]
     assert r1["sasori_crawler"]["reason_code"] == "feature_disabled"
 
-    # 2. sasori_dir 未設定 / index.js 欠如 -> sasori_binary_missing
+    # 2. sasori_dir 未設定 -> sasori_binary_missing
     r2 = _by_id(
         evaluate_exploration_methods(
             exploration_only_enabled=True,
@@ -103,7 +121,6 @@ def test_sasori_crawler_availability_reason_order_matches_adr(tmp_path: Path):
             sasori_node_executable=str(fake_node),
         )
     )
-    assert not r3a["sasori_crawler"]["available"]
     assert r3a["sasori_crawler"]["reason_code"] == "unsupported_version"
 
     bad_sha = _make_fake_sasori(tmp_path / "badsha", with_entry=True, sha="f" * 40)
@@ -116,7 +133,6 @@ def test_sasori_crawler_availability_reason_order_matches_adr(tmp_path: Path):
             sasori_node_executable=str(fake_node),
         )
     )
-    assert not r3b["sasori_crawler"]["available"]
     assert r3b["sasori_crawler"]["reason_code"] == "unsupported_version"
 
     # 4. node 不在 -> node_missing
@@ -130,11 +146,10 @@ def test_sasori_crawler_availability_reason_order_matches_adr(tmp_path: Path):
             sasori_node_executable="",
         )
     )
-    assert not r4["sasori_crawler"]["available"]
     assert r4["sasori_crawler"]["reason_code"] == "node_missing"
 
-    # 5. loopback 以外のスコープ（単体・混在とも）-> non_loopback_scope_unsupported
-    for scope in (external_scope, mixed_scope):
+    # 5. loopback 以外のスコープ（target/access/allowed_external_origins/login_url）-> non_loopback_scope_unsupported
+    for scope in (external_scope, mixed_scope, ext_origin_scope, ext_login_scope):
         r5 = _by_id(
             evaluate_exploration_methods(
                 exploration_only_enabled=True,
@@ -148,10 +163,9 @@ def test_sasori_crawler_availability_reason_order_matches_adr(tmp_path: Path):
         assert r5["sasori_crawler"]["reason_code"] == "non_loopback_scope_unsupported"
         assert str(valid_dir) not in json.dumps(r5["sasori_crawler"], ensure_ascii=False)
 
-    # 6. 全条件を満たす loopback スコープ（LLM 無効でも利用可能）
+    # 6. 本番既定（制御プロキシ未導入）-> control_proxy_required (H1)
     r6 = _by_id(
         evaluate_exploration_methods(
-            llm_cfg={"provider": "none", "send_policy": "disabled"},
             exploration_only_enabled=True,
             scope_policy=loopback_scope,
             sasori_crawl_enabled=True,
@@ -159,58 +173,223 @@ def test_sasori_crawler_availability_reason_order_matches_adr(tmp_path: Path):
             sasori_node_executable=str(fake_node),
         )
     )
-    assert r6["sasori_crawler"]["available"] is True
-    assert r6["sasori_crawler"]["availability_status"] == "available"
-    assert r6["sasori_crawler"]["reason_code"] == ""
+    assert not r6["sasori_crawler"]["available"]
+    assert r6["sasori_crawler"]["reason_code"] == "control_proxy_required"
     assert str(valid_dir) not in json.dumps(r6["sasori_crawler"], ensure_ascii=False)
 
+    # 7. exclude_urls 設定時も control_proxy_required (H2)
+    r7 = _by_id(
+        evaluate_exploration_methods(
+            exploration_only_enabled=True,
+            scope_policy=exclude_scope,
+            sasori_crawl_enabled=True,
+            sasori_dir=str(valid_dir),
+            sasori_node_executable=str(fake_node),
+            sasori_control_proxy_available=True,
+        )
+    )
+    assert not r7["sasori_crawler"]["available"]
+    assert r7["sasori_crawler"]["reason_code"] == "control_proxy_required"
 
-def test_sasori_crawler_cannot_launch_outside_exploration_boundary(tmp_path: Path):
-    """探索専用プロファイル境界外（フラグ off / 非 loopback スコープ）では起動を拒否する。"""
-    mgr = WorkspaceExplorationManager()
+    # 8. 制御プロキシあり + loopback + exclude_urls なし -> available
+    r8 = _by_id(
+        evaluate_exploration_methods(
+            llm_cfg={"provider": "none", "send_policy": "disabled"},
+            exploration_only_enabled=True,
+            scope_policy=loopback_scope,
+            sasori_crawl_enabled=True,
+            sasori_dir=str(valid_dir),
+            sasori_node_executable=str(fake_node),
+            sasori_control_proxy_available=True,
+        )
+    )
+    assert r8["sasori_crawler"]["available"] is True
+    assert r8["sasori_crawler"]["reason_code"] == ""
+
+
+def test_production_path_fail_closed_and_provider_construction_contract(monkeypatch):
+    """H1/H2/M2/M3/M5/L2: 本番経路の fail-closed、SasoriProvider 生成引数、複数 seed partial、fallback note 除去。"""
     loopback_scope = ScopePolicy(target_urls=("http://127.0.0.1:8000/",))
-    external_scope = ScopePolicy(target_urls=("https://example.com/",))
-    launched = []
+    multi_seed_scope = ScopePolicy(
+        target_urls=("http://127.0.0.1:8000/", "http://127.0.0.1:8000/page2"),
+    )
 
-    def _forbidden_factory(**kw):
-        launched.append(kw)
-        raise AssertionError("should not launch")
+    # 1. 本番既定（sasori_control_proxy_available=False）では起動しない
+    mgr = WorkspaceExplorationManager()
+    called = []
 
-    # 1. exploration_only_enabled=False -> boundary.check_launch() で拒否
+    class _ForbiddenProvider:
+        def __init__(self, **kw):
+            called.append(kw)
+
+    monkeypatch.setattr(we_mod, "SasoriProvider", _ForbiddenProvider)
+    asyncio.run(
+        mgr._run_sasori_crawler(
+            principal="p0",
+            assessment_id="default",
+            scan_id="",
+            run_id="r0",
+            scope_policy=loopback_scope,
+            budget=DEFAULT_EXPLORATION_BUDGET,
+            exploration_only_enabled=True,
+            sasori_crawl_enabled=True,
+        )
+    )
+    st0 = mgr.get_method_states("p0", "default")["sasori_crawler"]
+    assert st0["state"] == "failed"
+    assert st0["last_reason"] == "control_proxy_required"
+    assert called == []
+
+    # 2. 制御プロキシありの本番生成経路（factory なし）: permission_boundary・controller・共有セマフォ・複数 seed partial・fallback note 除去
+    captured_init: list[dict] = []
+
+    class _FakeProdProvider:
+        def __init__(self, **kw):
+            captured_init.append(kw)
+
+        async def run(self, entry_url, **kw):
+            return CrawlerRunResult(
+                provider="sasori",
+                state=CrawlerProviderState.COMPLETED,
+                completeness="complete",
+                completeness_reasons=("scan_completed",),
+                node_count=2,
+                fallback_provider="playwright_bfs",
+                notes=("sasori_fallback_to_bfs:dummy", "sasori_note:ok"),
+            )
+
+    monkeypatch.setattr(we_mod, "SasoriProvider", _FakeProdProvider)
     asyncio.run(
         mgr._run_sasori_crawler(
             principal="p1",
             assessment_id="default",
             scan_id="",
-            scope_policy=loopback_scope,
-            budget=DEFAULT_EXPLORATION_BUDGET,
-            exploration_only_enabled=False,
-            sasori_crawl_enabled=True,
-            sasori_provider_factory=_forbidden_factory,
-        )
-    )
-    st1 = mgr.get_method_states("p1", "default")["sasori_crawler"]
-    assert st1["state"] == "failed"
-    assert st1["last_reason"] == "feature_disabled"
-    assert launched == []
-
-    # 2. 非 loopback スコープ -> 入口で拒否
-    asyncio.run(
-        mgr._run_sasori_crawler(
-            principal="p2",
-            assessment_id="default",
-            scan_id="",
-            scope_policy=external_scope,
+            run_id="r1",
+            scope_policy=multi_seed_scope,
             budget=DEFAULT_EXPLORATION_BUDGET,
             exploration_only_enabled=True,
             sasori_crawl_enabled=True,
-            sasori_provider_factory=_forbidden_factory,
+            sasori_required=True,
+            sasori_control_proxy_available=True,
         )
     )
-    st2 = mgr.get_method_states("p2", "default")["sasori_crawler"]
-    assert st2["state"] == "failed"
-    assert st2["last_reason"] == "non_loopback_scope_unsupported"
-    assert launched == []
+    assert len(captured_init) == 1
+    assert captured_init[0]["permission_boundary"] is not None
+    assert captured_init[0]["permission_boundary"].profile_name == "exploration_only"
+    assert captured_init[0]["controller"] is not None
+    assert captured_init[0]["sasori_required"] is True
+    assert "concurrency_semaphore" not in captured_init[0]  # M2: 既定の共有セマフォを使う
+
+    st1 = mgr.get_method_states("p1", "default")["sasori_crawler"]
+    assert st1["state"] == "partial"  # M3: 2 件目以降スキップで complete にしない
+    assert st1["completeness"] == "partial"
+    assert "sasori_additional_seeds_skipped:1" in st1["notes"]
+    assert not any(n.startswith("sasori_fallback_to_bfs:") for n in st1["notes"])  # L2
+    assert st1["fallback_provider"] == ""
+
+
+@pytest.mark.parametrize(
+    "prov_state,comp,expected_ui",
+    [
+        (CrawlerProviderState.PARTIAL, "partial", "partial"),
+        (CrawlerProviderState.UNKNOWN, "unknown", "unknown"),
+        (CrawlerProviderState.CANCELLED, "partial", "cancelled"),
+        (CrawlerProviderState.FAILED, "partial", "failed"),
+    ],
+)
+def test_non_complete_states_never_become_completed_in_required_ci(
+    monkeypatch, prov_state: CrawlerProviderState, comp: str, expected_ui: str
+):
+    """M5 (必須 CI): partial / unknown / cancelled / failed が偽の completed にならないことを検証。"""
+    scope = ScopePolicy(target_urls=("http://127.0.0.1:8000/",))
+
+    class _FakeProvider:
+        def __init__(self, **kw):
+            pass
+
+        async def run(self, entry_url, **kw):
+            return CrawlerRunResult(
+                provider="sasori",
+                state=prov_state,
+                completeness=comp,
+                reason="test_reason",
+            )
+
+    monkeypatch.setattr(we_mod, "SasoriProvider", _FakeProvider)
+    mgr = WorkspaceExplorationManager()
+    asyncio.run(
+        mgr._run_sasori_crawler(
+            principal="p1",
+            assessment_id="default",
+            scan_id="",
+            run_id="r1",
+            scope_policy=scope,
+            budget=DEFAULT_EXPLORATION_BUDGET,
+            exploration_only_enabled=True,
+            sasori_crawl_enabled=True,
+            sasori_control_proxy_available=True,
+        )
+    )
+    st = mgr.get_method_states("p1", "default")["sasori_crawler"]
+    assert st["state"] == expected_ui
+    assert st["state"] != "completed"
+    assert st["completeness"] != "complete"
+
+
+def test_run_id_guard_stop_abort_controller_stop_all_cleanup_and_api_flags(monkeypatch):
+    """M1 + M5 + L3 + L4: run_id 保護、stop の controller abort、stop_all の強制 cleanup、API フラグ・preflight 注記。"""
+    mgr = WorkspaceExplorationManager()
+    # M1: 新しい run_id の状態を古い run_id が上書きできないこと
+    with mgr._lock:
+        mgr._bucket_locked("p1", "default")["methods"]["sasori_crawler"].update(
+            state="running", run_id="run-new"
+        )
+    updated = mgr._update_sasori_state_if_current("p1", "default", "run-old", {"state": "cancelled"})
+    assert updated is False
+    assert mgr.get_method_states("p1", "default")["sasori_crawler"]["state"] == "running"
+
+    # M5: stop_methods が _sasori_controllers の _abort を立てること
+    ctrl = SimpleNamespace(_abort=False)
+    mgr._sasori_controllers[("p1", "default")] = ctrl
+    asyncio.run(mgr.stop_methods(principal="p1", assessment_id="default", method="sasori_crawler"))
+    assert ctrl._abort is True
+
+    # L4: stop_all がタイムアウト/キャンセルされても cleanup_active_providers_sync を呼ぶ
+    cleaned: list[bool] = []
+    monkeypatch.setattr(we_mod, "cleanup_active_providers_sync", lambda: cleaned.append(True))
+
+    async def _slow_stop(**kw):
+        await asyncio.sleep(5.0)
+
+    monkeypatch.setattr(mgr, "stop_methods", _slow_stop)
+
+    async def _timeout_stop_all():
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(mgr.stop_all(), timeout=0.05)
+
+    asyncio.run(_timeout_stop_all())
+    assert cleaned == [True]
+
+    # M5: workspace_api の sasori_crawl / sasori_required フラグヘルパー
+    srv_off = SimpleNamespace(default_scan_cfg={"toggles": {"sasori_crawl": False, "sasori_required": False}})
+    srv_on = SimpleNamespace(default_scan_cfg={"toggles": {"sasori_crawl": True, "sasori_required": True}})
+    assert _sasori_crawl_flag_enabled(srv_off) is False
+    assert _sasori_required_flag_enabled(srv_off) is False
+    assert _sasori_crawl_flag_enabled(srv_on) is True
+    assert _sasori_required_flag_enabled(srv_on) is True
+
+    # L3: preflight に max_steps / max_requests 非適用と制御プロキシ注記が含まれる
+    pre = build_exploration_preflight_summary(
+        assessment_id="default",
+        scan_id="",
+        scope_policy=ScopePolicy(target_urls=("http://127.0.0.1:8000/",)),
+        auth_session={},
+        budget=DEFAULT_EXPLORATION_BUDGET,
+        selected_methods=["sasori_crawler"],
+        llm_governance={"llm_enabled": False},
+    )
+    assert any("max_steps" in note and "max_requests" in note for note in pre["budget_notes"])
+    assert "制御プロキシ" in pre["operation_scope"]["description"]
 
 
 def test_exploration_launch_ui_renders_sasori_crawler_and_hides_sasori_dir():
@@ -268,21 +447,17 @@ global.location = { hash: '#/crawl' };
 global.addEventListener = () => {};
 global.removeEventListener = () => {};
 
-let mode = 'unavailable';
 const api = {
   createScope: () => ({
     cancelAll() {},
     async get(url) {
       if (url.startsWith('/api/v1/workspace/exploration/status')) {
-        const sasoriMethod = mode === 'unavailable'
-          ? { id: 'sasori_crawler', label: 'Sasori Browser Crawler', available: false, state: 'unavailable', reason_code: 'sasori_binary_missing', reason: '利用不可: Sasori が未導入、または実行ファイルが見つかりません。' }
-          : { id: 'sasori_crawler', label: 'Sasori Browser Crawler', available: true, state: 'completed', completeness: 'complete', observed_count: 3, reason: '', last_reason: '完了' };
         return {
           ok: true,
           data: {
             methods: [
               { id: 'http_crawler', label: 'HTTP Crawler', available: true, state: 'idle', reason: '' },
-              sasoriMethod,
+              { id: 'sasori_crawler', label: 'Sasori Browser Crawler', available: false, state: 'unavailable', reason_code: 'control_proxy_required', reason: '利用不可: Phase 3a の制御プロキシ導入まで探索方式として利用できません。' },
               { id: 'manual_observation', label: '手動観測', available: true, state: 'idle', reason: '' },
             ],
             preflight: { budget: { max_steps: 25, max_requests: 50, max_duration_seconds: 180, max_concurrency: 1 } },
@@ -299,22 +474,10 @@ const api = {
 (async () => {
   const ctrl = exp.createExplorationLaunchController({ document: doc, api, getActiveScanId: () => '' });
   await new Promise(r => setTimeout(r, 20));
-  const unavailText = collectText(host);
-  const unavailChecks = collectInputs(host).filter(i => i.type === 'checkbox').map(i => ({ value: i.value, disabled: i.disabled }));
-
-  mode = 'available';
-  await ctrl.refresh();
-  const availText = collectText(host);
-  const availChecks = collectInputs(host).filter(i => i.type === 'checkbox').map(i => ({ value: i.value, disabled: i.disabled }));
+  const text = collectText(host);
+  const checks = collectInputs(host).filter(i => i.type === 'checkbox').map(i => ({ value: i.value, disabled: i.disabled }));
   ctrl.destroy();
-
-  console.log(JSON.stringify({
-    methodOrder: exp.METHOD_ORDER,
-    unavailText,
-    unavailChecks,
-    availText,
-    availChecks,
-  }));
+  console.log(JSON.stringify({ methodOrder: exp.METHOD_ORDER, text, checks }));
 })();
 """
     completed = subprocess.run(
@@ -326,15 +489,10 @@ const api = {
     )
     data = json.loads(completed.stdout)
     assert "sasori_crawler" in data["methodOrder"]
-    assert "Sasori Browser Crawler" in data["unavailText"]
-    assert "未導入" in data["unavailText"]
-    assert "sasori_dir" not in data["unavailText"]
-    unavail_map = {c["value"]: c["disabled"] for c in data["unavailChecks"]}
-    assert unavail_map["sasori_crawler"] is True
-    assert unavail_map["http_crawler"] is False
-    assert unavail_map["manual_observation"] is False
-
-    avail_map = {c["value"]: c["disabled"] for c in data["availChecks"]}
-    assert avail_map["sasori_crawler"] is False
-    assert "(complete, 3件)" in data["availText"]
-    assert "sasori_dir" not in data["availText"]
+    assert "Sasori Browser Crawler" in data["text"]
+    assert "制御プロキシ" in data["text"]
+    assert "sasori_dir" not in data["text"]
+    check_map = {c["value"]: c["disabled"] for c in data["checks"]}
+    assert check_map["sasori_crawler"] is True
+    assert check_map["http_crawler"] is False
+    assert check_map["manual_observation"] is False

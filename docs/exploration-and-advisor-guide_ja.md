@@ -39,7 +39,7 @@ Vulix では、**観測・探索・検査・レビュー** の 4 つの作業ビ
 | --- | --- | --- | --- | --- | --- | --- |
 | `http_crawler` | HTTP Crawler | 決定論 | **可** | あり（`GET`/`HEAD`/`OPTIONS` のみ） | `features.exploration_only_profile`、許可スコープ | 許可範囲内のリンク・ページ構造の低影響収集 |
 | `browser_crawler` | 決定論的 Browser Crawler | 決定論 | **可** | あり（読取ブラウザ巡回のみ） | `features.exploration_only_profile`、許可スコープ、Chromium | 画面遷移・DOM・SPA 状態の決定論的観測 |
-| `sasori_crawler` | Sasori Browser Crawler | 決定論 | **可** | あり（読取ブラウザ巡回・Phase 2 は loopback 限定） | `features.exploration_only_profile`、`features.sasori_crawl`、許可スコープ（loopback のみ）、導入済み Sasori（`browser.sasori_dir` / `WSCAN_SASORI_DIR`・固定 SHA 一致）、Node.js | OWASP Sasori（MIT License `Copyright (c) 2024 Karthik UJ`）による決定論的ブラウザ探索（他方式と独立選択・併用可） |
+| `sasori_crawler` | Sasori Browser Crawler | 決定論 | **可** | あり（クリック・フォーム送信を行うため Phase 3a 制御プロキシ導入まで探索専用では利用不可） | `features.exploration_only_profile`、`features.sasori_crawl`、許可スコープ（loopback のみ・`exclude_urls` 未設定）、導入済み Sasori（`browser.sasori_dir` / `WSCAN_SASORI_DIR`・固定 SHA 一致）、Node.js、**Phase 3a 制御プロキシ** | OWASP Sasori（MIT License `Copyright (c) 2024 Karthik UJ`）。Phase 3a の制御プロキシ（メソッド遮断・除外 URL 強制）導入までは fail-closed（`control_proxy_required`）で利用不可。予算は `max_duration_seconds` とプロセス全体の同時実行上限（1）のみ適用（`max_steps` / `max_requests` は非適用） |
 | `llm_browser_agent` | LLM Browser Agent | LLM | 不可（理由表示） | あり（隔離ブラウザ・読取境界内） | `features.exploration_only_profile`、許可スコープ、有効な LLM 送信ポリシー、**人間が選択した認証済み `storage_state`** | 複雑な UI 導線の探索計画補助 |
 | `manual_observation` | 手動観測 | 決定論（受動） | **可** | **ゼロ（追加通信なし）** | なし（他 Assessment で占有中でないこと） | 人間のブラウザ操作を受動記録して Knowledge へ反映 |
 
