@@ -1200,4 +1200,8 @@ class SasoriProvider:
                     notes=(f"sasori_failed:{err_code}",),
                 )
             finally:
-                await self.stop()
+                try:
+                    await self.stop()
+                except asyncio.CancelledError:
+                    self._force_cleanup_sync()
+                    raise

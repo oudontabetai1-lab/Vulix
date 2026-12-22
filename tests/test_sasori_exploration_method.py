@@ -250,6 +250,8 @@ def test_production_path_fail_closed_and_provider_construction_contract(monkeypa
             captured_init.append(kw)
 
         async def run(self, entry_url, **kw):
+            # N2/R1: 実行中は _owned_sasori_providers に登録されていること（owned.add 削除変異を検出）
+            assert self in mgr._owned_sasori_providers
             return CrawlerRunResult(
                 provider="sasori",
                 state=CrawlerProviderState.COMPLETED,

@@ -283,3 +283,60 @@ def test_workspace_exploration_api_exposes_sasori_crawler_and_hides_sasori_dir(t
         methods2 = {m["id"]: m for m in resp2.json()["methods"]}
         assert methods2["sasori_crawler"]["available"] is False
         assert methods2["sasori_crawler"]["reason_code"] in ("control_proxy_required", "node_missing")
+
+
+def test_workspace_sasori_double_cancel_during_stop_all_leaves_no_orphans(tmp_path: Path):
+    """R1 再現テスト: provider.stop() の後始末中に 2 回目のキャンセルが入っても子・孫・workdir が残らない。"""
+    import json as _json
+
+    root = _setup_mock_install(tmp_path)
+    state_file = tmp_path / "mock_state.json"
+    state_base = tmp_path / "state"
+    scope = ScopePolicy(target_urls=("http://127.0.0.1:9000/",))
+
+    def _factory(**kw):
+        return SasoriProvider(
+            **kw,
+            state_base_dir=state_base,
+            poll_interval_seconds=0.05,
+            startup_timeout_seconds=5.0,
+            cooperative_stop_grace_seconds=2.0,
+            term_grace_seconds=2.0,
+            extra_env={"MOCK_SASORI_STATE_FILE": str(state_file), "MOCK_SASORI_MODE": "ignore_sigterm"},
+        )
+
+    async def _run():
+        mgr = WorkspaceExplorationManager()
+        await mgr.start_methods(
+            principal="p1",
+            assessment_id="default",
+            scan_id="",
+            methods=["sasori_crawler"],
+            scope_policy=scope,
+            budget={"max_steps": 10, "max_requests": 20, "max_duration_seconds": 30, "max_concurrency": 1},
+            exploration_only_enabled=True,
+            sasori_crawl_enabled=True,
+            sasori_dir=str(root),
+            sasori_node_executable=sys.executable,
+            sasori_control_proxy_available=True,
+            sasori_provider_factory=_factory,
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if state_file.is_file():
+                try:
+                    if _json.loads(state_file.read_text(encoding="utf-8")).get("payload") is not None:
+                        break
+                except Exception:
+                    pass
+            await asyncio.sleep(0.05)
+        task = mgr._tasks[("p1", "default", "sasori_crawler")]
+        task.cancel()  # 1 回目: provider.stop() へ入る
+        await asyncio.sleep(0.15)
+        task.cancel()  # 2 回目: provider.stop() の途中で中断
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await mgr.stop_all()
+
+    asyncio.run(_run())
+    _assert_no_orphans_and_workdir_cleaned(state_file, state_base)
