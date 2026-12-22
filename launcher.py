@@ -833,6 +833,8 @@ def _section_agent_mode() -> argparse.Namespace:
 # ── メイン ───────────────────────────────────────────────────────
 
 def main():
+    from main import _install_sigterm_sasori_cleanup
+    _install_sigterm_sasori_cleanup()
     if _USE_RICH:
         _console.print(Panel.fit(
             "[bold cyan]WScan  -  Web Security Scanner[/bold cyan]\n"

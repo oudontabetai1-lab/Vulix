@@ -567,6 +567,8 @@ python3 main.py scan URL [URL ...] [options]
 | `--logged-in-marker TEXT` | `--login-success` を流用 | 認証済み判定文字列 |
 | `--spa-crawl` | `false` | SPA を検査（動的ルート探索＋描画確定待ち＋観測した GET API/XHR を攻撃対象化） |
 | `--no-auto-spa` | SPA 自動有効化有効 | フレームワーク固有マーカー検出時の SPA クロール自動有効化を無効化（明示 `--spa-crawl` は優先） |
+| `--sasori-crawl` | `features.sasori_crawl` (`false`) | 任意の OWASP Sasori ブラウザクローラ Provider を有効化（既定 OFF・Phase 2 は loopback 限定） |
+| `--sasori-required` | `browser.sasori_required` (`false`) | Sasori 利用不可・クラッシュ・タイムアウト時に既存 BFS へフォールバックせず中断扱いにする |
 | `--previous-scan DIR` | なし | 前回 `evidence.json` と差分比較 |
 | `--passive-observation` | `features.passive_observation` (`false`) | 設定スコープに対する常時受動観測パイプラインを有効化（追加通信なし） |
 | `--auto-config / --no-auto-config` | `false` | 起動時の設定ウィザード |
@@ -762,6 +764,8 @@ python3 main.py capability-matrix -o cap.md  # ファイルへ書き出し
 | `browser.tls_verify` | bool | `false` | `--tls-verify` / 基本設定 |
 | `browser.header_scope_enforce` | bool | `true` | `WSCAN_HEADER_SCOPE_ENFORCE=0` で無効化 |
 | `browser.popup_header_intercept` | bool | `false` | `--popup-header-intercept` / `WSCAN_POPUP_HEADER_INTERCEPT=1` |
+| `browser.sasori_required` | bool | `false` | `--sasori-required` / ダッシュボード「Sasori 必須」 |
+| `browser.sasori_dir` | str | `""` | オペレーター専用（YAML / `WSCAN_SASORI_DIR`。ダッシュボード・API からは設定不可） |
 
 ### `llm`
 
@@ -869,6 +873,7 @@ llm:
 | `features.agent_experience_memory` | bool | `false` | `agent --experience-memory` / 「Agent 経験記憶」 |
 | `features.agent_grounding_tools` | bool | `true` | `agent --grounding-tools/--no-grounding-tools` / 「Agent 決定論確認ツール」 |
 | `features.exploration_only_profile` | bool | `false` | `agent --exploration-only-profile` / 「探索専用/Advisor 権限境界」（opt-in） |
+| `features.sasori_crawl` | bool | `false` | `--sasori-crawl` / ダッシュボード「Sasori ブラウザクロール」（任意・MIT License `Copyright (c) 2024 Karthik UJ`） |
 
 ### `workspace` / `assessment_memory`
 

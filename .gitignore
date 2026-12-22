@@ -14,3 +14,4 @@ build/
 # 実行時の学習データ（ソース checkout では config/ に書かれる。Git 管理しない）
 config/payload_learning.json
 config/assessment_memory/
+config/sasori_runs/

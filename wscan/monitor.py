@@ -1449,6 +1449,36 @@ class MonitorServer:
                     payload["llm_profile_warnings"] = pub["warnings"]
             return JSONResponse(payload)
 
+        @app.get("/api/crawler-providers")
+        @app.get("/api/v1/crawler-providers")
+        async def api_crawler_providers(sasori_crawl: Optional[bool] = None):
+            """Return public availability and reason codes for crawler providers (no local paths)."""
+            from wscan.crawler_provider import BuiltinCrawlerProvider
+            from wscan.sasori_provider import check_sasori_availability, resolve_sasori_dir
+            toggles = (self.default_scan_cfg.get("toggles") or {}) if isinstance(self.default_scan_cfg, dict) else {}
+            effective_flag = bool(toggles.get("sasori_crawl", False)) if sasori_crawl is None else bool(sasori_crawl)
+            resolved_dir = resolve_sasori_dir(getattr(self, "_sasori_operator_cfg", None))
+            sasori_avail = check_sasori_availability(
+                feature_enabled=effective_flag,
+                sasori_dir=resolved_dir,
+            )
+            install_avail = check_sasori_availability(
+                feature_enabled=True,
+                sasori_dir=resolved_dir,
+            )
+            sasori_pub = sasori_avail.to_public_dict()
+            sasori_pub["install_status"] = install_avail.status
+            sasori_pub["install_reason"] = install_avail.reason
+            return JSONResponse({
+                "providers": {
+                    "playwright_bfs": BuiltinCrawlerProvider().check_availability().to_public_dict(),
+                    "sasori": sasori_pub,
+                },
+                "feature_flag": "features.sasori_crawl",
+                "feature_enabled": effective_flag,
+                "sasori_required": bool(toggles.get("sasori_required", False)),
+            })
+
         @app.get("/api/v1/settings/schema")
         async def api_settings_schema(schema_version: Optional[str] = None):
             """既存設定 API と独立した読取専用の設定宣言。"""

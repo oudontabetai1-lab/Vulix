@@ -134,6 +134,9 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
     cfg["tls_verify"]              = bool(b.get("tls_verify", False))
     cfg["header_scope_enforce"]     = bool(b.get("header_scope_enforce", True))
     cfg["popup_header_intercept"]   = bool(b.get("popup_header_intercept", False))
+    cfg["sasori_required"]          = bool(b.get("sasori_required", False))
+    # オペレーター専用（YAML / WSCAN_SASORI_DIR のみ。ダッシュボード・REST・WS へ公開/受理しない）
+    cfg["sasori_dir"]               = str(b.get("sasori_dir", "") or "")
 
     cfg["llm_provider"]            = str(l.get("provider",     "ollama"))
     cfg["ollama_model"]            = str(l.get("ollama_model", "llama3"))
@@ -235,6 +238,7 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
     cfg["agent_experience_memory"] = bool(f.get("agent_experience_memory", False))
     cfg["agent_grounding_tools"]   = bool(f.get("agent_grounding_tools", True))
     cfg["exploration_only_profile"] = bool(f.get("exploration_only_profile", False))
+    cfg["sasori_crawl"]             = bool(f.get("sasori_crawl", False))
 
     cfg["learning_file"]           = str(le.get("file", "") or "")
 
@@ -1897,6 +1901,22 @@ Examples:
             "(fail closed by default; never resends requests)."
         ),
     )
+    scan.add_argument(
+        "--sasori-crawl", action="store_true",
+        default=_CFG.get("sasori_crawl", False),
+        help=(
+            "Enable optional OWASP Sasori browser crawler provider "
+            "(default: off; Phase 2 restricted to loopback targets)."
+        ),
+    )
+    scan.add_argument(
+        "--sasori-required", action="store_true",
+        default=_CFG.get("sasori_required", False),
+        help=(
+            "Fail closed instead of falling back to Playwright BFS when Sasori "
+            "is unavailable, crashes, or times out."
+        ),
+    )
 
     # I: Diff scan — previous output directory
     scan.add_argument(
@@ -3416,6 +3436,9 @@ async def run_scan(args):
             spa_crawl=getattr(args, "spa_crawl", False),
             auto_spa_crawl=getattr(args, "auto_spa_crawl", True),
             passive_observation=getattr(args, "passive_observation", False),
+            sasori_crawl=getattr(args, "sasori_crawl", False),
+            sasori_required=getattr(args, "sasori_required", False),
+            sasori_dir=_CFG.get("sasori_dir", ""),
             # I: 差分スキャン
             previous_scan_dir=getattr(args, "previous_scan", None),
             # N: リクエストレート制御
@@ -3660,6 +3683,8 @@ def _build_default_scan_cfg(cfg_dict=None) -> dict:
             "tls_verify": c.get("tls_verify", False),
             "allow_state_changing_probes": c.get("allow_state_changing_probes", False),
             "exploration_only_profile": c.get("exploration_only_profile", False),
+            "sasori_crawl": c.get("sasori_crawl", False),
+            "sasori_required": c.get("sasori_required", False),
         },
     }
 
@@ -3749,6 +3774,7 @@ async def run_serve(args):
 
     monitor = MonitorServer(port=port, auth_token=auth_token,
                             assessment_memory_config=_CFG.get("assessment_memory", {}))
+    monitor._sasori_operator_cfg = {"sasori_dir": _CFG.get("sasori_dir", "")}
     _apply_ws_origins(monitor)
     # 出力の保持ポリシー・配信バッファ上限（env > 保存済み設定 > config/wscan.yaml）。
     saved_retention = monitor._load_settings().get("retention")
@@ -3875,6 +3901,8 @@ async def run_serve(args):
             "agent_experience_memory": _CFG.get("agent_experience_memory", False),
             "agent_grounding_tools": _CFG.get("agent_grounding_tools", True),
             "exploration_only_profile": _CFG.get("exploration_only_profile", False),
+            "sasori_crawl": _CFG.get("sasori_crawl", False),
+            "sasori_required": _CFG.get("sasori_required", False),
         },
     }
     # /api/config/defaults はフォーム初期値として dashboard へ返るが、未認証 serve では
@@ -4488,6 +4516,15 @@ async def run_serve(args):
                         _CFG.get("passive_observation", False),
                     )
                 ),
+                sasori_crawl=bool(
+                    cfg.get("sasori_crawl", _CFG.get("sasori_crawl", False))
+                ),
+                sasori_required=bool(
+                    cfg.get("sasori_required", _CFG.get("sasori_required", False))
+                ),
+                # browser.sasori_dir はオペレーター専用（YAML / WSCAN_SASORI_DIR のみ）。
+                # ダッシュボード・REST・WS からの上書きは受け付けない。
+                sasori_dir=_CFG.get("sasori_dir", ""),
                 fast_mode=bool(cfg.get("fast_mode", False)),
                 max_payloads=_serve_ints["max_payloads"],
                 request_delay=float(cfg.get("request_delay", 0.5) or 0.0),
@@ -4720,6 +4757,8 @@ async def run_serve(args):
                 await _c
             except asyncio.CancelledError:
                 pass
+        from wscan.sasori_provider import cleanup_active_providers_sync
+        cleanup_active_providers_sync()
 
 
 async def run_triage(args):
@@ -5138,11 +5177,47 @@ def run_import_payloads(args):
         console.print(f"  {check_type}: [cyan]{len(payloads)}[/cyan]")
 
 
+def _install_sigterm_sasori_cleanup() -> None:
+    """SIGTERM 受信時に起動中の Sasori 子プロセス・作業ディレクトリを回収する（既存ハンドラは維持）。
+
+    前のハンドラが SIG_IGN の場合は無視設定を尊重して上書きしない。
+    SystemExit はイベントループ内の Playwright 受信タスクを壊してハングさせるため使わず、
+    同期回収後に SIG_DFL へ戻して再送出する。
+    """
+    import signal
+    if not hasattr(signal, "SIGTERM"):
+        return
+    try:
+        prev = signal.getsignal(signal.SIGTERM)
+    except Exception:
+        return
+    if prev == signal.SIG_IGN:
+        return
+
+    def _handle_sigterm(signum, frame):
+        try:
+            from wscan.sasori_provider import cleanup_active_providers_sync
+            cleanup_active_providers_sync()
+        except Exception:
+            pass
+        if callable(prev):
+            prev(signum, frame)
+            return
+        signal.signal(signum, signal.SIG_DFL)
+        signal.raise_signal(signum)
+
+    try:
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+    except Exception:
+        pass
+
+
 def main():
     # Make stdout/stderr tolerant of non-ASCII output (streaming LLM text,
     # payload snippets) on consoles whose native codec can't encode it.
     from wscan.textio import configure_console
     configure_console()
+    _install_sigterm_sasori_cleanup()
     args = parse_args()
     try:
         if args.command == "setup":
