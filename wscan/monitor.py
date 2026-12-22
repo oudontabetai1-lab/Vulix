@@ -401,6 +401,8 @@ class MonitorServer:
         # LLM config for auto-config HTTP endpoint (set by main.py after init)
         self.llm_cfg: dict = {}
         self.default_scan_cfg: dict = {}
+        # config/wscan.yaml の notifications（serve が設定。保存値が無いときだけ使う）。
+        self.notify_defaults: dict = {}
         # D: CI/CD REST API state
         self.api_scan_id: str = ""
         self._api_scan_status: str = "idle"
@@ -995,7 +997,10 @@ class MonitorServer:
                     "min_severity": n["min_severity"],
                     "notify_complete": n["notify_complete"],
                     "webhook_set": bool(n["webhook_url"]),
-                    "webhook_hint": self._mask_secret(n["webhook_url"]),
+                    # config 由来の URL は一部の文字も出さない。
+                    "webhook_hint": "••••（config/wscan.yaml）" if n["webhook_from_config"]
+                                    else self._mask_secret(n["webhook_url"]),
+                    "webhook_from_config": n["webhook_from_config"],
                 }
             })
 
@@ -1008,17 +1013,19 @@ class MonitorServer:
                 return JSONResponse({"error": "Invalid JSON"}, status_code=400)
             n = body.get("notifications") or {}
             cur = self._notify_settings()
+            # config 由来の値を保存ファイルへ複製しないよう、維持するのは保存値だけ。
+            settings = self._load_settings()
+            saved = settings.get("notifications") or {}
             new_url = n.get("webhook_url", None)
             if new_url is None:
-                new_url = cur["webhook_url"]  # 未指定 → 既存維持
+                new_url = saved.get("webhook_url", "") or ""  # 未指定 → 既存維持
             new_url = str(new_url).strip()
-            min_sev = str(n.get("min_severity", cur["min_severity"]) or "high")
-            if min_sev not in ("critical", "high", "medium", "low"):
+            min_sev = n.get("min_severity") or saved.get("min_severity")
+            if min_sev and min_sev not in ("critical", "high", "medium", "low"):
                 min_sev = "high"
-            settings = self._load_settings()
             settings["notifications"] = {
                 "webhook_url": new_url,
-                "min_severity": min_sev,
+                **({"min_severity": min_sev} if min_sev else {}),
                 "notify_complete": bool(n.get("notify_complete", cur["notify_complete"])),
                 "enabled": bool(n.get("enabled", cur["enabled"])),
             }
@@ -3829,9 +3836,14 @@ class MonitorServer:
 
     def _notify_settings(self) -> dict:
         n = (self._load_settings().get("notifications") or {})
+        saved_url = str(n.get("webhook_url", "") or "")
+        config_url = str(self.notify_defaults.get("webhook_url", "") or "")
         return {
-            "webhook_url": str(n.get("webhook_url", "") or ""),
-            "min_severity": str(n.get("min_severity", "high") or "high"),
+            "webhook_url": saved_url or config_url,
+            "webhook_from_config": bool(config_url and not saved_url),
+            "min_severity": str(
+                n.get("min_severity") or self.notify_defaults.get("min_severity") or "high"
+            ),
             "notify_complete": bool(n.get("notify_complete", True)),
             "enabled": bool(n.get("enabled", True)),
         }
