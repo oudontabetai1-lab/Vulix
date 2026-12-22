@@ -5217,9 +5217,8 @@ def main():
     # payload snippets) on consoles whose native codec can't encode it.
     from wscan.textio import configure_console
     configure_console()
+    _install_sigterm_sasori_cleanup()
     args = parse_args()
-    if bool(getattr(args, "sasori_crawl", False)) or bool(_CFG.get("sasori_crawl", False)):
-        _install_sigterm_sasori_cleanup()
     try:
         if args.command == "setup":
             asyncio.run(run_setup(args))

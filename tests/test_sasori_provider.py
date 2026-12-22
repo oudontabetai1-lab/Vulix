@@ -371,20 +371,43 @@ def test_invalid_port_url_rejected_without_raising(tmp_path: Path):
 
 
 def test_sigterm_handler_wiring_sig_ign_and_force_cleanup_verification(monkeypatch):
-    """Low 1 + Low 3: SIGTERM 設置・cleanup 呼出し・run_serve finally・SIG_IGN 保持・強制 cleanup 検証。"""
+    """Low 1 + Low 2 + Low 3: SIGTERM 無条件設置・SIG_DFL 再送出・SIG_IGN 保持・強制 cleanup 自PGID・reap後lstart照合。"""
     import signal as _sig
     import main as main_mod
     import wscan.sasori_provider as sp_mod
 
-    # 1. main() と run_serve() の AST 配線確認（mutant 検出）
+    # 1. main() は条件なしで _install_sigterm_sasori_cleanup を呼び、run_serve() / launcher.main() も配線済み
     src = (INSTALL_ROOT / "main.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
     main_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
-    assert "_install_sigterm_sasori_cleanup" in ast.unparse(main_fn)
+    top_level_calls = [
+        ast.unparse(stmt) for stmt in main_fn.body if isinstance(stmt, ast.Expr)
+    ]
+    assert "_install_sigterm_sasori_cleanup()" in top_level_calls
     serve_fn = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "run_serve")
     assert "cleanup_active_providers_sync" in ast.unparse(serve_fn)
 
-    # 2. SIG_IGN は上書きしない（Low 3）
+    launcher_src = (INSTALL_ROOT / "launcher.py").read_text(encoding="utf-8")
+    launcher_tree = ast.parse(launcher_src)
+    launcher_main = next(
+        n for n in launcher_tree.body if isinstance(n, ast.FunctionDef) and n.name == "main"
+    )
+    assert "_install_sigterm_sasori_cleanup()" in [
+        ast.unparse(stmt) for stmt in launcher_main.body if isinstance(stmt, ast.Expr)
+    ]
+
+    # 2. serve/batch など sasori_crawl=False の起動でも main() が _install_sigterm_sasori_cleanup を呼ぶ
+    installed_calls: list[bool] = []
+    monkeypatch.setattr(main_mod, "_install_sigterm_sasori_cleanup", lambda: installed_calls.append(True))
+    monkeypatch.setattr(main_mod, "parse_args", lambda: type("_Args", (), {"command": "checks", "sasori_crawl": False})())
+    monkeypatch.setattr(main_mod, "run_check_catalog", lambda args: None)
+    main_mod.main()
+    assert installed_calls == [True]
+
+    # テストのため元の _install_sigterm_sasori_cleanup を戻す
+    monkeypatch.undo()
+
+    # 3. SIG_IGN は上書きしない / 既存ハンドラへ連鎖 / SIG_DFL 時は SystemExit ではなく SIG_DFL + raise_signal
     if hasattr(_sig, "SIGTERM"):
         prev_orig = _sig.getsignal(_sig.SIGTERM)
         try:
@@ -392,7 +415,6 @@ def test_sigterm_handler_wiring_sig_ign_and_force_cleanup_verification(monkeypat
             main_mod._install_sigterm_sasori_cleanup()
             assert _sig.getsignal(_sig.SIGTERM) == _sig.SIG_IGN
 
-            # 3. 既存ハンドラへ連鎖しつつ cleanup_active_providers_sync を呼ぶ
             events: list[str] = []
             monkeypatch.setattr(
                 sp_mod, "cleanup_active_providers_sync", lambda: events.append("cleanup")
@@ -403,10 +425,26 @@ def test_sigterm_handler_wiring_sig_ign_and_force_cleanup_verification(monkeypat
             assert callable(installed)
             installed(_sig.SIGTERM, None)
             assert events == ["cleanup", f"prev:{int(_sig.SIGTERM)}"]
+
+            # Low 2: prev == SIG_DFL のとき raise_signal が呼ばれ SystemExit にならない
+            dfl_events: list[str] = []
+            monkeypatch.setattr(
+                sp_mod, "cleanup_active_providers_sync", lambda: dfl_events.append("cleanup")
+            )
+            monkeypatch.setattr(
+                _sig, "raise_signal", lambda s: dfl_events.append(f"raise:{int(s)}")
+            )
+            _sig.signal(_sig.SIGTERM, _sig.SIG_DFL)
+            main_mod._install_sigterm_sasori_cleanup()
+            installed_dfl = _sig.getsignal(_sig.SIGTERM)
+            assert callable(installed_dfl)
+            installed_dfl(_sig.SIGTERM, None)
+            assert dfl_events == ["cleanup", f"raise:{int(_sig.SIGTERM)}"]
+            assert _sig.getsignal(_sig.SIGTERM) == _sig.SIG_DFL
         finally:
             _sig.signal(_sig.SIGTERM, prev_orig)
 
-    # 4. _force_cleanup_sync は (pid, lstart) 不一致の PID を無検証で signal しない
+    # 4. _force_cleanup_sync: (pid, lstart) 不一致 PID は無検証で signal せず、未 reap リーダーの自 PGID は killpg する
     signaled_pids: list[int] = []
     signaled_pgids: list[int] = []
     monkeypatch.setattr(sp_mod, "_signal_pid", lambda pid, sig: signaled_pids.append(pid))
@@ -421,6 +459,38 @@ def test_sigterm_handler_wiring_sig_ign_and_force_cleanup_verification(monkeypat
     provider._force_cleanup_sync()
     assert signaled_pids == []
     assert signaled_pgids == []
+
+    # 未 reap リーダーの自 PGID は ps 不在でも _force_cleanup_sync で killpg される
+    class _AliveProc:
+        pid = 55555
+        returncode = None
+
+        def kill(self):
+            return None
+
+    monkeypatch.setattr(sp_mod, "_read_process_table", lambda: ({}, "ps_missing"))
+    provider_alive = SasoriProvider(feature_enabled=False)
+    provider_alive._proc = _AliveProc()
+    provider_alive._pgid = 55555
+    provider_alive._force_cleanup_sync()
+    assert 55555 in signaled_pgids
+
+    # 5. reap 後の _should_kill_own_pgid は lstart 不一致（PID 再利用）を拒否し、一致または不在のみ許可する
+    class _ReapedProc:
+        pid = 66666
+        returncode = 0
+
+    provider_reaped = SasoriProvider(feature_enabled=False)
+    provider_reaped._proc = _ReapedProc()
+    provider_reaped._pgid = 66666
+    provider_reaped._child_lstart = "Tue Dec 22 22:00:00 2026"
+    assert provider_reaped._should_kill_own_pgid(
+        {66666: (1, 66666, "Tue Dec 22 22:10:00 2026")}, None
+    ) is False
+    assert provider_reaped._should_kill_own_pgid(
+        {66666: (1, 66666, "Tue Dec 22 22:00:00 2026")}, None
+    ) is True
+    assert provider_reaped._should_kill_own_pgid({}, None) is True
 
 
 def test_main_serve_keeps_sasori_dir_operator_only():
