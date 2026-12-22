@@ -393,6 +393,8 @@ def test_is_url_excluded_invariant_and_reported_bypasses_are_blocked():
         (("/items/a%2Bb/delete",), "http://127.0.0.1:3000/items/a%2Bb/delete"),
         (("*/%E5%89%8A%E9%99%A4",), "http://127.0.0.1:3000/post/1/%E5%89%8A%E9%99%A4"),
         (("*/%5Bid%5D",), "http://127.0.0.1:3000/_next/%5Bid%5D"),
+        # 不完全な UTF-8 の前方一致は、生の URL の照合だけが捕まえる
+        (("/%E3%81",), "http://127.0.0.1:3000/%E3%81%82"),
         (
             ("http://127.0.0.1:3000/i?action=logout",),
             "http://127.0.0.1:3000/i?action=logout",
