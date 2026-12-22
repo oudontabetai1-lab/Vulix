@@ -5192,6 +5192,7 @@ async function loadDefaultConfigFromServer() {
     if (cfg.request_delay != null) document.getElementById('cfgDelay').value = cfg.request_delay;
     if (cfg.navigation_retries != null) document.getElementById('cfgNavigationRetries').value = cfg.navigation_retries;
     if (cfg.state_profile) document.getElementById('cfgStateProfile').value = cfg.state_profile;
+    if (cfg.auto_register_count != null) document.getElementById('cfgAutoRegisterCount').value = cfg.auto_register_count;
     if (cfg.proxy != null) document.getElementById('cfgProxy').value = cfg.proxy;
     if (cfg.tls_client_cert != null) document.getElementById('cfgTlsClientCert').value = cfg.tls_client_cert;
     if (cfg.tls_client_key != null) document.getElementById('cfgTlsClientKey').value = cfg.tls_client_key;

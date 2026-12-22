@@ -66,6 +66,13 @@ def _cfg_timeout(value, default: float) -> float:
     return v if math.isfinite(v) and v > 0 else default
 
 
+def _yaml_error_summary(exc: Exception) -> str:
+    """YAML 読み込み失敗の要約。例外文は該当行（秘密値を含み得る）を引用するので使わない。"""
+    mark = getattr(exc, "problem_mark", None)
+    where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+    return f"{type(exc).__name__}{where}"
+
+
 def _load_config(path: Path = _CONFIG_PATH) -> dict:
     """
     Load config/wscan.yaml and return a flat dict of resolved values.
@@ -81,7 +88,7 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
     except Exception as _yaml_exc:
         import sys
         print(
-            f"[wscan] WARNING: failed to parse {path}: {_yaml_exc} — using defaults.",
+            f"[wscan] WARNING: failed to parse {path}: {_yaml_error_summary(_yaml_exc)} — using defaults.",
             file=sys.stderr,
         )
         return cfg
@@ -248,7 +255,47 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
     cfg["output_dir"]              = str(o.get("dir",           "") or "")
     cfg["payloads_file"]           = str(o.get("payloads_file", "") or "")
 
+    acc = raw.get("accounts", {})
+    acc = acc if isinstance(acc, dict) else {}
+    # "false" などの文字列で自動登録が有効にならないよう、YAML の真偽値 true だけを採る。
+    cfg["auto_register"] = acc.get("auto_register", False) is True
+    count = acc.get("auto_register_count", 2)
+    cfg["auto_register_count"] = count if type(count) is int and count >= 0 else 2
+    cfg["accounts"] = _config_accounts(acc.get("list", []))
+
+    n = raw.get("notifications", {})
+    n = n if isinstance(n, dict) else {}
+    url = n.get("webhook_url", "")
+    cfg["notify_webhook"] = url.strip() if isinstance(url, str) else ""
+    severity = n.get("min_severity", "high")
+    cfg["notify_severity"] = severity if severity in ("critical", "high", "medium", "low") else "high"
+
     return cfg
+
+
+def _config_accounts(entries) -> list[dict]:
+    """YAML の accounts.list を正規化する。捨てた件数だけを警告し、値は出さない。"""
+    if entries is None:
+        return []
+    if not isinstance(entries, list):
+        print("[wscan] WARNING: accounts.list is not a list — ignored.", file=sys.stderr)
+        return []
+    accounts = []
+    for entry in entries:
+        if (isinstance(entry, dict) and isinstance(entry.get("username"), str)
+                and isinstance(entry.get("password"), str)):
+            role = entry.get("role")
+            accounts.append({
+                "username": entry["username"],
+                "password": entry["password"],
+                "role": role if isinstance(role, str) and role else "user",
+            })
+    if len(accounts) != len(entries):
+        print(
+            f"[wscan] WARNING: ignored {len(entries) - len(accounts)} invalid accounts.list entries.",
+            file=sys.stderr,
+        )
+    return accounts
 
 
 # Load once at import time so parse_args() can reference it
@@ -597,6 +644,10 @@ def apply_config_secret_fallback(cfg: dict, config_defaults: dict) -> dict:
         config_value = defaults.get(config_key)
         if config_value not in ("", None):
             resolved[key] = config_value
+    # accounts.list は補わない: 要求側が login_url を選べるので、資格情報を任意の先へ送れてしまう。
+    for key in ("auto_register", "auto_register_count"):
+        if resolved.get(key) is None and key in defaults:
+            resolved[key] = defaults[key]
     if any(key in resolved or key in defaults for key in _TOTP_SOURCE_KEYS):
         resolved.update(
             zip(
@@ -1781,12 +1832,12 @@ Examples:
         help="SARIF 2.1.0 レポートファイル (report.sarif) の出力を無効にする。",
     )
     scan.add_argument(
-        "--notify-webhook", metavar="URL", default="",
+        "--notify-webhook", metavar="URL", default=_CFG.get("notify_webhook", ""),
         help="脆弱性検出時に通知を POST する Slack / Webhook の URL。",
     )
     scan.add_argument(
         "--notify-severity", choices=["critical", "high", "medium", "low"],
-        default="high", metavar="LEVEL",
+        default=_CFG.get("notify_severity", "high"), metavar="LEVEL",
         help="通知する最低重大度 (デフォルト: high)。",
     )
     scan.add_argument(
@@ -3109,6 +3160,11 @@ async def run_scan(args):
             )
         )
 
+    # --accounts / --accounts-file が無いときだけ config の accounts.list を使う。
+    yaml_accounts: list = []
+    if not (getattr(args, "accounts", "") or getattr(args, "accounts_file", "")):
+        yaml_accounts = [dict(a) for a in _CFG.get("accounts", [])]
+
     preflight_enabled = getattr(args, "preflight", False) or getattr(args, "preflight_only", False)
     if preflight_enabled:
         from wscan.oob_email import OOBEmailConfig
@@ -3123,7 +3179,7 @@ async def run_scan(args):
                                  or getattr(args, "login_url", "")
                                  or getattr(args, "auth_user", "") or getattr(args, "header", [])),
             accounts_configured=bool(getattr(args, "accounts", "") or getattr(args, "accounts_file", "")
-                                     or getattr(args, "auto_register", False)),
+                                     or yaml_accounts or getattr(args, "auto_register", False)),
             oob_configured=OOBEmailConfig.from_env().configured,
             agent_mode=False,
             login_url=getattr(args, "login_url", "") or "",
@@ -3131,7 +3187,7 @@ async def run_scan(args):
             auth_pass=getattr(args, "auth_pass", "") or "",
             login_user_field=getattr(args, "login_user_field", "username") or "username",
             login_pass_field=getattr(args, "login_pass_field", "password") or "password",
-            accounts=getattr(args, "accounts", "") or None,
+            accounts=getattr(args, "accounts", "") or yaml_accounts or None,
             accounts_file=getattr(args, "accounts_file", "") or "",
             auto_register=getattr(args, "auto_register", False),
             cookie=getattr(args, "cookie", "") or "",
@@ -3288,7 +3344,7 @@ async def run_scan(args):
 
     # A: Build accounts list from --accounts or --accounts-file
     import yaml as _yaml
-    _accounts_list: list = []
+    _accounts_list: list = list(yaml_accounts)
     _accounts_str = getattr(args, "accounts", "") or ""
     if _accounts_str:
         for pair in _accounts_str.split(","):
@@ -3303,7 +3359,7 @@ async def run_scan(args):
             _af_data = _yaml.safe_load(read_text_resilient(_accounts_file)) or {}
             _accounts_list.extend(_af_data.get("accounts", []))
         except Exception as _ex:
-            console.print(f"[yellow]Warning: Could not read accounts file: {_ex}[/yellow]")
+            console.print(f"[yellow]Warning: Could not read accounts file: {_yaml_error_summary(_ex)}[/yellow]")
     if _accounts_list:
         console.print(
             f"Accounts        : [cyan]{len(_accounts_list)} account(s) loaded for "
@@ -3782,6 +3838,11 @@ async def run_serve(args):
     monitor = MonitorServer(port=port, auth_token=auth_token,
                             assessment_memory_config=_CFG.get("assessment_memory", {}))
     monitor._sasori_operator_cfg = {"sasori_dir": _CFG.get("sasori_dir", "")}
+    # ポータルで未保存の通知設定は config の notifications を使う。
+    monitor.notify_defaults = {
+        "webhook_url": _CFG.get("notify_webhook", ""),
+        "min_severity": _CFG.get("notify_severity", "high"),
+    }
     _apply_ws_origins(monitor)
     # 出力の保持ポリシー・配信バッファ上限（env > 保存済み設定 > config/wscan.yaml）。
     saved_retention = monitor._load_settings().get("retention")
@@ -3884,8 +3945,10 @@ async def run_serve(args):
         "manual_crawl_file": _CFG.get("manual_crawl_file", ""),
         "proxy_export_file": _CFG.get("proxy_export_file", ""),
         "state_profile": _CFG.get("state_profile", "unrestricted"),
+        "auto_register_count": _CFG.get("auto_register_count", 2),
         "toggles": {
             "headless": _CFG.get("headless", False),
+            "auto_register": _CFG.get("auto_register", False),
             "skip_registration": _CFG.get("skip_registration", True),
             "open_report": _CFG.get("open_report", True),
             "use_planner": _CFG.get("use_planner", True),
