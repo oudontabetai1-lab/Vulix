@@ -69,6 +69,56 @@ def _format_prompt_template(template: str, *, field_name: str, url: str) -> str:
     )
 
 
+def build_payload_generator_from_cfg(
+    cfg: Optional[dict],
+    *,
+    allow_none_provider: bool = True,
+    **overrides,
+) -> Optional["PayloadGenerator"]:
+    """設定辞書（llm_cfg / default_scan_cfg / triage 設定等）から PayloadGenerator を構築する共通ヘルパー。"""
+    src = dict(cfg or {})
+    provider = str(
+        overrides.pop("provider", src.get("provider", src.get("llm", "none"))) or "none"
+    ).strip() or "none"
+    connections = overrides.pop(
+        "llm_connections", src.get("llm_connections", src.get("connections"))
+    )
+    role_connections = overrides.pop("role_connections", src.get("role_connections"))
+    has_role_conns = isinstance(role_connections, dict) and any(
+        str(v or "").strip() for v in role_connections.values()
+    )
+    has_default_conn = isinstance(connections, (list, tuple)) and any(
+        isinstance(c, dict) and c.get("id") == "default" and c.get("enabled", True) is not False
+        for c in connections
+    )
+    if not allow_none_provider and provider == "none" and not has_role_conns and not has_default_conn:
+        return None
+    raw_base = overrides.pop("openai_base_url", src.get("openai_base_url", "") or "")
+    eff_base = raw_base if provider == "openai_compatible" else ""
+    kwargs = dict(
+        provider=provider,
+        ollama_model=overrides.pop("ollama_model", src.get("ollama_model", "llama3") or "llama3"),
+        ollama_url=overrides.pop(
+            "ollama_url", src.get("ollama_url", "http://localhost:11434") or "http://localhost:11434"
+        ),
+        openai_model=overrides.pop("openai_model", src.get("openai_model", "gpt-4o-mini") or "gpt-4o-mini"),
+        gemini_model=overrides.pop("gemini_model", src.get("gemini_model", "gemini-2.0-flash") or "gemini-2.0-flash"),
+        claude_model=overrides.pop(
+            "claude_model", src.get("claude_model", "claude-haiku-4-5-20251001") or "claude-haiku-4-5-20251001"
+        ),
+        openai_base_url=eff_base,
+        role_models=overrides.pop("role_models", src.get("role_models", {}) or {}),
+        llm_connections=connections,
+        role_connections=role_connections,
+        llm_timeout_seconds=overrides.pop("llm_timeout_seconds", src.get("llm_timeout_seconds", 30.0)),
+        llm_send_policy=overrides.pop("llm_send_policy", src.get("llm_send_policy")),
+        allow_external_llm=overrides.pop("allow_external_llm", src.get("allow_external_llm")),
+        allowed_llm_endpoints=overrides.pop("allowed_llm_endpoints", src.get("allowed_llm_endpoints")),
+    )
+    kwargs.update(overrides)
+    return PayloadGenerator(**kwargs)
+
+
 class PayloadGenerator:
     """Generates test payloads using LLM or falls back to defaults."""
 

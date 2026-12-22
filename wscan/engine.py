@@ -8694,9 +8694,12 @@ class ScanEngine:
         if _needs_adaptive_generation and self._adaptive_llm_available is None:
             async with self._adaptive_llm_availability_lock:
                 if self._adaptive_llm_available is None:
-                    self._adaptive_llm_available = (
-                        await self.payload_gen._check_llm_available()
-                    )
+                    from contextlib import nullcontext
+                    _use_role = getattr(self.payload_gen, "use_role", None)
+                    with (_use_role("adaptive") if callable(_use_role) else nullcontext()):
+                        self._adaptive_llm_available = (
+                            await self.payload_gen._check_llm_available()
+                        )
                     if self.monitor:
                         availability = "利用可能" if self._adaptive_llm_available else "利用不可"
                         await self.monitor.emit_status(
@@ -10287,8 +10290,11 @@ class ScanEngine:
         """
         if not self.all_findings:
             return ""
-        if not await self.payload_gen._check_llm_available():
-            return ""
+        from contextlib import nullcontext
+        _use_role = getattr(self.payload_gen, "use_role", None)
+        with (_use_role("report") if callable(_use_role) else nullcontext()):
+            if not await self.payload_gen._check_llm_available():
+                return ""
 
         from .content_provenance import ContentSource, ContentType, wrap_untrusted_observation
 

@@ -436,3 +436,335 @@ def test_monitor_defaults_api_exposes_effective_roles_without_secrets(monkeypatc
     raw_text = resp.text
     assert secret not in raw_text
     assert "api_key_env" not in raw_text
+
+
+# ---------------------------------------------------------------------------
+# 3. レビュー指摘（M1〜M4・L4）の回帰テスト
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_m1_adaptive_and_report_availability_gate_uses_role_connection(monkeypatch):
+    """M1: default が許可リスト外でも、許可済み接続に割り当てた adaptive / report のゲートは True。"""
+    pg = _make_multi_conn_pg(
+        monkeypatch,
+        connections=[
+            {
+                "id": "allowed_ext",
+                "provider": "openai_compatible",
+                "base_url": "https://allowed-ext.example.com/v1",
+                "model": "cloud-model",
+                "api_key_env": "KEY_CONN_X",
+            }
+        ],
+        role_connections={"adaptive": "allowed_ext", "report": "allowed_ext"},
+        send_policy="external_explicit",
+        allow_external_llm=True,
+        allowed_llm_endpoints=["https://allowed-ext.example.com/v1"],
+    )
+    # role 外（default = http://127.0.0.1:11434）は allowlist 外のため False
+    assert await pg._check_llm_available() is False
+    # use_role 内では adaptive / report の接続を評価し、キャッシュ汚染されず True
+    with pg.use_role("adaptive"):
+        assert await pg._check_llm_available() is True
+    with pg.use_role("report"):
+        assert await pg._check_llm_available() is True
+    # 再度 default を確認しても False のまま（接続単位キャッシュ分離）
+    assert await pg._check_llm_available() is False
+
+
+@pytest.mark.asyncio
+async def test_m2_triage_and_shared_builder_wire_role_connections(monkeypatch):
+    """M2: 共通ビルダーと TriageEngine で triage 役割の接続割当が実際に効く。"""
+    from wscan.payload_gen import build_payload_generator_from_cfg
+    from wscan.triage import FieldRisk, TriageEngine
+
+    monkeypatch.setenv("KEY_TRIAGE", "sk-triage-key-9999")
+    conns = [
+        {
+            "id": "triage_conn",
+            "provider": "openai_compatible",
+            "base_url": "http://127.0.0.1:8601/v1",
+            "model": "triage-model-1",
+            "api_key_env": "KEY_TRIAGE",
+        }
+    ]
+    role_conns = {"triage": "triage_conn"}
+
+    # 共通ビルダーが provider="none" でも role_connections ありなら None にせず構築する
+    built = build_payload_generator_from_cfg(
+        {"provider": "none", "connections": conns, "role_connections": role_conns},
+        allow_none_provider=False,
+    )
+    assert built is not None
+    with built.use_role("triage"):
+        assert built.provider == "openai"
+        assert built.openai_base_url == "http://127.0.0.1:8601/v1"
+        assert built.openai_model == "triage-model-1"
+
+    # TriageEngine._llm_analyse が triage_conn の URL/モデル/キーへ送信する
+    recorded: list[tuple[str, str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        recorded.append((str(request.url), body.get("model", ""), request.headers.get("authorization", "")))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "triage-ok"}}]})
+
+    orig_async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *a, **kw: orig_async_client(transport=transport, timeout=kw.get("timeout", 5.0)),
+    )
+
+    eng = TriageEngine(
+        url="http://target.test",
+        llm_provider="none",
+        llm_connections=conns,
+        role_connections=role_conns,
+        llm_send_policy="local_only",
+    )
+    eng.report.field_risks.append(
+        FieldRisk(
+            url="http://target.test/search",
+            field_name="q",
+            field_type="text",
+            form_action="http://target.test/search",
+            likely_vulns=["xss"],
+            risk_level="high",
+            payloads={},
+        )
+    )
+    insights = await eng._llm_analyse()
+    assert insights == "triage-ok"
+    assert recorded == [("http://127.0.0.1:8601/v1/chat/completions", "triage-model-1", "Bearer sk-triage-key-9999")]
+
+
+@pytest.mark.asyncio
+async def test_m3_llm_runtime_resolves_provider_inside_role_context(monkeypatch):
+    """M3: default が none でも役割接続が有効なら llm_runtime が llm_disabled で省略せず実行する。"""
+    from wscan.llm_runtime import AnalysisJobSpec, LLMAnalysisRuntime
+
+    monkeypatch.setenv("KEY_REPORT", "sk-report-key-7777")
+    pg = PayloadGenerator(
+        provider="none",
+        llm_connections=[
+            {
+                "id": "rep_conn",
+                "provider": "openai_compatible",
+                "base_url": "http://127.0.0.1:8701/v1",
+                "model": "report-model-1",
+                "api_key_env": "KEY_REPORT",
+            }
+        ],
+        role_connections={"report": "rep_conn"},
+        llm_send_policy="local_only",
+        llm_max_retries=0,
+    )
+
+    recorded: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        recorded.append((str(request.url), body.get("model", "")))
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"answer": "runtime-ok"}'}}]})
+
+    orig_async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *a, **kw: orig_async_client(transport=transport, timeout=kw.get("timeout", 5.0)),
+    )
+
+    rt = LLMAnalysisRuntime(pg=pg)
+    await rt.start()
+    try:
+        sub = rt.submit(
+            AnalysisJobSpec(
+                kind="report_summary",
+                subject_id="sub-1",
+                subject_version="v1",
+                prompt="summarize findings",
+                role="report",
+            )
+        )
+        assert sub.accepted and sub.job_id
+        rec = await rt.wait_for_job(sub.job_id, timeout=5.0)
+        assert rec is not None
+        assert rec.status == "succeeded"
+        assert rec.provider == "openai"
+        assert rec.model == "report-model-1"
+        assert recorded == [("http://127.0.0.1:8701/v1/chat/completions", "report-model-1")]
+    finally:
+        await rt.stop(cancel_running=True)
+
+
+@pytest.mark.asyncio
+async def test_m4_streaming_egress_policy_blocks_external_role_under_local_only(monkeypatch):
+    """M4: streaming 経路（planner / mutate）でも local_only により役割の外部接続は送信前に拒否される。"""
+    pg = _make_multi_conn_pg(
+        monkeypatch,
+        connections=[
+            {
+                "id": "default",
+                "provider": "openai_compatible",
+                "base_url": "http://127.0.0.1:8310/v1",
+                "model": "local-ok",
+                "api_key_env": "KEY_CONN_X",
+            },
+            {
+                "id": "ext_denied",
+                "provider": "openai_compatible",
+                "base_url": "https://disallowed-stream.example.com/v1",
+                "model": "ext-model",
+                "api_key_env": "KEY_CONN_Y",
+            },
+        ],
+        role_connections={"planner": "ext_denied", "adaptive": "ext_denied"},
+        send_policy="local_only",
+        allow_external_llm=False,
+    )
+
+    sent: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(str(request.url))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "should-not-send"}}]})
+
+    orig_async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *a, **kw: orig_async_client(transport=transport, timeout=kw.get("timeout", 5.0)),
+    )
+
+    planner = AttackPlanner(pg, enabled_checks=["xss"])
+    plan = await planner.analyze_page("http://target.test/search", "<html></html>", [], ["q"])
+    assert plan.planned_by == "heuristic"
+
+    adaptive = AdaptivePayloadEngine(pg)
+    mutated = await adaptive.mutate_payload("xss", ["<script>alert(1)</script>"], field_name="q", url="http://target.test/search")
+    assert mutated == []
+    assert sent == []  # 送信前に fail-closed で遮断されている
+
+
+@pytest.mark.asyncio
+async def test_m4_same_model_different_base_url_isolates_availability(monkeypatch):
+    """M4: 同一モデル名でも base URL が別なら、一方の permanent(404) が他方を倒さない。"""
+    pg = _make_multi_conn_pg(
+        monkeypatch,
+        connections=[
+            {
+                "id": "proxy_a",
+                "provider": "openai_compatible",
+                "base_url": "http://127.0.0.1:8401/v1",
+                "model": "gpt-4o-mini",
+                "api_key_env": "KEY_CONN_X",
+            },
+            {
+                "id": "proxy_b",
+                "provider": "openai_compatible",
+                "base_url": "http://127.0.0.1:8402/v1",
+                "model": "gpt-4o-mini",
+                "api_key_env": "KEY_CONN_Y",
+            },
+        ],
+        role_connections={"planner": "proxy_a", "payload": "proxy_b"},
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "8401" in str(request.url):
+            return httpx.Response(404, json={"error": "not found"})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "proxy-b-ok"}}]})
+
+    orig_async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *a, **kw: orig_async_client(transport=transport, timeout=kw.get("timeout", 5.0)),
+    )
+
+    with pg.use_role("planner"):
+        _, st_a = await llm_client.complete_text(pg, "p1", return_status=True)
+    assert st_a == "permanent"
+
+    with pg.use_role("payload"):
+        txt_b, st_b = await llm_client.complete_text(pg, "p2", return_status=True)
+    assert (txt_b, st_b) == ("proxy-b-ok", "ok")
+
+
+@pytest.mark.asyncio
+async def test_m4_allowed_endpoints_allowlist_and_generate_role_routing(monkeypatch):
+    """M4: allowed_llm_endpoints に default のみある場合、別接続は拒否され、generate() は payload 役割接続を使う。"""
+    pg = _make_multi_conn_pg(
+        monkeypatch,
+        connections=[
+            {
+                "id": "default",
+                "provider": "openai_compatible",
+                "base_url": "http://127.0.0.1:8501/v1",
+                "model": "allowed-model",
+                "api_key_env": "KEY_CONN_X",
+            },
+            {
+                "id": "other_ext",
+                "provider": "openai_compatible",
+                "base_url": "https://not-in-allowlist.example.com/v1",
+                "model": "blocked-model",
+                "api_key_env": "KEY_CONN_Y",
+            },
+        ],
+        role_connections={"payload": "default", "planner": "other_ext"},
+        send_policy="external_explicit",
+        allow_external_llm=True,
+        allowed_llm_endpoints=["http://127.0.0.1:8501/v1"],
+    )
+    pg.prompt_templates = {"xss": "Generate XSS payloads for {field_name} at {url}"}
+    pg.default_payloads = {"xss": ["<script>alert(1)</script>"]}
+
+    sent_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent_urls.append(str(request.url))
+        return httpx.Response(200, json={"choices": [{"message": {"content": '["<img src=x onerror=1>"]'}}]})
+
+    orig_async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *a, **kw: orig_async_client(transport=transport, timeout=kw.get("timeout", 5.0)),
+    )
+
+    payloads, status = await pg.generate("xss", "q", "http://target.test/search", return_status=True)
+    assert status == "ok"
+    assert any("onerror=1" in p for p in payloads)
+    assert sent_urls == ["http://127.0.0.1:8501/v1/chat/completions"]
+
+    # allowlist 外の planner 接続は送信前に拒否
+    with pg.use_role("planner"):
+        txt, st = await llm_client.complete_text(pg, "plan", return_status=True)
+    assert txt is None
+    assert st == "unavailable"
+    assert len(sent_urls) == 1
+
+
+def test_l4_public_warnings_are_redacted_and_length_capped():
+    """L4: 公開警告に貼り間違えた API キー等が混じってもマスク・長さ制限される。"""
+    leaked = "sk-accidental-paste-secret-1234567890abcdef"
+    long_id = "x" * 240
+    snap = build_config_snapshot({
+        "connections": [
+            {"id": leaked, "provider": "unknown_provider"},
+            {"id": long_id, "provider": "unknown_provider"},
+        ]
+    })
+    pub_warnings = snap.to_public_dict()["warnings"]
+    assert len(pub_warnings) >= 2
+    for w in pub_warnings:
+        assert leaked not in w
+        assert len(w) <= 160
+

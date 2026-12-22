@@ -1563,29 +1563,10 @@ class MonitorServer:
                 )
 
             try:
-                from wscan.payload_gen import PayloadGenerator
+                from wscan.payload_gen import build_payload_generator_from_cfg
                 from wscan.auto_config import generate_from_description
 
-                # base URL は openai_compatible のときだけ渡す（公式 openai へ
-                # 互換エンドポイントを誤適用しない）。
-                _ac_base = (cfg.get("openai_base_url", "") or "") if cfg.get("provider") == "openai_compatible" else ""
-                gen = PayloadGenerator(
-                    provider=cfg.get("provider", "none"),
-                    ollama_model=cfg.get("ollama_model", "llama3"),
-                    ollama_url=cfg.get("ollama_url", "http://localhost:11434"),
-                    openai_model=cfg.get("openai_model", "gpt-4o-mini"),
-                    gemini_model=cfg.get("gemini_model", "gemini-2.0-flash"),
-                    claude_model=cfg.get("claude_model", "claude-haiku-4-5-20251001"),
-                    openai_base_url=_ac_base,
-                    role_models=cfg.get("role_models", {}) or {},
-                    # 選択/設定済み one-shot timeout を尊重する。空・不正値は PayloadGenerator の
-                    # 正規化で既定に落ちる。
-                    llm_timeout_seconds=cfg.get("llm_timeout_seconds"),
-                    # 送信ポリシー（未設定は fail closed の local_only）
-                    llm_send_policy=cfg.get("llm_send_policy"),
-                    allow_external_llm=cfg.get("allow_external_llm"),
-                    allowed_llm_endpoints=cfg.get("allowed_llm_endpoints"),
-                )
+                gen = build_payload_generator_from_cfg(cfg, allow_none_provider=True)
                 result = await generate_from_description(gen, description)
                 if result is None:
                     return JSONResponse(
@@ -3219,26 +3200,9 @@ class MonitorServer:
             cfg.update(self.default_scan_cfg)
         if isinstance(self.llm_cfg, dict):
             cfg.update(self.llm_cfg)
-        provider = str(cfg.get("provider") or "none").strip() or "none"
-        if provider == "none":
-            return None
-        from wscan.payload_gen import PayloadGenerator
+        from wscan.payload_gen import build_payload_generator_from_cfg
 
-        base_url = (cfg.get("openai_base_url", "") or "") if provider == "openai_compatible" else ""
-        return PayloadGenerator(
-            provider=provider,
-            ollama_model=cfg.get("ollama_model", "llama3"),
-            ollama_url=cfg.get("ollama_url", "http://localhost:11434"),
-            openai_model=cfg.get("openai_model", "gpt-4o-mini"),
-            gemini_model=cfg.get("gemini_model", "gemini-2.0-flash"),
-            claude_model=cfg.get("claude_model", "claude-haiku-4-5-20251001"),
-            openai_base_url=base_url,
-            role_models=cfg.get("role_models", {}) or {},
-            llm_timeout_seconds=cfg.get("llm_timeout_seconds"),
-            llm_send_policy=cfg.get("llm_send_policy"),
-            allow_external_llm=cfg.get("allow_external_llm"),
-            allowed_llm_endpoints=cfg.get("allowed_llm_endpoints"),
-        )
+        return build_payload_generator_from_cfg(cfg, allow_none_provider=False)
 
     def _get_context_chat_runtime(self):
         """既存の LLMAnalysisRuntime を返す（テスト注入があればそのまま再利用）。"""

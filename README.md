@@ -784,7 +784,7 @@ python3 main.py capability-matrix -o cap.md  # ファイルへ書き出し
 | `llm.role_connections` | map[str,str] | `{}` | 役割ごとの接続プロファイル割当（`{role: connection_id}`）。Setup の AI タブで実効値を読み取り専用表示 |
 | `llm.runtime.*` | map | `enabled: true` 他 | 非同期 LLM ランタイムのキュー・並列数・RPM/トークン/コスト/時間予算・`model_budgets`（詳細は [導入・運用ガイド](docs/exploration-and-advisor-guide_ja.md#予算と停止制御)） |
 
-`llm.models` のキーは `planner`、`payload`、`adaptive`、`triage`、`report` です。未指定なら provider のモデルを使います。複数接続を使う場合は `llm.connections` と `llm.role_connections` を `config/wscan.yaml` に設定します（解決の優先順は `role_connections` → `models` → `default` 接続。`api_key_env` は OpenAI 互換接続でのみ環境変数名を指定し、API キー本体は書かないでください）。
+`llm.models` のキーは `planner`、`payload`、`adaptive`、`triage`、`report` です。未指定なら provider のモデルを使います。複数接続を使う場合は `llm.connections` と `llm.role_connections` を `config/wscan.yaml` に設定します（解決の優先順は `role_connections` → `models` → `default` 接続。`role_connections` で割り当てた接続に `model` が指定されている場合は `llm.models[role]` より接続側の `model` が優先され、接続側が `model` 未指定のときのみ `llm.models[role]` を使います。また `llm.connections` に `id: default` を明示すると、ダッシュボード上の単一 provider 選択より `config/wscan.yaml` の `default` 接続が優先されます。`api_key_env` は OpenAI 互換接続でのみ環境変数名を指定し、API キー本体は書かないでください）。
 
 ```yaml
 llm:

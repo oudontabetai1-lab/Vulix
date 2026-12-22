@@ -132,8 +132,23 @@ class ConfigSnapshot:
         return {
             "default_connection_id": self.default_connection_id,
             "roles": [eff.to_public_dict(role=role) for role, eff in self.roles],
-            "warnings": list(self.warnings),
+            "warnings": [_sanitize_public_warning(w) for w in self.warnings],
         }
+
+
+def _sanitize_public_warning(text: str, *, max_len: int = 160) -> str:
+    """公開 API 向け警告文の機密マスクと長さ制限（純粋）。"""
+    raw = str(text or "").replace("\r", " ").replace("\n", " ").strip()
+    if not raw:
+        return ""
+    try:
+        from . import llm_privacy
+        cleaned = llm_privacy.sanitize_for_llm(raw, allow_unclassifiable=True).sanitized_text
+    except Exception:
+        cleaned = raw
+    if len(cleaned) > max_len:
+        return cleaned[: max(0, max_len - 3)] + "..."
+    return cleaned
 
 
 def _default_api_key_env(raw_provider: str, canonical: str) -> str:

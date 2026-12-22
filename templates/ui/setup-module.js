@@ -2804,7 +2804,7 @@
       syncProbeControlsForProvider();
     })();
 
-    // ─── Role-Effective LLM Read-Only Table (OUD-119) ─────────────
+    // ─── Role-Effective LLM Read-Only Table ───────────────────────
     (function setupLlmEffectiveRolesTable() {
       const aiPanel = panelContainers && panelContainers.ai && panelContainers.ai.basic;
       if (!aiPanel || typeof doc.createElement !== 'function') return;

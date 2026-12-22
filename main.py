@@ -3923,6 +3923,8 @@ async def run_serve(args):
         "claude_model": _CFG.get("claude_model", _llm_section.get("claude_model", "claude-haiku-4-5-20251001")),
         "openai_base_url": _CFG.get("openai_base_url", _llm_section.get("openai_base_url", "")),
         "role_models":  _CFG.get("role_models", _llm_section.get("models", {}) or {}),
+        "connections": _CFG.get("llm_connections", _llm_section.get("connections")),
+        "role_connections": _CFG.get("role_connections", _llm_section.get("role_connections")),
         "llm_timeout_seconds": _CFG.get("llm_timeout_seconds", 30),
         "llm_runtime": _CFG.get("llm_runtime", {}),
         **_llm_policy_kwargs({}),
@@ -4750,6 +4752,8 @@ async def run_triage(args):
         claude_model=getattr(args, "claude_model", "claude-haiku-4-5-20251001"),
         openai_base_url=_effective_llm_base_url(args),
         role_models=getattr(args, "role_models", {}),
+        llm_connections=_CFG.get("llm_connections"),
+        role_connections=_CFG.get("role_connections"),
         llm_timeout_seconds=(getattr(args, "llm_timeout", None) or _CFG.get("llm_timeout_seconds", 30)),
         **_llm_policy_kwargs(vars(args)),
     )

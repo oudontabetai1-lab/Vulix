@@ -507,6 +507,8 @@ class TriageEngine:
         claude_model: str = "claude-haiku-4-5-20251001",
         openai_base_url: str = "",
         role_models: Optional[dict] = None,
+        llm_connections: Optional[list] = None,
+        role_connections: Optional[dict] = None,
         llm_timeout_seconds: float = 30.0,
         llm_send_policy: Optional[str] = None,
         allow_external_llm: Optional[bool] = None,
@@ -533,6 +535,8 @@ class TriageEngine:
             for k, v in (role_models or {}).items()
             if str(v).strip()
         }
+        self.llm_connections = llm_connections
+        self.role_connections = role_connections
 
         self.report = TriageReport(target_url=self.target_url)
         self._visited: set[str] = set()
@@ -637,7 +641,8 @@ class TriageEngine:
         apply_laya_shadow(self.report)
 
         # Optional LLM analysis
-        if self.llm_provider != "none":
+        _has_triage_conn = isinstance(self.role_connections, dict) and bool(self.role_connections.get("triage"))
+        if self.llm_provider != "none" or _has_triage_conn:
             self.report.llm_insights = await self._llm_analyse()
         else:
             self.report.llm_bytes_sent = 0
@@ -648,23 +653,29 @@ class TriageEngine:
     async def _llm_analyse(self) -> str:
         """Ask LLM for a brief prioritized attack strategy based on triage findings."""
         try:
-            from wscan.payload_gen import PayloadGenerator
-            pg = PayloadGenerator(
-                provider=self.llm_provider,
-                ollama_model=self.ollama_model,
-                openai_model=self.openai_model,
-                gemini_model=self.gemini_model,
-                claude_model=self.claude_model,
-                openai_base_url=self.openai_base_url,
-                role_models=self.role_models,
-                # triage の LLM 呼び出しにも設定済み timeout を効かせる。
-                llm_timeout_seconds=getattr(self, "llm_timeout_seconds", 30.0),
-                llm_send_policy=getattr(self, "llm_send_policy", None),
-                allow_external_llm=getattr(self, "allow_external_llm", None),
-                allowed_llm_endpoints=getattr(self, "allowed_llm_endpoints", None),
+            from wscan.payload_gen import build_payload_generator_from_cfg
+            pg = build_payload_generator_from_cfg(
+                {
+                    "provider": self.llm_provider,
+                    "ollama_model": self.ollama_model,
+                    "openai_model": self.openai_model,
+                    "gemini_model": self.gemini_model,
+                    "claude_model": self.claude_model,
+                    "openai_base_url": self.openai_base_url,
+                    "role_models": self.role_models,
+                    "llm_connections": self.llm_connections,
+                    "role_connections": self.role_connections,
+                    # triage の LLM 呼び出しにも設定済み timeout を効かせる。
+                    "llm_timeout_seconds": getattr(self, "llm_timeout_seconds", 30.0),
+                    "llm_send_policy": getattr(self, "llm_send_policy", None),
+                    "allow_external_llm": getattr(self, "allow_external_llm", None),
+                    "allowed_llm_endpoints": getattr(self, "allowed_llm_endpoints", None),
+                },
+                allow_none_provider=True,
             )
-            if not await pg._check_llm_available():
-                return ""
+            with pg.use_role("triage"):
+                if not await pg._check_llm_available():
+                    return ""
 
             from .content_provenance import ContentSource, ContentType, wrap_untrusted_observation
 
