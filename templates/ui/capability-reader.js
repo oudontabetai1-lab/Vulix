@@ -3,7 +3,7 @@
  *
  * Sourced from versioned backend capability manifest (/api/capability-manifest).
  * Eliminates duplicate scanner ID maintenance in UI code while preserving
- * exact SCANNERS equality, defaults ('sqli', 'os', 'xss'), safe unavailable
+ * exact SCANNERS equality, backend-derived default_checks, safe unavailable
  * states (401, network, decode, missing fields, version mismatch), and mode/permission
  * gating.
  *
@@ -16,7 +16,7 @@
 
   const SCHEMA_VERSION = '1.0.0';
   const MANIFEST_KIND = 'scanner_capability_manifest';
-  const DEFAULT_CHECKS = ['sqli', 'os', 'xss'];
+  const DEFAULT_CHECKS = [];
 
   // Known Japanese display labels for known scanner IDs.
   // Note: This is purely a display mapping; scanners NOT present in this map
@@ -422,7 +422,7 @@
     }
 
     /**
-     * Get default check IDs (sqli, os, xss).
+     * Get default check IDs derived from the backend capability manifest.
      * @returns {string[]}
      */
     getDefaultChecks() {

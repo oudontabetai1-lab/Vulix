@@ -1114,7 +1114,8 @@ class ScanEngine:
         self.target_url = url.strip()
         self.monitor = monitor
         self.depth = depth
-        self.checks = list(checks or ["sqli", "xss", "os"])
+        from wscan.capability_manifest import get_default_checks as _get_default_checks
+        self.checks = list(checks) if checks else _get_default_checks()
         self.timeout = timeout
         self.max_forms = max_forms
         self.ctf_mode = ctf_mode
@@ -1894,6 +1895,7 @@ class ScanEngine:
                     name: getattr(cls, "CONTRACT", None)
                     for name, cls in _all_scanners.items()
                 },
+                scanners=_all_scanners,
             )
         except Exception:
             check_coverage = {}

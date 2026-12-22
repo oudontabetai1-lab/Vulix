@@ -166,7 +166,7 @@ class SarifExporter:
         if coverage.get("transport_security"):
             props["transport_security"] = coverage["transport_security"]
         if cc:
-            props["check_coverage"] = {
+            cc_prop: dict = {
                 "registry_total": cc.get("registry_total", 0),
                 "selected": cc.get("selected", []),
                 "selected_count": cc.get("selected_count", 0),
@@ -174,6 +174,9 @@ class SarifExporter:
                 "coverage_status": cc.get("coverage_status", ""),
                 "unknown_selected": cc.get("unknown_selected", []),
             }
+            if cc.get("not_selected_reasons"):
+                cc_prop["not_selected_reasons"] = cc["not_selected_reasons"]
+            props["check_coverage"] = cc_prop
         if pc:
             props["prerequisite_missing"] = [
                 (m or {}).get("check", "")

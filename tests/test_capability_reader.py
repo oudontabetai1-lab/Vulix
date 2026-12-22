@@ -14,6 +14,7 @@ from pathlib import Path
 import subprocess
 
 from wscan.capability_manifest import (
+    DEFAULT_CHECKS,
     build_capability_manifest,
     SCHEMA_VERSION,
     MANIFEST_KIND,
@@ -83,7 +84,8 @@ def test_capability_reader_valid_manifest_scanners_equality_and_defaults():
     assert res["isUnavailable"] is False
     assert res["status"] == "ready"
     assert set(res["scannerIds"]) == set(SCANNERS)
-    assert set(res["defaultChecks"]) == {"sqli", "os", "xss"}
+    from tests.test_default_checks_coverage import EXPECTED_DEFAULT_CHECKS
+    assert set(res["defaultChecks"]) == set(EXPECTED_DEFAULT_CHECKS)
 
 
 def test_capability_reader_safe_unavailable_on_401():

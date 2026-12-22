@@ -92,8 +92,19 @@ graphql jwt cms xxe ldap file_upload race_condition websocket secret_leak sri
 js_static prototype_pollution cache_poisoning mass_assignment http_methods tls_scan transport_security
 ```
 
-**`transport_security`（HTTP method・TLS 通信路の観測）**: `--checks transport_security` または
-`--all-checks` で実行します。既定の `sqli xss os` は変わりません。存在するページと不存在の
+**既定チェック（`--checks` / `scan.checks` 省略時）**: `wscan.capability_manifest.DEFAULT_CHECKS`（`SCANNERS` から動的導出）を使用します。状態を変える検査（`state_change=always`）・検査用データを残す検査（`persistent_write`）・外部前提が必要な検査・opt-in 検査は既定に含めません（除外した検査と理由はレポートおよび SARIF の coverage に表示されます）。なお、既定に含まれる注入検査はフォーム送信を伴います。
+
+```text
+cache_poisoning clickjacking cms cors csrf directory_artifacts dom_xss
+header_injection host_header http_methods info_disclosure js_static jwt ldap
+open_redirect os path_traversal privesc secret_leak security_headers session
+sqli sri ssrf ssti transport_security xss
+```
+
+既定の検査数が増えるため、従来の 3 チェック（`sqli xss os`）に比べて実行時間・リクエスト数が増加します（フィクスチャ実測で約 1.8 倍）。短時間で実行したい場合は `--checks sqli xss os` で検査を絞るか、`--fast` を使用してください。
+
+**`transport_security`（HTTP method・TLS 通信路の観測）**: 読取専用の検査のため既定
+チェックに含まれます（`--checks transport_security` や `--all-checks` でも指定可）。存在するページと不存在の
 同一オリジン control に GET/OPTIONS/TRACE/CONNECT/PROPFIND を送り、Allow 告知だけを確証にしません。
 TRACE の marker 反射、DAV XML の resource/capability、CONNECT の資源固有の受理を記録します。
 CONNECT は外部 tunnel を開きません。認証情報を追加せず匿名で probe するため、認証必須の資源や
@@ -347,7 +358,7 @@ python3 main.py serve --host 127.0.0.1 --port 8765
 
 「スキャン開始」は通常モードです。`planner.interactive=true` または画面の攻撃プラン確認を有効にした場合、巡回後にフィールド、チェック、カスタムペイロードを確認してから攻撃へ進みます（確認待ちは 600 秒で打ち切り、未編集のプランのまま続行します）。無効（既定）のときはダッシュボード起動でも待たず、プラン件数をログに出して自動で攻撃を開始します。
 
-「検査項目」タブでは、機能マニフェストから動的に読み込まれた決定論スキャナを選択できます。既定の有効項目は SQLi・OS インジェクション・XSS です。Normal および Hybrid モードで利用でき、Agent モードでは非対応スキャナが自動的に淡色表示（無効化）されます。マニフェスト未取得時は安全な Unavailable 状態となり、推測で検査を有効化しません。機能マニフェストが未取得・ロード中・利用不可の状態では、誤った部分検査の開始を防ぐため Normal および Hybrid スキャンの送信は行われません。
+「検査項目」タブでは、機能マニフェストから動的に読み込まれた決定論スキャナを選択できます。既定の有効項目は、状態を変える検査・検査用データを残す検査・前提不足・opt-in 検査を除いた 27 項目です（一覧は「対応チェック種別」参照。注入検査はフォーム送信を伴い、除外された検査と理由はレポートの coverage に表示されます）。Normal および Hybrid モードで利用でき、Agent モードでは非対応スキャナが自動的に淡色表示（無効化）されます。マニフェスト未取得時は安全な Unavailable 状態となり、推測で検査を有効化しません。機能マニフェストが未取得・ロード中・利用不可の状態では、誤った部分検査の開始を防ぐため Normal および Hybrid スキャンの送信は行われません。
 
 「検査項目」タブ下部の **Carrier Coverage Matrix** を開くと、通常モード / Hybrid の決定論スキャナ全体について、scanner × carrier の宣言上の対応と未実装セルを確認できます。各セルにマウスを重ねると value kind・transport・非対応理由を表示します。`s` は宣言上の対応（E2E 未接続）、`P` は実装予定、`U` は非対応、`?` は未分類です。選択した検査項目や実行済みの検査を示す表ではなく、Agent の探索範囲も含みません。
 
@@ -428,8 +439,8 @@ python3 main.py scan URL [URL ...] [options]
 | --- | --- | --- |
 | `URL` | 必須 | 検査対象 URL（複数指定可。先頭がクロール起点、以降は追加攻撃スコープ） |
 | `-p, --payloads FILE` | `output.payloads_file` / なし | カスタムペイロード YAML |
-| `--checks CHECK...` | `sqli xss os` | 実行するチェック。選択肢は「対応チェック種別」参照 |
-| `--all-checks` | 無効 | 登録済みの全 scanner を実行（`--checks` を上書き）。全検査カバレッジを一度に得る |
+| `--checks CHECK...` | `SCANNERS` 由来の既定 27 項目 | 実行するチェック（状態を変える検査・検査用データを残す検査・前提不足・opt-in 検査は既定から除外され、除外理由が coverage へ記録される。注入検査はフォーム送信を伴う。短縮したい場合は `--checks sqli xss os` または `--fast`）。選択肢は「対応チェック種別」参照 |
+| `--all-checks` | 無効 | 登録済みの全 scanner を実行（`--checks` を上書き）。状態変更・永続書き込み・opt-in 検査も含めて全検査を実行する |
 | `-d, --depth N` | `2` | クロール深度 |
 | `--headless` | `browser.headless` (`false`) | ブラウザ非表示 |
 | `--no-monitor` | monitor 有効 | ライブモニターを無効化（HTML レポートの自動表示も抑止。有効時は `/app#/monitor?scan=<scan_id>` を自動表示） |
@@ -648,7 +659,7 @@ python3 main.py setup "ECサイト。管理画面とREST APIあり"
 python3 main.py batch TARGETS_YAML [-o DIR] [--report-lang ja|en]
 ```
 
-ターゲット YAML を順番に実行し、統合サマリーを生成します。出力先の既定は `output/batch_<timestamp>/` です。
+ターゲット YAML を順番に実行し、統合サマリーを生成します。出力先の既定は `output/batch_<timestamp>/` です。YAML で `checks` を省略した場合も、CLI やダッシュボードと同じ既定の正本（27 項目）を使用します。従来の軽い実行にしたい場合は YAML に `checks: [sqli, xss, os]` 等を明示してください。
 
 ### `record` — 操作フロー記録
 
@@ -722,7 +733,7 @@ python3 main.py capability-matrix -o cap.md  # ファイルへ書き出し
 
 | キー | 型 | 既定値 | 対応 CLI / UI |
 | --- | --- | --- | --- |
-| `scan.checks` | list[str] | `[sqli, xss, os]` | `--checks` / 検査項目 |
+| `scan.checks` | list[str] | 省略時は `SCANNERS` 由来の既定 27 項目 | `--checks` / 検査項目（明示指定時はその一覧を優先） |
 | `scan.depth` | int | `2` | `--depth` / 基本設定 |
 | `scan.max_forms` | int | `50` | `--max-forms` / 基本設定 |
 | `scan.timeout` | int | `30` | `--timeout` / 基本設定 |

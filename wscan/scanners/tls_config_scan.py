@@ -36,6 +36,11 @@ class TlsConfigScanner(BaseScanner):
     """TLS プロトコル/既知脆弱性の設定不備を sslyze で検査する（origin 単位・opt-in・read-only）。"""
 
     HAS_PAGE_LEVEL = True
+    OPT_IN = True
+    OPT_IN_REASON = (
+        "sslyze（optional 依存）＋実 TLS ハンドシェイクを伴う opt-in 検査"
+        "（features.tls_scan または --checks tls_scan で有効化）"
+    )
     CHECK_TYPE = "tls_scan"
     CONTRACT = ScannerContract(
         execution_kinds=frozenset({ExecutionKind.PAGE_ANALYSIS}),

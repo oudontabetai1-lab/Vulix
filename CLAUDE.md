@@ -454,7 +454,7 @@ retry/失敗種別/エンドポイント処理を変えるときは同種の全 
   各 `_*_by_config` ヘルパーがこの規約。回帰は `tests/test_config_backward_compat.py`）。過去の全バージョンを
   網羅的に移行対応する必要は無いが、欠落キーの既定化・未知キーの無視・空/パース不能の安全処理は保つ。
 - `config/wscan.yaml` … 既定設定と機能フラグ（`ai_analysis` / `waf_detection` /
-  `payload_learning` / 適応ペイロード / `sitemap_crawl` / `spa_crawl` 等）。`checks` 既定は `["sqli","xss","os"]`。
+  `payload_learning` / 適応ペイロード / `sitemap_crawl` / `spa_crawl` 等）。`checks` 省略時の既定は `wscan.capability_manifest.DEFAULT_CHECKS`（`SCANNERS` から動的導出）。
 - `config/default_payloads.yaml` … 手キュレーションのフォールバックペイロード。
 - `config/benchmark_gaps.yaml` … E2E benchmark の **registry 完全性ゲート**用。まだ
   ground truth case を持たない scanner を owner_task/deadline 付きの「明示 gap」として承認する。

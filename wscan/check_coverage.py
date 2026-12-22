@@ -1,8 +1,9 @@
 """check レベルの coverage 集計。純粋・副作用なし。
 
-registry の全 scanner のうちどれが scan 対象（selected）で、どれが未実行かを可視化する。
-既定 scan は少数の check だけ動く（例: sqli/xss/os）ため、残りの scanner が「実行されて
-いない＝未検査」であることを明示し、「0 findings＝安全」の誤解を防ぐ（CLAUDE.md 観測性）。
+registry の全 scanner のうちどれが scan 対象（selected）で、どれが未実行かを理由付きで
+可視化する。状態変更・前提不足・opt-in・明示的絞り込み等で未実行となった scanner が
+「実行されていない＝未検査」であることを明示し、「0 findings＝安全」の誤解を防ぐ
+（CLAUDE.md 観測性）。
 
 実行時の成否（error/skip）は engine の scan_matrix が別途持つ。本モジュールは *選択* の
 会計（in-scope か否か）に限定する。
@@ -56,22 +57,58 @@ def reconcile_evidence(planned: Mapping[str, dict], recorded: Mapping[str, list[
             "scope": "deterministic planned units; unknown paths remain incomplete"}
 
 
+_REASON_USER_NOT_SELECTED = "実行対象として未選択（--checks 指定または設定による除外）"
+
+
+def _compute_default_exclusions(
+    registry: list[str],
+    *,
+    contracts: Mapping[str, Any] | None,
+    scanners: Mapping[str, type] | None,
+) -> dict[str, list[str]]:
+    """既定チェック除外理由の判定を capability_manifest.classify_default_checks へ一元委譲する。"""
+    if contracts is None and scanners is None:
+        return {}
+    from .capability_manifest import classify_default_checks
+    from .scanner_contract import ScannerContract
+
+    proxy_registry: dict[str, Any] = {}
+    for check in registry:
+        if scanners is not None and check in scanners:
+            proxy_registry[check] = scanners[check]
+        else:
+            contract = (contracts or {}).get(check)
+            # contracts のみ渡された呼び出しでは CONTRACT 属性だけを持つ軽量 proxy で委譲する。
+            attrs: dict[str, Any] = {}
+            if isinstance(contract, ScannerContract):
+                attrs["CONTRACT"] = contract
+            elif contract is not None:
+                attrs["CONTRACT"] = contract
+            proxy_registry[check] = type(f"_ContractProxy_{check}", (), attrs)
+
+    _, excluded = classify_default_checks(proxy_registry)
+    return excluded
+
+
 def compute_check_coverage(
     registry_checks: Iterable[str],
     selected_checks: Iterable[str],
     *,
     contracts: Mapping[str, Any] | None = None,
+    scanners: Mapping[str, type] | None = None,
 ) -> dict:
-    """registry の各 check の選択状態を集計して返す（純粋）。
+    """registry の各 check の選択状態と未選択理由を集計して返す（純粋）。
 
     - ``registry_checks``: 利用可能な全 check 名（SCANNERS のキー）。
     - ``selected_checks``: 今回の scan で選択された check 名（engine.checks）。
     - ``contracts``: 任意。check -> ScannerContract。あれば state_change/prerequisites を文脈へ。
+    - ``scanners``: 任意。check -> scanner クラス。あれば OPT_IN / ALWAYS_STATE_CHANGING /
+      PERSISTENT_WRITE 等の metadata から未選択理由を単一正本（classify_default_checks）経由で導出する。
 
     返り値の ``coverage_status``:
       - ``COMPLETE``  … registry の全 check が選択された
       - ``INCOMPLETE``… 1つも選択されていない
-      - ``PARTIAL``   … 一部のみ選択（既定 scan は通常これ）
+      - ``PARTIAL``   … 一部のみ選択（既定 scan は状態変更・永続書き込み・opt-in 除外により通常これ）
     selected に registry 外の check があれば ``unknown_selected`` に出す（誤設定の可視化）。
     """
     registry = sorted({str(c) for c in registry_checks})
@@ -90,10 +127,20 @@ def compute_check_coverage(
     else:
         status = "PARTIAL"
 
+    default_exclusions = _compute_default_exclusions(
+        registry,
+        contracts=contracts,
+        scanners=scanners,
+    )
+
     checks: dict[str, dict] = {}
+    not_selected_reasons: dict[str, list[str]] = {}
     for check in registry:
-        entry: dict[str, Any] = {"selected": check in selected_set}
+        is_selected = check in selected_set
+        entry: dict[str, Any] = {"selected": is_selected}
         contract = (contracts or {}).get(check)
+        if contract is None and scanners is not None and check in scanners:
+            contract = getattr(scanners[check], "CONTRACT", None)
         if contract is not None:
             entry["state_change"] = getattr(
                 getattr(contract, "state_change", None), "value", ""
@@ -102,6 +149,10 @@ def compute_check_coverage(
                 getattr(p, "value", str(p))
                 for p in getattr(contract, "prerequisites", set()) or set()
             )
+        if not is_selected:
+            reasons = list(default_exclusions.get(check) or [_REASON_USER_NOT_SELECTED])
+            entry["not_selected_reasons"] = reasons
+            not_selected_reasons[check] = reasons
         checks[check] = entry
 
     return {
@@ -110,6 +161,7 @@ def compute_check_coverage(
         "selected_count": len(in_scope),
         "not_selected": not_selected,
         "not_selected_count": len(not_selected),
+        "not_selected_reasons": not_selected_reasons,
         "unknown_selected": unknown_selected,
         "coverage_status": status,
         "checks": checks,

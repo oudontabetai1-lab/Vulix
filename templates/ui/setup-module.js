@@ -126,7 +126,7 @@
         errorReason: isBad ? 'invalid_manifest' : null,
         manifest: manifest,
         getScannerIds: () => (manifest && manifest.scanners ? Object.keys(manifest.scanners).sort() : []),
-        getDefaultChecks: () => (manifest && Array.isArray(manifest.default_checks) ? [...manifest.default_checks] : ['sqli', 'os', 'xss']),
+        getDefaultChecks: () => (manifest && Array.isArray(manifest.default_checks) ? [...manifest.default_checks] : []),
         isScannerApplicable: (id, mode = 'normal') => {
           if (isBad || !manifest || !manifest.scanners || !manifest.scanners[id]) return false;
           const modes = (manifest.scanners[id].applicable_modes || []).map((m) => String(m).toLowerCase());
@@ -1421,7 +1421,7 @@
           });
         } else {
           // Fallback when reader is uninitialized / mock environment without manifest
-          const fallbackChecks = Array.isArray(field.default) ? field.default : ['sqli', 'xss', 'os'];
+          const fallbackChecks = Array.isArray(field.default) ? field.default : [];
           fallbackChecks.forEach((checkId) => {
             const item = doc.createElement('div');
             item.className = 'setup-check-item';

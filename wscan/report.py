@@ -1774,9 +1774,16 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
             cc_sel = self._escape(cc.get("selected_count", 0))
             cc_total = self._escape(cc.get("registry_total", 0))
             not_selected = cc.get("not_selected", []) or []
-            not_selected_html = ", ".join(
-                f"<code>{self._escape(c)}</code>" for c in not_selected
-            ) or none_label
+            not_selected_reasons = cc.get("not_selected_reasons") or {}
+            not_selected_parts = []
+            for c in not_selected:
+                reasons = not_selected_reasons.get(c)
+                if reasons:
+                    reason_text = "; ".join(self._escape(r) for r in reasons)
+                    not_selected_parts.append(f"<code>{self._escape(c)}</code> ({reason_text})")
+                else:
+                    not_selected_parts.append(f"<code>{self._escape(c)}</code>")
+            not_selected_html = ", ".join(not_selected_parts) or none_label
             cc_warning = ""
             if cc.get("coverage_status") in ("PARTIAL", "INCOMPLETE"):
                 cc_warning = (
