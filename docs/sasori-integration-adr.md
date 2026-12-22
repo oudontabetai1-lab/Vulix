@@ -4,7 +4,7 @@
 
 Proposed（設計・上流検証段 / Phase 1）
 
-- **承認条件**: 本 ADR の合意をもって Phase 2（Provider 骨格・モック/loopback 検証）へ進む。実ターゲットに対する Sasori 起動の解禁は Phase 3a（最小の第 1 層 `includeRegexes` 生成・ローカル制御プロキシによる `runtime_scope_decision` とメソッド遮断・`ScanEngine` 境界の攻撃フェーズ拒否ガードの実装と検証）完了を前提とする。
+- **承認条件**: 本 ADR の合意をもって Phase 2（Provider 骨格・モック/loopback 検証）へ進む。実ターゲットに対する Sasori 起動の解禁は Phase 3a（最小の第 1 層 `includeRegexes` 生成・ローカル制御プロキシによる `runtime_scope_decision` とメソッド遮断・`ScanEngine` 境界の能動送信経路拒否ガードの実装と検証）完了を前提とする。また、復号して判定できない HTTPS 通信は制御プロキシで fail-closed に遮断し、HTTPS 実ターゲットへの解禁には制御プロキシの TLS 復号実装と検証を必須とする。
 - **却下・撤回時の戻し先**: 既存の Playwright BFS クローラ（`wscan/engine.py` の `ScanEngine._phase_crawl` および `wscan/browser.py` の `BrowserManager`）をそのまま維持する。
 
 ## Context
@@ -89,7 +89,9 @@ Vulix への OWASP Sasori 統合方式として、**「独立サービス（Vuli
 1. **起動ごとの空きポート割り当て**: 固定ポート（`8080` 等）は使わず、起動時に OS の空きエフェメラルポートを確保して `--port` へ渡す。
 2. **`127.0.0.1` 限定バインド**: 常に `--host 127.0.0.1` を指定し、外部インターフェースへ露出しない。
 3. **Vulix 管理起動のみ（PID・プロセスグループ管理）**: Phase 2〜3 では Vulix が直接管理する子プロセスのみを許可し、終了時に子プロセスおよび配下の Chromium 子プロセスを確実に回収する（外部常駐サービスへの接続オプトインは後続検討）。
-4. **Phase 2 の対象 URL 制限**: 第 2 層（制御プロキシ）が入る前の Phase 2 では、クロール対象 URL もモック／loopback（`127.0.0.1` / `localhost`）以外を Provider 入口で拒否する。
+4. **Phase 2 の対象 URL 制限と最小設定**: 第 2 層（制御プロキシ）が入る前の Phase 2 では、クロール対象 URL もモック／loopback（`127.0.0.1` / `localhost`）以外を Provider 入口で拒否する。また上流の `includeRegexes`（1 件以上必須）制約を満たすため、Phase 2 では loopback の entry origin に対する固定 regex（`^<escaped_origin>(?:[/?#]|$)`）を直接渡す。
+
+なお、上流 API の設定検証（`src/models/configModel.ts` の `ConfigValidator.validate`）は `stripUnknown: true` のため、モデル未定義キーや綴りを誤ったキー（`recordCrawlGraph` 等）はエラーにならず黙って削除される。したがって Provider は送信ペイロードのキー名を厳密な単体テストで検証する。
 
 ### 2. データ契約（Sasori 出力 → Vulix 既存型への対応）
 
@@ -134,7 +136,7 @@ Vulix 側の既存データ契約は以下を正典とする:
 | 障害事象 | 検知手段 | Vulix の振る舞い | 完了状態・記録（`determine_completeness` 準拠） |
 | --- | --- | --- | --- |
 | **Sasori 未導入 / サービス起動失敗 / `/health` 失敗** | 起動前チェック・ヘルスチェック | Sasori Provider を `unavailable` と判定。フォールバック許可設定なら既存 Playwright BFS（`ScanEngine._phase_crawl`）へフォールバック。Sasori 必須指定なら fail-closed で開始拒否。 | `wave_errors` に未実行理由（例: `sasori_unavailable`）を記録。フォールバック時は使用プロバイダが既存 BFS である旨を明示。 |
-| **非互換版 / 互換確認失敗（`unsupported_version`）** | 起動時の互換確認（ビルド時記録 SHA の欠如、固定値 `bfaba964b589ec8143b2ee1954fdd8aa307c48dd` との不一致、または補助確認で `bfaba96` 固有キー `skipKnownLinks` が拒否された場合） | いずれかに該当した場合は fail-closed で `unsupported_version` と判定し Provider を `unavailable` 扱いとする。フォールバック許可設定なら既存 Playwright BFS へフォールバック、Sasori 必須指定なら開始拒否。 | `wave_errors` に `unsupported_version` を記録（偽の `complete` を出さず、フォールバック時は既存 BFS 使用を明示）。 |
+| **非互換版 / 互換確認失敗（`unsupported_version`）** | 起動時の互換確認（ビルド時記録 SHA ファイル `<install_dir>/dist/.vulix-sasori-sha` の欠如、または記録値が固定コミット `bfaba964b589ec8143b2ee1954fdd8aa307c48dd` と不一致） | いずれかに該当した場合は fail-closed で `unsupported_version` と判定し Provider を `unavailable` 扱いとする。フォールバック許可設定なら既存 Playwright BFS へフォールバック、Sasori 必須指定なら開始拒否。 | `wave_errors` に `unsupported_version` を記録（偽の `complete` を出さず、フォールバック時は既存 BFS 使用を明示）。 |
 | **実行中クラッシュ / 接続断 / `status="failed"`** | ポーリング HTTP エラーまたは `ScanRecord.status == "failed"` | 取得可能な範囲の inventory/graph を部分成果として回収しつつ、既存 Playwright BFS へフォールバック可能（または中断）。 | `status="error"` と失敗理由を `wave_errors` → `scan_gaps` に記録。`determine_completeness` は理由ありのためノード 0 件を含め **`partial`（`scan_error`）** を返し、偽の `complete` を出さない。 |
 | **ハング / `maxDuration` 満了** | Vulix 側ウォッチドッグ（`maxDuration + grace`）、または `status="completed"` かつ経過時間 `>= maxDuration` | ハング時は `DELETE /api/v1/scans/:id` で協調停止し、無応答ならプロセスグループを `SIGTERM` → `SIGKILL` で終了（Chromium 子プロセス含む）。 | ハング時は `aborted=True`＋`sasori_timeout`、時間満了時は `sasori_duration_exhausted` を `wave_errors` → `scan_gaps` へ記録し **`partial`** とする。 |
 | **スコープ外アクセス試行** | ローカル制御プロキシの `runtime_scope_decision` が `deny` を返す | プロキシが送信前に遮断（外部 egress ゼロ）。 | `wave_errors` に `scope_guard_blocked:<dest>:<reason>` を記録する（`<dest>` は記録前に必ず `wscan/request_logger.py` の `redact_url` を通して秘匿化する）。これを `scan_data["scan_gaps"]`（Agent 経路では `network_guard_errors` / `coverage_gaps`）へ橋渡し。 |
@@ -156,15 +158,15 @@ Vulix 側の既存データ契約は以下を正典とする:
 
 `wscan/permission_boundary.py` の `DenialReason.ACTIVE_SCANNER_FORBIDDEN` は LLM 経由の能動スキャナ呼び出しを遮断する仕組みであり、非 LLM である Sasori Provider の出力が能動スキャンへ流れない保証にはならない。したがって、以下を構造的不変条件とする:
 
-- **探索専用プロファイルにおける非接続**: Sasori Provider は探索成果物（`CrawledPage` 相当・`page_graph`・`crawl_graph` 入力）を返す／書き出す責務のみを持ち、`wscan/engine.py` の `ScanEngine._phase_attack` や検査キューへは一切渡さない。
-- **防御的ガード**: 現時点で `wscan/engine.py` の `ScanEngine` には `exploration_only` への参照がないため、Phase 3a の新規成果物として `ScanEngine` 境界に「`ExecutionProfile.EXPLORATION_ONLY` のときは攻撃フェーズ（`_phase_attack`）の呼び出しを即時拒否する」ガードを実装する（既存権限境界アサーション、または必要に応じて非 LLM 経路用の `DenialReason` を追加）。能動検査は別実行の明示的な人間操作のみとする。
+- **探索専用プロファイルにおける非接続**: Sasori Provider は探索成果物（`CrawledPage` 相当・`page_graph`・`crawl_graph` 入力）を返す／書き出す責務のみを持ち、`wscan/engine.py` の `ScanEngine._phase_attack` や後続の能動検査経路・検査キューへは一切渡さない。
+- **防御的ガード**: 現時点で `wscan/engine.py` の `ScanEngine` には `exploration_only` への参照がないため、Phase 3a の新規成果物として `ScanEngine` 境界に「`ExecutionProfile.EXPLORATION_ONLY` のときは `ScanEngine` の能動送信経路すべて（`_phase_attack` に加え、`_run_api_template_checks`・`_run_json_injection_checks`・`_run_xml_injection_checks`・`_run_tls_seed_scans`・ログインページ事前検査の `_attack_one_page` を含む）の呼び出しを即時拒否する」ガードを実装する（既存権限境界アサーション、または必要に応じて非 LLM 経路用の `DenialReason` を追加）。第 2 層の制御プロキシは Sasori の通信を対象とするため、`ScanEngine` 自身の能動送信はこのエンジン境界ガードで止める。能動検査は別実行の明示的な人間操作のみとする。
 
 #### 既存 Scope Guard（`ScopePolicy` / `runtime_scope_decision`）を通す二層防御
 
 上流 `src/crawler/scopeMatcher.ts` の `ScopeMatcher` は正規表現ベースであり、認証処理中に `ScopeMatcher.widenToHost` で `includeRegexes` を動的に拡張する。これだけでは Vulix の `ScopePolicy`（`wscan/runtime_scope_guard.py`）と一致しないため、以下の二層防御を採用する:
 
 1. **第 1 層（設定変換: `ScopePolicy` → Sasori `includeRegexes` / `excludeRegexes`）**:
-   - **最小の第 1 層（Phase 3a）**: 上流 Sasori は `includeRegexes` を 1 件以上必須とするため、実ターゲット起動解禁の前提となる Phase 3a に最小の第 1 層を含める。entry origin と `target_urls` のみから厳密な正規表現を生成し、先頭は `^`＋エスケープ済みオリジン、パス境界はエスケープ済みで記述する。
+   - **最小の第 1 層（Phase 3a）**: 上流 Sasori は `includeRegexes` を 1 件以上必須とするため、実ターゲット起動解禁の前提となる Phase 3a に最小の第 1 層を含める。entry origin と `target_urls` のみから厳密な正規表現を生成し、オリジン一致は先頭 `^`＋エスケープ済みオリジンの直後に `(?:[/?#]|$)` を要求する形とする（上流 `ScopeMatcher` が非固定の `RegExp.test` を用いるため、`:3000` が `:30001` や前方一致する類似ホストに誤一致するのを防ぐ）。パス指定がある場合はパス境界もエスケープして記述する。なお entry origin 全体を許可する場合、`target_urls` のパス制限は第 1 層では効かないため、パス単位の厳密な制限は正典の第 2 層（制御プロキシ）が担う。
    - **拡張変換器（Phase 3b）**: Phase 3a の最小第 1 層を拡張し、以下の `ScopePolicy` 全項目へ対応させる:
      - `target_urls` / `access_urls` / `allowed_external_origins`: オリジン・パス単位の厳密な正規表現へ変換して `includeRegexes` に設定する。
      - `exclude_urls` およびログアウト系（`wscan/browser.py` の `is_signout_url` 相当）: 最優先の `excludeRegexes` へ変換する。
@@ -174,18 +176,19 @@ Vulix 側の既存データ契約は以下を正典とする:
    - Sasori の `browser.proxy` にローカル制御プロキシを指定し、全通信を通す。上流 `src/browser/browser.ts` は `--proxy-bypass-list=<-loopback>` を付与するため、loopback 宛てを含む全リクエストが制御プロキシを経由する。
    - プロキシ内で `wscan/runtime_scope_guard.py` の `runtime_scope_decision` を全リクエスト・全リダイレクト hop に対して評価し、不許可宛先は送信前に fail-closed で遮断する。
    - `exploration_only` では同プロキシ上で `GET`/`HEAD`/`OPTIONS` のみ許可（`wscan/state_profile.py` の `is_state_changing` / `looks_destructive` 相当を適用）し、Sasori の自動クリック・フォーム入力による状態変更リクエストを送信前に遮断する。
+   - **HTTPS の扱い（fail-closed）**: TLS を復号しない限りプロキシは `CONNECT` の `host:port` しか観測できず、メソッド遮断およびパス単位の `exclude_urls` を強制できない。したがって、復号して判定できない HTTPS 通信は制御プロキシで遮断し、HTTPS 実ターゲットの解禁には TLS 復号の実装と検証を必須とする。
    - `exploration_only` での既存認証セッション再利用は、Phase 3b にて制御プロキシから対象オリジン一致時のみ Cookie / 認証ヘッダを付与する方式とし、Sasori の `recorderAuth` / `basicAuth` による認証 bootstrap は禁止する（`auth_bootstrap_forbidden`）。
 
 ### 5. 依存関係と配布
 
 - **Optional 依存**: Vulix のコア要件（通常スキャン・既存 Playwright BFS・標準 CI テスト）は **Node.js および Sasori なしで完結** させる。未導入環境でインポートエラーや起動クラッシュを起こさない。
 - **固定版・導入手段・起動時互換確認・機能フラグ**:
-  - **推奨導入手段**: 上流リポジトリの固定コミット `bfaba964b589ec8143b2ee1954fdd8aa307c48dd` を `git clone` してビルドし、ビルド時にコミット SHA を記録する（例: ビルド成果物の隣に SHA ファイルを置く）。
-  - **起動時の互換確認（`unsupported_version` 判定）**: `package.json` の `version` は `v2.0.0` と `bfaba96` の双方で `"2.0.0"` のまま区別できないため、Provider 起動時の `/health` 検証とあわせて以下の 2 点を検証する:
-    1. ビルド時に記録した SHA が固定コミット `bfaba964b589ec8143b2ee1954fdd8aa307c48dd` と一致すること。
-    2. 補助確認として、`bfaba96` にのみ存在する設定キー `skipKnownLinks` を受け付けること。
-    - 次のいずれかに該当する場合は fail-closed で `unsupported_version` と判定し起動を拒否する: ① 記録された SHA が無い、② SHA が固定値と一致しない、③ `skipKnownLinks` キーが拒否される。
-  - **Sasori Provider は Phase 3a（最小の第 1 層 `includeRegexes` 生成・制御プロキシによるスコープ強制とメソッド遮断・`ScanEngine` 境界の攻撃フェーズ拒否ガード）完了まで機能フラグ（既定 off）で無効化**し、実ターゲットへの誤起動を防ぐ。
+  - **導入手順と SHA 記録**: `git clone https://github.com/karthikuj/sasori <install_dir>` → `git checkout bfaba964b589ec8143b2ee1954fdd8aa307c48dd` → `npm ci && npm run build` を実行し、ビルド完了直後に導入手順（または Vulix 提供の導入ヘルパースクリプト）が作業ツリーの clean 状態を確認したうえで `git rev-parse HEAD` の 40 文字 hex SHA を `<install_dir>/dist/.vulix-sasori-sha` へ書き出す。導入先 `<install_dir>` は Vulix 設定キー `browser.sasori_dir`（環境変数オーバーライド `WSCAN_SASORI_DIR`、既定は空文字＝未設定）で指定する。
+  - **起動時の互換確認（`unsupported_version` 判定）**: `package.json` の `version` は `v2.0.0` と `bfaba96` の双方で `"2.0.0"` のまま区別できないため、Provider 起動時の `/health` 検証とあわせて以下 2 条件を検証する:
+    1. `<install_dir>/dist/.vulix-sasori-sha` が存在し、SHA が記録されていること。
+    2. 記録された SHA が固定コミット `bfaba964b589ec8143b2ee1954fdd8aa307c48dd` と一致すること。
+    - いずれかを満たさない場合（SHA ファイルが無い、または固定値と一致しない場合）は fail-closed で `unsupported_version` と判定し起動を拒否する。
+  - **Sasori Provider は Phase 3a（最小の第 1 層 `includeRegexes` 生成・制御プロキシによるスコープ強制とメソッド遮断・`ScanEngine` 境界の能動送信経路拒否ガード）完了まで機能フラグ（既定 off）で無効化**し、実ターゲットへの誤起動を防ぐ。また HTTPS 実ターゲットへの解禁には、制御プロキシによる TLS 復号の実装と検証を必須とする（復号して判定できない HTTPS は遮断）。
   - Vulix リポジトリ自体へ上流ソースやバイナリはコピーしない。
 - **ライセンス表記**: サードパーティ表記および導入ガイドに OWASP Sasori の MIT License（`Copyright (c) 2024 Karthik UJ`）を明記する。将来コンテナ同梱を行う場合は推移依存（Puppeteer / Chromium 等）のライセンス監査を事前に完了させる。
 - **未導入・利用不可時の UI / CLI 表示**: Provider 検出または `/health` に失敗した場合、UI/CLI・API の capability 応答で `status: "unavailable"` と理由コード（`feature_disabled`, `node_missing`, `sasori_binary_missing`, `service_unreachable`, `unsupported_version` 等）を明示表示する。
@@ -194,8 +197,8 @@ Vulix 側の既存データ契約は以下を正典とする:
 
 | 段 | スコープ | 主な成果物 | 受け入れ条件案 |
 | --- | --- | --- | --- |
-| **Phase 2: Provider・実行ライフサイクル** | Sasori Adapter の骨格、管理起動・ヘルスチェック・協調停止・タイムアウト・障害フォールバック | Crawler Provider 抽象、Sasori REST API クライアント、`127.0.0.1` + 空きポート管理起動、`unavailable` 判定と UI/CLI 表示、モックサーバーおよび loopback fixture テスト | ① Sasori 未導入環境で既存テスト・通常スキャンに影響がない。② Provider は機能フラグ（既定 off）で無効化されており、Phase 2 時点ではモック／loopback（`127.0.0.1`/`localhost`）以外の対象 URL 接続を拒否する。③ 起動失敗・クラッシュ・タイムアウト時に `DELETE /api/v1/scans/:id` 協調停止と既存 BFS へのフォールバックが動作し、偽の `complete` を出さない。④ 停止・クラッシュ・タイムアウト後に Sasori 子プロセスおよび配下の Chromium 子プロセスが孤児として残存しないことを PID / プロセスグループ検査で確認する。 |
-| **Phase 3a: 最小の第 1 層・制御プロキシ・スコープ強制・メソッド遮断（認証なし fixture）** | 最小の第 1 層 `includeRegexes` 生成、ローカル制御プロキシによる第 2 層強制、`exploration_only` 読み取り専用・能動検査非接続、完全性判定と `wave_errors` 変換基盤の実装 | ① 最小の第 1 層変換器（entry origin と `target_urls` のみから先頭 `^`＋エスケープ済みオリジン・パス境界の厳密な `includeRegexes` を生成）、② `runtime_scope_decision` 組み込みローカル制御プロキシ、③ メソッド遮断（`GET`/`HEAD`/`OPTIONS`）、④ `ScanEngine` 境界で `ExecutionProfile.EXPLORATION_ONLY` のときに攻撃フェーズ呼び出しを拒否するガード（新規実装）、⑤ `recordCrawlGraph=true` 必須化と `maxDuration` 満了時の `partial` 判定、⑥ `wave_errors` 記録（`monitor=None` 動作、`<dest>` の `redact_url` 秘匿化）および `wave_errors` を `scan_data["scan_gaps"]` と `scan_data["truncation_counts"]` へ変換する処理（Phase 3a ではプロキシ遮断・タイムアウト・`maxDuration` 満了・`failed` 等の実行ライフサイクル由来エラーを変換する基盤を担当） | ① entry origin と `target_urls` から先頭 `^`＋エスケープ済みオリジン・パス境界の `includeRegexes` が 1 件以上生成され、上流の設定検証を通過する。② 認証なし loopback fixture に対し、`browser.proxy`（`--proxy-bypass-list=<-loopback>`）経由で全通信が制御プロキシを通過する。③ スコープ外リンクやリダイレクトが外部送信 0 件で遮断され、`redact_url` 済み `<dest>` を含む `wave_errors` が変換処理経由で `scan_data["scan_gaps"]` に記録される（`monitor=None` でも動作）。④ `exploration_only` で `POST`/`PUT`/`PATCH`/`DELETE` がプロキシで遮断され、かつ `ScanEngine` 境界で攻撃フェーズ呼び出しが拒否される。⑤ `maxDuration` 満了および `failed`（0 件含む）が `wave_errors` → `scan_gaps` / `truncation_counts` 変換経由で `partial` になり、`completed` かつ 0 件のみ `unknown` になる。 |
+| **Phase 2: Provider・実行ライフサイクル** | Sasori Adapter の骨格、管理起動・版確認・ヘルスチェック・協調停止・タイムアウト・障害フォールバック | Crawler Provider 抽象、Sasori REST API クライアント、`browser.sasori_dir`（`WSCAN_SASORI_DIR`）解決と `<install_dir>/dist/.vulix-sasori-sha` による版確認（SHA 欠如・不一致時の `unsupported_version` fail-closed 判定）、`127.0.0.1` + 空きポート管理起動、Phase 2 用の entry origin 固定 regex（`^<escaped_origin>(?:[/?#]\|$)`）設定、`unavailable` 判定と UI/CLI 表示、モックサーバーおよび loopback fixture テスト | ① Sasori 未導入環境で既存テスト・通常スキャンに影響がない。② Provider は機能フラグ（既定 off）で無効化されており、Phase 2 時点ではモック／loopback（`127.0.0.1`/`localhost`）以外の対象 URL 接続を拒否し、loopback 起動時は entry origin の固定 regex を `includeRegexes` に渡す。③ `.vulix-sasori-sha` の欠如または固定コミット SHA 不一致時に fail-closed で `unsupported_version`（`unavailable`）となり、起動失敗・クラッシュ・タイムアウト時も `DELETE /api/v1/scans/:id` 協調停止と既存 BFS へのフォールバックが動作して偽の `complete` を出さない。④ 停止・クラッシュ・タイムアウト後に Sasori 子プロセスおよび配下の Chromium 子プロセスが孤児として残存しないことを PID / プロセスグループ検査で確認する。 |
+| **Phase 3a: 最小の第 1 層・制御プロキシ・スコープ強制・メソッド遮断（認証なし fixture）** | 最小の第 1 層 `includeRegexes` 生成、ローカル制御プロキシによる第 2 層強制（復号不能な HTTPS 遮断を含む）、`exploration_only` 読み取り専用・能動送信経路の完全遮断、完全性判定と `wave_errors` 変換基盤の実装 | ① 最小の第 1 層変換器（entry origin と `target_urls` のみから、先頭 `^`＋エスケープ済みオリジン直後に `(?:[/?#]\|$)` を要求しパス境界もエスケープした厳密な `includeRegexes` を生成。パス単位の最終制限は正典の第 2 層が担う）、② `runtime_scope_decision` 組み込みローカル制御プロキシ（復号して判定できない HTTPS 通信は fail-closed で遮断し、HTTPS 実ターゲット解禁には TLS 復号の実装・検証を必須とする）、③ メソッド遮断（`GET`/`HEAD`/`OPTIONS`）、④ `ScanEngine` 境界で `ExecutionProfile.EXPLORATION_ONLY` のときに `ScanEngine` の能動送信経路すべて（`_phase_attack`・`_run_api_template_checks`・`_run_json_injection_checks`・`_run_xml_injection_checks`・`_run_tls_seed_scans`・`_attack_one_page` 等）の呼び出しを拒否するガード（新規実装）、⑤ `recordCrawlGraph=true` 必須化と `maxDuration` 満了時の `partial` 判定、⑥ `wave_errors` 記録（`monitor=None` 動作、`<dest>` の `redact_url` 秘匿化）および `wave_errors` を `scan_data["scan_gaps"]` と `scan_data["truncation_counts"]` へ変換する処理（Phase 3a ではプロキシ遮断・タイムアウト・`maxDuration` 満了・`failed` 等の実行ライフサイクル由来エラーを変換する基盤を担当） | ① entry origin と `target_urls` から先頭 `^`＋エスケープ済みオリジン＋`(?:[/?#]\|$)` 形式の `includeRegexes` が 1 件以上生成されて上流の設定検証を通過し、類似オリジン（例: `:3000` に対する `:30001` や前方一致する別ホスト）に一致しないことを検証する否定テストが通る。② 認証なし loopback fixture に対し、`browser.proxy`（`--proxy-bypass-list=<-loopback>`）経由で全通信が制御プロキシを通過し、復号して判定できない HTTPS 通信は遮断される（HTTPS 実ターゲット解禁前に TLS 復号の実装・検証を完了すること）。③ スコープ外リンクやリダイレクトが外部送信 0 件で遮断され、`redact_url` 済み `<dest>` を含む `wave_errors` が変換処理経由で `scan_data["scan_gaps"]` に記録される（`monitor=None` でも動作）。④ `exploration_only` で `POST`/`PUT`/`PATCH`/`DELETE` がプロキシで遮断され、`ScanEngine` 経由を含む対象 fixture への能動検査リクエストが 0 件である。⑤ `maxDuration` 満了および `failed`（0 件含む）が `wave_errors` → `scan_gaps` / `truncation_counts` 変換経由で `partial` になり、`completed` かつ 0 件のみ `unknown` になる。 |
 | **Phase 3b: 第 1 層拡張（完全な ScopePolicy → regex 変換）・認証セッション統合（認証付き fixture）** | Phase 3a の最小第 1 層を完全な `ScopePolicy` → 正規表現変換へ拡張し、既存認証セッションを安全に再利用 | Phase 3a の最小第 1 層を拡張した完全な `ScopePolicy`（`access_urls`, `exclude_urls`, `login_url`, `allow_external`, `allowed_external_origins` 等）→ `includeRegexes`/`excludeRegexes` 変換器、制御プロキシによるオリジン限定 Cookie/ヘッダ注入、`exploration_only` の `auth_bootstrap_forbidden` 整合 | ① Phase 3a の最小第 1 層と後方互換を保ちつつ、`access_urls`・`exclude_urls`・`login_url`・`allow_external` を含む各種 `ScopePolicy` 変換の単体テストが通る。② `exploration_only` で `recorderAuth`/`basicAuth` による認証 bootstrap が拒否される。③ 認証付き loopback fixture で、既存セッション Cookie/ヘッダが対象オリジンのみに付与され、別オリジンへ漏洩せずセッション維持した探索が再現できる。 |
 | **Phase 4: Traffic / State Graph 統合** | `CrawlInventory` / `CrawlGraph` および制御プロキシ観測トラフィックの Vulix 既存グラフ・受動観測への統合 | Inventory・Graph → `CrawledPage` / `page_graph` / `project_crawl_graph` 変換器、不足情報（HTML・フォーム詳細）の補完パイプライン、プロキシ観測トラフィックの受動解析接続 | ① Sasori 出力から決定論的な `project_crawl_graph` スナップショットが生成され、`redact_url` による秘匿化が維持される。② Phase 3a の `wave_errors` → `scan_gaps` / `truncation_counts` 変換基盤との分担として、Phase 4 で取り込む Sasori 出力固有シグナル（`truncated` / `edgesDropped` / `pruned` / `no-child-state` / `robotsBlocked`）を `wave_errors` へ出力し、同基盤経由で正しく `partial` に分類される。③ SPA ローカル fixture で既存 BFS 単体より発見エンドポイント・状態が増加し、回帰テストが通る。 |
 
@@ -212,7 +215,7 @@ Vulix 側の既存データ契約は以下を正典とする:
 - **運用・環境依存**: Sasori 利用環境には Node.js `>=22.12.0` と Puppeteer Chromium（および HTTPS プロキシ時の `certutil` / `libnss3-tools`）が必要になる。
 - **上流仕様変更リスク**: コミット `bfaba96` へのピン留めにより当面の安定性は確保するが、上流が破壊的変更を行った場合は Adapter 側の追従が必要になる（非公開の `nara_callback` には依存しない）。
 - **制御プロキシ遮断時の探索影響**: `exploration_only` で `POST` 等をプロキシ遮断すると、SPA によっては画面遷移やデータ取得が進まなくなる可能性がある（カバレッジ欠損として `wave_errors` に可視化する）。
-- **HTTPS / TLS 設定コスト**: ローカル制御プロキシが HTTPS を復号する場合、OS ごとの `certutil` 挙動差により `tls.extraCaCerts` の運用ハードルが生じる可能性がある（`allowInsecureFallback` は原則 `false` を維持し、ローカル検証時の扱いを Phase 3a で明確化する）。
+- **HTTPS / TLS 設定コスト**: HTTPS 実ターゲットの解禁にはローカル制御プロキシによる TLS 復号が必須（復号して判定できない HTTPS は遮断）となるため、OS ごとの `certutil` 挙動差により `tls.extraCaCerts` の運用ハードルが生じる可能性がある（`allowInsecureFallback` は原則 `false` を維持し、HTTPS 解禁前に復号実装と検証を完了させる）。
 
 ### 撤回条件
 
