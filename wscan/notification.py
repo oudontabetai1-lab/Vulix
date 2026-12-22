@@ -261,7 +261,8 @@ class NotificationManager:
                 if resp.status_code not in (200, 201, 202, 204):
                     _log(f"Webhook POST failed: HTTP {resp.status_code}")
         except Exception as exc:
-            _log(f"Webhook 送信エラー: {exc}")
+            # 例外文には URL（秘密値）が含まれ得るので型名だけを出す。
+            _log(f"Webhook 送信エラー: {type(exc).__name__}")
 
 
 def _log(msg: str) -> None:

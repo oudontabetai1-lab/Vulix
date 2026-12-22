@@ -736,7 +736,7 @@ python3 main.py capability-matrix -o cap.md  # ファイルへ書き出し
 
 ## 7. 設定リファレンス
 
-`config/wscan.yaml` は CLI とダッシュボードの既定値です。明示した CLI/UI 値が優先します。型は YAML 上の型、既定値は現行ファイルの値です。`accounts:` と `notifications:` は現行版では設定ローダーに接続されておらず、記述しても読み込まれません（無視されます）。この表には載せません。平文パスワードを YAML に書かないでください。複数アカウントは CLI/UI、通知は CLI またはポータルの通知設定を使用してください。
+`config/wscan.yaml` は CLI とダッシュボードの既定値です。明示した CLI/UI 値が優先します。型は YAML 上の型、既定値は現行ファイルの値です。`accounts:` と `notifications:` は `scan` と `serve` が読み込みます。YAML に書いたパスワードと webhook URL は平文で残るため、ファイルの権限に注意してください。アカウントは、なるべく `--accounts-file` で指定してください。
 
 対応欄の「UI」はダッシュボード、「serve」はサーバー起動オプション、「—」は直接対応する CLI/UI がないことを示します。
 
@@ -905,6 +905,18 @@ llm:
 | `output.dir` | str | `""` | `--output` |
 | `output.language` | str | `ja` | レポート言語 (`ja` / `en`)、CLI は `--report-lang` |
 | `output.payloads_file` | str | `""` | `--payloads` |
+
+### `accounts` / `notifications`
+
+| キー | 型 | 既定値 | 対応 CLI / UI |
+| --- | --- | --- | --- |
+| `accounts.auto_register` | bool | `false` | `--auto-register` / ダッシュボード「アカウント自動登録」 |
+| `accounts.auto_register_count` | int | `2` | `--auto-register-count` / ダッシュボードの自動登録数 |
+| `accounts.list` | list[{username, password, role}] | `[]` | `--accounts`, `--accounts-file`（指定時は YAML の list を使わない） |
+| `notifications.webhook_url` | str | `""` | `--notify-webhook` / ポータルの通知設定 |
+| `notifications.min_severity` | enum | `high` | `--notify-severity` / ポータルの通知設定 |
+
+`serve` では、スキャン要求にアカウントが無いとき（定期スキャンを含む）に `accounts.list` を使います。通知は、ポータルで保存した値が無いときだけ YAML の値を使います。
 
 ## 8. LLM アーキテクチャ
 
