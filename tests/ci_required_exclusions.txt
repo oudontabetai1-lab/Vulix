@@ -84,6 +84,7 @@ tests/test_checkpoint_secret_redaction.py # excluded from required CI selection
 tests/test_cli_flows_roundtrip.py # excluded from required CI selection
 tests/test_cli_setup_llm.py # excluded from required CI selection
 tests/test_component_intel.py # excluded from required CI selection
+tests/test_config_accounts_notifications_serve.py # serve startup path with a fake server and engine; excluded from required CI selection
 tests/test_config_backward_compat.py # excluded from required CI selection
 tests/test_config_snapshot.py # excluded from required CI selection
 tests/test_configured_secret_redaction.py # excluded from required CI selection
