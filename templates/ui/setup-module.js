@@ -2804,6 +2804,99 @@
       syncProbeControlsForProvider();
     })();
 
+    // ─── Role-Effective LLM Read-Only Table (OUD-119) ─────────────
+    (function setupLlmEffectiveRolesTable() {
+      const aiPanel = panelContainers && panelContainers.ai && panelContainers.ai.basic;
+      if (!aiPanel || typeof doc.createElement !== 'function') return;
+      const isEn = () => String((doc.documentElement && doc.documentElement.lang) || 'ja').toLowerCase().startsWith('en');
+
+      const box = doc.createElement('div');
+      box.id = 'setupLlmEffectiveBox';
+      box.className = 'setup-llm-effective-box';
+
+      const heading = doc.createElement('div');
+      heading.className = 'setup-llm-effective-title';
+      heading.textContent = isEn()
+        ? 'Effective LLM by Role (read-only)'
+        : '役割別の実効 LLM 接続（読み取り専用）';
+      box.appendChild(heading);
+
+      const wrap = doc.createElement('div');
+      wrap.className = 'setup-llm-effective-table-wrap';
+      const table = doc.createElement('table');
+      table.id = 'setupLlmEffectiveTable';
+      table.className = 'setup-llm-effective-table';
+
+      const thead = doc.createElement('thead');
+      const headRow = doc.createElement('tr');
+      const headers = isEn()
+        ? ['Role', 'Connection ID', 'Provider', 'Model', 'Source']
+        : ['役割', '接続 ID', 'プロバイダ', 'モデル', '出所'];
+      headers.forEach((label) => {
+        const th = doc.createElement('th');
+        th.setAttribute('scope', 'col');
+        th.textContent = label;
+        headRow.appendChild(th);
+      });
+      thead.appendChild(headRow);
+      table.appendChild(thead);
+
+      const tbody = doc.createElement('tbody');
+      tbody.id = 'setupLlmEffectiveTbody';
+      table.appendChild(tbody);
+      wrap.appendChild(table);
+      box.appendChild(wrap);
+      aiPanel.appendChild(box);
+
+      const renderRows = (rows) => {
+        tbody.textContent = '';
+        const list = Array.isArray(rows) ? rows : [];
+        if (list.length === 0) {
+          const tr = doc.createElement('tr');
+          const td = doc.createElement('td');
+          td.setAttribute('colspan', '5');
+          td.textContent = isEn() ? 'No role mappings available.' : '役割別の接続情報はありません。';
+          tr.appendChild(td);
+          tbody.appendChild(tr);
+          return;
+        }
+        list.forEach((item) => {
+          if (!item || typeof item !== 'object') return;
+          const tr = doc.createElement('tr');
+          tr.dataset.role = String(item.role || '');
+          ['role', 'connection_id', 'provider', 'model', 'source'].forEach((col) => {
+            const td = doc.createElement('td');
+            td.dataset.col = col;
+            td.textContent = String(item[col] || '-');
+            tr.appendChild(td);
+          });
+          tbody.appendChild(tr);
+        });
+      };
+
+      const loadEffectiveRoles = async () => {
+        try {
+          let data = null;
+          if (options.api && typeof options.api.get === 'function') {
+            const res = await options.api.get('/api/config/defaults');
+            data = res && res.ok ? res.data : (res && Array.isArray(res.llm_effective_roles) ? res : null);
+          } else if (typeof fetch === 'function') {
+            const resp = await fetch('/api/config/defaults', { credentials: 'same-origin' });
+            if (resp && resp.ok) data = await resp.json();
+          }
+          if (data && Array.isArray(data.llm_effective_roles)) {
+            renderRows(data.llm_effective_roles);
+          } else {
+            renderRows([]);
+          }
+        } catch (_err) {
+          renderRows([]);
+        }
+      };
+
+      loadEffectiveRoles();
+    })();
+
     // ─── Search Filtering Logic ──────────────────────────────────
     function filterFields(query) {
       const q = (query || '').trim().toLowerCase();

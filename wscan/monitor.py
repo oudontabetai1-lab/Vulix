@@ -1427,7 +1427,27 @@ class MonitorServer:
         @app.get("/api/config/defaults")
         async def api_config_defaults():
             """Return config/wscan.yaml-derived defaults for the dashboard form."""
-            return JSONResponse(self.default_scan_cfg or {})
+            payload = dict(self.default_scan_cfg or {})
+            if "llm_effective_roles" not in payload:
+                from wscan.llm_profiles import build_config_snapshot
+                llm_src = self.llm_cfg if isinstance(self.llm_cfg, dict) else {}
+                snap = build_config_snapshot(
+                    provider=payload.get("llm") or llm_src.get("provider") or "ollama",
+                    ollama_url=payload.get("ollama_url") or llm_src.get("ollama_url") or "http://localhost:11434",
+                    openai_base_url=payload.get("openai_base_url") or llm_src.get("openai_base_url") or "",
+                    ollama_model=payload.get("ollama_model") or llm_src.get("ollama_model") or "llama3",
+                    openai_model=payload.get("openai_model") or llm_src.get("openai_model") or "gpt-4o-mini",
+                    gemini_model=payload.get("gemini_model") or llm_src.get("gemini_model") or "gemini-2.0-flash",
+                    claude_model=payload.get("claude_model") or llm_src.get("claude_model") or "claude-haiku-4-5-20251001",
+                    role_models=payload.get("role_models") or llm_src.get("role_models") or {},
+                    connections=llm_src.get("connections"),
+                    role_connections=llm_src.get("role_connections"),
+                )
+                pub = snap.to_public_dict()
+                payload["llm_effective_roles"] = pub["roles"]
+                if pub["warnings"]:
+                    payload["llm_profile_warnings"] = pub["warnings"]
+            return JSONResponse(payload)
 
         @app.get("/api/v1/settings/schema")
         async def api_settings_schema(schema_version: Optional[str] = None):

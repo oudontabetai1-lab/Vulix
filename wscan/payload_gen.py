@@ -93,26 +93,84 @@ class PayloadGenerator:
         allowed_llm_endpoints: Optional[list[str] | tuple[str, ...]] = None,
         scan_id: str = "",
         privacy_ref_store=None,
+        llm_connections: Optional[list] = None,
+        role_connections: Optional[dict] = None,
     ):
-        from . import llm_endpoint, llm_privacy
+        from . import llm_endpoint, llm_privacy, llm_profiles
+        # 接続プロファイルと役割別割当を不変スナップショットへ解決する（秘密値は保持しない）。
+        self.config_snapshot = llm_profiles.build_config_snapshot(
+            provider=provider,
+            ollama_url=ollama_url,
+            openai_base_url=openai_base_url,
+            ollama_model=ollama_model,
+            openai_model=openai_model,
+            gemini_model=gemini_model,
+            claude_model=claude_model,
+            role_models=role_models,
+            connections=llm_connections,
+            role_connections=role_connections,
+        )
+        self._has_multi_connections: bool = self.config_snapshot.has_multi_connections()
+        # OpenAI 互換プロファイルごとの API キーを構築時にスナップショットする（env は書き換えない）。
+        # ConfigSnapshot 自体にはキー値を入れない。
+        self._connection_api_keys: dict[str, Optional[str]] = {
+            c.id: llm_profiles.resolve_connection_api_key(c)
+            for c in self.config_snapshot.connections
+            if c.enabled and c.provider == "openai"
+        }
+        _default_conn = self.config_snapshot.get_connection(
+            self.config_snapshot.default_connection_id
+        )
         # このインスタンスが使うベース URL を **構築時にスナップショット** する。
         # グローバル env を呼び出し時に読み直すと、長時間 serve プロセスで別スキャン/
         # リクエストが env を書き換えた際に、進行中スキャンの後続 LLM 呼び出しが
         # 別エンドポイントへ化ける。以降の OpenAI 呼び出しは self.openai_base_url を
         # 明示的に渡し、env に依存しない（元プロバイダ名で公式/互換を判定）。
-        self.openai_base_url = llm_endpoint.resolve_instance_base(provider, openai_base_url)
+        self._openai_base_url = (
+            _default_conn.base_url
+            if _default_conn is not None and _default_conn.provider == "openai"
+            else llm_endpoint.resolve_instance_base(provider, openai_base_url)
+        )
         # API キーも provider の意図でスナップショットする（公式 openai は
         # OPENAI_API_KEY のみ。互換キーを公式へ流用しない）。self.provider は正規化で
         # 公式/互換の区別が消えるため、正規化前の provider で解決しておく。
-        self.openai_api_key = llm_endpoint.resolve_api_key(provider)
+        self._openai_api_key = (
+            self._connection_api_keys.get(_default_conn.id)
+            if _default_conn is not None and _default_conn.provider == "openai"
+            else llm_endpoint.resolve_api_key(provider)
+        )
         # ``openai_compatible``（tsuzumi2 等の外部 OpenAI 互換）は内部的には
         # ``openai`` と同じ経路で処理する。
-        self.provider = llm_endpoint.canonical_provider(provider)
-        self._ollama_model = ollama_model
-        self.ollama_url = ollama_url
-        self._openai_model = openai_model
-        self._gemini_model = gemini_model
-        self._claude_model = claude_model
+        self._provider = (
+            _default_conn.provider
+            if _default_conn is not None
+            else llm_endpoint.canonical_provider(provider)
+        )
+        self._ollama_model = (
+            _default_conn.model
+            if _default_conn is not None and _default_conn.provider == "ollama" and _default_conn.model
+            else ollama_model
+        )
+        self._ollama_url = (
+            _default_conn.base_url
+            if _default_conn is not None and _default_conn.provider == "ollama"
+            else ollama_url
+        )
+        self._openai_model = (
+            _default_conn.model
+            if _default_conn is not None and _default_conn.provider == "openai" and _default_conn.model
+            else openai_model
+        )
+        self._gemini_model = (
+            _default_conn.model
+            if _default_conn is not None and _default_conn.provider == "gemini" and _default_conn.model
+            else gemini_model
+        )
+        self._claude_model = (
+            _default_conn.model
+            if _default_conn is not None and _default_conn.provider == "claude" and _default_conn.model
+            else claude_model
+        )
         self.llm_max_retries = max(0, int(llm_max_retries))
         # one-shot / streaming の1回上限。不正値（0/負/NaN/inf・serve API 等 argparse を通らない
         # 経路の null/非数値）は既定へ安全に倒す（呼び出し側の eager float() で scan 開始前に落ちない
@@ -142,6 +200,7 @@ class PayloadGenerator:
         # _provider_llm_unavailable / _llm_available で表す。
         self._provider_llm_unavailable: bool = False
         self._llm_unavailable_keys: set = set()
+        self._connection_available: dict[tuple[str, str], bool] = {}
         self.llm_send_policy = llm_send_policy
         self.allow_external_llm = allow_external_llm
         self.allowed_llm_endpoints = llm_privacy.normalize_allowed_endpoints(allowed_llm_endpoints)
@@ -152,8 +211,66 @@ class PayloadGenerator:
             else llm_privacy.LocalEvidenceRefStore(scan_id=self.scan_id or "default")
         )
 
+    def _active_role_override(self):
+        """現在 active な role に role_connections の個別接続があれば EffectiveLLM を返す。"""
+        role = _active_role.get()
+        if role and self.config_snapshot.has_role_override(role):
+            return self.config_snapshot.resolve_role(role)
+        return None
+
+    def resolve_role(self, role: str | None = None):
+        """指定役割（省略時は現在の active role）の実効 LLM 接続を返す。"""
+        return self.config_snapshot.resolve_role(
+            role if role is not None else self.current_role()
+        )
+
+    @property
+    def provider(self) -> str:
+        eff = self._active_role_override()
+        return eff.provider if eff is not None else self._provider
+
+    @provider.setter
+    def provider(self, value: str) -> None:
+        self._provider = value
+
+    @property
+    def openai_base_url(self) -> str:
+        eff = self._active_role_override()
+        if eff is not None and eff.provider == "openai":
+            return eff.base_url
+        return self._openai_base_url
+
+    @openai_base_url.setter
+    def openai_base_url(self, value: str) -> None:
+        self._openai_base_url = value
+
+    @property
+    def ollama_url(self) -> str:
+        eff = self._active_role_override()
+        if eff is not None and eff.provider == "ollama":
+            return eff.base_url
+        return self._ollama_url
+
+    @ollama_url.setter
+    def ollama_url(self, value: str) -> None:
+        self._ollama_url = value
+
+    @property
+    def openai_api_key(self) -> Optional[str]:
+        eff = self._active_role_override()
+        if eff is not None and eff.provider == "openai":
+            return self._connection_api_keys.get(eff.connection_id)
+        return self._openai_api_key
+
+    @openai_api_key.setter
+    def openai_api_key(self, value: Optional[str]) -> None:
+        self._openai_api_key = value
+
     @property
     def claude_model(self) -> str:
+        eff = self._active_role_override()
+        if eff is not None and eff.model:
+            return eff.model
         role = _active_role.get()
         if role:
             model = self.role_models.get(role) or self.role_models.get("default")
@@ -163,6 +280,9 @@ class PayloadGenerator:
 
     @property
     def openai_model(self) -> str:
+        eff = self._active_role_override()
+        if eff is not None and eff.model:
+            return eff.model
         role = _active_role.get()
         if role:
             model = self.role_models.get(role) or self.role_models.get("default")
@@ -172,6 +292,9 @@ class PayloadGenerator:
 
     @property
     def gemini_model(self) -> str:
+        eff = self._active_role_override()
+        if eff is not None and eff.model:
+            return eff.model
         role = _active_role.get()
         if role:
             model = self.role_models.get(role) or self.role_models.get("default")
@@ -181,6 +304,9 @@ class PayloadGenerator:
 
     @property
     def ollama_model(self) -> str:
+        eff = self._active_role_override()
+        if eff is not None and eff.model:
+            return eff.model
         role = _active_role.get()
         if role:
             model = self.role_models.get(role) or self.role_models.get("default")
@@ -190,16 +316,18 @@ class PayloadGenerator:
 
     def get_model(self, role: str = "payload") -> str:
         """Return the configured model for a role, falling back to the provider default."""
+        if self.config_snapshot.has_role_override(role):
+            return self.config_snapshot.resolve_role(role).model
         role_model = self.role_models.get(role) or self.role_models.get("default")
         if role_model:
             return role_model
-        if self.provider == "claude":
+        if self._provider == "claude":
             return self._claude_model
-        if self.provider == "openai":
+        if self._provider == "openai":
             return self._openai_model
-        if self.provider == "gemini":
+        if self._provider == "gemini":
             return self._gemini_model
-        if self.provider == "ollama":
+        if self._provider == "ollama":
             return self._ollama_model
         return ""
 
@@ -213,8 +341,8 @@ class PayloadGenerator:
 
     @contextmanager
     def use_role(self, role: str):
-        """Expose a role-specific model in the current task context."""
-        if self.provider == "none":
+        """Expose a role-specific connection and model in the current task context."""
+        if self._provider == "none" and not self.config_snapshot.has_role_override(role):
             yield
             return
         token = _active_role.set(role)
@@ -269,68 +397,80 @@ class PayloadGenerator:
             await client.close()
 
     async def _check_llm_available(self) -> bool:
-        if self._llm_available is not None:
+        prov = self.provider
+        base = (
+            self.openai_base_url
+            if prov == "openai"
+            else (self.ollama_url if prov == "ollama" else "")
+        )
+        conn_key = (prov, base)
+        if self._has_multi_connections:
+            if conn_key in self._connection_available:
+                return self._connection_available[conn_key]
+        elif self._llm_available is not None:
             return self._llm_available
-        if self.provider == "none":
-            self._llm_available = False
-            return False
+
+        def _store(val: bool) -> bool:
+            if self._has_multi_connections:
+                self._connection_available[conn_key] = val
+            else:
+                self._llm_available = val
+            return val
+
+        if prov == "none":
+            return _store(False)
         from . import llm_privacy
         endpoint = llm_privacy.resolve_provider_endpoint(
-            self.provider,
+            prov,
             openai_base_url=self.openai_base_url,
             ollama_url=self.ollama_url,
         )
         decision = llm_privacy.evaluate_egress_policy(
             llm_privacy.policy_from_pg(self),
-            provider=self.provider,
+            provider=prov,
             endpoint=endpoint,
         )
         if not decision.allowed:
             # 送信ポリシーで止めた理由を wave_errors / console に残す（黙って既定 payload に落とさない）
             llm_privacy.note_egress_block(self, decision.reason, "payload_gen")
-            self._llm_available = False
-            return False
-        if self.provider == "claude":
-            self._llm_available = self._get_anthropic_client() is not None
-            return self._llm_available
-        if self.provider == "openai":
-            self._llm_available = bool(self.openai_api_key)
-            if not self._llm_available:
+            return _store(False)
+        if prov == "claude":
+            return _store(self._get_anthropic_client() is not None)
+        if prov == "openai":
+            ok = bool(self.openai_api_key)
+            if not ok:
                 console.print(
                     "[yellow]LLM API key not set (WSCAN_LLM_API_KEY / OPENAI_API_KEY), "
                     "using default payloads[/yellow]"
                 )
-            return self._llm_available
-        if self.provider == "gemini":
-            self._llm_available = bool(os.environ.get("GEMINI_API_KEY"))
-            if not self._llm_available:
+            return _store(ok)
+        if prov == "gemini":
+            ok = bool(os.environ.get("GEMINI_API_KEY"))
+            if not ok:
                 console.print("[yellow]GEMINI_API_KEY not set, using default payloads[/yellow]")
-            return self._llm_available
+            return _store(ok)
         # Check Ollama
         try:
             async with httpx.AsyncClient(timeout=3.0) as client:
                 resp = await client.get(f"{self.ollama_url}/api/tags")
-                self._llm_available = resp.status_code == 200
+                ok = resp.status_code == 200
         except Exception:
-            self._llm_available = False
-        if not self._llm_available:
+            ok = False
+        if not ok:
             console.print("[yellow]LLM not available, using default payloads[/yellow]")
-        return self._llm_available
+        return _store(ok)
 
     def mark_llm_unavailable(self, status: str, caller: str = "", key=None) -> None:
         """恒久失敗で LLM 可用性を scan 内で一度だけ倒す。
 
         ``complete_text`` と自前 streaming 経路（planner/mutate）の共通の帰結先。
         ``unavailable``（provider none・キー/クライアント不在・不達ホスト）は
-        provider 全体を倒す。``permanent``（モデル固有 4xx 等）は鍵
-        ``(provider, base URL, model)`` 単位で倒す — 別モデルを使う他 role の
-        LLM は生かす（＝単一 role の不在で攻撃入力が減らない＝偽陰性防止）。
-        鍵が渡せない caller の ``permanent`` は従来どおり provider 全体とする。
-        一度倒した鍵への以降の呼び出しは ``complete_text`` 入口・streaming 経路の
-        鍵チェックで probe 無しに打ち切られる（＝実試行は鍵ごとに 1 回まで）。
-        一時失敗（transient/empty/blocked）では呼ばないこと — resume 回収を壊す。
+        単一接続構成では provider 全体を倒し、複数接続構成かつ鍵付きでは該当接続
+        ``(provider, base URL, "*")`` のみを倒す（他接続の役割は生かす）。
+        ``permanent``（モデル固有 4xx 等）は鍵 ``(provider, base URL, model)`` 単位で
+        倒す — 別接続・別モデルを使う他 role の LLM は生かす（偽陰性防止）。
         """
-        if key is None or status == "unavailable":
+        if key is None or (status == "unavailable" and not self._has_multi_connections):
             # provider 全体の恒久不備。
             if self._provider_llm_unavailable:
                 return
@@ -347,11 +487,16 @@ class PayloadGenerator:
                 if note not in wave_errors:
                     wave_errors.append(note)
             return
-        # 鍵単位の恒久不備（例: モデル不在 404）。
-        if key in self._llm_unavailable_keys:
+        # 複数接続時の unavailable は接続単位 (provider, base, "*")、permanent は鍵単位。
+        eff_key = (
+            (key[0], key[1], "*")
+            if status == "unavailable" and isinstance(key, tuple) and len(key) >= 2
+            else key
+        )
+        if eff_key in self._llm_unavailable_keys:
             return
-        self._llm_unavailable_keys.add(key)
-        model = key[2] if isinstance(key, tuple) and len(key) > 2 else ""
+        self._llm_unavailable_keys.add(eff_key)
+        model = eff_key[2] if isinstance(eff_key, tuple) and len(eff_key) > 2 else ""
         console.print(
             f"[yellow]LLM model unavailable ({status}: {model}) — role falls back to "
             f"default payloads; other roles keep their models[/yellow]"
@@ -372,7 +517,13 @@ class PayloadGenerator:
         """
         if self._provider_llm_unavailable or self._llm_available is False:
             return True
-        return key is not None and key in self._llm_unavailable_keys
+        if key is None:
+            return False
+        if key in self._llm_unavailable_keys:
+            return True
+        if isinstance(key, tuple) and len(key) >= 2:
+            return (key[0], key[1], "*") in self._llm_unavailable_keys
+        return False
 
     # ------------------------------------------------------------------
     # Helpers
@@ -418,7 +569,8 @@ class PayloadGenerator:
 
         defaults = self.default_payloads.get(check_type, [])
 
-        llm_available = self.provider != "none" and await self._check_llm_available()
+        with self.use_role("payload"):
+            llm_available = self.provider != "none" and await self._check_llm_available()
         if not llm_available:
             status = "unavailable"
             _baseline_completion_status.set(status)

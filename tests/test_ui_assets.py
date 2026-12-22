@@ -376,6 +376,12 @@ EXPECTED_COMPONENT_SELECTORS = [
     ".setup-llm-model-chip-list",
     ".setup-llm-model-chip",
     ".setup-llm-model-chip:hover, .setup-llm-model-chip:focus-visible",
+    ".setup-llm-effective-box",
+    ".setup-llm-effective-title",
+    ".setup-llm-effective-table-wrap",
+    ".setup-llm-effective-table",
+    ".setup-llm-effective-table th, .setup-llm-effective-table td",
+    ".setup-llm-effective-table th",
 ]
 
 

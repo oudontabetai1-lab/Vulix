@@ -356,7 +356,7 @@ retry/失敗種別/エンドポイント処理を変えるときは同種の全 
 - **構築時スナップショットは OpenAI 系だけ**（`openai_base_url`/`openai_api_key`）＝長時間 serve で別スキャンが
   env を書き換えても化けない。**Claude は `_get_anthropic_client` が `ANTHROPIC_API_KEY` を遅延読み、Gemini は
   呼び出し時に `GEMINI_API_KEY` を読む**（この2つは env 書き換えの影響を受けうる）。
-- `get_model(role)`/`use_role(role)` で役割別モデル（`role_models`＝config `llm.models`）を解決。
+- `get_model(role)`/`use_role(role)` で役割別接続・モデル（`llm.connections`/`llm.role_connections`/`llm.models`）を解決。純粋モジュール **`llm_profiles.py`** が不変の `ConfigSnapshot`（API キー値非保持、`api_key_env` 名のみ）と `EffectiveLLM` を生成し、`complete_text`・自前 streaming（planner/mutate）・`llm_privacy.evaluate_egress_policy`・`availability_key` が同じ解決結果を共有する。
 
 **エンドポイント解決 `llm_endpoint.py`（OpenAI 互換系のみ）**。`https://api.openai.com/...` をハードコードしない：
 - `chat_completions_url(base)` / `resolve_instance_base(provider, explicit)` / `resolve_api_key(provider)`。

@@ -159,6 +159,8 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
         for k, v in (l.get("models", {}) or {}).items()
         if str(v).strip()
     }
+    cfg["llm_connections"]         = l.get("connections")
+    cfg["role_connections"]        = l.get("role_connections")
     from wscan.llm_runtime import runtime_config_from_mapping
     cfg["llm_runtime"]             = runtime_config_from_mapping({"runtime": l.get("runtime", {})}).to_dict()
 
@@ -3163,6 +3165,8 @@ async def run_scan(args):
             claude_model=getattr(args, "claude_model", "claude-haiku-4-5-20251001"),
             openai_base_url=_effective_llm_base_url(args),
             role_models=getattr(args, "role_models", {}),
+            llm_connections=_CFG.get("llm_connections"),
+            role_connections=_CFG.get("role_connections"),
             llm_timeout_seconds=(getattr(args, "llm_timeout", None) or _CFG.get("llm_timeout_seconds", 30)),
             llm_stream_timeout_seconds=(getattr(args, "llm_stream_timeout", None) or _CFG.get("llm_stream_timeout_seconds", 90)),
             llm_max_retries=_CFG.get("llm_max_retries", 2),
@@ -3329,6 +3333,8 @@ async def run_scan(args):
             claude_model=args.claude_model,
             openai_base_url=_effective_llm_base_url(args),
             role_models=getattr(args, "role_models", {}),
+            llm_connections=_CFG.get("llm_connections"),
+            role_connections=_CFG.get("role_connections"),
             llm_timeout_seconds=(getattr(args, "llm_timeout", None) or _CFG.get("llm_timeout_seconds", 30)),
             llm_stream_timeout_seconds=(getattr(args, "llm_stream_timeout", None) or _CFG.get("llm_stream_timeout_seconds", 90)),
             llm_max_retries=_CFG.get("llm_max_retries", 2),
@@ -3887,6 +3893,23 @@ async def run_serve(args):
         build_capability_matrix({name: cls.CONTRACT for name, cls in SCANNERS.items()}),
         lang=monitor.default_scan_cfg["report_lang"],
     )
+    from wscan.llm_profiles import build_config_snapshot as _build_llm_snapshot
+    _llm_snapshot = _build_llm_snapshot(
+        provider=_CFG.get("llm_provider", "ollama"),
+        ollama_url=_CFG.get("ollama_url", "http://localhost:11434"),
+        openai_base_url=_CFG.get("openai_base_url", ""),
+        ollama_model=_CFG.get("ollama_model", "llama3"),
+        openai_model=_CFG.get("openai_model", "gpt-4o-mini"),
+        gemini_model=_CFG.get("gemini_model", "gemini-2.0-flash"),
+        claude_model=_CFG.get("claude_model", "claude-haiku-4-5-20251001"),
+        role_models=_CFG.get("role_models", {}),
+        connections=_CFG.get("llm_connections"),
+        role_connections=_CFG.get("role_connections"),
+    )
+    _llm_public = _llm_snapshot.to_public_dict()
+    monitor.default_scan_cfg["llm_effective_roles"] = _llm_public["roles"]
+    if _llm_public["warnings"]:
+        monitor.default_scan_cfg["llm_profile_warnings"] = _llm_public["warnings"]
     # /api/auto-config エンドポイント用に LLM 設定をキャッシュ
     from wscan.workspace_model import load_workspace_config as _load_ws_cfg
     monitor.workspace_cfg = _load_ws_cfg(_CFG)
@@ -4372,6 +4395,8 @@ async def run_serve(args):
                 claude_model=cfg.get("claude_model", "claude-haiku-4-5-20251001") or "claude-haiku-4-5-20251001",
                 openai_base_url=_scan_base,
                 role_models=cfg.get("role_models", {}) or {},
+                llm_connections=_CFG.get("llm_connections"),
+                role_connections=_CFG.get("role_connections"),
                 llm_timeout_seconds=_timeouts["llm_timeout"],
                 llm_stream_timeout_seconds=_timeouts["llm_stream_timeout"],
                 llm_max_retries=_serve_ints["llm_max_retries"],
