@@ -1,10 +1,13 @@
 """秘密のヒントと /api/config/defaults の URL 伏字（ブラウザ・ネットワーク不要）。"""
+import asyncio
+import random
+
 import pytest
 from fastapi.testclient import TestClient
 
 import main
 from wscan.monitor import MonitorServer
-from wscan.url_scope import redact_config_url, restore_config_urls
+from wscan.url_scope import redact_config_url, redact_config_urls, restore_config_urls, restored_url_masks
 
 _URL_CFG = {
     "proxy": "http://puser:Pr0xyPw9@proxy.test:8080",
@@ -60,32 +63,19 @@ def test_config_defaults_hide_url_credentials_and_keep_host_and_path():
     for secret in _URL_SECRETS:
         assert secret not in resp.text
     body = resp.json()
-    assert body["proxy"] == "http://proxy.test:8080"
-    assert body["login_url"].startswith("http://app.test/login?token=")
-    assert body["exclude_urls"] == "http://app.test/logout"
+    assert body["proxy"] == "http://__redacted__@proxy.test:8080"
+    assert body["login_url"] == "http://app.test/login?__redacted__"
+    assert body["exclude_urls"] == "http://__redacted__@app.test/logout"
     # サーバー内の値は実値のまま。伏せた形を送り返すと実値に戻り、書き換えた値はそのまま。
     restored = restore_config_urls(body, monitor.default_scan_cfg)
     for key, value in _URL_CFG.items():
         expected = value if key in ("proxy", "login_url", "openai_base_url", "allowed_llm_endpoints") else "\n".join(value)
         assert restored[key] == expected, key
-    edited = {"proxy": "http://other.test:8080", "login_url": "", "target_urls": ["http://app.test/", "http://new.test/"]}
+    edited = {"proxy": "http://other.test:8080", "login_url": "", "target_urls": [body["target_urls"].split("\n")[0], "http://new.test/"]}
     assert restore_config_urls(edited, monitor.default_scan_cfg) == {
         "proxy": "http://other.test:8080", "login_url": "",
         "target_urls": [_URL_CFG["target_urls"][0], "http://new.test/"],
     }
-
-
-@pytest.mark.parametrize("name", [
-    "key", "sig", "signature", "X-Amz-Signature", "api-key", "code", "auth", "jwt", "session", "sid", "pass", "pw",
-])
-def test_config_defaults_hide_secret_query_names(name):
-    monitor = MonitorServer()
-    url = f"http://app.test/login?{name}=Zz9Secret&page=2#{name}=Yy8Secret"
-    monitor.default_scan_cfg = {"login_url": url}
-    body = TestClient(monitor.app).get("/api/config/defaults").json()
-    assert "Zz9Secret" not in body["login_url"] and "Yy8Secret" not in body["login_url"]
-    assert body["login_url"].startswith("http://app.test/login?") and "page=2" in body["login_url"]
-    assert restore_config_urls(body, monitor.default_scan_cfg)["login_url"] == url
 
 
 _PREVIEW_CFG = {
@@ -110,7 +100,7 @@ def test_migration_preview_hides_url_credentials(monkeypatch, source_id):
     assert resp.status_code == 200, resp.text
     for secret in _PREVIEW_SECRETS:
         assert secret not in resp.text
-    assert "socks5://proxy.test:1080" in resp.text
+    assert "socks5://__redacted__@proxy.test:1080" in resp.text
     assert monitor.default_scan_cfg == _PREVIEW_CFG
 
 
@@ -142,46 +132,8 @@ def test_edited_redacted_url_is_rejected(path, body):
     edited = client.get("/api/config/defaults").json()["login_url"] + "&page=2"
     resp = client.post(path, json=body(edited), headers={"origin": "http://testserver"})
     assert resp.status_code == 400, resp.text
-    assert "<redacted>" in resp.json()["error"]
+    assert "__redacted__" in resp.json()["error"]
     assert not monitor.scan_request_event.is_set()
-
-
-@pytest.mark.parametrize("url", [
-    "  http://user:Pa55word@host.test/p",
-    "//user:Pa55word@host.test/p",
-    "http://user:Pa55/word@host.test/p",
-    "http://user:Pa55?word@host.test/p",
-    "http://user:Pa55#word@host.test/p",
-    "http://user:Pa@55/word@host.test/p",
-    "user:Pa55/word@host.test:8080",
-    "http:/user:Pa55word@host.test/",
-])
-def test_malformed_userinfo_never_survives(tmp_path, monkeypatch, url):
-    cfg = {"proxy": url}
-    monitor = MonitorServer()
-    monitor.default_scan_cfg = dict(cfg)
-    monkeypatch.setattr(monitor, "_settings_path", lambda: tmp_path / "s.json")
-    client = TestClient(monitor.app)
-    shown = client.get("/api/config/defaults").json()["proxy"]
-    client.post("/api/v1/settings", json={"notifications": {"webhook_url": url}})
-    hint = client.get("/api/v1/settings").json()["notifications"]["webhook_hint"]
-    for text in (shown, hint):
-        assert "Pa55" not in text and "word" not in text and "Pa@55" not in text, text
-    assert restore_config_urls({"proxy": shown}, cfg)["proxy"] == url.strip()
-
-
-@pytest.mark.parametrize("url", [
-    "http://app.test/p?a=1;token=Zz9Secret",
-    "http://app.test/p?key=ab;Zz9Secret",
-    'http://app.test/p?q={"password":"Zz9Secret"}',
-    "http://app.test/p?key=ab;Zz9Secret==",
-    "http://app.test/p?pass=ab;cd=Zz9Secret",
-    "http://app.test/p?key=ab;;Zz9Secret",
-])
-def test_config_url_redaction_covers_semicolon_and_json_values(url):
-    shown = redact_config_url(url)
-    assert "Zz9Secret" not in shown
-    assert restore_config_urls({"login_url": shown}, {"login_url": url})["login_url"] == url
 
 
 @pytest.mark.parametrize("real", [
@@ -199,3 +151,140 @@ def test_scope_error_never_echoes_restored_url(real):
                        json={"url": "http://app.test/", "login_url": redact_config_url(real)})
     assert resp.status_code == 403, resp.text
     assert "Dummy" not in resp.text and "puser" not in resp.text
+
+
+# ── 性質テスト: どんな記号が混じっても、userinfo・query・fragment の中身はどこにも出ない ──
+
+_PLAIN = "QZXJKVW789秘密鍵値"
+_SPECIAL = ";,&=%/?#@\"'{}[]: 。"
+
+
+def _secrets(count: int) -> list:
+    """記号と英数字・日本語を交互に並べる。4 文字の断片は必ず英数字・日本語を 2 つ含む。"""
+    rng = random.Random(119)
+    special = list(_SPECIAL)
+    out = []
+    for n in range(count):
+        chars = [rng.choice(_PLAIN)]
+        for i in range(5):
+            # 先頭側は順番に割り当て、全記号を必ず使う。
+            chars += [special[(n + i) % len(special)] if i < 3 else rng.choice(special), rng.choice(_PLAIN)]
+        out.append("".join(chars))
+    return out
+
+
+_URL_SHAPES = (
+    "http://{a}:{b}@app.test/p",
+    "http://user:{a}@app.test:8080/p?x=1",
+    "http://{a}@app.test/p",
+    "socks5://u:{a}@app.test:1080",
+    "u:{a}@app.test:8080",
+    "//u:{a}@app.test/p",
+    "  http://u:{a}@app.test/p",
+    "https://app.test/p?{a}",
+    "https://app.test/p?q={a}&r={b}",
+    "https://app.test/p?{a}={b}",
+    "https://app.test/p#{a}",
+    "https://u:{a}@app.test/p?q={b}#{a}",
+)
+
+
+def _strings(value):
+    if isinstance(value, dict):
+        for k, v in value.items():
+            yield from _strings(k)
+            yield from _strings(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _strings(v)
+    elif isinstance(value, str):
+        yield value
+
+
+def _assert_clean(secrets, *values):
+    text = "\n".join(line for value in values for line in _strings(value))
+    for secret in secrets:
+        leaked = [secret[i:i + 4] for i in range(len(secret) - 3) if secret[i:i + 4] in text]
+        assert not leaked, (secret, leaked)
+
+
+def _cases():
+    secrets = _secrets(len(_URL_SHAPES) * 8)
+    for i in range(0, len(secrets), 2):
+        a, b = secrets[i], secrets[i + 1]
+        yield [a, b], _URL_SHAPES[(i // 2) % len(_URL_SHAPES)].format(a=a, b=b)
+
+
+def test_url_secrets_never_reach_responses_errors_events_or_audit(tmp_path, monkeypatch):
+    monkeypatch.setattr("wscan.monitor.OUTPUT_BASE", tmp_path)
+    monitor = MonitorServer()
+    monitor.allowed_target_hosts = ["allowed.test"]
+    client = TestClient(monitor.app)
+    headers = {"origin": "http://testserver"}
+    for secrets, url in _cases():
+        cfg = {"proxy": url, "login_url": url, "target_urls": url}
+        monitor.default_scan_cfg = dict(cfg)
+        shown = client.get("/api/config/defaults").json()
+        preview = client.post("/api/v1/workspace/migration-preview", headers=headers,
+                              json={"source_id": "current_config"}).json()
+        restored = restore_config_urls(shown, cfg)
+        assert {k: restored[k] for k in cfg} == {k: v.strip() for k, v in cfg.items()}, url
+
+        # 未編集の値を送り返す → 実値に戻り、スコープ違反のエラーになる
+        error = client.post("/api/v1/scan", headers=headers, json={"url": "http://allowed.test/", **shown})
+        assert error.status_code == 403, (url, error.text)
+
+        # 実値を使うスキャンが出すイベント・結果・監査
+        monitor.url_masks = restored_url_masks(shown, restored)
+        real = url.strip()
+        asyncio.run(monitor.emit("status", {"message": f"goto failed: {real}", "urls": [real], real: 1}))
+        monitor.api_findings = [{"url": real, "evidence": f"at {real}."}]
+        monitor._audit("scan_error", detail=f"failed {real}")
+        _assert_clean(secrets, shown, preview, error.json(), list(monitor.event_history),
+                      monitor.api_findings, monitor.read_audit(1))
+        monitor.url_masks = ()
+
+
+def test_preflight_masks_restored_urls(monkeypatch):
+    real = "http://u:Pa55-word@app.test/login?t=Qz7Secret"
+    monitor = MonitorServer()
+    monitor.default_scan_cfg = {"login_url": real}
+    client = TestClient(monitor.app)
+    shown = client.get("/api/config/defaults").json()["login_url"]
+    body = {"url": "http://app.test/", "login_url": shown}
+
+    async def report(*_args, **kwargs):
+        return {"checks": [{"detail": f"redirected from {kwargs['login_url']} with t=Qz7Secret"}]}
+
+    async def fail(*_args, **kwargs):
+        raise RuntimeError(f"cannot reach {kwargs['login_url']}")
+
+    for fake in (report, fail):
+        monkeypatch.setattr("wscan.preflight.run_preflight", fake)
+        resp = client.post("/api/v1/preflight", json=body, headers={"origin": "http://testserver"})
+        assert "Pa55-word" not in resp.text and "Qz7Secret" not in resp.text, resp.text
+
+
+@pytest.mark.parametrize("key", ["target_urls", "access_urls"])
+def test_scope_error_is_built_from_redacted_line_not_split_pieces(key):
+    monitor = MonitorServer()
+    monitor.allowed_target_hosts = ["allowed.test"]
+    err = monitor._config_scope_error({key: "http://puser:12,Dummy99@blocked.test/"})
+    assert err and "puser" not in err and "Dummy99" not in err
+
+
+def test_identical_looking_lines_restore_their_own_url_or_are_rejected():
+    cfg = {"target_urls": ["http://staging.test:8000/?u=a@b", "http://prod.test:8000/?u=a@b"],
+           "exclude_urls": "http://app.test/x?a=1\nhttp://app.test/x?a=2"}
+    shown = redact_config_urls(cfg)
+    assert shown["target_urls"] == ["__redacted1__", "__redacted2__"]
+    # 1 行消しても、残した行は自分の URL に戻る
+    kept = {"target_urls": shown["target_urls"][1:], "exclude_urls": shown["exclude_urls"].split("\n")[1]}
+    restored = restore_config_urls(kept, cfg)
+    assert restored == {"target_urls": cfg["target_urls"][1:], "exclude_urls": "http://app.test/x?a=2"}
+    # 番号の無い曖昧な伏字は戻さず、理由つきで拒否する
+    monitor = MonitorServer()
+    monitor.default_scan_cfg = cfg
+    for bad in ({"target_urls": ["__redacted__"]}, {"exclude_urls": "http://app.test/x?__redacted__"}):
+        resolved, error = monitor._resolve_config_urls(bad)
+        assert resolved == bad and "一意に対応しません" in error

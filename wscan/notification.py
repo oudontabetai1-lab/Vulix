@@ -19,8 +19,11 @@ Notification Manager
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from typing import TYPE_CHECKING
+
+from wscan.url_scope import redact_kv_values, redact_secret_values, redact_url
 
 if TYPE_CHECKING:
     from wscan.scanners.base import Finding
@@ -49,6 +52,37 @@ _SEVERITY_EMOJI: dict[str, str] = {
     "low":      "🟢",
     "info":     "🔵",
 }
+
+
+# userinfo は引用符・空白・改行が混じっても "@" まで落とす。2 つ目は password に / ? # がある形
+# （"host:8080/..." の port は除く）。
+_RE_USERINFO = re.compile(r"://(?:[^/?#]*|[^/?#\s:]*:(?!\d+[/?#])[\s\S]*)@")
+
+
+def _safe_url(url: str) -> str:
+    """通知先へ出す URL の userinfo と秘密系 query/fragment を伏せる（host と path は残す）。"""
+    return redact_url(url, drop_userinfo=True)
+
+
+def _safe_text(text: str) -> str:
+    """自由文（証拠・ペイロード・理由など）の登録済み資格情報と、文中の URL の秘密を伏せる。
+
+    URL の終わりは推測しない（引用符や改行で切ると残りが漏れる）。最初の "://" 以降をまとめて扱い、
+    秘密系 key の値は次の "&" か文末まで伏せる（多めに伏せる側に倒す）。
+    """
+    text = redact_secret_values(text or "")
+    start = text.find("://")
+    if start < 0:
+        return text
+    head, tail = text[:start], _RE_USERINFO.sub("://", text[start:])
+    query = re.search(r"[?#]", tail)
+    if query:
+        rest = tail[query.end():]
+        flat = rest.replace("\r", " ").replace("\n", " ")  # 値が改行をまたいでも伏せる
+        masked = redact_kv_values(flat)
+        if masked != flat:
+            tail = tail[:query.end()] + masked
+    return head + tail
 
 
 class NotificationManager:
@@ -125,19 +159,22 @@ class NotificationManager:
     @staticmethod
     def _build_finding_payload(finding: "Finding", target_url: str) -> dict:
         """Slack Block Kit + 汎用 JSON ペイロードを生成する。"""
+        target_url = _safe_url(target_url)
+        url = _safe_url(finding.url)  # 短縮より先に伏せる
         severity = finding.severity
         emoji = _SEVERITY_EMOJI.get(severity, "⚠️")
         color = _SEVERITY_COLOR.get(severity, "#718096")
         check = finding.check_type.upper()
-        short_url = finding.url[:80] + ("..." if len(finding.url) > 80 else "")
-        evidence = (finding.evidence or "")[:200]
-        payload_str = (finding.payload or "")[:120]
+        short_url = url[:80] + ("..." if len(url) > 80 else "")
+        evidence = _safe_text(finding.evidence)[:200]
+        payload_str = _safe_text(finding.payload)[:120]
         cvss = getattr(finding, "cvss_score", 0.0)
+        field_name = _safe_text(finding.field_name)
 
         text = f"{emoji} *{severity.upper()} — {check}* on `{short_url}`"
         details = []
-        if finding.field_name:
-            details.append(f"*フィールド*: `{finding.field_name}`")
+        if field_name:
+            details.append(f"*フィールド*: `{field_name}`")
         if evidence:
             details.append(f"*証拠*: {evidence}")
         if payload_str:
@@ -154,7 +191,7 @@ class NotificationManager:
                 {
                     "color": color,
                     "title": f"{emoji} {severity.upper()}: {check}",
-                    "title_link": finding.url,
+                    "title_link": url,
                     "text": "\n".join(details),
                     "footer": "AutoXSScheckTool",
                     "ts": int(time.time()),
@@ -163,8 +200,8 @@ class NotificationManager:
             # 汎用フィールド (Slack 以外のエンドポイント向け)
             "severity":   severity,
             "check_type": finding.check_type,
-            "url":        finding.url,
-            "field_name": finding.field_name,
+            "url":        url,
+            "field_name": field_name,
             "evidence":   evidence,
             "payload":    payload_str,
             "cvss_score": cvss,
@@ -181,6 +218,10 @@ class NotificationManager:
         status_reason: str = "",
     ) -> dict:
         """終端状態サマリーペイロードを生成する。"""
+        target_url = _safe_url(target_url)
+        report_path = _safe_url(report_path)
+        sarif_path = _safe_url(sarif_path)
+        status_reason = _safe_text(status_reason)
         total = summary.get("total", 0)
         critical = summary.get("critical", 0)
         high = summary.get("high", 0)
@@ -261,7 +302,8 @@ class NotificationManager:
                 if resp.status_code not in (200, 201, 202, 204):
                     _log(f"Webhook POST failed: HTTP {resp.status_code}")
         except Exception as exc:
-            _log(f"Webhook 送信エラー: {exc}")
+            # 例外文には URL（秘密値）が含まれ得るので型名だけを出す。
+            _log(f"Webhook 送信エラー: {type(exc).__name__}")
 
 
 def _log(msg: str) -> None:

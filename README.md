@@ -736,7 +736,7 @@ python3 main.py capability-matrix -o cap.md  # ファイルへ書き出し
 
 ## 7. 設定リファレンス
 
-`config/wscan.yaml` は CLI とダッシュボードの既定値です。明示した CLI/UI 値が優先します。型は YAML 上の型、既定値は現行ファイルの値です。`accounts:` と `notifications:` は現行版では設定ローダーに接続されておらず、記述しても読み込まれません（無視されます）。この表には載せません。平文パスワードを YAML に書かないでください。複数アカウントは CLI/UI、通知は CLI またはポータルの通知設定を使用してください。
+`config/wscan.yaml` は CLI とダッシュボードの既定値です。明示した CLI/UI 値が優先します。型は YAML 上の型、既定値は現行ファイルの値です。`accounts:` と `notifications:` は `scan` と `serve` が読み込みます（`accounts.list` は `scan` だけ）。YAML に `webhook_url` を書いていた場合は、今回から実際に有効になります。`auto_register: true` も、`scan` CLI、`/monitor` 画面、キーを省いた REST 要求（定期スキャンを含む）では実際に有効になります。`/app` の Setup 画面では画面の値が使われます。YAML に書いたパスワードと webhook URL は平文で残るため、ファイルの権限に注意してください。アカウントは、なるべく `--accounts-file` で指定してください。
 
 対応欄の「UI」はダッシュボード、「serve」はサーバー起動オプション、「—」は直接対応する CLI/UI がないことを示します。
 
@@ -856,7 +856,7 @@ llm:
 | `auth.mfa_type` | str | `""` | `--mfa-type` / 認証・Cookie |
 | `auth.mfa_field` | str | `""` | `--mfa-field` / 認証・Cookie |
 
-平文パスワードを YAML に保存しないでください。ダッシュボードから送った秘匿フィールド（`auth_pass` だけでなくログインユーザー名 `auth_user`、Cookie、認証ヘッダ値など）は `scan_config.json` と WebSocket の `scan_started` で伏字化されます。追加アカウント（`accounts[]`）のユーザー名・パスワードや、シナリオ（flow）の入力値（ログイン欄のユーザー名・メールアドレス等を含む）も同じ基準で伏字化され、入力欄名・セレクタ・URL などの識別子は残ります。履歴や保存した `scan_config.json` からシナリオ（flow）を復元すると、資格情報の値は伏字のままなので再入力が必要です。そのため画面へは秘匿値を配信せず、認証欄が空のままスキャンを開始した場合はサーバー側の設定値（`config/wscan.yaml` など）が使われます。ユーザー名を変えたいときは画面の認証欄へ明示的に入力してください。設定ファイルの URL（プロキシ、ログイン URL、対象・巡回・除外 URL、LLM のベース URL など）が画面の初期値として入るのは `/monitor` だけです（`/app` の Setup はこれらの欄を設定値で埋めず、空のまま開始するとサーバー設定の URL は使いません）。初期値と workspace の移行プレビューでは、userinfo を除き、token・password・secret・key・sig・signature・code・auth・jwt・session・sid・pass・pw などの名前を持つ query・fragment の値を伏せます。userinfo の区切りが判断できない URL は全体を伏せます。初期値を書き換えずに開始すれば、サーバー側の設定値がそのまま使われます。伏せた URL の一部を書き換えて `<redacted>` が残ると開始を拒否するので、資格情報を含む URL 全体を入力し直してください。
+平文パスワードを YAML に保存しないでください。ダッシュボードから送った秘匿フィールド（`auth_pass` だけでなくログインユーザー名 `auth_user`、Cookie、認証ヘッダ値など）は `scan_config.json` と WebSocket の `scan_started` で伏字化されます。追加アカウント（`accounts[]`）のユーザー名・パスワードや、シナリオ（flow）の入力値（ログイン欄のユーザー名・メールアドレス等を含む）も同じ基準で伏字化され、入力欄名・セレクタ・URL などの識別子は残ります。履歴や保存した `scan_config.json` からシナリオ（flow）を復元すると、資格情報の値は伏字のままなので再入力が必要です。そのため画面へは秘匿値を配信せず、認証欄が空のままスキャンを開始した場合はサーバー側の設定値（`config/wscan.yaml` など）が使われます。ユーザー名を変えたいときは画面の認証欄へ明示的に入力してください。設定ファイルの URL が画面の初期値として入るのは `/monitor` だけで、対象の欄はプロキシ、ログイン URL、LLM のベース URL、除外 URL です（対象 URL と巡回 URL の欄には入りません。`/app` の Setup はこれらを設定値で埋めず、空のまま開始するとサーバー設定の URL は使いません）。初期値と workspace の移行プレビューでは、scheme・ホスト・ポート・パスだけを表示し、userinfo と query・fragment は中身に関係なく丸ごと `__redacted__` にします（例: `https://host/path?__redacted__`）。違う URL が同じ表示になる場合は `__redacted1__`、`__redacted2__` のように番号で区別します。authority の区切りが判断できない URL（パスや query に `@` があるものを含む）は全体を伏せます。初期値を書き換えずに開始すれば、サーバー側の設定値がそのまま使われます。伏せた URL の一部を書き換えるなどして、設定の値と一意に対応しない伏字が残ると開始を拒否するので、資格情報を含む URL 全体を入力し直してください。
 
 ### `features`
 
@@ -905,6 +905,22 @@ llm:
 | `output.dir` | str | `""` | `--output` |
 | `output.language` | str | `ja` | レポート言語 (`ja` / `en`)、CLI は `--report-lang` |
 | `output.payloads_file` | str | `""` | `--payloads` |
+
+### `accounts` / `notifications`
+
+| キー | 型 | 既定値 | 対応 CLI / UI |
+| --- | --- | --- | --- |
+| `accounts.auto_register` | bool | `false` | `--auto-register` / `/monitor`・`/app` の「アカウント自動登録」 |
+| `accounts.auto_register_count` | int | `2` | `--auto-register-count` / `/monitor`・`/app` の自動登録数 |
+| `accounts.list` | list[{username, password, role}] | `[]` | `--accounts`, `--accounts-file`（指定時は YAML の list を使わない） |
+| `notifications.webhook_url` | str | `""` | `--notify-webhook` / ポータルの通知設定 |
+| `notifications.min_severity` | enum | `high` | `--notify-severity` / ポータルの通知設定 |
+
+serve（ダッシュボード）では `accounts.list` を使わない。理由: 任意のログイン URL へ資格情報を送れてしまうため。定期スキャンと preflight も同じです。
+
+`auto_register` と `auto_register_count` の YAML の値が既定値として効くのは、`scan` CLI、`/monitor` 画面、キーを省いた REST 要求（定期スキャンを含む）です。`/app` の Setup 画面では、画面の値が使われます。
+
+通知は、ポータルで保存した値が無いときだけ YAML の値を使います。YAML に書いた URL を無効にするには、通知設定の `enabled: false` を使います。
 
 ## 8. LLM アーキテクチャ
 

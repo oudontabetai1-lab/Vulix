@@ -35,8 +35,8 @@ from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
 from wscan.url_scope import (
-    redact_config_urls, redact_event_data, restore_config_urls, split_config_url,
-    unrestored_config_url_keys, ws_origin_allowed,
+    apply_url_masks, redact_config_url, redact_config_urls, redact_event_data, restore_config_urls,
+    restored_url_masks, split_config_url, unrestored_config_url_keys, ws_origin_allowed,
 )
 from wscan.eta_estimator import EtaEstimator, EtaEstimate
 
@@ -404,6 +404,8 @@ class MonitorServer:
         # LLM config for auto-config HTTP endpoint (set by main.py after init)
         self.llm_cfg: dict = {}
         self.default_scan_cfg: dict = {}
+        # config/wscan.yaml の notifications（serve が設定。保存値が無いときだけ使う）。
+        self.notify_defaults: dict = {}
         # D: CI/CD REST API state
         self.api_scan_id: str = ""
         self._api_scan_status: str = "idle"
@@ -411,6 +413,8 @@ class MonitorServer:
         self._terminal_status_event_emitted = False
         self._scan_complete_event_emitted = False
         self._terminal_status_conflicts: list[dict] = []
+        # 実値へ戻した URL を出力から消す対応表（スキャンごとに serve が設定する）。
+        self.url_masks: tuple = ()
         self.api_findings: list[dict] = []   # emit_finding() で自動蓄積
         self.api_report_path: Optional[str] = None
         # 進捗のスナップショット（ポータルが /api/v1/scan/status でモニターを
@@ -541,11 +545,22 @@ class MonitorServer:
         self._login_fail.pop(ip, None)
 
     # ── Target scope (allow/deny) ─────────────────────────────────────
-    def _scope_error(self, url: str) -> Optional[str]:
+    @property
+    def api_findings(self) -> list:
+        return self._api_findings
+
+    @api_findings.setter
+    def api_findings(self, findings: list) -> None:
+        # engine が直接代入する経路があるので、イベント配信とは別にここでも伏せる。
+        self._api_findings = apply_url_masks(findings, self.url_masks)
+
+    def _scope_error(self, url: str, shown: str = "") -> Optional[str]:
         """対象URLが許可スコープ外なら理由文字列、許可内なら None。"""
         if target_in_scope(url, self.allowed_target_hosts, self.denied_target_hosts):
             return None
-        return f"対象ホストがスキャン許可スコープ外です: {_host_of(url) or url}"
+        # エラー文は伏せた後の値（*shown* は分割前の値を伏せたもの）からだけ組み立てる。
+        shown = shown or redact_config_url(str(url))
+        return f"対象ホストがスキャン許可スコープ外です: {_host_of(shown) or shown}"
 
     def _resolve_config_urls(self, config: dict) -> tuple[dict, Optional[str]]:
         """画面が伏せた URL を実値へ戻す。伏字が残るなら拒否理由も返す。"""
@@ -554,16 +569,9 @@ class MonitorServer:
         if not keys:
             return resolved, None
         return resolved, (
-            f"URL に伏字 <redacted> が残っています（{', '.join(keys)}）。"
+            f"URL に伏字 __redacted__ が残り、設定の値と一意に対応しません（{', '.join(keys)}）。"
             "伏せた URL を書き換える場合は、資格情報を含む URL 全体を入力し直してください。"
         )
-
-    def _restored_scope_error(self, submitted: dict, resolved: dict) -> Optional[str]:
-        """実値へ戻した設定をスコープ検査する。戻した値はエラー文に一切載せない。"""
-        err = self._config_scope_error(resolved)
-        if err and resolved != submitted:
-            return "対象ホストがスキャン許可スコープ外です（サーバー設定の URL を含むため詳細は表示しません）。"
-        return err
 
     def _config_scope_error(self, config: dict) -> Optional[str]:
         """スキャン設定に含まれる全ての対象URLをスコープ検査する。
@@ -576,12 +584,18 @@ class MonitorServer:
             return None
         config = config or {}
         urls: list = []
+        shown: dict = {}
         if config.get("url"):
             urls.append(config["url"])
         for key in ("target_urls", "access_urls"):
             v = config.get(key)
             if isinstance(v, str):
-                urls += [u.strip() for u in v.replace(",", "\n").splitlines() if u.strip()]
+                for line in v.splitlines():
+                    # カンマは URL の一部にもなるので、表示形は分割前の行から作る。
+                    for u in (part.strip() for part in line.split(",")):
+                        if u:
+                            urls.append(u)
+                            shown[u] = redact_config_url(line)
             elif isinstance(v, (list, tuple)):
                 urls += [str(u).strip() for u in v if str(u).strip()]
         if config.get("login_url"):
@@ -590,7 +604,7 @@ class MonitorServer:
         # in-scope の url を指定しつつ、フローで範囲外へ navigate する回避を防ぐ。
         urls += self._flow_nav_urls(config.get("flows"))
         for u in urls:
-            err = self._scope_error(u)
+            err = self._scope_error(u, shown.get(u, "") if isinstance(u, str) else "")
             if err:
                 return err
         return None
@@ -1000,7 +1014,10 @@ class MonitorServer:
                     "min_severity": n["min_severity"],
                     "notify_complete": n["notify_complete"],
                     "webhook_set": bool(n["webhook_url"]),
-                    "webhook_hint": self._mask_webhook_url(n["webhook_url"]),
+                    # config 由来の URL は一部の文字も出さない。
+                    "webhook_hint": "••••（config/wscan.yaml）" if n["webhook_from_config"]
+                                    else self._mask_webhook_url(n["webhook_url"]),
+                    "webhook_from_config": n["webhook_from_config"],
                 }
             })
 
@@ -1013,17 +1030,19 @@ class MonitorServer:
                 return JSONResponse({"error": "Invalid JSON"}, status_code=400)
             n = body.get("notifications") or {}
             cur = self._notify_settings()
+            # config 由来の値を保存ファイルへ複製しないよう、維持するのは保存値だけ。
+            settings = self._load_settings()
+            saved = settings.get("notifications") or {}
             new_url = n.get("webhook_url", None)
             if new_url is None:
-                new_url = cur["webhook_url"]  # 未指定 → 既存維持
+                new_url = saved.get("webhook_url", "") or ""  # 未指定 → 既存維持
             new_url = str(new_url).strip()
-            min_sev = str(n.get("min_severity", cur["min_severity"]) or "high")
-            if min_sev not in ("critical", "high", "medium", "low"):
+            min_sev = n.get("min_severity") or saved.get("min_severity")
+            if min_sev and min_sev not in ("critical", "high", "medium", "low"):
                 min_sev = "high"
-            settings = self._load_settings()
             settings["notifications"] = {
                 "webhook_url": new_url,
-                "min_severity": min_sev,
+                **({"min_severity": min_sev} if min_sev else {}),
                 "notify_complete": bool(n.get("notify_complete", cur["notify_complete"])),
                 "enabled": bool(n.get("enabled", cur["enabled"])),
             }
@@ -1673,7 +1692,7 @@ class MonitorServer:
                 return JSONResponse(
                     {"error": url_err, "reason_code": "redacted_url"}, status_code=400
                 )
-            scope_err = self._restored_scope_error(config, resolved)
+            scope_err = self._config_scope_error(resolved)
             if scope_err:
                 return JSONResponse({"error": scope_err}, status_code=403)
 
@@ -2038,10 +2057,14 @@ class MonitorServer:
                         "totp_algorithm", body.get("mfa_totp_algorithm", "SHA1")
                     ),
                 )
+                status = apply_url_masks(status, restored_url_masks(body, resolved))
                 await self.emit("manual_crawl_status", status)
                 return JSONResponse(status)
             except Exception as exc:
-                return JSONResponse({"error": str(exc)}, status_code=500)
+                return JSONResponse(
+                    {"error": apply_url_masks(str(exc), restored_url_masks(body, resolved))},
+                    status_code=500,
+                )
 
         @app.post("/api/v1/manual-crawl/mfa-selector")
         async def api_manual_crawl_mfa_selector(request: Request):
@@ -2409,7 +2432,9 @@ class MonitorServer:
                     status_code=400,
                 )
 
+            submitted = config
             config, url_err = self._resolve_config_urls(config)
+            masks = restored_url_masks(submitted, config)
             if url_err:
                 return JSONResponse({"error": url_err}, status_code=400)
             raw_checks = config.get("checks")
@@ -2477,10 +2502,11 @@ class MonitorServer:
                     )
                 except Exception as exc:
                     return JSONResponse(
-                        {"error": f"preflight execution failed: {exc}"}, status_code=500
+                        {"error": apply_url_masks(f"preflight execution failed: {exc}", masks)},
+                        status_code=500,
                     )
 
-            return JSONResponse(report)
+            return JSONResponse(apply_url_masks(report, masks))
 
         @app.get("/api/v1/scans/{scan_id}/crawl-graph")
         async def api_scans_crawl_graph(scan_id: str):
@@ -3703,7 +3729,7 @@ class MonitorServer:
                 "ts": datetime.datetime.now().isoformat(timespec="seconds"),
                 "ip": ip or "",
                 "action": action,
-                "detail": redact_event_data(str(detail))[:300],
+                "detail": redact_event_data(apply_url_masks(str(detail), self.url_masks))[:300],
             }
             with open(self._audit_path(), "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -3853,9 +3879,14 @@ class MonitorServer:
 
     def _notify_settings(self) -> dict:
         n = (self._load_settings().get("notifications") or {})
+        saved_url = str(n.get("webhook_url", "") or "")
+        config_url = str(self.notify_defaults.get("webhook_url", "") or "")
         return {
-            "webhook_url": str(n.get("webhook_url", "") or ""),
-            "min_severity": str(n.get("min_severity", "high") or "high"),
+            "webhook_url": saved_url or config_url,
+            "webhook_from_config": bool(config_url and not saved_url),
+            "min_severity": str(
+                n.get("min_severity") or self.notify_defaults.get("min_severity") or "high"
+            ),
             "notify_complete": bool(n.get("notify_complete", True)),
             "enabled": bool(n.get("enabled", True)),
         }
@@ -4189,7 +4220,7 @@ class MonitorServer:
                 except RuntimeError:
                     pass
                 return
-            scope_err = self._restored_scope_error(cfg, resolved)
+            scope_err = self._config_scope_error(resolved)
             if scope_err:
                 try:
                     asyncio.get_running_loop().create_task(
@@ -4487,7 +4518,7 @@ class MonitorServer:
         """Send an event to all connected monitoring clients."""
         # 全イベントの単一の入口。履歴・WS 配信・派生状態（scan_gaps 等）に入る前に、設定済み資格情報の
         # 値を伏せる（ディスク出力と同じ値ベース redaction。画像は素通し）。
-        event_data = redact_event_data(data or {})
+        event_data = redact_event_data(apply_url_masks(data or {}, self.url_masks))
         # 明確に別スキャン/別実行に属する遅着イベントは、サーバー側スキャン記録から元 Assessment を解決して
         # 隔離記録し、実行中スキャンの状態・履歴・WS 配信を変更しない（解決不能時は unbound として保持する）。
         # 空の current_scan_id や暫定 ID 等の曖昧なイベントは通常経路へそのまま流す。
