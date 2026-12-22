@@ -3973,7 +3973,10 @@ async def run_serve(args):
         Unlike the legacy one-shot flow, this never shuts the server down —
         the dashboard stays up so the operator can launch the next scan.
         """
+        from wscan.url_scope import restore_config_urls
         url = cfg.get("url", "").strip()
+        # 画面が伏せて送り返した URL はここで実値に戻す。配信・保存には submitted を使う。
+        submitted, cfg = cfg, restore_config_urls(cfg, monitor.default_scan_cfg)
         args._scan_terminal_status = None
         if not url:
             args._scan_terminal_status = "failed"
@@ -4039,7 +4042,7 @@ async def run_serve(args):
         # Bearer/TOTP/ヘッダ等の秘匿値を伏字化する（エンジンへはフルの cfg を
         # 別経路で渡すので機能には影響しない）。資格情報の値はエンジン構築前に
         # 値ベース redaction へ登録し、他のイベントと同じ経路で伏せる。
-        await emit_scan_started(monitor, cfg)
+        await emit_scan_started(monitor, submitted)
 
         from wscan.timeout_validation import validate_scan_timeouts
         try:
@@ -4582,7 +4585,7 @@ async def run_serve(args):
                 snapshot_path.write_text(
                     _json.dumps(
                         scan_config_snapshot(
-                            cfg,
+                            submitted,
                             _dt.datetime.now().isoformat(timespec="seconds"),
                         ),
                         ensure_ascii=False,

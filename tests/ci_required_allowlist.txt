@@ -81,3 +81,5 @@ tests/test_sasori_control_proxy.py # pure unit and loopback proxy tests for Saso
 tests/test_sasori_exploration_method.py # pure unit and headless node UI contract tests for sasori_crawler exploration method
 tests/test_sasori_provider.py # pure unit tests for CrawlerProvider / SasoriProvider availability, loopback gate, and completeness
 tests/test_ui_workspace_ux.py # synthetic workspace UX and state contract tests (no browser, no network, no scan)
+tests/test_secret_exposure.py # secret hint and /api/config/defaults URL redaction tests (TestClient only; no server, browser, network or scan)
+tests/test_ui_setup_scope_toggles.py # UIHarness headless /app Setup scope/TLS checkbox payload tests with mocked WebSocket (loopback only, no scan)

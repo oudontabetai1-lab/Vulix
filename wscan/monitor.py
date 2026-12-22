@@ -34,7 +34,9 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
-from wscan.url_scope import redact_event_data, ws_origin_allowed
+from wscan.url_scope import (
+    redact_config_urls, redact_event_data, restore_config_urls, ws_origin_allowed,
+)
 from wscan.eta_estimator import EtaEstimator, EtaEstimate
 
 
@@ -979,7 +981,7 @@ class MonitorServer:
                     "min_severity": n["min_severity"],
                     "notify_complete": n["notify_complete"],
                     "webhook_set": bool(n["webhook_url"]),
-                    "webhook_hint": self._mask_secret(n["webhook_url"]),
+                    "webhook_hint": self._mask_webhook_url(n["webhook_url"]),
                 }
             })
 
@@ -1447,7 +1449,8 @@ class MonitorServer:
                 payload["llm_effective_roles"] = pub["roles"]
                 if pub["warnings"]:
                     payload["llm_profile_warnings"] = pub["warnings"]
-            return JSONResponse(payload)
+            # default_scan_cfg はサーバー内で実値を使うため、応答でだけ URL の資格情報を伏せる。
+            return JSONResponse(redact_config_urls(payload))
 
         @app.get("/api/crawler-providers")
         @app.get("/api/v1/crawler-providers")
@@ -1968,7 +1971,7 @@ class MonitorServer:
                 return JSONResponse({"error": scope_err}, status_code=403)
             output_path = (body.get("output_path") or "flows/manual_crawl.json").strip()
             headless = bool(body.get("headless", False))
-            proxy = (body.get("proxy") or "").strip()
+            proxy = (restore_config_urls(body, self.default_scan_cfg).get("proxy") or "").strip()
             # stream=True … サーバ上のヘッドレス Chromium を画面配信し、
             # ダッシュボードから座標入力で遠隔操作するモード。
             stream = bool(body.get("stream", False))
@@ -2373,6 +2376,7 @@ class MonitorServer:
                     status_code=400,
                 )
 
+            config = restore_config_urls(config, self.default_scan_cfg)
             raw_checks = config.get("checks")
             if isinstance(raw_checks, list):
                 checks = [str(c) for c in raw_checks if isinstance(c, str)]
@@ -3763,6 +3767,7 @@ class MonitorServer:
         """
         from wscan import llm_endpoint, llm_privacy
         srv = self.default_scan_cfg or {}
+        body = restore_config_urls(body, srv)
         rank = {"disabled": 0, "local_only": 1, "external_explicit": 2}
         srv_mode = str(srv.get("llm_send_policy") or "local_only").strip()
         mode_rank = rank.get(srv_mode, 0)  # 不正なサーバー設定は disabled（fail closed）
@@ -3822,10 +3827,20 @@ class MonitorServer:
 
     @staticmethod
     def _mask_secret(s: str) -> str:
-        s = s or ""
-        if len(s) <= 8:
-            return "••••" if s else ""
-        return s[:8] + "…" + s[-4:]
+        """秘密値は長さも中身も返さず、設定の有無だけを固定の伏字で示す。"""
+        return "••••••••" if s else ""
+
+    @classmethod
+    def _mask_webhook_url(cls, url: str) -> str:
+        """Webhook URL は scheme と host だけ示す（userinfo・path・query はトークンになり得る）。"""
+        try:
+            parts = urlparse(url or "")
+            host = parts.netloc.rpartition("@")[2]
+        except ValueError:
+            host = ""
+        if not host or not parts.scheme:
+            return cls._mask_secret(url)
+        return f"{parts.scheme}://{host}/…"
 
     async def send_scan_complete_notification(self) -> None:
         """ポータルで設定された Webhook へ終端状態通知を送る（serve モード）。"""

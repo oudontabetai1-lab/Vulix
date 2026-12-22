@@ -1,8 +1,10 @@
 import asyncio
+import json
 import sys
 from unittest.mock import MagicMock
 import pytest
 import uvicorn
+from fastapi.testclient import TestClient
 import main
 from wscan.monitor import MonitorServer
 
@@ -238,3 +240,74 @@ def test_non_hybrid_serve_submission_constructs_scan_engine(tmp_path, monkeypatc
     assert len(captured_kwargs) == 1
     assert captured_kwargs[0]["handoff_cookies"] == []
     assert captured_kwargs[0]["seed_urls"] is None
+
+
+def test_serve_restores_redacted_form_urls_and_broadcasts_redacted(tmp_path, monkeypatch):
+    """画面が伏字の URL を送り返しても、engine は実値・配信は伏せた値を受ける。"""
+    url_cfg = {
+        "proxy": "http://puser:Pr0xyPw9@proxy.test:8080",
+        "login_url": "http://app.test/login?token=LoginTok99",
+        "target_urls": ["http://tuser:TgtPw555@app.test/", "http://app.test/b#access_token=FragTok1"],
+    }
+    secrets = ("Pr0xyPw9", "LoginTok99", "TgtPw555", "FragTok1", "puser", "tuser")
+    captured, events = [], []
+    done = asyncio.Event()
+    server_ref = []
+
+    class FakeServer:
+        should_exit = False
+
+        def __init__(self, config):
+            server_ref.append(self)
+
+        async def serve(self):
+            await done.wait()
+            self.should_exit = True
+
+    submitted = False
+
+    async def awaiting(monitor):
+        nonlocal submitted
+        if not submitted:
+            submitted = True
+            form = TestClient(monitor.app).get("/api/config/defaults").json()
+            monitor.scan_request_data = {
+                "url": "http://app.test/", "llm": "none",
+                **{k: form[k] for k in ("proxy", "login_url")},
+                "target_urls": form["target_urls"].split("\n"),
+            }
+            monitor.scan_request_event.set()
+
+    async def scan_started(monitor, config):
+        events.append(config)
+
+    class FakeScanEngine:
+        def __init__(self, **kwargs):
+            captured.append(kwargs)
+            self.output_dir = tmp_path
+
+        def _terminal_status(self):
+            return "done"
+
+        async def run(self):
+            server_ref[0].should_exit = True
+            done.set()
+
+    monkeypatch.setattr(uvicorn, "Server", FakeServer)
+    monkeypatch.setattr(MonitorServer, "emit_awaiting_config", awaiting)
+    monkeypatch.setattr(MonitorServer, "emit_scan_started", scan_started)
+    monkeypatch.setattr(MonitorServer, "prune_old_scans", lambda _: [])
+    monkeypatch.setattr(MonitorServer, "trigger_due_schedules", lambda _: None)
+    monkeypatch.setattr("wscan.engine.ScanEngine", FakeScanEngine)
+    monkeypatch.setattr(main.webbrowser, "open", lambda _: None)
+    monkeypatch.setattr(main, "_CFG", {**url_cfg, "report_lang": "ja", "llm_provider": "none"})
+    monkeypatch.setattr(sys, "argv", ["main.py", "serve", "--host", "127.0.0.1", "--port", "19879"])
+
+    asyncio.run(asyncio.wait_for(main.run_serve(main.parse_args()), timeout=5))
+
+    assert captured[0]["proxy"] == url_cfg["proxy"]
+    assert captured[0]["login_url"] == url_cfg["login_url"]
+    assert captured[0]["target_urls"] == url_cfg["target_urls"]
+    published = json.dumps(events) + (tmp_path / "scan_config.json").read_text(encoding="utf-8")
+    for secret in secrets:
+        assert secret not in published

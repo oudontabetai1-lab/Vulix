@@ -595,3 +595,64 @@ def redact_url(url, *, drop_userinfo: bool = False):
         base, _, frag = result.partition("#")
         result = f"{base}#{redact_kv_values(frag)}"
     return result
+
+
+# フォーム既定値（``/api/config/defaults``）に載る URL 型の設定キー。
+CONFIG_URL_KEYS = ("proxy", "login_url", "openai_base_url", "target_urls",
+                   "access_urls", "exclude_urls", "allowed_llm_endpoints")
+
+
+def redact_config_url(url):
+    """既定値応答用。userinfo を除去し、機微な query/fragment 値を伏せる。``host:port`` 形も扱う。"""
+    if not isinstance(url, str) or not url:
+        return url
+    if "://" in url:
+        return redact_url(url, drop_userinfo=True)
+    return redact_url("http://" + url, drop_userinfo=True)[len("http://"):]
+
+
+def _config_url_lines(value) -> list:
+    """設定値（改行区切りの文字列か list）を URL の list にする。"""
+    items = value.split("\n") if isinstance(value, str) else value if isinstance(value, (list, tuple)) else []
+    return [str(item).strip() for item in items]
+
+
+def redact_config_urls(cfg: dict) -> dict:
+    """URL 型の設定値だけ伏せた浅いコピーを返す（形は str / list のまま）。"""
+    out = dict(cfg or {})
+    for key in CONFIG_URL_KEYS:
+        value = out.get(key)
+        if isinstance(value, str):
+            out[key] = "\n".join(redact_config_url(line) for line in value.split("\n"))
+        elif isinstance(value, (list, tuple)):
+            out[key] = [redact_config_url(item) for item in value]
+    return out
+
+
+def restore_config_urls(cfg: dict, configured: dict) -> dict:
+    """画面が伏せた URL をそのまま送り返したら、サーバー側の実値へ戻す（浅いコピー）。
+
+    伏せた形と一致する URL だけを戻す。利用者が書き換えた値と空欄はそのまま使う。
+    """
+    out = dict(cfg or {})
+    for key in CONFIG_URL_KEYS:
+        value = out.get(key)
+        originals: dict = {}
+        for url in _config_url_lines((configured or {}).get(key)):
+            if url:
+                originals.setdefault(redact_config_url(url), []).append(url)
+        if not originals or not isinstance(value, (str, list, tuple)):
+            continue
+
+        def restore(item):
+            queue = originals.get(item.strip()) if isinstance(item, str) else None
+            if not queue:
+                return item
+            # 伏せると同じ形になる URL が複数ある場合は、設定の順に割り当てる。
+            return queue.pop(0) if len(queue) > 1 else queue[0]
+
+        if isinstance(value, str):
+            out[key] = "\n".join(restore(line) for line in value.split("\n"))
+        else:
+            out[key] = [restore(item) for item in value]
+    return out
