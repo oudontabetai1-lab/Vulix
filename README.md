@@ -44,6 +44,7 @@ Vulix のモジュール入口では `python -m vulix explore URL` を `scan` �
 | [ダッシュボード利用ガイド](docs/dashboard_usage_ja.md) | 画面操作をスクリーンショット付きで説明 |
 | [探索専用・Advisor・共通ワークスペース 導入・運用ガイド](docs/exploration-and-advisor-guide_ja.md) | 権限境界、探索 4 方式、常時受動観測、LLM ポリシー・予算、旧モード互換移行、ローカル fixture 検証 |
 | [探索専用プロファイルと権限境界 ADR](docs/exploration-permission-boundary-adr.md) | `exploration_only` / `advisor` の権限マトリクスと fail-closed 設計 |
+| [OWASP Sasori 統合 ADR](docs/sasori-integration-adr.md) | 決定論的 Browser Crawler としての Sasori 統合設計（実行形態・データ契約・障害/権限境界） |
 | [Advisor カード](docs/advisor-cards.md) / [検査メモリ API](docs/assessment-memory.md) | 証跡ベースの提案カードと Project > Assessment > Scan 単位の検査メモリ |
 | [UI アーキテクチャ](docs/ui_architecture_ja.md) | /app シェルのモジュール構造、API/WebSocket契約、設定優先順位 |
 | [Evidence completion](docs/evidence-completion.md) | 通常スキャンでの証拠完了状態と計測範囲 |
