@@ -244,6 +244,8 @@ FIELDS = (
     _field('toggles.enable_sitemap_crawl', 'toggles.enable_sitemap_crawl', True),
     _field('toggles.spa_crawl', 'toggles.spa_crawl', False),
     _field('toggles.auto_spa_crawl', 'toggles.auto_spa_crawl', True),
+    _field('toggles.sasori_crawl', 'Sasori ブラウザクロール', False),
+    _field('toggles.sasori_required', 'Sasori 必須（失敗時フォールバックしない）', False),
     _field('toggles.interactive_crawl_review', 'toggles.interactive_crawl_review', False),
     _field('toggles.passive_observation', '常時受動観測', False),
     _field('toggles.ctf_mode', 'toggles.ctf_mode', False),

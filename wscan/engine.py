@@ -1056,6 +1056,10 @@ class ScanEngine:
         # ①: SPA crawl enhancement
         spa_crawl: bool = False,
         auto_spa_crawl: bool = True,
+        # OWASP Sasori Provider（既定 off・Phase 2 は loopback 限定）
+        sasori_crawl: bool = False,
+        sasori_required: bool = False,
+        sasori_dir: str = "",
         # 常時受動観測（既定 false / fail closed）
         passive_observation: bool | dict = False,
         # ハイブリッドモード: Agent偵察で発見したURLをクロールのシードに使う
@@ -1171,6 +1175,10 @@ class ScanEngine:
         # ①: SPA crawl
         self.spa_crawl = spa_crawl
         self.auto_spa_crawl = auto_spa_crawl
+        self.sasori_crawl = bool(sasori_crawl)
+        self.sasori_required = bool(sasori_required)
+        self.sasori_dir = str(sasori_dir or "").strip()
+        self.sasori_last_result = None
         self.passive_observation = passive_observation
         self.observation_pipeline = None
         self.detected_spa = None
@@ -4621,8 +4629,40 @@ class ScanEngine:
             pass
         return urls
 
+    async def _run_sasori_provider_phase2(self):
+        """Sasori Provider の Phase 2 ライフサイクル実行と障害・フォールバック記録。"""
+        from wscan.crawler_provider import CrawlerProviderState, record_provider_notes
+        from wscan.intervention import AbortScan
+        from wscan.sasori_provider import SasoriProvider, resolve_sasori_dir
+
+        resolved_dir = resolve_sasori_dir({"sasori_dir": self.sasori_dir})
+        provider = SasoriProvider(
+            feature_enabled=self.sasori_crawl,
+            sasori_dir=resolved_dir,
+            sasori_required=self.sasori_required,
+            controller=self.controller,
+        )
+        result = await provider.run(
+            self.target_url,
+            max_depth=self.depth,
+            headless=self.headless,
+        )
+        self.sasori_last_result = result
+        record_provider_notes(self, result.notes)
+        if result.state == CrawlerProviderState.CANCELLED:
+            raise AbortScan(f"Sasori crawl cancelled: {result.reason or 'scan_aborted'}")
+        if self.sasori_required and result.state in (
+            CrawlerProviderState.UNAVAILABLE,
+            CrawlerProviderState.FAILED,
+        ):
+            self._execution_failed = True
+            raise AbortScan(f"Sasori required but unavailable/failed: {result.reason}")
+        return result
+
     async def _phase_crawl(self) -> list:
         """BFS crawl — navigate every reachable page, collect forms/HTML. No payloads."""
+        if self.sasori_crawl:
+            await self._run_sasori_provider_phase2()
         # main browser の coverage origin は run() の browser.init 直後に設定済み。
         console.print(Rule("[bold blue] Phase 1 / 4  ·  Crawl [/bold blue]", style="blue"))
         console.print(f"  Target: [cyan]{self.target_url}[/cyan]  depth={self.depth}")

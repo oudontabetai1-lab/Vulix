@@ -198,6 +198,8 @@ AI設定生成の説明文は、設定済み資格情報や password/token/Cooki
 
 機能フラグの「SPA自動有効化（検出時）」は既定 ON です。初回ページに Angular / React / Next.js / Vue / Nuxt の固有マーカーがある場合だけ「SPA クロール」を自動で有効化し、通常層の確実性を保つため一般的なページ構成だけでは有効化しません。CLI の opt-out は `--no-auto-spa` です。「SPA クロール (React/Vue/Angular)」を明示的に ON にした場合は自動判定の設定より優先されます。
 
+「Sasori ブラウザクロール」（`features.sasori_crawl`・既定 OFF）と「Sasori 必須（フォールバックなし）」（`browser.sasori_required`・既定 OFF）は任意の OWASP Sasori Provider 用トグルです。ダッシュボードには利用可否（`available` / `unavailable`）と理由コードのみ表示し、導入先パス（`browser.sasori_dir` / `WSCAN_SASORI_DIR`）はオペレーター専用設定として YAML/環境変数からのみ読み込みます。
+
 「状態変更プローブ許可」トグル（`allow_state_changing_probes`）は既定 OFF です。有効にすると、垂直・水平権限昇格検査における POST/PUT/PATCH 等のメソッド改ざんプローブや、SPA 自動クロール時のクリック探索および観測非GET body の注入再送を許可します。対象サーバの状態を変更する可能性があるため、変更を加えても安全なステージングやテスト環境などの検証環境に限定して有効化してください。CLI のオプションは `--allow-state-changing-probes` です。
 
 ![機能フラグタブ: 状態変更プローブ許可トグル](images/dashboard-features-tab.png)

@@ -96,6 +96,15 @@ browser:
   # DevTools ポートを開く明示 opt-in。共有ホスト/サーバでは使用しないでください。
   popup_header_intercept: false
 
+  # OWASP Sasori クローラ連携（既定 off・任意）。
+  # sasori_required=true のとき、利用不可・実行中クラッシュ・タイムアウト時は既存 BFS へ
+  # フォールバックせず中断扱いにする（既定 false＝既存 BFS へフォールバック）。
+  sasori_required: false
+
+  # Sasori ビルド済みディレクトリ（オペレーター専用。ダッシュボード/REST/WS からは設定不可）。
+  # 環境変数 WSCAN_SASORI_DIR が優先される。空欄＝未導入（unavailable）。
+  sasori_dir: ""
+
 # ──────────────────────────────────────────────────────────
 # LLM 設定
 # ──────────────────────────────────────────────────────────
@@ -375,6 +384,9 @@ features:
   # 探索専用 / Advisor プロファイルの権限境界を有効化（既定: false、opt-in）。
   # 無効または未設定のまま exploration_only / advisor を要求すると安全側に拒否される。
   exploration_only_profile: false
+
+  # OWASP Sasori 決定論的ブラウザクローラ Provider（既定: false、Phase 2 は loopback 限定）。
+  sasori_crawl: false
 
   # 以下は CLI フラグで制御する運用機能（設定ファイルでは管理しない）:
   #   --api-spec FILE            API ファースト検査（OpenAPI/Swagger/Postman 取り込み）

@@ -433,6 +433,8 @@
     'toggles.enable_sitemap_crawl': 'crawl',
     'toggles.spa_crawl': 'crawl',
     'toggles.auto_spa_crawl': 'crawl',
+    'toggles.sasori_crawl': 'crawl',
+    'toggles.sasori_required': 'crawl',
     'toggles.interactive_crawl_review': 'crawl',
     'toggles.passive_observation': 'crawl',
 
@@ -542,7 +544,8 @@
     'request_delay', 'navigation_retries', 'target_urls', 'access_urls',
     'exclude_urls', 'exclude_fields', 'manual_crawl_file', 'proxy_export_file',
     'toggles.enable_sitemap_crawl', 'toggles.spa_crawl',
-    'toggles.auto_spa_crawl', 'toggles.interactive_crawl_review',
+    'toggles.auto_spa_crawl', 'toggles.sasori_crawl', 'toggles.sasori_required',
+    'toggles.interactive_crawl_review',
     'toggles.passive_observation',
 
     // Checks tab advanced
@@ -1105,6 +1108,8 @@
         allow_state_changing_probes: Boolean(toggles.allow_state_changing_probes),
         spa_crawl: Boolean(toggles.spa_crawl),
         auto_spa_crawl: Boolean(toggles.auto_spa_crawl),
+        sasori_crawl: Boolean(toggles.sasori_crawl),
+        sasori_required: Boolean(toggles.sasori_required),
         passive_observation: Boolean(toggles.passive_observation),
         enable_sitemap_crawl: Boolean(toggles.enable_sitemap_crawl),
         proxy: getVal('cfgProxy').trim(),
@@ -1199,6 +1204,8 @@
       allow_state_changing_probes: Boolean(toggles.allow_state_changing_probes),
       spa_crawl: Boolean(toggles.spa_crawl),
       auto_spa_crawl: Boolean(toggles.auto_spa_crawl),
+      sasori_crawl: Boolean(toggles.sasori_crawl),
+      sasori_required: Boolean(toggles.sasori_required),
       fast_mode: Boolean(toggles.fast_mode),
       max_payloads: parseIntOrDefault(getVal('cfgMaxPayloads'), 0),
       ...buildLlmRetryField(getVal),

@@ -2040,10 +2040,13 @@ body { padding-left: 212px; }
           <div class="cfg-toggle on" id="tog-enable_sitemap_crawl" onclick="toggleCfg('enable_sitemap_crawl')">サイトマップ/robots.txtクロール</div>
           <div class="cfg-toggle off" id="tog-spa_crawl" onclick="toggleCfg('spa_crawl')">SPA クロール (React/Vue/Angular)</div>
           <div class="cfg-toggle on" id="tog-auto_spa_crawl" onclick="toggleCfg('auto_spa_crawl')">SPA自動有効化（検出時）</div>
+          <div class="cfg-toggle off" id="tog-sasori_crawl" onclick="toggleCfg('sasori_crawl')" title="OWASP Sasori 決定論的ブラウザクローラ Provider を有効化（既定 OFF・Phase 2 は loopback 限定）">Sasori ブラウザクロール</div>
+          <div class="cfg-toggle off" id="tog-sasori_required" onclick="toggleCfg('sasori_required')" title="Sasori 利用不可・クラッシュ・タイムアウト時に既存 BFS へフォールバックせず中断扱いにする">Sasori 必須（フォールバックなし）</div>
           <div class="cfg-toggle off" id="tog-interactive_crawl_review" onclick="toggleCfg('interactive_crawl_review')" title="巡回完了後に画面一覧を確認し、再巡回・手動巡回追加を選べる">🔍 巡回レビュー (検査前に画面確認)</div>
           <div class="cfg-toggle off" id="tog-passive_observation" onclick="toggleCfg('passive_observation')" title="明示スコープの通信・手動ブラウザ操作を共通 Envelope で常時受動観測（既定 OFF・再送なし）">常時受動観測 (Passive Observation)</div>
           <div class="cfg-toggle off" id="tog-allow_state_changing_probes" onclick="toggleCfg('allow_state_changing_probes')" title="権限昇格やSPA等でPOST/PUT/PATCH等の状態変更を伴うプローブを許可（検証環境専用）">状態変更プローブ許可</div>
         </div>
+        <div class="cfg-field-hint" id="sasoriProviderStatus" style="margin-top:8px">Sasori Provider: unavailable (feature_disabled)</div>
         <div class="cfg-field" style="margin-top:16px;max-width:420px">
           <label>状態変更プロファイル</label>
           <select id="cfgStateProfile">
@@ -3622,6 +3625,8 @@ const cfgToggles = {
   interactive_plan: false,
   spa_crawl: false,
   auto_spa_crawl: true,
+  sasori_crawl: false,
+  sasori_required: false,
   fast_mode: false,
   tls_verify: false,
   auto_register: false,
@@ -4511,6 +4516,8 @@ function submitScanConfig() {
     allow_state_changing_probes: cfgToggles.allow_state_changing_probes,
     spa_crawl:    cfgToggles.spa_crawl,
     auto_spa_crawl: cfgToggles.auto_spa_crawl,
+    sasori_crawl: Boolean(cfgToggles.sasori_crawl),
+    sasori_required: Boolean(cfgToggles.sasori_required),
     fast_mode:    cfgToggles.fast_mode,
     max_payloads: parseInt(document.getElementById('cfgMaxPayloads').value) || 0,
     request_delay: parseFloat(document.getElementById('cfgDelay').value) || 0,
@@ -5200,6 +5207,21 @@ async function loadDefaultConfigFromServer() {
       Object.entries(cfg.toggles).forEach(([key, val]) => {
         if (key in cfgToggles) setCfgToggle(key, val);
       });
+    }
+    const sasoriEl = document.getElementById('sasoriProviderStatus');
+    if (sasoriEl) {
+      try {
+        const provResp = await fetch('/api/crawler-providers');
+        if (provResp.ok) {
+          const provData = await provResp.json();
+          const sasoriInfo = provData && provData.providers && provData.providers.sasori;
+          if (sasoriInfo) {
+            const st = sasoriInfo.status || (sasoriInfo.available ? 'available' : 'unavailable');
+            const reason = sasoriInfo.reason ? ' (' + sasoriInfo.reason + ')' : '';
+            sasoriEl.textContent = 'Sasori Provider: ' + st + reason;
+          }
+        }
+      } catch(_e) {}
     }
   } catch(e) {}
 }
@@ -7771,6 +7793,8 @@ function submitHybridScan() {
     allow_state_changing_probes: Boolean(cfgToggles.allow_state_changing_probes),
     spa_crawl: Boolean(cfgToggles.spa_crawl),
     auto_spa_crawl: Boolean(cfgToggles.auto_spa_crawl),
+    sasori_crawl: Boolean(cfgToggles.sasori_crawl),
+    sasori_required: Boolean(cfgToggles.sasori_required),
     passive_observation: Boolean(cfgToggles.passive_observation),
     enable_sitemap_crawl: Boolean(cfgToggles.enable_sitemap_crawl),
     proxy: (document.getElementById('cfgProxy')?.value || '').trim(),

@@ -1449,6 +1449,27 @@ class MonitorServer:
                     payload["llm_profile_warnings"] = pub["warnings"]
             return JSONResponse(payload)
 
+        @app.get("/api/crawler-providers")
+        @app.get("/api/v1/crawler-providers")
+        async def api_crawler_providers():
+            """Return public availability and reason codes for crawler providers (no local paths)."""
+            from wscan.crawler_provider import BuiltinCrawlerProvider
+            from wscan.sasori_provider import check_sasori_availability, resolve_sasori_dir
+            toggles = (self.default_scan_cfg.get("toggles") or {}) if isinstance(self.default_scan_cfg, dict) else {}
+            sasori_avail = check_sasori_availability(
+                feature_enabled=bool(toggles.get("sasori_crawl", False)),
+                sasori_dir=resolve_sasori_dir(getattr(self, "_sasori_operator_cfg", None)),
+            )
+            return JSONResponse({
+                "providers": {
+                    "playwright_bfs": BuiltinCrawlerProvider().check_availability().to_public_dict(),
+                    "sasori": sasori_avail.to_public_dict(),
+                },
+                "feature_flag": "features.sasori_crawl",
+                "feature_enabled": bool(toggles.get("sasori_crawl", False)),
+                "sasori_required": bool(toggles.get("sasori_required", False)),
+            })
+
         @app.get("/api/v1/settings/schema")
         async def api_settings_schema(schema_version: Optional[str] = None):
             """既存設定 API と独立した読取専用の設定宣言。"""
