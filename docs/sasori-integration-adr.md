@@ -4,7 +4,7 @@
 
 Proposed（設計・上流検証段 / Phase 1）
 
-- **承認条件**: 本 ADR の合意をもって Phase 2（Provider 骨格・モック/loopback 検証）へ進む。実ターゲットに対する Sasori 起動の解禁は Phase 3a（ローカル制御プロキシによる `runtime_scope_decision`・メソッド遮断の実装と検証）完了を前提とする。
+- **承認条件**: 本 ADR の合意をもって Phase 2（Provider 骨格・モック/loopback 検証）へ進む。実ターゲットに対する Sasori 起動の解禁は Phase 3a（最小の第 1 層 `includeRegexes` 生成・ローカル制御プロキシによる `runtime_scope_decision` とメソッド遮断・`ScanEngine` 境界の攻撃フェーズ拒否ガードの実装と検証）完了を前提とする。
 - **却下・撤回時の戻し先**: 既存の Playwright BFS クローラ（`wscan/engine.py` の `ScanEngine._phase_crawl` および `wscan/browser.py` の `BrowserManager`）をそのまま維持する。
 
 ## Context
@@ -134,9 +134,10 @@ Vulix 側の既存データ契約は以下を正典とする:
 | 障害事象 | 検知手段 | Vulix の振る舞い | 完了状態・記録（`determine_completeness` 準拠） |
 | --- | --- | --- | --- |
 | **Sasori 未導入 / サービス起動失敗 / `/health` 失敗** | 起動前チェック・ヘルスチェック | Sasori Provider を `unavailable` と判定。フォールバック許可設定なら既存 Playwright BFS（`ScanEngine._phase_crawl`）へフォールバック。Sasori 必須指定なら fail-closed で開始拒否。 | `wave_errors` に未実行理由（例: `sasori_unavailable`）を記録。フォールバック時は使用プロバイダが既存 BFS である旨を明示。 |
+| **非互換版 / 互換確認失敗（`unsupported_version`）** | 起動時の互換確認（ビルド時記録 SHA の欠如、固定値 `bfaba964b589ec8143b2ee1954fdd8aa307c48dd` との不一致、または補助確認で `bfaba96` 固有キー `skipKnownLinks` が拒否された場合） | いずれかに該当した場合は fail-closed で `unsupported_version` と判定し Provider を `unavailable` 扱いとする。フォールバック許可設定なら既存 Playwright BFS へフォールバック、Sasori 必須指定なら開始拒否。 | `wave_errors` に `unsupported_version` を記録（偽の `complete` を出さず、フォールバック時は既存 BFS 使用を明示）。 |
 | **実行中クラッシュ / 接続断 / `status="failed"`** | ポーリング HTTP エラーまたは `ScanRecord.status == "failed"` | 取得可能な範囲の inventory/graph を部分成果として回収しつつ、既存 Playwright BFS へフォールバック可能（または中断）。 | `status="error"` と失敗理由を `wave_errors` → `scan_gaps` に記録。`determine_completeness` は理由ありのためノード 0 件を含め **`partial`（`scan_error`）** を返し、偽の `complete` を出さない。 |
 | **ハング / `maxDuration` 満了** | Vulix 側ウォッチドッグ（`maxDuration + grace`）、または `status="completed"` かつ経過時間 `>= maxDuration` | ハング時は `DELETE /api/v1/scans/:id` で協調停止し、無応答ならプロセスグループを `SIGTERM` → `SIGKILL` で終了（Chromium 子プロセス含む）。 | ハング時は `aborted=True`＋`sasori_timeout`、時間満了時は `sasori_duration_exhausted` を `wave_errors` → `scan_gaps` へ記録し **`partial`** とする。 |
-| **スコープ外アクセス試行** | ローカル制御プロキシの `runtime_scope_decision` が `deny` を返す | プロキシが送信前に遮断（外部 egress ゼロ）。 | `wave_errors` に `scope_guard_blocked:<dest>:<reason>` を記録し、`scan_data["scan_gaps"]`（Agent 経路では `network_guard_errors` / `coverage_gaps`）へ橋渡し。 |
+| **スコープ外アクセス試行** | ローカル制御プロキシの `runtime_scope_decision` が `deny` を返す | プロキシが送信前に遮断（外部 egress ゼロ）。 | `wave_errors` に `scope_guard_blocked:<dest>:<reason>` を記録する（`<dest>` は記録前に必ず `wscan/request_logger.py` の `redact_url` を通して秘匿化する）。これを `scan_data["scan_gaps"]`（Agent 経路では `network_guard_errors` / `coverage_gaps`）へ橋渡し。 |
 | **`completed` かつ 0 件終了** | `status="completed"`・エラー/時間満了なし・`node_count == 0` | 正常完了とせず空スキャンとして分類。 | `determine_completeness` の **`unknown`（`empty_scan`）** を維持。 |
 | **`recordCrawlGraph=false` での終了** | 設定値チェック | 打ち切り・未実行フロンティアが観測不能なため完全性を主張しない。 | 上限を **`unknown` / `partial`** とする（Phase 3 以降は `recordCrawlGraph=true` を必須化）。 |
 
@@ -156,17 +157,19 @@ Vulix 側の既存データ契約は以下を正典とする:
 `wscan/permission_boundary.py` の `DenialReason.ACTIVE_SCANNER_FORBIDDEN` は LLM 経由の能動スキャナ呼び出しを遮断する仕組みであり、非 LLM である Sasori Provider の出力が能動スキャンへ流れない保証にはならない。したがって、以下を構造的不変条件とする:
 
 - **探索専用プロファイルにおける非接続**: Sasori Provider は探索成果物（`CrawledPage` 相当・`page_graph`・`crawl_graph` 入力）を返す／書き出す責務のみを持ち、`wscan/engine.py` の `ScanEngine._phase_attack` や検査キューへは一切渡さない。
-- **防御的ガード**: `ExecutionProfile.EXPLORATION_ONLY` で攻撃フェーズが呼び出されようとした場合はエンジン境界で即時拒否する（既存権限境界アサーション、または必要に応じて非 LLM 経路用の `DenialReason` を追加）。能動検査は別実行の明示的な人間操作のみとする。
+- **防御的ガード**: 現時点で `wscan/engine.py` の `ScanEngine` には `exploration_only` への参照がないため、Phase 3a の新規成果物として `ScanEngine` 境界に「`ExecutionProfile.EXPLORATION_ONLY` のときは攻撃フェーズ（`_phase_attack`）の呼び出しを即時拒否する」ガードを実装する（既存権限境界アサーション、または必要に応じて非 LLM 経路用の `DenialReason` を追加）。能動検査は別実行の明示的な人間操作のみとする。
 
 #### 既存 Scope Guard（`ScopePolicy` / `runtime_scope_decision`）を通す二層防御
 
 上流 `src/crawler/scopeMatcher.ts` の `ScopeMatcher` は正規表現ベースであり、認証処理中に `ScopeMatcher.widenToHost` で `includeRegexes` を動的に拡張する。これだけでは Vulix の `ScopePolicy`（`wscan/runtime_scope_guard.py`）と一致しないため、以下の二層防御を採用する:
 
 1. **第 1 層（設定変換: `ScopePolicy` → Sasori `includeRegexes` / `excludeRegexes`）**:
-   - `target_urls` / `access_urls` / `allowed_external_origins`: オリジン・パス単位の厳密な正規表現へ変換して `includeRegexes` に設定する。
-   - `exclude_urls` およびログアウト系（`wscan/browser.py` の `is_signout_url` 相当）: 最優先の `excludeRegexes` へ変換する。
-   - `login_url`: `exploration_only`（認証 bootstrap 禁止）では `includeRegexes` に含めない。`normal`/`hybrid` でログイン遷移が必要な場合のみ `login_url` のオリジン/パスを許可対象に含める。
-   - `allow_external`: `allow_external=True` でも Sasori へ無制限な `.*` は渡さず、`includeRegexes` は `target_urls`/`access_urls` ベースに絞る（外部宛先の最終許可は第 2 層に委ねる）。
+   - **最小の第 1 層（Phase 3a）**: 上流 Sasori は `includeRegexes` を 1 件以上必須とするため、実ターゲット起動解禁の前提となる Phase 3a に最小の第 1 層を含める。entry origin と `target_urls` のみから厳密な正規表現を生成し、先頭は `^`＋エスケープ済みオリジン、パス境界はエスケープ済みで記述する。
+   - **拡張変換器（Phase 3b）**: Phase 3a の最小第 1 層を拡張し、以下の `ScopePolicy` 全項目へ対応させる:
+     - `target_urls` / `access_urls` / `allowed_external_origins`: オリジン・パス単位の厳密な正規表現へ変換して `includeRegexes` に設定する。
+     - `exclude_urls` およびログアウト系（`wscan/browser.py` の `is_signout_url` 相当）: 最優先の `excludeRegexes` へ変換する。
+     - `login_url`: `exploration_only`（認証 bootstrap 禁止）では `includeRegexes` に含めない。`normal`/`hybrid` でログイン遷移が必要な場合のみ `login_url` のオリジン/パスを許可対象に含める。
+     - `allow_external`: `allow_external=True` でも Sasori へ無制限な `.*` は渡さず、`includeRegexes` は `target_urls`/`access_urls` ベースに絞る（外部宛先の最終許可は第 2 層に委ねる）。
 2. **第 2 層（強制境界・正典: Vulix 管理のローカル制御プロキシ）**:
    - Sasori の `browser.proxy` にローカル制御プロキシを指定し、全通信を通す。上流 `src/browser/browser.ts` は `--proxy-bypass-list=<-loopback>` を付与するため、loopback 宛てを含む全リクエストが制御プロキシを経由する。
    - プロキシ内で `wscan/runtime_scope_guard.py` の `runtime_scope_decision` を全リクエスト・全リダイレクト hop に対して評価し、不許可宛先は送信前に fail-closed で遮断する。
@@ -176,9 +179,13 @@ Vulix 側の既存データ契約は以下を正典とする:
 ### 5. 依存関係と配布
 
 - **Optional 依存**: Vulix のコア要件（通常スキャン・既存 Playwright BFS・標準 CI テスト）は **Node.js および Sasori なしで完結** させる。未導入環境でインポートエラーや起動クラッシュを起こさない。
-- **固定版と機能フラグ**:
-  - 固定版は `bfaba964b589ec8143b2ee1954fdd8aa307c48dd` とし、Provider 起動時に互換確認と `/health` 検証を行う。
-  - **Sasori Provider は Phase 3a（制御プロキシ・スコープ強制・メソッド遮断）完了まで機能フラグ（既定 off）で無効化**し、実ターゲットへの誤起動を防ぐ。
+- **固定版・導入手段・起動時互換確認・機能フラグ**:
+  - **推奨導入手段**: 上流リポジトリの固定コミット `bfaba964b589ec8143b2ee1954fdd8aa307c48dd` を `git clone` してビルドし、ビルド時にコミット SHA を記録する（例: ビルド成果物の隣に SHA ファイルを置く）。
+  - **起動時の互換確認（`unsupported_version` 判定）**: `package.json` の `version` は `v2.0.0` と `bfaba96` の双方で `"2.0.0"` のまま区別できないため、Provider 起動時の `/health` 検証とあわせて以下の 2 点を検証する:
+    1. ビルド時に記録した SHA が固定コミット `bfaba964b589ec8143b2ee1954fdd8aa307c48dd` と一致すること。
+    2. 補助確認として、`bfaba96` にのみ存在する設定キー `skipKnownLinks` を受け付けること。
+    - 次のいずれかに該当する場合は fail-closed で `unsupported_version` と判定し起動を拒否する: ① 記録された SHA が無い、② SHA が固定値と一致しない、③ `skipKnownLinks` キーが拒否される。
+  - **Sasori Provider は Phase 3a（最小の第 1 層 `includeRegexes` 生成・制御プロキシによるスコープ強制とメソッド遮断・`ScanEngine` 境界の攻撃フェーズ拒否ガード）完了まで機能フラグ（既定 off）で無効化**し、実ターゲットへの誤起動を防ぐ。
   - Vulix リポジトリ自体へ上流ソースやバイナリはコピーしない。
 - **ライセンス表記**: サードパーティ表記および導入ガイドに OWASP Sasori の MIT License（`Copyright (c) 2024 Karthik UJ`）を明記する。将来コンテナ同梱を行う場合は推移依存（Puppeteer / Chromium 等）のライセンス監査を事前に完了させる。
 - **未導入・利用不可時の UI / CLI 表示**: Provider 検出または `/health` に失敗した場合、UI/CLI・API の capability 応答で `status: "unavailable"` と理由コード（`feature_disabled`, `node_missing`, `sasori_binary_missing`, `service_unreachable`, `unsupported_version` 等）を明示表示する。
@@ -188,9 +195,9 @@ Vulix 側の既存データ契約は以下を正典とする:
 | 段 | スコープ | 主な成果物 | 受け入れ条件案 |
 | --- | --- | --- | --- |
 | **Phase 2: Provider・実行ライフサイクル** | Sasori Adapter の骨格、管理起動・ヘルスチェック・協調停止・タイムアウト・障害フォールバック | Crawler Provider 抽象、Sasori REST API クライアント、`127.0.0.1` + 空きポート管理起動、`unavailable` 判定と UI/CLI 表示、モックサーバーおよび loopback fixture テスト | ① Sasori 未導入環境で既存テスト・通常スキャンに影響がない。② Provider は機能フラグ（既定 off）で無効化されており、Phase 2 時点ではモック／loopback（`127.0.0.1`/`localhost`）以外の対象 URL 接続を拒否する。③ 起動失敗・クラッシュ・タイムアウト時に `DELETE /api/v1/scans/:id` 協調停止と既存 BFS へのフォールバックが動作し、偽の `complete` を出さない。④ 停止・クラッシュ・タイムアウト後に Sasori 子プロセスおよび配下の Chromium 子プロセスが孤児として残存しないことを PID / プロセスグループ検査で確認する。 |
-| **Phase 3a: 制御プロキシ・スコープ強制・メソッド遮断（認証なし fixture）** | ローカル制御プロキシによる第 2 層強制、`exploration_only` 読み取り専用・能動検査非接続、完全性判定の厳密化 | `runtime_scope_decision` 組み込みローカル制御プロキシ、メソッド遮断（`GET`/`HEAD`/`OPTIONS`）、`recordCrawlGraph=true` 必須化、`maxDuration` 満了時の `partial` 判定、`wave_errors` 記録（`monitor=None` 動作） | ① 認証なし loopback fixture に対し、`browser.proxy`（`--proxy-bypass-list=<-loopback>`）経由で全通信が制御プロキシを通過する。② スコープ外リンクやリダイレクトが外部送信 0 件で遮断され、`wave_errors` 経由で `scan_gaps` に記録される（`monitor=None` でも動作）。③ `exploration_only` で `POST`/`PUT`/`PATCH`/`DELETE` がプロキシで遮断され、能動検査フェーズへ渡らない。④ `maxDuration` 満了および `failed`（0 件含む）が `partial` になり、`completed` かつ 0 件のみ `unknown` になる。 |
-| **Phase 3b: ScopePolicy → regex 変換・認証セッション統合（認証付き fixture）** | 第 1 層の正規表現変換と、既存認証セッションの安全な再利用 | `ScopePolicy`（`target_urls`, `access_urls`, `exclude_urls`, `login_url`, `allow_external`, `allowed_external_origins`）→ `includeRegexes`/`excludeRegexes` 変換器、制御プロキシによるオリジン限定 Cookie/ヘッダ注入、`exploration_only` の `auth_bootstrap_forbidden` 整合 | ① `login_url`・`allow_external`・`exclude_urls` を含む各種 `ScopePolicy` 変換の単体テストが通る。② `exploration_only` で `recorderAuth`/`basicAuth` による認証 bootstrap が拒否される。③ 認証付き loopback fixture で、既存セッション Cookie/ヘッダが対象オリジンのみに付与され、別オリジンへ漏洩せずセッション維持した探索が再現できる。 |
-| **Phase 4: Traffic / State Graph 統合** | `CrawlInventory` / `CrawlGraph` および制御プロキシ観測トラフィックの Vulix 既存グラフ・受動観測への統合 | Inventory・Graph → `CrawledPage` / `page_graph` / `project_crawl_graph` 変換器、不足情報（HTML・フォーム詳細）の補完パイプライン、プロキシ観測トラフィックの受動解析接続 | ① Sasori 出力から決定論的な `project_crawl_graph` スナップショットが生成され、`redact_url` による秘匿化が維持される。② `truncated` / `pruned` / `no-child-state` / `robotsBlocked` が `wave_errors` → `scan_gaps` / `truncation_counts` 経由で正しく `partial` に分類される。③ SPA ローカル fixture で既存 BFS 単体より発見エンドポイント・状態が増加し、回帰テストが通る。 |
+| **Phase 3a: 最小の第 1 層・制御プロキシ・スコープ強制・メソッド遮断（認証なし fixture）** | 最小の第 1 層 `includeRegexes` 生成、ローカル制御プロキシによる第 2 層強制、`exploration_only` 読み取り専用・能動検査非接続、完全性判定と `wave_errors` 変換基盤の実装 | ① 最小の第 1 層変換器（entry origin と `target_urls` のみから先頭 `^`＋エスケープ済みオリジン・パス境界の厳密な `includeRegexes` を生成）、② `runtime_scope_decision` 組み込みローカル制御プロキシ、③ メソッド遮断（`GET`/`HEAD`/`OPTIONS`）、④ `ScanEngine` 境界で `ExecutionProfile.EXPLORATION_ONLY` のときに攻撃フェーズ呼び出しを拒否するガード（新規実装）、⑤ `recordCrawlGraph=true` 必須化と `maxDuration` 満了時の `partial` 判定、⑥ `wave_errors` 記録（`monitor=None` 動作、`<dest>` の `redact_url` 秘匿化）および `wave_errors` を `scan_data["scan_gaps"]` と `scan_data["truncation_counts"]` へ変換する処理（Phase 3a ではプロキシ遮断・タイムアウト・`maxDuration` 満了・`failed` 等の実行ライフサイクル由来エラーを変換する基盤を担当） | ① entry origin と `target_urls` から先頭 `^`＋エスケープ済みオリジン・パス境界の `includeRegexes` が 1 件以上生成され、上流の設定検証を通過する。② 認証なし loopback fixture に対し、`browser.proxy`（`--proxy-bypass-list=<-loopback>`）経由で全通信が制御プロキシを通過する。③ スコープ外リンクやリダイレクトが外部送信 0 件で遮断され、`redact_url` 済み `<dest>` を含む `wave_errors` が変換処理経由で `scan_data["scan_gaps"]` に記録される（`monitor=None` でも動作）。④ `exploration_only` で `POST`/`PUT`/`PATCH`/`DELETE` がプロキシで遮断され、かつ `ScanEngine` 境界で攻撃フェーズ呼び出しが拒否される。⑤ `maxDuration` 満了および `failed`（0 件含む）が `wave_errors` → `scan_gaps` / `truncation_counts` 変換経由で `partial` になり、`completed` かつ 0 件のみ `unknown` になる。 |
+| **Phase 3b: 第 1 層拡張（完全な ScopePolicy → regex 変換）・認証セッション統合（認証付き fixture）** | Phase 3a の最小第 1 層を完全な `ScopePolicy` → 正規表現変換へ拡張し、既存認証セッションを安全に再利用 | Phase 3a の最小第 1 層を拡張した完全な `ScopePolicy`（`access_urls`, `exclude_urls`, `login_url`, `allow_external`, `allowed_external_origins` 等）→ `includeRegexes`/`excludeRegexes` 変換器、制御プロキシによるオリジン限定 Cookie/ヘッダ注入、`exploration_only` の `auth_bootstrap_forbidden` 整合 | ① Phase 3a の最小第 1 層と後方互換を保ちつつ、`access_urls`・`exclude_urls`・`login_url`・`allow_external` を含む各種 `ScopePolicy` 変換の単体テストが通る。② `exploration_only` で `recorderAuth`/`basicAuth` による認証 bootstrap が拒否される。③ 認証付き loopback fixture で、既存セッション Cookie/ヘッダが対象オリジンのみに付与され、別オリジンへ漏洩せずセッション維持した探索が再現できる。 |
+| **Phase 4: Traffic / State Graph 統合** | `CrawlInventory` / `CrawlGraph` および制御プロキシ観測トラフィックの Vulix 既存グラフ・受動観測への統合 | Inventory・Graph → `CrawledPage` / `page_graph` / `project_crawl_graph` 変換器、不足情報（HTML・フォーム詳細）の補完パイプライン、プロキシ観測トラフィックの受動解析接続 | ① Sasori 出力から決定論的な `project_crawl_graph` スナップショットが生成され、`redact_url` による秘匿化が維持される。② Phase 3a の `wave_errors` → `scan_gaps` / `truncation_counts` 変換基盤との分担として、Phase 4 で取り込む Sasori 出力固有シグナル（`truncated` / `edgesDropped` / `pruned` / `no-child-state` / `robotsBlocked`）を `wave_errors` へ出力し、同基盤経由で正しく `partial` に分類される。③ SPA ローカル fixture で既存 BFS 単体より発見エンドポイント・状態が増加し、回帰テストが通る。 |
 
 ## Consequences
 
