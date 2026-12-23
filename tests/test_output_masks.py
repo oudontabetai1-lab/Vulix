@@ -52,7 +52,8 @@ def test_mask_is_reversible_keeps_ordinary_arguments_and_ends_with_the_scope():
     with output_masks.scope(URLS):
         masked = output_masks.mask(line)
         assert not _leaks(masked) and "page=1" in masked
-        assert _round_trip([line]) == [line]
+        record = {"url": TARGET, "evidence": line}
+        assert _round_trip(record) == record
     assert output_masks.mask(line) == line
     with pytest.raises(RuntimeError), output_masks.scope(URLS):
         raise RuntimeError("scan failed")
@@ -78,7 +79,7 @@ def test_text_already_containing_a_mark_is_not_restored_to_the_secret():
     """対象サイトが返した ``__redacted__`` が、resume で設定の秘密に化けない。"""
     crafted = f"http://127.0.0.1:9/?token=__redacted__ {TARGET} token=__redacted~__"
     with output_masks.scope(URLS):
-        assert _round_trip([crafted]) == [crafted]
+        assert _round_trip({"url": TARGET, "note": crafted}) == {"url": TARGET, "note": crafted}
     # 秘密の無い設定で書いたファイルを、proxy を足した設定で読み戻しても同じ。
     crafted = "http://__redacted__@127.0.0.1:9/"
     written = _sealed([crafted])
@@ -429,6 +430,22 @@ def test_an_unreadable_action_does_not_borrow_the_page_destination(action):
 def test_a_url_inside_a_value_does_not_replace_the_record_destination(record):
     with output_masks.scope({"target_urls": [A]}):
         loaded = output_masks.loads(json.dumps({"url": "http://127.0.0.1:19/", **record}))
+    assert "Dum" not in json.dumps(loaded) and output_masks.is_unresolved(loaded)
+
+
+@pytest.mark.parametrize("record", [
+    {"note": "token=__redacted__ http://127.0.0.1:9/"},
+    {"action": "s?next=http://127.0.0.1:9/", "body": "token=__redacted__"},
+    *({"url": "http://127.0.0.1:9/", "form": {"action": f"http://127.0.0.1:9{mark}@127.0.0.1:19/",
+                                               "body": "token=__redacted__"}}
+      for mark in ("%2F", "%23", "%3F", "%40", " ", "'", "<")),
+    *({"url": "http://127.0.0.1:9/", "note": f"http://127.0.0.1:9{mark}@127.0.0.1:19/?token=__redacted__"}
+      for mark in ("%2F", "%23", "%3F", " ", "'")),
+    {"url": "http://127.0.0.1:9 @127.0.0.1:19/?token=__redacted__"},
+])
+def test_an_unknown_or_disputed_destination_stays_masked(record):
+    with output_masks.scope({"target_urls": [A]}):
+        loaded = output_masks.loads(json.dumps(record))
     assert "Dum" not in json.dumps(loaded) and output_masks.is_unresolved(loaded)
 
 

@@ -130,7 +130,7 @@ def _place(scheme: str, rest: str) -> tuple:
     """``scheme://`` より後ろの ``(origin, path, query の引数)``。"""
     authority, path, tail = url_scope._RE_CONFIG_URL.match(rest).groups()[1:]
     scheme = scheme.lower()
-    host = re.split("@|%40", authority)[-1].lower()
+    host = authority.rpartition("@")[2].lower()  # ``%40`` は区切りではない
     port = {"http": ":80", "https": ":443", "ws": ":80", "wss": ":443"}.get(scheme, "")
     params = frozenset(url_scope._url_params(tail.partition("#")[0]))
     return f"{scheme}://{host.removesuffix(port)}", path or "/", params
@@ -224,18 +224,23 @@ def _url_places(text: str):
 def _destinations(text: str):
     """*text* に書かれた接続先の origin。読み方が一意でない書き方があれば ``None``。
 
-    percent・HTML のエスケープは解き、URL 解析が読み飛ばす tab・改行は有無の両方を調べる。
-    ``\\``、scheme の無い ``//host``、3 本以上の ``/`` は、解析器ごとに読み方が違うので扱わない。
+    書かれたまま、percent・HTML のエスケープを解いた形、URL 解析が読み飛ばす tab・改行を除いた形の
+    全部を調べる。``\\``、scheme の無い ``//host``、3 本以上の ``/`` は扱わない。
     """
     plain = unquote(html.unescape(text))
     if "\\" in text or "\\" in plain:
         return None
     found: set = set()
-    for form in (plain, re.sub(r"[\t\r\n]", "", plain)):
-        for scheme, slashes, authority in _RE_AUTHORITY.findall(form):
+    for form in (text, plain, re.sub(r"[\t\r\n]", "", plain)):
+        for match in _RE_AUTHORITY.finditer(form):
+            scheme, slashes, authority = match.groups()
             if not scheme or len(slashes) != 2 or not authority:
                 return None
             found.add(_place(scheme, authority)[0])
+            # URL 解析は空白や引用符で authority を切らないので、後ろの ``@`` の先も数える。
+            wide = re.match(r"[^/?#]*", form[match.start(3):])[0]
+            if "@" in wide:
+                found.add(_place(scheme, wide)[0])
     return found
 
 
@@ -259,7 +264,7 @@ def _value_for(text: str, mark, inherited: frozenset, known: tuple):
     # URL は dict の接続先と合わせ、違う接続先が混ざるときは残す。
     outer = before == text[:mark.start()].lstrip() and _RE_URL_LEAD.match(before)
     origins = destinations if outer else destinations | inherited
-    if len(origins) != 1:
+    if not (outer or inherited) or len(origins) != 1:
         return None
     (origin,) = origins
     candidates = [(forms, [p for p in places if p[0] == origin])
@@ -292,7 +297,8 @@ def _restore(node, inherited: frozenset, known: tuple):
                 own.add("//")  # 読めない接続先。どの設定とも一致しないので、引き継がずに残す。
             else:
                 relative.append(places)  # 相対 URL は接続先を変えない。中に書かれた分だけ足す。
-        inherited = frozenset(own or inherited).union(*relative)
+        base = frozenset(own or inherited)
+        inherited = base.union(*relative) if base else base  # 基準が無ければ接続先は決めない
         return {_restore(k, inherited, known): _restore(v, inherited, known) for k, v in node.items()}
     if isinstance(node, list):
         return [_restore(v, inherited, known) for v in node]
