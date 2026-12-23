@@ -5224,7 +5224,7 @@ async function loadDefaultConfigFromServer() {
     applyTimeWindows(cfg);
     if (cfg.exclude_fields) document.getElementById('cfgExcludeFields').value = cfg.exclude_fields;
     if (cfg.exclude_urls) document.getElementById('cfgExcludeUrls').value = cfg.exclude_urls;
-    if (cfg.manual_crawl_file && cfg.manual_crawl_file !== 'flows/manual_crawl.json') document.getElementById('cfgManualCrawlFile').value = cfg.manual_crawl_file;
+    if (cfg.manual_crawl_file) document.getElementById('cfgManualCrawlFile').value = cfg.manual_crawl_file;
     if (cfg.proxy_export_file) document.getElementById('cfgProxyExportFile').value = cfg.proxy_export_file;
     if (Array.isArray(cfg.checks)) setSelectedChecks(cfg.checks);
     if (cfg.toggles) {

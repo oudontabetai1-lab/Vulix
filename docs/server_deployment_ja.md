@@ -218,10 +218,14 @@ Cookie を使って接続することを防ぐためです。
 WScan が TLS を直接受ける場合（または `X-Forwarded-Proto: https` が信頼された場合）は、
 `http://` の Origin を拒否します。`X-Forwarded-Host` は参照しません。
 
-リバースプロキシ配下では、次のどちらかが必要です。
+トークン設定時は、リバースプロキシ配下で次のどちらかが必要です。
 
 - 上の例のように `Host` をそのまま渡す（`Host` を書き換えると接続できません）。
 - 公開 URL の Origin を指定する。
+
+トークン未設定時は、さらに `Host` の確認（[接続先の名前の確認](#接続先の名前の確認トークン未設定時)）も
+行うため、`Host` を転送するだけでは足りません。この場合も公開 URL の Origin を
+`monitor.allowed_ws_origins`（`WSCAN_ALLOWED_WS_ORIGINS`）に指定してください。
 
 ```yaml
 # config/wscan.yaml

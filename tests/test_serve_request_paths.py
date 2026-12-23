@@ -230,6 +230,192 @@ def test_local_resource_url_is_refused_by_schedules_and_preflight():
         assert MonitorServer(port=0)._config_scope_error({"url": url}) is None, url
 
 
+
+# ── URL 一覧・フローの形と navigate 先の検査 ──────────────────────
+
+@pytest.mark.parametrize("step", [
+    {"url": "file:///x"},                       # action 欠落（engine は navigate 扱い）
+    {"action": "navigate", "url": "file:///x"},
+    {"action": "goto", "url": "file:///x"},
+])
+def test_missing_action_or_goto_flow_step_cannot_open_local_resources(step):
+    server = MonitorServer(port=0)
+    config = {"url": TARGET, "flows": [{"name": "f", "steps": [step]}]}
+    assert server._config_scope_error(config) is not None
+    res = _client(server).post("/api/v1/scan", json={"config": config})
+    assert res.status_code == 403
+    assert not server.scan_request_event.is_set()
+
+    events = []
+
+    async def over_websocket():
+        server.emit = AsyncMock(side_effect=lambda kind, data: events.append((kind, data)))
+        server._handle_client_message(json.dumps({"action": "start_scan", "config": config}))
+        await asyncio.sleep(0)
+
+    asyncio.run(over_websocket())
+    assert events and events[0][0] == "scan_rejected"
+    assert not server.scan_request_event.is_set()
+
+
+def test_allowed_hosts_block_missing_action_flow_step_out_of_scope():
+    server = MonitorServer(port=0)
+    server.allowed_target_hosts = ["example.com"]
+    assert server._config_scope_error({
+        "url": "http://example.com/",
+        "flows": [{"name": "f", "steps": [{"url": "http://evil.com/"}]}],
+    }) is not None
+    assert server._config_scope_error({
+        "url": "http://example.com/",
+        "flows": [{"name": "f", "steps": [{"url": "http://example.com/next"}]}],
+    }) is None
+    res = _client(server).post("/api/v1/scan", json={"config": {
+        "url": "http://example.com/",
+        "flows": [{"name": "f", "steps": [{"url": "http://evil.com/"}]}],
+    }})
+    assert res.status_code == 403 and not server.scan_request_event.is_set()
+
+
+@pytest.mark.parametrize("flow", [
+    {"name": "f", "steps": [{"url": "file:///x"}]},
+    {"name": "f", "steps": [{"action": "navigate", "url": "file:///x"}]},
+])
+def test_crawl_review_blocks_missing_action_local_flow(flow):
+    server = MonitorServer(port=0)
+    message = server._handle_client_message(json.dumps({
+        "action": "crawl_review", "command": "continue", "flows": [flow],
+    }))
+    assert message and "flows" in message
+    assert server.crawl_review_action["flows"] == []
+
+
+def test_crawl_review_allowed_hosts_block_missing_action_flow_out_of_scope():
+    server = MonitorServer(port=0)
+    server.allowed_target_hosts = ["example.com"]
+    message = server._handle_client_message(json.dumps({
+        "action": "crawl_review", "command": "continue",
+        "flows": [
+            {"name": "bad", "steps": [{"url": "http://evil.com/"}]},
+            {"name": "ok", "steps": [{"url": "http://example.com/p"}]},
+        ],
+    }))
+    assert message
+    assert [f["name"] for f in server.crawl_review_action["flows"]] == ["ok"]
+
+
+def test_crawl_review_rejects_malformed_flow_shapes():
+    server = MonitorServer(port=0)
+    message = server._handle_client_message(json.dumps({
+        "action": "crawl_review", "command": "continue",
+        "flows": [
+            {"name": "bad", "steps": [1]},
+            {"name": "bad2", "steps": [{"url": {"x": 1}}]},
+            {"name": "ok", "steps": [{"action": "navigate", "url": "http://example.com/"}]},
+        ],
+    }))
+    assert message and "flows" in message
+    assert [f["name"] for f in server.crawl_review_action["flows"]] == ["ok"]
+
+
+def test_crawl_review_rejects_malformed_url_lists_and_non_http_extra_urls():
+    server = MonitorServer(port=0)
+    for bad in ({"http://example.com": 1}, [123], ["http://example.com", {"url": "x"}], 42):
+        message = server._handle_client_message(json.dumps({
+            "action": "crawl_review", "command": "continue", "extra_urls": bad,
+        }))
+        assert message and "extra_urls" in message
+        assert server.crawl_review_action["extra_urls"] == []
+
+    message = server._handle_client_message(json.dumps({
+        "action": "crawl_review", "command": "continue",
+        "extra_urls": ["http://example.com/a", "file:///x", "javascript:alert(1)",
+                       "https://example.com/b", "ftp://example.com/c"],
+    }))
+    assert message and "extra_urls" in message
+    assert server.crawl_review_action["extra_urls"] == [
+        "http://example.com/a", "https://example.com/b",
+    ]
+
+
+@pytest.mark.parametrize("key", ["target_urls", "access_urls"])
+def test_url_lists_reject_object_and_non_string_elements(key):
+    server = MonitorServer(port=0)
+    for bad in ({"http://evil.example/": 1}, [123], [{"url": "http://evil.example/"}], 7):
+        err = server._config_scope_error({"url": TARGET, key: bad})
+        assert err and key in err, (key, bad, err)
+        res = _client(server).post("/api/v1/scan", json={"config": {"url": TARGET, key: bad}})
+        assert res.status_code == 403 and key in res.json()["error"]
+        assert not server.scan_request_event.is_set()
+
+
+@pytest.mark.parametrize("key", ["target_urls", "access_urls"])
+@pytest.mark.parametrize("value", [
+    None, "", "https://a.example/\nhttps://b.example/",
+    ["https://a.example/", ""], (), ["", "   "],
+])
+def test_url_lists_accept_none_string_and_string_arrays(key, value):
+    server = MonitorServer(port=0)
+    assert server._config_scope_error({"url": TARGET, key: value}) is None
+
+
+def test_malformed_flow_shapes_are_rejected():
+    server = MonitorServer(port=0)
+    for flows in (
+        {"steps": []},
+        "not-a-list",
+        [123],
+        [{"name": "f", "steps": {"action": "navigate"}}],
+        [{"name": "f", "steps": [1]}],
+        [{"name": "f", "steps": [{"action": 5, "url": "http://a.example/"}]}],
+        [{"name": "f", "steps": [{"action": "navigate", "url": {"x": 1}}]}],
+        [{"name": "f", "steps": [{"url": ""}]}],
+    ):
+        err = server._config_scope_error({"url": TARGET, "flows": flows})
+        assert err and "flows" in err, (flows, err)
+        res = _client(server).post("/api/v1/scan", json={"config": {"url": TARGET, "flows": flows}})
+        assert res.status_code == 403 and "flows" in res.json()["error"]
+
+
+@pytest.mark.parametrize("path", ["/api/v1/preflight", "/api/v1/schedules"])
+@pytest.mark.parametrize("key", ["target_urls", "access_urls"])
+def test_preflight_and_schedules_reject_malformed_url_lists(path, key):
+    client = _client(MonitorServer(port=0))
+    for bad in ({"http://evil.example/": 1}, [123], [{"url": "http://evil.example/"}], 7):
+        res = client.post(path, json={"url": TARGET, key: bad})
+        assert res.status_code == 400, (path, key, bad, res.text)
+        assert key in res.json()["error"]
+
+
+def test_schedules_reject_non_string_url():
+    client = _client(MonitorServer(port=0))
+    for bad in ({"http://example.com/": 1}, 42, ["http://example.com/"]):
+        res = client.post("/api/v1/schedules", json={"url": bad})
+        assert res.status_code == 400, (bad, res.text)
+
+
+@pytest.mark.parametrize("value", [
+    None, "https://a.example/\nhttps://b.example/",
+    ["https://a.example/", ""], (),
+])
+def test_preflight_accepts_valid_url_list_shapes(monkeypatch, value):
+    async def fake_preflight(*args, **kwargs):
+        captured["target_urls"] = kwargs.get("target_urls")
+        captured["access_urls"] = kwargs.get("access_urls")
+        return {"verdict": "pass", "checks": []}
+
+    captured = {}
+    monkeypatch.setattr("wscan.preflight.run_preflight", fake_preflight)
+    client = _client(MonitorServer(port=0))
+    for key in ("target_urls", "access_urls"):
+        captured.clear()
+        res = client.post("/api/v1/preflight", json={"url": TARGET, key: value})
+        assert res.status_code == 200, res.text
+        expected = [] if value is None else (
+            ["https://a.example/", "https://b.example/"] if isinstance(value, str)
+            else [u for u in value if u]
+        )
+        assert captured[key] == expected
+
 # ── 棚卸し漏れの検出 ───────────────────────────────────────────────
 
 # 要求から読むキーのうち、ファイルの読み書きに使わないもの。

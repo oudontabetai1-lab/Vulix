@@ -141,3 +141,48 @@ for (const indicator of ['Welcome back', 'dashboard', 'https://example.test/home
         [shutil.which("node"), "-e", script], capture_output=True, text=True, check=False
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="Node.js is required for dashboard JS test")
+def test_server_default_restores_manual_crawl_file_including_default_path():
+    start = SOURCE.index("async function loadDefaultConfigFromServer()")
+    end = SOURCE.index("// ─── Visual Attack Scenario Builder", start)
+    script = f"""
+{SOURCE[start:end]}
+const fields = new Map();
+const document = {{ getElementById: id => {{
+  if (!fields.has(id)) fields.set(id, {{ value: '', innerHTML: '' }});
+  return fields.get(id);
+}} }};
+const cfgToggles = {{}};
+function setCfgToggle() {{}}
+function applyMfaImap() {{}}
+function applyMfaTotp() {{}}
+function applyAuthHeaders() {{}}
+function applyTimeWindows() {{}}
+function updateLlmModelField() {{}}
+function restoreRoleModels() {{}}
+function setSelectedChecks() {{}}
+async function refreshSasoriProviderStatus() {{}}
+const files = ['flows/manual_crawl.json', 'flows/custom.json'];
+let calls = 0;
+async function fetch() {{
+  const file = files[calls++];
+  return {{ ok: true, json: async () => ({{ manual_crawl_file: file }}) }};
+}}
+(async () => {{
+  await loadDefaultConfigFromServer();
+  const first = document.getElementById('cfgManualCrawlFile').value;
+  document.getElementById('cfgManualCrawlFile').value = '';
+  await loadDefaultConfigFromServer();
+  const second = document.getElementById('cfgManualCrawlFile').value;
+  console.log(JSON.stringify({{ first, second }}));
+}})().catch(e => {{ console.error(e); process.exit(1); }});
+"""
+    result = subprocess.run(
+        [shutil.which("node"), "-e", script], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    import json as _json
+    data = _json.loads(result.stdout.strip().splitlines()[-1])
+    assert data == {"first": "flows/manual_crawl.json", "second": "flows/custom.json"}
