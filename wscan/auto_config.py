@@ -197,17 +197,14 @@ async def _dispatch_llm(payload_gen, provider: str, system: str, prompt: str) ->
             if not client:
                 return None
             import asyncio as _aio
-            loop = _aio.get_event_loop()
             model = getattr(payload_gen, "claude_model", "claude-haiku-4-5-20251001")
-            response = await loop.run_in_executor(
-                None,
-                lambda: client.messages.create(
-                    model=model,
-                    max_tokens=1200,
-                    system=system,
-                    timeout=_to,
-                    messages=[{"role": "user", "content": prompt}],
-                ),
+            response = await _aio.to_thread(
+                client.messages.create,
+                model=model,
+                max_tokens=1200,
+                system=system,
+                timeout=_to,
+                messages=[{"role": "user", "content": prompt}],
             )
             return response.content[0].text
 

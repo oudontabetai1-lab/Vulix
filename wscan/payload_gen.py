@@ -814,27 +814,24 @@ class PayloadGenerator:
                 return None
             try:
                 import asyncio
-                loop = asyncio.get_event_loop()
-                msg = await loop.run_in_executor(
-                    None,
-                    lambda: client.messages.create(
-                        model=self.claude_model,
-                        max_tokens=300,
-                        messages=[{
-                            "role": "user",
-                            "content": [
-                                {
-                                    "type": "image",
-                                    "source": {
-                                        "type": "base64",
-                                        "media_type": "image/png",
-                                        "data": screenshot_b64,
-                                    },
+                msg = await asyncio.to_thread(
+                    client.messages.create,
+                    model=self.claude_model,
+                    max_tokens=300,
+                    messages=[{
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": "image/png",
+                                    "data": screenshot_b64,
                                 },
-                                {"type": "text", "text": vision_prompt},
-                            ],
-                        }],
-                    ),
+                            },
+                            {"type": "text", "text": vision_prompt},
+                        ],
+                    }],
                 )
                 return msg.content[0].text if msg.content else None
             except Exception as exc:

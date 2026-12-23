@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, quote, quote_plus, urlsplit
 import pytest
 
 from tests.ui_harness import require_browser
+from wscan.output_masks import _ARTIFACT
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("WSCAN_E2E", "").strip().lower() not in {"1", "true", "yes", "on"},
@@ -199,6 +200,11 @@ def test_scan_console_files_and_read_apis_contain_no_configured_secret(tmp_path,
                 leaks += _leaks(f"zip:{member}", bundle.read(member).decode("utf-8", "replace"))
 
     assert not leaks, "\n".join(leaks[:20])
+    # 既存のディレクトリへの出力では、掃き出しはこの名前の出力だけを扱う。
+    unknown = [p.relative_to(output).parts[0] for p in output.rglob("*")
+               if p.is_file() and p.suffix not in (".png", ".jpg")
+               and not _ARTIFACT.fullmatch(p.relative_to(output).parts[0])]
+    assert not unknown, unknown
 
 
 def test_resume_with_changed_urls_sends_no_secret_of_another_destination(tmp_path, ports):
@@ -239,3 +245,8 @@ def test_resume_with_changed_urls_sends_no_secret_of_another_destination(tmp_pat
     assert not foreign, foreign
     # 対象の秘密は元の場所へ戻り、伏せ字のままの要求は出ていない。
     assert "token=DumTargetTok-B2" in received and "__redacted" not in received, resumed.stdout[-3000:]
+    leaks = _leaks("console", resumed.stdout + resumed.stderr)
+    for path in output.rglob("*"):
+        if path.is_file():
+            leaks += _leaks(path.name, path.read_bytes().decode("utf-8", "replace"))
+    assert not leaks, "\n".join(leaks[:20])

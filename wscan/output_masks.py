@@ -55,6 +55,12 @@ _RE_URL_START = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)(://|%3[Aa]%2[Ff]%2[Ff])")
 _RE_NAME_BEFORE = re.compile(r"([^?&;#=\s\"'<>]*)(?:=|%3[Dd])\Z")
 # dict の中で URL の無い文字列は、同じ dict のこれらの URL の接続先を引き継ぐ。
 _CONTEXT_KEYS = ("action", "page_url", "request_url", "target", "target_url", "url")
+# ``--output`` が既存のディレクトリ（カレント等）のときに、掃き出しで書き換えてよい出力の名前。
+_ARTIFACT = re.compile(
+    r"(?:agent_\w+|advisor_reviews|ai_\w+|batch_summary|checkpoint|evidence(?:_manifest)?"
+    r"|http_requests|llm_calls|passive_alerts|payloads|preflight|probe_attempts(?:_manifest)?"
+    r"|remediation_\w+|report(?:_\w+)?|reproduc\w+|scan_config|scope_blocks|verification_results)"
+    r"\.(?:json|jsonl|md|html|sarif|sh)|scanner-actions")
 # 再現手順で環境変数の参照にする場所の印。対象が返した ``${VULIX_SECRET_1}`` を展開させないよう、
 # 自分が入れた参照は process ごとに推測できない文字列で見分ける。
 _ENV_KEY = secrets.token_hex(8)
@@ -342,13 +348,26 @@ def add_output_dir(path) -> None:
         session.dirs.add(Path(path))
 
 
+def _sweep_targets(root: Path, started: float) -> list:
+    """今回書いたファイル。前からあるファイルが残るディレクトリでは、出力の名前だけにする。"""
+    files = [p for p in root.rglob("*") if p.is_file() and not p.is_symlink()]
+    fresh = [p for p in files if p.stat().st_mtime >= started]
+    if len(fresh) < len(files):
+        # 利用者のファイル（実行中に保存した設定など）は書き換えない。
+        fresh = [p for p in fresh if _ARTIFACT.fullmatch(p.relative_to(root).parts[0])]
+    return fresh
+
+
 def _sweep(session: _Session) -> None:
     """書き出し口ごとの対応に漏れがあっても、ここで消す。前回までのファイルは書き換えない。"""
     for root in list(session.dirs):
-        for path in Path(root).rglob("*"):
+        try:
+            targets = _sweep_targets(Path(root), session.started)
+        except OSError as exc:
+            print(f"[wscan] 出力を確認できませんでした ({type(exc).__name__})", file=sys.stderr)
+            continue
+        for path in targets:
             try:
-                if path.is_symlink() or not path.is_file() or path.stat().st_mtime < session.started:
-                    continue
                 text = path.read_bytes().decode("utf-8")
                 masked = mask(text)
                 if masked != text:
@@ -408,7 +427,7 @@ _depth = 0
 
 
 class _MaskedStream:
-    """空白で区切れた所までを伏せて出す（分割して書かれた URL の秘密を残さない）。"""
+    """URL の途中にならない所までを伏せて出す（分割して書かれた秘密を残さない）。"""
 
     def __init__(self, stream):
         self._stream = stream
@@ -422,6 +441,10 @@ class _MaskedStream:
         self._rules = tuple(dict.fromkeys(self._rules + rules))
         self._held += text
         cut = max(self._held.rfind(c) for c in " \n\r\t") + 1
+        if all(pattern.pattern.isascii() for pattern, _replace in self._rules):
+            # 秘密が ASCII だけなら非 ASCII 文字の後ろでも切れる（空白の無い日本語を溜めない）。
+            tail = len(re.match(r"[\x00-\x7f]*", self._held[::-1])[0])
+            cut = max(cut, len(self._held) - tail)
         if cut:
             self._stream.write(url_scope.apply_url_masks(self._held[:cut], self._rules))
             self._held = self._held[cut:]

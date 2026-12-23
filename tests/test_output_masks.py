@@ -119,18 +119,48 @@ def test_checkpoint_on_disk_is_masked_and_resumes_with_the_same_units(tmp_path):
     assert loaded.target_url == url_scope.redact_url_values(TARGET) or loaded.target_url == TARGET
 
 
-def test_a_new_output_file_is_masked_at_scope_end_and_old_files_are_left_alone(tmp_path):
+def test_a_new_output_file_is_masked_at_scope_end(tmp_path):
     """書き出し口が増えても、出力ディレクトリに書いたものは伏せる。"""
-    old = tmp_path / "previous.txt"
-    old.write_text(TARGET, encoding="utf-8")
-    os.utime(old, (1, 1))
     with output_masks.scope(URLS):
         output_masks.add_output_dir(tmp_path)
         (tmp_path / "nested").mkdir()
         (tmp_path / "nested" / "brand_new_report.xml").write_text(TARGET, encoding="utf-8")
         (tmp_path / "image.bin").write_bytes(b"\xff\x00")
     assert not _leaks((tmp_path / "nested" / "brand_new_report.xml").read_text(encoding="utf-8"))
-    assert old.read_text(encoding="utf-8") == TARGET
+
+
+def test_in_an_existing_directory_only_scan_artifacts_are_rewritten(tmp_path):
+    """``--output .`` でも、利用者のファイルは実行中に保存されたものを含めて書き換えない。"""
+    old = tmp_path / "evidence.json.bak"
+    old.write_text(TARGET, encoding="utf-8")
+    os.utime(old, (1, 1))
+    mine = [tmp_path / "wscan.yaml", tmp_path / "config" / "report.txt"]
+    with output_masks.scope(URLS):
+        output_masks.add_output_dir(tmp_path)
+        (tmp_path / "config").mkdir()
+        for path in (*mine, tmp_path / "evidence.json"):
+            path.write_text(TARGET, encoding="utf-8")
+    assert not _leaks((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    assert all(path.read_text(encoding="utf-8") == TARGET for path in [old, *mine])
+
+
+def test_japanese_without_spaces_is_shown_before_the_newline(monkeypatch):
+    out = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    with output_masks.scope(URLS):
+        sys.stdout.write("脆弱性を")
+        sys.stdout.write("確認します")
+        assert out.getvalue() == "脆弱性を確認します"
+        sys.stdout.write(f"接続先はhttp://op:{PASSWORD[:4]}")
+        sys.stdout.write(f"{PASSWORD[4:]}@127.0.0.1:9です")
+    assert not _leaks(out.getvalue()) and out.getvalue().endswith("@127.0.0.1:9です")
+    # 秘密に非 ASCII があるときは、途中で出さない。
+    out.seek(0)
+    out.truncate()
+    with output_masks.scope({"proxy": "http://u:ダミー秘密@127.0.0.1:1"}):
+        sys.stdout.write("u:ダミー")
+        sys.stdout.write("秘密@h です")
+    assert "秘密@" not in out.getvalue() and "ダミー" not in out.getvalue()
 
 
 def test_console_print_logging_and_split_writes_are_masked(capsys):
@@ -305,6 +335,8 @@ def test_resume_with_other_urls_never_moves_a_secret_to_another_destination(firs
     with output_masks.scope(first):
         written = _sealed(originals)
     assert "Dum" not in written
+    # 範囲の外で読んで書き直しても、内容は変わらない。
+    assert _sealed(output_masks.loads(written)) == written
     with output_masks.scope(second):
         loaded = output_masks.loads(written)
         _no_foreign_secret(loaded)
