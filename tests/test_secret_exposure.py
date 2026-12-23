@@ -8,7 +8,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 import main
-from tests.test_serve_csrf_refresh_cmd import _run_serve_once
 from wscan.engine import ScanEngine
 from wscan.monitor import MonitorServer
 from wscan.passive_observation import ObservationConfig
@@ -494,21 +493,3 @@ def test_llm_probe_restores_the_base_url():
     context = monitor._llm_probe_context(
         {"provider": "openai_compatible", "openai_base_url": redact_config_url(real)})
     assert "__redacted__" not in context["endpoint"] and context["key_bound"]
-
-
-def test_serve_restores_urls_and_sets_the_output_masks(monkeypatch):
-    real = "http://app.test/?sig=TgSigGGG7"
-    monitors = []
-
-    async def submit(monitor):
-        monitors.append(monitor)
-        monitor.default_scan_cfg = {"target_urls": real}
-        monitor.scan_request_data = {
-            "url": "http://app.test/", "checks": ["xss"], "llm": "none",
-            "target_urls": [redact_config_url(real)],
-        }
-        monitor.scan_request_event.set()
-
-    engine_kwargs = _run_serve_once(monkeypatch, submit)
-    assert real in engine_kwargs[0]["target_urls"]
-    assert monitors[0].shown_url(real) == redact_config_url(real)

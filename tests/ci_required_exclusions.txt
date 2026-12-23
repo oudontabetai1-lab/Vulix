@@ -408,3 +408,4 @@ tests/test_workspace_exploration_ui_e2e.py # real Chromium, loopback dashboard a
 tests/test_exploration_methods_matrix_e2e.py # local loopback fixture servers (exploration_qa_fixture) and real Chromium 4-method standalone/combo E2E; excluded from required CI selection
 tests/test_workspace_transition_matrix_e2e.py # starts local ThreadingHTTPServer (SERVER_PATTERN -> server/app in ci_test_selection) and opt-in WSCAN_E2E=1 full 12-direction Chromium E2E; outbound zero-tx across all 12 transitions is enforced in CI-required tests/test_workspace_transition_matrix.py via wired HTTPTransport/AsyncHTTPTransport/http.client interception
 tests/test_serve_csrf_refresh_cmd.py # run_serve with uvicorn stub so excluded from required CI selection
+tests/test_secret_exposure_serve.py # run_serve with uvicorn stub so excluded from required CI selection
