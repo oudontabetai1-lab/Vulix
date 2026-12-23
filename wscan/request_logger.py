@@ -927,6 +927,7 @@ class RequestLogger:
         run_id: str = "", episode_id: str = "", correlation_id: str = "",
         destination: str = "", sent_categories=None, redaction_counts=None,
         privacy_decision: str = "", privacy_reason: str = "",
+        connection_id: str = "", fallback_from: str = "", fallback_reason: str = "",
     ) -> None:
         """LLM 呼び出し1回のメタデータを記録する（観測性）。
 
@@ -989,6 +990,12 @@ class RequestLogger:
             record["privacy_reason"] = str(privacy_reason)[:64]
         if discarded_count:
             record["injection_signals_discarded_count"] = discarded_count
+        # 接続は ID だけを残す（URL・キーは残さない）。
+        if connection_id:
+            record["connection_id"] = str(connection_id)[:64]
+        if fallback_from:
+            record["fallback_from"] = str(fallback_from)[:64]
+            record["fallback_reason"] = str(fallback_reason)[:64]
         # 実際に永続化できた行だけ数える。失敗時に加算すると evidence.json の総数が
         # llm_calls.jsonl の実行数と食い違う。
         if self._append(self.llm_path, record):

@@ -2838,8 +2838,8 @@
       const thead = doc.createElement('thead');
       const headRow = doc.createElement('tr');
       const headers = isEn()
-        ? ['Role', 'Connection ID', 'Provider', 'Model', 'Source']
-        : ['役割', '接続 ID', 'プロバイダ', 'モデル', '出所'];
+        ? ['Role', 'Connection ID', 'Provider', 'Model', 'Source', 'Fallbacks (in order)']
+        : ['役割', '接続 ID', 'プロバイダ', 'モデル', '出所', 'フォールバック候補（順）'];
       headers.forEach((label) => {
         const th = doc.createElement('th');
         th.setAttribute('scope', 'col');
@@ -2862,7 +2862,7 @@
         if (list.length === 0) {
           const tr = doc.createElement('tr');
           const td = doc.createElement('td');
-          td.setAttribute('colspan', '5');
+          td.setAttribute('colspan', '6');
           td.textContent = isEn() ? 'No role mappings available.' : '役割別の接続情報はありません。';
           tr.appendChild(td);
           tbody.appendChild(tr);
@@ -2878,6 +2878,18 @@
             td.textContent = String(item[col] || '-');
             tr.appendChild(td);
           });
+          const cell = doc.createElement('td');
+          cell.dataset.col = 'fallbacks';
+          const fallbacks = Array.isArray(item.fallbacks) ? item.fallbacks : [];
+          if (!fallbacks.length) cell.textContent = '-';
+          fallbacks.forEach((fb, index) => {
+            const line = doc.createElement('div');
+            const where = fb.external ? (isEn() ? 'external' : '外部') : (isEn() ? 'local' : 'ローカル');
+            const verdict = fb.allowed ? (isEn() ? 'allowed' : '許可') : (isEn() ? 'blocked by policy' : '送信ポリシーで拒否');
+            line.textContent = `${index + 1}. ${fb.connection_id} (${fb.provider} / ${fb.model || '-'}, ${where}, ${verdict})`;
+            cell.appendChild(line);
+          });
+          tr.appendChild(cell);
           tbody.appendChild(tr);
         });
       };

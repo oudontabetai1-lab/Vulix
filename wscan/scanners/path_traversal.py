@@ -43,6 +43,7 @@ class PathTraversalScanner(BaseScanner):
     """Directory / path traversal vulnerability scanner (IPA 1.3)."""
 
     CHECK_TYPE = "path_traversal"
+    GENERATES_BEFORE_SEND = True
     CONTRACT = ScannerContract(
         execution_kinds=frozenset({ExecutionKind.FIELD_INJECTION}),
         capabilities=(
