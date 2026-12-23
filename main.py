@@ -4689,16 +4689,18 @@ async def run_serve(args):
             # (ブラウザの自動ダウンロードに頼らず、レポートと同じ場所に残す)
             try:
                 import json as _json, datetime as _dt
+                from wscan import output_masks
                 snapshot_path = engine.output_dir / "scan_config.json"
+                # 開始時に書くので、強制終了しても残らないよう書く時点で伏せる。
                 snapshot_path.write_text(
-                    _json.dumps(
+                    output_masks.mask(_json.dumps(
                         scan_config_snapshot(
                             submitted,
                             _dt.datetime.now().isoformat(timespec="seconds"),
                         ),
                         ensure_ascii=False,
                         indent=2,
-                    ),
+                    )),
                     encoding="utf-8",
                 )
             except Exception as _exc:

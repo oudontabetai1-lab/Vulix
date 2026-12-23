@@ -113,3 +113,51 @@ def test_read_apis_never_return_the_server_side_llm_urls(monkeypatch):
         assert response.status_code == 200, response.url
         for tag in ("Top", "Agent", "Hybrid", "Section", "Conn"):
             assert f"Pw{tag}99" not in response.text and f"Qk{tag}99" not in response.text, response.url
+
+
+def test_serve_masks_the_config_snapshot_when_it_is_written(monkeypatch, tmp_path):
+    """開始時の scan_config.json は、終了時の掃き出しを待たずに伏せてある（強制終了に備える）。"""
+    target = "http://op:DumSnap-Pw1@app.test/?token=DumSnap-Tk2"
+    monitors, done, seen = [], asyncio.Event(), []
+
+    class Server:
+        should_exit = False
+
+        def __init__(self, _config):
+            pass
+
+        async def serve(self):
+            await done.wait()
+
+    class Engine:
+        def __init__(self, **kwargs):
+            self.output_dir, self.wave_errors = tmp_path, []
+
+        async def run(self):
+            seen.append((tmp_path / "scan_config.json").read_text(encoding="utf-8"))
+            done.set()
+            raise RuntimeError("stop before the end-of-scan sweep matters")
+
+    async def awaiting(monitor):
+        if not monitors:
+            monitors.append(monitor)
+            monitor.scan_request_data = {"url": target, "checks": ["xss"], "llm": "none"}
+            monitor.scan_request_event.set()
+
+    monkeypatch.setattr(main, "_CFG", {"llm_provider": "none"})
+    monkeypatch.setattr(uvicorn, "Server", Server)
+    monkeypatch.setattr("wscan.engine.ScanEngine", Engine)
+    monkeypatch.setattr(MonitorServer, "emit_awaiting_config", awaiting)
+    monkeypatch.setattr(MonitorServer, "prune_old_scans", lambda _: [])
+    monkeypatch.setattr(MonitorServer, "trigger_due_schedules", lambda _: None)
+    monkeypatch.setattr(main.webbrowser, "open", lambda _: None)
+    monkeypatch.setattr(sys, "argv", ["main.py", "serve", "--host", "127.0.0.1", "--port", "19882"])
+
+    async def run():
+        task = asyncio.create_task(main.run_serve(main.parse_args()))
+        await asyncio.wait_for(done.wait(), timeout=10)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+    assert seen and "DumSnap-Pw1" not in seen[0] and "DumSnap-Tk2" not in seen[0]
