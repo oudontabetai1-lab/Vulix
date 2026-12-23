@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, TYPE_CHECKING
 
+from . import output_masks
 from .url_normalize import key_url, normalize_url_for_key
 from .attempt_ledger import payload_fingerprint
 
@@ -788,7 +789,8 @@ def save_checkpoint(output_dir: str | Path, state: CheckpointState) -> Path:
                 state.completed_units.discard("\x1f".join(legacy_adaptive_parts))
         data["completed_units"] = sorted(completed)
 
-    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    # 設定 URL の秘密は戻せる形で伏せる（load で元に戻るので、単位の照合は変わらない）。
+    tmp.write_text(output_masks.mask(json.dumps(data, ensure_ascii=False)), encoding="utf-8")
     tmp.replace(path)  # 同一ディレクトリ内 rename は原子的
     return path
 
@@ -805,7 +807,7 @@ def load_checkpoint(path: str | Path) -> Optional[CheckpointState]:
     if not p.exists():
         return None
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(output_masks.unmask(p.read_text(encoding="utf-8")))
     except (json.JSONDecodeError, OSError):
         return None
     if not isinstance(data, dict):

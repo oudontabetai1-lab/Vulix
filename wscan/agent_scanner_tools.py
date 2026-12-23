@@ -11,6 +11,7 @@ import subprocess
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
+from wscan import output_masks
 from wscan.agent_harness import AgentRole, WorkStatus
 from wscan.injection_point import InjectionPoint, parse_pointer
 from wscan.runtime_scope_guard import ScopePolicy, evaluate_scope
@@ -519,7 +520,7 @@ class AgentScannerTools:
 
     def _load_points(self):
         try:
-            data = json.loads(self.points_path.read_text(encoding="utf-8"))
+            data = json.loads(output_masks.unmask(self.points_path.read_text(encoding="utf-8")))
             self.points = data if isinstance(data, dict) else {}
         except (OSError, ValueError):
             self.points = {}
@@ -1733,7 +1734,7 @@ class AgentScannerTools:
         if not path.exists():
             return False
         try:
-            for line in path.read_text(encoding="utf-8").splitlines():
+            for line in output_masks.unmask(path.read_text(encoding="utf-8")).splitlines():
                 if not line.strip():
                     continue
                 attempt = json.loads(line)
@@ -1821,7 +1822,7 @@ class AgentScannerTools:
             return None, False
         latest = None
         try:
-            for line in path.read_text(encoding="utf-8").splitlines():
+            for line in output_masks.unmask(path.read_text(encoding="utf-8")).splitlines():
                 if not line.strip():
                     continue
                 record = json.loads(line)
@@ -1844,7 +1845,7 @@ class AgentScannerTools:
         if not path.exists():
             return False
         try:
-            for line in path.read_text(encoding="utf-8").splitlines():
+            for line in output_masks.unmask(path.read_text(encoding="utf-8")).splitlines():
                 if not line.strip():
                     continue
                 record = json.loads(line)

@@ -618,11 +618,13 @@ def test_review_names_are_append_only_and_ambiguous_manual_payload_is_rejected()
     second = engine._review_url_table([a, b])
     third = engine._review_url_table([c, b])
     (name_a,), name_b = first, [n for n, url in second.items() if url == b][0]
-    assert second[name_a] == a and third[name_b] == b and len(engine._review_urls) == 3
-    assert [url for _name, url in engine._review_urls.items()] == [a, b, c]
+    # 重なった時点で 1 件目にも番号付きの名前が付き、画面に出る
+    alias_a = [n for n, url in second.items() if url == a][0]
+    assert alias_a != name_a and third[name_b] == b
+    assert [url for _name, url in engine._review_urls.items()] == [a, b, a, c]
     # 番号の無い表示は A の名前でもあるが、B も同じ表示になるので推測しない
     assert engine._real_url(name_a) is None
-    assert engine._real_url(name_b) == b
+    assert engine._real_url(alias_a) == a and engine._real_url(name_b) == b
 
     sent, statuses = [], []
     engine.controller = NS(_active=True)
@@ -645,6 +647,8 @@ def test_review_names_are_append_only_and_ambiguous_manual_payload_is_rejected()
     monitor.manual_payload_queue.put_nowait({"url": name_a, "field": "q", "payload": "p"})
     asyncio.run(listen())
     assert not sent and ["一意に決まりません" in message for message in statuses] == [True]
+    # 拒否文は、実際に送れる名前を挙げる
+    assert alias_a in statuses[0] and name_b in statuses[0]
 
 
 def test_auto_config_restores_the_shown_base_url(monkeypatch):

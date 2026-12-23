@@ -17,7 +17,9 @@ from typing import Any
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
-from wscan.permission_boundary import EXPLORATION_METHODS, ExecutionProfile, parse_execution_profile
+from wscan.permission_boundary import (
+    DenialReason, EXPLORATION_METHODS, ExecutionProfile, parse_execution_profile,
+)
 from wscan.request_logger import redact_text as _redact_secret_text
 from wscan.runtime_scope_guard import ScopePolicy
 from wscan.settings_schema import preview_workspace_migration
@@ -402,6 +404,31 @@ def _read_scan_stored_config(server: Any, scan_id: str) -> dict[str, Any] | None
     return None
 
 
+_STORED_USERINFO = re.compile(r"(?<=//)__redacted\d*__@")
+
+
+def _assessment_scans(server: Any, assessment_id: str):
+    """Assessment に属する保存済みスキャンの ``(scan_id, 一覧の項目, 保存設定)``。"""
+    scopes = server._list_context_chat_scopes() if hasattr(server, "_list_context_chat_scopes") else []
+    for item in scopes:
+        if isinstance(item, dict) and str(item.get("assessment_id") or "default") == assessment_id:
+            sid = str(item.get("scan_id") or "").strip()
+            yield sid, item, _read_scan_stored_config(server, sid) or {}
+
+
+def _has_unknown_exclusion(stored: dict) -> bool:
+    return has_config_mark(json.dumps(stored.get("exclude_urls") or ""))
+
+
+def _scope_refusal_reason(server: Any, assessment_id: str) -> str:
+    """スコープを作れなかった理由のうち、「未設定」ではないもの。"""
+    for sid, _item, stored in _assessment_scans(server, assessment_id):
+        if _has_unknown_exclusion(stored):
+            return (f"除外 URL の範囲が分からない保存済みスキャン（{sid}）があるため、探索しません。"
+                    "除外が伏せ字で保存されています。そのスキャンを削除してください。")
+    return ""
+
+
 def _resolve_server_scope_policy(server: Any, assessment_id: str) -> tuple[ScopePolicy | None, str]:
     """サーバー側の設定・保存済み Assessment スキャンだけから ScopePolicy を構築する。
 
@@ -412,16 +439,9 @@ def _resolve_server_scope_policy(server: Any, assessment_id: str) -> tuple[Scope
     access_urls: list[str] = []
     exclude_urls: list[str] = []
 
-    scopes = server._list_context_chat_scopes() if hasattr(server, "_list_context_chat_scopes") else []
-    for item in scopes:
-        if not isinstance(item, dict):
-            continue
-        if str(item.get("assessment_id") or "default") != assessment_id:
-            continue
-        sid = str(item.get("scan_id") or "").strip()
-        stored = _read_scan_stored_config(server, sid) or {}
+    for _sid, item, stored in _assessment_scans(server, assessment_id):
         # 範囲の分からない除外が残るスキャンがあれば、除外を落として広げずに探索を拒否する。
-        if has_config_mark(json.dumps(stored.get("exclude_urls") or "")):
+        if _has_unknown_exclusion(stored):
             return None, ""
         for u in _extract_urls(stored.get("url")) + _extract_urls(item.get("target")):
             target_urls.append(u)
@@ -447,6 +467,9 @@ def _resolve_server_scope_policy(server: Any, assessment_id: str) -> tuple[Scope
     # 重複除去しつつサーバー側ホスト制限（_scope_error）に違反する URL を除外
     scope_checker = getattr(server, "_scope_error", None)
     clean_targets: list[str] = []
+    # userinfo だけが伏せ字なら、外してもホストは変わらない。
+    target_urls = [_STORED_USERINFO.sub("", u) for u in target_urls]
+    access_urls = [_STORED_USERINFO.sub("", u) for u in access_urls]
     for u in dict.fromkeys(target_urls):
         if has_config_mark(u) or (callable(scope_checker) and scope_checker(u)):
             continue
@@ -894,6 +917,9 @@ def register_workspace_routes(app: Any, server: Any) -> None:
         http_status = 200 if evaluation.transitioned else (409 if evaluation.status == "held" else 403)
         response_payload: dict[str, Any] = {
             **evaluation.to_dict(),
+            **({"reason": refusal} if scope_policy is None
+               and evaluation.reason_code == DenialReason.UNCONFIGURED_SCOPE.value
+               and (refusal := _scope_refusal_reason(server, safe_aid)) else {}),
             "assessment_id": safe_aid,
             "principal_id": principal,
             "communication": comm,
@@ -1213,6 +1239,7 @@ def register_workspace_routes(app: Any, server: Any) -> None:
             browser_runtime_available=True,
             sasori_crawl_enabled=sasori_enabled,
             sasori_dir=sasori_dir,
+            scope_reason="" if scope_policy else _scope_refusal_reason(server, assessment_id),
         )
         mgr = _exploration_manager_for(server)
         runtime_states = mgr.get_method_states(principal, assessment_id)

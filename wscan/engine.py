@@ -39,7 +39,7 @@ from types import SimpleNamespace
 from typing import Optional
 from urllib.parse import urlparse, urljoin, parse_qs, urlsplit, unquote
 
-from wscan import url_scope
+from wscan import output_masks, url_scope
 from wscan.i18n import observability_caveat
 from wscan import js_form_detect
 from wscan.state_profile import VALID_PROFILES
@@ -1621,6 +1621,14 @@ class ScanEngine:
             default_payloads=payloads_data,
             prompt_templates=prompt_templates,
             enable_web_browsing=enable_llm_web_browsing,
+        )
+        # console と成果物から伏せる、設定・入力された URL（run の間だけ有効）。
+        self._mask_urls = output_masks.config_urls(
+            targets=[self.target_url, self.target_urls], access=self.access_urls,
+            exclude=self.exclude_urls, proxy=self.proxy, login_url=self.login_url, flows=flows,
+            llm_base_urls=[self.payload_gen.openai_base_url, self.payload_gen.ollama_url],
+            llm_connections=llm_connections, allowed_llm_endpoints=allowed_llm_endpoints,
+            webhook_url=webhook_url,
         )
         # LLM 呼び出し観測性：complete_text がここから logger を getattr で拾う。
         self.payload_gen.request_logger = self.request_logger
@@ -4161,7 +4169,9 @@ class ScanEngine:
     async def run(self):
         # serve は同時 1 スキャン。例外・中断時も次のスキャンへ値を持ち越さない。
         try:
-            return await self._run()
+            with output_masks.scope(getattr(self, "_mask_urls", {})):
+                output_masks.add_output_dir(getattr(self, "output_dir", None))
+                return await self._run()
         finally:
             url_scope.clear_secret_values()
 
@@ -9932,7 +9942,7 @@ class ScanEngine:
             safe = url_scope.redact_url_fields({**evidence, "findings": []})  # visited_urls・scan_matrix 等
             safe["target"] = url_scope.redact_url_values(self.target_url)
             safe["findings"] = [url_scope.redact_finding_dict(f) for f in evidence["findings"]]
-            json.dump(safe, fp, ensure_ascii=False, indent=2)
+            fp.write(output_masks.mask(json.dumps(safe, ensure_ascii=False, indent=2)))
         console.print(f"  [dim]Evidence:[/dim] {evidence_path}")
         if llm_summary.get("provider") != "none":
             console.print(
@@ -10147,10 +10157,16 @@ class ScanEngine:
             check_type = msg.get("check_type", "xss")
             if not url or not field_name or not payload:
                 continue
+            shown = url
             url = self._real_url(url)
             if url is None:
+                table = getattr(self, "_review_urls", {})
+                names = sorted(
+                    name for name, real in table.items()
+                    if url_scope.has_config_mark(name) and self._shown_url(real) == shown)
                 reason = ("手動ペイロードを送りませんでした: 伏字の URL がどのページか一意に決まりません。"
-                          "レビュー画面の番号付き URL か、伏せる部分の無い URL を指定してください。")
+                          + (f"次のどれかを指定してください: {' , '.join(names)}" if names
+                             else "伏せる部分の無い URL を指定してください。"))
                 console.print(f"  [yellow][U-3 Manual] {reason}[/yellow]")
                 await self.monitor.emit_status(reason, "running")
                 continue

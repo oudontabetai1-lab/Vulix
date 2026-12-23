@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from wscan import output_masks
 from wscan.probe_ledger import (
     ProbeAttemptRecord,
     ProbeOutcome,
@@ -467,7 +468,7 @@ class ProbeLedger:
                         if not line:
                             continue
                         try:
-                            rec = json.loads(line)
+                            rec = json.loads(output_masks.unmask(line))
                         except ValueError:
                             skipped += 1
                             continue  # 壊れた行はスキップ（＝正本の破損＝証跡欠落）
@@ -505,7 +506,7 @@ class ProbeLedger:
             self.manifest.note_gap("completion_plan_missing_on_resume")
         if manifest_path.exists():
             try:
-                prior = json.loads(manifest_path.read_text(encoding="utf-8"))
+                prior = json.loads(output_masks.unmask(manifest_path.read_text(encoding="utf-8")))
             except (OSError, ValueError):
                 # 既存 manifest が読めない/壊れている＝欠落状態を復元できない
                 self.manifest.note_gap("prior_manifest_unreadable")
@@ -576,7 +577,7 @@ class ProbeLedger:
             try:
                 line = to_jsonl_line(record)
                 with open(self._path, "a", encoding="utf-8") as fh:
-                    fh.write(line + "\n")
+                    fh.write(output_masks.mask(line) + "\n")
             except (OSError, ValueError, UnicodeError) as exc:
                 # write/直列化/エンコード失敗（不正 UTF-8・lone surrogate 等）＝証跡は失われた。
                 # 以後の append を止める（quarantine）。
@@ -614,7 +615,7 @@ class ProbeLedger:
                     logging_failed=self.evidence_incomplete, execution_success=execution_success,
                 )
                 tmp_path.write_text(
-                    json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True),
+                    output_masks.mask(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True)),
                     encoding="utf-8",
                 )
                 os.replace(tmp_path, manifest_path)

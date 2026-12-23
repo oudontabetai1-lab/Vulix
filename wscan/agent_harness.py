@@ -19,6 +19,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Iterable
 
+from wscan import output_masks
 from wscan.content_provenance import (
     detect_injection_signal_details, normalize_injection_signals,
 )
@@ -2024,7 +2025,7 @@ class AgentHarness:
                 data, ensure_ascii=False, sort_keys=True, separators=(",", ":")
             )
             with open(path, "a", encoding="utf-8") as stream:
-                stream.write(line + "\n")
+                stream.write(output_masks.mask(line) + "\n")
                 stream.flush()
                 os.fsync(stream.fileno())
         except (OSError, UnicodeError, ValueError) as exc:
@@ -2117,7 +2118,7 @@ class AgentHarness:
         if not self.state_path.exists():
             raise ValueError("Agent resume state was not found")
         try:
-            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            data = json.loads(output_masks.unmask(self.state_path.read_text(encoding="utf-8")))
         except (OSError, ValueError, UnicodeError) as exc:
             raise ValueError(f"Agent resume state is unreadable: {type(exc).__name__}") from exc
         if not isinstance(data, dict):
@@ -2132,7 +2133,7 @@ class AgentHarness:
                 record.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":")
             )
             with open(self.trace_path, "a", encoding="utf-8") as stream:
-                stream.write(line + "\n")
+                stream.write(output_masks.mask(line) + "\n")
                 stream.flush()
                 os.fsync(stream.fileno())
         except (OSError, UnicodeError, ValueError) as exc:
@@ -2147,7 +2148,7 @@ class AgentHarness:
                 data, ensure_ascii=False, indent=2, sort_keys=True
             )
             with open(tmp_path, "w", encoding="utf-8") as stream:
-                stream.write(encoded)
+                stream.write(output_masks.mask(encoded))
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(tmp_path, path)

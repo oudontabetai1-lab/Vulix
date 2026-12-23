@@ -11,6 +11,7 @@ from urllib.parse import urljoin, urlparse, urlsplit
 
 import httpx
 
+from . import output_masks
 from .browser import _playwright_proxy_options
 from .url_normalize import normalize_proxy_server
 
@@ -569,5 +570,5 @@ async def run_preflight(
 def write_result(output_dir: str | Path, report: dict) -> None:
     Path(output_dir).mkdir(parents=True, exist_ok=True)
     (Path(output_dir) / "preflight.json").write_text(
-        json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        output_masks.mask(json.dumps(report, ensure_ascii=False, indent=2)) + "\n", encoding="utf-8"
     )

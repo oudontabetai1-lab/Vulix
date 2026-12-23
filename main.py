@@ -4043,6 +4043,16 @@ async def run_serve(args):
     server = uvicorn.Server(config)
 
     async def run_one_scan(cfg):
+        """1 件のスキャンを、設定 URL の秘密を console と成果物から伏せて実行する。"""
+        from wscan import output_masks
+        from wscan.url_scope import restore_config_urls
+
+        resolved = restore_config_urls(cfg, monitor.default_scan_cfg)
+        with output_masks.scope(_mask_urls_from(resolved),
+                                restored=output_masks.restored_urls(cfg, resolved)):
+            return await _run_one_scan(cfg)
+
+    async def _run_one_scan(cfg):
         """Run a single scan for one submitted config and return when done.
 
         Unlike the legacy one-shot flow, this never shuts the server down —
@@ -4912,8 +4922,9 @@ async def run_triage(args):
     # Optional JSON output
     output_file = getattr(args, "output", None)
     if output_file:
+        from wscan import output_masks
         Path(output_file).write_text(
-            __import__("json").dumps(report.to_dict(), ensure_ascii=False, indent=2),
+            output_masks.mask(__import__("json").dumps(report.to_dict(), ensure_ascii=False, indent=2)),
             encoding="utf-8",
         )
         console.print(f"\n[green]Triage report saved:[/green] {output_file}")
@@ -5060,11 +5071,18 @@ async def run_batch(args):
     if getattr(args, "output", ""):
         runner.output_base = Path(args.output)
 
-    await runner.run()
+    from wscan import output_masks
 
-    console.print(runner.summary_text())
-    summary_path = runner.save_batch_summary_json()
-    console.print(f"\n  [dim]Batch summary:[/dim] {summary_path}")
+    urls = output_masks.config_urls(targets=[t.url for t in runner.targets],
+                                    proxy=runner.global_kwargs.get("proxy", ""))
+    urls["login_url"] = [t.login_url for t in runner.targets if t.login_url]
+    with output_masks.scope(urls):
+        output_masks.add_output_dir(runner.output_base)
+        await runner.run()
+
+        console.print(runner.summary_text())
+        summary_path = runner.save_batch_summary_json()
+        console.print(f"\n  [dim]Batch summary:[/dim] {summary_path}")
     return runner.results
 
 
@@ -5328,6 +5346,35 @@ def main():
     configure_console()
     _install_sigterm_sasori_cleanup()
     args = parse_args()
+    if args.command in {"scan", "replay", "agent", "triage", "batch"}:
+        from wscan import output_masks
+        # スキャン後の表示（終了理由など）も含め、コマンド全体で設定 URL の秘密を伏せる。
+        with output_masks.scope(_mask_urls_from(vars(args))):
+            _dispatch(args)
+    else:
+        _dispatch(args)
+
+
+def _mask_urls_from(cfg: dict) -> dict:
+    """CLI の引数・画面からの送信設定から、伏せ字の対象になる URL を集める。"""
+    from wscan import output_masks
+
+    return output_masks.config_urls(
+        targets=[cfg.get("url"), cfg.get("target_urls")],
+        access=cfg.get("access_urls"),
+        exclude=cfg.get("exclude_urls"),
+        proxy=cfg.get("proxy") or "",
+        login_url=cfg.get("login_url") or "",
+        llm_base_urls=[str(cfg.get(key) or "") for key in (
+            "llm_base_url", "openai_base_url", "ollama_url",
+            "agent_ollama_url", "hybrid_ollama_url")],
+        llm_connections=cfg.get("llm_connections"),
+        allowed_llm_endpoints=cfg.get("allowed_llm_endpoints"),
+        webhook_url=cfg.get("notify_webhook") or cfg.get("webhook_url") or "",
+    )
+
+
+def _dispatch(args):
     try:
         if args.command == "setup":
             asyncio.run(run_setup(args))
