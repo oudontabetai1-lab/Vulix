@@ -84,3 +84,4 @@ tests/test_sasori_provider.py # pure unit tests for CrawlerProvider / SasoriProv
 tests/test_ui_workspace_ux.py # synthetic workspace UX and state contract tests (no browser, no network, no scan)
 tests/test_secret_exposure.py # secret hint and /api/config/defaults URL redaction tests (TestClient only; no server, browser, network or scan)
 tests/test_ui_setup_scope_toggles.py # UIHarness headless /app Setup scope/TLS checkbox payload tests with mocked WebSocket (loopback only, no scan)
+tests/test_serve_csrf.py # pure TestClient cross-origin/content-type rejection; no server, network, browser or scan

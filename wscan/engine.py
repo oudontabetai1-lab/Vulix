@@ -5869,6 +5869,7 @@ class ScanEngine:
 
     def _serialize_plans(self, plans: dict) -> list:
         """Convert plans dict → JSON-serialisable list for the web dashboard."""
+        names = self._review_names(plans)
         result = []
         for url, plan in plans.items():
             fields = []
@@ -5884,12 +5885,57 @@ class ScanEngine:
                     "skip": False,
                 })
             result.append({
-                "url": url,
+                "url": names[url],
                 "page_purpose": plan.page_purpose,
                 "planned_by": plan.planned_by,
                 "fields": fields,
             })
         return result
+
+    def _shown_url(self, url: str) -> str:
+        shown = getattr(getattr(self, "monitor", None), "shown_url", None)
+        return shown(url) if shown else url_scope.redact_url_values(url)
+
+    def _review_names(self, urls) -> dict:
+        """``{実 URL: レビュー画面へ渡す値}``。
+
+        伏せ処理は配信側で 1 回だけ行う（登録値の置換は冪等でない）ので、通常は実 URL のまま渡す。
+        表示が衝突する URL だけ番号付きの表示名にする。
+        """
+        return {
+            real: real if name == self._shown_url(real) else name
+            for name, real in self._review_url_table(urls).items()
+        }
+
+    def _review_url_table(self, urls) -> dict:
+        """レビュー画面へ配る ``{表示形: 実 URL}``。戻りの引き当て用にも覚えておく。"""
+        table = url_scope.numbered_shown_urls(urls, self._shown_url)
+        self._review_urls = {**getattr(self, "_review_urls", {}), **table}
+        return table
+
+    def _real_url(self, url: str) -> Optional[str]:
+        """画面から戻った URL を実 URL にする。対応が決まらない伏字入りは ``None``。"""
+        table = getattr(self, "_review_urls", {})
+        if url in table:
+            return table[url]
+        matches = {u for u in getattr(self, "visited_urls", ()) if self._shown_url(u) == url}
+        if len(matches) == 1:
+            return matches.pop()
+        return None if matches or url_scope.has_config_mark(url) else url
+
+    def _real_flow(self, flow):
+        """シナリオの移動先を実 URL にする。引き当てられない伏字があれば ``None``。"""
+        if not isinstance(flow, dict):
+            return flow
+        steps = []
+        for step in flow.get("steps") or []:
+            if isinstance(step, dict) and isinstance(step.get("url"), str) and step["url"]:
+                real = self._real_url(step["url"])
+                if real is None:
+                    return None
+                step = {**step, "url": real}
+            steps.append(step)
+        return {**flow, "steps": steps}
 
     def _apply_plan_edits(self, plans: dict, edits: dict) -> None:
         """
@@ -5898,12 +5944,12 @@ class ScanEngine:
         edits format:
           {url: {field_name: {risk_score, priority_checks, custom_payloads, skip}}}
         """
-        # ダッシュボードへは資格情報値を伏せた URL で渡しているため、戻りの URL を元の URL に引き直す
-        shown: dict[str, list] = {}
-        for u in plans:
-            shown.setdefault(url_scope.redact_url_values(u), []).append(u)
+        # ダッシュボードへは伏せた URL を渡しているため、同じ対応表で元の URL に引き直す
+        shown = self._review_url_table(plans)
         for url, field_edits in edits.items():
-            for target in ([url] if url in plans else shown.get(url, [])):
+            # 画面が返すのは表示名なので対応表を先に見る（実 URL と同じ文字列でも取り違えない）
+            target = shown.get(url, url)
+            if target in plans:
                 self._apply_page_edits(plans[target], field_edits)
 
     @staticmethod
@@ -5917,7 +5963,9 @@ class ScanEngine:
             if "priority_checks" in fe:
                 fp.priority_checks = list(fe["priority_checks"])
             # 伏せ字入りで戻った payload は engine の実 payload を壊すので上書きしない
-            if "custom_payloads" in fe and not url_scope.has_secret_marker(json.dumps(fe["custom_payloads"])):
+            if "custom_payloads" in fe and not (
+                    url_scope.has_secret_marker(json.dumps(fe["custom_payloads"]))
+                    or url_scope.has_config_mark(json.dumps(fe["custom_payloads"]))):
                 fp.custom_payloads = dict(fe["custom_payloads"])
             if fe.get("skip"):
                 fp.risk_score = 0   # score=0 causes field to be skipped
@@ -6397,9 +6445,11 @@ class ScanEngine:
         # Track scenarios already merged so re-crawl loops do not duplicate them.
         applied_flow_sigs: set[str] = set()
         while True:
+            actions = [f.get("action") or p.url for p in current for f in (p.forms or [])]
+            names = self._review_names([p.url for p in current] + actions)
             pages_data = [
                 {
-                    "url": p.url,
+                    "url": names[p.url],
                     "depth": p.depth,
                     "forms": len(p.forms or []),
                     "params": len(p.url_params or []),
@@ -6408,7 +6458,7 @@ class ScanEngine:
                     "param_names": list(p.url_params or []),
                     "form_details": [
                         {
-                            "action": (f.get("action") or p.url),
+                            "action": names[f.get("action") or p.url],
                             "method": (f.get("method") or "get"),
                             "fields": [
                                 {
@@ -6436,10 +6486,15 @@ class ScanEngine:
             action = await self.monitor.wait_for_crawl_review()
             command = (action.get("command") or "continue").lower()
 
-            extra_urls = [
-                u.strip() for u in (action.get("extra_urls") or [])
-                if isinstance(u, str) and u.strip().startswith(("http://", "https://"))
-            ]
+            extra_urls = []
+            for u in action.get("extra_urls") or []:
+                if not isinstance(u, str) or not u.strip():
+                    continue
+                real = self._real_url(u.strip())
+                if real is None:
+                    console.print("  [yellow][Crawl Review] 伏字の URL は使えないため除外しました[/yellow]")
+                elif real.startswith(("http://", "https://")):
+                    extra_urls.append(real)
             # 追加URLは除外パターンに合致するものを除いてシードに登録
             extra_urls = [
                 u for u in extra_urls
@@ -6464,6 +6519,10 @@ class ScanEngine:
                 if sig in applied_flow_sigs:
                     continue
                 applied_flow_sigs.add(sig)
+                raw_flow = self._real_flow(raw_flow)
+                if raw_flow is None:
+                    console.print("  [yellow][Crawl Review] 伏字の URL を含むシナリオは追加しません[/yellow]")
+                    continue
                 try:
                     self.flows.append(ScanFlow.from_dict(raw_flow))
                     console.print(
@@ -10081,9 +10140,13 @@ class ScanEngine:
             check_type = msg.get("check_type", "xss")
             if not url or not field_name or not payload:
                 continue
+            url = self._real_url(url)
+            if url is None:
+                console.print("  [yellow][U-3 Manual] 伏字の URL にはアクセスしません[/yellow]")
+                continue
             console.print(
                 f"  [bold cyan][U-3 Manual][/bold cyan] "
-                f"{check_type.upper()} payload on {field_name} @ {url}"
+                f"{check_type.upper()} payload on {field_name} @ {self._shown_url(url)}"
             )
             try:
                 scanner = self.scanners.get(check_type)

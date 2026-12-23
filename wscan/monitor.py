@@ -35,8 +35,8 @@ from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
 from wscan.url_scope import (
-    apply_url_masks, redact_config_url, redact_config_urls, redact_event_data, restore_config_urls,
-    restored_url_masks, split_config_url, unrestored_config_url_keys, ws_origin_allowed,
+    apply_url_masks, cross_site_rejection, redact_config_url, redact_config_urls, redact_event_data,
+    restore_config_urls, restored_url_masks, split_config_url, unrestored_config_url_keys, ws_origin_allowed,
 )
 from wscan.eta_estimator import EtaEstimator, EtaEstimate
 
@@ -415,6 +415,7 @@ class MonitorServer:
         self._terminal_status_conflicts: list[dict] = []
         # 実値へ戻した URL を出力から消す対応表（スキャンごとに serve が設定する）。
         self.url_masks: tuple = ()
+        self._manual_crawl_masks: tuple = ()
         self.api_findings: list[dict] = []   # emit_finding() で自動蓄積
         self.api_report_path: Optional[str] = None
         # 進捗のスナップショット（ポータルが /api/v1/scan/status でモニターを
@@ -552,7 +553,18 @@ class MonitorServer:
     @api_findings.setter
     def api_findings(self, findings: list) -> None:
         # engine が直接代入する経路があるので、イベント配信とは別にここでも伏せる。
-        self._api_findings = apply_url_masks(findings, self.url_masks)
+        self._api_findings = self._masked(findings)
+
+    def _masked(self, value):
+        """画面・API へ返す値の伏せ方。配るコピーだけでなく、保持する状態にも使う。"""
+        return redact_event_data(apply_url_masks(value, self.url_masks))
+
+    def shown_url(self, url: str) -> str:
+        """実 URL の画面上の表示形。"""
+        return self._masked({"url": url})["url"]
+
+    def _manual_status(self) -> dict:
+        return apply_url_masks(self.manual_crawl_session.status(), self._manual_crawl_masks)
 
     def _scope_error(self, url: str, shown: str = "") -> Optional[str]:
         """対象URLが許可スコープ外なら理由文字列、許可内なら None。"""
@@ -591,11 +603,15 @@ class MonitorServer:
             v = config.get(key)
             if isinstance(v, str):
                 for line in v.splitlines():
-                    # カンマは URL の一部にもなるので、表示形は分割前の行から作る。
-                    for u in (part.strip() for part in line.split(",")):
-                        if u:
-                            urls.append(u)
-                            shown[u] = redact_config_url(line)
+                    # カンマは URL の一部にもなる。次が scheme の所だけを URL の区切りとみなす。
+                    for segment in re.split(r",(?=\s*[A-Za-z][A-Za-z0-9+.-]*://)", line):
+                        form = redact_config_url(segment)
+                        # 伏せる部分が無ければ違反した値のホストを、あれば区切り全体の表示形を使う。
+                        plain = form == segment and "@" not in segment
+                        for u in (part.strip() for part in segment.split(",")):
+                            if u:
+                                urls.append(u)
+                                shown[u] = redact_config_url(u) if plain else form
             elif isinstance(v, (list, tuple)):
                 urls += [str(u).strip() for u in v if str(u).strip()]
         if config.get("login_url"):
@@ -703,6 +719,22 @@ class MonitorServer:
                 {"error": "認証が必要です。Authorization: Bearer <token> ヘッダーを付与してください。"},
                 status_code=401,
             )
+
+        # 後から登録した方が外側になるので、認証より先に（認証の有無に関係なく）効く。
+        @app.middleware("http")
+        async def _cross_site_middleware(request: Request, call_next):
+            rejected = cross_site_rejection(
+                request.method, request.url.path, request.headers,
+                request.url.scheme, self.allowed_ws_origins,
+            )
+            if rejected is None:
+                return await call_next(request)
+            status, message = rejected
+            _logger.warning(
+                "Rejected %s %r (%d, Origin %r)", request.method, request.url.path[:200],
+                status, request.headers.get("origin", "")[:200],
+            )
+            return JSONResponse({"error": message}, status_code=status)
 
         @app.get("/favicon.ico", include_in_schema=False)
         async def favicon():
@@ -2032,10 +2064,11 @@ class MonitorServer:
                 from wscan.manual_crawl import ManualCrawlSession
                 if self.manual_crawl_session and self.manual_crawl_session.running:
                     return JSONResponse(
-                        {"error": "manual crawl is already running", "status": self.manual_crawl_session.status()},
+                        {"error": "manual crawl is already running", "status": self._manual_status()},
                         status_code=409,
                     )
                 self.manual_crawl_session = ManualCrawlSession()
+                self._manual_crawl_masks = restored_url_masks(body, resolved)
                 from dataclasses import replace
                 from wscan.passive_observation import PassiveObservationPipeline
                 manual_config = replace(self.observation_pipeline.config, scan_id="")
@@ -2057,7 +2090,7 @@ class MonitorServer:
                         "totp_algorithm", body.get("mfa_totp_algorithm", "SHA1")
                     ),
                 )
-                status = apply_url_masks(status, restored_url_masks(body, resolved))
+                status = apply_url_masks(status, self._manual_crawl_masks)
                 await self.emit("manual_crawl_status", status)
                 return JSONResponse(status)
             except Exception as exc:
@@ -2116,7 +2149,8 @@ class MonitorServer:
             if not self.manual_crawl_session:
                 return JSONResponse({"error": "manual crawl is not running"}, status_code=404)
             try:
-                status = await self.manual_crawl_session.stop()
+                await self.manual_crawl_session.stop()
+                status = self._manual_status()
                 await self.emit("manual_crawl_status", status)
                 return JSONResponse(status)
             except Exception as exc:
@@ -2126,7 +2160,7 @@ class MonitorServer:
         async def api_manual_crawl_status():
             if not self.manual_crawl_session:
                 return JSONResponse({"running": False})
-            return JSONResponse(self.manual_crawl_session.status())
+            return JSONResponse(self._manual_status())
 
         @app.post("/api/v1/manual-crawl/import")
         async def api_manual_crawl_import(request: Request):
@@ -4293,7 +4327,7 @@ class MonitorServer:
         self.pending_interactive = {
             "type": event_type,
             "timestamp": time.time(),
-            "data": redact_event_data(data or {}),
+            "data": self._masked(data or {}),
         }
 
     def _clear_pending_interactive(self, *types: str) -> None:
@@ -4518,7 +4552,7 @@ class MonitorServer:
         """Send an event to all connected monitoring clients."""
         # 全イベントの単一の入口。履歴・WS 配信・派生状態（scan_gaps 等）に入る前に、設定済み資格情報の
         # 値を伏せる（ディスク出力と同じ値ベース redaction。画像は素通し）。
-        event_data = redact_event_data(apply_url_masks(data or {}, self.url_masks))
+        event_data = self._masked(data or {})
         # 明確に別スキャン/別実行に属する遅着イベントは、サーバー側スキャン記録から元 Assessment を解決して
         # 隔離記録し、実行中スキャンの状態・履歴・WS 配信を変更しない（解決不能時は unbound として保持する）。
         # 空の current_scan_id や暫定 ID 等の曖昧なイベントは通常経路へそのまま流す。
@@ -4853,7 +4887,7 @@ class MonitorServer:
 
     async def emit_finding(self, finding: dict):
         # D: CI/CD API — findings を自動蓄積（API 応答にも載るため emit と同じく伏せてから保持する）
-        finding = redact_event_data(finding)
+        finding = self._masked(finding)
         self.api_findings.append(finding)
         await self.emit("finding", finding)
 
@@ -4866,7 +4900,7 @@ class MonitorServer:
         初期 assumed のまま見えてしまう。安定キー（verification を含まない）で既存 snapshot を
         差し替え、finding_update を broadcast して最終 scan_complete を待たずに正す。
         """
-        finding = redact_event_data(finding)
+        finding = self._masked(finding)
         key = self._finding_snapshot_key(finding)
         for i, existing in enumerate(self.api_findings):
             if self._finding_snapshot_key(existing) == key:
@@ -4896,7 +4930,7 @@ class MonitorServer:
         fast_mode: bool = False,
     ):
         """Send scan configuration to the dashboard so it can render dynamic badges."""
-        self.api_target = redact_event_data(url) or self.api_target
+        self.api_target = self.shown_url(url) or self.api_target
         await self.emit("scan_config", {
             "url": url,
             "checks": checks,

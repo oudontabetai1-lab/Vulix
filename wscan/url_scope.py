@@ -110,6 +110,35 @@ def ws_origin_allowed(origin: str | None, host: str | None, ws_scheme: str, trus
     return got == _strict_origin(f"{scheme}://{host or ''}")
 
 
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+# multipart で受ける API。Content-Type の制限外（Origin の判定で守る）。
+_MULTIPART_PATHS = frozenset({"/api/v1/upload", "/api/v1/mfa/totp/preview"})
+
+
+def cross_site_rejection(method: str, path: str, headers, scheme: str, trusted=()) -> tuple[int, str] | None:
+    """状態を変える HTTP 要求を拒否するなら (status, 理由)、通すなら None。
+
+    *headers* は小文字キーで引けるマッピング。``Origin`` も ``Sec-Fetch-Site`` も無い
+    非ブラウザ（curl / CLI）は通す。``/api/`` は本文があるなら JSON に限り、
+    preflight の無い単純リクエストを受けない。
+    """
+    if method.upper() in _SAFE_METHODS:
+        return None
+    origin = headers.get("origin")
+    if origin is None:
+        if headers.get("sec-fetch-site", "").lower() == "cross-site":
+            return 403, "別サイトからの要求は受け付けません"
+    elif not ws_origin_allowed(origin, headers.get("host"), scheme, trusted):
+        return 403, "別オリジンからの要求は受け付けません（monitor.allowed_ws_origins を確認してください）"
+    if path.startswith("/api/") and path not in _MULTIPART_PATHS:
+        # 本文が無ければ通す（urllib は空 POST にも form の Content-Type を付ける）。
+        content_type = headers.get("content-type", "").split(";")[0].strip().lower()
+        has_body = headers.get("content-length", "0") != "0" or "transfer-encoding" in headers
+        if has_body and content_type != "application/json":
+            return 415, "Content-Type: application/json が必要です"
+    return None
+
+
 def host_matches(host: str, domain: str, *, allow_subdomain: bool = True) -> bool:
     """ホストが domain 自身か、その配下（サブドメイン）かを返す。
 
@@ -720,7 +749,8 @@ def restore_config_urls(cfg: dict, configured: dict) -> dict:
 def restored_url_masks(submitted: dict, resolved: dict) -> tuple:
     """実値へ戻した URL を出力から消すための ``(実値, 表示形)``。長い順。
 
-    URL 全体に加え、userinfo と query・fragment は単独で現れても伏せる。
+    URL 全体に加え、``userinfo@``・``?query``・``#fragment`` の形で現れても伏せる。
+    裸の値は無関係な path や語まで壊すので置換しない（単独で現れる値は消せない）。
     """
     masks: dict = {}
     for key in CONFIG_URL_KEYS:
@@ -733,21 +763,48 @@ def restored_url_masks(submitted: dict, resolved: dict) -> tuple:
             if parts:
                 tail, userinfo = parts[3], parts[4]
                 query, _, fragment = tail.partition("#")
-                for secret in (userinfo.rstrip("@"), tail[1:], query[1:], fragment):
-                    if len(secret) >= 4:
-                        masks.setdefault(secret, CONFIG_REDACTED)
+                if userinfo:
+                    masks.setdefault(userinfo, f"{CONFIG_REDACTED}@")
+                for part in (query, f"#{fragment}"):
+                    if len(part) > 1:
+                        masks.setdefault(part, part[0] + CONFIG_REDACTED)
     return tuple(sorted(masks.items(), key=lambda item: len(item[0]), reverse=True))
 
 
 def apply_url_masks(value, masks: tuple):
-    """文字列葉とキーに ``restored_url_masks`` を適用した複製を返す。"""
+    """文字列葉に ``restored_url_masks`` を適用した複製を返す。dict のキーは変えない。"""
     if not masks:
         return value
     if isinstance(value, dict):
-        return {apply_url_masks(k, masks): apply_url_masks(v, masks) for k, v in value.items()}
+        return {k: apply_url_masks(v, masks) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [apply_url_masks(v, masks) for v in value]
     if isinstance(value, str):
         for raw, shown in masks:
-            value = value.replace(raw, shown)
+            if raw[0] in "?#":
+                # 値の続きがある場合は別の値（``?next=/`` と ``?next=/home``）なので置換しない。
+                value = re.sub(re.escape(raw) + r"(?![A-Za-z0-9_\-/%=+~])", lambda _m: shown, value)
+            elif raw.endswith("@"):
+                value = re.sub(r"(?<![A-Za-z0-9._%+-])" + re.escape(raw), lambda _m: shown, value)
+            else:
+                value = value.replace(raw, shown)
     return value
+
+
+def has_config_mark(text) -> bool:
+    """設定 URL の伏字が残っているか（このままアクセスしてはいけない）。"""
+    return bool(_RE_CONFIG_MARK.search(unquote_plus(str(text))))
+
+
+def numbered_shown_urls(urls, shown_url) -> dict:
+    """``{表示形: 実 URL}``。表示が同じになる別の URL は番号で区別する。"""
+    table: dict = {}
+    for url in urls:
+        shown = key = shown_url(url)
+        number = 1
+        while table.get(key, url) != url:
+            number += 1
+            key = (shown.replace(CONFIG_REDACTED, f"__redacted{number}__")
+                   if CONFIG_REDACTED in shown else f"{shown}#__redacted{number}__")
+        table[key] = url
+    return table

@@ -174,13 +174,13 @@ def normalize_proxy_server(raw: str) -> str:
         server = "http://" + server
     if any(char.isspace() for char in server):
         raise ValueError(
-            f"proxy の値が不正です（空白を含み URL として解釈できません）: {raw!r}. "
+            f"proxy の値が不正です（空白を含み URL として解釈できません）。"
             "例: http://127.0.0.1:8080"
         )
     parsed = urlsplit(server)
     if not parsed.scheme or not parsed.hostname:
         raise ValueError(
-            f"proxy の値が不正です（host を解釈できません）: {raw!r}. "
+            f"proxy の値が不正です（host を解釈できません）。"
             "例: http://127.0.0.1:8080"
         )
     return server
