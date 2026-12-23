@@ -445,6 +445,7 @@ class CheckpointState:
         from wscan import url_scope
         has_secret = any(
             url_scope.has_secret_marker(item) or url_scope.contains_secret_value(item)
+            or output_masks.mask(item) != item
             for item in candidates
         )
         entry = {"version": 1, "source": source, "candidates": list(candidates)}
@@ -694,7 +695,8 @@ class CheckpointState:
         ターゲット URL が一致し、要求チェックが保存時チェックの部分集合なら互換。
         新しいチェックを足した再開では「済み」が信用できないので非互換扱いにする。
         """
-        if key_url(self.target_url) != key_url(target_url):
+        # 保存した対象は伏せた形（``mask``）。伏せていない形（以前の版の保存）はキーで比べる。
+        if self.target_url != output_masks.mask(target_url) and key_url(self.target_url) != key_url(target_url):
             return False
         return set(checks or []).issubset(set(self.checks or []))
 
@@ -791,8 +793,7 @@ def save_checkpoint(output_dir: str | Path, state: CheckpointState) -> Path:
                 state.completed_units.discard("\x1f".join(legacy_adaptive_parts))
         data["completed_units"] = sorted(completed)
 
-    # 設定 URL の秘密は戻せる形で伏せる（load で元に戻るので、単位の照合は変わらない）。
-    tmp.write_text(output_masks.seal(json.dumps(data, ensure_ascii=False)), encoding="utf-8")
+    tmp.write_text(output_masks.mask(json.dumps(data, ensure_ascii=False)), encoding="utf-8")
     tmp.replace(path)  # 同一ディレクトリ内 rename は原子的
     return path
 
@@ -809,7 +810,7 @@ def load_checkpoint(path: str | Path) -> Optional[CheckpointState]:
     if not p.exists():
         return None
     try:
-        data = output_masks.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(p.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return None
     if not isinstance(data, dict):

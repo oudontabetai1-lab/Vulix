@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from . import output_masks
 from .remediation import _get_static
 from .scanners.base import Finding
 
@@ -40,10 +41,10 @@ def write_action_plan(findings: list[Finding], output_dir: Path) -> dict:
     md_path = output_dir / "remediation_plan.md"
 
     json_path.write_text(
-        json.dumps(plan, ensure_ascii=False, indent=2),
+        output_masks.mask(json.dumps(plan, ensure_ascii=False, indent=2)),
         encoding="utf-8",
     )
-    md_path.write_text(_build_markdown(tasks, review_items), encoding="utf-8")
+    md_path.write_text(output_masks.mask(_build_markdown(tasks, review_items)), encoding="utf-8")
 
     return {
         "json": str(json_path),

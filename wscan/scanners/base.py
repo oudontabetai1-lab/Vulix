@@ -14,6 +14,7 @@ from typing import Any, Optional, TYPE_CHECKING
 
 import httpx
 
+from wscan import output_masks
 from wscan.injection_point import (
     InjectionPoint,
     mutate_xml_payload,
@@ -4116,6 +4117,9 @@ class BaseScanner(ABC):
         if dedup_key in self.engine._finding_dedup:
             return None  # duplicate
         self.engine._finding_dedup.add(dedup_key)
+        restored = getattr(self.engine, "_restored_masked", None)
+        if restored and output_masks.seen_before(restored, dedup_key):
+            return None  # 読み戻した finding を見つけ直した
 
         # Auto-assign confidence level
         if confidence is None and dialog_confirmed:

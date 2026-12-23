@@ -180,14 +180,14 @@ class ProbeEvidenceLedger:
                 for line in stream:
                     if not line.strip():
                         continue
-                    row = output_masks.loads(line)
+                    row = json.loads(line)
                     if row.get("scan_id") == self.scan_id and row.get("attempt_id"):
                         self.attempts[str(row["attempt_id"])] = row
         except (OSError, ValueError, UnicodeError) as exc:
             self._record_logger_error("restore", exc)
         if self.manifest_path.exists():
             try:
-                manifest = output_masks.loads(self.manifest_path.read_text(encoding="utf-8"))
+                manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
                 if "generation" in manifest:
                     self._persisted_generation = int(manifest["generation"])
                 self.logger_errors.extend(manifest.get("logger_errors", []))
@@ -226,7 +226,7 @@ class ProbeEvidenceLedger:
         payload = json.dumps(self._manifest(status=status), ensure_ascii=False, sort_keys=True, indent=2)
         temporary = self.manifest_path.with_suffix(".tmp")
         try:
-            temporary.write_text(output_masks.seal(payload) + "\n", encoding="utf-8")
+            temporary.write_text(output_masks.mask(payload) + "\n", encoding="utf-8")
             os.replace(temporary, self.manifest_path)
         except OSError as exc:
             self.logger_errors.append({"operation": "manifest_write", "error": f"{type(exc).__name__}: {exc}"})
@@ -235,7 +235,7 @@ class ProbeEvidenceLedger:
     def _append_jsonl(self, path: Path, row: dict[str, Any], operation: str) -> None:
         try:
             with path.open("a", encoding="utf-8") as stream:
-                stream.write(output_masks.seal(
+                stream.write(output_masks.mask(
                     json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"))) + "\n")
                 stream.flush()
         except OSError as exc:

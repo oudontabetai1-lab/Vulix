@@ -6,13 +6,19 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import html
 import io
 import json
 import logging
 import os
+import random
+import re
 import subprocess
 import sys
+import time
+from collections import Counter
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 from rich.console import Console
@@ -20,13 +26,15 @@ from starlette.testclient import TestClient
 
 import wscan.monitor as monitor_mod
 from wscan import checkpoint as cp
-from wscan import output_masks, url_scope
+from wscan import output_masks, preflight, url_scope
+from wscan.action_plan import write_action_plan
 from wscan.agent_engine import AgentEngine
+from wscan.agent_scanner_tools import AgentScannerTools
 from wscan.engine import ScanEngine
 from wscan.llm_agent_browser import security_probe_allowed
 from wscan.monitor import MonitorServer
 from wscan.reproduction import write_reproduction_package
-from wscan.scanners.base import Finding
+from wscan.scanners.base import Finding, finding_dedup_key
 
 PASSWORD = "DumPw-Aa1"
 TOKEN = "DumTok-Bb2"
@@ -39,21 +47,11 @@ def _leaks(text: str) -> list[str]:
     return [secret for secret in SECRETS if secret in text]
 
 
-def _sealed(data) -> str:
-    return output_masks.seal(json.dumps(data, ensure_ascii=False))
-
-
-def _round_trip(data):
-    return output_masks.loads(_sealed(data))
-
-
-def test_mask_is_reversible_keeps_ordinary_arguments_and_ends_with_the_scope():
+def test_mask_keeps_ordinary_arguments_and_ends_with_the_scope():
     line = f"GET {TARGET} then {URLS['login_url']}"
     with output_masks.scope(URLS):
         masked = output_masks.mask(line)
         assert not _leaks(masked) and "page=1" in masked
-        record = {"url": TARGET, "evidence": line}
-        assert _round_trip(record) == record
     assert output_masks.mask(line) == line
     with pytest.raises(RuntimeError), output_masks.scope(URLS):
         raise RuntimeError("scan failed")
@@ -75,16 +73,14 @@ def test_concurrent_scans_do_not_share_masks():
     assert "second-pw" not in second and "first-pw" in second
 
 
-def test_text_already_containing_a_mark_is_not_restored_to_the_secret():
-    """対象サイトが返した ``__redacted__`` が、resume で設定の秘密に化けない。"""
-    crafted = f"http://127.0.0.1:9/?token=__redacted__ {TARGET} token=__redacted~__"
+def test_a_mark_returned_by_the_target_never_becomes_the_secret():
+    crafted = "http://127.0.0.1:9/?page=1&token=__redacted__"
     with output_masks.scope(URLS):
-        assert _round_trip({"url": TARGET, "note": crafted}) == {"url": TARGET, "note": crafted}
-    # 秘密の無い設定で書いたファイルを、proxy を足した設定で読み戻しても同じ。
-    crafted = "http://__redacted__@127.0.0.1:9/"
-    written = _sealed([crafted])
-    with output_masks.scope({"proxy": "http://u:DumPx-Gg7@127.0.0.1:1"}):
-        assert output_masks.loads(written) == [crafted]
+        shown = output_masks.mask(TARGET.replace(f"op:{PASSWORD}@", ""))
+        assert shown == crafted
+        assert output_masks.real_url(crafted, [crafted]) == crafted
+        assert cp.unit_key(crafted, "q", 0, "xss") != cp.unit_key(
+            crafted.replace("__redacted__", TOKEN), "q", 0, "xss")
 
 
 @pytest.mark.parametrize("userinfo", [
@@ -110,15 +106,17 @@ def test_at_sign_in_a_target_path_stays_readable():
 
 
 def test_checkpoint_on_disk_is_masked_and_resumes_with_the_same_units(tmp_path):
-    unit = cp.unit_key(TARGET, "q", 0, "xss")
-    state = cp.CheckpointState(target_url=TARGET, checks=["xss"], completed_units={unit},
-                               reached_urls=[TARGET])
     with output_masks.scope(URLS):
+        unit = cp.unit_key(TARGET, "q", 0, "xss")
+        state = cp.CheckpointState(target_url=TARGET, checks=["xss"], completed_units={unit},
+                                   reached_urls=[TARGET])
         path = cp.save_checkpoint(tmp_path, state)
         assert not _leaks(path.read_text(encoding="utf-8"))
+    with output_masks.scope(URLS):
         loaded = cp.load_checkpoint(tmp_path)
-    assert loaded.completed_units == {unit}
-    assert loaded.target_url == url_scope.redact_url_values(TARGET) or loaded.target_url == TARGET
+        assert loaded.completed_units == {cp.unit_key(TARGET, "q", 0, "xss")}
+        assert loaded.is_compatible_with(TARGET, ["xss"])
+        assert not loaded.is_compatible_with(TARGET.replace(":9/", ":19/"), ["xss"])
 
 
 def test_a_new_output_file_is_masked_at_scope_end(tmp_path):
@@ -306,163 +304,114 @@ def test_exploration_says_why_an_unknown_exclusion_blocks_it(tmp_path, monkeypat
     assert "除外が伏せ字で保存されています" in json.dumps(status, ensure_ascii=False)
 
 
-# ── resume で設定が変わっても、秘密は設定した接続先にしか戻らない ──────────────
+# ── resume の照合は伏せた形どうし。実値へは戻さない ─────────────────────────
 A = "http://zed:DumPw-A1@127.0.0.1:9/a?token=DumTok-A1&page=1"
-B = "http://DumUser-B2:DumPw-B2@127.0.0.1:19/b?token=DumTok-B2#access_token=DumFrag-B2"
-OTHERS = {
-    "proxy": "http://adm:DumPw-Px@127.0.0.1:8",
-    "webhook_url": "http://127.0.0.1:7/h?token=DumTok-0hook",
-    "llm_base_url": ["http://adm:DumPw-0llm@127.0.0.1:6/v1?token=DumTok-0llm"],
-    "allowed_llm_endpoints": ["http://adm:DumPw-0ep@127.0.0.1:5/?token=DumTok-0ep"],
-    "exclude_urls": ["http://adm:DumPw-0ex@127.0.0.1:4/x?token=DumTok-0ex"],
-}
-OWN = {  # origin のポート → そこへ戻ってよい秘密
-    9: ("DumPw-A1", "DumTok-A1", "DumTok-A9"),
-    19: ("DumUser-B2", "DumPw-B2", "DumTok-B2", "DumFrag-B2"),
-}
+B = "http://127.0.0.1:19/b?token=DumTok-B2"
 
 
-def _rows(*urls):
-    """checkpoint と同じく、URL の無い文字列は dict の ``url`` を手がかりにする。"""
-    return [{"url": url, "request": f"GET /x?{url.partition('?')[2]}",
-             "nested": {"unit": cp.unit_key(url, "q", 0, "xss")}} for url in urls]
+def _key(url: str) -> str:
+    return cp.unit_key(url, "q", 0, "xss")
 
 
-def _no_foreign_secret(rows):
-    for row in rows:
-        port = 9 if ":9/" in row["url"] else 19
-        text = json.dumps(row)
-        for other_port, secrets_ in OWN.items():
-            if other_port != port:
-                assert not [s for s in secrets_ if s in text], (port, text)
+def test_a_key_with_one_configured_value_matches_the_next_run_without_the_value():
+    keys = []
+    for _run in range(2):
+        with output_masks.scope({"target_urls": [A, B]}):
+            keys.append([_key(A), _key(B)])
+    assert keys[0] == keys[1] and "Dum" not in "".join(keys[0])
+    # 利用者が値を入れ替えても、済みの単位は引き続き一致する。
+    with output_masks.scope({"target_urls": [A.replace("DumTok-A1", "DumTok-A9"), B]}):
+        assert _key(A.replace("DumTok-A1", "DumTok-A9")) == keys[0][0]
 
 
-@pytest.mark.parametrize("first,second,restored", [
-    pytest.param({"target_urls": [A]}, {"target_urls": [A], **OTHERS}, [True], id="add-other-kinds"),
-    pytest.param({"target_urls": [A], **OTHERS}, {"target_urls": [A]}, [True], id="remove-other-kinds"),
-    pytest.param({"target_urls": [A, B]}, {"target_urls": [B, A]}, [True, True], id="reorder"),
-    pytest.param({"target_urls": [A, B]}, {"target_urls": [A], **OTHERS}, [True, False], id="remove-target"),
-    pytest.param({"target_urls": [A]}, {"target_urls": [B]}, [False], id="replace-target"),
-    pytest.param({"target_urls": [A, B]},
-                 {"target_urls": [A.replace("DumTok-A1", "DumTok-A9"), B]}, [True, True], id="new-value"),
-    pytest.param({"target_urls": [A]}, {}, [False], id="no-config"),
-    pytest.param({"target_urls": [A]}, {"proxy": A, "webhook_url": A}, [False], id="same-url-as-proxy"),
+@pytest.mark.parametrize("targets,url", [
+    # 同じ origin に値が 2 つ。
+    ([A, A.replace("DumTok-A1", "DumTok-A9")], A),
+    # 別の origin に設定した値。
+    ([A, B], "http://127.0.0.1:19/cb?token=DumTok-A1"),
+    # 設定と違う書き方。
+    ([A], "http://127.0.0.1:9/a?token=DumTok%2DA1"),
 ])
-def test_resume_with_other_urls_never_moves_a_secret_to_another_destination(first, second, restored):
-    originals = _rows(*first["target_urls"])
-    with output_masks.scope(first):
-        written = _sealed(originals)
-    assert "Dum" not in written
-    # 範囲の外で読んで書き直しても、内容は変わらない。
-    assert _sealed(output_masks.loads(written)) == written
-    with output_masks.scope(second):
-        loaded = output_masks.loads(written)
-        _no_foreign_secret(loaded)
-        for row, original, same in zip(loaded, originals, restored):
-            assert output_masks.is_unresolved(row) is not same
-            if same and "DumTok-A9" not in json.dumps(second):
-                assert row == original
-        # 戻せなかった分は、書き直しても同じ伏せ字のまま（次の resume でまた選べる）。
-        if not all(restored):
-            assert "Dum" not in _sealed(loaded)
+def test_an_ambiguous_key_is_unique_to_this_run(targets, url):
+    runs = []
+    for _run in range(2):
+        with output_masks.scope({"target_urls": targets}):
+            assert _key(url) == _key(url)
+            runs.append(_key(url))
+    assert runs[0] != runs[1] and "Dum" not in "".join(runs)
 
 
-def test_two_values_for_one_destination_are_told_apart_by_path_or_stay_masked():
-    paths = [f"http://127.0.0.1:9/{name}?token=DumTok-{name}" for name in ("a", "b")]
-    crawled = "http://127.0.0.1:9/c?token=DumTok-a"
-    with output_masks.scope({"target_urls": paths}):
-        loaded = _round_trip([*paths, crawled])
-    assert loaded[:2] == paths and output_masks.is_unresolved(loaded[2])
+def test_different_urls_never_share_a_key():
+    urls = [A, A.replace("DumTok-A1", "DumTok-A9"), A.replace("DumTok-A1", "DumTok-A1x"),
+            A.replace("DumTok-A1", "__redacted__"), A.replace("DumTok-A1", "\x1e\x1e"),
+            A.replace("DumTok-A1", "other")]
+    for targets in ([A], urls[:2]):
+        with output_masks.scope({"target_urls": targets}):
+            assert len({_key(url) for url in urls}) == len(urls)
 
 
-@pytest.mark.parametrize("text", [
-    # 別の接続先の URL が 1 語に混ざると、どちらの引数か決めない。
-    "http://127.0.0.1:19/x?next=http://127.0.0.1:9/&token=__redacted__",
-    "http://127.0.0.1:9/x?next=http%3A%2F%2F127.0.0.1%3A19%2F%3Ftoken%3D__redacted__",
-    "http://127.0.0.1:19/?token=__redacted__",
-    "http://__redacted__@127.0.0.1:19/",
-    "http://127.0.0.1:19/#__redacted__",
-    "http://127.0.0.1:19/ then token=__redacted__",
-    "//127.0.0.1:19/?token=__redacted__",
-    "<form action='//127.0.0.1:19/submit?token=__redacted__'>",
-    "url(//127.0.0.1:19/?token=__redacted__)",
-    r"{\"next\": \"\/\/127.0.0.1:19\/?token=__redacted__\"}",
-    r"http:\/\/127.0.0.1:19\/?token=__redacted__",
-    "%2F%2F127.0.0.1:19%2F%3Ftoken%3D__redacted__",
-    "&#x2F;&#x2F;127.0.0.1:19/?token=__redacted__",
-    "http://127.0.0.1:9/x?next=//127.0.0.1:19/&token=__redacted__",
-    "Location: //127.0.0.1:19/ token=__redacted__",
-    "///127.0.0.1:19/?token=__redacted__",
-    "////127.0.0.1:19/?token=__redacted__",
-    r"/\127.0.0.1:19/?token=__redacted__",
-    "/\t/127.0.0.1:19/?token=__redacted__",
-    "http:/\n/127.0.0.1:19/?token=__redacted__",
-    r"http:\/\/127.0.0.1:19\/?x=1&next=http://127.0.0.1:9/&token=__redacted__",
-    "http://127.0.0.1:19/\n?next=http://127.0.0.1:9/&token=__redacted__",
-    "Referer: http://127.0.0.1:19/\r\n\r\ntoken=__redacted__",
-])
-def test_a_mark_outside_the_configured_destination_stays_masked(text):
-    with output_masks.scope({"target_urls": [A, "http://127.0.0.1:9/#DumFrag-A1"]}):
-        loaded = output_masks.loads(json.dumps({"url": "http://127.0.0.1:9/", "note": text}))
-    assert "Dum" not in loaded["note"] and output_masks.is_unresolved(loaded["note"])
+def test_a_scan_without_secrets_keeps_the_same_keys():
+    url = "http://127.0.0.1:9/a?id=1&next=//home"
+    outside = _key(url)
+    with output_masks.scope({"target_urls": [url]}):
+        assert _key(url) == outside
+    with output_masks.scope(URLS):
+        assert _key(url) == outside
 
 
-@pytest.mark.parametrize("action", [
-    "//127.0.0.1:19/s", " //127.0.0.1:19/s", "/\t/127.0.0.1:19/s", "\\\\127.0.0.1:19/s",
-    "http:127.0.0.1:19", "%2F%2F127.0.0.1:19/s",
-])
-def test_an_unreadable_action_does_not_borrow_the_page_destination(action):
-    with output_masks.scope({"target_urls": [A]}):
-        loaded = output_masks.loads(json.dumps(
-            {"url": "http://127.0.0.1:9/", "form": {"action": action, "body": "token=__redacted__"}}))
-    assert output_masks.is_unresolved(loaded["form"]["body"])
-
-
-@pytest.mark.parametrize("record", [
-    {"note": "/x?next=http://127.0.0.1:9/&token=__redacted__"},
-    {"note": "next=http://127.0.0.1:9/&token=__redacted__"},
-    {"note": "/x?next= http://127.0.0.1:9/&token=__redacted__"},
-    {"form": {"action": "s?next=http://127.0.0.1:9/", "body": "token=__redacted__"}},
-    {"form": {"action": "\x01http:127.0.0.1:9", "body": "token=__redacted__"}},
-    {"form": {"action": "ht\ntp:127.0.0.1:9", "body": "token=__redacted__"}},
-    {"form": {"action": "http%3A%2F%2F127.0.0.1:9%2F", "body": "token=__redacted__"}},
-])
-def test_a_url_inside_a_value_does_not_replace_the_record_destination(record):
-    with output_masks.scope({"target_urls": [A]}):
-        loaded = output_masks.loads(json.dumps({"url": "http://127.0.0.1:19/", **record}))
-    assert "Dum" not in json.dumps(loaded) and output_masks.is_unresolved(loaded)
-
-
-@pytest.mark.parametrize("record", [
-    {"note": "token=__redacted__ http://127.0.0.1:9/"},
-    {"action": "s?next=http://127.0.0.1:9/", "body": "token=__redacted__"},
-    *({"url": "http://127.0.0.1:9/", "form": {"action": f"http://127.0.0.1:9{mark}@127.0.0.1:19/",
-                                               "body": "token=__redacted__"}}
-      for mark in ("%2F", "%23", "%3F", "%40", " ", "'", "<")),
-    *({"url": "http://127.0.0.1:9/", "note": f"http://127.0.0.1:9{mark}@127.0.0.1:19/?token=__redacted__"}
-      for mark in ("%2F", "%23", "%3F", " ", "'")),
-    {"url": "http://127.0.0.1:9 @127.0.0.1:19/?token=__redacted__"},
-    # 途中まで解いた段階だけが別の宛先を読む形。
-    {"url": "http://127.0.0.1:9/", "note": "http&#58;//127.0.0.1:9%2F@127.0.0.1:19/?token=__redacted__"},
-    {"url": "http://127.0.0.1:9/", "note": "http%3A//127.0.0.1:9&#47;@127.0.0.1:19/?token=__redacted__"},
-])
-def test_an_unknown_or_disputed_destination_stays_masked(record):
-    with output_masks.scope({"target_urls": [A]}):
-        loaded = output_masks.loads(json.dumps(record))
-    assert "Dum" not in json.dumps(loaded) and output_masks.is_unresolved(loaded)
-
-
-def test_a_relative_action_and_a_double_slash_path_keep_the_page_destination():
-    row = {"url": "http://127.0.0.1:9//a//b?token=DumTok-A1", "form": {"action": "s?x=1", "body": "token=DumTok-A1"}}
-    with output_masks.scope({"target_urls": [A]}):
-        assert _round_trip(row) == row
-
-
-def test_an_unresolved_mark_is_never_sent(tmp_path):
-    with output_masks.scope({"target_urls": [A]}):
-        written = _sealed({"url": A})
+def test_a_real_url_comes_only_from_an_exact_single_match():
+    other = A.replace("DumTok-A1", "DumTok-A9")
+    crawled = "http://127.0.0.1:9/c?token=DumTok-A1"
+    with output_masks.scope({"target_urls": [A, B]}):
+        shown, shown_b, shown_c = map(output_masks.mask, (A, B, crawled))
+        assert output_masks.real_url(shown) == A and output_masks.real_url(shown_b) == B
+        # 今回の巡回で知った URL だけが追加の候補。無ければ伏せた形のまま。
+        assert output_masks.real_url(shown_c) == shown_c
+        assert output_masks.real_url(shown_c, [crawled]) == crawled
+        # 別の接続先の値が、この接続先へ入ることはない。
+        foreign = "http://127.0.0.1:19/cb?token=__redacted__"
+        assert output_masks.real_url(foreign, [A, B, crawled]) == foreign
+    with output_masks.scope({"target_urls": [A, other]}):
+        assert output_masks.real_url(shown) == shown  # 2 つあるので選ばない
     with output_masks.scope({"target_urls": [B]}):
-        url = output_masks.loads(written)["url"]
+        assert output_masks.real_url(shown) == shown
+
+
+def test_restored_findings_are_all_kept_and_each_is_matched_once():
+    """同じ形に伏せられた別の URL の finding を、1 件にまとめない。"""
+    other = A.replace("DumTok-A1", "DumTok-A9")
+    with output_masks.scope({"target_urls": [A, other]}):
+        key = finding_dedup_key("xss", output_masks.mask(A), "q")
+        restored = Counter({key: 2})
+        assert output_masks.seen_before(restored, finding_dedup_key("xss", A, "q"))
+        assert output_masks.seen_before(restored, finding_dedup_key("xss", other, "q"))
+        assert not output_masks.seen_before(restored, finding_dedup_key("xss", A, "q"))
+        assert not output_masks.seen_before(restored, finding_dedup_key("xss", A, "other"))
+
+
+def test_resume_keeps_every_restored_finding(tmp_path):
+    other = A.replace("DumTok-A1", "DumTok-A9")
+    urls = {"target_urls": [A, other]}
+    with output_masks.scope(urls):
+        state = cp.CheckpointState(target_url=A, checks=["xss"], findings=[
+            _finding(A).to_dict(), _finding(other).to_dict()])
+        cp.save_checkpoint(tmp_path, state)
+    with output_masks.scope(urls):
+        engine = ScanEngine(url=A, checks=["xss"], output_dir=str(tmp_path), llm_provider="none",
+                            resume_dir=str(tmp_path))
+        engine._init_checkpoint()
+        assert len(engine.all_findings) == 2
+        assert engine.coverage_summary() is not None
+        # 見つけ直しても増えない。
+        for url in (A, other):
+            engine._record_finding(_finding(url))
+        assert len(engine.all_findings) == 2
+
+
+def test_a_restored_value_is_never_sent(tmp_path):
+    with output_masks.scope({"target_urls": [A]}):
+        url = output_masks.mask(A)
+    with output_masks.scope({"target_urls": [B]}):
         finding = Finding(url=url, field_name="q", check_type="xss", severity="low", payload="p",
                           evidence="e", request={"method": "GET", "url": url, "headers": {}},
                           injection_location="url_param")
@@ -471,7 +420,45 @@ def test_an_unresolved_mark_is_never_sent(tmp_path):
         write_reproduction_package([finding], tmp_path)
     script = (tmp_path / "reproduce.sh").read_text(encoding="utf-8")
     assert "curl " not in script and "skipped:" in script
-    assert output_masks._KEEP not in script + (tmp_path / "reproduction.json").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("source", [{"request": {"body": "k=__redacted__"}},
+                                    {"evidence_details": {"ws_url": "ws://h/?k=__redacted__"}}])
+def test_a_finding_without_provenance_checks_the_resent_fields_too(source):
+    finding = Finding(url="http://h/", field_name="q", check_type="websocket", severity="low",
+                      payload="p", evidence="e", **source)
+    assert ScanEngine._finding_has_unsendable_redaction(finding)
+
+
+def test_an_agent_point_with_a_mark_waits_to_be_found_again(tmp_path):
+    (tmp_path / "agent_scanner_points.json").write_text(json.dumps(
+        {"p1": {"url": "http://h/?token=__redacted__"}, "p2": {"url": "http://h/?id=1"}}), encoding="utf-8")
+    tools = AgentScannerTools.__new__(AgentScannerTools)
+    tools.points_path = tmp_path / "agent_scanner_points.json"
+    tools._load_points()
+    assert tools.points["p1"]["resume_unavailable"] is True
+    assert "resume_unavailable" not in tools.points["p2"]
+
+
+def test_audit_and_live_events_drop_credentials(tmp_path, monkeypatch):
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    server = MonitorServer(port=0, output_dir=str(tmp_path))
+    # 監査はスキャンの範囲の外（開始前の受付・予約）でも呼ばれる。
+    server._audit("scan_start", "127.0.0.1", A)
+    server._audit("schedule_add", "127.0.0.1", f"{A} (1h)")
+    written = (tmp_path / "management_audit.jsonl").read_text(encoding="utf-8")
+    assert "DumPw-A1" not in written and "DumTok-A1" not in written and "page=1" in written
+    with output_masks.scope(URLS):
+        assert not _leaks(json.dumps(server._masked({"message": f"probe {TARGET}"})))
+
+
+def test_preflight_and_ai_outputs_are_masked_when_written(tmp_path):
+    finding = _finding(TARGET)
+    with output_masks.scope(URLS):
+        preflight.write_result(tmp_path, {"target": TARGET})
+        write_action_plan([finding], tmp_path)
+    for name in ("preflight.json", "remediation_tasks.json", "remediation_plan.md"):
+        assert not _leaks((tmp_path / name).read_text(encoding="utf-8")), name
 
 
 def test_connection_urls_known_only_to_the_generator_are_masked(monkeypatch):
@@ -493,22 +480,73 @@ def test_connection_urls_known_only_to_the_generator_are_masked(monkeypatch):
     assert "DumEnvPw-1" not in shown and "DumEnvQ-2" not in shown, shown
 
 
+# ── 伏せる書き方 ──────────────────────────────────────────────────────────────
+_ENCODED = f"http://op:{PASSWORD}@127.0.0.1:9/app?page=1&token={TOKEN}#access_token=DumFrag-Dd4"
+
+
+@pytest.mark.parametrize("write", [
+    lambda u: u,
+    lambda u: quote(u, safe=""),
+    lambda u: quote(quote(u, safe=""), safe=""),
+    lambda u: re.sub("%[0-9A-F]{2}", lambda m: m[0].lower(), quote(u, safe="")),
+    lambda u: u.replace("/", "\\u002f").replace("=", "\\u003d").replace("&", "\\u0026"),
+    lambda u: json.dumps(u).replace("/", "\\/"),
+    lambda u: html.escape(u),
+    lambda u: u.replace(":", "&#58;").replace("@", "&#x40;").replace("=", "&#61;").replace("?", "&quest;"),
+], ids=["raw", "once", "twice", "lower", "json-unicode", "json-slash", "html", "entities"])
+def test_every_way_of_writing_the_url_is_masked(write):
+    with output_masks.scope({"target_urls": [_ENCODED], "proxy": _ENCODED}):
+        for text in (write(_ENCODED), f"next={write(_ENCODED)}&x=1"):
+            assert not _leaks(output_masks.mask(text)), output_masks.mask(text)
+
+
+def test_long_runs_of_delimiters_do_not_backtrack():
+    value = "%&\\" * 30
+    with output_masks.scope({"proxy": f"http://u:p@h/?k={value}"}):
+        started = time.monotonic()
+        output_masks.mask(("k=" + "%25" * 2000 + " k=" + "&amp;" * 2000 + " k=" + "\\" * 4000) * 20)
+    assert time.monotonic() - started < 5
+
+
 def test_rules_only_look_around_the_secret_and_match_like_a_full_scan():
     """全位置を試すと、大きな checkpoint の保存が検査の時間予算を食う。"""
     urls = {"target_urls": ["http://user:pass@h.example/a?token=Tokn1&to=%20x#frag"],
-            "proxy": "http://prox:word@127.0.0.1:8?key=valu&key2=other#tail",
+            "proxy": "http://p:w@127.0.0.1:8?a=1&b=b&api_key=valu&e=x%20y&n=%21#t",
             "login_url": "http://h.example/l?password=Tokn1Tokn1"}
+    heads = ["?", "&", "#", "x", "", " ", "/", "//", '"', "\\"]
+    bodies = [("token", "Tokn1"), ("password", "Tokn1Tokn1"), ("a", "1"), ("b", "b"), ("api_key", "valu"),
+              ("e", "x y"), ("n", "!"), ("to", " x"), ("token", "Tokn"), ("a", "12"), ("xa", "1")]
+    tails = ["", "&", "#", "x", "=", " ", '"', "%", "-", ";"]
+    encoders = [lambda c: c, lambda c: quote(c, safe=""), lambda c: quote(quote(c, safe=""), safe=""),
+                lambda c: f"%{ord(c):02x}", lambda c: f"&#{ord(c)};", lambda c: f"\\u{ord(c):04x}"]
+    rng = random.Random(1)
+
+    def piece():
+        encode = rng.choice(encoders)
+
+        def write(text):
+            return "".join(c if c.isalnum() else encode(c) for c in text)
+
+        head, tail = write(rng.choice(heads)), write(rng.choice(tails))
+        name, value = rng.choice(bodies)
+        return rng.choice([
+            f"{head}{write(name)}{write('=')}{write(value)}{tail}",
+            f"{head}{write(rng.choice(['user:pass', 'p:w', 'user', 'w']))}{write('@')}{tail}",
+            f"{write(rng.choice(['#', '?']))}{write(rng.choice(['frag', 't', 'tail']))}{tail}",
+            f"{write(name)}{tail}{write(value)}",
+        ])
+
     with output_masks.scope(urls):
         rules = output_masks.current_rules()
-        pieces = ["user:pass@", "user%3Apass%40", "token=Tokn1", "token%3DTokn1", "?token=Tokn1Tokn1&x",
-                  "password=Tokn1Tokn1", "?key=valu", "&key=valuu", "key=valu&key=valu", "key2=other", "#tail",
-                  "#frag", "to=%20x", "xuser:pass@", "nottoken=Tokn1", "\\u0026key=valu", " ", '"', "Tokn1", "=", "&"]
-        text = "".join(a + b for a in pieces for b in pieces)
-        near = [(pattern, replace) for pattern, replace in rules if hasattr(pattern, "compiled")]
-        assert len(near) >= 6
-        for pattern, replace in near:
-            assert pattern.sub(replace, text) == pattern.compiled.sub(replace, text), pattern.pattern
-        assert output_masks.mask(text) != text
-        for pattern, _replace in near:  # 値が無い文字列には、正規表現を 1 回も当てない
-            pattern.compiled = None
-        assert output_masks.mask("nothing here " * 100) == "nothing here " * 100
+        assert len(rules) >= 10
+        hits = 0
+        for _round in range(1500):
+            text = "".join(piece() for _piece in range(rng.randint(1, 5)))
+            for rule, replace in rules:
+                expected = rule.compiled.sub(replace, text)
+                assert rule.sub(replace, text) == expected, (rule.pattern, text)
+                hits += expected != text
+        assert hits > 300
+        for rule, _replace in rules:  # 手掛かりが無い文字列には、正規表現を 1 回も当てない
+            rule.compiled = None
+        assert output_masks.mask("--- ... ((())) " * 100) == "--- ... ((())) " * 100

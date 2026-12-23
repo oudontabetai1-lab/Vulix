@@ -1772,6 +1772,7 @@ class ScanEngine:
         # 劣化を回収し、なお打切りなら「未完だが前進させる」checkpoint 状態へ移す。
         self._field_budget_retry_limit = 2
         self._finding_dedup: set[tuple] = set()     # (url, field_name, check_type) — prevent duplicates
+        self._restored_masked: Counter = Counter()  # 読み戻した伏せた URL の finding の dedup キー
         self.attack_plans: list = []
         self.visited_urls: set = set()
         self.reached_urls: set = set()
@@ -1829,7 +1830,7 @@ class ScanEngine:
     def coverage_summary(self) -> dict:
         """到達 URL・試行結果・HTTP status を副作用なしで集計する。"""
         rows = getattr(self, "scan_matrix", None) or []
-        reached_url_set = getattr(self, "reached_urls", None) or set()
+        reached_url_set = output_masks.drop_reseen(getattr(self, "reached_urls", None) or set())
         # SPA の hash route は fragment 付きで reached に載る一方、queue/visited_urls は
         # fragment を剥いた base を持つ（explore_spa_interactions は spa_link を queue に、
         # split("#")[0] を visited_urls に入れる）。unreached 判定は fragment を無視して
@@ -2960,10 +2961,14 @@ class ScanEngine:
                     if not self._check_type_in_scope(f.check_type):
                         continue
                     key = finding_dedup_key_for(f)
-                    if key not in self._finding_dedup:
-                        self._finding_dedup.add(key)
-                        self.all_findings.append(f)
-                        restored += 1
+                    if output_masks.is_unresolved(f.url):
+                        # 伏せた形が同じでも別の URL の finding があり得るので、全件を残す。
+                        self._restored_masked[key] += 1
+                    elif key in self._finding_dedup:
+                        continue
+                    self._finding_dedup.add(key)
+                    self.all_findings.append(f)
+                    restored += 1
                 console.print(
                     f"  [green][Resume] {len(state.completed_units)} 済み単位 / "
                     f"{restored} 件の既出 Finding を復元しました。[/green]"
@@ -9272,6 +9277,9 @@ class ScanEngine:
         if f is None:
             return
         dedup_key = finding_dedup_key_for(f)
+        restored = getattr(self, "_restored_masked", None)
+        if restored and dedup_key not in self._finding_dedup and output_masks.seen_before(restored, dedup_key):
+            self._finding_dedup.add(dedup_key)
         if dedup_key not in self._finding_dedup:
             # Finding bypassed scanner.record_finding (e.g. direct engine creation).
             # Register it in the shared state now.
@@ -9384,6 +9392,9 @@ class ScanEngine:
         """
         from urllib.parse import parse_qs, urlparse
 
+        # 読み戻した finding の URL は伏せた形。今回の実 URL が 1 つに決まるものだけ戻す。
+        for f in self.all_findings:
+            f.url = output_masks.real_url(f.url, (*self.visited_urls, *self.reached_urls))
         to_verify = [
             f for f in self.all_findings
             if f.check_type in self._VERIFIABLE_CHECKS and not f.dialog_confirmed
@@ -9921,7 +9932,7 @@ class ScanEngine:
             # 一時ファイルへ書き切ってから os.replace で入れ替える（失敗時も元ファイルは無傷）。
             tmp = path.with_name(path.name + ".tmp")
             tmp.write_text(
-                json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+                output_masks.mask(json.dumps(data, ensure_ascii=False, indent=2)), encoding="utf-8"
             )
             os.replace(tmp, path)
         except Exception:
@@ -10071,7 +10082,7 @@ class ScanEngine:
             safe = url_scope.redact_url_fields({**evidence, "findings": []})  # visited_urls・scan_matrix 等
             safe["target"] = url_scope.redact_url_values(self.target_url)
             safe["findings"] = [url_scope.redact_finding_dict(f) for f in evidence["findings"]]
-            fp.write(output_masks.seal(json.dumps(safe, ensure_ascii=False, indent=2)))
+            fp.write(output_masks.mask(json.dumps(safe, ensure_ascii=False, indent=2)))
         console.print(f"  [dim]Evidence:[/dim] {evidence_path}")
         if llm_summary.get("provider") != "none":
             console.print(
@@ -10671,7 +10682,7 @@ class ScanEngine:
         if finding_fixes:
             fixes_path = self.output_dir / "ai_finding_fixes.json"
             fixes_path.write_text(
-                json.dumps(finding_fixes, ensure_ascii=False, indent=2),
+                output_masks.mask(json.dumps(finding_fixes, ensure_ascii=False, indent=2)),
                 encoding="utf-8",
             )
             full_text += (
@@ -10681,7 +10692,7 @@ class ScanEngine:
 
         if full_text:
             analysis_path = self.output_dir / "ai_analysis.md"
-            analysis_path.write_text(full_text, encoding="utf-8")
+            analysis_path.write_text(output_masks.mask(full_text), encoding="utf-8")
             console.print(
                 f"  [dim cyan][A-1][/dim cyan] AI analysis saved → {analysis_path}"
             )

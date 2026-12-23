@@ -520,7 +520,7 @@ class AgentScannerTools:
 
     def _load_points(self):
         try:
-            data = output_masks.loads(self.points_path.read_text(encoding="utf-8"))
+            data = json.loads(self.points_path.read_text(encoding="utf-8"))
             self.points = data if isinstance(data, dict) else {}
         except (OSError, ValueError):
             self.points = {}
@@ -551,7 +551,7 @@ class AgentScannerTools:
             self.points[point_id] = saved
             safe[point_id] = saved
         tmp.write_text(
-            output_masks.seal(json.dumps(safe, ensure_ascii=False, sort_keys=True)), encoding="utf-8")
+            output_masks.mask(json.dumps(safe, ensure_ascii=False, sort_keys=True)), encoding="utf-8")
         tmp.replace(self.points_path)
         self.harness.checkpoint()
 
@@ -1742,7 +1742,7 @@ class AgentScannerTools:
             for line in path.read_text(encoding="utf-8").splitlines():
                 if not line.strip():
                     continue
-                attempt = output_masks.loads(line)
+                attempt = json.loads(line)
                 if (
                     attempt.get("work_id") == verification.get("work_id")
                     and attempt.get("evidence_id") == verification.get("work_id")
@@ -1830,7 +1830,7 @@ class AgentScannerTools:
             for line in path.read_text(encoding="utf-8").splitlines():
                 if not line.strip():
                     continue
-                record = output_masks.loads(line)
+                record = json.loads(line)
                 if record.get("candidate_id") == candidate_id and record.get("method") == "deterministic":
                     latest = record
             return latest, False
@@ -1853,7 +1853,7 @@ class AgentScannerTools:
             for line in path.read_text(encoding="utf-8").splitlines():
                 if not line.strip():
                     continue
-                record = output_masks.loads(line)
+                record = json.loads(line)
                 if record.get("work_id") == work_id and record.get("status") in {"dispatching", "sent"}:
                     return True
             return False

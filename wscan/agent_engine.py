@@ -432,7 +432,7 @@ class AgentEngine:
             artifact_secrets,
         )
         evidence_path.write_text(
-            output_masks.seal(json.dumps(evidence_data, ensure_ascii=False, indent=2)),
+            output_masks.mask(json.dumps(evidence_data, ensure_ascii=False, indent=2)),
             encoding="utf-8",
         )
 

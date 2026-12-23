@@ -9,6 +9,7 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
 
+from wscan import output_masks
 from wscan.directory_artifacts import (
     MAX_BODY, ArtifactCandidate, bind_verification_target, classify_backup,
     classify_directory_listing, control_matches, derive_artifact_candidates,
@@ -219,7 +220,8 @@ class DirectoryArtifactsScanner(BaseScanner):
                 for target in extract_resource_urls(response.text, str(response.url)):
                     observe(target, is_script=target in script_urls)
             for target in sorted(getattr(self.engine, "reached_urls", None) or ()):
-                if self._allowed(target, origin):
+                # 読み戻した伏せ字の URL へは送らない（実 URL は今回の巡回で入る）。
+                if not output_masks.is_unresolved(target) and self._allowed(target, origin):
                     observe(target)
             browser = getattr(self.engine, "browser", None)
             network = getattr(browser, "network", None)
