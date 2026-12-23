@@ -69,13 +69,26 @@ def test_text_already_containing_a_mark_is_not_restored_to_the_secret():
     crafted = f"http://127.0.0.1:9/?token=__redacted__ {TARGET} token=__redacted~__"
     with output_masks.scope(URLS):
         assert output_masks.unmask(output_masks.seal(crafted)) == crafted
+    # 秘密の無い設定で書いたファイルを、proxy を足した設定で読み戻しても同じ。
+    crafted = "http://__redacted__@127.0.0.1:9/"
+    written = output_masks.seal(crafted)
+    with output_masks.scope({"proxy": "http://u:DumPx-Gg7@127.0.0.1:1"}):
+        assert output_masks.unmask(written) == crafted
 
 
-@pytest.mark.parametrize("password", ["pa/ss-Ee5", "pa?ss-Ee5", "pa#ss-Ee5"])
-def test_userinfo_with_raw_delimiters_is_masked_whole(password):
-    proxy = f"http://op:{password}@127.0.0.1:8080"
+@pytest.mark.parametrize("userinfo", [
+    "op:pa/ss-Ee5", "op:123/ss-Ee5", "op:/ss-Ee5", "tok/ss-Ee5", "op:p@ss/ss-Ee5",
+])
+def test_userinfo_with_raw_delimiters_is_masked_whole(userinfo):
+    proxy = f"http://{userinfo}@127.0.0.1:8080"
     with output_masks.scope({"proxy": proxy}):
         assert "ss-Ee5" not in output_masks.mask(f"proxy={proxy}")
+
+
+def test_at_sign_in_a_target_path_stays_readable():
+    url = "http://127.0.0.1:9/users/a@b.test"
+    with output_masks.scope({"target_urls": [url]}):
+        assert output_masks.mask(url) == url
 
 
 def test_checkpoint_on_disk_is_masked_and_resumes_with_the_same_units(tmp_path):

@@ -81,13 +81,14 @@ def _forms(text: str) -> list:
     return [text, *sorted(forms - {text, ""})]
 
 
-def _userinfo(url: str) -> str:
+def _userinfo(url: str, strict: bool) -> str:
     rest = re.sub(r"^(?:[A-Za-z][A-Za-z0-9+.-]*:)?//", "", url)
     authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
     userinfo, _at, host = authority.rpartition("@")
-    # パスワードに生の ``/?#`` があると authority が途中で切れる。残りが host:port でなければ
-    # 最後の ``@`` までを userinfo とみなす（伏せ過ぎる側に倒す）。
-    if "@" in rest[len(authority):] and not url_scope._RE_HOST_PORT.match(host):
+    # パスワードに生の ``/?#`` があると authority が途中で切れる（``user:123/x@host``）。
+    # *strict*（path に ``@`` を書かない接続先）か、残りが host:port でなければ、最後の ``@``
+    # までを userinfo とみなす（伏せ過ぎる側に倒す）。
+    if "@" in rest[len(authority):] and (strict or not url_scope._RE_HOST_PORT.match(host)):
         return rest.rpartition("@")[0]
     return userinfo
 
@@ -104,7 +105,7 @@ def _atoms(inputs: tuple) -> list:
         for url in _lines(raw):
             if url_scope.has_config_mark(url):
                 continue
-            userinfo = _userinfo(url)
+            userinfo = _userinfo(url, key in _ALWAYS_KEYS)
             if userinfo:
                 add("userinfo", "", userinfo, True)
             every = key in _ALWAYS_KEYS or url in restored
@@ -177,20 +178,18 @@ def mask(text):
 def seal(text: str) -> str:
     """後で ``unmask`` するファイル用の ``mask``。元からある ``__redacted`` を先に退避し、
     対象が返した文字列が秘密へ戻らないようにする。"""
-    session = _SESSION.get()
-    if session and session.unmask:
-        text = text.replace("__redacted", "__redacted~")
-    return mask(text)
+    # 規則の有無に依らず退避する（設定を変えて resume しても、化けないように）。
+    return mask(text.replace("__redacted", "__redacted~"))
 
 
 def unmask(text: str) -> str:
     """``seal`` 済みの文字列を元へ戻す（同じ設定の範囲内だけ。分からない伏せ字は残る）。"""
     session = _SESSION.get()
-    if session and session.unmask and "__redacted" in text:
-        for pattern, replace in session.unmask:
-            text = pattern.sub(replace, text)
-        text = text.replace("__redacted~", "__redacted")
-    return text
+    if "__redacted" not in text:
+        return text
+    for pattern, replace in session.unmask if session else ():
+        text = pattern.sub(replace, text)
+    return text.replace("__redacted~", "__redacted")
 
 
 def placeholders(text: str) -> str:
