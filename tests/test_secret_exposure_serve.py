@@ -2,6 +2,7 @@
 import asyncio
 import sys
 
+import pytest
 import uvicorn
 from fastapi.testclient import TestClient
 
@@ -115,7 +116,8 @@ def test_read_apis_never_return_the_server_side_llm_urls(monkeypatch):
             assert f"Pw{tag}99" not in response.text and f"Qk{tag}99" not in response.text, response.url
 
 
-def test_serve_masks_the_config_snapshot_when_it_is_written(monkeypatch, tmp_path):
+@pytest.mark.parametrize("limit", [0, 600], ids=["no-limit", "watchdog"])
+def test_serve_masks_the_config_snapshot_when_it_is_written(monkeypatch, tmp_path, limit):
     """開始時の scan_config.json は、終了時の掃き出しを待たずに伏せてある（強制終了に備える）。"""
     target = "http://op:DumSnap-Pw1@app.test/?token=DumSnap-Tk2"
     monitors, done, seen = [], asyncio.Event(), []
@@ -141,6 +143,7 @@ def test_serve_masks_the_config_snapshot_when_it_is_written(monkeypatch, tmp_pat
     async def awaiting(monitor):
         if not monitors:
             monitors.append(monitor)
+            monitor.scan_max_seconds = limit  # 上限つきのスキャンは別の経路で開始する
             step = {"action": "goto", "url": "http://op:DumSnap-Pw3@app.test/?token=DumSnap-Tk4"}
             monitor.scan_request_data = {"url": target, "checks": ["xss"], "llm": "none",
                                          "flows": [{"name": "f", "steps": [step]}]}
