@@ -115,7 +115,7 @@ def resumed_sends(out):
     return engine.scanners["xss"].sent, done(engine)
 
 
-# ── 指摘 1: 1 件も送っていない中断は、resume で最初から検査する ─────────
+# ── 1 件も送っていない中断は、resume で最初から検査する ─────────
 
 def test_stop_during_generation_leaves_no_send_record(tmp_path):
     ref = []
@@ -174,7 +174,7 @@ def test_send_record_is_saved_before_a_send_outside_apply_ip(tmp_path):
     assert seen == [True]
 
 
-# ── 指摘 2: 計画の段階の中断は、中断として伝わる ──────────────────
+# ── 計画の段階の中断は、中断として伝わる ──────────────────
 
 def test_abort_during_planning_propagates_as_abort(tmp_path):
     engine = make_engine(tmp_path)
@@ -199,7 +199,7 @@ def test_abort_during_planning_propagates_as_abort(tmp_path):
     assert finished == [URL + "b"]  # 他の計画タスクは終わらせてから送出する
 
 
-# ── 指摘 4: 送り終えた決定論の単位は完了にする ────────────────────
+# ── 送り終えた決定論の単位は完了にする ────────────────────
 
 def test_llm_stop_lets_the_unit_being_sent_finish_then_stops(tmp_path):
     engine = make_engine(tmp_path, checks=("xss", "sqli"))
@@ -256,7 +256,7 @@ def test_verification_resend_does_not_reopen_the_send_record(tmp_path):
     assert (complete, reason) == (True, "")
 
 
-# ── 指摘 3: 適応検査は判断を待ち、待った単位は完了にしない ──────────
+# ── 適応検査は判断を待ち、待った単位は完了にしない ──────────
 
 @pytest.mark.parametrize("pause_by_user", [True, False])
 @pytest.mark.parametrize("choice", ["resume", "abort"])
@@ -288,7 +288,7 @@ def test_adaptive_unit_waits_and_is_not_recorded(tmp_path, pause_by_user, choice
     assert not done(engine, "(adaptive:xss)")
 
 
-# ── 指摘 5: 判断を待った時間は欄の時間予算に数えない ────────────────
+# ── 判断を待った時間は欄の時間予算に数えない ────────────────
 
 def test_waiting_for_the_operator_does_not_consume_the_field_budget(tmp_path):
     ref = []
