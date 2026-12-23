@@ -20,6 +20,8 @@ PERSISTENT_KEYS = {"url", "agent_mode", "hybrid_mode"}
 # 宣言上は全モード対応だが、Agent では検査一覧が決定論スキャナ非対応として無効表示になるキー。
 # 値は引き継がれた選択が Agent の探索対象になる（開始時は選択済みの有無だけを検証する）。
 DISABLED_LIST_IN_AGENT = {"checks"}
+# 同じ設定なので別の欄に統合して描画するキー → 統合先（2 つ描画すると食い違う）。
+MERGED_FIELDS = {"tls_verify": "toggles.tls_verify"}
 
 
 @pytest.fixture(scope="module")
@@ -139,9 +141,16 @@ def test_fields_show_and_lock_per_mode_as_declared(session: Session):
                }))"""
         )
         shown = {r["key"]: r for r in rows}
-        missing = sorted(set(declared) - set(shown))
+        missing = sorted(set(declared) - set(shown) - set(MERGED_FIELDS))
         if missing:
             problems.append(f"{mode}: 画面に出ない宣言キー {missing}")
+        for key, target in MERGED_FIELDS.items():
+            if target not in shown:
+                problems.append(f"{mode}: {key} の統合先 {target} が画面に出ない")
+            if key in shown:
+                problems.append(f"{mode}: {key} が統合先と重複して描画される")
+            if declared[key]["applicable_modes"] != declared[target]["applicable_modes"]:
+                problems.append(f"{mode}: {key} と統合先 {target} の対応モードが違う")
         for key, row in shown.items():
             field = declared.get(key)
             if field is None:

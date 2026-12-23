@@ -4901,12 +4901,20 @@ function hasSensitiveMatrixParam(path) {
   }));
 }
 
+// サーバーが伏せて返した設定 URL（userinfo と query・fragment が伏字だけ）は秘密を含まないので、
+// 加工せずに保存する。加工すると、次の開始でサーバー側の実値へ戻せなくなる。
+function isServerRedactedUrl(value) {
+  const raw = String(value || '').trim();
+  return /__redacted\d*__/.test(raw)
+    && /^(?:__redacted\d*__|(?:(?:[a-z][a-z0-9+.-]*:)?\/\/)?(?:__redacted\d*__@)?[^@?#]*(?:[?#]__redacted\d*__)?)$/i.test(raw);
+}
+
 function safeUrlForStorage(value) {
   // URL userinfo と資格情報を含む query/fragment/path は、値の一部だけを
   // 加工して別 endpoint に化けさせず、設定項目ごと保存しない。parse 不能でも資格情報らしい
   // authority/query/path を含む値は fail-closed で除外する（proxy の host:port 表記は保持）。
   const raw = String(value || '').trim();
-  if (!raw) return raw;
+  if (!raw || isServerRedactedUrl(raw)) return raw;
   try {
     const parsed = new URL(raw);
     if (parsed.username || parsed.password || hasSensitiveMatrixParam(parsed.pathname)) return undefined;
@@ -4937,7 +4945,7 @@ function safeUrlListForStorage(value) {
 function safeExcludeUrl(raw) {
   if (typeof raw !== 'string') return raw;
   const trimmed = raw.trim();
-  if (!trimmed) return trimmed;
+  if (!trimmed || isServerRedactedUrl(trimmed)) return trimmed;
   if (typeof sanitizeUrlForExport === 'function') {
     return sanitizeUrlForExport(trimmed);
   }

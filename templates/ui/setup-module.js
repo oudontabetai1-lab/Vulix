@@ -1268,6 +1268,8 @@
       const key = field.key;
       // Skip top-level persistently placed fields
       if (key === 'url' || key === 'agent_mode' || key === 'hybrid_mode') return;
+      // `toggles.tls_verify` と同じ設定。2 つ描画すると食い違うため片方だけ出す。
+      if (key === 'tls_verify') return;
 
       const fieldWrapper = doc.createElement('div');
       fieldWrapper.className = 'setup-field';
@@ -1287,9 +1289,8 @@
         checkbox.type = 'checkbox';
         checkbox.id = elementId;
         checkbox.dataset.fieldKey = key;
-        if (key.startsWith('toggles.')) {
-          checkbox.dataset.toggle = key.slice(8);
-        }
+        // 送信値は data-toggle から集めるため、接頭辞の無いキーにも付ける。
+        checkbox.dataset.toggle = key.replace(/^toggles\./, '');
         checkbox.checked = Boolean(field.default);
         const textSpan = doc.createElement('span');
         textSpan.textContent = field.label || key;

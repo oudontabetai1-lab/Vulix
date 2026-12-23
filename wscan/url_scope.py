@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from urllib.parse import urlparse, urlsplit
+from urllib.parse import quote, quote_plus, unquote, unquote_plus, urlparse, urlsplit
 
 # 既定ポート。``http://h:80`` と ``http://h`` を同一 origin として扱うために補完する。
 # ws/wss を含めないのは header_scope 由来の既存挙動（明示ポートをそのまま残す）を保つため。
@@ -691,3 +691,262 @@ def redact_url(url, *, drop_userinfo: bool = False):
         base, _, frag = result.partition("#")
         result = f"{base}#{redact_kv_values(frag)}"
     return result
+
+
+# 設定 URL の伏字。画面の URL 解析（``new URL``）を通っても形が変わらない文字だけを使う。
+CONFIG_REDACTED = "__redacted__"
+# 書き出し形式の ``<redacted>`` が送られてきた場合も、実値としては使わない。
+_RE_CONFIG_MARK = re.compile(r"__redacted\d*__|<redacted>")
+# フォーム既定値（``/api/config/defaults``）に載る URL 型の設定キー。
+CONFIG_URL_KEYS = ("proxy", "login_url", "openai_base_url", "target_urls",
+                   "access_urls", "exclude_urls", "allowed_llm_endpoints")
+_RE_CONFIG_URL = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*://|//)?([^/?#]*)([^?#]*)(.*)$", re.DOTALL)
+_RE_HOST_PORT = re.compile(r"^(?:\[[^\]]*\]|[^:\[\]]*)(?::\d*)?$")
+# query・fragment の中でカンマ区切りで始まる別の URL。
+_RE_LISTED_URL = re.compile(r",\s*https?://", re.IGNORECASE)
+
+
+def split_config_url(url: str):
+    """設定 URL を ``(scheme, host[:port], path, query+fragment, userinfo)`` に分ける。
+
+    authority を一意に解釈できなければ ``None``。authority より後ろの ``@`` は、userinfo に
+    未エンコードの ``/ ? #`` がある形と区別できないので、解釈できない側に倒す。
+    """
+    scheme, authority, path, tail = _RE_CONFIG_URL.match(url.strip()).groups()
+    userinfo, at, host = authority.rpartition("@")
+    if "@" in path + tail or not _RE_HOST_PORT.match(host):
+        return None
+    return scheme or "", host, path, tail, userinfo + at
+
+
+def redact_config_url(url):
+    """設定 URL の表示用。scheme・host・port・path だけを残す。
+
+    userinfo・query・fragment は中身を見ずに丸ごと ``CONFIG_REDACTED`` にする。
+    query・fragment にカンマ区切りの URL が続く行は全体を伏せる（一部だけ残すと、続く URL が
+    除外の一覧から黙って消えるため）。
+    """
+    if not isinstance(url, str) or not url.strip():
+        return url
+    parts = split_config_url(url)
+    if parts is None or _RE_LISTED_URL.search(parts[3]):
+        return CONFIG_REDACTED
+    scheme, host, path, tail, userinfo = parts
+    return (scheme + (f"{CONFIG_REDACTED}@" if userinfo else "") + host + path
+            + (tail[0] + CONFIG_REDACTED if tail else ""))
+
+
+def redact_config_lines(lines) -> list:
+    """URL の並びを 1 行ずつ伏せる。違う URL が同じ形になる場合は番号を付けて区別する。
+
+    番号の無い同じ形は対応が決まらないため復元されず、伏字残りとして拒否される。
+    """
+    lines = [str(line) for line in lines]
+    shown = [redact_config_url(line) for line in lines]
+    same: dict = {}
+    for line, form in zip(lines, shown):
+        same.setdefault(form, {}).setdefault(line.strip(), len(same[form]) + 1)
+    return [
+        form.replace(CONFIG_REDACTED, f"__redacted{same[form][line.strip()]}__")
+        if len(same[form]) > 1 else form
+        for line, form in zip(lines, shown)
+    ]
+
+
+def redact_nested_config_urls(value, key: str = ""):
+    """入れ子の設定で、URL 型のキー（``*url`` / ``*urls`` / ``CONFIG_URL_KEYS``）の値だけ伏せた複製を返す。"""
+    low = str(key).lower()
+    url_key = low in CONFIG_URL_KEYS or low.endswith(("url", "urls"))
+    if isinstance(value, dict):
+        return {k: redact_nested_config_urls(v, str(k)) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        if url_key and all(isinstance(v, str) for v in value):
+            return redact_config_lines(value)
+        return [redact_nested_config_urls(v, key) for v in value]
+    if isinstance(value, str) and url_key:
+        return "\n".join(redact_config_lines(value.split("\n")))
+    return value
+
+
+def unrestored_config_url_keys(cfg: dict) -> list:
+    """実値へ戻した後も伏字が残る URL 設定キー（利用者が伏せた URL の一部を書き換えた）。"""
+    return [
+        key for key in CONFIG_URL_KEYS
+        if any(_RE_CONFIG_MARK.search(unquote_plus(line)) for line in _config_url_lines((cfg or {}).get(key)))
+    ]
+
+
+def _config_url_lines(value) -> list:
+    """設定値（改行区切りの文字列か list）を URL の list にする。"""
+    items = value.split("\n") if isinstance(value, str) else value if isinstance(value, (list, tuple)) else []
+    return [str(item).strip() for item in items]
+
+
+def redact_config_urls(cfg: dict) -> dict:
+    """URL 型の設定値だけ伏せた浅いコピーを返す（形は str / list のまま）。"""
+    out = dict(cfg or {})
+    for key in CONFIG_URL_KEYS:
+        value = out.get(key)
+        if isinstance(value, str):
+            out[key] = "\n".join(redact_config_lines(value.split("\n")))
+        elif isinstance(value, (list, tuple)):
+            out[key] = redact_config_lines(value)
+    return out
+
+
+def restore_config_urls(cfg: dict, configured: dict) -> dict:
+    """画面が伏せた URL をそのまま送り返したら、サーバー側の実値へ戻す（浅いコピー）。
+
+    伏せた形と一致する URL だけを戻す。利用者が書き換えた値と空欄はそのまま使う。
+    """
+    out = dict(cfg or {})
+    for key in CONFIG_URL_KEYS:
+        value = out.get(key)
+        lines = [url for url in _config_url_lines((configured or {}).get(key)) if url]
+        originals = dict(zip(redact_config_lines(lines), lines))
+        if not originals or not isinstance(value, (str, list, tuple)):
+            continue
+
+        def restore(item):
+            return originals.get(item.strip(), item) if isinstance(item, str) else item
+
+        if isinstance(value, str):
+            out[key] = "\n".join(restore(line) for line in value.split("\n"))
+        else:
+            out[key] = [restore(item) for item in value]
+    return out
+
+
+# 値の続きがある場合は別の値（``?next=/`` と ``?next=/home``）なので置換しない。
+_MASK_END = r"(?![A-Za-z0-9_\-/%=+~])"
+_RE_PCT = re.compile(r"%[0-9A-Fa-f]{2}")
+# これより短い引数値は、そこで終わるときだけ伏せる（``page=1`` で ``page=12`` を壊さない）。
+_MASK_PREFIX_MIN = 4
+
+
+def _encoded_forms(text: str) -> list:
+    """引数の名前・値が出力に現れ得る形（生・デコード後・エンコード。二重エンコードは扱わない）。長い順。"""
+    decoded = {text, unquote(text), unquote_plus(text)}
+    forms = decoded | {f for d in decoded for f in (quote(d), quote(d, safe=""), quote_plus(d))}
+    for case in (str.upper, str.lower):
+        forms |= {_RE_PCT.sub(lambda m: case(m[0]), f) for f in list(forms)}
+    return sorted(forms - {""}, key=len, reverse=True)
+
+
+def _url_params(tail: str):
+    """``?query#fragment`` の値のある引数を ``(name, value)`` で返す。"""
+    query, _, fragment = tail.partition("#")
+    for part in (query[1:], fragment):
+        # 値に未エンコードの ``;`` ``?`` がある形も残すため、``&`` だけで分けた組も使う。
+        for piece in {*part.split("&"), *re.split(r"[?&;]", part)}:
+            name, _, value = piece.partition("=")
+            if value:
+                yield name, value
+
+
+def restored_url_masks(submitted: dict, resolved: dict) -> tuple:
+    """実値へ戻した URL を出力から消すための ``(正規表現, 置換関数)``。適用順。
+
+    URL 全体・``userinfo@``・``?query``・``#fragment`` を長い順に当て、続けて引数 1 個ずつ
+    （``name=value``）を当てる。引数単位は、他の引数や順序を書き換えた URL のため。
+    裸の値は無関係な path や語まで壊すので置換しない（単独で現れる値は消せない）。
+    """
+    masks: dict = {}
+    params: set = set()
+    for key in CONFIG_URL_KEYS:
+        sent = set(_config_url_lines((submitted or {}).get(key)))
+        for url in _config_url_lines((resolved or {}).get(key)):
+            if not url or url in sent:
+                continue
+            parts = split_config_url(url)
+            tail, userinfo = (parts[3], parts[4]) if parts else ("", "")
+            last = re.split(r"[?&;#]", tail)[-1].partition("=")
+            short = bool(last[1]) and len(unquote_plus(last[2])) < _MASK_PREFIX_MIN
+            masks[url] = (re.escape(url) + (_MASK_END if short else ""), redact_config_url(url))
+            query, _, fragment = tail.partition("#")
+            if userinfo:
+                masks.setdefault(userinfo, (r"(?<![A-Za-z0-9._%+-])" + re.escape(userinfo),
+                                            f"{CONFIG_REDACTED}@"))
+            for part in (query, f"#{fragment}"):
+                if len(part) > 1:
+                    masks.setdefault(part, (re.escape(part) + _MASK_END, part[0] + CONFIG_REDACTED))
+            params.update(_url_params(tail))
+    out = [(re.compile(pattern), lambda _m, shown=shown: shown)
+           for _raw, (pattern, shown) in sorted(masks.items(), key=lambda i: len(i[0]), reverse=True)]
+    for name, value in sorted(params, key=lambda p: (len(p[1]), p), reverse=True):
+        names = "|".join(map(re.escape, _encoded_forms(name)))
+        values = "|".join(map(re.escape, _encoded_forms(value)))
+        end = _MASK_END if len(unquote_plus(value)) < _MASK_PREFIX_MIN else ""
+        out.append((re.compile(rf"(?<![^?&;#])((?:{names})=)(?:{values}){end}"),
+                    lambda m: m[1] + CONFIG_REDACTED))
+    return tuple(out)
+
+
+def apply_url_masks(value, masks: tuple):
+    """文字列葉に ``restored_url_masks`` を適用した複製を返す。dict のキーは変えない。"""
+    if not masks:
+        return value
+    if isinstance(value, dict):
+        return {k: apply_url_masks(v, masks) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [apply_url_masks(v, masks) for v in value]
+    if isinstance(value, str):
+        for pattern, replace in masks:
+            value = pattern.sub(replace, value)
+    return value
+
+
+def _config_url_range(line: str) -> str:
+    """伏せた行が指していた範囲（userinfo・query・fragment を落とした URL）。分からなければ行のまま。"""
+    parts = None if _RE_CONFIG_MARK.fullmatch(line) else split_config_url(line)
+    if parts is None:
+        return line
+    shown = "".join(parts[:3])
+    # ``*`` を含む除外は URL 全体との glob 照合なので、落とした query の分を足す。
+    # 照合側（``is_url_excluded``）は全角 ``＊`` も ``*`` とみなす。
+    wildcard = "*" in shown or "＊" in shown
+    return shown + ("*" if wildcard and not shown.endswith(("*", "＊")) else "")
+
+
+def restore_stored_config_urls(stored: dict, configured: dict) -> dict:
+    """保存済みスキャン設定の伏字を戻す。対象を広げる側には倒さない。
+
+    サーバー既定が保存後に変わると、伏せた行は別の値へ戻るか戻らない。そのため除外は伏せる前の
+    範囲も残し（範囲が分からない行は伏字のまま残すので、呼び出し側は使わない）、全体が伏字の
+    対象行はホストが変わり得るので捨てる。
+    """
+    stored = dict(stored or {})
+    for key in ("target_urls", "access_urls"):
+        if stored.get(key):
+            lines = [u for u in _config_url_lines(stored[key]) if not _RE_CONFIG_MARK.fullmatch(u)]
+            stored[key] = "\n".join(lines) if isinstance(stored[key], str) else lines
+    out = restore_config_urls(stored, configured)
+    marked = [u for u in _config_url_lines(stored.get("exclude_urls")) if has_config_mark(u)]
+    if marked:
+        lines = [u for u in _config_url_lines(out["exclude_urls"]) if u and not has_config_mark(u)]
+        lines += [_config_url_range(u) for u in marked]
+        out["exclude_urls"] = "\n".join(lines) if isinstance(stored["exclude_urls"], str) else lines
+    return out
+
+
+def has_config_mark(text) -> bool:
+    """設定 URL の伏字が残っているか（このままアクセスしてはいけない）。"""
+    return bool(_RE_CONFIG_MARK.search(unquote_plus(str(text))))
+
+
+def numbered_shown_urls(urls, shown_url, table: dict = None) -> dict:
+    """*urls* の ``{表示形: 実 URL}``。表示が同じになる別の URL は番号で区別する。
+
+    *table* は割り当て済みの対応で、追記だけする（一度使った表示名を別の URL に付け替えない）。
+    """
+    table = {} if table is None else table
+    names: dict = {}
+    for url in urls:
+        shown = key = shown_url(url)
+        number = 1
+        while table.get(key, url) != url:
+            number += 1
+            key = (shown.replace(CONFIG_REDACTED, f"__redacted{number}__")
+                   if CONFIG_REDACTED in shown else f"{shown}#__redacted{number}__")
+        table[key] = names[key] = url
+    return names

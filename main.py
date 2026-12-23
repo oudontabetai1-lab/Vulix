@@ -4052,7 +4052,11 @@ async def run_serve(args):
         # serve では REST・WS・定期実行のどの要求からも受け付けない。
         if cfg.pop("header_refresh_cmd", None):
             console.print("[yellow]要求の header_refresh_cmd は無視しました[/yellow]")
+        from wscan.url_scope import restore_config_urls, restored_url_masks
         url = cfg.get("url", "").strip()
+        # 画面が伏せて送り返した URL はここで実値に戻す。配信・保存には submitted を使う。
+        submitted, cfg = cfg, restore_config_urls(cfg, monitor.default_scan_cfg)
+        monitor.url_masks = restored_url_masks(submitted, cfg)
         args._scan_terminal_status = None
         if not url:
             args._scan_terminal_status = "failed"
@@ -4134,9 +4138,10 @@ async def run_serve(args):
         # Bearer/TOTP/ヘッダ等の秘匿値を伏字化する（エンジンへはフルの cfg を
         # 別経路で渡すので機能には影響しない）。資格情報の値はエンジン構築前に
         # 値ベース redaction へ登録し、他のイベントと同じ経路で伏せる。
-        await emit_scan_started(monitor, cfg)
-        # 以降は検査で得た解決済みのパスを使う。
+        await emit_scan_started(monitor, submitted)
+        # 以降と保存する設定は、検査で得た解決済みのパスを使う。
         cfg = {**cfg, **_paths}
+        submitted = {**submitted, **_paths}
 
         from wscan.timeout_validation import validate_scan_timeouts
         try:
@@ -4678,7 +4683,7 @@ async def run_serve(args):
                 snapshot_path.write_text(
                     _json.dumps(
                         scan_config_snapshot(
-                            cfg,
+                            submitted,
                             _dt.datetime.now().isoformat(timespec="seconds"),
                         ),
                         ensure_ascii=False,
@@ -4769,6 +4774,7 @@ async def run_serve(args):
             # pending modal; reconnecting dashboards receive this run's snapshot.
             monitor.event_history.clear()
             monitor.pending_interactive = None
+            monitor.url_masks = ()
             cfg = monitor.scan_request_data or {}
             cfg = apply_config_secret_fallback(cfg, _CFG)
             # 受理境界: 直前の開始失敗（検証エラー・例外）で残った登録値を捨てる。

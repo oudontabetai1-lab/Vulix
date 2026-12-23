@@ -47,7 +47,7 @@ from wscan.permission_boundary import (
     denial_message,
 )
 from wscan.runtime_scope_guard import ScopePolicy, evaluate_scope
-from wscan.url_scope import redact_url
+from wscan.url_scope import redact_config_url
 from wscan.workspace_model import (
     evaluate_llm_governance,
     redact_workspace_state,
@@ -365,8 +365,8 @@ def build_exploration_preflight_summary(
 ) -> dict[str, Any]:
     """開始前に明示する許可対象・操作範囲・認証済みセッション・予算の要約を作る（純粋関数）。"""
     def _display_url(u: str) -> str:
-        # userinfo・query・fragment の資格情報値は正典の URL 秘匿（url_scope）で伏せてから表示する。
-        return redact_workspace_state(redact_url(u))
+        # userinfo・query・fragment は中身を見ずに丸ごと伏せてから表示する。
+        return redact_workspace_state(redact_config_url(u))
 
     safe_targets = [_display_url(u) for u in (scope_policy.target_urls if scope_policy else ())]
     safe_access = [_display_url(u) for u in (scope_policy.access_urls if scope_policy else ())]
