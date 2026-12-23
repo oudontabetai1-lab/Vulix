@@ -29,11 +29,63 @@ def _client(server):
     return TestClient(server.app, raise_server_exceptions=False)
 
 
+def _iter_routes(routes):
+    """``app.routes`` を展開し、末端のルートを順に返す。
+
+    新しい FastAPI では include したルーターが ``_IncludedRouter`` のような
+    ラッパーとして ``app.routes`` に入るため、中身を再帰的にたどる。
+    未知の型は検査方法を足すまで失敗させる。
+    """
+    for route in routes:
+        if isinstance(route, (APIRoute, APIWebSocketRoute, Route, Mount)):
+            yield route
+            continue
+        inner = getattr(route, "original_router", None)
+        if inner is None and hasattr(route, "routes"):
+            inner = route
+        if inner is not None and hasattr(inner, "routes"):
+            yield from _iter_routes(inner.routes)
+            continue
+        raise AssertionError(f"unexpected route type: {type(route)}")
+
+
 def _requests_for(route):
     path = re.sub(r"\{[^}]+\}", "x", route.path)
     if isinstance(route, Mount):
         return [("GET", path + "/favicon.png"), ("GET", path + "/missing")]
     return [(method, path) for method in sorted(route.methods)]
+
+
+def test_iter_routes_unwraps_nested_routers():
+    async def endpoint():
+        return None
+
+    async def ws_endpoint(websocket):
+        return None
+
+    leaf_http = APIRoute("/api/x", endpoint)
+    leaf_ws = APIWebSocketRoute("/ws-x", ws_endpoint)
+    leaf_mount = Mount("/static", routes=[Route("/file", endpoint)])
+
+    class Wrapped:
+        def __init__(self, inner):
+            self.original_router = inner
+
+    class Router:
+        def __init__(self, routes):
+            self.routes = routes
+
+    nested = Wrapped(Router([leaf_http, leaf_ws]))
+    direct = Router([leaf_mount])
+    assert list(_iter_routes([nested, direct])) == [leaf_http, leaf_ws, leaf_mount]
+
+
+def test_iter_routes_rejects_unknown_route_types():
+    class Unknown:
+        pass
+
+    with pytest.raises(AssertionError, match="unexpected route type"):
+        list(_iter_routes([Unknown()]))
 
 
 def _websocket_status(client, path, host):
@@ -49,7 +101,7 @@ def test_every_registered_route_rejects_an_unlisted_host():
     server = MonitorServer(port=0)
     client = _client(server)
     websockets = 0
-    for route in server.app.routes:
+    for route in _iter_routes(server.app.routes):
         if isinstance(route, APIWebSocketRoute):
             websockets += 1
             assert _websocket_status(client, route.path, BAD) == 4403, route.path
