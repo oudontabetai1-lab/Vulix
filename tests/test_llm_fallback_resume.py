@@ -159,6 +159,21 @@ def test_send_record_is_saved_before_the_first_send(tmp_path):
     assert resumed_sends(tmp_path) == ([], False)  # 送ったか分からない単位は再送しない
 
 
+def test_send_record_is_saved_before_a_send_outside_apply_ip(tmp_path):
+    engine = make_engine(tmp_path)
+    scanner = engine.scanners["xss"]
+    seen = []
+
+    async def direct_send(ip, field):
+        await scanner.get_payloads(ip.parameter_id, ip.url, ip=ip)
+        seen.append(has_send_record(tmp_path))  # SQLi の baseline のような直接送信の直前
+        return []
+
+    scanner.scan_injection_point = direct_send
+    asyncio.run(scan(engine))
+    assert seen == [True]
+
+
 # ── 指摘 2: 計画の段階の中断は、中断として伝わる ──────────────────
 
 def test_abort_during_planning_propagates_as_abort(tmp_path):
@@ -188,6 +203,7 @@ def test_abort_during_planning_propagates_as_abort(tmp_path):
 
 def test_llm_stop_lets_the_unit_being_sent_finish_then_stops(tmp_path):
     engine = make_engine(tmp_path, checks=("xss", "sqli"))
+    engine.scanners["sqli"].GENERATES_BEFORE_SEND = False  # 生成を待たない次の検査
 
     async def stop_after_first(payload):
         if len(engine.scanners["xss"].sent) == 1:
