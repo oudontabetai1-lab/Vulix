@@ -1135,7 +1135,10 @@ class LLMAnalysisRuntime:
         if callable(fn):
             use_role = getattr(self.pg, "use_role", None)
             ctx = use_role(role) if (role and callable(use_role)) else nullcontext()
-            with ctx:
+            with ctx, llm_client.usable_connection(self.pg):
+                # 主接続が使えずフォールバック候補を適用した場合は、その候補の鍵で判定する。
+                if getattr(self.pg, "active_connection_id", None) is not None:
+                    model = self._resolve_model(role)
                 key = llm_client.availability_key(self.pg, model=model)
             try:
                 return bool(fn(key))
@@ -2061,7 +2064,9 @@ class LLMAnalysisRuntime:
 
                 role_ctx = self.pg.use_role(role) if (self.pg is not None and hasattr(self.pg, "use_role")) else nullcontext()
 
-                with role_ctx:
+                # 主接続が送信不可・不達と分かっていれば、以下の事前判定は使える候補で行う。
+                # 実際の切り替えと記録は complete_text が主接続から行う。
+                with role_ctx, llm_client.usable_connection(self.pg):
                     provider = self._provider(role)
                     model = self._resolve_model(role)
                     key = llm_client.availability_key(self.pg, model=model) if self.pg is not None else ("none", "", "")
@@ -2213,6 +2218,27 @@ class LLMAnalysisRuntime:
                     prompt_for_call = (
                         spec.prompt if complete_callable is _REAL_COMPLETE_TEXT else sanitized_prompt
                     )
+                    # 候補へ切り替えるときは、その接続の provider / model で予約し直す。
+                    def _reserve_for_connection(pg, _in=est_in, _out=est_out, _time=est_time):
+                        nonlocal reserved
+                        prov = llm_endpoint.canonical_provider(pg.provider)
+                        name = str(getattr(pg, f"{prov}_model", "") or "")
+                        if reserved.reservation_id in self._active_reservations and (
+                            (prov, name) == (reserved.provider, reserved.model)
+                        ):
+                            return True
+                        self._release_reservation(reserved)
+                        swapped = self._try_reserve_budget(
+                            job_id=job.id, is_background=job.background, provider=prov, model=name,
+                            estimated_input_tokens=_in, estimated_output_tokens=_out,
+                            # ジョブ開始時の時刻だと、後から入った予約を数え落とす。
+                            estimated_elapsed_seconds=_time, now=float(self._clock()),
+                        )
+                        if isinstance(swapped, BudgetDecision):
+                            return False
+                        reserved = swapped
+                        return True
+
                     started = now
                     text: Optional[str] = None
                     status: str = "transient"
@@ -2222,21 +2248,23 @@ class LLMAnalysisRuntime:
 
                     try:
                         try:
-                            raw_res = await asyncio.wait_for(
-                                complete_callable(
-                                    self.pg,
-                                    prompt_for_call,
-                                    max_tokens=spec.max_tokens,
-                                    temperature=spec.temperature,
-                                    timeout=timeout_seconds,
-                                    retries=0,
-                                    return_status=True,
-                                    caller=caller,
-                                    prompt_template_version=spec.prompt_template_version or caller,
-                                    evidence=evidence_summary,
-                                ),
-                                timeout=timeout_seconds,
-                            )
+                            with llm_client.connection_gate(_reserve_for_connection):
+                                raw_res = await asyncio.wait_for(
+                                    complete_callable(
+                                        self.pg,
+                                        prompt_for_call,
+                                        max_tokens=spec.max_tokens,
+                                        temperature=spec.temperature,
+                                        timeout=timeout_seconds,
+                                        retries=0,
+                                        return_status=True,
+                                        caller=caller,
+                                        prompt_template_version=spec.prompt_template_version or caller,
+                                        evidence=evidence_summary,
+                                    ),
+                                    # 各接続に timeout_seconds を与える（全体を1接続分で打ち切らない）。
+                                    timeout=timeout_seconds * (1 + llm_client.fallback_count(self.pg)),
+                                )
                             if isinstance(raw_res, tuple) and len(raw_res) == 2:
                                 text, status = raw_res[0], str(raw_res[1])
                             else:

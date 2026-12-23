@@ -953,6 +953,50 @@ def _protect_agent_llm_input(args: tuple, kwargs: dict, *, decision, endpoint: s
     return (cleaned, *rest), kwargs
 
 
+async def _agent_llm_problem(provider: str, base_url: str, ollama_url: str, api_key: str | None,
+                             policy, timeout: float) -> str | None:
+    """起動前に接続が使えない理由の種別を返す。使えれば None。
+
+    送信ポリシーで拒否された宛先には何も送らない。到達確認はモデル一覧の GET だけで、
+    プロンプトもページ内容も送らない。リダイレクトは追わない。
+    """
+    import asyncio
+    import httpx
+    from . import llm_endpoint, llm_privacy
+    from .llm_client import backoff_seconds
+
+    base = llm_endpoint.resolve_instance_base(provider, base_url) if provider in ("openai", "openai_compatible") else ""
+    endpoint = llm_privacy.resolve_provider_endpoint(provider, openai_base_url=base, ollama_url=ollama_url)
+    decision = llm_privacy.evaluate_egress_policy(policy, provider=provider, endpoint=endpoint)
+    if not decision.allowed:
+        return decision.reason
+    headers: dict[str, str] = {}
+    if provider == "ollama":
+        url = f"{ollama_url.rstrip('/')}/api/tags"
+    else:
+        if not api_key:
+            return "unavailable"
+        if provider == "claude":
+            url = "https://api.anthropic.com/v1/models"
+            headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
+        else:
+            url = f"{base.rstrip('/')}/models"
+            headers = {"Authorization": f"Bearer {api_key}"}
+    for attempt in range(3):
+        try:
+            async with httpx.AsyncClient(timeout=min(timeout, 10.0)) as client:
+                status = (await client.get(url, headers=headers)).status_code
+        except (httpx.HTTPError, httpx.InvalidURL):
+            status = None
+        if status in (401, 403):
+            return "permanent"
+        if status is not None and status < 500:
+            return None  # /models が無い互換サーバ（404 等）も到達はできている
+        if attempt < 2:
+            await asyncio.sleep(backoff_seconds(attempt))
+    return "transient"
+
+
 class _VisionUnsupported(BaseException):
     """browser-use の通常 retry を抜けて一度だけ再起動する。"""
 
@@ -961,7 +1005,8 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
                base_url: str = "", timeout: float | None = None,
                llm_send_policy: str | None = None,
                allow_external_llm: bool | None = None,
-               allowed_llm_endpoints: tuple[str, ...] | list[str] | None = None):
+               allowed_llm_endpoints: tuple[str, ...] | list[str] | None = None,
+               api_key_override: str | None = None):
     """
     browser-use の BaseChatModel インスタンスを provider 名から生成する。
     """
@@ -984,18 +1029,22 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
     if provider == "claude":
         from browser_use.llm import ChatAnthropic
         import os
+        import anthropic
         api_key = os.environ.get("ANTHROPIC_API_KEY")
         if not api_key:
             raise RuntimeError("ANTHROPIC_API_KEY 環境変数が設定されていません。")
         kwargs = {"model": model or "claude-sonnet-4-5-20250929", "api_key": api_key}
+        # SDK の既定はリダイレクトを追う。送信判定した宛先以外へ送らない。
+        kwargs["http_client"] = anthropic.DefaultAsyncHttpxClient(follow_redirects=False)
         if timeout is not None:
             kwargs["timeout"] = float(timeout)
         return ChatAnthropic(**kwargs)
 
     elif provider in ("openai", "openai_compatible"):
         from browser_use.llm import ChatOpenAI
+        import openai
         from . import llm_endpoint
-        api_key = llm_endpoint.resolve_api_key(provider)
+        api_key = api_key_override or llm_endpoint.resolve_api_key(provider)
         if not api_key:
             raise RuntimeError(
                 "API キーが設定されていません（WSCAN_LLM_API_KEY または OPENAI_API_KEY）。"
@@ -1005,6 +1054,7 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
         # openai_compatible のときだけカスタムエンドポイントへ向ける。値はここで
         # 解決して直接渡すため、グローバル env を書き換えない（operator 設定を壊さない）。
         kwargs = {"model": model or "gpt-4o-mini", "api_key": api_key}
+        kwargs["http_client"] = openai.DefaultAsyncHttpxClient(follow_redirects=False)
         if timeout is not None:
             kwargs["timeout"] = float(timeout)
         base = llm_endpoint.resolve_instance_base(provider, base_url)
@@ -1023,7 +1073,8 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
                 f"[yellow]⚠️  警告: {model_name!r} はブラウザ操作には小さすぎる可能性があります。"
                 f" 最低でも 7B 以上 (例: qwen2.5-coder:7b, llama3:8b) を推奨します。[/yellow]"
             )
-        kwargs = {"model": model_name, "host": host}
+        # ollama ライブラリは既定でリダイレクトを追うため止める（許可外の宛先へ送らない）。
+        kwargs = {"model": model_name, "host": host, "client_params": {"follow_redirects": False}}
         if timeout is not None:
             kwargs["timeout"] = float(timeout)
         return ChatOllama(**kwargs)
@@ -1200,6 +1251,7 @@ class AgentBrowserScanner:
         resume: bool = False,
         proxy: str = "",
         llm_timeout_seconds: float = 30.0,
+        llm_fallbacks: list | None = None,
         request_logger: Any = None,
         agent_vision: str = "auto",
         agent_jit_context: bool = False,
@@ -1284,6 +1336,10 @@ class AgentBrowserScanner:
             self.llm_timeout_seconds = 30.0
         self.llm_send_policy = llm_send_policy
         self.allow_external_llm = allow_external_llm
+        # 明示されたフォールバック候補 (EffectiveLLM, API キー)。起動前の選択にだけ使う。
+        self.llm_fallbacks = list(llm_fallbacks or [])
+        self.llm_api_key: str | None = None
+        self.llm_connection_trace: dict[str, str] = {}
         self.llm_input_block_gaps: list[str] = []
         self.allowed_llm_endpoints = allowed_llm_endpoints
 
@@ -2514,6 +2570,51 @@ class AgentBrowserScanner:
                     return []
             return []
 
+    async def _select_llm_connection(self) -> None:
+        """起動前に主接続が使えなければ、明示された候補へ切り替える（実行中は切り替えない）。
+
+        全滅なら主接続のまま進め、従来どおりの失敗として扱う。
+        """
+        if not self.llm_fallbacks:
+            return
+        from . import llm_endpoint, llm_privacy
+
+        policy = llm_privacy.build_policy(
+            self.llm_send_policy, self.allow_external_llm, self.allowed_llm_endpoints,
+        )
+        key = (
+            os.environ.get("ANTHROPIC_API_KEY") if self.llm_provider == "claude"
+            else llm_endpoint.resolve_api_key(self.llm_provider)
+        )
+        reason = await _agent_llm_problem(
+            self.llm_provider, self.llm_base_url, self.ollama_url, key, policy, self.llm_timeout_seconds,
+        )
+        if reason is None:
+            return
+        for eff, candidate_key in self.llm_fallbacks:
+            if eff.provider not in ("claude", "openai", "ollama"):
+                continue  # browser-use 経路が対応しない provider
+            base_url = eff.base_url if eff.provider == "openai" else ""
+            ollama_url = eff.base_url if eff.provider == "ollama" else self.ollama_url
+            if eff.provider == "claude":
+                candidate_key = os.environ.get("ANTHROPIC_API_KEY")
+            if await _agent_llm_problem(
+                eff.provider, base_url, ollama_url, candidate_key, policy, self.llm_timeout_seconds,
+            ) is not None:
+                continue
+            self.llm_provider, self.llm_model = eff.provider, eff.model
+            self.llm_base_url, self.ollama_url = base_url, ollama_url
+            self.llm_api_key = candidate_key if eff.provider == "openai" else None
+            self.llm_connection_trace = {
+                "connection_id": eff.connection_id,
+                "fallback_from": "agent-primary", "fallback_reason": reason,
+            }
+            note = f"llm_fallback:agent-primary->{eff.connection_id}:{reason}"
+            console.print(f"[yellow]{note}[/yellow]", highlight=False)
+            if self.monitor:
+                await self.monitor.emit_status(note, "warning")
+            return
+
     async def _run_exploration(self, result: AgentScanResult) -> AgentScanResult:
         """探索専用だけを隔離 Adapter へ分岐する（既定 Agent の実行面は変更しない）。"""
         from .llm_exploration_adapter import (
@@ -2600,6 +2701,7 @@ class AgentBrowserScanner:
                 llm_send_policy=self.llm_send_policy,
                 allow_external_llm=self.allow_external_llm,
                 allowed_llm_endpoints=self.allowed_llm_endpoints,
+                api_key_override=self.llm_api_key,
             )
             try:
                 from browser_use.llm.messages import SystemMessage, UserMessage
@@ -2786,6 +2888,7 @@ class AgentBrowserScanner:
             reason = DenialReason.AUTH_BOOTSTRAP_FORBIDDEN
             result.error = f"{reason.value}: {denial_message(reason)}"
             return result
+        await self._select_llm_connection()
         if self.execution_profile == ExecutionProfile.EXPLORATION_ONLY.value:
             return await self._run_exploration(result)
         config_ok, config_error = check_agent_config_directory()
@@ -2803,7 +2906,8 @@ class AgentBrowserScanner:
                              base_url=self.llm_base_url, timeout=self.llm_timeout_seconds,
                              llm_send_policy=self.llm_send_policy,
                              allow_external_llm=self.allow_external_llm,
-                             allowed_llm_endpoints=self.allowed_llm_endpoints)
+                             allowed_llm_endpoints=self.allowed_llm_endpoints,
+                             api_key_override=self.llm_api_key)
         except (RuntimeError, ImportError) as e:
             # ImportError(ModuleNotFoundError 含む)= browser-use 未導入。`_build_llm` は
             # `from browser_use.llm import ...` を実行するため、後段の except ImportError より
@@ -3027,6 +3131,7 @@ class AgentBrowserScanner:
                                 if getattr(getattr(self, "_harness", None), "state", None) else "",
                             episode_id=str(getattr(self, "_active_episode_id", "") or ""),
                             correlation_id=str(getattr(self, "_active_correlation_id", "") or ""),
+                            **self.llm_connection_trace,
                         )
             llm.ainvoke = _logging_ainvoke
 

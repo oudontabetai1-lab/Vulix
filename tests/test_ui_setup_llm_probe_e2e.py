@@ -427,13 +427,17 @@ def test_setup_llm_policy_guidance_references_only_real_serve_config():
 
 
 def test_setup_llm_effective_roles_readonly_table(ui_harness: UIHarness):
-    """Setup AI tab renders the read-only role-effective LLM table with 5 columns and no secret values."""
+    """Setup AI tab renders the read-only role-effective LLM table with 6 columns and no secret values."""
     require_browser()
     page = ui_harness.new_page(**STANDARD_VIEWPORTS[1280])
     page.route_web_socket("**/ws", lambda ws: None)
 
     mock_roles = [
-        {"role": "planner", "connection_id": "fast", "provider": "openai", "model": "fast-1", "source": "role"},
+        {"role": "planner", "connection_id": "fast", "provider": "openai", "model": "fast-1", "source": "role",
+         "fallbacks": [
+             {"connection_id": "local", "provider": "ollama", "model": "llama3", "external": False, "allowed": True},
+             {"connection_id": "cloud", "provider": "openai", "model": "big-1", "external": True, "allowed": False},
+         ]},
         {"role": "payload", "connection_id": "default", "provider": "ollama", "model": "llama3", "source": "legacy"},
         {"role": "adaptive", "connection_id": "default", "provider": "ollama", "model": "llama3", "source": "legacy"},
         {"role": "triage", "connection_id": "default", "provider": "ollama", "model": "llama3", "source": "legacy"},
@@ -456,13 +460,17 @@ def test_setup_llm_effective_roles_readonly_table(ui_harness: UIHarness):
         table = page.locator("#setupLlmEffectiveTable")
         table.wait_for(state="visible")
         headers = [h.inner_text().strip() for h in table.locator("thead th").all()]
-        assert headers == ["役割", "接続 ID", "プロバイダ", "モデル", "出所"]
+        assert headers == ["役割", "接続 ID", "プロバイダ", "モデル", "出所", "フォールバック候補（順）"]
         page.wait_for_function("() => document.querySelectorAll('#setupLlmEffectiveTbody tr[data-role]').length === 5")
         planner_cells = [
             td.inner_text().strip()
             for td in table.locator("tbody tr[data-role='planner'] td").all()
         ]
-        assert planner_cells == ["planner", "fast", "openai", "fast-1", "role"]
+        assert planner_cells[:5] == ["planner", "fast", "openai", "fast-1", "role"]
+        assert planner_cells[5].splitlines() == [
+            "1. local (ollama / llama3, ローカル, 許可)",
+            "2. cloud (openai / big-1, 外部, 送信ポリシーで拒否)",
+        ]
         # Read-only: no input/select controls inside the effective table
         assert table.locator("input, select, textarea").count() == 0
         _assert_no_unexpected_errors(ui_harness, page)

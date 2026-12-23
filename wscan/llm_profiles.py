@@ -42,6 +42,7 @@ DEFAULT_MODELS: dict[str, str] = {
 }
 
 DEFAULT_OLLAMA_URL = "http://localhost:11434"
+EXHAUSTED_ACTIONS: tuple[str, ...] = ("continue", "pause", "stop")
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -69,7 +70,7 @@ class EffectiveLLM:
     model: str
     api_key_env: str
     connection_id: str
-    source: str  # "role" | "default" | "env" | "legacy"
+    source: str  # "role" | "default" | "env" | "legacy" | "fallback"
 
     def to_public_dict(self, *, role: str = "") -> dict[str, str]:
         """API / UI 表示用の安全な辞書（キー値・env 値は含めない）。"""
@@ -96,6 +97,37 @@ class ConfigSnapshot:
     default_models: tuple[tuple[str, str], ...]
     is_legacy_default: bool = True
     warnings: tuple[str, ...] = ()
+    fallback_connections: tuple[str, ...] = ()
+    role_fallbacks: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    on_llm_exhausted: str = "continue"
+
+    def fallback_ids(self, role: str) -> tuple[str, ...]:
+        """役割の候補順（自分自身を除く接続 ID）。
+
+        ``role_fallbacks`` にキーがあればそれを使う（空リストは「切り替えない」）。
+        キーが無ければ ``fallback_connections`` を継承する。
+        """
+        ids = dict(self.role_fallbacks).get(str(role or ""), self.fallback_connections)
+        primary = self.resolve_role(role).connection_id
+        return tuple(cid for cid in ids if cid != primary)
+
+    def fallback_targets(self, role: str) -> tuple[EffectiveLLM, ...]:
+        """役割の候補を実効接続にする。モデルは主接続の役割別指定を引き継がない。"""
+        targets = []
+        for cid in self.fallback_ids(role):
+            conn = self.get_connection(cid)
+            if conn is None:
+                continue
+            targets.append(EffectiveLLM(
+                provider=conn.provider,
+                base_url=conn.base_url,
+                model=conn.model or dict(self.default_models).get(conn.provider)
+                or DEFAULT_MODELS.get(conn.provider, ""),
+                api_key_env=conn.api_key_env,
+                connection_id=conn.id,
+                source="fallback",
+            ))
+        return tuple(targets)
 
     def get_connection(self, connection_id: str) -> LLMConnection | None:
         for conn in self.connections:
@@ -127,11 +159,42 @@ class ConfigSnapshot:
         enabled_ids = {c.id for c in self.connections if c.enabled}
         return len(enabled_ids) > 1
 
-    def to_public_dict(self) -> dict[str, Any]:
-        """API / UI へ安全に返せる公開用サマリ（API キー値・env 値は一切含めない）。"""
+    def to_public_dict(self, *, policy: Any = None) -> dict[str, Any]:
+        """API / UI へ安全に返せる公開用サマリ（API キー値・env 値・URL は一切含めない）。
+
+        候補を持つ役割には ``fallbacks``（順序・外部/ローカル・現在の送信ポリシーでの可否）を付ける。
+        ``policy`` 省略時は fail closed の ``local_only`` で判定する。
+        """
+        from . import llm_privacy
+
+        policy = policy or llm_privacy.build_policy()
+        roles = []
+        for role, eff in self.roles:
+            row: dict[str, Any] = eff.to_public_dict(role=role)
+            fallbacks = []
+            for target in self.fallback_targets(role):
+                endpoint = llm_privacy.resolve_provider_endpoint(
+                    target.provider,
+                    openai_base_url=target.base_url,
+                    ollama_url=target.base_url,
+                )
+                decision = llm_privacy.evaluate_egress_policy(
+                    policy, provider=target.provider, endpoint=endpoint
+                )
+                fallbacks.append({
+                    "connection_id": target.connection_id,
+                    "provider": target.provider,
+                    "model": target.model,
+                    "external": bool(endpoint) and not llm_privacy.is_local_endpoint(endpoint),
+                    "allowed": decision.allowed,
+                    "reason": decision.reason,
+                })
+            if fallbacks:
+                row["fallbacks"] = fallbacks
+            roles.append(row)
         return {
             "default_connection_id": self.default_connection_id,
-            "roles": [eff.to_public_dict(role=role) for role, eff in self.roles],
+            "roles": roles,
             "warnings": [_sanitize_public_warning(w) for w in self.warnings],
         }
 
@@ -277,6 +340,7 @@ def build_config_snapshot(
     role_models: Mapping[str, str] | None = None,
     connections: Any = None,
     role_connections: Any = None,
+    fallback: Any = None,
 ) -> ConfigSnapshot:
     """llm 設定辞書（または明示引数）から不変の :class:`ConfigSnapshot` を構築する。"""
     raw = llm_cfg if isinstance(llm_cfg, Mapping) else {}
@@ -466,6 +530,52 @@ def build_config_snapshot(
                     continue
                 clean_role_conns[rk] = cid
 
+    # フォールバック候補（明示した接続 ID だけ。警告には ID だけを残す）
+    fb = fallback if isinstance(fallback, Mapping) else raw
+
+    def _clean_ids(value: Any, label: str, self_id: str) -> tuple[str, ...]:
+        if value is None:
+            return ()
+        if not isinstance(value, (list, tuple)):
+            warnings.append(f"{label} はリスト形式である必要があります（無視しました）")
+            return ()
+        clean: list[str] = []
+        for item in value:
+            cid = item.strip() if isinstance(item, str) else ""
+            if not cid or cid not in enabled_by_id:
+                warnings.append(f"{label}: 接続 '{cid}' は未定義または無効なため除外しました")
+            elif cid in clean:
+                warnings.append(f"{label}: 接続 '{cid}' が重複しているため除外しました")
+            elif cid == self_id:
+                warnings.append(f"{label}: 接続 '{cid}' は自分自身のため除外しました")
+            else:
+                clean.append(cid)
+        return tuple(clean)
+
+    # 全役割の既定順は役割ごとに主接続が違うため、自分自身の除外は解決時にも行う。
+    clean_fallbacks = _clean_ids(fb.get("fallback_connections"), "llm.fallback_connections", "")
+    clean_role_fallbacks: dict[str, tuple[str, ...]] = {}
+    raw_role_fallbacks = fb.get("role_fallbacks")
+    if isinstance(raw_role_fallbacks, Mapping):
+        for k, v in raw_role_fallbacks.items():
+            rk = str(k or "").strip()
+            if not rk:
+                continue
+            # 値が None（YAML の空値）は「キー無し」と同じ扱いにして既定を継承する。
+            if v is None:
+                continue
+            clean_role_fallbacks[rk] = _clean_ids(
+                v, f"llm.role_fallbacks['{rk}']",
+                clean_role_conns.get(rk, default_conn.id),
+            )
+    elif raw_role_fallbacks is not None:
+        warnings.append("llm.role_fallbacks はマッピング形式である必要があります（無視しました）")
+
+    action = str(fb.get("on_llm_exhausted") or "continue").strip()
+    if action not in EXHAUSTED_ACTIONS:
+        warnings.append("llm.on_llm_exhausted は continue/pause/stop のいずれかです（continue として扱います）")
+        action = "continue"
+
     resolved_roles = tuple(
         (
             r,
@@ -491,6 +601,9 @@ def build_config_snapshot(
         default_models=tuple(sorted(default_models.items())),
         is_legacy_default=is_legacy_default,
         warnings=tuple(warnings),
+        fallback_connections=clean_fallbacks,
+        role_fallbacks=tuple(sorted(clean_role_fallbacks.items())),
+        on_llm_exhausted=action,
     )
 
 

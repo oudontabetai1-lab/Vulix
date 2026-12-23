@@ -509,6 +509,7 @@ class TriageEngine:
         role_models: Optional[dict] = None,
         llm_connections: Optional[list] = None,
         role_connections: Optional[dict] = None,
+        llm_fallback: Optional[dict] = None,
         llm_timeout_seconds: float = 30.0,
         llm_send_policy: Optional[str] = None,
         allow_external_llm: Optional[bool] = None,
@@ -537,6 +538,7 @@ class TriageEngine:
         }
         self.llm_connections = llm_connections
         self.role_connections = role_connections
+        self.llm_fallback = llm_fallback
 
         self.report = TriageReport(target_url=self.target_url)
         self._visited: set[str] = set()
@@ -666,6 +668,7 @@ class TriageEngine:
                     "role_models": self.role_models,
                     "llm_connections": getattr(self, "llm_connections", None),
                     "role_connections": getattr(self, "role_connections", None),
+                    "llm_fallback": getattr(self, "llm_fallback", None),
                     # triage の LLM 呼び出しにも設定済み timeout を効かせる。
                     "llm_timeout_seconds": getattr(self, "llm_timeout_seconds", 30.0),
                     "llm_send_policy": getattr(self, "llm_send_policy", None),

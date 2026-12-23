@@ -394,6 +394,23 @@ retry/失敗種別/エンドポイント処理を変えるときは同種の全 
   自前 streaming 経路は非 200 を `llm_client.is_permanent_status` で分類して同じ鍵を倒す。
   `engine._adaptive_llm_available` は adaptive 経路の収束（checkpoint 完了）用の mirror。
   `empty`/`transient`/`blocked` は倒さない（`--resume` で回収・LLM 全体生存）。
+- **接続フォールバック**（通常・Hybrid・Agent 共通の設定 `llm.fallback_connections` / `role_fallbacks` / `on_llm_exhausted`）:
+  `llm_client.run_with_fallback(pg, attempt)` が唯一の切り替えループ。`complete_text` と自前 streaming（planner/mutate）が使い、
+  `attempt()` は**毎回**送信判定・`prepare_llm_egress`（元のプロンプトから）・キー解決をやり直す。候補の適用は
+  `pg.use_connection(target)`（contextvar。他の task の役割に影響しない）。切り替えるのは `SWITCHABLE_STATUSES`
+  （transient/permanent/unavailable と宛先拒否）だけで、`blocked`・`unclassifiable_*`・`empty` は切り替えない
+  （HTTP 400 の content filter は `is_content_refusal`、200 の拒否は `is_refusal_choice` で `blocked`）。
+  尽きた通知（`engine._on_llm_exhausted`）は検査中の呼び出しを止める（stop は `AbortScan`、pause は判断待ち）。
+  完了にしないのは尽きた LLM に結果が依存する単位だけ（待った適応検査は `_LLM_HELD` で未完に残す。送り終えた
+  決定論の単位は記録する）。LLM 起因の stop は生成済みの単位を `finishing_unit()` で送り切ってから止める
+  （利用者の中止は直ちに止める）。送信記録の「未完」印は、payload を先に生成する scanner
+  （`GENERATES_BEFORE_SEND`）では生成後・最初の送信の直前に保存する。生成の前にも checkpoint は保存し、
+  直前の単位の完了と Finding を残す。このフラグはフォーム／URL パラメータの単位（`_scan_field`）で
+  `get_payloads` より前に何も送らない scanner にだけ付ける。JSON / XML の単位はこの経路を通らない
+  （XSS の JSON 反射検査は先に基準値を送る）。`complete_text` の前に可用性や送信可否を
+  確かめる呼び出し側は `usable_connection(pg)` で囲む。Agent は起動前の `_select_llm_connection` のみ。
+  **新しい LLM 経路を足すときは同じループを使い、HTTP クライアントはリダイレクトを追わせない**
+  （SDK や ollama ライブラリは既定で追うものがある）。
 - **プロンプトインジェクション防御**: `adaptive_payload._sanitize_untrusted_html`。
 - **台帳要約と監査**: `probe_evidence_ledger.evidence_for_llm(pg, purpose, check=)` が `ProbeLedger` から
   check×outcome 件数・block/error・baseline 長差・verify・未完了・欠落だけの要約（本文/URL/payload なし、

@@ -300,6 +300,8 @@ class CheckpointState:
         self, ip: "InjectionPoint", check_type: str, route: str = "baseline",
     ) -> bool:
         """正常に終了した route だけ complete にする（truncated は復旧不能）。"""
+        if not self.has_payload_fingerprint_record_ip(ip, check_type):
+            return False  # 1 件も送っていない単位に空の記録を作らない
         key = self._candidate_unit_key(ip, check_type)
         routes = self._fingerprint_routes(key, migrate=True)
         if routes is None:

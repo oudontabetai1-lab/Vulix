@@ -184,6 +184,7 @@ class AgentEngine:
         monitor: Optional["MonitorServer"] = None,
         port: int = 8765,
         llm_base_url: str = "",
+        llm_fallbacks: list | None = None,
         target_urls: Optional[list[str]] = None,
         access_urls: Optional[list[str]] = None,
         exclude_urls: Optional[list[str]] = None,
@@ -219,6 +220,7 @@ class AgentEngine:
         self.llm_model = llm_model
         self.ollama_url = ollama_url
         self.llm_base_url = llm_base_url
+        self.llm_fallbacks = llm_fallbacks
         self.llm_send_policy = llm_send_policy
         self.allow_external_llm = allow_external_llm
         self.allowed_llm_endpoints = allowed_llm_endpoints
@@ -327,6 +329,7 @@ class AgentEngine:
             llm_model=self.llm_model,
             ollama_url=self.ollama_url,
             llm_base_url=self.llm_base_url,
+            llm_fallbacks=self.llm_fallbacks,
             checks=self.checks,
             headless=self.headless,
             auth_user=self.auth_user,
@@ -560,6 +563,7 @@ class AgentEngine:
             llm_model=self.llm_model,
             ollama_url=self.ollama_url,
             llm_base_url=self.llm_base_url,
+            llm_fallbacks=self.llm_fallbacks,
             checks=self.checks,
             headless=self.headless,
             auth_user=self.auth_user,

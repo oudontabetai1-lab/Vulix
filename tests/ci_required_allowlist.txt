@@ -30,6 +30,8 @@ tests/test_exploration_planner.py # pure deterministic exploration planner state
 tests/test_exploration_workers.py # synthetic exploration worker ownership, fake planner and fake adapter; no network or browser
 tests/test_llm_exploration_adapter.py # fake routes verify exploration transmission gates; no browser or network
 tests/test_llm_profiles.py # pure LLM connection profile resolution and per-role routing; httpx MockTransport and fake LLM only, no network or scan
+tests/test_llm_fallback_config.py # fallback config parsing, defaults API and exhaustion actions; TestClient and fake monitor only, no network or scan
+tests/test_llm_fallback_resume.py # exhaustion stop/pause and resume through the real engine and checkpoint; stubbed send and generation, no browser or network
 tests/test_exploration_adapters.py # pure candidate, permission, stop and SPA identity tests
 tests/test_passive_alerts.py # pure passive alert rule, aggregation, redaction, and append-only state transition tests; no scan or server
 

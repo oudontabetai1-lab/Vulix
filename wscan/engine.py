@@ -56,6 +56,10 @@ _CURRENT_WORKER: ContextVar = ContextVar("wscan_worker", default=None)
 # of a single scan_field call so parallel workers never clobber each other.
 _FIELD_PAYLOAD_OVERRIDES: ContextVar = ContextVar("wscan_payload_overrides", default=None)
 _FIELD_PAYLOAD_STAGE: ContextVar = ContextVar("wscan_payload_stage", default="baseline")
+# 未完の送信記録を、scanner が payload を生成した後（最初の送信の直前）に保存する単位の中か。
+_DEFERRED_SEND_MARKER: ContextVar = ContextVar("wscan_deferred_send_marker", default=False)
+# 適応検査の生成が、LLM 枯渇の判断待ちになったか（なった単位は完了にしない）。
+_LLM_HELD: ContextVar = ContextVar("wscan_llm_held", default=False)
 _FIELD_CANDIDATE_PHASES_SEEN: ContextVar = ContextVar("wscan_candidate_phases_seen", default=None)
 # フィールド単位 attack 時間ボックスの task-local 状態。engine 属性だと
 # --concurrency>1 の並行ワーカー（各 _scan_field は別タスク）が共有 deadline を上書きし合い、
@@ -604,7 +608,9 @@ from .url_normalize import normalize_proxy_server
 from .tls_config import TLSConfig
 from .chain_scanner import ChainScanner, ChainFinding
 from .ctf_flag_finder import FlagFinder
-from .intervention import ScanController, AbortScan, SkipField, SkipPage
+from .intervention import (
+    ScanController, AbortScan, SkipField, SkipPage, finishing_unit, in_finishing_unit,
+)
 from .monitor import MonitorServer
 from .payload_gen import PayloadGenerator
 from .injection_point import InjectionPoint
@@ -863,6 +869,39 @@ _DOM_OBS_CHECKS = frozenset({"xss", "dom_xss"})
 
 
 
+# LLM 枯渇の一時停止中に全画面が切断した場合、再接続を待つ秒数。
+OPERATOR_RECONNECT_GRACE_SECONDS = 60.0
+
+
+def _stop_for_llm(engine) -> None:
+    engine._llm_stop = True
+    engine.scan_aborted = True
+    engine.controller.request_abort(finish_units=True)
+
+
+async def _stop_when_operator_leaves(engine, role: str, reason: str) -> None:
+    """LLM 枯渇の一時停止中に操作者がいなくなったら、猶予の後に stop にする。"""
+    gone_since = None
+    while engine.controller.system_paused():
+        if engine.monitor.has_operator():
+            gone_since = None
+        else:
+            gone_since = time.monotonic() if gone_since is None else gone_since
+            if time.monotonic() - gone_since >= OPERATOR_RECONNECT_GRACE_SECONDS:
+                engine.wave_errors.append(f"llm_exhausted:stop:{role or 'default'}:{reason}")
+                console.print("[yellow]操作画面が切断されたままのため、スキャンを中断します[/yellow]")
+                _stop_for_llm(engine)
+                return
+        await asyncio.sleep(min(1.0, OPERATOR_RECONNECT_GRACE_SECONDS / 4))
+
+
+def _raise_if_stopping(engine) -> None:
+    """中断が決まった後は、次の単位を始めない。"""
+    controller = getattr(engine, "controller", None)
+    if controller is not None and controller.stop_requested():
+        raise AbortScan("scan stopping")
+
+
 def _adaptive_checkpoint_check(check_name: str) -> str:
     """adaptive の完了単位を check_type ごとに生成する。"""
     return f"(adaptive:{check_name})"
@@ -980,6 +1019,7 @@ class ScanEngine:
         role_models: Optional[dict] = None,
         llm_connections: Optional[list] = None,
         role_connections: Optional[dict] = None,
+        llm_fallback: Optional[dict] = None,
         llm_timeout_seconds: float = 30.0,
         llm_stream_timeout_seconds: float = 90.0,
         llm_max_retries: int = 2,
@@ -1611,6 +1651,7 @@ class ScanEngine:
             role_models=role_models,
             llm_connections=llm_connections,
             role_connections=role_connections,
+            llm_fallback=llm_fallback,
             llm_timeout_seconds=llm_timeout_seconds,
             llm_stream_timeout_seconds=llm_stream_timeout_seconds,
             llm_max_retries=llm_max_retries,
@@ -1633,6 +1674,10 @@ class ScanEngine:
         # LLM 呼び出し観測性：complete_text がここから logger を getattr で拾う。
         self.payload_gen.request_logger = self.request_logger
         self.payload_gen.engine = self
+        self.payload_gen.on_llm_exhausted_hook = self._on_llm_exhausted
+        for warning in self.payload_gen.config_snapshot.warnings:
+            if warning.startswith(("llm.fallback", "llm.role_fallbacks", "llm.on_llm_exhausted")):
+                console.print(f"[yellow]{warning}[/yellow]", highlight=False)
 
         # Central registry lives in wscan/scanners/__init__.py
         from .scanners import SCANNERS as _SCANNERS
@@ -4205,6 +4250,7 @@ class ScanEngine:
 
         scan_aborted = False
         self.scan_aborted = False
+        self._llm_gate_open = True  # 検査中だけ、LLM 枯渇の通知で呼び出し元を止める
         try:
             await self._browser.init()
             self._browser_ready = True  # init 成功後のみ browser 前提を「充足」とみなす
@@ -4396,6 +4442,7 @@ class ScanEngine:
             raise
 
         finally:
+            self._llm_gate_open = False
             self.controller.stop()
 
             # ── Phase 4.5: Verification ──────────────────────────────────
@@ -4410,6 +4457,8 @@ class ScanEngine:
                 # 通常 _scan_field 末尾で reset 済みだが、例外離脱時の漏れに備えた安全ネット。
                 _FIELD_ATTACK_DEADLINE.set(None)
                 self._profile("verify: start")
+                # 再現確認の再投入は、掃射を終えた単位の送信記録を「未完」へ戻さない。
+                self._verifying = True
                 await self._phase_verify()
                 self._profile("verify: done")
                 self._save_checkpoint()
@@ -4453,6 +4502,8 @@ class ScanEngine:
             self._profile("report: start")
             await self._phase_report_async()
             self._profile("report: done")
+            # 検査後（レポート生成中）の stop も終端状態は中断にする。
+            scan_aborted = scan_aborted or self.scan_aborted
 
             if self.monitor:
                 self.monitor.api_findings = [f.to_dict() for f in self.all_findings]
@@ -5782,6 +5833,9 @@ class ScanEngine:
             return_exceptions=True,
         )
         for r in results:
+            # AbortScan 等は値で返るので送出し直す（gather は全タスクの終了を待ち済み）。
+            if isinstance(r, BaseException) and not isinstance(r, Exception):
+                raise r
             if isinstance(r, Exception):
                 console.print(f"  [yellow]Planning error: {r}[/yellow]")
                 continue
@@ -8228,6 +8282,9 @@ class ScanEngine:
             scanner = self.scanners.get(check_name)
             if scanner is None:
                 continue
+            _raise_if_stopping(self)
+            defer_marker = False
+            generates_first = getattr(scanner, "GENERATES_BEFORE_SEND", False) is True
 
             requires_preflight = getattr(
                 scanner, "requires_state_profile_preflight", None
@@ -8322,7 +8379,10 @@ class ScanEngine:
                         )
                         continue
                     _checkpoint_state.mark_baseline_unrecovered_ip(ip, check_name)
-                elif not _checkpoint_state.begin_payload_fingerprints_ip(ip, check_name):
+                # 先に生成する scanner の印は、get_payloads が最初の送信の直前に保存する。
+                # 生成（LLM 待ち）の中断で「送ったかもしれない」記録を残さないため。
+                elif (not generates_first
+                        and not _checkpoint_state.begin_payload_fingerprints_ip(ip, check_name)):
                     baseline_recovery_blocked_checks.add(check_name)
                     self._record_scan_matrix(
                         url=url, field_name=field_name, check_name=check_name,
@@ -8333,6 +8393,8 @@ class ScanEngine:
                         f"baseline_llm_recovery_blocked:{check_name}:fingerprints_unavailable"
                     )
                     continue
+                # 印を遅らせる単位でもここで保存する。直前の単位の完了と Finding を、
+                # この後の生成待ちの中断で失わないため。書けなければ生成も送信もしない。
                 elif not self._save_checkpoint():
                     baseline_recovery_blocked_checks.add(check_name)
                     self._record_scan_matrix(
@@ -8344,6 +8406,8 @@ class ScanEngine:
                         f"baseline_llm_recovery_blocked:{check_name}:checkpoint_write"
                     )
                     continue
+                else:
+                    defer_marker = generates_first
             if (_checkpoint_state is not None
                     and _checkpoint_state.is_truncation_exhausted_ip(ip, check_name + ":probe")):
                 self._record_scan_matrix(
@@ -8420,6 +8484,7 @@ class ScanEngine:
             checks_executed += 1
             from .payload_gen import _baseline_completion_status
             _baseline_completion_status.set("ok")
+            _marker_token = _DEFERRED_SEND_MARKER.set(defer_marker)
             _dlg_check = getattr(self.browser, "dialog_total", 0)
             _begin_observation = getattr(scanner, "_begin_evolution_observation", None)
             _observation_scope = _begin_observation() if callable(_begin_observation) else None
@@ -8428,7 +8493,8 @@ class ScanEngine:
                 from .checkpoint import CheckpointState
                 with ScanEngine._evidence_scope(self, CheckpointState._candidate_unit_key(ip, check_name), check_name,
                                                 rules=(f"{check_name}_payload_oracle",) if check_name in {"sqli", "xss", "dom_xss"} else ()):
-                    findings = await scanner.scan_injection_point(ip, field)
+                    with finishing_unit():
+                        findings = await scanner.scan_injection_point(ip, field)
                 if (
                     _checkpoint_state is not None
                     and not any(
@@ -8515,6 +8581,7 @@ class ScanEngine:
                 )
                 console.print(f"    [yellow]Scanner error ({check_name}): {e}[/yellow]")
             finally:
+                _DEFERRED_SEND_MARKER.reset(_marker_token)
                 _FIELD_PROBE_FAILURES.reset(probe_failure_token)
                 if probe_failures:
                     check_errored = True
@@ -8900,6 +8967,8 @@ class ScanEngine:
             adaptive_checkpoint_check = _adaptive_checkpoint_check(check_name)
             if self._checkpoint_is_done_ip(ip, adaptive_checkpoint_check):
                 continue
+            _raise_if_stopping(self)
+            _LLM_HELD.set(False)
             if check_name in _candidate_errors:
                 generation_failed = True
                 continue
@@ -8990,7 +9059,10 @@ class ScanEngine:
             if generation_status in {"permanent", "unavailable"}:
                 self._adaptive_llm_available = False
 
-            if adaptive_payloads is None:
+            # 生成中に別の単位が中断を決めたら、この単位の送信は始めない。
+            _raise_if_stopping(self)
+            # 判断待ちになった生成は、空の候補列を保存も完了もせず resume で作り直す。
+            if _LLM_HELD.get() or adaptive_payloads is None:
                 generation_failed = True
                 continue
 
@@ -9022,7 +9094,8 @@ class ScanEngine:
             _stage_token = _FIELD_PAYLOAD_STAGE.set("adaptive")
 
             try:
-                findings = await scanner.scan_injection_point(ip, field)
+                with finishing_unit():
+                    findings = await scanner.scan_injection_point(ip, field)
                 for f in (findings or []):
                     if f is None:
                         continue
@@ -9837,6 +9910,12 @@ class ScanEngine:
             return
         try:
             data["observability"] = self._observability_report_data()
+            if getattr(self, "scan_aborted", False) and not data.get("aborted"):
+                # AI 分析中の stop は core evidence の保存後に起きるので、終端状態を直す。
+                from .terminal_outcome import terminal_outcome
+                data.update(aborted=True, status="aborted", terminal_outcome=terminal_outcome(
+                    "aborted", "; ".join(str(reason) for reason in self.wave_errors)
+                ))
             # アトミックに置換する。write_text は書き込み前に既存の有効な evidence.json を
             # truncate するため、途中中断/ディスク満杯で core evidence を空/破損させ得る。
             # 一時ファイルへ書き切ってから os.replace で入れ替える（失敗時も元ファイルは無傷）。
@@ -9853,6 +9932,56 @@ class ScanEngine:
             self._render_report_templates()
         except Exception:
             pass
+
+    async def _on_llm_exhausted(self, action: str, role: str, reason: str) -> None:
+        """LLM の主接続と候補が尽きたときの pause / stop（``llm.on_llm_exhausted``）。
+
+        判断（pause/stop）は 1 スキャンに 1 回。検査中の呼び出しはここで止まる。stop は
+        ``AbortScan`` を送出し、pause は再開か中止まで待つので、呼び出し元が「LLM は
+        使えない」として適応検査を完了扱いにすることはない。
+        """
+        controller = self.controller
+        if not getattr(self, "_llm_exhausted_seen", False):
+            self._llm_exhausted_seen = True
+            if action == "pause" and (self.monitor is None or not self.monitor.has_operator()):
+                console.print(
+                    "[yellow]on_llm_exhausted: 操作者がいないため pause は stop として扱います[/yellow]"
+                )
+                action = "stop"
+            self.wave_errors.append(f"llm_exhausted:{action}:{role or 'default'}:{reason}")
+            if action == "stop":
+                _stop_for_llm(self)
+                message = "LLM の接続候補が尽きたため、スキャンを中断します"
+            elif controller.request_pause():
+                message = "LLM の接続候補が尽きたため一時停止しました。再開か中止を選んでください"
+                self._llm_pause_watch = asyncio.create_task(
+                    _stop_when_operator_leaves(self, role, reason)
+                )
+                await self.monitor.emit_intervention_state(paused=True)
+            else:
+                return  # 検査ループ終了後（レポート生成中など）は止める対象が無い
+            console.print(f"[yellow]{message}[/yellow]")
+            if self.monitor:
+                await self.monitor.emit_status(message, "paused" if action == "pause" else "warning")
+        stopping = getattr(self, "_llm_stop", False)
+        if not (getattr(self, "_llm_gate_open", False) and (stopping or controller.paused())):
+            return
+        # 生成済みの単位の中の補助生成（mutation）は、単位の完了を左右しない。
+        optional = in_finishing_unit() and role != "payload"
+        if role == "adaptive" and not optional:
+            _LLM_HELD.set(True)
+        started = time.monotonic()
+        try:
+            await controller.wait_if_paused_or_abort()
+        except AbortScan:
+            # LLM 起因の stop（待っている間に決まった場合も含む）では、補助生成なしで
+            # 単位を送り切らせる。利用者の中止は除く。
+            if not optional or controller.abort_requested():
+                raise
+        # 判断を待った時間は、欄の時間予算に数えない。
+        deadline = _FIELD_ATTACK_DEADLINE.get()
+        if deadline is not None:
+            _FIELD_ATTACK_DEADLINE.set(deadline + time.monotonic() - started)
 
     def _terminal_status(self, *, scan_aborted: Optional[bool] = None) -> str:
         """暗号化された保存証明・live completion 共通の終端ステータス判定。

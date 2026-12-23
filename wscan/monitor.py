@@ -426,6 +426,15 @@ def _completion_status_message(status: str) -> str:
     return terminal_outcome(status)["label"]
 
 
+# /api/config/defaults が表示用に足す派生キー。応答をそのまま送り返されても
+# スキャン設定には取り込まない（REST・WebSocket・ヘルパーの全受付経路で除く）。
+_DERIVED_CONFIG_KEYS = ("llm_effective_roles", "llm_profile_warnings")
+
+
+def _without_derived_keys(config) -> dict:
+    return {k: v for k, v in dict(config or {}).items() if k not in _DERIVED_CONFIG_KEYS}
+
+
 class MonitorServer:
     """Real-time monitoring server for scan progress."""
 
@@ -440,6 +449,7 @@ class MonitorServer:
         self.workspace_cfg: dict = {}
         self._scan_assessments: dict[str, str] = {}
         self.clients: Set[WebSocket] = set()
+        self.unattended_scan = False  # 定期実行など、操作者を前提にしないスキャン
         self._ws_sync_buffers: dict[WebSocket, asyncio.Queue] = {}
         self._ws_queue_limit = 256
         self._ws_send_timeout = 2.0
@@ -1675,8 +1685,14 @@ class MonitorServer:
                     role_models=payload.get("role_models") or llm_src.get("role_models") or {},
                     connections=llm_src.get("connections"),
                     role_connections=llm_src.get("role_connections"),
+                    fallback=llm_src.get("llm_fallback") or {},
                 )
-                pub = snap.to_public_dict()
+                from wscan import llm_privacy
+                pub = snap.to_public_dict(policy=llm_privacy.build_policy(
+                    payload.get("llm_send_policy") or llm_src.get("llm_send_policy"),
+                    payload.get("allow_external_llm", llm_src.get("allow_external_llm")),
+                    payload.get("allowed_llm_endpoints", llm_src.get("allowed_llm_endpoints")),
+                ))
                 payload["llm_effective_roles"] = pub["roles"]
                 if pub["warnings"]:
                     payload["llm_profile_warnings"] = pub["warnings"]
@@ -1923,10 +1939,7 @@ class MonitorServer:
                     status_code=409,
                 )
 
-            config = {
-                k: v for k, v in config.items()
-                if k not in ("llm_effective_roles", "llm_profile_warnings")
-            }
+            config = _without_derived_keys(config)
             self.scan_request_data = config
             self.scan_request_event.set()
             self.api_scan_id = str(int(time.time()))
@@ -4190,6 +4203,10 @@ class MonitorServer:
     # Scheduled (recurring) scans
     # ------------------------------------------------------------------
 
+    def has_operator(self) -> bool:
+        """操作者の判断を待てるか。認証済みの操作画面が接続していて、定期実行でない。"""
+        return not self.unattended_scan and bool(self.clients)
+
     def request_scan(self, config: dict) -> bool:
         """スキャンを serve ループへ投入する。実行中/投入済みなら False。
 
@@ -4198,10 +4215,7 @@ class MonitorServer:
         """
         if self.scan_in_progress or self.scan_request_event.is_set():
             return False
-        self.scan_request_data = {
-            k: v for k, v in dict(config or {}).items()
-            if k not in ("llm_effective_roles", "llm_profile_warnings")
-        }
+        self.scan_request_data = _without_derived_keys(config)
         self.api_scan_id = str(int(time.time()))
         self._begin_scan_snapshot()
         self.api_scan_status = "scanning"
@@ -4293,6 +4307,7 @@ class MonitorServer:
                     return None
                 if not self.request_scan(cfg):
                     return None
+                self.unattended_scan = True
                 s["last_run"] = now
                 s["next_run"] = now + float(s.get("interval_hours", 24) or 24) * 3600
                 self._write_schedules(schedules)
@@ -4498,10 +4513,7 @@ class MonitorServer:
                 except RuntimeError:
                     pass
                 return
-            self.scan_request_data = {
-                k: v for k, v in cfg.items()
-                if k not in ("llm_effective_roles", "llm_profile_warnings")
-            }
+            self.scan_request_data = _without_derived_keys(cfg)
             self.api_scan_id = str(int(time.time()))
             self._begin_scan_snapshot()
             self.api_scan_status = "scanning"
@@ -4624,6 +4636,7 @@ class MonitorServer:
 
     def _begin_scan_snapshot(self) -> None:
         """Start a new live-state generation without changing the public scan ID."""
+        self.unattended_scan = False
         # 前回 run の未処理コマンドを新しいスキャンへ持ち越さない。
         while True:
             try:

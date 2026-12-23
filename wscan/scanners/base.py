@@ -1223,7 +1223,8 @@ class BaseScanner(ABC):
             try:
                 if not checkpoint.record_payload_fingerprint_ip(ip, self.CHECK_TYPE, payload, route):
                     raise RuntimeError("payload fingerprint could not be recorded")
-                if not checkpoint.mark_payload_fingerprints_incomplete_ip(ip, self.CHECK_TYPE, route):
+                if (getattr(engine, "_verifying", False) is not True
+                        and not checkpoint.mark_payload_fingerprints_incomplete_ip(ip, self.CHECK_TYPE, route)):
                     raise RuntimeError("payload fingerprint state is invalid")
                 save = getattr(engine, "_save_checkpoint", None)
                 if not callable(save) or save() is not True:
@@ -2703,11 +2704,43 @@ class BaseScanner(ABC):
             seen.add((checkpoint._candidate_unit_key(ip, self.CHECK_TYPE), phase))
         return saved
 
+    # フォーム／URL パラメータの単位（engine._scan_field）で、何かを送る前に get_payloads を
+    # 呼ぶ scanner は True。JSON / XML の単位はこの経路を通らないため対象外
+    # （XSS の JSON 反射検査は get_payloads より前に基準値を送る）。
+    GENERATES_BEFORE_SEND = False
+
+    def _commit_send_marker(self, ip) -> None:
+        """生成が終わり、これから送る時点で未完の送信記録を保存する。"""
+        from wscan.engine import _DEFERRED_SEND_MARKER
+        if ip is None or not _DEFERRED_SEND_MARKER.get():
+            return
+        controller = getattr(self.engine, "controller", None)
+        if controller is not None and controller.stop_requested():
+            from wscan.intervention import AbortScan
+            raise AbortScan("scan stopping")
+        if (self.engine.checkpoint.begin_payload_fingerprints_ip(ip, self.CHECK_TYPE)
+                and self.engine._save_checkpoint()):
+            return
+        errors = getattr(self.engine, "wave_errors", None)
+        if isinstance(errors, list):
+            errors.append(f"baseline_llm_recovery_blocked:{self.CHECK_TYPE}:checkpoint_write")
+        raise BaselineRecoveryBlocked("probe blocked because its send marker was not durable")
+
     async def get_payloads(
         self,
         field_name: str,
         url: str,
         ip: "Optional[InjectionPoint]" = None,
+    ) -> list[str]:
+        payloads = await self._build_payloads(field_name, url, ip)
+        self._commit_send_marker(ip)
+        return payloads
+
+    async def _build_payloads(
+        self,
+        field_name: str,
+        url: str,
+        ip: "Optional[InjectionPoint]",
     ) -> list[str]:
         """Get payloads for this scanner's check type, sorted by learning data.
 

@@ -18,6 +18,7 @@ traffic_reader / check_catalog）を再利用し、新しい LLM 足場・キュ
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 import copy
 from dataclasses import dataclass, field
 import datetime
@@ -1849,7 +1850,15 @@ def verify_and_ground_answer(
 
 # ── LLM / Advisor ステータス判定（純粋関数） ──────────────────────────────
 
-def compute_advisor_status(
+def compute_advisor_status(pg: Any, runtime: Any = None) -> dict[str, Any]:
+    """Advisor の利用可否。主接続が使えなければフォールバック候補で判定する。"""
+    use_role = getattr(pg, "use_role", None)
+    role_ctx = use_role("manual_question") if callable(use_role) else nullcontext()
+    with role_ctx, llm_client.usable_connection(pg):
+        return _compute_advisor_status(pg, runtime)
+
+
+def _compute_advisor_status(
     pg: Any = None,
     runtime: Optional[LLMAnalysisRuntime] = None,
 ) -> dict[str, Any]:

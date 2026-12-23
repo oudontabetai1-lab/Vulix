@@ -175,6 +175,10 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
     }
     cfg["llm_connections"]         = l.get("connections")
     cfg["role_connections"]        = l.get("role_connections")
+    # フォールバック（書いたキーだけを渡す。無い古い config は従来どおり）
+    cfg["llm_fallback"]            = {
+        k: l[k] for k in ("fallback_connections", "role_fallbacks", "on_llm_exhausted") if k in l
+    }
     from wscan.llm_runtime import runtime_config_from_mapping
     cfg["llm_runtime"]             = runtime_config_from_mapping({"runtime": l.get("runtime", {})}).to_dict()
 
@@ -1255,6 +1259,15 @@ def _add_llm_policy_args(p) -> None:
         default=_CFG.get("allowed_llm_endpoints", []),
         metavar="URL",
         help="送信を許可する LLM エンドポイント URL/オリジン一覧（空欄=プロバイダ既定）。",
+    )
+
+
+def _agent_llm_fallbacks(provider: str, model: str, ollama_url: str, base_url: str) -> list:
+    """Agent の起動前の候補選択に使う、config の明示されたフォールバック候補。"""
+    from wscan.payload_gen import agent_fallback_targets
+
+    return agent_fallback_targets(
+        _CFG, provider=provider, model=model or "", ollama_url=ollama_url, base_url=base_url or "",
     )
 
 
@@ -2796,6 +2809,7 @@ async def run_agent(args):
             llm_model=args.model or "",
             ollama_url=getattr(args, "ollama_url", "http://localhost:11434"),
             llm_base_url=_agent_base,
+            llm_fallbacks=_agent_llm_fallbacks(args.llm, args.model, getattr(args, "ollama_url", "http://localhost:11434"), _agent_base),
             llm_timeout_seconds=_agent_llm_timeout,
             checks=args.checks,
             headless=headless,
@@ -2848,6 +2862,7 @@ async def run_agent(args):
                 llm_model=args.model or "",
                 ollama_url=getattr(args, "ollama_url", "http://localhost:11434"),
                 llm_base_url=_agent_base,
+                llm_fallbacks=_agent_llm_fallbacks(args.llm, args.model, getattr(args, "ollama_url", "http://localhost:11434"), _agent_base),
                 llm_timeout_seconds=_agent_llm_timeout,
                 checks=args.checks,
                 headless=headless,
@@ -3263,6 +3278,7 @@ async def run_scan(args):
             role_models=getattr(args, "role_models", {}),
             llm_connections=_CFG.get("llm_connections"),
             role_connections=_CFG.get("role_connections"),
+            llm_fallback=_CFG.get("llm_fallback"),
             llm_timeout_seconds=(getattr(args, "llm_timeout", None) or _CFG.get("llm_timeout_seconds", 30)),
             llm_stream_timeout_seconds=(getattr(args, "llm_stream_timeout", None) or _CFG.get("llm_stream_timeout_seconds", 90)),
             llm_max_retries=_CFG.get("llm_max_retries", 2),
@@ -3431,6 +3447,7 @@ async def run_scan(args):
             role_models=getattr(args, "role_models", {}),
             llm_connections=_CFG.get("llm_connections"),
             role_connections=_CFG.get("role_connections"),
+            llm_fallback=_CFG.get("llm_fallback"),
             llm_timeout_seconds=(getattr(args, "llm_timeout", None) or _CFG.get("llm_timeout_seconds", 30)),
             llm_stream_timeout_seconds=(getattr(args, "llm_stream_timeout", None) or _CFG.get("llm_stream_timeout_seconds", 90)),
             llm_max_retries=_CFG.get("llm_max_retries", 2),
@@ -4018,8 +4035,13 @@ async def run_serve(args):
         role_models=_CFG.get("role_models", {}),
         connections=_CFG.get("llm_connections"),
         role_connections=_CFG.get("role_connections"),
+        fallback=_CFG.get("llm_fallback") or {},
     )
-    _llm_public = _llm_snapshot.to_public_dict()
+    _llm_public = _llm_snapshot.to_public_dict(policy=_llm_privacy.build_policy(
+        _CFG.get("llm_send_policy", "local_only"),
+        _CFG.get("allow_external_llm", False),
+        _CFG.get("allowed_llm_endpoints", []),
+    ))
     monitor.default_scan_cfg["llm_effective_roles"] = _llm_public["roles"]
     if _llm_public["warnings"]:
         monitor.default_scan_cfg["llm_profile_warnings"] = _llm_public["warnings"]
@@ -4038,6 +4060,7 @@ async def run_serve(args):
         "role_models":  _CFG.get("role_models", _llm_section.get("models", {}) or {}),
         "connections": _CFG.get("llm_connections", _llm_section.get("connections")),
         "role_connections": _CFG.get("role_connections", _llm_section.get("role_connections")),
+        "llm_fallback": _CFG.get("llm_fallback", {}),
         "llm_timeout_seconds": _CFG.get("llm_timeout_seconds", 30),
         "llm_runtime": _CFG.get("llm_runtime", {}),
         **_llm_policy_kwargs({}),
@@ -4248,6 +4271,10 @@ async def run_serve(args):
                     llm_model=cfg.get("agent_model", "") or "",
                     ollama_url=cfg.get("agent_ollama_url", "http://localhost:11434") or "http://localhost:11434",
                     llm_base_url=_scan_base,
+                    llm_fallbacks=_agent_llm_fallbacks(
+                        cfg.get("llm", "claude") or "claude", cfg.get("agent_model", ""),
+                        cfg.get("agent_ollama_url", "http://localhost:11434") or "http://localhost:11434", _scan_base,
+                    ),
                     llm_timeout_seconds=_timeouts["llm_timeout"],
                     checks=checks,
                     headless=bool(cfg.get("headless", True)),
@@ -4401,6 +4428,10 @@ async def run_serve(args):
                     llm_model=cfg.get("hybrid_model", "") or "",
                     ollama_url=cfg.get("hybrid_ollama_url", "http://localhost:11434") or "http://localhost:11434",
                     llm_base_url=_recon_base,
+                    llm_fallbacks=_agent_llm_fallbacks(
+                        cfg.get("hybrid_llm", "claude") or "claude", cfg.get("hybrid_model", ""),
+                        cfg.get("hybrid_ollama_url", "http://localhost:11434") or "http://localhost:11434", _recon_base,
+                    ),
                     llm_timeout_seconds=_timeouts["llm_timeout"],
                     checks=checks,
                     headless=bool(cfg.get("headless", True)),
@@ -4548,6 +4579,7 @@ async def run_serve(args):
                 role_models=cfg.get("role_models", {}) or {},
                 llm_connections=_CFG.get("llm_connections"),
                 role_connections=_CFG.get("role_connections"),
+                llm_fallback=_CFG.get("llm_fallback"),
                 llm_timeout_seconds=_timeouts["llm_timeout"],
                 llm_stream_timeout_seconds=_timeouts["llm_stream_timeout"],
                 llm_max_retries=_serve_ints["llm_max_retries"],
@@ -4915,6 +4947,7 @@ async def run_triage(args):
         role_models=getattr(args, "role_models", {}),
         llm_connections=_CFG.get("llm_connections"),
         role_connections=_CFG.get("role_connections"),
+        llm_fallback=_CFG.get("llm_fallback"),
         llm_timeout_seconds=(getattr(args, "llm_timeout", None) or _CFG.get("llm_timeout_seconds", 30)),
         **_llm_policy_kwargs(vars(args)),
     )
@@ -5069,6 +5102,10 @@ async def run_batch(args):
     # 送信ポリシーは batch の global 指定 > config 既定（未指定でも fail closed の local_only）
     for _k, _v in _llm_policy_kwargs(runner.global_kwargs).items():
         runner.global_kwargs.setdefault(_k, _v)
+    # batch は接続プロファイル未対応のため、候補尽き時の動作だけを引き継ぐ（画面が無いので pause は stop）。
+    _on_exhausted = (_CFG.get("llm_fallback") or {}).get("on_llm_exhausted")
+    if _on_exhausted:
+        runner.global_kwargs["llm_fallback"] = {"on_llm_exhausted": _on_exhausted}
     runner.global_kwargs["report_lang"] = getattr(args, "report_lang", _CFG.get("report_lang", "ja"))
     if getattr(args, "output", ""):
         runner.output_base = Path(args.output)

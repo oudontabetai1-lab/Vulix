@@ -181,6 +181,15 @@ packages:
     status: declared
     note: Optional feature dependency is explicitly declared; see resolved_gaps for the original inventory
       finding.
+  openai:
+    imports:
+    - openai
+    requirements: []
+    status: transitive
+    note: Agent mode builds the SDK HTTP client directly; the SDK is supplied by browser-use.
+    provided_by: browser-use
+    install_commands:
+    - python -m pip install -r requirements-agent.txt
   opentelemetry-api:
     imports: []
     requirements:
@@ -244,6 +253,7 @@ import_sources:
   PIL:
   - wscan/totp.py
   anthropic:
+  - wscan/llm_agent_browser.py
   - wscan/payload_gen.py
   browser_use:
   - wscan/agent_scanner_tools.py
@@ -309,6 +319,8 @@ import_sources:
   - wscan/oob_email_mcp.py
   numpy:
   - wscan/totp.py
+  openai:
+  - wscan/llm_agent_browser.py
   playwright:
   - wscan/browser.py
   - wscan/flow_recorder.py
@@ -451,6 +463,7 @@ features:
     - base_install
     required_pip:
     - browser-use
+    - openai
     required_runtimes:
     - chromium
     - agent_browser
@@ -463,7 +476,7 @@ features:
     install_commands:
     - python -m pip install -r requirements-agent.txt
     note: 'Choose one configured LLM runtime: hosted/compatible endpoint or Ollama. Provider adapters
-      come from browser_use.llm; no direct openai/langchain import is present in wscan/.'
+      come from browser_use.llm; no direct langchain import is present in wscan/.'
   hybrid:
     requires_features:
     - scan
@@ -817,6 +830,10 @@ gaps:
 - package: starlette
   reason: Direct dashboard import is supplied transitively by fastapi, without a direct requirements declaration.
   follow_up: 'No missing-install gap: FastAPI provides Starlette. Consider a direct declaration if independent
+    version constraints become necessary.'
+- package: openai
+  reason: Agent mode imports the SDK that browser-use supplies, without a direct requirements declaration.
+  follow_up: 'No missing-install gap: browser-use provides the SDK. Consider a direct declaration if independent
     version constraints become necessary.'
 resolved_gaps:
 - package: cryptography
