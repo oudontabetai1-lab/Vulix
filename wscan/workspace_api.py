@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+from . import output_masks
 from wscan.llm_privacy import _JWT_RE, _PRIVATE_KEY_RE, _PROVIDER_KEY_RE
 
 import asyncio
@@ -98,7 +99,7 @@ def _redact_stop_reason(text: str) -> str:
     pieces.append(_STOP_ABS_PATH_RE.sub("<redacted-path>", cleaned[end:]))
     cleaned = "".join(pieces)
     # API が付ける説明文の長さも上限内に収める。
-    return cleaned.strip()[:270]
+    return output_masks.clip(cleaned.strip(), 270)
 
 
 def _format_stop_exception(exc: BaseException) -> str:

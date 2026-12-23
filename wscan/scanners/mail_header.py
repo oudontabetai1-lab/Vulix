@@ -16,6 +16,7 @@ CR/LF が単純除去される素朴な防御に対しては、:func:`wscan.waf_
 が列挙する多様な改行表現（生 CR/LF・パーセント/二重エンコード・Unicode 行区切り・
 オーバーロング UTF-8）でバイパスを試みる。
 """
+from .. import output_masks
 import asyncio
 import re
 from typing import TYPE_CHECKING, Optional
@@ -759,7 +760,7 @@ class MailHeaderInjectionScanner(BaseScanner):
             body = resp.text
             pair = {
                 "request": {"url": action, "method": method, "payload": payload},
-                "response": {"status": resp.status_code, "body": body[:2000]},
+                "response": {"status": resp.status_code, "body": output_masks.clip(body, 2000)},
             }
 
             req_id = None
@@ -784,7 +785,7 @@ class MailHeaderInjectionScanner(BaseScanner):
                 elif req_id:
                     evidence_pair = {
                         "request": {"method": method, "url": action, "payload": payload},
-                        "response": {"status": resp.status_code, "body": body[:2000]},
+                        "response": {"status": resp.status_code, "body": output_masks.clip(body, 2000)},
                     }
                     obs_id = logger.observe_request(
                         context, req_id, evidence_pair, Transport.HTTPX

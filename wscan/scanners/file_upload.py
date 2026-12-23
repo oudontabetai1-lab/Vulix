@@ -9,6 +9,7 @@ Detects insecure file upload endpoints that allow:
      画像マジックバイト polyglot・Content-Type 偽装）。種は
      :func:`wscan.waf_bypass.upload_bypass_probes` が決定論的に列挙する。
 """
+from .. import output_masks
 import io
 import re
 import time
@@ -197,7 +198,7 @@ class FileUploadScanner(BaseScanner):
             self._last_upload_response = response
         pair = {
             "request": {"url": url, "method": "POST", "filename": filename},
-            "response": {"status": response.status_code, "body": response.text[:1000]},
+            "response": {"status": response.status_code, "body": output_masks.clip(response.text, 1000)},
         }
         return response.text, response.status_code, pair
 

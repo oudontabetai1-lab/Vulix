@@ -18,6 +18,7 @@ wait      : pause for ``timeout`` seconds (useful after AJAX transitions)
 """
 from __future__ import annotations
 
+from . import output_masks
 import asyncio
 import logging
 import math
@@ -378,7 +379,7 @@ class FlowRunner:
                 display_val = step.value
             # 記録値/selector に Rich markup（`[/admin]` 等）が含まれても MarkupError で fill 成功後に
             # 前提失敗扱いにならないよう escape する。
-            console.print(f"  [dim]{label} fill \\[{escape(ident)}] = {escape(display_val[:40])}[/dim]")
+            console.print(f"  [dim]{label} fill \\[{escape(ident)}] = {escape(output_masks.clip(display_val, 40))}[/dim]")
             if ambiguous:
                 # 旧記録の checkbox/radio は真の checked を値から復元できない。checked と仮定した
                 # ことを明示し、現行 record（click 記録）での再取得を促す（黙って反転させない）。

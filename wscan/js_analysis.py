@@ -15,6 +15,7 @@ source → sink フローを検出する。
 """
 from __future__ import annotations
 
+from . import output_masks
 import re
 from dataclasses import dataclass, field
 
@@ -133,7 +134,7 @@ def _snippet_at(source: str, pos: int) -> str:
     end = source.find("\n", pos)
     if end == -1:
         end = len(source)
-    return source[start:end].strip()[:160]
+    return output_masks.clip(source[start:end].strip(), 160)
 
 
 def _find_source(text: str, *, message_ctx: bool) -> str:

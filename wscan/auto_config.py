@@ -7,6 +7,7 @@ LLM 設定が完了した後、スキャン対象の説明・禁止事項・必�
 """
 from __future__ import annotations
 
+from . import output_masks
 import json
 import re
 import sys
@@ -481,7 +482,7 @@ async def run_wizard(payload_gen) -> Optional[WizardResult]:
         console.print(
             "  [yellow]⚠ LLM 応答のパースに失敗しました。デフォルト設定で続行します。[/yellow]"
         )
-        console.print(f"  [dim]Raw response: {llm_text[:300]}[/dim]")
+        console.print(f"  [dim]Raw response: {output_masks.clip(llm_text, 300)}[/dim]")
         return None
 
     result = _build_result(data)

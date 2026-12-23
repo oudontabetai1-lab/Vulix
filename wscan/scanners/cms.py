@@ -15,6 +15,7 @@ cms_detect.py で CMS が判定された後に実行される。
 """
 from __future__ import annotations
 
+from .. import output_masks
 from wscan.scanner_contract import (
     CapabilityState, Carrier, CarrierCapability, CostClass, ExecutionKind,
     PayloadShape, Prerequisite, ScannerContract, StateChangeClass, TransportKind,
@@ -194,7 +195,7 @@ class CmsScanner(BaseScanner):
                     self._record_probe_status(resp)
                     resp_ts = time.time()
                     status = resp.status_code
-                    body = resp.text[:2000]
+                    body = output_masks.clip(resp.text, 2000)
                     pair = {
                         "request": {"url": target_url, "method": "GET", "timestamp": req_ts},
                         "response": {"status": status, "body": body, "timestamp": resp_ts},

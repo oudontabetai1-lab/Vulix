@@ -13,6 +13,7 @@ Detection:
      or action attribute), flag it as Host Header Injection.
   3. Also test X-Forwarded-Host and X-Host override headers used by proxies.
 """
+from .. import output_masks
 import re
 import httpx
 from urllib.parse import urlparse
@@ -158,7 +159,7 @@ class HostHeaderScanner(BaseScanner):
                 m = _CANARY_RE.search(body)
                 if m:
                     idx = m.start()
-                    snippet = body[max(0, idx - 60):idx + len(_CANARY_HOST) + 60]
+                    snippet = output_masks.clip(body[:idx], -60) + output_masks.clip(body[idx:], len(_CANARY_HOST) + 60)
                     header_name = next(iter(extra_headers.keys()))
 
                     pair = {
@@ -166,7 +167,7 @@ class HostHeaderScanner(BaseScanner):
                         "response": {
                             "status": r.status_code,
                             "headers": dict(r.headers),
-                            "body": body[:2000],
+                            "body": output_masks.clip(body, 2000),
                         },
                     }
                     finding = await self.record_finding(

@@ -5,6 +5,7 @@ page.add_init_script(). A unique marker is injected into each field; the
 monitoring script captures any write to innerHTML, document.write, eval,
 location.href etc. that contains the marker, confirming DOM-based XSS.
 """
+from .. import output_masks
 import asyncio
 import re
 import uuid
@@ -244,7 +245,7 @@ class DOMXSSScanner(BaseScanner):
                     payload=payload,
                     evidence=(
                         f"DOM-based XSS: payload marker reached sink '{sink}'. "
-                        f"Data excerpt: {data[:120]}"
+                        f"Data excerpt: {output_masks.clip(data, 120)}"
                     ),
                     pair=pair,
                     severity="critical",
@@ -254,7 +255,7 @@ class DOMXSSScanner(BaseScanner):
                         "sink": sink,
                         "marker": marker,
                         "browser_decision_id": decision_id or "",
-                        "data_excerpt": data[:200],
+                        "data_excerpt": output_masks.clip(data, 200),
                     },
                     reproduction_steps=[
                         f"Open {ip.url}",
@@ -326,7 +327,7 @@ class DOMXSSScanner(BaseScanner):
                             payload=payload,
                             evidence=(
                                 f"DOM-based XSS: payload marker reached sink '{sink}'. "
-                                f"Data excerpt: {data[:120]}"
+                                f"Data excerpt: {output_masks.clip(data, 120)}"
                             ),
                             pair=pair,
                             severity="critical",
@@ -336,7 +337,7 @@ class DOMXSSScanner(BaseScanner):
                                 "sink": sink,
                                 "marker": marker,
                         "browser_decision_id": decision_id or "",
-                                "data_excerpt": data[:200],
+                                "data_excerpt": output_masks.clip(data, 200),
                             },
                             reproduction_steps=[
                                 f"Open {ip.url}",

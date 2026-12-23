@@ -30,6 +30,7 @@ CI/CD で複数のマイクロサービスやステージング環境を一括�
 """
 from __future__ import annotations
 
+from . import output_masks
 import asyncio
 import datetime
 import re
@@ -190,7 +191,11 @@ class BatchRunner:
         if target.output_dir:
             out_dir = str(target.output_dir)
         else:
-            safe_host = re.sub(r"[^a-zA-Z0-9._-]", "_", target.url.split("://")[-1])[:60]
+            # 名前にも秘密を出さない。伏せると同じ名前になり得るので、番号で分ける。
+            shown = output_masks.mask(target.url)
+            safe_host = re.sub(r"[^a-zA-Z0-9._-]", "_", shown.split("://")[-1])[:60]
+            if shown != target.url:
+                safe_host += f"_{self.targets.index(target) + 1}"
             out_dir = str(self.output_base / safe_host)
 
         start = time.time()
@@ -297,7 +302,7 @@ class BatchRunner:
             outcomes[id(r)] = outcome
             status = f"{outcome['emoji']} {outcome['message']}"
             lines.append(
-                f"  {status} {label[:40]:<40} "
+                f"  {status} {output_masks.clip(label, 40):<40} "
                 f"Total={r.findings_count:3d}  "
                 f"C={r.critical} H={r.high} M={r.medium} L={r.low}  "
                 f"[{r.duration_secs:.1f}s]"
@@ -311,10 +316,10 @@ class BatchRunner:
         if failed:
             # 全失敗と一部失敗を明示する（0件表示を「成功」と誤認させない）。
             scope = "全対象が失敗" if succeeded == 0 else f"{len(failed)}/{len(self.results)} 対象が失敗"
-            names = ", ".join((r.target.label or r.target.url)[:40] for r in failed)
+            names = ", ".join(output_masks.clip(r.target.label or r.target.url, 40) for r in failed)
             lines.append(f"  ⚠️  {scope}（成功 {succeeded} / 失敗 {len(failed)}）: {names}")
         if incomplete:
-            names = ", ".join((r.target.label or r.target.url)[:40] for r in incomplete)
+            names = ", ".join(output_masks.clip(r.target.label or r.target.url, 40) for r in incomplete)
             lines.append(f"  ⚠️  不完全 {len(incomplete)} 件（結果は未完了）: {names}")
         lines.append(f"  出力: {self.output_base}")
         return "\n".join(lines)

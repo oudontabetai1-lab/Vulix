@@ -18,6 +18,7 @@ traffic_reader / check_catalog）を再利用し、新しい LLM 足場・キュ
 """
 from __future__ import annotations
 
+from . import output_masks
 from contextlib import nullcontext
 import copy
 from dataclasses import dataclass, field
@@ -138,7 +139,7 @@ def _safe_redact_str(value: Any, *, max_len: int = 500) -> str:
         return ""
     raw = str(value)
     sanitized = llm_privacy.sanitize_for_llm(redact_text(raw), allow_unclassifiable=True)
-    return sanitized.sanitized_text.strip()[:max_len]
+    return output_masks.clip(sanitized.sanitized_text.strip(), max_len)
 
 
 def _safe_redact_url(value: Any) -> str:
@@ -146,7 +147,7 @@ def _safe_redact_url(value: Any) -> str:
         return ""
     raw = redact_url(str(value))
     sanitized = llm_privacy.sanitize_for_llm(raw, allow_unclassifiable=True)
-    return sanitized.sanitized_text.strip()[:2048]
+    return output_masks.clip(sanitized.sanitized_text.strip(), 2048)
 
 
 def _redact_mapping_shallow(data: Mapping[str, Any], *, max_keys: int = 24, max_val_len: int = 300) -> dict[str, str]:

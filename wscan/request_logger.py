@@ -847,7 +847,7 @@ class RequestLogger:
         post_data = req.get("post_data")
         post_truncated = False
         if isinstance(post_data, str) and len(post_data) > _MAX_POST_DATA:
-            post_data = post_data[:_MAX_POST_DATA] + "...<truncated>"
+            post_data = output_masks.clip(post_data, _MAX_POST_DATA) + "...<truncated>"
             post_truncated = True
         # 認証情報（Cookie/Authorization ヘッダ・パスワード等のボディ/クエリ）を
         # マスクしてから保存する。output/ は閲覧者へ配信されうるため。

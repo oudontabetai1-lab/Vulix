@@ -6,6 +6,7 @@ fail-closed: target identifiers, secrets, and PII are never accepted there.
 """
 from __future__ import annotations
 
+from . import output_masks
 import dataclasses
 import hashlib
 import ipaddress
@@ -603,7 +604,7 @@ def episode_experience(
         "outcome": f"{status}:{outcome.get('reason', '')}",
         "negative": status != "completed",
         "metadata": {
-            "target": str(redact(str(target)))[:200],
+            "target": output_masks.clip(str(redact(str(target))), 200),
             "steps": f"{int(outcome.get('steps_used', 0) or 0)}/{int(outcome.get('step_budget', 0) or 0)}",
             "tools": redact(top_tools),
             "detail": _detail_code(outcome.get("detail", "")),

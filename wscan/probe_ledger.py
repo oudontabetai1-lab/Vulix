@@ -20,6 +20,7 @@ I/O（ファイル追記・実際の redaction ポリシー拡張・recorder 配
 """
 from __future__ import annotations
 
+from . import output_masks
 import dataclasses
 import hashlib
 import json
@@ -108,7 +109,7 @@ def redact_excerpt(text: Optional[str], cap: int = 512) -> str:
             lines_out.append(f"{name}:{' ' if rest[:1] == ' ' else ''}<redacted>")
             continue
         lines_out.append(redact_text(line))
-    redacted = "\n".join(lines_out)
+    redacted = output_masks.mask("\n".join(lines_out))
     if len(redacted) > cap:
         redacted = redacted[:cap] + "…"
     return redacted

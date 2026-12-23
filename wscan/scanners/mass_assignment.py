@@ -15,6 +15,7 @@ OWASP API Top 10 の「Mass Assignment / 過剰割り当て」。クライアン
 """
 from __future__ import annotations
 
+from .. import output_masks
 import json
 import secrets
 import time
@@ -421,7 +422,7 @@ class MassAssignmentScanner(BaseScanner):
                 "request": _redact_finding_request(tmpl.url, method, polluted_payload, kwargs.get("headers", {})),
                 "response": {"status": tainted.status_code, "url": redact_url(str(tainted.url)),
                              "headers": _finding_response_headers(tainted.headers),
-                             "body": redact_text(tainted.text[:1000])},
+                             "body": output_masks.clip(redact_text(output_masks.mask(tainted.text)), 1000)},
             },
             severity="high",
             confidence="likely",

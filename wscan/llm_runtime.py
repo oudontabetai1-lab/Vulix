@@ -13,6 +13,7 @@ request_logger をそのまま再利用し、新しい LLM クライアントや
 """
 from __future__ import annotations
 
+from . import output_masks
 import asyncio
 from collections import deque
 from contextlib import nullcontext
@@ -613,7 +614,7 @@ def schema_for_kind(kind: str | JobKind) -> OutputSchema:
 
 def _sanitize_output_value(value: Any, *, max_len: int) -> Any:
     if isinstance(value, str):
-        return str(redact_text(value)).strip()[:max_len]
+        return output_masks.clip(str(redact_text(value)).strip(), max_len)
     if isinstance(value, list):
         return [_sanitize_output_value(item, max_len=max_len) for item in value]
     if isinstance(value, dict):
@@ -636,7 +637,7 @@ def _check_field_type(
     if expected == "str":
         if not isinstance(value, str):
             return None, f"field_{key}_not_str"
-        cleaned = str(redact_text(value)).strip()[:max_string_length]
+        cleaned = output_masks.clip(str(redact_text(value)).strip(), max_string_length)
         if require_non_empty and not cleaned:
             return None, f"field_{key}_empty"
         return cleaned, None
@@ -649,7 +650,7 @@ def _check_field_type(
         for idx, item in enumerate(value):
             if not isinstance(item, str):
                 return None, f"field_{key}_item_{idx}_not_str"
-            cleaned = str(redact_text(item)).strip()[:max_string_length]
+            cleaned = output_masks.clip(str(redact_text(item)).strip(), max_string_length)
             if cleaned:
                 out.append(cleaned)
         return out, None
@@ -695,7 +696,7 @@ def validate_llm_output(raw_text: Any, schema: OutputSchema) -> SchemaValidation
         if len(arr) > schema.max_list_items:
             return SchemaValidationResult(False, None, ("array_too_long",))
         cleaned = [
-            str(redact_text(item)).strip()[:schema.max_string_length]
+            output_masks.clip(str(redact_text(item)).strip(), schema.max_string_length)
             for item in arr
             if str(item).strip()
         ]
@@ -876,7 +877,7 @@ def _sanitize_summary_dict(value: Any, *, depth: int = 0) -> Any:
     if depth > 6:
         return "<truncated>"
     if isinstance(value, str):
-        return str(redact_text(value))[:2000]
+        return output_masks.clip(str(redact_text(value)), 2000)
     if isinstance(value, Mapping):
         return {
             str(k)[:120]: _sanitize_summary_dict(v, depth=depth + 1)
@@ -886,14 +887,14 @@ def _sanitize_summary_dict(value: Any, *, depth: int = 0) -> Any:
         return [_sanitize_summary_dict(item, depth=depth + 1) for item in list(value)[:128]]
     if isinstance(value, (int, float, bool)) or value is None:
         return value
-    return str(redact_text(str(value)))[:500]
+    return output_masks.clip(str(redact_text(str(value))), 500)
 
 
 def _sanitize_evidence_refs(refs: Iterable[Any]) -> tuple[str, ...]:
     cleaned: list[str] = []
     seen: set[str] = set()
     for ref in refs:
-        text = str(redact_text(str(ref or ""))).strip()[:200]
+        text = output_masks.clip(str(redact_text(str(ref or ""))).strip(), 200)
         if text and text not in seen:
             seen.add(text)
             cleaned.append(text)
@@ -1180,7 +1181,7 @@ class LLMAnalysisRuntime:
             "subject_id": str(subject_id)[:120],
             "subject_version": str(subject_version)[:120],
             "status": str(status),
-            "reason": str(redact_text(str(reason or "")))[:160],
+            "reason": output_masks.clip(str(redact_text(str(reason or ""))), 160),
             "provider": str(provider),
             "role": str(role),
             "model": str(model),
@@ -1230,7 +1231,7 @@ class LLMAnalysisRuntime:
             subject_id=str(spec.subject_id),
             subject_version=str(spec.subject_version),
             status=status,
-            reason=str(redact_text(str(reason or "")))[:160],
+            reason=output_masks.clip(str(redact_text(str(reason or ""))), 160),
             evidence_refs=_sanitize_evidence_refs(spec.evidence_refs),
             deterministic_summary=_sanitize_summary_dict(spec.deterministic_summary),
             analysis=analysis,

@@ -283,6 +283,12 @@ def mask(text):
     return url_scope.apply_url_masks(text, current_rules())
 
 
+def clip(text, limit: int):
+    """伏せてから切る（*limit* が負なら末尾側）。切った後では規則が当たらないので、出力する文字列はこれで切る。"""
+    masked = mask(text)
+    return masked[limit:] if limit < 0 else masked[:limit]
+
+
 def mask_key(url: str) -> str:
     """永続キー用の伏せ方。別の URL が同じキーになって、未検査のまま飛ばされないようにする。
 

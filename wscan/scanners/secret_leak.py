@@ -21,6 +21,7 @@ Page-level scanner (no payload submitted) — runs once per URL.
 """
 from __future__ import annotations
 
+from .. import output_masks
 import math
 import re
 from typing import TYPE_CHECKING, Callable, Optional
@@ -219,7 +220,8 @@ def scan_text_for_secrets(text: str) -> list[dict]:
             seen.add(key)
             start = max(0, match.start() - 40)
             end = min(len(text), match.end() + 40)
-            snippet = text[start:end].replace("\n", " ")
+            snippet = (output_masks.clip(text[:match.start()], -40)
+                       + output_masks.clip(text[match.start():], end - match.start())).replace("\n", " ")
             findings.append(
                 {
                     "label": label,
@@ -432,7 +434,7 @@ class SecretLeakScanner(BaseScanner):
                     "redacted_value": hit["redacted"],
                     "entropy": hit["entropy"],
                     "byte_offset": hit["offset"],
-                    "snippet": hit["snippet"][:200],
+                    "snippet": output_masks.clip(hit["snippet"], 200),
                     "resource_url": url,
                     **({"referring_page_url": referring_page_url}
                        if referring_page_url else {}),

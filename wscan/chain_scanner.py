@@ -28,6 +28,7 @@ Heuristics used:
 """
 from __future__ import annotations
 
+from . import output_masks
 import asyncio
 import hashlib
 import time
@@ -308,7 +309,7 @@ class ChainScanner:
                     probe=matched_probe,
                     trigger_url=page.url,
                     evidence=(
-                        f"[ChainDetect] Stored XSS dialog fired: '{msg[:120]}'"
+                        f"[ChainDetect] Stored XSS dialog fired: '{output_masks.clip(msg, 120)}'"
                         + (f" (injected via {matched_probe.source_url} "
                            f"field '{matched_probe.field_name}')"
                            if matched_probe else " (source unknown)")
@@ -398,7 +399,7 @@ class ChainScanner:
                             trigger_url=page.url,
                             evidence=(
                                 f"[ChainDetect] Stored XSS: document.title modified "
-                                f"on {page.url} → '{title[:80]}' "
+                                f"on {page.url} → '{output_masks.clip(title, 80)}' "
                                 f"(injected via {probe.source_url} "
                                 f"field '{probe.field_name}')"
                             ),

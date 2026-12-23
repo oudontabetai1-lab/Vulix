@@ -4,6 +4,7 @@ Detects XML External Entity injection by submitting crafted XML payloads
 that attempt to read local files via SYSTEM entities, trigger out-of-band
 DNS lookups, or cause Billion-Laughs-style entity expansion.
 """
+from .. import output_masks
 import re
 from dataclasses import replace
 from typing import TYPE_CHECKING
@@ -175,7 +176,7 @@ class XXEScanner(BaseScanner):
             baseline_match = pattern.search(baseline_body or "")
             probe_match = pattern.search(probe_body or "")
             if probe_match and not baseline_match:
-                marker = probe_match.group(0)[:150]
+                marker = output_masks.clip(probe_match.group(0), 150)
                 return (
                     evidence_type,
                     f"XXE: {label} reflected in response - {description}",
@@ -254,7 +255,7 @@ class XXEScanner(BaseScanner):
                     evidence=evidence,
                     pair={
                         "request": {"url": url, "method": "POST", "body": payload},
-                        "response": {"status": status_code, "body": body[:2000]},
+                        "response": {"status": status_code, "body": output_masks.clip(body, 2000)},
                     },
                     severity="high",
                     confidence="likely",

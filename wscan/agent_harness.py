@@ -130,7 +130,7 @@ def _redact_bounded(text: str, limit: int = 1000) -> str:
     巨大な敵対文字列を丸ごと regex に渡さないよう limit×8 字の先頭だけを伏字化し、その範囲でも
     閉じない値は境界で開いたままの機微フィールドとして末尾ごと伏せる。
     """
-    head = redact_text(text[: limit * 8])[:limit]
+    head = redact_text(output_masks.mask(text)[: limit * 8])[:limit]
     return _RE_JSON_TAIL.sub(lambda m: m.group(1) + '"<redacted>', head)
 
 
@@ -1562,14 +1562,14 @@ class AgentHarness:
         """reviewer の未解決 gap は再試行後も保持する。"""
         self.state.reviewer_gaps = _unique([
             *self.state.reviewer_gaps,
-            *(self._sanitize_value(str(gap))[:1000] for gap in gaps),
+            *(output_masks.clip(self._sanitize_value(str(gap)), 1000) for gap in gaps),
         ])
         self.checkpoint()
 
     def resolve_reviewer_gaps(self, resolved: Iterable[str]) -> None:
         """明示的に解決された記述だけを除く（空白・大小文字を正規化）。"""
         descriptions = {
-            " ".join(self._sanitize_value(str(gap))[:1000].casefold().split())
+            " ".join(output_masks.clip(self._sanitize_value(str(gap)), 1000).casefold().split())
             for gap in resolved
         } - {""}
         self.state.reviewer_gaps = [
@@ -2012,7 +2012,7 @@ class AgentHarness:
         data["run_id"] = str(data.get("run_id") or self.state.run_id or "")
         data["correlation_id"] = str(data.get("correlation_id") or data.get("work_id") or "")
         # 伏せてから切り詰める（先に切ると境界をまたぐ秘密が一致せず一部が残る）
-        data["detail"] = self._sanitize_value(data["detail"])[:200]
+        data["detail"] = output_masks.clip(self._sanitize_value(data["detail"]), 200)
         self.state.episode_outcomes.append(data)
         self.checkpoint()
         return outcome
@@ -2066,7 +2066,7 @@ class AgentHarness:
             self.state.stop_reason = self.state.stop_reason or "cancelled"
         elif error:
             self.state.status = AgentRunStatus.FAILED
-            safe_error = self._redact_runtime(str(error))[:1000]
+            safe_error = output_masks.clip(self._redact_runtime(str(error)), 1000)
             self.state.last_error = redact_text(safe_error)
         elif self._evidence_failed or self.state.evidence_errors:
             self.state.status = AgentRunStatus.EVIDENCE_INCOMPLETE

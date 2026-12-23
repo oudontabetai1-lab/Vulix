@@ -9,6 +9,7 @@ Detection methods:
 
 Only tests fields whose names suggest they hold URLs or server-side paths.
 """
+from .. import output_masks
 import asyncio
 import re
 from typing import TYPE_CHECKING
@@ -264,7 +265,7 @@ class SSRFScanner(BaseScanner):
                 self._probe_decision(
                     pair, True, "ssrf_payload_oracle",
                     baseline_attempt_ids=baseline_ids,
-                    rationale=f"SSRF confirmed ({label}): marker '{match.group(0)[:100]}'",
+                    rationale=f"SSRF confirmed ({label}): marker '{output_masks.clip(match.group(0), 100)}'",
                 )
                 finding = await self.record_finding(
                     url=ip.url,
@@ -272,7 +273,7 @@ class SSRFScanner(BaseScanner):
                     payload=payload,
                     evidence=(
                         f"SSRF confirmed ({label}): server response contains "
-                        f"internal content marker '{match.group(0)[:100]}'"
+                        f"internal content marker '{output_masks.clip(match.group(0), 100)}'"
                     ),
                     pair=pair,
                     severity="critical",
@@ -280,7 +281,7 @@ class SSRFScanner(BaseScanner):
                     evidence_type="ssrf_internal_marker",
                     evidence_details={
                         "probe_label": label,
-                        "matched_marker": match.group(0)[:100],
+                        "matched_marker": output_masks.clip(match.group(0), 100),
                     },
                     injection_point=ip,
                 )

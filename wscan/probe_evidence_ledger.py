@@ -90,7 +90,7 @@ def _redact_excerpt(value: Any, limit: int = 4096) -> str:
     text = value.decode("utf-8", "replace") if isinstance(value, bytes) else str(value)
     text = _TOKEN_RE.sub(lambda match: match.group(0).split(None, 1)[0] + " " + _SENSITIVE_VALUE, text)
     text = redact_text(text)
-    return text[:limit]
+    return output_masks.clip(text, limit)
 
 
 def _canonical_url(value: Any) -> str:
@@ -486,7 +486,7 @@ def summarize_probe_events(
         str(p.get("check") or "?") for p in (planned or {}).values()
         if not p.get("executed") and (not check or p.get("check") == check)
     )
-    gap_list = sorted({redact_text(str(g))[:120] for g in gaps if g})
+    gap_list = sorted({output_masks.clip(redact_text(str(g)), 120) for g in gaps if g})
     if not rows and not unexecuted and not gap_list:
         return None
     by_id = {r.get("attempt_id"): r for r in rows}

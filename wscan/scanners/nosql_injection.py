@@ -12,6 +12,7 @@ Detection:
   - Error pattern matching: MongoDB/Mongoose error strings in the response.
   - Boolean-based: response with $ne:null differs from response with a real value.
 """
+from .. import output_masks
 import asyncio
 import re
 import json
@@ -250,20 +251,20 @@ class NoSQLInjectionScanner(BaseScanner):
                     self._probe_decision(
                         pair, True, "nosql_payload_oracle",
                         baseline_attempt_ids=baseline_ids,
-                        rationale=f"NoSQL injection error response: '{err[:150]}'",
+                        rationale=f"NoSQL injection error response: '{output_masks.clip(err, 150)}'",
                     )
                     finding = await self.record_finding(
                         url=ip.url,
                         field_name=field_name,
                         payload=payload,
                         evidence=(
-                            f"NoSQL injection error response: '{err[:150]}'. "
+                            f"NoSQL injection error response: '{output_masks.clip(err, 150)}'. "
                             f"The server may be using MongoDB/Mongoose."
                         ),
                         pair=pair,
                         severity="high",
                         evidence_type="nosql_error",
-                        evidence_details={"matched_error": err[:150]},
+                        evidence_details={"matched_error": output_masks.clip(err, 150)},
                         injection_point=ip,
                     )
                     findings.append(finding)
@@ -506,20 +507,20 @@ class NoSQLInjectionScanner(BaseScanner):
                 if err:
                     pair = {
                         "request": {"url": url, "body": body},
-                        "response": {"status": r.status_code, "body": resp_text[:1000]},
+                        "response": {"status": r.status_code, "body": output_masks.clip(resp_text, 1000)},
                     }
                     finding = await self.record_finding(
                         url=url,
                         field_name=field_name,
                         payload=body,
                         evidence=(
-                            f"NoSQL injection via JSON body: MongoDB error '{err[:150]}' "
+                            f"NoSQL injection via JSON body: MongoDB error '{output_masks.clip(err, 150)}' "
                             f"returned when injecting operator in '{field_name}'."
                         ),
                         pair=pair,
                         severity="high",
                         evidence_type="nosql_json_error",
-                        evidence_details={"matched_error": err[:150]},
+                        evidence_details={"matched_error": output_masks.clip(err, 150)},
                     )
                     findings.append(finding)
                     break

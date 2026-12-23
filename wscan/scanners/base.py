@@ -599,7 +599,7 @@ class Finding:
             "evidence": self.evidence,
             "request": request,
             "response": response,
-            "response_body_excerpt": (self.response.get("body", "") or "")[:500],
+            "response_body_excerpt": output_masks.clip(self.response.get("body", "") or "", 500),
             "screenshot_b64": self.screenshot_b64,
             "dialog_confirmed": self.dialog_confirmed,
             "dialog_message": self.dialog_message,
@@ -2902,7 +2902,7 @@ class BaseScanner(ABC):
         for pattern in patterns:
             match = re.search(pattern, body, re.IGNORECASE | re.DOTALL)
             if match:
-                return match.group(0)[:200]
+                return output_masks.clip(match.group(0), 200)
         return None
 
     def response_time_exceeded(self, pair: dict, threshold: float = 3.0) -> bool:

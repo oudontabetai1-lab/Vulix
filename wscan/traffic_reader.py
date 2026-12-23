@@ -14,6 +14,7 @@ INVARIANTS:
 """
 from __future__ import annotations
 
+from . import output_masks
 import datetime
 import json
 import logging
@@ -238,6 +239,7 @@ def _make_preview(text: Any, max_len: int = MAX_PREVIEW_LENGTH) -> Optional[str]
     redacted = re.sub(r"\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*", r"\1<redacted>", redacted, flags=re.IGNORECASE)
     redacted = re.sub(r"\b(Basic\s+)[A-Za-z0-9+/=]+", r"\1<redacted>", redacted, flags=re.IGNORECASE)
 
+    redacted = output_masks.mask(redacted)
     if len(redacted) > max_len:
         return redacted[:max_len] + "...<truncated>"
     return redacted

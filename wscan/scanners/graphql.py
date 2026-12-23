@@ -17,6 +17,7 @@ Check types emitted
 """
 from __future__ import annotations
 
+from .. import output_masks
 import json
 import re
 import time
@@ -889,7 +890,7 @@ class GraphQLScanner(BaseScanner):
                         request={"url": endpoint, "method": "POST",
                                  "body": json.dumps(gql_body)},
                         response={"status": resp.status_code, "url": endpoint,
-                                  "body": body[:500]},
+                                  "body": output_masks.clip(body, 500)},
                         confidence="likely",
                         evidence_type=f"graphql_injection_{vuln_type}",
                         evidence_details={

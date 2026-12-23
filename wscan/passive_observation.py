@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+from . import output_masks
 import asyncio
 import collections
 from dataclasses import dataclass, field
@@ -679,10 +680,10 @@ def _redact_headers_safe(headers: Any) -> dict[str, str]:
             out[key] = url_scope.REDACTED
         elif key.lower() == "location":
             redacted = url_scope.redact_url(val)
-            out[key] = redacted[:MAX_HEADER_VALUE_LEN]
+            out[key] = output_masks.clip(redacted, MAX_HEADER_VALUE_LEN)
         else:
             cleaned = request_logger.redact_text(val)
-            out[key] = cleaned[:MAX_HEADER_VALUE_LEN]
+            out[key] = output_masks.clip(cleaned, MAX_HEADER_VALUE_LEN)
     return out
 
 
@@ -697,7 +698,7 @@ def _redact_observed_text_for_queue(
     if masked is None:
         return None
     raw = masked.decode("utf-8", errors="replace") if isinstance(masked, bytes) else str(masked)
-    cleaned = request_logger.redact_text(raw[:MAX_OBSERVATION_TEXT_CHARS])
+    cleaned = request_logger.redact_text(output_masks.mask(raw)[:MAX_OBSERVATION_TEXT_CHARS])
     cleaned = url_scope.redact_kv_values(cleaned)
     cleaned = _RE_URL_USERINFO.sub(r"\1<redacted>@", cleaned)
     cleaned = _RE_AUTH_BEARER.sub(r"\1<redacted>", cleaned)
@@ -855,7 +856,7 @@ def sanitize_raw_event_for_queue(
     if isinstance(raw_action, Mapping):
         sanitized["browser_action"] = {
             "action_type": str(raw_action.get("action_type") or ""),
-            "target": request_logger.redact_text(str(raw_action.get("target") or ""))[:128],
+            "target": output_masks.clip(request_logger.redact_text(str(raw_action.get("target") or "")), 128),
             "page_url": "[authentication]" if is_auth_masked else url_scope.redact_url(str(raw_action.get("page_url") or "")),
         }
     sanitized["_observation_prepared"] = True
@@ -890,6 +891,7 @@ def _redact_preview(text: Any, *, max_len: int = MAX_PREVIEW_LENGTH) -> tuple[Op
     cleaned = _RE_AUTH_BEARER.sub(r"\1<redacted>", cleaned)
     cleaned = _RE_AUTH_BASIC.sub(r"\1<redacted>", cleaned)
 
+    cleaned = output_masks.mask(cleaned)
     if len(cleaned) > max_len:
         return cleaned[:max_len] + "...<truncated>", True
     return cleaned, already_truncated
@@ -1115,7 +1117,7 @@ def build_observation_envelope(
     source = normalize_source(raw_event.get("source") or raw_event.get("transport") or raw_event.get("origin"))
     actor = str(raw_event.get("actor") or ("human" if source == "manual_browser" else source) or "unknown").strip()
     exploration = {
-        key: request_logger.redact_text(url_scope.redact_url(str(raw_event[key])))[:256]
+        key: output_masks.clip(request_logger.redact_text(url_scope.redact_url(str(raw_event[key]))), 256)
         for key in ("exploration_method", "state_key", "evidence_provenance", "exploration_status", "exploration_error")
         if raw_event.get(key) not in (None, "")
     }
@@ -1363,7 +1365,7 @@ def build_observation_envelope(
     if isinstance(raw_action, Mapping):
         browser_action = {
             "action_type": str(raw_action.get("action_type") or event_kind),
-            "target": request_logger.redact_text(str(raw_action.get("target") or ""))[:128],
+            "target": output_masks.clip(request_logger.redact_text(str(raw_action.get("target") or "")), 128),
             "page_url": url_scope.redact_url(str(raw_action.get("page_url") or raw_url)),
             "value_redacted": True,
         }
@@ -1557,7 +1559,7 @@ def compact_envelope_for_audit_log(envelope: Mapping[str, Any]) -> dict[str, Any
         "dedup_key": envelope.get("dedup_key", ""),
         "source": envelope.get("source", "unknown"),
         "event_kind": envelope.get("event_kind", "http_exchange"),
-        **{key: request_logger.redact_text(url_scope.redact_url(str(envelope.get(key) or "")))[:256]
+        **{key: output_masks.clip(request_logger.redact_text(url_scope.redact_url(str(envelope.get(key) or ""))), 256)
            for key in ("state_key", "exploration_method", "exploration_status", "exploration_error", "evidence_provenance")},
         "protocol": envelope.get("protocol", "http"),
         "protocol_supported": bool(envelope.get("protocol_supported", True)),

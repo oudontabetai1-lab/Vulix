@@ -267,7 +267,7 @@ class SarifExporter:
         if field_name:
             message = f"[{field_name}] {message}"
         if payload:
-            message = f"{message} (payload: {payload[:120]})"
+            message = f"{message} (payload: {output_masks.clip(payload, 120)})"
 
         result: dict = {
             "ruleId": ct,

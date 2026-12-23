@@ -2,6 +2,7 @@
 XSS (Cross-Site Scripting) Scanner
 Detects reflected and DOM-based XSS vulnerabilities.
 """
+from .. import output_masks
 import asyncio
 import re
 import uuid
@@ -339,7 +340,7 @@ class XSSScanner(BaseScanner):
                         payload=payload,
                         evidence=(
                             f"XSS payload reflected unencoded in {context} context: "
-                            f"'{reflection.get('snippet', '')[:100]}'"
+                            f"'{output_masks.clip(reflection.get('snippet', ''), 100)}'"
                         ),
                         pair=pair,
                         severity=severity,
@@ -511,7 +512,7 @@ class XSSScanner(BaseScanner):
                     payload=payload,
                     evidence=(
                         f"XSS payload from JSON body reflected unencoded in an HTML response "
-                        f"({context} context): '{reflection.get('snippet', '')[:100]}'"
+                        f"({context} context): '{output_masks.clip(reflection.get('snippet', ''), 100)}'"
                     ),
                     pair=pair,
                     severity="high" if confidence == "likely" else "medium",

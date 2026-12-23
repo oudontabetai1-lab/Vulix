@@ -1382,7 +1382,7 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
         headers_text = "\n".join(f"{k}: {v}" for k, v in list(headers.items())[:10])
         content = f"{method} {url}\n\n{headers_text}"
         if body:
-            content += f"\n\n{body[:500]}"
+            content += f"\n\n{output_masks.clip(body, 500)}"
         return f'<div class="network-box"><h4>HTTP Request</h4><div class="network-content">{self._escape(content)}</div></div>'
 
     def _format_response(self, resp: dict, finding: Finding) -> str:
@@ -1396,7 +1396,7 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
         headers_text = "\n".join(f"{k}: {v}" for k, v in list(headers.items())[:10])
         content = f"HTTP {status}\n\n{headers_text}"
         if body:
-            content += f"\n\n{body[:1000]}"
+            content += f"\n\n{output_masks.clip(body, 1000)}"
         return f'<div class="network-box"><h4>HTTP Response</h4><div class="network-content">{self._escape(content)}</div></div>'
 
     def _format_structured_evidence(self, finding: Finding) -> str:
@@ -1473,6 +1473,7 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
             text = json.dumps(value, ensure_ascii=False)
         else:
             text = str(value)
+        text = output_masks.mask(text)
         return text if len(text) <= 240 else text[:237] + "..."
 
     def _build_remediation_summary_html(self, findings: list[Finding]) -> str:

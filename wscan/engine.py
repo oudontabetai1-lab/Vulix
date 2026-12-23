@@ -5830,7 +5830,7 @@ class ScanEngine:
                     fingerprint=planner_fingerprint,
                 )
             if self.monitor:
-                await self.monitor.emit_status(f"Plan: {plan.page_purpose[:60]}")
+                await self.monitor.emit_status(f"Plan: {output_masks.clip(plan.page_purpose, 60)}")
             return page.url, plan
 
         results = await asyncio.gather(
@@ -5924,8 +5924,8 @@ class ScanEngine:
             risk_color = "red" if top >= 8 else ("yellow" if top >= 5 else "green")
             t.add_row(
                 str(i),
-                url[-40:] if len(url) > 40 else url,
-                plan.page_purpose[:30],
+                output_masks.clip(url, -40),
+                output_masks.clip(plan.page_purpose, 30),
                 str(len(plan.fields)),
                 f"[{risk_color}]{top}[/{risk_color}]",
                 plan.planned_by,
@@ -8157,7 +8157,7 @@ class ScanEngine:
                                     payload=str(field_payloads),
                                     evidence=(
                                         f"[MultiParam] XSS reflected in combined submission "
-                                        f"(field '{fname}'): '{reflected[:80]}'"
+                                        f"(field '{fname}'): '{output_masks.clip(reflected, 80)}'"
                                     ),
                                     pair=pair,
                                     severity="high",
@@ -8186,7 +8186,7 @@ class ScanEngine:
                             payload=str(field_payloads),
                             evidence=(
                                 f"[MultiParam] SQLi error in combined submission: "
-                                f"'{matched[:120]}'"
+                                f"'{output_masks.clip(matched, 120)}'"
                             ),
                             pair=pair,
                             severity="high",
@@ -8269,7 +8269,7 @@ class ScanEngine:
             f"[dim]({risk_label})[/dim]"
         )
         if field_plan and field_plan.rationale:
-            console.print(f"    [dim cyan]Plan:[/dim cyan] [dim]{field_plan.rationale[:100]}[/dim]")
+            console.print(f"    [dim cyan]Plan:[/dim cyan] [dim]{output_masks.clip(field_plan.rationale, 100)}[/dim]")
 
         # 実際に実行した（resume でスキップしなかった）チェック数と、resume で
         # 完了済みとして飛ばしたチェック数。両方 0＝このフィールドに in-scope な
@@ -8582,7 +8582,7 @@ class ScanEngine:
                     check_name=check_name,
                     status="error",
                     location=location,
-                    note=str(e)[:240],
+                    note=output_masks.clip(str(e), 240),
                 )
                 console.print(f"    [yellow]Scanner error ({check_name}): {e}[/yellow]")
             finally:
@@ -9303,7 +9303,7 @@ class ScanEngine:
         label = f.check_type.upper()
         loc = f" on [yellow]{source}[/yellow]" if source else ""
         console.print(
-            f"    [bold red][FINDING][/bold red] {label}{loc} — {f.evidence[:80]}"
+            f"    [bold red][FINDING][/bold red] {label}{loc} — {output_masks.clip(f.evidence, 80)}"
         )
         if f.payload and self.enable_payload_learning:
             # 記録の鍵は finding 自身の url の origin（scheme://host[:port]・primary target_url
@@ -10776,7 +10776,7 @@ class ScanEngine:
                     f.check_type.upper(),
                     f"[{sc}]{f.severity}[/{sc}]",
                     f.field_name,
-                    f.evidence[:60],
+                    output_masks.clip(f.evidence, 60),
                 )
             console.print(t)
 
