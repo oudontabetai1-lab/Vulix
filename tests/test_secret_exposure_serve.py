@@ -117,7 +117,7 @@ def test_read_apis_never_return_the_server_side_llm_urls(monkeypatch):
 
 
 @pytest.mark.parametrize("limit", [0, 600], ids=["no-limit", "watchdog"])
-def test_serve_masks_the_config_snapshot_when_it_is_written(monkeypatch, tmp_path, limit):
+def test_serve_masks_the_config_snapshot_when_it_is_written(monkeypatch, tmp_path, capsys, limit):
     """開始時の scan_config.json は、終了時の掃き出しを待たずに伏せてある（強制終了に備える）。"""
     target = "http://op:DumSnap-Pw1@app.test/?token=DumSnap-Tk2"
     monitors, done, seen = [], asyncio.Event(), []
@@ -138,7 +138,7 @@ def test_serve_masks_the_config_snapshot_when_it_is_written(monkeypatch, tmp_pat
         async def run(self):
             seen.append((tmp_path / "scan_config.json").read_text(encoding="utf-8"))
             done.set()
-            raise RuntimeError("stop before the end-of-scan sweep matters")
+            raise RuntimeError(f"stop before the end-of-scan sweep matters: {target}")
 
     async def awaiting(monitor):
         if not monitors:
@@ -166,3 +166,51 @@ def test_serve_masks_the_config_snapshot_when_it_is_written(monkeypatch, tmp_pat
 
     asyncio.run(run())
     assert seen and "DumSnap-" not in seen[0]
+    # 範囲を抜けた例外の表示も伏せる。
+    shown = capsys.readouterr().out
+    assert "stop before" in shown and "DumSnap-" not in shown
+
+
+def test_serve_masks_an_error_that_escapes_the_scan(monkeypatch, capsys):
+    """スキャンの外まで抜けた例外は、範囲を抜けてから表示される。"""
+    target = "http://op:DumErr-Pw1@app.test/?token=DumErr-Tk2"
+    monitors, done = [], asyncio.Event()
+
+    class Server:
+        should_exit = False
+
+        def __init__(self, _config):
+            pass
+
+        async def serve(self):
+            await done.wait()
+
+    def failing(*_args):
+        done.set()
+        raise RuntimeError(f"cannot reach {target}")
+
+    async def awaiting(monitor):
+        if not monitors:
+            monitors.append(monitor)
+            monitor.scan_request_data = {"url": target, "checks": ["xss"], "llm": "none"}
+            monitor.scan_request_event.set()
+
+    monkeypatch.setattr(main, "_CFG", {"llm_provider": "none"})
+    monkeypatch.setattr(uvicorn, "Server", Server)
+    monkeypatch.setattr(main, "_coerce_serve_ints", failing)
+    monkeypatch.setattr(MonitorServer, "emit_awaiting_config", awaiting)
+    monkeypatch.setattr(MonitorServer, "prune_old_scans", lambda _: [])
+    monkeypatch.setattr(MonitorServer, "trigger_due_schedules", lambda _: None)
+    monkeypatch.setattr(main.webbrowser, "open", lambda _: None)
+    monkeypatch.setattr(sys, "argv", ["main.py", "serve", "--host", "127.0.0.1", "--port", "19883"])
+
+    async def run():
+        task = asyncio.create_task(main.run_serve(main.parse_args()))
+        await asyncio.wait_for(done.wait(), timeout=10)
+        await asyncio.sleep(0.2)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+    shown = capsys.readouterr().out
+    assert "cannot reach" in shown and "DumErr-" not in shown, shown

@@ -4856,7 +4856,11 @@ async def run_serve(args):
                 raise
             except Exception as exc:
                 args._scan_terminal_status = "failed"
-                _print_terminal_outcome(console, "failed", str(exc))
+                # ここは伏せる範囲の外なので、例外が持ち出した規則で伏せる。
+                from wscan.url_scope import apply_url_masks
+                _print_terminal_outcome(
+                    console, "failed", apply_url_masks(str(exc), getattr(exc, "_wscan_mask_rules", ()))
+                )
             finally:
                 monitor.scan_in_progress = False
                 # 終端結果通知（ポータルで設定された Webhook へ）。
