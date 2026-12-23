@@ -492,3 +492,23 @@ def test_connection_urls_known_only_to_the_generator_are_masked(monkeypatch):
         shown = output_masks.mask(f"LLM request to {env_url}/chat/completions failed")
     assert "DumEnvPw-1" not in shown and "DumEnvQ-2" not in shown, shown
 
+
+def test_rules_only_look_around_the_secret_and_match_like_a_full_scan():
+    """全位置を試すと、大きな checkpoint の保存が検査の時間予算を食う。"""
+    urls = {"target_urls": ["http://user:pass@h.example/a?token=Tokn1&to=%20x#frag"],
+            "proxy": "http://prox:word@127.0.0.1:8?key=valu&key2=other#tail",
+            "login_url": "http://h.example/l?password=Tokn1Tokn1"}
+    with output_masks.scope(urls):
+        rules = output_masks.current_rules()
+        pieces = ["user:pass@", "user%3Apass%40", "token=Tokn1", "token%3DTokn1", "?token=Tokn1Tokn1&x",
+                  "password=Tokn1Tokn1", "?key=valu", "&key=valuu", "key=valu&key=valu", "key2=other", "#tail",
+                  "#frag", "to=%20x", "xuser:pass@", "nottoken=Tokn1", "\\u0026key=valu", " ", '"', "Tokn1", "=", "&"]
+        text = "".join(a + b for a in pieces for b in pieces)
+        near = [(pattern, replace) for pattern, replace in rules if hasattr(pattern, "compiled")]
+        assert len(near) >= 6
+        for pattern, replace in near:
+            assert pattern.sub(replace, text) == pattern.compiled.sub(replace, text), pattern.pattern
+        assert output_masks.mask(text) != text
+        for pattern, _replace in near:  # 値が無い文字列には、正規表現を 1 回も当てない
+            pattern.compiled = None
+        assert output_masks.mask("nothing here " * 100) == "nothing here " * 100

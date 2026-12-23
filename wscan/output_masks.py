@@ -181,6 +181,33 @@ def _atoms(inputs: tuple) -> list:
                   key=lambda a: (order[a[0]], -len(a[2])))
 
 
+class _Near:
+    """``pattern.sub`` と同じ結果を、値がある場所の周りだけ試して得る。
+
+    先頭が後読みの正規表現は全位置を試すので、検査単位ごとに checkpoint の全文へ当てると、
+    検査が遅くなって欄ごとの時間予算を超え、残りの検査が打ち切られる。
+    """
+
+    def __init__(self, compiled, needles: list, lead: int):
+        self.compiled, self.pattern = compiled, compiled.pattern
+        self.needles, self.lead = needles, lead  # lead: 値より前で一致が始まる最大の文字数
+
+    def sub(self, replace, text: str) -> str:
+        starts: set = set()
+        for needle in self.needles:
+            at = text.find(needle)
+            while at >= 0:
+                starts.update(range(max(0, at - self.lead), at + 1))
+                at = text.find(needle, at + 1)
+        out, done = [], 0
+        for start in sorted(starts):
+            match = self.compiled.match(text, start) if start >= done else None
+            if match:
+                out += (text[done:start], replace(match))
+                done = match.end()
+        return "".join((*out, text[done:])) if out else text
+
+
 def _build(inputs: tuple) -> tuple:
     rules, known, env, names = [], [], [], []
     for kind, name, value, selected, places in _atoms(inputs):
@@ -192,18 +219,24 @@ def _build(inputs: tuple) -> tuple:
             continue
         alternatives = "|".join(map(re.escape, sorted(forms, key=len, reverse=True)))
         suffix = end = ""
+        lead = 0
         if kind == "userinfo":
             prefix, suffix = r"(?<![A-Za-z0-9._+-])()", r"(@|%40)"
         elif kind == "part":
             prefix = f"({re.escape(name)})"
             end = _SHORT_END
+            lead = len(name)
         else:
             keys = "|".join(map(re.escape, sorted(_forms(name), key=len, reverse=True)))
+            lead = max(map(len, _forms(name))) + len("%3D")
             prefix = rf"(?:(?<![^?&;#])|(?<=%3F)|(?<=%26)|(?<=%23)|(?<=u0026))((?:{keys})(?:=|%3[Dd]))"
             if len(unquote_plus(value)) < url_scope._MASK_PREFIX_MIN:
                 end = _SHORT_END
         markers = [f"__redacted{number or ''}__" for number in range(len(forms))]
         pattern = re.compile(f"{prefix}({alternatives}){suffix}{end}")
+        # 短い値はどこにでも現れて候補が増えるので、そのまま当てる。
+        if min(map(len, forms)) >= 4:
+            pattern = _Near(pattern, forms, lead)
         rules.append((pattern, lambda m, forms=forms, markers=markers:
                       m[1] + markers[forms.index(m[2])] + (m[3] if m.re.groups > 2 else "")))
         names.append({"userinfo": "userinfo", "part": "query" if name == "?" else "fragment"}.get(kind, name))
