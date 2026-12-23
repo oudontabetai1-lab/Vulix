@@ -401,7 +401,11 @@ retry/失敗種別/エンドポイント処理を変えるときは同種の全 
   （transient/permanent/unavailable と宛先拒否）だけで、`blocked`・`unclassifiable_*`・`empty` は切り替えない
   （HTTP 400 の content filter は `is_content_refusal`、200 の拒否は `is_refusal_choice` で `blocked`）。
   尽きた通知（`engine._on_llm_exhausted`）は検査中の呼び出しを止める（stop は `AbortScan`、pause は判断待ち）。
-  その間は checkpoint を完了にしない。`complete_text` の前に可用性や送信可否を
+  完了にしないのは尽きた LLM に結果が依存する単位だけ（待った適応検査は `_LLM_HELD` で未完に残す。送り終えた
+  決定論の単位は記録する）。LLM 起因の stop は生成済みの単位を `finishing_unit()` で送り切ってから止める
+  （利用者の中止は直ちに止める）。送信記録の「未完」印は、payload を先に生成する scanner
+  （`GENERATES_BEFORE_SEND`）では生成後・最初の送信の直前に保存する（このフラグは `get_payloads` より前に
+  何も送らない scanner にだけ付ける）。`complete_text` の前に可用性や送信可否を
   確かめる呼び出し側は `usable_connection(pg)` で囲む。Agent は起動前の `_select_llm_connection` のみ。
   **新しい LLM 経路を足すときは同じループを使い、HTTP クライアントはリダイレクトを追わせない**
   （SDK や ollama ライブラリは既定で追うものがある）。

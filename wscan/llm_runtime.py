@@ -2219,7 +2219,7 @@ class LLMAnalysisRuntime:
                         spec.prompt if complete_callable is _REAL_COMPLETE_TEXT else sanitized_prompt
                     )
                     # 候補へ切り替えるときは、その接続の provider / model で予約し直す。
-                    def _reserve_for_connection(pg, _now=now, _in=est_in, _out=est_out, _time=est_time):
+                    def _reserve_for_connection(pg, _in=est_in, _out=est_out, _time=est_time):
                         nonlocal reserved
                         prov = llm_endpoint.canonical_provider(pg.provider)
                         name = str(getattr(pg, f"{prov}_model", "") or "")
@@ -2231,7 +2231,8 @@ class LLMAnalysisRuntime:
                         swapped = self._try_reserve_budget(
                             job_id=job.id, is_background=job.background, provider=prov, model=name,
                             estimated_input_tokens=_in, estimated_output_tokens=_out,
-                            estimated_elapsed_seconds=_time, now=_now,
+                            # ジョブ開始時の時刻だと、後から入った予約を数え落とす。
+                            estimated_elapsed_seconds=_time, now=float(self._clock()),
                         )
                         if isinstance(swapped, BudgetDecision):
                             return False

@@ -311,6 +311,7 @@ class SQLiScanner(BaseScanner):
     """SQL Injection vulnerability scanner."""
 
     CHECK_TYPE = "sqli"
+    GENERATES_BEFORE_SEND = True
     CONTRACT = ScannerContract(
         execution_kinds=frozenset({ExecutionKind.FIELD_INJECTION}),
         capabilities=(

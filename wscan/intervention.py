@@ -18,6 +18,8 @@ Call ``await checkpoint()`` frequently inside scan loops.
 import asyncio
 import sys
 import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from typing import Optional, TYPE_CHECKING
 
@@ -43,6 +45,24 @@ class SkipPage(Exception):
     """Raised to skip the current page and move to the next crawled URL."""
 
 
+# 生成済みの payload を送っている単位の中か（task ごと）。
+_FINISHING_UNIT: ContextVar[bool] = ContextVar("wscan_finishing_unit", default=False)
+
+
+@contextmanager
+def finishing_unit():
+    """この中は ``request_abort(finish_units=True)`` では打ち切らず、送り切ってから止める。"""
+    token = _FINISHING_UNIT.set(True)
+    try:
+        yield
+    finally:
+        _FINISHING_UNIT.reset(token)
+
+
+def in_finishing_unit() -> bool:
+    return _FINISHING_UNIT.get()
+
+
 # ---------------------------------------------------------------------------
 # ScanController
 # ---------------------------------------------------------------------------
@@ -64,6 +84,7 @@ class ScanController:
         self._skip_field = False
         self._skip_page = False
         self._abort = False
+        self._finish_units = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._pause_event: asyncio.Event = asyncio.Event()
         self._pause_event.set()          # initially not paused
@@ -125,7 +146,15 @@ class ScanController:
         不変条件があるので、そこで本メソッドを見て AbortScan を送出すれば 1 payload
         単位で停止できる。``stop()`` 後（検証フェーズ）は ``_active=False`` になるため
         False を返し、後処理の再投入を中断しない。"""
+        return self.stop_requested() and not (self._finish_units and _FINISHING_UNIT.get())
+
+    def stop_requested(self) -> bool:
+        """中断が決まっているか。新しい単位を始める前の判定に使う。"""
         return self._active and self._abort
+
+    def paused(self) -> bool:
+        """利用者とプログラムのどちらかによる一時停止中か。"""
+        return self._active and not self._pause_event.is_set()
 
     def request_pause(self) -> bool:
         """プログラムから一時停止する。再開を受け付けるリスナーが無ければ何もしない。"""
@@ -141,8 +170,13 @@ class ScanController:
         """``request_pause`` による一時停止が、利用者の操作を待っている最中か。"""
         return self._active and self._system_pause and not self._pause_event.is_set()
 
-    def request_abort(self) -> None:
-        """プログラムから中断する（ダッシュボードの abort と同じ経路）。"""
+    def request_abort(self, *, finish_units: bool = False) -> None:
+        """プログラムから中断する（ダッシュボードの abort と同じ経路）。
+
+        ``finish_units`` は送信中の単位（``finishing_unit()`` の中）だけ送り切らせる。
+        """
+        if not self._abort:
+            self._finish_units = finish_units
         self._abort = True
         self._pause_event.set()
 
@@ -350,6 +384,7 @@ class ScanController:
 
         elif cmd in ("abort", "q"):
             self._abort = True
+            self._finish_units = False  # 利用者の中止は送信中でも直ちに効かせる
             self._pause_event.set()
             print("[Intervention] Abort requested — finishing current action…", flush=True)
 

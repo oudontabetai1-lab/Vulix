@@ -56,6 +56,7 @@ _fallback_trace: ContextVar[tuple[str, str] | None] = ContextVar("wscan_llm_fall
 # 語の一致だけでは拒否にしない（"unknown field content_filter" のような無関係な 400 を除く）。
 _CONTENT_REFUSAL = re.compile(
     r"""['"]code['"]\s*:\s*['"](?:content_filter|content_policy_violation|invalid_prompt)['"]"""
+    r"""|['"]type['"]\s*:\s*['"]content_filter['"]"""
     r"|content[ _]?policy[ _]?violation"
     r"|content (?:management|filtering) policy"
     r"|violat\w* (?:our )?(?:usage|content) polic",

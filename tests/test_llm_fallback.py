@@ -533,6 +533,38 @@ def test_runtime_and_advisor_use_local_candidate(mock):
     assert outside.requests == [] and len(local.requests) == 1
 
 
+def test_switched_model_rate_limit_counts_reservations_made_later(mock):
+    primary, backup = mock("500"), mock(text='{"summary": "x"}')
+    record, first = primary.httpd.RequestHandlerClass.do_POST, []
+
+    def slow_first(handler):
+        if not first:
+            first.append(True)
+            time.sleep(1.0)  # 先に始まったジョブほど後で切り替える
+        record(handler)
+
+    primary.httpd.RequestHandlerClass.do_POST = slow_first
+    pg = make_pg(primary.url, conn("backup", backup.url), llm_max_retries=0)
+    config = llm_runtime.runtime_config_from_mapping({"runtime": {
+        "max_requests_per_minute": 100, "max_concurrency": 4, "max_retries": 0,
+        "model_budgets": {"model-backup": {"max_requests_per_minute": 1}},
+    }})
+
+    async def run_jobs():
+        runtime = llm_runtime.LLMAnalysisRuntime(pg, config=config)
+        await runtime.start()
+        for index in range(2):
+            runtime.submit(llm_runtime.AnalysisJobSpec(
+                kind="manual_question", subject_id=f"s{index}", subject_version="1",
+                prompt=f"q{index}", background=False,
+            ))
+            await asyncio.sleep(0.2)
+        await runtime.drain(timeout=15)
+
+    asyncio.run(run_jobs())
+    assert len(backup.requests) == 1
+
+
 # ── Agent（起動前の候補選択だけ） ────────────────────────────────
 
 def _agent(tmp_path, primary_url, *fallbacks):

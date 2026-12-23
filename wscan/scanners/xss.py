@@ -102,6 +102,7 @@ class XSSScanner(BaseScanner):
     """XSS vulnerability scanner."""
 
     CHECK_TYPE = "xss"
+    GENERATES_BEFORE_SEND = True
     CONTRACT = ScannerContract(
         execution_kinds=frozenset({ExecutionKind.FIELD_INJECTION}),
         capabilities=(

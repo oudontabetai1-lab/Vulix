@@ -101,6 +101,7 @@ class OSInjectionScanner(BaseScanner):
     """OS Command Injection vulnerability scanner."""
 
     CHECK_TYPE = "os"
+    GENERATES_BEFORE_SEND = True
     CONTRACT = ScannerContract(
         execution_kinds=frozenset({ExecutionKind.FIELD_INJECTION}),
         capabilities=(

@@ -178,9 +178,8 @@ def _is_done(engine, check):
     return engine.checkpoint.is_done("http://fixture.test/", "q", 0, check)
 
 
-def test_stop_during_attack_aborts_the_caller_and_blocks_later_completion(tmp_path):
+def test_stop_during_attack_aborts_every_caller(tmp_path):
     engine = _engine(tmp_path)
-    engine._init_checkpoint()
 
     async def run():
         with pytest.raises(AbortScan):
@@ -190,8 +189,6 @@ def test_stop_during_attack_aborts_the_caller_and_blocks_later_completion(tmp_pa
             await engine._on_llm_exhausted("stop", "adaptive", "permanent")
 
     asyncio.run(run())
-    _mark(engine, "(adaptive:xss)")
-    assert not _is_done(engine, "(adaptive:xss)")
     assert engine.scan_aborted
     assert engine.wave_errors == ["llm_exhausted:stop:adaptive:permanent"]
 
@@ -206,24 +203,19 @@ def test_continue_still_records_completion(tmp_path):
 @pytest.mark.parametrize("choice", ["resume", "abort"])
 def test_pause_holds_the_caller_until_the_operator_decides(tmp_path, choice):
     engine = _engine(tmp_path, FakeMonitor())
-    engine._init_checkpoint()
 
     async def run():
         call = asyncio.create_task(engine._on_llm_exhausted("pause", "adaptive", "permanent"))
         await asyncio.sleep(0.05)
         assert not call.done()
-        _mark(engine, "(adaptive:xss)")
-        assert not _is_done(engine, "(adaptive:xss)")
         await engine.controller._handle_command(choice)
         if choice == "abort":
             with pytest.raises(AbortScan):
                 await call
         else:
             await call
-            _mark(engine, "(adaptive:xss)")
 
     asyncio.run(run())
-    assert _is_done(engine, "(adaptive:xss)") is (choice == "resume")
 
 
 def test_pause_becomes_stop_when_the_operator_stays_away(tmp_path, monkeypatch):
@@ -283,6 +275,22 @@ def test_operator_means_a_connected_screen_outside_scheduled_scans(scheduled, co
     assert asyncio.run(run()) is expected
 
 
+def test_manual_scan_after_a_scheduled_one_has_an_operator():
+    async def run():
+        monitor = MonitorServer()
+        url = "http://fixture.test/"
+        monitor.list_schedules = lambda: [{"id": "s1", "url": url, "next_run": 0}]
+        monitor._write_schedules = lambda schedules: None
+        assert monitor.trigger_due_schedules() == "s1"
+        monitor.scan_in_progress = False
+        monitor.scan_request_event.clear()  # serve ループが定期実行を受け取り、終えた
+        assert monitor.request_scan({"url": url})
+        monitor.clients.add(object())
+        return monitor.has_operator()
+
+    assert asyncio.run(run()) is True
+
+
 @pytest.mark.parametrize("phase", ["_phase_attack", "_phase_report_async"])
 def test_stop_makes_the_final_status_aborted_even_without_a_later_checkpoint(tmp_path, phase):
     async def run_scan():
@@ -320,6 +328,7 @@ def test_stop_makes_the_final_status_aborted_even_without_a_later_checkpoint(tmp
 
 @pytest.mark.parametrize("body,refused", [
     ('{"error": {"code": "content_filter"}}', True),
+    ('{"error": {"type": "content_filter", "message": "blocked"}}', True),
     ('{"error": {"code": "invalid_prompt", "message": "flagged"}}', True),
     ("Error code: 400 - {'error': {'code': 'content_policy_violation'}}", True),
     ("litellm.ContentPolicyViolationError: blocked", True),
