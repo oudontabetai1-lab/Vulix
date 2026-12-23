@@ -9942,7 +9942,7 @@ class ScanEngine:
             safe = url_scope.redact_url_fields({**evidence, "findings": []})  # visited_urls・scan_matrix 等
             safe["target"] = url_scope.redact_url_values(self.target_url)
             safe["findings"] = [url_scope.redact_finding_dict(f) for f in evidence["findings"]]
-            fp.write(output_masks.mask(json.dumps(safe, ensure_ascii=False, indent=2)))
+            fp.write(output_masks.seal(json.dumps(safe, ensure_ascii=False, indent=2)))
         console.print(f"  [dim]Evidence:[/dim] {evidence_path}")
         if llm_summary.get("provider") != "none":
             console.print(

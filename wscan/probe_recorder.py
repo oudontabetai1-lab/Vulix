@@ -577,7 +577,7 @@ class ProbeLedger:
             try:
                 line = to_jsonl_line(record)
                 with open(self._path, "a", encoding="utf-8") as fh:
-                    fh.write(output_masks.mask(line) + "\n")
+                    fh.write(output_masks.seal(line) + "\n")
             except (OSError, ValueError, UnicodeError) as exc:
                 # write/直列化/エンコード失敗（不正 UTF-8・lone surrogate 等）＝証跡は失われた。
                 # 以後の append を止める（quarantine）。
@@ -615,7 +615,7 @@ class ProbeLedger:
                     logging_failed=self.evidence_incomplete, execution_success=execution_success,
                 )
                 tmp_path.write_text(
-                    output_masks.mask(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True)),
+                    output_masks.seal(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True)),
                     encoding="utf-8",
                 )
                 os.replace(tmp_path, manifest_path)

@@ -790,7 +790,7 @@ def save_checkpoint(output_dir: str | Path, state: CheckpointState) -> Path:
         data["completed_units"] = sorted(completed)
 
     # 設定 URL の秘密は戻せる形で伏せる（load で元に戻るので、単位の照合は変わらない）。
-    tmp.write_text(output_masks.mask(json.dumps(data, ensure_ascii=False)), encoding="utf-8")
+    tmp.write_text(output_masks.seal(json.dumps(data, ensure_ascii=False)), encoding="utf-8")
     tmp.replace(path)  # 同一ディレクトリ内 rename は原子的
     return path
 

@@ -226,7 +226,7 @@ class ProbeEvidenceLedger:
         payload = json.dumps(self._manifest(status=status), ensure_ascii=False, sort_keys=True, indent=2)
         temporary = self.manifest_path.with_suffix(".tmp")
         try:
-            temporary.write_text(output_masks.mask(payload) + "\n", encoding="utf-8")
+            temporary.write_text(output_masks.seal(payload) + "\n", encoding="utf-8")
             os.replace(temporary, self.manifest_path)
         except OSError as exc:
             self.logger_errors.append({"operation": "manifest_write", "error": f"{type(exc).__name__}: {exc}"})
@@ -235,7 +235,7 @@ class ProbeEvidenceLedger:
     def _append_jsonl(self, path: Path, row: dict[str, Any], operation: str) -> None:
         try:
             with path.open("a", encoding="utf-8") as stream:
-                stream.write(output_masks.mask(
+                stream.write(output_masks.seal(
                     json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"))) + "\n")
                 stream.flush()
         except OSError as exc:

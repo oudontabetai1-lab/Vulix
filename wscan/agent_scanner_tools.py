@@ -546,7 +546,8 @@ class AgentScannerTools:
                 saved["field"]["template"], _ = sanitize_template(f["template"])
             self.points[point_id] = saved
             safe[point_id] = saved
-        tmp.write_text(json.dumps(safe, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+        tmp.write_text(
+            output_masks.seal(json.dumps(safe, ensure_ascii=False, sort_keys=True)), encoding="utf-8")
         tmp.replace(self.points_path)
         self.harness.checkpoint()
 

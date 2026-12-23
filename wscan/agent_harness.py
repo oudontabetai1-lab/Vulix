@@ -2025,7 +2025,7 @@ class AgentHarness:
                 data, ensure_ascii=False, sort_keys=True, separators=(",", ":")
             )
             with open(path, "a", encoding="utf-8") as stream:
-                stream.write(output_masks.mask(line) + "\n")
+                stream.write(output_masks.seal(line) + "\n")
                 stream.flush()
                 os.fsync(stream.fileno())
         except (OSError, UnicodeError, ValueError) as exc:
@@ -2133,7 +2133,7 @@ class AgentHarness:
                 record.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":")
             )
             with open(self.trace_path, "a", encoding="utf-8") as stream:
-                stream.write(output_masks.mask(line) + "\n")
+                stream.write(output_masks.seal(line) + "\n")
                 stream.flush()
                 os.fsync(stream.fileno())
         except (OSError, UnicodeError, ValueError) as exc:
@@ -2148,7 +2148,7 @@ class AgentHarness:
                 data, ensure_ascii=False, indent=2, sort_keys=True
             )
             with open(tmp_path, "w", encoding="utf-8") as stream:
-                stream.write(output_masks.mask(encoded))
+                stream.write(output_masks.seal(encoded))
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(tmp_path, path)

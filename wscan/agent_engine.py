@@ -429,7 +429,8 @@ class AgentEngine:
             artifact_secrets,
         )
         evidence_path.write_text(
-            json.dumps(evidence_data, ensure_ascii=False, indent=2), encoding="utf-8"
+            output_masks.seal(json.dumps(evidence_data, ensure_ascii=False, indent=2)),
+            encoding="utf-8",
         )
 
         # Save final agent summary as markdown

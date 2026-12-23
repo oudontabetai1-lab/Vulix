@@ -18,12 +18,13 @@ import html
 import json
 import logging
 import re
+import secrets
 import sys
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import unquote, unquote_plus, urlsplit
+from urllib.parse import unquote, unquote_plus
 
 from . import url_scope
 
@@ -34,6 +35,10 @@ _ALWAYS_KEYS = frozenset((
 ))
 # 値の続きがある場合は別の値（``page=1`` と ``page=12``）なので置換しない。
 _SHORT_END = url_scope._MASK_END
+# 再現手順で環境変数の参照にする場所の印。対象が返した ``${VULIX_SECRET_1}`` を展開させないよう、
+# 自分が入れた参照は process ごとに推測できない文字列で見分ける。
+_ENV_KEY = secrets.token_hex(8)
+ENV_TOKEN = re.compile(rf"(__vsec{_ENV_KEY}_(\d+)__)")
 
 
 @dataclass(frozen=True)
@@ -77,11 +82,14 @@ def _forms(text: str) -> list:
 
 
 def _userinfo(url: str) -> str:
-    try:
-        netloc = urlsplit(url if "//" in url else f"//{url}").netloc
-    except ValueError:
-        return ""
-    return netloc.rpartition("@")[0]
+    rest = re.sub(r"^(?:[A-Za-z][A-Za-z0-9+.-]*:)?//", "", url)
+    authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
+    userinfo, _at, host = authority.rpartition("@")
+    # パスワードに生の ``/?#`` があると authority が途中で切れる。残りが host:port でなければ
+    # 最後の ``@`` までを userinfo とみなす（伏せ過ぎる側に倒す）。
+    if "@" in rest[len(authority):] and not url_scope._RE_HOST_PORT.match(host):
+        return rest.rpartition("@")[0]
+    return userinfo
 
 
 def _atoms(inputs: tuple) -> list:
@@ -152,7 +160,7 @@ def _build(inputs: tuple) -> tuple:
                       m[1] + markers[forms.index(m[2])] + (m[3] if m.re.groups > 2 else "")))
         names.append({"userinfo": "userinfo", "part": "query" if name == "?" else "fragment"}.get(kind, name))
         env.append((pattern, lambda m, number=len(names):
-                    f"{m[1]}${{VULIX_SECRET_{number}}}" + (m[3] if m.re.groups > 2 else "")))
+                    f"{m[1]}__vsec{_ENV_KEY}_{number}__" + (m[3] if m.re.groups > 2 else "")))
     return tuple(rules), tuple(unmask), tuple(env), tuple(names)
 
 
@@ -166,19 +174,34 @@ def mask(text):
     return url_scope.apply_url_masks(text, current_rules()) if isinstance(text, str) else text
 
 
-def unmask(text: str) -> str:
-    """``mask`` 済みの文字列を元へ戻す（同じ設定の範囲内だけ。分からない伏せ字は残る）。"""
+def seal(text: str) -> str:
+    """後で ``unmask`` するファイル用の ``mask``。元からある ``__redacted`` を先に退避し、
+    対象が返した文字列が秘密へ戻らないようにする。"""
     session = _SESSION.get()
-    if session and "__redacted" in text:
+    if session and session.unmask:
+        text = text.replace("__redacted", "__redacted~")
+    return mask(text)
+
+
+def unmask(text: str) -> str:
+    """``seal`` 済みの文字列を元へ戻す（同じ設定の範囲内だけ。分からない伏せ字は残る）。"""
+    session = _SESSION.get()
+    if session and session.unmask and "__redacted" in text:
         for pattern, replace in session.unmask:
             text = pattern.sub(replace, text)
+        text = text.replace("__redacted~", "__redacted")
     return text
 
 
 def placeholders(text: str) -> str:
-    """再現手順用。秘密を利用者が値を入れる ``${VULIX_SECRET_<n>}`` にする。"""
+    """再現手順用。秘密の場所を ``ENV_TOKEN`` の印にする（``env_refs`` で参照にする）。"""
     session = _SESSION.get()
     return url_scope.apply_url_masks(text, session.env) if session else text
+
+
+def env_refs(text: str) -> str:
+    """自分が入れた印だけを、利用者が値を入れる ``${VULIX_SECRET_<n>}`` にする。"""
+    return ENV_TOKEN.sub(lambda m: f"${{VULIX_SECRET_{m[2]}}}", text)
 
 
 def placeholder_name(number: int) -> str:
@@ -279,22 +302,27 @@ class _MaskedStream:
     def __init__(self, stream):
         self._stream = stream
         self._held = ""
+        self._rules = ()  # 保持中の文字列に当てる規則（書いた側の文脈のもの）
 
     def write(self, text):
-        if not current_rules():
-            self.release()
-            return self._stream.write(text)
+        rules = current_rules()
+        if not rules:
+            return self._stream.write(text)  # 別の文脈の書き込み。保持中の分には触れない
+        self._rules = tuple(dict.fromkeys(self._rules + rules))
         self._held += text
         cut = max(self._held.rfind(c) for c in " \n\r\t") + 1
         if cut:
-            self._stream.write(mask(self._held[:cut]))
+            self._stream.write(url_scope.apply_url_masks(self._held[:cut], self._rules))
             self._held = self._held[cut:]
+            if not self._held:
+                self._rules = ()
         return len(text)
 
     def release(self):
         if self._held:
             held, self._held = self._held, ""
-            self._stream.write(mask(held))
+            rules, self._rules = self._rules, ()
+            self._stream.write(url_scope.apply_url_masks(held, rules))
 
     def __getattr__(self, name):
         return getattr(self._stream, name)

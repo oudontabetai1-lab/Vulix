@@ -1,0 +1,214 @@
+"""console と成果物ファイルに設定 URL の秘密を出さない（``wscan.output_masks``）。
+
+サーバー・ブラウザ・ネットワークは使わない。秘密はすべてダミー値。
+"""
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import io
+import json
+import logging
+import os
+import subprocess
+import sys
+
+import pytest
+from rich.console import Console
+from starlette.testclient import TestClient
+
+import wscan.monitor as monitor_mod
+from wscan import checkpoint as cp
+from wscan import output_masks, url_scope
+from wscan.agent_engine import AgentEngine
+from wscan.engine import ScanEngine
+from wscan.monitor import MonitorServer
+from wscan.reproduction import write_reproduction_package
+from wscan.scanners.base import Finding
+
+PASSWORD = "DumPw-Aa1"
+TOKEN = "DumTok-Bb2"
+TARGET = f"http://op:{PASSWORD}@127.0.0.1:9/?page=1&token={TOKEN}"
+URLS = {"target_urls": [TARGET], "login_url": "http://127.0.0.1:9/login?k=DumLogin-Cc3#DumFrag-Dd4"}
+SECRETS = (PASSWORD, TOKEN, "DumLogin-Cc3", "DumFrag-Dd4")
+
+
+def _leaks(text: str) -> list[str]:
+    return [secret for secret in SECRETS if secret in text]
+
+
+def test_mask_is_reversible_keeps_ordinary_arguments_and_ends_with_the_scope():
+    line = f"GET {TARGET} then {URLS['login_url']}"
+    with output_masks.scope(URLS):
+        masked = output_masks.mask(line)
+        assert not _leaks(masked) and "page=1" in masked
+        assert output_masks.unmask(output_masks.seal(line)) == line
+    assert output_masks.mask(line) == line
+    with pytest.raises(RuntimeError), output_masks.scope(URLS):
+        raise RuntimeError("scan failed")
+    assert output_masks.mask(line) == line
+    assert not isinstance(sys.stdout, output_masks._MaskedStream)
+
+
+def test_concurrent_scans_do_not_share_masks():
+    async def scan(password):
+        with output_masks.scope({"proxy": f"http://u:{password}@127.0.0.1:1"}):
+            await asyncio.sleep(0)
+            return output_masks.mask("u:first-pw@h u:second-pw@h")
+
+    async def both():
+        return await asyncio.gather(scan("first-pw"), scan("second-pw"))
+
+    first, second = asyncio.run(both())
+    assert "first-pw" not in first and "second-pw" in first
+    assert "second-pw" not in second and "first-pw" in second
+
+
+def test_text_already_containing_a_mark_is_not_restored_to_the_secret():
+    """対象サイトが返した ``__redacted__`` が、resume で設定の秘密に化けない。"""
+    crafted = f"http://127.0.0.1:9/?token=__redacted__ {TARGET} token=__redacted~__"
+    with output_masks.scope(URLS):
+        assert output_masks.unmask(output_masks.seal(crafted)) == crafted
+
+
+@pytest.mark.parametrize("password", ["pa/ss-Ee5", "pa?ss-Ee5", "pa#ss-Ee5"])
+def test_userinfo_with_raw_delimiters_is_masked_whole(password):
+    proxy = f"http://op:{password}@127.0.0.1:8080"
+    with output_masks.scope({"proxy": proxy}):
+        assert "ss-Ee5" not in output_masks.mask(f"proxy={proxy}")
+
+
+def test_checkpoint_on_disk_is_masked_and_resumes_with_the_same_units(tmp_path):
+    unit = cp.unit_key(TARGET, 0, "q", False, "xss")
+    state = cp.CheckpointState(target_url=TARGET, checks=["xss"], completed_units={unit},
+                               reached_urls=[TARGET])
+    with output_masks.scope(URLS):
+        path = cp.save_checkpoint(tmp_path, state)
+        assert not _leaks(path.read_text(encoding="utf-8"))
+        loaded = cp.load_checkpoint(tmp_path)
+    assert loaded.completed_units == {unit}
+    assert loaded.target_url == url_scope.redact_url_values(TARGET) or loaded.target_url == TARGET
+
+
+def test_a_new_output_file_is_masked_at_scope_end_and_old_files_are_left_alone(tmp_path):
+    """書き出し口が増えても、出力ディレクトリに書いたものは伏せる。"""
+    old = tmp_path / "previous.txt"
+    old.write_text(TARGET, encoding="utf-8")
+    os.utime(old, (1, 1))
+    with output_masks.scope(URLS):
+        output_masks.add_output_dir(tmp_path)
+        (tmp_path / "nested").mkdir()
+        (tmp_path / "nested" / "brand_new_report.xml").write_text(TARGET, encoding="utf-8")
+        (tmp_path / "image.bin").write_bytes(b"\xff\x00")
+    assert not _leaks((tmp_path / "nested" / "brand_new_report.xml").read_text(encoding="utf-8"))
+    assert old.read_text(encoding="utf-8") == TARGET
+
+
+def test_console_print_logging_and_split_writes_are_masked(capsys):
+    with output_masks.scope(URLS):
+        buffer = io.StringIO()
+        Console(file=buffer, width=20).print(f"target {TARGET}")
+        record = logging.getLogger("t").makeRecord("t", 20, "f", 1, "GET %s", (TARGET,), None)
+        for piece in (TARGET[:15], TARGET[15:-4], TARGET[-4:] + "\n"):
+            sys.stdout.write(piece)
+        # 改行の無い書き残しがあるときに別の文脈が書いても、途中の秘密は出ない。
+        sys.stdout.write(f"tail {TARGET[:-4]}")
+        contextvars.Context().run(sys.stdout.write, "other context\n")
+        sys.stdout.write(TARGET[-4:])
+    out = capsys.readouterr().out
+    assert not _leaks(out) and "other context" in out and TOKEN[:6] not in out
+    assert not _leaks(buffer.getvalue().replace("\n", ""))
+    assert not _leaks(record.getMessage())
+
+
+def test_engine_run_masks_without_a_monitor(tmp_path, capsys):
+    engine = ScanEngine.__new__(ScanEngine)
+    engine.output_dir, engine._mask_urls = tmp_path, URLS
+
+    async def fake_run():
+        print(TARGET)
+        (tmp_path / "result.txt").write_text(TARGET, encoding="utf-8")
+
+    engine._run = fake_run
+    asyncio.run(engine.run())
+    assert not _leaks(capsys.readouterr().out)
+    assert not _leaks((tmp_path / "result.txt").read_text(encoding="utf-8"))
+
+
+def test_agent_run_scope_masks_its_outputs(tmp_path):
+    agent = AgentEngine.__new__(AgentEngine)
+    agent.url, agent.output_dir = TARGET, tmp_path
+    agent.target_urls = agent.access_urls = agent.exclude_urls = agent.allowed_llm_endpoints = []
+    agent.proxy = agent.login_url = agent.llm_base_url = agent.ollama_url = ""
+    agent._configured_secret_values = lambda: []
+    with agent._registered_secret_values():
+        (tmp_path / "agent.md").write_text(TARGET, encoding="utf-8")
+    assert not _leaks((tmp_path / "agent.md").read_text(encoding="utf-8"))
+
+
+def _finding(url: str, **request) -> Finding:
+    return Finding(check_type="xss", severity="high", url=url, field_name="q", payload="p",
+                   evidence="e", request={"method": "GET", "url": url, **request})
+
+
+def _run_script(tmp_path, env: dict) -> str:
+    stub = tmp_path / "bin"
+    stub.mkdir(exist_ok=True)
+    (stub / "curl").write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n', encoding="utf-8")
+    (stub / "curl").chmod(0o755)
+    return subprocess.run(
+        ["bash", str(tmp_path / "reproduce.sh")], capture_output=True, text=True, check=True,
+        env={"PATH": f"{stub}:/usr/bin:/bin", **env},
+    ).stdout
+
+
+def test_reproduction_uses_variables_only_for_masked_parts(tmp_path):
+    hostile = "a=${VULIX_SECRET_1}&b=$(echo pwned)"
+    with output_masks.scope(URLS):
+        write_reproduction_package([_finding(TARGET, post_data=hostile)], tmp_path)
+    script = (tmp_path / "reproduce.sh").read_text(encoding="utf-8")
+    document = json.loads((tmp_path / "reproduction.json").read_text(encoding="utf-8"))
+    assert not _leaks(script) and not _leaks(json.dumps(document))
+    names = sorted(document["secret_placeholders"])
+    assert names and all(f"export {name}=" in script for name in names)
+    env = {name: f"value-of-{name}" for name in names}
+    sent = _run_script(tmp_path, env)
+    assert all(value in sent for value in env.values())
+    # 対象が仕込んだ参照は展開せず、そのまま送る。
+    assert hostile in sent
+
+
+def test_reproduction_without_secrets_is_byte_identical(tmp_path):
+    finding = _finding("http://127.0.0.1:9/?id=1", post_data="x=${VULIX_SECRET_1}")
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    write_reproduction_package([finding], tmp_path / "a")
+    with output_masks.scope(URLS):
+        write_reproduction_package([finding], tmp_path / "b")
+    for name in ("reproduce.sh", "reproduction.json"):
+        assert (tmp_path / "a" / name).read_bytes() == (tmp_path / "b" / name).read_bytes()
+
+
+def test_restored_url_with_a_raw_at_sign_is_masked_per_argument():
+    url = "http://127.0.0.1:9/users/a@b.test?page=1&sig=DumSig-Ff6"
+    masks = url_scope.restored_url_masks({}, {"target_urls": url})
+    assert "DumSig-Ff6" not in url_scope.apply_url_masks(
+        "http://127.0.0.1:9/users/a@b.test?sig=DumSig-Ff6&extra=2", masks)
+
+
+def test_exploration_says_why_an_unknown_exclusion_blocks_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    scan = tmp_path / "20261221_000000"
+    scan.mkdir()
+    (scan / "evidence.json").write_text(json.dumps({
+        "target": "http://alpha.invalid", "scan_date": "2026-12-21T01:00:00Z", "status": "done",
+        "mode": "normal", "assessment_id": "default", "visited_urls": [], "findings": [],
+    }), encoding="utf-8")
+    (scan / "scan_config.json").write_text(json.dumps({
+        "url": "http://alpha.invalid", "exclude_urls": "http://alpha.invalid/__redacted__",
+    }), encoding="utf-8")
+    server = MonitorServer(port=0, output_dir=str(tmp_path))
+    server.default_scan_cfg = {"toggles": {"exploration_only_profile": True}}
+    with TestClient(server.app) as client:
+        status = client.get("/api/v1/workspace/exploration/status?assessment_id=default").json()
+    assert "除外が伏せ字で保存されています" in json.dumps(status, ensure_ascii=False)
