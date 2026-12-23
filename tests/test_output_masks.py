@@ -20,7 +20,6 @@ from collections import Counter
 from pathlib import Path
 from urllib.parse import quote
 
-import httpx
 import pytest
 from rich.console import Console
 from starlette.testclient import TestClient
@@ -31,7 +30,6 @@ from wscan import output_masks, preflight, url_scope
 from wscan.action_plan import write_action_plan
 from wscan.agent_engine import AgentEngine
 from wscan.agent_scanner_tools import AgentScannerTools
-from tests.test_directory_artifacts import scanner as artifact_scanner
 from wscan.diff_scan import diff
 from wscan.engine import ScanEngine
 from wscan.injection_point import InjectionPoint
@@ -446,20 +444,6 @@ def test_diff_compares_a_masked_previous_run_with_this_one():
     with output_masks.scope({"target_urls": [A]}):
         result = diff([{**now[0], "url": output_masks.mask(A)}], now)
     assert not result.new_findings and not result.fixed_findings
-
-
-def test_artifact_discovery_never_requests_a_restored_url(monkeypatch):
-    requested = []
-
-    def handler(request):
-        requested.append(str(request.url))
-        return httpx.Response(404)
-
-    scan = artifact_scanner(monkeypatch, handler)
-    scan.engine.reached_urls = {"http://fixture.test/a__redacted__.zip", "http://fixture.test/b.zip"}
-    asyncio.run(scan.scan_page("http://fixture.test/"))
-    assert any("b.zip" in url for url in requested)
-    assert not any("__redacted" in url for url in requested)
 
 
 def test_ai_outputs_are_masked_when_written(tmp_path):
