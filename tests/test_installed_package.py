@@ -68,7 +68,7 @@ assert scan.output_dir.is_dir()
 explicit = engine.ScanEngine("http://127.0.0.1:1", llm_provider="none", checks=["xss"], output_dir="custom", open_report=False)
 assert explicit.output_dir == Path("custom")
 assert explicit.output_dir.is_dir()
-with TestClient(monitor.MonitorServer().app) as client:
+with TestClient(monitor.MonitorServer().app, base_url="http://127.0.0.1") as client:
     response = client.get("/")
     assert response.status_code == 200
     assert "Dashboard not found" not in response.text

@@ -34,9 +34,11 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
+from wscan.request_paths import RequestPathError, resolve_request_path, resolve_request_paths
 from wscan.url_scope import (
-    apply_url_masks, cross_site_rejection, redact_config_url, redact_config_urls, redact_event_data,
-    restore_config_urls, restored_url_masks, split_config_url, unrestored_config_url_keys, ws_origin_allowed,
+    apply_url_masks, cross_site_rejection, host_header_allowed, is_local_resource_url,
+    redact_config_url, redact_config_urls, redact_event_data, restore_config_urls,
+    restored_url_masks, split_config_url, unrestored_config_url_keys, ws_origin_allowed,
 )
 from wscan.eta_estimator import EtaEstimator, EtaEstimate
 
@@ -52,12 +54,51 @@ _UPLOAD_DIR_MAX_BYTES = 200 * 1024 * 1024
 _UPLOAD_MAX_AGE_SECONDS = 7 * 24 * 3600
 _UPLOAD_ALLOWED_EXT = {
     ".crt", ".pem", ".cer", ".key", ".p12", ".pfx", ".yaml", ".yml",
-    ".json", ".txt", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif",
+    ".json", ".xml", ".har", ".txt", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif",
 }
 # OUTPUT_BASE 直下だが「スキャン成果物」ではない予約ディレクトリ。scan_id として
 # 解決させず、artifact 配信/削除ルートから隔離する（アップロードした秘匿ファイル保護）。
-_RESERVED_OUTPUT_NAMES = {"uploads", "context_chat"}
+_RESERVED_OUTPUT_NAMES = {"uploads", "context_chat", "flows"}
 ABORT_IDLE_MESSAGE = "実行中のスキャンはありません。"
+_DEFAULT_CRAWL_OUTPUT = "output/flows/manual_crawl.json"
+_LOCAL_URL_MESSAGE = "URL には http:// か https:// を指定してください。"
+_HOST_REJECTED_MESSAGE = (
+    "この接続先の名前は許可されていないため拒否しました。認証トークンを設定する"
+    "（--auth-token / WSCAN_AUTH_TOKEN）か、このホストの Origin を許可ホストとして "
+    "monitor.allowed_ws_origins / WSCAN_ALLOWED_WS_ORIGINS に追加してください。"
+    "IP アドレスと localhost は追加なしで使えます。"
+)
+
+
+class _HostGuard:
+    """認証トークンが無いとき、``Host`` が想定外の要求を HTTP / WebSocket とも拒否する。
+
+    素の ASGI ミドルウェアを一番外側に置くので、mount・静的ファイル・WebSocket を含む
+    全経路に効く（``@app.middleware("http")`` は WebSocket を通らない）。
+    """
+
+    def __init__(self, app, server: "MonitorServer"):
+        self.app = app
+        self.server = server
+
+    async def __call__(self, scope, receive, send):
+        kind = scope["type"]
+        if kind not in ("http", "websocket") or self.server.auth_token:
+            return await self.app(scope, receive, send)
+        hosts = [v.decode("latin-1") for k, v in scope.get("headers", []) if k.lower() == b"host"]
+        if host_header_allowed(hosts, self.server.allowed_ws_origins, self.server.bind_host):
+            return await self.app(scope, receive, send)
+        # ログや応答へ出すのは、安全な文字だけに置き換えて切り詰めた値。
+        shown = re.sub(r"[^A-Za-z0-9._:\[\]-]", "?", ", ".join(hosts))[:100]
+        _logger.warning("Rejected %s request (403, Host %r). %s", kind, shown, _HOST_REJECTED_MESSAGE)
+        if kind == "websocket":
+            await receive()  # websocket.connect
+            return await send({"type": "websocket.close", "code": 4403})
+        response = JSONResponse(
+            {"error": _HOST_REJECTED_MESSAGE, "host": shown}, status_code=403,
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
+        await response(scope, receive, send)
 
 # Name of the session cookie set after a successful token login.
 SESSION_COOKIE = "wscan_session"
@@ -281,6 +322,65 @@ def _host_of(url: str) -> str:
         return ""
 
 
+def _url_list_error(key: str, value) -> Optional[str]:
+    """URL 一覧設定（target_urls / access_urls 等）の型を検査する。
+
+    None・文字列・文字列の配列（list/tuple）だけを受理する。空文字の要素は
+    呼び出し側で無視する。object を配列扱いするとキー文字列が URL として
+    解釈されたり、要素の dict が str() で URL に化けるのを防ぐ。
+    """
+    if value is None or isinstance(value, str):
+        return None
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            if not isinstance(item, str):
+                return f"{key} の要素は文字列で指定してください。"
+        return None
+    return f"{key} は文字列または文字列の配列で指定してください。"
+
+
+def _url_list_values(value) -> list[str]:
+    """検査済みの URL 一覧設定を URL のリストへ正規化する。"""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [u.strip() for u in value.replace(",", "\n").splitlines() if u.strip()]
+    return [u.strip() for u in value if u.strip()]
+
+
+def _flow_validation_error(flows) -> Optional[str]:
+    """フロー定義の受け付ける形を検査する。
+
+    engine の ScanFlow.from_dict / FlowStep.from_dict は action 欠落を navigate と
+    みなすため、入口で構造を確認しておく（scope 検査が読まない形の URL で回避
+    されないようにする）。None・配列（要素は dict、steps は配列で要素は dict、
+    action は文字列、navigate 系の url は空でない文字列）だけを受理する。
+    """
+    if flows is None:
+        return None
+    if not isinstance(flows, (list, tuple)):
+        return "flows は配列で指定してください。"
+    for flow in flows:
+        if not isinstance(flow, dict):
+            return "flows の要素はオブジェクトで指定してください。"
+        steps = flow.get("steps", [])
+        if not isinstance(steps, (list, tuple)):
+            return "flows の steps は配列で指定してください。"
+        for step in steps:
+            if not isinstance(step, dict):
+                return "flows の steps の要素はオブジェクトで指定してください。"
+            action = step.get("action", "navigate")
+            if not isinstance(action, str):
+                return "flows の step の action は文字列で指定してください。"
+            url = step.get("url", "")
+            if action in ("navigate", "goto"):
+                if not isinstance(url, str) or not url.strip():
+                    return "flows の navigate step には空でない文字列の url を指定してください。"
+            elif "url" in step and step["url"] is not None and not isinstance(step["url"], str):
+                return "flows の step の url は文字列で指定してください。"
+    return None
+
+
 def target_in_scope(url: str, allowed: list, denied: list) -> bool:
     """対象URLのホストがスキャン許可スコープ内かを判定する純粋関数。
 
@@ -404,6 +504,10 @@ class MonitorServer:
         # LLM config for auto-config HTTP endpoint (set by main.py after init)
         self.llm_cfg: dict = {}
         self.default_scan_cfg: dict = {}
+        # serve の --host（名前を指定した場合は接続先として許可する）。
+        self.bind_host: str = ""
+        # 運用者が YAML / 環境変数で指定したパス（項目名 → 値の並び）。要求の同じ値は通す。
+        self.operator_paths: dict[str, tuple] = {}
         # config/wscan.yaml の notifications（serve が設定。保存値が無いときだけ使う）。
         self.notify_defaults: dict = {}
         # D: CI/CD REST API state
@@ -592,9 +696,22 @@ class MonitorServer:
         エンジンが実際にアクセス/攻撃するため、in-scope の url を指定しつつ
         ここに範囲外ホストを混ぜる回避を防ぐ。
         """
-        if not (self.allowed_target_hosts or self.denied_target_hosts):
-            return None
         config = config or {}
+        if not isinstance(config, dict):
+            return "config はオブジェクトで指定してください。"
+        raw_url = config.get("url")
+        if raw_url is not None and not isinstance(raw_url, str):
+            return "url は文字列で指定してください。"
+        raw_login = config.get("login_url")
+        if raw_login is not None and not isinstance(raw_login, str):
+            return "login_url は文字列で指定してください。"
+        for key in ("target_urls", "access_urls"):
+            err = _url_list_error(key, config.get(key))
+            if err:
+                return err
+        flows_err = _flow_validation_error(config.get("flows"))
+        if flows_err:
+            return flows_err
         urls: list = []
         shown: dict = {}
         if config.get("url"):
@@ -612,18 +729,29 @@ class MonitorServer:
                             if u:
                                 urls.append(u)
                                 shown[u] = redact_config_url(u) if plain else form
-            elif isinstance(v, (list, tuple)):
-                urls += [str(u).strip() for u in v if str(u).strip()]
+            else:
+                urls += _url_list_values(v)
         if config.get("login_url"):
             urls.append(config["login_url"])
         # 攻撃フロー/シナリオの navigate 先もブラウザが実際に開くため検査対象。
         # in-scope の url を指定しつつ、フローで範囲外へ navigate する回避を防ぐ。
         urls += self._flow_nav_urls(config.get("flows"))
+        if any(is_local_resource_url(str(u)) for u in urls):
+            return _LOCAL_URL_MESSAGE
+        if not (self.allowed_target_hosts or self.denied_target_hosts):
+            return None
         for u in urls:
             err = self._scope_error(u, shown.get(u, "") if isinstance(u, str) else "")
             if err:
                 return err
         return None
+
+    def request_paths(self, config: dict) -> dict[str, str]:
+        """要求の設定にあるパス項目を検査し、使う値を返す（拒否は RequestPathError）。"""
+        return resolve_request_paths(config, base=OUTPUT_BASE, operator=self.operator_paths)
+
+    def request_path(self, field: str, value) -> str:
+        return resolve_request_path(field, value, base=OUTPUT_BASE, operator=self.operator_paths)
 
     def _execution_profile_denial(self, config: dict):
         """起動前の実行プロファイル／権限境界チェック（拒否時のみ BoundaryDecision を返す）。"""
@@ -640,14 +768,23 @@ class MonitorServer:
     def _flow_nav_urls(flows) -> list:
         """フロー定義から navigate 系ステップの URL を抽出する。"""
         out: list = []
-        for flow in (flows or []):
+        if not isinstance(flows, (list, tuple)):
+            return out
+        for flow in flows:
             if not isinstance(flow, dict):
                 continue
-            for step in (flow.get("steps") or []):
+            steps = flow.get("steps")
+            if not isinstance(steps, (list, tuple)):
+                continue
+            for step in steps:
                 if not isinstance(step, dict):
                     continue
-                if step.get("action") in ("navigate", "goto") and step.get("url"):
-                    out.append(str(step["url"]))
+                # FlowStep.from_dict は action 欠落を navigate として扱うため、
+                # 欠落 step の URL も移動先として検査する。
+                if step.get("action", "navigate") in ("navigate", "goto"):
+                    url = step.get("url")
+                    if isinstance(url, str) and url.strip():
+                        out.append(url)
         return out
 
     # ── Scan watchdog (hang protection) ───────────────────────────────
@@ -735,6 +872,9 @@ class MonitorServer:
                 status, request.headers.get("origin", "")[:200],
             )
             return JSONResponse({"error": message}, status_code=status)
+
+        # 最後に登録するので一番外側になり、認証や Origin の判定より先に効く。
+        app.add_middleware(_HostGuard, server=self)
 
         @app.get("/favicon.ico", include_in_schema=False)
         async def favicon():
@@ -1460,9 +1600,14 @@ class MonitorServer:
                 body = await request.json()
             except Exception:
                 return JSONResponse({"error": "Invalid JSON"}, status_code=400)
-            url = (body.get("url") or "").strip()
-            if not url:
+            raw_url = body.get("url")
+            if not isinstance(raw_url, str) or not raw_url.strip():
                 return JSONResponse({"error": "url is required"}, status_code=400)
+            url = raw_url.strip()
+            for key in ("target_urls", "access_urls"):
+                err = _url_list_error(key, body.get(key))
+                if err:
+                    return JSONResponse({"error": err, "field": key}, status_code=400)
             try:
                 interval = float(body.get("interval_hours", 24) or 24)
             except (TypeError, ValueError):
@@ -1472,6 +1617,8 @@ class MonitorServer:
             checks = body.get("checks") or []
             if isinstance(checks, str):
                 checks = [c.strip() for c in checks.replace(",", " ").split() if c.strip()]
+            if is_local_resource_url(url):
+                return JSONResponse({"error": _LOCAL_URL_MESSAGE}, status_code=400)
             sched = self.add_schedule(url, checks, int(body.get("depth", 2) or 2), interval)
             self._audit("schedule_add", self._client_ip(request), f"{url} ({interval}h)")
             return JSONResponse({"status": "ok", "schedule": sched})
@@ -1727,6 +1874,10 @@ class MonitorServer:
             scope_err = self._config_scope_error(resolved)
             if scope_err:
                 return JSONResponse({"error": scope_err}, status_code=403)
+            try:
+                self.request_paths(config)
+            except RequestPathError as exc:
+                return JSONResponse({"error": str(exc), "field": exc.field}, status_code=400)
 
             profile_denial = self._execution_profile_denial(resolved)
             if profile_denial is not None:
@@ -2050,7 +2201,15 @@ class MonitorServer:
             scope_err = self._scope_error(url)
             if scope_err:
                 return JSONResponse({"error": scope_err}, status_code=403)
-            output_path = (body.get("output_path") or "flows/manual_crawl.json").strip()
+            try:
+                output_path = self.request_path(
+                    "output_path", body.get("output_path") or _DEFAULT_CRAWL_OUTPUT
+                )
+                totp_qr = self.request_path(
+                    "totp_qr", body.get("totp_qr") or body.get("mfa_totp_qr")
+                )
+            except RequestPathError as exc:
+                return JSONResponse({"error": str(exc), "field": exc.field}, status_code=400)
             headless = bool(body.get("headless", False))
             resolved, url_err = self._resolve_config_urls(body)
             if url_err:
@@ -2083,7 +2242,7 @@ class MonitorServer:
                     # 秘匿値は ManualCrawlSession のメモリ上だけに渡し、status/event へは含めない。
                     totp_uri=body.get("totp_uri") or body.get("mfa_totp_uri") or "",
                     totp_secret=body.get("totp_secret") or body.get("mfa_totp_secret") or "",
-                    totp_qr=body.get("totp_qr") or body.get("mfa_totp_qr") or "",
+                    totp_qr=totp_qr,
                     totp_digits=body.get("totp_digits", body.get("mfa_totp_digits", 6)),
                     totp_period=body.get("totp_period", body.get("mfa_totp_period", 30)),
                     totp_algorithm=body.get(
@@ -2193,7 +2352,12 @@ class MonitorServer:
                 if scope_err:
                     return JSONResponse({"error": scope_err}, status_code=403)
 
-            output_path = (body.get("output_path") or "flows/manual_crawl.json").strip()
+            try:
+                output_path = self.request_path(
+                    "output_path", body.get("output_path") or _DEFAULT_CRAWL_OUTPUT
+                )
+            except RequestPathError as exc:
+                return JSONResponse({"error": str(exc), "field": exc.field}, status_code=400)
             # 取込 URL はすべて _scope_error で検証済み。seed 正規化が start_url の
             # 同一オリジンだけに絞って許可ホストの URL を落とさないよう、許可スコープ
             # （未設定時は取込 URL のホスト集合）を渡す。
@@ -2471,6 +2635,26 @@ class MonitorServer:
             masks = restored_url_masks(submitted, config)
             if url_err:
                 return JSONResponse({"error": url_err}, status_code=400)
+
+            for key in ("target_urls", "access_urls"):
+                err = _url_list_error(key, config.get(key))
+                if err:
+                    return JSONResponse({"error": err, "field": key}, status_code=400)
+            target_urls = _url_list_values(config.get("target_urls"))
+            access_urls = _url_list_values(config.get("access_urls"))
+
+            login = config.get("login_url")
+            if any(
+                is_local_resource_url(str(u))
+                for u in (url, login, *target_urls, *access_urls) if u
+            ):
+                return JSONResponse({"error": _LOCAL_URL_MESSAGE}, status_code=400)
+            try:
+                paths = self.request_paths(config)
+            except RequestPathError as exc:
+                return JSONResponse({"error": str(exc), "field": exc.field}, status_code=400)
+            config = {**config, **paths}
+
             raw_checks = config.get("checks")
             if isinstance(raw_checks, list):
                 checks = [str(c) for c in raw_checks if isinstance(c, str)]
@@ -2530,8 +2714,8 @@ class MonitorServer:
                         cookie=str(config.get("cookie") or config.get("cookies") or "").strip(),
                         bearer=str(config.get("bearer") or "").strip(),
                         headers=config.get("header") or config.get("headers"),
-                        target_urls=config.get("target_urls"),
-                        access_urls=config.get("access_urls"),
+                        target_urls=target_urls,
+                        access_urls=access_urls,
                         monitor_enabled=monitor_enabled,
                     )
                 except Exception as exc:
@@ -4113,6 +4297,8 @@ class MonitorServer:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- proxy が no-referrer を付けてもログインの POST が同一オリジンと分かるようにする。 -->
+<meta name="referrer" content="same-origin">
 <title>Vulix — ログイン</title>
 <link rel="icon" type="image/png" href="/ui/favicon.png">
 <link rel="apple-touch-icon" href="/ui/apple-touch-icon.png">
@@ -4263,6 +4449,16 @@ class MonitorServer:
                 except RuntimeError:
                     pass
                 return
+            try:
+                self.request_paths(resolved)
+            except RequestPathError as exc:
+                try:
+                    asyncio.get_running_loop().create_task(
+                        self.emit("scan_rejected", rejection_data(str(exc), "path_rejected"))
+                    )
+                except RuntimeError:
+                    pass
+                return
             profile_denial = self._execution_profile_denial(resolved)
             if profile_denial is not None:
                 try:
@@ -4297,26 +4493,81 @@ class MonitorServer:
             # User reviewed crawl results. command: continue|recrawl|cancel
             # Optional extra_urls (list[str]) and manual_crawl_file (str) are
             # consumed by the engine on resume.
-            extra_urls = msg.get("extra_urls", []) or []
-            flows = msg.get("flows", []) or []
+            rejections: list[str] = []
+            extra_raw = msg.get("extra_urls")
+            extra_err = _url_list_error("extra_urls", extra_raw)
+            extra_urls: list = []
+            if extra_err:
+                rejections.append(extra_err)
+            else:
+                for u in _url_list_values(extra_raw):
+                    if u.lower().startswith(("http://", "https://")):
+                        extra_urls.append(u)
+                    else:
+                        msg_local = f"extra_urls: {_LOCAL_URL_MESSAGE}"
+                        if msg_local not in rejections:
+                            rejections.append(msg_local)
+
+            flows: list = []
+            raw_flows = msg.get("flows")
+            if raw_flows is not None and not isinstance(raw_flows, (list, tuple)):
+                rejections.append("flows は配列で指定してください。")
+            else:
+                for f in (raw_flows or []):
+                    flow_err = _flow_validation_error([f])
+                    if flow_err:
+                        if flow_err not in rejections:
+                            rejections.append(flow_err)
+                        continue
+                    if any(is_local_resource_url(u) for u in self._flow_nav_urls([f])):
+                        msg_local = f"flows: {_LOCAL_URL_MESSAGE}"
+                        if msg_local not in rejections:
+                            rejections.append(msg_local)
+                        continue
+                    flows.append(f)
+
+            try:
+                manual_file = self.request_path("manual_crawl_file", msg.get("manual_crawl_file"))
+            except RequestPathError as exc:
+                manual_file = ""
+                rejections.append(str(exc))
             # レビュー時に追加される URL / フローもスコープ検査し、範囲外は除外する
             # （スキャン本体と同じ allow/deny を後段の navigate にも効かせる）。
             if self.allowed_target_hosts or self.denied_target_hosts:
-                extra_urls = [u for u in extra_urls if not self._scope_error(str(u))]
-                flows = [
-                    f for f in flows
-                    if all(not self._scope_error(u) for u in self._flow_nav_urls([f]))
-                ]
+                kept_extra = []
+                for u in extra_urls:
+                    scope_err = self._scope_error(str(u))
+                    if scope_err:
+                        if scope_err not in rejections:
+                            rejections.append(scope_err)
+                    else:
+                        kept_extra.append(u)
+                extra_urls = kept_extra
+                kept_flows = []
+                for f in flows:
+                    flow_scope_err = None
+                    for u in self._flow_nav_urls([f]):
+                        flow_scope_err = self._scope_error(u)
+                        if flow_scope_err:
+                            break
+                    if flow_scope_err:
+                        if flow_scope_err not in rejections:
+                            rejections.append(flow_scope_err)
+                    else:
+                        kept_flows.append(f)
+                flows = kept_flows
+            rejection = "\n".join(rejections) if rejections else None
             self.crawl_review_action = {
                 "command": msg.get("command", "continue"),
                 "extra_urls": extra_urls,
-                "manual_crawl_file": msg.get("manual_crawl_file", "") or "",
+                "manual_crawl_file": manual_file,
                 # Manual attack scenarios built in the dashboard scenario editor.
                 "flows": flows,
             }
             # 解決済み＝再接続時に巡回レビューを再表示しない。
             self._clear_pending_interactive("crawl_review")
             self.crawl_review_event.set()
+            return rejection
 
     # ------------------------------------------------------------------
     # Pending interactive (operator-awaited modal) state

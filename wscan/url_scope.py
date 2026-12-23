@@ -9,6 +9,7 @@ HTTP/ブラウザには依存しない（判定だけを持つ）。解析不能
 """
 from __future__ import annotations
 
+import ipaddress
 import re
 from urllib.parse import unquote_plus, urlparse, urlsplit
 
@@ -108,6 +109,72 @@ def ws_origin_allowed(origin: str | None, host: str | None, ws_scheme: str, trus
         return False
     # Host にポートが無ければ、Origin 側の scheme の既定ポートとして比べる。
     return got == _strict_origin(f"{scheme}://{host or ''}")
+
+
+# 認証トークンが無い serve で、IP アドレス以外に常に受け付ける接続先名。
+LOCAL_HOST_NAMES = frozenset({"localhost"})
+_HOST_HEADER_RE = re.compile(r"(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_.-]+)(?::([0-9]{1,5}))?")
+
+
+def host_header_name(value: str) -> str:
+    """``Host`` ヘッダのホスト名を小文字で返す（末尾の ``.`` は 1 つ落とす）。解釈できなければ ""。"""
+    match = _HOST_HEADER_RE.fullmatch(value or "")
+    if not match or int(match[2] or 0) > 65535:
+        return ""
+    name = match[1].lower()
+    if name.startswith("["):
+        try:
+            ipaddress.IPv6Address(name[1:-1])
+        except ValueError:
+            return ""
+        return name
+    return name[:-1] if name.endswith(".") else name
+
+
+def host_header_allowed(values, allowed_origins=(), bind_host: str = "") -> bool:
+    """``Host`` ヘッダ（出現したすべての値）を受け付けるか。
+
+    IP アドレスと localhost は常に可。それ以外の名前は、信頼 Origin のホストか
+    待受に指定した名前に一致するときだけ可。IP アドレスは 10 進 4 組（IPv4）と
+    ``[...]``（IPv6）だけを IP とみなし、短縮形や 16 進表記は名前として扱う。
+    """
+    if len(values) != 1:
+        return False
+    name = host_header_name(values[0])
+    if not name:
+        return False
+    if name.startswith("["):
+        return True
+    try:
+        ipaddress.IPv4Address(name)
+        return True
+    except ValueError:
+        pass
+    allowed = set(LOCAL_HOST_NAMES)
+    for item in allowed_origins:
+        if _strict_origin(item):
+            allowed.add(origin_tuple(item)[1].rstrip("."))
+    if bind_host:
+        allowed.add(bind_host.lower().rstrip("."))
+    return name in allowed
+
+
+def is_local_resource_url(value: str) -> bool:
+    """ブラウザに開かせるとサーバー側の資源を読む URL（``file:`` 等の http(s) 以外の scheme）か。
+
+    ``localhost:3000`` のような scheme 省略の host:port は対象外。
+    """
+    # ブラウザは前後の制御文字・空白と、途中のタブ・改行を捨てて解釈する。
+    text = re.sub(r"[\t\r\n]", "", str(value or "")).lstrip("".join(map(chr, range(33))))
+    match = re.match(r"([A-Za-z][A-Za-z0-9+.-]*):(.*)", text, re.DOTALL)
+    if not match:
+        return False
+    scheme = match[1].lower()
+    if scheme in ("http", "https"):
+        return False
+    if scheme not in ("file", "view-source") and re.match(r"[0-9]{1,5}(?:[/?#]|$)", match[2]):
+        return False
+    return True
 
 
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})

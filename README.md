@@ -342,6 +342,8 @@ python3 main.py serve --host 127.0.0.1 --port 8765
 - **Server Portal (`/`)**: 従来のスキャン履歴、現在の実行、保存済みレポート、定期スキャン、監査ログ、通知設定を扱う画面です。新ダッシュボードへのリンクを備えており、後方互換として引き続き利用可能です。スキャン一覧や定期スキャン等の対象 URL は表示時に資格情報（query/fragment/matrix/cookieless session）を伏せ、HTTP(S) として解釈できない値や曖昧な入力は中立のプレースホルダ（`（URL非表示）`）で安全に表示します（表示時のみ。保存済みの設定やスキャン入力は変更しません）。
 - **ライブモニター (`/monitor`)**: 従来の独立した設定画面兼ライブモニターです。新ダッシュボードへのリンクを備えており、後方互換として引き続き利用可能です。スキャン対象 URL は表示時に資格情報を伏せ、監査ログの任意詳細は一律で非表示（（詳細非表示））として安全に秘匿表示します。HTTP(S) として解釈できない値や曖昧な入力は中立のプレースホルダで安全に表示します。検出件数を確定できない履歴は「未取得」と表示し、0 件（検出なし）とは区別します。
 - `--auth-token` または `WSCAN_AUTH_TOKEN` を設定すると、Web UI はログインを要求し、API は `Authorization: Bearer <token>` を要求します。
+- 認証トークンが無い場合は、IP アドレス・`localhost`・許可したホスト名以外の `Host` での接続を、画面・API・WebSocket を含むすべての経路で拒否します（403）。社内の名前などで開くには、トークンを設定するか、`monitor.allowed_ws_origins` / `WSCAN_ALLOWED_WS_ORIGINS` にその Origin を指定してください。詳細は[接続先の名前の確認](docs/server_deployment_ja.md#接続先の名前の確認トークン未設定時)を参照してください。
+- 画面や API から指定できるファイルパスは、書き込みは `output/` の中、読み込みは `output/`（アップロード先を含む）の中に限ります。それ以外はアップロードするか、CLI / 設定ファイルで指定してください。詳細は[指定できるパス](docs/server_deployment_ja.md#画面api-から指定できるパス)を参照してください。
 - ダッシュボードの WebSocket（`/ws`）は、アクセスしたホスト・ポートと同じ `Origin` だけを受け付けます（認証に追加する確認で、認証無効時も適用）。`Host` を書き換えるリバースプロキシ配下などでは `monitor.allowed_ws_origins` / `WSCAN_ALLOWED_WS_ORIGINS` に公開 URL の Origin を指定してください。詳細は[サーバー公開ガイド](docs/server_deployment_ja.md#4-リバースプロキシ--https)を参照してください。
 - 状態を変える HTTP 要求（POST / PUT / PATCH / DELETE）も同じ基準で別オリジンを拒否します（403）。JSON API は `Content-Type: application/json` が必要です（415）。
 - `header_refresh_cmd` はシェルでコマンドを実行するため、`serve` では要求（REST / WebSocket）から受け付けません。`scan --header-refresh-cmd` で使ってください。
@@ -370,7 +372,7 @@ python3 main.py serve --host 127.0.0.1 --port 8765
 
 認証タブの TOTP は `otpauth://` URI、Base32 シークレット、QR 画像からサーバー内でローカル生成します。Bearer トークンまたは1行1件のカスタムヘッダは、通常ツール層（`scan`）の crawl と全 HTTP リクエストに加え、Agent モードと Hybrid Phase 1 の Agent 偵察にも適用されます。明示した `Authorization` ヘッダは Bearer 欄より優先されます。TOTP URI/シークレットと Bearer は設定 export やブラウザ保存へ含めません。任意コマンドを実行する `header_refresh_cmd` はサーバー配備時の RCE 面になるため、ダッシュボードには公開していません。
 
-サーバー配備時は、TLS 証明書/秘密鍵/PFX/CA、カスタムペイロード、手動巡回 JSON をブラウザからアップロードできます。保存先は `output/uploads/`、上限は1ファイル 8MBです。拡張子は用途別に制限され、既存のサーバー側パス入力も後方互換で利用できます。出力ディレクトリと手動巡回の保存先はアップロード対象ではないため、リモート運用では空欄（自動）を推奨します。
+サーバー配備時は、TLS 証明書/秘密鍵/PFX/CA、カスタムペイロード、手動巡回 JSON をブラウザからアップロードできます。保存先は `output/uploads/`、上限は1ファイル 8MBです。拡張子は用途別に制限されます。サーバー側パスの手入力は `output/` の中に限ります。出力ディレクトリと手動巡回の保存先はアップロード対象ではないため、リモート運用では空欄（自動）を推奨します。
 
 ### Agent タブ
 
@@ -839,7 +841,7 @@ llm:
 | `monitor.denied_target_hosts` | list[str] | `[]` | serve の拒否対象 / `WSCAN_DENIED_HOSTS` |
 | `monitor.scan_timeout_minutes` | number | `0` | watchdog / `WSCAN_SCAN_TIMEOUT_MIN` |
 | `monitor.trust_proxy` | bool | `false` | `WSCAN_TRUST_PROXY=1` |
-| `monitor.allowed_ws_origins` | list[str] | `[]` | `/ws` で追加で信頼する Origin / `WSCAN_ALLOWED_WS_ORIGINS` |
+| `monitor.allowed_ws_origins` | list[str] | `[]` | 追加で信頼する Origin（トークン未設定時はそのホスト名も許可） / `WSCAN_ALLOWED_WS_ORIGINS` |
 
 `0` は保持日数・件数・合計バイト数・watchdog の制限なしです。`ws_queue_limit` と `event_history_limit` は UI 配信キャッシュのみを制限し、永続証跡（`http_requests.jsonl`・findings・`checkpoint.json`）は別管理されます。遅い WebSocket クライアントはコード `1013` で切断され、再接続時に直前の `seq` からの差分取得（`/api/v1/monitor/events` / `/ws?since_seq=...`）または最新 `scan_snapshot` の取り直しで回復します。Monitor 画面の Event Log 上部には取りこぼし件数・未解析件数・鮮度（最終受信時刻）・保留件数が表示され（0 件は検査完了や安全を意味しません）、詳細と長時間稼働の許容基準は [ダッシュボード操作ガイド](docs/dashboard_usage_ja.md) を参照してください。`denied_target_hosts` は `allowed_target_hosts` より優先します。`trust_proxy=true` は信頼できるリバースプロキシ配下でのみ使用してください。
 

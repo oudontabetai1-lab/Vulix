@@ -110,6 +110,8 @@ def test_invalid_start_does_not_leak_registration_into_next_start(tmp_path, monk
     monkeypatch.setattr("wscan.agent_engine.OUTPUT_BASE", tmp_path / "agent_out")
     monkeypatch.setattr(ScanEngine, "run", _run)
     monkeypatch.setattr(main.webbrowser, "open", lambda _: None)
+    # 要求の output_dir は出力ディレクトリ内に限られるので、出力先を一時ディレクトリにする。
+    monkeypatch.setattr("wscan.monitor.OUTPUT_BASE", tmp_path)
     monkeypatch.setattr(main, "_CFG", {"report_lang": "ja", "llm_provider": "none"})
     monkeypatch.setattr(
         sys,

@@ -493,3 +493,36 @@ def test_llm_probe_restores_the_base_url():
     context = monitor._llm_probe_context(
         {"provider": "openai_compatible", "openai_base_url": redact_config_url(real)})
     assert "__redacted__" not in context["endpoint"] and context["key_bound"]
+
+
+# authority を解釈できない設定値は全体が伏字になる。伏字のまま検査すると scheme が見えず通ってしまう。
+_HIDDEN_LOCAL = "file:///tmp/a@b"
+
+
+@pytest.mark.parametrize("path,status", [("/api/v1/scan", 403), ("/api/v1/preflight", 400)])
+def test_local_url_check_sees_the_restored_value(path, status):
+    monitor = MonitorServer()
+    monitor.default_scan_cfg = {"login_url": _HIDDEN_LOCAL}
+    client = TestClient(monitor.app)
+    shown = redact_config_url(_HIDDEN_LOCAL)
+    assert shown == "__redacted__"
+    resp = client.post(path, json={"url": "http://app.test/", "login_url": shown},
+                       headers={"origin": "http://testserver"})
+    assert resp.status_code == status, resp.text
+    assert not monitor.scan_request_event.is_set()
+
+
+def test_ws_start_checks_the_restored_value():
+    monitor = MonitorServer()
+    monitor.default_scan_cfg = {"login_url": _HIDDEN_LOCAL}
+    monitor._handle_client_message(json.dumps({"action": "start_scan", "config": {
+        "url": "http://app.test/", "login_url": redact_config_url(_HIDDEN_LOCAL)}}))
+    assert not monitor.scan_request_event.is_set()
+
+
+def test_crawl_review_rejection_does_not_echo_url_credentials():
+    monitor = MonitorServer()
+    monitor.allowed_target_hosts = ["app.test"]
+    rejection = monitor._handle_client_message(json.dumps(
+        {"action": "crawl_review", "extra_urls": ["http://puser:Dummy/Pw@evil.test/"]}))
+    assert rejection and "puser" not in rejection and "Dummy" not in rejection
