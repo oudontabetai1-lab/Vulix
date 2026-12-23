@@ -11,11 +11,12 @@ import main
 from wscan.engine import ScanEngine
 from wscan.monitor import MonitorServer
 from wscan.passive_observation import ObservationConfig
-from wscan.runtime_scope_guard import ScopePolicy
+from wscan.runtime_scope_guard import ScopePolicy, evaluate_scope
 from wscan.url_normalize import normalize_proxy_server
 from wscan.url_scope import (
     apply_url_masks, redact_config_url, redact_config_urls, restore_config_urls, restored_url_masks,
 )
+from wscan.workspace_api import _load_migration_source_config, _resolve_server_scope_policy
 from wscan.workspace_exploration import build_exploration_preflight_summary
 
 _URL_CFG = {
@@ -526,3 +527,226 @@ def test_crawl_review_rejection_does_not_echo_url_credentials():
     rejection = monitor._handle_client_message(json.dumps(
         {"action": "crawl_review", "extra_urls": ["http://puser:Dummy/Pw@evil.test/"]}))
     assert rejection and "puser" not in rejection and "Dummy" not in rejection
+
+
+_TWO_ARGS = "http://app.test/item?page=1&sig=DummySig777"
+
+
+@pytest.mark.parametrize("configured, seen, expected", [
+    # 先行する引数の書き換え、順序違い、秘密の引数への payload 追加
+    (_TWO_ARGS, "http://app.test/item?page=%27&sig=DummySig777", "http://app.test/item?page=%27&sig=__redacted__"),
+    (_TWO_ARGS, "http://app.test/item?sig=DummySig777&page=1", "http://app.test/item?sig=__redacted__&page=__redacted__"),
+    (_TWO_ARGS, "?page=2&sig=DummySig777%27", "?page=2&sig=__redacted__%27"),
+    (_TWO_ARGS, "?page=2&sig=DummySig777'", "?page=2&sig=__redacted__'"),
+    (_TWO_ARGS, "sig=DummySig777abc", "sig=__redacted__abc"),
+    (_TWO_ARGS, "a=1&amp;sig=DummySig777", "a=1&amp;sig=__redacted__"),
+    (_TWO_ARGS, "/x#sig=DummySig777", "/x#sig=__redacted__"),
+    # エンコード形の違い（生・quote・quote_plus・16 進の大小・デコード後）
+    ("http://app.test/?k=Ab%2fCd+Ef", "?z=1&k=Ab%2FCd+Ef", "?z=1&k=__redacted__"),
+    ("http://app.test/?k=Ab%2fCd+Ef", "?z=1&k=Ab%2fCd%20Ef", "?z=1&k=__redacted__"),
+    ("http://app.test/?k=Ab%2fCd+Ef", "?z=1&k=Ab/Cd%20Ef", "?z=1&k=__redacted__"),
+    ("http://app.test/?k=Ab%2fCd+Ef", "?z=1&k=Ab/Cd Ef", "?z=1&k=__redacted__"),
+    ("http://app.test/?k[]=Sec+ret9", "?z=1&k%5B%5D=Sec%20ret9", "?z=1&k%5B%5D=__redacted__"),
+    # ハッシュルート内の引数
+    ("http://app.test/#/cb?token=HashTok42", "http://app.test/#/other?token=HashTok42",
+     "http://app.test/#/other?token=__redacted__"),
+    # 短い値はそこで終わるときだけ伏せる。名前の一部・裸の値・値のない引数は置換しない
+    ("http://app.test/?page=1", "http://app.test/?page=12", "http://app.test/?page=12"),
+    ("http://app.test/?page=1", "?x=2&page=1&y=3", "?x=2&page=__redacted__&y=3"),
+    ("http://app.test/?next=/", "http://app.test/?next=/home", "http://app.test/?next=/home"),
+    (_TWO_ARGS, "design=DummySig777 and DummySig777", "design=DummySig777 and DummySig777"),
+    ("http://app.test/?logout", "x?logout=1 logout", "x?logout=1 logout"),
+])
+def test_url_masks_cover_each_parameter(configured, seen, expected):
+    assert apply_url_masks(seen, _restored_monitor(configured).url_masks) == expected
+
+
+def test_rewritten_two_parameter_urls_stay_masked_during_a_scan(tmp_path, monkeypatch):
+    monkeypatch.setattr("wscan.monitor.OUTPUT_BASE", tmp_path)
+    monitor = _restored_monitor(_TWO_ARGS)
+    monitor.api_scan_status = "scanning"
+    monitor.scan_in_progress = True
+    monitor.current_scan_id = "scan1"
+    (tmp_path / "scan1").mkdir()
+    client = TestClient(monitor.app)
+    rewritten = ["http://app.test/item?page=%27&sig=DummySig777",
+                 "http://app.test/item?sig=DummySig777&page=1"]
+
+    async def scan():
+        await monitor.emit_scan_config(_TWO_ARGS, ["xss"], 1, 1, 1)
+        for number, url in enumerate(rewritten):
+            finding = {"check_type": "xss", "url": url, "field_name": f"f{number}", "payload": "p",
+                       "severity": "high", "request": {"url": url}, "evidence": f"GET {url}."}
+            await monitor.emit_finding(dict(finding))
+            await monitor.emit_finding_update(dict(finding, verified=True))
+        await monitor.emit_plan_review([{"url": rewritten[0]}])
+
+    asyncio.run(scan())
+    for path in ("/api/v1/scan/findings", "/api/v1/scan/results", "/api/v1/scans/scan1/findings",
+                 "/api/v1/monitor/events"):
+        response = client.get(path)
+        assert response.status_code == 200, path
+        _assert_clean(("DummySig777",), response.json())
+    with client.websocket_connect("/ws", headers={"origin": "http://testserver"}) as ws:
+        snapshot = ws.receive_json()
+    assert snapshot["type"] == "scan_snapshot"
+    _assert_clean(("DummySig777",), snapshot, list(monitor.event_history), monitor.api_findings)
+
+    # 増えた伏せ形から、実 URL へ引き当てられる
+    engine = ScanEngine.__new__(ScanEngine)
+    engine.monitor = monitor
+    engine.visited_urls = set(rewritten)
+    for url in rewritten:
+        assert monitor.shown_url(url) != url
+        assert engine._real_url(monitor.shown_url(url)) == url
+    plans = {url: NS(page_purpose="", planned_by="", fields=[
+        NS(name="q", risk_score=9, priority_checks=[], rationale="", is_url_param=True,
+           form_index=0, custom_payloads={})]) for url in rewritten}
+    asyncio.run(monitor.emit_plan_review(engine._serialize_plans(plans)))
+    shown = [page["url"] for page in monitor.pending_interactive["data"]["plans"]]
+    engine._apply_plan_edits(plans, {shown[1]: {"q": {"skip": True}}})
+    assert [plan.fields[0].risk_score for plan in plans.values()] == [9, 0]
+
+
+def test_review_names_are_append_only_and_ambiguous_manual_payload_is_rejected():
+    a, b, c = (f"http://app.test/x?t={value}" for value in ("AaaaSec1", "BbbbSec2", "CcccSec3"))
+    monitor = _restored_monitor("\n".join((a, b, c)))
+    engine = ScanEngine.__new__(ScanEngine)
+    engine.monitor = monitor
+    engine.visited_urls = set()
+    first = engine._review_url_table([a])
+    second = engine._review_url_table([a, b])
+    third = engine._review_url_table([c, b])
+    (name_a,), name_b = first, [n for n, url in second.items() if url == b][0]
+    assert second[name_a] == a and third[name_b] == b and len(engine._review_urls) == 3
+    assert [url for _name, url in engine._review_urls.items()] == [a, b, c]
+    # 番号の無い表示は A の名前でもあるが、B も同じ表示になるので推測しない
+    assert engine._real_url(name_a) is None
+    assert engine._real_url(name_b) == b
+
+    sent, statuses = [], []
+    engine.controller = NS(_active=True)
+
+    async def status(message, *_args):
+        statuses.append(message)
+
+    async def listen():
+        task = asyncio.create_task(engine._manual_payload_listener())
+        while not monitor.manual_payload_queue.empty():
+            await asyncio.sleep(0.01)
+        engine.controller._active = False  # 取り出した 1 件を処理し終えたら抜ける
+        await asyncio.wait_for(task, timeout=5)
+
+    async def scan_field(*args, **_kwargs):
+        sent.append(args)
+
+    monitor.emit_status = status
+    engine.scanners = {"xss": NS(scan_field=scan_field)}
+    monitor.manual_payload_queue.put_nowait({"url": name_a, "field": "q", "payload": "p"})
+    asyncio.run(listen())
+    assert not sent and ["一意に決まりません" in message for message in statuses] == [True]
+
+
+def test_auto_config_restores_the_shown_base_url(monkeypatch):
+    real = "http://luser:LlmPw777@llm.test/v1?api-version=VerSecret1"
+    monitor = MonitorServer()
+    monitor.default_scan_cfg = {"openai_base_url": real}
+    client = TestClient(monitor.app)
+    shown = client.get("/api/config/defaults").json()["openai_base_url"]
+    used = []
+
+    async def generate(gen, _description):
+        used.append(gen.openai_base_url)
+        raise RuntimeError(f"cannot reach {gen.openai_base_url}")
+
+    monkeypatch.setattr("wscan.auto_config.generate_from_description", generate)
+
+    def post(base):
+        return client.post("/api/auto-config", headers={"origin": "http://testserver"}, json={
+            "description": "d", "llm_config": {"provider": "openai_compatible", "openai_base_url": base}})
+
+    response = post(shown)
+    assert used == [real]
+    assert "LlmPw777" not in response.text and "VerSecret1" not in response.text
+    response = post(shown.replace("llm.test", "other.test"))
+    assert response.status_code == 400 and len(used) == 1
+
+
+def test_observation_status_values_can_be_posted_back():
+    excludes = ["http://app.test/logout?act=1", "http://app.test/logout?act=2", "http://app.test/a@b"]
+    monitor = MonitorServer()
+    monitor.observation_pipeline.configure(ObservationConfig.from_mapping(
+        {"target_urls": ["http://u:TgtPw555@app.test/"], "exclude_urls": excludes}))
+    client = TestClient(monitor.app)
+    headers = {"origin": "http://testserver"}
+
+    def current():
+        config = monitor.observation_pipeline.config
+        return list(config.target_urls), list(config.exclude_urls)
+
+    before = current()
+    status = client.get("/api/v1/observation/status").json()["config"]
+    response = client.post("/api/v1/observation/config", headers=headers, json=status)
+    assert response.status_code == 200, response.text
+    assert current() == before
+    response = client.post("/api/v1/observation/config", headers=headers,
+                           json={"exclude_urls": ["http://app.test/other?__redacted__"]})
+    assert response.status_code == 400 and current() == before
+
+
+class _StoredServer:
+    def __init__(self, directory, default):
+        self.directory, self.default_scan_cfg = directory, default
+
+    def _scan_dir(self, _scan_id):
+        return self.directory
+
+    def _list_context_chat_scopes(self):
+        return [{"scan_id": "s1", "assessment_id": "a1", "target": "http://app.test/"}]
+
+
+@pytest.mark.parametrize("default", [
+    "http://app.test/logout?act=1",      # 保存時のまま
+    "http://app.test/logout?act=2",      # 保存後に既定が変わった
+    "",                                  # 既定から消えた
+])
+def test_stored_masked_excludes_never_widen_the_exploration_scope(tmp_path, default):
+    submitted = redact_config_urls({"url": "http://app.test/", "exclude_urls": "http://app.test/logout?act=1"})
+    (tmp_path / "scan_config.json").write_text(json.dumps({"config": submitted}), encoding="utf-8")
+    server = _StoredServer(tmp_path, {"exclude_urls": default})
+    policy, _fingerprint = _resolve_server_scope_policy(server, "a1")
+    assert evaluate_scope("http://app.test/logout?act=1", policy).reason == "excluded_url"
+    assert evaluate_scope("http://app.test/home", policy).allowed
+    migrated, _ref = _load_migration_source_config(server, "a1", "scan:s1")
+    assert "http://app.test/logout" in migrated["exclude_urls"].split("\n")
+    assert "__redacted__" not in migrated["exclude_urls"]
+
+
+def test_stored_exclude_without_a_known_range_refuses_exploration(tmp_path):
+    real = "http://app.test/logout?mail=a@b"
+    submitted = redact_config_urls({"url": "http://app.test/", "exclude_urls": real, "target_urls": real})
+    (tmp_path / "scan_config.json").write_text(json.dumps({"config": submitted}), encoding="utf-8")
+    server = _StoredServer(tmp_path, {"exclude_urls": real, "target_urls": "http://other.test/?u=a@b"})
+    assert _resolve_server_scope_policy(server, "a1") == (None, "")
+    migrated, _ref = _load_migration_source_config(server, "a1", "scan:s1")
+    # 全体が伏字の対象は、変わった既定の別ホストへ戻さない
+    assert not migrated["target_urls"]
+
+
+@pytest.mark.parametrize("targets", [
+    "http://only.test/, evil.test/x?t=Sec2",
+    "http://only.test/,evil.test/x?t=Sec2",
+    "http://only.test/?a=1, evil.test/x?t=Sec2",
+])
+def test_scope_error_names_the_offending_host_without_a_scheme(targets):
+    monitor = MonitorServer()
+    monitor.allowed_target_hosts = ["only.test"]
+    error = monitor._config_scope_error({"target_urls": targets})
+    assert "evil.test" in error and "Sec2" not in error
+
+
+def test_unrestorable_stored_target_is_not_explored(tmp_path):
+    submitted = redact_config_urls({"url": "http://app.test/", "target_urls": "http://app.test/x?k=StoredSec1"})
+    (tmp_path / "scan_config.json").write_text(json.dumps({"config": submitted}), encoding="utf-8")
+    policy, _fingerprint = _resolve_server_scope_policy(_StoredServer(tmp_path, {}), "a1")
+    assert policy.target_urls == ("http://app.test/",)

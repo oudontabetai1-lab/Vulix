@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from urllib.parse import unquote_plus, urlparse, urlsplit
+from urllib.parse import quote, quote_plus, unquote, unquote_plus, urlparse, urlsplit
 
 # 既定ポート。``http://h:80`` と ``http://h`` を同一 origin として扱うために補完する。
 # ws/wss を含めないのは header_scope 由来の既存挙動（明示ポートをそのまま残す）を保つため。
@@ -813,29 +813,69 @@ def restore_config_urls(cfg: dict, configured: dict) -> dict:
     return out
 
 
-def restored_url_masks(submitted: dict, resolved: dict) -> tuple:
-    """実値へ戻した URL を出力から消すための ``(実値, 表示形)``。長い順。
+# 値の続きがある場合は別の値（``?next=/`` と ``?next=/home``）なので置換しない。
+_MASK_END = r"(?![A-Za-z0-9_\-/%=+~])"
+_RE_PCT = re.compile(r"%[0-9A-Fa-f]{2}")
+# これより短い引数値は、そこで終わるときだけ伏せる（``page=1`` で ``page=12`` を壊さない）。
+_MASK_PREFIX_MIN = 4
 
-    URL 全体に加え、``userinfo@``・``?query``・``#fragment`` の形で現れても伏せる。
+
+def _encoded_forms(text: str) -> list:
+    """引数の名前・値が出力に現れ得る形（生・デコード後・エンコード。二重エンコードは扱わない）。長い順。"""
+    decoded = {text, unquote(text), unquote_plus(text)}
+    forms = decoded | {f for d in decoded for f in (quote(d), quote(d, safe=""), quote_plus(d))}
+    for case in (str.upper, str.lower):
+        forms |= {_RE_PCT.sub(lambda m: case(m[0]), f) for f in list(forms)}
+    return sorted(forms - {""}, key=len, reverse=True)
+
+
+def _url_params(tail: str):
+    """``?query#fragment`` の値のある引数を ``(name, value)`` で返す。"""
+    query, _, fragment = tail.partition("#")
+    for part in (query[1:], fragment):
+        # 値に未エンコードの ``;`` ``?`` がある形も残すため、``&`` だけで分けた組も使う。
+        for piece in {*part.split("&"), *re.split(r"[?&;]", part)}:
+            name, _, value = piece.partition("=")
+            if value:
+                yield name, value
+
+
+def restored_url_masks(submitted: dict, resolved: dict) -> tuple:
+    """実値へ戻した URL を出力から消すための ``(正規表現, 置換関数)``。適用順。
+
+    URL 全体・``userinfo@``・``?query``・``#fragment`` を長い順に当て、続けて引数 1 個ずつ
+    （``name=value``）を当てる。引数単位は、他の引数や順序を書き換えた URL のため。
     裸の値は無関係な path や語まで壊すので置換しない（単独で現れる値は消せない）。
     """
     masks: dict = {}
+    params: set = set()
     for key in CONFIG_URL_KEYS:
         sent = set(_config_url_lines((submitted or {}).get(key)))
         for url in _config_url_lines((resolved or {}).get(key)):
             if not url or url in sent:
                 continue
-            masks[url] = redact_config_url(url)
             parts = split_config_url(url)
-            if parts:
-                tail, userinfo = parts[3], parts[4]
-                query, _, fragment = tail.partition("#")
-                if userinfo:
-                    masks.setdefault(userinfo, f"{CONFIG_REDACTED}@")
-                for part in (query, f"#{fragment}"):
-                    if len(part) > 1:
-                        masks.setdefault(part, part[0] + CONFIG_REDACTED)
-    return tuple(sorted(masks.items(), key=lambda item: len(item[0]), reverse=True))
+            tail, userinfo = (parts[3], parts[4]) if parts else ("", "")
+            last = re.split(r"[?&;#]", tail)[-1].partition("=")
+            short = bool(last[1]) and len(unquote_plus(last[2])) < _MASK_PREFIX_MIN
+            masks[url] = (re.escape(url) + (_MASK_END if short else ""), redact_config_url(url))
+            query, _, fragment = tail.partition("#")
+            if userinfo:
+                masks.setdefault(userinfo, (r"(?<![A-Za-z0-9._%+-])" + re.escape(userinfo),
+                                            f"{CONFIG_REDACTED}@"))
+            for part in (query, f"#{fragment}"):
+                if len(part) > 1:
+                    masks.setdefault(part, (re.escape(part) + _MASK_END, part[0] + CONFIG_REDACTED))
+            params.update(_url_params(tail))
+    out = [(re.compile(pattern), lambda _m, shown=shown: shown)
+           for _raw, (pattern, shown) in sorted(masks.items(), key=lambda i: len(i[0]), reverse=True)]
+    for name, value in sorted(params, key=lambda p: (len(p[1]), p), reverse=True):
+        names = "|".join(map(re.escape, _encoded_forms(name)))
+        values = "|".join(map(re.escape, _encoded_forms(value)))
+        end = _MASK_END if len(unquote_plus(value)) < _MASK_PREFIX_MIN else ""
+        out.append((re.compile(rf"(?<![^?&;#])((?:{names})=)(?:{values}){end}"),
+                    lambda m: m[1] + CONFIG_REDACTED))
+    return tuple(out)
 
 
 def apply_url_masks(value, masks: tuple):
@@ -847,15 +887,40 @@ def apply_url_masks(value, masks: tuple):
     if isinstance(value, (list, tuple)):
         return [apply_url_masks(v, masks) for v in value]
     if isinstance(value, str):
-        for raw, shown in masks:
-            if raw[0] in "?#":
-                # 値の続きがある場合は別の値（``?next=/`` と ``?next=/home``）なので置換しない。
-                value = re.sub(re.escape(raw) + r"(?![A-Za-z0-9_\-/%=+~])", lambda _m: shown, value)
-            elif raw.endswith("@"):
-                value = re.sub(r"(?<![A-Za-z0-9._%+-])" + re.escape(raw), lambda _m: shown, value)
-            else:
-                value = value.replace(raw, shown)
+        for pattern, replace in masks:
+            value = pattern.sub(replace, value)
     return value
+
+
+def _config_url_range(line: str) -> str:
+    """伏せた行が指していた範囲（userinfo・query・fragment を落とした URL）。分からなければ行のまま。"""
+    parts = None if _RE_CONFIG_MARK.fullmatch(line) else split_config_url(line)
+    if parts is None:
+        return line
+    scheme, host, path = parts[:3]
+    # ``*`` を含む除外は URL 全体との glob 照合なので、落とした query の分を足す。
+    return scheme + host + path + ("*" if "*" in path and not path.endswith("*") else "")
+
+
+def restore_stored_config_urls(stored: dict, configured: dict) -> dict:
+    """保存済みスキャン設定の伏字を戻す。対象を広げる側には倒さない。
+
+    サーバー既定が保存後に変わると、伏せた行は別の値へ戻るか戻らない。そのため除外は伏せる前の
+    範囲も残し（範囲が分からない行は伏字のまま残すので、呼び出し側は使わない）、全体が伏字の
+    対象行はホストが変わり得るので捨てる。
+    """
+    stored = dict(stored or {})
+    for key in ("target_urls", "access_urls"):
+        if stored.get(key):
+            lines = [u for u in _config_url_lines(stored[key]) if not _RE_CONFIG_MARK.fullmatch(u)]
+            stored[key] = "\n".join(lines) if isinstance(stored[key], str) else lines
+    out = restore_config_urls(stored, configured)
+    marked = [u for u in _config_url_lines(stored.get("exclude_urls")) if has_config_mark(u)]
+    if marked:
+        lines = [u for u in _config_url_lines(out["exclude_urls"]) if u and not has_config_mark(u)]
+        lines += [_config_url_range(u) for u in marked]
+        out["exclude_urls"] = "\n".join(lines) if isinstance(stored["exclude_urls"], str) else lines
+    return out
 
 
 def has_config_mark(text) -> bool:
@@ -863,9 +928,13 @@ def has_config_mark(text) -> bool:
     return bool(_RE_CONFIG_MARK.search(unquote_plus(str(text))))
 
 
-def numbered_shown_urls(urls, shown_url) -> dict:
-    """``{表示形: 実 URL}``。表示が同じになる別の URL は番号で区別する。"""
-    table: dict = {}
+def numbered_shown_urls(urls, shown_url, table: dict = None) -> dict:
+    """*urls* の ``{表示形: 実 URL}``。表示が同じになる別の URL は番号で区別する。
+
+    *table* は割り当て済みの対応で、追記だけする（一度使った表示名を別の URL に付け替えない）。
+    """
+    table = {} if table is None else table
+    names: dict = {}
     for url in urls:
         shown = key = shown_url(url)
         number = 1
@@ -873,5 +942,5 @@ def numbered_shown_urls(urls, shown_url) -> dict:
             number += 1
             key = (shown.replace(CONFIG_REDACTED, f"__redacted{number}__")
                    if CONFIG_REDACTED in shown else f"{shown}#__redacted{number}__")
-        table[key] = url
-    return table
+        table[key] = names[key] = url
+    return names

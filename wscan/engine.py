@@ -5909,19 +5909,26 @@ class ScanEngine:
 
     def _review_url_table(self, urls) -> dict:
         """レビュー画面へ配る ``{表示形: 実 URL}``。戻りの引き当て用にも覚えておく。"""
-        table = url_scope.numbered_shown_urls(urls, self._shown_url)
-        self._review_urls = {**getattr(self, "_review_urls", {}), **table}
-        return table
+        if not hasattr(self, "_review_urls"):
+            self._review_urls = {}
+        return url_scope.numbered_shown_urls(urls, self._shown_url, self._review_urls)
 
     def _real_url(self, url: str) -> Optional[str]:
-        """画面から戻った URL を実 URL にする。対応が決まらない伏字入りは ``None``。"""
+        """画面から戻った URL を実 URL にする。対応が決まらない伏字入りは ``None``。
+
+        番号の無い表示は、番号付きの名前を割り当てた後も一覧や検出結果に出る。複数の URL が
+        同じ表示になる場合は、割り当て済みでも推測しない。
+        """
         table = getattr(self, "_review_urls", {})
+        matches = {u for u in (*getattr(self, "visited_urls", ()), *table.values())
+                   if self._shown_url(u) == url}
+        if len(matches) > 1:
+            return None
         if url in table:
             return table[url]
-        matches = {u for u in getattr(self, "visited_urls", ()) if self._shown_url(u) == url}
-        if len(matches) == 1:
+        if matches:
             return matches.pop()
-        return None if matches or url_scope.has_config_mark(url) else url
+        return None if url_scope.has_config_mark(url) else url
 
     def _real_flow(self, flow):
         """シナリオの移動先を実 URL にする。引き当てられない伏字があれば ``None``。"""
@@ -10142,7 +10149,10 @@ class ScanEngine:
                 continue
             url = self._real_url(url)
             if url is None:
-                console.print("  [yellow][U-3 Manual] 伏字の URL にはアクセスしません[/yellow]")
+                reason = ("手動ペイロードを送りませんでした: 伏字の URL がどのページか一意に決まりません。"
+                          "レビュー画面の番号付き URL か、伏せる部分の無い URL を指定してください。")
+                console.print(f"  [yellow][U-3 Manual] {reason}[/yellow]")
+                await self.monitor.emit_status(reason, "running")
                 continue
             console.print(
                 f"  [bold cyan][U-3 Manual][/bold cyan] "

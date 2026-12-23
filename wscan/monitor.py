@@ -720,15 +720,21 @@ class MonitorServer:
             v = config.get(key)
             if isinstance(v, str):
                 for line in v.splitlines():
-                    # カンマは URL の一部にもなる。次が scheme の所だけを URL の区切りとみなす。
-                    for segment in re.split(r",(?=\s*[A-Za-z][A-Za-z0-9+.-]*://)", line):
+                    # カンマは URL の一部にもなる。次が scheme の所と、userinfo が無い行の
+                    # 「カンマ＋空白」（URL に生の空白は入らない）だけを URL の区切りとみなす。
+                    split_at = r",(?=\s*[A-Za-z][A-Za-z0-9+.-]*://)" + ("" if "@" in line else r"|,(?=\s)")
+                    for segment in re.split(split_at, line):
                         form = redact_config_url(segment)
-                        # 伏せる部分が無ければ違反した値のホストを、あれば区切り全体の表示形を使う。
-                        plain = form == segment and "@" not in segment
-                        for u in (part.strip() for part in segment.split(",")):
+                        # ``?`` ``#`` より前から始まる値はその値のホストを示す。後ろや ``@`` を含む
+                        # 区切りは秘密の一部かもしれないので、区切り全体の表示形を使う。
+                        public = "" if "@" in segment else re.split(r"[?#]", segment)[0]
+                        start = 0
+                        for part in segment.split(","):
+                            u = part.strip()
                             if u:
                                 urls.append(u)
-                                shown[u] = redact_config_url(u) if plain else form
+                                shown[u] = redact_config_url(u) if start < len(public) else form
+                            start += len(part) + 1
             else:
                 urls += _url_list_values(v)
         if config.get("login_url"):
@@ -1810,8 +1816,13 @@ class MonitorServer:
 
             cfg = dict(self.llm_cfg or {})
             body_cfg = body.get("llm_config") or {}
+            masks: tuple = ()
             if isinstance(body_cfg, dict):
-                cfg.update(body_cfg)
+                resolved, url_err = self._resolve_config_urls(body_cfg)
+                if url_err:
+                    return JSONResponse({"error": url_err, "reason_code": "redacted_url"}, status_code=400)
+                masks = restored_url_masks(body_cfg, resolved)
+                cfg.update(resolved)
             if not cfg or cfg.get("provider", "none") == "none":
                 return JSONResponse(
                     {"error": "LLMが設定されていません。LLM設定タブでプロバイダーを選択してください。"},
@@ -1829,9 +1840,9 @@ class MonitorServer:
                         {"error": "LLMが応答しませんでした。APIキーとプロバイダー設定を確認してください。"},
                         status_code=500,
                     )
-                return JSONResponse(result)
+                return JSONResponse(apply_url_masks(result, masks))
             except Exception as exc:
-                return JSONResponse({"error": str(exc)}, status_code=500)
+                return JSONResponse({"error": apply_url_masks(str(exc), masks)}, status_code=500)
 
         # ── D: CI/CD REST API ─────────────────────────────────────────────────
 
@@ -2144,6 +2155,17 @@ class MonitorServer:
                 return JSONResponse({"error": "JSON object required"}, status_code=400)
             from wscan.passive_observation import ObservationConfig
             pipeline = self._select_observation_pipeline(body, configuring=True)
+            # status が返す伏せた URL を送り返した場合は、今の設定の実値へ戻す。
+            current = {k: list(getattr(pipeline.config, k))
+                       for k in ("target_urls", "access_urls", "exclude_urls")}
+            sent = restore_config_urls({k: body[k] for k in current if k in body}, current)
+            keys = unrestored_config_url_keys(sent)
+            if keys:
+                return JSONResponse({
+                    "error": f"URL に伏字 __redacted__ が残り、今の観測設定と一意に対応しません（{', '.join(keys)}）。",
+                    "reason_code": "redacted_url",
+                }, status_code=400)
+            body = {**body, **sent}
             merged = pipeline.config.to_public_dict()
             # 既存スコープの元 URL を保持しつつ差分適用
             merged["target_urls"] = list(pipeline.config.target_urls)
