@@ -141,6 +141,21 @@ def test_console_print_logging_and_split_writes_are_masked(capsys):
     assert not _leaks(record.getMessage())
 
 
+def test_tracebacks_are_masked_even_after_the_scope_has_ended(capsys):
+    try:
+        with output_masks.scope(URLS):
+            try:
+                raise ValueError(f"cannot reach {TARGET}")
+            except ValueError:
+                record = logging.getLogger("t").makeRecord("t", 40, "f", 1, "failed", (), sys.exc_info())
+                assert not _leaks(logging.Formatter().format(record))
+                raise
+    except ValueError as exc:
+        sys.excepthook(type(exc), exc, exc.__traceback__)
+    err = capsys.readouterr().err
+    assert "cannot reach" in err and not _leaks(err)
+
+
 def test_engine_run_masks_without_a_monitor(tmp_path, capsys):
     engine = ScanEngine.__new__(ScanEngine)
     engine.output_dir, engine._mask_urls = tmp_path, URLS

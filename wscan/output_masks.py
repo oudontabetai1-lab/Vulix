@@ -21,6 +21,7 @@ import re
 import secrets
 import sys
 import time
+import traceback
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -274,6 +275,11 @@ def scope(urls: dict, *, restored=frozenset()):
         _hook_console()
         try:
             yield
+        except BaseException as exc:
+            # 捕捉されずに抜けた例外は範囲の外で表示されるので、規則を持たせる。
+            current = _SESSION.get()
+            exc._wscan_mask_rules = current.rules + getattr(exc, "_wscan_mask_rules", ())
+            raise
         finally:
             current = _SESSION.get()
             try:
@@ -353,9 +359,21 @@ def _patch_once() -> None:
             masked = mask(message)
             if masked != message:
                 record.msg, record.args = masked, None
+            if record.exc_info:  # Formatter は exc_text があればそれを使う
+                record.exc_text = mask("".join(traceback.format_exception(*record.exc_info)).rstrip())
         return record
 
     logging.setLogRecordFactory(masked_factory)
+    excepthook = sys.excepthook
+
+    def masked_excepthook(kind, value, tb):
+        rules = getattr(value, "_wscan_mask_rules", ())
+        if not rules:
+            return excepthook(kind, value, tb)
+        sys.stderr.write(url_scope.apply_url_masks(
+            "".join(traceback.format_exception(kind, value, tb)), rules))
+
+    sys.excepthook = masked_excepthook
 
 
 def _hook_console() -> None:

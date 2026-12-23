@@ -10,6 +10,7 @@ Usage:
   python main.py scan <url> --depth 3 --headless --llm ollama
 """
 import asyncio
+import contextlib
 import argparse
 import json
 import os
@@ -4042,7 +4043,7 @@ async def run_serve(args):
     config = uvicorn.Config(app=monitor.app, host=host, port=port, log_level="error")
     server = uvicorn.Server(config)
 
-    async def run_one_scan(cfg):
+    async def run_masked_scan(cfg):
         """1 件のスキャンを、設定 URL の秘密を console と成果物から伏せて実行する。"""
         from wscan import output_masks
         from wscan.url_scope import restore_config_urls
@@ -4050,9 +4051,9 @@ async def run_serve(args):
         resolved = restore_config_urls(cfg, monitor.default_scan_cfg)
         with output_masks.scope(_mask_urls_from(resolved),
                                 restored=output_masks.restored_urls(cfg, resolved)):
-            return await _run_one_scan(cfg)
+            return await run_one_scan(cfg)
 
-    async def _run_one_scan(cfg):
+    async def run_one_scan(cfg):
         """Run a single scan for one submitted config and return when done.
 
         Unlike the legacy one-shot flow, this never shuts the server down —
@@ -4800,7 +4801,7 @@ async def run_serve(args):
                     # 「次のスキャンへ進む」を必ず保証する。
                     hard_timeout = monitor.scan_max_seconds + 60
                     try:
-                        await asyncio.wait_for(run_one_scan(cfg), timeout=hard_timeout)
+                        await asyncio.wait_for(run_masked_scan(cfg), timeout=hard_timeout)
                     except asyncio.TimeoutError:
                         timeout_reason = (
                             f"watchdog: スキャンが上限＋猶予({hard_timeout:.0f}秒)を"
@@ -4818,7 +4819,7 @@ async def run_serve(args):
                         except Exception:
                             pass
                 else:
-                    await run_one_scan(cfg)
+                    await run_masked_scan(cfg)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -5348,13 +5349,28 @@ def main():
     configure_console()
     _install_sigterm_sasori_cleanup()
     args = parse_args()
-    if args.command in {"scan", "replay", "agent", "triage", "batch"}:
-        from wscan import output_masks
+    try:
         # スキャン後の表示（終了理由など）も含め、コマンド全体で設定 URL の秘密を伏せる。
-        with output_masks.scope(_mask_urls_from(vars(args))):
+        with _cli_mask_scope(args):
             _dispatch(args)
-    else:
-        _dispatch(args)
+    except KeyboardInterrupt:
+        print("\nInterrupted.")
+        status = getattr(args, "_scan_terminal_status", None)
+        if status:
+            from wscan.terminal_outcome import terminal_outcome
+            code = terminal_outcome(status)["exit_code"]
+            if code:
+                sys.exit(code)
+        sys.exit(0)
+
+
+def _cli_mask_scope(args):
+    """成果物か console に URL を出すコマンドの間だけ有効な、伏せ字の範囲。"""
+    if args.command not in {"scan", "replay", "agent", "triage", "batch"}:
+        return contextlib.nullcontext()
+    from wscan import output_masks
+
+    return output_masks.scope(_mask_urls_from(vars(args)))
 
 
 def _mask_urls_from(cfg: dict) -> dict:
@@ -5378,47 +5394,37 @@ def _mask_urls_from(cfg: dict) -> dict:
 
 
 def _dispatch(args):
-    try:
-        if args.command == "setup":
-            asyncio.run(run_setup(args))
-        elif args.command == "triage":
-            asyncio.run(run_triage(args))
-        elif args.command == "serve":
-            asyncio.run(run_serve(args))
-        elif args.command == "manual-crawl":
-            asyncio.run(run_manual_crawl(args))
-        elif args.command == "agent":
-            agent_result = asyncio.run(run_agent(args))
-            agent_exit_code = _agent_exit_code(agent_result)
-            if agent_exit_code:
-                sys.exit(agent_exit_code)
-        elif args.command == "record":
-            asyncio.run(run_record(args))
-        elif args.command == "batch":
-            batch_results = asyncio.run(run_batch(args))
-            batch_exit = _batch_exit_code(batch_results)
-            if batch_exit:
-                sys.exit(batch_exit)
-        elif args.command == "import-payloads":
-            run_import_payloads(args)
-        elif args.command == "capability-matrix":
-            run_capability_matrix(args)
-        elif args.command in {"checks", "check"}:
-            run_check_catalog(args)
-        else:
-            scan_status = asyncio.run(run_scan(args))
-            scan_exit = _scan_exit_code(scan_status) if scan_status else 0
-            if scan_exit:
-                sys.exit(scan_exit)
-    except KeyboardInterrupt:
-        print("\nInterrupted.")
-        status = getattr(args, "_scan_terminal_status", None)
-        if status:
-            from wscan.terminal_outcome import terminal_outcome
-            code = terminal_outcome(status)["exit_code"]
-            if code:
-                sys.exit(code)
-        sys.exit(0)
+    if args.command == "setup":
+        asyncio.run(run_setup(args))
+    elif args.command == "triage":
+        asyncio.run(run_triage(args))
+    elif args.command == "serve":
+        asyncio.run(run_serve(args))
+    elif args.command == "manual-crawl":
+        asyncio.run(run_manual_crawl(args))
+    elif args.command == "agent":
+        agent_result = asyncio.run(run_agent(args))
+        agent_exit_code = _agent_exit_code(agent_result)
+        if agent_exit_code:
+            sys.exit(agent_exit_code)
+    elif args.command == "record":
+        asyncio.run(run_record(args))
+    elif args.command == "batch":
+        batch_results = asyncio.run(run_batch(args))
+        batch_exit = _batch_exit_code(batch_results)
+        if batch_exit:
+            sys.exit(batch_exit)
+    elif args.command == "import-payloads":
+        run_import_payloads(args)
+    elif args.command == "capability-matrix":
+        run_capability_matrix(args)
+    elif args.command in {"checks", "check"}:
+        run_check_catalog(args)
+    else:
+        scan_status = asyncio.run(run_scan(args))
+        scan_exit = _scan_exit_code(scan_status) if scan_status else 0
+        if scan_exit:
+            sys.exit(scan_exit)
 
 
 if __name__ == "__main__":
