@@ -53,7 +53,7 @@ _UPLOAD_DIR_MAX_BYTES = 200 * 1024 * 1024
 _UPLOAD_MAX_AGE_SECONDS = 7 * 24 * 3600
 _UPLOAD_ALLOWED_EXT = {
     ".crt", ".pem", ".cer", ".key", ".p12", ".pfx", ".yaml", ".yml",
-    ".json", ".txt", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif",
+    ".json", ".xml", ".har", ".txt", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif",
 }
 # OUTPUT_BASE 直下だが「スキャン成果物」ではない予約ディレクトリ。scan_id として
 # 解決させず、artifact 配信/削除ルートから隔離する（アップロードした秘匿ファイル保護）。

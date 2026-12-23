@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import wscan.monitor as monitor_mod
 from wscan.monitor import MonitorServer, target_in_scope
+from wscan.request_paths import resolve_request_path
 from fastapi.testclient import TestClient
 
 
@@ -197,6 +198,31 @@ class UploadEndpointTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("許可されない拡張子", response.json()["error"])
         self.assertFalse((self.tmp / "uploads").exists())
+
+    def test_upload_accepts_xml_and_har_proxy_exports(self):
+        for name, content, media in (
+            ("burp.xml", b"<items/>", "application/xml"),
+            ("capture.har", b'{"log": {"entries": []}}', "application/json"),
+        ):
+            response = self.client.post(
+                "/api/v1/upload",
+                files={"file": (name, content, media)},
+                headers=self.auth,
+            )
+            self.assertEqual(response.status_code, 200, name)
+            uploaded = response.json()["path"]
+            resolved = resolve_request_path(
+                "proxy_export_file", uploaded, base=monitor_mod.OUTPUT_BASE
+            )
+            self.assertEqual(Path(resolved).resolve(), Path(uploaded).resolve())
+
+        denied = self.client.post(
+            "/api/v1/upload",
+            files={"file": ("page.html", b"<html></html>", "text/html")},
+            headers=self.auth,
+        )
+        self.assertEqual(denied.status_code, 400)
+        self.assertIn("許可されない拡張子", denied.json()["error"])
 
     def test_upload_rejects_over_8mb(self):
         files = {

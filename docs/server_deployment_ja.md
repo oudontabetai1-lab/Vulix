@@ -301,8 +301,8 @@ export WSCAN_ALLOWED_WS_ORIGINS="http://scanner.internal:8765" # または許可
   パスを直して保存し直してください。
 
 移行するには、ファイルをアップロードする（または `output/` の中へ置く）か、CLI / 設定ファイルで
-指定してください。アップロードできる拡張子に `.xml` / `.har` は含まれないため、その形式の
-Proxy エクスポートは `output/` の中へ置くか、CLI の `--proxy-export` を使ってください。
+指定してください。Proxy エクスポートは `.json` / `.xml` / `.har` をアップロードするか、`output/` の
+中へ置くか、CLI の `--proxy-export` を使ってください。
 
 ---
 
