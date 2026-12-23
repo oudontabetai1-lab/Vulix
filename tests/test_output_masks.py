@@ -384,11 +384,25 @@ def test_two_values_for_one_destination_are_told_apart_by_path_or_stay_masked():
     "http://127.0.0.1:19/ then token=__redacted__",
     "//127.0.0.1:19/?token=__redacted__",
     "<form action='//127.0.0.1:19/submit?token=__redacted__'>",
+    "url(//127.0.0.1:19/?token=__redacted__)",
+    r"{\"next\": \"\/\/127.0.0.1:19\/?token=__redacted__\"}",
+    r"http:\/\/127.0.0.1:19\/?token=__redacted__",
+    "%2F%2F127.0.0.1:19%2F%3Ftoken%3D__redacted__",
+    "&#x2F;&#x2F;127.0.0.1:19/?token=__redacted__",
+    "http://127.0.0.1:9/x?next=//127.0.0.1:19/&token=__redacted__",
+    "Location: //127.0.0.1:19/ token=__redacted__",
 ])
 def test_a_mark_outside_the_configured_destination_stays_masked(text):
     with output_masks.scope({"target_urls": [A, "http://127.0.0.1:9/#DumFrag-A1"]}):
         loaded = output_masks.loads(json.dumps({"url": "http://127.0.0.1:9/", "note": text}))
     assert "Dum" not in loaded["note"] and output_masks.is_unresolved(loaded["note"])
+
+
+def test_a_scheme_relative_action_does_not_borrow_the_page_destination():
+    with output_masks.scope({"target_urls": [A]}):
+        loaded = output_masks.loads(json.dumps(
+            {"url": "http://127.0.0.1:9/", "form": {"action": "//127.0.0.1:19/s", "body": "token=__redacted__"}}))
+    assert output_masks.is_unresolved(loaded["form"]["body"])
 
 
 def test_an_unresolved_mark_is_never_sent(tmp_path):

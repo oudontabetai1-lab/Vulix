@@ -52,6 +52,8 @@ KEPT_RULE = (_RE_KEPT, lambda m: f"__redacted{m[1]}__")
 _RE_SEALED = re.compile(r"__redacted(\d*)__")
 _SEPARATORS = r"[\s\"'<>\\]"
 _RE_URL_START = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)(://|%3[Aa]%2[Ff]%2[Ff])")
+# scheme の無い ``//host``（直前が scheme の ``:`` や path の文字でないもの）。
+_RE_BARE_AUTHORITY = re.compile(r"(?<![:/\w.~\]-])//[\w\[]")
 _RE_NAME_BEFORE = re.compile(r"([^?&;#=\s\"'<>]*)(?:=|%3[Dd])\Z")
 # dict の中で URL の無い文字列は、同じ dict のこれらの URL の接続先を引き継ぐ。
 _CONTEXT_KEYS = ("action", "page_url", "request_url", "target", "target_url", "url")
@@ -216,6 +218,11 @@ def _url_places(text: str):
         yield (start.start(), *_place(start[1], re.split(_SEPARATORS, rest, maxsplit=1)[0]))
 
 
+def _plain(text: str) -> str:
+    """接続先の判定用に、エスケープ（percent・HTML・``\\/``）を解いた形。"""
+    return unquote(html.unescape(text)).replace("\\/", "/").replace("\\", "/")
+
+
 def _value_for(text: str, mark, inherited: frozenset, known: tuple):
     """伏せ字 1 つの元の値。接続先と位置から一意に決まらなければ ``None``。"""
     head = text[max(0, mark.start() - 200):mark.start()]
@@ -230,10 +237,14 @@ def _value_for(text: str, mark, inherited: frozenset, known: tuple):
     before = re.split(_SEPARATORS, text[:mark.start()])[-1]
     word = before + mark[0] + re.split(_SEPARATORS, text[mark.end():], maxsplit=1)[0]
     urls = [url for url in _url_places(word) if url[0] < len(before)]
-    if not urls and re.search(r"(?:\A|=)//", before):
+    plain = _plain(text)
+    if _RE_BARE_AUTHORITY.search(plain):
         return None  # ``//host/…`` は scheme が分からず、ページと別の接続先になり得る。
     # 接続先の違う URL が混ざるときは、どれの引数か決めずに残す。
-    origins = {url[1] for url in urls} or {url[1] for url in _url_places(text)} or inherited
+    # 手前だけを見ると ``scheme://`` で切れる（userinfo の伏せ字）ので、host の無いものは数えない。
+    origins = ({url[1] for url in urls}
+               | {url[1] for url in _url_places(_plain(before)) if not url[1].endswith("://")}
+               or {url[1] for url in _url_places(plain)} or inherited)
     if len(origins) != 1:
         return None
     (origin,) = origins
@@ -253,9 +264,16 @@ def _value_for(text: str, mark, inherited: frozenset, known: tuple):
 
 def _restore(node, inherited: frozenset, known: tuple):
     if isinstance(node, dict):
-        own = frozenset(url[1] for key in _CONTEXT_KEYS if isinstance(node.get(key), str)
-                        for url in list(_url_places(node[key]))[:1])
-        inherited = own or inherited
+        own = set()
+        for key in _CONTEXT_KEYS:
+            value = node.get(key)
+            if not isinstance(value, str):
+                continue
+            if _RE_BARE_AUTHORITY.match(_plain(value)):
+                own.add("//")  # どの設定とも一致しない接続先
+            else:
+                own.update(url[1] for url in list(_url_places(value))[:1])
+        inherited = frozenset(own) or inherited
         return {_restore(k, inherited, known): _restore(v, inherited, known) for k, v in node.items()}
     if isinstance(node, list):
         return [_restore(v, inherited, known) for v in node]
