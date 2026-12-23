@@ -350,9 +350,18 @@ def add_output_dir(path) -> None:
 
 def _sweep_targets(root: Path, started: float) -> list:
     """今回書いたファイル。前からあるファイルが残るディレクトリでは、出力の名前だけにする。"""
-    files = [p for p in root.rglob("*") if p.is_file() and not p.is_symlink()]
-    fresh = [p for p in files if p.stat().st_mtime >= started]
-    if len(fresh) < len(files):
+    fresh, older = [], False
+    for path in root.rglob("*"):
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            if path.stat().st_mtime >= started:
+                fresh.append(path)
+            else:
+                older = True
+        except FileNotFoundError:
+            continue  # 一覧の後に消えた一時ファイル
+    if older:
         # 利用者のファイル（実行中に保存した設定など）は書き換えない。
         fresh = [p for p in fresh if _ARTIFACT.fullmatch(p.relative_to(root).parts[0])]
     return fresh
