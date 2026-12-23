@@ -8,8 +8,12 @@
   秘密らしい名前の引数だけ
 
 規則はスキャンの実行範囲（``scope``）の間だけ有効で、``ContextVar`` に持つので、並行する
-スキャンや次のスキャンには残らない。伏せ字 ``__redacted<n>__`` は値と書き方ごとに違うので、
-``unmask`` で元の文字列に戻せる（resume と前回差分が読み戻すため。ハッシュは残さない）。
+スキャンや次のスキャンには残らない。
+
+resume と前回差分は ``seal`` で書いたファイルを ``loads`` で読み戻す。伏せ字 ``__redacted<n>__`` の
+``n`` は書き方の番号だけで、値は伏せ字が入っている URL の接続先（origin）から選ぶ。設定が変わっても、
+ある接続先の秘密が別の接続先の URL へ入ることはない。一意に決まらない伏せ字は残る。
+ハッシュや値の手がかりはファイルに残さない。
 """
 from __future__ import annotations
 
@@ -39,6 +43,18 @@ _ALWAYS_KEYS = frozenset((
 ))
 # 値の続きがある場合は別の値（``page=1`` と ``page=12``）なので置換しない。
 _SHORT_END = url_scope._MASK_END
+# 値を戻してよい入力元。proxy・LLM・Webhook・許可エンドポイントの値は、読み戻しでは使わない。
+_RESTORABLE_KEYS = frozenset(("target_urls", "access_urls", "exclude_urls", "login_url"))
+# 値を決められなかった伏せ字の memory 上の印（書き出すと元の伏せ字に戻る）。
+_KEEP = str(10 ** 11 + secrets.randbelow(9 * 10 ** 11))
+_RE_KEPT = re.compile(rf"__redacted{_KEEP}(\d*)__")
+KEPT_RULE = (_RE_KEPT, lambda m: f"__redacted{m[1]}__")
+_RE_SEALED = re.compile(r"__redacted(\d*)__")
+_SEPARATORS = r"[\s\"'<>\\]"
+_RE_URL_START = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)(://|%3[Aa]%2[Ff]%2[Ff])")
+_RE_NAME_BEFORE = re.compile(r"([^?&;#=\s\"'<>]*)(?:=|%3[Dd])\Z")
+# dict の中で URL の無い文字列は、同じ dict のこれらの URL の接続先を引き継ぐ。
+_CONTEXT_KEYS = ("action", "page_url", "request_url", "target", "target_url", "url")
 # 再現手順で環境変数の参照にする場所の印。対象が返した ``${VULIX_SECRET_1}`` を展開させないよう、
 # 自分が入れた参照は process ごとに推測できない文字列で見分ける。
 _ENV_KEY = secrets.token_hex(8)
@@ -48,7 +64,7 @@ ENV_TOKEN = re.compile(rf"(__vsec{_ENV_KEY}_(\d+)__)")
 @dataclass(frozen=True)
 class _Session:
     rules: tuple = ()    # (正規表現, 置換関数)。apply_url_masks と同じ形
-    unmask: tuple = ()
+    known: tuple = ()    # 読み戻し用の (種類, 名前の書き方, 値の書き方, 設定された場所)
     env: tuple = ()      # 再現手順用の (正規表現, 置換関数)
     names: tuple = ()    # 環境変数の番号 → 何の値か
     inputs: tuple = ()   # (urls, restored)。入れ子では合わせて番号を振り直す
@@ -99,18 +115,43 @@ def _userinfos(url: str, strict: bool) -> list:
     return [value for value in (userinfo, longer) if value]
 
 
+def _place(scheme: str, rest: str) -> tuple:
+    """``scheme://`` より後ろの ``(origin, path, query の引数)``。"""
+    authority, path, tail = url_scope._RE_CONFIG_URL.match(rest).groups()[1:]
+    scheme = scheme.lower()
+    host = re.split("@|%40", authority)[-1].lower()
+    port = {"http": ":80", "https": ":443", "ws": ":80", "wss": ":443"}.get(scheme, "")
+    params = frozenset(url_scope._url_params(tail.partition("#")[0]))
+    return f"{scheme}://{host.removesuffix(port)}", path or "/", params
+
+
+def _config_place(url: str) -> tuple:
+    """設定 URL の ``(origin, path, 秘密らしくない引数)``。"""
+    userinfo = max(_userinfos(url, False), key=len, default="")
+    if userinfo:
+        url = url.replace(f"{userinfo}@", "", 1)
+    start = re.match(r"(?:([A-Za-z][A-Za-z0-9+.-]*):)?//", url)
+    origin, path, params = (_place(start[1] or "http", url[start.end():]) if start
+                            else _place("http", url))
+    return origin, path, frozenset(
+        p for p in params if not url_scope.is_sensitive_query_key(unquote_plus(p[0])))
+
+
 def _atoms(inputs: tuple) -> list:
-    """``(種類, 名前, 値, 値の番号, 伏せるか)``。番号は伏せるかに依らず安定。"""
+    """``(種類, 名前, 値, 伏せるか, 値を戻してよい場所)``。"""
     found: dict = {}
 
     def add(kind, name, value, selected):
-        key = (kind, name, value)
-        found[key] = found.get(key, False) or selected
+        entry = found.setdefault((kind, name, value), [False, set()])
+        entry[0] = entry[0] or selected
+        if place:
+            entry[1].add(place)
 
     for key, raw, restored in ((k, v, r) for urls, r in inputs for k, v in urls.items()):
         for url in _lines(raw):
             if url_scope.has_config_mark(url):
                 continue
+            place = _config_place(url) if key in _RESTORABLE_KEYS else None
             for userinfo in _userinfos(url, key in _ALWAYS_KEYS):
                 add("userinfo", "", userinfo, True)
             every = key in _ALWAYS_KEYS or url in restored
@@ -123,21 +164,21 @@ def _atoms(inputs: tuple) -> list:
                 # 名前の無い部分（``#token`` 等）は引数単位では消せないので丸ごと扱う。
                 if body and not all("=" in piece for piece in body.split("&")):
                     add("part", lead, body, every)
-    counts: dict = {}
-    atoms = []
-    for kind, name, value in sorted(found):
-        index = counts.get((kind, name), 0)
-        counts[(kind, name)] = index + 1
-        atoms.append((kind, name, value, index, found[(kind, name, value)]))
     # 長い値から当てる（短い値が長い値の一部を先に置き換えないように）。
     order = {"userinfo": 0, "part": 1, "param": 2}
-    return sorted(atoms, key=lambda a: (order[a[0]], -len(a[2])))
+    return sorted(((*key, selected, tuple(places)) for key, (selected, places) in sorted(found.items())),
+                  key=lambda a: (order[a[0]], -len(a[2])))
 
 
 def _build(inputs: tuple) -> tuple:
-    rules, unmask, env, names = [], [], [], []
-    for kind, name, value, index, selected in _atoms(inputs):
+    rules, known, env, names = [], [], [], []
+    for kind, name, value, selected, places in _atoms(inputs):
         forms = _forms(value)
+        # 伏せない値も、前回のスキャンが伏せて保存していれば戻す。
+        if places:
+            known.append((kind, frozenset(_forms(name)), forms, places))
+        if not selected:
+            continue
         alternatives = "|".join(map(re.escape, sorted(forms, key=len, reverse=True)))
         suffix = end = ""
         if kind == "userinfo":
@@ -150,24 +191,74 @@ def _build(inputs: tuple) -> tuple:
             prefix = rf"(?:(?<![^?&;#])|(?<=%3F)|(?<=%26)|(?<=%23)|(?<=u0026))((?:{keys})(?:=|%3[Dd]))"
             if len(unquote_plus(value)) < url_scope._MASK_PREFIX_MIN:
                 end = _SHORT_END
-        markers = []
-        for number, form in enumerate(forms):
-            n = index * 1000 + number
-            marker = f"__redacted{n or ''}__"
-            markers.append(marker)
-            unmask.append((
-                re.compile(prefix + re.escape(marker) + suffix),
-                lambda m, form=form: m[1] + form + (m[2] if m.re.groups > 1 else ""),
-            ))
-        if not selected:
-            continue
+        markers = [f"__redacted{number or ''}__" for number in range(len(forms))]
         pattern = re.compile(f"{prefix}({alternatives}){suffix}{end}")
         rules.append((pattern, lambda m, forms=forms, markers=markers:
                       m[1] + markers[forms.index(m[2])] + (m[3] if m.re.groups > 2 else "")))
         names.append({"userinfo": "userinfo", "part": "query" if name == "?" else "fragment"}.get(kind, name))
         env.append((pattern, lambda m, number=len(names):
                     f"{m[1]}__vsec{_ENV_KEY}_{number}__" + (m[3] if m.re.groups > 2 else "")))
-    return tuple(rules), tuple(unmask), tuple(env), tuple(names)
+    return tuple(rules), tuple(known), tuple(env), tuple(names)
+
+
+def _url_places(text: str):
+    """文字列中の URL の ``(開始位置, origin, path, 引数)``。エンコードされた URL も含む。"""
+    for start in _RE_URL_START.finditer(text):
+        rest = text[start.end():]
+        if start[2] != "://":
+            rest = unquote(rest)
+        yield (start.start(), *_place(start[1], re.split(_SEPARATORS, rest, maxsplit=1)[0]))
+
+
+def _value_for(text: str, mark, inherited: frozenset, known: tuple):
+    """伏せ字 1 つの元の値。接続先と位置から一意に決まらなければ ``None``。"""
+    head = text[max(0, mark.start() - 200):mark.start()]
+    named = _RE_NAME_BEFORE.search(head)
+    if text.startswith(("@", "%40"), mark.end()):
+        kind, name = "userinfo", ""
+    elif named:
+        kind, name = "param", re.split(r"%3F|%26|%23|u0026", named[1], flags=re.IGNORECASE)[-1]
+    else:
+        kind, name = "part", head[-1:]
+    # 伏せ字を含む 1 語の中で始まる URL を優先し、無ければ文字列全体、dict の順に接続先を決める。
+    before = re.split(_SEPARATORS, text[:mark.start()])[-1]
+    word = before + mark[0] + re.split(_SEPARATORS, text[mark.end():], maxsplit=1)[0]
+    urls = [url for url in _url_places(word) if url[0] < len(before)]
+    # 接続先の違う URL が混ざるときは、どれの引数か決めずに残す。
+    origins = {url[1] for url in urls} or {url[1] for url in _url_places(text)} or inherited
+    if len(origins) != 1:
+        return None
+    (origin,) = origins
+    candidates = [(forms, [p for p in places if p[0] == origin])
+                  for k, names, forms, places in known if k == kind and name in names]
+    candidates = [c for c in candidates if c[1]]
+    if urls:
+        _start, _origin, path, params = urls[0]
+        # 同じ接続先に値が複数あれば、path、次に秘密でない引数が合うものに絞る。
+        for fits in (lambda p: p[1] == path, lambda p: p[2] and p[2] <= params):
+            if len(candidates) > 1:
+                candidates = [c for c in candidates if any(map(fits, c[1]))] or candidates
+    number = int(mark[1] or 0)
+    values = {forms[number] for forms, _places in candidates if number < len(forms)}
+    return values.pop() if len(values) == 1 else None
+
+
+def _restore(node, inherited: frozenset, known: tuple):
+    if isinstance(node, dict):
+        own = frozenset(url[1] for key in _CONTEXT_KEYS if isinstance(node.get(key), str)
+                        for url in list(_url_places(node[key]))[:1])
+        inherited = own or inherited
+        return {_restore(k, inherited, known): _restore(v, inherited, known) for k, v in node.items()}
+    if isinstance(node, list):
+        return [_restore(v, inherited, known) for v in node]
+    if not isinstance(node, str) or "__redacted" not in node:
+        return node
+
+    def replace(mark):
+        value = _value_for(node, mark, inherited, known)
+        return f"__redacted{_KEEP}{mark[1]}__" if value is None else value
+
+    return _RE_SEALED.sub(replace, node).replace("__redacted~", "__redacted")
 
 
 def current_rules() -> tuple:
@@ -177,24 +268,35 @@ def current_rules() -> tuple:
 
 def mask(text):
     """文字列から設定 URL の秘密を伏せる。範囲の外・対象が無ければそのまま返す。"""
-    return url_scope.apply_url_masks(text, current_rules()) if isinstance(text, str) else text
+    if not isinstance(text, str):
+        return text
+    return url_scope.apply_url_masks(text, (KEPT_RULE, *current_rules()))
 
 
 def seal(text: str) -> str:
-    """後で ``unmask`` するファイル用の ``mask``。元からある ``__redacted`` を先に退避し、
+    """後で ``loads`` するファイル用の ``mask``。元からある ``__redacted`` を先に退避し、
     対象が返した文字列が秘密へ戻らないようにする。"""
     # 規則の有無に依らず退避する（設定を変えて resume しても、化けないように）。
-    return mask(text.replace("__redacted", "__redacted~"))
+    escaped = text.replace("__redacted", "__redacted~")
+    return mask(escaped.replace(f"__redacted~{_KEEP}", f"__redacted{_KEEP}"))
 
 
-def unmask(text: str) -> str:
-    """``seal`` 済みの文字列を元へ戻す（同じ設定の範囲内だけ。分からない伏せ字は残る）。"""
-    session = _SESSION.get()
+def loads(text: str):
+    """``seal`` 済みの JSON を読み、伏せ字を元の値へ戻す。
+
+    値は、それを設定した接続先（origin）の URL にだけ戻す。接続先や値が一意に決まらない伏せ字は
+    残る（``url_scope.has_config_mark`` が真になるので、その URL へは要求を送らない）。
+    """
+    data = json.loads(text)
     if "__redacted" not in text:
-        return text
-    for pattern, replace in session.unmask if session else ():
-        text = pattern.sub(replace, text)
-    return text.replace("__redacted~", "__redacted")
+        return data
+    session = _SESSION.get()
+    return _restore(data, frozenset(), session.known if session else ())
+
+
+def is_unresolved(value) -> bool:
+    """``loads`` が値を決められなかった伏せ字を含むか（このまま要求を送ってはいけない）。"""
+    return _KEEP in str(value)
 
 
 def placeholders(text: str) -> str:
@@ -205,7 +307,7 @@ def placeholders(text: str) -> str:
 
 def env_refs(text: str) -> str:
     """自分が入れた印だけを、利用者が値を入れる ``${VULIX_SECRET_<n>}`` にする。"""
-    return ENV_TOKEN.sub(lambda m: f"${{VULIX_SECRET_{m[2]}}}", text)
+    return ENV_TOKEN.sub(lambda m: f"${{VULIX_SECRET_{m[2]}}}", _RE_KEPT.sub(r"__redacted\1__", text))
 
 
 def placeholder_name(number: int) -> str:
@@ -266,9 +368,9 @@ def scope(urls: dict, *, restored=frozenset()):
     """
     parent = _SESSION.get()
     inputs = (parent.inputs if parent else ()) + ((urls, frozenset(restored)),)
-    rules, unmask_rules, env, names = _build(inputs)
+    rules, known, env, names = _build(inputs)
     session = _Session(
-        rules, unmask_rules, env, names, inputs,
+        rules, known, env, names, inputs,
         parent.dirs if parent else set(),
         # mtime の分解能ぶんの余裕を引く。
         parent.started if parent else time.time() - 1,

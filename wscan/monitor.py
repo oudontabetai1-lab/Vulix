@@ -662,7 +662,8 @@ class MonitorServer:
 
     def _masked(self, value):
         """画面・API へ返す値の伏せ方。配るコピーだけでなく、保持する状態にも使う。"""
-        return redact_event_data(apply_url_masks(value, self.url_masks + output_masks.current_rules()))
+        return redact_event_data(apply_url_masks(
+            value, self.url_masks + (output_masks.KEPT_RULE, *output_masks.current_rules())))
 
     def shown_url(self, url: str) -> str:
         """実 URL の画面上の表示形。"""

@@ -22,6 +22,7 @@ from wscan import checkpoint as cp
 from wscan import output_masks, url_scope
 from wscan.agent_engine import AgentEngine
 from wscan.engine import ScanEngine
+from wscan.llm_agent_browser import security_probe_allowed
 from wscan.monitor import MonitorServer
 from wscan.reproduction import write_reproduction_package
 from wscan.scanners.base import Finding
@@ -37,12 +38,20 @@ def _leaks(text: str) -> list[str]:
     return [secret for secret in SECRETS if secret in text]
 
 
+def _sealed(data) -> str:
+    return output_masks.seal(json.dumps(data, ensure_ascii=False))
+
+
+def _round_trip(data):
+    return output_masks.loads(_sealed(data))
+
+
 def test_mask_is_reversible_keeps_ordinary_arguments_and_ends_with_the_scope():
     line = f"GET {TARGET} then {URLS['login_url']}"
     with output_masks.scope(URLS):
         masked = output_masks.mask(line)
         assert not _leaks(masked) and "page=1" in masked
-        assert output_masks.unmask(output_masks.seal(line)) == line
+        assert _round_trip([line]) == [line]
     assert output_masks.mask(line) == line
     with pytest.raises(RuntimeError), output_masks.scope(URLS):
         raise RuntimeError("scan failed")
@@ -68,12 +77,12 @@ def test_text_already_containing_a_mark_is_not_restored_to_the_secret():
     """対象サイトが返した ``__redacted__`` が、resume で設定の秘密に化けない。"""
     crafted = f"http://127.0.0.1:9/?token=__redacted__ {TARGET} token=__redacted~__"
     with output_masks.scope(URLS):
-        assert output_masks.unmask(output_masks.seal(crafted)) == crafted
+        assert _round_trip([crafted]) == [crafted]
     # 秘密の無い設定で書いたファイルを、proxy を足した設定で読み戻しても同じ。
     crafted = "http://__redacted__@127.0.0.1:9/"
-    written = output_masks.seal(crafted)
+    written = _sealed([crafted])
     with output_masks.scope({"proxy": "http://u:DumPx-Gg7@127.0.0.1:1"}):
-        assert output_masks.unmask(written) == crafted
+        assert output_masks.loads(written) == [crafted]
 
 
 @pytest.mark.parametrize("userinfo", [
@@ -99,7 +108,7 @@ def test_at_sign_in_a_target_path_stays_readable():
 
 
 def test_checkpoint_on_disk_is_masked_and_resumes_with_the_same_units(tmp_path):
-    unit = cp.unit_key(TARGET, 0, "q", False, "xss")
+    unit = cp.unit_key(TARGET, "q", 0, "xss")
     state = cp.CheckpointState(target_url=TARGET, checks=["xss"], completed_units={unit},
                                reached_urls=[TARGET])
     with output_masks.scope(URLS):
@@ -247,3 +256,101 @@ def test_exploration_says_why_an_unknown_exclusion_blocks_it(tmp_path, monkeypat
     with TestClient(server.app) as client:
         status = client.get("/api/v1/workspace/exploration/status?assessment_id=default").json()
     assert "除外が伏せ字で保存されています" in json.dumps(status, ensure_ascii=False)
+
+
+# ── resume で設定が変わっても、秘密は設定した接続先にしか戻らない ──────────────
+A = "http://zed:DumPw-A1@127.0.0.1:9/a?token=DumTok-A1&page=1"
+B = "http://DumUser-B2:DumPw-B2@127.0.0.1:19/b?token=DumTok-B2#access_token=DumFrag-B2"
+OTHERS = {
+    "proxy": "http://adm:DumPw-Px@127.0.0.1:8",
+    "webhook_url": "http://127.0.0.1:7/h?token=DumTok-0hook",
+    "llm_base_url": ["http://adm:DumPw-0llm@127.0.0.1:6/v1?token=DumTok-0llm"],
+    "allowed_llm_endpoints": ["http://adm:DumPw-0ep@127.0.0.1:5/?token=DumTok-0ep"],
+    "exclude_urls": ["http://adm:DumPw-0ex@127.0.0.1:4/x?token=DumTok-0ex"],
+}
+OWN = {  # origin のポート → そこへ戻ってよい秘密
+    9: ("DumPw-A1", "DumTok-A1", "DumTok-A9"),
+    19: ("DumUser-B2", "DumPw-B2", "DumTok-B2", "DumFrag-B2"),
+}
+
+
+def _rows(*urls):
+    """checkpoint と同じく、URL の無い文字列は dict の ``url`` を手がかりにする。"""
+    return [{"url": url, "request": f"GET /x?{url.partition('?')[2]}",
+             "nested": {"unit": cp.unit_key(url, "q", 0, "xss")}} for url in urls]
+
+
+def _no_foreign_secret(rows):
+    for row in rows:
+        port = 9 if ":9/" in row["url"] else 19
+        text = json.dumps(row)
+        for other_port, secrets_ in OWN.items():
+            if other_port != port:
+                assert not [s for s in secrets_ if s in text], (port, text)
+
+
+@pytest.mark.parametrize("first,second,restored", [
+    pytest.param({"target_urls": [A]}, {"target_urls": [A], **OTHERS}, [True], id="add-other-kinds"),
+    pytest.param({"target_urls": [A], **OTHERS}, {"target_urls": [A]}, [True], id="remove-other-kinds"),
+    pytest.param({"target_urls": [A, B]}, {"target_urls": [B, A]}, [True, True], id="reorder"),
+    pytest.param({"target_urls": [A, B]}, {"target_urls": [A], **OTHERS}, [True, False], id="remove-target"),
+    pytest.param({"target_urls": [A]}, {"target_urls": [B]}, [False], id="replace-target"),
+    pytest.param({"target_urls": [A, B]},
+                 {"target_urls": [A.replace("DumTok-A1", "DumTok-A9"), B]}, [True, True], id="new-value"),
+    pytest.param({"target_urls": [A]}, {}, [False], id="no-config"),
+    pytest.param({"target_urls": [A]}, {"proxy": A, "webhook_url": A}, [False], id="same-url-as-proxy"),
+])
+def test_resume_with_other_urls_never_moves_a_secret_to_another_destination(first, second, restored):
+    originals = _rows(*first["target_urls"])
+    with output_masks.scope(first):
+        written = _sealed(originals)
+    assert "Dum" not in written
+    with output_masks.scope(second):
+        loaded = output_masks.loads(written)
+        _no_foreign_secret(loaded)
+        for row, original, same in zip(loaded, originals, restored):
+            assert output_masks.is_unresolved(row) is not same
+            if same and "DumTok-A9" not in json.dumps(second):
+                assert row == original
+        # 戻せなかった分は、書き直しても同じ伏せ字のまま（次の resume でまた選べる）。
+        if not all(restored):
+            assert "Dum" not in _sealed(loaded)
+
+
+def test_two_values_for_one_destination_are_told_apart_by_path_or_stay_masked():
+    paths = [f"http://127.0.0.1:9/{name}?token=DumTok-{name}" for name in ("a", "b")]
+    crawled = "http://127.0.0.1:9/c?token=DumTok-a"
+    with output_masks.scope({"target_urls": paths}):
+        loaded = _round_trip([*paths, crawled])
+    assert loaded[:2] == paths and output_masks.is_unresolved(loaded[2])
+
+
+@pytest.mark.parametrize("text", [
+    # 別の接続先の URL が 1 語に混ざると、どちらの引数か決めない。
+    "http://127.0.0.1:19/x?next=http://127.0.0.1:9/&token=__redacted__",
+    "http://127.0.0.1:9/x?next=http%3A%2F%2F127.0.0.1%3A19%2F%3Ftoken%3D__redacted__",
+    "http://127.0.0.1:19/?token=__redacted__",
+    "http://__redacted__@127.0.0.1:19/",
+    "http://127.0.0.1:19/#__redacted__",
+    "http://127.0.0.1:19/ then token=__redacted__",
+])
+def test_a_mark_outside_the_configured_destination_stays_masked(text):
+    with output_masks.scope({"target_urls": [A, "http://127.0.0.1:9/#DumFrag-A1"]}):
+        loaded = output_masks.loads(json.dumps({"url": "http://127.0.0.1:9/", "note": text}))
+    assert "Dum" not in loaded["note"] and output_masks.is_unresolved(loaded["note"])
+
+
+def test_an_unresolved_mark_is_never_sent(tmp_path):
+    with output_masks.scope({"target_urls": [A]}):
+        written = _sealed({"url": A})
+    with output_masks.scope({"target_urls": [B]}):
+        url = output_masks.loads(written)["url"]
+        finding = Finding(url=url, field_name="q", check_type="xss", severity="low", payload="p",
+                          evidence="e", request={"method": "GET", "url": url, "headers": {}},
+                          injection_location="url_param")
+        assert ScanEngine._finding_has_unsendable_redaction(finding)
+        assert not security_probe_allowed(url, ["http://127.0.0.1:9/"], [])
+        write_reproduction_package([finding], tmp_path)
+    script = (tmp_path / "reproduce.sh").read_text(encoding="utf-8")
+    assert "curl " not in script and "skipped:" in script
+    assert output_masks._KEEP not in script + (tmp_path / "reproduction.json").read_text(encoding="utf-8")

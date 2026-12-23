@@ -9492,13 +9492,13 @@ class ScanEngine:
         再送元で、provenance 付きは証跡としてのみ使う。マーカーは保存時の label に依らず形で判定する。
         """
         import json as _j
-        if url_scope.has_secret_marker(f.url):
+        if url_scope.has_secret_marker(f.url) or output_masks.is_unresolved((f.url, f.payload)):
             return True
         if f.injection_location:
             return False
         # 再送元は request のほか、検証が読む evidence_details（ws_url 等）にもなりうる
-        return url_scope.has_secret_marker(_j.dumps(
-            [f.request or {}, f.evidence_details or {}], ensure_ascii=False, default=str))
+        dumped = _j.dumps([f.request or {}, f.evidence_details or {}], ensure_ascii=False, default=str)
+        return url_scope.has_secret_marker(dumped) or output_masks.is_unresolved(dumped)
 
     @staticmethod
     def _record_verify_skip(engine, f: Finding, scanner) -> None:

@@ -47,7 +47,9 @@ def write_reproduction_package(
             continue
         lines.extend([
             f"echo {shlex.quote('[%03d] %s %s' % (item['id'], item['check_type'], item['field_name']))}",
-            curl,
+            # 値を戻せなかった伏せ字のままでは送らない（別の接続先の値は入れない）。
+            "echo 'skipped: a redacted value in this request cannot be restored'"
+            if output_masks.is_unresolved(curl) else curl,
             "",
         ])
     script = output_masks.placeholders("\n".join(lines))

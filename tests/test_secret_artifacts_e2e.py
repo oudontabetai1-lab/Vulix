@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import base64
 import html
 import io
 import json
@@ -53,20 +54,30 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
+RECEIVED: list[str] = []  # 対象が受けた要求（行・ヘッダ・本文）
+
+
 class _Target(_Handler):
+    def _record(self, body: str = ""):
+        headers = "".join(f"{name}: {value}\n" for name, value in self.headers.items())
+        basic = self.headers.get("authorization", "").partition("Basic ")[2]
+        RECEIVED.append(f"{self.path}\n{headers}{base64.b64decode(basic).decode()}\n{body}")
+
     def do_GET(self):
+        self._record()
         url = urlsplit(self.path)
         query = parse_qs(url.query)
         if url.path == "/login":
             return self._send(200, '<form method="post"><input name="username">'
                                    '<input name="password" type="password"><button>in</button></form>')
-        error = "<p>You have an error in your SQL syntax</p>" if "'" in query.get("id", [""])[0] else ""
+        error = ("<p>You have an error in your SQL syntax</p>"
+                 if "'" in query.get("id", [""])[0] + query.get("q", [""])[0] else "")
         self._send(200, f"<h1>Shop</h1><p>you searched {query.get('q', [''])[0]}</p>{error}"
                         '<form action="/search"><input name="q"><button>go</button></form>'
                         '<a href="/item?id=2">item</a>')
 
     def do_POST(self):
-        self._body()
+        self._record(self._body().decode("utf-8", "replace"))
         self._send(302, "", extra=[("Location", "/"), ("Set-Cookie", "session=abc123def; Path=/")])
 
 
@@ -188,3 +199,43 @@ def test_scan_console_files_and_read_apis_contain_no_configured_secret(tmp_path,
                 leaks += _leaks(f"zip:{member}", bundle.read(member).decode("utf-8", "replace"))
 
     assert not leaks, "\n".join(leaks[:20])
+
+
+def test_resume_with_changed_urls_sends_no_secret_of_another_destination(tmp_path, ports):
+    require_browser()
+    target, proxy, llm, hook = ports
+    output = tmp_path / "output" / "20261201_000001"
+    env = {**os.environ, "WSCAN_STATE_DIR": str(tmp_path / "state"), "WSCAN_NO_AUTO_OPEN": "1",
+           "PLAYWRIGHT_HTML_OPEN": "never", "WSCAN_LLM_API_KEY": "dummy-key"}
+    command = [
+        sys.executable, str(ROOT / "main.py"), "scan",
+        f"http://op:DumTargetPw-A1@127.0.0.1:{target}/?page=1&token=DumTargetTok-B2",
+        "--no-monitor", "--headless", "--checks", "xss", "sqli", "--depth", "1", "--max-payloads", "2",
+        "--delay", "0",
+    ]
+
+    def run(*args):
+        RECEIVED.clear()
+        done = subprocess.run([*command, *args], capture_output=True, text=True, env=env,
+                              cwd=tmp_path, timeout=600)
+        assert RECEIVED, done.stdout[-3000:]
+        return done
+
+    run("--llm", "none", "--output", str(output))
+    findings = json.loads((output / "checkpoint.json").read_text(encoding="utf-8"))["findings"]
+    # 秘密を含む URL の finding が再検証される（dialog で確定したものは再送されない）。
+    assert any("token=__redacted__" in f["url"] and not f.get("dialog_confirmed") for f in findings), findings
+    # 同じ対象に、別の接続先（proxy・LLM・Webhook）を足して再開する。
+    resumed = run(
+        "--resume", str(output), "--llm", "openai_compatible", "--openai-model", "m",
+        "--llm-base-url", f"http://lu:DumLlmPw-F6@127.0.0.1:{llm}/v1?token=DumLlmQ-G7",
+        "--proxy", f"http://pu:DumProxyPw-E5@127.0.0.1:{proxy}",
+        "--notify-webhook", f"http://hu:DumHookPw-H8@127.0.0.1:{hook}/s?token=DumHookQ-J0",
+    )
+    # 接続先を足しても checkpoint が使え、復元した finding が再検証される。
+    assert "済み単位" in resumed.stdout and "Verification" in resumed.stdout, resumed.stdout[-3000:]
+    received = "\n".join(RECEIVED)
+    foreign = [s for s in SECRETS if not s.startswith("DumTarget") and s in received]
+    assert not foreign, foreign
+    # 対象の秘密は元の場所へ戻り、伏せ字のままの要求は出ていない。
+    assert "token=DumTargetTok-B2" in received and "__redacted" not in received, resumed.stdout[-3000:]

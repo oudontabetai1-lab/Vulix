@@ -807,7 +807,7 @@ def load_checkpoint(path: str | Path) -> Optional[CheckpointState]:
     if not p.exists():
         return None
     try:
-        data = json.loads(output_masks.unmask(p.read_text(encoding="utf-8")))
+        data = output_masks.loads(p.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return None
     if not isinstance(data, dict):

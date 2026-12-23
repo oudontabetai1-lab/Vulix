@@ -35,6 +35,7 @@ from urllib.parse import parse_qsl, urljoin, urlparse, urlunparse
 
 from rich.console import Console
 from rich.rule import Rule
+from . import output_masks
 from .url_normalize import (
     endpoint_identity,
     extract_proxy_credentials,
@@ -344,6 +345,8 @@ def security_probe_allowed(
     exclude_fields: Optional[list[str]] = None,
 ) -> bool:
     """Agent の security probe が認可済み対象かを副作用なしで判定する。"""
+    if output_masks.is_unresolved(url):
+        return False
     if not _url_matches_scope(url, _normalize_scope_urls(target_urls)):
         return False
     if _url_is_excluded(url, exclude_urls):

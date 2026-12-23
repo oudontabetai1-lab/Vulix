@@ -180,14 +180,14 @@ class ProbeEvidenceLedger:
                 for line in stream:
                     if not line.strip():
                         continue
-                    row = json.loads(output_masks.unmask(line))
+                    row = output_masks.loads(line)
                     if row.get("scan_id") == self.scan_id and row.get("attempt_id"):
                         self.attempts[str(row["attempt_id"])] = row
         except (OSError, ValueError, UnicodeError) as exc:
             self._record_logger_error("restore", exc)
         if self.manifest_path.exists():
             try:
-                manifest = json.loads(output_masks.unmask(self.manifest_path.read_text(encoding="utf-8")))
+                manifest = output_masks.loads(self.manifest_path.read_text(encoding="utf-8"))
                 if "generation" in manifest:
                     self._persisted_generation = int(manifest["generation"])
                 self.logger_errors.extend(manifest.get("logger_errors", []))

@@ -2118,7 +2118,7 @@ class AgentHarness:
         if not self.state_path.exists():
             raise ValueError("Agent resume state was not found")
         try:
-            data = json.loads(output_masks.unmask(self.state_path.read_text(encoding="utf-8")))
+            data = output_masks.loads(self.state_path.read_text(encoding="utf-8"))
         except (OSError, ValueError, UnicodeError) as exc:
             raise ValueError(f"Agent resume state is unreadable: {type(exc).__name__}") from exc
         if not isinstance(data, dict):

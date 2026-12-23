@@ -520,10 +520,14 @@ class AgentScannerTools:
 
     def _load_points(self):
         try:
-            data = json.loads(output_masks.unmask(self.points_path.read_text(encoding="utf-8")))
+            data = output_masks.loads(self.points_path.read_text(encoding="utf-8"))
             self.points = data if isinstance(data, dict) else {}
         except (OSError, ValueError):
             self.points = {}
+        for item in self.points.values():
+            # 値を戻せなかった点は、探索で見つけ直すまで送らない。
+            if isinstance(item, dict) and output_masks.is_unresolved(item):
+                item["resume_unavailable"] = True
 
     def _save_points(self):
         tmp = self.points_path.with_suffix(".tmp")
@@ -1735,10 +1739,10 @@ class AgentScannerTools:
         if not path.exists():
             return False
         try:
-            for line in output_masks.unmask(path.read_text(encoding="utf-8")).splitlines():
+            for line in path.read_text(encoding="utf-8").splitlines():
                 if not line.strip():
                     continue
-                attempt = json.loads(line)
+                attempt = output_masks.loads(line)
                 if (
                     attempt.get("work_id") == verification.get("work_id")
                     and attempt.get("evidence_id") == verification.get("work_id")
@@ -1823,10 +1827,10 @@ class AgentScannerTools:
             return None, False
         latest = None
         try:
-            for line in output_masks.unmask(path.read_text(encoding="utf-8")).splitlines():
+            for line in path.read_text(encoding="utf-8").splitlines():
                 if not line.strip():
                     continue
-                record = json.loads(line)
+                record = output_masks.loads(line)
                 if record.get("candidate_id") == candidate_id and record.get("method") == "deterministic":
                     latest = record
             return latest, False
@@ -1846,10 +1850,10 @@ class AgentScannerTools:
         if not path.exists():
             return False
         try:
-            for line in output_masks.unmask(path.read_text(encoding="utf-8")).splitlines():
+            for line in path.read_text(encoding="utf-8").splitlines():
                 if not line.strip():
                     continue
-                record = json.loads(line)
+                record = output_masks.loads(line)
                 if record.get("work_id") == work_id and record.get("status") in {"dispatching", "sent"}:
                     return True
             return False

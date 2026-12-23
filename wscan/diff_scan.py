@@ -66,7 +66,7 @@ def load_previous(evidence_path: str) -> list[dict]:
     if not p.exists():
         return []
     try:
-        data = json.loads(output_masks.unmask(p.read_text(encoding="utf-8")))
+        data = output_masks.loads(p.read_text(encoding="utf-8"))
         return data.get("findings", [])
     except Exception:
         return []

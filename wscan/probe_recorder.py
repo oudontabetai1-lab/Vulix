@@ -468,7 +468,7 @@ class ProbeLedger:
                         if not line:
                             continue
                         try:
-                            rec = json.loads(output_masks.unmask(line))
+                            rec = output_masks.loads(line)
                         except ValueError:
                             skipped += 1
                             continue  # 壊れた行はスキップ（＝正本の破損＝証跡欠落）
@@ -506,7 +506,7 @@ class ProbeLedger:
             self.manifest.note_gap("completion_plan_missing_on_resume")
         if manifest_path.exists():
             try:
-                prior = json.loads(output_masks.unmask(manifest_path.read_text(encoding="utf-8")))
+                prior = output_masks.loads(manifest_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 # 既存 manifest が読めない/壊れている＝欠落状態を復元できない
                 self.manifest.note_gap("prior_manifest_unreadable")
