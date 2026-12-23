@@ -72,7 +72,7 @@ _ENV_KEY = secrets.token_hex(8)
 ENV_TOKEN = re.compile(rf"(__vsec{_ENV_KEY}_(\d+)__)")
 
 
-@dataclass(frozen=True)
+@dataclass
 class _Session:
     rules: tuple = ()    # (正規表現, 置換関数)。apply_url_masks と同じ形
     known: tuple = ()    # 読み戻し用の (種類, 名前の書き方, 値の書き方, 設定された場所)
@@ -385,6 +385,17 @@ def config_urls(*, targets=(), access=(), exclude=(), proxy="", login_url="",
         "allowed_llm_endpoints": _lines(allowed_llm_endpoints),
         "webhook_url": webhook_url or "",
     }
+
+
+def add_urls(urls: dict) -> None:
+    """範囲の中で後から分かった URL の秘密も伏せる。範囲の外では何もしない。
+
+    session そのものを書き換える（``asyncio.run`` の中で足した分も、呼び出し元の範囲に効かせる）。
+    """
+    session = _SESSION.get()
+    if session:
+        session.inputs += ((urls, frozenset()),)
+        session.rules, session.known, session.env, session.names = _build(session.inputs)
 
 
 def add_output_dir(path) -> None:

@@ -472,3 +472,23 @@ def test_an_unresolved_mark_is_never_sent(tmp_path):
     script = (tmp_path / "reproduce.sh").read_text(encoding="utf-8")
     assert "curl " not in script and "skipped:" in script
     assert output_masks._KEEP not in script + (tmp_path / "reproduction.json").read_text(encoding="utf-8")
+
+
+def test_connection_urls_known_only_to_the_generator_are_masked(monkeypatch):
+    """環境変数で決まる候補の URL は、接続を組み立てるまで分からない。"""
+    from wscan.payload_gen import agent_fallback_targets
+
+    env_url = "http://eu:DumEnvPw-1@127.0.0.1:9/v1?k=DumEnvQ-2"
+    monkeypatch.setenv("WSCAN_LLM_BASE_URL", env_url)
+    cfg = {"llm_connections": [{"id": "b", "provider": "openai_compatible", "model": "m"}],
+           "llm_fallback": {"fallback_connections": ["b"]}}
+    async def build():  # CLI は asyncio.run の中で組み立てる
+        return agent_fallback_targets(
+            cfg, provider="ollama", model="m", ollama_url="http://127.0.0.1:1", base_url="")
+
+    with output_masks.scope({}):
+        [(target, _key)] = asyncio.run(build())
+        assert target.base_url == env_url
+        shown = output_masks.mask(f"LLM request to {env_url}/chat/completions failed")
+    assert "DumEnvPw-1" not in shown and "DumEnvQ-2" not in shown, shown
+

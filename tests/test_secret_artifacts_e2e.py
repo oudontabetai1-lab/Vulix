@@ -35,7 +35,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SECRETS = (
     "DumTargetPw-A1", "DumTargetTok-B2", "DumLoginQ-C3", "DumLoginFrag-D4", "DumProxyPw-E5",
     "DumLlmPw-F6", "DumLlmQ-G7", "DumHookPw-H8", "DumHookPath-I9", "DumHookQ-J0", "DumAuthPw-K1",
-    "Dum+Enc/L2=",
+    "Dum+Enc/L2=", "DumBackupPw-M3", "DumBackupQ-N4", "DumBackupKey-O5",
 )
 
 
@@ -162,13 +162,20 @@ def test_scan_console_files_and_read_apis_contain_no_configured_secret(tmp_path,
     target, proxy, llm, hook = ports
     output = tmp_path / "output" / "20261201_000000"
     env = {**os.environ, "WSCAN_STATE_DIR": str(tmp_path / "state"), "WSCAN_NO_AUTO_OPEN": "1",
-           "PLAYWRIGHT_HTML_OPEN": "never", "WSCAN_LLM_API_KEY": "dummy-key"}
+           "PLAYWRIGHT_HTML_OPEN": "never", "WSCAN_LLM_API_KEY": "dummy-key",
+           "DUM_BACKUP_KEY": "DumBackupKey-O5"}
+    # 主接続（送信先は常に 500）から、設定ファイルの候補へ切り替わる構成にする。
+    backup = {"id": "backup", "provider": "openai_compatible", "model": "m", "api_key_env": "DUM_BACKUP_KEY",
+              "base_url": f"http://bu:DumBackupPw-M3@127.0.0.1:{llm}/v1?k=DumBackupQ-N4"}
+    config = {"llm_connections": [backup], "llm_fallback": {"fallback_connections": ["backup"]}}
+    runner = (f"import sys; sys.path.insert(0, {str(ROOT)!r}); import main; "
+              f"main._CFG.update({config!r}); main.main()")
     scan = subprocess.run([
-        sys.executable, str(ROOT / "main.py"), "scan",
+        sys.executable, "-c", runner, "scan",
         f"http://op:DumTargetPw-A1@127.0.0.1:{target}/?page=1&token=DumTargetTok-B2&api_key=Dum%2BEnc%2FL2%3D",
         "--no-monitor", "--headless", "--checks", "xss", "sqli", "--depth", "1", "--max-payloads", "2",
         "--delay", "0", "--llm", "openai_compatible", "--openai-model", "m",
-        "--llm-base-url", f"http://lu:DumLlmPw-F6@127.0.0.1:{llm}/v1?ver=DumLlmQ-G7",
+        "--llm-base-url", f"http://lu:DumLlmPw-F6@127.0.0.1:{hook}/v1?ver=DumLlmQ-G7",
         "--proxy", f"http://pu:DumProxyPw-E5@127.0.0.1:{proxy}",
         "--login-url", f"http://127.0.0.1:{target}/login?k=DumLoginQ-C3#DumLoginFrag-D4",
         "--auth-user", "loginuser", "--auth-pass", "DumAuthPw-K1",
@@ -178,6 +185,8 @@ def test_scan_console_files_and_read_apis_contain_no_configured_secret(tmp_path,
 
     assert (output / "evidence.json").is_file() and (output / "report.html").is_file(), scan.stdout[-3000:]
     assert json.loads((output / "evidence.json").read_text(encoding="utf-8"))["findings"]
+    calls = (output / "llm_calls.jsonl").read_text(encoding="utf-8")
+    assert '"connection_id": "backup"' in calls, calls[-2000:]  # 切り替えが実際に起きた
     leaks = _leaks("console", scan.stdout + scan.stderr)
     for path in sorted(output.rglob("*")):
         if path.is_file():
