@@ -11,6 +11,7 @@ import html
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -73,9 +74,16 @@ class _Target(_Handler):
                                    '<input name="password" type="password"><button>in</button></form>')
         error = ("<p>You have an error in your SQL syntax</p>"
                  if "'" in query.get("id", [""])[0] + query.get("q", [""])[0] else "")
+        # 自分の URL（資格情報つき）を、1 回・2 回 encode して hidden とリンクへ書き返す。
+        basic = base64.b64decode(self.headers.get("authorization", "").partition("Basic ")[2]).decode()
+        once = quote(f"http://{basic}{'@' if basic else ''}{self.headers.get('host')}{self.path}", safe="")
+        twice = quote(once, safe="")
         self._send(200, f"<h1>Shop</h1><p>you searched {query.get('q', [''])[0]}</p>{error}"
-                        '<form action="/search"><input name="q"><button>go</button></form>'
-                        '<a href="/item?id=2">item</a>')
+                        '<form action="/search"><input name="q">'
+                        f'<input type="hidden" name="return_to" value="{once}">'
+                        f'<input type="hidden" name="twice" value="{twice}"><button>go</button></form>'
+                        f'<a href="/item?id=2">item</a> <a href="/once?next={once}">once</a> '
+                        f'<a href="/twice?next={twice}">twice</a>')
 
     def do_POST(self):
         self._record(self._body().decode("utf-8", "replace"))
@@ -152,6 +160,8 @@ def _leaks(name: str, text: str) -> list[str]:
     for secret in SECRETS:
         forms = {secret, quote(secret, safe=""), quote_plus(secret), quote(secret), html.escape(secret),
                  quote(quote(secret, safe=""), safe="")}
+        # 16 進の小文字（``%2f``・``%252f``）。
+        forms |= {re.sub("%[0-9A-F]{2}", lambda m: m[0].lower(), form) for form in forms}
         if any(form in text or form.lower() in text for form in forms):
             found.append(f"{secret} in {name}")
     return found
@@ -252,7 +262,7 @@ def test_resume_with_changed_urls_sends_no_secret_of_another_destination(tmp_pat
     received = "\n".join(RECEIVED)
     foreign = [s for s in SECRETS if not s.startswith("DumTarget") and s in received]
     assert not foreign, foreign
-    # 対象の秘密は元の場所へ戻り、伏せ字のままの要求は出ていない。
+    # 対象の秘密は今回の巡回で知った実 URL から送り、伏せ字のままの要求は出ていない。
     assert "token=DumTargetTok-B2" in received and "__redacted" not in received, resumed.stdout[-3000:]
     leaks = _leaks("console", resumed.stdout + resumed.stderr)
     for path in output.rglob("*"):
