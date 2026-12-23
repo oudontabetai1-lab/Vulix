@@ -12,6 +12,7 @@ import logging
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 from rich.console import Console
@@ -142,6 +143,22 @@ def test_in_an_existing_directory_only_scan_artifacts_are_rewritten(tmp_path):
             path.write_text(TARGET, encoding="utf-8")
     assert not _leaks((tmp_path / "evidence.json").read_text(encoding="utf-8"))
     assert all(path.read_text(encoding="utf-8") == TARGET for path in [old, *mine])
+
+
+def test_one_unreadable_entry_does_not_skip_the_rest_of_the_sweep(tmp_path, monkeypatch):
+    real_stat = Path.stat
+
+    def stat(path, *args, **kwargs):
+        if path.name == "locked.json":
+            raise PermissionError("locked")
+        return real_stat(path, *args, **kwargs)
+
+    with output_masks.scope(URLS):
+        output_masks.add_output_dir(tmp_path)
+        for name in ("locked.json", "evidence.json"):
+            (tmp_path / name).write_text(TARGET, encoding="utf-8")
+        monkeypatch.setattr(Path, "stat", stat)
+    assert not _leaks((tmp_path / "evidence.json").read_text(encoding="utf-8"))
 
 
 def test_japanese_without_spaces_is_shown_before_the_newline(monkeypatch):
@@ -365,6 +382,8 @@ def test_two_values_for_one_destination_are_told_apart_by_path_or_stay_masked():
     "http://__redacted__@127.0.0.1:19/",
     "http://127.0.0.1:19/#__redacted__",
     "http://127.0.0.1:19/ then token=__redacted__",
+    "//127.0.0.1:19/?token=__redacted__",
+    "<form action='//127.0.0.1:19/submit?token=__redacted__'>",
 ])
 def test_a_mark_outside_the_configured_destination_stays_masked(text):
     with output_masks.scope({"target_urls": [A, "http://127.0.0.1:9/#DumFrag-A1"]}):

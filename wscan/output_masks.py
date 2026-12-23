@@ -230,6 +230,8 @@ def _value_for(text: str, mark, inherited: frozenset, known: tuple):
     before = re.split(_SEPARATORS, text[:mark.start()])[-1]
     word = before + mark[0] + re.split(_SEPARATORS, text[mark.end():], maxsplit=1)[0]
     urls = [url for url in _url_places(word) if url[0] < len(before)]
+    if not urls and re.search(r"(?:\A|=)//", before):
+        return None  # ``//host/…`` は scheme が分からず、ページと別の接続先になり得る。
     # 接続先の違う URL が混ざるときは、どれの引数か決めずに残す。
     origins = {url[1] for url in urls} or {url[1] for url in _url_places(text)} or inherited
     if len(origins) != 1:
@@ -361,6 +363,10 @@ def _sweep_targets(root: Path, started: float) -> list:
                 older = True
         except FileNotFoundError:
             continue  # 一覧の後に消えた一時ファイル
+        except OSError as exc:
+            older = True  # 1 件読めなくても残りは掃く。利用者のファイルかもしれないので名前で絞る。
+            print(f"[wscan] 伏せ字の確認ができないファイルがあります: {path.name} ({type(exc).__name__})",
+                  file=sys.stderr)
     if older:
         # 利用者のファイル（実行中に保存した設定など）は書き換えない。
         fresh = [p for p in fresh if _ARTIFACT.fullmatch(p.relative_to(root).parts[0])]
