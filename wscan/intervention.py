@@ -59,6 +59,8 @@ class ScanController:
 
     def __init__(self) -> None:
         self._paused = False
+        # プログラム側の一時停止中か（利用者が pause/resume を押したら解除）。
+        self._system_pause = False
         self._skip_field = False
         self._skip_page = False
         self._abort = False
@@ -129,9 +131,15 @@ class ScanController:
         """プログラムから一時停止する。再開を受け付けるリスナーが無ければ何もしない。"""
         if not self._active:
             return False
+        if self._pause_event.is_set():
+            self._system_pause = True
         self._paused = True
         self._pause_event.clear()
         return True
+
+    def system_paused(self) -> bool:
+        """``request_pause`` による一時停止が、利用者の操作を待っている最中か。"""
+        return self._active and self._system_pause and not self._pause_event.is_set()
 
     def request_abort(self) -> None:
         """プログラムから中断する（ダッシュボードの abort と同じ経路）。"""
@@ -305,6 +313,9 @@ class ScanController:
     async def _handle_command(self, cmd: str, monitor: "Optional[MonitorServer]" = None) -> None:
         """Handle a single command string (web or keyboard)."""
         cmd = cmd.lower().strip()
+
+        if cmd in ("pause", "p", "resume"):
+            self._system_pause = False
 
         if cmd in ("pause", "p"):
             if self._paused:

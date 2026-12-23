@@ -6,11 +6,13 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import pytest
 
@@ -18,6 +20,8 @@ from wscan import llm_client, llm_privacy, llm_runtime
 from wscan.adaptive_payload import AdaptivePayloadEngine
 from wscan.attack_planner import AttackPlanner
 from wscan.context_chat import compute_advisor_status
+from wscan.engine import ScanEngine, _adaptive_checkpoint_check
+from wscan.intervention import AbortScan
 from wscan.payload_gen import PayloadGenerator, agent_fallback_targets
 from wscan.request_logger import RequestLogger
 
@@ -31,6 +35,7 @@ class MockLLM:
 
     def __init__(self, mode="ok", text='["from-mock"]'):
         self.mode, self.text, self.requests = mode, text, []
+        self.completion = None
         server = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -61,10 +66,11 @@ class MockLLM:
                 body = self._record()
                 stream = '"stream":true' in body.replace(" ", "")
                 if server.mode == "ok" and stream:
-                    chunk = {"choices": [{"delta": {"content": server.text}}]}
+                    chunk = server.completion or {"choices": [{"delta": {"content": server.text}}]}
                     self._send(200, f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n", "text/event-stream")
                 elif server.mode == "ok":
-                    self._send(200, json.dumps({"choices": [{"message": {"content": server.text}}]}))
+                    answer = {"choices": [{"message": {"content": server.text}}]}
+                    self._send(200, json.dumps(server.completion or answer))
                 elif server.mode in ("partial", "stall"):
                     # 途中まで送ってから、chunked の終端を送らずに切る（stall は応答を止めてから）。
                     self.protocol_version = "HTTP/1.1"
@@ -80,6 +86,8 @@ class MockLLM:
                     self.close_connection = True
                 elif server.mode == "content_filter":
                     self._send(400, '{"error": {"code": "content_filter", "message": "refused"}}')
+                elif server.mode == "bad_request":
+                    self._send(400, json.dumps(server.completion))
                 elif server.mode == "redirect":
                     self._send(307, "", headers=[("Location", server.location)])
                 else:
@@ -303,6 +311,54 @@ def test_default_env_key_shared_with_primary_is_not_sent_to_another_origin(mock,
     assert backup.requests == []
 
 
+@pytest.mark.parametrize("default_provider", ["ollama", "openai_compatible"])
+def test_implicit_env_key_stays_with_the_default_connection(mock, monkeypatch, default_provider):
+    """役割の主接続が何でも、環境変数の既定キーは default 接続以外の宛先へ送らない。"""
+    default_server, primary, backup = mock(), mock("500"), mock()
+    monkeypatch.setenv("WSCAN_LLM_API_KEY", PRIMARY_KEY)
+    default = (
+        {"id": "default", "provider": "ollama", "base_url": default_server.url[:-3]}
+        if default_provider == "ollama" else conn("default", default_server.url, key_env=None)
+    )
+    pg = make_pg(
+        primary.url, conn("backup", backup.url, key_env=None), provider=default_provider,
+        llm_connections=[default, conn("role-primary", primary.url), conn("backup", backup.url, key_env=None)],
+        role_connections={"payload": "role-primary"},
+    )
+
+    assert ask(pg)[1] == "transient"
+    assert backup.requests == []
+
+
+def test_candidate_on_the_default_origin_reuses_the_default_key(mock, monkeypatch):
+    server, primary = mock(), mock("500")
+    monkeypatch.setenv("WSCAN_LLM_API_KEY", PRIMARY_KEY)
+    pg = make_pg(
+        primary.url, conn("sibling", server.url, key_env=None),
+        llm_connections=[
+            conn("default", server.url, key_env=None), conn("role-primary", primary.url),
+            conn("sibling", server.url, key_env=None),
+        ],
+        role_connections={"payload": "role-primary"},
+    )
+
+    assert ask(pg)[1] == "ok"
+    assert server.requests[0]["headers"]["Authorization"] == f"Bearer {PRIMARY_KEY}"
+
+
+@pytest.mark.parametrize("choice", [
+    {"message": {"content": None}, "finish_reason": "content_filter"},
+    {"message": {"content": None, "refusal": "no"}, "finish_reason": "stop"},
+])
+def test_refusal_without_text_is_not_forwarded(mock, choice):
+    primary, backup = mock(), mock()
+    primary.completion = {"choices": [choice]}
+    pg = make_pg(primary.url, conn("backup", backup.url))
+
+    assert ask(pg) == (None, "blocked")
+    assert len(primary.requests) == 1 and backup.requests == []
+
+
 def test_same_server_and_model_with_another_key_is_tried_after_401(mock):
     """恒久失敗の鍵は API キーの違う接続を巻き込まない。"""
     server = mock("401")
@@ -330,6 +386,11 @@ def test_anthropic_clients_do_not_follow_redirects(mock, monkeypatch):
 
     assert pg._get_anthropic_client()._client.follow_redirects is False
     assert pg._get_async_anthropic_client()._client.follow_redirects is False
+    # SDK の既定（keepalive・接続数上限）を持つクライアントを使う。
+    import anthropic
+
+    assert isinstance(pg._get_anthropic_client()._client, anthropic.DefaultHttpxClient)
+    assert isinstance(pg._get_async_anthropic_client()._client, anthropic.DefaultAsyncHttpxClient)
 
 
 def test_minimization_restarts_from_original_prompt_for_every_candidate(mock, monkeypatch):
@@ -523,8 +584,9 @@ def test_agent_without_fallback_config_probes_nothing():
 
 # ── 候補が尽きたとき ─────────────────────────────────────────────
 
-@pytest.mark.parametrize("action,calls", [("continue", 0), ("pause", 1), ("stop", 1)])
-def test_exhaustion_is_reported_once(mock, action, calls):
+# pause / stop の 1 回だけの判断は engine 側。通知は毎回届き、呼び出しを止められる。
+@pytest.mark.parametrize("action,calls", [("continue", 0), ("pause", 2), ("stop", 2)])
+def test_exhaustion_is_reported_to_the_hook(mock, action, calls):
     pg = make_pg(mock("500").url, conn("backup", mock("500").url), action=action, llm_max_retries=0)
     seen = []
 
@@ -534,7 +596,7 @@ def test_exhaustion_is_reported_once(mock, action, calls):
     pg.on_llm_exhausted_hook = hook
     ask(pg)
     ask(pg)
-    assert seen == [(action, "payload", "transient")][:calls]
+    assert seen == [(action, "payload", "transient")] * calls
 
 
 def test_agent_llm_clients_do_not_follow_redirects():
@@ -557,3 +619,195 @@ def test_streaming_path_discards_partial_output_when_every_candidate_fails(mock,
     # 2 回目は恒久失敗の候補を飛ばすので、主接続の部分出力が最後の値になる。
     assert "PARTIAL" not in str(run(pg))
     assert len(backup.requests) == 1
+
+
+# ── 内容拒否は別の宛先へ回さない ──────────────────────────────────
+
+INVALID_PROMPT = {"error": {"code": "invalid_prompt", "message": "flagged as potentially violating our usage policy"}}
+
+
+def test_invalid_prompt_is_not_forwarded_and_is_recorded_by_kind(mock):
+    primary, backup = mock("bad_request"), mock()
+    primary.completion = INVALID_PROMPT
+    pg = make_pg(primary.url, conn("backup", backup.url))
+
+    assert ask(pg) == (None, "blocked")
+    assert ask(pg) == (None, "blocked")
+    assert backup.requests == []
+    assert pg.wave_errors == ["llm_content_refusal:payload"]
+
+
+@pytest.mark.parametrize("path", STREAMS)
+@pytest.mark.parametrize("choice", [
+    {"delta": {}, "finish_reason": "content_filter"}, {"delta": {"refusal": "no"}},
+])
+def test_streaming_refusal_in_a_200_response_is_not_forwarded(mock, path, choice):
+    run, text = STREAMS[path]
+    primary, backup = mock(), mock(text=text)
+    primary.completion = {"choices": [choice]}
+    pg = make_pg(primary.url, conn("backup", backup.url))
+
+    run(pg)
+    assert len(primary.requests) == 1 and backup.requests == []
+    assert [e for e in pg.wave_errors if e.startswith("llm_content_refusal:")]
+
+
+class _RefusingClaude:
+    def __init__(self):
+        self.messages = self
+
+    def create(self, **kwargs):
+        response = SimpleNamespace(content=[], stop_reason="refusal")
+        if not self.is_async:
+            return response
+
+        async def later():
+            return response
+
+        return later()
+
+
+@pytest.mark.parametrize("path", ["complete", *STREAMS])
+def test_claude_refusal_stop_reason_is_not_forwarded(mock, monkeypatch, path):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-dummy")
+    backup = mock()
+    pg = make_pg("http://unused.invalid", conn("backup", backup.url), provider="claude",
+                 llm_connections=[{"id": "default", "provider": "claude"}, conn("backup", backup.url)],
+                 llm_send_policy="external_explicit", allow_external_llm=True)
+    client = _RefusingClaude()
+    client.is_async = path != "complete"
+    monkeypatch.setattr(pg, "_get_anthropic_client", lambda: client)
+    monkeypatch.setattr(pg, "_get_async_anthropic_client", lambda: client)
+
+    if path == "complete":
+        assert ask(pg) == (None, "blocked")
+    else:
+        STREAMS[path][0](pg)
+    assert backup.requests == []
+    assert [e for e in pg.wave_errors if e.startswith("llm_content_refusal:")]
+
+
+# ── 全滅・一部失敗の状態 ──────────────────────────────────────────
+
+@pytest.mark.parametrize("mode", ["content_filter", "empty"])
+def test_transient_primary_stays_transient_when_the_candidate_gives_nothing(mock, mode):
+    primary, backup = mock("500"), mock("ok" if mode == "empty" else mode, text="")
+    pg = make_pg(primary.url, conn("backup", backup.url))
+
+    assert ask(pg) == (None, "transient")
+
+
+def test_transient_wins_when_it_comes_after_a_permanent_failure(mock):
+    pg = make_pg(mock("401").url, conn("backup", mock("500").url))
+
+    assert ask(pg) == (None, "transient")
+
+
+def test_connection_known_to_be_unusable_is_not_tried_again(mock):
+    primary, broken, healthy = mock("500"), mock("404"), mock()
+    pg = make_pg(primary.url, conn("broken", broken.url), conn("healthy", healthy.url))
+
+    ask(pg)
+    ask(pg)
+    assert len(broken.requests) == 1 and len(healthy.requests) == 2
+
+
+def test_concurrent_streaming_calls_keep_their_own_failure_kind():
+    async def run():
+        engine = AdaptivePayloadEngine(None)
+        first_wrote = asyncio.Event()
+
+        async def first():
+            llm_client.new_call_state()
+
+            async def child():  # wait_for の子 task からの書き込みも親で読める
+                engine._last_call_bad_status = 404
+
+            await asyncio.create_task(child())
+            first_wrote.set()
+            await asyncio.sleep(0.02)
+            return engine._last_call_bad_status
+
+        async def second():
+            await first_wrote.wait()
+            llm_client.new_call_state()
+            engine._last_call_bad_status = 500
+
+        return (await asyncio.gather(first(), second()))[0]
+
+    assert asyncio.run(run()) == 404
+
+
+def test_prompt_chars_is_the_length_that_was_sent(mock, tmp_path, monkeypatch):
+    real = llm_privacy.prepare_llm_egress
+    monkeypatch.setattr(llm_privacy, "prepare_llm_egress", lambda *a, **k: dataclasses.replace(
+        real(*a, **k), sanitized_prompt="short"))
+    for run, text in STREAMS.values():
+        pg = make_pg(mock(text=text).url, tmp_path=tmp_path)
+        run(pg)
+    rows = [json.loads(x) for x in (tmp_path / "llm_calls.jsonl").read_text().splitlines()]
+    assert [r["prompt_chars"] for r in rows] == [5, 5]
+
+
+# ── stop した欄の適応検査は resume で実行される ────────────────────
+
+def test_stopped_adaptive_unit_is_not_recorded_as_done(mock, tmp_path):
+    pg = make_pg(mock("401").url, conn("backup", mock("401").url), action="stop")
+    engine = ScanEngine(
+        "http://127.0.0.1/", checks=["xss"], llm_provider="none", output_dir=tmp_path,
+        open_report=False, enable_waf_detection=False, enable_ai_analysis=False,
+        enable_payload_learning=False,
+    )
+    engine._init_checkpoint()
+    engine.payload_gen = pg
+    engine.adaptive_engine = AdaptivePayloadEngine(pg)
+    engine.adaptive_enabled = True
+    pg.on_llm_exhausted_hook = engine._on_llm_exhausted
+    engine.wave_errors = pg.wave_errors
+    engine._llm_gate_open = True
+    engine.controller._active = True
+
+    async def source():
+        return "<html></html>"
+
+    engine.browser.get_page_source = source
+
+    with pytest.raises(AbortScan):
+        asyncio.run(engine._adaptive_attack_field(
+            "http://127.0.0.1/", 0, {"name": "q"}, False, ["xss"], None,
+        ))
+
+    ip = engine._injection_point_for("http://127.0.0.1/", "q", 0, False, -1, {"name": "q"})
+    assert not engine._checkpoint_is_done_ip(ip, _adaptive_checkpoint_check("xss"))
+
+
+# ── 予算は試す接続ごとに確保する ──────────────────────────────────
+
+@pytest.mark.parametrize("backup_budget,expected", [(1, 0), (1_000_000, 1)])
+def test_runtime_budget_applies_to_the_candidate_model(mock, backup_budget, expected):
+    primary, backup = mock("500"), mock(text='{"answer": "fine"}')
+    pg = make_pg(primary.url, conn("backup", backup.url))
+    config = llm_runtime.runtime_config_from_mapping(
+        {"runtime": {"max_retries": 0, "model_budgets": {"model-backup": {"max_total_tokens": backup_budget}}}}
+    )
+
+    async def run_job():
+        runtime = llm_runtime.LLMAnalysisRuntime(pg=pg, config=config)
+        submitted = runtime.submit_manual_question(question="what is this?", subject_id="s1")
+        record = await runtime.wait_for_job(submitted.job_id, timeout=10)
+        return record, dict(runtime._active_reservations), runtime._model_usage
+
+    record, active, usage = asyncio.run(run_job())
+    assert not active and set(usage) == ({"model-backup"} if expected else set())
+    assert len(backup.requests) == expected
+    assert (record.status == "succeeded") is bool(expected)
+
+
+def test_connection_that_failed_the_precheck_is_not_tried(mock):
+    primary, unusable, healthy = mock("500"), mock(), mock()
+    pg = make_pg(primary.url, conn("unusable", unusable.url), conn("healthy", healthy.url))
+    with pg.use_role("payload"), pg.use_connection(pg.fallback_targets()[0]):
+        pg._connection_available[pg._connection_cache_key()] = False
+
+    assert ask(pg)[1] == "ok"
+    assert unusable.requests == [] and len(healthy.requests) == 1

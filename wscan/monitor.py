@@ -345,6 +345,7 @@ class MonitorServer:
         self.workspace_cfg: dict = {}
         self._scan_assessments: dict[str, str] = {}
         self.clients: Set[WebSocket] = set()
+        self.unattended_scan = False  # 定期実行など、操作者を前提にしないスキャン
         self._ws_sync_buffers: dict[WebSocket, asyncio.Queue] = {}
         self._ws_queue_limit = 256
         self._ws_send_timeout = 2.0
@@ -3911,6 +3912,10 @@ class MonitorServer:
     # Scheduled (recurring) scans
     # ------------------------------------------------------------------
 
+    def has_operator(self) -> bool:
+        """操作者の判断を待てるか。認証済みの操作画面が接続していて、定期実行でない。"""
+        return not self.unattended_scan and bool(self.clients)
+
     def request_scan(self, config: dict) -> bool:
         """スキャンを serve ループへ投入する。実行中/投入済みなら False。
 
@@ -4011,6 +4016,7 @@ class MonitorServer:
                     return None
                 if not self.request_scan(cfg):
                     return None
+                self.unattended_scan = True
                 s["last_run"] = now
                 s["next_run"] = now + float(s.get("interval_hours", 24) or 24) * 3600
                 self._write_schedules(schedules)
@@ -4263,6 +4269,7 @@ class MonitorServer:
 
     def _begin_scan_snapshot(self) -> None:
         """Start a new live-state generation without changing the public scan ID."""
+        self.unattended_scan = False
         # 前回 run の未処理コマンドを新しいスキャンへ持ち越さない。
         while True:
             try:

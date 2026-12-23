@@ -53,7 +53,76 @@ CompletionStatus = Literal[
 SWITCHABLE_STATUSES = frozenset({"transient", "permanent", "unavailable"})
 # 切り替え先で記録する (元の接続 ID, 理由の種別)。
 _fallback_trace: ContextVar[tuple[str, str] | None] = ContextVar("wscan_llm_fallback_trace", default=None)
-_CONTENT_REFUSAL = re.compile(r"content[ _-]?filter|content[ _]policy|content management policy", re.I)
+# 語の一致だけでは拒否にしない（"unknown field content_filter" のような無関係な 400 を除く）。
+_CONTENT_REFUSAL = re.compile(
+    r"""['"]code['"]\s*:\s*['"](?:content_filter|content_policy_violation|invalid_prompt)['"]"""
+    r"|content[ _]?policy[ _]?violation"
+    r"|content (?:management|filtering) policy"
+    r"|violat\w* (?:our )?(?:usage|content) polic",
+    re.I,
+)
+# 接続を試す直前の判定（llm_runtime の予算確保）。False の接続は試さず次へ進む。
+_connection_gate: ContextVar[Any] = ContextVar("wscan_llm_connection_gate", default=None)
+# 自前 streaming の 1 回分の結果。並行する呼び出し（asyncio task）で混ざらないようにする。
+_call_state: ContextVar[dict | None] = ContextVar("wscan_llm_call_state", default=None)
+
+
+class CallLocal:
+    """インスタンス属性を呼び出し（task）ごとの値にする記述子。
+
+    ``wait_for`` が作る子 task からの書き込みも親で読めるよう、dict の中身を書き換える。
+    """
+
+    def __init__(self, default: Any) -> None:
+        self.default = default
+
+    def __set_name__(self, owner, name: str) -> None:
+        self.key = (owner.__name__, name)
+
+    def __get__(self, obj, owner=None):
+        return self if obj is None else (_call_state.get() or {}).get(self.key, self.default)
+
+    def __set__(self, obj, value) -> None:
+        state = _call_state.get()
+        if state is None:
+            _call_state.set(state := {})
+        state[self.key] = value
+
+
+def new_call_state() -> None:
+    """1 回分の呼び出しを始める前に、前回の結果を切り離す。"""
+    _call_state.set({})
+
+
+@contextmanager
+def connection_gate(gate):
+    """この文脈の ``run_with_fallback`` で、接続ごとに ``gate(pg)`` を確認する。"""
+    token = _connection_gate.set(gate)
+    try:
+        yield
+    finally:
+        _connection_gate.reset(token)
+
+
+def is_refusal_choice(choice: Any) -> bool:
+    """OpenAI 互換の choice（streaming の delta を含む）が内容の安全判定による拒否か（純粋）。"""
+    if not isinstance(choice, dict):
+        return False
+    return choice.get("finish_reason") == "content_filter" or any(
+        isinstance(choice.get(key), dict) and choice[key].get("refusal")
+        for key in ("message", "delta")
+    )
+
+
+def _note_refusal(pg, status: str, reason: str) -> None:
+    """内容拒否を種別と役割だけ 1 度記録する（分類不能の送信中止は別に記録される）。"""
+    wave_errors = getattr(pg, "wave_errors", None)
+    if status != "blocked" or reason != "blocked" or not isinstance(wave_errors, list):
+        return
+    role = pg.current_role() if hasattr(pg, "current_role") else ""
+    note = f"llm_content_refusal:{role or 'default'}"
+    if note not in wave_errors:
+        wave_errors.append(note)
 
 
 def is_content_refusal(status: Any, body: Any) -> bool:
@@ -172,10 +241,13 @@ async def run_with_fallback(pg, attempt):
     毎回やり直すこと。呼び出し側は役割の ``use_role`` 内で呼ぶ。
     切り替え時は前の接続の値（途中で切れた部分出力）を捨てる。
     全滅時は transient が 1 つでもあれば transient（resume で回収できる状態）を返す。
+    transient の後の候補が blocked / empty でも、主接続の一時障害は transient のまま返す。
     """
     targets = _fallback_list(pg)
+    gate = _connection_gate.get()
     if not targets:
         value, status, reason = await attempt()
+        _note_refusal(pg, status, reason)
     else:
         value, reason, statuses, previous = None, "unavailable", [], None
         for target in [None, *targets]:
@@ -185,19 +257,25 @@ async def run_with_fallback(pg, attempt):
                     statuses.append("unavailable")
                     previous = previous or (connection_id, "unavailable")
                     continue
+                if gate is not None and not gate(pg):
+                    previous = previous or (connection_id, "budget")
+                    continue
                 if previous:
                     _note_fallback(pg, previous[0], connection_id, previous[1])
                 token = _fallback_trace.set(previous)
                 try:
                     value, status, reason = await attempt()
+                    _note_refusal(pg, status, reason)
                 finally:
                     _fallback_trace.reset(token)
             if status not in SWITCHABLE_STATUSES:
+                if status != "ok" and "transient" in statuses:
+                    return None, "transient"
                 return value, status
             statuses.append(status)
             previous = (connection_id, reason)
         value = None
-        status = "transient" if "transient" in statuses else statuses[0]
+        status = "transient" if "transient" in statuses else (statuses or ["unavailable"])[0]
     if status in SWITCHABLE_STATUSES and reason not in ("provider_none", "policy_disabled"):
         report = getattr(pg, "report_llm_exhausted", None)
         if inspect.iscoroutinefunction(report):
@@ -633,6 +711,8 @@ async def _complete_once(
                     timeout=request_timeout,
                     messages=[{"role": "user", "content": prompt}],
                 )
+                if getattr(response, "stop_reason", None) == "refusal":
+                    return _finish(None, "blocked", attempt)
                 try:
                     text = response.content[0].text if response.content else None
                     if text is not None and not isinstance(text, str):
@@ -688,7 +768,11 @@ async def _complete_once(
                 try:
                     data = response.json()
                     if provider == "openai":
-                        text = data["choices"][0]["message"]["content"]
+                        choice = data["choices"][0]
+                        message = choice["message"]
+                        text = message.get("content")
+                        if not text and is_refusal_choice(choice):
+                            return _finish(None, "blocked", attempt)
                     elif provider == "gemini":
                         block = _gemini_block_reason(data)
                         if block is not None:

@@ -399,7 +399,9 @@ retry/失敗種別/エンドポイント処理を変えるときは同種の全 
   `attempt()` は**毎回**送信判定・`prepare_llm_egress`（元のプロンプトから）・キー解決をやり直す。候補の適用は
   `pg.use_connection(target)`（contextvar。他の task の役割に影響しない）。切り替えるのは `SWITCHABLE_STATUSES`
   （transient/permanent/unavailable と宛先拒否）だけで、`blocked`・`unclassifiable_*`・`empty` は切り替えない
-  （HTTP 400 の content filter は `is_content_refusal` で `blocked`）。`complete_text` の前に可用性や送信可否を
+  （HTTP 400 の content filter は `is_content_refusal`、200 の拒否は `is_refusal_choice` で `blocked`）。
+  尽きた通知（`engine._on_llm_exhausted`）は検査中の呼び出しを止める（stop は `AbortScan`、pause は判断待ち）。
+  その間は checkpoint を完了にしない。`complete_text` の前に可用性や送信可否を
   確かめる呼び出し側は `usable_connection(pg)` で囲む。Agent は起動前の `_select_llm_connection` のみ。
   **新しい LLM 経路を足すときは同じループを使い、HTTP クライアントはリダイレクトを追わせない**
   （SDK や ollama ライブラリは既定で追うものがある）。

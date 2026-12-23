@@ -191,9 +191,8 @@ class PayloadGenerator:
             role_connections=role_connections,
             fallback=llm_fallback,
         )
-        # 候補尽き（pause/stop）の通知先。engine が配線し、1 スキャンで 1 回だけ呼ぶ。
+        # 候補尽き（pause/stop）の通知先。engine が配線する。
         self.on_llm_exhausted_hook = None
-        self._llm_exhausted_reported = False
         self._llm_fallback_notes: set[str] = set()
         self._has_multi_connections: bool = self.config_snapshot.has_multi_connections()
         # OpenAI 互換プロファイルごとの API キーを構築時にスナップショットする（env は書き換えない）。
@@ -313,8 +312,8 @@ class PayloadGenerator:
     def fallback_targets(self, role: str | None = None) -> list:
         """役割の候補 ``(EffectiveLLM, API キー)`` を返す。主接続が none なら切り替えない。
 
-        ``api_key_env`` を持たない OpenAI 互換の候補は環境変数の既定キーを使うが、それが主接続と
-        同じ値で宛先の origin が違う場合は渡さない（主接続のキーを別の宛先へ送らない）。
+        ``api_key_env`` を持たない OpenAI 互換の候補には、``default`` 接続と (宛先の origin, キー) が
+        同じ場合だけ既定キーを渡す。役割の主接続が何であっても、環境変数の既定キーを別の宛先へ送らない。
         """
         from . import url_scope
 
@@ -322,10 +321,11 @@ class PayloadGenerator:
         with self.use_connection(None), self.use_role(role):
             if self.provider == "none":
                 return []
-            primary_key = self.openai_api_key if self.provider == "openai" else None
-            primary_origin = (
-                url_scope.origin_string(self.openai_base_url) if self.provider == "openai" else ""
-            )
+        default = self.config_snapshot.get_connection(self.config_snapshot.default_connection_id)
+        default_pair = (
+            (url_scope.origin_string(default.base_url), self._connection_api_keys.get(default.id))
+            if default is not None and default.provider == "openai" else None
+        )
         targets = []
         for eff in self.config_snapshot.fallback_targets(role):
             key = None
@@ -333,12 +333,12 @@ class PayloadGenerator:
                 conn = self.config_snapshot.get_connection(eff.connection_id)
                 key = self._connection_api_keys.get(eff.connection_id)
                 if (
-                    key and key == primary_key and not conn.explicit_api_key_env
-                    and url_scope.origin_string(eff.base_url) != primary_origin
+                    key and not conn.explicit_api_key_env
+                    and (url_scope.origin_string(eff.base_url), key) != default_pair
                 ):
                     console.print(
-                        f"[yellow]LLM fallback '{eff.connection_id}': 主接続と同じ API キーになるため"
-                        f"送りません。接続に api_key_env を指定してください[/yellow]"
+                        f"[yellow]LLM fallback '{eff.connection_id}': 既定の API キーは default 接続の"
+                        f"宛先にだけ送ります。接続に api_key_env を指定してください[/yellow]"
                     )
                     key = None
             targets.append((eff, key))
@@ -359,12 +359,11 @@ class PayloadGenerator:
         return f"|{conn.api_key_env}" if conn and conn.explicit_api_key_env else ""
 
     async def report_llm_exhausted(self, reason: str) -> None:
-        """主接続と候補がすべて使えなかったことを 1 回だけ通知する。"""
-        if self.on_llm_exhausted_hook is None or self._llm_exhausted_reported:
+        """主接続と候補がすべて使えなかったことを通知する（一時停止中はここで待たされる）。"""
+        if self.on_llm_exhausted_hook is None:
             return
         if self.config_snapshot.on_llm_exhausted == "continue":
             return
-        self._llm_exhausted_reported = True
         await self.on_llm_exhausted_hook(
             self.config_snapshot.on_llm_exhausted, self.current_role(), reason
         )
@@ -538,7 +537,7 @@ class PayloadGenerator:
                     # with_options(max_retries=0) にして監査 retries を正本化する。
                     # SDK の既定はリダイレクトを追う。送信判定した宛先以外へ送らない。
                     self._anthropic_client = anthropic.Anthropic(
-                        api_key=api_key, http_client=httpx.Client(follow_redirects=False)
+                        api_key=api_key, http_client=getattr(anthropic, "DefaultHttpxClient", httpx.Client)(follow_redirects=False)
                     )
                 except ImportError:
                     pass
@@ -558,7 +557,7 @@ class PayloadGenerator:
             try:
                 import anthropic
                 self._async_anthropic_client = anthropic.AsyncAnthropic(
-                    api_key=api_key, http_client=httpx.AsyncClient(follow_redirects=False)
+                    api_key=api_key, http_client=getattr(anthropic, "DefaultAsyncHttpxClient", httpx.AsyncClient)(follow_redirects=False)
                 )
             except ImportError:
                 return None

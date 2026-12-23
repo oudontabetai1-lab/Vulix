@@ -2218,6 +2218,26 @@ class LLMAnalysisRuntime:
                     prompt_for_call = (
                         spec.prompt if complete_callable is _REAL_COMPLETE_TEXT else sanitized_prompt
                     )
+                    # 候補へ切り替えるときは、その接続の provider / model で予約し直す。
+                    def _reserve_for_connection(pg, _now=now, _in=est_in, _out=est_out, _time=est_time):
+                        nonlocal reserved
+                        prov = llm_endpoint.canonical_provider(pg.provider)
+                        name = str(getattr(pg, f"{prov}_model", "") or "")
+                        if reserved.reservation_id in self._active_reservations and (
+                            (prov, name) == (reserved.provider, reserved.model)
+                        ):
+                            return True
+                        self._release_reservation(reserved)
+                        swapped = self._try_reserve_budget(
+                            job_id=job.id, is_background=job.background, provider=prov, model=name,
+                            estimated_input_tokens=_in, estimated_output_tokens=_out,
+                            estimated_elapsed_seconds=_time, now=_now,
+                        )
+                        if isinstance(swapped, BudgetDecision):
+                            return False
+                        reserved = swapped
+                        return True
+
                     started = now
                     text: Optional[str] = None
                     status: str = "transient"
@@ -2227,22 +2247,23 @@ class LLMAnalysisRuntime:
 
                     try:
                         try:
-                            raw_res = await asyncio.wait_for(
-                                complete_callable(
-                                    self.pg,
-                                    prompt_for_call,
-                                    max_tokens=spec.max_tokens,
-                                    temperature=spec.temperature,
-                                    timeout=timeout_seconds,
-                                    retries=0,
-                                    return_status=True,
-                                    caller=caller,
-                                    prompt_template_version=spec.prompt_template_version or caller,
-                                    evidence=evidence_summary,
-                                ),
-                                # 各接続に timeout_seconds を与える（全体を1接続分で打ち切らない）。
-                                timeout=timeout_seconds * (1 + llm_client.fallback_count(self.pg)),
-                            )
+                            with llm_client.connection_gate(_reserve_for_connection):
+                                raw_res = await asyncio.wait_for(
+                                    complete_callable(
+                                        self.pg,
+                                        prompt_for_call,
+                                        max_tokens=spec.max_tokens,
+                                        temperature=spec.temperature,
+                                        timeout=timeout_seconds,
+                                        retries=0,
+                                        return_status=True,
+                                        caller=caller,
+                                        prompt_template_version=spec.prompt_template_version or caller,
+                                        evidence=evidence_summary,
+                                    ),
+                                    # 各接続に timeout_seconds を与える（全体を1接続分で打ち切らない）。
+                                    timeout=timeout_seconds * (1 + llm_client.fallback_count(self.pg)),
+                                )
                             if isinstance(raw_res, tuple) and len(raw_res) == 2:
                                 text, status = raw_res[0], str(raw_res[1])
                             else:

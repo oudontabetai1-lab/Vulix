@@ -1026,20 +1026,20 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
     if provider == "claude":
         from browser_use.llm import ChatAnthropic
         import os
-        import httpx
+        import anthropic
         api_key = os.environ.get("ANTHROPIC_API_KEY")
         if not api_key:
             raise RuntimeError("ANTHROPIC_API_KEY 環境変数が設定されていません。")
         kwargs = {"model": model or "claude-sonnet-4-5-20250929", "api_key": api_key}
         # SDK の既定はリダイレクトを追う。送信判定した宛先以外へ送らない。
-        kwargs["http_client"] = httpx.AsyncClient(follow_redirects=False)
+        kwargs["http_client"] = anthropic.DefaultAsyncHttpxClient(follow_redirects=False)
         if timeout is not None:
             kwargs["timeout"] = float(timeout)
         return ChatAnthropic(**kwargs)
 
     elif provider in ("openai", "openai_compatible"):
         from browser_use.llm import ChatOpenAI
-        import httpx
+        import openai
         from . import llm_endpoint
         api_key = api_key_override or llm_endpoint.resolve_api_key(provider)
         if not api_key:
@@ -1051,7 +1051,7 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
         # openai_compatible のときだけカスタムエンドポイントへ向ける。値はここで
         # 解決して直接渡すため、グローバル env を書き換えない（operator 設定を壊さない）。
         kwargs = {"model": model or "gpt-4o-mini", "api_key": api_key}
-        kwargs["http_client"] = httpx.AsyncClient(follow_redirects=False)
+        kwargs["http_client"] = openai.DefaultAsyncHttpxClient(follow_redirects=False)
         if timeout is not None:
             kwargs["timeout"] = float(timeout)
         base = llm_endpoint.resolve_instance_base(provider, base_url)

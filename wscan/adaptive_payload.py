@@ -443,6 +443,11 @@ class AdaptivePayloadEngine:
     Reuses the same LLM provider configured in PayloadGenerator.
     """
 
+    _last_call_timeout = llm_client.CallLocal(False)
+    _last_call_bad_status = llm_client.CallLocal(None)
+    _last_call_error = llm_client.CallLocal(False)
+    _last_call_refused = llm_client.CallLocal(False)
+
     def __init__(self, payload_gen: "PayloadGenerator"):
         self.pg = payload_gen
         self._last_call_timeout: bool = False
@@ -661,10 +666,7 @@ class AdaptivePayloadEngine:
             # 接続 1 件分。use_role / フォールバック接続内で呼ばれ、egress 判定・鍵チェック・
             # 実呼び出し・監査のすべてを同じ解決結果で行う。prompt は毎回元から sanitize する。
             _t0 = _time.monotonic()
-            self._last_call_timeout = False
-            self._last_call_bad_status = None
-            self._last_call_error = False
-            self._last_call_refused = False
+            llm_client.new_call_state()
             provider = self.pg.provider
             _resolved_model = getattr(self.pg, f"{provider}_model", "") or ""
             _avail_key = llm_client.availability_key(self.pg, model=_resolved_model)
@@ -733,7 +735,7 @@ class AdaptivePayloadEngine:
                 # Claude は Anthropic SDK が透過 retry しうるため実回数不明＝None。OpenAI/Gemini/Ollama の
                 # 自前 helper は httpx 1 回きりで retry ループを持たないので 0 と確定できる。
                 retries=(None if provider == "claude" else 0),
-                prompt_chars=len(prompt) if isinstance(prompt, str) else None,
+                prompt_chars=len(safe_prompt),
                 response_chars=len(raw) if isinstance(raw, str) else 0,
                 caller="adaptive_payload.mutate_payload",
                 exception_type=exc_type,
@@ -866,6 +868,9 @@ class AdaptivePayloadEngine:
                             break
                         try:
                             data = json.loads(data_str)
+                            if llm_client.is_refusal_choice((data.get("choices") or [None])[0]):
+                                self._last_call_refused = True
+                                break
                             chunk = (
                                 data.get("choices", [{}])[0]
                                 .get("delta", {})
@@ -885,6 +890,8 @@ class AdaptivePayloadEngine:
                 self._last_call_bad_status = status_holder["bad"]
                 self._last_call_refused = bool(status_holder.get("refused"))
                 console.print(f"[yellow][AdaptiveAI] OpenAI error {status_holder['bad']}[/yellow]")
+                return None
+            if self._last_call_refused:
                 return None
             return full or None
         except (asyncio.TimeoutError, httpx.TimeoutException):
@@ -918,6 +925,9 @@ class AdaptivePayloadEngine:
                 ),
                 timeout=_timeout,
             )
+            if getattr(resp, "stop_reason", None) == "refusal":
+                self._last_call_refused = True
+                return None
             text = resp.content[0].text if getattr(resp, "content", None) else ""
             if text:
                 sys.stdout.write(text)

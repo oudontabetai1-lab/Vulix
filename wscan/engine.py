@@ -863,6 +863,32 @@ _DOM_OBS_CHECKS = frozenset({"xss", "dom_xss"})
 
 
 
+# LLM 枯渇の一時停止中に全画面が切断した場合、再接続を待つ秒数。
+OPERATOR_RECONNECT_GRACE_SECONDS = 60.0
+
+
+def _stop_for_llm(engine) -> None:
+    engine._llm_stop = True
+    engine.scan_aborted = True
+    engine.controller.request_abort()
+
+
+async def _stop_when_operator_leaves(engine, role: str, reason: str) -> None:
+    """LLM 枯渇の一時停止中に操作者がいなくなったら、猶予の後に stop にする。"""
+    gone_since = None
+    while engine.controller.system_paused():
+        if engine.monitor.has_operator():
+            gone_since = None
+        else:
+            gone_since = time.monotonic() if gone_since is None else gone_since
+            if time.monotonic() - gone_since >= OPERATOR_RECONNECT_GRACE_SECONDS:
+                engine.wave_errors.append(f"llm_exhausted:stop:{role or 'default'}:{reason}")
+                console.print("[yellow]操作画面が切断されたままのため、スキャンを中断します[/yellow]")
+                _stop_for_llm(engine)
+                return
+        await asyncio.sleep(min(1.0, OPERATOR_RECONNECT_GRACE_SECONDS / 4))
+
+
 def _adaptive_checkpoint_check(check_name: str) -> str:
     """adaptive の完了単位を check_type ごとに生成する。"""
     return f"(adaptive:{check_name})"
@@ -3477,6 +3503,8 @@ class ScanEngine:
     ) -> None:
         if not self.enable_checkpoint or self.checkpoint is None:
             return
+        if self._llm_holds_checkpoint():
+            return
         self.checkpoint.mark_done(url, field_name, form_index, check, is_url_param)
 
     def _checkpoint_truncation_exhausted_ip(self, ip, check: str) -> bool:
@@ -3530,6 +3558,8 @@ class ScanEngine:
 
     def _checkpoint_mark_done_ip(self, ip, check: str) -> None:
         if not self.enable_checkpoint or self.checkpoint is None:
+            return
+        if self._llm_holds_checkpoint():
             return
         self.checkpoint.mark_done_ip(ip, check)
 
@@ -4201,6 +4231,7 @@ class ScanEngine:
 
         scan_aborted = False
         self.scan_aborted = False
+        self._llm_gate_open = True  # 検査中だけ、LLM 枯渇の通知で呼び出し元を止める
         try:
             await self._browser.init()
             self._browser_ready = True  # init 成功後のみ browser 前提を「充足」とみなす
@@ -4392,6 +4423,7 @@ class ScanEngine:
             raise
 
         finally:
+            self._llm_gate_open = False
             self.controller.stop()
 
             # ── Phase 4.5: Verification ──────────────────────────────────
@@ -4449,6 +4481,8 @@ class ScanEngine:
             self._profile("report: start")
             await self._phase_report_async()
             self._profile("report: done")
+            # 検査後（レポート生成中）の stop も終端状態は中断にする。
+            scan_aborted = scan_aborted or self.scan_aborted
 
             if self.monitor:
                 self.monitor.api_findings = [f.to_dict() for f in self.all_findings]
@@ -9767,6 +9801,12 @@ class ScanEngine:
             return
         try:
             data["observability"] = self._observability_report_data()
+            if getattr(self, "scan_aborted", False) and not data.get("aborted"):
+                # AI 分析中の stop は core evidence の保存後に起きるので、終端状態を直す。
+                from .terminal_outcome import terminal_outcome
+                data.update(aborted=True, status="aborted", terminal_outcome=terminal_outcome(
+                    "aborted", "; ".join(str(reason) for reason in self.wave_errors)
+                ))
             # アトミックに置換する。write_text は書き込み前に既存の有効な evidence.json を
             # truncate するため、途中中断/ディスク満杯で core evidence を空/破損させ得る。
             # 一時ファイルへ書き切ってから os.replace で入れ替える（失敗時も元ファイルは無傷）。
@@ -9785,24 +9825,46 @@ class ScanEngine:
             pass
 
     async def _on_llm_exhausted(self, action: str, role: str, reason: str) -> None:
-        """LLM の主接続と候補が尽きたときの pause / stop（``llm.on_llm_exhausted``）。"""
-        if action == "pause" and self.monitor is None:
-            console.print(
-                "[yellow]on_llm_exhausted: pause は操作画面が無いため stop として扱います[/yellow]"
-            )
-            action = "stop"
-        self.wave_errors.append(f"llm_exhausted:{action}:{role or 'default'}:{reason}")
-        if action == "stop":
-            self.controller.request_abort()
-            message = "LLM の接続候補が尽きたため、スキャンを中断します"
-        elif self.controller.request_pause():
-            message = "LLM の接続候補が尽きたため一時停止しました。再開か中止を選んでください"
-            await self.monitor.emit_intervention_state(paused=True)
-        else:
-            return  # 検査ループ終了後（レポート生成中など）は止める対象が無い
-        console.print(f"[yellow]{message}[/yellow]")
-        if self.monitor:
-            await self.monitor.emit_status(message, "paused" if action == "pause" else "warning")
+        """LLM の主接続と候補が尽きたときの pause / stop（``llm.on_llm_exhausted``）。
+
+        判断（pause/stop）は 1 スキャンに 1 回。検査中の呼び出しはここで止まる。stop は
+        ``AbortScan`` を送出し、pause は再開か中止まで待つので、呼び出し元が「LLM は
+        使えない」として適応検査を完了扱いにすることはない。
+        """
+        controller = self.controller
+        if not getattr(self, "_llm_exhausted_seen", False):
+            self._llm_exhausted_seen = True
+            if action == "pause" and (self.monitor is None or not self.monitor.has_operator()):
+                console.print(
+                    "[yellow]on_llm_exhausted: 操作者がいないため pause は stop として扱います[/yellow]"
+                )
+                action = "stop"
+            self.wave_errors.append(f"llm_exhausted:{action}:{role or 'default'}:{reason}")
+            if action == "stop":
+                _stop_for_llm(self)
+                message = "LLM の接続候補が尽きたため、スキャンを中断します"
+            elif controller.request_pause():
+                message = "LLM の接続候補が尽きたため一時停止しました。再開か中止を選んでください"
+                self._llm_pause_watch = asyncio.create_task(
+                    _stop_when_operator_leaves(self, role, reason)
+                )
+                await self.monitor.emit_intervention_state(paused=True)
+            else:
+                return  # 検査ループ終了後（レポート生成中など）は止める対象が無い
+            console.print(f"[yellow]{message}[/yellow]")
+            if self.monitor:
+                await self.monitor.emit_status(message, "paused" if action == "pause" else "warning")
+        if getattr(self, "_llm_gate_open", False) and (
+            getattr(self, "_llm_stop", False) or controller.system_paused()
+        ):
+            await controller.wait_if_paused_or_abort()
+
+    def _llm_holds_checkpoint(self) -> bool:
+        """LLM 枯渇の停止後・判断待ちの間は、単位を完了にしない（resume で再検査する）。"""
+        controller = getattr(self, "controller", None)
+        return getattr(self, "_llm_stop", False) or bool(
+            controller is not None and controller.system_paused()
+        )
 
     def _terminal_status(self, *, scan_aborted: Optional[bool] = None) -> str:
         """暗号化された保存証明・live completion 共通の終端ステータス判定。
