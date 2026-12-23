@@ -20,6 +20,7 @@ from collections import Counter
 from pathlib import Path
 from urllib.parse import quote
 
+import httpx
 import pytest
 from rich.console import Console
 from starlette.testclient import TestClient
@@ -30,7 +31,10 @@ from wscan import output_masks, preflight, url_scope
 from wscan.action_plan import write_action_plan
 from wscan.agent_engine import AgentEngine
 from wscan.agent_scanner_tools import AgentScannerTools
+from tests.test_directory_artifacts import scanner as artifact_scanner
+from wscan.diff_scan import diff
 from wscan.engine import ScanEngine
+from wscan.injection_point import InjectionPoint
 from wscan.llm_agent_browser import security_probe_allowed
 from wscan.monitor import MonitorServer
 from wscan.reproduction import write_reproduction_package
@@ -401,11 +405,82 @@ def test_resume_keeps_every_restored_finding(tmp_path):
                             resume_dir=str(tmp_path))
         engine._init_checkpoint()
         assert len(engine.all_findings) == 2
-        assert engine.coverage_summary() is not None
-        # 見つけ直しても増えない。
-        for url in (A, other):
-            engine._record_finding(_finding(url))
+        # 見つけ直しても増えない（scanner 経由も、engine 経由も）。
+        assert asyncio.run(engine.scanners["xss"].record_finding(
+            url=A, field_name="q", payload="p", evidence="e", pair={}, screenshot_b64="")) is None
+        engine._record_finding(_finding(other))
         assert len(engine.all_findings) == 2
+        # 読み戻した形と今回の実 URL は、同じ到達先として数える。
+        engine.reached_urls = {output_masks.mask(A), A}
+        assert len(engine.coverage_summary()["reached_urls"]) == 1
+
+
+def test_verification_uses_the_real_url_seen_in_this_run(tmp_path):
+    crawled = "http://127.0.0.1:9/c?token=DumTok-A1"
+    with output_masks.scope({"target_urls": [A]}):
+        engine = ScanEngine(url=A, checks=["xss"], output_dir=str(tmp_path), llm_provider="none")
+        engine.all_findings = [_finding(output_masks.mask(crawled))]
+        engine.visited_urls = {crawled}
+        sent = []
+
+        async def verify(finding):
+            sent.append(finding.url)
+            return "assumed"
+
+        engine._verify_one = verify
+        asyncio.run(engine._phase_verify())
+    assert sent == [crawled]
+
+
+def test_a_candidate_holding_a_secret_is_not_replayed_as_saved():
+    ip = InjectionPoint(location="url_param", url="http://127.0.0.1:9/", parameter_id="q")
+    state = cp.CheckpointState(target_url=A, checks=["xss"])
+    with output_masks.scope({"target_urls": [A]}):
+        state.save_candidate_snapshot_ip(ip, "xss", "baseline", [A], "llm")
+    [unit] = state.candidate_snapshots.values()
+    assert unit["baseline"]["secret_redacted"]
+
+
+def test_diff_compares_a_masked_previous_run_with_this_one():
+    now = [{"url": A, "field_name": "q", "check_type": "xss"}]
+    with output_masks.scope({"target_urls": [A]}):
+        result = diff([{**now[0], "url": output_masks.mask(A)}], now)
+    assert not result.new_findings and not result.fixed_findings
+
+
+def test_artifact_discovery_never_requests_a_restored_url(monkeypatch):
+    requested = []
+
+    def handler(request):
+        requested.append(str(request.url))
+        return httpx.Response(404)
+
+    scan = artifact_scanner(monkeypatch, handler)
+    scan.engine.reached_urls = {"http://fixture.test/a__redacted__.zip", "http://fixture.test/b.zip"}
+    asyncio.run(scan.scan_page("http://fixture.test/"))
+    assert any("b.zip" in url for url in requested)
+    assert not any("__redacted" in url for url in requested)
+
+
+def test_ai_outputs_are_masked_when_written(tmp_path):
+    with output_masks.scope(URLS):
+        engine = ScanEngine(url=TARGET, checks=["xss"], output_dir=str(tmp_path), llm_provider="none")
+        engine.all_findings = [_finding(TARGET)]
+
+        async def answer(*_args, **_kwargs):
+            return f"see {TARGET}"
+
+        async def available():
+            return True
+
+        engine._call_llm_text = answer
+        engine.payload_gen._check_llm_available = available
+        asyncio.run(engine._ai_analysis_report())
+        (tmp_path / "evidence.json").write_text(json.dumps({"target": TARGET}), encoding="utf-8")
+        engine._render_report_templates = lambda: None
+        engine._refresh_evidence_observability()
+        for name in ("ai_analysis.md", "ai_finding_fixes.json", "evidence.json"):
+            assert not _leaks((tmp_path / name).read_text(encoding="utf-8")), name
 
 
 def test_a_restored_value_is_never_sent(tmp_path):
@@ -416,7 +491,9 @@ def test_a_restored_value_is_never_sent(tmp_path):
                           evidence="e", request={"method": "GET", "url": url, "headers": {}},
                           injection_location="url_param")
         assert ScanEngine._finding_has_unsendable_redaction(finding)
-        assert not security_probe_allowed(url, ["http://127.0.0.1:9/"], [])
+        probe = url.replace("__redacted__@", "")  # userinfo が無ければスコープには一致する
+        assert not security_probe_allowed(probe, ["http://127.0.0.1:9/"], [])
+        assert security_probe_allowed(probe.replace("__redacted__", "1"), ["http://127.0.0.1:9/"], [])
         write_reproduction_package([finding], tmp_path)
     script = (tmp_path / "reproduce.sh").read_text(encoding="utf-8")
     assert "curl " not in script and "skipped:" in script
