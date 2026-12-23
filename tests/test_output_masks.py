@@ -391,6 +391,14 @@ def test_two_values_for_one_destination_are_told_apart_by_path_or_stay_masked():
     "&#x2F;&#x2F;127.0.0.1:19/?token=__redacted__",
     "http://127.0.0.1:9/x?next=//127.0.0.1:19/&token=__redacted__",
     "Location: //127.0.0.1:19/ token=__redacted__",
+    "///127.0.0.1:19/?token=__redacted__",
+    "////127.0.0.1:19/?token=__redacted__",
+    r"/\127.0.0.1:19/?token=__redacted__",
+    "/\t/127.0.0.1:19/?token=__redacted__",
+    "http:/\n/127.0.0.1:19/?token=__redacted__",
+    r"http:\/\/127.0.0.1:19\/?x=1&next=http://127.0.0.1:9/&token=__redacted__",
+    "http://127.0.0.1:19/\n?next=http://127.0.0.1:9/&token=__redacted__",
+    "Referer: http://127.0.0.1:19/\r\n\r\ntoken=__redacted__",
 ])
 def test_a_mark_outside_the_configured_destination_stays_masked(text):
     with output_masks.scope({"target_urls": [A, "http://127.0.0.1:9/#DumFrag-A1"]}):
@@ -398,11 +406,21 @@ def test_a_mark_outside_the_configured_destination_stays_masked(text):
     assert "Dum" not in loaded["note"] and output_masks.is_unresolved(loaded["note"])
 
 
-def test_a_scheme_relative_action_does_not_borrow_the_page_destination():
+@pytest.mark.parametrize("action", [
+    "//127.0.0.1:19/s", " //127.0.0.1:19/s", "/\t/127.0.0.1:19/s", "\\\\127.0.0.1:19/s",
+    "http:127.0.0.1:19", "%2F%2F127.0.0.1:19/s",
+])
+def test_an_unreadable_action_does_not_borrow_the_page_destination(action):
     with output_masks.scope({"target_urls": [A]}):
         loaded = output_masks.loads(json.dumps(
-            {"url": "http://127.0.0.1:9/", "form": {"action": "//127.0.0.1:19/s", "body": "token=__redacted__"}}))
+            {"url": "http://127.0.0.1:9/", "form": {"action": action, "body": "token=__redacted__"}}))
     assert output_masks.is_unresolved(loaded["form"]["body"])
+
+
+def test_a_relative_action_and_a_double_slash_path_keep_the_page_destination():
+    row = {"url": "http://127.0.0.1:9//a//b?token=DumTok-A1", "form": {"action": "s?x=1", "body": "token=DumTok-A1"}}
+    with output_masks.scope({"target_urls": [A]}):
+        assert _round_trip(row) == row
 
 
 def test_an_unresolved_mark_is_never_sent(tmp_path):

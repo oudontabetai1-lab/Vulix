@@ -52,8 +52,8 @@ KEPT_RULE = (_RE_KEPT, lambda m: f"__redacted{m[1]}__")
 _RE_SEALED = re.compile(r"__redacted(\d*)__")
 _SEPARATORS = r"[\s\"'<>\\]"
 _RE_URL_START = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)(://|%3[Aa]%2[Ff]%2[Ff])")
-# scheme の無い ``//host``（直前が scheme の ``:`` や path の文字でないもの）。
-_RE_BARE_AUTHORITY = re.compile(r"(?<![:/\w.~\]-])//[\w\[]")
+# 接続先を書ける ``scheme://`` と ``//``。path の途中の ``//``（直前が path の文字）は含めない。
+_RE_AUTHORITY = re.compile(r"(?<![\w.~\]/-])(?:([A-Za-z][A-Za-z0-9+.-]*):)?(/{2,})([^/?#\s\"'<>]*)")
 _RE_NAME_BEFORE = re.compile(r"([^?&;#=\s\"'<>]*)(?:=|%3[Dd])\Z")
 # dict の中で URL の無い文字列は、同じ dict のこれらの URL の接続先を引き継ぐ。
 _CONTEXT_KEYS = ("action", "page_url", "request_url", "target", "target_url", "url")
@@ -218,9 +218,22 @@ def _url_places(text: str):
         yield (start.start(), *_place(start[1], re.split(_SEPARATORS, rest, maxsplit=1)[0]))
 
 
-def _plain(text: str) -> str:
-    """接続先の判定用に、エスケープ（percent・HTML・``\\/``）を解いた形。"""
-    return unquote(html.unescape(text)).replace("\\/", "/").replace("\\", "/")
+def _destinations(text: str):
+    """*text* に書かれた接続先の origin。読み方が一意でない書き方があれば ``None``。
+
+    percent・HTML のエスケープは解き、URL 解析が読み飛ばす tab・改行は有無の両方を調べる。
+    ``\\``、scheme の無い ``//host``、3 本以上の ``/`` は、解析器ごとに読み方が違うので扱わない。
+    """
+    plain = unquote(html.unescape(text))
+    if "\\" in text or "\\" in plain:
+        return None
+    found: set = set()
+    for form in (plain, re.sub(r"[\t\r\n]", "", plain)):
+        for scheme, slashes, authority in _RE_AUTHORITY.findall(form):
+            if not scheme or len(slashes) != 2 or not authority:
+                return None
+            found.add(_place(scheme, authority)[0])
+    return found
 
 
 def _value_for(text: str, mark, inherited: frozenset, known: tuple):
@@ -233,18 +246,14 @@ def _value_for(text: str, mark, inherited: frozenset, known: tuple):
         kind, name = "param", re.split(r"%3F|%26|%23|u0026", named[1], flags=re.IGNORECASE)[-1]
     else:
         kind, name = "part", head[-1:]
-    # 伏せ字を含む 1 語の中で始まる URL を優先し、無ければ文字列全体、dict の順に接続先を決める。
+    destinations = _destinations(text)
+    if destinations is None:
+        return None
     before = re.split(_SEPARATORS, text[:mark.start()])[-1]
     word = before + mark[0] + re.split(_SEPARATORS, text[mark.end():], maxsplit=1)[0]
     urls = [url for url in _url_places(word) if url[0] < len(before)]
-    plain = _plain(text)
-    if _RE_BARE_AUTHORITY.search(plain):
-        return None  # ``//host/…`` は scheme が分からず、ページと別の接続先になり得る。
-    # 接続先の違う URL が混ざるときは、どれの引数か決めずに残す。
-    # 手前だけを見ると ``scheme://`` で切れる（userinfo の伏せ字）ので、host の無いものは数えない。
-    origins = ({url[1] for url in urls}
-               | {url[1] for url in _url_places(_plain(before)) if not url[1].endswith("://")}
-               or {url[1] for url in _url_places(plain)} or inherited)
+    # 伏せ字が URL の中に無ければ dict の接続先も合わせる。違う接続先が混ざるときは残す。
+    origins = destinations if urls else destinations | inherited
     if len(origins) != 1:
         return None
     (origin,) = origins
@@ -269,10 +278,11 @@ def _restore(node, inherited: frozenset, known: tuple):
             value = node.get(key)
             if not isinstance(value, str):
                 continue
-            if _RE_BARE_AUTHORITY.match(_plain(value)):
-                own.add("//")  # どの設定とも一致しない接続先
+            places = _destinations(value)
+            if places is None or (not places and re.match(r"\s*[A-Za-z][A-Za-z0-9+.-]*:", value)):
+                own.add("//")  # 読めない接続先。どの設定とも一致しないので、引き継がずに残す。
             else:
-                own.update(url[1] for url in list(_url_places(value))[:1])
+                own |= places
         inherited = frozenset(own) or inherited
         return {_restore(k, inherited, known): _restore(v, inherited, known) for k, v in node.items()}
     if isinstance(node, list):
