@@ -104,6 +104,16 @@ def test_paths_are_checked_again_when_used(monkeypatch, config):
     assert _run_serve_once(monkeypatch, _saved_config_submit(config)) == []
 
 
+def test_scope_is_checked_after_masked_urls_are_restored(monkeypatch):
+    submit = _saved_config_submit({"login_url": "__redacted__"})
+
+    async def with_default(monitor):
+        monitor.default_scan_cfg = {"login_url": "file:///tmp/a@b"}
+        await submit(monitor)
+
+    assert _run_serve_once(monkeypatch, with_default) == []
+
+
 def test_engine_receives_resolved_and_operator_paths(monkeypatch):
     absolute = str(Path.cwd() / "output" / "uploads" / "p.yaml")
     engines = _run_serve_once(monkeypatch, _saved_config_submit({

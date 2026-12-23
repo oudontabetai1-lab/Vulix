@@ -21,6 +21,7 @@ from wscan.permission_boundary import EXPLORATION_METHODS, ExecutionProfile, par
 from wscan.request_logger import redact_text as _redact_secret_text
 from wscan.runtime_scope_guard import ScopePolicy
 from wscan.settings_schema import preview_workspace_migration
+from wscan.url_scope import has_config_mark, restore_stored_config_urls
 from wscan.workspace_exploration import (
     MANUAL_OBSERVATION_CONFLICT_MESSAGE,
     WorkspaceExplorationManager,
@@ -379,7 +380,11 @@ def _read_scan_stored_config(server: Any, scan_id: str) -> dict[str, Any] | None
             raw = json.loads(cfg_file.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 inner = raw.get("config")
-                return dict(inner) if isinstance(inner, dict) else dict(raw)
+                # 保存値は画面が送り返した伏せ字のことがある。
+                return restore_stored_config_urls(
+                    inner if isinstance(inner, dict) else raw,
+                    getattr(server, "default_scan_cfg", None) or {},
+                )
         except Exception:
             pass
     ev_file = d / "evidence.json"
@@ -415,6 +420,9 @@ def _resolve_server_scope_policy(server: Any, assessment_id: str) -> tuple[Scope
             continue
         sid = str(item.get("scan_id") or "").strip()
         stored = _read_scan_stored_config(server, sid) or {}
+        # 範囲の分からない除外が残るスキャンがあれば、除外を落として広げずに探索を拒否する。
+        if has_config_mark(json.dumps(stored.get("exclude_urls") or "")):
+            return None, ""
         for u in _extract_urls(stored.get("url")) + _extract_urls(item.get("target")):
             target_urls.append(u)
         target_urls.extend(_extract_urls(stored.get("target_urls")))
@@ -440,12 +448,12 @@ def _resolve_server_scope_policy(server: Any, assessment_id: str) -> tuple[Scope
     scope_checker = getattr(server, "_scope_error", None)
     clean_targets: list[str] = []
     for u in dict.fromkeys(target_urls):
-        if callable(scope_checker) and scope_checker(u):
+        if has_config_mark(u) or (callable(scope_checker) and scope_checker(u)):
             continue
         clean_targets.append(u)
     clean_access: list[str] = []
     for u in dict.fromkeys(access_urls):
-        if callable(scope_checker) and scope_checker(u):
+        if has_config_mark(u) or (callable(scope_checker) and scope_checker(u)):
             continue
         clean_access.append(u)
     clean_exclude = list(dict.fromkeys(exclude_urls))
