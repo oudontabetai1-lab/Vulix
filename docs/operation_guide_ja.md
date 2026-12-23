@@ -314,6 +314,8 @@ python3 main.py scan https://app.example.com --har app.har
 
 運用では、まず `report.html` で全体を見て、重要 Finding は `evidence.json` と `reproduce.sh` で再現性を確認します。
 
+URL に書いた秘密は console と出力ファイルでは伏せます。`reproduce.sh` が `${VULIX_SECRET_1}` などを参照する場合は、冒頭のコメントに従って `export` してから実行してください。伏せる範囲は [README](../README.md#url-に書いた秘密は-console-と成果物に出しません) を参照してください。
+
 ## 10. Finding の確認観点
 
 検出結果は、次の順で確認します。

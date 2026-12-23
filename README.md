@@ -631,6 +631,21 @@ Agent は認証、全体探索、検査種別ごとの probe、独立再検証�
 
 通常スキャンと Agent のどちらも、出力先の `reproduction.json` と `reproduce.sh` に再現情報を出します。再現 JSON には前提条件、操作手順、期待挙動、陰性対照、検証状態を含みます。`<REDACTED>` は実行時に認可済みの値へ差し替えてください。
 
+#### URL に書いた秘密は console と成果物に出しません
+
+`scan`・`agent`・`triage`・`batch`・`serve`（通常 / Agent / Hybrid）は、console と出力先のファイルに次を出しません。実際の要求は実値のまま送ります。
+
+| URL を書いた場所 | 伏せる部分 |
+| --- | --- |
+| すべての URL | userinfo（`user:pass@`） |
+| プロキシ、ログイン URL、LLM の接続先、許可エンドポイント、Webhook | userinfo に加え、query と fragment の値 |
+| 対象・巡回・除外 URL（サーバー設定の値を使った場合） | userinfo に加え、query と fragment の値 |
+| 対象・巡回・除外 URL（CLI や画面で入力した場合） | userinfo と、`token`・`api_key`・`password` など秘密らしい名前の引数だけ。`?id=1` のような引数は再現に使うので残します（`sig` は対象外です） |
+
+- 伏せた場所は `__redacted__`（番号付きもあります）になります。同じ URL を指定して `--resume` や `--previous-scan` を使うと読み戻します。
+- `reproduce.sh` と `reproduction.json` では `${VULIX_SECRET_1}` のような環境変数の参照になります。`reproduce.sh` 冒頭のコメントに従って `export` してから実行してください（URL に書く形の値を入れます）。
+- 次は対象外です: URL の path に含めた秘密、URL の形でなく単独で現れた値、スクリーンショット、手動巡回の記録と flow ファイル（再生に使います）、以前のスキャンで保存済みのファイル。実行中に強制終了した場合は、終了時の確認が走らないため、伏せ切れないファイルが残ることがあります。
+
 ### `triage` — ペイロード非投入の高速評価
 
 ```bash

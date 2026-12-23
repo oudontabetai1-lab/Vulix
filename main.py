@@ -5365,6 +5365,7 @@ def _mask_urls_from(cfg: dict) -> dict:
         targets=[cfg.get("url"), cfg.get("target_urls")],
         access=cfg.get("access_urls"),
         exclude=cfg.get("exclude_urls"),
+        flows=cfg.get("flows"),  # CLI の --flows はファイル名なので読み飛ばされる
         proxy=cfg.get("proxy") or "",
         login_url=cfg.get("login_url") or "",
         llm_base_urls=[str(cfg.get(key) or "") for key in (

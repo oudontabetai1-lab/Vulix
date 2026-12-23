@@ -627,7 +627,7 @@ HTML レポートのバッジ:
 | `report_executive.html` | 管理層向けサマリー |
 | `report_developer.html` | 開発者向け詳細 |
 | `evidence.json` | Finding と証跡 JSON |
-| `reproduction.json`, `reproduce.sh` | 再現情報 |
+| `reproduction.json`, `reproduce.sh` | 再現情報。URL の秘密を伏せた箇所は `${VULIX_SECRET_n}` になるので、`export` してから実行 |
 | `report.sarif` | CI/CD 用 SARIF。全 Finding を保持し、未確証は `level: note` |
 | `remediation_plan.md`, `remediation_tasks.json` | 修正計画とタスク |
 | `http_requests.jsonl`, `payloads.jsonl` | 通信と投入ペイロードの監査ログ |

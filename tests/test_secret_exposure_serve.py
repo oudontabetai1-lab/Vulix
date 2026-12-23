@@ -141,7 +141,9 @@ def test_serve_masks_the_config_snapshot_when_it_is_written(monkeypatch, tmp_pat
     async def awaiting(monitor):
         if not monitors:
             monitors.append(monitor)
-            monitor.scan_request_data = {"url": target, "checks": ["xss"], "llm": "none"}
+            step = {"action": "goto", "url": "http://op:DumSnap-Pw3@app.test/?token=DumSnap-Tk4"}
+            monitor.scan_request_data = {"url": target, "checks": ["xss"], "llm": "none",
+                                         "flows": [{"name": "f", "steps": [step]}]}
             monitor.scan_request_event.set()
 
     monkeypatch.setattr(main, "_CFG", {"llm_provider": "none"})
@@ -160,4 +162,4 @@ def test_serve_masks_the_config_snapshot_when_it_is_written(monkeypatch, tmp_pat
         await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(run())
-    assert seen and "DumSnap-Pw1" not in seen[0] and "DumSnap-Tk2" not in seen[0]
+    assert seen and "DumSnap-" not in seen[0]
