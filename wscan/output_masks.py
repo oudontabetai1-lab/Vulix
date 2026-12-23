@@ -81,16 +81,18 @@ def _forms(text: str) -> list:
     return [text, *sorted(forms - {text, ""})]
 
 
-def _userinfo(url: str, strict: bool) -> str:
+def _userinfos(url: str, strict: bool) -> list:
+    """userinfo の候補。区切り方が一意でなければ両方返し、両方伏せる。"""
     rest = re.sub(r"^(?:[A-Za-z][A-Za-z0-9+.-]*:)?//", "", url)
     authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
     userinfo, _at, host = authority.rpartition("@")
     # パスワードに生の ``/?#`` があると authority が途中で切れる（``user:123/x@host``）。
     # *strict*（path に ``@`` を書かない接続先）か、残りが host:port でなければ、最後の ``@``
-    # までを userinfo とみなす（伏せ過ぎる側に倒す）。
+    # までも userinfo の候補にする（伏せ過ぎる側に倒す）。
+    longer = ""
     if "@" in rest[len(authority):] and (strict or not url_scope._RE_HOST_PORT.match(host)):
-        return rest.rpartition("@")[0]
-    return userinfo
+        longer = rest.rpartition("@")[0]
+    return [value for value in (userinfo, longer) if value]
 
 
 def _atoms(inputs: tuple) -> list:
@@ -105,8 +107,7 @@ def _atoms(inputs: tuple) -> list:
         for url in _lines(raw):
             if url_scope.has_config_mark(url):
                 continue
-            userinfo = _userinfo(url, key in _ALWAYS_KEYS)
-            if userinfo:
+            for userinfo in _userinfos(url, key in _ALWAYS_KEYS):
                 add("userinfo", "", userinfo, True)
             every = key in _ALWAYS_KEYS or url in restored
             tail = re.sub(r"^[^?#]*", "", url)

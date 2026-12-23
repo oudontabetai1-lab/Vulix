@@ -85,6 +85,13 @@ def test_userinfo_with_raw_delimiters_is_masked_whole(userinfo):
         assert "ss-Ee5" not in output_masks.mask(f"proxy={proxy}")
 
 
+def test_an_at_sign_later_in_the_url_does_not_replace_the_real_userinfo():
+    login_url = "http://op:DumPx-Hh8@127.0.0.1:9/login?user=a@b.test"
+    with output_masks.scope({"login_url": login_url}):
+        for text in (login_url, "http://op:DumPx-Hh8@127.0.0.1:9/other"):
+            assert "DumPx-Hh8" not in output_masks.mask(text)
+
+
 def test_at_sign_in_a_target_path_stays_readable():
     url = "http://127.0.0.1:9/users/a@b.test"
     with output_masks.scope({"target_urls": [url]}):
