@@ -9394,7 +9394,8 @@ class ScanEngine:
 
         # 読み戻した finding の URL は伏せた形。今回の実 URL が 1 つに決まるものだけ戻す。
         for f in self.all_findings:
-            f.url = output_masks.real_url(f.url, (*self.visited_urls, *self.reached_urls))
+            if output_masks.is_unresolved(f.url):
+                f.url = output_masks.real_url(f.url, (*self.visited_urls, *self.reached_urls))
         to_verify = [
             f for f in self.all_findings
             if f.check_type in self._VERIFIABLE_CHECKS and not f.dialog_confirmed

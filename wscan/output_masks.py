@@ -130,15 +130,14 @@ class _Rule:
     """``pattern.sub`` と同じ結果を、手掛かりがある所の周りだけ試して得る。
 
     先頭が後読みの正規表現は全位置を試すので、checkpoint の全文へ検査単位ごとに当てると、欄ごとの
-    時間予算を超えて残りの検査が打ち切られる。*first* は一致に必ず含まれる文字列、*then* はその後ろの
-    *gap* 文字以内に必ずある文字列（正規表現）。短い値でも、この組なら候補が絞れる。
+    時間予算を超えて残りの検査が打ち切られる。*first* は一致に必ず含まれる文字列、*after* はその直後から
+    読める形（正規表現）。短い値でも、この組なら候補が絞れる。
     """
 
-    def __init__(self, compiled, first: str = "", then: str = "", gap: int = 0, lead: int = 0):
+    def __init__(self, compiled, first: str = "", after: str = "", lead: int = 0):
         self.compiled, self.pattern, self.first = compiled, compiled.pattern, first
         self.lead = lead  # 手掛かりより前で一致が始まる最大の文字数
-        near = f"(?=[^\n]{{0,{gap}}}?(?:{then}))" if then else ""
-        self.anchor = re.compile(re.escape(first) + near) if first else None
+        self.anchor = re.compile(re.escape(first) + (f"(?={after})" if after else "")) if first else None
 
     def sub(self, replace, text: str) -> str:
         if not self.anchor:
@@ -220,14 +219,16 @@ def _atoms(inputs: tuple) -> list:
 def _rule(kind: str, name: str, value: str) -> _Rule:
     """1 つの値の規則。group は 1 が値の前、2 が値、3 があれば値の後ろ。"""
     body, run = _flex(value), _run(value)
-    gap = _PER_BYTE * (len(f"{name}={value}".encode("utf-8", "surrogatepass")) + 1)
-    suffix, end, first, then = "", "", run, ""
+    # 手掛かりの後ろ、*gap* 文字以内に必ずある文字列を *then* に置く。
+    gap = f"[^\n]{{0,{_PER_BYTE * (len(f'{name}={value}'.encode('utf-8', 'surrogatepass')) + 1)}}}?"
+    suffix, end, first, after = "", "", run, ""
     before = unquote_plus(value)
     before = before[:before.find(run)]  # 手掛かりより前に書かれる文字
     if kind == "userinfo":
         # ``2F`` は encode された ``/``（``%2F``・``%252F``・``\u002f``）。
         prefix = r"(?:(?<![A-Za-z0-9._+-])|(?<=2[Ff]))()"
-        suffix, then = f"({_char('@')})", "@|40|64;|commat"
+        suffix = f"({_char('@')})"
+        after = _char("@") if run == value else f"{gap}(?:@|40|64;|commat)"
     elif kind == "part":
         prefix, end, before = f"({_char(name)})", _SHORT_END, name + before
     else:
@@ -237,11 +238,13 @@ def _rule(kind: str, name: str, value: str) -> _Rule:
             end = _SHORT_END
         if label := _run(name):
             decoded = unquote_plus(name)
-            first, then, before = label, re.escape(run), decoded[:decoded.find(label)]
+            first, before = label, decoded[:decoded.find(label)]
+            # 名前が英数字だけなら、直後は ``=``。1 文字の名前でも候補はそこだけになる。
+            after = (_char("=") if label == name else "") + (gap + re.escape(run) if run else "")
         else:
             before = f"{unquote_plus(name)}={before}"
     compiled = re.compile(f"{prefix}({body}){suffix}{end}")
-    return _Rule(compiled, first, then, gap, _PER_BYTE * len(before.encode("utf-8", "surrogatepass")))
+    return _Rule(compiled, first, after, _PER_BYTE * len(before.encode("utf-8", "surrogatepass")))
 
 
 def _around(match, mark: str) -> str:
