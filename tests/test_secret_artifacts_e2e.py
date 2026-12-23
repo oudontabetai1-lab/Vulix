@@ -1,0 +1,190 @@
+"""実スキャンの console・成果物・読み取り API に、設定した秘密が残らないこと（``WSCAN_E2E=1`` の opt-in）。
+
+127.0.0.1 の模擬対象・forward proxy・LLM・Webhook へ CLI の ``scan`` を 1 本流し、出力ディレクトリの
+全ファイル（zip は展開）・console・読み取り API を、生とエンコード済みの形で検索する。
+書き出し口が増えて漏れた場合もここで落ちる。秘密はすべてダミー値。
+"""
+from __future__ import annotations
+
+import html
+import io
+import json
+import os
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.request
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, quote_plus, urlsplit
+
+import pytest
+
+from tests.ui_harness import require_browser
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("WSCAN_E2E", "").strip().lower() not in {"1", "true", "yes", "on"},
+    reason="set WSCAN_E2E=1 to run the scan artifact leak check",
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+SECRETS = (
+    "DumTargetPw-A1", "DumTargetTok-B2", "DumLoginQ-C3", "DumLoginFrag-D4", "DumProxyPw-E5",
+    "DumLlmPw-F6", "DumLlmQ-G7", "DumHookPw-H8", "DumHookPath-I9", "DumHookQ-J0", "DumAuthPw-K1",
+    "Dum+Enc/L2=",
+)
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def _body(self) -> bytes:
+        return self.rfile.read(int(self.headers.get("content-length") or 0))
+
+    def _send(self, code: int, text: str, ctype: str = "text/html; charset=utf-8", extra=()):
+        data = text.encode()
+        self.send_response(code)
+        for name, value in (("Content-Type", ctype), ("Content-Length", str(len(data))), *extra):
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class _Target(_Handler):
+    def do_GET(self):
+        url = urlsplit(self.path)
+        query = parse_qs(url.query)
+        if url.path == "/login":
+            return self._send(200, '<form method="post"><input name="username">'
+                                   '<input name="password" type="password"><button>in</button></form>')
+        error = "<p>You have an error in your SQL syntax</p>" if "'" in query.get("id", [""])[0] else ""
+        self._send(200, f"<h1>Shop</h1><p>you searched {query.get('q', [''])[0]}</p>{error}"
+                        '<form action="/search"><input name="q"><button>go</button></form>'
+                        '<a href="/item?id=2">item</a>')
+
+    def do_POST(self):
+        self._body()
+        self._send(302, "", extra=[("Location", "/"), ("Set-Cookie", "session=abc123def; Path=/")])
+
+
+class _Proxy(_Handler):
+    """127.0.0.1 宛てだけを中継する forward proxy。"""
+
+    def _relay(self):
+        if not self.path.startswith("http://127.0.0.1"):
+            return self._send(403, "external blocked")
+        request = urllib.request.Request(self.path, data=self._body() or None, method=self.command)
+        for name, value in self.headers.items():
+            if name.lower() not in ("host", "proxy-authorization", "proxy-connection", "connection",
+                                    "content-length", "accept-encoding"):
+                request.add_header(name, value)
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                return None
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+        try:
+            response = opener.open(request, timeout=10)
+        except urllib.error.HTTPError as error:
+            response = error
+        payload = response.read()
+        self.send_response(response.code)
+        for name, value in response.headers.items():
+            if name.lower() not in ("connection", "content-length", "server", "date"):
+                self.send_header(name, value)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(payload)
+
+    do_GET = do_POST = do_HEAD = do_OPTIONS = do_PUT = do_DELETE = _relay
+
+
+class _Llm(_Handler):
+    def do_GET(self):
+        self._send(200, '{"data":[{"id":"m"}]}', "application/json")
+
+    def do_POST(self):
+        if json.loads(self._body() or b"{}").get("stream"):
+            chunk = json.dumps({"choices": [{"delta": {"content": "[]"}}]})
+            return self._send(200, f"data: {chunk}\n\ndata: [DONE]\n\n", "text/event-stream")
+        self._send(200, json.dumps({"choices": [{"message": {"content": "[]"}}]}), "application/json")
+
+
+class _Hook(_Handler):
+    def do_POST(self):
+        self._body()
+        self._send(500, "no")  # 送信失敗の表示にも URL を出さない
+
+
+@pytest.fixture
+def ports():
+    servers = []
+    for handler in (_Target, _Proxy, _Llm, _Hook):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        servers.append(server)
+    yield [server.server_address[1] for server in servers]
+    for server in servers:
+        server.shutdown()
+        server.server_close()
+
+
+def _leaks(name: str, text: str) -> list[str]:
+    found = []
+    for secret in SECRETS:
+        forms = {secret, quote(secret, safe=""), quote_plus(secret), quote(secret), html.escape(secret),
+                 quote(quote(secret, safe=""), safe="")}
+        if any(form in text or form.lower() in text for form in forms):
+            found.append(f"{secret} in {name}")
+    return found
+
+
+def test_scan_console_files_and_read_apis_contain_no_configured_secret(tmp_path, monkeypatch, ports):
+    require_browser()
+    target, proxy, llm, hook = ports
+    output = tmp_path / "output" / "20261201_000000"
+    env = {**os.environ, "WSCAN_STATE_DIR": str(tmp_path / "state"), "WSCAN_NO_AUTO_OPEN": "1",
+           "PLAYWRIGHT_HTML_OPEN": "never", "WSCAN_LLM_API_KEY": "dummy-key"}
+    scan = subprocess.run([
+        sys.executable, str(ROOT / "main.py"), "scan",
+        f"http://op:DumTargetPw-A1@127.0.0.1:{target}/?page=1&token=DumTargetTok-B2&api_key=Dum%2BEnc%2FL2%3D",
+        "--no-monitor", "--headless", "--checks", "xss", "sqli", "--depth", "1", "--max-payloads", "2",
+        "--delay", "0", "--llm", "openai_compatible", "--openai-model", "m",
+        "--llm-base-url", f"http://lu:DumLlmPw-F6@127.0.0.1:{llm}/v1?ver=DumLlmQ-G7",
+        "--proxy", f"http://pu:DumProxyPw-E5@127.0.0.1:{proxy}",
+        "--login-url", f"http://127.0.0.1:{target}/login?k=DumLoginQ-C3#DumLoginFrag-D4",
+        "--auth-user", "loginuser", "--auth-pass", "DumAuthPw-K1",
+        "--notify-webhook", f"http://hu:DumHookPw-H8@127.0.0.1:{hook}/s/DumHookPath-I9?tok=DumHookQ-J0",
+        "--notify-severity", "low", "--output", str(output),
+    ], capture_output=True, text=True, env=env, cwd=tmp_path, timeout=600)
+
+    assert (output / "evidence.json").is_file() and (output / "report.html").is_file(), scan.stdout[-3000:]
+    assert json.loads((output / "evidence.json").read_text(encoding="utf-8"))["findings"]
+    leaks = _leaks("console", scan.stdout + scan.stderr)
+    for path in sorted(output.rglob("*")):
+        if path.is_file():
+            leaks += _leaks(path.name, path.read_bytes().decode("utf-8", "replace"))
+
+    import wscan.monitor as monitor_mod
+    from starlette.testclient import TestClient
+
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", output.parent)
+    server = monitor_mod.MonitorServer(port=0, output_dir=str(output.parent))
+    with TestClient(server.app) as client:
+        assert [item["id"] for item in client.get("/api/v1/scans").json()["scans"]] == [output.name]
+        for suffix in ("diff", "findings", "preflight", "crawl-graph", "knowledge-view", "task-view",
+                       "dual-graph", "traffic"):
+            leaks += _leaks(suffix, client.get(f"/api/v1/scans/{output.name}/{suffix}").text)
+        archive = client.get(f"/api/v1/scans/{output.name}/download")
+        assert archive.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(archive.content)) as bundle:
+            for member in bundle.namelist():
+                leaks += _leaks(f"zip:{member}", bundle.read(member).decode("utf-8", "replace"))
+
+    assert not leaks, "\n".join(leaks[:20])

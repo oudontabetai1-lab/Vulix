@@ -411,3 +411,4 @@ tests/test_serve_csrf_refresh_cmd.py # run_serve with uvicorn stub so excluded f
 tests/test_secret_exposure_serve.py # run_serve with uvicorn stub so excluded from required CI selection
 tests/test_serve_host_check_browser.py # local uvicorn and real Chromium; nightly で実行（.github/workflows/nightly-ui.yml）
 tests/test_serve_request_paths_run.py # run_serve with uvicorn stub so excluded from required CI selection; nightly で実行
+tests/test_secret_artifacts_e2e.py # opt-in WSCAN_E2E=1; runs a real CLI scan against local mock target, proxy, LLM and webhook
