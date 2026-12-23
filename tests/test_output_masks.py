@@ -442,6 +442,9 @@ def test_a_url_inside_a_value_does_not_replace_the_record_destination(record):
     *({"url": "http://127.0.0.1:9/", "note": f"http://127.0.0.1:9{mark}@127.0.0.1:19/?token=__redacted__"}
       for mark in ("%2F", "%23", "%3F", " ", "'")),
     {"url": "http://127.0.0.1:9 @127.0.0.1:19/?token=__redacted__"},
+    # 途中まで解いた段階だけが別の宛先を読む形。
+    {"url": "http://127.0.0.1:9/", "note": "http&#58;//127.0.0.1:9%2F@127.0.0.1:19/?token=__redacted__"},
+    {"url": "http://127.0.0.1:9/", "note": "http%3A//127.0.0.1:9&#47;@127.0.0.1:19/?token=__redacted__"},
 ])
 def test_an_unknown_or_disputed_destination_stays_masked(record):
     with output_masks.scope({"target_urls": [A]}):

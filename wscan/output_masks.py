@@ -224,14 +224,15 @@ def _url_places(text: str):
 def _destinations(text: str):
     """*text* に書かれた接続先の origin。読み方が一意でない書き方があれば ``None``。
 
-    書かれたまま、percent・HTML のエスケープを解いた形、URL 解析が読み飛ばす tab・改行を除いた形の
-    全部を調べる。``\\``、scheme の無い ``//host``、3 本以上の ``/`` は扱わない。
+    書かれたまま、percent・HTML のエスケープを途中まで／全部解いた形、それぞれ URL 解析が読み飛ばす
+    tab・改行を除いた形を調べる。``\\``、scheme の無い ``//host``、3 本以上の ``/`` は扱わない。
     """
-    plain = unquote(html.unescape(text))
-    if "\\" in text or "\\" in plain:
+    unescaped = html.unescape(text)
+    forms = {text, unescaped, unquote(text), unquote(unescaped), html.unescape(unquote(text))}
+    if any("\\" in form for form in forms):
         return None
     found: set = set()
-    for form in (text, plain, re.sub(r"[\t\r\n]", "", plain)):
+    for form in forms | {re.sub(r"[\t\r\n]", "", form) for form in forms}:
         for match in _RE_AUTHORITY.finditer(form):
             scheme, slashes, authority = match.groups()
             if not scheme or len(slashes) != 2 or not authority:
