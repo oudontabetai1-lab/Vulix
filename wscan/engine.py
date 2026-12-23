@@ -1772,7 +1772,6 @@ class ScanEngine:
         # 劣化を回収し、なお打切りなら「未完だが前進させる」checkpoint 状態へ移す。
         self._field_budget_retry_limit = 2
         self._finding_dedup: set[tuple] = set()     # (url, field_name, check_type) — prevent duplicates
-        self._restored_masked: Counter = Counter()  # 読み戻した伏せた URL の finding の dedup キー
         self.attack_plans: list = []
         self.visited_urls: set = set()
         self.reached_urls: set = set()
@@ -2961,10 +2960,8 @@ class ScanEngine:
                     if not self._check_type_in_scope(f.check_type):
                         continue
                     key = finding_dedup_key_for(f)
-                    if output_masks.is_unresolved(f.url):
-                        # 伏せた形が同じでも別の URL の finding があり得るので、全件を残す。
-                        self._restored_masked[key] += 1
-                    elif key in self._finding_dedup:
+                    # 伏せた形が同じでも別の URL の finding があり得るので、伏せ字のものは全件を残す。
+                    if key in self._finding_dedup and not output_masks.is_unresolved(f.url):
                         continue
                     self._finding_dedup.add(key)
                     self.all_findings.append(f)
@@ -9277,8 +9274,8 @@ class ScanEngine:
         if f is None:
             return
         dedup_key = finding_dedup_key_for(f)
-        restored = getattr(self, "_restored_masked", None)
-        if restored and dedup_key not in self._finding_dedup and output_masks.seen_before(restored, dedup_key):
+        if dedup_key not in self._finding_dedup and output_masks.replace_restored(
+                self.all_findings, f, finding_dedup_key_for):
             self._finding_dedup.add(dedup_key)
         if dedup_key not in self._finding_dedup:
             # Finding bypassed scanner.record_finding (e.g. direct engine creation).

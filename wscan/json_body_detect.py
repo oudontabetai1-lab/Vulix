@@ -181,7 +181,7 @@ def analyze_xss_reflection(
                 return {
                     "context": context,
                     "match": "full_payload",
-                    "snippet": output_masks.clip(source[:idx], -10) + output_masks.clip(source[idx:], len(payload) + 50),
+                    "snippet": output_masks.window(source, idx - 10, idx + len(payload) + 50),
                     "confidence": _confidence_for_context(context),
                     "raw_payload_present": True,
                     "baseline_marker_delta": None,
@@ -255,7 +255,7 @@ def analyze_xss_reflection(
             return {
                 "context": context,
                 "match": marker,
-                "snippet": output_masks.clip(source[:idx], -20) + output_masks.clip(source[idx:], len(marker) + 50),
+                "snippet": output_masks.window(source, idx - 20, idx + len(marker) + 50),
                 "confidence": _confidence_for_context(context),
                 "raw_payload_present": False,
                 "baseline_marker_delta": delta,

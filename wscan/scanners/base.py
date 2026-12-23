@@ -4117,9 +4117,6 @@ class BaseScanner(ABC):
         if dedup_key in self.engine._finding_dedup:
             return None  # duplicate
         self.engine._finding_dedup.add(dedup_key)
-        restored = getattr(self.engine, "_restored_masked", None)
-        if restored and output_masks.seen_before(restored, dedup_key):
-            return None  # 読み戻した finding を見つけ直した
 
         # Auto-assign confidence level
         if confidence is None and dialog_confirmed:
@@ -4188,6 +4185,8 @@ class BaseScanner(ABC):
             ),
             injection_source=(injection_point.source if injection_point else ""),
         )
+        if output_masks.replace_restored(self.engine.all_findings, finding, finding_dedup_key_for):
+            return None  # 読み戻した finding を見つけ直した（件数も通知も増やさない）
         self.findings.append(finding)
         self.engine.all_findings.append(finding)
         if self.monitor:

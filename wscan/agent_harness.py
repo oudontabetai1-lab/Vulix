@@ -130,7 +130,8 @@ def _redact_bounded(text: str, limit: int = 1000) -> str:
     巨大な敵対文字列を丸ごと regex に渡さないよう limit×8 字の先頭だけを伏字化し、その範囲でも
     閉じない値は境界で開いたままの機微フィールドとして末尾ごと伏せる。
     """
-    head = redact_text(output_masks.mask(text)[: limit * 8])[:limit]
+    # 切れ目に掛かった秘密も伏せられるよう、広めに取ってから伏せる。
+    head = redact_text(output_masks.mask(text[: limit * 16])[: limit * 8])[:limit]
     return _RE_JSON_TAIL.sub(lambda m: m.group(1) + '"<redacted>', head)
 
 

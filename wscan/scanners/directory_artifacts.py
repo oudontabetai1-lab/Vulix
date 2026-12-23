@@ -221,7 +221,9 @@ class DirectoryArtifactsScanner(BaseScanner):
                     observe(target, is_script=target in script_urls)
             for target in sorted(getattr(self.engine, "reached_urls", None) or ()):
                 # 読み戻した伏せ字の URL へは送らない（実 URL は今回の巡回で入る）。
-                if not output_masks.is_unresolved(target) and self._allowed(target, origin):
+                if output_masks.is_unresolved(target):
+                    self._record_scan_note(f"unresolved_url_skipped:{self.CHECK_TYPE}")
+                elif self._allowed(target, origin):
                     observe(target)
             browser = getattr(self.engine, "browser", None)
             network = getattr(browser, "network", None)

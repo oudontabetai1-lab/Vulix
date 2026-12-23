@@ -159,7 +159,7 @@ class HostHeaderScanner(BaseScanner):
                 m = _CANARY_RE.search(body)
                 if m:
                     idx = m.start()
-                    snippet = output_masks.clip(body[:idx], -60) + output_masks.clip(body[idx:], len(_CANARY_HOST) + 60)
+                    snippet = output_masks.window(body, idx - 60, idx + len(_CANARY_HOST) + 60)
                     header_name = next(iter(extra_headers.keys()))
 
                     pair = {

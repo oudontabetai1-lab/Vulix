@@ -16,18 +16,19 @@
 from __future__ import annotations
 
 import contextlib
+import html
+import json
 import logging
 import re
 import secrets
 import sys
 import time
 import traceback
-from collections import Counter
 from contextvars import ContextVar
 from dataclasses import dataclass
 from html.entities import codepoint2name
 from pathlib import Path
-from urllib.parse import unquote, unquote_plus
+from urllib.parse import quote, quote_plus, unquote, unquote_plus
 
 # import 時に本物を掴む（後から ``rich.console.Console`` を差し替えられても、本物へ当てる）。
 from rich.console import Console
@@ -43,8 +44,10 @@ _ALWAYS_KEYS = frozenset((
 # 標準の encoder が必ずそのまま出す文字の並び。探す手掛かりはここから取るので、英数字は書き方を増やさない。
 _RE_RUN = re.compile(r"[A-Za-z0-9]+")
 # 値の続きがある場合は別の値（``page=1`` と ``page=12``）。encode された ``& # ;`` は区切り。
-_SHORT_END = r"(?!(?!%(?:25){0,8}(?:26|23|3[Bb]))[A-Za-z0-9_\-/%=+~])"
-_PER_BYTE = 19  # 1 byte を書くのに使う最大の文字数（``%`` + ``25`` × 8 + 2 桁）
+_SHORT_END = r"(?!(?!%(?:25)*(?:26|23|3[Bb]))[A-Za-z0-9_\-/%=+~])"
+# 手掛かりの前後で見る、1 byte あたりの文字数（``%`` + ``25`` × 8 + 2 桁）。広げると走査が遅くなる。
+# 値そのものの多重 encode は何重でも読む。手掛かりより前の文字が 9 重を超える形だけは残る。
+_PER_BYTE = 19
 # ``--output`` が既存のディレクトリ（カレント等）のときに、掃き出しで書き換えてよい出力の名前。
 _ARTIFACT = re.compile(
     r"(?:agent_\w+|advisor_reviews|ai_\w+|batch_summary|checkpoint|evidence(?:_manifest)?"
@@ -101,22 +104,41 @@ def _char(char: str) -> str:
     code = ord(char)
     name = f"|{codepoint2name[code]}" if code in codepoint2name else ""
     forms = [
-        "".join(f"%(?:25){{0,8}}(?i:{byte:02x})" for byte in char.encode("utf-8", "surrogatepass")),
+        "".join(f"%(?:25)*(?i:{byte:02x})" for byte in char.encode("utf-8", "surrogatepass")),
         rf"&(?:amp;){{0,2}}(?:#0{{0,4}}{code}|#[xX]0{{0,4}}(?i:{code:x}){name});",
         rf"\\{{1,4}}u(?i:{code:04x})",
-        r"\\{0,4}" + re.escape(char),
     ]
+    if char == "\\":
+        # JSON の逆斜線は 1・2・4 個。次の引用符をエスケープする分までは食べない。
+        forms.append(r"\\{4}|\\{2}|\\")
+    else:
+        forms.append(r"\\{0,4}" + re.escape(char))
+    if char == "'":
+        forms.insert(0, re.escape("'\"'\"'"))  # shell の単一引用符の中
     if char == " ":
         forms.append(r"\+")
-    return f"(?>{'|'.join(forms)})"
+    # ``%`` だけは後戻りを許す。``%(?:25)*25`` が、値に続く ``25`` まで食べるため。
+    return f"({'?:' if char == '%' else '?>'}{'|'.join(forms)})"
+
+
+def _literals(value: str) -> list:
+    """標準の encoder がそのまま作る形。1 文字ごとの規則は、``%25`` や重なった逆斜線を含む値を読み切れない。"""
+    quoted = [quote(value, safe=""), quote_plus(value)]
+    quoted += [quote(form, safe="") for form in quoted]
+    quoted += [re.sub(r"%[0-9A-F]{2}", lambda m: m[0].lower(), form) for form in quoted]
+    encoded = [json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]]
+    encoded += [json.dumps(form)[1:-1] for form in encoded]
+    escaped = html.escape(value)
+    return [value, *quoted, *encoded, escaped, html.escape(escaped), repr(value)[1:-1]]
 
 
 def _flex(text: str) -> str:
-    """*text* の書き方すべてに当たる正規表現（設定どおりの形と、decode した形）。"""
+    """*text* の書き方すべてに当たる正規表現（1 文字ごとの形、設定どおりの形、decode した値を encode した形）。"""
     decoded = dict.fromkeys((unquote(text), unquote_plus(text)))
-    forms = ["".join(map(_char, value)) for value in decoded]
-    if text not in decoded:
-        forms.insert(0, re.escape(text))
+    # 1 文字ごとの形を先に当てる（多重の encode を最後まで読む）。そのままの形は長い順。
+    literals = sorted(dict.fromkeys([text, *(f for value in decoded for f in _literals(value))]),
+                      key=len, reverse=True)
+    forms = [*("".join(map(_char, value)) for value in decoded), *map(re.escape, literals)]
     return f"(?:{'|'.join(forms)})"
 
 
@@ -289,11 +311,28 @@ def clip(text, limit: int):
     return masked[limit:] if limit < 0 else masked[:limit]
 
 
+def window(text: str, start: int, end: int) -> str:
+    """*text* の ``start:end`` を伏せて返す。端が秘密の途中なら、秘密の全体を含むまで広げる。
+
+    中ほどの抜粋は、前後を分けて伏せると、切れ目に掛かった秘密が残る。
+    """
+    spans: list = []
+    for rule, _replace in current_rules():
+        rule.sub(lambda m: spans.append(m.span()) or m[0], text)
+    start, end = max(start, 0), min(end, len(text))
+    for low, high in sorted(spans, reverse=True):
+        start = low if low < start < high else start
+    for low, high in sorted(spans):
+        end = high if low < end < high else end
+    return mask(text[start:end])
+
+
 def mask_key(url: str) -> str:
     """永続キー用の伏せ方。別の URL が同じキーになって、未検査のまま飛ばされないようにする。
 
-    その URL の接続先に設定した値が、同じ種類・名前で 1 つだけのときは ``\\x1e\\x1e``（次の実行とも
-    一致する）。それ以外は、この実行だけの乱数の印にする（次の実行ではやり直しになる）。
+    次の実行とも一致する印（種類と名前入り）にするのは、userinfo と秘密らしい名前の引数のうち、
+    その URL の接続先に設定した値が 1 つだけのもの。それ以外は、この実行だけの乱数の印にする
+    （次の実行ではやり直しになる。普通の引数や route を変えた URL を「済み」にしない）。
     ``\\x1e`` は URL に生では現れないので、対象が返した文字列とは一致しない。
     """
     session = _SESSION.get()
@@ -302,9 +341,12 @@ def mask_key(url: str) -> str:
     origin = _origin(url)
     text = url.replace("\x1e", "%1E")
     for rule, kind, name, value in session.keys:
+        stable = kind == "userinfo" or (kind == "param" and url_scope.is_sensitive_query_key(name))
+
         def replace(match):
-            tag = ""
-            if match[2] != value or session.single.get((origin, kind, name)) != {value}:
+            if stable and match[2] == value and session.single.get((origin, kind, name)) == {value}:
+                tag = f"{kind}.{quote(name, safe='')}"
+            else:
                 tag = f"{session.nonce}.{session.tags.setdefault(match[2], len(session.tags))}"
             return _around(match, f"\x1e{tag}\x1e")
 
@@ -327,13 +369,20 @@ def real_url(shown: str, known=()) -> str:
     return found.pop() if len(found) == 1 else shown
 
 
-def seen_before(restored: Counter, key: tuple) -> bool:
-    """読み戻した finding（URL は伏せた形）を見つけ直したか。1 件につき 1 回だけ数える。"""
+def replace_restored(findings: list, finding, key_of) -> bool:
+    """読み戻した finding（URL は伏せた形）を見つけ直した場合は、今回のものへ置き換える。
+
+    読み戻した側は再送できないので、残すと今回確認できた検出まで未確証になる。件数は変えない。
+    """
+    key = key_of(finding)
     masked = (mask(key[0]), *key[1:])
-    if masked == key or restored[masked] <= 0:
+    if masked == key:
         return False
-    restored[masked] -= 1
-    return True
+    for index, old in enumerate(findings):
+        if is_unresolved(old.url) and key_of(old) == masked:
+            findings[index] = finding
+            return True
+    return False
 
 
 def drop_reseen(urls) -> set:

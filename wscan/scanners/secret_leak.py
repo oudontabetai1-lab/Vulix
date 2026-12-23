@@ -220,8 +220,7 @@ def scan_text_for_secrets(text: str) -> list[dict]:
             seen.add(key)
             start = max(0, match.start() - 40)
             end = min(len(text), match.end() + 40)
-            snippet = (output_masks.clip(text[:match.start()], -40)
-                       + output_masks.clip(text[match.start():], end - match.start())).replace("\n", " ")
+            snippet = output_masks.window(text, start, end).replace("\n", " ")
             findings.append(
                 {
                     "label": label,

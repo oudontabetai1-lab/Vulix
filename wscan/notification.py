@@ -18,7 +18,7 @@ Notification Manager
 """
 from __future__ import annotations
 
-from . import output_masks
+from . import output_masks, url_scope
 import asyncio
 import re
 import time
@@ -297,7 +297,8 @@ class NotificationManager:
             async with httpx.AsyncClient(timeout=10.0) as client:
                 resp = await client.post(
                     self.webhook_url,
-                    json=payload,
+                    # サーバー設定の URL の秘密は、どの項目にも出さない。
+                    json=url_scope.apply_url_masks(payload, output_masks.current_rules()),
                     headers={"Content-Type": "application/json"},
                 )
                 if resp.status_code not in (200, 201, 202, 204):

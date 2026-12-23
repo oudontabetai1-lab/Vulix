@@ -16,17 +16,18 @@ import re
 import subprocess
 import sys
 import time
-from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import quote
 
+import httpx
 import pytest
 from rich.console import Console
 from starlette.testclient import TestClient
 
 import wscan.monitor as monitor_mod
 from wscan import checkpoint as cp
-from wscan import output_masks, preflight, url_scope
+from wscan import notification, output_masks, preflight, url_scope
 from wscan.action_plan import write_action_plan
 from wscan.agent_engine import AgentEngine
 from wscan.agent_scanner_tools import AgentScannerTools
@@ -370,6 +371,8 @@ def test_a_real_url_comes_only_from_an_exact_single_match():
         # 今回の巡回で知った URL だけが追加の候補。無ければ伏せた形のまま。
         assert output_masks.real_url(shown_c) == shown_c
         assert output_masks.real_url(shown_c, [crawled]) == crawled
+        # 読み戻した伏せ字の URL は候補にしない。
+        assert output_masks.real_url(shown_c, [shown_c, crawled]) == crawled
         # 別の接続先の値が、この接続先へ入ることはない。
         foreign = "http://127.0.0.1:19/cb?token=__redacted__"
         assert output_masks.real_url(foreign, [A, B, crawled]) == foreign
@@ -379,16 +382,19 @@ def test_a_real_url_comes_only_from_an_exact_single_match():
         assert output_masks.real_url(shown) == shown
 
 
-def test_restored_findings_are_all_kept_and_each_is_matched_once():
-    """同じ形に伏せられた別の URL の finding を、1 件にまとめない。"""
+def test_a_restored_finding_is_replaced_by_the_one_seen_again():
+    """同じ形に伏せられた別の URL の finding は 1 件にまとめず、見つけ直した分は今回のものにする。"""
     other = A.replace("DumTok-A1", "DumTok-A9")
     with output_masks.scope({"target_urls": [A, other]}):
-        key = finding_dedup_key("xss", output_masks.mask(A), "q")
-        restored = Counter({key: 2})
-        assert output_masks.seen_before(restored, finding_dedup_key("xss", A, "q"))
-        assert output_masks.seen_before(restored, finding_dedup_key("xss", other, "q"))
-        assert not output_masks.seen_before(restored, finding_dedup_key("xss", A, "q"))
-        assert not output_masks.seen_before(restored, finding_dedup_key("xss", A, "other"))
+        def key_of(finding):
+            return finding_dedup_key("xss", finding.url, finding.field_name)
+
+        findings = [_finding(output_masks.mask(A)), _finding(output_masks.mask(other))]
+        assert output_masks.replace_restored(findings, _finding(A), key_of)
+        assert output_masks.replace_restored(findings, _finding(other), key_of)
+        assert [f.url for f in findings] == [A, other]
+        # 残りが無ければ、置き換えずに新しい finding として扱わせる。
+        assert not output_masks.replace_restored(findings, _finding(A), key_of)
 
 
 def test_resume_keeps_every_restored_finding(tmp_path):
@@ -403,11 +409,11 @@ def test_resume_keeps_every_restored_finding(tmp_path):
                             resume_dir=str(tmp_path))
         engine._init_checkpoint()
         assert len(engine.all_findings) == 2
-        # 見つけ直しても増えない（scanner 経由も、engine 経由も）。
+        # 見つけ直しても増えず、今回の finding に置き換わる（scanner 経由も、engine 経由も）。
         assert asyncio.run(engine.scanners["xss"].record_finding(
             url=A, field_name="q", payload="p", evidence="e", pair={}, screenshot_b64="")) is None
         engine._record_finding(_finding(other))
-        assert len(engine.all_findings) == 2
+        assert [f.url for f in engine.all_findings] == [A, other]
         # 読み戻した形と今回の実 URL は、同じ到達先として数える。
         engine.reached_urls = {output_masks.mask(A), A}
         assert len(engine.coverage_summary()["reached_urls"]) == 1
@@ -611,3 +617,80 @@ def test_rules_only_look_around_the_secret_and_match_like_a_full_scan():
         for rule, _replace in rules:  # 手掛かりが無い文字列には、正規表現を 1 回も当てない
             rule.compiled = None
         assert output_masks.mask("--- ... ((())) " * 100) == "--- ... ((())) " * 100
+
+
+def test_urls_registered_in_an_inner_scope_last_until_the_outer_one_ends():
+    with output_masks.scope({}):
+        with output_masks.scope({"target_urls": [A]}):
+            pass
+        assert "DumTok-A1" not in output_masks.mask(A)
+    assert output_masks.mask(A) == A
+
+
+# 切ってから伏せると、規則の手掛かり（``@`` や ``名前=``）が無くなって秘密が残る。
+_CUT_TEXT = f"x {TARGET} y {URLS['login_url']} z"
+
+
+def _pieces(text: str) -> list[str]:
+    return [secret[i:i + 8] for secret in SECRETS for i in range(len(secret) - 7) if secret[i:i + 8] in text]
+
+
+def test_cutting_at_any_position_leaves_no_piece_of_a_secret():
+    with output_masks.scope(URLS):
+        for limit in range(len(_CUT_TEXT) + 1):
+            assert not _pieces(output_masks.clip(_CUT_TEXT, limit)), limit
+            assert not _pieces(output_masks.clip(_CUT_TEXT, -limit)), -limit
+        for start in range(len(_CUT_TEXT)):
+            for width in (1, 8, 20):
+                piece = output_masks.window(_CUT_TEXT, start, start + width)
+                assert not _pieces(piece), (start, width, piece)
+    assert output_masks.clip(_CUT_TEXT, 5) == _CUT_TEXT[:5]
+    assert output_masks.window(_CUT_TEXT, -3, 5) == _CUT_TEXT[:5]
+
+
+@pytest.mark.parametrize("secret", ["Dum%25Pw-Aa1", "Dum Pw/Aa1", "Dum'Pw\\Aa1", 'Dum"Pw<Aa1'])
+def test_decoded_and_escaped_forms_of_a_value_are_masked(secret):
+    url = f"http://127.0.0.1:9/?token={quote(secret, safe='')}"
+    with output_masks.scope({"proxy": url}):
+        written = [secret, quote(secret, safe=""), quote(quote(secret, safe=""), safe=""),
+                   json.dumps(secret)[1:-1], json.dumps(json.dumps(secret))[3:-3], html.escape(secret)]
+        for value in written:
+            masked = output_masks.mask(f"token={value} next")
+            assert value not in masked and masked.endswith(" next"), (value, masked)
+
+
+def test_masking_does_not_eat_the_escape_of_a_closing_quote():
+    with output_masks.scope(URLS):
+        masked = output_masks.mask(json.dumps({"a": f'go "{TARGET}" now', "b": 1}))
+    assert json.loads(masked)["b"] == 1
+
+
+def test_a_stable_key_names_what_it_hides():
+    with output_masks.scope({"target_urls": [A, B], "proxy": "http://127.0.0.1:8/?page=DumPage-Z1"}):
+        assert "\x1eparam.token\x1e" in _key(A)
+        # 秘密らしい名前でない引数は、実行ごとの印にする（値を替えた URL を済みにしない）。
+        assert "page=\x1eparam" not in _key("http://127.0.0.1:8/?page=DumPage-Z1")
+
+
+def test_notifications_do_not_carry_configured_secrets(monkeypatch):
+    sent = []
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def post(self, url, json=None, **kwargs):
+            sent.append(json)
+            return SimpleNamespace(status_code=200, text="", raise_for_status=lambda: None)
+
+    monkeypatch.setattr(httpx, "AsyncClient", Client)
+    with output_masks.scope(URLS):
+        asyncio.run(notification.NotificationManager("http://127.0.0.1:9/hook")._send(
+            {"text": TARGET, "blocks": [{"url": URLS["login_url"]}]}))
+    assert sent and not _leaks(json.dumps(sent))
