@@ -404,8 +404,10 @@ retry/失敗種別/エンドポイント処理を変えるときは同種の全 
   完了にしないのは尽きた LLM に結果が依存する単位だけ（待った適応検査は `_LLM_HELD` で未完に残す。送り終えた
   決定論の単位は記録する）。LLM 起因の stop は生成済みの単位を `finishing_unit()` で送り切ってから止める
   （利用者の中止は直ちに止める）。送信記録の「未完」印は、payload を先に生成する scanner
-  （`GENERATES_BEFORE_SEND`）では生成後・最初の送信の直前に保存する（このフラグは `get_payloads` より前に
-  何も送らない scanner にだけ付ける）。`complete_text` の前に可用性や送信可否を
+  （`GENERATES_BEFORE_SEND`）では生成後・最初の送信の直前に保存する。生成の前にも checkpoint は保存し、
+  直前の単位の完了と Finding を残す。このフラグはフォーム／URL パラメータの単位（`_scan_field`）で
+  `get_payloads` より前に何も送らない scanner にだけ付ける。JSON / XML の単位はこの経路を通らない
+  （XSS の JSON 反射検査は先に基準値を送る）。`complete_text` の前に可用性や送信可否を
   確かめる呼び出し側は `usable_connection(pg)` で囲む。Agent は起動前の `_select_llm_connection` のみ。
   **新しい LLM 経路を足すときは同じループを使い、HTTP クライアントはリダイレクトを追わせない**
   （SDK や ollama ライブラリは既定で追うものがある）。

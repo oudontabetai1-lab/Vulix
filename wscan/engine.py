@@ -8274,6 +8274,7 @@ class ScanEngine:
                 continue
             _raise_if_stopping(self)
             defer_marker = False
+            generates_first = getattr(scanner, "GENERATES_BEFORE_SEND", False) is True
 
             requires_preflight = getattr(
                 scanner, "requires_state_profile_preflight", None
@@ -8368,11 +8369,10 @@ class ScanEngine:
                         )
                         continue
                     _checkpoint_state.mark_baseline_unrecovered_ip(ip, check_name)
-                elif getattr(scanner, "GENERATES_BEFORE_SEND", False) is True:
-                    # 生成（LLM 待ち）の中断で「送ったかもしれない」記録を残さないよう、
-                    # get_payloads が最初の送信の直前に保存する。
-                    defer_marker = True
-                elif not _checkpoint_state.begin_payload_fingerprints_ip(ip, check_name):
+                # 先に生成する scanner の印は、get_payloads が最初の送信の直前に保存する。
+                # 生成（LLM 待ち）の中断で「送ったかもしれない」記録を残さないため。
+                elif (not generates_first
+                        and not _checkpoint_state.begin_payload_fingerprints_ip(ip, check_name)):
                     baseline_recovery_blocked_checks.add(check_name)
                     self._record_scan_matrix(
                         url=url, field_name=field_name, check_name=check_name,
@@ -8383,6 +8383,8 @@ class ScanEngine:
                         f"baseline_llm_recovery_blocked:{check_name}:fingerprints_unavailable"
                     )
                     continue
+                # 印を遅らせる単位でもここで保存する。直前の単位の完了と Finding を、
+                # この後の生成待ちの中断で失わないため。書けなければ生成も送信もしない。
                 elif not self._save_checkpoint():
                     baseline_recovery_blocked_checks.add(check_name)
                     self._record_scan_matrix(
@@ -8394,6 +8396,8 @@ class ScanEngine:
                         f"baseline_llm_recovery_blocked:{check_name}:checkpoint_write"
                     )
                     continue
+                else:
+                    defer_marker = generates_first
             if (_checkpoint_state is not None
                     and _checkpoint_state.is_truncation_exhausted_ip(ip, check_name + ":probe")):
                 self._record_scan_matrix(
@@ -9954,13 +9958,16 @@ class ScanEngine:
             return
         # 生成済みの単位の中の補助生成（mutation）は、単位の完了を左右しない。
         optional = in_finishing_unit() and role != "payload"
-        # LLM 起因の stop では、補助生成なしで単位を送り切らせる（利用者の中止は除く）。
-        if optional and stopping and not controller.abort_requested():
-            return
         if role == "adaptive" and not optional:
             _LLM_HELD.set(True)
         started = time.monotonic()
-        await controller.wait_if_paused_or_abort()
+        try:
+            await controller.wait_if_paused_or_abort()
+        except AbortScan:
+            # LLM 起因の stop（待っている間に決まった場合も含む）では、補助生成なしで
+            # 単位を送り切らせる。利用者の中止は除く。
+            if not optional or controller.abort_requested():
+                raise
         # 判断を待った時間は、欄の時間予算に数えない。
         deadline = _FIELD_ATTACK_DEADLINE.get()
         if deadline is not None:

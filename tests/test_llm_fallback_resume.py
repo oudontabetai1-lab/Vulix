@@ -13,7 +13,7 @@ from wscan.checkpoint import load_checkpoint
 from wscan.engine import CrawledPage, ScanEngine
 from wscan.injection_point import InjectionPoint
 from wscan.intervention import AbortScan
-from wscan.scanners.base import BaseScanner
+from wscan.scanners.base import BaseScanner, Finding
 
 URL = "http://fixture.test/"
 PAYLOADS = ["p1", "p2", "p3"]
@@ -309,3 +309,173 @@ def test_waiting_for_the_operator_does_not_consume_the_field_budget(tmp_path):
     assert engine.scanners["xss"].sent == PAYLOADS
     assert engine.scanners["sqli"].sent == PAYLOADS
     assert not any(e.startswith("field_budget") for e in engine.wave_errors)
+
+
+# ── 送信 0 件で返った単位は、resume で検査する ─────────────
+
+def test_unit_that_returns_before_sending_leaves_no_send_record(tmp_path):
+    engine = make_engine(tmp_path)
+
+    async def returns_early(ip, field):
+        return []
+
+    engine.scanners["xss"].scan_injection_point = returns_early
+    asyncio.run(scan(engine))
+    engine._save_checkpoint()
+
+    assert not has_send_record(tmp_path)
+
+
+# ── 生成を待つ間に落ちても、直前の単位の結果は残る ──────────
+
+def test_previous_unit_is_on_disk_while_the_next_one_is_generating(tmp_path):
+    on_disk = []
+
+    async def generate(**kwargs):
+        if kwargs["check_type"] == "sqli":  # ここで kill されると残るのはディスクの内容だけ
+            state = load_checkpoint(tmp_path)
+            on_disk.append((
+                state.is_done_ip(InjectionPoint.for_form(URL, "q", 0), "xss"),
+                [f["check_type"] for f in state.findings],
+            ))
+        return list(PAYLOADS)
+
+    engine = make_engine(tmp_path, checks=("xss", "sqli"), generate=generate)
+    first = engine.scanners["xss"]
+    send_all = first.scan_injection_point
+
+    async def with_finding(ip, field):
+        await send_all(ip, field)
+        return [Finding("xss", "high", URL, "q", "p1", "reflected")]
+
+    first.scan_injection_point = with_finding
+    asyncio.run(scan(engine))
+
+    assert on_disk == [(True, ["xss"])]
+
+
+def test_nothing_is_generated_when_the_checkpoint_cannot_be_written(tmp_path):
+    generate = AsyncMock(return_value=list(PAYLOADS))
+    engine = make_engine(tmp_path, generate=generate)
+    engine._save_checkpoint = lambda: False
+
+    asyncio.run(scan(engine))
+
+    generate.assert_not_awaited()
+    assert engine.scanners["xss"].sent == []
+
+
+# ── 生成より先に送る scanner は、送る前に印を保存する ────────
+
+def test_scanner_that_sends_before_generating_saves_the_record_first(tmp_path):
+    engine = make_engine(tmp_path)
+    scanner = engine.scanners["xss"]
+    scanner.GENERATES_BEFORE_SEND = False
+    seen = []
+
+    async def direct_send(ip, field):
+        seen.append(has_send_record(tmp_path))  # get_payloads を呼ばずに送る直前
+        return []
+
+    scanner.scan_injection_point = direct_send
+    asyncio.run(scan(engine))
+    assert seen == [True]
+
+
+# ── 送信中の単位の補助生成（mutation） ──────────────────
+
+def optional_call_on_first_send(engine, before):
+    async def on_send(payload):
+        if payload == PAYLOADS[0]:
+            await before()
+            await engine._on_llm_exhausted("pause", "adaptive", "permanent")
+
+    engine.scanners["xss"].on_send = on_send
+
+
+@pytest.mark.parametrize("stopped_while_waiting", [False, True])
+def test_llm_stop_skips_the_optional_call_and_finishes_the_unit(tmp_path, stopped_while_waiting):
+    engine = make_engine(tmp_path, monitor=Monitor())
+
+    async def stop():
+        if stopped_while_waiting:  # pause を待つ間に操作者が離れて stop になる
+            asyncio.get_running_loop().call_later(0.05, engine_module._stop_for_llm, engine)
+        else:
+            engine_module._stop_for_llm(engine)
+
+    optional_call_on_first_send(engine, stop)
+    asyncio.run(scan(engine))
+
+    assert engine.scanners["xss"].sent == PAYLOADS and done(engine)
+
+
+@pytest.mark.parametrize("stopped_while_waiting", [False, True])
+def test_operator_abort_cuts_the_optional_call(tmp_path, stopped_while_waiting):
+    engine = make_engine(tmp_path, monitor=Monitor())
+
+    async def abort():
+        async def command():
+            engine_module._stop_for_llm(engine)
+            await engine.controller._handle_command("abort")
+
+        if stopped_while_waiting:
+            asyncio.get_running_loop().call_later(0.05, asyncio.ensure_future, command())
+        else:
+            await command()
+
+    returned = []
+    optional_call_on_first_send(engine, abort)
+    call = engine.scanners["xss"].on_send
+
+    async def on_send(payload):
+        await call(payload)
+        returned.append(payload)  # 補助生成の呼び出しから戻ってはいけない
+
+    engine.scanners["xss"].on_send = on_send
+    with pytest.raises(AbortScan):
+        asyncio.run(scan(engine))
+
+    assert returned == [] and engine.scanners["xss"].sent == PAYLOADS[:1]
+
+
+# ── 適応検査の生成 ────────────────────────────
+
+def test_adaptive_unit_is_not_sent_when_the_stop_is_decided_while_generating(tmp_path):
+    engine = make_engine(tmp_path, adaptive=True)
+    engine._adaptive_llm_available = True
+
+    async def adaptive_generate(**kwargs):
+        engine_module._stop_for_llm(engine)  # 別の単位の LLM 呼び出しが尽きた
+        return ["a1"], "ok"
+
+    engine.adaptive_engine = SimpleNamespace(generate=adaptive_generate)
+    with pytest.raises(AbortScan):
+        asyncio.run(scan(engine))
+
+    assert engine.scanners["xss"].sent == PAYLOADS
+
+
+def test_waiting_adaptive_unit_does_not_hold_back_the_next_one(tmp_path):
+    engine = make_engine(tmp_path, monitor=Monitor(), checks=("xss", "sqli"), adaptive=True)
+    engine._adaptive_llm_available = True
+    calls = []
+
+    async def adaptive_generate(**kwargs):
+        calls.append(kwargs["check_type"])
+        if len(calls) > 1:
+            return ["a1"], "ok"
+        await engine._on_llm_exhausted("pause", "adaptive", "transient")
+        return [], "transient"  # permanent だと次の単位は生成せずに収束する
+
+    engine.adaptive_engine = SimpleNamespace(generate=adaptive_generate)
+
+    async def run():
+        call = asyncio.create_task(scan(engine))
+        await asyncio.sleep(0.1)
+        await engine.controller._handle_command("resume")
+        await call
+
+    asyncio.run(run())
+    held, following = calls
+    assert not done(engine, f"(adaptive:{held})")
+    assert done(engine, f"(adaptive:{following})")

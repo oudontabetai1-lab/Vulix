@@ -2704,7 +2704,9 @@ class BaseScanner(ABC):
             seen.add((checkpoint._candidate_unit_key(ip, self.CHECK_TYPE), phase))
         return saved
 
-    # scan_injection_point が何かを送る前に get_payloads を呼ぶ scanner は True。
+    # フォーム／URL パラメータの単位（engine._scan_field）で、何かを送る前に get_payloads を
+    # 呼ぶ scanner は True。JSON / XML の単位はこの経路を通らないため対象外
+    # （XSS の JSON 反射検査は get_payloads より前に基準値を送る）。
     GENERATES_BEFORE_SEND = False
 
     def _commit_send_marker(self, ip) -> None:
