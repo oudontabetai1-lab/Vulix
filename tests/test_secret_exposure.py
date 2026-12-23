@@ -750,3 +750,27 @@ def test_unrestorable_stored_target_is_not_explored(tmp_path):
     (tmp_path / "scan_config.json").write_text(json.dumps({"config": submitted}), encoding="utf-8")
     policy, _fingerprint = _resolve_server_scope_policy(_StoredServer(tmp_path, {}), "a1")
     assert policy.target_urls == ("http://app.test/",)
+
+
+@pytest.mark.parametrize("real, probe", [
+    ("http://app.test/a/＊/logout?act=1", "http://app.test/a/x/logout?act=1"),
+    ("http://*.test/logout?act=1", "http://app.test/logout?act=1"),
+])
+def test_stored_masked_wildcard_excludes_keep_matching(tmp_path, real, probe):
+    submitted = redact_config_urls({"url": "http://app.test/", "exclude_urls": real})
+    (tmp_path / "scan_config.json").write_text(json.dumps({"config": submitted}), encoding="utf-8")
+    policy, _fingerprint = _resolve_server_scope_policy(_StoredServer(tmp_path, {}), "a1")
+    assert evaluate_scope(probe, policy).reason == "excluded_url"
+
+
+@pytest.mark.parametrize("default", [
+    "http://app.test/p1?x=1,http://app.test/p2",   # 保存時のまま
+    "http://app.test/p1?x=2",                      # 後ろの URL が消えた
+])
+def test_url_list_swallowed_by_a_query_is_not_dropped_from_excludes(tmp_path, default):
+    real = "http://app.test/p1?x=1,http://app.test/p2"
+    shown = redact_config_urls({"url": "http://app.test/", "exclude_urls": real})
+    assert shown["exclude_urls"] == "__redacted__"
+    (tmp_path / "scan_config.json").write_text(json.dumps({"config": shown}), encoding="utf-8")
+    server = _StoredServer(tmp_path, {"exclude_urls": default})
+    assert _resolve_server_scope_policy(server, "a1") == (None, "")

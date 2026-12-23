@@ -702,6 +702,8 @@ CONFIG_URL_KEYS = ("proxy", "login_url", "openai_base_url", "target_urls",
                    "access_urls", "exclude_urls", "allowed_llm_endpoints")
 _RE_CONFIG_URL = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*://|//)?([^/?#]*)([^?#]*)(.*)$", re.DOTALL)
 _RE_HOST_PORT = re.compile(r"^(?:\[[^\]]*\]|[^:\[\]]*)(?::\d*)?$")
+# query・fragment の中でカンマ区切りで始まる別の URL。
+_RE_LISTED_URL = re.compile(r",\s*https?://", re.IGNORECASE)
 
 
 def split_config_url(url: str):
@@ -721,11 +723,13 @@ def redact_config_url(url):
     """設定 URL の表示用。scheme・host・port・path だけを残す。
 
     userinfo・query・fragment は中身を見ずに丸ごと ``CONFIG_REDACTED`` にする。
+    query・fragment にカンマ区切りの URL が続く行は全体を伏せる（一部だけ残すと、続く URL が
+    除外の一覧から黙って消えるため）。
     """
     if not isinstance(url, str) or not url.strip():
         return url
     parts = split_config_url(url)
-    if parts is None:
+    if parts is None or _RE_LISTED_URL.search(parts[3]):
         return CONFIG_REDACTED
     scheme, host, path, tail, userinfo = parts
     return (scheme + (f"{CONFIG_REDACTED}@" if userinfo else "") + host + path
@@ -897,9 +901,11 @@ def _config_url_range(line: str) -> str:
     parts = None if _RE_CONFIG_MARK.fullmatch(line) else split_config_url(line)
     if parts is None:
         return line
-    scheme, host, path = parts[:3]
+    shown = "".join(parts[:3])
     # ``*`` を含む除外は URL 全体との glob 照合なので、落とした query の分を足す。
-    return scheme + host + path + ("*" if "*" in path and not path.endswith("*") else "")
+    # 照合側（``is_url_excluded``）は全角 ``＊`` も ``*`` とみなす。
+    wildcard = "*" in shown or "＊" in shown
+    return shown + ("*" if wildcard and not shown.endswith(("*", "＊")) else "")
 
 
 def restore_stored_config_urls(stored: dict, configured: dict) -> dict:
