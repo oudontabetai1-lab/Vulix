@@ -24,6 +24,8 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).parent))
 
 from wscan import llm_privacy as _llm_privacy  # noqa: E402
+# rich の Console が差し替えられる前に読み込み、本物へ当てる。
+from wscan import output_masks  # noqa: E402
 from wscan.request_paths import REQUEST_PATH_FIELDS, RequestPathError  # noqa: E402
 
 # ──────────────────────────────────────────────────────────────────
@@ -4045,7 +4047,6 @@ async def run_serve(args):
 
     async def run_masked_scan(cfg):
         """1 件のスキャンを、設定 URL の秘密を console と成果物から伏せて実行する。"""
-        from wscan import output_masks
         from wscan.url_scope import restore_config_urls
 
         resolved = restore_config_urls(cfg, monitor.default_scan_cfg)
@@ -4690,7 +4691,6 @@ async def run_serve(args):
             # (ブラウザの自動ダウンロードに頼らず、レポートと同じ場所に残す)
             try:
                 import json as _json, datetime as _dt
-                from wscan import output_masks
                 snapshot_path = engine.output_dir / "scan_config.json"
                 # 開始時に書くので、強制終了しても残らないよう書く時点で伏せる。
                 snapshot_path.write_text(
@@ -4925,7 +4925,6 @@ async def run_triage(args):
     # Optional JSON output
     output_file = getattr(args, "output", None)
     if output_file:
-        from wscan import output_masks
         Path(output_file).write_text(
             output_masks.mask(__import__("json").dumps(report.to_dict(), ensure_ascii=False, indent=2)),
             encoding="utf-8",
@@ -5074,7 +5073,6 @@ async def run_batch(args):
     if getattr(args, "output", ""):
         runner.output_base = Path(args.output)
 
-    from wscan import output_masks
 
     urls = output_masks.config_urls(targets=[t.url for t in runner.targets],
                                     proxy=runner.global_kwargs.get("proxy", ""))
@@ -5368,14 +5366,12 @@ def _cli_mask_scope(args):
     """成果物か console に URL を出すコマンドの間だけ有効な、伏せ字の範囲。"""
     if args.command not in {"scan", "replay", "agent", "triage", "batch"}:
         return contextlib.nullcontext()
-    from wscan import output_masks
 
     return output_masks.scope(_mask_urls_from(vars(args)))
 
 
 def _mask_urls_from(cfg: dict) -> dict:
     """CLI の引数・画面からの送信設定から、伏せ字の対象になる URL を集める。"""
-    from wscan import output_masks
 
     return output_masks.config_urls(
         targets=[cfg.get("url"), cfg.get("target_urls")],

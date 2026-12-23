@@ -27,6 +27,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, unquote_plus
 
+# import 時に本物を掴む（後から ``rich.console.Console`` を差し替えられても、本物へ当てる）。
+from rich.console import Console
+
 from . import url_scope
 
 # query・fragment の値を、入力元によらず伏せる設定キー。
@@ -338,9 +341,6 @@ def _patch_once() -> None:
     global _patched
     if _patched:
         return
-    _patched = True
-    from rich.console import Console
-
     render_str = Console.render_str
 
     def masked_render_str(self, text, *args, **kwargs):
@@ -374,6 +374,7 @@ def _patch_once() -> None:
             "".join(traceback.format_exception(kind, value, tb)), rules))
 
     sys.excepthook = masked_excepthook
+    _patched = True  # 途中で失敗したら、次の範囲でやり直す
 
 
 def _hook_console() -> None:
