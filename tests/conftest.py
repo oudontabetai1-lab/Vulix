@@ -37,6 +37,20 @@ def _guard_browser_open_for_session():
 
 
 @pytest.fixture(autouse=True)
+def _allow_testclient_hostnames(monkeypatch):
+    """TestClient / ASGITransport の仮ホスト名を接続先として許可する。
+
+    製品の既定（IP と localhost だけ）は tests/test_serve_host_check.py が戻して検査する。
+    """
+    from wscan import url_scope
+
+    monkeypatch.setattr(
+        url_scope, "LOCAL_HOST_NAMES",
+        frozenset({"localhost", "testserver", "test", "t", "dashboard.local"}),
+    )
+
+
+@pytest.fixture(autouse=True)
 def _isolate_wscan_state_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("WSCAN_STATE_DIR", str(tmp_path / "wscan_state"))
 

@@ -220,6 +220,8 @@ def test_serve_hybrid_boundary_does_not_emit_plaintext_credentials(tmp_path, mon
     monkeypatch.setattr("wscan.agent_engine.OUTPUT_BASE", tmp_path / "agent_out")
     monkeypatch.setattr(ScanEngine, "run", _phase2_run)
     monkeypatch.setattr(main.webbrowser, "open", lambda _: None)
+    # 要求の output_dir は出力ディレクトリ内に限られるので、出力先を一時ディレクトリにする。
+    monkeypatch.setattr("wscan.monitor.OUTPUT_BASE", tmp_path)
     monkeypatch.setattr(main, "_CFG", {"report_lang": "ja", "llm_provider": "none"})
     monkeypatch.setattr(
         sys, "argv", ["main.py", "serve", "--host", "127.0.0.1", "--port", "19879"]

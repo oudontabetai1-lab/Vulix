@@ -32,7 +32,7 @@ def test_agent_and_hybrid_phase1_kwargs_propagation(tmp_path, monkeypatch, mode)
         "agent_mode": is_agent,
         "hybrid_mode": not is_agent,
         "mfa_totp_secret": "JBSWY3DPEHPK3PXP",
-        "storage_state": "/path/to/storage.json",
+        "storage_state": "output/uploads/storage.json",
         "target_urls": ["http://fixture.test/api"],
         "access_urls": ["http://fixture.test/login"],
         "exclude_urls": ["http://fixture.test/logout"],
@@ -103,7 +103,7 @@ def test_agent_and_hybrid_phase1_kwargs_propagation(tmp_path, monkeypatch, mode)
     assert len(captured_kwargs) >= 1
     kw = captured_kwargs[0]
     assert kw["totp_secret"] == "JBSWY3DPEHPK3PXP"
-    assert kw["storage_state"] == "/path/to/storage.json"
+    assert kw["storage_state"] == "output/uploads/storage.json"
     assert kw["target_urls"] == ["http://fixture.test/api"]
     assert kw["access_urls"] == ["http://fixture.test/login"]
     assert kw["exclude_urls"] == ["http://fixture.test/logout"]
@@ -139,7 +139,7 @@ def test_agent_receives_direct_totp_secret_key(tmp_path, monkeypatch):
         "llm": "none",
         "agent_mode": True,
         "totp_secret": "DIRECTSECRET123",
-        "storage_state": "state.json",
+        "storage_state": "output/uploads/state.json",
     }
 
     submitted = False
@@ -175,7 +175,7 @@ def test_agent_receives_direct_totp_secret_key(tmp_path, monkeypatch):
 
     assert len(captured_kwargs) == 1
     assert captured_kwargs[0]["totp_secret"] == "DIRECTSECRET123"
-    assert captured_kwargs[0]["storage_state"] == "state.json"
+    assert captured_kwargs[0]["storage_state"] == "output/uploads/state.json"
     assert captured_kwargs[0]["target_urls"] == []
     assert captured_kwargs[0]["access_urls"] == []
     assert captured_kwargs[0]["exclude_urls"] == []

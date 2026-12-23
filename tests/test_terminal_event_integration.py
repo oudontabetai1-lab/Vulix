@@ -105,6 +105,8 @@ def test_serve_engine_lifecycle_publishes_one_stable_terminal_pair(
     monkeypatch.setattr(MonitorServer, "trigger_due_schedules", lambda _: None)
     monkeypatch.setattr(MonitorServer, "send_scan_complete_notification", AsyncMock())
     monkeypatch.setattr(main.webbrowser, "open", lambda _: None)
+    # 要求の output_dir は出力ディレクトリ内に限られるので、出力先を一時ディレクトリにする。
+    monkeypatch.setattr("wscan.monitor.OUTPUT_BASE", tmp_path)
     monkeypatch.setattr(main, "_CFG", {"report_lang": "ja", "llm_provider": "none"})
     monkeypatch.setattr(
         sys, "argv", ["main.py", "serve", "--host", "127.0.0.1", "--port", "0"]
