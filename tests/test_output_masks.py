@@ -417,6 +417,21 @@ def test_an_unreadable_action_does_not_borrow_the_page_destination(action):
     assert output_masks.is_unresolved(loaded["form"]["body"])
 
 
+@pytest.mark.parametrize("record", [
+    {"note": "/x?next=http://127.0.0.1:9/&token=__redacted__"},
+    {"note": "next=http://127.0.0.1:9/&token=__redacted__"},
+    {"note": "/x?next= http://127.0.0.1:9/&token=__redacted__"},
+    {"form": {"action": "s?next=http://127.0.0.1:9/", "body": "token=__redacted__"}},
+    {"form": {"action": "\x01http:127.0.0.1:9", "body": "token=__redacted__"}},
+    {"form": {"action": "ht\ntp:127.0.0.1:9", "body": "token=__redacted__"}},
+    {"form": {"action": "http%3A%2F%2F127.0.0.1:9%2F", "body": "token=__redacted__"}},
+])
+def test_a_url_inside_a_value_does_not_replace_the_record_destination(record):
+    with output_masks.scope({"target_urls": [A]}):
+        loaded = output_masks.loads(json.dumps({"url": "http://127.0.0.1:19/", **record}))
+    assert "Dum" not in json.dumps(loaded) and output_masks.is_unresolved(loaded)
+
+
 def test_a_relative_action_and_a_double_slash_path_keep_the_page_destination():
     row = {"url": "http://127.0.0.1:9//a//b?token=DumTok-A1", "form": {"action": "s?x=1", "body": "token=DumTok-A1"}}
     with output_masks.scope({"target_urls": [A]}):

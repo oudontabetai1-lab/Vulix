@@ -54,6 +54,9 @@ _SEPARATORS = r"[\s\"'<>\\]"
 _RE_URL_START = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)(://|%3[Aa]%2[Ff]%2[Ff])")
 # 接続先を書ける ``scheme://`` と ``//``。path の途中の ``//``（直前が path の文字）は含めない。
 _RE_AUTHORITY = re.compile(r"(?<![\w.~\]/-])(?:([A-Za-z][A-Za-z0-9+.-]*):)?(/{2,})([^/?#\s\"'<>]*)")
+# 文字列そのものが絶対 URL。dict の接続先より優先してよいのはこの形だけ。
+_RE_URL_LEAD = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+_C0_SPACE = "".join(map(chr, range(33)))  # URL 解析が先頭から読み飛ばす文字
 _RE_NAME_BEFORE = re.compile(r"([^?&;#=\s\"'<>]*)(?:=|%3[Dd])\Z")
 # dict の中で URL の無い文字列は、同じ dict のこれらの URL の接続先を引き継ぐ。
 _CONTEXT_KEYS = ("action", "page_url", "request_url", "target", "target_url", "url")
@@ -252,8 +255,10 @@ def _value_for(text: str, mark, inherited: frozenset, known: tuple):
     before = re.split(_SEPARATORS, text[:mark.start()])[-1]
     word = before + mark[0] + re.split(_SEPARATORS, text[mark.end():], maxsplit=1)[0]
     urls = [url for url in _url_places(word) if url[0] < len(before)]
-    # 伏せ字が URL の中に無ければ dict の接続先も合わせる。違う接続先が混ざるときは残す。
-    origins = destinations if urls else destinations | inherited
+    # 文字列そのものの URL に入っている伏せ字だけ、その URL で決める。引数に書かれた URL や文中の
+    # URL は dict の接続先と合わせ、違う接続先が混ざるときは残す。
+    outer = before == text[:mark.start()].lstrip() and _RE_URL_LEAD.match(before)
+    origins = destinations if outer else destinations | inherited
     if len(origins) != 1:
         return None
     (origin,) = origins
@@ -273,17 +278,21 @@ def _value_for(text: str, mark, inherited: frozenset, known: tuple):
 
 def _restore(node, inherited: frozenset, known: tuple):
     if isinstance(node, dict):
-        own = set()
+        own, relative = set(), []
         for key in _CONTEXT_KEYS:
             value = node.get(key)
             if not isinstance(value, str):
                 continue
             places = _destinations(value)
-            if places is None or (not places and re.match(r"\s*[A-Za-z][A-Za-z0-9+.-]*:", value)):
+            lead = value.lstrip(_C0_SPACE)
+            normal = re.sub(r"[\t\r\n]", "", unquote(html.unescape(lead))).lstrip(_C0_SPACE)
+            if places is not None and _RE_URL_LEAD.match(lead):
+                own |= places
+            elif places is None or re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", normal):
                 own.add("//")  # 読めない接続先。どの設定とも一致しないので、引き継がずに残す。
             else:
-                own |= places
-        inherited = frozenset(own) or inherited
+                relative.append(places)  # 相対 URL は接続先を変えない。中に書かれた分だけ足す。
+        inherited = frozenset(own or inherited).union(*relative)
         return {_restore(k, inherited, known): _restore(v, inherited, known) for k, v in node.items()}
     if isinstance(node, list):
         return [_restore(v, inherited, known) for v in node]
