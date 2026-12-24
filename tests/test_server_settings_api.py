@@ -385,6 +385,13 @@ def test_scope_refuses_hosts_a_browser_cannot_open(url):
     assert not target_in_scope(url, ["127.0.0.1", "allowed.example"], [])
 
 
+def test_scope_reads_a_backslash_as_the_browser_does():
+    url = "http://127.0.0.1\\@allowed.example/"
+    assert not target_in_scope(url, [], ["127.0.0.1"])
+    assert not target_in_scope(url, ["allowed.example"], [])
+    assert target_in_scope(url, ["127.0.0.1"], [])
+
+
 def test_settings_api_is_only_for_serve(tmp_path, monkeypatch):
     monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
     with _client(MonitorServer(port=0)) as client:  # scan / agent のダッシュボード
