@@ -254,3 +254,13 @@ def test_config_url_credentials_are_not_returned(monitor):
         response = client.get(URL)
         assert "dummy-secret" not in response.text
         assert "mirror.example.invalid/osv" in _items(client)[url_key]["value"]
+
+
+def test_api_requires_authentication_and_the_same_origin(tmp_path, monkeypatch):
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    with _client(MonitorServer(port=0, auth_token="dummy-token")) as client:
+        assert client.get(URL).status_code == 401
+        assert client.post(URL, json={"values": {"trust_proxy": True}}).status_code == 401
+        assert client.delete(f"{URL}/trust_proxy").status_code == 401
+        headers = {"authorization": "Bearer dummy-token", "origin": "http://foreign.example"}
+        assert client.post(URL, json={"values": {}}, headers=headers).status_code == 403
