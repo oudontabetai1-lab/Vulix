@@ -327,6 +327,8 @@ MFA コード取得や blind XSS/SSRF・メールヘッダ注入の OOB 確証�
 python3 -m pip install -r requirements-mcp.txt
 ```
 
+`serve` では、`auth` に書いた認証情報を使うのは、`scan.target_urls` / `scan.access_urls` / `auth.login_url` が指す送り先への検査だけです。MFA メールのアカウントは Settings 画面でも保存・接続テストできます（パスワードは `output/wscan_settings.json` に平文、0600 で保存します）。
+
 TOTP はネイティブ生成を利用でき、従来の `mcp-totp-authenticator` も互換経路として残っています。メール MFA は `mcp-email-server` を使います。OOB メールの設定（環境変数またはダッシュボード Settings 画面からの設定・接続テスト）と受信ボックスは [OOB メール設定](docs/oob_email_ja.md) を参照してください。API キー、TOTP シークレット、メールパスワードはリポジトリや YAML に保存しないでください。
 
 ## 5. ダッシュボード
@@ -338,6 +340,7 @@ python3 main.py serve --host 127.0.0.1 --port 8765
 - **統合ダッシュボード (`/app`)**: `python3 main.py serve --host 127.0.0.1` 実行時に既定で起動・表示される標準ダッシュボードです。公式ロゴ（`vulix-logo-mark.png`）を配した左ナビゲーションレイルと上部ヘッダー（現在タイトル・接続バッジ）を備え、ポータル、スキャン履歴、監査ログ、Scan Setup、Monitor、Findings、Crawl、Traffic、Agent Skills、Settings のすべての機能を1つの画面で完結して利用できます。`main.py scan` および `main.py agent` コマンドでダッシュボードを起動する場合も `/app` シェルのライブ Monitor 画面（`/app#/monitor?scan=<scan_id>`）へ直接ディープリンクして表示・ブラウザオープンします（`--no-monitor` 指定時および `batch` モード実行時はダッシュボードの起動・ブラウザオープンは行われません）。これは通常の Web 運用および `serve` によるダッシュボード操作面（UI シェル）であり、自律探索を行う Agent / Hybrid エンジン内部の自律動作そのものとは区別されます。Traffic 画面（`/app#/traffic`）はスキャン中に記録された HTTP トラフィックの読み取り専用閲覧を提供し、リプレイ・ミューテーション・プロキシ連携は未提供のため無効表示されます。
 - **3ペイン Monitor**: 統合画面内の Monitor は巡回マップ・ブラウザ画面・ログ/Findings の3ペイン構成で、境界セパレータのドラッグ操作およびキーボード（矢印キー）によるリサイズ、折りたたみ・最大化、3種のレイアウトプリセット（標準・ブラウザ優先・ログ優先）、localStorage へのレイアウト保持、狭小画面での縦積み表示に対応します。
 - **Scan Setup と事前診断パネル (Readiness Panel)**: 5つの設定タブ（クロール・スコープ、検査項目・ペイロード、認証・ネットワーク、AI・自律探索、高度な設定・フロー）に加え、スキャン開始前に準備状況（DNS、HTTP 到達性、Proxy、TLS、Chromium、出力先、認証、WebSocket、スキャナ前提条件）を診断する事前サマリーパネル（Setup readiness panel）を備え、非合格項目の確認や設定変更時の再診断に対応します。
+- **危険な設定の確認と認証情報の送り先**: 設定ファイルより危険な側へ変える検査や保存は、画面が確認してから送ります（API は受け付けて警告します）。サーバーに置いた認証情報は、設定ファイルが指す送り先への検査にだけ使い、使わなかった場合は理由を表示します。詳しくは[危険な設定の確認](docs/dashboard_usage_ja.md#危険な設定の確認)と[サーバーの認証情報を使う条件](docs/dashboard_usage_ja.md#サーバーの認証情報を使う条件)を参照してください。
 - **設定の初期値と出所**: `/app` の Scan Setup は `config/wscan.yaml` の値を初期値にし、各欄に出所（画面 / preset / 設定ファイル / 環境変数 / 既定）を表示します。画面の変更はその検査だけに適用します。秘密の値は画面へ返さず、設定ファイルの除外は画面から外せません。詳しくは[画面の初期値と値の出所](docs/dashboard_usage_ja.md#画面の初期値と値の出所)を、以前の版から結果が変わる場合は[こちら](docs/dashboard_usage_ja.md#以前の版から結果が変わる場合)を参照してください。
 - **Crawl <-> Findings 相互連携**: Crawl グラフ上のノード詳細から該当 URL の Finding 一覧（件数表示、未読込時は「unknown」）へ遷移でき、Findings 詳細からは Crawl グラフ上の該当ノード（未検出時は「クロールグラフ未検出」）へ直接リンクできます。
 - **Server Portal (`/`)**: 従来のスキャン履歴、現在の実行、保存済みレポート、定期スキャン、監査ログ、通知設定を扱う画面です。新ダッシュボードへのリンクを備えており、後方互換として引き続き利用可能です。スキャン一覧や定期スキャン等の対象 URL は表示時に資格情報（query/fragment/matrix/cookieless session）を伏せ、HTTP(S) として解釈できない値や曖昧な入力は中立のプレースホルダ（`（URL非表示）`）で安全に表示します（表示時のみ。保存済みの設定やスキャン入力は変更しません）。
@@ -472,6 +475,8 @@ python3 main.py scan URL [URL ...] [options]
 | `--allowed-llm-endpoints URL...` | 空 | 送信を許可する LLM エンドポイント URL/オリジン一覧 |
 | `--max-forms N` | `50` | 1ページの最大フォーム数 |
 | `--flows FILE...` | なし | `record` で保存したフロー JSON を、その `navigate` 先が一致したクロール済みページの攻撃直前に再生（カート投入等のページ単位前提操作）。複数指定可。サイト全体の認証は `--cookie`/自動ログインを使う |
+
+運用者が送信ポリシーを固定するときは、環境変数 `WSCAN_LLM_SEND_POLICY`（`disabled` / `local_only` / `external_explicit`）を使います。CLI の引数、画面、API、設定ファイルより優先し、通常・Agent・Hybrid・triage・batch・定期実行・接続テスト・フォールバックのすべてに効きます。不正な値は `disabled` と同じ扱いで、起動時に警告します。`serve` では、設定ファイルの `llm.send_policy: disabled` と空でない `llm.allowed_endpoints` も、検査の要求から緩められません。
 
 既存設定で通常スキャン等から外部 LLM を使う場合は、`llm.send_policy: external_explicit` と `llm.allow_external_llm: true` を明示してください（未設定時は `local_only`）。`allow_external_llm` は真偽値の `true` だけを有効とみなし（`"false"` などの文字列は無効）、`allowed_endpoints` に不正な型を指定した場合は全送信先を止めます。外部 LLM が止まった場合は、理由がコンソール警告とレポートの observability（`llm_policy_blocked:external_blocked_local_only` など）に記録されます。Agent/Hybrid は browser-use のメッセージ（テキスト／画像 part）を構造を保ったまま走査し、各テキストの機密を伏せてから送ります。外部 provider は上記の明示許可（`external_explicit` + `allow_external_llm`）があるときだけ送信され、許可が無ければ実行が停止します。スクリーンショット等の画像 part は伏せられないため、外部 provider へは明示許可に加えて vision が有効（`agent_vision` が `off` でない）のときだけ送られ、vision 無効時は画像を含む呼び出しを止めます。未知の part 型や判断不能な内容を含む呼び出しはその 1 回だけ止め、理由（`llm_input_blocked:<理由>`）をカバレッジの欠落として記録します。
 
@@ -818,7 +823,7 @@ python3 main.py capability-matrix -o cap.md  # ファイルへ書き出し
 | `llm.openai_model` | str | `gpt-4o-mini` | `--openai-model` / LLM設定 |
 | `llm.openai_base_url` | str | `""` | `--llm-base-url` / LLM設定（OpenAI互換時） |
 | `llm.gemini_model` | str | `gemini-2.0-flash` | `--gemini-model` / LLM設定 |
-| `llm.send_policy` | str | `local_only` | `--llm-send-policy` / LLM設定（`disabled` / `local_only` / `external_explicit`） |
+| `llm.send_policy` | str | `local_only` | `--llm-send-policy` / LLM設定（`disabled` / `local_only` / `external_explicit`）。環境変数 `WSCAN_LLM_SEND_POLICY` が優先 |
 | `llm.allow_external_llm` | bool | `false` | `--allow-external-llm` / LLM設定（外部 LLM の明示 ON） |
 | `llm.allowed_endpoints` | list[str] | `[]` | `--allowed-llm-endpoints` / LLM設定（許可エンドポイント一覧） |
 | `llm.models` | map[str,str] | `{}` | `--planner-model`, `--payload-model`, `--adaptive-model`, `--triage-model`, `--report-model` / LLM設定 |
