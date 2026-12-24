@@ -1287,8 +1287,10 @@ def test_setup_start_scan_disconnected_ws_blocks_and_shows_error():
             # Click start scan
             page.locator("#setupStartScanBtn").click()
 
+            # 確認の問い合わせの応答後に送信を試みるので、エラーが出るまで待つ
+            page.wait_for_selector("#setupStartError:not([hidden])")
+
             # Hash must NOT navigate away to /monitor
-            page.wait_for_timeout(300)
             current_hash = page.evaluate("() => location.hash")
             assert "#/setup" in current_hash, f"Expected to remain on #/setup, got {current_hash}"
 
