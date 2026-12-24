@@ -15,6 +15,7 @@ URL = "/api/v1/settings/server"
 @pytest.mark.parametrize("width", [1440, 768])
 def test_card_saves_confirms_and_shows_fixed_values(tmp_path, monkeypatch, width):
     require_browser()
+    refresh_images = os.environ.get("WSCAN_REFRESH_DOCS_IMAGES") == "1"  # _isolate が WSCAN_* を消す前に読む
     _isolate(monkeypatch, tmp_path)
     monkeypatch.setenv("WSCAN_ALLOWED_HOSTS", "fixed.example")
     monkeypatch.setenv("WSCAN_TRUST_PROXY", "false")
@@ -100,7 +101,7 @@ def test_card_saves_confirms_and_shows_fixed_values(tmp_path, monkeypatch, width
 
             assert await page.evaluate(
                 "() => document.documentElement.scrollWidth <= window.innerWidth")
-            if os.environ.get("WSCAN_REFRESH_DOCS_IMAGES") == "1" and width == 1440:
+            if refresh_images and width == 1440:
                 image = Path(__file__).resolve().parents[1] / "docs/images/settings-server.png"
                 await page.locator("#serverCard").screenshot(path=str(image))
             assert errors == []

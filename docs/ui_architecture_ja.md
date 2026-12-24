@@ -99,7 +99,7 @@ WebSocket（`/ws`）経由のリアルタイム通知を受信・処理するク
 | **Crawl** | `templates/ui/crawl-module.js` | サイト巡回構造と観測投影の可視化。5 つの表示モード（SVG インタラクティブグラフ、ツリーエクスプローラー、テーブルリスト、知識ビュー、タスクビュー）。ノード詳細ドロワー（フォーム、入力パラメータ、検出脆弱性）と証跡参照リンク。 |
 | **Findings** | `templates/ui/findings-module.js` | 検出脆弱性の一覧・詳細分割表示（2 ペイン）。重要度、検証状態（reproduced / assumed 等）、出自（通常スキャナ / Agent 発見）によるフィルタリングと検索。証拠ビューアの描画。 |
 | **Traffic** | `templates/ui/traffic-module.js` | スキャン中に記録された HTTP リクエスト/レスポンスログ（`http_requests.jsonl`）の読み取り専用閲覧。メソッド・ステータス・URL フィルタリング。機密パラメータのマスキング。 |
-| **Settings** | `templates/ui/settings-module.js` | 設定スキーマと実効値の表示（プリセット選択を含む）、Webhook 通知設定（URL はマスク表示）、最小通知重要度、スキャン完了通知の有効/無効、設定の保存とテスト通知送信、OOB と MFA メール受信の保存・接続テスト・削除、保持ポリシー。 |
+| **Settings** | `templates/ui/settings-module.js` | 設定スキーマと実効値の表示（プリセット選択を含む）、Webhook 通知設定（URL はマスク表示）、最小通知重要度、スキャン完了通知の有効/無効、設定の保存とテスト通知送信、OOB と MFA メール受信の保存・接続テスト・削除、保持ポリシー、サーバー設定のカード（`/api/v1/settings/server` の宣言から描画）。 |
 | **Agent Skills** | `templates/ui/agent-skills-module.js` | 静的機能マニフェスト（Capability Manifest）に基づく Agent / Hybrid / 通常スキャナの機能一覧・契約メタデータの閲覧。 |
 | **History** | `templates/ui/summary-modules.js` | 過去スキャンの一覧表示、フィルタ検索、スキャン結果 ZIP のダウンロード、差分（Diff）比較モーダル表示。 |
 | **Audit** | `templates/ui/summary-modules.js` | 管理操作監査ログ（スキャン開始・中止・削除、履歴整理、定期実行の追加/切替/削除、ファイル配置、設定変更など）の一覧表示。時刻・操作名・クライアント IP・詳細の有無を表示し、`detail` の本文は描画しません（文字列なら「（詳細非表示）」、それ以外は「（詳細なし）」、`summary-modules.js:96`）。 |
@@ -411,7 +411,7 @@ Vulix の UI は、当初 `templates/dashboard.html` という単一の大規模
 例外:
 
 - 除外 URL・除外フィールドは上書きではなく和です。どの入口でも設定ファイルの分は外せません。外すには設定ファイルを編集します。
-- 秘密の値は画面へ返しません。要求で空の項目は、`serve` が送り先と通信の扱いの一致する要求にだけ設定ファイルの値で補います（6.4 の 5）。
+- 秘密の値は画面へ返しません。要求で空の項目は、`serve` が送り先と通信の扱いの一致する要求にだけ設定ファイルの値で補います（6.4 の 6）。
 - `WSCAN_HEADER_SCOPE_ENFORCE` と `WSCAN_LLM_SEND_POLICY` は設定ファイルにも画面の入力にも勝ちます。`/app` では読み取り専用になり、API の指定が負けた場合は応答の `overridden` に出ます。`WSCAN_LLM_SEND_POLICY` は CLI の引数にも勝ち、不正な値は `disabled` と同じです（`llm_privacy.LLMPrivacyPolicy` で適用します）。
 - 設定ファイルの `llm.send_policy: disabled` と空でない `llm.allowed_endpoints` は、検査の要求から緩められません（`MonitorServer._llm_policy_error`）。
 - `/api/auto-config` が本文から使うのは、provider、モデル名、タイムアウト、接続先 URL だけです。送信ポリシーと接続の定義はサーバー設定から取り、サーバーと違う `openai_base_url` には環境変数の API キーを付けません。
@@ -430,7 +430,7 @@ Vulix の UI は、当初 `templates/dashboard.html` という単一の大規模
 
 次の表は `tests/test_settings_precedence.py` が 3 つの入口を実際に動かして作り、一致を確認します（手で編集せず `UPDATE_SNAPSHOT=1` を付けて作り直します）。「内蔵」は、設定ファイルに書いた値がその入口では使われないことを表します。
 
-`auth_user` / `auth_pass`・`headers`・`mfa_totp_*` などサーバーの秘密は、送り先と通信の扱いが設定ファイルと同じ要求にだけ補います（6.4 の 5）。この表は `browser.tls_verify: true` で作るので、TLS 検証を指定しない「url だけ」の API 要求には補いません。
+`auth_user` / `auth_pass`・`headers`・`mfa_totp_*` などサーバーの秘密は、送り先と通信の扱いが設定ファイルと同じ要求にだけ補います（6.4 の 6）。この表は `browser.tls_verify: true` で作るので、TLS 検証を指定しない「url だけ」の API 要求には補いません。
 
 <!-- precedence:begin -->
 | 設定 | 設定ファイル | 環境変数 | CLI で省略 | `/app` でそのまま開始 | API で url だけ |
@@ -545,7 +545,9 @@ Vulix の UI は、当初 `templates/dashboard.html` という単一の大規模
    - `enable_component_intel`: 未指定（`None`）時は `checks` に `'outdated_components'` が含まれるか、`config/wscan.yaml` の `features.component_intel` に従います（`wscan/engine.py`）。
 4. **サーバー設定・通知設定 (`output/wscan_settings.json`)**:
    ダッシュボードの Settings 画面で設定する Webhook 通知設定（`/api/v1/settings`）は、`config/wscan.yaml` ではなく `output/wscan_settings.json` にアトミックに永続化されます（`wscan/monitor.py` `_save_settings`）。スキャン完了時の通知送信には、この永続化された設定が使用されます（`_notify_settings`, `wscan/monitor.py`）。OOB と MFA メール（`/api/v1/settings/mfa-email`）のパスワードも同じファイルに平文（POSIX では 0600）で保存します。MFA メールは一番弱い層で、`bind_server_secrets` が `wscan/mfa.py` `merge_saved_mail` で指定の無い項目を補います。
-5. **サーバーの秘密の送り先 (`main.bind_server_secrets`)**:
+5. **画面で保存するサーバー設定 (`wscan/server_settings.py`)**:
+   `SETTINGS` が項目の種類・表示名・効くタイミング・内蔵の既定値の正本で、画面は `GET /api/v1/settings/server` の一覧から 1 つの部品で描きます。順序は環境変数 > 設定ファイル（内蔵と違う値の指定だけ）> `output/wscan_settings.json` の `server` > 内蔵で、制限の項目だけは指定より厳しい保存値を採用します（`merge`）。すぐ効く項目は `MonitorServer.apply_server_settings`、次の検査の項目は `engine_overrides` が `ScanEngine` の `component_intel_server`・`mfa_defaults` へ渡します。危険な側の判定は `settings_schema.RISKY` を共有します。
+6. **サーバーの秘密の送り先 (`main.bind_server_secrets`)**:
    REST・WebSocket・定期実行の要求は serve のループでこの 1 か所を通り、通常・Agent・Hybrid の両段階が同じ値を受け取ります。
    - 設定ファイルの送り先は `auth.login_url`・`scan.target_urls`・`scan.access_urls` の scheme・ホスト・ポートです。要求の `url`・`login_url`・`target_urls`・`access_urls`・フローの遷移先がすべて含まれる場合だけ補います。送り先の指定が無ければ補いません。
    - proxy・CA の差し替えと TLS 検証の緩和（全秘密）、認証ヘッダの対象限定を外す指定（Bearer と追加ヘッダ）も、補わない理由です。
@@ -555,5 +557,5 @@ Vulix の UI は、当初 `templates/dashboard.html` という単一の大規模
    - それ以外（パスワードが設定ファイル・env、または登録アカウント）はサーバーのメールで、上の送り先でなければ `mfa_type` を `""` にします。
    - 環境変数の LLM API キーは `llm_endpoint.resolve_api_key(provider, base_url)` が判定します。serve だけが `serve_base_url`（設定ファイルの base URL）を入れ、設定外の送信先には `NO_API_KEY` を返します。知らせは要求の欄でなく `resolve_instance_base` が返す実際の送信先で判定します。要求の送信先が入りうるのは暗黙の `default` 接続と Agent の主接続で、`llm.connections` に書いた接続は対象外です。
    - 使わなかった項目名と直し方は、`/api/v1/scan/check` の `notices`、REST の `warnings`、`scan_warnings`、`/api/v1/scan/status` の `withheld_secrets`、コンソール、`wave_errors`（通常・Agent・Hybrid の両段階）に出します。
-6. **危険な設定の確認 (`wscan/settings_schema.py` `RISKY` / `missing_confirmations`)**:
+7. **危険な設定の確認 (`wscan/settings_schema.py` `RISKY` / `missing_confirmations`)**:
    画面は `/api/v1/scan/check`（保存は `check: true`）で確認事項を受け取り、取り消しなら送りません。REST・WebSocket・保存 API は受け付けて警告します。新しい危険な項目は `RISKY` に判定を 1 行足します。
