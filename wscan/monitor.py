@@ -720,7 +720,7 @@ class MonitorServer:
         raw_login = config.get("login_url")
         if raw_login is not None and not isinstance(raw_login, str):
             return "login_url は文字列で指定してください。"
-        for key in ("target_urls", "access_urls"):
+        for key in ("target_urls", "access_urls", "exclude_urls", "exclude_fields"):
             err = _url_list_error(key, config.get(key))
             if err:
                 return err

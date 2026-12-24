@@ -759,8 +759,9 @@ def merge_exclusions(request: Mapping, cfg: Mapping) -> dict:
         value = merged.get(key) or []
         if isinstance(value, str):
             value = [v.strip() for v in value.replace(",", "\n").splitlines() if v.strip()]
-        if isinstance(value, (list, tuple)):
-            merged[key] = [*value, *(v for v in configured if v not in value)]
+        elif not isinstance(value, (list, tuple)):
+            value = []  # 型の違う指定で設定ファイルの除外が消えないようにする
+        merged[key] = [*value, *(v for v in configured if v not in value)]
     return merged
 
 

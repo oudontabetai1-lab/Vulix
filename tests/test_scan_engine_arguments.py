@@ -206,10 +206,19 @@ def test_yaml_exclusions_apply_at_every_entry_and_never_replace_requested_ones(t
     ({"exclude_urls": ""}, ["/logout"]),
     ({"exclude_urls": ["/a", "/logout"]}, ["/a", "/logout"]),
     ({"exclude_urls": "/a\n/b"}, ["/a", "/b", "/logout"]),
+    ({"exclude_urls": {"/a": 1}}, ["/logout"]),          # 型の違う指定は設定ファイルの分だけ
+    ({"exclude_urls": 5}, ["/logout"]),
 ])
 def test_merge_exclusions_only_reduces_targets(request_value, expected):
     merged = merge_exclusions(request_value, {"exclude_urls": ["/logout"]})
     assert merged["exclude_urls"] == expected
+
+
+@pytest.mark.parametrize("key", ["exclude_urls", "exclude_fields"])
+@pytest.mark.parametrize("value", [{"a": 1}, 5, True, [{"a": 1}]])
+def test_serve_rejects_exclusions_of_the_wrong_type(key, value):
+    server = monitor_mod.MonitorServer(port=0)
+    assert server._config_scope_error({"url": "http://127.0.0.1:1/", key: value}) is not None
 
 
 def test_configured_ollama_url_reaches_the_engine_and_the_send_decision(tmp_path, monkeypatch):
