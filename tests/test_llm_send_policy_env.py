@@ -1,18 +1,17 @@
-"""``WSCAN_LLM_SEND_POLICY`` は、画面・API・CLI・設定ファイルより優先してすべての LLM 送信に効く。"""
+"""``WSCAN_LLM_SEND_POLICY`` の値の解釈、画面・要求・設定ファイルより優先すること、表示と起動時警告。
+
+送信経路ごとの確認は ``test_llm_send_policy_env_paths.py``。
+"""
 import asyncio
 import json
 import sys
 
 import pytest
-from fastapi.testclient import TestClient
 
 import main
-import wscan.monitor as monitor_mod
-from tests.test_llm_fallback import _mutate, _plan, ask, conn, make_pg, mock  # noqa: F401
 from tests.test_scan_engine_arguments import TARGET, _isolate, _serve
 from tests.ui_harness import require_browser
 from wscan import llm_privacy
-from wscan.llm_agent_browser import _build_llm
 
 ENV = llm_privacy.SEND_POLICY_ENV
 
@@ -30,44 +29,6 @@ def test_value_of_the_environment_variable(monkeypatch, value, fixed):
     expected = fixed or "external_explicit"
     assert llm_privacy.build_policy("external_explicit", True).send_policy == expected
     assert llm_privacy.LLMPrivacyPolicy(send_policy="external_explicit").send_policy == expected
-
-
-@pytest.mark.parametrize("value", ["disabled", "invalid-value"])
-def test_disabled_stops_every_send_path(mock, monkeypatch, value):  # noqa: F811
-    primary, backup = mock(), mock()
-    pg = make_pg(primary.url, conn("backup", backup.url),
-                 llm_send_policy="external_explicit", allow_external_llm=True)
-    monkeypatch.setenv(ENV, value)
-
-    assert ask(pg)[0] in ("", None)  # one-shot（triage・report・remediation・適応も同じ入口）と接続の切り替え
-    _plan(pg)
-    _mutate(pg)
-    with pytest.raises(RuntimeError, match="policy_disabled"):  # Agent・Hybrid の偵察
-        _build_llm("openai_compatible", "m", base_url=primary.url, llm_send_policy="local_only")
-    assert primary.requests == [] and backup.requests == []
-
-
-def test_local_only_blocks_an_external_fallback_the_request_allowed(mock, monkeypatch):  # noqa: F811
-    primary, backup = mock("500"), mock()
-    pg = make_pg(primary.url, conn("backup", backup.external_url),
-                 llm_send_policy="external_explicit", allow_external_llm=True)
-    monkeypatch.setenv(ENV, "local_only")
-
-    ask(pg)
-
-    assert primary.requests and backup.requests == []
-
-
-def test_connection_test_follows_the_environment(mock, monkeypatch):  # noqa: F811
-    server = mock()
-    monitor = monitor_mod.MonitorServer(port=0)
-    monitor.default_scan_cfg = {"llm_send_policy": "external_explicit", "allow_external_llm": True}
-    body = {"provider": "openai_compatible", "openai_base_url": server.url}
-    monkeypatch.setenv(ENV, "disabled")
-    with TestClient(monitor.app, base_url="http://127.0.0.1") as client:
-        response = client.post("/api/v1/settings/llm/test", json=body)
-    assert response.status_code == 403 and response.json()["reason"] == "policy_disabled"
-    assert server.requests == []
 
 
 def test_environment_wins_over_the_config_file(tmp_path, monkeypatch):

@@ -57,6 +57,7 @@ jobs:
           tests/test_config_accounts_notifications_serve.py
           tests/test_scan_start_derived_keys_serve.py
           tests/test_llm_fallback.py
+          tests/test_llm_send_policy_env_paths.py
           tests/test_serve_csrf_refresh_cmd.py
           tests/test_serve_host_check_browser.py
           tests/test_serve_request_paths_run.py
