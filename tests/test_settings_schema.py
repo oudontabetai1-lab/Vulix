@@ -268,6 +268,7 @@ function _markOwnScan() {}
 function saveConfigToStorage() {}
 function setStatus() {}
 function alert(message) {throw new Error(message);}
+const VulixConfirmRisk = {checkScan: (config, send) => send(config)};
 """
     for helper in ("mfaImapFields", "mfaTotpFields", "parseHeaderText", "authHeaderFields",
                    "timeWindowFields", "mfaImapPassword", "engineFields", function):

@@ -453,6 +453,7 @@ status stream target_url target_urls terminal_outcome text timeout title tls_cli
 tls_verify to_assistance to_view totp_algorithm totp_digits totp_period totp_secret totp_uri
 traffic_entries truncation_counts url urls use_planner use_ssl username version view_id
 visited_urls webhook_url
+check confirm
 """.split())
 
 
