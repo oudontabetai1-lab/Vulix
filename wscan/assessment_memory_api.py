@@ -42,6 +42,8 @@ def assessment_memory_router(server) -> APIRouter:
                     FileKnowledgeStore(default_state_dir() / "assessment_memory"),
                     config=server.assessment_memory_config,
                 )
+        # 画面の保存はすぐ効かせる。
+        memory.config = dict(server.assessment_memory_config or {})
         return ctx
 
     def execute(project_id, assessment_id, operation):

@@ -523,6 +523,8 @@ class MonitorServer:
         self.default_scan_cfg: dict = {}
         # 危険な変更を比べる基準。serve が設定ファイルを解決した値を入れる（伏せていない）。
         self.risk_baseline: dict = {}
+        # 設定ファイルが指定したサーバー設定（server_settings.file_values。serve が設定する）。
+        self.server_configured: dict = {}
         # サーバーの秘密のうち要求に使わないものを返す関数（serve が差し込む）と、直近の検査の分。
         self.secret_binder = None
         self.withheld: list[dict] = []
@@ -575,6 +577,7 @@ class MonitorServer:
         # スキャンのウォッチドッグ（ハング対策。0=無効）。
         self.scan_max_seconds: float = 0
         self._scan_started_at: float = 0.0
+        self._scan_limit: float = 0  # この検査の時間制限（開始時に固定。途中の保存は次の検査から）
         self._watchdog_fired: bool = False
         # Optional RequestLogger (set by ScanEngine). Persists tested payloads
         # to payloads.jsonl alongside the HTTP request audit log.
@@ -860,6 +863,7 @@ class MonitorServer:
     def mark_scan_started(self) -> None:
         """スキャン開始時刻を記録し watchdog をリセットする。"""
         self._scan_started_at = time.time()
+        self._scan_limit = self.scan_max_seconds
         self._watchdog_fired = False
         if hasattr(self, "eta_estimator") and self.eta_estimator is not None:
             self.eta_estimator.reset()
@@ -883,13 +887,13 @@ class MonitorServer:
         """実行中スキャンが上限時間を超えていたら一度だけ abort を要求する。
 
         ブラウザのハング等で完了しないスキャンを自動停止し、serve を次の
-        スキャンへ進ませる。``scan_max_seconds`` が 0 のときは無効。
+        スキャンへ進ませる。開始時の ``scan_max_seconds`` が 0 なら無効。
         """
-        if not (self.scan_max_seconds and self.scan_in_progress and self._scan_started_at):
+        if not (self._scan_limit and self.scan_in_progress and self._scan_started_at):
             return False
         if self._watchdog_fired:
             return False
-        if time.time() - self._scan_started_at > self.scan_max_seconds:
+        if time.time() - self._scan_started_at > self._scan_limit:
             self._watchdog_fired = True
             try:
                 self.request_abort()
@@ -906,6 +910,8 @@ class MonitorServer:
         register_workspace_routes(app, self)
         from wscan.assessment_memory_api import assessment_memory_router
         app.include_router(assessment_memory_router(self))
+        from wscan.server_settings_api import server_settings_router
+        app.include_router(server_settings_router(self))
         app.mount("/ui", StaticFiles(directory=str(TEMPLATES_DIR / "ui")), name="ui")
 
         @app.middleware("http")
@@ -4365,6 +4371,25 @@ class MonitorServer:
     def _effective_oob_config(self):
         from wscan.oob_email import resolve_oob_config
         return resolve_oob_config(settings_path=self._settings_path())
+
+    def saved_server(self) -> dict:
+        """画面で保存したサーバー設定（NVD キーを含む。応答には入れない）。"""
+        from wscan.server_settings import load
+
+        return load(self._load_settings().get("server"))
+
+    def apply_server_settings(self) -> None:
+        """環境変数・設定ファイル・保存値を解決して、すぐ効く項目を差し替える。"""
+        from wscan.server_settings import values
+
+        current = values(self.server_configured, os.environ, self.saved_server())
+        self.allowed_target_hosts = current["allowed_target_hosts"]
+        self.denied_target_hosts = current["denied_target_hosts"]
+        self.allowed_ws_origins = [str(v).strip() for v in current["allowed_ws_origins"]]
+        self.trust_proxy = current["trust_proxy"]
+        self.scan_max_seconds = current["scan_timeout_minutes"] * 60
+        self.assessment_memory_config = {**self.assessment_memory_config,
+                                         "share_generalized": current["assessment_memory"]}
 
     def saved_mail(self) -> dict:
         """画面で保存した MFA メール（パスワードを含む。応答には入れない）。"""

@@ -36,6 +36,7 @@ INTERNAL_ENGINE = frozenset({
     "seed_urls", "handoff_cookies", "additional_report_findings",  # Hybrid の内部引き渡し
     "cookie_list", "low_priv_cookie_list",  # cookies / low_priv_cookies のファイル入力
     "mfa_email_imap",  # mfa_email_address などをまとめた値
+    "component_intel_server", "mfa_defaults",  # サーバー設定の画面の保存値（serve が渡す）
 })
 INTERNAL_REQUEST = frozenset({
     "_client_nonce",  # 画面が開始要求を突き合わせる値
@@ -209,6 +210,7 @@ def surfaces(root: Path = ROOT) -> dict[str, set[str]]:
     sys.path.insert(0, str(root))
     import main
     from wscan.engine import ScanEngine
+    from wscan.settings_schema import SOURCES
 
     main_source = (root / "main.py").read_text(encoding="utf-8")
     engine_source = (root / "wscan/engine.py").read_text(encoding="utf-8")
@@ -218,6 +220,8 @@ def surfaces(root: Path = ROOT) -> dict[str, set[str]]:
                                if path.name != "settings_schema.py"]
     cli, commands = argparse_dests(main._build_parser())
     screen = scan_payloads((root / "templates/dashboard.html").read_text(encoding="utf-8"))
+    from wscan.server_settings import SETTINGS  # 名前を宣言から引いて読むので、定数としては現れない
+    server_env = {name for key in SETTINGS for name in SOURCES[key][1][:1]}
     by_config = tuple(n.name for n in ast.walk(ast.parse(engine_source)) if isinstance(n, ast.FunctionDef)
                       and n.name.endswith(("_by_config", "_intel_config")))
     return {
@@ -225,7 +229,7 @@ def surfaces(root: Path = ROOT) -> dict[str, set[str]]:
         "command": commands,
         "yaml": (file_paths(config) | loader_paths(main_source, ("_load_config",))
                  | loader_paths(engine_source, by_config)),
-        "env": env_names(sources),
+        "env": env_names(sources) | server_env,
         "engine": set(inspect.signature(ScanEngine.__init__).parameters) - {"self"},
         "request": request_reads(main_source) | {key for keys in screen.values() for key in keys},
     }

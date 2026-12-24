@@ -3945,24 +3945,11 @@ async def run_serve(args):
         "ws_send_timeout_seconds": saved_retention.get("ws_send_timeout_seconds", _CFG.get("ws_send_timeout_seconds", 2.0)),
     })
 
-    def _split_hosts(env_name: str, cfg_key: str) -> list:
-        raw = os.environ.get(env_name, "")
-        if raw.strip():
-            return [h.strip() for h in raw.replace(",", " ").split() if h.strip()]
-        return list(_CFG.get(cfg_key, []) or [])
-    monitor.allowed_target_hosts = _split_hosts("WSCAN_ALLOWED_HOSTS", "allowed_target_hosts")
-    monitor.denied_target_hosts = _split_hosts("WSCAN_DENIED_HOSTS", "denied_target_hosts")
-    try:
-        monitor.scan_max_seconds = float(
-            os.environ.get("WSCAN_SCAN_TIMEOUT_MIN", _CFG.get("scan_timeout_minutes", 0)) or 0
-        ) * 60
-    except (TypeError, ValueError):
-        monitor.scan_max_seconds = 0
-    _tp = os.environ.get("WSCAN_TRUST_PROXY", "")
-    monitor.trust_proxy = (
-        _tp.strip().lower() in ("1", "true", "yes", "on") if _tp.strip()
-        else bool(_CFG.get("trust_proxy", False))
-    )
+    # 対象と接続の制限など（env > config/wscan.yaml > 画面の保存）。
+    from wscan.engine import _component_intel_config
+    from wscan.server_settings import file_values
+    monitor.server_configured = file_values(_CFG, _component_intel_config())
+    monitor.apply_server_settings()
     if monitor.allowed_target_hosts:
         console.print(f"[dim]対象スコープ(許可): {', '.join(monitor.allowed_target_hosts)}[/dim]")
     if monitor.denied_target_hosts:
@@ -4053,6 +4040,8 @@ async def run_serve(args):
         with output_masks.scope(_mask_urls_from(resolved),
                                 restored=output_masks.restored_urls(cfg, resolved)):
             return await run_one_scan(cfg)
+
+    from wscan import server_settings
 
     async def run_one_scan(cfg):
         """Run a single scan for one submitted config and return when done.
@@ -4549,6 +4538,14 @@ async def run_serve(args):
             _engine_args = engine_args_from_request(cfg, _CFG)
             # 出力先は受付で決めた ID と同じ名前にする（指定があればそのまま）。
             _engine_args["output_dir"] = _engine_args["output_dir"] or monitor.reserved_output_dir()
+            # 画面で保存したサーバー設定のうち、次の検査から効くもの。
+            _server_args, _server_notices = server_settings.engine_overrides(
+                monitor.server_configured, os.environ, monitor.saved_server())
+            _engine_args.update(_server_args)
+            for notice in _server_notices:
+                monitor.withheld.append(notice)
+                await monitor.emit_status(f"認証情報を使わずに検査します: {notice['key']}。{notice['reason']}",
+                                          "warning")
             engine = ScanEngine(
                 # 要求と設定ファイルから決まる値は宣言（settings_schema.WIRING）から作る。
                 # 下は、この場で検証・合成する値。
@@ -4776,7 +4773,7 @@ async def run_serve(args):
                 # ハングしたスキャンの自動停止（watchdog）。
                 if monitor.watchdog_check():
                     console.print(
-                        f"[yellow]watchdog: スキャンが上限時間({monitor.scan_max_seconds:.0f}秒)を"
+                        f"[yellow]watchdog: スキャンが上限時間({monitor._scan_limit:.0f}秒)を"
                         f"超えたため中断を要求しました。[/yellow]"
                     )
                 sid = monitor.trigger_due_schedules()

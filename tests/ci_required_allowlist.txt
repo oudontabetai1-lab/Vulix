@@ -101,3 +101,5 @@ tests/test_output_masks.py # synthetic output masking for console and artifacts 
 tests/test_browser_capture_limits.py # real Chromium with pages fulfilled in the browser (no server, network or scan); bounded DOM sink log and masked link text
 tests/test_proxy_relay_wiring.py # relay wiring and HTTP framing with fake launch and in-memory streams; no server, network, browser or scan
 tests/test_ui_app_scan_identity_e2e.py # one scan id from acceptance to completion (headless, loopback only, engine run replaced, no scan)
+tests/test_server_settings_api.py # saved server settings: precedence, fixed limits, key destination, effect timing (loopback only, fake engine, no scan)
+tests/test_ui_app_server_settings_e2e.py # server settings card: confirm, fixed values, no secret echo (headless, loopback only, no scan)

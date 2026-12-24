@@ -242,7 +242,9 @@ class OutdatedComponentScanner(BaseScanner):
 
     async def _scan_nvd(self, url, pair, components, base_url, timeout, state) -> list[dict]:
         import os
-        api_key = os.environ.get("WSCAN_NVD_API_KEY", "") or ""
+        # engine が宛先に合わせて選んだキー。engine を介さない呼び出しは環境変数。
+        api_key = (getattr(self.engine, "component_intel", None) or {}).get(
+            "nvd_api_key", os.environ.get("WSCAN_NVD_API_KEY", "")) or ""
         cache = getattr(self.engine, "_nvd_cache", None)
         if cache is None:
             cache = {}

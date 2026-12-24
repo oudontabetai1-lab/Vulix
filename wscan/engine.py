@@ -1095,6 +1095,8 @@ class ScanEngine:
         enable_payload_learning: bool = True,
         enable_community_payloads: Optional[bool] = None,
         enable_component_intel: Optional[bool] = None,
+        component_intel_server: Optional[dict] = None,  # serve の画面で保存した値
+        mfa_defaults: Optional[dict] = None,  # 同じく WSCAN_MFA_* の形。環境変数が勝つ
         enable_tls_scan: Optional[bool] = None,
         enable_payload_evolution: Optional[bool] = None,
         enable_payload_mutation: Optional[bool] = None,
@@ -1420,7 +1422,7 @@ class ScanEngine:
         # self.component_intel に持ち、outdated_components を checks に追加する（既定 off＝スキャンの
         # ネット非依存を維持）。有効/無効は enable_component_intel（ダッシュボード/CLI 上書き）優先、
         # 未指定なら config/wscan.yaml の features.component_intel。base URL/timeout は常に config から。
-        _ci_cfg = _component_intel_config()
+        _ci_cfg = {**_component_intel_config(), **(component_intel_server or {})}
         # enable 未指定なら、checks に outdated_components が明示されていれば有効化し、無ければ config。
         # これで CLI/ダッシュボード経由でなく checks を直接渡す BatchRunner 等でも、明示指定した
         # 検査が config off のまま黙って no-op にならない（TLS 隣接ロジックと対称）。
@@ -1436,6 +1438,7 @@ class ScanEngine:
             "nvd_enabled": _ci_cfg.get("nvd_enabled", False),
             "nvd_base_url": _ci_cfg.get("nvd_base_url", "https://services.nvd.nist.gov"),
             "timeout": _ci_cfg["timeout"],
+            "nvd_api_key": _ci_cfg.get("nvd_api_key", os.environ.get("WSCAN_NVD_API_KEY", "")),
         }
         if _ci_enabled and "outdated_components" not in self.checks:
             self.checks.append("outdated_components")
@@ -1570,7 +1573,8 @@ class ScanEngine:
             _mfa_overrides["email_server_env"] = _imap["server_env"]
         if _imap.get("own"):  # 利用者のメール（serve の判定）。env のメール指定を使わない
             _mfa_overrides["email_own"] = True
-        self._mfa_config = MFAConfig.from_env(overrides=_mfa_overrides)
+        _mfa_env = {**mfa_defaults, **{k: v for k, v in os.environ.items() if v}} if mfa_defaults else None
+        self._mfa_config = MFAConfig.from_env(_mfa_env, overrides=_mfa_overrides)
         self._mfa_solver = MFASolver(self._mfa_config) if self._mfa_config.enabled else None
 
         configured_header_scope = _coerce_header_scope_enforce(

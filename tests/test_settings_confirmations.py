@@ -50,6 +50,27 @@ TABLE = [
     ("retention_days", 30, 7, True),
     ("retention_days", 7, 30, False),
     ("retention_days", 7, 0, False),
+    ("allowed_target_hosts", [], ["a.example"], False),  # 制限なしからは狭めるだけ
+    ("allowed_target_hosts", ["a.example"], [], True),
+    ("allowed_target_hosts", ["a.example"], ["sub.a.example"], False),
+    ("allowed_target_hosts", ["a.example"], ["b.example"], True),
+    ("denied_target_hosts", [], ["a.example"], False),
+    ("denied_target_hosts", ["a.example"], ["A.example", "b.example"], False),
+    ("denied_target_hosts", ["a.example"], [], True),
+    ("allowed_ws_origins", [], ["https://a.example"], True),
+    ("allowed_ws_origins", ["https://a.example"], [], False),
+    ("trust_proxy", False, True, True),
+    ("trust_proxy", True, False, False),
+    ("scan_timeout_minutes", 0, 30, False),
+    ("scan_timeout_minutes", 30, 0, True),
+    ("scan_timeout_minutes", 30, 60, True),
+    ("scan_timeout_minutes", 30, 10, False),
+    ("assessment_memory", False, True, True),
+    ("assessment_memory", True, False, False),
+    ("component_intel.nvd_base_url", "https://services.nvd.nist.gov", EXTERNAL, True),
+    ("component_intel.nvd_base_url", EXTERNAL, "https://services.nvd.nist.gov", False),  # 内蔵へ戻す
+    ("component_intel.nvd_base_url", "https://services.nvd.nist.gov", "http://127.0.0.1:9", False),
+    ("component_intel.nvd_enabled", False, True, True),
 ]
 
 
@@ -65,6 +86,8 @@ def test_every_judged_key_is_covered_by_the_table():
         "openai_base_url": "ollama_url", "agent_ollama_url": "ollama_url",
         "hybrid_ollama_url": "ollama_url", "retention_max_scans": "retention_days",
         "retention_max_bytes": "retention_days",
+        "component_intel.eol_base_url": "component_intel.nvd_base_url",
+        "component_intel.osv_base_url": "component_intel.nvd_base_url",
     }
     covered = {row[0] for row in TABLE}
     assert {representative.get(key, key) for key in RISKY} <= covered
