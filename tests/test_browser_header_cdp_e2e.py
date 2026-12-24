@@ -201,11 +201,11 @@ class BrowserHeaderCDPEndToEndTests(unittest.IsolatedAsyncioTestCase):
 
             deadline = asyncio.get_running_loop().time() + 5
             while (
-                id(popup) not in browser._header_attached_page_ids
+                popup not in browser._header_attached_pages
                 and asyncio.get_running_loop().time() < deadline
             ):
                 await asyncio.sleep(0.05)
-            self.assertIn(id(popup), browser._header_attached_page_ids)
+            self.assertIn(popup, browser._header_attached_pages)
 
             await popup.evaluate(
                 "fetch('/popup-second').then(response => response.text())"

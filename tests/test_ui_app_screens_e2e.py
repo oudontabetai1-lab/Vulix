@@ -185,7 +185,10 @@ def test_app_portal_and_history_screens(e2e_harness: UIHarness):
         # 3. History view and search filter
         page.locator('[data-route="history"]').click()
         page.locator("#summarySurface").wait_for(state="visible")
-        page.wait_for_function("() => document.querySelector('#summarySurface input[type=\"search\"]')")
+        page.wait_for_function(
+            "() => document.querySelector('#summarySurface input[type=\"search\"]') && "
+            "document.querySelectorAll('#summarySurface table tbody tr').length >= 6"
+        )
 
         search_input = page.locator('#summarySurface input[type="search"]')
         search_input.fill("agent")
@@ -464,7 +467,7 @@ def test_app_crawl_screen_graph_and_completeness(e2e_harness: UIHarness):
         # 1. Normal completed scan -> Completeness is '完全 (Complete)'
         page.goto(f"{e2e_harness.server_url}/app#/crawl?scan=20261026_100000", wait_until="domcontentloaded")
         page.locator("#crawlSurface").wait_for(state="visible")
-        page.wait_for_selector(".crawl-badge")
+        page.wait_for_selector(".crawl-badge.crawl-badge-complete")
 
         badge = page.locator(".crawl-badge")
         assert badge.evaluate("el => el.classList.contains('crawl-badge-complete')")
@@ -536,7 +539,7 @@ def test_app_crawl_screen_graph_and_completeness(e2e_harness: UIHarness):
         # 3. Hybrid partial scan -> Invariant: MUST NOT be complete
         page.goto(f"{e2e_harness.server_url}/app#/crawl?scan=20261026_103000", wait_until="domcontentloaded")
         page.locator("#crawlSurface").wait_for(state="visible")
-        page.wait_for_selector(".crawl-badge")
+        page.wait_for_selector(".crawl-badge.crawl-badge-partial")
 
         partial_badge = page.locator(".crawl-badge")
         assert partial_badge.evaluate("el => el.classList.contains('crawl-badge-partial')")
@@ -547,7 +550,7 @@ def test_app_crawl_screen_graph_and_completeness(e2e_harness: UIHarness):
         # 3. Empty scan -> Invariant: MUST NOT be complete (Unknown / incomplete)
         page.goto(f"{e2e_harness.server_url}/app#/crawl?scan=20261026_101000", wait_until="domcontentloaded")
         page.locator("#crawlSurface").wait_for(state="visible")
-        page.wait_for_selector(".crawl-badge")
+        page.wait_for_selector(".crawl-badge:has-text('未確定')")
 
         empty_badge = page.locator(".crawl-badge")
         assert not empty_badge.evaluate("el => el.classList.contains('crawl-badge-complete')")
@@ -1074,7 +1077,7 @@ def test_app_state_gate_synthetic_scenarios_responsive_and_a11y(e2e_harness: UIH
             # 2. Crawl: Verify partial scan completeness badge
             page.goto(f"{e2e_harness.server_url}/app#/crawl?scan=20261026_103000", wait_until="domcontentloaded")
             page.locator("#crawlSurface").wait_for(state="visible")
-            page.wait_for_selector(".crawl-badge")
+            page.wait_for_selector(".crawl-badge.crawl-badge-partial")
 
             partial_badge = page.locator(".crawl-badge")
             assert partial_badge.evaluate("el => el.classList.contains('crawl-badge-partial')")

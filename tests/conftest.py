@@ -51,6 +51,15 @@ def _allow_testclient_hostnames(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _clear_registered_secret_values():
+    """ScanEngine は構築時に伏字対象を登録し run() で解除する。構築だけのテストの分を残さない。"""
+    from wscan import url_scope
+
+    yield
+    url_scope.clear_secret_values()
+
+
+@pytest.fixture(autouse=True)
 def _isolate_wscan_state_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("WSCAN_STATE_DIR", str(tmp_path / "wscan_state"))
 

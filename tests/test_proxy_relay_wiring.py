@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 from collections import deque
 from types import SimpleNamespace
 
 import pytest
 
-from wscan.browser import BrowserManager
+from wscan.browser import BrowserManager, WorkerBrowser
 from wscan.engine import ScanEngine
 from wscan.proxy_relay import ProxyRelay
 from wscan.tls_config import TLSConfig
@@ -126,5 +127,132 @@ def test_plain_http_407_is_forwarded_and_keeps_only_a_basic_challenge(challenge,
         await relay._responses(_reader(head + challenge + rest), writer, deque([b"GET", b"GET"]))
         assert writer.data == head + (challenge if kept else b"") + rest
         assert seen == notes
+
+    asyncio.run(run())
+
+
+class _CDP:
+    def __init__(self):
+        self.sent, self.handlers = [], {}
+
+    def on(self, event, handler):
+        self.handlers[event] = handler
+
+    async def send(self, method, params=None, *, session_id=""):
+        self.sent.append((method, params, session_id))
+        return {}
+
+
+class _Page:
+    def __init__(self, context):
+        self.context, self.handlers = context, {}
+
+    def once(self, event, handler):
+        self.handlers[event] = handler
+
+
+_RELAY = SimpleNamespace(username="once-user", password="once-pass")
+_PLAIN = {"patterns": [{"urlPattern": "*"}]}
+_ANSWER = {"response": "ProvideCredentials", "username": "once-user", "password": "once-pass"}
+
+
+@pytest.mark.parametrize("relay", [None, _RELAY])
+def test_header_interception_answers_proxy_auth_only_with_a_relay(relay):
+    """追加ヘッダ用の Fetch.enable 2 か所（page の session と popup 用の browser CDP）。"""
+
+    async def run():
+        page_cdp, browser_cdp = _CDP(), _CDP()
+
+        async def new_cdp_session(page):
+            return page_cdp
+
+        manager = BrowserManager()
+        manager._proxy_relay = relay
+        manager._context = SimpleNamespace(new_cdp_session=new_cdp_session)
+        manager._header_browser_cdp = browser_cdp
+        page = _Page(manager._context)
+        await manager._attach_header_interception(page)
+        await manager._enable_fetch_for_attached_header_target(
+            {"targetInfo": {"targetId": "popup", "type": "page"}, "sessionId": "s1"})
+        enabled = [p for cdp in (page_cdp, browser_cdp) for m, p, _ in cdp.sent if m == "Fetch.enable"]
+        if relay is None:
+            assert enabled == [_PLAIN, _PLAIN]
+            assert set(page_cdp.handlers) == {"Fetch.requestPaused"}
+            return
+        assert enabled == [{**_PLAIN, "handleAuthRequests": True}] * 2
+
+        def challenge(source):
+            return {"requestId": "r1", "authChallenge": {"source": source}}
+
+        async def settle():
+            await asyncio.gather(*list(manager._header_pause_tasks))
+
+        # 同じ要求の 2 回目は打ち切る。session が違えば別の要求。対象の認証は Default。
+        for source in ("Proxy", "Proxy", "Server"):
+            page_cdp.handlers["Fetch.authRequired"](challenge(source))
+        manager._on_header_browser_cdp_event("Fetch.authRequired", challenge("Proxy"), "s1")
+        await settle()
+
+        def answers(cdp):
+            return [(p["authChallengeResponse"], s) for m, p, s in cdp.sent if m == "Fetch.continueWithAuth"]
+
+        assert answers(page_cdp) == [
+            (_ANSWER, ""), ({"response": "CancelAuth"}, ""), ({"response": "Default"}, "")]
+        assert answers(browser_cdp) == [(_ANSWER, "s1")]
+
+        # requestId が同じでも session の object が違えば答える。
+        other = _CDP()
+        manager._dispatch_fetch_auth_required(other, challenge("Proxy"))
+        await settle()
+        assert answers(other) == [(_ANSWER, "")]
+        # 記録は session が閉じたら消える（page は close、popup は detach）。打ち切った要求も残さない。
+        assert manager._header_auth_answered == {page_cdp: set(), other: {"r1"}, "s1": {"r1"}}
+        page.handlers["close"](page)
+        manager._on_header_browser_cdp_event("Target.detachedFromTarget", {"sessionId": "s1"}, "")
+        assert manager._header_auth_answered == {other: {"r1"}}
+
+    asyncio.run(run())
+
+
+def test_worker_shares_the_relay_and_the_auth_state_of_its_browser():
+    manager = BrowserManager()
+    manager._proxy_relay = _RELAY
+    manager._playwright = manager._browser = manager._context = None
+    worker = WorkerBrowser(manager, page=None)
+    assert worker._active_proxy_relay is _RELAY
+    assert worker._header_auth_answered is manager._header_auth_answered
+    assert worker._header_pause_tasks is manager._header_pause_tasks
+
+
+def test_every_new_page_is_intercepted_and_close_drops_only_its_own_records():
+    """page の記録を id() で持つと、閉じた page の id を使う新しい page が「設定済み」になる。"""
+
+    async def run():
+        sessions = []
+
+        async def new_cdp_session(page):
+            sessions.append(_CDP())
+            return sessions[-1]
+
+        manager = BrowserManager()
+        manager._context = SimpleNamespace(new_cdp_session=new_cdp_session)
+        # 解放した object の番地は次の object に使われやすい。毎回新しい session が張られること。
+        for count in range(1, 21):
+            page = _Page(manager._context)
+            await manager._attach_header_interception(page)
+            assert len(sessions) == count
+            del page
+            gc.collect()
+        manager._header_attached_pages.clear()
+        manager._header_cdp_sessions.clear()
+        manager._header_attach_tasks.clear()
+
+        old, new = _Page(manager._context), _Page(manager._context)
+        await manager._attach_header_interception(old)
+        await manager._attach_header_interception(new)
+        # close が遅れて届いても、消えるのは閉じた page の記録だけ。
+        old.handlers["close"](old)
+        assert manager._header_attached_pages == {new}
+        assert list(manager._header_cdp_sessions) == list(manager._header_attach_tasks) == [new]
 
     asyncio.run(run())
