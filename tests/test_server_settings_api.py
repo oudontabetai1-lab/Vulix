@@ -245,3 +245,17 @@ def test_serve_applies_saved_values_at_start_and_to_the_next_scan(tmp_path, monk
     asyncio.run(scenario())
     assert captured[0]["component_intel_server"] == {"timeout": 20}
     assert captured[0]["mfa_defaults"] == {"WSCAN_MFA_CODE_LENGTH": "8"}
+
+
+def test_config_url_credentials_are_masked_and_denied_hosts_are_refused(monitor):
+    url_key = "component_intel.osv_base_url"
+    monitor.server_configured = {url_key: "https://user:dummy-secret@mirror.example.invalid/osv"}
+    with _client(monitor) as client:
+        response = client.get(URL)
+        assert "dummy-secret" not in response.text
+        assert "mirror.example.invalid/osv" in _items(client)[url_key]["value"]
+        monitor.denied_target_hosts = ["internal.example"]
+        refused = client.post(URL, json={"values": {
+            "component_intel.eol_base_url": "http://internal.example:8080"}})
+        assert refused.status_code == 409
+    assert monitor.saved_server() == {}

@@ -69,7 +69,8 @@ TABLE = [
     ("assessment_memory", True, False, False),
     ("component_intel.nvd_base_url", "https://services.nvd.nist.gov", EXTERNAL, True),
     ("component_intel.nvd_base_url", EXTERNAL, "https://services.nvd.nist.gov", False),  # 内蔵へ戻す
-    ("component_intel.nvd_base_url", "https://services.nvd.nist.gov", "http://127.0.0.1:9", False),
+    ("component_intel.nvd_base_url", "https://services.nvd.nist.gov", "http://127.0.0.1:9", True),
+    ("component_intel.nvd_base_url", "http://127.0.0.1:9", "http://127.0.0.1:9/", False),
     ("component_intel.nvd_enabled", False, True, True),
 ]
 

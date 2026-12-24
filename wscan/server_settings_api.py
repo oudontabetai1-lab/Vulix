@@ -8,7 +8,7 @@ from fastapi.responses import JSONResponse
 
 from wscan import server_settings as rules
 from wscan.settings_schema import missing_confirmations
-from wscan.url_scope import host_header_allowed, ws_origin_allowed
+from wscan.url_scope import host_header_allowed, redact_config_url, target_in_scope, ws_origin_allowed
 
 LOCKOUT_KEY = "allowed_ws_origins_lockout"
 _LOCKOUT = ("この保存の後は、今開いている画面の接続が拒否されます。別の接続先から開くか、"
@@ -40,6 +40,10 @@ def server_settings_router(server) -> APIRouter:
                     item["fixed"] = state["base"]
                 if key in saved:
                     item["saved_value"] = saved[key]
+                if setting.kind == "url":  # 設定ファイルの URL は認証情報を含み得る
+                    for name in ("value", "fixed", "saved_value"):
+                        if name in item:
+                            item[name] = redact_config_url(item[name])
             items.append(item)
         reason = rules.nvd_key(server.server_configured, os.environ, saved)[1]
         return {"settings": items, "notices": [{"key": "nvd_api_key", "reason": reason}] if reason else []}
@@ -111,6 +115,8 @@ def server_settings_router(server) -> APIRouter:
                 if rules.merge(setting.kind, operator["base"], operator["base_source"], value) is None:
                     origin = "環境変数" if operator["base_source"] == "env" else "設定ファイル"
                     return _error(f"{setting.label}: {origin}の指定があるため、緩める方向には保存できません。", 409)
+                if setting.kind == "url" and not target_in_scope(value, [], server.denied_target_hosts):
+                    return _error(f"{setting.label}: 拒否している対象ホストは指定できません。", 409)
             parsed[key] = value
 
         new_saved = {**saved, **parsed}

@@ -921,7 +921,8 @@ def _intel_url_changed(new, old):
     from wscan.server_settings import SETTINGS
 
     builtin = {v.builtin for v in SETTINGS.values() if v.kind == "url"}
-    return new not in builtin and _external_url_changed(new, old)
+    # 内部の宛先も確認する（検査の対象を制限していても、ここで指定した先へは照会が出る）。
+    return new not in builtin and str(new).rstrip("/") != str(old).rstrip("/")
 
 
 # キー -> (基準値より危険な側へ変わるかの判定, 理由)。理由に設定値は入れない。
