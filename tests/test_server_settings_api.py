@@ -335,7 +335,7 @@ def test_other_unreadable_values_are_named_without_their_values(monitor, tmp_pat
     assert monitor.saved_settings_error() == ""
 
 
-@pytest.mark.parametrize("content", ['{"server": {"denied', "[1]"])
+@pytest.mark.parametrize("content", ['{"server": {"denied', "[1]", "[]", "null"])
 def test_broken_file_is_reported_while_the_backup_remains(monitor, tmp_path, content):
     (tmp_path / "wscan_settings.json").write_text(content, encoding="utf-8")
     with _client(monitor) as client:
@@ -357,6 +357,18 @@ def test_ipv6_hosts_are_saved_in_the_matching_form(monitor):
     for bad in ("[::1", "::1]:9", "fe80::1%lo0", "[example]"):
         with pytest.raises(ValueError):
             rules.parse("denied_target_hosts", [bad])
+
+
+@pytest.mark.parametrize("entry, urls", [
+    ("::1", ["http://[0:0:0:0:0:0:0:1]:9/", "http://[::0001]/"]),
+    ("0:0:0:0:0:0:0:1", ["http://[::1]/"]),
+    ("[::1]", ["http://[::1]/"]),
+    ("127.0.0.1", ["http://[::ffff:127.0.0.1]:9/"]),
+])
+def test_scope_matching_ignores_how_an_address_is_written(entry, urls):
+    for url in urls:
+        assert not target_in_scope(url, [], [entry]), url
+        assert target_in_scope(url, [entry], []), url
 
 
 def test_settings_api_is_only_for_serve(tmp_path, monkeypatch):

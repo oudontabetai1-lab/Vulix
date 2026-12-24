@@ -211,6 +211,16 @@ def test_a_generated_id_reaches_its_folder_and_protects_it_while_running(tmp_pat
     assert folder.is_dir()
 
 
+def test_a_nested_output_directory_is_not_mapped_to_another_scan(tmp_path, monkeypatch):
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    monitor = monitor_mod.MonitorServer()
+    (tmp_path / "週次 検査").mkdir()  # 直下の同じ名前は別の検査
+    monitor.reserve_scan_id({"output_dir": str(tmp_path / "a" / "週次 検査")})
+    scan_id = monitor.api_scan_id
+    monitor.bind_scan_dir("週次 検査")
+    assert monitor._scan_dir(scan_id) == (tmp_path / scan_id).resolve()
+
+
 def test_ids_are_not_reused_within_a_second(tmp_path, monkeypatch):
     moment = datetime.datetime(2026, 1, 1)
     monkeypatch.setattr(monitor_mod, "datetime",

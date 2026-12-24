@@ -7,6 +7,7 @@ import collections
 import copy
 import datetime
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -393,6 +394,19 @@ def _flow_validation_error(flows) -> Optional[str]:
     return None
 
 
+def _scope_host(host: str) -> str:
+    """許可・拒否の照合に使う形。IPv6 は角括弧と表記の違いをそろえる。"""
+    host = (host or "").lower().strip().strip(".")
+    bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    if ":" not in bare:
+        return host
+    try:
+        address = ipaddress.IPv6Address(bare)
+    except ValueError:
+        return host
+    return str(address.ipv4_mapped or address)
+
+
 def target_in_scope(url: str, allowed: list, denied: list) -> bool:
     """対象URLのホストがスキャン許可スコープ内かを判定する純粋関数。
 
@@ -401,14 +415,14 @@ def target_in_scope(url: str, allowed: list, denied: list) -> bool:
     - allowed が空なら（denied 以外は）許可。
     共有サーバーで範囲外/内部資産への誤爆・悪用を防ぐためのガード。
     """
-    host = _host_of(url)
+    host = _scope_host(_host_of(url))
     if not host:
         return False
     for d in (denied or []):
-        d = (d or "").lower().strip().strip(".")
+        d = _scope_host(d)
         if d and (host == d or host.endswith("." + d)):
             return False
-    allow = [(a or "").lower().strip().strip(".") for a in (allowed or []) if (a or "").strip()]
+    allow = [_scope_host(a) for a in (allowed or []) if (a or "").strip()]
     if allow:
         return any(host == a or host.endswith("." + a) for a in allow)
     return True
@@ -4281,7 +4295,7 @@ class MonitorServer:
         if not p.is_file():
             return {}
         try:
-            data = json.loads(p.read_text(encoding="utf-8")) or {}
+            data = json.loads(p.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 raise ValueError("settings must be a JSON object")
             return data
@@ -4954,12 +4968,13 @@ class MonitorServer:
         """
         config = config or {}
         agent = bool(config.get("agent_mode"))
-        name = ""
+        name = folder = ""
         if not agent and config.get("output_dir"):
             try:
                 out = Path(self.request_path("output_dir", config["output_dir"])).resolve()
                 # 保存済みの検査として引けるのは OUTPUT_BASE の直下だけ。
-                name = screen_scan_id(out.name) if out.parent == OUTPUT_BASE.resolve() else ""
+                if out.parent == OUTPUT_BASE.resolve():
+                    folder, name = out.name, screen_scan_id(out.name)
             except (RequestPathError, OSError):
                 pass  # 受け付けない指定は下で作る名前（要求そのものは受付側が拒否する）
         if not name:
@@ -4968,6 +4983,8 @@ class MonitorServer:
             while name in self._reserved_ids or name == self.api_scan_id or (OUTPUT_BASE / name).exists():
                 number += 1
                 name = f"{stem}_{number}"
+            if folder:  # 画面が ID に使えない名前。作った ID からこのフォルダを引く。
+                self._id_dirs[name] = folder
         self._reserved_ids.add(name)
         self.reserved_scan_id = self.api_scan_id = name
 
@@ -4977,8 +4994,7 @@ class MonitorServer:
 
     def bind_scan_dir(self, name: str) -> None:
         """engine が開いた出力ディレクトリを記録する。受付で決めた ID は変えない。"""
-        if self.reserved_scan_id and name and not screen_scan_id(name):
-            self._id_dirs[self.reserved_scan_id] = name
+        if name and name == self._id_dirs.get(self.reserved_scan_id):
             name = self.reserved_scan_id
         self.current_scan_id = name
         self.api_scan_id = self.reserved_scan_id or name
