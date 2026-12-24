@@ -444,12 +444,15 @@
       const input = document.createElement('input');
       input.id = spec[1];
       input.type = spec[3];
-      if (spec[3] !== 'checkbox') {
+      if (spec[3] === 'checkbox') {
+        label.className = 'ui-checkbox-label';
+        label.replaceChildren(input, ' ' + spec[2]);
+        group.appendChild(label);
+      } else {
         input.className = 'ui-input';
         input.autocomplete = spec[3] === 'password' ? 'new-password' : 'off';
+        group.append(label, input);
       }
-      group.appendChild(label);
-      group.appendChild(input);
       mailForm.appendChild(group);
       mailInputs[spec[0]] = input;
     });
