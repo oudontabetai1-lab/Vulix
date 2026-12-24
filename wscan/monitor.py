@@ -2012,18 +2012,18 @@ class MonitorServer:
             cfg = dict(self.llm_cfg or {})
             body_cfg = body.get("llm_config") or {}
             masks: tuple = ()
+            sent_base = ""
             if isinstance(body_cfg, dict):
                 resolved, url_err = self._resolve_config_urls(body_cfg)
                 if url_err:
                     return JSONResponse({"error": url_err, "reason_code": "redacted_url"}, status_code=400)
                 masks = restored_url_masks(body_cfg, resolved)
-                policy_err = self._llm_policy_error(resolved)
-                if policy_err:
-                    return JSONResponse({"error": policy_err, "reason_code": "llm_policy_locked"}, status_code=403)
-                # 接続の定義（API キーの環境変数名を含む）は、検査の要求と同じく設定ファイルだけから決める。
-                for key in ("connections", "llm_connections", "role_connections", "llm_fallback"):
-                    resolved.pop(key, None)
-                cfg.update(resolved)
+                # 本文で選べるのはモデルと送信先だけ。送信ポリシーと接続の定義（API キーの環境変数名を含む）は
+                # サーバー設定から取る。
+                cfg.update({k: v for k, v in resolved.items() if k in (
+                    "provider", "ollama_model", "openai_model", "gemini_model", "claude_model",
+                    "role_models", "llm_timeout_seconds", "ollama_url", "openai_base_url")})
+                sent_base = str(resolved.get("openai_base_url") or "").strip()
             if not cfg or cfg.get("provider", "none") == "none":
                 return JSONResponse(
                     {"error": "LLMが設定されていません。LLM設定タブでプロバイダーを選択してください。"},
@@ -2035,6 +2035,13 @@ class MonitorServer:
                 from wscan.auto_config import generate_from_description
 
                 gen = build_payload_generator_from_cfg(cfg, allow_none_provider=True)
+                if sent_base:
+                    # 環境変数の API キーは、サーバーが指す base URL にだけ付ける（接続テストと同じ）。
+                    from wscan.llm_endpoint import resolve_instance_base
+                    provider = cfg.get("provider")
+                    if resolve_instance_base(provider, sent_base) != resolve_instance_base(
+                            provider, (self.llm_cfg or {}).get("openai_base_url")):
+                        gen.openai_api_key = None
                 result = await generate_from_description(gen, description)
                 if result is None:
                     return JSONResponse(

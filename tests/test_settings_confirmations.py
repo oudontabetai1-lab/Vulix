@@ -274,41 +274,66 @@ def test_websocket_rejects_loosening_a_pinned_llm_limit(monkeypatch):
     assert [f["data"]["reason_code"] for f in frames if f.get("type") == "scan_rejected"] == ["llm_policy_locked"]
 
 
-@pytest.mark.parametrize("server,llm_config", [
-    ({"llm_send_policy": "disabled"}, {"llm_send_policy": "local_only"}),
-    ({"allowed_llm_endpoints": ALLOWED}, {"allowed_llm_endpoints": []}),
-])
-def test_auto_config_cannot_loosen_a_pinned_llm_limit(monkeypatch, server, llm_config):
-    monkeypatch.delenv("WSCAN_LLM_SEND_POLICY", raising=False)
-    monitor = _monitor()
-    monitor.risk_baseline = server
-    with _client(monitor) as client:
-        response = client.post("/api/auto-config", json={
-            "description": "dummy", "llm_config": {"provider": "ollama", **llm_config}})
-    assert response.status_code == 403 and response.json()["reason_code"] == "llm_policy_locked"
-
-
-def test_auto_config_takes_connections_from_the_server_only(monkeypatch):
+def _capture_auto_config(monkeypatch, llm_cfg, llm_config):
+    """/api/auto-config が作る生成器を返す（LLM は呼ばない）。"""
     import wscan.auto_config as auto_config
-    import wscan.payload_gen as payload_gen
 
     seen = []
 
     async def generate(gen, description):
+        seen.append(gen)
         return {}
 
     monkeypatch.setattr(auto_config, "generate_from_description", generate)
-    monkeypatch.setattr(payload_gen, "build_payload_generator_from_cfg",
-                        lambda cfg, **kwargs: seen.append(dict(cfg)))
     monitor = _monitor()
-    monitor.llm_cfg = {"provider": "ollama"}
+    monitor.llm_cfg = llm_cfg
+    with _client(monitor) as client:
+        response = client.post("/api/auto-config",
+                               json={"description": "dummy", "llm_config": llm_config})
+    assert response.status_code == 200
+    return seen[0]
+
+
+@pytest.mark.parametrize("key,pinned,sent", [
+    ("llm_send_policy", "disabled", "external_explicit"),
+    ("llm_send_policy", "local_only", "external_explicit"),
+    ("allow_external_llm", False, True),
+    ("allowed_llm_endpoints", ALLOWED, [EXTERNAL]),
+    ("allowed_llm_endpoints", ALLOWED, []),
+])
+def test_auto_config_takes_the_send_policy_from_the_server_only(monkeypatch, key, pinned, sent):
+    from wscan import llm_privacy
+
+    monkeypatch.delenv("WSCAN_LLM_SEND_POLICY", raising=False)
+    gen = _capture_auto_config(monkeypatch, {"provider": "ollama", key: pinned},
+                               {"provider": "ollama", key: sent})
+    attr = {"llm_send_policy": "send_policy", "allow_external_llm": "allow_external_llm",
+            "allowed_llm_endpoints": "allowed_endpoints"}[key]
+    value = getattr(llm_privacy.policy_from_pg(gen), attr)
+    assert (list(value) if isinstance(pinned, list) else value) == pinned
+
+
+def test_auto_config_takes_connections_from_the_server_only(monkeypatch):
     connection = {"id": "default", "provider": "openai_compatible", "base_url": EXTERNAL,
                   "api_key_env": "DUMMY_KEY_ENV"}
     sent = {key: [connection] for key in ("connections", "llm_connections")}
     sent.update(role_connections={"planner": "default"}, llm_fallback={"fallback_connections": ["default"]})
-    with _client(monitor) as client:
-        assert client.post("/api/auto-config", json={"description": "dummy", "llm_config": sent}).status_code == 200
-    assert seen == [{"provider": "ollama"}]
+    monkeypatch.setenv("DUMMY_KEY_ENV", "dummy-key")
+    gen = _capture_auto_config(monkeypatch, {"provider": "ollama"}, sent)
+    assert gen.provider == "ollama" and not gen._connection_api_keys
+
+
+@pytest.mark.parametrize("sent,keeps_key", [
+    ("http://127.0.0.1:9/v1", True),
+    ("http://127.0.0.1:9/v1/", True),
+    ("http://127.0.0.1:10/v1", False),
+])
+def test_auto_config_sends_the_env_api_key_to_the_server_base_url_only(monkeypatch, sent, keeps_key):
+    monkeypatch.setenv("WSCAN_LLM_API_KEY", "dummy-key")
+    server = {"provider": "openai_compatible", "openai_base_url": "http://127.0.0.1:9/v1"}
+    gen = _capture_auto_config(monkeypatch, server,
+                               {"provider": "openai_compatible", "openai_base_url": sent})
+    assert gen.openai_api_key == ("dummy-key" if keeps_key else None)
 
 
 def test_screen_values_of_a_pinned_allowlist_are_accepted(tmp_path, monkeypatch):
