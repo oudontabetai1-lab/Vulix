@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+import yaml
 
 import main
 import wscan.monitor as monitor_mod
@@ -203,7 +204,8 @@ def test_yaml_exclusions_apply_at_every_entry_and_never_replace_requested_ones(t
     (None, []),
     ("", []),
     ("/logout", ["/logout"]),
-    (" /a?ids=1,2 \n\n /b\n", ["/a?ids=1,2", "/b"]),
+    (" /a?ids=1 \n\n /b\n", ["/a?ids=1", "/b"]),
+    (["/a?ids=1,2"], ["/a?ids=1,2"]),
     (["/a", " /b "], ["/a", "/b"]),
     ([1, 2.5], ["1", "2.5"]),
     (["/a", None, "", "  "], ["/a"]),
@@ -218,6 +220,32 @@ def test_configured_lists_of_other_shapes_stop_without_showing_the_value(value):
         main._cfg_list(value, "scan.exclude_urls")
     assert "scan.exclude_urls" in str(stopped.value) and "一覧" in str(stopped.value)
     assert "dummy-value" not in str(stopped.value)
+
+
+@pytest.mark.parametrize("key", ["exclude_fields", "exclude_urls", "target_urls", "access_urls"])
+@pytest.mark.parametrize("value", [
+    "/dummy-value,/b",
+    "/dummy-value /b",
+    "/dummy-value\u3000/b",
+    yaml.safe_load("v: >\n  /dummy-value\n  /b\n")["v"],
+])
+def test_configured_text_with_ambiguous_separators_stops(key, value):
+    with pytest.raises(SystemExit) as stopped:
+        main._cfg_list(value, f"scan.{key}")
+    message = str(stopped.value)
+    assert f"scan.{key}" in message and "- で始まる行" in message
+    assert "dummy-value" not in message
+
+
+@pytest.mark.parametrize("key", ["exclude_urls", "target_urls", "access_urls"])
+def test_configured_url_items_with_spaces_stop(key):
+    with pytest.raises(SystemExit) as stopped:
+        main._cfg_list(["/dummy-value /b"], f"scan.{key}")
+    assert "dummy-value" not in str(stopped.value)
+
+
+def test_configured_field_items_with_spaces_are_kept():
+    assert main._cfg_list(["first name", "a,b"], "scan.exclude_fields") == ["first name", "a,b"]
 
 
 def test_exclusion_written_as_text_excludes_only_that_url_at_every_entry(tmp_path, monkeypatch):

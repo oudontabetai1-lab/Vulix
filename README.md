@@ -766,6 +766,8 @@ python3 main.py capability-matrix -o cap.md  # ファイルへ書き出し
 
 対応欄の「UI」はダッシュボード、「serve」はサーバー起動オプション、「—」は直接対応する CLI/UI がないことを示します。
 
+`scan.exclude_fields` / `scan.exclude_urls` / `scan.target_urls` / `scan.access_urls` を文字列で書くときは 1 行 1 件で、カンマや空白で並べると起動時に止まります（複数は `- ` で始まる一覧で書きます）。
+
 ### `scan`
 
 | キー | 型 | 既定値 | 対応 CLI / UI |

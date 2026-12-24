@@ -82,21 +82,27 @@ def _yaml_error_summary(exc: Exception) -> str:
 
 
 def _cfg_list(value, key: str) -> list[str]:
-    """設定ファイルの一覧の値を文字列の一覧にする。文字列は改行区切り（カンマは URL に含まれうる）。
+    """設定ファイルの一覧の値を文字列の一覧にする。文字列は 1 行 1 件。
 
-    扱えない形は止める。黙って空にすると除外が外れて攻撃対象になる。
+    扱えない形と、区切りがあいまいな書き方は止める。黙って通すと除外が外れて攻撃対象になる。
     """
     if value is None:
         return []
-    items = value.splitlines() if isinstance(value, str) else value
-    if not isinstance(items, list) or any(
-        isinstance(v, bool) or not (v is None or isinstance(v, (str, int, float))) for v in items
+    text_form = isinstance(value, str)
+    items = value.splitlines() if text_form else value
+    if isinstance(items, list) and all(
+        not isinstance(v, bool) and (v is None or isinstance(v, (str, int, float))) for v in items
     ):
-        raise SystemExit(
-            f"[wscan] ERROR: 設定ファイルの {key} は、文字列（改行区切り）か、文字列の一覧で指定してください。"
-        )
-    # 空の要素は捨てる（空のパターンは全 URL に当たる）。
-    return [text for v in items if v is not None and (text := str(v).strip())]
+        # 空の要素は捨てる（空のパターンは全 URL に当たる）。
+        texts = [text for v in items if v is not None and (text := str(v).strip())]
+        # 一覧の要素のカンマは URL に含まれうるので受ける。
+        spaced = (text_form or key.endswith("_urls")) and any(len(t.split()) > 1 for t in texts)
+        if not spaced and not (text_form and any("," in t for t in texts)):
+            return texts
+    raise SystemExit(
+        f"[wscan] ERROR: 設定ファイルの {key} は、文字列（1 行 1 件）か、文字列の一覧で指定してください。"
+        "カンマや空白で並べず、1 件ずつ一覧（- で始まる行）で書いてください。"
+    )
 
 
 def _load_config(path: Path = _CONFIG_PATH) -> dict:
