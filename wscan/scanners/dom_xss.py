@@ -5,6 +5,7 @@ page.add_init_script(). A unique marker is injected into each field; the
 monitoring script captures any write to innerHTML, document.write, eval,
 location.href etc. that contains the marker, confirming DOM-based XSS.
 """
+from .. import output_masks
 import asyncio
 import re
 import uuid
@@ -32,9 +33,24 @@ _HOOK_SCRIPT = r"""
     var _marker = '__WSCAN_DOMXSS__';
 
     function _record(sink, data) {
-        if (typeof data === 'string' && data.indexOf(_marker) !== -1) {
-            window.__wscan_domxss_log.push({sink: sink, data: data.slice(0, 200)});
+        if (typeof data !== 'string' || data.indexOf(_marker) === -1) return;
+        // 判定は Python 側の data[:200] だけ。同じ範囲にある marker と sink の組が
+        // 同じ 2 件目以降は、判定にも出力にも使わないので残さない。
+        var found = data.slice(0, 400).match(/^[\s\S]{0,200}/u)[0].match(/__WSCAN_DOMXSS__[0-9a-fA-F]*/g);
+        if (!found) return;
+        // 重ねて入れた hook も同じ記録先へ書くので、記録済みの組と上限は記録先に持つ。
+        var log = window.__wscan_domxss_log;
+        var seen = log.seen || (log.seen = Object.create(null));
+        var key = sink + ' ' + found.join(' ');
+        if (seen[key] || log.dropped) return;
+        if (log.length >= 2000) {
+            log.dropped = true;
+            log.push({sink: sink, data: '', dropped: true});
+            return;
         }
+        seen[key] = true;
+        // 伏せる前に切ると秘密の断片が残る。出力の切り詰めは Python 側で行う。
+        log.push({sink: sink, data: data.slice(0, 4000)});
     }
 
     // innerHTML / outerHTML
@@ -237,14 +253,14 @@ class DOMXSSScanner(BaseScanner):
         for entry in log:
             sink = entry.get("sink", "unknown")
             data = entry.get("data", "")
-            if marker in data:
+            if marker in data[:200]:
                 finding = await self.record_finding(
                     url=ip.url,
                     field_name=field_name,
                     payload=payload,
                     evidence=(
                         f"DOM-based XSS: payload marker reached sink '{sink}'. "
-                        f"Data excerpt: {data[:120]}"
+                        f"Data excerpt: {output_masks.clip(data, 120)}"
                     ),
                     pair=pair,
                     severity="critical",
@@ -254,7 +270,7 @@ class DOMXSSScanner(BaseScanner):
                         "sink": sink,
                         "marker": marker,
                         "browser_decision_id": decision_id or "",
-                        "data_excerpt": data[:200],
+                        "data_excerpt": output_masks.clip(data, 200),
                     },
                     reproduction_steps=[
                         f"Open {ip.url}",
@@ -319,14 +335,14 @@ class DOMXSSScanner(BaseScanner):
                 for entry in log or []:
                     sink = entry.get("sink", "unknown")
                     data = entry.get("data", "")
-                    if marker in data:
+                    if marker in data[:200]:
                         finding = await self.record_finding(
                             url=ip.url,
                             field_name=field_name,
                             payload=payload,
                             evidence=(
                                 f"DOM-based XSS: payload marker reached sink '{sink}'. "
-                                f"Data excerpt: {data[:120]}"
+                                f"Data excerpt: {output_masks.clip(data, 120)}"
                             ),
                             pair=pair,
                             severity="critical",
@@ -336,7 +352,7 @@ class DOMXSSScanner(BaseScanner):
                                 "sink": sink,
                                 "marker": marker,
                         "browser_decision_id": decision_id or "",
-                                "data_excerpt": data[:200],
+                                "data_excerpt": output_masks.clip(data, 200),
                             },
                             reproduction_steps=[
                                 f"Open {ip.url}",
@@ -377,13 +393,15 @@ class DOMXSSScanner(BaseScanner):
                 except Exception:
                     trigger_ok = False
             log = await br.page.evaluate("() => window.__wscan_domxss_log || []")
+            if any(e.get("dropped") for e in log or []):
+                self._record_scan_note(f"dom_xss_log_full:{ip.parameter_id}")
             hook_observed = True
             if context is not None:
                 try:
                     hook_observed = await br.page.evaluate("() => Array.isArray(window.__wscan_domxss_log)") is True
                 except Exception:
                     hook_observed = False
-            matched = any(marker in (e.get("data", "") or "") for e in log or [])
+            matched = any(marker in (e.get("data", "") or "")[:200] for e in log or [])
             # The legacy oracle below is unchanged; evidence accepts only an explicitly bound dialog.
             dialog_match = context and any(marker in message for message in context["dialogs"].values())
             req = (pair or {}).get("request") or {}
@@ -502,7 +520,7 @@ class DOMXSSScanner(BaseScanner):
             return None
 
         for entry in log or []:
-            if marker in (entry.get("data", "") or ""):
+            if marker in (entry.get("data", "") or "")[:200]:
                 return True
 
         if self.browser.dialog_fired and marker in self.browser.dialog_message:

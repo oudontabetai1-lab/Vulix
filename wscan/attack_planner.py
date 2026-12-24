@@ -17,6 +17,7 @@ Result is a PageAttackPlan that the ScanEngine uses to:
 """
 from __future__ import annotations
 
+from . import output_masks
 import json
 import re
 import sys
@@ -482,7 +483,7 @@ Consider stored / second-order attacks carefully:
 
         console.print(
             f"\n  [bold cyan][AttackPlanner][/bold cyan] "
-            f"LLM plan ready — purpose: [yellow]{plan.page_purpose[:80]}[/yellow]"
+            f"LLM plan ready — purpose: [yellow]{output_masks.clip(plan.page_purpose, 80)}[/yellow]"
         )
         t = Table(
             show_header=True,
@@ -502,7 +503,7 @@ Consider stored / second-order attacks carefully:
                 fp.name,
                 f"[{risk_color}]{score}[/{risk_color}]",
                 " · ".join(fp.priority_checks[:4]),
-                fp.rationale[:80],
+                output_masks.clip(fp.rationale, 80),
             )
         console.print(t)
 
@@ -600,7 +601,7 @@ Consider stored / second-order attacks carefully:
                 from rich.console import Console as _C
                 _C().print(
                     f"[dim cyan][Web] Research injected into planner prompt "
-                    f"({url[:60]})[/dim cyan]"
+                    f"({output_masks.clip(url, 60)})[/dim cyan]"
                 )
                 prompt = (
                     f"## Live Web Intelligence\n"

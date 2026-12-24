@@ -10,6 +10,7 @@ Usage:
   python main.py scan <url> --depth 3 --headless --llm ollama
 """
 import asyncio
+import contextlib
 import argparse
 import json
 import os
@@ -23,6 +24,8 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).parent))
 
 from wscan import llm_privacy as _llm_privacy  # noqa: E402
+# rich の Console が差し替えられる前に読み込み、本物へ当てる。
+from wscan import output_masks  # noqa: E402
 from wscan.request_paths import REQUEST_PATH_FIELDS, RequestPathError  # noqa: E402
 
 # ──────────────────────────────────────────────────────────────────
@@ -4065,6 +4068,15 @@ async def run_serve(args):
     config = uvicorn.Config(app=monitor.app, host=host, port=port, log_level="error")
     server = uvicorn.Server(config)
 
+    async def run_masked_scan(cfg):
+        """1 件のスキャンを、設定 URL の秘密を console と成果物から伏せて実行する。"""
+        from wscan.url_scope import restore_config_urls
+
+        resolved = restore_config_urls(cfg, monitor.default_scan_cfg)
+        with output_masks.scope(_mask_urls_from(resolved),
+                                restored=output_masks.restored_urls(cfg, resolved)):
+            return await run_one_scan(cfg)
+
     async def run_one_scan(cfg):
         """Run a single scan for one submitted config and return when done.
 
@@ -4712,15 +4724,16 @@ async def run_serve(args):
             try:
                 import json as _json, datetime as _dt
                 snapshot_path = engine.output_dir / "scan_config.json"
+                # 開始時に書くので、強制終了しても残らないよう書く時点で伏せる。
                 snapshot_path.write_text(
-                    _json.dumps(
+                    output_masks.mask(_json.dumps(
                         scan_config_snapshot(
                             submitted,
                             _dt.datetime.now().isoformat(timespec="seconds"),
                         ),
                         ensure_ascii=False,
                         indent=2,
-                    ),
+                    )),
                     encoding="utf-8",
                 )
             except Exception as _exc:
@@ -4820,7 +4833,7 @@ async def run_serve(args):
                     # 「次のスキャンへ進む」を必ず保証する。
                     hard_timeout = monitor.scan_max_seconds + 60
                     try:
-                        await asyncio.wait_for(run_one_scan(cfg), timeout=hard_timeout)
+                        await asyncio.wait_for(run_masked_scan(cfg), timeout=hard_timeout)
                     except asyncio.TimeoutError:
                         timeout_reason = (
                             f"watchdog: スキャンが上限＋猶予({hard_timeout:.0f}秒)を"
@@ -4838,12 +4851,16 @@ async def run_serve(args):
                         except Exception:
                             pass
                 else:
-                    await run_one_scan(cfg)
+                    await run_masked_scan(cfg)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 args._scan_terminal_status = "failed"
-                _print_terminal_outcome(console, "failed", str(exc))
+                # ここは伏せる範囲の外なので、例外が持ち出した規則で伏せる。
+                from wscan.url_scope import apply_url_masks
+                _print_terminal_outcome(
+                    console, "failed", apply_url_masks(str(exc), getattr(exc, "_wscan_mask_rules", ()))
+                )
             finally:
                 monitor.scan_in_progress = False
                 # 終端結果通知（ポータルで設定された Webhook へ）。
@@ -4946,7 +4963,7 @@ async def run_triage(args):
     output_file = getattr(args, "output", None)
     if output_file:
         Path(output_file).write_text(
-            __import__("json").dumps(report.to_dict(), ensure_ascii=False, indent=2),
+            output_masks.mask(__import__("json").dumps(report.to_dict(), ensure_ascii=False, indent=2)),
             encoding="utf-8",
         )
         console.print(f"\n[green]Triage report saved:[/green] {output_file}")
@@ -5097,11 +5114,17 @@ async def run_batch(args):
     if getattr(args, "output", ""):
         runner.output_base = Path(args.output)
 
-    await runner.run()
 
-    console.print(runner.summary_text())
-    summary_path = runner.save_batch_summary_json()
-    console.print(f"\n  [dim]Batch summary:[/dim] {summary_path}")
+    urls = output_masks.config_urls(targets=[t.url for t in runner.targets],
+                                    proxy=runner.global_kwargs.get("proxy", ""))
+    urls["login_url"] = [t.login_url for t in runner.targets if t.login_url]
+    with output_masks.scope(urls):
+        output_masks.add_output_dir(runner.output_base)
+        await runner.run()
+
+        console.print(runner.summary_text())
+        summary_path = runner.save_batch_summary_json()
+        console.print(f"\n  [dim]Batch summary:[/dim] {summary_path}")
     return runner.results
 
 
@@ -5366,37 +5389,9 @@ def main():
     _install_sigterm_sasori_cleanup()
     args = parse_args()
     try:
-        if args.command == "setup":
-            asyncio.run(run_setup(args))
-        elif args.command == "triage":
-            asyncio.run(run_triage(args))
-        elif args.command == "serve":
-            asyncio.run(run_serve(args))
-        elif args.command == "manual-crawl":
-            asyncio.run(run_manual_crawl(args))
-        elif args.command == "agent":
-            agent_result = asyncio.run(run_agent(args))
-            agent_exit_code = _agent_exit_code(agent_result)
-            if agent_exit_code:
-                sys.exit(agent_exit_code)
-        elif args.command == "record":
-            asyncio.run(run_record(args))
-        elif args.command == "batch":
-            batch_results = asyncio.run(run_batch(args))
-            batch_exit = _batch_exit_code(batch_results)
-            if batch_exit:
-                sys.exit(batch_exit)
-        elif args.command == "import-payloads":
-            run_import_payloads(args)
-        elif args.command == "capability-matrix":
-            run_capability_matrix(args)
-        elif args.command in {"checks", "check"}:
-            run_check_catalog(args)
-        else:
-            scan_status = asyncio.run(run_scan(args))
-            scan_exit = _scan_exit_code(scan_status) if scan_status else 0
-            if scan_exit:
-                sys.exit(scan_exit)
+        # スキャン後の表示（終了理由など）も含め、コマンド全体で設定 URL の秘密を伏せる。
+        with _cli_mask_scope(args):
+            _dispatch(args)
     except KeyboardInterrupt:
         print("\nInterrupted.")
         status = getattr(args, "_scan_terminal_status", None)
@@ -5406,6 +5401,67 @@ def main():
             if code:
                 sys.exit(code)
         sys.exit(0)
+
+
+def _cli_mask_scope(args):
+    """成果物か console に URL を出すコマンドの間だけ有効な、伏せ字の範囲。"""
+    if args.command not in {"scan", "replay", "agent", "triage", "batch"}:
+        return contextlib.nullcontext()
+
+    return output_masks.scope(_mask_urls_from(vars(args)))
+
+
+def _mask_urls_from(cfg: dict) -> dict:
+    """CLI の引数・画面からの送信設定から、伏せ字の対象になる URL を集める。"""
+
+    return output_masks.config_urls(
+        targets=[cfg.get("url"), cfg.get("target_urls")],
+        access=cfg.get("access_urls"),
+        exclude=cfg.get("exclude_urls"),
+        flows=cfg.get("flows"),  # CLI の --flows はファイル名なので読み飛ばされる
+        proxy=cfg.get("proxy") or "",
+        login_url=cfg.get("login_url") or "",
+        llm_base_urls=[str(cfg.get(key) or "") for key in (
+            "llm_base_url", "openai_base_url", "ollama_url",
+            "agent_ollama_url", "hybrid_ollama_url")],
+        llm_connections=cfg.get("llm_connections"),
+        allowed_llm_endpoints=cfg.get("allowed_llm_endpoints"),
+        webhook_url=cfg.get("notify_webhook") or cfg.get("webhook_url") or "",
+    )
+
+
+def _dispatch(args):
+    if args.command == "setup":
+        asyncio.run(run_setup(args))
+    elif args.command == "triage":
+        asyncio.run(run_triage(args))
+    elif args.command == "serve":
+        asyncio.run(run_serve(args))
+    elif args.command == "manual-crawl":
+        asyncio.run(run_manual_crawl(args))
+    elif args.command == "agent":
+        agent_result = asyncio.run(run_agent(args))
+        agent_exit_code = _agent_exit_code(agent_result)
+        if agent_exit_code:
+            sys.exit(agent_exit_code)
+    elif args.command == "record":
+        asyncio.run(run_record(args))
+    elif args.command == "batch":
+        batch_results = asyncio.run(run_batch(args))
+        batch_exit = _batch_exit_code(batch_results)
+        if batch_exit:
+            sys.exit(batch_exit)
+    elif args.command == "import-payloads":
+        run_import_payloads(args)
+    elif args.command == "capability-matrix":
+        run_capability_matrix(args)
+    elif args.command in {"checks", "check"}:
+        run_check_catalog(args)
+    else:
+        scan_status = asyncio.run(run_scan(args))
+        scan_exit = _scan_exit_code(scan_status) if scan_status else 0
+        if scan_exit:
+            sys.exit(scan_exit)
 
 
 if __name__ == "__main__":

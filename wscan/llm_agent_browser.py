@@ -35,6 +35,7 @@ from urllib.parse import parse_qsl, urljoin, urlparse, urlunparse
 
 from rich.console import Console
 from rich.rule import Rule
+from . import output_masks
 from .url_normalize import (
     endpoint_identity,
     extract_proxy_credentials,
@@ -344,6 +345,8 @@ def security_probe_allowed(
     exclude_fields: Optional[list[str]] = None,
 ) -> bool:
     """Agent の security probe が認可済み対象かを副作用なしで判定する。"""
+    if output_masks.is_unresolved(url):
+        return False
     if not _url_matches_scope(url, _normalize_scope_urls(target_urls)):
         return False
     if _url_is_excluded(url, exclude_urls):
@@ -1733,7 +1736,7 @@ class AgentBrowserScanner:
         """プロキシ認証の失敗を、秘匿情報を含めず一度だけ通知する。"""
         self._proxy_auth_failed = True
         if details:
-            self._proxy_auth_failure_reasons.append(str(details)[:120])
+            self._proxy_auth_failure_reasons.append(output_masks.clip(str(details), 120))
         if self._proxy_auth_failed_warned:
             return
         self._proxy_auth_failed_warned = True
@@ -3342,7 +3345,7 @@ class AgentBrowserScanner:
                             work_id=work.work_id,
                             role=work.role.value if hasattr(work.role, "value") else str(work.role),
                             status=work.status.value if hasattr(work.status, "value") else str(work.status),
-                            summary=summary_seed[:200],
+                            summary=output_masks.clip(summary_seed, 200),
                             evidence_ids=work.evidence_ids,
                         )
                     episode_findings = []
@@ -3590,7 +3593,7 @@ class AgentBrowserScanner:
                     f"  [yellow]エージェントエラー {len(errors)} 件:[/yellow]"
                 )
                 for err in errors[:3]:
-                    console.print(f"    [dim]{str(err)[:120]}[/dim]")
+                    console.print(f"    [dim]{output_masks.clip(str(err), 120)}[/dim]")
 
         except ImportError:
             result.error = "browser-use がインストールされていません。pip install browser-use を実行してください。"
@@ -4599,7 +4602,7 @@ class AgentBrowserScanner:
             if hasattr(output, "action") and output.action:
                 actions = output.action if isinstance(output.action, list) else [output.action]
                 action_desc = " / ".join(
-                    str(a)[:60] for a in actions[:2]
+                    output_masks.clip(str(a), 60) for a in actions[:2]
                 )
         except Exception:
             pass
@@ -4634,12 +4637,12 @@ class AgentBrowserScanner:
                 pass
 
         console.print(
-            f"  [dim magenta][Agent Step {step_num}][/dim magenta] {action_desc[:80]}"
+            f"  [dim magenta][Agent Step {step_num}][/dim magenta] {output_masks.clip(action_desc, 80)}"
         )
         if self.monitor:
             try:
                 await self.monitor.emit_status(
-                    f"Agent Step {step_num}: {action_desc[:60]}", "running"
+                    f"Agent Step {step_num}: {output_masks.clip(action_desc, 60)}", "running"
                 )
             except Exception:
                 pass

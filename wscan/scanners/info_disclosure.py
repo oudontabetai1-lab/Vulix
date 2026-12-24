@@ -5,6 +5,7 @@ Checks for:
   2. Technology stack leakage in HTTP response headers (Server, X-Powered-By, etc.)
   3. Verbose error page patterns that reveal framework/DB details
 """
+from .. import output_masks
 import re
 import httpx
 from urllib.parse import urljoin, urlparse
@@ -511,7 +512,7 @@ class InfoDisclosureScanner(BaseScanner):
                     pair = {
                         "request": {"url": target},
                         "response": {"status": r.status_code,
-                                     "headers": dict(r.headers), "body": r.text[:2000]},
+                                     "headers": dict(r.headers), "body": output_masks.clip(r.text, 2000)},
                     }
                     findings.append(await self.record_finding(
                         url=target,
@@ -705,7 +706,7 @@ class InfoDisclosureScanner(BaseScanner):
             "request": {"url": url, "method": "GET"},
             "response": {
                 "url": raw.get("url", url), "status": raw.get("status"),
-                "headers": raw.get("headers", {}), "body": source[:2000],
+                "headers": raw.get("headers", {}), "body": output_masks.clip(source, 2000),
             },
         }
         pattern = next(p for p, name in _CONTENT_PATTERNS.items() if name == label)

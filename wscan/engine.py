@@ -39,7 +39,7 @@ from types import SimpleNamespace
 from typing import Optional
 from urllib.parse import urlparse, urljoin, parse_qs, urlsplit, unquote
 
-from wscan import url_scope
+from wscan import output_masks, url_scope
 from wscan.i18n import observability_caveat
 from wscan import js_form_detect
 from wscan.state_profile import VALID_PROFILES
@@ -1663,6 +1663,14 @@ class ScanEngine:
             prompt_templates=prompt_templates,
             enable_web_browsing=enable_llm_web_browsing,
         )
+        # console と成果物から伏せる、設定・入力された URL（run の間だけ有効）。
+        self._mask_urls = output_masks.config_urls(
+            targets=[self.target_url, self.target_urls], access=self.access_urls,
+            exclude=self.exclude_urls, proxy=self.proxy, login_url=self.login_url, flows=flows,
+            llm_base_urls=[self.payload_gen.openai_base_url, self.payload_gen.ollama_url],
+            llm_connections=llm_connections, allowed_llm_endpoints=allowed_llm_endpoints,
+            webhook_url=webhook_url,
+        )
         # LLM 呼び出し観測性：complete_text がここから logger を getattr で拾う。
         self.payload_gen.request_logger = self.request_logger
         self.payload_gen.engine = self
@@ -1821,7 +1829,7 @@ class ScanEngine:
     def coverage_summary(self) -> dict:
         """到達 URL・試行結果・HTTP status を副作用なしで集計する。"""
         rows = getattr(self, "scan_matrix", None) or []
-        reached_url_set = getattr(self, "reached_urls", None) or set()
+        reached_url_set = output_masks.drop_reseen(getattr(self, "reached_urls", None) or set())
         # SPA の hash route は fragment 付きで reached に載る一方、queue/visited_urls は
         # fragment を剥いた base を持つ（explore_spa_interactions は spa_link を queue に、
         # split("#")[0] を visited_urls に入れる）。unreached 判定は fragment を無視して
@@ -2952,10 +2960,12 @@ class ScanEngine:
                     if not self._check_type_in_scope(f.check_type):
                         continue
                     key = finding_dedup_key_for(f)
-                    if key not in self._finding_dedup:
-                        self._finding_dedup.add(key)
-                        self.all_findings.append(f)
-                        restored += 1
+                    # 伏せた形が同じでも別の URL の finding があり得るので、伏せ字のものは全件を残す。
+                    if key in self._finding_dedup and not output_masks.is_unresolved(f.url):
+                        continue
+                    self._finding_dedup.add(key)
+                    self.all_findings.append(f)
+                    restored += 1
                 console.print(
                     f"  [green][Resume] {len(state.completed_units)} 済み単位 / "
                     f"{restored} 件の既出 Finding を復元しました。[/green]"
@@ -4206,7 +4216,9 @@ class ScanEngine:
     async def run(self):
         # serve は同時 1 スキャン。例外・中断時も次のスキャンへ値を持ち越さない。
         try:
-            return await self._run()
+            with output_masks.scope(getattr(self, "_mask_urls", {})):
+                output_masks.add_output_dir(getattr(self, "output_dir", None))
+                return await self._run()
         finally:
             url_scope.clear_secret_values()
 
@@ -5815,7 +5827,7 @@ class ScanEngine:
                     fingerprint=planner_fingerprint,
                 )
             if self.monitor:
-                await self.monitor.emit_status(f"Plan: {plan.page_purpose[:60]}")
+                await self.monitor.emit_status(f"Plan: {output_masks.clip(plan.page_purpose, 60)}")
             return page.url, plan
 
         results = await asyncio.gather(
@@ -5909,8 +5921,8 @@ class ScanEngine:
             risk_color = "red" if top >= 8 else ("yellow" if top >= 5 else "green")
             t.add_row(
                 str(i),
-                url[-40:] if len(url) > 40 else url,
-                plan.page_purpose[:30],
+                output_masks.clip(url, -40),
+                output_masks.clip(plan.page_purpose, 30),
                 str(len(plan.fields)),
                 f"[{risk_color}]{top}[/{risk_color}]",
                 plan.planned_by,
@@ -8142,7 +8154,7 @@ class ScanEngine:
                                     payload=str(field_payloads),
                                     evidence=(
                                         f"[MultiParam] XSS reflected in combined submission "
-                                        f"(field '{fname}'): '{reflected[:80]}'"
+                                        f"(field '{fname}'): '{output_masks.clip(reflected, 80)}'"
                                     ),
                                     pair=pair,
                                     severity="high",
@@ -8171,7 +8183,7 @@ class ScanEngine:
                             payload=str(field_payloads),
                             evidence=(
                                 f"[MultiParam] SQLi error in combined submission: "
-                                f"'{matched[:120]}'"
+                                f"'{output_masks.clip(matched, 120)}'"
                             ),
                             pair=pair,
                             severity="high",
@@ -8254,7 +8266,7 @@ class ScanEngine:
             f"[dim]({risk_label})[/dim]"
         )
         if field_plan and field_plan.rationale:
-            console.print(f"    [dim cyan]Plan:[/dim cyan] [dim]{field_plan.rationale[:100]}[/dim]")
+            console.print(f"    [dim cyan]Plan:[/dim cyan] [dim]{output_masks.clip(field_plan.rationale, 100)}[/dim]")
 
         # 実際に実行した（resume でスキップしなかった）チェック数と、resume で
         # 完了済みとして飛ばしたチェック数。両方 0＝このフィールドに in-scope な
@@ -8567,7 +8579,7 @@ class ScanEngine:
                     check_name=check_name,
                     status="error",
                     location=location,
-                    note=str(e)[:240],
+                    note=output_masks.clip(str(e), 240),
                 )
                 console.print(f"    [yellow]Scanner error ({check_name}): {e}[/yellow]")
             finally:
@@ -9236,7 +9248,8 @@ class ScanEngine:
             return
         found = self.flag_finder.find(text)
         for flag in found:
-            if flag not in [f for f, _ in self.ctf_found_flags]:
+            # 同じ flag を伏せる前後の本文の両方から見つけるので、伏せた形で重複を見る。
+            if output_masks.mask(flag) not in [output_masks.mask(f) for f, _ in self.ctf_found_flags]:
                 self.ctf_found_flags.append((flag, source))
                 console.print()
                 console.print(
@@ -9262,6 +9275,9 @@ class ScanEngine:
         if f is None:
             return
         dedup_key = finding_dedup_key_for(f)
+        if dedup_key not in self._finding_dedup and output_masks.replace_restored(
+                self.all_findings, f, finding_dedup_key_for):
+            self._finding_dedup.add(dedup_key)
         if dedup_key not in self._finding_dedup:
             # Finding bypassed scanner.record_finding (e.g. direct engine creation).
             # Register it in the shared state now.
@@ -9285,7 +9301,7 @@ class ScanEngine:
         label = f.check_type.upper()
         loc = f" on [yellow]{source}[/yellow]" if source else ""
         console.print(
-            f"    [bold red][FINDING][/bold red] {label}{loc} — {f.evidence[:80]}"
+            f"    [bold red][FINDING][/bold red] {label}{loc} — {output_masks.clip(f.evidence, 80)}"
         )
         if f.payload and self.enable_payload_learning:
             # 記録の鍵は finding 自身の url の origin（scheme://host[:port]・primary target_url
@@ -9374,6 +9390,10 @@ class ScanEngine:
         """
         from urllib.parse import parse_qs, urlparse
 
+        # 読み戻した finding の URL は伏せた形。今回の実 URL が 1 つに決まるものだけ戻す。
+        for f in self.all_findings:
+            if output_masks.is_unresolved(f.url):
+                f.url = output_masks.real_url(f.url, (*self.visited_urls, *self.reached_urls))
         to_verify = [
             f for f in self.all_findings
             if f.check_type in self._VERIFIABLE_CHECKS and not f.dialog_confirmed
@@ -9555,13 +9575,13 @@ class ScanEngine:
         再送元で、provenance 付きは証跡としてのみ使う。マーカーは保存時の label に依らず形で判定する。
         """
         import json as _j
-        if url_scope.has_secret_marker(f.url):
+        if url_scope.has_secret_marker(f.url) or output_masks.is_unresolved((f.url, f.payload)):
             return True
         if f.injection_location:
             return False
         # 再送元は request のほか、検証が読む evidence_details（ws_url 等）にもなりうる
-        return url_scope.has_secret_marker(_j.dumps(
-            [f.request or {}, f.evidence_details or {}], ensure_ascii=False, default=str))
+        dumped = _j.dumps([f.request or {}, f.evidence_details or {}], ensure_ascii=False, default=str)
+        return url_scope.has_secret_marker(dumped) or output_masks.is_unresolved(dumped)
 
     @staticmethod
     def _record_verify_skip(engine, f: Finding, scanner) -> None:
@@ -9911,7 +9931,7 @@ class ScanEngine:
             # 一時ファイルへ書き切ってから os.replace で入れ替える（失敗時も元ファイルは無傷）。
             tmp = path.with_name(path.name + ".tmp")
             tmp.write_text(
-                json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+                output_masks.mask(json.dumps(data, ensure_ascii=False, indent=2)), encoding="utf-8"
             )
             os.replace(tmp, path)
         except Exception:
@@ -10061,7 +10081,7 @@ class ScanEngine:
             safe = url_scope.redact_url_fields({**evidence, "findings": []})  # visited_urls・scan_matrix 等
             safe["target"] = url_scope.redact_url_values(self.target_url)
             safe["findings"] = [url_scope.redact_finding_dict(f) for f in evidence["findings"]]
-            json.dump(safe, fp, ensure_ascii=False, indent=2)
+            fp.write(output_masks.mask(json.dumps(safe, ensure_ascii=False, indent=2)))
         console.print(f"  [dim]Evidence:[/dim] {evidence_path}")
         if llm_summary.get("provider") != "none":
             console.print(
@@ -10276,10 +10296,16 @@ class ScanEngine:
             check_type = msg.get("check_type", "xss")
             if not url or not field_name or not payload:
                 continue
+            shown = url
             url = self._real_url(url)
             if url is None:
+                table = getattr(self, "_review_urls", {})
+                names = sorted(
+                    name for name, real in table.items()
+                    if url_scope.has_config_mark(name) and self._shown_url(real) == shown)
                 reason = ("手動ペイロードを送りませんでした: 伏字の URL がどのページか一意に決まりません。"
-                          "レビュー画面の番号付き URL か、伏せる部分の無い URL を指定してください。")
+                          + (f"次のどれかを指定してください: {' , '.join(names)}" if names
+                             else "伏せる部分の無い URL を指定してください。"))
                 console.print(f"  [yellow][U-3 Manual] {reason}[/yellow]")
                 await self.monitor.emit_status(reason, "running")
                 continue
@@ -10557,7 +10583,7 @@ class ScanEngine:
 
         findings_summary_raw = "\n".join(
             f"- [{f.severity.upper()}] {f.check_type} on {f.url} "
-            f"(field: {f.field_name}): {f.evidence[:150]}"
+            f"(field: {f.field_name}): {output_masks.clip(f.evidence, 150)}"
             for f in self.all_findings[:60]
         )
         wrapped_summary = wrap_untrusted_observation(
@@ -10610,7 +10636,7 @@ class ScanEngine:
         finding_fixes: list[dict] = []
         for f in high_critical:
             wrapped_finding_evidence = wrap_untrusted_observation(
-                f.evidence[:300],
+                output_masks.clip(f.evidence, 300),
                 source=ContentSource.HTTP.value,
                 origin=f.url,
                 content_type=ContentType.EVIDENCE.value,
@@ -10655,7 +10681,7 @@ class ScanEngine:
         if finding_fixes:
             fixes_path = self.output_dir / "ai_finding_fixes.json"
             fixes_path.write_text(
-                json.dumps(finding_fixes, ensure_ascii=False, indent=2),
+                output_masks.mask(json.dumps(finding_fixes, ensure_ascii=False, indent=2)),
                 encoding="utf-8",
             )
             full_text += (
@@ -10665,7 +10691,7 @@ class ScanEngine:
 
         if full_text:
             analysis_path = self.output_dir / "ai_analysis.md"
-            analysis_path.write_text(full_text, encoding="utf-8")
+            analysis_path.write_text(output_masks.mask(full_text), encoding="utf-8")
             console.print(
                 f"  [dim cyan][A-1][/dim cyan] AI analysis saved → {analysis_path}"
             )
@@ -10748,7 +10774,7 @@ class ScanEngine:
                     f.check_type.upper(),
                     f"[{sc}]{f.severity}[/{sc}]",
                     f.field_name,
-                    f.evidence[:60],
+                    output_masks.clip(f.evidence, 60),
                 )
             console.print(t)
 

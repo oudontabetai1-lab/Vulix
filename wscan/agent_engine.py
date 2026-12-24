@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Optional, TYPE_CHECKING
 from .finding_provenance import AgentEvidenceDetails
 from .url_normalize import normalize_proxy_server
+from . import output_masks
 
 from rich.console import Console
 from rich.panel import Panel
@@ -290,8 +291,16 @@ class AgentEngine:
         # serve の /api/scan は実行中の次スキャンを 409 で拒否する。
         url_scope.clear_secret_values()
         url_scope.register_secret_values(self._configured_secret_values())
+        urls = output_masks.config_urls(
+            targets=[self.url, self.target_urls], access=self.access_urls, exclude=self.exclude_urls,
+            proxy=self.proxy, login_url=self.login_url,
+            llm_base_urls=[self.llm_base_url, self.ollama_url],
+            allowed_llm_endpoints=self.allowed_llm_endpoints,
+        )
         try:
-            yield
+            with output_masks.scope(urls):
+                output_masks.add_output_dir(self.output_dir)
+                yield
         finally:
             url_scope.clear_secret_values()
 
@@ -423,7 +432,8 @@ class AgentEngine:
             artifact_secrets,
         )
         evidence_path.write_text(
-            json.dumps(evidence_data, ensure_ascii=False, indent=2), encoding="utf-8"
+            output_masks.mask(json.dumps(evidence_data, ensure_ascii=False, indent=2)),
+            encoding="utf-8",
         )
 
         # Save final agent summary as markdown

@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+from . import output_masks
 import html
 import re
 from dataclasses import dataclass
@@ -63,7 +64,7 @@ def _first_match(body: str, patterns: Sequence[str]) -> str:
     for pattern in patterns:
         m = re.search(pattern, body or "", re.IGNORECASE | re.DOTALL)
         if m:
-            return m.group(0)[:200]
+            return output_masks.clip(m.group(0), 200)
     return ""
 
 
@@ -180,7 +181,7 @@ def analyze_xss_reflection(
                 return {
                     "context": context,
                     "match": "full_payload",
-                    "snippet": source[max(0, idx - 10):idx + len(payload) + 50],
+                    "snippet": output_masks.window(source, idx - 10, idx + len(payload) + 50),
                     "confidence": _confidence_for_context(context),
                     "raw_payload_present": True,
                     "baseline_marker_delta": None,
@@ -254,7 +255,7 @@ def analyze_xss_reflection(
             return {
                 "context": context,
                 "match": marker,
-                "snippet": source[max(0, idx - 20):idx + len(marker) + 50],
+                "snippet": output_masks.window(source, idx - 20, idx + len(marker) + 50),
                 "confidence": _confidence_for_context(context),
                 "raw_payload_present": False,
                 "baseline_marker_delta": delta,

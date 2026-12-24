@@ -1,6 +1,7 @@
 """LLM 非依存の許可済み探索アダプタ共通契約と純粋判定。"""
 from __future__ import annotations
 
+from . import output_masks
 from dataclasses import dataclass, field
 import hashlib
 from typing import Any, Iterable, Mapping
@@ -46,8 +47,8 @@ class AdapterEvent:
 
     def __post_init__(self):
         object.__setattr__(self, "url", redact_url(self.url))
-        object.__setattr__(self, "error", redact_text(redact_url(self.error))[:256])
-        object.__setattr__(self, "state_key", redact_text(redact_url(self.state_key))[:256])
+        object.__setattr__(self, "error", output_masks.clip(redact_text(redact_url(self.error)), 256))
+        object.__setattr__(self, "state_key", output_masks.clip(redact_text(redact_url(self.state_key)), 256))
         object.__setattr__(self, "evidence", _safe_value(self.evidence))
 
 
@@ -64,7 +65,7 @@ class CrawlState:
         self.pending = [_canonical_url(x) for x in self.pending if _canonical_url(x)]
         self.visited = {_canonical_url(x) for x in self.visited if _canonical_url(x)}
         self.excluded = {_canonical_url(x) for x in self.excluded if _canonical_url(x)}
-        self.stopped_reason = redact_text(redact_url(self.stopped_reason))[:256]
+        self.stopped_reason = output_masks.clip(redact_text(redact_url(self.stopped_reason)), 256)
 
     def checkpoint(self) -> dict[str, Any]:
         return {"pending": [redact_url(x) for x in self.pending], "visited": sorted(redact_url(x) for x in self.visited),
@@ -84,7 +85,7 @@ def _safe_value(value):
         return {str(k): _safe_value(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_safe_value(v) for v in value]
-    return redact_text(redact_url(value))[:4096] if isinstance(value, str) else value
+    return output_masks.clip(redact_text(redact_url(value)), 4096) if isinstance(value, str) else value
 
 
 class _Stopped(Exception):
@@ -541,13 +542,13 @@ def merge_candidates(*sources: Iterable[Mapping[str, Any]]) -> tuple[DiscoveryCa
             url = _canonical_url(str(row.get("url") or row.get("target") or ""))
             if not url:
                 continue
-            state = redact_text(redact_url(str(row.get("state_key") or "")))[:256]
+            state = output_masks.clip(redact_text(redact_url(str(row.get("state_key") or ""))), 256)
             slot = merged.setdefault((url, state), {"provenance": set(), "observed": False, "reason": ""})
             source = row.get("provenance") or row.get("source") or "unknown"
             values = source if isinstance(source, (tuple, list)) else str(source).split(",")
             slot["provenance"].update(redact_text(str(x)) for x in values if x)
             slot["observed"] = slot["observed"] or bool(row.get("observed"))
-            slot["reason"] = slot["reason"] or redact_text(str(row.get("excluded_reason") or ""))[:256]
+            slot["reason"] = slot["reason"] or output_masks.clip(redact_text(str(row.get("excluded_reason") or "")), 256)
     return tuple(DiscoveryCandidate(url, tuple(sorted(v["provenance"])), v["observed"], state, v["reason"])
                  for (url, state), v in sorted(merged.items()))
 

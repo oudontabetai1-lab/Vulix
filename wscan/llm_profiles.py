@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+from . import output_masks
 from dataclasses import dataclass
 import os
 import re
@@ -209,6 +210,7 @@ def _sanitize_public_warning(text: str, *, max_len: int = 160) -> str:
         cleaned = llm_privacy.sanitize_for_llm(raw, allow_unclassifiable=True).sanitized_text
     except Exception:
         cleaned = raw
+    cleaned = output_masks.mask(cleaned)
     if len(cleaned) > max_len:
         return cleaned[: max(0, max_len - 3)] + "..."
     return cleaned

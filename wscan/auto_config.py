@@ -7,6 +7,7 @@ LLM 設定が完了した後、スキャン対象の説明・禁止事項・必�
 """
 from __future__ import annotations
 
+from . import output_masks
 import json
 import re
 import sys
@@ -197,17 +198,14 @@ async def _dispatch_llm(payload_gen, provider: str, system: str, prompt: str) ->
             if not client:
                 return None
             import asyncio as _aio
-            loop = _aio.get_event_loop()
             model = getattr(payload_gen, "claude_model", "claude-haiku-4-5-20251001")
-            response = await loop.run_in_executor(
-                None,
-                lambda: client.messages.create(
-                    model=model,
-                    max_tokens=1200,
-                    system=system,
-                    timeout=_to,
-                    messages=[{"role": "user", "content": prompt}],
-                ),
+            response = await _aio.to_thread(
+                client.messages.create,
+                model=model,
+                max_tokens=1200,
+                system=system,
+                timeout=_to,
+                messages=[{"role": "user", "content": prompt}],
             )
             return response.content[0].text
 
@@ -484,7 +482,7 @@ async def run_wizard(payload_gen) -> Optional[WizardResult]:
         console.print(
             "  [yellow]⚠ LLM 応答のパースに失敗しました。デフォルト設定で続行します。[/yellow]"
         )
-        console.print(f"  [dim]Raw response: {llm_text[:300]}[/dim]")
+        console.print(f"  [dim]Raw response: {output_masks.clip(llm_text, 300)}[/dim]")
         return None
 
     result = _build_result(data)

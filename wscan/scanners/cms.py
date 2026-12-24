@@ -15,6 +15,7 @@ cms_detect.py で CMS が判定された後に実行される。
 """
 from __future__ import annotations
 
+from .. import output_masks
 from wscan.scanner_contract import (
     CapabilityState, Carrier, CarrierCapability, CostClass, ExecutionKind,
     PayloadShape, Prerequisite, ScannerContract, StateChangeClass, TransportKind,
@@ -194,10 +195,11 @@ class CmsScanner(BaseScanner):
                     self._record_probe_status(resp)
                     resp_ts = time.time()
                     status = resp.status_code
-                    body = resp.text[:2000]
+                    body = resp.text[:2000]  # 判定と flag 検索用。保存する方は伏せてから切る。
                     pair = {
                         "request": {"url": target_url, "method": "GET", "timestamp": req_ts},
-                        "response": {"status": status, "body": body, "timestamp": resp_ts},
+                        "response": {"status": status, "body": output_masks.clip(resp.text, 2000),
+                                     "timestamp": resp_ts},
                     }
                 except Exception:
                     continue
@@ -225,6 +227,7 @@ class CmsScanner(BaseScanner):
                     )
                     if f:
                         findings.append(f)
+                        self.engine._check_page_for_flags(body, target_url)
 
                 elif status == 405 and path == "/xmlrpc.php":
                     # xmlrpc.php は 405 でも有効 (POST が必要)
@@ -238,5 +241,6 @@ class CmsScanner(BaseScanner):
                     )
                     if f:
                         findings.append(f)
+                        self.engine._check_page_for_flags(body, target_url)
 
         return findings

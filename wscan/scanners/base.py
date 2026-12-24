@@ -14,6 +14,7 @@ from typing import Any, Optional, TYPE_CHECKING
 
 import httpx
 
+from wscan import output_masks
 from wscan.injection_point import (
     InjectionPoint,
     mutate_xml_payload,
@@ -598,7 +599,7 @@ class Finding:
             "evidence": self.evidence,
             "request": request,
             "response": response,
-            "response_body_excerpt": (self.response.get("body", "") or "")[:500],
+            "response_body_excerpt": output_masks.clip(self.response.get("body", "") or "", 500),
             "screenshot_b64": self.screenshot_b64,
             "dialog_confirmed": self.dialog_confirmed,
             "dialog_message": self.dialog_message,
@@ -2901,7 +2902,7 @@ class BaseScanner(ABC):
         for pattern in patterns:
             match = re.search(pattern, body, re.IGNORECASE | re.DOTALL)
             if match:
-                return match.group(0)[:200]
+                return output_masks.clip(match.group(0), 200)
         return None
 
     def response_time_exceeded(self, pair: dict, threshold: float = 3.0) -> bool:
@@ -4082,6 +4083,7 @@ class BaseScanner(ABC):
         injection_point: Optional[InjectionPoint] = None,
         cvss_score: Optional[float] = None,
         cvss_vector: str = "",
+        verification_url: str = "",
     ) -> Finding:
         """Create and record a finding."""
         if screenshot_b64 is None:
@@ -4184,6 +4186,11 @@ class BaseScanner(ABC):
             ),
             injection_source=(injection_point.source if injection_point else ""),
         )
+        if verification_url:
+            # 保存しない実行時の値。置き換え（下）で戻り値が None になる場合もあるので、ここで付ける。
+            finding.verification_url = finding._verification_url = verification_url
+        if output_masks.replace_restored(self.engine.all_findings, finding, finding_dedup_key_for):
+            return None  # 読み戻した finding を見つけ直した（件数も通知も増やさない）
         self.findings.append(finding)
         self.engine.all_findings.append(finding)
         if self.monitor:

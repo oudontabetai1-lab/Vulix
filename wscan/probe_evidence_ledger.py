@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
+from . import output_masks
 from .content_provenance import ContentSource, ContentType, wrap_untrusted_observation
 from .request_logger import is_sensitive_header, redact_text, redact_url
 
@@ -89,7 +90,7 @@ def _redact_excerpt(value: Any, limit: int = 4096) -> str:
     text = value.decode("utf-8", "replace") if isinstance(value, bytes) else str(value)
     text = _TOKEN_RE.sub(lambda match: match.group(0).split(None, 1)[0] + " " + _SENSITIVE_VALUE, text)
     text = redact_text(text)
-    return text[:limit]
+    return output_masks.clip(text, limit)
 
 
 def _canonical_url(value: Any) -> str:
@@ -225,7 +226,7 @@ class ProbeEvidenceLedger:
         payload = json.dumps(self._manifest(status=status), ensure_ascii=False, sort_keys=True, indent=2)
         temporary = self.manifest_path.with_suffix(".tmp")
         try:
-            temporary.write_text(payload + "\n", encoding="utf-8")
+            temporary.write_text(output_masks.mask(payload) + "\n", encoding="utf-8")
             os.replace(temporary, self.manifest_path)
         except OSError as exc:
             self.logger_errors.append({"operation": "manifest_write", "error": f"{type(exc).__name__}: {exc}"})
@@ -234,7 +235,8 @@ class ProbeEvidenceLedger:
     def _append_jsonl(self, path: Path, row: dict[str, Any], operation: str) -> None:
         try:
             with path.open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n")
+                stream.write(output_masks.mask(
+                    json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"))) + "\n")
                 stream.flush()
         except OSError as exc:
             self.logger_errors.append({"operation": operation, "error": f"{type(exc).__name__}: {exc}"})
@@ -484,7 +486,7 @@ def summarize_probe_events(
         str(p.get("check") or "?") for p in (planned or {}).values()
         if not p.get("executed") and (not check or p.get("check") == check)
     )
-    gap_list = sorted({redact_text(str(g))[:120] for g in gaps if g})
+    gap_list = sorted({output_masks.clip(redact_text(str(g)), 120) for g in gaps if g})
     if not rows and not unexecuted and not gap_list:
         return None
     by_id = {r.get("attempt_id"): r for r in rows}

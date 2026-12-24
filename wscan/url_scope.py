@@ -860,6 +860,9 @@ def restored_url_masks(submitted: dict, resolved: dict) -> tuple:
                 continue
             parts = split_config_url(url)
             tail, userinfo = (parts[3], parts[4]) if parts else ("", "")
+            if not parts:
+                # path や query に生の ``@`` がある URL も、引数単位では伏せる。
+                params.update(_url_params(re.sub(r"^[^?#]*", "", url)))
             last = re.split(r"[?&;#]", tail)[-1].partition("=")
             short = bool(last[1]) and len(unquote_plus(last[2])) < _MASK_PREFIX_MIN
             masks[url] = (re.escape(url) + (_MASK_END if short else ""), redact_config_url(url))
@@ -941,12 +944,22 @@ def numbered_shown_urls(urls, shown_url, table: dict = None) -> dict:
     """
     table = {} if table is None else table
     names: dict = {}
+
+    def numbered(shown, number):
+        return (shown.replace(CONFIG_REDACTED, f"__redacted{number}__")
+                if CONFIG_REDACTED in shown else f"{shown}#__redacted{number}__")
+
     for url in urls:
         shown = key = shown_url(url)
         number = 1
         while table.get(key, url) != url:
             number += 1
-            key = (shown.replace(CONFIG_REDACTED, f"__redacted{number}__")
-                   if CONFIG_REDACTED in shown else f"{shown}#__redacted{number}__")
+            key = numbered(shown, number)
         table[key] = names[key] = url
+        if number > 1:
+            # 番号の無い表示は拒否されるので、1 件目にも指定できる名前を用意する。
+            first, alias = table[shown], numbered(shown, 1)
+            table[alias] = first
+            if names.pop(shown, None) is not None:
+                names[alias] = first
     return names

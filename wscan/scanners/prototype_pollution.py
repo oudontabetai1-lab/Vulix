@@ -16,6 +16,7 @@ JavaScript の ``Object.prototype`` 汚染を検出する。
 """
 from __future__ import annotations
 
+from .. import output_masks
 import json
 import secrets
 from typing import Any, TYPE_CHECKING
@@ -364,7 +365,7 @@ class PrototypePollutionScanner(BaseScanner):
                     "request": {"url": url, "method": method, "body": body,
                                 "followup": clean_body},
                     "response": {"status": followup.status_code,
-                                 "body": followup_text[:1000]},
+                                 "body": output_masks.clip(followup_text, 1000)},
                 }
                 finding = await self.record_finding(
                     url=url,

@@ -17,6 +17,7 @@ executing arbitrary code on target systems.
 If the application errors on recognizable deserialization input,
 it is likely vulnerable to a real deserialization attack.
 """
+from .. import output_masks
 import asyncio
 import base64
 from typing import TYPE_CHECKING
@@ -267,7 +268,7 @@ class DeserializationScanner(BaseScanner):
                         payload=payload,
                         evidence=(
                             f"Insecure deserialization detected via {description}: "
-                            f"error pattern '{err[:150]}' returned. "
+                            f"error pattern '{output_masks.clip(err, 150)}' returned. "
                             f"The endpoint may be vulnerable to deserialization attacks."
                         ),
                         pair=pair,
@@ -278,7 +279,7 @@ class DeserializationScanner(BaseScanner):
                             "probe_id": probe_id,
                             "description": description,
                             "content_type": content_type,
-                            "matched_error": err[:150],
+                            "matched_error": output_masks.clip(err, 150),
                             "transport": "field",
                         },
                         injection_point=ip,
@@ -377,7 +378,7 @@ class DeserializationScanner(BaseScanner):
                 if err and not baseline_err:
                     pair = {
                         "request": {"url": url, "content_type": content_type},
-                        "response": {"status": r.status_code, "body": r.text[:1000]},
+                        "response": {"status": r.status_code, "body": output_masks.clip(r.text, 1000)},
                     }
                     finding = await self.record_finding(
                         url=url,
@@ -385,7 +386,7 @@ class DeserializationScanner(BaseScanner):
                         payload=payload,
                         evidence=(
                             f"Insecure deserialization via raw POST: {description} "
-                            f"triggered error: '{err[:150]}'"
+                            f"triggered error: '{output_masks.clip(err, 150)}'"
                         ),
                         pair=pair,
                         severity="critical",
@@ -395,7 +396,7 @@ class DeserializationScanner(BaseScanner):
                             "probe_id": probe_id,
                             "description": description,
                             "content_type": content_type,
-                            "matched_error": err[:150],
+                            "matched_error": output_masks.clip(err, 150),
                             "transport": "raw_post",
                         },
                         # raw POST は payload を body 全体として送る（ip.parameter_id には注入しない）。

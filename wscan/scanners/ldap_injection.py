@@ -3,6 +3,7 @@ LDAP Injection Scanner
 Detects LDAP filter injection by submitting payloads that manipulate
 DN/filter syntax, watching for authentication bypass or verbose error messages.
 """
+from .. import output_masks
 import re
 from typing import TYPE_CHECKING
 
@@ -139,7 +140,7 @@ class LDAPScanner(BaseScanner):
         baseline_error = _ERROR_RE.search(baseline_html or "")
         probe_error = _ERROR_RE.search(probe_html or "")
         if probe_error and not baseline_error:
-            marker = probe_error.group(0)[:150]
+            marker = output_masks.clip(probe_error.group(0), 150)
             return (
                 "ldap_error",
                 (
@@ -152,7 +153,7 @@ class LDAPScanner(BaseScanner):
         baseline_success = _BYPASS_RE.search(baseline_html or "")
         probe_success = _BYPASS_RE.search(probe_html or "")
         if probe_success and not baseline_success:
-            marker = probe_success.group(0)[:150]
+            marker = output_masks.clip(probe_success.group(0), 150)
             return (
                 "ldap_auth_bypass",
                 (

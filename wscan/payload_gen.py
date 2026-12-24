@@ -13,6 +13,7 @@ from typing import Callable, Optional
 
 from rich.console import Console
 
+from . import output_masks
 from .llm_client import complete_text
 
 console = Console()
@@ -191,6 +192,9 @@ class PayloadGenerator:
             role_connections=role_connections,
             fallback=llm_fallback,
         )
+        # 接続の実効 URL（環境変数で決まる分も含む）は、ここで初めて揃う。
+        output_masks.add_urls(output_masks.config_urls(
+            llm_base_urls=[c.base_url for c in self.config_snapshot.connections]))
         # 候補尽き（pause/stop）の通知先。engine が配線する。
         self.on_llm_exhausted_hook = None
         self._llm_fallback_notes: set[str] = set()
@@ -960,27 +964,24 @@ class PayloadGenerator:
                 return None
             try:
                 import asyncio
-                loop = asyncio.get_event_loop()
-                msg = await loop.run_in_executor(
-                    None,
-                    lambda: client.messages.create(
-                        model=self.claude_model,
-                        max_tokens=300,
-                        messages=[{
-                            "role": "user",
-                            "content": [
-                                {
-                                    "type": "image",
-                                    "source": {
-                                        "type": "base64",
-                                        "media_type": "image/png",
-                                        "data": screenshot_b64,
-                                    },
+                msg = await asyncio.to_thread(
+                    client.messages.create,
+                    model=self.claude_model,
+                    max_tokens=300,
+                    messages=[{
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": "image/png",
+                                    "data": screenshot_b64,
                                 },
-                                {"type": "text", "text": vision_prompt},
-                            ],
-                        }],
-                    ),
+                            },
+                            {"type": "text", "text": vision_prompt},
+                        ],
+                    }],
                 )
                 return msg.content[0].text if msg.content else None
             except Exception as exc:

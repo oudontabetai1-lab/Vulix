@@ -253,6 +253,7 @@ def evaluate_exploration_methods(
     sasori_dir: str = "",
     sasori_node_executable: str | None = None,
     sasori_control_proxy_available: bool = True,
+    scope_reason: str = "",
 ) -> list[dict[str, Any]]:
     """探索専用プロファイルの 5 方式それぞれの利用可否と使えない理由を返す（純粋関数）。"""
     gov = evaluate_llm_governance(llm_cfg)
@@ -281,7 +282,7 @@ def evaluate_exploration_methods(
                 available = False
                 status = "unavailable"
                 reason_code = DenialReason.UNCONFIGURED_SCOPE.value
-                reason = "データなし: サーバー側で許可対象スコープ（URL）が設定されていません。"
+                reason = scope_reason or "データなし: サーバー側で許可対象スコープ（URL）が設定されていません。"
             elif method_id == "browser_crawler" and not browser_runtime_available:
                 available = False
                 status = "unavailable"

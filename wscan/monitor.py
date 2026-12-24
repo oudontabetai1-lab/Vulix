@@ -34,6 +34,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
+from wscan import output_masks
 from wscan.request_paths import RequestPathError, resolve_request_path, resolve_request_paths
 from wscan.url_scope import (
     apply_url_masks, cross_site_rejection, host_header_allowed, is_local_resource_url,
@@ -671,7 +672,8 @@ class MonitorServer:
 
     def _masked(self, value):
         """画面・API へ返す値の伏せ方。配るコピーだけでなく、保持する状態にも使う。"""
-        return redact_event_data(apply_url_masks(value, self.url_masks))
+        return redact_event_data(apply_url_masks(
+            value, self.url_masks + output_masks.current_rules()))
 
     def shown_url(self, url: str) -> str:
         """実 URL の画面上の表示形。"""
@@ -3977,12 +3979,15 @@ class MonitorServer:
     def _audit(self, action: str, ip: str = "", detail: str = "") -> None:
         """管理操作を 1 行 JSONL で追記する（失敗しても本処理は止めない）。"""
         try:
+            from wscan.request_logger import redact_text
+
             OUTPUT_BASE.mkdir(parents=True, exist_ok=True)
             entry = {
                 "ts": datetime.datetime.now().isoformat(timespec="seconds"),
                 "ip": ip or "",
                 "action": action,
-                "detail": redact_event_data(apply_url_masks(str(detail), self.url_masks))[:300],
+                # 範囲の外（スキャン開始前の受付等）でも呼ばれるので、URL の資格情報はここでも落とす。
+                "detail": redact_text(self._masked(str(detail)))[:300],
             }
             with open(self._audit_path(), "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")

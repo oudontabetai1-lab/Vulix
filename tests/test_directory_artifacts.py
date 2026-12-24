@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 from types import SimpleNamespace
@@ -491,3 +492,17 @@ async def test_edge5_oversized_benign_non_archive_safe_twin(monkeypatch):
         for f in safe_findings
     )
     assert not any(f.evidence_type == "derived_backup" for f in safe_findings)
+
+
+def test_artifact_discovery_never_requests_a_masked_url(monkeypatch):
+    requested = []
+
+    def handler(request):
+        requested.append(str(request.url))
+        return httpx.Response(404)
+
+    scan = scanner(monkeypatch, handler)
+    scan.engine.reached_urls = {"http://fixture.test/a__redacted__.zip", "http://fixture.test/b.zip"}
+    asyncio.run(scan.scan_page("http://fixture.test/"))
+    assert any("b.zip" in url for url in requested)
+    assert not any("__redacted" in url for url in requested)

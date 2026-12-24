@@ -5,6 +5,7 @@ Alert はレビュー用の仮説であり、Finding へ変換しない。カス
 """
 from __future__ import annotations
 
+from . import output_masks
 from dataclasses import dataclass
 from copy import deepcopy
 import hashlib
@@ -209,7 +210,7 @@ def evaluate_envelopes(envelopes: Sequence[Mapping[str, Any]], custom_rules: Any
                 if isinstance(old_timestamps, (list, tuple)):
                     saved_evidence["timestamps"] = [redact_text(str(value))[:64] for value in old_timestamps if value][:MAX_CAPTURE_IDS]
                 if "reason" in saved_evidence:
-                    saved_evidence["reason"] = redact_text(str(saved_evidence["reason"]))[:MAX_RULE_TEXT]
+                    saved_evidence["reason"] = output_masks.clip(redact_text(str(saved_evidence["reason"])), MAX_RULE_TEXT)
                 saved["evidence"] = saved_evidence
             saved_history = saved.get("history", [])
             if isinstance(saved_history, list):
@@ -218,7 +219,7 @@ def evaluate_envelopes(envelopes: Sequence[Mapping[str, Any]], custom_rules: Any
                     if isinstance(event, Mapping):
                         sanitized_history.append({**dict(event),
                             "actor": redact_text(str(event.get("actor", "")))[:80],
-                            "reason": redact_text(str(event.get("reason", "")))[:MAX_RULE_TEXT],
+                            "reason": output_masks.clip(redact_text(str(event.get("reason", ""))), MAX_RULE_TEXT),
                             "timestamp": redact_text(str(event.get("timestamp", "")))[:64]})
                     else:
                         sanitized_history.append(event)
@@ -297,7 +298,7 @@ def transition_alert(alert: Mapping[str, Any], state: str, *, actor: str, reason
     history = list(raw_history)
     if len(history) >= MAX_HISTORY:
         raise ValueError(f"alert history is at its {MAX_HISTORY} event limit")
-    history.append({"state": state, "actor": redact_text(actor)[:80], "reason": redact_text(reason)[:MAX_RULE_TEXT], "timestamp": redact_text(timestamp)[:64]})
+    history.append({"state": state, "actor": redact_text(actor)[:80], "reason": output_masks.clip(redact_text(reason), MAX_RULE_TEXT), "timestamp": redact_text(timestamp)[:64]})
     updated["history"] = history
     updated["status"] = state
     updated["finding"] = None
@@ -331,7 +332,7 @@ def build_alert_explanation_context(alert: Mapping[str, Any]) -> dict[str, Any]:
         "severity": str(alert.get("severity") or "info")[:20],
         "status": str(alert.get("status") or "open")[:32],
         "uncertainty": str(alert.get("uncertainty") or "candidate_requires_human_review")[:64],
-        "evidence_reason": redact_text(str(evidence.get("reason") or ""))[:MAX_RULE_TEXT],
+        "evidence_reason": output_masks.clip(redact_text(str(evidence.get("reason") or "")), MAX_RULE_TEXT),
         "capture_ids": capture_ids,
     }
 

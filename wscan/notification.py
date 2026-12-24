@@ -18,6 +18,7 @@ Notification Manager
 """
 from __future__ import annotations
 
+from . import output_masks, url_scope
 import asyncio
 import re
 import time
@@ -165,9 +166,9 @@ class NotificationManager:
         emoji = _SEVERITY_EMOJI.get(severity, "⚠️")
         color = _SEVERITY_COLOR.get(severity, "#718096")
         check = finding.check_type.upper()
-        short_url = url[:80] + ("..." if len(url) > 80 else "")
-        evidence = _safe_text(finding.evidence)[:200]
-        payload_str = _safe_text(finding.payload)[:120]
+        short_url = output_masks.clip(url, 80) + ("..." if len(url) > 80 else "")
+        evidence = output_masks.clip(_safe_text(finding.evidence), 200)
+        payload_str = output_masks.clip(_safe_text(finding.payload), 120)
         cvss = getattr(finding, "cvss_score", 0.0)
         field_name = _safe_text(finding.field_name)
 
@@ -296,7 +297,8 @@ class NotificationManager:
             async with httpx.AsyncClient(timeout=10.0) as client:
                 resp = await client.post(
                     self.webhook_url,
-                    json=payload,
+                    # サーバー設定の URL の秘密は、どの項目にも出さない。
+                    json=url_scope.apply_url_masks(payload, output_masks.current_rules()),
                     headers={"Content-Type": "application/json"},
                 )
                 if resp.status_code not in (200, 201, 202, 204):

@@ -11,6 +11,7 @@ import subprocess
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
+from wscan import output_masks
 from wscan.agent_harness import AgentRole, WorkStatus
 from wscan.injection_point import InjectionPoint, parse_pointer
 from wscan.runtime_scope_guard import ScopePolicy, evaluate_scope
@@ -523,6 +524,10 @@ class AgentScannerTools:
             self.points = data if isinstance(data, dict) else {}
         except (OSError, ValueError):
             self.points = {}
+        for item in self.points.values():
+            # 値を戻せなかった点は、探索で見つけ直すまで送らない。
+            if isinstance(item, dict) and output_masks.is_unresolved(item):
+                item["resume_unavailable"] = True
 
     def _save_points(self):
         tmp = self.points_path.with_suffix(".tmp")
@@ -545,7 +550,8 @@ class AgentScannerTools:
                 saved["field"]["template"], _ = sanitize_template(f["template"])
             self.points[point_id] = saved
             safe[point_id] = saved
-        tmp.write_text(json.dumps(safe, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+        tmp.write_text(
+            output_masks.mask(json.dumps(safe, ensure_ascii=False, sort_keys=True)), encoding="utf-8")
         tmp.replace(self.points_path)
         self.harness.checkpoint()
 

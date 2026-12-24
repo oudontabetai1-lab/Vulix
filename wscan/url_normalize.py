@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import parse_qsl, unquote, unquote_plus, urlencode, urlsplit, urlunsplit
 
+from wscan import output_masks
 from wscan.url_scope import is_route_fragment, redact_url_values
 
 
@@ -352,5 +353,6 @@ def normalize_url_for_key(url: str) -> str:
 def key_url(url: str) -> str:
     """永続キー用の URL。正規化に加え、設定済み資格情報の値をクエリ等から伏せる（path は不変）。
 
-    保存側・照合側が同じ関数を通るので、資格情報を伏せてもキーは一致する。"""
-    return redact_url_values(normalize_url_for_key(url or ""))
+    保存側・照合側が同じ関数を通るので、資格情報を伏せてもキーは一致する。設定 URL の秘密は
+    ``output_masks.mask_key`` で伏せる（別の URL が同じキーにならない形）。"""
+    return output_masks.mask_key(redact_url_values(normalize_url_for_key(url or "")))

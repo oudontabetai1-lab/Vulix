@@ -18,6 +18,9 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from wscan import output_masks
+
+
 
 @dataclass
 class DiffResult:
@@ -73,7 +76,8 @@ def load_previous(evidence_path: str) -> list[dict]:
 def _finding_key(f: dict) -> tuple:
     """(url, field_name, check_type) を正規化したキーを返す。"""
     return (
-        (f.get("url") or "").rstrip("/"),
+        # 伏せて保存した前回の URL と、伏せていない今回の URL を同じ形で比べる。
+        output_masks.mask(f.get("url") or "").rstrip("/"),
         (f.get("field_name") or ""),
         (f.get("check_type") or ""),
     )

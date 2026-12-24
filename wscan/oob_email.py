@@ -19,6 +19,7 @@ Blind XSS / SSRF、メールヘッダインジェクション、second-order な
 """
 from __future__ import annotations
 
+from . import output_masks
 import email
 import imaplib
 import os
@@ -386,7 +387,7 @@ class ReceivedEmail:
             "to": self.to_addrs,
             "subject": self.subject,
             "date": self.date,
-            "body": self.body[:4000],
+            "body": output_masks.clip(self.body, 4000),
             "size": self.size,
         }
 

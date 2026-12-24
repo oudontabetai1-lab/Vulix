@@ -1,6 +1,7 @@
 """Additive, read-only HTTP method and transport security observations."""
 from __future__ import annotations
 
+from .. import output_masks
 import asyncio
 from contextlib import nullcontext
 from datetime import datetime, timezone
@@ -210,7 +211,7 @@ class TransportSecurityScanner(BaseScanner):
                     self._coverage(target, "active_mixed_content",
                                    "not_applicable" if kind == "non_html" else "gap",
                                    "non_html_document" if kind == "non_html" else "missing_content_type",
-                                   {"content_type": baseline.headers.get("content-type", "")[:100]})
+                                   {"content_type": output_masks.clip(baseline.headers.get("content-type", ""), 100)})
                 elif parts.scheme == "https":
                     document = html if html is not None else baseline.text
                     mixed = rules.active_mixed_content(target, document)

@@ -18,6 +18,7 @@ Playwright の WebSocket イベントフックを使い、WS エンドポイン�
 """
 from __future__ import annotations
 
+from .. import output_masks
 import asyncio
 import json
 import re
@@ -330,13 +331,13 @@ class WebSocketScanner(BaseScanner):
                             severity=self.SEVERITY,
                             url=page_url,
                             field_name=f"ws:{inject_key or 'message'}",
-                            payload=inject_msg[:200],
+                            payload=output_masks.clip(inject_msg, 200),
                             evidence=(
                                 f"WebSocket ({ws_url}) がペイロードに応答: "
-                                f"{resp[:200]}"
+                                f"{output_masks.clip(resp, 200)}"
                             ),
-                            request={"ws_url": ws_url, "sent": inject_msg[:500]},
-                            response={"ws_url": ws_url, "received": resp[:500]},
+                            request={"ws_url": ws_url, "sent": output_masks.clip(inject_msg, 500)},
+                            response={"ws_url": ws_url, "received": output_masks.clip(resp, 500)},
                             confidence="likely",
                             evidence_type=evidence_type,
                             evidence_details={

@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+from . import output_masks
 from copy import deepcopy
 import hashlib
 import json
@@ -54,7 +55,7 @@ def _safe_text(value: Any, *, max_len: int = 320) -> str:
         return ""
     masked = redact_text(redact_url(raw))
     sanitized = sanitize_for_llm(masked, allow_unclassifiable=True)
-    return redact_workspace_state(sanitized.sanitized_text).strip()[:max_len]
+    return output_masks.clip(redact_workspace_state(sanitized.sanitized_text).strip(), max_len)
 
 
 def _normalize_severity(value: Any) -> str:

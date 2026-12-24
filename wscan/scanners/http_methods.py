@@ -8,6 +8,7 @@
 状態を変更する PUT/DELETE 等は**送らない**（OPTIONS/TRACE/PROPFIND のみ）。判定ロジックは純粋関数に
 分離し、通信失敗は graceful（Finding を作らない）。
 """
+from .. import output_masks
 import base64
 import re
 import secrets
@@ -501,7 +502,7 @@ class HttpMethodsScanner(BaseScanner):
         display = redact_url(target)  # 永続化用（userinfo を残さない）
         pair = {"request": {"url": display, "method": "PROPFIND"},
                 "response": {"status": r.status_code, "headers": dict(r.headers),
-                             "body": r.text[:2000]}}
+                             "body": output_masks.clip(r.text, 2000)}}
         f = await self.record_finding(
             url=display, field_name="(WebDAV)", payload="PROPFIND",
             evidence=(

@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from wscan import url_scope
+from wscan import output_masks, url_scope
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -267,7 +267,7 @@ class SarifExporter:
         if field_name:
             message = f"[{field_name}] {message}"
         if payload:
-            message = f"{message} (payload: {payload[:120]})"
+            message = f"{message} (payload: {output_masks.clip(payload, 120)})"
 
         result: dict = {
             "ruleId": ct,
@@ -363,5 +363,6 @@ def write_sarif(
 
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(url_scope.redact_secret_values(json.dumps(sarif_doc, ensure_ascii=False, indent=2)), encoding="utf-8")
+    out.write_text(output_masks.mask(url_scope.redact_secret_values(
+        json.dumps(sarif_doc, ensure_ascii=False, indent=2))), encoding="utf-8")
     return out

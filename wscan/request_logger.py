@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from wscan import url_scope
+from wscan import output_masks, url_scope
 
 # 巨大な post_data でログが肥大化するのを防ぐための上限（文字数）
 _MAX_POST_DATA = 20000
@@ -754,7 +754,7 @@ class RequestLogger:
         if not self.enabled:
             return False
         try:
-            line = json.dumps(record, ensure_ascii=False)
+            line = output_masks.mask(json.dumps(record, ensure_ascii=False))
         except Exception:
             return False
         with self._lock:
@@ -847,7 +847,7 @@ class RequestLogger:
         post_data = req.get("post_data")
         post_truncated = False
         if isinstance(post_data, str) and len(post_data) > _MAX_POST_DATA:
-            post_data = post_data[:_MAX_POST_DATA] + "...<truncated>"
+            post_data = output_masks.clip(post_data, _MAX_POST_DATA) + "...<truncated>"
             post_truncated = True
         # 認証情報（Cookie/Authorization ヘッダ・パスワード等のボディ/クエリ）を
         # マスクしてから保存する。output/ は閲覧者へ配信されうるため。

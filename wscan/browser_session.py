@@ -1,6 +1,7 @@
 """Small shared identity and action contract for browser-backed workflows."""
 from __future__ import annotations
 
+from . import output_masks
 from dataclasses import dataclass, field
 from typing import Any, Literal, Mapping, Protocol
 from uuid import uuid4
@@ -80,7 +81,7 @@ def correlate_action(session: BrowserSession, kind: str, target: str = "") -> Br
     from .url_scope import redact_url
     from urllib.parse import urlsplit
     value = str(target or "")
-    safe_target = redact_url(value)[:256] if urlsplit(value).scheme in {"http", "https"} else ""
+    safe_target = output_masks.clip(redact_url(value), 256) if urlsplit(value).scheme in {"http", "https"} else ""
     return BrowserAction(new_action_id(), session.session_id, session.actor, kind, safe_target)
 
 

@@ -88,6 +88,7 @@ stdlib_imports:
 - threading
 - unicodedata
 - time
+- traceback
 - tty
 - types
 - typing
@@ -342,6 +343,7 @@ import_sources:
   - wscan/llm_agent_browser.py
   - wscan/llm_privacy.py
   - wscan/notification.py
+  - wscan/output_masks.py
   - wscan/payload_gen.py
   - wscan/triage.py
   sslyze:

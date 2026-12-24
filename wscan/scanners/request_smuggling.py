@@ -18,6 +18,7 @@ indicators such as:
 
 This scanner operates at the HTTP level (httpx), bypassing Playwright.
 """
+from .. import output_masks
 from contextlib import contextmanager, nullcontext
 import time
 from urllib.parse import urlparse
@@ -397,10 +398,10 @@ class RequestSmugglingScanner(BaseScanner):
 
         err = self.check_response_for_patterns(probe_body, _SMUGGLE_ERROR_PATTERNS)
         if err and probe_status in (400, 501, 505):
-            details["matched_error"] = err[:100]
+            details["matched_error"] = output_masks.clip(err, 100)
             evidence = (
                 f"HTTP Request Smuggling indicator ({probe_name}): "
-                f"server returned HTTP {probe_status} with message: '{err[:100]}'. "
+                f"server returned HTTP {probe_status} with message: '{output_masks.clip(err, 100)}'. "
                 f"This may indicate a proxy/server disagreement on header parsing."
             )
             return "request_smuggling_parser_error", "medium", details, evidence
@@ -444,7 +445,7 @@ class RequestSmugglingScanner(BaseScanner):
                 if not probe_timed_out:
                     pair["response"] = {
                         "status": probe_status,
-                        "body": redact_text(probe_body[:500]),
+                        "body": output_masks.clip(redact_text(output_masks.mask(probe_body)), 500),
                     }
                 safe_details = dict(details)
                 if probe_timed_out:
