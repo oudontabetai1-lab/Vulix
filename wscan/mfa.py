@@ -583,6 +583,13 @@ def merge_saved_mail(cfg: Mapping, yaml_cfg: Mapping, environ: Mapping, saved: M
         name: cfg[key] for name, key in MAIL_KEYS.items() if _given(cfg.get(key))}}
     if imap_destination({**saved, **elsewhere}) != imap_destination(saved):
         return result
+    # 設定ファイル・環境変数のパスワードは、その層が指す送り先とだけ組み合わせる。
+    typed = cfg.get(_MAIL_PASSWORD_KEY)
+    if not typed or typed == configured.get("password"):
+        for layer in (configured, env):
+            if layer.get("password") and (
+                    not layer.get("host") or imap_destination(layer) != imap_destination(saved)):
+                return result
     for name, key in MAIL_KEYS.items():
         if name not in elsewhere and _given(saved.get(name)):
             result[key] = saved[name]

@@ -166,7 +166,9 @@ MAIL = {"address": "box@mail.example", "host": "imap.saved", "port": "", "user":
     ({}, {}, {"WSCAN_MFA_EMAIL_IMAP_HOST": "other.example"}, None, None),
     ({}, {}, {"WSCAN_MFA_EMAIL_USER": "another"}, None, None),
     ({"mfa_email_imap_password": "dummy-typed"}, {}, {}, "imap.saved", "dummy-typed"),
-    ({}, {}, {"WSCAN_MFA_EMAIL_PASSWORD": "dummy-env"}, "imap.saved", None),
+    ({}, {}, {"WSCAN_MFA_EMAIL_PASSWORD": "dummy-env"}, None, None),  # 送り先の無い env とは組み合わせない
+    ({}, {}, {"WSCAN_MFA_EMAIL_PASSWORD": "dummy-env", "WSCAN_MFA_EMAIL_IMAP_HOST": "imap.saved",
+              "WSCAN_MFA_EMAIL_ADDRESS": "box@mail.example"}, None, None),
     ({"mfa_email_account": "registered"}, {}, {}, None, None),
     ({}, {"mfa_email_account": "registered"}, {}, None, None),
     ({}, {}, {"WSCAN_MFA_EMAIL_ACCOUNT": "registered"}, None, None),
