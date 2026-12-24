@@ -1,0 +1,140 @@
+"""設定を何も変えずに開始した検査が、engine へ渡す引数を固定する。
+
+CLI の既定の ``scan``、``/app`` で URL だけ入れて開始、``url`` だけの API 要求の 3 通り。
+期待値は ``fixtures/scan_engine_arguments.json`` に 1 引数 1 行で ``[CLI, 画面, API]``。
+意図して既定の挙動を変えるときは ``UPDATE_SNAPSHOT=1`` で作り直し、差分を確認する。
+"""
+import asyncio
+import contextlib
+import json
+import os
+import sys
+from pathlib import Path
+
+import httpx
+import uvicorn
+
+import main
+import wscan.monitor as monitor_mod
+from tests.ui_harness import find_free_port, require_browser
+from wscan.capability_manifest import get_default_checks
+
+SNAPSHOT = Path(__file__).parent / "fixtures" / "scan_engine_arguments.json"
+TARGET = "http://fixture.test/"
+PATHS = ("cli", "screen", "api")
+NOT_PASSED = "<not passed>"
+_ENV_PREFIXES = ("WSCAN_", "OPENAI_", "ANTHROPIC_", "GEMINI_", "OLLAMA_")
+
+
+def _plain(value, tmp_path):
+    if isinstance(value, dict):
+        return {str(k): _plain(v, tmp_path) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        if list(value) == list(get_default_checks()):
+            return "<default checks>"
+        return [_plain(v, tmp_path) for v in value]
+    if isinstance(value, (str, Path)):
+        return str(value).replace(str(tmp_path), "<tmp>").replace(str(main._CONFIG_PATH.parent.parent), "<repo>")
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return f"<{type(value).__name__}>"
+
+
+def _isolate(monkeypatch, tmp_path):
+    """同梱の config/wscan.yaml だけが効く状態にし、engine と外部への出口を差し替える。"""
+    for name in list(os.environ):
+        if name.startswith(_ENV_PREFIXES):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("WSCAN_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(main, "_CFG", main._load_config(main._CONFIG_PATH))
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    monkeypatch.setattr(main.webbrowser, "open", lambda _: None)
+
+    async def keep_model(args, console):
+        return None
+
+    # CLI はこのマシンの Ollama に入っているモデルへ差し替える。期待値が環境で変わらないようにする。
+    monkeypatch.setattr(main, "_resolve_ollama_model", keep_model)
+
+    captured = []
+
+    class FakeScanEngine:
+        def __init__(self, **kwargs):
+            captured.append(kwargs)
+            self.output_dir = tmp_path
+            self.wave_errors = []
+
+        async def run(self):
+            return None
+
+        def _terminal_status(self):
+            return "done"
+
+    monkeypatch.setattr("wscan.engine.ScanEngine", FakeScanEngine)
+    return captured
+
+
+async def _until(condition, seconds=30):
+    async with asyncio.timeout(seconds):
+        while not condition():
+            await asyncio.sleep(0.05)
+
+
+async def _serve_two_requests(monkeypatch, captured):
+    from playwright.async_api import async_playwright
+
+    port = find_free_port()
+    base = f"http://127.0.0.1:{port}"
+    monkeypatch.setattr(sys, "argv", ["main.py", "serve", "--host", "127.0.0.1", "--port", str(port), "--no-open-browser"])
+    server = asyncio.create_task(main.run_serve(main.parse_args()))
+    try:
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            page = await browser.new_page()
+            async with asyncio.timeout(20):
+                while True:
+                    with contextlib.suppress(Exception):
+                        await page.goto(f"{base}/app#/setup", wait_until="domcontentloaded")
+                        break
+                    await asyncio.sleep(0.1)
+            await page.locator("#cfgInputUrl").fill(TARGET)
+            before = len(captured)
+            await page.locator("#setupStartScanBtn").click()
+            await _until(lambda: len(captured) > before)
+            await browser.close()
+        async with httpx.AsyncClient(base_url=base, trust_env=False) as client:
+            async with asyncio.timeout(20):
+                before = len(captured)
+                while len(captured) == before:
+                    await client.post("/api/v1/scan", json={"config": {"url": TARGET}})
+                    await asyncio.sleep(0.3)
+    finally:
+        server.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await server
+
+
+def test_engine_arguments_of_unchanged_settings(tmp_path, monkeypatch):
+    require_browser()
+    captured = _isolate(monkeypatch, tmp_path)
+
+    monkeypatch.setattr(sys, "argv", ["main.py", "scan", TARGET, "--no-monitor"])
+    asyncio.run(main.run_scan(main.parse_args()))
+    asyncio.run(_serve_two_requests(monkeypatch, captured))
+
+    assert len(captured) == 3
+    runs = [_plain(kwargs, tmp_path) for kwargs in captured]
+    actual = {
+        key: [run.get(key, NOT_PASSED) for run in runs]
+        for key in sorted(set().union(*runs))
+    }
+    if os.environ.get("UPDATE_SNAPSHOT"):
+        rows = ",\n".join(f"  {json.dumps(k)}: {json.dumps(v, ensure_ascii=False, sort_keys=True)}" for k, v in actual.items())
+        SNAPSHOT.write_text("{\n" + rows + "\n}\n", encoding="utf-8")
+    expected = json.loads(SNAPSHOT.read_text(encoding="utf-8"))
+    changed = {
+        key: {path: (before, after) for path, before, after in zip(PATHS, expected.get(key, [NOT_PASSED] * 3), actual.get(key, [NOT_PASSED] * 3)) if before != after}
+        for key in sorted(set(expected) | set(actual))
+        if expected.get(key) != actual.get(key)
+    }
+    assert not changed, f"engine arguments changed (before, after): {changed}"
