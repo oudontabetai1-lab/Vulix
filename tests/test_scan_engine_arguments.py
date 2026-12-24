@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,7 +44,9 @@ def _plain(value, tmp_path):
             return "<default checks>"
         return [_plain(v, tmp_path) for v in value]
     if isinstance(value, (str, Path)):
-        return str(value).replace(str(tmp_path), "<tmp>").replace(str(main._CONFIG_PATH.parent.parent), "<repo>")
+        text = str(value).replace(str(tmp_path), "<tmp>").replace(str(main._CONFIG_PATH.parent.parent), "<repo>")
+        # serve は受付で決めた名前（時刻）の出力先を渡す。
+        return re.sub(r"<tmp>/\d{8}_\d{6}(_\d+)?$", "<tmp>/<scan-id>", text)
     if value is None or isinstance(value, (bool, int, float)):
         return value
     return f"<{type(value).__name__}>"

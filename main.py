@@ -4249,6 +4249,7 @@ async def run_serve(args):
             try:
                 agent_engine = AgentEngine(
                     url=url,
+                    output_dir=monitor.reserved_output_dir(),
                     report_lang=cfg.get("report_lang", _CFG.get("report_lang", "ja")),
                     llm_provider=cfg.get("llm", "claude") or "claude",
                     llm_model=cfg.get("agent_model", "") or "",
@@ -4545,10 +4546,13 @@ async def run_serve(args):
             _hdrs = _apply_bearer_to(
                 _coerce_headers(cfg.get("headers")), cfg.get("bearer", "") or ""
             )
+            _engine_args = engine_args_from_request(cfg, _CFG)
+            # 出力先は受付で決めた ID と同じ名前にする（指定があればそのまま）。
+            _engine_args["output_dir"] = _engine_args["output_dir"] or monitor.reserved_output_dir()
             engine = ScanEngine(
                 # 要求と設定ファイルから決まる値は宣言（settings_schema.WIRING）から作る。
                 # 下は、この場で検証・合成する値。
-                **engine_args_from_request(cfg, _CFG),
+                **_engine_args,
                 url=url,
                 monitor=monitor,
                 checks=checks,

@@ -182,7 +182,9 @@ def _comm_snapshot(server: Any) -> dict[str, Any]:
     if scan_in_progress:
         running_job = {
             "kind": "scan",
-            "id": str(getattr(server, "current_scan_id", "") or getattr(server, "api_scan_id", "") or ""),
+            # 画面へ出す ID は 1 つ。Hybrid の偵察中は current_scan_id が偵察の出力先になる。
+            "id": str(getattr(server, "reserved_scan_id", "") or getattr(server, "current_scan_id", "")
+                      or getattr(server, "api_scan_id", "") or ""),
             "status": api_status,
             "target": str(getattr(server, "api_target", "") or ""),
         }

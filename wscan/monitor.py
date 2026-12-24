@@ -534,6 +534,7 @@ class MonitorServer:
         self.notify_defaults: dict = {}
         # D: CI/CD REST API state
         self.api_scan_id: str = ""
+        self.reserved_scan_id: str = ""  # 受付時に決めた ID（reserve_scan_id）
         self._api_scan_status: str = "idle"
         self._final_scan_status: Optional[str] = None
         self._terminal_status_event_emitted = False
@@ -2163,7 +2164,7 @@ class MonitorServer:
             config = _without_derived_keys(config)
             self.scan_request_data = config
             self.scan_request_event.set()
-            self.api_scan_id = str(int(time.time()))
+            self.reserve_scan_id(resolved)
             if isinstance(config.get("assessment_id"), str) and config.get("assessment_id").strip():
                 if len(self._scan_assessments) >= 256:
                     self._scan_assessments.pop(next(iter(self._scan_assessments)), None)
@@ -3902,7 +3903,7 @@ class MonitorServer:
         """UI の対象切替用に、選択可能な (assessment_id, scan_id) スコープ一覧を返す。"""
         scopes: list[dict[str, Any]] = []
         seen: set[tuple[str, str]] = set()
-        active_id = (self.current_scan_id or self.api_scan_id or "").strip()
+        active_id = (self.reserved_scan_id or self.current_scan_id or self.api_scan_id or "").strip()
         if active_id:
             active_dir = Path(self.output_dir) if self.output_dir else self._scan_dir(active_id)
             a_id = self._read_scan_assessment_id(active_dir, {})
@@ -4457,7 +4458,7 @@ class MonitorServer:
         if self.scan_in_progress or self.scan_request_event.is_set():
             return False
         self.scan_request_data = _without_derived_keys(config)
-        self.api_scan_id = str(int(time.time()))
+        self.reserve_scan_id(self.scan_request_data)
         self._begin_scan_snapshot()
         self.api_scan_status = "scanning"
         self.api_findings = []
@@ -4772,7 +4773,7 @@ class MonitorServer:
                 except RuntimeError:
                     pass
             self.scan_request_data = _without_derived_keys(cfg)
-            self.api_scan_id = str(int(time.time()))
+            self.reserve_scan_id(resolved)
             self._begin_scan_snapshot()
             self.api_scan_status = "scanning"
             self.api_findings = []
@@ -4882,6 +4883,39 @@ class MonitorServer:
         if types and self.pending_interactive.get("type") not in types:
             return
         self.pending_interactive = None
+
+    def reserve_scan_id(self, config: dict) -> None:
+        """受け付けた検査の ID を決める。ID は出力ディレクトリ名と同じで、ここだけで決める。
+
+        検査の途中で ID が変わると、画面は以後のイベントを別の検査のものとして捨てる。
+        Agent は出力先の指定を使わないので、指定があっても新しい名前にする。
+        """
+        config = config or {}
+        agent = bool(config.get("agent_mode"))
+        name = ""
+        if not agent and config.get("output_dir"):
+            try:
+                out = Path(self.request_path("output_dir", config["output_dir"])).resolve()
+                # 保存済みの検査として引けるのは OUTPUT_BASE の直下だけ。
+                name = out.name if out.parent == OUTPUT_BASE.resolve() else ""
+            except (RequestPathError, OSError):
+                pass  # 受け付けない指定は下で作る名前（要求そのものは受付側が拒否する）
+        if not name:
+            stem = ("agent_" if agent else "") + datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            name, number = stem, 1
+            while name == self.api_scan_id or (OUTPUT_BASE / name).exists():
+                number += 1
+                name = f"{stem}_{number}"
+        self.reserved_scan_id = self.api_scan_id = name
+
+    def reserved_output_dir(self) -> Optional[str]:
+        """受け付けた検査の出力先。受付を通らない起動では None（engine の既定）。"""
+        return str(OUTPUT_BASE / self.reserved_scan_id) if self.reserved_scan_id else None
+
+    def bind_scan_dir(self, name: str) -> None:
+        """engine が開いた出力ディレクトリを記録する。受付で決めた ID は変えない。"""
+        self.current_scan_id = name
+        self.api_scan_id = self.reserved_scan_id or name
 
     def request_abort(self) -> None:
         """Latch an abort for this scan and enqueue it for legacy consumers."""
