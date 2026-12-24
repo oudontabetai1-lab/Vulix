@@ -4548,8 +4548,10 @@ class ScanEngine:
                 # there, so a custom output_dir elsewhere would 404.
                 served_scan_id = ""
                 try:
+                    from wscan.monitor import screen_scan_id
+
                     self.output_dir.resolve().relative_to(OUTPUT_BASE.resolve())
-                    served_scan_id = self.output_dir.name
+                    served_scan_id = screen_scan_id(self.output_dir.name)
                 except ValueError:
                     served_scan_id = ""
                 from wscan.scanners.base import finding_dict_confirmed

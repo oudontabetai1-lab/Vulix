@@ -271,6 +271,8 @@ monitor:
   # 実クライアントIP(X-Forwarded-For 先頭)単位になり、全利用者の巻き添えロック
   # アウトを防ぐ。直接公開時は偽装防止のため false のままにすること。
   # 環境変数 WSCAN_TRUST_PROXY=1 でも有効化可。
+  # ここに false と書いても固定にはならず、画面（サーバー設定）の保存値が使われる。
+  # 無効に固定するには WSCAN_TRUST_PROXY=0 を指定する。
   trust_proxy: false
 
   # ダッシュボードは、WebSocket と状態を変える HTTP 要求を、アクセスしたホスト・ポートと同じ
@@ -327,6 +329,7 @@ auth:
 # 各機能のOn/Off
 # ──────────────────────────────────────────────────────────
 assessment_memory:
+  # false は固定にならない（画面の「サーバー設定」で保存した値が使われる）。
   share_generalized: false  # 明示レビュー済みの一般化情報だけ API で共有候補にする
 
 features:
@@ -483,6 +486,8 @@ notifications:
 # （鍵が要る API を足す場合は env で渡す想定。例: WSCAN_NVD_API_KEY）。外部へ送るのは製品名の
 # みで、target URL やヘッダ値全体は送らない。
 component_intel:
+  # 内蔵値と同じ指定（false や下の URL のまま）は固定にならず、画面の「サーバー設定」の保存値が使われる。
+  # 保存値は画面の「保存値を削除」で消す。
   # EOL 判定 API（endoflife.date）。self-host 版に向けるときは base URL を差し替える。
   eol_base_url: "https://endoflife.date"
   # 既知脆弱性 API（OSV.dev）。外部 JS ライブラリ（jsdelivr/cdnjs/unpkg 等）を照会する。

@@ -61,6 +61,16 @@ _UPLOAD_ALLOWED_EXT = {
 # OUTPUT_BASE 直下だが「スキャン成果物」ではない予約ディレクトリ。scan_id として
 # 解決させず、artifact 配信/削除ルートから隔離する（アップロードした秘匿ファイル保護）。
 _RESERVED_OUTPUT_NAMES = {"uploads", "context_chat", "flows"}
+# 画面が scan の ID として扱える名前（templates/ui の判定すべてが受け付ける範囲）。
+_SCREEN_SCAN_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
+_SCREEN_SCAN_ID_REFUSED = {".", "..", "__proto__", "constructor", "prototype", "null", "undefined"}
+
+
+def screen_scan_id(name: str) -> str:
+    """*name* を画面の scan ID に使えればそのまま、使えなければ空。"""
+    usable = (_SCREEN_SCAN_ID_RE.fullmatch(name) and name not in _SCREEN_SCAN_ID_REFUSED
+              and name.lower() not in _RESERVED_OUTPUT_NAMES)
+    return name if usable else ""
 ABORT_IDLE_MESSAGE = "実行中のスキャンはありません。"
 _DEFAULT_CRAWL_OUTPUT = "output/flows/manual_crawl.json"
 _LOCAL_URL_MESSAGE = "URL には http:// か https:// を指定してください。"
@@ -524,7 +534,7 @@ class MonitorServer:
         # 危険な変更を比べる基準。serve が設定ファイルを解決した値を入れる（伏せていない）。
         self.risk_baseline: dict = {}
         # 設定ファイルが指定したサーバー設定（server_settings.file_values。serve が設定する）。
-        self.server_configured: dict = {}
+        self.server_configured: Optional[dict] = None  # serve だけが設定ファイルの指定を入れる
         # サーバーの秘密のうち要求に使わないものを返す関数（serve が差し込む）と、直近の検査の分。
         self.secret_binder = None
         self.withheld: list[dict] = []
@@ -537,6 +547,8 @@ class MonitorServer:
         # D: CI/CD REST API state
         self.api_scan_id: str = ""
         self.reserved_scan_id: str = ""  # 受付時に決めた ID（reserve_scan_id）
+        self._reserved_ids: set[str] = set()  # このプロセスで決めた ID（使い回さない）
+        self._id_dirs: dict[str, str] = {}  # ID に使えない名前の出力先（ID → フォルダ名）
         self._api_scan_status: str = "idle"
         self._final_scan_status: Optional[str] = None
         self._terminal_status_event_emitted = False
@@ -2123,6 +2135,10 @@ class MonitorServer:
                 return JSONResponse(
                     {"error": url_err, "reason_code": "redacted_url"}, status_code=400
                 )
+            if blocked := self.saved_settings_error():
+                return JSONResponse(
+                    {"error": blocked, "reason_code": "saved_settings_unreadable"}, status_code=403
+                )
             scope_err = self._config_scope_error(resolved)
             if scope_err:
                 return JSONResponse({"error": scope_err}, status_code=403)
@@ -3065,7 +3081,7 @@ class MonitorServer:
         @app.delete("/api/v1/scans/{scan_id}")
         async def api_scan_delete(scan_id: str, request: Request):
             """Delete a scan's artifact folder."""
-            if self.scan_in_progress and scan_id == self.current_scan_id:
+            if self.scan_in_progress and self._dir_name(scan_id) == self._dir_name(self.current_scan_id):
                 return JSONResponse(
                     {"error": "実行中のスキャンは削除できません。"}, status_code=409
                 )
@@ -3582,6 +3598,7 @@ class MonitorServer:
 
     def _scan_dir(self, scan_id: str) -> Optional[Path]:
         """Resolve a scan id to its output folder, rejecting path traversal."""
+        scan_id = self._dir_name(scan_id)
         if not scan_id or "/" in scan_id or "\\" in scan_id or scan_id in (".", ".."):
             return None
         # OUTPUT_BASE 配下の非スキャン予約ディレクトリ（アップロード済み TLS 秘密鍵や
@@ -3991,6 +4008,7 @@ class MonitorServer:
         scans: list[dict] = []
         if not OUTPUT_BASE.is_dir():
             return scans
+        ids = {name: scan_id for scan_id, name in self._id_dirs.items()}
         for d in OUTPUT_BASE.iterdir():
             if not d.is_dir():
                 continue
@@ -3998,7 +4016,7 @@ class MonitorServer:
             if d.name.lower() in _RESERVED_OUTPUT_NAMES:
                 continue
             info: dict[str, Any] = {
-                "id": d.name,
+                "id": ids.get(d.name, d.name),
                 "target": "",
                 "started_at": "",
                 # None = 件数を確証できない（欠落/破損/読取不能）。UI は 0 と混同しない。
@@ -4076,7 +4094,7 @@ class MonitorServer:
                 except Exception:
                     info["started_at"] = ""
             # Running scan: no evidence yet but it is the active output folder.
-            if self.scan_in_progress and d.name == self.current_scan_id:
+            if self.scan_in_progress and info["id"] == self.current_scan_id:
                 info["status"] = "scanning"
             from wscan.terminal_outcome import terminal_outcome
             completion_reasons = []
@@ -4263,7 +4281,10 @@ class MonitorServer:
         if not p.is_file():
             return {}
         try:
-            return json.loads(p.read_text(encoding="utf-8")) or {}
+            data = json.loads(p.read_text(encoding="utf-8")) or {}
+            if not isinstance(data, dict):
+                raise ValueError("settings must be a JSON object")
+            return data
         except Exception:
             # 破損していたら握り潰さず .corrupt へ退避してログする（次回は空で再生成）。
             try:
@@ -4372,11 +4393,25 @@ class MonitorServer:
         from wscan.oob_email import resolve_oob_config
         return resolve_oob_config(settings_path=self._settings_path())
 
+    def stored_server(self) -> dict:
+        """保存ファイルの ``server``（未検査の値。NVD キーを含むので応答には入れない）。"""
+        from wscan.server_settings import RESTRICTIONS
+
+        raw = self._load_settings().get("server", {})
+        # object でなければ、どの制限が失われたか分からないので全部を読めない値にする。
+        return raw if isinstance(raw, dict) else dict.fromkeys(RESTRICTIONS)
+
     def saved_server(self) -> dict:
-        """画面で保存したサーバー設定（NVD キーを含む。応答には入れない）。"""
+        """保存値のうち使える値。"""
         from wscan.server_settings import load
 
-        return load(self._load_settings().get("server"))
+        return load(self.stored_server())
+
+    def saved_settings_error(self) -> str:
+        """保存した制限を読めず、新しい検査を始められないときの理由。"""
+        from wscan.server_settings import block_reason
+
+        return block_reason(self.stored_server())
 
     def apply_server_settings(self) -> None:
         """環境変数・設定ファイル・保存値を解決して、すぐ効く項目を差し替える。"""
@@ -4480,8 +4515,8 @@ class MonitorServer:
         ダッシュボード/API の開始処理と同じ状態セットを行うため、スケジューラ
         からも一貫した形でスキャンを起動できる。
         """
-        if self.scan_in_progress or self.scan_request_event.is_set():
-            return False
+        if self.scan_in_progress or self.scan_request_event.is_set() or self.saved_settings_error():
+            return False  # 定期実行は next_run を進めないので、直せば次の tick で始まる
         self.scan_request_data = _without_derived_keys(config)
         self.reserve_scan_id(self.scan_request_data)
         self._begin_scan_snapshot()
@@ -4746,11 +4781,13 @@ class MonitorServer:
                 except RuntimeError:
                     pass
                 return
-            scope_err = self._config_scope_error(resolved)
+            blocked = self.saved_settings_error()
+            scope_err = blocked or self._config_scope_error(resolved)
             if scope_err:
                 try:
                     asyncio.get_running_loop().create_task(
-                        self.emit("scan_rejected", rejection_data(scope_err, "scope_rejected"))
+                        self.emit("scan_rejected", rejection_data(
+                            scope_err, "saved_settings_unreadable" if blocked else "scope_rejected"))
                     )
                 except RuntimeError:
                     pass
@@ -4922,15 +4959,16 @@ class MonitorServer:
             try:
                 out = Path(self.request_path("output_dir", config["output_dir"])).resolve()
                 # 保存済みの検査として引けるのは OUTPUT_BASE の直下だけ。
-                name = out.name if out.parent == OUTPUT_BASE.resolve() else ""
+                name = screen_scan_id(out.name) if out.parent == OUTPUT_BASE.resolve() else ""
             except (RequestPathError, OSError):
                 pass  # 受け付けない指定は下で作る名前（要求そのものは受付側が拒否する）
         if not name:
             stem = ("agent_" if agent else "") + datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             name, number = stem, 1
-            while name == self.api_scan_id or (OUTPUT_BASE / name).exists():
+            while name in self._reserved_ids or name == self.api_scan_id or (OUTPUT_BASE / name).exists():
                 number += 1
                 name = f"{stem}_{number}"
+        self._reserved_ids.add(name)
         self.reserved_scan_id = self.api_scan_id = name
 
     def reserved_output_dir(self) -> Optional[str]:
@@ -4939,8 +4977,15 @@ class MonitorServer:
 
     def bind_scan_dir(self, name: str) -> None:
         """engine が開いた出力ディレクトリを記録する。受付で決めた ID は変えない。"""
+        if self.reserved_scan_id and name and not screen_scan_id(name):
+            self._id_dirs[self.reserved_scan_id] = name
+            name = self.reserved_scan_id
         self.current_scan_id = name
         self.api_scan_id = self.reserved_scan_id or name
+
+    def _dir_name(self, scan_id: str) -> str:
+        """ID が指すフォルダ名（ふつうは ID のまま）。"""
+        return self._id_dirs.get(scan_id, scan_id)
 
     def request_abort(self) -> None:
         """Latch an abort for this scan and enqueue it for legacy consumers."""
@@ -5316,8 +5361,9 @@ class MonitorServer:
 
     def monitor_metrics(self) -> dict:
         obs_pipeline = self.observation_pipeline
-        if self.current_scan_id and self.current_scan_id in self.scan_observation_pipelines:
-            obs_pipeline = self.scan_observation_pipelines[self.current_scan_id]
+        folder = self._dir_name(self.current_scan_id)
+        if folder and folder in self.scan_observation_pipelines:
+            obs_pipeline = self.scan_observation_pipelines[folder]
         obs_pending = 0
         obs_dropped = 0
         obs_received = 0

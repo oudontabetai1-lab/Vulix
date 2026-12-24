@@ -11,8 +11,12 @@ from wscan.settings_schema import missing_confirmations
 from wscan.url_scope import host_header_allowed, redact_config_url, ws_origin_allowed
 
 LOCKOUT_KEY = "allowed_ws_origins_lockout"
-_LOCKOUT = ("この保存の後は、今開いている画面の接続が拒否されます。別の接続先から開くか、"
-            "設定ファイルを直せる状態で保存してください。")
+_LOCKOUT = ("この保存の後は、今開いている画面を開き直すと接続できなくなります。別の接続先から開けるか、"
+            "設定ファイルを直せることを確かめてから保存してください。")
+_UNAVAILABLE = "サーバー設定は、serve で開いたダッシュボードでだけ使えます。"
+_UNREADABLE = "保存値を読めないため使っていません。保存し直すか、保存値を削除してください。"
+_LOST = ("設定ファイルが壊れていたため退避しました。保存した制限も失われています。内容を確認して保存し直し、"
+         "不要なら退避ファイル（{}）を消してください。")
 
 
 def _error(message: str, status: int = 400) -> JSONResponse:
@@ -22,14 +26,21 @@ def _error(message: str, status: int = 400) -> JSONResponse:
 def server_settings_router(server) -> APIRouter:
     router = APIRouter(prefix="/api/v1/settings/server")
 
+    def not_serve() -> JSONResponse | None:
+        # scan / agent のダッシュボードは設定ファイルの指定を持たず、保存値も検査へ効かない。
+        return _error(_UNAVAILABLE, 409) if server.server_configured is None else None
+
     def describe() -> dict:
-        saved = server.saved_server()
+        stored = server.stored_server()
+        saved = rules.load(stored)
+        broken = rules.unreadable(stored)
         items = []
         for key, setting in rules.SETTINGS.items():
             state = rules.resolve(key, server.server_configured, os.environ, saved)
             item = {"key": key, "label": setting.label, "group": setting.group, "kind": setting.kind,
                     "help": setting.help, "effect": setting.effect,
-                    "effect_label": rules.EFFECTS[setting.effect], "saved": key in saved}
+                    "effect_label": rules.EFFECTS[setting.effect], "saved": key in saved or key in broken,
+                    **({"unreadable": True} if key in broken else {})}
             if setting.kind == "secret":
                 env = rules.env_value(key, os.environ) is not None
                 item.update(source="env" if env else "saved" if key in saved else "default",
@@ -45,8 +56,17 @@ def server_settings_router(server) -> APIRouter:
                         if name in item:
                             item[name] = redact_config_url(item[name])
             items.append(item)
-        reason = rules.nvd_key(server.server_configured, os.environ, saved)[1]
-        return {"settings": items, "notices": [{"key": "nvd_api_key", "reason": reason}] if reason else []}
+        # 値は載せない。
+        notices = [{"key": key, "reason": f"{rules.SETTINGS[key].label}: {_UNREADABLE}"}
+                   for key in broken if key not in rules.RESTRICTIONS]
+        if blocked := rules.block_reason(stored):
+            notices.append({"key": "blocked", "reason": blocked})
+        backup = server._settings_path().with_suffix(".json.corrupt")
+        if backup.exists():
+            notices.append({"key": "corrupt", "reason": _LOST.format(backup.name)})
+        if reason := rules.nvd_key(server.server_configured, os.environ, saved)[1]:
+            notices.append({"key": "nvd_api_key", "reason": reason})
+        return {"settings": items, "notices": notices}
 
     def review(request: Request, before_saved: dict, after_saved: dict, confirm) -> tuple[list, list]:
         """保存の前後の実効値から、確認が済んでいない危険な変更と、知らせを返す。"""
@@ -81,10 +101,12 @@ def server_settings_router(server) -> APIRouter:
 
     @router.get("")
     async def get_settings():
-        return JSONResponse(describe())
+        return not_serve() or JSONResponse(describe())
 
     @router.post("")
     async def save_settings(request: Request):
+        if refused := not_serve():
+            return refused
         try:
             body = await request.json()
         except Exception:
@@ -93,7 +115,8 @@ def server_settings_router(server) -> APIRouter:
             return _error("values をオブジェクトで指定してください。")
         confirm = body.get("confirm")
         confirm = [k for k in confirm if isinstance(k, str)] if isinstance(confirm, list) else []
-        saved = server.saved_server()
+        stored = server.stored_server()
+        saved = rules.load(stored)
         parsed = {}
         for key, raw in body["values"].items():
             if key not in rules.SETTINGS:
@@ -117,11 +140,13 @@ def server_settings_router(server) -> APIRouter:
                     return _error(f"{setting.label}: {origin}の指定があるため、緩める方向には保存できません。", 409)
             parsed[key] = value
 
-        new_saved = {**saved, **parsed}
+        # 他の項目の読めない値は残し、保存し直すか削除するまで検査を止めたままにする。
+        new_stored = {**stored, **parsed}
+        new_saved = rules.load(new_stored)
         url_key = "component_intel.nvd_base_url"
         url = rules.resolve(url_key, server.server_configured, os.environ, new_saved)["value"]
         if "nvd_api_key" in parsed:
-            new_saved["nvd_api_key_destination"] = url
+            new_stored["nvd_api_key_destination"] = new_saved["nvd_api_key_destination"] = url
         elif (url_key in parsed and saved.get("nvd_api_key")
               and rules.env_value("nvd_api_key", os.environ) is None
               and rules.origin_of(url) != rules.origin_of(saved.get("nvd_api_key_destination", ""))):
@@ -130,7 +155,7 @@ def server_settings_router(server) -> APIRouter:
         warnings, notices = review(request, saved, new_saved, confirm)
         if body.get("check") is True:
             return JSONResponse({"warnings": warnings, "notices": notices})
-        failed = store(request, new_saved, "server_settings_update", parsed)
+        failed = store(request, new_stored, "server_settings_update", parsed)
         if failed is not None:
             return failed
         return JSONResponse({"status": "ok", **({"warnings": warnings} if warnings else {}),
@@ -138,15 +163,18 @@ def server_settings_router(server) -> APIRouter:
 
     @router.delete("/{key}")
     async def delete_setting(key: str, request: Request):
+        if refused := not_serve():
+            return refused
         if key not in rules.SETTINGS:
             return _error("保存できない設定です。", 404)
-        saved = server.saved_server()
-        new_saved = {k: v for k, v in saved.items() if k != key and not (
+        stored = server.stored_server()
+        new_stored = {k: v for k, v in stored.items() if k != key and not (
             key == "nvd_api_key" and k == "nvd_api_key_destination")}
-        warnings, notices = review(request, saved, new_saved, request.query_params.getlist("confirm"))
+        warnings, notices = review(request, rules.load(stored), rules.load(new_stored),
+                                   request.query_params.getlist("confirm"))
         if request.query_params.get("check") == "true":
             return JSONResponse({"warnings": warnings, "notices": notices})
-        failed = store(request, new_saved, "server_settings_delete", [key])
+        failed = store(request, new_stored, "server_settings_delete", [key])
         if failed is not None:
             return failed
         return JSONResponse({"status": "ok", **({"warnings": warnings} if warnings else {}),

@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import ipaddress
 import math
 import re
 from typing import Any, Mapping, NamedTuple
@@ -25,17 +26,20 @@ class Setting(NamedTuple):
     high: float = 0
 
 
-EFFECTS = {"immediate": "保存するとすぐに効きます", "next_scan": "次の検査から効きます"}
+EFFECTS = {"immediate": "保存するとすぐに効きます",
+           "next_start": "次の開始要求から効きます。実行中の検査はそのままです",
+           "next_connection": "新しい要求と接続から効きます。接続中の画面はそのままです",
+           "next_scan": "次の検査から効きます"}
 _SCOPE, _INTEL, _MFA = "運用（対象と接続の制限）", "外部連携（コンポーネント情報）", "MFA メールのコード"
 
 SETTINGS: dict[str, Setting] = {
-    "allowed_target_hosts": Setting("allow_hosts", _SCOPE, "許可する対象ホスト", "immediate", [],
+    "allowed_target_hosts": Setting("allow_hosts", _SCOPE, "許可する対象ホスト", "next_start", [],
                                     "1 行に 1 ホスト（サブドメインを含む）。空なら制限なし。"),
-    "denied_target_hosts": Setting("deny_hosts", _SCOPE, "拒否する対象ホスト", "immediate", [],
+    "denied_target_hosts": Setting("deny_hosts", _SCOPE, "拒否する対象ホスト", "next_start", [],
                                    "許可より優先します。"),
-    "allowed_ws_origins": Setting("origins", _SCOPE, "追加で信頼する画面の Origin", "immediate", [],
+    "allowed_ws_origins": Setting("origins", _SCOPE, "追加で信頼する画面の Origin", "next_connection", [],
                                   "scheme://host[:port] を 1 行に 1 件。"),
-    "trust_proxy": Setting("flag", _SCOPE, "リバースプロキシの X-Forwarded-For を信頼する", "immediate", False,
+    "trust_proxy": Setting("flag", _SCOPE, "リバースプロキシの X-Forwarded-For を信頼する", "next_connection", False,
                            "プロキシの後ろに置く場合だけ有効にします。"),
     "scan_timeout_minutes": Setting("limit", _SCOPE, "検査の時間制限（分）", "next_scan", 0,
                                     "0 は無制限。"),
@@ -58,6 +62,8 @@ SETTINGS: dict[str, Setting] = {
     "mfa_email_page_size": Setting("integer", _MFA, "一度に調べる件数", "next_scan", 5, low=1, high=100),
 }
 _LISTS = ("allow_hosts", "deny_hosts", "origins")
+# 保存値を読めない間は、新しい検査を始めない項目（黙って制限を外さないため）。
+RESTRICTIONS = ("allowed_target_hosts", "denied_target_hosts", "scan_timeout_minutes")
 _TRUE = ("1", "true", "yes", "on")
 
 
@@ -88,9 +94,9 @@ def env_value(key: str, environ: Mapping) -> Any:
     if kind in ("limit", "number", "integer"):
         try:
             number = float(raw)
-        except ValueError:
+            return int(number) if kind == "integer" else number
+        except (ValueError, OverflowError):
             return builtin
-        return int(number) if kind == "integer" else number
     return raw
 
 
@@ -178,6 +184,24 @@ def values(configured: Mapping, environ: Mapping, saved: Mapping) -> dict:
             for key, setting in SETTINGS.items() if setting.kind != "secret"}
 
 
+def _host_name(value: str) -> str | None:
+    """照合に使う形のホスト名（IPv6 は角括弧なしの省略形）。ホスト名でなければ None。"""
+    bare = value[1:-1] if value.startswith("[") and value.endswith("]") else value
+    if ":" not in bare:
+        return value if re.fullmatch(r"[\w.\-]+", value) else None
+    try:
+        return None if "%" in bare else ipaddress.IPv6Address(bare).compressed
+    except ValueError:
+        return None
+
+
+def _finite(number: float) -> bool:
+    try:
+        return math.isfinite(number)
+    except OverflowError:  # float にできない大きさの整数
+        return False
+
+
 def parse(key: str, raw: Any) -> Any:
     """保存の要求の値を検査して返す。不正は ValueError（値は載せない）。secret の空は ""（変更なし）。"""
     setting = SETTINGS[key]
@@ -196,15 +220,16 @@ def parse(key: str, raw: Any) -> Any:
             if invalid_origins(items):
                 fail("scheme://host[:port] の形で指定してください。")
             return items
-        if any(not re.fullmatch(r"[\w.\-]+|\[?[0-9a-fA-F:]+\]?", v) for v in items):
+        hosts = [_host_name(v) for v in items]
+        if None in hosts:
             fail("ホスト名だけを指定してください（URL やポートは書きません）。")
-        return items
+        return hosts
     if kind == "flag":
         if not isinstance(raw, bool):
             fail("true か false で指定してください。")
         return raw
     if kind in ("limit", "number", "integer"):
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not _finite(raw):
             fail("数値で指定してください。")
         if kind == "limit":
             return raw if raw >= 0 else fail("0 以上で指定してください。")
@@ -234,18 +259,59 @@ def parse(key: str, raw: Any) -> Any:
     return text
 
 
+def _readable(key: str, raw: Any) -> bool:
+    try:
+        parse(key, raw)
+    except ValueError:
+        return False
+    return True
+
+
 def load(raw: Any) -> dict:
-    """保存ファイルの内容のうち、今の宣言で使える値。壊れた値は無かったことにする。"""
+    """保存ファイルの内容のうち、今の宣言で使える値。一覧は読める要素を残す。"""
     result: dict = {}
     for key, value in (raw.items() if isinstance(raw, Mapping) else ()):
         if key == "nvd_api_key_destination" and isinstance(value, str):
             result[key] = value
         elif key in SETTINGS:
-            try:
+            if SETTINGS[key].kind in _LISTS and isinstance(value, list) and value:
+                value = [v for v in value if _readable(key, [v])]
+                if not value:
+                    continue  # 1 件も読めない一覧は指定なし（空の一覧の指定にしない）
+            if _readable(key, value):
                 result[key] = parse(key, value)
-            except ValueError:
-                pass
     return result
+
+
+def unreadable(raw: Any) -> list[str]:
+    """保存値に読めない部分がある項目。``server`` 自体が壊れていれば制限の全項目。"""
+    if not isinstance(raw, Mapping):
+        return list(RESTRICTIONS)
+    return [key for key, value in raw.items() if key in SETTINGS and not _readable(key, value)]
+
+
+def block_reason(raw: Any) -> str:
+    """新しい検査を始められない理由（保存した制限を読めないとき）。始められるなら空。"""
+    labels = [SETTINGS[key].label for key in unreadable(raw) if key in RESTRICTIONS]
+    if not labels:
+        return ""
+    return (f"保存した制限を読めないため、検査を開始しません: {'、'.join(labels)}。"
+            "設定画面の「サーバー設定」で、その項目を保存し直すか、保存値を削除してください。")
+
+
+def saved_in_effect(configured: Mapping, environ: Mapping, saved: Mapping) -> list[str]:
+    """画面の保存値が効いている項目の名前。"""
+    used = []
+    for key, setting in SETTINGS.items():
+        if key not in saved:
+            continue
+        if setting.kind == "secret":
+            sent = env_value(key, environ) is None and nvd_key(configured, environ, saved)[0]
+        else:
+            sent = resolve(key, configured, environ, saved)["source"] == "saved"
+        if sent:
+            used.append(setting.label)
+    return used
 
 
 def origin_of(url: str) -> tuple | None:

@@ -3966,9 +3966,17 @@ async def run_serve(args):
 
     # 対象と接続の制限など（env > config/wscan.yaml > 画面の保存）。
     from wscan.engine import _component_intel_config
-    from wscan.server_settings import file_values
-    monitor.server_configured = file_values(_CFG, _component_intel_config())
+    from wscan import server_settings
+    monitor.server_configured = server_settings.file_values(_CFG, _component_intel_config())
     monitor.apply_server_settings()
+    # 名前だけを出し、値は出さない。
+    if used := server_settings.saved_in_effect(monitor.server_configured, os.environ, monitor.saved_server()):
+        console.print(f"[dim]画面の保存値が効いている項目: {'、'.join(used)}[/dim]")
+    if broken := server_settings.unreadable(monitor.stored_server()):
+        console.print("[yellow]保存値を読めない項目: "
+                      f"{'、'.join(server_settings.SETTINGS[k].label for k in broken)}[/yellow]")
+    if blocked := monitor.saved_settings_error():
+        console.print(f"[yellow]{blocked}[/yellow]")
     if monitor.allowed_target_hosts:
         console.print(f"[dim]対象スコープ(許可): {', '.join(monitor.allowed_target_hosts)}[/dim]")
     if monitor.denied_target_hosts:
@@ -4108,7 +4116,8 @@ async def run_serve(args):
         # 保存済み・定期実行を含め、使う時点でもパスと URL を検査する。
         try:
             _paths = monitor.request_paths(cfg)
-            _rejected = monitor._config_scope_error(cfg) or monitor._llm_policy_error(cfg)
+            _rejected = (monitor.saved_settings_error() or monitor._config_scope_error(cfg)
+                         or monitor._llm_policy_error(cfg))
         except RequestPathError as exc:
             _rejected = str(exc)
         if _rejected:

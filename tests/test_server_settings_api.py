@@ -8,14 +8,15 @@ from fastapi.testclient import TestClient
 
 import main
 import wscan.monitor as monitor_mod
-from tests.test_scan_engine_arguments import TARGET, _isolate, _serve, _until
+from tests.test_scan_engine_arguments import _isolate, _serve, _until
 from wscan import server_settings as rules
 from wscan.engine import ScanEngine, _component_intel_config
-from wscan.monitor import MonitorServer
+from wscan.monitor import MonitorServer, target_in_scope
 
 URL = "/api/v1/settings/server"
 NVD = "https://services.nvd.nist.gov"
 OTHER = "http://127.0.0.1:9"
+TARGET = "http://127.0.0.1:9/"  # 検査を始める対象は loopback だけ
 
 
 @pytest.fixture
@@ -24,7 +25,9 @@ def monitor(tmp_path, monkeypatch):
         if name := rules._env_name(key):
             monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
-    return MonitorServer(port=0)
+    server = MonitorServer(port=0)
+    server.server_configured = {}  # serve と同じ（設定ファイルの指定なし）
+    return server
 
 
 def _client(monitor):
@@ -88,6 +91,7 @@ def test_resolution(key, configured, env, saved, expected, source, mode):
     ("component_intel.osv_base_url", "ftp://a.example"), ("component_intel.osv_base_url", "https://u:dummy@a.example"),
     ("component_intel.osv_base_url", "https://a.example/?k=dummy"), ("mfa_code_regex", "("),
     ("mfa_code_regex", None), ("nvd_api_key", "dummy\nkey"), ("nvd_api_key", 1),
+    ("scan_timeout_minutes", 10 ** 400), ("mfa_code_length", 10 ** 400), ("component_intel.timeout", 10 ** 400),
 ])
 def test_rejected_shapes(key, raw):
     with pytest.raises(ValueError) as error:
@@ -125,7 +129,7 @@ def test_api_saves_deletes_and_never_returns_the_key(monitor):
 
 @pytest.mark.parametrize("body", [
     [], {}, {"values": None}, {"values": []}, {"values": {"unknown": 1}}, {"values": {"trust_proxy": None}},
-    {"values": {"trust_proxy": "1"}},
+    {"values": {"trust_proxy": "1"}}, {"values": {"scan_timeout_minutes": 10 ** 400}},
 ])
 def test_api_rejects_bad_body(monitor, body):
     with _client(monitor) as client:
@@ -163,6 +167,7 @@ def test_warns_before_the_open_page_is_shut_out(monitor):
         headers = {"origin": "http://screen.example"}
         checked = client.post(URL, json={"values": {"allowed_ws_origins": []}, "check": True}, headers=headers)
         assert [w["key"] for w in checked.json()["warnings"]] == ["allowed_ws_origins_lockout"]
+        assert "開き直すと接続できなくなります" in checked.json()["warnings"][0]["reason"]
         deleted = client.delete(f"{URL}/allowed_ws_origins?check=true", headers=headers)
         assert [w["key"] for w in deleted.json()["warnings"]] == ["allowed_ws_origins_lockout"]
     assert monitor.saved_server()["allowed_ws_origins"] == ["http://screen.example"]
@@ -206,7 +211,7 @@ def test_engine_receives_saved_values_and_environment_wins(tmp_path, monkeypatch
 
 
 def test_immediate_and_next_scan_match_behaviour(monitor):
-    assert rules.SETTINGS["allowed_target_hosts"].effect == "immediate"
+    assert rules.SETTINGS["allowed_target_hosts"].effect == "next_start"
     assert rules.SETTINGS["scan_timeout_minutes"].effect == "next_scan"
 
     async def waiting():
@@ -264,3 +269,115 @@ def test_api_requires_authentication_and_the_same_origin(tmp_path, monkeypatch):
         assert client.delete(f"{URL}/trust_proxy").status_code == 401
         headers = {"authorization": "Bearer dummy-token", "origin": "http://foreign.example"}
         assert client.post(URL, json={"values": {}}, headers=headers).status_code == 403
+
+
+def _write_saved(tmp_path, server_value):
+    (tmp_path / "wscan_settings.json").write_text(json.dumps({"server": server_value}), encoding="utf-8")
+
+
+def test_unreadable_lists_keep_the_readable_entries():
+    assert rules.load({
+        "denied_target_hosts": ["blocked.example", "http://typo/"], "allowed_ws_origins": ["http://a.example", 3],
+        "allowed_target_hosts": ["127.0.0.1:80"],
+    }) == {"denied_target_hosts": ["blocked.example"], "allowed_ws_origins": ["http://a.example"]}
+
+
+@pytest.mark.parametrize("saved, broken", [
+    ({"denied_target_hosts": ["blocked.example", "http://typo/"]}, ["denied_target_hosts"]),
+    ({"denied_target_hosts": "blocked.example"}, ["denied_target_hosts"]),
+    ({"allowed_target_hosts": ["127.0.0.1:80"]}, ["allowed_target_hosts"]),
+    ({"scan_timeout_minutes": "30"}, ["scan_timeout_minutes"]),
+    ([], list(rules.RESTRICTIONS)),
+    (None, list(rules.RESTRICTIONS)),
+])
+def test_unreadable_restriction_blocks_every_start_until_saved_again_or_deleted(monitor, tmp_path, saved, broken):
+    _write_saved(tmp_path, saved)
+    monitor.apply_server_settings()
+    monitor.add_schedule(TARGET, [], 1, 1)
+
+    async def arm():
+        monitor.scan_request_event = asyncio.Event()
+
+    with _client(monitor) as client:
+        client.portal.call(arm)
+        refused = client.post("/api/v1/scan", json={"config": {"url": TARGET}})
+        assert refused.status_code == 403 and "保存し直すか" in refused.json()["error"]
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({"action": "start_scan", "config": {"url": TARGET}})
+            while (event := ws.receive_json())["type"] != "scan_rejected":
+                pass
+        assert event["data"]["reason_code"] == "saved_settings_unreadable"
+        assert monitor.trigger_due_schedules() is None
+        assert monitor.list_schedules()[0]["last_run"] == 0 and not monitor.scan_request_event.is_set()
+
+        assert [n["key"] for n in client.get(URL).json()["notices"]] == ["blocked"]
+        items = _items(client)
+        assert all(items[key]["unreadable"] and items[key]["saved"] for key in broken)
+        # 他の項目を保存しても解けない
+        assert client.post(URL, json={"values": {"mfa_code_length": 8}}).status_code == 200
+        assert monitor.saved_settings_error()
+        first, *rest = broken
+        assert client.post(URL, json={"values": {first: items[first]["value"]}}).status_code == 200
+        for key in rest:
+            assert monitor.saved_settings_error()
+            assert client.delete(f"{URL}/{key}").status_code == 200
+        assert monitor.saved_settings_error() == "" and client.get(URL).json()["notices"] == []
+        assert monitor.trigger_due_schedules()
+
+
+def test_other_unreadable_values_are_named_without_their_values(monitor, tmp_path):
+    _write_saved(tmp_path, {"mfa_code_length": "dummy-bad-value", "allowed_ws_origins": ["dummy-bad-origin"]})
+    monitor.apply_server_settings()
+    with _client(monitor) as client:
+        body = client.get(URL).json()
+        assert {n["key"] for n in body["notices"]} == {"mfa_code_length", "allowed_ws_origins"}
+        assert "dummy-bad" not in client.get(URL).text
+    assert monitor.saved_settings_error() == ""
+
+
+@pytest.mark.parametrize("content", ['{"server": {"denied', "[1]"])
+def test_broken_file_is_reported_while_the_backup_remains(monitor, tmp_path, content):
+    (tmp_path / "wscan_settings.json").write_text(content, encoding="utf-8")
+    with _client(monitor) as client:
+        for _ in range(2):
+            notices = client.get(URL).json()["notices"]
+            assert [n["key"] for n in notices] == ["corrupt"] and "保存した制限も失われています" in notices[0]["reason"]
+        assert monitor.saved_settings_error() == ""
+        (tmp_path / "wscan_settings.json.corrupt").unlink()
+        assert client.get(URL).json()["notices"] == []
+
+
+def test_ipv6_hosts_are_saved_in_the_matching_form(monitor):
+    with _client(monitor) as client:
+        response = client.post(URL, json={"values": {"denied_target_hosts": ["[::1]", "0:0:0:0:0:0:0:2"]}})
+        assert response.status_code == 200, response.text
+    assert monitor.denied_target_hosts == ["::1", "::2"]
+    assert not target_in_scope("http://[::1]:9/", [], monitor.denied_target_hosts)
+    assert rules.load({"denied_target_hosts": ["[::1]"]}) == {"denied_target_hosts": ["::1"]}
+    for bad in ("[::1", "::1]:9", "fe80::1%lo0", "[example]"):
+        with pytest.raises(ValueError):
+            rules.parse("denied_target_hosts", [bad])
+
+
+def test_settings_api_is_only_for_serve(tmp_path, monkeypatch):
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    with _client(MonitorServer(port=0)) as client:  # scan / agent のダッシュボード
+        for response in (client.get(URL), client.post(URL, json={"values": {"trust_proxy": True}}),
+                         client.delete(f"{URL}/trust_proxy")):
+            assert response.status_code == 409 and "serve" in response.json()["error"]
+    assert not (tmp_path / "wscan_settings.json").exists()
+
+
+def test_serve_names_the_saved_values_in_use_and_the_unreadable_ones(tmp_path, monkeypatch, capsys):
+    _isolate(monkeypatch, tmp_path)
+    _write_saved(tmp_path, {"mfa_code_length": 8, "trust_proxy": False,
+                            "component_intel.timeout": "dummy-bad-value", "scan_timeout_minutes": 10 ** 400})
+
+    async def scenario():
+        async with _serve(monkeypatch) as client:
+            assert (await client.post("/api/v1/scan", json={"config": {"url": TARGET}})).status_code == 403
+
+    asyncio.run(scenario())
+    out = capsys.readouterr().out.replace("\n", "")
+    assert "画面の保存値が効いている項目: コードの桁数保存値を読めない項目: 照会のタイムアウト（秒）、検査の時間制限（分）" in out
+    assert "検査を開始しません: 検査の時間制限（分）" in out and "dummy-bad-value" not in out

@@ -815,6 +815,7 @@
 
   function serverFieldNote(item) {
     const parts = [item.effect_label, `現在: ${SERVER_SOURCES[item.source] || item.source}`];
+    if (item.unreadable) parts.unshift('保存値に読めない部分があります');
     if (item.mode === 'readonly') {
       parts.push('指定があるためこの画面では変更できません');
     } else if (item.mode === 'tighten') {
@@ -824,7 +825,7 @@
   }
 
   /** 宣言 1 件を描き、読み取り関数を返す。 */
-  function renderServerField(parent, item, onDelete) {
+  function renderServerField(parent, item, onDelete, onResave) {
     const group = document.createElement('div');
     group.className = 'ui-form-group';
     group.dataset.key = item.key;
@@ -886,6 +887,16 @@
       remove.setAttribute('aria-label', `${item.label}の保存値を削除`);
       remove.addEventListener('click', () => onDelete(item.key));
       group.appendChild(remove);
+    }
+    // 読めない保存値は、値を変えなくても今の内容で保存し直せる。
+    if (item.unreadable && item.kind !== 'secret' && item.mode !== 'readonly') {
+      const resave = document.createElement('button');
+      resave.type = 'button';
+      resave.className = 'history-btn';
+      resave.textContent = 'この内容で保存し直す';
+      resave.setAttribute('aria-label', `${item.label}をこの内容で保存し直す`);
+      resave.addEventListener('click', () => onResave(item.key, read()));
+      group.appendChild(resave);
     }
     parent.appendChild(group);
     const initial = JSON.stringify(read());
@@ -1410,7 +1421,9 @@
       try {
         const res = await scope.get(SERVER_URL);
         if (!res || !res.ok || !res.data || !Array.isArray(res.data.settings)) {
-          if (!(res && res.isAborted && res.isAborted())) dom.serverStatus.textContent = 'サーバー設定を取得できません（利用不可）。';
+          if (!(res && res.isAborted && res.isAborted())) {
+            dom.serverStatus.textContent = (res && res.data && res.data.error) || 'サーバー設定を取得できません（利用不可）。';
+          }
           return;
         }
         dom.serverFields.replaceChildren();
@@ -1424,7 +1437,8 @@
             dom.serverFields.appendChild(fieldset);
             groups.set(item.group, fieldset);
           }
-          return renderServerField(groups.get(item.group), item, deleteServerSetting);
+          return renderServerField(groups.get(item.group), item, deleteServerSetting,
+            (key, value) => postServerSettings({ [key]: value }));
         });
         (res.data.notices || []).forEach(function (notice) {
           const p = document.createElement('p');
@@ -1457,6 +1471,10 @@
         dom.serverStatus.textContent = '変更はありません';
         return;
       }
+      postServerSettings(values);
+    }
+
+    function postServerSettings(values) {
       dom.serverStatus.textContent = '保存中…';
       global.VulixConfirmRisk.checkSave(SERVER_URL, { values: values },
         async (payload) => finishServerChange(await scope.post(SERVER_URL, payload), '保存しました'),

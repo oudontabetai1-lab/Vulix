@@ -1,5 +1,6 @@
 """`/app` のサーバー設定カード（headless・loopback のみ、engine は差し替え）。"""
 import asyncio
+import json
 import os
 from pathlib import Path
 
@@ -105,6 +106,39 @@ def test_card_saves_confirms_and_shows_fixed_values(tmp_path, monkeypatch, width
                 image = Path(__file__).resolve().parents[1] / "docs/images/settings-server.png"
                 await page.locator("#serverCard").screenshot(path=str(image))
             assert errors == []
+            await browser.close()
+
+    asyncio.run(scenario())
+
+
+def test_card_shows_unreadable_values_and_saves_them_again(tmp_path, monkeypatch):
+    require_browser()
+    _isolate(monkeypatch, tmp_path)
+    (tmp_path / "wscan_settings.json").write_text(
+        json.dumps({"server": {"denied_target_hosts": ["blocked.example", "http://typo/"]}}), encoding="utf-8")
+
+    async def scenario():
+        from playwright.async_api import async_playwright
+
+        async with _serve(monkeypatch) as client, async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.goto(f"{client.base_url}/app#/settings", wait_until="domcontentloaded")
+            resave = page.get_by_role("button", name="拒否する対象ホストをこの内容で保存し直す")
+            await resave.wait_for()
+            fields = page.locator("#serverFields")
+            assert "検査を開始しません" in await fields.inner_text()
+            assert await page.locator("#server-denied_target_hosts").input_value() == "blocked.example"
+            await resave.click()
+            await resave.wait_for(state="detached")
+            assert "検査を開始しません" not in await fields.inner_text()
+            saved = (await client.get(URL)).json()
+            assert saved["notices"] == []
+            # serve 以外のダッシュボードでは、API が返す理由をそのまま出す。
+            await page.route(f"**{URL}", lambda route: route.fulfill(status=409, json={"error": "serve だけで使えます"}))
+            await page.reload(wait_until="domcontentloaded")
+            await page.wait_for_function(
+                "() => document.getElementById('serverStatus')?.textContent === 'serve だけで使えます'")
             await browser.close()
 
     asyncio.run(scenario())

@@ -3,18 +3,24 @@
 engine の構築（出力ディレクトリと監視の ID を結び付ける所）は実物を通す。
 """
 import asyncio
+import datetime
 import json
 import re
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from fastapi.testclient import TestClient
 
+import main
 import wscan.monitor as monitor_mod
 
-from tests.test_scan_engine_arguments import TARGET, _isolate, _serve, _until
+from tests.test_scan_engine_arguments import _isolate, _serve, _until
 from tests.ui_harness import require_browser
 from wscan import engine as engine_mod
 
 _ScanEngine = engine_mod.ScanEngine
+TARGET = "http://127.0.0.1:9/"  # 検査を始める対象は loopback だけ
 FINDING = {
     "check_type": "xss", "severity": "high", "url": TARGET, "field_name": "q",
     "payload": "dummy", "evidence": "FIXTURE-EVIDENCE", "description": "FIXTURE-FINDING",
@@ -48,15 +54,17 @@ def _setup(monkeypatch, tmp_path):
     return started, release, engines
 
 
-@pytest.mark.parametrize("width", [1440, 768])
+@pytest.mark.parametrize("width, folder", [(1440, ""), (768, ""), (1440, "週次 検査")])
 def test_scan_started_after_connecting_is_shown_to_the_end_and_a_second_start_is_refused(
-        tmp_path, monkeypatch, width):
+        tmp_path, monkeypatch, width, folder):
     require_browser()
 
     async def scenario():
         from playwright.async_api import async_playwright
 
         started, release, engines = _setup(monkeypatch, tmp_path)
+        if folder:  # 画面が ID に使えない名前の出力先。画面は設定ファイルの値をそのまま送る。
+            main._CFG["output_dir"] = str(tmp_path / folder)
         async with _serve(monkeypatch) as client, async_playwright() as pw:
             browser = await pw.chromium.launch(headless=True)
             page = await browser.new_page(viewport={"width": width, "height": 900})
@@ -81,7 +89,12 @@ def test_scan_started_after_connecting_is_shown_to_the_end_and_a_second_start_is
             assert await page.locator("#setupStartScanBtn").is_enabled()
 
             release.set()
-            scan_id = engines[0].output_dir.name
+            scan_id = (await client.get("/api/v1/scan/status")).json()["scan_id"]
+            if folder:
+                assert engines[0].output_dir == tmp_path / folder
+                assert re.fullmatch(r"\d{8}_\d{6}", scan_id), scan_id
+            else:
+                assert scan_id == engines[0].output_dir.name
             await page.evaluate("() => { location.hash = '#/monitor'; }")
             await page.wait_for_function(
                 "(id) => { const s = document.querySelector('#monitorFrame').contentWindow.state;"
@@ -92,6 +105,8 @@ def test_scan_started_after_connecting_is_shown_to_the_end_and_a_second_start_is
             await page.evaluate("(id) => { location.hash = `#/findings?scan=${id}`; }", scan_id)
             await page.wait_for_function("() => document.body.innerText.includes('FIXTURE-EVIDENCE')")
             assert "指定 scan は見つかりません" not in await page.locator("body").inner_text()
+            listed = (await client.get("/api/v1/scans")).json()
+            assert [s["id"] for s in listed["scans"]] == [scan_id]
             await browser.close()
         assert len(engines) == 1
         return frames, scan_id
@@ -155,6 +170,58 @@ def test_requested_output_directory_is_the_id(tmp_path, monkeypatch):
     monitor.reserve_scan_id({"output_dir": str(tmp_path / "nightly")})
     assert monitor.api_scan_id == "nightly"
     assert monitor.reserved_output_dir() == str(tmp_path / "nightly")
+
+
+@pytest.mark.parametrize("name", ["週次 検査", "a:b", "__proto__", "uploads", "x" * 129])
+def test_output_names_the_screen_cannot_use_get_a_generated_id(tmp_path, monkeypatch, name):
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    monitor = monitor_mod.MonitorServer()
+    monitor.reserve_scan_id({"output_dir": str(tmp_path / name)})
+    assert re.fullmatch(r"\d{8}_\d{6}", monitor.api_scan_id)
+
+
+def test_every_screen_accepts_the_ids_the_server_keeps():
+    """サーバーが ID にする文字は、画面のどの判定も受け付ける。"""
+    ui = Path(__file__).resolve().parents[1] / "templates/ui"
+    patterns = [found for path in ui.glob("*.js")
+                for found in re.findall(r"/\^(\[A-Za-z0-9[^\]]*\][+{][^/]*)\$/", path.read_text(encoding="utf-8"))]
+    assert len(patterns) > 5
+    for char in map(chr, range(0x3100)):
+        if monitor_mod.screen_scan_id(char * 2):
+            assert all(re.fullmatch(p, char * 2) for p in patterns), char
+
+
+def test_a_generated_id_reaches_its_folder_and_protects_it_while_running(tmp_path, monkeypatch):
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    monitor = monitor_mod.MonitorServer()
+    folder = tmp_path / "週次 検査"
+    monitor.reserve_scan_id({"output_dir": str(folder)})
+    folder.mkdir()
+    scan_id = monitor.api_scan_id
+    monitor.bind_scan_dir(folder.name)
+    monitor.scan_in_progress = True
+    assert monitor._scan_dir(scan_id) == folder.resolve()
+    assert [(s["id"], s["status"]) for s in monitor._list_scans()] == [(scan_id, "scanning")]
+    monitor.retention_max_bytes = 1
+    (folder / "data").write_text("xx", encoding="utf-8")
+    assert monitor.prune_old_scans() == [] and folder.is_dir()
+    with TestClient(monitor.app, base_url="http://127.0.0.1") as client:
+        for name in (scan_id, folder.name):
+            assert client.delete(f"/api/v1/scans/{name}").status_code == 409
+    assert folder.is_dir()
+
+
+def test_ids_are_not_reused_within_a_second(tmp_path, monkeypatch):
+    moment = datetime.datetime(2026, 1, 1)
+    monkeypatch.setattr(monitor_mod, "datetime",
+                        SimpleNamespace(datetime=SimpleNamespace(now=lambda: moment)))
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    monitor = monitor_mod.MonitorServer()
+    ids = []
+    for _ in range(4):
+        monitor.reserve_scan_id({})
+        ids.append(monitor.api_scan_id)
+    assert len(set(ids)) == 4, ids
 
 
 def test_start_without_acceptance_keeps_the_directory_name(tmp_path, monkeypatch):
