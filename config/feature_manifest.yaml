@@ -139,6 +139,12 @@ packages:
     requirements:
     - requirements.txt
     status: declared
+  idna:
+    imports:
+    - idna
+    requirements:
+    - requirements.txt
+    status: declared
   jinja2:
     imports: []
     requirements:
@@ -313,6 +319,8 @@ import_sources:
   - wscan/scanners/xxe.py
   - wscan/waf_detector.py
   - wscan/workspace_exploration.py
+  idna:
+  - wscan/monitor.py
   laya:
   - wscan/laya_client.py
   mcp:
@@ -434,6 +442,7 @@ features:
     - pyyaml
     - jinja2
     - httpx
+    - idna
     - rich
     - aiofiles
     - python-multipart

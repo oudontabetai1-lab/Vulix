@@ -19,13 +19,13 @@ import tempfile
 import ssl
 import time
 import threading
-import unicodedata
 import uuid
 import zipfile
 from pathlib import Path
 from typing import Set, Any, Iterable, Mapping, Optional
 from urllib.parse import unquote, urlparse
 
+import idna
 from fastapi import FastAPI, File, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import (
     HTMLResponse,
@@ -396,17 +396,28 @@ def _flow_validation_error(flows) -> Optional[str]:
     return None
 
 
+# URL のホストに現れない文字（ブラウザはその URL を開かない）。
+_FORBIDDEN_HOST_RE = re.compile(r"[\x00-\x20\x7f%/\\@#?<>\[\]^|:]")
+_IPV4_HOST_RE = re.compile(r"(0x[0-9a-f]*|[0-9]+)(\.(0x[0-9a-f]*|[0-9]+)){0,3}")
+
+
 def _scope_host(host: str) -> str:
-    """許可・拒否の照合に使う形。ブラウザが同じ宛先とみなす表記の違いをそろえる。"""
-    host = unicodedata.normalize("NFKC", unquote(host or "")).replace("。", ".").lower().strip().strip(".")
-    bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    """許可・拒否の照合に使う形。ブラウザが同じ宛先とみなす表記をそろえ、読めないホストは空にする。"""
+    host = unquote(host or "").strip()
     try:
-        if ":" not in bare:
-            return socket.inet_ntoa(socket.inet_aton(bare))  # 127.1 や 0x7f000001（名前解決はしない）
-        address = ipaddress.IPv6Address(bare.split("%")[0])
-    except (OSError, ValueError):
-        return host
-    return str(address.ipv4_mapped or address)
+        if ":" in host:  # IPv6（ゾーン ID は宛先の比較に使わない）
+            address = ipaddress.IPv6Address(host.strip("[]").split("%")[0])
+            return str(address.ipv4_mapped or address)
+        # UTS-46: 全角、不可視文字、「。」などをそろえる。
+        host = idna.uts46_remap(host, std3_rules=False).strip(".")
+        if _FORBIDDEN_HOST_RE.search(host):
+            return ""
+        if _IPV4_HOST_RE.fullmatch(host):  # 127.1 や 0x7f000001（名前解決はしない）
+            return socket.inet_ntoa(socket.inet_aton(host))
+    except (OSError, ValueError, idna.IDNAError):
+        return ""
+    return ".".join(label if label.isascii() else "xn--" + label.encode("punycode").decode("ascii")
+                    for label in host.split("."))
 
 
 def target_in_scope(url: str, allowed: list, denied: list) -> bool:

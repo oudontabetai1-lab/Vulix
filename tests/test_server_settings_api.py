@@ -366,12 +366,23 @@ def test_ipv6_hosts_are_saved_in_the_matching_form(monitor):
     ("127.0.0.1", ["http://[::ffff:127.0.0.1]:9/", "http://127.1/", "http://2130706433/", "http://0x7f000001/",
                    "http://0177.0.0.1/", "http://127.0.0.%31/", "http://\uff11\uff12\uff17.0.0.1/"]),
     ("::1", ["http://[::1%25lo0]/"]),
-    ("internal.example", ["http://internal%2Eexample/", "http://internal\u3002example/"]),
+    ("internal.example", ["http://internal%2Eexample/", "http://internal\u3002example/",
+                          "http://in\u00adternal.example/", "http://in\u200bternal.example/"]),
+    ("xn--wgv71a.example", ["http://\u65e5\u672c.example/"]),
+    ("\u65e5\u672c.example", ["http://xn--wgv71a.example/"]),
 ])
 def test_scope_matching_ignores_how_an_address_is_written(entry, urls):
     for url in urls:
         assert not target_in_scope(url, [], [entry]), url
         assert target_in_scope(url, [entry], []), url
+
+
+@pytest.mark.parametrize("url", [
+    "http://127.0.0.1%20.other.example/", "http://other.example%2F.allowed.example/",
+    "http://999.999.999.999/", "http://[::1%25lo0]x/",
+])
+def test_scope_refuses_hosts_a_browser_cannot_open(url):
+    assert not target_in_scope(url, ["127.0.0.1", "allowed.example"], [])
 
 
 def test_settings_api_is_only_for_serve(tmp_path, monkeypatch):
