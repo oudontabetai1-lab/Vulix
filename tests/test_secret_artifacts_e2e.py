@@ -1,7 +1,8 @@
 """実スキャンの console・成果物・読み取り API に、設定した秘密が残らないこと（``WSCAN_E2E=1`` の opt-in）。
 
 127.0.0.1 の模擬対象・forward proxy・LLM・Webhook へ CLI の ``scan`` を 1 本流し、出力ディレクトリの
-全ファイル（zip は展開）・console・読み取り API を、生とエンコード済みの形で検索する。
+全ファイル（zip は展開）・console・読み取り API・Webhook の本文を、生とエンコード済みの形の
+8 文字以上の部分文字列で検索する（切り詰めた出力に残る断片も落とす）。
 書き出し口が増えて漏れた場合もここで落ちる。秘密はすべてダミー値。
 """
 from __future__ import annotations
@@ -135,9 +136,14 @@ class _Llm(_Handler):
         self._send(200, json.dumps({"choices": [{"message": {"content": "[]"}}]}), "application/json")
 
 
+HOOKED: list[str] = []  # Webhook が受けた本文
+
+
 class _Hook(_Handler):
     def do_POST(self):
-        self._body()
+        body = self._body().decode("utf-8", "replace")
+        if self.path.startswith("/s"):
+            HOOKED.append(body)
         self._send(500, "no")  # 送信失敗の表示にも URL を出さない
 
 
@@ -162,8 +168,10 @@ def _leaks(name: str, text: str) -> list[str]:
                  quote(quote(secret, safe=""), safe="")}
         # 16 進の小文字（``%2f``・``%252f``）。
         forms |= {re.sub("%[0-9A-F]{2}", lambda m: m[0].lower(), form) for form in forms}
-        if any(form in text or form.lower() in text for form in forms):
-            found.append(f"{secret} in {name}")
+        grams = {form[i:i + 8] for form in forms for i in range(len(form) - 7)}
+        hit = next((g for g in sorted(grams) if g in text or g.lower() in text), None)
+        if hit:
+            found.append(f"{secret} in {name}: {hit}")
     return found
 
 
@@ -171,6 +179,7 @@ def test_scan_console_files_and_read_apis_contain_no_configured_secret(tmp_path,
     require_browser()
     target, proxy, llm, hook = ports
     output = tmp_path / "output" / "20261201_000000"
+    HOOKED.clear()
     env = {**os.environ, "WSCAN_STATE_DIR": str(tmp_path / "state"), "WSCAN_NO_AUTO_OPEN": "1",
            "PLAYWRIGHT_HTML_OPEN": "never", "WSCAN_LLM_API_KEY": "dummy-key",
            "DUM_BACKUP_KEY": "DumBackupKey-O5"}
@@ -182,7 +191,7 @@ def test_scan_console_files_and_read_apis_contain_no_configured_secret(tmp_path,
               f"main._CFG.update({config!r}); main.main()")
     scan = subprocess.run([
         sys.executable, "-c", runner, "scan",
-        f"http://op:DumTargetPw-A1@127.0.0.1:{target}/?page=1&token=DumTargetTok-B2&api_key=Dum%2BEnc%2FL2%3D",
+        f"http://op:DumTargetPw-A1@127.0.0.1:{target}/?page=1&view={'v' * 24}&token=DumTargetTok-B2&api_key=Dum%2BEnc%2FL2%3D",
         "--no-monitor", "--headless", "--checks", "xss", "sqli", "--depth", "1", "--max-payloads", "2",
         "--delay", "0", "--llm", "openai_compatible", "--openai-model", "m",
         "--llm-base-url", f"http://lu:DumLlmPw-F6@127.0.0.1:{hook}/v1?ver=DumLlmQ-G7",
@@ -197,7 +206,8 @@ def test_scan_console_files_and_read_apis_contain_no_configured_secret(tmp_path,
     assert json.loads((output / "evidence.json").read_text(encoding="utf-8"))["findings"]
     calls = (output / "llm_calls.jsonl").read_text(encoding="utf-8")
     assert '"connection_id": "backup"' in calls, calls[-2000:]  # 切り替えが実際に起きた
-    leaks = _leaks("console", scan.stdout + scan.stderr)
+    assert HOOKED
+    leaks = _leaks("console", scan.stdout + scan.stderr) + _leaks("webhook", "\n".join(HOOKED))
     for path in sorted(output.rglob("*")):
         if path.is_file():
             leaks += _leaks(path.name, path.read_bytes().decode("utf-8", "replace"))
@@ -234,7 +244,7 @@ def test_resume_with_changed_urls_sends_no_secret_of_another_destination(tmp_pat
            "PLAYWRIGHT_HTML_OPEN": "never", "WSCAN_LLM_API_KEY": "dummy-key"}
     command = [
         sys.executable, str(ROOT / "main.py"), "scan",
-        f"http://op:DumTargetPw-A1@127.0.0.1:{target}/?page=1&token=DumTargetTok-B2",
+        f"http://op:DumTargetPw-A1@127.0.0.1:{target}/?page=1&view={'v' * 24}&token=DumTargetTok-B2",
         "--no-monitor", "--headless", "--checks", "xss", "sqli", "--depth", "1", "--max-payloads", "2",
         "--delay", "0",
     ]
