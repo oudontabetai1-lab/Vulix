@@ -968,7 +968,7 @@ def scan_risk_baseline(cfg: Mapping) -> dict:
     base = {key: cfg.get(key, default) for key, default in _SCAN_BASELINE.items()}
     # 省略時に環境変数の URL を使うので、同じ URL の指定は変更ではない。
     base["openai_base_url"] = llm_endpoint.resolve_instance_base("openai_compatible", base["openai_base_url"])
-    base.update(dict.fromkeys(_AGENT_URLS, _SCAN_BASELINE["ollama_url"]))
+    base.update(dict.fromkeys(_AGENT_URLS, base["ollama_url"]))
     return base
 
 

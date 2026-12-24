@@ -33,6 +33,9 @@ def test_scope_toggles_reach_start_payload(harness, mode, checked):
         if data.get("action") == "start_scan":
             frames.append(data["config"])
 
+    # 基準より緩い側は確認ダイアログが出る（承認して送る）。
+    page.on("dialog", lambda dialog: dialog.accept())
+
     try:
         page.route_web_socket("**/ws", lambda ws: ws.on_message(on_message))
         page.goto(f"{harness.server_url}/app#/setup", wait_until="domcontentloaded")
@@ -54,6 +57,7 @@ def test_scope_toggles_reach_start_payload(harness, mode, checked):
         assert frames, "start_scan was not sent"
         expected = [True, False, False] if checked is None else [checked] * 3
         assert [frames[0][key] for key in _KEYS] == expected
+        assert frames[0].get("confirm") == (["header_scope_enforce"] if checked is False else None)
     finally:
         page.close()
 

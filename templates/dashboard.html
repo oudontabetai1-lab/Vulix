@@ -3037,6 +3037,7 @@ https://example.com/search?q=test" style="width:100%;font-family:monospace;font-
 
 <script src="/ui/evidence-viewer-registry.js"></script>
 <script src="/ui/api-client.js"></script>
+<script src="/ui/confirm-risk.js"></script>
 <script src="/ui/capability-reader.js"></script>
 <script src="/ui/app-shell.js"></script>
 <script src="/ui/scan-presentation.js"></script>
@@ -4503,10 +4504,12 @@ function rerunLastScan() {
   // 再実行も「自分の開始」。新しい nonce を刻んで自分の scan_started を識別する。
   const rerunCfg = JSON.parse(JSON.stringify(state.lastScanConfig));
   delete rerunCfg.requires_credentials;
-  _markOwnScan(rerunCfg);
-  state.ws.send(JSON.stringify({ action: 'start_scan', config: rerunCfg }));
-  setStatus('再巡回を開始しています...', 'running');
-  addEventLog('status', '前回設定で再巡回を開始');
+  VulixConfirmRisk.checkScan(rerunCfg, (confirmed) => {
+    _markOwnScan(confirmed);
+    state.ws.send(JSON.stringify({ action: 'start_scan', config: confirmed }));
+    setStatus('再巡回を開始しています...', 'running');
+    addEventLog('status', '前回設定で再巡回を開始');
+  });
 }
 
 function openManualCrawlAfterScan() {
@@ -4647,12 +4650,14 @@ function submitScanConfig() {
     // ブラウザへのダウンロードは「📤 設定をエクスポート」ボタン押下時のみ。
     // 開始したクライアントはフル config をローカル保持し「再実行」で認証情報を保つ
     // （配信される scan_started は伏字版なので、そこからは復元できないため）。
-    _markOwnScan(config);
-    state.ws.send(JSON.stringify({ action: 'start_scan', config }));
-    // スキャン開始時に非秘匿設定を localStorage へ保存し、リロードで復元する。
-    saveConfigToStorage();
-    document.getElementById('scanConfigOverlay').classList.remove('active');
-    setStatus('スキャン開始リクエスト送信中...', 'running');
+    VulixConfirmRisk.checkScan(config, (confirmed) => {
+      _markOwnScan(confirmed);
+      state.ws.send(JSON.stringify({ action: 'start_scan', config: confirmed }));
+      // スキャン開始時に非秘匿設定を localStorage へ保存し、リロードで復元する。
+      saveConfigToStorage();
+      document.getElementById('scanConfigOverlay').classList.remove('active');
+      setStatus('スキャン開始リクエスト送信中...', 'running');
+    });
   } else {
     alert('WebSocket未接続。ページを再読み込みしてください。');
   }
@@ -4924,11 +4929,13 @@ function submitAgentScan() {
 
   if (state.ws && state.ws.readyState === WebSocket.OPEN) {
     // 再実行のためフル config をローカル保持（配信は伏字版のため）。
-    _markOwnScan(config);
-    state.ws.send(JSON.stringify({ action: 'start_scan', config }));
-    saveConfigToStorage();
-    document.getElementById('scanConfigOverlay').classList.remove('active');
-    setStatus('Agent Browser スキャン開始リクエスト送信中...', 'running');
+    VulixConfirmRisk.checkScan(config, (confirmed) => {
+      _markOwnScan(confirmed);
+      state.ws.send(JSON.stringify({ action: 'start_scan', config: confirmed }));
+      saveConfigToStorage();
+      document.getElementById('scanConfigOverlay').classList.remove('active');
+      setStatus('Agent Browser スキャン開始リクエスト送信中...', 'running');
+    });
   } else {
     alert('WebSocket未接続。ページを再読み込みしてください。');
   }
@@ -7931,11 +7938,13 @@ function submitHybridScan() {
     ...engineFields(),
   };
   // nonce を刻んで自分の scan_started を識別し、フル config をローカル保持する。
-  _markOwnScan(config);
-  state.ws.send(JSON.stringify({ action: 'start_scan', config }));
-  saveConfigToStorage();
-  document.getElementById('scanConfigOverlay').classList.remove('active');
-  setStatus('🔀 ハイブリッドスキャン開始リクエスト送信中...', 'running');
+  VulixConfirmRisk.checkScan(config, (confirmed) => {
+    _markOwnScan(confirmed);
+    state.ws.send(JSON.stringify({ action: 'start_scan', config: confirmed }));
+    saveConfigToStorage();
+    document.getElementById('scanConfigOverlay').classList.remove('active');
+    setStatus('🔀 ハイブリッドスキャン開始リクエスト送信中...', 'running');
+  });
 }
 
 // ─── WAF detected event ─────────────────────────────────────────

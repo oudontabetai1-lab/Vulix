@@ -174,7 +174,7 @@ def test_payload_equivalence_vs_legacy_builder():
     config_agent_body = match_agent.split("const config = {", 1)[1].split("if (state.ws &&", 1)[0].rsplit(";", 1)[0].rstrip()
 
     match_hybrid = re.search(r"function submitHybridScan\([^)]*\) \{.*?^\}", html, re.S | re.M).group()
-    config_hybrid_body = match_hybrid.split("const config = {", 1)[1].split("_markOwnScan(config)", 1)[0].rsplit(";", 1)[0].rstrip()
+    config_hybrid_body = match_hybrid.split("const config = {", 1)[1].split("VulixConfirmRisk.checkScan(config", 1)[0].rsplit(";", 1)[0].rstrip()
 
     script = f"""
 const {{ buildScanPayload }} = require('./templates/ui/setup-module.js');
