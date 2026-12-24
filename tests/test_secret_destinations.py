@@ -57,11 +57,34 @@ def test_configured_target_urls_are_also_destinations():
     assert main.apply_config_secret_fallback({"url": "https://api.example/x"}, defaults)["auth_pass"]
 
 
-def test_login_url_without_configured_url_is_a_new_destination():
+@pytest.mark.parametrize("request_", [
+    {"url": "https://other.example/"},
+    {"url": "https://app.example/"},
+    {"login_url": "https://app.example/login"},
+])
+def test_without_a_configured_destination_nothing_matches(request_):
     defaults = {"auth_user": "dummy-user", "auth_pass": "dummy-login-pass"}
-    assert main.apply_config_secret_fallback({}, defaults)["auth_pass"] == "dummy-login-pass"
-    assert not main.apply_config_secret_fallback(
-        {"login_url": "https://other.example/login"}, defaults).get("auth_pass")
+    resolved = main.apply_config_secret_fallback(request_, defaults)
+    assert not resolved.get("auth_pass") and not resolved.get("auth_user")
+
+
+ROUTED = {**YAML, "proxy": "http://proxy.example:8080", "tls_verify": True, "tls_ca_cert": "ca.pem"}
+
+
+@pytest.mark.parametrize("request_,filled", [
+    ({"tls_verify": True}, True),
+    ({"tls_verify": True, "proxy": "http://proxy.example:8080", "tls_ca_cert": "ca.pem"}, True),
+    ({"tls_verify": True, "proxy": "http://dummy-mask@proxy.example:8080"}, True),  # 伏せた表示の往復
+    ({"tls_verify": True, "proxy": ""}, True),
+    ({"tls_verify": True, "proxy": "http://other.example:8080"}, False),
+    ({"tls_verify": True, "proxy": "other.example:8080"}, False),
+    ({"tls_verify": True, "tls_ca_cert": "other.pem"}, False),
+    ({"tls_verify": False}, False),
+    ({}, False),  # 省略は検証しない指定になる
+])
+def test_login_password_is_not_filled_over_a_changed_route(request_, filled):
+    resolved = main.apply_config_secret_fallback({"url": "https://app.example/", **request_}, ROUTED)
+    assert (resolved.get("auth_pass") == "dummy-login-pass") == filled
 
 
 @pytest.mark.parametrize("request_,filled", [

@@ -425,6 +425,8 @@ Vulix の UI は、当初 `templates/dashboard.html` という単一の大規模
 
 次の表は `tests/test_settings_precedence.py` が 3 つの入口を実際に動かして作り、一致を確認します（手で編集せず `UPDATE_SNAPSHOT=1` を付けて作り直します）。「内蔵」は、設定ファイルに書いた値がその入口では使われないことを表します。
 
+`auth_user` / `auth_pass` は、送り先と通信経路が設定ファイルと同じ要求にだけ補います（6 節）。この表は `browser.tls_verify: true` で作るので、TLS 検証を指定しない「url だけ」の API 要求には補いません。
+
 <!-- precedence:begin -->
 | 設定 | 設定ファイル | 環境変数 | CLI で省略 | `/app` でそのまま開始 | API で url だけ |
 |---|---|---|---|---|---|
@@ -469,8 +471,8 @@ Vulix の UI は、当初 `templates/dashboard.html` という単一の大規模
 | `login_user_field` | `auth.login_user_field` | - | 設定ファイル | 設定ファイル | 内蔵 |
 | `login_pass_field` | `auth.login_pass_field` | - | 設定ファイル | 設定ファイル | 内蔵 |
 | `login_success_indicator` | `auth.login_success_indicator` | - | 設定ファイル | 設定ファイル | 内蔵 |
-| `auth_user` | `auth.auth_user` | - | 設定ファイル | 設定ファイル | 設定ファイル |
-| `auth_pass` | `auth.auth_pass` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `auth_user` | `auth.auth_user` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `auth_pass` | `auth.auth_pass` | - | 設定ファイル | 設定ファイル | 内蔵 |
 | `headers` | `auth.headers_text` | - | 設定ファイル | 設定ファイル | 設定ファイル |
 | `mfa_type` | `auth.mfa_type` | `WSCAN_MFA_TYPE` | 設定ファイル | 設定ファイル | 内蔵 |
 | `mfa_field` | `auth.mfa_field` | `WSCAN_MFA_FIELD` | 設定ファイル | 設定ファイル | 内蔵 |

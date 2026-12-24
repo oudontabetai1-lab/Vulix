@@ -700,23 +700,32 @@ def _origin(url) -> tuple | None:
     return scheme, parts.hostname, port or (80 if scheme == "http" else 443)
 
 
+def _route_unchanged(cfg: dict, defaults: dict) -> bool:
+    """要求が通信の経路を変えていないか（proxy の指定、TLS 検証の緩和、CA の追加）。"""
+    proxy, configured = cfg.get("proxy"), defaults.get("proxy")
+    if proxy and proxy != configured and (_origin(proxy) is None or _origin(proxy) != _origin(configured)):
+        return False
+    # 要求の省略は検証しない指定になるので、緩和に含める。
+    if defaults.get("tls_verify") and not cfg.get("tls_verify"):
+        return False
+    return not cfg.get("tls_ca_cert") or cfg.get("tls_ca_cert") == defaults.get("tls_ca_cert")
+
+
 def _login_destination_matches(cfg: dict, defaults: dict) -> bool:
     """要求の送り先がすべて、設定ファイルが指す送り先（login_url と target_urls）に含まれるか。
 
     ブラウザはログインだけでなく対象のフォームにもパスワードを入力するので、対象 URL も比べる。
+    設定ファイルに送り先が無ければ、どの URL とも一致しない。
     """
-    login_url = cfg.get("login_url")
     configured_urls = [defaults.get("login_url"), *(defaults.get("target_urls") or [])]
-    if not any(configured_urls):
-        # 設定ファイルに送り先が無い。要求が login_url を指定したら別の送り先とみなす。
-        return not login_url
     configured = {_origin(u) for u in configured_urls if u} - {None}
     targets = cfg.get("target_urls") or []
     if isinstance(targets, str):
         targets = targets.replace(",", "\n").split()
     elif not isinstance(targets, (list, tuple)):
         return False
-    return all(_origin(u) in configured for u in (login_url, cfg.get("url"), *targets) if u)
+    return _route_unchanged(cfg, defaults) and all(
+        _origin(u) in configured for u in (cfg.get("login_url"), cfg.get("url"), *targets) if u)
 
 
 def _secret_destination_matches(key: str, cfg: dict, defaults: dict) -> bool:
