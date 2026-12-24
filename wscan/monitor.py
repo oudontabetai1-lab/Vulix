@@ -2015,6 +2015,7 @@ class MonitorServer:
             server = self.risk_baseline
             server_base = server.get("openai_base_url") or ""
             cfg["openai_base_url"] = server_base
+            cfg["ollama_url"] = server.get("ollama_url") or "http://localhost:11434"
             for key in ("llm_send_policy", "allow_external_llm", "allowed_llm_endpoints"):
                 cfg.pop(key, None)
                 if key in server:

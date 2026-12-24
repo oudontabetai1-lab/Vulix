@@ -315,6 +315,12 @@ def test_auto_config_takes_the_send_policy_from_the_server_only(monkeypatch, key
     assert (list(value) if isinstance(pinned, list) else value) == pinned
 
 
+def test_auto_config_takes_the_ollama_url_from_the_config_file(monkeypatch):
+    gen = _capture_auto_config(monkeypatch, {"provider": "ollama", "ollama_url": "http://127.0.0.1:9"}, {},
+                               {"provider": "ollama", "ollama_url": "http://127.0.0.1:10"})
+    assert gen.ollama_url == "http://127.0.0.1:9"
+
+
 def test_auto_config_takes_connections_from_the_server_only(monkeypatch):
     connection = {"id": "default", "provider": "openai_compatible", "base_url": EXTERNAL,
                   "api_key_env": "DUMMY_KEY_ENV"}
