@@ -635,12 +635,20 @@ def test_key_destination(provider, base, configured, env, allowed):
 
 
 @pytest.mark.parametrize("base,key", [(CONFIGURED, "dummy-key"), (ELSEWHERE, llm_endpoint.NO_API_KEY)])
-def test_serve_attaches_the_env_key_only_to_configured_base_urls(env_key, base, key):
+def test_serve_attaches_the_env_key_only_to_configured_base_urls(env_key, monkeypatch, base, key):
+    # browser_use と openai は Agent 用の任意の依存で、必須 CI には入らない。
+    # Agent 経路の鍵の確認を残すため、受け取った引数を持つだけの代役を使う。
+    browser_llm = types.ModuleType("browser_use.llm")
+    browser_llm.ChatOpenAI = types.SimpleNamespace
+    openai = types.ModuleType("openai")
+    openai.DefaultAsyncHttpxClient = types.SimpleNamespace
+    for module in (types.ModuleType("browser_use"), browser_llm, openai):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
     # 通常・Hybrid の Phase 2・定期実行・triage はすべて PayloadGenerator を通る。
     assert PayloadGenerator(provider="openai_compatible", openai_base_url=base).openai_api_key == key
     # Agent と Hybrid の Phase 1。
     llm = _build_llm("openai_compatible", "dummy-model", base_url=base)
-    assert llm.api_key == key
+    assert (llm.api_key, llm.base_url) == (key, base)
 
 
 def test_config_file_connections_and_the_cli_keep_the_env_key(env_key, monkeypatch):
