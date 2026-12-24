@@ -506,7 +506,7 @@ openai_model | llm.openai_model | |
 openai_base_url | llm.openai_base_url | WSCAN_LLM_BASE_URL OPENAI_BASE_URL |
 gemini_model | llm.gemini_model | |
 claude_model | llm.claude_model | |
-llm_send_policy | llm.send_policy | |
+llm_send_policy | llm.send_policy | WSCAN_LLM_SEND_POLICY |
 allow_external_llm | llm.allow_external_llm | |
 allowed_llm_endpoints | llm.allowed_endpoints | |
 role_models | llm.models | | planner_model payload_model adaptive_model triage_model report_model

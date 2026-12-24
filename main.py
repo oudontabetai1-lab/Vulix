@@ -189,7 +189,8 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
     cfg["llm_timeout_seconds"]     = _cfg_timeout(l.get("timeout_seconds"), 30.0)
     cfg["llm_stream_timeout_seconds"] = _cfg_timeout(l.get("stream_timeout_seconds"), 90.0)
     cfg["llm_max_retries"]         = int(l.get("max_retries", 2))
-    cfg["llm_send_policy"]         = str(l.get("send_policy", "local_only") or "local_only")
+    cfg["llm_send_policy"]         = (_llm_privacy.env_send_policy()
+                                      or str(l.get("send_policy", "local_only") or "local_only"))
     cfg["allow_external_llm"]      = _llm_privacy.strict_true(l.get("allow_external_llm", False))
     # 不正な型の allowed_endpoints は番兵で全送信先を止める（黙って空＝制限なしにしない）
     cfg["allowed_llm_endpoints"]   = list(_llm_privacy.normalize_allowed_endpoints(l.get("allowed_endpoints", [])))
@@ -5207,6 +5208,10 @@ def main():
     configure_console()
     _install_sigterm_sasori_cleanup()
     args = parse_args()
+    fixed = os.environ.get(_llm_privacy.SEND_POLICY_ENV, "").strip()
+    if fixed and fixed not in _llm_privacy.VALID_SEND_POLICIES:
+        print(f"警告: {_llm_privacy.SEND_POLICY_ENV} の値が不正なため、LLM へ送りません（disabled）。"
+              f"指定できる値: {' / '.join(_llm_privacy.VALID_SEND_POLICIES)}", file=sys.stderr)
     try:
         # スキャン後の表示（終了理由など）も含め、コマンド全体で設定 URL の秘密を伏せる。
         with _cli_mask_scope(args):

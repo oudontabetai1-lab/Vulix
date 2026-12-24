@@ -1846,7 +1846,8 @@ class MonitorServer:
                 values = {key: lock["value"] for key, lock in locks.items()}
                 payload.update(values)
                 # 旧画面はスイッチを toggles で扱う。共有の既定値を壊さないようコピーへ反映する。
-                payload["toggles"] = {**(payload.get("toggles") or {}), **values}
+                payload["toggles"] = {**(payload.get("toggles") or {}),
+                                      **{k: v for k, v in values.items() if isinstance(v, bool)}}
             # 入力欄は追加分だけ。設定ファイルの分は locked_exclusions で示す。
             payload.update({key: "" for key, lines in (payload.get("locked_exclusions") or {}).items() if lines})
             # default_scan_cfg はサーバー内で実値を使うため、応答でだけ URL の資格情報を伏せる。

@@ -142,6 +142,18 @@ _FORBIDDEN_ACTION_NAMES = frozenset({
 })
 
 
+# 運用者が送信ポリシーを固定する環境変数。
+SEND_POLICY_ENV = "WSCAN_LLM_SEND_POLICY"
+
+
+def env_send_policy(environ: Mapping[str, str] | None = None) -> str | None:
+    """環境変数で固定した送信ポリシー。未指定は None、不正な値は disabled（送らない）。"""
+    value = str((os.environ if environ is None else environ).get(SEND_POLICY_ENV, "")).strip()
+    if not value:
+        return None
+    return value if value in VALID_SEND_POLICIES else "disabled"
+
+
 # ── データ構造 ───────────────────────────────────────────────────────────
 
 @dataclass(frozen=True)
@@ -151,6 +163,12 @@ class LLMPrivacyPolicy:
     send_policy: str = "local_only"
     allow_external_llm: bool | None = False
     allowed_endpoints: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        # 環境変数の固定は、どの入口で作った方針よりも優先する。
+        fixed = env_send_policy()
+        if fixed:
+            object.__setattr__(self, "send_policy", fixed)
 
     def to_dict(self) -> dict[str, Any]:
         return {

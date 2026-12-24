@@ -464,8 +464,8 @@ class MFAConfig:
         # プロバイダへは切り替えない（指定した側が選んだ送り先へ、別の秘密のコードを入れないため）。
         given = any(ov.get(name) for name in ("totp_uri", "totp_secret", "totp_qr"))
 
-        def _source(name: str) -> str:
-            return str(ov.get(name) or "") if given else _s(f"WSCAN_MFA_{name.upper()}", "")
+        def _source(env_name: str) -> str:
+            return str(ov.get(_short(env_name)) or "") if given else _s(env_name, "")
 
         cfg = cls(
             type=mtype,
@@ -479,9 +479,9 @@ class MFAConfig:
             totp_label=_s("WSCAN_MFA_TOTP_LABEL", ""),
             totp_label_arg=_s("WSCAN_MFA_TOTP_LABEL_ARG", "account_label")
             or "account_label",
-            totp_secret=_source("totp_secret"),
-            totp_uri=_source("totp_uri"),
-            totp_qr=_source("totp_qr"),
+            totp_secret=_source("WSCAN_MFA_TOTP_SECRET"),
+            totp_uri=_source("WSCAN_MFA_TOTP_URI"),
+            totp_qr=_source("WSCAN_MFA_TOTP_QR"),
             totp_digits=_i("WSCAN_MFA_TOTP_DIGITS", 6),
             totp_period=_i("WSCAN_MFA_TOTP_PERIOD", 30),
             totp_algorithm=(_s("WSCAN_MFA_TOTP_ALGORITHM", "SHA1") or "SHA1").upper(),
