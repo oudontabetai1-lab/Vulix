@@ -110,19 +110,21 @@ def test_later_requests_on_a_connection_must_authenticate_too():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("challenge, notes", [
-    (b'Proxy-Authenticate: Basic realm="t"\r\n', ["proxy_error:auth_rejected"]),
-    (b'proxy-authenticate: Digest realm="t"\r\n', ["proxy_error:auth_scheme_unsupported"]),
-    (b"", []),
+@pytest.mark.parametrize("challenge, kept, notes", [
+    (b'Proxy-Authenticate: Basic realm="t"\r\n', True, ["proxy_error:auth_rejected"]),
+    (b'proxy-authenticate: Digest realm="t"\r\n', False, ["proxy_error:auth_scheme_unsupported"]),
+    (b'Proxy-Authenticate: Basic realm="t"\r\nProxy-Authenticate: Negotiate\r\n', False,
+     ["proxy_error:auth_rejected"]),
+    (b"", True, []),
 ])
-def test_plain_http_407_is_forwarded_without_the_proxy_challenge(challenge, notes):
+def test_plain_http_407_is_forwarded_and_keeps_only_a_basic_challenge(challenge, kept, notes):
     head, rest = b"HTTP/1.1 407 X\r\n", b"Content-Length: 4\r\n\r\nbodyHTTP/1.1 200 X\r\nContent-Length: 2\r\n\r\nok"
 
     async def run():
         seen, writer = [], Sink()
         relay = ProxyRelay(PROXY, on_error=seen.append)
         await relay._responses(_reader(head + challenge + rest), writer, deque([b"GET", b"GET"]))
-        assert writer.data == head + rest
+        assert writer.data == head + (challenge if kept else b"") + rest
         assert seen == notes
 
     asyncio.run(run())

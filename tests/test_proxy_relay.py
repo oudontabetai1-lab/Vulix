@@ -36,6 +36,7 @@ class Lab:
 
     def __init__(self, *, challenge='Basic realm="p"', proxy_ssl=None):
         self.challenge = challenge
+        self.reject_once = False  # 正しい認証を一度だけ 407 で拒む
         self.proxy_ssl = proxy_ssl
         self.target_seen = []   # (path, headers)
         self.proxy_seen = []    # (method, url, headers)
@@ -101,7 +102,10 @@ class Lab:
             start, headers = await _head(reader)
             method, url, _ = start.split(" ")
             self.proxy_seen.append((method, url, headers))
-            if dict(headers).get("proxy-authorization") != UPSTREAM_AUTH:
+            authorized = dict(headers).get("proxy-authorization") == UPSTREAM_AUTH
+            if authorized and self.reject_once:
+                authorized = self.reject_once = False
+            if not authorized:
                 writer.write(_response(407, b"407", f"Proxy-Authenticate: {self.challenge}"))
                 await writer.drain()
                 return
@@ -333,7 +337,7 @@ def test_relay_passes_chunked_responses_tunnels_and_truncation():
     ('Digest realm="p", nonce="n"', "auth_scheme_unsupported"),
     ("NTLM", "auth_scheme_unsupported"),
 ])
-def test_upstream_407_is_reported_and_its_challenge_is_not_shown_to_the_browser(challenge, code, capsys):
+def test_upstream_407_is_reported_and_only_basic_is_left_for_the_browser(challenge, code, capsys):
     async def run():
         async with Lab(challenge=challenge) as lab:
             notes = []
@@ -343,7 +347,7 @@ def test_upstream_407_is_reported_and_its_challenge_is_not_shown_to_the_browser(
                 plain = await _ask(
                     relay, f"GET http://127.0.0.1:{lab.http}/ HTTP/1.1\r\n{_auth(relay)}\r\n".encode())
                 assert plain.startswith(b"HTTP/1.1 407") and plain.endswith(b"407")
-                assert b"proxy-authenticate" not in plain.lower()
+                assert (b"proxy-authenticate" in plain.lower()) == challenge.startswith("Basic")
                 assert await _ask(
                     relay, f"CONNECT 127.0.0.1:1 HTTP/1.1\r\n{_auth(relay)}\r\n".encode()) == b""
             finally:
@@ -395,6 +399,37 @@ def test_close_ends_open_connections():
     asyncio.run(run())
 
 
+def test_browser_recovers_from_one_407_and_gives_up_on_a_wrong_password():
+    from wscan.browser import BrowserManager
+
+    async def run():
+        async with Lab() as lab:
+            base = f"http://127.0.0.1:{lab.http}"
+            browser = BrowserManager(headless=True, timeout=10, proxy=lab.proxy, target_url=base)
+            await browser.init()
+            try:
+                assert (await browser.page.goto(base + "/")).status == 200
+                lab.reject_once = True
+                assert (await browser.page.goto(base + "/again")).status == 200
+                assert not lab.reject_once
+            finally:
+                await browser.close()
+            wrong = BrowserManager(headless=True, timeout=10, target_url=base,
+                                   proxy=f"http://{USER}:wrong-pass-value@127.0.0.1:{lab.proxy_port}")
+            await wrong.init()
+            try:
+                for path in ("/first", "/second"):
+                    lab.proxy_seen.clear()
+                    assert (await wrong.page.goto(base + path)).status == 407
+                    await asyncio.sleep(0.5)  # 再送が続かないこと
+                    assert 1 <= len(lab.proxy_seen) <= 2
+            finally:
+                await wrong.close()
+            assert lab.leaked() == []
+
+    asyncio.run(asyncio.wait_for(run(), 60))
+
+
 def test_browser_never_sends_proxy_credentials_to_targets(tmp_path):
     """実ブラウザ。ページ遷移・fetch・context.request・popup・iframe・WebSocket・別 context・手動巡回。"""
     from wscan.browser import BrowserManager
@@ -443,6 +478,8 @@ def test_browser_never_sends_proxy_credentials_to_targets(tmp_path):
                 assert (await browser.page.goto(http + "/target407")).status == 407
                 assert await browser.page.evaluate("window.ran") == 1
                 assert notes == ["proxy_error:auth_rejected"]
+                # Basic の要求にはブラウザが一度だけ答え直す（main と同じ 2 回）。
+                assert sum(path == "/target407" for path, _ in lab.target_seen) == 2
             finally:
                 await browser.close()
             assert browser._proxy_relay is None

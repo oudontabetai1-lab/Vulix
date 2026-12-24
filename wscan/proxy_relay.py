@@ -257,10 +257,12 @@ class ProxyRelay:
         while head := await _read_head(up_reader):
             parts = head[0].split(None, 2)
             status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
-            if status == 407 and _values(head, b"proxy-authenticate"):
-                # 平文 HTTP の 407 は対象も返せる。認証を促す行だけ外し、応答は最後まで通す。
+            if status == 407 and (challenges := _values(head, b"proxy-authenticate")):
+                # 平文 HTTP の 407 は対象も返せるので、応答は最後まで通す。Basic はブラウザが中継の
+                # 資格情報で答え直せるので残す（一度きりの 407 から回復する）。他の方式を含むときは外す。
                 self._rejected(head, "上流 proxy（または対象）")
-                head = _without(head, b"proxy-authenticate")
+                if any(not value.lower().startswith(b"basic") for value in challenges):
+                    head = _without(head, b"proxy-authenticate")
             await _send(writer, b"".join(head))
             # ponytail: 平文 HTTP の Upgrade は中継しない（ブラウザの WebSocket は CONNECT を使う）。
             if status == 101:

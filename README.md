@@ -1331,7 +1331,8 @@ OpenAPI 2.0/3.x、Swagger JSON/YAML、Postman Collection から URL、共通ヘ�
 通常・Hybrid のブラウザは、認証付きの `--proxy` を手元（`127.0.0.1`）の中継を通して使います。上流プロキシのユーザー名とパスワードはブラウザへ渡さないため、検査対象の認証要求（401）へ送られることはありません。ブラウザに渡すのは実行ごとの使い捨ての資格情報で、401 を返す対象にはこの値が届くことがありますが、手元の中継以外では使えず、実行が終わると無効です。
 
 - 対応する認証は Basic だけです。Digest / NTLM だけを受け付けるプロキシは使えません（console とレポートの observability に `proxy_error:auth_scheme_unsupported` が出ます。資格情報の誤りは `proxy_error:auth_rejected`）。平文 HTTP の 407 は応答画面がそのまま出るため、対象自身が `Proxy-Authenticate` 付きの 407 を返しても同じ note が出ます。
-- `https://` のプロキシは証明書を検証します。`scan` では社内 CA を `--tls-ca-cert` で指定できます（`proxy_error:tls_verification_failed`）。`--tls-verify` の有無にかかわらず検証します。
+- `https://` のプロキシは証明書を検証します。ブラウザの接続は `scan` の `--tls-ca-cert` の CA で検証します（`proxy_error:tls_verification_failed`）。`--tls-verify` の有無にかかわらず検証します。
+- httpx で直接送る検査は、プロキシの証明書の検証に `--tls-ca-cert` を使いません。社内 CA は環境変数 `SSL_CERT_FILE` にも指定してください。`SSL_CERT_FILE` は既定の CA を置き換える（中継や LLM API などの HTTPS 接続に効く）ため、必要な公開 CA も含むファイルにします。
 - `--tls-ca-cert` は `scan` だけの指定で、`triage` / `record` / 手動巡回は OS と Python の既定の CA を使います。中継は Python の既定の CA を使うため、OS の証明書ストアにだけ入れた社内 CA は使えないことがあります。
 
 ### ログイン後の画面を検査できない
