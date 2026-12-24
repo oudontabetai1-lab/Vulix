@@ -198,13 +198,13 @@ def resolve_oob_config(
 
 
 # ── 接続テスト ────────────────────────────────────────────────────────────
-def _test_imap_connection(cfg: OOBEmailConfig, timeout: float = 10.0) -> dict:
+def _test_imap_connection(cfg: OOBEmailConfig, timeout: float = 10.0, ssl_context=None) -> dict:
     _validate_connection_fields(cfg)
     stage = "connect"
     conn = None
     try:
         if cfg.use_ssl:
-            conn = imaplib.IMAP4_SSL(cfg.host, cfg.effective_port, timeout=timeout)
+            conn = imaplib.IMAP4_SSL(cfg.host, cfg.effective_port, ssl_context=ssl_context, timeout=timeout)
         else:
             conn = imaplib.IMAP4(cfg.host, cfg.effective_port, timeout=timeout)
 
@@ -356,10 +356,11 @@ def _test_pop3_connection(cfg: OOBEmailConfig, timeout: float = 10.0) -> dict:
                 pass
 
 
-def test_oob_connection(config: OOBEmailConfig, timeout: float = 10.0) -> dict:
+def test_oob_connection(config: OOBEmailConfig, timeout: float = 10.0, ssl_context=None) -> dict:
     """OOB メール受信サーバーへの接続・認証・一覧テストを実行する（読み取り専用）。
 
     機微情報（パスワード）やサーバーの生のエラー文字列は返却値・ログに含めない。
+    ``ssl_context`` は IMAP の TLS 接続にだけ使う。
     """
     if not config.configured:
         return {
@@ -371,7 +372,7 @@ def test_oob_connection(config: OOBEmailConfig, timeout: float = 10.0) -> dict:
     _validate_connection_fields(config)
     if config.protocol == "pop3":
         return _test_pop3_connection(config, timeout=timeout)
-    return _test_imap_connection(config, timeout=timeout)
+    return _test_imap_connection(config, timeout=timeout, ssl_context=ssl_context)
 
 
 # ── 受信メール表現 ────────────────────────────────────────────────────────

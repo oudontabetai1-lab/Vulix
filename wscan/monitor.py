@@ -14,6 +14,7 @@ import re
 import secrets
 import shutil
 import tempfile
+import ssl
 import time
 import threading
 import uuid
@@ -1739,7 +1740,9 @@ class MonitorServer:
                 "use_ssl": str(values.get("ssl", True)).strip().lower() not in ("false", "0", "no", "off"),
             })
             try:
-                result = await asyncio.to_thread(test_oob_connection, config, 10.0)
+                # パスワードを送るので、受信サーバーの証明書を検証する。
+                result = await asyncio.to_thread(
+                    test_oob_connection, config, 10.0, ssl.create_default_context())
             except OOBEmailValidationError:
                 result = {"ok": False, "message": "設定に制御文字が含まれています。"}
             self._audit("mfa_email_settings_test", self._client_ip(request), f"ok={result['ok']}")

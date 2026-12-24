@@ -1,6 +1,7 @@
 """保存した秘密・設定ファイルの秘密は、同じ送り先へだけ使う。"""
 import asyncio
 import json
+import ssl
 
 import pytest
 from fastapi.testclient import TestClient
@@ -205,7 +206,8 @@ def mail_client(tmp_path, monkeypatch):
             monkeypatch.delenv(name)
     tried = []
     monkeypatch.setattr(oob, "test_oob_connection",
-                        lambda config, timeout=10.0: tried.append(config) or {"ok": True, "message": "ok"})
+                        lambda config, timeout=10.0, ssl_context=None:
+                        tried.append((config, ssl_context)) or {"ok": True, "message": "ok"})
     monitor = monitor_mod.MonitorServer(port=0)
     with TestClient(monitor.app, base_url="http://127.0.0.1") as test_client:
         yield test_client, monitor, tried
@@ -234,8 +236,10 @@ def test_mail_settings_save_test_delete_without_exposing_the_password(mail_clien
     # 本文の宛先は使わない。
     result = client.post(url + "/test", json={"host": "other.example"})
     assert result.json()["ok"] and "dummy-saved-pass" not in result.text
-    assert (tried[0].host, tried[0].username, tried[0].password) == (
+    config, context = tried[0]
+    assert (config.host, config.username, config.password) == (
         "imap.saved", "box@mail.example", "dummy-saved-pass")
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
     audit = (tmp_path / "management_audit.jsonl").read_text()
     assert "mfa_email_settings_test" in audit and "dummy-saved-pass" not in audit
 
