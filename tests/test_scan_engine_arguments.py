@@ -21,7 +21,9 @@ from tests.ui_harness import find_free_port, require_browser
 from wscan import output_masks
 from wscan.batch_runner import BatchRunner, BatchTarget
 from wscan.capability_manifest import get_default_checks
-from wscan.settings_schema import merge_exclusions
+from wscan.engine import ScanEngine
+from wscan.llm_privacy import prepare_llm_egress
+from wscan.settings_schema import engine_args_from_request, merge_exclusions
 
 SNAPSHOT = Path(__file__).parent / "fixtures" / "scan_engine_arguments.json"
 TARGET = "http://fixture.test/"
@@ -197,6 +199,29 @@ def test_yaml_exclusions_apply_at_every_entry_and_never_replace_requested_ones(t
 def test_merge_exclusions_only_reduces_targets(request_value, expected):
     merged = merge_exclusions(request_value, {"exclude_urls": ["/logout"]})
     assert merged["exclude_urls"] == expected
+
+
+def test_configured_ollama_url_reaches_the_engine_and_the_send_decision(tmp_path, monkeypatch):
+    captured = _isolate(monkeypatch, tmp_path)
+    remote = "http://ollama.invalid:11434"
+    main._CFG.update(ollama_url=remote)
+
+    monkeypatch.setattr(sys, "argv", ["main.py", "scan", TARGET, "--no-monitor", "--llm", "none"])
+    asyncio.run(main.run_scan(main.parse_args()))
+    asyncio.run(BatchRunner(targets=[], output_base=tmp_path / "batch")._run_one(BatchTarget(url=TARGET)))
+
+    assert [c["ollama_url"] for c in captured] == [remote, remote]
+    assert engine_args_from_request({}, main._CFG)["ollama_url"] == remote
+    assert engine_args_from_request({"ollama_url": "http://127.0.0.1:1"}, main._CFG)["ollama_url"] == "http://127.0.0.1:1"
+
+
+@pytest.mark.parametrize("url, allowed", [("http://127.0.0.1:11434", True), ("http://ollama.invalid:11434", False)])
+def test_send_decision_judges_the_configured_ollama_destination(tmp_path, url, allowed):
+    engine = ScanEngine(TARGET, llm_provider="ollama", ollama_url=url,
+                        llm_send_policy="local_only", output_dir=str(tmp_path))
+
+    assert engine.payload_gen.ollama_url == url
+    assert prepare_llm_egress(engine.payload_gen, "prompt").allowed is allowed
 
 
 def test_secrets_in_configured_exclusions_are_masked_at_every_outer_layer(tmp_path, monkeypatch):

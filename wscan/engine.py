@@ -1012,6 +1012,7 @@ class ScanEngine:
         headless: bool = False,
         llm_provider: str = "ollama",
         ollama_model: str = "llama3",
+        ollama_url: str = "http://localhost:11434",
         openai_model: str = "gpt-4o-mini",
         gemini_model: str = "gemini-2.0-flash",
         claude_model: str = "claude-haiku-4-5-20251001",
@@ -1644,6 +1645,7 @@ class ScanEngine:
         self.payload_gen = PayloadGenerator(
             provider=llm_provider,
             ollama_model=ollama_model,
+            ollama_url=ollama_url,
             openai_model=openai_model,
             gemini_model=gemini_model,
             claude_model=claude_model,

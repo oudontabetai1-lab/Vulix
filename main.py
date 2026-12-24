@@ -1312,6 +1312,8 @@ Examples:
         "scan", aliases=["replay"],
         help="Run a security scan（別名 replay: 記録した flow/HAR を --flows/--har で再生）",
     )
+    # --ollama-url の引数は無い。送信先は設定ファイル（llm.ollama_url）に従う。
+    scan.set_defaults(ollama_url=_CFG.get("ollama_url", "http://localhost:11434"))
     scan.add_argument(
         "--report-lang", choices=("ja", "en"), default=_CFG.get("report_lang", "ja"),
         help="HTML/SARIF レポートの言語 (既定: ja)",
@@ -2242,6 +2244,7 @@ Examples:
         "triage",
         help="Fast vulnerability assessment: crawl and analyse page structure without sending payloads",
     )
+    triage.set_defaults(ollama_url=_CFG.get("ollama_url", "http://localhost:11434"))
     triage.add_argument("url", help="Target URL")
     _add_llm_policy_args(triage)
     triage.add_argument(

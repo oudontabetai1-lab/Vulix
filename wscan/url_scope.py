@@ -715,7 +715,7 @@ CONFIG_REDACTED = "__redacted__"
 # 書き出し形式の ``<redacted>`` が送られてきた場合も、実値としては使わない。
 _RE_CONFIG_MARK = re.compile(r"__redacted\d*__|<redacted>")
 # フォーム既定値（``/api/config/defaults``）に載る URL 型の設定キー。
-CONFIG_URL_KEYS = ("proxy", "login_url", "openai_base_url", "target_urls",
+CONFIG_URL_KEYS = ("proxy", "login_url", "openai_base_url", "ollama_url", "target_urls",
                    "access_urls", "exclude_urls", "allowed_llm_endpoints")
 _RE_CONFIG_URL = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*://|//)?([^/?#]*)([^?#]*)(.*)$", re.DOTALL)
 _RE_HOST_PORT = re.compile(r"^(?:\[[^\]]*\]|[^:\[\]]*)(?::\d*)?$")

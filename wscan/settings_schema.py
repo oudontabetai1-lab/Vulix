@@ -362,6 +362,7 @@ for _name in ("ollama_model", "openai_model", "gemini_model", "claude_model", "r
               "llm_send_policy", "allow_external_llm", "allowed_llm_endpoints"):
     _wire(_name, _name, _name)
 _wire("openai_base_url", "openai_base_url", "llm_base_url")
+_wire("ollama_url", "ollama_url", "ollama_url", default="http://localhost:11434", form=False)
 _wire("llm_timeout_seconds", "llm_timeout_seconds", "llm_timeout")
 _wire("llm_stream_timeout_seconds", "llm_stream_timeout_seconds", "llm_stream_timeout")
 _wire("llm_max_retries", "llm_max_retries")
@@ -682,6 +683,7 @@ _API_FROM_YAML = frozenset({
     "report_lang", "llm_send_policy", "allow_external_llm", "allowed_llm_endpoints", "state_profile",
     "header_scope_enforce", "llm_concurrency", "toggles.auto_spa_crawl", "toggles.passive_observation",
     "toggles.sasori_crawl", "toggles.sasori_required", "toggles.allow_state_changing_probes",
+    "ollama_url",
 })
 # 要求の値を変換せずに渡すもの。mfa_type は "" が「画面で無効を選んだ」で、省略(None)だけ env に任せる。
 _API_AS_SENT = frozenset({
