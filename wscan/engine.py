@@ -345,6 +345,23 @@ def _coerce_header_scope_enforce(value, default: bool = True) -> bool:
     return default
 
 
+def env_locked_settings() -> dict:
+    """画面・API の値より強い環境変数の指定。``{設定キー: {"env": 名前, "value": 値}}``。"""
+    value = _coerce_header_scope_enforce(os.environ.get("WSCAN_HEADER_SCOPE_ENFORCE"), default=None)
+    if value is None:
+        return {}
+    return {"header_scope_enforce": {"env": "WSCAN_HEADER_SCOPE_ENFORCE", "value": value}}
+
+
+def env_overridden_settings(request: dict) -> list:
+    """要求の指定が環境変数に負ける項目の一覧（黙って無視せず示すため）。"""
+    return [
+        {"key": key, **lock}
+        for key, lock in env_locked_settings().items()
+        if key in request and _coerce_header_scope_enforce(request[key], lock["value"]) != lock["value"]
+    ]
+
+
 def _coerce_popup_header_intercept(value, default: bool = False) -> bool:
     """DevTools ポートを開く明示 opt-in 値だけを bool 化する。"""
     if isinstance(value, bool):

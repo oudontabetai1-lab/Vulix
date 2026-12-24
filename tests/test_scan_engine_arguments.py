@@ -250,3 +250,38 @@ def test_secrets_in_configured_exclusions_are_masked_at_every_outer_layer(tmp_pa
     assert len(shown) == 2
     assert not [text for text in shown if "dummy-value" in text]
     assert "dummy-value-0002" not in in_cli
+
+
+def test_environment_fixed_setting_is_reported_not_silently_ignored(tmp_path, monkeypatch):
+    require_browser()
+    captured = _isolate(monkeypatch, tmp_path)
+    monkeypatch.setenv("WSCAN_HEADER_SCOPE_ENFORCE", "0")
+    seen = {}
+
+    async def scenario():
+        from playwright.async_api import async_playwright
+
+        async with _serve(monkeypatch) as client:
+            seen["defaults"] = (await client.get("/api/config/defaults")).json()
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(headless=True)
+                page = await browser.new_page()
+                await page.goto(f"{client.base_url}/app#/setup", wait_until="domcontentloaded")
+                await page.locator(".setup-env-lock").wait_for(state="attached")
+                box = page.locator("#cfgHeaderScopeEnforce")
+                seen["screen"] = (await box.is_checked(), await box.is_disabled(),
+                                  await page.locator(".setup-env-lock").text_content())
+                await browser.close()
+            seen["accepted"] = (await client.post(
+                "/api/v1/scan", json={"config": {"url": TARGET, "header_scope_enforce": True}})).json()
+            await _until(lambda: captured)
+            await _until(lambda: captured[0]["monitor"].event_history)
+
+    asyncio.run(scenario())
+
+    lock = {"env": "WSCAN_HEADER_SCOPE_ENFORCE", "value": False}
+    assert seen["defaults"]["env_locked"] == {"header_scope_enforce": lock}
+    assert seen["defaults"]["header_scope_enforce"] is False
+    assert seen["screen"] == (False, True, "環境変数 WSCAN_HEADER_SCOPE_ENFORCE で固定")
+    assert seen["accepted"]["overridden"] == [{"key": "header_scope_enforce", **lock}]
+    assert "WSCAN_HEADER_SCOPE_ENFORCE" in str(list(captured[0]["monitor"].event_history))

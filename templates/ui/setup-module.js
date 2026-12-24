@@ -2894,6 +2894,21 @@
         });
       };
 
+      // 環境変数で固定されている項目は、実際に使う値を読み取り専用で見せる。
+      const applyEnvLocks = (locks) => {
+        Object.entries(locks || {}).forEach(([key, lock]) => {
+          const control = fieldMap[key];
+          const wrapper = fieldWrappers.find((item) => item.dataset.fieldKey === key);
+          if (!control || !wrapper || control.disabled) return;
+          control.checked = Boolean(lock.value);
+          control.disabled = true;
+          const note = doc.createElement('div');
+          note.className = 'setup-env-lock setup-readiness-desc';
+          note.textContent = isEn() ? `Fixed by ${lock.env}` : `環境変数 ${lock.env} で固定`;
+          wrapper.appendChild(note);
+        });
+      };
+
       const loadEffectiveRoles = async () => {
         try {
           let data = null;
@@ -2904,6 +2919,7 @@
             const resp = await fetch('/api/config/defaults', { credentials: 'same-origin' });
             if (resp && resp.ok) data = await resp.json();
           }
+          applyEnvLocks(data && data.env_locked);
           if (data && Array.isArray(data.llm_effective_roles)) {
             renderRows(data.llm_effective_roles);
           } else {

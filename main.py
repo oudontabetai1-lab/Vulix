@@ -3818,6 +3818,12 @@ async def run_serve(args):
         submitted, cfg = cfg, merge_exclusions(restore_config_urls(cfg, monitor.default_scan_cfg), _CFG)
         monitor.url_masks = restored_url_masks(submitted, cfg)
         args._scan_terminal_status = None
+        from wscan.engine import env_overridden_settings
+        for item in env_overridden_settings(cfg):
+            message = (f"{item['key']} は環境変数 {item['env']} の指定（{str(item['value']).lower()}）を使います。"
+                       "画面・要求の値は使いません。")
+            console.print(f"[yellow]{message}[/yellow]")
+            await monitor.emit_status(message, "warning")
         if not url:
             args._scan_terminal_status = "failed"
             outcome = _print_terminal_outcome(console, "failed", "No target URL provided")
