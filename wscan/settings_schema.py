@@ -412,7 +412,7 @@ for _name in ("agent_jit_context", "agent_experience_memory", "agent_grounding_t
 _wire("concurrency", "concurrency", "concurrency", form=False)
 _wire("max_payloads", "max_payloads", "max_payloads", form=False)
 _wire("toggles.fast_mode", "fast_mode", "fast", form=False)
-_wire("toggles.enable_llm_web_browsing", "enable_llm_web_browsing", "llm_web_browsing", form=False)
+_wire("toggles.enable_llm_web_browsing", "enable_llm_web_browsing", form=False)  # CLI の引数は無い
 _wire("ctf_flag_pattern", "ctf_flag_pattern", "ctf_flag_format", form=False)
 _wire("output_dir", "output_dir", "output", form=False)
 _wire("payloads_file", "payloads_file", "payloads", form=False)
@@ -443,6 +443,232 @@ _wire("llm_concurrency", "llm_concurrency", "llm_concurrency", form=False, defau
 for _name in ("llm_connections", "role_connections", "llm_fallback"):
     _wire(_name, _name, request="", form=False)
 _wire("sasori_dir", "sasori_dir", request="", form=False, default="")
+# 受け口はあるが serve も CLI も渡していない engine の引数。
+for _name in ("payload_evolution", "payload_mutation"):
+    _wire(_name, f"enable_{_name}", request="", cfg="", form=False)
+
+# ── 設定ごとの入口 ──
+# 1 行 = 設定名 | 設定ファイルのパス | 環境変数 | WIRING の dest 以外の CLI 引数。複数は空白区切り、
+# パス末尾の .* は配下すべて。scripts/check_settings_parity.py が実際の入口と照合する。
+_SOURCE_TABLE = """
+url | | | url
+checks | scan.checks features.dom_xss | | all_checks dom_xss
+depth | scan.depth | |
+max_forms | scan.max_forms | |
+timeout | scan.timeout | |
+request_delay | scan.request_delay | |
+navigation_retries | scan.navigation_retries | |
+exclude_fields | scan.exclude_fields | | exclude_file
+exclude_urls | scan.exclude_urls | |
+target_urls | scan.target_urls | | target_urls_file
+access_urls | scan.access_urls | | access_urls_file
+manual_crawl_file | scan.manual_crawl_file | |
+proxy_export_file | scan.proxy_export_file scan.proxy_export | |
+state_profile | scan.state_profile | |
+toggles.allow_state_changing_probes | scan.allow_state_changing_probes | |
+toggles.headless | browser.headless | | no_headless
+proxy | browser.proxy | |
+tls_client_cert | browser.tls_client_cert | |
+tls_client_key | browser.tls_client_key | |
+tls_client_pfx | browser.tls_client_pfx | |
+tls_client_cert_password | browser.tls_client_cert_password | |
+tls_ca_cert | browser.tls_ca_cert | |
+tls_verify | browser.tls_verify | |
+header_scope_enforce | browser.header_scope_enforce | WSCAN_HEADER_SCOPE_ENFORCE |
+popup_header_intercept | browser.popup_header_intercept | WSCAN_POPUP_HEADER_INTERCEPT |
+toggles.sasori_required | browser.sasori_required | |
+sasori_dir | browser.sasori_dir | WSCAN_SASORI_DIR |
+llm | llm.provider | |
+llm_concurrency | llm.concurrency | |
+llm_timeout_seconds | llm.timeout_seconds | |
+llm_stream_timeout_seconds | llm.stream_timeout_seconds | |
+llm_max_retries | llm.max_retries | |
+ollama_model | llm.ollama_model | |
+ollama_url | llm.ollama_url | | ollama_url
+openai_model | llm.openai_model | |
+openai_base_url | llm.openai_base_url | WSCAN_LLM_BASE_URL OPENAI_BASE_URL |
+gemini_model | llm.gemini_model | |
+claude_model | llm.claude_model | |
+llm_send_policy | llm.send_policy | |
+allow_external_llm | llm.allow_external_llm | |
+allowed_llm_endpoints | llm.allowed_endpoints | |
+role_models | llm.models | | planner_model payload_model adaptive_model triage_model report_model
+llm_connections | llm.connections | |
+role_connections | llm.role_connections | |
+llm_fallback | llm.fallback_connections llm.role_fallbacks llm.on_llm_exhausted | |
+llm_runtime | llm.runtime.* | |
+llm_env_model | | WSCAN_LLM_MODEL |
+llm_api_keys | | ANTHROPIC_API_KEY GEMINI_API_KEY OPENAI_API_KEY WSCAN_LLM_API_KEY |
+monitor_enabled | monitor.enabled | | no_monitor
+port | monitor.port | | port
+host | monitor.host | WSCAN_HOST | host
+auth_token | monitor.auth_token | WSCAN_AUTH_TOKEN | auth_token
+insecure | | | insecure
+open_browser | | | open_browser
+retention_days | monitor.retention_days | WSCAN_RETENTION_DAYS |
+retention_max_scans | monitor.retention_max_scans | WSCAN_RETENTION_MAX_SCANS |
+retention_max_bytes | monitor.retention_max_bytes | WSCAN_RETENTION_MAX_BYTES |
+ws_queue_limit | monitor.ws_queue_limit | WSCAN_WS_QUEUE_LIMIT |
+event_history_limit | monitor.event_history_limit | WSCAN_EVENT_HISTORY_LIMIT |
+ws_send_timeout_seconds | monitor.ws_send_timeout_seconds | |
+allowed_target_hosts | monitor.allowed_target_hosts | WSCAN_ALLOWED_HOSTS |
+denied_target_hosts | monitor.denied_target_hosts | WSCAN_DENIED_HOSTS |
+scan_timeout_minutes | monitor.scan_timeout_minutes | WSCAN_SCAN_TIMEOUT_MIN |
+trust_proxy | monitor.trust_proxy | WSCAN_TRUST_PROXY |
+allowed_ws_origins | monitor.allowed_ws_origins | WSCAN_ALLOWED_WS_ORIGINS |
+toggles.use_planner | planner.enabled | |
+toggles.interactive_plan | planner.interactive | |
+login_url | auth.login_url | |
+login_user_field | auth.login_user_field | |
+login_pass_field | auth.login_pass_field | |
+login_success_indicator | auth.login_success_indicator | |
+auth_user | auth.auth_user | |
+auth_pass | auth.auth_pass | |
+bearer | auth.bearer_token | WSCAN_BEARER |
+headers | auth.headers_text | | header_file
+cookies | | | cookie_file
+low_priv_cookies | | | low_priv_cookie_file
+mfa_type | auth.mfa_type | WSCAN_MFA_TYPE |
+mfa_field | auth.mfa_field | WSCAN_MFA_FIELD |
+mfa_selector | auth.mfa_selector | WSCAN_MFA_SELECTOR |
+mfa_email_account | auth.mfa_email_account | WSCAN_MFA_EMAIL_ACCOUNT |
+mfa_email_address | auth.mfa_email_address | WSCAN_MFA_EMAIL_ADDRESS |
+mfa_email_imap_host | auth.mfa_email_imap_host | WSCAN_MFA_EMAIL_IMAP_HOST |
+mfa_email_imap_port | auth.mfa_email_imap_port | WSCAN_MFA_EMAIL_IMAP_PORT |
+mfa_email_imap_user | auth.mfa_email_imap_user | WSCAN_MFA_EMAIL_USER |
+mfa_email_imap_password | auth.mfa_email_imap_password | WSCAN_MFA_EMAIL_IMAP_PASSWORD WSCAN_MFA_EMAIL_PASSWORD |
+mfa_email_imap_ssl | auth.mfa_email_imap_ssl | WSCAN_MFA_EMAIL_IMAP_SSL |
+mfa_totp_uri | auth.mfa_totp_uri | WSCAN_MFA_TOTP_URI |
+mfa_totp_secret | auth.mfa_totp_secret | WSCAN_MFA_TOTP_SECRET WSCAN_TOTP_SECRET | totp_secret
+mfa_totp_qr | auth.mfa_totp_qr | WSCAN_MFA_TOTP_QR |
+mfa_totp_digits | auth.mfa_totp_digits | WSCAN_MFA_TOTP_DIGITS |
+mfa_totp_period | auth.mfa_totp_period | WSCAN_MFA_TOTP_PERIOD |
+mfa_totp_algorithm | auth.mfa_totp_algorithm | WSCAN_MFA_TOTP_ALGORITHM |
+mfa_code_length | | WSCAN_MFA_CODE_LENGTH |
+mfa_code_regex | | WSCAN_MFA_CODE_REGEX |
+mfa_email_timeout | | WSCAN_MFA_EMAIL_TIMEOUT |
+mfa_email_interval | | WSCAN_MFA_EMAIL_INTERVAL |
+mfa_email_page_size | | WSCAN_MFA_EMAIL_PAGE_SIZE |
+mfa_totp_command | | WSCAN_MFA_TOTP_COMMAND |
+mfa_totp_args | | WSCAN_MFA_TOTP_ARGS |
+mfa_totp_tool | | WSCAN_MFA_TOTP_TOOL |
+mfa_totp_label | | WSCAN_MFA_TOTP_LABEL |
+mfa_totp_label_arg | | WSCAN_MFA_TOTP_LABEL_ARG |
+mfa_email_command | | WSCAN_MFA_EMAIL_COMMAND |
+mfa_email_args | | WSCAN_MFA_EMAIL_ARGS |
+mfa_email_server_env | | WSCAN_MFA_EMAIL_SERVER_ENV |
+mfa_email_list_tool | | WSCAN_MFA_EMAIL_LIST_TOOL |
+mfa_email_content_tool | | WSCAN_MFA_EMAIL_CONTENT_TOOL |
+mfa_email_list_args | | WSCAN_MFA_EMAIL_LIST_ARGS |
+mfa_email_content_args | | WSCAN_MFA_EMAIL_CONTENT_ARGS |
+oob_domain | | WSCAN_OOB_DOMAIN |
+oob_host | | WSCAN_OOB_HOST |
+oob_mailbox | | WSCAN_OOB_MAILBOX |
+oob_password | | WSCAN_OOB_PASSWORD |
+oob_port | | WSCAN_OOB_PORT |
+oob_protocol | | WSCAN_OOB_PROTOCOL |
+oob_use_ssl | | WSCAN_OOB_SSL |
+oob_username | | WSCAN_OOB_USERNAME |
+assessment_memory | assessment_memory.* | |
+toggles.enable_ai_analysis | features.ai_analysis | |
+toggles.enable_waf_detection | features.waf_detection | |
+toggles.enable_payload_learning | features.payload_learning | |
+payload_evolution | features.payload_evolution | |
+payload_mutation | features.payload_mutation | |
+token_lifecycle_manager | features.token_lifecycle_manager | |
+toggles.community_payloads | features.community_payloads | |
+toggles.enable_sitemap_crawl | features.sitemap_crawl | |
+cvss_scores | features.cvss_scores | |
+toggles.skip_registration | features.skip_registration | |
+toggles.open_report | features.open_report | | no_open_report
+auto_config | features.auto_config | | auto_config description
+toggles.spa_crawl | features.spa_crawl | |
+toggles.auto_spa_crawl | features.auto_spa_crawl | |
+toggles.interactive_crawl_review | features.interactive_crawl_review | |
+toggles.passive_observation | features.passive_observation | |
+toggles.component_intel | features.component_intel | |
+toggles.tls_scan | features.tls_scan | |
+toggles.agent_jit_context | features.agent_jit_context | | agent_jit_context
+toggles.agent_experience_memory | features.agent_experience_memory | | agent_experience_memory
+toggles.agent_grounding_tools | features.agent_grounding_tools | | agent_grounding_tools
+toggles.exploration_only_profile | features.exploration_only_profile | | exploration_only_profile
+toggles.sasori_crawl | features.sasori_crawl | |
+toggles.auto_register | accounts.auto_register | |
+auto_register_count | accounts.auto_register_count | |
+accounts | accounts.list | | accounts_file
+learning_file | learning.file | |
+toggles.ctf_mode | ctf.enabled | |
+ctf_flag_pattern | ctf.flag_pattern | |
+webhook_url | notifications.webhook_url | |
+notify_min_severity | notifications.min_severity | |
+component_intel.eol_base_url | component_intel.eol_base_url | |
+component_intel.osv_base_url | component_intel.osv_base_url | |
+component_intel.nvd_base_url | component_intel.nvd_base_url | |
+component_intel.nvd_enabled | component_intel.nvd_enabled | |
+component_intel.timeout | component_intel.timeout | |
+nvd_api_key | | WSCAN_NVD_API_KEY |
+laya | | WSCAN_LAYA |
+report_lang | output.language | |
+output_dir | output.dir | |
+payloads_file | output.payloads_file | |
+agent_vision | agent_vision | | agent_vision
+agent_runtime_profile | agent_runtime_profile | | agent_runtime_profile
+execution_profile | | | execution_profile
+agent_max_steps | | | max_steps
+agent_model | | | model
+storage_state | | | storage_state
+workspace | workspace.* | |
+preflight | | | preflight preflight_only
+state_dir | | WSCAN_STATE_DIR |
+field_budget | | WSCAN_FIELD_BUDGET |
+profile_output | | WSCAN_PROFILE |
+"""
+SOURCES: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {}
+for _line in _SOURCE_TABLE.strip().splitlines():
+    _key, _yaml, _env, _cli = (part.strip() for part in _line.split("|"))
+    SOURCES[_key] = (tuple(_yaml.split()), tuple(_env.split()), tuple(_cli.split()))
+
+# Settings ページのカードで編集する設定（検査フォームの項目ではない）。
+SETTINGS_PAGE = frozenset({
+    "webhook_url", "notify_min_severity", "retention_days", "retention_max_scans", "retention_max_bytes",
+    "ws_queue_limit", "event_history_limit", "oob_domain", "oob_host", "oob_mailbox", "oob_password",
+    "oob_port", "oob_protocol", "oob_use_ssl", "oob_username",
+})
+
+
+def _not_on_screen(reason, names):
+    return dict.fromkeys(names.split(), reason)
+
+
+# 画面に置かない設定と、その理由。
+NOT_ON_SCREEN: dict[str, str] = {
+    **_not_on_screen("検査フォームに追加予定",
+                     "adaptive_payloads payload_evolution payload_mutation token_lifecycle_manager "
+                     "checkpoint relogin_on_expiry logged_in_marker sarif ollama_url learning_file storage_state"),
+    **_not_on_screen("サーバー設定の画面で提供予定",
+                     "allowed_target_hosts denied_target_hosts allowed_ws_origins trust_proxy "
+                     "scan_timeout_minutes ws_send_timeout_seconds assessment_memory "
+                     "component_intel.eol_base_url component_intel.osv_base_url component_intel.nvd_base_url "
+                     "component_intel.nvd_enabled component_intel.timeout nvd_api_key laya mfa_code_length "
+                     "mfa_code_regex mfa_email_timeout mfa_email_interval mfa_email_page_size"),
+    **_not_on_screen("接続の編集画面で提供予定",
+                     "llm_connections role_connections llm_fallback llm_runtime llm_concurrency "
+                     "llm_env_model llm_api_keys"),
+    **_not_on_screen("対応する操作の画面で提供予定", "resume_dir previous_scan_dir har_path api_spec_path auto_config"),
+    **_not_on_screen("起動時の設定。画面から変えると到達できなくなるか、公開範囲が変わる",
+                     "host port auth_token insecure open_browser monitor_enabled"),
+    **_not_on_screen("任意のコマンドや子プロセスの環境を指定できるため、運用者だけが設定する",
+                     "header_refresh_cmd header_refresh_interval mfa_totp_command mfa_totp_args "
+                     "mfa_email_command mfa_email_args mfa_email_server_env"),
+    **_not_on_screen("外部 MCP の配線。運用者が起動前に決める",
+                     "mfa_totp_tool mfa_totp_label mfa_totp_label_arg mfa_email_list_tool "
+                     "mfa_email_content_tool mfa_email_list_args mfa_email_content_args"),
+    **_not_on_screen("実行ファイルや保存先のパス。運用者が起動前に決める", "sasori_dir state_dir"),
+    **_not_on_screen("開発・内部調整用", "field_budget profile_output"),
+    **_not_on_screen("画面内で切り替える初期表示と内部の互換指定", "workspace"),
+    **_not_on_screen("設定ファイルにあるが、どこからも読まれない", "cvss_scores"),
+    **_not_on_screen("準備チェックは画面の操作として提供している", "preflight"),
+}
 
 # ── 値の解決 ──
 # 要求で省略したときの値が、内蔵の既定値と違うもの（互換のため固定）。
@@ -476,7 +702,7 @@ API_COMPUTED = frozenset({
 # CLI は引数を持たず、設定ファイルの値だけを渡すもの。
 _CLI_FROM_YAML = frozenset({
     "llm_connections", "role_connections", "llm_fallback", "sasori_dir", "llm_max_retries",
-    "header_scope_enforce",
+    "header_scope_enforce", "toggles.enable_llm_web_browsing",
 })
 # CLI の内蔵の既定値が、画面の宣言と違うもの。
 _CLI_DEFAULT = {

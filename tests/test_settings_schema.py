@@ -50,63 +50,8 @@ def test_representative_normalized_metadata():
     assert validate_ui_exposure(bad) == []
 
 
-def test_settings_parity_pure_alias_and_resolution():
-    from scripts.check_settings_parity import ALIASES, argparse_destinations, parity_warnings, resolve
-    keys = {f["metadata"]["key"] for f in FIELDS}
-    assert ALIASES["include_registration"] == "toggles.skip_registration"
-    assert ALIASES["browser.header_scope_enforce"] == "header_scope_enforce"
-    assert resolve("allow_state_changing_probes", keys) == "allow_state_changing_probes"
-    assert any("unresolved setting absent" in warning for warning in parity_warnings({"cli": ["absent"]}, keys))
-    warnings = parity_warnings({"cli": ["depth", "depth"]}, keys)
-    assert any("duplicate inventory name depth" in warning for warning in warnings)
-    assert any("stale schema key" in warning for warning in parity_warnings({}, keys))
-
-
-def test_settings_parity_parser_matches_real_argparse_destinations():
-    from scripts.check_settings_parity import argparse_destinations
-    destinations = set(argparse_destinations(Path(main.__file__).read_text()))
-    role_destinations = {"planner_model", "payload_model", "adaptive_model", "triage_model", "report_model"}
-    assert role_destinations <= destinations
-    assert {"auto_config", "auto_spa_crawl"} <= destinations
-    assert "no_auto_config" not in destinations
-    assert "no_auto_spa" not in destinations
-
-    # These parse-only invocations exercise the actual BooleanOptionalAction and
-    # explicit inverse action without starting a scan or touching the network.
-    args = main.parse_args([
-        "scan", "https://inventory.invalid", "--planner-model", "planner-fixture",
-        "--payload-model", "payload-fixture", "--adaptive-model", "adaptive-fixture",
-        "--triage-model", "triage-fixture", "--report-model", "report-fixture",
-        "--no-auto-config", "--no-auto-spa",
-    ])
-    assert {name: getattr(args, name) for name in role_destinations} == {
-        "planner_model": "planner-fixture", "payload_model": "payload-fixture",
-        "adaptive_model": "adaptive-fixture", "triage_model": "triage-fixture",
-        "report_model": "report-fixture",
-    }
-    assert args.auto_config is False
-    assert args.auto_spa_crawl is False
-    assert role_destinations <= vars(args).keys()
-    assert destinations <= vars(args).keys()
-    assert main.parse_args(["scan", "https://inventory.invalid", "--auto-config"]).auto_config is True
-
-
-def test_settings_parity_python_and_payload_adversarial_fixtures():
-    from scripts.check_settings_parity import argparse_destinations, parity_warnings, scan_payloads
-
-    parser_fixture = '''
-for role in ("planner", "report"):
-    scan.add_argument(f"--{role}-model")
-scan.add_argument("--no-cache", action="store_false", dest="cache")
-scan.add_argument("--automatic", action=argparse.BooleanOptionalAction)
-'''
-    assert argparse_destinations(parser_fixture) == ["planner_model", "report_model", "cache", "automatic"]
-    alias_warnings = parity_warnings(
-        {"one": ["allow_state_changing_probes", "toggles.allow_state_changing_probes"]},
-        {"allow_state_changing_probes"},
-    )
-    assert not any("duplicate inventory name" in warning for warning in alias_warnings)
-    assert not any("unresolved setting" in warning for warning in alias_warnings)
+def test_legacy_screen_payload_reader():
+    from scripts.check_settings_parity import scan_payloads
 
     js_fixture = '''
 function submitScanConfig() {

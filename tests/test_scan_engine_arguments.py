@@ -12,7 +12,6 @@ import sys
 from pathlib import Path
 
 import httpx
-import uvicorn
 
 import main
 import wscan.monitor as monitor_mod

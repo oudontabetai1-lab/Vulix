@@ -1,118 +1,129 @@
-"""Report-only inventory of settings exposed by the CLI, YAML, runtime, and UI."""
+"""設定の入口(CLI / 設定ファイル / 環境変数 / engine / serve の要求)と宣言の一致を検査する。
+
+宣言は ``wscan/settings_schema.py`` の ``WIRING`` / ``SOURCES`` / ``NOT_ON_SCREEN``。
+入口に宣言の無い設定がある、宣言だけが残っている、画面に置かない理由が無い場合は exit 1。
+
+使い方: ``python scripts/check_settings_parity.py``
+"""
 from __future__ import annotations
 
+import argparse
 import ast
-from collections import Counter
-from pathlib import Path
+import inspect
 import re
 import sys
+from pathlib import Path
 
 import yaml
 
-ALIASES = {
-    "include_registration": "toggles.skip_registration",
-    "browser.header_scope_enforce": "header_scope_enforce",
-    "browser.popup_header_intercept": "popup_header_intercept",
-    "llm.provider": "llm",
-    "auth.auth_pass": "auth_pass",
-    "scan.depth": "depth",
-    "scan.allow_state_changing_probes": "allow_state_changing_probes",
-    "toggles.allow_state_changing_probes": "allow_state_changing_probes",
-}
-EXCLUDED = {"help": "argparse help is not a setting", "command": "internal subcommand selector"}
+ROOT = Path(__file__).resolve().parents[1]
 SCAN_SUBMITTERS = ("submitScanConfig", "submitAgentScan", "submitHybridScan")
 
-
-def resolve(name: str, schema_keys: set[str]) -> str | None:
-    canonical = ALIASES.get(name, name)
-    return canonical if canonical in schema_keys else None
-
-
-def flatten_yaml(value, prefix=""):
-    out = []
-    if isinstance(value, dict):
-        for key, child in value.items():
-            path = f"{prefix}.{key}" if prefix else str(key)
-            if isinstance(child, dict):
-                out.extend(flatten_yaml(child, path))
-            else:
-                out.append(path)
-    return out
-
-
-def _literal(node, env):
-    if isinstance(node, ast.Constant):
-        return node.value
-    if isinstance(node, ast.Name):
-        return env.get(node.id)
-    if isinstance(node, (ast.Tuple, ast.List)):
-        values = [_literal(item, env) for item in node.elts]
-        return values if all(value is not None for value in values) else None
-    if isinstance(node, ast.JoinedStr):
-        parts = []
-        for value in node.values:
-            if isinstance(value, ast.Constant) and isinstance(value.value, str):
-                parts.append(value.value)
-            elif isinstance(value, ast.FormattedValue):
-                item = _literal(value.value, env)
-                if item is None:
-                    return None
-                parts.append(str(item))
-            else:
-                return None
-        return "".join(parts)
-    return None
+# ── 設定ではないもの(理由付き) ──
+# 検査や起動の設定を持たない操作だけのサブコマンド。
+OPERATION_COMMANDS = frozenset({
+    "checks", "check", "import-payloads", "batch", "record", "manual-crawl", "capability-matrix",
+})
+# argparse に無く、解析後に組み立てる属性。
+COMPOSED_CLI = frozenset({"role_models"})
+INTERNAL_ENV = frozenset({
+    "PATH", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "BROWSER_USE_CONFIG_DIR",  # OS・外部ライブラリの規約
+    "WSCAN_AUTH_USER", "WSCAN_AUTH_PASS",  # Agent のプロンプト内の置換名
+    "WSCAN_TEST_MODE", "WSCAN_UI_TEST", "WSCAN_NO_AUTO_OPEN",  # テスト用
+})
+INTERNAL_ENGINE = frozenset({
+    "url", "monitor",  # 呼び出し側が必ず渡す
+    "seed_urls", "handoff_cookies", "additional_report_findings",  # Hybrid の内部引き渡し
+    "cookie_list", "low_priv_cookie_list",  # cookies / low_priv_cookies のファイル入力
+    "mfa_email_imap",  # mfa_email_address などをまとめた値
+})
+INTERNAL_REQUEST = frozenset({
+    "_client_nonce",  # 画面が開始要求を突き合わせる値
+    "header_refresh_cmd",  # 任意コマンドになるため、受け取って捨てる
+})
+REQUEST_ALIASES = frozenset({"proxy_export", "totp_secret"})  # 旧名
 
 
-def argparse_destinations(source: str) -> list[str]:
-    """Inventory scan parser action destinations, including literal generation loops."""
-    found = []
+def argparse_dests(parser: argparse.ArgumentParser) -> tuple[set[str], set[str]]:
+    """(設定を持つサブコマンドの dest, サブコマンド名)。"""
+    sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    dests = {a.dest for name, p in sub.choices.items() if name not in OPERATION_COMMANDS
+             for a in p._actions if a.dest != "help"}
+    return dests, set(sub.choices)
 
-    def visit(node, env):
-        if isinstance(node, ast.For):
-            contains_scan_action = any(
-                isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
-                and call.func.attr == "add_argument" and isinstance(call.func.value, ast.Name)
-                and call.func.value.id == "scan"
-                for call in ast.walk(node)
-            )
-            if not contains_scan_action:
-                for child in ast.iter_child_nodes(node):
-                    visit(child, env)
-                return
-            values = _literal(node.iter, env)
-            if isinstance(node.target, ast.Name) and values is not None:
-                for value in values:
-                    visit_block(node.body, {**env, node.target.id: value})
-            else:
-                found.append("<dynamic-add_argument-loop>")
-            visit_block(node.orelse, env)
-            return
-        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "add_argument" and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "scan"):
-            options = [_literal(arg, env) for arg in node.args]
-            options = [value for value in options if isinstance(value, str)]
-            if not options:
-                found.append("<dynamic-add_argument>")
-                return
-            explicit_dest = next((_literal(kw.value, env) for kw in node.keywords if kw.arg == "dest"), None)
-            if explicit_dest is not None:
-                dest = explicit_dest
-            else:
-                option = next((value for value in options if value.startswith("--")), options[0])
-                dest = option.lstrip("-").replace("-", "_")
-            found.append(dest)
-            return
-        for child in ast.iter_child_nodes(node):
-            visit(child, env)
 
-    def visit_block(nodes, env):
-        for node in nodes:
-            visit(node, env)
+def loader_paths(source: str, names: tuple[str, ...]) -> set[str]:
+    """``raw.get("section").get("key")`` の形で読む設定ファイルのパス。*names* の関数だけを見る。"""
+    paths: set[str] = set()
+    sections_used: set[str] = set()
+    for func in ast.walk(ast.parse(source)):
+        if not isinstance(func, ast.FunctionDef) or func.name not in names:
+            continue
+        variables = {"raw": ""}
 
-    visit(ast.parse(source), {})
+        def section(node):
+            if isinstance(node, ast.Name):
+                return variables.get(node.id)
+            if isinstance(node, ast.BoolOp):
+                return section(node.values[0])
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get"
+                    and node.args and isinstance(node.args[0], ast.Constant)):
+                base = section(node.func.value)
+                return None if base is None else f"{base}.{node.args[0].value}".lstrip(".")
+            return None
+
+        for node in ast.walk(func):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                found = section(node.value)
+                if found is not None:
+                    variables.setdefault(node.targets[0].id, found)
+        for node in ast.walk(func):
+            found = section(node) if isinstance(node, ast.Call) else None
+            if found:
+                paths.add(found)
+                sections_used.add(found.rpartition(".")[0])
+    return paths - sections_used
+
+
+def file_paths(value, prefix: str = "") -> set[str]:
+    if isinstance(value, dict) and value:
+        return set().union(*(file_paths(v, f"{prefix}.{k}" if prefix else str(k)) for k, v in value.items()))
+    return {prefix}
+
+
+def env_names(sources: list[str]) -> set[str]:
+    pattern = re.compile(r"WSCAN_[A-Z0-9_]*[A-Z0-9]|(?:OPENAI|ANTHROPIC|GEMINI)_(?:API_KEY|BASE_URL)")
+    calls = {"os.environ.get", "os.getenv", "environ.get", "os.environ.pop", "os.environ.setdefault"}
+    found: set[str] = set()
+    for source in sources:
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and pattern.fullmatch(node.value):
+                found.add(node.value)
+            elif (isinstance(node, ast.Call) and ast.unparse(node.func) in calls and node.args
+                  and isinstance(node.args[0], ast.Constant)):
+                found.add(node.args[0].value)
+            elif (isinstance(node, ast.Subscript) and ast.unparse(node.value) in ("os.environ", "environ")
+                  and isinstance(node.slice, ast.Constant)):
+                found.add(node.slice.value)
     return found
+
+
+def request_reads(source: str) -> set[str]:
+    """``run_one_scan`` が要求(cfg)から直接読むキー。"""
+    scan = next(n for n in ast.walk(ast.parse(source))
+                if isinstance(n, ast.AsyncFunctionDef) and n.name == "run_one_scan")
+    keys = set()
+    for node in ast.walk(scan):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("get", "pop") and node.args):
+            holder, key = node.func.value, node.args[0]
+        elif isinstance(node, ast.Subscript):
+            holder, key = node.value, node.slice
+        else:
+            continue
+        if isinstance(holder, ast.Name) and holder.id == "cfg" and isinstance(key, ast.Constant):
+            keys.add(key.value)
+    return keys
 
 
 def _balanced_end(source: str, opening: int) -> int:
@@ -172,6 +183,7 @@ def _object_keys(object_source: str) -> list[str]:
 
 
 def scan_payloads(source: str) -> dict[str, list[str]]:
+    """旧 /monitor の送信関数が組み立てる要求のキー。"""
     payloads = {}
     for name in SCAN_SUBMITTERS:
         function = re.search(r"\bfunction\s+" + re.escape(name) + r"\s*\([^)]*\)\s*\{", source)
@@ -191,48 +203,85 @@ def scan_payloads(source: str) -> dict[str, list[str]]:
     return payloads
 
 
-def inventory(root: Path) -> dict[str, list[str]]:
-    yaml_data = yaml.safe_load((root / "config/wscan.yaml").read_text()) or {}
-    source = (root / "main.py").read_text()
-    dashboard = (root / "templates/dashboard.html").read_text()
-    engine = ast.parse((root / "wscan/engine.py").read_text())
-    runtime = []
-    for node in ast.walk(engine):
-        if isinstance(node, ast.FunctionDef) and node.name == "__init__":
-            runtime.extend(a.arg for a in node.args.args if a.arg not in {"self", "args", "kwargs"})
-    toggle_block = re.search(r"const cfgToggles\s*=\s*\{(.*?)\n\};", dashboard, re.S)
-    toggle_keys = re.findall(r"^\s*([a-z_]+)\s*:", toggle_block.group(1), re.M) if toggle_block else []
-    payloads = scan_payloads(dashboard)
-    features = flatten_yaml(yaml_data.get("features", {}), "features")
-    return {"cli": argparse_destinations(source), "yaml": flatten_yaml(yaml_data),
-            "runtime": sorted(set(runtime)), "features": features,
-            "cfgToggles": toggle_keys, **{f"scan_payload:{name}": keys for name, keys in payloads.items()}}
-
-
-def parity_warnings(surfaces: dict[str, list[str]], schema_keys: set[str]) -> list[str]:
-    warnings = []
-    resolved = set()
-    for surface, names in surfaces.items():
-        warnings.extend(f"{surface}: duplicate inventory name {name}"
-                        for name, count in Counter(names).items() if count > 1)
-        for name in names:
-            if name in EXCLUDED:
-                continue
-            key = resolve(name, schema_keys)
-            if key:
-                resolved.add(key)
-            else:
-                warnings.append(f"{surface}: unresolved setting {name}")
-    warnings.extend(f"stale schema key: {key}" for key in sorted(schema_keys - resolved))
-    return warnings
-
-
-def main(root: Path = Path(__file__).resolve().parents[1]) -> int:
+def surfaces(root: Path = ROOT) -> dict[str, set[str]]:
+    """実際の入口を集める。"""
     sys.path.insert(0, str(root))
-    from wscan.settings_schema import FIELDS
-    keys = {field["metadata"]["key"] for field in FIELDS}
-    for warning in parity_warnings(inventory(root), keys):
-        print(f"WARNING: {warning}")
+    import main
+    from wscan.engine import ScanEngine
+
+    main_source = (root / "main.py").read_text(encoding="utf-8")
+    engine_source = (root / "wscan/engine.py").read_text(encoding="utf-8")
+    config = yaml.safe_load((root / "config/wscan.yaml").read_text(encoding="utf-8")) or {}
+    # 宣言そのものは「使っている箇所」に数えない。
+    sources = [main_source] + [path.read_text(encoding="utf-8") for path in sorted((root / "wscan").rglob("*.py"))
+                               if path.name != "settings_schema.py"]
+    cli, commands = argparse_dests(main._build_parser())
+    screen = scan_payloads((root / "templates/dashboard.html").read_text(encoding="utf-8"))
+    by_config = tuple(n.name for n in ast.walk(ast.parse(engine_source)) if isinstance(n, ast.FunctionDef)
+                      and n.name.endswith(("_by_config", "_intel_config")))
+    return {
+        "cli": cli,
+        "command": commands,
+        "yaml": (file_paths(config) | loader_paths(main_source, ("_load_config",))
+                 | loader_paths(engine_source, by_config)),
+        "env": env_names(sources),
+        "engine": set(inspect.signature(ScanEngine.__init__).parameters) - {"self"},
+        "request": request_reads(main_source) | {key for keys in screen.values() for key in keys},
+    }
+
+
+def problems(found: dict[str, set[str]]) -> list[str]:
+    """入口と宣言の食い違いを返す。"""
+    from wscan.settings_schema import FIELDS, NOT_ON_SCREEN, SETTINGS_PAGE, SOURCES, WIRING
+
+    out: list[str] = []
+    form = {field["key"] for field in FIELDS}
+
+    def compare(kind: str, actual: set[str], declared: set[str], ignored=frozenset()):
+        out.extend(f"{kind}: {name} が宣言にありません" for name in sorted(actual - declared - ignored))
+        out.extend(f"{kind}: 宣言の {name} が実際の入口にありません" for name in sorted(declared - actual - ignored))
+
+    compare("CLI 引数", found["cli"],
+            {w.cli.lstrip("!") for w in WIRING.values() if w.cli} | {d for s in SOURCES.values() for d in s[2]},
+            ignored=COMPOSED_CLI)
+    out.extend(f"サブコマンド: {name} を分類してください" for name in sorted(OPERATION_COMMANDS - found["command"]))
+
+    declared_yaml = {path for s in SOURCES.values() for path in s[0]}
+    prefixes = {path[:-2] for path in declared_yaml if path.endswith(".*")}
+
+    def covered(path: str) -> str | None:
+        if path in declared_yaml:
+            return path
+        return next((f"{p}.*" for p in prefixes if path == p or path.startswith(p + ".")), None)
+
+    compare("設定ファイル", {covered(path) or path for path in found["yaml"]}, declared_yaml)
+    compare("環境変数", found["env"] - INTERNAL_ENV, {env for s in SOURCES.values() for env in s[1]})
+    compare("engine 引数", found["engine"] - INTERNAL_ENGINE, {w.engine for w in WIRING.values() if w.engine})
+
+    accepted = ({w.request for w in WIRING.values() if w.request} | set(SOURCES) | form
+                | {key.removeprefix("toggles.") for key in form}
+                | {"enable_" + key.removeprefix("toggles.") for key in form if key.startswith("toggles.")})
+    out.extend(f"要求のキー: {name} が宣言にありません"
+               for name in sorted(found["request"] - accepted - INTERNAL_REQUEST - REQUEST_ALIASES))
+
+    declared = set(WIRING) | set(SOURCES)
+    on_screen = form | SETTINGS_PAGE
+    out.extend(f"画面: {key} が画面に無いのに理由がありません"
+               for key in sorted(declared - on_screen) if not NOT_ON_SCREEN.get(key, "").strip())
+    out.extend(f"画面: {key} は画面にあるのに「置かない理由」が残っています"
+               for key in sorted(on_screen & set(NOT_ON_SCREEN)))
+    out.extend(f"画面: 理由の {key} に対応する設定がありません" for key in sorted(set(NOT_ON_SCREEN) - declared))
+    return out
+
+
+def main(root: Path = ROOT) -> int:
+    found = problems(surfaces(root))
+    for problem in found:
+        print(problem)
+    if found:
+        print(f"settings parity: {len(found)} problem(s)", file=sys.stderr)
+        return 1
+    print("settings parity: ok")
     return 0
 
 
