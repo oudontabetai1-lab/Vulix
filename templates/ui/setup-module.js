@@ -749,7 +749,7 @@
     'checkpoint', 'relogin_on_expiry', 'sarif',
   ];
 
-  function buildEngineFields(getVal, toggles) {
+  function buildEngineFields(getVal, hasField, toggles) {
     const out = {};
     ENGINE_SWITCHES.forEach((name) => {
       if (name in toggles) out[name] = Boolean(toggles[name]);
@@ -757,7 +757,8 @@
     const texts = { ollama_url: 'cfgOllamaUrl', logged_in_marker: 'cfgLoggedInMarker', learning_file: 'cfgLearningFile' };
     Object.entries(texts).forEach(([key, id]) => {
       const value = getVal(id).trim();
-      if (value) out[key] = value;
+      // Ollama URL の欄を空にした場合は空のまま送る（サーバーは内蔵の既定にする）。
+      if (value || (key === 'ollama_url' && hasField(id))) out[key] = value;
     });
     return out;
   }
@@ -953,6 +954,9 @@
       }
       return '';
     };
+
+    const hasField = (id) => Boolean((env.values && typeof env.values[id] !== 'undefined')
+      || (doc && typeof doc.getElementById === 'function' && doc.getElementById(id)));
 
     const getBool = (id) => {
       if (env.values && typeof env.values[id] !== 'undefined') {
@@ -1166,7 +1170,7 @@
         header_scope_enforce: Boolean(toggles.header_scope_enforce),
         popup_header_intercept: Boolean(toggles.popup_header_intercept),
         storage_state: getVal('cfgStorageState').trim(),
-        ...buildEngineFields(getVal, toggles),
+        ...buildEngineFields(getVal, hasField, toggles),
       };
     }
 
@@ -1266,7 +1270,7 @@
       flows: getFlowsLocal(),
       header_scope_enforce: Boolean(toggles.header_scope_enforce),
       popup_header_intercept: Boolean(toggles.popup_header_intercept),
-      ...buildEngineFields(getVal, toggles),
+      ...buildEngineFields(getVal, hasField, toggles),
     };
 
     return config;

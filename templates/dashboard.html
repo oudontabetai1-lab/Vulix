@@ -3686,8 +3686,10 @@ function engineFields() {
     'checkpoint', 'relogin_on_expiry', 'sarif'].forEach(name => { out[name] = Boolean(cfgToggles[name]); });
   Object.entries({ollama_url: 'cfgOllamaUrl', logged_in_marker: 'cfgLoggedInMarker', learning_file: 'cfgLearningFile'})
     .forEach(([key, id]) => {
-      const value = (document.getElementById(id)?.value || '').trim();
-      if (value) out[key] = value;
+      const el = document.getElementById(id);
+      const value = (el?.value || '').trim();
+      // 設定の値が入った欄を空にした場合は空のまま送る（サーバーは内蔵の既定にする）。
+      if (value || el?.dataset?.configured) out[key] = value;
     });
   return out;
 }
@@ -5308,7 +5310,7 @@ async function loadDefaultConfigFromServer() {
     if (cfg.login_user_field) document.getElementById('cfgLoginUserField').value = cfg.login_user_field;
     if (cfg.login_pass_field) document.getElementById('cfgLoginPassField').value = cfg.login_pass_field;
     if (cfg.login_success_indicator) document.getElementById('cfgLoginSuccess').value = cfg.login_success_indicator;
-    if (cfg.ollama_url) document.getElementById('cfgOllamaUrl').value = cfg.ollama_url;
+    if (cfg.ollama_url) Object.assign(document.getElementById('cfgOllamaUrl'), {value: cfg.ollama_url}).dataset.configured = '1';
     if (cfg.learning_file) document.getElementById('cfgLearningFile').value = cfg.learning_file;
     if (cfg.mfa_type !== undefined) document.getElementById('cfgMfaType').value = cfg.mfa_type || '';
     if (cfg.mfa_field) document.getElementById('cfgMfaField').value = cfg.mfa_field;

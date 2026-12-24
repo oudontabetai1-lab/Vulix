@@ -199,6 +199,79 @@ def test_yaml_exclusions_apply_at_every_entry_and_never_replace_requested_ones(t
     ]
 
 
+@pytest.mark.parametrize("value, expected", [
+    (None, []),
+    ("", []),
+    ("/logout", ["/logout"]),
+    (" /a?ids=1,2 \n\n /b\n", ["/a?ids=1,2", "/b"]),
+    (["/a", " /b "], ["/a", "/b"]),
+    ([1, 2.5], ["1", "2.5"]),
+    (["/a", None, "", "  "], ["/a"]),
+])
+def test_configured_lists_accept_text_and_lists(value, expected):
+    assert main._cfg_list(value, "scan.exclude_urls") == expected
+
+
+@pytest.mark.parametrize("value", [{"dummy-value": 1}, True, 5, [True], [["dummy-value"]], [{"dummy-value": 1}]])
+def test_configured_lists_of_other_shapes_stop_without_showing_the_value(value):
+    with pytest.raises(SystemExit) as stopped:
+        main._cfg_list(value, "scan.exclude_urls")
+    assert "scan.exclude_urls" in str(stopped.value) and "一覧" in str(stopped.value)
+    assert "dummy-value" not in str(stopped.value)
+
+
+def test_exclusion_written_as_text_excludes_only_that_url_at_every_entry(tmp_path, monkeypatch):
+    captured = _isolate(monkeypatch, tmp_path)
+    config = tmp_path / "wscan.yaml"
+    config.write_text("scan:\n  exclude_urls: /logout\n", encoding="utf-8")
+    monkeypatch.setattr(main, "_CFG", main._load_config(config))
+
+    monkeypatch.setattr(sys, "argv", ["main.py", "scan", TARGET, "--no-monitor", "--llm", "none"])
+    asyncio.run(main.run_scan(main.parse_args()))
+
+    async def scenario():
+        async with _serve(monkeypatch) as client:
+            await _post_scan(client, captured)
+
+    asyncio.run(scenario())
+    asyncio.run(BatchRunner(targets=[], output_base=tmp_path / "batch")._run_one(BatchTarget(url=TARGET)))
+
+    assert [c["exclude_urls"] for c in captured] == [["/logout"]] * 3
+
+
+@pytest.mark.parametrize("line", ['ollama_url: ""', "ollama_url:"])
+def test_empty_configured_ollama_url_means_the_builtin_default(tmp_path, line):
+    config = tmp_path / "wscan.yaml"
+    config.write_text(f"llm:\n  {line}\n", encoding="utf-8")
+
+    assert main._load_config(config)["ollama_url"] == "http://localhost:11434"
+
+
+@pytest.mark.parametrize("url, sent", [("http://127.0.0.1:1", True), ("http://ollama.invalid:11434", False)])
+def test_triage_sends_to_the_configured_ollama_destination(tmp_path, monkeypatch, url, sent):
+    from wscan.triage import TriageEngine
+
+    _isolate(monkeypatch, tmp_path)
+    main._CFG.update(ollama_url=url)
+    urls = []
+
+    async def record(client, request, **kwargs):  # 通信は一切出さない
+        urls.append(str(request.url))
+        return httpx.Response(200, json={"response": "ok", "done": True}, request=request)
+
+    async def analyse_only(engine):
+        engine.report.llm_analysis = await engine._llm_analyse()
+        return engine.report
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", record)
+    monkeypatch.setattr(TriageEngine, "run", analyse_only)
+    monkeypatch.setattr(sys, "argv", ["main.py", "triage", TARGET, "--llm", "ollama"])
+    asyncio.run(main.run_triage(main.parse_args()))
+
+    assert bool(urls) is sent
+    assert all(u.startswith(url) for u in urls), urls
+
+
 @pytest.mark.parametrize("request_value, expected", [
     ({}, ["/logout"]),                                  # 省略は YAML
     ({"exclude_urls": None}, ["/logout"]),
@@ -347,6 +420,7 @@ _CONFIGURED = {
     "target_urls": ["http://fixture.test/a"], "exclude_urls": ["/logout?ref=dummy-value-0003"],
     "auth_user": "dummy-user-0004", "auth_pass": "dummy-value-0005",
     "token_lifecycle_manager": True,
+    "ollama_url": "http://127.0.0.1:2",
 }
 
 
@@ -384,7 +458,7 @@ def test_app_form_starts_from_configured_values_and_keeps_user_changes(tmp_path,
             seen["sources_before"] = await page.evaluate(read_sources)
             # 利用者の操作（折りたたみの中の欄もあるので、値を直接変える）。
             await page.evaluate("""() => {
-              for (const [id, value] of [['cfgDelay', '0'], ['cfgNavigationRetries', '0'], ['cfgTargetUrls', ''], ['cfgExcludeUrls', '']]) {
+              for (const [id, value] of [['cfgDelay', '0'], ['cfgNavigationRetries', '0'], ['cfgTargetUrls', ''], ['cfgExcludeUrls', ''], ['cfgOllamaUrl', '']]) {
                 const el = document.getElementById(id);
                 el.value = value;
                 el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -420,6 +494,11 @@ def test_app_form_starts_from_configured_values_and_keeps_user_changes(tmp_path,
             await page.evaluate("() => submitScanConfig()")
             await _until(lambda: len(captured) > before)
             seen["from_legacy"] = captured[-1]
+            await page.evaluate("() => { document.getElementById('cfgOllamaUrl').value = ''; }")
+            before = len(captured)
+            await page.evaluate("() => submitScanConfig()")
+            await _until(lambda: len(captured) > before)
+            seen["emptied_legacy"] = captured[-1]
             await browser.close()
 
     asyncio.run(scenario())
@@ -448,6 +527,9 @@ def test_app_form_starts_from_configured_values_and_keeps_user_changes(tmp_path,
     assert (legacy["logged_in_marker"], legacy["enable_checkpoint"], legacy["sarif"]) == ("Legacy marker", False, True)
     assert legacy["token_lifecycle_manager"] is True  # 設定ファイルで on のスイッチが画面で off にならない
     assert legacy["exclude_urls"] == _CONFIGURED["exclude_urls"]
+    # Ollama URL は、触れなければ設定の値（untouched は上の一覧で確認）、空にすると内蔵の既定。
+    assert legacy["ollama_url"] == _CONFIGURED["ollama_url"]
+    assert changed["ollama_url"] == seen["emptied_legacy"]["ollama_url"] == "http://localhost:11434"
 
 
 def test_app_form_does_not_start_when_configured_values_cannot_be_read(tmp_path, monkeypatch):

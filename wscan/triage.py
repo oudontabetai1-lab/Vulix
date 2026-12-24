@@ -515,6 +515,7 @@ class TriageEngine:
         llm_send_policy: Optional[str] = None,
         allow_external_llm: Optional[bool] = None,
         allowed_llm_endpoints: Optional[list] = None,
+        ollama_url: str = "http://localhost:11434",
     ):
         self.llm_timeout_seconds = llm_timeout_seconds
         self.llm_send_policy = llm_send_policy
@@ -528,6 +529,7 @@ class TriageEngine:
         self.timeout = timeout
         self.llm_provider = llm_provider
         self.ollama_model = ollama_model
+        self.ollama_url = ollama_url
         self.openai_model = openai_model
         self.openai_base_url = openai_base_url
         self.gemini_model = gemini_model
@@ -662,6 +664,7 @@ class TriageEngine:
                 {
                     "provider": self.llm_provider,
                     "ollama_model": self.ollama_model,
+                    "ollama_url": getattr(self, "ollama_url", "http://localhost:11434"),
                     "openai_model": self.openai_model,
                     "gemini_model": self.gemini_model,
                     "claude_model": self.claude_model,

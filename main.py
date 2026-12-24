@@ -81,6 +81,24 @@ def _yaml_error_summary(exc: Exception) -> str:
     return f"{type(exc).__name__}{where}"
 
 
+def _cfg_list(value, key: str) -> list[str]:
+    """設定ファイルの一覧の値を文字列の一覧にする。文字列は改行区切り（カンマは URL に含まれうる）。
+
+    扱えない形は止める。黙って空にすると除外が外れて攻撃対象になる。
+    """
+    if value is None:
+        return []
+    items = value.splitlines() if isinstance(value, str) else value
+    if not isinstance(items, list) or any(
+        isinstance(v, bool) or not (v is None or isinstance(v, (str, int, float))) for v in items
+    ):
+        raise SystemExit(
+            f"[wscan] ERROR: 設定ファイルの {key} は、文字列（改行区切り）か、文字列の一覧で指定してください。"
+        )
+    # 空の要素は捨てる（空のパターンは全 URL に当たる）。
+    return [text for v in items if v is not None and (text := str(v).strip())]
+
+
 def _load_config(path: Path = _CONFIG_PATH) -> dict:
     """
     Load config/wscan.yaml and return a flat dict of resolved values.
@@ -130,10 +148,10 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
     cfg["timeout"]                 = int(s.get("timeout",   30))
     cfg["request_delay"]           = float(s.get("request_delay", 0.5))
     cfg["navigation_retries"]      = int(s.get("navigation_retries", 2))
-    cfg["exclude_fields"]          = list(s.get("exclude_fields", []))
-    cfg["exclude_urls"]            = list(s.get("exclude_urls",   []))
-    cfg["target_urls"]             = list(s.get("target_urls",    []))
-    cfg["access_urls"]             = list(s.get("access_urls",    []))
+    cfg["exclude_fields"]          = _cfg_list(s.get("exclude_fields"), "scan.exclude_fields")
+    cfg["exclude_urls"]            = _cfg_list(s.get("exclude_urls"), "scan.exclude_urls")
+    cfg["target_urls"]             = _cfg_list(s.get("target_urls"), "scan.target_urls")
+    cfg["access_urls"]             = _cfg_list(s.get("access_urls"), "scan.access_urls")
     cfg["manual_crawl_file"]       = str(s.get("manual_crawl_file", "") or "")
     cfg["proxy_export_file"]       = str(s.get("proxy_export_file", s.get("proxy_export", "")) or "")
     cfg["allow_state_changing_probes"] = bool(s.get("allow_state_changing_probes", False))
@@ -156,7 +174,7 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
 
     cfg["llm_provider"]            = str(l.get("provider",     "ollama"))
     cfg["ollama_model"]            = str(l.get("ollama_model", "llama3"))
-    cfg["ollama_url"]              = str(l.get("ollama_url",   "http://localhost:11434"))
+    cfg["ollama_url"]              = str(l.get("ollama_url") or "http://localhost:11434")
     cfg["openai_model"]            = str(l.get("openai_model", "gpt-4o-mini"))
     cfg["gemini_model"]            = str(l.get("gemini_model", "gemini-2.0-flash"))
     cfg["claude_model"]            = str(l.get("claude_model", "claude-haiku-4-5-20251001"))
@@ -4589,6 +4607,7 @@ async def run_triage(args):
         timeout=getattr(args, "timeout", 20),
         llm_provider=getattr(args, "llm", "none"),
         ollama_model=getattr(args, "ollama_model", "llama3"),
+        ollama_url=getattr(args, "ollama_url", "http://localhost:11434"),
         openai_model=getattr(args, "openai_model", "gpt-4o-mini"),
         gemini_model=getattr(args, "gemini_model", "gemini-2.0-flash"),
         claude_model=getattr(args, "claude_model", "claude-haiku-4-5-20251001"),

@@ -148,6 +148,7 @@ LAN など接続可能な範囲を広げる場合は、`WSCAN_AUTH_TOKEN` によ
 - **除外を画面の欄で消して外していた人**（`/app`・`/monitor`）: 設定ファイルの除外は消せなくなりました。
 - **CLI と `batch`**: 設定ファイルの `scan.exclude_urls` と `llm.ollama_url` が使われるようになりました。
 - **API と定期実行**: 設定ファイルの `scan.exclude_urls`、`scan.exclude_fields`、`llm.ollama_url` が使われるようになりました。
+- **対話ウィザードの通常スキャン**: CLI と同じく、設定ファイルに従うようになりました。たとえば `webhook_url` への結果送信、状態を変える検査、自動登録、TLS の設定が、設定ファイルのとおりに働きます。
 
 ## 5. 通常スキャンの設定を入力する
 

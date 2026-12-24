@@ -219,7 +219,9 @@ function legacyNormal(values, customToggles, customChecks, customFlows) {{
   const toggles = customToggles || cfgToggles;
   cfgFlows = customFlows || [];
   global.document = {{
-    getElementById: (id) => ({{ value: values[id] != null ? values[id] : '' }}),
+    // 値を定義していない Ollama の欄は「欄なし」（空の欄は空のまま送るので区別する）。
+    getElementById: (id) => (id === 'cfgOllamaUrl' && values[id] == null ? null
+      : {{ value: values[id] != null ? values[id] : '' }}),
     querySelectorAll: () => [],
   }};
   const getSelectedChecks = () => customChecks || values.checks || ['sqli', 'xss', 'os'];
@@ -241,7 +243,9 @@ function legacyNormal(values, customToggles, customChecks, customFlows) {{
 function legacyAgent(values, customChecks) {{
   const agentChecks = customChecks || values.agentChecks || [];
   global.document = {{
-    getElementById: (id) => ({{ value: values[id] != null ? values[id] : '' }}),
+    // 値を定義していない Ollama の欄は「欄なし」（空の欄は空のまま送るので区別する）。
+    getElementById: (id) => (id === 'cfgOllamaUrl' && values[id] == null ? null
+      : {{ value: values[id] != null ? values[id] : '' }}),
     querySelectorAll: () => agentChecks.map(v => ({{ value: v }})),
   }};
   const url = (values.cfgInputUrl || '').trim();
@@ -252,7 +256,9 @@ function legacyAgent(values, customChecks) {{
 function legacyHybrid(values, customToggles, customChecks) {{
   const toggles = customToggles || cfgToggles;
   global.document = {{
-    getElementById: (id) => ({{ value: values[id] != null ? values[id] : '' }}),
+    // 値を定義していない Ollama の欄は「欄なし」（空の欄は空のまま送るので区別する）。
+    getElementById: (id) => (id === 'cfgOllamaUrl' && values[id] == null ? null
+      : {{ value: values[id] != null ? values[id] : '' }}),
     querySelectorAll: () => [],
   }};
   const getSelectedChecks = () => customChecks || values.checks || ['sqli', 'xss', 'os'];
