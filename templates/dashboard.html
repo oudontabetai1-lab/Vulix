@@ -1942,7 +1942,7 @@ body { padding-left: 212px; }
           <label>Cookie文字列 (session=xxx; token=yyy)</label>
           <input type="text" id="cfgCookies" placeholder="session=abc123; auth=xyz">
         </div>
-        <div data-env-lock-row hidden>
+        <div data-env-lock-row>
           <div class="cfg-toggle-row">
             <div class="cfg-toggle on" id="tog-header_scope_enforce" onclick="toggleCfg('header_scope_enforce')">認証ヘッダーを対象スコープに限定</div>
           </div>
@@ -5296,6 +5296,7 @@ async function loadDefaultConfigFromServer() {
     if (cfg.tls_client_cert_password != null) document.getElementById('cfgTlsClientCertPassword').value = cfg.tls_client_cert_password;
     if (cfg.tls_ca_cert != null) document.getElementById('cfgTlsCaCert').value = cfg.tls_ca_cert;
     if (cfg.tls_verify != null) setCfgToggle('tls_verify', !!cfg.tls_verify);
+    if (cfg.header_scope_enforce != null) setCfgToggle('header_scope_enforce', !!cfg.header_scope_enforce);
     if (cfg.llm) { document.getElementById('cfgLlm').value = cfg.llm; }
     if (cfg.ollama_model) document.getElementById('cfgOllamaModel').value = cfg.ollama_model;
     if (cfg.openai_model) document.getElementById('cfgOpenaiModel').value = cfg.openai_model;

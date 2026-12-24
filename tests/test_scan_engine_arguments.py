@@ -225,6 +225,8 @@ def test_configured_lists_of_other_shapes_stop_without_showing_the_value(value):
 @pytest.mark.parametrize("key", ["exclude_fields", "exclude_urls", "target_urls", "access_urls"])
 @pytest.mark.parametrize("value", [
     "/dummy-value,/b",
+    "/dummy-value、/b",
+    "/dummy-value，/b",
     "/dummy-value /b",
     "/dummy-value\u3000/b",
     yaml.safe_load("v: >\n  /dummy-value\n  /b\n")["v"],

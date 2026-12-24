@@ -97,7 +97,7 @@ def _cfg_list(value, key: str) -> list[str]:
         texts = [text for v in items if v is not None and (text := str(v).strip())]
         # 一覧の要素のカンマは URL に含まれうるので受ける。
         spaced = (text_form or key.endswith("_urls")) and any(len(t.split()) > 1 for t in texts)
-        if not spaced and not (text_form and any("," in t for t in texts)):
+        if not spaced and not (text_form and any(c in t for t in texts for c in ",、，")):
             return texts
     raise SystemExit(
         f"[wscan] ERROR: 設定ファイルの {key} は、文字列（1 行 1 件）か、文字列の一覧で指定してください。"
