@@ -288,21 +288,18 @@ class AgentEngine:
     def _registered_secret_values(self):
         """実行期間だけ設定済み資格情報を登録する（ダッシュボードのライブイベントを伏せる）。"""
         from . import url_scope
-        # serve の /api/scan は実行中の次スキャンを 409 で拒否する。
         url_scope.clear_secret_values()
-        url_scope.register_secret_values(self._configured_secret_values())
         urls = output_masks.config_urls(
             targets=[self.url, self.target_urls], access=self.access_urls, exclude=self.exclude_urls,
             proxy=self.proxy, login_url=self.login_url,
             llm_base_urls=[self.llm_base_url, self.ollama_url],
             allowed_llm_endpoints=self.allowed_llm_endpoints,
         )
-        try:
-            with output_masks.scope(urls):
-                output_masks.add_output_dir(self.output_dir)
-                yield
-        finally:
-            url_scope.clear_secret_values()
+        # 内側で作る ScanEngine（scanner ツール）はこの登録を消せない。
+        with url_scope.secret_scope(), output_masks.scope(urls):
+            url_scope.register_secret_values(self._configured_secret_values())
+            output_masks.add_output_dir(self.output_dir)
+            yield
 
     async def run(self):
         with self._registered_secret_values():

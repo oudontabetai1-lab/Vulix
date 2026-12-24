@@ -4215,13 +4215,10 @@ class ScanEngine:
         print(f"[PROFILE +{_t.monotonic() - t0:7.1f}s] {msg}", file=_s.stderr, flush=True)
 
     async def run(self):
-        # serve は同時 1 スキャン。例外・中断時も次のスキャンへ値を持ち越さない。
-        try:
-            with output_masks.scope(getattr(self, "_mask_urls", {})):
-                output_masks.add_output_dir(getattr(self, "output_dir", None))
-                return await self._run()
-        finally:
-            url_scope.clear_secret_values()
+        # 例外・中断時も次のスキャンへ値を持ち越さない。
+        with url_scope.secret_scope(), output_masks.scope(getattr(self, "_mask_urls", {})):
+            output_masks.add_output_dir(getattr(self, "output_dir", None))
+            return await self._run()
 
     async def _run(self):
         """4-phase scan pipeline."""

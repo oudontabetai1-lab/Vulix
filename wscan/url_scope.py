@@ -9,6 +9,7 @@ HTTP/ブラウザには依存しない（判定だけを持つ）。解析不能
 """
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import re
 from urllib.parse import quote, quote_plus, unquote, unquote_plus, urlparse, urlsplit
@@ -367,19 +368,35 @@ _RE_JSON = re.compile(
 _RE_URL_SCHEME = re.compile(r"(?i)^[a-z][a-z0-9+.\-]*://")
 
 
-# 設定済み資格情報の**値**そのもの（キー名に依らず伏せる）。値→label。プロセス全体で 1 スキャン分
-# （serve は同時 1 スキャン前提。engine が scan 境界で clear→register する）。
+# 設定済み資格情報の**値**そのもの（キー名に依らず伏せる）。値→label。プロセス全体で 1 つの登録簿で、
+# 実行中の持ち主（``secret_scope``）がいる間は消さず、最後の持ち主が抜けるときに捨てる。
 MIN_SECRET_LEN = 4  # これ未満は証跡（"a" 等）を壊すため登録しない（skipped_secret_labels に記録）
 _SECRET_VALUES: dict[str, str] = {}
 skipped_secret_labels: list[str] = []
 _MAX_SECRET_PATTERN_VALUE_LENGTH = 4096
 _MAX_SECRET_PATTERN_CHARS = 131072
 _MAX_SECRET_PATTERN_TOTAL_CHARS = 262144
+_secret_holders = 0
 
 
 def clear_secret_values() -> None:
+    """検査の境界で登録を捨てる。実行中の検査の内側から呼ばれた場合は何もしない。"""
+    if _secret_holders:
+        return
     _SECRET_VALUES.clear()
     skipped_secret_labels.clear()
+
+
+@contextlib.contextmanager
+def secret_scope():
+    """1 回の実行の間、登録値を保持する。入れ子・例外・抜ける順序に依らず最後の 1 つが抜けるまで残す。"""
+    global _secret_holders
+    _secret_holders += 1
+    try:
+        yield
+    finally:
+        _secret_holders -= 1
+        clear_secret_values()
 
 
 def register_secret_values(items) -> None:

@@ -58,6 +58,7 @@ tests/test_default_checks_coverage.py # deterministic single-source-of-truth def
 tests/test_check_catalog.py # deterministic check catalog metadata and schema contract unit tests (no browser, no network, no scan)
 tests/test_check_catalog_cli.py # deterministic check catalog CLI output contract tests (no browser, no network, no scan)
 tests/test_ui_app_accessibility.py # UIHarness headless accessibility (labels, landmarks, ARIA, keyboard) verification across /app screens (loopback only, no scan)
+tests/test_secret_registry_scope.py # registered secrets stay masked across nested engine construction (no browser, no network)
 tests/test_scan_engine_arguments.py # engine arguments of unchanged CLI/screen/API settings (headless, loopback only, fake engine, no scan)
 tests/test_ui_app_screens_e2e.py # UIHarness headless /app main screens E2E tests (loopback only, no scan)
 tests/test_ui_app_setup_view.py # UIHarness headless /app Setup view interaction and validation tests (loopback only, no scan)
