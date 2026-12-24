@@ -22,6 +22,7 @@ from typing import Any, Optional
 from wscan import url_scope
 from wscan.browser import _playwright_proxy_options
 from wscan.mfa import seconds_until_next_window
+from wscan.proxy_relay import start_proxy_relay
 from wscan.totp import generate_totp, resolve_totp_secret
 from wscan.url_normalize import normalize_proxy_server
 
@@ -566,6 +567,7 @@ class ManualCrawlSession:
         self._obs_seq: int = 0
 
         self._pw = None
+        self._proxy_relay = None
         self._browser = None
         self._context = None
         self._page = None
@@ -692,7 +694,8 @@ class ManualCrawlSession:
         try:
             self._pw = await async_playwright().start()
             launch_kwargs: dict[str, Any] = {"headless": headless}
-            proxy_opt = _playwright_proxy_options(proxy)
+            self._proxy_relay = await start_proxy_relay(proxy)
+            proxy_opt = _playwright_proxy_options(self._proxy_relay.url if self._proxy_relay else proxy)
             if proxy_opt:
                 launch_kwargs["proxy"] = proxy_opt
             try:
@@ -1469,6 +1472,9 @@ class ManualCrawlSession:
                 await self._pw.stop()
         except Exception:
             pass
+        if self._proxy_relay:
+            await self._proxy_relay.close()
+            self._proxy_relay = None
         self._browser = None
         self._context = None
         self._page = None

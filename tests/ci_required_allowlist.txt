@@ -91,3 +91,4 @@ tests/test_serve_host_check.py # pure TestClient Host header check over every re
 tests/test_serve_request_paths.py # pure path/URL restriction and TestClient intake checks in temp dirs; no server, network, browser or scan
 tests/test_output_masks.py # synthetic output masking for console and artifacts (tmp_path, TestClient, local bash with a stub curl; no server socket, browser, network or scan)
 tests/test_browser_capture_limits.py # real Chromium with pages fulfilled in the browser (no server, network or scan); bounded DOM sink log and masked link text
+tests/test_proxy_relay_wiring.py # relay wiring and HTTP framing with fake launch and in-memory streams; no server, network, browser or scan

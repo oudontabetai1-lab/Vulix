@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 from playwright.async_api import async_playwright
 
@@ -65,6 +66,24 @@ def test_dom_sink_log_stays_small_and_keeps_every_marker_the_scanner_judges():
     assert len(full) == 2001 and full[-1]["dropped"] and not any(entry.get("dropped") for entry in full[:-1])
 
 
+def test_dom_sink_log_keeps_each_sink_code_points_and_uppercase_hex():
+    async def run(page):
+        return await page.evaluate("""([current, mark]) => {
+            const el = document.createElement('template');
+            el.innerHTML = current;
+            document.createElement('div').insertAdjacentHTML('beforeend', current);   // 同じ marker の別の sink
+            el.innerHTML = '\\u{1F600}'.repeat(150) + mark + 'cccccccc';   // UTF-16 では 200 を超える
+            el.innerHTML = mark + 'ABCDEF01';
+            el.innerHTML = mark + 'ABCDEF02';
+            return window.__wscan_domxss_log.map(e => [e.sink, e.data]);
+        }""", [CURRENT, MARK])
+
+    log = _on_page("", run)
+    assert {sink for sink, data in log if data == CURRENT} == {"innerHTML", "insertAdjacentHTML"}
+    for suffix in ("cccccccc", "ABCDEF01", "ABCDEF02"):
+        assert any(MARK + suffix in data for _, data in log), suffix
+
+
 def test_link_text_changed_by_css_is_masked():
     secret = "DumLinkTok-Zz9"
     link = f"{ORIGIN}?token={secret}"
@@ -89,6 +108,31 @@ def test_link_text_changed_by_css_is_masked():
     assert all(text.startswith(ORIGIN + "?token=") for text in texts[:2])
     assert texts[2] == "PLAIN WORDS"  # 秘密の無いリンクの表示は画面の文字のまま
     assert not any("raw" in entry for entry in entries)
+
+
+def test_link_text_sent_from_nested_elements_stays_bounded():
+    depth = 50
+    body = "".join(f'<div data-url="/n{i}">' for i in range(depth)) + "w " * 50_000 + "</div>" * depth
+
+    async def run(page):
+        browser = BrowserManager.__new__(BrowserManager)
+        browser.page = page
+        sizes, evaluate = [], page.evaluate
+
+        async def measured(*args):
+            result = await evaluate(*args)
+            sizes.append(len(json.dumps(result)))
+            return result
+
+        async def no_links(*args, **kwargs):
+            return []
+
+        page.evaluate, browser.collect_links = measured, no_links
+        return await browser.collect_links_rich(ORIGIN), sizes
+
+    entries, sizes = _on_page(body, run)
+    # 切らないと「深さ × 本文」の量になり、大きいページで driver が落ちる。
+    assert len(entries) == depth and sizes[0] < depth * 10_000
 
 
 def test_a_full_dom_sink_log_is_recorded_as_a_scan_note(tmp_path):

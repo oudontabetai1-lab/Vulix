@@ -26,6 +26,7 @@ from typing import Optional
 from urllib.parse import urlparse, urljoin
 
 from wscan.browser import _playwright_proxy_options
+from wscan.proxy_relay import browser_proxy
 from wscan.url_normalize import normalize_proxy_server
 
 from rich.console import Console
@@ -549,9 +550,9 @@ class TriageEngine:
         console = Console()
         console.print(f"[cyan]Triage crawling:[/cyan] {self.target_url}  depth={self.depth}")
 
-        async with async_playwright() as pw:
+        async with browser_proxy(self.proxy) as proxy_url, async_playwright() as pw:
             launch_kwargs: dict = {"headless": self.headless}
-            proxy_opt = _playwright_proxy_options(self.proxy)
+            proxy_opt = _playwright_proxy_options(proxy_url)
             if proxy_opt:
                 launch_kwargs["proxy"] = proxy_opt
 

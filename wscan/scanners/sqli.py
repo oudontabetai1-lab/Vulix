@@ -1307,7 +1307,11 @@ class SQLiScanner(BaseScanner):
                 auth_pass=getattr(self.browser, "auth_pass", ""),
                 proxy=getattr(self.browser, "proxy", ""),
                 sleep_factor=getattr(self.browser, "sleep_factor", 1.0),
+                tls_config=getattr(self.browser, "tls_config", None),
             )
+            # worker は持たないので、scan note の宛先は親から取る。
+            browser.on_proxy_error = getattr(
+                getattr(self.browser, "_real", self.browser), "on_proxy_error", None)
             await browser.init()
             browser_token = self._browser_override.set(browser)
             try:

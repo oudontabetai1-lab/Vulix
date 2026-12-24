@@ -60,3 +60,4 @@ jobs:
           tests/test_serve_csrf_refresh_cmd.py
           tests/test_serve_host_check_browser.py
           tests/test_serve_request_paths_run.py
+          tests/test_proxy_relay.py

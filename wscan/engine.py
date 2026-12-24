@@ -1752,6 +1752,7 @@ class ScanEngine:
         if self._redaction_skipped:  # 4 文字未満の資格情報値は値ベース redaction の対象外（限界の記録）
             self.wave_errors.append("redaction_skipped_short_secret:" + ",".join(self._redaction_skipped))
         self.payload_gen.wave_errors = self.wave_errors
+        self._browser.on_proxy_error = self._record_scan_note
         # フィールド単位の attack 時間ボックス。stored sink（コメント欄等）で反射
         # スキャナ＋evolution/mutation wave が alert flood を積み、単一フィールドが数千秒を消費して
         # 以降のフィールドを SCAN_TIMEOUT で starve させる回帰を防ぐ（実測: comment 1 件で 2587s）。
@@ -9248,8 +9249,10 @@ class ScanEngine:
             return
         found = self.flag_finder.find(text)
         for flag in found:
-            # 同じ flag を伏せる前後の本文の両方から見つけるので、伏せた形で重複を見る。
-            if output_masks.mask(flag) not in [output_masks.mask(f) for f, _ in self.ctf_found_flags]:
+            # 同じ flag を伏せる前後の本文の両方から見つけるので、生と伏せた形の組だけ重複にする
+            # （秘密の値だけが違う 2 件は別の flag）。
+            masked = output_masks.mask(flag)
+            if not any(flag == f or flag == output_masks.mask(f) or masked == f for f, _ in self.ctf_found_flags):
                 self.ctf_found_flags.append((flag, source))
                 console.print()
                 console.print(

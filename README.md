@@ -522,7 +522,7 @@ python3 main.py scan URL [URL ...] [options]
 | `--accounts-file FILE` | 空 | `accounts:` 配列を持つ YAML |
 | `--auto-register` | 無効 | テストアカウント自動登録 |
 | `--auto-register-count N` | `2` | 自動登録数 |
-| `--proxy URL` | 空 | 通常/Agent Browser と httpx の HTTP プロキシ |
+| `--proxy URL` | 空 | 通常/Agent Browser と httpx の HTTP プロキシ。認証付きは `http://user:pass@host:port`（[認証は Basic だけ](#認証付きプロキシ)） |
 | `--tls-client-cert FILE` / `--tls-client-key FILE` | 空 | mTLS 用 PEM 証明書/秘密鍵 |
 | `--tls-client-pfx FILE` | 空 | Playwright 用 PFX/PKCS#12 |
 | `--tls-client-cert-password TEXT` | 空 | 証明書/PFX パスフレーズ |
@@ -650,7 +650,7 @@ Agent は認証、全体探索、検査種別ごとの probe、独立再検証�
 - 秘密だけが違う 2 つの URL は、伏せた後は同じ表示になります。SARIF の fingerprint と差分比較でも区別できません。
 - `reproduce.sh` と `reproduction.json` では `${VULIX_SECRET_1}` のような環境変数の参照になります。`reproduce.sh` 冒頭のコメントに従って `export` してから実行してください（URL に書く形の値を入れます）。
 - Agent / Hybrid では、browser-use が内部で切り詰めてから渡す文字列（browser-use 自身のログ、画面内検索などのツール結果の抜粋と、それを引用した要約）は伏せ切れず、秘密の一部が残ることがあります。
-- 次は対象外です: URL の path に含めた秘密、URL の形でなく単独で現れた値、英数字まで percent encode された値（標準の encoder は英数字を変換しません）、スクリーンショット、手動巡回の記録と flow ファイル（再生に使います）、以前のスキャンで保存済みのファイル。実行中に強制終了した場合は、終了時の確認が走らないため、伏せ切れないファイルが残ることがあります。
+- 次は対象外です: URL の path に含めた秘密、URL の形でなく単独で現れた値、秘密や引数名の途中に非表示の要素が挟まるリンクの表示文字列、4000 字を超える非表示の文字より後ろにあって CSS が大文字小文字を変えるリンクの秘密、英数字まで percent encode された値（標準の encoder は英数字を変換しません）、スクリーンショット、手動巡回の記録と flow ファイル（再生に使います）、以前のスキャンで保存済みのファイル。実行中に強制終了した場合は、終了時の確認が走らないため、伏せ切れないファイルが残ることがあります。
 
 ### `triage` — ペイロード非投入の高速評価
 
@@ -1325,6 +1325,15 @@ OpenAPI 2.0/3.x、Swagger JSON/YAML、Postman Collection から URL、共通ヘ�
 ### 対象へ接続できない
 
 対象 URL、VPN、DNS、プロキシ、クライアント証明書、CA を確認します。社内 CA を検証する場合は `--tls-ca-cert` と `--tls-verify`、通信を観察する場合は `--proxy http://127.0.0.1:8080` を使います。
+
+### 認証付きプロキシ
+
+通常・Hybrid のブラウザは、認証付きの `--proxy` を手元（`127.0.0.1`）の中継を通して使います。上流プロキシのユーザー名とパスワードはブラウザへ渡さないため、検査対象の認証要求（401）へ送られることはありません。ブラウザに渡すのは実行ごとの使い捨ての資格情報で、401 を返す対象にはこの値が届くことがありますが、手元の中継以外では使えず、実行が終わると無効です。
+
+- 対応する認証は Basic だけです。Digest / NTLM だけを受け付けるプロキシは使えません（console とレポートの observability に `proxy_error:auth_scheme_unsupported` が出ます。資格情報の誤りは `proxy_error:auth_rejected`）。平文 HTTP の 407 は応答画面がそのまま出るため、対象自身が `Proxy-Authenticate` 付きの 407 を返しても同じ note が出ます。
+- `https://` のプロキシは証明書を検証します。ブラウザの接続は `scan` の `--tls-ca-cert` の CA で検証します（`proxy_error:tls_verification_failed`）。`--tls-verify` の有無にかかわらず検証します。
+- httpx で直接送る検査は、プロキシの証明書の検証に `--tls-ca-cert` を使いません。社内 CA は環境変数 `SSL_CERT_FILE` にも指定してください。`SSL_CERT_FILE` は既定の CA を置き換える（中継や LLM API などの HTTPS 接続に効く）ため、必要な公開 CA も含むファイルにします。
+- `--tls-ca-cert` は `scan` だけの指定で、`triage` / `record` / 手動巡回は OS と Python の既定の CA を使います。中継は Python の既定の CA を使うため、OS の証明書ストアにだけ入れた社内 CA は使えないことがあります。
 
 ### ログイン後の画面を検査できない
 

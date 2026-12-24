@@ -1,6 +1,15 @@
 from wscan.browser import _playwright_proxy_options
 
 
+def _assert_relay_only(launch_proxy, context_proxy):
+    """ブラウザへは手元の中継と使い捨ての資格情報だけを渡す。"""
+    assert launch_proxy == context_proxy
+    assert launch_proxy["server"].startswith("http://127.0.0.1:")
+    assert launch_proxy["server"] != "http://127.0.0.1:8080"
+    assert "user" != launch_proxy["username"] and "secret" != launch_proxy["password"]
+    assert "secret" not in str(launch_proxy)
+
+
 def test_playwright_proxy_options_split_credentials_and_preserve_safe_cases():
     assert _playwright_proxy_options("http://user:pass@proxy.test:8080") == {
         "server": "http://proxy.test:8080", "username": "user", "password": "pass"
@@ -89,11 +98,7 @@ def test_manual_crawl_session_applies_playwright_proxy_options():
             await session.start("http://example.com", "out.json", proxy="http://user:secret@127.0.0.1:8080")
             launch_kwargs = mock_chromium.launch.call_args[1]
             context_kwargs = mock_browser.new_context.call_args[1]
-            expected_proxy = {"server": "http://127.0.0.1:8080", "username": "user", "password": "secret"}
-            assert launch_kwargs["proxy"] == expected_proxy
-            assert context_kwargs["proxy"] == expected_proxy
-            assert "secret" not in launch_kwargs["proxy"]["server"]
-            assert "secret" not in context_kwargs["proxy"]["server"]
+            _assert_relay_only(launch_kwargs["proxy"], context_kwargs["proxy"])
 
     asyncio.run(run_manual())
 
@@ -130,11 +135,7 @@ def test_triage_engine_applies_playwright_proxy_options():
             await triage.run()
             launch_kwargs = mock_chromium.launch.call_args[1]
             context_kwargs = mock_browser.new_context.call_args[1]
-            expected_proxy = {"server": "http://127.0.0.1:8080", "username": "user", "password": "secret"}
-            assert launch_kwargs["proxy"] == expected_proxy
-            assert context_kwargs["proxy"] == expected_proxy
-            assert "secret" not in launch_kwargs["proxy"]["server"]
-            assert "secret" not in context_kwargs["proxy"]["server"]
+            _assert_relay_only(launch_kwargs["proxy"], context_kwargs["proxy"])
 
     asyncio.run(run_triage())
 
@@ -171,10 +172,6 @@ def test_flow_recorder_applies_playwright_proxy_options():
                 pass
             launch_kwargs = mock_chromium.launch.call_args[1]
             context_kwargs = mock_browser.new_context.call_args[1]
-            expected_proxy = {"server": "http://127.0.0.1:8080", "username": "user", "password": "secret"}
-            assert launch_kwargs["proxy"] == expected_proxy
-            assert context_kwargs["proxy"] == expected_proxy
-            assert "secret" not in launch_kwargs["proxy"]["server"]
-            assert "secret" not in context_kwargs["proxy"]["server"]
+            _assert_relay_only(launch_kwargs["proxy"], context_kwargs["proxy"])
 
     asyncio.run(run_flow())
