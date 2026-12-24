@@ -4083,6 +4083,7 @@ class BaseScanner(ABC):
         injection_point: Optional[InjectionPoint] = None,
         cvss_score: Optional[float] = None,
         cvss_vector: str = "",
+        verification_url: str = "",
     ) -> Finding:
         """Create and record a finding."""
         if screenshot_b64 is None:
@@ -4185,6 +4186,9 @@ class BaseScanner(ABC):
             ),
             injection_source=(injection_point.source if injection_point else ""),
         )
+        if verification_url:
+            # 保存しない実行時の値。置き換え（下）で戻り値が None になる場合もあるので、ここで付ける。
+            finding.verification_url = finding._verification_url = verification_url
         if output_masks.replace_restored(self.engine.all_findings, finding, finding_dedup_key_for):
             return None  # 読み戻した finding を見つけ直した（件数も通知も増やさない）
         self.findings.append(finding)

@@ -23,7 +23,7 @@ from urllib.parse import urljoin, urlparse, urlsplit
 from playwright.async_api import async_playwright, Browser, BrowserContext, Page, Request, Response
 from rich.console import Console
 
-from . import session_guard
+from . import output_masks, session_guard
 from .form_validation import (
     is_blocked_by_constraint_validation,
     should_retry_with_validation_bypass,
@@ -3027,7 +3027,7 @@ class BrowserManager:
                             || el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
                         out.push({
                             url: clean,
-                            text: text.slice(0, 120),
+                            text: text.slice(0, 4000),
                             selector: selectorFor(el),
                             rect: { x: Math.round(r.left), y: Math.round(r.top),
                                     w: Math.round(r.width), h: Math.round(r.height) },
@@ -3046,6 +3046,9 @@ class BrowserManager:
                     return out;
                 }
             """, base_url)
+            # 表示文字列はここで伏せてから切る（JS 側で先に切ると秘密の断片が残る）。
+            for entry in entries:
+                entry["text"] = output_masks.clip(entry.get("text", ""), 120)
             if same_domain:
                 base = urlparse(base_url)
                 entries = [e for e in entries if urlparse(e["url"]).netloc == base.netloc]

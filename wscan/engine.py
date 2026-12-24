@@ -10582,7 +10582,7 @@ class ScanEngine:
 
         findings_summary_raw = "\n".join(
             f"- [{f.severity.upper()}] {f.check_type} on {f.url} "
-            f"(field: {f.field_name}): {f.evidence[:150]}"
+            f"(field: {f.field_name}): {output_masks.clip(f.evidence, 150)}"
             for f in self.all_findings[:60]
         )
         wrapped_summary = wrap_untrusted_observation(
@@ -10635,7 +10635,7 @@ class ScanEngine:
         finding_fixes: list[dict] = []
         for f in high_critical:
             wrapped_finding_evidence = wrap_untrusted_observation(
-                f.evidence[:300],
+                output_masks.clip(f.evidence, 300),
                 source=ContentSource.HTTP.value,
                 origin=f.url,
                 content_type=ContentType.EVIDENCE.value,

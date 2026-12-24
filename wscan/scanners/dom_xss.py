@@ -34,7 +34,8 @@ _HOOK_SCRIPT = r"""
 
     function _record(sink, data) {
         if (typeof data === 'string' && data.indexOf(_marker) !== -1) {
-            window.__wscan_domxss_log.push({sink: sink, data: data.slice(0, 200)});
+            // 伏せる前に切ると秘密の断片が残る。出力の切り詰めと判定の範囲は Python 側で行う。
+            window.__wscan_domxss_log.push({sink: sink, data: data.slice(0, 65536)});
         }
     }
 
@@ -238,7 +239,7 @@ class DOMXSSScanner(BaseScanner):
         for entry in log:
             sink = entry.get("sink", "unknown")
             data = entry.get("data", "")
-            if marker in data:
+            if marker in data[:200]:
                 finding = await self.record_finding(
                     url=ip.url,
                     field_name=field_name,
@@ -320,7 +321,7 @@ class DOMXSSScanner(BaseScanner):
                 for entry in log or []:
                     sink = entry.get("sink", "unknown")
                     data = entry.get("data", "")
-                    if marker in data:
+                    if marker in data[:200]:
                         finding = await self.record_finding(
                             url=ip.url,
                             field_name=field_name,
@@ -384,7 +385,7 @@ class DOMXSSScanner(BaseScanner):
                     hook_observed = await br.page.evaluate("() => Array.isArray(window.__wscan_domxss_log)") is True
                 except Exception:
                     hook_observed = False
-            matched = any(marker in (e.get("data", "") or "") for e in log or [])
+            matched = any(marker in (e.get("data", "") or "")[:200] for e in log or [])
             # The legacy oracle below is unchanged; evidence accepts only an explicitly bound dialog.
             dialog_match = context and any(marker in message for message in context["dialogs"].values())
             req = (pair or {}).get("request") or {}
@@ -503,7 +504,7 @@ class DOMXSSScanner(BaseScanner):
             return None
 
         for entry in log or []:
-            if marker in (entry.get("data", "") or ""):
+            if marker in (entry.get("data", "") or "")[:200]:
                 return True
 
         if self.browser.dialog_fired and marker in self.browser.dialog_message:

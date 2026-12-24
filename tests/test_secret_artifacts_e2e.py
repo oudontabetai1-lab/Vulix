@@ -79,7 +79,18 @@ class _Target(_Handler):
         basic = base64.b64decode(self.headers.get("authorization", "").partition("Basic ")[2]).decode()
         once = quote(f"http://{basic}{'@' if basic else ''}{self.headers.get('host')}{self.path}", safe="")
         twice = quote(once, safe="")
-        self._send(200, f"<h1>Shop</h1><p>you searched {query.get('q', [''])[0]}</p>{error}"
+        # ブラウザ内で切り詰める 2 つの経路（リンクの表示文字列は 120 字、DOM に入る文字列は 200 字）で、
+        # 切れ目が秘密の途中に来る長さにする。
+        shown = f"http://{self.headers.get('host')}/?token={SECRETS[1]}"
+        label = "x" * (112 - len(shown) + len(SECRETS[1])) + shown
+        sink = ('<div id="out"></div><script>'
+                'var s = new URLSearchParams(location.search), p = s.get("page"), t = s.get("token");'
+                'if (p && t) { var head = location.origin + "/?token=";'
+                ' document.getElementById("out").innerHTML ='
+                ' p + "y".repeat(Math.max(0, 192 - p.length - head.length)) + head + t; }'
+                '</script>')
+        self._send(200, f"<h1>Shop</h1><p>you searched {query.get('q', [''])[0]}</p>{error}{sink}"
+                        f'<a href="/about">{label}</a>'
                         '<form action="/search"><input name="q">'
                         f'<input type="hidden" name="return_to" value="{once}">'
                         f'<input type="hidden" name="twice" value="{twice}"><button>go</button></form>'
@@ -192,8 +203,8 @@ def test_scan_console_files_and_read_apis_contain_no_configured_secret(tmp_path,
     scan = subprocess.run([
         sys.executable, "-c", runner, "scan",
         f"http://op:DumTargetPw-A1@127.0.0.1:{target}/?page=1&view={'v' * 24}&token=DumTargetTok-B2&api_key=Dum%2BEnc%2FL2%3D",
-        "--no-monitor", "--headless", "--checks", "xss", "sqli", "--depth", "1", "--max-payloads", "2",
-        "--delay", "0", "--llm", "openai_compatible", "--openai-model", "m",
+        "--no-monitor", "--headless", "--checks", "xss", "sqli", "dom_xss", "--spa-crawl", "--depth", "1",
+        "--max-payloads", "2", "--delay", "0", "--llm", "openai_compatible", "--openai-model", "m",
         "--llm-base-url", f"http://lu:DumLlmPw-F6@127.0.0.1:{hook}/v1?ver=DumLlmQ-G7",
         "--proxy", f"http://pu:DumProxyPw-E5@127.0.0.1:{proxy}",
         "--login-url", f"http://127.0.0.1:{target}/login?k=DumLoginQ-C3#DumLoginFrag-D4",
@@ -203,7 +214,10 @@ def test_scan_console_files_and_read_apis_contain_no_configured_secret(tmp_path,
     ], capture_output=True, text=True, env=env, cwd=tmp_path, timeout=600)
 
     assert (output / "evidence.json").is_file() and (output / "report.html").is_file(), scan.stdout[-3000:]
-    assert json.loads((output / "evidence.json").read_text(encoding="utf-8"))["findings"]
+    evidence = (output / "evidence.json").read_text(encoding="utf-8")
+    assert json.loads(evidence)["findings"]
+    assert '"dom_xss"' in evidence  # DOM の経路を通っている
+    assert "x" * 40 in (output / "report.html").read_text(encoding="utf-8")  # リンクの表示文字列も出ている
     calls = (output / "llm_calls.jsonl").read_text(encoding="utf-8")
     assert '"connection_id": "backup"' in calls, calls[-2000:]  # 切り替えが実際に起きた
     assert HOOKED

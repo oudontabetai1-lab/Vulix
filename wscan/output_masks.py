@@ -378,11 +378,13 @@ def replace_restored(findings: list, finding, key_of) -> bool:
     masked = (mask(key[0]), *key[1:])
     if masked == key:
         return False
-    for index, old in enumerate(findings):
-        if is_unresolved(old.url) and key_of(old) == masked:
-            findings[index] = finding
-            return True
-    return False
+    matches = [i for i, old in enumerate(findings) if is_unresolved(old.url) and key_of(old) == masked]
+    if not matches:
+        return False
+    # 秘密だけが違う finding は同じ形になる。payload が同じものがあれば、それを置き換える。
+    payload = mask(finding.payload)
+    findings[next((i for i in matches if mask(findings[i].payload) == payload), matches[0])] = finding
+    return True
 
 
 def drop_reseen(urls) -> set:

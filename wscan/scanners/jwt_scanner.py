@@ -40,6 +40,7 @@ from wscan.scanner_contract import (
     ValueKind,
 )
 
+from .. import output_masks
 from .base import BaseScanner, Finding
 
 if TYPE_CHECKING:
@@ -282,7 +283,7 @@ class JWTScanner(BaseScanner):
         for hname, hval in resp.headers.multi_items():
             if hname.lower() == "set-cookie":
                 for m in _JWT_RE.finditer(hval):
-                    jwts.append((m.group(0), f"Set-Cookie: {hval[:80]}"))
+                    jwts.append((m.group(0), f"Set-Cookie: {output_masks.clip(hval, 80)}"))
             if hname.lower() == "authorization":
                 for m in _JWT_RE.finditer(hval):
                     jwts.append((m.group(0), "Authorization response header"))

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import html
 import io
@@ -27,17 +28,20 @@ from starlette.testclient import TestClient
 
 import wscan.monitor as monitor_mod
 from wscan import checkpoint as cp
-from wscan import notification, output_masks, preflight, url_scope
+from wscan import attack_planner, json_body_detect, notification, output_masks, preflight, probe_evidence_ledger, url_scope
 from wscan.action_plan import write_action_plan
 from wscan.agent_engine import AgentEngine
 from wscan.agent_scanner_tools import AgentScannerTools
+from wscan.browser import BrowserManager
 from wscan.diff_scan import diff
 from wscan.engine import ScanEngine
 from wscan.injection_point import InjectionPoint
 from wscan.llm_agent_browser import security_probe_allowed
 from wscan.monitor import MonitorServer
+from wscan.report import ReportGenerator
 from wscan.reproduction import write_reproduction_package
 from wscan.scanners.base import Finding, finding_dedup_key
+from wscan.scanners.race_condition import get_verification_url
 
 PASSWORD = "DumPw-Aa1"
 TOKEN = "DumTok-Bb2"
@@ -395,6 +399,11 @@ def test_a_restored_finding_is_replaced_by_the_one_seen_again():
         assert [f.url for f in findings] == [A, other]
         # 残りが無ければ、置き換えずに新しい finding として扱わせる。
         assert not output_masks.replace_restored(findings, _finding(A), key_of)
+        # 秘密だけが違う復元が 2 件なら、payload が同じ方を置き換える。
+        first, second, seen = _finding(output_masks.mask(A)), _finding(output_masks.mask(other)), _finding(other)
+        second.payload = seen.payload = "second"
+        findings = [first, second]
+        assert output_masks.replace_restored(findings, seen, key_of) and findings == [first, seen]
 
 
 def test_resume_keeps_every_restored_finding(tmp_path):
@@ -648,7 +657,8 @@ def test_cutting_at_any_position_leaves_no_piece_of_a_secret():
     assert output_masks.window(_CUT_TEXT, -3, 5) == _CUT_TEXT[:5]
 
 
-@pytest.mark.parametrize("secret", ["Dum%25Pw-Aa1", "Dum Pw/Aa1", "Dum'Pw\\Aa1", 'Dum"Pw<Aa1'])
+@pytest.mark.parametrize("secret", ["Dum%25Pw-Aa1", "Dum Pw/Aa1", "Dum'Pw\\\\Aa1", 'Dum"Pw<Aa1',
+                                    "Dumpa\\\\ss-Aa1", "Dum100%25-Aa1", "Dumk&amp;z-Aa1"])
 def test_decoded_and_escaped_forms_of_a_value_are_masked(secret):
     url = f"http://127.0.0.1:9/?token={quote(secret, safe='')}"
     with output_masks.scope({"proxy": url}):
@@ -694,3 +704,161 @@ def test_notifications_do_not_carry_configured_secrets(monkeypatch):
         asyncio.run(notification.NotificationManager("http://127.0.0.1:9/hook")._send(
             {"text": TARGET, "blocks": [{"url": URLS["login_url"]}]}))
     assert sent and not _leaks(json.dumps(sent))
+
+
+def test_a_replaced_finding_is_verified_like_a_fresh_one(tmp_path):
+    url = "http://127.0.0.1:9/transfer?page=DumPage-Z1&token=DumTok-A1"
+    display = url.replace("DumTok-A1", "<redacted>")
+    with output_masks.scope({"target_urls": [url]}, restored={url}):
+        engine = ScanEngine(url=url, checks=["race_condition"], output_dir=str(tmp_path),
+                            llm_provider="none")
+        scanner = engine.scanners["race_condition"]
+        engine.all_findings = [Finding(
+            check_type="race_condition", severity="high", url=output_masks.mask(display),
+            field_name="(page-level race)", payload="p", evidence="e", request={}, response={},
+            evidence_type="race_condition_burst")]
+
+        async def burst(*args, **kwargs):
+            return [SimpleNamespace(status_code=200)]
+
+        scanner._send_burst = burst
+        scanner.current_page_pair = lambda _url: {"request": {"method": "POST"}}
+        scanner._classify_responses = lambda *args: ("e", {"success_count": 2, "duplicate_count": 1})
+        scanner.browser = SimpleNamespace(screenshot_b64=lambda **kwargs: asyncio.sleep(0, ""),
+                                          dialog_screenshot_b64="")
+        assert asyncio.run(scanner.scan_page(url)) == []
+        [found] = engine.all_findings
+        assert found.url == display and get_verification_url(found) == url
+
+
+def test_a_value_encoded_many_times_over_is_masked():
+    secret = "Dum/Pw-Aa1"
+    written = secret
+    for _ in range(12):
+        written = quote(written, safe="")
+    with output_masks.scope({"proxy": f"http://127.0.0.1:9/?token={quote(secret, safe='')}"}):
+        assert output_masks.mask(f"token={written}") == f"token={output_masks.MARK}"
+
+
+def test_a_trailing_backslash_leaves_the_next_quote_escaped():
+    with output_masks.scope({"proxy": "http://127.0.0.1:9/?token=DumLast%5C"}):
+        masked = output_masks.mask(json.dumps({"a": '/?token=DumLast\\" next', "b": 1}))
+    assert "DumLast" not in masked and json.loads(masked)["b"] == 1
+
+
+def _cut_inside_a_secret(limit: int, lead: int = 0) -> list[str]:
+    """*limit* で切ると規則が当たらなくなる文字列（``@`` の直前、値の途中）。
+
+    ``k`` は秘密らしくない名前なので、呼び出し側の別の伏せ方には掛からない。
+    """
+    cuts = ((TARGET, PASSWORD, len(PASSWORD)), (TARGET, TOKEN, 8), (URLS["login_url"], "DumLogin-Cc3", 8))
+    return ["x" * (limit - lead - url.index(secret) - visible) + url + " tail" for url, secret, visible in cuts]
+
+
+def _clip_callers():
+    """切り詰めて出力する関数。*text* を渡し、出力される文字列を返す。"""
+    def report(method, text):
+        fake = SimpleNamespace(_escape=lambda value: value)
+        if method == "_format_request":
+            return ReportGenerator._format_request(fake, {"url": "u", "post_data": text})
+        return ReportGenerator._format_response(fake, {"status": 200}, SimpleNamespace(response={"body": text}))
+
+    def plan_table(text):
+        out = io.StringIO()
+        plan = SimpleNamespace(page_purpose=text, sorted_fields=lambda: [])
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(attack_planner, "console", Console(file=out, width=4000, color_system=None))
+            attack_planner.AttackPlanner._print_plan_summary(None, plan)
+        return out.getvalue()
+
+    return [
+        ("finding", 500, lambda text: Finding(
+            check_type="xss", severity="high", url="http://127.0.0.1:9/", field_name="q", payload="p",
+            evidence="e", request={}, response={"body": text}).to_dict()["response_body_excerpt"]),
+        ("report-request", 500, lambda text: report("_format_request", text)),
+        ("report-response", 1000, lambda text: report("_format_response", text)),
+        ("ledger-excerpt", 200, lambda text: probe_evidence_ledger._redact_excerpt(text, 200)),
+        ("ledger-gap", 120, lambda text: probe_evidence_ledger.summarize_probe_events(
+            [], purpose="report", gaps=[text]).coverage_gap[0]),
+        ("json-match", 200, lambda text: json_body_detect._first_match(text, [r"x.*"])),
+        ("plan", 80, plan_table),
+    ]
+
+
+@pytest.mark.parametrize("name,limit,write", _clip_callers(), ids=[c[0] for c in _clip_callers()])
+def test_excerpts_are_masked_before_they_are_cut(name, limit, write):
+    with output_masks.scope(URLS):
+        for text in _cut_inside_a_secret(limit):
+            assert not _pieces(write(text)), name
+
+
+def test_dom_sink_judgment_looks_at_the_same_range_and_the_excerpt_is_masked(tmp_path):
+    with output_masks.scope(URLS):
+        engine = ScanEngine(url="http://127.0.0.1:9/", checks=["dom_xss"], output_dir=str(tmp_path),
+                            llm_provider="none")
+        scanner = engine.scanners["dom_xss"]
+        seen = []
+
+        async def record(**kwargs):
+            seen.extend((kwargs["evidence"], kwargs["evidence_details"]["data_excerpt"]))
+
+        async def quiet(*args, **kwargs):
+            return None
+
+        scanner.record_finding, scanner.log_payload_test = record, quiet
+        scanner._field_budget_gate = lambda: False
+        marker_width = len("__WSCAN_DOMXSS__") + 8
+        texts = [text for limit in (120, 200) for text in _cut_inside_a_secret(limit, marker_width)]
+        # 最後は marker が判定の範囲（先頭 200 字）の外。
+        for text in (*texts, "x" * 250 + " "):
+            async def observe(ip, payload, marker, **kwargs):
+                padding, found, tail = text.partition("http")
+                data = padding + marker + (found + tail if found else TARGET)
+                return "", {}, [{"sink": "innerHTML", "data": data}], ""
+
+            scanner._observe_payload = observe
+            scanner.evolved_payloads = lambda *args, **kwargs: _no_payloads()
+            asyncio.run(scanner.scan_injection_point(
+                InjectionPoint.for_url_param("http://127.0.0.1:9/?q=1", "q"), {"name": "q"}))
+        assert len(seen) == 2 * len(texts) and not any(map(_pieces, seen))
+
+
+async def _no_payloads():
+    return []
+
+
+def test_link_text_is_masked_before_it_is_cut():
+    """ブラウザ内では長めに切り、伏せてから 120 字にする。"""
+    text = "x" * 100 + TARGET
+
+    class Page:
+        async def evaluate(self, script, *args):
+            assert "text.slice(0, 4000)" in script
+            return [{"url": "http://127.0.0.1:9/a", "text": text}]
+
+    async def no_links(*args, **kwargs):
+        return []
+
+    browser = BrowserManager.__new__(BrowserManager)
+    browser._page, browser.collect_links = Page(), no_links
+    with output_masks.scope(URLS):
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(BrowserManager, "page", property(lambda self: self._page), raising=False)
+            [entry] = asyncio.run(browser.collect_links_rich("http://127.0.0.1:9/"))
+        assert len(entry["text"]) <= 120 and not _pieces(entry["text"])
+
+
+def test_a_skipped_masked_url_is_recorded(tmp_path):
+    with output_masks.scope(URLS):
+        engine = ScanEngine(url="http://127.0.0.1:9/", checks=["directory_artifacts"],
+                            output_dir=str(tmp_path), llm_provider="none")
+        scanner = engine.scanners["directory_artifacts"]
+
+        async def fetch(url, origin):
+            return SimpleNamespace(url=url, text="", status_code=404, headers={}, content=b"")
+
+        scanner._fetch = fetch
+        engine.reached_urls = {output_masks.mask(TARGET)}
+        with contextlib.suppress(Exception):  # 見たいのは記録だけ
+            asyncio.run(scanner.scan_page("http://127.0.0.1:9/"))
+    assert "unresolved_url_skipped:directory_artifacts" in engine.wave_errors

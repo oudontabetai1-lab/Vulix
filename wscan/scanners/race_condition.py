@@ -546,10 +546,9 @@ class RaceConditionScanner(BaseScanner):
             confidence="likely",
             evidence_type="race_condition_burst",
             evidence_details=details,
+            verification_url=verification_url,
         )
         if finding:
-            finding.verification_url = verification_url
-            finding._verification_url = verification_url
             return [finding]
         return []
 
@@ -629,10 +628,9 @@ class RaceConditionScanner(BaseScanner):
                 confidence="likely",
                 evidence_type="race_condition_burst",
                 evidence_details=details,
+                verification_url=verification_url,
             )
             if finding:
-                finding.verification_url = verification_url
-                finding._verification_url = verification_url
                 return [finding]
             return []
 
