@@ -29,6 +29,7 @@ from .form_validation import (
     should_retry_with_validation_bypass,
 )
 from .header_scope import headers_allowed_for_url
+from .proxy_relay import start_proxy_relay
 from .tls_config import TLSConfig
 from .url_normalize import normalize_proxy_server, split_proxy_credentials
 from .url_scope import origin_string
@@ -872,6 +873,9 @@ class BrowserManager:
         # 空白のみ/scheme 欠落/不正値を正規化（不正なら実行前に明示エラー）。
         # そのまま launch に渡すと Playwright が "Invalid URL" で落ちるため。
         self.proxy = normalize_proxy_server(proxy)  # e.g. "http://127.0.0.1:8080"
+        # 認証付き proxy のとき init で起動する手元の中継（ブラウザへは資格情報を渡さない）。
+        self._proxy_relay = None
+        self.on_proxy_error = None
         self.sleep_factor = sleep_factor
         self.tls_config = tls_config or TLSConfig()
         self.target_url = target_url
@@ -941,12 +945,18 @@ class BrowserManager:
         self.last_probe_delivered: bool = True
         self.last_probe_delivery_reason: str = "not_submitted"
 
+    @property
+    def _browser_proxy(self) -> str:
+        """Playwright へ渡す proxy URL。中継があれば中継（worker は親のものを使う）。"""
+        relay = getattr(getattr(self, "_real", self), "_proxy_relay", None)
+        return relay.url if relay else getattr(self, "proxy", "")
+
     def _context_options(self) -> dict[str, Any]:
         """BrowserContext 生成用のオプション dict を構築する。"""
         return build_browser_context_options(
             target_url=getattr(self, "target_url", ""),
             tls_config=getattr(self, "tls_config", None),
-            proxy=getattr(self, "proxy", ""),
+            proxy=self._browser_proxy,
             user_agent=getattr(self, "DEFAULT_USER_AGENT", ""),
             extra_headers=getattr(self, "extra_headers", None),
             header_scope_origins=getattr(self, "header_scope_origins", None),
@@ -983,8 +993,13 @@ class BrowserManager:
             except Exception:
                 self._header_debug_port = None
         launch_kwargs: dict = {"headless": self.headless, "args": launch_args}
+        if getattr(self, "_proxy_relay", None):
+            await self._proxy_relay.close()
+        self._proxy_relay = await start_proxy_relay(
+            self.proxy, ca_cert=getattr(getattr(self, "tls_config", None), "ca_cert", ""),
+            on_error=getattr(self, "on_proxy_error", None))
         if self.proxy:
-            launch_kwargs["proxy"] = _playwright_proxy_options(self.proxy)
+            launch_kwargs["proxy"] = _playwright_proxy_options(self._browser_proxy)
         self._browser = await self._playwright.chromium.launch(**launch_kwargs)
         self.browser_session.engine = getattr(getattr(self._browser, "browser_type", None), "name", "chromium")
         capabilities = {"navigate", "click", "fill", "observe", "pause", "handoff", "resume"}
@@ -3028,7 +3043,7 @@ class BrowserManager:
                         out.push({
                             url: clean,
                             text: text.slice(0, 4000),
-                            raw: (el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 4000),
+                            raw: (el.textContent || '').replace(/\\s+/g, ' ').trim(),
                             selector: selectorFor(el),
                             rect: { x: Math.round(r.left), y: Math.round(r.top),
                                     w: Math.round(r.width), h: Math.round(r.height) },
@@ -4010,7 +4025,7 @@ class BrowserManager:
 
         ctx = await self._browser.new_context(
             ignore_https_errors=True,
-            proxy=_playwright_proxy_options(self.proxy),
+            proxy=_playwright_proxy_options(self._browser_proxy),
         )
         try:
             page = await ctx.new_page()
@@ -4140,6 +4155,12 @@ class BrowserManager:
                 )
         except Exception:
             pass
+        finally:
+            # 中止でブラウザの終了が途中になっても、中継は残さない。
+            relay = getattr(self, "_proxy_relay", None)
+            if relay:
+                self._proxy_relay = None
+                await relay.close()
 
 
 class WorkerBrowser(BrowserManager):

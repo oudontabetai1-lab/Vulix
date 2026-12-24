@@ -891,6 +891,19 @@ def test_cms_judges_the_original_body_and_saves_a_masked_one(tmp_path):
         assert "FLAG{late}" not in saved and len(engine.ctf_found_flags) == 2
 
 
+def test_ctf_flags_differing_only_by_a_secret_stay_two(tmp_path):
+    other = "DumToken-Ee5"
+    with output_masks.scope({"target_urls": [f"http://h/?token={TOKEN}", f"http://h/?token={other}"]}):
+        engine = _engine(tmp_path, "cms")
+        engine.flag_finder = FlagFinder()
+        first, second = f"FLAG{{/?token={TOKEN}}}", f"FLAG{{/?token={other}}}"
+        masked = output_masks.mask(first)
+        assert masked != first and masked == output_masks.mask(second)
+        for text in (first, second, masked, first):
+            engine._check_page_for_flags(text, "page")
+        assert [flag for flag, _ in engine.ctf_found_flags] == [first, second]
+
+
 def test_jwt_cookie_excerpt_is_masked_before_it_is_cut(tmp_path):
     token = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln"
     cookies = [f"sid={token}; u={text}" for text in _cut_inside_a_secret(80, len(f"sid={token}; u="))]

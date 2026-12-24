@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Optional
 
 from wscan.browser import _playwright_proxy_options
+from wscan.proxy_relay import browser_proxy
 from wscan.url_normalize import normalize_proxy_server
 
 
@@ -266,13 +267,13 @@ class FlowRecorder:
         from playwright.async_api import async_playwright
 
         effective_proxy = normalize_proxy_server(proxy) if proxy is not None else self.proxy
-        proxy_opt = _playwright_proxy_options(effective_proxy)
 
         print(f"[FlowRecorder] 記録開始: {start_url}")
         print("[FlowRecorder] 操作を行い、終了したら Ctrl+C を押してください。")
         steps: list[dict] = [{"action": "navigate", "url": start_url}]
 
-        async with async_playwright() as pw:
+        async with browser_proxy(effective_proxy) as proxy_url, async_playwright() as pw:
+            proxy_opt = _playwright_proxy_options(proxy_url)
             launch_kwargs: dict = {"headless": headless}
             if proxy_opt:
                 launch_kwargs["proxy"] = proxy_opt
