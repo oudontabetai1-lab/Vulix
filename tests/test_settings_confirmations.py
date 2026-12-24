@@ -274,6 +274,43 @@ def test_websocket_rejects_loosening_a_pinned_llm_limit(monkeypatch):
     assert [f["data"]["reason_code"] for f in frames if f.get("type") == "scan_rejected"] == ["llm_policy_locked"]
 
 
+@pytest.mark.parametrize("server,llm_config", [
+    ({"llm_send_policy": "disabled"}, {"llm_send_policy": "local_only"}),
+    ({"allowed_llm_endpoints": ALLOWED}, {"allowed_llm_endpoints": []}),
+])
+def test_auto_config_cannot_loosen_a_pinned_llm_limit(monkeypatch, server, llm_config):
+    monkeypatch.delenv("WSCAN_LLM_SEND_POLICY", raising=False)
+    monitor = _monitor()
+    monitor.risk_baseline = server
+    with _client(monitor) as client:
+        response = client.post("/api/auto-config", json={
+            "description": "dummy", "llm_config": {"provider": "ollama", **llm_config}})
+    assert response.status_code == 403 and response.json()["reason_code"] == "llm_policy_locked"
+
+
+def test_auto_config_takes_connections_from_the_server_only(monkeypatch):
+    import wscan.auto_config as auto_config
+    import wscan.payload_gen as payload_gen
+
+    seen = []
+
+    async def generate(gen, description):
+        return {}
+
+    monkeypatch.setattr(auto_config, "generate_from_description", generate)
+    monkeypatch.setattr(payload_gen, "build_payload_generator_from_cfg",
+                        lambda cfg, **kwargs: seen.append(dict(cfg)))
+    monitor = _monitor()
+    monitor.llm_cfg = {"provider": "ollama"}
+    connection = {"id": "default", "provider": "openai_compatible", "base_url": EXTERNAL,
+                  "api_key_env": "DUMMY_KEY_ENV"}
+    sent = {key: [connection] for key in ("connections", "llm_connections")}
+    sent.update(role_connections={"planner": "default"}, llm_fallback={"fallback_connections": ["default"]})
+    with _client(monitor) as client:
+        assert client.post("/api/auto-config", json={"description": "dummy", "llm_config": sent}).status_code == 200
+    assert seen == [{"provider": "ollama"}]
+
+
 def test_screen_values_of_a_pinned_allowlist_are_accepted(tmp_path, monkeypatch):
     require_browser()
     captured = _isolate(monkeypatch, tmp_path)

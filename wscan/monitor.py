@@ -2017,6 +2017,12 @@ class MonitorServer:
                 if url_err:
                     return JSONResponse({"error": url_err, "reason_code": "redacted_url"}, status_code=400)
                 masks = restored_url_masks(body_cfg, resolved)
+                policy_err = self._llm_policy_error(resolved)
+                if policy_err:
+                    return JSONResponse({"error": policy_err, "reason_code": "llm_policy_locked"}, status_code=403)
+                # 接続の定義（API キーの環境変数名を含む）は、検査の要求と同じく設定ファイルだけから決める。
+                for key in ("connections", "llm_connections", "role_connections", "llm_fallback"):
+                    resolved.pop(key, None)
                 cfg.update(resolved)
             if not cfg or cfg.get("provider", "none") == "none":
                 return JSONResponse(
