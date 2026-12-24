@@ -61,6 +61,7 @@ tests/test_ui_app_accessibility.py # UIHarness headless accessibility (labels, l
 tests/test_settings_parity.py # setting entries match their declarations (no browser, no server, no scan)
 tests/test_secret_registry_scope.py # registered secrets stay masked across nested engine construction (no browser, no network)
 tests/test_scan_engine_arguments.py # engine arguments of unchanged CLI/screen/API settings (headless, loopback only, fake engine, no scan)
+tests/test_settings_precedence.py # documented precedence table matches the CLI, screen and API entry points (headless, loopback only, fake engine, no scan)
 tests/test_ui_app_screens_e2e.py # UIHarness headless /app main screens E2E tests (loopback only, no scan)
 tests/test_ui_app_setup_view.py # UIHarness headless /app Setup view interaction and validation tests (loopback only, no scan)
 tests/test_ui_app_shell.py # UIHarness headless /app shell layout, routing, and navigation tests (loopback only, no scan)

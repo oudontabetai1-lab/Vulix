@@ -424,3 +424,10 @@ def test_app_form_does_not_start_when_configured_values_cannot_be_read(tmp_path,
 
     assert seen["start_buttons"] == 0
     assert not captured
+
+
+def test_redaction_keeps_switches_whose_name_looks_secret():
+    cfg = {"toggles": {"token_lifecycle_manager": True}, "token_lifecycle_manager": False, "api_token": "dummy-value"}
+    assert main._redact_secrets(cfg, placeholder="") == {
+        "toggles": {"token_lifecycle_manager": True}, "token_lifecycle_manager": False, "api_token": "",
+    }

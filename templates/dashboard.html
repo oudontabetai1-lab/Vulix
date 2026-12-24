@@ -3978,7 +3978,7 @@ function mfaImapPassword() {
 }
 function applyMfaImap(cfg) {
   if (!cfg) return;
-  const set = (id, v) => { const el = document.getElementById(id); if (el && v !== undefined) el.value = v || ''; };
+  const set = (id, v) => { const el = document.getElementById(id); if (el && v !== undefined) el.value = v === false ? 'false' : (v || ''); };
   set('cfgMfaEmailAddress',   cfg.mfa_email_address);
   set('cfgMfaEmailImapHost',  cfg.mfa_email_imap_host);
   set('cfgMfaEmailImapPort',  cfg.mfa_email_imap_port);

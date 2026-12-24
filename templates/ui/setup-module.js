@@ -1311,6 +1311,8 @@
       if (Array.isArray(value) && name !== 'checks') {
         value = value.join(name === 'allowed_llm_endpoints' ? ',' : '\n');
       }
+      // 文字列の欄に入る false は空欄にせず、設定の値として送り返せる形にする。
+      if (typeof value === 'boolean' && field.type !== 'boolean') value = String(value);
       return Object.assign({}, field, { default: value });
     });
     return Object.assign({}, schema, { fields });

@@ -514,7 +514,8 @@ def _redact_nested(key, value, placeholder: str, secret_values: set[str], hint: 
     if lname in _SECRET_EXACT_KEYS and value not in ("", None):
         # 部分一致では拾えない明示キー（ログインPW・Cookie 等）を伏字にする。
         return placeholder
-    if value not in ("", None) and any(tok in lname for tok in _SECRET_KEY_TOKENS):
+    # 真偽値は秘密を持たない。名前に token などを含むスイッチまで伏せると値が変わる。
+    if value not in ("", None) and not isinstance(value, bool) and any(tok in lname for tok in _SECRET_KEY_TOKENS):
         # 秘匿キーの値は中身の形（list/dict 等）に依らず丸ごと伏せる。
         return placeholder
     if isinstance(value, dict):
