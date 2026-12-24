@@ -428,8 +428,10 @@ def target_in_scope(url: str, allowed: list, denied: list) -> bool:
     - allowed が空なら（denied 以外は）許可。
     共有サーバーで範囲外/内部資産への誤爆・悪用を防ぐためのガード。
     """
-    # ブラウザは http(s) の「\」を「/」として読む（``http://a\@b/`` の宛先は a）。
-    host = _scope_host(_host_of(str(url).replace("\\", "/")))
+    # 「\」はブラウザとほかの HTTP クライアントで宛先が変わる（``http://a\@b/``）ので通さない。
+    if "\\" in re.split(r"[?#]", str(url))[0]:
+        return False
+    host = _scope_host(_host_of(url))
     if not host:
         return False
     for d in (denied or []):

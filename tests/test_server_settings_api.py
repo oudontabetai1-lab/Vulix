@@ -385,11 +385,11 @@ def test_scope_refuses_hosts_a_browser_cannot_open(url):
     assert not target_in_scope(url, ["127.0.0.1", "allowed.example"], [])
 
 
-def test_scope_reads_a_backslash_as_the_browser_does():
-    url = "http://127.0.0.1\\@allowed.example/"
-    assert not target_in_scope(url, [], ["127.0.0.1"])
-    assert not target_in_scope(url, ["allowed.example"], [])
-    assert target_in_scope(url, ["127.0.0.1"], [])
+@pytest.mark.parametrize("url", ["http://127.0.0.1\\@allowed.example/", "http://allowed.example\\@127.0.0.1/"])
+def test_scope_refuses_a_backslash_that_clients_read_differently(url):
+    for allowed, denied in ((["allowed.example"], []), (["127.0.0.1"], []), ([], ["127.0.0.1"])):
+        assert not target_in_scope(url, allowed, denied)
+    assert target_in_scope("http://allowed.example/?q=\\", ["allowed.example"], [])
 
 
 def test_settings_api_is_only_for_serve(tmp_path, monkeypatch):
