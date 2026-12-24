@@ -1411,7 +1411,7 @@ class MultiParamRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
 class HeaderStateCleanupTests(unittest.IsolatedAsyncioTestCase):
     async def test_recreate_forgets_old_page_header_state(self):
-        """置換で close した old page の id を scoped-header 状態から除去する。"""
+        """置換で close した old page を scoped-header 状態から除去する。"""
         from wscan.browser import BrowserManager
 
         class _Cdp:
@@ -1423,11 +1423,11 @@ class HeaderStateCleanupTests(unittest.IsolatedAsyncioTestCase):
         bm._context = _FakeContext()
         old = _FakePage()
         bm.page = old
-        bm._header_attached_page_ids.add(id(old))
-        bm._header_cdp_sessions[id(old)] = _Cdp()
+        bm._header_attached_pages.add(old)
+        bm._header_cdp_sessions[old] = _Cdp()
         self.assertTrue(await bm.recreate_page())
-        self.assertNotIn(id(old), bm._header_attached_page_ids)
-        self.assertNotIn(id(old), bm._header_cdp_sessions)
+        self.assertNotIn(old, bm._header_attached_pages)
+        self.assertNotIn(old, bm._header_cdp_sessions)
         self.assertTrue(_Cdp.detached)
 
 

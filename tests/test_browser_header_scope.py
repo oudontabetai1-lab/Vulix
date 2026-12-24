@@ -710,10 +710,8 @@ class BrowserHeaderRouteTests(unittest.IsolatedAsyncioTestCase):
 
 class BrowserHeaderModeTests(unittest.IsolatedAsyncioTestCase):
     def _playwright_fakes(self, *, cdp_error=None, route_error=None):
-        page = SimpleNamespace(
-            set_default_timeout=MagicMock(),
-            on=MagicMock(),
-        )
+        # 実物の Page と同じくハッシュできる偽物にする（page ごとの記録の鍵になる）。
+        page = MagicMock(spec=["set_default_timeout", "on", "once"])
         cdp = _CDPSession()
         context = SimpleNamespace(
             on=MagicMock(),

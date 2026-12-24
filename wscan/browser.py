@@ -932,10 +932,12 @@ class BrowserManager:
         self._popup_header_intercept_warned: bool = False
         self._context_wide_headers_active: bool = False
         self._service_worker_block_fallback_warned: bool = False
-        self._header_attached_page_ids: set[int] = set()
+        # page ごとの記録の鍵は page の object。id() は閉じた page のものが新しい page に
+        # 使い回され、「設定済み」と誤判定してヘッダが付かなくなる。
+        self._header_attached_pages: set = set()
         self._header_explicit_target_ids: set[str] = set()
-        self._header_attach_tasks: dict[int, asyncio.Task] = {}
-        self._header_cdp_sessions: dict[int, Any] = {}
+        self._header_attach_tasks: dict[Any, asyncio.Task] = {}
+        self._header_cdp_sessions: dict[Any, Any] = {}
         self._header_browser_cdp: Optional[_BrowserCDPConnection] = None
         self._header_browser_session_id: str = ""
         self._header_auto_target_sessions: dict[str, str] = {}
@@ -1573,13 +1575,12 @@ class BrowserManager:
 
     async def _attach_header_interception(self, page) -> None:
         """同じ page へ二重登録せず、request stage の CDP Fetch を有効化する。"""
-        page_id = id(page)
-        if page_id in self._header_attached_page_ids:
+        if page in self._header_attached_pages:
             return
         if self._header_auto_attach_active:
             # auto-attach が新 page の停止中に設定済み。別 session で重ねない。
             return
-        existing = self._header_attach_tasks.get(page_id)
+        existing = self._header_attach_tasks.get(page)
         if existing is not None:
             await existing
             return
@@ -1601,7 +1602,6 @@ class BrowserManager:
                         "Fetch.authRequired",
                         lambda event: self._dispatch_fetch_auth_required(cdp, event),
                     )
-                    page.once("close", lambda *_: self._header_auth_answered.pop(cdp, None))
                 # responseStage は指定しない。応答本文を待たずストリームを維持する。
                 await cdp.send("Fetch.enable", _header_fetch_enable_params(relay))
                 try:
@@ -1625,17 +1625,22 @@ class BrowserManager:
                     except Exception:
                         pass
                 raise
-            self._header_cdp_sessions[page_id] = cdp
-            self._header_attached_page_ids.add(page_id)
+            self._header_cdp_sessions[page] = cdp
+            self._header_attached_pages.add(page)
+            try:
+                page.once("close", self._drop_header_page)
+            except Exception:
+                # 購読できなくても傍受は続ける。鍵が object なので、記録が残っても誤判定しない。
+                pass
 
         task = asyncio.create_task(_attach())
-        self._header_attach_tasks[page_id] = task
+        self._header_attach_tasks[page] = task
         try:
             await task
         except Exception:
-            if self._header_attach_tasks.get(page_id) is task:
-                self._header_attach_tasks.pop(page_id, None)
-            self._header_attached_page_ids.discard(page_id)
+            if self._header_attach_tasks.get(page) is task:
+                self._header_attach_tasks.pop(page, None)
+            self._header_attached_pages.discard(page)
             raise
 
     def _on_header_context_page(self, page) -> None:
@@ -2060,12 +2065,21 @@ class BrowserManager:
         except Exception:
             return False
 
+    def _drop_header_page(self, page):
+        """page の scoped-header の記録を消し、その CDP session を返す（無ければ None）。
+
+        page の close イベントからも呼ぶ。鍵が object なので、遅れて届いても
+        ほかの page の記録は消えない。
+        """
+        self._header_attached_pages.discard(page)
+        self._header_attach_tasks.pop(page, None)
+        cdp = self._header_cdp_sessions.pop(page, None)
+        self._header_auth_answered.pop(cdp, None)
+        return cdp
+
     async def _forget_header_page(self, page) -> None:
-        """closed page の scoped-header 状態（attach 済み id / CDP session / task）を除去する。"""
-        pid = id(page)
-        self._header_attached_page_ids.discard(pid)
-        self._header_attach_tasks.pop(pid, None)
-        cdp = self._header_cdp_sessions.pop(pid, None)
+        """記録を消したうえで、残っている CDP session を切り離す。"""
+        cdp = self._drop_header_page(page)
         if cdp is not None:
             try:
                 await cdp.detach()
@@ -4225,7 +4239,7 @@ class BrowserManager:
                     return_exceptions=True,
                 )
             self._header_cdp_sessions.clear()
-            self._header_attached_page_ids.clear()
+            self._header_attached_pages.clear()
             self._header_explicit_target_ids.clear()
             self._header_attach_tasks.clear()
             self._header_auth_answered.clear()
@@ -4286,7 +4300,7 @@ class WorkerBrowser(BrowserManager):
         self.header_scope_enforce = getattr(real_browser, "header_scope_enforce", True)
         self.expect_late_headers = getattr(real_browser, "expect_late_headers", False)
         self._header_intercept_mode = getattr(real_browser, "_header_intercept_mode", "none")
-        self._header_attached_page_ids = getattr(real_browser, "_header_attached_page_ids", set())
+        self._header_attached_pages = getattr(real_browser, "_header_attached_pages", set())
         self._header_attach_tasks = getattr(real_browser, "_header_attach_tasks", {})
         self._header_cdp_sessions = getattr(real_browser, "_header_cdp_sessions", {})
         self._header_auto_attach_active = getattr(real_browser, "_header_auto_attach_active", False)
