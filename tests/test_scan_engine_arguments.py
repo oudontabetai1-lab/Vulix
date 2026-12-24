@@ -291,20 +291,53 @@ def test_environment_fixed_setting_is_reported_not_silently_ignored(tmp_path, mo
                 box = page.locator("#cfgHeaderScopeEnforce")
                 seen["screen"] = (await box.is_checked(), await box.is_disabled(),
                                   await page.locator(".setup-env-lock").text_content())
+
+                # 旧画面: 保存済みの逆の値があっても固定値が勝つ。
+                page = await browser.new_page()
+                await page.add_init_script(
+                    "localStorage.setItem('wscan_config', JSON.stringify({toggles: {header_scope_enforce: true}}))")
+                await page.goto(f"{client.base_url}/monitor", wait_until="domcontentloaded")
+                await page.wait_for_function(
+                    "() => VulixCapabilityReader.defaultReader.isReady() && state.ws?.readyState === 1")
+                await page.locator(".cfg-tab", has_text="認証・Cookie").click()
+                toggle = page.locator("#tog-header_scope_enforce")
+                await toggle.click()
+                await page.evaluate("() => applyImportedConfig({toggles: {header_scope_enforce: true}})")
+                seen["legacy"] = (
+                    "off" in (await toggle.get_attribute("class")).split(),
+                    await toggle.get_attribute("aria-disabled"),
+                    await page.locator("[data-env-lock-row] .cfg-field-hint").is_visible(),
+                    await page.locator("[data-env-lock-row] .cfg-field-hint").text_content(),
+                )
+                await page.evaluate("""() => {
+                  document.getElementById('cfgInputUrl').value = 'http://fixture.test/';
+                  setSelectedChecks(['xss']);
+                  saveConfigToStorage();
+                }""")
+                seen["stored"] = await page.evaluate(
+                    "() => JSON.parse(localStorage.getItem('wscan_config')).toggles")
+                await page.evaluate("() => submitScanConfig()")
+                await _until(lambda: captured)
+                seen["from_legacy"] = captured[-1]["header_scope_enforce"]
                 await browser.close()
             seen["accepted"] = (await client.post(
                 "/api/v1/scan", json={"config": {"url": TARGET, "header_scope_enforce": True}})).json()
-            await _until(lambda: captured)
-            await _until(lambda: captured[0]["monitor"].event_history)
+            await _until(lambda: len(captured) > 1)
+            await _until(lambda: captured[-1]["monitor"].event_history)
 
     asyncio.run(scenario())
 
     lock = {"env": "WSCAN_HEADER_SCOPE_ENFORCE", "value": False}
     assert seen["defaults"]["env_locked"] == {"header_scope_enforce": lock}
     assert seen["defaults"]["header_scope_enforce"] is False
+    assert seen["defaults"]["toggles"]["header_scope_enforce"] is False
+    assert seen["legacy"][:3] == (True, "true", True)
+    assert "環境変数 WSCAN_HEADER_SCOPE_ENFORCE で固定" in seen["legacy"][3]
+    assert "header_scope_enforce" not in seen["stored"]
+    assert seen["from_legacy"] is False
     assert seen["screen"] == (False, True, "環境変数 WSCAN_HEADER_SCOPE_ENFORCE で固定")
     assert seen["accepted"]["overridden"] == [{"key": "header_scope_enforce", **lock}]
-    assert "WSCAN_HEADER_SCOPE_ENFORCE" in str(list(captured[0]["monitor"].event_history))
+    assert "WSCAN_HEADER_SCOPE_ENFORCE" in str(list(captured[-1]["monitor"].event_history))
 
 
 _CONFIGURED = {

@@ -1942,6 +1942,12 @@ body { padding-left: 212px; }
           <label>Cookie文字列 (session=xxx; token=yyy)</label>
           <input type="text" id="cfgCookies" placeholder="session=abc123; auth=xyz">
         </div>
+        <div data-env-lock-row hidden>
+          <div class="cfg-toggle-row">
+            <div class="cfg-toggle on" id="tog-header_scope_enforce" onclick="toggleCfg('header_scope_enforce')">認証ヘッダーを対象スコープに限定</div>
+          </div>
+          <div class="cfg-field-hint"></div>
+        </div>
         <div class="cfg-section-title" style="margin-top:16px">低権限Cookie (権限昇格テスト用)</div>
         <div class="cfg-field">
           <label>低権限セッションCookie (privescテストで使用)</label>
@@ -3814,12 +3820,13 @@ function setSelectedChecks(checks) {
 }
 
 function setCfgToggle(key, value) {
-  cfgToggles[key] = Boolean(value);
+  cfgToggles[key] = key in cfgEnvLocked ? cfgEnvLocked[key] : Boolean(value);
   const el = document.getElementById('tog-' + key);
   if (el) el.className = 'cfg-toggle ' + (cfgToggles[key] ? 'on' : 'off');
 }
 
 function toggleCfg(key) {
+  if (key in cfgEnvLocked) return;
   cfgToggles[key] = !cfgToggles[key];
   const el = document.getElementById('tog-' + key);
   if (el) {
@@ -3847,6 +3854,33 @@ async function refreshSasoriProviderStatus(flagOverride) {
       : '';
     sasoriEl.textContent = 'Sasori Provider: ' + st + reason + installHint;
   } catch(_e) {}
+}
+
+// 環境変数で固定された項目 {キー: 実効値}。どの入力元からも書き換えない。
+const cfgEnvLocked = {};
+
+// 固定中の値は保存しない（環境変数を外した後に残らないように）。
+function storableToggles() {
+  return Object.fromEntries(Object.entries(cfgToggles).filter(([key]) => !(key in cfgEnvLocked)));
+}
+
+function applyEnvLocks(locks) {
+  Object.entries(locks || {}).forEach(([key, lock]) => {
+    if (!(key in cfgToggles)) return;
+    cfgEnvLocked[key] = Boolean(lock.value);
+    setCfgToggle(key, lock.value);
+    const el = document.getElementById('tog-' + key);
+    if (!el) return;
+    const source = `環境変数 ${lock.env} で固定`;
+    el.setAttribute('aria-disabled', 'true');
+    el.style.cursor = 'not-allowed';
+    el.title = source;
+    const row = el.closest('[data-env-lock-row]');
+    if (row) {
+      row.hidden = false;
+      row.querySelector('.cfg-field-hint').textContent = `${source}（現在の値: ${lock.value ? 'ON' : 'OFF'}）`;
+    }
+  });
 }
 
 function showCfgTab(name, btn) {
@@ -4648,7 +4682,7 @@ function _collectFullConfigForExport() {
     tls_ca_cert: collect('cfgTlsCaCert'),
     output_dir: collect('cfgOutputDir'),
     payloads_file: collect('cfgPayloadsFile'),
-    toggles: {...cfgToggles},
+    toggles: storableToggles(),
     checks: getSelectedChecks(),
     llm: collect('cfgLlm'),
     ollama_model: collect('cfgOllamaModel'),
@@ -4796,11 +4830,7 @@ function applyImportedConfig(cfg) {
   setVal('manualCrawlOutput', cfg.manual_crawl_output);
   if (cfg.toggles) {
     Object.entries(cfg.toggles).forEach(([k, v]) => {
-      if (k in cfgToggles) {
-        cfgToggles[k] = !!v;
-        const el = document.getElementById('tog-' + k);
-        if (el) el.className = 'cfg-toggle ' + (v ? 'on' : 'off');
-      }
+      if (k in cfgToggles) setCfgToggle(k, v);
     });
   }
   if (Array.isArray(cfg.checks)) {
@@ -5118,7 +5148,7 @@ function saveConfigToStorage() {
       tls_client_pfx: document.getElementById('cfgTlsClientPfx').value,
       tls_ca_cert: document.getElementById('cfgTlsCaCert').value,
       state_profile: document.getElementById('cfgStateProfile').value,
-      toggles: {...cfgToggles},
+      toggles: storableToggles(),
       llm: document.getElementById('cfgLlm').value,
       ollama_model: document.getElementById('cfgOllamaModel').value,
       openai_model: document.getElementById('cfgOpenaiModel').value,
@@ -5184,7 +5214,7 @@ function loadConfigFromStorage() {
     if (cfg.tls_client_cert_password) document.getElementById('cfgTlsClientCertPassword').value = cfg.tls_client_cert_password;
     if (cfg.tls_ca_cert) document.getElementById('cfgTlsCaCert').value = cfg.tls_ca_cert;
     if (cfg.state_profile) document.getElementById('cfgStateProfile').value = cfg.state_profile;
-    if (cfg.toggles) Object.assign(cfgToggles, cfg.toggles);
+    if (cfg.toggles) Object.assign(cfgToggles, cfg.toggles, cfgEnvLocked);
     if (cfg.llm) { document.getElementById('cfgLlm').value = cfg.llm; }
     if (cfg.ollama_model) document.getElementById('cfgOllamaModel').value = cfg.ollama_model;
     if (cfg.openai_model) document.getElementById('cfgOpenaiModel').value = cfg.openai_model;
@@ -5304,6 +5334,7 @@ async function loadDefaultConfigFromServer() {
         if (key in cfgToggles) setCfgToggle(key, val);
       });
     }
+    applyEnvLocks(cfg.env_locked);
     await refreshSasoriProviderStatus(Boolean(cfgToggles.sasori_crawl));
   } catch(e) {}
 }

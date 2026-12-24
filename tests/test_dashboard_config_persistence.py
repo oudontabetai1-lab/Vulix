@@ -115,6 +115,9 @@ def test_login_success_indicator_credentials_are_not_persisted():
 const fields = new Map();
 const document = {{ getElementById: id => ({{ value: fields.get(id) || '' }}) }};
 const cfgToggles = {{}};
+const cfgEnvLocked = {{}};
+const storableToggles = () => ({{ ...cfgToggles }});
+function applyEnvLocks() {{}}
 const collectRoleModels = () => ({{}});
 const mfaImapFields = () => ({{}});
 const mfaTotpFields = () => ({{}});
@@ -155,6 +158,9 @@ const document = {{ getElementById: id => {{
   return fields.get(id);
 }} }};
 const cfgToggles = {{}};
+const cfgEnvLocked = {{}};
+const storableToggles = () => ({{ ...cfgToggles }});
+function applyEnvLocks() {{}}
 function setCfgToggle() {{}}
 function applyMfaImap() {{}}
 function applyMfaTotp() {{}}
