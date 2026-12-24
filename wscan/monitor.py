@@ -2011,8 +2011,15 @@ class MonitorServer:
 
             cfg = dict(self.llm_cfg or {})
             body_cfg = body.get("llm_config") or {}
+            # llm_cfg は検査の要求で書き換わる。送信ポリシーと送信先の基準は設定ファイルの値を使う。
+            server = self.risk_baseline
+            server_base = server.get("openai_base_url") or ""
+            cfg["openai_base_url"] = server_base
+            for key in ("llm_send_policy", "allow_external_llm", "allowed_llm_endpoints"):
+                cfg.pop(key, None)
+                if key in server:
+                    cfg[key] = server[key]
             masks: tuple = ()
-            sent_base = ""
             if isinstance(body_cfg, dict):
                 resolved, url_err = self._resolve_config_urls(body_cfg)
                 if url_err:
@@ -2023,7 +2030,6 @@ class MonitorServer:
                 cfg.update({k: v for k, v in resolved.items() if k in (
                     "provider", "ollama_model", "openai_model", "gemini_model", "claude_model",
                     "role_models", "llm_timeout_seconds", "ollama_url", "openai_base_url")})
-                sent_base = str(resolved.get("openai_base_url") or "").strip()
             if not cfg or cfg.get("provider", "none") == "none":
                 return JSONResponse(
                     {"error": "LLMが設定されていません。LLM設定タブでプロバイダーを選択してください。"},
@@ -2035,13 +2041,12 @@ class MonitorServer:
                 from wscan.auto_config import generate_from_description
 
                 gen = build_payload_generator_from_cfg(cfg, allow_none_provider=True)
-                if sent_base:
-                    # 環境変数の API キーは、サーバーが指す base URL にだけ付ける（接続テストと同じ）。
-                    from wscan.llm_endpoint import resolve_instance_base
-                    provider = cfg.get("provider")
-                    if resolve_instance_base(provider, sent_base) != resolve_instance_base(
-                            provider, (self.llm_cfg or {}).get("openai_base_url")):
-                        gen.openai_api_key = None
+                # 環境変数の API キーは、設定ファイルが指す base URL にだけ付ける（接続テストと同じ）。
+                from wscan.llm_endpoint import resolve_instance_base
+                provider = cfg.get("provider")
+                if resolve_instance_base(provider, cfg.get("openai_base_url")) != resolve_instance_base(
+                        provider, server_base):
+                    gen.openai_api_key = None
                 result = await generate_from_description(gen, description)
                 if result is None:
                     return JSONResponse(

@@ -274,8 +274,8 @@ def test_websocket_rejects_loosening_a_pinned_llm_limit(monkeypatch):
     assert [f["data"]["reason_code"] for f in frames if f.get("type") == "scan_rejected"] == ["llm_policy_locked"]
 
 
-def _capture_auto_config(monkeypatch, llm_cfg, llm_config):
-    """/api/auto-config が作る生成器を返す（LLM は呼ばない）。"""
+def _capture_auto_config(monkeypatch, server, llm_config, llm_cfg=None):
+    """/api/auto-config が作る生成器を返す（LLM は呼ばない）。llm_cfg は検査の要求で書き換わった後の状態。"""
     import wscan.auto_config as auto_config
 
     seen = []
@@ -286,7 +286,8 @@ def _capture_auto_config(monkeypatch, llm_cfg, llm_config):
 
     monkeypatch.setattr(auto_config, "generate_from_description", generate)
     monitor = _monitor()
-    monitor.llm_cfg = llm_cfg
+    monitor.risk_baseline = server
+    monitor.llm_cfg = dict(llm_cfg or server)
     with _client(monitor) as client:
         response = client.post("/api/auto-config",
                                json={"description": "dummy", "llm_config": llm_config})
@@ -305,8 +306,9 @@ def test_auto_config_takes_the_send_policy_from_the_server_only(monkeypatch, key
     from wscan import llm_privacy
 
     monkeypatch.delenv("WSCAN_LLM_SEND_POLICY", raising=False)
+    # 本文の指定も、検査の要求で書き換わった llm_cfg も使わない。
     gen = _capture_auto_config(monkeypatch, {"provider": "ollama", key: pinned},
-                               {"provider": "ollama", key: sent})
+                               {"provider": "ollama", key: sent}, {"provider": "ollama", key: sent})
     attr = {"llm_send_policy": "send_policy", "allow_external_llm": "allow_external_llm",
             "allowed_llm_endpoints": "allowed_endpoints"}[key]
     value = getattr(llm_privacy.policy_from_pg(gen), attr)
@@ -334,6 +336,9 @@ def test_auto_config_sends_the_env_api_key_to_the_server_base_url_only(monkeypat
     gen = _capture_auto_config(monkeypatch, server,
                                {"provider": "openai_compatible", "openai_base_url": sent})
     assert gen.openai_api_key == ("dummy-key" if keeps_key else None)
+    # 本文に指定が無くても、書き換わった llm_cfg の送信先は使わない。
+    gen = _capture_auto_config(monkeypatch, server, {}, {**server, "openai_base_url": sent})
+    assert gen.openai_base_url == "http://127.0.0.1:9/v1" and gen.openai_api_key == "dummy-key"
 
 
 def test_screen_values_of_a_pinned_allowlist_are_accepted(tmp_path, monkeypatch):
