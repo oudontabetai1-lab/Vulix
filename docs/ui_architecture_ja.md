@@ -425,7 +425,7 @@ Vulix の UI は、当初 `templates/dashboard.html` という単一の大規模
 
 次の表は `tests/test_settings_precedence.py` が 3 つの入口を実際に動かして作り、一致を確認します（手で編集せず `UPDATE_SNAPSHOT=1` を付けて作り直します）。「内蔵」は、設定ファイルに書いた値がその入口では使われないことを表します。
 
-`auth_user` / `auth_pass` は、送り先と通信経路が設定ファイルと同じ要求にだけ補います（6 節）。この表は `browser.tls_verify: true` で作るので、TLS 検証を指定しない「url だけ」の API 要求には補いません。
+`auth_user` / `auth_pass`・`headers`・`mfa_totp_*` などサーバーの秘密は、送り先と通信経路が設定ファイルと同じ要求にだけ補います（6 節）。この表は `browser.tls_verify: true` で作るので、TLS 検証を指定しない「url だけ」の API 要求には補いません。
 
 <!-- precedence:begin -->
 | 設定 | 設定ファイル | 環境変数 | CLI で省略 | `/app` でそのまま開始 | API で url だけ |
@@ -473,7 +473,7 @@ Vulix の UI は、当初 `templates/dashboard.html` という単一の大規模
 | `login_success_indicator` | `auth.login_success_indicator` | - | 設定ファイル | 設定ファイル | 内蔵 |
 | `auth_user` | `auth.auth_user` | - | 設定ファイル | 設定ファイル | 内蔵 |
 | `auth_pass` | `auth.auth_pass` | - | 設定ファイル | 設定ファイル | 内蔵 |
-| `headers` | `auth.headers_text` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `headers` | `auth.headers_text` | - | 設定ファイル | 設定ファイル | 内蔵 |
 | `mfa_type` | `auth.mfa_type` | `WSCAN_MFA_TYPE` | 設定ファイル | 設定ファイル | 内蔵 |
 | `mfa_field` | `auth.mfa_field` | `WSCAN_MFA_FIELD` | 設定ファイル | 設定ファイル | 内蔵 |
 | `mfa_selector` | `auth.mfa_selector` | `WSCAN_MFA_SELECTOR` | 設定ファイル | 設定ファイル | 内蔵 |
@@ -484,9 +484,9 @@ Vulix の UI は、当初 `templates/dashboard.html` という単一の大規模
 | `mfa_email_imap_user` | `auth.mfa_email_imap_user` | `WSCAN_MFA_EMAIL_USER` | 設定ファイル | 設定ファイル | 内蔵 |
 | `mfa_email_imap_password` | `auth.mfa_email_imap_password` | `WSCAN_MFA_EMAIL_IMAP_PASSWORD` `WSCAN_MFA_EMAIL_PASSWORD` | 設定ファイル | 設定ファイル | 設定ファイル |
 | `mfa_email_imap_ssl` | `auth.mfa_email_imap_ssl` | `WSCAN_MFA_EMAIL_IMAP_SSL` | 設定ファイル | 設定ファイル | 内蔵 |
-| `mfa_totp_uri` | `auth.mfa_totp_uri` | `WSCAN_MFA_TOTP_URI` | 設定ファイル | 設定ファイル | 設定ファイル |
-| `mfa_totp_secret` | `auth.mfa_totp_secret` | `WSCAN_MFA_TOTP_SECRET` `WSCAN_TOTP_SECRET` | 設定ファイル | 設定ファイル | 設定ファイル |
-| `mfa_totp_qr` | `auth.mfa_totp_qr` | `WSCAN_MFA_TOTP_QR` | 設定ファイル | 設定ファイル | 設定ファイル |
+| `mfa_totp_uri` | `auth.mfa_totp_uri` | `WSCAN_MFA_TOTP_URI` | 設定ファイル | 設定ファイル | 内蔵 |
+| `mfa_totp_secret` | `auth.mfa_totp_secret` | `WSCAN_MFA_TOTP_SECRET` `WSCAN_TOTP_SECRET` | 設定ファイル | 設定ファイル | 内蔵 |
+| `mfa_totp_qr` | `auth.mfa_totp_qr` | `WSCAN_MFA_TOTP_QR` | 設定ファイル | 設定ファイル | 内蔵 |
 | `mfa_totp_digits` | `auth.mfa_totp_digits` | `WSCAN_MFA_TOTP_DIGITS` | 設定ファイル | 設定ファイル | 内蔵 |
 | `mfa_totp_period` | `auth.mfa_totp_period` | `WSCAN_MFA_TOTP_PERIOD` | 設定ファイル | 設定ファイル | 内蔵 |
 | `mfa_totp_algorithm` | `auth.mfa_totp_algorithm` | `WSCAN_MFA_TOTP_ALGORITHM` | 設定ファイル | 設定ファイル | 内蔵 |

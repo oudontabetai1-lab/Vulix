@@ -261,3 +261,109 @@ def test_saved_mail_reaches_the_engine_through_serve(tmp_path, monkeypatch, requ
     imap = captured[0]["mfa_email_imap"]
     assert (imap["host"], imap["password"]) == expected
     assert "dummy-saved-pass" not in (tmp_path / "scan_config.json").read_text()
+
+
+# ── サーバーの秘密すべてと、使わないときの知らせ ──
+
+ALL_SECRETS = {
+    "login_url": "https://app.example/login", "auth_user": "dummy-user", "auth_pass": "dummy-login-pass",
+    "cookies": "sid=dummy-cookie", "low_priv_cookies": "sid=dummy-low", "bearer_token": "dummy-bearer",
+    "headers_text": "X-Api-Key: dummy-header", "mfa_totp_secret": "DUMMYSECRET",
+}
+FILLED_KEYS = ("auth_user", "auth_pass", "cookies", "low_priv_cookies", "bearer", "headers", "mfa_totp_secret")
+
+
+@pytest.mark.parametrize("request_,filled", [
+    ({"url": "https://app.example/"}, True),
+    ({"url": "https://other.example/"}, False),
+    ({"url": "https://app.example/", "access_urls": ["https://sso.example/"]}, False),
+    ({"url": "https://app.example/", "flows": [{"steps": [{"action": "navigate", "url": "https://other.example/"}]}]},
+     False),
+])
+def test_every_server_secret_follows_the_destination_rule(request_, filled):
+    resolved, withheld = main.bind_server_secrets(request_, ALL_SECRETS, {})
+    assert [bool(resolved.get(key)) for key in FILLED_KEYS] == [filled] * len(FILLED_KEYS)
+    assert [n["key"] for n in withheld] == ([] if filled else [
+        "auth_user", "auth_pass", "cookies", "low_priv_cookies", "bearer", "headers", "mfa_totp"])
+    assert "dummy" not in json.dumps(withheld).lower()
+    assert all("scan.target_urls か auth.login_url" in n["reason"] for n in withheld)
+
+
+def test_configured_access_urls_are_also_destinations():
+    defaults = {**ALL_SECRETS, "access_urls": ["https://sso.example/"]}
+    resolved = main.apply_config_secret_fallback(
+        {"url": "https://app.example/", "access_urls": ["https://sso.example/x"]}, defaults)
+    assert resolved["bearer"] == "dummy-bearer"
+
+
+def test_secrets_written_by_the_request_are_not_judged():
+    request_ = {"url": "https://other.example/", "auth_user": "u", "auth_pass": "p", "cookies": "a=b",
+                "low_priv_cookies": "a=c", "bearer": "t", "headers": {"A": "b"}, "mfa_totp_secret": "S"}
+    resolved, withheld = main.bind_server_secrets(request_, ALL_SECRETS, {})
+    assert withheld == [] and {k: resolved[k] for k in request_} == request_
+
+
+@pytest.mark.parametrize("request_,env,mfa_type,keys", [
+    ({"url": "https://other.example/"}, {"WSCAN_TOTP_SECRET": "DUMMY"}, "", ["mfa_totp"]),
+    ({"url": "https://other.example/", "mfa_type": "totp"}, {"WSCAN_MFA_TOTP_URI": "otpauth://dummy"}, "",
+     ["mfa_totp"]),
+    ({"url": "https://app.example/"}, {"WSCAN_TOTP_SECRET": "DUMMY"}, None, []),
+    ({"url": "https://other.example/", "mfa_type": ""}, {"WSCAN_TOTP_SECRET": "DUMMY"}, "", []),
+    ({"url": "https://other.example/"}, {"WSCAN_TOTP_SECRET": "DUMMY", "WSCAN_MFA_TYPE": "email"}, None, []),
+    ({"url": "https://other.example/", "mfa_totp_secret": "TYPED"}, {"WSCAN_TOTP_SECRET": "DUMMY"}, None, []),
+])
+def test_environment_totp_is_not_used_for_another_target(request_, env, mfa_type, keys):
+    resolved, withheld = main.bind_server_secrets(request_, {"login_url": "https://app.example/"}, env)
+    assert resolved.get("mfa_type") == mfa_type
+    assert [n["key"] for n in withheld] == keys
+
+
+MAIL_ENV = {"WSCAN_MFA_TYPE": "email", "WSCAN_MFA_EMAIL_PASSWORD": "dummy-env",
+            "WSCAN_MFA_EMAIL_IMAP_HOST": "imap.env", "WSCAN_MFA_EMAIL_ADDRESS": "box@mail.example"}
+
+
+@pytest.mark.parametrize("request_,env,used", [
+    ({}, MAIL_ENV, True),
+    ({"mfa_email_imap_host": "IMAP.ENV"}, MAIL_ENV, True),
+    ({"mfa_email_imap_host": "other.example"}, MAIL_ENV, False),
+    ({"mfa_email_imap_ssl": "false"}, MAIL_ENV, False),
+    # 送り先をサーバー側が指定していない env のパスワードは、要求の指定先へ出さない。
+    ({"mfa_email_imap_host": "other.example"},
+     {"WSCAN_MFA_TYPE": "email", "WSCAN_MFA_EMAIL_PASSWORD": "dummy-env"}, False),
+    ({"mfa_email_imap_host": "other.example", "mfa_email_imap_password": "dummy-typed"}, MAIL_ENV, True),
+])
+def test_environment_mail_password_is_not_used_for_another_server(request_, env, used):
+    resolved, withheld = main.bind_server_secrets(request_, {}, env)
+    assert (resolved.get("mfa_type") is None) == used
+    assert [n["key"] for n in withheld] == ([] if used else ["mfa_email_imap_password"])
+
+
+def test_shipped_tls_default_does_not_block_an_omitted_request_value():
+    shipped = main._load_config(main._CONFIG_PATH)
+    assert shipped["tls_verify"] is False
+    defaults = {**shipped, "login_url": "https://app.example/", "bearer_token": "dummy-bearer"}
+    resolved, withheld = main.bind_server_secrets({"url": "https://app.example/"}, defaults, {})
+    assert resolved["bearer"] == "dummy-bearer" and withheld == []
+
+
+def test_serve_withholds_secrets_and_says_so(tmp_path, monkeypatch):
+    captured = _isolate(monkeypatch, tmp_path)
+    main._CFG.update(login_url="https://app.example/", bearer_token="dummy-bearer-value")
+    request_ = {"config": {"url": TARGET}}
+
+    async def run():
+        async with _serve(monkeypatch) as client:
+            checked = (await client.post("/api/v1/scan/check", json=request_)).json()
+            async with asyncio.timeout(20):
+                started = await client.post("/api/v1/scan", json=request_)
+                while not captured:
+                    await asyncio.sleep(0.05)
+            status = (await client.get("/api/v1/scan/status")).json()
+            return checked, started.json(), status
+
+    checked, started, status = asyncio.run(run())
+    for notices in (checked["notices"], started["warnings"], status["withheld_secrets"]):
+        assert [n["key"] for n in notices] == ["bearer"]
+        assert "dummy-bearer-value" not in json.dumps(notices)
+    assert "Authorization" not in (captured[0].get("headers") or {})
+    assert checked["warnings"] == []

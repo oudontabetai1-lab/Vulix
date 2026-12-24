@@ -5,10 +5,13 @@
   let checking = false;
 
   // 確認が要らなければ []、承認されれば確認済みのキー、取り消しなら null。
-  function ask(warnings) {
-    if (!warnings || !warnings.length) return [];
-    const lines = warnings.map((w) => `・${w.reason}（${w.key}）`);
-    const text = ['サーバーの基準より危険な設定になります。', '', ...lines, '', 'このまま実行しますか？'].join('\n');
+  // notices はサーバーの設定値を使わない項目の知らせ（確認済みのキーには入れない）。
+  function ask(warnings, notices = []) {
+    if (!warnings.length && !notices.length) return [];
+    const section = (title, items) => (items.length
+      ? [title, '', ...items.map((w) => `・${w.reason}（${w.key}）`), ''] : []);
+    const text = [...section('サーバーの基準より危険な設定になります。', warnings),
+      ...section('次の項目は使わずに実行します。', notices), 'このまま実行しますか？'].join('\n');
     return global.confirm(text) ? warnings.map((w) => w.key) : null;
   }
 
@@ -29,7 +32,7 @@
     })
       .then((data) => {
         if (!Array.isArray(data.warnings)) throw new Error('');
-        return ask(data.warnings);
+        return ask(data.warnings, data.notices);
       })
       .then((confirmed) => {
         checking = false;

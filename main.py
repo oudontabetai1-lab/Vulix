@@ -28,11 +28,11 @@ from wscan import llm_privacy as _llm_privacy  # noqa: E402
 # rich の Console が差し替えられる前に読み込み、本物へ当てる。
 from wscan import output_masks  # noqa: E402
 from wscan.settings_schema import (
-    engine_args_from_args, engine_args_from_request, form_defaults, merge_exclusions,
+    SOURCES, engine_args_from_args, engine_args_from_request, form_defaults, merge_exclusions,
     setting_sources,
 )
 from wscan.request_paths import REQUEST_PATH_FIELDS, RequestPathError  # noqa: E402
-from wscan.mfa import MAIL_KEYS, imap_destination, merge_saved_mail  # noqa: E402
+from wscan.mfa import MAIL_KEYS, imap_destination, mail_layers, merge_saved_mail  # noqa: E402
 
 # ──────────────────────────────────────────────────────────────────
 # Config file loader (config/wscan.yaml)
@@ -705,37 +705,58 @@ def _route_unchanged(cfg: dict, defaults: dict) -> bool:
     return not cfg.get("tls_ca_cert") or cfg.get("tls_ca_cert") == defaults.get("tls_ca_cert")
 
 
-def _login_destination_matches(cfg: dict, defaults: dict) -> bool:
-    """要求の送り先がすべて、設定ファイルが指す送り先（login_url と target_urls）に含まれるか。
+def _url_values(value) -> list | None:
+    """要求の URL 一覧の項目を並びにする。型が違えば None。"""
+    if value in (None, ""):
+        return []
+    if isinstance(value, str):
+        return value.replace(",", "\n").split()
+    return list(value) if isinstance(value, (list, tuple)) else None
 
-    ブラウザはログインだけでなく対象のフォームにもパスワードを入力するので、対象 URL も比べる。
-    設定ファイルに送り先が無ければ、どの URL とも一致しない。
+
+def _login_destination_matches(cfg: dict, defaults: dict) -> bool:
+    """要求の送り先がすべて、設定ファイルが指す送り先に含まれるか（scheme・host・port で比べる）。
+
+    秘密はログインだけでなく対象のフォームや全ての要求に載るので、ブラウザが開く先を全部比べる。
+    設定ファイルに送り先（login_url / target_urls / access_urls）が無ければ、どの URL とも一致しない。
     """
-    configured_urls = [defaults.get("login_url"), *(defaults.get("target_urls") or [])]
+    configured_urls = [defaults.get("login_url"), *(defaults.get("target_urls") or []),
+                       *(defaults.get("access_urls") or [])]
     configured = {_origin(u) for u in configured_urls if u} - {None}
-    targets = cfg.get("target_urls") or []
-    if isinstance(targets, str):
-        targets = targets.replace(",", "\n").split()
-    elif not isinstance(targets, (list, tuple)):
-        return False
-    return _route_unchanged(cfg, defaults) and all(
-        _origin(u) in configured for u in (cfg.get("login_url"), cfg.get("url"), *targets) if u)
+    requested = [cfg.get("login_url"), cfg.get("url")]
+    for key in ("target_urls", "access_urls"):
+        values = _url_values(cfg.get(key))
+        if values is None:
+            return False
+        requested += values
+    flows = cfg.get("flows")
+    for flow in flows if isinstance(flows, list) else []:
+        steps = flow.get("steps") if isinstance(flow, dict) else None
+        requested += [step.get("url") for step in steps or [] if isinstance(step, dict)]
+    return _route_unchanged(cfg, defaults) and all(_origin(u) in configured for u in requested if u)
 
 
 def _secret_destination_matches(key: str, cfg: dict, defaults: dict) -> bool:
-    """設定ファイルの秘密を、設定ファイルと同じ送り先へだけ補う（純粋関数）。
+    """サーバーに設定した秘密を、設定ファイルと同じ送り先へだけ補う（純粋関数）。
 
     要求で指定の無い項目は、設定ファイルと同じとみなす。
     """
-    if key in ("auth_user", "auth_pass"):
-        user = cfg.get("auth_user")
-        return (not user or user == defaults.get("auth_user")) and _login_destination_matches(cfg, defaults)
     if key == "mfa_email_imap_password":
         configured = {name: defaults.get(k) for name, k in MAIL_KEYS.items()}
         requested = {name: cfg[k] if cfg.get(k) not in (None, "") else configured[name]
                      for name, k in MAIL_KEYS.items()}
         return imap_destination(requested) == imap_destination(configured)
-    return True
+    if key == "tls_client_cert_password":  # 証明書の読み出しにだけ使い、送らない
+        return True
+    if key in ("auth_user", "auth_pass"):
+        user = cfg.get("auth_user")
+        if user and user != defaults.get("auth_user"):
+            return False
+    return _login_destination_matches(cfg, defaults)
+
+
+def _is_blank_secret(key: str, value) -> bool:
+    return value in ("", None) or (key == "headers" and value == {})
 
 
 def apply_config_secret_fallback(cfg: dict, config_defaults: dict) -> dict:
@@ -750,9 +771,7 @@ def apply_config_secret_fallback(cfg: dict, config_defaults: dict) -> dict:
     for key in _SERVE_SECRET_FALLBACK_KEYS:
         if key in _TOTP_SOURCE_KEYS:
             continue
-        value = resolved.get(key)
-        is_empty = value in ("", None) or (key == "headers" and value == {})
-        if not is_empty or not _secret_destination_matches(key, resolved, defaults):
+        if not _is_blank_secret(key, resolved.get(key)) or not _secret_destination_matches(key, resolved, defaults):
             continue
         config_key = _SERVE_SECRET_CONFIG_KEYS.get(key, key)
         config_value = defaults.get(config_key)
@@ -766,10 +785,54 @@ def apply_config_secret_fallback(cfg: dict, config_defaults: dict) -> dict:
         resolved.update(
             zip(
                 _TOTP_SOURCE_KEYS,
-                resolve_submitted_totp_sources(cfg, defaults),
+                resolve_submitted_totp_sources(
+                    cfg, defaults if _secret_destination_matches("mfa_totp", resolved, defaults) else {}),
             )
         )
     return resolved
+
+
+_WITHHELD_REASON = (
+    "送り先か通信経路（proxy・CA・TLS 検証）が設定ファイルの指定と違うため、サーバーに設定した値は使いません。"
+    "使うには {fix} に送り先を書いてください。")
+
+
+def bind_server_secrets(cfg: dict, defaults: dict, environ) -> tuple[dict, list[dict]]:
+    """serve の要求へサーバーの秘密を補い、送り先が違って使わない項目を [{key, reason}] で返す（純粋関数）。
+
+    環境変数の TOTP と IMAP パスワードは engine が直接読むので、使わないときは MFA を無効にする。
+    """
+    resolved = apply_config_secret_fallback(cfg, defaults)
+    # engine と同じ決め方: 要求の指定が無ければ env、TOTP の値があれば env の指定が無い限り TOTP。
+    declared = resolved.get("mfa_type")
+    mfa_type = str(environ.get("WSCAN_MFA_TYPE", "") if declared is None else declared).strip().lower()
+    env_totp = any(environ.get(name, "").strip() for key in _TOTP_SOURCE_KEYS for name in SOURCES[key][1])
+    yaml_totp = any(defaults.get(key) for key in _TOTP_SOURCE_KEYS)
+    totp_used = mfa_type == "totp" or (declared is None and (yaml_totp or "WSCAN_MFA_TYPE" not in environ))
+    withheld = [
+        key for key in _SERVE_SECRET_FALLBACK_KEYS
+        if key not in _TOTP_SOURCE_KEYS and (key != "mfa_email_imap_password" or mfa_type == "email")
+        and _is_blank_secret(key, resolved.get(key))
+        and defaults.get(_SERVE_SECRET_CONFIG_KEYS.get(key, key)) not in ("", None)
+    ]
+    if (totp_used and (env_totp or yaml_totp) and not any(resolved.get(k) for k in _TOTP_SOURCE_KEYS)
+            and not _secret_destination_matches("mfa_totp", resolved, defaults)):
+        withheld.append("mfa_totp")
+        if env_totp:
+            resolved["mfa_type"] = ""
+    configured_mail, env_mail = mail_layers(defaults, environ)
+    if mfa_type == "email" and env_mail.get("password") and not resolved.get("mfa_email_imap_password"):
+        operator = {**env_mail, **configured_mail}
+        target = {**operator, **{name: resolved[k] for name, k in MAIL_KEYS.items()
+                                 if resolved.get(k) not in (None, "")}}
+        if target.get("host") and (not operator.get("host")
+                                   or imap_destination(target) != imap_destination(operator)):
+            if "mfa_email_imap_password" not in withheld:
+                withheld.append("mfa_email_imap_password")
+            resolved["mfa_type"] = ""
+    return resolved, [{"key": key, "reason": _WITHHELD_REASON.format(
+        fix="auth.mfa_email_imap_host などメールの接続先の項目" if key == "mfa_email_imap_password"
+        else "scan.target_urls か auth.login_url")} for key in withheld]
 
 
 def _coerce_headers(value) -> dict:
@@ -3782,6 +3845,7 @@ async def run_serve(args):
     monitor.bind_host = host
     monitor.operator_paths = _operator_paths(_CFG)
     monitor.risk_baseline = _CFG
+    monitor.secret_binder = lambda request: bind_server_secrets(request, _CFG, os.environ)
     # ポータルで未保存の通知設定は config の notifications を使う。
     monitor.notify_defaults = {
         "webhook_url": _CFG.get("notify_webhook", ""),
@@ -4450,6 +4514,7 @@ async def run_serve(args):
                     )
                 ),
             )
+            engine.wave_errors.extend(f"secret_withheld:{n['key']}" for n in monitor.withheld)
             if hybrid_recon_errors:
                 engine.wave_errors.extend(hybrid_recon_errors)
             # アウトプットフォルダに送信された設定スナップショットを保存しておく
@@ -4554,7 +4619,11 @@ async def run_serve(args):
             monitor.pending_interactive = None
             monitor.url_masks = ()
             cfg = monitor.scan_request_data or {}
-            cfg = apply_config_secret_fallback(cfg, _CFG)
+            cfg, monitor.withheld = bind_server_secrets(cfg, _CFG, os.environ)
+            for notice in monitor.withheld:
+                message = f"認証情報を使わずに検査します: {notice['key']}。{notice['reason']}"
+                console.print(f"[yellow]{message}[/yellow]", highlight=False)
+                await monitor.emit_status(message, "warning")
             # 画面で保存した MFA メールは一番弱い層。
             cfg = merge_saved_mail(cfg, _CFG, os.environ, monitor.saved_mail())
             # 受理境界: 直前の開始失敗（検証エラー・例外）で残った登録値を捨てる。

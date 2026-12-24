@@ -522,6 +522,9 @@ class MonitorServer:
         self.default_scan_cfg: dict = {}
         # 危険な変更を比べる基準。serve が設定ファイルを解決した値を入れる（伏せていない）。
         self.risk_baseline: dict = {}
+        # サーバーの秘密のうち要求に使わないものを返す関数（serve が差し込む）と、直近の検査の分。
+        self.secret_binder = None
+        self.withheld: list[dict] = []
         # serve の --host（名前を指定した場合は接続先として許可する）。
         self.bind_host: str = ""
         # 運用者が YAML / 環境変数で指定したパス（項目名 → 値の並び）。要求の同じ値は通す。
@@ -780,6 +783,12 @@ class MonitorServer:
             scan_risk_values(config), scan_risk_baseline(self.risk_baseline),
             config.get("confirm") if confirm is None else confirm,
         )
+
+    def withheld_secrets(self, config: dict) -> list[dict]:
+        """送り先が違うため、この要求には使わないサーバーの秘密 [{key, reason}]（値は含まない）。"""
+        if self.secret_binder is None:
+            return []
+        return self.secret_binder(restore_config_urls(config, self.default_scan_cfg))[1]
 
     def request_paths(self, config: dict) -> dict[str, str]:
         """要求の設定にあるパス項目を検査し、使う値を返す（拒否は RequestPathError）。"""
@@ -2015,7 +2024,9 @@ class MonitorServer:
             config = body.get("config") if isinstance(body, dict) else None
             if not isinstance(config, dict):
                 return JSONResponse({"error": "config must be a JSON object"}, status_code=400)
-            return JSONResponse({"warnings": self.scan_warnings(config, ())})
+            notices = self.withheld_secrets(config)
+            return JSONResponse({"warnings": self.scan_warnings(config, ()),
+                                 **({"notices": notices} if notices else {})})
 
         @app.post("/api/v1/scan")
         async def api_scan_start(request: Request):
@@ -2093,6 +2104,7 @@ class MonitorServer:
                 )
 
             warnings = self.scan_warnings(resolved, config.get("confirm", body.get("confirm")))
+            warnings += self.withheld_secrets(resolved)
             config = _without_derived_keys(config)
             self.scan_request_data = config
             self.scan_request_event.set()
@@ -2136,6 +2148,7 @@ class MonitorServer:
                 "hypothesis_count": total - confirmed,
                 "scan_gap_count": len(self._scan_gaps),
                 "scan_gaps": list(self._scan_gaps),
+                "withheld_secrets": list(self.withheld),
                 "target": self.api_target,
                 "phase": self.api_phase,
                 "progress": self.api_progress,
@@ -4686,7 +4699,7 @@ class MonitorServer:
                 except RuntimeError:
                     pass
                 return
-            warnings = self.scan_warnings(resolved)
+            warnings = self.scan_warnings(resolved) + self.withheld_secrets(resolved)
             if warnings:
                 try:
                     asyncio.get_running_loop().create_task(self.emit(
