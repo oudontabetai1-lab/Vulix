@@ -19,6 +19,7 @@ import webbrowser
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 # Ensure the wscan package is importable
 sys.path.insert(0, str(Path(__file__).parent))
@@ -31,6 +32,7 @@ from wscan.settings_schema import (
     setting_sources,
 )
 from wscan.request_paths import REQUEST_PATH_FIELDS, RequestPathError  # noqa: E402
+from wscan.mfa import imap_destination  # noqa: E402
 
 # ──────────────────────────────────────────────────────────────────
 # Config file loader (config/wscan.yaml)
@@ -675,6 +677,39 @@ def resolve_submitted_totp_sources(
     return tuple(defaults.get(key, "") or "" for key in _TOTP_SOURCE_KEYS)
 
 
+_MAIL_DESTINATION_KEYS = {
+    "address": "mfa_email_address", "host": "mfa_email_imap_host", "port": "mfa_email_imap_port",
+    "user": "mfa_email_imap_user", "ssl": "mfa_email_imap_ssl",
+}
+
+
+def _origin(url) -> tuple:
+    parts = urlsplit(str(url or "").strip())
+    try:
+        port = parts.port
+    except ValueError:
+        port = -1
+    scheme = parts.scheme.lower()
+    return scheme, parts.hostname or parts.path, port or {"http": 80, "https": 443}.get(scheme)
+
+
+def _secret_destination_matches(key: str, cfg: dict, defaults: dict) -> bool:
+    """設定ファイルの秘密を、設定ファイルと同じ送り先へだけ補う（純粋関数）。
+
+    要求で指定の無い項目は、設定ファイルと同じとみなす。
+    """
+    if key in ("auth_user", "auth_pass"):
+        login_url, user = cfg.get("login_url"), cfg.get("auth_user")
+        return ((not login_url or _origin(login_url) == _origin(defaults.get("login_url")))
+                and (not user or user == defaults.get("auth_user")))
+    if key == "mfa_email_imap_password":
+        configured = {name: defaults.get(k) for name, k in _MAIL_DESTINATION_KEYS.items()}
+        requested = {name: cfg[k] if cfg.get(k) not in (None, "") else configured[name]
+                     for name, k in _MAIL_DESTINATION_KEYS.items()}
+        return imap_destination(requested) == imap_destination(configured)
+    return True
+
+
 def apply_config_secret_fallback(cfg: dict, config_defaults: dict) -> dict:
     """空で届いた秘匿フィールドを config の値で補う（浅いコピーを返す。純粋関数）。
 
@@ -689,7 +724,7 @@ def apply_config_secret_fallback(cfg: dict, config_defaults: dict) -> dict:
             continue
         value = resolved.get(key)
         is_empty = value in ("", None) or (key == "headers" and value == {})
-        if not is_empty:
+        if not is_empty or not _secret_destination_matches(key, resolved, defaults):
             continue
         config_key = _SERVE_SECRET_CONFIG_KEYS.get(key, key)
         config_value = defaults.get(config_key)

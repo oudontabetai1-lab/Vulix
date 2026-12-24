@@ -26,7 +26,7 @@ import shlex
 import time
 from dataclasses import dataclass, field as dc_field
 from html.parser import HTMLParser
-from typing import Optional
+from typing import Mapping, Optional
 
 
 # ── 純粋関数（MCP 非依存・テスト対象） ─────────────────────────────────────
@@ -533,6 +533,14 @@ class MFAConfig:
             if _native_totp_override or "WSCAN_MFA_TYPE" not in e:
                 cfg.type = "totp"
         return cfg
+
+
+def imap_destination(values: Mapping) -> tuple:
+    """IMAP パスワードの送り先（host・port・TLS・ユーザー）。同じ送り先かの比較に使う。"""
+    ssl = str(values.get("ssl")).strip().lower() not in ("false", "0", "no", "off")
+    port = str(values.get("port") or (993 if ssl else 143)).strip()
+    return (str(values.get("host") or "").strip().lower(), port, ssl,
+            str(values.get("user") or values.get("address") or "").strip())
 
 
 def build_email_server_env(config: "MFAConfig") -> dict:

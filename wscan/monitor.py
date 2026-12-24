@@ -1542,15 +1542,22 @@ class MonitorServer:
             mailbox = mailbox_raw.strip()
             domain = str(data.get("domain") or "").strip()
 
-            # 空・未指定のパスワードは既存値を維持
+            from wscan.oob_email import OOBEmailConfig, OOBEmailValidationError, _validate_connection_fields
+
+            # 空・未指定のパスワードは、送り先が変わらないときだけ既存値を維持する
             existing = self._saved_oob_dict()
             new_pw = data.get("password")
             if new_pw is not None and str(new_pw) != "":
                 password = str(new_pw)
             else:
                 password = existing.get("password", "")
-
-            from wscan.oob_email import OOBEmailConfig, OOBEmailValidationError, _validate_connection_fields
+                requested = OOBEmailConfig(protocol=protocol, host=host, port=port,
+                                           username=username, use_ssl=use_ssl)
+                if password and requested.destination != OOBEmailConfig.from_dict(existing).destination:
+                    return JSONResponse(
+                        {"error": "接続先（ホスト・ポート・TLS・ユーザー）が変わるため、パスワードを入力し直してください。"},
+                        status_code=400,
+                    )
             try:
                 _validate_connection_fields(OOBEmailConfig(
                     host=host_raw, username=username_raw,

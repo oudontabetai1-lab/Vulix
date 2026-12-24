@@ -87,6 +87,11 @@ class OOBEmailConfig:
         return 993 if self.use_ssl else 143
 
     @property
+    def destination(self) -> tuple:
+        """パスワードの送り先。変わったら保存済みのパスワードは使わない。"""
+        return (self.protocol, self.host.lower(), self.effective_port, self.use_ssl, self.username)
+
+    @property
     def configured(self) -> bool:
         return bool(self.host and self.username and self.password)
 
