@@ -4530,7 +4530,8 @@ async def run_serve(args):
                     )
                 ),
             )
-            engine.wave_errors.extend(f"secret_withheld:{n['key']}" for n in monitor.withheld)
+            if monitor.withheld:
+                engine.wave_errors.extend(f"secret_withheld:{n['key']}" for n in monitor.withheld)
             if hybrid_recon_errors:
                 engine.wave_errors.extend(hybrid_recon_errors)
             # アウトプットフォルダに送信された設定スナップショットを保存しておく
