@@ -2109,6 +2109,7 @@ body { padding-left: 212px; }
             <div class="cfg-field" style="grid-column:1/-1">
               <label>除外URL</label>
               <textarea id="cfgExcludeUrls" rows="4" placeholder="/logout&#10;/delete&#10;/dontScan/*"></textarea>
+              <div class="cfg-field-hint" id="cfgLockedExcludeUrls" hidden></div>
               <div class="cfg-field-hint">
                 1行1パターン。<code>https://example.com/admin</code> でフルURL前方一致、
                 <code>/logout</code> でパスのみ一致、<code>/dontScan/*</code> で配下を全て除外（ワイルドカード <code>*</code>）、
@@ -2119,6 +2120,7 @@ body { padding-left: 212px; }
             <div class="cfg-field" style="grid-column:1/-1">
               <label>除外フィールド名</label>
               <input type="text" id="cfgExcludeFields" placeholder="csrf_token, __token, _method">
+              <div class="cfg-field-hint" id="cfgLockedExcludeFields" hidden></div>
               <div class="cfg-field-hint">カンマ区切り。CSRFトークンなど改ざんすると遷移が壊れるフィールドを除外します。</div>
             </div>
           </div>
@@ -5232,6 +5234,13 @@ async function loadDefaultConfigFromServer() {
     applyTimeWindows(cfg);
     if (cfg.exclude_fields) document.getElementById('cfgExcludeFields').value = cfg.exclude_fields;
     if (cfg.exclude_urls) document.getElementById('cfgExcludeUrls').value = cfg.exclude_urls;
+    // 設定ファイルの除外は外せない。入力欄は追加分だけ。
+    for (const [key, id] of [['exclude_urls', 'cfgLockedExcludeUrls'], ['exclude_fields', 'cfgLockedExcludeFields']]) {
+      const lines = (cfg.locked_exclusions || {})[key] || [];
+      const note = document.getElementById(id);
+      note.hidden = !lines.length;
+      note.textContent = `設定ファイルの除外（画面では外せません。外すには設定ファイルを編集）: ${lines.join(', ')}。上の欄には追加分を入力します。`;
+    }
     if (cfg.manual_crawl_file) document.getElementById('cfgManualCrawlFile').value = cfg.manual_crawl_file;
     if (cfg.proxy_export_file) document.getElementById('cfgProxyExportFile').value = cfg.proxy_export_file;
     if (Array.isArray(cfg.checks)) setSelectedChecks(cfg.checks);

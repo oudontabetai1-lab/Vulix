@@ -414,9 +414,9 @@ _wire("concurrency", "concurrency", "concurrency", form=False)
 _wire("max_payloads", "max_payloads", "max_payloads", form=False)
 _wire("toggles.fast_mode", "fast_mode", "fast", form=False)
 _wire("toggles.enable_llm_web_browsing", "enable_llm_web_browsing", form=False)  # CLI の引数は無い
-_wire("ctf_flag_pattern", "ctf_flag_pattern", "ctf_flag_format", form=False)
-_wire("output_dir", "output_dir", "output", form=False)
-_wire("payloads_file", "payloads_file", "payloads", form=False)
+_wire("ctf_flag_pattern", "ctf_flag_pattern", "ctf_flag_format")
+_wire("output_dir", "output_dir", "output")
+_wire("payloads_file", "payloads_file", "payloads")
 _wire("flows", "flows", "flows", form=False)
 _wire("cookies", "cookies", "cookie", form=False)
 _wire("low_priv_cookies", "low_priv_cookies", "low_priv_cookies", form=False)
@@ -749,21 +749,18 @@ def request_keys() -> set[str]:
 
 
 def merge_exclusions(request: Mapping, cfg: Mapping) -> dict:
-    """YAML の除外を要求の除外へ足す（どの入口でも検査対象は減る方向だけ）。
+    """設定ファイルの除外を要求の除外へ足す。
 
-    省略は YAML の値。空の指定は空のまま（画面で欄を消した場合の動作）。
+    設定ファイルの分は要求では外せない（省略・空の指定でも残る）。外すには設定ファイルを編集する。
     """
     merged = dict(request)
     for key in ("exclude_fields", "exclude_urls"):
         configured = list(cfg.get(key) or [])
-        value = merged.get(key)
-        if value is None:
-            value = configured
-        elif isinstance(value, str):
+        value = merged.get(key) or []
+        if isinstance(value, str):
             value = [v.strip() for v in value.replace(",", "\n").splitlines() if v.strip()]
-        if value and isinstance(value, (list, tuple)):
-            value = [*value, *(v for v in configured if v not in value)]
-        merged[key] = value
+        if isinstance(value, (list, tuple)):
+            merged[key] = [*value, *(v for v in configured if v not in value)]
     return merged
 
 

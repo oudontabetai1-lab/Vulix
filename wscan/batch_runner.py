@@ -202,6 +202,7 @@ class BatchRunner:
         try:
             from wscan.capability_manifest import get_default_checks as _get_default_checks
             from wscan.sasori_provider import resolve_sasori_dir as _resolve_sasori_dir
+            from wscan.settings_schema import merge_exclusions
             kwargs = dict(self.global_kwargs)
             # browser.sasori_dir はオペレーター専用（YAML / WSCAN_SASORI_DIR のみ）。
             # global にフラグが両方あっても常に _CFG から解決する。
@@ -215,8 +216,8 @@ class BatchRunner:
             kwargs.setdefault("sasori_required", bool(_base_cfg.get("sasori_required", False)))
             kwargs.setdefault("ollama_url", _base_cfg.get("ollama_url", "http://localhost:11434"))
             kwargs["sasori_dir"] = _resolve_sasori_dir(_base_cfg)
-            kwargs["exclude_urls"] = list(_base_cfg.get("exclude_urls", []))
-            kwargs["exclude_fields"] = list(_base_cfg.get("exclude_fields", []))
+            # 呼び出し側が渡した除外は残し、設定ファイルの分を足す。
+            kwargs = merge_exclusions(kwargs, _base_cfg)
             kwargs.update({
                 "url":            target.url,
                 "depth":          target.depth,

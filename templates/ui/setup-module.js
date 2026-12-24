@@ -1254,6 +1254,64 @@
   }
 
   /**
+   * 設定ファイルから決まるサーバーの初期値を、各欄の既定値にした schema を返す。
+   * 利用者の入力と preset はこの後に上書きする（入力 > preset > 設定ファイル > 内蔵の既定）。
+   */
+  function withServerDefaults(schema, defaults) {
+    const toggles = (defaults && defaults.toggles) || {};
+    const fields = schema.fields.map((field) => {
+      const isToggle = field.key.startsWith('toggles.');
+      const source = isToggle ? toggles : (defaults || {});
+      const name = isToggle ? field.key.slice(8) : field.key;
+      if (!Object.prototype.hasOwnProperty.call(source, name)) return field;
+      let value = source[name];
+      // 一覧の欄は入力欄の区切りに合わせて文字列にする（検査項目は一覧のまま使う）。
+      if (Array.isArray(value) && name !== 'checks') {
+        value = value.join(name === 'allowed_llm_endpoints' ? ',' : '\n');
+      }
+      return Object.assign({}, field, { default: value });
+    });
+    return Object.assign({}, schema, { fields });
+  }
+
+  async function fetchServerDefaults(options) {
+    try {
+      let data = null;
+      if (options.api && typeof options.api.get === 'function') {
+        const resp = await options.api.get('/api/config/defaults');
+        data = resp && resp.ok ? resp.data : null;
+      } else if (typeof fetch === 'function') {
+        const resp = await fetch('/api/config/defaults', { credentials: 'same-origin' });
+        data = resp.ok ? await resp.json() : null;
+      }
+      return data && typeof data.toggles === 'object' ? data : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // 初期値が無いまま固定値で検査を始めないよう、フォームは出さず再読み込みだけを出す。
+  function renderDefaultsUnavailable(container, doc, retry) {
+    const isEn = String((doc.documentElement && doc.documentElement.lang) || 'ja').toLowerCase().startsWith('en');
+    const box = doc.createElement('div');
+    box.id = 'setupDefaultsError';
+    box.className = 'setup-start-error';
+    box.setAttribute('role', 'alert');
+    const text = doc.createElement('span');
+    text.textContent = isEn
+      ? 'Could not load the configured defaults, so a scan cannot be started here.'
+      : '設定ファイルの初期値を取得できなかったため、この画面から検査を開始できません。';
+    const button = doc.createElement('button');
+    button.type = 'button';
+    button.className = 'btn btn-secondary btn-sm';
+    button.textContent = isEn ? 'Retry' : '再読み込み';
+    button.addEventListener('click', retry);
+    box.appendChild(text);
+    box.appendChild(button);
+    container.replaceChildren(box);
+  }
+
+  /**
    * Render schema fields into container.
    */
   function renderSettingsSchemaForm(container, fields, options = {}) {
@@ -2308,6 +2366,55 @@
       });
     });
 
+    // ─── Server-Side State (fixed / configured values) ───────────
+    (function showServerState() {
+      const server = options.serverDefaults;
+      if (!server) return;
+      const isEn = String((doc.documentElement && doc.documentElement.lang) || 'ja').toLowerCase().startsWith('en');
+      const wrapperOf = (key) => fieldWrappers.find((item) => item.dataset.fieldKey === key);
+      const addNote = (wrapper, className, text) => {
+        const note = doc.createElement('div');
+        note.className = `${className} setup-readiness-desc`;
+        note.textContent = text;
+        wrapper.appendChild(note);
+      };
+
+      // 環境変数で固定されている項目は、実際に使う値を読み取り専用で見せる。
+      Object.entries(server.env_locked || {}).forEach(([key, lock]) => {
+        const control = fieldMap[key];
+        const wrapper = wrapperOf(key);
+        if (!control || !wrapper) return;
+        control.checked = Boolean(lock.value);
+        control.disabled = true;
+        control.dataset.envLocked = 'true';
+        addNote(wrapper, 'setup-env-lock', isEn ? `Fixed by ${lock.env}` : `環境変数 ${lock.env} で固定`);
+      });
+
+      // 設定ファイルの除外は外せない。入力欄は追加分だけ。
+      Object.entries(server.locked_exclusions || {}).forEach(([key, lines]) => {
+        const wrapper = wrapperOf(key);
+        if (!wrapper || !lines.length) return;
+        addNote(wrapper, 'setup-locked-exclusions', isEn
+          ? `Always excluded by the config file (edit the file to remove): ${lines.join(', ')}. Add more above.`
+          : `設定ファイルの除外（画面では外せません。外すには設定ファイルを編集）: ${lines.join(', ')}。上の欄には追加分を入力します。`);
+      });
+
+      // 秘密の値は受け取らない。設定ファイルにあることだけを示す（空欄ならサーバーが補う）。
+      (server.configured_secrets || []).forEach((key) => {
+        const control = fieldMap[key];
+        if (control) {
+          control.placeholder = isEn ? 'Set in the config file (leave blank to use it)' : '設定ファイルに設定あり（空欄ならその値を使う）';
+        }
+      });
+
+      Object.entries(server.role_models || {}).forEach(([role, model]) => {
+        const grid = fieldMap.role_models;
+        const id = 'cfg' + role.charAt(0).toUpperCase() + role.slice(1) + 'Model';
+        const input = grid && typeof grid.querySelector === 'function' ? grid.querySelector(`#${id}`) : null;
+        if (input) input.value = model;
+      });
+    })();
+
     // ─── LLM Connection Test & Model Discovery (AI Tab) ──────────
     (function setupLlmProbeControls() {
       const aiPanel = panelContainers && panelContainers.ai && panelContainers.ai.basic;
@@ -2894,21 +3001,6 @@
         });
       };
 
-      // 環境変数で固定されている項目は、実際に使う値を読み取り専用で見せる。
-      const applyEnvLocks = (locks) => {
-        Object.entries(locks || {}).forEach(([key, lock]) => {
-          const control = fieldMap[key];
-          const wrapper = fieldWrappers.find((item) => item.dataset.fieldKey === key);
-          if (!control || !wrapper || control.disabled) return;
-          control.checked = Boolean(lock.value);
-          control.disabled = true;
-          const note = doc.createElement('div');
-          note.className = 'setup-env-lock setup-readiness-desc';
-          note.textContent = isEn() ? `Fixed by ${lock.env}` : `環境変数 ${lock.env} で固定`;
-          wrapper.appendChild(note);
-        });
-      };
-
       const loadEffectiveRoles = async () => {
         try {
           let data = null;
@@ -2919,7 +3011,6 @@
             const resp = await fetch('/api/config/defaults', { credentials: 'same-origin' });
             if (resp && resp.ok) data = await resp.json();
           }
-          applyEnvLocks(data && data.env_locked);
           if (data && Array.isArray(data.llm_effective_roles)) {
             renderRows(data.llm_effective_roles);
           } else {
@@ -3295,7 +3386,8 @@
           const control = fieldMap[key];
           if (control) {
             if (control.disabled !== undefined) {
-              control.disabled = false;
+              // 環境変数で固定した欄は、モードを切り替えても有効に戻さない。
+              control.disabled = control.dataset?.envLocked === 'true';
               if (typeof control.removeAttribute === 'function') control.removeAttribute('aria-disabled');
             } else {
               setNestedControlsDisabled(control, false);
@@ -4159,7 +4251,14 @@
         }
       }
 
-      const instance = renderSetupView(container, schema, Object.assign({}, options, {
+      const serverDefaults = await fetchServerDefaults(options);
+      if (!serverDefaults) {
+        renderDefaultsUnavailable(container, doc, () => loadAndRenderSetup(container, options));
+        return true; // エラーを描画したので、画面は表示させる。
+      }
+
+      const instance = renderSetupView(container, withServerDefaults(schema, serverDefaults), Object.assign({}, options, {
+        serverDefaults: serverDefaults,
         checkCatalog: catalogData.checks,
         checkCatalogLang: catalogData.lang,
         capabilityReader: capabilityReader,
@@ -4240,6 +4339,7 @@
     computePrelaunchSummaryState: computePrelaunchSummaryState,
     renderSetupView: renderSetupView,
     loadAndRenderSetup: loadAndRenderSetup,
+    withServerDefaults: withServerDefaults,
     createSetupModule: createSetupModule,
     getAccounts: getAccounts,
     getFlows: getFlows,

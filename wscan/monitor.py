@@ -428,7 +428,10 @@ def _completion_status_message(status: str) -> str:
 
 # /api/config/defaults が表示用に足す派生キー。応答をそのまま送り返されても
 # スキャン設定には取り込まない（REST・WebSocket・ヘルパーの全受付経路で除く）。
-_DERIVED_CONFIG_KEYS = ("llm_effective_roles", "llm_profile_warnings", "env_locked")
+_DERIVED_CONFIG_KEYS = (
+    "llm_effective_roles", "llm_profile_warnings", "env_locked",
+    "configured_secrets", "locked_exclusions",
+)
 
 
 def _without_derived_keys(config) -> dict:
@@ -1702,6 +1705,8 @@ class MonitorServer:
             if locks:
                 payload["env_locked"] = locks
                 payload.update({key: lock["value"] for key, lock in locks.items()})
+            # 入力欄は追加分だけ。設定ファイルの分は locked_exclusions で示す。
+            payload.update({key: "" for key, lines in (payload.get("locked_exclusions") or {}).items() if lines})
             # default_scan_cfg はサーバー内で実値を使うため、応答でだけ URL の資格情報を伏せる。
             return JSONResponse(redact_config_urls(payload))
 

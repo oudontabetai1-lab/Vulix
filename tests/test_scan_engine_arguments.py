@@ -26,6 +26,8 @@ from wscan.llm_privacy import prepare_llm_egress
 from wscan.settings_schema import engine_args_from_request, merge_exclusions
 
 SNAPSHOT = Path(__file__).parent / "fixtures" / "scan_engine_arguments.json"
+# ``/app`` が URL だけ入れた開始で送る値そのもの。
+PAYLOAD_SNAPSHOT = SNAPSHOT.with_name("app_scan_payload.json")
 TARGET = "http://fixture.test/"
 PATHS = ("cli", "screen", "api")
 NOT_PASSED = "<not passed>"
@@ -134,6 +136,10 @@ async def _serve_two_requests(monkeypatch, captured):
 def test_engine_arguments_of_unchanged_settings(tmp_path, monkeypatch):
     require_browser()
     captured = _isolate(monkeypatch, tmp_path)
+    requests = []
+    fallback = main.apply_config_secret_fallback
+    monkeypatch.setattr(main, "apply_config_secret_fallback",
+                        lambda cfg, defaults: requests.append(dict(cfg)) or fallback(cfg, defaults))
 
     monkeypatch.setattr(sys, "argv", ["main.py", "scan", TARGET, "--no-monitor"])
     asyncio.run(main.run_scan(main.parse_args()))
@@ -155,6 +161,11 @@ def test_engine_arguments_of_unchanged_settings(tmp_path, monkeypatch):
         if expected.get(key) != actual.get(key)
     }
     assert not changed, f"engine arguments changed (before, after): {changed}"
+
+    payload = {k: _plain(v, tmp_path) for k, v in sorted(requests[0].items()) if k != "_client_nonce"}
+    if os.environ.get("UPDATE_SNAPSHOT"):
+        PAYLOAD_SNAPSHOT.write_text(json.dumps(payload, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    assert payload == json.loads(PAYLOAD_SNAPSHOT.read_text(encoding="utf-8"))
 
 
 def test_yaml_exclusions_apply_at_every_entry_and_never_replace_requested_ones(tmp_path, monkeypatch):
@@ -191,8 +202,8 @@ def test_yaml_exclusions_apply_at_every_entry_and_never_replace_requested_ones(t
 @pytest.mark.parametrize("request_value, expected", [
     ({}, ["/logout"]),                                  # 省略は YAML
     ({"exclude_urls": None}, ["/logout"]),
-    ({"exclude_urls": []}, []),                         # 画面で欄を消した指定はそのまま
-    ({"exclude_urls": ""}, []),
+    ({"exclude_urls": []}, ["/logout"]),                # 空の指定でも設定ファイルの分は残る
+    ({"exclude_urls": ""}, ["/logout"]),
     ({"exclude_urls": ["/a", "/logout"]}, ["/a", "/logout"]),
     ({"exclude_urls": "/a\n/b"}, ["/a", "/b", "/logout"]),
 ])
@@ -285,3 +296,107 @@ def test_environment_fixed_setting_is_reported_not_silently_ignored(tmp_path, mo
     assert seen["screen"] == (False, True, "環境変数 WSCAN_HEADER_SCOPE_ENFORCE で固定")
     assert seen["accepted"]["overridden"] == [{"key": "header_scope_enforce", **lock}]
     assert "WSCAN_HEADER_SCOPE_ENFORCE" in str(list(captured[0]["monitor"].event_history))
+
+
+_CONFIGURED = {
+    "depth": 5, "max_forms": 7, "request_delay": 2.5, "navigation_retries": 4,
+    "ollama_model": "configured-model", "enable_waf_detection": True, "auto_spa_crawl": True,
+    "role_models": {"planner": "configured-planner"}, "ctf_flag_pattern": "FLAG[0-9]+",
+    "target_urls": ["http://fixture.test/a"], "exclude_urls": ["/logout?ref=dummy-value-0003"],
+    "auth_user": "dummy-user-0004", "auth_pass": "dummy-value-0005",
+}
+
+
+async def _start_from_app(page, client, captured):
+    await page.goto(f"{client.base_url}/app#/setup", wait_until="domcontentloaded")
+    await page.locator("#cfgInputUrl").fill(TARGET)
+    before = len(captured)
+    await page.locator("#setupStartScanBtn").click()
+    await _until(lambda: len(captured) > before)
+    return captured[-1]
+
+
+def test_app_form_starts_from_configured_values_and_keeps_user_changes(tmp_path, monkeypatch):
+    require_browser()
+    captured = _isolate(monkeypatch, tmp_path)
+    main._CFG.update(_CONFIGURED)
+    seen = {}
+
+    async def scenario():
+        from playwright.async_api import async_playwright
+
+        async with _serve(monkeypatch) as client, async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            page = await browser.new_page()
+            seen["defaults"] = (await client.get("/api/config/defaults")).text
+            seen["untouched"] = await _start_from_app(page, client, captured)
+            seen["locked"] = await page.locator(".setup-locked-exclusions").text_content()
+            seen["secret_hint"] = await page.locator("#cfgAuthPass").get_attribute("placeholder")
+
+            page = await browser.new_page()
+            await page.goto(f"{client.base_url}/app#/setup", wait_until="domcontentloaded")
+            await page.locator("#cfgTargetUrls").wait_for(state="attached")
+            # 利用者の操作（折りたたみの中の欄もあるので、値を直接変える）。
+            await page.evaluate("""() => {
+              for (const [id, value] of [['cfgDelay', '0'], ['cfgNavigationRetries', '0'], ['cfgTargetUrls', ''], ['cfgExcludeUrls', '']]) {
+                document.getElementById(id).value = value;
+              }
+              for (const name of ['enable_waf_detection', 'auto_spa_crawl']) {
+                document.querySelector(`input[data-toggle="${name}"]`).checked = false;
+              }
+            }""")
+            await page.locator("#cfgInputUrl").fill(TARGET)
+            before = len(captured)
+            await page.locator("#setupStartScanBtn").click()
+            await _until(lambda: len(captured) > before)
+            seen["changed"] = captured[-1]
+
+            page = await browser.new_page()
+            await page.goto(f"{client.base_url}/monitor", wait_until="domcontentloaded")
+            note = page.locator("#cfgLockedExcludeUrls:not([hidden])")
+            await note.wait_for(state="attached")
+            seen["legacy"] = (await note.text_content(), await page.locator("#cfgExcludeUrls").input_value())
+            await browser.close()
+
+    asyncio.run(scenario())
+
+    untouched, changed = seen["untouched"], seen["changed"]
+    for key, value in _CONFIGURED.items():
+        assert untouched[key] == value, key
+    assert changed["request_delay"] == 0 and changed["navigation_retries"] == 0
+    assert changed["target_urls"] == []
+    assert changed["enable_waf_detection"] is False and changed["auto_spa_crawl"] is False
+    assert changed["exclude_urls"] == _CONFIGURED["exclude_urls"]  # 設定ファイルの除外は外せない
+    assert changed["depth"] == 5
+    assert "dummy-value" not in seen["defaults"] and "dummy-user" not in seen["defaults"]
+    assert "設定ファイルを編集" in seen["locked"] and "dummy-value" not in seen["locked"]
+    assert "設定ファイルに設定あり" in seen["secret_hint"]
+    # 旧画面も同じ一覧を示し、入力欄は追加分だけ。
+    assert "/logout" in seen["legacy"][0] and "dummy-value" not in seen["legacy"][0]
+    assert seen["legacy"][1] == ""
+
+
+def test_app_form_does_not_start_when_configured_values_cannot_be_read(tmp_path, monkeypatch):
+    require_browser()
+    captured = _isolate(monkeypatch, tmp_path)
+    seen = {}
+
+    async def scenario():
+        from playwright.async_api import async_playwright
+
+        async with _serve(monkeypatch) as client, async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.route("**/api/config/defaults", lambda route: route.fulfill(status=500, body="{}"))
+            await page.goto(f"{client.base_url}/app#/setup", wait_until="domcontentloaded")
+            await page.locator("#setupDefaultsError").wait_for()
+            seen["start_buttons"] = await page.locator("#setupStartScanBtn").count()
+            await page.unroute("**/api/config/defaults")
+            await page.locator("#setupDefaultsError button").click()
+            await page.locator("#setupStartScanBtn").wait_for()
+            await browser.close()
+
+    asyncio.run(scenario())
+
+    assert seen["start_buttons"] == 0
+    assert not captured

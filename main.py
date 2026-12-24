@@ -3740,6 +3740,17 @@ async def run_serve(args):
     # flows が存在するときだけ復元するため（config 由来の account/flow は serve の
     # 送信設定に載らない）。将来ここへ account/flow を載せる場合は空欄のフォールバックが要る。
     monitor.default_scan_cfg = _redact_secrets(monitor.default_scan_cfg, placeholder="")
+    # 秘匿値の代わりに「設定あり」の名前だけを画面へ伝える（空欄で戻れば serve が補う）。
+    monitor.default_scan_cfg["configured_secrets"] = [
+        key for key in _SERVE_SECRET_FALLBACK_KEYS
+        if _CFG.get(_SERVE_SECRET_CONFIG_KEYS.get(key, key))
+    ]
+    # 設定ファイルの除外は画面から外せないので、入力欄とは別に見せる。
+    from wscan.url_scope import redact_config_lines
+    monitor.default_scan_cfg["locked_exclusions"] = {
+        key: redact_config_lines(list(_CFG.get(key) or []))
+        for key in ("exclude_fields", "exclude_urls")
+    }
     # report と同じ宣言 matrix を表示するだけで、実行カバレッジは再計算しない。
     from wscan.scanners import SCANNERS
     from wscan.scanner_contract import build_capability_matrix, render_capability_matrix_html
