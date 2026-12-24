@@ -26,7 +26,9 @@ sys.path.insert(0, str(Path(__file__).parent))
 from wscan import llm_privacy as _llm_privacy  # noqa: E402
 # rich の Console が差し替えられる前に読み込み、本物へ当てる。
 from wscan import output_masks  # noqa: E402
-from wscan.settings_schema import engine_args_from_args, engine_args_from_request, form_defaults
+from wscan.settings_schema import (
+    engine_args_from_args, engine_args_from_request, form_defaults, merge_exclusions,
+)
 from wscan.request_paths import REQUEST_PATH_FIELDS, RequestPathError  # noqa: E402
 
 # ──────────────────────────────────────────────────────────────────
@@ -2813,6 +2815,8 @@ async def run_agent(args):
             llm_fallbacks=_agent_llm_fallbacks(args.llm, args.model, getattr(args, "ollama_url", "http://localhost:11434"), _agent_base),
             llm_timeout_seconds=_agent_llm_timeout,
             checks=args.checks,
+            exclude_urls=list(_CFG.get("exclude_urls", [])),
+            exclude_fields=list(_CFG.get("exclude_fields", [])),
             headless=headless,
             auth_user=getattr(args, "auth_user", "") or "",
             auth_pass=getattr(args, "auth_pass", "") or "",
@@ -2866,6 +2870,8 @@ async def run_agent(args):
                 llm_fallbacks=_agent_llm_fallbacks(args.llm, args.model, getattr(args, "ollama_url", "http://localhost:11434"), _agent_base),
                 llm_timeout_seconds=_agent_llm_timeout,
                 checks=args.checks,
+                exclude_urls=list(_CFG.get("exclude_urls", [])),
+                exclude_fields=list(_CFG.get("exclude_fields", [])),
                 headless=headless,
                 auth_user=getattr(args, "auth_user", "") or "",
                 auth_pass=getattr(args, "auth_pass", "") or "",
@@ -3305,6 +3311,7 @@ async def run_scan(args):
         except Exception as ex:
             console.print(f"[yellow]Warning: Could not read exclude file: {ex}[/yellow]")
 
+    exclude_fields = merge_exclusions({"exclude_fields": exclude_fields or None}, _CFG)["exclude_fields"]
     if exclude_fields:
         console.print(f"Excluded params : [yellow]{', '.join(exclude_fields)}[/yellow]")
 
@@ -3340,6 +3347,7 @@ async def run_scan(args):
             console.print(f"Excluded URLs   : [yellow]{len(exclude_urls)} entry/entries from {excl_urls_file}[/yellow]")
         except Exception as ex:
             console.print(f"[yellow]Warning: Could not read exclude-urls file: {ex}[/yellow]")
+    exclude_urls = merge_exclusions({"exclude_urls": exclude_urls or None}, _CFG)["exclude_urls"]
 
     def _read_scope_file(path: str) -> list[str]:
         if not path:
@@ -3805,6 +3813,7 @@ async def run_serve(args):
         # 画面が伏せて送り返した URL はここで実値に戻す。配信・保存には submitted を使う。
         submitted, cfg = cfg, restore_config_urls(cfg, monitor.default_scan_cfg)
         monitor.url_masks = restored_url_masks(submitted, cfg)
+        cfg = merge_exclusions(cfg, _CFG)
         args._scan_terminal_status = None
         if not url:
             args._scan_terminal_status = "failed"

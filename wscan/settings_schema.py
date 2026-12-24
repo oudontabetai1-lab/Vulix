@@ -746,6 +746,25 @@ def request_keys() -> set[str]:
     return {wire.request for wire in WIRING.values() if wire.request and wire.engine not in API_COMPUTED}
 
 
+def merge_exclusions(request: Mapping, cfg: Mapping) -> dict:
+    """YAML の除外を要求の除外へ足す（どの入口でも検査対象は減る方向だけ）。
+
+    省略は YAML の値。空の指定は空のまま（画面で欄を消した場合の動作）。
+    """
+    merged = dict(request)
+    for key in ("exclude_fields", "exclude_urls"):
+        configured = list(cfg.get(key) or [])
+        value = merged.get(key)
+        if value is None:
+            value = configured
+        elif isinstance(value, str):
+            value = [v.strip() for v in value.replace(",", "\n").splitlines() if v.strip()]
+        if value and isinstance(value, (list, tuple)):
+            value = [*value, *(v for v in configured if v not in value)]
+        merged[key] = value
+    return merged
+
+
 def engine_args_from_request(request: Mapping, cfg: Mapping) -> dict:
     """serve の 1 要求ぶんの engine 引数（API_COMPUTED を除く）。"""
     args: dict = {}

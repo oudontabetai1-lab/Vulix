@@ -10,13 +10,17 @@ import json
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
+import pytest
 
 import main
 import wscan.monitor as monitor_mod
 from tests.ui_harness import find_free_port, require_browser
+from wscan.batch_runner import BatchRunner, BatchTarget
 from wscan.capability_manifest import get_default_checks
+from wscan.settings_schema import merge_exclusions
 
 SNAPSHOT = Path(__file__).parent / "fixtures" / "scan_engine_arguments.json"
 TARGET = "http://fixture.test/"
@@ -137,3 +141,47 @@ def test_engine_arguments_of_unchanged_settings(tmp_path, monkeypatch):
         if expected.get(key) != actual.get(key)
     }
     assert not changed, f"engine arguments changed (before, after): {changed}"
+
+
+def test_yaml_exclusions_apply_at_every_entry_and_never_replace_requested_ones(tmp_path, monkeypatch):
+    captured = _isolate(monkeypatch, tmp_path)
+    main._CFG.update(exclude_urls=["/logout"], exclude_fields=["csrf_token"])
+    (tmp_path / "urls.txt").write_text("/from-file\n", encoding="utf-8")
+
+    for flags in ([], ["--exclude", "page", "--exclude-urls-file", str(tmp_path / "urls.txt")]):
+        monkeypatch.setattr(sys, "argv", ["main.py", "scan", TARGET, "--no-monitor", *flags])
+        asyncio.run(main.run_scan(main.parse_args()))
+
+    class FakeAgentEngine:
+        def __init__(self, **kwargs):
+            captured.append(kwargs)
+
+        async def run(self):
+            return SimpleNamespace(error=None, success=True, findings=[])
+
+    monkeypatch.setattr("wscan.agent_engine.AgentEngine", FakeAgentEngine)
+    monkeypatch.setattr(sys, "argv", ["main.py", "agent", TARGET, "--no-monitor"])
+    asyncio.run(main.run_agent(main.parse_args()))
+
+    runner = BatchRunner(targets=[], global_kwargs={}, output_base=tmp_path / "batch")
+    asyncio.run(runner._run_one(BatchTarget(url=TARGET)))
+
+    assert [(c["exclude_urls"], c["exclude_fields"]) for c in captured] == [
+        (["/logout"], ["csrf_token"]),
+        (["/from-file", "/logout"], ["page", "csrf_token"]),
+        (["/logout"], ["csrf_token"]),
+        (["/logout"], ["csrf_token"]),
+    ]
+
+
+@pytest.mark.parametrize("request_value, expected", [
+    ({}, ["/logout"]),                                  # 省略は YAML
+    ({"exclude_urls": None}, ["/logout"]),
+    ({"exclude_urls": []}, []),                         # 画面で欄を消した指定はそのまま
+    ({"exclude_urls": ""}, []),
+    ({"exclude_urls": ["/a", "/logout"]}, ["/a", "/logout"]),
+    ({"exclude_urls": "/a\n/b"}, ["/a", "/b", "/logout"]),
+])
+def test_merge_exclusions_only_reduces_targets(request_value, expected):
+    merged = merge_exclusions(request_value, {"exclude_urls": ["/logout"]})
+    assert merged["exclude_urls"] == expected

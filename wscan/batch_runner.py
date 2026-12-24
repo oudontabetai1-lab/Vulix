@@ -214,6 +214,8 @@ class BatchRunner:
             kwargs.setdefault("sasori_crawl", bool(_base_cfg.get("sasori_crawl", False)))
             kwargs.setdefault("sasori_required", bool(_base_cfg.get("sasori_required", False)))
             kwargs["sasori_dir"] = _resolve_sasori_dir(_base_cfg)
+            kwargs["exclude_urls"] = list(_base_cfg.get("exclude_urls", []))
+            kwargs["exclude_fields"] = list(_base_cfg.get("exclude_fields", []))
             kwargs.update({
                 "url":            target.url,
                 "depth":          target.depth,
