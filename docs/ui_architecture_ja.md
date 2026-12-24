@@ -395,43 +395,146 @@ Vulix の UI は、当初 `templates/dashboard.html` という単一の大規模
 
 ## 6. 設定値の解決
 
-設定値の解決は単一の優先順位ではなく、CLI 実行時と `serve` 実行時で経路ごとに実装が異なります。以下は現行コードで確認できる挙動のみを記載します。
+設定の宣言は `wscan/settings_schema.py` にあります。`FIELDS` が画面の項目、`WIRING` が engine の引数・CLI の dest・要求キー、`SOURCES` が設定ファイルのパスと環境変数です。`scripts/check_settings_parity.py` が実際の入口と照合し、宣言の無い設定が増えると CI が失敗します。
 
-### 6.1 CLI 実行時 (`main.py`)
+### 6.1 強い順
 
-- `main._CFG = _load_config()`（`main.py:219`, `:67`）が `config/wscan.yaml` を読み、フラットな dict にします。ファイルが無い、または解析できない場合は空 dict になります。
-- `parse_args()`（`main.py:778`）の多くの `default` は `_CFG.get(...)` で決まります（例: `--depth` `main.py:857`、`--timeout` `:919`、`--headless` `:861`、`--tls-verify` `:1139`）。CLI で明示した値はそのまま argparse の値になります。
-- `action="store_true"` かつ `default=_CFG.get(...)` のフラグ（`--headless`, `--tls-verify`, `--ctf`, `--dom-xss` など）には打ち消し用のオプションがありません。そのため config が `true` のとき、CLI から `false` に戻すことはできません。`--community-payloads`（`main.py:1290`）と `--auto-config`（`:1482`）は `argparse.BooleanOptionalAction` なので `--no-...` で無効化できます。
-- `--fast` は後段で `headless=True`、`no_planner` / `no_ai_analysis` / `no_waf_detection` / `no_sitemap_crawl` を `True`、`max_payloads` が 0 なら 12、`delay=0` を設定します（`main.py:2478-2485`）。LLM は `--llm` を明示していれば維持し、未指定かつ既定プロバイダー（`ollama`）のときだけ `none` に落とします（`_fast_mode_llm`, `main.py:247`）。
+| 入口 | 強い順 |
+|---|---|
+| CLI (`scan`) | 引数 > 設定ファイル > 内蔵の既定 |
+| `/app`・`/monitor` | 画面の入力 > preset > 設定ファイル > 内蔵の既定 |
+| API・定期実行 | 要求 > 設定ファイル（6.2 の表で「設定ファイル」の項目だけ）> 内蔵の既定 |
 
-環境変数はすべての項目に共通する階層ではなく、以下の項目でのみ config より優先されます。
+例外:
 
-- `WSCAN_POPUP_HEADER_INTERCEPT`（`main.py:270` `_popup_header_intercept_default`）は `config/wscan.yaml` の `browser.popup_header_intercept` より優先されます。
-- `WSCAN_RETENTION_DAYS` / `WSCAN_RETENTION_MAX_SCANS`（`main.py:3042-3046`）は `monitor.retention_*` より優先されます。
-- LLM の API キー（`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `WSCAN_LLM_API_KEY`）は環境変数から読みます（`wscan/llm_client.py`, `wscan/llm_endpoint.py`, `wscan/llm_agent_browser.py`）。
-- OOB メール検査設定は `WSCAN_OOB_*` から `OOBEmailConfig.from_env()` が読みます（`wscan/oob_email.py:77`）。
+- 除外 URL・除外フィールドは上書きではなく和です。どの入口でも設定ファイルの分は外せません。外すには設定ファイルを編集します。
+- 秘密の値は画面へ返しません。画面で空欄のまま開始すると、サーバーが設定ファイルの値で補います。
+- `WSCAN_HEADER_SCOPE_ENFORCE` は設定ファイルにも画面の入力にも勝ちます。`/app` では読み取り専用になり、API の指定が負けた場合は応答の `overridden` に出ます。
+- `WSCAN_POPUP_HEADER_INTERCEPT` は設定ファイルに勝ちます。
+- MFA は CLI では引数 > 設定ファイル > `WSCAN_MFA_*`、画面では入力 > 環境変数（空欄のとき）です。`mfa_type` が空文字なら無効化します。
+- Bearer は CLI では引数 > `WSCAN_BEARER` > 設定ファイルです。
 
-### 6.2 ダッシュボード / `serve` 実行時 (`main.py`)
+互換のために残している食い違い:
 
-`serve` のスキャンループでは、クライアントから受け取った `cfg`（`monitor.scan_request_data`）に `apply_config_secret_fallback(cfg, _CFG)` を適用してから `run_one_scan(cfg)` を呼びます（`main.py:3621`）。この関数が config で補うのは秘匿フィールドだけです。
+- API で省略した `llm` は `none`、`headless` は `true` です。設定ファイルの値は使いません。
+- `default` が設定ファイル由来の `store_true` フラグ（`--headless`、`--tls-verify`、`--ctf` など）は、CLI から off にできません。
+- `--fast` は `headless`、planner、AI 分析、WAF 検出、サイトマップ、`delay`、`max_payloads` を上書きします。
+- `features.open_report`（6.2 の表に含めていません）は、CLI では `--no-open-report` の既定と画面の初期値になります。API で省略すると開きます。`--no-monitor` や `--no-open-browser` のときは開きません。
 
-- 対象は `_SERVE_SECRET_FALLBACK_KEYS`（`main.py:291`）: `auth_pass`, `cookies`, `low_priv_cookies`, `bearer`, `mfa_totp_secret`, `mfa_totp_uri`, `mfa_totp_qr`, `mfa_email_imap_password`, `tls_client_cert_password`, `headers`。空文字・`None`（`headers` は空 dict も）のときだけ `config/wscan.yaml` の値で補い、非空なら送信値をそのまま使います（`main.py:369-396`）。
-- TOTP の 3 ソースは例外で、1 つでも非空なら送信値のみを採用し、他を config で補いません（`resolve_submitted_totp_sources`, `main.py:350`）。
-- 秘匿以外の値はこの関数ではマージされません。各値は `ScanEngine` 構築時に `cfg.get(key, 既定値)` で読まれ（例: `main.py:3457-3497`）、整数項目は `_coerce_serve_ints`（`main.py:446`）で正規化されます。
-- `GET /api/v1/settings/effective` は上記とは別に、`monitor.default_scan_cfg` をフォーム初期値としてプロファイルを適用した「宣言上の値」を返します（4 章参照）。
+### 6.2 省略したとき、設定ファイルの値が届くか
 
-### 6.3 設定項目ごとの個別ルール
+次の表は `tests/test_settings_precedence.py` が 3 つの入口を実際に動かして作り、一致を確認します（手で編集せず `UPDATE_SNAPSHOT=1` を付けて作り直します）。「内蔵」は、設定ファイルに書いた値がその入口では使われないことを表します。
 
-1. **MFA TOTP ソースの排他解決 (`resolve_submitted_totp_sources`, `main.py:350`)**:
+<!-- precedence:begin -->
+| 設定 | 設定ファイル | 環境変数 | CLI で省略 | `/app` でそのまま開始 | API で url だけ |
+|---|---|---|---|---|---|
+| `checks` | `scan.checks` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `depth` | `scan.depth` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `max_forms` | `scan.max_forms` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `timeout` | `scan.timeout` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `request_delay` | `scan.request_delay` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `navigation_retries` | `scan.navigation_retries` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `exclude_fields` | `scan.exclude_fields` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `exclude_urls` | `scan.exclude_urls` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `target_urls` | `scan.target_urls` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `access_urls` | `scan.access_urls` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `manual_crawl_file` | `scan.manual_crawl_file` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `proxy_export_file` | `scan.proxy_export_file` | - | 内蔵 | 設定ファイル | 内蔵 |
+| `state_profile` | `scan.state_profile` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `toggles.allow_state_changing_probes` | `scan.allow_state_changing_probes` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `toggles.headless` | `browser.headless` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `proxy` | `browser.proxy` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `tls_client_cert` | `browser.tls_client_cert` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `tls_client_key` | `browser.tls_client_key` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `tls_client_pfx` | `browser.tls_client_pfx` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `tls_client_cert_password` | `browser.tls_client_cert_password` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `tls_ca_cert` | `browser.tls_ca_cert` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `tls_verify` | `browser.tls_verify` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `header_scope_enforce` | `browser.header_scope_enforce` | `WSCAN_HEADER_SCOPE_ENFORCE` | 設定ファイル | 設定ファイル | 設定ファイル |
+| `popup_header_intercept` | `browser.popup_header_intercept` | `WSCAN_POPUP_HEADER_INTERCEPT` | 設定ファイル | 設定ファイル | 設定ファイル |
+| `toggles.sasori_required` | `browser.sasori_required` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `llm` | `llm.provider` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `ollama_model` | `llm.ollama_model` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `ollama_url` | `llm.ollama_url` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `openai_model` | `llm.openai_model` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `openai_base_url` | `llm.openai_base_url` | `WSCAN_LLM_BASE_URL` `OPENAI_BASE_URL` | 設定ファイル | 設定ファイル | 内蔵 |
+| `gemini_model` | `llm.gemini_model` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `claude_model` | `llm.claude_model` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `allow_external_llm` | `llm.allow_external_llm` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `allowed_llm_endpoints` | `llm.allowed_endpoints` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `role_models` | `llm.models` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `toggles.use_planner` | `planner.enabled` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `toggles.interactive_plan` | `planner.interactive` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `login_url` | `auth.login_url` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `login_user_field` | `auth.login_user_field` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `login_pass_field` | `auth.login_pass_field` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `login_success_indicator` | `auth.login_success_indicator` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `auth_user` | `auth.auth_user` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `auth_pass` | `auth.auth_pass` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `headers` | `auth.headers_text` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `mfa_type` | `auth.mfa_type` | `WSCAN_MFA_TYPE` | 設定ファイル | 設定ファイル | 内蔵 |
+| `mfa_field` | `auth.mfa_field` | `WSCAN_MFA_FIELD` | 設定ファイル | 設定ファイル | 内蔵 |
+| `mfa_selector` | `auth.mfa_selector` | `WSCAN_MFA_SELECTOR` | 設定ファイル | 設定ファイル | 内蔵 |
+| `mfa_email_account` | `auth.mfa_email_account` | `WSCAN_MFA_EMAIL_ACCOUNT` | 設定ファイル | 設定ファイル | 内蔵 |
+| `mfa_email_address` | `auth.mfa_email_address` | `WSCAN_MFA_EMAIL_ADDRESS` | 設定ファイル | 設定ファイル | 内蔵 |
+| `mfa_email_imap_host` | `auth.mfa_email_imap_host` | `WSCAN_MFA_EMAIL_IMAP_HOST` | 設定ファイル | 設定ファイル | 内蔵 |
+| `mfa_email_imap_port` | `auth.mfa_email_imap_port` | `WSCAN_MFA_EMAIL_IMAP_PORT` | 設定ファイル | 設定ファイル | 内蔵 |
+| `mfa_email_imap_user` | `auth.mfa_email_imap_user` | `WSCAN_MFA_EMAIL_USER` | 設定ファイル | 設定ファイル | 内蔵 |
+| `mfa_email_imap_password` | `auth.mfa_email_imap_password` | `WSCAN_MFA_EMAIL_IMAP_PASSWORD` `WSCAN_MFA_EMAIL_PASSWORD` | 設定ファイル | 設定ファイル | 設定ファイル |
+| `mfa_email_imap_ssl` | `auth.mfa_email_imap_ssl` | `WSCAN_MFA_EMAIL_IMAP_SSL` | 設定ファイル | 設定ファイル | 内蔵 |
+| `mfa_totp_uri` | `auth.mfa_totp_uri` | `WSCAN_MFA_TOTP_URI` | 設定ファイル | 設定ファイル | 設定ファイル |
+| `mfa_totp_secret` | `auth.mfa_totp_secret` | `WSCAN_MFA_TOTP_SECRET` `WSCAN_TOTP_SECRET` | 設定ファイル | 設定ファイル | 設定ファイル |
+| `mfa_totp_qr` | `auth.mfa_totp_qr` | `WSCAN_MFA_TOTP_QR` | 設定ファイル | 設定ファイル | 設定ファイル |
+| `mfa_totp_digits` | `auth.mfa_totp_digits` | `WSCAN_MFA_TOTP_DIGITS` | 設定ファイル | 設定ファイル | 内蔵 |
+| `mfa_totp_period` | `auth.mfa_totp_period` | `WSCAN_MFA_TOTP_PERIOD` | 設定ファイル | 設定ファイル | 内蔵 |
+| `mfa_totp_algorithm` | `auth.mfa_totp_algorithm` | `WSCAN_MFA_TOTP_ALGORITHM` | 設定ファイル | 設定ファイル | 内蔵 |
+| `toggles.enable_ai_analysis` | `features.ai_analysis` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `toggles.enable_waf_detection` | `features.waf_detection` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `toggles.enable_payload_learning` | `features.payload_learning` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `toggles.payload_evolution` | `features.payload_evolution` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `toggles.payload_mutation` | `features.payload_mutation` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `toggles.token_lifecycle_manager` | `features.token_lifecycle_manager` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `toggles.community_payloads` | `features.community_payloads` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `toggles.enable_sitemap_crawl` | `features.sitemap_crawl` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `toggles.skip_registration` | `features.skip_registration` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `toggles.spa_crawl` | `features.spa_crawl` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `toggles.auto_spa_crawl` | `features.auto_spa_crawl` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `toggles.interactive_crawl_review` | `features.interactive_crawl_review` | - | 内蔵 | 設定ファイル | 内蔵 |
+| `toggles.passive_observation` | `features.passive_observation` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `toggles.component_intel` | `features.component_intel` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `toggles.tls_scan` | `features.tls_scan` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `toggles.sasori_crawl` | `features.sasori_crawl` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `toggles.auto_register` | `accounts.auto_register` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `auto_register_count` | `accounts.auto_register_count` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `accounts` | `accounts.list` | - | 設定ファイル | 内蔵 | 内蔵 |
+| `learning_file` | `learning.file` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `toggles.ctf_mode` | `ctf.enabled` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `ctf_flag_pattern` | `ctf.flag_pattern` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `webhook_url` | `notifications.webhook_url` | - | 設定ファイル | 内蔵 | 内蔵 |
+| `notify_min_severity` | `notifications.min_severity` | - | 設定ファイル | 内蔵 | 内蔵 |
+| `report_lang` | `output.language` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `output_dir` | `output.dir` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `payloads_file` | `output.payloads_file` | - | 設定ファイル | 設定ファイル | 内蔵 |
+<!-- precedence:end -->
+
+### 6.3 環境変数だけで渡すもの
+
+- LLM の API キー（`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `WSCAN_LLM_API_KEY`）。
+- OOB メール検査の `WSCAN_OOB_*`（画面で保存した値より優先します）。
+- 保持設定の `WSCAN_RETENTION_*` は起動時に設定ファイルより優先します。
+
+### 6.4 設定項目ごとの個別ルール
+
+1. **MFA TOTP ソースの排他解決 (`resolve_submitted_totp_sources`)**:
    TOTP の設定ソースには `mfa_totp_uri`, `mfa_totp_secret`, `mfa_totp_qr` の 3 つが存在します。
    - ダッシュボードから **1 つでも非空の値が送信された場合**: 送信された項目のみを採用し、画面で空だった項目を `config/wscan.yaml` で補完しません（排他制御）。
    - **3 項目すべてが空の場合に限り**: `config/wscan.yaml` の値へフォールバックします。
-2. **MFA 有効/無効トグル (`mfa_type`, `main.py:3429`)**:
+2. **MFA 有効/無効トグル (`mfa_type`)**:
    ダッシュボードは常に `mfa_type` を送信し、`""` は「無効」を意味します。
-   - `""` が届いた場合: `ScanEngine` 側で環境変数 `WSCAN_MFA_TYPE` より優先して **明示的に無効化** します（`wscan/engine.py:1240-1245`）。
+   - `""` が届いた場合: `ScanEngine` 側で環境変数 `WSCAN_MFA_TYPE` より優先して **明示的に無効化** します（`wscan/engine.py`）。
    - キー自体が欠落（`None`）している場合のみ: 環境変数・config の値に委ねます。
-3. **特定機能トグル (`enable_tls_scan`, `enable_component_intel`, `main.py:3466-3472`)**:
-   - `enable_tls_scan`: 明示指定がない（`None`）場合、既定値 `False` で上書きせず、`checks` に `'tls_scan'` が含まれるかに基づいて `ScanEngine` が推論します。
-   - `enable_component_intel`: 未指定（`None`）時は `checks` に `'outdated_components'` が含まれるか、`config/wscan.yaml` の `features.component_intel` に従います（`wscan/engine.py:1141-1145`）。
+3. **特定機能トグル (`enable_tls_scan`, `enable_component_intel`)**:
+   - `enable_tls_scan`: 明示指定がない（`None`）場合、既定値 `False` で上書きせず、`ScanEngine` が `checks` に `'tls_scan'` があるか、`features.tls_scan` に従って決めます。
+   - `enable_component_intel`: 未指定（`None`）時は `checks` に `'outdated_components'` が含まれるか、`config/wscan.yaml` の `features.component_intel` に従います（`wscan/engine.py`）。
 4. **サーバー設定・通知設定 (`output/wscan_settings.json`)**:
-   ダッシュボードの Settings 画面で設定する Webhook 通知設定（`/api/v1/settings`）は、`config/wscan.yaml` ではなく `output/wscan_settings.json` にアトミックに永続化されます（`wscan/monitor.py:1951` `_save_settings`）。スキャン完了時の通知送信には、この永続化された設定が使用されます（`_notify_settings`, `wscan/monitor.py:1969`）。
+   ダッシュボードの Settings 画面で設定する Webhook 通知設定（`/api/v1/settings`）は、`config/wscan.yaml` ではなく `output/wscan_settings.json` にアトミックに永続化されます（`wscan/monitor.py` `_save_settings`）。スキャン完了時の通知送信には、この永続化された設定が使用されます（`_notify_settings`, `wscan/monitor.py`）。

@@ -42,6 +42,7 @@ from wscan.scanner_contract import (
 from wscan.scanners import SCANNERS
 from wscan.scanners.base import BaseScanner
 from wscan.settings_schema import FIELDS, build_effective_config
+from wscan.settings_schema import form_defaults
 
 
 # 既定チェック一覧のスナップショット（明示レビュー用）。
@@ -207,8 +208,8 @@ def test_all_entrypoints_return_same_default_checks(tmp_path):
     assert main._effective_checks(args) == expected
 
     # 3. serve defaults builder
-    assert main._build_default_scan_cfg({})["checks"] == expected
-    assert main._build_default_scan_cfg()["checks"] == expected
+    assert form_defaults({})["checks"] == expected
+    assert form_defaults(main._CFG)["checks"] == expected
 
     # 4. settings_schema & effective config
     checks_field = next(f for f in FIELDS if f["key"] == "checks")

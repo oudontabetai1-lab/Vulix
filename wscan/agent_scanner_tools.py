@@ -1181,9 +1181,6 @@ class AgentScannerTools:
             return {"status": "blocked", "reason": live_scope_reason}
         engine = None
         from wscan import url_scope
-        secret_registry = getattr(url_scope, "_SECRET_VALUES", None)
-        secret_snapshot = dict(secret_registry) if isinstance(secret_registry, dict) else None
-        skipped_snapshot = list(getattr(url_scope, "skipped_secret_labels", []))
         try:
             handoff = self._handoff(cookies)
             engine = self.engine_factory(check, handoff)
@@ -1435,10 +1432,6 @@ class AgentScannerTools:
                     await engine._browser.close()
                 except Exception:
                     pass
-            if secret_snapshot is not None:
-                secret_registry.clear()
-                secret_registry.update(secret_snapshot)
-                url_scope.skipped_secret_labels[:] = skipped_snapshot
 
     async def verify_hypothesis(self, hypothesis_id: str, *, correlation_id: str = "") -> dict:
         """Schedule deterministic verification for a known hypothesis."""

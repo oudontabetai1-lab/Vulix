@@ -6,48 +6,19 @@ import subprocess
 import unittest
 from pathlib import Path
 
+from wscan.settings_schema import engine_args_from_request, form_defaults
+
 
 class ServeTimeWindowWiringTests(unittest.TestCase):
     def test_defaults_and_scan_engine_receive_time_windows(self):
-        tree = ast.parse(Path("main.py").read_text(encoding="utf-8"))
-        run_serve = next(
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.AsyncFunctionDef) and node.name == "run_serve"
-        )
-
-        defaults = next(
-            node.value
-            for node in ast.walk(run_serve)
-            if isinstance(node, ast.Assign)
-            and any(
-                isinstance(target, ast.Attribute)
-                and target.attr == "default_scan_cfg"
-                for target in node.targets
-            )
-            and isinstance(node.value, ast.Dict)
-        )
-        default_keys = {
-            key.value for key in defaults.keys if isinstance(key, ast.Constant)
-        }
-        self.assertIn("allowed_hours", default_keys)
-        self.assertIn("forbidden_hours", default_keys)
-
-        engine_call = next(
-            node
-            for node in ast.walk(run_serve)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "ScanEngine"
-            and any(keyword.arg == "header_refresh_interval" for keyword in node.keywords)
-        )
-        keywords = {keyword.arg: keyword.value for keyword in engine_call.keywords}
+        self.assertEqual(form_defaults({})["allowed_hours"], [])
+        self.assertEqual(form_defaults({})["forbidden_hours"], [])
         for key in ("allowed_hours", "forbidden_hours"):
-            value = keywords[key]
-            self.assertIsInstance(value, ast.BoolOp)
-            self.assertIsInstance(value.op, ast.Or)
-            self.assertIsInstance(value.values[-1], ast.Constant)
-            self.assertIsNone(value.values[-1].value)
+            # 空の指定は None にそろえ、時間帯ゲートを無効にする。
+            self.assertIsNone(engine_args_from_request({key: []}, {})[key])
+            self.assertIsNone(engine_args_from_request({}, {})[key])
+            window = ["Mon-Fri 22:00-06:00"]
+            self.assertEqual(engine_args_from_request({key: window}, {})[key], window)
 
     def test_agent_and_hybrid_serve_paths_use_time_window_helpers(self):
         tree = ast.parse(Path("main.py").read_text(encoding="utf-8"))

@@ -345,6 +345,23 @@ def _coerce_header_scope_enforce(value, default: bool = True) -> bool:
     return default
 
 
+def env_locked_settings() -> dict:
+    """画面・API の値より強い環境変数の指定。``{設定キー: {"env": 名前, "value": 値}}``。"""
+    value = _coerce_header_scope_enforce(os.environ.get("WSCAN_HEADER_SCOPE_ENFORCE"), default=None)
+    if value is None:
+        return {}
+    return {"header_scope_enforce": {"env": "WSCAN_HEADER_SCOPE_ENFORCE", "value": value}}
+
+
+def env_overridden_settings(request: dict) -> list:
+    """要求の指定が環境変数に負ける項目の一覧（黙って無視せず示すため）。"""
+    return [
+        {"key": key, **lock}
+        for key, lock in env_locked_settings().items()
+        if key in request and _coerce_header_scope_enforce(request[key], lock["value"]) != lock["value"]
+    ]
+
+
 def _coerce_popup_header_intercept(value, default: bool = False) -> bool:
     """DevTools ポートを開く明示 opt-in 値だけを bool 化する。"""
     if isinstance(value, bool):
@@ -1012,6 +1029,7 @@ class ScanEngine:
         headless: bool = False,
         llm_provider: str = "ollama",
         ollama_model: str = "llama3",
+        ollama_url: str = "http://localhost:11434",
         openai_model: str = "gpt-4o-mini",
         gemini_model: str = "gemini-2.0-flash",
         claude_model: str = "claude-haiku-4-5-20251001",
@@ -1072,6 +1090,7 @@ class ScanEngine:
         enable_payload_evolution: Optional[bool] = None,
         enable_payload_mutation: Optional[bool] = None,
         enable_adaptive_payloads: bool = True,
+        token_lifecycle_manager: Optional[bool] = None,
         enable_sitemap_crawl: bool = True,
         enable_llm_web_browsing: bool = False,
         # Concurrent scanning
@@ -1209,7 +1228,10 @@ class ScanEngine:
             canonical_state_profile = "unrestricted"
         self.state_profile = canonical_state_profile
         # token lifecycle Increment 1: httpx FORM トークン lifecycle マネージャ（既定 off。ダッシュボード露出は後続）
-        self.token_lifecycle_manager = _token_lifecycle_manager_enabled_by_config()
+        self.token_lifecycle_manager = (
+            _token_lifecycle_manager_enabled_by_config()
+            if token_lifecycle_manager is None else bool(token_lifecycle_manager)
+        )
         # account_sessions: resolved at run time — list of {"username":, "cookies":, "role":}
         self.account_sessions: list = []
         self.account_auth_outcomes: list[dict] = []
@@ -1644,6 +1666,7 @@ class ScanEngine:
         self.payload_gen = PayloadGenerator(
             provider=llm_provider,
             ollama_model=ollama_model,
+            ollama_url=ollama_url,
             openai_model=openai_model,
             gemini_model=gemini_model,
             claude_model=claude_model,
@@ -4215,13 +4238,10 @@ class ScanEngine:
         print(f"[PROFILE +{_t.monotonic() - t0:7.1f}s] {msg}", file=_s.stderr, flush=True)
 
     async def run(self):
-        # serve は同時 1 スキャン。例外・中断時も次のスキャンへ値を持ち越さない。
-        try:
-            with output_masks.scope(getattr(self, "_mask_urls", {})):
-                output_masks.add_output_dir(getattr(self, "output_dir", None))
-                return await self._run()
-        finally:
-            url_scope.clear_secret_values()
+        # 例外・中断時も次のスキャンへ値を持ち越さない。
+        with url_scope.secret_scope(), output_masks.scope(getattr(self, "_mask_urls", {})):
+            output_masks.add_output_dir(getattr(self, "output_dir", None))
+            return await self._run()
 
     async def _run(self):
         """4-phase scan pipeline."""

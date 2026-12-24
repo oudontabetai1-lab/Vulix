@@ -450,6 +450,10 @@
     'toggles.tls_scan': 'checks',
     'toggles.ctf_mode': 'checks',
     'ctf_flag_pattern': 'checks',
+    'toggles.adaptive_payloads': 'checks',
+    'toggles.payload_evolution': 'checks',
+    'toggles.payload_mutation': 'checks',
+    'learning_file': 'checks',
 
     // Tab 3: auth
     'auth_user': 'auth',
@@ -466,6 +470,10 @@
     'toggles.auto_register': 'auth',
     'auto_register_count': 'auth',
     'toggles.skip_registration': 'auth',
+    'toggles.relogin_on_expiry': 'auth',
+    'logged_in_marker': 'auth',
+    'toggles.token_lifecycle_manager': 'auth',
+    'storage_state': 'auth',
     'mfa_type': 'auth',
     'mfa_field': 'auth',
     'mfa_selector': 'auth',
@@ -529,6 +537,7 @@
     'hybrid_model': 'ai',
     'hybrid_ollama_url': 'ai',
     'hybrid_max_steps': 'ai',
+    'ollama_url': 'ai',
 
     // Tab 5: advanced
     'flows': 'advanced',
@@ -537,6 +546,8 @@
     'toggles.open_report': 'advanced',
     'report_lang': 'advanced',
     'output_dir': 'advanced',
+    'toggles.checkpoint': 'advanced',
+    'toggles.sarif': 'advanced',
   };
 
   const ADVANCED_FIELDS = new Set([
@@ -580,6 +591,10 @@
 
     // Advanced tab advanced
     'concurrency', 'output_dir', 'flows',
+
+    'toggles.adaptive_payloads', 'toggles.payload_evolution', 'toggles.payload_mutation', 'learning_file',
+    'toggles.relogin_on_expiry', 'logged_in_marker', 'toggles.token_lifecycle_manager', 'storage_state',
+    'ollama_url', 'toggles.checkpoint', 'toggles.sarif',
   ]);
 
   const KEY_TO_ID_MAP = {
@@ -662,6 +677,10 @@
     'hybrid_model': 'hybridModel',
     'hybrid_max_steps': 'hybridMaxSteps',
     'hybrid_ollama_url': 'hybridOllamaUrl',
+    'ollama_url': 'cfgOllamaUrl',
+    'logged_in_marker': 'cfgLoggedInMarker',
+    'learning_file': 'cfgLearningFile',
+    'storage_state': 'cfgStorageState',
   };
 
   const FIELD_CONTEXT_HELP_MAP = {
@@ -722,6 +741,26 @@
     if (raw === '') return {};
     const n = parseInt(raw, 10);
     return Number.isNaN(n) ? {} : { llm_max_retries: n };
+  }
+
+  // 通常 / Hybrid の engine へそのまま渡る項目。欄が無いスイッチは送らない（engine の既定のまま）。
+  const ENGINE_SWITCHES = [
+    'adaptive_payloads', 'payload_evolution', 'payload_mutation', 'token_lifecycle_manager',
+    'checkpoint', 'relogin_on_expiry', 'sarif',
+  ];
+
+  function buildEngineFields(getVal, hasField, toggles) {
+    const out = {};
+    ENGINE_SWITCHES.forEach((name) => {
+      if (name in toggles) out[name] = Boolean(toggles[name]);
+    });
+    const texts = { ollama_url: 'cfgOllamaUrl', logged_in_marker: 'cfgLoggedInMarker', learning_file: 'cfgLearningFile' };
+    Object.entries(texts).forEach(([key, id]) => {
+      const value = getVal(id).trim();
+      // Ollama URL の欄を空にした場合は空のまま送る（サーバーは内蔵の既定にする）。
+      if (value || (key === 'ollama_url' && hasField(id))) out[key] = value;
+    });
+    return out;
   }
 
   /**
@@ -916,6 +955,9 @@
       return '';
     };
 
+    const hasField = (id) => Boolean((env.values && typeof env.values[id] !== 'undefined')
+      || (doc && typeof doc.getElementById === 'function' && doc.getElementById(id)));
+
     const getBool = (id) => {
       if (env.values && typeof env.values[id] !== 'undefined') {
         return Boolean(env.values[id]);
@@ -1018,6 +1060,7 @@
         agent_experience_memory: Boolean(toggles.agent_experience_memory),
         agent_grounding_tools: toggles.agent_grounding_tools !== false,
         exploration_only_profile: Boolean(toggles.exploration_only_profile),
+        storage_state: getVal('cfgStorageState').trim(),
         headless: true,
         open_report: true,
       };
@@ -1126,6 +1169,8 @@
         auto_register_count: parseIntOrDefault(getVal('cfgAutoRegisterCount'), 2),
         header_scope_enforce: Boolean(toggles.header_scope_enforce),
         popup_header_intercept: Boolean(toggles.popup_header_intercept),
+        storage_state: getVal('cfgStorageState').trim(),
+        ...buildEngineFields(getVal, hasField, toggles),
       };
     }
 
@@ -1225,6 +1270,7 @@
       flows: getFlowsLocal(),
       header_scope_enforce: Boolean(toggles.header_scope_enforce),
       popup_header_intercept: Boolean(toggles.popup_header_intercept),
+      ...buildEngineFields(getVal, hasField, toggles),
     };
 
     return config;
@@ -1251,6 +1297,66 @@
       return `${c.exclusiveMinimum} より大きい値を入力してください`;
     }
     return null;
+  }
+
+  /**
+   * 設定ファイルから決まるサーバーの初期値を、各欄の既定値にした schema を返す。
+   * 利用者の入力と preset はこの後に上書きする（入力 > preset > 設定ファイル > 内蔵の既定）。
+   */
+  function withServerDefaults(schema, defaults) {
+    const toggles = (defaults && defaults.toggles) || {};
+    const fields = schema.fields.map((field) => {
+      const isToggle = field.key.startsWith('toggles.');
+      const source = isToggle ? toggles : (defaults || {});
+      const name = isToggle ? field.key.slice(8) : field.key;
+      if (!Object.prototype.hasOwnProperty.call(source, name)) return field;
+      let value = source[name];
+      // 一覧の欄は入力欄の区切りに合わせて文字列にする（検査項目は一覧のまま使う）。
+      if (Array.isArray(value) && name !== 'checks') {
+        value = value.join(name === 'allowed_llm_endpoints' ? ',' : '\n');
+      }
+      // 文字列の欄に入る false は空欄にせず、設定の値として送り返せる形にする。
+      if (typeof value === 'boolean' && field.type !== 'boolean') value = String(value);
+      return Object.assign({}, field, { default: value });
+    });
+    return Object.assign({}, schema, { fields });
+  }
+
+  async function fetchServerDefaults(options) {
+    try {
+      let data = null;
+      if (options.api && typeof options.api.get === 'function') {
+        const resp = await options.api.get('/api/config/defaults');
+        data = resp && resp.ok ? resp.data : null;
+      } else if (typeof fetch === 'function') {
+        const resp = await fetch('/api/config/defaults', { credentials: 'same-origin' });
+        data = resp.ok ? await resp.json() : null;
+      }
+      return data && typeof data.toggles === 'object' ? data : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // 初期値が無いまま固定値で検査を始めないよう、フォームは出さず再読み込みだけを出す。
+  function renderDefaultsUnavailable(container, doc, retry) {
+    const isEn = String((doc.documentElement && doc.documentElement.lang) || 'ja').toLowerCase().startsWith('en');
+    const box = doc.createElement('div');
+    box.id = 'setupDefaultsError';
+    box.className = 'setup-start-error';
+    box.setAttribute('role', 'alert');
+    const text = doc.createElement('span');
+    text.textContent = isEn
+      ? 'Could not load the configured defaults, so a scan cannot be started here.'
+      : '設定ファイルの初期値を取得できなかったため、この画面から検査を開始できません。';
+    const button = doc.createElement('button');
+    button.type = 'button';
+    button.className = 'btn btn-secondary btn-sm';
+    button.textContent = isEn ? 'Retry' : '再読み込み';
+    button.addEventListener('click', retry);
+    box.appendChild(text);
+    box.appendChild(button);
+    container.replaceChildren(box);
   }
 
   /**
@@ -1891,6 +1997,18 @@
     let onSetupModeChangedForProbe = null;
     const fieldMap = {};
     const fieldWrappers = [];
+    const sourceNotes = new Map();
+    const isEnglish = String((doc.documentElement && doc.documentElement.lang) || 'ja').toLowerCase().startsWith('en');
+    const SOURCE_LABELS = isEnglish
+      ? { screen: 'this screen', preset: 'preset', yaml: 'config file', env: 'environment variable', default: 'default' }
+      : { screen: '画面', preset: 'preset', yaml: '設定ファイル', env: '環境変数', default: '既定' };
+    // 欄の値の出所。利用者の入力と preset で上書きしたら表示を変える。
+    function markSource(key, source) {
+      const note = sourceNotes.get(key);
+      if (!note) return;
+      note.dataset.source = source;
+      note.textContent = `${isEnglish ? 'Source' : '出所'}: ${SOURCE_LABELS[source]}`;
+    }
     const fieldsByKey = {};
     for (const f of (schema.fields || [])) {
       fieldsByKey[f.key] = f;
@@ -2307,6 +2425,77 @@
         permissions: getPermissions(),
       });
     });
+
+    // ─── Server-Side State (fixed / configured values) ───────────
+    (function showServerState() {
+      const server = options.serverDefaults;
+      if (!server) return;
+      const isEn = isEnglish;
+      const wrapperOf = (key) => fieldWrappers.find((item) => item.dataset.fieldKey === key);
+      const addNote = (wrapper, className, text) => {
+        const note = doc.createElement('div');
+        note.className = `${className} setup-readiness-desc`;
+        note.textContent = text;
+        wrapper.appendChild(note);
+      };
+
+      const scopeNote = doc.createElement('div');
+      scopeNote.id = 'setupScopeNote';
+      scopeNote.className = 'setup-readiness-desc';
+      scopeNote.textContent = isEn
+        ? 'Changes on this page apply to this scan only. The config file is not modified.'
+        : 'この画面の変更は、この検査だけに適用します。設定ファイルは書き換えません。';
+      header.appendChild(scopeNote);
+
+      fieldWrappers.forEach((wrapper) => {
+        const key = wrapper.dataset.fieldKey;
+        // 一覧の入力（アカウント・フロー）は単一の初期値を持たない。
+        if (!key || key === 'accounts' || key === 'flows') return;
+        const note = doc.createElement('div');
+        note.className = 'setup-field-source setup-readiness-desc';
+        sourceNotes.set(key, note);
+        wrapper.appendChild(note);
+        markSource(key, (server.env_locked || {})[key] ? 'env' : ((server.setting_sources || {})[key] || 'default'));
+        if (typeof wrapper.addEventListener === 'function') {
+          ['input', 'change'].forEach((type) => wrapper.addEventListener(type, () => markSource(key, 'screen')));
+        }
+      });
+
+      // 環境変数で固定されている項目は、実際に使う値を読み取り専用で見せる。
+      Object.entries(server.env_locked || {}).forEach(([key, lock]) => {
+        const control = fieldMap[key];
+        const wrapper = wrapperOf(key);
+        if (!control || !wrapper) return;
+        control.checked = Boolean(lock.value);
+        control.disabled = true;
+        control.dataset.envLocked = 'true';
+        addNote(wrapper, 'setup-env-lock', isEn ? `Fixed by ${lock.env}` : `環境変数 ${lock.env} で固定`);
+      });
+
+      // 設定ファイルの除外は外せない。入力欄は追加分だけ。
+      Object.entries(server.locked_exclusions || {}).forEach(([key, lines]) => {
+        const wrapper = wrapperOf(key);
+        if (!wrapper || !lines.length) return;
+        addNote(wrapper, 'setup-locked-exclusions', isEn
+          ? `Always excluded by the config file (edit the file to remove): ${lines.join(', ')}. Add more above.`
+          : `設定ファイルの除外（画面では外せません。外すには設定ファイルを編集）: ${lines.join(', ')}。上の欄には追加分を入力します。`);
+      });
+
+      // 秘密の値は受け取らない。設定ファイルにあることだけを示す（空欄ならサーバーが補う）。
+      (server.configured_secrets || []).forEach((key) => {
+        const control = fieldMap[key];
+        if (control) {
+          control.placeholder = isEn ? 'Set in the config file (leave blank to use it)' : '設定ファイルに設定あり（空欄ならその値を使う）';
+        }
+      });
+
+      Object.entries(server.role_models || {}).forEach(([role, model]) => {
+        const grid = fieldMap.role_models;
+        const id = 'cfg' + role.charAt(0).toUpperCase() + role.slice(1) + 'Model';
+        const input = grid && typeof grid.querySelector === 'function' ? grid.querySelector(`#${id}`) : null;
+        if (input) input.value = model;
+      });
+    })();
 
     // ─── LLM Connection Test & Model Discovery (AI Tab) ──────────
     (function setupLlmProbeControls() {
@@ -3105,6 +3294,7 @@
 
       if (updateFields && profile.overrides) {
         for (const [key, value] of Object.entries(profile.overrides)) {
+          markSource(key, 'preset');
           if (key.startsWith('toggles.')) {
             const toggleKey = key.slice(8);
             const cb = (typeof doc.querySelector === 'function') ? doc.querySelector(`input[data-toggle="${toggleKey}"]`) : null;
@@ -3279,7 +3469,8 @@
           const control = fieldMap[key];
           if (control) {
             if (control.disabled !== undefined) {
-              control.disabled = false;
+              // 環境変数で固定した欄は、モードを切り替えても有効に戻さない。
+              control.disabled = control.dataset?.envLocked === 'true';
               if (typeof control.removeAttribute === 'function') control.removeAttribute('aria-disabled');
             } else {
               setNestedControlsDisabled(control, false);
@@ -4143,7 +4334,14 @@
         }
       }
 
-      const instance = renderSetupView(container, schema, Object.assign({}, options, {
+      const serverDefaults = await fetchServerDefaults(options);
+      if (!serverDefaults) {
+        renderDefaultsUnavailable(container, doc, () => loadAndRenderSetup(container, options));
+        return true; // エラーを描画したので、画面は表示させる。
+      }
+
+      const instance = renderSetupView(container, withServerDefaults(schema, serverDefaults), Object.assign({}, options, {
+        serverDefaults: serverDefaults,
         checkCatalog: catalogData.checks,
         checkCatalogLang: catalogData.lang,
         capabilityReader: capabilityReader,
@@ -4224,6 +4422,7 @@
     computePrelaunchSummaryState: computePrelaunchSummaryState,
     renderSetupView: renderSetupView,
     loadAndRenderSetup: loadAndRenderSetup,
+    withServerDefaults: withServerDefaults,
     createSetupModule: createSetupModule,
     getAccounts: getAccounts,
     getFlows: getFlows,

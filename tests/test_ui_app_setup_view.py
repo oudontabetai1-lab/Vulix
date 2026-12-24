@@ -161,7 +161,7 @@ def test_payload_equivalence_vs_legacy_builder():
     for fn in [
         "mfaImapFields", "mfaTotpFields", "parseHeaderText",
         "authHeaderFields", "timeWindowFields", "mfaImapPassword",
-        "collectRoleModels", "collectAccounts", "collectFlows",
+        "collectRoleModels", "collectAccounts", "collectFlows", "engineFields",
     ]:
         match = re.search(r"function " + fn + r"\([^)]*\) \{.*?^\}", html, re.S | re.M)
         assert match, f"Legacy function {fn} not found in dashboard.html"
@@ -202,6 +202,13 @@ const cfgToggles = {{
   auto_register: false,
   tls_verify: false,
   agent_jit_context: false,
+  adaptive_payloads: true,
+  payload_evolution: true,
+  payload_mutation: true,
+  token_lifecycle_manager: false,
+  checkpoint: true,
+  relogin_on_expiry: true,
+  sarif: true,
 }};
 
 let cfgFlows = [];
@@ -212,7 +219,9 @@ function legacyNormal(values, customToggles, customChecks, customFlows) {{
   const toggles = customToggles || cfgToggles;
   cfgFlows = customFlows || [];
   global.document = {{
-    getElementById: (id) => ({{ value: values[id] != null ? values[id] : '' }}),
+    // 値を定義していない Ollama の欄は「欄なし」（空の欄は空のまま送るので区別する）。
+    getElementById: (id) => (id === 'cfgOllamaUrl' && values[id] == null ? null
+      : {{ value: values[id] != null ? values[id] : '' }}),
     querySelectorAll: () => [],
   }};
   const getSelectedChecks = () => customChecks || values.checks || ['sqli', 'xss', 'os'];
@@ -234,7 +243,9 @@ function legacyNormal(values, customToggles, customChecks, customFlows) {{
 function legacyAgent(values, customChecks) {{
   const agentChecks = customChecks || values.agentChecks || [];
   global.document = {{
-    getElementById: (id) => ({{ value: values[id] != null ? values[id] : '' }}),
+    // 値を定義していない Ollama の欄は「欄なし」（空の欄は空のまま送るので区別する）。
+    getElementById: (id) => (id === 'cfgOllamaUrl' && values[id] == null ? null
+      : {{ value: values[id] != null ? values[id] : '' }}),
     querySelectorAll: () => agentChecks.map(v => ({{ value: v }})),
   }};
   const url = (values.cfgInputUrl || '').trim();
@@ -245,7 +256,9 @@ function legacyAgent(values, customChecks) {{
 function legacyHybrid(values, customToggles, customChecks) {{
   const toggles = customToggles || cfgToggles;
   global.document = {{
-    getElementById: (id) => ({{ value: values[id] != null ? values[id] : '' }}),
+    // 値を定義していない Ollama の欄は「欄なし」（空の欄は空のまま送るので区別する）。
+    getElementById: (id) => (id === 'cfgOllamaUrl' && values[id] == null ? null
+      : {{ value: values[id] != null ? values[id] : '' }}),
     querySelectorAll: () => [],
   }};
   const getSelectedChecks = () => customChecks || values.checks || ['sqli', 'xss', 'os'];
@@ -373,6 +386,10 @@ const inputSets = [
     cfgLoginUserField: 'user_name',
     cfgLoginPassField: 'pass_word',
     cfgLoginSuccess: 'Welcome Admin',
+    cfgLoggedInMarker: 'Sign out',
+    cfgOllamaUrl: 'http://127.0.0.1:11434',
+    cfgLearningFile: 'output/learning.json',
+    cfgStorageState: 'output/state.json',
     cfgMfaType: 'email_imap',
     cfgMfaField: 'two_factor_code',
     cfgMfaEmailAccount: 'ops@secure.test',

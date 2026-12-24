@@ -19,6 +19,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from wscan.settings_schema import ALL_MODES, FIELDS
+from wscan.settings_schema import request_keys
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -110,9 +111,9 @@ def test_every_payload_key_is_declared():
 
 
 def _serve_read_keys() -> set[str]:
-    """run_one_scan が cfg から読むキー（cfg.get / cfg[...] / "k" in cfg）と整数設定の表。"""
+    """run_one_scan が cfg から読むキー（cfg.get / cfg[...] / "k" in cfg）、宣言を通じて読むキー、整数設定の表。"""
     tree = ast.parse((ROOT / "main.py").read_text(encoding="utf-8"))
-    keys: set[str] = set()
+    keys: set[str] = request_keys()
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign) and any(
                 isinstance(t, ast.Name) and t.id == "_SERVE_INT_DEFAULTS" for t in node.targets):

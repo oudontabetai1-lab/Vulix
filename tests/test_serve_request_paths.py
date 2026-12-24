@@ -20,6 +20,7 @@ from wscan.monitor import MonitorServer
 from wscan.request_paths import (
     REQUEST_PATH_FIELDS, RequestPathError, resolve_request_path,
 )
+from wscan.settings_schema import request_keys
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "http://127.0.0.1:8765"
@@ -421,6 +422,8 @@ def test_preflight_accepts_valid_url_list_shapes(monkeypatch, value):
 # 要求から読むキーのうち、ファイルの読み書きに使わないもの。
 # 新しいキーを読むようにしたら、パスなら REQUEST_PATH_FIELDS、そうでなければここへ足す。
 NOT_PATH_KEYS = set("""
+adaptive_payloads checkpoint logged_in_marker ollama_url payload_evolution payload_mutation
+relogin_on_expiry sarif token_lifecycle_manager
 _client_nonce access_urls accounts accounts_configured action actor agent_experience_memory
 agent_grounding_tools agent_jit_context agent_mode agent_model agent_ollama_url
 agent_runtime_profile agent_vision alerts all allow_external_llm allow_state_changing_probes
@@ -475,7 +478,7 @@ def test_every_request_key_is_classified():
     main_tree = ast.parse((ROOT / "main.py").read_text(encoding="utf-8"))
     scan = next(n for n in ast.walk(main_tree)
                 if isinstance(n, ast.AsyncFunctionDef) and n.name == "run_one_scan")
-    keys = _request_keys(scan)
+    keys = _request_keys(scan) | request_keys()
     for name in ("monitor", "workspace_api", "assessment_memory_api", "advisor_api"):
         keys |= _request_keys(ast.parse((ROOT / "wscan" / f"{name}.py").read_text(encoding="utf-8")))
     assert {"output_dir", "output_path", "api_spec"} <= keys

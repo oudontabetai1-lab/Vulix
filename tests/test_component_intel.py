@@ -989,32 +989,21 @@ class Review155PureTests(unittest.TestCase):
             self.assertIs(ci._require_dict(payload, "test"), payload)
 
     def test_serve_preserves_check_inference_and_explicit_flags(self):
-        import ast
-        from pathlib import Path
         from tempfile import TemporaryDirectory
         from wscan.engine import ScanEngine
+        from wscan.settings_schema import engine_args_from_request
 
-        # serve の実際の全 ScanEngine caller から引数式を取り出して実行する。
-        tree = ast.parse(Path("main.py").read_text(encoding="utf-8"))
-        serve = next(n for n in tree.body
-                     if isinstance(n, ast.AsyncFunctionDef) and n.name == "run_serve")
-        calls = [n for n in ast.walk(serve) if isinstance(n, ast.Call)
-                 and isinstance(n.func, ast.Name) and n.func.id == "ScanEngine"]
-        self.assertTrue(calls)
-        for call in calls:
-            value = next(k.value for k in call.keywords if k.arg == "enable_component_intel")
-            expression = compile(ast.Expression(value), "main.py", "eval")
-            for cfg, expected in (({}, True), ({"enable_component_intel": None}, True),
-                                  ({"enable_component_intel": False}, False),
-                                  ({"enable_component_intel": True}, True)):
-                flag = eval(expression, {"cfg": cfg})
-                if cfg.get("enable_component_intel") is None:
-                    self.assertIsNone(flag)
-                with TemporaryDirectory() as output:
-                    engine = ScanEngine("https://x.test", checks=["outdated_components"],
-                                        enable_component_intel=flag, llm_provider="none",
-                                        monitor=None, output_dir=output)
-                    self.assertEqual(engine.component_intel["enabled"], expected)
+        for cfg, expected in (({}, True), ({"enable_component_intel": None}, True),
+                              ({"enable_component_intel": False}, False),
+                              ({"enable_component_intel": True}, True)):
+            flag = engine_args_from_request(cfg, {})["enable_component_intel"]
+            if cfg.get("enable_component_intel") is None:
+                self.assertIsNone(flag)
+            with TemporaryDirectory() as output:
+                engine = ScanEngine("https://x.test", checks=["outdated_components"],
+                                    enable_component_intel=flag, llm_provider="none",
+                                    monitor=None, output_dir=output)
+                self.assertEqual(engine.component_intel["enabled"], expected)
 
 
 class Review155NetworkTests(unittest.IsolatedAsyncioTestCase):

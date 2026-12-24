@@ -338,6 +338,7 @@ python3 main.py serve --host 127.0.0.1 --port 8765
 - **統合ダッシュボード (`/app`)**: `python3 main.py serve --host 127.0.0.1` 実行時に既定で起動・表示される標準ダッシュボードです。公式ロゴ（`vulix-logo-mark.png`）を配した左ナビゲーションレイルと上部ヘッダー（現在タイトル・接続バッジ）を備え、ポータル、スキャン履歴、監査ログ、Scan Setup、Monitor、Findings、Crawl、Traffic、Agent Skills、Settings のすべての機能を1つの画面で完結して利用できます。`main.py scan` および `main.py agent` コマンドでダッシュボードを起動する場合も `/app` シェルのライブ Monitor 画面（`/app#/monitor?scan=<scan_id>`）へ直接ディープリンクして表示・ブラウザオープンします（`--no-monitor` 指定時および `batch` モード実行時はダッシュボードの起動・ブラウザオープンは行われません）。これは通常の Web 運用および `serve` によるダッシュボード操作面（UI シェル）であり、自律探索を行う Agent / Hybrid エンジン内部の自律動作そのものとは区別されます。Traffic 画面（`/app#/traffic`）はスキャン中に記録された HTTP トラフィックの読み取り専用閲覧を提供し、リプレイ・ミューテーション・プロキシ連携は未提供のため無効表示されます。
 - **3ペイン Monitor**: 統合画面内の Monitor は巡回マップ・ブラウザ画面・ログ/Findings の3ペイン構成で、境界セパレータのドラッグ操作およびキーボード（矢印キー）によるリサイズ、折りたたみ・最大化、3種のレイアウトプリセット（標準・ブラウザ優先・ログ優先）、localStorage へのレイアウト保持、狭小画面での縦積み表示に対応します。
 - **Scan Setup と事前診断パネル (Readiness Panel)**: 5つの設定タブ（クロール・スコープ、検査項目・ペイロード、認証・ネットワーク、AI・自律探索、高度な設定・フロー）に加え、スキャン開始前に準備状況（DNS、HTTP 到達性、Proxy、TLS、Chromium、出力先、認証、WebSocket、スキャナ前提条件）を診断する事前サマリーパネル（Setup readiness panel）を備え、非合格項目の確認や設定変更時の再診断に対応します。
+- **設定の初期値と出所**: `/app` の Scan Setup は `config/wscan.yaml` の値を初期値にし、各欄に出所（画面 / preset / 設定ファイル / 環境変数 / 既定）を表示します。画面の変更はその検査だけに適用します。秘密の値は画面へ返さず、設定ファイルの除外は画面から外せません。詳しくは[画面の初期値と値の出所](docs/dashboard_usage_ja.md#画面の初期値と値の出所)を、以前の版から結果が変わる場合は[こちら](docs/dashboard_usage_ja.md#以前の版から結果が変わる場合)を参照してください。
 - **Crawl <-> Findings 相互連携**: Crawl グラフ上のノード詳細から該当 URL の Finding 一覧（件数表示、未読込時は「unknown」）へ遷移でき、Findings 詳細からは Crawl グラフ上の該当ノード（未検出時は「クロールグラフ未検出」）へ直接リンクできます。
 - **Server Portal (`/`)**: 従来のスキャン履歴、現在の実行、保存済みレポート、定期スキャン、監査ログ、通知設定を扱う画面です。新ダッシュボードへのリンクを備えており、後方互換として引き続き利用可能です。スキャン一覧や定期スキャン等の対象 URL は表示時に資格情報（query/fragment/matrix/cookieless session）を伏せ、HTTP(S) として解釈できない値や曖昧な入力は中立のプレースホルダ（`（URL非表示）`）で安全に表示します（表示時のみ。保存済みの設定やスキャン入力は変更しません）。
 - **ライブモニター (`/monitor`)**: 従来の独立した設定画面兼ライブモニターです。新ダッシュボードへのリンクを備えており、後方互換として引き続き利用可能です。スキャン対象 URL は表示時に資格情報を伏せ、監査ログの任意詳細は一律で非表示（（詳細非表示））として安全に秘匿表示します。HTTP(S) として解釈できない値や曖昧な入力は中立のプレースホルダで安全に表示します。検出件数を確定できない履歴は「未取得」と表示し、0 件（検出なし）とは区別します。
@@ -357,7 +358,7 @@ python3 main.py serve --host 127.0.0.1 --port 8765
 | 検査項目 | 実行する決定論スキャナ |
 | 認証・Cookie | Cookie、自動ログイン、低権限 Cookie、ネイティブ TOTP、Bearer/カスタムヘッダ、複数アカウント |
 | LLM設定 | provider、モデル、互換ベース URL、役割別モデル |
-| 機能フラグ | Planner、AI 分析、WAF、学習、community ペイロード、sitemap、SPA、巡回レビューなど |
+| 機能フラグ | Planner、AI 分析、WAF、学習、community / 適応 / 文脈適応 / 変異ペイロード、フォームトークンの追随、途中保存、再ログイン、SARIF、sitemap、SPA、巡回レビューなど |
 | スコープ・除外 | 攻撃対象、アクセスのみ許可、除外 URL、除外フィールド |
 | 手動巡回 | 可視ブラウザ、遠隔ブラウザ、URL リストから巡回シードを作成 |
 | 攻撃フロー | navigate / fill / click / wait 等の複数手順 |
@@ -761,9 +762,11 @@ python3 main.py capability-matrix -o cap.md  # ファイルへ書き出し
 
 ## 7. 設定リファレンス
 
-`config/wscan.yaml` は CLI とダッシュボードの既定値です。明示した CLI/UI 値が優先します。型は YAML 上の型、既定値は現行ファイルの値です。`accounts:` と `notifications:` は `scan` と `serve` が読み込みます（`accounts.list` は `scan` だけ）。YAML に `webhook_url` を書いていた場合は、今回から実際に有効になります。`auto_register: true` も、`scan` CLI、`/monitor` 画面、キーを省いた REST 要求（定期スキャンを含む）では実際に有効になります。`/app` の Setup 画面では画面の値が使われます。YAML に書いたパスワードと webhook URL は平文で残るため、ファイルの権限に注意してください。アカウントは、なるべく `--accounts-file` で指定してください。
+`config/wscan.yaml` は CLI とダッシュボードの既定値です。明示した CLI/UI 値が優先します。型は YAML 上の型、既定値は現行ファイルの値です。`accounts:` と `notifications:` は `scan` と `serve` が読み込みます（`accounts.list` は `scan` だけ）。YAML に `webhook_url` を書いていた場合は、今回から実際に有効になります。`auto_register: true` も、`scan` CLI、`/monitor` 画面、キーを省いた REST 要求（定期スキャンを含む）では実際に有効になります。`/app` の Setup 画面もこのファイルの値を初期値にします。`scan.exclude_urls` / `scan.exclude_fields` はどの入口でも指定分に足され、画面や API からは外せません。YAML に書いたパスワードと webhook URL は平文で残るため、ファイルの権限に注意してください。アカウントは、なるべく `--accounts-file` で指定してください。
 
 対応欄の「UI」はダッシュボード、「serve」はサーバー起動オプション、「—」は直接対応する CLI/UI がないことを示します。
+
+`scan.exclude_fields` / `scan.exclude_urls` / `scan.target_urls` / `scan.access_urls` を文字列で書くときは 1 行 1 件で、カンマや空白で並べると起動時に止まります（複数は `- ` で始まる一覧で書きます）。
 
 ### `scan`
 

@@ -1790,6 +1790,22 @@ body { padding-left: 212px; }
             <label>ログイン成功確認テキスト (URLまたはページ内)</label>
             <input type="text" id="cfgLoginSuccess" placeholder="dashboard">
           </div>
+          <div class="cfg-field" style="grid-column:1/-1">
+            <label>ログイン中を示す文字列 (空欄なら上の確認テキストを使う)</label>
+            <input type="text" id="cfgLoggedInMarker">
+          </div>
+          <div class="cfg-field">
+            <label>Ollama URL</label>
+            <input type="text" id="cfgOllamaUrl" placeholder="http://localhost:11434">
+          </div>
+          <div class="cfg-field">
+            <label>学習データのファイル</label>
+            <input type="text" id="cfgLearningFile" placeholder="空欄を推奨（指定は output/ 内のみ）">
+          </div>
+          <div class="cfg-field">
+            <label>ブラウザ状態ファイル (Agent / Hybrid)</label>
+            <input type="text" id="cfgStorageState" placeholder="output/ 内のパス">
+          </div>
         </div>
         <div class="cfg-section-title" style="margin-top:16px">MFA (2段階認証) 自動入力</div>
         <div style="font-size:0.78rem;color:var(--text-muted);margin-bottom:10px">
@@ -1926,6 +1942,12 @@ body { padding-left: 212px; }
           <label>Cookie文字列 (session=xxx; token=yyy)</label>
           <input type="text" id="cfgCookies" placeholder="session=abc123; auth=xyz">
         </div>
+        <div data-env-lock-row hidden>
+          <div class="cfg-toggle-row">
+            <div class="cfg-toggle on" id="tog-header_scope_enforce" onclick="toggleCfg('header_scope_enforce')">認証ヘッダーを対象スコープに限定</div>
+          </div>
+          <div class="cfg-field-hint"></div>
+        </div>
         <div class="cfg-section-title" style="margin-top:16px">低権限Cookie (権限昇格テスト用)</div>
         <div class="cfg-field">
           <label>低権限セッションCookie (privescテストで使用)</label>
@@ -2043,6 +2065,13 @@ body { padding-left: 212px; }
           <div class="cfg-toggle off" id="tog-sasori_crawl" onclick="toggleCfg('sasori_crawl')" title="OWASP Sasori 決定論的ブラウザクローラ Provider を有効化（既定 OFF・HTTP loopback 限定・HTTPS 対象は TLS 復号未実装のため利用不可）">Sasori ブラウザクロール</div>
           <div class="cfg-toggle off" id="tog-sasori_required" onclick="toggleCfg('sasori_required')" title="Sasori 利用不可・クラッシュ・タイムアウト時に既存 BFS へフォールバックせず中断扱いにする">Sasori 必須（フォールバックなし）</div>
           <div class="cfg-toggle off" id="tog-interactive_crawl_review" onclick="toggleCfg('interactive_crawl_review')" title="巡回完了後に画面一覧を確認し、再巡回・手動巡回追加を選べる">🔍 巡回レビュー (検査前に画面確認)</div>
+          <div class="cfg-toggle on" id="tog-adaptive_payloads" onclick="toggleCfg('adaptive_payloads')">適応ペイロード（LLM）</div>
+          <div class="cfg-toggle on" id="tog-payload_evolution" onclick="toggleCfg('payload_evolution')">文脈適応ペイロード</div>
+          <div class="cfg-toggle on" id="tog-payload_mutation" onclick="toggleCfg('payload_mutation')">ペイロード変異</div>
+          <div class="cfg-toggle off" id="tog-token_lifecycle_manager" onclick="toggleCfg('token_lifecycle_manager')">フォームトークンの追随</div>
+          <div class="cfg-toggle on" id="tog-checkpoint" onclick="toggleCfg('checkpoint')">途中保存（再開用）</div>
+          <div class="cfg-toggle on" id="tog-relogin_on_expiry" onclick="toggleCfg('relogin_on_expiry')">セッション失効時の再ログイン</div>
+          <div class="cfg-toggle on" id="tog-sarif" onclick="toggleCfg('sarif')">SARIF 出力</div>
           <div class="cfg-toggle off" id="tog-passive_observation" onclick="toggleCfg('passive_observation')" title="明示スコープの通信・手動ブラウザ操作を共通 Envelope で常時受動観測（既定 OFF・再送なし）">常時受動観測 (Passive Observation)</div>
           <div class="cfg-toggle off" id="tog-allow_state_changing_probes" onclick="toggleCfg('allow_state_changing_probes')" title="権限昇格やSPA等でPOST/PUT/PATCH等の状態変更を伴うプローブを許可（検証環境専用）">状態変更プローブ許可</div>
         </div>
@@ -2109,6 +2138,7 @@ body { padding-left: 212px; }
             <div class="cfg-field" style="grid-column:1/-1">
               <label>除外URL</label>
               <textarea id="cfgExcludeUrls" rows="4" placeholder="/logout&#10;/delete&#10;/dontScan/*"></textarea>
+              <div class="cfg-field-hint" id="cfgLockedExcludeUrls" hidden></div>
               <div class="cfg-field-hint">
                 1行1パターン。<code>https://example.com/admin</code> でフルURL前方一致、
                 <code>/logout</code> でパスのみ一致、<code>/dontScan/*</code> で配下を全て除外（ワイルドカード <code>*</code>）、
@@ -2119,6 +2149,7 @@ body { padding-left: 212px; }
             <div class="cfg-field" style="grid-column:1/-1">
               <label>除外フィールド名</label>
               <input type="text" id="cfgExcludeFields" placeholder="csrf_token, __token, _method">
+              <div class="cfg-field-hint" id="cfgLockedExcludeFields" hidden></div>
               <div class="cfg-field-hint">カンマ区切り。CSRFトークンなど改ざんすると遷移が壊れるフィールドを除外します。</div>
             </div>
           </div>
@@ -3639,7 +3670,29 @@ const cfgToggles = {
   exploration_only_profile: false,
   header_scope_enforce: true,
   popup_header_intercept: false,
+  adaptive_payloads: true,
+  payload_evolution: true,
+  payload_mutation: true,
+  token_lifecycle_manager: false,
+  checkpoint: true,
+  relogin_on_expiry: true,
+  sarif: true,
 };
+
+// 通常 / Hybrid の engine へそのまま渡る項目。
+function engineFields() {
+  const out = {};
+  ['adaptive_payloads', 'payload_evolution', 'payload_mutation', 'token_lifecycle_manager',
+    'checkpoint', 'relogin_on_expiry', 'sarif'].forEach(name => { out[name] = Boolean(cfgToggles[name]); });
+  Object.entries({ollama_url: 'cfgOllamaUrl', logged_in_marker: 'cfgLoggedInMarker', learning_file: 'cfgLearningFile'})
+    .forEach(([key, id]) => {
+      const el = document.getElementById(id);
+      const value = (el?.value || '').trim();
+      // 設定の値が入った欄を空にした場合は空のまま送る（サーバーは内蔵の既定にする）。
+      if (value || el?.dataset?.configured) out[key] = value;
+    });
+  return out;
+}
 
 let currentScanMode = 'normal';
 
@@ -3769,12 +3822,13 @@ function setSelectedChecks(checks) {
 }
 
 function setCfgToggle(key, value) {
-  cfgToggles[key] = Boolean(value);
+  cfgToggles[key] = key in cfgEnvLocked ? cfgEnvLocked[key] : Boolean(value);
   const el = document.getElementById('tog-' + key);
   if (el) el.className = 'cfg-toggle ' + (cfgToggles[key] ? 'on' : 'off');
 }
 
 function toggleCfg(key) {
+  if (key in cfgEnvLocked) return;
   cfgToggles[key] = !cfgToggles[key];
   const el = document.getElementById('tog-' + key);
   if (el) {
@@ -3802,6 +3856,33 @@ async function refreshSasoriProviderStatus(flagOverride) {
       : '';
     sasoriEl.textContent = 'Sasori Provider: ' + st + reason + installHint;
   } catch(_e) {}
+}
+
+// 環境変数で固定された項目 {キー: 実効値}。どの入力元からも書き換えない。
+const cfgEnvLocked = {};
+
+// 固定中の値は保存しない（環境変数を外した後に残らないように）。
+function storableToggles() {
+  return Object.fromEntries(Object.entries(cfgToggles).filter(([key]) => !(key in cfgEnvLocked)));
+}
+
+function applyEnvLocks(locks) {
+  Object.entries(locks || {}).forEach(([key, lock]) => {
+    if (!(key in cfgToggles)) return;
+    cfgEnvLocked[key] = Boolean(lock.value);
+    setCfgToggle(key, lock.value);
+    const el = document.getElementById('tog-' + key);
+    if (!el) return;
+    const source = `環境変数 ${lock.env} で固定`;
+    el.setAttribute('aria-disabled', 'true');
+    el.style.cursor = 'not-allowed';
+    el.title = source;
+    const row = el.closest('[data-env-lock-row]');
+    if (row) {
+      row.hidden = false;
+      row.querySelector('.cfg-field-hint').textContent = `${source}（現在の値: ${lock.value ? 'ON' : 'OFF'}）`;
+    }
+  });
 }
 
 function showCfgTab(name, btn) {
@@ -3933,7 +4014,7 @@ function mfaImapPassword() {
 }
 function applyMfaImap(cfg) {
   if (!cfg) return;
-  const set = (id, v) => { const el = document.getElementById(id); if (el && v !== undefined) el.value = v || ''; };
+  const set = (id, v) => { const el = document.getElementById(id); if (el && v !== undefined) el.value = v === false ? 'false' : (v || ''); };
   set('cfgMfaEmailAddress',   cfg.mfa_email_address);
   set('cfgMfaEmailImapHost',  cfg.mfa_email_imap_host);
   set('cfgMfaEmailImapPort',  cfg.mfa_email_imap_port);
@@ -4558,6 +4639,7 @@ function submitScanConfig() {
     flows: collectFlows(),
     header_scope_enforce: Boolean(cfgToggles.header_scope_enforce),
     popup_header_intercept: Boolean(cfgToggles.popup_header_intercept),
+    ...engineFields(),
   };
 
   if (state.ws && state.ws.readyState === WebSocket.OPEN) {
@@ -4602,7 +4684,7 @@ function _collectFullConfigForExport() {
     tls_ca_cert: collect('cfgTlsCaCert'),
     output_dir: collect('cfgOutputDir'),
     payloads_file: collect('cfgPayloadsFile'),
-    toggles: {...cfgToggles},
+    toggles: storableToggles(),
     checks: getSelectedChecks(),
     llm: collect('cfgLlm'),
     ollama_model: collect('cfgOllamaModel'),
@@ -4616,6 +4698,10 @@ function _collectFullConfigForExport() {
     login_user_field: collect('cfgLoginUserField'),
     login_pass_field: collect('cfgLoginPassField'),
     login_success_indicator: collect('cfgLoginSuccess'),
+    logged_in_marker: collect('cfgLoggedInMarker'),
+    ollama_url: collect('cfgOllamaUrl'),
+    learning_file: collect('cfgLearningFile'),
+    storage_state: collect('cfgStorageState'),
     mfa_type: collect('cfgMfaType'),
     mfa_field: collect('cfgMfaField'),
     mfa_email_account: collect('cfgMfaEmailAccount'),
@@ -4717,6 +4803,10 @@ function applyImportedConfig(cfg) {
   setVal('cfgLoginUserField', cfg.login_user_field);
   setVal('cfgLoginPassField', cfg.login_pass_field);
   setVal('cfgLoginSuccess', cfg.login_success_indicator);
+  setVal('cfgLoggedInMarker', cfg.logged_in_marker);
+  setVal('cfgOllamaUrl', cfg.ollama_url);
+  setVal('cfgLearningFile', cfg.learning_file);
+  setVal('cfgStorageState', cfg.storage_state);
   setVal('cfgMfaType', cfg.mfa_type);
   setVal('cfgMfaField', cfg.mfa_field);
   setVal('cfgMfaEmailAccount', cfg.mfa_email_account);
@@ -4742,11 +4832,7 @@ function applyImportedConfig(cfg) {
   setVal('manualCrawlOutput', cfg.manual_crawl_output);
   if (cfg.toggles) {
     Object.entries(cfg.toggles).forEach(([k, v]) => {
-      if (k in cfgToggles) {
-        cfgToggles[k] = !!v;
-        const el = document.getElementById('tog-' + k);
-        if (el) el.className = 'cfg-toggle ' + (v ? 'on' : 'off');
-      }
+      if (k in cfgToggles) setCfgToggle(k, v);
     });
   }
   if (Array.isArray(cfg.checks)) {
@@ -4831,6 +4917,7 @@ function submitAgentScan() {
     agent_experience_memory: Boolean(cfgToggles.agent_experience_memory),
     agent_grounding_tools: cfgToggles.agent_grounding_tools !== false,
     exploration_only_profile: Boolean(cfgToggles.exploration_only_profile),
+    storage_state: (document.getElementById('cfgStorageState')?.value || '').trim(),
     headless: true,
     open_report: true,
   };
@@ -5063,7 +5150,7 @@ function saveConfigToStorage() {
       tls_client_pfx: document.getElementById('cfgTlsClientPfx').value,
       tls_ca_cert: document.getElementById('cfgTlsCaCert').value,
       state_profile: document.getElementById('cfgStateProfile').value,
-      toggles: {...cfgToggles},
+      toggles: storableToggles(),
       llm: document.getElementById('cfgLlm').value,
       ollama_model: document.getElementById('cfgOllamaModel').value,
       openai_model: document.getElementById('cfgOpenaiModel').value,
@@ -5129,7 +5216,7 @@ function loadConfigFromStorage() {
     if (cfg.tls_client_cert_password) document.getElementById('cfgTlsClientCertPassword').value = cfg.tls_client_cert_password;
     if (cfg.tls_ca_cert) document.getElementById('cfgTlsCaCert').value = cfg.tls_ca_cert;
     if (cfg.state_profile) document.getElementById('cfgStateProfile').value = cfg.state_profile;
-    if (cfg.toggles) Object.assign(cfgToggles, cfg.toggles);
+    if (cfg.toggles) Object.assign(cfgToggles, cfg.toggles, cfgEnvLocked);
     if (cfg.llm) { document.getElementById('cfgLlm').value = cfg.llm; }
     if (cfg.ollama_model) document.getElementById('cfgOllamaModel').value = cfg.ollama_model;
     if (cfg.openai_model) document.getElementById('cfgOpenaiModel').value = cfg.openai_model;
@@ -5223,6 +5310,8 @@ async function loadDefaultConfigFromServer() {
     if (cfg.login_user_field) document.getElementById('cfgLoginUserField').value = cfg.login_user_field;
     if (cfg.login_pass_field) document.getElementById('cfgLoginPassField').value = cfg.login_pass_field;
     if (cfg.login_success_indicator) document.getElementById('cfgLoginSuccess').value = cfg.login_success_indicator;
+    if (cfg.ollama_url) Object.assign(document.getElementById('cfgOllamaUrl'), {value: cfg.ollama_url}).dataset.configured = '1';
+    if (cfg.learning_file) document.getElementById('cfgLearningFile').value = cfg.learning_file;
     if (cfg.mfa_type !== undefined) document.getElementById('cfgMfaType').value = cfg.mfa_type || '';
     if (cfg.mfa_field) document.getElementById('cfgMfaField').value = cfg.mfa_field;
     if (cfg.mfa_email_account !== undefined) document.getElementById('cfgMfaEmailAccount').value = cfg.mfa_email_account || '';
@@ -5232,6 +5321,13 @@ async function loadDefaultConfigFromServer() {
     applyTimeWindows(cfg);
     if (cfg.exclude_fields) document.getElementById('cfgExcludeFields').value = cfg.exclude_fields;
     if (cfg.exclude_urls) document.getElementById('cfgExcludeUrls').value = cfg.exclude_urls;
+    // 設定ファイルの除外は外せない。入力欄は追加分だけ。
+    for (const [key, id] of [['exclude_urls', 'cfgLockedExcludeUrls'], ['exclude_fields', 'cfgLockedExcludeFields']]) {
+      const lines = (cfg.locked_exclusions || {})[key] || [];
+      const note = document.getElementById(id);
+      note.hidden = !lines.length;
+      note.textContent = `設定ファイルの除外（画面では外せません。外すには設定ファイルを編集）: ${lines.join(', ')}。上の欄には追加分を入力します。`;
+    }
     if (cfg.manual_crawl_file) document.getElementById('cfgManualCrawlFile').value = cfg.manual_crawl_file;
     if (cfg.proxy_export_file) document.getElementById('cfgProxyExportFile').value = cfg.proxy_export_file;
     if (Array.isArray(cfg.checks)) setSelectedChecks(cfg.checks);
@@ -5240,6 +5336,7 @@ async function loadDefaultConfigFromServer() {
         if (key in cfgToggles) setCfgToggle(key, val);
       });
     }
+    applyEnvLocks(cfg.env_locked);
     await refreshSasoriProviderStatus(Boolean(cfgToggles.sasori_crawl));
   } catch(e) {}
 }
@@ -7829,6 +7926,8 @@ function submitHybridScan() {
     auto_register_count: parseInt(document.getElementById('cfgAutoRegisterCount')?.value) || 2,
     header_scope_enforce: Boolean(cfgToggles.header_scope_enforce),
     popup_header_intercept: Boolean(cfgToggles.popup_header_intercept),
+    storage_state: (document.getElementById('cfgStorageState')?.value || '').trim(),
+    ...engineFields(),
   };
   // nonce を刻んで自分の scan_started を識別し、フル config をローカル保持する。
   _markOwnScan(config);

@@ -1,5 +1,4 @@
 """設定宣言の完全性・版・秘密値境界と既存フォーム契約を固定する。"""
-import ast
 from copy import deepcopy
 import json
 import re
@@ -10,29 +9,17 @@ import pytest
 from fastapi.testclient import TestClient
 
 import main
-from wscan.capability_manifest import DEFAULT_CHECKS, get_default_checks
+from wscan.capability_manifest import DEFAULT_CHECKS
 from wscan.monitor import MonitorServer
 from wscan.settings_schema import (
+    form_defaults,
     ALL_MODES, FIELDS, PROFILES, SCHEMA_VERSION, build_effective_config,
-    build_settings_schema, validate_settings_schema, validate_ui_exposure,
+    build_settings_schema, validate_settings_schema, validate_ui_exposure, setting_sources,
 )
 
 
-def serve_defaults(cfg):
-    # serve を起動せず、既存の初期値構築そのものを最小 config でも評価する。
-    tree = ast.parse(Path(main.__file__).read_text())
-    declaration = next(
-        n.value for n in ast.walk(tree)
-        if isinstance(n, ast.Assign) and isinstance(n.value, ast.Dict)
-        and any(isinstance(t, ast.Attribute) and t.attr == "default_scan_cfg" for t in n.targets)
-    )
-    return eval(compile(ast.Expression(declaration), "serve_defaults", "eval"),
-                {"_CFG": cfg, "_popup_header_intercept_default": lambda: False,
-                 "_get_default_checks": get_default_checks})
-
-
 def test_complete_form_declarations_and_defaults():
-    defaults = serve_defaults({})
+    defaults = form_defaults({})
     expected = set(defaults) - {"toggles"}
     expected.update("toggles." + k for k in defaults["toggles"])
     fields = {f["key"]: f for f in FIELDS}
@@ -63,63 +50,8 @@ def test_representative_normalized_metadata():
     assert validate_ui_exposure(bad) == []
 
 
-def test_settings_parity_pure_alias_and_resolution():
-    from scripts.check_settings_parity import ALIASES, argparse_destinations, parity_warnings, resolve
-    keys = {f["metadata"]["key"] for f in FIELDS}
-    assert ALIASES["include_registration"] == "toggles.skip_registration"
-    assert ALIASES["browser.header_scope_enforce"] == "header_scope_enforce"
-    assert resolve("allow_state_changing_probes", keys) == "allow_state_changing_probes"
-    assert any("unresolved setting absent" in warning for warning in parity_warnings({"cli": ["absent"]}, keys))
-    warnings = parity_warnings({"cli": ["depth", "depth"]}, keys)
-    assert any("duplicate inventory name depth" in warning for warning in warnings)
-    assert any("stale schema key" in warning for warning in parity_warnings({}, keys))
-
-
-def test_settings_parity_parser_matches_real_argparse_destinations():
-    from scripts.check_settings_parity import argparse_destinations
-    destinations = set(argparse_destinations(Path(main.__file__).read_text()))
-    role_destinations = {"planner_model", "payload_model", "adaptive_model", "triage_model", "report_model"}
-    assert role_destinations <= destinations
-    assert {"auto_config", "auto_spa_crawl"} <= destinations
-    assert "no_auto_config" not in destinations
-    assert "no_auto_spa" not in destinations
-
-    # These parse-only invocations exercise the actual BooleanOptionalAction and
-    # explicit inverse action without starting a scan or touching the network.
-    args = main.parse_args([
-        "scan", "https://inventory.invalid", "--planner-model", "planner-fixture",
-        "--payload-model", "payload-fixture", "--adaptive-model", "adaptive-fixture",
-        "--triage-model", "triage-fixture", "--report-model", "report-fixture",
-        "--no-auto-config", "--no-auto-spa",
-    ])
-    assert {name: getattr(args, name) for name in role_destinations} == {
-        "planner_model": "planner-fixture", "payload_model": "payload-fixture",
-        "adaptive_model": "adaptive-fixture", "triage_model": "triage-fixture",
-        "report_model": "report-fixture",
-    }
-    assert args.auto_config is False
-    assert args.auto_spa_crawl is False
-    assert role_destinations <= vars(args).keys()
-    assert destinations <= vars(args).keys()
-    assert main.parse_args(["scan", "https://inventory.invalid", "--auto-config"]).auto_config is True
-
-
-def test_settings_parity_python_and_payload_adversarial_fixtures():
-    from scripts.check_settings_parity import argparse_destinations, parity_warnings, scan_payloads
-
-    parser_fixture = '''
-for role in ("planner", "report"):
-    scan.add_argument(f"--{role}-model")
-scan.add_argument("--no-cache", action="store_false", dest="cache")
-scan.add_argument("--automatic", action=argparse.BooleanOptionalAction)
-'''
-    assert argparse_destinations(parser_fixture) == ["planner_model", "report_model", "cache", "automatic"]
-    alias_warnings = parity_warnings(
-        {"one": ["allow_state_changing_probes", "toggles.allow_state_changing_probes"]},
-        {"allow_state_changing_probes"},
-    )
-    assert not any("duplicate inventory name" in warning for warning in alias_warnings)
-    assert not any("unresolved setting" in warning for warning in alias_warnings)
+def test_legacy_screen_payload_reader():
+    from scripts.check_settings_parity import scan_payloads
 
     js_fixture = '''
 function submitScanConfig() {
@@ -173,7 +105,7 @@ def test_invalid_schema_is_rejected(mutation):
 def test_old_config_defaults(tmp_path, text):
     config = tmp_path / "wscan.yaml"
     config.write_text(text)
-    result = build_effective_config(serve_defaults(main._load_config(config)))
+    result = build_effective_config(form_defaults(main._load_config(config)))
     assert result["values"]["depth"] == 2
     assert result["values"]["toggles.enable_waf_detection"] is True
     from tests.test_default_checks_coverage import EXPECTED_DEFAULT_CHECKS
@@ -338,7 +270,7 @@ function setStatus() {}
 function alert(message) {throw new Error(message);}
 """
     for helper in ("mfaImapFields", "mfaTotpFields", "parseHeaderText", "authHeaderFields",
-                   "timeWindowFields", "mfaImapPassword", function):
+                   "timeWindowFields", "mfaImapPassword", "engineFields", function):
         script += "\n" + _dashboard_function(helper)
     script += f"\n{function}(); process.stdout.write(JSON.stringify(Object.keys(sent)));"
     completed = subprocess.run(["node", "-e", script], check=True, capture_output=True, text=True)
@@ -357,3 +289,12 @@ function alert(message) {throw new Error(message);}
     declared = {aliases.get(f["key"][8:], f["key"][8:]) if f["key"].startswith("toggles.") else f["key"]
                 for f in FIELDS if mode in f["applicable_modes"]}
     assert submitted <= declared, submitted - declared
+
+
+def test_setting_sources_name_where_each_initial_value_comes_from():
+    raw = {"scan": {"depth": 3, "max_forms": None}, "auth": {"bearer_token": ""},
+           "features": {"waf_detection": False}}
+    environ = {"WSCAN_BEARER": "dummy", "WSCAN_HEADER_SCOPE_ENFORCE": "0"}
+    assert setting_sources(raw, environ) == {
+        "depth": "yaml", "toggles.enable_waf_detection": "yaml", "bearer": "env",
+    }

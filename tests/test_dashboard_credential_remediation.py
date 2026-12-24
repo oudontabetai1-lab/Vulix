@@ -369,6 +369,9 @@ const document = {{
   querySelectorAll: () => [],
 }};
 const cfgToggles = {{}};
+const cfgEnvLocked = {{}};
+const storableToggles = () => ({{ ...cfgToggles }});
+function applyEnvLocks() {{}}
 const collectRoleModels = () => ({{}});
 const restoreRoleModels = () => {{}};
 const restoreFlows = () => {{}};

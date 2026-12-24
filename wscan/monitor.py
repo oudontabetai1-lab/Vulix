@@ -428,7 +428,10 @@ def _completion_status_message(status: str) -> str:
 
 # /api/config/defaults が表示用に足す派生キー。応答をそのまま送り返されても
 # スキャン設定には取り込まない（REST・WebSocket・ヘルパーの全受付経路で除く）。
-_DERIVED_CONFIG_KEYS = ("llm_effective_roles", "llm_profile_warnings")
+_DERIVED_CONFIG_KEYS = (
+    "llm_effective_roles", "llm_profile_warnings", "env_locked",
+    "configured_secrets", "locked_exclusions", "setting_sources",
+)
 
 
 def _without_derived_keys(config) -> dict:
@@ -717,7 +720,7 @@ class MonitorServer:
         raw_login = config.get("login_url")
         if raw_login is not None and not isinstance(raw_login, str):
             return "login_url は文字列で指定してください。"
-        for key in ("target_urls", "access_urls"):
+        for key in ("target_urls", "access_urls", "exclude_urls", "exclude_fields"):
             err = _url_list_error(key, config.get(key))
             if err:
                 return err
@@ -1696,6 +1699,17 @@ class MonitorServer:
                 payload["llm_effective_roles"] = pub["roles"]
                 if pub["warnings"]:
                     payload["llm_profile_warnings"] = pub["warnings"]
+            # 環境変数で固定されている項目は、実際に使う値と出所を示す。
+            from wscan.engine import env_locked_settings
+            locks = env_locked_settings()
+            if locks:
+                payload["env_locked"] = locks
+                values = {key: lock["value"] for key, lock in locks.items()}
+                payload.update(values)
+                # 旧画面はスイッチを toggles で扱う。共有の既定値を壊さないようコピーへ反映する。
+                payload["toggles"] = {**(payload.get("toggles") or {}), **values}
+            # 入力欄は追加分だけ。設定ファイルの分は locked_exclusions で示す。
+            payload.update({key: "" for key, lines in (payload.get("locked_exclusions") or {}).items() if lines})
             # default_scan_cfg はサーバー内で実値を使うため、応答でだけ URL の資格情報を伏せる。
             return JSONResponse(redact_config_urls(payload))
 
@@ -1955,10 +1969,13 @@ class MonitorServer:
             self.api_phase = ""
             self.api_progress = {"current": 0, "total": 0, "percent": 0}
             self._audit("scan_start", self._client_ip(request), config.get("url", ""))
+            from wscan.engine import env_overridden_settings
+            overridden = env_overridden_settings(config)
             return JSONResponse({
                 "status": "accepted",
                 "scan_id": self.api_scan_id,
                 "message": "スキャンを開始しました。/api/v1/scan/status でステータスを確認してください。",
+                **({"overridden": overridden} if overridden else {}),
             })
 
         @app.get("/api/v1/scan/status")

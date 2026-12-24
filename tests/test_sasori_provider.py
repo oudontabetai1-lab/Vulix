@@ -37,6 +37,7 @@ from wscan.sasori_provider import (
     should_fallback_to_bfs,
 )
 from wscan.state_paths import INSTALL_ROOT
+from wscan.settings_schema import engine_args_from_request
 
 
 def _make_fake_sasori_dir(
@@ -691,19 +692,16 @@ def test_run_rejects_https_targets_without_starting_control_proxy(tmp_path: Path
 
 
 def test_main_serve_keeps_sasori_dir_operator_only():
-    """M6: main.py の serve 起動経路がリクエスト cfg から sasori_dir を受理しないことを保証する。"""
-    src = (INSTALL_ROOT / "main.py").read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    found_sasori_dir_kw = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            for kw in node.keywords:
-                if kw.arg == "sasori_dir":
-                    found_sasori_dir_kw.append(ast.unparse(kw.value))
-    assert found_sasori_dir_kw, "ScanEngine 呼び出しに sasori_dir 配線が見つかりません"
-    for expr in found_sasori_dir_kw:
-        assert "_CFG" in expr, f"sasori_dir がオペレーター専用 _CFG 以外から渡されています: {expr}"
-        assert "cfg.get" not in expr, f"リクエスト由来 cfg から sasori_dir を読んでいます: {expr}"
+    """M6: serve の起動経路がリクエスト cfg から sasori_dir を受理しないことを保証する。"""
+    operator = {"sasori_dir": "/operator/cfg/sasori"}
+    request = {"sasori_dir": "/from/request"}
+    assert engine_args_from_request(request, operator)["sasori_dir"] == operator["sasori_dir"]
+    assert engine_args_from_request(request, {})["sasori_dir"] == ""
+    # 呼び出し側が別の式で上書きしていないこと。
+    tree = ast.parse((INSTALL_ROOT / "main.py").read_text(encoding="utf-8"))
+    overrides = [ast.unparse(kw.value) for node in ast.walk(tree) if isinstance(node, ast.Call)
+                 for kw in node.keywords if kw.arg == "sasori_dir"]
+    assert all("cfg.get" not in expr or "_CFG" in expr for expr in overrides), overrides
 
 
 def test_batch_runner_forwards_sasori_flags_and_resolves_cfg_dir(tmp_path: Path, monkeypatch):
