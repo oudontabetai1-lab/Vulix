@@ -897,6 +897,7 @@ function showCfgTab(name, btn) {{ shownTabs.push({{ name, hasBtn: btn === checks
 function alert(msg) {{ alerts.push(msg); }}
 function _markOwnScan() {{}}
 function saveConfigToStorage() {{ savedStorageCount++; }}
+const VulixConfirmRisk = {{ checkScan: (config, send) => send(config) }};
 function setStatus() {{}}
 
 {helpers_js}

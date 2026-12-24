@@ -283,6 +283,7 @@ const document = {{
 function setStatus(msg, lvl) {{ statuses.push({{ msg, lvl }}); }}
 function addEventLog(type, msg) {{ eventLogs.push({{ type, msg }}); }}
 function showPostScanActions() {{}}
+const VulixConfirmRisk = {{ checkScan: (config, send) => send(config) }};
 
 const state = {{
   lastScanConfig: null,

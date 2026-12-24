@@ -280,6 +280,7 @@
       <div style="display:flex;gap:10px;margin-top:6px">
         <button class="btn primary" onclick="saveSettings()">保存</button>
         <button class="btn" onclick="testNotification()">テスト送信</button>
+        <button class="btn" id="setDeleteWebhook" onclick="deleteWebhook()" hidden>URL を削除</button>
         <span class="spacer" style="flex:1"></span>
       </div>
       <p class="muted" style="font-size:.76rem">完了通知は serve モードで各スキャン終了時に送信されます。Webメンバーで共有のため、URL はサーバーの output/wscan_settings.json に保存されます。</p>
@@ -290,6 +291,7 @@
 <div class="toast" id="toast"></div>
 
 <script src="/ui/history-labels.js"></script>
+<script src="/ui/confirm-risk.js"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 
@@ -755,6 +757,7 @@ async function openSettings() {
     $('setWebhook').placeholder = d.webhook_set
       ? `設定済み（変更時のみ入力）` : 'https://hooks.slack.com/services/…';
     $('setWebhookHint').textContent = d.webhook_set ? `現在: ${d.webhook_hint || ''}` : '未設定';
+    $('setDeleteWebhook').hidden = !d.webhook_set || !!d.webhook_from_config;
     $('setEnabled').checked = !!d.enabled;
     $('setComplete').checked = !!d.notify_complete;
     $('setMinSev').value = d.min_severity || 'high';
@@ -763,6 +766,37 @@ async function openSettings() {
 function closeSettings() { $('settingsOverlay').style.display = 'none'; }
 
 async function saveSettings() {
+  if (await saveSettingsSilent()) { toast('通知設定を保存しました'); closeSettings(); }
+}
+
+async function deleteWebhook() {
+  if (await postSettings({ notifications: { webhook_url: '' } })) {
+    toast('保存した Webhook URL を削除しました'); closeSettings();
+  }
+}
+
+async function postSettings(body) {
+  try {
+    const r = await api('/api/v1/settings', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!r.ok) { const e = await r.json().catch(()=>({})); toast(e.error || '保存できませんでした'); }
+    return r.ok;
+  } catch (e) { return false; }
+}
+
+async function testNotification() {
+  // 未保存の URL も即テストできるよう、先に保存してから送る。
+  if (!await saveSettingsSilent()) return;
+  try {
+    const r = await api('/api/v1/settings/test', { method: 'POST' });
+    const d = await r.json().catch(()=>({}));
+    toast(r.ok ? 'テスト通知を送信しました' : (d.error || 'テスト送信に失敗しました'));
+  } catch (e) { toast('テスト送信に失敗しました'); }
+}
+// 送信先を変えるときは確認してから保存する。保存できたら true。
+function saveSettingsSilent() {
   const body = { notifications: {
     enabled: $('setEnabled').checked,
     notify_complete: $('setComplete').checked,
@@ -770,39 +804,8 @@ async function saveSettings() {
   }};
   const url = $('setWebhook').value.trim();
   if (url) body.notifications.webhook_url = url;  // 空なら既存維持
-  try {
-    const r = await api('/api/v1/settings', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    if (r.ok) { toast('通知設定を保存しました'); closeSettings(); }
-    else { const e = await r.json().catch(()=>({})); toast(e.error || '保存できませんでした'); }
-  } catch (e) {}
-}
-
-async function testNotification() {
-  // 未保存の URL も即テストできるよう、先に保存してから送る。
-  await saveSettingsSilent();
-  try {
-    const r = await api('/api/v1/settings/test', { method: 'POST' });
-    const d = await r.json().catch(()=>({}));
-    toast(r.ok ? 'テスト通知を送信しました' : (d.error || 'テスト送信に失敗しました'));
-  } catch (e) { toast('テスト送信に失敗しました'); }
-}
-async function saveSettingsSilent() {
-  const body = { notifications: {
-    enabled: $('setEnabled').checked,
-    notify_complete: $('setComplete').checked,
-    min_severity: $('setMinSev').value,
-  }};
-  const url = $('setWebhook').value.trim();
-  if (url) body.notifications.webhook_url = url;
-  try {
-    await api('/api/v1/settings', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-  } catch (e) {}
+  return new Promise((resolve) => VulixConfirmRisk.checkSave('/api/v1/settings', body,
+    (confirmed) => resolve(postSettings(confirmed)), () => resolve(false)));
 }
 
 // ── Scheduled scans ───────────────────────────────────────────────────

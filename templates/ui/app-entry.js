@@ -956,7 +956,7 @@
           if (startBtn) startBtn.disabled = true;
           clearSetupError();
 
-          ensureMonitor((bridge) => {
+          const send = (config) => ensureMonitor((bridge) => {
             const resetInFlight = () => {
               if (setupSurface) setupSurface._scanStartInFlight = false;
               const btn = getSetupStartBtn();
@@ -1049,6 +1049,13 @@
               context.textContent = 'WebSocket未接続';
               return;
             }
+          });
+          // 危険な設定は確認してから送る。取り消したら開始前の状態へ戻す。
+          global.VulixConfirmRisk.checkScan(config, send, () => {
+            if (setupSurface) setupSurface._scanStartInFlight = false;
+            const btn = getSetupStartBtn();
+            if (btn) btn.disabled = false;
+            if (handshakeCtrl && typeof handshakeCtrl.reset === 'function') handshakeCtrl.reset();
           });
         },
       }).then((ok) => {

@@ -99,7 +99,7 @@ WebSocket（`/ws`）経由のリアルタイム通知を受信・処理するク
 | **Crawl** | `templates/ui/crawl-module.js` | サイト巡回構造と観測投影の可視化。5 つの表示モード（SVG インタラクティブグラフ、ツリーエクスプローラー、テーブルリスト、知識ビュー、タスクビュー）。ノード詳細ドロワー（フォーム、入力パラメータ、検出脆弱性）と証跡参照リンク。 |
 | **Findings** | `templates/ui/findings-module.js` | 検出脆弱性の一覧・詳細分割表示（2 ペイン）。重要度、検証状態（reproduced / assumed 等）、出自（通常スキャナ / Agent 発見）によるフィルタリングと検索。証拠ビューアの描画。 |
 | **Traffic** | `templates/ui/traffic-module.js` | スキャン中に記録された HTTP リクエスト/レスポンスログ（`http_requests.jsonl`）の読み取り専用閲覧。メソッド・ステータス・URL フィルタリング。機密パラメータのマスキング。 |
-| **Settings** | `templates/ui/settings-module.js` | 設定スキーマと実効値の表示（プリセット選択を含む）、Webhook 通知設定（URL はマスク表示）、最小通知重要度、スキャン完了通知の有効/無効、設定の保存とテスト通知送信。 |
+| **Settings** | `templates/ui/settings-module.js` | 設定スキーマと実効値の表示（プリセット選択を含む）、Webhook 通知設定（URL はマスク表示）、最小通知重要度、スキャン完了通知の有効/無効、設定の保存とテスト通知送信、OOB と MFA メール受信の保存・接続テスト・削除、保持ポリシー。 |
 | **Agent Skills** | `templates/ui/agent-skills-module.js` | 静的機能マニフェスト（Capability Manifest）に基づく Agent / Hybrid / 通常スキャナの機能一覧・契約メタデータの閲覧。 |
 | **History** | `templates/ui/summary-modules.js` | 過去スキャンの一覧表示、フィルタ検索、スキャン結果 ZIP のダウンロード、差分（Diff）比較モーダル表示。 |
 | **Audit** | `templates/ui/summary-modules.js` | 管理操作監査ログ（スキャン開始・中止・削除、履歴整理、定期実行の追加/切替/削除、ファイル配置、設定変更など）の一覧表示。時刻・操作名・クライアント IP・詳細の有無を表示し、`detail` の本文は描画しません（文字列なら「（詳細非表示）」、それ以外は「（詳細なし）」、`summary-modules.js:96`）。 |
@@ -202,6 +202,9 @@ UI スクリプト（`templates/ui/*.js`）から実際に呼び出されるサ�
 | `GET` | `/api/v1/settings` | `settings-module.js` | Webhook 通知設定を取得（URL は伏字マスク化）。 |
 | `POST` | `/api/v1/settings` | `settings-module.js` | Webhook 通知設定を更新保存。 |
 | `POST` | `/api/v1/settings/test` | `settings-module.js` | 設定中の Webhook URL へテスト通知を送信。 |
+| `GET` / `POST` / `DELETE` | `/api/v1/settings/mfa-email` | `settings-module.js` | MFA メール受信（IMAP）の取得・保存・削除。パスワードは返しません。 |
+| `POST` | `/api/v1/settings/mfa-email/test` | `settings-module.js` | 実効値で受信サーバーへ接続します（要求本文の宛先は使いません。証明書を検証します）。 |
+| `POST` | `/api/v1/scan/check` | `confirm-risk.js` | 検査を始めずに、確認が必要な項目と使わない秘密を返します。 |
 | `GET` | `/api/v1/scans/{id}/findings`<br>`/api/v1/scan/findings` | `findings-module.js`, `traffic-module.js` | 指定スキャン（`/api/v1/scans/{id}/findings`）は完了後に `output/<scan_id>/evidence.json` を読み取り、現行スキャン（`/api/v1/scan/findings`）はメモリ上の `self.api_findings` を返却。 |
 | `GET` | `/api/v1/scans/{id}/crawl-graph`<br>`/api/v1/scan/crawl-graph` | `crawl-module.js` | 指定スキャンまたは現行スキャンの巡回ノード・エッジ・完了状態を返却。 |
 | `GET` | `/api/v1/scans/{id}/knowledge-view`<br>`/api/v1/scan/knowledge-view` | `crawl-module.js`, `knowledge-task-module.js` | 取得済み観測データから生成する読み取り専用の知識ビュー（出自・検査状況・証跡参照付き）を返却。新規通信は発生しません。 |
@@ -408,8 +411,10 @@ Vulix の UI は、当初 `templates/dashboard.html` という単一の大規模
 例外:
 
 - 除外 URL・除外フィールドは上書きではなく和です。どの入口でも設定ファイルの分は外せません。外すには設定ファイルを編集します。
-- 秘密の値は画面へ返しません。画面で空欄のまま開始すると、サーバーが設定ファイルの値で補います。
-- `WSCAN_HEADER_SCOPE_ENFORCE` は設定ファイルにも画面の入力にも勝ちます。`/app` では読み取り専用になり、API の指定が負けた場合は応答の `overridden` に出ます。
+- 秘密の値は画面へ返しません。要求で空の項目は、`serve` が送り先と通信の扱いの一致する要求にだけ設定ファイルの値で補います（6.4 の 5）。
+- `WSCAN_HEADER_SCOPE_ENFORCE` と `WSCAN_LLM_SEND_POLICY` は設定ファイルにも画面の入力にも勝ちます。`/app` では読み取り専用になり、API の指定が負けた場合は応答の `overridden` に出ます。`WSCAN_LLM_SEND_POLICY` は CLI の引数にも勝ち、不正な値は `disabled` と同じです（`llm_privacy.LLMPrivacyPolicy` で適用します）。
+- 設定ファイルの `llm.send_policy: disabled` と空でない `llm.allowed_endpoints` は、検査の要求から緩められません（`MonitorServer._llm_policy_error`）。
+- `/api/auto-config` が本文から使うのは、provider、モデル名、タイムアウト、接続先 URL だけです。送信ポリシーと接続の定義はサーバー設定から取り、サーバーと違う `openai_base_url` には環境変数の API キーを付けません。
 - `WSCAN_POPUP_HEADER_INTERCEPT` は設定ファイルに勝ちます。
 - MFA は CLI では引数 > 設定ファイル > `WSCAN_MFA_*`、画面では入力 > 環境変数（空欄のとき）です。`mfa_type` が空文字なら無効化します。
 - Bearer は CLI では引数 > `WSCAN_BEARER` > 設定ファイルです。
@@ -424,6 +429,8 @@ Vulix の UI は、当初 `templates/dashboard.html` という単一の大規模
 ### 6.2 省略したとき、設定ファイルの値が届くか
 
 次の表は `tests/test_settings_precedence.py` が 3 つの入口を実際に動かして作り、一致を確認します（手で編集せず `UPDATE_SNAPSHOT=1` を付けて作り直します）。「内蔵」は、設定ファイルに書いた値がその入口では使われないことを表します。
+
+`auth_user` / `auth_pass`・`headers`・`mfa_totp_*` などサーバーの秘密は、送り先と通信の扱いが設定ファイルと同じ要求にだけ補います（6.4 の 5）。この表は `browser.tls_verify: true` で作るので、TLS 検証を指定しない「url だけ」の API 要求には補いません。
 
 <!-- precedence:begin -->
 | 設定 | 設定ファイル | 環境変数 | CLI で省略 | `/app` でそのまま開始 | API で url だけ |
@@ -469,9 +476,9 @@ Vulix の UI は、当初 `templates/dashboard.html` という単一の大規模
 | `login_user_field` | `auth.login_user_field` | - | 設定ファイル | 設定ファイル | 内蔵 |
 | `login_pass_field` | `auth.login_pass_field` | - | 設定ファイル | 設定ファイル | 内蔵 |
 | `login_success_indicator` | `auth.login_success_indicator` | - | 設定ファイル | 設定ファイル | 内蔵 |
-| `auth_user` | `auth.auth_user` | - | 設定ファイル | 設定ファイル | 設定ファイル |
-| `auth_pass` | `auth.auth_pass` | - | 設定ファイル | 設定ファイル | 設定ファイル |
-| `headers` | `auth.headers_text` | - | 設定ファイル | 設定ファイル | 設定ファイル |
+| `auth_user` | `auth.auth_user` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `auth_pass` | `auth.auth_pass` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `headers` | `auth.headers_text` | - | 設定ファイル | 設定ファイル | 内蔵 |
 | `mfa_type` | `auth.mfa_type` | `WSCAN_MFA_TYPE` | 設定ファイル | 設定ファイル | 内蔵 |
 | `mfa_field` | `auth.mfa_field` | `WSCAN_MFA_FIELD` | 設定ファイル | 設定ファイル | 内蔵 |
 | `mfa_selector` | `auth.mfa_selector` | `WSCAN_MFA_SELECTOR` | 設定ファイル | 設定ファイル | 内蔵 |
@@ -482,9 +489,9 @@ Vulix の UI は、当初 `templates/dashboard.html` という単一の大規模
 | `mfa_email_imap_user` | `auth.mfa_email_imap_user` | `WSCAN_MFA_EMAIL_USER` | 設定ファイル | 設定ファイル | 内蔵 |
 | `mfa_email_imap_password` | `auth.mfa_email_imap_password` | `WSCAN_MFA_EMAIL_IMAP_PASSWORD` `WSCAN_MFA_EMAIL_PASSWORD` | 設定ファイル | 設定ファイル | 設定ファイル |
 | `mfa_email_imap_ssl` | `auth.mfa_email_imap_ssl` | `WSCAN_MFA_EMAIL_IMAP_SSL` | 設定ファイル | 設定ファイル | 内蔵 |
-| `mfa_totp_uri` | `auth.mfa_totp_uri` | `WSCAN_MFA_TOTP_URI` | 設定ファイル | 設定ファイル | 設定ファイル |
-| `mfa_totp_secret` | `auth.mfa_totp_secret` | `WSCAN_MFA_TOTP_SECRET` `WSCAN_TOTP_SECRET` | 設定ファイル | 設定ファイル | 設定ファイル |
-| `mfa_totp_qr` | `auth.mfa_totp_qr` | `WSCAN_MFA_TOTP_QR` | 設定ファイル | 設定ファイル | 設定ファイル |
+| `mfa_totp_uri` | `auth.mfa_totp_uri` | `WSCAN_MFA_TOTP_URI` | 設定ファイル | 設定ファイル | 内蔵 |
+| `mfa_totp_secret` | `auth.mfa_totp_secret` | `WSCAN_MFA_TOTP_SECRET` `WSCAN_TOTP_SECRET` | 設定ファイル | 設定ファイル | 内蔵 |
+| `mfa_totp_qr` | `auth.mfa_totp_qr` | `WSCAN_MFA_TOTP_QR` | 設定ファイル | 設定ファイル | 内蔵 |
 | `mfa_totp_digits` | `auth.mfa_totp_digits` | `WSCAN_MFA_TOTP_DIGITS` | 設定ファイル | 設定ファイル | 内蔵 |
 | `mfa_totp_period` | `auth.mfa_totp_period` | `WSCAN_MFA_TOTP_PERIOD` | 設定ファイル | 設定ファイル | 内蔵 |
 | `mfa_totp_algorithm` | `auth.mfa_totp_algorithm` | `WSCAN_MFA_TOTP_ALGORITHM` | 設定ファイル | 設定ファイル | 内蔵 |
@@ -537,4 +544,16 @@ Vulix の UI は、当初 `templates/dashboard.html` という単一の大規模
    - `enable_tls_scan`: 明示指定がない（`None`）場合、既定値 `False` で上書きせず、`ScanEngine` が `checks` に `'tls_scan'` があるか、`features.tls_scan` に従って決めます。
    - `enable_component_intel`: 未指定（`None`）時は `checks` に `'outdated_components'` が含まれるか、`config/wscan.yaml` の `features.component_intel` に従います（`wscan/engine.py`）。
 4. **サーバー設定・通知設定 (`output/wscan_settings.json`)**:
-   ダッシュボードの Settings 画面で設定する Webhook 通知設定（`/api/v1/settings`）は、`config/wscan.yaml` ではなく `output/wscan_settings.json` にアトミックに永続化されます（`wscan/monitor.py` `_save_settings`）。スキャン完了時の通知送信には、この永続化された設定が使用されます（`_notify_settings`, `wscan/monitor.py`）。
+   ダッシュボードの Settings 画面で設定する Webhook 通知設定（`/api/v1/settings`）は、`config/wscan.yaml` ではなく `output/wscan_settings.json` にアトミックに永続化されます（`wscan/monitor.py` `_save_settings`）。スキャン完了時の通知送信には、この永続化された設定が使用されます（`_notify_settings`, `wscan/monitor.py`）。OOB と MFA メール（`/api/v1/settings/mfa-email`）のパスワードも同じファイルに平文（POSIX では 0600）で保存します。MFA メールは一番弱い層で、`bind_server_secrets` が `wscan/mfa.py` `merge_saved_mail` で指定の無い項目を補います。
+5. **サーバーの秘密の送り先 (`main.bind_server_secrets`)**:
+   REST・WebSocket・定期実行の要求は serve のループでこの 1 か所を通り、通常・Agent・Hybrid の両段階が同じ値を受け取ります。
+   - 設定ファイルの送り先は `auth.login_url`・`scan.target_urls`・`scan.access_urls` の scheme・ホスト・ポートです。要求の `url`・`login_url`・`target_urls`・`access_urls`・フローの遷移先がすべて含まれる場合だけ補います。送り先の指定が無ければ補いません。
+   - proxy・CA の差し替えと TLS 検証の緩和（全秘密）、認証ヘッダの対象限定を外す指定（Bearer と追加ヘッダ）も、補わない理由です。
+   - MFA メールのパスワードは接続先（ホスト・ポート・TLS・ユーザー）の一致で判定します。
+   - engine が直接読む環境変数の TOTP / IMAP パスワードと外部 TOTP プロバイダは、使わない場合に `mfa_type` を `""` にします。指定された TOTP の入力は単独で使い、環境変数の値や外部プロバイダへ切り替えません（`MFAConfig.from_env`）。
+   - MFA メールのコードはログイン先へ入力されます。要求がパスワードを指定するか画面の保存パスワードを使う場合は利用者のメールで、`mfa_own_mailbox` を立てて engine へ渡します（要求が送ってきた同名の値は捨てます）。engine は `MFAConfig.from_env` の `email_own` で、渡された値だけから組み立てます: アカウント名は実行ごとの専用の名前（一覧・本文の引数でも指定）、`email_server_env` は空、MCP の子プロセスへはアカウントと受信先の `MCP_EMAIL_SERVER_*` を引き継ぎません。アドレス・IMAP ホスト・ポートが欠けるか不正なら `mfa_type` を `""` にします（`own_mailbox_problems`。保存 API も同じ判定）。
+   - それ以外（パスワードが設定ファイル・env、または登録アカウント）はサーバーのメールで、上の送り先でなければ `mfa_type` を `""` にします。
+   - 環境変数の LLM API キーは `llm_endpoint.resolve_api_key(provider, base_url)` が判定します。serve だけが `serve_base_url`（設定ファイルの base URL）を入れ、設定外の送信先には `NO_API_KEY` を返します。知らせは要求の欄でなく `resolve_instance_base` が返す実際の送信先で判定します。要求の送信先が入りうるのは暗黙の `default` 接続と Agent の主接続で、`llm.connections` に書いた接続は対象外です。
+   - 使わなかった項目名と直し方は、`/api/v1/scan/check` の `notices`、REST の `warnings`、`scan_warnings`、`/api/v1/scan/status` の `withheld_secrets`、コンソール、`wave_errors`（通常・Agent・Hybrid の両段階）に出します。
+6. **危険な設定の確認 (`wscan/settings_schema.py` `RISKY` / `missing_confirmations`)**:
+   画面は `/api/v1/scan/check`（保存は `check: true`）で確認事項を受け取り、取り消しなら送りません。REST・WebSocket・保存 API は受け付けて警告します。新しい危険な項目は `RISKY` に判定を 1 行足します。

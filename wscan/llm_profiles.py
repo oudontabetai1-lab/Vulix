@@ -60,6 +60,7 @@ class LLMConnection:
     enabled: bool = True
     base_url_from_env: bool = False
     explicit_api_key_env: bool = False
+    implicit: bool = False  # llm.connections に無く、既存の LLM 設定から作った default 接続
 
 
 @dataclass(frozen=True)
@@ -504,6 +505,7 @@ def build_config_snapshot(
             enabled=True,
             base_url_from_env=legacy_from_env,
             explicit_api_key_env=False,
+            implicit=True,
         )
         is_legacy_default = True
         if "default" in seen_ids:
@@ -632,5 +634,6 @@ def resolve_connection_api_key(conn: LLMConnection) -> str | None:
         if conn.explicit_api_key_env and conn.api_key_env:
             val = os.environ.get(conn.api_key_env)
             return val.strip() if val and val.strip() else None
-        return llm_endpoint.resolve_api_key(conn.raw_provider)
+        # 暗黙の default 接続の送信先は、要求の openai_base_url でありうる。
+        return llm_endpoint.resolve_api_key(conn.raw_provider, conn.base_url if conn.implicit else None)
     return None

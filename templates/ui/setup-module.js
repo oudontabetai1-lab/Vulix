@@ -2466,7 +2466,8 @@
         const control = fieldMap[key];
         const wrapper = wrapperOf(key);
         if (!control || !wrapper) return;
-        control.checked = Boolean(lock.value);
+        if (typeof lock.value === 'boolean') control.checked = lock.value;
+        else control.value = lock.value;
         control.disabled = true;
         control.dataset.envLocked = 'true';
         addNote(wrapper, 'setup-env-lock', isEn ? `Fixed by ${lock.env}` : `環境変数 ${lock.env} で固定`);

@@ -154,27 +154,28 @@ class ServerSettingsTests(unittest.TestCase):
         saved = self.srv._saved_oob_dict()
         self.assertEqual(saved["password"], "initial_password_123")
 
-        # 空パスワードでホストのみ更新
+        # 空パスワードで、送り先以外（mailbox）を更新
         res = self.client.post("/api/v1/settings/oob", json={
             "protocol": "imap",
-            "host": "imap-updated.example.com",
+            "host": "imap.example.com",
             "username": "user1",
+            "mailbox": "Updated",
             "password": "",
         })
         self.assertEqual(res.status_code, 200)
         saved = self.srv._saved_oob_dict()
-        self.assertEqual(saved["host"], "imap-updated.example.com")
+        self.assertEqual(saved["mailbox"], "Updated")
         self.assertEqual(saved["password"], "initial_password_123")
 
         # password 未指定で更新
         res = self.client.post("/api/v1/settings/oob", json={
             "protocol": "imap",
-            "host": "imap-updated2.example.com",
+            "host": "imap.example.com",
             "username": "user1",
         })
         self.assertEqual(res.status_code, 200)
         saved = self.srv._saved_oob_dict()
-        self.assertEqual(saved["host"], "imap-updated2.example.com")
+        self.assertEqual(saved["host"], "imap.example.com")
         self.assertEqual(saved["password"], "initial_password_123")
 
     def test_oob_settings_env_source_rejects_edits(self):

@@ -268,6 +268,30 @@ def test_capability_check_selection_retention_and_tabs(ui_harness: UIHarness):
         page.close()
 
 
+def _record_submissions(page) -> None:
+    """送信した start_scan と、その手前の確認の問い合わせをページ内で数える。"""
+    page.evaluate("""() => {
+        window.__sentMessages = [];
+        window.__checkRequests = 0;
+        const realFetch = window.fetch;
+        window.fetch = (url, options) => {
+            if (String(url).includes('/api/v1/scan/check')) window.__checkRequests += 1;
+            return realFetch(url, options);
+        };
+        if (state.ws) state.ws.send = (msg) => { window.__sentMessages.push(JSON.parse(msg)); };
+    }""")
+
+
+def _assert_nothing_submitted(page) -> None:
+    # 送信は問い合わせの応答後なので、直後の件数は常に 0。問い合わせ自体が起きていないことも見る。
+    assert page.evaluate("() => [window.__sentMessages.length, window.__checkRequests]") == [0, 0]
+
+
+def _wait_sent(page, count: int) -> list:
+    page.wait_for_function("count => window.__sentMessages.length === count", arg=count)
+    return page.evaluate("() => window.__sentMessages")
+
+
 def test_capability_submission_guards_and_agent_nonregression(ui_harness: UIHarness):
     """Verify submission prevention for Normal/Hybrid on unavailable manifest and Agent non-regression (B2)."""
     require_browser()
@@ -290,27 +314,21 @@ def test_capability_submission_guards_and_agent_nonregression(ui_harness: UIHarn
             if (typeof openConfigOverlay === 'function') openConfigOverlay();
             else document.getElementById('scanConfigOverlay').classList.add('active');
             document.getElementById('cfgInputUrl').value = 'http://127.0.0.1:8000';
-            window.__sentMessages = [];
-            if (state.ws) {
-                state.ws.send = (msg) => { window.__sentMessages.push(JSON.parse(msg)); };
-            }
         }""")
+        _record_submissions(page)
         page.wait_for_timeout(100)
 
         # 1. Normal scan submission must be blocked (0 messages sent)
         page.evaluate("() => submitScanConfig()")
-        sent = page.evaluate("() => window.__sentMessages")
-        assert len(sent) == 0, f"Expected 0 sent messages on 401 unavailable, got {sent}"
+        _assert_nothing_submitted(page)
 
         # 2. Hybrid scan submission must be blocked (0 messages sent)
         page.evaluate("() => submitHybridScan()")
-        sent_hybrid = page.evaluate("() => window.__sentMessages")
-        assert len(sent_hybrid) == 0, f"Expected 0 sent messages on Hybrid 401, got {sent_hybrid}"
+        _assert_nothing_submitted(page)
 
         # 3. Agent scan submission must NOT be blocked (Agent non-regression)
         page.evaluate("() => submitAgentScan()")
-        sent_agent = page.evaluate("() => window.__sentMessages")
-        assert len(sent_agent) == 1, "Agent scan must send start_scan even when capability manifest is unavailable"
+        sent_agent = _wait_sent(page, 1)  # Agent は manifest が使えなくても送る
         assert sent_agent[0]["config"].get("agent_mode") is True
     finally:
         page.close()
@@ -326,17 +344,14 @@ def test_capability_submission_guards_and_agent_nonregression(ui_harness: UIHarn
             if (typeof openConfigOverlay === 'function') openConfigOverlay();
             else document.getElementById('scanConfigOverlay').classList.add('active');
             document.getElementById('cfgInputUrl').value = 'http://127.0.0.1:8000';
-            window.__sentMessages = [];
-            if (state.ws) {
-                state.ws.send = (msg) => { window.__sentMessages.push(JSON.parse(msg)); };
-            }
         }""")
+        _record_submissions(page2)
         page2.wait_for_timeout(100)
 
         page2.evaluate("() => submitScanConfig()")
-        assert len(page2.evaluate("() => window.__sentMessages")) == 0
+        _assert_nothing_submitted(page2)
         page2.evaluate("() => submitHybridScan()")
-        assert len(page2.evaluate("() => window.__sentMessages")) == 0
+        _assert_nothing_submitted(page2)
     finally:
         page2.close()
 
@@ -349,16 +364,13 @@ def test_capability_submission_guards_and_agent_nonregression(ui_harness: UIHarn
             if (typeof openConfigOverlay === 'function') openConfigOverlay();
             else document.getElementById('scanConfigOverlay').classList.add('active');
             document.getElementById('cfgInputUrl').value = 'http://127.0.0.1:8000';
-            window.__sentMessages = [];
-            if (state.ws) {
-                state.ws.send = (msg) => { window.__sentMessages.push(JSON.parse(msg)); };
-            }
             window.VulixCapabilityReader.defaultReader.status = 'loading';
         }""")
+        _record_submissions(page3)
         page3.evaluate("() => submitScanConfig()")
-        assert len(page3.evaluate("() => window.__sentMessages")) == 0
+        _assert_nothing_submitted(page3)
         page3.evaluate("() => submitHybridScan()")
-        assert len(page3.evaluate("() => window.__sentMessages")) == 0
+        _assert_nothing_submitted(page3)
     finally:
         page3.close()
 
@@ -372,22 +384,17 @@ def test_capability_submission_guards_and_agent_nonregression(ui_harness: UIHarn
             if (typeof openConfigOverlay === 'function') openConfigOverlay();
             else document.getElementById('scanConfigOverlay').classList.add('active');
             document.getElementById('cfgInputUrl').value = 'http://127.0.0.1:8000';
-            window.__sentMessages = [];
-            if (state.ws) {
-                state.ws.send = (msg) => { window.__sentMessages.push(JSON.parse(msg)); };
-            }
         }""")
+        _record_submissions(page4)
         page4.evaluate("() => submitScanConfig()")
-        sent_normal = page4.evaluate("() => window.__sentMessages")
-        assert len(sent_normal) == 1
+        sent_normal = _wait_sent(page4, 1)
         assert sent_normal[0]["action"] == "start_scan"
         from tests.test_default_checks_coverage import EXPECTED_DEFAULT_CHECKS
         assert set(sent_normal[0]["config"]["checks"]) == set(EXPECTED_DEFAULT_CHECKS)
 
         # Hybrid submission
         page4.evaluate("() => submitHybridScan()")
-        sent_hybrid = page4.evaluate("() => window.__sentMessages")
-        assert len(sent_hybrid) == 2
+        sent_hybrid = _wait_sent(page4, 2)
         assert sent_hybrid[1]["config"]["hybrid_mode"] is True
     finally:
         page4.close()
@@ -409,17 +416,14 @@ def test_capability_submission_guards_and_agent_nonregression(ui_harness: UIHarn
             if (typeof openConfigOverlay === 'function') openConfigOverlay();
             else document.getElementById('scanConfigOverlay').classList.add('active');
             document.getElementById('cfgInputUrl').value = 'http://127.0.0.1:8000';
-            window.__sentMessages = [];
-            if (state.ws) {
-                state.ws.send = (msg) => { window.__sentMessages.push(JSON.parse(msg)); };
-            }
         }""")
+        _record_submissions(page5)
         page5.wait_for_function("() => window.VulixCapabilityReader.defaultReader.isUnavailable()")
         assert page5.evaluate("() => document.querySelectorAll('.cfg-check-item').length") == 0
         page5.evaluate("() => submitScanConfig()")
-        assert len(page5.evaluate("() => window.__sentMessages")) == 0
+        _assert_nothing_submitted(page5)
         page5.evaluate("() => submitHybridScan()")
-        assert len(page5.evaluate("() => window.__sentMessages")) == 0
+        _assert_nothing_submitted(page5)
     finally:
         page5.close()
 
@@ -433,17 +437,14 @@ def test_capability_submission_guards_and_agent_nonregression(ui_harness: UIHarn
             if (typeof openConfigOverlay === 'function') openConfigOverlay();
             else document.getElementById('scanConfigOverlay').classList.add('active');
             document.getElementById('cfgInputUrl').value = 'http://127.0.0.1:8000';
-            window.__sentMessages = [];
             window.__savedReader = window.VulixCapabilityReader;
-            if (state.ws) {
-                state.ws.send = (msg) => { window.__sentMessages.push(JSON.parse(msg)); };
-            }
             delete window.VulixCapabilityReader;
         }""")
+        _record_submissions(page6)
         page6.evaluate("() => submitScanConfig()")
-        assert len(page6.evaluate("() => window.__sentMessages")) == 0
+        _assert_nothing_submitted(page6)
         page6.evaluate("() => submitHybridScan()")
-        assert len(page6.evaluate("() => window.__sentMessages")) == 0
+        _assert_nothing_submitted(page6)
         page6.evaluate("() => { window.VulixCapabilityReader = window.__savedReader; }")
     finally:
         page6.close()

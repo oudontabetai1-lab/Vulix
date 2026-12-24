@@ -14,6 +14,7 @@ import re
 import secrets
 import shutil
 import tempfile
+import ssl
 import time
 import threading
 import uuid
@@ -431,6 +432,8 @@ def _completion_status_message(status: str) -> str:
 _DERIVED_CONFIG_KEYS = (
     "llm_effective_roles", "llm_profile_warnings", "env_locked",
     "configured_secrets", "locked_exclusions", "setting_sources",
+    # 確認済みの印はこの要求限り。保存・再実行へ持ち越さない。
+    "confirm",
 )
 
 
@@ -518,6 +521,11 @@ class MonitorServer:
         # LLM config for auto-config HTTP endpoint (set by main.py after init)
         self.llm_cfg: dict = {}
         self.default_scan_cfg: dict = {}
+        # 危険な変更を比べる基準。serve が設定ファイルを解決した値を入れる（伏せていない）。
+        self.risk_baseline: dict = {}
+        # サーバーの秘密のうち要求に使わないものを返す関数（serve が差し込む）と、直近の検査の分。
+        self.secret_binder = None
+        self.withheld: list[dict] = []
         # serve の --host（名前を指定した場合は接続先として許可する）。
         self.bind_host: str = ""
         # 運用者が YAML / 環境変数で指定したパス（項目名 → 値の並び）。要求の同じ値は通す。
@@ -766,6 +774,45 @@ class MonitorServer:
             if err:
                 return err
         return None
+
+    def _llm_policy_error(self, config: dict) -> Optional[str]:
+        """設定ファイルで固定した LLM の送信制限（disabled・許可一覧）を緩める要求の拒否理由。"""
+        from wscan import llm_privacy
+
+        server = self.risk_baseline
+        # 環境変数の指定はどの要求よりも優先するので、そのときは拒否する必要が無い。
+        if llm_privacy.env_send_policy() is None and "llm_send_policy" in config:
+            mode = str(server.get("llm_send_policy") or "local_only").strip()
+            requested = config["llm_send_policy"]
+            # null は engine の既定（local_only）になる。
+            requested = "local_only" if requested is None else str(requested).strip()
+            if mode not in ("local_only", "external_explicit") and requested in ("local_only", "external_explicit"):
+                return "設定ファイルで LLM 送信が無効（llm.send_policy: disabled）のため、要求から有効にできません。"
+        allowed = llm_privacy.normalize_allowed_endpoints(server.get("allowed_llm_endpoints"))
+        if allowed and "allowed_llm_endpoints" in config:
+            config = restore_config_urls(config, self.default_scan_cfg)
+            requested = llm_privacy.normalize_allowed_endpoints(config["allowed_llm_endpoints"])
+            # 空の指定は「制限なし」になるので、一覧の外を足すのと同じ扱い。
+            if not requested or not all(llm_privacy._endpoint_matches_allowlist(e, allowed) for e in requested):
+                return ("LLM の許可送信先は設定ファイル（llm.allowed_endpoints）の一覧の中だけ指定できます。"
+                        "一覧の外の送信先の追加や、空にする指定はできません。")
+        return None
+
+    def scan_warnings(self, config: dict, confirm=None) -> list[dict]:
+        """検査の要求のうち、確認が済んでいない危険な変更。受け付けは止めない。"""
+        from wscan.settings_schema import missing_confirmations, scan_risk_baseline, scan_risk_values
+
+        config = restore_config_urls(config, self.default_scan_cfg)
+        return missing_confirmations(
+            scan_risk_values(config), scan_risk_baseline(self.risk_baseline),
+            config.get("confirm") if confirm is None else confirm,
+        )
+
+    def withheld_secrets(self, config: dict) -> list[dict]:
+        """送り先が違うため、この要求には使わないサーバーの秘密 [{key, reason}]（値は含まない）。"""
+        if self.secret_binder is None:
+            return []
+        return self.secret_binder(restore_config_urls(config, self.default_scan_cfg))[1]
 
     def request_paths(self, config: dict) -> dict[str, str]:
         """要求の設定にあるパス項目を検査し、使う値を返す（拒否は RequestPathError）。"""
@@ -1226,6 +1273,12 @@ class MonitorServer:
             # config 由来の値を保存ファイルへ複製しないよう、維持するのは保存値だけ。
             settings = self._load_settings()
             saved = settings.get("notifications") or {}
+            from wscan.settings_schema import missing_confirmations
+            entered = str(n.get("webhook_url") or "").strip()
+            warnings = missing_confirmations(
+                {"webhook_url": entered}, {"webhook_url": cur["webhook_url"]}, body.get("confirm"))
+            if body.get("check") is True:
+                return JSONResponse({"warnings": warnings})
             new_url = n.get("webhook_url", None)
             if new_url is None:
                 new_url = saved.get("webhook_url", "") or ""  # 未指定 → 既存維持
@@ -1245,7 +1298,7 @@ class MonitorServer:
                 return JSONResponse({"error": f"保存に失敗しました: {exc}"}, status_code=500)
             self._audit("settings_update", self._client_ip(request),
                         f"webhook_set={bool(new_url)} enabled={settings['notifications']['enabled']}")
-            return JSONResponse({"status": "ok"})
+            return JSONResponse({"status": "ok", **({"warnings": warnings} if warnings else {})})
 
         @app.post("/api/v1/settings/test")
         async def api_test_notification():
@@ -1443,6 +1496,7 @@ class MonitorServer:
             policy = RetentionPolicy.from_mapping(merged).to_dict()
             return JSONResponse({
                 "retention": policy,
+                "env_locked": self._retention_env(),
                 "storage_root": str(storage_root_dir()),
                 "summary": await asyncio.to_thread(self.storage_summary),
             })
@@ -1458,6 +1512,18 @@ class MonitorServer:
                 return JSONResponse({"error": "JSON object required"}, status_code=400)
             raw_policy = body.get("retention") if isinstance(body.get("retention"), dict) else body
             merged = {**self.retention_policy(), **raw_policy}
+            locked = self._retention_env()
+            if locked:
+                return JSONResponse(
+                    {"error": f"環境変数（{', '.join(locked)}）で指定されているため、画面からは変更できません。"},
+                    status_code=409,
+                )
+            from wscan.settings_schema import missing_confirmations
+            from wscan.storage_ports import RetentionPolicy
+            warnings = missing_confirmations(
+                RetentionPolicy.from_mapping(merged).to_dict(), self.retention_policy(), body.get("confirm"))
+            if body.get("check") is True:
+                return JSONResponse({"warnings": warnings})
             applied = self.configure_retention(merged)
             settings = self._load_settings()
             settings["retention"] = applied
@@ -1470,7 +1536,8 @@ class MonitorServer:
                 self._client_ip(request),
                 f"days={applied['retention_days']} scans={applied['retention_max_scans']} bytes={applied['retention_max_bytes']} ws_q={applied['ws_queue_limit']} hist={applied['event_history_limit']}",
             )
-            return JSONResponse({"status": "ok", "retention": applied})
+            return JSONResponse({"status": "ok", "retention": applied,
+                                 **({"warnings": warnings} if warnings else {})})
 
         @app.get("/api/v1/settings/oob")
         async def api_get_oob_settings():
@@ -1528,15 +1595,22 @@ class MonitorServer:
             mailbox = mailbox_raw.strip()
             domain = str(data.get("domain") or "").strip()
 
-            # 空・未指定のパスワードは既存値を維持
+            from wscan.oob_email import OOBEmailConfig, OOBEmailValidationError, _validate_connection_fields
+
+            # 空・未指定のパスワードは、送り先が変わらないときだけ既存値を維持する
             existing = self._saved_oob_dict()
             new_pw = data.get("password")
             if new_pw is not None and str(new_pw) != "":
                 password = str(new_pw)
             else:
                 password = existing.get("password", "")
-
-            from wscan.oob_email import OOBEmailConfig, OOBEmailValidationError, _validate_connection_fields
+                requested = OOBEmailConfig(protocol=protocol, host=host, port=port,
+                                           username=username, use_ssl=use_ssl)
+                if password and requested.destination != OOBEmailConfig.from_dict(existing).destination:
+                    return JSONResponse(
+                        {"error": "接続先（ホスト・ポート・TLS・ユーザー）が変わるため、パスワードを入力し直してください。"},
+                        status_code=400,
+                    )
             try:
                 _validate_connection_fields(OOBEmailConfig(
                     host=host_raw, username=username_raw,
@@ -1607,6 +1681,96 @@ class MonitorServer:
                 self._client_ip(request),
                 f"host={cfg.host} ok={result['ok']}",
             )
+            return JSONResponse(result)
+
+        @app.get("/api/v1/settings/mfa-email")
+        async def api_get_mail_settings():
+            """保存した MFA メール（パスワードは有無だけ）と、保存値より優先される指定の出所。"""
+            from wscan.mfa import MAIL_KEYS, mail_layers
+
+            saved = self.saved_mail()
+            configured, env = mail_layers(self.risk_baseline, os.environ)
+            return JSONResponse({
+                **{name: saved.get(name, "") for name in MAIL_KEYS},
+                "ssl": saved.get("ssl", True),
+                "password_set": bool(saved.get("password")),
+                "saved": bool(saved),
+                "overridden": {**{name: "env" for name in env}, **{name: "yaml" for name in configured}},
+            })
+
+        @app.post("/api/v1/settings/mfa-email")
+        async def api_set_mail_settings(request: Request):
+            from wscan.mfa import MAIL_KEYS, imap_destination, own_mailbox_problems
+
+            try:
+                body = await request.json()
+            except Exception:
+                return JSONResponse({"error": "Invalid JSON"}, status_code=400)
+            if not isinstance(body, dict):
+                return JSONResponse({"error": "JSON object required"}, status_code=400)
+            text = {name: str(body.get(name) or "") for name in ("address", "host", "port", "user", "password")}
+            if any(not c.isprintable() for value in text.values() for c in value):
+                return JSONResponse({"error": "制御文字は使用できません。"}, status_code=400)
+            values = {name: value if name == "password" else value.strip() for name, value in text.items()}
+            values["ssl"] = body.get("ssl") is not False
+            problems = own_mailbox_problems({MAIL_KEYS[name]: values[name] for name in ("address", "host", "port")})
+            if "mfa_email_imap_port" in problems:
+                return JSONResponse({"error": "port は 1 から 65535 の整数で指定してください。"}, status_code=400)
+            if problems:
+                return JSONResponse(
+                    {"error": "host と address（name@example.com の形）は必須です。user は空ならアドレスを使います。"},
+                    status_code=400)
+            saved = self.saved_mail()
+            if not values["password"] and saved.get("password"):
+                if imap_destination(values) != imap_destination(saved):
+                    return JSONResponse(
+                        {"error": "接続先（ホスト・ポート・TLS・ユーザー）が変わるため、パスワードを入力し直してください。"},
+                        status_code=400,
+                    )
+                values["password"] = saved["password"]
+            settings = self._load_settings()
+            settings["mfa_email"] = {name: values[name] for name in (*MAIL_KEYS, "password")}
+            try:
+                self._save_settings(settings)
+            except Exception as exc:
+                return JSONResponse({"error": f"保存に失敗しました: {exc}"}, status_code=500)
+            self._audit("mfa_email_settings_update", self._client_ip(request),
+                        f"password_set={bool(values['password'])}")
+            return JSONResponse({"status": "ok"})
+
+        @app.delete("/api/v1/settings/mfa-email")
+        async def api_delete_mail_settings(request: Request):
+            settings = self._load_settings()
+            if settings.pop("mfa_email", None) is not None:
+                try:
+                    self._save_settings(settings)
+                except Exception as exc:
+                    return JSONResponse({"error": f"削除に失敗しました: {exc}"}, status_code=500)
+            self._audit("mfa_email_settings_delete", self._client_ip(request), "cleared=true")
+            return JSONResponse({"status": "ok"})
+
+        @app.post("/api/v1/settings/mfa-email/test")
+        async def api_test_mail_settings(request: Request):
+            """実効値で受信サーバーへ接続する。要求本文の宛先は受け取らない。"""
+            from wscan.mfa import mail_test_target
+            from wscan.oob_email import OOBEmailConfig, OOBEmailValidationError, test_oob_connection
+
+            values = mail_test_target(self.risk_baseline, os.environ, self.saved_mail())
+            if not values.get("host"):
+                return JSONResponse({"ok": False, "message":
+                                     "IMAP ホストが未指定です。登録済みアカウント名だけの構成はここではテストできません。"})
+            config = OOBEmailConfig.from_dict({
+                "host": values["host"], "port": values.get("port"), "password": values["password"],
+                "username": values.get("user") or values.get("address"),
+                "use_ssl": str(values.get("ssl", True)).strip().lower() not in ("false", "0", "no", "off"),
+            })
+            try:
+                # パスワードを送るので、受信サーバーの証明書を検証する。
+                result = await asyncio.to_thread(
+                    test_oob_connection, config, 10.0, ssl.create_default_context())
+            except OOBEmailValidationError:
+                result = {"ok": False, "message": "設定に制御文字が含まれています。"}
+            self._audit("mfa_email_settings_test", self._client_ip(request), f"ok={result['ok']}")
             return JSONResponse(result)
 
         @app.get("/api/v1/schedules")
@@ -1707,7 +1871,8 @@ class MonitorServer:
                 values = {key: lock["value"] for key, lock in locks.items()}
                 payload.update(values)
                 # 旧画面はスイッチを toggles で扱う。共有の既定値を壊さないようコピーへ反映する。
-                payload["toggles"] = {**(payload.get("toggles") or {}), **values}
+                payload["toggles"] = {**(payload.get("toggles") or {}),
+                                      **{k: v for k, v in values.items() if isinstance(v, bool)}}
             # 入力欄は追加分だけ。設定ファイルの分は locked_exclusions で示す。
             payload.update({key: "" for key, lines in (payload.get("locked_exclusions") or {}).items() if lines})
             # default_scan_cfg はサーバー内で実値を使うため、応答でだけ URL の資格情報を伏せる。
@@ -1848,13 +2013,26 @@ class MonitorServer:
 
             cfg = dict(self.llm_cfg or {})
             body_cfg = body.get("llm_config") or {}
+            # llm_cfg は検査の要求で書き換わる。送信ポリシーと送信先の基準は設定ファイルの値を使う。
+            server = self.risk_baseline
+            server_base = server.get("openai_base_url") or ""
+            cfg["openai_base_url"] = server_base
+            cfg["ollama_url"] = server.get("ollama_url") or "http://localhost:11434"
+            for key in ("llm_send_policy", "allow_external_llm", "allowed_llm_endpoints"):
+                cfg.pop(key, None)
+                if key in server:
+                    cfg[key] = server[key]
             masks: tuple = ()
             if isinstance(body_cfg, dict):
                 resolved, url_err = self._resolve_config_urls(body_cfg)
                 if url_err:
                     return JSONResponse({"error": url_err, "reason_code": "redacted_url"}, status_code=400)
                 masks = restored_url_masks(body_cfg, resolved)
-                cfg.update(resolved)
+                # 本文で選べるのはモデルと送信先だけ。送信ポリシーと接続の定義（API キーの環境変数名を含む）は
+                # サーバー設定から取る。
+                cfg.update({k: v for k, v in resolved.items() if k in (
+                    "provider", "ollama_model", "openai_model", "gemini_model", "claude_model",
+                    "role_models", "llm_timeout_seconds", "ollama_url", "openai_base_url")})
             if not cfg or cfg.get("provider", "none") == "none":
                 return JSONResponse(
                     {"error": "LLMが設定されていません。LLM設定タブでプロバイダーを選択してください。"},
@@ -1866,6 +2044,13 @@ class MonitorServer:
                 from wscan.auto_config import generate_from_description
 
                 gen = build_payload_generator_from_cfg(cfg, allow_none_provider=True)
+                # 環境変数の API キーは、設定ファイルが指す base URL にだけ付ける（接続テストと同じ）。
+                from wscan import llm_endpoint
+                provider = cfg.get("provider")
+                base = llm_endpoint.resolve_instance_base(provider, cfg.get("openai_base_url"))
+                if (gen.openai_api_key
+                        and not llm_endpoint.key_destination_allowed(provider, base, server_base, os.environ)):
+                    gen.openai_api_key = llm_endpoint.NO_API_KEY
                 result = await generate_from_description(gen, description)
                 if result is None:
                     return JSONResponse(
@@ -1877,6 +2062,23 @@ class MonitorServer:
                 return JSONResponse({"error": apply_url_masks(str(exc), masks)}, status_code=500)
 
         # ── D: CI/CD REST API ─────────────────────────────────────────────────
+
+        @app.post("/api/v1/scan/check")
+        async def api_scan_check(request: Request):
+            """検査を始めずに、確認が必要な危険な変更を返す（画面の確認ダイアログ用）。"""
+            try:
+                body = await request.json()
+            except Exception:
+                return JSONResponse({"error": "Invalid JSON"}, status_code=400)
+            config = body.get("config") if isinstance(body, dict) else None
+            if not isinstance(config, dict):
+                return JSONResponse({"error": "config must be a JSON object"}, status_code=400)
+            policy_err = self._llm_policy_error(config)
+            if policy_err:
+                return JSONResponse({"error": policy_err}, status_code=403)
+            notices = self.withheld_secrets(config)
+            return JSONResponse({"warnings": self.scan_warnings(config, ()),
+                                 **({"notices": notices} if notices else {})})
 
         @app.post("/api/v1/scan")
         async def api_scan_start(request: Request):
@@ -1917,6 +2119,9 @@ class MonitorServer:
             scope_err = self._config_scope_error(resolved)
             if scope_err:
                 return JSONResponse({"error": scope_err}, status_code=403)
+            policy_err = self._llm_policy_error(resolved)
+            if policy_err:
+                return JSONResponse({"error": policy_err, "reason_code": "llm_policy_locked"}, status_code=403)
             try:
                 self.request_paths(config)
             except RequestPathError as exc:
@@ -1953,6 +2158,8 @@ class MonitorServer:
                     status_code=409,
                 )
 
+            warnings = self.scan_warnings(resolved, config.get("confirm", body.get("confirm")))
+            warnings += self.withheld_secrets(resolved)
             config = _without_derived_keys(config)
             self.scan_request_data = config
             self.scan_request_event.set()
@@ -1976,6 +2183,7 @@ class MonitorServer:
                 "scan_id": self.api_scan_id,
                 "message": "スキャンを開始しました。/api/v1/scan/status でステータスを確認してください。",
                 **({"overridden": overridden} if overridden else {}),
+                **({"warnings": warnings} if warnings else {}),
             })
 
         @app.get("/api/v1/scan/status")
@@ -1995,6 +2203,7 @@ class MonitorServer:
                 "hypothesis_count": total - confirmed,
                 "scan_gap_count": len(self._scan_gaps),
                 "scan_gaps": list(self._scan_gaps),
+                "withheld_secrets": list(self.withheld),
                 "target": self.api_target,
                 "phase": self.api_phase,
                 "progress": self.api_progress,
@@ -3895,6 +4104,13 @@ class MonitorServer:
             "ws_send_timeout_seconds": self._ws_send_timeout,
         }).to_dict()
 
+    def _retention_env(self) -> list[str]:
+        """保持設定を指定している環境変数名（起動時に保存値より優先するもの）。"""
+        from wscan.settings_schema import SOURCES
+
+        return [name for key in self.retention_policy()
+                for name in SOURCES.get(key, ((), (), ()))[1] if os.environ.get(name, "").strip()]
+
     def configure_retention(self, raw: Mapping[str, Any]) -> dict:
         """保持ポリシーと配信バッファ上限を検証して適用する。"""
         from wscan.storage_ports import RetentionPolicy
@@ -4148,6 +4364,11 @@ class MonitorServer:
     def _effective_oob_config(self):
         from wscan.oob_email import resolve_oob_config
         return resolve_oob_config(settings_path=self._settings_path())
+
+    def saved_mail(self) -> dict:
+        """画面で保存した MFA メール（パスワードを含む。応答には入れない）。"""
+        saved = self._load_settings().get("mfa_email")
+        return saved if isinstance(saved, dict) else {}
 
     def _saved_oob_dict(self) -> dict:
         return self._load_settings().get("oob") or {}
@@ -4508,6 +4729,15 @@ class MonitorServer:
                 except RuntimeError:
                     pass
                 return
+            policy_err = self._llm_policy_error(resolved)
+            if policy_err:
+                try:
+                    asyncio.get_running_loop().create_task(
+                        self.emit("scan_rejected", rejection_data(policy_err, "llm_policy_locked"))
+                    )
+                except RuntimeError:
+                    pass
+                return
             try:
                 self.request_paths(resolved)
             except RequestPathError as exc:
@@ -4533,6 +4763,14 @@ class MonitorServer:
                 except RuntimeError:
                     pass
                 return
+            warnings = self.scan_warnings(resolved) + self.withheld_secrets(resolved)
+            if warnings:
+                try:
+                    asyncio.get_running_loop().create_task(self.emit(
+                        "scan_warnings", {**rejection_data("確認の無い危険な設定で開始します。"),
+                                          "warnings": warnings}))
+                except RuntimeError:
+                    pass
             self.scan_request_data = _without_derived_keys(cfg)
             self.api_scan_id = str(int(time.time()))
             self._begin_scan_snapshot()

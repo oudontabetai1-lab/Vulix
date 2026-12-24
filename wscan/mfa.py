@@ -22,11 +22,12 @@ import asyncio
 import json
 import os
 import re
+import secrets
 import shlex
 import time
-from dataclasses import dataclass, field as dc_field
+from dataclasses import dataclass, field as dc_field, replace
 from html.parser import HTMLParser
-from typing import Optional
+from typing import Mapping, Optional
 
 
 # ── 純粋関数（MCP 非依存・テスト対象） ─────────────────────────────────────
@@ -336,6 +337,10 @@ def collect_tool_text(result) -> str:
     return "\n".join(parts)
 
 
+# mcp-email-server がアカウントと受信先を読む環境変数
+_INHERITED_MAILBOX = re.compile(r"MCP_EMAIL_SERVER_(ACCOUNT_NAME|EMAIL_ADDRESS|USER_NAME|PASSWORD|IMAP_)")
+
+
 # ── 設定 ──────────────────────────────────────────────────────────────────
 @dataclass
 class MFAConfig:
@@ -386,6 +391,7 @@ class MFAConfig:
     email_content_args: dict = dc_field(default_factory=dict)
     email_timeout: float = 60.0
     email_interval: float = 5.0
+    email_own: bool = False                 # 利用者のメール。サーバー側のメール指定を使わない
 
     @property
     def resolved_email_account(self) -> str:
@@ -460,17 +466,12 @@ class MFAConfig:
         if mtype not in ("totp", "email", "none"):
             mtype = "none"
 
-        # per-scan で明示的に secret / QR override が与えられ、uri override が無い場合、
-        # 環境変数由来の stale な WSCAN_MFA_TOTP_URI を無効化して明示入力を優先する。
-        # （resolve_totp_secret は uri > qr > secret の優先順のため、残った env URI が
-        #   別アカウント向けの per-scan secret/QR を握り潰してしまうのを防ぐ）
-        _totp_uri = _s("WSCAN_MFA_TOTP_URI", "")
-        if (ov.get("totp_secret") or ov.get("totp_qr")) and not ov.get("totp_uri"):
-            _totp_uri = ""
+        # 指定された TOTP の入力があれば、それだけを使う。壊れていても env の値や外部
+        # プロバイダへは切り替えない（指定した側が選んだ送り先へ、別の秘密のコードを入れないため）。
+        given = any(ov.get(name) for name in ("totp_uri", "totp_secret", "totp_qr"))
 
-        _totp_qr = _s("WSCAN_MFA_TOTP_QR", "")
-        if ov.get("totp_secret") and not ov.get("totp_qr"):
-            _totp_qr = ""
+        def _source(env_name: str) -> str:
+            return str(ov.get(_short(env_name)) or "") if given else _s(env_name, "")
 
         cfg = cls(
             type=mtype,
@@ -479,14 +480,14 @@ class MFAConfig:
             code_length=int(_f("WSCAN_MFA_CODE_LENGTH", 6)),
             code_regex=_s("WSCAN_MFA_CODE_REGEX", ""),
             totp_command=_s("WSCAN_MFA_TOTP_COMMAND", "node") or "node",
-            totp_args=parse_command(e.get("WSCAN_MFA_TOTP_ARGS", "")),
+            totp_args=[] if given else parse_command(e.get("WSCAN_MFA_TOTP_ARGS", "")),
             totp_tool=_s("WSCAN_MFA_TOTP_TOOL", "get_totp_code") or "get_totp_code",
             totp_label=_s("WSCAN_MFA_TOTP_LABEL", ""),
             totp_label_arg=_s("WSCAN_MFA_TOTP_LABEL_ARG", "account_label")
             or "account_label",
-            totp_secret=_s("WSCAN_MFA_TOTP_SECRET", ""),
-            totp_uri=_totp_uri,
-            totp_qr=_totp_qr,
+            totp_secret=_source("WSCAN_MFA_TOTP_SECRET"),
+            totp_uri=_source("WSCAN_MFA_TOTP_URI"),
+            totp_qr=_source("WSCAN_MFA_TOTP_QR"),
             totp_digits=_i("WSCAN_MFA_TOTP_DIGITS", 6),
             totp_period=_i("WSCAN_MFA_TOTP_PERIOD", 30),
             totp_algorithm=(_s("WSCAN_MFA_TOTP_ALGORITHM", "SHA1") or "SHA1").upper(),
@@ -521,6 +522,19 @@ class MFAConfig:
         )
         if cfg.totp_algorithm not in ("SHA1", "SHA256", "SHA512"):
             cfg.totp_algorithm = "SHA1"
+        if ov.get("email_own"):
+            # 利用者のメール: 渡された値だけで組み立てる。アカウント名は実行ごとの専用の名前にして、
+            # MCP サーバーに登録済みのアカウントと一致しないようにする。
+            account = f"wscan-{secrets.token_hex(16)}"
+            mail = {name: str(ov.get(f"email_{name}") or "")
+                    for name in ("address", "user", "password", "imap_host", "imap_port")}
+            ssl = bool(ov.get("email_imap_ssl", True))
+            mail["imap_port"] = mail["imap_port"] or imap_destination({"ssl": ssl})[1]
+            cfg = replace(
+                cfg, email_own=True, email_account=account, email_imap_ssl=ssl, email_server_env={},
+                email_list_args={**cfg.email_list_args, "account_name": account},
+                email_content_args={**cfg.email_content_args, "account_name": account},
+                **{f"email_{name}": value for name, value in mail.items()})
         # TOTP 入力だけを指定した場合は自動で有効化する。明示 type(override)は尊重する。
         # per-scan で native TOTP override(secret/uri/qr)が明示された場合は、
         # env の WSCAN_MFA_TYPE(例: 前回設定の email)が残っていても TOTP を優先する
@@ -533,6 +547,99 @@ class MFAConfig:
             if _native_totp_override or "WSCAN_MFA_TYPE" not in e:
                 cfg.type = "totp"
         return cfg
+
+
+def imap_destination(values: Mapping) -> tuple:
+    """IMAP パスワードの送り先（host・port・TLS・ユーザー）。同じ送り先かの比較に使う。"""
+    ssl = str(values.get("ssl")).strip().lower() not in ("false", "0", "no", "off")
+    port = str(values.get("port") or (993 if ssl else 143)).strip()
+    return (str(values.get("host") or "").strip().lower(), port, ssl,
+            str(values.get("user") or values.get("address") or "").strip())
+
+
+# 送り先の項目名 -> 検査の要求・設定ファイルのキー。パスワードは "password" で別に扱う。
+MAIL_KEYS = {
+    "address": "mfa_email_address", "host": "mfa_email_imap_host", "port": "mfa_email_imap_port",
+    "user": "mfa_email_imap_user", "ssl": "mfa_email_imap_ssl",
+}
+_MAIL_PASSWORD_KEY = "mfa_email_imap_password"
+
+
+def _given(value) -> bool:
+    return value not in (None, "")
+
+
+def mail_layers(yaml_cfg: Mapping, environ: Mapping) -> tuple[dict, dict]:
+    """設定ファイルと環境変数が指定している MFA メールの値（指定のある項目だけ）。"""
+    from .settings_schema import SOURCES
+
+    def env(key):
+        return next((environ[n] for n in SOURCES[key][1] if environ.get(n, "").strip()), "")
+
+    keys = {**MAIL_KEYS, "password": _MAIL_PASSWORD_KEY}
+    return tuple({name: value for name, key in keys.items() if _given(value := read(key))}
+                 for read in (yaml_cfg.get, env))
+
+
+def merge_saved_mail(cfg: Mapping, yaml_cfg: Mapping, environ: Mapping, saved: Mapping) -> dict:
+    """画面で保存した MFA メールを、要求・設定ファイル・環境変数に指定の無い項目へ補う。
+
+    保存値が一番弱い。ほかの指定と送り先が違う場合や、登録済みアカウント名の指定がある場合は何も補わない。
+    保存パスワードを使うときは利用者のメールになるので、要求に無い項目はすべて保存値にする。
+    """
+    result = dict(cfg)
+    if not saved.get("host"):
+        return result
+    if (cfg.get("mfa_email_account") or yaml_cfg.get("mfa_email_account")
+            or environ.get("WSCAN_MFA_EMAIL_ACCOUNT", "").strip()):
+        return result
+    configured, env = mail_layers(yaml_cfg, environ)
+    elsewhere = {**env, **configured, **{
+        name: cfg[key] for name, key in MAIL_KEYS.items() if _given(cfg.get(key))}}
+    if imap_destination({**saved, **elsewhere}) != imap_destination(saved):
+        return result
+    # 設定ファイル・環境変数のパスワードは、その層が指す送り先とだけ組み合わせる。
+    typed = cfg.get(_MAIL_PASSWORD_KEY)
+    if not typed or typed == configured.get("password"):
+        for layer in (configured, env):
+            if layer.get("password") and (
+                    not layer.get("host") or imap_destination(layer) != imap_destination(saved)):
+                return result
+    use_password = bool(saved.get("password")) and not (
+        cfg.get(_MAIL_PASSWORD_KEY) or configured.get("password") or env.get("password"))
+    taken = {name for name, key in MAIL_KEYS.items() if _given(cfg.get(key))} if use_password else elsewhere
+    for name, key in MAIL_KEYS.items():
+        if name not in taken and _given(saved.get(name)):
+            result[key] = saved[name]
+    if use_password:
+        result[_MAIL_PASSWORD_KEY] = saved["password"]
+    return result
+
+
+def own_mailbox_problems(values: Mapping) -> list[str]:
+    """利用者のメールとして使うのに足りないか不正な項目のキー（純粋関数）。"""
+    text = {key: str(values.get(key) or "").strip() for key in MAIL_KEYS.values()}
+    port = text["mfa_email_imap_port"]
+    checks = {
+        "mfa_email_address": re.fullmatch(r"[^@\s]+@[^@\s]+", text["mfa_email_address"]),
+        "mfa_email_imap_host": re.fullmatch(r"\S+", text["mfa_email_imap_host"]),
+        "mfa_email_imap_port": not port or (port.isascii() and port.isdigit() and 0 < int(port) <= 65535),
+    }
+    return [key for key, ok in checks.items() if not ok]
+
+
+def mail_test_target(yaml_cfg: Mapping, environ: Mapping, saved: Mapping) -> dict:
+    """接続テストで使う値。パスワードは、それを指定した層の送り先と一致するときだけ含める。"""
+    configured, env = mail_layers(yaml_cfg, environ)
+    layers = (configured, env, dict(saved))
+    values: dict = {}
+    for layer in reversed(layers):
+        values.update({k: v for k, v in layer.items() if k != "password" and _given(v)})
+    values["password"] = next(
+        (layer["password"] for layer in layers
+         if layer.get("password") and layer.get("host") and imap_destination(layer) == imap_destination(values)),
+        "")
+    return values
 
 
 def build_email_server_env(config: "MFAConfig") -> dict:
@@ -608,6 +715,9 @@ class MFASolver:
         # MCP_EMAIL_SERVER_* に変換して注入する（ツールから渡した認証情報が最優先）。
         merged = dict(os.environ)
         merged.update(self.config.extra_env or {})
+        if self.config.email_own:
+            # 親プロセスのアカウント指定と接続先を引き継がない。
+            merged = {k: v for k, v in merged.items() if not _INHERITED_MAILBOX.match(k)}
         merged.update(build_email_server_env(self.config))
         return merged
 

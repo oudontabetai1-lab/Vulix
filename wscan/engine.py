@@ -347,19 +347,28 @@ def _coerce_header_scope_enforce(value, default: bool = True) -> bool:
 
 def env_locked_settings() -> dict:
     """画面・API の値より強い環境変数の指定。``{設定キー: {"env": 名前, "value": 値}}``。"""
+    from .llm_privacy import SEND_POLICY_ENV, env_send_policy
+
+    locks = {}
     value = _coerce_header_scope_enforce(os.environ.get("WSCAN_HEADER_SCOPE_ENFORCE"), default=None)
-    if value is None:
-        return {}
-    return {"header_scope_enforce": {"env": "WSCAN_HEADER_SCOPE_ENFORCE", "value": value}}
+    if value is not None:
+        locks["header_scope_enforce"] = {"env": "WSCAN_HEADER_SCOPE_ENFORCE", "value": value}
+    policy = env_send_policy()
+    if policy is not None:
+        locks["llm_send_policy"] = {"env": SEND_POLICY_ENV, "value": policy}
+    return locks
 
 
 def env_overridden_settings(request: dict) -> list:
     """要求の指定が環境変数に負ける項目の一覧（黙って無視せず示すため）。"""
-    return [
-        {"key": key, **lock}
-        for key, lock in env_locked_settings().items()
-        if key in request and _coerce_header_scope_enforce(request[key], lock["value"]) != lock["value"]
-    ]
+    overridden = []
+    for key, lock in env_locked_settings().items():
+        value = request.get(key)
+        if isinstance(lock["value"], bool):
+            value = _coerce_header_scope_enforce(value, lock["value"])
+        if value not in (None, "", lock["value"]):
+            overridden.append({"key": key, **lock})
+    return overridden
 
 
 def _coerce_popup_header_intercept(value, default: bool = False) -> bool:
@@ -1563,6 +1572,8 @@ class ScanEngine:
             _mfa_overrides["email_imap_ssl"] = _imap["ssl"]
         if _imap.get("server_env"):
             _mfa_overrides["email_server_env"] = _imap["server_env"]
+        if _imap.get("own"):  # 利用者のメール（serve の判定）。env のメール指定を使わない
+            _mfa_overrides["email_own"] = True
         self._mfa_config = MFAConfig.from_env(overrides=_mfa_overrides)
         self._mfa_solver = MFASolver(self._mfa_config) if self._mfa_config.enabled else None
 

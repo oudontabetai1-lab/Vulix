@@ -40,6 +40,7 @@ INTERNAL_ENGINE = frozenset({
 INTERNAL_REQUEST = frozenset({
     "_client_nonce",  # 画面が開始要求を突き合わせる値
     "header_refresh_cmd",  # 任意コマンドになるため、受け取って捨てる
+    "mfa_own_mailbox",  # 利用者のメールかどうかの判定結果（serve が付ける。要求の値は捨てる）
 })
 REQUEST_ALIASES = frozenset({"proxy_export", "totp_secret"})  # 旧名
 

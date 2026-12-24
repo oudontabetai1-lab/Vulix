@@ -55,6 +55,9 @@ function makeElement(tag) {
   };
 }
 
+// 確認は別の実ブラウザ試験で見る。ここでは確認不要として送る。
+global.VulixConfirmRisk = { checkSave: (url, payload, send) => send(payload) };
+
 global.document = {
   createElement: makeElement,
   createTextNode: (txt) => ({ text: txt }),
