@@ -172,6 +172,45 @@ def test_engine_arguments_of_unchanged_settings(tmp_path, monkeypatch):
     assert payload == json.loads(PAYLOAD_SNAPSHOT.read_text(encoding="utf-8"))
 
 
+@pytest.mark.parametrize("slow", ["boot", "socket"])
+def test_first_start_click_waits_for_the_websocket(tmp_path, monkeypatch, slow):
+    """画面を開いて最初の開始は Monitor の起動中・接続中に届く。未接続として捨てない。"""
+    from playwright.async_api import async_playwright
+    from starlette.websockets import WebSocket
+
+    require_browser()
+    captured = _isolate(monkeypatch, tmp_path)
+    accept = WebSocket.accept
+
+    async def slow_accept(self, *args, **kwargs):
+        await asyncio.sleep(1)  # iframe の load より後に接続が開く
+        await accept(self, *args, **kwargs)
+
+    async def slow_boot(route):
+        if route.request.frame.url.endswith("/monitor"):
+            await asyncio.sleep(1)  # iframe の load より後に connect() する
+        await route.continue_()
+
+    if slow == "socket":
+        monkeypatch.setattr(WebSocket, "accept", slow_accept)
+    target = "http://127.0.0.1:9/"
+
+    async def scenario():
+        async with _serve(monkeypatch) as client, async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            page = await browser.new_page()
+            if slow == "boot":
+                await page.route("**/api/config/defaults", slow_boot)
+            await page.goto(f"{client.base_url}/app#/setup", wait_until="domcontentloaded")
+            await page.locator("#cfgInputUrl").fill(target)
+            await page.locator("#setupStartScanBtn").click()
+            await _until(lambda: captured)
+            await browser.close()
+
+    asyncio.run(scenario())
+    assert [c["url"] for c in captured] == [target]
+
+
 def test_yaml_exclusions_apply_at_every_entry_and_never_replace_requested_ones(tmp_path, monkeypatch):
     captured = _isolate(monkeypatch, tmp_path)
     main._CFG.update(exclude_urls=["/logout"], exclude_fields=["csrf_token"])
