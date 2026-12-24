@@ -161,7 +161,9 @@ def test_header_interception_answers_proxy_auth_only_with_a_relay(relay):
         manager._proxy_relay = relay
         manager._context = SimpleNamespace(new_cdp_session=new_cdp_session)
         manager._header_browser_cdp = browser_cdp
-        await manager._attach_header_interception(SimpleNamespace(context=manager._context))
+        closers = []
+        await manager._attach_header_interception(SimpleNamespace(
+            context=manager._context, once=lambda event, handler: closers.append((event, handler))))
         await manager._enable_fetch_for_attached_header_target(
             {"targetInfo": {"targetId": "popup", "type": "page"}, "sessionId": "s1"})
         enabled = [p for cdp in (page_cdp, browser_cdp) for m, p, _ in cdp.sent if m == "Fetch.enable"]
@@ -174,11 +176,14 @@ def test_header_interception_answers_proxy_auth_only_with_a_relay(relay):
         def challenge(source):
             return {"requestId": "r1", "authChallenge": {"source": source}}
 
+        async def settle():
+            await asyncio.gather(*list(manager._header_pause_tasks))
+
         # 同じ要求の 2 回目は打ち切る。session が違えば別の要求。対象の認証は Default。
         for source in ("Proxy", "Proxy", "Server"):
             page_cdp.handlers["Fetch.authRequired"](challenge(source))
         manager._on_header_browser_cdp_event("Fetch.authRequired", challenge("Proxy"), "s1")
-        await asyncio.gather(*list(manager._header_pause_tasks))
+        await settle()
 
         def answers(cdp):
             return [(p["authChallengeResponse"], s) for m, p, s in cdp.sent if m == "Fetch.continueWithAuth"]
@@ -186,6 +191,18 @@ def test_header_interception_answers_proxy_auth_only_with_a_relay(relay):
         assert answers(page_cdp) == [
             (_ANSWER, ""), ({"response": "CancelAuth"}, ""), ({"response": "Default"}, "")]
         assert answers(browser_cdp) == [(_ANSWER, "s1")]
+
+        # requestId が同じでも session の object が違えば答える。
+        other = _CDP()
+        manager._dispatch_fetch_auth_required(other, challenge("Proxy"))
+        await settle()
+        assert answers(other) == [(_ANSWER, "")]
+        # 記録は session が閉じたら消える（page は close、popup は detach）。打ち切った要求も残さない。
+        assert manager._header_auth_answered == {page_cdp: set(), other: {"r1"}, "s1": {"r1"}}
+        assert [event for event, _ in closers] == ["close"]
+        closers[0][1](None)
+        manager._on_header_browser_cdp_event("Target.detachedFromTarget", {"sessionId": "s1"}, "")
+        assert manager._header_auth_answered == {other: {"r1"}}
 
     asyncio.run(run())
 

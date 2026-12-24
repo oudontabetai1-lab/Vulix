@@ -393,6 +393,7 @@ def _fetch_auth_response(source: str, relay, answered: set, key) -> dict:
     if relay is None or source != "Proxy":
         return {"response": "Default"}
     if key in answered:
+        answered.discard(key)  # 打ち切った要求には次が来ないので、記録を残さない。
         return {"response": "CancelAuth"}
     answered.add(key)
     return {
@@ -943,7 +944,9 @@ class BrowserManager:
         self._header_target_tasks: set[asyncio.Task] = set()
         self._header_page_tasks: set[asyncio.Task] = set()
         self._header_pause_tasks: set[asyncio.Task] = set()
-        self._header_auth_answered: set = set()
+        # 答えた認証要求の記録（session ごと）。鍵は session の object か session id の文字列。
+        # object を鍵が持つので、記録が残る間は別の session と取り違えない。
+        self._header_auth_answered: dict = {}
         self._header_interception_closing: bool = False
         self._playwright = None
         self._browser: Optional[Browser] = None
@@ -1340,6 +1343,7 @@ class BrowserManager:
             ):
                 if current_session_id == detached_session_id:
                     self._header_auto_target_sessions.pop(target_id, None)
+            self._header_auth_answered.pop(detached_session_id, None)
             return
         if method in {"Fetch.requestPaused", "Fetch.authRequired"} and session_id:
             cdp = self._header_browser_cdp
@@ -1512,8 +1516,8 @@ class BrowserManager:
         answer = _fetch_auth_response(
             source,
             self._active_proxy_relay,
-            self._header_auth_answered,
-            (getattr(cdp, "_session_id", id(cdp)), request_id),
+            self._header_auth_answered.setdefault(getattr(cdp, "_session_id", cdp), set()),
+            request_id,
         )
         try:
             await cdp.send(
@@ -1597,6 +1601,7 @@ class BrowserManager:
                         "Fetch.authRequired",
                         lambda event: self._dispatch_fetch_auth_required(cdp, event),
                     )
+                    page.once("close", lambda *_: self._header_auth_answered.pop(cdp, None))
                 # responseStage は指定しない。応答本文を待たずストリームを維持する。
                 await cdp.send("Fetch.enable", _header_fetch_enable_params(relay))
                 try:
@@ -4288,7 +4293,7 @@ class WorkerBrowser(BrowserManager):
         self._header_explicit_target_ids = getattr(real_browser, "_header_explicit_target_ids", set())
         # worker 自身が傍受を張る経路（実行中のヘッダ設定）でも同じ後始末・認証応答を使う。
         self._header_pause_tasks = getattr(real_browser, "_header_pause_tasks", set())
-        self._header_auth_answered = getattr(real_browser, "_header_auth_answered", set())
+        self._header_auth_answered = getattr(real_browser, "_header_auth_answered", {})
         self._playwright = real_browser._playwright
         self._browser = real_browser._browser
         if context is not None:
