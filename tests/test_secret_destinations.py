@@ -371,3 +371,40 @@ def test_serve_withholds_secrets_and_says_so(tmp_path, monkeypatch):
         assert "dummy-bearer-value" not in json.dumps(notices)
     assert "Authorization" not in (captured[0].get("headers") or {})
     assert checked["warnings"] == []
+
+
+@pytest.mark.parametrize("request_,env,kept", [
+    ({"header_scope_enforce": False}, {}, False),
+    ({"header_scope_enforce": "false"}, {}, False),
+    ({"header_scope_enforce": True}, {}, True),
+    ({"header_scope_enforce": None}, {}, True),
+    ({"header_scope_enforce": False}, {"WSCAN_HEADER_SCOPE_ENFORCE": "1"}, True),  # 要求より env が優先
+])
+def test_header_credentials_are_not_filled_when_the_request_widens_their_scope(monkeypatch, request_, env, kept):
+    monkeypatch.delenv("WSCAN_HEADER_SCOPE_ENFORCE", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    resolved = main.apply_config_secret_fallback({"url": "https://app.example/", **request_}, ALL_SECRETS)
+    assert (bool(resolved.get("bearer")), bool(resolved.get("headers"))) == (kept, kept)
+    assert resolved["auth_pass"]
+
+
+@pytest.mark.parametrize("type_", [{}, {"mfa_type": "totp"}])
+def test_external_totp_provider_is_not_used_for_another_target(type_):
+    env = {"WSCAN_MFA_TOTP_ARGS": "dummy-server.js", **({} if type_ else {"WSCAN_MFA_TYPE": "totp"})}
+    for url, used in (("https://app.example/", True), ("https://other.example/", False)):
+        resolved, withheld = main.bind_server_secrets({"url": url, **type_}, {"login_url": "https://app.example/"}, env)
+        assert (resolved.get("mfa_type") != "") == used
+        assert [n["key"] for n in withheld] == ([] if used else ["mfa_totp"])
+
+
+@pytest.mark.parametrize("given", [{"totp_uri": "not-a-uri"}, {"totp_secret": "TYPED"}, {"totp_qr": "missing.png"}])
+def test_a_given_totp_input_is_never_mixed_with_server_sources(given):
+    from wscan.mfa import MFAConfig
+
+    env = {"WSCAN_MFA_TOTP_SECRET": "ENVSECRET", "WSCAN_MFA_TOTP_URI": "otpauth://env",
+           "WSCAN_MFA_TOTP_QR": "env.png", "WSCAN_MFA_TOTP_ARGS": "dummy-server.js"}
+    config = MFAConfig.from_env(env, {"type": "totp", **given})
+    assert {"totp_uri": config.totp_uri, "totp_secret": config.totp_secret, "totp_qr": config.totp_qr} == {
+        "totp_uri": "", "totp_secret": "", "totp_qr": "", **given}
+    assert config.totp_args == []

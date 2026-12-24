@@ -460,17 +460,12 @@ class MFAConfig:
         if mtype not in ("totp", "email", "none"):
             mtype = "none"
 
-        # per-scan で明示的に secret / QR override が与えられ、uri override が無い場合、
-        # 環境変数由来の stale な WSCAN_MFA_TOTP_URI を無効化して明示入力を優先する。
-        # （resolve_totp_secret は uri > qr > secret の優先順のため、残った env URI が
-        #   別アカウント向けの per-scan secret/QR を握り潰してしまうのを防ぐ）
-        _totp_uri = _s("WSCAN_MFA_TOTP_URI", "")
-        if (ov.get("totp_secret") or ov.get("totp_qr")) and not ov.get("totp_uri"):
-            _totp_uri = ""
+        # 指定された TOTP の入力があれば、それだけを使う。壊れていても env の値や外部
+        # プロバイダへは切り替えない（指定した側が選んだ送り先へ、別の秘密のコードを入れないため）。
+        given = any(ov.get(name) for name in ("totp_uri", "totp_secret", "totp_qr"))
 
-        _totp_qr = _s("WSCAN_MFA_TOTP_QR", "")
-        if ov.get("totp_secret") and not ov.get("totp_qr"):
-            _totp_qr = ""
+        def _source(name: str) -> str:
+            return str(ov.get(name) or "") if given else _s(f"WSCAN_MFA_{name.upper()}", "")
 
         cfg = cls(
             type=mtype,
@@ -479,14 +474,14 @@ class MFAConfig:
             code_length=int(_f("WSCAN_MFA_CODE_LENGTH", 6)),
             code_regex=_s("WSCAN_MFA_CODE_REGEX", ""),
             totp_command=_s("WSCAN_MFA_TOTP_COMMAND", "node") or "node",
-            totp_args=parse_command(e.get("WSCAN_MFA_TOTP_ARGS", "")),
+            totp_args=[] if given else parse_command(e.get("WSCAN_MFA_TOTP_ARGS", "")),
             totp_tool=_s("WSCAN_MFA_TOTP_TOOL", "get_totp_code") or "get_totp_code",
             totp_label=_s("WSCAN_MFA_TOTP_LABEL", ""),
             totp_label_arg=_s("WSCAN_MFA_TOTP_LABEL_ARG", "account_label")
             or "account_label",
-            totp_secret=_s("WSCAN_MFA_TOTP_SECRET", ""),
-            totp_uri=_totp_uri,
-            totp_qr=_totp_qr,
+            totp_secret=_source("totp_secret"),
+            totp_uri=_source("totp_uri"),
+            totp_qr=_source("totp_qr"),
             totp_digits=_i("WSCAN_MFA_TOTP_DIGITS", 6),
             totp_period=_i("WSCAN_MFA_TOTP_PERIOD", 30),
             totp_algorithm=(_s("WSCAN_MFA_TOTP_ALGORITHM", "SHA1") or "SHA1").upper(),

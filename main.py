@@ -736,6 +736,15 @@ def _login_destination_matches(cfg: dict, defaults: dict) -> bool:
     return _route_unchanged(cfg, defaults) and all(_origin(u) in configured for u in requested if u)
 
 
+def _header_scope_widened(cfg: dict, defaults: dict) -> bool:
+    """要求が認証ヘッダーの対象限定を外すか（外すと対象以外のホストにもヘッダーが届く）。"""
+    from wscan.engine import _coerce_header_scope_enforce, env_locked_settings
+    if "header_scope_enforce" in env_locked_settings():  # 環境変数の指定が要求より優先
+        return False
+    return (_coerce_header_scope_enforce(cfg.get("header_scope_enforce"), default=None) is False
+            and _coerce_header_scope_enforce(defaults.get("header_scope_enforce"), default=True))
+
+
 def _secret_destination_matches(key: str, cfg: dict, defaults: dict) -> bool:
     """サーバーに設定した秘密を、設定ファイルと同じ送り先へだけ補う（純粋関数）。
 
@@ -752,6 +761,8 @@ def _secret_destination_matches(key: str, cfg: dict, defaults: dict) -> bool:
         user = cfg.get("auth_user")
         if user and user != defaults.get("auth_user"):
             return False
+    if key in ("bearer", "headers") and _header_scope_widened(cfg, defaults):
+        return False
     return _login_destination_matches(cfg, defaults)
 
 
@@ -793,7 +804,8 @@ def apply_config_secret_fallback(cfg: dict, config_defaults: dict) -> dict:
 
 
 _WITHHELD_REASON = (
-    "送り先か通信経路（proxy・CA・TLS 検証）が設定ファイルの指定と違うため、サーバーに設定した値は使いません。"
+    "送り先か通信の扱い（proxy・CA・TLS 検証・認証ヘッダーの対象限定）が設定ファイルの指定と違うため、"
+    "サーバーに設定した値は使いません。"
     "使うには {fix} に送り先を書いてください。")
 
 
@@ -809,16 +821,18 @@ def bind_server_secrets(cfg: dict, defaults: dict, environ) -> tuple[dict, list[
     env_totp = any(environ.get(name, "").strip() for key in _TOTP_SOURCE_KEYS for name in SOURCES[key][1])
     yaml_totp = any(defaults.get(key) for key in _TOTP_SOURCE_KEYS)
     totp_used = mfa_type == "totp" or (declared is None and (yaml_totp or "WSCAN_MFA_TYPE" not in environ))
+    # 秘密を外部の TOTP プロバイダ（MCP）が持つ構成も、サーバーの秘密として扱う。
+    external_totp = mfa_type == "totp" and bool(str(environ.get("WSCAN_MFA_TOTP_ARGS", "")).strip())
     withheld = [
         key for key in _SERVE_SECRET_FALLBACK_KEYS
         if key not in _TOTP_SOURCE_KEYS and (key != "mfa_email_imap_password" or mfa_type == "email")
         and _is_blank_secret(key, resolved.get(key))
         and defaults.get(_SERVE_SECRET_CONFIG_KEYS.get(key, key)) not in ("", None)
     ]
-    if (totp_used and (env_totp or yaml_totp) and not any(resolved.get(k) for k in _TOTP_SOURCE_KEYS)
+    if (totp_used and (env_totp or yaml_totp or external_totp) and not any(resolved.get(k) for k in _TOTP_SOURCE_KEYS)
             and not _secret_destination_matches("mfa_totp", resolved, defaults)):
         withheld.append("mfa_totp")
-        if env_totp:
+        if env_totp or external_totp:
             resolved["mfa_type"] = ""
     configured_mail, env_mail = mail_layers(defaults, environ)
     if mfa_type == "email" and env_mail.get("password") and not resolved.get("mfa_email_imap_password"):
