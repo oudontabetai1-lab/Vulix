@@ -54,9 +54,13 @@ def _values(head: list[bytes], name: bytes) -> list[bytes]:
     return out
 
 
+def _without(lines: list[bytes], name: bytes) -> list[bytes]:
+    return [line for line in lines if line.partition(b":")[0].strip().lower() != name]
+
+
 def _with_proxy_auth(head: list[bytes], auth: bytes) -> bytes:
     """ブラウザの ``Proxy-Authorization`` を除き、上流のものに差し替える。他は受けたまま。"""
-    kept = [line for line in head[1:-1] if line.partition(b":")[0].strip().lower() != _PROXY_AUTH]
+    kept = _without(head[1:-1], _PROXY_AUTH)
     return b"".join([head[0], *kept, b"Proxy-Authorization: " + auth + b"\r\n", head[-1]])
 
 
@@ -173,14 +177,14 @@ class ProxyRelay:
         if self._on_error:
             self._on_error(f"proxy_error:{code}")
 
-    def _rejected(self, head: list[bytes]) -> None:
+    def _rejected(self, head: list[bytes], source: str = "上流 proxy") -> None:
         schemes = {value.split(None, 1)[0].lower() for value in _values(head, b"proxy-authenticate") if value}
         if schemes and b"basic" not in schemes:
             self._report("auth_scheme_unsupported",
-                         "上流 proxy が Basic 以外の認証を要求しています。対応しているのは Basic だけです。")
+                         f"{source}が 407 を返し、Basic 以外の認証を要求しました。対応しているのは Basic だけです。")
         else:
             self._report("auth_rejected",
-                         "上流 proxy が認証を拒否しました（407）。ユーザー名とパスワードを確認してください。")
+                         f"{source}が 407 を返しました。proxy のユーザー名とパスワードを確認してください。")
 
     async def _open_upstream(self):
         try:
@@ -249,13 +253,14 @@ class ProxyRelay:
             head = await _read_head(reader)
 
     async def _responses(self, up_reader, writer, methods) -> None:
-        """応答は受けたまま返す。区切りを追うのは上流の 407 を見分けるため。"""
+        """応答は受けたまま返す。区切りを追うのは 407 を見分けるため。"""
         while head := await _read_head(up_reader):
             parts = head[0].split(None, 2)
             status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
-            if status == 407:
-                self._rejected(head)
-                return
+            if status == 407 and _values(head, b"proxy-authenticate"):
+                # 平文 HTTP の 407 は対象も返せる。認証を促す行だけ外し、応答は最後まで通す。
+                self._rejected(head, "上流 proxy（または対象）")
+                head = _without(head, b"proxy-authenticate")
             await _send(writer, b"".join(head))
             # ponytail: 平文 HTTP の Upgrade は中継しない（ブラウザの WebSocket は CONNECT を使う）。
             if status == 101:

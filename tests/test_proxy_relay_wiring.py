@@ -1,0 +1,128 @@
+"""中継の配線と、要求・応答の区切りごとの判断。待ち受けもブラウザも起動しない。"""
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from types import SimpleNamespace
+
+import pytest
+
+from wscan.browser import BrowserManager
+from wscan.engine import ScanEngine
+from wscan.proxy_relay import ProxyRelay
+from wscan.tls_config import TLSConfig
+
+PROXY = "http://real-user:real-pass@127.0.0.1:9"
+ORIGIN = "http://wiring.test/"
+
+
+class Sink:
+    def __init__(self):
+        self.data = b""
+
+    def write(self, data):
+        self.data += data
+
+    async def drain(self):
+        pass
+
+
+def _reader(data: bytes):
+    reader = asyncio.StreamReader()
+    reader.feed_data(data)
+    reader.feed_eof()
+    return reader
+
+
+@pytest.mark.parametrize("error", [RuntimeError("launch failed"), asyncio.CancelledError()])
+def test_launch_gets_only_the_relay_which_is_closed_when_it_fails(monkeypatch, error):
+    started, launched, closed = [], [], []
+
+    async def close():
+        closed.append(True)
+
+    async def start_relay(proxy, *, ca_cert="", on_error=None):
+        started.append((proxy, ca_cert, on_error))
+        return SimpleNamespace(url="http://once-user:once-pass@127.0.0.1:2", close=close)
+
+    async def launch(**kwargs):
+        launched.append(kwargs)
+        raise error
+
+    async def start_playwright():
+        return SimpleNamespace(chromium=SimpleNamespace(launch=launch))
+
+    monkeypatch.setattr("wscan.browser.start_proxy_relay", start_relay)
+    monkeypatch.setattr("wscan.browser.async_playwright", lambda: SimpleNamespace(start=start_playwright))
+    manager = BrowserManager(proxy=PROXY, tls_config=TLSConfig(ca_cert="lab-ca.pem"))
+    notes = []
+    manager.on_proxy_error = notes.append
+    with pytest.raises(type(error)):
+        asyncio.run(manager.init())
+    assert started == [(manager.proxy, "lab-ca.pem", notes.append)]
+    assert launched[0]["proxy"] == {
+        "server": "http://127.0.0.1:2", "username": "once-user", "password": "once-pass"}
+    assert "real-pass" not in str(launched)
+    assert closed == [True] and manager._proxy_relay is None
+
+
+def test_engine_records_relay_errors_as_scan_notes(tmp_path):
+    engine = ScanEngine(url=ORIGIN, checks=["xss"], output_dir=str(tmp_path), llm_provider="none")
+    engine.browser.on_proxy_error("proxy_error:auth_rejected")
+    assert "proxy_error:auth_rejected" in engine.wave_errors
+
+
+def test_sqli_verification_browser_gets_the_ca_and_the_note_callback(tmp_path, monkeypatch):
+    # target_url を持たない context では、TLS の設定を渡しても中身が変わらない。
+    tls = TLSConfig(ca_cert="lab-ca.pem", client_cert="c.pem", client_key="k.pem", verify_tls=True)
+    assert BrowserManager(tls_config=tls)._context_options() == BrowserManager()._context_options()
+
+    engine = ScanEngine(url=ORIGIN, checks=["sqli"], output_dir=str(tmp_path), llm_provider="none")
+    scanner = engine.scanners["sqli"]
+    built = []
+
+    class Fake:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            built.append(self)
+
+        async def init(self):
+            raise RuntimeError("no browser here")
+
+    monkeypatch.setattr("wscan.browser.BrowserManager", Fake)
+    # 並列ワーカーは通知先を持たないので、親のものを使う。
+    scanner.browser = SimpleNamespace(_real=engine.browser, tls_config=tls, proxy=PROXY)
+    assert asyncio.run(scanner._verify_auth_bypass_fresh_context(None)) is None
+    assert built[0].kwargs["tls_config"] is tls
+    assert built[0].on_proxy_error == engine.browser.on_proxy_error
+
+
+def test_later_requests_on_a_connection_must_authenticate_too():
+    async def run():
+        relay = ProxyRelay(PROXY)
+        first = [b"GET http://t.test/first HTTP/1.1\r\n",
+                 f"Proxy-Authorization: Basic {relay._token}\r\n".encode(), b"\r\n"]
+        upstream = Sink()
+        await relay._requests(_reader(b"GET http://t.test/second HTTP/1.1\r\n\r\n"), Sink(),
+                              upstream, first, deque())
+        assert b"/first" in upstream.data and b"/second" not in upstream.data
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("challenge, notes", [
+    (b'Proxy-Authenticate: Basic realm="t"\r\n', ["proxy_error:auth_rejected"]),
+    (b'proxy-authenticate: Digest realm="t"\r\n', ["proxy_error:auth_scheme_unsupported"]),
+    (b"", []),
+])
+def test_plain_http_407_is_forwarded_without_the_proxy_challenge(challenge, notes):
+    head, rest = b"HTTP/1.1 407 X\r\n", b"Content-Length: 4\r\n\r\nbodyHTTP/1.1 200 X\r\nContent-Length: 2\r\n\r\nok"
+
+    async def run():
+        seen, writer = [], Sink()
+        relay = ProxyRelay(PROXY, on_error=seen.append)
+        await relay._responses(_reader(head + challenge + rest), writer, deque([b"GET", b"GET"]))
+        assert writer.data == head + rest
+        assert seen == notes
+
+    asyncio.run(run())

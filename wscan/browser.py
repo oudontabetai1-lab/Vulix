@@ -966,6 +966,17 @@ class BrowserManager:
 
     async def init(self):
         """Launch browser and create page."""
+        try:
+            await self._init()
+        except BaseException:
+            # 起動の失敗や中止で、中継の待ち受けを残さない。
+            relay = getattr(self, "_proxy_relay", None)
+            if relay:
+                self._proxy_relay = None
+                await relay.close()
+            raise
+
+    async def _init(self):
         if self.extra_headers and not self.header_scope_enforce:
             await self._warn_header_scope_disabled()
         self._playwright = await async_playwright().start()
@@ -3043,7 +3054,7 @@ class BrowserManager:
                         out.push({
                             url: clean,
                             text: text.slice(0, 4000),
-                            raw: (el.textContent || '').replace(/\\s+/g, ' ').trim(),
+                            raw: (el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 4000),
                             selector: selectorFor(el),
                             rect: { x: Math.round(r.left), y: Math.round(r.top),
                                     w: Math.round(r.width), h: Math.round(r.height) },

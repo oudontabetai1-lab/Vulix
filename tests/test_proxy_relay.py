@@ -10,8 +10,8 @@ import ssl
 
 import pytest
 
-from wscan import proxy_relay
-from wscan.proxy_relay import ProxyRelay, start_proxy_relay
+from wscan import output_masks, url_scope
+from wscan.proxy_relay import start_proxy_relay
 
 USER, PASSWORD = "px-user-7f3a", "px-pass-9c1e"
 TOKEN = base64.b64encode(f"{USER}:{PASSWORD}".encode()).decode()
@@ -80,6 +80,9 @@ class Lab:
                                        'WWW-Authenticate: Digest realm="t", nonce="n", qop="auth"'))
             elif path.startswith("/own") and auth != "Basic " + base64.b64encode(b"tu:tp").decode():
                 writer.write(_response(401, b"401", 'WWW-Authenticate: Basic realm="own"'))
+            elif path == "/target407":
+                writer.write(_response(407, b"<script>window.ran = 1</script>",
+                                       'Proxy-Authenticate: Basic realm="t"'))
             elif path == "/chunked":
                 writer.write(b"HTTP/1.1 200 X\r\nTransfer-Encoding: chunked\r\n\r\n"
                              b"5\r\nhello\r\n0\r\nX-Trailer: 1\r\n\r\n")
@@ -224,6 +227,20 @@ def test_relay_only_for_authenticated_http_proxies():
     asyncio.run(run())
 
 
+def test_relay_registers_its_random_credentials_for_redaction():
+    async def run():
+        with output_masks.scope({}):
+            relay = await start_proxy_relay("http://u:p@127.0.0.1:8080")
+            try:
+                for value in (relay.username, relay.password, relay._token):
+                    assert value not in url_scope.redact_secret_values(f"echoed {value}")
+                assert relay.password not in output_masks.mask(f"see {relay.url}")
+            finally:
+                await relay.close()
+
+    asyncio.run(run())
+
+
 def test_relay_rejects_other_clients_before_contacting_upstream():
     async def run():
         async with Lab() as lab:
@@ -316,15 +333,19 @@ def test_relay_passes_chunked_responses_tunnels_and_truncation():
     ('Digest realm="p", nonce="n"', "auth_scheme_unsupported"),
     ("NTLM", "auth_scheme_unsupported"),
 ])
-def test_upstream_407_is_reported_and_not_shown_to_the_browser(challenge, code, capsys):
+def test_upstream_407_is_reported_and_its_challenge_is_not_shown_to_the_browser(challenge, code, capsys):
     async def run():
         async with Lab(challenge=challenge) as lab:
             notes = []
             relay = await start_proxy_relay(
                 f"http://{USER}:wrong-pass-value@127.0.0.1:{lab.proxy_port}", on_error=notes.append)
             try:
-                for line in (f"GET http://127.0.0.1:{lab.http}/ HTTP/1.1", "CONNECT 127.0.0.1:1 HTTP/1.1"):
-                    assert await _ask(relay, f"{line}\r\n{_auth(relay)}\r\n".encode()) == b""
+                plain = await _ask(
+                    relay, f"GET http://127.0.0.1:{lab.http}/ HTTP/1.1\r\n{_auth(relay)}\r\n".encode())
+                assert plain.startswith(b"HTTP/1.1 407") and plain.endswith(b"407")
+                assert b"proxy-authenticate" not in plain.lower()
+                assert await _ask(
+                    relay, f"CONNECT 127.0.0.1:1 HTTP/1.1\r\n{_auth(relay)}\r\n".encode()) == b""
             finally:
                 await relay.close()
             assert notes == [f"proxy_error:{code}"]
@@ -402,6 +423,8 @@ def test_browser_never_sends_proxy_credentials_to_targets(tmp_path):
             browser = BrowserManager(
                 headless=True, timeout=10, proxy=lab.proxy, target_url=http,
                 extra_headers={"X-Target-Key": "configured"}, header_scope_enforce=False)
+            notes = []
+            browser.on_proxy_error = notes.append
             await browser.init()
             try:
                 assert PASSWORD not in browser._browser_proxy
@@ -415,6 +438,11 @@ def test_browser_never_sends_proxy_credentials_to_targets(tmp_path):
                     await browser.create_session_for_account(
                         "account", "account-pass", base + "/login")
                 await worker.close()
+                # 対象自身の 407（平文 HTTP）は、画面も script も今どおり動く。
+                assert notes == []
+                assert (await browser.page.goto(http + "/target407")).status == 407
+                assert await browser.page.evaluate("window.ran") == 1
+                assert notes == ["proxy_error:auth_rejected"]
             finally:
                 await browser.close()
             assert browser._proxy_relay is None
