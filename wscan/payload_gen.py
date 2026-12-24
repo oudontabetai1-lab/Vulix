@@ -225,7 +225,7 @@ class PayloadGenerator:
         self._openai_api_key = (
             self._connection_api_keys.get(_default_conn.id)
             if _default_conn is not None and _default_conn.provider == "openai"
-            else llm_endpoint.resolve_api_key(provider)
+            else llm_endpoint.resolve_api_key(provider, self._openai_base_url)
         )
         # ``openai_compatible``（tsuzumi2 等の外部 OpenAI 互換）は内部的には
         # ``openai`` と同じ経路で処理する。

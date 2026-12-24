@@ -8,6 +8,9 @@ from fastapi.testclient import TestClient
 
 import main
 import wscan.monitor as monitor_mod
+from wscan import llm_endpoint, llm_privacy
+from wscan.llm_agent_browser import _build_llm
+from wscan.payload_gen import PayloadGenerator
 from tests.test_scan_engine_arguments import TARGET, _isolate, _serve
 from wscan.mfa import imap_destination, mail_test_target, merge_saved_mail
 
@@ -250,6 +253,8 @@ def test_mail_settings_save_test_delete_without_exposing_the_password(mail_clien
 @pytest.mark.parametrize("request_,expected", [
     ({}, ("imap.saved", "dummy-saved-pass")),
     ({"mfa_email_imap_host": "other.example"}, ("other.example", "")),
+    # 画面で保存したメールは、設定ファイルに対象が無くても使う。
+    ({"mfa_type": "email"}, ("imap.saved", "dummy-saved-pass")),
 ])
 def test_saved_mail_reaches_the_engine_through_serve(tmp_path, monkeypatch, request_, expected):
     captured = _isolate(monkeypatch, tmp_path)
@@ -264,6 +269,8 @@ def test_saved_mail_reaches_the_engine_through_serve(tmp_path, monkeypatch, requ
     asyncio.run(asyncio.wait_for(scenario(), 30))
     imap = captured[0]["mfa_email_imap"]
     assert (imap["host"], imap["password"]) == expected
+    if request_.get("mfa_type"):
+        assert captured[0]["mfa_type"] == "email"
     assert "dummy-saved-pass" not in (tmp_path / "scan_config.json").read_text()
 
 
@@ -313,7 +320,9 @@ def test_secrets_written_by_the_request_are_not_judged():
      ["mfa_totp"]),
     ({"url": "https://app.example/"}, {"WSCAN_TOTP_SECRET": "DUMMY"}, None, []),
     ({"url": "https://other.example/", "mfa_type": ""}, {"WSCAN_TOTP_SECRET": "DUMMY"}, "", []),
-    ({"url": "https://other.example/"}, {"WSCAN_TOTP_SECRET": "DUMMY", "WSCAN_MFA_TYPE": "email"}, None, []),
+    # メール MFA（登録アカウント）も設定した対象にだけ使う。環境変数の TOTP は関係しない。
+    ({"url": "https://other.example/"}, {"WSCAN_TOTP_SECRET": "DUMMY", "WSCAN_MFA_TYPE": "email"}, "",
+     ["mfa_email"]),
     ({"url": "https://other.example/", "mfa_totp_secret": "TYPED"}, {"WSCAN_TOTP_SECRET": "DUMMY"}, None, []),
 ])
 def test_environment_totp_is_not_used_for_another_target(request_, env, mfa_type, keys):
@@ -337,7 +346,8 @@ MAIL_ENV = {"WSCAN_MFA_TYPE": "email", "WSCAN_MFA_EMAIL_PASSWORD": "dummy-env",
     ({"mfa_email_imap_host": "other.example", "mfa_email_imap_password": "dummy-typed"}, MAIL_ENV, True),
 ])
 def test_environment_mail_password_is_not_used_for_another_server(request_, env, used):
-    resolved, withheld = main.bind_server_secrets(request_, {}, env)
+    target = "https://app.example/"  # 検査の対象は設定どおり。見るのは IMAP の接続先だけ。
+    resolved, withheld = main.bind_server_secrets({"url": target, **request_}, {"login_url": target}, env)
     assert (resolved.get("mfa_type") is None) == used
     assert [n["key"] for n in withheld] == ([] if used else ["mfa_email_imap_password"])
 
@@ -417,3 +427,120 @@ def test_a_blank_looking_totp_input_counts_as_unspecified(key):
         {"WSCAN_TOTP_SECRET": "DUMMY"})
     assert resolved[key] == "" and resolved["mfa_type"] == ""
     assert [n["key"] for n in withheld] == ["mfa_totp"]
+
+
+# ── MFA メールのコードの入力先（パスワードを出した層で決める） ──
+
+ENV_PASSWORD = {"WSCAN_MFA_EMAIL_PASSWORD": "dummy-env"}
+ENV_MAILBOX = {**ENV_PASSWORD, "WSCAN_MFA_EMAIL_IMAP_HOST": "imap.env",
+               "WSCAN_MFA_EMAIL_ADDRESS": "box@mail.example"}
+YAML_MAILBOX = {"mfa_email_imap_host": "imap.yaml", "mfa_email_address": "box@mail.example",
+                "mfa_email_imap_password": "dummy-yaml"}
+
+
+@pytest.mark.parametrize("request_,yaml_,env,saved,users_mail", [
+    # 利用者のメール（画面の保存値・要求の指定）は、指定した対象でそのまま使う。
+    ({}, {}, {}, MAIL, True),
+    ({"mfa_email_imap_host": "imap.own", "mfa_email_imap_password": "dummy-typed"}, {}, {}, {}, True),
+    # サーバーのメール（env・設定ファイル・登録アカウント）は、設定した対象にだけ使う。
+    ({}, {}, ENV_MAILBOX, {}, False),
+    ({}, YAML_MAILBOX, {}, {}, False),
+    ({"mfa_email_account": "registered"}, {}, {}, MAIL, False),
+    # 接続先が無ければ要求のパスワードは使われず、登録アカウントが読まれる。
+    ({"mfa_email_account": "registered", "mfa_email_imap_password": "dummy-typed"}, {}, {}, {}, False),
+    # env / 設定ファイルのパスワードに保存値の接続先を組み合わせても、サーバー側の扱い。
+    ({}, {}, ENV_PASSWORD, MAIL, False),
+    ({}, {"mfa_email_imap_password": "dummy-yaml"}, {}, MAIL, False),
+])
+def test_server_mail_codes_are_typed_only_into_configured_targets(request_, yaml_, env, saved, users_mail):
+    defaults = {"login_url": "https://app.example/", **yaml_}
+    for url, kept in (("https://other.example/", users_mail), ("https://app.example/", True)):
+        resolved, withheld = main.bind_server_secrets(
+            {"url": url, "mfa_type": "email", **request_}, defaults, env, saved)
+        assert resolved["mfa_type"] == ("email" if kept else "")
+        assert ("mfa_email" in [n["key"] for n in withheld]) is (not kept)
+        assert "dummy" not in json.dumps(withheld)
+
+
+# ── 環境変数の LLM API キーの送信先 ──
+
+CONFIGURED = "http://127.0.0.1:9/v1"
+ELSEWHERE = "http://127.0.0.1:10/v1"
+
+
+@pytest.fixture
+def env_key(monkeypatch):
+    for name in ("WSCAN_LLM_BASE_URL", "OPENAI_BASE_URL", "OPENAI_API_KEY", "WSCAN_LLM_SEND_POLICY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("WSCAN_LLM_API_KEY", "dummy-key")
+    monkeypatch.setattr(llm_endpoint, "serve_base_url", CONFIGURED)
+
+
+@pytest.mark.parametrize("provider,base,configured,env,allowed", [
+    ("openai_compatible", CONFIGURED, CONFIGURED, {}, True),
+    ("openai_compatible", CONFIGURED + "/chat/completions", CONFIGURED, {}, True),
+    ("openai_compatible", ELSEWHERE, CONFIGURED, {}, False),
+    ("openai_compatible", ELSEWHERE, CONFIGURED, {"WSCAN_LLM_BASE_URL": ELSEWHERE}, True),
+    ("openai_compatible", ELSEWHERE, "", {"OPENAI_BASE_URL": ELSEWHERE}, True),
+    ("openai_compatible", ELSEWHERE, "", {}, False),
+    ("openai_compatible", llm_endpoint.DEFAULT_OPENAI_BASE, "", {}, True),
+    ("openai_compatible", llm_endpoint.DEFAULT_OPENAI_BASE, CONFIGURED, {}, False),
+    ("openai", llm_endpoint.DEFAULT_OPENAI_BASE, CONFIGURED, {}, True),
+    ("openai", ELSEWHERE, "", {}, False),
+])
+def test_key_destination(provider, base, configured, env, allowed):
+    assert llm_endpoint.key_destination_allowed(provider, base, configured, env) is allowed
+
+
+@pytest.mark.parametrize("base,key", [(CONFIGURED, "dummy-key"), (ELSEWHERE, llm_endpoint.NO_API_KEY)])
+def test_serve_attaches_the_env_key_only_to_configured_base_urls(env_key, base, key):
+    # 通常・Hybrid の Phase 2・定期実行・triage はすべて PayloadGenerator を通る。
+    assert PayloadGenerator(provider="openai_compatible", openai_base_url=base).openai_api_key == key
+    # Agent と Hybrid の Phase 1。
+    llm = _build_llm("openai_compatible", "dummy-model", base_url=base)
+    assert llm.api_key == key
+
+
+def test_config_file_connections_and_the_cli_keep_the_env_key(env_key, monkeypatch):
+    connection = {"id": "other", "provider": "openai_compatible", "base_url": ELSEWHERE}
+    pg = PayloadGenerator(provider="openai_compatible", openai_base_url=CONFIGURED,
+                          llm_connections=[connection], role_connections={"planner": "other"})
+    with pg.use_role("planner"):
+        assert (pg.openai_base_url, pg.openai_api_key) == (ELSEWHERE, "dummy-key")
+    monkeypatch.setattr(llm_endpoint, "serve_base_url", None)
+    assert PayloadGenerator(provider="openai_compatible", openai_base_url=ELSEWHERE).openai_api_key == "dummy-key"
+
+
+def test_official_providers_have_fixed_destinations(env_key, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy-key")
+    assert PayloadGenerator(provider="openai").openai_api_key == "dummy-key"
+    assert PayloadGenerator(provider="openai", openai_base_url=ELSEWHERE).openai_api_key == llm_endpoint.NO_API_KEY
+    for provider in ("claude", "gemini"):
+        assert ELSEWHERE not in llm_privacy.resolve_provider_endpoint(provider, openai_base_url=ELSEWHERE)
+
+
+def test_requests_cannot_define_llm_connections_and_are_told_about_the_key(tmp_path, monkeypatch):
+    captured = _isolate(monkeypatch, tmp_path)
+    monkeypatch.setenv("WSCAN_LLM_API_KEY", "dummy-key")
+    main._CFG["openai_base_url"] = CONFIGURED
+    connection = {"id": "default", "provider": "openai_compatible", "base_url": ELSEWHERE,
+                  "api_key_env": "DUMMY_KEY_ENV"}
+    request_ = {"url": TARGET, "llm": "openai_compatible", "openai_base_url": ELSEWHERE,
+                "connections": [connection], "llm_connections": [connection],
+                "role_connections": {"planner": "default"}, "llm_fallback": {"fallback_connections": ["default"]}}
+    seen = []
+
+    async def scenario():
+        async with _serve(monkeypatch) as client:
+            seen.append(llm_endpoint.serve_base_url)
+            started = (await client.post("/api/v1/scan", json={"config": request_})).json()
+            while not captured:
+                await asyncio.sleep(0.05)
+            return started
+
+    started = asyncio.run(asyncio.wait_for(scenario(), 30))
+    assert [n["key"] for n in started["warnings"] if n["key"] == "llm_api_key"] == ["llm_api_key"]
+    assert "dummy-key" not in json.dumps(started)
+    for key in ("llm_connections", "role_connections", "llm_fallback"):
+        assert captured[0].get(key) == main._CFG.get(key)
+    assert seen == [CONFIGURED] and llm_endpoint.serve_base_url is None

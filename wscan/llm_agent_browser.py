@@ -1044,7 +1044,8 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
         from browser_use.llm import ChatOpenAI
         import openai
         from . import llm_endpoint
-        api_key = api_key_override or llm_endpoint.resolve_api_key(provider)
+        api_key = api_key_override or llm_endpoint.resolve_api_key(
+            provider, llm_endpoint.resolve_instance_base(provider, base_url))
         if not api_key:
             raise RuntimeError(
                 "API キーが設定されていません（WSCAN_LLM_API_KEY または OPENAI_API_KEY）。"
@@ -2584,7 +2585,9 @@ class AgentBrowserScanner:
         )
         key = (
             os.environ.get("ANTHROPIC_API_KEY") if self.llm_provider == "claude"
-            else llm_endpoint.resolve_api_key(self.llm_provider)
+            else llm_endpoint.resolve_api_key(
+                self.llm_provider,
+                llm_endpoint.resolve_instance_base(self.llm_provider, self.llm_base_url))
         )
         reason = await _agent_llm_problem(
             self.llm_provider, self.llm_base_url, self.ollama_url, key, policy, self.llm_timeout_seconds,

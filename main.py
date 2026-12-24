@@ -805,17 +805,23 @@ def apply_config_secret_fallback(cfg: dict, config_defaults: dict) -> dict:
     return resolved
 
 
+_WITHHELD_LLM_KEY_REASON = (
+    "LLM の送信先が設定ファイル（llm.openai_base_url）と環境変数 WSCAN_LLM_BASE_URL / OPENAI_BASE_URL の"
+    "どちらとも違うため、サーバーの API キーは付けずに送ります。キーが要る場合は、このどちらかに送信先を書いてください。"
+)
 _WITHHELD_REASON = (
     "送り先か通信の扱い（proxy・CA・TLS 検証・認証ヘッダーの対象限定）が設定ファイルの指定と違うため、"
     "サーバーに設定した値は使いません。"
     "使うには {fix} に送り先を書いてください。")
 
 
-def bind_server_secrets(cfg: dict, defaults: dict, environ) -> tuple[dict, list[dict]]:
+def bind_server_secrets(cfg: dict, defaults: dict, environ, saved=None) -> tuple[dict, list[dict]]:
     """serve の要求へサーバーの秘密を補い、送り先が違って使わない項目を [{key, reason}] で返す（純粋関数）。
 
     環境変数の TOTP と IMAP パスワードは engine が直接読むので、使わないときは MFA を無効にする。
     """
+    from wscan import llm_endpoint
+
     resolved = apply_config_secret_fallback(cfg, defaults)
     # engine と同じ決め方: 要求の指定が無ければ env、TOTP の値があれば env の指定が無い限り TOTP。
     declared = resolved.get("mfa_type")
@@ -846,9 +852,28 @@ def bind_server_secrets(cfg: dict, defaults: dict, environ) -> tuple[dict, list[
             if "mfa_email_imap_password" not in withheld:
                 withheld.append("mfa_email_imap_password")
             resolved["mfa_type"] = ""
-    return resolved, [{"key": key, "reason": _WITHHELD_REASON.format(
-        fix="auth.mfa_email_imap_host などメールの接続先の項目" if key == "mfa_email_imap_password"
-        else "scan.target_urls か auth.login_url")} for key in withheld]
+    if mfa_type == "email":
+        # 受け取ったコードはログイン先へ入力される。パスワードを出した層で決める：
+        # 要求と画面の保存値は利用者のメール、設定ファイル・env・MCP 側の登録アカウントはサーバーのメール。
+        merged = merge_saved_mail(resolved, defaults, environ, saved or {})
+        has_host = merged.get("mfa_email_imap_host") or configured_mail.get("host") or env_mail.get("host")
+        server_password = env_mail.get("password") or configured_mail.get("password")
+        users_mail = has_host and (str(cfg.get("mfa_email_imap_password") or "").strip() or (
+            not server_password and merged.get("mfa_email_imap_password")))
+        if not users_mail and not _secret_destination_matches("mfa_email", resolved, defaults):
+            withheld.append("mfa_email")
+            resolved["mfa_type"] = ""
+    # 要求が設定外の送信先を選んだ検査には、環境変数の API キーを付けない（llm_endpoint.resolve_api_key）。
+    base = str(cfg.get("openai_base_url") or "").strip()
+    if (base and llm_endpoint.OPENAI_COMPATIBLE in (cfg.get("llm"), cfg.get("hybrid_llm"))
+            and any(environ.get(n, "").strip() for n in (llm_endpoint.ENV_API_KEY, "OPENAI_API_KEY"))
+            and not llm_endpoint.key_destination_allowed(
+                llm_endpoint.OPENAI_COMPATIBLE, base, defaults.get("openai_base_url"), environ)):
+        withheld.append("llm_api_key")
+    fixes = {"mfa_email_imap_password": "auth.mfa_email_imap_host などメールの接続先の項目"}
+    return resolved, [{"key": key, "reason": _WITHHELD_LLM_KEY_REASON if key == "llm_api_key" else
+                       _WITHHELD_REASON.format(fix=fixes.get(key, "scan.target_urls か auth.login_url"))}
+                      for key in withheld]
 
 
 def _coerce_headers(value) -> dict:
@@ -3861,7 +3886,10 @@ async def run_serve(args):
     monitor.bind_host = host
     monitor.operator_paths = _operator_paths(_CFG)
     monitor.risk_baseline = _CFG
-    monitor.secret_binder = lambda request: bind_server_secrets(request, _CFG, os.environ)
+    from wscan import llm_endpoint
+    llm_endpoint.serve_base_url = str(_CFG.get("openai_base_url") or "")
+    monitor.secret_binder = lambda request: bind_server_secrets(
+        request, _CFG, os.environ, monitor.saved_mail())
     # ポータルで未保存の通知設定は config の notifications を使う。
     monitor.notify_defaults = {
         "webhook_url": _CFG.get("notify_webhook", ""),
@@ -4636,7 +4664,8 @@ async def run_serve(args):
             monitor.pending_interactive = None
             monitor.url_masks = ()
             cfg = monitor.scan_request_data or {}
-            cfg, monitor.withheld = bind_server_secrets(cfg, _CFG, os.environ)
+            cfg, monitor.withheld = bind_server_secrets(
+                cfg, _CFG, os.environ, monitor.saved_mail())
             for notice in monitor.withheld:
                 message = f"認証情報を使わずに検査します: {notice['key']}。{notice['reason']}"
                 console.print(f"[yellow]{message}[/yellow]", highlight=False)
@@ -4738,6 +4767,7 @@ async def run_serve(args):
                 pass
         from wscan.sasori_provider import cleanup_active_providers_sync
         cleanup_active_providers_sync()
+        llm_endpoint.serve_base_url = None
 
 
 async def run_triage(args):

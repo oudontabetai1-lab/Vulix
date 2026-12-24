@@ -337,11 +337,13 @@ def test_auto_config_takes_connections_from_the_server_only(monkeypatch):
     ("http://127.0.0.1:10/v1", False),
 ])
 def test_auto_config_sends_the_env_api_key_to_the_server_base_url_only(monkeypatch, sent, keeps_key):
+    from wscan import llm_endpoint
+
     monkeypatch.setenv("WSCAN_LLM_API_KEY", "dummy-key")
     server = {"provider": "openai_compatible", "openai_base_url": "http://127.0.0.1:9/v1"}
     gen = _capture_auto_config(monkeypatch, server,
                                {"provider": "openai_compatible", "openai_base_url": sent})
-    assert gen.openai_api_key == ("dummy-key" if keeps_key else None)
+    assert gen.openai_api_key == ("dummy-key" if keeps_key else llm_endpoint.NO_API_KEY)
     # 本文に指定が無くても、書き換わった llm_cfg の送信先は使わない。
     gen = _capture_auto_config(monkeypatch, server, {}, {**server, "openai_base_url": sent})
     assert gen.openai_base_url == "http://127.0.0.1:9/v1" and gen.openai_api_key == "dummy-key"

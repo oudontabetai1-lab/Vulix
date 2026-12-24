@@ -40,6 +40,11 @@ ENV_BASE_URL = "WSCAN_LLM_BASE_URL"
 ENV_API_KEY = "WSCAN_LLM_API_KEY"
 ENV_MODEL = "WSCAN_LLM_MODEL"
 
+#: キーを付けない送信先へ渡す、中身の無い値（キーの要らない互換サーバーはそのまま動く）。
+NO_API_KEY = "no-api-key"
+#: serve だけが設定ファイルの base URL を入れる。None は制限なし（CLI は利用者が送信先を直接指定する）。
+serve_base_url: str | None = None
+
 
 def canonical_provider(provider: str | None) -> str:
     """``openai_compatible`` を内部処理用に ``openai`` へ正規化する。"""
@@ -96,7 +101,17 @@ def resolve_instance_base(provider: str | None, explicit: str | None = None) -> 
     return DEFAULT_OPENAI_BASE
 
 
-def resolve_api_key(provider: str | None = None) -> str | None:
+def key_destination_allowed(provider: str | None, base_url: str, configured: str | None, environ) -> bool:
+    """環境変数の API キーを ``base_url`` へ付けてよいか。設定ファイルか env が指す送信先だけ（純粋関数）。"""
+    bases = [configured, environ.get(ENV_BASE_URL), environ.get("OPENAI_BASE_URL")]
+    bases = [str(value).strip() for value in bases if str(value or "").strip()]
+    # 公式 openai と、何も指定していない構成は、公式の宛先が正規の送信先。
+    if provider == "openai" or not bases:
+        bases.append(DEFAULT_OPENAI_BASE)
+    return models_url(base_url) in {models_url(value) for value in bases}
+
+
+def resolve_api_key(provider: str | None = None, base_url: str | None = None) -> str | None:
     """API キーを **プロバイダの意図に沿って** 解決する。
 
     - ``openai_compatible``: ``WSCAN_LLM_API_KEY`` 優先、``OPENAI_API_KEY`` フォールバック。
@@ -105,6 +120,7 @@ def resolve_api_key(provider: str | None = None) -> str | None:
     - その他 / ``None``（後方互換）: ``WSCAN_LLM_API_KEY`` > ``OPENAI_API_KEY``。
 
     公式/互換を区別するので、``canonical_provider`` で正規化する **前** の元プロバイダ名を渡すこと。
+    要求が送信先を選べる経路は ``base_url`` も渡す（serve では設定外の送信先に ``NO_API_KEY`` を返す）。
     """
     if provider == "openai":
         names: tuple[str, ...] = ("OPENAI_API_KEY",)
@@ -113,6 +129,9 @@ def resolve_api_key(provider: str | None = None) -> str | None:
     for name in names:
         value = os.environ.get(name)
         if value and value.strip():
+            if (base_url and serve_base_url is not None
+                    and not key_destination_allowed(provider, base_url, serve_base_url, os.environ)):
+                return NO_API_KEY
             return value.strip()
     return None
 

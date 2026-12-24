@@ -2043,11 +2043,12 @@ class MonitorServer:
 
                 gen = build_payload_generator_from_cfg(cfg, allow_none_provider=True)
                 # 環境変数の API キーは、設定ファイルが指す base URL にだけ付ける（接続テストと同じ）。
-                from wscan.llm_endpoint import resolve_instance_base
+                from wscan import llm_endpoint
                 provider = cfg.get("provider")
-                if resolve_instance_base(provider, cfg.get("openai_base_url")) != resolve_instance_base(
-                        provider, server_base):
-                    gen.openai_api_key = None
+                base = llm_endpoint.resolve_instance_base(provider, cfg.get("openai_base_url"))
+                if (gen.openai_api_key
+                        and not llm_endpoint.key_destination_allowed(provider, base, server_base, os.environ)):
+                    gen.openai_api_key = llm_endpoint.NO_API_KEY
                 result = await generate_from_description(gen, description)
                 if result is None:
                     return JSONResponse(
