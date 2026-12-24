@@ -1700,7 +1700,7 @@ class MonitorServer:
 
         @app.post("/api/v1/settings/mfa-email")
         async def api_set_mail_settings(request: Request):
-            from wscan.mfa import MAIL_KEYS, imap_destination
+            from wscan.mfa import MAIL_KEYS, imap_destination, own_mailbox_problems
 
             try:
                 body = await request.json()
@@ -1713,11 +1713,13 @@ class MonitorServer:
                 return JSONResponse({"error": "制御文字は使用できません。"}, status_code=400)
             values = {name: value if name == "password" else value.strip() for name, value in text.items()}
             values["ssl"] = body.get("ssl") is not False
-            port = values["port"]
-            if port and not (port.isascii() and port.isdigit() and 0 < int(port) <= 65535):
+            problems = own_mailbox_problems({MAIL_KEYS[name]: values[name] for name in ("address", "host", "port")})
+            if "mfa_email_imap_port" in problems:
                 return JSONResponse({"error": "port は 1 から 65535 の整数で指定してください。"}, status_code=400)
-            if not values["host"] or not (values["user"] or values["address"]):
-                return JSONResponse({"error": "host と、user か address は必須です。"}, status_code=400)
+            if problems:
+                return JSONResponse(
+                    {"error": "host と address（name@example.com の形）は必須です。user は空ならアドレスを使います。"},
+                    status_code=400)
             saved = self.saved_mail()
             if not values["password"] and saved.get("password"):
                 if imap_destination(values) != imap_destination(saved):

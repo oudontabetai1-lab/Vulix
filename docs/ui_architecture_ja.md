@@ -544,15 +544,16 @@ Vulix の UI は、当初 `templates/dashboard.html` という単一の大規模
    - `enable_tls_scan`: 明示指定がない（`None`）場合、既定値 `False` で上書きせず、`ScanEngine` が `checks` に `'tls_scan'` があるか、`features.tls_scan` に従って決めます。
    - `enable_component_intel`: 未指定（`None`）時は `checks` に `'outdated_components'` が含まれるか、`config/wscan.yaml` の `features.component_intel` に従います（`wscan/engine.py`）。
 4. **サーバー設定・通知設定 (`output/wscan_settings.json`)**:
-   ダッシュボードの Settings 画面で設定する Webhook 通知設定（`/api/v1/settings`）は、`config/wscan.yaml` ではなく `output/wscan_settings.json` にアトミックに永続化されます（`wscan/monitor.py` `_save_settings`）。スキャン完了時の通知送信には、この永続化された設定が使用されます（`_notify_settings`, `wscan/monitor.py`）。OOB と MFA メール（`/api/v1/settings/mfa-email`）のパスワードも同じファイルに平文（POSIX では 0600）で保存します。MFA メールは一番弱い層で、engine へ渡す前に `wscan/mfa.py` `merge_saved_mail` が指定の無い項目を補います。
+   ダッシュボードの Settings 画面で設定する Webhook 通知設定（`/api/v1/settings`）は、`config/wscan.yaml` ではなく `output/wscan_settings.json` にアトミックに永続化されます（`wscan/monitor.py` `_save_settings`）。スキャン完了時の通知送信には、この永続化された設定が使用されます（`_notify_settings`, `wscan/monitor.py`）。OOB と MFA メール（`/api/v1/settings/mfa-email`）のパスワードも同じファイルに平文（POSIX では 0600）で保存します。MFA メールは一番弱い層で、`bind_server_secrets` が `wscan/mfa.py` `merge_saved_mail` で指定の無い項目を補います。
 5. **サーバーの秘密の送り先 (`main.bind_server_secrets`)**:
    REST・WebSocket・定期実行の要求は serve のループでこの 1 か所を通り、通常・Agent・Hybrid の両段階が同じ値を受け取ります。
    - 設定ファイルの送り先は `auth.login_url`・`scan.target_urls`・`scan.access_urls` の scheme・ホスト・ポートです。要求の `url`・`login_url`・`target_urls`・`access_urls`・フローの遷移先がすべて含まれる場合だけ補います。送り先の指定が無ければ補いません。
    - proxy・CA の差し替えと TLS 検証の緩和（全秘密）、認証ヘッダの対象限定を外す指定（Bearer と追加ヘッダ）も、補わない理由です。
    - MFA メールのパスワードは接続先（ホスト・ポート・TLS・ユーザー）の一致で判定します。
    - engine が直接読む環境変数の TOTP / IMAP パスワードと外部 TOTP プロバイダは、使わない場合に `mfa_type` を `""` にします。指定された TOTP の入力は単独で使い、環境変数の値や外部プロバイダへ切り替えません（`MFAConfig.from_env`）。
-   - MFA メールのコードはログイン先へ入力されます。パスワードが設定ファイル・env にある場合と登録アカウントの場合は、上の送り先でなければ `mfa_type` を `""` にします。要求と画面の保存値のメールは、アドレス・ホスト・パスワードが engine へ渡る値に揃い、登録アカウント名と `WSCAN_MFA_EMAIL_SERVER_ENV` の指定が無い場合にそのまま使います（どちらの層かはパスワードの指定元で決めます）。
-   - 環境変数の LLM API キーは `llm_endpoint.resolve_api_key(provider, base_url)` が判定します。serve だけが `serve_base_url`（設定ファイルの base URL）を入れ、設定外の送信先には `NO_API_KEY` を返します。要求の送信先が入りうるのは暗黙の `default` 接続と Agent の主接続で、`llm.connections` に書いた接続は対象外です。
-   - 使わなかった項目名と直し方は、`/api/v1/scan/check` の `notices`、REST の `warnings`、`scan_warnings`、`/api/v1/scan/status` の `withheld_secrets`、コンソール、`wave_errors` に出します。
+   - MFA メールのコードはログイン先へ入力されます。要求がパスワードを指定するか画面の保存パスワードを使う場合は利用者のメールで、`mfa_own_mailbox` を立てて engine へ渡します（要求が送ってきた同名の値は捨てます）。engine は `MFAConfig.from_env` の `email_own` で、渡された値だけから組み立てます: アカウント名は実行ごとの専用の名前（一覧・本文の引数でも指定）、`email_server_env` は空、MCP の子プロセスへはアカウントと受信先の `MCP_EMAIL_SERVER_*` を引き継ぎません。アドレス・IMAP ホスト・ポートが欠けるか不正なら `mfa_type` を `""` にします（`own_mailbox_problems`。保存 API も同じ判定）。
+   - それ以外（パスワードが設定ファイル・env、または登録アカウント）はサーバーのメールで、上の送り先でなければ `mfa_type` を `""` にします。
+   - 環境変数の LLM API キーは `llm_endpoint.resolve_api_key(provider, base_url)` が判定します。serve だけが `serve_base_url`（設定ファイルの base URL）を入れ、設定外の送信先には `NO_API_KEY` を返します。知らせは要求の欄でなく `resolve_instance_base` が返す実際の送信先で判定します。要求の送信先が入りうるのは暗黙の `default` 接続と Agent の主接続で、`llm.connections` に書いた接続は対象外です。
+   - 使わなかった項目名と直し方は、`/api/v1/scan/check` の `notices`、REST の `warnings`、`scan_warnings`、`/api/v1/scan/status` の `withheld_secrets`、コンソール、`wave_errors`（通常・Agent・Hybrid の両段階）に出します。
 6. **危険な設定の確認 (`wscan/settings_schema.py` `RISKY` / `missing_confirmations`)**:
    画面は `/api/v1/scan/check`（保存は `check: true`）で確認事項を受け取り、取り消しなら送りません。REST・WebSocket・保存 API は受け付けて警告します。新しい危険な項目は `RISKY` に判定を 1 行足します。

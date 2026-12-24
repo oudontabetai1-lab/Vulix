@@ -425,6 +425,7 @@ NOT_PATH_KEYS = set("""
 adaptive_payloads checkpoint logged_in_marker ollama_url payload_evolution payload_mutation
 relogin_on_expiry sarif token_lifecycle_manager
 _client_nonce access_urls accounts accounts_configured action actor agent_experience_memory
+mfa_own_mailbox
 agent_grounding_tools agent_jit_context agent_mode agent_model agent_ollama_url
 agent_runtime_profile agent_vision alerts all allow_external_llm allow_state_changing_probes
 allowed_hours allowed_llm_endpoints assessment_id attached_items attack_plans auth_configured

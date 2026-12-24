@@ -431,7 +431,7 @@
     mailForm.className = 'ui-form';
     mailForm.setAttribute('onsubmit', 'return false;');
     const mailInputs = {};
-    [['address', 'mailAddress', 'メールアドレス', 'email'], ['host', 'mailHost', 'IMAP ホスト', 'text'],
+    [['address', 'mailAddress', 'メールアドレス（必須）', 'email'], ['host', 'mailHost', 'IMAP ホスト（必須）', 'text'],
       ['port', 'mailPort', 'ポート（空欄は自動）', 'text'], ['user', 'mailUser', 'ユーザー名（空欄はアドレス）', 'text'],
       ['password', 'mailPassword', 'パスワード', 'password'], ['ssl', 'mailSsl', 'TLS を使う', 'checkbox'],
     ].forEach(function (spec) {
@@ -1244,7 +1244,7 @@
         dom.mailInputs.password.placeholder = data.password_set ? '設定済み（変更時のみ入力）' : '';
         const sources = Object.entries(data.overridden || {})
           .map(([name, source]) => `${name}（${source === 'env' ? '環境変数' : '設定ファイル'}）`);
-        dom.mailNote.textContent = '保存値は、検査の画面・設定ファイル・環境変数に指定が無い項目にだけ使います。受け取ったコードは、その検査で指定したログイン先へ入力されます。パスワードはこのサーバーに平文（所有者だけが読める権限）で保存します。'
+        dom.mailNote.textContent = '保存値は、検査の画面・設定ファイル・環境変数に指定が無い項目にだけ使います。保存したパスワードを使う検査では、検査の画面で指定した項目以外はすべて保存値を使います。受け取ったコードは、その検査で指定したログイン先へ入力されます。パスワードはこのサーバーに平文（所有者だけが読める権限）で保存します。'
           + (sources.length ? ` 現在優先されている指定: ${sources.join(', ')}` : '');
       } catch (_) {
         dom.mailStatus.textContent = 'MFA メール設定を取得できません（利用不可）。';

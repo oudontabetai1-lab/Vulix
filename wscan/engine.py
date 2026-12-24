@@ -1572,6 +1572,8 @@ class ScanEngine:
             _mfa_overrides["email_imap_ssl"] = _imap["ssl"]
         if _imap.get("server_env"):
             _mfa_overrides["email_server_env"] = _imap["server_env"]
+        if _imap.get("own"):  # 利用者のメール（serve の判定）。env のメール指定を使わない
+            _mfa_overrides["email_own"] = True
         self._mfa_config = MFAConfig.from_env(overrides=_mfa_overrides)
         self._mfa_solver = MFASolver(self._mfa_config) if self._mfa_config.enabled else None
 

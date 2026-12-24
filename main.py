@@ -32,7 +32,9 @@ from wscan.settings_schema import (
     setting_sources,
 )
 from wscan.request_paths import REQUEST_PATH_FIELDS, RequestPathError  # noqa: E402
-from wscan.mfa import MAIL_KEYS, imap_destination, mail_layers, merge_saved_mail  # noqa: E402
+from wscan.mfa import (  # noqa: E402
+    MAIL_KEYS, imap_destination, mail_layers, merge_saved_mail, own_mailbox_problems,
+)
 
 # ──────────────────────────────────────────────────────────────────
 # Config file loader (config/wscan.yaml)
@@ -813,16 +815,28 @@ _WITHHELD_REASON = (
     "送り先か通信の扱い（proxy・CA・TLS 検証・認証ヘッダーの対象限定）が設定ファイルの指定と違うため、"
     "サーバーに設定した値は使いません。"
     "使うには {fix} に送り先を書いてください。")
+_WITHHELD_MAIL_HINT = (
+    "検査の画面のメール MFA 欄にメールアドレス・IMAP ホスト・パスワードを指定すると、そのメールはこの条件なしで使います。")
+_INCOMPLETE_MAIL_REASON = (
+    "パスワードを指定したメール（画面の保存値を含む）は利用者のメールとして使いますが、{items} が足りないか不正です。"
+    "登録アカウントなどには切り替えません。{fix}")
+_MAIL_ITEM_NAMES = {
+    "mfa_email_address": "メールアドレス（mfa_email_address、name@example.com の形）",
+    "mfa_email_imap_host": "IMAP ホスト（mfa_email_imap_host）",
+    "mfa_email_imap_port": "ポート（mfa_email_imap_port、1〜65535 か空欄）",
+}
 
 
 def bind_server_secrets(cfg: dict, defaults: dict, environ, saved=None) -> tuple[dict, list[dict]]:
-    """serve の要求へサーバーの秘密を補い、送り先が違って使わない項目を [{key, reason}] で返す（純粋関数）。
+    """serve の要求へサーバーの秘密と画面の保存メールを補い、使わない項目を [{key, reason}] で返す。
 
     環境変数の TOTP と IMAP パスワードは engine が直接読むので、使わないときは MFA を無効にする。
+    利用者のメールかどうかはここだけで決め、engine へは ``mfa_own_mailbox`` で伝える。
     """
     from wscan import llm_endpoint
 
     resolved = apply_config_secret_fallback(cfg, defaults)
+    resolved.pop("mfa_own_mailbox", None)  # 判定の結果は要求から受け取らない
     # engine と同じ決め方: 要求の指定が無ければ env、TOTP の値があれば env の指定が無い限り TOTP。
     declared = resolved.get("mfa_type")
     mfa_type = str(environ.get("WSCAN_MFA_TYPE", "") if declared is None else declared).strip().lower()
@@ -852,34 +866,51 @@ def bind_server_secrets(cfg: dict, defaults: dict, environ, saved=None) -> tuple
             if "mfa_email_imap_password" not in withheld:
                 withheld.append("mfa_email_imap_password")
             resolved["mfa_type"] = ""
+    password_before_saved = resolved.get("mfa_email_imap_password")
+    resolved = merge_saved_mail(resolved, defaults, environ, saved or {})  # 画面の保存値は一番弱い層
+    mail_reason = _WITHHELD_REASON.format(fix="scan.target_urls か auth.login_url") + _WITHHELD_MAIL_HINT
     if mfa_type == "email":
         # 受け取ったコードはログイン先へ入力される。パスワードを出した層で決める：
-        # 要求と画面の保存値は利用者のメール、設定ファイル・env・MCP 側の登録アカウントはサーバーのメール。
-        merged = merge_saved_mail(resolved, defaults, environ, saved or {})
-        # engine に渡るのは要求（保存値を補った後）の値だけで、足りない項目は env か登録アカウントが使われる。
-        complete = all(str(merged.get(name) or "").strip() for name in (
-            "mfa_email_address", "mfa_email_imap_host", "mfa_email_imap_password"))
-        # 登録アカウント名と生の env 上書きは、入力した値より優先されうる。
-        server_account = (cfg.get("mfa_email_account") or defaults.get("mfa_email_account")
-                          or any(environ.get(name, "").strip() for name in (
-                              "WSCAN_MFA_EMAIL_ACCOUNT", "WSCAN_MFA_EMAIL_SERVER_ENV")))
-        server_password = env_mail.get("password") or configured_mail.get("password")
-        users_mail = complete and not server_account and (
-            str(cfg.get("mfa_email_imap_password") or "").strip() or not server_password)
-        if not users_mail and not _secret_destination_matches("mfa_email", resolved, defaults):
+        # 要求か画面の保存値なら利用者のメール、それ以外（設定ファイル・env・登録アカウント）はサーバーのメール。
+        typed = str(cfg.get("mfa_email_imap_password") or "").strip()
+        from_screen = not password_before_saved and bool(resolved.get("mfa_email_imap_password"))
+        if typed or from_screen:
+            problems = own_mailbox_problems(resolved)
+            if problems:
+                mail_reason = _INCOMPLETE_MAIL_REASON.format(
+                    items="、".join(_MAIL_ITEM_NAMES[key] for key in problems),
+                    fix="検査の画面のメール MFA 欄で指定してください。" if typed else
+                    "設定画面の MFA メールを保存し直すか、検査の画面のメール MFA 欄で指定してください。")
+                withheld.append("mfa_email")
+                resolved["mfa_type"] = ""
+            else:
+                resolved["mfa_own_mailbox"] = True
+        elif not _secret_destination_matches("mfa_email", resolved, defaults):
             withheld.append("mfa_email")
             resolved["mfa_type"] = ""
-    # 要求が設定外の送信先を選んだ検査には、環境変数の API キーを付けない（llm_endpoint.resolve_api_key）。
-    base = str(cfg.get("openai_base_url") or "").strip()
-    if (base and llm_endpoint.OPENAI_COMPATIBLE in (cfg.get("llm"), cfg.get("hybrid_llm"))
+    # 実際の送信先が設定外の検査には、環境変数の API キーを付けない（llm_endpoint.resolve_api_key）。
+    # 要求が base URL を省くと env か公式の宛先になるので、要求の欄でなく解決後の値で判定する。
+    providers = (cfg.get("llm"), cfg.get("hybrid_llm") if cfg.get("hybrid_mode") else None)
+    if (llm_endpoint.OPENAI_COMPATIBLE in providers
             and any(environ.get(n, "").strip() for n in (llm_endpoint.ENV_API_KEY, "OPENAI_API_KEY"))
             and not llm_endpoint.key_destination_allowed(
-                llm_endpoint.OPENAI_COMPATIBLE, base, defaults.get("openai_base_url"), environ)):
+                llm_endpoint.OPENAI_COMPATIBLE,
+                llm_endpoint.resolve_instance_base(llm_endpoint.OPENAI_COMPATIBLE, cfg.get("openai_base_url")),
+                defaults.get("openai_base_url"), environ)):
         withheld.append("llm_api_key")
-    fixes = {"mfa_email_imap_password": "auth.mfa_email_imap_host などメールの接続先の項目"}
-    return resolved, [{"key": key, "reason": _WITHHELD_LLM_KEY_REASON if key == "llm_api_key" else
-                       _WITHHELD_REASON.format(fix=fixes.get(key, "scan.target_urls か auth.login_url"))}
-                      for key in withheld]
+    reasons = {
+        "llm_api_key": _WITHHELD_LLM_KEY_REASON,
+        "mfa_email": mail_reason,
+        "mfa_email_imap_password": _WITHHELD_REASON.format(fix="auth.mfa_email_imap_host などメールの接続先の項目"),
+    }
+    default = _WITHHELD_REASON.format(fix="scan.target_urls か auth.login_url")
+    return resolved, [{"key": key, "reason": reasons.get(key, default)} for key in withheld]
+
+
+def _record_withheld(engine, monitor) -> None:
+    """使わなかったサーバーの秘密を、レポートの observability に残す。"""
+    if monitor.withheld:
+        engine.wave_errors.extend(f"secret_withheld:{n['key']}" for n in monitor.withheld)
 
 
 def _coerce_headers(value) -> dict:
@@ -4257,6 +4288,7 @@ async def run_serve(args):
                     ),
                     **_llm_policy_kwargs(cfg),
                 )
+                _record_withheld(agent_engine, monitor)
                 agent_run_result, scan_aborted = await _run_with_abort_monitor(
                     lambda: _run_with_time_window_monitor(
                         agent_engine.run,
@@ -4413,6 +4445,7 @@ async def run_serve(args):
                     ),
                     **_llm_policy_kwargs(cfg),
                 )
+                _record_withheld(recon_engine, monitor)
                 handoff, continue_to_phase2 = (
                     await _run_hybrid_recon_with_retries(
                         recon_engine.run_recon,
@@ -4540,6 +4573,7 @@ async def run_serve(args):
                     else {"true": True, "false": False}.get(
                         str(cfg.get("mfa_email_imap_ssl") or "").lower()
                     ),
+                    **({"own": True} if cfg.get("mfa_own_mailbox") is True else {}),
                 },
                 mfa_totp_digits=_serve_ints["mfa_totp_digits"],
                 mfa_totp_period=_serve_ints["mfa_totp_period"],
@@ -4564,8 +4598,7 @@ async def run_serve(args):
                     )
                 ),
             )
-            if monitor.withheld:
-                engine.wave_errors.extend(f"secret_withheld:{n['key']}" for n in monitor.withheld)
+            _record_withheld(engine, monitor)
             if hybrid_recon_errors:
                 engine.wave_errors.extend(hybrid_recon_errors)
             # アウトプットフォルダに送信された設定スナップショットを保存しておく
@@ -4676,8 +4709,6 @@ async def run_serve(args):
                 message = f"認証情報を使わずに検査します: {notice['key']}。{notice['reason']}"
                 console.print(f"[yellow]{message}[/yellow]", highlight=False)
                 await monitor.emit_status(message, "warning")
-            # 画面で保存した MFA メールは一番弱い層。
-            cfg = merge_saved_mail(cfg, _CFG, os.environ, monitor.saved_mail())
             # 受理境界: 直前の開始失敗（検証エラー・例外）で残った登録値を捨てる。
             # 409（実行中）はここへ来ないため、走行中スキャンの登録は壊さない。
             # 今回の値は run_one_scan が scan_started 配信前に再登録する。
