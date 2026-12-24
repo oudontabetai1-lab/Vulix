@@ -853,6 +853,146 @@ def engine_args_from_args(args: Any, cfg: Mapping) -> dict:
     return result
 
 
+# ── 危険な設定の確認 ──
+# 画面・REST・WS・サーバー設定の保存が共有する。サーバーの基準値より危険な側へ変える場合だけ返す。
+_SEND_RANK = {"disabled": 0, "local_only": 1, "external_explicit": 2}
+
+
+def _turned_on(new, old):
+    return bool(new) and not old
+
+
+def _turned_off(new, old):
+    return not new and bool(old)
+
+
+def _policy_widened(new, old):
+    # 不明な値は engine が全送信を止めるので、一番狭い扱い。
+    return _SEND_RANK.get(str(new).strip(), 0) > _SEND_RANK.get(str(old).strip(), 0)
+
+
+def _endpoints_widened(new, old):
+    from wscan import llm_privacy
+
+    new, old = (llm_privacy.normalize_allowed_endpoints(v) for v in (new, old))
+    if not old:  # 元が制限なしなら、指定は狭めるだけ
+        return False
+    return not new or any(not llm_privacy._endpoint_matches_allowlist(e, old) for e in new)
+
+
+def _external_url_changed(new, old):
+    from wscan import llm_privacy
+
+    new, old = (str(v or "").strip().rstrip("/") for v in (new, old))
+    return bool(new) and new != old and not llm_privacy.is_local_endpoint(new)
+
+
+def _destination_changed(new, old):
+    return bool(new) and new != old
+
+
+def _hosts_widened(new, old):
+    """許可ホスト一覧が広がるか（空は無制限。照合は target_in_scope と同じ）。"""
+    old = [h.lower().strip().strip(".") for h in old or []]
+    if not old:
+        return False
+    new = [h.lower().strip().strip(".") for h in new or []]
+    return not new or any(not any(h == a or h.endswith("." + a) for a in old) for h in new)
+
+
+def _items_added(new, old):
+    return bool(set(new or []) - set(old or []))
+
+
+def _items_removed(new, old):
+    return bool(set(old or []) - set(new or []))
+
+
+def _reduced(new, old):
+    return (new or 0) > 0 and ((old or 0) <= 0 or new < old)
+
+
+# キー -> (基準値より危険な側へ変わるかの判定, 理由)。理由に設定値は入れない。
+RISKY: dict[str, tuple] = {
+    "allow_state_changing_probes": (_turned_on, "対象のデータを書き換える可能性がある検査を有効にします"),
+    "auto_register": (_turned_on, "対象にアカウントを自動で作成します"),
+    "skip_registration": (_turned_off, "登録フォームも検査し、対象にアカウントが作られる可能性があります"),
+    "header_scope_enforce": (_turned_off, "認証ヘッダーが対象スコープの外へも送られます"),
+    "tls_verify": (_turned_off, "TLS 証明書の検証を無効にします"),
+    "allow_external_llm": (_turned_on, "対象から得た情報を外部の LLM へ送ることを許可します"),
+    "llm_send_policy": (_policy_widened, "LLM の送信ポリシーを広げます"),
+    "allowed_llm_endpoints": (_endpoints_widened, "LLM の許可送信先を広げます"),
+    **{key: (_external_url_changed, "LLM の送信先を外部の URL に変えます")
+       for key in ("openai_base_url", "ollama_url", "agent_ollama_url", "hybrid_ollama_url")},
+    "allowed_target_hosts": (_hosts_widened, "検査を許可するホストを広げます"),
+    "denied_target_hosts": (_items_removed, "検査を拒否するホストを減らします"),
+    "allowed_ws_origins": (_items_added, "ダッシュボードへの接続を許可する Origin を増やします"),
+    "trust_proxy": (_turned_on, "プロキシが付ける接続元の情報を信頼します"),
+    "webhook_url": (_destination_changed, "通知（検査対象と結果の要約）の送信先を変えます"),
+    **{f"component_intel.{name}_base_url": (_destination_changed, "製品名とバージョンの照会先を変えます")
+       for name in ("eol", "osv", "nvd")},
+    "component_intel.nvd_enabled": (_turned_on, "製品名とバージョンを NVD へ送ります"),
+    "assessment_memory": (_turned_on, "確認済みの知見を他の評価へ共有できるようにします"),
+    **{key: (_reduced, "保持の上限を減らします。超えた古い検査結果は削除されます")
+       for key in ("retention_days", "retention_max_scans", "retention_max_bytes")},
+}
+
+
+def missing_confirmations(requested: Mapping, baseline: Mapping, confirm: Any = ()) -> list[dict]:
+    """確認が済んでいない危険な変更を [{key, reason}] で返す。
+
+    *requested* は指定のある項目だけの実効値。*confirm* は確認済みのキー一覧（型が違えば無いとみなす）。
+    """
+    confirmed = {k for k in confirm if isinstance(k, str)} if isinstance(confirm, (list, tuple)) else set()
+    return [
+        {"key": key, "reason": reason}
+        for key, (widened, reason) in RISKY.items()
+        if key in requested and key not in confirmed and widened(requested[key], baseline.get(key))
+    ]
+
+
+# 検査の要求で指定できる危険な項目と、指定が無いときの基準値。
+_SCAN_BASELINE = {
+    "allow_state_changing_probes": False, "auto_register": False, "skip_registration": True,
+    "header_scope_enforce": True, "tls_verify": False, "allow_external_llm": False,
+    "llm_send_policy": "local_only", "allowed_llm_endpoints": [], "openai_base_url": "",
+    "ollama_url": "http://localhost:11434",
+}
+_AGENT_URLS = ("agent_ollama_url", "hybrid_ollama_url")
+
+
+def scan_risk_baseline(cfg: Mapping) -> dict:
+    """設定ファイルを解決した値から、検査の要求の基準値を作る。"""
+    from wscan import llm_endpoint
+
+    base = {key: cfg.get(key, default) for key, default in _SCAN_BASELINE.items()}
+    # 省略時に環境変数の URL を使うので、同じ URL の指定は変更ではない。
+    base["openai_base_url"] = llm_endpoint.resolve_instance_base("openai_compatible", base["openai_base_url"])
+    base.update(dict.fromkeys(_AGENT_URLS, _SCAN_BASELINE["ollama_url"]))
+    return base
+
+
+def scan_risk_values(request: Mapping) -> dict:
+    """検査の要求が指定した危険な項目を、engine が実際に受け取る値にする（指定の無い項目は含めない）。"""
+    from wscan import llm_privacy
+    from wscan.engine import _coerce_header_scope_enforce, env_locked_settings
+
+    given = {key: request.get(key) for key in (*_SCAN_BASELINE, *_AGENT_URLS)}
+    values = {key: value for key, value in given.items() if value is not None}
+    for key in ("allow_state_changing_probes", "auto_register", "skip_registration", "tls_verify"):
+        if key in values:
+            values[key] = bool(values[key])
+    if "header_scope_enforce" in values:
+        values["header_scope_enforce"] = _coerce_header_scope_enforce(values["header_scope_enforce"])
+    if "allow_external_llm" in values:
+        values["allow_external_llm"] = llm_privacy.strict_true(values["allow_external_llm"])
+    # 互換の base URL は openai_compatible の検査でだけ使う。
+    if request.get("llm") != "openai_compatible" and request.get("hybrid_llm") != "openai_compatible":
+        values.pop("openai_base_url", None)
+    # 環境変数で固定された項目は要求の値を使わないので、確認の対象ではない。
+    return {k: v for k, v in values.items() if k not in env_locked_settings()}
+
+
 def _envelope(kind: str) -> dict:
     return {"schema_version": SCHEMA_VERSION, "manifest_kind": kind,
             "declaration_only": True, "execution_coverage_claimed": False}

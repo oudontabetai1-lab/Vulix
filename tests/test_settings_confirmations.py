@@ -1,0 +1,222 @@
+"""危険な設定の確認: 判定（純粋関数）と REST / WebSocket の警告。"""
+import asyncio
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+
+from wscan.monitor import MonitorServer
+from wscan.settings_schema import (
+    RISKY, engine_args_from_request, missing_confirmations, scan_risk_baseline, scan_risk_values,
+)
+
+EXTERNAL = "https://llm.example.invalid/v1"
+_ABSENT = object()
+
+
+def _keys(requested, baseline=None, confirm=()):
+    base = scan_risk_baseline(baseline or {})
+    return [w["key"] for w in missing_confirmations(requested, base, confirm)]
+
+
+# (キー, 基準値, 要求の値, 警告するか)
+TABLE = [
+    ("allow_state_changing_probes", False, True, True),
+    ("allow_state_changing_probes", True, True, False),
+    ("auto_register", False, True, True),
+    ("skip_registration", True, False, True),
+    ("skip_registration", False, False, False),
+    ("header_scope_enforce", True, False, True),
+    ("header_scope_enforce", False, False, False),
+    ("header_scope_enforce", False, True, False),
+    ("tls_verify", True, False, True),
+    ("tls_verify", False, False, False),
+    ("allow_external_llm", False, True, True),
+    ("llm_send_policy", "local_only", "external_explicit", True),
+    ("llm_send_policy", "disabled", "local_only", True),
+    ("llm_send_policy", "external_explicit", "local_only", False),
+    ("llm_send_policy", "local_only", "unknown-value", False),  # engine が全送信を止める
+    ("allowed_llm_endpoints", [], [EXTERNAL], False),  # 無制限から絞る
+    ("allowed_llm_endpoints", [EXTERNAL], [], True),
+    ("allowed_llm_endpoints", [EXTERNAL], [EXTERNAL], False),
+    ("allowed_llm_endpoints", [EXTERNAL], ["https://other.example.invalid/v1"], True),
+    ("ollama_url", "http://localhost:11434", "http://127.0.0.1:9999", False),
+    ("ollama_url", "http://localhost:11434", EXTERNAL, True),
+    ("webhook_url", "", "https://hook.example.invalid/x", True),
+    ("webhook_url", "https://hook.example.invalid/x", "", False),
+    ("allowed_target_hosts", ["a.example"], ["sub.a.example"], False),
+    ("allowed_target_hosts", ["a.example"], ["a.example", "b.example"], True),
+    ("allowed_target_hosts", ["a.example"], [], True),
+    ("allowed_target_hosts", [], ["b.example"], False),
+    ("denied_target_hosts", ["a.example"], [], True),
+    ("denied_target_hosts", [], ["a.example"], False),
+    ("allowed_ws_origins", [], ["http://x.example"], True),
+    ("trust_proxy", False, True, True),
+    ("component_intel.nvd_enabled", False, True, True),
+    ("component_intel.osv_base_url", "https://osv.example.invalid", "https://o.example.invalid", True),
+    ("assessment_memory", False, True, True),
+    ("retention_days", 0, 30, True),
+    ("retention_days", 30, 7, True),
+    ("retention_days", 7, 30, False),
+    ("retention_days", 7, 0, False),
+]
+
+
+@pytest.mark.parametrize("key,old,new,warns", TABLE)
+def test_only_the_more_dangerous_side_is_reported(key, old, new, warns):
+    found = missing_confirmations({key: new}, {key: old})
+    assert [w["key"] for w in found] == ([key] if warns else [])
+
+
+def test_every_judged_key_is_covered_by_the_table():
+    # LLM の URL は 4 項目とも同じ判定、保持の上限は 3 項目とも同じ判定、照会先は 3 項目とも同じ判定。
+    representative = {
+        "openai_base_url": "ollama_url", "agent_ollama_url": "ollama_url",
+        "hybrid_ollama_url": "ollama_url", "retention_max_scans": "retention_days",
+        "retention_max_bytes": "retention_days",
+        "component_intel.eol_base_url": "component_intel.osv_base_url",
+        "component_intel.nvd_base_url": "component_intel.osv_base_url",
+    }
+    covered = {row[0] for row in TABLE}
+    assert {representative.get(key, key) for key in RISKY} <= covered
+
+
+def test_confirmed_keys_are_not_reported_and_wrong_confirm_type_is_ignored():
+    requested = {"tls_verify": False, "auto_register": True}
+    baseline = {"tls_verify": True}
+    assert missing_confirmations(requested, baseline, ["tls_verify", "auto_register"]) == []
+    assert [w["key"] for w in missing_confirmations(requested, baseline, ["tls_verify"])] == ["auto_register"]
+    for confirm in (None, "tls_verify,auto_register", True, {"tls_verify": True}, [None, 1]):
+        assert len(missing_confirmations(requested, baseline, confirm)) == 2
+
+
+def test_reason_does_not_contain_the_value():
+    secret_url = "https://dummy-user:dummy-secret@hook.example.invalid/dummy-token"
+    found = missing_confirmations({"webhook_url": secret_url}, {})
+    assert found and "dummy" not in json.dumps(found, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("shape", [_ABSENT, None, "", "false", "true", 0, 1, True, False, []])
+@pytest.mark.parametrize("key,engine_arg", [
+    ("allow_state_changing_probes", "allow_state_changing_probes"),
+    ("auto_register", "auto_register"),
+    ("skip_registration", "skip_registration"),
+    ("header_scope_enforce", "header_scope_enforce"),
+    ("tls_verify", "tls_verify"),
+])
+def test_flag_is_judged_on_the_value_the_engine_receives(key, engine_arg, shape):
+    """無し・null・空・型違いで、判定と engine の引数が食い違わないこと。"""
+    from wscan.engine import _coerce_header_scope_enforce
+
+    cfg = {"header_scope_enforce": True}
+    request = {} if shape is _ABSENT else {key: shape}
+    received = engine_args_from_request(request, cfg)[engine_arg]
+    if key == "header_scope_enforce":
+        received = _coerce_header_scope_enforce(received)
+    base = scan_risk_baseline(cfg)
+    dangerous = not received if key in ("skip_registration", "header_scope_enforce", "tls_verify") else received
+    safe_baseline = not base[key] if key in ("skip_registration", "header_scope_enforce", "tls_verify") else base[key]
+    reported = key in [w["key"] for w in missing_confirmations(scan_risk_values(request), base)]
+    # 省略と null は「指定なし」。判定しない（従来の要求の応答を変えない）。
+    expected = shape is not _ABSENT and shape is not None and bool(dangerous) and not safe_baseline
+    assert reported == expected
+
+
+@pytest.mark.parametrize("request_,expected", [
+    ({}, []),
+    ({"llm_send_policy": None, "allowed_llm_endpoints": None, "ollama_url": None}, []),
+    ({"llm_send_policy": "", "ollama_url": "", "openai_base_url": ""}, []),
+    ({"allow_external_llm": "true"}, []),  # 文字列は engine でも許可にならない
+    ({"allow_external_llm": True}, ["allow_external_llm"]),
+    ({"llm": "none", "openai_base_url": EXTERNAL}, []),  # この検査では使わない
+    ({"llm": "openai_compatible", "openai_base_url": EXTERNAL}, ["openai_base_url"]),
+    ({"hybrid_llm": "openai_compatible", "openai_base_url": EXTERNAL}, ["openai_base_url"]),
+    ({"agent_ollama_url": EXTERNAL}, ["agent_ollama_url"]),
+])
+def test_llm_values(request_, expected):
+    assert _keys(scan_risk_values(request_)) == expected
+
+
+def test_environment_locked_item_is_not_asked(monkeypatch):
+    monkeypatch.setenv("WSCAN_HEADER_SCOPE_ENFORCE", "true")
+    assert scan_risk_values({"header_scope_enforce": False}) == {}
+
+
+# ── REST / WebSocket ──
+
+RISKY_CONFIG = {"url": "http://fixture.test/", "llm": "none", "allow_state_changing_probes": True,
+                "cookie": "dummy-cookie-value"}
+
+
+def _monitor():
+    monitor = MonitorServer(port=0)
+    monitor.risk_baseline = {"tls_verify": False}
+    return monitor
+
+
+def _client(monitor):
+    return TestClient(monitor.app, base_url="http://127.0.0.1")
+
+
+def _post_scan(monitor, body):
+    async def waiting():
+        monitor.scan_request_event = asyncio.Event()
+
+    with _client(monitor) as client:
+        client.portal.call(waiting)
+        return client.post("/api/v1/scan", json=body)
+
+
+@pytest.mark.parametrize("extra,warned", [
+    ({}, True),
+    ({"confirm": ["allow_state_changing_probes"]}, False),
+    ({"confirm": "allow_state_changing_probes"}, True),
+    ({"allow_state_changing_probes": False}, False),
+])
+def test_rest_accepts_and_reports(extra, warned):
+    monitor = _monitor()
+    response = _post_scan(monitor, {**RISKY_CONFIG, **extra})
+    assert response.status_code == 200
+    assert monitor.scan_request_data["url"] == "http://fixture.test/"
+    assert "confirm" not in monitor.scan_request_data
+    keys = [w["key"] for w in response.json().get("warnings", [])]
+    assert keys == (["allow_state_changing_probes"] if warned else [])
+    assert ("warnings" in response.json()) == warned
+    assert "dummy-cookie-value" not in response.text
+
+
+def test_check_endpoint_reports_without_starting():
+    monitor = _monitor()
+    with _client(monitor) as client:
+        response = client.post("/api/v1/scan/check", json={"config": {**RISKY_CONFIG, "confirm": [
+            "allow_state_changing_probes"]}})
+        # 確認前の一覧なので、要求の confirm は見ない。
+        assert [w["key"] for w in response.json()["warnings"]] == ["allow_state_changing_probes"]
+        for body in ({}, {"config": None}, {"config": []}, []):
+            assert client.post("/api/v1/scan/check", json=body).status_code == 400
+    assert monitor.scan_request_data is None or "url" not in monitor.scan_request_data
+    assert "dummy-cookie-value" not in response.text
+
+
+@pytest.mark.parametrize("confirm,warned", [(None, True), (["allow_state_changing_probes"], False)])
+def test_websocket_accepts_and_emits_warnings(confirm, warned):
+    monitor = _monitor()
+    frames = []
+
+    class FakeClient:
+        async def send_text(self, payload):
+            frames.append(json.loads(payload))
+
+    async def run():
+        monitor.scan_request_event = asyncio.Event()
+        monitor.clients.add(FakeClient())
+        config = {**RISKY_CONFIG, **({"confirm": confirm} if confirm else {})}
+        monitor._handle_client_message(json.dumps({"action": "start_scan", "config": config}))
+        await asyncio.sleep(0.05)
+
+    asyncio.run(run())
+    assert monitor.scan_request_data["url"] == "http://fixture.test/"
+    assert "confirm" not in monitor.scan_request_data
+    sent = [f for f in frames if f.get("type") == "scan_warnings"]
+    assert bool(sent) == warned
+    assert "dummy-cookie-value" not in json.dumps(sent)

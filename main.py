@@ -3718,6 +3718,7 @@ async def run_serve(args):
     monitor._sasori_operator_cfg = {"sasori_dir": _CFG.get("sasori_dir", "")}
     monitor.bind_host = host
     monitor.operator_paths = _operator_paths(_CFG)
+    monitor.risk_baseline = _CFG
     # ポータルで未保存の通知設定は config の notifications を使う。
     monitor.notify_defaults = {
         "webhook_url": _CFG.get("notify_webhook", ""),

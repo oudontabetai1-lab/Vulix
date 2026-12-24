@@ -431,6 +431,8 @@ def _completion_status_message(status: str) -> str:
 _DERIVED_CONFIG_KEYS = (
     "llm_effective_roles", "llm_profile_warnings", "env_locked",
     "configured_secrets", "locked_exclusions", "setting_sources",
+    # 確認済みの印はこの要求限り。保存・再実行へ持ち越さない。
+    "confirm",
 )
 
 
@@ -518,6 +520,8 @@ class MonitorServer:
         # LLM config for auto-config HTTP endpoint (set by main.py after init)
         self.llm_cfg: dict = {}
         self.default_scan_cfg: dict = {}
+        # 危険な変更を比べる基準。serve が設定ファイルを解決した値を入れる（伏せていない）。
+        self.risk_baseline: dict = {}
         # serve の --host（名前を指定した場合は接続先として許可する）。
         self.bind_host: str = ""
         # 運用者が YAML / 環境変数で指定したパス（項目名 → 値の並び）。要求の同じ値は通す。
@@ -766,6 +770,16 @@ class MonitorServer:
             if err:
                 return err
         return None
+
+    def scan_warnings(self, config: dict, confirm=None) -> list[dict]:
+        """検査の要求のうち、確認が済んでいない危険な変更。受け付けは止めない。"""
+        from wscan.settings_schema import missing_confirmations, scan_risk_baseline, scan_risk_values
+
+        config = restore_config_urls(config, self.default_scan_cfg)
+        return missing_confirmations(
+            scan_risk_values(config), scan_risk_baseline(self.risk_baseline),
+            config.get("confirm") if confirm is None else confirm,
+        )
 
     def request_paths(self, config: dict) -> dict[str, str]:
         """要求の設定にあるパス項目を検査し、使う値を返す（拒否は RequestPathError）。"""
@@ -1878,6 +1892,18 @@ class MonitorServer:
 
         # ── D: CI/CD REST API ─────────────────────────────────────────────────
 
+        @app.post("/api/v1/scan/check")
+        async def api_scan_check(request: Request):
+            """検査を始めずに、確認が必要な危険な変更を返す（画面の確認ダイアログ用）。"""
+            try:
+                body = await request.json()
+            except Exception:
+                return JSONResponse({"error": "Invalid JSON"}, status_code=400)
+            config = body.get("config") if isinstance(body, dict) else None
+            if not isinstance(config, dict):
+                return JSONResponse({"error": "config must be a JSON object"}, status_code=400)
+            return JSONResponse({"warnings": self.scan_warnings(config, ())})
+
         @app.post("/api/v1/scan")
         async def api_scan_start(request: Request):
             """
@@ -1953,6 +1979,7 @@ class MonitorServer:
                     status_code=409,
                 )
 
+            warnings = self.scan_warnings(resolved, config.get("confirm", body.get("confirm")))
             config = _without_derived_keys(config)
             self.scan_request_data = config
             self.scan_request_event.set()
@@ -1976,6 +2003,7 @@ class MonitorServer:
                 "scan_id": self.api_scan_id,
                 "message": "スキャンを開始しました。/api/v1/scan/status でステータスを確認してください。",
                 **({"overridden": overridden} if overridden else {}),
+                **({"warnings": warnings} if warnings else {}),
             })
 
         @app.get("/api/v1/scan/status")
@@ -4533,6 +4561,14 @@ class MonitorServer:
                 except RuntimeError:
                     pass
                 return
+            warnings = self.scan_warnings(resolved)
+            if warnings:
+                try:
+                    asyncio.get_running_loop().create_task(self.emit(
+                        "scan_warnings", {**rejection_data("確認の無い危険な設定で開始します。"),
+                                          "warnings": warnings}))
+                except RuntimeError:
+                    pass
             self.scan_request_data = _without_derived_keys(cfg)
             self.api_scan_id = str(int(time.time()))
             self._begin_scan_snapshot()
