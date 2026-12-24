@@ -18,6 +18,7 @@ import pytest
 import main
 import wscan.monitor as monitor_mod
 from tests.ui_harness import find_free_port, require_browser
+from wscan import output_masks
 from wscan.batch_runner import BatchRunner, BatchTarget
 from wscan.capability_manifest import get_default_checks
 from wscan.settings_schema import merge_exclusions
@@ -83,38 +84,49 @@ async def _until(condition, seconds=30):
             await asyncio.sleep(0.05)
 
 
-async def _serve_two_requests(monkeypatch, captured):
-    from playwright.async_api import async_playwright
-
+@contextlib.asynccontextmanager
+async def _serve(monkeypatch):
+    """loopback の serve を起動し、HTTP クライアントを返す。"""
     port = find_free_port()
-    base = f"http://127.0.0.1:{port}"
     monkeypatch.setattr(sys, "argv", ["main.py", "serve", "--host", "127.0.0.1", "--port", str(port), "--no-open-browser"])
     server = asyncio.create_task(main.run_serve(main.parse_args()))
     try:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client:
+            async with asyncio.timeout(20):
+                while True:
+                    with contextlib.suppress(httpx.TransportError):
+                        await client.get("/app")
+                        break
+                    await asyncio.sleep(0.1)
+            yield client
+    finally:
+        server.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await server
+
+
+async def _post_scan(client, captured):
+    async with asyncio.timeout(20):
+        before = len(captured)
+        while len(captured) == before:
+            await client.post("/api/v1/scan", json={"config": {"url": TARGET}})
+            await asyncio.sleep(0.3)
+
+
+async def _serve_two_requests(monkeypatch, captured):
+    from playwright.async_api import async_playwright
+
+    async with _serve(monkeypatch) as client:
         async with async_playwright() as pw:
             browser = await pw.chromium.launch(headless=True)
             page = await browser.new_page()
-            async with asyncio.timeout(20):
-                while True:
-                    with contextlib.suppress(Exception):
-                        await page.goto(f"{base}/app#/setup", wait_until="domcontentloaded")
-                        break
-                    await asyncio.sleep(0.1)
+            await page.goto(f"{client.base_url}/app#/setup", wait_until="domcontentloaded")
             await page.locator("#cfgInputUrl").fill(TARGET)
             before = len(captured)
             await page.locator("#setupStartScanBtn").click()
             await _until(lambda: len(captured) > before)
             await browser.close()
-        async with httpx.AsyncClient(base_url=base, trust_env=False) as client:
-            async with asyncio.timeout(20):
-                before = len(captured)
-                while len(captured) == before:
-                    await client.post("/api/v1/scan", json={"config": {"url": TARGET}})
-                    await asyncio.sleep(0.3)
-    finally:
-        server.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await server
+        await _post_scan(client, captured)
 
 
 def test_engine_arguments_of_unchanged_settings(tmp_path, monkeypatch):
@@ -185,3 +197,31 @@ def test_yaml_exclusions_apply_at_every_entry_and_never_replace_requested_ones(t
 def test_merge_exclusions_only_reduces_targets(request_value, expected):
     merged = merge_exclusions(request_value, {"exclude_urls": ["/logout"]})
     assert merged["exclude_urls"] == expected
+
+
+def test_secrets_in_configured_exclusions_are_masked_at_every_outer_layer(tmp_path, monkeypatch):
+    captured = _isolate(monkeypatch, tmp_path)
+    # serve は設定 URL の引数をすべて伏せ、CLI は秘密らしい名前の引数を伏せる。
+    excluded = "http://fixture.test/logout?ref=dummy-value-0001&token=dummy-value-0002"
+    main._CFG.update(exclude_urls=[excluded])
+    shown = []
+
+    class Probe(sys.modules["wscan.engine"].ScanEngine):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            shown.extend([output_masks.mask(excluded), kwargs["monitor"]._masked(excluded)])
+
+    monkeypatch.setattr("wscan.engine.ScanEngine", Probe)
+
+    async def scenario():
+        async with _serve(monkeypatch) as client:
+            await _post_scan(client, captured)
+
+    asyncio.run(scenario())
+    monkeypatch.setattr(sys, "argv", ["main.py", "scan", TARGET])
+    with main._cli_mask_scope(main.parse_args()):
+        in_cli = output_masks.mask(excluded)
+
+    assert len(shown) == 2
+    assert not [text for text in shown if "dummy-value" in text]
+    assert "dummy-value-0002" not in in_cli

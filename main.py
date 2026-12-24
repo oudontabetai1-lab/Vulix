@@ -3793,7 +3793,8 @@ async def run_serve(args):
         """1 件のスキャンを、設定 URL の秘密を console と成果物から伏せて実行する。"""
         from wscan.url_scope import restore_config_urls
 
-        resolved = restore_config_urls(cfg, monitor.default_scan_cfg)
+        # YAML から足す除外も、伏せ字の対象にするため先に合わせる。
+        resolved = merge_exclusions(restore_config_urls(cfg, monitor.default_scan_cfg), _CFG)
         with output_masks.scope(_mask_urls_from(resolved),
                                 restored=output_masks.restored_urls(cfg, resolved)):
             return await run_one_scan(cfg)
@@ -3811,9 +3812,8 @@ async def run_serve(args):
         from wscan.url_scope import restore_config_urls, restored_url_masks
         url = cfg.get("url", "").strip()
         # 画面が伏せて送り返した URL はここで実値に戻す。配信・保存には submitted を使う。
-        submitted, cfg = cfg, restore_config_urls(cfg, monitor.default_scan_cfg)
+        submitted, cfg = cfg, merge_exclusions(restore_config_urls(cfg, monitor.default_scan_cfg), _CFG)
         monitor.url_masks = restored_url_masks(submitted, cfg)
-        cfg = merge_exclusions(cfg, _CFG)
         args._scan_terminal_status = None
         if not url:
             args._scan_terminal_status = "failed"
@@ -5025,7 +5025,7 @@ def _cli_mask_scope(args):
     if args.command not in {"scan", "replay", "agent", "triage", "batch"}:
         return contextlib.nullcontext()
 
-    return output_masks.scope(_mask_urls_from(vars(args)))
+    return output_masks.scope(_mask_urls_from(merge_exclusions(vars(args), _CFG)))
 
 
 def _mask_urls_from(cfg: dict) -> dict:
