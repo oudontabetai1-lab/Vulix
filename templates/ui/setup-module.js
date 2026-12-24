@@ -450,6 +450,10 @@
     'toggles.tls_scan': 'checks',
     'toggles.ctf_mode': 'checks',
     'ctf_flag_pattern': 'checks',
+    'toggles.adaptive_payloads': 'checks',
+    'toggles.payload_evolution': 'checks',
+    'toggles.payload_mutation': 'checks',
+    'learning_file': 'checks',
 
     // Tab 3: auth
     'auth_user': 'auth',
@@ -466,6 +470,10 @@
     'toggles.auto_register': 'auth',
     'auto_register_count': 'auth',
     'toggles.skip_registration': 'auth',
+    'toggles.relogin_on_expiry': 'auth',
+    'logged_in_marker': 'auth',
+    'toggles.token_lifecycle_manager': 'auth',
+    'storage_state': 'auth',
     'mfa_type': 'auth',
     'mfa_field': 'auth',
     'mfa_selector': 'auth',
@@ -529,6 +537,7 @@
     'hybrid_model': 'ai',
     'hybrid_ollama_url': 'ai',
     'hybrid_max_steps': 'ai',
+    'ollama_url': 'ai',
 
     // Tab 5: advanced
     'flows': 'advanced',
@@ -537,6 +546,8 @@
     'toggles.open_report': 'advanced',
     'report_lang': 'advanced',
     'output_dir': 'advanced',
+    'toggles.checkpoint': 'advanced',
+    'toggles.sarif': 'advanced',
   };
 
   const ADVANCED_FIELDS = new Set([
@@ -580,6 +591,10 @@
 
     // Advanced tab advanced
     'concurrency', 'output_dir', 'flows',
+
+    'toggles.adaptive_payloads', 'toggles.payload_evolution', 'toggles.payload_mutation', 'learning_file',
+    'toggles.relogin_on_expiry', 'logged_in_marker', 'toggles.token_lifecycle_manager', 'storage_state',
+    'ollama_url', 'toggles.checkpoint', 'toggles.sarif',
   ]);
 
   const KEY_TO_ID_MAP = {
@@ -662,6 +677,10 @@
     'hybrid_model': 'hybridModel',
     'hybrid_max_steps': 'hybridMaxSteps',
     'hybrid_ollama_url': 'hybridOllamaUrl',
+    'ollama_url': 'cfgOllamaUrl',
+    'logged_in_marker': 'cfgLoggedInMarker',
+    'learning_file': 'cfgLearningFile',
+    'storage_state': 'cfgStorageState',
   };
 
   const FIELD_CONTEXT_HELP_MAP = {
@@ -722,6 +741,25 @@
     if (raw === '') return {};
     const n = parseInt(raw, 10);
     return Number.isNaN(n) ? {} : { llm_max_retries: n };
+  }
+
+  // 通常 / Hybrid の engine へそのまま渡る項目。欄が無いスイッチは送らない（engine の既定のまま）。
+  const ENGINE_SWITCHES = [
+    'adaptive_payloads', 'payload_evolution', 'payload_mutation', 'token_lifecycle_manager',
+    'checkpoint', 'relogin_on_expiry', 'sarif',
+  ];
+
+  function buildEngineFields(getVal, toggles) {
+    const out = {};
+    ENGINE_SWITCHES.forEach((name) => {
+      if (name in toggles) out[name] = Boolean(toggles[name]);
+    });
+    const texts = { ollama_url: 'cfgOllamaUrl', logged_in_marker: 'cfgLoggedInMarker', learning_file: 'cfgLearningFile' };
+    Object.entries(texts).forEach(([key, id]) => {
+      const value = getVal(id).trim();
+      if (value) out[key] = value;
+    });
+    return out;
   }
 
   /**
@@ -1018,6 +1056,7 @@
         agent_experience_memory: Boolean(toggles.agent_experience_memory),
         agent_grounding_tools: toggles.agent_grounding_tools !== false,
         exploration_only_profile: Boolean(toggles.exploration_only_profile),
+        storage_state: getVal('cfgStorageState').trim(),
         headless: true,
         open_report: true,
       };
@@ -1126,6 +1165,8 @@
         auto_register_count: parseIntOrDefault(getVal('cfgAutoRegisterCount'), 2),
         header_scope_enforce: Boolean(toggles.header_scope_enforce),
         popup_header_intercept: Boolean(toggles.popup_header_intercept),
+        storage_state: getVal('cfgStorageState').trim(),
+        ...buildEngineFields(getVal, toggles),
       };
     }
 
@@ -1225,6 +1266,7 @@
       flows: getFlowsLocal(),
       header_scope_enforce: Boolean(toggles.header_scope_enforce),
       popup_header_intercept: Boolean(toggles.popup_header_intercept),
+      ...buildEngineFields(getVal, toggles),
     };
 
     return config;
@@ -1949,6 +1991,18 @@
     let onSetupModeChangedForProbe = null;
     const fieldMap = {};
     const fieldWrappers = [];
+    const sourceNotes = new Map();
+    const isEnglish = String((doc.documentElement && doc.documentElement.lang) || 'ja').toLowerCase().startsWith('en');
+    const SOURCE_LABELS = isEnglish
+      ? { screen: 'this screen', preset: 'preset', yaml: 'config file', env: 'environment variable', default: 'default' }
+      : { screen: '画面', preset: 'preset', yaml: '設定ファイル', env: '環境変数', default: '既定' };
+    // 欄の値の出所。利用者の入力と preset で上書きしたら表示を変える。
+    function markSource(key, source) {
+      const note = sourceNotes.get(key);
+      if (!note) return;
+      note.dataset.source = source;
+      note.textContent = `${isEnglish ? 'Source' : '出所'}: ${SOURCE_LABELS[source]}`;
+    }
     const fieldsByKey = {};
     for (const f of (schema.fields || [])) {
       fieldsByKey[f.key] = f;
@@ -2370,7 +2424,7 @@
     (function showServerState() {
       const server = options.serverDefaults;
       if (!server) return;
-      const isEn = String((doc.documentElement && doc.documentElement.lang) || 'ja').toLowerCase().startsWith('en');
+      const isEn = isEnglish;
       const wrapperOf = (key) => fieldWrappers.find((item) => item.dataset.fieldKey === key);
       const addNote = (wrapper, className, text) => {
         const note = doc.createElement('div');
@@ -2378,6 +2432,28 @@
         note.textContent = text;
         wrapper.appendChild(note);
       };
+
+      const scopeNote = doc.createElement('div');
+      scopeNote.id = 'setupScopeNote';
+      scopeNote.className = 'setup-readiness-desc';
+      scopeNote.textContent = isEn
+        ? 'Changes on this page apply to this scan only. The config file is not modified.'
+        : 'この画面の変更は、この検査だけに適用します。設定ファイルは書き換えません。';
+      header.appendChild(scopeNote);
+
+      fieldWrappers.forEach((wrapper) => {
+        const key = wrapper.dataset.fieldKey;
+        // 一覧の入力（アカウント・フロー）は単一の初期値を持たない。
+        if (!key || key === 'accounts' || key === 'flows') return;
+        const note = doc.createElement('div');
+        note.className = 'setup-field-source setup-readiness-desc';
+        sourceNotes.set(key, note);
+        wrapper.appendChild(note);
+        markSource(key, (server.env_locked || {})[key] ? 'env' : ((server.setting_sources || {})[key] || 'default'));
+        if (typeof wrapper.addEventListener === 'function') {
+          ['input', 'change'].forEach((type) => wrapper.addEventListener(type, () => markSource(key, 'screen')));
+        }
+      });
 
       // 環境変数で固定されている項目は、実際に使う値を読み取り専用で見せる。
       Object.entries(server.env_locked || {}).forEach(([key, lock]) => {
@@ -3212,6 +3288,7 @@
 
       if (updateFields && profile.overrides) {
         for (const [key, value] of Object.entries(profile.overrides)) {
+          markSource(key, 'preset');
           if (key.startsWith('toggles.')) {
             const toggleKey = key.slice(8);
             const cb = (typeof doc.querySelector === 'function') ? doc.querySelector(`input[data-toggle="${toggleKey}"]`) : null;

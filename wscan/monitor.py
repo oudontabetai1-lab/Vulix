@@ -430,7 +430,7 @@ def _completion_status_message(status: str) -> str:
 # スキャン設定には取り込まない（REST・WebSocket・ヘルパーの全受付経路で除く）。
 _DERIVED_CONFIG_KEYS = (
     "llm_effective_roles", "llm_profile_warnings", "env_locked",
-    "configured_secrets", "locked_exclusions",
+    "configured_secrets", "locked_exclusions", "setting_sources",
 )
 
 

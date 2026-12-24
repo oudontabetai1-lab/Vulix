@@ -291,6 +291,17 @@ FIELDS = (
     _field("low_priv_cookies", "低権限 Cookie", "", redacted=True),
     _field("mfa_email_imap_password", "IMAP パスワード", "", redacted=True),
     _field("accounts", "アカウント", [], redacted=True),
+    _field("toggles.adaptive_payloads", "適応ペイロード（LLM）", True),
+    _field("toggles.payload_evolution", "文脈適応ペイロード", True),
+    _field("toggles.payload_mutation", "ペイロード変異", True),
+    _field("toggles.token_lifecycle_manager", "フォームトークンの追随", False),
+    _field("toggles.checkpoint", "途中保存（再開用）", True),
+    _field("toggles.relogin_on_expiry", "セッション失効時の再ログイン", True),
+    _field("toggles.sarif", "SARIF 出力", True),
+    _field("logged_in_marker", "ログイン中を示す文字列", "", redacted=True),
+    _field("ollama_url", "Ollama URL", "http://localhost:11434", redacted=True),
+    _field("learning_file", "学習データのファイル", "", redacted=True),
+    _field("storage_state", "ブラウザ状態ファイル", "", modes=("agent", "hybrid"), redacted=True),
 )
 
 # Metadata extends the existing form declarations while preserving their legacy shape.
@@ -362,7 +373,7 @@ for _name in ("ollama_model", "openai_model", "gemini_model", "claude_model", "r
               "llm_send_policy", "allow_external_llm", "allowed_llm_endpoints"):
     _wire(_name, _name, _name)
 _wire("openai_base_url", "openai_base_url", "llm_base_url")
-_wire("ollama_url", "ollama_url", "ollama_url", default="http://localhost:11434", form=False)
+_wire("ollama_url", "ollama_url", "ollama_url")
 _wire("llm_timeout_seconds", "llm_timeout_seconds", "llm_timeout")
 _wire("llm_stream_timeout_seconds", "llm_stream_timeout_seconds", "llm_stream_timeout")
 _wire("llm_max_retries", "llm_max_retries")
@@ -422,14 +433,23 @@ _wire("cookies", "cookies", "cookie", form=False)
 _wire("low_priv_cookies", "low_priv_cookies", "low_priv_cookies", form=False)
 _wire("accounts", "accounts", "accounts", form=False)
 _wire("mfa_email_imap_password", cli="mfa_email_imap_password", form=False)
-# 画面の項目がまだ無い engine の設定。
-_wire("adaptive_payloads", "enable_adaptive_payloads", "!no_adaptive_payloads", request="", cfg="",
-      form=False, default=True)
-_wire("checkpoint", "enable_checkpoint", "!no_checkpoint", request="", cfg="", form=False, default=True)
-_wire("relogin_on_expiry", "relogin_on_expiry", "!no_relogin", request="", cfg="", form=False, default=True)
-_wire("sarif", "sarif", "!no_sarif", request="", cfg="", form=False, default=True)
+for _name, _engine, _dest in (
+    ("adaptive_payloads", "enable_adaptive_payloads", "!no_adaptive_payloads"),
+    ("checkpoint", "enable_checkpoint", "!no_checkpoint"),
+    ("relogin_on_expiry", "relogin_on_expiry", "!no_relogin"),
+    ("sarif", "sarif", "!no_sarif"),
+):
+    _wire(f"toggles.{_name}", _engine, _dest, cfg="")
+# CLI の引数が無いもの。初期値は設定ファイルの features.*。
+for _name, _engine in (("payload_evolution", "enable_payload_evolution"),
+                       ("payload_mutation", "enable_payload_mutation"),
+                       ("token_lifecycle_manager", "token_lifecycle_manager")):
+    _wire(f"toggles.{_name}", _engine)
+_wire("logged_in_marker", "logged_in_marker", "logged_in_marker", cfg="")
+_wire("storage_state", cli="storage_state", cfg="")  # Agent / Hybrid の呼び出し側が直接読む
+# 画面の項目を持たない engine の設定。
 for _name, _dest, _default in (
-    ("logged_in_marker", "logged_in_marker", ""), ("har_path", "har", ""),
+    ("har_path", "har", ""),
     ("api_spec_path", "api_spec", ""), ("previous_scan_dir", "previous_scan", None),
     ("resume_dir", "resume", ""), ("header_refresh_cmd", "header_refresh_cmd", ""),
 ):
@@ -439,15 +459,11 @@ _wire("notify_min_severity", "notify_min_severity", "notify_severity", request="
       form=False, default="high")
 _wire("header_refresh_interval", "header_refresh_interval", "header_refresh_interval", cfg="",
       form=False, default=0.0)
-_wire("learning_file", "learning_file", "learning_file", form=False, default="")
+_wire("learning_file", "learning_file", "learning_file")
 _wire("llm_concurrency", "llm_concurrency", "llm_concurrency", form=False, default=0)
 for _name in ("llm_connections", "role_connections", "llm_fallback"):
     _wire(_name, _name, request="", form=False)
 _wire("sasori_dir", "sasori_dir", request="", form=False, default="")
-# 受け口はあるが serve も CLI も渡していない engine の引数。
-for _name in ("payload_evolution", "payload_mutation"):
-    _wire(_name, f"enable_{_name}", request="", cfg="", form=False)
-
 # ── 設定ごとの入口 ──
 # 1 行 = 設定名 | 設定ファイルのパス | 環境変数 | WIRING の dest 以外の CLI 引数。複数は空白区切り、
 # パス末尾の .* は配下すべて。scripts/check_settings_parity.py が実際の入口と照合する。
@@ -574,9 +590,9 @@ assessment_memory | assessment_memory.* | |
 toggles.enable_ai_analysis | features.ai_analysis | |
 toggles.enable_waf_detection | features.waf_detection | |
 toggles.enable_payload_learning | features.payload_learning | |
-payload_evolution | features.payload_evolution | |
-payload_mutation | features.payload_mutation | |
-token_lifecycle_manager | features.token_lifecycle_manager | |
+toggles.payload_evolution | features.payload_evolution | |
+toggles.payload_mutation | features.payload_mutation | |
+toggles.token_lifecycle_manager | features.token_lifecycle_manager | |
 toggles.community_payloads | features.community_payloads | |
 toggles.enable_sitemap_crawl | features.sitemap_crawl | |
 cvss_scores | features.cvss_scores | |
@@ -643,9 +659,6 @@ def _not_on_screen(reason, names):
 
 # 画面に置かない設定と、その理由。
 NOT_ON_SCREEN: dict[str, str] = {
-    **_not_on_screen("検査フォームに追加予定",
-                     "adaptive_payloads payload_evolution payload_mutation token_lifecycle_manager "
-                     "checkpoint relogin_on_expiry logged_in_marker sarif ollama_url learning_file storage_state"),
     **_not_on_screen("サーバー設定の画面で提供予定",
                      "allowed_target_hosts denied_target_hosts allowed_ws_origins trust_proxy "
                      "scan_timeout_minutes ws_send_timeout_seconds assessment_memory "
@@ -691,6 +704,12 @@ _API_AS_SENT = frozenset({
     "mfa_type",
 })
 _API_BOOL_OR_NONE = frozenset({"toggles.component_intel", "toggles.tls_scan"})
+# 要求で指定したときだけ engine へ渡すもの（省略時は engine の既定のまま）。
+_API_ONLY_IF_SENT = frozenset({
+    "toggles.adaptive_payloads", "toggles.payload_evolution", "toggles.payload_mutation",
+    "toggles.token_lifecycle_manager", "toggles.checkpoint", "toggles.relogin_on_expiry",
+    "toggles.sarif", "logged_in_marker",
+})
 # 要求の値を使わず、設定ファイルだけから決めるもの（オペレーター専用）。
 _API_YAML_ONLY = frozenset({"llm_connections", "role_connections", "llm_fallback", "sasori_dir"})
 # serve の呼び出し側が検証・合成して渡す engine の引数。
@@ -743,6 +762,25 @@ def form_defaults(cfg: Mapping) -> dict:
     return {**values, "toggles": toggles}
 
 
+def setting_sources(raw: Mapping, environ: Mapping) -> dict:
+    """serve のフォーム初期値の出所（"yaml" / "env"。内蔵の既定値は含めない）。"""
+    def configured(path):
+        node = raw
+        for part in path.split("."):
+            node = node.get(part) if isinstance(node, Mapping) else None
+        return node not in (None, "", [])
+
+    found: dict = {}
+    for key, wire in WIRING.items():
+        paths, env_names, _cli = SOURCES.get(key, ((), (), ()))
+        if wire.form and wire.cfg and any(configured(p) for p in paths):
+            found[key] = "yaml"
+        # 環境変数は、欄を空にしたときに使われる値（真偽値は画面の値が常に送られる）。
+        elif not isinstance(_BUILTIN[key], bool) and any(environ.get(name) for name in env_names):
+            found[key] = "env"
+    return found
+
+
 def request_keys() -> set[str]:
     """宣言を通じて serve の要求から読むキー。"""
     return {wire.request for wire in WIRING.values() if wire.request and wire.engine not in API_COMPUTED}
@@ -774,7 +812,7 @@ def engine_args_from_request(request: Mapping, cfg: Mapping) -> dict:
         if key in _API_YAML_ONLY:
             args[wire.engine] = cfg.get(wire.cfg, _BUILTIN[key])
             continue
-        if not wire.request:
+        if not wire.request or (key in _API_ONLY_IF_SENT and request.get(wire.request) is None):
             continue
         default = _API_OMITTED.get(key, _BUILTIN[key])
         layers = [("request", request, wire.request)]

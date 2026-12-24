@@ -345,15 +345,24 @@ def test_app_form_starts_from_configured_values_and_keeps_user_changes(tmp_path,
             page = await browser.new_page()
             await page.goto(f"{client.base_url}/app#/setup", wait_until="domcontentloaded")
             await page.locator("#cfgTargetUrls").wait_for(state="attached")
+            read_sources = """() => Object.fromEntries([...document.querySelectorAll('.setup-field-source')]
+                .map((n) => [n.parentElement.dataset.fieldKey, n.dataset.source]))"""
+            seen["sources_before"] = await page.evaluate(read_sources)
             # 利用者の操作（折りたたみの中の欄もあるので、値を直接変える）。
             await page.evaluate("""() => {
               for (const [id, value] of [['cfgDelay', '0'], ['cfgNavigationRetries', '0'], ['cfgTargetUrls', ''], ['cfgExcludeUrls', '']]) {
-                document.getElementById(id).value = value;
+                const el = document.getElementById(id);
+                el.value = value;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
               }
-              for (const name of ['enable_waf_detection', 'auto_spa_crawl']) {
-                document.querySelector(`input[data-toggle="${name}"]`).checked = false;
+              document.getElementById('cfgLoggedInMarker').value = 'Sign out';
+              for (const name of ['enable_waf_detection', 'auto_spa_crawl', 'checkpoint', 'sarif']) {
+                const el = document.querySelector(`input[data-toggle="${name}"]`);
+                el.checked = false;
+                el.dispatchEvent(new Event('change', { bubbles: true }));
               }
             }""")
+            seen["sources_after"] = await page.evaluate(read_sources)
             await page.locator("#cfgInputUrl").fill(TARGET)
             before = len(captured)
             await page.locator("#setupStartScanBtn").click()
@@ -377,6 +386,12 @@ def test_app_form_starts_from_configured_values_and_keeps_user_changes(tmp_path,
     assert changed["enable_waf_detection"] is False and changed["auto_spa_crawl"] is False
     assert changed["exclude_urls"] == _CONFIGURED["exclude_urls"]  # 設定ファイルの除外は外せない
     assert changed["depth"] == 5
+    # 画面に足した項目も、利用者の値が engine へ届く。
+    assert changed["enable_checkpoint"] is False and changed["sarif"] is False
+    assert changed["logged_in_marker"] == "Sign out"
+    before, after = seen["sources_before"], seen["sources_after"]
+    assert (before["depth"], before["toggles.checkpoint"]) == ("yaml", "default")
+    assert (after["request_delay"], after["toggles.checkpoint"], after["depth"]) == ("screen", "screen", "yaml")
     assert "dummy-value" not in seen["defaults"] and "dummy-user" not in seen["defaults"]
     assert "設定ファイルを編集" in seen["locked"] and "dummy-value" not in seen["locked"]
     assert "設定ファイルに設定あり" in seen["secret_hint"]

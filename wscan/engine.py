@@ -1090,6 +1090,7 @@ class ScanEngine:
         enable_payload_evolution: Optional[bool] = None,
         enable_payload_mutation: Optional[bool] = None,
         enable_adaptive_payloads: bool = True,
+        token_lifecycle_manager: Optional[bool] = None,
         enable_sitemap_crawl: bool = True,
         enable_llm_web_browsing: bool = False,
         # Concurrent scanning
@@ -1227,7 +1228,10 @@ class ScanEngine:
             canonical_state_profile = "unrestricted"
         self.state_profile = canonical_state_profile
         # token lifecycle Increment 1: httpx FORM トークン lifecycle マネージャ（既定 off。ダッシュボード露出は後続）
-        self.token_lifecycle_manager = _token_lifecycle_manager_enabled_by_config()
+        self.token_lifecycle_manager = (
+            _token_lifecycle_manager_enabled_by_config()
+            if token_lifecycle_manager is None else bool(token_lifecycle_manager)
+        )
         # account_sessions: resolved at run time — list of {"username":, "cookies":, "role":}
         self.account_sessions: list = []
         self.account_auth_outcomes: list[dict] = []

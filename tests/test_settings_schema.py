@@ -14,7 +14,7 @@ from wscan.monitor import MonitorServer
 from wscan.settings_schema import (
     form_defaults,
     ALL_MODES, FIELDS, PROFILES, SCHEMA_VERSION, build_effective_config,
-    build_settings_schema, validate_settings_schema, validate_ui_exposure,
+    build_settings_schema, validate_settings_schema, validate_ui_exposure, setting_sources,
 )
 
 
@@ -270,7 +270,7 @@ function setStatus() {}
 function alert(message) {throw new Error(message);}
 """
     for helper in ("mfaImapFields", "mfaTotpFields", "parseHeaderText", "authHeaderFields",
-                   "timeWindowFields", "mfaImapPassword", function):
+                   "timeWindowFields", "mfaImapPassword", "engineFields", function):
         script += "\n" + _dashboard_function(helper)
     script += f"\n{function}(); process.stdout.write(JSON.stringify(Object.keys(sent)));"
     completed = subprocess.run(["node", "-e", script], check=True, capture_output=True, text=True)
@@ -289,3 +289,12 @@ function alert(message) {throw new Error(message);}
     declared = {aliases.get(f["key"][8:], f["key"][8:]) if f["key"].startswith("toggles.") else f["key"]
                 for f in FIELDS if mode in f["applicable_modes"]}
     assert submitted <= declared, submitted - declared
+
+
+def test_setting_sources_name_where_each_initial_value_comes_from():
+    raw = {"scan": {"depth": 3, "max_forms": None}, "auth": {"bearer_token": ""},
+           "features": {"waf_detection": False}}
+    environ = {"WSCAN_BEARER": "dummy", "WSCAN_HEADER_SCOPE_ENFORCE": "0"}
+    assert setting_sources(raw, environ) == {
+        "depth": "yaml", "toggles.enable_waf_detection": "yaml", "bearer": "env",
+    }

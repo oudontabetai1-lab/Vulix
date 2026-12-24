@@ -28,6 +28,7 @@ from wscan import llm_privacy as _llm_privacy  # noqa: E402
 from wscan import output_masks  # noqa: E402
 from wscan.settings_schema import (
     engine_args_from_args, engine_args_from_request, form_defaults, merge_exclusions,
+    setting_sources,
 )
 from wscan.request_paths import REQUEST_PATH_FIELDS, RequestPathError  # noqa: E402
 
@@ -101,6 +102,7 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
         return cfg
 
     # ── Flatten into a single namespace ──────────────────────────
+    cfg["setting_sources"] = setting_sources(raw, os.environ)
     memory_cfg = raw.get("assessment_memory", {})
     cfg["assessment_memory"] = memory_cfg if isinstance(memory_cfg, dict) else {}
     from wscan.workspace_model import load_workspace_config
@@ -256,6 +258,10 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
     cfg["agent_experience_memory"] = bool(f.get("agent_experience_memory", False))
     cfg["agent_grounding_tools"]   = bool(f.get("agent_grounding_tools", True))
     cfg["exploration_only_profile"] = bool(f.get("exploration_only_profile", False))
+    # engine も同じ設定ファイルから読む値。画面の初期値を合わせる。
+    cfg["payload_evolution"]        = bool(f.get("payload_evolution", True))
+    cfg["payload_mutation"]         = bool(f.get("payload_mutation", True))
+    cfg["token_lifecycle_manager"]  = bool(f.get("token_lifecycle_manager", False))
     cfg["sasori_crawl"]             = bool(f.get("sasori_crawl", False))
 
     cfg["learning_file"]           = str(le.get("file", "") or "")
@@ -3747,6 +3753,7 @@ async def run_serve(args):
     ]
     # 設定ファイルの除外は画面から外せないので、入力欄とは別に見せる。
     from wscan.url_scope import redact_config_lines
+    monitor.default_scan_cfg["setting_sources"] = _CFG.get("setting_sources", {})
     monitor.default_scan_cfg["locked_exclusions"] = {
         key: redact_config_lines(list(_CFG.get(key) or []))
         for key in ("exclude_fields", "exclude_urls")

@@ -422,6 +422,8 @@ def test_preflight_accepts_valid_url_list_shapes(monkeypatch, value):
 # 要求から読むキーのうち、ファイルの読み書きに使わないもの。
 # 新しいキーを読むようにしたら、パスなら REQUEST_PATH_FIELDS、そうでなければここへ足す。
 NOT_PATH_KEYS = set("""
+adaptive_payloads checkpoint logged_in_marker ollama_url payload_evolution payload_mutation
+relogin_on_expiry sarif token_lifecycle_manager
 _client_nonce access_urls accounts accounts_configured action actor agent_experience_memory
 agent_grounding_tools agent_jit_context agent_mode agent_model agent_ollama_url
 agent_runtime_profile agent_vision alerts all allow_external_llm allow_state_changing_probes

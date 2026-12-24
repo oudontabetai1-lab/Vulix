@@ -161,7 +161,7 @@ def test_payload_equivalence_vs_legacy_builder():
     for fn in [
         "mfaImapFields", "mfaTotpFields", "parseHeaderText",
         "authHeaderFields", "timeWindowFields", "mfaImapPassword",
-        "collectRoleModels", "collectAccounts", "collectFlows",
+        "collectRoleModels", "collectAccounts", "collectFlows", "engineFields",
     ]:
         match = re.search(r"function " + fn + r"\([^)]*\) \{.*?^\}", html, re.S | re.M)
         assert match, f"Legacy function {fn} not found in dashboard.html"
@@ -202,6 +202,13 @@ const cfgToggles = {{
   auto_register: false,
   tls_verify: false,
   agent_jit_context: false,
+  adaptive_payloads: true,
+  payload_evolution: true,
+  payload_mutation: true,
+  token_lifecycle_manager: false,
+  checkpoint: true,
+  relogin_on_expiry: true,
+  sarif: true,
 }};
 
 let cfgFlows = [];
@@ -373,6 +380,10 @@ const inputSets = [
     cfgLoginUserField: 'user_name',
     cfgLoginPassField: 'pass_word',
     cfgLoginSuccess: 'Welcome Admin',
+    cfgLoggedInMarker: 'Sign out',
+    cfgOllamaUrl: 'http://127.0.0.1:11434',
+    cfgLearningFile: 'output/learning.json',
+    cfgStorageState: 'output/state.json',
     cfgMfaType: 'email_imap',
     cfgMfaField: 'two_factor_code',
     cfgMfaEmailAccount: 'ops@secure.test',
