@@ -854,7 +854,7 @@ def engine_args_from_args(args: Any, cfg: Mapping) -> dict:
 
 
 # ── 危険な設定の確認 ──
-# 画面・REST・WS・サーバー設定の保存が共有する。サーバーの基準値より危険な側へ変える場合だけ返す。
+# 画面・REST・WS・通知と保持の保存が共有する。サーバーの基準値より危険な側へ変える場合だけ返す。
 _SEND_RANK = {"disabled": 0, "local_only": 1, "external_explicit": 2}
 
 
@@ -891,23 +891,6 @@ def _destination_changed(new, old):
     return bool(new) and new != old
 
 
-def _hosts_widened(new, old):
-    """許可ホスト一覧が広がるか（空は無制限。照合は target_in_scope と同じ）。"""
-    old = [h.lower().strip().strip(".") for h in old or []]
-    if not old:
-        return False
-    new = [h.lower().strip().strip(".") for h in new or []]
-    return not new or any(not any(h == a or h.endswith("." + a) for a in old) for h in new)
-
-
-def _items_added(new, old):
-    return bool(set(new or []) - set(old or []))
-
-
-def _items_removed(new, old):
-    return bool(set(old or []) - set(new or []))
-
-
 def _reduced(new, old):
     return (new or 0) > 0 and ((old or 0) <= 0 or new < old)
 
@@ -924,15 +907,7 @@ RISKY: dict[str, tuple] = {
     "allowed_llm_endpoints": (_endpoints_widened, "LLM の許可送信先を広げます"),
     **{key: (_external_url_changed, "LLM の送信先を外部の URL に変えます")
        for key in ("openai_base_url", "ollama_url", "agent_ollama_url", "hybrid_ollama_url")},
-    "allowed_target_hosts": (_hosts_widened, "検査を許可するホストを広げます"),
-    "denied_target_hosts": (_items_removed, "検査を拒否するホストを減らします"),
-    "allowed_ws_origins": (_items_added, "ダッシュボードへの接続を許可する Origin を増やします"),
-    "trust_proxy": (_turned_on, "プロキシが付ける接続元の情報を信頼します"),
     "webhook_url": (_destination_changed, "通知（検査対象と結果の要約）の送信先を変えます"),
-    **{f"component_intel.{name}_base_url": (_destination_changed, "製品名とバージョンの照会先を変えます")
-       for name in ("eol", "osv", "nvd")},
-    "component_intel.nvd_enabled": (_turned_on, "製品名とバージョンを NVD へ送ります"),
-    "assessment_memory": (_turned_on, "確認済みの知見を他の評価へ共有できるようにします"),
     **{key: (_reduced, "保持の上限を減らします。超えた古い検査結果は削除されます")
        for key in ("retention_days", "retention_max_scans", "retention_max_bytes")},
 }

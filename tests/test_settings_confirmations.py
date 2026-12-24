@@ -47,18 +47,6 @@ TABLE = [
     ("ollama_url", "http://localhost:11434", EXTERNAL, True),
     ("webhook_url", "", "https://hook.example.invalid/x", True),
     ("webhook_url", "https://hook.example.invalid/x", "", False),
-    ("allowed_target_hosts", ["a.example"], ["sub.a.example"], False),
-    ("allowed_target_hosts", ["a.example"], ["a.example", "b.example"], True),
-    ("allowed_target_hosts", ["a.example"], [], True),
-    ("allowed_target_hosts", [], ["b.example"], False),
-    ("denied_target_hosts", ["a.example"], [], True),
-    ("denied_target_hosts", [], ["a.example"], False),
-    ("allowed_ws_origins", [], ["http://x.example"], True),
-    ("trust_proxy", False, True, True),
-    ("component_intel.nvd_enabled", False, True, True),
-    ("component_intel.osv_base_url", "https://osv.example.invalid", "https://o.example.invalid", True),
-    ("assessment_memory", False, True, True),
-    ("retention_days", 0, 30, True),
     ("retention_days", 30, 7, True),
     ("retention_days", 7, 30, False),
     ("retention_days", 7, 0, False),
@@ -72,13 +60,11 @@ def test_only_the_more_dangerous_side_is_reported(key, old, new, warns):
 
 
 def test_every_judged_key_is_covered_by_the_table():
-    # LLM の URL は 4 項目とも同じ判定、保持の上限は 3 項目とも同じ判定、照会先は 3 項目とも同じ判定。
+    # LLM の URL は 4 項目とも同じ判定、保持の上限は 3 項目とも同じ判定。
     representative = {
         "openai_base_url": "ollama_url", "agent_ollama_url": "ollama_url",
         "hybrid_ollama_url": "ollama_url", "retention_max_scans": "retention_days",
         "retention_max_bytes": "retention_days",
-        "component_intel.eol_base_url": "component_intel.osv_base_url",
-        "component_intel.nvd_base_url": "component_intel.osv_base_url",
     }
     covered = {row[0] for row in TABLE}
     assert {representative.get(key, key) for key in RISKY} <= covered
