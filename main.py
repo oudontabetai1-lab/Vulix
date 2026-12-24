@@ -33,7 +33,7 @@ from wscan.settings_schema import (
 )
 from wscan.request_paths import REQUEST_PATH_FIELDS, RequestPathError  # noqa: E402
 from wscan.mfa import (  # noqa: E402
-    MAIL_KEYS, imap_destination, mail_layers, merge_saved_mail, own_mailbox_problems,
+    MAIL_KEYS, imap_destination, mail_layers, merge_saved_mail, own_mailbox_problems, saved_mail_conflicts,
 )
 
 # ──────────────────────────────────────────────────────────────────
@@ -820,6 +820,12 @@ _WITHHELD_MAIL_HINT = (
 _INCOMPLETE_MAIL_REASON = (
     "パスワードを指定したメール（画面の保存値を含む）は利用者のメールとして使いますが、{items} が足りないか不正です。"
     "登録アカウントなどには切り替えません。{fix}")
+_SAVED_MAIL_CONFLICT_REASON = (
+    "画面で保存した MFA メールは、{items} と送り先が違うため使いません。どちらかをそろえる（設定ファイルと環境変数の変更は"
+    "サーバーの再起動が必要）か、検査の画面のメール MFA 欄にメールアドレス・IMAP ホスト・パスワードを指定してください。")
+_NO_MAIL_REASON = (
+    "この検査にはメールの指定が無く、送り先が設定ファイルと違うため、メール MFA を使いません。"
+    "検査の画面のメール MFA 欄にメールアドレス・IMAP ホスト・パスワードを指定してください。")
 _MAIL_ITEM_NAMES = {
     "mfa_email_address": "メールアドレス（mfa_email_address、name@example.com の形）",
     "mfa_email_imap_host": "IMAP ホスト（mfa_email_imap_host）",
@@ -885,9 +891,22 @@ def bind_server_secrets(cfg: dict, defaults: dict, environ, saved=None) -> tuple
                 resolved["mfa_type"] = ""
             else:
                 resolved["mfa_own_mailbox"] = True
-        elif not _secret_destination_matches("mfa_email", resolved, defaults):
-            withheld.append("mfa_email")
-            resolved["mfa_type"] = ""
+        else:
+            if not _secret_destination_matches("mfa_email", resolved, defaults):
+                withheld.append("mfa_email")
+                resolved["mfa_type"] = ""
+                named = ("mfa_email_account", *(k for name, k in MAIL_KEYS.items() if name != "ssl"))
+                if not (any(resolved.get(k) for k in named) or configured_mail or env_mail
+                        or defaults.get("mfa_email_account")
+                        or environ.get("WSCAN_MFA_EMAIL_ACCOUNT", "").strip()):
+                    mail_reason = _NO_MAIL_REASON
+            # 保存したパスワードが要るのに、ほかの指定と送り先が違って補えなかった。
+            conflicts = [] if password_before_saved or env_mail.get("password") else saved_mail_conflicts(
+                cfg, defaults, environ, saved or {})
+            if conflicts:
+                mail_reason = _SAVED_MAIL_CONFLICT_REASON.format(items="、".join(conflicts))
+                if "mfa_email" not in withheld:
+                    withheld.append("mfa_email")
     # 実際の送信先が設定外の検査には、環境変数の API キーを付けない（llm_endpoint.resolve_api_key）。
     # 要求が base URL を省くと env か公式の宛先になるので、要求の欄でなく解決後の値で判定する。
     providers = (cfg.get("llm"), cfg.get("hybrid_llm") if cfg.get("hybrid_mode") else None)
