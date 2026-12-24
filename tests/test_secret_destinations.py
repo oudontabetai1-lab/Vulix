@@ -408,3 +408,12 @@ def test_a_given_totp_input_is_never_mixed_with_server_sources(given):
     assert {"totp_uri": config.totp_uri, "totp_secret": config.totp_secret, "totp_qr": config.totp_qr} == {
         "totp_uri": "", "totp_secret": "", "totp_qr": "", **given}
     assert config.totp_args == []
+
+
+@pytest.mark.parametrize("key", ["mfa_totp_uri", "mfa_totp_secret", "mfa_totp_qr"])
+def test_a_blank_looking_totp_input_counts_as_unspecified(key):
+    resolved, withheld = main.bind_server_secrets(
+        {"url": "https://other.example/", key: " \t "}, {"login_url": "https://app.example/"},
+        {"WSCAN_TOTP_SECRET": "DUMMY"})
+    assert resolved[key] == "" and resolved["mfa_type"] == ""
+    assert [n["key"] for n in withheld] == ["mfa_totp"]

@@ -669,8 +669,9 @@ def resolve_submitted_totp_sources(
     採用し、空だった項目を config で補わない。3項目とも空の場合に限り config
     の値へフォールバックする。
     """
+    # 空白だけの値は未指定。後段のパス検査が空にするので、ここで指定ありと数えると判定がずれる。
     submitted = tuple(
-        (cfg or {}).get(key, "") or "" for key in _TOTP_SOURCE_KEYS
+        str((cfg or {}).get(key) or "").strip() for key in _TOTP_SOURCE_KEYS
     )
     if any(submitted):
         return submitted
