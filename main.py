@@ -683,14 +683,40 @@ _MAIL_DESTINATION_KEYS = {
 }
 
 
-def _origin(url) -> tuple:
-    parts = urlsplit(str(url or "").strip())
+def _origin(url) -> tuple | None:
+    """秘密の送り先の比較用。ブラウザと解釈が割れ得る URL は None（どれとも一致させない）。"""
+    text = str(url or "").strip()
+    # ブラウザは "\\" を "/" と読むので、ホストの解釈が Python と変わる。
+    if "\\" in text or any(c.isspace() or not c.isprintable() for c in text):
+        return None
     try:
+        parts = urlsplit(text)
         port = parts.port
     except ValueError:
-        port = -1
+        return None
     scheme = parts.scheme.lower()
-    return scheme, parts.hostname or parts.path, port or {"http": 80, "https": 443}.get(scheme)
+    if scheme not in ("http", "https") or not parts.hostname:
+        return None
+    return scheme, parts.hostname, port or (80 if scheme == "http" else 443)
+
+
+def _login_destination_matches(cfg: dict, defaults: dict) -> bool:
+    """要求の送り先がすべて、設定ファイルが指す送り先（login_url と target_urls）に含まれるか。
+
+    ブラウザはログインだけでなく対象のフォームにもパスワードを入力するので、対象 URL も比べる。
+    """
+    login_url = cfg.get("login_url")
+    configured_urls = [defaults.get("login_url"), *(defaults.get("target_urls") or [])]
+    if not any(configured_urls):
+        # 設定ファイルに送り先が無い。要求が login_url を指定したら別の送り先とみなす。
+        return not login_url
+    configured = {_origin(u) for u in configured_urls if u} - {None}
+    targets = cfg.get("target_urls") or []
+    if isinstance(targets, str):
+        targets = targets.replace(",", "\n").split()
+    elif not isinstance(targets, (list, tuple)):
+        return False
+    return all(_origin(u) in configured for u in (login_url, cfg.get("url"), *targets) if u)
 
 
 def _secret_destination_matches(key: str, cfg: dict, defaults: dict) -> bool:
@@ -699,9 +725,8 @@ def _secret_destination_matches(key: str, cfg: dict, defaults: dict) -> bool:
     要求で指定の無い項目は、設定ファイルと同じとみなす。
     """
     if key in ("auth_user", "auth_pass"):
-        login_url, user = cfg.get("login_url"), cfg.get("auth_user")
-        return ((not login_url or _origin(login_url) == _origin(defaults.get("login_url")))
-                and (not user or user == defaults.get("auth_user")))
+        user = cfg.get("auth_user")
+        return (not user or user == defaults.get("auth_user")) and _login_destination_matches(cfg, defaults)
     if key == "mfa_email_imap_password":
         configured = {name: defaults.get(k) for name, k in _MAIL_DESTINATION_KEYS.items()}
         requested = {name: cfg[k] if cfg.get(k) not in (None, "") else configured[name]

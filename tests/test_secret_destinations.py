@@ -31,6 +31,32 @@ def test_login_password_stays_with_its_destination(request_, filled):
     assert (resolved.get("auth_pass") == "dummy-login-pass") == filled
 
 
+@pytest.mark.parametrize("request_,filled", [
+    ({"url": "https://app.example/search"}, True),
+    ({"url": "https://other.example/"}, False),  # 対象のフォームにもパスワードが入力される
+    ({"url": "http://app.example/"}, False),
+    ({"url": "https://app.example/", "target_urls": ["https://app.example/a"]}, True),
+    ({"url": "https://app.example/", "target_urls": ["https://other.example/a"]}, False),
+    ({"url": "https://app.example/", "target_urls": "https://app.example/a\nhttps://other.example/"}, False),
+    ({"url": "https://app.example/", "target_urls": 1}, False),
+    # ブラウザと Python でホストの解釈が割れる書き方は一致させない。
+    ({"url": "https://other.example\\@app.example/"}, False),
+    ({"login_url": "https://other.example\\@app.example/login"}, False),
+    ({"url": "https://app.example\t.other.example/"}, False),
+    ({"url": "https:/app.example/"}, False),
+    ({"url": "https://app.example:bad/"}, False),
+])
+def test_login_password_is_not_filled_for_another_target(request_, filled):
+    resolved = main.apply_config_secret_fallback(request_, YAML)
+    assert (resolved.get("auth_pass") == "dummy-login-pass") == filled
+    assert (resolved.get("auth_user") == "dummy-user") == filled
+
+
+def test_configured_target_urls_are_also_destinations():
+    defaults = {**YAML, "target_urls": ["https://api.example/"]}
+    assert main.apply_config_secret_fallback({"url": "https://api.example/x"}, defaults)["auth_pass"]
+
+
 def test_login_url_without_configured_url_is_a_new_destination():
     defaults = {"auth_user": "dummy-user", "auth_pass": "dummy-login-pass"}
     assert main.apply_config_secret_fallback({}, defaults)["auth_pass"] == "dummy-login-pass"
