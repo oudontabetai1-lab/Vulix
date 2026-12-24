@@ -14,15 +14,17 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import tempfile
 import ssl
 import time
 import threading
+import unicodedata
 import uuid
 import zipfile
 from pathlib import Path
 from typing import Set, Any, Iterable, Mapping, Optional
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from fastapi import FastAPI, File, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import (
@@ -395,14 +397,14 @@ def _flow_validation_error(flows) -> Optional[str]:
 
 
 def _scope_host(host: str) -> str:
-    """許可・拒否の照合に使う形。IPv6 は角括弧と表記の違いをそろえる。"""
-    host = (host or "").lower().strip().strip(".")
+    """許可・拒否の照合に使う形。ブラウザが同じ宛先とみなす表記の違いをそろえる。"""
+    host = unicodedata.normalize("NFKC", unquote(host or "")).replace("。", ".").lower().strip().strip(".")
     bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
-    if ":" not in bare:
-        return host
     try:
-        address = ipaddress.IPv6Address(bare)
-    except ValueError:
+        if ":" not in bare:
+            return socket.inet_ntoa(socket.inet_aton(bare))  # 127.1 や 0x7f000001（名前解決はしない）
+        address = ipaddress.IPv6Address(bare.split("%")[0])
+    except (OSError, ValueError):
         return host
     return str(address.ipv4_mapped or address)
 
