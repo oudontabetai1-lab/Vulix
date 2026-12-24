@@ -856,10 +856,16 @@ def bind_server_secrets(cfg: dict, defaults: dict, environ, saved=None) -> tuple
         # 受け取ったコードはログイン先へ入力される。パスワードを出した層で決める：
         # 要求と画面の保存値は利用者のメール、設定ファイル・env・MCP 側の登録アカウントはサーバーのメール。
         merged = merge_saved_mail(resolved, defaults, environ, saved or {})
-        has_host = merged.get("mfa_email_imap_host") or configured_mail.get("host") or env_mail.get("host")
+        # engine に渡るのは要求（保存値を補った後）の値だけで、足りない項目は env か登録アカウントが使われる。
+        complete = all(str(merged.get(name) or "").strip() for name in (
+            "mfa_email_address", "mfa_email_imap_host", "mfa_email_imap_password"))
+        # 登録アカウント名と生の env 上書きは、入力した値より優先されうる。
+        server_account = (cfg.get("mfa_email_account") or defaults.get("mfa_email_account")
+                          or any(environ.get(name, "").strip() for name in (
+                              "WSCAN_MFA_EMAIL_ACCOUNT", "WSCAN_MFA_EMAIL_SERVER_ENV")))
         server_password = env_mail.get("password") or configured_mail.get("password")
-        users_mail = has_host and (str(cfg.get("mfa_email_imap_password") or "").strip() or (
-            not server_password and merged.get("mfa_email_imap_password")))
+        users_mail = complete and not server_account and (
+            str(cfg.get("mfa_email_imap_password") or "").strip() or not server_password)
         if not users_mail and not _secret_destination_matches("mfa_email", resolved, defaults):
             withheld.append("mfa_email")
             resolved["mfa_type"] = ""

@@ -441,7 +441,22 @@ YAML_MAILBOX = {"mfa_email_imap_host": "imap.yaml", "mfa_email_address": "box@ma
 @pytest.mark.parametrize("request_,yaml_,env,saved,users_mail", [
     # 利用者のメール（画面の保存値・要求の指定）は、指定した対象でそのまま使う。
     ({}, {}, {}, MAIL, True),
-    ({"mfa_email_imap_host": "imap.own", "mfa_email_imap_password": "dummy-typed"}, {}, {}, {}, True),
+    ({"mfa_email_address": "me@mail.example", "mfa_email_imap_host": "imap.own",
+      "mfa_email_imap_password": "dummy-typed"}, {}, {}, {}, True),
+    # engine に渡るのは要求と保存値だけ。3 つが揃わなければ、登録アカウントや env の値が読まれうる。
+    ({"mfa_email_imap_host": "imap.own", "mfa_email_imap_password": "dummy-typed"}, {}, {}, {}, False),
+    ({"mfa_email_address": "me@mail.example", "mfa_email_imap_password": "dummy-typed"},
+     {"mfa_email_imap_host": "imap.yaml"}, {}, {}, False),
+    ({"mfa_email_account": "registered", "mfa_email_imap_password": "dummy-typed"},
+     {"mfa_email_imap_host": "imap.yaml"}, {}, {}, False),
+    # 登録アカウント名と生の env 上書きは、入力した値より優先されうる。
+    *(({"mfa_email_address": "me@mail.example", "mfa_email_imap_host": "imap.own",
+        "mfa_email_imap_password": "dummy-typed", **request_}, yaml_, env, {}, False)
+      for request_, yaml_, env in (
+          ({"mfa_email_account": "registered"}, {}, {}),
+          ({}, {"mfa_email_account": "registered"}, {}),
+          ({}, {}, {"WSCAN_MFA_EMAIL_ACCOUNT": "registered"}),
+          ({}, {}, {"WSCAN_MFA_EMAIL_SERVER_ENV": '{"MCP_EMAIL_SERVER_IMAP_HOST": "imap.env"}'}))),
     # サーバーのメール（env・設定ファイル・登録アカウント）は、設定した対象にだけ使う。
     ({}, {}, ENV_MAILBOX, {}, False),
     ({}, YAML_MAILBOX, {}, {}, False),

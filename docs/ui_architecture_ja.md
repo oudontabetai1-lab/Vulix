@@ -551,7 +551,7 @@ Vulix の UI は、当初 `templates/dashboard.html` という単一の大規模
    - proxy・CA の差し替えと TLS 検証の緩和（全秘密）、認証ヘッダの対象限定を外す指定（Bearer と追加ヘッダ）も、補わない理由です。
    - MFA メールのパスワードは接続先（ホスト・ポート・TLS・ユーザー）の一致で判定します。
    - engine が直接読む環境変数の TOTP / IMAP パスワードと外部 TOTP プロバイダは、使わない場合に `mfa_type` を `""` にします。指定された TOTP の入力は単独で使い、環境変数の値や外部プロバイダへ切り替えません（`MFAConfig.from_env`）。
-   - MFA メールのコードはログイン先へ入力されます。パスワードが設定ファイル・env にある場合と登録アカウントの場合は、上の送り先でなければ `mfa_type` を `""` にします。要求と画面の保存値のメールは、そのまま使います（どちらかはパスワードを出した層で決めます）。
+   - MFA メールのコードはログイン先へ入力されます。パスワードが設定ファイル・env にある場合と登録アカウントの場合は、上の送り先でなければ `mfa_type` を `""` にします。要求と画面の保存値のメールは、アドレス・ホスト・パスワードが engine へ渡る値に揃い、登録アカウント名と `WSCAN_MFA_EMAIL_SERVER_ENV` の指定が無い場合にそのまま使います（どちらの層かはパスワードの指定元で決めます）。
    - 環境変数の LLM API キーは `llm_endpoint.resolve_api_key(provider, base_url)` が判定します。serve だけが `serve_base_url`（設定ファイルの base URL）を入れ、設定外の送信先には `NO_API_KEY` を返します。要求の送信先が入りうるのは暗黙の `default` 接続と Agent の主接続で、`llm.connections` に書いた接続は対象外です。
    - 使わなかった項目名と直し方は、`/api/v1/scan/check` の `notices`、REST の `warnings`、`scan_warnings`、`/api/v1/scan/status` の `withheld_secrets`、コンソール、`wave_errors` に出します。
 6. **危険な設定の確認 (`wscan/settings_schema.py` `RISKY` / `missing_confirmations`)**:
