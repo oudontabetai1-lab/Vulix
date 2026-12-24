@@ -543,6 +543,68 @@ def imap_destination(values: Mapping) -> tuple:
             str(values.get("user") or values.get("address") or "").strip())
 
 
+# 送り先の項目名 -> 検査の要求・設定ファイルのキー。パスワードは "password" で別に扱う。
+MAIL_KEYS = {
+    "address": "mfa_email_address", "host": "mfa_email_imap_host", "port": "mfa_email_imap_port",
+    "user": "mfa_email_imap_user", "ssl": "mfa_email_imap_ssl",
+}
+_MAIL_PASSWORD_KEY = "mfa_email_imap_password"
+
+
+def _given(value) -> bool:
+    return value not in (None, "")
+
+
+def mail_layers(yaml_cfg: Mapping, environ: Mapping) -> tuple[dict, dict]:
+    """設定ファイルと環境変数が指定している MFA メールの値（指定のある項目だけ）。"""
+    from .settings_schema import SOURCES
+
+    def env(key):
+        return next((environ[n] for n in SOURCES[key][1] if environ.get(n, "").strip()), "")
+
+    keys = {**MAIL_KEYS, "password": _MAIL_PASSWORD_KEY}
+    return tuple({name: value for name, key in keys.items() if _given(value := read(key))}
+                 for read in (yaml_cfg.get, env))
+
+
+def merge_saved_mail(cfg: Mapping, yaml_cfg: Mapping, environ: Mapping, saved: Mapping) -> dict:
+    """画面で保存した MFA メールを、要求・設定ファイル・環境変数に指定の無い項目へ補う。
+
+    保存値が一番弱い。ほかの指定と送り先が違う場合や、登録済みアカウント名の指定がある場合は何も補わない。
+    """
+    result = dict(cfg)
+    if not saved.get("host"):
+        return result
+    if (cfg.get("mfa_email_account") or yaml_cfg.get("mfa_email_account")
+            or environ.get("WSCAN_MFA_EMAIL_ACCOUNT", "").strip()):
+        return result
+    configured, env = mail_layers(yaml_cfg, environ)
+    elsewhere = {**env, **configured, **{
+        name: cfg[key] for name, key in MAIL_KEYS.items() if _given(cfg.get(key))}}
+    if imap_destination({**saved, **elsewhere}) != imap_destination(saved):
+        return result
+    for name, key in MAIL_KEYS.items():
+        if name not in elsewhere and _given(saved.get(name)):
+            result[key] = saved[name]
+    if not (cfg.get(_MAIL_PASSWORD_KEY) or configured.get("password") or env.get("password")):
+        result[_MAIL_PASSWORD_KEY] = saved.get("password", "")
+    return result
+
+
+def mail_test_target(yaml_cfg: Mapping, environ: Mapping, saved: Mapping) -> dict:
+    """接続テストで使う値。パスワードは、それを指定した層の送り先と一致するときだけ含める。"""
+    configured, env = mail_layers(yaml_cfg, environ)
+    layers = (configured, env, dict(saved))
+    values: dict = {}
+    for layer in reversed(layers):
+        values.update({k: v for k, v in layer.items() if k != "password" and _given(v)})
+    values["password"] = next(
+        (layer["password"] for layer in layers
+         if layer.get("password") and layer.get("host") and imap_destination(layer) == imap_destination(values)),
+        "")
+    return values
+
+
 def build_email_server_env(config: "MFAConfig") -> dict:
     """動的 IMAP 設定を mcp-email-server 用の ``MCP_EMAIL_SERVER_*`` env へ変換する（純粋関数）。
 

@@ -419,6 +419,67 @@
     oobCard.appendChild(oobForm);
     root.appendChild(oobCard);
 
+    // ── MFA メール（保存値は一番弱い指定） ──
+    const mailCard = document.createElement('div');
+    mailCard.className = 'ui-card';
+    mailCard.id = 'mailCard';
+    const mailTitle = document.createElement('h3');
+    mailTitle.className = 'ui-card-title';
+    mailTitle.textContent = 'MFA メール受信（IMAP）';
+    mailCard.appendChild(mailTitle);
+    const mailForm = document.createElement('form');
+    mailForm.className = 'ui-form';
+    mailForm.setAttribute('onsubmit', 'return false;');
+    const mailInputs = {};
+    [['address', 'mailAddress', 'メールアドレス', 'email'], ['host', 'mailHost', 'IMAP ホスト', 'text'],
+      ['port', 'mailPort', 'ポート（空欄は自動）', 'text'], ['user', 'mailUser', 'ユーザー名（空欄はアドレス）', 'text'],
+      ['password', 'mailPassword', 'パスワード', 'password'], ['ssl', 'mailSsl', 'TLS を使う', 'checkbox'],
+    ].forEach(function (spec) {
+      const group = document.createElement('div');
+      group.className = 'ui-form-group';
+      const label = document.createElement('label');
+      label.className = 'ui-label';
+      label.htmlFor = spec[1];
+      label.textContent = spec[2];
+      const input = document.createElement('input');
+      input.id = spec[1];
+      input.type = spec[3];
+      if (spec[3] !== 'checkbox') {
+        input.className = 'ui-input';
+        input.autocomplete = spec[3] === 'password' ? 'new-password' : 'off';
+      }
+      group.appendChild(label);
+      group.appendChild(input);
+      mailForm.appendChild(group);
+      mailInputs[spec[0]] = input;
+    });
+    const mailActions = document.createElement('div');
+    mailActions.className = 'ui-actions';
+    const [saveMailBtn, testMailBtn, deleteMailBtn] = [
+      ['saveMailBtn', '保存', 'history-btn primary'], ['testMailBtn', '接続テスト', 'history-btn'],
+      ['deleteMailBtn', '削除', 'history-btn'],
+    ].map(function (spec) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.id = spec[0];
+      button.textContent = spec[1];
+      button.className = spec[2];
+      mailActions.appendChild(button);
+      return button;
+    });
+    const mailStatus = document.createElement('span');
+    mailStatus.id = 'mailStatus';
+    mailStatus.className = 'ui-status-text';
+    mailStatus.setAttribute('aria-live', 'polite');
+    mailActions.appendChild(mailStatus);
+    mailForm.appendChild(mailActions);
+    const mailNote = document.createElement('p');
+    mailNote.className = 'ui-note';
+    mailNote.id = 'mailNote';
+    mailForm.appendChild(mailNote);
+    mailCard.appendChild(mailForm);
+    root.appendChild(mailCard);
+
     // ── 2.5. Retention Policy & Monitor Buffer Card ──
     const retentionCard = document.createElement('div');
     retentionCard.className = 'ui-card';
@@ -679,6 +740,12 @@
       wsQueueLimitInput: wsQueueLimitInput,
       eventHistoryLimitInput: eventHistoryLimitInput,
       saveRetentionBtn: saveRetentionBtn,
+      mailInputs: mailInputs,
+      mailStatus: mailStatus,
+      mailNote: mailNote,
+      saveMailBtn: saveMailBtn,
+      testMailBtn: testMailBtn,
+      deleteMailBtn: deleteMailBtn,
       retentionStatus: retentionStatusSpan,
       modeSelect: modeSelect,
       profileSelect: profileSelect,
@@ -1156,7 +1223,58 @@
       }
     }
 
+    const MAIL_URL = '/api/v1/settings/mfa-email';
+
+    async function loadMailSettings() {
+      try {
+        const res = await scope.get(MAIL_URL);
+        if (!res || !res.ok || !res.data) return;
+        const data = res.data;
+        ['address', 'host', 'port', 'user'].forEach(function (name) {
+          dom.mailInputs[name].value = data[name] || '';
+        });
+        dom.mailInputs.ssl.checked = data.ssl !== false;
+        dom.mailInputs.password.value = '';
+        dom.mailInputs.password.placeholder = data.password_set ? '設定済み（変更時のみ入力）' : '';
+        const sources = Object.entries(data.overridden || {})
+          .map(([name, source]) => `${name}（${source === 'env' ? '環境変数' : '設定ファイル'}）`);
+        dom.mailNote.textContent = '保存値は、検査の画面・設定ファイル・環境変数に指定が無い項目にだけ使います。パスワードはこのサーバーに平文（所有者だけが読める権限）で保存します。'
+          + (sources.length ? ` 現在優先されている指定: ${sources.join(', ')}` : '');
+      } catch (_) {
+        dom.mailStatus.textContent = 'MFA メール設定を取得できません（利用不可）。';
+      }
+    }
+
+    async function mailRequest(send, done) {
+      dom.mailStatus.textContent = '処理中…';
+      try {
+        const res = await send();
+        const data = (res && res.data) || {};
+        if (!res || !res.ok || data.ok === false) {
+          dom.mailStatus.textContent = data.error || data.message || '失敗しました';
+          return;
+        }
+        dom.mailStatus.textContent = done;
+        await loadMailSettings();
+      } catch (_) {
+        dom.mailStatus.textContent = '失敗しました';
+      }
+    }
+
+    function saveMailSettings() {
+      const body = { ssl: Boolean(dom.mailInputs.ssl.checked) };
+      ['address', 'host', 'port', 'user', 'password'].forEach(function (name) {
+        body[name] = dom.mailInputs[name].value;
+      });
+      return mailRequest(() => scope.post(MAIL_URL, body), '保存しました');
+    }
+
     // Attach listeners
+    dom.saveMailBtn.addEventListener('click', saveMailSettings);
+    dom.testMailBtn.addEventListener('click', () => mailRequest(
+      () => scope.post(`${MAIL_URL}/test`), '接続できました（保存済みの値を使いました）'));
+    dom.deleteMailBtn.addEventListener('click', () => mailRequest(
+      () => scope.delete(MAIL_URL), '削除しました'));
     dom.saveSettingsBtn.addEventListener('click', saveNotifications);
     dom.testNotificationBtn.addEventListener('click', testNotifications);
     dom.deleteWebhookBtn.addEventListener('click', deleteWebhook);
@@ -1204,6 +1322,7 @@
     loadNotifications();
     loadOobSettings();
     loadRetentionSettings();
+    loadMailSettings();
     loadConfigData();
 
     return {
@@ -1217,6 +1336,7 @@
         loadNotifications();
         loadOobSettings();
         loadRetentionSettings();
+        loadMailSettings();
         loadConfigData();
       },
     };

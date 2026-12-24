@@ -1650,6 +1650,92 @@ class MonitorServer:
             )
             return JSONResponse(result)
 
+        @app.get("/api/v1/settings/mfa-email")
+        async def api_get_mail_settings():
+            """保存した MFA メール（パスワードは有無だけ）と、保存値より優先される指定の出所。"""
+            from wscan.mfa import MAIL_KEYS, mail_layers
+
+            saved = self.saved_mail()
+            configured, env = mail_layers(self.risk_baseline, os.environ)
+            return JSONResponse({
+                **{name: saved.get(name, "") for name in MAIL_KEYS},
+                "ssl": saved.get("ssl", True),
+                "password_set": bool(saved.get("password")),
+                "saved": bool(saved),
+                "overridden": {**{name: "env" for name in env}, **{name: "yaml" for name in configured}},
+            })
+
+        @app.post("/api/v1/settings/mfa-email")
+        async def api_set_mail_settings(request: Request):
+            from wscan.mfa import MAIL_KEYS, imap_destination
+
+            try:
+                body = await request.json()
+            except Exception:
+                return JSONResponse({"error": "Invalid JSON"}, status_code=400)
+            if not isinstance(body, dict):
+                return JSONResponse({"error": "JSON object required"}, status_code=400)
+            text = {name: str(body.get(name) or "") for name in ("address", "host", "port", "user", "password")}
+            if any(not c.isprintable() for value in text.values() for c in value):
+                return JSONResponse({"error": "制御文字は使用できません。"}, status_code=400)
+            values = {name: value if name == "password" else value.strip() for name, value in text.items()}
+            values["ssl"] = body.get("ssl") is not False
+            port = values["port"]
+            if port and not (port.isascii() and port.isdigit() and 0 < int(port) <= 65535):
+                return JSONResponse({"error": "port は 1 から 65535 の整数で指定してください。"}, status_code=400)
+            if not values["host"] or not (values["user"] or values["address"]):
+                return JSONResponse({"error": "host と、user か address は必須です。"}, status_code=400)
+            saved = self.saved_mail()
+            if not values["password"] and saved.get("password"):
+                if imap_destination(values) != imap_destination(saved):
+                    return JSONResponse(
+                        {"error": "接続先（ホスト・ポート・TLS・ユーザー）が変わるため、パスワードを入力し直してください。"},
+                        status_code=400,
+                    )
+                values["password"] = saved["password"]
+            settings = self._load_settings()
+            settings["mfa_email"] = {name: values[name] for name in (*MAIL_KEYS, "password")}
+            try:
+                self._save_settings(settings)
+            except Exception as exc:
+                return JSONResponse({"error": f"保存に失敗しました: {exc}"}, status_code=500)
+            self._audit("mfa_email_settings_update", self._client_ip(request),
+                        f"password_set={bool(values['password'])}")
+            return JSONResponse({"status": "ok"})
+
+        @app.delete("/api/v1/settings/mfa-email")
+        async def api_delete_mail_settings(request: Request):
+            settings = self._load_settings()
+            if settings.pop("mfa_email", None) is not None:
+                try:
+                    self._save_settings(settings)
+                except Exception as exc:
+                    return JSONResponse({"error": f"削除に失敗しました: {exc}"}, status_code=500)
+            self._audit("mfa_email_settings_delete", self._client_ip(request), "cleared=true")
+            return JSONResponse({"status": "ok"})
+
+        @app.post("/api/v1/settings/mfa-email/test")
+        async def api_test_mail_settings(request: Request):
+            """実効値で受信サーバーへ接続する。要求本文の宛先は受け取らない。"""
+            from wscan.mfa import mail_test_target
+            from wscan.oob_email import OOBEmailConfig, OOBEmailValidationError, test_oob_connection
+
+            values = mail_test_target(self.risk_baseline, os.environ, self.saved_mail())
+            if not values.get("host"):
+                return JSONResponse({"ok": False, "message":
+                                     "IMAP ホストが未指定です。登録済みアカウント名だけの構成はここではテストできません。"})
+            config = OOBEmailConfig.from_dict({
+                "host": values["host"], "port": values.get("port"), "password": values["password"],
+                "username": values.get("user") or values.get("address"),
+                "use_ssl": str(values.get("ssl", True)).strip().lower() not in ("false", "0", "no", "off"),
+            })
+            try:
+                result = await asyncio.to_thread(test_oob_connection, config, 10.0)
+            except OOBEmailValidationError:
+                result = {"ok": False, "message": "設定に制御文字が含まれています。"}
+            self._audit("mfa_email_settings_test", self._client_ip(request), f"ok={result['ok']}")
+            return JSONResponse(result)
+
         @app.get("/api/v1/schedules")
         async def api_get_schedules():
             """登録済みの定期スキャンを一覧で返す。"""
@@ -4210,6 +4296,11 @@ class MonitorServer:
     def _effective_oob_config(self):
         from wscan.oob_email import resolve_oob_config
         return resolve_oob_config(settings_path=self._settings_path())
+
+    def saved_mail(self) -> dict:
+        """画面で保存した MFA メール（パスワードを含む。応答には入れない）。"""
+        saved = self._load_settings().get("mfa_email")
+        return saved if isinstance(saved, dict) else {}
 
     def _saved_oob_dict(self) -> dict:
         return self._load_settings().get("oob") or {}

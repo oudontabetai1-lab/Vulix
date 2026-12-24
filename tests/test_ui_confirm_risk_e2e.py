@@ -208,3 +208,44 @@ def test_webhook_is_saved_only_after_confirmation(tmp_path, monkeypatch, screen)
 
     asyncio.run(scenario())
     assert len(seen) == 2 and "dummy-token" not in seen[0]
+
+
+def test_mail_settings_card_keeps_the_password_out_of_the_screen(tmp_path, monkeypatch):
+    require_browser()
+    _isolate(monkeypatch, tmp_path)
+
+    async def scenario():
+        from playwright.async_api import async_playwright
+
+        async with _serve(monkeypatch) as client, async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.goto(f"{client.base_url}/app#/settings", wait_until="domcontentloaded")
+
+            async def status(text):
+                await page.wait_for_function(
+                    "(t) => document.querySelector('#mailStatus').textContent.includes(t)", arg=text)
+
+            await page.locator("#mailAddress").fill("box@mail.example")
+            await page.locator("#mailHost").fill("127.0.0.1")
+            await page.locator("#mailPort").fill("1")
+            await page.locator("#mailPassword").fill("dummy-saved-pass")
+            await page.locator("#saveMailBtn").click()
+            await status("保存しました")
+            assert await page.locator("#mailPassword").input_value() == ""
+            # 空欄の保存では消えない。送り先を変えるなら入力し直し。
+            await page.locator("#saveMailBtn").click()
+            await status("保存しました")
+            await page.locator("#mailHost").fill("127.0.0.2")
+            await page.locator("#saveMailBtn").click()
+            await status("入力し直して")
+            saved = (await client.get("/api/v1/settings/mfa-email")).json()
+            assert saved["host"] == "127.0.0.1" and saved["password_set"] is True
+            assert "dummy-saved-pass" not in await page.content()
+            assert "dummy-saved-pass" not in await page.evaluate("() => JSON.stringify(localStorage)")
+            await page.locator("#deleteMailBtn").click()
+            await status("削除しました")
+            assert (await client.get("/api/v1/settings/mfa-email")).json()["saved"] is False
+            await browser.close()
+
+    asyncio.run(scenario())

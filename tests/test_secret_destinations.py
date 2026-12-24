@@ -1,10 +1,14 @@
 """保存した秘密・設定ファイルの秘密は、同じ送り先へだけ使う。"""
+import asyncio
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 
 import main
 import wscan.monitor as monitor_mod
-from wscan.mfa import imap_destination
+from tests.test_scan_engine_arguments import TARGET, _isolate, _serve
+from wscan.mfa import imap_destination, mail_test_target, merge_saved_mail
 
 YAML = {
     "login_url": "https://app.example/login", "auth_user": "dummy-user", "auth_pass": "dummy-login-pass",
@@ -143,3 +147,115 @@ def test_blank_oob_password_is_kept_only_for_the_same_destination(client, change
         entered = test_client.post("/api/v1/settings/oob", json={**blank, "password": "dummy-new-pass"})
         assert entered.status_code == 200
         assert monitor._saved_oob_dict()["password"] == "dummy-new-pass"
+
+
+# ── 画面で保存した MFA メール（一番弱い層） ──
+
+MAIL = {"address": "box@mail.example", "host": "imap.saved", "port": "", "user": "", "ssl": True,
+        "password": "dummy-saved-pass"}
+
+
+@pytest.mark.parametrize("request_,yaml_,env,host,password", [
+    ({}, {}, {}, "imap.saved", "dummy-saved-pass"),
+    ({"mfa_email_imap_host": "", "mfa_email_imap_password": None}, {}, {}, "imap.saved", "dummy-saved-pass"),
+    ({"mfa_email_imap_host": "IMAP.saved"}, {}, {}, "IMAP.saved", "dummy-saved-pass"),
+    ({"mfa_email_imap_host": "other.example"}, {}, {}, "other.example", None),
+    ({"mfa_email_imap_ssl": "false"}, {}, {}, None, None),
+    ({"mfa_email_imap_port": "143"}, {}, {}, None, None),
+    ({}, {"mfa_email_imap_host": "other.example"}, {}, None, None),
+    ({}, {}, {"WSCAN_MFA_EMAIL_IMAP_HOST": "other.example"}, None, None),
+    ({}, {}, {"WSCAN_MFA_EMAIL_USER": "another"}, None, None),
+    ({"mfa_email_imap_password": "dummy-typed"}, {}, {}, "imap.saved", "dummy-typed"),
+    ({}, {}, {"WSCAN_MFA_EMAIL_PASSWORD": "dummy-env"}, "imap.saved", None),
+    ({"mfa_email_account": "registered"}, {}, {}, None, None),
+    ({}, {"mfa_email_account": "registered"}, {}, None, None),
+    ({}, {}, {"WSCAN_MFA_EMAIL_ACCOUNT": "registered"}, None, None),
+])
+def test_saved_mail_fills_only_unspecified_values_for_its_destination(request_, yaml_, env, host, password):
+    result = merge_saved_mail(request_, yaml_, env, MAIL)
+    assert result.get("mfa_email_imap_host") == host
+    assert result.get("mfa_email_imap_password") == password
+
+
+@pytest.mark.parametrize("yaml_,env,saved,password", [
+    ({}, {}, MAIL, "dummy-saved-pass"),
+    ({}, {"WSCAN_MFA_EMAIL_PASSWORD": "dummy-env"}, MAIL, "dummy-saved-pass"),  # 送り先の無い env は使わない
+    ({}, {"WSCAN_MFA_EMAIL_PASSWORD": "dummy-env"}, {**MAIL, "password": ""}, ""),
+    ({"mfa_email_imap_host": "other.example"}, {}, MAIL, ""),
+    ({"mfa_email_imap_host": "imap.yaml", "mfa_email_imap_user": "u", "mfa_email_imap_password": "dummy-yaml"},
+     {}, MAIL, "dummy-yaml"),
+    ({"mfa_email_imap_password": "dummy-yaml"}, {}, {}, ""),
+    ({}, {"WSCAN_MFA_EMAIL_IMAP_HOST": "imap.env", "WSCAN_MFA_EMAIL_IMAP_PASSWORD": "dummy-env"}, {}, "dummy-env"),
+])
+def test_connection_test_password_is_bound_to_its_layer(yaml_, env, saved, password):
+    assert mail_test_target(yaml_, env, saved)["password"] == password
+
+
+@pytest.fixture
+def mail_client(tmp_path, monkeypatch):
+    import os
+
+    import wscan.oob_email as oob
+
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    for name in list(os.environ):
+        if name.startswith("WSCAN_MFA_"):
+            monkeypatch.delenv(name)
+    tried = []
+    monkeypatch.setattr(oob, "test_oob_connection",
+                        lambda config, timeout=10.0: tried.append(config) or {"ok": True, "message": "ok"})
+    monitor = monitor_mod.MonitorServer(port=0)
+    with TestClient(monitor.app, base_url="http://127.0.0.1") as test_client:
+        yield test_client, monitor, tried
+
+
+def test_mail_settings_save_test_delete_without_exposing_the_password(mail_client, tmp_path):
+    client, monitor, tried = mail_client
+    url = "/api/v1/settings/mfa-email"
+    assert client.get(url).json()["saved"] is False
+    assert client.post(url + "/test").json()["ok"] is False and not tried
+
+    body = {"address": "box@mail.example", "host": "imap.saved", "password": "dummy-saved-pass"}
+    assert client.post(url, json=body).status_code == 200
+    shown = client.get(url)
+    assert shown.json()["password_set"] is True and "dummy-saved-pass" not in shown.text
+
+    assert client.post(url, json={**body, "password": ""}).status_code == 200
+    assert monitor.saved_mail()["password"] == "dummy-saved-pass"
+    for change in ({"host": "other.example"}, {"ssl": False}, {"port": "143"}, {"user": "another"}):
+        response = client.post(url, json={**body, **change, "password": ""})
+        assert response.status_code == 400 and "dummy-saved-pass" not in response.text
+    assert monitor.saved_mail()["host"] == "imap.saved"
+    for bad in ({"port": "x"}, {"port": "70000"}, {"host": ""}, {"host": "a\r\nb"}):
+        assert client.post(url, json={**body, **bad}).status_code == 400
+
+    # 本文の宛先は使わない。
+    result = client.post(url + "/test", json={"host": "other.example"})
+    assert result.json()["ok"] and "dummy-saved-pass" not in result.text
+    assert (tried[0].host, tried[0].username, tried[0].password) == (
+        "imap.saved", "box@mail.example", "dummy-saved-pass")
+    audit = (tmp_path / "management_audit.jsonl").read_text()
+    assert "mfa_email_settings_test" in audit and "dummy-saved-pass" not in audit
+
+    assert client.delete(url).status_code == 200
+    assert monitor.saved_mail() == {}
+
+
+@pytest.mark.parametrize("request_,expected", [
+    ({}, ("imap.saved", "dummy-saved-pass")),
+    ({"mfa_email_imap_host": "other.example"}, ("other.example", "")),
+])
+def test_saved_mail_reaches_the_engine_through_serve(tmp_path, monkeypatch, request_, expected):
+    captured = _isolate(monkeypatch, tmp_path)
+    (tmp_path / "wscan_settings.json").write_text(json.dumps({"mfa_email": MAIL}), encoding="utf-8")
+
+    async def scenario():
+        async with _serve(monkeypatch) as client:
+            while not captured:
+                await client.post("/api/v1/scan", json={"config": {"url": TARGET, **request_}})
+                await asyncio.sleep(0.2)
+
+    asyncio.run(asyncio.wait_for(scenario(), 30))
+    imap = captured[0]["mfa_email_imap"]
+    assert (imap["host"], imap["password"]) == expected
+    assert "dummy-saved-pass" not in (tmp_path / "scan_config.json").read_text()

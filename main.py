@@ -32,7 +32,7 @@ from wscan.settings_schema import (
     setting_sources,
 )
 from wscan.request_paths import REQUEST_PATH_FIELDS, RequestPathError  # noqa: E402
-from wscan.mfa import imap_destination  # noqa: E402
+from wscan.mfa import MAIL_KEYS, imap_destination, merge_saved_mail  # noqa: E402
 
 # ──────────────────────────────────────────────────────────────────
 # Config file loader (config/wscan.yaml)
@@ -677,12 +677,6 @@ def resolve_submitted_totp_sources(
     return tuple(defaults.get(key, "") or "" for key in _TOTP_SOURCE_KEYS)
 
 
-_MAIL_DESTINATION_KEYS = {
-    "address": "mfa_email_address", "host": "mfa_email_imap_host", "port": "mfa_email_imap_port",
-    "user": "mfa_email_imap_user", "ssl": "mfa_email_imap_ssl",
-}
-
-
 def _origin(url) -> tuple | None:
     """秘密の送り先の比較用。ブラウザと解釈が割れ得る URL は None（どれとも一致させない）。"""
     text = str(url or "").strip()
@@ -737,9 +731,9 @@ def _secret_destination_matches(key: str, cfg: dict, defaults: dict) -> bool:
         user = cfg.get("auth_user")
         return (not user or user == defaults.get("auth_user")) and _login_destination_matches(cfg, defaults)
     if key == "mfa_email_imap_password":
-        configured = {name: defaults.get(k) for name, k in _MAIL_DESTINATION_KEYS.items()}
+        configured = {name: defaults.get(k) for name, k in MAIL_KEYS.items()}
         requested = {name: cfg[k] if cfg.get(k) not in (None, "") else configured[name]
-                     for name, k in _MAIL_DESTINATION_KEYS.items()}
+                     for name, k in MAIL_KEYS.items()}
         return imap_destination(requested) == imap_destination(configured)
     return True
 
@@ -4561,6 +4555,8 @@ async def run_serve(args):
             monitor.url_masks = ()
             cfg = monitor.scan_request_data or {}
             cfg = apply_config_secret_fallback(cfg, _CFG)
+            # 画面で保存した MFA メールは一番弱い層。
+            cfg = merge_saved_mail(cfg, _CFG, os.environ, monitor.saved_mail())
             # 受理境界: 直前の開始失敗（検証エラー・例外）で残った登録値を捨てる。
             # 409（実行中）はここへ来ないため、走行中スキャンの登録は壊さない。
             # 今回の値は run_one_scan が scan_started 配信前に再登録する。
