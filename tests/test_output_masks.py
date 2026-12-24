@@ -33,6 +33,7 @@ from wscan.action_plan import write_action_plan
 from wscan.agent_engine import AgentEngine
 from wscan.agent_scanner_tools import AgentScannerTools
 from wscan.browser import BrowserManager
+from wscan.ctf_flag_finder import FlagFinder
 from wscan.diff_scan import diff
 from wscan.engine import ScanEngine
 from wscan.injection_point import InjectionPoint
@@ -834,7 +835,9 @@ def test_link_text_is_masked_before_it_is_cut():
     class Page:
         async def evaluate(self, script, *args):
             assert "text.slice(0, 4000)" in script
-            return [{"url": "http://127.0.0.1:9/a", "text": text}]
+            # text は CSS が大小を変えた後の文字、raw は元の文字（textContent）。
+            return [{"url": "http://127.0.0.1:9/a", "text": text.title(), "raw": text},
+                    {"url": "http://127.0.0.1:9/b", "text": "SHOWN", "raw": "shown"}]
 
     async def no_links(*args, **kwargs):
         return []
@@ -844,8 +847,92 @@ def test_link_text_is_masked_before_it_is_cut():
     with output_masks.scope(URLS):
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(BrowserManager, "page", property(lambda self: self._page), raising=False)
-            [entry] = asyncio.run(browser.collect_links_rich("http://127.0.0.1:9/"))
-        assert len(entry["text"]) <= 120 and not _pieces(entry["text"])
+            entry, plain = asyncio.run(browser.collect_links_rich("http://127.0.0.1:9/"))
+        assert len(entry["text"]) <= 120 and not _pieces(entry["text"].lower().replace("dum", "Dum"))
+        assert not _pieces(entry["text"]) and entry["text"].startswith("x" * 100 + "http://")
+        assert plain["text"] == "SHOWN" and "raw" not in entry and "raw" not in plain
+
+
+def _engine(tmp_path, check: str) -> ScanEngine:
+    return ScanEngine(url="http://127.0.0.1:9/", checks=[check], output_dir=str(tmp_path), llm_provider="none")
+
+
+def _mocked_http(handler) -> dict:
+    return {"transport": httpx.MockTransport(handler)}
+
+
+def test_cms_judges_the_original_body_and_saves_a_masked_one(tmp_path):
+    hidden = "Dum-secret-Pw9"
+    flag_url = f"http://u:{hidden}@127.0.0.1:9/"
+    # 短い値は伏せ字で長くなるので、本文の後ろの flag は保存する範囲の外へ出る。
+    head = f"FLAG{{{flag_url}}}\n" + "/?k=abcd " * 20
+    body = head + "x" * (2000 - len(head) - len(TARGET) + 12) + TARGET
+    body = body[:1900] + "FLAG{late}" + body[1910:]
+
+    def handler(request):
+        return httpx.Response(200 if request.url.path == "/.env" else 404, text=body)
+
+    async def no_shot(*args, **kwargs):
+        return ""
+
+    with output_masks.scope({**URLS, "proxy": flag_url, "login_url": "http://127.0.0.1:9/login?k=abcd"}):
+        engine = _engine(tmp_path, "cms")
+        engine.flag_finder = FlagFinder()
+        engine.httpx_client_kwargs = lambda **kwargs: {**kwargs, **_mocked_http(handler)}
+        scanner = engine.scanners["cms"]
+        scanner.browser = SimpleNamespace(screenshot_b64=no_shot, dialog_screenshot_b64="")
+        [finding] = asyncio.run(scanner.scan_page("http://127.0.0.1:9/"))
+        saved = finding.response["body"]
+        # 判定は元の本文（伏せると "secret" の語が消える）、保存は伏せてから切る。
+        assert "機密情報を含む" in finding.evidence
+        assert not _pieces(saved) and hidden not in saved and len(saved) <= 2000
+        # 元の本文の flag も探し、engine が保存した本文を見直しても同じ flag は数え直さない。
+        engine._check_page_for_flags(saved, finding.url)
+        assert "FLAG{late}" not in saved and len(engine.ctf_found_flags) == 2
+
+
+def test_jwt_cookie_excerpt_is_masked_before_it_is_cut(tmp_path):
+    token = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln"
+    cookies = [f"sid={token}; u={text}" for text in _cut_inside_a_secret(80, len(f"sid={token}; u="))]
+
+    def handler(request):
+        return httpx.Response(200, headers=[("set-cookie", cookies[int(request.url.params["i"])])])
+
+    async def no_shot(*args, **kwargs):
+        return ""
+
+    for index in range(len(cookies)):
+        with output_masks.scope(URLS):
+            engine = _engine(tmp_path / str(index), "jwt")
+            scanner = engine.scanners["jwt"]
+            scanner.browser = SimpleNamespace(screenshot_b64=no_shot, dialog_screenshot_b64="")
+            scanner._client_transport_kwargs = lambda: _mocked_http(handler)
+            findings = asyncio.run(scanner.scan_page(f"http://127.0.0.1:9/?i={index}"))
+            shown = json.dumps([[f.evidence, f.evidence_details] for f in findings])
+            assert "Set-Cookie:" in shown and not _pieces(shown)
+
+
+def test_ai_analysis_prompts_are_masked_before_evidence_is_cut(tmp_path):
+    prompts = []
+
+    async def available():
+        return True
+
+    async def answer(prompt, **kwargs):
+        prompts.append(prompt)
+        return ""
+
+    with output_masks.scope(URLS):
+        engine = _engine(tmp_path, "xss")
+        engine.payload_gen._check_llm_available = available
+        engine._call_llm_text = answer
+        engine.all_findings = [
+            Finding(check_type="xss", severity="high", url="http://127.0.0.1:9/", field_name="q",
+                    payload="p", evidence=text)
+            for limit in (150, 300) for text in _cut_inside_a_secret(limit)
+        ]
+        asyncio.run(engine._ai_analysis_report())
+        assert len(prompts) > 1 and not any(map(_pieces, prompts))
 
 
 def test_a_skipped_masked_url_is_recorded(tmp_path):

@@ -3028,6 +3028,7 @@ class BrowserManager:
                         out.push({
                             url: clean,
                             text: text.slice(0, 4000),
+                            raw: (el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 4000),
                             selector: selectorFor(el),
                             rect: { x: Math.round(r.left), y: Math.round(r.top),
                                     w: Math.round(r.width), h: Math.round(r.height) },
@@ -3047,7 +3048,12 @@ class BrowserManager:
                 }
             """, base_url)
             # 表示文字列はここで伏せてから切る（JS 側で先に切ると秘密の断片が残る）。
+            # innerText は CSS が大小を変えた後の文字で、秘密の規則が当たらないことがある。
+            # 元の文字（textContent）に秘密があるリンクだけ、そちらを使う。
             for entry in entries:
+                raw = entry.pop("raw", "")
+                if output_masks.mask(raw) != raw:
+                    entry["text"] = raw
                 entry["text"] = output_masks.clip(entry.get("text", ""), 120)
             if same_domain:
                 base = urlparse(base_url)

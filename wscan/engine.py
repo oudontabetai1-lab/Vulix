@@ -9248,7 +9248,8 @@ class ScanEngine:
             return
         found = self.flag_finder.find(text)
         for flag in found:
-            if flag not in [f for f, _ in self.ctf_found_flags]:
+            # 同じ flag を伏せる前後の本文の両方から見つけるので、伏せた形で重複を見る。
+            if output_masks.mask(flag) not in [output_masks.mask(f) for f, _ in self.ctf_found_flags]:
                 self.ctf_found_flags.append((flag, source))
                 console.print()
                 console.print(

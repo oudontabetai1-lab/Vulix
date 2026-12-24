@@ -33,10 +33,24 @@ _HOOK_SCRIPT = r"""
     var _marker = '__WSCAN_DOMXSS__';
 
     function _record(sink, data) {
-        if (typeof data === 'string' && data.indexOf(_marker) !== -1) {
-            // 伏せる前に切ると秘密の断片が残る。出力の切り詰めと判定の範囲は Python 側で行う。
-            window.__wscan_domxss_log.push({sink: sink, data: data.slice(0, 65536)});
+        if (typeof data !== 'string' || data.indexOf(_marker) === -1) return;
+        // 判定は Python 側の data[:200] だけ。同じ範囲にある marker と sink の組が
+        // 同じ 2 件目以降は、判定にも出力にも使わないので残さない。
+        var found = data.slice(0, 400).match(/^[\s\S]{0,200}/u)[0].match(/__WSCAN_DOMXSS__[0-9a-fA-F]*/g);
+        if (!found) return;
+        // 重ねて入れた hook も同じ記録先へ書くので、記録済みの組と上限は記録先に持つ。
+        var log = window.__wscan_domxss_log;
+        var seen = log.seen || (log.seen = Object.create(null));
+        var key = sink + ' ' + found.join(' ');
+        if (seen[key] || log.dropped) return;
+        if (log.length >= 2000) {
+            log.dropped = true;
+            log.push({sink: sink, data: '', dropped: true});
+            return;
         }
+        seen[key] = true;
+        // 伏せる前に切ると秘密の断片が残る。出力の切り詰めは Python 側で行う。
+        log.push({sink: sink, data: data.slice(0, 4000)});
     }
 
     // innerHTML / outerHTML
@@ -379,6 +393,8 @@ class DOMXSSScanner(BaseScanner):
                 except Exception:
                     trigger_ok = False
             log = await br.page.evaluate("() => window.__wscan_domxss_log || []")
+            if any(e.get("dropped") for e in log or []):
+                self._record_scan_note(f"dom_xss_log_full:{ip.parameter_id}")
             hook_observed = True
             if context is not None:
                 try:
