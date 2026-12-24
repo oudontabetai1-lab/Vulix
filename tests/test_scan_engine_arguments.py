@@ -313,6 +313,7 @@ _CONFIGURED = {
     "role_models": {"planner": "configured-planner"}, "ctf_flag_pattern": "FLAG[0-9]+",
     "target_urls": ["http://fixture.test/a"], "exclude_urls": ["/logout?ref=dummy-value-0003"],
     "auth_user": "dummy-user-0004", "auth_pass": "dummy-value-0005",
+    "token_lifecycle_manager": True,
 }
 
 
@@ -374,6 +375,18 @@ def test_app_form_starts_from_configured_values_and_keeps_user_changes(tmp_path,
             note = page.locator("#cfgLockedExcludeUrls:not([hidden])")
             await note.wait_for(state="attached")
             seen["legacy"] = (await note.text_content(), await page.locator("#cfgExcludeUrls").input_value())
+            # 旧画面からも、足した項目が engine へ届くまで送る。
+            await page.wait_for_function("() => VulixCapabilityReader.defaultReader.isReady() && state.ws?.readyState === 1")
+            await page.evaluate("""() => {
+              document.getElementById('cfgInputUrl').value = 'http://fixture.test/';
+              document.getElementById('cfgLoggedInMarker').value = 'Legacy marker';
+              toggleCfg('checkpoint');
+              setSelectedChecks(['xss']);
+            }""")
+            before = len(captured)
+            await page.evaluate("() => submitScanConfig()")
+            await _until(lambda: len(captured) > before)
+            seen["from_legacy"] = captured[-1]
             await browser.close()
 
     asyncio.run(scenario())
@@ -398,6 +411,10 @@ def test_app_form_starts_from_configured_values_and_keeps_user_changes(tmp_path,
     # 旧画面も同じ一覧を示し、入力欄は追加分だけ。
     assert "/logout" in seen["legacy"][0] and "dummy-value" not in seen["legacy"][0]
     assert seen["legacy"][1] == ""
+    legacy = seen["from_legacy"]
+    assert (legacy["logged_in_marker"], legacy["enable_checkpoint"], legacy["sarif"]) == ("Legacy marker", False, True)
+    assert legacy["token_lifecycle_manager"] is True  # 設定ファイルで on のスイッチが画面で off にならない
+    assert legacy["exclude_urls"] == _CONFIGURED["exclude_urls"]
 
 
 def test_app_form_does_not_start_when_configured_values_cannot_be_read(tmp_path, monkeypatch):
