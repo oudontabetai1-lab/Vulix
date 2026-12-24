@@ -4035,7 +4035,7 @@ async def run_serve(args):
         # 保存済み・定期実行を含め、使う時点でもパスと URL を検査する。
         try:
             _paths = monitor.request_paths(cfg)
-            _rejected = monitor._config_scope_error(cfg)
+            _rejected = monitor._config_scope_error(cfg) or monitor._llm_policy_error(cfg)
         except RequestPathError as exc:
             _rejected = str(exc)
         if _rejected:

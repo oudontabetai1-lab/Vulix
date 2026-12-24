@@ -5,6 +5,9 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
+import main
+from tests.test_scan_engine_arguments import _isolate, _serve
+from tests.ui_harness import require_browser
 from wscan.monitor import MonitorServer
 from wscan.settings_schema import (
     RISKY, engine_args_from_request, missing_confirmations, scan_risk_baseline, scan_risk_values,
@@ -220,6 +223,93 @@ def test_websocket_accepts_and_emits_warnings(confirm, warned):
     sent = [f for f in frames if f.get("type") == "scan_warnings"]
     assert bool(sent) == warned
     assert "dummy-cookie-value" not in json.dumps(sent)
+
+
+# ── 固定した LLM の制限は、要求から緩められない ──
+
+ALLOWED = ["http://127.0.0.1:11434", "https://llm.example.invalid/v1"]
+
+
+@pytest.mark.parametrize("server,extra,accepted", [
+    ({"llm_send_policy": "disabled"}, {}, True),
+    ({"llm_send_policy": "disabled"}, {"llm_send_policy": "disabled"}, True),
+    ({"llm_send_policy": "disabled"}, {"llm_send_policy": ""}, True),  # engine は不明な値を全て止める
+    ({"llm_send_policy": "disabled"}, {"llm_send_policy": "local_only"}, False),
+    ({"llm_send_policy": "disabled"}, {"llm_send_policy": "external_explicit"}, False),
+    ({"llm_send_policy": "disabled"}, {"llm_send_policy": None}, False),  # null は local_only になる
+    ({"llm_send_policy": "typo"}, {"llm_send_policy": "local_only"}, False),
+    ({"llm_send_policy": "local_only"}, {"llm_send_policy": "external_explicit"}, True),  # 確認の対象
+    ({"allowed_llm_endpoints": ALLOWED}, {}, True),
+    ({"allowed_llm_endpoints": ALLOWED}, {"allowed_llm_endpoints": ALLOWED}, True),
+    ({"allowed_llm_endpoints": ALLOWED}, {"allowed_llm_endpoints": ["https://llm.example.invalid/v1/chat"]}, True),
+    ({"allowed_llm_endpoints": ALLOWED}, {"allowed_llm_endpoints": "http://127.0.0.1:11434/api"}, True),
+    ({"allowed_llm_endpoints": ALLOWED}, {"allowed_llm_endpoints": []}, False),
+    ({"allowed_llm_endpoints": ALLOWED}, {"allowed_llm_endpoints": ""}, False),
+    ({"allowed_llm_endpoints": ALLOWED}, {"allowed_llm_endpoints": None}, False),
+    ({"allowed_llm_endpoints": ALLOWED}, {"allowed_llm_endpoints": 1}, False),
+    ({"allowed_llm_endpoints": ALLOWED}, {"allowed_llm_endpoints": ALLOWED + ["https://other.example.invalid"]},
+     False),
+    ({"allowed_llm_endpoints": ALLOWED}, {"allowed_llm_endpoints": ["https://llm.example.invalid"]}, False),
+    ({}, {"allowed_llm_endpoints": []}, True),
+])
+def test_pinned_llm_limits_cannot_be_loosened_by_a_request(monkeypatch, server, extra, accepted):
+    monkeypatch.delenv("WSCAN_LLM_SEND_POLICY", raising=False)
+    monitor = _monitor()
+    monitor.risk_baseline = server
+    config = {"url": "http://fixture.test/", **extra}
+    with _client(monitor) as client:
+        checked = client.post("/api/v1/scan/check", json={"config": config})
+    started = _post_scan(monitor, config)
+    assert (checked.status_code, started.status_code) == ((200, 200) if accepted else (403, 403))
+    if not accepted:
+        assert started.json()["reason_code"] == "llm_policy_locked" and checked.json()["error"]
+        assert not monitor.scan_request_event.is_set()
+
+
+def test_websocket_rejects_loosening_a_pinned_llm_limit(monkeypatch):
+    monkeypatch.delenv("WSCAN_LLM_SEND_POLICY", raising=False)
+    monitor = _monitor()
+    monitor.risk_baseline = {"llm_send_policy": "disabled"}
+    frames = []
+
+    class FakeClient:
+        async def send_text(self, payload):
+            frames.append(json.loads(payload))
+
+    async def run():
+        monitor.scan_request_event = asyncio.Event()
+        monitor.clients.add(FakeClient())
+        monitor._handle_client_message(json.dumps({"action": "start_scan", "config": {
+            "url": "http://fixture.test/", "llm_send_policy": "local_only"}}))
+        await asyncio.sleep(0.05)
+        return monitor.scan_request_event.is_set()
+
+    assert asyncio.run(run()) is False
+    assert [f["data"]["reason_code"] for f in frames if f.get("type") == "scan_rejected"] == ["llm_policy_locked"]
+
+
+def test_screen_values_of_a_pinned_allowlist_are_accepted(tmp_path, monkeypatch):
+    require_browser()
+    captured = _isolate(monkeypatch, tmp_path)
+    main._CFG["allowed_llm_endpoints"] = list(ALLOWED)
+
+    async def run():
+        from playwright.async_api import async_playwright
+
+        async with _serve(monkeypatch) as client:
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(headless=True)
+                page = await browser.new_page()
+                await page.goto(f"{client.base_url}/app#/setup", wait_until="domcontentloaded")
+                await page.locator("#cfgInputUrl").fill("http://fixture.test/")
+                await page.locator("#setupStartScanBtn").click()
+                async with asyncio.timeout(30):
+                    while not captured:
+                        await asyncio.sleep(0.05)
+                await browser.close()
+
+    asyncio.run(run())
+    assert captured[0]["allowed_llm_endpoints"]
 
 
 # ── サーバー側の保存（通知・保持） ──

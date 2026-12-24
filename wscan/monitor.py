@@ -775,6 +775,29 @@ class MonitorServer:
                 return err
         return None
 
+    def _llm_policy_error(self, config: dict) -> Optional[str]:
+        """設定ファイルで固定した LLM の送信制限（disabled・許可一覧）を緩める要求の拒否理由。"""
+        from wscan import llm_privacy
+
+        server = self.risk_baseline
+        # 環境変数の指定はどの要求よりも優先するので、そのときは拒否する必要が無い。
+        if llm_privacy.env_send_policy() is None and "llm_send_policy" in config:
+            mode = str(server.get("llm_send_policy") or "local_only").strip()
+            requested = config["llm_send_policy"]
+            # null は engine の既定（local_only）になる。
+            requested = "local_only" if requested is None else str(requested).strip()
+            if mode not in ("local_only", "external_explicit") and requested in ("local_only", "external_explicit"):
+                return "設定ファイルで LLM 送信が無効（llm.send_policy: disabled）のため、要求から有効にできません。"
+        allowed = llm_privacy.normalize_allowed_endpoints(server.get("allowed_llm_endpoints"))
+        if allowed and "allowed_llm_endpoints" in config:
+            config = restore_config_urls(config, self.default_scan_cfg)
+            requested = llm_privacy.normalize_allowed_endpoints(config["allowed_llm_endpoints"])
+            # 空の指定は「制限なし」になるので、一覧の外を足すのと同じ扱い。
+            if not requested or not all(llm_privacy._endpoint_matches_allowlist(e, allowed) for e in requested):
+                return ("LLM の許可送信先は設定ファイル（llm.allowed_endpoints）の一覧の中だけ指定できます。"
+                        "一覧の外の送信先の追加や、空にする指定はできません。")
+        return None
+
     def scan_warnings(self, config: dict, confirm=None) -> list[dict]:
         """検査の要求のうち、確認が済んでいない危険な変更。受け付けは止めない。"""
         from wscan.settings_schema import missing_confirmations, scan_risk_baseline, scan_risk_values
@@ -2028,6 +2051,9 @@ class MonitorServer:
             config = body.get("config") if isinstance(body, dict) else None
             if not isinstance(config, dict):
                 return JSONResponse({"error": "config must be a JSON object"}, status_code=400)
+            policy_err = self._llm_policy_error(config)
+            if policy_err:
+                return JSONResponse({"error": policy_err}, status_code=403)
             notices = self.withheld_secrets(config)
             return JSONResponse({"warnings": self.scan_warnings(config, ()),
                                  **({"notices": notices} if notices else {})})
@@ -2071,6 +2097,9 @@ class MonitorServer:
             scope_err = self._config_scope_error(resolved)
             if scope_err:
                 return JSONResponse({"error": scope_err}, status_code=403)
+            policy_err = self._llm_policy_error(resolved)
+            if policy_err:
+                return JSONResponse({"error": policy_err, "reason_code": "llm_policy_locked"}, status_code=403)
             try:
                 self.request_paths(config)
             except RequestPathError as exc:
@@ -4674,6 +4703,15 @@ class MonitorServer:
                 try:
                     asyncio.get_running_loop().create_task(
                         self.emit("scan_rejected", rejection_data(scope_err, "scope_rejected"))
+                    )
+                except RuntimeError:
+                    pass
+                return
+            policy_err = self._llm_policy_error(resolved)
+            if policy_err:
+                try:
+                    asyncio.get_running_loop().create_task(
+                        self.emit("scan_rejected", rejection_data(policy_err, "llm_policy_locked"))
                     )
                 except RuntimeError:
                     pass
