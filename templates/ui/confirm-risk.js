@@ -12,30 +12,47 @@
     return global.confirm(text) ? warnings.map((w) => w.key) : null;
   }
 
-  // 検査の要求を送る前に呼ぶ。送ってよいときだけ onSend(config)、それ以外は onCancel()。
-  function checkScan(config, onSend, onCancel = () => {}) {
+  // url に body を問い合わせ、送ってよいときだけ onSend(確認済みのキー)、それ以外は onCancel()。
+  function check(url, body, onSend, onCancel = () => {}) {
     if (checking) return; // 問い合わせ中の連打は送らない
     checking = true;
-    global.fetch('/api/v1/scan/check', {
+    global.fetch(url, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({config}),
+      body: JSON.stringify(body),
       cache: 'no-store',
-    }).then((response) => (response.ok ? response.json() : Promise.reject(new Error('check failed'))))
+    }).then(async (response) => {
+      const data = await response.json().catch(() => ({}));
+      // サーバーが理由を返す拒否（固定された項目など）は、その理由を見せる。
+      if (!response.ok) throw new Error(data.error || '');
+      return data;
+    })
       .then((data) => {
-        if (!Array.isArray(data.warnings)) throw new Error('check failed');
+        if (!Array.isArray(data.warnings)) throw new Error('');
         return ask(data.warnings);
       })
       .then((confirmed) => {
         checking = false;
         if (!confirmed) return onCancel();
-        return onSend(confirmed.length ? Object.assign({}, config, {confirm: confirmed}) : config);
-      }, () => {
+        return onSend(confirmed);
+      }).catch((error) => {
         checking = false;
-        global.alert('危険な設定かを確認できないため、送信しませんでした。');
+        global.alert((error && error.message) || '危険な設定かを確認できないため、送信しませんでした。');
         onCancel();
       });
   }
 
-  global.VulixConfirmRisk = Object.freeze({ask, checkScan});
+  // 検査の要求を送る前に呼ぶ。送ってよいときだけ onSend(config)。
+  function checkScan(config, onSend, onCancel) {
+    check('/api/v1/scan/check', {config},
+      (keys) => onSend(keys.length ? Object.assign({}, config, {confirm: keys}) : config), onCancel);
+  }
+
+  // 設定の保存。サーバーは check 指定では保存せずに確認事項だけを返す。
+  function checkSave(url, payload, onSend, onCancel) {
+    check(url, Object.assign({}, payload, {check: true}),
+      (keys) => onSend(keys.length ? Object.assign({}, payload, {confirm: keys}) : payload), onCancel);
+  }
+
+  global.VulixConfirmRisk = Object.freeze({ask, checkScan, checkSave});
 })(typeof window !== 'undefined' ? window : globalThis);

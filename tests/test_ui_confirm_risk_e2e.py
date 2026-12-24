@@ -147,3 +147,64 @@ def test_other_old_screen_send_paths_are_confirmed(tmp_path, monkeypatch, path):
     asyncio.run(scenario())
     assert len(seen) == 2 and key in seen[0]
     assert len(frames) == 1 and f'"confirm":["{key}"]' in frames[0]
+
+
+@pytest.mark.parametrize("screen", ["app", "portal"])
+def test_webhook_is_saved_only_after_confirmation(tmp_path, monkeypatch, screen):
+    require_browser()
+    _isolate(monkeypatch, tmp_path)
+    seen, answers, posts = [], [False, True], []
+    url = "https://hook.example.invalid/dummy-token"
+
+    async def scenario():
+        from playwright.async_api import async_playwright
+
+        async with _serve(monkeypatch) as client, async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            page = await browser.new_page()
+
+            async def answer(dialog):
+                seen.append(dialog.message)
+                await (dialog.accept() if answers.pop(0) else dialog.dismiss())
+
+            page.on("dialog", answer)
+            page.on("request", lambda r: posts.append(r.post_data_json)
+                    if r.method == "POST" and r.url.endswith("/api/v1/settings") else None)
+            if screen == "app":
+                await page.goto(f"{client.base_url}/app#/settings", wait_until="domcontentloaded")
+                field, save = page.locator("#webhookUrlInput"), page.locator("#saveSettingsBtn")
+                delete = page.locator("#deleteWebhookBtn")
+            else:
+                await page.goto(f"{client.base_url}/", wait_until="domcontentloaded")
+                await page.evaluate("() => openSettings()")
+                field, save = page.locator("#setWebhook"), page.locator("button[onclick='saveSettings()']")
+                delete = page.locator("#setDeleteWebhook")
+
+            def saves():
+                return [p for p in posts if not p.get("check")]
+
+            async def state():
+                return (await client.get("/api/v1/settings")).json()["notifications"]["webhook_set"]
+
+            await field.fill(url)
+            await save.click()
+            await _until(lambda: seen)
+            await asyncio.sleep(1)
+            assert not saves() and not await state()
+            await field.fill(url)
+            await save.click()
+            await _until(lambda: saves())
+            await asyncio.sleep(1)
+            assert len(saves()) == 1 and await state()
+            if screen == "portal":
+                await page.evaluate("() => openSettings()")
+            await delete.click()
+            await _until(lambda: len(saves()) == 2)
+            await asyncio.sleep(1)
+            assert not await state()
+            assert "dummy-token" not in await page.content()
+            assert "dummy-token" not in await page.evaluate("() => JSON.stringify(localStorage)")
+            await browser.close()
+
+    asyncio.run(scenario())
+    assert len(seen) == 2 and "dummy-token" not in seen[0]

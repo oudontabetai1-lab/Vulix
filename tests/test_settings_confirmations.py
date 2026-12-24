@@ -220,3 +220,70 @@ def test_websocket_accepts_and_emits_warnings(confirm, warned):
     sent = [f for f in frames if f.get("type") == "scan_warnings"]
     assert bool(sent) == warned
     assert "dummy-cookie-value" not in json.dumps(sent)
+
+
+# ── サーバー側の保存（通知・保持） ──
+
+@pytest.fixture
+def saved_monitor(tmp_path, monkeypatch):
+    import wscan.monitor as monitor_mod
+
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    for name in ("WSCAN_RETENTION_DAYS", "WSCAN_RETENTION_MAX_SCANS", "WSCAN_RETENTION_MAX_BYTES",
+                 "WSCAN_WS_QUEUE_LIMIT", "WSCAN_EVENT_HISTORY_LIMIT"):
+        monkeypatch.delenv(name, raising=False)
+    monitor = MonitorServer(port=0)
+    with _client(monitor) as client:
+        yield client, monitor
+
+
+HOOK = "https://hook.example.invalid/dummy-token"
+
+
+def test_webhook_save_is_checked_confirmed_and_deletable(saved_monitor):
+    client, monitor = saved_monitor
+
+    def post(**notifications):
+        return client.post("/api/v1/settings", json={"notifications": notifications})
+
+    check = client.post("/api/v1/settings", json={"check": True, "notifications": {"webhook_url": HOOK}})
+    assert [w["key"] for w in check.json()["warnings"]] == ["webhook_url"]
+    assert monitor._notify_settings()["webhook_url"] == "" and "dummy-token" not in check.text
+
+    saved = post(webhook_url=HOOK)  # API は確認が無くても受け付けて警告する
+    assert saved.status_code == 200 and saved.json()["warnings"] and "dummy-token" not in saved.text
+    assert monitor._notify_settings()["webhook_url"] == HOOK
+    for body in ({}, {"webhook_url": None}, {"webhook_url": HOOK}, {"enabled": False}):
+        assert "warnings" not in post(**body).json()
+    assert monitor._notify_settings()["webhook_url"] == HOOK  # 空欄の保存では消えない
+    confirmed = client.post("/api/v1/settings", json={
+        "confirm": ["webhook_url"], "notifications": {"webhook_url": HOOK + "-2"}})
+    assert "warnings" not in confirmed.json()
+
+    assert "warnings" not in post(webhook_url="").json()
+    assert monitor._notify_settings()["webhook_url"] == ""
+
+
+def test_retention_save_is_checked_and_warns_on_lower_limits(saved_monitor):
+    client, monitor = saved_monitor
+
+    def save(**body):
+        return client.post("/api/v1/settings/retention", json=body)
+
+    checked = save(check=True, retention={"retention_max_scans": 5})
+    assert [w["key"] for w in checked.json()["warnings"]] == ["retention_max_scans"]
+    assert monitor.retention_max_scans == 0
+    assert save(retention={"retention_max_scans": 5}).json()["warnings"]
+    assert monitor.retention_max_scans == 5
+    for limit in (5, 10, 0):
+        assert "warnings" not in save(retention={"retention_max_scans": limit}).json()
+
+
+def test_retention_save_is_rejected_while_environment_sets_it(saved_monitor, monkeypatch):
+    client, monitor = saved_monitor
+    monkeypatch.setenv("WSCAN_RETENTION_DAYS", "30")
+    for body in ({"retention": {"retention_max_scans": 5}}, {"check": True, "retention": {}}):
+        response = client.post("/api/v1/settings/retention", json=body)
+        assert response.status_code == 409 and "WSCAN_RETENTION_DAYS" in response.json()["error"]
+    assert monitor.retention_max_scans == 0
+    assert client.get("/api/v1/settings/retention").json()["env_locked"] == ["WSCAN_RETENTION_DAYS"]

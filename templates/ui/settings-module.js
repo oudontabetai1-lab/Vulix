@@ -158,6 +158,14 @@
     saveBtn.textContent = '保存';
     actionRow.appendChild(saveBtn);
 
+    const deleteWebhookBtn = document.createElement('button');
+    deleteWebhookBtn.type = 'button';
+    deleteWebhookBtn.id = 'deleteWebhookBtn';
+    deleteWebhookBtn.className = 'history-btn';
+    deleteWebhookBtn.textContent = 'URL を削除';
+    deleteWebhookBtn.hidden = true;
+    actionRow.appendChild(deleteWebhookBtn);
+
     const testBtn = document.createElement('button');
     testBtn.type = 'button';
     testBtn.id = 'testNotificationBtn';
@@ -642,6 +650,7 @@
       notifyComplete: completeInput,
       notifyMinSeverity: sevSelect,
       saveSettingsBtn: saveBtn,
+      deleteWebhookBtn: deleteWebhookBtn,
       testNotificationBtn: testBtn,
       notifyStatus: statusSpan,
       oobLoading: oobLoading,
@@ -835,6 +844,8 @@
         dom.webhookHint.textContent = n.webhook_set
           ? `現在: ${n.webhook_hint || ''}`
           : '未設定';
+        // 設定ファイルの URL は画面から消せない。
+        dom.deleteWebhookBtn.hidden = !n.webhook_set || Boolean(n.webhook_from_config);
         dom.notifyEnabled.checked = Boolean(n.enabled);
         dom.notifyComplete.checked = Boolean(n.notify_complete);
         dom.notifyMinSeverity.value = n.min_severity || 'high';
@@ -859,7 +870,16 @@
       if (url) {
         payload.notifications.webhook_url = url;
       }
+      // 送信先を変えるときは確認してから保存する。
+      global.VulixConfirmRisk.checkSave('/api/v1/settings', payload, postNotifications,
+        () => { dom.notifyStatus.textContent = '保存しませんでした'; });
+    }
 
+    async function deleteWebhook() {
+      await postNotifications({ notifications: { webhook_url: '' } }, '保存した Webhook URL を削除しました');
+    }
+
+    async function postNotifications(payload, done) {
       try {
         const res = await scope.post('/api/v1/settings', payload);
         if (!res.ok) {
@@ -868,7 +888,7 @@
           return;
         }
 
-        dom.notifyStatus.textContent = '通知設定を保存しました';
+        dom.notifyStatus.textContent = typeof done === 'string' ? done : '通知設定を保存しました';
         dom.webhookInput.value = '';
         await loadNotifications();
       } catch (err) {
@@ -1116,6 +1136,12 @@
           event_history_limit: parseInt(dom.eventHistoryLimitInput.value || '1000', 10) || 1000,
         },
       };
+      // 上限を減らすと古い結果が消えるので、確認してから保存する。
+      global.VulixConfirmRisk.checkSave('/api/v1/settings/retention', payload, postRetention,
+        () => { dom.retentionStatus.textContent = '保存しませんでした'; });
+    }
+
+    async function postRetention(payload) {
       try {
         const res = await scope.post('/api/v1/settings/retention', payload);
         if (!res || !res.ok) {
@@ -1133,6 +1159,7 @@
     // Attach listeners
     dom.saveSettingsBtn.addEventListener('click', saveNotifications);
     dom.testNotificationBtn.addEventListener('click', testNotifications);
+    dom.deleteWebhookBtn.addEventListener('click', deleteWebhook);
     dom.saveOobBtn.addEventListener('click', saveOobSettings);
     dom.clearOobBtn.addEventListener('click', clearOobSettings);
     dom.testOobBtn.addEventListener('click', testOobSettings);

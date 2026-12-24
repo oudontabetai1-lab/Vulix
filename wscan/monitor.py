@@ -1240,6 +1240,12 @@ class MonitorServer:
             # config 由来の値を保存ファイルへ複製しないよう、維持するのは保存値だけ。
             settings = self._load_settings()
             saved = settings.get("notifications") or {}
+            from wscan.settings_schema import missing_confirmations
+            entered = str(n.get("webhook_url") or "").strip()
+            warnings = missing_confirmations(
+                {"webhook_url": entered}, {"webhook_url": cur["webhook_url"]}, body.get("confirm"))
+            if body.get("check") is True:
+                return JSONResponse({"warnings": warnings})
             new_url = n.get("webhook_url", None)
             if new_url is None:
                 new_url = saved.get("webhook_url", "") or ""  # 未指定 → 既存維持
@@ -1259,7 +1265,7 @@ class MonitorServer:
                 return JSONResponse({"error": f"保存に失敗しました: {exc}"}, status_code=500)
             self._audit("settings_update", self._client_ip(request),
                         f"webhook_set={bool(new_url)} enabled={settings['notifications']['enabled']}")
-            return JSONResponse({"status": "ok"})
+            return JSONResponse({"status": "ok", **({"warnings": warnings} if warnings else {})})
 
         @app.post("/api/v1/settings/test")
         async def api_test_notification():
@@ -1457,6 +1463,7 @@ class MonitorServer:
             policy = RetentionPolicy.from_mapping(merged).to_dict()
             return JSONResponse({
                 "retention": policy,
+                "env_locked": self._retention_env(),
                 "storage_root": str(storage_root_dir()),
                 "summary": await asyncio.to_thread(self.storage_summary),
             })
@@ -1472,6 +1479,18 @@ class MonitorServer:
                 return JSONResponse({"error": "JSON object required"}, status_code=400)
             raw_policy = body.get("retention") if isinstance(body.get("retention"), dict) else body
             merged = {**self.retention_policy(), **raw_policy}
+            locked = self._retention_env()
+            if locked:
+                return JSONResponse(
+                    {"error": f"環境変数（{', '.join(locked)}）で指定されているため、画面からは変更できません。"},
+                    status_code=409,
+                )
+            from wscan.settings_schema import missing_confirmations
+            from wscan.storage_ports import RetentionPolicy
+            warnings = missing_confirmations(
+                RetentionPolicy.from_mapping(merged).to_dict(), self.retention_policy(), body.get("confirm"))
+            if body.get("check") is True:
+                return JSONResponse({"warnings": warnings})
             applied = self.configure_retention(merged)
             settings = self._load_settings()
             settings["retention"] = applied
@@ -1484,7 +1503,8 @@ class MonitorServer:
                 self._client_ip(request),
                 f"days={applied['retention_days']} scans={applied['retention_max_scans']} bytes={applied['retention_max_bytes']} ws_q={applied['ws_queue_limit']} hist={applied['event_history_limit']}",
             )
-            return JSONResponse({"status": "ok", "retention": applied})
+            return JSONResponse({"status": "ok", "retention": applied,
+                                 **({"warnings": warnings} if warnings else {})})
 
         @app.get("/api/v1/settings/oob")
         async def api_get_oob_settings():
@@ -3929,6 +3949,13 @@ class MonitorServer:
             "event_history_limit": self._event_history_limit,
             "ws_send_timeout_seconds": self._ws_send_timeout,
         }).to_dict()
+
+    def _retention_env(self) -> list[str]:
+        """保持設定を指定している環境変数名（起動時に保存値より優先するもの）。"""
+        from wscan.settings_schema import SOURCES
+
+        return [name for key in self.retention_policy()
+                for name in SOURCES.get(key, ((), (), ()))[1] if os.environ.get(name, "").strip()]
 
     def configure_retention(self, raw: Mapping[str, Any]) -> dict:
         """保持ポリシーと配信バッファ上限を検証して適用する。"""
