@@ -373,6 +373,35 @@ class _BrowserCDPConnection:
             self._receive_task = None
 
 
+def _header_fetch_enable_params(relay) -> dict:
+    """ヘッダ付与用 Fetch.enable の引数。中継があるときだけ認証要求も受ける。
+
+    受けないと、傍受している要求への proxy の認証要求に誰も答えず 407 になる。
+    """
+    params: dict = {"patterns": [{"urlPattern": "*"}]}
+    if relay is not None:
+        params["handleAuthRequests"] = True
+    return params
+
+
+def _fetch_auth_response(source: str, relay, answered: set, key) -> dict:
+    """Fetch.authRequired への答え。中継の乱数を返すのは proxy の認証要求だけ。
+
+    1 要求につき 1 回まで（2 回目は打ち切り、407 の答え直しを繰り返さない）。
+    対象の認証要求は Default にして、ブラウザの既定の扱いに任せる。
+    """
+    if relay is None or source != "Proxy":
+        return {"response": "Default"}
+    if key in answered:
+        return {"response": "CancelAuth"}
+    answered.add(key)
+    return {
+        "response": "ProvideCredentials",
+        "username": relay.username,
+        "password": relay.password,
+    }
+
+
 class _RoutedCDPSession:
     """Browser CDP 接続上の子 session を通常の send API として扱う。"""
 
@@ -914,6 +943,7 @@ class BrowserManager:
         self._header_target_tasks: set[asyncio.Task] = set()
         self._header_page_tasks: set[asyncio.Task] = set()
         self._header_pause_tasks: set[asyncio.Task] = set()
+        self._header_auth_answered: set = set()
         self._header_interception_closing: bool = False
         self._playwright = None
         self._browser: Optional[Browser] = None
@@ -946,9 +976,14 @@ class BrowserManager:
         self.last_probe_delivery_reason: str = "not_submitted"
 
     @property
+    def _active_proxy_relay(self):
+        """使用中の中継（無ければ None。worker は親のものを使う）。"""
+        return getattr(getattr(self, "_real", self), "_proxy_relay", None)
+
+    @property
     def _browser_proxy(self) -> str:
-        """Playwright へ渡す proxy URL。中継があれば中継（worker は親のものを使う）。"""
-        relay = getattr(getattr(self, "_real", self), "_proxy_relay", None)
+        """Playwright へ渡す proxy URL。中継があれば中継。"""
+        relay = self._active_proxy_relay
         return relay.url if relay else getattr(self, "proxy", "")
 
     def _context_options(self) -> dict[str, Any]:
@@ -1306,13 +1341,15 @@ class BrowserManager:
                 if current_session_id == detached_session_id:
                     self._header_auto_target_sessions.pop(target_id, None)
             return
-        if method == "Fetch.requestPaused" and session_id:
+        if method in {"Fetch.requestPaused", "Fetch.authRequired"} and session_id:
             cdp = self._header_browser_cdp
             if cdp is not None:
-                self._dispatch_fetch_request_paused(
-                    _RoutedCDPSession(cdp, session_id),
-                    params,
+                dispatch = (
+                    self._dispatch_fetch_request_paused
+                    if method == "Fetch.requestPaused"
+                    else self._dispatch_fetch_auth_required
                 )
+                dispatch(_RoutedCDPSession(cdp, session_id), params)
 
     async def _enable_fetch_for_attached_header_target(
         self,
@@ -1337,7 +1374,7 @@ class BrowserManager:
                 # responseStage は指定せず、応答ストリームを止めない。
                 await cdp.send(
                     "Fetch.enable",
-                    {"patterns": [{"urlPattern": "*"}]},
+                    _header_fetch_enable_params(self._active_proxy_relay),
                     session_id=cdp_session_id,
                 )
                 self._header_auto_target_sessions[target_id] = cdp_session_id
@@ -1457,6 +1494,36 @@ class BrowserManager:
         self._header_pause_tasks.add(task)
         task.add_done_callback(self._header_pause_tasks.discard)
 
+    def _dispatch_fetch_auth_required(self, cdp, event: dict) -> None:
+        """認証要求への応答タスクを起動する（close() は停止中要求と一緒に待つ）。"""
+        try:
+            task = asyncio.create_task(self._on_fetch_auth_required(cdp, event))
+        except Exception:
+            return
+        self._header_pause_tasks.add(task)
+        task.add_done_callback(self._header_pause_tasks.discard)
+
+    async def _on_fetch_auth_required(self, cdp, event: dict) -> None:
+        try:
+            request_id = event["requestId"]
+            source = str((event.get("authChallenge") or {}).get("source") or "")
+        except Exception:
+            return
+        answer = _fetch_auth_response(
+            source,
+            self._active_proxy_relay,
+            self._header_auth_answered,
+            (getattr(cdp, "_session_id", id(cdp)), request_id),
+        )
+        try:
+            await cdp.send(
+                "Fetch.continueWithAuth",
+                {"requestId": request_id, "authChallengeResponse": answer},
+            )
+        except Exception:
+            # page/context 終了でセッションが消滅した場合はスキャンへ伝播させない。
+            pass
+
     async def _on_fetch_request_paused(self, cdp, event: dict) -> None:
         """許可オリジンだけヘッダを上書きし、停止中リクエストを解放する。"""
         try:
@@ -1524,11 +1591,14 @@ class BrowserManager:
                     "Fetch.requestPaused",
                     lambda event: self._dispatch_fetch_request_paused(cdp, event),
                 )
+                relay = self._active_proxy_relay
+                if relay is not None:
+                    cdp.on(
+                        "Fetch.authRequired",
+                        lambda event: self._dispatch_fetch_auth_required(cdp, event),
+                    )
                 # responseStage は指定しない。応答本文を待たずストリームを維持する。
-                await cdp.send(
-                    "Fetch.enable",
-                    {"patterns": [{"urlPattern": "*"}]},
-                )
+                await cdp.send("Fetch.enable", _header_fetch_enable_params(relay))
                 try:
                     target = await cdp.send("Target.getTargetInfo")
                     target_id = str(
@@ -4153,6 +4223,7 @@ class BrowserManager:
             self._header_attached_page_ids.clear()
             self._header_explicit_target_ids.clear()
             self._header_attach_tasks.clear()
+            self._header_auth_answered.clear()
             self._header_intercept_mode = "none"
             self._header_route_active = False
             self._header_debug_port = None
@@ -4215,6 +4286,9 @@ class WorkerBrowser(BrowserManager):
         self._header_cdp_sessions = getattr(real_browser, "_header_cdp_sessions", {})
         self._header_auto_attach_active = getattr(real_browser, "_header_auto_attach_active", False)
         self._header_explicit_target_ids = getattr(real_browser, "_header_explicit_target_ids", set())
+        # worker 自身が傍受を張る経路（実行中のヘッダ設定）でも同じ後始末・認証応答を使う。
+        self._header_pause_tasks = getattr(real_browser, "_header_pause_tasks", set())
+        self._header_auth_answered = getattr(real_browser, "_header_auth_answered", set())
         self._playwright = real_browser._playwright
         self._browser = real_browser._browser
         if context is not None:

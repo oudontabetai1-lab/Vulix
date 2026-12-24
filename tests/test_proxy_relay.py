@@ -81,6 +81,8 @@ class Lab:
                                        'WWW-Authenticate: Digest realm="t", nonce="n", qop="auth"'))
             elif path.startswith("/own") and auth != "Basic " + base64.b64encode(b"tu:tp").decode():
                 writer.write(_response(401, b"401", 'WWW-Authenticate: Basic realm="own"'))
+            elif path.startswith("/go?"):
+                writer.write(_response(302, b"", f"Location: {path[4:]}"))
             elif path == "/target407":
                 writer.write(_response(407, b"<script>window.ran = 1</script>",
                                        'Proxy-Authenticate: Basic realm="t"'))
@@ -503,3 +505,91 @@ def test_browser_never_sends_proxy_credentials_to_targets(tmp_path):
             assert forwarded and set(forwarded) == {UPSTREAM_AUTH}
 
     asyncio.run(asyncio.wait_for(run(), 90))
+
+
+@pytest.mark.parametrize("popup_intercept", [False, True])
+def test_browser_scoped_headers_work_with_an_authenticated_proxy(popup_intercept):
+    """実ブラウザ。範囲限定の追加ヘッダと認証付き proxy の併用。
+
+    ヘッダ付与の傍受中も proxy の認証に答え、ヘッダは範囲内の origin にだけ届く。
+    """
+    from wscan.browser import BrowserManager
+
+    load_frame = """url => new Promise(done => {
+        const frame = document.createElement('iframe');
+        frame.onload = done; frame.src = url; document.body.appendChild(frame); })"""
+    web_worker = """url => new Promise(done => {
+        const code = `fetch('${url}').then(r => postMessage(r.status), e => postMessage(String(e)))`;
+        const worker = new Worker(URL.createObjectURL(new Blob([code])));
+        worker.onmessage = event => done(event.data); })"""
+
+    async def run(lab, base, other):
+        browser = BrowserManager(
+            headless=True, timeout=10, proxy=lab.proxy, target_url=base,
+            extra_headers={"X-Target-Key": "configured"}, header_scope_origins={base},
+            popup_header_intercept=popup_intercept)
+        await browser.init()
+        try:
+            relay = browser._proxy_relay
+            assert browser._header_intercept_mode == "cdp"
+            assert browser._header_auto_attach_active is popup_intercept
+            page = browser.page
+            assert (await page.goto(base + "/in-first")).status == 200
+            assert await page.evaluate("fetch('/in-fetch').then(r => r.status)") == 200
+            await page.evaluate(load_frame, base + "/in-frame")
+            assert await page.evaluate(web_worker, base + "/in-webworker") == 200
+            async with page.expect_popup() as popup:
+                await page.evaluate("window.open('/in-popup'); null")
+            await (await popup.value).wait_for_load_state()
+            # 範囲外の origin（直接・fetch・iframe・redirect の先）
+            await page.evaluate(f"fetch('{other}/out-fetch', {{mode: 'no-cors'}}).then(() => 1)")
+            await page.evaluate(load_frame, other + "/out-frame")
+            assert (await page.goto(f"{base}/go?{other}/out-redirect")).status == 200
+            assert (await page.goto(other + "/out-first")).status == 200
+            # 対象の 401 は 401 のまま。中継の乱数で答え直さない。
+            assert (await page.goto(base + "/basic-scoped")).status == 401
+            worker = await browser.create_worker()
+            try:
+                assert (await worker.page.goto(base + "/in-worker")).status == 200
+            finally:
+                await worker.close()
+        finally:
+            await browser.close()
+        return relay
+
+    async def main():
+        async with Lab() as lab:
+            http, https = f"http://127.0.0.1:{lab.http}", f"https://127.0.0.1:{lab.https}"
+            for base, other in ((http, https), (https, http)):
+                lab.target_seen.clear()
+                relay = await run(lab, base, other)
+                sent = {}
+                for path, headers in lab.target_seen:
+                    sent.setdefault(path, set()).add(dict(headers).get("x-target-key"))
+                inside = ["/in-first", "/in-fetch", "/in-frame", "/in-worker", "/basic-scoped"]
+                if popup_intercept:   # 既定では popup の初回要求にヘッダを付けない（main と同じ）。
+                    inside.append("/in-popup")
+                assert {path: sent.get(path) for path in inside} == {path: {"configured"} for path in inside}
+                outside = ["/out-fetch", "/out-frame", "/out-redirect", "/out-first"]
+                assert {path: sent.get(path) for path in outside} == {path: {None} for path in outside}
+                assert {"/in-webworker", "/in-popup"} <= sent.keys()
+                assert [dict(h).get("authorization") for path, h in lab.target_seen
+                        if path == "/basic-scoped"] == [None]
+                assert relay.password not in str(lab.target_seen)
+                assert lab.leaked() == []
+            # 誤った資格情報では 407 で終わり、答え直しを繰り返さない。
+            wrong = BrowserManager(
+                headless=True, timeout=10, target_url=http, extra_headers={"X-Target-Key": "configured"},
+                header_scope_origins={http}, popup_header_intercept=popup_intercept,
+                proxy=f"http://{USER}:wrong-pass-value@127.0.0.1:{lab.proxy_port}")
+            await wrong.init()
+            try:
+                for path in ("/first", "/second"):
+                    lab.proxy_seen.clear()
+                    assert (await wrong.page.goto(http + path)).status == 407
+                    await asyncio.sleep(0.5)
+                    assert 1 <= len(lab.proxy_seen) <= 2
+            finally:
+                await wrong.close()
+
+    asyncio.run(asyncio.wait_for(main(), 90))

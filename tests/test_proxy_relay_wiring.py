@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from wscan.browser import BrowserManager
+from wscan.browser import BrowserManager, WorkerBrowser
 from wscan.engine import ScanEngine
 from wscan.proxy_relay import ProxyRelay
 from wscan.tls_config import TLSConfig
@@ -128,3 +128,73 @@ def test_plain_http_407_is_forwarded_and_keeps_only_a_basic_challenge(challenge,
         assert seen == notes
 
     asyncio.run(run())
+
+
+class _CDP:
+    def __init__(self):
+        self.sent, self.handlers = [], {}
+
+    def on(self, event, handler):
+        self.handlers[event] = handler
+
+    async def send(self, method, params=None, *, session_id=""):
+        self.sent.append((method, params, session_id))
+        return {}
+
+
+_RELAY = SimpleNamespace(username="once-user", password="once-pass")
+_PLAIN = {"patterns": [{"urlPattern": "*"}]}
+_ANSWER = {"response": "ProvideCredentials", "username": "once-user", "password": "once-pass"}
+
+
+@pytest.mark.parametrize("relay", [None, _RELAY])
+def test_header_interception_answers_proxy_auth_only_with_a_relay(relay):
+    """追加ヘッダ用の Fetch.enable 2 か所（page の session と popup 用の browser CDP）。"""
+
+    async def run():
+        page_cdp, browser_cdp = _CDP(), _CDP()
+
+        async def new_cdp_session(page):
+            return page_cdp
+
+        manager = BrowserManager()
+        manager._proxy_relay = relay
+        manager._context = SimpleNamespace(new_cdp_session=new_cdp_session)
+        manager._header_browser_cdp = browser_cdp
+        await manager._attach_header_interception(SimpleNamespace(context=manager._context))
+        await manager._enable_fetch_for_attached_header_target(
+            {"targetInfo": {"targetId": "popup", "type": "page"}, "sessionId": "s1"})
+        enabled = [p for cdp in (page_cdp, browser_cdp) for m, p, _ in cdp.sent if m == "Fetch.enable"]
+        if relay is None:
+            assert enabled == [_PLAIN, _PLAIN]
+            assert set(page_cdp.handlers) == {"Fetch.requestPaused"}
+            return
+        assert enabled == [{**_PLAIN, "handleAuthRequests": True}] * 2
+
+        def challenge(source):
+            return {"requestId": "r1", "authChallenge": {"source": source}}
+
+        # 同じ要求の 2 回目は打ち切る。session が違えば別の要求。対象の認証は Default。
+        for source in ("Proxy", "Proxy", "Server"):
+            page_cdp.handlers["Fetch.authRequired"](challenge(source))
+        manager._on_header_browser_cdp_event("Fetch.authRequired", challenge("Proxy"), "s1")
+        await asyncio.gather(*list(manager._header_pause_tasks))
+
+        def answers(cdp):
+            return [(p["authChallengeResponse"], s) for m, p, s in cdp.sent if m == "Fetch.continueWithAuth"]
+
+        assert answers(page_cdp) == [
+            (_ANSWER, ""), ({"response": "CancelAuth"}, ""), ({"response": "Default"}, "")]
+        assert answers(browser_cdp) == [(_ANSWER, "s1")]
+
+    asyncio.run(run())
+
+
+def test_worker_shares_the_relay_and_the_auth_state_of_its_browser():
+    manager = BrowserManager()
+    manager._proxy_relay = _RELAY
+    manager._playwright = manager._browser = manager._context = None
+    worker = WorkerBrowser(manager, page=None)
+    assert worker._active_proxy_relay is _RELAY
+    assert worker._header_auth_answered is manager._header_auth_answered
+    assert worker._header_pause_tasks is manager._header_pause_tasks
