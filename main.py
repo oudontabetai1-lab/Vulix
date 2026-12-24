@@ -26,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from wscan import llm_privacy as _llm_privacy  # noqa: E402
 # rich の Console が差し替えられる前に読み込み、本物へ当てる。
 from wscan import output_masks  # noqa: E402
+from wscan.settings_schema import engine_args_from_args, engine_args_from_request, form_defaults
 from wscan.request_paths import REQUEST_PATH_FIELDS, RequestPathError  # noqa: E402
 
 # ──────────────────────────────────────────────────────────────────
@@ -3431,67 +3432,30 @@ async def run_scan(args):
 
     def _engine_kwargs(monitor_obj):
         mfa_totp_uri, mfa_totp_secret, mfa_totp_qr = _effective_totp_sources(args)
-        return dict(
+        # 引数をそのまま渡す値は宣言（settings_schema.WIRING）から作り、合成する値で上書きする。
+        return engine_args_from_args(args, _CFG) | dict(
             url=args.url,
             monitor=monitor_obj,
-            report_lang=getattr(args, "report_lang", _CFG.get("report_lang", "ja")),
-            payloads_file=args.payloads,
-            depth=args.depth,
-            headless=args.headless,
-            llm_provider=args.llm,
-            ollama_model=args.ollama_model,
-            openai_model=args.openai_model,
-            gemini_model=args.gemini_model,
-            claude_model=args.claude_model,
+            checks=checks_list,
             openai_base_url=_effective_llm_base_url(args),
-            role_models=getattr(args, "role_models", {}),
-            llm_connections=_CFG.get("llm_connections"),
-            role_connections=_CFG.get("role_connections"),
-            llm_fallback=_CFG.get("llm_fallback"),
             llm_timeout_seconds=(getattr(args, "llm_timeout", None) or _CFG.get("llm_timeout_seconds", 30)),
             llm_stream_timeout_seconds=(getattr(args, "llm_stream_timeout", None) or _CFG.get("llm_stream_timeout_seconds", 90)),
-            llm_max_retries=_CFG.get("llm_max_retries", 2),
-            llm_send_policy=getattr(args, "llm_send_policy", _CFG.get("llm_send_policy", "local_only")),
             allow_external_llm=_llm_privacy.strict_true(getattr(args, "allow_external_llm", _CFG.get("allow_external_llm", False))),
-            allowed_llm_endpoints=getattr(args, "allowed_llm_endpoints", _CFG.get("allowed_llm_endpoints", [])),
-            checks=checks_list,
-            output_dir=args.output,
-            timeout=args.timeout,
-            max_forms=args.max_forms,
             exclude_fields=exclude_fields,
             exclude_urls=exclude_urls,
             target_urls=target_urls,
             access_urls=access_urls,
-            ctf_mode=getattr(args, "ctf", False),
-            ctf_flag_pattern=getattr(args, "ctf_flag_format", "") or "",
-            cookies=getattr(args, "cookie", "") or "",
             cookie_list=cookie_list,
             low_priv_cookies=low_priv_cookies,
             low_priv_cookie_list=low_priv_cookie_list,
-            auth_user=getattr(args, "auth_user", "") or "",
-            auth_pass=getattr(args, "auth_pass", "") or "",
-            use_planner=not getattr(args, "no_planner", False),
-            interactive_plan=getattr(args, "interactive_plan", False),
-            skip_registration=not getattr(args, "include_registration", False),
             open_report=_effective_open_report(args),
-            proxy=getattr(args, "proxy", "") or "",
-            login_url=getattr(args, "login_url", "") or "",
-            login_user_field=getattr(args, "login_user_field", "username") or "username",
-            login_pass_field=getattr(args, "login_pass_field", "password") or "password",
-            login_success_indicator=getattr(args, "login_success", "") or "",
             # None=未指定(config/env に委ねる) / "totp"|"email"=明示有効。
             # --mfa-type 未指定でも config mfa_type を既定に使うが、per-scan の
             # --mfa-totp-* を明示した場合は config type を無視し TOTP 自動昇格に委ねる。
             mfa_type=_effective_mfa_type(args),
-            mfa_field=getattr(args, "mfa_field", "") or "",
-            mfa_selector=getattr(args, "mfa_selector", "") or "",
             mfa_totp_secret=mfa_totp_secret,
             mfa_totp_uri=mfa_totp_uri,
             mfa_totp_qr=mfa_totp_qr,
-            mfa_totp_digits=getattr(args, "mfa_totp_digits", 0) or 0,
-            mfa_totp_period=getattr(args, "mfa_totp_period", 0) or 0,
-            mfa_totp_algorithm=getattr(args, "mfa_totp_algorithm", "") or "",
-            mfa_email_account=getattr(args, "mfa_email_account", "") or "",
             mfa_email_imap={
                 "address": getattr(args, "mfa_email_address", "") or "",
                 "host": getattr(args, "mfa_email_imap_host", "") or "",
@@ -3502,75 +3466,12 @@ async def run_scan(args):
                     getattr(args, "mfa_email_imap_ssl", None)
                 ),
             },
-            learning_file=getattr(args, "learning_file", "") or "",
-            # Feature on/off flags (from config or CLI)
-            enable_ai_analysis=not getattr(args, "no_ai_analysis", False),
-            enable_waf_detection=not getattr(args, "no_waf_detection", False),
-            enable_payload_learning=not getattr(args, "no_payload_learning", False),
-            enable_community_payloads=getattr(args, "community_payloads", True),
-            enable_adaptive_payloads=not getattr(args, "no_adaptive_payloads", False),
-            enable_sitemap_crawl=not getattr(args, "no_sitemap_crawl", False),
             # outdated_components/tls_scan は opt-in。--checks/--all-checks で明示されたら有効化（未指定は config）。
             enable_component_intel=True if "outdated_components" in checks_list else None,
             enable_tls_scan=True if "tls_scan" in checks_list else None,
-            enable_llm_web_browsing=getattr(args, "llm_web_browsing", False),
-            concurrency=getattr(args, "concurrency", 1),
             flows=_load_flow_files(getattr(args, "flows", None)),
-            max_payloads=getattr(args, "max_payloads", 0),
-            fast_mode=getattr(args, "fast", False),
-            # A: Multi-account privilege escalation
             accounts=_accounts_list,
-            auto_register=getattr(args, "auto_register", False),
-            auto_register_count=getattr(args, "auto_register_count", 2),
-            allow_state_changing_probes=getattr(args, "allow_state_changing_probes", False),
-            state_profile=getattr(args, "state_profile", "unrestricted"),
-            llm_concurrency=getattr(args, "llm_concurrency", 0),
-            # ①: SPA crawl
-            spa_crawl=getattr(args, "spa_crawl", False),
-            auto_spa_crawl=getattr(args, "auto_spa_crawl", True),
-            passive_observation=getattr(args, "passive_observation", False),
-            sasori_crawl=getattr(args, "sasori_crawl", False),
-            sasori_required=getattr(args, "sasori_required", False),
-            sasori_dir=_CFG.get("sasori_dir", ""),
-            # I: 差分スキャン
-            previous_scan_dir=getattr(args, "previous_scan", None),
-            # N: リクエストレート制御
-            request_delay=getattr(args, "delay", 0.5),
-            navigation_retries=getattr(args, "navigation_retries", 2),
-            # K: SARIF 出力
-            sarif=not getattr(args, "no_sarif", False),
-            # L: Webhook/Slack 通知
-            webhook_url=getattr(args, "notify_webhook", "") or "",
-            notify_min_severity=getattr(args, "notify_severity", "high"),
-            # O: HAR インポート
-            har_path=getattr(args, "har", "") or "",
-            manual_crawl_path=getattr(args, "manual_crawl", "") or "",
-            # API ファースト検査
-            api_spec_path=getattr(args, "api_spec", "") or "",
-            proxy_export_path=getattr(args, "proxy_export", "") or "",
-            # 再開可能スキャン
-            resume_dir=getattr(args, "resume", "") or "",
-            enable_checkpoint=not getattr(args, "no_checkpoint", False),
-            # 検査時間帯ゲート
-            allowed_hours=getattr(args, "allowed_hours", None),
-            forbidden_hours=getattr(args, "forbidden_hours", None),
-            # セッション自動再ログイン
-            relogin_on_expiry=not getattr(args, "no_relogin", False),
-            logged_in_marker=getattr(args, "logged_in_marker", "") or "",
-            # Custom headers + periodic refresh
             headers=_resolved_headers,
-            header_refresh_cmd=getattr(args, "header_refresh_cmd", "") or "",
-            header_refresh_interval=getattr(args, "header_refresh_interval", 0.0) or 0.0,
-            header_scope_enforce=_CFG.get("header_scope_enforce", True),
-            popup_header_intercept=getattr(
-                args, "popup_header_intercept", False
-            ),
-            tls_client_cert=getattr(args, "tls_client_cert", "") or "",
-            tls_client_key=getattr(args, "tls_client_key", "") or "",
-            tls_client_pfx=getattr(args, "tls_client_pfx", "") or "",
-            tls_client_cert_password=getattr(args, "tls_client_cert_password", "") or "",
-            tls_ca_cert=getattr(args, "tls_ca_cert", "") or "",
-            tls_verify=getattr(args, "tls_verify", False),
         )
 
     if args.no_monitor:
@@ -3685,101 +3586,6 @@ def _bind_is_intranet(host: str) -> bool:
         if ip.is_private or ip.is_loopback or ip.is_link_local:
             return True
     return False
-
-
-def _build_default_scan_cfg(cfg_dict=None) -> dict:
-    from wscan.capability_manifest import get_default_checks as _get_default_checks
-    c = cfg_dict if cfg_dict is not None else _CFG
-    return {
-        "report_lang": c.get("report_lang", "ja"),
-        "agent_vision": c.get("agent_vision", "auto"),
-        "agent_runtime_profile": c.get("agent_runtime_profile", "standard"),
-        "execution_profile": "agent",
-        "checks": list(c["checks"]) if c.get("checks") is not None else _get_default_checks(),
-        "depth": c.get("depth", 2),
-        "timeout": c.get("timeout", 30),
-        "max_forms": c.get("max_forms", 50),
-        "request_delay": c.get("request_delay", 0.5),
-        "navigation_retries": c.get("navigation_retries", 2),
-        "allowed_hours": c.get("allowed_hours", []) or [],
-        "forbidden_hours": c.get("forbidden_hours", []) or [],
-        "proxy": c.get("proxy", ""),
-        "tls_client_cert": c.get("tls_client_cert", ""),
-        "tls_client_key": c.get("tls_client_key", ""),
-        "tls_client_pfx": c.get("tls_client_pfx", ""),
-        "tls_client_cert_password": c.get("tls_client_cert_password", ""),
-        "tls_ca_cert": c.get("tls_ca_cert", ""),
-        "tls_verify": c.get("tls_verify", False),
-        "header_scope_enforce": c.get("header_scope_enforce", True),
-        "popup_header_intercept": _popup_header_intercept_default(),
-        "llm": c.get("llm_provider", "ollama"),
-        "ollama_model": c.get("ollama_model", "llama3"),
-        "openai_model": c.get("openai_model", "gpt-4o-mini"),
-        "gemini_model": c.get("gemini_model", "gemini-2.0-flash"),
-        "claude_model": c.get("claude_model", "claude-haiku-4-5-20251001"),
-        "openai_base_url": c.get("openai_base_url", ""),
-        "role_models": c.get("role_models", {}),
-        "llm_timeout_seconds": c.get("llm_timeout_seconds", 30),
-        "llm_stream_timeout_seconds": c.get("llm_stream_timeout_seconds", 90),
-        "llm_max_retries": c.get("llm_max_retries", 2),
-        "llm_send_policy": c.get("llm_send_policy", "local_only"),
-        "allow_external_llm": c.get("allow_external_llm", False),
-        "allowed_llm_endpoints": c.get("allowed_llm_endpoints", []),
-        "auth_user": c.get("auth_user", ""),
-        "auth_pass": c.get("auth_pass", ""),
-        "login_url": c.get("login_url", ""),
-        "login_user_field": c.get("login_user_field", "username"),
-        "login_pass_field": c.get("login_pass_field", "password"),
-        "login_success_indicator": c.get("login_success_indicator", ""),
-        "mfa_type": c.get("mfa_type", ""),
-        "mfa_field": c.get("mfa_field", ""),
-        "mfa_selector": c.get("mfa_selector", ""),
-        "mfa_email_account": c.get("mfa_email_account", ""),
-        "mfa_email_address": c.get("mfa_email_address", ""),
-        "mfa_email_imap_host": c.get("mfa_email_imap_host", ""),
-        "mfa_email_imap_port": c.get("mfa_email_imap_port", ""),
-        "mfa_email_imap_user": c.get("mfa_email_imap_user", ""),
-        "mfa_email_imap_ssl": c.get("mfa_email_imap_ssl", ""),
-        "mfa_totp_uri": c.get("mfa_totp_uri", ""),
-        "mfa_totp_secret": c.get("mfa_totp_secret", ""),
-        "mfa_totp_qr": c.get("mfa_totp_qr", ""),
-        "mfa_totp_digits": c.get("mfa_totp_digits", ""),
-        "mfa_totp_period": c.get("mfa_totp_period", ""),
-        "mfa_totp_algorithm": c.get("mfa_totp_algorithm", ""),
-        "bearer": c.get("bearer_token", ""),
-        "headers": c.get("headers_text", ""),
-        "exclude_fields": ", ".join(c.get("exclude_fields", []) or []),
-        "exclude_urls": "\n".join(c.get("exclude_urls", []) or []),
-        "target_urls": "\n".join(c.get("target_urls", []) or []),
-        "access_urls": "\n".join(c.get("access_urls", []) or []),
-        "manual_crawl_file": c.get("manual_crawl_file", ""),
-        "proxy_export_file": c.get("proxy_export_file", c.get("proxy_export", "")),
-        "state_profile": c.get("state_profile", "unrestricted"),
-        "toggles": {
-            "headless": c.get("headless", False),
-            "skip_registration": c.get("skip_registration", True),
-            "open_report": c.get("open_report", True),
-            "use_planner": c.get("use_planner", True),
-            "interactive_plan": c.get("interactive_plan", False),
-            "enable_ai_analysis": c.get("ai_analysis", True),
-            "enable_waf_detection": c.get("waf_detection", True),
-            "enable_payload_learning": c.get("payload_learning", True),
-            "community_payloads": c.get("community_payloads", True),
-            "component_intel": c.get("component_intel", False),
-            "tls_scan": c.get("tls_scan", False),
-            "enable_sitemap_crawl": c.get("sitemap_crawl", True),
-            "spa_crawl": c.get("spa_crawl", False),
-            "auto_spa_crawl": c.get("auto_spa_crawl", True),
-            "interactive_crawl_review": c.get("interactive_crawl_review", False),
-            "passive_observation": c.get("passive_observation", False),
-            "ctf_mode": c.get("ctf_mode", False),
-            "tls_verify": c.get("tls_verify", False),
-            "allow_state_changing_probes": c.get("allow_state_changing_probes", False),
-            "exploration_only_profile": c.get("exploration_only_profile", False),
-            "sasori_crawl": c.get("sasori_crawl", False),
-            "sasori_required": c.get("sasori_required", False),
-        },
-    }
 
 
 async def run_serve(args):
@@ -3912,101 +3718,8 @@ async def run_serve(args):
         console.print(f"[dim]対象スコープ(拒否): {', '.join(monitor.denied_target_hosts)}[/dim]")
 
     from wscan.capability_manifest import get_default_checks as _get_default_checks
-    monitor.default_scan_cfg = {
-        "report_lang": _CFG.get("report_lang", "ja"),
-        "agent_vision": _CFG.get("agent_vision", "auto"),
-        "agent_runtime_profile": _CFG.get("agent_runtime_profile", "standard"),
-        "execution_profile": "agent",
-        "checks": list(_CFG["checks"]) if _CFG.get("checks") is not None else _get_default_checks(),
-        "depth": _CFG.get("depth", 2),
-        "timeout": _CFG.get("timeout", 30),
-        "max_forms": _CFG.get("max_forms", 50),
-        "request_delay": _CFG.get("request_delay", 0.5),
-        "navigation_retries": _CFG.get("navigation_retries", 2),
-        "allowed_hours": _CFG.get("allowed_hours", []) or [],
-        "forbidden_hours": _CFG.get("forbidden_hours", []) or [],
-        "proxy": _CFG.get("proxy", ""),
-        "tls_client_cert": _CFG.get("tls_client_cert", ""),
-        "tls_client_key": _CFG.get("tls_client_key", ""),
-        "tls_client_pfx": _CFG.get("tls_client_pfx", ""),
-        "tls_client_cert_password": _CFG.get("tls_client_cert_password", ""),
-        "tls_ca_cert": _CFG.get("tls_ca_cert", ""),
-        "tls_verify": _CFG.get("tls_verify", False),
-        "header_scope_enforce": _CFG.get("header_scope_enforce", True),
-        "popup_header_intercept": _popup_header_intercept_default(),
-        "llm": _CFG.get("llm_provider", "ollama"),
-        "ollama_model": _CFG.get("ollama_model", "llama3"),
-        "openai_model": _CFG.get("openai_model", "gpt-4o-mini"),
-        "gemini_model": _CFG.get("gemini_model", "gemini-2.0-flash"),
-        "claude_model": _CFG.get("claude_model", "claude-haiku-4-5-20251001"),
-        "openai_base_url": _CFG.get("openai_base_url", ""),
-        "role_models": _CFG.get("role_models", {}),
-        "llm_timeout_seconds": _CFG.get("llm_timeout_seconds", 30),
-        "llm_stream_timeout_seconds": _CFG.get("llm_stream_timeout_seconds", 90),
-        "llm_max_retries": _CFG.get("llm_max_retries", 2),
-        "llm_send_policy": _CFG.get("llm_send_policy", "local_only"),
-        "allow_external_llm": _CFG.get("allow_external_llm", False),
-        "allowed_llm_endpoints": _CFG.get("allowed_llm_endpoints", []),
-        "auth_user": _CFG.get("auth_user", ""),
-        "auth_pass": _CFG.get("auth_pass", ""),
-        "login_url": _CFG.get("login_url", ""),
-        "login_user_field": _CFG.get("login_user_field", "username"),
-        "login_pass_field": _CFG.get("login_pass_field", "password"),
-        "login_success_indicator": _CFG.get("login_success_indicator", ""),
-        "mfa_type": _CFG.get("mfa_type", ""),
-        "mfa_field": _CFG.get("mfa_field", ""),
-        "mfa_selector": _CFG.get("mfa_selector", ""),
-        "mfa_email_account": _CFG.get("mfa_email_account", ""),
-        "mfa_email_address": _CFG.get("mfa_email_address", ""),
-        "mfa_email_imap_host": _CFG.get("mfa_email_imap_host", ""),
-        "mfa_email_imap_port": _CFG.get("mfa_email_imap_port", ""),
-        "mfa_email_imap_user": _CFG.get("mfa_email_imap_user", ""),
-        "mfa_email_imap_ssl": _CFG.get("mfa_email_imap_ssl", ""),
-        "mfa_totp_uri": _CFG.get("mfa_totp_uri", ""),
-        "mfa_totp_secret": _CFG.get("mfa_totp_secret", ""),
-        "mfa_totp_qr": _CFG.get("mfa_totp_qr", ""),
-        "mfa_totp_digits": _CFG.get("mfa_totp_digits", ""),
-        "mfa_totp_period": _CFG.get("mfa_totp_period", ""),
-        "mfa_totp_algorithm": _CFG.get("mfa_totp_algorithm", ""),
-        "bearer": _CFG.get("bearer_token", ""),
-        "headers": _CFG.get("headers_text", ""),
-        "exclude_fields": ", ".join(_CFG.get("exclude_fields", []) or []),
-        "exclude_urls": "\n".join(_CFG.get("exclude_urls", []) or []),
-        "target_urls": "\n".join(_CFG.get("target_urls", []) or []),
-        "access_urls": "\n".join(_CFG.get("access_urls", []) or []),
-        "manual_crawl_file": _CFG.get("manual_crawl_file", ""),
-        "proxy_export_file": _CFG.get("proxy_export_file", ""),
-        "state_profile": _CFG.get("state_profile", "unrestricted"),
-        "auto_register_count": _CFG.get("auto_register_count", 2),
-        "toggles": {
-            "headless": _CFG.get("headless", False),
-            "auto_register": _CFG.get("auto_register", False),
-            "skip_registration": _CFG.get("skip_registration", True),
-            "open_report": _CFG.get("open_report", True),
-            "use_planner": _CFG.get("use_planner", True),
-            "interactive_plan": _CFG.get("interactive_plan", False),
-            "enable_ai_analysis": _CFG.get("ai_analysis", True),
-            "enable_waf_detection": _CFG.get("waf_detection", True),
-            "enable_payload_learning": _CFG.get("payload_learning", True),
-            "community_payloads": _CFG.get("community_payloads", True),
-            "component_intel": _CFG.get("component_intel", False),
-            "tls_scan": _CFG.get("tls_scan", False),
-            "enable_sitemap_crawl": _CFG.get("sitemap_crawl", True),
-            "spa_crawl": _CFG.get("spa_crawl", False),
-            "auto_spa_crawl": _CFG.get("auto_spa_crawl", True),
-            "interactive_crawl_review": _CFG.get("interactive_crawl_review", False),
-            "passive_observation": _CFG.get("passive_observation", False),
-            "ctf_mode": _CFG.get("ctf_mode", False),
-            "tls_verify": _CFG.get("tls_verify", False),
-            "allow_state_changing_probes": _CFG.get("allow_state_changing_probes", False),
-            "agent_jit_context": _CFG.get("agent_jit_context", False),
-            "agent_experience_memory": _CFG.get("agent_experience_memory", False),
-            "agent_grounding_tools": _CFG.get("agent_grounding_tools", True),
-            "exploration_only_profile": _CFG.get("exploration_only_profile", False),
-            "sasori_crawl": _CFG.get("sasori_crawl", False),
-            "sasori_required": _CFG.get("sasori_required", False),
-        },
-    }
+    monitor.default_scan_cfg = form_defaults(_CFG)
+    monitor.default_scan_cfg["popup_header_intercept"] = _popup_header_intercept_default()
     # /api/config/defaults はフォーム初期値として dashboard へ返るが、未認証 serve では
     # 誰でも読める。config(wscan.yaml)に置かれた秘匿値（TOTP secret/URI・Bearer・
     # ログインPW・Cookie 等）を空にして配信し、エンドポイント経由の漏洩を防ぐ
@@ -4561,51 +4274,22 @@ async def run_serve(args):
                 _coerce_headers(cfg.get("headers")), cfg.get("bearer", "") or ""
             )
             engine = ScanEngine(
+                # 要求と設定ファイルから決まる値は宣言（settings_schema.WIRING）から作る。
+                # 下は、この場で検証・合成する値。
+                **engine_args_from_request(cfg, _CFG),
                 url=url,
-                report_lang=cfg.get("report_lang", _CFG.get("report_lang", "ja")),
                 monitor=monitor,
+                checks=checks,
                 depth=_serve_ints["depth"],
                 timeout=int(_timeouts["timeout"]) if float(_timeouts["timeout"]).is_integer() else _timeouts["timeout"],
                 max_forms=_serve_ints["max_forms"],
-                headless=bool(cfg.get("headless", True)),
                 concurrency=_serve_ints["concurrency"],
-                checks=checks,
-                llm_provider=cfg.get("llm", "none") or "none",
-                ollama_model=cfg.get("ollama_model", "llama3") or "llama3",
-                openai_model=cfg.get("openai_model", "gpt-4o-mini") or "gpt-4o-mini",
-                gemini_model=cfg.get("gemini_model", "gemini-2.0-flash") or "gemini-2.0-flash",
-                claude_model=cfg.get("claude_model", "claude-haiku-4-5-20251001") or "claude-haiku-4-5-20251001",
                 openai_base_url=_scan_base,
-                role_models=cfg.get("role_models", {}) or {},
-                llm_connections=_CFG.get("llm_connections"),
-                role_connections=_CFG.get("role_connections"),
-                llm_fallback=_CFG.get("llm_fallback"),
                 llm_timeout_seconds=_timeouts["llm_timeout"],
                 llm_stream_timeout_seconds=_timeouts["llm_stream_timeout"],
                 llm_max_retries=_serve_ints["llm_max_retries"],
-                llm_send_policy=cfg.get("llm_send_policy", _CFG.get("llm_send_policy", "local_only")),
+                llm_concurrency=int(cfg.get("llm_concurrency", _CFG.get("llm_concurrency", 0)) or 0),
                 allow_external_llm=_llm_privacy.strict_true(cfg.get("allow_external_llm", _CFG.get("allow_external_llm", False))),
-                allowed_llm_endpoints=cfg.get("allowed_llm_endpoints", _CFG.get("allowed_llm_endpoints", [])),
-                auth_user=cfg.get("auth_user", "") or "",
-                auth_pass=cfg.get("auth_pass", "") or "",
-                cookies=cfg.get("cookies", "") or "",
-                proxy=cfg.get("proxy", "") or "",
-                tls_client_cert=cfg.get("tls_client_cert", "") or "",
-                tls_client_key=cfg.get("tls_client_key", "") or "",
-                tls_client_pfx=cfg.get("tls_client_pfx", "") or "",
-                tls_client_cert_password=cfg.get("tls_client_cert_password", "") or "",
-                tls_ca_cert=cfg.get("tls_ca_cert", "") or "",
-                tls_verify=bool(cfg.get("tls_verify", False)),
-                login_url=cfg.get("login_url", "") or "",
-                login_user_field=cfg.get("login_user_field", "username") or "username",
-                login_pass_field=cfg.get("login_pass_field", "password") or "password",
-                login_success_indicator=cfg.get("login_success_indicator", "") or "",
-                # ダッシュボードは常に mfa_type を送る("" = UI で「無効」選択)。
-                # "" は env を上書きして無効化。キー欠落(None)時のみ env に委ねる。
-                mfa_type=cfg.get("mfa_type"),
-                mfa_field=cfg.get("mfa_field", "") or "",
-                mfa_selector=cfg.get("mfa_selector", "") or "",
-                mfa_email_account=cfg.get("mfa_email_account", "") or "",
                 mfa_email_imap={
                     "address": cfg.get("mfa_email_address", "") or "",
                     "host": cfg.get("mfa_email_imap_host", "") or "",
@@ -4618,98 +4302,22 @@ async def run_serve(args):
                         str(cfg.get("mfa_email_imap_ssl") or "").lower()
                     ),
                 },
-                mfa_totp_uri=cfg.get("mfa_totp_uri", "") or "",
-                mfa_totp_secret=cfg.get("mfa_totp_secret", "") or "",
-                mfa_totp_qr=cfg.get("mfa_totp_qr", "") or "",
                 mfa_totp_digits=_serve_ints["mfa_totp_digits"],
                 mfa_totp_period=_serve_ints["mfa_totp_period"],
-                mfa_totp_algorithm=cfg.get("mfa_totp_algorithm", "") or "",
-                payloads_file=cfg.get("payloads_file") or None,
-                learning_file=cfg.get("learning_file") or None,
-                output_dir=cfg.get("output_dir") or None,
                 cookie_list=[],
-                low_priv_cookies=cfg.get("low_priv_cookies", "") or "",
                 low_priv_cookie_list=[],
-                use_planner=bool(cfg.get("use_planner", True)),
-                interactive_plan=bool(cfg.get("interactive_plan", False)),
-                interactive_crawl_review=bool(cfg.get("interactive_crawl_review", False)),
-                skip_registration=bool(cfg.get("skip_registration", True)),
                 # --no-open-browser（または非ローカルバインド）時は serve 経由のスキャンでも開かない
                 open_report=_effective_serve_open_report(open_browser, cfg.get("open_report", True)),
-                enable_ai_analysis=bool(cfg.get("enable_ai_analysis", True)),
-                enable_waf_detection=bool(cfg.get("enable_waf_detection", True)),
-                enable_payload_learning=bool(cfg.get("enable_payload_learning", True)),
-                enable_community_payloads=bool(cfg.get("enable_community_payloads", True)),
-                enable_component_intel=(None if cfg.get("enable_component_intel") is None
-                                        else bool(cfg.get("enable_component_intel"))),
-                # 明示指定が無ければ None を渡し、ScanEngine の checks 推論（checks に tls_scan が
-                # あれば有効）に委ねる。False 既定で上書きすると checks:["tls_scan"] が黙って no-op に
-                # なる（REST/WS/定期の serve リクエスト）。
-                enable_tls_scan=(None if cfg.get("enable_tls_scan") is None
-                                 else bool(cfg.get("enable_tls_scan"))),
-                enable_sitemap_crawl=bool(cfg.get("enable_sitemap_crawl", True)),
-                enable_llm_web_browsing=bool(cfg.get("enable_llm_web_browsing", False)),
-                ctf_mode=bool(cfg.get("ctf_mode", False)),
-                ctf_flag_pattern=cfg.get("ctf_flag_pattern", "") or "",
-                exclude_fields=cfg.get("exclude_fields", []) or [],
-                exclude_urls=cfg.get("exclude_urls", []) or [],
-                target_urls=cfg.get("target_urls", []) or [],
-                access_urls=cfg.get("access_urls", []) or [],
-                flows=cfg.get("flows", []) or [],
-                spa_crawl=bool(cfg.get("spa_crawl", False)),
-                auto_spa_crawl=bool(
-                    cfg.get(
-                        "auto_spa_crawl",
-                        _CFG.get("auto_spa_crawl", True),
-                    )
-                ),
-                passive_observation=bool(
-                    cfg.get(
-                        "passive_observation",
-                        _CFG.get("passive_observation", False),
-                    )
-                ),
-                sasori_crawl=bool(
-                    cfg.get("sasori_crawl", _CFG.get("sasori_crawl", False))
-                ),
-                sasori_required=bool(
-                    cfg.get("sasori_required", _CFG.get("sasori_required", False))
-                ),
-                # browser.sasori_dir はオペレーター専用（YAML / WSCAN_SASORI_DIR のみ）。
-                # ダッシュボード・REST・WS からの上書きは受け付けない。
-                sasori_dir=_CFG.get("sasori_dir", ""),
-                fast_mode=bool(cfg.get("fast_mode", False)),
                 max_payloads=_serve_ints["max_payloads"],
                 request_delay=float(cfg.get("request_delay", 0.5) or 0.0),
                 navigation_retries=_serve_ints["navigation_retries"],
-                # 空/未指定は None にそろえ、従来どおり時間帯ゲートを無効にする。
-                allowed_hours=cfg.get("allowed_hours") or None,
-                forbidden_hours=cfg.get("forbidden_hours") or None,
-                accounts=cfg.get("accounts", []) or [],
-                auto_register=bool(cfg.get("auto_register", False)),
                 auto_register_count=_serve_ints["auto_register_count"],
-                allow_state_changing_probes=bool(
-                    cfg.get(
-                        "allow_state_changing_probes",
-                        _CFG.get("allow_state_changing_probes", False),
-                    )
-                ),
-                state_profile=cfg.get(
-                    "state_profile",
-                    _CFG.get("state_profile", "unrestricted"),
-                ),
-                llm_concurrency=int(cfg.get("llm_concurrency", _CFG.get("llm_concurrency", 0)) or 0),
                 seed_urls=seed_urls or None,
                 handoff_cookies=(handoff.cookies if handoff is not None else None) or [],
                 additional_report_findings=agent_findings or None,
-                manual_crawl_path=cfg.get("manual_crawl_file", "") or "",
                 proxy_export_path=cfg.get("proxy_export_file", "") or cfg.get("proxy_export", "") or "",
                 headers=_hdrs,
                 header_refresh_interval=float(cfg.get("header_refresh_interval", 0.0) or 0.0),
-                header_scope_enforce=cfg.get(
-                    "header_scope_enforce",
-                    _CFG.get("header_scope_enforce", True),
-                ),
                 popup_header_intercept=_coerce_popup_header_intercept(
                     cfg.get(
                         "popup_header_intercept",

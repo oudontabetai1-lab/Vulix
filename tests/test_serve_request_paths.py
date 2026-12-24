@@ -20,6 +20,7 @@ from wscan.monitor import MonitorServer
 from wscan.request_paths import (
     REQUEST_PATH_FIELDS, RequestPathError, resolve_request_path,
 )
+from wscan.settings_schema import request_keys
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "http://127.0.0.1:8765"
@@ -475,7 +476,7 @@ def test_every_request_key_is_classified():
     main_tree = ast.parse((ROOT / "main.py").read_text(encoding="utf-8"))
     scan = next(n for n in ast.walk(main_tree)
                 if isinstance(n, ast.AsyncFunctionDef) and n.name == "run_one_scan")
-    keys = _request_keys(scan)
+    keys = _request_keys(scan) | request_keys()
     for name in ("monitor", "workspace_api", "assessment_memory_api", "advisor_api"):
         keys |= _request_keys(ast.parse((ROOT / "wscan" / f"{name}.py").read_text(encoding="utf-8")))
     assert {"output_dir", "output_path", "api_spec"} <= keys

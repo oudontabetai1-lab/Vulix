@@ -18,6 +18,7 @@ from wscan.url_scope import (
 )
 from wscan.workspace_api import _load_migration_source_config, _resolve_server_scope_policy
 from wscan.workspace_exploration import build_exploration_preflight_summary
+from wscan.settings_schema import form_defaults
 
 _URL_CFG = {
     "proxy": "http://puser:Pr0xyPw9@proxy.test:8080",
@@ -34,7 +35,7 @@ _URL_SECRETS = ("Pr0xyPw9", "LoginTok99", "LlmPw777", "TgtPw555", "FragTok1", "A
 
 def _monitor_with_defaults() -> MonitorServer:
     monitor = MonitorServer()
-    monitor.default_scan_cfg = main._redact_secrets(main._build_default_scan_cfg(_URL_CFG), placeholder="")
+    monitor.default_scan_cfg = main._redact_secrets(form_defaults(_URL_CFG), placeholder="")
     return monitor
 
 

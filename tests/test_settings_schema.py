@@ -1,5 +1,4 @@
 """設定宣言の完全性・版・秘密値境界と既存フォーム契約を固定する。"""
-import ast
 from copy import deepcopy
 import json
 import re
@@ -10,29 +9,17 @@ import pytest
 from fastapi.testclient import TestClient
 
 import main
-from wscan.capability_manifest import DEFAULT_CHECKS, get_default_checks
+from wscan.capability_manifest import DEFAULT_CHECKS
 from wscan.monitor import MonitorServer
 from wscan.settings_schema import (
+    form_defaults,
     ALL_MODES, FIELDS, PROFILES, SCHEMA_VERSION, build_effective_config,
     build_settings_schema, validate_settings_schema, validate_ui_exposure,
 )
 
 
-def serve_defaults(cfg):
-    # serve を起動せず、既存の初期値構築そのものを最小 config でも評価する。
-    tree = ast.parse(Path(main.__file__).read_text())
-    declaration = next(
-        n.value for n in ast.walk(tree)
-        if isinstance(n, ast.Assign) and isinstance(n.value, ast.Dict)
-        and any(isinstance(t, ast.Attribute) and t.attr == "default_scan_cfg" for t in n.targets)
-    )
-    return eval(compile(ast.Expression(declaration), "serve_defaults", "eval"),
-                {"_CFG": cfg, "_popup_header_intercept_default": lambda: False,
-                 "_get_default_checks": get_default_checks})
-
-
 def test_complete_form_declarations_and_defaults():
-    defaults = serve_defaults({})
+    defaults = form_defaults({})
     expected = set(defaults) - {"toggles"}
     expected.update("toggles." + k for k in defaults["toggles"])
     fields = {f["key"]: f for f in FIELDS}
@@ -173,7 +160,7 @@ def test_invalid_schema_is_rejected(mutation):
 def test_old_config_defaults(tmp_path, text):
     config = tmp_path / "wscan.yaml"
     config.write_text(text)
-    result = build_effective_config(serve_defaults(main._load_config(config)))
+    result = build_effective_config(form_defaults(main._load_config(config)))
     assert result["values"]["depth"] == 2
     assert result["values"]["toggles.enable_waf_detection"] is True
     from tests.test_default_checks_coverage import EXPECTED_DEFAULT_CHECKS

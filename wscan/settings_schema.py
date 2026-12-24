@@ -4,7 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 import math
-from typing import Any, Mapping
+from typing import Any, Mapping, NamedTuple
 
 from wscan.capability_manifest import DEFAULT_CHECKS
 from wscan.state_profile import VALID_PROFILES
@@ -151,7 +151,12 @@ PROFILES = {'triage': {'label': '高速トリアージ',
                        'toggles.allow_state_changing_probes': False}}}
 
 
+# 宣言上の内蔵の既定値。秘匿項目は公開する宣言では None になるので、ここに残す。
+_BUILTIN: dict[str, Any] = {}
+
+
 def _field(key, label, default, *, modes=SCAN_MODES, redacted=False, constraints=None):
+    _BUILTIN[key] = default
     # 自由入力には URL 埋込資格情報も入るため、許可した列挙値以外は全体を伏せる。
     kind = {bool: "boolean", int: "integer", float: "number", str: "string",
             list: "array", dict: "object"}[type(default)]
@@ -312,6 +317,257 @@ for _decl in FIELDS:
     _decl["metadata"] = {k: _meta[k] for k in (
         "key", "type", "default", "category", "description", "ui_exposed", "editable",
         "sensitive", "dangerous", "choices", "validation", "restart_required", "scope")}
+
+
+class Wire(NamedTuple):
+    """設定 1 件と各入口の対応。空文字は「その入口では受け取らない」。"""
+    engine: str    # ScanEngine の引数
+    cli: str       # argparse の dest（先頭の ! は真偽の反転）
+    request: str   # serve の要求で読むキー
+    cfg: str       # _load_config の平たいキー
+    form: bool     # serve のフォーム初期値に含める
+
+
+WIRING: dict[str, Wire] = {}
+
+
+def _wire(key, engine="", cli="", *, request=None, cfg=None, form=True, default=None):
+    leaf = key.removeprefix("toggles.")
+    WIRING[key] = Wire(engine, cli, (leaf if engine else "") if request is None else request,
+                       leaf if cfg is None else cfg, form)
+    _BUILTIN.setdefault(key, default)
+
+
+# 画面の項目。engine を持たないものはフォーム初期値だけ。
+_wire("report_lang", "report_lang", "report_lang")
+_wire("agent_vision")
+_wire("agent_runtime_profile")
+_wire("execution_profile")
+_wire("checks", "checks", "checks")
+_wire("depth", "depth", "depth")
+_wire("timeout", "timeout", "timeout")
+_wire("max_forms", "max_forms", "max_forms")
+_wire("request_delay", "request_delay", "delay")
+_wire("navigation_retries", "navigation_retries", "navigation_retries")
+_wire("allowed_hours", "allowed_hours", "allowed_hours")
+_wire("forbidden_hours", "forbidden_hours", "forbidden_hours")
+_wire("proxy", "proxy", "proxy")
+for _name in ("tls_client_cert", "tls_client_key", "tls_client_pfx", "tls_client_cert_password",
+              "tls_ca_cert", "tls_verify"):
+    _wire(_name, _name, _name)
+_wire("header_scope_enforce", "header_scope_enforce")
+_wire("popup_header_intercept", "popup_header_intercept", "popup_header_intercept")
+_wire("llm", "llm_provider", "llm", cfg="llm_provider")
+for _name in ("ollama_model", "openai_model", "gemini_model", "claude_model", "role_models",
+              "llm_send_policy", "allow_external_llm", "allowed_llm_endpoints"):
+    _wire(_name, _name, _name)
+_wire("openai_base_url", "openai_base_url", "llm_base_url")
+_wire("llm_timeout_seconds", "llm_timeout_seconds", "llm_timeout")
+_wire("llm_stream_timeout_seconds", "llm_stream_timeout_seconds", "llm_stream_timeout")
+_wire("llm_max_retries", "llm_max_retries")
+for _name in ("auth_user", "auth_pass", "login_url", "login_user_field", "login_pass_field"):
+    _wire(_name, _name, _name)
+_wire("login_success_indicator", "login_success_indicator", "login_success")
+for _name in ("mfa_type", "mfa_field", "mfa_selector", "mfa_email_account", "mfa_totp_uri",
+              "mfa_totp_secret", "mfa_totp_qr", "mfa_totp_digits", "mfa_totp_period",
+              "mfa_totp_algorithm"):
+    _wire(_name, _name, _name)
+for _name in ("mfa_email_address", "mfa_email_imap_host", "mfa_email_imap_port",
+              "mfa_email_imap_user", "mfa_email_imap_ssl"):
+    _wire(_name, cli=_name)  # engine へは mfa_email_imap にまとめて渡す
+_wire("bearer", cli="bearer", cfg="bearer_token")
+_wire("headers", "headers", "header", cfg="headers_text")
+_wire("exclude_fields", "exclude_fields", "exclude")
+_wire("exclude_urls", "exclude_urls", "exclude_urls_file")
+_wire("target_urls", "target_urls", "target_urls")
+_wire("access_urls", "access_urls", "access_urls")
+_wire("manual_crawl_file", "manual_crawl_path", "manual_crawl", request="manual_crawl_file")
+_wire("proxy_export_file", "proxy_export_path", "proxy_export", request="proxy_export_file")
+_wire("state_profile", "state_profile", "state_profile")
+_wire("auto_register_count", "auto_register_count", "auto_register_count")
+_wire("toggles.headless", "headless", "headless")
+_wire("toggles.auto_register", "auto_register", "auto_register")
+_wire("toggles.skip_registration", "skip_registration", "!include_registration")
+_wire("toggles.open_report", "open_report", "open_report")
+_wire("toggles.use_planner", "use_planner", "!no_planner")
+_wire("toggles.interactive_plan", "interactive_plan", "interactive_plan")
+_wire("toggles.enable_ai_analysis", "enable_ai_analysis", "!no_ai_analysis", cfg="ai_analysis")
+_wire("toggles.enable_waf_detection", "enable_waf_detection", "!no_waf_detection", cfg="waf_detection")
+_wire("toggles.enable_payload_learning", "enable_payload_learning", "!no_payload_learning",
+      cfg="payload_learning")
+_wire("toggles.community_payloads", "enable_community_payloads", "community_payloads",
+      request="enable_community_payloads")
+_wire("toggles.component_intel", "enable_component_intel", request="enable_component_intel")
+_wire("toggles.tls_scan", "enable_tls_scan", request="enable_tls_scan")
+_wire("toggles.enable_sitemap_crawl", "enable_sitemap_crawl", "!no_sitemap_crawl", cfg="sitemap_crawl")
+for _name in ("spa_crawl", "auto_spa_crawl", "passive_observation", "ctf_mode",
+              "allow_state_changing_probes", "sasori_crawl", "sasori_required"):
+    _wire(f"toggles.{_name}", _name, "ctf" if _name == "ctf_mode" else _name)
+_wire("toggles.interactive_crawl_review", "interactive_crawl_review")
+_wire("toggles.tls_verify")
+for _name in ("agent_jit_context", "agent_experience_memory", "agent_grounding_tools",
+              "exploration_only_profile"):
+    _wire(f"toggles.{_name}")
+# 画面の項目だが、フォーム初期値に含めないもの。
+_wire("concurrency", "concurrency", "concurrency", form=False)
+_wire("max_payloads", "max_payloads", "max_payloads", form=False)
+_wire("toggles.fast_mode", "fast_mode", "fast", form=False)
+_wire("toggles.enable_llm_web_browsing", "enable_llm_web_browsing", "llm_web_browsing", form=False)
+_wire("ctf_flag_pattern", "ctf_flag_pattern", "ctf_flag_format", form=False)
+_wire("output_dir", "output_dir", "output", form=False)
+_wire("payloads_file", "payloads_file", "payloads", form=False)
+_wire("flows", "flows", "flows", form=False)
+_wire("cookies", "cookies", "cookie", form=False)
+_wire("low_priv_cookies", "low_priv_cookies", "low_priv_cookies", form=False)
+_wire("accounts", "accounts", "accounts", form=False)
+_wire("mfa_email_imap_password", cli="mfa_email_imap_password", form=False)
+# 画面の項目がまだ無い engine の設定。
+_wire("adaptive_payloads", "enable_adaptive_payloads", "!no_adaptive_payloads", request="", cfg="",
+      form=False, default=True)
+_wire("checkpoint", "enable_checkpoint", "!no_checkpoint", request="", cfg="", form=False, default=True)
+_wire("relogin_on_expiry", "relogin_on_expiry", "!no_relogin", request="", cfg="", form=False, default=True)
+_wire("sarif", "sarif", "!no_sarif", request="", cfg="", form=False, default=True)
+for _name, _dest, _default in (
+    ("logged_in_marker", "logged_in_marker", ""), ("har_path", "har", ""),
+    ("api_spec_path", "api_spec", ""), ("previous_scan_dir", "previous_scan", None),
+    ("resume_dir", "resume", ""), ("header_refresh_cmd", "header_refresh_cmd", ""),
+):
+    _wire(_name, _name, _dest, request="", cfg="", form=False, default=_default)
+_wire("webhook_url", "webhook_url", "notify_webhook", request="", cfg="notify_webhook", form=False, default="")
+_wire("notify_min_severity", "notify_min_severity", "notify_severity", request="", cfg="notify_severity",
+      form=False, default="high")
+_wire("header_refresh_interval", "header_refresh_interval", "header_refresh_interval", cfg="",
+      form=False, default=0.0)
+_wire("learning_file", "learning_file", "learning_file", form=False, default="")
+_wire("llm_concurrency", "llm_concurrency", "llm_concurrency", form=False, default=0)
+for _name in ("llm_connections", "role_connections", "llm_fallback"):
+    _wire(_name, _name, request="", form=False)
+_wire("sasori_dir", "sasori_dir", request="", form=False, default="")
+
+# ── 値の解決 ──
+# 要求で省略したときの値が、内蔵の既定値と違うもの（互換のため固定）。
+_API_OMITTED = {
+    "llm": "none", "toggles.headless": True, "mfa_type": None, "payloads_file": None,
+    "learning_file": None, "output_dir": None, "allowed_hours": None, "forbidden_hours": None,
+    "exclude_fields": [], "exclude_urls": [], "target_urls": [], "access_urls": [],
+}
+# 要求で省略したとき、設定ファイルの値を使うもの。
+_API_FROM_YAML = frozenset({
+    "report_lang", "llm_send_policy", "allow_external_llm", "allowed_llm_endpoints", "state_profile",
+    "header_scope_enforce", "llm_concurrency", "toggles.auto_spa_crawl", "toggles.passive_observation",
+    "toggles.sasori_crawl", "toggles.sasori_required", "toggles.allow_state_changing_probes",
+})
+# 要求の値を変換せずに渡すもの。mfa_type は "" が「画面で無効を選んだ」で、省略(None)だけ env に任せる。
+_API_AS_SENT = frozenset({
+    "report_lang", "llm_send_policy", "allowed_llm_endpoints", "state_profile", "header_scope_enforce",
+    "mfa_type",
+})
+_API_BOOL_OR_NONE = frozenset({"toggles.component_intel", "toggles.tls_scan"})
+# 要求の値を使わず、設定ファイルだけから決めるもの（オペレーター専用）。
+_API_YAML_ONLY = frozenset({"llm_connections", "role_connections", "llm_fallback", "sasori_dir"})
+# serve の呼び出し側が検証・合成して渡す engine の引数。
+API_COMPUTED = frozenset({
+    "allow_external_llm", "auto_register_count", "checks", "concurrency", "depth", "headers",
+    "header_refresh_interval", "llm_concurrency", "llm_max_retries", "llm_stream_timeout_seconds",
+    "llm_timeout_seconds", "max_forms", "max_payloads", "mfa_totp_digits", "mfa_totp_period",
+    "navigation_retries", "open_report", "openai_base_url", "popup_header_intercept",
+    "proxy_export_path", "request_delay", "timeout",
+})
+# CLI は引数を持たず、設定ファイルの値だけを渡すもの。
+_CLI_FROM_YAML = frozenset({
+    "llm_connections", "role_connections", "llm_fallback", "sasori_dir", "llm_max_retries",
+    "header_scope_enforce",
+})
+# CLI の内蔵の既定値が、画面の宣言と違うもの。
+_CLI_DEFAULT = {
+    "allowed_hours": None, "forbidden_hours": None, "output_dir": None, "payloads_file": None,
+    "mfa_totp_digits": 0, "mfa_totp_period": 0,
+}
+# CLI で空文字を指定しても内蔵の欄名を使うもの。
+_CLI_EMPTY_IS_DEFAULT = frozenset({"login_user_field", "login_pass_field"})
+_FORM_JOIN = {"exclude_fields": ", ", "exclude_urls": "\n", "target_urls": "\n", "access_urls": "\n"}
+_FORM_NONE_IS_DEFAULT = frozenset({"checks", "allowed_hours", "forbidden_hours"})
+_MISSING = object()
+
+
+def resolve(layers, default) -> tuple[Any, str]:
+    """強い順に並べた (出所, 値の辞書, キー) から、最初に指定のある値と出所を返す。"""
+    for source, values, key in layers:
+        if key and key in values:
+            return values[key], source
+    return default, "default"
+
+
+def form_defaults(cfg: Mapping) -> dict:
+    """設定ファイルの値から serve のフォーム初期値を作る。"""
+    values: dict = {}
+    toggles: dict = {}
+    for key, wire in WIRING.items():
+        if not wire.form:
+            continue
+        value = cfg.get(wire.cfg, _BUILTIN[key]) if wire.cfg else _BUILTIN[key]
+        if key in _FORM_JOIN and isinstance(value, (list, tuple, type(None))):
+            value = _FORM_JOIN[key].join(value or [])
+        elif key in _FORM_NONE_IS_DEFAULT and value is None:
+            value = _BUILTIN[key]
+        group, dot, leaf = key.partition(".")
+        (toggles if dot else values)[leaf if dot else group] = deepcopy(value)
+    return {**values, "toggles": toggles}
+
+
+def request_keys() -> set[str]:
+    """宣言を通じて serve の要求から読むキー。"""
+    return {wire.request for wire in WIRING.values() if wire.request and wire.engine not in API_COMPUTED}
+
+
+def engine_args_from_request(request: Mapping, cfg: Mapping) -> dict:
+    """serve の 1 要求ぶんの engine 引数（API_COMPUTED を除く）。"""
+    args: dict = {}
+    for key, wire in WIRING.items():
+        if not wire.engine or wire.engine in API_COMPUTED:
+            continue
+        if key in _API_YAML_ONLY:
+            args[wire.engine] = cfg.get(wire.cfg, _BUILTIN[key])
+            continue
+        if not wire.request:
+            continue
+        default = _API_OMITTED.get(key, _BUILTIN[key])
+        layers = [("request", request, wire.request)]
+        if key in _API_FROM_YAML:
+            layers.append(("yaml", cfg, wire.cfg))
+        value, _source = resolve(layers, default)
+        if key in _API_BOOL_OR_NONE:
+            # 省略は None のまま渡し、checks にあれば有効にする engine の推論に任せる。
+            value = request.get(wire.request)
+            value = None if value is None else bool(value)
+        elif key not in _API_AS_SENT:
+            value = bool(value) if isinstance(_BUILTIN[key], bool) else value or default
+        args[wire.engine] = deepcopy(value) if value is default else value
+    return args
+
+
+def engine_args_from_args(args: Any, cfg: Mapping) -> dict:
+    """CLI ``scan`` の engine 引数（呼び出し側が組み立てる値は後から上書きする）。"""
+    result: dict = {}
+    for key, wire in WIRING.items():
+        if not wire.engine:
+            continue
+        builtin = _CLI_DEFAULT.get(key, _BUILTIN[key])
+        if not wire.cli:
+            if key in _CLI_FROM_YAML:
+                result[wire.engine] = cfg.get(wire.cfg, builtin)
+            continue
+        negated = wire.cli.startswith("!")
+        value = getattr(args, wire.cli.lstrip("!"), _MISSING)
+        if value is _MISSING:
+            value = builtin if negated or not wire.cfg else cfg.get(wire.cfg, builtin)
+        elif negated:
+            value = not value
+        elif (builtin is not None and not value
+              and (not builtin or key in _CLI_EMPTY_IS_DEFAULT)):
+            value = deepcopy(builtin)
+        result[wire.engine] = value
+    return result
 
 
 def _envelope(kind: str) -> dict:

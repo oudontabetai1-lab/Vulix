@@ -25,6 +25,7 @@ from fastapi.testclient import TestClient
 import main
 from wscan.engine import ScanEngine
 from wscan.monitor import MonitorServer
+from wscan.settings_schema import form_defaults
 
 
 class TestProxyExportCliArgs(unittest.TestCase):
@@ -74,7 +75,7 @@ class TestProxyExportCliArgs(unittest.TestCase):
 class TestProxyExportServeApi(unittest.TestCase):
     def setUp(self):
         self.server = MonitorServer(port=0, auth_token="")
-        self.server.default_scan_cfg = main._build_default_scan_cfg()
+        self.server.default_scan_cfg = form_defaults(main._CFG)
         self.client = TestClient(self.server.app)
 
     def test_api_config_defaults_includes_proxy_export_file(self):

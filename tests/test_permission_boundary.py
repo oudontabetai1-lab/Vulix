@@ -39,6 +39,7 @@ from wscan.permission_boundary import (
     permission_matrix_summary,
 )
 from wscan.runtime_scope_guard import ScopePolicy
+from wscan.settings_schema import form_defaults
 
 
 def _scope_policy() -> ScopePolicy:
@@ -1209,10 +1210,10 @@ def test_monitor_http_v1_scan_rejects_denied_profiles_with_reason_code_and_accep
 def test_default_scan_cfg_and_dashboard_sync_execution_profile_and_toggle():
     from pathlib import Path
 
-    defaults = main._build_default_scan_cfg({})
+    defaults = form_defaults({})
     assert defaults["execution_profile"] == "agent"
     assert defaults["toggles"]["exploration_only_profile"] is False
-    assert main._build_default_scan_cfg({"exploration_only_profile": True})["toggles"]["exploration_only_profile"] is True
+    assert form_defaults({"exploration_only_profile": True})["toggles"]["exploration_only_profile"] is True
 
     dashboard = Path("templates/dashboard.html").read_text(encoding="utf-8")
     assert "'agent_runtime_profile', 'execution_profile'" in dashboard

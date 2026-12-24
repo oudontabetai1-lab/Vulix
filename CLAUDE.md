@@ -111,9 +111,12 @@ diff が大きいほど意図した変更が埋もれる／「ついで修正」
 - **基本の操作面は serve ダッシュボード**（`python main.py serve --host 127.0.0.1` → ブラウザで開く）。通常/Agent/Hybrid の
   起動・設定・機能フラグ切替・進捗確認・結果閲覧はここで完結する（Hybrid は現状ダッシュボード専用）。
   `scan`/`agent` 等の CLI サブコマンドは自動化・CI・スクリプト用の**補助入口**。**新しく利用者向け設定
-  （機能フラグ等）を足したら、まずダッシュボードに露出する**（CLI だけに足して終わりにしない。露出の
-  配線は `templates/dashboard.html` の `cfgToggles`／送信ペイロード → `main.py` serve の `/api/config/defaults`
-  と scan 起動 → `engine` 引数、という既存フラグ〈`spa_crawl`/`enable_sitemap_crawl` 等〉のパターンに倣う）。
+  （機能フラグ等）を足したら、まずダッシュボードに露出する**（CLI だけに足して終わりにしない）。engine への
+  配線は `wscan/settings_schema.py` の `FIELDS`（画面の項目）と `WIRING`（engine 引数・CLI の dest・要求キー・
+  設定キー）の 1 行ずつが正本で、serve のフォーム初期値・要求の engine 引数・CLI の engine 引数はここから
+  作る（`form_defaults` / `engine_args_from_request` / `engine_args_from_args`）。`main.py` に直書きしない
+  （値の検証・合成が要るものだけ呼び出し側で渡し、要求側は `API_COMPUTED` に加える）。画面の送信値は
+  `templates/ui/setup-module.js` と旧 `templates/dashboard.html` の両方を確認する。
   利用者向け説明を書くときも「ダッシュボードが基本、CLI は補助」を前提にする（README も同様）。
 - 依存: `requirements.txt`（本体）/ `requirements-agent.txt`（Agentモード, browser-use）/
   `requirements-mcp.txt`（OOBメールMCP）。
