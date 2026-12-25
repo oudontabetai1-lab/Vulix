@@ -161,9 +161,12 @@ llm:
   models: {}
 
   # 複数 LLM 接続プロファイル（省略時は上の単一プロバイダ設定から暗黙の default を生成）
-  # 各要素: {id, provider, base_url?, model?, api_key_env?, enabled?}
+  # 各要素: {id, provider, base_url?, model?, api_key_env?, enabled?, rpm?, tpm?, price?, budget?}
+  # rpm / tpm は 1 分あたり、price は {input, output}（1k token あたり USD）、budget は {tokens, cost_usd}。
   # api_key_env は OpenAI 互換接続のみ有効（値は環境変数名のみ、キー本体は書かない）。
   connections: []
+
+  # 1 回の検査の LLM 上限（省略時は上限なし）。例: budget: {tokens: 200000, cost_usd: 1.5}
 
   # 役割別の接続プロファイル割当（{role: connection_id}）
   # 優先順: role_connections -> models(モデル名のみ) -> default 接続
