@@ -316,6 +316,7 @@ def test_audit_write_read_roundtrip_all_actions(tmp_path: Path, monkeypatch):
         "llm_models_fetch": ("provider=ollama destination=http://127.0.0.1:11434/api/tags allowed=True reason=local", "provider=ollama"),
         "llm_infer_test": ("id=conn_1 allowed=True", "id=conn_1"),
         "llm_roles_update": ("rev=1", "rev=1"),
+        "llm_capabilities_update": ("id=conn_1 rev=1", "id=conn_1 rev=1"),
         "context_chat_create": ("conv_1 scan=20261225_120000", "conv_1 scan=20261225_120000"),
         "context_chat_turn": ("conv_1 status=completed items=2", "conv_1 status=completed items=2"),
         "context_chat_delete": ("conv_1", "conv_1"),

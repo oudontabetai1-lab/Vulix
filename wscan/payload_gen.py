@@ -91,6 +91,7 @@ class ActiveCallParams:
     capabilities: dict = None  # type: ignore[assignment]
     conn_id: str = "default"
     conn_revision: int = 0
+    conn_fingerprint: str = ""
     role_max_output_set: bool = False
 
     @property
@@ -132,7 +133,11 @@ def resolve_active_call_params(
     eff_model = model or (getattr(pg, f"{prov}_model", "") or "")
     conn_id = conn.id if conn is not None else (pg.active_connection_id() if callable(getattr(pg, "active_connection_id", None)) else "default")
     conn_rev = int(conn.revision) if (conn is not None and getattr(conn, "saved", False)) else 0
-    caps = llm_cache.get_model_capabilities(conn_id, conn_rev, eff_model)
+    conn_base = conn.base_url if conn is not None else (
+        getattr(pg, "openai_base_url", "") if prov == "openai" else (getattr(pg, "ollama_url", "") if prov == "ollama" else "")
+    )
+    conn_fp = llm_cache.connection_fingerprint(prov, conn_base)
+    caps = llm_cache.get_model_capabilities(conn_id, conn_rev, eff_model, fingerprint=conn_fp)
 
     base_to = timeout if timeout is not None else (
         default_timeout if default_timeout is not None else (
@@ -204,7 +209,7 @@ def resolve_active_call_params(
         is_saved=is_saved, headers_for=headers_for, gemini_url=gemini_url,
         has_credentials=has_creds, slot=slot,
         temperature=eff_temp, reasoning_effort=eff_effort, capabilities=caps,
-        conn_id=conn_id, conn_revision=conn_rev,
+        conn_id=conn_id, conn_revision=conn_rev, conn_fingerprint=conn_fp,
         role_max_output_set=bool(
             role_max_out is not None
             or (conn is not None and getattr(conn, "max_output", None) is not None)

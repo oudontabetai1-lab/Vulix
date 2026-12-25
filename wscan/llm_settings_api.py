@@ -1,15 +1,18 @@
 """LLM 接続の保存・秘密管理 API（``/api/v1/settings/llm``）。検証は ``wscan.llm_settings``。"""
 from __future__ import annotations
 
+import base64
+import contextlib
+import json
 import os
 import time
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from wscan import llm_cache, llm_endpoint, llm_gate, llm_privacy, llm_profiles, output_masks
+from wscan import llm_cache, llm_client, llm_endpoint, llm_gate, llm_privacy, llm_profiles, output_masks
 from wscan import llm_settings as rules
 from wscan.settings_schema import missing_confirmations
 
@@ -17,6 +20,8 @@ _INFER_PROMPT = "Reply with OK."
 _INFER_MAX_OUTPUT = 8
 _INFER_INPUT_KEYS = frozenset({"model", "capabilities"})
 _INFER_PROBES = frozenset({"streaming", "reasoning_effort", "vision"})
+_CAPS_INPUT_KEYS = frozenset({"revision", "models", "model", "capabilities"})
+_CAP_ENTRY_KEYS = frozenset({"state", "value"})
 
 _UNAVAILABLE = "LLM 接続設定は、serve で開いたダッシュボードでだけ使えます。"
 _STALE = "接続が別の操作で更新されています。最新の revision でやり直してください。"
@@ -58,6 +63,93 @@ def _parse_revision(raw: Any) -> int:
         except ValueError:
             pass
     raise _ApiError("revision は 0 以上の整数で指定してください。", 400)
+
+
+def _expand_secret_variants(values: list[str]) -> list[str]:
+    """秘密値の生文字列に加え、URL エンコード・JSON エスケープ表現も伏せ込み対象にする。"""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(v: str) -> None:
+        if v and v not in seen:
+            seen.add(v)
+            out.append(v)
+
+    for raw in values:
+        if not isinstance(raw, str) or not raw:
+            continue
+        _add(raw)
+        enc = quote(raw, safe="")
+        if enc != raw:
+            _add(enc)
+            _add(enc.lower())
+        j_esc = json.dumps(raw, ensure_ascii=True)[1:-1]
+        if j_esc != raw:
+            _add(j_esc)
+        j_uni = json.dumps(raw, ensure_ascii=False)[1:-1]
+        if j_uni != raw:
+            _add(j_uni)
+    return out
+
+
+def _url_secret_values(*urls: str) -> list[str]:
+    """URL の userinfo と Basic 認証値（生・unquote・base64）を抽出する。"""
+    found: list[str] = []
+    for raw in urls:
+        if not isinstance(raw, str) or "@" not in raw:
+            continue
+        try:
+            sp = urlsplit(raw)
+        except ValueError:
+            continue
+        u, p = sp.username or "", sp.password or ""
+        if not (u or p):
+            continue
+        for pair in ((u, p), (unquote(u), unquote(p))):
+            pu, pp = pair
+            if pu:
+                found.append(pu)
+            if pp:
+                found.append(pp)
+            cred = f"{pu}:{pp}"
+            found.append(cred)
+            b64 = base64.b64encode(cred.encode("utf-8")).decode("ascii")
+            found.append(b64)
+            found.append(f"Basic {b64}")
+    return found
+
+
+def _conn_non_saved_secrets(conn: llm_profiles.LLMConnection, *extra_urls: str) -> list[str]:
+    """非保存接続（env/YAML）の解決キーと URL userinfo / Basic 値を伏せ込み用に集める。"""
+    vals: list[str] = []
+    if not conn.saved:
+        key = llm_profiles.resolve_connection_api_key(conn)
+        if key and key != llm_endpoint.NO_API_KEY:
+            vals.append(key)
+    vals.extend(_url_secret_values(conn.base_url, *extra_urls))
+    return _expand_secret_variants(vals)
+
+
+@contextlib.contextmanager
+def _secret_mask_scope(conn: llm_profiles.LLMConnection, store, *extra_urls: str):
+    """保存接続（store）と非保存接続（キー・userinfo・Basic・エンコード変種）をまとめて伏せる。"""
+    with contextlib.ExitStack() as stack:
+        if store is not None:
+            stack.enter_context(store)
+        extra = _conn_non_saved_secrets(conn, *extra_urls)
+        if extra:
+            stack.enter_context(output_masks.values_scope(extra))
+        yield
+
+
+def _mask_nested(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return output_masks.mask(obj)
+    if isinstance(obj, list):
+        return [_mask_nested(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _mask_nested(v) for k, v in obj.items()}
+    return obj
 
 
 def _safe_rev_int(value: Any) -> int:
@@ -261,41 +353,57 @@ def llm_settings_router(server) -> APIRouter:
         op_by_id = {c["id"]: c for c in op_list}
         raw_llm = server._load_settings().get("llm")
         loaded = rules.load_saved_llm(raw_llm)
-        cpath = server._settings_path().with_name(llm_cache.CACHE_FILENAME)
-        items, notices = list(op_list), []
-        for entry in items:
-            if cpath.is_file():
-                cached = llm_cache.get_connection_state(entry["id"], 0, path=cpath)
-                if cached is not None:
-                    entry["cache"] = cached
-        for conn in loaded.connections:
-            shadow = op_by_id[conn["id"]]["source"] if conn["id"] in op_by_id else ""
-            entry = rules.public_connection_dict(conn, source="saved", readonly=False, shadowed_by=shadow)
-            if cpath.is_file():
-                cached = llm_cache.get_connection_state(conn["id"], conn["revision"], path=cpath)
-                if cached is not None:
-                    entry["cache"] = cached
-            items.append(entry)
-            if shadow:
-                notices.append({"key": conn["id"], "reason": entry["unused_reason"]})
-        for err in loaded.errors:
-            safe_id = err.get("id") if isinstance(err.get("id"), str) and rules.ID_RE.fullmatch(err["id"]) else ""
-            if "index" in err:
-                notices.append({"key": safe_id, "index": err["index"], "reason": err["reason"]})
-                items.append({"id": safe_id, "index": err["index"], "source": "saved", "readonly": False,
-                              "unreadable": True, "active": False, "unused": True, "error": err["reason"]})
-            else:
-                notices.append({"key": safe_id or "llm", "reason": err["reason"]})
-        backup = server._settings_path().with_suffix(".json.corrupt")
-        if backup.exists():
-            notices.append({"key": "corrupt", "reason": _LOST.format(backup.name)})
         snap = _effective_snapshot(raw_llm)
-        roles_pub = snap.to_public_dict(policy=_policy(), all_roles=True)["roles"]
-        roles_cfg = {**_roles_dict(loaded), "revision": loaded.roles_revision}
-        return {
-            "connections": items, "roles": roles_pub, "roles_config": roles_cfg,
-            "usable": loaded.usable, "notices": notices,
-        }
+        cpath = server._settings_path().with_name(llm_cache.CACHE_FILENAME)
+        all_secrets: list[str] = []
+        for sc in loaded.connections:
+            all_secrets.extend(rules.saved_secrets_of(sc))
+            all_secrets.extend(_url_secret_values(sc.get("base_url", "")))
+        for c_obj in snap.connections:
+            if not c_obj.saved:
+                all_secrets.extend(_conn_non_saved_secrets(c_obj))
+        with output_masks.values_scope(_expand_secret_variants(all_secrets)):
+            items, notices = list(op_list), []
+            for entry in items:
+                if cpath.is_file():
+                    fp = llm_cache.connection_fingerprint(
+                        llm_endpoint.canonical_provider(str(entry.get("provider") or "")),
+                        str(entry.get("base_url") or ""),
+                    )
+                    cached = llm_cache.get_connection_state(entry["id"], 0, fingerprint=fp, path=cpath)
+                    if cached is not None:
+                        entry["cache"] = _mask_nested(cached)
+            for conn in loaded.connections:
+                shadow = op_by_id[conn["id"]]["source"] if conn["id"] in op_by_id else ""
+                entry = rules.public_connection_dict(conn, source="saved", readonly=False, shadowed_by=shadow)
+                if cpath.is_file():
+                    fp = llm_cache.connection_fingerprint(
+                        llm_endpoint.canonical_provider(str(conn.get("provider") or "")),
+                        str(conn.get("base_url") or ""),
+                    )
+                    cached = llm_cache.get_connection_state(conn["id"], conn["revision"], fingerprint=fp, path=cpath)
+                    if cached is not None:
+                        entry["cache"] = _mask_nested(cached)
+                items.append(entry)
+                if shadow:
+                    notices.append({"key": conn["id"], "reason": entry["unused_reason"]})
+            for err in loaded.errors:
+                safe_id = err.get("id") if isinstance(err.get("id"), str) and rules.ID_RE.fullmatch(err["id"]) else ""
+                if "index" in err:
+                    notices.append({"key": safe_id, "index": err["index"], "reason": err["reason"]})
+                    items.append({"id": safe_id, "index": err["index"], "source": "saved", "readonly": False,
+                                  "unreadable": True, "active": False, "unused": True, "error": err["reason"]})
+                else:
+                    notices.append({"key": safe_id or "llm", "reason": err["reason"]})
+            backup = server._settings_path().with_suffix(".json.corrupt")
+            if backup.exists():
+                notices.append({"key": "corrupt", "reason": _LOST.format(backup.name)})
+            roles_pub = snap.to_public_dict(policy=_policy(), all_roles=True)["roles"]
+            roles_cfg = {**_roles_dict(loaded), "revision": loaded.roles_revision}
+            return _mask_nested({
+                "connections": items, "roles": roles_pub, "roles_config": roles_cfg,
+                "usable": loaded.usable, "notices": notices,
+            })
 
     def review(conn: dict, existing: dict | None, confirm, *, copy_secret: bool = False, has_secret: bool = False):
         saved_llm = server._load_settings().get("llm")
@@ -698,7 +806,8 @@ def llm_settings_router(server) -> APIRouter:
             elif conn and cpath.is_file():
                 model = str((preview.get("models") or {}).get(role) or conn.get("model") or "")
                 rev = int(conn.get("revision") or 0) if conn.get("source") == "saved" else 0
-                caps = llm_cache.get_model_capabilities(cid, rev, model, path=cpath)
+                fp = llm_cache.connection_fingerprint(canon, str(conn.get("base_url") or ""))
+                caps = llm_cache.get_model_capabilities(cid, rev, model, fingerprint=fp, path=cpath)
                 if caps["reasoning_effort"]["state"] == "unsupported":
                     warnings.append({
                         "key": "reasoning_effort_unsupported",
@@ -718,22 +827,24 @@ def llm_settings_router(server) -> APIRouter:
             "on_llm_exhausted": loaded.on_llm_exhausted,
         }
 
-    def _probe_exc_response(conn_id: str, rev: int, t0: float, auth_ok: bool, exc: Exception, cpath, *, manual: bool = False):
+    def _probe_exc_response(conn_id: str, rev: int, t0: float, auth_ok: bool, exc: Exception, cpath, *, manual: bool = False, fp: str = ""):
         import httpx as _httpx
         ms = int((time.monotonic() - t0) * 1000)
         extra = {"manual_input_allowed": True} if manual else {}
         if isinstance(exc, llm_gate.LLMDenied):
             cached = llm_cache.update_connection_status(
-                conn_id, rev, status="unknown", latency_ms=ms, auth_configured=auth_ok, error_kind=f"denied:{exc.reason}", path=cpath)
-            return JSONResponse({"ok": False, "connection_id": conn_id, "reason": exc.reason, **extra, **cached}, status_code=403)
+                conn_id, rev, status="unknown", latency_ms=ms, auth_configured=auth_ok,
+                error_kind=f"denied:{exc.reason}", fingerprint=fp, path=cpath)
+            return JSONResponse(_mask_nested({"ok": False, "connection_id": conn_id, "reason": exc.reason, **extra, **cached}), status_code=403)
         if isinstance(exc, llm_gate.LLMRedirect):
             cached = llm_cache.update_connection_status(
-                conn_id, rev, status="unknown", latency_ms=ms, auth_configured=auth_ok, error_kind="redirect", path=cpath)
-            return JSONResponse({"ok": False, "connection_id": conn_id, "status_code": exc.status_code, **extra, **cached}, status_code=502)
+                conn_id, rev, status="unknown", latency_ms=ms, auth_configured=auth_ok,
+                error_kind="redirect", fingerprint=fp, path=cpath)
+            return JSONResponse(_mask_nested({"ok": False, "connection_id": conn_id, "status_code": exc.status_code, **extra, **cached}), status_code=502)
         st, ek = llm_cache.status_from_http(None, timed_out=isinstance(exc, _httpx.TimeoutException))
         cached = llm_cache.update_connection_status(
-            conn_id, rev, status=st, latency_ms=ms, auth_configured=auth_ok, error_kind=ek, path=cpath)
-        return JSONResponse({"ok": False, "connection_id": conn_id, "reason": ek, **extra, **cached}, status_code=502)
+            conn_id, rev, status=st, latency_ms=ms, auth_configured=auth_ok, error_kind=ek, fingerprint=fp, path=cpath)
+        return JSONResponse(_mask_nested({"ok": False, "connection_id": conn_id, "reason": ek, **extra, **cached}), status_code=502)
 
     @router.post("/roles")
     async def save_roles(request: Request):
@@ -846,36 +957,44 @@ def llm_settings_router(server) -> APIRouter:
         if err is not None:
             return err
         cpath, policy, canon, rev = server._settings_path().with_name(llm_cache.CACHE_FILENAME), _policy(), conn.provider, (conn.revision if conn.saved else 0)
+        fp = llm_cache.connection_fingerprint(canon, conn.base_url)
         endpoint = llm_profiles._probe_endpoint_for_conn(conn)
         decision = llm_privacy.evaluate_egress_policy(policy, provider=conn.raw_provider, endpoint=endpoint)
         server._audit("llm_connection_test", server._client_ip(request), f"id={conn_id} allowed={decision.allowed}")
-        if not decision.allowed:
-            cached = llm_cache.update_connection_status(conn_id, rev, status="unknown", error_kind=f"denied:{decision.reason}", path=cpath)
-            return JSONResponse({"ok": False, "connection_id": conn_id, "destination": decision.destination, "reason": decision.reason, **cached}, status_code=403)
-        t0 = time.monotonic()
-        with (store if store is not None else output_masks.values_scope(())):
+        with _secret_mask_scope(conn, store, endpoint):
+            if not decision.allowed:
+                cached = llm_cache.update_connection_status(conn_id, rev, status="unknown", error_kind=f"denied:{decision.reason}", fingerprint=fp, path=cpath)
+                return JSONResponse(_mask_nested({"ok": False, "connection_id": conn_id, "destination": decision.destination, "reason": decision.reason, **cached}), status_code=403)
+            t0 = time.monotonic()
             extra = {"anthropic-version": "2023-06-01"} if canon == "claude" else None
             try:
                 spec, headers, auth_ok, timeout, verify = _conn_spec_and_headers(conn, store, endpoint, extra)
             except llm_gate.LLMDenied as exc:
-                return _probe_exc_response(conn_id, rev, t0, True, exc, cpath)
+                return _probe_exc_response(conn_id, rev, t0, True, exc, cpath, fp=fp)
             if not auth_ok:
-                cached = llm_cache.update_connection_status(conn_id, rev, status="auth_error", latency_ms=0, auth_configured=False, error_kind="missing_api_key", path=cpath)
-                return JSONResponse({"ok": False, "connection_id": conn_id, "reason": "missing_api_key", **cached}, status_code=400)
+                cached = llm_cache.update_connection_status(conn_id, rev, status="auth_error", latency_ms=0, auth_configured=False, error_kind="missing_api_key", fingerprint=fp, path=cpath)
+                return JSONResponse(_mask_nested({"ok": False, "connection_id": conn_id, "reason": "missing_api_key", **cached}), status_code=400)
             if canon == "gemini" or (canon == "claude" and not conn.saved):
-                cached = llm_cache.update_connection_status(conn_id, rev, status="ok", latency_ms=int((time.monotonic() - t0) * 1000), auth_configured=True, error_kind="", path=cpath)
-                return JSONResponse({"ok": True, "connection_id": conn_id, "destination": decision.destination, **cached})
+                # 通信せずに成功を返さない（未確認と理由を返す）。
+                cached = llm_cache.update_connection_status(
+                    conn_id, rev, status="unknown", latency_ms=None,
+                    auth_configured=True, error_kind="probe_not_supported", fingerprint=fp, path=cpath,
+                )
+                return JSONResponse(_mask_nested({
+                    "ok": False, "connection_id": conn_id, "reason": "probe_not_supported",
+                    "destination": decision.destination, **cached,
+                }))
             op = "GET /api/tags" if canon == "ollama" else ("GET /v1/models" if canon == "claude" else "GET /models")
             try:
                 with llm_gate.bind_spec(spec, purpose="settings_probe", policy=policy, operation=op):
                     async with llm_gate.async_client(timeout=timeout, verify=verify) as client:
                         resp = await client.get(endpoint, headers=headers, follow_redirects=False)
                 st, ek = llm_cache.status_from_http(resp.status_code)
-                cached = llm_cache.update_connection_status(conn_id, rev, status=st, latency_ms=int((time.monotonic() - t0) * 1000), auth_configured=auth_ok, error_kind=ek, path=cpath)
+                cached = llm_cache.update_connection_status(conn_id, rev, status=st, latency_ms=int((time.monotonic() - t0) * 1000), auth_configured=auth_ok, error_kind=ek, fingerprint=fp, path=cpath)
                 ok = resp.status_code == 200
-                return JSONResponse({"ok": ok, "connection_id": conn_id, "status_code": resp.status_code, "destination": decision.destination, **cached}, status_code=200 if ok else 502)
+                return JSONResponse(_mask_nested({"ok": ok, "connection_id": conn_id, "status_code": resp.status_code, "destination": decision.destination, **cached}), status_code=200 if ok else 502)
             except Exception as exc:
-                return _probe_exc_response(conn_id, rev, t0, auth_ok, exc, cpath)
+                return _probe_exc_response(conn_id, rev, t0, auth_ok, exc, cpath, fp=fp)
 
     @router.post("/connections/{conn_id}/models")
     async def fetch_connection_models(conn_id: str, request: Request):
@@ -885,25 +1004,26 @@ def llm_settings_router(server) -> APIRouter:
         if err is not None:
             return err
         cpath, policy, canon, rev = server._settings_path().with_name(llm_cache.CACHE_FILENAME), _policy(), conn.provider, (conn.revision if conn.saved else 0)
+        fp = llm_cache.connection_fingerprint(canon, conn.base_url)
         endpoint = llm_profiles._probe_endpoint_for_conn(conn)
         decision = llm_privacy.evaluate_egress_policy(policy, provider=conn.raw_provider, endpoint=endpoint)
         server._audit("llm_models_fetch", server._client_ip(request), f"id={conn_id} allowed={decision.allowed}")
-        if canon in ("claude", "gemini"):
-            auth_ok = (conn.auth_type == "none" or conn.api_key_set) if conn.saved else bool(llm_profiles.resolve_connection_api_key(conn))
-            cached = llm_cache.update_connection_status(conn_id, rev, status="unknown", latency_ms=0, models=[], auth_configured=auth_ok, error_kind="discovery_not_supported", path=cpath)
-            return JSONResponse({"ok": False, "connection_id": conn_id, "manual_input_allowed": True, "reason": "discovery_not_supported", "destination": decision.destination, **cached})
-        if not decision.allowed:
-            cached = llm_cache.update_connection_status(conn_id, rev, status="unknown", error_kind=f"denied:{decision.reason}", path=cpath)
-            return JSONResponse({"ok": False, "connection_id": conn_id, "manual_input_allowed": True, "reason": decision.reason, **cached}, status_code=403)
-        t0 = time.monotonic()
-        with (store if store is not None else output_masks.values_scope(())):
+        with _secret_mask_scope(conn, store, endpoint):
+            if canon in ("claude", "gemini"):
+                auth_ok = (conn.auth_type == "none" or conn.api_key_set) if conn.saved else bool(llm_profiles.resolve_connection_api_key(conn))
+                cached = llm_cache.update_connection_status(conn_id, rev, status="unknown", latency_ms=0, models=[], auth_configured=auth_ok, error_kind="discovery_not_supported", fingerprint=fp, path=cpath)
+                return JSONResponse(_mask_nested({"ok": False, "connection_id": conn_id, "manual_input_allowed": True, "reason": "discovery_not_supported", "destination": decision.destination, **cached}))
+            if not decision.allowed:
+                cached = llm_cache.update_connection_status(conn_id, rev, status="unknown", error_kind=f"denied:{decision.reason}", fingerprint=fp, path=cpath)
+                return JSONResponse(_mask_nested({"ok": False, "connection_id": conn_id, "manual_input_allowed": True, "reason": decision.reason, **cached}), status_code=403)
+            t0 = time.monotonic()
             try:
                 spec, headers, auth_ok, timeout, verify = _conn_spec_and_headers(conn, store, endpoint)
             except llm_gate.LLMDenied as exc:
-                return _probe_exc_response(conn_id, rev, t0, True, exc, cpath, manual=True)
+                return _probe_exc_response(conn_id, rev, t0, True, exc, cpath, manual=True, fp=fp)
             if not auth_ok:
-                cached = llm_cache.update_connection_status(conn_id, rev, status="auth_error", latency_ms=0, auth_configured=False, error_kind="missing_api_key", path=cpath)
-                return JSONResponse({"ok": False, "connection_id": conn_id, "manual_input_allowed": True, "reason": "missing_api_key", **cached}, status_code=400)
+                cached = llm_cache.update_connection_status(conn_id, rev, status="auth_error", latency_ms=0, auth_configured=False, error_kind="missing_api_key", fingerprint=fp, path=cpath)
+                return JSONResponse(_mask_nested({"ok": False, "connection_id": conn_id, "manual_input_allowed": True, "reason": "missing_api_key", **cached}), status_code=400)
             op = "GET /api/tags" if canon == "ollama" else "GET /models"
             try:
                 with llm_gate.bind_spec(spec, purpose="settings_probe", policy=policy, operation=op):
@@ -912,22 +1032,29 @@ def llm_settings_router(server) -> APIRouter:
                 ms = int((time.monotonic() - t0) * 1000)
                 if resp.status_code != 200:
                     st, ek = llm_cache.status_from_http(resp.status_code)
-                    cached = llm_cache.update_connection_status(conn_id, rev, status=st, latency_ms=ms, auth_configured=auth_ok, error_kind=ek, path=cpath)
-                    return JSONResponse({"ok": False, "connection_id": conn_id, "manual_input_allowed": True, "status_code": resp.status_code, **cached}, status_code=502)
+                    cached = llm_cache.update_connection_status(conn_id, rev, status=st, latency_ms=ms, auth_configured=auth_ok, error_kind=ek, fingerprint=fp, path=cpath)
+                    return JSONResponse(_mask_nested({"ok": False, "connection_id": conn_id, "manual_input_allowed": True, "status_code": resp.status_code, **cached}), status_code=502)
                 data = resp.json()
                 raw_list = ([str(m.get("name")) for m in (data.get("models") or []) if isinstance(m, dict) and m.get("name")]
                             if canon == "ollama" else [str(m.get("id")) for m in (data.get("data") or []) if isinstance(m, dict) and m.get("id")])
-                models = [output_masks.mask(m) for m in raw_list]
-                st, ek = llm_cache.status_from_http(200, model_count=len(models))
-                cached = llm_cache.update_connection_status(conn_id, rev, status=st, latency_ms=ms, models=models, auth_configured=auth_ok, error_kind=ek, path=cpath)
+                # 500 件上限で切る前の全一覧で「選んだモデルが一覧に無い」警告を判定する。
+                full_models = [llm_cache._safe_str(m, llm_cache.MAX_MODEL_LEN) for m in raw_list]
+                full_models = [m for m in full_models if m]
+                st, ek = llm_cache.status_from_http(200, model_count=len(full_models))
+                cached = llm_cache.update_connection_status(
+                    conn_id, rev, status=st, latency_ms=ms, models=full_models,
+                    model_count=len(full_models), auth_configured=auth_ok, error_kind=ek, fingerprint=fp, path=cpath,
+                )
                 warnings = llm_cache.find_missing_selected_models(
-                    conn_id, cached["models"], connection_model=conn.model,
+                    conn_id, full_models, connection_model=conn.model,
                     role_connections=dict(snap.role_connections), role_models=dict(snap.role_models),
                 )
-                return JSONResponse({"ok": True, "connection_id": conn_id, "manual_input_allowed": True,
-                                     "destination": decision.destination, **cached, **({"warnings": warnings} if warnings else {})})
+                return JSONResponse(_mask_nested({
+                    "ok": True, "connection_id": conn_id, "manual_input_allowed": True,
+                    "destination": decision.destination, **cached, **({"warnings": warnings} if warnings else {}),
+                }))
             except Exception as exc:
-                return _probe_exc_response(conn_id, rev, t0, auth_ok, exc, cpath, manual=True)
+                return _probe_exc_response(conn_id, rev, t0, auth_ok, exc, cpath, manual=True, fp=fp)
 
     @router.post("/connections/{conn_id}/infer")
     async def infer_connection_test(conn_id: str, request: Request):
@@ -943,6 +1070,7 @@ def llm_settings_router(server) -> APIRouter:
         if err is not None:
             return err
         canon, rev = conn.provider, (conn.revision if conn.saved else 0)
+        fp = llm_cache.connection_fingerprint(canon, conn.base_url)
         cpath, policy = server._settings_path().with_name(llm_cache.CACHE_FILENAME), _policy()
         try:
             raw_model = body.get("model")
@@ -960,76 +1088,193 @@ def llm_settings_router(server) -> APIRouter:
 
         max_out = min(_INFER_MAX_OUTPUT, int(conn.max_output)) if conn.max_output is not None else _INFER_MAX_OUTPUT
         extra_hdrs = {"anthropic-version": "2023-06-01"} if canon == "claude" else None
+        is_official_oai = llm_client.is_official_openai_base(conn.base_url) if canon == "openai" else False
+        inf_body, inf_sent = llm_client.build_provider_payload(
+            canon, model, _INFER_PROMPT,
+            max_output=max_out, temperature=None, stream=False, is_official_openai=is_official_oai,
+        )
         if canon == "openai":
             inf_url = llm_endpoint.chat_completions_url(conn.base_url)
-            inf_body: dict[str, Any] = {"model": model, "messages": [{"role": "user", "content": _INFER_PROMPT}], "max_tokens": max_out}
         elif canon == "claude":
-            inf_url = f"{conn.base_url.rstrip('/')}/v1/messages"
-            inf_body = {"model": model, "max_tokens": max_out, "messages": [{"role": "user", "content": _INFER_PROMPT}]}
+            base_c = (conn.base_url or os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com").rstrip("/")
+            inf_url = f"{base_c}/v1/messages"
         elif canon == "gemini":
             base_g = conn.base_url.rstrip("/") if conn.saved else llm_gate.GEMINI_BASE
             key_g = "" if conn.saved else (llm_profiles.resolve_connection_api_key(conn) or "")
             inf_url = f"{base_g}/v1beta/models/{model}:generateContent" + ("" if conn.saved else f"?key={key_g}")
-            inf_body = {"contents": [{"parts": [{"text": _INFER_PROMPT}]}], "generationConfig": {"maxOutputTokens": max_out}}
         else:
             inf_url = f"{conn.base_url.rstrip('/')}/api/generate"
-            inf_body = {"model": model, "prompt": _INFER_PROMPT, "stream": False, "options": {"num_predict": max_out}}
 
         decision = llm_privacy.evaluate_egress_policy(policy, provider=conn.raw_provider, endpoint=inf_url.split("?")[0])
         server._audit("llm_infer_test", server._client_ip(request), f"id={conn_id} allowed={decision.allowed}")
-        if not decision.allowed:
-            cached = llm_cache.update_connection_status(conn_id, rev, status="unknown", error_kind=f"denied:{decision.reason}", path=cpath)
-            return JSONResponse({"ok": False, "connection_id": conn_id, "reason": decision.reason, **cached}, status_code=403)
-        t0, cap_updates = time.monotonic(), {}
-        with (store if store is not None else output_masks.values_scope(())):
+        with _secret_mask_scope(conn, store, inf_url):
+            if not decision.allowed:
+                cached = llm_cache.update_connection_status(conn_id, rev, status="unknown", error_kind=f"denied:{decision.reason}", fingerprint=fp, path=cpath)
+                return JSONResponse(_mask_nested({"ok": False, "connection_id": conn_id, "reason": decision.reason, **cached}), status_code=403)
+            t0, cap_updates = time.monotonic(), {}
             try:
                 spec, headers, auth_ok, timeout, verify = _conn_spec_and_headers(conn, store, inf_url, extra_hdrs)
             except llm_gate.LLMDenied as exc:
-                return _probe_exc_response(conn_id, rev, t0, True, exc, cpath)
+                return _probe_exc_response(conn_id, rev, t0, True, exc, cpath, fp=fp)
             if not auth_ok:
-                cached = llm_cache.update_connection_status(conn_id, rev, status="auth_error", latency_ms=0, auth_configured=False, error_kind="missing_api_key", path=cpath)
-                return JSONResponse({"ok": False, "connection_id": conn_id, "reason": "missing_api_key", **cached}, status_code=400)
+                cached = llm_cache.update_connection_status(conn_id, rev, status="auth_error", latency_ms=0, auth_configured=False, error_kind="missing_api_key", fingerprint=fp, path=cpath)
+                return JSONResponse(_mask_nested({"ok": False, "connection_id": conn_id, "reason": "missing_api_key", **cached}), status_code=400)
             op = llm_gate.INFERENCE[canon]
             try:
                 with llm_gate.bind_spec(spec, purpose="infer_test", policy=policy, operation=op):
                     async with llm_gate.async_client(timeout=timeout, verify=verify) as client:
                         resp = await client.post(inf_url, headers=headers, json=inf_body, follow_redirects=False)
+                # OpenAI 互換で max_tokens ⇔ max_completion_tokens が 400 のときだけ 1 回付け替える。
+                if resp.status_code == 400 and canon == "openai":
+                    act = llm_client.detect_unsupported_param_400(400, resp.text, inf_sent, provider="openai")
+                    if act is not None and act[0] in ("swap_max_completion_tokens", "swap_max_tokens"):
+                        swap_mct = act[0] == "swap_max_completion_tokens"
+                        inf_body, _ = llm_client.build_provider_payload(
+                            "openai", model, _INFER_PROMPT,
+                            max_output=max_out, temperature=None, stream=False,
+                            use_max_completion_tokens=swap_mct, is_official_openai=is_official_oai,
+                        )
+                        with llm_gate.bind_spec(spec, purpose="infer_test", policy=policy, operation=op):
+                            async with llm_gate.async_client(timeout=timeout, verify=verify) as client:
+                                resp = await client.post(inf_url, headers=headers, json=inf_body, follow_redirects=False)
                 ms = int((time.monotonic() - t0) * 1000)
                 st, ek = llm_cache.status_from_http(resp.status_code)
-                cached = llm_cache.update_connection_status(conn_id, rev, status=st, latency_ms=ms, auth_configured=auth_ok, error_kind=ek, path=cpath)
+                cached = llm_cache.update_connection_status(conn_id, rev, status=st, latency_ms=ms, auth_configured=auth_ok, error_kind=ek, fingerprint=fp, path=cpath)
                 if resp.status_code != 200:
-                    return JSONResponse({"ok": False, "connection_id": conn_id, "model": model, "status_code": resp.status_code, **cached}, status_code=502)
+                    return JSONResponse(_mask_nested({"ok": False, "connection_id": conn_id, "model": model, "status_code": resp.status_code, **cached}), status_code=502)
                 for probe in raw_probes:
-                    if probe == "reasoning_effort":
-                        if canon in ("claude", "ollama"):
-                            cap_updates["reasoning_effort"] = {"state": "unsupported", "source": "provider_response"}
-                        elif canon == "openai":
-                            re_body = {"model": model, "messages": [{"role": "user", "content": _INFER_PROMPT}],
-                                       "max_completion_tokens": max_out, "reasoning_effort": "low"}
+                    if probe == "reasoning_effort" and canon == "openai":
+                        re_body, _ = llm_client.build_provider_payload(
+                            "openai", model, _INFER_PROMPT,
+                            max_output=max_out, temperature=None, reasoning_effort="low",
+                            stream=False, is_official_openai=is_official_oai,
+                        )
+                        try:
                             with llm_gate.bind_spec(spec, purpose="infer_test", policy=policy, operation=op):
                                 async with llm_gate.async_client(timeout=timeout, verify=verify) as client:
                                     r2 = await client.post(inf_url, headers=headers, json=re_body, follow_redirects=False)
-                            cap_updates["reasoning_effort"] = {"state": "supported" if r2.status_code == 200 else "unsupported", "source": "infer_test"}
+                            if r2.status_code == 200:
+                                cap_updates["reasoning_effort"] = {"state": "supported", "source": "infer_test"}
+                            elif r2.status_code == 400 and llm_client.detect_unsupported_param_400(
+                                400, r2.text, {"reasoning_effort"}, provider="openai"
+                            ):
+                                cap_updates["reasoning_effort"] = {"state": "unsupported", "source": "infer_test"}
+                        except Exception:
+                            pass
                     elif probe == "streaming" and canon in ("openai", "ollama"):
-                        with llm_gate.bind_spec(spec, purpose="infer_test", policy=policy, operation=op):
-                            async with llm_gate.async_client(timeout=timeout, verify=verify) as client:
-                                async with client.stream("POST", inf_url, headers=headers, json={**inf_body, "stream": True}, follow_redirects=False) as r2:
-                                    cap_updates["streaming"] = {"state": "supported" if r2.status_code == 200 else "unsupported", "source": "infer_test"}
+                        try:
+                            with llm_gate.bind_spec(spec, purpose="infer_test", policy=policy, operation=op):
+                                async with llm_gate.async_client(timeout=timeout, verify=verify) as client:
+                                    async with client.stream("POST", inf_url, headers=headers, json={**inf_body, "stream": True}, follow_redirects=False) as r2:
+                                        if r2.status_code == 200:
+                                            cap_updates["streaming"] = {"state": "supported", "source": "infer_test"}
+                                        elif r2.status_code == 400:
+                                            err_txt = (await r2.aread()).decode("utf-8", "replace")
+                                            if (not llm_client.is_content_refusal(400, err_txt)
+                                                    and "stream" in err_txt.lower()
+                                                    and llm_client._UNSUPPORTED_PARAM_HINT.search(err_txt)):
+                                                cap_updates["streaming"] = {"state": "unsupported", "source": "infer_test"}
+                        except Exception:
+                            pass
                     elif probe == "vision" and canon == "ollama" and (spec.allowed_ops is None or "POST /api/show" in spec.allowed_ops):
                         show_url = f"{spec.base_url.rstrip('/')}/api/show"
                         show_hdrs = llm_gate.apply_saved_headers(spec, store, show_url) if (conn.saved and store is not None) else {}
-                        with llm_gate.bind_spec(spec, purpose="infer_test", policy=policy, operation="POST /api/show"):
-                            async with llm_gate.async_client(timeout=timeout, verify=verify) as client:
-                                r2 = await client.post(show_url, headers=show_hdrs, json={"model": model}, follow_redirects=False)
-                        if r2.status_code == 200:
-                            caps_list = r2.json().get("capabilities") or []
-                            cap_updates["vision"] = {"state": "supported" if (isinstance(caps_list, list) and "vision" in caps_list) else "unsupported", "source": "provider_response"}
-                caps = (llm_cache.update_model_capabilities(conn_id, rev, model, cap_updates, path=cpath)
-                        if cap_updates else llm_cache.get_model_capabilities(conn_id, rev, model, path=cpath))
-                return JSONResponse({"ok": True, "connection_id": conn_id, "revision": rev, "model": model,
-                                     "status": cached["status"], "checked_at": cached["checked_at"], "latency_ms": ms,
-                                     "error_kind": "", "capabilities": caps, "max_output_used": max_out, "destination": decision.destination})
+                        try:
+                            with llm_gate.bind_spec(spec, purpose="infer_test", policy=policy, operation="POST /api/show"):
+                                async with llm_gate.async_client(timeout=timeout, verify=verify) as client:
+                                    r2 = await client.post(show_url, headers=show_hdrs, json={"model": model}, follow_redirects=False)
+                            if r2.status_code == 200:
+                                caps_list = r2.json().get("capabilities")
+                                # 能力の一覧を返さないサーバーには問い合わせていないのと同じ（記録しない）。
+                                if isinstance(caps_list, list) and caps_list:
+                                    cap_updates["vision"] = {"state": "supported" if "vision" in caps_list else "unsupported", "source": "provider_response"}
+                        except Exception:
+                            pass
+                caps = (llm_cache.update_model_capabilities(conn_id, rev, model, cap_updates, fingerprint=fp, path=cpath)
+                        if cap_updates else llm_cache.get_model_capabilities(conn_id, rev, model, fingerprint=fp, path=cpath))
+                return JSONResponse(_mask_nested({
+                    "ok": True, "connection_id": conn_id, "revision": rev, "model": model,
+                    "status": cached["status"], "checked_at": cached["checked_at"], "latency_ms": ms,
+                    "error_kind": "", "capabilities": caps, "max_output_used": max_out, "destination": decision.destination,
+                }))
             except Exception as exc:
-                return _probe_exc_response(conn_id, rev, t0, auth_ok, exc, cpath)
+                return _probe_exc_response(conn_id, rev, t0, auth_ok, exc, cpath, fp=fp)
+
+    @router.post("/connections/{conn_id}/capabilities")
+    async def save_connection_capabilities(conn_id: str, request: Request):
+        """利用者がモデルごとの 7 能力を明示入力する（根拠 source='user'、推論テストで上書きされない）。"""
+        if refused := not_serve():
+            return refused
+        try:
+            body = await _json_obj(request)
+            rules._reject_env_and_unknown_keys(body, _CAPS_INPUT_KEYS)
+            req_rev = _parse_revision(body.get("revision")) if body.get("revision") is not None else None
+        except (_ApiError, rules.ValidationError) as exc:
+            return _err(str(exc), getattr(exc, "status", 400))
+        if req_rev is None:
+            return _err("revision を指定してください。", 400)
+        conn, _store, _snap, err = _resolve_target_connection(conn_id)
+        if err is not None:
+            return err
+        cur_rev = conn.revision if conn.saved else 0
+        if req_rev != cur_rev:
+            return _err(_STALE, 409)
+
+        raw_models = body.get("models")
+        if raw_models is None and "model" in body:
+            raw_models = {body.get("model"): body.get("capabilities")}
+        if not isinstance(raw_models, dict) or not raw_models:
+            return _err("models（または model と capabilities）を指定してください。", 400)
+
+        validated: dict[str, dict[str, dict[str, Any]]] = {}
+        try:
+            for raw_m, raw_caps in raw_models.items():
+                m_name = rules._check_str(raw_m, "model", max_len=rules.MAX_MODEL_LEN)
+                if not m_name:
+                    raise rules.ValidationError("model 名は空にできません。")
+                if not isinstance(raw_caps, dict) or not raw_caps:
+                    raise rules.ValidationError(f"models.{m_name} はオブジェクトで指定してください。")
+                m_upd: dict[str, dict[str, Any]] = {}
+                for cap_name, entry in raw_caps.items():
+                    if cap_name not in llm_cache.CAPABILITIES:
+                        raise rules.ValidationError(f"未対応の能力キー '{cap_name}' です。")
+                    if not isinstance(entry, dict):
+                        raise rules.ValidationError(f"能力 '{cap_name}' はオブジェクトで指定してください。")
+                    rules._reject_env_and_unknown_keys(entry, _CAP_ENTRY_KEYS)
+                    state = str(entry.get("state") or "").strip()
+                    val = entry.get("value")
+                    if cap_name in llm_cache.NUMERIC_CAPABILITIES:
+                        if state == "supported":
+                            if isinstance(val, bool) or not isinstance(val, int) or not (1 <= val <= 10_000_000):
+                                raise rules.ValidationError(f"{cap_name} が supported のときは 1〜10000000 の正の整数を指定してください。")
+                        elif state == "unknown":
+                            if val is not None:
+                                raise rules.ValidationError(f"{cap_name} が unknown のとき value は指定できません。")
+                        else:
+                            raise rules.ValidationError(f"{cap_name} の state は supported（正の整数）または unknown で指定してください。")
+                    else:
+                        if state not in llm_cache.CAPABILITY_STATES:
+                            raise rules.ValidationError(f"{cap_name} の state は supported / unsupported / unknown で指定してください。")
+                        if val is not None:
+                            raise rules.ValidationError(f"{cap_name} に value は指定できません。")
+                    m_upd[cap_name] = {"state": state, "source": "user", "value": val}
+                validated[m_name] = m_upd
+        except rules.ValidationError as exc:
+            return _err(str(exc), 400)
+
+        cpath = server._settings_path().with_name(llm_cache.CACHE_FILENAME)
+        fp = llm_cache.connection_fingerprint(conn.provider, conn.base_url)
+        saved_caps: dict[str, Any] = {}
+        try:
+            for m_name, m_upd in validated.items():
+                saved_caps[m_name] = llm_cache.update_model_capabilities(
+                    conn_id, cur_rev, m_name, m_upd, fingerprint=fp, path=cpath, raise_on_error=True,
+                )
+        except OSError:
+            return _err("能力キャッシュの保存に失敗しました。", 500)
+        server._audit("llm_capabilities_update", server._client_ip(request), f"id={conn_id} rev={cur_rev}")
+        return JSONResponse({
+            "status": "ok", "connection_id": conn_id, "revision": cur_rev, "capabilities": saved_caps,
+        })
 
     return router

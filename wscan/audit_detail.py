@@ -68,6 +68,7 @@ AUDIT_DETAIL_ACTIONS: frozenset[str] = frozenset({
     "llm_models_fetch",
     "llm_infer_test",
     "llm_roles_update",
+    "llm_capabilities_update",
     "context_chat_create",
     "context_chat_turn",
     "context_chat_delete",
@@ -235,6 +236,10 @@ _KV_VALIDATORS = {
         "reason": lambda v, _m: v if _RE_REASON.fullmatch(v) else None,
     },
     "llm_roles_update": {"rev": lambda v, _m: v if _RE_INT.fullmatch(v) else None},
+    "llm_capabilities_update": {
+        "id": lambda v, _m: v if _RE_CONN_ID.fullmatch(f"id={v}") else None,
+        "rev": lambda v, _m: v if _RE_INT.fullmatch(v) else None,
+    },
 }
 _KV_VALIDATORS["llm_models_fetch"] = _KV_VALIDATORS["llm_infer_test"] = _KV_VALIDATORS["llm_connection_test"]
 
