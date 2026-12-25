@@ -38,7 +38,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
-from wscan import output_masks
+from wscan import output_masks, url_scope
 from wscan.request_paths import RequestPathError, resolve_request_path, resolve_request_paths
 from wscan.url_scope import (
     apply_url_masks, cross_site_rejection, host_header_allowed, is_local_resource_url,
@@ -490,6 +490,224 @@ _DERIVED_CONFIG_KEYS = (
 
 def _without_derived_keys(config) -> dict:
     return {k: v for k, v in dict(config or {}).items() if k not in _DERIVED_CONFIG_KEYS}
+
+
+# 監査ログの安全詳細整形（サーバー側が唯一の許可リスト正本）。
+# 書き込み時の _audit() は 300 文字で切り詰めるため、300 文字以上の行は URL や秘密が途中で
+# 切れて伏せ字規則をすり抜ける恐れがあり、詳細を出さない。
+_AUDIT_DETAIL_HIDDEN = "（詳細非表示）"
+_AUDIT_DETAIL_TRUNCATE_LIMIT = 300
+_RE_AUDIT_ID = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
+_RE_AUDIT_HOST_PORT = re.compile(
+    r"^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)(?::([1-9][0-9]{0,4}))?$"
+)
+_RE_AUDIT_HOST = re.compile(
+    r"^(?:\[[0-9A-Fa-f:]+\]|[0-9A-Fa-f:]+|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)$"
+)
+_RE_AUDIT_UPLOAD = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_RE_AUDIT_PRUNE = re.compile(r"^\d+\s*件$")
+_RE_AUDIT_BOOL = re.compile(r"^(?:True|False|true|false)$")
+_RE_AUDIT_INT = re.compile(r"^\d{1,18}$")
+_RE_AUDIT_KEYS = re.compile(r"^keys=[A-Za-z0-9_.,-]*$")
+_RE_AUDIT_PROVIDER = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
+_RE_AUDIT_REASON = re.compile(r"^[A-Za-z0-9_.:-]{0,64}$")
+_RE_AUDIT_STATUS = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_RE_AUDIT_SCHED_ADD = re.compile(r"^(\S+)\s+\((\d+(?:\.\d+)?)h\)$")
+_RE_AUDIT_SCHED_TOGGLE = re.compile(r"^(\S+)\s+enabled=(True|False|true|false)$")
+_RE_AUDIT_CHAT_CREATE = re.compile(r"^([A-Za-z0-9._:/-]{1,128})\s+scan=([A-Za-z0-9._:/-]{0,128})$")
+_RE_AUDIT_CHAT_TURN = re.compile(r"^([A-Za-z0-9._:/-]{1,128})\s+status=([A-Za-z0-9_-]{1,32})\s+items=(\d{1,12})$")
+
+AUDIT_DETAIL_ACTIONS: frozenset[str] = frozenset({
+    "scan_start",
+    "scan_abort",
+    "scan_delete",
+    "scans_prune",
+    "workspace_stop",
+    "schedule_add",
+    "schedule_toggle",
+    "schedule_delete",
+    "upload",
+    "settings_update",
+    "retention_update",
+    "oob_settings_update",
+    "oob_settings_delete",
+    "oob_settings_test",
+    "mfa_email_settings_update",
+    "mfa_email_settings_delete",
+    "mfa_email_settings_test",
+    "server_settings_update",
+    "server_settings_delete",
+    "llm_connection_test",
+    "llm_models_fetch",
+    "context_chat_create",
+    "context_chat_turn",
+    "context_chat_delete",
+})
+
+
+def _safe_audit_url(raw_url: str, mask_fn=None) -> Optional[str]:
+    """監査詳細中の HTTP(S) URL を厳格検証し、既存規則で伏せ字化して返す。"""
+    from urllib.parse import urlsplit
+    from wscan.request_logger import redact_text
+
+    text = str(raw_url or "").strip()
+    if not text or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return None
+    if not text.lower().startswith(("http://", "https://")):
+        return None
+    try:
+        parsed = urlsplit(text)
+    except Exception:
+        return None
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+    host_port = parsed.netloc.rpartition("@")[2]
+    m_hp = _RE_AUDIT_HOST_PORT.fullmatch(host_port)
+    if not m_hp:
+        return None
+    if m_hp.group(1) is not None:
+        port_num = int(m_hp.group(1))
+        if not (1 <= port_num <= 65535):
+            return None
+    try:
+        _ = parsed.port
+    except ValueError:
+        return None
+
+    redacted = url_scope.redact_url(text)
+    redacted = redact_text(redacted)
+    if mask_fn is not None:
+        redacted = str(mask_fn(redacted))
+    # 伏せ字後も userinfo が生で残っていないこと
+    try:
+        redacted_parsed = urlsplit(redacted)
+    except Exception:
+        return None
+    if "@" in redacted_parsed.netloc:
+        userinfo = redacted_parsed.netloc.rpartition("@")[0]
+        if userinfo not in (url_scope.REDACTED, url_scope.CONFIG_REDACTED):
+            return None
+    return redacted
+
+
+def _safe_audit_host(value: str) -> Optional[str]:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if any(ch.isspace() or ch in "@/\\?#" for ch in text):
+        return None
+    if not _RE_AUDIT_HOST.fullmatch(text):
+        return None
+    return text
+
+
+_AUDIT_KV_VALIDATORS = {
+    "settings_update": {
+        "webhook_set": lambda v, _m: v if _RE_AUDIT_BOOL.fullmatch(v) else None,
+        "enabled": lambda v, _m: v if _RE_AUDIT_BOOL.fullmatch(v) else None,
+    },
+    "retention_update": {
+        k: (lambda v, _m: v if _RE_AUDIT_INT.fullmatch(v) else None)
+        for k in ("days", "scans", "bytes", "ws_q", "hist")
+    },
+    "oob_settings_update": {
+        "host": lambda v, _m: _safe_audit_host(v),
+        "password_set": lambda v, _m: v if _RE_AUDIT_BOOL.fullmatch(v) else None,
+    },
+    "oob_settings_test": {
+        "host": lambda v, _m: _safe_audit_host(v),
+        "ok": lambda v, _m: v if _RE_AUDIT_BOOL.fullmatch(v) else None,
+    },
+    "mfa_email_settings_update": {"password_set": lambda v, _m: v if _RE_AUDIT_BOOL.fullmatch(v) else None},
+    "mfa_email_settings_test": {"ok": lambda v, _m: v if _RE_AUDIT_BOOL.fullmatch(v) else None},
+    "llm_connection_test": {
+        "provider": lambda v, _m: v if _RE_AUDIT_PROVIDER.fullmatch(v) else None,
+        "destination": lambda v, m: "" if v == "" else _safe_audit_url(v, mask_fn=m),
+        "allowed": lambda v, _m: v if _RE_AUDIT_BOOL.fullmatch(v) else None,
+        "reason": lambda v, _m: v if _RE_AUDIT_REASON.fullmatch(v) else None,
+    },
+}
+_AUDIT_KV_VALIDATORS["llm_models_fetch"] = _AUDIT_KV_VALIDATORS["llm_connection_test"]
+
+
+def _parse_audit_kv(text: str, validators: dict, mask_fn=None) -> Optional[str]:
+    tokens = text.split(" ")
+    if not tokens or any("=" not in tok for tok in tokens):
+        return None
+    seen: set[str] = set()
+    parts: list[str] = []
+    for tok in tokens:
+        key, _, val = tok.partition("=")
+        if key not in validators or key in seen:
+            return None
+        seen.add(key)
+        checked = validators[key](val, mask_fn)
+        if checked is None:
+            return None
+        parts.append(f"{key}={checked}")
+    return " ".join(parts)
+
+
+def sanitize_audit_detail(action: str, raw_detail: Any, *, mask_fn=None) -> tuple[str, bool]:
+    """監査ログ 1 行の detail を許可リストに基づき安全整形する（純粋関数）。"""
+    if raw_detail is None or raw_detail == "":
+        return "", False
+    if not isinstance(raw_detail, str) or len(raw_detail) >= _AUDIT_DETAIL_TRUNCATE_LIMIT:
+        return _AUDIT_DETAIL_HIDDEN, True
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_detail):
+        return _AUDIT_DETAIL_HIDDEN, True
+
+    act = str(action or "").strip()
+    if act not in AUDIT_DETAIL_ACTIONS:
+        return _AUDIT_DETAIL_HIDDEN, True
+
+    text = raw_detail.strip()
+    if not text:
+        return "", False
+    if act == "scan_start":
+        safe = _safe_audit_url(text, mask_fn=mask_fn)
+        return (safe, False) if safe is not None else (_AUDIT_DETAIL_HIDDEN, True)
+    if act in ("scan_abort", "scan_delete", "workspace_stop", "schedule_delete", "context_chat_delete"):
+        return (text, False) if _RE_AUDIT_ID.fullmatch(text) else (_AUDIT_DETAIL_HIDDEN, True)
+    if act == "scans_prune":
+        return (text, False) if _RE_AUDIT_PRUNE.fullmatch(text) else (_AUDIT_DETAIL_HIDDEN, True)
+    if act == "schedule_add":
+        m = _RE_AUDIT_SCHED_ADD.fullmatch(text)
+        safe = _safe_audit_url(m.group(1), mask_fn=mask_fn) if m else None
+        return (f"{safe} ({m.group(2)}h)", False) if safe is not None else (_AUDIT_DETAIL_HIDDEN, True)
+    if act == "schedule_toggle":
+        m = _RE_AUDIT_SCHED_TOGGLE.fullmatch(text)
+        safe = _safe_audit_url(m.group(1), mask_fn=mask_fn) if m else None
+        return (f"{safe} enabled={m.group(2)}", False) if safe is not None else (_AUDIT_DETAIL_HIDDEN, True)
+    if act == "upload":
+        if _RE_AUDIT_UPLOAD.fullmatch(text) and ".." not in text and not url_scope.is_sensitive_query_key(text):
+            return text, False
+        return _AUDIT_DETAIL_HIDDEN, True
+    if act in ("oob_settings_delete", "mfa_email_settings_delete"):
+        return (text, False) if text.lower() == "cleared=true" else (_AUDIT_DETAIL_HIDDEN, True)
+    if act in ("server_settings_update", "server_settings_delete"):
+        return (text, False) if _RE_AUDIT_KEYS.fullmatch(text) else (_AUDIT_DETAIL_HIDDEN, True)
+    if act == "context_chat_create":
+        return (text, False) if _RE_AUDIT_CHAT_CREATE.fullmatch(text) else (_AUDIT_DETAIL_HIDDEN, True)
+    if act == "context_chat_turn":
+        return (text, False) if _RE_AUDIT_CHAT_TURN.fullmatch(text) else (_AUDIT_DETAIL_HIDDEN, True)
+    if act in _AUDIT_KV_VALIDATORS:
+        safe = _parse_audit_kv(text, _AUDIT_KV_VALIDATORS[act], mask_fn=mask_fn)
+        return (safe, False) if safe is not None else (_AUDIT_DETAIL_HIDDEN, True)
+    return _AUDIT_DETAIL_HIDDEN, True
+
+
+def sanitize_audit_entry(entry: Mapping[str, Any], *, mask_fn=None) -> dict[str, Any]:
+    """監査ログ 1 レコードを読み出し用に安全整形する（純粋関数）。"""
+    action = str(entry.get("action") or "")
+    detail, suppressed = sanitize_audit_detail(action, entry.get("detail"), mask_fn=mask_fn)
+    return {
+        "ts": entry.get("ts") if isinstance(entry.get("ts"), str) else "",
+        "ip": entry.get("ip") if isinstance(entry.get("ip"), str) else "",
+        "action": action,
+        "detail": detail,
+        "detail_suppressed": suppressed,
+    }
 
 
 class MonitorServer:
@@ -2398,36 +2616,60 @@ class MonitorServer:
                 return JSONResponse({"error": "not found"}, status_code=404)
             return await asyncio.to_thread(lambda: JSONResponse(project_dual_graph(data)))
 
+        def _parse_traffic_query(
+            offset: int, limit: int, method: Optional[str], status: Optional[str],
+            source: Optional[str], input_type: Optional[str], q: Optional[str],
+            url: Optional[str], url_match: Optional[str], entry_id: Optional[str],
+            order: Optional[str],
+        ) -> tuple[Optional[dict[str, Any]], Optional[JSONResponse]]:
+            from wscan.traffic_reader import validate_traffic_query
+            validated, err = validate_traffic_query(
+                method=method, status=status, source=source, input_type=input_type,
+                q=q, url_filter=url, url_match=url_match, entry_id=entry_id, order=order,
+            )
+            if err is not None:
+                return None, JSONResponse({"available": False, "error": err, "reason": err}, status_code=400)
+            return {"offset": offset, "limit": limit, **validated}, None
+
         @app.get("/api/v1/scan/traffic")
         async def api_scan_traffic(
-            scan_id: Optional[str] = None,
-            offset: int = 0,
-            limit: int = 100,
+            scan_id: Optional[str] = None, offset: int = 0, limit: int = 100,
+            method: Optional[str] = None, status: Optional[str] = None,
+            source: Optional[str] = None, type: Optional[str] = None,
+            q: Optional[str] = None, url: Optional[str] = None,
+            url_match: Optional[str] = None, entry_id: Optional[str] = None,
+            order: Optional[str] = None,
         ):
             """Return read-only snapshot projection of HTTP traffic for the active or requested scan."""
             from wscan.traffic_reader import read_traffic_log
 
+            read_kwargs, err_resp = _parse_traffic_query(
+                offset, limit, method, status, source, type, q, url, url_match, entry_id, order
+            )
+            if err_resp is not None:
+                return err_resp
+
             target_id = (scan_id or "").strip()
             if target_id:
                 if (target_id == self.current_scan_id or target_id == self.api_scan_id or (self.output_dir and Path(self.output_dir).name == target_id)) and self.output_dir:
-                    return JSONResponse(await asyncio.to_thread(read_traffic_log, self.output_dir, scan_id=target_id, offset=offset, limit=limit))
+                    return JSONResponse(await asyncio.to_thread(read_traffic_log, self.output_dir, scan_id=target_id, **read_kwargs))
                 d = self._scan_dir(target_id)
                 if d is None or not d.is_dir():
-                    res = read_traffic_log(Path("nonexistent_dir"), scan_id=target_id, offset=offset, limit=limit)
+                    res = read_traffic_log(Path("nonexistent_dir"), scan_id=target_id, **read_kwargs)
                     res["reason"] = f"スキャン '{target_id}' が見つかりません"
                     return JSONResponse(res, status_code=404)
-                return JSONResponse(await asyncio.to_thread(read_traffic_log, d, scan_id=target_id, offset=offset, limit=limit))
+                return JSONResponse(await asyncio.to_thread(read_traffic_log, d, scan_id=target_id, **read_kwargs))
 
             # Active scan fallback
             active_id = self.current_scan_id or self.api_scan_id or ""
             if self.output_dir and Path(self.output_dir).is_dir():
-                return JSONResponse(await asyncio.to_thread(read_traffic_log, self.output_dir, scan_id=active_id, offset=offset, limit=limit))
+                return JSONResponse(await asyncio.to_thread(read_traffic_log, self.output_dir, scan_id=active_id, **read_kwargs))
             if active_id:
                 d = self._scan_dir(active_id)
                 if d is not None and d.is_dir():
-                    return JSONResponse(await asyncio.to_thread(read_traffic_log, d, scan_id=active_id, offset=offset, limit=limit))
+                    return JSONResponse(await asyncio.to_thread(read_traffic_log, d, scan_id=active_id, **read_kwargs))
 
-            res = read_traffic_log(Path("nonexistent_dir"), scan_id=active_id, offset=offset, limit=limit)
+            res = read_traffic_log(Path("nonexistent_dir"), scan_id=active_id, **read_kwargs)
             res["reason"] = "アクティブなスキャンまたは対象スキャンが指定されていません"
             return JSONResponse(res, status_code=200)
 
@@ -3111,23 +3353,32 @@ class MonitorServer:
 
         @app.get("/api/v1/scans/{scan_id}/traffic")
         async def api_scans_traffic(
-            scan_id: str,
-            offset: int = 0,
-            limit: int = 100,
+            scan_id: str, offset: int = 0, limit: int = 100,
+            method: Optional[str] = None, status: Optional[str] = None,
+            source: Optional[str] = None, type: Optional[str] = None,
+            q: Optional[str] = None, url: Optional[str] = None,
+            url_match: Optional[str] = None, entry_id: Optional[str] = None,
+            order: Optional[str] = None,
         ):
             """Return read-only snapshot projection of HTTP traffic for a specific scan ID."""
             from wscan.traffic_reader import read_traffic_log
 
+            read_kwargs, err_resp = _parse_traffic_query(
+                offset, limit, method, status, source, type, q, url, url_match, entry_id, order
+            )
+            if err_resp is not None:
+                return err_resp
+
             target_id = (scan_id or "").strip()
             if target_id and (target_id == self.current_scan_id or target_id == self.api_scan_id or (self.output_dir and Path(self.output_dir).name == target_id)) and self.output_dir:
-                return JSONResponse(await asyncio.to_thread(read_traffic_log, self.output_dir, scan_id=target_id, offset=offset, limit=limit))
+                return JSONResponse(await asyncio.to_thread(read_traffic_log, self.output_dir, scan_id=target_id, **read_kwargs))
 
             d = self._scan_dir(target_id)
             if d is None or not d.is_dir():
-                res = read_traffic_log(Path("nonexistent_dir"), scan_id=target_id, offset=offset, limit=limit)
+                res = read_traffic_log(Path("nonexistent_dir"), scan_id=target_id, **read_kwargs)
                 res["reason"] = f"スキャン '{target_id}' が見つかりません"
                 return JSONResponse(res, status_code=404)
-            return JSONResponse(await asyncio.to_thread(read_traffic_log, d, scan_id=target_id, offset=offset, limit=limit))
+            return JSONResponse(await asyncio.to_thread(read_traffic_log, d, scan_id=target_id, **read_kwargs))
 
         @app.delete("/api/v1/scans/{scan_id}")
         async def api_scan_delete(scan_id: str, request: Request):
@@ -4307,12 +4558,12 @@ class MonitorServer:
                 print(f"[wscan] 監査ログの書き込みに失敗しています: {exc}")
 
     def read_audit(self, limit: int = 200) -> list:
-        """監査ログの末尾 limit 件を新しい順で返す。"""
+        """監査ログの末尾 limit 件を新しい順で返す（読み出し時に再伏字＋許可リスト整形）。"""
         p = self._audit_path()
         if not p.is_file():
             return []
         try:
-            lines = p.read_text(encoding="utf-8").splitlines()
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
         except Exception:
             return []
         out = []
@@ -4321,9 +4572,12 @@ class MonitorServer:
             if not ln:
                 continue
             try:
-                out.append(json.loads(ln))
+                loaded = json.loads(ln)
             except Exception:
                 continue
+            if not isinstance(loaded, dict):
+                continue
+            out.append(sanitize_audit_entry(loaded, mask_fn=self._masked))
         out.reverse()
         return out
 
