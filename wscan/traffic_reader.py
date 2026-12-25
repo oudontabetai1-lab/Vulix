@@ -60,6 +60,9 @@ _RE_LINK_SENSITIVE_KEY = re.compile(
 )
 _RE_LINK_BODY_KV = re.compile(r"([?&#;,\s{}\"']|^)([^&=?#;\s{}\"']+)=([^&#;\s,\"'}]*)", re.IGNORECASE)
 _RE_LINK_BODY_JSON = re.compile(r'("([^"\\]{1,120})"\s*:\s*)"([^"\\]*)"', re.IGNORECASE)
+_RE_LINK_TAIL_SPLIT = re.compile(r"[?#]")
+_RE_LINK_PATH_PARAM = re.compile(r"(;)([^;=/?#\s]+)=([^;/\s]*)")
+_RE_LINK_TAIL_PARAM = re.compile(r"([?&#;])([^&=?#;\s]+)=([^&#;\s]*)")
 
 _RE_GRAPHQL_PATH = re.compile(r"(?i)/graphql(?:[/?#]|$)")
 _RE_XML_START = re.compile(r"^\s*<(?:\?xml|[A-Za-z_][\w:.-]*)")
@@ -369,53 +372,24 @@ def _is_link_sensitive_key(raw_key: str) -> bool:
     return decoded != raw_key and bool(_RE_LINK_SENSITIVE_KEY.search(decoded))
 
 
-def _redact_link_kv_segment(segment: str) -> str:
-    """query / fragment / matrix 部の機微パラメータ値を順序・区切り・キー名・非機微値を保って伏せる。"""
-    if not segment:
-        return segment
-    parts = re.split(r"([&;])", segment)
-    out: list[str] = []
-    for part in parts:
-        if part in ("&", ";") or "=" not in part:
-            out.append(part)
-            continue
-        raw_key, _, _raw_val = part.partition("=")
-        if _is_link_sensitive_key(raw_key):
-            out.append(f"{raw_key}={url_scope.REDACTED}")
-        else:
-            out.append(part)
-    return "".join(out)
-
-
-def _redact_link_path_params(base: str) -> str:
-    if ";" not in base:
-        return base
-    scheme_m = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://[^/]*", base)
-    prefix_end = scheme_m.end() if scheme_m else 0
-    path = base[prefix_end:]
-    if ";" not in path:
-        return base
-    segs = [
-        f"{s.partition(';')[0]};{_redact_link_kv_segment(s.partition(';')[2])}" if ";" in s else s
-        for s in path.split("/")
-    ]
-    return base[:prefix_end] + "/".join(segs)
-
-
 def _redact_link_url_params(url: str) -> str:
+    """URL を最初の ? または # で分割し、path の ;name=val と query/fragment の機微値を画面と同一規則で伏せる。"""
     if not url:
         return url
-    base, qsep, rest = url.partition("?")
-    if qsep:
-        query, hsep, frag = rest.partition("#")
-        base = _redact_link_path_params(base)
-        redacted_q = _redact_link_kv_segment(query)
-        redacted_f = _redact_link_kv_segment(frag) if hsep else ""
-        return f"{base}?{redacted_q}{hsep}{redacted_f}"
-    if "#" in url:
-        base, hsep, frag = url.partition("#")
-        return f"{_redact_link_path_params(base)}{hsep}{_redact_link_kv_segment(frag)}"
-    return _redact_link_path_params(url)
+    split_m = _RE_LINK_TAIL_SPLIT.search(url)
+    before = url[:split_m.start()] if split_m else url
+    tail = url[split_m.start():] if split_m else ""
+    if ";" in before:
+        before = _RE_LINK_PATH_PARAM.sub(
+            lambda m: f"{m.group(1)}{m.group(2)}={url_scope.REDACTED}" if _is_link_sensitive_key(m.group(2)) else m.group(0),
+            before,
+        )
+    if tail:
+        tail = _RE_LINK_TAIL_PARAM.sub(
+            lambda m: f"{m.group(1)}{m.group(2)}={url_scope.REDACTED}" if _is_link_sensitive_key(m.group(2)) else m.group(0),
+            tail,
+        )
+    return before + tail
 
 
 def _redact_link_kv_in_text(text: str) -> str:

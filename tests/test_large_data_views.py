@@ -8,6 +8,7 @@ import ast
 import json
 from pathlib import Path
 import re
+import subprocess
 import time
 
 from fastapi.testclient import TestClient
@@ -892,45 +893,105 @@ def test_link_sensitive_key_regex_sync_and_traffic_match_url_edge_cases():
     # url_scope.redact_url 自体は変更していないことを確認
     assert "session=RAW_KEEP" in url_scope.redact_url("http://127.0.0.1:8000/p?session=RAW_KEEP")
 
-    # 順序・キー名・非機微値・大文字小文字・%エンコード・繰り返し・;区切り・空値・fragment・冪等性
+    # サーバーと画面 3 モジュールで同じ入力表を通し、4 つすべて完全一致・冪等であることを検証する
     cases = [
         (
-            "http://127.0.0.1:8000/p?SESSION=AbC123&Keep=MiXeD&session=XyZ#jwt=JwT1&Note=KeepFrag",
-            "http://127.0.0.1:8000/p?SESSION=<redacted>&Keep=MiXeD&session=<redacted>#jwt=<redacted>&Note=KeepFrag",
+            "http://h/a;jsessionid=V/sub;phpsessid=V2?q=1&session=V",
+            "http://h/a;jsessionid=<redacted>/sub;phpsessid=<redacted>?q=1&session=<redacted>",
+        ),
+        (
+            "http://h/a?x=1#/r?session=V",
+            "http://h/a?x=1#/r?session=<redacted>",
+        ),
+        (
+            "http://h/a;jsessionid=V?q=1",
+            "http://h/a;jsessionid=<redacted>?q=1",
+        ),
+        (
+            "http://h/a;jsessionid=V;keep=K1/sub;sid=S2?q=1",
+            "http://h/a;jsessionid=<redacted>;keep=K1/sub;sid=<redacted>?q=1",
+        ),
+        (
+            "http://127.0.0.1:8000/p?session=S1;q=Safe;sig=G1=#ticket=T1;ok=V1",
+            "http://127.0.0.1:8000/p?session=<redacted>;q=Safe;sig=<redacted>#ticket=<redacted>;ok=V1",
+        ),
+        (
+            "http://h/p?q=a/b?c=1&session=x/y?z=2&keep=ok",
+            "http://h/p?q=a/b?c=1&session=<redacted>&keep=ok",
         ),
         (
             "http://127.0.0.1:8000/p?api%2Dkey=S1&%73%65%73%73%69%6f%6e=S2&q=Safe",
             "http://127.0.0.1:8000/p?api%2Dkey=<redacted>&%73%65%73%73%69%6f%6e=<redacted>&q=Safe",
         ),
         (
-            "http://127.0.0.1:8000/p;sid=S0?session=S1;q=Safe;sig=G1=#ticket=T1;ok=V1",
-            "http://127.0.0.1:8000/p;sid=<redacted>?session=<redacted>;q=Safe;sig=<redacted>#ticket=<redacted>;ok=V1",
-        ),
-        (
-            "http://127.0.0.1:8000/a;jsessionid=JSESS_VAL_1/sub;phpsessid=PHP_VAL_2?q=1",
-            "http://127.0.0.1:8000/a;jsessionid=<redacted>/sub;phpsessid=<redacted>?q=1",
+            "http://127.0.0.1:8000/p?SESSION=AbC123&Keep=MiXeD&session=XyZ#jwt=JwT1&Note=KeepFrag",
+            "http://127.0.0.1:8000/p?SESSION=<redacted>&Keep=MiXeD&session=<redacted>#jwt=<redacted>&Note=KeepFrag",
         ),
         (
             "http://127.0.0.1:8000/p?session=&q=Safe&key=",
             "http://127.0.0.1:8000/p?session=<redacted>&q=Safe&key=<redacted>",
         ),
+        (
+            "http://h/p#jwt=J1&Note=Keep",
+            "http://h/p#jwt=<redacted>&Note=Keep",
+        ),
+        (
+            "http://h/p#/r?jwt=V&keep=1",
+            "http://h/p#/r?jwt=<redacted>&keep=1",
+        ),
+        (
+            "http://alice:PW123@h/a;jsessionid=V?q=1",
+            "http://h/a;jsessionid=<redacted>?q=1".replace("http://", "http://<redacted>@", 1),
+        ),
+        (
+            "http://h/a;jsessionid=V/sub/?session=S1&q=1",
+            "http://h/a;jsessionid=<redacted>/sub/?session=<redacted>&q=1",
+        ),
     ]
-    for raw, expected in cases:
-        got = traffic_match_url(raw)
-        assert got == expected
-        assert traffic_match_url(got) == expected
+    node_script = """
+    const fm = require('./templates/ui/findings-module.js');
+    const tm = require('./templates/ui/traffic-module.js');
+    const cm = require('./templates/ui/crawl-module.js');
+    const urls = JSON.parse(process.argv[1]);
+    const out = urls.map((u) => {
+      const f1 = fm.redactDisplayUrl(u), t1 = tm.redactDisplayUrl(u), c1 = cm.redactLinkUrl(u);
+      return {
+        f1, t1, c1,
+        f2: fm.redactDisplayUrl(f1), t2: tm.redactDisplayUrl(t1), c2: cm.redactLinkUrl(c1),
+      };
+    });
+    process.stdout.write(JSON.stringify(out));
+    """
+    proc = subprocess.run(
+        ["node", "-e", node_script, json.dumps([raw for raw, _ in cases])],
+        cwd=str(ROOT),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    js_results = json.loads(proc.stdout)
+    for (raw, expected), js_row in zip(cases, js_results):
+        py1 = traffic_match_url(raw)
+        py2 = traffic_match_url(py1)
+        assert py1 == expected == py2, f"Server mismatch for {raw}: {py1}"
+        assert js_row["f1"] == expected == js_row["f2"], f"Findings JS mismatch for {raw}: {js_row}"
+        assert js_row["t1"] == expected == js_row["t2"], f"Traffic JS mismatch for {raw}: {js_row}"
+        assert js_row["c1"] == expected == js_row["c2"], f"Crawl JS mismatch for {raw}: {js_row}"
 
 
-@pytest.mark.parametrize("kind", [*_LINK_SECRET_KEYS, "userinfo", "path_jsessionid"])
+@pytest.mark.parametrize("kind", [*_LINK_SECRET_KEYS, "userinfo", "path_jsessionid", "frag_route_session"])
 def test_traffic_api_redacts_all_link_secret_keys_and_blocks_search_oracle(tmp_path: Path, kind: str):
-    """正規表現が当たる全名称＋path ;jsessionid=＋userinfo が traffic_match_url・Traffic API・検索から漏れない。"""
+    """正規表現が当たる全名称＋path ;jsessionid=＋fragment 内 ?session=＋userinfo が漏れない。"""
     secret = f"PRIV_{kind.upper().replace('-', '_')}_7711"
     if kind == "userinfo":
         raw_url = f"http://alice:{secret}@127.0.0.1:8000/ep?q=KeepOk"
         post_body = f"note=public&next=http://bob:{secret}@127.0.0.1:8000/cb"
     elif kind == "path_jsessionid":
-        raw_url = f"http://127.0.0.1:8000/ep;jsessionid={secret}?q=KeepOk"
+        raw_url = f"http://127.0.0.1:8000/ep;jsessionid={secret}/sub?q=KeepOk"
         post_body = f"note=public&next=http://127.0.0.1:8000/cb;jsessionid={secret}"
+    elif kind == "frag_route_session":
+        raw_url = f"http://127.0.0.1:8000/a?q=KeepOk#/r?session={secret}"
+        post_body = f"note=public&next=http://127.0.0.1:8000/a?q=KeepOk#/r?session={secret}"
     else:
         raw_url = f"http://127.0.0.1:8000/ep?{kind}={secret}&q=KeepOk#{kind}={secret}"
         post_body = json.dumps({kind: secret, "note": "public"})
@@ -950,7 +1011,7 @@ def test_traffic_api_redacts_all_link_secret_keys_and_blocks_search_oracle(tmp_p
         "request_headers": {"Referer": raw_url},
         "response_headers": {"Location": raw_url},
         "post_data": post_body,
-        "response_body": post_body if kind in ("userinfo", "path_jsessionid") else f"ok {kind}={secret}",
+        "response_body": post_body if kind in ("userinfo", "path_jsessionid", "frag_route_session") else f"ok {kind}={secret}",
         "ts": 1700000100.0,
     }
     (scan_dir / "http_requests.jsonl").write_text(json.dumps(rec) + "\n", encoding="utf-8")
@@ -965,25 +1026,31 @@ def test_traffic_api_redacts_all_link_secret_keys_and_blocks_search_oracle(tmp_p
 
     xl = client.get(f"/api/v1/scans/{scan_id}/traffic", params={"url": raw_url, "url_match": "crosslink"})
     assert xl.status_code == 200 and secret not in xl.text
-    if kind not in ("userinfo", "path_jsessionid"):
+    if kind not in ("userinfo", "path_jsessionid", "frag_route_session"):
         assert xl.json()["url_match_kind"] == "base_only"
 
 
-@pytest.mark.parametrize("param_name", ["session", "jwt", "sig", "api-key"])
+@pytest.mark.parametrize("param_name", ["session", "jwt", "sig", "api-key", "path_jsessionid"])
 def test_e2e_findings_traffic_crawl_roundtrip_hides_link_secrets(ui_harness: UIHarness, param_name: str):
     """Findings→Traffic→Findings と Findings→Crawl→Findings で自 Finding に戻り、hash・href・要求 URL に秘密が出ない。"""
     require_browser()
     scan_id = f"scan_rt_{param_name.replace('-', '_')}"
     secret_val = f"LINKSEC_{param_name.upper().replace('-', '_')}_8822"
-    raw_url = f"http://127.0.0.1:8000/secret-link?{param_name}={secret_val}&keep=StayCase"
-    decoy_url = "http://127.0.0.1:8000/secret-link?decoy=1"
+    if param_name == "path_jsessionid":
+        raw_url = f"http://127.0.0.1:8000/a;jsessionid={secret_val}/sub?q=1"
+        decoy_url = "http://127.0.0.1:8000/a/sub?decoy=1"
+        field_name = "q"
+    else:
+        raw_url = f"http://127.0.0.1:8000/secret-link?{param_name}={secret_val}&keep=StayCase"
+        decoy_url = "http://127.0.0.1:8000/secret-link?decoy=1"
+        field_name = param_name
     findings = [
         {
             "id": "f_target",
             "check_type": "xss",
             "severity": "high",
             "url": raw_url,
-            "field_name": param_name,
+            "field_name": field_name,
             "method": "GET",
             "payload": "PAY",
             "evidence_type": "reflected",
@@ -1001,10 +1068,11 @@ def test_e2e_findings_traffic_crawl_roundtrip_hides_link_secrets(ui_harness: UIH
         },
     ]
     d = _seed_scan(ui_harness.output_dir, scan_id, findings=findings, visited_urls=[decoy_url, raw_url])
-    (d / "http_requests.jsonl").write_text(
-        json.dumps({"id": "req_rt_01", "method": "GET", "status": 200, "ts": 1700000200.0, "url": raw_url}) + "\n",
-        encoding="utf-8",
-    )
+    traffic_recs = []
+    if param_name == "path_jsessionid":
+        traffic_recs.append({"id": "req_rt_decoy", "method": "GET", "status": 200, "ts": 1700000199.0, "url": "http://127.0.0.1:8000/a;jsessionid=OTHER/other?q=2"})
+    traffic_recs.append({"id": "req_rt_01", "method": "GET", "status": 200, "ts": 1700000200.0, "url": raw_url})
+    (d / "http_requests.jsonl").write_text("\n".join(json.dumps(r) for r in traffic_recs) + "\n", encoding="utf-8")
     expected_node_id = generate_node_id("page", raw_url)
     seen_req_urls: list[str] = []
     page = ui_harness.new_page(**STANDARD_VIEWPORTS[1440])
@@ -1029,9 +1097,14 @@ def test_e2e_findings_traffic_crawl_roundtrip_hides_link_secrets(ui_harness: UIH
         assert page.locator("#findingsDetailContent a.findings-action-btn[target='_blank']").get_attribute("href") == raw_url
         _assert_no_secret_in_hash_and_links("#findingsSurface")
 
-        # 2. Findings → Traffic → Findings（実際に押す）
-        traffic_cross.click()
-        page.locator('tr[data-entry-id="req_rt_01"].active').wait_for(state="visible")
+        # 2. Findings → Traffic → Findings（実際に押す。path_jsessionid は url 経由の「リクエスト詳細」も検証）
+        if param_name == "path_jsessionid":
+            page.locator("#findingsDetailContent a.findings-action-btn[href*='#/traffic']").click()
+            page.locator('tr[data-entry-id="req_rt_01"].active').wait_for(state="visible", timeout=5000)
+            assert page.locator("#trafficSurface .traffic-row").count() == 1
+        else:
+            traffic_cross.click()
+            page.locator('tr[data-entry-id="req_rt_01"].active').wait_for(state="visible")
         page.wait_for_function(
             "() => [...document.querySelectorAll('#trafficSurface a.traffic-cross-link')]"
             ".some((a) => (a.textContent || '').includes('Findings (1 件)'))"

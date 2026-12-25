@@ -43,17 +43,25 @@
       return '[redacted-url]';
     }
     // userinfo: http://user:pass@host -> http://<redacted>@host
-    let url = str.replace(/\b(https?:\/\/)[^\s/?#@]+(?::[^\s/?#@]*)?@/gi, '$1<redacted>@');
-    // Query / fragment parameter redaction
-    url = url.replace(/([?&#;])([^&=?#;\s]+)=([^&#;\s]*)/g, function (match, sep, k, v) {
+    const url = str.replace(/\b(https?:\/\/)[^\s/?#@]+(?::[^\s/?#@]*)?@/gi, '$1<redacted>@');
+    const cut = url.search(/[?#]/);
+    let before = cut === -1 ? url : url.slice(0, cut);
+    let tail = cut === -1 ? '' : url.slice(cut);
+    const maskParam = function (match, sep, k) {
       let decoded = k;
       try { decoded = decodeURIComponent(k); } catch (_) {}
       if (SENSITIVE_KEY_REGEX.test(k) || SENSITIVE_KEY_REGEX.test(decoded)) {
         return sep + k + '=<redacted>';
       }
       return match;
-    });
-    return url;
+    };
+    if (before.includes(';')) {
+      before = before.replace(/(;)([^;=/?#\s]+)=([^;/\s]*)/g, maskParam);
+    }
+    if (tail) {
+      tail = tail.replace(/([?&#;])([^&=?#;\s]+)=([^&#;\s]*)/g, maskParam);
+    }
+    return before + tail;
   }
 
   function redactLinkUrl(raw) {

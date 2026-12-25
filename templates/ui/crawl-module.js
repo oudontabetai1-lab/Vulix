@@ -22,16 +22,25 @@
   function redactLinkUrl(raw) {
     const str = String(raw || '').trim();
     if (!str || !/^https?:\/\//i.test(str)) return str;
-    let url = str.replace(/\b(https?:\/\/)[^\s/?#@]+(?::[^\s/?#@]*)?@/gi, '$1<redacted>@');
-    url = url.replace(/([?&#;])([^&=?#;\s]+)=([^&#;\s]*)/g, function (match, sep, k) {
+    const url = str.replace(/\b(https?:\/\/)[^\s/?#@]+(?::[^\s/?#@]*)?@/gi, '$1<redacted>@');
+    const cut = url.search(/[?#]/);
+    let before = cut === -1 ? url : url.slice(0, cut);
+    let tail = cut === -1 ? '' : url.slice(cut);
+    const maskParam = function (match, sep, k) {
       let decoded = k;
       try { decoded = decodeURIComponent(k); } catch (_) {}
       if (SENSITIVE_KEY_REGEX.test(k) || SENSITIVE_KEY_REGEX.test(decoded)) {
         return sep + k + '=<redacted>';
       }
       return match;
-    });
-    return url;
+    };
+    if (before.includes(';')) {
+      before = before.replace(/(;)([^;=/?#\s]+)=([^;/\s]*)/g, maskParam);
+    }
+    if (tail) {
+      tail = tail.replace(/([?&#;])([^&=?#;\s]+)=([^&#;\s]*)/g, maskParam);
+    }
+    return before + tail;
   }
 
   const SOURCE_LABELS = { http_crawler: 'HTTP Crawler', browser_crawler: '決定論的 Browser Crawler',
@@ -2370,6 +2379,7 @@
     buildTrafficLink: buildTrafficLink,
     buildCrawlHash: buildCrawlHash,
     parseCrawlHash: parseCrawlHash,
+    redactLinkUrl: redactLinkUrl,
     resolveCrawlNodeActions: resolveCrawlNodeActions,
     renderCrawlView: renderCrawlView,
     createCrawlModule: createCrawlModule,
