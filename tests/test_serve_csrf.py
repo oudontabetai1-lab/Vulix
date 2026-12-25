@@ -53,6 +53,7 @@ def test_origin_check_on_state_changing_requests(monitor, headers, status):
     ("DELETE", "/api/v1/scans/x"),
     ("POST", "/api/v1/upload"),
     ("POST", "/login"),
+    ("POST", "/logout"),
 ])
 def test_cross_origin_rejected_for_every_unsafe_method(monitor, method, path):
     res = _client(monitor).request(method, path, headers={"Origin": "http://attacker.example"})

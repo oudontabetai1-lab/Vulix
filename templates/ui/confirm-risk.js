@@ -16,8 +16,9 @@
   }
 
   // url に body を問い合わせ、送ってよいときだけ onSend(確認済みのキー)、それ以外は onCancel()。
+  // 開始できたら true、別の確認が問い合わせ中で始められなければ false を返す。
   function check(url, body, onSend, onCancel = () => {}) {
-    if (checking) return; // 問い合わせ中の連打は送らない
+    if (checking) return false; // 問い合わせ中の連打は送らない
     checking = true;
     global.fetch(url, {
       method: 'POST',
@@ -43,17 +44,18 @@
         global.alert((error && error.message) || '危険な設定かを確認できないため、送信しませんでした。');
         onCancel();
       });
+    return true;
   }
 
   // 検査の要求を送る前に呼ぶ。送ってよいときだけ onSend(config)。
   function checkScan(config, onSend, onCancel) {
-    check('/api/v1/scan/check', {config},
+    return check('/api/v1/scan/check', {config},
       (keys) => onSend(keys.length ? Object.assign({}, config, {confirm: keys}) : config), onCancel);
   }
 
   // 設定の保存。サーバーは check 指定では保存せずに確認事項だけを返す。
   function checkSave(url, payload, onSend, onCancel) {
-    check(url, Object.assign({}, payload, {check: true}),
+    return check(url, Object.assign({}, payload, {check: true}),
       (keys) => onSend(keys.length ? Object.assign({}, payload, {confirm: keys}) : payload), onCancel);
   }
 

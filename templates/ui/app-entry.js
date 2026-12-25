@@ -1494,6 +1494,76 @@
     ? global.VulixAdvisorPanel.createNotifications({ api, document,
       getAssessmentId: () => workspace ? workspace.getActiveAssessmentId() : 'default',
       open: () => contextChat && contextChat.open() }) : null;
+  const logoutBtn = document.getElementById('appLogoutBtn');
+  const logoutStatus = document.getElementById('appLogoutStatus');
+  const authScope = api.createScope();
+  let logoutInFlight = false;
+  if (logoutBtn) {
+    authScope.get('/api/auth-status').then((res) => {
+      if (res && res.ok && res.data && res.data.auth_enabled === true) {
+        logoutBtn.hidden = false;
+      }
+    }).catch(() => {});
+    logoutBtn.addEventListener('click', async () => {
+      if (logoutInFlight) return;
+      const confirmed = (global.VulixConfirmDialog && typeof global.VulixConfirmDialog.confirm === 'function')
+        ? await global.VulixConfirmDialog.confirm({
+          title: 'この端末からログアウトしますか？',
+          body: 'この端末のログイン状態（セッション Cookie）を終了します。',
+          note: '実行中の検査はサーバー側で継続します。',
+          confirmLabel: 'ログアウト',
+          cancelLabel: 'やめる',
+          triggerEl: logoutBtn,
+          fallbackFocusEl: logoutStatus,
+        })
+        : (typeof global.confirm === 'function'
+          ? Boolean(global.confirm('この端末からログアウトしますか？\n実行中の検査はサーバー側で継続します。'))
+          : false);
+      if (!confirmed) return;
+      logoutInFlight = true;
+      logoutBtn.disabled = true;
+      logoutBtn.textContent = 'ログアウト中…';
+      if (logoutStatus) {
+        logoutStatus.hidden = true;
+        logoutStatus.textContent = '';
+      }
+      let redirected = false;
+      try {
+        const res = await authScope.post('/logout', {});
+        if (res && res.isAborted && res.isAborted()) return;
+        if (!res || !res.ok) {
+          const rawReason = (res && res.data && typeof res.data.error === 'string' && res.data.error)
+            || (res && res.errorMessage)
+            || 'ログアウトに失敗しました。通信状態を確認して再試行してください。';
+          const reason = (global.VulixSummaryReader && typeof global.VulixSummaryReader.redactErrorText === 'function')
+            ? global.VulixSummaryReader.redactErrorText(rawReason)
+            : rawReason;
+          if (logoutStatus) {
+            logoutStatus.textContent = `ログアウト失敗: ${reason}`;
+            logoutStatus.hidden = false;
+          }
+          return;
+        }
+        redirected = true;
+        global.location.assign('/login');
+      } catch (_) {
+        if (logoutStatus) {
+          logoutStatus.textContent = 'ログアウト失敗: サーバーと通信できませんでした。';
+          logoutStatus.hidden = false;
+        }
+      } finally {
+        logoutInFlight = false;
+        logoutBtn.disabled = false;
+        logoutBtn.textContent = 'ログアウト';
+        if (!redirected) {
+          const active = document.activeElement;
+          if (!active || active === document.body) {
+            logoutBtn.focus();
+          }
+        }
+      }
+    });
+  }
   initializeNavGroups();
   if (global.VulixContextHelp && typeof global.VulixContextHelp.attachContextHelp === 'function') {
     global.VulixContextHelp.attachContextHelp(document, { locale: document.documentElement.lang || 'ja' });
@@ -1502,6 +1572,10 @@
   global.addEventListener('pagehide', () => {
     global.removeEventListener('hashchange', renderRoute);
     stopContextSubscription();
+    authScope.cancelAll('App shell unloaded');
+    if (global.VulixConfirmDialog && typeof global.VulixConfirmDialog.closeActive === 'function') {
+      global.VulixConfirmDialog.closeActive();
+    }
     if (explorationLaunch) explorationLaunch.destroy();
     if (notifications) notifications.destroy();
     registry.destroy();
