@@ -1,6 +1,7 @@
 """画面へ配る送受信イベント（実 NetworkCapture・BrowserManager._on_response・MonitorServer。通信なし）。"""
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 from urllib.parse import quote, quote_plus
 
@@ -164,3 +165,16 @@ def test_long_secret_values_do_not_survive_truncation(tmp_path, length):
     for text in (json.dumps(list(monitor.event_history)),
                  (tmp_path / "http_requests.jsonl").read_text(encoding="utf-8")):
         assert "ZZZZ" not in text
+
+
+def test_cut_inside_an_escape_does_not_expose_the_value():
+    text = '{"password": "SECRET\\n' + "x" * 3000
+    cut = len('{"password": "SECRET\\')
+    assert "SECRET" not in request_logger._redact_clipped(text, cut)
+
+
+def test_hostile_post_body_is_redacted_in_bounded_time():
+    """キー名の繰り返しで正規表現が 2 乗になる本文でも、上限の少し先までしか掛けない。"""
+    started = time.perf_counter()
+    request_logger._redacted_request({"post_data": '"' + "token" * 40000})
+    assert time.perf_counter() - started < 10

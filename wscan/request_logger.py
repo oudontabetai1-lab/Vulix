@@ -124,7 +124,9 @@ def is_sensitive_header(name) -> bool:
 _SENSITIVE_BODY_KEYS = url_scope.SENSITIVE_KEY_TOKENS
 _KEYS_ALT = url_scope.KEYS_ALT
 # 切り詰め境界で閉じ引用符が切れた機微 JSON 値（`"password": "SUPERS`）。
-_RE_JSON_TAIL = re.compile(rf'(?i)("(?:[^"\\]*(?:{_KEYS_ALT})[^"\\]*)"\s*:\s*)"(?:\\.|[^"\\])*$')
+# キー長の上限は対象サイト由来の文字列で照合が 2 乗にならないため。末尾の \ はエスケープの途中で切れた場合。
+_RE_JSON_TAIL = re.compile(
+    rf'(?is)("(?:[^"\\]{{0,256}}(?:{_KEYS_ALT})[^"\\]{{0,256}})"\s*:\s*)"(?:\\.|[^"\\])*\\?\Z')
 
 # RFC 3986 userinfo plus @ handles malformed credentials without crossing header structure.
 _URL_USERINFO = re.compile(
@@ -453,12 +455,12 @@ def _redact_sent_headers(headers):
 def _redact_clipped(text, limit):
     """伏せてから limit 字へ切る。先に切ると閉じ引用符が落ちて JSON の秘密の先頭が残る。
 
-    巨大な値を丸ごと正規表現に掛けないよう先頭 limit×8 字だけを対象にし、切れ目で閉じていない
-    機微な JSON 値は末尾ごと伏せる。
+    正規表現の所要時間は長さの 2 乗になり得るので、対象は limit の少し先までにする（切れ目に掛かる
+    登録値はこの余白で拾う）。切れ目で閉じていない機微な JSON 値は末尾ごと伏せる。
     """
     if not isinstance(text, str):
         return _redact_sent(text)
-    safe = _redact_sent(text[:limit * 8])
+    safe = _redact_sent(text[:limit + 4096])
     if len(safe) > limit:
         safe = output_masks.clip(safe, limit)
     return _RE_JSON_TAIL.sub(lambda m: m.group(1) + '"<redacted>', safe)
