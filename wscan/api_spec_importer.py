@@ -22,7 +22,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Iterable, Optional
 from urllib.parse import urlencode, urljoin, urlparse
 
 
@@ -43,6 +43,7 @@ class ApiSeedData:
     cookies: list[dict] = field(default_factory=list)
     headers: dict[str, str] = field(default_factory=dict)
     requests: list[RequestTemplate] = field(default_factory=list)
+    scoped_headers: list[tuple[str, str, str]] = field(default_factory=list)
     rejected_scope_count: int = 0
     rejected_scope_reasons: dict[str, int] = field(default_factory=dict)
 
@@ -51,6 +52,79 @@ class ApiSeedData:
             f"ApiSeedData(urls={len(self.urls)}, requests={len(self.requests)}, "
             f"headers={list(self.headers.keys())})"
         )
+
+
+@dataclass
+class FilteredApiSeed:
+    """対象範囲で絞り込んだ API 仕様シードと除外件数（秘密値は含めない）。"""
+    urls: list[str] = field(default_factory=list)
+    requests: list[RequestTemplate] = field(default_factory=list)
+    api_seed_urls: set[str] = field(default_factory=set)
+    cookies: list[dict] = field(default_factory=list)
+    headers: dict[str, str] = field(default_factory=dict)
+    dropped_urls: int = 0
+    dropped_requests: int = 0
+    dropped_cookies: int = 0
+    dropped_headers: int = 0
+    skipped_existing_headers: int = 0
+
+
+def filter_api_seed_for_scope(
+    seed: ApiSeedData,
+    *,
+    is_access_allowed: Callable[[str], bool],
+    is_attack_allowed: Callable[[str], bool],
+    allowed_hosts: Iterable[str] = (),
+    has_existing_header: Callable[[str], bool] = lambda _name: False,
+) -> FilteredApiSeed:
+    """API 仕様シードを対象範囲内だけに絞る（純粋）。値はログ用結果に含めない。"""
+    from .har_importer import _cookie_domain_in_scope
+
+    hosts = [h for h in allowed_hosts if h]
+    out = FilteredApiSeed()
+
+    for url in seed.urls or []:
+        if is_access_allowed(url):
+            out.urls.append(url)
+        else:
+            out.dropped_urls += 1
+
+    for req in seed.requests or []:
+        if is_attack_allowed(req.url):
+            out.requests.append(req)
+        else:
+            out.dropped_requests += 1
+
+    out.api_seed_urls = set(out.urls) | {r.url for r in out.requests}
+
+    for cookie in seed.cookies or []:
+        if isinstance(cookie, dict) and hosts and _cookie_domain_in_scope(cookie, hosts):
+            out.cookies.append(cookie)
+        else:
+            out.dropped_cookies += 1
+
+    header_entries = (
+        seed.scoped_headers
+        if seed.scoped_headers
+        else [("", k, v) for k, v in (seed.headers or {}).items()]
+    )
+    skip_names = {"cookie", "content-length", "host"}
+    for source_url, name, value in header_entries:
+        if not name or name.lower() in skip_names:
+            continue
+        if source_url:
+            if not is_access_allowed(source_url):
+                out.dropped_headers += 1
+                continue
+        elif not out.urls and not out.requests:
+            out.dropped_headers += 1
+            continue
+        if has_existing_header(name):
+            out.skipped_existing_headers += 1
+            continue
+        out.headers[name] = value
+
+    return out
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -312,6 +386,9 @@ def parse_openapi(spec: dict, fallback_base: str = "") -> ApiSeedData:
                 if full and full not in seen_urls:
                     seen_urls.add(full)
                     seed.urls.append(full)
+                if full and header_params:
+                    for hk, hv in header_params.items():
+                        seed.scoped_headers.append((full, hk, hv))
                 # requestBody(JSON) を持つ操作は RequestTemplate に。
                 # 必須クエリパラメータ（api-version/tenant/locale 等）を落とすと
                 # 別エンドポイント扱いで 400/404 になり mass_assignment が空振りするため、
@@ -496,6 +573,8 @@ def parse_postman(collection: dict, fallback_base: str = "") -> ApiSeedData:
             for hk, hv in _postman_auth_headers(auth_block, varmap).items():
                 req_headers[hk] = hv
                 seed.headers[hk] = hv
+                if url:
+                    seed.scoped_headers.append((url, hk, hv))
             for h in req.get("header", []) or []:
                 name = (h.get("key") or "").strip()
                 if not name or h.get("disabled"):
@@ -516,6 +595,8 @@ def parse_postman(collection: dict, fallback_base: str = "") -> ApiSeedData:
                 if low in ("authorization", "x-api-key", "x-auth-token"):
                     seed.headers[name] = value
                     req_headers[name] = value
+                    if url:
+                        seed.scoped_headers.append((url, name, value))
                 elif low not in ("cookie", "content-length", "host",
                                  "content-type", "accept"):
                     req_headers[name] = value
@@ -524,6 +605,8 @@ def parse_postman(collection: dict, fallback_base: str = "") -> ApiSeedData:
                     # body 操作にしか作られないため、ここで seed.headers にも載せないと
                     # GET シードが必須ヘッダ無しで叩かれて 400/401/404 になる。
                     seed.headers[name] = value
+                    if url:
+                        seed.scoped_headers.append((url, name, value))
             # JSON ボディ。collection 変数を json.loads 前に解決する
             # （`{"id": {{userId}}}` は未解決だと不正 JSON で落ち、`{{userEmail}}`
             # はリテラルのまま送られてしまうため）。ボディに origin は補わない。

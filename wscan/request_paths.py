@@ -23,6 +23,8 @@ REQUEST_PATH_FIELDS: dict[str, str] = {
     "manual_crawl_file": "read",
     "proxy_export_file": "read",
     "proxy_export": "read",
+    "har_path": "read",
+    "api_spec_path": "read",
     "storage_state": "read",
     "tls_client_cert": "read",
     "tls_client_key": "read",

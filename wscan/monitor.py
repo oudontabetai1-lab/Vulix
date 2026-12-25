@@ -1327,7 +1327,8 @@ class MonitorServer:
             # 監査には sanitize 済みファイル名だけを記録し、内容・保存パス・秘匿値は
             # 残さない（誰が何をアップロードしたかは運用上の監査に必要な情報）。
             self._audit("upload", self._client_ip(request), safe)
-            return JSONResponse({"path": str(dest), "name": safe, "size": len(raw)})
+            rel_path = resolve_request_path("payloads_file", str(dest), base=OUTPUT_BASE)
+            return JSONResponse({"path": rel_path, "name": safe, "size": len(raw)})
 
         @app.get("/api/v1/settings")
         async def api_get_settings():
@@ -3177,7 +3178,7 @@ class MonitorServer:
                         ca_cert=str(config.get("tls_ca_cert") or "").strip(),
                         output_dir=tmp_dir,
                         checks=checks,
-                        api_spec=str(config.get("api_spec") or "").strip(),
+                        api_spec=str(config.get("api_spec") or config.get("api_spec_path") or "").strip(),
                         auth_configured=auth_configured,
                         accounts_configured=accounts_configured,
                         oob_configured=oob_configured,

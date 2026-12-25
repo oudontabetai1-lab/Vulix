@@ -21,6 +21,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable, Iterable
 from urllib.parse import urlparse, urlencode
 
 
@@ -30,6 +31,8 @@ class HarSeedData:
     urls: list[str] = field(default_factory=list)
     cookies: list[dict] = field(default_factory=list)   # Playwright 形式
     headers: dict[str, str] = field(default_factory=dict)  # Authorization など
+    cookie_sources: list[tuple[str, dict]] = field(default_factory=list)
+    scoped_headers: list[tuple[str, str, str]] = field(default_factory=list)
 
     def __repr__(self) -> str:
         return (
@@ -37,6 +40,89 @@ class HarSeedData:
             f"cookies={len(self.cookies)}, "
             f"headers={list(self.headers.keys())})"
         )
+
+
+@dataclass
+class FilteredHarSeed:
+    """対象範囲で絞り込んだ HAR シードと除外件数（秘密値は含めない）。"""
+    urls: list[str] = field(default_factory=list)
+    cookies: list[dict] = field(default_factory=list)
+    headers: dict[str, str] = field(default_factory=dict)
+    dropped_urls: int = 0
+    dropped_cookies: int = 0
+    dropped_headers: int = 0
+    skipped_existing_headers: int = 0
+
+
+def _cookie_domain_in_scope(cookie: dict, allowed_hosts: Iterable[str]) -> bool:
+    """Cookie の domain が許可ホスト群に一致するか（純粋）。"""
+    from . import url_scope
+
+    raw_dom = str(cookie.get("domain", "") or "").strip()
+    if not raw_dom:
+        return False
+    is_domain_cookie = raw_dom.startswith(".")
+    dom_host = url_scope.idna_host(raw_dom.lstrip("."))
+    if not dom_host:
+        return False
+    return any(
+        url_scope.host_matches(ah, dom_host, allow_subdomain=is_domain_cookie)
+        for ah in allowed_hosts
+        if ah
+    )
+
+
+def filter_har_seed_for_scope(
+    seed: HarSeedData,
+    *,
+    is_url_allowed: Callable[[str], bool],
+    allowed_hosts: Iterable[str],
+    has_existing_header: Callable[[str], bool] = lambda _name: False,
+) -> FilteredHarSeed:
+    """HAR シードを対象範囲内だけに絞る（純粋）。値はログ用結果に含めない。"""
+    hosts = [h for h in allowed_hosts if h]
+    out = FilteredHarSeed()
+
+    for url in seed.urls:
+        if is_url_allowed(url):
+            out.urls.append(url)
+        else:
+            out.dropped_urls += 1
+
+    cookie_entries = seed.cookie_sources if seed.cookie_sources else [("", c) for c in seed.cookies]
+    in_scope_cookies: list[dict] = []
+    for source_url, cookie in cookie_entries:
+        if source_url and not is_url_allowed(source_url):
+            out.dropped_cookies += 1
+            continue
+        if not isinstance(cookie, dict) or not _cookie_domain_in_scope(cookie, hosts):
+            out.dropped_cookies += 1
+            continue
+        in_scope_cookies.append(cookie)
+    out.cookies = HarImporter._dedup_cookies(in_scope_cookies)
+
+    header_entries = (
+        seed.scoped_headers
+        if seed.scoped_headers
+        else [("", k, v) for k, v in seed.headers.items()]
+    )
+    skip_names = {"cookie", "content-length", "host"}
+    for source_url, name, value in header_entries:
+        if not name or name.lower() in skip_names:
+            continue
+        if source_url:
+            if not is_url_allowed(source_url):
+                out.dropped_headers += 1
+                continue
+        elif not out.urls:
+            out.dropped_headers += 1
+            continue
+        if has_existing_header(name):
+            out.skipped_existing_headers += 1
+            continue
+        out.headers[name] = value
+
+    return out
 
 
 class HarImporter:
@@ -88,7 +174,9 @@ class HarImporter:
 
         urls: list[str] = []
         all_cookies: list[dict] = []
+        cookie_sources: list[tuple[str, dict]] = []
         common_headers: dict[str, str] = {}
+        scoped_headers: list[tuple[str, str, str]] = []
         seen_urls: set[str] = set()
 
         for entry in entries:
@@ -116,6 +204,7 @@ class HarImporter:
                     cookie = self._parse_set_cookie(hdr.get("value", ""), url)
                     if cookie:
                         all_cookies.append(cookie)
+                        cookie_sources.append((url, cookie))
 
             # Cookie ヘッダから既存セッション Cookie を収集
             for hdr in req.get("headers", []):
@@ -124,10 +213,13 @@ class HarImporter:
                 if name == "cookie":
                     for cookie in self._parse_cookie_header(value, url):
                         all_cookies.append(cookie)
+                        cookie_sources.append((url, cookie))
                 # Authorization / API キーなどの共通ヘッダを抽出
                 elif name in ("authorization", "x-api-key", "x-auth-token",
                                "x-access-token", "bearer"):
-                    common_headers[hdr.get("name", name)] = value
+                    orig_name = hdr.get("name", name)
+                    common_headers[orig_name] = value
+                    scoped_headers.append((url, orig_name, value))
 
         # Cookie の重複除去 (name + domain で一意化、後勝ち)
         deduped_cookies = self._dedup_cookies(all_cookies)
@@ -136,6 +228,8 @@ class HarImporter:
             urls=urls,
             cookies=deduped_cookies,
             headers=common_headers,
+            cookie_sources=cookie_sources,
+            scoped_headers=scoped_headers,
         )
 
     # ──────────────────────────────────────────────────────────────────────────
