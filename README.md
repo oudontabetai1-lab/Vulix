@@ -328,7 +328,7 @@ MFA コード取得や blind XSS/SSRF・メールヘッダ注入の OOB 確証�
 python3 -m pip install -r requirements-mcp.txt
 ```
 
-`serve` では、`auth` に書いた認証情報を使うのは、`scan.target_urls` / `scan.access_urls` / `auth.login_url` が指す送り先への検査だけです。環境変数の LLM API キーは、設定ファイルか環境変数が指す base URL にだけ付けます。MFA メールのアカウントは Settings 画面でも保存・接続テストできます（受け取ったコードは検査で指定したログイン先へ入力されます。パスワードは `output/wscan_settings.json` に平文、0600 で保存します）。
+`serve` では、`auth` に書いた認証情報を使うのは、`scan.target_urls` / `scan.access_urls` / `auth.login_url` が指す送り先への検査だけです。環境変数の LLM API キーは、設定ファイルか環境変数が指す base URL にだけ付けます。MFA メールのアカウントは Settings 画面でも保存・接続テストできます（受け取ったコードは検査で指定したログイン先へ入力されます。パスワードは `output/wscan_settings.json` に平文、0600 で保存します）。LLM 接続も `serve` の `/api/v1/settings/llm` API で保存でき、API キーと追加ヘッダ値は `output/wscan_settings.json` に暗号化せず平文・0600（POSIX）で保存します（現在のバージョンでは保存した接続はまだ検査・接続テスト・モデル取得の送信には使われません）。
 
 TOTP はネイティブ生成を利用でき、従来の `mcp-totp-authenticator` も互換経路として残っています。メール MFA は `mcp-email-server` を使います。OOB メールの設定（環境変数またはダッシュボード Settings 画面からの設定・接続テスト）と受信ボックスは [OOB メール設定](docs/oob_email_ja.md) を参照してください。API キー、TOTP シークレット、メールパスワードはリポジトリや YAML に保存しないでください。
 

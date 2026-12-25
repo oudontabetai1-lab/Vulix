@@ -42,16 +42,14 @@ def _confirm_list(raw: Any) -> list[str]:
 
 
 def _parse_revision(raw: Any) -> int:
-    if isinstance(raw, bool):
-        raise _ApiError("revision は 0 以上の整数で指定してください。", 400)
-    if isinstance(raw, int) and raw >= 0:
+    if not isinstance(raw, bool) and isinstance(raw, int) and raw >= 0:
         return raw
     if isinstance(raw, str) and raw.isdigit():
         return int(raw)
     raise _ApiError("revision は 0 以上の整数で指定してください。", 400)
 
 
-def _normalized_url(url: str) -> str:
+def _norm_url(url: str) -> str:
     origin = rules.canonical_origin(url)
     return (origin + (urlsplit(url).path or "").rstrip("/")) if origin else url
 
@@ -60,14 +58,12 @@ def _llm_section(settings: dict) -> tuple[list[Any], dict[str, int]]:
     raw = settings.get("llm")
     if not isinstance(raw, dict):
         return [], {}
-    return (
-        list(raw["connections"]) if isinstance(raw.get("connections"), list) else [],
-        dict(raw["revisions"]) if isinstance(raw.get("revisions"), dict) else {},
-    )
+    return (list(raw["connections"]) if isinstance(raw.get("connections"), list) else [],
+            dict(raw["revisions"]) if isinstance(raw.get("revisions"), dict) else {})
 
 
 def _raw_index(raw_conns: list[Any], conn_id: str) -> int:
-    return next((i for i, item in enumerate(raw_conns) if isinstance(item, dict) and item.get("id") == conn_id), -1)
+    return next((i for i, x in enumerate(raw_conns) if isinstance(x, dict) and x.get("id") == conn_id), -1)
 
 
 async def _json_obj(request: Request, *, optional: bool = False) -> dict:
@@ -116,10 +112,8 @@ def llm_settings_router(server) -> APIRouter:
         for err in loaded.errors:
             notices.append({"key": err.get("id") or "llm", "reason": err["reason"]})
             if "index" in err:
-                items.append({
-                    "id": err.get("id") or "", "source": "saved", "readonly": False,
-                    "unreadable": True, "active": False, "unused": True, "error": err["reason"],
-                })
+                items.append({"id": err.get("id") or "", "source": "saved", "readonly": False,
+                              "unreadable": True, "active": False, "unused": True, "error": err["reason"]})
         backup = server._settings_path().with_suffix(".json.corrupt")
         if backup.exists():
             notices.append({"key": "corrupt", "reason": _LOST.format(backup.name)})
@@ -127,23 +121,23 @@ def llm_settings_router(server) -> APIRouter:
 
     def review(conn: dict, existing: dict | None, confirm, *, copy_secret: bool = False, has_secret: bool = False):
         impacts = rules.connection_usage_impacts(conn["id"], server.llm_cfg, server.list_schedules()) if existing else []
-        ext_url = _normalized_url(conn["base_url"]) if rules.is_external_base_url(conn["provider"], conn["base_url"]) else ""
+        ext = _norm_url(conn["base_url"]) if rules.is_external_base_url(conn["provider"], conn["base_url"]) else ""
         if existing is None:
             base = {"llm_connection_destination": "", "llm_connection_allow": rules.default_allow(conn["provider"]),
                     "llm_connection_allow_private": False, "tls_verify": True, "llm_connection_copy_secret": False}
-            req = {"llm_connection_destination": ext_url, "llm_connection_allow": conn["allow"],
+            req = {"llm_connection_destination": ext, "llm_connection_allow": conn["allow"],
                    "llm_connection_allow_private": conn["allow_private"], "tls_verify": conn["tls_verify"],
                    "llm_connection_copy_secret": bool(copy_secret and has_secret)}
         else:
-            base = {"llm_connection_destination": _normalized_url(existing["base_url"]),
+            base = {"llm_connection_destination": _norm_url(existing["base_url"]),
                     "llm_connection_allow": existing["allow"], "llm_connection_allow_private": existing["allow_private"],
                     "tls_verify": existing["tls_verify"], "llm_connection_in_use": False}
-            req = {"llm_connection_destination": ext_url, "llm_connection_allow": conn["allow"],
+            req = {"llm_connection_destination": ext, "llm_connection_allow": conn["allow"],
                    "llm_connection_allow_private": conn["allow_private"], "tls_verify": conn["tls_verify"],
                    "llm_connection_in_use": bool(existing.get("enabled", True) and not conn["enabled"] and impacts)}
         return missing_confirmations(req, base, confirm), impacts
 
-    def _insert_mutator(cid: str, payload: dict, op_by_id: dict):
+    def _insert(cid: str, payload: dict, op_by_id: dict):
         def mutate(settings: dict) -> dict:
             raw_conns, revs = _llm_section(settings)
             cur = rules.load_saved_llm(settings.get("llm"))
@@ -158,6 +152,33 @@ def llm_settings_router(server) -> APIRouter:
             settings["llm"] = {"connections": raw_conns, "revisions": revs}
             return created
         return mutate
+
+    def _mutate_existing(conn_id: str, req_rev: int, transform, *, allow_unreadable: bool = False):
+        def mutate(settings: dict):
+            raw_conns, revs = _llm_section(settings)
+            cur = rules.load_saved_llm(settings.get("llm"))
+            entry = next((c for c in cur.connections if c["id"] == conn_id), None)
+            idx = _raw_index(raw_conns, conn_id)
+            if idx < 0 or (entry is None and not allow_unreadable):
+                raise _ApiError("接続が見つかりません。", 404)
+            exp = entry["revision"] if entry else 0
+            if req_rev != exp:
+                raise _ApiError(_STALE, 409)
+            hw = max(int(revs.get(conn_id, 0) or 0), int(cur.revisions.get(conn_id, 0) or 0), exp)
+            result = transform(raw_conns, idx, entry, hw, revs)
+            settings["llm"] = {"connections": raw_conns, "revisions": revs}
+            return result
+        return mutate
+
+    def _pre_check_existing(conn_id: str, op_by_id: dict, *, allow_unreadable: bool = False):
+        loaded = rules.load_saved_llm(server._load_settings().get("llm"))
+        existing = next((c for c in loaded.connections if c["id"] == conn_id), None)
+        has_raw = _raw_index(list(loaded.raw_entries), conn_id) >= 0
+        if existing is None and not (allow_unreadable and has_raw):
+            err = (_err("環境変数または設定ファイルの接続は読み取り専用のため変更できません。", 409)
+                   if conn_id in op_by_id else _err("接続が見つかりません。", 404))
+            return loaded, None, err
+        return loaded, existing, None
 
     @router.get("")
     async def get_llm_settings():
@@ -176,8 +197,7 @@ def llm_settings_router(server) -> APIRouter:
             if not isinstance(check, bool):
                 return _err("check は true か false で指定してください。")
             payload = {k: v for k, v in body.items() if k not in ("check", "confirm")}
-            op_by_id = op_map()
-            loaded = rules.load_saved_llm(server._load_settings().get("llm"))
+            op_by_id, loaded = op_map(), rules.load_saved_llm(server._load_settings().get("llm"))
             try:
                 cid = rules.validate_connection_id(payload.get("id"))
                 if cid in op_by_id:
@@ -192,7 +212,7 @@ def llm_settings_router(server) -> APIRouter:
             warnings, _ = review(preview, None, _confirm_list(body.get("confirm")))
             if check:
                 return JSONResponse({"warnings": warnings})
-            created, failed = _apply(server, _insert_mutator(cid, payload, op_by_id), "保存に失敗しました。")
+            created, failed = _apply(server, _insert(cid, payload, op_by_id), "保存に失敗しました。")
             if failed is not None:
                 return failed
             server._audit("llm_connection_create", server._client_ip(request), f"id={created['id']}")
@@ -208,15 +228,14 @@ def llm_settings_router(server) -> APIRouter:
         except _ApiError as exc:
             return _err(exc.message, exc.status)
         op_by_id = op_map()
-        loaded = rules.load_saved_llm(server._load_settings().get("llm"))
-        existing = next((c for c in loaded.connections if c["id"] == conn_id), None)
+        loaded, existing, missing = _pre_check_existing(conn_id, op_by_id)
         secrets = _body_secrets(body) + (list(rules.saved_secrets_of(existing)) if existing else [])
         with output_masks.values_scope(secrets):
+            if missing is not None:
+                return missing
             check = body.get("check", False)
             if not isinstance(check, bool):
                 return _err("check は true か false で指定してください。")
-            if existing is None:
-                return _err("環境変数または設定ファイルの接続は読み取り専用のため変更できません。", 409) if conn_id in op_by_id else _err("接続が見つかりません。", 404)
             try:
                 req_rev = _parse_revision(body.get("revision"))
             except _ApiError as exc:
@@ -232,23 +251,12 @@ def llm_settings_router(server) -> APIRouter:
             if check:
                 return JSONResponse({"warnings": warnings, **({"impacts": impacts} if impacts else {})})
 
-            def mutate(settings: dict) -> dict:
-                raw_conns, revs = _llm_section(settings)
-                cur = rules.load_saved_llm(settings.get("llm"))
-                cur_entry = next((c for c in cur.connections if c["id"] == conn_id), None)
-                idx = _raw_index(raw_conns, conn_id)
-                if cur_entry is None or idx < 0:
-                    raise _ApiError("接続が見つかりません。", 404)
-                if req_rev != cur_entry["revision"]:
-                    raise _ApiError(_STALE, 409)
-                hw = max(int(revs.get(conn_id, 0) or 0), int(cur.revisions.get(conn_id, 0) or 0))
-                updated = rules.build_saved_connection(payload, existing=cur_entry, high_water_revision=hw, path_id=conn_id)
-                raw_conns[idx] = updated
-                revs[conn_id] = max(hw, updated["revision"])
-                settings["llm"] = {"connections": raw_conns, "revisions": revs}
-                return updated
+            def transform(raw_conns, idx, entry, hw, revs):
+                upd = rules.build_saved_connection(payload, existing=entry, high_water_revision=hw, path_id=conn_id)
+                raw_conns[idx], revs[conn_id] = upd, max(hw, upd["revision"])
+                return upd
 
-            updated, failed = _apply(server, mutate, "保存に失敗しました。")
+            updated, failed = _apply(server, _mutate_existing(conn_id, req_rev, transform), "保存に失敗しました。")
             if failed is not None:
                 return failed
             server._audit("llm_connection_update", server._client_ip(request), f"id={conn_id}")
@@ -265,17 +273,15 @@ def llm_settings_router(server) -> APIRouter:
         except _ApiError as exc:
             return _err(exc.message, exc.status)
         op_by_id = op_map()
-        loaded = rules.load_saved_llm(server._load_settings().get("llm"))
-        existing = next((c for c in loaded.connections if c["id"] == conn_id), None)
+        _loaded, existing, missing = _pre_check_existing(conn_id, op_by_id, allow_unreadable=True)
         with output_masks.values_scope(rules.saved_secrets_of(existing) if existing else ()):
-            if existing is None and _raw_index(list(loaded.raw_entries), conn_id) < 0:
-                return _err("環境変数または設定ファイルの接続は読み取り専用のため削除できません。", 409) if conn_id in op_by_id else _err("接続が見つかりません。", 404)
+            if missing is not None:
+                return missing
             try:
                 req_rev = _parse_revision(body.get("revision") if body.get("revision") is not None else request.query_params.get("revision"))
             except _ApiError as exc:
                 return _err(exc.message, exc.status)
-            expected_rev = existing["revision"] if existing else 0
-            if req_rev != expected_rev:
+            if req_rev != (existing["revision"] if existing else 0):
                 return _err(_STALE, 409)
             check = body.get("check") is True or request.query_params.get("check") == "true"
             confirm = _confirm_list(body.get("confirm")) + request.query_params.getlist("confirm")
@@ -284,21 +290,11 @@ def llm_settings_router(server) -> APIRouter:
             if check:
                 return JSONResponse({"warnings": warnings, **({"impacts": impacts} if impacts else {})})
 
-            def mutate(settings: dict) -> None:
-                raw_conns, revs = _llm_section(settings)
-                cur = rules.load_saved_llm(settings.get("llm"))
-                cur_entry = next((c for c in cur.connections if c["id"] == conn_id), None)
-                idx = _raw_index(raw_conns, conn_id)
-                if idx < 0:
-                    raise _ApiError("接続が見つかりません。", 404)
-                exp = cur_entry["revision"] if cur_entry else 0
-                if req_rev != exp:
-                    raise _ApiError(_STALE, 409)
+            def transform(raw_conns, idx, _entry, hw, revs):
                 raw_conns.pop(idx)
-                revs[conn_id] = max(int(revs.get(conn_id, 0) or 0), int(cur.revisions.get(conn_id, 0) or 0), exp)
-                settings["llm"] = {"connections": raw_conns, "revisions": revs}
+                revs[conn_id] = hw
 
-            _, failed = _apply(server, mutate, "削除に失敗しました。")
+            _, failed = _apply(server, _mutate_existing(conn_id, req_rev, transform, allow_unreadable=True), "削除に失敗しました。")
             if failed is not None:
                 return failed
             server._audit("llm_connection_delete", server._client_ip(request), f"id={conn_id}")
@@ -313,11 +309,10 @@ def llm_settings_router(server) -> APIRouter:
         except _ApiError as exc:
             return _err(exc.message, exc.status)
         op_by_id = op_map()
-        loaded = rules.load_saved_llm(server._load_settings().get("llm"))
-        source = next((c for c in loaded.connections if c["id"] == conn_id), None)
+        loaded, source, missing = _pre_check_existing(conn_id, op_by_id)
         with output_masks.values_scope(rules.saved_secrets_of(source) if source else ()):
-            if source is None:
-                return _err("環境変数または設定ファイルの接続は複製できません。", 409) if conn_id in op_by_id else _err("接続が見つかりません。", 404)
+            if missing is not None:
+                return missing
             try:
                 rules._reject_env_and_unknown_keys(body, rules.DUPLICATE_INPUT_KEYS)
                 new_id = rules.validate_connection_id(body.get("id"))
@@ -336,13 +331,11 @@ def llm_settings_router(server) -> APIRouter:
             if len(loaded.raw_entries) >= rules.MAX_CONNECTIONS:
                 return _err(f"保存できる接続は最大 {rules.MAX_CONNECTIONS} 件までです。", 400)
             dup_payload = {
-                "id": new_id, "name": body.get("name", source["name"]), "provider": source["provider"],
-                "base_url": target_url, "model": source["model"], "enabled": source["enabled"],
-                "auth": dict(source["auth"]), "headers": dict(source["headers"]) if copy_secret else {},
-                "api_key": source["api_key"] if copy_secret else "", "allow": list(source["allow"]),
-                "allow_private": source["allow_private"], "tls_verify": source["tls_verify"],
-                "timeout": source["timeout"], "max_retries": source["max_retries"],
-                "max_output": source["max_output"], "concurrency": source["concurrency"],
+                **{k: source[k] for k in ("provider", "model", "enabled", "allow_private", "tls_verify", "timeout", "max_retries", "max_output", "concurrency")},
+                "id": new_id, "name": body.get("name", source["name"]), "base_url": target_url,
+                "auth": dict(source["auth"]), "allow": list(source["allow"]),
+                "headers": dict(source["headers"]) if copy_secret else {},
+                "api_key": source["api_key"] if copy_secret else "",
             }
             try:
                 preview = rules.build_saved_connection(dup_payload, high_water_revision=loaded.revisions.get(new_id, 0))
@@ -352,7 +345,7 @@ def llm_settings_router(server) -> APIRouter:
                                  copy_secret=copy_secret, has_secret=bool(source["api_key"] or source["headers"]))
             if check:
                 return JSONResponse({"warnings": warnings})
-            created, failed = _apply(server, _insert_mutator(new_id, dup_payload, op_by_id), "複製に失敗しました。")
+            created, failed = _apply(server, _insert(new_id, dup_payload, op_by_id), "複製に失敗しました。")
             if failed is not None:
                 return failed
             server._audit("llm_connection_duplicate", server._client_ip(request), f"id={new_id}")
@@ -368,11 +361,10 @@ def llm_settings_router(server) -> APIRouter:
         except _ApiError as exc:
             return _err(exc.message, exc.status)
         op_by_id = op_map()
-        loaded = rules.load_saved_llm(server._load_settings().get("llm"))
-        existing = next((c for c in loaded.connections if c["id"] == conn_id), None)
+        _loaded, existing, missing = _pre_check_existing(conn_id, op_by_id)
         with output_masks.values_scope(rules.saved_secrets_of(existing) if existing else ()):
-            if existing is None:
-                return _err("環境変数または設定ファイルの接続は読み取り専用のため変更できません。", 409) if conn_id in op_by_id else _err("接続が見つかりません。", 404)
+            if missing is not None:
+                return missing
             try:
                 req_rev = _parse_revision(body.get("revision") if body.get("revision") is not None else request.query_params.get("revision"))
             except _ApiError as exc:
@@ -380,28 +372,14 @@ def llm_settings_router(server) -> APIRouter:
             if req_rev != existing["revision"]:
                 return _err(_STALE, 409)
 
-            def mutate(settings: dict) -> dict:
-                raw_conns, revs = _llm_section(settings)
-                cur = rules.load_saved_llm(settings.get("llm"))
-                cur_entry = next((c for c in cur.connections if c["id"] == conn_id), None)
-                idx = _raw_index(raw_conns, conn_id)
-                if cur_entry is None or idx < 0:
-                    raise _ApiError("接続が見つかりません。", 404)
-                if req_rev != cur_entry["revision"]:
-                    raise _ApiError(_STALE, 409)
-                updated = dict(cur_entry)
-                had_key = bool(updated.get("api_key"))
-                updated["api_key"] = ""
-                updated["api_key_destination"] = rules.canonical_origin(updated["base_url"]) if updated.get("headers") else ""
-                hw = max(int(revs.get(conn_id, 0) or 0), int(cur.revisions.get(conn_id, 0) or 0), cur_entry["revision"])
-                if had_key or updated["api_key_destination"] != cur_entry.get("api_key_destination"):
-                    updated["revision"] = hw + 1
-                raw_conns[idx] = updated
-                revs[conn_id] = max(hw, updated["revision"])
-                settings["llm"] = {"connections": raw_conns, "revisions": revs}
-                return updated
+            def transform(raw_conns, idx, entry, hw, revs):
+                upd = {**entry, "api_key": "", "api_key_destination": rules.canonical_origin(entry["base_url"]) if entry.get("headers") else ""}
+                if entry.get("api_key") or upd["api_key_destination"] != entry.get("api_key_destination"):
+                    upd["revision"] = hw + 1
+                raw_conns[idx], revs[conn_id] = upd, max(hw, upd["revision"])
+                return upd
 
-            updated, failed = _apply(server, mutate, "秘密の削除に失敗しました。")
+            updated, failed = _apply(server, _mutate_existing(conn_id, req_rev, transform), "秘密の削除に失敗しました。")
             if failed is not None:
                 return failed
             server._audit("llm_connection_secret_delete", server._client_ip(request), f"id={conn_id}")

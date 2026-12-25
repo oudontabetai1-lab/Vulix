@@ -126,37 +126,18 @@ class RuntimeSecretStore:
         with self._lock:
             return f"<RuntimeSecretStore entries={len(self._entries)}>"
 
-    def __getstate__(self):
+    def _no_serialize(self, *_args):
         raise TypeError("RuntimeSecretStore cannot be serialized")
 
-    def __reduce__(self):
-        raise TypeError("RuntimeSecretStore cannot be serialized")
+    __getstate__ = __reduce__ = __reduce_ex__ = _no_serialize
 
-    def __reduce_ex__(self, protocol):
-        raise TypeError("RuntimeSecretStore cannot be serialized")
-
-    def register(
-        self,
-        connection_id: str,
-        revision: int,
-        *,
-        api_key: str = "",
-        api_key_destination: str = "",
-        auth_type: str = "none",
-        auth_header: str = "",
-        headers: Mapping[str, str] | None = None,
-    ) -> tuple[str, int]:
+    def register(self, connection_id: str, revision: int, *, api_key: str = "", api_key_destination: str = "",
+                 auth_type: str = "none", auth_header: str = "", headers: Mapping[str, str] | None = None) -> tuple[str, int]:
         from . import llm_settings
 
         dest = llm_settings.canonical_origin(api_key_destination) if api_key_destination else ""
         hdrs = tuple((str(k), str(v)) for k, v in (headers or {}).items() if str(k) and str(v))
-        entry = _SecretEntry(
-            api_key=str(api_key or ""),
-            api_key_destination=dest,
-            auth_type=str(auth_type or "none"),
-            auth_header=str(auth_header or ""),
-            headers=hdrs,
-        )
+        entry = _SecretEntry(str(api_key or ""), dest, str(auth_type or "none"), str(auth_header or ""), hdrs)
         key = (str(connection_id), int(revision))
         with self._lock:
             self._entries[key] = entry
@@ -171,12 +152,9 @@ class RuntimeSecretStore:
                 continue
             auth = conn.get("auth") if isinstance(conn.get("auth"), Mapping) else {}
             store.register(
-                str(conn.get("id") or ""),
-                int(conn.get("revision") or 0),
-                api_key=str(conn.get("api_key") or ""),
-                api_key_destination=str(conn.get("api_key_destination") or ""),
-                auth_type=str(auth.get("type") or "none"),
-                auth_header=str(auth.get("header") or ""),
+                str(conn.get("id") or ""), int(conn.get("revision") or 0),
+                api_key=str(conn.get("api_key") or ""), api_key_destination=str(conn.get("api_key_destination") or ""),
+                auth_type=str(auth.get("type") or "none"), auth_header=str(auth.get("header") or ""),
                 headers=conn.get("headers") if isinstance(conn.get("headers"), Mapping) else None,
             )
         return store
@@ -185,61 +163,48 @@ class RuntimeSecretStore:
         with self._lock:
             return (str(connection_id), int(revision)) in self._entries
 
-    def get_secrets(self, connection_id: str, revision: int) -> tuple[str, ...]:
+    def _entry(self, connection_id: str, revision: int) -> _SecretEntry | None:
         with self._lock:
-            entry = self._entries.get((str(connection_id), int(revision)))
+            return self._entries.get((str(connection_id), int(revision)))
+
+    def get_secrets(self, connection_id: str, revision: int) -> tuple[str, ...]:
+        entry = self._entry(connection_id, revision)
         if entry is None:
             return ()
-        vals = [entry.api_key] if entry.api_key else []
-        vals.extend(v for _k, v in entry.headers if v)
-        return tuple(vals)
+        return tuple(([entry.api_key] if entry.api_key else []) + [v for _k, v in entry.headers if v])
 
     def get_header_secrets(self, connection_id: str, revision: int) -> tuple[tuple[str, str], ...]:
-        with self._lock:
-            entry = self._entries.get((str(connection_id), int(revision)))
+        entry = self._entry(connection_id, revision)
         if entry is None:
             return ()
         pairs: list[tuple[str, str]] = []
-        if entry.api_key:
-            if entry.auth_type == "bearer":
-                pairs.append(("authorization", f"Bearer {entry.api_key}"))
-            elif entry.auth_type == "header" and entry.auth_header:
-                pairs.append((entry.auth_header.lower(), entry.api_key))
-        for name, value in entry.headers:
-            pairs.append((name.lower(), value))
+        if entry.api_key and entry.auth_type == "bearer":
+            pairs.append(("authorization", f"Bearer {entry.api_key}"))
+        elif entry.api_key and entry.auth_type == "header" and entry.auth_header:
+            pairs.append((entry.auth_header.lower(), entry.api_key))
+        pairs.extend((name.lower(), value) for name, value in entry.headers)
         return tuple(pairs)
 
     def auth_headers_for(self, connection_id: str, revision: int, target_url: str) -> dict[str, str]:
         """送り先の origin が ``api_key_destination`` と完全一致するときだけ認証・追加ヘッダを返す。"""
         from . import llm_settings
 
-        with self._lock:
-            entry = self._entries.get((str(connection_id), int(revision)))
-        if entry is None:
-            return {}
-        if not entry.api_key and not entry.headers:
+        entry = self._entry(connection_id, revision)
+        if entry is None or (not entry.api_key and not entry.headers):
             return {}
         if not entry.api_key_destination or not llm_settings.same_origin(target_url, entry.api_key_destination):
             raise LLMDenied("destination_mismatch")
-        out: dict[str, str] = {}
-        if entry.api_key:
-            if entry.auth_type == "bearer":
-                out["Authorization"] = f"Bearer {entry.api_key}"
-            elif entry.auth_type == "header" and entry.auth_header:
-                out[entry.auth_header] = entry.api_key
-        for name, value in entry.headers:
-            out[name] = value
+        out = dict(entry.headers)
+        if entry.api_key and entry.auth_type == "bearer":
+            out["Authorization"] = f"Bearer {entry.api_key}"
+        elif entry.api_key and entry.auth_type == "header" and entry.auth_header:
+            out[entry.auth_header] = entry.api_key
         return out
 
     def all_secret_values(self) -> tuple[str, ...]:
         with self._lock:
             entries = list(self._entries.values())
-        vals: list[str] = []
-        for entry in entries:
-            if entry.api_key:
-                vals.append(entry.api_key)
-            vals.extend(v for _k, v in entry.headers if v)
-        return tuple(vals)
+        return tuple(v for e in entries for v in (([e.api_key] if e.api_key else []) + [hv for _k, hv in e.headers if hv]))
 
     def clear(self) -> None:
         with self._lock:
@@ -337,45 +302,21 @@ def spec_for(provider: str, *, connection_id: str = "default", openai_base_url: 
 
 def spec_for_saved(conn: Any, secret_store: RuntimeSecretStore) -> ConnectionSpec:
     """画面で保存した接続から ``ConnectionSpec(saved=True)`` を作る（env は参照しない）。"""
-    if isinstance(conn, Mapping):
-        conn_id = str(conn["id"])
-        provider = llm_endpoint.canonical_provider(str(conn["provider"]))
-        base_url = str(conn["base_url"])
-        revision = int(conn["revision"])
-        auth = conn.get("auth") if isinstance(conn.get("auth"), Mapping) else {}
-        auth_type = str(auth.get("type") or "none")
-        auth_header = str(auth.get("header") or "").lower()
-        extra_names = tuple(sorted(str(k).lower() for k in (conn.get("headers") or {})))
-        allowed_ops = tuple(conn.get("allow") or ())
-        tls_verify = bool(conn.get("tls_verify", True))
-        timeout = conn.get("timeout")
-        api_key_dest = str(conn.get("api_key_destination") or "")
-    else:
-        conn_id = str(conn.id)
-        provider = llm_endpoint.canonical_provider(str(conn.provider))
-        base_url = str(conn.base_url)
-        revision = int(conn.revision)
-        auth_type = str(conn.auth_type or "none")
-        auth_header = str(conn.auth_header or "").lower()
-        extra_names = tuple(sorted(str(k).lower() for k in (conn.header_names or ())))
-        allowed_ops = tuple(conn.allowed_ops) if conn.allowed_ops is not None else ()
-        tls_verify = bool(conn.tls_verify)
-        timeout = conn.timeout
-        api_key_dest = str(conn.api_key_destination or "")
+    is_map = isinstance(conn, Mapping)
+    get = conn.get if is_map else lambda k, d=None: getattr(conn, k, d)
+    conn_id, revision = str(get("id")), int(get("revision"))
+    auth = get("auth") if (is_map and isinstance(get("auth"), Mapping)) else {}
+    auth_type = str(auth.get("type") if is_map else get("auth_type") or "none")
+    auth_header = str((auth.get("header") if is_map else get("auth_header")) or "").lower()
+    extra = (get("headers") or {}).keys() if is_map else (get("header_names") or ())
+    ops = get("allow") if is_map else get("allowed_ops")
     return ConnectionSpec(
-        connection_id=conn_id,
-        provider=provider,
-        base_url=base_url,
-        secrets=secret_store.get_secrets(conn_id, revision),
-        allowed_ops=allowed_ops,
-        tls_verify=tls_verify,
-        timeout=timeout,
-        saved=True,
-        revision=revision,
-        auth_type=auth_type,
-        auth_header=auth_header,
-        extra_header_names=extra_names,
-        api_key_destination=api_key_dest,
+        connection_id=conn_id, provider=llm_endpoint.canonical_provider(str(get("provider"))),
+        base_url=str(get("base_url")), secrets=secret_store.get_secrets(conn_id, revision),
+        allowed_ops=tuple(ops or ()), tls_verify=bool(get("tls_verify", True)), timeout=get("timeout"),
+        saved=True, revision=revision, auth_type=auth_type, auth_header=auth_header,
+        extra_header_names=tuple(sorted(str(k).lower() for k in extra)),
+        api_key_destination=str(get("api_key_destination") or ""),
         header_secrets=secret_store.get_header_secrets(conn_id, revision),
     )
 

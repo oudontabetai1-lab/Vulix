@@ -105,4 +105,5 @@ tests/test_server_settings_api.py # saved server settings: precedence, fixed lim
 tests/test_ui_app_server_settings_e2e.py # server settings card: confirm, fixed values, no secret echo (headless, loopback only, no scan)
 tests/test_llm_gate.py # LLM send boundary: pure checks, MockTransport and loopback mock only, static source checks; no browser, external network or scan
 tests/test_llm_golden.py # LLM request shape against recorded golden files (transport replaced, no socket to providers); no browser or scan
+tests/test_llm_saved_connections.py # saved LLM connections: validation, secret non-leakage, origin binding, concurrent atomic updates, and unwired boundary (MockTransport/TestClient only; no browser, network or scan)
 tests/test_large_data_views.py # traffic pagination/search bounds, redacted search non-leak, audit allowlist AST/unit checks, 1k/10k headless E2E, diff dialog, and findings sync (loopback only, no scan)
