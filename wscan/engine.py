@@ -4116,8 +4116,24 @@ class ScanEngine:
             before_status=401, after_status=status, after_body=body)
         return True if proof == "verified" else None
 
-    def _filter_handoff_cookies(self, cookies: list) -> list:
-        """Scope-filter Phase 1 handoff cookies to in-scope origins/hosts only."""
+    @staticmethod
+    def _format_seed_load_error(label: str, exc: BaseException) -> str:
+        """シード読込失敗の安全な理由文（例外の型名と、あれば行・列のみ。本文やパスは含めない）。"""
+        loc = ""
+        for err in (exc, getattr(exc, "__cause__", None)):
+            if err is None:
+                continue
+            mark = getattr(err, "problem_mark", None)
+            if mark is not None and isinstance(getattr(mark, "line", None), int) and isinstance(getattr(mark, "column", None), int):
+                loc = f" (line {mark.line + 1}, col {mark.column + 1})"
+                break
+            if isinstance(getattr(err, "lineno", None), int) and isinstance(getattr(err, "colno", None), int):
+                loc = f" (line {err.lineno}, col {err.colno})"
+                break
+        return f"{label}読み込み失敗: {type(exc).__name__}{loc}"
+
+    def _allowed_seed_hosts(self) -> set[str]:
+        """対象範囲（target_url / target_urls / access_urls）の正規化ホスト集合を返す。"""
         from urllib.parse import urlsplit
         from . import url_scope
         allowed_hosts = set()
@@ -4125,6 +4141,12 @@ class ScanEngine:
             h = urlsplit(u).hostname
             if h:
                 allowed_hosts.add(url_scope.idna_host(h))
+        return allowed_hosts
+
+    def _filter_handoff_cookies(self, cookies: list) -> list:
+        """Scope-filter Phase 1 handoff cookies to in-scope origins/hosts only."""
+        from . import url_scope
+        allowed_hosts = self._allowed_seed_hosts()
 
         in_scope = []
         for c in (cookies or []):
@@ -5101,36 +5123,62 @@ class ScanEngine:
                     f"ログインページをクロールキューに追加: {login_seed}"
                 )
 
-        # O: HAR ファイルインポート — URL シードと Cookie を注入
+        # O: HAR ファイルインポート — 対象範囲内の URL・Cookie・認証ヘッダだけを取り込む
         if self.har_path:
             try:
-                from wscan.har_importer import HarImporter
-                har_seed = HarImporter().load(self.har_path)
-                console.print(
-                    f"  [dim cyan][O-HAR][/dim cyan] {len(har_seed.urls)} URL, "
-                    f"{len(har_seed.cookies)} Cookie を読み込みました: {self.har_path}"
+                from wscan.har_importer import (
+                    HarImporter,
+                    filter_har_seed_for_scope,
+                    seed_origin_set,
                 )
-                for _hurl in har_seed.urls:
-                    if (
-                        _hurl not in self.visited_urls
-                        and self._is_access_allowed_url(_hurl)
-                        and not self._is_url_excluded(_hurl)
-                    ):
+                har_seed = HarImporter().load(self.har_path)
+                attack_origins = seed_origin_set([self.target_url, *self.target_urls])
+                access_origins = seed_origin_set([self.target_url, *self.target_urls, *self.access_urls])
+                filtered_har = filter_har_seed_for_scope(
+                    har_seed,
+                    is_url_allowed=lambda u: self._is_access_allowed_url(u) and not self._is_url_excluded(u),
+                    attack_origins=attack_origins,
+                    access_origins=access_origins,
+                    allowed_hosts=self._allowed_seed_hosts(),
+                    has_existing_header=self.header_manager.has,
+                )
+                console.print(
+                    f"  [dim cyan][O-HAR][/dim cyan] {len(filtered_har.urls)} URL, "
+                    f"{len(filtered_har.cookies)} Cookie, {len(filtered_har.headers)} ヘッダを取り込みました"
+                )
+                if any((filtered_har.dropped_urls, filtered_har.dropped_cookies, filtered_har.dropped_headers)):
+                    msg = (
+                        f"HAR 取り込みで対象範囲外を除外しました（理由: 対象範囲外/除外設定）: "
+                        f"URL {filtered_har.dropped_urls} 件, Cookie {filtered_har.dropped_cookies} 件, "
+                        f"ヘッダ {filtered_har.dropped_headers} 件"
+                    )
+                    console.print(f"  [yellow][O-HAR] {msg}[/yellow]")
+                    if self.monitor:
+                        await self.monitor.emit_status(msg, "warning")
+                # 利用者指定のヘッダがある場合は未認証ではないので、採れた扱いにする。
+                if (filtered_har.had_input_cookies or filtered_har.had_input_headers) and not (
+                    filtered_har.cookies
+                    or filtered_har.headers
+                    or filtered_har.skipped_existing_headers
+                ):
+                    self.wave_errors.append(
+                        f"HAR 取り込みで資格情報がすべて除外されました（理由: 対象範囲外/出どころ不一致）: "
+                        f"Cookie 除外 {filtered_har.dropped_cookies} 件, ヘッダ 除外 {filtered_har.dropped_headers} 件"
+                    )
+                for _hurl in filtered_har.urls:
+                    if _hurl not in self.visited_urls:
                         self.visited_urls.add(_hurl)
                         queue.append((_hurl, 0, self.target_url))
-                if har_seed.cookies:
-                    await self.browser.page.context.add_cookies(har_seed.cookies)
-                # Pick up Authorization / X-API-Key headers captured in the HAR
-                # so the scanner sends them on every subsequent request.
-                if getattr(har_seed, "headers", None):
-                    har_hdrs = {
-                        k: v for k, v in har_seed.headers.items()
-                        if k.lower() not in ("cookie", "content-length", "host")
-                    }
-                    if har_hdrs:
-                        await self.header_manager.update(har_hdrs)
+                if filtered_har.cookies:
+                    await self.browser.page.context.add_cookies(filtered_har.cookies)
+                if filtered_har.headers:
+                    await self.header_manager.update(filtered_har.headers)
             except Exception as _har_err:
-                console.print(f"  [yellow][O-HAR] HAR 読み込み失敗: {_har_err}[/yellow]")
+                reason = self._format_seed_load_error("HAR ", _har_err)
+                console.print(f"  [yellow][O-HAR] {reason}[/yellow]")
+                self.wave_errors.append(reason)
+                if self.monitor:
+                    await self.monitor.emit_status(reason, "warning")
 
         # 手動巡回インポート — 操作者が実際に辿った画面をクロールシードにする
         if self.manual_crawl_path:
@@ -5186,49 +5234,64 @@ class ScanEngine:
                 if manual_seed.cookies:
                     await self.browser.page.context.add_cookies(manual_seed.cookies)
             except Exception as _manual_err:
-                console.print(f"  [yellow][Manual Crawl] 読み込み失敗: {_manual_err}[/yellow]")
+                reason = self._format_seed_load_error("手動巡回", _manual_err)
+                console.print(f"  [yellow][Manual Crawl] {reason}[/yellow]")
+                self.wave_errors.append(reason)
+                if self.monitor:
+                    await self.monitor.emit_status(reason, "warning")
 
-        # API ファースト検査 — OpenAPI/Swagger/Postman スペックからエンドポイント・
-        # 共通ヘッダ・JSON 操作（mass_assignment 等が使う）をシードする。
+        # API ファースト検査 — OpenAPI/Swagger/Postman スペックから対象範囲内の
+        # エンドポイント・共通ヘッダ・JSON 操作（mass_assignment 等が使う）をシードする。
         if self.api_spec_path:
             try:
-                from wscan.api_spec_importer import ApiSpecImporter
+                from wscan.api_spec_importer import ApiSpecImporter, filter_api_seed_for_scope
+                from wscan.har_importer import seed_origin_set
                 api_seed = ApiSpecImporter().load(self.api_spec_path, self.target_url)
-                console.print(
-                    f"  [dim cyan][API][/dim cyan] {len(api_seed.urls)} URL, "
-                    f"{len(api_seed.requests)} JSON 操作を読み込みました: {self.api_spec_path}"
+                attack_origins = seed_origin_set([self.target_url, *self.target_urls])
+                filtered_api = filter_api_seed_for_scope(
+                    api_seed,
+                    is_access_allowed=lambda u: self._is_access_allowed_url(u) and not self._is_url_excluded(u),
+                    is_attack_allowed=lambda u: self._is_attack_target_url(u) and not self._is_url_excluded(u),
+                    attack_origins=attack_origins,
+                    has_existing_header=self.header_manager.has,
                 )
-                for _aurl in api_seed.urls:
-                    if (
-                        _aurl not in self.visited_urls
-                        and self._is_access_allowed_url(_aurl)
-                        and not self._is_url_excluded(_aurl)
-                    ):
+                console.print(
+                    f"  [dim cyan][API][/dim cyan] {len(filtered_api.urls)} URL, "
+                    f"{len(filtered_api.requests)} JSON 操作を取り込みました"
+                )
+                if any((filtered_api.dropped_urls, filtered_api.dropped_requests,
+                        filtered_api.dropped_headers)):
+                    msg = (
+                        f"API 仕様取り込みで対象範囲外を除外しました（理由: 対象範囲外/除外設定）: "
+                        f"URL {filtered_api.dropped_urls} 件, JSON 操作 {filtered_api.dropped_requests} 件, "
+                        f"ヘッダ {filtered_api.dropped_headers} 件"
+                    )
+                    console.print(f"  [yellow][API] {msg}[/yellow]")
+                    if self.monitor:
+                        await self.monitor.emit_status(msg, "warning")
+                if (
+                    filtered_api.had_input_headers
+                    and not filtered_api.headers
+                    and filtered_api.skipped_existing_headers == 0
+                ):
+                    self.wave_errors.append(
+                        f"API 仕様取り込みで認証ヘッダがすべて除外されました（理由: 対象範囲外/出どころ不一致）: "
+                        f"ヘッダ 除外 {filtered_api.dropped_headers} 件"
+                    )
+                for _aurl in filtered_api.urls:
+                    if _aurl not in self.visited_urls:
                         self.visited_urls.add(_aurl)
                         queue.append((_aurl, 0, self.target_url))
-                # JSON ボディ操作はスコープ内のものだけ mass_assignment へ渡す
-                api_requests = [
-                    r for r in api_seed.requests
-                    if self._is_attack_target_url(r.url) and not self._is_url_excluded(r.url)
-                ]
-                self.api_seed_requests.extend(api_requests)
-                # スペック由来 URL（GET 含む全操作）を記録（graphql の具体 URL probe ゲート用）
-                self.api_seed_urls.update(
-                    {u for u in (api_seed.urls or []) if not self._is_url_excluded(u)}
-                    | {r.url for r in api_requests}
-                )
-                if getattr(api_seed, "headers", None):
-                    # 利用者が --header で明示した値は seed（スペックの default/example、
-                    # 例えば API キーのプレースホルダ）で上書きしない。has() で既存を尊重。
-                    api_hdrs = {
-                        k: v for k, v in api_seed.headers.items()
-                        if k.lower() not in ("cookie", "content-length", "host")
-                        and not self.header_manager.has(k)
-                    }
-                    if api_hdrs:
-                        await self.header_manager.update(api_hdrs)
+                self.api_seed_requests.extend(filtered_api.requests)
+                self.api_seed_urls.update(filtered_api.api_seed_urls)
+                if filtered_api.headers:
+                    await self.header_manager.update(filtered_api.headers)
             except Exception as _api_err:
-                console.print(f"  [yellow][API] スペック読み込み失敗: {_api_err}[/yellow]")
+                reason = self._format_seed_load_error("API 仕様", _api_err)
+                console.print(f"  [yellow][API] {reason}[/yellow]")
+                self.wave_errors.append(reason)
+                if self.monitor:
+                    await self.monitor.emit_status(reason, "warning")
 
         # Proxy エクスポート（OWASP ZAP / Burp Suite）取り込み — エンドポイント・共通ヘッダ・
         # JSON 操作（mass_assignment 等が使う）をシードする。
@@ -5278,9 +5341,9 @@ class ScanEngine:
                     if proxy_hdrs:
                         await self.header_manager.update(proxy_hdrs)
             except Exception as _proxy_err:
-                msg = f"Proxy エクスポート読み込み失敗: {_proxy_err}"
+                msg = self._format_seed_load_error("Proxy エクスポート", _proxy_err)
                 console.print(f"  [yellow][Proxy Export] {msg}[/yellow]")
-                self._record_scan_note(f"proxy_export_error:{type(_proxy_err).__name__}:{_proxy_err}")
+                self._record_scan_note(f"proxy_export_error:{type(_proxy_err).__name__}:load_failed")
                 if self.monitor:
                     await self.monitor.emit_status(f"⚠️ {msg}", "warning")
 

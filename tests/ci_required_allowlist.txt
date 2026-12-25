@@ -135,3 +135,4 @@ tests/test_adaptive_resume_dedup.py # resume of an interrupted adaptive scan sen
 tests/test_ui_ops_history_logout.py # /app history delete, SARIF/JSON export, POST /logout CSRF, schedule/prune feedback, settings delete confirmations, and retention env_locked (TestClient and UIHarness loopback only, no scan)
 tests/test_llm_params_loopback.py # 4-provider parameter mapping and 400 handling on the real send path; transport replaced, no socket, no openai
 tests/test_llm_review_fixes.py # role layering, secret masking, cache, capability input and resume regressions; transport replaced and TestClient only
+tests/test_ui_ops_upload_totp.py # /app file upload widget, relative upload path, HAR/API spec wiring & scope filtering, external $ref rejection, and TOTP QR preview (TestClient and UIHarness loopback only, no scan)
