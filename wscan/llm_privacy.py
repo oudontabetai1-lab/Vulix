@@ -982,11 +982,17 @@ def prepare_llm_egress(
     provider = llm_endpoint.canonical_provider(
         provider_override if provider_override is not None else getattr(pg, "provider", "none")
     )
-    endpoint = resolve_provider_endpoint(
-        provider,
-        openai_base_url=str(getattr(pg, "openai_base_url", "") or ""),
-        ollama_url=str(getattr(pg, "ollama_url", "http://localhost:11434") or ""),
-    )
+    _active_conn = getattr(pg, "active_connection", lambda: None)()
+    if (_active_conn is not None and getattr(_active_conn, "saved", False)
+            and provider in ("claude", "gemini") and getattr(_active_conn, "base_url", "")):
+        _b = str(_active_conn.base_url).rstrip("/")
+        endpoint = f"{_b}/v1/messages" if provider == "claude" else f"{_b}/v1beta/models"
+    else:
+        endpoint = resolve_provider_endpoint(
+            provider,
+            openai_base_url=str(getattr(pg, "openai_base_url", "") or ""),
+            ollama_url=str(getattr(pg, "ollama_url", "http://localhost:11434") or ""),
+        )
     policy = policy_from_pg(pg)
     policy_decision = evaluate_egress_policy(policy, provider=provider, endpoint=endpoint)
     categories = tuple(dict.fromkeys(str(c) for c in source_categories if str(c).strip())) or ("prompt",)

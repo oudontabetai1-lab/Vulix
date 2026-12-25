@@ -573,6 +573,7 @@ class MonitorServer:
         self.crawl_review_action: dict = {}
         # LLM config for auto-config HTTP endpoint (set by main.py after init)
         self.llm_cfg: dict = {}
+        self.llm_provider_explicit = False  # llm_cfg の provider が検査の要求で選ばれたもの
         # 設定ファイル（YAML）の生の llm 節。検査の要求では書き換えない（serve が設定）。
         self.llm_yaml_cfg: Optional[dict] = None
         self.default_scan_cfg: dict = {}
@@ -1408,9 +1409,17 @@ class MonitorServer:
             url_err = self._resolve_config_urls(body)[1]
             if url_err:
                 return JSONResponse({"ok": False, "error": url_err, "reason": "redacted_url"}, status_code=400)
-            ctx = self._llm_probe_context(body)
+            try:
+                ctx = self._llm_probe_context(body)
+            except Exception as exc:
+                from wscan.llm_profiles import RequestConnectionError
+                if isinstance(exc, RequestConnectionError):
+                    return JSONResponse({"ok": False, "error": exc.message, "reason": exc.reason_code}, status_code=exc.status)
+                raise
+            if ctx.get("corrupt_blocked"):
+                reason = (ctx.get("unusable_reasons") or ("settings_corrupt",))[0]
+                return JSONResponse({"ok": False, "error": reason, "reason": "settings_corrupt"}, status_code=409)
             provider, endpoint, policy = ctx["provider"], ctx["endpoint"], ctx["policy"]
-            ollama_url = ctx["ollama_url"]
             decision = llm_privacy.evaluate_egress_policy(
                 policy, provider=provider, endpoint=endpoint
             )
@@ -1430,10 +1439,14 @@ class MonitorServer:
                 )
 
             canon = llm_endpoint.canonical_provider(provider)
+            saved_conn = ctx.get("saved_connection")
+            store = ctx.get("secret_store")
             try:
-                async with self._llm_probe_client(ctx, canon) as client:
+                async with self._llm_probe_client(ctx, canon) as (client, spec):
                     if canon == "ollama":
-                        resp = await client.get(endpoint, follow_redirects=False)
+                        headers = (llm_gate.apply_saved_headers(spec, store, endpoint)
+                                   if (saved_conn and store) else {})
+                        resp = await client.get(endpoint, headers=headers, follow_redirects=False)
                         ok = resp.status_code == 200
                         return JSONResponse({
                             "ok": ok,
@@ -1444,8 +1457,15 @@ class MonitorServer:
                     if canon == "openai":
                         # サーバー保存の API キーは設定済み base URL と完全一致する送信先にだけ付ける。
                         headers = {}
-                        if ctx["key_bound"]:
-                            api_key = llm_endpoint.resolve_api_key(provider)
+                        if saved_conn and store:
+                            if saved_conn.auth_type != "none" and not saved_conn.api_key_set:
+                                return JSONResponse({
+                                    "ok": False, "provider": provider,
+                                    "destination": decision.destination, "reason": "missing_api_key",
+                                }, status_code=400)
+                            headers = llm_gate.apply_saved_headers(spec, store, endpoint)
+                        elif ctx["key_bound"] or ctx.get("selected_key") is not None:
+                            api_key = self._llm_probe_key(ctx)
                             if not api_key:
                                 return JSONResponse({
                                     "ok": False, "provider": provider,
@@ -1461,6 +1481,20 @@ class MonitorServer:
                             "status_code": resp.status_code,
                         }, status_code=200 if ok else 502)
                     if canon == "claude":
+                        if saved_conn and store:
+                            if saved_conn.auth_type != "none" and not saved_conn.api_key_set:
+                                return JSONResponse({
+                                    "ok": False, "provider": provider,
+                                    "destination": decision.destination, "reason": "missing_api_key",
+                                }, status_code=400)
+                            headers = llm_gate.apply_saved_headers(
+                                spec, store, endpoint, {"anthropic-version": "2023-06-01"})
+                            resp = await client.get(endpoint, headers=headers, follow_redirects=False)
+                            ok = resp.status_code == 200
+                            return JSONResponse({
+                                "ok": ok, "provider": provider,
+                                "destination": decision.destination, "status_code": resp.status_code,
+                            }, status_code=200 if ok else 502)
                         ok = bool(os.environ.get("ANTHROPIC_API_KEY"))
                         return JSONResponse({
                             "ok": ok,
@@ -1469,6 +1503,13 @@ class MonitorServer:
                             "reason": "api_key_configured" if ok else "missing_api_key",
                         }, status_code=200 if ok else 400)
                     if canon == "gemini":
+                        if saved_conn and store:
+                            ok = saved_conn.auth_type == "none" or saved_conn.api_key_set
+                            return JSONResponse({
+                                "ok": ok, "provider": provider,
+                                "destination": decision.destination,
+                                "reason": "api_key_configured" if ok else "missing_api_key",
+                            }, status_code=200 if ok else 400)
                         ok = bool(os.environ.get("GEMINI_API_KEY"))
                         return JSONResponse({
                             "ok": ok,
@@ -1476,6 +1517,13 @@ class MonitorServer:
                             "destination": decision.destination,
                             "reason": "api_key_configured" if ok else "missing_api_key",
                         }, status_code=200 if ok else 400)
+            except llm_gate.LLMDenied as exc:
+                return JSONResponse({
+                    "ok": False,
+                    "provider": provider,
+                    "destination": decision.destination,
+                    "reason": exc.reason,
+                }, status_code=403)
             except llm_gate.LLMRedirect as exc:
                 return JSONResponse({
                     "ok": False,
@@ -1506,9 +1554,17 @@ class MonitorServer:
             url_err = self._resolve_config_urls(body)[1]
             if url_err:
                 return JSONResponse({"ok": False, "error": url_err, "reason": "redacted_url"}, status_code=400)
-            ctx = self._llm_probe_context(body)
+            try:
+                ctx = self._llm_probe_context(body)
+            except Exception as exc:
+                from wscan.llm_profiles import RequestConnectionError
+                if isinstance(exc, RequestConnectionError):
+                    return JSONResponse({"ok": False, "models": [], "error": exc.message, "reason": exc.reason_code}, status_code=exc.status)
+                raise
+            if ctx.get("corrupt_blocked"):
+                reason = (ctx.get("unusable_reasons") or ("settings_corrupt",))[0]
+                return JSONResponse({"ok": False, "models": [], "error": reason, "reason": "settings_corrupt"}, status_code=409)
             provider, endpoint, policy = ctx["provider"], ctx["endpoint"], ctx["policy"]
-            ollama_url = ctx["ollama_url"]
             decision = llm_privacy.evaluate_egress_policy(
                 policy, provider=provider, endpoint=endpoint
             )
@@ -1525,10 +1581,14 @@ class MonitorServer:
                 }, status_code=403)
 
             canon = llm_endpoint.canonical_provider(provider)
+            saved_conn = ctx.get("saved_connection")
+            store = ctx.get("secret_store")
             try:
-                async with self._llm_probe_client(ctx, canon) as client:
+                async with self._llm_probe_client(ctx, canon) as (client, spec):
                     if canon == "ollama":
-                        resp = await client.get(endpoint, follow_redirects=False)
+                        headers = (llm_gate.apply_saved_headers(spec, store, endpoint)
+                                   if (saved_conn and store) else {})
+                        resp = await client.get(endpoint, headers=headers, follow_redirects=False)
                         if resp.status_code != 200:
                             return JSONResponse({"ok": False, "models": [], "status_code": resp.status_code}, status_code=502)
                         data = resp.json()
@@ -1537,11 +1597,16 @@ class MonitorServer:
                             for m in (data.get("models") or [])
                             if isinstance(m, dict) and m.get("name")
                         ]
+                        models = apply_url_masks(models, output_masks.current_rules())
                         return JSONResponse({"ok": True, "models": models, "destination": decision.destination})
                     if canon == "openai":
                         headers = {}
-                        if ctx["key_bound"]:
-                            api_key = llm_endpoint.resolve_api_key(provider)
+                        if saved_conn and store:
+                            if saved_conn.auth_type != "none" and not saved_conn.api_key_set:
+                                return JSONResponse({"ok": False, "models": [], "reason": "missing_api_key"}, status_code=400)
+                            headers = llm_gate.apply_saved_headers(spec, store, endpoint)
+                        elif ctx["key_bound"] or ctx.get("selected_key") is not None:
+                            api_key = self._llm_probe_key(ctx)
                             if not api_key:
                                 return JSONResponse({"ok": False, "models": [], "reason": "missing_api_key"}, status_code=400)
                             headers["Authorization"] = f"Bearer {api_key}"
@@ -1554,7 +1619,10 @@ class MonitorServer:
                             for m in (data.get("data") or [])
                             if isinstance(m, dict) and m.get("id")
                         ]
+                        models = apply_url_masks(models, output_masks.current_rules())
                         return JSONResponse({"ok": True, "models": models, "destination": decision.destination})
+            except llm_gate.LLMDenied as exc:
+                return JSONResponse({"ok": False, "models": [], "reason": exc.reason}, status_code=403)
             except llm_gate.LLMRedirect as exc:
                 return JSONResponse(
                     {"ok": False, "models": [], "status_code": exc.status_code}, status_code=502)
@@ -1887,6 +1955,9 @@ class MonitorServer:
                 return JSONResponse({"error": _LOCAL_URL_MESSAGE}, status_code=400)
             if _backslash_before_query(url):
                 return JSONResponse({"error": _BACKSLASH_MESSAGE}, status_code=400)
+            if body.get("llm_connection") not in (None, ""):
+                return JSONResponse({"error": "定期スキャンでは llm_connection を指定できません。",
+                                     "reason_code": "invalid_llm_connection"}, status_code=400)
             sched = self.add_schedule(url, checks, int(body.get("depth", 2) or 2), interval)
             self._audit("schedule_add", self._client_ip(request), f"{url} ({interval}h)")
             return JSONResponse({"status": "ok", "schedule": sched})
@@ -2116,17 +2187,24 @@ class MonitorServer:
                 cfg.update({k: v for k, v in resolved.items() if k in (
                     "provider", "ollama_model", "openai_model", "gemini_model", "claude_model",
                     "role_models", "llm_timeout_seconds", "ollama_url", "openai_base_url")})
-            if not cfg or cfg.get("provider", "none") == "none":
-                return JSONResponse(
-                    {"error": "LLMが設定されていません。LLM設定タブでプロバイダーを選択してください。"},
-                    status_code=400,
-                )
+            explicit = isinstance(body_cfg, dict) and any(
+                body_cfg.get(k) for k in ("provider", "openai_base_url", "ollama_url"))
+            saved = self.saved_llm(explicit_default=explicit)
+            not_configured = {"error": "LLMが設定されていません。LLM設定タブでプロバイダーを選択してください。"}
+            if not cfg or (cfg.get("provider", "none") == "none" and saved is None):
+                return JSONResponse(not_configured, status_code=400)
 
             try:
                 from wscan.payload_gen import build_payload_generator_from_cfg
                 from wscan.auto_config import generate_from_description
 
-                gen = build_payload_generator_from_cfg(cfg, allow_none_provider=True)
+                gen = build_payload_generator_from_cfg(cfg, allow_none_provider=True, saved_llm=saved)
+                if getattr(gen.config_snapshot, "corrupt_blocked", False):
+                    reason = (gen.config_snapshot.unusable_reasons or ("settings_corrupt",))[0]
+                    return JSONResponse({"error": reason, "reason": "settings_corrupt"}, status_code=409)
+                if cfg.get("provider", "none") == "none" and (
+                        gen.provider == "none" or not gen.config_snapshot.default_chosen):
+                    return JSONResponse(not_configured, status_code=400)
                 # 環境変数の API キーは、設定ファイルが指す base URL にだけ付ける（接続テストと同じ）。
                 from wscan import llm_endpoint
                 provider = cfg.get("provider")
@@ -2134,7 +2212,13 @@ class MonitorServer:
                 if (gen.openai_api_key
                         and not llm_endpoint.key_destination_allowed(provider, base, server_base, os.environ)):
                     gen.openai_api_key = llm_endpoint.NO_API_KEY
-                result = await generate_from_description(gen, description)
+                with gen.secret_scope():
+                    try:
+                        result = await generate_from_description(gen, description)
+                        # 秘密の表がある間に、LLM が書き返した保存キーを伏せる。
+                        result = apply_url_masks(result, output_masks.current_rules())
+                    finally:
+                        await gen.aclose()
                 if result is None:
                     return JSONResponse(
                         {"error": "LLMが応答しませんでした。APIキーとプロバイダー設定を確認してください。"},
@@ -2159,6 +2243,8 @@ class MonitorServer:
             policy_err = self._llm_policy_error(config)
             if policy_err:
                 return JSONResponse({"error": policy_err}, status_code=403)
+            if conn_err := self._validate_scan_llm_connection(config):
+                return conn_err
             notices = self.withheld_secrets(config)
             return JSONResponse({"warnings": self.scan_warnings(config, ()),
                                  **({"notices": notices} if notices else {})})
@@ -2209,6 +2295,8 @@ class MonitorServer:
             policy_err = self._llm_policy_error(resolved)
             if policy_err:
                 return JSONResponse({"error": policy_err, "reason_code": "llm_policy_locked"}, status_code=403)
+            if conn_err := self._validate_scan_llm_connection(resolved):
+                return conn_err
             try:
                 self.request_paths(config)
             except RequestPathError as exc:
@@ -3901,8 +3989,21 @@ class MonitorServer:
                 store = self._context_chat_stores[base] = ContextChatStore(base)
             return store
 
+    def saved_llm(self, *, explicit_default: bool = False):
+        """保存接続の状態。保存が無ければ None（解決は従来と同じになる）。"""
+        path = self._settings_path()
+        raw = self._load_settings().get("llm") if path.exists() else None
+        # 読み込みが壊れたファイルを退避するので、退避の有無は読んだ後に見る。
+        corrupt = path.with_suffix(".json.corrupt").exists()
+        if raw is None and not corrupt:
+            return None
+        from wscan.llm_profiles import SavedLLM
+
+        yaml_cfg = self.llm_yaml_cfg if self.llm_yaml_cfg is not None else self.llm_cfg
+        return SavedLLM(raw, corrupt, yaml_cfg, explicit_default or self.llm_provider_explicit)
+
     def _build_context_chat_pg(self):
-        """既存の llm_cfg / default_scan_cfg から Advisor 用の PayloadGenerator を構築する。"""
+        """既存の llm_cfg / default_scan_cfg と保存接続から Advisor 用の PayloadGenerator を構築する。"""
         cfg: dict[str, Any] = {}
         if isinstance(self.default_scan_cfg, dict):
             cfg.update(self.default_scan_cfg)
@@ -3910,7 +4011,7 @@ class MonitorServer:
             cfg.update(self.llm_cfg)
         from wscan.payload_gen import build_payload_generator_from_cfg
 
-        return build_payload_generator_from_cfg(cfg, allow_none_provider=False)
+        return build_payload_generator_from_cfg(cfg, allow_none_provider=False, saved_llm=self.saved_llm())
 
     def _get_context_chat_runtime(self):
         """既存の LLMAnalysisRuntime を返す（テスト注入があればそのまま再利用）。"""
@@ -4458,70 +4559,75 @@ class MonitorServer:
         from wscan.oob_email import is_oob_env_set
         return is_oob_env_set()
 
-    def _llm_probe_context(self, body: dict) -> dict:
-        """接続テスト/モデル取得の判定コンテキストを作る（純粋寄り・ネットワークなし）。
+    def _llm_connection_error(self, config: dict) -> Optional[tuple[str, str, int]]:
+        """検査要求の ``llm_connection`` を共有 resolver で事前検証し、不正なら ``(msg, reason_code, status)``。"""
+        if config.get("llm_connection") in (None, ""):
+            return None
+        from wscan.llm_profiles import RequestConnectionError, resolve_request_connection
 
-        ポリシーの正はサーバー側の設定（default_scan_cfg＝config/CLI/serve 既定）。リクエスト本文は
-        ポリシーを**狭める**方向にだけ効く: 送信ポリシーは弱い方、外部許可は双方 True のときだけ、
-        許可エンドポイントはサーバー許可リストとの積集合（サーバー側が空なら本文で制限を追加できる）。
-        サーバー保存の API キーは、設定済み base URL と完全一致する送信先にだけ付ける（key_bound）。
-        """
-        from wscan import llm_endpoint, llm_privacy
-        srv = self.default_scan_cfg or {}
-        body = restore_config_urls(body, srv)
-        rank = {"disabled": 0, "local_only": 1, "external_explicit": 2}
-        srv_mode = str(srv.get("llm_send_policy") or "local_only").strip()
-        mode_rank = rank.get(srv_mode, 0)  # 不正なサーバー設定は disabled（fail closed）
-        if "llm_send_policy" in body:
-            b = str(body.get("llm_send_policy") or "").strip()
-            mode_rank = min(mode_rank, rank.get(b, 0))
-        send_policy = next(k for k, v in rank.items() if v == mode_rank)
-        allow_external = llm_privacy.strict_true(srv.get("allow_external_llm", False))
-        if "allow_external_llm" in body:
-            allow_external = allow_external and llm_privacy.strict_true(body.get("allow_external_llm"))
-        allowed = llm_privacy.normalize_allowed_endpoints(srv.get("allowed_llm_endpoints"))
-        if "allowed_llm_endpoints" in body:
-            requested = llm_privacy.normalize_allowed_endpoints(body.get("allowed_llm_endpoints"))
-            if requested:
-                allowed = (
-                    tuple(e for e in requested if e in allowed) or (llm_privacy.INVALID_ALLOWLIST_SENTINEL,)
-                    if allowed else requested
-                )
-        provider = str(body.get("provider") or "ollama").strip()
-        ollama_url = str(body.get("ollama_url") or "http://localhost:11434").strip()
-        configured_base = str(srv.get("openai_base_url") or "").strip()
-        base_url = str(body.get("openai_base_url") or "").strip() or configured_base
-        is_openai = provider in ("openai", "openai_compatible")
-        resolved_base = llm_endpoint.resolve_instance_base(provider, base_url) if is_openai else ""
-        configured_resolved = llm_endpoint.resolve_instance_base(provider, configured_base) if is_openai else ""
-        # 判定は「実際にリクエストする URL」で行う。
-        canon = llm_endpoint.canonical_provider(provider)
-        endpoint = llm_privacy.resolve_provider_endpoint(
-            provider, openai_base_url=resolved_base, ollama_url=ollama_url)
-        if canon == "ollama":
-            endpoint = f"{ollama_url.rstrip('/')}/api/tags"
-        elif canon == "openai":
-            endpoint = llm_endpoint.models_url(resolved_base)
-        key_bound = bool(is_openai) and (
-            llm_endpoint.models_url(resolved_base) == llm_endpoint.models_url(configured_resolved)
-        )
-        policy = llm_privacy.LLMPrivacyPolicy(
-            send_policy=send_policy, allow_external_llm=allow_external, allowed_endpoints=allowed)
-        return {"provider": provider, "ollama_url": ollama_url, "endpoint": endpoint,
-                "base_url": resolved_base, "policy": policy, "key_bound": key_bound}
+        mode = "agent" if config.get("agent_mode") else ("hybrid" if config.get("hybrid_mode") else "scan")
+        yaml_cfg = self.llm_yaml_cfg if self.llm_yaml_cfg is not None else self.llm_cfg
+        saved_raw = self._load_settings().get("llm")
+        corrupt = self._settings_path().with_suffix(".json.corrupt").exists()
+        try:
+            resolve_request_connection(
+                config, yaml_cfg=yaml_cfg, default_scan_cfg=self.default_scan_cfg,
+                saved_raw=saved_raw, corrupt_backup=corrupt, mode=mode,
+            )
+        except RequestConnectionError as exc:
+            return exc.message, exc.reason_code, exc.status
+        return None
+
+    def _validate_scan_llm_connection(self, config: dict):
+        """検査要求の ``llm_connection`` を共有 resolver で事前検証する。"""
+        err = self._llm_connection_error(config)
+        if err is None:
+            return None
+        msg, reason_code, status = err
+        return JSONResponse({"error": msg, "reason_code": reason_code}, status_code=status)
+
+    def _llm_probe_context(self, body: dict) -> dict:
+        """接続テスト/モデル取得の判定コンテキスト（``resolve_request_connection`` の薄いアダプタ）。"""
+        from wscan.llm_profiles import resolve_request_connection
+
+        yaml_cfg = self.llm_yaml_cfg if self.llm_yaml_cfg is not None else self.llm_cfg
+        saved_raw = self._load_settings().get("llm") if self._settings_path().exists() else None
+        corrupt = self._settings_path().with_suffix(".json.corrupt").exists()
+        return resolve_request_connection(
+            body, yaml_cfg=yaml_cfg, default_scan_cfg=self.default_scan_cfg,
+            saved_raw=saved_raw, corrupt_backup=corrupt, mode="probe",
+        ).to_probe_dict()
+
+    @staticmethod
+    def _llm_probe_key(ctx: dict) -> Optional[str]:
+        """保存でない接続の probe に付けるキー。``llm_connection`` で選んだ接続は自身のキーだけ。"""
+        from wscan import llm_endpoint
+
+        if ctx.get("selected_key") is not None:
+            return ctx["selected_key"] or None
+        return llm_endpoint.resolve_api_key(ctx["provider"]) if ctx["key_bound"] else None
 
     @asynccontextmanager
     async def _llm_probe_client(self, ctx: dict, canon: str):
-        """接続テスト/モデル取得の 1 回分を送信境界へ bind する（claude/gemini は送らない）。"""
+        """接続テスト/モデル取得の 1 回分を送信境界へ bind する（保存接続は秘密スコープで包む）。"""
         from wscan import llm_endpoint, llm_gate
 
-        api_key = llm_endpoint.resolve_api_key(ctx["provider"]) if ctx["key_bound"] else None
+        saved_conn = ctx.get("saved_connection")
+        store = ctx.get("secret_store")
+        op = "GET /api/tags" if canon == "ollama" else ("GET /v1/models" if canon == "claude" else "GET /models")
+        if saved_conn is not None and store is not None:
+            spec = llm_gate.spec_for_saved(saved_conn, store)
+            to = min(8.0, float(spec.timeout)) if spec.timeout is not None else 8.0
+            with store, llm_gate.bind_spec(spec, purpose="settings_probe", policy=ctx["policy"], operation=op):
+                async with llm_gate.async_client(timeout=to, verify=spec.tls_verify) as client:
+                    yield client, spec
+            return
+        api_key = self._llm_probe_key(ctx)
         spec = llm_gate.spec_for(
             canon, openai_base_url=ctx["base_url"], ollama_url=ctx["ollama_url"], api_key=api_key)
-        with llm_gate.bind_spec(spec, purpose="settings_probe", policy=ctx["policy"],
-                                operation="GET /api/tags" if canon == "ollama" else "GET /models"):
+        with llm_gate.bind_spec(spec, purpose="settings_probe", policy=ctx["policy"], operation=op):
             async with llm_gate.async_client(timeout=8.0) as client:
-                yield client
+                yield client, spec
 
     def _effective_oob_config(self):
         from wscan.oob_email import resolve_oob_config
@@ -4957,6 +5063,15 @@ class MonitorServer:
                                 profile_denial.reason_code,
                             ),
                         )
+                    )
+                except RuntimeError:
+                    pass
+                return
+            conn_err = self._llm_connection_error(resolved)
+            if conn_err is not None:
+                try:
+                    asyncio.get_running_loop().create_task(
+                        self.emit("scan_rejected", rejection_data(conn_err[0], conn_err[1]))
                     )
                 except RuntimeError:
                     pass

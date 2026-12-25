@@ -586,9 +586,16 @@ async def _complete_once(
 ) -> tuple[str | None, CompletionStatus, str]:
     """現在の接続で 1 回分（再試行込み）を実行し ``(text, status, reason)`` を返す。"""
     provider = getattr(pg, "provider", "none")
-    # 恒久不備（provider none・provider 全体の恒久失敗）は即 unavailable。
-    # 以降の呼び出し全て（report/triage 等 gate 無しの caller 含む）がここで打ち切られ、
-    # 使えない provider への実試行は scan 中 1 回までになる。
+    # 恒久不備（provider none・provider 全体の恒久失敗・.corrupt 退避）は即 unavailable。
+    _snap = getattr(pg, "config_snapshot", None)
+    if getattr(_snap, "corrupt_blocked", False):
+        _reason = (_snap.unusable_reasons or ("settings_corrupt",))[0]
+        llm_gate.note(pg, f"llm_corrupt_settings:{_reason}")
+        return None, "unavailable", "settings_corrupt"
+    _role_pre = pg.current_role() if hasattr(pg, "current_role") else ""
+    if _role_pre and _snap is not None and (rerr := _snap.role_error(_role_pre)):
+        llm_gate.note(pg, rerr)
+        return None, "unavailable", rerr
     if provider == "none":
         return None, "unavailable", "provider_none"
     if getattr(pg, "_llm_available", None) is False:
@@ -629,16 +636,15 @@ async def _complete_once(
         return None, block_status, egress.reason
     prompt = egress.sanitized_prompt
 
-    request_timeout = (
-        timeout if timeout is not None else getattr(pg, "llm_timeout_seconds", 30)
-    )
-    max_retries = retries if retries is not None else getattr(pg, "llm_max_retries", 2)
+    from .payload_gen import resolve_active_call_params
+    call = resolve_active_call_params(pg, timeout=timeout, retries=retries, max_tokens=max_tokens)
     try:
-        request_timeout = float(request_timeout)
-        max_retries = max(0, int(max_retries))
+        request_timeout = float(call.timeout)
+        max_retries = max(0, int(call.max_retries))
     except (TypeError, ValueError):
         _mark_pg_unavailable(pg, "unavailable", caller, key=_key)
         return None, "unavailable", "unavailable"
+    eff_max_tokens = call.max_output
 
     api_key = None
     anthropic_client = None
@@ -649,13 +655,12 @@ async def _complete_once(
                 _mark_pg_unavailable(pg, "unavailable", caller, key=_key)
                 return None, "unavailable", "unavailable"
         elif provider == "openai":
-            api_key = getattr(pg, "openai_api_key", None)
-            if not api_key:
+            if not call.has_credentials("openai"):
                 _mark_pg_unavailable(pg, "unavailable", caller, key=_key)
                 return None, "unavailable", "unavailable"
+            api_key = getattr(pg, "openai_api_key", None)
         elif provider == "gemini":
-            api_key = os.environ.get("GEMINI_API_KEY")
-            if not api_key:
+            if not call.has_credentials("gemini"):
                 _mark_pg_unavailable(pg, "unavailable", caller, key=_key)
                 return None, "unavailable", "unavailable"
         elif provider != "ollama":
@@ -719,75 +724,77 @@ async def _complete_once(
         # bind は試行ごとに作り直す。
         with llm_gate.bind_pg(pg, purpose=caller, provider=provider) as bound:
             try:
-                if provider == "claude":
-                    # complete_text は自前で retry ループを持つので、SDK 内蔵の retry は使わず
-                    # 監査行の retries を正本にする。
-                    _claude = (
-                        anthropic_client.with_options(max_retries=0)
-                        if hasattr(anthropic_client, "with_options")
-                        else anthropic_client
-                    )
-                    response = await asyncio.to_thread(
-                        llm_gate.run_bound, bound, _claude.messages.create,
-                        model=pg.claude_model,
-                        max_tokens=max_tokens,
-                        # anthropic 1.x の create は temperature 引数を持たない（本文には同じく載る）。
-                        extra_body={"temperature": temperature},
-                        timeout=request_timeout,
-                        messages=[{"role": "user", "content": prompt}],
-                    )
-                    if getattr(response, "stop_reason", None) == "refusal":
-                        return _finish(None, "blocked", attempt)
-                    try:
-                        text = response.content[0].text if response.content else None
-                        if text is not None and not isinstance(text, str):
-                            raise TypeError("LLM response text is not a string")
-                    except (TypeError, AttributeError, IndexError) as exc:
-                        raise _RetryableResponseError(str(exc)) from exc
-                    if text is None or not text.strip():
-                        return _finish(text, "empty", attempt)
-                    return _finish(text, "ok", attempt)
+                async with call.slot():
+                    if provider == "claude":
+                        # complete_text は自前で retry ループを持つので、SDK 内蔵の retry は使わず
+                        # 監査行の retries を正本にする。
+                        _claude = (
+                            anthropic_client.with_options(max_retries=0)
+                            if hasattr(anthropic_client, "with_options")
+                            else anthropic_client
+                        )
+                        response = await asyncio.to_thread(
+                            llm_gate.run_bound, bound, _claude.messages.create,
+                            model=pg.claude_model,
+                            max_tokens=eff_max_tokens,
+                            # anthropic 1.x の create は temperature 引数を持たない（本文には同じく載る）。
+                            extra_body={"temperature": temperature},
+                            timeout=request_timeout,
+                            messages=[{"role": "user", "content": prompt}],
+                        )
+                        if getattr(response, "stop_reason", None) == "refusal":
+                            return _finish(None, "blocked", attempt)
+                        try:
+                            text = response.content[0].text if response.content else None
+                            if text is not None and not isinstance(text, str):
+                                raise TypeError("LLM response text is not a string")
+                        except (TypeError, AttributeError, IndexError) as exc:
+                            raise _RetryableResponseError(str(exc)) from exc
+                        if text is None or not text.strip():
+                            return _finish(text, "empty", attempt)
+                        return _finish(text, "ok", attempt)
 
-                async with llm_gate.async_client(timeout=request_timeout) as client:
-                    if provider == "openai":
-                        response = await client.post(
-                            llm_endpoint.chat_completions_url(pg.openai_base_url),
-                            headers={"Authorization": f"Bearer {api_key}"},
-                            json={
-                                "model": pg.openai_model,
-                                "messages": [{"role": "user", "content": prompt}],
-                                "max_tokens": max_tokens,
-                                "temperature": temperature,
-                            },
-                        )
-                    elif provider == "gemini":
-                        url = (
-                            "https://generativelanguage.googleapis.com/v1beta/models/"
-                            f"{pg.gemini_model}:generateContent?key={api_key}"
-                        )
-                        response = await client.post(
-                            url,
-                            json={
-                                "contents": [{"parts": [{"text": prompt}]}],
-                                "generationConfig": {
-                                    "maxOutputTokens": max_tokens,
+                    async with llm_gate.async_client(timeout=request_timeout, **call.client_kwargs) as client:
+                        if provider == "openai":
+                            _u = llm_endpoint.chat_completions_url(pg.openai_base_url)
+                            response = await client.post(
+                                _u,
+                                **call.headers_kwargs(_u),
+                                json={
+                                    "model": pg.openai_model,
+                                    "messages": [{"role": "user", "content": prompt}],
+                                    "max_tokens": eff_max_tokens,
                                     "temperature": temperature,
                                 },
-                            },
-                        )
-                    else:
-                        response = await client.post(
-                            f"{pg.ollama_url}/api/generate",
-                            json={
-                                "model": pg.ollama_model,
-                                "prompt": prompt,
-                                "stream": False,
-                                "options": {
-                                    "temperature": temperature,
-                                    "num_predict": max_tokens,
+                            )
+                        elif provider == "gemini":
+                            url = call.gemini_url(pg.gemini_model)
+                            response = await client.post(
+                                url,
+                                **call.headers_kwargs(url),
+                                json={
+                                    "contents": [{"parts": [{"text": prompt}]}],
+                                    "generationConfig": {
+                                        "maxOutputTokens": eff_max_tokens,
+                                        "temperature": temperature,
+                                    },
                                 },
-                            },
-                        )
+                            )
+                        else:
+                            _u = f"{pg.ollama_url}/api/generate"
+                            response = await client.post(
+                                _u,
+                                **call.headers_kwargs(_u),
+                                json={
+                                    "model": pg.ollama_model,
+                                    "prompt": prompt,
+                                    "stream": False,
+                                    "options": {
+                                        "temperature": temperature,
+                                        "num_predict": eff_max_tokens,
+                                    },
+                                },
+                            )
 
                 if response.status_code == 200:
                     try:

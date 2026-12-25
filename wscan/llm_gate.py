@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import hmac
 import inspect
 import ipaddress
@@ -20,9 +21,11 @@ import re
 import socket
 import threading
 import time
-from contextlib import contextmanager
+import weakref
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any, Mapping
 
 import httpx
@@ -61,8 +64,9 @@ _SAFE_SAVED_HEADERS = frozenset({
     "host", "user-agent", "accept", "accept-encoding", "accept-language",
     "connection", "content-type", "content-length", "transfer-encoding",
     "cache-control", "pragma", "anthropic-version", "anthropic-beta",
-    "openai-organization", "openai-project", "http-referer", "x-title",
+    "http-referer", "x-title",
 })
+_PRIVATE_IP_CATEGORIES = frozenset({"loopback", "private", "cgnat", "ula"})
 
 
 class LLMDenied(httpx.HTTPError):
@@ -92,7 +96,8 @@ class ConnectionSpec:
     allowed_ops: tuple[str, ...] | None = None  # None は「実装あり」の全操作
     tls_verify: bool = True
     timeout: float | None = None
-    saved: bool = False  # 画面で保存した接続だけ URL の形を厳しくする
+    saved: bool = False  # 画面で保存した接続だけ URL・宛先 IP の検査を厳しくする
+    allow_private: bool = False
     revision: int = 0
     auth_type: str = ""  # "", "bearer", "header", "none"
     auth_header: str = ""  # auth_type == "header" のときの小文字ヘッダ名
@@ -202,9 +207,14 @@ class RuntimeSecretStore:
         return out
 
     def all_secret_values(self) -> tuple[str, ...]:
+        from . import llm_settings
+
         with self._lock:
             entries = list(self._entries.values())
-        return tuple(v for e in entries for v in (([e.api_key] if e.api_key else []) + [hv for _k, hv in e.headers if hv]))
+        out: list[str] = []
+        for e in entries:
+            out.extend(llm_settings.maskable_secret_values(e.api_key, e.headers))
+        return tuple(out)
 
     def clear(self) -> None:
         with self._lock:
@@ -314,7 +324,8 @@ def spec_for_saved(conn: Any, secret_store: RuntimeSecretStore) -> ConnectionSpe
         connection_id=conn_id, provider=llm_endpoint.canonical_provider(str(get("provider"))),
         base_url=str(get("base_url")), secrets=secret_store.get_secrets(conn_id, revision),
         allowed_ops=tuple(ops or ()), tls_verify=bool(get("tls_verify", True)), timeout=get("timeout"),
-        saved=True, revision=revision, auth_type=auth_type, auth_header=auth_header,
+        saved=True, allow_private=bool(get("allow_private", False)), revision=revision,
+        auth_type=auth_type, auth_header=auth_header,
         extra_header_names=tuple(sorted(str(k).lower() for k in extra)),
         api_key_destination=str(get("api_key_destination") or ""),
         header_secrets=secret_store.get_header_secrets(conn_id, revision),
@@ -337,6 +348,11 @@ def apply_saved_headers(
 
 def spec_for_pg(pg: Any, provider: str | None = None) -> ConnectionSpec:
     """PayloadGenerator 互換オブジェクトの「現在の接続」。"""
+    active_spec = getattr(pg, "active_spec", None)
+    if callable(active_spec):
+        spec = active_spec(provider)
+        if spec is not None:
+            return spec
     provider = llm_endpoint.canonical_provider(provider or getattr(pg, "provider", "none"))
     active = getattr(pg, "active_connection_id", None)
     return spec_for(
@@ -362,15 +378,68 @@ def bind_pg(pg: Any, *, purpose: str, operation: str = "", provider: str | None 
 # ── 検査（純粋） ──────────────────────────────────────────────────────────
 
 
+def _parse_nonstandard_ipv4(text: str) -> ipaddress.IPv4Address | None:
+    """10 進整数・8 進・16 進・短縮表記（``2130706433``, ``0177.0.0.1``, ``0x7f000001``, ``127.1`` 等）を IPv4 へ解釈する。"""
+    raw = str(text or "").strip().rstrip(".")
+    if not raw or ":" in raw:
+        return None
+    parts = raw.split(".")
+    if not (1 <= len(parts) <= 4):
+        return None
+    nums: list[int] = []
+    for p in parts:
+        if not p:
+            return None
+        low = p.lower()
+        try:
+            if low.startswith("0x"):
+                if len(low) == 2 or not all(c in "0123456789abcdef" for c in low[2:]):
+                    return None
+                val = int(low, 16)
+            elif len(low) > 1 and low.startswith("0"):
+                if not all(c in "01234567" for c in low):
+                    return None
+                val = int(low, 8)
+            elif low.isascii() and low.isdigit():
+                val = int(low, 10)
+            else:
+                return None
+        except ValueError:
+            return None
+        nums.append(val)
+    if any(n < 0 or n > 0xFF for n in nums[:-1]):
+        return None
+    last_max = (1 << (8 * (5 - len(nums)))) - 1
+    if nums[-1] < 0 or nums[-1] > last_max:
+        return None
+    addr_int = nums[-1]
+    for idx, octet in enumerate(nums[:-1]):
+        addr_int |= octet << (24 - 8 * idx)
+    return ipaddress.IPv4Address(addr_int)
+
+
+def _is_standard_ip(text: str) -> bool:
+    try:
+        ipaddress.ip_address(str(text).strip().strip("[]").split("%")[0])
+        return True
+    except ValueError:
+        return False
+
+
 def classify_ip(text: str) -> str:
     """IP アドレスの区分（純粋）。``public`` 以外は公開の宛先ではない。
 
-    IPv6 に埋め込まれた IPv4（射影・互換・NAT64・6to4・Teredo）は取り出して判定する。
+    IPv6 に埋め込まれた IPv4（射影・互換・NAT64・6to4・Teredo）および 10 進・8 進・16 進・短縮 IPv4 を
+    展開してから判定する。
     """
+    cleaned = str(text).strip().strip("[]").split("%")[0]
     try:
-        ip = ipaddress.ip_address(str(text).strip().strip("[]").split("%")[0])
+        ip: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.ip_address(cleaned)
     except ValueError:
-        return "invalid"
+        v4 = _parse_nonstandard_ipv4(cleaned)
+        if v4 is None:
+            return "invalid"
+        ip = v4
     if ip.version == 6:
         value = int(ip)
         if value == 0:
@@ -536,9 +605,65 @@ def _policy_endpoint(spec: ConnectionSpec, op: str, url: str) -> str:
     return url
 
 
+def env_proxy_applies(url: str) -> bool:
+    """この要求に環境 proxy が実際に効くか（httpx の ``NO_PROXY`` 解釈と一致。保存接続専用）。"""
+    from httpx._utils import URLPattern, get_environment_proxies
+
+    try:
+        target = httpx.URL(url)
+    except (httpx.InvalidURL, TypeError, ValueError):
+        return False
+    raw_mounts = get_environment_proxies()
+    if not raw_mounts:
+        return False
+    for pattern, dest in sorted(((URLPattern(k), v) for k, v in raw_mounts.items()), key=lambda pair: pair[0]):
+        if pattern.matches(target):
+            return dest is not None
+    return False
+
+
+def _wire_host(url) -> str:
+    """実際に接続する名前（IDN は ``url.host`` が Unicode に戻すので、解決には使わない）。"""
+    parsed = httpx.URL(url) if isinstance(url, str) else url  # SDK は httpx2.URL を渡すことがある
+    return parsed.raw_host.decode("ascii")
+
+
+def _check_destination_ip(host: str, *, allow_private: bool, resolved: tuple[str, ...], proxy_active: bool) -> str:
+    """宛先の IP / 解決結果を検査する共通純粋関数（web_tools と保存接続が共有）。"""
+    if proxy_active and allow_private:
+        return "proxy_with_allow_private"
+    clean = str(host or "").strip().strip("[]")
+    if _is_standard_ip(clean):
+        cat = classify_ip(clean)
+        if cat == "public":
+            return ""
+        if cat in _PRIVATE_IP_CATEGORIES:
+            return "" if allow_private else f"ssrf_{cat}"
+        return f"ssrf_{cat}"
+    nonstd = _parse_nonstandard_ipv4(clean)
+    if nonstd is not None:
+        return f"ssrf_{classify_ip(str(nonstd))}"
+    is_localhost = clean.rstrip(".").lower() == "localhost"
+    if proxy_active:
+        return "ssrf_loopback" if is_localhost else ""
+    if not resolved:
+        return "ssrf_unresolved"
+    if is_localhost:
+        for addr in resolved:
+            cat = classify_ip(addr)
+            if cat != "loopback":
+                return f"ssrf_{cat}"
+        return "" if allow_private else "ssrf_loopback"
+    for addr in resolved:
+        cat = classify_ip(addr)
+        if cat != "public":
+            return f"ssrf_{cat}"
+    return ""
+
+
 def check_request(bound: Bind | None, method: str, url: str, headers, *, verify: Any = True,
                   timeout: dict | None = None, resolved: tuple[str, ...] = (),
-                  written_url: str = "") -> str:
+                  written_url: str = "", proxy_active: bool | None = None) -> str:
     """送ってよければ空文字、拒否なら理由コードを返す（純粋）。"""
     if bound is None:
         return "unbound"
@@ -578,14 +703,16 @@ def check_request(bound: Bind | None, method: str, url: str, headers, *, verify:
             and bound.policy.allow_external_llm is True):
         return "external_llm_not_enabled"
     if spec.provider == "web_tools" and method == "GET":
-        host = httpx.URL(url).host
-        addresses = (host,) if classify_ip(host) != "invalid" else resolved
-        if not addresses:
-            return "ssrf_unresolved"
-        for address in addresses:
-            category = classify_ip(address)
-            if category != "public":
-                return f"ssrf_{category}"
+        ip_reason = _check_destination_ip(
+            _wire_host(url), allow_private=False, resolved=resolved, proxy_active=False)
+        if ip_reason:
+            return ip_reason
+    elif spec.saved:
+        eff_proxy = env_proxy_applies(url) if proxy_active is None else bool(proxy_active)
+        ip_reason = _check_destination_ip(
+            _wire_host(url), allow_private=spec.allow_private, resolved=resolved, proxy_active=eff_proxy)
+        if ip_reason:
+            return ip_reason
     if not _auth_matches(spec, url, headers):
         return "auth_header_mismatch"
     if (verify is not False) != spec.tls_verify:
@@ -604,12 +731,23 @@ def _reserve(bound: Bind) -> str:
 # ── httpx hook とクライアント ─────────────────────────────────────────────
 
 
-def _enforce(request: httpx.Request, verify: Any, resolved: tuple[str, ...] = ()) -> None:
+def _needs_dns(bound: Bind | None, request: httpx.Request, proxy_active: bool) -> bool:
+    if bound is None:
+        return False
+    host = request.url.host
+    if _is_standard_ip(host) or _parse_nonstandard_ipv4(host) is not None:
+        return False
+    if bound.spec.provider == "web_tools" and request.method == "GET":
+        return True
+    return bool(bound.spec.saved and not proxy_active)
+
+
+def _enforce(request: httpx.Request, verify: Any, resolved: tuple[str, ...] = (), *, proxy_active: bool | None = None) -> None:
     bound = _current.get()
     reason = check_request(
         bound, request.method, str(request.url), request.headers,
         verify=verify, timeout=request.extensions.get("timeout"), resolved=resolved,
-        written_url=request.extensions.get("wscan_url", ""))
+        written_url=request.extensions.get("wscan_url", ""), proxy_active=proxy_active)
     if reason:
         if bound is not None:
             bound.denied = reason
@@ -627,28 +765,45 @@ def _on_response(response: httpx.Response) -> None:
         raise LLMRedirect(response.status_code)
 
 
-def sync_event_hooks(verify: Any = True) -> dict:
-    return {"request": [lambda request: _enforce(request, verify)], "response": [_on_response]}
-
-
-def async_event_hooks(verify: Any = True) -> dict:
-    async def on_request(request: httpx.Request) -> None:
+def sync_event_hooks(verify: Any = True, *, trust_env: bool = True) -> dict:
+    def on_request(request: httpx.Request) -> None:
         bound = _current.get()
+        is_saved = bool(bound is not None and bound.spec.saved)
+        proxy_active = env_proxy_applies(str(request.url)) if (is_saved and trust_env) else False
         resolved: tuple[str, ...] = ()
-        # 取得先のホスト名は全解決結果を見る。解決できなければ送らない。
-        if (bound is not None and bound.spec.provider == "web_tools"
-                and request.method == "GET" and classify_ip(request.url.host) == "invalid"):
+        if _needs_dns(bound, request, proxy_active):
+            port = request.url.port or (443 if request.url.scheme == "https" else 80)
             try:
-                infos = await asyncio.get_running_loop().getaddrinfo(
-                    request.url.host, request.url.port or 443, type=socket.SOCK_STREAM)
+                infos = socket.getaddrinfo(_wire_host(request.url), port, type=socket.SOCK_STREAM)
                 resolved = tuple(info[4][0] for info in infos)
             except OSError:
                 pass
-        _enforce(request, verify, resolved)
+        _enforce(request, verify, resolved, proxy_active=proxy_active)
+
+    on_request.wscan_gate = True
+    return {"request": [on_request], "response": [_on_response]}
+
+
+def async_event_hooks(verify: Any = True, *, trust_env: bool = True) -> dict:
+    async def on_request(request: httpx.Request) -> None:
+        bound = _current.get()
+        is_saved = bool(bound is not None and bound.spec.saved)
+        proxy_active = env_proxy_applies(str(request.url)) if (is_saved and trust_env) else False
+        resolved: tuple[str, ...] = ()
+        if _needs_dns(bound, request, proxy_active):
+            port = request.url.port or (443 if request.url.scheme == "https" else 80)
+            try:
+                infos = await asyncio.get_running_loop().getaddrinfo(
+                    _wire_host(request.url), port, type=socket.SOCK_STREAM)
+                resolved = tuple(info[4][0] for info in infos)
+            except OSError:
+                pass
+        _enforce(request, verify, resolved, proxy_active=proxy_active)
 
     async def on_response(response: httpx.Response) -> None:
         _on_response(response)
 
+    on_request.wscan_gate = True
     return {"request": [on_request], "response": [on_response]}
 
 
@@ -702,8 +857,92 @@ def _new_client(cls, default, allowed, hooks, kwargs):
             _close_refused(client)
         finally:
             _refuse_client()
-    client.event_hooks = hooks(kwargs.get("verify", True))
+    client.event_hooks = hooks(kwargs.get("verify", True), trust_env=kwargs.get("trust_env", True))
     return _keep_written_url(client)
+
+
+def isolate_saved_sdk_client(
+    client: Any, provider: str, spec: ConnectionSpec, secret_store: RuntimeSecretStore,
+    *, max_retries_limit: int | None = None,
+) -> Any:
+    """保存接続用 SDK クライアントから環境変数由来の認証・組織・カスタムヘッダを除去し、保存ヘッダだけを残す。
+
+    SDK の ``copy`` / ``with_options`` は作り直しで、``None`` の認証を環境変数やプロファイルから
+    探し直す（anthropic 1.x はトークン交換を境界の外の通信で行う）。複製は作り直さない形に差し替える。
+    認証プロバイダを持つ、または境界の hook が無いクライアントは使わない。
+    """
+    hooks = getattr(getattr(client, "_client", None), "event_hooks", None) or {}
+    if (getattr(client, "credentials", None) is not None
+            or not any(getattr(h, "wscan_gate", False) for h in hooks.get("request", ()))):
+        _refuse_client()
+    headers = secret_store.auth_headers_for(spec.connection_id, spec.revision, spec.base_url)
+    canon = llm_endpoint.canonical_provider(provider)
+    if canon == "claude":
+        # anthropic 0.86 / 1.17: __init__ で読まれた env 由来の auth_token / api_key /
+        # ANTHROPIC_CUSTOM_HEADERS を消し、保存接続の認証・追加ヘッダだけを設定する。
+        import anthropic as _anthropic
+
+        client.api_key = None
+        client.auth_token = None
+        custom_a: dict[str, Any] = {}
+        has_std_auth = False
+        for k, v in headers.items():
+            kl = k.lower()
+            if kl == "x-api-key":
+                custom_a["X-Api-Key"] = v
+                has_std_auth = True
+            elif kl == "authorization":
+                custom_a["Authorization"] = v
+                has_std_auth = True
+            else:
+                custom_a[k] = v
+        if not has_std_auth:
+            custom_a["X-Api-Key"] = getattr(_anthropic, "omit", _anthropic.Omit())
+        client._custom_headers = custom_a
+        if not has_std_auth:
+            # 0.86 は省略の指定をリクエスト単位でしか認めず「認証なし」と判定する。認証は保存接続と境界が決める。
+            client._validate_headers = lambda *_a, **_kw: None
+    elif canon == "openai":
+        # openai 2.x: OPENAI_ORG_ID / OPENAI_PROJECT_ID を必ず無効化し、非 bearer 時は Authorization も外す。
+        import openai as _openai
+
+        client.organization = None
+        client.project = None
+        custom: dict[str, Any] = dict(headers)
+        if spec.auth_type != "bearer":
+            custom["Authorization"] = getattr(_openai, "omit", _openai.Omit())
+        client._custom_headers = custom
+    elif canon == "ollama":
+        # ollama: OLLAMA_API_KEY で自動付与された Authorization を保存接続の指定以外なら除去する。
+        inner = getattr(client, "_client", None)
+        if inner is not None and hasattr(inner, "headers"):
+            if not any(k.lower() == "authorization" for k in headers):
+                inner.headers.pop("authorization", None)
+            for k, v in headers.items():
+                inner.headers[k] = v
+    if canon in ("claude", "openai"):
+        _use_shallow_copy(client, spec, max_retries_limit)
+    return client
+
+
+def _use_shallow_copy(client: Any, spec: ConnectionSpec, max_retries_limit: int | None) -> None:
+    """``copy`` / ``with_options`` を、``__init__`` を通さない複製にする（上限は超えない）。"""
+
+    def with_options(*, timeout: Any = None, max_retries: int | None = None):
+        clone = copy.copy(client)
+        # ``messages`` などのキャッシュは元のクライアントを指したままなので、作り直させる。
+        for name in [n for n in vars(clone) if isinstance(getattr(type(clone), n, None), cached_property)]:
+            delattr(clone, name)
+        if timeout is not None:
+            clone.timeout = timeout if spec.timeout is None else min(float(timeout), float(spec.timeout))
+            clone._timeout_overridden = True  # anthropic 1.x が長い既定値へ置き換えないように
+        if max_retries is not None:
+            clone.max_retries = (max_retries if max_retries_limit is None
+                                 else min(max_retries, max_retries_limit))
+        _use_shallow_copy(clone, spec, max_retries_limit)
+        return clone
+
+    client.copy = client.with_options = with_options
 
 
 def sync_client(cls=None, **kwargs):
@@ -766,8 +1005,21 @@ def _retry_delay(bound: Bind, exc: Exception, attempt: int) -> float | None:
     return llm_client.backoff_seconds(attempt) if after is None else after
 
 
+_CONNECTION_SLOTS: "weakref.WeakKeyDictionary[Any, dict]" = weakref.WeakKeyDictionary()
+
+
+def connection_semaphore(connection_id: str, revision: int, limit: int) -> asyncio.Semaphore:
+    """接続ごとの同時送信の上限。同じイベントループの通常経路・対話・Agent で 1 つを分け合う。"""
+    slots = _CONNECTION_SLOTS.setdefault(asyncio.get_running_loop(), {})
+    key = (connection_id, revision, limit)
+    if key not in slots:
+        slots[key] = asyncio.Semaphore(limit)
+    return slots[key]
+
+
 def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
-                policy: llm_privacy.LLMPrivacyPolicy, max_retries: int = 0) -> Any:
+                policy: llm_privacy.LLMPrivacyPolicy, max_retries: int = 0,
+                concurrency: int | None = None) -> Any:
     """browser-use のモデルの呼び出しを bind の中で行う。
 
     ``ainvoke`` / ``invoke`` は一時的な失敗を ``max_retries`` 回まで試し直す（試行ごとに bind する）。
@@ -776,6 +1028,11 @@ def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
     """
     operation = "POST /api/chat" if spec.provider == "ollama" else INFERENCE[spec.provider]
     state = {"denied": ""}
+
+    def _sem():
+        if not concurrency or concurrency < 1:
+            return None
+        return connection_semaphore(spec.connection_id, spec.revision, int(concurrency))
 
     def _check(bound: Bind | None = None) -> None:
         if bound is not None and bound.denied:
@@ -790,27 +1047,35 @@ def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
         async def call(*args, **kwargs):
             for attempt in itertools.count():
                 _check()
-                with _bind() as bound:
-                    try:
-                        return await original(*args, **kwargs)
-                    except Exception as exc:
-                        delay = _retry_delay(bound, exc, attempt) if attempt < max_retries else None
-                        if delay is None:
-                            raise
-                    finally:
-                        _check(bound)
+                sem = _sem()
+                if sem is not None:
+                    await sem.acquire()
+                try:
+                    with _bind() as bound:
+                        try:
+                            return await original(*args, **kwargs)
+                        except Exception as exc:
+                            delay = _retry_delay(bound, exc, attempt) if attempt < max_retries else None
+                            if delay is None:
+                                raise
+                        finally:
+                            _check(bound)
+                finally:
+                    if sem is not None:
+                        sem.release()
                 await asyncio.sleep(delay)
         return call
 
     def _wrap_stream(original):
         async def call(*args, **kwargs):
             _check()
-            with _bind() as bound:
-                try:
-                    async for chunk in original(*args, **kwargs):
-                        yield chunk
-                finally:
-                    _check(bound)
+            async with (_sem() or nullcontext()):
+                with _bind() as bound:
+                    try:
+                        async for chunk in original(*args, **kwargs):
+                            yield chunk
+                    finally:
+                        _check(bound)
         return call
 
     def _wrap_sync(original):

@@ -252,9 +252,10 @@ def test_origin_or_auth_change_blocks_secret_carryover_and_mock_send_enforces_de
         assert d_plain["api_key_set"] is False and d_plain["headers"] == []
         assert client.post(f"{CONNS_API}/dest1/duplicate", json={"id": "dest_diff", "base_url": new_origin, "copy_secret": True}).status_code == 400
 
-        # 両方入れ直せば更新成功
+        # 両方入れ直せば更新成功（loopback は allow_private=True で送信許可）
         r_ok = client.put(f"{CONNS_API}/dest1", json={
-            "revision": rev, "base_url": new_origin, "api_key": DUMMY_KEY_2, "headers": {"X-Tenant": DUMMY_HDR_2},
+            "revision": rev, "base_url": new_origin, "allow_private": True,
+            "api_key": DUMMY_KEY_2, "headers": {"X-Tenant": DUMMY_HDR_2},
         })
         assert r_ok.status_code == 200
         assert r_ok.json()["connection"]["api_key_destination"] == "http://127.0.0.1:19090"
@@ -472,35 +473,28 @@ def test_auth_origin_and_host_checks_apply_to_all_llm_settings_routes(tmp_path, 
             assert client.request(method, path, json=body, headers={"host": "evil.example:8765"}).status_code == 403
 
 
-def test_saved_connections_are_not_yet_used_by_scan_agent_or_llm_probe_endpoints(monitor, tmp_path, monkeypatch):
-    """保存接続は現段階では scan / agent / /llm/test / /llm/models の送信に使われない。"""
+def test_saved_connections_are_wired_to_probe_endpoints_with_llm_connection(monitor, tmp_path, monkeypatch):
+    """保存接続は llm_connection で /llm/test・/llm/models に使え、宛先不一致や未許可操作は拒否される。"""
     with _client(monitor) as client:
-        assert client.post(CONNS_API, json=_sample_conn("default", model="saved-only-model")).status_code == 200
+        assert client.post(CONNS_API, json=_sample_conn(
+            "saved_oai", model="saved-only-model", allow_private=True,
+            allow=["GET /models", "POST /chat/completions"],
+        )).status_code == 200
 
-    # 1) ScanEngine / PayloadGenerator は保存接続を使わない
-    engine = ScanEngine(url="http://127.0.0.1:9/", output_dir=str(tmp_path / "scan"), llm_provider="ollama")
-    assert engine.payload_gen.provider == "ollama"
-    assert engine.payload_gen.ollama_model != "saved-only-model"
-    assert engine.payload_gen.openai_base_url != LOCAL_URL
-
-    # 2) AgentEngine も保存接続を使わない
-    agent = AgentEngine("http://127.0.0.1:9/", checks=["xss"], output_dir=str(tmp_path / "agent"), llm_provider="ollama")
-    assert agent.llm_provider == "ollama" and agent.llm_model != "saved-only-model" and agent.llm_base_url != LOCAL_URL
-
-    # 3) /llm/test と /llm/models も保存接続の URL / キーを使わない
-    seen_urls: list[tuple[str, str]] = []
+    seen_urls: list[tuple[str, str, str]] = []
     orig_async = httpx.AsyncClient
     transport = httpx.MockTransport(lambda req: (
-        seen_urls.append((str(req.url), req.headers.get("authorization", ""))),
-        httpx.Response(200, json={"models": [{"name": "llama3"}]}),
+        seen_urls.append((str(req.url), req.headers.get("authorization", ""), req.headers.get("x-tenant", ""))),
+        httpx.Response(200, json={"data": [{"id": "saved-only-model"}]}),
     )[1])
     monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **kw: orig_async(transport=transport, timeout=kw.get("timeout", 5.0)))
-    monitor.default_scan_cfg = {"llm_send_policy": "local_only", "ollama_url": "http://127.0.0.1:11434"}
+    monitor.default_scan_cfg = {"llm_send_policy": "local_only"}
     with _client(monitor) as client:
-        assert client.post("/api/v1/settings/llm/test", json={"provider": "ollama", "ollama_url": "http://127.0.0.1:11434"}).status_code == 200
-        assert client.post("/api/v1/settings/llm/models", json={"provider": "ollama", "ollama_url": "http://127.0.0.1:11434"}).status_code == 200
+        assert client.post("/api/v1/settings/llm/test", json={"llm_connection": "saved_oai"}).status_code == 200
+        r_m = client.post("/api/v1/settings/llm/models", json={"llm_connection": "saved_oai"})
+        assert r_m.status_code == 200 and r_m.json()["models"] == ["saved-only-model"]
     assert len(seen_urls) == 2
-    assert all(url.startswith("http://127.0.0.1:11434/api/tags") and DUMMY_KEY not in auth for url, auth in seen_urls)
+    assert all(u == f"{LOCAL_URL}/models" and a == f"Bearer {DUMMY_KEY}" and h == DUMMY_HDR for u, a, h in seen_urls)
 
 
 # ── 6. 修正回帰テスト（項目 1〜8） ──────────────────────────────────────────

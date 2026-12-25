@@ -64,6 +64,7 @@ class LoadedSavedLLM:
     errors: tuple[dict[str, Any], ...]
     usable: bool
     valid_indices: Mapping[str, int] = ()
+    broken: bool = False  # ``llm`` 節の構造が壊れていて、接続を 1 つも読めない
 
 
 def _normalize_host(host: str) -> str | None:
@@ -413,9 +414,14 @@ def build_saved_connection(
     else:
         api_key = ""
 
-    # 書き込み要求のときだけ誤貼付（長いキー・ヘッダ値のメタデータ混入）を 400 にする。
+    # 書き込み要求のときだけ誤貼付（長いキー・ヘッダ値のメタデータ混入）と proxy+allow_private を 400 にする。
     if _recheck:
         _reject_secret_in_metadata(api_key, headers, name=name, model=model, base_url=base_url)
+        if allow_private and llm_gate.env_proxy_applies(base_url):
+            raise ValidationError(
+                "この接続先には環境 proxy が効くため allow_private は有効にできません（proxy_with_allow_private）。"
+                "NO_PROXY に対象を追加するか allow_private を無効にしてください。"
+            )
 
     candidate = {
         "id": conn_id, "name": name, "provider": provider, "base_url": base_url, "model": model,
@@ -464,7 +470,7 @@ def load_saved_llm(raw: Any) -> LoadedSavedLLM:
     if raw is None or raw == {}:
         return LoadedSavedLLM((), (), {}, (), True, {})
     if not isinstance(raw, Mapping):
-        return LoadedSavedLLM((), (), {}, ({"id": "", "reason": "llm 設定がオブジェクトではありません。"},), False, {})
+        return LoadedSavedLLM((), (), {}, ({"id": "", "reason": "llm 設定がオブジェクトではありません。"},), False, {}, True)
     errors: list[dict[str, Any]] = [
         {"id": "", "reason": "未対応の llm 設定項目が含まれています。"} for k in raw if k not in STORED_TOP_KEYS
     ]
@@ -483,7 +489,7 @@ def load_saved_llm(raw: Any) -> LoadedSavedLLM:
     raw_conns = raw.get("connections", [])
     if not isinstance(raw_conns, list):
         errors.append({"id": "", "reason": "llm.connections が配列ではありません。"})
-        return LoadedSavedLLM((), (), revisions, tuple(errors), False, {})
+        return LoadedSavedLLM((), (), revisions, tuple(errors), False, {}, True)
     if len(raw_conns) > MAX_CONNECTIONS:
         errors.append({"id": "", "reason": f"保存接続が上限（{MAX_CONNECTIONS} 件）を超えています。"})
     parsed, seen, valid_indices = [], set(), {}
@@ -505,11 +511,23 @@ def load_saved_llm(raw: Any) -> LoadedSavedLLM:
     return LoadedSavedLLM(tuple(parsed), tuple(raw_conns), revisions, tuple(errors), not errors, valid_indices)
 
 
+def maskable_secret_values(api_key: str, headers: Any) -> tuple[str, ...]:
+    """``output_masks`` に登録する秘密値を選ぶ（キーは常に登録、追加ヘッダは秘密名または 16 文字以上のみ）。"""
+    out = [api_key] if isinstance(api_key, str) and api_key else []
+    items = headers.items() if isinstance(headers, Mapping) else (headers or ())
+    for name, val in items:
+        if isinstance(val, str) and val and (
+            url_scope.is_sensitive_query_key(str(name)) or len(val) >= _HEADER_LEAK_MIN_LEN
+        ):
+            out.append(val)
+    return tuple(out)
+
+
 def saved_secrets_of(conn: Mapping[str, Any]) -> tuple[str, ...]:
-    vals = [conn["api_key"]] if isinstance(conn.get("api_key"), str) and conn["api_key"] else []
-    if isinstance(conn.get("headers"), Mapping):
-        vals.extend(v for v in conn["headers"].values() if isinstance(v, str) and v)
-    return tuple(vals)
+    return maskable_secret_values(
+        conn["api_key"] if isinstance(conn.get("api_key"), str) else "",
+        conn.get("headers") if isinstance(conn.get("headers"), Mapping) else None,
+    )
 
 
 def public_connection_dict(conn: Mapping[str, Any], *, source: str = "saved", readonly: bool = False, shadowed_by: str = "") -> dict[str, Any]:

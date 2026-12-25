@@ -20,11 +20,13 @@ import asyncio
 import json
 import re
 from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import dataclass, field as dc_field
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse, urljoin
 
+from wscan import output_masks
 from wscan.browser import _playwright_proxy_options
 from wscan.proxy_relay import browser_proxy
 from wscan.url_normalize import normalize_proxy_server
@@ -542,6 +544,7 @@ class TriageEngine:
         self.llm_connections = llm_connections
         self.role_connections = role_connections
         self.llm_fallback = llm_fallback
+        self.saved_llm = None  # llm_profiles.SavedLLM（保存接続がある実行だけ）
 
         self.report = TriageReport(target_url=self.target_url)
         self._visited: set[str] = set()
@@ -681,60 +684,63 @@ class TriageEngine:
                 },
                 allow_none_provider=True,
                 gate_base_on_compat=False,
+                saved_llm=getattr(self, "saved_llm", None),
             )
-            with pg.use_role("triage"):
-                if not await pg._check_llm_available():
-                    return ""
+            with getattr(pg, "secret_scope", nullcontext)():
+                with pg.use_role("triage"):
+                    if not await pg._check_llm_available():
+                        return ""
 
-            from .content_provenance import ContentSource, ContentType, wrap_untrusted_observation
+                from .content_provenance import ContentSource, ContentType, wrap_untrusted_observation
 
-            # Summarize findings for the LLM
-            summary_parts = []
-            for fr in self.report.field_risks[:20]:  # limit to 20
-                summary_parts.append(
-                    f"URL={fr.url} field={fr.field_name} type={fr.field_type} "
-                    f"likely={','.join(fr.likely_vulns[:3])}"
-                )
-            for pr in self.report.page_risks[:10]:
-                if pr.header_issues:
+                # Summarize findings for the LLM
+                summary_parts = []
+                for fr in self.report.field_risks[:20]:  # limit to 20
                     summary_parts.append(
-                        f"URL={pr.url} header_issues={'; '.join(pr.header_issues[:3])}"
+                        f"URL={fr.url} field={fr.field_name} type={fr.field_type} "
+                        f"likely={','.join(fr.likely_vulns[:3])}"
                     )
+                for pr in self.report.page_risks[:10]:
+                    if pr.header_issues:
+                        summary_parts.append(
+                            f"URL={pr.url} header_issues={'; '.join(pr.header_issues[:3])}"
+                        )
 
-            target_url = (
-                getattr(self, "target_url", "")
-                or getattr(getattr(self, "report", None), "target_url", "")
-                or ""
-            )
-            raw_summary = "\n".join(summary_parts)
-            wrapped_summary = wrap_untrusted_observation(
-                raw_summary,
-                source=ContentSource.DOM.value,
-                origin=target_url,
-                content_type=ContentType.OBSERVATION.value,
-            ).format_tagged_block()
+                target_url = (
+                    getattr(self, "target_url", "")
+                    or getattr(getattr(self, "report", None), "target_url", "")
+                    or ""
+                )
+                raw_summary = "\n".join(summary_parts)
+                wrapped_summary = wrap_untrusted_observation(
+                    raw_summary,
+                    source=ContentSource.DOM.value,
+                    origin=target_url,
+                    content_type=ContentType.OBSERVATION.value,
+                ).format_tagged_block()
 
-            prompt = (
-                "You are a web security expert. I ran a triage (no payload sending) "
-                "on a web application and collected this structural analysis:\n\n"
-                + wrapped_summary
-                + "\n\nBased on this, give a brief (5-8 bullet points) prioritized "
-                "attack strategy. Focus on the highest impact attack paths. "
-                "Mention which specific fields to target first and why."
-            )
+                prompt = (
+                    "You are a web security expert. I ran a triage (no payload sending) "
+                    "on a web application and collected this structural analysis:\n\n"
+                    + wrapped_summary
+                    + "\n\nBased on this, give a brief (5-8 bullet points) prioritized "
+                    "attack strategy. Focus on the highest impact attack paths. "
+                    "Mention which specific fields to target first and why."
+                )
 
-            prompt_bytes = len(prompt.encode("utf-8"))
-            self.report.llm_bytes_sent = prompt_bytes
-            self.report.llm_bytes_sent_without_laya = prompt_bytes
+                prompt_bytes = len(prompt.encode("utf-8"))
+                self.report.llm_bytes_sent = prompt_bytes
+                self.report.llm_bytes_sent_without_laya = prompt_bytes
 
-            from wscan.llm_client import complete_text
+                from wscan.llm_client import complete_text
 
-            with pg.use_role("triage"):
-                # triage の分析は散文。payload 配列パーサ（pg._call_llm→_extract_json_list）へ
-                # 通すと散文が失われ、結果欄に文字列 "None" を出していた。text 完了で
-                # 生の分析文をそのまま得る。空応答・失敗は空欄として区別（"None" を出さない）。
-                text = await complete_text(pg, prompt, max_tokens=500, temperature=0.7)
-            return text.strip() if text and text.strip() else ""
+                with pg.use_role("triage"):
+                    # triage の分析は散文。payload 配列パーサ（pg._call_llm→_extract_json_list）へ
+                    # 通すと散文が失われ、結果欄に文字列 "None" を出していた。text 完了で
+                    # 生の分析文をそのまま得る。空応答・失敗は空欄として区別（"None" を出さない）。
+                    text = await complete_text(pg, prompt, max_tokens=500, temperature=0.7)
+                # 秘密の伏せ込みは scope の中だけ効くので、返す前に応答を伏せる。
+                return output_masks.mask(text.strip()) if text and text.strip() else ""
         except Exception:
             return ""
 
