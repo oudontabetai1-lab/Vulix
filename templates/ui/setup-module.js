@@ -2608,11 +2608,9 @@
       const fileInput = doc.createElement('input');
       fileInput.type = 'file';
       fileInput.id = `up_${key}`;
-      fileInput.className = 'setup-upload-file-input';
       fileInput.dataset.uploadFor = key;
       fileInput.accept = accept;
-      fileInput.tabIndex = -1;
-      fileInput.setAttribute('aria-hidden', 'true');
+      fileInput.hidden = true; // 操作はラベル付きのボタンから行う
 
       const statusEl = doc.createElement('div');
       statusEl.className = 'setup-upload-status';
@@ -2724,11 +2722,9 @@
       const fileInput = doc.createElement('input');
       fileInput.type = 'file';
       fileInput.id = 'upMfaTotpQr';
-      fileInput.className = 'setup-upload-file-input';
       fileInput.dataset.totpQrInput = 'true';
       fileInput.accept = '.png,.jpg,.jpeg,.webp,.bmp,.gif';
-      fileInput.tabIndex = -1;
-      fileInput.setAttribute('aria-hidden', 'true');
+      fileInput.hidden = true; // 操作はラベル付きのボタンから行う
 
       const statusEl = doc.createElement('div');
       statusEl.id = 'upMfaTotpQrStatus';
