@@ -33,10 +33,10 @@ def _err(message: str, status: int = 400) -> JSONResponse:
 def _body_secrets(body: Any) -> list[str]:
     if not isinstance(body, dict):
         return []
-    vals = [body["api_key"]] if isinstance(body.get("api_key"), str) and body["api_key"] else []
-    if isinstance(body.get("headers"), dict):
-        vals.extend(v for v in body["headers"].values() if isinstance(v, str) and v)
-    return vals
+    return list(rules.maskable_secret_values(
+        body["api_key"] if isinstance(body.get("api_key"), str) else "",
+        body.get("headers") if isinstance(body.get("headers"), dict) else None,
+    ))
 
 
 def _confirm_list(raw: Any) -> list[str]:
@@ -529,7 +529,7 @@ def llm_settings_router(server) -> APIRouter:
 
     @router.delete("/unreadable")
     async def cleanup_unreadable(request: Request):
-        """id 欠落・不正・重複行と構造破損だけを片付け、正当 id の行・未知上位キー・他設定を残す。"""
+        """id 欠落・不正・重複行、構造破損、退避済み .corrupt を片付け、正当 id の行・未知上位キー・他設定を残す。"""
         if refused := not_serve():
             return refused
         try:
@@ -538,8 +538,15 @@ def llm_settings_router(server) -> APIRouter:
         except _ApiError as exc:
             return _err(exc.message, exc.status)
         confirm = _confirm_list(body.get("confirm")) + request.query_params.getlist("confirm")
+        corrupt_path = server._settings_path().with_suffix(".json.corrupt")
         raw_pre = server._load_settings().get("llm")
         targets_pre, _ = _plan_unreadable_cleanup(raw_pre)
+        if corrupt_path.exists():
+            targets_pre.append({
+                "target": "corrupt_backup",
+                "reason": "退避された壊れた設定ファイル（wscan_settings.json.corrupt）を削除します。",
+                "api_key_set": None,
+            })
         warnings = missing_confirmations({"llm_unreadable_cleanup": bool(targets_pre)}, {"llm_unreadable_cleanup": False}, confirm)
         if check:
             return JSONResponse({"targets": targets_pre, "warnings": warnings})
@@ -550,8 +557,12 @@ def llm_settings_router(server) -> APIRouter:
                 settings.pop("llm", None)
             else:
                 settings["llm"] = next_llm
+            removed_corrupt = 0
+            if corrupt_path.exists():
+                corrupt_path.unlink(missing_ok=True)
+                removed_corrupt = 1
             usable_after = rules.load_saved_llm(settings.get("llm")).usable
-            return len(targets), usable_after
+            return len(targets) + removed_corrupt, usable_after
 
         result, failed = _apply(server, mutate, "破損設定の整理に失敗しました。")
         if failed is not None:

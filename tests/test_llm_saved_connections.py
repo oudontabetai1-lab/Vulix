@@ -252,9 +252,10 @@ def test_origin_or_auth_change_blocks_secret_carryover_and_mock_send_enforces_de
         assert d_plain["api_key_set"] is False and d_plain["headers"] == []
         assert client.post(f"{CONNS_API}/dest1/duplicate", json={"id": "dest_diff", "base_url": new_origin, "copy_secret": True}).status_code == 400
 
-        # 両方入れ直せば更新成功
+        # 両方入れ直せば更新成功（loopback は allow_private=True で送信許可）
         r_ok = client.put(f"{CONNS_API}/dest1", json={
-            "revision": rev, "base_url": new_origin, "api_key": DUMMY_KEY_2, "headers": {"X-Tenant": DUMMY_HDR_2},
+            "revision": rev, "base_url": new_origin, "allow_private": True,
+            "api_key": DUMMY_KEY_2, "headers": {"X-Tenant": DUMMY_HDR_2},
         })
         assert r_ok.status_code == 200
         assert r_ok.json()["connection"]["api_key_destination"] == "http://127.0.0.1:19090"
