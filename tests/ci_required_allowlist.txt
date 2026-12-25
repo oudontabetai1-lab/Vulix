@@ -136,3 +136,4 @@ tests/test_ui_ops_history_logout.py # /app history delete, SARIF/JSON export, PO
 tests/test_llm_params_loopback.py # 4-provider parameter mapping and 400 handling on the real send path; transport replaced, no socket, no openai
 tests/test_llm_review_fixes.py # role layering, secret masking, cache, capability input and resume regressions; transport replaced and TestClient only
 tests/test_ui_ops_upload_totp.py # /app file upload widget, relative upload path, HAR/API spec wiring & scope filtering, external $ref rejection, and TOTP QR preview (TestClient and UIHarness loopback only, no scan)
+tests/test_llm_budget.py # LLM rate/budget reservation, usage settlement, fallback and resume accounting (transport replaced, fake clock, TestClient and tmp_path only; no socket, browser or scan)
