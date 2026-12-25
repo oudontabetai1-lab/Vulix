@@ -403,7 +403,7 @@ _IPV4_HOST_RE = re.compile(r"(0x[0-9a-f]*|[0-9]+)(\.(0x[0-9a-f]*|[0-9]+)){0,3}")
 
 def _scope_host(host: str) -> str:
     """許可・拒否の照合に使う形。ブラウザが同じ宛先とみなす表記をそろえ、読めないホストは空にする。"""
-    host = unquote(host or "").strip()
+    host = unquote(host or "")
     try:
         if ":" in host:  # IPv6（ゾーン ID は宛先の比較に使わない）
             address = ipaddress.IPv6Address(host.strip("[]").split("%")[0])
@@ -420,6 +420,17 @@ def _scope_host(host: str) -> str:
                     for label in host.split("."))
 
 
+# 「\」はブラウザとほかの HTTP クライアントで宛先が変わる（``http://a\@b/``）ので通さない。
+_BACKSLASH_MESSAGE = (
+    "URL の「?」より前に「\\」があるため受け付けません。ブラウザとほかの HTTP クライアントで"
+    "宛先が変わります。「/」に直してください。"
+)
+
+
+def _backslash_before_query(url: str) -> bool:
+    return "\\" in re.split(r"[?#]", str(url))[0]
+
+
 def target_in_scope(url: str, allowed: list, denied: list) -> bool:
     """対象URLのホストがスキャン許可スコープ内かを判定する純粋関数。
 
@@ -428,17 +439,17 @@ def target_in_scope(url: str, allowed: list, denied: list) -> bool:
     - allowed が空なら（denied 以外は）許可。
     共有サーバーで範囲外/内部資産への誤爆・悪用を防ぐためのガード。
     """
-    # 「\」はブラウザとほかの HTTP クライアントで宛先が変わる（``http://a\@b/``）ので通さない。
-    if "\\" in re.split(r"[?#]", str(url))[0]:
+    if _backslash_before_query(url):
         return False
-    host = _scope_host(_host_of(url))
+    # URL の前後の空白は engine も落とす。ホストの中の空白は落とさない。
+    host = _scope_host(_host_of(str(url).strip()))
     if not host:
         return False
     for d in (denied or []):
-        d = _scope_host(d)
+        d = _scope_host((d or "").strip())
         if d and (host == d or host.endswith("." + d)):
             return False
-    allow = [_scope_host(a) for a in (allowed or []) if (a or "").strip()]
+    allow = [_scope_host(a.strip()) for a in (allowed or []) if (a or "").strip()]
     if allow:
         return any(host == a or host.endswith("." + a) for a in allow)
     return True
@@ -578,7 +589,7 @@ class MonitorServer:
         self.api_scan_id: str = ""
         self.reserved_scan_id: str = ""  # 受付時に決めた ID（reserve_scan_id）
         self._reserved_ids: set[str] = set()  # このプロセスで決めた ID（使い回さない）
-        self._id_dirs: dict[str, str] = {}  # ID に使えない名前の出力先（ID → フォルダ名）
+        self._id_dirs: dict[str, str] = {}  # 名前を ID にしない出力先（ID → フォルダ名）
         self._api_scan_status: str = "idle"
         self._final_scan_status: Optional[str] = None
         self._terminal_status_event_emitted = False
@@ -741,11 +752,19 @@ class MonitorServer:
 
     def _scope_error(self, url: str, shown: str = "") -> Optional[str]:
         """対象URLが許可スコープ外なら理由文字列、許可内なら None。"""
+        if _backslash_before_query(url):
+            return _BACKSLASH_MESSAGE
         if target_in_scope(url, self.allowed_target_hosts, self.denied_target_hosts):
             return None
         # エラー文は伏せた後の値（*shown* は分割前の値を伏せたもの）からだけ組み立てる。
         shown = shown or redact_config_url(str(url))
         return f"対象ホストがスキャン許可スコープ外です: {_host_of(shown) or shown}"
+
+    def _target_error(self, url: str, shown: str = "") -> Optional[str]:
+        """開始を断る理由。制限が無いときも「\\」は断る。"""
+        if self.allowed_target_hosts or self.denied_target_hosts or _backslash_before_query(url):
+            return self._scope_error(url, shown)
+        return None
 
     def _resolve_config_urls(self, config: dict) -> tuple[dict, Optional[str]]:
         """画面が伏せた URL を実値へ戻す。伏字が残るなら拒否理由も返す。"""
@@ -813,10 +832,8 @@ class MonitorServer:
         urls += self._flow_nav_urls(config.get("flows"))
         if any(is_local_resource_url(str(u)) for u in urls):
             return _LOCAL_URL_MESSAGE
-        if not (self.allowed_target_hosts or self.denied_target_hosts):
-            return None
         for u in urls:
-            err = self._scope_error(u, shown.get(u, "") if isinstance(u, str) else "")
+            err = self._target_error(u, shown.get(u, "") if isinstance(u, str) else "")
             if err:
                 return err
         return None
@@ -1853,6 +1870,8 @@ class MonitorServer:
                 checks = [c.strip() for c in checks.replace(",", " ").split() if c.strip()]
             if is_local_resource_url(url):
                 return JSONResponse({"error": _LOCAL_URL_MESSAGE}, status_code=400)
+            if _backslash_before_query(url):
+                return JSONResponse({"error": _BACKSLASH_MESSAGE}, status_code=400)
             sched = self.add_schedule(url, checks, int(body.get("depth", 2) or 2), interval)
             self._audit("schedule_add", self._client_ip(request), f"{url} ({interval}h)")
             return JSONResponse({"status": "ok", "schedule": sched})
@@ -2965,6 +2984,8 @@ class MonitorServer:
                 for u in (url, login, *target_urls, *access_urls) if u
             ):
                 return JSONResponse({"error": _LOCAL_URL_MESSAGE}, status_code=400)
+            if any(_backslash_before_query(u) for u in (url, login, *target_urls, *access_urls) if u):
+                return JSONResponse({"error": _BACKSLASH_MESSAGE}, status_code=400)
             try:
                 paths = self.request_paths(config)
             except RequestPathError as exc:
@@ -4612,7 +4633,8 @@ class MonitorServer:
         serve は同時1スキャンのため、起動するのは1件のみ（残りは次 tick）。
         起動できなければ（実行中/期限未到来）None。
         """
-        if self.scan_in_progress or self.scan_request_event.is_set():
+        # 保存した制限を読めない間は、読める要素だけのスコープ判定で next_run を進めない。
+        if self.scan_in_progress or self.scan_request_event.is_set() or self.saved_settings_error():
             return None
         schedules = self.list_schedules()
         now = time.time()
@@ -4920,29 +4942,28 @@ class MonitorServer:
                 rejections.append(str(exc))
             # レビュー時に追加される URL / フローもスコープ検査し、範囲外は除外する
             # （スキャン本体と同じ allow/deny を後段の navigate にも効かせる）。
-            if self.allowed_target_hosts or self.denied_target_hosts:
-                kept_extra = []
-                for u in extra_urls:
-                    scope_err = self._scope_error(str(u))
-                    if scope_err:
-                        if scope_err not in rejections:
-                            rejections.append(scope_err)
-                    else:
-                        kept_extra.append(u)
-                extra_urls = kept_extra
-                kept_flows = []
-                for f in flows:
-                    flow_scope_err = None
-                    for u in self._flow_nav_urls([f]):
-                        flow_scope_err = self._scope_error(u)
-                        if flow_scope_err:
-                            break
+            kept_extra = []
+            for u in extra_urls:
+                scope_err = self._target_error(str(u))
+                if scope_err:
+                    if scope_err not in rejections:
+                        rejections.append(scope_err)
+                else:
+                    kept_extra.append(u)
+            extra_urls = kept_extra
+            kept_flows = []
+            for f in flows:
+                flow_scope_err = None
+                for u in self._flow_nav_urls([f]):
+                    flow_scope_err = self._target_error(u)
                     if flow_scope_err:
-                        if flow_scope_err not in rejections:
-                            rejections.append(flow_scope_err)
-                    else:
-                        kept_flows.append(f)
-                flows = kept_flows
+                        break
+                if flow_scope_err:
+                    if flow_scope_err not in rejections:
+                        rejections.append(flow_scope_err)
+                else:
+                    kept_flows.append(f)
+            flows = kept_flows
             rejection = "\n".join(rejections) if rejections else None
             self.crawl_review_action = {
                 "command": msg.get("command", "continue"),
@@ -4991,6 +5012,8 @@ class MonitorServer:
                 # 保存済みの検査として引けるのは OUTPUT_BASE の直下だけ。
                 if out.parent == OUTPUT_BASE.resolve():
                     folder, name = out.name, screen_scan_id(out.name)
+                    if name in self._id_dirs:  # 別のフォルダの ID に使った名前
+                        name = ""
             except (RequestPathError, OSError):
                 pass  # 受け付けない指定は下で作る名前（要求そのものは受付側が拒否する）
         if not name:
@@ -4999,7 +5022,7 @@ class MonitorServer:
             while name in self._reserved_ids or name == self.api_scan_id or (OUTPUT_BASE / name).exists():
                 number += 1
                 name = f"{stem}_{number}"
-            if folder:  # 画面が ID に使えない名前。作った ID からこのフォルダを引く。
+            if folder:  # 名前を ID にできないフォルダ。作った ID からこのフォルダを引く。
                 self._id_dirs[name] = folder
         self._reserved_ids.add(name)
         self.reserved_scan_id = self.api_scan_id = name

@@ -414,3 +414,66 @@ def test_serve_names_the_saved_values_in_use_and_the_unreadable_ones(tmp_path, m
     out = capsys.readouterr().out.replace("\n", "")
     assert "画面の保存値が効いている項目: コードの桁数保存値を読めない項目: 照会のタイムアウト（秒）、検査の時間制限（分）" in out
     assert "検査を開始しません: 検査の時間制限（分）" in out and "dummy-bad-value" not in out
+
+
+def test_schedule_waits_while_a_partly_readable_allow_list_blocks(monitor, tmp_path):
+    """読める要素だけのスコープで「対象外」にして、次回へ送らない。"""
+    _write_saved(tmp_path, {"allowed_target_hosts": ["localhost", "127.0.0.1:80"]})
+    monitor.apply_server_settings()
+    added = monitor.add_schedule(TARGET, [], 1, 1)
+    monitor.scan_request_event = asyncio.Event()
+    assert monitor.trigger_due_schedules() is None
+    assert monitor.list_schedules() == [added]
+
+
+@pytest.mark.parametrize("denied", [[], ["blocked.example"]])
+def test_backslash_is_refused_with_its_reason_at_every_entrance(monitor, denied):
+    bad = TARGET + "a\\b"
+    monitor.denied_target_hosts = denied
+
+    def assert_reason(message, where):
+        assert "\\" in message and "スコープ" not in message, (where, message)
+
+    async def arm():
+        monitor.scan_request_event = asyncio.Event()
+        monitor.crawl_review_event = asyncio.Event()
+
+    with _client(monitor) as client:
+        client.portal.call(arm)
+        for path, body in [
+            ("/api/v1/scan", {"config": {"url": bad}}),
+            ("/api/v1/scan", {"config": {"url": TARGET, "target_urls": [bad]}}),
+            ("/api/v1/schedules", {"url": bad}),
+            ("/api/v1/preflight", {"config": {"url": bad}}),
+            ("/api/v1/manual-crawl/start", {"url": bad}),
+            ("/api/v1/manual-crawl/import", {"urls": bad}),
+            ("/api/v1/observation/config", {"target_urls": [bad]}),
+        ]:
+            res = client.post(path, json=body)
+            assert res.status_code in (400, 403), (path, res.text)
+            assert_reason(res.json()["error"], path)
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({"action": "start_scan", "config": {"url": bad}})
+            while (event := ws.receive_json())["type"] != "scan_rejected":
+                pass
+        assert_reason(event["data"]["message"], "ws")
+        review = json.dumps({"action": "crawl_review", "extra_urls": [bad, TARGET]})
+        assert_reason(client.portal.call(monitor._handle_client_message, review, "ws") or "", "crawl_review")
+        assert monitor.crawl_review_action["extra_urls"] == [TARGET]
+        assert not monitor.scan_request_event.is_set() and monitor.list_schedules() == []
+
+
+@pytest.mark.parametrize("url", [
+    "http://127.0.0.1\u3000/", "http://127.0.0.1\u00a0/", "http:// 127.0.0.1/", "http://127.0.0.1%20/",
+])
+def test_a_space_inside_the_host_does_not_match_the_allow_list(url):
+    assert not target_in_scope(url, ["127.0.0.1"], [])
+
+
+@pytest.mark.parametrize("url", [
+    " http://127.0.0.1:9 ", "\thttp://127.0.0.1\n", "http://127.0.0.1\u3000", " http://127.0.0.1/ ",
+])
+def test_padding_around_a_url_or_a_list_entry_is_ignored(url):
+    assert target_in_scope(url, [" 127.0.0.1 "], [])
+    assert not target_in_scope(url, [], [" 127.0.0.1\u3000"])
+    assert target_in_scope(url, [], ["blocked.example"])

@@ -4551,7 +4551,8 @@ class ScanEngine:
                     from wscan.monitor import screen_scan_id
 
                     self.output_dir.resolve().relative_to(OUTPUT_BASE.resolve())
-                    served_scan_id = screen_scan_id(self.output_dir.name)
+                    # フォルダ名ではなく monitor が決めた ID（イベントに付く ID と同じ）。
+                    served_scan_id = screen_scan_id(self.monitor.current_scan_id)
                 except ValueError:
                     served_scan_id = ""
                 from wscan.scanners.base import finding_dict_confirmed

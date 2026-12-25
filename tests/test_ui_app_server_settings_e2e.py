@@ -126,6 +126,7 @@ def test_card_shows_unreadable_values_and_saves_them_again(tmp_path, monkeypatch
             await page.goto(f"{client.base_url}/app#/settings", wait_until="domcontentloaded")
             resave = page.get_by_role("button", name="拒否する対象ホストをこの内容で保存し直す")
             await resave.wait_for()
+            assert "読めない部分は消えます" in await page.locator("#server-denied_target_hosts-note").inner_text()
             fields = page.locator("#serverFields")
             assert "検査を開始しません" in await fields.inner_text()
             assert await page.locator("#server-denied_target_hosts").input_value() == "blocked.example"

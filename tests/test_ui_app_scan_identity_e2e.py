@@ -4,10 +4,13 @@ engine の構築（出力ディレクトリと監視の ID を結び付ける所
 """
 import asyncio
 import datetime
+import io
 import json
 import re
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -240,3 +243,68 @@ def test_start_without_acceptance_keeps_the_directory_name(tmp_path, monkeypatch
     assert monitor.reserved_output_dir() is None
     monitor.bind_scan_dir("20260101_000000")
     assert (monitor.current_scan_id, monitor.api_scan_id) == ("20260101_000000",) * 2
+
+
+def test_folders_named_like_an_earlier_id_do_not_share_it(tmp_path, monkeypatch):
+    """ID に使えない名前へ作った ID を、後から出力先の名前にしても、一覧の ID は重ならない。"""
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    monitor = monitor_mod.MonitorServer()
+
+    def run(folder):  # 受付から成果物の出力まで
+        monitor.reserve_scan_id({"output_dir": str(tmp_path / folder)})
+        (tmp_path / folder).mkdir(exist_ok=True)
+        finding = {**FINDING, "description": f"FOUND-IN-{folder}"}
+        (tmp_path / folder / "evidence.json").write_text(
+            json.dumps({"target": TARGET, "status": "done", "findings": [finding]}, ensure_ascii=False), encoding="utf-8")
+        return monitor.api_scan_id
+
+    first = run("週次 検査")
+    latest = run("週次 検査")  # 最初のフォルダを続けて使う
+    ids = {"週次 検査": latest}
+    for name in (first, latest):  # 前の ID と同じ名前を、さらに連ねる
+        ids[name] = run(name)
+    ids[ids[first]] = run(ids[first])
+
+    listed = [s["id"] for s in monitor._list_scans()]
+    assert sorted(listed) == sorted(ids.values()), (listed, ids)
+    assert len(set(listed)) == len(ids) == 4
+    with TestClient(monitor.app, base_url="http://127.0.0.1") as client:
+        for folder, scan_id in ids.items():
+            assert f"FOUND-IN-{folder}" in client.get(f"/api/v1/scans/{scan_id}/findings").text
+            archive = zipfile.ZipFile(io.BytesIO(client.get(f"/api/v1/scans/{scan_id}/download").content))
+            evidence = next(n for n in archive.namelist() if n.endswith("evidence.json"))
+            assert f"FOUND-IN-{folder}" in archive.read(evidence).decode()
+        assert client.delete(f"/api/v1/scans/{ids[first]}").status_code == 200
+        assert sorted(p.name for p in tmp_path.iterdir() if p.is_dir()) == sorted(set(ids) - {first})
+    del ids[first]
+    monitor.retention_max_scans = 1
+    pruned = monitor.prune_old_scans()
+    assert len(pruned) == 2
+    left = [folder for folder, scan_id in ids.items() if scan_id not in pruned]
+    assert [p.name for p in tmp_path.iterdir() if p.is_dir()] == left
+
+
+@pytest.mark.parametrize("collides", [False, True])
+def test_engine_completion_uses_the_id_the_monitor_decided(tmp_path, monkeypatch, collides):
+    _isolate(monkeypatch, tmp_path)
+    monkeypatch.setattr(engine_mod, "OUTPUT_BASE", tmp_path)
+    monitor = monitor_mod.MonitorServer()
+    folder = "週次 検査"
+    monitor.reserve_scan_id({"output_dir": str(tmp_path / folder)})
+    if collides:
+        folder = monitor.api_scan_id
+        monitor.reserve_scan_id({"output_dir": str(tmp_path / folder)})
+    engine = _ScanEngine(TARGET, monitor=monitor, output_dir=str(tmp_path / folder), llm_provider="none")
+    stubs = ("_phase_attack", "_run_api_template_checks", "_run_json_injection_checks", "_run_tls_seed_scans",
+             "_phase_verify", "_phase_report_async", "_drain_notifications")
+
+    async def run():
+        with patch.object(engine, "_phase_crawl", AsyncMock(return_value=[])), \
+             patch.object(engine, "_phase_plan", AsyncMock(return_value={})), \
+             patch.multiple(engine, **{name: AsyncMock() for name in stubs}), \
+             patch.multiple(engine._browser, init=AsyncMock(), close=AsyncMock()):
+            await engine.run()
+
+    asyncio.run(run())
+    done = [e["data"]["scan_id"] for e in monitor.event_history if e["type"] == "scan_complete"]
+    assert done == [monitor.api_scan_id]

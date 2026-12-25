@@ -815,7 +815,7 @@
 
   function serverFieldNote(item) {
     const parts = [item.effect_label, `現在: ${SERVER_SOURCES[item.source] || item.source}`];
-    if (item.unreadable) parts.unshift('保存値に読めない部分があります');
+    if (item.unreadable) parts.unshift('保存値に読めない部分があります（保存し直すと、読めない部分は消えます）');
     if (item.mode === 'readonly') {
       parts.push('指定があるためこの画面では変更できません');
     } else if (item.mode === 'tighten') {
