@@ -2926,22 +2926,23 @@ async def _resolve_ollama_model(args, console) -> None:
 
     # モデル一覧取得も LLM 接続なので送信ポリシー（local_only 既定・許可エンドポイント）を通す。
     _tags_url = f"{str(getattr(args, 'ollama_url', 'http://localhost:11434')).rstrip('/')}/api/tags"
-    _decision = _llm_privacy.evaluate_egress_policy(
-        _llm_privacy.build_policy(
-            getattr(args, "llm_send_policy", None),
-            getattr(args, "allow_external_llm", None),
-            getattr(args, "allowed_llm_endpoints", None),
-        ),
-        provider="ollama", endpoint=_tags_url,
+    _policy = _llm_privacy.build_policy(
+        getattr(args, "llm_send_policy", None),
+        getattr(args, "allow_external_llm", None),
+        getattr(args, "allowed_llm_endpoints", None),
     )
+    _decision = _llm_privacy.evaluate_egress_policy(_policy, provider="ollama", endpoint=_tags_url)
     if not _decision.allowed:
         console.print(f"[dim]Ollama モデル自動選択をスキップ: {_llm_privacy.describe_block_reason(_decision.reason)}[/dim]")
         return
 
     try:
-        import httpx
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            resp = await client.get(_tags_url, follow_redirects=False)
+        from wscan import llm_gate
+
+        spec = llm_gate.spec_for("ollama", ollama_url=_tags_url[:-len("/api/tags")])
+        with llm_gate.bind_spec(spec, purpose="model_list", operation="GET /api/tags", policy=_policy):
+            async with llm_gate.async_client(timeout=3.0) as client:
+                resp = await client.get(_tags_url, follow_redirects=False)
         if resp.status_code != 200:
             return
         names = [m.get("name", "") for m in resp.json().get("models", []) if m.get("name")]
@@ -3071,6 +3072,7 @@ async def run_agent(args):
             llm_base_url=_agent_base,
             llm_fallbacks=_agent_llm_fallbacks(args.llm, args.model, getattr(args, "ollama_url", "http://localhost:11434"), _agent_base),
             llm_timeout_seconds=_agent_llm_timeout,
+            llm_max_retries=_CFG.get("llm_max_retries", 2),
             checks=args.checks,
             exclude_urls=list(_CFG.get("exclude_urls", [])),
             exclude_fields=list(_CFG.get("exclude_fields", [])),
@@ -3126,6 +3128,7 @@ async def run_agent(args):
                 llm_base_url=_agent_base,
                 llm_fallbacks=_agent_llm_fallbacks(args.llm, args.model, getattr(args, "ollama_url", "http://localhost:11434"), _agent_base),
                 llm_timeout_seconds=_agent_llm_timeout,
+                llm_max_retries=_CFG.get("llm_max_retries", 2),
                 checks=args.checks,
                 exclude_urls=list(_CFG.get("exclude_urls", [])),
                 exclude_fields=list(_CFG.get("exclude_fields", [])),
@@ -3943,7 +3946,6 @@ async def run_serve(args):
     monitor.operator_paths = _operator_paths(_CFG)
     monitor.risk_baseline = _CFG
     from wscan import llm_endpoint
-    llm_endpoint.serve_base_url = str(_CFG.get("openai_base_url") or "")
     monitor.secret_binder = lambda request: bind_server_secrets(
         request, _CFG, os.environ, monitor.saved_mail())
     # ポータルで未保存の通知設定は config の notifications を使う。
@@ -4277,6 +4279,7 @@ async def run_serve(args):
                         cfg.get("agent_ollama_url", "http://localhost:11434") or "http://localhost:11434", _scan_base,
                     ),
                     llm_timeout_seconds=_timeouts["llm_timeout"],
+                    llm_max_retries=_serve_ints["llm_max_retries"],
                     checks=checks,
                     headless=bool(cfg.get("headless", True)),
                     auth_user=cfg.get("auth_user", "") or "",
@@ -4435,6 +4438,7 @@ async def run_serve(args):
                         cfg.get("hybrid_ollama_url", "http://localhost:11434") or "http://localhost:11434", _recon_base,
                     ),
                     llm_timeout_seconds=_timeouts["llm_timeout"],
+                    llm_max_retries=_serve_ints["llm_max_retries"],
                     checks=checks,
                     headless=bool(cfg.get("headless", True)),
                     auth_user=cfg.get("auth_user", "") or "",
@@ -4822,6 +4826,9 @@ async def run_serve(args):
     worker_coro = asyncio.ensure_future(serve_task())
     scheduler_coro = asyncio.ensure_future(scheduler_task())
     try:
+        # 鍵の宛先制限は、finally で戻す範囲の中で設定する（起動の途中で抜けても残さない）。
+        # 上の task は次の await まで動かないので、要求より先に効く。
+        llm_endpoint.serve_base_url = str(_CFG.get("openai_base_url") or "")
         await server_coro
     finally:
         worker_coro.cancel()

@@ -1,7 +1,7 @@
 """LLM 送信境界の機密最小化・ポリシー強制・非信頼データ分離・出力ガード（純粋関数＋セッション限定参照ストア）。
 
 全 LLM 呼び出し経路（complete_text / attack_planner / adaptive_payload / auto_config /
-payload_gen.analyze_screenshot / llm_agent_browser）が共有する単一の送信境界。
+llm_agent_browser）が共有する単一の送信境界。
 新規 DB を作らず、既存の url_scope / content_provenance / llm_endpoint / request_logger と統合する。
 """
 from __future__ import annotations
@@ -402,7 +402,7 @@ def resolve_provider_endpoint(
     if prov == "openai":
         return llm_endpoint.chat_completions_url(openai_base_url)
     if prov == "claude":
-        return "https://api.anthropic.com/v1/messages"
+        return llm_endpoint.anthropic_base_url() + "/v1/messages"
     if prov == "gemini":
         return "https://generativelanguage.googleapis.com/v1beta/models"
     return ""
@@ -536,6 +536,11 @@ def note_egress_block(pg: Any, reason: str, caller: str = "") -> None:
         pass
 
 
+def is_external_destination(provider: str, endpoint: str) -> bool:
+    """送信先が外部扱いか（純粋）。Claude は中継先がループバックでも外部として扱う。"""
+    return llm_endpoint.canonical_provider(provider) == "claude" or not is_local_endpoint(endpoint)
+
+
 def evaluate_egress_policy(
     policy: LLMPrivacyPolicy,
     *,
@@ -558,7 +563,7 @@ def evaluate_egress_policy(
     if scheme not in ("http", "https") or not host:
         return EgressPolicyDecision(False, "invalid_endpoint_scheme", dest, True, policy.send_policy)
 
-    is_ext = not is_local_endpoint(endpoint)
+    is_ext = is_external_destination(prov, endpoint)
 
     if policy.send_policy == "local_only" and is_ext:
         return EgressPolicyDecision(False, "external_blocked_local_only", dest, True, policy.send_policy)

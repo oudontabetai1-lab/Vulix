@@ -13,11 +13,18 @@ from typing import Any, Literal
 
 import httpx
 
-from . import llm_endpoint
+from . import llm_endpoint, llm_gate
 from .content_provenance import normalize_injection_signals
 
 
 _RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504, 529}
+# SDK によっては httpx の後継の httpx2 で送る（入っていなければ httpx だけ）。
+_RETRYABLE_TRANSPORT_ERRORS = tuple(
+    getattr(lib, name)
+    for lib in (httpx, llm_gate.httpx2) if lib
+    for name in ("TimeoutException", "ConnectError", "ReadError", "WriteError",
+                 "CloseError", "RemoteProtocolError")
+)
 
 _INJECTION_SIGNAL_ATTR = re.compile(r'injection_signals="([a-z_,]*)"')
 _INJECTION_SIGNAL_DISCARDED_ATTR = re.compile(r'injection_signals_discarded_count="([0-9]+)"')
@@ -44,13 +51,14 @@ def _prompt_injection_signals(prompt) -> list[str]:
     signals, _discarded = _prompt_injection_signal_metadata(prompt)
     return sorted({signal["pattern"] for signal in signals})
 
+# denied は送信境界の拒否、budget は予算・レート。どちらも可用性を倒さず、単位は未完のまま残す。
 CompletionStatus = Literal[
-    "ok", "empty", "unavailable", "transient", "permanent", "blocked"
+    "ok", "empty", "unavailable", "transient", "permanent", "blocked", "denied", "budget"
 ]
 
 
 # 次の候補へ切り替える失敗。ok/empty/blocked（内容の安全判定・分類不能）は切り替えない。
-SWITCHABLE_STATUSES = frozenset({"transient", "permanent", "unavailable"})
+SWITCHABLE_STATUSES = frozenset({"transient", "permanent", "unavailable", "denied", "budget"})
 # 切り替え先で記録する (元の接続 ID, 理由の種別)。
 _fallback_trace: ContextVar[tuple[str, str] | None] = ContextVar("wscan_llm_fallback_trace", default=None)
 # 語の一致だけでは拒否にしない（"unknown field content_filter" のような無関係な 400 を除く）。
@@ -247,8 +255,12 @@ async def run_with_fallback(pg, attempt):
     targets = _fallback_list(pg)
     gate = _connection_gate.get()
     if not targets:
-        value, status, reason = await attempt()
-        _note_refusal(pg, status, reason)
+        if gate is not None and not gate(pg):
+            value, status, reason = None, "budget", "budget"
+        else:
+            value, status, reason = await attempt()
+            _note_refusal(pg, status, reason)
+        _note_gate_status(pg, status, reason)
     else:
         value, reason, statuses, previous = None, "unavailable", [], None
         for target in [None, *targets]:
@@ -259,6 +271,8 @@ async def run_with_fallback(pg, attempt):
                     previous = previous or (connection_id, "unavailable")
                     continue
                 if gate is not None and not gate(pg):
+                    statuses.append("budget")
+                    _note_gate_status(pg, "budget", "budget")
                     previous = previous or (connection_id, "budget")
                     continue
                 if previous:
@@ -267,6 +281,7 @@ async def run_with_fallback(pg, attempt):
                 try:
                     value, status, reason = await attempt()
                     _note_refusal(pg, status, reason)
+                    _note_gate_status(pg, status, reason)
                 finally:
                     _fallback_trace.reset(token)
             if status not in SWITCHABLE_STATUSES:
@@ -276,12 +291,25 @@ async def run_with_fallback(pg, attempt):
             statuses.append(status)
             previous = (connection_id, reason)
         value = None
-        status = "transient" if "transient" in statuses else (statuses or ["unavailable"])[0]
+        # 回収できる状態を優先して返す（恒久失敗の候補が混じっても resume の余地を残す）。
+        status = next(
+            (s for s in ("transient", "budget", "denied") if s in statuses),
+            (statuses or ["unavailable"])[0],
+        )
     if status in SWITCHABLE_STATUSES and reason not in ("provider_none", "policy_disabled"):
         report = getattr(pg, "report_llm_exhausted", None)
         if inspect.iscoroutinefunction(report):
             await report(reason)
     return value, status
+
+
+def _note_gate_status(pg, status: str, reason: str) -> None:
+    """送信境界の拒否と予算切れを役割ごとに 1 回だけ残す。"""
+    if status not in ("denied", "budget"):
+        return
+    role = (pg.current_role() if hasattr(pg, "current_role") else "") or "default"
+    llm_gate.note(pg, f"llm_denied:{reason}:{role}" if status == "denied"
+                  else f"llm_budget:connection:{role}")
 
 
 def _gemini_block_reason(data: dict) -> str | None:
@@ -337,15 +365,7 @@ def is_retryable(status_or_exc: Any) -> bool:
     if isinstance(status_code, int):
         return status_code in _RETRYABLE_STATUS_CODES
 
-    if isinstance(status_or_exc, (
-        httpx.TimeoutException,
-        httpx.ConnectError,
-        httpx.ReadError,
-        httpx.WriteError,
-        httpx.CloseError,
-        httpx.RemoteProtocolError,
-        _RetryableResponseError,
-    )):
+    if isinstance(status_or_exc, (*_RETRYABLE_TRANSPORT_ERRORS, _RetryableResponseError)):
         return True
 
     # Anthropic SDK は httpx の接続・タイムアウト例外を専用例外で包む。
@@ -650,6 +670,8 @@ async def _complete_once(
     import time as _time
     _t0 = _time.monotonic()
 
+    bound = None
+
     def _finish(text, status, attempt=0, exc=None):
         # 失敗の種別名だけを監査行に残す（str(exc) は URL/APIキーを含み得るので保存しない）。
         # response 処理失敗は内部ラッパーではなく元例外（TypeError/KeyError 等）の型を記録し、
@@ -690,115 +712,122 @@ async def _complete_once(
             wave_errors = getattr(pg, "wave_errors", None)
             if wave_errors is not None:
                 wave_errors.append(f"llm_timeout:{caller}:{_role or provider}")
-        return text, status, status
+        return text, status, bound.denied if status == "denied" else status
 
     for attempt in range(max_retries + 1):
         retry_after = None
-        try:
-            if provider == "claude":
-                # complete_text は自前で retry ループを持つため、SDK 内蔵 retry を per-call で
-                # 無効化して監査 retries を正本にする（共有 client の retry は streaming caller の
-                # ために既定のまま残す）。
-                _claude = (
-                    anthropic_client.with_options(max_retries=0)
-                    if hasattr(anthropic_client, "with_options")
-                    else anthropic_client
-                )
-                response = await asyncio.to_thread(
-                    _claude.messages.create,
-                    model=pg.claude_model,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    timeout=request_timeout,
-                    messages=[{"role": "user", "content": prompt}],
-                )
-                if getattr(response, "stop_reason", None) == "refusal":
-                    return _finish(None, "blocked", attempt)
-                try:
-                    text = response.content[0].text if response.content else None
-                    if text is not None and not isinstance(text, str):
-                        raise TypeError("LLM response text is not a string")
-                except (TypeError, AttributeError, IndexError) as exc:
-                    raise _RetryableResponseError(str(exc)) from exc
-                if text is None or not text.strip():
-                    return _finish(text, "empty", attempt)
-                return _finish(text, "ok", attempt)
-
-            async with httpx.AsyncClient(timeout=request_timeout) as client:
-                if provider == "openai":
-                    response = await client.post(
-                        llm_endpoint.chat_completions_url(pg.openai_base_url),
-                        headers={"Authorization": f"Bearer {api_key}"},
-                        json={
-                            "model": pg.openai_model,
-                            "messages": [{"role": "user", "content": prompt}],
-                            "max_tokens": max_tokens,
-                            "temperature": temperature,
-                        },
+        # bind は試行ごとに作り直す。
+        with llm_gate.bind_pg(pg, purpose=caller, provider=provider) as bound:
+            try:
+                if provider == "claude":
+                    # complete_text は自前で retry ループを持つので、SDK 内蔵の retry は使わず
+                    # 監査行の retries を正本にする。
+                    _claude = (
+                        anthropic_client.with_options(max_retries=0)
+                        if hasattr(anthropic_client, "with_options")
+                        else anthropic_client
                     )
-                elif provider == "gemini":
-                    url = (
-                        "https://generativelanguage.googleapis.com/v1beta/models/"
-                        f"{pg.gemini_model}:generateContent?key={api_key}"
+                    response = await asyncio.to_thread(
+                        llm_gate.run_bound, bound, _claude.messages.create,
+                        model=pg.claude_model,
+                        max_tokens=max_tokens,
+                        # anthropic 1.x の create は temperature 引数を持たない（本文には同じく載る）。
+                        extra_body={"temperature": temperature},
+                        timeout=request_timeout,
+                        messages=[{"role": "user", "content": prompt}],
                     )
-                    response = await client.post(
-                        url,
-                        json={
-                            "contents": [{"parts": [{"text": prompt}]}],
-                            "generationConfig": {
-                                "maxOutputTokens": max_tokens,
-                                "temperature": temperature,
-                            },
-                        },
-                    )
-                else:
-                    response = await client.post(
-                        f"{pg.ollama_url}/api/generate",
-                        json={
-                            "model": pg.ollama_model,
-                            "prompt": prompt,
-                            "stream": False,
-                            "options": {
-                                "temperature": temperature,
-                                "num_predict": max_tokens,
-                            },
-                        },
-                    )
-
-            if response.status_code == 200:
-                try:
-                    data = response.json()
-                    if provider == "openai":
-                        choice = data["choices"][0]
-                        message = choice["message"]
-                        text = message.get("content")
-                        if not text and is_refusal_choice(choice):
-                            return _finish(None, "blocked", attempt)
-                    elif provider == "gemini":
-                        block = _gemini_block_reason(data)
-                        if block is not None:
-                            # 安全ブロック等。再試行しても無駄なので blocked(収束)扱い。
-                            # LLM 全体は生きているため availability は倒さない。
-                            return _finish(None, "blocked", attempt)
-                        text = data["candidates"][0]["content"]["parts"][0]["text"]
-                    else:
-                        text = data["response"]
-                    if not isinstance(text, str):
-                        raise TypeError("LLM response text is not a string")
-                    if not text.strip():
+                    if getattr(response, "stop_reason", None) == "refusal":
+                        return _finish(None, "blocked", attempt)
+                    try:
+                        text = response.content[0].text if response.content else None
+                        if text is not None and not isinstance(text, str):
+                            raise TypeError("LLM response text is not a string")
+                    except (TypeError, AttributeError, IndexError) as exc:
+                        raise _RetryableResponseError(str(exc)) from exc
+                    if text is None or not text.strip():
                         return _finish(text, "empty", attempt)
                     return _finish(text, "ok", attempt)
-                except (ValueError, TypeError, KeyError, IndexError) as exc:
-                    raise _RetryableResponseError(str(exc)) from exc
 
-            if is_content_refusal(response.status_code, getattr(response, "text", "")):
-                return _finish(None, "blocked", attempt)
-            failure: Any = response.status_code
-            retry_after = _retry_after_seconds(response)
-        except Exception as exc:
-            if is_content_refusal(getattr(exc, "status_code", None), exc):
-                return _finish(None, "blocked", attempt)
-            failure = exc
+                async with llm_gate.async_client(timeout=request_timeout) as client:
+                    if provider == "openai":
+                        response = await client.post(
+                            llm_endpoint.chat_completions_url(pg.openai_base_url),
+                            headers={"Authorization": f"Bearer {api_key}"},
+                            json={
+                                "model": pg.openai_model,
+                                "messages": [{"role": "user", "content": prompt}],
+                                "max_tokens": max_tokens,
+                                "temperature": temperature,
+                            },
+                        )
+                    elif provider == "gemini":
+                        url = (
+                            "https://generativelanguage.googleapis.com/v1beta/models/"
+                            f"{pg.gemini_model}:generateContent?key={api_key}"
+                        )
+                        response = await client.post(
+                            url,
+                            json={
+                                "contents": [{"parts": [{"text": prompt}]}],
+                                "generationConfig": {
+                                    "maxOutputTokens": max_tokens,
+                                    "temperature": temperature,
+                                },
+                            },
+                        )
+                    else:
+                        response = await client.post(
+                            f"{pg.ollama_url}/api/generate",
+                            json={
+                                "model": pg.ollama_model,
+                                "prompt": prompt,
+                                "stream": False,
+                                "options": {
+                                    "temperature": temperature,
+                                    "num_predict": max_tokens,
+                                },
+                            },
+                        )
+
+                if response.status_code == 200:
+                    try:
+                        data = response.json()
+                        if provider == "openai":
+                            choice = data["choices"][0]
+                            message = choice["message"]
+                            text = message.get("content")
+                            if not text and is_refusal_choice(choice):
+                                return _finish(None, "blocked", attempt)
+                        elif provider == "gemini":
+                            block = _gemini_block_reason(data)
+                            if block is not None:
+                                # 安全ブロック等。再試行しても無駄なので blocked(収束)扱い。
+                                # LLM 全体は生きているため availability は倒さない。
+                                return _finish(None, "blocked", attempt)
+                            text = data["candidates"][0]["content"]["parts"][0]["text"]
+                        else:
+                            text = data["response"]
+                        if not isinstance(text, str):
+                            raise TypeError("LLM response text is not a string")
+                        if not text.strip():
+                            return _finish(text, "empty", attempt)
+                        return _finish(text, "ok", attempt)
+                    except (ValueError, TypeError, KeyError, IndexError) as exc:
+                        raise _RetryableResponseError(str(exc)) from exc
+
+                if is_content_refusal(response.status_code, getattr(response, "text", "")):
+                    return _finish(None, "blocked", attempt)
+                failure: Any = response.status_code
+                retry_after = _retry_after_seconds(response)
+            except Exception as exc:
+                if is_content_refusal(getattr(exc, "status_code", None), exc):
+                    return _finish(None, "blocked", attempt)
+                failure = exc
+        # SDK は hook の例外を接続エラーに包むので、bind に残った理由を先に見る。
+        if bound.denied:
+            return _finish(None, "denied", attempt, failure)
+        if bound.redirect_status:
+            failure = bound.redirect_status
 
         retryable = is_retryable(failure)
         if attempt >= max_retries or not retryable:

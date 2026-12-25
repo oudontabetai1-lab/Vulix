@@ -13,7 +13,7 @@ from typing import Callable, Optional
 
 from rich.console import Console
 
-from . import output_masks
+from . import llm_gate, output_masks
 from .llm_client import complete_text
 
 console = Console()
@@ -28,8 +28,8 @@ _DETERMINISTIC_RATIO = 2
 
 
 def baseline_status_requires_resume(status: str) -> bool:
-    """一時失敗/空応答だけ baseline の check を resume 回収対象にする。"""
-    return status in {"transient", "empty"}
+    """一時失敗/空応答/送信境界の拒否・上限は baseline の check を resume 回収対象にする。"""
+    return status in {"transient", "empty", "denied", "budget"}
 
 
 def _order_deterministic_first(defaults: list, llm: list, ratio: int = _DETERMINISTIC_RATIO) -> list:
@@ -282,7 +282,7 @@ class PayloadGenerator:
             if str(v).strip()
         }
         self.enable_web_browsing = enable_web_browsing
-        self._anthropic_client = None
+        self._clients = llm_gate.ClientRegistry()  # SDK クライアント
         self._llm_available: Optional[bool] = None
         # 鍵単位の恒久不達（モデル固有 4xx 等）。provider 全体の不達は
         # _provider_llm_unavailable / _llm_available で表す。
@@ -528,24 +528,39 @@ class PayloadGenerator:
     # Client / availability helpers
     # ------------------------------------------------------------------
 
+    def _anthropic_sdk_client(self, kind: str):
+        """接続と revision に固定した SDK クライアント。鍵や宛先が変われば作り直す。"""
+        api_key = os.environ.get("ANTHROPIC_API_KEY")
+        if not api_key:
+            return None
+        try:
+            import anthropic
+        except ImportError:
+            return None
+        spec = llm_gate.spec_for_pg(self, provider="claude")
+
+        def _make():
+            # SDK の既定はリダイレクトを追うので切る。retry は呼び出し側のループだけにする。
+            # 宛先は spec と同じ値を渡す（SDK に env を読み直させない）。
+            if kind == "async":
+                return anthropic.AsyncAnthropic(
+                    api_key=api_key, base_url=spec.base_url, max_retries=0,
+                    http_client=llm_gate.async_client(
+                        getattr(anthropic, "DefaultAsyncHttpxClient", httpx.AsyncClient),
+                        follow_redirects=False))
+            return anthropic.Anthropic(
+                api_key=api_key, base_url=spec.base_url, max_retries=0, http_client=llm_gate.sync_client(
+                    getattr(anthropic, "DefaultHttpxClient", httpx.Client),
+                    follow_redirects=False))
+
+        try:
+            return self._clients.get(spec, kind, _make)
+        except llm_gate.LLMDenied as exc:  # 検査できないクライアント型。使えないものとして扱う
+            llm_gate.note(self, f"llm_denied:{exc.reason}")
+            return None
+
     def _get_anthropic_client(self):
-        if self._anthropic_client is None:
-            api_key = os.environ.get("ANTHROPIC_API_KEY")
-            if api_key:
-                try:
-                    import anthropic
-                    # 共有 client は SDK 既定の retry を保つ。streaming caller（planner/adaptive の
-                    # _call_claude/_stream_claude）は外側 retry を持たず SDK retry に依存するため、
-                    # ここで無効化すると transient 失敗で即 None になり回帰する。
-                    # complete_text は自前 retry を持つので、その呼び出し時だけ per-call で
-                    # with_options(max_retries=0) にして監査 retries を正本化する。
-                    # SDK の既定はリダイレクトを追う。送信判定した宛先以外へ送らない。
-                    self._anthropic_client = anthropic.Anthropic(
-                        api_key=api_key, http_client=getattr(anthropic, "DefaultHttpxClient", httpx.Client)(follow_redirects=False)
-                    )
-                except ImportError:
-                    pass
-        return self._anthropic_client
+        return self._anthropic_sdk_client("sync")
 
     def _get_async_anthropic_client(self):
         """deadline 付き呼び出し用の AsyncAnthropic（キャッシュ）。
@@ -554,25 +569,11 @@ class PayloadGenerator:
         チャンク間隔にしか効かないため overall deadline にならない。async client なら wait_for の
         cancel で HTTP リクエストごと打ち切れる。
         """
-        if getattr(self, "_async_anthropic_client", None) is None:
-            api_key = os.environ.get("ANTHROPIC_API_KEY")
-            if not api_key:
-                return None
-            try:
-                import anthropic
-                self._async_anthropic_client = anthropic.AsyncAnthropic(
-                    api_key=api_key, http_client=getattr(anthropic, "DefaultAsyncHttpxClient", httpx.AsyncClient)(follow_redirects=False)
-                )
-            except ImportError:
-                return None
-        return self._async_anthropic_client
+        return self._anthropic_sdk_client("async")
 
     async def aclose(self) -> None:
-        """キャッシュした AsyncAnthropic の接続プールを閉じる（スキャン終了時・冪等）。"""
-        client = getattr(self, "_async_anthropic_client", None)
-        self._async_anthropic_client = None
-        if client is not None and hasattr(client, "close"):
-            await client.close()
+        """キャッシュした SDK クライアントの接続プールを閉じる（スキャン終了時・冪等）。"""
+        await self._clients.aclose()
 
     async def _check_llm_available(self) -> bool:
         """主接続かフォールバック候補のどれかが使えるか。全滅なら候補尽きを通知する。"""
@@ -621,11 +622,9 @@ class PayloadGenerator:
         if prov == "none":
             return _store(False)
         from . import llm_privacy
+        # 判定するのは推論の宛先。ollama の /api/tags は送る直前に境界が別に確かめる。
         endpoint = llm_privacy.resolve_provider_endpoint(
-            prov,
-            openai_base_url=self.openai_base_url,
-            ollama_url=self.ollama_url,
-        )
+            prov, openai_base_url=self.openai_base_url, ollama_url=self.ollama_url)
         decision = llm_privacy.evaluate_egress_policy(
             llm_privacy.policy_from_pg(self),
             provider=prov,
@@ -652,9 +651,14 @@ class PayloadGenerator:
             return _store(ok)
         # Check Ollama
         try:
-            async with httpx.AsyncClient(timeout=3.0) as client:
-                resp = await client.get(f"{self.ollama_url}/api/tags")
-                ok = resp.status_code == 200
+            with llm_gate.bind_pg(self, purpose="availability", operation="GET /api/tags",
+                                  provider="ollama"):
+                async with llm_gate.async_client(timeout=3.0) as client:
+                    resp = await client.get(f"{self.ollama_url}/api/tags")
+                    ok = resp.status_code == 200
+        except llm_gate.LLMDenied as exc:
+            # 許可先が推論のパスだけなら一覧は送れないので、確認を省いて推論へ進む。
+            ok = exc.reason == "endpoint_not_allowed"
         except Exception:
             ok = False
         if not ok:
@@ -834,15 +838,16 @@ class PayloadGenerator:
                     from .llm_web_tools import research_vulnerability
                     try:
                         # LLM-007: 対象 URL/host を外部検索へ送らない。check_type の汎用検索のみ。
-                        web_ctx = await research_vulnerability(check_type, "")
-                        prompt = (
-                            f"{web_ctx}\n\n"
-                            f"Use the above web intelligence to generate more targeted payloads.\n\n"
-                            f"{prompt}"
-                        )
-                        console.print(
-                            f"[dim cyan][Web] Research injected into payload prompt ({check_type})[/dim cyan]"
-                        )
+                        web_ctx = await research_vulnerability(check_type, "", pg=self)
+                        if web_ctx:
+                            prompt = (
+                                f"{web_ctx}\n\n"
+                                f"Use the above web intelligence to generate more targeted payloads.\n\n"
+                                f"{prompt}"
+                            )
+                            console.print(
+                                f"[dim cyan][Web] Research injected into payload prompt ({check_type})[/dim cyan]"
+                            )
                     except Exception:
                         pass
 
@@ -891,135 +896,3 @@ class PayloadGenerator:
             if payloads is None and status == "ok":
                 status = "empty"
         return (payloads, status) if return_status else payloads
-
-    # ------------------------------------------------------------------
-    # Screenshot vision analysis
-    # ------------------------------------------------------------------
-
-    async def analyze_screenshot_for_vuln(
-        self, screenshot_b64: str, page_url: str
-    ) -> Optional[str]:
-        """
-        スクリーンショット画像を LLM ビジョン API で解析し、
-        画面上に見えるセキュリティ上の問題を検出する。
-
-        対応プロバイダー: claude, openai
-        それ以外 (ollama / gemini / none) の場合は None を返す。
-
-        Parameters
-        ----------
-        screenshot_b64 : base64 エンコードされた PNG 画像文字列
-        page_url       : 画像の元になったページ URL (プロンプトに含める)
-
-        Returns
-        -------
-        str  : LLM の分析テキスト (100 語以内)
-        None : ビジョン未対応 / API キー未設定 / エラー時
-        """
-        from .content_provenance import ContentSource, ContentType, wrap_untrusted_observation
-        clean_page_url = wrap_untrusted_observation(
-            page_url or "",
-            source=ContentSource.HTTP.value,
-            origin=page_url or "",
-            content_type=ContentType.OBSERVATION.value,
-        ).format_tagged_block()
-        vision_prompt = (
-            f"This is a screenshot of the web page at {clean_page_url}.\n"
-            "As a web security tester, identify any VISIBLE security issues:\n"
-            "- Error messages leaking stack traces, file paths, or DB info\n"
-            "- Unescaped HTML or <script> tags rendered in the page\n"
-            "- Sensitive data exposure (tokens, keys, PII)\n"
-            "- Unusual warning dialogs or unexpected redirects\n"
-            "Reply in under 100 words. If no issues visible, reply 'No visible issues'."
-        )
-
-        from . import llm_privacy
-        from .llm_client import record_llm_call
-        egress = llm_privacy.prepare_llm_egress(
-            self,
-            vision_prompt,
-            caller="payload_gen.analyze_screenshot",
-            source_categories=("screenshot", "http", "prompt"),
-        )
-        if not egress.allowed:
-            record_llm_call(
-                self, provider=self.provider, role=self.current_role(),
-                model=getattr(self, f"{self.provider}_model", "") or "",
-                timeout_seconds=0.0, elapsed_seconds=0.0,
-                status="blocked", retries=0,
-                prompt_chars=len(vision_prompt), response_chars=0,
-                caller="payload_gen.analyze_screenshot",
-                destination=egress.destination,
-                sent_categories=egress.sent_categories,
-                redaction_counts=egress.redaction_counts,
-                privacy_decision="blocked",
-                privacy_reason=egress.reason,
-            )
-            return None
-        vision_prompt = egress.sanitized_prompt
-
-        if self.provider == "claude":
-            client = self._get_anthropic_client()
-            if not client:
-                return None
-            try:
-                import asyncio
-                msg = await asyncio.to_thread(
-                    client.messages.create,
-                    model=self.claude_model,
-                    max_tokens=300,
-                    messages=[{
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "image",
-                                "source": {
-                                    "type": "base64",
-                                    "media_type": "image/png",
-                                    "data": screenshot_b64,
-                                },
-                            },
-                            {"type": "text", "text": vision_prompt},
-                        ],
-                    }],
-                )
-                return msg.content[0].text if msg.content else None
-            except Exception as exc:
-                console.print(f"[dim yellow]Screenshot analysis error (claude): {type(exc).__name__}[/dim yellow]")
-                return None
-
-        elif self.provider == "openai":
-            from . import llm_endpoint
-            api_key = self.openai_api_key
-            if not api_key:
-                return None
-            try:
-                async with httpx.AsyncClient(timeout=30.0) as hc:
-                    r = await hc.post(
-                        llm_endpoint.chat_completions_url(self.openai_base_url),
-                        headers={"Authorization": f"Bearer {api_key}"},
-                        json={
-                            "model": self.openai_model,
-                            "max_tokens": 300,
-                            "messages": [{
-                                "role": "user",
-                                "content": [
-                                    {
-                                        "type": "image_url",
-                                        "image_url": {
-                                            "url": f"data:image/png;base64,{screenshot_b64}"
-                                        },
-                                    },
-                                    {"type": "text", "text": vision_prompt},
-                                ],
-                            }],
-                        },
-                    )
-                    r.raise_for_status()
-                    return r.json()["choices"][0]["message"]["content"]
-            except Exception as exc:
-                console.print(f"[dim yellow]Screenshot analysis error (openai): {type(exc).__name__}[/dim yellow]")
-                return None
-
-        # ollama / gemini / none: ビジョン未対応
-        return None

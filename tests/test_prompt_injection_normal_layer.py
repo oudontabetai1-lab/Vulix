@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
+from types import SimpleNamespace
 
 import pytest
 
@@ -369,6 +370,12 @@ def test_payload_gen_format_prompt_template_sanitizes_without_altering_payload_s
 # 6. llm_web_tools tests
 # ---------------------------------------------------------------------------
 
+def _web_pg():
+    """検索・取得を送れる設定。"""
+    return SimpleNamespace(
+        enable_web_browsing=True, llm_send_policy="external_explicit", allow_external_llm=True)
+
+
 @pytest.mark.asyncio
 async def test_llm_web_tools_search_web_envelopes_results():
     """Verify search_web envelopes DuckDuckGo results as untrusted web tool output."""
@@ -385,7 +392,7 @@ async def test_llm_web_tools_search_web_envelopes_results():
 
     with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_post:
         mock_post.return_value = mock_resp
-        output = await search_web("cve exploit")
+        output = await search_web("cve exploit", pg=_web_pg())
 
     assert '<untrusted_target_data source="web"' in output
     assert 'content_type="tool-output"' in output
@@ -413,7 +420,7 @@ async def test_llm_web_tools_fetch_url_envelopes_content():
 
     with patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get:
         mock_get.return_value = mock_resp
-        output = await fetch_url("https://external.test/article")
+        output = await fetch_url("https://external.test/article", pg=_web_pg())
 
     assert '<untrusted_target_data source="web" origin="https://external.test/article"' in output
     assert 'content_type="observation"' in output

@@ -7,13 +7,21 @@ attack planning and payload generation with live intelligence:
   - Fetch CVE / exploit-db / security advisory pages
   - Discover real-world bypass payloads for specific WAFs or frameworks
 
-No API key is required.  All requests use httpx with standard async patterns.
+No API key is required.
+
+検索・取得も外部送信なので、LLM と同じ送信境界（:mod:`wscan.llm_gate`）を通す。Web 参照が ON で、
+送信ポリシーが ``external_explicit`` かつ外部送信を明示許可したときだけ送る。送れないときは理由を
+``wave_errors`` に残して空文字を返す。取得先は ``https`` の公開 IP だけで、リダイレクトは追わない。
 """
 from __future__ import annotations
 
 import re
+from typing import Any
 from urllib.parse import urlparse
+
 import httpx
+
+from . import llm_gate, llm_privacy
 
 _TIMEOUT = 20.0
 _HEADERS = {
@@ -23,7 +31,7 @@ _HEADERS = {
 }
 
 # DuckDuckGo "lite" HTML endpoint — works without JS or API key
-_DDG_ENDPOINT = "https://html.duckduckgo.com/html/"
+_DDG_ENDPOINT = llm_gate.WEB_SEARCH_URL
 
 
 # 匿名化はブロックリスト（危険な形を列挙）ではなくアローリストで行う。URL 文法（host/path/
@@ -112,20 +120,38 @@ def build_planner_web_query(tech_hints: str, target_url: str = "") -> str:
     return ("web application vulnerability " + " ".join(safe)).strip()
 
 
-async def search_web(query: str, max_results: int = 5) -> str:
+async def _request(pg: Any, method: str, url: str, **kwargs) -> str | None:
+    """境界を通して 1 回だけ送り、本文を返す。送れないときは理由を記録して None。"""
+    if not getattr(pg, "enable_web_browsing", False):
+        llm_gate.note(pg, "llm_web_tools_blocked:web_browsing_disabled")
+        return None
+    spec = llm_gate.ConnectionSpec("web_tools", "web_tools", "")
+    with llm_gate.bind_spec(spec, purpose="web_tools", operation=f"{method.upper()} web",
+                            policy=llm_privacy.policy_from_pg(pg)):
+        try:
+            async with llm_gate.async_client(
+                headers=_HEADERS, follow_redirects=False, timeout=_TIMEOUT
+            ) as client:
+                resp = await getattr(client, method)(url, **kwargs)
+                resp.raise_for_status()
+                return resp.text
+        except llm_gate.LLMDenied as exc:
+            llm_gate.note(pg, f"llm_web_tools_blocked:{exc.reason}")
+            return None
+
+
+async def search_web(query: str, max_results: int = 5, pg: Any = None) -> str:
     """
     Search DuckDuckGo and return top result titles + snippets as plain text.
 
     Returns a formatted string ready to inject into an LLM prompt.
     Returns an error string (never raises) so callers can always proceed.
+    Returns "" when the send is not allowed.
     """
     try:
-        async with httpx.AsyncClient(
-            headers=_HEADERS, follow_redirects=True, timeout=_TIMEOUT
-        ) as client:
-            resp = await client.post(_DDG_ENDPOINT, data={"q": query})
-            resp.raise_for_status()
-            html = resp.text
+        html = await _request(pg, "post", _DDG_ENDPOINT, data={"q": query})
+        if html is None:
+            return ""
     except Exception as exc:
         from .content_provenance import ContentSource, ContentType, wrap_untrusted_observation
 
@@ -173,19 +199,16 @@ async def search_web(query: str, max_results: int = 5) -> str:
     ).format_tagged_block()
 
 
-async def fetch_url(url: str, max_chars: int = 3000) -> str:
+async def fetch_url(url: str, max_chars: int = 3000, pg: Any = None) -> str:
     """
     Fetch *url* and return its text content with HTML/JS/CSS stripped.
 
-    Returns an error string (never raises).
+    Returns an error string (never raises), or "" when the send is not allowed.
     """
     try:
-        async with httpx.AsyncClient(
-            headers=_HEADERS, follow_redirects=True, timeout=_TIMEOUT
-        ) as client:
-            resp = await client.get(url)
-            resp.raise_for_status()
-            html = resp.text
+        html = await _request(pg, "get", url)
+        if html is None:
+            return ""
     except Exception as exc:
         from .content_provenance import ContentSource, ContentType, wrap_untrusted_observation
 
@@ -213,7 +236,7 @@ async def fetch_url(url: str, max_chars: int = 3000) -> str:
     ).format_tagged_block()
 
 
-async def research_vulnerability(check_type: str, context: str) -> str:
+async def research_vulnerability(check_type: str, context: str, pg: Any = None) -> str:
     """
     Convenience wrapper: search for known exploits / bypass techniques
     relevant to *check_type* in the given *context* (URL, technology, etc.).
@@ -244,7 +267,9 @@ async def research_vulnerability(check_type: str, context: str) -> str:
         "web application vulnerability "
     )
     query = query_template.replace("{ctx}", safe_context[:80])
-    results = await search_web(query, max_results=4)
+    results = await search_web(query, max_results=4, pg=pg)
+    if not results:
+        return ""
     intelligence = (
         f"--- Web Intelligence ({check_type}) ---\n"
         f"Query: {query}\n\n"

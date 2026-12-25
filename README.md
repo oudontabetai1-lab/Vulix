@@ -1010,6 +1010,13 @@ python3 main.py scan https://example.com \
 - **機密最小化と参照 ID**: `Cookie` / `Set-Cookie` / `Authorization` / CSRF トークン / 資格情報 / PII（メールアドレス・電話番号・カード番号・秘密鍵など）を送信境界で検出し除去またはマスキングします。原文はスキャン単位で分離されたローカル証跡にのみ保持し、LLM へは安全な参照 ID のみを渡します。機密判断不能なバイナリや高エントロピー塊は送信を保留します。
 - **非信頼データの分離と監査**: DOM / HTTP / ノート / ツール出力は非信頼データとして指示から分離し provenance を付与します。`llm_calls.jsonl` には送信先・送信カテゴリ・マスク件数のみを記録し、生シークレットは残しません。ダッシュボード設定 API（`/api/v1/settings/llm/test`・`/api/v1/settings/llm/models`）から接続テストとモデル候補取得を行えます。判定に使う送信ポリシー・外部許可・許可エンドポイントはサーバー側の設定（config / CLI / serve 既定）が正で、リクエスト本文の値はそれを狭める方向にしか効きません（外部許可や許可リストの拡張は無効）。サーバー保存の API キーは、設定済みの base URL と完全に一致する送信先にだけ付き、本文で別の URL を指定した場合はキー無しで到達確認します。
 
+- **送信直前の検査**: LLM への要求（推論、到達確認、モデル一覧、Agent）は、送る直前に接続の宛先・操作（chat completions、`/api/generate` など実装している操作だけ）・送信ポリシー・認証ヘッダを照合します。合わない要求は送らず、レポートの `llm_denied:<理由>:<役割>` に残して、候補があれば次の接続へ切り替えます（`--resume` で未完の検査を再実行できます）。リダイレクトは追いません。
+  - `ANTHROPIC_BASE_URL` で中継先を使う場合は、送信ポリシーの判定・到達確認・実際の送信のすべてが中継先になります。`allowed_endpoints` には中継先を指定してください。Claude は中継先がループバックでも外部として扱い、`local_only` では送りません（`external_explicit` と `allow_external_llm` が必要です）。
+  - `allowed_endpoints` に推論のパスだけ（例 `http://localhost:11434/api/generate`）を指定した場合、到達確認（`/api/tags`）は送らずに推論へ進みます。
+  - SDK 内部の自動再試行は使いません（自動設定の Claude 呼び出しは SDK 既定のままです）。Agent モードは一時的な失敗（下記と同じ分類）を `llm.max_retries` 回まで試し直し、`Retry-After` を尊重します。逐次（streaming）の呼び出しは試し直しません。
+- **LLM の Web 検索**: 「LLM Web 閲覧」を ON にしても、`external_explicit` かつ `allow_external_llm` のときだけ外部へ検索を送ります。それ以外は送らず、`llm_web_tools_blocked:<理由>` に残します。取得先は `https` の公開 IP に限り、リダイレクトは追いません。
+- **依存ライブラリ自身の通信は止めています**: Agent が使う browser-use の利用統計・版確認・拡張機能のダウンロード・価格表の取得・クラウド同期は、利用者の環境変数に関係なく無効です。
+
 ### `llm_client` による一元化
 
 ペイロード、adaptive、レポート分析、修正提案などの生テキスト LLM 呼び出しは共通クライアントを使います。`llm.timeout_seconds` は1回のタイムアウト、`llm.max_retries` は初回の後に行う最大リトライ回数です。役割別モデルは呼び出し前に切り替えます。
