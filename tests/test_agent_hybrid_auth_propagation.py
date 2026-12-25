@@ -41,6 +41,8 @@ def test_agent_and_hybrid_phase1_kwargs_propagation(tmp_path, monkeypatch, mode)
         "exclude_fields": ["csrf_token"],
     }
     if not is_agent:
+        # llm=none だけでは偵察も飛ばすので、偵察の LLM を明示する（engine は偽物で送信しない）
+        scan_data["hybrid_llm"] = "ollama"
         # ダッシュボードで切った決定論確認ツールが Hybrid 偵察まで届くこと
         scan_data["agent_grounding_tools"] = False
 

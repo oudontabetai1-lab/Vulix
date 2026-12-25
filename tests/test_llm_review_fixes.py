@@ -528,7 +528,7 @@ def test_shipped_fallback_defaults_keep_saved_values(tmp_path, override, fallbac
 
 @pytest.mark.parametrize("yaml_fb", [False, True], ids=["saved-only", "yaml-fallback"])
 @pytest.mark.parametrize("explicit", [False, True], ids=["unspecified", "explicit"])
-@pytest.mark.parametrize("path", ["cli", "serve", "agent", "recon"])
+@pytest.mark.parametrize("path", ["cli", "serve", "agent", "agent-url", "recon"])
 def test_explicit_destination_is_not_replaced_by_saved_fallback(monkeypatch, tmp_path, path, explicit, yaml_fb):
     _isolate(monkeypatch, tmp_path)
     _save_settings(tmp_path)
@@ -537,12 +537,15 @@ def test_explicit_destination_is_not_replaced_by_saved_fallback(monkeypatch, tmp
                        ("llm_fallback", fallback)):
         monkeypatch.setitem(main._CFG, key, value)
     expected = ["y"] if yaml_fb else [] if explicit else ["low"]
-    if path in ("agent", "recon"):
-        # 偵察の指定は hybrid_llm。llm は Phase 2 のもので、偵察の指定には数えない。
+    if path in ("agent", "agent-url", "recon"):
+        # 偵察の指定は hybrid_llm。llm と URL は Phase 2 のもので、偵察の指定には数えない。
         cfg = {"agent": {"llm": "ollama"} if explicit else {},
-               "recon": {"hybrid_llm": "ollama"} if explicit else {"llm": "ollama"}}[path]
+               "agent-url": {"openai_base_url": LOCAL_OAI} if explicit else {},
+               "recon": {"hybrid_llm": "ollama"} if explicit else
+                        {"llm": "openai_compatible", "openai_base_url": LOCAL_OAI}}[path]
+        role = path.partition("-")[0]
         args = main._agent_llm_fallback_args(
-            "ollama", "m", LOCAL_OLL, "", main._agent_saved_fallback_state(None, cfg, path), None, role=path)
+            "ollama", "m", LOCAL_OLL, "", main._agent_saved_fallback_state(None, cfg, role), None, role=role)
         assert [eff.connection_id for eff, _ in args["llm_fallbacks"]] == expected
         return
     saved_llm = (main._serve_saved_llm({"llm": "ollama"} if explicit else {}, None) if path == "serve" else
@@ -577,7 +580,7 @@ def test_capability_input_limit_and_single_write(monkeypatch, tmp_path):
     assert len(post(500).json()["capabilities"]) == 500 and len(writes) == 1
 
 
-def test_agent_reads_capabilities_of_the_connection_it_uses():
+def test_agent_reads_capabilities_of_the_connection_it_uses(monkeypatch):
     llm_cache.update_model_capabilities(
         "y", 0, "y-m", {"tool_calling": {"state": "unsupported", "source": "user"}},
         fingerprint=llm_cache.connection_fingerprint("ollama", _Y["base_url"]))
@@ -587,8 +590,15 @@ def test_agent_reads_capabilities_of_the_connection_it_uses():
     assert "capability_unsupported:tool_calling" in asyncio.run(agent(_Y["base_url"]).run()).error
     # 同じ id でも宛先が違えば、記録した能力を流用しない
     assert agent(LOCAL_OLL)._model_capabilities("agent")["tool_calling"]["state"] == "unknown"
-    switched = agent(_Y["base_url"])
-    switched.config_snapshot, switched._fallback_connection_id = None, "y"  # 起動前に予備へ切り替えた後
+    # 起動前に予備へ切り替えた後は、切り替え先の接続で読む
+    async def problem(_provider, _base, ollama_url, *_args, **_kwargs):
+        return None if ollama_url == _Y["base_url"] else "unreachable"
+
+    monkeypatch.setattr("wscan.llm_agent_browser._agent_llm_problem", problem)
+    switched = agent(LOCAL_OLL)
+    switched.llm_fallbacks = [(snap.resolve_role("agent"), None)]
+    asyncio.run(switched._select_llm_connection())
+    switched.config_snapshot = None  # 役割の割り当てからは id を得られない形にする
     assert switched._model_capabilities("agent")["tool_calling"]["state"] == "unsupported"
 
 

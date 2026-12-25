@@ -1705,10 +1705,10 @@ def _agent_saved_fallback_state(monitor, cfg: dict, role: str):
 
     yaml_cfg = (monitor.llm_yaml_cfg if (monitor is not None and monitor.llm_yaml_cfg is not None)
                 else (_CFG.get("llm_raw") if isinstance(_CFG.get("llm_raw"), dict) else {}))
-    # 偵察の指定は hybrid_*。画面の ``llm`` は Phase 2 のもの。
-    llm_key, prefix = ("llm", "agent") if role == "agent" else ("hybrid_llm", "hybrid")
-    explicit = any(cfg.get(k) for k in (
-        llm_key, f"{prefix}_model", f"{prefix}_ollama_url", "openai_base_url", "llm_connection"))
+    # 偵察の指定は hybrid_*。``llm`` と ``openai_base_url`` だけなら Phase 2 のもの。
+    keys = (("llm", "agent_model", "agent_ollama_url", "openai_base_url") if role == "agent"
+            else ("hybrid_llm", "hybrid_model", "hybrid_ollama_url"))
+    explicit = any(cfg.get(k) for k in (*keys, "llm_connection"))
     return SavedLLM(saved_raw, corrupt, yaml_cfg, explicit_default=True, explicit_target=explicit)
 
 
