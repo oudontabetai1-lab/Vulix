@@ -4,10 +4,12 @@ LLM への送信は httpx の transport を差し替えて受けるので、ど�
 """
 from __future__ import annotations
 
+import ast
 import asyncio
 import contextlib
 import json
 import socket
+from pathlib import Path
 
 import httpx
 import pytest
@@ -18,6 +20,7 @@ import tests.test_adaptive_checkpoint_retry as adaptive_harness
 import wscan.llm_agent_browser as agent_browser
 import wscan.monitor as monitor_mod
 from wscan import llm_client, llm_gate, llm_privacy, llm_profiles, llm_settings, output_masks
+from wscan.agent_engine import AgentEngine
 from wscan.engine import ScanEngine
 from wscan.llm_profiles import EffectiveLLM, SavedLLM
 from wscan.monitor import MonitorServer
@@ -157,6 +160,36 @@ def test_unreadable_saved_default_stops_instead_of_using_builtin(sent, lost):
     assert not disabled.corrupt_blocked
 
 
+@pytest.mark.parametrize("stored,backup,delete", [
+    ({"connections": [{"id": "default", "provider": "claude", "bogus": 1}]}, False, "connections/default?revision=0"),
+    ({"connections": "x"}, False, "unreadable"),
+    (None, True, "unreadable"),
+    (None, True, ""),  # .corrupt は id default の保存し直しだけでも解ける
+])
+def test_the_operations_named_in_the_stop_reason_release_it(monitor, tmp_path, stored, backup, delete):
+    settings = tmp_path / "wscan_settings.json"
+    corrupt = tmp_path / "wscan_settings.json.corrupt"
+    if stored:
+        settings.write_text(json.dumps({"llm": stored}), encoding="utf-8")
+    if backup:
+        corrupt.write_text("{broken", encoding="utf-8")
+
+    def reasons():
+        raw = json.loads(settings.read_text(encoding="utf-8")).get("llm") if settings.exists() else None
+        return llm_profiles.resolve_llm_config({}, {}, raw, corrupt_backup=corrupt.exists()).unusable_reasons
+
+    reason = reasons()[0]
+    assert reason in (llm_profiles.LOST_DEFAULT_REASON, llm_profiles.CORRUPT_SETTINGS_REASON)
+    with TestClient(monitor.app, base_url="http://127.0.0.1") as client:
+        if delete:
+            assert f"DELETE /api/v1/settings/llm/{delete}" in reason
+            assert client.delete(f"/api/v1/settings/llm/{delete}").status_code == 200
+        assert client.post("/api/v1/settings/llm/connections", json={
+            "id": "default", "provider": "openai_compatible", "base_url": f"{BASE}/v1", "model": "m",
+            "allow_private": True, "auth": {"type": "none"}}).status_code == 200
+    assert reasons() == ()
+
+
 @pytest.mark.parametrize("corrupt", [False, True])
 @pytest.mark.parametrize("fallback,tag", [("gone", "corrupt_missing"), ("off", "disabled"), ("bad", "unreadable")])
 def test_broken_fallback_is_skipped_without_stopping_roles(tmp_path, corrupt, fallback, tag):
@@ -286,26 +319,32 @@ def test_llm_output_returned_by_the_api_is_masked(monitor, sent):
 
 
 @pytest.mark.parametrize("path", ["/api/v1/settings/llm/test", "/api/v1/settings/llm/models"])
-def test_probe_of_a_selected_yaml_connection_sends_only_its_own_key(monitor, sent, path):
+def test_probe_of_a_selected_yaml_connection_sends_only_its_own_key(monitor, sent, monkeypatch, path):
     with TestClient(monitor.app, base_url="http://127.0.0.1") as client:
         client.post(path, json={"llm_connection": "y1"})
         assert [h.get("authorization") for _u, h, _b in sent] == [f"Bearer {YAML_KEY}"]
         sent.clear()
-        client.post(path, json={"llm_connection": "y2"})  # api_key_env が無ければ何も付けない
-    assert all("authorization" not in h for _u, h, _b in sent)
+        client.post(path, json={"llm_connection": "y2"})  # api_key_env が無ければ環境のキーは付けない
+        assert [h.get("authorization") for _u, h, _b in sent] == ["Bearer no-api-key"]
+        assert not {ENV_KEY, YAML_KEY} & {w for _u, h, _b in sent for v in h.values() for w in v.split()}
+        sent.clear()
+        monkeypatch.delenv("Y1_KEY")
+        refused = client.post(path, json={"llm_connection": "y1"})  # 書いた api_key_env に値が無ければ送らない
+    assert sent == [] and "missing_api_key" in refused.text
 
 
-@pytest.mark.parametrize("cid,expected", [("y1", YAML_KEY), ("y2", None)])
+@pytest.mark.parametrize("cid,expected", [("y1", YAML_KEY), ("y2", "no-api-key")])
 def test_scan_and_agent_use_the_selected_yaml_key(monitor, sent, cid, expected):
     cfg = {"url": "http://fixture.test/", "llm_connection": cid, "llm_send_policy": "local_only"}
     pg = PayloadGenerator(provider="openai_compatible", llm_connections=YAML["connections"],
                           saved_llm=SavedLLM(None, False, YAML, True, cid))
     _complete(pg)
-    assert [h.get("authorization") for _u, h, _b in sent] == ([f"Bearer {expected}"] if expected else [])
+    assert [h.get("authorization") for _u, h, _b in sent] == [f"Bearer {expected}"]
+    assert not any(ENV_KEY in v for _u, h, _b in sent for v in h.values())
 
     resolved = main._resolve_serve_llm(cfg, monitor, mode="agent")
     key_args = main._agent_selected_key_args(resolved)
-    assert key_args == {"llm_api_key": expected or ""}
+    assert key_args == {"llm_api_key": expected}
     sent.clear()
     candidate = EffectiveLLM(provider="ollama", base_url=BASE, model="c", api_key_env="",
                              connection_id="alt", source="yaml")
@@ -313,7 +352,8 @@ def test_scan_and_agent_use_the_selected_yaml_key(monitor, sent, cid, expected):
         target_url="http://fixture.test/", llm_provider="openai", llm_model="m", llm_base_url=resolved.base_url,
         llm_send_policy="local_only", llm_fallbacks=[(candidate, None)], **key_args)
     asyncio.run(scanner._select_llm_connection())  # 起動前の確認
-    assert sent[0][1].get("authorization") == (f"Bearer {expected}" if expected else None)
+    assert sent[0][1].get("authorization") == f"Bearer {expected}"
+    assert not any(ENV_KEY in v for _u, h, _b in sent for v in h.values())
 
 
 def test_agent_inference_uses_the_selected_yaml_key(sent):
@@ -325,9 +365,35 @@ def test_agent_inference_uses_the_selected_yaml_key(sent):
         api_key_override=YAML_KEY)
     asyncio.run(model.ainvoke([UserMessage(content="hi")]))
     assert [h["authorization"] for _u, h, _b in sent] == [f"Bearer {YAML_KEY}"]
-    with pytest.raises(RuntimeError):  # 接続にキーが無ければ env で埋めない
+    with pytest.raises(RuntimeError):  # api_key_env の値が無い接続は env で埋めない
         agent_browser._build_llm("openai", "m", base_url=f"{BASE}/y2/v1", llm_send_policy="local_only",
                                  api_key_override="")
+
+
+@pytest.mark.parametrize("method", ["run", "run_recon"])
+def test_agent_engine_hands_the_selected_key_to_the_scanner(tmp_path, monkeypatch, method):
+    keys: list = []
+
+    def scanner(**kwargs):
+        keys.append(kwargs.get("llm_api_key"))
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(agent_browser, "AgentBrowserScanner", scanner)
+    engine = AgentEngine("http://fixture.test/", output_dir=str(tmp_path), llm_api_key=YAML_KEY)
+    with pytest.raises(RuntimeError, match="stop"):
+        asyncio.run(getattr(engine, method)())
+    assert keys == [YAML_KEY]
+
+
+def test_serve_passes_the_selected_key_to_both_agent_engines():
+    # serve は起動せず、main.py が AgentEngine を作る箇所の引数を読む。
+    tree = ast.parse(Path(main.__file__).read_text(encoding="utf-8"))
+    passed = {
+        ast.unparse(kw.value)
+        for call in ast.walk(tree) if isinstance(call, ast.Call) and getattr(call.func, "id", "") == "AgentEngine"
+        for kw in call.keywords if kw.arg is None
+    }
+    assert {f"_agent_selected_key_args(_resolved_{stage})" for stage in ("agent", "recon")} <= passed
 
 
 # ── 接続を直せば作れる適応の単位は、完了にしない ────────────────────────

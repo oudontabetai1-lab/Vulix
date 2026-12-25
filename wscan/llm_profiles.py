@@ -681,9 +681,9 @@ def resolve_connection_api_key(conn: LLMConnection) -> str | None:
             return val.strip() if val and val.strip() else None
         if conn.selected:
             # llm_connection で選んだ接続には、その接続が名指ししたキーだけを付ける。
-            # api_key_env が無ければ、宛先が公式に固定のときだけ公式のキーを使う。
+            # api_key_env が無ければ、宛先が公式に固定のときだけ公式のキー、ほかは中身の無い値で送る。
             official = conn.raw_provider == "openai" and conn.base_url == llm_endpoint.DEFAULT_OPENAI_BASE
-            return llm_endpoint.resolve_api_key("openai") if official else None
+            return llm_endpoint.resolve_api_key("openai") if official else llm_endpoint.NO_API_KEY
         # 暗黙の default 接続の送信先は、要求の openai_base_url でありうる。
         return llm_endpoint.resolve_api_key(conn.raw_provider, conn.base_url if conn.implicit else None)
     return None
@@ -692,11 +692,12 @@ def resolve_connection_api_key(conn: LLMConnection) -> str | None:
 CORRUPT_SETTINGS_REASON = (
     "設定ファイル wscan_settings.json が壊れているか読めません（壊れたファイルは .corrupt へ退避します）。"
     "意図しない既定先への送信を防ぐため LLM を開始しません。"
-    "接続を保存し直すか、不要な退避通知を片付けて（DELETE /api/v1/settings/llm/unreadable）から再実行してください。"
+    "id が default の接続を保存し直すか、退避ファイルを片付けて（DELETE /api/v1/settings/llm/unreadable）から再実行してください。"
 )
 LOST_DEFAULT_REASON = (
     "保存した接続 default（または llm 節）が読めません。意図しない既定先への送信を防ぐため LLM を開始しません。"
-    "接続を保存し直すか削除する（構造の破損は DELETE /api/v1/settings/llm/unreadable）と再実行できます。"
+    "default の行が読めない場合は DELETE /api/v1/settings/llm/connections/default?revision=0 で削除し、"
+    "llm 節の構造が壊れている場合は DELETE /api/v1/settings/llm/unreadable で片付けてから、保存し直してください。"
 )
 
 
@@ -1131,7 +1132,7 @@ class ResolvedRequestLLM:
     secret_store: Any = None
     corrupt_blocked: bool = False
     unusable_reasons: tuple[str, ...] = ()
-    # ``llm_connection`` で選んだ OpenAI 系の接続に付けるキー（"" は付けない、None は対象外）。
+    # ``llm_connection`` で選んだ OpenAI 系の接続に付けるキー（"" は api_key_env の値が無い、None は対象外）。
     selected_key: str | None = None
 
     def to_probe_dict(self) -> dict[str, Any]:

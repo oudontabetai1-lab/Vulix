@@ -1468,7 +1468,7 @@ class AgentBrowserScanner:
         # 明示されたフォールバック候補 (EffectiveLLM, API キー)。起動前の選択にだけ使う。
         self.llm_fallbacks = list(llm_fallbacks or [])
         self.llm_max_retries = max(0, int(llm_max_retries))
-        # None は環境変数の既定。文字列は ``llm_connection`` で選んだ接続のキーだけ（"" は付けない）。
+        # None は環境変数の既定。文字列は ``llm_connection`` で選んだ接続のキーだけ（"" は api_key_env の値が無い）。
         self.llm_api_key = llm_api_key
         self.llm_connection_trace: dict[str, str] = {}
         self.llm_input_block_gaps: list[str] = []

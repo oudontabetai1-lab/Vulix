@@ -218,7 +218,7 @@ def test_setup_masks_a_saved_key_echoed_by_the_model(tmp_path, monkeypatch, wire
 
 
 @pytest.mark.parametrize("mode", ["agent_mode", "hybrid_mode"])
-@pytest.mark.parametrize("cid,expected", [("y1", "sk-yaml-limits-000333"), ("y2", "")])
+@pytest.mark.parametrize("cid,expected", [("y1", "sk-yaml-limits-000333"), ("y2", "no-api-key")])
 def test_serve_gives_the_agent_only_the_selected_key(tmp_path, monkeypatch, mode, cid, expected):
     captured = _isolate(monkeypatch, tmp_path)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-env-dummy")
