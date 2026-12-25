@@ -20,19 +20,20 @@ from wscan.audit_detail import (
     sanitize_audit_detail,
     sanitize_audit_entry,
 )
+from wscan.crawl_graph import generate_node_id
 from wscan.monitor import MonitorServer
 from wscan.traffic_reader import MAX_PAGE_LIMIT, read_traffic_log
 
 ROOT = Path(__file__).resolve().parents[1]
 
-SENTINEL_USERINFO = "SENTINEL_USER_SECRET_9001"
-SENTINEL_QUERY = "SENTINEL_QUERY_TOKEN_9002"
-SENTINEL_BEARER = "SENTINEL_BEARER_JWT_9003"
-SENTINEL_COOKIE = "SENTINEL_COOKIE_SESS_9004"
-SENTINEL_SETCOOKIE = "SENTINEL_SETCOOKIE_9005"
-SENTINEL_POST = "SENTINEL_POST_PASS_9006"
-SENTINEL_JSON = "SENTINEL_JSON_KEY_9007"
-SENTINEL_CFG = "SENTINEL_CFG_URL_SECRET_9008"
+SECRET_USERINFO = "SECRET_USER_VAL_9001"
+SECRET_QUERY = "SECRET_QUERY_TOKEN_9002"
+SECRET_BEARER = "SECRET_BEARER_JWT_9003"
+SECRET_COOKIE = "SECRET_COOKIE_SESS_9004"
+SECRET_SETCOOKIE = "SECRET_SETCOOKIE_9005"
+SECRET_POST = "SECRET_POST_PASS_9006"
+SECRET_JSON = "SECRET_JSON_KEY_9007"
+SECRET_CFG = "SECRET_CFG_URL_VAL_9008"
 
 
 def _seed_traffic_file(log_path: Path, count: int, *, start: int = 0, append: bool = False) -> None:
@@ -44,60 +45,60 @@ def _seed_traffic_file(log_path: Path, count: int, *, start: int = 0, append: bo
                 "id": f"req_{i:05d}",
                 "method": "POST" if i % 5 == 0 else "GET",
                 "url": (
-                    f"http://user:{SENTINEL_USERINFO}@127.0.0.1:8000/items/{i}"
-                    f"?token={SENTINEL_QUERY}&item=tag_{i:05d}"
+                    f"http://user:{SECRET_USERINFO}@127.0.0.1:8000/items/{i}"
+                    f"?token={SECRET_QUERY}&item=tag_{i:05d}"
                 ),
                 "status": 200 if i % 4 != 0 else 404,
                 "source": "scanner" if i % 2 == 0 else "browser",
                 "request_headers": {
-                    "Authorization": f"Bearer {SENTINEL_BEARER}",
-                    "Cookie": f"sid={SENTINEL_COOKIE}",
+                    "Authorization": f"Bearer {SECRET_BEARER}",
+                    "Cookie": f"sid={SECRET_COOKIE}",
                     "Content-Type": "application/json",
                 },
                 "response_headers": {
-                    "Set-Cookie": f"s={SENTINEL_SETCOOKIE}; HttpOnly",
+                    "Set-Cookie": f"s={SECRET_SETCOOKIE}; HttpOnly",
                     "Content-Type": "application/json",
                 },
-                "post_data": json.dumps({"password": SENTINEL_POST, "api_token": SENTINEL_JSON, "idx": i}) if i % 5 == 0 else None,
+                "post_data": json.dumps({"password": SECRET_POST, "api_token": SECRET_JSON, "idx": i}) if i % 5 == 0 else None,
                 "response_body": json.dumps({"marker": f"findme_{i:05d}", "secret_tag": "ok"}) if is_last or i % 100 == 0 else '{"ok":true}',
                 "ts": 1700000000.0 + i * 0.1,
             }
             fp.write(json.dumps(rec) + "\n")
 
 
-# ── 1. Traffic API 境界検証・伏せ字後検索（センチネル非漏えい） ──────────────
+# ── 1. Traffic API 境界検証・伏せ字後検索（秘密値非漏えい） ──────────────
 
 @pytest.mark.parametrize(
-    "sentinel",
-    [SENTINEL_USERINFO, SENTINEL_QUERY, SENTINEL_BEARER, SENTINEL_COOKIE, SENTINEL_SETCOOKIE, SENTINEL_POST, SENTINEL_JSON, SENTINEL_CFG],
+    "secret_value",
+    [SECRET_USERINFO, SECRET_QUERY, SECRET_BEARER, SECRET_COOKIE, SECRET_SETCOOKIE, SECRET_POST, SECRET_JSON, SECRET_CFG],
 )
-def test_traffic_search_and_entry_id_never_leak_pre_redaction_secrets(tmp_path: Path, sentinel: str):
+def test_traffic_search_and_entry_id_never_leak_pre_redaction_secrets(tmp_path: Path, secret_value: str):
     """伏せる前の秘密値で検索しても matched_total=0 かつ entry_id 未解決であることを検証する。"""
-    scan_id = "scan_sentinel"
+    scan_id = "scan_secret_redaction"
     scan_dir = tmp_path / scan_id
     scan_dir.mkdir()
     rec = {
         "id": "req_secret_01",
         "method": "POST",
-        "url": f"http://u:{SENTINEL_USERINFO}@127.0.0.1:8000/api?token={SENTINEL_QUERY}&cfg={SENTINEL_CFG}&safe=visible_ok",
+        "url": f"http://u:{SECRET_USERINFO}@127.0.0.1:8000/api?token={SECRET_QUERY}&cfg={SECRET_CFG}&safe=visible_ok",
         "status": 200,
         "source": "scanner",
-        "request_headers": {"Authorization": f"Bearer {SENTINEL_BEARER}", "Cookie": f"sid={SENTINEL_COOKIE}"},
-        "response_headers": {"Set-Cookie": f"auth={SENTINEL_SETCOOKIE}"},
-        "post_data": f"password={SENTINEL_POST}&api_token={SENTINEL_JSON}&note=public_body",
-        "response_body": f"Bearer {SENTINEL_BEARER} ok_resp",
+        "request_headers": {"Authorization": f"Bearer {SECRET_BEARER}", "Cookie": f"sid={SECRET_COOKIE}"},
+        "response_headers": {"Set-Cookie": f"auth={SECRET_SETCOOKIE}"},
+        "post_data": f"password={SECRET_POST}&api_token={SECRET_JSON}&note=public_body",
+        "response_body": f"Bearer {SECRET_BEARER} ok_resp",
         "ts": 1700000001.0,
     }
     (scan_dir / "http_requests.jsonl").write_text(json.dumps(rec) + "\n", encoding="utf-8")
 
     srv = MonitorServer(output_dir=scan_dir)
     client = TestClient(srv.app)
-    with output_masks.scope({"login_url": f"http://127.0.0.1:8000/api?cfg={SENTINEL_CFG}"}):
+    with output_masks.scope({"login_url": f"http://127.0.0.1:8000/api?cfg={SECRET_CFG}"}):
         # q 検索・url フィルタ・q+entry_id 解決のいずれでも秘密の存在を推測できない
         for params in (
-            {"q": sentinel},
-            {"url": sentinel},
-            {"q": sentinel, "entry_id": "req_secret_01"},
+            {"q": secret_value},
+            {"url": secret_value},
+            {"q": secret_value, "entry_id": "req_secret_01"},
         ):
             resp = client.get(f"/api/v1/scans/{scan_id}/traffic", params=params)
             assert resp.status_code == 200
@@ -105,7 +106,7 @@ def test_traffic_search_and_entry_id_never_leak_pre_redaction_secrets(tmp_path: 
             assert body["entries"] == []
             assert body["matched_total"] == 0
             assert body["resolved_entry_index"] is None
-            assert sentinel not in json.dumps(body)
+            assert secret_value not in json.dumps(body)
 
         # 非機密の値は検索一致し、応答に秘密値は一切含まれない
         ok_resp = client.get(f"/api/v1/scans/{scan_id}/traffic", params={"q": "visible_ok", "entry_id": "req_secret_01"})
@@ -113,7 +114,7 @@ def test_traffic_search_and_entry_id_never_leak_pre_redaction_secrets(tmp_path: 
         ok_body = ok_resp.json()
         assert ok_body["matched_total"] == 1
         assert ok_body["resolved_entry_index"] == 0
-        assert sentinel not in json.dumps(ok_body)
+        assert secret_value not in json.dumps(ok_body)
 
 
 @pytest.mark.parametrize(
@@ -361,10 +362,22 @@ def test_audit_api_enforces_auth_boundary_and_redacts_legacy_file(tmp_path: Path
     assert "OLD_SECRET" not in res.text and "user:pass" not in res.text
 
 
-def _seed_scan(base_dir: Path, scan_id: str, traffic_count: int = 0, *, findings=None, target: str = "http://127.0.0.1:8000", write_config: bool = False) -> Path:
+def _seed_scan(
+    base_dir: Path,
+    scan_id: str,
+    traffic_count: int = 0,
+    *,
+    findings=None,
+    visited_urls=None,
+    target: str = "http://127.0.0.1:8000",
+    write_config: bool = False,
+) -> Path:
     d = base_dir / scan_id
     d.mkdir(parents=True, exist_ok=True)
-    (d / "evidence.json").write_text(json.dumps({"status": "done", "target": target, "findings": findings or []}), encoding="utf-8")
+    ev: dict[str, object] = {"status": "done", "target": target, "findings": findings or []}
+    if visited_urls is not None:
+        ev["visited_urls"] = list(visited_urls)
+    (d / "evidence.json").write_text(json.dumps(ev), encoding="utf-8")
     if write_config:
         (d / "scan_config.json").write_text(json.dumps({"config": {"url": target}}), encoding="utf-8")
     if traffic_count:
@@ -418,10 +431,10 @@ def test_e2e_traffic_large_scale_reach_last_search_and_dom_cap(ui_harness: UIHar
         page.wait_for_function(f"() => document.querySelectorAll('.traffic-row').length === 1 && !!document.querySelector('tr[data-entry-id=\"{last_id}\"]')")
         assert time.perf_counter() - t2 < 5.0 and "256 字" in page.locator(".traffic-count-badge").inner_text()
 
-        page.locator(".traffic-search-input").fill(SENTINEL_QUERY)
+        page.locator(".traffic-search-input").fill(SECRET_QUERY)
         page.locator(".traffic-search-input").press("Enter")
         page.wait_for_function("() => document.querySelectorAll('.traffic-row').length === 0")
-        assert SENTINEL_QUERY not in page.locator("#trafficSurface").inner_text()
+        assert SECRET_QUERY not in page.locator("#trafficSurface").inner_text()
         ui_harness.assert_no_errors(page)
     finally:
         page.close()
@@ -518,7 +531,7 @@ def test_e2e_findings_beyond_500_crosslink_and_filter_sync(ui_harness: UIHarness
     require_browser()
     scan_id = "scan_find_sync"
     findings = [
-        {"id": "f_low_1", "check_type": "xss", "severity": "low", "url": f"http://127.0.0.1:8000/items/949?token={SENTINEL_QUERY}&item=tag_00949", "field_name": "q", "method": "GET", "verification_state": "reproduced"},
+        {"id": "f_low_1", "check_type": "xss", "severity": "low", "url": f"http://127.0.0.1:8000/items/949?token={SECRET_QUERY}&item=tag_00949", "field_name": "q", "method": "GET", "verification_state": "reproduced"},
         {"id": "f_crit_1", "check_type": "sqli", "severity": "critical", "url": "http://127.0.0.1:8000/items/10?item=other_q", "field_name": "id", "method": "POST", "verification_state": "reproduced"},
         {"id": "f_long_1", "check_type": "sqli", "severity": "high", "url": "http://127.0.0.1:8000/items/10?payload=" + ("A" * 2100), "field_name": "payload", "method": "POST", "verification_state": "reproduced"},
         {"id": "f_long_path", "check_type": "xss", "severity": "medium", "url": "http://127.0.0.1:8000/" + ("p" * 2100), "field_name": "path", "method": "GET", "verification_state": "reproduced"},
@@ -568,7 +581,7 @@ def test_e2e_findings_traffic_match_url_exact_vs_base_only_and_secret_safety(ui_
     """N1: サーバー計算の traffic_match_url で照合し、完全一致に注記が出ず、query 違いのみ注記し、秘密値が漏れない。"""
     require_browser()
     scan_id = f"scan_n1_{param_name.replace('-', '_')}"
-    secret_val = f"SENTINEL_N1_{param_name.upper().replace('-', '_')}_9911"
+    secret_val = f"SECRET_N1_{param_name.upper().replace('-', '_')}_9911"
     exact_url = f"http://127.0.0.1:8000/search?{param_name}={secret_val}"
     # 既存 evidence.json 互換: traffic_match_url 未保存でも応答生成時にサーバーが計算する
     findings = [
@@ -583,10 +596,18 @@ def test_e2e_findings_traffic_match_url_exact_vs_base_only_and_secret_safety(ui_
 
     is_secret_param = param_name in ("token", "password")
     seen_req_urls: list[str] = []
-    seen_resp_texts: list[str] = []
+    seen_traffic_resp_texts: list[str] = []
+    seen_findings_payloads: list[dict] = []
+
+    def _on_resp(resp):
+        if f"/api/v1/scans/{scan_id}/traffic" in resp.url:
+            seen_traffic_resp_texts.append(resp.text())
+        elif f"/api/v1/scans/{scan_id}/findings" in resp.url:
+            seen_findings_payloads.append(resp.json())
+
     page = ui_harness.new_page(**STANDARD_VIEWPORTS[1440])
     page.on("request", lambda req: seen_req_urls.append(req.url))
-    page.on("response", lambda resp: seen_resp_texts.append(resp.text()) if "/api/v1/scans/" in resp.url else None)
+    page.on("response", _on_resp)
     try:
         # 1. 完全一致 1 件 + query 違い 65 件: 完全一致へリンクし、注記が出ない
         page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_id}&finding=f_exact", wait_until="domcontentloaded")
@@ -594,14 +615,23 @@ def test_e2e_findings_traffic_match_url_exact_vs_base_only_and_secret_safety(ui_
         link.wait_for(state="visible")
         assert link.get_attribute("href") == f"#/traffic?scan={scan_id}&entry=req_exact_00"
         assert page.locator("#findingsDetailContent [data-cross-link='traffic'] .findings-cross-link-note").count() == 0
-        # リクエスト詳細ボタンも traffic_match_url を使う
+        # リクエスト詳細・クロールグラフボタンも traffic_match_url を使う
         req_btn = page.locator("#findingsDetailContent a.findings-action-btn[href*='#/traffic']")
         req_href = req_btn.get_attribute("href") or ""
+        crawl_btn = page.locator("#findingsDetailContent a.findings-action-btn[href*='#/crawl']")
+        crawl_href = crawl_btn.get_attribute("href") or ""
         if is_secret_param:
             assert secret_val not in req_href
+            assert secret_val not in crawl_href
             assert secret_val not in page.locator("#findingsSurface").inner_text()
             assert all(secret_val not in u for u in seen_req_urls)
-            assert all(secret_val not in body for body in seen_resp_texts)
+            assert all(secret_val not in body for body in seen_traffic_resp_texts)
+            assert seen_findings_payloads
+            assert all(
+                secret_val not in str(f.get("traffic_match_url") or "")
+                for payload in seen_findings_payloads
+                for f in payload.get("findings", [])
+            )
         else:
             assert f"{param_name}%3D{secret_val}" in req_href
 
@@ -613,6 +643,103 @@ def test_e2e_findings_traffic_match_url_exact_vs_base_only_and_secret_safety(ui_
         note = page.locator("#findingsDetailContent [data-cross-link='traffic'] .findings-cross-link-note")
         note.wait_for(state="visible")
         assert "URL の query が異なる通信" in note.inner_text()
+        ui_harness.assert_no_errors(page)
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(
+    ("case_id", "raw_url", "field_name", "secret_val"),
+    [
+        ("token", "http://127.0.0.1:8000/secret-case?token=TOK_SECRET_101", "token", "TOK_SECRET_101"),
+        ("password", "http://127.0.0.1:8000/secret-case?password=PWD_SECRET_202", "password", "PWD_SECRET_202"),
+        ("csrf_q", "http://127.0.0.1:8000/secret-case?csrf_token=CSRF_SECRET_303&q=PAY_303", "q", "CSRF_SECRET_303"),
+        ("userinfo", "http://alice:PW_SECRET_404@127.0.0.1:8000/secret-case?q=PAY_404", "q", "PW_SECRET_404"),
+    ],
+)
+def test_e2e_findings_secret_urls_chat_attach_browser_traffic_count_and_crawl_node(
+    ui_harness: UIHarness, case_id: str, raw_url: str, field_name: str, secret_val: str
+):
+    """秘密値を含む Finding URL でチャット添付・ブラウザで開く・Traffic Finding 件数・Crawl ノード遷移がすべて正しく動く。"""
+    require_browser()
+    scan_id = f"scan_secret_flow_{case_id}"
+    decoy_url = "http://127.0.0.1:8000/secret-case?decoy=1"
+    # 実製品と同じ id なしの Finding を使う（getFindingId と canonical_finding_id の一致を検証）
+    findings = [
+        {
+            "check_type": "xss",
+            "severity": "high",
+            "url": raw_url,
+            "field_name": field_name,
+            "method": "GET",
+            "payload": "PAY",
+            "evidence_type": "reflected",
+            "evidence": "reflected payload",
+            "verification_state": "reproduced",
+        }
+    ]
+    d = _seed_scan(
+        ui_harness.output_dir,
+        scan_id,
+        findings=findings,
+        visited_urls=[decoy_url, raw_url],
+    )
+    recs = [
+        {"id": "req_case_01", "method": "GET", "status": 200, "ts": 1700000010.0, "url": raw_url},
+    ]
+    (d / "http_requests.jsonl").write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+    expected_node_id = generate_node_id("page", raw_url)
+
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1440])
+    try:
+        # 1. Findings で対象を選択
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_id}", wait_until="domcontentloaded")
+        card = page.locator("#findingsListContent .findings-list-card").first
+        card.wait_for(state="visible")
+        card.click()
+
+        # 2. 「ブラウザで開く」が元の URL であること
+        open_btn = page.locator("#findingsDetailContent a.findings-action-btn[target='_blank']")
+        open_btn.wait_for(state="visible")
+        assert open_btn.get_attribute("href") == raw_url
+
+        # 3. Crawl への深リンクが正しい node を指すこと（decoy ノードではなく一致ノード）
+        crawl_cross = page.locator("#findingsDetailContent [data-cross-link='crawl'] a.findings-cross-link")
+        crawl_cross.wait_for(state="visible")
+        assert crawl_cross.get_attribute("href") == f"#/crawl?scan={scan_id}&node={expected_node_id}"
+        crawl_action = page.locator("#findingsDetailContent a.findings-action-btn[href*='#/crawl']")
+        assert secret_val not in (crawl_action.get_attribute("href") or "")
+
+        # 4. チャットへの添付が解決すること（missing にならない）
+        attach_btn = page.locator("#findingsDetailContent .ctx-attach-btn")
+        attach_btn.wait_for(state="visible")
+        with page.expect_response(
+            lambda r: "/api/v1/context-chat/conversations/" in r.url and r.url.endswith("/context") and r.request.method == "PUT"
+        ) as resp_info:
+            attach_btn.click()
+        attach_resp = resp_info.value
+        assert attach_resp.status == 200
+        resolved = attach_resp.json()["resolved_context"]
+        finding_items = [it for it in resolved["items"] if it["kind"] == "finding"]
+        assert len(finding_items) == 1
+        assert finding_items[0]["missing"] is False
+        assert finding_items[0]["freshness"] != "missing"
+        ev_id = finding_items[0]["evidence_id"]
+        assert ev_id.startswith("ev:finding:")
+        chip = page.locator(".ctx-chat-chip", has_text=ev_id)
+        chip.wait_for(state="visible")
+        assert "ctx-chip-missing" not in (chip.get_attribute("class") or "")
+
+        # 5. Traffic の行の Finding 件数が 1 件として数えられること
+        page.goto(f"{ui_harness.server_url}/app#/traffic?scan={scan_id}&entry=req_case_01", wait_until="domcontentloaded")
+        page.locator('tr[data-entry-id="req_case_01"].active').wait_for(state="visible")
+        findings_link = page.locator("#trafficSurface a.traffic-cross-link:has-text('Findings')")
+        findings_link.wait_for(state="visible")
+        page.wait_for_function(
+            "() => [...document.querySelectorAll('#trafficSurface a.traffic-cross-link')]"
+            ".some((a) => (a.textContent || '').includes('Findings (1 件)'))"
+        )
+        assert "Findings (1 件)" in findings_link.inner_text()
         ui_harness.assert_no_errors(page)
     finally:
         page.close()

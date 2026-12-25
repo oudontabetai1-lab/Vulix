@@ -1265,8 +1265,9 @@
         if (res && res.isSuccess() && res.data && res.data.findings_available !== false && Array.isArray(res.data.findings)) {
           const map = {};
           res.data.findings.forEach(function (f) {
-            if (f && f.url) {
-              const norm = String(f.url).trim().replace(/\/+$/, '').toLowerCase();
+            const matchUrl = f && ((typeof f.traffic_match_url === 'string' && f.traffic_match_url.trim()) ? f.traffic_match_url : f.url);
+            if (matchUrl) {
+              const norm = String(matchUrl).trim().replace(/\/+$/, '').toLowerCase();
               map[norm] = (map[norm] || 0) + 1;
             }
           });

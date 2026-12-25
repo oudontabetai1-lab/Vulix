@@ -390,7 +390,11 @@
     if (typeof findingOrUrl === 'string') {
       targetUrl = findingOrUrl.trim();
     } else if (findingOrUrl && typeof findingOrUrl === 'object') {
-      if (findingOrUrl.url) targetUrl = String(findingOrUrl.url).trim();
+      if (typeof findingOrUrl.traffic_match_url === 'string' && findingOrUrl.traffic_match_url.trim()) {
+        targetUrl = findingOrUrl.traffic_match_url.trim();
+      } else if (findingOrUrl.url) {
+        targetUrl = String(findingOrUrl.url).trim();
+      }
       if (!targetNodeId && findingOrUrl.nodeId) targetNodeId = String(findingOrUrl.nodeId).trim();
       if (!targetNodeId && findingOrUrl.node_id) targetNodeId = String(findingOrUrl.node_id).trim();
     }
@@ -476,6 +480,12 @@
     const layout = workspaceLayout();
     const scanId = data.scanId ? String(data.scanId) : '';
     const url = normalizeLinkUrl(finding && finding.url);
+    // サーバーが traffic_reader / crawl_graph と同じ規則で作った traffic_match_url を優先して照合する。
+    const matchUrl = normalizeLinkUrl(
+      (finding && typeof finding.traffic_match_url === 'string' && finding.traffic_match_url.trim())
+        ? finding.traffic_match_url
+        : (finding && finding.url)
+    );
     const method = finding && finding.method ? String(finding.method).toUpperCase() : '';
     const common = !layout ? '深リンクの部品を読み込めませんでした'
       : !scanId ? 'スキャン ID がないため移動先を特定できません'
@@ -495,7 +505,7 @@
     if (crawlWait) {
       crawl = { href: null, reason: crawlWait };
     } else {
-      const node = matchByUrl(data.crawl.nodes || [], url, (list) => list[0]);
+      const node = matchByUrl(data.crawl.nodes || [], matchUrl, (list) => list[0]);
       if (!node) crawl = { href: null, reason: 'この URL は Crawl グラフにありません' };
       else if (!layout.validId(String(node.id || ''))) crawl = { href: null, reason: 'Crawl ノード ID が深リンクの規則に合いません' };
       else crawl = link({ view: 'crawl', scanId, nodeId: String(node.id) }, 'Crawl への深リンクを作れません');
@@ -508,13 +518,7 @@
     } else if (data.traffic.tooLong) {
       traffic = { href: null, reason: 'URL が長すぎるため通信履歴を照合できません（上限 2,048 文字）' };
     } else {
-      // サーバーが traffic_reader と同じ規則で作った traffic_match_url を優先して照合する。
-      const trafficUrl = normalizeLinkUrl(
-        (finding && typeof finding.traffic_match_url === 'string' && finding.traffic_match_url.trim())
-          ? finding.traffic_match_url
-          : (finding && finding.url)
-      );
-      const entry = matchByUrl(data.traffic.entries || [], trafficUrl, (list) => {
+      const entry = matchByUrl(data.traffic.entries || [], matchUrl, (list) => {
         const sameMethod = method ? list.filter((e) => String(e.method || '').toUpperCase() === method) : [];
         const pool = sameMethod.length ? sameMethod : list;
         return pool[pool.length - 1];
@@ -531,7 +535,7 @@
           const hasServerKind = typeof data.traffic.urlMatchKind === 'string' && data.traffic.urlMatchKind !== '';
           const queryDiffers = hasServerKind
             ? Boolean(data.traffic.queryStripped || data.traffic.urlMatchKind === 'base_only')
-            : Boolean(data.traffic.queryStripped || normalizeLinkUrl(entry.url) !== trafficUrl);
+            : Boolean(data.traffic.queryStripped || normalizeLinkUrl(entry.url) !== matchUrl);
           if (queryDiffers) {
             traffic.note = 'URL の query が異なる通信';
           }
@@ -595,7 +599,7 @@
         id: 'crawl_graph',
         label: 'クロールグラフで表示',
         enabled: Boolean(scanId && url),
-        href: scanId && url ? buildCrawlLink(scanId, url) : null,
+        href: scanId && url ? buildCrawlLink(scanId, finding) : null,
         reason: scanId && url ? null : 'スキャンIDまたはURLがありません',
       },
       {

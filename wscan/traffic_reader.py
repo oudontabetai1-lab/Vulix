@@ -382,15 +382,12 @@ def traffic_match_url(raw_url: Any) -> str:
 
 
 def attach_traffic_match_urls(findings: Iterable[Any]) -> list[Any]:
-    """findings 応答の各項目へ照合用 URL（traffic_match_url）を非破壊で付与し、url の秘密も伏せる。"""
+    """findings 応答の各項目へ照合用 URL（traffic_match_url）を非破壊で付与する。"""
     out: list[Any] = []
     for item in findings:
         if isinstance(item, Mapping):
             copied = dict(item)
-            matched = traffic_match_url(item.get("url"))
-            copied["traffic_match_url"] = matched
-            if isinstance(item.get("url"), str) and item.get("url"):
-                copied["url"] = matched
+            copied["traffic_match_url"] = traffic_match_url(item.get("url"))
             out.append(copied)
         else:
             out.append(item)
