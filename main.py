@@ -182,6 +182,8 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
     # オペレーター専用（YAML / WSCAN_SASORI_DIR のみ。ダッシュボード・REST・WS へ公開/受理しない）
     cfg["sasori_dir"]               = str(b.get("sasori_dir", "") or "")
 
+    from copy import deepcopy as _deepcopy
+    cfg["llm_raw"] = _deepcopy(l) if isinstance(l, dict) else {}
     cfg["llm_provider"]            = str(l.get("provider",     "ollama"))
     cfg["ollama_model"]            = str(l.get("ollama_model", "llama3"))
     cfg["ollama_url"]              = str(l.get("ollama_url") or "http://localhost:11434")
@@ -3856,6 +3858,31 @@ def _bind_is_intranet(host: str) -> bool:
     return False
 
 
+def _configure_serve_llm(monitor, cfg: dict) -> None:
+    """serve の monitor へ設定ファイル由来の生 llm 節と auto-config 用 llm_cfg を設定する。"""
+    from copy import deepcopy as _deepcopy
+
+    raw_llm = cfg.get("llm_raw")
+    monitor.llm_yaml_cfg = _deepcopy(raw_llm) if isinstance(raw_llm, dict) else {}
+    _llm_section = cfg.get("llm", {}) if isinstance(cfg.get("llm"), dict) else {}
+    monitor.llm_cfg = {
+        "provider":     cfg.get("llm_provider", _llm_section.get("provider", "none")),
+        "ollama_model": cfg.get("ollama_model", _llm_section.get("ollama_model", "llama3")),
+        "ollama_url":   cfg.get("ollama_url",   _llm_section.get("ollama_url", "http://localhost:11434")),
+        "openai_model": cfg.get("openai_model", _llm_section.get("openai_model", "gpt-4o-mini")),
+        "gemini_model": cfg.get("gemini_model", _llm_section.get("gemini_model", "gemini-2.0-flash")),
+        "claude_model": cfg.get("claude_model", _llm_section.get("claude_model", "claude-haiku-4-5-20251001")),
+        "openai_base_url": cfg.get("openai_base_url", _llm_section.get("openai_base_url", "")),
+        "role_models":  cfg.get("role_models", _llm_section.get("models", {}) or {}),
+        "connections": cfg.get("llm_connections", _llm_section.get("connections")),
+        "role_connections": cfg.get("role_connections", _llm_section.get("role_connections")),
+        "llm_fallback": cfg.get("llm_fallback", {}),
+        "llm_timeout_seconds": cfg.get("llm_timeout_seconds", 30),
+        "llm_runtime": cfg.get("llm_runtime", {}),
+        **_llm_policy_kwargs({}),
+    }
+
+
 async def run_serve(args):
     """
     GUI-first mode: start the dashboard server, show configuration form in
@@ -4037,26 +4064,10 @@ async def run_serve(args):
     monitor.default_scan_cfg["llm_effective_roles"] = _llm_public["roles"]
     if _llm_public["warnings"]:
         monitor.default_scan_cfg["llm_profile_warnings"] = _llm_public["warnings"]
-    # /api/auto-config エンドポイント用に LLM 設定をキャッシュ
+    # /api/auto-config と /api/v1/settings/llm 用に LLM 設定を初期化する
     from wscan.workspace_model import load_workspace_config as _load_ws_cfg
     monitor.workspace_cfg = _load_ws_cfg(_CFG)
-    _llm_section = _CFG.get("llm", {}) if isinstance(_CFG.get("llm"), dict) else {}
-    monitor.llm_cfg = {
-        "provider":     _CFG.get("llm_provider", _llm_section.get("provider", "none")),
-        "ollama_model": _CFG.get("ollama_model", _llm_section.get("ollama_model", "llama3")),
-        "ollama_url":   _CFG.get("ollama_url",   _llm_section.get("ollama_url", "http://localhost:11434")),
-        "openai_model": _CFG.get("openai_model", _llm_section.get("openai_model", "gpt-4o-mini")),
-        "gemini_model": _CFG.get("gemini_model", _llm_section.get("gemini_model", "gemini-2.0-flash")),
-        "claude_model": _CFG.get("claude_model", _llm_section.get("claude_model", "claude-haiku-4-5-20251001")),
-        "openai_base_url": _CFG.get("openai_base_url", _llm_section.get("openai_base_url", "")),
-        "role_models":  _CFG.get("role_models", _llm_section.get("models", {}) or {}),
-        "connections": _CFG.get("llm_connections", _llm_section.get("connections")),
-        "role_connections": _CFG.get("role_connections", _llm_section.get("role_connections")),
-        "llm_fallback": _CFG.get("llm_fallback", {}),
-        "llm_timeout_seconds": _CFG.get("llm_timeout_seconds", 30),
-        "llm_runtime": _CFG.get("llm_runtime", {}),
-        **_llm_policy_kwargs({}),
-    }
+    _configure_serve_llm(monitor, _CFG)
     config = uvicorn.Config(app=monitor.app, host=host, port=port, log_level="error")
     server = uvicorn.Server(config)
 

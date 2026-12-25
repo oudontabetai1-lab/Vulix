@@ -72,6 +72,16 @@ TABLE = [
     ("component_intel.nvd_base_url", "https://services.nvd.nist.gov", "http://127.0.0.1:9", True),
     ("component_intel.nvd_base_url", "http://127.0.0.1:9", "http://127.0.0.1:9/", False),
     ("component_intel.nvd_enabled", False, True, True),
+    ("llm_connection_destination", "", EXTERNAL, True),
+    ("llm_connection_destination", EXTERNAL, EXTERNAL, False),
+    ("llm_connection_destination", "", "http://127.0.0.1:11434", False),
+    ("llm_connection_allow", ["POST /chat/completions"], ["POST /chat/completions", "GET /models"], True),
+    ("llm_connection_allow", ["POST /chat/completions", "GET /models"], ["POST /chat/completions"], False),
+    ("llm_connection_allow_private", False, True, True),
+    ("llm_connection_allow_private", True, False, False),
+    ("llm_connection_copy_secret", False, True, True),
+    ("llm_connection_in_use", False, True, True),
+    ("llm_unreadable_cleanup", False, True, True),
 ]
 
 

@@ -34,7 +34,7 @@ from wscan.crawl_graph import (
 from wscan.exploration_planner import exploration_item_id, sanitize_exploration_target
 from wscan.request_logger import is_sensitive_header, redact_text, redact_url
 from wscan.schema_versioning import DEFAULT_SCHEMA_REGISTRY, SchemaMigrator
-from wscan.traffic_reader import project_traffic_entry, read_traffic_log
+from wscan.traffic_reader import project_traffic_entry, read_traffic_log, traffic_match_url
 from wscan.url_normalize import normalize_url_for_key
 from wscan.url_scope import is_sensitive_query_key
 
@@ -236,7 +236,7 @@ def _stable_id(prefix: str, *parts: Any) -> str:
 def _endpoint_key(method: str, url: str) -> tuple[str, str, str]:
     """Return (stable_id, normalized_method, redacted_endpoint_url) for an HTTP endpoint."""
     norm_method = str(method or "GET").strip().upper() or "GET"
-    safe_url = redact_url(url) if url else ""
+    safe_url = traffic_match_url(url) if url else ""
     try:
         parts = urlsplit(safe_url)
         base = f"{parts.scheme}://{parts.netloc}{parts.path or '/'}" if parts.scheme and parts.netloc else safe_url
@@ -611,6 +611,7 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
             )
             if nurl:
                 page_by_norm_url[normalize_url_for_key(nurl)] = nid
+                page_by_norm_url[normalize_url_for_key(traffic_match_url(nurl))] = nid
             # Also project corresponding GET Endpoint for page URL
             if nurl:
                 ep_id, ep_method, ep_base = _endpoint_key("GET", nurl)
@@ -792,7 +793,7 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
                     metadata={"method": ep_method, "path_url": ep_base},
                 )
                 _add_edge(edges_map, ep_id, tid, "observed_in_traffic", provenance="observed", correlation_id=default_corr, ref_version=t_ref_ver)
-                norm_u = normalize_url_for_key(redact_url(t_url))
+                norm_u = normalize_url_for_key(traffic_match_url(t_url))
                 if norm_u in page_by_norm_url:
                     _add_edge(edges_map, page_by_norm_url[norm_u], tid, "has_traffic", provenance="observed", correlation_id=default_corr, ref_version=t_ref_ver)
 

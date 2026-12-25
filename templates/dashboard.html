@@ -3112,7 +3112,7 @@ const state = {
 const findingCardKeys = new WeakMap();
 const findingViewerHelpers = {
   redactUrl: value => redactDisplayUrl(value),
-  redactText: value => maskKv(String(value), 0).replace(/\b(https?:\/\/)[^\s/?#@]+(?::[^\s/?#@]*)?@/gi, '$1[redacted]@'),
+  redactText: value => maskKv(String(value), 0).replace(/\b(https?:\/\/)[^\s/?#@]+@/gi, '$1[redacted]@'),
 };
 
 // 最後にイベントを受け取った時刻（epoch ms）。
@@ -9174,7 +9174,12 @@ const AUDIT_ACTION_MAP = {
   'settings_update': { label: '設定変更', group: 'settings', badgeClass: 'audit-action-settings' },
   'oob_settings_update': { label: 'OOB設定変更', group: 'settings', badgeClass: 'audit-action-settings' },
   'oob_settings_delete': { label: 'OOB設定削除', group: 'settings', badgeClass: 'audit-action-settings' },
-  'oob_settings_test': { label: 'OOB接続テスト', group: 'settings', badgeClass: 'audit-action-settings' }
+  'oob_settings_test': { label: 'OOB接続テスト', group: 'settings', badgeClass: 'audit-action-settings' },
+  'llm_connection_create': { label: 'LLM接続追加', group: 'settings', badgeClass: 'audit-action-settings' },
+  'llm_connection_update': { label: 'LLM接続変更', group: 'settings', badgeClass: 'audit-action-settings' },
+  'llm_connection_delete': { label: 'LLM接続削除', group: 'settings', badgeClass: 'audit-action-settings' },
+  'llm_connection_duplicate': { label: 'LLM接続複製', group: 'settings', badgeClass: 'audit-action-settings' },
+  'llm_connection_secret_delete': { label: 'LLM APIキー削除', group: 'settings', badgeClass: 'audit-action-settings' }
 };
 
 function getAuditActionMeta(actionKey) {

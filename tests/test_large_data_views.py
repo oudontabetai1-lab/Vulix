@@ -7,13 +7,16 @@ from __future__ import annotations
 import ast
 import json
 from pathlib import Path
+import random
+import re
+import subprocess
 import time
 
 from fastapi.testclient import TestClient
 import pytest
 
 from tests.ui_harness import STANDARD_VIEWPORTS, UIHarness, require_browser, ui_harness
-from wscan import output_masks
+from wscan import output_masks, passive_observation, url_scope
 from wscan.audit_detail import (
     AUDIT_DETAIL_ACTIONS,
     AUDIT_DETAIL_HIDDEN,
@@ -21,8 +24,17 @@ from wscan.audit_detail import (
     sanitize_audit_entry,
 )
 from wscan.crawl_graph import generate_node_id
+from wscan.knowledge_task_views import _endpoint_key, project_knowledge_view
 from wscan.monitor import MonitorServer
-from wscan.traffic_reader import MAX_PAGE_LIMIT, read_traffic_log
+from wscan.traffic_reader import (
+    MAX_PAGE_LIMIT,
+    _RE_LINK_SENSITIVE_KEY,
+    _RE_LINK_USERINFO,
+    _make_preview,
+    project_traffic_entry,
+    read_traffic_log,
+    traffic_match_url,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -295,6 +307,11 @@ def test_audit_write_read_roundtrip_all_actions(tmp_path: Path, monkeypatch):
         "mfa_email_settings_test": ("ok=True", "ok=True"),
         "server_settings_update": ("keys=ws_queue_limit", "keys=ws_queue_limit"),
         "server_settings_delete": ("keys=ws_queue_limit", "keys=ws_queue_limit"),
+        "llm_connection_create": ("id=conn_1", "id=conn_1"),
+        "llm_connection_update": ("id=conn_1", "id=conn_1"),
+        "llm_connection_delete": ("id=conn_1", "id=conn_1"),
+        "llm_connection_duplicate": ("id=conn_2", "id=conn_2"),
+        "llm_connection_secret_delete": ("id=conn_1", "id=conn_1"),
         "llm_connection_test": ("provider=ollama destination=http://127.0.0.1:11434/api/tags allowed=True reason=local", "provider=ollama"),
         "llm_models_fetch": ("provider=ollama destination=http://127.0.0.1:11434/api/tags allowed=True reason=local", "provider=ollama"),
         "context_chat_create": ("conv_1 scan=20261225_120000", "conv_1 scan=20261225_120000"),
@@ -594,7 +611,7 @@ def test_e2e_findings_traffic_match_url_exact_vs_base_only_and_secret_safety(ui_
         recs.append({"id": f"req_other_{i:02d}", "method": "GET", "status": 200, "ts": 1700000000.0 + i, "url": f"http://127.0.0.1:8000/search?other={i}"})
     (d / "http_requests.jsonl").write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
 
-    is_secret_param = param_name in ("token", "password")
+    is_secret_param = param_name != "q"
     seen_req_urls: list[str] = []
     seen_traffic_resp_texts: list[str] = []
     seen_findings_payloads: list[dict] = []
@@ -858,5 +875,473 @@ def test_e2e_history_diff_dialog_and_audit_safe_details(ui_harness: UIHarness):
         page.unroute("**/api/v1/audit")
         unexpected = [e for e in ui_harness.get_errors(page) if "status of 404" not in e and "status of 401" not in e]
         assert not unexpected, f"Unexpected page errors: {unexpected}"
+    finally:
+        page.close()
+
+
+_LINK_SECRET_KEYS = (
+    "key", "api-key", "access_key", "access-key", "auth_key", "session", "sid",
+    "sessid", "jsessionid", "phpsessid", "auth", "authentication", "authorization",
+    "jwt", "bearer", "sig", "signature", "otp", "ticket", "cookie",
+    "credential", "credentials", "samlresponse", "token", "password",
+)
+
+
+def test_link_sensitive_key_regex_sync_and_traffic_match_url_edge_cases():
+    """画面 3 モジュールの SENSITIVE_KEY_REGEX とサーバー規則の一致、および URL 伏せ字の境界挙動を検証する。"""
+    js_pat_re = re.compile(r"const SENSITIVE_KEY_REGEX = /(.+)/i;")
+    for rel in ("templates/ui/findings-module.js", "templates/ui/traffic-module.js", "templates/ui/crawl-module.js"):
+        m = js_pat_re.search((ROOT / rel).read_text(encoding="utf-8"))
+        assert m, f"SENSITIVE_KEY_REGEX missing in {rel}"
+        assert m.group(1) == _RE_LINK_SENSITIVE_KEY.pattern, f"Regex drift in {rel}"
+
+    for name in _LINK_SECRET_KEYS:
+        assert _RE_LINK_SENSITIVE_KEY.search(name), name
+    for safe in ("q", "page", "keyword", "author", "signal", "sidebar", "sessions"):
+        assert not _RE_LINK_SENSITIVE_KEY.search(safe), safe
+
+    # url_scope.redact_url 自体は変更していないことを確認
+    assert "session=RAW_KEEP" in url_scope.redact_url("http://127.0.0.1:8000/p?session=RAW_KEEP")
+
+    # サーバーと画面 3 モジュールで同じ入力表を通し、4 つすべて完全一致・冪等であることを検証する
+    cases = [
+        (
+            "http://h/a;jsessionid=V/sub;phpsessid=V2?q=1&session=V",
+            "http://h/a;jsessionid=<redacted>/sub;phpsessid=<redacted>?q=1&session=<redacted>",
+        ),
+        (
+            "http://h/a?x=1#/r?session=V",
+            "http://h/a?x=1#/r?session=<redacted>",
+        ),
+        (
+            "http://h/a;jsessionid=V?q=1",
+            "http://h/a;jsessionid=<redacted>?q=1",
+        ),
+        (
+            "http://h/a;jsessionid=V;keep=K1/sub;sid=S2?q=1",
+            "http://h/a;jsessionid=<redacted>;keep=K1/sub;sid=<redacted>?q=1",
+        ),
+        (
+            "http://127.0.0.1:8000/p?session=S1;q=Safe;sig=G1=#ticket=T1;ok=V1",
+            "http://127.0.0.1:8000/p?session=<redacted>;q=Safe;sig=<redacted>#ticket=<redacted>;ok=V1",
+        ),
+        (
+            "http://h/p?q=a/b?c=1&session=x/y?z=2&keep=ok",
+            "http://h/p?q=a/b?c=1&session=<redacted>&keep=ok",
+        ),
+        (
+            "http://127.0.0.1:8000/p?api%2Dkey=S1&%73%65%73%73%69%6f%6e=S2&q=Safe",
+            "http://127.0.0.1:8000/p?api%2Dkey=<redacted>&%73%65%73%73%69%6f%6e=<redacted>&q=Safe",
+        ),
+        (
+            "http://127.0.0.1:8000/p?SESSION=AbC123&Keep=MiXeD&session=XyZ#jwt=JwT1&Note=KeepFrag",
+            "http://127.0.0.1:8000/p?SESSION=<redacted>&Keep=MiXeD&session=<redacted>#jwt=<redacted>&Note=KeepFrag",
+        ),
+        (
+            "http://127.0.0.1:8000/p?session=&q=Safe&key=",
+            "http://127.0.0.1:8000/p?session=<redacted>&q=Safe&key=<redacted>",
+        ),
+        (
+            "http://h/p#jwt=J1&Note=Keep",
+            "http://h/p#jwt=<redacted>&Note=Keep",
+        ),
+        (
+            "http://h/p#/r?jwt=V&keep=1",
+            "http://h/p#/r?jwt=<redacted>&keep=1",
+        ),
+        (
+            "http://alice:PW123@h/a;jsessionid=V?q=1",
+            "http://h/a;jsessionid=<redacted>?q=1".replace("http://", "http://<redacted>@", 1),
+        ),
+        (
+            "http://h/a;jsessionid=V/sub/?session=S1&q=1",
+            "http://h/a;jsessionid=<redacted>/sub/?session=<redacted>&q=1",
+        ),
+        (
+            "http://h/cb&token=SEKRET",
+            "http://h/cb&token=<redacted>",
+        ),
+        (
+            "http://h/b.c&cookie=SEKRET",
+            "http://h/b.c&cookie=<redacted>",
+        ),
+        (
+            "http://h/a;jsessionid=V&session=V2/sub?q=1",
+            "http://h/a;jsessionid=<redacted>&session=<redacted>/sub?q=1",
+        ),
+        (
+            "http://127.0.0.1:8000/r?next=http://user:pass@evil.example/",
+            "http://127.0.0.1:8000/r?next=http://<redacted>@evil.example/",
+        ),
+    ]
+    node_script = """
+    const fm = require('./templates/ui/findings-module.js');
+    const tm = require('./templates/ui/traffic-module.js');
+    const cm = require('./templates/ui/crawl-module.js');
+    const urls = JSON.parse(process.argv[1]);
+    const out = urls.map((u) => {
+      const f1 = fm.redactDisplayUrl(u), t1 = tm.redactDisplayUrl(u), c1 = cm.redactLinkUrl(u);
+      return {
+        f1, t1, c1,
+        f2: fm.redactDisplayUrl(f1), t2: tm.redactDisplayUrl(t1), c2: cm.redactLinkUrl(c1),
+      };
+    });
+    // Crawl ノード照合（生一致優先 + 伏せ字フォールバック）も同時に検証
+    const nodes = [
+      { id: 'page_decoy', url: 'http://127.0.0.1:8000/p?decoy=1' },
+      { id: 'page_aaa', url: 'http://127.0.0.1:8000/p?session=AAA' },
+      { id: 'page_bbb', url: 'http://127.0.0.1:8000/p?session=BBB' },
+    ];
+    const matchChecks = {
+      crawlFindRedacted: cm.findCrawlNode(nodes, { url: 'http://127.0.0.1:8000/p?session=<redacted>' }).node?.id || null,
+      crawlFindRawAgainstRedacted: cm.findCrawlNode(
+        [{ id: 'page_decoy', url: 'http://127.0.0.1:8000/p?decoy=1' }, { id: 'page_red', url: 'http://127.0.0.1:8000/p?session=<redacted>' }],
+        { url: 'http://127.0.0.1:8000/p?session=RAW_SECRET' },
+      ).node?.id || null,
+      crawlFindRawB: cm.findCrawlNode(nodes, { url: 'http://127.0.0.1:8000/p?session=BBB' }).node?.id || null,
+      findingCrawlA: fm.resolveFindingCrossLinks(
+        { url: 'http://127.0.0.1:8000/p?session=AAA', traffic_match_url: 'http://127.0.0.1:8000/p?session=<redacted>' },
+        { scanId: 's1', crawl: { state: 'ok', nodes }, traffic: { state: 'ok', entries: [] } },
+      ).crawl.href,
+      findingCrawlB: fm.resolveFindingCrossLinks(
+        { url: 'http://127.0.0.1:8000/p?session=BBB', traffic_match_url: 'http://127.0.0.1:8000/p?session=<redacted>' },
+        { scanId: 's1', crawl: { state: 'ok', nodes }, traffic: { state: 'ok', entries: [] } },
+      ).crawl.href,
+      findingCrawlRedactedOnly: fm.resolveFindingCrossLinks(
+        { url: 'http://127.0.0.1:8000/p?session=<redacted>', traffic_match_url: 'http://127.0.0.1:8000/p?session=<redacted>' },
+        { scanId: 's1', crawl: { state: 'ok', nodes }, traffic: { state: 'ok', entries: [] } },
+      ).crawl.href,
+    };
+    process.stdout.write(JSON.stringify({ out, matchChecks }));
+    """
+    proc = subprocess.run(
+        ["node", "-e", node_script, json.dumps([raw for raw, _ in cases])],
+        cwd=str(ROOT),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    payload = json.loads(proc.stdout)
+    js_results = payload["out"]
+    for (raw, expected), js_row in zip(cases, js_results):
+        py1 = traffic_match_url(raw)
+        py2 = traffic_match_url(py1)
+        assert py1 == expected == py2, f"Server mismatch for {raw}: {py1}"
+        assert js_row["f1"] == expected == js_row["f2"], f"Findings JS mismatch for {raw}: {js_row}"
+        assert js_row["t1"] == expected == js_row["t2"], f"Traffic JS mismatch for {raw}: {js_row}"
+        assert js_row["c1"] == expected == js_row["c2"], f"Crawl JS mismatch for {raw}: {js_row}"
+
+    mc = payload["matchChecks"]
+    assert mc["crawlFindRedacted"] == "page_aaa"
+    assert mc["crawlFindRawAgainstRedacted"] == "page_red"
+    assert mc["crawlFindRawB"] == "page_bbb"
+    assert mc["findingCrawlA"] == "#/crawl?scan=s1&node=page_aaa"
+    assert mc["findingCrawlB"] == "#/crawl?scan=s1&node=page_bbb"
+    assert mc["findingCrawlRedactedOnly"] == "#/crawl?scan=s1&node=page_aaa"
+    assert "AAA" not in mc["findingCrawlA"] and "BBB" not in mc["findingCrawlB"]
+
+
+@pytest.mark.parametrize("kind", [*_LINK_SECRET_KEYS, "userinfo", "path_jsessionid", "frag_route_session", "path_amp_cookie", "nested_userinfo"])
+def test_traffic_api_redacts_all_link_secret_keys_and_blocks_search_oracle(tmp_path: Path, kind: str):
+    """正規表現が当たる全名称＋path ;/&＋fragment 内 ?session=＋userinfo/入れ子 userinfo が URL/API/検索から漏れない。"""
+    secret = f"PRIV_{kind.upper().replace('-', '_')}_7711"
+    if kind == "userinfo":
+        raw_url = f"http://alice:{secret}@127.0.0.1:8000/ep?q=KeepOk"
+    elif kind == "path_jsessionid":
+        raw_url = f"http://127.0.0.1:8000/ep;jsessionid={secret}/sub?q=KeepOk"
+    elif kind == "path_amp_cookie":
+        raw_url = f"http://127.0.0.1:8000/b.c&cookie={secret}"
+    elif kind == "frag_route_session":
+        raw_url = f"http://127.0.0.1:8000/a?q=KeepOk#/r?session={secret}"
+    elif kind == "nested_userinfo":
+        raw_url = f"http://127.0.0.1:8000/r?next=http://user:{secret}@evil.example/&q=KeepOk"
+    else:
+        raw_url = f"http://127.0.0.1:8000/ep?{kind}={secret}&q=KeepOk#{kind}={secret}"
+
+    matched = traffic_match_url(raw_url)
+    assert secret not in matched
+    if kind != "path_amp_cookie":
+        assert "q=KeepOk" in matched
+
+    scan_id = f"scan_lk_{kind.replace('-', '_')}"
+    scan_dir = tmp_path / scan_id
+    scan_dir.mkdir()
+    rec = {
+        "id": "req_lk_01",
+        "method": "POST",
+        "url": raw_url,
+        "status": 302,
+        "source": "scanner",
+        "post_data": json.dumps({"key": "color", "session": "morning", "note": "public"}),
+        "response_body": "ok_body",
+        "observation": {"capture_status": {"state": "captured"}, "redirect_location": raw_url},
+        "ts": 1700000100.0,
+    }
+    (scan_dir / "http_requests.jsonl").write_text(json.dumps(rec) + "\n", encoding="utf-8")
+    client = TestClient(MonitorServer(output_dir=scan_dir).app)
+
+    full = client.get(f"/api/v1/scans/{scan_id}/traffic")
+    assert full.status_code == 200 and secret not in full.text and full.json()["matched_total"] == 1
+    # 本文の通常 JSON 値（"key": "color", "session": "morning"）は過剰に伏せない
+    preview = full.json()["entries"][0]["post_data_preview"]
+    assert '"key": "color"' in preview and '"session": "morning"' in preview
+
+    for params in ({"q": secret}, {"url": secret}, {"url": raw_url, "url_match": "contains"}):
+        r = client.get(f"/api/v1/scans/{scan_id}/traffic", params=params)
+        assert r.status_code == 200 and r.json()["matched_total"] == 0 and secret not in r.text
+
+    xl = client.get(f"/api/v1/scans/{scan_id}/traffic", params={"url": raw_url, "url_match": "crosslink"})
+    assert xl.status_code == 200 and secret not in xl.text
+    if kind not in ("userinfo", "path_jsessionid", "path_amp_cookie", "frag_route_session"):
+        assert xl.json()["url_match_kind"] == "base_only"
+
+
+def test_redirect_location_both_paths_and_performance_bounds():
+    """redirect_location の 2 経路の伏せ字と、数 MB 本文＋10 万字 URL での処理時間上限を検証する。"""
+    e_obs = project_traffic_entry({
+        "id": "r_obs",
+        "url": "http://127.0.0.1:8000/a",
+        "status": 302,
+        "observation": {
+            "capture_status": {"state": "captured"},
+            "redirect_location": "http://127.0.0.1:8000/next?session=REDIR_OBS_SECRET&q=1",
+        },
+    })
+    assert e_obs["redirect_location"] == "http://127.0.0.1:8000/next?session=<redacted>&q=1"
+
+    e_hdr = project_traffic_entry({
+        "id": "r_hdr",
+        "url": "http://127.0.0.1:8000/a",
+        "status": 302,
+        "response_headers": {"Location": "http://127.0.0.1:8000/next?session=REDIR_HDR_SECRET&q=1"},
+    })
+    assert e_hdr["redirect_location"] == "http://127.0.0.1:8000/next?session=<redacted>&q=1"
+
+    # 数 MB 本文（JSON 数値配列・minify JS 風）と 10 万字の区切り文字連続 URL が短時間で終わること
+    big_json = "[" + ",".join(str(i) for i in range(400_000)) + "]"
+    big_js = "var a=1," + ",".join(f"x{i}=1" for i in range(200_000)) + ";"
+    long_url = "http://127.0.0.1:8000/p;" + ("a=1;b=2&c=3,d=4;" * 6500) + "?q=1&session=END_SEC"
+    assert len(big_json) > 2_000_000 and len(long_url) > 100_000
+
+    t0 = time.perf_counter()
+    res1 = project_traffic_entry({"id": "perf1", "method": "POST", "url": long_url, "status": 200, "post_data": big_json, "response_body": big_js})
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 5.0, f"project_traffic_entry too slow: {elapsed:.3f}s"
+    assert "END_SEC" not in res1["url"]
+
+    # userinfo 正規表現の新旧等価性（固定シード無作為入力）と 10 万字 a: 繰り返しでの線形時間検証
+    old_re = re.compile(r"\b(https?://)[^\s/?#@]+(?::[^\s/?#@]*)?@", re.IGNORECASE)
+    rng = random.Random(20261225)
+    alphabet = "ab:01@/?# \t\n.-_%"
+    for _ in range(5_000):
+        scheme = rng.choice(("http://", "https://", "HTTP://", "xhttp://", ""))
+        body = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 32)))
+        sample = rng.choice(("", "prefix ", "next=")) + scheme + body
+        assert old_re.sub(r"\1<redacted>@", sample) == _RE_LINK_USERINFO.sub(r"\1<redacted>@", sample)
+
+    adversarial = "http://" + ("a:" * 50_000)
+    assert len(adversarial) > 100_000
+    t1 = time.perf_counter()
+    assert traffic_match_url(adversarial) == adversarial
+    assert _make_preview(adversarial) is not None
+    assert passive_observation._redact_preview(adversarial)[0] is not None
+    assert passive_observation._redact_observed_text_for_queue(
+        adversarial, {}, {}, request_body=None, url="http://127.0.0.1:8000/",
+    ) is not None
+    adv_elapsed = time.perf_counter() - t1
+    assert adv_elapsed < 5.0, f"userinfo redaction quadratic on adversarial input: {adv_elapsed:.3f}s"
+
+
+def test_knowledge_view_has_traffic_and_single_endpoint_for_redacted_urls(tmp_path: Path):
+    """知識の画面で 6 URL すべて has_traffic が結び付き、;jsessionid= URL の endpoint が 1 つにまとまる。"""
+    urls = [
+        "http://127.0.0.1:8000/plain?q=1",
+        "http://127.0.0.1:8000/tok?token=TOK_1",
+        "http://127.0.0.1:8000/sess?session=SESS_1",
+        "http://127.0.0.1:8000/sid?sid=SID_1",
+        "http://127.0.0.1:8000/key?key=KEY_1",
+        "http://127.0.0.1:8000/app;jsessionid=JSESS_1?q=1",
+    ]
+    # 秘密を含まない URL（および path に秘密が無い URL）の endpoint ID が変わらないこと
+    for u in ("http://127.0.0.1:8000/plain?q=1", "http://127.0.0.1:8000/sess?session=SESS_1"):
+        ep_new, _, base_new = _endpoint_key("GET", u)
+        ep_plain, _, base_plain = _endpoint_key("GET", u.split("?", 1)[0])
+        assert ep_new == ep_plain and base_new == base_plain
+
+    scan_dir = tmp_path / "scan_kv"
+    scan_dir.mkdir()
+    (scan_dir / "http_requests.jsonl").write_text(
+        "\n".join(json.dumps({"id": f"t_{i}", "method": "GET", "url": u, "status": 200, "ts": 1700000300.0 + i}) for i, u in enumerate(urls)) + "\n",
+        encoding="utf-8",
+    )
+    traffic_entries = read_traffic_log(scan_dir, scan_id="scan_kv")["entries"]
+    kv = project_knowledge_view({
+        "scan_id": "scan_kv",
+        "status": "done",
+        "target_url": "http://127.0.0.1:8000",
+        "visited_urls": urls,
+        "traffic_entries": traffic_entries,
+    })
+    has_traffic_edges = [e for e in kv["edges"] if e.get("kind") == "has_traffic"]
+    assert len(has_traffic_edges) == 6
+    jsess_endpoints = [ent for ent in kv["entities"] if ent["kind"] == "endpoint" and "/app;jsessionid=" in ent.get("url", "")]
+    assert len(jsess_endpoints) == 1
+    assert "JSESS_1" not in jsess_endpoints[0]["url"]
+
+
+@pytest.mark.parametrize("param_name", ["session", "jwt", "sig", "api-key", "path_jsessionid", "nested_userinfo"])
+def test_e2e_findings_traffic_crawl_roundtrip_hides_link_secrets(ui_harness: UIHarness, param_name: str):
+    """Findings→Traffic→Findings と Findings→Crawl→Findings で自 Finding に戻り、hash・href・要求 URL に秘密が出ない。"""
+    require_browser()
+    scan_id = f"scan_rt_{param_name.replace('-', '_')}"
+    secret_val = f"LINKSEC_{param_name.upper().replace('-', '_')}_8822"
+    if param_name == "path_jsessionid":
+        raw_url = f"http://127.0.0.1:8000/a;jsessionid={secret_val}/sub?q=1"
+        decoy_url = "http://127.0.0.1:8000/a/sub?decoy=1"
+        field_name = "q"
+    elif param_name == "nested_userinfo":
+        raw_url = f"http://127.0.0.1:8000/r?next=http://user:{secret_val}@evil.example/"
+        decoy_url = "http://127.0.0.1:8000/r?decoy=1"
+        field_name = "next"
+    else:
+        raw_url = f"http://127.0.0.1:8000/secret-link?{param_name}={secret_val}&keep=StayCase"
+        decoy_url = "http://127.0.0.1:8000/secret-link?decoy=1"
+        field_name = param_name
+    extra_url = f"http://127.0.0.1:8000/secret-link?session=LINKSEC_SESSION_BBB_9999&keep=StayCase" if param_name == "session" else None
+    findings = [
+        {
+            "id": "f_target",
+            "check_type": "xss",
+            "severity": "high",
+            "url": raw_url,
+            "field_name": field_name,
+            "method": "GET",
+            "payload": "PAY",
+            "evidence_type": "reflected",
+            "evidence": "reflected",
+            "verification_state": "reproduced",
+        },
+        {
+            "id": "f_other",
+            "check_type": "sqli",
+            "severity": "low",
+            "url": "http://127.0.0.1:8000/other-path?z=1",
+            "field_name": "z",
+            "method": "GET",
+            "verification_state": "reproduced",
+        },
+    ]
+    visited = [decoy_url, raw_url]
+    if extra_url:
+        findings.append({
+            "id": "f_session_b",
+            "check_type": "xss",
+            "severity": "medium",
+            "url": extra_url,
+            "field_name": "session",
+            "method": "GET",
+            "payload": "PAY_B",
+            "evidence_type": "reflected",
+            "evidence": "reflected_b",
+            "verification_state": "reproduced",
+        })
+        visited.append(extra_url)
+    d = _seed_scan(ui_harness.output_dir, scan_id, findings=findings, visited_urls=visited)
+    traffic_recs = []
+    if param_name == "path_jsessionid":
+        traffic_recs.append({"id": "req_rt_decoy", "method": "GET", "status": 200, "ts": 1700000199.0, "url": "http://127.0.0.1:8000/a;jsessionid=OTHER/other?q=2"})
+    traffic_recs.append({"id": "req_rt_01", "method": "GET", "status": 200, "ts": 1700000200.0, "url": raw_url})
+    (d / "http_requests.jsonl").write_text("\n".join(json.dumps(r) for r in traffic_recs) + "\n", encoding="utf-8")
+    expected_node_id = generate_node_id("page", raw_url)
+    expected_node_b_id = generate_node_id("page", extra_url) if extra_url else None
+    seen_req_urls: list[str] = []
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1440])
+    page.on("request", lambda req: seen_req_urls.append(req.url))
+
+    def _assert_no_secret_in_hash_and_links(surface_sel: str):
+        assert secret_val not in page.evaluate("() => location.hash")
+        hrefs = page.evaluate(
+            f"() => [...document.querySelectorAll('{surface_sel} a[href]')]"
+            ".filter((a) => a.getAttribute('target') !== '_blank').map((a) => a.getAttribute('href') || '')"
+        )
+        assert all(secret_val not in h for h in hrefs), f"Leaked in {surface_sel} hrefs: {hrefs}"
+
+    try:
+        # 1. Findings で対象を開き、リンク・hash に秘密が出ないこと（「ブラウザで開く」は元 URL）
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_id}&finding=f_target", wait_until="domcontentloaded")
+        traffic_cross = page.locator("#findingsDetailContent [data-cross-link='traffic'] a.findings-cross-link")
+        traffic_cross.wait_for(state="visible")
+        crawl_cross = page.locator("#findingsDetailContent [data-cross-link='crawl'] a.findings-cross-link")
+        crawl_cross.wait_for(state="visible")
+        assert crawl_cross.get_attribute("href") == f"#/crawl?scan={scan_id}&node={expected_node_id}"
+        assert page.locator("#findingsDetailContent a.findings-action-btn[target='_blank']").get_attribute("href") == raw_url
+        _assert_no_secret_in_hash_and_links("#findingsSurface")
+
+        # 2. Findings → Traffic → Findings（path_jsessionid / nested_userinfo は url 経由の「リクエスト詳細」も検証）
+        expected_findings_count = 2 if extra_url else 1
+        if param_name in ("path_jsessionid", "nested_userinfo"):
+            page.locator("#findingsDetailContent a.findings-action-btn[href*='#/traffic']").click()
+            page.locator('tr[data-entry-id="req_rt_01"].active').wait_for(state="visible", timeout=5000)
+            assert page.locator("#trafficSurface .traffic-row").count() == 1
+        else:
+            traffic_cross.click()
+            page.locator('tr[data-entry-id="req_rt_01"].active').wait_for(state="visible")
+        page.wait_for_function(
+            f"() => [...document.querySelectorAll('#trafficSurface a.traffic-cross-link')]"
+            f".some((a) => (a.textContent || '').includes('Findings ({expected_findings_count} 件)'))"
+        )
+        _assert_no_secret_in_hash_and_links("#trafficSurface")
+        with page.expect_response(lambda r: f"/api/v1/scans/{scan_id}/findings" in r.url and r.status == 200):
+            page.locator(f"#trafficSurface a.traffic-cross-link:has-text('Findings ({expected_findings_count} 件)')").click()
+        page.wait_for_function(
+            "() => location.hash.startsWith('#/findings') && location.hash.includes('url=')"
+            " && !document.getElementById('findingsSurface')?.hidden"
+            " && !!document.querySelector('#findingsListContent .findings-list-card, #findingsListContent .findings-empty-state')"
+        )
+        assert page.locator("#findingsListContent .findings-list-card").count() == expected_findings_count
+        assert "XSS" in page.locator("#findingsListContent .findings-list-card").first.inner_text()
+        _assert_no_secret_in_hash_and_links("#findingsSurface")
+
+        # 3. Findings → Crawl → Findings（session では AAA と BBB がそれぞれ自分の node へ行くことも確認）
+        if extra_url and expected_node_b_id:
+            page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_id}&finding=f_session_b", wait_until="domcontentloaded")
+            crawl_cross.wait_for(state="visible")
+            assert crawl_cross.get_attribute("href") == f"#/crawl?scan={scan_id}&node={expected_node_b_id}"
+            assert expected_node_b_id != expected_node_id
+            assert "LINKSEC_SESSION_BBB_9999" not in (crawl_cross.get_attribute("href") or "")
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_id}&finding=f_target", wait_until="domcontentloaded")
+        crawl_cross.wait_for(state="visible")
+        crawl_cross.click()
+        crawl_to_findings = page.locator("a.crawl-findings-deep-link")
+        crawl_to_findings.wait_for(state="visible")
+        _assert_no_secret_in_hash_and_links("#crawlSurface")
+        with page.expect_response(lambda r: f"/api/v1/scans/{scan_id}/findings" in r.url and r.status == 200):
+            crawl_to_findings.click()
+        page.wait_for_function(
+            "() => location.hash.startsWith('#/findings') && location.hash.includes('url=')"
+            " && !document.getElementById('findingsSurface')?.hidden"
+            " && !!document.querySelector('#findingsListContent .findings-list-card, #findingsListContent .findings-empty-state')"
+        )
+        assert page.locator("#findingsListContent .findings-list-card").count() == expected_findings_count
+        assert "XSS" in page.locator("#findingsListContent .findings-list-card").first.inner_text()
+        _assert_no_secret_in_hash_and_links("#findingsSurface")
+
+        # 全リンク生成関数（生の url を直接渡したケース含む）の秘密伏せ字も確認
+        if param_name == "session":
+            links = page.evaluate(
+                """([scanId, u]) => ({
+                    fCrawlRaw: window.VulixFindingsModule.buildCrawlLink(scanId, { url: u }),
+                    fHashUrl: window.VulixFindingsModule.buildFindingHash(scanId, 'f_target', { url: u }),
+                    tCrawl: window.VulixTrafficModule.buildCrawlLink(scanId, u),
+                    tFind: window.VulixTrafficModule.buildFindingsLink(scanId, u),
+                    cFind: window.VulixCrawlModule.buildFindingsLink(scanId, u),
+                    cTraf: window.VulixCrawlModule.buildTrafficLink(scanId, u, 'GET'),
+                })""",
+                [scan_id, raw_url],
+            )
+            assert all(secret_val not in v for v in links.values()), links
+
+        assert all(secret_val not in u for u in seen_req_urls), seen_req_urls
+        ui_harness.assert_no_errors(page)
     finally:
         page.close()

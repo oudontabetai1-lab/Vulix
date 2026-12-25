@@ -22,6 +22,7 @@ import logging
 import re
 import secrets
 import sys
+import threading
 import time
 import traceback
 from contextvars import ContextVar
@@ -68,6 +69,7 @@ class _Session:
     env: tuple = ()      # 再現手順用の (_Rule, 置換関数)
     names: tuple = ()    # 環境変数の番号 → 何の値か
     inputs: tuple = ()   # (urls, restored)。入れ子では合わせて番号を振り直す
+    values: tuple = ()   # 伏せる生の秘密値（4 文字以上）
     dirs: set = None     # 範囲を抜けるときに掃く出力ディレクトリ（入れ子で共有）
     tags: dict = None    # 一意に決まらない値 → この実行だけの番号（入れ子で共有）
     nonce: str = ""      # 次の実行のキーと一致しないようにする乱数
@@ -274,7 +276,29 @@ def _around(match, mark: str) -> str:
     return match[1] + mark + (match[3] if match.re.groups > 2 else "")
 
 
-def _build(inputs: tuple) -> dict:
+def _value_rule(value: str) -> _Rule:
+    """任意の秘密値 1 件の規則（生・URL エンコード・JSON エスケープ・HTML エスケープに一致）。"""
+    body, run = _flex(value), _run(value)
+    decoded = unquote_plus(value)
+    before = decoded[:decoded.find(run)] if run else ""
+    compiled = re.compile(f"()({body})")
+    return _Rule(compiled, run, "", _PER_BYTE * len(before.encode("utf-8", "surrogatepass")) if run else 0)
+
+
+def _clean_values(values) -> tuple:
+    seen: dict = {}
+    for value in values or ():
+        if not isinstance(value, str) or len(value) < url_scope.MIN_SECRET_LEN:
+            continue
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            continue  # 孤立サロゲート等は quote() できないため伏せ登録から外し、入力検証側で 400 にする
+        seen[value] = None
+    return tuple(sorted(seen, key=len, reverse=True))
+
+
+def _build(inputs: tuple, values: tuple = ()) -> dict:
     single: dict = {}
     rules, keys, env, names = [], [], [], []
     atoms = _atoms(inputs)
@@ -289,8 +313,12 @@ def _build(inputs: tuple) -> dict:
         keys.append((rule, kind, unquote_plus(name), value))
         names.append({"userinfo": "userinfo", "part": "query" if name == "?" else "fragment"}.get(kind, name))
         env.append((rule, lambda m, number=len(names): _around(m, f"__vsec{_ENV_KEY}_{number}__")))
+    clean = _clean_values(values)
+    for value in clean:
+        rule = _value_rule(value)
+        rules.append((rule, lambda m: _around(m, MARK)))
     return {"rules": tuple(rules), "keys": tuple(keys), "single": single,
-            "env": tuple(env), "names": tuple(names), "inputs": inputs}
+            "env": tuple(env), "names": tuple(names), "inputs": inputs, "values": clean}
 
 
 def current_rules() -> tuple:
@@ -436,7 +464,14 @@ def add_urls(urls: dict) -> None:
     """
     session = _SESSION.get()
     if session:
-        vars(session).update(_build(session.inputs + ((urls, frozenset()),)))
+        vars(session).update(_build(session.inputs + ((urls, frozenset()),), session.values))
+
+
+def add_values(values) -> None:
+    """範囲の中で秘密値（4 文字以上）を伏せ込みへ追加する。範囲の外では何もしない。"""
+    session = _SESSION.get()
+    if session:
+        vars(session).update(_build(session.inputs, session.values + tuple(values or ())))
 
 
 def add_output_dir(path) -> None:
@@ -491,15 +526,17 @@ def _sweep(session: _Session) -> None:
 
 
 @contextlib.contextmanager
-def scope(urls: dict, *, restored=frozenset()):
-    """``{設定キー: URL（文字列か list）}`` の秘密を、この範囲の console と成果物から伏せる。
+def scope(urls: dict | None = None, *, restored=frozenset(), secret_values=()):
+    """``{設定キー: URL（文字列か list）}`` と秘密値（4 文字以上）を、この範囲の console と成果物から伏せる。
 
     入れ子にすると外側の規則も効く。例外で抜けても解除する。
     """
     parent = _SESSION.get()
-    inputs = (parent.inputs if parent else ()) + ((urls, frozenset(restored)),)
+    has_urls = bool(urls or restored)
+    inputs = ((parent.inputs if parent else ()) + (((urls or {}), frozenset(restored)),)) if (has_urls or not parent) else parent.inputs
+    values = (parent.values if parent else ()) + tuple(secret_values or ())
     session = _Session(
-        **_build(inputs),
+        **_build(inputs, values),
         dirs=parent.dirs if parent else set(),
         tags=parent.tags if parent else {},
         nonce=parent.nonce if parent else secrets.token_hex(8),
@@ -527,8 +564,23 @@ def scope(urls: dict, *, restored=frozenset()):
         current = _SESSION.get()
         _SESSION.reset(token)
         if parent:
-            # 内側で登録した URL は、外側の範囲（1 コマンド・1 スキャン）が終わるまで効かせる。
-            _SESSION.set(current)
+            # 親オブジェクトは並行する別タスクと共有され得るため in-place 書き換えしない。
+            if not secret_values:
+                # 従来の入れ子 scope: 内側で登録した URL をこのタスクの外側範囲へ引き継ぐ。
+                _SESSION.set(current)
+            elif current.inputs != parent.inputs:
+                # values_scope 内で追加された URL だけを引き継ぎ、一時秘密値は落とす。
+                _SESSION.set(_Session(
+                    **_build(current.inputs, parent.values),
+                    dirs=parent.dirs, tags=parent.tags, nonce=parent.nonce, started=parent.started,
+                ))
+
+
+@contextlib.contextmanager
+def values_scope(values):
+    """秘密値（キー・ヘッダ値など、4 文字以上）だけをこの範囲の間だけ伏せ、抜けたら外す。"""
+    with scope({}, secret_values=tuple(values or ())):
+        yield
 
 
 # ── console ──────────────────────────────────────────────────────────────────
@@ -536,6 +588,7 @@ def scope(urls: dict, *, restored=frozenset()):
 
 _patched = False
 _depth = 0
+_console_lock = threading.Lock()
 
 
 class _MaskedStream:
@@ -616,20 +669,22 @@ def _patch_once() -> None:
 
 def _hook_console() -> None:
     global _depth
-    _patch_once()
-    if not _depth:
-        sys.stdout, sys.stderr = _MaskedStream(sys.stdout), _MaskedStream(sys.stderr)
-    _depth += 1
+    with _console_lock:
+        _patch_once()
+        if not _depth:
+            sys.stdout, sys.stderr = _MaskedStream(sys.stdout), _MaskedStream(sys.stderr)
+        _depth += 1
 
 
 def _unhook_console() -> None:
     global _depth
-    for stream in (sys.stdout, sys.stderr):
-        if isinstance(stream, _MaskedStream):
-            stream.release()
-    _depth -= 1
-    if not _depth:
-        if isinstance(sys.stdout, _MaskedStream):
-            sys.stdout = sys.stdout._stream
-        if isinstance(sys.stderr, _MaskedStream):
-            sys.stderr = sys.stderr._stream
+    with _console_lock:
+        _depth -= 1
+        if not _depth:
+            for stream in (sys.stdout, sys.stderr):
+                if isinstance(stream, _MaskedStream):
+                    stream.release()
+            if isinstance(sys.stdout, _MaskedStream):
+                sys.stdout = sys.stdout._stream
+            if isinstance(sys.stderr, _MaskedStream):
+                sys.stderr = sys.stderr._stream

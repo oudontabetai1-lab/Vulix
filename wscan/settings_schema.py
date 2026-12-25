@@ -917,6 +917,10 @@ def _limit_loosened(new, old):
     return (old or 0) > 0 and ((new or 0) <= 0 or new > old)
 
 
+def _ops_added(new, old):
+    return bool(set(new or ()) - set(old or ()))
+
+
 def _intel_url_changed(new, old):
     from wscan.server_settings import SETTINGS
 
@@ -949,6 +953,12 @@ RISKY: dict[str, tuple] = {
     **{f"component_intel.{name}_base_url": (_intel_url_changed, "対象の製品とバージョンの照会先を変えます")
        for name in ("eol", "osv", "nvd")},
     "component_intel.nvd_enabled": (_turned_on, "対象の製品とバージョンを NVD へ照会します"),
+    "llm_connection_destination": (_external_url_changed, "LLM 接続の送信先を外部の URL に追加・変更します"),
+    "llm_connection_allow": (_ops_added, "LLM 接続で許可する操作を追加します"),
+    "llm_connection_allow_private": (_turned_on, "プライベート IP やループバック宛ての LLM 接続を許可します"),
+    "llm_connection_copy_secret": (_turned_on, "保存済みの API キーとヘッダを別の接続へ複製します"),
+    "llm_connection_in_use": (_turned_on, "使用中の LLM 接続を削除または無効化します"),
+    "llm_unreadable_cleanup": (_turned_on, "ID 不正・重複・破損形式の読めない LLM 設定を削除します"),
 }
 
 

@@ -18,15 +18,16 @@ import itertools
 import os
 import re
 import socket
+import threading
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Mapping
 
 import httpx
 
-from . import llm_endpoint, llm_privacy
+from . import llm_endpoint, llm_privacy, output_masks
 
 try:  # anthropic 1.x は httpx の後継の httpx2 で送る。必須の依存にはしない。
     import httpx2
@@ -56,6 +57,12 @@ _GEMINI_PATH = re.compile(r"/v1beta/models/(?!\.{1,2}:)[A-Za-z0-9._-]{1,128}:gen
 GEMINI_BASE = "https://generativelanguage.googleapis.com"
 WEB_SEARCH_URL = "https://html.duckduckgo.com/html/"
 _AUTH_HEADERS = ("authorization", "x-api-key", "x-goog-api-key")
+_SAFE_SAVED_HEADERS = frozenset({
+    "host", "user-agent", "accept", "accept-encoding", "accept-language",
+    "connection", "content-type", "content-length", "transfer-encoding",
+    "cache-control", "pragma", "anthropic-version", "anthropic-beta",
+    "openai-organization", "openai-project", "http-referer", "x-title",
+})
 
 
 class LLMDenied(httpx.HTTPError):
@@ -86,6 +93,135 @@ class ConnectionSpec:
     tls_verify: bool = True
     timeout: float | None = None
     saved: bool = False  # 画面で保存した接続だけ URL の形を厳しくする
+    revision: int = 0
+    auth_type: str = ""  # "", "bearer", "header", "none"
+    auth_header: str = ""  # auth_type == "header" のときの小文字ヘッダ名
+    extra_header_names: tuple[str, ...] = ()
+    api_key_destination: str = ""
+    header_secrets: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+
+
+@dataclass(frozen=True)
+class _SecretEntry:
+    api_key: str = field(default="", repr=False)
+    api_key_destination: str = ""
+    auth_type: str = "none"
+    auth_header: str = ""
+    headers: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+
+
+class RuntimeSecretStore:
+    """``(connection_id, revision)`` を鍵にした実行時秘密の表（直列化不可・終わったら消す）。
+
+    ``with store:`` で使うと、登録済みの API キーと追加ヘッダ値を ``output_masks`` へ登録し、
+    抜けるときに伏せ込み解除と秘密の消去を両方行う。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[tuple[str, int], _SecretEntry] = {}
+        self._mask_cm = None
+
+    def __repr__(self) -> str:
+        with self._lock:
+            return f"<RuntimeSecretStore entries={len(self._entries)}>"
+
+    def _no_serialize(self, *_args):
+        raise TypeError("RuntimeSecretStore cannot be serialized")
+
+    __getstate__ = __reduce__ = __reduce_ex__ = _no_serialize
+
+    def register(self, connection_id: str, revision: int, *, api_key: str = "", api_key_destination: str = "",
+                 auth_type: str = "none", auth_header: str = "", headers: Mapping[str, str] | None = None) -> tuple[str, int]:
+        from . import llm_settings
+
+        dest = llm_settings.canonical_origin(api_key_destination) if api_key_destination else ""
+        hdrs = tuple((str(k), str(v)) for k, v in (headers or {}).items() if str(k) and str(v))
+        entry = _SecretEntry(str(api_key or ""), dest, str(auth_type or "none"), str(auth_header or ""), hdrs)
+        key = (str(connection_id), int(revision))
+        with self._lock:
+            self._entries[key] = entry
+        return key
+
+    @classmethod
+    def snapshot_from_saved(cls, saved_connections) -> "RuntimeSecretStore":
+        """開始時点の保存接続から秘密を固定コピーする（後の編集・削除の影響を受けない）。"""
+        store = cls()
+        for conn in saved_connections or ():
+            if not isinstance(conn, Mapping):
+                continue
+            auth = conn.get("auth") if isinstance(conn.get("auth"), Mapping) else {}
+            store.register(
+                str(conn.get("id") or ""), int(conn.get("revision") or 0),
+                api_key=str(conn.get("api_key") or ""), api_key_destination=str(conn.get("api_key_destination") or ""),
+                auth_type=str(auth.get("type") or "none"), auth_header=str(auth.get("header") or ""),
+                headers=conn.get("headers") if isinstance(conn.get("headers"), Mapping) else None,
+            )
+        return store
+
+    def has(self, connection_id: str, revision: int) -> bool:
+        with self._lock:
+            return (str(connection_id), int(revision)) in self._entries
+
+    def _entry(self, connection_id: str, revision: int) -> _SecretEntry | None:
+        with self._lock:
+            return self._entries.get((str(connection_id), int(revision)))
+
+    def get_secrets(self, connection_id: str, revision: int) -> tuple[str, ...]:
+        entry = self._entry(connection_id, revision)
+        if entry is None:
+            return ()
+        return tuple(([entry.api_key] if entry.api_key else []) + [v for _k, v in entry.headers if v])
+
+    def get_header_secrets(self, connection_id: str, revision: int) -> tuple[tuple[str, str], ...]:
+        entry = self._entry(connection_id, revision)
+        if entry is None:
+            return ()
+        pairs: list[tuple[str, str]] = []
+        if entry.api_key and entry.auth_type == "bearer":
+            pairs.append(("authorization", f"Bearer {entry.api_key}"))
+        elif entry.api_key and entry.auth_type == "header" and entry.auth_header:
+            pairs.append((entry.auth_header.lower(), entry.api_key))
+        pairs.extend((name.lower(), value) for name, value in entry.headers)
+        return tuple(pairs)
+
+    def auth_headers_for(self, connection_id: str, revision: int, target_url: str) -> dict[str, str]:
+        """送り先の origin が ``api_key_destination`` と完全一致するときだけ認証・追加ヘッダを返す。"""
+        from . import llm_settings
+
+        entry = self._entry(connection_id, revision)
+        if entry is None or (not entry.api_key and not entry.headers):
+            return {}
+        if not entry.api_key_destination or not llm_settings.same_origin(target_url, entry.api_key_destination):
+            raise LLMDenied("destination_mismatch")
+        out = dict(entry.headers)
+        if entry.api_key and entry.auth_type == "bearer":
+            out["Authorization"] = f"Bearer {entry.api_key}"
+        elif entry.api_key and entry.auth_type == "header" and entry.auth_header:
+            out[entry.auth_header] = entry.api_key
+        return out
+
+    def all_secret_values(self) -> tuple[str, ...]:
+        with self._lock:
+            entries = list(self._entries.values())
+        return tuple(v for e in entries for v in (([e.api_key] if e.api_key else []) + [hv for _k, hv in e.headers if hv]))
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def __enter__(self) -> "RuntimeSecretStore":
+        self._mask_cm = output_masks.values_scope(self.all_secret_values())
+        self._mask_cm.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        try:
+            if self._mask_cm is not None:
+                self._mask_cm.__exit__(exc_type, exc, tb)
+                self._mask_cm = None
+        finally:
+            self.clear()
 
 
 @dataclass
@@ -162,6 +298,41 @@ def spec_for(provider: str, *, connection_id: str = "default", openai_base_url: 
         pass
     return ConnectionSpec(connection_id, provider, base,
                           tuple(str(s) for s in secrets if s))
+
+
+def spec_for_saved(conn: Any, secret_store: RuntimeSecretStore) -> ConnectionSpec:
+    """画面で保存した接続から ``ConnectionSpec(saved=True)`` を作る（env は参照しない）。"""
+    is_map = isinstance(conn, Mapping)
+    get = conn.get if is_map else lambda k, d=None: getattr(conn, k, d)
+    conn_id, revision = str(get("id")), int(get("revision"))
+    auth = get("auth") if (is_map and isinstance(get("auth"), Mapping)) else {}
+    auth_type = str(auth.get("type") if is_map else get("auth_type") or "none")
+    auth_header = str((auth.get("header") if is_map else get("auth_header")) or "").lower()
+    extra = (get("headers") or {}).keys() if is_map else (get("header_names") or ())
+    ops = get("allow") if is_map else get("allowed_ops")
+    return ConnectionSpec(
+        connection_id=conn_id, provider=llm_endpoint.canonical_provider(str(get("provider"))),
+        base_url=str(get("base_url")), secrets=secret_store.get_secrets(conn_id, revision),
+        allowed_ops=tuple(ops or ()), tls_verify=bool(get("tls_verify", True)), timeout=get("timeout"),
+        saved=True, revision=revision, auth_type=auth_type, auth_header=auth_header,
+        extra_header_names=tuple(sorted(str(k).lower() for k in extra)),
+        api_key_destination=str(get("api_key_destination") or ""),
+        header_secrets=secret_store.get_header_secrets(conn_id, revision),
+    )
+
+
+def apply_saved_headers(
+    spec: ConnectionSpec,
+    secret_store: RuntimeSecretStore,
+    target_url: str,
+    headers: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """保存接続の認証・追加ヘッダを、origin が一致するときだけ付けて返す。"""
+    attached = secret_store.auth_headers_for(spec.connection_id, spec.revision, target_url)
+    attached_low = {k.lower() for k in attached}
+    out = {k: v for k, v in (headers or {}).items() if k.lower() not in attached_low}
+    out.update(attached)
+    return out
 
 
 def spec_for_pg(pg: Any, provider: str | None = None) -> ConnectionSpec:
@@ -284,7 +455,13 @@ def match_operation(spec: ConnectionSpec, method: str, url: str) -> tuple[str, s
     try:
         target = _match_key(url)
         base = _match_key(spec.base_url)
-        if target[:3] != base[:3]:
+        if spec.saved:
+            from . import llm_settings
+
+            t_orig, b_orig = llm_settings.origin_parts(url), llm_settings.origin_parts(spec.base_url)
+            if t_orig is None or b_orig is None or t_orig != b_orig:
+                return "", "url_outside_connection"
+        elif target[:3] != base[:3]:
             return "", "url_outside_connection"
         for op in OPERATIONS.get(spec.provider, ()):
             op_method, path = op.split(" ", 1)
@@ -293,6 +470,10 @@ def match_operation(spec: ConnectionSpec, method: str, url: str) -> tuple[str, s
             if op == GEMINI_GENERATE:
                 if not (target[3].startswith(base[3])
                         and _GEMINI_PATH.fullmatch(target[3][len(base[3]):])):
+                    continue
+            elif spec.saved:
+                op_key = _match_key(_operation_url(spec.provider, spec.base_url, path))
+                if target[3] != op_key[3]:
                     continue
             elif target != _match_key(_operation_url(spec.provider, spec.base_url, path)):
                 continue
@@ -304,8 +485,32 @@ def match_operation(spec: ConnectionSpec, method: str, url: str) -> tuple[str, s
     return "", "operation_not_allowed"
 
 
+def _iter_headers(headers):
+    multi = getattr(headers, "multi_items", None)
+    if callable(multi):
+        return multi()
+    return headers.items()
+
+
 def _auth_matches(spec: ConnectionSpec, url: str, headers) -> bool:
-    """付いている認証情報がすべてこの接続の実行時秘密か（定数時間で比較）。"""
+    """付いている認証情報・追加ヘッダ値がすべてこの接続の実行時秘密か（定数時間で比較）。"""
+    if spec.saved and (spec.auth_type or spec.header_secrets or spec.extra_header_names):
+        expected = {k.lower(): v for k, v in spec.header_secrets}
+        for name, value in _iter_headers(headers):
+            low = str(name).lower()
+            if low in expected:
+                if not hmac.compare_digest(str(value).strip().encode(), expected[low].strip().encode()):
+                    return False
+            elif low in _AUTH_HEADERS or (spec.auth_header and low == spec.auth_header) or low in spec.extra_header_names:
+                return False
+            elif low not in _SAFE_SAVED_HEADERS and not low.startswith("x-stainless-"):
+                return False
+        if spec.provider == "gemini":
+            key = httpx.URL(url).params.get("key")
+            if key is not None:
+                if not any(hmac.compare_digest(key.strip().encode(), s.strip().encode()) for s in spec.secrets):
+                    return False
+        return True
     values = []
     for name in _AUTH_HEADERS:
         value = headers.get(name)
@@ -357,6 +562,11 @@ def check_request(bound: Bind | None, method: str, url: str, headers, *, verify:
             return reason
         if op != bound.operation:
             return "operation_not_bound"
+        if spec.saved and (spec.api_key_destination or (spec.auth_type and (spec.secrets or spec.header_secrets))):
+            from . import llm_settings
+
+            if not spec.api_key_destination or not llm_settings.same_origin(url, spec.api_key_destination):
+                return "destination_mismatch"
         policy_url = _policy_endpoint(spec, op, url)
     decision = llm_privacy.evaluate_egress_policy(
         bound.policy, provider=spec.provider, endpoint=policy_url)

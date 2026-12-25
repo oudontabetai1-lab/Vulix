@@ -61,6 +61,22 @@ class LLMConnection:
     base_url_from_env: bool = False
     explicit_api_key_env: bool = False
     implicit: bool = False  # llm.connections に無く、既存の LLM 設定から作った default 接続
+    source: str = "yaml"  # "request" | "cli" | "env" | "yaml" | "saved" | "default"
+    revision: int = 0
+    saved: bool = False
+    name: str = ""
+    auth_type: str = ""
+    auth_header: str = ""
+    header_names: tuple[str, ...] = ()
+    api_key_set: bool = False
+    api_key_destination: str = ""
+    allowed_ops: tuple[str, ...] | None = None
+    allow_private: bool = False
+    tls_verify: bool = True
+    timeout: float | None = None
+    max_retries: int | None = None
+    max_output: int | None = None
+    concurrency: int | None = None
 
 
 @dataclass(frozen=True)
@@ -72,7 +88,11 @@ class EffectiveLLM:
     model: str
     api_key_env: str
     connection_id: str
-    source: str  # "role" | "default" | "env" | "legacy" | "fallback"
+    source: str  # "role" | "default" | "env" | "legacy" | "fallback" | "saved" | "request" | "cli"
+    field_sources: tuple[tuple[str, str], ...] = ()
+
+    def source_of(self, field_name: str) -> str:
+        return dict(self.field_sources).get(field_name, "")
 
     def to_public_dict(self, *, role: str = "") -> dict[str, str]:
         """API / UI 表示用の安全な辞書（キー値・env 値は含めない）。"""
@@ -102,6 +122,13 @@ class ConfigSnapshot:
     fallback_connections: tuple[str, ...] = ()
     role_fallbacks: tuple[tuple[str, tuple[str, ...]], ...] = ()
     on_llm_exhausted: str = "continue"
+    field_sources: tuple[tuple[str, str], ...] = ()
+    usable: bool = True
+    unusable_reasons: tuple[str, ...] = ()
+    shadowed_connections: tuple[tuple[str, str], ...] = ()
+
+    def source_of(self, key: str) -> str:
+        return dict(self.field_sources).get(key, "")
 
     def fallback_ids(self, role: str) -> tuple[str, ...]:
         """役割の候補順（自分自身を除く接続 ID）。
@@ -625,6 +652,8 @@ def resolve_connection_api_key(conn: LLMConnection) -> str | None:
     env は一切書き換えない。Claude は ``ANTHROPIC_API_KEY``、Gemini は ``GEMINI_API_KEY`` の
     既存経路を使い、OpenAI 互換で ``api_key_env`` が明示された場合だけその env を読む。
     """
+    if conn.saved:
+        return None  # 画面で保存した接続は env のキーを使わない
     if conn.provider == "claude":
         val = os.environ.get("ANTHROPIC_API_KEY")
         return val.strip() if val and val.strip() else None
@@ -638,3 +667,192 @@ def resolve_connection_api_key(conn: LLMConnection) -> str | None:
         # 暗黙の default 接続の送信先は、要求の openai_base_url でありうる。
         return llm_endpoint.resolve_api_key(conn.raw_provider, conn.base_url if conn.implicit else None)
     return None
+
+
+def _pick_first(layers: tuple[tuple[str, Any], ...], default: Any) -> tuple[Any, str]:
+    for source, value in layers:
+        if value is not None and value != "":
+            return value, source
+    return default, "default"
+
+
+def resolve_llm_config(
+    cfg: Mapping[str, Any] | None = None,
+    environ: Mapping[str, str] | None = None,
+    saved: Any = None,
+    request: Mapping[str, Any] | None = None,
+    *,
+    request_source: str = "request",
+) -> ConfigSnapshot:
+    """要求/CLI > env > YAML > 保存 > 内蔵 の順で LLM 設定を解決する（純粋・秘密なし）。
+
+    provider・base_url・model・接続 id・キーの出所は 1 つの接続からまとめて取る（別接続の値を混ぜない）。
+    保存値が読めない・不正な場合は ``usable=False`` と理由を返す（他接続は落とさない）。
+    保存値が空なら ``to_public_dict()`` は従来の ``build_config_snapshot`` と 1 バイトも変わらない。
+    """
+    from . import llm_settings
+
+    raw_cfg = cfg if isinstance(cfg, Mapping) else {}
+    env = os.environ if environ is None else environ
+    req = request if isinstance(request, Mapping) else {}
+    loaded = llm_settings.load_saved_llm(saved)
+    unusable = tuple(_sanitize_public_warning(e.get("reason", "")) for e in loaded.errors if e.get("reason"))
+
+    # 一覧 API と同じ関数で「運用者が所有する接続 ID」を確定する。
+    operator_ids = llm_settings.operator_connection_owners(raw_cfg, env, req, request_source=request_source)
+    env_openai = (env.get(llm_endpoint.ENV_BASE_URL) or env.get("OPENAI_BASE_URL") or "").strip()
+    env_anthropic = (env.get("ANTHROPIC_BASE_URL") or "").strip()
+
+    saved_by_id = {c["id"]: c for c in loaded.connections}
+    saved_def = saved_by_id.get("default")
+    use_saved_def = saved_def if (saved_def and saved_def.get("enabled", True) and "default" not in operator_ids) else None
+
+    # 1. default 接続を 1 つの接続として一貫解決する（env base URL は provider を決めず、別接続の値を混ぜない）
+    req_prov = req.get("provider") if req.get("provider") is not None else req.get("llm")
+    cfg_prov = raw_cfg.get("provider") if raw_cfg.get("provider") is not None else raw_cfg.get("llm_provider")
+    if use_saved_def is not None:
+        provider, prov_src = use_saved_def["provider"], "saved"
+        canon = llm_endpoint.canonical_provider(provider)
+        base_url, base_src = use_saved_def["base_url"], "saved"
+        model_key = f"{canon}_model" if canon in ("ollama", "openai", "gemini", "claude") else ""
+        req_model = req.get("model") or (req.get(model_key) if model_key else None)
+        eff_model, model_src = _pick_first((
+            (request_source, req_model), ("saved", use_saved_def["model"]),
+        ), DEFAULT_MODELS.get(canon, ""))
+    else:
+        provider, prov_src = _pick_first((
+            (request_source, req_prov),
+            ("yaml", cfg_prov or None),
+        ), "ollama")
+        canon = llm_endpoint.canonical_provider(str(provider))
+        req_base = req.get("openai_base_url") or req.get("llm_base_url") or req.get("base_url")
+        if canon == "openai":
+            base_url, base_src = _pick_first((
+                (request_source, req_base),
+                ("yaml", raw_cfg.get("openai_base_url")),
+                ("env", env_openai if str(provider) == llm_endpoint.OPENAI_COMPATIBLE else ""),
+            ), llm_endpoint.DEFAULT_OPENAI_BASE)
+        elif canon == "ollama":
+            base_url, base_src = _pick_first((
+                (request_source, req.get("ollama_url") or req.get("base_url")), ("yaml", raw_cfg.get("ollama_url")),
+            ), DEFAULT_OLLAMA_URL)
+        elif canon == "claude":
+            base_url, base_src = _pick_first((("env", env_anthropic),), "https://api.anthropic.com")
+        else:
+            base_url, base_src = "", "default"
+        model_key = f"{canon}_model" if canon in ("ollama", "openai", "gemini", "claude") else ""
+        req_model = req.get("model") or (req.get(model_key) if model_key else None)
+        eff_model, model_src = _pick_first((
+            (request_source, req_model),
+            ("yaml", raw_cfg.get(model_key) if model_key else None),
+        ), DEFAULT_MODELS.get(canon, ""))
+
+    _, policy_src = _pick_first((
+        ("env", (env.get("WSCAN_LLM_SEND_POLICY") or "").strip()),
+        (request_source, req.get("llm_send_policy") or req.get("send_policy")),
+        ("yaml", raw_cfg.get("llm_send_policy") or raw_cfg.get("send_policy")),
+    ), "local_only")
+    _, timeout_src = _pick_first((
+        (request_source, req.get("llm_timeout_seconds") if req.get("llm_timeout_seconds") is not None else req.get("timeout")),
+        ("yaml", raw_cfg.get("llm_timeout_seconds") if raw_cfg.get("llm_timeout_seconds") is not None else raw_cfg.get("timeout_seconds")),
+        ("saved", use_saved_def["timeout"] if use_saved_def else None),
+    ), 30.0)
+    _, retries_src = _pick_first((
+        (request_source, req.get("llm_max_retries") if req.get("llm_max_retries") is not None else req.get("max_retries")),
+        ("yaml", raw_cfg.get("llm_max_retries") if raw_cfg.get("llm_max_retries") is not None else raw_cfg.get("max_retries")),
+        ("saved", use_saved_def["max_retries"] if use_saved_def else None),
+    ), 2)
+
+    # 2. 非シャドウの有効な保存接続を含めて build_config_snapshot を構築する。
+    #    無効な保存 default は active_saved から外し、暗黙の接続を保存値で上書きしない。
+    shadowed = tuple((item["id"], operator_ids[item["id"]]) for item in loaded.connections if item["id"] in operator_ids)
+    active_saved = {
+        item["id"]: item for item in loaded.connections
+        if item["id"] not in operator_ids and not (item["id"] == "default" and not item.get("enabled", True))
+    }
+
+    base_kw: dict[str, Any] = {}
+    if req_prov is not None or use_saved_def is not None:
+        base_kw["provider"] = str(provider)
+    if canon == "openai" and (base_src in (request_source, "saved")):
+        base_kw["openai_base_url"] = str(base_url)
+    elif canon == "ollama" and (base_src in (request_source, "saved")):
+        base_kw["ollama_url"] = str(base_url)
+    if model_key and (req_model or model_src == "saved"):
+        base_kw[model_key] = str(eff_model)
+
+    yaml_conns = raw_cfg.get("connections") if "connections" in raw_cfg else raw_cfg.get("llm_connections")
+    if active_saved:
+        combined_raw = list(yaml_conns) if isinstance(yaml_conns, (list, tuple)) else []
+        for item in active_saved.values():
+            item_canon = llm_endpoint.canonical_provider(item["provider"])
+            combined_raw.append({
+                "id": item["id"], "provider": item["provider"],
+                "base_url": "" if item_canon in ("claude", "gemini") else item["base_url"],
+                "model": eff_model if (item["id"] == "default" and model_src == request_source) else item["model"],
+                "enabled": bool(item["enabled"]),
+            })
+        base_kw["connections"] = combined_raw
+    snap = build_config_snapshot(raw_cfg, **base_kw)
+
+    # 実際に採った default 接続に合わせて provider / base_url / model の出所を確定する。
+    def_conn = snap.get_connection(snap.default_connection_id)
+    if def_conn is not None and not def_conn.implicit and def_conn.id not in active_saved:
+        prov_src = "yaml"
+        base_src = "env" if def_conn.base_url_from_env else "yaml"
+        if def_conn.model and model_src == "default":
+            model_src = "yaml"
+
+    field_sources: dict[str, str] = {
+        "provider": prov_src, "base_url": base_src, "model": model_src,
+        "send_policy": policy_src, "timeout": timeout_src, "max_retries": retries_src,
+    }
+    merged_conns: list[LLMConnection] = []
+    for conn in snap.connections:
+        if not conn.implicit and conn.id in active_saved:
+            item = active_saved[conn.id]
+            merged_conns.append(LLMConnection(
+                id=conn.id, provider=llm_endpoint.canonical_provider(item["provider"]), raw_provider=item["provider"],
+                base_url=item["base_url"], model=conn.model, api_key_env="", enabled=bool(item["enabled"]),
+                source="saved", revision=int(item["revision"]), saved=True, name=item["name"],
+                auth_type=item["auth"]["type"], auth_header=item["auth"]["header"],
+                header_names=tuple(sorted(item["headers"])), api_key_set=bool(item["api_key"]),
+                api_key_destination=item["api_key_destination"], allowed_ops=tuple(item["allow"]),
+                allow_private=bool(item["allow_private"]), tls_verify=bool(item["tls_verify"]),
+                timeout=item["timeout"], max_retries=item["max_retries"],
+                max_output=item["max_output"], concurrency=item["concurrency"],
+            ))
+            field_sources[f"connection:{conn.id}"] = "saved"
+        else:
+            conn_src = operator_ids.get(conn.id, "env" if conn.base_url_from_env else ("default" if conn.implicit else "yaml"))
+            merged_conns.append(LLMConnection(
+                id=conn.id, provider=conn.provider, raw_provider=conn.raw_provider, base_url=conn.base_url,
+                model=conn.model, api_key_env=conn.api_key_env, enabled=conn.enabled,
+                base_url_from_env=conn.base_url_from_env, explicit_api_key_env=conn.explicit_api_key_env,
+                implicit=conn.implicit, source=conn_src,
+            ))
+            field_sources[f"connection:{conn.id}"] = conn_src
+
+    conn_by_id = {c.id: c for c in merged_conns}
+    roles_with_sources = tuple((role_name, EffectiveLLM(
+        provider=eff.provider,
+        base_url=conn_by_id[eff.connection_id].base_url if (eff.connection_id in conn_by_id and conn_by_id[eff.connection_id].saved) else eff.base_url,
+        model=eff.model,
+        api_key_env="" if (conn_by_id.get(eff.connection_id) and conn_by_id[eff.connection_id].saved) else eff.api_key_env,
+        connection_id=eff.connection_id, source=eff.source,
+        field_sources=(
+            ("connection", field_sources.get(f"connection:{eff.connection_id}", eff.source)),
+            ("provider", "saved" if (conn_by_id.get(eff.connection_id) and conn_by_id[eff.connection_id].saved) else prov_src),
+            ("base_url", "saved" if (conn_by_id.get(eff.connection_id) and conn_by_id[eff.connection_id].saved) else base_src),
+            ("model", model_src if eff.connection_id == "default" else field_sources.get(f"connection:{eff.connection_id}", eff.source)),
+        ),
+    )) for role_name, eff in snap.roles)
+
+    return ConfigSnapshot(
+        connections=tuple(merged_conns), role_connections=snap.role_connections, role_models=snap.role_models,
+        roles=roles_with_sources, default_connection_id=snap.default_connection_id, default_models=snap.default_models,
+        is_legacy_default=snap.is_legacy_default, warnings=snap.warnings,
+        fallback_connections=snap.fallback_connections, role_fallbacks=snap.role_fallbacks,
+        on_llm_exhausted=snap.on_llm_exhausted, field_sources=tuple(sorted(field_sources.items())),
+        usable=loaded.usable, unusable_reasons=unusable, shadowed_connections=shadowed,
+    )
