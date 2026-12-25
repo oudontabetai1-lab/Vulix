@@ -3799,7 +3799,7 @@ async def run_scan(args):
             flows=_load_flow_files(getattr(args, "flows", None)),
             accounts=_accounts_list,
             headers=_resolved_headers,
-            llm_runtime_bundle=_cli_llm_bundle,
+            **({"llm_runtime_bundle": _cli_llm_bundle} if _cli_llm_bundle is not None else {}),
         )
 
     if args.no_monitor:
@@ -4715,12 +4715,14 @@ async def run_serve(args):
                     if _resolved_scan.corrupt_blocked:
                         _cr_msg = (_resolved_scan.unusable_reasons or ("settings_corrupt",))[0]
                         await monitor.emit_status(f"⚠ {_cr_msg}", "warning")
+            if _llm_bundle is not None:
+                _engine_args["llm_runtime_bundle"] = _llm_bundle
+            if _req_conn_id := str(cfg.get("llm_connection") or "").strip():
+                _engine_args["llm_connection"] = _req_conn_id
             engine = ScanEngine(
                 # 要求と設定ファイルから決まる値は宣言（settings_schema.WIRING）から作る。
                 # 下は、この場で検証・合成する値。
                 **_engine_args,
-                llm_connection=str(cfg.get("llm_connection") or "").strip(),
-                llm_runtime_bundle=_llm_bundle,
                 url=url,
                 monitor=monitor,
                 checks=checks,

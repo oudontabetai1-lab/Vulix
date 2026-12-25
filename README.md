@@ -328,7 +328,7 @@ MFA コード取得や blind XSS/SSRF・メールヘッダ注入の OOB 確証�
 python3 -m pip install -r requirements-mcp.txt
 ```
 
-`serve` では、`auth` に書いた認証情報を使うのは、`scan.target_urls` / `scan.access_urls` / `auth.login_url` が指す送り先への検査だけです。環境変数の LLM API キーは、設定ファイルか環境変数が指す base URL にだけ付けます。MFA メールのアカウントは Settings 画面でも保存・接続テストできます（受け取ったコードは検査で指定したログイン先へ入力されます。パスワードは `output/wscan_settings.json` に平文、0600 で保存します）。LLM 接続も `serve` の `/api/v1/settings/llm` API で保存でき、API キーと追加ヘッダ値は `output/wscan_settings.json` に暗号化せず平文・0600（POSIX）で保存します（現在のバージョンでは保存した接続はまだ検査・接続テスト・モデル取得の送信には使われません）。
+`serve` では、`auth` に書いた認証情報を使うのは、`scan.target_urls` / `scan.access_urls` / `auth.login_url` が指す送り先への検査だけです。環境変数の LLM API キーは、設定ファイルか環境変数が指す base URL にだけ付けます。MFA メールのアカウントは Settings 画面でも保存・接続テストできます（受け取ったコードは検査で指定したログイン先へ入力されます。パスワードは `output/wscan_settings.json` に平文、0600 で保存します）。LLM 接続も `serve` の `/api/v1/settings/llm` API で保存でき、API キーと追加ヘッダ値は `output/wscan_settings.json` に暗号化せず平文・0600（POSIX）で保存します。保存した接続は通常・Hybrid・Agent 検査および `/api/v1/settings/llm/test`・`/models`（要求の `llm_connection` または既定解決）で宛先検査（IP 分類・`allow_private`・proxy 併用拒否）を経て使用されます。秘密は認証欄か、名前で秘密と分かるヘッダに入れてください（非機微名の短いヘッダ値は成果物 JSON を壊さないよう伏せ対象から除外されます）。公開ホスト名の接続時差し替え（DNS リバインド）は送信境界の都度解決でも完全には防ぎ切れず、環境 proxy は運用者の信頼された設定として扱います。
 
 TOTP はネイティブ生成を利用でき、従来の `mcp-totp-authenticator` も互換経路として残っています。メール MFA は `mcp-email-server` を使います。OOB メールの設定（環境変数またはダッシュボード Settings 画面からの設定・接続テスト）と受信ボックスは [OOB メール設定](docs/oob_email_ja.md) を参照してください。API キー、TOTP シークレット、メールパスワードはリポジトリや YAML に保存しないでください。
 

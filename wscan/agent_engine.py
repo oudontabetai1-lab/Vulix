@@ -298,7 +298,8 @@ class AgentEngine:
             allowed_llm_endpoints=self.allowed_llm_endpoints,
         )
         # 内側で作る ScanEngine（scanner ツール）はこの登録を消せない。
-        store_cm = self.secret_store if self.secret_store is not None else contextlib.nullcontext()
+        _store = getattr(self, "secret_store", None)
+        store_cm = _store if _store is not None else contextlib.nullcontext()
         with url_scope.secret_scope(), output_masks.scope(urls), store_cm:
             url_scope.register_secret_values(self._configured_secret_values())
             output_masks.add_output_dir(self.output_dir)

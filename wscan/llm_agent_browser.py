@@ -991,7 +991,8 @@ async def _agent_llm_problem(provider: str, base_url: str, ollama_url: str, api_
         spec = llm_gate.spec_for_saved(saved_connection, secret_store)
         base = saved_connection.base_url if provider == "openai" else ""
         ollama_url = saved_connection.base_url if provider == "ollama" else ollama_url
-        endpoint = llm_privacy.resolve_provider_endpoint(provider, openai_base_url=base, ollama_url=ollama_url)
+        endpoint = (f"{saved_connection.base_url.rstrip('/')}/v1/messages" if provider == "claude"
+                    else llm_privacy.resolve_provider_endpoint(provider, openai_base_url=base, ollama_url=ollama_url))
         decision = llm_privacy.evaluate_egress_policy(policy, provider=provider, endpoint=endpoint)
         if not decision.allowed:
             return decision.reason
@@ -1087,11 +1088,14 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
             max_retries = int(saved_connection.max_retries)
     else:
         resolved_base = _ep.resolve_instance_base(provider, base_url) if provider in ("openai", "openai_compatible") else base_url
-    endpoint = llm_privacy.resolve_provider_endpoint(
-        provider,
-        openai_base_url=resolved_base if _ep.canonical_provider(provider) == "openai" else "",
-        ollama_url=ollama_url,
-    )
+    if is_saved and _ep.canonical_provider(provider) == "claude" and resolved_base:
+        endpoint = f"{resolved_base.rstrip('/')}/v1/messages"
+    else:
+        endpoint = llm_privacy.resolve_provider_endpoint(
+            provider,
+            openai_base_url=resolved_base if _ep.canonical_provider(provider) == "openai" else "",
+            ollama_url=ollama_url,
+        )
     policy = llm_privacy.build_policy(llm_send_policy, allow_external_llm, allowed_llm_endpoints)
     decision = llm_privacy.evaluate_egress_policy(policy, provider=provider, endpoint=endpoint)
     if not decision.allowed:

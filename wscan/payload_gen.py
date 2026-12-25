@@ -778,8 +778,11 @@ class PayloadGenerator:
                 return _store(False)
         from . import llm_privacy
         # 判定するのは推論の宛先。ollama の /api/tags は送る直前に境界が別に確かめる。
-        endpoint = llm_privacy.resolve_provider_endpoint(
-            prov, openai_base_url=self.openai_base_url, ollama_url=self.ollama_url)
+        if is_saved and prov in ("claude", "gemini") and conn.base_url:
+            endpoint = f"{conn.base_url.rstrip('/')}/v1/messages" if prov == "claude" else f"{conn.base_url.rstrip('/')}/v1beta/models"
+        else:
+            endpoint = llm_privacy.resolve_provider_endpoint(
+                prov, openai_base_url=self.openai_base_url, ollama_url=self.ollama_url)
         decision = llm_privacy.evaluate_egress_policy(
             llm_privacy.policy_from_pg(self),
             provider=prov,

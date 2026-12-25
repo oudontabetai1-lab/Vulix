@@ -417,3 +417,4 @@ tests/test_serve_host_check_browser.py # local uvicorn and real Chromium; nightl
 tests/test_serve_request_paths_run.py # run_serve with uvicorn stub so excluded from required CI selection; nightly で実行
 tests/test_secret_artifacts_e2e.py # opt-in WSCAN_E2E=1; runs a real CLI scan against local mock target, proxy, LLM and webhook
 tests/test_llm_sdk_boundary.py # opt-in (WSCAN_LLM_SDK_TESTS=1): needs browser-use, openai and Chromium
+tests/test_llm_saved_wiring.py::test_real_loopback_server_all_4_providers_settings_env_isolation_and_redirects # local loopback ThreadingHTTPServer (127.0.0.1:0) mock server for 4-provider wiring and SDK env isolation (SERVER_PATTERN -> server/app in ci_test_selection)

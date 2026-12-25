@@ -855,7 +855,7 @@ def resolve_llm_config(
         for rk_raw, cid_raw in sorted(raw_role_conns.items()):
             rk = str(rk_raw or "").strip()
             cid = str(cid_raw or "").strip() if isinstance(cid_raw, str) else ""
-            if not rk or not cid or cid in operator_ids or cid in active_saved:
+            if not rk or not cid or cid in operator_ids or (cid in active_saved and active_saved[cid].get("enabled", True)):
                 continue
             if cid in saved_by_id and not saved_by_id[cid].get("enabled", True):
                 role_errors.append((rk, f"llm_connection_unusable:{cid}:disabled"))
@@ -896,7 +896,6 @@ def resolve_llm_config(
         and def_conn.implicit
         and prov_src == "default"
         and base_src == "default"
-        and not active_saved
     )
     unusable_list = list(unusable)
     if corrupt_blocked:
@@ -1030,6 +1029,44 @@ def _snapshot_with_selected_default(snap: ConfigSnapshot, conn: LLMConnection, m
     )
 
 
+def _probe_endpoint_for_conn(conn: LLMConnection | None) -> str:
+    from . import llm_privacy
+
+    if conn is None:
+        return llm_privacy.resolve_provider_endpoint("ollama")
+    if conn.provider == "ollama":
+        return f"{conn.base_url.rstrip('/')}/api/tags"
+    if conn.provider == "openai":
+        return llm_endpoint.models_url(conn.base_url)
+    if conn.provider == "claude" and conn.saved:
+        return f"{conn.base_url.rstrip('/')}/v1/models"
+    return llm_privacy.resolve_provider_endpoint(
+        conn.raw_provider,
+        openai_base_url=conn.base_url if conn.provider == "openai" else "",
+        ollama_url=conn.base_url if conn.provider == "ollama" else "",
+    )
+
+
+def _resolved_from_conn(
+    conn: LLMConnection | None, *, endpoint: str, policy: Any, key_bound: bool,
+    snapshot: ConfigSnapshot, secret_store: Any, corrupt_blocked: bool,
+    unusable_reasons: tuple[str, ...], fallback_ollama: str = "http://localhost:11434",
+) -> ResolvedRequestLLM:
+    canon = conn.provider if conn is not None else "ollama"
+    b_url = conn.base_url if conn is not None else ""
+    return ResolvedRequestLLM(
+        provider=conn.raw_provider if conn else "ollama",
+        ollama_url=b_url if canon == "ollama" else fallback_ollama,
+        base_url=b_url if canon != "ollama" else "",
+        model=conn.model if conn else "",
+        endpoint=endpoint, policy=policy, key_bound=key_bound,
+        connection_id=conn.id if conn else "default",
+        saved_connection=conn if (conn and conn.saved) else None,
+        snapshot=snapshot, secret_store=secret_store,
+        corrupt_blocked=corrupt_blocked, unusable_reasons=unusable_reasons,
+    )
+
+
 def resolve_request_connection(
     body: Mapping[str, Any] | None,
     *,
@@ -1116,32 +1153,9 @@ def resolve_request_connection(
         store = llm_gate.RuntimeSecretStore.snapshot_from_saved(loaded.connections) if loaded.connections else None
         selected_snap = _snapshot_with_selected_default(snap, conn, model_override)
         selected_conn = selected_snap.get_connection(conn.id) or conn
-        canon = selected_conn.provider
-        if canon == "ollama":
-            endpoint = f"{selected_conn.base_url.rstrip('/')}/api/tags"
-        elif canon == "openai":
-            endpoint = llm_endpoint.models_url(selected_conn.base_url)
-        elif canon == "claude" and selected_conn.saved:
-            endpoint = f"{selected_conn.base_url.rstrip('/')}/v1/models"
-        else:
-            endpoint = llm_privacy.resolve_provider_endpoint(
-                selected_conn.raw_provider,
-                openai_base_url=selected_conn.base_url if canon == "openai" else "",
-                ollama_url=selected_conn.base_url if canon == "ollama" else "",
-            )
-        return ResolvedRequestLLM(
-            provider=selected_conn.raw_provider,
-            ollama_url=selected_conn.base_url if canon == "ollama" else "http://localhost:11434",
-            base_url=selected_conn.base_url if canon != "ollama" else "",
-            model=selected_conn.model,
-            endpoint=endpoint,
-            policy=policy,
-            key_bound=True,
-            connection_id=selected_conn.id,
-            saved_connection=selected_conn if selected_conn.saved else None,
-            snapshot=selected_snap,
-            secret_store=store,
-            corrupt_blocked=False,
+        return _resolved_from_conn(
+            selected_conn, endpoint=_probe_endpoint_for_conn(selected_conn), policy=policy, key_bound=True,
+            snapshot=selected_snap, secret_store=store, corrupt_blocked=False,
             unusable_reasons=snap.unusable_reasons if not snap.usable else (),
         )
 
@@ -1153,27 +1167,10 @@ def resolve_request_connection(
             def_c = snap_def.get_connection(snap_def.default_connection_id)
             if snap_def.corrupt_blocked or (def_c is not None and def_c.saved):
                 store = llm_gate.RuntimeSecretStore.snapshot_from_saved(loaded.connections) if loaded.connections else None
-                canon = def_c.provider if def_c is not None else "ollama"
-                b_url = def_c.base_url if def_c is not None else ""
-                if canon == "ollama":
-                    ep = f"{b_url.rstrip('/')}/api/tags"
-                elif canon == "openai":
-                    ep = llm_endpoint.models_url(b_url)
-                elif canon == "claude" and def_c is not None and def_c.saved:
-                    ep = f"{b_url.rstrip('/')}/v1/models"
-                else:
-                    ep = llm_privacy.resolve_provider_endpoint(def_c.raw_provider if def_c else "ollama")
-                return ResolvedRequestLLM(
-                    provider=def_c.raw_provider if def_c else "ollama",
-                    ollama_url=b_url if canon == "ollama" else "http://localhost:11434",
-                    base_url=b_url if canon != "ollama" else "",
-                    model=def_c.model if def_c else "",
-                    endpoint=ep, policy=policy, key_bound=bool(def_c and def_c.saved),
-                    connection_id=def_c.id if def_c else "default",
-                    saved_connection=def_c if (def_c and def_c.saved) else None,
-                    snapshot=snap_def, secret_store=store,
-                    corrupt_blocked=snap_def.corrupt_blocked,
-                    unusable_reasons=snap_def.unusable_reasons,
+                return _resolved_from_conn(
+                    def_c, endpoint=_probe_endpoint_for_conn(def_c), policy=policy,
+                    key_bound=bool(def_c and def_c.saved), snapshot=snap_def, secret_store=store,
+                    corrupt_blocked=snap_def.corrupt_blocked, unusable_reasons=snap_def.unusable_reasons,
                 )
         provider = str(restored.get("provider") or "ollama").strip()
         ollama_url = str(restored.get("ollama_url") or "http://localhost:11434").strip()
@@ -1183,11 +1180,11 @@ def resolve_request_connection(
         resolved_base = llm_endpoint.resolve_instance_base(provider, base_url) if is_openai else ""
         configured_resolved = llm_endpoint.resolve_instance_base(provider, configured_base) if is_openai else ""
         canon = llm_endpoint.canonical_provider(provider)
-        endpoint = llm_privacy.resolve_provider_endpoint(provider, openai_base_url=resolved_base, ollama_url=ollama_url)
-        if canon == "ollama":
-            endpoint = f"{ollama_url.rstrip('/')}/api/tags"
-        elif canon == "openai":
-            endpoint = llm_endpoint.models_url(resolved_base)
+        endpoint = (
+            f"{ollama_url.rstrip('/')}/api/tags" if canon == "ollama"
+            else llm_endpoint.models_url(resolved_base) if canon == "openai"
+            else llm_privacy.resolve_provider_endpoint(provider, openai_base_url=resolved_base, ollama_url=ollama_url)
+        )
         key_bound = bool(is_openai) and (
             llm_endpoint.models_url(resolved_base) == llm_endpoint.models_url(configured_resolved)
         )
@@ -1197,37 +1194,22 @@ def resolve_request_connection(
         )
 
     # scan / hybrid / agent（llm_connection 未指定）
-    req_map: dict[str, Any] = {}
-    if mode == "hybrid":
-        for src_k, dst_k in (("hybrid_llm", "provider"), ("hybrid_model", "model"),
-                             ("hybrid_ollama_url", "ollama_url"), ("openai_base_url", "openai_base_url")):
-            if restored.get(src_k) not in (None, ""):
-                req_map[dst_k] = restored[src_k]
-    elif mode == "agent":
-        for src_k, dst_k in (("llm", "provider"), ("agent_model", "model"),
-                             ("agent_ollama_url", "ollama_url"), ("openai_base_url", "openai_base_url")):
-            if restored.get(src_k) not in (None, ""):
-                req_map[dst_k] = restored[src_k]
-    else:
-        for src_k, dst_k in (("llm", "provider"), ("openai_base_url", "openai_base_url"),
-                             ("ollama_url", "ollama_url"), ("ollama_model", "ollama_model"),
-                             ("openai_model", "openai_model"), ("claude_model", "claude_model"),
-                             ("gemini_model", "gemini_model")):
-            if restored.get(src_k) not in (None, ""):
-                req_map[dst_k] = restored[src_k]
+    mode_keys = (
+        (("hybrid_llm", "provider"), ("hybrid_model", "model"), ("hybrid_ollama_url", "ollama_url"), ("openai_base_url", "openai_base_url"))
+        if mode == "hybrid" else
+        (("llm", "provider"), ("agent_model", "model"), ("agent_ollama_url", "ollama_url"), ("openai_base_url", "openai_base_url"))
+        if mode == "agent" else
+        (("llm", "provider"), ("openai_base_url", "openai_base_url"), ("ollama_url", "ollama_url"),
+         ("ollama_model", "ollama_model"), ("openai_model", "openai_model"), ("claude_model", "claude_model"), ("gemini_model", "gemini_model"))
+    )
+    req_map = {dst: restored[src] for src, dst in mode_keys if restored.get(src) not in (None, "")}
     snap = resolve_llm_config(yaml_cfg, env, saved_raw, request=req_map or None, corrupt_backup=corrupt_backup)
     def_c = snap.get_connection(snap.default_connection_id)
     has_saved = any(c.saved for c in snap.connections)
     store = llm_gate.RuntimeSecretStore.snapshot_from_saved(loaded.connections) if (has_saved and loaded.connections) else None
-    return ResolvedRequestLLM(
-        provider=def_c.raw_provider if def_c else "ollama",
-        ollama_url=def_c.base_url if (def_c and def_c.provider == "ollama") else str(restored.get("ollama_url") or "http://localhost:11434"),
-        base_url=def_c.base_url if (def_c and def_c.provider != "ollama") else "",
-        model=def_c.model if def_c else "",
-        endpoint="", policy=policy, key_bound=bool(def_c and def_c.saved),
-        connection_id=def_c.id if def_c else "default",
-        saved_connection=def_c if (def_c and def_c.saved) else None,
-        snapshot=snap, secret_store=store,
-        corrupt_blocked=snap.corrupt_blocked,
+    return _resolved_from_conn(
+        def_c, endpoint="", policy=policy, key_bound=bool(def_c and def_c.saved),
+        snapshot=snap, secret_store=store, corrupt_blocked=snap.corrupt_blocked,
         unusable_reasons=snap.unusable_reasons,
+        fallback_ollama=str(restored.get("ollama_url") or "http://localhost:11434"),
     )

@@ -883,9 +883,25 @@ def isolate_saved_sdk_client(client: Any, provider: str, spec: ConnectionSpec, s
     if canon == "claude":
         # anthropic 0.86 / 1.17: __init__ で読まれた env 由来の auth_token / api_key /
         # ANTHROPIC_CUSTOM_HEADERS を消し、保存接続の認証・追加ヘッダだけを設定する。
+        import anthropic as _anthropic
+
         client.api_key = None
         client.auth_token = None
-        client._custom_headers = dict(headers)
+        custom_a: dict[str, Any] = {}
+        has_std_auth = False
+        for k, v in headers.items():
+            kl = k.lower()
+            if kl == "x-api-key":
+                custom_a["X-Api-Key"] = v
+                has_std_auth = True
+            elif kl == "authorization":
+                custom_a["Authorization"] = v
+                has_std_auth = True
+            else:
+                custom_a[k] = v
+        if not has_std_auth:
+            custom_a["X-Api-Key"] = getattr(_anthropic, "omit", _anthropic.Omit())
+        client._custom_headers = custom_a
     elif canon == "openai":
         # openai 2.x: OPENAI_ORG_ID / OPENAI_PROJECT_ID を必ず無効化し、非 bearer 時は Authorization も外す。
         import openai as _openai
@@ -904,6 +920,17 @@ def isolate_saved_sdk_client(client: Any, provider: str, spec: ConnectionSpec, s
                 inner.headers.pop("authorization", None)
             for k, v in headers.items():
                 inner.headers[k] = v
+    orig_wo = getattr(client, "with_options", None)
+    if callable(orig_wo) and canon in ("claude", "openai"):
+        def _safe_with_options(*args, **kwargs):
+            if canon == "claude":
+                kwargs.setdefault("api_key", "")
+                kwargs.setdefault("auth_token", "")
+            else:
+                kwargs.setdefault("organization", "")
+                kwargs.setdefault("project", "")
+            return isolate_saved_sdk_client(orig_wo(*args, **kwargs), provider, spec, secret_store)
+        client.with_options = _safe_with_options
     return client
 
 

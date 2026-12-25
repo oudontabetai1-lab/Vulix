@@ -4265,13 +4265,14 @@ class ScanEngine:
     async def run(self):
         # 例外・中断時も次のスキャンへ値を持ち越さない。保存接続の秘密は Phase 4 まで保ち、終了時に必ず消去。
         import contextlib as _contextlib
-        secret_cm = self.payload_gen.secret_scope() if hasattr(self.payload_gen, "secret_scope") else _contextlib.nullcontext()
+        _pg = getattr(self, "payload_gen", None)
+        secret_cm = _pg.secret_scope() if (_pg is not None and hasattr(_pg, "secret_scope")) else _contextlib.nullcontext()
         with url_scope.secret_scope(), output_masks.scope(getattr(self, "_mask_urls", {})), secret_cm:
             output_masks.add_output_dir(getattr(self, "output_dir", None))
             try:
                 return await self._run()
             finally:
-                _aclose = getattr(self.payload_gen, "aclose", None)
+                _aclose = getattr(_pg, "aclose", None)
                 if callable(_aclose):
                     try:
                         await _aclose()

@@ -105,5 +105,11 @@ tests/test_server_settings_api.py # saved server settings: precedence, fixed lim
 tests/test_ui_app_server_settings_e2e.py # server settings card: confirm, fixed values, no secret echo (headless, loopback only, no scan)
 tests/test_llm_gate.py # LLM send boundary: pure checks, MockTransport and loopback mock only, static source checks; no browser, external network or scan
 tests/test_llm_golden.py # LLM request shape against recorded golden files (transport replaced, no socket to providers); no browser or scan
-tests/test_llm_saved_connections.py # saved LLM connections: validation, secret non-leakage, origin binding, concurrent atomic updates, and unwired boundary (MockTransport/TestClient only; no browser, network or scan)
+tests/test_llm_saved_connections.py # saved LLM connections: validation, secret non-leakage, origin binding, concurrent atomic updates, and probe wiring (MockTransport/TestClient only; no browser, network or scan)
+tests/test_llm_saved_wiring.py::test_classify_ip_covers_embedded_and_nonstandard_ipv4_ranges # saved LLM IP classification pure checks (no network or server)
+tests/test_llm_saved_wiring.py::test_saved_destination_matrix_allow_private_by_policy_and_dns # saved LLM SSRF/allow_private policy matrix (pure checks, no network or server)
+tests/test_llm_saved_wiring.py::test_per_send_dns_recheck_sync_and_async_nonblocking # per-send DNS recheck via MockTransport and monkeypatched getaddrinfo (no network or server)
+tests/test_llm_saved_wiring.py::test_proxy_interaction_on_save_and_send_with_no_proxy # proxy + allow_private save/send rejection via TestClient and pure check (no network or server)
+tests/test_llm_saved_wiring.py::test_request_boundary_corrupt_gate_mid_scan_isolation_and_role_errors # llm_connection boundary, .corrupt gate, mid-scan secret isolation via TestClient (no network or server)
+tests/test_llm_saved_wiring.py::test_no_saved_settings_file_created_for_users_without_saved_connections # ensures wscan_settings.json is never created on read/scan without saved settings (no network or server)
 tests/test_large_data_views.py # traffic pagination/search bounds, redacted search non-leak, audit allowlist AST/unit checks, 1k/10k headless E2E, diff dialog, and findings sync (loopback only, no scan)
