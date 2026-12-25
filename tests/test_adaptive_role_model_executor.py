@@ -110,8 +110,8 @@ def test_payload_generator_aclose_closes_cached_async_client():
             closed.append(True)
 
     pg = PayloadGenerator(provider="claude", claude_model="M")
-    pg._async_anthropic_client = _C()
+    client = pg._clients.get("default", 1, "claude", "async", _C)
     asyncio.run(pg.aclose())
     asyncio.run(pg.aclose())  # 冪等
     assert closed == [True]
-    assert pg._async_anthropic_client is None
+    assert pg._clients.get("default", 1, "claude", "async", _C) is not client

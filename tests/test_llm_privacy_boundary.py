@@ -384,15 +384,6 @@ async def test_all_other_llm_paths_enforce_privacy_boundary(fake_llm):
     ac = await auto_config._call_llm(pg_disabled, "Target notes with Cookie: sid=ac_secret")
     assert ac is None
 
-    # payload_gen.analyze_screenshot (local_only blocks external openai)
-    pg_ext_vision = PayloadGenerator(
-        provider="openai",
-        llm_send_policy="local_only",
-        allow_external_llm=False,
-    )
-    vis = await pg_ext_vision.analyze_screenshot_for_vuln("iVBORw0KGgo=", "https://target.test/")
-    assert vis is None
-
     # llm_agent_browser._build_llm blocks external under local_only
     with pytest.raises(RuntimeError, match="external_blocked_local_only"):
         _build_llm(

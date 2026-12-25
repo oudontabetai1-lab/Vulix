@@ -1,7 +1,7 @@
 """LLM 送信境界の機密最小化・ポリシー強制・非信頼データ分離・出力ガード（純粋関数＋セッション限定参照ストア）。
 
 全 LLM 呼び出し経路（complete_text / attack_planner / adaptive_payload / auto_config /
-payload_gen.analyze_screenshot / llm_agent_browser）が共有する単一の送信境界。
+llm_agent_browser）が共有する単一の送信境界。
 新規 DB を作らず、既存の url_scope / content_provenance / llm_endpoint / request_logger と統合する。
 """
 from __future__ import annotations

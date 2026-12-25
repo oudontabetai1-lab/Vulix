@@ -2926,22 +2926,23 @@ async def _resolve_ollama_model(args, console) -> None:
 
     # モデル一覧取得も LLM 接続なので送信ポリシー（local_only 既定・許可エンドポイント）を通す。
     _tags_url = f"{str(getattr(args, 'ollama_url', 'http://localhost:11434')).rstrip('/')}/api/tags"
-    _decision = _llm_privacy.evaluate_egress_policy(
-        _llm_privacy.build_policy(
-            getattr(args, "llm_send_policy", None),
-            getattr(args, "allow_external_llm", None),
-            getattr(args, "allowed_llm_endpoints", None),
-        ),
-        provider="ollama", endpoint=_tags_url,
+    _policy = _llm_privacy.build_policy(
+        getattr(args, "llm_send_policy", None),
+        getattr(args, "allow_external_llm", None),
+        getattr(args, "allowed_llm_endpoints", None),
     )
+    _decision = _llm_privacy.evaluate_egress_policy(_policy, provider="ollama", endpoint=_tags_url)
     if not _decision.allowed:
         console.print(f"[dim]Ollama モデル自動選択をスキップ: {_llm_privacy.describe_block_reason(_decision.reason)}[/dim]")
         return
 
     try:
-        import httpx
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            resp = await client.get(_tags_url, follow_redirects=False)
+        from wscan import llm_gate
+
+        spec = llm_gate.spec_for("ollama", ollama_url=_tags_url[:-len("/api/tags")])
+        with llm_gate.bind_spec(spec, purpose="model_list", operation="GET /api/tags", policy=_policy):
+            async with llm_gate.async_client(timeout=3.0) as client:
+                resp = await client.get(_tags_url, follow_redirects=False)
         if resp.status_code != 200:
             return
         names = [m.get("name", "") for m in resp.json().get("models", []) if m.get("name")]

@@ -172,7 +172,11 @@ async def _call_llm(payload_gen, prompt: str, system: Optional[str] = None) -> O
         system = sys_res.sanitized_text
     import time as _time
     _t0 = _time.monotonic()
-    text = await _dispatch_llm(payload_gen, provider, system, prompt)
+    from . import llm_gate
+    with llm_gate.bind_pg(payload_gen, purpose="auto_config", provider=provider) as bound:
+        text = await _dispatch_llm(payload_gen, provider, system, prompt)
+    if bound.denied:
+        console.print(f"  [yellow][AutoConfig] LLM 送信を止めました: {bound.denied}[/yellow]")
     record_llm_call(
         payload_gen, provider=provider, role="auto_config",
         model=getattr(payload_gen, f"{provider}_model", "") or "",
@@ -192,12 +196,17 @@ async def _dispatch_llm(payload_gen, provider: str, system: str, prompt: str) ->
     # auto-config も one-shot 呼び出し。固定 60s ではなく設定済み one-shot timeout を使う
     # （--llm-timeout / config を尊重）。
     _to = float(getattr(payload_gen, "llm_timeout_seconds", 60.0) or 60.0)
+    from . import llm_gate
     try:
         if provider == "claude":
             client = payload_gen._get_anthropic_client()
             if not client:
                 return None
             import asyncio as _aio
+            # 共有 client は retry 無し。この経路は SDK 既定の retry のままにする。
+            if hasattr(client, "with_options"):
+                import anthropic
+                client = client.with_options(max_retries=anthropic.DEFAULT_MAX_RETRIES)
             model = getattr(payload_gen, "claude_model", "claude-haiku-4-5-20251001")
             response = await _aio.to_thread(
                 client.messages.create,
@@ -210,12 +219,11 @@ async def _dispatch_llm(payload_gen, provider: str, system: str, prompt: str) ->
             return response.content[0].text
 
         elif provider == "openai":
-            import httpx
             from . import llm_endpoint
             api_key = getattr(payload_gen, "openai_api_key", None)
             if not api_key:
                 return None
-            async with httpx.AsyncClient(timeout=_to) as client:
+            async with llm_gate.async_client(timeout=_to) as client:
                 resp = await client.post(
                     llm_endpoint.chat_completions_url(getattr(payload_gen, "openai_base_url", "")),
                     headers={"Authorization": f"Bearer {api_key}"},
@@ -232,7 +240,7 @@ async def _dispatch_llm(payload_gen, provider: str, system: str, prompt: str) ->
                     return resp.json()["choices"][0]["message"]["content"]
 
         elif provider == "gemini":
-            import os, httpx
+            import os
             api_key = os.environ.get("GEMINI_API_KEY", "")
             if not api_key:
                 return None
@@ -240,7 +248,7 @@ async def _dispatch_llm(payload_gen, provider: str, system: str, prompt: str) ->
                 f"https://generativelanguage.googleapis.com/v1beta/models/"
                 f"{payload_gen.gemini_model}:generateContent?key={api_key}"
             )
-            async with httpx.AsyncClient(timeout=_to) as client:
+            async with llm_gate.async_client(timeout=_to) as client:
                 resp = await client.post(url, json={
                     "contents": [{"parts": [{"text": system + "\n\n" + prompt}]}]
                 })
@@ -249,8 +257,7 @@ async def _dispatch_llm(payload_gen, provider: str, system: str, prompt: str) ->
 
         else:
             # Ollama
-            import httpx
-            async with httpx.AsyncClient(timeout=_to) as client:
+            async with llm_gate.async_client(timeout=_to) as client:
                 resp = await client.post(
                     f"{payload_gen.ollama_url}/api/generate",
                     json={

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import types
 
+from types import SimpleNamespace
+
 import pytest
 
 from wscan.remediation import generate_fix
@@ -159,7 +161,7 @@ async def test_web_intelligence_redacts_context_before_search_and_prompt(monkeyp
 
     sent_queries = []
 
-    async def fake_search(query, max_results=5):
+    async def fake_search(query, max_results=5, pg=None):
         sent_queries.append(query)
         return "<untrusted_target_data>Bearer web-result-secret</untrusted_target_data>"
 
@@ -272,8 +274,10 @@ async def test_web_tool_error_context_is_redacted(monkeypatch):
             raise RuntimeError("request failed Bearer web-error-secret")
 
     monkeypatch.setattr("wscan.llm_web_tools.httpx.AsyncClient", FailingClient)
-    search_error = await search_web("generic xss")
-    fetch_error = await fetch_url("https://user:password@target.test/?token=web-error-secret")
+    pg = SimpleNamespace(
+        enable_web_browsing=True, llm_send_policy="external_explicit", allow_external_llm=True)
+    search_error = await search_web("generic xss", pg=pg)
+    fetch_error = await fetch_url("https://user:password@target.test/?token=web-error-secret", pg=pg)
 
     for result in (search_error, fetch_error):
         assert "web-error-secret" not in result

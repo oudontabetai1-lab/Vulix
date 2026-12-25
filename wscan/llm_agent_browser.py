@@ -961,8 +961,10 @@ async def _agent_llm_problem(provider: str, base_url: str, ollama_url: str, api_
     プロンプトもページ内容も送らない。リダイレクトは追わない。
     """
     import asyncio
+    from dataclasses import replace
+
     import httpx
-    from . import llm_endpoint, llm_privacy
+    from . import llm_endpoint, llm_gate, llm_privacy
     from .llm_client import backoff_seconds
 
     base = llm_endpoint.resolve_instance_base(provider, base_url) if provider in ("openai", "openai_compatible") else ""
@@ -971,21 +973,33 @@ async def _agent_llm_problem(provider: str, base_url: str, ollama_url: str, api_
     if not decision.allowed:
         return decision.reason
     headers: dict[str, str] = {}
+    spec = llm_gate.spec_for(provider, openai_base_url=base, ollama_url=ollama_url, api_key=api_key)
+    operation = "GET /models"
     if provider == "ollama":
         url = f"{ollama_url.rstrip('/')}/api/tags"
+        operation = "GET /api/tags"
     else:
         if not api_key:
             return "unavailable"
         if provider == "claude":
             url = "https://api.anthropic.com/v1/models"
+            operation = "GET /v1/models"
+            spec = replace(spec, base_url=llm_gate.ANTHROPIC_BASE)
             headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
         else:
-            url = f"{base.rstrip('/')}/models"
+            url = llm_endpoint.models_url(base)
             headers = {"Authorization": f"Bearer {api_key}"}
     for attempt in range(3):
         try:
-            async with httpx.AsyncClient(timeout=min(timeout, 10.0)) as client:
-                status = (await client.get(url, headers=headers)).status_code
+            with llm_gate.bind_spec(spec, purpose="agent_preflight", operation=operation,
+                                    policy=policy):
+                async with llm_gate.async_client(timeout=min(timeout, 10.0)) as client:
+                    status = (await client.get(url, headers=headers)).status_code
+        except llm_gate.LLMRedirect as exc:
+            status = exc.status_code
+        except llm_gate.LLMDenied as exc:
+            # 許可先が推論のパスだけなら、一覧は送れないので確かめない（推論の送信可否は上で判定済み）。
+            return None if exc.reason == "endpoint_not_allowed" else exc.reason
         except (httpx.HTTPError, httpx.InvalidURL):
             status = None
         if status in (401, 403):
@@ -1026,6 +1040,13 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
             f"LLM 送信ポリシーによりブロックされました ({decision.reason}): "
             f"{llm_privacy.describe_block_reason(decision.reason)}"
         )
+    from . import llm_gate
+
+    def _guard(model_obj, key=None):
+        spec = llm_gate.spec_for(
+            provider, openai_base_url=resolved_base, ollama_url=ollama_url.rstrip("/"), api_key=key)
+        return llm_gate.guard_model(model_obj, spec, role="agent", policy=policy)
+
     if provider == "claude":
         from browser_use.llm import ChatAnthropic
         import os
@@ -1035,10 +1056,12 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
             raise RuntimeError("ANTHROPIC_API_KEY 環境変数が設定されていません。")
         kwargs = {"model": model or "claude-sonnet-4-5-20250929", "api_key": api_key}
         # SDK の既定はリダイレクトを追う。送信判定した宛先以外へ送らない。
-        kwargs["http_client"] = anthropic.DefaultAsyncHttpxClient(follow_redirects=False)
+        kwargs["http_client"] = llm_gate.async_client(
+            anthropic.DefaultAsyncHttpxClient, follow_redirects=False)
+        kwargs["max_retries"] = 0  # SDK 内の隠れた再試行はしない
         if timeout is not None:
             kwargs["timeout"] = float(timeout)
-        return ChatAnthropic(**kwargs)
+        return _guard(ChatAnthropic(**kwargs))
 
     elif provider in ("openai", "openai_compatible"):
         from browser_use.llm import ChatOpenAI
@@ -1055,13 +1078,14 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
         # openai_compatible のときだけカスタムエンドポイントへ向ける。値はここで
         # 解決して直接渡すため、グローバル env を書き換えない（operator 設定を壊さない）。
         kwargs = {"model": model or "gpt-4o-mini", "api_key": api_key}
-        kwargs["http_client"] = openai.DefaultAsyncHttpxClient(follow_redirects=False)
+        kwargs["http_client"] = llm_gate.async_client(
+            openai.DefaultAsyncHttpxClient, follow_redirects=False)
+        kwargs["max_retries"] = 0  # SDK 内の隠れた再試行はしない
         if timeout is not None:
             kwargs["timeout"] = float(timeout)
-        base = llm_endpoint.resolve_instance_base(provider, base_url)
-        if base and base != llm_endpoint.DEFAULT_OPENAI_BASE:
-            kwargs["base_url"] = base
-        return ChatOpenAI(**kwargs)
+        # 公式既定でも明示する。省略すると SDK が OPENAI_BASE_URL を読み、判定した宛先と食い違う。
+        kwargs["base_url"] = llm_endpoint.resolve_instance_base(provider, base_url)
+        return _guard(ChatOpenAI(**kwargs), api_key)
 
     elif provider == "ollama":
         from browser_use.llm import ChatOllama
@@ -1075,10 +1099,11 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
                 f" 最低でも 7B 以上 (例: qwen2.5-coder:7b, llama3:8b) を推奨します。[/yellow]"
             )
         # ollama ライブラリは既定でリダイレクトを追うため止める（許可外の宛先へ送らない）。
-        kwargs = {"model": model_name, "host": host, "client_params": {"follow_redirects": False}}
+        kwargs = {"model": model_name, "host": host, "client_params": {
+            "follow_redirects": False, "event_hooks": llm_gate.async_event_hooks()}}
         if timeout is not None:
             kwargs["timeout"] = float(timeout)
-        return ChatOllama(**kwargs)
+        return _guard(ChatOllama(**kwargs))
 
     else:
         raise RuntimeError(
@@ -2397,6 +2422,7 @@ class AgentBrowserScanner:
             "headless": self.headless,
             "keep_alive": True,
             "disable_security": True,
+            "enable_default_extensions": False,  # 拡張の取得は LLM でも対象でもない外部通信
             "allowed_domains": sorted({
                 parsed.hostname
                 for parsed in (
@@ -3011,14 +3037,21 @@ class AgentBrowserScanner:
         capabilities = None
         if self.llm_provider == "ollama" and self.agent_vision == "auto":
             import httpx
+            from . import llm_gate, llm_privacy as _show_privacy
             try:
-                async with httpx.AsyncClient(timeout=5) as client:
-                    response = await client.post(
-                        self.ollama_url.rstrip("/") + "/api/show",
-                        json={"model": self.llm_model or "llama3"},
-                    )
-                    response.raise_for_status()
-                    capabilities = response.json().get("capabilities")
+                with llm_gate.bind_spec(
+                    llm_gate.spec_for("ollama", ollama_url=self.ollama_url.rstrip("/")),
+                    purpose="capability", operation="POST /api/show",
+                    policy=_show_privacy.build_policy(
+                        self.llm_send_policy, self.allow_external_llm, self.allowed_llm_endpoints),
+                ):
+                    async with llm_gate.async_client(timeout=5) as client:
+                        response = await client.post(
+                            self.ollama_url.rstrip("/") + "/api/show",
+                            json={"model": self.llm_model or "llama3"},
+                        )
+                        response.raise_for_status()
+                        capabilities = response.json().get("capabilities")
             except (httpx.HTTPError, ValueError, AttributeError):
                 pass
         use_vision = decide_agent_vision(self.agent_vision, capabilities)
@@ -3048,6 +3081,7 @@ class AgentBrowserScanner:
             orig_ainvoke = llm.ainvoke
             from . import llm_privacy as _llm_privacy
             from . import llm_endpoint as _llm_endpoint
+            from . import llm_gate as _llm_gate
             _resolved_agent_endpoint = _llm_privacy.resolve_provider_endpoint(
                 self.llm_provider,
                 openai_base_url=_llm_endpoint.resolve_instance_base(self.llm_provider, self.llm_base_url)
@@ -3102,6 +3136,15 @@ class AgentBrowserScanner:
                     if _status == "blocked":
                         # 送信前に自分で止めた呼び出しを transient/timeout に上書きしない
                         raise
+                    if isinstance(exc, _llm_gate.LLMDenied):
+                        _exc, _status, _privacy_reason = exc, "denied", exc.reason
+                        _gap = f"llm_denied:{exc.reason}"
+                        if _gap not in self.llm_input_block_gaps:
+                            self.llm_input_block_gaps.append(_gap)
+                        _state = getattr(getattr(self, "_harness", None), "state", None)
+                        if _state is not None and _gap not in _state.coverage_gaps:
+                            _state.coverage_gaps.append(_gap)
+                        raise
                     if (vision_invocation_count == 1 and episode_uses_vision and use_vision
                             and self.llm_provider == "ollama" and self.agent_vision == "auto"
                             and "does not support multimodal" in str(exc).lower()):
@@ -3128,7 +3171,8 @@ class AgentBrowserScanner:
                             caller="llm_agent_browser",
                             exception_type=exc_type,
                             destination=_agent_decision.destination,
-                            privacy_decision="blocked" if _status == "blocked" else "allowed",
+                            privacy_decision=(
+                                "blocked" if _status in ("blocked", "denied") else "allowed"),
                             privacy_reason=_privacy_reason,
                             run_id=str(getattr(getattr(self, "_harness", None), "state", None).run_id)
                                 if getattr(getattr(self, "_harness", None), "state", None) else "",

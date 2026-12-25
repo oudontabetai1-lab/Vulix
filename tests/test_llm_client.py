@@ -476,9 +476,8 @@ class RemediationRoleAndRetryTests(unittest.TestCase):
         self.assertEqual(result, "fix text")
         self.assertEqual(captured["role"], "report")   # report role で属性付け
 
-    def test_shared_anthropic_client_keeps_default_retries(self):
-        # 共有 client は SDK 既定 retry を保つ（streaming caller が依存）。complete_text だけが
-        # per-call で無効化する（回帰修正）。
+    def test_shared_anthropic_client_disables_sdk_retries(self):
+        # SDK 内の隠れた再試行を止め、再試行は呼び出し側のループだけにする。
         from wscan.payload_gen import PayloadGenerator
         pg = PayloadGenerator(provider="claude")
         fake_anthropic = types.ModuleType("anthropic")
@@ -492,7 +491,7 @@ class RemediationRoleAndRetryTests(unittest.TestCase):
         with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "k"}, clear=False):
             install_modules(self, {"anthropic": fake_anthropic})
             pg._get_anthropic_client()
-        self.assertNotIn("max_retries", seen)   # 共有 client では無効化しない
+        self.assertEqual(seen["max_retries"], 0)
 
     def test_complete_text_disables_sdk_retries_per_call(self):
         # complete_text の Claude 経路は with_options(max_retries=0) で per-call 無効化する。
