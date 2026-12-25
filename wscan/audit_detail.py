@@ -66,6 +66,8 @@ AUDIT_DETAIL_ACTIONS: frozenset[str] = frozenset({
     "llm_connection_secret_delete",
     "llm_connection_test",
     "llm_models_fetch",
+    "llm_infer_test",
+    "llm_roles_update",
     "context_chat_create",
     "context_chat_turn",
     "context_chat_delete",
@@ -226,13 +228,15 @@ _KV_VALIDATORS = {
     "mfa_email_settings_update": {"password_set": lambda v, _m: v if _RE_BOOL_OR_REDACTED.fullmatch(v) else None},
     "mfa_email_settings_test": {"ok": lambda v, _m: v if _RE_BOOL.fullmatch(v) else None},
     "llm_connection_test": {
+        "id": lambda v, _m: v if _RE_CONN_ID.fullmatch(f"id={v}") else None,
         "provider": lambda v, _m: v if _RE_PROVIDER.fullmatch(v) else None,
         "destination": lambda v, m: "" if v == "" else _safe_audit_url(v, mask_fn=m),
         "allowed": lambda v, _m: v if _RE_BOOL.fullmatch(v) else None,
         "reason": lambda v, _m: v if _RE_REASON.fullmatch(v) else None,
     },
+    "llm_roles_update": {"rev": lambda v, _m: v if _RE_INT.fullmatch(v) else None},
 }
-_KV_VALIDATORS["llm_models_fetch"] = _KV_VALIDATORS["llm_connection_test"]
+_KV_VALIDATORS["llm_models_fetch"] = _KV_VALIDATORS["llm_infer_test"] = _KV_VALIDATORS["llm_connection_test"]
 
 
 def _parse_kv(text: str, validators: dict, mask_fn=None) -> Optional[str]:
