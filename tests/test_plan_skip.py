@@ -8,11 +8,13 @@ import collections
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from wscan import output_masks
+from wscan.api_spec_importer import RequestTemplate
 from wscan.checkpoint import load_checkpoint
-from wscan.engine import CrawledPage, ScanEngine, _form_skip_ref
+from wscan.engine import CrawledPage, ScanEngine, _api_plan_field_name, _form_skip_ref
 from wscan.scanners import SCANNERS
 from wscan.scanners.base import Finding
 from wscan.url_normalize import key_url
@@ -318,3 +320,120 @@ def test_skip_survives_resume_when_the_url_is_masked(tmp_path):
     assert keys[0] != keys[1], "永続キーの印は実行ごとに変わる（この前提が無いと確認にならない）"
     assert refs[0] == refs[1]
     assert "dummy-token" not in str(refs)
+
+
+# ── ページ単位の検査のうち、API 操作やフォームへ書き込むもの ─────────────────
+OP_A, OP_B = "http://fixture.test/api/a", "http://fixture.test/api/b"
+PAGE_URL = "http://fixture.test/api/transfer/update/graphql"
+
+
+@pytest.fixture
+def requests_sent(monkeypatch):
+    """httpx の送信を通信せずに記録する。"""
+    sent = []
+
+    def respond(request):
+        sent.append((request.method, str(request.url), request.content.decode("utf-8", "replace")))
+        return httpx.Response(200, json={"data": {"__typename": "Query"}, "ok": True})
+
+    real = httpx.AsyncClient
+
+    def client(*args, **kwargs):
+        kwargs.pop("proxy", None)
+        return real(*args, **{**kwargs, "transport": httpx.MockTransport(respond)})
+
+    monkeypatch.setattr(httpx, "AsyncClient", client)
+    return sent
+
+
+def writer_engine(out, check, *, monitor=None):
+    engine = ScanEngine(
+        "http://fixture.test/", checks=[check], llm_provider="none", output_dir=out,
+        open_report=False, enable_waf_detection=False, enable_ai_analysis=False,
+        enable_payload_learning=False, monitor=monitor, interactive_plan=True,
+    )
+    engine._browser = Browser()
+    post = {"request": {"method": "POST", "post_data": "amount=1", "headers": {}},
+            "response": {"status": 200}}
+    engine._browser.network.latest_for_url = lambda *args, **kwargs: post
+    engine.scanners = {check: SCANNERS[check](engine)}
+    engine.sleep_factor = 0
+    engine._init_checkpoint()
+    engine.controller._active = True
+    return engine
+
+
+def api_scan(out, check, skipped_fields, monkeypatch):
+    def edit(row, value):
+        value["skip"] = row["name"] in skipped_fields
+
+    engine = writer_engine(out, check, monitor=Monitor(edit))
+    engine.api_seed_requests = [
+        RequestTemplate("POST", OP_A, {}, {"name": "a-name", "note": "a-note"}, "api"),
+        RequestTemplate("POST", OP_B, {}, {"title": "b-title", "body": "b-body"}, "api"),
+    ]
+    monkeypatch.setattr(engine, "_maybe_relogin_for_page", AsyncMock())
+    monkeypatch.setattr(engine, "_api_session_looks_expired", AsyncMock(return_value=False))
+
+    async def scenario():
+        await engine._run_api_template_checks(await engine._phase_plan([]))
+
+    asyncio.run(scenario())
+    return engine
+
+
+@pytest.mark.parametrize("check", ["mass_assignment", "prototype_pollution"])
+def test_fully_skipped_operation_receives_nothing(tmp_path, requests_sent, monkeypatch, check):
+    all_of_a = {_api_plan_field_name("POST", OP_A, pointer) for pointer in ("/name", "/note")}
+    one_of_b = {_api_plan_field_name("POST", OP_B, "/title")}
+    engine = api_scan(tmp_path, check, all_of_a | one_of_b, monkeypatch)
+
+    assert [r for r in requests_sent if r[1] == OP_A] == []
+    to_b = [body for _, url, body in requests_sent if url == OP_B]
+    assert to_b and all("b-title" in body for body in to_b)   # 飛ばした欄には普通の値
+    assert not engine._checkpoint_is_done(OP_A, "(api-template)", 0, check)
+    assert engine._checkpoint_is_done(OP_B, "(api-template)", 0, check)
+    assert {name for url, _, _, name in engine._skipped_targets if url.endswith("/a")} == {"/name", "/note"}
+    assert [row["status"] for row in engine.scan_matrix if row["url"] == OP_A] == ["skipped"]
+
+
+def test_unskipped_operations_are_both_written(tmp_path, requests_sent, monkeypatch):
+    api_scan(tmp_path, "mass_assignment", set(), monkeypatch)
+
+    assert {url for _, url, _ in requests_sent} == {OP_A, OP_B}
+
+
+def test_verification_does_not_rewrite_a_skipped_operation(tmp_path):
+    engine = writer_engine(tmp_path, "mass_assignment")
+    engine.api_seed_requests = [RequestTemplate("POST", OP_A, {}, {"name": "x"}, "api")]
+    finding = Finding(check_type="mass_assignment", severity="high", url=OP_A,
+                      field_name="(JSON body: admin)", payload="{}", evidence="")
+
+    assert not engine._finding_user_skipped(finding)
+    engine._user_skips = {("api", OP_A, _api_plan_field_name("POST", OP_A, "/name"))}
+    assert engine._finding_user_skipped(finding)
+
+
+@pytest.mark.parametrize("skipped_page", [False, True])
+@pytest.mark.parametrize("check", [
+    "prototype_pollution", "graphql", "race_condition", "request_smuggling", "privesc",
+])
+def test_page_level_writes_stop_for_a_skipped_form(tmp_path, requests_sent, check, skipped_page):
+    engine = writer_engine(tmp_path, check)
+    form = {"method": "POST", "action": PAGE_URL, "inputs": [{"name": "amount", "type": "text"}]}
+    target = CrawledPage(url=PAGE_URL, html="", depth=0, url_params=[], forms=[form])
+    engine._skip_pages = [target]
+    if skipped_page:
+        engine._user_skips = {_form_skip_ref(PAGE_URL, target.forms, form, "amount")}
+    scanner = engine.scanners[check]
+    if check == "privesc":
+        engine.low_priv_cookies = "session=low"
+        action = scanner._test_state_changing_forms(target)
+    else:
+        action = scanner.scan_page(PAGE_URL)
+
+    asyncio.run(action)
+
+    # graphql は別の既知パスも掃引する。飛ばしたフォームの送り先だけを見る
+    writes = [r for r in requests_sent if r[0] == "POST" and r[1] == PAGE_URL]
+    assert bool(writes) is not skipped_page

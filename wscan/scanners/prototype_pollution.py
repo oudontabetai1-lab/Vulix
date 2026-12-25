@@ -266,6 +266,11 @@ class PrototypePollutionScanner(BaseScanner):
         ]
         if not templates:
             templates = [None]
+        # 飛ばした操作は送らない（全部飛ばした場合に裸の POST へ落とさない）
+        templates = [
+            t for t in templates
+            if not self._write_skipped(url, getattr(t, "method", None) or "POST")
+        ]
 
         findings: list[Finding] = []
         for tmpl in templates:

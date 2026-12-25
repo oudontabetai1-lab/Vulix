@@ -591,6 +591,9 @@ class RaceConditionScanner(BaseScanner):
             self._record_scan_note(f"state_change_skipped:{self.CHECK_TYPE}")
             return []
 
+        if self._write_skipped(url, method):
+            return []
+
         try:
             responses = await self._send_burst(verification_url, method, body, headers, role="attack")
         except Exception as exc:

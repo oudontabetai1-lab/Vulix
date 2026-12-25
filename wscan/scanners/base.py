@@ -992,6 +992,11 @@ class BaseScanner(ABC):
         """共有 dispatcher を迂回する送信もある注入検査なら True。"""
         return self.CHECK_TYPE in self.STATE_PROFILE_PREFLIGHT_CHECKS
 
+    def _write_skipped(self, url: str, method: str = "POST") -> bool:
+        """利用者が欄をすべて飛ばした操作・フォームへの書き込みか（判定は engine）。"""
+        skipped = getattr(getattr(self, "engine", None), "write_skipped", None)
+        return callable(skipped) and skipped(url, method) is True
+
     def may_run_page_scanner(self, url: str, *, record_skip: bool = True) -> bool:
         """page-level scan（scan_page）を state profile で判定する。
 

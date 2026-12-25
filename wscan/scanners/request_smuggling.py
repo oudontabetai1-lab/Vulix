@@ -168,7 +168,8 @@ class RequestSmugglingScanner(BaseScanner):
         """Run smuggling probes once per host."""
         parsed = urlparse(url)
         host = parsed.netloc
-        if host in self._checked_hosts:
+        # host は 1 回だけなので、飛ばした URL で「実施済み」にしない
+        if host in self._checked_hosts or self._write_skipped(url, "POST"):
             return []
         self._checked_hosts.add(host)
 

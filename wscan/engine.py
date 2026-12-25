@@ -60,6 +60,8 @@ _FIELD_PAYLOAD_STAGE: ContextVar = ContextVar("wscan_payload_stage", default="ba
 _DEFERRED_SEND_MARKER: ContextVar = ContextVar("wscan_deferred_send_marker", default=False)
 # 適応検査の生成が、LLM 枯渇の判断待ちになったか（なった単位は完了にしない）。
 _LLM_HELD: ContextVar = ContextVar("wscan_llm_held", default=False)
+# 直前の scan_page が、利用者の飛ばした操作への書き込みを止めたか（止めた単位は完了にしない）
+_WRITE_SKIPPED: ContextVar = ContextVar("wscan_write_skipped", default=False)
 _FIELD_CANDIDATE_PHASES_SEEN: ContextVar = ContextVar("wscan_candidate_phases_seen", default=None)
 # フィールド単位 attack 時間ボックスの task-local 状態。engine 属性だと
 # --concurrency>1 の並行ワーカー（各 _scan_field は別タスク）が共有 deadline を上書きし合い、
@@ -403,6 +405,9 @@ _AUTO_ENABLED_CHECKS: frozenset[str] = frozenset({"cms", "privesc"})
 # page-level ループからは除外し、checkpoint を刻む _run_api_template_checks に一本化
 # する（状態変更系プローブの二重送信・resume 重複を防ぐ）。
 _API_TEMPLATE_ONLY_CHECKS: frozenset[str] = frozenset({"mass_assignment"})
+# ページ単位の検査のうち、再現確認がフォーム / API 操作への再送になる check_type の接頭辞
+_PAGE_WRITE_CHECK_PREFIXES = (
+    "mass_assignment", "prototype_pollution", "graphql", "race_condition", "request_smuggling")
 
 # 1 件の finding 検証（_verify_one）の上限秒。正常な verify_finding は実測で ~50-115s に収まるため
 # 十分な余裕を取りつつ、内部 await が返らない病的ケースが verify フェーズ全体（＝スキャン）を
@@ -1909,8 +1914,61 @@ class ScanEngine:
         self._skipped_targets.add(target)
         console.print(f"  [yellow]利用者が飛ばした欄:[/yellow] {name} @ {url}")
 
+    def write_skipped(self, url: str, method: str = "POST") -> bool:
+        """url への書き込み先の欄を利用者がすべて飛ばしたか（ページ単位の検査が送る前に呼ぶ）。
+
+        書き込み先は、その method と URL の API 操作。無ければそこへ送るフォーム、それも無ければ
+        ページごとの指定。欄が 1 つでも残れば False（飛ばした欄には普通の値が入る）。
+        止めた欄は「利用者が飛ばした」に数える。
+        """
+        if not getattr(self, "_user_skips", None):
+            return False
+        from wscan.attack_planner import _json_leaf_pointers
+        key, method = _skip_url_key(url), (method or "POST").upper()
+
+        def same(other_url, other_method) -> bool:
+            return _skip_url_key(other_url) == key and (other_method or "GET").upper() == method
+
+        def api_row(op_url, op_method, pointer):
+            name = _api_plan_field_name(op_method, op_url, pointer)
+            return ("api", _skip_url_key(op_url), name), op_url, pointer, "json_body", -1
+
+        rows = [
+            api_row(t.url, t.method, pointer)
+            for t in getattr(self, "api_seed_requests", [])
+            if same(t.url, t.method) and isinstance(t.json_body, (dict, list))
+            for pointer in (_json_leaf_pointers(t.json_body) or [""])
+        ] + [
+            api_row(ip.url, ip.method, ip.parameter_id)
+            for ip in getattr(self, "json_injection_points", [])
+            if same(ip.url, ip.method)
+        ]
+        if not rows:
+            rows = [
+                (_form_skip_ref(page.url, page.forms, form, inp["name"]),
+                 page.url, inp["name"], "form", form.get("index", index))
+                for page in getattr(self, "_skip_pages", [])
+                for index, form in enumerate(page.forms)
+                if same(urljoin(page.url, form.get("action") or page.url), form.get("method"))
+                for inp in form.get("inputs", []) if inp.get("name")
+            ]
+        if rows:
+            skipped = all(ScanEngine._is_user_skipped(self, row[0]) for row in rows)
+        else:
+            skipped = ("page", key) in self._user_skips
+        if not skipped:
+            return False
+        for _ref, row_url, name, location, dom in rows:
+            ScanEngine._note_user_skip(self, row_url, name, location, dom)
+        _WRITE_SKIPPED.set(True)
+        return True
+
     def _finding_user_skipped(self, f: "Finding") -> bool:
         """再現確認が、今回飛ばした欄への再送になるか。"""
+        # ページ単位で書き込む検査の再現確認は、操作への再送になる
+        if f.check_type.startswith(_PAGE_WRITE_CHECK_PREFIXES) and ScanEngine.write_skipped(
+                self, f.url, (f.request or {}).get("method") or "POST"):
+            return True
         targets = getattr(self, "_skipped_targets", None)
         if not targets:
             return False
@@ -3327,6 +3385,7 @@ class ScanEngine:
                     before_count = len(self.all_findings)
                     from .checkpoint import unit_key
                     rules = getattr(scanner, "PASSIVE_RULES", ()) if check_name == "graphql" else ()
+                    _WRITE_SKIPPED.set(False)
                     with ScanEngine._evidence_scope(self, unit_key(url, "(api)", 0, check_name), check_name, rules=rules):
                         findings = await scanner.scan_page(url)
                     # 実テンプレ要求で認証失効を観測したら、再ログイン+1回だけ再試行。
@@ -3367,16 +3426,19 @@ class ScanEngine:
                     # （resume が再試行できるようにする）。
                     if not self._api_auth_failed:
                         new_findings = self.all_findings[before_count:]
+                        skipped_write = _WRITE_SKIPPED.get()
                         self._record_scan_matrix(
                             url=url,
                             field_name="(api-template)",
                             check_name=check_name,
-                            status="finding" if new_findings else "tested",
+                            status="finding" if new_findings else "skipped" if skipped_write else "tested",
                             location="API template",
                             severity=_top_severity(new_findings),
                             finding_count=len(new_findings),
+                            note="利用者が飛ばした操作には送っていない" if skipped_write else "",
                         )
-                        self._checkpoint_mark_done(cp_url, "(api-template)", 0, check_name)
+                        if not skipped_write:
+                            self._checkpoint_mark_done(cp_url, "(api-template)", 0, check_name)
             # URL 単位で進捗＋Finding スナップショットを保存（クラッシュ耐性）。
             self._save_checkpoint()
 
@@ -5803,6 +5865,7 @@ class ScanEngine:
     async def _phase_plan(self, pages: list) -> dict:
         """Build per-page attack plans with cross-page awareness, then confirm with user."""
         console.print(Rule("[bold cyan] Phase 2 / 4  ·  Attack Planning [/bold cyan]", style="cyan"))
+        self._skip_pages = list(pages)   # フォームへの書き込みを飛ばすかの判定に使う
 
         plans: dict = {}
 
@@ -7645,6 +7708,7 @@ class ScanEngine:
             # この scanner 実行中に wedge したか（recover と同じ判定。正常時は False で分岐しない）。
             _dlg_scanner = getattr(self.browser, "dialog_total", 0)
             page_wedged = False
+            _WRITE_SKIPPED.set(False)
             # scan_page の前に既存の sticky wedge（前段 navigation/flow の dismissal 失敗）を解消する。
             # blocked page で無有界 page.content() を掴むと post-scan 復旧に到達できない。sticky でない
             # 通常時はこの分岐に入らない。
@@ -7685,12 +7749,14 @@ class ScanEngine:
                     # （finding は陽性証拠なので残す）。
                     status=(
                         "finding" if page_findings
-                        else "error" if page_wedged else "tested"
+                        else "error" if page_wedged
+                        else "skipped" if _WRITE_SKIPPED.get() else "tested"
                     ),
                     location="page-level",
                     severity=_top_severity(page_findings),
                     finding_count=len(page_findings),
-                    note="page-level scan ran on a dialog-wedged page" if page_wedged else "",
+                    note=("page-level scan ran on a dialog-wedged page" if page_wedged
+                          else "利用者が飛ばした操作には送っていない" if _WRITE_SKIPPED.get() else ""),
                 )
                 self._record_external_script_scan_matrix(
                     page, check_name, page_findings, page_wedged=page_wedged,
@@ -7718,7 +7784,7 @@ class ScanEngine:
                     page, check_name, [], page_wedged=page_wedged,
                     error_note=f"page-level scan raised: {type(e).__name__}: {e}",
                 )
-            if not page_errored and not page_wedged:
+            if not page_errored and not page_wedged and not _WRITE_SKIPPED.get():
                 self._checkpoint_mark_done(cp_url, "(page)", 0, check_name)
             if page_wedged:
                 # wedge した scanner は checkpoint 完了化せず（resume で再実行。finding は dedup 済み）、
