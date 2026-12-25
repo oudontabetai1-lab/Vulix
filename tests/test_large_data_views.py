@@ -782,15 +782,22 @@ def test_e2e_findings_secret_urls_chat_attach_browser_traffic_count_and_crawl_no
             assert cards_after_crawl.count() == 1
             assert "XSS" in cards_after_crawl.first.inner_text()
 
-        # filterFindings の空 URL・traffic_match_url なし Finding の挙動が変わらないことを併せて確認
+        # filterFindings の空 URL・traffic_match_url なし・URL末尾+空白+field名検索の挙動を併せて確認
         if case_id == "normal":
             edge = page.evaluate("""() => {
                 const fm = window.VulixFindingsModule;
                 const emptyRes = fm.filterFindings([{ check_type: 'xss', url: '' }], { url: 'http://127.0.0.1:8000/a' });
                 const noMatchRes = fm.filterFindings([{ check_type: 'xss', url: 'http://127.0.0.1:8000/other' }], { url: 'http://127.0.0.1:8000/a' });
-                return { emptyLen: emptyRes.length, noMatchLen: noMatchRes.length };
+                const urlFieldWithout = fm.filterFindings([{ check_type: 'xss', url: 'http://127.0.0.1:8000/a', field_name: 'q' }], { search: '/a q' });
+                const urlFieldWith = fm.filterFindings([{ check_type: 'xss', url: 'http://127.0.0.1:8000/a?token=raw_1', traffic_match_url: 'http://127.0.0.1:8000/a?token=<redacted>', field_name: 'q' }], { search: 'token=raw_1 q' });
+                return {
+                    emptyLen: emptyRes.length,
+                    noMatchLen: noMatchRes.length,
+                    urlFieldWithoutLen: urlFieldWithout.length,
+                    urlFieldWithLen: urlFieldWith.length,
+                };
             }""")
-            assert edge == {"emptyLen": 1, "noMatchLen": 0}
+            assert edge == {"emptyLen": 1, "noMatchLen": 0, "urlFieldWithoutLen": 1, "urlFieldWithLen": 1}
         ui_harness.assert_no_errors(page)
     finally:
         page.close()

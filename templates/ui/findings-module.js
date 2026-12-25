@@ -296,10 +296,10 @@
         const target = (
           (f.check_type || '') + ' ' +
           (f.url || '') + ' ' +
-          (f.traffic_match_url || '') + ' ' +
           (f.field_name || '') + ' ' +
           (f.payload || '') + ' ' +
-          (f.evidence || '')
+          (f.evidence || '') + ' ' +
+          (f.traffic_match_url || '')
         ).toLowerCase();
         if (!target.includes(searchFilter)) return false;
       }
