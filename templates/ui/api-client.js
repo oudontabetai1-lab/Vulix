@@ -312,6 +312,10 @@
         credentials: options.credentials || this.credentials,
       };
 
+      if (options.cache) {
+        fetchInit.cache = options.cache;
+      }
+
       if (body !== undefined && body !== null && method !== 'GET' && method !== 'HEAD') {
         fetchInit.body = body;
       }
