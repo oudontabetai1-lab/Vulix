@@ -722,14 +722,15 @@
       ? res.data.error.trim()
       : '';
     if (serverMsg) return redactSetupText(serverMsg);
-    const code = res && typeof res.httpStatus === 'number' ? res.httpStatus : 0;
-    if (res && res.status === 'unauthorized' || code === 401) return '認証が必要です。再ログインしてから再試行してください。';
+    const kind = res && typeof res.kind === 'string' ? res.kind : '';
+    const code = res && typeof res.status === 'number' ? res.status : 0;
+    if (kind === 'unauthorized' || code === 401) return '認証が必要です。再ログインしてから再試行してください。';
     if (code === 403) return 'アクセスが拒否されました（権限または送信元の検証エラー）。';
     if (code === 413) return 'ファイルが大きすぎます（最大 8MB）。';
     if (code === 507) return 'アップロード容量の上限に達しました。';
     if (code === 400) return 'ファイル形式または拡張子が受け付けられませんでした。';
     if (code >= 500) return 'サーバー側で処理に失敗しました。';
-    if (res && res.status === 'network_error') return '通信エラーが発生しました。接続を確認してください。';
+    if (kind === 'network_error') return '通信エラーが発生しました。接続を確認してください。';
     if (res && res.errorMessage) return redactSetupText(res.errorMessage);
     return fallback;
   }
@@ -2547,7 +2548,7 @@
           return await options.api.post(endpoint, fd, reqOpts);
         }
         if (typeof fetch !== 'function') {
-          return { ok: false, status: 'network_error', httpStatus: 0, data: null, errorMessage: 'fetch unavailable' };
+          return { ok: false, kind: 'network_error', status: 0, data: null, errorMessage: 'fetch unavailable' };
         }
         const fetchInit = {
           method: 'POST',
@@ -2561,9 +2562,9 @@
           resp = await fetch(endpoint, fetchInit);
         } catch (err) {
           if (err && err.name === 'AbortError') {
-            return { ok: false, status: 'aborted', httpStatus: 0, data: null, errorMessage: 'aborted' };
+            return { ok: false, kind: 'aborted', status: 0, data: null, errorMessage: 'aborted' };
           }
-          return { ok: false, status: 'network_error', httpStatus: 0, data: null, errorMessage: err && err.message ? err.message : 'network error' };
+          return { ok: false, kind: 'network_error', status: 0, data: null, errorMessage: err && err.message ? err.message : 'network error' };
         }
         let parsed = null;
         try {
@@ -2572,12 +2573,12 @@
           parsed = null;
         }
         if (resp.status === 401) {
-          return { ok: false, status: 'unauthorized', httpStatus: 401, data: parsed, errorMessage: 'Unauthorized' };
+          return { ok: false, kind: 'unauthorized', status: 401, data: parsed, errorMessage: 'Unauthorized' };
         }
         if (!resp.ok) {
-          return { ok: false, status: 'http_error', httpStatus: resp.status, data: parsed, errorMessage: resp.statusText || `HTTP ${resp.status}` };
+          return { ok: false, kind: 'http_error', status: resp.status, data: parsed, errorMessage: resp.statusText || `HTTP ${resp.status}` };
         }
-        return { ok: true, status: 'success', httpStatus: resp.status, data: parsed, errorMessage: null };
+        return { ok: true, kind: 'success', status: resp.status, data: parsed, errorMessage: null };
       } finally {
         if (abortCtrl) activeAbortControllers.delete(abortCtrl);
       }
@@ -2657,7 +2658,7 @@
         setTransferStatus(statusEl, 'loading', 'アップロード中…');
         try {
           const res = await postMultipart('/api/v1/upload', file, {});
-          if (!isSetupActive() || mySeq !== localSeq || myGen !== transferGeneration || (res && res.status === 'aborted')) {
+          if (!isSetupActive() || mySeq !== localSeq || myGen !== transferGeneration || (res && res.kind === 'aborted')) {
             return;
           }
           if (res && res.ok && res.data && typeof res.data.path === 'string') {
@@ -2760,7 +2761,7 @@
         setTransferStatus(statusEl, 'loading', 'QR を読み取り、TOTP 登録情報を確認中…');
         try {
           const res = await postMultipart('/api/v1/mfa/totp/preview', file, { cache: 'no-store' });
-          if (!isSetupActive() || mySeq !== localSeq || myGen !== transferGeneration || (res && res.status === 'aborted')) {
+          if (!isSetupActive() || mySeq !== localSeq || myGen !== transferGeneration || (res && res.kind === 'aborted')) {
             return;
           }
           if (res && res.ok && res.data && typeof res.data.secret === 'string' && res.data.secret) {
