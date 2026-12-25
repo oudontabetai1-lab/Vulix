@@ -43,7 +43,7 @@
       return '[redacted-url]';
     }
     // userinfo: http://user:pass@host -> http://<redacted>@host
-    const url = str.replace(/\b(https?:\/\/)[^\s/?#@]+(?::[^\s/?#@]*)?@/gi, '$1<redacted>@');
+    const url = str.replace(/\b(https?:\/\/)[^\s/?#@]+@/gi, '$1<redacted>@');
     const cut = url.search(/[?#]/);
     let before = cut === -1 ? url : url.slice(0, cut);
     let tail = cut === -1 ? '' : url.slice(cut);
@@ -72,7 +72,7 @@
 
   function redactDisplayText(raw) {
     if (!raw || typeof raw !== 'string') return raw || '';
-    let text = String(raw).replace(/\b(https?:\/\/)[^\s/?#@]+(?::[^\s/?#@]*)?@/gi, '$1<redacted>@');
+    let text = String(raw).replace(/\b(https?:\/\/)[^\s/?#@]+@/gi, '$1<redacted>@');
     text = text.replace(/([?&;,\s{}"'])([^&=?#;\s{}"']+)=([^&#;\s,"'}]*)/g, function (match, prefix, k, v) {
       if (SENSITIVE_KEY_REGEX.test(k)) {
         return prefix + k + '=<redacted>';

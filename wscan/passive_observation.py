@@ -125,7 +125,7 @@ _BINARY_CONTENT_TYPE_PREFIXES = (
 
 _RE_AUTH_BEARER = re.compile(r"\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*", re.IGNORECASE)
 _RE_AUTH_BASIC = re.compile(r"\b(Basic\s+)[A-Za-z0-9+/=]+", re.IGNORECASE)
-_RE_URL_USERINFO = re.compile(r"\b(https?://)[^\s/?#@]+(?::[^\s/?#@]*)?@", re.IGNORECASE)
+_RE_URL_USERINFO = re.compile(r"\b(https?://)[^\s/?#@]+@", re.IGNORECASE)
 
 
 def normalize_source(raw: Any) -> str:

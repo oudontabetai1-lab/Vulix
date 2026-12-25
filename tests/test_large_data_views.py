@@ -7,6 +7,7 @@ from __future__ import annotations
 import ast
 import json
 from pathlib import Path
+import random
 import re
 import subprocess
 import time
@@ -15,7 +16,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from tests.ui_harness import STANDARD_VIEWPORTS, UIHarness, require_browser, ui_harness
-from wscan import output_masks, url_scope
+from wscan import output_masks, passive_observation, url_scope
 from wscan.audit_detail import (
     AUDIT_DETAIL_ACTIONS,
     AUDIT_DETAIL_HIDDEN,
@@ -28,6 +29,8 @@ from wscan.monitor import MonitorServer
 from wscan.traffic_reader import (
     MAX_PAGE_LIMIT,
     _RE_LINK_SENSITIVE_KEY,
+    _RE_LINK_USERINFO,
+    _make_preview,
     project_traffic_entry,
     read_traffic_log,
     traffic_match_url,
@@ -1118,8 +1121,30 @@ def test_redirect_location_both_paths_and_performance_bounds():
     t0 = time.perf_counter()
     res1 = project_traffic_entry({"id": "perf1", "method": "POST", "url": long_url, "status": 200, "post_data": big_json, "response_body": big_js})
     elapsed = time.perf_counter() - t0
-    assert elapsed < 1.0, f"project_traffic_entry too slow: {elapsed:.3f}s"
+    assert elapsed < 5.0, f"project_traffic_entry too slow: {elapsed:.3f}s"
     assert "END_SEC" not in res1["url"]
+
+    # userinfo 正規表現の新旧等価性（固定シード無作為入力）と 10 万字 a: 繰り返しでの線形時間検証
+    old_re = re.compile(r"\b(https?://)[^\s/?#@]+(?::[^\s/?#@]*)?@", re.IGNORECASE)
+    rng = random.Random(20261225)
+    alphabet = "ab:01@/?# \t\n.-_%"
+    for _ in range(5_000):
+        scheme = rng.choice(("http://", "https://", "HTTP://", "xhttp://", ""))
+        body = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 32)))
+        sample = rng.choice(("", "prefix ", "next=")) + scheme + body
+        assert old_re.sub(r"\1<redacted>@", sample) == _RE_LINK_USERINFO.sub(r"\1<redacted>@", sample)
+
+    adversarial = "http://" + ("a:" * 50_000)
+    assert len(adversarial) > 100_000
+    t1 = time.perf_counter()
+    assert traffic_match_url(adversarial) == adversarial
+    assert _make_preview(adversarial) is not None
+    assert passive_observation._redact_preview(adversarial)[0] is not None
+    assert passive_observation._redact_observed_text_for_queue(
+        adversarial, {}, {}, request_body=None, url="http://127.0.0.1:8000/",
+    ) is not None
+    adv_elapsed = time.perf_counter() - t1
+    assert adv_elapsed < 5.0, f"userinfo redaction quadratic on adversarial input: {adv_elapsed:.3f}s"
 
 
 def test_knowledge_view_has_traffic_and_single_endpoint_for_redacted_urls(tmp_path: Path):

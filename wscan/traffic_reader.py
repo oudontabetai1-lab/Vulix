@@ -59,7 +59,7 @@ _RE_LINK_SENSITIVE_KEY = re.compile(
     re.IGNORECASE,
 )
 _RE_LINK_TAIL_SPLIT = re.compile(r"[?#]")
-_RE_LINK_USERINFO = re.compile(r"\b(https?://)[^\s/?#@]+(?::[^\s/?#@]*)?@", re.IGNORECASE)
+_RE_LINK_USERINFO = re.compile(r"\b(https?://)[^\s/?#@]+@", re.IGNORECASE)
 _RE_LINK_PATH_PARAM = re.compile(r"([;&])([^;&=/?#\s]+)=([^;&/\s]*)")
 _RE_LINK_TAIL_PARAM = re.compile(r"([?&#;])([^&=?#;\s]+)=([^&#;\s]*)")
 
@@ -406,7 +406,7 @@ def _make_preview(text: Any, max_len: int = MAX_PREVIEW_LENGTH) -> Optional[str]
         return ""
     # Redact sensitive key-values and embedded user credentials
     redacted = url_scope.redact_kv_values(raw)
-    redacted = re.sub(r"\b(https?://)[^\s/?#@]+(?::[^\s/?#@]*)?@", r"\1<redacted>@", redacted)
+    redacted = re.sub(r"\b(https?://)[^\s/?#@]+@", r"\1<redacted>@", redacted)
     redacted = re.sub(r"\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*", r"\1<redacted>", redacted, flags=re.IGNORECASE)
     redacted = re.sub(r"\b(Basic\s+)[A-Za-z0-9+/=]+", r"\1<redacted>", redacted, flags=re.IGNORECASE)
 
