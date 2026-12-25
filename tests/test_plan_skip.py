@@ -10,10 +10,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from wscan import output_masks
 from wscan.checkpoint import load_checkpoint
-from wscan.engine import CrawledPage, ScanEngine
+from wscan.engine import CrawledPage, ScanEngine, _form_skip_ref
 from wscan.scanners import SCANNERS
 from wscan.scanners.base import Finding
+from wscan.url_normalize import key_url
 
 URL = "http://fixture.test/post?q=1"
 CHECKS = ["sqli", "xss"]
@@ -286,3 +288,30 @@ def test_verification_does_not_resend_to_a_skipped_field(tmp_path):
 
     assert [c.args[0].field_name for c in engine.scanners["sqli"].verify_finding.await_args_list] == ["message"]
     assert len(engine.all_findings) == 2
+
+
+def test_chain_probes_go_to_the_form_that_was_checked(tmp_path):
+    """入力の無い form があると一覧の番号と DOM の番号がずれる。飛ばした form へは送らない。"""
+    engine = make_engine(tmp_path, review=False)
+    forms = [{"method": "POST", "action": URL, "index": dom,
+              "inputs": [{"name": "comment", "type": "text"}]} for dom in (1, 2)]
+    source = CrawledPage(url=URL, html="", depth=0, url_params=[], forms=forms)
+
+    asyncio.run(engine.chain_scanner.run(
+        [source], [], is_skipped=lambda page, form, name: form is forms[0]))
+
+    assert {s[1] for s in engine._browser.sends} == {2}
+
+
+def test_skip_survives_resume_when_the_url_is_masked(tmp_path):
+    """別 origin で使われた設定値は、伏せ字の印が実行ごとに変わる。飛ばす指定は外れない。"""
+    targets = ["http://127.0.0.1:9/a?token=dummy-token-a", "http://127.0.0.1:19/b?token=dummy-token-b"]
+    seen = "http://127.0.0.1:19/cb?token=dummy-token-a"
+    refs, keys = [], []
+    for _run in range(2):
+        with output_masks.scope({"target_urls": targets}):
+            refs.append(_form_skip_ref(seen, [], {"method": "POST"}, "comment"))
+            keys.append(key_url(seen))
+    assert keys[0] != keys[1], "永続キーの印は実行ごとに変わる（この前提が無いと確認にならない）"
+    assert refs[0] == refs[1]
+    assert "dummy-token" not in str(refs)

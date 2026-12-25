@@ -256,8 +256,9 @@ class ChainScanner:
                         ok = await self.browser.navigate(page.url)
                         if not ok:
                             continue
+                        # 送り先は DOM 上の番号（入力の無い form は一覧に出ないので fi とずれる）
                         await self.browser.fill_and_submit_form(
-                            fi, field_name, payload
+                            form.get("index", fi), field_name, payload
                         )
                         await asyncio.sleep(0.4 * self.sleep_factor)
 

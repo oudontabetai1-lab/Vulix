@@ -421,6 +421,15 @@ def _api_plan_field_name(method: str, url: str, pointer: str) -> str:
     return f"API {str(method or 'GET').upper()} {path} {pointer or '(root)'}"
 
 
+def _skip_url_key(url: str) -> str:
+    """飛ばした欄の照合・保存に使う URL キー（次の実行でも一致するもの）。
+
+    ``key_url`` の伏せ字には実行ごとに変わる印があり、そのままだと再開で指定が外れて黙って
+    検査する。印の中身だけ落とす（秘密の値だけが違う URL は同じページとして扱う）。
+    """
+    return re.sub("\x1e[^\x1e]*\x1e", "\x1e\x1e", key_url(url))
+
+
 def _form_skip_ref(page_url: str, forms: list, form: dict, name: str) -> tuple:
     """フォームの欄を指す、番号の振り方に依らない識別子（利用者が飛ばした欄の照合・保存用）。
 
@@ -437,7 +446,7 @@ def _form_skip_ref(page_url: str, forms: list, form: dict, name: str) -> tuple:
             inp.get("name") == name for inp in other.get("inputs", [])
         ):
             ordinal += 1
-    return ("form", key_url(page_url), *signature(form), ordinal, name)
+    return ("form", _skip_url_key(page_url), *signature(form), ordinal, name)
 
 
 def _prioritized_checks(checks, plan, field_names=()) -> list[str]:
@@ -1894,7 +1903,7 @@ class ScanEngine:
         """飛ばした欄を数える（checkpoint は完了にしない。レポート・coverage・console へ出す）。"""
         if not hasattr(self, "_skipped_targets"):
             self._skipped_targets = set()
-        target = (key_url(url), location, dom_index, name)
+        target = (_skip_url_key(url), location, dom_index, name)
         if target in self._skipped_targets:
             return
         self._skipped_targets.add(target)
@@ -1912,7 +1921,7 @@ class ScanEngine:
             name = details.get("source_field") or name
         if location in ("json_body", "xml_body"):
             name = f.injection_pointer
-        key = key_url(url)
+        key = _skip_url_key(url)
         return any(
             t_url == key and t_name == name and (not location or t_location == location)
             and (location != "form" or f.injection_dom_index < 0 or t_dom == f.injection_dom_index)
@@ -3381,7 +3390,7 @@ class ScanEngine:
                 continue
             plan = (plans or {}).get(ip.url)
             field_name = _api_plan_field_name(ip.method, ip.url, ip.parameter_id)
-            if ScanEngine._is_user_skipped(self, ("api", key_url(ip.url), field_name)):
+            if ScanEngine._is_user_skipped(self, ("api", _skip_url_key(ip.url), field_name)):
                 ScanEngine._note_user_skip(self, ip.url, ip.parameter_id, ip.location)
                 continue
             check_names = _prioritized_checks(
@@ -3493,7 +3502,7 @@ class ScanEngine:
                 continue
             plan = (plans or {}).get(ip.url)
             field_name = _api_plan_field_name(ip.method, ip.url, ip.parameter_id)
-            if ScanEngine._is_user_skipped(self, ("api", key_url(ip.url), field_name)):
+            if ScanEngine._is_user_skipped(self, ("api", _skip_url_key(ip.url), field_name)):
                 ScanEngine._note_user_skip(self, ip.url, ip.parameter_id, ip.location)
                 continue
             check_names = _prioritized_checks(
@@ -6147,20 +6156,20 @@ class ScanEngine:
     def _plan_skip_ref(self, url: str, page, fp) -> tuple:
         """計画の 1 行が指す欄の識別子。"""
         if fp.is_url_param:
-            return ("url_param", key_url(url), fp.name)
+            return ("url_param", _skip_url_key(url), fp.name)
         forms = page.forms if page else []
         if 0 <= fp.form_index < len(forms) and any(
             inp.get("name") == fp.name for inp in forms[fp.form_index].get("inputs", [])
         ):
             return _form_skip_ref(url, forms, forms[fp.form_index], fp.name)
-        return ("api", key_url(url), fp.name)   # JSON 本文の欄（form を持たない）
+        return ("api", _skip_url_key(url), fp.name)   # JSON 本文の欄（form を持たない）
 
     def _restore_skip_marks(self, pages: list, plans: dict) -> None:
         """保存してある「飛ばす」を計画へ反映する。"""
         skips = getattr(self, "_user_skips", set())
         by_url = {page.url: page for page in pages}
         for url, plan in plans.items():
-            plan.skip = ("page", key_url(url)) in skips
+            plan.skip = ("page", _skip_url_key(url)) in skips
             for fp in plan.fields:
                 fp.skip = plan.skip or self._plan_skip_ref(url, by_url.get(url), fp) in skips
 
@@ -6171,7 +6180,7 @@ class ScanEngine:
         for url, plan in plans.items():
             rows = [(self._plan_skip_ref(url, by_url.get(url), fp), fp.skip) for fp in plan.fields]
             # 欄を 1 つでも戻したら、ページごとの指定は解く
-            rows.append((("page", key_url(url)), plan.skip and all(fp.skip for fp in plan.fields)))
+            rows.append((("page", _skip_url_key(url)), plan.skip and all(fp.skip for fp in plan.fields)))
             seen.update(ref for ref, _ in rows)
             skipped.update(ref for ref, flag in rows if flag)
         self._user_skips = (getattr(self, "_user_skips", set()) - seen) | skipped
@@ -7919,7 +7928,7 @@ class ScanEngine:
             field_name = field.get("name", f"field_{fi}")
             self._profile(f"  field: {field_name} @ {page.url}")
             if ScanEngine._is_user_skipped(
-                self, field.get("_skip_ref") or ("url_param", key_url(page.url), field_name)
+                self, field.get("_skip_ref") or ("url_param", _skip_url_key(page.url), field_name)
             ):
                 ScanEngine._note_user_skip(
                     self, page.url, field_name,
