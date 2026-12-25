@@ -258,7 +258,7 @@ class CompleteTextTests(unittest.TestCase):
         messages.create.assert_called_once_with(
             model="claude-test",
             max_tokens=400,
-            temperature=0.3,
+            extra_body={"temperature": 0.3},
             timeout=9.0,
             messages=[{"role": "user", "content": "prompt"}],
         )

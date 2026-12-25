@@ -732,7 +732,8 @@ async def _complete_once(
                         llm_gate.run_bound, bound, _claude.messages.create,
                         model=pg.claude_model,
                         max_tokens=max_tokens,
-                        temperature=temperature,
+                        # anthropic 1.x の create は temperature 引数を持たない（本文には同じく載る）。
+                        extra_body={"temperature": temperature},
                         timeout=request_timeout,
                         messages=[{"role": "user", "content": prompt}],
                     )

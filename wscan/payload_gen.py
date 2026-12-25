@@ -553,7 +553,11 @@ class PayloadGenerator:
                     getattr(anthropic, "DefaultHttpxClient", httpx.Client),
                     follow_redirects=False))
 
-        return self._clients.get(spec, kind, _make)
+        try:
+            return self._clients.get(spec, kind, _make)
+        except llm_gate.LLMDenied as exc:  # 検査できないクライアント型。使えないものとして扱う
+            llm_gate.note(self, f"llm_denied:{exc.reason}")
+            return None
 
     def _get_anthropic_client(self):
         return self._anthropic_sdk_client("sync")

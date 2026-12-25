@@ -139,6 +139,16 @@ packages:
     requirements:
     - requirements.txt
     status: declared
+  httpx2:
+    imports:
+    - httpx2
+    requirements: []
+    status: transitive
+    note: Optional import at the LLM send boundary; anthropic 1.x sends with it and older releases do not
+      install it.
+    provided_by: anthropic
+    install_commands:
+    - python -m pip install -r requirements.txt
   idna:
     imports:
     - idna
@@ -318,6 +328,8 @@ import_sources:
   - wscan/scanners/xxe.py
   - wscan/waf_detector.py
   - wscan/workspace_exploration.py
+  httpx2:
+  - wscan/llm_gate.py
   idna:
   - wscan/monitor.py
   laya:
@@ -447,6 +459,8 @@ features:
     - python-multipart
     - anthropic
     - cryptography
+    optional_pip:
+    - httpx2
     required_runtimes:
     - python
     install_commands:
@@ -844,6 +858,11 @@ gaps:
   reason: Agent mode imports the SDK that browser-use supplies, without a direct requirements declaration.
   follow_up: 'No missing-install gap: browser-use provides the SDK. Consider a direct declaration if independent
     version constraints become necessary.'
+- package: httpx2
+  reason: The send boundary inspects clients of the library that anthropic 1.x sends with, without a direct
+    requirements declaration.
+  follow_up: 'No missing-install gap: anthropic provides it whenever its releases use it, and the import is
+    optional.'
 resolved_gaps:
 - package: cryptography
   original_gap: Direct optional certificate-parser import is undeclared. sslyze may install it transitively,

@@ -28,6 +28,15 @@ import httpx
 
 from . import llm_endpoint, llm_privacy
 
+try:  # anthropic 1.x は httpx の後継の httpx2 で送る。必須の依存にはしない。
+    import httpx2
+except ImportError:
+    httpx2 = None
+
+# event hook が送信の直前に動くと分かっている基底型。SDK のクライアントはこのどれかでなければ使わない。
+_CLIENT_TYPES = tuple(
+    getattr(lib, name) for lib in (httpx, httpx2) if lib for name in ("Client", "AsyncClient"))
+
 # provider ごとの「実装あり」の操作。ここに無い操作（/responses、/embeddings、streamGenerateContent 等）は送らない。
 GEMINI_GENERATE = "POST /v1beta/models/{model}:generateContent"
 OPERATIONS: dict[str, tuple[str, ...]] = {
@@ -328,6 +337,8 @@ def check_request(bound: Bind | None, method: str, url: str, headers, *, verify:
     """送ってよければ空文字、拒否なら理由コードを返す（純粋）。"""
     if bound is None:
         return "unbound"
+    if bound.redirect_status:  # SDK が転送を接続失敗とみなして同じ試行内で送り直さない
+        return "redirect_refused"
     spec = bound.spec
     if spec.provider == "web_tools":
         op = f"{method} {url}"
@@ -446,16 +457,24 @@ def _keep_written_url(client):
     return client
 
 
-def sync_client(cls=None, **kwargs):
-    client = (cls or httpx.Client)(**kwargs)
-    client.event_hooks = sync_event_hooks(kwargs.get("verify", True))
+def _new_client(cls, default, hooks, kwargs):
+    """hook を付けたクライアント。``cls`` は SDK が指定する型で、検査できない型なら送らせない。"""
+    client = (cls or default)(**kwargs)
+    if cls is not None and not isinstance(client, _CLIENT_TYPES):
+        bound = _current.get()
+        if bound is not None:
+            bound.denied = "unsupported_client"
+        raise LLMDenied("unsupported_client")
+    client.event_hooks = hooks(kwargs.get("verify", True))
     return _keep_written_url(client)
+
+
+def sync_client(cls=None, **kwargs):
+    return _new_client(cls, httpx.Client, sync_event_hooks, kwargs)
 
 
 def async_client(cls=None, **kwargs):
-    client = (cls or httpx.AsyncClient)(**kwargs)
-    client.event_hooks = async_event_hooks(kwargs.get("verify", True))
-    return _keep_written_url(client)
+    return _new_client(cls, httpx.AsyncClient, async_event_hooks, kwargs)
 
 
 class ClientRegistry:

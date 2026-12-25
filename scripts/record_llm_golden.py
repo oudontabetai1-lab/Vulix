@@ -29,6 +29,11 @@ from urllib.parse import parse_qsl, urlencode
 
 import httpx
 
+try:  # anthropic 1.x の送信
+    import httpx2
+except ImportError:
+    httpx2 = None
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GOLDEN = os.path.join(ROOT, "tests", "golden", "llm")
 # 固定値（transport を差し替えるので接続しない）。
@@ -124,10 +129,25 @@ def recording():
         requests.append(_normalize(request))
         return _reply(request)
 
-    with tempfile.TemporaryDirectory() as state, \
-            mock.patch.object(httpx.AsyncHTTPTransport, "handle_async_request", handle_async), \
-            mock.patch.object(httpx.HTTPTransport, "handle_request", handle), \
+    def httpx2_response(response):  # _reply は httpx の応答を返すので詰め替える
+        return httpx2.Response(response.status_code, headers=list(response.headers.multi_items()),
+                               content=response.content)
+
+    async def handle_async2(_self, request):
+        return httpx2_response(await handle_async(_self, request))
+
+    def handle2(_self, request):
+        return httpx2_response(handle(_self, request))
+
+    patches = [(httpx.AsyncHTTPTransport, "handle_async_request", handle_async),
+               (httpx.HTTPTransport, "handle_request", handle)]
+    if httpx2:
+        patches += [(httpx2.AsyncHTTPTransport, "handle_async_request", handle_async2),
+                    (httpx2.HTTPTransport, "handle_request", handle2)]
+    with contextlib.ExitStack() as stack, tempfile.TemporaryDirectory() as state, \
             mock.patch.dict(os.environ, {**_ENV, "WSCAN_STATE_DIR": state}):
+        for transport, name, replacement in patches:
+            stack.enter_context(mock.patch.object(transport, name, replacement))
         for name in _UNSET:
             os.environ.pop(name, None)
         yield requests

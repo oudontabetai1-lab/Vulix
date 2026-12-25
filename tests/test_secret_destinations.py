@@ -5,6 +5,7 @@ import ssl
 import sys
 import types
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -644,7 +645,7 @@ def test_serve_attaches_the_env_key_only_to_configured_base_urls(env_key, monkey
     browser_llm = types.ModuleType("browser_use.llm")
     browser_llm.ChatOpenAI = types.SimpleNamespace
     openai = types.ModuleType("openai")
-    openai.DefaultAsyncHttpxClient = types.SimpleNamespace
+    openai.DefaultAsyncHttpxClient = httpx.AsyncClient  # 境界は検査できる型しか使わない
     for module in (types.ModuleType("browser_use"), browser_llm, openai):
         monkeypatch.setitem(sys.modules, module.__name__, module)
     # 通常・Hybrid の Phase 2・定期実行・triage はすべて PayloadGenerator を通る。

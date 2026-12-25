@@ -264,6 +264,68 @@ def test_connection_secrets_are_released_after_the_send_and_aclose():
     assert released() is None
 
 
+# ── SDK が指定するクライアント型（anthropic 1.x は httpx2） ───────────────
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("name", ["httpx", "httpx2"])
+def test_sdk_client_types_run_the_same_checks(name, asynchronous):
+    lib = pytest.importorskip(name)
+    written = []
+    url = "http://h.test/v1/chat/completions"
+
+    def handler(request):
+        written.append(request.extensions["wscan_url"])
+        return lib.Response(307, headers={"location": "http://other.test/x"})
+
+    def post(target, **kwargs):
+        options = {"transport": lib.MockTransport(handler), "follow_redirects": True}
+        if not asynchronous:
+            with llm_gate.sync_client(lib.Client, **options) as client:
+                return client.post(target, **kwargs)
+
+        async def run():
+            async with llm_gate.async_client(lib.AsyncClient, **options) as client:
+                return await client.post(target, **kwargs)
+
+        return asyncio.run(run())
+
+    spec = _spec("openai", "http://h.test/v1", ("sk-new",), saved=True, timeout=30.0)
+    with pytest.raises(llm_gate.LLMDenied, match="unbound"):
+        post(url)
+    for target, options, reason in (
+            ("http://old.test/v1/chat/completions", {}, "url_outside_connection"),
+            ("http://h.test/v1/chat/../chat/completions", {}, "unsafe_url"),
+            (url, {"headers": {"Authorization": "Bearer sk-old"}}, "auth_header_mismatch"),
+            (url, {"timeout": lib.Timeout(31.0)}, "timeout_mismatch")):
+        with llm_gate.bind_spec(spec, purpose="t", operation="POST /chat/completions",
+                                policy=EXPLICIT) as bound:
+            with pytest.raises(llm_gate.LLMDenied):
+                post(target, **options)
+        assert bound.denied == reason
+    assert written == []
+    with llm_gate.bind_spec(spec, purpose="t", operation="POST /chat/completions",
+                            policy=EXPLICIT) as bound:
+        with pytest.raises(llm_gate.LLMRedirect):
+            post(url)
+        with pytest.raises(llm_gate.LLMDenied, match="redirect_refused"):
+            post(url)
+    assert bound.redirect_status == 307 and written == [url]
+
+
+@pytest.mark.parametrize("make", [llm_gate.sync_client, llm_gate.async_client])
+def test_uninspectable_sdk_client_is_not_used(make):
+    class Other:  # event hook を送信前に呼ぶと分からないクライアント
+        def __init__(self, **kwargs):
+            pass
+
+    with llm_gate.bind_spec(_spec("claude", llm_gate.GEMINI_BASE), purpose="t",
+                            operation="POST /v1/messages", policy=EXPLICIT) as bound:
+        with pytest.raises(llm_gate.LLMDenied):
+            make(Other)
+    assert bound.denied == "unsupported_client"
+
+
 # ── browser-use のモデルの再試行 ─────────────────────────────────────────
 
 
@@ -504,6 +566,81 @@ def test_auto_config_claude_keeps_sdk_retries_and_sends_nothing_when_refused(mon
                               allow_external_llm=True)
         assert asyncio.run(auto_config._call_llm(pg, "system", "prompt")) is None
     assert sent == [] and len(checks) == 1 + anthropic.DEFAULT_MAX_RETRIES
+
+
+def test_uninspectable_claude_client_stops_every_path_without_sending(monkeypatch):
+    anthropic = pytest.importorskip("anthropic")
+    from wscan import auto_config
+    from wscan.adaptive_payload import AdaptivePayloadEngine
+    from wscan.attack_planner import AttackPlanner
+
+    class Other:
+        def __init__(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(anthropic, "DefaultHttpxClient", Other)
+    monkeypatch.setattr(anthropic, "DefaultAsyncHttpxClient", Other)
+    with _recorder().recording() as sent:
+        pg = PayloadGenerator(provider="claude", llm_send_policy="external_explicit",
+                              allow_external_llm=True)
+        pg.wave_errors = []
+        assert asyncio.run(AttackPlanner(pg, ["xss"])._llm_plan(
+            "http://target.test/", "<title>x</title>",
+            [{"inputs": [{"name": "q", "type": "text"}]}], ["q"])) is None
+        assert asyncio.run(AdaptivePayloadEngine(pg).mutate_payload(
+            "xss", ["<svg>"], field_name="q", url="http://target.test/")) == []
+        assert asyncio.run(auto_config._call_llm(pg, "prompt")) is None
+        assert _ask(pg)[0] is None
+    assert sent == []
+    assert "llm_denied:unsupported_client" in pg.wave_errors
+
+
+def test_auto_config_claude_does_not_resend_after_a_redirect(monkeypatch):
+    anthropic = pytest.importorskip("anthropic")
+    from wscan import auto_config
+
+    monkeypatch.setattr(anthropic._base_client.BaseClient, "_calculate_retry_timeout",
+                        lambda *a, **k: 0)
+    recorder = _recorder()
+    monkeypatch.setattr(recorder, "_reply", lambda _r: _status(307, location=LOCAL_URL + "/x"))
+    with recorder.recording() as sent:
+        pg = PayloadGenerator(provider="claude", llm_send_policy="external_explicit",
+                              allow_external_llm=True)
+        assert asyncio.run(auto_config._call_llm(pg, "system", "prompt")) is None
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("failure,status,sends,delays", [
+    (429, "ok", 2, [0.5]),
+    (529, "ok", 2, [0.5]),
+    (307, "permanent", 1, []),
+    ("ConnectError", "transient", 3, [0.5, 1.0]),
+    ("ReadTimeout", "transient", 3, [0.5, 1.0]),
+])
+def test_claude_sdk_failures_are_classified(monkeypatch, waits, failure, status, sends, delays):
+    pytest.importorskip("anthropic")
+    recorder = _recorder()
+    success = recorder._reply
+    replies = []
+
+    def reply(request):
+        replies.append(request)
+        if isinstance(failure, str):  # SDK が使うライブラリの例外を投げる
+            lib = sys.modules[type(request).__module__.partition(".")[0]]
+            raise getattr(lib, failure)("x", request=request)
+        if len(replies) > 1:
+            return success(request)
+        return _status(failure, **({"location": LOCAL_URL + "/x"} if failure == 307 else {}))
+
+    monkeypatch.setattr(recorder, "_reply", reply)
+    with recorder.recording() as sent:
+        pg = PayloadGenerator(provider="claude", llm_send_policy="external_explicit",
+                              allow_external_llm=True)
+        pg.wave_errors = []
+        assert _ask(pg)[1] == status
+    assert len(sent) == sends and waits == delays
+    assert any(e.startswith("llm_timeout:") for e in pg.wave_errors) == (failure == "ReadTimeout")
+    assert "sk-dummy" not in str(pg.wave_errors)
 
 
 # ── 状態語彙と切り替え ────────────────────────────────────────────────────
