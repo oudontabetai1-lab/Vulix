@@ -253,6 +253,12 @@ def _outputs(tmp_path, body):
     'visible-neighbor<input data-x="' + "a" * 4200 + '" value="dummy-hidden-1" name="password">',
     # 切り詰めで名前が欠けた
     'visible-neighbor<input type="hidden" value="dummy-hidden-1',
+    'visible-neighbor<input value="dummy-hidden-1" data-x="abc',
+    # 画面の切り詰めの窓で、値の後ろの長い属性の途中で切れて名前が欠ける
+    'visible-neighbor<input value="dummy-hidden-1" data-x="' + "a" * 8000 + '" name="password">',
+    # 属性値の中に書かれた要素の長い値
+    'visible-neighbor<input data-s="<input value=\'' + "x" * 4200 + 'dummy-hidden-1\' name=\'password\'>">',
+    'visible-neighbor<input name="password" " value="dummy-hidden-1">',
 ])
 def test_values_written_apart_from_their_key_are_redacted(tmp_path, body):
     for output in _outputs(tmp_path, body):
@@ -268,6 +274,12 @@ def test_values_written_apart_from_their_key_are_redacted(tmp_path, body):
 def test_ordinary_bodies_are_left_alone(tmp_path, body):
     for output in _outputs(tmp_path, body):
         assert output.rstrip() == body.rstrip()
+
+
+def test_overlapping_tags_beyond_the_reading_limit_are_dropped(monkeypatch):
+    monkeypatch.setattr(request_logger, "_TAG_SCAN_FACTOR", 0)
+
+    assert request_logger._redact_text('kept <input name="q" value="dummy-hidden-1">') == "kept <redacted>"
 
 
 @pytest.mark.parametrize("secret,written", [

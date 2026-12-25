@@ -450,25 +450,29 @@ def _redact_multipart(text: str) -> str:
 # HTML の input 要素の属性を 1 つずつ読む。引用符の中は ``>`` を含んでよい。
 _RE_INPUT_TAG = re.compile(r"(?i)<input(?=[\s/])")
 _RE_ATTRIBUTE = re.compile(
-    r"""[\s/]*+([^\s=<>/"']++)(?:\s*+=\s*+("[^"]*+"?|'[^']*+'?|[^\s<>"']++))?""")
-_MAX_TAG_CHARS = 4096   # 読み終えた範囲の中から始まる要素を読み直す量の上限
+    r"""[\s/"']*+([^\s=<>/"']++)(?:\s*+=\s*+("[^"]*+"?|'[^']*+'?|[^\s<>"']++))?""")
+_RE_TAG_END = re.compile(r"""[\s/"']*+>""")
+# 読む総量の上限（本文の長さの倍数）。普通の HTML は 1 回ずつしか読まない
+_TAG_SCAN_FACTOR = 4
 
 
 def _redact_html_inputs(text: str) -> str:
     """秘密らしい名前の input の value を、属性の順に依らず伏せる。
 
-    閉じていない引用符の value は、切り詰めで名前が欠けた可能性があるので名前に依らず伏せる。
+    ``>`` まで読めない要素は、切り詰めで名前が欠けた可能性があるので名前に依らず伏せる。
+    重なり合う要素ばかりで読む量が上限を超えたら、残りは読まずに伏せる。
     """
-    pieces, done, scanned = [], 0, 0
+    pieces, done, budget = [], 0, _TAG_SCAN_FACTOR * len(text)
     for tag in _RE_INPUT_TAG.finditer(text):
         if tag.start() < done:
             continue
+        if budget <= 0:
+            pieces.extend((text[done:tag.start()], _REDACTED))
+            done = len(text)
+            break
         position = tag.end()
-        # 長い属性で打ち切ると名前や値を見落とすので、初めて読む範囲は最後まで読む。
-        # 読み終えた範囲の中（属性値の中の記述など）は量を抑え、全体を線形に保つ
-        limit = len(text) if tag.start() >= scanned else position + _MAX_TAG_CHARS
         sensitive, value = False, None
-        while attribute := _RE_ATTRIBUTE.match(text, position, limit):
+        while attribute := _RE_ATTRIBUTE.match(text, position):
             position = attribute.end()
             key = attribute.group(1).lower()
             if key in ("name", "id"):
@@ -476,16 +480,14 @@ def _redact_html_inputs(text: str) -> str:
                     (attribute.group(2) or "").strip("\"'"))
             elif key == "value" and attribute.group(2):
                 value = attribute.span(2)
-        scanned = max(scanned, position)
-        if value:
+        budget -= position - tag.start()
+        if value and (sensitive or not _RE_TAG_END.match(text, position)):
             start, end = value
-            unterminated = False
             if text[start] in "\"'":
-                unterminated = end - start < 2 or text[end - 1] != text[start]
+                closed = end - start >= 2 and text[end - 1] == text[start]
                 start += 1
-                if not unterminated:
-                    end -= 1
-            if end > start and (sensitive or unterminated):
+                end -= closed
+            if end > start:
                 pieces.extend((text[done:start], _REDACTED))
                 done = end
     pieces.append(text[done:])

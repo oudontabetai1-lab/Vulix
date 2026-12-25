@@ -391,6 +391,16 @@ def test_skip_follows_the_chosen_form(tmp_path, before, chosen, after, sent, rea
         assert {"ambiguous": "見分けられない", "changed": "フォームが変わっている"}[reason] in html
 
 
+def test_a_form_taking_over_the_old_destination_does_not_release_the_chosen_one(tmp_path):
+    old = "http://fixture.test/item/delete"
+    delete = item(old, labels="Delete")
+    moved = [item(old, labels="Restore"), item("http://fixture.test/item/v2/delete", labels="Delete")]
+
+    sent, engine = resumed_sends(tmp_path, [delete], 0, moved)
+
+    assert sent == set() and reasons(engine) == {"ambiguous"}
+
+
 def test_secrets_in_the_destination_are_not_kept_in_the_reference():
     form = item("http://user:dummy-pass@fixture.test/item?do=delete&access_token=dummy-token")
 
