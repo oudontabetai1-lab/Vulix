@@ -167,6 +167,8 @@ def test_app_shell_navigation_preserves_legacy_surfaces_and_one_socket(ui_harnes
 
 def test_monitor_module_owns_live_panes_and_blocks_stale_actions(ui_harness: UIHarness):
     page = ui_harness.new_page()
+    # 接続直後の実 snapshot が後から届くと、下で作った状態とログを消すため、実 WebSocket を止める。
+    page.route_web_socket("**/ws", lambda websocket: None)
     page.goto(f"{ui_harness.server_url}/app#/monitor")
     page.wait_for_function("""() => {
       const host = document.querySelector('#monitorModule');

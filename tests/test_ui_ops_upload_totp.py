@@ -489,17 +489,37 @@ def test_engine_crawl_wiring_scope_and_exclusions(tmp_path):
         ),
         encoding="utf-8",
     )
+    drop_spec = tmp_path / "only_idp.postman.json"
+    drop_spec.write_text(
+        json.dumps(
+            {
+                "info": {"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+                "item": [
+                    {
+                        "request": {
+                            "method": "GET",
+                            "url": "https://idp.example.test/only",
+                            "header": [{"key": "X-Auth-Token", "value": "DROP-SECRET-VAL"}],
+                        }
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
     engine_drop = ScanEngine(
         url="https://target.example.test/",
         access_urls=["https://idp.example.test/"],
         checks=[],
         har_path=str(drop_har),
+        api_spec_path=str(drop_spec),
         depth=0,
     )
     engine_drop._browser = engine._browser
     engine_drop.monitor = None
     asyncio.run(engine_drop._phase_crawl())
     assert any("資格情報がすべて除外" in e for e in engine_drop.wave_errors)
+    assert any("認証ヘッダがすべて除外" in e for e in engine_drop.wave_errors)
     assert all("DROP-SECRET-VAL" not in e and "idp.example.test" not in e for e in engine_drop.wave_errors)
 
 
