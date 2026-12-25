@@ -1751,6 +1751,21 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
                 f'{t("report.coverage.blocked_warning", blocked=blocked)}</p>'
             )
 
+        user_skipped_html = ""
+        if coverage.get("user_skipped_count"):
+            items = "".join(
+                f"<li><code>{self._escape(row.get('field', ''))}</code> "
+                f"({self._escape(row.get('location', ''))}) {self._escape(row.get('url', ''))}"
+                + (f" — {t('report.coverage.user_skipped.' + row['reason'])}" if row.get("reason") else "")
+                + "</li>"
+                for row in coverage.get("user_skipped", [])
+            )
+            user_skipped_html = (
+                '<p style="color:#975a16;font-weight:600;margin-top:10px">'
+                f'{t("report.coverage.user_skipped", count=self._escape(coverage["user_skipped_count"]))}</p>'
+                f"<ul>{items}</ul>"
+            )
+
         # check レベル coverage: in-scope の scanner 数と未実行（未選択）の検査を出す。
         # 「in-scope＝実行対象」であって「実行済み」ではない点をラベルで明確にする。
         cc = coverage.get("check_coverage", {}) or {}
@@ -1888,7 +1903,7 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
             <p>total: <strong>{http_total}</strong> / blocked (403/429): <strong>{blocked}</strong> /
             client_error (4xx): <strong>{client_error}</strong> /
             server_error: <strong>{server_error}</strong></p>
-            {blocked_warning}
+            {blocked_warning}{user_skipped_html}
             <h3 style="margin-top:14px">{t('report.coverage.reached')}</h3>
             <div class="table-wrap"><table><thead><tr><th>URL</th></tr></thead>
             <tbody>{reached_rows}</tbody></table></div>
