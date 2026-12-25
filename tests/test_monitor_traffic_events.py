@@ -7,7 +7,7 @@ from urllib.parse import quote, quote_plus
 
 import pytest
 
-from wscan import request_logger, url_scope
+from wscan import output_masks, request_logger, url_scope
 from wscan.browser import BrowserManager, NetworkCapture
 from wscan.monitor import MonitorServer
 from wscan.request_logger import RequestLogger
@@ -201,3 +201,16 @@ def test_value_split_by_the_window_is_never_shown(edge, shrink):
         text = head + "n" * (window - len(head) - cut) + edge + "x" * 100
         shown = request_logger._redact_clipped(text, 2000)
         assert "dummy-u" not in shown and "dummy pa" not in shown and "dummyuser:d" not in shown, cut
+
+
+def test_configured_url_secret_is_masked_before_the_result_is_cut():
+    """手前が縮んで余白の切り落としや上限に掛かる位置でも、設定 URL の秘密は残らない。"""
+    secret = "dummy-configured-code-value"
+    head = '{"access_token": "' + "t" * 5000 + '", "note": "'
+    link = "https://app.test/?code=" + secret
+    window = 2000 + request_logger._CUT_MARGIN
+    with output_masks.scope({"login_url": link}):
+        # 伏せた後の長さが「余白を捨てる位置」に掛かるよう、置く位置をずらす
+        for filler in range(0, window - len(head) - len(link), 7):
+            text = head + "n" * filler + link + " " + "x" * window
+            assert secret[:12] not in request_logger._redact_clipped(text, 2000), filler

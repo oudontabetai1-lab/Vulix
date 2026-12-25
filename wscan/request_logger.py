@@ -457,6 +457,7 @@ def _redact_sent_headers(headers):
 def _redact_clipped(text, limit):
     """伏せてから limit 字へ切る。先に切ると閉じ引用符などが落ちて秘密の先頭が残る。
 
+    順序の条件は 1 つ: 結果を切る前に、すべての伏せ処理（登録値・キー名・設定 URL）を掛ける。
     キー名の正規表現は長さの 2 乗になり得るので、対象は先頭の limit＋余白 字まで。そこで原文を
     切った場合、分断されて規則に当たらない値は伏せた結果の末尾にしか残らないので、余白分を
     末尾から捨てる（手前が伏せられて縮んでも末尾からの距離は変わらない）。切れ目で閉じていない
@@ -466,10 +467,10 @@ def _redact_clipped(text, limit):
         return _redact_sent(text)
     text = url_scope.redact_secret_values(text, encoded_layers=2)
     window = limit + _CUT_MARGIN
-    safe = _redact_text(text[:window])
+    safe = output_masks.mask(_redact_text(text[:window]))
     if len(text) > window:
         safe = safe[:-_CUT_MARGIN]
-    safe = output_masks.clip(safe, limit)
+    safe = safe[:limit]
     return _RE_JSON_TAIL.sub(lambda m: m.group(1) + '"<redacted>', safe)
 
 
