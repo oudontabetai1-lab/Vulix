@@ -897,20 +897,26 @@ class PayloadGenerator:
         )
         return (prov, base, self.active_connection_id())
 
-    async def _check_connection_available(self) -> bool:
-        # 破損退避と役割の指定ミスは役割ごとの判定。接続単位のキャッシュより先に見て、
-        # キャッシュにも残さない（使える役割の結果で通さず、他の役割も落とさない）。
+    def _note_role_unavailable(self) -> str:
+        """現在の役割が使えない構成理由（corrupt/disabled/role_error）を note し種別を返す。"""
         if getattr(self.config_snapshot, "corrupt_blocked", False):
             reason = (self.config_snapshot.unusable_reasons or ("settings_corrupt",))[0]
             llm_gate.note(self, f"llm_corrupt_settings:{reason}")
             console.print(f"[yellow]{reason}[/yellow]")
-            return False
+            return "corrupt"
         role = self.current_role()
         if role and self.config_snapshot.is_role_disabled(role):
             llm_gate.note(self, f"llm_role_disabled:{role}")
-            return False
+            return "disabled"
         if role and (rerr := self.config_snapshot.role_error(role)):
             llm_gate.note(self, rerr)
+            return "role_error"
+        return ""
+
+    async def _check_connection_available(self) -> bool:
+        # 破損退避と役割の指定ミスは役割ごとの判定。接続単位のキャッシュより先に見て、
+        # キャッシュにも残さない（使える役割の結果で通さず、他の役割も落とさない）。
+        if self._note_role_unavailable():
             return False
         prov = self.provider
         conn_key = self._connection_cache_key()
@@ -1101,9 +1107,12 @@ class PayloadGenerator:
         defaults = self.default_payloads.get(check_type, [])
 
         with self.use_role("payload"):
-            llm_available = self.provider != "none" and await self._check_llm_available()
+            block_kind = self._note_role_unavailable()
+            llm_available = (not block_kind) and self.provider != "none" and await self._check_llm_available()
         if not llm_available:
-            status = "unavailable"
+            # 利用者が無効化した役割は完了扱い（unavailable）、壊れた接続参照・破損退避は
+            # 直した後の --resume で回収できる状態（denied）にする。
+            status = "denied" if block_kind in ("role_error", "corrupt") else "unavailable"
             _baseline_completion_status.set(status)
         if llm_available:
             template = self.prompt_templates.get(check_type, "")

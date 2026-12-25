@@ -52,13 +52,18 @@ def _prompt_injection_signals(prompt) -> list[str]:
     return sorted({signal["pattern"] for signal in signals})
 
 # denied は送信境界の拒否、budget は予算・レート。どちらも可用性を倒さず、単位は未完のまま残す。
+# context_exceeded は確認済み context_window 超過による送信抑止（同じ入力では再試行しても
+# 同じ結果になるため --resume で永久未完にせず完了扱いとし、理由を wave_errors へ残す）。
 CompletionStatus = Literal[
-    "ok", "empty", "unavailable", "transient", "permanent", "blocked", "denied", "budget"
+    "ok", "empty", "unavailable", "transient", "permanent", "blocked", "denied", "budget",
+    "context_exceeded",
 ]
 
 
 # 次の候補へ切り替える失敗。ok/empty/blocked（内容の安全判定・分類不能）は切り替えない。
-SWITCHABLE_STATUSES = frozenset({"transient", "permanent", "unavailable", "denied", "budget"})
+SWITCHABLE_STATUSES = frozenset({
+    "transient", "permanent", "unavailable", "denied", "budget", "context_exceeded",
+})
 # 切り替え先で記録する (元の接続 ID, 理由の種別)。
 _fallback_trace: ContextVar[tuple[str, str] | None] = ContextVar("wscan_llm_fallback_trace", default=None)
 # 語の一致だけでは拒否にしない（"unknown field content_filter" のような無関係な 400 を除く）。
@@ -399,7 +404,12 @@ def _retry_after_seconds(response: Any, cap: float = 8.0) -> float | None:
 _REASONING_MODEL_RE = re.compile(r"^(?:o1|o3|o4|gpt-5)(?:$|[-_./])", re.I)
 _UNSUPPORTED_PARAM_HINT = re.compile(
     r"unsupported|unrecognized|not[_ ]supported|unknown (?:name|field|parameter|argument)"
-    r"|does not support|only the default|invalid (?:option|parameter)|extra inputs are not permitted",
+    r"|does not support|only the default|invalid (?:option|parameter)|extra inputs are not permitted"
+    r"|deprecated",
+    re.I,
+)
+_TOO_LARGE_HINT = re.compile(
+    r"too\s+large|exceeds?\s+(?:the\s+)?max|maximum\s+is|must\s+be\s+(?:at\s+most|<=|less)",
     re.I,
 )
 _KNOWN_DROPPABLE_PARAMS = ("reasoning_effort", "temperature", "max_tokens", "max_completion_tokens")
@@ -410,12 +420,23 @@ def is_reasoning_model(model: str) -> bool:
     return bool(_REASONING_MODEL_RE.match(str(model or "").strip()))
 
 
+def is_official_openai_base(base_url: str) -> bool:
+    """送信先が公式 OpenAI API か（純粋）。互換サーバーではモデル名だけでパラメータ名を変えない。"""
+    return str(base_url or "").strip().rstrip("/") == llm_endpoint.DEFAULT_OPENAI_BASE
+
+
 def detect_unsupported_param_400(
     status_code: Any,
     body: Any,
     sent_params: set[str] | frozenset[str],
+    *,
+    provider: str = "openai",
 ) -> tuple[str, str] | None:
-    """HTTP 400 の応答が送信済みパラメータの非対応を明示しているときだけ ``(action, param)`` を返す（純粋）。"""
+    """HTTP 400 の応答が送信済みパラメータの非対応を明示しているときだけ ``(action, param)`` を返す（純粋）。
+
+    出力上限（``max_tokens`` / ``max_completion_tokens``）は外さず、OpenAI 系での相互付け替えのみ許可し、
+    ``too large`` 系の値超過エラーは付け替えも外しもしない。
+    """
     if status_code != 400 or not sent_params or is_content_refusal(400, body):
         return None
     raw = str(body or "")
@@ -437,8 +458,14 @@ def detect_unsupported_param_400(
     )
     if not matched:
         return None
-    if matched == "max_tokens" and "max_completion_tokens" in msg:
-        return ("swap_max_completion_tokens", "max_tokens")
+    if matched in ("max_tokens", "max_completion_tokens"):
+        if _TOO_LARGE_HINT.search(msg) or provider not in ("openai", ""):
+            return None
+        return (
+            ("swap_max_completion_tokens", "max_tokens")
+            if matched == "max_tokens"
+            else ("swap_max_tokens", "max_completion_tokens")
+        )
     return ("drop", matched)
 
 
@@ -468,22 +495,26 @@ def build_provider_payload(
     stream: bool = False,
     include_max_output: bool = True,
     dropped: frozenset[str] | set[str] = frozenset(),
-    use_max_completion_tokens: bool = False,
+    use_max_completion_tokens: bool | None = None,
+    is_official_openai: bool = False,
 ) -> tuple[dict[str, Any], set[str]]:
     """provider ごとの要求本文と送信したパラメータ集合を組み立てる（純粋）。
 
     未指定のパラメータは付けず、非対応 provider には reasoning_effort を一切送らない。
+    モデル名だけで ``max_completion_tokens`` に切り替えるのは公式 OpenAI 宛てのみ。
     """
     sent: set[str] = set()
     if provider == "openai":
         body: dict[str, Any] = {"model": model, "messages": [{"role": "user", "content": prompt}]}
         use_re = bool(reasoning_effort) and "reasoning_effort" not in dropped
-        use_mct = use_max_completion_tokens or is_reasoning_model(model) or use_re
+        if use_max_completion_tokens is not None:
+            use_mct = bool(use_max_completion_tokens)
+        else:
+            use_mct = bool(is_official_openai and (is_reasoning_model(model) or use_re))
         if include_max_output and max_output is not None:
             mkey = "max_completion_tokens" if use_mct else "max_tokens"
-            if mkey not in dropped:
-                body[mkey] = max_output
-                sent.add(mkey)
+            body[mkey] = max_output
+            sent.add(mkey)
         if temperature is not None and "temperature" not in dropped:
             body["temperature"] = temperature
             sent.add("temperature")
@@ -507,7 +538,7 @@ def build_provider_payload(
     if provider == "gemini":
         body = {"contents": [{"parts": [{"text": prompt}]}]}
         gen_cfg: dict[str, Any] = {}
-        if include_max_output and max_output is not None and "max_tokens" not in dropped:
+        if include_max_output and max_output is not None:
             gen_cfg["maxOutputTokens"] = max_output
             sent.add("max_tokens")
         if temperature is not None and "temperature" not in dropped:
@@ -521,7 +552,7 @@ def build_provider_payload(
     if temperature is not None and "temperature" not in dropped:
         opts["temperature"] = temperature
         sent.add("temperature")
-    if include_max_output and max_output is not None and "max_tokens" not in dropped:
+    if include_max_output and max_output is not None:
         opts["num_predict"] = max_output
         sent.add("max_tokens")
     body = {"model": model, "prompt": prompt, "stream": bool(stream)}
@@ -569,8 +600,9 @@ async def run_stream_attempts(
         return None, None, 0, call, cw_reason
     max_retries = max(0, int(call.max_retries))
     dropped: set[str] = set()
-    use_mct = False
-    param_retried = False
+    use_mct: bool | None = None
+    token_swapped = False
+    param_dropped = False
     attempt = 0
     raw = None
     bound = None
@@ -586,19 +618,27 @@ async def run_stream_attempts(
         if bound.denied or bound.redirect_status:
             break
         received_body = bool(getattr(owner, "_last_call_received_body", False))
-        if not received_body and not param_retried and bad == 400:
+        if not received_body and bad == 400:
             sent_params = getattr(owner, "_last_call_sent_params", frozenset())
             bad_body = getattr(owner, "_last_call_bad_body", "")
-            drop_action = detect_unsupported_param_400(400, bad_body, sent_params)
+            drop_action = detect_unsupported_param_400(400, bad_body, sent_params, provider=provider)
             if drop_action is not None:
-                param_retried = True
                 act, pname = drop_action
-                if act == "swap_max_completion_tokens":
+                if act == "swap_max_completion_tokens" and not token_swapped:
+                    token_swapped = True
                     use_mct = True
-                else:
+                    llm_gate.note(pg, f"llm_param_swapped:{pname}:{role or provider}")
+                    continue
+                if act == "swap_max_tokens" and not token_swapped:
+                    token_swapped = True
+                    use_mct = False
+                    llm_gate.note(pg, f"llm_param_swapped:{pname}:{role or provider}")
+                    continue
+                if act == "drop" and not param_dropped:
+                    param_dropped = True
                     dropped.add(pname)
-                llm_gate.note(pg, f"llm_param_dropped:{pname}:{role or provider}")
-                continue
+                    llm_gate.note(pg, f"llm_param_dropped:{pname}:{role or provider}")
+                    continue
         if not received_body and bad in (429, 529) and attempt < max_retries:
             ra = getattr(owner, "_last_call_retry_after", None)
             if ra is None and bound.response is not None:
@@ -870,7 +910,8 @@ async def _complete_once(
         return None, "unavailable", "unavailable"
     eff_max_tokens = call.max_output
     if cw_reason := check_context_window(call, prompt):
-        return None, "denied", cw_reason
+        llm_gate.note(pg, f"llm_denied:{cw_reason}:{_role or provider}")
+        return None, "context_exceeded", cw_reason
 
     api_key = None
     anthropic_client = None
@@ -946,8 +987,9 @@ async def _complete_once(
         return text, status, bound.denied if status == "denied" else status
 
     dropped_params: set[str] = set()
-    use_mct = False
-    param_retried = False
+    use_mct: bool | None = None
+    token_swapped = False
+    param_dropped = False
     attempt = 0
     while attempt <= max_retries:
         retry_after = None
@@ -992,6 +1034,7 @@ async def _complete_once(
                             max_output=eff_max_tokens, temperature=call.temperature,
                             reasoning_effort=call.reasoning_effort, stream=False,
                             dropped=dropped_params, use_max_completion_tokens=use_mct,
+                            is_official_openai=is_official_openai_base(getattr(pg, "openai_base_url", "")),
                         )
                         if provider == "openai":
                             _u = llm_endpoint.chat_completions_url(pg.openai_base_url)
@@ -1049,24 +1092,35 @@ async def _complete_once(
             failure = bound.redirect_status
         record_runtime_auth_error(call, err_status)
 
-        # 送信パラメータが原因の 400 は、そのパラメータを外して 1 回だけ送り直す。
-        if not param_retried and err_status == 400:
-            drop_action = detect_unsupported_param_400(400, err_body, sent_params)
+        # 送信パラメータが原因の 400 は、出力上限付け替え 1 回 + 非対応パラメータ外し 1 回まで送り直す。
+        if err_status == 400:
+            drop_action = detect_unsupported_param_400(400, err_body, sent_params, provider=provider)
             if drop_action is not None:
-                param_retried = True
                 act, pname = drop_action
-                if act == "swap_max_completion_tokens":
+                if act == "swap_max_completion_tokens" and not token_swapped:
+                    token_swapped = True
                     use_mct = True
-                else:
+                    llm_gate.note(pg, f"llm_param_swapped:{pname}:{_role or provider}")
+                    continue
+                if act == "swap_max_tokens" and not token_swapped:
+                    token_swapped = True
+                    use_mct = False
+                    llm_gate.note(pg, f"llm_param_swapped:{pname}:{_role or provider}")
+                    continue
+                if act == "drop" and not param_dropped:
+                    param_dropped = True
                     dropped_params.add(pname)
-                llm_gate.note(pg, f"llm_param_dropped:{pname}:{_role or provider}")
-                if pname == "reasoning_effort" and call.is_saved:
-                    from . import llm_cache
-                    llm_cache.update_model_capabilities(
-                        call.conn_id, call.conn_revision, _model,
-                        {"reasoning_effort": {"state": "unsupported", "source": "provider_response"}},
-                    )
-                continue
+                    llm_gate.note(pg, f"llm_param_dropped:{pname}:{_role or provider}")
+                    if pname == "reasoning_effort":
+                        try:
+                            from . import llm_cache
+                            llm_cache.update_model_capabilities(
+                                call.conn_id, call.conn_revision, _model,
+                                {"reasoning_effort": {"state": "unsupported", "source": "provider_response"}},
+                            )
+                        except Exception:
+                            pass
+                    continue
 
         retryable = is_retryable(failure)
         if attempt >= max_retries or not retryable:

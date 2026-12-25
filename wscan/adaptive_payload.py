@@ -451,6 +451,8 @@ class AdaptivePayloadEngine:
     _last_call_bad_body = llm_client.CallLocal("")
     _last_call_retry_after = llm_client.CallLocal(None)
     _last_call_sent_params = llm_client.CallLocal(frozenset())
+    _stream_dropped = llm_client.CallLocal(frozenset())
+    _stream_use_mct = llm_client.CallLocal(None)
 
     def __init__(self, payload_gen: "PayloadGenerator"):
         self.pg = payload_gen
@@ -721,7 +723,8 @@ class AdaptivePayloadEngine:
                 purpose="mutate_payload", role="adaptive", max_tokens=1000, invoke=_invoke,
             )
             if _cw_err:
-                return None, "denied", _cw_err
+                llm_gate.note(self.pg, f"llm_denied:{_cw_err}:adaptive")
+                return None, "context_exceeded", _cw_err
             _adaptive_timeout = getattr(self.pg, "llm_stream_timeout_seconds", 90.0)
             try:
                 _adaptive_timeout = float(_adaptive_timeout)
@@ -871,7 +874,8 @@ class AdaptivePayloadEngine:
             max_output=call.max_output, temperature=call.temperature,
             reasoning_effort=call.reasoning_effort, stream=use_stream,
             dropped=getattr(self, "_stream_dropped", frozenset()),
-            use_max_completion_tokens=bool(getattr(self, "_stream_use_mct", False)),
+            use_max_completion_tokens=getattr(self, "_stream_use_mct", None),
+            is_official_openai=llm_client.is_official_openai_base(self.pg.openai_base_url),
         )
         self._last_call_sent_params = sent_params
 

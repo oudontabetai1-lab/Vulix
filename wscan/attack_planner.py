@@ -426,6 +426,8 @@ Consider stored / second-order attacks carefully:
     _last_call_bad_body = llm_client.CallLocal("")
     _last_call_retry_after = llm_client.CallLocal(None)
     _last_call_sent_params = llm_client.CallLocal(frozenset())
+    _stream_dropped = llm_client.CallLocal(frozenset())
+    _stream_use_mct = llm_client.CallLocal(None)
 
     def __init__(
         self,
@@ -461,8 +463,11 @@ Consider stored / second-order attacks carefully:
         from contextlib import nullcontext
         _use_role = getattr(self.payload_gen, "use_role", None)
         with (_use_role("planner") if callable(_use_role) else nullcontext()):
+            _note_unavail = getattr(self.payload_gen, "_note_role_unavailable", None)
+            _block_kind = _note_unavail() if callable(_note_unavail) else ""
             _can_plan = (
-                self.payload_gen.provider != "none"
+                not _block_kind
+                and self.payload_gen.provider != "none"
                 and await self.payload_gen._check_llm_available()
             )
         if _can_plan:
@@ -683,7 +688,8 @@ Consider stored / second-order attacks carefully:
                 purpose="attack_planner", role="planner", max_tokens=2000, invoke=_invoke,
             )
             if _cw_err:
-                return None, "denied", _cw_err
+                llm_gate.note(self.payload_gen, f"llm_denied:{_cw_err}:planner")
+                return None, "context_exceeded", _cw_err
             # LLM 呼び出し観測性。planner は complete_text 非経由の自前実装なので個別記録する。
             # timeout_seconds は設定された実効 stream timeout（llm_stream_timeout_seconds）。
             _planner_timeout = getattr(self.payload_gen, "llm_stream_timeout_seconds", 90.0)
@@ -894,7 +900,8 @@ Consider stored / second-order attacks carefully:
             max_output=call.max_output, temperature=call.temperature,
             reasoning_effort=call.reasoning_effort, stream=use_stream,
             dropped=getattr(self, "_stream_dropped", frozenset()),
-            use_max_completion_tokens=bool(getattr(self, "_stream_use_mct", False)),
+            use_max_completion_tokens=getattr(self, "_stream_use_mct", None),
+            is_official_openai=llm_client.is_official_openai_base(self.payload_gen.openai_base_url),
         )
         self._last_call_sent_params = sent_params
 
