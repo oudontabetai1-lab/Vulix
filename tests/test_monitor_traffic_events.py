@@ -272,6 +272,13 @@ def _outputs(tmp_path, body):
     '<textarea name=\\"password\\">dummy-hidden-1<\\/textarea> visible-neighbor',
     "<textarea name=\\'password\\'>dummy-hidden-1</textarea> visible-neighbor",
     '{"ok":"visible-neighbor","html":"<input value=\\"dummy-hidden-1\\" data-x=\\"' + "a" * 8000 + '\\" name=\\"password\\">"}',
+    # JSON 文字列内で \n / \r / \t で折り返された HTML の textarea・input
+    json.dumps({"html": '<textarea\nname="password">dummy-hidden-1</textarea>', "ok": "visible-neighbor"}),
+    json.dumps({"html": '<textarea\tname="password">dummy-hidden-1</textarea>', "ok": "visible-neighbor"}),
+    json.dumps({"html": '<textarea rows="2"\r\nname="password"\n>dummy-hidden-1</textarea>', "ok": "visible-neighbor"}),
+    json.dumps({"html": '<input\nvalue="dummy-hidden-1" name="password">', "ok": "visible-neighbor"}),
+    json.dumps({"html": '<input value="dummy-hidden-1"\nname="password">', "ok": "visible-neighbor"}),
+    json.dumps({"html": '<input " value="dummy-hidden-1" name="password">', "ok": "visible-neighbor"}),
     # 256 字を超えるキー（値、入れ子、切り詰めで閉じ引用符が欠けた値）
     '{"password' + "x" * 300 + '":"dummy-hidden-1","note":"visible-neighbor"}',
     '{"' + "x" * 300 + 'password":"dummy-hidden-1","note":"visible-neighbor"}',
@@ -291,6 +298,8 @@ def test_values_written_apart_from_their_key_are_redacted(tmp_path, body):
     '<textarea name="comment">visible-neighbor</textarea>',
     json.dumps({"html": '<textarea name="comment">visible-neighbor</textarea>', "ok": "keep"}),
     json.dumps({"html": '<input type="text" name="comment" value="visible-neighbor">', "ok": "keep"}),
+    json.dumps({"html": '<textarea\nname="comment">visible-neighbor</textarea>', "ok": "keep"}),
+    json.dumps({"html": '<input\ttype="text"\nname="comment" value="visible-neighbor">', "ok": "keep"}),
 ])
 def test_ordinary_bodies_are_left_alone(tmp_path, body):
     for output in _outputs(tmp_path, body):
@@ -325,6 +334,7 @@ def test_registered_values_in_json_escaped_forms(tmp_path, secret, written):
     ("<input ", ""), ('<input a="', ""), ('<input a=\\"', ""), ('"token":{', ""), ('"token', ""),
     ("<textarea name=password ", ""), ("<textarea name=password>", ""),
     ('<textarea name=\\"password\\" ', ""), ('<textarea name=\\"comment\\" data-x=\\"', ""),
+    ('<textarea\\nname=\\"comment\\"\\t', ""), ('<input\\n\\r\\t', ""),
     ("token", ""), ('"token":"', ""), ('"' + "token" * 2000, ""),
 ])
 def test_structured_rules_stay_linear(unit, tail):

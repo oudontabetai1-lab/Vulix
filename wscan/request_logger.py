@@ -447,15 +447,15 @@ def _redact_multipart(text: str) -> str:
     return "".join(pieces)
 
 
-# HTML の input・textarea の属性を 1 つずつ読む。引用符の中は ``>`` を含んでよい（JSON 等の ``\"`` も含む）。
-_RE_INPUT_TAG = re.compile(r"(?i)<(input|textarea)(?=[\s/>])")
+# HTML の input・textarea の属性を 1 つずつ読む。引用符の中は ``>`` を含んでよい（JSON 等の ``\"``・``\n`` も含む）。
+_RE_INPUT_TAG = re.compile(r"(?i)<(input|textarea)(?=[\s/>]|\\[nrt])")
 _RE_TEXTAREA_END = re.compile(r"(?i)<\\?/textarea(?=[\s\\/>])")
 _RE_ATTRIBUTE = re.compile(
-    r"""[\s/"']*+([^\s=<>/"']++)(?:\s*+=\s*+("""
+    r"""(?:[\s/"']|\\[nrt])*+((?:[^\s=<>/"'\\]++|\\(?![nrt]))++)(?:(?:\s|\\[nrt])*+=(?:\s|\\[nrt])*+("""
     r"""\\"(?:[^"\\]++|\\[^"])*+(?:\\")?|"""
     r"""\\'(?:[^'\\]++|\\[^'])*+(?:\\')?|"""
     r""""[^"]*+"?|'[^']*+'?|[^\s<>"']++))?""")
-_RE_TAG_END = re.compile(r"""[\s/"']*+>""")
+_RE_TAG_END = re.compile(r"""(?:[\s/"']|\\[nrt])*+>""")
 # 読む総量の上限（本文の長さの倍数）。普通の HTML は 1 回ずつしか読まない
 _TAG_SCAN_FACTOR = 4
 
