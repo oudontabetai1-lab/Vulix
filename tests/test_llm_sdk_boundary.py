@@ -51,6 +51,26 @@ def test_refused_sdk_call_sends_nothing_and_is_not_retried(monkeypatch, provider
     assert sent == [] and checks == [1]
 
 
+@pytest.mark.parametrize("provider", ["openai", "ollama", "claude"])
+def test_sdk_model_retries_429_and_keeps_its_destination(monkeypatch, provider):
+    """``_run_exploration`` と Agent が呼ぶ ``ainvoke`` そのもの。env は構築後に変えても効かない。"""
+    import httpx
+    from browser_use.llm.messages import UserMessage
+
+    replies = [httpx.Response(429, headers={"Retry-After": "0"}, json={"error": "busy"})]
+    original = recorder._reply
+    monkeypatch.setattr(recorder, "_reply",
+                        lambda request: replies.pop() if replies else original(request))
+    with recorder.recording() as sent:
+        llm = _build_llm(provider, "m", recorder.OLLAMA_URL, base_url=recorder.OPENAI_BASE,
+                         max_retries=1, **recorder._POLICY)
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:2")
+        monkeypatch.setenv("OLLAMA_API_KEY", "sk-added-later")
+        result = asyncio.run(llm.ainvoke([UserMessage(content="hello")]))
+    assert result.completion == '["x"]'
+    assert len(sent) == 2 and sent[0]["url"] == sent[1]["url"] and "127.0.0.1:2" not in sent[0]["url"]
+
+
 # 新しいプロセスで Agent を 1 ステップ動かし、ループバック以外へ向かう接続を数える。
 _SELF_SEND_PROBE = """
 import asyncio, atexit, json, socket

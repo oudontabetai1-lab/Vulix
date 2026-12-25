@@ -1,6 +1,6 @@
 """LLM とその付随通信（検索・取得）の送信境界。
 
-呼び出し側は接続を :func:`register` し、試行ごとに :func:`bind` してから送る。HTTP クライアントは
+呼び出し側は接続（:class:`ConnectionSpec`）を試行ごとに :func:`bind_spec` してから送る。HTTP クライアントは
 :func:`async_client` / :func:`sync_client` で作り、付いている httpx の event hook が送信の直前に
 宛先・操作・送信ポリシー・認証ヘッダ・TLS を確かめる。bind の無い送信は拒否する。
 
@@ -12,11 +12,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import hmac
+import inspect
 import ipaddress
+import itertools
 import os
 import re
 import socket
-import threading
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -40,9 +42,9 @@ INFERENCE: dict[str, str] = {
     "claude": "POST /v1/messages",
     "gemini": GEMINI_GENERATE,
 }
-_GEMINI_PATH = re.compile(r"/v1beta/models/[A-Za-z0-9._-]{1,128}:generateContent")
+# モデル名の "." と ".." は許さない。
+_GEMINI_PATH = re.compile(r"/v1beta/models/(?!\.{1,2}:)[A-Za-z0-9._-]{1,128}:generateContent")
 GEMINI_BASE = "https://generativelanguage.googleapis.com"
-ANTHROPIC_BASE = "https://api.anthropic.com"
 WEB_SEARCH_URL = "https://html.duckduckgo.com/html/"
 _AUTH_HEADERS = ("authorization", "x-api-key", "x-goog-api-key")
 
@@ -81,7 +83,7 @@ class ConnectionSpec:
 class Bind:
     """1 回の試行。拒否や転送はここに残る。"""
 
-    spec: ConnectionSpec | None
+    spec: ConnectionSpec  # この試行の間だけ持つ（実行時秘密をプロセス全体の表に残さない）
     role: str
     purpose: str
     operation: str
@@ -89,30 +91,18 @@ class Bind:
     estimate: int | None = None  # 予算の予約に使う（予約は未実装）
     denied: str = ""
     redirect_status: int | None = None
+    sent: bool = False  # 検査を通った要求があるか
+    response: httpx.Response | None = None  # その応答（無ければ通信の失敗）
 
 
-_lock = threading.Lock()
-_specs: dict[tuple[str, int], ConnectionSpec] = {}  # 非シリアライズの実行時秘密表
-_revision = 0
 _current: ContextVar[Bind | None] = ContextVar("wscan_llm_bind", default=None)
 
 
-def register(spec: ConnectionSpec) -> int:
-    """接続を表へ載せて revision を返す。同じ内容なら同じ番号、変われば新しい番号。"""
-    global _revision
-    with _lock:
-        for (cid, revision), known in _specs.items():
-            if cid == spec.connection_id and known == spec:
-                return revision
-        _revision += 1
-        _specs[(spec.connection_id, _revision)] = spec
-        return _revision
-
-
 @contextmanager
-def bind(connection_id: str, revision: int, *, role: str, purpose: str, operation: str,
-         policy: llm_privacy.LLMPrivacyPolicy, estimate: int | None = None):
-    bound = Bind(_specs.get((connection_id, revision)), role, purpose, operation, policy, estimate)
+def bind_spec(spec: ConnectionSpec, *, purpose: str, operation: str,
+              policy: llm_privacy.LLMPrivacyPolicy, role: str = ""):
+    """``spec`` で 1 試行を bind する。"""
+    bound = Bind(spec, role, purpose, operation, policy)
     token = _current.set(bound)
     try:
         yield bound
@@ -138,14 +128,15 @@ def spec_for(provider: str, *, connection_id: str = "default", openai_base_url: 
     provider = "claude" if provider == "anthropic" else llm_endpoint.canonical_provider(provider)
     secrets: list[str | None] = []
     if provider == "openai":
-        base = openai_base_url or llm_endpoint.DEFAULT_OPENAI_BASE
+        # 送信側の chat_completions_url / models_url と同じ解決（空なら env、前後の空白を除く）。
+        base = llm_endpoint.resolve_base_url(openai_base_url)
         secrets = [api_key]
     elif provider == "ollama":
         base = ollama_url or "http://localhost:11434"
         secrets = [os.environ.get("OLLAMA_API_KEY")]  # ollama ライブラリが自分で付ける
     elif provider == "claude":
         # SDK と同じく ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN を読む。
-        base = os.environ.get("ANTHROPIC_BASE_URL") or ANTHROPIC_BASE
+        base = llm_endpoint.anthropic_base_url()
         secrets = [api_key or os.environ.get("ANTHROPIC_API_KEY"),
                    os.environ.get("ANTHROPIC_AUTH_TOKEN")]
     elif provider == "gemini":
@@ -175,14 +166,6 @@ def spec_for_pg(pg: Any, provider: str | None = None) -> ConnectionSpec:
         ollama_url=str(getattr(pg, "ollama_url", "") or ""),
         api_key=getattr(pg, "openai_api_key", None) if provider == "openai" else None,
     )
-
-
-@contextmanager
-def bind_spec(spec: ConnectionSpec, *, purpose: str, operation: str,
-              policy: llm_privacy.LLMPrivacyPolicy, role: str = ""):
-    with bind(spec.connection_id, register(spec), role=role, purpose=purpose,
-              operation=operation, policy=policy) as bound:
-        yield bound
 
 
 @contextmanager
@@ -340,13 +323,12 @@ def _policy_endpoint(spec: ConnectionSpec, op: str, url: str) -> str:
 
 
 def check_request(bound: Bind | None, method: str, url: str, headers, *, verify: Any = True,
-                  timeout: dict | None = None, resolved: tuple[str, ...] = ()) -> str:
+                  timeout: dict | None = None, resolved: tuple[str, ...] = (),
+                  written_url: str = "") -> str:
     """送ってよければ空文字、拒否なら理由コードを返す（純粋）。"""
     if bound is None:
         return "unbound"
     spec = bound.spec
-    if spec is None:
-        return "unknown_connection"
     if spec.provider == "web_tools":
         op = f"{method} {url}"
         if op != f"POST {WEB_SEARCH_URL}":
@@ -355,7 +337,9 @@ def check_request(bound: Bind | None, method: str, url: str, headers, *, verify:
                 return "operation_not_allowed"
         policy_url = url
     else:
-        if spec.saved and unsafe_url(spec.base_url):
+        # written_url は httpx が ".." を解決する前の文字列。query（API キー）は見ない。
+        if spec.saved and (unsafe_url(spec.base_url)
+                           or any(unsafe_url(u.split("?")[0]) for u in (url, written_url))):
             return "unsafe_url"
         op, reason = match_operation(spec, method, url)
         if reason:
@@ -385,7 +369,8 @@ def check_request(bound: Bind | None, method: str, url: str, headers, *, verify:
         return "auth_header_mismatch"
     if (verify is not False) != spec.tls_verify:
         return "tls_mismatch"
-    if spec.timeout is not None and any(v != spec.timeout for v in (timeout or {None: None}).values()):
+    if spec.timeout is not None and any(  # 接続の timeout は上限
+            v is None or v > spec.timeout for v in (timeout or {None: None}).values()):
         return "timeout_mismatch"
     return _reserve(bound)
 
@@ -402,23 +387,27 @@ def _enforce(request: httpx.Request, verify: Any, resolved: tuple[str, ...] = ()
     bound = _current.get()
     reason = check_request(
         bound, request.method, str(request.url), request.headers,
-        verify=verify, timeout=request.extensions.get("timeout"), resolved=resolved)
+        verify=verify, timeout=request.extensions.get("timeout"), resolved=resolved,
+        written_url=request.extensions.get("wscan_url", ""))
     if reason:
         if bound is not None:
             bound.denied = reason
         raise LLMDenied(reason)
+    bound.sent, bound.response = True, None
 
 
-def _refuse_redirect(response: httpx.Response) -> None:
+def _on_response(response: httpx.Response) -> None:
+    bound = _current.get()
+    if bound is not None:
+        bound.response = response
     if response.has_redirect_location:
-        bound = _current.get()
         if bound is not None:
             bound.redirect_status = response.status_code
         raise LLMRedirect(response.status_code)
 
 
 def sync_event_hooks(verify: Any = True) -> dict:
-    return {"request": [lambda request: _enforce(request, verify)], "response": [_refuse_redirect]}
+    return {"request": [lambda request: _enforce(request, verify)], "response": [_on_response]}
 
 
 def async_event_hooks(verify: Any = True) -> dict:
@@ -426,7 +415,7 @@ def async_event_hooks(verify: Any = True) -> dict:
         bound = _current.get()
         resolved: tuple[str, ...] = ()
         # 取得先のホスト名は全解決結果を見る。解決できなければ送らない。
-        if (bound is not None and bound.spec is not None and bound.spec.provider == "web_tools"
+        if (bound is not None and bound.spec.provider == "web_tools"
                 and request.method == "GET" and classify_ip(request.url.host) == "invalid"):
             try:
                 infos = await asyncio.get_running_loop().getaddrinfo(
@@ -437,60 +426,65 @@ def async_event_hooks(verify: Any = True) -> dict:
         _enforce(request, verify, resolved)
 
     async def on_response(response: httpx.Response) -> None:
-        _refuse_redirect(response)
+        _on_response(response)
 
     return {"request": [on_request], "response": [on_response]}
+
+
+def _keep_written_url(client):
+    """httpx が ".." などを解決する前の URL 文字列を要求に残す（保存接続の検査用）。"""
+    build = getattr(client, "build_request", None)
+    if build is None:  # httpx の代役は要求を組み立てない
+        return client
+
+    def build_request(method, url, *args, **kwargs):
+        request = build(method, url, *args, **kwargs)
+        request.extensions["wscan_url"] = str(url)
+        return request
+
+    client.build_request = build_request
+    return client
 
 
 def sync_client(cls=None, **kwargs):
     client = (cls or httpx.Client)(**kwargs)
     client.event_hooks = sync_event_hooks(kwargs.get("verify", True))
-    return client
+    return _keep_written_url(client)
 
 
 def async_client(cls=None, **kwargs):
     client = (cls or httpx.AsyncClient)(**kwargs)
     client.event_hooks = async_event_hooks(kwargs.get("verify", True))
-    return client
+    return _keep_written_url(client)
 
 
 class ClientRegistry:
-    """SDK クライアントを ``(接続, revision, provider, kind)`` ごとに持つ。
+    """SDK クライアントを接続の内容（:class:`ConnectionSpec`）ごとに持つ。
 
-    同じ接続の revision が変われば古い方を閉じる。残りは ``aclose`` で閉じる。
-    接続の切り替えは呼び出しごとなので、切り替えでは閉じない（並行中の呼び出しが使っている）。
+    鍵や宛先が変われば別のクライアントになる。並行中の呼び出しが使っているので途中では閉じず、
+    ``aclose`` でまとめて閉じる。
     """
 
     def __init__(self) -> None:
-        self._clients: dict[tuple[str, int, str, str], Any] = {}
-        self._retired: list[Any] = []
+        self._clients: dict[tuple[ConnectionSpec, str], Any] = {}
 
-    def get(self, connection_id: str, revision: int, provider: str, kind: str, make):
-        key = (connection_id, revision, provider, kind)
-        if key not in self._clients:
-            for old in [k for k in self._clients if (k[0], k[2], k[3]) == (connection_id, provider, kind)]:
-                self._retire(self._clients.pop(old))
-            self._clients[key] = make()
-        return self._clients[key]
-
-    def _retire(self, client: Any) -> None:
-        if asyncio.iscoroutinefunction(getattr(client, "close", None)):
-            try:
-                asyncio.get_running_loop().create_task(client.close())
-                return
-            except RuntimeError:
-                pass
-        self._retired.append(client)
+    def get(self, spec: ConnectionSpec, kind: str, make):
+        if (spec, kind) not in self._clients:
+            self._clients[(spec, kind)] = make()
+        return self._clients[(spec, kind)]
 
     async def aclose(self) -> None:
-        clients = [*self._retired, *self._clients.values()]
-        self._retired, self._clients = [], {}
+        clients, self._clients = list(self._clients.values()), {}
         for client in clients:
-            close = getattr(client, "close", None)
-            if callable(close):
+            close = getattr(client, "aclose", None) or getattr(client, "close", None)
+            if not callable(close):
+                continue
+            try:
                 result = close()
-                if asyncio.iscoroutine(result):
+                if inspect.isawaitable(result):
                     await result
+            except Exception:  # 1 つの失敗（別の event loop で作った等）で残りを閉じ損ねない
+                pass
 
 
 # ── 観測 ────────────────────────────────────────────────────────────────
@@ -503,11 +497,26 @@ def note(pg: Any, entry: str) -> None:
         wave_errors.append(entry)
 
 
+def _retry_delay(bound: Bind, exc: Exception, attempt: int) -> float | None:
+    """一時的な失敗なら次の試行までの秒数、再試行しないなら None。分類は ``llm_client`` と同じ。"""
+    from . import llm_client  # llm_client はこのモジュールを読むので、呼ぶときに読む
+
+    if bound.denied or bound.redirect_status or not bound.sent:
+        return None
+    # 応答があれば HTTP の状態で、無ければ例外で判定する（SDK は読み取りの失敗も 502 にする）。
+    if not llm_client.is_retryable(exc if bound.response is None else bound.response.status_code):
+        return None
+    after = llm_client._retry_after_seconds(bound.response)
+    return llm_client.backoff_seconds(attempt) if after is None else after
+
+
 def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
-                policy: llm_privacy.LLMPrivacyPolicy) -> Any:
+                policy: llm_privacy.LLMPrivacyPolicy, max_retries: int = 0) -> Any:
     """browser-use のモデルの呼び出しを bind の中で行う。
 
-    一度拒否されたら、以後は SDK を呼ばずに同じ :class:`LLMDenied` を返す。
+    ``ainvoke`` / ``invoke`` は一時的な失敗を ``max_retries`` 回まで試し直す（試行ごとに bind する）。
+    逐次の呼び出しは試し直さない。一度拒否されたら、以後は SDK を呼ばずに同じ
+    :class:`LLMDenied` を返す。
     """
     operation = "POST /api/chat" if spec.provider == "ollama" else INFERENCE[spec.provider]
     state = {"denied": ""}
@@ -523,12 +532,18 @@ def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
 
     def _wrap_async(original):
         async def call(*args, **kwargs):
-            _check()
-            with _bind() as bound:
-                try:
-                    return await original(*args, **kwargs)
-                finally:
-                    _check(bound)
+            for attempt in itertools.count():
+                _check()
+                with _bind() as bound:
+                    try:
+                        return await original(*args, **kwargs)
+                    except Exception as exc:
+                        delay = _retry_delay(bound, exc, attempt) if attempt < max_retries else None
+                        if delay is None:
+                            raise
+                    finally:
+                        _check(bound)
+                await asyncio.sleep(delay)
         return call
 
     def _wrap_stream(original):
@@ -544,16 +559,32 @@ def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
 
     def _wrap_sync(original):
         def call(*args, **kwargs):
+            for attempt in itertools.count():
+                _check()
+                with _bind() as bound:
+                    try:
+                        return original(*args, **kwargs)
+                    except Exception as exc:
+                        delay = _retry_delay(bound, exc, attempt) if attempt < max_retries else None
+                        if delay is None:
+                            raise
+                    finally:
+                        _check(bound)
+                time.sleep(delay)
+        return call
+
+    def _wrap_sync_stream(original):
+        def call(*args, **kwargs):
             _check()
             with _bind() as bound:
                 try:
-                    return original(*args, **kwargs)
+                    yield from original(*args, **kwargs)
                 finally:
                     _check(bound)
         return call
 
     for name, wrap in (("ainvoke", _wrap_async), ("astream", _wrap_stream),
-                       ("invoke", _wrap_sync), ("stream", _wrap_sync)):
+                       ("invoke", _wrap_sync), ("stream", _wrap_sync_stream)):
         original = getattr(llm, name, None)
         if callable(original):
             setattr(llm, name, wrap(original))

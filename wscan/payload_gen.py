@@ -541,18 +541,19 @@ class PayloadGenerator:
 
         def _make():
             # SDK の既定はリダイレクトを追うので切る。retry は呼び出し側のループだけにする。
+            # 宛先は spec と同じ値を渡す（SDK に env を読み直させない）。
             if kind == "async":
                 return anthropic.AsyncAnthropic(
-                    api_key=api_key, max_retries=0, http_client=llm_gate.async_client(
+                    api_key=api_key, base_url=spec.base_url, max_retries=0,
+                    http_client=llm_gate.async_client(
                         getattr(anthropic, "DefaultAsyncHttpxClient", httpx.AsyncClient),
                         follow_redirects=False))
             return anthropic.Anthropic(
-                api_key=api_key, max_retries=0, http_client=llm_gate.sync_client(
+                api_key=api_key, base_url=spec.base_url, max_retries=0, http_client=llm_gate.sync_client(
                     getattr(anthropic, "DefaultHttpxClient", httpx.Client),
                     follow_redirects=False))
 
-        return self._clients.get(
-            spec.connection_id, llm_gate.register(spec), "claude", kind, _make)
+        return self._clients.get(spec, kind, _make)
 
     def _get_anthropic_client(self):
         return self._anthropic_sdk_client("sync")
@@ -617,13 +618,9 @@ class PayloadGenerator:
         if prov == "none":
             return _store(False)
         from . import llm_privacy
-        # ollama は実際に確認で叩く /api/tags を判定する。
-        endpoint = f"{self.ollama_url}/api/tags" if prov == "ollama" else (
-            llm_privacy.resolve_provider_endpoint(
-                prov,
-                openai_base_url=self.openai_base_url,
-                ollama_url=self.ollama_url,
-            ))
+        # 判定するのは推論の宛先。ollama の /api/tags は送る直前に境界が別に確かめる。
+        endpoint = llm_privacy.resolve_provider_endpoint(
+            prov, openai_base_url=self.openai_base_url, ollama_url=self.ollama_url)
         decision = llm_privacy.evaluate_egress_policy(
             llm_privacy.policy_from_pg(self),
             provider=prov,
@@ -655,6 +652,9 @@ class PayloadGenerator:
                 async with llm_gate.async_client(timeout=3.0) as client:
                     resp = await client.get(f"{self.ollama_url}/api/tags")
                     ok = resp.status_code == 200
+        except llm_gate.LLMDenied as exc:
+            # 許可先が推論のパスだけなら一覧は送れないので、確認を省いて推論へ進む。
+            ok = exc.reason == "endpoint_not_allowed"
         except Exception:
             ok = False
         if not ok:

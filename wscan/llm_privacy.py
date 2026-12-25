@@ -402,7 +402,7 @@ def resolve_provider_endpoint(
     if prov == "openai":
         return llm_endpoint.chat_completions_url(openai_base_url)
     if prov == "claude":
-        return "https://api.anthropic.com/v1/messages"
+        return llm_endpoint.anthropic_base_url() + "/v1/messages"
     if prov == "gemini":
         return "https://generativelanguage.googleapis.com/v1beta/models"
     return ""

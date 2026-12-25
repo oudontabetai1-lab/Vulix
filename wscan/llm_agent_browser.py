@@ -961,7 +961,6 @@ async def _agent_llm_problem(provider: str, base_url: str, ollama_url: str, api_
     プロンプトもページ内容も送らない。リダイレクトは追わない。
     """
     import asyncio
-    from dataclasses import replace
 
     import httpx
     from . import llm_endpoint, llm_gate, llm_privacy
@@ -982,9 +981,8 @@ async def _agent_llm_problem(provider: str, base_url: str, ollama_url: str, api_
         if not api_key:
             return "unavailable"
         if provider == "claude":
-            url = "https://api.anthropic.com/v1/models"
+            url = f"{spec.base_url}/v1/models"
             operation = "GET /v1/models"
-            spec = replace(spec, base_url=llm_gate.ANTHROPIC_BASE)
             headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
         else:
             url = llm_endpoint.models_url(base)
@@ -995,8 +993,8 @@ async def _agent_llm_problem(provider: str, base_url: str, ollama_url: str, api_
                                     policy=policy):
                 async with llm_gate.async_client(timeout=min(timeout, 10.0)) as client:
                     status = (await client.get(url, headers=headers)).status_code
-        except llm_gate.LLMRedirect as exc:
-            status = exc.status_code
+        except llm_gate.LLMRedirect:
+            return "permanent"  # 転送は追わないので、この接続では推論できない
         except llm_gate.LLMDenied as exc:
             # 許可先が推論のパスだけなら、一覧は送れないので確かめない（推論の送信可否は上で判定済み）。
             return None if exc.reason == "endpoint_not_allowed" else exc.reason
@@ -1020,7 +1018,8 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
                llm_send_policy: str | None = None,
                allow_external_llm: bool | None = None,
                allowed_llm_endpoints: tuple[str, ...] | list[str] | None = None,
-               api_key_override: str | None = None):
+               api_key_override: str | None = None,
+               max_retries: int = 2):
     """
     browser-use の BaseChatModel インスタンスを provider 名から生成する。
     """
@@ -1045,7 +1044,13 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
     def _guard(model_obj, key=None):
         spec = llm_gate.spec_for(
             provider, openai_base_url=resolved_base, ollama_url=ollama_url.rstrip("/"), api_key=key)
-        return llm_gate.guard_model(model_obj, spec, role="agent", policy=policy)
+        if provider in ("claude", "ollama"):
+            # この 2 つは呼び出しごとに env を読み直して SDK クライアントを作る。
+            # spec と同じ時点の 1 個に固定する。
+            client = model_obj.get_client()
+            model_obj.get_client = lambda: client
+        return llm_gate.guard_model(
+            model_obj, spec, role="agent", policy=policy, max_retries=max_retries)
 
     if provider == "claude":
         from browser_use.llm import ChatAnthropic
@@ -1054,11 +1059,12 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
         api_key = os.environ.get("ANTHROPIC_API_KEY")
         if not api_key:
             raise RuntimeError("ANTHROPIC_API_KEY 環境変数が設定されていません。")
-        kwargs = {"model": model or "claude-sonnet-4-5-20250929", "api_key": api_key}
+        kwargs = {"model": model or "claude-sonnet-4-5-20250929", "api_key": api_key,
+                  "base_url": _ep.anthropic_base_url()}
         # SDK の既定はリダイレクトを追う。送信判定した宛先以外へ送らない。
         kwargs["http_client"] = llm_gate.async_client(
             anthropic.DefaultAsyncHttpxClient, follow_redirects=False)
-        kwargs["max_retries"] = 0  # SDK 内の隠れた再試行はしない
+        kwargs["max_retries"] = 0  # 再試行は guard_model だけで行う
         if timeout is not None:
             kwargs["timeout"] = float(timeout)
         return _guard(ChatAnthropic(**kwargs))
@@ -1080,7 +1086,7 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
         kwargs = {"model": model or "gpt-4o-mini", "api_key": api_key}
         kwargs["http_client"] = llm_gate.async_client(
             openai.DefaultAsyncHttpxClient, follow_redirects=False)
-        kwargs["max_retries"] = 0  # SDK 内の隠れた再試行はしない
+        kwargs["max_retries"] = 0  # 再試行は guard_model だけで行う
         if timeout is not None:
             kwargs["timeout"] = float(timeout)
         # 公式既定でも明示する。省略すると SDK が OPENAI_BASE_URL を読み、判定した宛先と食い違う。
@@ -1278,6 +1284,7 @@ class AgentBrowserScanner:
         proxy: str = "",
         llm_timeout_seconds: float = 30.0,
         llm_fallbacks: list | None = None,
+        llm_max_retries: int = 2,
         request_logger: Any = None,
         agent_vision: str = "auto",
         agent_jit_context: bool = False,
@@ -1364,6 +1371,7 @@ class AgentBrowserScanner:
         self.allow_external_llm = allow_external_llm
         # 明示されたフォールバック候補 (EffectiveLLM, API キー)。起動前の選択にだけ使う。
         self.llm_fallbacks = list(llm_fallbacks or [])
+        self.llm_max_retries = max(0, int(llm_max_retries))
         self.llm_api_key: str | None = None
         self.llm_connection_trace: dict[str, str] = {}
         self.llm_input_block_gaps: list[str] = []
@@ -2727,6 +2735,7 @@ class AgentBrowserScanner:
                 self.ollama_url,
                 base_url=self.llm_base_url,
                 timeout=self.llm_timeout_seconds,
+                max_retries=self.llm_max_retries,
                 llm_send_policy=self.llm_send_policy,
                 allow_external_llm=self.allow_external_llm,
                 allowed_llm_endpoints=self.allowed_llm_endpoints,
@@ -2933,6 +2942,7 @@ class AgentBrowserScanner:
         try:
             llm = _build_llm(self.llm_provider, self.llm_model, self.ollama_url,
                              base_url=self.llm_base_url, timeout=self.llm_timeout_seconds,
+                             max_retries=self.llm_max_retries,
                              llm_send_policy=self.llm_send_policy,
                              allow_external_llm=self.allow_external_llm,
                              allowed_llm_endpoints=self.allowed_llm_endpoints,

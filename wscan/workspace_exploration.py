@@ -965,6 +965,7 @@ class WorkspaceExplorationManager:
                 request_logger=RequestLogger(directory / "exploration"),
                 headless=True, max_steps=budget["max_steps"],
                 execution_profile="exploration_only", exploration_only_feature_enabled=True,
+                llm_max_retries=defaults.get("llm_max_retries", 2),
                 llm_send_policy=cfg.get("llm_send_policy"),
                 allow_external_llm=cfg.get("allow_external_llm"),
                 allowed_llm_endpoints=cfg.get("allowed_llm_endpoints"))
