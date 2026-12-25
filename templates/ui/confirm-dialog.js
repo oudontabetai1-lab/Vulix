@@ -3,7 +3,6 @@
   'use strict';
 
   let activeClose = null;
-
   function closeActive() {
     const fn = activeClose;
     activeClose = null;
@@ -12,139 +11,85 @@
 
   function confirm(options = {}) {
     const doc = options.document || global.document;
-    if (!doc || typeof doc.createElement !== 'function' || !doc.body) {
-      return Promise.resolve(false);
-    }
+    if (!doc || typeof doc.createElement !== 'function' || !doc.body) return Promise.resolve(false);
     closeActive();
-
     const opener = options.triggerEl || doc.activeElement || null;
-    const titleText = String(options.title || '操作を確認してください');
-    const bodyLines = Array.isArray(options.body)
-      ? options.body.filter((line) => line != null && String(line) !== '')
-      : (options.body ? [String(options.body)] : []);
-    const items = Array.isArray(options.items)
-      ? options.items.filter((item) => item != null && String(item) !== '')
-      : [];
-    const noteText = options.note ? String(options.note) : '';
-    const confirmLabel = String(options.confirmLabel || '実行する');
-    const cancelLabel = String(options.cancelLabel || 'やめる');
-    const danger = Boolean(options.danger);
+    const mk = (tag, text, cls) => {
+      const el = doc.createElement(tag);
+      if (text) el.textContent = String(text);
+      if (cls) el.className = cls;
+      return el;
+    };
+    const bodyLines = Array.isArray(options.body) ? options.body : (options.body ? [options.body] : []);
+    const items = Array.isArray(options.items) ? options.items.filter((x) => x != null && String(x) !== '') : [];
 
     return new Promise((resolve) => {
-      const dialog = doc.createElement('dialog');
-      dialog.className = 'ui-dialog confirm-dialog';
+      const dialog = mk('dialog', '', 'ui-dialog confirm-dialog');
       dialog.setAttribute('role', 'dialog');
       dialog.setAttribute('aria-modal', 'true');
-      const titleId = 'confirmDialogTitle';
-      dialog.setAttribute('aria-labelledby', titleId);
+      dialog.setAttribute('aria-labelledby', 'confirmDialogTitle');
 
-      const header = doc.createElement('div');
-      header.className = 'ui-dialog-header';
-      const heading = doc.createElement('h2');
-      heading.id = titleId;
-      heading.textContent = titleText;
+      const header = mk('div', '', 'ui-dialog-header');
+      const heading = mk('h2', options.title || '操作を確認してください');
+      heading.id = 'confirmDialogTitle';
       header.appendChild(heading);
 
-      const body = doc.createElement('div');
-      body.className = 'ui-dialog-body';
-      bodyLines.forEach((line) => {
-        const p = doc.createElement('p');
-        p.textContent = String(line);
-        body.appendChild(p);
-      });
+      const body = mk('div', '', 'ui-dialog-body');
+      bodyLines.filter((x) => x != null && String(x) !== '').forEach((line) => body.appendChild(mk('p', line)));
       if (items.length) {
-        const ul = doc.createElement('ul');
-        ul.className = 'confirm-dialog-list';
-        items.forEach((item) => {
-          const li = doc.createElement('li');
-          li.textContent = String(item);
-          ul.appendChild(li);
-        });
+        const ul = mk('ul', '', 'confirm-dialog-list');
+        items.forEach((item) => ul.appendChild(mk('li', item)));
         body.appendChild(ul);
       }
-      if (noteText) {
-        const note = doc.createElement('p');
-        note.className = 'confirm-dialog-note';
-        note.textContent = noteText;
-        body.appendChild(note);
-      }
+      if (options.note) body.appendChild(mk('p', options.note, 'confirm-dialog-note'));
 
-      const footer = doc.createElement('div');
-      footer.className = 'ui-dialog-footer';
-      const cancelBtn = doc.createElement('button');
+      const footer = mk('div', '', 'ui-dialog-footer');
+      const cancelBtn = mk('button', options.cancelLabel || 'やめる', 'history-btn');
       cancelBtn.type = 'button';
-      cancelBtn.className = 'history-btn';
       cancelBtn.dataset.confirmAction = 'cancel';
-      cancelBtn.textContent = cancelLabel;
-
-      const okBtn = doc.createElement('button');
+      const okBtn = mk('button', options.confirmLabel || '実行する', options.danger ? 'history-btn history-btn-danger' : 'history-btn primary');
       okBtn.type = 'button';
-      okBtn.className = danger ? 'history-btn history-btn-danger' : 'history-btn primary';
       okBtn.dataset.confirmAction = 'confirm';
-      okBtn.textContent = confirmLabel;
-
-      footer.appendChild(cancelBtn);
-      footer.appendChild(okBtn);
-      dialog.appendChild(header);
-      dialog.appendChild(body);
-      dialog.appendChild(footer);
+      footer.append(cancelBtn, okBtn);
+      dialog.append(header, body, footer);
 
       let settled = false;
       const finish = (accepted, restoreFocus = true) => {
         if (settled) return;
         settled = true;
         if (activeClose === finish) activeClose = null;
-        if (typeof dialog.close === 'function' && dialog.open) {
-          try { dialog.close(); } catch (_) {}
-        }
+        if (typeof dialog.close === 'function' && dialog.open) { try { dialog.close(); } catch (_) {} }
         if (typeof dialog.remove === 'function') dialog.remove();
-        else if (dialog.parentNode && typeof dialog.parentNode.removeChild === 'function') {
-          dialog.parentNode.removeChild(dialog);
-        }
-        if (restoreFocus && opener && opener.isConnected !== false && typeof opener.focus === 'function') {
-          opener.focus();
-        }
+        else if (dialog.parentNode && typeof dialog.parentNode.removeChild === 'function') dialog.parentNode.removeChild(dialog);
+        if (restoreFocus && opener && opener.isConnected !== false && typeof opener.focus === 'function') opener.focus();
         resolve(Boolean(accepted));
       };
       activeClose = finish;
 
       cancelBtn.addEventListener('click', () => finish(false, true));
       okBtn.addEventListener('click', () => finish(true, true));
-      dialog.addEventListener('cancel', (evt) => {
-        if (evt && typeof evt.preventDefault === 'function') evt.preventDefault();
-        finish(false, true);
-      });
+      dialog.addEventListener('cancel', (evt) => { evt?.preventDefault?.(); finish(false, true); });
       dialog.addEventListener('keydown', (evt) => {
         if (!evt) return;
-        if (evt.key === 'Escape') {
-          if (typeof evt.preventDefault === 'function') evt.preventDefault();
-          finish(false, true);
-          return;
-        }
+        if (evt.key === 'Escape') { evt.preventDefault?.(); finish(false, true); return; }
         if (evt.key === 'Tab') {
           const focusables = [cancelBtn, okBtn];
           const idx = focusables.indexOf(doc.activeElement);
-          if (typeof evt.preventDefault === 'function') evt.preventDefault();
-          const next = evt.shiftKey
-            ? (idx <= 0 ? focusables.length - 1 : idx - 1)
-            : (idx < 0 || idx >= focusables.length - 1 ? 0 : idx + 1);
-          if (typeof focusables[next].focus === 'function') focusables[next].focus();
+          evt.preventDefault?.();
+          const next = evt.shiftKey ? (idx <= 0 ? 1 : 0) : (idx === 0 ? 1 : 0);
+          focusables[next].focus?.();
         }
       });
       dialog.addEventListener('click', (evt) => {
         if (!evt || evt.target !== dialog || typeof dialog.getBoundingClientRect !== 'function') return;
-        const rect = dialog.getBoundingClientRect();
-        const outside = evt.clientX < rect.left || evt.clientX > rect.right
-          || evt.clientY < rect.top || evt.clientY > rect.bottom;
-        if (outside) finish(false, true);
+        const r = dialog.getBoundingClientRect();
+        if (evt.clientX < r.left || evt.clientX > r.right || evt.clientY < r.top || evt.clientY > r.bottom) finish(false, true);
       });
 
       doc.body.appendChild(dialog);
-      if (typeof dialog.showModal === 'function') {
-        try { dialog.showModal(); } catch (_) {}
-      }
+      if (typeof dialog.showModal === 'function') { try { dialog.showModal(); } catch (_) {} }
       // 誤操作を防ぐため、既定のフォーカスは「やめる」に置く。
-      if (typeof cancelBtn.focus === 'function') cancelBtn.focus();
+      cancelBtn.focus?.();
     });
   }
 

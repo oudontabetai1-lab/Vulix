@@ -31,6 +31,39 @@
   };
   const isRunning = (scan) => Boolean(scan) && ['scanning', 'aborting', 'running', 'paused'].includes(String(scan.status || '').toLowerCase());
   const findingsHref = (scanId) => `#/findings?scan=${encodeURIComponent(String(scanId))}`;
+  const setStatus = (node, kind, text) => {
+    if (!node) return;
+    const msg = text ? String(text) : '';
+    node.hidden = !msg;
+    node.className = msg ? `ui-status ${kind || 'loading'}` : 'ui-status';
+    setAttr(node, 'role', kind === 'error' ? 'alert' : 'status');
+    node.textContent = msg;
+  };
+  const apiErrorMessage = (res, fallback) => {
+    if (!res) return fallback;
+    if (res.status === 401 || (typeof res.isUnauthorized === 'function' && res.isUnauthorized())) {
+      return '認証が必要です (HTTP 401)。再ログインしてからお試しください。';
+    }
+    if (res.data && typeof res.data.error === 'string' && res.data.error.trim()) {
+      return res.data.error.trim();
+    }
+    if (res.kind === 'network_error') {
+      return 'サーバーと通信できませんでした。接続を確認して再試行してください。';
+    }
+    if (res.status === 409) return '実行中のため操作できませんでした (HTTP 409)。';
+    if (res.status === 404) return '対象が見つかりませんでした (HTTP 404)。';
+    return res.errorMessage || fallback;
+  };
+  const confirmAction = async (options) => {
+    if (global.VulixConfirmDialog && typeof global.VulixConfirmDialog.confirm === 'function') {
+      return Boolean(await global.VulixConfirmDialog.confirm(options));
+    }
+    if (typeof global.confirm === 'function') {
+      const parts = [options.title, options.body, ...(options.items || []), options.note].filter(Boolean);
+      return Boolean(global.confirm(parts.join('\n')));
+    }
+    return false;
+  };
   const findingsLabel = (scan) => {
     const count = knownCount(scan.findings_count);
     if (count === '未取得') return count;
@@ -84,37 +117,123 @@
       activeDiffClose = null;
       if (fn) fn(Boolean(restoreFocus));
     };
+    const closeDialogs = () => {
+      closeActiveDiff(false);
+      if (global.VulixConfirmDialog && typeof global.VulixConfirmDialog.closeActive === 'function') {
+        global.VulixConfirmDialog.closeActive();
+      }
+    };
     const attachHelp = (root) => {
       if (root && global.VulixContextHelp && typeof global.VulixContextHelp.attachContextHelp === 'function') {
         const locale = (typeof document !== 'undefined' && document.documentElement && document.documentElement.lang) || 'ja';
         global.VulixContextHelp.attachContextHelp(root, { locale });
       }
     };
-    const show = (title) => { closeActiveDiff(false); hideOthers(); clearMessage(); surfaceEl.hidden = false; surfaceEl.replaceChildren(); titleEl.textContent = title; contextEl.textContent = ''; };
-    function addScanRows(tableBody, scans) {
+    const show = (title) => { closeDialogs(); hideOthers(); clearMessage(); surfaceEl.hidden = false; surfaceEl.replaceChildren(); titleEl.textContent = title; contextEl.textContent = ''; };
+    async function runGuardedAction(cfg) {
+      const { lockKey, inFlight, btn, busyText, idleText, statusEl, loadingText, myGen, fallbackError, exec, onSuccess } = cfg;
+      if ((inFlight && inFlight.has(lockKey)) || (btn && btn.disabled)) return;
+      if (cfg.confirm) {
+        const ok = await confirmAction(cfg.confirm);
+        if (!ok || (myGen !== undefined && myGen !== generation)) return;
+      }
+      if (inFlight) inFlight.add(lockKey);
+      if (btn) { btn.disabled = true; if (busyText) btn.textContent = busyText; }
+      setStatus(statusEl, 'loading', loadingText);
+      let res;
+      try {
+        res = await exec();
+      } catch (_) {
+        res = { ok: false, kind: 'network_error', status: 0, data: null };
+      } finally {
+        if (inFlight) inFlight.delete(lockKey);
+      }
+      if (myGen !== undefined && myGen !== generation) return;
+      if (!res || !res.ok) {
+        if (btn) { btn.disabled = false; if (idleText) btn.textContent = idleText; }
+        setStatus(statusEl, 'error', apiErrorMessage(res, fallbackError));
+        return;
+      }
+      if (btn && cfg.restoreOnSuccess) { btn.disabled = false; if (idleText) btn.textContent = idleText; }
+      await onSuccess(res);
+    }
+    function addScanRows(tableBody, scans, opts = {}) {
+      const { myGen, statusEl, onDeleted, inFlight } = opts;
       if (!scans || !scans.length) { const row = el('tr'); const td = el('td', scans ? 'スキャン履歴はまだありません。' : 'スキャン履歴を取得できません。'); td.colSpan = 5; row.append(td); tableBody.append(row); return; }
       for (const scan of scans) {
         if (!scan || typeof scan !== 'object') continue;
         const row = el('tr');
-        cell(row, `${scan.id || '—'} · ${timestamp(scan.started_at)}`);
-        const target = el('td', scan.target ? reader.redactDisplayUrl(scan.target) : '—', 'crawl-detail-url'); target.title = target.textContent; row.append(target);
+        const id = scan.id ? String(scan.id) : '';
+        cell(row, `${id || '—'} · ${timestamp(scan.started_at)}`);
+        const safeTarget = scan.target ? reader.redactDisplayUrl(scan.target) : '—';
+        const target = el('td', safeTarget, 'crawl-detail-url'); target.title = target.textContent; row.append(target);
         cell(row, findingsLabel(scan));
         cell(row, statusLabel(scan.status));
-        const actions = el('td');
+        const actionsCell = el('td');
+        const actions = el('div', undefined, 'history-row-actions');
         if (canViewFindings(scan)) {
           const results = el('a', '結果を見る', 'history-btn primary');
-          results.href = findingsHref(scan.id);
-          setAttr(results, 'aria-label', `Scan ${String(scan.id)} の結果を見る`);
+          results.href = findingsHref(id);
+          setAttr(results, 'aria-label', `Scan ${id} の結果を見る`);
           actions.append(results);
         }
-        if (scan.report_available && scan.id) { const report = el('a', 'レポート', 'history-btn'); report.href = `/reports/${encodeURIComponent(scan.id)}/report.html`; report.target = '_blank'; report.rel = 'noopener noreferrer'; actions.append(report); }
-        if (scan.id) { const zip = el('a', 'ZIP', 'history-btn'); zip.href = `/api/v1/scans/${encodeURIComponent(scan.id)}/download`; actions.append(zip); }
-        if (scan.id) {
-          const diffBtn = button('差分', () => showDiff(scan.id, diffBtn));
-          setAttr(diffBtn, 'aria-haspopup', 'dialog');
-          actions.append(diffBtn);
+        if (scan.report_available && id) {
+          const report = el('a', 'レポート', 'history-btn');
+          report.href = `/reports/${encodeURIComponent(id)}/report.html`; report.target = '_blank'; report.rel = 'noopener noreferrer';
+          setAttr(report, 'aria-label', `Scan ${id} の HTML レポートを開く`);
+          actions.append(report);
         }
-        row.append(actions); tableBody.append(row);
+        if (scan.sarif_available && id) {
+          const sarif = el('a', 'SARIF', 'history-btn');
+          sarif.href = `/reports/${encodeURIComponent(id)}/report.sarif`; sarif.download = `wscan-${id}.sarif`;
+          setAttr(sarif, 'aria-label', `Scan ${id} の SARIF を出力`);
+          actions.append(sarif);
+        }
+        if (scan.json_available && id) {
+          const jsonLink = el('a', 'JSON', 'history-btn');
+          jsonLink.href = `/reports/${encodeURIComponent(id)}/evidence.json`; jsonLink.download = `wscan-${id}.json`;
+          setAttr(jsonLink, 'aria-label', `Scan ${id} の JSON を出力`);
+          actions.append(jsonLink);
+        }
+        if (id) {
+          const zip = el('a', 'ZIP', 'history-btn');
+          zip.href = `/api/v1/scans/${encodeURIComponent(id)}/download`;
+          setAttr(zip, 'aria-label', `Scan ${id} の ZIP をダウンロード`);
+          const diffBtn = button('差分', () => showDiff(id, diffBtn));
+          setAttr(diffBtn, 'aria-haspopup', 'dialog');
+          setAttr(diffBtn, 'aria-label', `Scan ${id} の前回差分を表示`);
+          const running = isRunning(scan);
+          const delBtn = button('削除', () => {
+            if (running) return;
+            return runGuardedAction({
+              lockKey: `scan-delete:${id}`, inFlight, btn: delBtn, busyText: '削除中…', idleText: '削除',
+              statusEl, loadingText: `スキャン ${id} の成果物を削除中…`, myGen,
+              fallbackError: '成果物の削除に失敗しました。',
+              confirm: {
+                title: '検査成果物を削除しますか？',
+                items: [
+                  `Scan ID: ${id}`,
+                  `対象: ${safeTarget}`,
+                  '消えるもの: レポート、証跡（evidence.json / SARIF）、再開用の記録（checkpoint.json）など出力フォルダ内のファイル',
+                ],
+                note: 'この操作は取り消せません。',
+                confirmLabel: '削除する', cancelLabel: 'やめる', danger: true, triggerEl: delBtn,
+              },
+              exec: () => api.delete(`/api/v1/scans/${encodeURIComponent(id)}`),
+              onSuccess: async () => {
+                setStatus(statusEl, 'success', `スキャン ${id} の成果物を削除しました。`);
+                if (typeof onDeleted === 'function') await onDeleted();
+              },
+            });
+          });
+          delBtn.className = 'history-btn history-btn-danger';
+          setAttr(delBtn, 'aria-label', `Scan ${id} の成果物を削除`);
+          setAttr(delBtn, 'data-scan-delete', id);
+          if (running) { delBtn.disabled = true; delBtn.title = '実行中のスキャンは削除できません'; }
+          actions.append(zip, diffBtn, delBtn);
+        }
+        actionsCell.append(actions);
+        row.append(actionsCell); tableBody.append(row);
       }
     }
     async function showDiff(id, triggerEl) {
@@ -285,6 +404,7 @@
       id: 'portal', title: 'ポータル', route: '#/portal',
       async mount() {
         const current = ++generation; show('ポータル');
+        const inFlight = new Set();
         const summary = el('div'); summary.className = 'findings-container'; surfaceEl.append(summary);
         const status = await reader.status();
         if (current !== generation) return;
@@ -297,17 +417,45 @@
         const target = el('p', status && status.target ? reader.redactDisplayUrl(status.target) : '');
         statusCard.append(statusHeading, statusLine, target);
         statusCard.append(el('p', fetchedAtNote(new Date(), isRunning(status)), 'summary-fetched-at'));
-        const controls = el('div'); controls.append(button('更新', () => portal.mount())); const start = el('a', '新規スキャン', 'history-btn'); start.href = '#/setup'; controls.append(start);
+        const controls = el('div', undefined, 'history-row-actions'); controls.append(button('更新', () => portal.mount())); const start = el('a', '新規スキャン', 'history-btn'); start.href = '#/setup'; controls.append(start);
         const monitor = el('a', 'Monitor', 'history-btn'); monitor.href = '#/monitor'; controls.append(monitor);
         if (status && status.status === 'scanning') controls.append(button('停止', async () => { if (global.confirm('実行中のスキャンを停止しますか？現在までの結果で部分レポートが保存されます。')) await api.post('/api/v1/scan/abort'); }));
         statusCard.append(controls); summary.append(statusCard);
+
         const historyCard = el('section', undefined, 'findings-detail-pane');
         const historyHeading = el('h2');
         const historyHeadingLabel = el('span', 'スキャン履歴');
         setAttr(historyHeadingLabel, 'data-context-help', 'portal.latest_vs_history');
         historyHeading.append(historyHeadingLabel);
         historyCard.append(historyHeading);
-        const storage = el('p', 'ストレージ情報を取得できません。'); historyCard.append(storage);
+        const storageRow = el('div', undefined, 'history-row-actions');
+        const storage = el('p', 'ストレージ情報を取得できません。');
+        const prune = button('整理', () => runGuardedAction({
+          lockKey: 'prune', inFlight, btn: prune, busyText: '整理中…', idleText: '整理', restoreOnSuccess: true,
+          statusEl: historyStatus, loadingText: '古いスキャンを整理中…', myGen: current,
+          fallbackError: 'スキャンの整理に失敗しました。',
+          confirm: {
+            title: '古いスキャンを整理しますか？',
+            body: '保持ポリシーを超過した古いスキャンの成果物を削除します（実行中のスキャンは保護されます）。',
+            note: 'この操作は取り消せません。',
+            confirmLabel: '整理を実行', cancelLabel: 'やめる', danger: true, triggerEl: prune,
+          },
+          exec: () => api.post('/api/v1/scans/prune', {}),
+          onSuccess: async (res) => {
+            const count = res.data && typeof res.data.pruned_count === 'number' ? res.data.pruned_count : 0;
+            setStatus(historyStatus, 'success', count > 0 ? `保持ポリシーに従って ${count} 件を削除しました。` : '削除対象はありませんでした（0 件）。');
+            await refreshScans();
+          },
+        }));
+        setAttr(prune, 'aria-label', '保持ポリシーに従って古いスキャンを整理');
+        prune.hidden = true;
+        storageRow.append(storage, prune);
+        historyCard.append(storageRow);
+        const historyStatus = el('div', '', 'ui-status');
+        historyStatus.hidden = true;
+        setAttr(historyStatus, 'data-testid', 'portal-history-status');
+        historyCard.append(historyStatus);
+        const tableWrap = el('div', undefined, 'summary-table-wrap');
         const table = el('table'); const head = el('thead'); const hr = el('tr');
         const headerHelpIds = { '検出': 'portal.confirmed_vs_total_findings' };
         for (const label of ['ID / 日時', '対象', '検出', '状態', '操作']) {
@@ -322,39 +470,181 @@
           hr.append(th);
         }
         head.append(hr); table.append(head);
-        const body = el('tbody'); table.append(body); historyCard.append(table); summary.append(historyCard);
+        const body = el('tbody'); table.append(body); tableWrap.append(table); historyCard.append(tableWrap); summary.append(historyCard);
         attachHelp(surfaceEl);
-        const data = await reader.scans(); if (current !== generation) return;
-        const activeAssessment = (global.VulixWorkspace && typeof global.VulixWorkspace.getActiveAssessmentId === 'function')
-          ? global.VulixWorkspace.getActiveAssessmentId()
-          : 'default';
-        if (activeAssessment !== 'default' && status && status.scan_id) {
-          const allowedIds = new Set((data && Array.isArray(data.scans) ? data.scans : []).map((s) => s && s.id));
-          if (!allowedIds.has(status.scan_id)) {
-            statusLine.textContent = 'idle · —';
-            target.textContent = '';
+
+        const applyScansData = (data) => {
+          const activeAssessment = (global.VulixWorkspace && typeof global.VulixWorkspace.getActiveAssessmentId === 'function')
+            ? global.VulixWorkspace.getActiveAssessmentId()
+            : 'default';
+          if (activeAssessment !== 'default' && status && status.scan_id) {
+            const allowedIds = new Set((data && Array.isArray(data.scans) ? data.scans : []).map((s) => s && s.id));
+            if (!allowedIds.has(status.scan_id)) {
+              statusLine.textContent = 'idle · —';
+              target.textContent = '';
+            }
           }
-        }
-        storage.textContent = data && data.storage && typeof data.storage.total_bytes === 'number' ? `使用量 ${data.storage.total_bytes} B` : 'ストレージ情報を取得できません。';
-        const prune = button('整理', async () => { if (global.confirm('保持ポリシーを適用して古いスキャンを削除しますか？')) { await api.post('/api/v1/scans/prune', {}); portal.mount(); } });
-        prune.hidden = !(data && data.storage && (data.storage.retention_days || data.storage.retention_max_scans)); historyCard.append(prune);
-        addScanRows(body, data && data.scans);
+          storage.textContent = data && data.storage && typeof data.storage.total_bytes === 'number'
+            ? `使用量 ${data.storage.total_bytes} B`
+            : 'ストレージ情報を取得できません。';
+          const st = data && data.storage;
+          prune.hidden = !(st && (st.retention_days || st.retention_max_scans || st.retention_max_bytes));
+          body.replaceChildren();
+          addScanRows(body, data && data.scans, { myGen: current, statusEl: historyStatus, onDeleted: refreshScans, inFlight });
+        };
+        const refreshScans = async () => {
+          const fresh = await reader.scans();
+          if (current !== generation) return;
+          applyScansData(fresh);
+        };
+
+        const data = await reader.scans(); if (current !== generation) return;
+        applyScansData(data);
+
         const sched = el('section', undefined, 'findings-detail-pane'); sched.append(el('h2', '定期スキャン'));
+        const schedForm = el('div', undefined, 'summary-schedule-form');
         const url = el('input'); url.placeholder = 'https://example.com'; setAttr(url, 'aria-label', '定期スキャン対象URL');
         const checks = el('input'); checks.placeholder = '検査 (空欄で既定)'; setAttr(checks, 'aria-label', '定期スキャン検査項目');
         const depth = el('input'); depth.type = 'number'; depth.min = '1'; depth.max = '10'; depth.value = '2'; setAttr(depth, 'aria-label', '定期スキャン巡回深度');
         const interval = el('input'); interval.type = 'number'; interval.min = '0.1'; interval.step = '0.5'; interval.value = '24'; setAttr(interval, 'aria-label', '定期スキャン実行間隔(時間)');
-        const add = button('追加', async () => { const target = url.value.trim(); if (!target) { global.alert('URL を入力してください'); return; } const body = { url: target, depth: parseInt(depth.value, 10) || 2, interval_hours: parseFloat(interval.value) || 24 }; if (checks.value.trim()) body.checks = checks.value.trim(); await api.post('/api/v1/schedules', body); portal.mount(); });
-        sched.append(url, checks, depth, interval, add); const list = el('div'); sched.append(list); summary.append(sched);
+        const schedStatus = el('div', '', 'ui-status');
+        schedStatus.hidden = true;
+        setAttr(schedStatus, 'data-testid', 'portal-schedule-status');
+        const list = el('div');
+
+        const renderSchedules = (schedules) => {
+          list.replaceChildren();
+          if (!schedules || !schedules.length) {
+            list.append(el('p', schedules ? '登録された定期スキャンはありません。' : '定期スキャンを取得できません。'));
+            return;
+          }
+          for (const item of schedules) {
+            const safeUrl = reader.redactDisplayUrl(item.url || '');
+            const line = el('div', undefined, 'summary-schedule-row');
+            line.append(el('span', `${safeUrl} · ${item.interval_hours}h · ${item.enabled ? '有効' : '停止中'}`, 'summary-schedule-meta'));
+            const toggleLabel = item.enabled ? '停止' : '再開';
+            const toggleBtn = button(toggleLabel, () => runGuardedAction({
+              lockKey: `sched-toggle:${item.id}`, inFlight, btn: toggleBtn, statusEl: schedStatus,
+              loadingText: `定期スキャンを${toggleLabel}中…`, myGen: current,
+              fallbackError: `定期スキャンの${toggleLabel}に失敗しました。`,
+              exec: () => api.post(`/api/v1/schedules/${encodeURIComponent(item.id)}/toggle`, {}),
+              onSuccess: async (res) => {
+                const nextEnabled = res.data && res.data.schedule ? Boolean(res.data.schedule.enabled) : !item.enabled;
+                setStatus(schedStatus, 'success', nextEnabled ? '定期スキャンを再開しました。' : '定期スキャンを停止しました。');
+                await refreshSchedules();
+              },
+            }));
+            setAttr(toggleBtn, 'aria-label', `定期スキャン ${safeUrl} を${toggleLabel}`);
+            setAttr(toggleBtn, 'data-schedule-toggle', String(item.id));
+
+            const delBtn = button('削除', () => runGuardedAction({
+              lockKey: `sched-delete:${item.id}`, inFlight, btn: delBtn, busyText: '削除中…', idleText: '削除',
+              statusEl: schedStatus, loadingText: '定期スキャンを削除中…', myGen: current,
+              fallbackError: '定期スキャンの削除に失敗しました。',
+              confirm: {
+                title: '定期スキャンを削除しますか？',
+                items: [`対象: ${safeUrl}`, `実行間隔: ${item.interval_hours} 時間`],
+                note: 'この操作は取り消せません。',
+                confirmLabel: '削除する', cancelLabel: 'やめる', danger: true, triggerEl: delBtn,
+              },
+              exec: () => api.delete(`/api/v1/schedules/${encodeURIComponent(item.id)}`),
+              onSuccess: async () => {
+                setStatus(schedStatus, 'success', '定期スキャンを削除しました。');
+                await refreshSchedules();
+              },
+            }));
+            delBtn.className = 'history-btn history-btn-danger';
+            setAttr(delBtn, 'aria-label', `定期スキャン ${safeUrl} を削除`);
+            setAttr(delBtn, 'data-schedule-delete', String(item.id));
+
+            line.append(toggleBtn, delBtn);
+            list.append(line);
+          }
+        };
+        const refreshSchedules = async () => {
+          const fresh = await reader.schedules();
+          if (current !== generation) return;
+          renderSchedules(fresh);
+        };
+
+        const add = button('追加', () => {
+          const targetUrl = url.value.trim();
+          if (!targetUrl) { setStatus(schedStatus, 'error', 'URL を入力してください。'); return; }
+          const reqBody = { url: targetUrl, depth: parseInt(depth.value, 10) || 2, interval_hours: parseFloat(interval.value) || 24 };
+          if (checks.value.trim()) reqBody.checks = checks.value.trim();
+          return runGuardedAction({
+            lockKey: 'sched-add', inFlight, btn: add, busyText: '追加中…', idleText: '追加', restoreOnSuccess: true,
+            statusEl: schedStatus, loadingText: '定期スキャンを追加中…', myGen: current,
+            fallbackError: '定期スキャンの追加に失敗しました。',
+            exec: () => api.post('/api/v1/schedules', reqBody),
+            onSuccess: async () => {
+              url.value = '';
+              setStatus(schedStatus, 'success', '定期スキャンを追加しました。');
+              await refreshSchedules();
+            },
+          });
+        });
+        schedForm.append(url, checks, depth, interval, add);
+        sched.append(schedForm, schedStatus, list);
+        summary.append(sched);
         const schedules = await reader.schedules(); if (current !== generation) return;
-        if (!schedules || !schedules.length) list.append(el('p', schedules ? '登録された定期スキャンはありません。' : '定期スキャンを取得できません。'));
-        for (const item of schedules || []) { const line = el('p', `${reader.redactDisplayUrl(item.url || '')} · ${item.interval_hours}h · ${item.enabled ? '有効' : '停止中'}`); line.append(button(item.enabled ? '停止' : '再開', async () => { await api.post(`/api/v1/schedules/${encodeURIComponent(item.id)}/toggle`); portal.mount(); }), button('削除', async () => { if (global.confirm('この定期スキャンを削除しますか？')) { await api.delete(`/api/v1/schedules/${encodeURIComponent(item.id)}`); portal.mount(); } })); list.append(line); }
-      }, unmount() { generation++; closeActiveDiff(false); surfaceEl.hidden = true; surfaceEl.replaceChildren(); },
+        renderSchedules(schedules);
+      }, unmount() { generation++; closeDialogs(); surfaceEl.hidden = true; surfaceEl.replaceChildren(); },
     };
     const history = {
       id: 'history', title: 'スキャン履歴', route: '#/history',
-      async mount() { const current = ++generation; show('スキャン履歴'); const card = el('section', undefined, 'findings-detail-pane'); const search = el('input'); search.type = 'search'; search.placeholder = '対象 / ID'; setAttr(search, 'aria-label', 'スキャン履歴検索'); const refresh = button('更新', () => history.mount()); const fetched = el('p', '取得中', 'summary-fetched-at'); card.append(search, refresh, fetched); const table = el('table'); const body = el('tbody'); table.append(body); card.append(table); surfaceEl.append(card); const data = await reader.scans(); if (current !== generation) return; const scans = data && data.scans || []; fetched.textContent = fetchedAtNote(new Date(), scans.some(isRunning)); search.addEventListener('input', () => { body.replaceChildren(); addScanRows(body, scans.filter((s) => `${s.id || ''} ${reader.redactDisplayUrl(s.target || '')}`.toLowerCase().includes(search.value.toLowerCase()))); }); addScanRows(body, data && data.scans); },
-      unmount() { generation++; closeActiveDiff(false); surfaceEl.hidden = true; surfaceEl.replaceChildren(); },
+      async mount() {
+        const current = ++generation; show('スキャン履歴');
+        const inFlight = new Set();
+        const card = el('section', undefined, 'findings-detail-pane');
+        const controls = el('div', undefined, 'summary-schedule-form');
+        const search = el('input'); search.type = 'search'; search.placeholder = '対象 / ID'; setAttr(search, 'aria-label', 'スキャン履歴検索');
+        const refresh = button('更新', () => history.mount());
+        const storage = el('span', '', 'summary-fetched-at');
+        const fetched = el('p', '取得中', 'summary-fetched-at');
+        const historyStatus = el('div', '', 'ui-status');
+        historyStatus.hidden = true;
+        setAttr(historyStatus, 'data-testid', 'history-status');
+        controls.append(search, refresh, storage);
+        card.append(controls, fetched, historyStatus);
+        const tableWrap = el('div', undefined, 'summary-table-wrap');
+        const table = el('table');
+        const head = el('thead');
+        const hr = el('tr');
+        for (const label of ['ID / 日時', '対象', '検出', '状態', '操作']) hr.append(el('th', label));
+        head.append(hr);
+        const body = el('tbody');
+        table.append(head, body);
+        tableWrap.append(table);
+        card.append(tableWrap);
+        surfaceEl.append(card);
+
+        let allScans = null;
+        const renderFiltered = () => {
+          body.replaceChildren();
+          if (allScans === null) {
+            addScanRows(body, null);
+            return;
+          }
+          const q = search.value.toLowerCase();
+          const filtered = q
+            ? allScans.filter((s) => `${s.id || ''} ${reader.redactDisplayUrl(s.target || '')}`.toLowerCase().includes(q))
+            : allScans;
+          addScanRows(body, filtered, { myGen: current, statusEl: historyStatus, onDeleted: refreshScans, inFlight });
+        };
+        const refreshScans = async () => {
+          const data = await reader.scans();
+          if (current !== generation) return;
+          allScans = data && Array.isArray(data.scans) ? data.scans : null;
+          storage.textContent = data && data.storage && typeof data.storage.total_bytes === 'number'
+            ? `使用量 ${data.storage.total_bytes} B` : '';
+          fetched.textContent = fetchedAtNote(new Date(), (allScans || []).some(isRunning));
+          renderFiltered();
+        };
+        search.addEventListener('input', renderFiltered);
+        await refreshScans();
+      },
+      unmount() { generation++; closeDialogs(); surfaceEl.hidden = true; surfaceEl.replaceChildren(); },
     };
     const audit = {
       id: 'audit', title: '監査ログ', route: '#/audit',
