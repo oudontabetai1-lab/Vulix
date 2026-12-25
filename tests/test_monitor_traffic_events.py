@@ -261,6 +261,17 @@ def _outputs(tmp_path, body):
     'visible-neighbor<input " value="dummy-hidden-1" name="password">',
     '<textarea name="password" rows="2">dummy-hidden-1\n<b>dummy-hidden-2</TEXTAREA>\nvisible-neighbor',
     'visible-neighbor<textarea id="api_key">dummy-hidden-1',
+    # JSON 文字列内にエスケープされた HTML の textarea・input
+    json.dumps({"html": '<textarea name="password">dummy-hidden-1</textarea>', "ok": "visible-neighbor"}),
+    json.dumps({"html": '<textarea data-x="a>b" id="api_key">dummy-hidden-1\ndummy-hidden-2</textarea>',
+                "ok": "visible-neighbor"}),
+    json.dumps({"html": '<input value="dummy-hidden-1" data-x="a>b" name="password">', "ok": "visible-neighbor"}),
+    json.dumps({"html": '<input type="hidden" value="dummy-hidden-1" name="csrf_token">', "ok": "visible-neighbor"}),
+    json.dumps({"html": '<input value="dummy-hidden-1\\', "ok": "visible-neighbor"}),
+    json.dumps({"html": '<input value="dummy-hidden-1\\" name="password">', "ok": "visible-neighbor"}),
+    '<textarea name=\\"password\\">dummy-hidden-1<\\/textarea> visible-neighbor',
+    "<textarea name=\\'password\\'>dummy-hidden-1</textarea> visible-neighbor",
+    '{"ok":"visible-neighbor","html":"<input value=\\"dummy-hidden-1\\" data-x=\\"' + "a" * 8000 + '\\" name=\\"password\\">"}',
     # 256 字を超えるキー（値、入れ子、切り詰めで閉じ引用符が欠けた値）
     '{"password' + "x" * 300 + '":"dummy-hidden-1","note":"visible-neighbor"}',
     '{"' + "x" * 300 + 'password":"dummy-hidden-1","note":"visible-neighbor"}',
@@ -278,6 +289,8 @@ def test_values_written_apart_from_their_key_are_redacted(tmp_path, body):
     '{"items":{"value":"visible-neighbor"},"token_count":{"total":12}}',
     _part('"comment"', "visible-neighbor") + "--B--\r\n",
     '<textarea name="comment">visible-neighbor</textarea>',
+    json.dumps({"html": '<textarea name="comment">visible-neighbor</textarea>', "ok": "keep"}),
+    json.dumps({"html": '<input type="text" name="comment" value="visible-neighbor">', "ok": "keep"}),
 ])
 def test_ordinary_bodies_are_left_alone(tmp_path, body):
     for output in _outputs(tmp_path, body):
@@ -309,8 +322,9 @@ def test_registered_values_in_json_escaped_forms(tmp_path, secret, written):
     ('Content-Disposition: form-data; name="password"\n', ""),
     # 空の値の欄の空行が末尾にだけある（見出しごとに探し直すと 2 乗時間になる）
     ('Content-Disposition: form-data; name="password"\n', "\n\n--B"),
-    ("<input ", ""), ('<input a="', ""), ('"token":{', ""), ('"token', ""),
+    ("<input ", ""), ('<input a="', ""), ('<input a=\\"', ""), ('"token":{', ""), ('"token', ""),
     ("<textarea name=password ", ""), ("<textarea name=password>", ""),
+    ('<textarea name=\\"password\\" ', ""), ('<textarea name=\\"comment\\" data-x=\\"', ""),
     ("token", ""), ('"token":"', ""), ('"' + "token" * 2000, ""),
 ])
 def test_structured_rules_stay_linear(unit, tail):

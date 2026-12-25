@@ -447,14 +447,27 @@ def _redact_multipart(text: str) -> str:
     return "".join(pieces)
 
 
-# HTML の input・textarea の属性を 1 つずつ読む。引用符の中は ``>`` を含んでよい。
+# HTML の input・textarea の属性を 1 つずつ読む。引用符の中は ``>`` を含んでよい（JSON 等の ``\"`` も含む）。
 _RE_INPUT_TAG = re.compile(r"(?i)<(input|textarea)(?=[\s/>])")
-_RE_TEXTAREA_END = re.compile(r"(?i)</textarea(?=[\s/>])")
+_RE_TEXTAREA_END = re.compile(r"(?i)<\\?/textarea(?=[\s\\/>])")
 _RE_ATTRIBUTE = re.compile(
-    r"""[\s/"']*+([^\s=<>/"']++)(?:\s*+=\s*+("[^"]*+"?|'[^']*+'?|[^\s<>"']++))?""")
+    r"""[\s/"']*+([^\s=<>/"']++)(?:\s*+=\s*+("""
+    r"""\\"(?:[^"\\]++|\\[^"])*+(?:\\")?|"""
+    r"""\\'(?:[^'\\]++|\\[^'])*+(?:\\')?|"""
+    r""""[^"]*+"?|'[^']*+'?|[^\s<>"']++))?""")
 _RE_TAG_END = re.compile(r"""[\s/"']*+>""")
 # 読む総量の上限（本文の長さの倍数）。普通の HTML は 1 回ずつしか読まない
 _TAG_SCAN_FACTOR = 4
+
+
+def _unwrap_attr_span(text: str, start: int, end: int) -> tuple[int, int]:
+    """属性値スパンから外側の引用符（``"``・``'``・エスケープの ``\"``・``\'``）を外す。"""
+    for quote in ('\\"', "\\'", '"', "'"):
+        if text.startswith(quote, start):
+            step = len(quote)
+            closed = end - start >= 2 * step and text.startswith(quote, end - step)
+            return start + step, end - (step if closed else 0)
+    return start, end
 
 
 def _redact_html_inputs(text: str) -> str:
@@ -477,9 +490,9 @@ def _redact_html_inputs(text: str) -> str:
         while attribute := _RE_ATTRIBUTE.match(text, position):
             position = attribute.end()
             key = attribute.group(1).lower()
-            if key in ("name", "id"):
-                sensitive = sensitive or url_scope.is_sensitive_query_key(
-                    (attribute.group(2) or "").strip("\"'"))
+            if key in ("name", "id") and attribute.group(2):
+                s, e = _unwrap_attr_span(text, *attribute.span(2))
+                sensitive = sensitive or url_scope.is_sensitive_query_key(text[s:e])
             elif key == "value" and attribute.group(2):
                 value = attribute.span(2)
         budget -= position - tag.start()
@@ -493,11 +506,7 @@ def _redact_html_inputs(text: str) -> str:
                     pieces.extend((text[done:start], _REDACTED))
                     done = end
         elif value and (sensitive or not _RE_TAG_END.match(text, position)):
-            start, end = value
-            if text[start] in "\"'":
-                closed = end - start >= 2 and text[end - 1] == text[start]
-                start += 1
-                end -= closed
+            start, end = _unwrap_attr_span(text, *value)
             if end > start:
                 pieces.extend((text[done:start], _REDACTED))
                 done = end
