@@ -85,7 +85,6 @@ Katana / GoSpider / Hakrawler 等の外部 Crawler バイナリは **採用し�
 | --- | --- | --- | --- |
 | `prompt` | 全 LLM 呼び出し共通の指示プロンプト（`llm_client.py` / `llm_runtime.py` 等） | ローカル LLM のみ可、外部不可 | `llm.send_policy: disabled` / `llm.provider: none` |
 | `dom`, `http` | 攻撃計画（`attack_planner.py`）・適応ペイロード変異（`adaptive_payload.py`）向けの対象 DOM・HTTP 抜粋 | ローカル LLM のみ可（該当機能実行時）、外部不可 | `--no-planner` / `--fast` / `llm.send_policy: disabled` |
-| `screenshot` | スクリーンショット解析（`payload_gen.py` の `analyze_screenshot`、`http`・`prompt` を併用） | ローカル LLM のみ可（画面解析実行時）、外部不可 | vision 機能を使わない / `llm.send_policy: disabled` |
 | `note` | 自然言語セットアップ・メモ解析（`auto_config.py`、`prompt` を併用） | ローカル LLM のみ可（`setup` / `auto_config` 実行時）、外部不可 | `features.auto_config: false` / `llm.send_policy: disabled` |
 | `page_analysis` | ページ分析（`page_analysis.py`、`http`・`dom`・`prompt` を併用） | ローカル LLM のみ可（ページ分析実行時）、外部不可 | `llm.send_policy: disabled` |
 | `passive_alert`, `evidence` | 受動アラート分析・証跡要約（`passive_alerts.py`、`prompt` を併用） | ローカル LLM のみ可（受動アラート分析時）、外部不可 | `features.passive_observation: false` / `llm.send_policy: disabled` |
@@ -94,6 +93,7 @@ Katana / GoSpider / Hakrawler 等の外部 Crawler バイナリは **採用し�
 
 - **機密最小化と参照 ID（`wscan/llm_privacy.py`）**: 全 LLM 送信経路で、`Cookie` / `Set-Cookie` / `Authorization` / `Bearer` / `JWT` / CSRF トークン / API キー / 秘密鍵 / 資格情報 / PII（メール・電話番号・カード番号等）を検出・マスクします。原文は `scan_id` 単位で分離されたローカル証跡（`LocalEvidenceRefStore`）にのみ保持し、LLM へは原文を含まない参照 ID（`ref_<category>_<seq>`）のみ渡します。判断不能なバイナリや高エントロピー塊は送信を保留します。
 - **非信頼データの分離と監査**: 対象サイト由来の DOM・HTTP・ノートは非信頼データとして指示から分離します。`llm_calls.jsonl` には送信先・送信カテゴリ（`sent_categories`）・マスク件数・モデル・所要時間・失敗種別・sha256 ハッシュのみ記録し、プロンプト本文や生シークレットは保存しません。
+- **送信直前の検査**: 推論・到達確認・モデル一覧・Agent の要求は、送る直前に接続の宛先・操作・送信ポリシー・認証ヘッダを照合し、合わなければ送らず `llm_denied:<理由>:<役割>` を残します。リダイレクトは追いません。LLM の Web 検索（「LLM Web 閲覧」）は `external_explicit` かつ `allow_external_llm` のときだけ送り、それ以外は `llm_web_tools_blocked:<理由>` を残します。Agent が使う browser-use 自身の利用統計・版確認・拡張機能の取得などは無効にしています。
 
 ### 予算と停止制御
 

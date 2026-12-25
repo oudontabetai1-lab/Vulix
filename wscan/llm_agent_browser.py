@@ -3052,6 +3052,8 @@ class AgentBrowserScanner:
                         )
                         response.raise_for_status()
                         capabilities = response.json().get("capabilities")
+            except llm_gate.LLMDenied as exc:
+                console.print(f"[dim]モデルの能力は未確認です（{exc.reason}）[/dim]")
             except (httpx.HTTPError, ValueError, AttributeError):
                 pass
         use_vision = decide_agent_vision(self.agent_vision, capabilities)
