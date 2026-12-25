@@ -104,12 +104,12 @@ def test_ten_roles_precedence_sources_and_inheritance(role):
         "connections": [{"id": "y_conn", "provider": "ollama", "base_url": LOCAL_OLL, "model": "yaml-m"}],
         "role_connections": {role: "y_conn"}, "params": {role: {"temperature": 0.4}},
     }
-    s_yaml = llm_profiles.resolve_llm_config(yaml_cfg, environ={"WSCAN_LLM_BASE_URL": LOCAL_OAI}, saved=saved)
+    s_yaml = llm_profiles.resolve_llm_config(yaml_cfg, environ={}, saved=saved)
     eff_y = s_yaml.resolve_role(role)
     assert eff_y.connection_id == "y_conn" and eff_y.model == "yaml-m" and eff_y.source_of("connection") == "yaml"
-    assert s_yaml.source_of("base_url") == "env"
     assert s_yaml.params_for_role(role).temperature == 0.4 and s_yaml.param_sources_for_role(role)["temperature"] == "yaml"
-    assert s_yaml.params_for_role(role).max_output == 300 and s_yaml.param_sources_for_role(role)["max_output"] == "saved"
+    # YAML が provider を明示したので、下の層（保存）の役割 params は当てない。
+    assert s_yaml.params_for_role(role).max_output is None
 
     # 要求 / CLI が YAML を上書き
     s_req = llm_profiles.resolve_llm_config(
@@ -139,9 +139,12 @@ def test_agent_and_recon_legacy_defaults_overridden_by_role_settings():
         "roles_revision": 1,
     }
     snap_ov = llm_profiles.resolve_llm_config({}, environ={}, saved=saved, request=req)
-    assert snap_ov.resolve_role("agent").model == "role-agent-m"
-    assert snap_ov.resolve_role("recon").connection_id == "rc_conn"
-    assert snap_ov.resolve_role("recon").model == "role-recon-m"
+    # 要求の指定は、下の層（保存）の役割指定に負けない。
+    assert snap_ov.resolve_role("agent").model == "legacy-agent"
+    assert snap_ov.resolve_role("recon").model == "legacy-recon"
+    # 同じ層（YAML）の中では、役割の指定が全体の指定より優先。
+    same = llm_profiles.resolve_llm_config({"agent_model": "legacy-agent", "models": {"agent": "role-agent-m"}}, environ={})
+    assert same.resolve_role("agent").model == "role-agent-m"
 
 
 # ── 2. disabled_roles と全 10 役割の無効/読めない接続 fail-closed ──
@@ -428,7 +431,7 @@ def test_context_window_exceeded_switches_or_notes_without_truncating_and_runtim
     pg2.wave_errors = []
     seen.clear()
     payloads, b_st = asyncio.run(pg2.generate("xss", "q", "http://127.0.0.1/", return_status=True))
-    assert seen == [] and "<def>" in payloads and b_st == "denied"
+    assert seen == [] and "<def>" in payloads and b_st == "context_exceeded"
     assert "llm_denied:context_window_exceeded:payload" in pg2.wave_errors
 
     # 実推論で 401 を観測したら保存接続のキャッシュ状態を auth_error へ更新

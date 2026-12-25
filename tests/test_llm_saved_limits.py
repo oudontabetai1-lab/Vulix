@@ -170,7 +170,7 @@ def test_unusable_role_neither_borrows_nor_poisons_the_cached_availability(wire,
     # 接続が 1 つだけの形。可用性は全役割で 1 つのキャッシュを共有する。
     pg = PayloadGenerator(
         provider="openai_compatible", openai_base_url=BASE, role_connections={"planner": "gone"},
-        saved_llm=SavedLLM(None, True, {}, True))
+        saved_llm=SavedLLM(_raw("gone", enabled=False), False, {}))
 
     async def available(role):
         with pg.use_role(role):

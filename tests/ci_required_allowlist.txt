@@ -129,3 +129,5 @@ tests/test_llm_unused_saved_connections.py::test_llm_probes # unused saved conne
 tests/test_llm_roles_and_models.py # 10 LLM roles, disabled_roles, roles API, model/capability cache, context window, and retry fixes (MockTransport and TestClient only; no network, server, browser or scan)
 tests/test_large_data_views.py # traffic pagination/search bounds, redacted search non-leak, audit allowlist AST/unit checks, 1k/10k headless E2E, diff dialog, and findings sync (loopback only, no scan)
 tests/test_ui_ops_history_logout.py # /app history delete, SARIF/JSON export, POST /logout CSRF, schedule/prune feedback, settings delete confirmations, and retention env_locked (TestClient and UIHarness loopback only, no scan)
+tests/test_llm_params_loopback.py # 4-provider parameter mapping and 400 handling on the real send path; transport replaced, no socket, no openai
+tests/test_llm_review_fixes.py # role layering, secret masking, cache, capability input and resume regressions; transport replaced and TestClient only

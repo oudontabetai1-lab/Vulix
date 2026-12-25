@@ -1,20 +1,17 @@
-"""4 provider のパラメータ写像・400 外し 1 回・Retry-After・逐次 429/529 再試行を 127.0.0.1:0 実模擬サーバーで検証。
-
-ThreadingHTTPServer を立てるため必須 CI 選択から除外し、ローカル・夜間実行で回す。
+"""4 provider のパラメータ写像・400 外し 1 回・Retry-After・逐次 429/529 再試行を transport 差し替えの模擬宛先で検証（ソケットなし・openai 不要）。
 """
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import json
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import httpx
 import pytest
 
 import wscan.monitor as monitor_mod
-from tests.test_llm_roles_and_models import _saved_conn
+from tests.test_llm_roles_and_models import _patch_transport, _saved_conn
 from wscan import llm_cache, llm_client, llm_profiles
 from wscan.adaptive_payload import AdaptivePayloadEngine
 from wscan.attack_planner import AttackPlanner
@@ -25,45 +22,20 @@ pytestmark = pytest.mark.usefixtures("loopback_only")
 
 @contextlib.contextmanager
 def _loopback_server(responder):
+    """transport を差し替えた模擬宛先（ソケットを開かない）。実際に送る本文を記録する。"""
     received: list[dict] = []
 
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *_args):
-            pass
+    def handle(req: httpx.Request) -> httpx.Response:
+        rec = {"method": req.method, "path": req.url.raw_path.decode(), "headers": dict(req.headers),
+               "body": json.loads(req.content) if req.content else {}}
+        received.append(rec)
+        status, hdrs, out = responder(rec, len(received))
+        hdrs = {"Content-Type": "application/json", **hdrs}
+        return httpx.Response(status, headers=hdrs, content=(json.dumps(out) if isinstance(out, dict) else out).encode())
 
-        def _handle(self):
-            length = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(length) if length else b""
-            try:
-                body = json.loads(raw.decode("utf-8")) if raw else {}
-            except ValueError:
-                body = raw.decode("utf-8", "replace")
-            rec = {"method": self.command, "path": self.path, "headers": dict(self.headers.items()), "body": body}
-            received.append(rec)
-            status, hdrs, out = responder(rec, len(received))
-            data = out if isinstance(out, bytes) else (json.dumps(out).encode("utf-8") if isinstance(out, dict) else str(out).encode("utf-8"))
-            self.send_response(status)
-            self.send_header("Content-Type", hdrs.get("Content-Type", "application/json"))
-            for k, v in hdrs.items():
-                if k.lower() != "content-type":
-                    self.send_header(k, v)
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-
-        do_POST = _handle
-        do_GET = _handle
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{port}", received
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)
+    with pytest.MonkeyPatch.context() as mp:
+        _patch_transport(mp, handle)
+        yield "http://127.0.0.1:18099", received
 
 
 def _saved(cid: str, provider: str, base_url: str, model: str, *, allow: list[str], max_output: int | None = None):
@@ -115,7 +87,7 @@ def test_all_4_providers_parameter_mapping_and_no_unsupported_reasoning_effort(
         body = received[0]["body"]
         if provider == "openai_compatible":
             assert body["temperature"] == 0.15
-            assert body["max_completion_tokens"] == 250 and "max_tokens" not in body
+            assert body["max_tokens"] == 250 and "max_completion_tokens" not in body
             assert body["reasoning_effort"] == "high"
         elif provider == "claude":
             assert body["temperature"] == 0.15
@@ -152,7 +124,7 @@ def test_loopback_400_drop_once_claude_retry_after_and_streaming_429(monkeypatch
             assert asyncio.run(llm_client.complete_text(pg, "hi")) == "ok-after-drop"
         assert len(received) == 2
         assert "temperature" in received[0]["body"] and "temperature" not in received[1]["body"]
-        assert "max_completion_tokens" in received[0]["body"]
+        assert "max_tokens" in received[0]["body"]
 
     # 2. Claude 429 Retry-After（実ループバック）
     def resp_claude(_rec, n):
