@@ -178,3 +178,10 @@ def test_hostile_post_body_is_redacted_in_bounded_time():
     started = time.perf_counter()
     request_logger._redacted_request({"post_data": '"' + "token" * 40000})
     assert time.perf_counter() - started < 10
+
+
+def test_registered_value_split_by_the_window_does_not_move_into_view():
+    """手前の長い値が伏せられて縮んでも、窓の端に掛かる登録値は残らない。"""
+    head = '{"access_token": "' + "t" * 5000 + '", "note": "'
+    text = head + "n" * (2000 + 4096 - len(head) - 8) + SECRET + '"}'
+    assert "dummy pa" not in request_logger._redact_clipped(text, 2000)
