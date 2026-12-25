@@ -18,7 +18,13 @@
   'use strict';
 
   const SENSITIVE_KEY_REGEX = /(?:^key$|(?:api|access|auth)[_-]?key|password|passwd|pwd|secret|token|cookie|session[_-]?id|csrf|xsrf|credentials?|signature|samlresponse|(?:^|[._-])(?:sid|sessid|jwt|sig|jsessionid|phpsessid|bearer)(?:$|[._-])|(?:^|[._-])(?:auth|authentication|authorization|session|otp|ticket)$)/i;
-  const CHUNK_SIZE = 50;
+  const PAGE_SIZE = 100;
+  const MAX_SEARCH_LEN = 256;
+  const SEARCH_DEBOUNCE_MS = 120;
+  const VALID_ENTRY_ID_RE = /^[A-Za-z0-9._:-]{1,256}$/;
+  function isValidTrafficEntryId(value) {
+    return typeof value === 'string' && VALID_ENTRY_ID_RE.test(value) && !value.includes('..');
+  }
 
   function escapeHtml(value) {
     if (value == null) return '';
@@ -478,9 +484,29 @@
     let backendAvailable = true;
     let backendReason = '';
     let isTruncated = false;
+    let totalCount = 0;
+    let matchedTotal = 0;
+    let isFiltered = false;
+    let serverFiltered = false;
+    let currentPage = 0;
+    let activeUrlFilter = '';
     let selectedEntry = null;
     let selectedEntryId = '';
     let findingsByUrl = null; // null => not loaded yet (unknown)
+    let requestSeq = 0;
+    let findingsSeq = 0;
+    let activeTrafficController = null;
+    let searchTimer = null;
+    let shouldSyncTrafficHash = false;
+    let pendingFocusFirstRow = false;
+
+    function cancelInFlightTraffic() {
+      requestSeq += 1;
+      if (activeTrafficController) {
+        try { activeTrafficController.abort('superseded'); } catch (_) {}
+        activeTrafficController = null;
+      }
+    }
 
     container.replaceChildren();
 
@@ -502,36 +528,57 @@
 
     const methodSelect = document.createElement('select');
     methodSelect.className = 'ui-select traffic-filter-select';
+    methodSelect.setAttribute('aria-label', 'HTTP メソッドで絞り込み');
     methodSelect.innerHTML = '<option value="all">すべてのメソッド</option><option value="get">GET</option><option value="post">POST</option><option value="put">PUT</option><option value="delete">DELETE</option><option value="patch">PATCH</option><option value="options">OPTIONS</option>';
 
     const statusSelect = document.createElement('select');
     statusSelect.className = 'ui-select traffic-filter-select';
+    statusSelect.setAttribute('aria-label', 'HTTP ステータスで絞り込み');
     statusSelect.innerHTML = '<option value="all">すべてのステータス</option><option value="2xx">2xx (成功)</option><option value="3xx">3xx (リダイレクト)</option><option value="4xx">4xx (クライアントエラー)</option><option value="5xx">5xx (サーバーエラー)</option>';
 
     const sourceSelect = document.createElement('select');
     sourceSelect.className = 'ui-select traffic-filter-select';
+    sourceSelect.setAttribute('aria-label', '出自で絞り込み');
     sourceSelect.innerHTML = '<option value="all">すべての出自 (Source)</option><option value="browser">Browser</option><option value="manual_browser">Manual Browser</option><option value="scanner">Scanner</option><option value="httpx">HTTPX</option><option value="proxy">Proxy</option><option value="replay">Replay</option>';
 
     const typeSelect = document.createElement('select');
     typeSelect.className = 'ui-select traffic-filter-select';
+    typeSelect.setAttribute('aria-label', '入力種別で絞り込み');
     typeSelect.innerHTML = '<option value="all">すべての入力種別 (Type)</option><option value="query">Query</option><option value="form">Form (urlencoded)</option><option value="json">JSON</option><option value="xml">XML</option><option value="multipart">Multipart</option><option value="cookie">Cookie</option><option value="header">Header</option><option value="graphql">GraphQL</option>';
 
     const searchInput = document.createElement('input');
     searchInput.type = 'search';
+    searchInput.maxLength = MAX_SEARCH_LEN;
     searchInput.className = 'ui-input traffic-search-input';
-    searchInput.placeholder = 'URL または本文プレビューを検索...';
+    searchInput.placeholder = '全件の URL・メソッド・本文の先頭部分（256字まで）を検索...';
+    searchInput.setAttribute('aria-label', '全件の URL・メソッド・本文の先頭部分（256字まで）を検索');
 
-    filterRow.append(methodSelect, statusSelect, sourceSelect, typeSelect, searchInput);
+    const urlFilterChip = document.createElement('span');
+    urlFilterChip.className = 'crawl-url-filter-badge traffic-url-filter-chip';
+    urlFilterChip.hidden = true;
+
+    filterRow.append(methodSelect, statusSelect, sourceSelect, typeSelect, searchInput, urlFilterChip);
     toolbar.append(scanSelectWrap, filterRow);
 
     // Count Summary bar
     const summaryBar = document.createElement('div');
     summaryBar.className = 'traffic-summary-bar';
+    const summaryLeft = document.createElement('span');
+    summaryLeft.className = 'traffic-summary-left';
     const countBadge = document.createElement('span');
     countBadge.className = 'traffic-count-badge';
+    countBadge.setAttribute('role', 'status');
+    countBadge.setAttribute('aria-live', 'polite');
     countBadge.textContent = '読み込み中...';
     countBadge.setAttribute('data-context-help', 'traffic.empty_vs_failed_capture');
-    summaryBar.appendChild(countBadge);
+    summaryLeft.appendChild(countBadge);
+
+    const refreshBtn = document.createElement('button');
+    refreshBtn.type = 'button';
+    refreshBtn.className = 'history-btn traffic-refresh-btn';
+    refreshBtn.textContent = '↻ 更新';
+    refreshBtn.setAttribute('aria-label', 'トラフィック一覧を再取得');
+    summaryBar.append(summaryLeft, refreshBtn);
 
     // Main Split View
     const splitView = document.createElement('div');
@@ -551,7 +598,55 @@
     const tbody = document.createElement('tbody');
     table.append(thead, tbody);
     tableWrap.appendChild(table);
-    listPane.appendChild(tableWrap);
+
+    // Pagination bar (server-side bounded pages; DOM row count <= PAGE_SIZE)
+    const paginationBar = document.createElement('div');
+    paginationBar.className = 'traffic-pagination-bar';
+    paginationBar.setAttribute('role', 'navigation');
+    paginationBar.setAttribute('aria-label', 'トラフィックのページ移動');
+    paginationBar.hidden = true;
+
+    const firstPageBtn = document.createElement('button');
+    firstPageBtn.type = 'button';
+    firstPageBtn.className = 'history-btn traffic-page-btn';
+    firstPageBtn.dataset.pageAction = 'first';
+    firstPageBtn.textContent = '⏮ 先頭';
+
+    const prevPageBtn = document.createElement('button');
+    prevPageBtn.type = 'button';
+    prevPageBtn.className = 'history-btn traffic-page-btn';
+    prevPageBtn.dataset.pageAction = 'prev';
+    prevPageBtn.textContent = '◀ 前へ';
+
+    const pageInfo = document.createElement('span');
+    pageInfo.className = 'traffic-page-info';
+
+    const pageInput = document.createElement('input');
+    pageInput.type = 'number';
+    pageInput.min = '1';
+    pageInput.className = 'ui-input traffic-page-input';
+    pageInput.setAttribute('aria-label', '移動先ページ番号');
+
+    const pageGoBtn = document.createElement('button');
+    pageGoBtn.type = 'button';
+    pageGoBtn.className = 'history-btn traffic-page-btn';
+    pageGoBtn.dataset.pageAction = 'jump';
+    pageGoBtn.textContent = '移動';
+
+    const nextPageBtn = document.createElement('button');
+    nextPageBtn.type = 'button';
+    nextPageBtn.className = 'history-btn traffic-page-btn';
+    nextPageBtn.dataset.pageAction = 'next';
+    nextPageBtn.textContent = '次へ ▶';
+
+    const lastPageBtn = document.createElement('button');
+    lastPageBtn.type = 'button';
+    lastPageBtn.className = 'history-btn traffic-page-btn';
+    lastPageBtn.dataset.pageAction = 'last';
+    lastPageBtn.textContent = '最後へ ⏭';
+
+    paginationBar.append(firstPageBtn, prevPageBtn, pageInfo, pageInput, pageGoBtn, nextPageBtn, lastPageBtn);
+    listPane.append(tableWrap, paginationBar);
 
     const detailPane = document.createElement('div');
     detailPane.className = 'traffic-detail-pane';
@@ -571,7 +666,33 @@
         source: sourceSelect.value,
         type: typeSelect.value,
         search: searchInput.value,
+        url: activeUrlFilter,
       };
+    }
+
+    function updateUrlChip() {
+      if (!activeUrlFilter) {
+        urlFilterChip.hidden = true;
+        urlFilterChip.replaceChildren();
+        return;
+      }
+      urlFilterChip.hidden = false;
+      urlFilterChip.replaceChildren();
+      const txt = document.createElement('span');
+      txt.textContent = `URL絞込: ${redactDisplayUrl(activeUrlFilter) || activeUrlFilter}`;
+      const clr = document.createElement('button');
+      clr.type = 'button';
+      clr.className = 'findings-chip-clear';
+      clr.textContent = '✕';
+      clr.setAttribute('aria-label', 'URL絞り込みを解除');
+      clr.addEventListener('click', () => {
+        activeUrlFilter = '';
+        pendingFocusFirstRow = false;
+        updateUrlChip();
+        currentPage = 0;
+        loadTrafficForScan(currentScanId);
+      });
+      urlFilterChip.append(txt, clr);
     }
 
     function renderDetail(entry) {
@@ -753,16 +874,37 @@
         tr.appendChild(td);
         tbody.appendChild(tr);
         countBadge.textContent = '利用不可 (unavailable)';
+        paginationBar.hidden = true;
         renderDetail(null);
         return;
       }
 
       const filters = getFilters();
-      const filtered = filterTraffic(allEntries, filters);
-      const counts = computeTrafficCounts(allEntries, filtered);
-      countBadge.textContent = isTruncated ? `${counts.label}（上限による切り詰めあり）` : counts.label;
+      const displayed = serverFiltered ? allEntries : filterTraffic(allEntries, filters);
+      const total = serverFiltered ? totalCount : allEntries.length;
+      const matched = serverFiltered ? matchedTotal : displayed.length;
+      const totalPages = Math.max(1, Math.ceil(matched / PAGE_SIZE));
+      const rangeStart = displayed.length > 0 ? (currentPage * PAGE_SIZE) + 1 : 0;
+      const rangeEnd = displayed.length > 0 ? (currentPage * PAGE_SIZE) + displayed.length : 0;
 
-      if (allEntries.length === 0) {
+      if (serverFiltered) {
+        if (total === 0) {
+          countBadge.textContent = '全 0 件';
+        } else if (isFiltered) {
+          countBadge.textContent = matched === 0
+            ? `全 ${total.toLocaleString()} 件中 0 件一致（全件の URL・メソッド・本文先頭 256 字を検索）`
+            : `全 ${total.toLocaleString()} 件中 ${matched.toLocaleString()} 件一致（${rangeStart.toLocaleString()}〜${rangeEnd.toLocaleString()} 件を表示・URL/メソッド/本文先頭 256 字を検索）`;
+        } else {
+          countBadge.textContent = `全 ${total.toLocaleString()} 件中 ${rangeStart.toLocaleString()}〜${rangeEnd.toLocaleString()} 件を表示（ページ ${currentPage + 1} / ${totalPages}）`;
+        }
+      } else {
+        const counts = computeTrafficCounts(allEntries, displayed);
+        countBadge.textContent = isTruncated
+          ? `${counts.label}（読み込み済みの範囲だけ絞り込み）`
+          : counts.label;
+      }
+
+      if (total === 0) {
         const tr = document.createElement('tr');
         const td = document.createElement('td');
         td.colSpan = 7;
@@ -770,11 +912,12 @@
         td.textContent = 'このスキャンで記録されたHTTPトラフィックはありません (0 件)。';
         tr.appendChild(td);
         tbody.appendChild(tr);
+        paginationBar.hidden = true;
         renderDetail(null);
         return;
       }
 
-      if (filtered.length === 0) {
+      if (displayed.length === 0) {
         const tr = document.createElement('tr');
         const td = document.createElement('td');
         td.colSpan = 7;
@@ -782,17 +925,27 @@
         td.textContent = 'フィルタ条件に一致するトラフィック項目はありません。';
         tr.appendChild(td);
         tbody.appendChild(tr);
+        paginationBar.hidden = !serverFiltered || matched === 0;
         renderDetail(null);
         return;
       }
 
-      let renderedCount = 0;
-      let loadMoreTr = null;
+      // ページングバー更新
+      paginationBar.hidden = !serverFiltered;
+      if (serverFiltered) {
+        pageInfo.textContent = `ページ ${currentPage + 1} / ${totalPages}（${rangeStart.toLocaleString()}〜${rangeEnd.toLocaleString()} / ${matched.toLocaleString()} 件）`;
+        pageInput.max = String(totalPages);
+        pageInput.value = String(currentPage + 1);
+        firstPageBtn.disabled = currentPage <= 0;
+        prevPageBtn.disabled = currentPage <= 0;
+        nextPageBtn.disabled = currentPage >= totalPages - 1;
+        lastPageBtn.disabled = currentPage >= totalPages - 1;
+        pageGoBtn.disabled = totalPages <= 1;
+        pageInput.disabled = totalPages <= 1;
+      }
 
       function getRovingRows() {
-        const allRows = Array.from(tbody.querySelectorAll('.traffic-row'));
-        if (loadMoreTr && loadMoreTr.parentNode) allRows.push(loadMoreTr);
-        return allRows;
+        return Array.from(tbody.querySelectorAll('.traffic-row'));
       }
 
       function syncTrafficRoving(targetRow) {
@@ -916,122 +1069,155 @@
         return tr;
       }
 
-      function updateLoadMoreRow() {
-        if (renderedCount < filtered.length) {
-          const statusText = `${filtered.length.toLocaleString()} 件中 ${renderedCount.toLocaleString()} 件を表示中（スクロールまたはクリックで追加）`;
-          const ariaLabel = `さらに読み込む（${filtered.length.toLocaleString()} 件中 ${renderedCount.toLocaleString()} 件を表示中）`;
-          if (!loadMoreTr) {
-            loadMoreTr = document.createElement('tr');
-            loadMoreTr.tabIndex = -1;
-            loadMoreTr.setAttribute('role', 'button');
-            loadMoreTr.setAttribute('aria-label', ariaLabel);
-            const td = document.createElement('td');
-            td.colSpan = 7;
-            td.className = 'traffic-load-more-cell';
-            td.textContent = statusText;
-            loadMoreTr.appendChild(td);
-            loadMoreTr.addEventListener('click', () => renderChunk(CHUNK_SIZE, true));
-            loadMoreTr.addEventListener('focus', () => syncTrafficRoving(loadMoreTr));
-            loadMoreTr.addEventListener('keydown', (evt) => {
-              if (evt.key === 'Enter' || evt.key === ' ') {
-                evt.preventDefault();
-                renderChunk(CHUNK_SIZE, true);
-              } else if (evt.key === 'ArrowUp' || evt.key === 'Home' || evt.key === 'End') {
-                evt.preventDefault();
-                if (evt.key === 'End') return;
-                const allRows = Array.from(tbody.querySelectorAll('.traffic-row'));
-                const target = evt.key === 'Home' ? allRows[0] : allRows[allRows.length - 1];
-                if (target) {
-                  syncTrafficRoving(target);
-                  if (typeof target.focus === 'function') target.focus();
-                }
-              }
-            });
-          } else {
-            loadMoreTr.setAttribute('aria-label', ariaLabel);
-            loadMoreTr.firstChild.textContent = statusText;
-          }
-          tbody.appendChild(loadMoreTr);
-        } else if (loadMoreTr && loadMoreTr.parentNode) {
-          loadMoreTr.remove();
-          loadMoreTr = null;
-        }
+      const frag = document.createDocumentFragment();
+      const limitRows = Math.min(displayed.length, PAGE_SIZE);
+      for (let i = 0; i < limitRows; i++) {
+        frag.appendChild(createRow(displayed[i], i));
       }
+      tbody.appendChild(frag);
 
-      function renderChunk(count, focusFirstNew) {
-        if (loadMoreTr && loadMoreTr.parentNode) {
-          loadMoreTr.remove();
-        }
-        const frag = document.createDocumentFragment();
-        const target = Math.min(filtered.length, renderedCount + count);
-        let firstNewRow = null;
-        for (let i = renderedCount; i < target; i++) {
-          const row = createRow(filtered[i], i);
-          if (!firstNewRow) firstNewRow = row;
-          frag.appendChild(row);
-        }
-        renderedCount = target;
-        tbody.appendChild(frag);
-        updateLoadMoreRow();
-        if (focusFirstNew && firstNewRow && typeof firstNewRow.focus === 'function') {
-          syncTrafficRoving(firstNewRow);
-          firstNewRow.focus();
-        }
-      }
-
-      let initialCount = CHUNK_SIZE;
-      if (selectedEntryId) {
-        const selIdx = filtered.findIndex((e) => e.id === selectedEntryId);
-        if (selIdx >= 0) {
-          initialCount = Math.max(CHUNK_SIZE, selIdx + 1);
-        }
-      }
-      if (wasFocusedRow && prevFocusedId) {
-        const focIdx = filtered.findIndex((e) => e.id === prevFocusedId);
-        if (focIdx >= 0) {
-          initialCount = Math.max(initialCount, focIdx + 1);
-        }
-      }
-
-      renderChunk(initialCount);
-
-      // Auto-select first entry if none selected
-      if (!selectedEntry && filtered.length > 0) {
-        selectedEntry = filtered[0];
-        selectedEntryId = filtered[0].id;
-        renderDetail(filtered[0]);
+      // ページ内に対象 entry があればそれを選択、なければ先頭を選択し URL hash も同期する
+      const matchedSelected = selectedEntryId
+        ? displayed.find((e) => e.id === selectedEntryId)
+        : null;
+      if (matchedSelected) {
+        selectedEntry = matchedSelected;
+        renderDetail(matchedSelected);
+      } else if (displayed.length > 0) {
+        selectedEntry = displayed[0];
+        selectedEntryId = displayed[0].id;
+        renderDetail(displayed[0]);
         const firstTr = tbody.querySelector('.traffic-row');
         if (firstTr) {
           firstTr.classList.add('active');
           firstTr.setAttribute('aria-selected', 'true');
         }
-      } else if (selectedEntry) {
-        renderDetail(selectedEntry);
+      } else {
+        selectedEntry = null;
+        selectedEntryId = '';
+        renderDetail(null);
+      }
+      if (shouldSyncTrafficHash) {
+        updateHash();
       }
 
       const renderedRows = Array.from(tbody.querySelectorAll('.traffic-row'));
       let tabRow = null;
-      if (wasFocusedRow) {
+      if (pendingFocusFirstRow) {
+        tabRow = renderedRows[0] || null;
+      } else if (wasFocusedRow) {
         tabRow = renderedRows.find((r) => r.dataset && r.dataset.entryId === prevFocusedId) || renderedRows[0] || null;
       } else {
         tabRow = renderedRows.find((r) => r.classList.contains('active')) || renderedRows[0] || null;
       }
       const syncedRow = syncTrafficRoving(tabRow);
-      if (wasFocusedRow && syncedRow && typeof syncedRow.focus === 'function') {
+      if ((pendingFocusFirstRow || wasFocusedRow) && syncedRow && typeof syncedRow.focus === 'function') {
         syncedRow.focus();
       }
+      pendingFocusFirstRow = false;
     }
+
+    function goToPage(nextPage, opts) {
+      opts = opts || {};
+      const totalPages = Math.max(1, Math.ceil(matchedTotal / PAGE_SIZE));
+      const clamped = Math.max(0, Math.min(totalPages - 1, Number(nextPage) || 0));
+      pageInput.value = String(clamped + 1);
+      if (clamped === currentPage) return;
+      shouldSyncTrafficHash = true;
+      currentPage = clamped;
+      selectedEntry = null;
+      selectedEntryId = '';
+      if (opts.focusFirstRow) pendingFocusFirstRow = true;
+      loadTrafficForScan(currentScanId);
+    }
+
+    function jumpFromPageInput() {
+      const totalPages = Math.max(1, Math.ceil(matchedTotal / PAGE_SIZE));
+      const trimmed = String(pageInput.value || '').trim();
+      if (!trimmed) {
+        pageInput.value = String(currentPage + 1);
+        return;
+      }
+      const raw = Number(trimmed);
+      if (!Number.isFinite(raw)) {
+        pageInput.value = String(currentPage + 1);
+        return;
+      }
+      const clampedPage = Math.max(0, Math.min(totalPages - 1, Math.trunc(raw) - 1));
+      pageInput.value = String(clampedPage + 1);
+      goToPage(clampedPage, { focusFirstRow: true });
+    }
+
+    firstPageBtn.addEventListener('click', () => goToPage(0, { focusFirstRow: true }));
+    prevPageBtn.addEventListener('click', () => goToPage(currentPage - 1, { focusFirstRow: true }));
+    nextPageBtn.addEventListener('click', () => goToPage(currentPage + 1, { focusFirstRow: true }));
+    lastPageBtn.addEventListener('click', () => {
+      const totalPages = Math.max(1, Math.ceil(matchedTotal / PAGE_SIZE));
+      goToPage(totalPages - 1, { focusFirstRow: true });
+    });
+    pageGoBtn.addEventListener('click', jumpFromPageInput);
+    pageInput.addEventListener('keydown', (evt) => {
+      if (evt.key === 'Enter') {
+        evt.preventDefault();
+        jumpFromPageInput();
+      }
+    });
+    refreshBtn.addEventListener('click', () => {
+      loadTrafficForScan(currentScanId);
+    });
 
     [methodSelect, statusSelect, sourceSelect, typeSelect].forEach((el) => {
       el.addEventListener('change', () => {
-        renderList();
+        shouldSyncTrafficHash = true;
+        pendingFocusFirstRow = false;
+        cancelInFlightTraffic();
+        currentPage = 0;
+        selectedEntry = null;
+        selectedEntryId = '';
         updateHash();
+        loadTrafficForScan(currentScanId);
       });
     });
 
     searchInput.addEventListener('input', () => {
-      renderList();
+      if (searchTimer) {
+        clearTimeout(searchTimer);
+        searchTimer = null;
+      }
+      // 入力の時点で進行中の要求を即座に無効化し、古い応答やページ送りフォーカス予約を解除する
+      shouldSyncTrafficHash = true;
+      pendingFocusFirstRow = false;
+      cancelInFlightTraffic();
+      currentPage = 0;
+      selectedEntry = null;
+      selectedEntryId = '';
       updateHash();
+      const delay = searchInput.value.trim() ? SEARCH_DEBOUNCE_MS : 0;
+      if (delay === 0) {
+        loadTrafficForScan(currentScanId);
+      } else {
+        searchTimer = setTimeout(() => {
+          searchTimer = null;
+          loadTrafficForScan(currentScanId);
+        }, delay);
+      }
+    });
+
+    searchInput.addEventListener('keydown', (evt) => {
+      if (evt.key === 'Enter') {
+        evt.preventDefault();
+        if (searchTimer) {
+          clearTimeout(searchTimer);
+          searchTimer = null;
+        }
+        shouldSyncTrafficHash = true;
+        pendingFocusFirstRow = false;
+        cancelInFlightTraffic();
+        currentPage = 0;
+        selectedEntry = null;
+        selectedEntryId = '';
+        loadTrafficForScan(currentScanId);
+      }
     });
 
     function updateHash() {
@@ -1046,7 +1232,15 @@
     scanSelect.addEventListener('change', () => {
       const nextScan = scanSelect.value;
       if (nextScan && nextScan !== currentScanId) {
+        if (searchTimer) {
+          clearTimeout(searchTimer);
+          searchTimer = null;
+        }
+        shouldSyncTrafficHash = true;
+        pendingFocusFirstRow = false;
+        cancelInFlightTraffic();
         currentScanId = nextScan;
+        currentPage = 0;
         selectedEntry = null;
         selectedEntryId = '';
         findingsByUrl = null;
@@ -1057,6 +1251,7 @@
     });
 
     async function loadFindingsForScan(scanId) {
+      const mySeq = ++findingsSeq;
       if (!scanId || !api) {
         findingsByUrl = null;
         if (selectedEntry) {
@@ -1065,12 +1260,14 @@
         return;
       }
       try {
-        const res = await (scope ? scope.request(`/api/v1/scans/${scanId}/findings`) : api.request(`/api/v1/scans/${scanId}/findings`));
+        const res = await (scope ? scope.request(`/api/v1/scans/${encodeURIComponent(scanId)}/findings`) : api.request(`/api/v1/scans/${encodeURIComponent(scanId)}/findings`));
+        if (mySeq !== findingsSeq || scanId !== currentScanId) return;
         if (res && res.isSuccess() && res.data && res.data.findings_available !== false && Array.isArray(res.data.findings)) {
           const map = {};
           res.data.findings.forEach(function (f) {
-            if (f && f.url) {
-              const norm = String(f.url).trim().replace(/\/+$/, '').toLowerCase();
+            const matchUrl = f && ((typeof f.traffic_match_url === 'string' && f.traffic_match_url.trim()) ? f.traffic_match_url : f.url);
+            if (matchUrl) {
+              const norm = String(matchUrl).trim().replace(/\/+$/, '').toLowerCase();
               map[norm] = (map[norm] || 0) + 1;
             }
           });
@@ -1079,6 +1276,7 @@
           findingsByUrl = null;
         }
       } catch (_) {
+        if (mySeq !== findingsSeq) return;
         findingsByUrl = null;
       }
       if (selectedEntry) {
@@ -1086,26 +1284,77 @@
       }
     }
 
-    async function loadTrafficForScan(scanId) {
+    function buildTrafficEndpoint(scanId, opts) {
+      opts = opts || {};
+      const base = scanId ? `/api/v1/scans/${encodeURIComponent(scanId)}/traffic` : '/api/v1/scan/traffic';
+      const params = new URLSearchParams();
+      params.set('offset', String(Math.max(0, currentPage * PAGE_SIZE)));
+      params.set('limit', String(PAGE_SIZE));
+      const f = getFilters();
+      if (f.method && f.method !== 'all') params.set('method', f.method);
+      if (f.status && f.status !== 'all') params.set('status', f.status);
+      if (f.source && f.source !== 'all') params.set('source', f.source);
+      if (f.type && f.type !== 'all') params.set('type', f.type);
+      const qVal = (f.search || '').trim().slice(0, MAX_SEARCH_LEN);
+      if (qVal) params.set('q', qVal);
+      if (f.url) params.set('url', f.url);
+      if (opts.entryId && isValidTrafficEntryId(String(opts.entryId))) {
+        params.set('entry_id', String(opts.entryId));
+      }
+      return `${base}?${params.toString()}`;
+    }
+
+    async function loadTrafficForScan(scanId, opts) {
+      cancelInFlightTraffic();
+      const mySeq = requestSeq;
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      activeTrafficController = controller;
       countBadge.textContent = 'トラフィック読み込み中...';
-      const endpoint = scanId ? `/api/v1/scans/${scanId}/traffic?limit=500` : '/api/v1/scan/traffic?limit=500';
+      const endpoint = buildTrafficEndpoint(scanId, opts);
+      const reqOpts = controller ? { signal: controller.signal } : {};
 
       try {
-        const res = await (scope ? scope.request(endpoint) : api.request(endpoint));
+        const res = await (scope ? scope.request(endpoint, reqOpts) : api.request(endpoint, reqOpts));
+        if (mySeq !== requestSeq) return;
+        if (res && typeof res.isAborted === 'function' && res.isAborted()) return;
         if (res && res.isSuccess() && res.data) {
           backendAvailable = res.data.available !== false;
           backendReason = res.data.reason || '';
           allEntries = Array.isArray(res.data.entries) ? res.data.entries : [];
           isTruncated = Boolean(res.data.truncated);
+          serverFiltered = res.data.server_filtered === true;
+          totalCount = typeof res.data.total === 'number' ? res.data.total : allEntries.length;
+          matchedTotal = typeof res.data.matched_total === 'number'
+            ? res.data.matched_total
+            : (serverFiltered ? totalCount : allEntries.length);
+          isFiltered = Boolean(res.data.filtered);
+          if (typeof res.data.offset === 'number' && Number.isFinite(res.data.offset)) {
+            currentPage = Math.max(0, Math.floor(res.data.offset / PAGE_SIZE));
+          }
+          if (opts && opts.entryId && res.data.resolved_entry_index === null) {
+            selectedEntry = null;
+            selectedEntryId = '';
+          }
         } else {
           backendAvailable = false;
-          backendReason = (res && res.data && res.data.reason) || (res && res.errorMessage) || '監査ログが見つかりません';
+          backendReason = (res && res.data && (res.data.reason || res.data.error)) || (res && res.errorMessage) || '監査ログが見つかりません';
           allEntries = [];
+          totalCount = 0;
+          matchedTotal = 0;
+          serverFiltered = false;
         }
       } catch (err) {
+        if (mySeq !== requestSeq) return;
         backendAvailable = false;
         backendReason = err && err.message ? err.message : '通信エラーが発生しました';
         allEntries = [];
+        totalCount = 0;
+        matchedTotal = 0;
+        serverFiltered = false;
+      } finally {
+        if (activeTrafficController === controller) {
+          activeTrafficController = null;
+        }
       }
 
       renderList();
@@ -1168,26 +1417,47 @@
         currentScanId = targetScan;
       }
 
-      if (routeParams.entryId) {
+      shouldSyncTrafficHash = Boolean(
+        routeParams.scanId || routeParams.entryId || routeParams.method || routeParams.status
+        || routeParams.source || routeParams.type || routeParams.url || routeParams.search
+      );
+      if (routeParams.entryId && isValidTrafficEntryId(routeParams.entryId)) {
         selectedEntryId = routeParams.entryId;
+      } else {
+        selectedEntryId = '';
       }
       if (routeParams.method) methodSelect.value = routeParams.method;
       if (routeParams.status) statusSelect.value = routeParams.status;
       if (routeParams.source) sourceSelect.value = routeParams.source;
       if (routeParams.type) typeSelect.value = routeParams.type;
       if (routeParams.search) searchInput.value = routeParams.search;
+      if (routeParams.url) {
+        activeUrlFilter = routeParams.url;
+        updateUrlChip();
+      }
 
+      const initialOpts = selectedEntryId ? { entryId: selectedEntryId } : {};
       if (currentScanId) {
-        await loadTrafficForScan(currentScanId);
+        await loadTrafficForScan(currentScanId, initialOpts);
         loadFindingsForScan(currentScanId);
       } else {
-        await loadTrafficForScan('');
+        await loadTrafficForScan('', initialOpts);
       }
     }
 
     return {
       initScansAndLoad: initScansAndLoad,
       destroy: function () {
+        requestSeq += 1;
+        findingsSeq += 1;
+        if (searchTimer) {
+          clearTimeout(searchTimer);
+          searchTimer = null;
+        }
+        if (activeTrafficController) {
+          try { activeTrafficController.abort('Traffic view destroyed'); } catch (_) {}
+          activeTrafficController = null;
+        }
         if (scope) scope.cancelAll('Traffic view destroyed');
         container.replaceChildren();
       },
