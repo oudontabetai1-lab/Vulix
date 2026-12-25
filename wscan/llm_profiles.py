@@ -187,7 +187,8 @@ class ConfigSnapshot:
                     "connection_id": target.connection_id,
                     "provider": target.provider,
                     "model": target.model,
-                    "external": bool(endpoint) and not llm_privacy.is_local_endpoint(endpoint),
+                    "external": bool(endpoint) and llm_privacy.is_external_destination(
+                        target.provider, endpoint),
                     "allowed": decision.allowed,
                     "reason": decision.reason,
                 })

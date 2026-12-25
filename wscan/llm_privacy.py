@@ -536,6 +536,11 @@ def note_egress_block(pg: Any, reason: str, caller: str = "") -> None:
         pass
 
 
+def is_external_destination(provider: str, endpoint: str) -> bool:
+    """送信先が外部扱いか（純粋）。Claude は中継先がループバックでも外部として扱う。"""
+    return llm_endpoint.canonical_provider(provider) == "claude" or not is_local_endpoint(endpoint)
+
+
 def evaluate_egress_policy(
     policy: LLMPrivacyPolicy,
     *,
@@ -558,7 +563,7 @@ def evaluate_egress_policy(
     if scheme not in ("http", "https") or not host:
         return EgressPolicyDecision(False, "invalid_endpoint_scheme", dest, True, policy.send_policy)
 
-    is_ext = not is_local_endpoint(endpoint)
+    is_ext = is_external_destination(prov, endpoint)
 
     if policy.send_policy == "local_only" and is_ext:
         return EgressPolicyDecision(False, "external_blocked_local_only", dest, True, policy.send_policy)

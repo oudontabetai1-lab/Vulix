@@ -406,13 +406,60 @@ def test_claude_gateway_is_what_gets_judged_and_sent(monkeypatch, gateway):
         # recording() は ANTHROPIC_BASE_URL を消すので、中で入れる。
         monkeypatch.setenv("ANTHROPIC_BASE_URL", gateway)
         monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-dummy")
-        pg = PayloadGenerator(provider="claude", allowed_llm_endpoints=[LOCAL_URL + "/gateway"])
+        pg = PayloadGenerator(
+            provider="claude", llm_send_policy="external_explicit", allow_external_llm=True,
+            allowed_llm_endpoints=[LOCAL_URL + "/gateway"])
         assert _ask(pg) == ('["x"]', "ok")
         from wscan.llm_agent_browser import _agent_llm_problem
         policy = llm_privacy.policy_from_pg(pg)
         assert asyncio.run(_agent_llm_problem("claude", "", "", "sk-dummy", policy, 5)) is None
     assert [r["url"] for r in sent] == [
         LOCAL_URL + "/gateway/v1/messages", LOCAL_URL + "/gateway/v1/models"]
+
+
+@pytest.mark.parametrize("send_policy,allow,allowed,reason", [
+    ("local_only", False, "/gateway", "external_blocked_local_only"),
+    ("external_explicit", False, "/gateway", "external_llm_not_enabled"),
+    ("external_explicit", True, "/other", "endpoint_not_allowed"),
+])
+def test_claude_through_a_loopback_gateway_is_still_external(
+        monkeypatch, send_policy, allow, allowed, reason):
+    from wscan.llm_agent_browser import _agent_llm_problem, _build_llm
+
+    gateway = LOCAL_URL + "/gateway"
+    kwargs = {"llm_send_policy": send_policy, "allow_external_llm": allow,
+              "allowed_llm_endpoints": [LOCAL_URL + allowed]}
+    with _recorder().recording() as sent:
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", gateway)
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-dummy")
+        pg = PayloadGenerator(provider="claude", **kwargs)
+        pg.wave_errors = []
+        assert _ask(pg)[0] is None
+        with pytest.raises(RuntimeError, match=reason):
+            _build_llm("claude", "m", **kwargs)
+        policy = llm_privacy.policy_from_pg(pg)
+        assert asyncio.run(_agent_llm_problem("claude", "", "", "sk-dummy", policy, 5)) == reason
+        # 事前判定を通らない呼び出しがあっても、送る直前に同じ理由で止まる。
+        with llm_gate.bind_pg(pg, purpose="t") as bound:
+            with pytest.raises(llm_gate.LLMDenied):
+                _post(llm_gate.async_client(), gateway + "/v1/messages",
+                      headers={"x-api-key": "sk-dummy"})
+        assert bound.denied == reason
+    assert sent == []
+    assert pg.wave_errors == [f"llm_policy_blocked:{reason}"]
+
+
+def test_claude_fallback_through_a_loopback_gateway_is_shown_as_external(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", LOCAL_URL + "/gateway")
+    pg = PayloadGenerator(
+        provider="openai_compatible", openai_base_url=LOCAL_URL + "/v1",
+        llm_connections=[{"id": "default", "provider": "openai_compatible", "model": "m",
+                          "base_url": LOCAL_URL + "/v1"},
+                         {"id": "gw", "provider": "claude", "model": "m"}],
+        llm_fallback={"fallback_connections": ["gw"]})
+    shown = [f for row in pg.config_snapshot.to_public_dict()["roles"] for f in row["fallbacks"]]
+    assert shown and {(f["external"], f["allowed"], f["reason"]) for f in shown} == {
+        (True, False, "external_blocked_local_only")}
 
 
 def test_redirecting_endpoint_is_not_reported_as_usable(monkeypatch):
