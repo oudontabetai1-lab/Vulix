@@ -219,6 +219,30 @@ def test_cli_scan(name, tmp_path, monkeypatch, sent, built):
     _assert_unchanged(results)
 
 
+_YAML_DEFAULT = {"connections": [
+    {"id": "default", "provider": "openai_compatible", "base_url": f"{LOCAL}/yaml-default/v1", "model": "d"},
+]}
+
+
+@pytest.mark.parametrize("yaml_llm", [{}, _YAML_DEFAULT], ids=["builtin", "yaml_default"])
+def test_llm_none_keeps_adaptive_off_with_unused_saved_connections(yaml_llm, tmp_path, monkeypatch):
+    case = dict(yaml=yaml_llm, argv=["--llm", "none"])
+    _setup(monkeypatch, tmp_path, case)
+    enabled: list = []
+
+    async def run(self):
+        enabled.append(self.adaptive_enabled)
+        raise _Stop
+
+    for ids in ((), ("unused", "default") if yaml_llm else ("unused",)):
+        _write_saved(tmp_path, ids)
+        monkeypatch.setattr(ScanEngine, "run", run)
+        with pytest.raises(_Stop):
+            asyncio.run(main.run_scan(main.parse_args(
+                ["scan", "http://fixture.test/", "--no-monitor", *case["argv"]])))
+    assert enabled == [False, False]
+
+
 @pytest.mark.parametrize("name", CLI_CASES)
 def test_triage(name, tmp_path, monkeypatch, sent, built):
     case = CLI_CASES[name]

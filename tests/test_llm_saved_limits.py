@@ -10,6 +10,7 @@ import json
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
 import main
 import wscan.llm_agent_browser as agent_browser
@@ -110,18 +111,20 @@ def test_ws_and_schedule_reject_unknown_connection(tmp_path, monkeypatch):
         events.append((kind, data.get("reason_code")))
 
     monkeypatch.setattr(server, "emit", emit)
-    server.add_schedule("http://fixture.test/", [], 1, 1)
-    server._write_schedules([{**server.list_schedules()[0], "next_run": 0, "llm_connection": "missing"}])
 
     async def scenario():
         server._handle_client_message(json.dumps({"action": "start_scan", "config": {
             "url": "http://fixture.test/", "llm_connection": "missing"}}))
-        assert server.trigger_due_schedules() is None
         await asyncio.sleep(0.05)
 
     asyncio.run(scenario())
     assert not server.scan_request_event.is_set()
-    assert [kind for kind, code in events if code] == ["scan_rejected", "scan_rejected"]
+    assert [kind for kind, code in events if code] == ["scan_rejected"]
+    # 定期実行は接続指定を登録させない（値は返さない）。
+    with TestClient(server.app, base_url="http://127.0.0.1") as client:
+        res = client.post("/api/v1/schedules", json={"url": "http://fixture.test/", "llm_connection": "sched-conn-x"})
+    assert (res.status_code, res.json()["reason_code"]) == (400, "invalid_llm_connection")
+    assert "sched-conn-x" not in res.text and server.list_schedules() == []
 
 
 def test_serve_loop_survives_a_connection_that_vanished_before_start(tmp_path, monkeypatch):

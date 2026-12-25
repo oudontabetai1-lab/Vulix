@@ -210,6 +210,7 @@ class AgentEngine:
         saved_connection=None,
         secret_store=None,
         config_snapshot=None,
+        llm_api_key: str | None = None,
     ):
         from .agent_harness import parse_runtime_profile
         from .permission_boundary import parse_execution_profile
@@ -232,6 +233,7 @@ class AgentEngine:
         self.saved_connection = saved_connection
         self.secret_store = secret_store
         self.config_snapshot = config_snapshot
+        self.llm_api_key = llm_api_key
         self.checks = checks if checks is not None else ["xss", "sqli", "ssti", "os", "path_traversal", "ssrf"]
         self.headless = headless
         self.auth_user = auth_user
@@ -359,6 +361,7 @@ class AgentEngine:
             saved_connection=self.saved_connection,
             secret_store=self.secret_store,
             config_snapshot=self.config_snapshot,
+            llm_api_key=self.llm_api_key,
             agent_jit_context=self.agent_jit_context,
             experience_memory=self.agent_experience_memory,
             grounding_tools=self.grounding_tools,
@@ -598,6 +601,7 @@ class AgentEngine:
             saved_connection=self.saved_connection,
             secret_store=self.secret_store,
             config_snapshot=self.config_snapshot,
+            llm_api_key=self.llm_api_key,
             agent_jit_context=self.agent_jit_context,
             experience_memory=self.agent_experience_memory,
             grounding_tools=self.grounding_tools,

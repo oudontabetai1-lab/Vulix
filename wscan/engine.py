@@ -928,6 +928,20 @@ def _raise_if_stopping(engine) -> None:
         raise AbortScan("scan stopping")
 
 
+def _adaptive_llm_fixable(pg) -> bool:
+    """適応の LLM が使えないのが、接続の設定を直せば解けるものか（利用者が切った場合は含まない）。"""
+    snapshot = getattr(pg, "config_snapshot", None)
+    if snapshot is None:
+        return False
+    if snapshot.corrupt_blocked or snapshot.role_error("adaptive"):
+        return True
+    from . import llm_privacy
+
+    with pg.use_role("adaptive"):
+        conn = pg.active_connection()
+    return bool(conn is not None and conn.saved and llm_privacy.policy_from_pg(pg).send_policy != "disabled")
+
+
 def _adaptive_checkpoint_check(check_name: str) -> str:
     """adaptive の完了単位を check_type ごとに生成する。"""
     return f"(adaptive:{check_name})"
@@ -1701,6 +1715,7 @@ class ScanEngine:
             enable_web_browsing=enable_llm_web_browsing,
             saved_llm=saved_llm,
         )
+        self.wave_errors: list = []                  # 検出力低下事象の観測ログ（base から共有）
         if getattr(self.payload_gen.config_snapshot, "corrupt_blocked", False):
             _cr = (self.payload_gen.config_snapshot.unusable_reasons or ("settings_corrupt",))[0]
             self.wave_errors.append(f"llm_corrupt_settings:{_cr}")
@@ -1708,6 +1723,7 @@ class ScanEngine:
         for _r_name, _r_err in getattr(self.payload_gen.config_snapshot, "role_errors", ()):
             if _r_err not in self.wave_errors:
                 self.wave_errors.append(_r_err)
+        self.wave_errors.extend(getattr(self.payload_gen.config_snapshot, "fallback_errors", ()))
         # console と成果物から伏せる、設定・入力された URL（run の間だけ有効）。
         self._mask_urls = output_masks.config_urls(
             targets=[self.target_url, self.target_urls], access=self.access_urls,
@@ -1759,8 +1775,10 @@ class ScanEngine:
         # Adaptive AI payload refinement — runs a second pass per field
         # using LLM analysis of the page's filtering behavior
         self.adaptive_engine = AdaptivePayloadEngine(self.payload_gen)
+        # 保存接続や llm_connection が実際に選ばれていなければ、指定した provider のまま判定する。
         self.adaptive_enabled = enable_adaptive_payloads and (
-            llm_provider if saved_llm is None else self.payload_gen.provider) != "none"
+            self.payload_gen.provider if saved_llm is not None
+            and self.payload_gen.config_snapshot.default_chosen else llm_provider) != "none"
         # provider の恒久的な不達は scan 中に一度だけ判定する。並列 field が
         # 同時に初回 adaptive へ到達しても probe を重複させない。
         self._adaptive_llm_available: Optional[bool] = None
@@ -1794,7 +1812,6 @@ class ScanEngine:
 
         # State
         self.all_findings: list = []
-        self.wave_errors: list = []                  # 検出力低下事象の観測ログ（base から共有）
         if self._redaction_skipped:  # 4 文字未満の資格情報値は値ベース redaction の対象外（限界の記録）
             self.wave_errors.append("redaction_skipped_short_secret:" + ",".join(self._redaction_skipped))
         self.payload_gen.wave_errors = self.wave_errors
@@ -8974,6 +8991,8 @@ class ScanEngine:
                             f"secret_candidate_regeneration_unavailable:{_cn}:{url}:{field_name}"
                         )
         if self._adaptive_llm_available is False and not _saved_adaptive:
+            if _adaptive_llm_fixable(self.payload_gen):
+                return None  # 接続を直した後の resume で作り直す
             checkpoint_updated = False
             for check_name in check_names:
                 if (
@@ -9048,6 +9067,9 @@ class ScanEngine:
             # 別 field/check の恒久失敗で可用性キャッシュが倒れた場合も、以降は
             # LLM を呼ばずフォールバック完了として収束させる。
             if check_name not in _saved_adaptive and self._adaptive_llm_available is False:
+                if _adaptive_llm_fixable(self.payload_gen):
+                    generation_failed = True
+                    continue
                 self._checkpoint_mark_done_ip(ip, adaptive_checkpoint_check)
                 self._save_checkpoint()
                 continue
@@ -9124,8 +9146,10 @@ class ScanEngine:
 
             # 生成中に別の単位が中断を決めたら、この単位の送信は始めない。
             _raise_if_stopping(self)
-            # 判断待ちになった生成は、空の候補列を保存も完了もせず resume で作り直す。
-            if _LLM_HELD.get() or adaptive_payloads is None:
+            # 判断待ちや、接続を直せば作れる生成は、空の候補列を保存も完了もせず resume で作り直す。
+            if (_LLM_HELD.get() or adaptive_payloads is None
+                    or (not adaptive_payloads and generation_status in {"permanent", "unavailable", "denied"}
+                        and _adaptive_llm_fixable(self.payload_gen))):
                 generation_failed = True
                 continue
 

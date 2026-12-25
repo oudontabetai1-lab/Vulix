@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import hmac
 import inspect
 import ipaddress
@@ -24,6 +25,7 @@ import weakref
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any, Mapping
 
 import httpx
@@ -620,6 +622,12 @@ def env_proxy_applies(url: str) -> bool:
     return False
 
 
+def _wire_host(url) -> str:
+    """実際に接続する名前（IDN は ``url.host`` が Unicode に戻すので、解決には使わない）。"""
+    parsed = httpx.URL(url) if isinstance(url, str) else url  # SDK は httpx2.URL を渡すことがある
+    return parsed.raw_host.decode("ascii")
+
+
 def _check_destination_ip(host: str, *, allow_private: bool, resolved: tuple[str, ...], proxy_active: bool) -> str:
     """宛先の IP / 解決結果を検査する共通純粋関数（web_tools と保存接続が共有）。"""
     if proxy_active and allow_private:
@@ -696,13 +704,13 @@ def check_request(bound: Bind | None, method: str, url: str, headers, *, verify:
         return "external_llm_not_enabled"
     if spec.provider == "web_tools" and method == "GET":
         ip_reason = _check_destination_ip(
-            httpx.URL(url).host, allow_private=False, resolved=resolved, proxy_active=False)
+            _wire_host(url), allow_private=False, resolved=resolved, proxy_active=False)
         if ip_reason:
             return ip_reason
     elif spec.saved:
         eff_proxy = env_proxy_applies(url) if proxy_active is None else bool(proxy_active)
         ip_reason = _check_destination_ip(
-            httpx.URL(url).host, allow_private=spec.allow_private, resolved=resolved, proxy_active=eff_proxy)
+            _wire_host(url), allow_private=spec.allow_private, resolved=resolved, proxy_active=eff_proxy)
         if ip_reason:
             return ip_reason
     if not _auth_matches(spec, url, headers):
@@ -766,12 +774,13 @@ def sync_event_hooks(verify: Any = True, *, trust_env: bool = True) -> dict:
         if _needs_dns(bound, request, proxy_active):
             port = request.url.port or (443 if request.url.scheme == "https" else 80)
             try:
-                infos = socket.getaddrinfo(request.url.host, port, type=socket.SOCK_STREAM)
+                infos = socket.getaddrinfo(_wire_host(request.url), port, type=socket.SOCK_STREAM)
                 resolved = tuple(info[4][0] for info in infos)
             except OSError:
                 pass
         _enforce(request, verify, resolved, proxy_active=proxy_active)
 
+    on_request.wscan_gate = True
     return {"request": [on_request], "response": [_on_response]}
 
 
@@ -785,7 +794,7 @@ def async_event_hooks(verify: Any = True, *, trust_env: bool = True) -> dict:
             port = request.url.port or (443 if request.url.scheme == "https" else 80)
             try:
                 infos = await asyncio.get_running_loop().getaddrinfo(
-                    request.url.host, port, type=socket.SOCK_STREAM)
+                    _wire_host(request.url), port, type=socket.SOCK_STREAM)
                 resolved = tuple(info[4][0] for info in infos)
             except OSError:
                 pass
@@ -794,6 +803,7 @@ def async_event_hooks(verify: Any = True, *, trust_env: bool = True) -> dict:
     async def on_response(response: httpx.Response) -> None:
         _on_response(response)
 
+    on_request.wscan_gate = True
     return {"request": [on_request], "response": [on_response]}
 
 
@@ -855,7 +865,16 @@ def isolate_saved_sdk_client(
     client: Any, provider: str, spec: ConnectionSpec, secret_store: RuntimeSecretStore,
     *, max_retries_limit: int | None = None,
 ) -> Any:
-    """保存接続用 SDK クライアントから環境変数由来の認証・組織・カスタムヘッダを除去し、保存ヘッダだけを残す。"""
+    """保存接続用 SDK クライアントから環境変数由来の認証・組織・カスタムヘッダを除去し、保存ヘッダだけを残す。
+
+    SDK の ``copy`` / ``with_options`` は作り直しで、``None`` の認証を環境変数やプロファイルから
+    探し直す（anthropic 1.x はトークン交換を境界の外の通信で行う）。複製は作り直さない形に差し替える。
+    認証プロバイダを持つ、または境界の hook が無いクライアントは使わない。
+    """
+    hooks = getattr(getattr(client, "_client", None), "event_hooks", None) or {}
+    if (getattr(client, "credentials", None) is not None
+            or not any(getattr(h, "wscan_gate", False) for h in hooks.get("request", ()))):
+        _refuse_client()
     headers = secret_store.auth_headers_for(spec.connection_id, spec.revision, spec.base_url)
     canon = llm_endpoint.canonical_provider(provider)
     if canon == "claude":
@@ -880,6 +899,9 @@ def isolate_saved_sdk_client(
         if not has_std_auth:
             custom_a["X-Api-Key"] = getattr(_anthropic, "omit", _anthropic.Omit())
         client._custom_headers = custom_a
+        if not has_std_auth:
+            # 0.86 は省略の指定をリクエスト単位でしか認めず「認証なし」と判定する。認証は保存接続と境界が決める。
+            client._validate_headers = lambda *_a, **_kw: None
     elif canon == "openai":
         # openai 2.x: OPENAI_ORG_ID / OPENAI_PROJECT_ID を必ず無効化し、非 bearer 時は Authorization も外す。
         import openai as _openai
@@ -898,31 +920,29 @@ def isolate_saved_sdk_client(
                 inner.headers.pop("authorization", None)
             for k, v in headers.items():
                 inner.headers[k] = v
-    orig_wo = getattr(client, "with_options", None)
-    if callable(orig_wo) and canon in ("claude", "openai"):
-        def _safe_with_options(*args, **kwargs):
-            if canon == "claude":
-                kwargs.setdefault("api_key", "")
-                kwargs.setdefault("auth_token", "")
-            else:
-                kwargs.setdefault("organization", "")
-                kwargs.setdefault("project", "")
-            if spec.timeout is not None and kwargs.get("timeout") is not None:
-                try:
-                    kwargs["timeout"] = min(float(kwargs["timeout"]), float(spec.timeout))
-                except (TypeError, ValueError):
-                    pass
-            if max_retries_limit is not None and kwargs.get("max_retries") is not None:
-                try:
-                    kwargs["max_retries"] = min(max(0, int(kwargs["max_retries"])), max(0, int(max_retries_limit)))
-                except (TypeError, ValueError):
-                    pass
-            return isolate_saved_sdk_client(
-                orig_wo(*args, **kwargs), provider, spec, secret_store,
-                max_retries_limit=max_retries_limit,
-            )
-        client.with_options = _safe_with_options
+    if canon in ("claude", "openai"):
+        _use_shallow_copy(client, spec, max_retries_limit)
     return client
+
+
+def _use_shallow_copy(client: Any, spec: ConnectionSpec, max_retries_limit: int | None) -> None:
+    """``copy`` / ``with_options`` を、``__init__`` を通さない複製にする（上限は超えない）。"""
+
+    def with_options(*, timeout: Any = None, max_retries: int | None = None):
+        clone = copy.copy(client)
+        # ``messages`` などのキャッシュは元のクライアントを指したままなので、作り直させる。
+        for name in [n for n in vars(clone) if isinstance(getattr(type(clone), n, None), cached_property)]:
+            delattr(clone, name)
+        if timeout is not None:
+            clone.timeout = timeout if spec.timeout is None else min(float(timeout), float(spec.timeout))
+            clone._timeout_overridden = True  # anthropic 1.x が長い既定値へ置き換えないように
+        if max_retries is not None:
+            clone.max_retries = (max_retries if max_retries_limit is None
+                                 else min(max_retries, max_retries_limit))
+        _use_shallow_copy(clone, spec, max_retries_limit)
+        return clone
+
+    client.copy = client.with_options = with_options
 
 
 def sync_client(cls=None, **kwargs):

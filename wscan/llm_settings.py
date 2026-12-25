@@ -64,6 +64,7 @@ class LoadedSavedLLM:
     errors: tuple[dict[str, Any], ...]
     usable: bool
     valid_indices: Mapping[str, int] = ()
+    broken: bool = False  # ``llm`` 節の構造が壊れていて、接続を 1 つも読めない
 
 
 def _normalize_host(host: str) -> str | None:
@@ -469,7 +470,7 @@ def load_saved_llm(raw: Any) -> LoadedSavedLLM:
     if raw is None or raw == {}:
         return LoadedSavedLLM((), (), {}, (), True, {})
     if not isinstance(raw, Mapping):
-        return LoadedSavedLLM((), (), {}, ({"id": "", "reason": "llm 設定がオブジェクトではありません。"},), False, {})
+        return LoadedSavedLLM((), (), {}, ({"id": "", "reason": "llm 設定がオブジェクトではありません。"},), False, {}, True)
     errors: list[dict[str, Any]] = [
         {"id": "", "reason": "未対応の llm 設定項目が含まれています。"} for k in raw if k not in STORED_TOP_KEYS
     ]
@@ -488,7 +489,7 @@ def load_saved_llm(raw: Any) -> LoadedSavedLLM:
     raw_conns = raw.get("connections", [])
     if not isinstance(raw_conns, list):
         errors.append({"id": "", "reason": "llm.connections が配列ではありません。"})
-        return LoadedSavedLLM((), (), revisions, tuple(errors), False, {})
+        return LoadedSavedLLM((), (), revisions, tuple(errors), False, {}, True)
     if len(raw_conns) > MAX_CONNECTIONS:
         errors.append({"id": "", "reason": f"保存接続が上限（{MAX_CONNECTIONS} 件）を超えています。"})
     parsed, seen, valid_indices = [], set(), {}

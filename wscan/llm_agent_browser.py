@@ -1162,7 +1162,7 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
                       "organization": "", "project": "", "base_url": saved_spec.base_url}
             api_key = None
         else:
-            api_key = api_key_override or llm_endpoint.resolve_api_key(
+            api_key = api_key_override if api_key_override is not None else llm_endpoint.resolve_api_key(
                 provider, llm_endpoint.resolve_instance_base(provider, base_url))
             if not api_key:
                 raise RuntimeError(
@@ -1389,6 +1389,7 @@ class AgentBrowserScanner:
         saved_connection=None,
         secret_store=None,
         config_snapshot=None,
+        llm_api_key: str | None = None,
     ):
         # CDP / SecurityWatchdog が scheme 無し URL を拒否するため補完する。
         raw_target_url = str(target_url or "").strip()
@@ -1467,7 +1468,8 @@ class AgentBrowserScanner:
         # 明示されたフォールバック候補 (EffectiveLLM, API キー)。起動前の選択にだけ使う。
         self.llm_fallbacks = list(llm_fallbacks or [])
         self.llm_max_retries = max(0, int(llm_max_retries))
-        self.llm_api_key: str | None = None
+        # None は環境変数の既定。文字列は ``llm_connection`` で選んだ接続のキーだけ（"" は付けない）。
+        self.llm_api_key = llm_api_key
         self.llm_connection_trace: dict[str, str] = {}
         self.llm_input_block_gaps: list[str] = []
         self.allowed_llm_endpoints = allowed_llm_endpoints
@@ -2715,6 +2717,8 @@ class AgentBrowserScanner:
         # 保存接続が主のときは env のキーを一切読まない。
         if self.saved_connection is not None:
             key = None
+        elif self.llm_api_key is not None:
+            key = self.llm_api_key
         else:
             key = (
                 os.environ.get("ANTHROPIC_API_KEY") if self.llm_provider == "claude"

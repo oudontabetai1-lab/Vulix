@@ -1623,6 +1623,13 @@ def _agent_llm_fallback_args(provider: str, model: str, ollama_url: str, base_ur
             "secret_store": secret_store or fallback_store}
 
 
+def _agent_selected_key_args(resolved) -> dict:
+    """``llm_connection`` で選んだ OpenAI 系の接続は、そのキーだけを Agent に渡す（env の既定を使わせない）。"""
+    if resolved is None or resolved.selected_key is None:
+        return {}
+    return {"llm_api_key": resolved.selected_key}
+
+
 def _agent_saved_fallback_state(monitor):
     """Agent の候補だけに使う保存接続の状態（主接続は呼び出し側が決める）。"""
     saved_raw, corrupt = _load_saved_llm_state(monitor)
@@ -4451,6 +4458,7 @@ async def run_serve(args):
                     llm_base_url=_ag_base,
                     **_agent_llm_fallback_args(_ag_prov, _ag_model, _ag_oll, _ag_base,
                                                _agent_saved_fallback_state(monitor), _agent_store),
+                    **_agent_selected_key_args(_resolved_agent),
                     llm_timeout_seconds=_saved_limit(cfg, "llm_timeout_seconds", _timeouts["llm_timeout"],
                                                      _agent_saved.timeout if _agent_saved else None),
                     llm_max_retries=_saved_limit(cfg, "llm_max_retries", _serve_ints["llm_max_retries"],
@@ -4638,6 +4646,7 @@ async def run_serve(args):
                     llm_base_url=_rc_base,
                     **_agent_llm_fallback_args(_rc_prov, _rc_model, _rc_oll, _rc_base,
                                                _agent_saved_fallback_state(monitor), _recon_store),
+                    **_agent_selected_key_args(_resolved_recon),
                     llm_timeout_seconds=_saved_limit(cfg, "llm_timeout_seconds", _timeouts["llm_timeout"],
                                                      _recon_saved.timeout if _recon_saved else None),
                     llm_max_retries=_saved_limit(cfg, "llm_max_retries", _serve_ints["llm_max_retries"],
