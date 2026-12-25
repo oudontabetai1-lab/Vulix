@@ -651,6 +651,7 @@ def test_e2e_findings_traffic_match_url_exact_vs_base_only_and_secret_safety(ui_
 @pytest.mark.parametrize(
     ("case_id", "raw_url", "field_name", "secret_val"),
     [
+        ("normal", "http://127.0.0.1:8000/secret-case?q=NORMAL_100", "q", ""),
         ("token", "http://127.0.0.1:8000/secret-case?token=TOK_SECRET_101", "token", "TOK_SECRET_101"),
         ("password", "http://127.0.0.1:8000/secret-case?password=PWD_SECRET_202", "password", "PWD_SECRET_202"),
         ("csrf_q", "http://127.0.0.1:8000/secret-case?csrf_token=CSRF_SECRET_303&q=PAY_303", "q", "CSRF_SECRET_303"),
@@ -660,7 +661,7 @@ def test_e2e_findings_traffic_match_url_exact_vs_base_only_and_secret_safety(ui_
 def test_e2e_findings_secret_urls_chat_attach_browser_traffic_count_and_crawl_node(
     ui_harness: UIHarness, case_id: str, raw_url: str, field_name: str, secret_val: str
 ):
-    """秘密値を含む Finding URL でチャット添付・ブラウザで開く・Traffic Finding 件数・Crawl ノード遷移がすべて正しく動く。"""
+    """通常および秘密値を含む Finding URL で添付・ブラウザ・Traffic/Crawl からの Findings 遷移が正しく動く。"""
     require_browser()
     scan_id = f"scan_secret_flow_{case_id}"
     decoy_url = "http://127.0.0.1:8000/secret-case?decoy=1"
@@ -676,7 +677,18 @@ def test_e2e_findings_secret_urls_chat_attach_browser_traffic_count_and_crawl_no
             "evidence_type": "reflected",
             "evidence": "reflected payload",
             "verification_state": "reproduced",
-        }
+        },
+        {
+            "check_type": "sqli",
+            "severity": "low",
+            "url": "http://127.0.0.1:8000/unrelated-page?z=9",
+            "field_name": "z",
+            "method": "GET",
+            "payload": "1",
+            "evidence_type": "error",
+            "evidence": "sql error",
+            "verification_state": "reproduced",
+        },
     ]
     d = _seed_scan(
         ui_harness.output_dir,
@@ -694,7 +706,7 @@ def test_e2e_findings_secret_urls_chat_attach_browser_traffic_count_and_crawl_no
     try:
         # 1. Findings で対象を選択
         page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_id}", wait_until="domcontentloaded")
-        card = page.locator("#findingsListContent .findings-list-card").first
+        card = page.locator("#findingsListContent .findings-list-card", has_text="XSS").first
         card.wait_for(state="visible")
         card.click()
 
@@ -708,7 +720,8 @@ def test_e2e_findings_secret_urls_chat_attach_browser_traffic_count_and_crawl_no
         crawl_cross.wait_for(state="visible")
         assert crawl_cross.get_attribute("href") == f"#/crawl?scan={scan_id}&node={expected_node_id}"
         crawl_action = page.locator("#findingsDetailContent a.findings-action-btn[href*='#/crawl']")
-        assert secret_val not in (crawl_action.get_attribute("href") or "")
+        if secret_val:
+            assert secret_val not in (crawl_action.get_attribute("href") or "")
 
         # 4. チャットへの添付が解決すること（missing にならない）
         attach_btn = page.locator("#findingsDetailContent .ctx-attach-btn")
@@ -729,8 +742,10 @@ def test_e2e_findings_secret_urls_chat_attach_browser_traffic_count_and_crawl_no
         chip = page.locator(".ctx-chat-chip", has_text=ev_id)
         chip.wait_for(state="visible")
         assert "ctx-chip-missing" not in (chip.get_attribute("class") or "")
+        page.locator("#ctxChatCloseBtn").click()
+        page.locator("#contextChatPanel").wait_for(state="hidden")
 
-        # 5. Traffic の行の Finding 件数が 1 件として数えられること
+        # 5. Traffic の行の「Findings (1 件)」を実際に押し、自分の Finding が一覧に出ること
         page.goto(f"{ui_harness.server_url}/app#/traffic?scan={scan_id}&entry=req_case_01", wait_until="domcontentloaded")
         page.locator('tr[data-entry-id="req_case_01"].active').wait_for(state="visible")
         findings_link = page.locator("#trafficSurface a.traffic-cross-link:has-text('Findings')")
@@ -740,6 +755,42 @@ def test_e2e_findings_secret_urls_chat_attach_browser_traffic_count_and_crawl_no
             ".some((a) => (a.textContent || '').includes('Findings (1 件)'))"
         )
         assert "Findings (1 件)" in findings_link.inner_text()
+        with page.expect_response(lambda r: f"/api/v1/scans/{scan_id}/findings" in r.url and r.status == 200):
+            findings_link.click()
+        page.wait_for_function(
+            "() => location.hash.startsWith('#/findings') && location.hash.includes('url=')"
+            " && !document.getElementById('findingsSurface')?.hidden"
+            " && !!document.querySelector('#findingsListContent .findings-list-card, #findingsListContent .findings-empty-state')"
+        )
+        cards_after_traffic = page.locator("#findingsListContent .findings-list-card")
+        assert cards_after_traffic.count() == 1
+        assert "XSS" in cards_after_traffic.first.inner_text()
+
+        # 6. Crawl の node から Findings へ移る場合も自分の Finding が一覧に出ること（token / password / csrf）
+        if case_id in ("token", "password", "csrf_q"):
+            page.goto(f"{ui_harness.server_url}/app#/crawl?scan={scan_id}&node={expected_node_id}", wait_until="domcontentloaded")
+            crawl_to_findings = page.locator("a.crawl-findings-deep-link")
+            crawl_to_findings.wait_for(state="visible")
+            with page.expect_response(lambda r: f"/api/v1/scans/{scan_id}/findings" in r.url and r.status == 200):
+                crawl_to_findings.click()
+            page.wait_for_function(
+                "() => location.hash.startsWith('#/findings') && location.hash.includes('url=')"
+                " && !document.getElementById('findingsSurface')?.hidden"
+                " && !!document.querySelector('#findingsListContent .findings-list-card, #findingsListContent .findings-empty-state')"
+            )
+            cards_after_crawl = page.locator("#findingsListContent .findings-list-card")
+            assert cards_after_crawl.count() == 1
+            assert "XSS" in cards_after_crawl.first.inner_text()
+
+        # filterFindings の空 URL・traffic_match_url なし Finding の挙動が変わらないことを併せて確認
+        if case_id == "normal":
+            edge = page.evaluate("""() => {
+                const fm = window.VulixFindingsModule;
+                const emptyRes = fm.filterFindings([{ check_type: 'xss', url: '' }], { url: 'http://127.0.0.1:8000/a' });
+                const noMatchRes = fm.filterFindings([{ check_type: 'xss', url: 'http://127.0.0.1:8000/other' }], { url: 'http://127.0.0.1:8000/a' });
+                return { emptyLen: emptyRes.length, noMatchLen: noMatchRes.length };
+            }""")
+            assert edge == {"emptyLen": 1, "noMatchLen": 0}
         ui_harness.assert_no_errors(page)
     finally:
         page.close()

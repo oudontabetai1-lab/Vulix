@@ -278,10 +278,15 @@
 
       // URL filter
       if (urlFilter) {
-        const fUrl = String(f.url || '').toLowerCase();
-        const normFUrl = fUrl.replace(/\/$/, '');
         const normFilter = urlFilter.replace(/\/$/, '');
-        if (normFUrl !== normFilter && !fUrl.includes(urlFilter) && !urlFilter.includes(normFUrl)) {
+        const matchesUrlCandidate = function (raw) {
+          const fUrl = String(raw || '').toLowerCase();
+          const normFUrl = fUrl.replace(/\/$/, '');
+          return normFUrl === normFilter || fUrl.includes(urlFilter) || urlFilter.includes(normFUrl);
+        };
+        const hasMatchUrl = typeof f.traffic_match_url === 'string' && f.traffic_match_url.trim() !== '';
+        const matched = matchesUrlCandidate(f.url) || (hasMatchUrl && matchesUrlCandidate(f.traffic_match_url));
+        if (!matched) {
           return false;
         }
       }
@@ -291,6 +296,7 @@
         const target = (
           (f.check_type || '') + ' ' +
           (f.url || '') + ' ' +
+          (f.traffic_match_url || '') + ' ' +
           (f.field_name || '') + ' ' +
           (f.payload || '') + ' ' +
           (f.evidence || '')
