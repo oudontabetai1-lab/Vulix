@@ -375,6 +375,11 @@ OTHER = item("http://fixture.test/item", labels="Go", hidden_digest="id-2")
     ([SAME, SAME], 1, [SAME, SAME], set(), "ambiguous"),
     ([SAME, OTHER], 1, [SAME, {**OTHER, "hidden_digest": "id-9"}], set(), "ambiguous"),
     ([SAME, OTHER], 1, [SAME], set(), "changed"),
+    # 送り先の path が変わっても、中身で当てるか、全部飛ばす
+    ([item("http://fixture.test/item/aaa/delete", labels="Delete"), ARCHIVE], 0,
+     [item("http://fixture.test/item/bbb/delete", labels="Delete"), ARCHIVE], {1}, "changed"),
+    ([item("http://fixture.test/item/aaa/delete", labels="Delete"), ARCHIVE], 0,
+     [item("http://fixture.test/item/bbb/remove", labels="Remove"), ARCHIVE], set(), "ambiguous"),
 ])
 def test_skip_follows_the_chosen_form(tmp_path, before, chosen, after, sent, reason):
     got, engine = resumed_sends(tmp_path, before, chosen, after)
@@ -384,6 +389,14 @@ def test_skip_follows_the_chosen_form(tmp_path, before, chosen, after, sent, rea
     if reason:
         html = engine._render_report_templates().read_text(encoding="utf-8")
         assert {"ambiguous": "見分けられない", "changed": "フォームが変わっている"}[reason] in html
+
+
+def test_secrets_in_the_destination_are_not_kept_in_the_reference():
+    form = item("http://user:dummy-pass@fixture.test/item?do=delete&access_token=dummy-token")
+
+    ref = _form_skip_ref(LIST + "?session_id=dummy-session", form, "reason")
+
+    assert "dummy" not in str(ref) and "do=delete" in ref[3]
 
 
 def test_review_can_release_a_skip_that_no_longer_matches_exactly(tmp_path):

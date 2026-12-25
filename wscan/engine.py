@@ -430,10 +430,12 @@ def _api_plan_field_name(method: str, url: str, pointer: str) -> str:
 def _skip_url_key(url: str) -> str:
     """飛ばした欄の照合・保存に使う URL キー（次の実行でも一致するもの）。
 
+    ``key_url`` は登録済みの値しか伏せないので、秘密らしい名前の引数と userinfo は先に落とす。
     ``key_url`` の伏せ字には実行ごとに変わる印があり、そのままだと再開で指定が外れて黙って
     検査する。印の中身だけ落とす（秘密の値だけが違う URL は同じページとして扱う）。
     """
-    return re.sub("\x1e[^\x1e]*\x1e", "\x1e\x1e", key_url(url))
+    safe = url_scope.redact_url(url, drop_userinfo=True)
+    return re.sub("\x1e[^\x1e]*\x1e", "\x1e\x1e", key_url(safe))
 
 
 def _form_skip_ref(page_url: str, form: dict, name: str) -> tuple:
@@ -455,7 +457,8 @@ def _match_form_skips(skips, page_url: str, forms: list, form: dict, name: str) 
     """この欄に当たる保存済みの指定を ``(指定, 理由)`` で返す（純粋）。理由は 1 対 1 なら ""。
 
     送り先と中身の両方、送り先だけ、中身だけの順に照合し、どれでも絞れなければ
-    同じ path のフォームすべてに当てる（止めたフォームへ送らないことを優先する）。
+    同じ path のフォームすべてに当てる。同じ path も無ければ、中身が同じもの、それも無ければ
+    この欄を持つ同じ method のフォームすべて（止めたフォームへ送らないことを優先する）。
     """
     ref = _form_skip_ref(page_url, form, name)
     peers = [_form_skip_ref(page_url, other, name) for other in forms
@@ -474,6 +477,8 @@ def _match_form_skips(skips, page_url: str, forms: list, form: dict, name: str) 
             or [p for p in near if p[3] == saved[3]]
             or [p for p in near if p[4] == saved[4]]
             or near
+            or [p for p in peers if p[4] == saved[4]]
+            or peers
         )
         if ref in hit:
             reason = "ambiguous" if len(hit) > 1 else "" if hit[0] == saved else "changed"
@@ -483,7 +488,7 @@ def _match_form_skips(skips, page_url: str, forms: list, form: dict, name: str) 
 
 _SKIP_REASONS = {
     "ambiguous": "指定先を見分けられないため、同じ形のフォームをすべて飛ばしました",
-    "changed": "指定したときとフォームが変わっているため、同じ送り先のフォームを飛ばしました",
+    "changed": "指定したときとフォームが変わっているため、該当しうるフォームを飛ばしました",
 }
 
 

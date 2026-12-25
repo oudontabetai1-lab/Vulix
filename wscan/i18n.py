@@ -138,7 +138,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
         ),
         "report.coverage.user_skipped": "利用者が飛ばした欄（検査していません）: {count} 件",
         "report.coverage.user_skipped.ambiguous": "指定先を見分けられないため、同じ形のフォームをすべて飛ばしました",
-        "report.coverage.user_skipped.changed": "指定したときとフォームが変わっているため、同じ送り先のフォームを飛ばしました",
+        "report.coverage.user_skipped.changed": "指定したときとフォームが変わっているため、該当しうるフォームを飛ばしました",
         "report.coverage.check.heading": "検査カバレッジ（in-scope の scanner）",
         "report.coverage.check.summary": (
             "検査対象: <strong>{selected}</strong> / <strong>{total}</strong> 種類 "
@@ -295,7 +295,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
         ),
         "report.coverage.user_skipped": "Fields skipped by the user (not tested): {count}",
         "report.coverage.user_skipped.ambiguous": "The chosen form could not be told apart, so every matching form was skipped",
-        "report.coverage.user_skipped.changed": "The form changed since it was chosen, so forms with the same destination were skipped",
+        "report.coverage.user_skipped.changed": "The form changed since it was chosen, so every form it could be was skipped",
         "report.coverage.check.heading": "Check coverage (in-scope scanners)",
         "report.coverage.check.summary": (
             "In scope: <strong>{selected}</strong> / <strong>{total}</strong> check types "

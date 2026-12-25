@@ -451,16 +451,22 @@ def _redact_multipart(text: str) -> str:
 _RE_INPUT_TAG = re.compile(r"(?i)<input(?=[\s/])")
 _RE_ATTRIBUTE = re.compile(
     r"""[\s/]*+([^\s=<>/"']++)(?:\s*+=\s*+("[^"]*+"?|'[^']*+'?|[^\s<>"']++))?""")
-_MAX_TAG_CHARS = 4096   # 閉じない引用符が並ぶ本文でも、要素ごとに読む量を抑える
+_MAX_TAG_CHARS = 4096   # 読み終えた範囲の中から始まる要素を読み直す量の上限
 
 
 def _redact_html_inputs(text: str) -> str:
-    """秘密らしい名前の input の value を、属性の順に依らず伏せる。"""
-    pieces, done = [], 0
+    """秘密らしい名前の input の value を、属性の順に依らず伏せる。
+
+    閉じていない引用符の value は、切り詰めで名前が欠けた可能性があるので名前に依らず伏せる。
+    """
+    pieces, done, scanned = [], 0, 0
     for tag in _RE_INPUT_TAG.finditer(text):
         if tag.start() < done:
             continue
-        position, limit = tag.end(), tag.end() + _MAX_TAG_CHARS
+        position = tag.end()
+        # 長い属性で打ち切ると名前や値を見落とすので、初めて読む範囲は最後まで読む。
+        # 読み終えた範囲の中（属性値の中の記述など）は量を抑え、全体を線形に保つ
+        limit = len(text) if tag.start() >= scanned else position + _MAX_TAG_CHARS
         sensitive, value = False, None
         while attribute := _RE_ATTRIBUTE.match(text, position, limit):
             position = attribute.end()
@@ -470,13 +476,16 @@ def _redact_html_inputs(text: str) -> str:
                     (attribute.group(2) or "").strip("\"'"))
             elif key == "value" and attribute.group(2):
                 value = attribute.span(2)
-        if sensitive and value:
+        scanned = max(scanned, position)
+        if value:
             start, end = value
+            unterminated = False
             if text[start] in "\"'":
+                unterminated = end - start < 2 or text[end - 1] != text[start]
                 start += 1
-                if end > start and text[end - 1] == text[value[0]]:
+                if not unterminated:
                     end -= 1
-            if end > start:
+            if end > start and (sensitive or unterminated):
                 pieces.extend((text[done:start], _REDACTED))
                 done = end
     pieces.append(text[done:])
