@@ -283,6 +283,7 @@ def coerce_input_event(ev: dict) -> dict | None:
     - ``text``             … ``text``（長さ制限）。
     - ``key``              … ``key``（白リスト）。
     - ``navigate``         … ``url``（http(s) のみ）。
+    - ``refresh``          … 今の画面を送り直す（利用者の操作ではない）。
     """
     if not isinstance(ev, dict):
         return None
@@ -315,6 +316,8 @@ def coerce_input_event(ev: dict) -> dict | None:
         if not url.startswith(("http://", "https://")):
             return None
         return {"type": "navigate", "url": url}
+    if etype == "refresh":
+        return {"type": "refresh"}
     return None
 
 
@@ -334,6 +337,9 @@ AUTO_STOP_REASON_MESSAGES: dict[str, str] = {
         "最後の操作から15分経過したため、遠隔ブラウザを自動停止し記録を保存しました。"
     ),
 }
+
+
+AUTO_STOP_SAVE_FAILED_MESSAGE = "遠隔ブラウザを自動停止しましたが、記録の保存に失敗しました。"
 
 
 def evaluate_remote_auto_stop(
@@ -395,12 +401,6 @@ class RemoteBrowserWatchdog:
             except Exception:
                 pass
             self._timer_handle = None
-
-    def cancel(self) -> None:
-        self._cancel_timer()
-        for task in list(self._stop_tasks):
-            task.cancel()
-        self._stop_tasks.clear()
 
     def _reschedule(self) -> None:
         self._cancel_timer()
@@ -486,12 +486,14 @@ class RemoteBrowserWatchdog:
                     self._session = None
                     self._disconnected_at = None
                 return False
-            await session.stop()
-            session.stop_reason = reason
-            session.stop_reason_message = AUTO_STOP_REASON_MESSAGES.get(reason, "")
-            if session is self._session:
-                self._session = None
-                self._disconnected_at = None
+            try:
+                await session.stop()
+                session.stop_reason_message = AUTO_STOP_REASON_MESSAGES.get(reason, "")
+            finally:
+                session.stop_reason = reason
+                if session is self._session:
+                    self._session = None
+                    self._disconnected_at = None
             return True
 
     async def check_and_stop(self) -> str | None:
@@ -514,7 +516,12 @@ class RemoteBrowserWatchdog:
         if reason is None:
             self._reschedule()
             return None
-        stopped = await self.stop_session(session, reason=reason)
+        try:
+            stopped = await self.stop_session(session, reason=reason)
+        except Exception as exc:
+            session.last_error = f"manual crawl save failed: {type(exc).__name__}"
+            session.stop_reason_message = AUTO_STOP_SAVE_FAILED_MESSAGE
+            stopped = True
         if stopped and self._on_auto_stop is not None:
             await self._on_auto_stop(session, reason, getattr(session, "stop_reason_message", ""))
         return reason if stopped else None
@@ -1631,6 +1638,12 @@ class ManualCrawlSession:
                     if not _same_origin(norm["url"], self.start_url):
                         return {"ok": False, "error": "out of scope"}
                     await page.goto(norm["url"], wait_until="commit", timeout=15_000)
+                elif etype == "refresh":
+                    # 静止ページは次のフレームが来ないので撮り直す（描画確定待ち中は確定側が送る）。
+                    if self._cdp is not None and not self._settling:
+                        data = await self._capture_viewport(self._cdp)
+                        if data:
+                            await self._emit_frame(data)
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
         return {"ok": True, "type": norm["type"]}

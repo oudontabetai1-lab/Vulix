@@ -5004,7 +5004,8 @@ class MonitorServer:
             if session is not None and getattr(session, "streaming", False):
                 from wscan.manual_crawl import coerce_input_event
                 ev = msg.get("event") or {}
-                if coerce_input_event(ev) is not None:
+                # refresh は画面の自動要求なので、無操作の時間は延ばさない。
+                if (coerce_input_event(ev) or {}).get("type") not in (None, "refresh"):
                     self._manual_crawl_watchdog.on_activity(session)
                 try:
                     asyncio.get_running_loop().create_task(session.input_event(ev))
@@ -5775,7 +5776,9 @@ class MonitorServer:
         スクリーンキャストのフレームのように毎秒大量に流れるイベントは
         ``event_history`` に積まず、不要なメモリ増加を防ぐ。
         """
-        event = {"type": event_type, "timestamp": time.time(), "data": data or {}}
+        # backend_version が無いと画面側は接続が古いと判定し、以後の全イベントを捨てる。
+        event = {"type": event_type, "timestamp": time.time(), "data": data or {},
+                 "backend_version": self._capability_schema_version()}
         payload = json.dumps(event)
         await self._publish_ws(payload)
 
