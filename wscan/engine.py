@@ -4114,6 +4114,22 @@ class ScanEngine:
             before_status=401, after_status=status, after_body=body)
         return True if proof == "verified" else None
 
+    @staticmethod
+    def _format_seed_load_error(label: str, exc: BaseException) -> str:
+        """シード読込失敗の安全な理由文（例外の型名と、あれば行・列のみ。本文やパスは含めない）。"""
+        loc = ""
+        for err in (exc, getattr(exc, "__cause__", None)):
+            if err is None:
+                continue
+            mark = getattr(err, "problem_mark", None)
+            if mark is not None and isinstance(getattr(mark, "line", None), int) and isinstance(getattr(mark, "column", None), int):
+                loc = f" (line {mark.line + 1}, col {mark.column + 1})"
+                break
+            if isinstance(getattr(err, "lineno", None), int) and isinstance(getattr(err, "colno", None), int):
+                loc = f" (line {err.lineno}, col {err.colno})"
+                break
+        return f"{label}読み込み失敗: {type(exc).__name__}{loc}"
+
     def _allowed_seed_hosts(self) -> set[str]:
         """対象範囲（target_url / target_urls / access_urls）の正規化ホスト集合を返す。"""
         from urllib.parse import urlsplit
@@ -5108,11 +5124,19 @@ class ScanEngine:
         # O: HAR ファイルインポート — 対象範囲内の URL・Cookie・認証ヘッダだけを取り込む
         if self.har_path:
             try:
-                from wscan.har_importer import HarImporter, filter_har_seed_for_scope
+                from wscan.har_importer import (
+                    HarImporter,
+                    filter_har_seed_for_scope,
+                    seed_origin_set,
+                )
                 har_seed = HarImporter().load(self.har_path)
+                attack_origins = seed_origin_set([self.target_url, *self.target_urls])
+                access_origins = seed_origin_set([self.target_url, *self.target_urls, *self.access_urls])
                 filtered_har = filter_har_seed_for_scope(
                     har_seed,
                     is_url_allowed=lambda u: self._is_access_allowed_url(u) and not self._is_url_excluded(u),
+                    attack_origins=attack_origins,
+                    access_origins=access_origins,
                     allowed_hosts=self._allowed_seed_hosts(),
                     has_existing_header=self.header_manager.has,
                 )
@@ -5129,6 +5153,16 @@ class ScanEngine:
                     console.print(f"  [yellow][O-HAR] {msg}[/yellow]")
                     if self.monitor:
                         await self.monitor.emit_status(msg, "warning")
+                # 利用者指定のヘッダがある場合は未認証ではないので、採れた扱いにする。
+                if (filtered_har.had_input_cookies or filtered_har.had_input_headers) and not (
+                    filtered_har.cookies
+                    or filtered_har.headers
+                    or filtered_har.skipped_existing_headers
+                ):
+                    self.wave_errors.append(
+                        f"HAR 取り込みで資格情報がすべて除外されました（理由: 対象範囲外/出どころ不一致）: "
+                        f"Cookie 除外 {filtered_har.dropped_cookies} 件, ヘッダ 除外 {filtered_har.dropped_headers} 件"
+                    )
                 for _hurl in filtered_har.urls:
                     if _hurl not in self.visited_urls:
                         self.visited_urls.add(_hurl)
@@ -5138,7 +5172,7 @@ class ScanEngine:
                 if filtered_har.headers:
                     await self.header_manager.update(filtered_har.headers)
             except Exception as _har_err:
-                reason = f"HAR 読み込み失敗: {type(_har_err).__name__}: {_har_err}"
+                reason = self._format_seed_load_error("HAR ", _har_err)
                 console.print(f"  [yellow][O-HAR] {reason}[/yellow]")
                 self.wave_errors.append(reason)
                 if self.monitor:
@@ -5198,19 +5232,25 @@ class ScanEngine:
                 if manual_seed.cookies:
                     await self.browser.page.context.add_cookies(manual_seed.cookies)
             except Exception as _manual_err:
-                console.print(f"  [yellow][Manual Crawl] 読み込み失敗: {_manual_err}[/yellow]")
+                reason = self._format_seed_load_error("手動巡回", _manual_err)
+                console.print(f"  [yellow][Manual Crawl] {reason}[/yellow]")
+                self.wave_errors.append(reason)
+                if self.monitor:
+                    await self.monitor.emit_status(reason, "warning")
 
         # API ファースト検査 — OpenAPI/Swagger/Postman スペックから対象範囲内の
         # エンドポイント・共通ヘッダ・JSON 操作（mass_assignment 等が使う）をシードする。
         if self.api_spec_path:
             try:
                 from wscan.api_spec_importer import ApiSpecImporter, filter_api_seed_for_scope
+                from wscan.har_importer import seed_origin_set
                 api_seed = ApiSpecImporter().load(self.api_spec_path, self.target_url)
+                attack_origins = seed_origin_set([self.target_url, *self.target_urls])
                 filtered_api = filter_api_seed_for_scope(
                     api_seed,
                     is_access_allowed=lambda u: self._is_access_allowed_url(u) and not self._is_url_excluded(u),
                     is_attack_allowed=lambda u: self._is_attack_target_url(u) and not self._is_url_excluded(u),
-                    allowed_hosts=self._allowed_seed_hosts(),
+                    attack_origins=attack_origins,
                     has_existing_header=self.header_manager.has,
                 )
                 console.print(
@@ -5218,27 +5258,34 @@ class ScanEngine:
                     f"{len(filtered_api.requests)} JSON 操作を取り込みました"
                 )
                 if any((filtered_api.dropped_urls, filtered_api.dropped_requests,
-                        filtered_api.dropped_cookies, filtered_api.dropped_headers)):
+                        filtered_api.dropped_headers)):
                     msg = (
                         f"API 仕様取り込みで対象範囲外を除外しました（理由: 対象範囲外/除外設定）: "
                         f"URL {filtered_api.dropped_urls} 件, JSON 操作 {filtered_api.dropped_requests} 件, "
-                        f"Cookie {filtered_api.dropped_cookies} 件, ヘッダ {filtered_api.dropped_headers} 件"
+                        f"ヘッダ {filtered_api.dropped_headers} 件"
                     )
                     console.print(f"  [yellow][API] {msg}[/yellow]")
                     if self.monitor:
                         await self.monitor.emit_status(msg, "warning")
+                if (
+                    filtered_api.had_input_headers
+                    and not filtered_api.headers
+                    and filtered_api.skipped_existing_headers == 0
+                ):
+                    self.wave_errors.append(
+                        f"API 仕様取り込みで認証ヘッダがすべて除外されました（理由: 対象範囲外/出どころ不一致）: "
+                        f"ヘッダ 除外 {filtered_api.dropped_headers} 件"
+                    )
                 for _aurl in filtered_api.urls:
                     if _aurl not in self.visited_urls:
                         self.visited_urls.add(_aurl)
                         queue.append((_aurl, 0, self.target_url))
                 self.api_seed_requests.extend(filtered_api.requests)
                 self.api_seed_urls.update(filtered_api.api_seed_urls)
-                if filtered_api.cookies:
-                    await self.browser.page.context.add_cookies(filtered_api.cookies)
                 if filtered_api.headers:
                     await self.header_manager.update(filtered_api.headers)
             except Exception as _api_err:
-                reason = f"API 仕様読み込み失敗: {type(_api_err).__name__}: {_api_err}"
+                reason = self._format_seed_load_error("API 仕様", _api_err)
                 console.print(f"  [yellow][API] {reason}[/yellow]")
                 self.wave_errors.append(reason)
                 if self.monitor:
@@ -5292,9 +5339,9 @@ class ScanEngine:
                     if proxy_hdrs:
                         await self.header_manager.update(proxy_hdrs)
             except Exception as _proxy_err:
-                msg = f"Proxy エクスポート読み込み失敗: {_proxy_err}"
+                msg = self._format_seed_load_error("Proxy エクスポート", _proxy_err)
                 console.print(f"  [yellow][Proxy Export] {msg}[/yellow]")
-                self._record_scan_note(f"proxy_export_error:{type(_proxy_err).__name__}:{_proxy_err}")
+                self._record_scan_note(f"proxy_export_error:{type(_proxy_err).__name__}:load_failed")
                 if self.monitor:
                     await self.monitor.emit_status(f"⚠️ {msg}", "warning")
 

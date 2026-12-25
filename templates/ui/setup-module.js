@@ -2648,6 +2648,7 @@
       fileInput.addEventListener('change', async () => {
         const file = fileInput.files && fileInput.files[0];
         if (!file || inFlight || !isSetupActive()) return;
+        const valueAtStart = input.value;
         inFlight = true;
         localSeq += 1;
         const mySeq = localSeq;
@@ -2662,12 +2663,21 @@
             return;
           }
           if (res && res.ok && res.data && typeof res.data.path === 'string') {
-            input.value = res.data.path;
-            markSource(key, 'screen');
-            handleConfigChange();
             const safeName = String(res.data.name || file.name || 'file');
             const sizeText = formatByteSize(res.data.size != null ? res.data.size : file.size);
-            setTransferStatus(statusEl, 'success', `✓ ${safeName} (${sizeText})`);
+            if (input.value === valueAtStart) {
+              input.value = res.data.path;
+              markSource(key, 'screen');
+              handleConfigChange();
+              setTransferStatus(statusEl, 'success', `✓ ${safeName} (${sizeText})`);
+            } else {
+              // アップロード中に利用者が欄を書き換えた場合は上書きせず、アップロード先パスを状態欄へ示す。
+              setTransferStatus(
+                statusEl,
+                'success',
+                `✓ ${safeName} (${sizeText}) をアップロード済み（手入力を保持。保存先: ${res.data.path}）`,
+              );
+            }
           } else {
             // 失敗時は前の値を消さない。
             setTransferStatus(statusEl, 'error', `✗ ${describeTransferError(res, 'アップロードに失敗しました')}`);
@@ -2690,6 +2700,9 @@
         resetInFlight: () => {
           inFlight = false;
           try { fileInput.value = ''; } catch (_) {}
+          if (statusEl.className && statusEl.className.includes('is-loading')) {
+            setTransferStatus(statusEl, '', '');
+          }
           syncControlDisabled();
         },
       });
@@ -2814,6 +2827,9 @@
         resetInFlight: () => {
           inFlight = false;
           try { fileInput.value = ''; } catch (_) {}
+          if (statusEl.className && statusEl.className.includes('is-loading')) {
+            setTransferStatus(statusEl, '', '');
+          }
           syncControlDisabled();
         },
       });

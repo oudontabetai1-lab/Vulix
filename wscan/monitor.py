@@ -1276,6 +1276,16 @@ class MonitorServer:
                 await file.close()
                 return JSONResponse({"error": str(exc)}, status_code=400)
 
+            # 書き込む前に、アップロード先（リンク解決後）が output/ の中であることを検査する。
+            try:
+                rel_path = resolve_request_path("payloads_file", str(dest), base=OUTPUT_BASE)
+            except RequestPathError:
+                await file.close()
+                return JSONResponse(
+                    {"error": "アップロード先が許可された出力ディレクトリの外を指しています"},
+                    status_code=400,
+                )
+
             try:
                 raw = await file.read(_UPLOAD_MAX_BYTES + 1)
                 if len(raw) > _UPLOAD_MAX_BYTES:
@@ -1327,7 +1337,6 @@ class MonitorServer:
             # 監査には sanitize 済みファイル名だけを記録し、内容・保存パス・秘匿値は
             # 残さない（誰が何をアップロードしたかは運用上の監査に必要な情報）。
             self._audit("upload", self._client_ip(request), safe)
-            rel_path = resolve_request_path("payloads_file", str(dest), base=OUTPUT_BASE)
             return JSONResponse({"path": rel_path, "name": safe, "size": len(raw)})
 
         @app.get("/api/v1/settings")

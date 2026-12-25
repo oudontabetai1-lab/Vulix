@@ -60,13 +60,12 @@ class FilteredApiSeed:
     urls: list[str] = field(default_factory=list)
     requests: list[RequestTemplate] = field(default_factory=list)
     api_seed_urls: set[str] = field(default_factory=set)
-    cookies: list[dict] = field(default_factory=list)
     headers: dict[str, str] = field(default_factory=dict)
     dropped_urls: int = 0
     dropped_requests: int = 0
-    dropped_cookies: int = 0
     dropped_headers: int = 0
     skipped_existing_headers: int = 0
+    had_input_headers: bool = False
 
 
 def filter_api_seed_for_scope(
@@ -74,13 +73,17 @@ def filter_api_seed_for_scope(
     *,
     is_access_allowed: Callable[[str], bool],
     is_attack_allowed: Callable[[str], bool],
-    allowed_hosts: Iterable[str] = (),
+    attack_origins: set[tuple[str, str, int | None]],
     has_existing_header: Callable[[str], bool] = lambda _name: False,
 ) -> FilteredApiSeed:
-    """API 仕様シードを対象範囲内だけに絞る（純粋）。値はログ用結果に含めない。"""
-    from .har_importer import _cookie_domain_in_scope
+    """API 仕様シードを対象範囲内だけに絞る（純粋）。値はログ用結果に含めない。
 
-    hosts = [h for h in allowed_hosts if h]
+    - URL / JSON 操作: 対象範囲＋除外 URL。
+    - 認証ヘッダ: 出どころの origin が ``attack_origins``（攻撃対象のみ）に一致するものだけ。
+      訪問だけのホストや出どころ不明の値は採らずに除外件数へ数える。
+    """
+    from .har_importer import seed_source_origin_in
+
     out = FilteredApiSeed()
 
     for url in seed.urls or []:
@@ -97,32 +100,24 @@ def filter_api_seed_for_scope(
 
     out.api_seed_urls = set(out.urls) | {r.url for r in out.requests}
 
-    for cookie in seed.cookies or []:
-        if isinstance(cookie, dict) and hosts and _cookie_domain_in_scope(cookie, hosts):
-            out.cookies.append(cookie)
-        else:
-            out.dropped_cookies += 1
-
-    header_entries = (
-        seed.scoped_headers
-        if seed.scoped_headers
-        else [("", k, v) for k, v in (seed.headers or {}).items()]
-    )
     skip_names = {"cookie", "content-length", "host"}
-    for source_url, name, value in header_entries:
-        if not name or name.lower() in skip_names:
-            continue
-        if source_url:
-            if not is_access_allowed(source_url):
+    if seed.scoped_headers:
+        for source_url, name, value in seed.scoped_headers:
+            if not name or name.lower() in skip_names:
+                continue
+            out.had_input_headers = True
+            if not seed_source_origin_in(source_url, attack_origins):
                 out.dropped_headers += 1
                 continue
-        elif not out.urls and not out.requests:
-            out.dropped_headers += 1
-            continue
-        if has_existing_header(name):
-            out.skipped_existing_headers += 1
-            continue
-        out.headers[name] = value
+            if has_existing_header(name):
+                out.skipped_existing_headers += 1
+                continue
+            out.headers[name] = value
+    elif seed.headers:
+        unknown = [k for k in seed.headers if k and k.lower() not in skip_names]
+        if unknown:
+            out.had_input_headers = True
+            out.dropped_headers += len(unknown)
 
     return out
 

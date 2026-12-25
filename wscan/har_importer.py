@@ -52,6 +52,36 @@ class FilteredHarSeed:
     dropped_cookies: int = 0
     dropped_headers: int = 0
     skipped_existing_headers: int = 0
+    had_input_cookies: bool = False
+    had_input_headers: bool = False
+
+
+def seed_origin_set(urls: Iterable[str]) -> set[tuple[str, str, int | None]]:
+    """URL 群から有効な ``(scheme, IDNA ホスト, 実効ポート)`` 集合を作る（純粋）。"""
+    from . import url_scope
+
+    origins: set[tuple[str, str, int | None]] = set()
+    for u in urls:
+        orig = url_scope.origin_tuple(str(u or ""))
+        if orig[0] and orig[1]:
+            origins.add(orig)
+    return origins
+
+
+def seed_source_origin_in(
+    source_url: str,
+    allowed_origins: set[tuple[str, str, int | None]],
+) -> bool:
+    """取り出し元 URL の origin が許可 origin 集合に含まれるか（純粋）。
+
+    大小文字・IDN・既定ポートは ``url_scope.origin_tuple`` で吸収し、http/https は別扱い。
+    """
+    from . import url_scope
+
+    if not source_url or not allowed_origins:
+        return False
+    orig = url_scope.origin_tuple(source_url)
+    return bool(orig[0] and orig[1] and orig in allowed_origins)
 
 
 def _cookie_domain_in_scope(cookie: dict, allowed_hosts: Iterable[str]) -> bool:
@@ -76,10 +106,19 @@ def filter_har_seed_for_scope(
     seed: HarSeedData,
     *,
     is_url_allowed: Callable[[str], bool],
+    attack_origins: set[tuple[str, str, int | None]],
+    access_origins: set[tuple[str, str, int | None]],
     allowed_hosts: Iterable[str],
     has_existing_header: Callable[[str], bool] = lambda _name: False,
 ) -> FilteredHarSeed:
-    """HAR シードを対象範囲内だけに絞る（純粋）。値はログ用結果に含めない。"""
+    """HAR シードを対象範囲内だけに絞る（純粋）。値はログ用結果に含めない。
+
+    - URL: ``is_url_allowed``（対象範囲＋除外 URL）。
+    - Cookie: 出どころの origin が ``access_origins``（攻撃対象または訪問先）に一致し、
+      かつ Cookie の domain が ``allowed_hosts`` に一致するものだけ。除外 URL は見ない。
+    - 認証ヘッダ: 出どころの origin が ``attack_origins``（攻撃対象のみ）に一致するものだけ。
+      訪問だけのホストや出どころ不明の値は採らずに除外件数へ数える。
+    """
     hosts = [h for h in allowed_hosts if h]
     out = FilteredHarSeed()
 
@@ -89,38 +128,42 @@ def filter_har_seed_for_scope(
         else:
             out.dropped_urls += 1
 
-    cookie_entries = seed.cookie_sources if seed.cookie_sources else [("", c) for c in seed.cookies]
-    in_scope_cookies: list[dict] = []
-    for source_url, cookie in cookie_entries:
-        if source_url and not is_url_allowed(source_url):
-            out.dropped_cookies += 1
-            continue
-        if not isinstance(cookie, dict) or not _cookie_domain_in_scope(cookie, hosts):
-            out.dropped_cookies += 1
-            continue
-        in_scope_cookies.append(cookie)
-    out.cookies = HarImporter._dedup_cookies(in_scope_cookies)
+    if seed.cookie_sources:
+        out.had_input_cookies = True
+        in_scope_cookies: list[dict] = []
+        for source_url, cookie in seed.cookie_sources:
+            if not seed_source_origin_in(source_url, access_origins):
+                out.dropped_cookies += 1
+                continue
+            if not isinstance(cookie, dict) or not _cookie_domain_in_scope(cookie, hosts):
+                out.dropped_cookies += 1
+                continue
+            in_scope_cookies.append(cookie)
+        out.cookies = HarImporter._dedup_cookies(in_scope_cookies)
+    elif seed.cookies:
+        # 出どころ不明の Cookie は採らずに除外件数へ数える。
+        out.had_input_cookies = True
+        out.dropped_cookies += len(seed.cookies)
 
-    header_entries = (
-        seed.scoped_headers
-        if seed.scoped_headers
-        else [("", k, v) for k, v in seed.headers.items()]
-    )
     skip_names = {"cookie", "content-length", "host"}
-    for source_url, name, value in header_entries:
-        if not name or name.lower() in skip_names:
-            continue
-        if source_url:
-            if not is_url_allowed(source_url):
+    if seed.scoped_headers:
+        for source_url, name, value in seed.scoped_headers:
+            if not name or name.lower() in skip_names:
+                continue
+            out.had_input_headers = True
+            if not seed_source_origin_in(source_url, attack_origins):
                 out.dropped_headers += 1
                 continue
-        elif not out.urls:
-            out.dropped_headers += 1
-            continue
-        if has_existing_header(name):
-            out.skipped_existing_headers += 1
-            continue
-        out.headers[name] = value
+            if has_existing_header(name):
+                out.skipped_existing_headers += 1
+                continue
+            out.headers[name] = value
+    elif seed.headers:
+        # 出どころ不明のヘッダは採らずに除外件数へ数える。
+        unknown = [k for k in seed.headers if k and k.lower() not in skip_names]
+        if unknown:
+            out.had_input_headers = True
+            out.dropped_headers += len(unknown)
 
     return out
 
