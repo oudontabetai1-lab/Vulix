@@ -1527,6 +1527,7 @@
         logoutStatus.hidden = true;
         logoutStatus.textContent = '';
       }
+      let redirected = false;
       try {
         const res = await authScope.post('/logout', {});
         if (res && res.isAborted && res.isAborted()) return;
@@ -1543,6 +1544,7 @@
           }
           return;
         }
+        redirected = true;
         global.location.assign('/login');
       } catch (_) {
         if (logoutStatus) {
@@ -1553,6 +1555,12 @@
         logoutInFlight = false;
         logoutBtn.disabled = false;
         logoutBtn.textContent = 'ログアウト';
+        if (!redirected) {
+          const active = document.activeElement;
+          if (!active || active === document.body) {
+            logoutBtn.focus();
+          }
+        }
       }
     });
   }

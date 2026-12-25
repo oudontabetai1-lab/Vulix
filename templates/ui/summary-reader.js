@@ -58,19 +58,117 @@
     if (unsafePath(path)) return hidden;
     return shown.slice(0, authorityStart) + authority + path + (queryAt >= 0 ? '?' + query : '') + (fragment ? '#' + maskKv(fragment) : '');
   }
+  const MAX_ERROR_TEXT_LEN = 1000;
+  const URL_TRAIL_CHARS = new Set(['.', ',', ';', ':', '!', '?', ')', '}', ']']);
+  const KEY_CHAR_RE = /[A-Za-z0-9_.-]/;
+  const ENC_DELIM_RE = /^%(?:26|23|20|3[bB]|2[cC]|22|27|28|29|5[bBdD]|7[bBdD]|3[cCeE]|0[aAdD])/;
+  const isHex = (ch) => (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+  const splitTrail = (val) => {
+    let end = val.length;
+    while (end > 0 && URL_TRAIL_CHARS.has(val[end - 1])) end -= 1;
+    return [val.slice(0, end), val.slice(end)];
+  };
+  const isCookieKey = (key) => /^(?:set[-_])?cookie$/i.test(String(key || ''));
+  const isAuthKey = (key) => /^(?:proxy[-_])?authorization$/i.test(String(key || ''));
+  function maskQuotedOrScalar(val) {
+    if (val[0] === '"' || val[0] === "'") {
+      const q = val[0];
+      const closed = val.length > 1 && val.endsWith(q);
+      return `${q}<redacted>${closed ? q : ''}`;
+    }
+    const [, trail] = splitTrail(val);
+    return `<redacted>${trail}`;
+  }
+  function redactEncodedKv(text) {
+    if (!/%3[dD]/.test(text)) return text;
+    const stopVal = /[\s&,;'"`()\[\]{}<>。、！？；：（）「」『』【】〔〕［］｛｝〈〉《》]/;
+    let out = '';
+    let cursor = 0;
+    const eqRe = /%3[dD]/g;
+    let m;
+    while ((m = eqRe.exec(text)) !== null) {
+      const eq = m.index;
+      if (eq < cursor) continue;
+      let kStart = eq;
+      while (kStart > cursor && KEY_CHAR_RE.test(text[kStart - 1])) {
+        if (kStart >= 3 && text[kStart - 3] === '%' && isHex(text[kStart - 2]) && isHex(text[kStart - 1])) {
+          break;
+        }
+        kStart -= 1;
+      }
+      const key = text.slice(kStart, eq);
+      if (!sensitive(key) && !isCookieKey(key)) continue;
+      const valStart = eq + 3;
+      let valEnd = valStart;
+      while (valEnd < text.length && !stopVal.test(text[valEnd])) {
+        if (text[valEnd] === '%' && ENC_DELIM_RE.test(text.slice(valEnd, valEnd + 3))) {
+          break;
+        }
+        valEnd += 1;
+      }
+      if (valEnd === valStart) continue;
+      const rawVal = text.slice(valStart, valEnd);
+      const [, trail] = splitTrail(rawVal);
+      const keepEnd = valEnd - trail.length;
+      if (keepEnd <= valStart) continue;
+      out += text.slice(cursor, valStart) + '<redacted>';
+      cursor = keepEnd;
+      eqRe.lastIndex = cursor;
+    }
+    return cursor === 0 ? text : out + text.slice(cursor);
+  }
   function redactErrorText(raw) {
     if (raw == null) return '';
-    let text = String(raw);
-    text = text.replace(/(?:https?|imaps?|pop3s?|smtps?|wss?):\/\/[^\s<>"'`）\]）」』】]+/gi, (match) => {
-      const m = match.match(/([.,;:!?)}\]]+)$/);
-      const trail = m ? m[1] : '';
-      const core = trail ? match.slice(0, -trail.length) : match;
-      return redactDisplayUrl(core) + trail;
-    });
-    text = text.replace(/([^\s&=?;,:'"()\[\]{}]+)=([^\s&,;'"()\[\]{}]+)/g, (all, key) => (
-      sensitive(key) ? `${key}=<redacted>` : all
-    ));
-    return text;
+    const full = String(raw);
+    const truncated = full.length > MAX_ERROR_TEXT_LEN;
+    let text = truncated ? full.slice(0, MAX_ERROR_TEXT_LEN) : full;
+    // 1. URLs (stop at whitespace, ASCII delimiters, fullwidth punctuation/brackets; strip trailing ASCII punct linearly)
+    text = text.replace(
+      /(?:https?|imaps?|pop3s?|smtps?|wss?):\/\/[^\s<>"'`。、！？；：（）「」『』【】〔〕［］｛｝〈〉《》]+/gi,
+      (match) => {
+        const [core, trail] = splitTrail(match);
+        return redactDisplayUrl(core) + trail;
+      }
+    );
+    // 2. Cookie / Set-Cookie unquoted header values
+    text = text.replace(
+      /(^|[\s,;{([`'":：])((?:set[-_])?cookie\s*:\s*)(?!["'])([^\r\n"'`。、！？））」』】]+)/gi,
+      (_, pre, head, val) => {
+        const [, trail] = splitTrail(val);
+        return `${pre}${head}<redacted>${trail}`;
+      }
+    );
+    // 3. Authorization / Proxy-Authorization with scheme, and standalone Bearer / Basic values
+    text = text.replace(
+      /(^|[\s,;{([`'"])((?:proxy[-_])?authorization\s*[:=]\s*)(bearer|basic|token)\s+("[^"\r\n]*"?|'[^'\r\n]*'?|[^\s,;'"`()\[\]{}。、！？；：（）「」『』【】〔〕［］｛｝〈〉《》]+)/gi,
+      (_, pre, head, scheme, val) => `${pre}${head}${scheme} ${maskQuotedOrScalar(val)}`
+    );
+    text = text.replace(
+      /(^|[\s,;{([`'":=])(bearer|basic)\s+("[^"\r\n]*"?|'[^'\r\n]*'?|[^\s,;'"`()\[\]{}。、！？；：（）「」『』【】〔〕［］｛｝〈〉《》]+)/gi,
+      (_, pre, scheme, val) => `${pre}${scheme} ${maskQuotedOrScalar(val)}`
+    );
+    // 4. Quoted keys (JSON / dict repr) with closed or unclosed quoted/scalar values
+    text = text.replace(
+      /(["'])([A-Za-z0-9_.-]+)\1(\s*[:=]\s*)("(?:[^"\\\r\n]|\\.)*"?|'(?:[^'\\\r\n]|\\.)*'?|[^\s,;'"`()\[\]{}。、！？；：（）「」『』【】〔〕［］｛｝〈〉《》]+)/g,
+      (all, kq, key, sep, val) => {
+        if (!sensitive(key) && !isCookieKey(key)) return all;
+        if (val === '<redacted>' || val === '""' || val === "''") return all;
+        return `${kq}${key}${kq}${sep}${maskQuotedOrScalar(val)}`;
+      }
+    );
+    // 5. Unquoted keys (key=val, key: val, key="val", including unclosed quotes)
+    text = text.replace(
+      /(^|[\s&?,;:({\[。、！？：（）「」『』【】])([A-Za-z0-9_.-]+)(\s*[:=]\s*)("(?:[^"\\\r\n]|\\.)*"?|'(?:[^'\\\r\n]|\\.)*'?|[^\s&,;'"`()\[\]{}。、！？；：（）「」『』【】〔〕［］｛｝〈〉《》]+)/g,
+      (all, pre, key, sep, val) => {
+        if (!sensitive(key) && !isCookieKey(key)) return all;
+        if (isAuthKey(key) && /^(?:bearer|basic|token)$/i.test(val)) return all;
+        if (val === '<redacted>' || val === '""' || val === "''") return all;
+        return `${pre}${key}${sep}${maskQuotedOrScalar(val)}`;
+      }
+    );
+    // 6. URL-encoded %3D key-value pairs outside URLs
+    text = redactEncodedKv(text);
+    return truncated ? `${text}…` : text;
   }
   const resultData = (result, key) => result && result.ok && result.data && Array.isArray(result.data[key]) ? result.data[key] : null;
   function createSummaryReader(api) {

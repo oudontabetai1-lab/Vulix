@@ -972,3 +972,265 @@ def test_refresh_errors_redaction_focus_settings_guards_and_logout_redirect(ui_h
             except Exception:
                 pass
         page.close()
+
+
+def test_hidden_visibility_server_settings_locks_mail_reenable_and_logout_focus(ui_harness: UIHarness):
+    """Real CSS visibility for [hidden] elements, server settings reload/lock, mail delete finally, logout 500 focus, and Bearer/Japanese redaction."""
+    require_browser()
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1280])
+    held_routes = []
+    try:
+        # ── 1. Real is_visible() checks for .history-btn[hidden] and other display classes ──
+        partial_scans = {
+            "scans": [
+                {"id": "sarif_only", "target": "https://only-sarif.example.test/", "started_at": "2026-11-01T10:00:00",
+                 "findings_count": 1, "status": "done", "report_available": True, "sarif_available": True, "json_available": False, "size_bytes": 1024},
+            ],
+            "storage": {"total_bytes": 1024, "scan_count": 1, "retention_days": 0, "retention_max_scans": 0, "retention_max_bytes": 0},
+        }
+        page.route("**/api/auth-status", lambda r: _json_route(r, {"auth_enabled": True}))
+        page.route("**/api/v1/scan/status", lambda r: _json_route(r, {"status": "idle"}))
+        page.route("**/api/v1/schedules", lambda r: _json_route(r, {"schedules": []}))
+        page.route("**/api/v1/scans", lambda r: _json_route(r, partial_scans))
+        page.route("**/api/v1/scans/*/findings", lambda r: _json_route(r, {"findings": [], "status": "done"}))
+        page.route("**/api/v1/scans/*", lambda r: (
+            _json_route(r, {"error": "接続失敗: https://u:dummy-pw@a.test/p?token=dummy-tok。再試行してください Authorization: Bearer dummy-bearer-99"}, status=500)
+            if r.request.method == "DELETE" else r.continue_()
+        ))
+
+        # Portal: retention all 0 -> prune button is NOT actually visible (is_visible() == False)
+        page.goto(f"{ui_harness.server_url}/app#/portal", wait_until="domcontentloaded")
+        page.locator("[data-scan-delete='sarif_only']").wait_for(state="visible")
+        prune_btn = page.locator("#summarySurface button", has_text="整理")
+        assert prune_btn.count() == 1
+        assert not prune_btn.is_visible()
+
+        # Portal delete 500: Bearer token & URL secrets redacted, Japanese text after 。 preserved
+        page.locator("[data-scan-delete='sarif_only']").click()
+        page.locator("dialog.confirm-dialog [data-confirm-action='confirm']").click()
+        st_alert = page.locator("[data-testid='portal-history-status'][role='alert']")
+        st_alert.wait_for(state="visible")
+        st_txt = st_alert.inner_text()
+        assert "dummy-pw" not in st_txt and "dummy-tok" not in st_txt and "dummy-bearer-99" not in st_txt
+        assert "。再試行してください" in st_txt
+
+        # Sidebar .nav-group-items[hidden]: collapsing a group actually hides its items
+        overview_toggle = page.locator("[data-nav-group='overview'] .nav-group-toggle")
+        overview_items = page.locator("#nav-items-overview")
+        assert overview_items.is_visible()
+        overview_toggle.click()
+        assert not overview_items.is_visible()
+        overview_toggle.click()
+        assert overview_items.is_visible()
+
+        # Findings: sarif_available=true, json_available=false -> SARIF visible, JSON actually hidden
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan=sarif_only", wait_until="domcontentloaded")
+        page.locator("#findingsSarifLink").wait_for(state="visible")
+        assert page.locator("#findingsSarifLink").is_visible()
+        assert not page.locator("#findingsJsonLink").is_visible()
+
+        # Setup: .setup-llm-model-candidates[hidden] and .setup-field-error[hidden] actually hidden
+        page.goto(f"{ui_harness.server_url}/app#/setup", wait_until="domcontentloaded")
+        page.locator("#cfgInputUrl").wait_for(state="visible")
+        assert not page.locator("#setupUrlError").is_visible()
+        page.locator(".setup-tab", has_text="AI").click()
+        assert not page.locator("#setupLlmModelCandidates").is_visible()
+
+        # ── 2. Settings: hidden webhook/form, server settings reload 500 & locks, mail delete finally ──
+        server_state = {"get_500": False, "hold_post": False, "hold_delete": False, "posts": 0, "deletes": 0, "saved_val": ["sub.example"]}
+        held_server_posts = []
+        held_server_deletes = []
+        held_mail_saves = []
+        oob_500 = {"on": True}
+        webhook_set = {"on": False}
+
+        def server_payload():
+            return {
+                "settings": [
+                    {
+                        "key": "allowed_target_hosts",
+                        "label": "許可する対象ホスト",
+                        "group": "接続制限",
+                        "kind": "host_list",
+                        "effect": "next_scan",
+                        "mode": "editable",
+                        "value": list(server_state["saved_val"]),
+                        "saved": bool(server_state["saved_val"]),
+                        "saved_value": list(server_state["saved_val"]),
+                        "source": "saved" if server_state["saved_val"] else "default",
+                        "help": "",
+                    }
+                ],
+                "notices": [],
+            }
+
+        def handle_server(route):
+            method = route.request.method
+            if method == "GET":
+                if server_state["get_500"]:
+                    return _json_route(route, {"error": "server reload failed"}, status=500)
+                return _json_route(route, server_payload())
+            if method == "POST":
+                body = route.request.post_data_json or {}
+                if body.get("check") is True:
+                    return _json_route(route, {"warnings": [], "notices": []})
+                server_state["posts"] += 1
+                if server_state["hold_post"]:
+                    held_server_posts.append(route)
+                    held_routes.append(route)
+                    return
+                return _json_route(route, {"status": "ok"})
+            return route.continue_()
+
+        def handle_server_item(route):
+            if route.request.method != "DELETE":
+                return route.continue_()
+            if "check=true" in route.request.url:
+                return _json_route(route, {"warnings": [], "notices": []})
+            server_state["deletes"] += 1
+            if server_state["hold_delete"]:
+                held_server_deletes.append(route)
+                held_routes.append(route)
+                return
+            server_state["saved_val"] = []
+            return _json_route(route, {"status": "deleted"})
+
+        page.route("**/api/v1/settings/server/*", handle_server_item)
+        page.route("**/api/v1/settings/server", handle_server)
+        page.route("**/api/v1/settings", lambda r: (
+            _json_route(r, {"warnings": []}) if r.request.method == "POST" and (r.request.post_data_json or {}).get("check") is True
+            else (_json_route(r, {"status": "ok"}) if r.request.method == "POST"
+                  else _json_route(r, {"notifications": {"enabled": True, "min_severity": "high", "notify_complete": True, "webhook_set": webhook_set["on"]}}))
+        ))
+        page.route("**/api/v1/settings/oob", lambda r: (
+            _json_route(r, {"error": "oob unavailable"}, status=500) if oob_500["on"]
+            else _json_route(r, {"protocol": "imap", "host": "m.test", "port": 993, "use_ssl": True, "source": "dashboard"})
+        ))
+        page.route("**/api/v1/settings/retention", lambda r: _json_route(r, {
+            "retention": {"retention_days": 7, "retention_max_scans": 10, "retention_max_bytes": 0, "ws_queue_limit": 256, "event_history_limit": 1000},
+            "env_locked": [],
+        }))
+        page.route("**/api/v1/settings/mfa-email", lambda r: (
+            (held_mail_saves.append(r) or held_routes.append(r)) if r.request.method == "POST"
+            else _json_route(r, {"address": "a@example.test", "host": "imap.example.test", "port": "993", "ssl": True, "password_set": True, "overridden": {}})
+        ))
+
+        page.goto(f"{ui_harness.server_url}/app#/settings", wait_until="domcontentloaded")
+        page.locator("#server-allowed_target_hosts").wait_for(state="visible")
+
+        # webhook_set=false -> #deleteWebhookBtn is NOT actually visible; oob 500 -> #oobForm (.ui-form[hidden]) is NOT actually visible
+        assert not page.locator("#deleteWebhookBtn").is_visible()
+        assert page.locator("#oobError").is_visible()
+        assert not page.locator("#oobForm").is_visible()
+
+        # Server settings: POST 200 + follow-up GET 500 surfaces role="alert" (not green '保存しました')
+        server_state["get_500"] = True
+        page.locator("#server-allowed_target_hosts").fill("narrow.example")
+        page.locator("#saveServerBtn").click()
+        page.wait_for_function("() => document.querySelector('#serverStatus')?.getAttribute('role') === 'alert'")
+        srv_err = page.locator("#serverStatus").inner_text()
+        assert "保存しました" in srv_err and "設定の再取得に失敗しました" in srv_err
+        assert not page.locator("#saveServerBtn").is_disabled()
+
+        # Server settings: DELETE 200 + follow-up GET 500 surfaces role="alert"
+        del_srv_btn = page.get_by_role("button", name="許可する対象ホストの保存値を削除")
+        del_srv_btn.click()
+        page.wait_for_function("() => document.querySelector('#serverStatus')?.textContent.includes('削除しました')")
+        assert page.locator("#serverStatus").get_attribute("role") == "alert"
+        assert "設定の再取得に失敗しました" in page.locator("#serverStatus").inner_text()
+
+        # Restore GET 200 and verify double-click on save disables both save & delete buttons and sends only 1 POST
+        server_state["get_500"] = False
+        server_state["saved_val"] = ["sub.example"]
+        server_state["posts"] = 0
+        server_state["deletes"] = 0
+        page.reload(wait_until="domcontentloaded")
+        page.locator("#server-allowed_target_hosts").wait_for(state="visible")
+
+        server_state["hold_post"] = True
+        page.locator("#server-allowed_target_hosts").fill("strict.example")
+        with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/v1/settings/server") and not (req.post_data_json or {}).get("check")):
+            page.locator("#saveServerBtn").click()
+        assert page.locator("#saveServerBtn").is_disabled()
+        del_srv_btn = page.get_by_role("button", name="許可する対象ホストの保存値を削除")
+        assert del_srv_btn.is_disabled()
+        # Extra clicks on save & delete while in flight must send 0 additional requests
+        page.locator("#saveServerBtn").evaluate("el => el.click()")
+        del_srv_btn.evaluate("el => el.click()")
+        assert server_state["posts"] == 1 and server_state["deletes"] == 0
+        while held_server_posts:
+            _json_route(held_server_posts.pop(0), {"status": "ok"})
+        page.wait_for_function("() => !document.querySelector('#saveServerBtn')?.disabled")
+        assert page.locator("#serverStatus").get_attribute("role") == "status"
+        server_state["hold_post"] = False
+
+        # Delete operation shares the same 'server-op' lock as save
+        server_state["hold_delete"] = True
+        server_state["posts"] = 0
+        server_state["deletes"] = 0
+        del_srv_btn = page.get_by_role("button", name="許可する対象ホストの保存値を削除")
+        with page.expect_request(lambda req: req.method == "DELETE" and "/api/v1/settings/server/" in req.url and "check=true" not in req.url):
+            del_srv_btn.click()
+        assert page.locator("#saveServerBtn").is_disabled()
+        assert del_srv_btn.is_disabled()
+        del_srv_btn.evaluate("el => el.click()")
+        page.locator("#saveServerBtn").evaluate("el => el.click()")
+        assert server_state["deletes"] == 1 and server_state["posts"] == 0
+        while held_server_deletes:
+            server_state["saved_val"] = []
+            _json_route(held_server_deletes.pop(0), {"status": "deleted"})
+        page.wait_for_function("() => document.querySelector('#serverStatus')?.textContent.includes('削除しました')")
+        assert not page.locator("#saveServerBtn").is_disabled()
+        server_state["hold_delete"] = False
+
+        # deleteMailSettings confirm while mail-op starts -> finally must NOT re-enable #deleteMailBtn
+        page.locator("#deleteMailBtn").click()
+        page.locator("dialog.confirm-dialog").wait_for(state="visible")
+        page.evaluate("() => document.getElementById('saveMailBtn').click()")
+        page.wait_for_function("() => document.getElementById('saveMailBtn').disabled === true")
+        page.locator("dialog.confirm-dialog [data-confirm-action='confirm']").click()
+        page.wait_for_function("() => document.getElementById('mailStatus').textContent.includes('別の処理を実行中')")
+        assert page.locator("#saveMailBtn").is_disabled()
+        assert page.locator("#deleteMailBtn").is_disabled()
+        while held_mail_saves:
+            _json_route(held_mail_saves.pop(0), {"status": "ok"})
+        page.wait_for_function("() => !document.getElementById('deleteMailBtn').disabled")
+
+        # ── 3. Logout 500 restores focus to #appLogoutBtn (not BODY), and respects user focus move ──
+        held_logout = []
+        hold_logout_flag = {"on": False}
+
+        def handle_logout_focus(route):
+            if route.request.method != "POST":
+                return route.continue_()
+            if hold_logout_flag["on"]:
+                held_logout.append(route)
+                held_routes.append(route)
+                return
+            return _json_route(route, {"error": "logout 500"}, status=500)
+
+        page.route("**/logout", handle_logout_focus)
+        page.locator("#appLogoutBtn").wait_for(state="visible")
+        page.locator("#appLogoutBtn").click()
+        page.locator("dialog.confirm-dialog [data-confirm-action='confirm']").click()
+        page.locator("#appLogoutStatus").wait_for(state="visible")
+        assert page.evaluate("() => document.activeElement?.id") == "appLogoutBtn"
+
+        # If user moves focus elsewhere during in-flight logout, error must NOT steal focus
+        hold_logout_flag["on"] = True
+        page.locator("#appLogoutBtn").click()
+        page.locator("dialog.confirm-dialog [data-confirm-action='confirm']").click()
+        page.wait_for_function("() => document.getElementById('appLogoutBtn').disabled === true")
+        page.locator("#notifyMinSeverity").focus()
+        assert page.evaluate("() => document.activeElement?.id") == "notifyMinSeverity"
+        while held_logout:
+            _json_route(held_logout.pop(0), {"error": "logout 500 late"}, status=500)
+        page.wait_for_function("() => document.getElementById('appLogoutStatus').textContent.includes('logout 500 late')")
+        assert page.evaluate("() => document.activeElement?.id") == "notifyMinSeverity"
+    finally:
+        for r in held_routes:
+            try:
+                r.abort()
+            except Exception:
+                pass
+        page.close()

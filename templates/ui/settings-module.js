@@ -1149,6 +1149,7 @@
           : '未設定';
         // 設定ファイルの URL は画面から消せない。
         dom.deleteWebhookBtn.hidden = !n.webhook_set || Boolean(n.webhook_from_config);
+        if (!inFlight.has('notify-op')) dom.deleteWebhookBtn.disabled = false;
         dom.notifyEnabled.checked = Boolean(n.enabled);
         dom.notifyComplete.checked = Boolean(n.notify_complete);
         dom.notifyMinSeverity.value = n.min_severity || 'high';
@@ -1686,7 +1687,7 @@
           }
           await mailRequest(() => scope.delete(MAIL_URL), '削除しました', true);
         },
-        null,
+        () => !inFlight.has('mail-op'),
         dom.mailStatus
       );
     }
@@ -1703,15 +1704,26 @@
     const SERVER_URL = '/api/v1/settings/server';
     let serverInputs = [];
 
-    async function loadServerSettings() {
+    function setServerActionButtonsDisabled(disabled) {
+      dom.saveServerBtn.disabled = disabled;
+      if (dom.serverFields && typeof dom.serverFields.querySelectorAll === 'function') {
+        dom.serverFields.querySelectorAll('button').forEach(function (btn) {
+          btn.disabled = disabled;
+        });
+      }
+    }
+
+    async function loadServerSettings(opts) {
+      const afterAction = Boolean(opts && opts.afterAction);
       try {
         const res = await scope.get(SERVER_URL);
-        if (destroyed) return;
+        if (destroyed) return 'aborted';
+        if (res && !res.ok && res.isAborted && res.isAborted()) return 'aborted';
         if (!res || !res.ok || !res.data || !Array.isArray(res.data.settings)) {
-          if (!(res && res.isAborted && res.isAborted())) {
+          if (!afterAction) {
             setStatusEl(dom.serverStatus, apiErrorText(res, 'サーバー設定を取得できません（利用不可）。'), true);
           }
-          return;
+          return false;
         }
         dom.serverFields.replaceChildren();
         const groups = new Map();
@@ -1733,9 +1745,13 @@
           p.textContent = notice.reason;
           dom.serverFields.appendChild(p);
         });
-        dom.saveServerBtn.disabled = false;
+        setServerActionButtonsDisabled(inFlight.has('server-op'));
+        return true;
       } catch (_) {
-        if (!destroyed) setStatusEl(dom.serverStatus, 'サーバー設定を取得できません（利用不可）。', true);
+        if (!destroyed && !afterAction) {
+          setStatusEl(dom.serverStatus, 'サーバー設定を取得できません（利用不可）。', true);
+        }
+        return false;
       }
     }
 
@@ -1746,11 +1762,22 @@
         setStatusEl(dom.serverStatus, apiErrorText(res, '保存に失敗しました'), true);
         return;
       }
-      await loadServerSettings();
-      if (!destroyed) setStatusEl(dom.serverStatus, done, false);
+      if (dom.serverFields && typeof dom.serverFields.querySelectorAll === 'function') {
+        dom.serverFields.querySelectorAll('input[type="password"]').forEach(function (inp) {
+          inp.value = '';
+        });
+      }
+      const reloaded = await loadServerSettings({ afterAction: true });
+      if (destroyed) return;
+      if (reloaded === false) {
+        setStatusEl(dom.serverStatus, `${done}。設定の再取得に失敗しました（表示は古い状態です。画面を再読み込みしてください）。`, true);
+        return;
+      }
+      setStatusEl(dom.serverStatus, done, false);
     }
 
     function saveServerSettings() {
+      if (dom.saveServerBtn.disabled || inFlight.has('server-op')) return;
       const values = {};
       serverInputs.forEach(function (field) {
         if (field.changed()) values[field.key] = field.read();
@@ -1763,30 +1790,70 @@
     }
 
     function postServerSettings(values) {
+      if (inFlight.has('server-op')) return;
+      inFlight.add('server-op');
+      setServerActionButtonsDisabled(true);
       setStatusEl(dom.serverStatus, '保存中…', false);
       const started = global.VulixConfirmRisk.checkSave(SERVER_URL, { values: values },
         async (payload) => {
-          if (destroyed) return;
-          await finishServerChange(await scope.post(SERVER_URL, payload), '保存しました');
+          if (destroyed) {
+            inFlight.delete('server-op');
+            return;
+          }
+          try {
+            await finishServerChange(await scope.post(SERVER_URL, payload), '保存しました');
+          } catch (_) {
+            if (!destroyed) setStatusEl(dom.serverStatus, '保存に失敗しました', true);
+          } finally {
+            inFlight.delete('server-op');
+            if (!destroyed) setServerActionButtonsDisabled(false);
+          }
         },
-        () => { if (!destroyed) setStatusEl(dom.serverStatus, '保存しませんでした', false); });
+        () => {
+          inFlight.delete('server-op');
+          if (!destroyed) {
+            setServerActionButtonsDisabled(false);
+            setStatusEl(dom.serverStatus, '保存しませんでした', false);
+          }
+        });
       if (started === false) {
-        setStatusEl(dom.serverStatus, '別の確認を処理中です。完了後にもう一度お試しください。', true);
+        inFlight.delete('server-op');
+        if (!destroyed) {
+          setServerActionButtonsDisabled(false);
+          setStatusEl(dom.serverStatus, '別の確認を処理中です。完了後にもう一度お試しください。', true);
+        }
       }
     }
 
     async function deleteServerSetting(key) {
-      const url = `${SERVER_URL}/${encodeURIComponent(key)}`;
-      const checked = await scope.delete(`${url}?check=true`);
-      if (destroyed) return undefined;
-      if (!checked || !checked.ok) return finishServerChange(checked, '');
-      const confirmed = global.VulixConfirmRisk.ask(checked.data.warnings, checked.data.notices);
-      if (!confirmed) {
-        setStatusEl(dom.serverStatus, '削除しませんでした', false);
+      if (inFlight.has('server-op')) return undefined;
+      inFlight.add('server-op');
+      setServerActionButtonsDisabled(true);
+      setStatusEl(dom.serverStatus, '削除中…', false);
+      try {
+        const url = `${SERVER_URL}/${encodeURIComponent(key)}`;
+        const checked = await scope.delete(`${url}?check=true`);
+        if (destroyed) return undefined;
+        if (!checked || !checked.ok) return await finishServerChange(checked, '');
+        const confirmed = global.VulixConfirmRisk.ask(checked.data.warnings, checked.data.notices);
+        if (!confirmed) {
+          setStatusEl(dom.serverStatus, '削除しませんでした', false);
+          return undefined;
+        }
+        const query = confirmed.map((k) => `confirm=${encodeURIComponent(k)}`).join('&');
+        return await finishServerChange(await scope.delete(query ? `${url}?${query}` : url), '削除しました');
+      } catch (_) {
+        if (!destroyed) setStatusEl(dom.serverStatus, '削除に失敗しました', true);
         return undefined;
+      } finally {
+        inFlight.delete('server-op');
+        if (!destroyed) {
+          setServerActionButtonsDisabled(false);
+          const doc = typeof document !== 'undefined' ? document : null;
+          const active = doc && doc.activeElement;
+          if (!active || active === doc.body) moveFocusTo(dom.serverStatus);
+        }
       }
-      const query = confirmed.map((k) => `confirm=${encodeURIComponent(k)}`).join('&');
-      return finishServerChange(await scope.delete(query ? `${url}?${query}` : url), '削除しました');
     }
 
     // Attach listeners
