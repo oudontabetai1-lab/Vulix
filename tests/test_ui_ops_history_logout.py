@@ -17,57 +17,23 @@ BASE = "http://127.0.0.1:8765"
 def _mock_scans(retention=None, scans=None):
     return {
         "scans": scans if scans is not None else [
-            {
-                "id": "20261101_100000",
-                "target": "https://user:dummy-pass@app.example.test/?token=dummy-tok",
-                "started_at": "2026-11-01T10:00:00",
-                "findings_count": 2,
-                "status": "done",
-                "report_available": True,
-                "sarif_available": True,
-                "json_available": True,
-                "size_bytes": 4096,
-            },
-            {
-                "id": "20261101_110000",
-                "target": "https://no-files.example.test/",
-                "started_at": "2026-11-01T11:00:00",
-                "findings_count": 0,
-                "status": "done",
-                "report_available": False,
-                "sarif_available": False,
-                "json_available": False,
-                "size_bytes": 512,
-            },
-            {
-                "id": "20261101_120000",
-                "target": "https://running.example.test/",
-                "started_at": "2026-11-01T12:00:00",
-                "findings_count": 1,
-                "partial": True,
-                "status": "scanning",
-                "report_available": False,
-                "sarif_available": False,
-                "json_available": False,
-                "size_bytes": 1024,
-            },
+            {"id": "20261101_100000", "target": "https://user:dummy-pass@app.example.test/?token=dummy-tok",
+             "started_at": "2026-11-01T10:00:00", "findings_count": 2, "status": "done",
+             "report_available": True, "sarif_available": True, "json_available": True, "size_bytes": 4096},
+            {"id": "20261101_110000", "target": "https://no-files.example.test/",
+             "started_at": "2026-11-01T11:00:00", "findings_count": 0, "status": "done",
+             "report_available": False, "sarif_available": False, "json_available": False, "size_bytes": 512},
+            {"id": "20261101_120000", "target": "https://running.example.test/",
+             "started_at": "2026-11-01T12:00:00", "findings_count": 1, "partial": True, "status": "scanning",
+             "report_available": False, "sarif_available": False, "json_available": False, "size_bytes": 1024},
         ],
-        "storage": retention or {
-            "total_bytes": 5632,
-            "scan_count": 3,
-            "retention_days": 0,
-            "retention_max_scans": 0,
-            "retention_max_bytes": 1048576,
-        },
+        "storage": retention or {"total_bytes": 5632, "scan_count": 3, "retention_days": 0,
+                                 "retention_max_scans": 0, "retention_max_bytes": 1048576},
     }
 
 
 def _json_route(route, payload, status=200):
-    route.fulfill(
-        status=status,
-        content_type="application/json",
-        body=json.dumps(payload),
-    )
+    route.fulfill(status=status, content_type="application/json", body=json.dumps(payload))
 
 
 def test_post_logout_csrf_cookie_and_no_auth_serve():
@@ -265,48 +231,36 @@ def test_app_logout_schedules_prune_and_settings_confirmations(ui_harness: UIHar
 
         def handle_logout(route):
             if route.request.method != "POST":
-                route.fulfill(status=200, content_type="text/html", body="<h1>Login</h1>")
-                return
+                return route.fulfill(status=200, content_type="text/html", body="<h1>Login</h1>")
             calls["logout"] += 1
-            if mode["logout"] == 200:
-                _json_route(route, {"status": "ok", "redirect": "/login"})
-            else:
-                _json_route(route, {"error": "logout failed"}, status=500)
+            return _json_route(route, {"status": "ok", "redirect": "/login"} if mode["logout"] == 200 else {"error": "logout failed"}, status=mode["logout"])
 
         def handle_prune(route):
             calls["prune"] += 1
-            if mode["prune"] == 500:
-                _json_route(route, {"error": "prune failed"}, status=500)
-            else:
-                _json_route(route, {"status": "ok", "pruned_count": 2})
+            return _json_route(route, {"error": "prune failed"}, status=500) if mode["prune"] == 500 else _json_route(route, {"status": "ok", "pruned_count": 2})
 
         def handle_schedules(route):
             if route.request.method == "GET":
-                _json_route(route, {"schedules": schedules})
-                return
+                return _json_route(route, {"schedules": schedules})
             calls["sched_add"] += 1
             if mode["sched_add"] != 200:
-                _json_route(route, {"error": "invalid schedule url"}, status=mode["sched_add"])
-                return
+                return _json_route(route, {"error": "invalid schedule url"}, status=mode["sched_add"])
             schedules.append({"id": "s2", "url": "https://new.example.test/", "interval_hours": 12, "enabled": True})
-            _json_route(route, {"status": "ok", "schedule": schedules[-1]})
+            return _json_route(route, {"status": "ok", "schedule": schedules[-1]})
 
         def handle_schedule_item(route):
             if route.request.url.endswith("/toggle"):
                 calls["sched_toggle"] += 1
                 if mode["sched_toggle"] != 200:
-                    _json_route(route, {"error": "toggle failed"}, status=mode["sched_toggle"])
-                    return
+                    return _json_route(route, {"error": "toggle failed"}, status=mode["sched_toggle"])
                 schedules[0]["enabled"] = not schedules[0]["enabled"]
-                _json_route(route, {"status": "ok", "schedule": schedules[0]})
-                return
+                return _json_route(route, {"status": "ok", "schedule": schedules[0]})
             if route.request.method == "DELETE":
                 calls["sched_del"] += 1
                 if mode["sched_del"] != 200:
-                    _json_route(route, {"error": "schedule missing"}, status=mode["sched_del"])
-                    return
+                    return _json_route(route, {"error": "schedule missing"}, status=mode["sched_del"])
                 schedules[:] = [s for s in schedules if s["id"] != "s1"]
-                _json_route(route, {"status": "deleted", "id": "s1"})
+                return _json_route(route, {"status": "deleted", "id": "s1"})
 
         page.route("**/logout", handle_logout)
         page.route("**/login", lambda r: r.fulfill(status=200, content_type="text/html", body="<h1>Login Page</h1>"))
@@ -431,4 +385,76 @@ def test_app_logout_schedules_prune_and_settings_confirmations(ui_harness: UIHar
         page.locator("dialog.confirm-dialog [data-confirm-action='confirm']").click()
         page.wait_for_url("**/login")
     finally:
+        page.close()
+
+
+def test_settings_secret_inputs_cleared_before_status_when_followup_get_slow_or_500(ui_harness: UIHarness):
+    """Mail, OOB, and Webhook secret inputs clear on save before status even if follow-up GET is slow or 500."""
+    require_browser()
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1280])
+    get_mode = {"mail": "ok", "oob": "ok", "notify": "ok"}
+    post_ok = {"mail": True, "oob": True, "notify": True}
+    slow_routes = []
+    try:
+        def make_handler(kind, initial):
+            def _handle(route):
+                if route.request.method == "POST":
+                    if (route.request.post_data_json or {}).get("check") is True:
+                        return _json_route(route, {"warnings": []})
+                    return _json_route(route, {"status": "ok"}) if post_ok[kind] else _json_route(route, {"error": "save failed"}, status=500)
+                if get_mode[kind] == "slow":
+                    return slow_routes.append(route)
+                if get_mode[kind] == 500:
+                    return _json_route(route, {"error": "reload failed"}, status=500)
+                return _json_route(route, initial)
+            return _handle
+
+        page.route("**/api/v1/settings/mfa-email", make_handler("mail", {
+            "address": "a@example.test", "host": "imap.example.test", "port": "993", "user": "a@example.test",
+            "ssl": True, "password_set": False, "saved": False, "overridden": {},
+        }))
+        page.route("**/api/v1/settings/oob", make_handler("oob", {
+            "protocol": "imap", "host": "mail.example.test", "port": 993, "use_ssl": True,
+            "username": "u", "password_set": False, "source": "dashboard",
+        }))
+        page.route("**/api/v1/settings", make_handler("notify", {
+            "notifications": {"enabled": True, "min_severity": "high", "notify_complete": True, "webhook_set": False},
+        }))
+        page.goto(f"{ui_harness.server_url}/app#/settings", wait_until="domcontentloaded")
+        page.locator("#saveMailBtn").wait_for(state="visible")
+
+        cases = (
+            ("mail", "#mailPassword", "#saveMailBtn", "#mailStatus", "dummy-mail-pw"),
+            ("oob", "#oobPassword", "#saveOobBtn", "#oobStatus", "dummy-oob-pw"),
+            ("notify", "#webhookUrlInput", "#saveSettingsBtn", "#notifyStatus", "https://hooks.example.test/dummy"),
+        )
+        for kind, inp, btn, st, secret in cases:
+            # 1. Slow follow-up GET: input already empty when status shows saved
+            get_mode[kind] = "slow"
+            page.locator(inp).fill(secret)
+            page.locator(btn).click()
+            page.wait_for_function("(s) => document.querySelector(s)?.textContent.includes('保存しました')", arg=st)
+            assert page.locator(inp).input_value() == ""
+            while slow_routes:
+                _json_route(slow_routes.pop(0), {"error": "late"}, status=500)
+            # 2. 500 follow-up GET: input stays empty
+            get_mode[kind] = 500
+            page.locator(inp).fill(secret)
+            page.locator(btn).click()
+            page.wait_for_function("(s) => document.querySelector(s)?.textContent.includes('保存しました')", arg=st)
+            assert page.locator(inp).input_value() == ""
+            # 3. Failed POST keeps user input
+            post_ok[kind] = False
+            page.locator(inp).fill(secret)
+            page.locator(btn).click()
+            page.wait_for_function("(s) => document.querySelector(s)?.textContent.includes('save failed')", arg=st)
+            assert page.locator(inp).input_value() == secret
+            post_ok[kind] = True
+            get_mode[kind] = "ok"
+    finally:
+        while slow_routes:
+            try:
+                slow_routes.pop(0).abort()
+            except Exception:
+                pass
         page.close()

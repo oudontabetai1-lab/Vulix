@@ -1152,8 +1152,8 @@
           return;
         }
 
-        setStatusEl(dom.notifyStatus, typeof done === 'string' ? done : '通知設定を保存しました', false);
         dom.webhookInput.value = '';
+        setStatusEl(dom.notifyStatus, typeof done === 'string' ? done : '通知設定を保存しました', false);
         await loadNotifications();
       } catch (err) {
         if (!destroyed) setStatusEl(dom.notifyStatus, '保存に失敗しました', true);
@@ -1256,16 +1256,16 @@
 
       try {
         const res = await scope.post('/api/v1/settings/oob', payload);
-        if (!res.ok) {
-          const err = (res.data && res.data.error) || res.errorMessage || '保存に失敗しました';
-          dom.oobStatus.textContent = err;
+        if (!res || !res.ok) {
+          const err = (res && res.data && res.data.error) || (res && res.errorMessage) || '保存に失敗しました';
+          setStatusEl(dom.oobStatus, err, true);
           return;
         }
-        dom.oobStatus.textContent = 'OOB 設定を保存しました';
         dom.oobPassword.value = '';
+        setStatusEl(dom.oobStatus, 'OOB 設定を保存しました', false);
         await loadOobSettings();
       } catch (err) {
-        dom.oobStatus.textContent = '保存に失敗しました';
+        if (!destroyed) setStatusEl(dom.oobStatus, '保存に失敗しました', true);
       }
     }
 
@@ -1281,8 +1281,8 @@
               setStatusEl(dom.oobStatus, (res && res.data && res.data.error) || (res && res.errorMessage) || '削除に失敗しました', true);
               return;
             }
-            setStatusEl(dom.oobStatus, 'OOB 設定を削除しました', false);
             dom.oobPassword.value = '';
+            setStatusEl(dom.oobStatus, 'OOB 設定を削除しました', false);
             await loadOobSettings();
           } catch (_) {
             if (!destroyed) setStatusEl(dom.oobStatus, '削除に失敗しました', true);
@@ -1474,7 +1474,7 @@
       }
     }
 
-    async function mailRequest(send, done) {
+    async function mailRequest(send, done, clearSecret) {
       if (inFlight.has('mail-op')) return;
       inFlight.add('mail-op');
       setStatusEl(dom.mailStatus, '処理中…', false);
@@ -1486,6 +1486,7 @@
           setStatusEl(dom.mailStatus, data.error || data.message || (res && res.errorMessage) || '失敗しました', true);
           return;
         }
+        if (clearSecret) dom.mailInputs.password.value = '';
         setStatusEl(dom.mailStatus, done, false);
         await loadMailSettings();
       } catch (_) {
@@ -1499,7 +1500,7 @@
       return runConfirmedDelete(
         'mail-delete', dom.deleteMailBtn, dom.mailStatus,
         'MFA メール設定を削除しますか？', '保存済みの MFA メール接続設定（パスワードを含む）を削除します。',
-        () => mailRequest(() => scope.delete(MAIL_URL), '削除しました')
+        () => mailRequest(() => scope.delete(MAIL_URL), '削除しました', true)
       );
     }
 
@@ -1508,7 +1509,7 @@
       ['address', 'host', 'port', 'user', 'password'].forEach(function (name) {
         body[name] = dom.mailInputs[name].value;
       });
-      return mailRequest(() => scope.post(MAIL_URL, body), '保存しました');
+      return mailRequest(() => scope.post(MAIL_URL, body), '保存しました', true);
     }
 
     const SERVER_URL = '/api/v1/settings/server';
