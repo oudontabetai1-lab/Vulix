@@ -303,8 +303,10 @@ def agent_fallback_targets(
         "id": "agent-primary", "provider": provider, "model": model or "",
         "base_url": ollama_url if provider == "ollama" else base_url,
     }
+    # 主接続は下の役割指定で決まる。土台に ``none`` を渡すと、利用者の none 指定と区別できない。
+    base_provider = cfg.get("llm_provider") or "ollama"
     pg = PayloadGenerator(
-        provider=cfg.get("llm_provider") or "ollama",
+        provider="ollama" if base_provider == "none" else base_provider,
         ollama_url=cfg.get("ollama_url") or "http://localhost:11434",
         openai_base_url=cfg.get("openai_base_url") or "",
         ollama_model=cfg.get("ollama_model") or "llama3",

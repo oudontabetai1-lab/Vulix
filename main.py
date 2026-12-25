@@ -1556,12 +1556,17 @@ def _cli_saved_llm(args):
     """CLI の検査で使う保存接続・役割設定の状態。保存も YAML 役割設定も無ければ None。"""
     saved_raw, corrupt = _load_saved_llm_state()
     yaml_cfg = _CFG.get("llm_raw") if isinstance(_CFG.get("llm_raw"), dict) else {}
-    if saved_raw is None and not corrupt and not _has_yaml_role_settings(yaml_cfg):
+    # 引数で指定したか、fast モードなどが既定から変えた provider は保存値より優先する。
+    explicit = getattr(args, "llm_explicit", True) or args.llm != _CFG.get("llm_provider", "ollama")
+    # URL だけの指定は、設定ファイルの ``none`` を利用者の ``none`` 指定にしない。
+    if args.llm == "none" == _CFG.get("llm_provider") and not getattr(args, "llm_provider_explicit", False):
+        explicit = False
+    # ``none`` の指定は YAML の役割の割り当ても使わないので、割り当てがあれば接続の解決を通す。
+    if (saved_raw is None and not corrupt and not _has_yaml_role_settings(yaml_cfg)
+            and not (explicit and args.llm == "none" and yaml_cfg.get("role_connections"))):
         return None
     from wscan.llm_profiles import SavedLLM
 
-    # 引数で指定したか、fast モードなどが既定から変えた provider は保存値より優先する。
-    explicit = getattr(args, "llm_explicit", True) or args.llm != _CFG.get("llm_provider", "ollama")
     models = {p: getattr(args, f"{p}_model") for p in getattr(args, "llm_model_explicit", ())}
     req_rm = {
         r: m for r, m in (getattr(args, "role_models", {}) or {}).items()
@@ -1576,7 +1581,8 @@ def _serve_saved_llm(cfg: dict, monitor):
     saved_raw, corrupt = _load_saved_llm_state(monitor)
     yaml_cfg = (monitor.llm_yaml_cfg if (monitor is not None and monitor.llm_yaml_cfg is not None)
                 else (_CFG.get("llm_raw") if isinstance(_CFG.get("llm_raw"), dict) else {}))
-    if saved_raw is None and not corrupt and not conn_id and not _has_yaml_role_settings(yaml_cfg):
+    if (saved_raw is None and not corrupt and not conn_id and not _has_yaml_role_settings(yaml_cfg)
+            and not (cfg.get("llm") == "none" and yaml_cfg.get("role_connections"))):
         return None
     from wscan import llm_endpoint
     from wscan.llm_profiles import SavedLLM
@@ -3932,16 +3938,7 @@ async def run_scan(args):
     def _engine_kwargs(monitor_obj):
         mfa_totp_uri, mfa_totp_secret, mfa_totp_qr = _effective_totp_sources(args)
         # 引数をそのまま渡す値は宣言（settings_schema.WIRING）から作り、合成する値で上書きする。
-        _cli_base_args = engine_args_from_args(args, _CFG)
-        if getattr(args, "llm_explicit", False) or getattr(args, "llm_model_explicit", ()):
-            if "role_connections" in _cli_base_args and _cli_base_args["role_connections"]:
-                _cli_base_args["role_connections"] = {}
-            if "role_models" in _cli_base_args:
-                _cli_base_args["role_models"] = {
-                    r: m for r, m in (getattr(args, "role_models", {}) or {}).items()
-                    if (getattr(args, "role_model_explicit", {}) or {}).get(r)
-                }
-        return _cli_base_args | dict(
+        return engine_args_from_args(args, _CFG) | dict(
             url=args.url,
             monitor=monitor_obj,
             checks=checks_list,
@@ -4887,11 +4884,6 @@ async def run_serve(args):
                 monitor.withheld.append(notice)
                 await monitor.emit_status(f"認証情報を使わずに検査します: {notice['key']}。{notice['reason']}",
                                           "warning")
-            if any(cfg.get(k) for k in ("llm", "openai_base_url", "ollama_url", "ollama_model", "openai_model", "gemini_model", "claude_model")):
-                if "role_connections" in _engine_args and _engine_args["role_connections"] and "role_connections" not in cfg:
-                    _engine_args["role_connections"] = {}
-                if "role_models" in _engine_args and "role_models" not in cfg:
-                    _engine_args["role_models"] = {}
             if (_scan_saved := _serve_saved_llm(cfg, monitor)) is not None:
                 _engine_args["saved_llm"] = _scan_saved
             if _req_conn_id := str(cfg.get("llm_connection") or "").strip():

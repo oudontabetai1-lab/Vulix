@@ -104,12 +104,13 @@ def test_ten_roles_precedence_sources_and_inheritance(role):
         "connections": [{"id": "y_conn", "provider": "ollama", "base_url": LOCAL_OLL, "model": "yaml-m"}],
         "role_connections": {role: "y_conn"}, "params": {role: {"temperature": 0.4}},
     }
-    s_yaml = llm_profiles.resolve_llm_config(yaml_cfg, environ={}, saved=saved)
+    s_yaml = llm_profiles.resolve_llm_config(yaml_cfg, environ={"WSCAN_LLM_BASE_URL": LOCAL_OAI}, saved=saved)
     eff_y = s_yaml.resolve_role(role)
     assert eff_y.connection_id == "y_conn" and eff_y.model == "yaml-m" and eff_y.source_of("connection") == "yaml"
+    assert s_yaml.source_of("base_url") == "env"
     assert s_yaml.params_for_role(role).temperature == 0.4 and s_yaml.param_sources_for_role(role)["temperature"] == "yaml"
-    # YAML が provider を明示したので、下の層（保存）の役割 params は当てない。
-    assert s_yaml.params_for_role(role).max_output is None
+    # env / YAML の全体の既定は、保存した役割の指定を消さない。
+    assert s_yaml.params_for_role(role).max_output == 300 and s_yaml.param_sources_for_role(role)["max_output"] == "saved"
 
     # 要求 / CLI が YAML を上書き
     s_req = llm_profiles.resolve_llm_config(

@@ -7,22 +7,26 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote
 
 import httpx
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 
 import main
 import wscan.monitor as monitor_mod
 from tests.test_llm_fallback_resume import done, make_engine, scan
 from tests.test_llm_roles_and_models import LOCAL_OAI, LOCAL_OLL, _patch_transport, _saved_conn, _serve_server
+from tests.test_scan_engine_arguments import TARGET, _isolate, _serve
 from wscan import llm_cache, llm_client, llm_profiles, llm_runtime
 from wscan.adaptive_payload import AdaptivePayloadEngine
 from wscan.agent_engine import AgentEngine
 from wscan.attack_planner import AttackPlanner
-from wscan.payload_gen import PayloadGenerator
+from wscan.payload_gen import PayloadGenerator, agent_fallback_targets
 
 pytestmark = pytest.mark.usefixtures("loopback_only")
 
@@ -46,7 +50,7 @@ def _pg(**kw) -> PayloadGenerator:
     return pg
 
 
-# ── 役割の解決: 上の層の明示は、下の層の役割指定に負けない（届いた宛先で確かめる） ──
+# ── 役割の解決: 層の順は同じ項目どうしで比べる（届いた宛先で確かめる） ──
 
 _ROLE_LOW = lambda role: {"connections": [_saved_conn("low", "ollama", LOW, "low-m", api_key="", auth={"type": "none", "header": ""},
                                                       allow=["POST /api/generate"])],
@@ -57,16 +61,17 @@ _UPPER = {  # 上の層 → (yaml, env, request, request_source, 届くべきポ
     "request": ({}, {}, _OLLAMA, "request", ["18081"]),
     "cli": ({}, {}, _OLLAMA, "cli", ["18081"]),
     "none": ({}, {}, {"provider": "none"}, "cli", []),
-    "env": ({"provider": "openai_compatible"}, {"WSCAN_LLM_BASE_URL": LOCAL_OAI}, None, "request", ["18080"]),
+    # env / YAML の全体の既定は役割の指定と別の項目なので、保存した役割が勝つ。
+    "env": ({"provider": "openai_compatible"}, {"WSCAN_LLM_BASE_URL": LOCAL_OAI}, None, "request", ["18082"]),
     "yaml": ({"connections": [{"id": "default", "provider": "ollama", "base_url": LOCAL_OLL, "model": "y"}]},
-             {}, None, "request", ["18081"]),
-    "saved": ({}, {}, None, "request", ["18082"]),  # 上の明示が無ければ役割指定が効く
+             {}, None, "request", ["18082"]),
+    "saved": ({}, {}, None, "request", ["18082"]),
 }
 
 
 @pytest.mark.parametrize("role", llm_profiles.ALL_ROLES)
 @pytest.mark.parametrize("layer", _UPPER)
-def test_explicit_upper_layer_is_not_overridden_by_lower_role_settings(monkeypatch, role, layer):
+def test_saved_role_settings_against_each_upper_layer(monkeypatch, role, layer):
     yaml_cfg, env, request, source, expected = _UPPER[layer]
     for name in ("WSCAN_LLM_BASE_URL", "OPENAI_BASE_URL"):
         monkeypatch.delenv(name, raising=False)
@@ -82,7 +87,124 @@ def test_explicit_upper_layer_is_not_overridden_by_lower_role_settings(monkeypat
     with pg.use_role(role):
         asyncio.run(llm_client.complete_text(pg, "x"))
     assert ports == expected
-    assert (snap.params_for_role(role).temperature is None) == (layer != "saved")
+    assert (snap.params_for_role(role).temperature is None) == (layer in ("request", "cli", "none"))
+
+
+def _shipped(**extra) -> dict:
+    """同梱の設定ファイルの llm（全体の既定 provider を持つ）。"""
+    return {**yaml.safe_load(Path(main._CONFIG_PATH).read_text(encoding="utf-8"))["llm"], **extra}
+
+
+def _big(*roles) -> dict:
+    """同梱の設定に YAML の役割の割り当てを足したもの。"""
+    return _shipped(connections=[{"id": "big", "provider": "openai_compatible", "base_url": LOCAL_OAI, "model": "big-m"}],
+                    role_connections={role: "big" for role in roles})
+
+
+def _attach(yaml_cfg, saved, explicit, provider="ollama"):
+    """engine が使う経路（保存接続を土台へ足す）。"""
+    return llm_profiles.attach_saved_connections(
+        llm_profiles.SavedLLM(saved, False, yaml_cfg, explicit), provider=provider,
+        ollama_url="http://localhost:11434", connections=yaml_cfg["connections"],
+        role_connections=yaml_cfg["role_connections"], role_models={})
+
+
+_LOW_ONLY = {"connections": _ROLE_LOW("planner")["connections"], "revisions": {"low": 1}}
+
+
+@pytest.mark.parametrize("yaml_cfg, saved, request_, expected", [
+    pytest.param(_shipped(), _ROLE_LOW("planner"), None, ("low", "low-m", LOW), id="shipped-yaml-and-saved-role"),
+    # 以下の 2 つは main と同じ結果: 要求の llm は YAML の役割の割り当てを消さない。
+    pytest.param(_big("planner"), None, {"provider": "ollama"}, ("big", "big-m", LOCAL_OAI), id="yaml-role-as-main"),
+    pytest.param(_big("planner"), _LOW_ONLY, {"provider": "ollama"}, ("big", "big-m", LOCAL_OAI),
+                 id="yaml-role-with-saved-connection-as-main"),
+])
+def test_role_settings_survive_global_defaults_in_both_resolvers(yaml_cfg, saved, request_, expected):
+    for snap in (llm_profiles.resolve_llm_config(yaml_cfg, {}, saved, request=request_),
+                 _attach(yaml_cfg, saved, request_ is not None)):
+        eff = snap.resolve_role("planner")
+        assert (eff.connection_id, eff.model, eff.base_url) == expected
+
+
+def test_requested_none_sends_nothing_for_any_role(monkeypatch):
+    ports: list[str] = []
+    _patch_transport(monkeypatch, lambda req: (ports.append(str(req.url.port)), _reply(req))[1])
+    monkeypatch.setenv("WSCAN_LLM_API_KEY", "sk-dummy")  # 役割が残れば送れる状態にしておく
+    yaml_cfg = _big(*llm_profiles.ALL_ROLES)
+    saved = _ROLE_LOW("planner")
+    for snap in (llm_profiles.resolve_llm_config(yaml_cfg, {}, saved, request={"provider": "none"}),
+                 _attach(yaml_cfg, saved, True, provider="none"),
+                 _attach(yaml_cfg, None, True, provider="none")):
+        pg = PayloadGenerator(provider="none", config_snapshot=snap)
+        for role in llm_profiles.ALL_ROLES:
+            with pg.use_role(role):
+                asyncio.run(llm_client.complete_text(pg, "x"))
+    assert ports == []
+    # 保存が無くても、CLI・serve の none は接続の解決を通す。
+    monkeypatch.setattr(main, "_CFG", {**main._CFG, "llm_raw": {"role_connections": {"planner": "big"}}})
+    monkeypatch.setattr(main, "_load_saved_llm_state", lambda *_a: (None, False))
+    assert main._cli_saved_llm(main.parse_args(["scan", TARGET, "--llm", "none"])).explicit_default
+    assert main._serve_saved_llm({"llm": "none"}, None).explicit_default
+    # 設定ファイルの none と URL だけの指定は、利用者の none 指定ではない。
+    monkeypatch.setattr(main, "_CFG", {**main._CFG, "llm_provider": "none"})
+    assert main._cli_saved_llm(main.parse_args(["scan", TARGET, "--llm-base-url", LOCAL_OAI])) is None
+
+
+@pytest.mark.parametrize("yaml_cfg, saved, request_, expected", [
+    # 要求の専用キーは、YAML の役割の割り当てに勝つ。
+    ({"role_connections": {"recon": "big"}}, None, {"hybrid_llm": "ollama", "hybrid_model": "req-m"}, "req-m"),
+    # YAML の専用キーは、保存の役割の割り当てに勝つ。
+    ({"hybrid_llm": "ollama", "hybrid_model": "yaml-m"}, _ROLE_LOW("recon"), None, "yaml-m"),
+    # 同じ層の中では役割の割り当てが勝つ。
+    ({"role_connections": {"recon": "big"}, "hybrid_llm": "ollama", "hybrid_model": "yaml-m"}, None, None, "big-m"),
+])
+def test_recon_keys_are_compared_by_layer(yaml_cfg, saved, request_, expected):
+    yaml_cfg = {**_big(), **yaml_cfg}
+    snap = llm_profiles.resolve_llm_config(yaml_cfg, {}, saved, request=request_)
+    assert snap.resolve_role("recon").model == expected
+
+
+def test_agent_fallbacks_survive_a_none_default_in_the_config_file():
+    targets, _, _ = agent_fallback_targets(
+        {"llm_provider": "none", "llm_fallback": {"fallback_connections": ["s"]}},
+        provider="claude", model="m", ollama_url=LOCAL_OLL, base_url="", with_saved=True,
+        saved_llm=llm_profiles.SavedLLM({"connections": [_saved_conn("s")], "revisions": {"s": 1}}, False, {}, True))
+    assert [eff.connection_id for eff, _ in targets] == ["s"]
+
+
+def test_selected_connection_is_not_overridden_by_saved_roles():
+    res = llm_profiles.resolve_request_connection(
+        {"llm_connection": "low"}, mode="agent", environ={},
+        saved_raw={**_ROLE_LOW("agent"), "connections": [*_ROLE_LOW("agent")["connections"],
+                   _saved_conn("other", model="other-m")], "role_connections": {"agent": "other"},
+                   "revisions": {"low": 1, "other": 1}})
+    assert res.snapshot.resolve_role("agent").connection_id == "low" and res.role_params.temperature is None
+
+
+@pytest.mark.parametrize("flags", [["--llm", "claude"], ["--claude-model", "cli-m"]])
+def test_cli_llm_flags_keep_yaml_roles_in_engine_arguments(monkeypatch, tmp_path, flags):
+    captured = _isolate(monkeypatch, tmp_path)
+    monkeypatch.setattr(main, "_CFG", {**main._CFG, "role_connections": {"planner": "big"},
+                                       "role_models": {"payload": "yaml-m"}})
+    monkeypatch.setattr(sys, "argv", ["main.py", "scan", TARGET, "--no-monitor", *flags])
+    asyncio.run(main.run_scan(main.parse_args()))
+    assert captured[0]["role_connections"] == {"planner": "big"}
+    assert captured[0]["role_models"]["payload"] == "yaml-m"
+
+
+def test_serve_request_llm_keeps_yaml_roles_in_engine_arguments(monkeypatch, tmp_path):
+    captured = _isolate(monkeypatch, tmp_path)
+    monkeypatch.setattr(main, "_CFG", {**main._CFG, "role_connections": {"planner": "big"}})
+
+    async def scenario():
+        async with _serve(monkeypatch) as client:
+            async with asyncio.timeout(20):
+                while not captured:
+                    await client.post("/api/v1/scan", json={"config": {"url": TARGET, "llm": "claude"}})
+                    await asyncio.sleep(0.3)
+
+    asyncio.run(scenario())
+    assert captured[0]["role_connections"] == {"planner": "big"}
 
 
 # ── 400: 付け替え 1 回 + 外す 1 回まで。出力上限は外さず、拒否は送り直さない ──

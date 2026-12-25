@@ -918,16 +918,6 @@ def _saved_item_to_connection(item: Mapping[str, Any], *, model_override: str = 
     )
 
 
-_LAYER_RANK: dict[str, int] = {
-    "default": 0,
-    "saved": 1,
-    "yaml": 2,
-    "env": 3,
-    "cli": 4,
-    "request": 4,
-}
-
-
 def _missing_tag(
     cid: str,
     saved_by_id: Mapping[str, Any],
@@ -1058,13 +1048,17 @@ def _merge_role_layers(
     yaml_fb: Mapping[str, Any] | None = None,
     saved_fb: Mapping[str, Any] | None = None,
     request_source: str = "request",
-    ceiling_rank: int = 0,
-    role_ceilings: Mapping[str, int] | None = None,
+    request_none: bool = False,
+    request_explicit: bool = False,
+    legacy_layers: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """要求/CLI > env > YAML > 保存 の順で役割設定を統合し、各項目の出所を返す（純粋）。
 
-    上位層が provider・model・URL を明示したときは、それより下の層の
-    ``role_connections`` / ``models`` / ``params`` で上書きしない（同一層内では役割指定が優先）。
+    層の順は同じ項目どうしで比べる。全体の provider・URL・model と役割ごとの指定は別の項目で、
+    役割の指定が勝つ。例外は次の 2 つ。
+    ``request_none``（要求/CLI が ``none``）は下の層の役割指定をすべて使わない。
+    ``request_explicit``（要求/CLI が provider・model・URL・接続を指定）は保存の役割指定を使わない。
+    ``legacy_layers`` は agent/recon の専用キーを指定した層で、それより下の層の割当・モデルに勝つ。
     """
     def _clean_map(m: Any) -> dict[str, str]:
         if not isinstance(m, Mapping):
@@ -1075,15 +1069,18 @@ def _merge_role_layers(
             if str(k or "").strip() and isinstance(v, str) and v.strip()
         }
 
-    def _allowed(src: str, role: str) -> bool:
-        min_rank = max(ceiling_rank, (role_ceilings or {}).get(role, 0))
-        return _LAYER_RANK.get(src, 0) >= min_rank
+    def _allowed(src: str) -> bool:
+        return src == request_source or not (request_none or (request_explicit and src == "saved"))
+
+    def _shadowed_by_legacy(src: str, role: str) -> bool:
+        layer = (legacy_layers or {}).get(role)
+        return bool(layer) and (src == "saved" or (src == "yaml" and layer == request_source))
 
     rc: dict[str, str] = {}
     rc_src: dict[str, str] = {}
     for src, m in (("saved", saved_rc), ("yaml", yaml_rc), (request_source, req_rc)):
         for k, v in _clean_map(m).items():
-            if _allowed(src, k):
+            if _allowed(src) and not _shadowed_by_legacy(src, k):
                 rc[k] = v
                 rc_src[k] = src
 
@@ -1091,7 +1088,7 @@ def _merge_role_layers(
     models_src: dict[str, str] = {}
     for src, m in (("saved", saved_models), ("yaml", yaml_models), (request_source, req_models)):
         for k, v in _clean_map(m).items():
-            if _allowed(src, k):
+            if _allowed(src) and not _shadowed_by_legacy(src, k):
                 models[k] = v
                 models_src[k] = src
 
@@ -1102,12 +1099,12 @@ def _merge_role_layers(
             dis_src[r] = src
     disabled = tuple(sorted(dis_src))
 
-    # params は (role, field) 単位で上位層が優先（より上位の層で既定が明示されたら下位層は当てない）。
+    # params は (role, field) 単位で上位層が優先。
     p_vals: dict[str, dict[str, Any]] = {}
     p_srcs: dict[str, dict[str, str]] = {}
     for src, raw in (("saved", saved_params), ("yaml", yaml_params), (request_source, req_params)):
         for rk, rp in _parse_role_params(raw).items():
-            if not _allowed(src, rk):
+            if not _allowed(src):
                 continue
             row_v = p_vals.setdefault(rk, {})
             row_s = p_srcs.setdefault(rk, {})
@@ -1180,12 +1177,8 @@ def attach_saved_connections(saved: SavedLLM, **args: Any) -> ConfigSnapshot:
         "role_fallbacks": loaded.role_fallbacks,
         "on_llm_exhausted": loaded.on_llm_exhausted,
     } if loaded.has_role_settings else {}
-    # 上位層（要求/CLI・env・YAML）が既定を明示したときは、それより下の層の役割設定で上書きしない。
-    ceiling_rank = (
-        4 if (saved.explicit_default or saved.models or saved.connection_id) else
-        3 if (default is not None and default.base_url_from_env) else
-        2 if "default" in operator else
-        0
+    request_none = bool(
+        saved.explicit_default and not saved.connection_id and str(args.get("provider")) == "none"
     )
     merged = _merge_role_layers(
         yaml_rc=args.get("role_connections"),
@@ -1199,14 +1192,16 @@ def attach_saved_connections(saved: SavedLLM, **args: Any) -> ConfigSnapshot:
         saved_params=loaded.params if loaded.has_role_settings else None,
         yaml_fb=args.get("fallback") if isinstance(args.get("fallback"), Mapping) else None,
         saved_fb=saved_fb or None,
-        ceiling_rank=ceiling_rank,
+        request_none=request_none,
+        request_explicit=bool(saved.explicit_default or saved.models or saved.connection_id),
     )
     role_conns = merged["role_connections"]
     fallback = merged["fallback"]
     disabled_roles = merged["disabled_roles"]
+    # ``none`` のときは、土台に残る YAML の役割指定を外して作り直す。
     has_role_extras = bool(
         role_conns or merged["role_models"] or disabled_roles or merged["role_params"]
-        or (loaded.has_role_settings and ceiling_rank <= 1)
+        or loaded.has_role_settings or request_none
     )
 
     refs: list[Any] = [selected]
@@ -1396,14 +1391,6 @@ def resolve_llm_config(
 
     # 2.5. 役割設定（要求/CLI > env > YAML > 保存）と agent/recon の既存レガシー上書きを合流する。
     yaml_conns = raw_cfg.get("connections") if "connections" in raw_cfg else raw_cfg.get("llm_connections")
-    yaml_def_explicit = (
-        use_saved_def is None and req_prov is None
-        and isinstance(yaml_conns, (list, tuple))
-        and any(isinstance(c, Mapping) and str(c.get("id") or "").strip() == "default" for c in yaml_conns)
-    )
-    eff_prov_src = "yaml" if (yaml_def_explicit and prov_src == "default") else prov_src
-    ceiling_rank = max(_LAYER_RANK.get(eff_prov_src, 0), _LAYER_RANK.get(base_src, 0), _LAYER_RANK.get(model_src, 0))
-
     legacy_ov: dict[str, Any] = {}
     legacy_ov_src: dict[str, str] = {}
     for lk in ("agent_model", "agent_ollama_url", "hybrid_llm", "hybrid_model", "hybrid_ollama_url"):
@@ -1421,15 +1408,17 @@ def resolve_llm_config(
             legacy_ov["openai_base_url"] = hb
             legacy_ov_src["hybrid_openai_base_url"] = hb_src
 
-    role_ceilings: dict[str, int] = {}
-    if recon_ranks := [_LAYER_RANK.get(legacy_ov_src[k], 0)
-                       for k in ("hybrid_llm", "hybrid_model", "hybrid_ollama_url", "hybrid_openai_base_url")
-                       if k in legacy_ov_src]:
-        role_ceilings["recon"] = max(recon_ranks)
-    if agent_ranks := [_LAYER_RANK.get(legacy_ov_src[k], 0)
-                       for k in ("agent_model", "agent_ollama_url")
-                       if k in legacy_ov_src]:
-        role_ceilings["agent"] = max(agent_ranks)
+    legacy_layers: dict[str, str] = {}
+    for role, keys in (("recon", ("hybrid_llm", "hybrid_model", "hybrid_ollama_url")),
+                       ("agent", ("agent_model", "agent_ollama_url"))):
+        if srcs := {legacy_ov_src[k] for k in keys if k in legacy_ov_src}:
+            legacy_layers[role] = request_source if request_source in srcs else "yaml"
+
+    # llm_connection 指定も「要求が接続を指定した」に含む（保存の役割指定は使わない）。
+    request_explicit = req_prov not in (None, "") or any(
+        req.get(k) not in (None, "")
+        for k in ("llm_connection", "model", "openai_base_url", "llm_base_url", "base_url", "ollama_url",
+                  "ollama_model", "openai_model", "gemini_model", "claude_model"))
 
     saved_fb = {
         "fallback_connections": loaded.fallback_connections,
@@ -1455,8 +1444,9 @@ def resolve_llm_config(
         yaml_fb=yaml_fb,
         saved_fb=saved_fb or None,
         request_source=request_source,
-        ceiling_rank=ceiling_rank,
-        role_ceilings=role_ceilings,
+        request_none=str(req_prov or "").strip() == "none",
+        request_explicit=request_explicit,
+        legacy_layers=legacy_layers,
     )
 
     base_kw: dict[str, Any] = {
@@ -1794,7 +1784,8 @@ def resolve_request_connection(
     if conn_id:
         if any(str(e.get("id") or "").strip() == conn_id for e in loaded.errors):
             raise RequestConnectionError("指定された llm_connection は設定が読めないため使用できません。", status=400)
-        snap = resolve_llm_config(yaml_cfg, env, saved_raw, request=None, corrupt_backup=corrupt_backup)
+        snap = resolve_llm_config(yaml_cfg, env, saved_raw, request={"llm_connection": conn_id},
+                                  corrupt_backup=corrupt_backup)
         conn = snap.get_connection(conn_id)
         if conn is None:
             saved_disabled = next((c for c in loaded.connections if c["id"] == conn_id and not c.get("enabled", True)), None)
