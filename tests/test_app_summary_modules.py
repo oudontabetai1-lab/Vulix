@@ -63,8 +63,9 @@ def test_app_summary_modules_contracts():
       const ipParity = ipCases.map(ip => [VulixSummaryModules.validIp(ip), legacyIpContext.validateAndSanitizeClientIp(ip), (ip.match(/:/g) || []).length]);
       const all = []; const collect = node => { all.push(node); for (const child of node.children) collect(child); }; collect(surface);
       const click = async label => { const item = all.find(n => n.tagName === 'button' && n.textContent === label); if (item && item.events.click) await item.events.click(); };
+      const clickAttr = async (attr, val) => { const item = all.find(n => n.tagName === 'button' && n.attributes && n.attributes[attr] === val); if (item && item.events.click) await item.events.click(); };
       const scheduleUrl = all.find(n => n.tagName === 'input' && n.placeholder === 'https://example.com'); scheduleUrl.value = 'https://scheduled.example';
-      await click('追加'); await click('差分'); await click('停止'); await click('削除'); await click('整理');
+      await click('追加'); await click('差分'); await clickAttr('data-schedule-toggle', 'sched1'); await clickAttr('data-schedule-delete', 'sched1'); await clickAttr('data-scan-delete', 'safe'); await click('整理');
       await modules[2].mount(); const auditText = surface.textContent;
       console.log(JSON.stringify({ counts: counts.scans.map(s => s.findings_count), routes,
         urls: [
