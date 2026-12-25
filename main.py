@@ -1542,7 +1542,8 @@ def _load_saved_llm_state(monitor=None) -> tuple[Any, bool]:
         if not isinstance(data, dict):
             raise ValueError("settings must be a JSON object")
     except (OSError, ValueError):
-        console.print(f"[yellow]設定ファイル {path.name} を読めません。[/yellow]")
+        from rich.console import Console
+        Console().print(f"[yellow]設定ファイル {path.name} を読めません。[/yellow]")
         return None, True
     return data.get("llm"), backup.exists()
 
@@ -4416,7 +4417,7 @@ async def run_serve(args):
             try:
                 _resolved_agent = _resolve_serve_llm(cfg, monitor, mode="agent")
                 _agent_saved = _resolved_agent.saved_connection if _resolved_agent else None
-                _agent_store = _resolved_agent.secret_store if _resolved_agent else None
+                _agent_store = _resolved_agent.secret_store if _agent_saved else None
                 _agent_block = ""
                 if _resolved_agent and _resolved_agent.corrupt_blocked:
                     _agent_block = (_resolved_agent.unusable_reasons or ("settings_corrupt",))[0]
@@ -4603,7 +4604,7 @@ async def run_serve(args):
             await monitor.emit_status("🔀 ハイブリッド Phase 1: Agent偵察中...", "running")
             _resolved_recon = _resolve_serve_llm(cfg, monitor, mode="hybrid")
             _recon_saved = _resolved_recon.saved_connection if _resolved_recon else None
-            _recon_store = _resolved_recon.secret_store if _resolved_recon else None
+            _recon_store = _resolved_recon.secret_store if _recon_saved else None
             _recon_skip_reason = ""
             if _resolved_recon and _resolved_recon.corrupt_blocked:
                 _recon_skip_reason = (_resolved_recon.unusable_reasons or ("settings_corrupt",))[0]
@@ -5178,56 +5179,59 @@ async def run_setup(args):
     )
     if secrets_redacted:
         console.print(f"[cyan]{_auto_config._PRIVACY_NOTICE}[/cyan]")
-    suggestion = None
-    if await pg._check_llm_available():
-        try:
-            text = await _auto_config._call_llm(pg, prompt, system=setup_system)
-            suggestion = _parse_setup_llm(text, set(SCANNERS))
-        except Exception:
-            suggestion = None
+    # 保存接続の秘密は、応答を表示し終えるまで伏せ込みの対象にする。
+    with pg.secret_scope():
+        suggestion = None
+        if await pg._check_llm_available():
+            try:
+                text = await _auto_config._call_llm(pg, prompt, system=setup_system)
+                suggestion = _parse_setup_llm(text, set(SCANNERS))
+            except Exception:
+                suggestion = None
 
-    if suggestion:
-        checks = suggestion["checks"]
-        depth = suggestion["depth"]
-        flags = list(suggestion["flags"])
-        console.print("\n[dim]LLM の提案を採用しました。[/dim]")
-        if suggestion["reason"]:
-            # reason は LLM 由来の任意文字列。Rich マークアップ（例: `[/admin]` の未対応閉じタグ）が
-            # 含まれると console.print が MarkupError を投げ、生成コマンドの表示前に setup が落ちる。
-            # escape してプレーン文字として描画する。
-            from rich.markup import escape as _rich_escape
-            console.print(f"[dim]理由: {_rich_escape(str(suggestion['reason']))}[/dim]")
-    else:
-        # Simple heuristic fallback（LLM 無効/無応答時の明示的な既定）
-        console.print("\n[dim]LLM 応答が無効/利用不可のため既定ヒューリスティックを使用します。[/dim]")
-        from wscan.capability_manifest import get_default_checks as _get_default_checks
-        checks = _get_default_checks()
-        depth = 2
-        flags = []
-        desc_lower = description.lower()
-        if "api" in desc_lower or "rest" in desc_lower or "graphql" in desc_lower:
-            checks += ["header_injection"]
-        if "admin" in desc_lower or "dashboard" in desc_lower:
-            checks += ["privesc"]
-            depth = 3
-        if "login" in desc_lower or "auth" in desc_lower:
-            checks += ["session", "csrf"]
-        if "redirect" in desc_lower or "link" in desc_lower:
-            checks += ["open_redirect"]
-        if "template" in desc_lower or "render" in desc_lower:
-            checks += ["ssti"]
-        if "dom" in desc_lower or "spa" in desc_lower or "react" in desc_lower or "vue" in desc_lower:
-            flags.append("--dom-xss")
-        checks = list(dict.fromkeys(checks))  # dedup
+        if suggestion:
+            checks = suggestion["checks"]
+            depth = suggestion["depth"]
+            flags = list(suggestion["flags"])
+            console.print("\n[dim]LLM の提案を採用しました。[/dim]")
+            if suggestion["reason"]:
+                # reason は LLM 由来の任意文字列。Rich マークアップ（例: `[/admin]` の未対応閉じタグ）が
+                # 含まれると console.print が MarkupError を投げ、生成コマンドの表示前に setup が落ちる。
+                # escape してプレーン文字として描画する。
+                from rich.markup import escape as _rich_escape
+                console.print(f"[dim]理由: {_rich_escape(str(suggestion['reason']))}[/dim]")
+        else:
+            # Simple heuristic fallback（LLM 無効/無応答時の明示的な既定）
+            console.print("\n[dim]LLM 応答が無効/利用不可のため既定ヒューリスティックを使用します。[/dim]")
+            from wscan.capability_manifest import get_default_checks as _get_default_checks
+            checks = _get_default_checks()
+            depth = 2
+            flags = []
+            desc_lower = description.lower()
+            if "api" in desc_lower or "rest" in desc_lower or "graphql" in desc_lower:
+                checks += ["header_injection"]
+            if "admin" in desc_lower or "dashboard" in desc_lower:
+                checks += ["privesc"]
+                depth = 3
+            if "login" in desc_lower or "auth" in desc_lower:
+                checks += ["session", "csrf"]
+            if "redirect" in desc_lower or "link" in desc_lower:
+                checks += ["open_redirect"]
+            if "template" in desc_lower or "render" in desc_lower:
+                checks += ["ssti"]
+            if "dom" in desc_lower or "spa" in desc_lower or "react" in desc_lower or "vue" in desc_lower:
+                flags.append("--dom-xss")
+            checks = list(dict.fromkeys(checks))  # dedup
 
-    cmd = f"python main.py scan <URL> --checks {' '.join(checks)} --depth {depth}"
-    if flags:
-        cmd += " " + " ".join(flags)
+        cmd = f"python main.py scan <URL> --checks {' '.join(checks)} --depth {depth}"
+        if flags:
+            cmd += " " + " ".join(flags)
 
-    console.print(f"\n[bold]Suggested scan command:[/bold]")
-    console.print(f"  [green]{cmd}[/green]")
-    console.print(f"\n[dim]Checks selected: {', '.join(checks)}[/dim]")
-    console.print(f"[dim]Crawl depth: {depth}[/dim]")
+        console.print(f"\n[bold]Suggested scan command:[/bold]")
+        console.print(f"  [green]{cmd}[/green]")
+        console.print(f"\n[dim]Checks selected: {', '.join(checks)}[/dim]")
+        console.print(f"[dim]Crawl depth: {depth}[/dim]")
+    await pg.aclose()
 
 
 async def run_batch(args):

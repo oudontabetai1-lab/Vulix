@@ -852,6 +852,17 @@ class PayloadGenerator:
         return (prov, base, self.active_connection_id())
 
     async def _check_connection_available(self) -> bool:
+        # 破損退避と役割の指定ミスは役割ごとの判定。接続単位のキャッシュより先に見て、
+        # キャッシュにも残さない（使える役割の結果で通さず、他の役割も落とさない）。
+        if getattr(self.config_snapshot, "corrupt_blocked", False):
+            reason = (self.config_snapshot.unusable_reasons or ("settings_corrupt",))[0]
+            llm_gate.note(self, f"llm_corrupt_settings:{reason}")
+            console.print(f"[yellow]{reason}[/yellow]")
+            return False
+        role = self.current_role()
+        if role and (rerr := self.config_snapshot.role_error(role)):
+            llm_gate.note(self, rerr)
+            return False
         prov = self.provider
         conn_key = self._connection_cache_key()
         if self._has_multi_connections:
@@ -867,15 +878,6 @@ class PayloadGenerator:
                 self._llm_available = val
             return val
 
-        if getattr(self.config_snapshot, "corrupt_blocked", False):
-            reason = (self.config_snapshot.unusable_reasons or ("settings_corrupt",))[0]
-            llm_gate.note(self, f"llm_corrupt_settings:{reason}")
-            console.print(f"[yellow]{reason}[/yellow]")
-            return _store(False)
-        role = self.current_role()
-        if role and (rerr := self.config_snapshot.role_error(role)):
-            llm_gate.note(self, rerr)
-            return _store(False)
         if prov == "none":
             return _store(False)
         conn = self.active_connection()
