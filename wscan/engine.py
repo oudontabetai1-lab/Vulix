@@ -37,7 +37,7 @@ from dataclasses import dataclass, field as dc_field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
-from urllib.parse import urlparse, urljoin, parse_qs, urlsplit, unquote
+from urllib.parse import urlparse, urljoin, parse_qs, parse_qsl, urlsplit, unquote
 
 from wscan import output_masks, url_scope
 from wscan.i18n import observability_caveat
@@ -454,10 +454,14 @@ def _form_skip_ref(page_url: str, form: dict, name: str) -> tuple:
 
 
 def _digits_only_differ(a: str, b: str) -> bool:
-    """2 つの送り先が、path の数字だけ違うか（``/items/0/delete`` と ``/items/1/delete``）。"""
+    """2 つの送り先が、path とクエリの値の数字だけ違うか（``/items/0`` と ``/items/1``、``?i=0`` と ``?i=1``）。"""
+    def digitless(text):
+        return re.sub(r"\d+", "0", text)
+
     a, b = urlsplit(a), urlsplit(b)
-    return (a.path != b.path and a[:2] == b[:2] and a.query == b.query
-            and re.sub(r"\d+", "0", a.path) == re.sub(r"\d+", "0", b.path))
+    qa, qb = (parse_qsl(url.query, keep_blank_values=True) for url in (a, b))
+    return ((a.path, qa) != (b.path, qb) and a[:2] == b[:2] and digitless(a.path) == digitless(b.path)
+            and [(k, digitless(v)) for k, v in qa] == [(k, digitless(v)) for k, v in qb])
 
 
 def _match_form_skips(skips, page_url: str, forms: list, form: dict, name: str) -> list[tuple]:
@@ -465,7 +469,7 @@ def _match_form_skips(skips, page_url: str, forms: list, form: dict, name: str) 
 
     送り先と中身の両方が同じものがあればそれ。無ければ、送り先か中身の片方が同じものすべて
     （古い送り先を別のフォームが使い始めても、移った先を外さない）。送り先だけが同じで中身が
-    ページのどこにも無ければ、path の数字だけ違う送り先も加える（位置で番号が付く場合）。元の path の
+    ページのどこにも無ければ、数字だけ違う送り先も加える（位置で番号が付く場合）。元の path の
     ものが無ければ、元の path のフォームも加える。どれも無ければこの欄を持つ同じ method のフォームすべて
     （止めたフォームへ送らないことを優先する）。利用者が「検査してよい」とした欄には、完全に一致する
     指定だけを当てる。

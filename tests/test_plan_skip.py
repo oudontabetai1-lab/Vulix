@@ -387,6 +387,16 @@ OTHER = item("http://fixture.test/item", labels="Go", hidden_digest="id-2")
     ([item("http://fixture.test/items/0/delete", hidden_digest="n1")], 0,
      [item("http://fixture.test/items/0/delete", hidden_digest="n2"),
       item("http://fixture.test/items/1/archive", hidden_digest="n3")], {1}, "changed"),
+    # 番号がクエリの値にあっても同じ。項目名の数字や、数字以外の違いには広げない
+    ([item("http://fixture.test/delete?i=0", hidden_digest="n1")], 0,
+     [item("http://fixture.test/delete?i=0", hidden_digest="n2"),
+      item("http://fixture.test/delete?i=1", hidden_digest="n3")], set(), "ambiguous"),
+    ([item("http://fixture.test/item?op=a", hidden_digest="n1")], 0,
+     [item("http://fixture.test/item?op=a", hidden_digest="n2"),
+      item("http://fixture.test/item?op=b", hidden_digest="n3")], {1}, "changed"),
+    ([item("http://fixture.test/item?x1=a", hidden_digest="n1")], 0,
+     [item("http://fixture.test/item?x1=a", hidden_digest="n2"),
+      item("http://fixture.test/item?x2=a", hidden_digest="n3")], {1}, "changed"),
     # 同じ送り先の GET フォームは、止めた POST フォームの身代わりにならない
     ([item("http://fixture.test/item/delete", labels="Delete")], 0,
      [{**item("http://fixture.test/item/delete", labels="Delete"), "method": "GET"},
