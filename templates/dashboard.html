@@ -3217,7 +3217,6 @@ function _startWhenConnected(config, callbacks) {
 
 // /app の手動巡回パネルへ状態と画像を渡す。
 const _manualCrawlListeners = new Set();
-let _manualCrawlFlush = 0;
 function _notifyManualCrawl(type, data) {
   for (const listener of _manualCrawlListeners) {
     try { listener(type, data); } catch (_) {}
@@ -3227,15 +3226,7 @@ function _notifyManualCrawl(type, data) {
 window.VulixAppBridge = Object.freeze({
   subscribeManualCrawl(listener) {
     _manualCrawlListeners.add(listener);
-    // この iframe が非表示だと requestAnimationFrame が止まり得るので、受信中は自分で流す。
-    if (!_manualCrawlFlush) _manualCrawlFlush = setInterval(() => window._eventStream?._flushMsgQueue(), 100);
-    return () => {
-      _manualCrawlListeners.delete(listener);
-      if (!_manualCrawlListeners.size) {
-        clearInterval(_manualCrawlFlush);
-        _manualCrawlFlush = 0;
-      }
-    };
+    return () => _manualCrawlListeners.delete(listener);
   },
   sendManualCrawlInput(event) {
     const socket = _startSocket();
