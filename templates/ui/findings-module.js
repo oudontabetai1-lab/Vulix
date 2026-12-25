@@ -914,6 +914,7 @@
     let crossCrawl = { scanId: null, data: null, promise: null };
     let crossTrafficCache = new Map();
     let findingsLoadSeq = 0;
+    let shouldSyncInitialHash = false;
 
     function loadCrawlCrossData(scanId) {
       if (crossCrawl.scanId === scanId && crossCrawl.promise) return crossCrawl.promise;
@@ -1767,7 +1768,9 @@
         }
 
         renderList();
-        syncFindingsHash();
+        if (shouldSyncInitialHash) {
+          syncFindingsHash();
+        }
       } catch (err) {
         if (mySeq !== findingsLoadSeq) return;
         dom.listStatus.hidden = false;
@@ -1780,6 +1783,9 @@
 
     async function initScansAndLoad(route) {
       startEvidenceViewerLoad();
+      shouldSyncInitialHash = Boolean(
+        route && (route.scanId || route.findingId || route.url || route.search || route.severity || route.checkType || route.verification || route.provenance)
+      );
       const targetScanId = route && route.scanId ? route.scanId : null;
       const targetFindingId = route && route.findingId ? route.findingId : null;
       const targetUrl = route && route.url ? route.url : null;

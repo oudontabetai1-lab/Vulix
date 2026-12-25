@@ -475,12 +475,12 @@ def test_traffic_responsive_split_view_fonts_and_keyboard(ui_harness: UIHarness)
 
 
 def test_traffic_load_more_keyboard(ui_harness: UIHarness):
-    """Traffic load-more row is keyboard reachable via ArrowDown and loads more rows via Enter and Space."""
+    """Traffic table keeps roving tabindex within a bounded 100-row page and reaches next page via keyboard."""
     require_browser()
     scan_id = "20261026_200050"
     d = ui_harness.output_dir / scan_id
     d.mkdir(parents=True, exist_ok=True)
-    (d / "report.html").write_text("<html><body>Traffic Load More Report</body></html>", encoding="utf-8")
+    (d / "report.html").write_text("<html><body>Traffic Pagination Report</body></html>", encoding="utf-8")
     (d / "evidence.json").write_text(
         json.dumps({
             "target": LONG_BASE,
@@ -520,47 +520,32 @@ def test_traffic_load_more_keyboard(ui_harness: UIHarness):
         page.wait_for_selector(".traffic-row")
 
         rows = page.locator(".traffic-row")
-        assert rows.count() == 50
-
-        load_more_row = page.locator("tbody tr:has(.traffic-load-more-cell)")
-        assert load_more_row.count() == 1
-        assert load_more_row.get_attribute("tabindex") == "-1"
+        assert rows.count() == 100
         assert page.locator('tbody tr[tabindex="0"]').count() == 1
-        assert load_more_row.get_attribute("role") == "button"
-        assert (load_more_row.get_attribute("aria-label") or "").strip() != ""
 
-        # End from first row moves focus to load-more row (last loaded row) with a single Tab stop
+        # End / Home / Arrow keys move roving tabindex within the bounded 100-row page
         rows.nth(0).focus()
         page.keyboard.press("End")
-        assert load_more_row.evaluate("el => el === document.activeElement"), "End must focus load-more row when more entries exist"
-        assert load_more_row.get_attribute("tabindex") == "0"
+        assert rows.nth(99).evaluate("el => el === document.activeElement")
         assert page.locator('tbody tr[tabindex="0"]').count() == 1
-
-        # ArrowUp returns to last rendered traffic row, then ArrowDown returns to load-more row
         page.keyboard.press("ArrowUp")
-        assert rows.nth(49).evaluate("el => el === document.activeElement")
-        assert load_more_row.get_attribute("tabindex") == "-1"
-        assert page.locator('tbody tr[tabindex="0"]').count() == 1
-        page.keyboard.press("ArrowDown")
-        assert load_more_row.evaluate("el => el === document.activeElement"), "ArrowDown from last row must focus load-more row"
-        assert load_more_row.get_attribute("tabindex") == "0"
-        assert page.locator('tbody tr[tabindex="0"]').count() == 1
+        assert rows.nth(98).evaluate("el => el === document.activeElement")
 
-        # Enter on load-more row loads next chunk and moves focus to first newly rendered row
+        # Next page button is keyboard accessible via Enter and shows the remaining 5 rows
+        next_btn = page.locator('button[data-page-action="next"]')
+        assert not next_btn.is_disabled()
+        next_btn.focus()
         page.keyboard.press("Enter")
-        assert rows.count() == 100
-        assert rows.nth(50).evaluate("el => el === document.activeElement"), "Enter on load-more row must focus first newly rendered row"
-        assert load_more_row.get_attribute("tabindex") == "-1"
+        page.wait_for_function("() => document.querySelectorAll('.traffic-row').length === 5")
+        assert rows.nth(4).get_attribute("data-entry-id") == "req_chunk_104"
+        assert next_btn.is_disabled()
         assert page.locator('tbody tr[tabindex="0"]').count() == 1
 
-        # ArrowDown from new last rendered row focuses load-more row again, Space loads remaining rows
-        rows.nth(99).focus()
-        page.keyboard.press("ArrowDown")
-        assert load_more_row.evaluate("el => el === document.activeElement"), "ArrowDown from row 100 must focus load-more row"
+        # Previous page button returns to page 1 via Space
+        prev_btn = page.locator('button[data-page-action="prev"]')
+        prev_btn.focus()
         page.keyboard.press(" ")
-        assert rows.count() == 105
-        assert load_more_row.count() == 0
-        assert rows.nth(100).evaluate("el => el === document.activeElement"), "Space on load-more row must focus first newly rendered row"
+        page.wait_for_function("() => document.querySelectorAll('.traffic-row').length === 100")
         assert page.locator('tbody tr[tabindex="0"]').count() == 1
     finally:
         page.close()

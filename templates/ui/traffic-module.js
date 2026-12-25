@@ -549,19 +549,22 @@
     // Count Summary bar
     const summaryBar = document.createElement('div');
     summaryBar.className = 'traffic-summary-bar';
+    const summaryLeft = document.createElement('span');
+    summaryLeft.className = 'traffic-summary-left';
     const countBadge = document.createElement('span');
     countBadge.className = 'traffic-count-badge';
     countBadge.setAttribute('role', 'status');
     countBadge.setAttribute('aria-live', 'polite');
     countBadge.textContent = '読み込み中...';
     countBadge.setAttribute('data-context-help', 'traffic.empty_vs_failed_capture');
+    summaryLeft.appendChild(countBadge);
 
     const refreshBtn = document.createElement('button');
     refreshBtn.type = 'button';
     refreshBtn.className = 'history-btn traffic-refresh-btn';
     refreshBtn.textContent = '↻ 更新';
     refreshBtn.setAttribute('aria-label', 'トラフィック一覧を再取得');
-    summaryBar.append(countBadge, refreshBtn);
+    summaryBar.append(summaryLeft, refreshBtn);
 
     // Main Split View
     const splitView = document.createElement('div');
