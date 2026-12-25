@@ -403,11 +403,130 @@ def _redact_headers(headers: dict) -> dict:
     }
 
 
+# multipart の欄見出しと、その name 属性（``filename=`` は対象外）
+_RE_PART_HEADER = re.compile(r"(?i)content-disposition:[^\r\n]*")
+_RE_PART_NAME = re.compile(r'(?i)[;\s]name\s*=\s*(?:"([^"\r\n]*)"|([^;\r\n]*))')
+_RE_BLANK_LINE = re.compile(r"\r?\n\r?\n")
+
+
+def _redact_multipart(text: str) -> str:
+    """multipart の秘密らしい ``name`` の欄の値を、次の区切り行まで伏せる。
+
+    区切り行が分からない、または切り詰めで欠けた場合は末尾まで伏せる。
+    """
+    pieces, done = [], 0
+    # 空行と区切り行は前に進みながら探す（見出しごとに全文を探し直すと 2 乗時間になる）
+    blank, at, searched = None, 0, 0
+    for header in _RE_PART_HEADER.finditer(text):
+        if header.start() < done:
+            continue
+        name = _RE_PART_NAME.search(header.group(0))
+        if not name or not url_scope.is_sensitive_query_key(name.group(1) or name.group(2)):
+            continue
+        if blank is None or blank.start() < header.end():
+            blank = _RE_BLANK_LINE.search(text, header.end())
+            if blank is None:
+                break
+        # 区切り行は見出しより前で最後の ``--`` で始まる行
+        found = text.rfind("\n--", searched, header.start())
+        if found >= 0:
+            at = found + 1
+        searched = header.start()
+        delimiter = text[at:text.find("\n", at)].rstrip("\r") if text.startswith("--", at) else ""
+        start = blank.end()
+        end = text.find("\n" + delimiter, start - 1) if delimiter else -1
+        if end < 0:
+            end = len(text)
+        elif text[end - 1] == "\r":
+            end -= 1
+        if end <= start:   # 値が空
+            continue
+        pieces.extend((text[done:start], _REDACTED))
+        done = end
+    pieces.append(text[done:])
+    return "".join(pieces)
+
+
+# HTML の input 要素の属性を 1 つずつ読む。引用符の中は ``>`` を含んでよい。
+_RE_INPUT_TAG = re.compile(r"(?i)<input(?=[\s/])")
+_RE_ATTRIBUTE = re.compile(
+    r"""[\s/]*+([^\s=<>/"']++)(?:\s*+=\s*+("[^"]*+"?|'[^']*+'?|[^\s<>"']++))?""")
+_MAX_TAG_CHARS = 4096   # 閉じない引用符が並ぶ本文でも、要素ごとに読む量を抑える
+
+
+def _redact_html_inputs(text: str) -> str:
+    """秘密らしい名前の input の value を、属性の順に依らず伏せる。"""
+    pieces, done = [], 0
+    for tag in _RE_INPUT_TAG.finditer(text):
+        if tag.start() < done:
+            continue
+        position, limit = tag.end(), tag.end() + _MAX_TAG_CHARS
+        sensitive, value = False, None
+        while attribute := _RE_ATTRIBUTE.match(text, position, limit):
+            position = attribute.end()
+            key = attribute.group(1).lower()
+            if key in ("name", "id"):
+                sensitive = sensitive or url_scope.is_sensitive_query_key(
+                    (attribute.group(2) or "").strip("\"'"))
+            elif key == "value" and attribute.group(2):
+                value = attribute.span(2)
+        if sensitive and value:
+            start, end = value
+            if text[start] in "\"'":
+                start += 1
+                if end > start and text[end - 1] == text[value[0]]:
+                    end -= 1
+            if end > start:
+                pieces.extend((text[done:start], _REDACTED))
+                done = end
+    pieces.append(text[done:])
+    return "".join(pieces)
+
+
+# 秘密らしいキーの値がオブジェクト・配列のもの（``{"token": {"value": ...}}``）
+_RE_JSON_CONTAINER = re.compile(
+    rf'(?i)"[^"\\]{{0,256}}(?:{_KEYS_ALT})[^"\\]{{0,256}}"\s*+:\s*+(?=[\[{{])')
+_RE_JSON_PART = re.compile(r'("(?:\\.|[^"\\])*+\\?"?)(\s*+:)?|[\[\]{}]')
+
+
+def _redact_json_containers(text: str) -> str:
+    """秘密らしいキーの下にある文字列値を伏せる。キー・数値・外側の欄は残す。"""
+    pieces, done, scanned = [], 0, 0
+    for found in _RE_JSON_CONTAINER.finditer(text):
+        if found.start() < scanned:
+            continue
+        depth = 0
+        for part in _RE_JSON_PART.finditer(text, found.end()):
+            string = part.group(1)
+            if string is None:
+                depth += 1 if part.group(0) in "[{" else -1
+            elif part.group(2) is None and string not in ('""', f'"{_REDACTED}"'):
+                pieces.extend((text[done:part.start()], f'"{_REDACTED}"'))
+                done = part.end()
+            scanned = part.end()
+            if depth <= 0:
+                break
+    pieces.append(text[done:])
+    return "".join(pieces)
+
+
+def _redact_structured_body(text: str) -> str:
+    """キー名と値が離れて書かれる形（multipart・HTML の input・入れ子の JSON）を伏せる。"""
+    low = text.lower()
+    if "content-disposition" in low:
+        text = _redact_multipart(text)
+    if "<input" in low:
+        text = _redact_html_inputs(text)
+    if '"' in text:
+        text = _redact_json_containers(text)
+    return text
+
+
 def _redact_text(text):
     """自由文内の Authorization / Bearer、Cookie header、および機微値を伏せる。"""
     if not isinstance(text, str):
         return text
-    safe = _redact_url_userinfo(text)
+    safe = _redact_structured_body(_redact_url_userinfo(text))
     safe = _redact_auth_text(safe)
     safe = url_scope.redact_kv_values(safe)
 
@@ -894,11 +1013,11 @@ class RequestLogger:
             "source": envelope.get("source", "unknown"),
             "actor": envelope.get("actor", "unknown"),
             "transport_route": "proxy" if envelope.get("source") == "proxy" or self.configured_proxy else "direct",
-            "request_headers": _redact_headers(http.get("request_headers", {})),
-            "post_data": _redact_text(http.get("request_body_preview")),
+            "request_headers": _redact_sent_headers(http.get("request_headers", {})),
+            "post_data": _redact_sent(http.get("request_body_preview")),
             "status": http.get("status"),
-            "response_headers": _redact_headers(http.get("response_headers", {})),
-            "response_body": _redact_text(http.get("response_body_preview")),
+            "response_headers": _redact_sent_headers(http.get("response_headers", {})),
+            "response_body": _redact_sent(http.get("response_body_preview")),
             "observation": compact_envelope_for_audit_log(envelope),
         }
         for key in ("session_id", "action_id"):

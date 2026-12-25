@@ -1,6 +1,7 @@
 """画面へ配る送受信イベント（実 NetworkCapture・BrowserManager._on_response・MonitorServer。通信なし）。"""
 import asyncio
 import json
+import re
 import time
 from types import SimpleNamespace
 from urllib.parse import quote, quote_plus
@@ -215,3 +216,114 @@ def test_configured_url_secret_is_masked_before_the_result_is_cut():
             text = head + "n" * filler + link + " " + "x" * window
             shown = request_logger._redact_clipped(text, 2000)
             assert shown and secret[:12] not in shown, filler
+
+
+# ── キー名と値が離れて書かれる本文 ─────────────────────────────────────────────
+def _part(name, value, extra=""):
+    return f'--B\r\nContent-Disposition: form-data; name={name}{extra}\r\n\r\n{value}\r\n'
+
+
+def _outputs(tmp_path, body):
+    """画面の要求・応答と requests.jsonl。"""
+    pair = {"request": {"method": "POST", "url": ORIGIN, "headers": {}, "post_data": body},
+            "response": {"url": ORIGIN, "status": 200, "headers": {}, "body": body}}
+    sent, reply = request_logger.screen_exchange(pair)
+    logger = RequestLogger(tmp_path)
+    logger.log_http(pair)
+    stored = json.loads(logger.http_path.read_text(encoding="utf-8").splitlines()[0])
+    return sent["post_data"], reply["body"], stored["post_data"]
+
+
+@pytest.mark.parametrize("body", [
+    _part('"csrf_token"', "dummy-hidden-1") + _part('"keep"', "visible-neighbor") + "--B--\r\n",
+    _part("password", "dummy-hidden-1") + _part("keep", "visible-neighbor") + "--B--\r\n",
+    # 複数行（区切りに似た行を含む）と filename つき
+    _part('"secret"', "-----BEGIN\r\ndummy-hidden-1\r\n\r\ndummy-hidden-2",
+          '; filename="keep.pem"\r\nContent-Type: text/plain') + _part('"keep"', "visible-neighbor") + "--B--\r\n",
+    # 値が空
+    _part('"password"', "") + _part('"keep"', "visible-neighbor") + "--B--\r\n",
+    # 切り詰めで閉じの区切りが欠ける
+    _part('"keep"', "visible-neighbor") + _part('"password"', "dummy-hidden-1\r\ndummy-hidden-2")[:-4],
+    '<p>visible-neighbor</p><input type="hidden" value="dummy-hidden-1" name="csrf_token">',
+    '<p>visible-neighbor</p><input value=dummy-hidden-1 data-x="a>b" id=\'password\'>',
+    '{"token":{"value":"dummy-hidden-1","list":["dummy-hidden-2"]},"keep":"visible-neighbor"}',
+    '{"keep":"visible-neighbor","secrets":[{"value":"dummy-hidden-1 \\" dummy-hidden-2',
+])
+def test_values_written_apart_from_their_key_are_redacted(tmp_path, body):
+    for output in _outputs(tmp_path, body):
+        assert "dummy-hidden" not in output
+        assert "visible-neighbor" in output
+
+
+@pytest.mark.parametrize("body", [
+    '<input type="text" name="comment" value="visible-neighbor">',
+    '{"items":{"value":"visible-neighbor"},"token_count":{"total":12}}',
+    _part('"comment"', "visible-neighbor") + "--B--\r\n",
+])
+def test_ordinary_bodies_are_left_alone(tmp_path, body):
+    for output in _outputs(tmp_path, body):
+        assert output.rstrip() == body.rstrip()
+
+
+@pytest.mark.parametrize("secret,written", [
+    ("Dum/my/Pass1", r"Dum\/my\/Pass1"),
+    ("Dum<my&Pass1", r"Dum\u003cmy\u0026Pass1"),
+    ("Dum<my&Pass1", r"Dum\u003Cmy\u0026Pass1"),
+    ('Dumé"Pass1', 'Dumé\\"Pass1'),
+    ('Dumé"Pa/ss1', r"Dum\u00E9\u0022Pa\/ss1"),
+    ("Dum\\my\\Pass1", r"Dum\\my\u005cPass1"),
+])
+def test_registered_values_in_json_escaped_forms(tmp_path, secret, written):
+    url_scope.register_secret_values([("auth_password", secret)])
+
+    for output in _outputs(tmp_path, f'{{"echo":"{written}"}} visible-neighbor'):
+        assert written not in output and "visible-neighbor" in output
+
+
+@pytest.mark.parametrize("unit,tail", [
+    ('Content-Disposition: form-data; name="password"\n', ""),
+    # 空の値の欄の空行が末尾にだけある（見出しごとに探し直すと 2 乗時間になる）
+    ('Content-Disposition: form-data; name="password"\n', "\n\n--B"),
+    ("<input ", ""), ('<input a="', ""), ('"token":{', ""), ('"token', ""),
+])
+def test_structured_rules_stay_linear(unit, tail):
+    def seconds(size):
+        text = "--B\n" + (unit * (size // len(unit) + 1))[:size] + tail
+        best = float("inf")
+        for _ in range(3):
+            started = time.perf_counter()
+            request_logger._redact_text(text)
+            best = min(best, time.perf_counter() - started)
+        return best
+
+    # 長さ 4 倍で、線形なら約 4 倍、2 乗なら約 16 倍
+    assert seconds(80000) < max(seconds(20000) * 10, 0.05)
+
+
+@pytest.mark.parametrize("error", [None, RuntimeError, asyncio.CancelledError])
+def test_compiled_patterns_live_only_as_long_as_the_registration(monkeypatch, error):
+    url_scope._SECRET_VALUES.clear()
+    url_scope._compiled_secrets.clear()
+    built = []
+    real = url_scope._configured_value_pattern
+    with monkeypatch.context() as patch:
+        patch.setattr(url_scope, "_configured_value_pattern",
+                      lambda *args: built.append(args[0]) or real(*args))
+        patch.setattr(url_scope, "_secret_holders", 0)   # fixture の保持を外して寿命を見る
+        try:
+            with url_scope.secret_scope():
+                url_scope.register_secret_values([("a", "dummy-first-value")])
+                for _ in range(3):
+                    url_scope.redact_secret_values("x dummy-first-value", encoded_layers=2)
+                assert built == ["dummy-first-value"]
+                url_scope.register_secret_values([("b", "dummy-second")])
+                assert "dummy-second" not in url_scope.redact_secret_values("dummy-second", encoded_layers=2)
+                if error:
+                    raise error()
+        except BaseException as exc:
+            assert error and isinstance(exc, error)
+
+        assert url_scope._compiled_secrets == {}
+        # re のキャッシュにも値を含むパターン（"d" の二重エンコード形を持つ）を残さない
+        for cache in ("_cache", "_cache2"):
+            assert not any("%2564" in str(key) for key in getattr(re, cache, {}))
