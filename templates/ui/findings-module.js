@@ -2030,6 +2030,8 @@
     dom.scanSelect.addEventListener('change', function () {
       const scanId = dom.scanSelect.value;
       const nextHash = buildFindingHash(scanId, null, getFilters());
+      // 別の画面へ移った直後なら、URL を書き戻さない。
+      if (global.location && !(global.VulixAppShell || require('./app-shell.js')).isSameRoute(global, nextHash)) return;
       if (global.location && global.location.hash !== nextHash) {
         global.location.hash = nextHash;
       } else {

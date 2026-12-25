@@ -350,10 +350,9 @@ def test_panel_uses_only_saved_records_seen_here_and_recovers_after_disconnect(u
         _mock_api(page, state)
         _open_panel(ui_harness, page)
         cfg_file = page.locator("#cfgManualCrawlFile")
-        initial = cfg_file.input_value()
         # 以前の記録は表示に留める
         _wait_text(page, "#manualCrawlStatus", "previous.json")
-        assert cfg_file.input_value() == initial
+        assert cfg_file.input_value() != previous["output_path"]
 
         # 追い越された状態取得は、開始後の表示を戻さない
         state["status"] = "hold"

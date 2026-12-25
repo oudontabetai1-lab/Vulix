@@ -350,6 +350,9 @@ def _fulfill_with(body: dict):
     ("traffic", "", "document.querySelector('#trafficSurface .traffic-search-input').dispatchEvent(new Event('input'))", ""),
     ("traffic", "", "document.querySelector('#trafficSurface .traffic-row').click()", "entry="),
     ("crawl", "&mode=list", "document.querySelector('#crawlSurface tbody tr').click()", "node="),
+    ("findings", "", "document.querySelector('#findingsScanSelect').dispatchEvent(new Event('change'))", ""),
+    ("crawl", "", "document.querySelector('#crawlSurface .crawl-select[aria-label=\"Scan selection\"]')"
+                  ".dispatchEvent(new Event('change'))", ""),
 ])
 def test_leaving_a_screen_is_not_undone_by_its_url_writeback(ui_harness: UIHarness, source, query, act, reflected):
     """移動の直後（hashchange の前）に元の画面が URL を書いても、行き先が残る。"""

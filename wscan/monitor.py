@@ -2751,6 +2751,9 @@ class MonitorServer:
                 await self.emit("manual_crawl_status", status)
                 return JSONResponse(status)
             except Exception as exc:
+                # 応答を待たずに離れた画面にも、始まらなかったことを届ける。
+                if self.manual_crawl_session:
+                    await self.emit("manual_crawl_status", self._manual_status())
                 return JSONResponse(
                     {"error": apply_url_masks(str(exc), restored_url_masks(body, resolved))},
                     status_code=500,

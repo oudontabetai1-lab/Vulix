@@ -281,6 +281,17 @@ def test_routes_register_the_session_extend_the_timer_and_announce_every_stop(tm
     assert post("stop").status_code == 500
     assert last_status()["running"] is False  # 保存に失敗しても、停止したことは伝える
 
+    async def broken_start(_self, **_kwargs):
+        raise RuntimeError("launch failed")
+
+    monkeypatch.setattr(_RouteSession, "start", broken_start)
+    announced = len(server.event_history)
+    assert post("start", {
+        "url": "http://127.0.0.1:9/", "stream": True, "output_path": str(tmp_path / "seed.json"),
+    }).status_code == 500
+    # 応答を待たずに離れた画面にも、始まらなかったことを伝える
+    assert len(server.event_history) > announced and last_status()["running"] is False
+
 
 class _FakePage:
     url = "http://127.0.0.1/"
