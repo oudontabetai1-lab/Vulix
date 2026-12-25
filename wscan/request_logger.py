@@ -29,6 +29,9 @@ from wscan import output_masks, url_scope
 
 # 巨大な post_data でログが肥大化するのを防ぐための上限（文字数）
 _MAX_POST_DATA = 20000
+# 画面の通信欄へ配る本文の上限（画面の表示は先頭 2000 文字）と、伏せ処理に掛ける先頭の長さ
+_MAX_SCREEN_BODY = 2000
+_SCREEN_BODY_WINDOW = 8000
 _CURRENT_PROBE = ContextVar("outgoing_probe", default=None)
 
 
@@ -430,6 +433,49 @@ def redact_text(text):
 def redact_url(url):
     """URL クエリの機微パラメータ値をマスクする正典の公開 API（redact_text と同じ意図）。"""
     return _redact_url(url)
+
+
+def _redact_sent(text):
+    """送受信の値を伏せる。登録済みの値は URL エンコード形（二重まで）も対象にする。"""
+    if isinstance(text, str):
+        text = url_scope.redact_secret_values(text, encoded_layers=2)
+    return _redact_text(text)
+
+
+def _redact_sent_headers(headers):
+    safe = _redact_headers(headers)
+    if not isinstance(safe, dict):
+        return safe
+    return {k: _redact_sent(v) for k, v in safe.items()}
+
+
+def _redacted_request(req: dict) -> dict:
+    """送信内容のうち保存・配信してよい項目だけを、伏せて返す（監査ログと画面の共通規則）。
+
+    捕捉した request には検査内部のオブジェクト（ロガーや Playwright の request）も載るので、
+    項目はここで選ぶ。
+    """
+    post_data = req.get("post_data")
+    if isinstance(post_data, str) and len(post_data) > _MAX_POST_DATA:
+        post_data = output_masks.clip(post_data, _MAX_POST_DATA) + "...<truncated>"
+    return {
+        "method": req.get("method", ""),
+        "url": _redact_sent(_redact_url(req.get("url", ""))),
+        "headers": _redact_sent_headers(req.get("headers", {})),
+        "post_data": _redact_sent(post_data),
+    }
+
+
+def screen_exchange(pair: dict) -> tuple[dict, dict]:
+    """画面の通信欄へ配る ``(request, response)``。画面が使う項目だけを持つ。"""
+    resp = pair.get("response", {}) or {}
+    body = resp.get("body") or ""
+    return _redacted_request(pair.get("request", {}) or {}), {
+        "url": _redact_sent(_redact_url(resp.get("url", ""))),
+        "status": resp.get("status"),
+        "headers": _redact_sent_headers(resp.get("headers", {})),
+        "body": _redact_sent(body[:_SCREEN_BODY_WINDOW])[:_MAX_SCREEN_BODY],
+    }
 
 
 class RequestLogger:
@@ -844,22 +890,20 @@ class RequestLogger:
             return
         req = pair.get("request", {}) or {}
         resp = pair.get("response", {}) or {}
-        post_data = req.get("post_data")
-        post_truncated = False
-        if isinstance(post_data, str) and len(post_data) > _MAX_POST_DATA:
-            post_data = output_masks.clip(post_data, _MAX_POST_DATA) + "...<truncated>"
-            post_truncated = True
+        raw_post = req.get("post_data")
+        post_truncated = isinstance(raw_post, str) and len(raw_post) > _MAX_POST_DATA
+        sent = _redacted_request(req)
         # 認証情報（Cookie/Authorization ヘッダ・パスワード等のボディ/クエリ）を
         # マスクしてから保存する。output/ は閲覧者へ配信されうるため。
         record = {
             "ts": req.get("timestamp") or time.time(),
-            "method": req.get("method", ""),
-            "url": _redact_url(req.get("url", "")),
+            "method": sent["method"],
+            "url": sent["url"],
             "transport_route": req.get("transport_route") or ("proxy" if self.configured_proxy else "direct"),
-            "request_headers": _redact_headers(req.get("headers", {})),
-            "post_data": _redact_text(post_data),
+            "request_headers": sent["headers"],
+            "post_data": sent["post_data"],
             "status": resp.get("status"),
-            "response_headers": _redact_headers(resp.get("headers", {})),
+            "response_headers": _redact_sent_headers(resp.get("headers", {})),
         }
         for key in ("session_id", "actor", "action_id"):
             value = str(pair.get(key) or "")

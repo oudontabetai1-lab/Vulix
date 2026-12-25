@@ -1,0 +1,146 @@
+"""画面へ配る送受信イベント（実 NetworkCapture・BrowserManager._on_response・MonitorServer。通信なし）。"""
+import asyncio
+import json
+from types import SimpleNamespace
+from urllib.parse import quote, quote_plus
+
+import pytest
+
+from wscan import request_logger, url_scope
+from wscan.browser import BrowserManager, NetworkCapture
+from wscan.monitor import MonitorServer
+from wscan.request_logger import RequestLogger
+
+# 空白・引用符・記号を含むダミー（エンコードで形が変わる）
+SECRET = 'dummy pa~ss/"w@rd'
+FORMS = (SECRET, quote(SECRET, safe=""), quote(SECRET, safe="").lower(),
+         quote_plus(SECRET), json.dumps(SECRET)[1:-1], SECRET.replace(" ", "%20"))
+ORIGIN = "http://127.0.0.1:1"
+
+
+@pytest.fixture(autouse=True)
+def registered_secrets():
+    with url_scope.secret_scope():
+        url_scope.register_secret_values([("session", SECRET)])
+        request_logger.register_sensitive_headers(["X-Company-Auth"])
+        yield
+        request_logger.clear_sensitive_headers()
+
+
+def make_exchange(url, *, headers=None, post_data=None, body="ok"):
+    request = SimpleNamespace(
+        url=url, method="POST", resource_type="document", headers=headers or {},
+        post_data=post_data, redirected_from=None, frame=None,
+    )
+
+    async def text():
+        return body
+
+    response = SimpleNamespace(
+        url=url, status=200, request=request, text=text,
+        headers={"set-cookie": "sid=dummy-set-cookie", "location": "/next?token=dummy-location-token"},
+    )
+    return request, response
+
+
+def browser_with(monitor, logger):
+    browser = BrowserManager.__new__(BrowserManager)
+    browser.network = NetworkCapture(logger=logger)
+    browser.monitor = monitor
+    return browser
+
+
+def events(monitor, kind):
+    return [e["data"] for e in monitor.event_history if e["type"] == kind]
+
+
+class Client:
+    def __init__(self):
+        self.sent = []
+
+    async def send_text(self, payload):
+        self.sent.append(payload)
+
+
+def test_probe_request_reaches_the_screen_without_secrets(tmp_path):
+    monitor, logger = MonitorServer(), RequestLogger(tmp_path)
+    client = Client()
+    monitor.clients.add(client)
+    browser = browser_with(monitor, logger)
+    request, response = make_exchange(
+        f"{ORIGIN}/login?token=dummy-query-token&q={quote(SECRET, safe='').lower()}",
+        headers={"cookie": "sid=dummy-cookie", "authorization": "Bearer dummy-bearer",
+                 "x-company-auth": "dummy-custom-header", "accept": "*/*"},
+        post_data="password=dummy-password&note=" + quote_plus(SECRET),
+        body=json.dumps({"access_token": "dummy-body-token", "echo": SECRET}),
+    )
+    async def run():
+        # 検査の送信中と同じく、内部オブジェクトが載る要求にする
+        with logger.probe_scope(None, "xss") as context:
+            browser.network.probe_context = context
+            browser.network.on_request(request)
+            assert "_probe_context" in browser.network._pending[(request.url, id(request))]
+            await browser._on_response(response)
+
+    asyncio.run(run())
+
+    [sent], [received] = events(monitor, "request"), events(monitor, "response")
+    assert set(sent) == {"method", "url", "headers", "post_data"}
+    assert set(received) == {"url", "status", "headers", "body"}
+    assert sent["headers"]["accept"] == "*/*"
+    assert received["status"] == 200
+
+    saved = (tmp_path / "http_requests.jsonl").read_text(encoding="utf-8")
+    assert saved
+    for name, text in (("websocket", "".join(client.sent)),
+                       ("history", json.dumps(list(monitor.event_history), ensure_ascii=False)),
+                       ("audit", saved)):
+        for leaked in FORMS + ("dummy-cookie", "dummy-bearer", "dummy-custom-header", "dummy-query-token",
+                               "dummy-password", "dummy-set-cookie", "dummy-location-token"):
+            assert leaked not in text, (name, leaked)
+    assert "dummy-body-token" not in "".join(client.sent)
+
+
+def test_each_response_is_paired_with_its_own_request(tmp_path):
+    """本文の取得中に別の応答が届いても、配る組が入れ替わらない。"""
+    monitor = MonitorServer()
+    browser = browser_with(monitor, None)
+    slow_request, slow = make_exchange(f"{ORIGIN}/slow", body="slow-body")
+    fast_request, fast = make_exchange(f"{ORIGIN}/fast", body="fast-body")
+
+    async def run():
+        release = asyncio.Event()
+
+        async def held():
+            await release.wait()
+            return "slow-body"
+
+        slow.text = held
+        browser.network.on_request(slow_request)
+        browser.network.on_request(fast_request)
+        first = asyncio.create_task(browser._on_response(slow))
+        await asyncio.sleep(0)
+        await browser._on_response(fast)
+        release.set()
+        await first
+
+    asyncio.run(run())
+
+    urls = [e["url"] for e in events(monitor, "request")]
+    assert urls == [f"{ORIGIN}/fast", f"{ORIGIN}/slow"]
+    assert [(e["url"], e["body"]) for e in events(monitor, "response")] == [
+        (f"{ORIGIN}/fast", "fast-body"), (f"{ORIGIN}/slow", "slow-body")]
+
+
+def test_large_body_is_cut_to_what_the_screen_shows(tmp_path):
+    monitor = MonitorServer()
+    browser = browser_with(monitor, None)
+    request, response = make_exchange(f"{ORIGIN}/big", body="a" * 50000)
+
+    async def run():
+        browser.network.on_request(request)
+        await browser._on_response(response)
+
+    asyncio.run(run())
+
+    assert len(events(monitor, "response")[0]["body"]) == request_logger._MAX_SCREEN_BODY

@@ -526,7 +526,8 @@ class NetworkCapture:
             except Exception as exc:
                 logging.getLogger(__name__).warning("probe_submission_error:%s", type(exc).__name__)
 
-    def on_response(self, response: Response):
+    def on_response(self, response: Response) -> Optional[dict]:
+        """応答を対応する要求と組にして記録し、その組を返す（記録済みの重複は ``None``）。"""
         # Match by (url, id(response.request)) so concurrent requests to the same URL
         # are kept separate and don't overwrite each other.
         req_id = id(response.request) if response.request else None
@@ -595,6 +596,7 @@ class NetworkCapture:
             except Exception as exc:
                 import logging
                 logging.getLogger(__name__).debug("network capture observation ingest failed: %s", type(exc).__name__)
+        return pair
 
     async def enrich_response(self, response: Response):
         """Asynchronously get response body text.
@@ -1213,13 +1215,14 @@ class BrowserManager:
             pass
 
     async def _on_response(self, response: Response):
-        self.network.on_response(response)
+        # 本文の取得を待つ間に別の応答が届くので、latest() ではなくこの応答の組を配る。
+        pair = self.network.on_response(response)
         await self.network.enrich_response(response)
-        if self.monitor:
-            req = self.network.latest()
-            if req:
-                await self.monitor.emit_request(req.get("request", {}))
-                await self.monitor.emit_response(req.get("response", {}))
+        if self.monitor and pair:
+            from .request_logger import screen_exchange
+            request, reply = screen_exchange(pair)
+            await self.monitor.emit_request(request)
+            await self.monitor.emit_response(reply)
 
     async def _emit_header_notice(self, message: str) -> None:
         """ヘッダ関連の重要通知を monitor または CLI へ出す。"""
