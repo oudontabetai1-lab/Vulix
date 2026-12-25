@@ -336,7 +336,7 @@
     if (!raw || typeof raw !== 'string') return raw || '';
     const str = raw.trim();
     if (!str) return '';
-    let url = str.replace(/\b(https?:\/\/)[^\s/?#@]+(?::[^\s/?#@]*)?@/gi, '$1<redacted>@');
+    let url = str.replace(/\b(https?:\/\/)[^\s/?#@]+@/gi, '$1<redacted>@');
     const sensitive = /(?:^key$|(?:api|access|auth)[_-]?key|password|passwd|pwd|secret|token|auth[_-]?token|cookie|session[_-]?id|csrf|xsrf|credentials?|signature|samlresponse|(?:^|[._-])(?:sid|sessid|jwt|sig|jsessionid|phpsessid|bearer)(?:$|[._-])|(?:^|[._-])(?:auth|authentication|authorization|session|otp|ticket)$)/i;
     url = url.replace(/([?&#])([^=&#]+)=([^&#]*)/g, (match, sep, k, v) => {
       if (sensitive.test(k)) {
