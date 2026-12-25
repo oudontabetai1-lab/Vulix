@@ -729,6 +729,8 @@ class BaseScanner(ABC):
 
     HAS_PAGE_LEVEL: bool = False
     CHECK_TYPE = "base"
+    # 適応段の payload 列（get_payloads）を送るか。送らない scanner の適応段は固定値の繰り返し。
+    USES_PAYLOAD_QUEUE = False
     SEVERITY = "medium"
     SUPPORTS_JSON_BODY = False
     SUPPORTS_XML_BODY = False
@@ -3302,7 +3304,7 @@ class BaseScanner(ABC):
 
         unit_ip = (InjectionPoint.for_url_param(url, field_name) if is_url_param
                    else InjectionPoint.for_form(url, field_name, form_index))
-        if self._equivalence_done_on_resume(unit_ip, context):
+        if self._step_done_on_resume(unit_ip, f"equivalence:{context}"):
             return None
 
         probe_set = builder()
@@ -3352,8 +3354,9 @@ class BaseScanner(ABC):
             # (otherwise the recorded evidence points at a different payload).
             matched_pair = pairs.get(verdict.matched_probe, {})
             return verdict, matched_pair
+        # 陰性のときだけ（陽性は Finding の保存前に落ちうる）
         if len(responses) == len(probe_set.probes):
-            self._mark_equivalence_done(unit_ip, context)
+            self._mark_step_done(unit_ip, f"equivalence:{context}")
         return None
 
     async def _evolution_probe(
@@ -3414,35 +3417,52 @@ class BaseScanner(ABC):
             self._note_wave_degradation("evolution_probe", exc)
             return "", set(), {}
 
+    def _resumed_adaptive_unit(self, ip) -> bool:
+        """前回すでに送信のあった単位を、再開した実行の適応段で扱っているか。"""
+        from wscan.engine import _FIELD_PAYLOAD_STAGE
+        engine = getattr(self, "engine", None)
+        checkpoint = getattr(engine, "checkpoint", None)
+        if ip is None or checkpoint is None or _FIELD_PAYLOAD_STAGE.get() != "adaptive":
+            return False
+        return (checkpoint._candidate_unit_key(ip, self.CHECK_TYPE)
+                in getattr(engine, "_resumed_sent_units", ()))
+
+    def has_unsent_on_resume(self, ip, queue: list) -> bool:
+        """再開した単位に未送信の値が残るか（再開でなければ常に True）。
+
+        False なら基準値も含めて何も送らない。queue は適応段の payload 列。
+        """
+        if not self._resumed_adaptive_unit(ip):
+            return True
+        if not self.USES_PAYLOAD_QUEUE:
+            return False
+        candidates = list(queue)
+        for phase in ("evolution", "mutation"):
+            candidates += self._candidate_snapshot(ip, phase)[1] or []
+        return bool(self._drop_sent_on_resume(ip, candidates))
+
     def _drop_sent_on_resume(self, ip, payloads: list) -> list:
         """再開した単位の適応段では、この単位で送った値を送り直さない（判定は前回済み）。
 
         中断していない検査の送信内容は変えない。基準値は残りの判定に必要なので送る。
         """
         from wscan.attempt_ledger import untried_payloads
-        from wscan.engine import _FIELD_PAYLOAD_STAGE
-        checkpoint = getattr(self.engine, "checkpoint", None)
-        if ip is None or checkpoint is None or _FIELD_PAYLOAD_STAGE.get() != "adaptive":
+        if not self._resumed_adaptive_unit(ip):
             return payloads
+        checkpoint = self.engine.checkpoint
         key = checkpoint._candidate_unit_key(ip, self.CHECK_TYPE)
-        if key not in getattr(self.engine, "_resumed_sent_units", ()):
-            return payloads
         _, sent, _ = checkpoint.get_payload_fingerprints_ip(ip, self.CHECK_TYPE)
         return untried_payloads(payloads, sent, key, self.CHECK_TYPE)
 
-    # 等価性 probe は印が毎回乱数で指紋が一致しないので、「実施した」こと自体を記録する。
-    def _equivalence_done_on_resume(self, ip, context: str) -> bool:
-        return not self._drop_sent_on_resume(ip, [f"equivalence-probe-done:{context}"])
+    # 反射 probe・等価性 probe は印が毎回乱数で指紋が一致しないので、「実施した」こと自体を記録する。
+    def _step_done_on_resume(self, ip, step: str) -> bool:
+        return not self._drop_sent_on_resume(ip, [f"step-done:{step}"])
 
-    def _mark_equivalence_done(self, ip, context: str) -> None:
-        """全 probe に応答があって陰性のときに呼ぶ（陽性は Finding の保存前に落ちうる）。
-
-        送信記録の無い単位には作らない（記録があるのに baseline が無い状態になる）。
-        """
+    def _mark_step_done(self, ip, step: str) -> None:
+        """送信記録の無い単位には作らない（記録があるのに baseline が無い状態になる）。"""
         checkpoint = getattr(getattr(self, "engine", None), "checkpoint", None)
         if checkpoint is not None and checkpoint.has_payload_fingerprint_record_ip(ip, self.CHECK_TYPE):
-            checkpoint.record_payload_fingerprint_ip(
-                ip, self.CHECK_TYPE, f"equivalence-probe-done:{context}", "probe")
+            checkpoint.record_payload_fingerprint_ip(ip, self.CHECK_TYPE, f"step-done:{step}", "probe")
 
     async def evolved_payloads(
         self,
@@ -3473,6 +3493,8 @@ class BaseScanner(ABC):
             return self._drop_sent_on_resume(ip, saved or [])
         if not getattr(self.engine, "enable_payload_evolution", True):
             return []
+        if self._step_done_on_resume(ip, "evolution"):
+            return []
         # JS 制御フォーム（検出済み）への evolution probe（生存文字観測）も空振りする
         # ため短絡する（_send_probe の gate に到達しない直送経路）。
         if self._js_form_gate_for_probe(url, field_name, form_index, is_url_param, dom_index):
@@ -3500,8 +3522,9 @@ class BaseScanner(ABC):
             cap = getattr(self.engine, "max_payloads", 0)
             if cap and cap > 0:
                 payloads = payloads[:cap]
-            return self._drop_sent_on_resume(ip, self._save_candidate_snapshot(
-                ip, "evolution", payloads, "context_mutator"))
+            saved = self._save_candidate_snapshot(ip, "evolution", payloads, "context_mutator")
+            self._mark_step_done(ip, "evolution")
+            return self._drop_sent_on_resume(ip, saved)
         except CandidateSnapshotError:
             raise
         except Exception as exc:

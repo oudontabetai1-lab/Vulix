@@ -9283,7 +9283,10 @@ class ScanEngine:
 
             try:
                 with finishing_unit():
-                    findings = await scanner.scan_injection_point(ip, field)
+                    # 再開で未送信の値が無ければ基準値も送らず、単位を完了にする
+                    has_unsent = getattr(scanner, "has_unsent_on_resume", None)
+                    findings = (await scanner.scan_injection_point(ip, field)
+                                if has_unsent is None or has_unsent(ip, adaptive_payloads) else [])
                 for f in (findings or []):
                     if f is None:
                         continue

@@ -102,6 +102,7 @@ class OSInjectionScanner(BaseScanner):
 
     CHECK_TYPE = "os"
     GENERATES_BEFORE_SEND = True
+    USES_PAYLOAD_QUEUE = True
     CONTRACT = ScannerContract(
         execution_kinds=frozenset({ExecutionKind.FIELD_INJECTION}),
         capabilities=(
@@ -331,6 +332,9 @@ class OSInjectionScanner(BaseScanner):
         # evolution wave は legacy browser transport(is_url_param 前提)。json_body では
         # ip.legacy_is_url_param() が例外になり、かつ適用不能なので skip する（json は標準 payload のみ）。
         if not findings and ip.location != "json_body":
+            # 再開で保存済みの候補を使うときは probe を打たないので、冒頭の基準値がそのまま使える
+            no_new_probe = (self._resumed_adaptive_unit(ip)
+                            and self._candidate_snapshot(ip, "evolution")[0])
             extra_payloads = await self.evolved_payloads(
                 ip.url,
                 ip.form_index,
@@ -341,8 +345,8 @@ class OSInjectionScanner(BaseScanner):
             # evolved_payloads は内部で marker 付き probe を投入する。stored 系では
             # この probe が一覧へ永続化されるため、probe 後の状態を baseline 化して
             # echo マーカー誤検知ガード（_test_payload 内）に渡す。
-            echo_baseline = ""
-            if extra_payloads:
+            echo_baseline = baseline_source if no_new_probe else ""
+            if extra_payloads and not no_new_probe:
                 await self.log_payload_test(
                     field_name, "baseline_os_test", "os_baseline", ip.url
                 )

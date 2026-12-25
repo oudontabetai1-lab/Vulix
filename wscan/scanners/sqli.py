@@ -312,6 +312,7 @@ class SQLiScanner(BaseScanner):
 
     CHECK_TYPE = "sqli"
     GENERATES_BEFORE_SEND = True
+    USES_PAYLOAD_QUEUE = True
     CONTRACT = ScannerContract(
         execution_kinds=frozenset({ExecutionKind.FIELD_INJECTION}),
         capabilities=(
@@ -546,7 +547,8 @@ class SQLiScanner(BaseScanner):
         findings = []
         field_name = ip.display_name or ip.parameter_id
         payloads = await self.get_payloads(field_name, ip.url, ip=ip)
-        payloads = self._prioritize_login_payloads(field_name, payloads)
+        payloads = self._drop_sent_on_resume(
+            ip, self._prioritize_login_payloads(field_name, payloads))
 
         from wscan.attempt_ledger import payload_fingerprint
         from wscan.checkpoint import CheckpointState
@@ -598,7 +600,10 @@ class SQLiScanner(BaseScanner):
 
         # Second baseline to measure natural response length variance
         # (dynamic content like ads/timestamps can shift length by hundreds of bytes)
-        baseline_source2, baseline_pair2 = await self._get_baseline(ip)
+        # 再開した単位では基準値を送り直すのは 1 回だけ（自然変動は 0 とみなす）
+        baseline_source2, baseline_pair2 = (
+            (baseline_source, baseline_pair) if self._resumed_adaptive_unit(ip)
+            else await self._get_baseline(ip))
         current_url2 = self._current_page_url(ip.url, baseline_pair2)
         base_status2 = _pair_status(baseline_pair2)
         base_has_sql2 = bool(self.check_response_for_patterns(baseline_source2, SQL_ERROR_PATTERNS))

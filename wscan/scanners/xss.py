@@ -104,6 +104,7 @@ class XSSScanner(BaseScanner):
 
     CHECK_TYPE = "xss"
     GENERATES_BEFORE_SEND = True
+    USES_PAYLOAD_QUEUE = True
     CONTRACT = ScannerContract(
         execution_kinds=frozenset({ExecutionKind.FIELD_INJECTION}),
         capabilities=(
@@ -557,7 +558,7 @@ class XSSScanner(BaseScanner):
                 dom_index=form_index if dom_index is None else dom_index,
             )
         )
-        if self._equivalence_done_on_resume(ip, context):
+        if self._step_done_on_resume(ip, f"equivalence:{context}"):
             return None
         probe_set = builder()
         responses: dict[str, str] = {}
@@ -597,7 +598,7 @@ class XSSScanner(BaseScanner):
         if verdict.injectable:
             return verdict, pairs.get(verdict.matched_probe, {})
         if len(responses) == len(probe_set.probes):
-            self._mark_equivalence_done(ip, context)
+            self._mark_step_done(ip, f"equivalence:{context}")
         return None
 
     async def _evolution_probe(
