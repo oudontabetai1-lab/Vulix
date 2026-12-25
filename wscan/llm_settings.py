@@ -99,39 +99,42 @@ def _normalize_host(host: str) -> str | None:
     return normalized if all(_HOST_LABEL_RE.fullmatch(lbl) for lbl in normalized.split(".")) else None
 
 
-def _httpx_normalized_host(url: str) -> str | None:
-    """httpx が実際に送る host（IDNA2008 / IPv6 圧縮）を返す。"""
+def _httpx_origin_parts(url: str) -> tuple[str, str, int] | None:
+    """httpx が実際に送る ``(scheme, 正規化 host, 実効 port)`` を返す。"""
     try:
-        raw_host = httpx.URL(url).raw_host.decode("ascii")
-    except (httpx.InvalidURL, UnicodeDecodeError, AttributeError):
+        parsed = httpx.URL(url)
+        raw_host = parsed.raw_host.decode("ascii")
+        hx_port = parsed.port
+    except (httpx.InvalidURL, UnicodeDecodeError, AttributeError, ValueError):
         return None
-    if not raw_host:
+    hx_scheme = (parsed.scheme or "").lower()
+    if hx_scheme not in _DEFAULT_PORTS or not raw_host or (hx_port is not None and not 1 <= hx_port <= 65535):
         return None
     if ":" in raw_host:
         if "%" in raw_host:
             return None
         try:
-            return ipaddress.IPv6Address(raw_host).compressed
+            hx_host = ipaddress.IPv6Address(raw_host).compressed
         except ValueError:
             return None
-    low = raw_host.lower()
-    if low.endswith("."):
-        low = low[:-1]
-    return low or None
+    else:
+        hx_host = raw_host.lower()
+        if hx_host.endswith("."):
+            hx_host = hx_host[:-1]
+        if not hx_host:
+            return None
+    return hx_scheme, hx_host, hx_port or _DEFAULT_PORTS[hx_scheme]
 
 
 def origin_parts(url: str) -> tuple[str, str, int] | None:
     """``(scheme, 正規化ホスト, 実効ポート)``。大小・既定 port・末尾ドット・IPv6 表記差を吸収。
 
-    IDNA の版差等で ``httpx`` が実際に送る host と食い違う URL は ``None``（拒否）にする。
+    scheme・host・port のいずれかが ``httpx.URL`` の解釈と食い違う URL は ``None``（拒否）にする。
     """
-    if not isinstance(url, str):
-        return None
-    text = url.strip()
-    if not text or any(not c.isprintable() or c.isspace() for c in text):
+    if not isinstance(url, str) or not url or any(not c.isprintable() or c.isspace() for c in url):
         return None
     try:
-        parts = urlsplit(text)
+        parts = urlsplit(url)
         port = parts.port
     except ValueError:
         return None
@@ -139,9 +142,10 @@ def origin_parts(url: str) -> tuple[str, str, int] | None:
     if scheme not in _DEFAULT_PORTS or not parts.hostname or (port is not None and not 1 <= port <= 65535):
         return None
     host = _normalize_host(parts.hostname)
-    if not host or _httpx_normalized_host(text) != host:
+    if not host:
         return None
-    return scheme, host, port or _DEFAULT_PORTS[scheme]
+    result = (scheme, host, port or _DEFAULT_PORTS[scheme])
+    return result if _httpx_origin_parts(url) == result else None
 
 
 def canonical_origin(url: str) -> str:

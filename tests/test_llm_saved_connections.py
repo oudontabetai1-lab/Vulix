@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import ipaddress
 import itertools
 import json
 import logging
 import os
 import pickle
+import random
 import sys
 from urllib.parse import quote, quote_plus
 
@@ -969,5 +971,71 @@ def test_direct_unit_guards_for_every_defense_layer(monitor, tmp_path, monkeypat
                    lambda _c: (_ for _ in ()).throw(llm_settings.ValidationError("forced-recheck")))
         with pytest.raises(llm_settings.ValidationError, match="forced-recheck"):
             llm_settings.build_saved_connection(_sample_conn("l5r"))
+
+
+def test_origin_parts_matches_httpx_scheme_host_port_on_edge_and_random_urls(monitor):
+    def _httpx_dest(url: str):
+        u = httpx.URL(url)
+        raw_host = u.raw_host.decode("ascii")
+        host = ipaddress.IPv6Address(raw_host).compressed if ":" in raw_host else raw_host.lower().rstrip(".")
+        scheme = u.scheme.lower()
+        return scheme, host, u.port or {"http": 80, "https": 443}[scheme]
+
+    # 括弧付き IPv6 直後のポート欠落（: なし）は作成・更新とも 400、送信検査も拒否
+    with _client(monitor) as client:
+        assert client.post(CONNS_API, json=_sample_conn("v6bad1", base_url="http://[::1]9999/v1")).status_code == 400
+        assert client.post(CONNS_API, json=_sample_conn("v6bad2", base_url="https://[2001:db8::1]8443/v1")).status_code == 400
+        assert client.post(CONNS_API, json=_sample_conn("v6ok", base_url="http://[::1]:80/v1")).status_code == 200
+        assert client.put(f"{CONNS_API}/v6ok", json={"revision": 1, "base_url": "http://[::1]9999/v1"}).status_code == 400
+    spec_v6 = llm_gate.ConnectionSpec(
+        "v6ok", "openai", "http://[::1]:80/v1", secrets=(DUMMY_KEY,), allowed_ops=("POST /chat/completions",),
+        saved=True, revision=1, auth_type="bearer", api_key_destination="http://[::1]",
+        header_secrets=(("authorization", f"Bearer {DUMMY_KEY}"),),
+    )
+    bound_v6 = llm_gate.Bind(spec_v6, "", "t", "POST /chat/completions", EXPLICIT)
+    assert llm_gate.check_request(bound_v6, "POST", "http://[::1]9999/v1/chat/completions",
+                                  {"Authorization": f"Bearer {DUMMY_KEY}"}) != ""
+
+    # 既定ポートの同一性は維持
+    assert llm_settings.same_origin("http://h:80", "http://h")
+    assert llm_settings.same_origin("https://h:443", "https://h")
+
+    # 境界ケース: ] の後の文字、空 port、先頭 0、全角数字、範囲外
+    edge_urls = [
+        "http://[::1]9999/v1", "https://[2001:db8::1]8443/v1", "http://[::1]abc/v1", "http://[::1]:80a/v1",
+        "http://h:/v1", "https://h:/v1", "http://h:0080/v1", "http://h:08080/v1", "http://h:000/v1",
+        "http://h:８０/v1", "http://h:８０８０/v1", "http://h:0/v1", "http://h:65536/v1", "http://h:99999/v1",
+        "http://h:-1/v1",
+    ]
+    for bad in ("http://[::1]9999/v1", "https://[2001:db8::1]8443/v1", "http://[::1]abc/v1",
+                "http://h:８０/v1", "http://h:0/v1", "http://h:65536/v1", "http://h:99999/v1"):
+        assert llm_settings.origin_parts(bad) is None
+    for u in edge_urls:
+        got = llm_settings.origin_parts(u)
+        if got is not None:
+            assert got == _httpx_dest(u), u
+
+    # 乱数生成 URL（固定 seed）でも受理した URL は必ず httpx の (scheme, host, port) と一致
+    rng = random.Random(20261225)
+    schemes = ("http", "https", "HTTP", "HTTPS", "ftp")
+    hosts = ("h", "127.0.0.1", "ollama_server", "api.example.com.", "[::1]", "[2001:0DB8::1]", "faß.example", "日本語.example")
+    ports = ("", ":", ":80", ":443", ":0080", ":08080", ":0", ":65536", ":99999", ":８０", "9999", "8443", "abc", ":80a")
+    paths = ("", "/", "/v1", "/v1/chat")
+    accepted = rejected = 0
+    for _ in range(1500):
+        u = f"{rng.choice(schemes)}://{rng.choice(hosts)}{rng.choice(ports)}{rng.choice(paths)}"
+        got = llm_settings.origin_parts(u)
+        if got is None:
+            rejected += 1
+        else:
+            accepted += 1
+            assert got == _httpx_dest(u), u
+    assert accepted > 100 and rejected > 100
+    alphabet = "ab019:[]/.?@#%_-+８０ß "
+    for _ in range(500):
+        u = f"{rng.choice(('http', 'https'))}://{''.join(rng.choices(alphabet, k=rng.randint(1, 20)))}"
+        got = llm_settings.origin_parts(u)
+        if got is not None:
+            assert got == _httpx_dest(u), u
 
 
