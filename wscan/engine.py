@@ -407,7 +407,8 @@ _AUTO_ENABLED_CHECKS: frozenset[str] = frozenset({"cms", "privesc"})
 _API_TEMPLATE_ONLY_CHECKS: frozenset[str] = frozenset({"mass_assignment"})
 # ページ単位の検査のうち、再現確認がフォーム / API 操作への再送になる check_type の接頭辞
 _PAGE_WRITE_CHECK_PREFIXES = (
-    "mass_assignment", "prototype_pollution", "graphql", "race_condition", "request_smuggling")
+    "mass_assignment", "prototype_pollution", "graphql", "race_condition", "request_smuggling",
+    "privesc_action")
 
 # 1 件の finding 検証（_verify_one）の上限秒。正常な verify_finding は実測で ~50-115s に収まるため
 # 十分な余裕を取りつつ、内部 await が返らない病的ケースが verify フェーズ全体（＝スキャン）を
@@ -1966,9 +1967,12 @@ class ScanEngine:
     def _finding_user_skipped(self, f: "Finding") -> bool:
         """再現確認が、今回飛ばした欄への再送になるか。"""
         # ページ単位で書き込む検査の再現確認は、操作への再送になる
-        if f.check_type.startswith(_PAGE_WRITE_CHECK_PREFIXES) and ScanEngine.write_skipped(
-                self, f.url, (f.request or {}).get("method") or "POST"):
-            return True
+        if f.check_type.startswith(_PAGE_WRITE_CHECK_PREFIXES):
+            request = f.request or {}
+            # privesc_action の url は画面のページ。送り直す先はフォームの送り先
+            target = request.get("url") if f.check_type == "privesc_action" else f.url
+            if ScanEngine.write_skipped(self, target or f.url, request.get("method") or "POST"):
+                return True
         targets = getattr(self, "_skipped_targets", None)
         if not targets:
             return False

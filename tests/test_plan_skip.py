@@ -453,3 +453,17 @@ def test_forms_seen_before_the_postauth_plan_stay_skipped(tmp_path):
     asyncio.run(scenario())
 
     assert engine.write_skipped(PAGE_URL, "POST")
+
+
+def test_verification_does_not_resubmit_a_skipped_form(tmp_path):
+    engine = writer_engine(tmp_path, "privesc")
+    form = {"method": "POST", "action": PAGE_URL, "inputs": [{"name": "amount", "type": "text"}]}
+    target = CrawledPage(url=URL, html="", depth=0, url_params=[], forms=[form])
+    engine._skip_pages = [target]
+    finding = Finding(check_type="privesc_action", severity="high", url=URL,
+                      field_name="(state-changing action)", payload="", evidence="",
+                      request={"url": PAGE_URL, "method": "POST"})
+
+    assert not engine._finding_user_skipped(finding)
+    engine._user_skips = {_form_skip_ref(URL, target.forms, form, "amount")}
+    assert engine._finding_user_skipped(finding)
