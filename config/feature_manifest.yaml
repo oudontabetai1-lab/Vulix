@@ -283,6 +283,7 @@ import_sources:
   fastapi:
   - wscan/advisor_api.py
   - wscan/assessment_memory_api.py
+  - wscan/llm_settings_api.py
   - wscan/monitor.py
   - wscan/server_settings_api.py
   - wscan/workspace_api.py

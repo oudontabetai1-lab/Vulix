@@ -1,7 +1,6 @@
 """保存 LLM 接続（検証・API・秘密保護・origin 固定・同時更新・境界・解決・未配線固定）。通信は MockTransport のみ。"""
 from __future__ import annotations
 
-import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
@@ -427,18 +426,12 @@ def test_concurrent_updates_preserve_both_connections_and_other_settings(monitor
     ids = {c["id"] for c in monitor._load_settings()["llm"]["connections"]}
     assert {"thr_a", "thr_b"} <= ids
 
-    # 2) ASGI 並行: 接続保存どうし & 接続保存 + サーバー設定保存の同時実行でどちらも残る
-    async def run_parallel():
-        transport = httpx.ASGITransport(app=monitor.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as ac:
-            r1, r2, r3 = await asyncio.gather(
-                ac.post(CONNS_API, json={"id": "par_a", "provider": "ollama"}),
-                ac.post(CONNS_API, json={"id": "par_b", "provider": "ollama"}),
-                ac.post("/api/v1/settings/server", json={"values": {"mfa_code_length": 8}}),
-            )
-            return r1.status_code, r2.status_code, r3.status_code
-
-    assert asyncio.run(run_parallel()) == (200, 200, 200)
+    # 2) HTTP 並行: 接続保存どうし & 接続保存 + サーバー設定保存の同時実行でどちらも残る
+    with _client(monitor) as client, ThreadPoolExecutor(max_workers=3) as pool:
+        f1 = pool.submit(client.post, CONNS_API, json={"id": "par_a", "provider": "ollama"})
+        f2 = pool.submit(client.post, CONNS_API, json={"id": "par_b", "provider": "ollama"})
+        f3 = pool.submit(client.post, "/api/v1/settings/server", json={"values": {"mfa_code_length": 8}})
+        assert (f1.result().status_code, f2.result().status_code, f3.result().status_code) == (200, 200, 200)
     saved_all = monitor._load_settings()
     assert {"par_a", "par_b"} <= {c["id"] for c in saved_all["llm"]["connections"]}
     assert saved_all["server"]["mfa_code_length"] == 8
