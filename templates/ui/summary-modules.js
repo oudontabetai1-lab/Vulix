@@ -120,12 +120,11 @@
       const myDiffSeq = ++diffSeq;
       const opener = triggerEl || (typeof document !== 'undefined' && document.activeElement) || null;
 
-      const overlay = el('div', undefined, 'ui-dialog-overlay diff-dialog-overlay');
-      const dialog = el('section', undefined, 'ui-dialog diff-dialog');
+      // ネイティブ <dialog> + showModal() で背景を inert 化し、Tab / Shift+Tab もダイアログ内に閉じ込める
+      const dialog = el('dialog', undefined, 'ui-dialog diff-dialog');
       setAttr(dialog, 'role', 'dialog');
       setAttr(dialog, 'aria-modal', 'true');
       setAttr(dialog, 'aria-labelledby', 'diffDialogTitle');
-      dialog.tabIndex = -1;
 
       const header = el('div', undefined, 'ui-dialog-header');
       const heading = el('h2', '前回スキャンとの差分');
@@ -144,34 +143,64 @@
       footer.append(footerClose);
 
       dialog.append(header, body, footer);
-      overlay.append(dialog);
-      surfaceEl.append(overlay);
+      surfaceEl.append(dialog);
+
+      const getFocusable = () => {
+        if (typeof dialog.querySelectorAll !== 'function') return [headerClose, footerClose];
+        return Array.from(dialog.querySelectorAll(
+          'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        )).filter((node) => !node.hidden);
+      };
 
       const onKeyDown = (evt) => {
-        if (evt && evt.key === 'Escape') {
+        if (!evt) return;
+        if (evt.key === 'Escape') {
           if (typeof evt.preventDefault === 'function') evt.preventDefault();
           closeActiveDiff(true);
+          return;
+        }
+        if (evt.key === 'Tab') {
+          const items = getFocusable();
+          if (!items.length) return;
+          const active = typeof document !== 'undefined' ? document.activeElement : null;
+          const idx = items.indexOf(active);
+          if (typeof evt.preventDefault === 'function') evt.preventDefault();
+          const nextIdx = evt.shiftKey
+            ? (idx <= 0 ? items.length - 1 : idx - 1)
+            : (idx < 0 || idx >= items.length - 1 ? 0 : idx + 1);
+          if (typeof items[nextIdx].focus === 'function') items[nextIdx].focus();
         }
       };
-      overlay.addEventListener('click', (evt) => {
-        if (evt && evt.target === overlay) closeActiveDiff(true);
+
+      dialog.addEventListener('cancel', (evt) => {
+        if (evt && typeof evt.preventDefault === 'function') evt.preventDefault();
+        closeActiveDiff(true);
       });
-      if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-        document.addEventListener('keydown', onKeyDown);
-      }
+      dialog.addEventListener('keydown', onKeyDown);
+      dialog.addEventListener('click', (evt) => {
+        if (!evt || evt.target !== dialog || typeof dialog.getBoundingClientRect !== 'function') return;
+        const rect = dialog.getBoundingClientRect();
+        const outside = evt.clientX < rect.left || evt.clientX > rect.right
+          || evt.clientY < rect.top || evt.clientY > rect.bottom;
+        if (outside) closeActiveDiff(true);
+      });
+
       activeDiffClose = (restoreFocus) => {
-        if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
-          document.removeEventListener('keydown', onKeyDown);
+        if (typeof dialog.close === 'function' && dialog.open) {
+          try { dialog.close(); } catch (_) {}
         }
-        if (typeof overlay.remove === 'function') overlay.remove();
+        if (typeof dialog.remove === 'function') dialog.remove();
         else if (surfaceEl.children && Array.isArray(surfaceEl.children)) {
-          const i = surfaceEl.children.indexOf(overlay);
+          const i = surfaceEl.children.indexOf(dialog);
           if (i >= 0) surfaceEl.children.splice(i, 1);
         }
         if (restoreFocus && opener && opener.isConnected !== false && typeof opener.focus === 'function') {
           opener.focus();
         }
       };
+      if (typeof dialog.showModal === 'function') {
+        try { dialog.showModal(); } catch (_) {}
+      }
       if (typeof headerClose.focus === 'function') headerClose.focus();
 
       let result;

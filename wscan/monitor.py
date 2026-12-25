@@ -39,7 +39,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
 from wscan import output_masks
-from wscan.audit_detail import sanitize_audit_entry
+from wscan.audit_detail import redact_audit_detail_for_write, sanitize_audit_entry
 from wscan.request_paths import RequestPathError, resolve_request_path, resolve_request_paths
 from wscan.url_scope import (
     apply_url_masks, cross_site_rejection, host_header_allowed, is_local_resource_url,
@@ -2409,6 +2409,7 @@ class MonitorServer:
             validated, err = validate_traffic_query(
                 method=method, status=status, source=source, input_type=input_type,
                 q=q, url_filter=url, url_match=url_match, entry_id=entry_id, order=order,
+                offset=offset,
             )
             if err is not None:
                 return None, JSONResponse({"available": False, "error": err, "reason": err}, status_code=400)
@@ -4322,15 +4323,13 @@ class MonitorServer:
     def _audit(self, action: str, ip: str = "", detail: str = "") -> None:
         """管理操作を 1 行 JSONL で追記する（失敗しても本処理は止めない）。"""
         try:
-            from wscan.request_logger import redact_text
-
             OUTPUT_BASE.mkdir(parents=True, exist_ok=True)
             entry = {
                 "ts": datetime.datetime.now().isoformat(timespec="seconds"),
                 "ip": ip or "",
                 "action": action,
                 # 範囲の外（スキャン開始前の受付等）でも呼ばれるので、URL の資格情報はここでも落とす。
-                "detail": redact_text(self._masked(str(detail)))[:300],
+                "detail": redact_audit_detail_for_write(action, str(detail), mask_fn=self._masked)[:300],
             }
             with open(self._audit_path(), "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")

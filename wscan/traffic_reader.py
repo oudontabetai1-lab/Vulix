@@ -126,10 +126,12 @@ def validate_traffic_query(
     url_match: Optional[str] = None,
     entry_id: Optional[str] = None,
     order: Optional[str] = None,
+    offset: int = 0,
 ) -> tuple[dict[str, Any], Optional[str]]:
     """新規の検索・フィルタ・順序パラメータを境界で検証する（純粋関数）。
 
-    offset / limit は既存契約どおり呼び出し側で範囲内へ丸めるためここでは対象外。
+    offset / limit 自体は既存契約どおり範囲内へ丸めるが、order=desc は新しい方から
+    limit 件のみの取得に限定するため offset >= 1 を 400 で拒否する。
     """
     out: dict[str, Any] = {
         "method": None, "status": None, "source": None, "input_type": None,
@@ -180,6 +182,9 @@ def validate_traffic_query(
         if ord_val not in ("asc", "desc"):
             return {}, "order は asc または desc を指定してください"
         out["order"] = ord_val
+
+    if out["order"] == "desc" and int(offset) >= 1:
+        return {}, "order=desc では offset=0 のみ指定できます"
 
     return out, None
 
@@ -735,7 +740,7 @@ def _matches_facet_filters(
     return True
 
 
-def _matches_redacted_text_filters(
+def _match_redacted_text_kind(
     entry: Mapping[str, Any],
     *,
     q_lower: Optional[str],
@@ -743,20 +748,26 @@ def _matches_redacted_text_filters(
     url_norm_target: Optional[str],
     url_base_target: Optional[str],
     url_match: str,
-) -> bool:
+) -> Optional[str]:
     """伏せ字・切詰め後の表示フィールドのみに対して URL・文字列検索を行う（純粋関数）。
 
     生 URL や生ボディは一切参照せず、伏せ字前の値への一致を件数からも推測させない。
+    一致種別（``"exact"`` / ``"base_only"``）または不一致 ``None`` を返す。
     """
     shown_url = str(entry.get("url") or "")
+    match_kind = "exact"
     if url_f_lower:
         if url_match == "crosslink":
             norm_entry = _norm_link_url(shown_url)
-            if norm_entry != url_norm_target and _strip_query_url(norm_entry) != url_base_target:
-                return False
+            if norm_entry == url_norm_target:
+                match_kind = "exact"
+            elif _strip_query_url(norm_entry) == url_base_target:
+                match_kind = "base_only"
+            else:
+                return None
         else:
             if url_f_lower not in shown_url.lower():
-                return False
+                return None
 
     if q_lower:
         if (
@@ -765,9 +776,9 @@ def _matches_redacted_text_filters(
             and q_lower not in str(entry.get("post_data_preview") or "").lower()
             and q_lower not in str(entry.get("response_preview") or "").lower()
         ):
-            return False
+            return None
 
-    return True
+    return match_kind
 
 
 def parse_traffic_records(
@@ -826,19 +837,23 @@ def parse_traffic_records(
     need_redacted_match = bool(q_lower or url_f_lower)
     has_filter = bool(method_f or status_f or source_f or type_f or need_redacted_match)
     use_desc = order == "desc" and not entry_id
+    use_crosslink_tiers = bool(url_f_lower and url_match == "crosslink")
 
     # entry_id 指定時は単一パスで該当ページだけを保持（メモリ O(limit)）
     resolved_entry_index: Optional[int] = None
     resolved_page_offset: Optional[int] = None
     entry_page_buf: list[dict[str, Any]] = []
     fallback_page_buf: list[dict[str, Any]] = []
-    desc_buf: Optional[collections.deque[dict[str, Any]]] = None
-    if use_desc:
-        if safe_limit is None:
-            desc_buf = collections.deque()
-        else:
-            desc_cap = safe_offset + safe_limit
-            desc_buf = collections.deque(maxlen=desc_cap) if desc_cap <= 2000 else collections.deque(maxlen=2000)
+    # order=desc は offset=0 の新しい方から limit 件のみ（deque(maxlen=limit) で有界）
+    desc_buf: Optional[collections.deque[dict[str, Any]]] = (
+        collections.deque(maxlen=safe_limit) if use_desc else None
+    )
+    # crosslink は 1 回の走査で完全一致と query 違いを別バッファへ積む（完全一致があればそれだけを返す）
+    base_entries: list[dict[str, Any]] = []
+    base_desc_buf: Optional[collections.deque[dict[str, Any]]] = (
+        collections.deque(maxlen=safe_limit) if (use_crosslink_tiers and use_desc) else None
+    )
+    base_matched_total = 0
 
     index = 0
     matched_total = 0
@@ -883,9 +898,10 @@ def parse_traffic_records(
                 m, s, src, ip_kinds, rec,
                 method_f=method_f, status_f=status_f, source_f=source_f, type_f=type_f,
             )
+            match_kind: Optional[str] = "exact" if is_match else None
             if is_match and need_redacted_match:
                 projected_entry = project_traffic_entry(rec, index=index)
-                is_match = _matches_redacted_text_filters(
+                match_kind = _match_redacted_text_kind(
                     projected_entry,
                     q_lower=q_lower,
                     url_f_lower=url_f_lower,
@@ -893,8 +909,21 @@ def parse_traffic_records(
                     url_base_target=url_base_target,
                     url_match=url_match,
                 )
+                is_match = match_kind is not None
 
-            if is_match:
+            if is_match and use_crosslink_tiers and match_kind == "base_only":
+                b_idx = base_matched_total
+                base_matched_total += 1
+                if matched_total == 0:
+                    if use_desc:
+                        assert base_desc_buf is not None
+                        cur_entry = projected_entry if projected_entry is not None else project_traffic_entry(rec, index=index)
+                        base_desc_buf.append(cur_entry)
+                    elif window_end is None or (safe_offset <= b_idx < window_end):
+                        base_entries.append(
+                            projected_entry if projected_entry is not None else project_traffic_entry(rec, index=index)
+                        )
+            elif is_match:
                 match_idx = matched_total
                 matched_total += 1
                 if entry_id:
@@ -942,19 +971,26 @@ def parse_traffic_records(
             if val and kind in ip_counts:
                 ip_counts[kind] += 1
 
-    effective_offset = safe_offset
-    if entry_id:
-        if resolved_entry_index is not None and resolved_page_offset is not None:
-            entries = entry_page_buf
-            effective_offset = resolved_page_offset
+    url_match_kind: Optional[str] = None
+    effective_offset = 0 if use_desc else safe_offset
+    if use_crosslink_tiers and matched_total == 0 and base_matched_total > 0:
+        matched_total = base_matched_total
+        url_match_kind = "base_only"
+        if use_desc and base_desc_buf is not None:
+            entries = list(reversed(base_desc_buf))
         else:
-            entries = fallback_page_buf
-    elif use_desc and desc_buf is not None:
-        reversed_buf = list(reversed(desc_buf))
-        if safe_limit is None:
-            entries = reversed_buf[safe_offset:]
-        else:
-            entries = reversed_buf[safe_offset:safe_offset + safe_limit]
+            entries = base_entries
+    else:
+        if use_crosslink_tiers:
+            url_match_kind = "exact" if matched_total > 0 else "none"
+        if entry_id:
+            if resolved_entry_index is not None and resolved_page_offset is not None:
+                entries = entry_page_buf
+                effective_offset = resolved_page_offset
+            else:
+                entries = fallback_page_buf
+        elif use_desc and desc_buf is not None:
+            entries = list(reversed(desc_buf))
 
     counts = {
         "total": index,
@@ -972,6 +1008,7 @@ def parse_traffic_records(
             "server_filtered": True,
             "effective_offset": effective_offset,
             "resolved_entry_index": resolved_entry_index,
+            "url_match_kind": url_match_kind,
         }
         return entries, counts, meta
     return entries, counts
@@ -1015,6 +1052,7 @@ def read_traffic_log(
         url_match=url_match,
         entry_id=entry_id,
         order=order,
+        offset=offset,
     )
     if err is not None:
         raise ValueError(err)
@@ -1059,6 +1097,7 @@ def read_traffic_log(
         "filtered": bool(meta["filtered"]),
         "server_filtered": True,
         "resolved_entry_index": meta["resolved_entry_index"],
+        "url_match_kind": meta["url_match_kind"],
         "offset": effective_offset,
         "limit": safe_limit,
         "truncated": is_truncated,

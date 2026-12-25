@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import ipaddress
 import re
 from typing import Any, Mapping, Optional
 from urllib.parse import urlsplit
@@ -65,12 +66,70 @@ AUDIT_DETAIL_ACTIONS: frozenset[str] = frozenset({
 })
 
 
+_RE_BOOL_OR_REDACTED = re.compile(r"^(?:True|False|true|false|<redacted>)$")
+_RE_SCHED_ADD_WRITE = re.compile(r"^(\S+)(\s+\(\d+(?:\.\d+)?h\))$")
+_RE_SCHED_TOGGLE_WRITE = re.compile(r"^(\S+)(\s+enabled=(?:True|False|true|false))$")
+_RE_OOB_UPDATE_WRITE = re.compile(r"^host=(\S*)\s+password_set=(True|False|true|false)$")
+_RE_MFA_UPDATE_WRITE = re.compile(r"^password_set=(True|False|true|false)$")
+
+
+def redact_audit_detail_for_write(action: str, detail: str, *, mask_fn=None) -> str:
+    """監査ログ書き込み前の伏せ字整形（純粋関数）。
+
+    秘密の伏せ字は既存規則（mask_fn / url_scope.redact_url / redact_text）を弱めず維持しつつ、
+    ``password_set=True/False`` の真偽値フラグや ``schedule_add`` の末尾間隔 ``(24.0h)`` が
+    伏せ字で潰れないようにトークン単位で適用する。
+    """
+    raw = str(detail or "")
+    masked = str(mask_fn(raw)) if mask_fn is not None else raw
+    act = str(action or "").strip()
+
+    if act == "schedule_add":
+        m = _RE_SCHED_ADD_WRITE.fullmatch(masked.strip())
+        if m:
+            url_part = redact_text(url_scope.redact_url(m.group(1)))
+            return f"{url_part}{m.group(2)}"
+    elif act == "schedule_toggle":
+        m = _RE_SCHED_TOGGLE_WRITE.fullmatch(masked.strip())
+        if m:
+            url_part = redact_text(url_scope.redact_url(m.group(1)))
+            return f"{url_part}{m.group(2)}"
+    elif act == "oob_settings_update":
+        m = _RE_OOB_UPDATE_WRITE.fullmatch(masked.strip())
+        if m:
+            host_part = redact_text(m.group(1))
+            return f"host={host_part} password_set={m.group(2)}"
+    elif act == "mfa_email_settings_update":
+        m = _RE_MFA_UPDATE_WRITE.fullmatch(masked.strip())
+        if m:
+            return f"password_set={m.group(1)}"
+
+    return redact_text(masked)
+
+
+def _safe_audit_ip(raw_ip: Any) -> str:
+    """IPv4 / IPv6 として厳格に解釈できる値だけを返し、不正値は空文字にする。"""
+    if not isinstance(raw_ip, str):
+        return ""
+    text = raw_ip.strip()
+    if not text or "%" in text or any(ch.isspace() for ch in text):
+        return ""
+    try:
+        ipaddress.ip_address(text)
+    except ValueError:
+        return ""
+    return text
+
+
 def _safe_audit_url(raw_url: str, mask_fn=None) -> Optional[str]:
     """監査詳細中の HTTP(S) URL を host/port まで厳格検証し、既存規則で伏せ字化して返す。"""
     text = str(raw_url or "").strip()
     if not text or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text):
         return None
     if not text.lower().startswith(("http://", "https://")):
+        return None
+    # userinfo に生の / ? # が混入した曖昧 URL（例: http://admin:2024/Secret@host/x）を拒否
+    if url_scope.split_config_url(text) is None:
         return None
     try:
         parsed = urlsplit(text)
@@ -123,13 +182,13 @@ _KV_VALIDATORS = {
     },
     "oob_settings_update": {
         "host": lambda v, _m: _safe_audit_host(v),
-        "password_set": lambda v, _m: v if _RE_BOOL.fullmatch(v) else None,
+        "password_set": lambda v, _m: v if _RE_BOOL_OR_REDACTED.fullmatch(v) else None,
     },
     "oob_settings_test": {
         "host": lambda v, _m: _safe_audit_host(v),
         "ok": lambda v, _m: v if _RE_BOOL.fullmatch(v) else None,
     },
-    "mfa_email_settings_update": {"password_set": lambda v, _m: v if _RE_BOOL.fullmatch(v) else None},
+    "mfa_email_settings_update": {"password_set": lambda v, _m: v if _RE_BOOL_OR_REDACTED.fullmatch(v) else None},
     "mfa_email_settings_test": {"ok": lambda v, _m: v if _RE_BOOL.fullmatch(v) else None},
     "llm_connection_test": {
         "provider": lambda v, _m: v if _RE_PROVIDER.fullmatch(v) else None,
@@ -214,7 +273,7 @@ def sanitize_audit_entry(entry: Mapping[str, Any], *, mask_fn=None) -> dict[str,
     detail, suppressed = sanitize_audit_detail(action, entry.get("detail"), mask_fn=mask_fn)
     return {
         "ts": entry.get("ts") if isinstance(entry.get("ts"), str) else "",
-        "ip": entry.get("ip") if isinstance(entry.get("ip"), str) else "",
+        "ip": _safe_audit_ip(entry.get("ip")),
         "action": action,
         "detail": detail,
         "detail_suppressed": suppressed,

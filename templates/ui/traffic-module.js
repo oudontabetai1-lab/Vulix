@@ -21,6 +21,10 @@
   const PAGE_SIZE = 100;
   const MAX_SEARCH_LEN = 256;
   const SEARCH_DEBOUNCE_MS = 120;
+  const VALID_ENTRY_ID_RE = /^[A-Za-z0-9._:-]{1,256}$/;
+  function isValidTrafficEntryId(value) {
+    return typeof value === 'string' && VALID_ENTRY_ID_RE.test(value) && !value.includes('..');
+  }
 
   function escapeHtml(value) {
     if (value == null) return '';
@@ -493,6 +497,16 @@
     let findingsSeq = 0;
     let activeTrafficController = null;
     let searchTimer = null;
+    let shouldSyncTrafficHash = false;
+    let pendingFocusFirstRow = false;
+
+    function cancelInFlightTraffic() {
+      requestSeq += 1;
+      if (activeTrafficController) {
+        try { activeTrafficController.abort('superseded'); } catch (_) {}
+        activeTrafficController = null;
+      }
+    }
 
     container.replaceChildren();
 
@@ -1061,7 +1075,7 @@
       }
       tbody.appendChild(frag);
 
-      // ページ内に対象 entry があればそれを選択、なければ先頭を選択
+      // ページ内に対象 entry があればそれを選択、なければ先頭を選択し URL hash も同期する
       const matchedSelected = selectedEntryId
         ? displayed.find((e) => e.id === selectedEntryId)
         : null;
@@ -1077,47 +1091,69 @@
           firstTr.classList.add('active');
           firstTr.setAttribute('aria-selected', 'true');
         }
+      } else {
+        selectedEntry = null;
+        selectedEntryId = '';
+        renderDetail(null);
+      }
+      if (shouldSyncTrafficHash) {
+        updateHash();
       }
 
       const renderedRows = Array.from(tbody.querySelectorAll('.traffic-row'));
       let tabRow = null;
-      if (wasFocusedRow) {
+      if (pendingFocusFirstRow) {
+        tabRow = renderedRows[0] || null;
+      } else if (wasFocusedRow) {
         tabRow = renderedRows.find((r) => r.dataset && r.dataset.entryId === prevFocusedId) || renderedRows[0] || null;
       } else {
         tabRow = renderedRows.find((r) => r.classList.contains('active')) || renderedRows[0] || null;
       }
       const syncedRow = syncTrafficRoving(tabRow);
-      if (wasFocusedRow && syncedRow && typeof syncedRow.focus === 'function') {
+      if ((pendingFocusFirstRow || wasFocusedRow) && syncedRow && typeof syncedRow.focus === 'function') {
         syncedRow.focus();
       }
+      pendingFocusFirstRow = false;
     }
 
-    function goToPage(nextPage) {
+    function goToPage(nextPage, opts) {
+      opts = opts || {};
       const totalPages = Math.max(1, Math.ceil(matchedTotal / PAGE_SIZE));
       const clamped = Math.max(0, Math.min(totalPages - 1, Number(nextPage) || 0));
+      pageInput.value = String(clamped + 1);
       if (clamped === currentPage) return;
+      shouldSyncTrafficHash = true;
       currentPage = clamped;
       selectedEntry = null;
       selectedEntryId = '';
+      if (opts.focusFirstRow) pendingFocusFirstRow = true;
       loadTrafficForScan(currentScanId);
     }
 
-    firstPageBtn.addEventListener('click', () => goToPage(0));
-    prevPageBtn.addEventListener('click', () => goToPage(currentPage - 1));
-    nextPageBtn.addEventListener('click', () => goToPage(currentPage + 1));
+    function jumpFromPageInput() {
+      const totalPages = Math.max(1, Math.ceil(matchedTotal / PAGE_SIZE));
+      const raw = Number(String(pageInput.value || '').trim());
+      if (!Number.isFinite(raw)) {
+        pageInput.value = String(currentPage + 1);
+        return;
+      }
+      const clampedPage = Math.max(0, Math.min(totalPages - 1, Math.trunc(raw) - 1));
+      pageInput.value = String(clampedPage + 1);
+      goToPage(clampedPage, { focusFirstRow: true });
+    }
+
+    firstPageBtn.addEventListener('click', () => goToPage(0, { focusFirstRow: true }));
+    prevPageBtn.addEventListener('click', () => goToPage(currentPage - 1, { focusFirstRow: true }));
+    nextPageBtn.addEventListener('click', () => goToPage(currentPage + 1, { focusFirstRow: true }));
     lastPageBtn.addEventListener('click', () => {
       const totalPages = Math.max(1, Math.ceil(matchedTotal / PAGE_SIZE));
-      goToPage(totalPages - 1);
+      goToPage(totalPages - 1, { focusFirstRow: true });
     });
-    pageGoBtn.addEventListener('click', () => {
-      const target = parseInt(pageInput.value, 10);
-      if (Number.isFinite(target)) goToPage(target - 1);
-    });
+    pageGoBtn.addEventListener('click', jumpFromPageInput);
     pageInput.addEventListener('keydown', (evt) => {
       if (evt.key === 'Enter') {
         evt.preventDefault();
-        const target = parseInt(pageInput.value, 10);
-        if (Number.isFinite(target)) goToPage(target - 1);
+        jumpFromPageInput();
       }
     });
     refreshBtn.addEventListener('click', () => {
@@ -1126,6 +1162,8 @@
 
     [methodSelect, statusSelect, sourceSelect, typeSelect].forEach((el) => {
       el.addEventListener('change', () => {
+        shouldSyncTrafficHash = true;
+        cancelInFlightTraffic();
         currentPage = 0;
         selectedEntry = null;
         selectedEntryId = '';
@@ -1139,6 +1177,9 @@
         clearTimeout(searchTimer);
         searchTimer = null;
       }
+      // 入力の時点で進行中の要求を即座に無効化し、古い応答で currentPage が上書きされる競合を防ぐ
+      shouldSyncTrafficHash = true;
+      cancelInFlightTraffic();
       currentPage = 0;
       selectedEntry = null;
       selectedEntryId = '';
@@ -1161,7 +1202,11 @@
           clearTimeout(searchTimer);
           searchTimer = null;
         }
+        shouldSyncTrafficHash = true;
+        cancelInFlightTraffic();
         currentPage = 0;
+        selectedEntry = null;
+        selectedEntryId = '';
         loadTrafficForScan(currentScanId);
       }
     });
@@ -1182,6 +1227,8 @@
           clearTimeout(searchTimer);
           searchTimer = null;
         }
+        shouldSyncTrafficHash = true;
+        cancelInFlightTraffic();
         currentScanId = nextScan;
         currentPage = 0;
         selectedEntry = null;
@@ -1240,16 +1287,15 @@
       const qVal = (f.search || '').trim().slice(0, MAX_SEARCH_LEN);
       if (qVal) params.set('q', qVal);
       if (f.url) params.set('url', f.url);
-      if (opts.entryId) params.set('entry_id', String(opts.entryId));
+      if (opts.entryId && isValidTrafficEntryId(String(opts.entryId))) {
+        params.set('entry_id', String(opts.entryId));
+      }
       return `${base}?${params.toString()}`;
     }
 
     async function loadTrafficForScan(scanId, opts) {
-      const mySeq = ++requestSeq;
-      if (activeTrafficController) {
-        try { activeTrafficController.abort('superseded'); } catch (_) {}
-        activeTrafficController = null;
-      }
+      cancelInFlightTraffic();
+      const mySeq = requestSeq;
       const controller = typeof AbortController === 'function' ? new AbortController() : null;
       activeTrafficController = controller;
       countBadge.textContent = 'トラフィック読み込み中...';
@@ -1273,6 +1319,10 @@
           isFiltered = Boolean(res.data.filtered);
           if (typeof res.data.offset === 'number' && Number.isFinite(res.data.offset)) {
             currentPage = Math.max(0, Math.floor(res.data.offset / PAGE_SIZE));
+          }
+          if (opts && opts.entryId && res.data.resolved_entry_index === null) {
+            selectedEntry = null;
+            selectedEntryId = '';
           }
         } else {
           backendAvailable = false;
@@ -1356,8 +1406,14 @@
         currentScanId = targetScan;
       }
 
-      if (routeParams.entryId) {
+      shouldSyncTrafficHash = Boolean(
+        routeParams.scanId || routeParams.entryId || routeParams.method || routeParams.status
+        || routeParams.source || routeParams.type || routeParams.url || routeParams.search
+      );
+      if (routeParams.entryId && isValidTrafficEntryId(routeParams.entryId)) {
         selectedEntryId = routeParams.entryId;
+      } else {
+        selectedEntryId = '';
       }
       if (routeParams.method) methodSelect.value = routeParams.method;
       if (routeParams.status) statusSelect.value = routeParams.status;

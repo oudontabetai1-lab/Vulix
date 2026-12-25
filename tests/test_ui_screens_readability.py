@@ -531,7 +531,7 @@ def test_traffic_load_more_keyboard(ui_harness: UIHarness):
         page.keyboard.press("ArrowUp")
         assert rows.nth(98).evaluate("el => el === document.activeElement")
 
-        # Next page button is keyboard accessible via Enter and shows the remaining 5 rows
+        # Next page button is keyboard accessible via Enter, shows remaining 5 rows, and moves focus to first row (not BODY)
         next_btn = page.locator('button[data-page-action="next"]')
         assert not next_btn.is_disabled()
         next_btn.focus()
@@ -539,13 +539,16 @@ def test_traffic_load_more_keyboard(ui_harness: UIHarness):
         page.wait_for_function("() => document.querySelectorAll('.traffic-row').length === 5")
         assert rows.nth(4).get_attribute("data-entry-id") == "req_chunk_104"
         assert next_btn.is_disabled()
+        assert rows.nth(0).evaluate("el => el === document.activeElement"), "Focus must move to first traffic row when pagination button becomes disabled"
         assert page.locator('tbody tr[tabindex="0"]').count() == 1
 
-        # Previous page button returns to page 1 via Space
+        # Previous page button returns to page 1 via Space and moves focus to first row (not BODY)
         prev_btn = page.locator('button[data-page-action="prev"]')
         prev_btn.focus()
         page.keyboard.press(" ")
         page.wait_for_function("() => document.querySelectorAll('.traffic-row').length === 100")
+        assert prev_btn.is_disabled()
+        assert rows.nth(0).evaluate("el => el === document.activeElement"), "Focus must move to first traffic row after returning to page 1"
         assert page.locator('tbody tr[tabindex="0"]').count() == 1
     finally:
         page.close()

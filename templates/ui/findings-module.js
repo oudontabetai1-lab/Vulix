@@ -513,6 +513,16 @@
         traffic = { href: null, reason: '通信履歴の ID が深リンクの規則に合いません' };
       } else {
         traffic = link({ view: 'traffic', scanId, trafficId: String(entry.id) }, 'Traffic への深リンクを作れません');
+        if (traffic.href) {
+          const queryDiffers = Boolean(
+            data.traffic.queryStripped
+            || data.traffic.urlMatchKind === 'base_only'
+            || normalizeLinkUrl(entry.url) !== url
+          );
+          if (queryDiffers) {
+            traffic.note = 'URL の query が異なる通信';
+          }
+        }
       }
     }
     return { crawl, traffic };
@@ -940,10 +950,19 @@
       const cached = crossTrafficCache.get(key);
       if (cached) return cached.promise;
       const id = encodeURIComponent(scanId);
-      const targetUrl = redactDisplayUrl(finding && finding.url ? String(finding.url) : '') || String((finding && finding.url) || '');
+      const rawTargetUrl = redactDisplayUrl(finding && finding.url ? String(finding.url) : '') || String((finding && finding.url) || '');
+      // 2048 字を超える URL（長い payload 等）は query を除いたベース URL で問い合わせる
+      const queryStripped = rawTargetUrl.length > 2048;
+      const targetUrl = queryStripped ? stripQuery(rawTargetUrl) : rawTargetUrl;
       const method = finding && finding.method ? String(finding.method).toUpperCase() : '';
       const entry = { data: { state: 'loading' }, promise: null };
       crossTrafficCache.set(key, entry);
+
+      if (!targetUrl || targetUrl.length > 2048) {
+        entry.data = { state: 'ok', entries: [], truncated: false, queryStripped };
+        entry.promise = Promise.resolve(entry.data);
+        return entry.promise;
+      }
 
       const queryOne = (withMethod) => {
         const params = new URLSearchParams();
@@ -956,7 +975,13 @@
           (res) => {
             if (!res || !res.ok || !res.data || res.data.available === false) return { state: 'error' };
             const rows = Array.isArray(res.data.entries) ? res.data.entries.slice().reverse() : [];
-            return { state: 'ok', entries: rows, truncated: Boolean(res.data.truncated) };
+            return {
+              state: 'ok',
+              entries: rows,
+              truncated: Boolean(res.data.truncated),
+              urlMatchKind: res.data.url_match_kind || null,
+              queryStripped,
+            };
           },
           () => ({ state: 'error' }),
         );
@@ -998,6 +1023,12 @@
           a.href = links[key].href;
           a.textContent = `${label}を開く →`;
           item.appendChild(a);
+          if (links[key].note) {
+            const note = document.createElement('span');
+            note.className = 'findings-cross-link-note';
+            note.textContent = `（${links[key].note}）`;
+            item.appendChild(note);
+          }
         } else {
           const reason = document.createElement('span');
           reason.className = 'findings-cross-link-reason';
