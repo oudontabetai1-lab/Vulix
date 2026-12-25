@@ -108,3 +108,4 @@ tests/test_llm_golden.py # LLM request shape against recorded golden files (tran
 tests/test_large_data_views.py # traffic pagination/search bounds, redacted search non-leak, audit allowlist AST/unit checks, 1k/10k headless E2E, diff dialog, and findings sync (loopback only, no scan)
 tests/test_postauth_scripts_and_batch_summary.py # post-auth crawl script collection and batch summary save through the real functions (fake browser, tmp_path); no scan
 tests/test_monitor_traffic_events.py # request/response events through the real capture and monitor: probe-context delivery, secret redaction, pairing, size bound; no browser, socket or scan
+tests/test_plan_skip.py # fields skipped in plan review receive no attack value at any stage, survive resume and are reported: real engine, planner, scanners and chain detector with a fake browser; no socket, browser or scan

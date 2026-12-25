@@ -373,13 +373,13 @@ def test_plan_edits_apply_to_masked_urls(urls):
     engine.monitor = monitor
     plans = {url: NS(page_purpose="", planned_by="", fields=[
         NS(name="q", risk_score=9, priority_checks=[], rationale="", is_url_param=True,
-           form_index=0, custom_payloads={})]) for url in urls}
+           form_index=0, custom_payloads={}, skip=False)]) for url in urls}
     asyncio.run(monitor.emit_plan_review(engine._serialize_plans(plans)))
     shown = [page["url"] for page in monitor.pending_interactive["data"]["plans"]]
     assert len(set(shown)) == len(urls) and urls[0] not in shown
     # 画面は表示 URL をキーに編集を集める。先頭だけ skip する。
     engine._apply_plan_edits(plans, {name: {"q": {"skip": i == 0}} for i, name in enumerate(shown)})
-    assert [plan.fields[0].risk_score for plan in plans.values()] == [0, 9][:len(urls)]
+    assert [plan.fields[0].skip for plan in plans.values()] == [True, False][:len(urls)]
     # 伏字入りで戻ったペイロードは実値を上書きしない
     engine._apply_plan_edits(plans, {shown[0]: {"q": {"custom_payloads": {"xss": ["?__redacted__"]}}}})
     assert plans[urls[0]].fields[0].custom_payloads == {}
@@ -602,11 +602,11 @@ def test_rewritten_two_parameter_urls_stay_masked_during_a_scan(tmp_path, monkey
         assert engine._real_url(monitor.shown_url(url)) == url
     plans = {url: NS(page_purpose="", planned_by="", fields=[
         NS(name="q", risk_score=9, priority_checks=[], rationale="", is_url_param=True,
-           form_index=0, custom_payloads={})]) for url in rewritten}
+           form_index=0, custom_payloads={}, skip=False)]) for url in rewritten}
     asyncio.run(monitor.emit_plan_review(engine._serialize_plans(plans)))
     shown = [page["url"] for page in monitor.pending_interactive["data"]["plans"]]
     engine._apply_plan_edits(plans, {shown[1]: {"q": {"skip": True}}})
-    assert [plan.fields[0].risk_score for plan in plans.values()] == [9, 0]
+    assert [plan.fields[0].skip for plan in plans.values()] == [False, True]
 
 
 def test_review_names_are_append_only_and_ambiguous_manual_payload_is_rejected():

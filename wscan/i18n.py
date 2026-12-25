@@ -136,6 +136,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
             "{blocked} 件が 403/429 でブロック＝WAF/レート制限により攻撃面を"
             "十分に検査できていない可能性があります"
         ),
+        "report.coverage.user_skipped": "利用者が飛ばした欄（検査していません）: {count} 件",
         "report.coverage.check.heading": "検査カバレッジ（in-scope の scanner）",
         "report.coverage.check.summary": (
             "検査対象: <strong>{selected}</strong> / <strong>{total}</strong> 種類 "
@@ -290,6 +291,7 @@ _MESSAGES: dict[str, dict[str, str]] = {
             "{blocked} request(s) were blocked with 403/429 — a WAF or rate limit may have "
             "prevented sufficient coverage of the attack surface."
         ),
+        "report.coverage.user_skipped": "Fields skipped by the user (not tested): {count}",
         "report.coverage.check.heading": "Check coverage (in-scope scanners)",
         "report.coverage.check.summary": (
             "In scope: <strong>{selected}</strong> / <strong>{total}</strong> check types "

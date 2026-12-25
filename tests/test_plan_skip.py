@@ -1,0 +1,288 @@
+"""計画の確認で「飛ばす」にした欄へ攻撃の値を送らない。
+
+実 engine・実 planner（ヒューリスティック）・実スキャナ（SQLi/XSS）・実 ChainScanner を通し、
+差し替えるのはブラウザへの送信、画面（確認の応答）、LLM の生成だけ。通信なし。
+"""
+import asyncio
+import collections
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from wscan.checkpoint import load_checkpoint
+from wscan.engine import CrawledPage, ScanEngine
+from wscan.scanners import SCANNERS
+from wscan.scanners.base import Finding
+
+URL = "http://fixture.test/post?q=1"
+CHECKS = ["sqli", "xss"]
+ADAPTIVE = ["adaptive-probe"]
+
+
+class Browser:
+    """送信を ``(経路, form 番号, 欄名, 値)`` で記録するだけのブラウザ。"""
+
+    dialog_total = 0
+    dialog_fired = False
+    dialog_message = ""
+    dialog_dismiss_failed = False
+    last_probe_delivered = True
+    _recovery_failed = False
+    _page_recreated = False
+    timeout = 1000
+    auth_user = ""
+    auth_pass = ""
+
+    def __init__(self):
+        self.sends = []
+        self.network = SimpleNamespace(status_counts={}, probe_context=None, latest=lambda: {}, pairs=[])
+        self.page = SimpleNamespace(url=URL, content=AsyncMock(return_value="<html></html>"),
+                                    title=AsyncMock(return_value=""))
+
+    def reset_dialog(self):
+        pass
+
+    async def navigate(self, url, **kwargs):
+        return True
+
+    async def get_page_source(self):
+        return "<html></html>"
+
+    async def screenshot_b64(self, *args):
+        return ""
+
+    async def find_forms(self, *args, **kwargs):
+        return []
+
+    async def has_form_field(self, *args, **kwargs):
+        return True
+
+    async def fill_and_submit_form(self, form_index, name, value, *args, **kwargs):
+        self.sends.append(("form", form_index, name, value))
+        return "<html>ok</html>", {"request": {}, "response": {"status": 200}}
+
+    async def fill_and_submit_form_multi(self, form_index, payloads, *args, **kwargs):
+        self.sends += [("multi", form_index, name, value) for name, value in payloads.items()]
+        return "<html>ok</html>", {"request": {}, "response": {"status": 200}}
+
+    async def test_url_param(self, base_url, name, value):
+        self.sends.append(("url", 0, name, value))
+        return "<html>ok</html>", {"request": {}, "response": {"status": 200}}
+
+
+class Monitor:
+    """確認画面の代わり。届いた計画に ``edit`` を当てて返す。"""
+
+    def __init__(self, edit=None):
+        self.edit = edit
+        self.plans = []
+
+    def shown_url(self, url):
+        return url
+
+    def has_operator(self):
+        return True
+
+    async def emit_plan_review(self, plans):
+        self.plans = plans
+
+    async def wait_for_plan_confirm(self):
+        # dashboard と同じく、全行の現在値を id ごとに返す
+        edits = {}
+        for page in self.plans:
+            for row in page["fields"]:
+                value = {"risk_score": row["risk_score"], "priority_checks": row["priority_checks"],
+                         "custom_payloads": row["custom_payloads"], "skip": row["skip"]}
+                if self.edit:
+                    self.edit(row, value)
+                edits.setdefault(page["url"], {})[row["id"]] = value
+        return edits
+
+    def __getattr__(self, name):
+        async def ignore(*args, **kwargs):
+            return None
+        return ignore
+
+
+def skip(*targets):
+    """``(form 番号, 欄名, URL param か)`` の行の Skip を付ける。"""
+    def edit(row, value):
+        if (row["form_index"], row["name"], row["is_url_param"]) in targets:
+            value["skip"] = True
+    return edit
+
+
+def page():
+    def form(*names):
+        return {"method": "POST", "action": "http://fixture.test/post",
+                "inputs": [{"name": name, "type": "text"} for name in names]}
+    return CrawledPage(url=URL, html="<html></html>", depth=0, url_params=["q"],
+                       forms=[{**form("comment", "message", "q"), "index": 0},
+                              {**form("q"), "index": 1}])
+
+
+def make_engine(out, *, monitor=None, resume=False, review=True):
+    engine = ScanEngine(
+        URL, checks=list(CHECKS), llm_provider="none", output_dir=out, open_report=False,
+        enable_waf_detection=False, enable_ai_analysis=False, enable_payload_learning=False,
+        enable_adaptive_payloads=True, monitor=monitor, interactive_plan=review,
+        resume_dir=str(out) if resume else "",
+    )
+    engine._browser = Browser()
+    engine.scanners = {check: SCANNERS[check](engine) for check in CHECKS}
+    engine.chain_scanner.browser = engine._browser
+    engine.chain_scanner.sleep_factor = 0
+    engine.sleep_factor = 0
+    engine.payload_gen.generate = AsyncMock(return_value=["standard-probe"])
+    engine._init_checkpoint()
+    engine.controller._active = True
+    engine.adaptive_enabled = True
+    engine._adaptive_llm_available = True
+    engine.adaptive_engine.generate = AsyncMock(return_value=(list(ADAPTIVE), "ok"))
+    return engine
+
+
+def run(engine, attack=True):
+    async def scenario():
+        pages = [page()]
+        plans = await engine._phase_plan(pages)
+        if attack:
+            await engine._phase_attack(pages, plans)
+        return plans
+
+    return asyncio.run(scenario())
+
+
+def field_sends(engine, form_index, name, kinds=("form", "multi")):
+    return [s for s in engine._browser.sends
+            if s[0] in kinds and s[2] == name and (s[0] == "url" or s[1] == form_index)]
+
+
+@pytest.fixture(scope="module")
+def unskipped(tmp_path_factory):
+    engine = make_engine(tmp_path_factory.mktemp("all"), monitor=Monitor())
+    run(engine)
+    return engine
+
+
+@pytest.fixture(scope="module")
+def skipped(tmp_path_factory):
+    engine = make_engine(tmp_path_factory.mktemp("skip"), monitor=Monitor(skip((0, "comment", False))))
+    run(engine)
+    return engine
+
+
+STAGES = {
+    "standard": lambda s: s[0] == "form" and s[3] == "standard-probe",
+    "adaptive": lambda s: s[0] == "form" and s[3] == ADAPTIVE[0],
+    "multi-param": lambda s: s[0] == "multi",
+    "chain": lambda s: s[0] == "form" and "wscc_" in s[3],
+    "evolution": lambda s: s[0] == "form" and s[3].startswith("wscanEVO"),
+    "mutation": lambda s: s[0] == "form" and s[3] == "' OR '1'='1",
+    "equivalence probe": lambda s: s[0] == "form" and "'+'" in s[3],
+}
+
+
+@pytest.mark.parametrize("stage", STAGES)
+def test_every_stage_leaves_the_skipped_field_alone(unskipped, skipped, stage):
+    sent_by_stage = [s for s in field_sends(unskipped, 0, "comment") if STAGES[stage](s)]
+    assert sent_by_stage, "この段が欄へ送ること（送らなければ下の確認は空振り）"
+    assert field_sends(skipped, 0, "comment") == []
+    assert [s for s in field_sends(skipped, 0, "message") if STAGES[stage](s)]
+
+
+def test_only_the_chosen_row_is_skipped_among_same_names(unskipped, skipped, tmp_path):
+    engine = make_engine(tmp_path, monitor=Monitor(skip((0, "q", False))))
+    run(engine)
+    assert field_sends(engine, 0, "q") == []
+    assert field_sends(engine, 1, "q")
+    assert field_sends(engine, 0, "q", kinds=("url",))
+
+
+def test_skipped_url_parameter_is_not_tested(tmp_path):
+    engine = make_engine(tmp_path, monitor=Monitor(skip((0, "q", True))))
+    run(engine)
+    assert field_sends(engine, 0, "q", kinds=("url",)) == []
+    assert field_sends(engine, 0, "q") and field_sends(engine, 1, "q")
+
+
+def test_skip_is_counted_and_not_recorded_as_done(skipped):
+    coverage = skipped.coverage_summary()
+    assert coverage["user_skipped_count"] == 1
+    assert coverage["user_skipped"][0]["field"] == "comment"
+    state = load_checkpoint(skipped.output_dir)
+    assert not [unit for unit in state.completed_units if "comment" in unit]
+    assert any("message" in unit for unit in state.completed_units)
+    assert state.user_skipped
+    html = skipped._render_report_templates().read_text(encoding="utf-8")
+    assert "利用者が飛ばした欄" in html and "<code>comment</code>" in html
+
+
+def test_resume_without_review_still_skips(tmp_path):
+    run(make_engine(tmp_path, monitor=Monitor(skip((0, "comment", False)))), attack=False)
+    resumed = make_engine(tmp_path, resume=True, review=False)
+    run(resumed)
+    assert field_sends(resumed, 0, "comment") == []
+    assert field_sends(resumed, 0, "message")
+
+
+def test_resume_review_shows_the_skip_and_can_release_it(tmp_path):
+    run(make_engine(tmp_path, monitor=Monitor(skip((0, "comment", False)))), attack=False)
+
+    def release(row, value):
+        if row["name"] == "comment":
+            assert row["skip"] is True
+            value["skip"] = False
+
+    resumed = make_engine(tmp_path, monitor=Monitor(release), resume=True)
+    run(resumed)
+    assert field_sends(resumed, 0, "comment")
+    assert load_checkpoint(tmp_path).user_skipped == []
+
+
+def test_terminal_page_skip_sends_no_field_value(tmp_path, monkeypatch):
+    answers = iter(["s", ""])
+    monkeypatch.setattr("builtins.input", lambda *args: next(answers))
+    engine = make_engine(tmp_path)
+    run(engine)
+    assert engine._browser.sends == []
+    assert engine.coverage_summary()["user_skipped_count"] == 5
+
+
+def test_old_edit_formats(tmp_path):
+    plan = run(make_engine(tmp_path, review=False), attack=False)[URL]
+    rows = [fp for fp in plan.fields if fp.name == "q"]
+    # 名前だけの旧形式は同名の全行に当たる。skip を持たなければ risk_score 0 を「飛ばす」と読む
+    ScanEngine._apply_page_edits(plan, {"q": {"risk_score": 0}})
+    assert [fp.skip for fp in rows] == [True] * len(rows)
+    ScanEngine._apply_page_edits(plan, {"q": {"skip": False, "risk_score": 0}})
+    assert not any(fp.skip for fp in rows)
+
+
+def test_without_plan_review_the_requests_are_unchanged(unskipped, tmp_path):
+    engine = make_engine(tmp_path, review=False)
+    run(engine)
+
+    def shape(target):
+        return collections.Counter((kind, index, name) for kind, index, name, _ in target._browser.sends)
+
+    assert shape(engine) == shape(unskipped)
+
+
+def _finding(name):
+    return Finding(check_type="sqli", severity="high", url=URL, field_name=name, payload="'",
+                   evidence="e", injection_location="form", injection_form_index=0,
+                   injection_dom_index=0)
+
+
+def test_verification_does_not_resend_to_a_skipped_field(tmp_path):
+    engine = make_engine(tmp_path, monitor=Monitor(skip((0, "comment", False))))
+    run(engine)
+    engine.all_findings = [_finding("comment"), _finding("message")]
+    engine.scanners["sqli"].verify_finding = AsyncMock(return_value=True)
+
+    asyncio.run(engine._phase_verify())
+
+    assert [c.args[0].field_name for c in engine.scanners["sqli"].verify_finding.await_args_list] == ["message"]
+    assert len(engine.all_findings) == 2
