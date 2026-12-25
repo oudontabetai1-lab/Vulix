@@ -1,0 +1,14 @@
+[
+ {
+  "method": "POST",
+  "url": "http://127.0.0.1:1/api/show",
+  "headers": {
+   "accept": "*/*",
+   "connection": "keep-alive",
+   "content-type": "application/json",
+   "host": "127.0.0.1:1",
+   "user-agent": "python-httpx"
+  },
+  "body": "{\"model\":\"llama3\"}"
+ }
+]

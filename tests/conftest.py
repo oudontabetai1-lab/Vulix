@@ -6,6 +6,7 @@ state_paths の既定解決を検証するテストは自前で env を指定す
 """
 
 import os
+import socket
 import webbrowser
 
 import pytest
@@ -81,3 +82,25 @@ def _prevent_browser_open_during_tests(monkeypatch, request):
     request.addfinalizer(
         lambda: pytest.fail(f"Browser open attempted during test: {attempted}") if attempted else None
     )
+
+
+@pytest.fixture
+def loopback_only(monkeypatch):
+    """ループバック以外と実 Ollama の 11434 番への接続を拒み、試みがあればテストを失敗にする。"""
+    attempts = []
+
+    def guard(original):
+        def connect(sock, address):
+            if sock.family in (socket.AF_INET, socket.AF_INET6):
+                host, port = address[0], address[1]
+                if not (host.startswith("127.") or host == "::1") or port == 11434:
+                    attempts.append((host, port))
+                    raise ConnectionRefusedError(f"test guard: {host}:{port}")
+            return original(sock, address)
+
+        return connect
+
+    for name in ("connect", "connect_ex"):
+        monkeypatch.setattr(socket.socket, name, guard(getattr(socket.socket, name)))
+    yield attempts
+    assert attempts == []

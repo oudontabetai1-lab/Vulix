@@ -1,0 +1,14 @@
+[
+ {
+  "method": "POST",
+  "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=<redacted>",
+  "headers": {
+   "accept": "*/*",
+   "connection": "keep-alive",
+   "content-type": "application/json",
+   "host": "generativelanguage.googleapis.com",
+   "user-agent": "python-httpx"
+  },
+  "body": "{\"contents\":[{\"parts\":[{\"text\":\"hello\"}]}],\"generationConfig\":{\"maxOutputTokens\":400,\"temperature\":0.3}}"
+ }
+]
