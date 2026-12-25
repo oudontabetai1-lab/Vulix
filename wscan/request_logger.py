@@ -126,9 +126,9 @@ def is_sensitive_header(name) -> bool:
 _SENSITIVE_BODY_KEYS = url_scope.SENSITIVE_KEY_TOKENS
 _KEYS_ALT = url_scope.KEYS_ALT
 # 切り詰め境界で閉じ引用符が切れた機微 JSON 値（`"password": "SUPERS`）。
-# キー長の上限は対象サイト由来の文字列で照合が 2 乗にならないため。末尾の \ はエスケープの途中で切れた場合。
+# キーは先読みと所有格数量子で読み、長い文字列でも照合が長さに比例する。末尾の \ はエスケープの途中で切れた場合。
 _RE_JSON_TAIL = re.compile(
-    rf'(?is)("(?:[^"\\]{{0,256}}(?:{_KEYS_ALT})[^"\\]{{0,256}})"\s*:\s*)"(?:\\.|[^"\\])*\\?\Z')
+    rf'(?is)("(?=[^"\\]*?(?:{_KEYS_ALT}))[^"\\]*+"\s*:\s*)"(?:\\.|[^"\\])*\\?\Z')
 
 # RFC 3986 userinfo plus @ handles malformed credentials without crossing header structure.
 _URL_USERINFO = re.compile(
@@ -447,8 +447,9 @@ def _redact_multipart(text: str) -> str:
     return "".join(pieces)
 
 
-# HTML の input 要素の属性を 1 つずつ読む。引用符の中は ``>`` を含んでよい。
-_RE_INPUT_TAG = re.compile(r"(?i)<input(?=[\s/])")
+# HTML の input・textarea の属性を 1 つずつ読む。引用符の中は ``>`` を含んでよい。
+_RE_INPUT_TAG = re.compile(r"(?i)<(input|textarea)(?=[\s/>])")
+_RE_TEXTAREA_END = re.compile(r"(?i)</textarea(?=[\s/>])")
 _RE_ATTRIBUTE = re.compile(
     r"""[\s/"']*+([^\s=<>/"']++)(?:\s*+=\s*+("[^"]*+"?|'[^']*+'?|[^\s<>"']++))?""")
 _RE_TAG_END = re.compile(r"""[\s/"']*+>""")
@@ -457,9 +458,10 @@ _TAG_SCAN_FACTOR = 4
 
 
 def _redact_html_inputs(text: str) -> str:
-    """秘密らしい名前の input の value を、属性の順に依らず伏せる。
+    """秘密らしい名前の input の value と textarea の中身を、属性の順に依らず伏せる。
 
-    ``>`` まで読めない要素は、切り詰めで名前が欠けた可能性があるので名前に依らず伏せる。
+    textarea は閉じタグまで（切り詰めで欠けたら末尾まで）。``>`` まで読めない input は、切り詰めで
+    名前が欠けた可能性があるので名前に依らず伏せる。
     重なり合う要素ばかりで読む量が上限を超えたら、残りは読まずに伏せる。
     """
     pieces, done, budget = [], 0, _TAG_SCAN_FACTOR * len(text)
@@ -481,7 +483,16 @@ def _redact_html_inputs(text: str) -> str:
             elif key == "value" and attribute.group(2):
                 value = attribute.span(2)
         budget -= position - tag.start()
-        if value and (sensitive or not _RE_TAG_END.match(text, position)):
+        if tag.group(1).lower() == "textarea":
+            if sensitive:
+                opened = _RE_TAG_END.match(text, position)
+                start = opened.end() if opened else position
+                closing = _RE_TEXTAREA_END.search(text, start)
+                end = closing.start() if closing else len(text)
+                if end > start:
+                    pieces.extend((text[done:start], _REDACTED))
+                    done = end
+        elif value and (sensitive or not _RE_TAG_END.match(text, position)):
             start, end = value
             if text[start] in "\"'":
                 closed = end - start >= 2 and text[end - 1] == text[start]
@@ -496,7 +507,7 @@ def _redact_html_inputs(text: str) -> str:
 
 # 秘密らしいキーの値がオブジェクト・配列のもの（``{"token": {"value": ...}}``）
 _RE_JSON_CONTAINER = re.compile(
-    rf'(?i)"[^"\\]{{0,256}}(?:{_KEYS_ALT})[^"\\]{{0,256}}"\s*+:\s*+(?=[\[{{])')
+    rf'(?i)"(?=[^"\\]*?(?:{_KEYS_ALT}))[^"\\]*+"\s*+:\s*+(?=[\[{{])')
 _RE_JSON_PART = re.compile(r'("(?:\\.|[^"\\])*+\\?"?)(\s*+:)?|[\[\]{}]')
 
 
@@ -526,7 +537,7 @@ def _redact_structured_body(text: str) -> str:
     low = text.lower()
     if "content-disposition" in low:
         text = _redact_multipart(text)
-    if "<input" in low:
+    if "<input" in low or "<textarea" in low:
         text = _redact_html_inputs(text)
     if '"' in text:
         text = _redact_json_containers(text)

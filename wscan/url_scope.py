@@ -360,9 +360,9 @@ _RE_URLENCODED = re.compile(
 _RE_AUTH_SCHEME_PREFIX = re.compile(
     r"^(bearer|basic|token|digest|oauth)\s+", re.IGNORECASE
 )
-# キー長の上限は、閉じ引用符の無い長い文字列で照合が 2 乗時間にならないため。
+# キーは先読みで機微トークンを確かめてから読み切る。キー長の上限なしで照合が長さに比例する。
 _RE_JSON = re.compile(
-    rf'("([^"\\]{{0,256}}(?:{KEYS_ALT})[^"\\]{{0,256}})"\s*:\s*)"((?:\\.|[^"\\])*)"',
+    rf'("((?=[^"\\]*?(?:{KEYS_ALT}))[^"\\]*+)"\s*:\s*)"((?:\\.|[^"\\])*)"',
     re.IGNORECASE,
 )
 

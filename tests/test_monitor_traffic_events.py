@@ -259,6 +259,13 @@ def _outputs(tmp_path, body):
     # 属性値の中に書かれた要素の長い値
     'visible-neighbor<input data-s="<input value=\'' + "x" * 4200 + 'dummy-hidden-1\' name=\'password\'>">',
     'visible-neighbor<input " value="dummy-hidden-1" name="password">',
+    '<textarea name="password" rows="2">dummy-hidden-1\n<b>dummy-hidden-2</TEXTAREA>\nvisible-neighbor',
+    'visible-neighbor<textarea id="api_key">dummy-hidden-1',
+    # 256 字を超えるキー（値、入れ子、切り詰めで閉じ引用符が欠けた値）
+    '{"password' + "x" * 300 + '":"dummy-hidden-1","note":"visible-neighbor"}',
+    '{"' + "x" * 300 + 'password":"dummy-hidden-1","note":"visible-neighbor"}',
+    '{"note":"visible-neighbor","' + "x" * 300 + 'token":{"value":"dummy-hidden-1"}}',
+    '{"note":"visible-neighbor","' + "x" * 300 + 'password":"dummy-hidden-1' + "y" * 60000,
 ])
 def test_values_written_apart_from_their_key_are_redacted(tmp_path, body):
     for output in _outputs(tmp_path, body):
@@ -270,6 +277,7 @@ def test_values_written_apart_from_their_key_are_redacted(tmp_path, body):
     '<input type="text" name="comment" value="visible-neighbor">',
     '{"items":{"value":"visible-neighbor"},"token_count":{"total":12}}',
     _part('"comment"', "visible-neighbor") + "--B--\r\n",
+    '<textarea name="comment">visible-neighbor</textarea>',
 ])
 def test_ordinary_bodies_are_left_alone(tmp_path, body):
     for output in _outputs(tmp_path, body):
@@ -302,6 +310,8 @@ def test_registered_values_in_json_escaped_forms(tmp_path, secret, written):
     # 空の値の欄の空行が末尾にだけある（見出しごとに探し直すと 2 乗時間になる）
     ('Content-Disposition: form-data; name="password"\n', "\n\n--B"),
     ("<input ", ""), ('<input a="', ""), ('"token":{', ""), ('"token', ""),
+    ("<textarea name=password ", ""), ("<textarea name=password>", ""),
+    ("token", ""), ('"token":"', ""), ('"' + "token" * 2000, ""),
 ])
 def test_structured_rules_stay_linear(unit, tail):
     def seconds(size):
