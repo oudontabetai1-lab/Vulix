@@ -1563,7 +1563,11 @@ def _cli_saved_llm(args):
     # 引数で指定したか、fast モードなどが既定から変えた provider は保存値より優先する。
     explicit = getattr(args, "llm_explicit", True) or args.llm != _CFG.get("llm_provider", "ollama")
     models = {p: getattr(args, f"{p}_model") for p in getattr(args, "llm_model_explicit", ())}
-    return SavedLLM(saved_raw, corrupt, yaml_cfg, explicit, models=models)
+    req_rm = {
+        r: m for r, m in (getattr(args, "role_models", {}) or {}).items()
+        if (getattr(args, "role_model_explicit", {}) or {}).get(r)
+    }
+    return SavedLLM(saved_raw, corrupt, yaml_cfg, explicit, models=models, req_role_models=req_rm)
 
 
 def _serve_saved_llm(cfg: dict, monitor):
@@ -1582,11 +1586,12 @@ def _serve_saved_llm(cfg: dict, monitor):
         resolved = _resolve_serve_llm(cfg, monitor, mode="scan")
         models = {llm_endpoint.canonical_provider(resolved.provider): resolved.model}
     explicit = any(cfg.get(k) for k in ("llm", "openai_base_url", "ollama_url"))
-    return SavedLLM(saved_raw, corrupt, yaml_cfg, explicit, conn_id, models)
+    req_rm = {str(k): str(v) for k, v in (cfg.get("role_models") or {}).items() if str(v or "").strip()} if isinstance(cfg.get("role_models"), dict) else {}
+    return SavedLLM(saved_raw, corrupt, yaml_cfg, explicit, conn_id, models, req_role_models=req_rm)
 
 
-def _resolve_serve_llm(cfg: dict, monitor, *, mode: str):
-    """serve の scan / hybrid / agent 要求から保存接続・役割設定を含む LLM 設定を解決する。"""
+def _resolve_serve_llm(cfg: dict, monitor, *, mode: str, request_source: str = "request"):
+    """serve / CLI の scan・hybrid・agent 要求から保存接続・役割設定を含む LLM 設定を解決する。"""
     from wscan.llm_profiles import resolve_request_connection
 
     saved_raw, corrupt = _load_saved_llm_state(monitor)
@@ -1601,7 +1606,52 @@ def _resolve_serve_llm(cfg: dict, monitor, *, mode: str):
     return resolve_request_connection(
         cfg, yaml_cfg=yaml_cfg, default_scan_cfg=default_cfg,
         saved_raw=saved_raw, corrupt_backup=corrupt, mode=mode,
+        request_source=request_source,
     )
+
+
+def _resolve_agent_mode_llm(
+    cfg: dict,
+    monitor,
+    *,
+    mode: str,
+    default_provider: str,
+    default_model: str,
+    default_ollama: str,
+    default_base: str,
+    request_source: str = "request",
+):
+    """serve / CLI の Agent・Hybrid 偵察で共通の LLM 解決を行い、拒否理由と実効値を返す。"""
+    role = "agent" if mode == "agent" else "recon"
+    resolved = _resolve_serve_llm(cfg, monitor, mode=mode, request_source=request_source)
+    saved_conn = resolved.saved_connection if resolved else None
+    secret_store = resolved.secret_store if saved_conn else None
+    block = ""
+    if resolved and resolved.role_disabled:
+        block = f"llm_role_disabled:{role}"
+    elif resolved and resolved.role_error:
+        block = resolved.role_error
+    elif resolved and resolved.corrupt_blocked:
+        block = (resolved.unusable_reasons or ("settings_corrupt",))[0]
+    elif saved_conn is not None:
+        from wscan.llm_agent_browser import agent_saved_connection_error
+        block = agent_saved_connection_error(saved_conn, secret_store) or ""
+    has_role = bool(resolved and resolved.snapshot and (
+        resolved.snapshot.has_role_override(role)
+        or role in dict(resolved.snapshot.role_models)
+    ))
+    use_res = bool(resolved and (saved_conn or has_role or cfg.get("llm_connection")))
+    prov = (saved_conn.raw_provider if saved_conn else (resolved.provider if use_res else default_provider))
+    model = ((resolved.model if use_res else "") or default_model or "")
+    oll = (
+        saved_conn.base_url if (saved_conn and saved_conn.provider == "ollama")
+        else (resolved.ollama_url if (resolved and has_role and prov == "ollama") else default_ollama)
+    )
+    base = (
+        saved_conn.base_url if (saved_conn and saved_conn.provider != "ollama")
+        else (resolved.base_url if use_res else default_base)
+    )
+    return block, prov, model, oll, base, saved_conn, secret_store, resolved
 
 
 def _agent_llm_fallbacks(provider: str, model: str, ollama_url: str, base_url: str,
@@ -2823,6 +2873,10 @@ def parse_args(argv=None):
         return any(len(opt) > 4 and flag.startswith(opt) for opt in given)
 
     args.llm_explicit = any(_given(f) for f in ("--llm", "--llm-base-url", "--ollama-url"))
+    args.llm_provider_explicit = _given("--llm")
+    args.ollama_url_explicit = _given("--ollama-url")
+    args.llm_base_url_explicit = _given("--llm-base-url")
+    args.agent_model_explicit = _given("--model")
     args.llm_model_explicit = tuple(
         p for p in ("ollama", "openai", "gemini", "claude") if _given(f"--{p}-model"))
     args.role_model_explicit = {
@@ -3156,19 +3210,36 @@ async def run_agent(args):
             error="--resume には元の Agent 出力先を --output DIR で指定してください。",
         )
 
-    _cli_saved_raw, _cli_corrupt = _load_saved_llm_state()
-    _cli_yaml = _CFG.get("llm_raw") if isinstance(_CFG.get("llm_raw"), dict) else {}
-    if _cli_saved_raw is not None or _cli_corrupt or _has_yaml_role_settings(_cli_yaml):
-        from wscan.llm_profiles import resolve_llm_config as _resolve_cli_llm
-        _cli_snap = _resolve_cli_llm(_cli_yaml, os.environ, _cli_saved_raw, corrupt_backup=_cli_corrupt)
-        if _cli_snap.is_role_disabled("agent"):
-            return AgentScanResult(target_url=getattr(args, "url", ""), error="llm_role_disabled:agent")
-        if _rerr := _cli_snap.role_error("agent"):
-            return AgentScanResult(target_url=getattr(args, "url", ""), error=_rerr)
-
     # 外部 OpenAI 互換（tsuzumi2 等）のベース URL は AgentEngine 経由で明示的に渡す。
     # グローバル env は書き換えない（serve での operator 設定を壊さないため）。
     _agent_base = _effective_llm_base_url(args)
+    _cli_agent_req: dict = {}
+    if getattr(args, "llm_provider_explicit", False):
+        _cli_agent_req["llm"] = args.llm
+    if getattr(args, "agent_model_explicit", False) or (getattr(args, "model", "") or ""):
+        _cli_agent_req["agent_model"] = args.model
+    if getattr(args, "ollama_url_explicit", False):
+        _cli_agent_req["agent_ollama_url"] = getattr(args, "ollama_url", "http://localhost:11434")
+    if getattr(args, "llm_base_url_explicit", False) and _agent_base:
+        _cli_agent_req["openai_base_url"] = _agent_base
+    if getattr(args, "llm_timeout", None) is not None:
+        _cli_agent_req["llm_timeout_seconds"] = args.llm_timeout
+    for _pk in ("llm_send_policy", "allow_external_llm", "allowed_llm_endpoints"):
+        if hasattr(args, _pk):
+            _cli_agent_req[_pk] = getattr(args, _pk)
+    (
+        _agent_block, _ag_prov, _ag_model, _ag_oll, _ag_base,
+        _agent_saved, _agent_store, _resolved_agent,
+    ) = _resolve_agent_mode_llm(
+        _cli_agent_req, None, mode="agent",
+        default_provider=args.llm,
+        default_model=args.model or "",
+        default_ollama=getattr(args, "ollama_url", "http://localhost:11434"),
+        default_base=_agent_base,
+        request_source="cli",
+    )
+    if _agent_block:
+        return AgentScanResult(target_url=getattr(args, "url", ""), error=_agent_block)
 
     # ヘッダ値は表示・監査・タスク文字列へ入れず、AgentEngine へだけ渡す。
     from wscan.header_manager import apply_bearer, load_header_file, parse_header_args
@@ -3194,11 +3265,11 @@ async def run_agent(args):
 
     headless = not getattr(args, "no_headless", False)
 
-    model_display = args.model or "(default)"
+    model_display = _ag_model or "(default)"
     console.print(Panel.fit(
         f"[bold magenta]WScan — Agent Browser Mode[/bold magenta]\n"
         f"Target  : [yellow]{args.url}[/yellow]\n"
-        f"LLM     : [blue]{args.llm}[/blue] / {model_display}\n"
+        f"LLM     : [blue]{_ag_prov}[/blue] / {model_display}\n"
         f"Checks  : [green]{', '.join(args.checks)}[/green]\n"
         f"Steps   : [dim]max {args.max_steps}[/dim]",
         border_style="magenta",
@@ -3207,19 +3278,34 @@ async def run_agent(args):
     _agent_llm_timeout = getattr(args, "llm_timeout", None)
     if _agent_llm_timeout is None:
         _agent_llm_timeout = float(_CFG.get("llm_timeout_seconds", 30))
+    _agent_llm_kwargs = dict(
+        llm_provider=_ag_prov,
+        llm_model=_ag_model,
+        ollama_url=_ag_oll,
+        llm_base_url=_ag_base,
+        **_agent_llm_fallback_args(
+            _ag_prov, _ag_model, _ag_oll, _ag_base,
+            _agent_saved_fallback_state(None), _agent_store,
+            role="agent", snapshot=_resolved_agent.snapshot if _resolved_agent else None,
+        ),
+        **_agent_selected_key_args(_resolved_agent),
+        llm_timeout_seconds=_saved_limit(
+            _cli_agent_req, "llm_timeout_seconds", _agent_llm_timeout,
+            _agent_saved.timeout if _agent_saved else None,
+        ),
+        llm_max_retries=_saved_limit(
+            _cli_agent_req, "llm_max_retries", _CFG.get("llm_max_retries", 2),
+            _agent_saved.max_retries if _agent_saved else None,
+        ),
+        saved_connection=_agent_saved,
+    )
 
     if getattr(args, "no_monitor", False):
         monitor = MonitorServer(port=args.port)
         engine = AgentEngine(
             url=args.url,
-            llm_provider=args.llm,
             report_lang=getattr(args, "report_lang", _CFG.get("report_lang", "ja")),
-            llm_model=args.model or "",
-            ollama_url=getattr(args, "ollama_url", "http://localhost:11434"),
-            llm_base_url=_agent_base,
-            llm_fallbacks=_agent_llm_fallbacks(args.llm, args.model, getattr(args, "ollama_url", "http://localhost:11434"), _agent_base),
-            llm_timeout_seconds=_agent_llm_timeout,
-            llm_max_retries=_CFG.get("llm_max_retries", 2),
+            **_agent_llm_kwargs,
             checks=args.checks,
             exclude_urls=list(_CFG.get("exclude_urls", [])),
             exclude_fields=list(_CFG.get("exclude_fields", [])),
@@ -3268,14 +3354,8 @@ async def run_agent(args):
         try:
             engine = AgentEngine(
                 url=args.url,
-                llm_provider=args.llm,
                 report_lang=getattr(args, "report_lang", _CFG.get("report_lang", "ja")),
-                llm_model=args.model or "",
-                ollama_url=getattr(args, "ollama_url", "http://localhost:11434"),
-                llm_base_url=_agent_base,
-                llm_fallbacks=_agent_llm_fallbacks(args.llm, args.model, getattr(args, "ollama_url", "http://localhost:11434"), _agent_base),
-                llm_timeout_seconds=_agent_llm_timeout,
-                llm_max_retries=_CFG.get("llm_max_retries", 2),
+                **_agent_llm_kwargs,
                 checks=args.checks,
                 exclude_urls=list(_CFG.get("exclude_urls", [])),
                 exclude_fields=list(_CFG.get("exclude_fields", [])),
@@ -3852,7 +3932,16 @@ async def run_scan(args):
     def _engine_kwargs(monitor_obj):
         mfa_totp_uri, mfa_totp_secret, mfa_totp_qr = _effective_totp_sources(args)
         # 引数をそのまま渡す値は宣言（settings_schema.WIRING）から作り、合成する値で上書きする。
-        return engine_args_from_args(args, _CFG) | dict(
+        _cli_base_args = engine_args_from_args(args, _CFG)
+        if getattr(args, "llm_explicit", False) or getattr(args, "llm_model_explicit", ()):
+            if "role_connections" in _cli_base_args and _cli_base_args["role_connections"]:
+                _cli_base_args["role_connections"] = {}
+            if "role_models" in _cli_base_args:
+                _cli_base_args["role_models"] = {
+                    r: m for r, m in (getattr(args, "role_models", {}) or {}).items()
+                    if (getattr(args, "role_model_explicit", {}) or {}).get(r)
+                }
+        return _cli_base_args | dict(
             url=args.url,
             monitor=monitor_obj,
             checks=checks_list,
@@ -4439,19 +4528,16 @@ async def run_serve(args):
                 return
             await monitor.emit_status(f"Agent Browser: {url} をスキャン中", "running")
             try:
-                _resolved_agent = _resolve_serve_llm(cfg, monitor, mode="agent")
-                _agent_saved = _resolved_agent.saved_connection if _resolved_agent else None
-                _agent_store = _resolved_agent.secret_store if _agent_saved else None
-                _agent_block = ""
-                if _resolved_agent and _resolved_agent.role_disabled:
-                    _agent_block = "llm_role_disabled:agent"
-                elif _resolved_agent and _resolved_agent.role_error:
-                    _agent_block = _resolved_agent.role_error
-                elif _resolved_agent and _resolved_agent.corrupt_blocked:
-                    _agent_block = (_resolved_agent.unusable_reasons or ("settings_corrupt",))[0]
-                elif _agent_saved is not None:
-                    from wscan.llm_agent_browser import agent_saved_connection_error
-                    _agent_block = agent_saved_connection_error(_agent_saved, _agent_store) or ""
+                (
+                    _agent_block, _ag_prov, _ag_model, _ag_oll, _ag_base,
+                    _agent_saved, _agent_store, _resolved_agent,
+                ) = _resolve_agent_mode_llm(
+                    cfg, monitor, mode="agent",
+                    default_provider=(cfg.get("llm", "claude") or "claude"),
+                    default_model=(cfg.get("agent_model", "") or ""),
+                    default_ollama=(cfg.get("agent_ollama_url", "http://localhost:11434") or "http://localhost:11434"),
+                    default_base=_scan_base,
+                )
                 if _agent_block:
                     args._scan_terminal_status = "failed"
                     _print_terminal_outcome(console, "failed", _agent_block)
@@ -4461,20 +4547,6 @@ async def run_serve(args):
                         "findings": [], "completion_reasons": [_agent_block],
                     })
                     return
-                _ag_has_role = bool(_resolved_agent and _resolved_agent.snapshot and (
-                    _resolved_agent.snapshot.has_role_override("agent")
-                    or "agent" in dict(_resolved_agent.snapshot.role_models)
-                ))
-                _ag_prov = (_agent_saved.raw_provider if _agent_saved else (
-                    _resolved_agent.provider if (_resolved_agent and (_ag_has_role or cfg.get("llm_connection")))
-                    else (cfg.get("llm", "claude") or "claude")))
-                _ag_model = ((_resolved_agent.model if (_resolved_agent and (_agent_saved or _ag_has_role or cfg.get("llm_connection"))) else "")
-                             or cfg.get("agent_model", "") or "")
-                _ag_oll = (_agent_saved.base_url if (_agent_saved and _agent_saved.provider == "ollama")
-                           else (_resolved_agent.ollama_url if (_resolved_agent and _ag_has_role and _ag_prov == "ollama")
-                                 else (cfg.get("agent_ollama_url", "http://localhost:11434") or "http://localhost:11434")))
-                _ag_base = (_agent_saved.base_url if (_agent_saved and _agent_saved.provider != "ollama")
-                            else (_resolved_agent.base_url if (_resolved_agent and (_ag_has_role or cfg.get("llm_connection"))) else _scan_base))
                 agent_engine = AgentEngine(
                     url=url,
                     output_dir=monitor.reserved_output_dir(),
@@ -4638,19 +4710,16 @@ async def run_serve(args):
                     await _emit_hybrid_incomplete_terminal(monitor, handoff)
                 return
             await monitor.emit_status("🔀 ハイブリッド Phase 1: Agent偵察中...", "running")
-            _resolved_recon = _resolve_serve_llm(cfg, monitor, mode="hybrid")
-            _recon_saved = _resolved_recon.saved_connection if _resolved_recon else None
-            _recon_store = _resolved_recon.secret_store if _recon_saved else None
-            _recon_skip_reason = ""
-            if _resolved_recon and _resolved_recon.role_disabled:
-                _recon_skip_reason = "llm_role_disabled:recon"
-            elif _resolved_recon and _resolved_recon.role_error:
-                _recon_skip_reason = _resolved_recon.role_error
-            elif _resolved_recon and _resolved_recon.corrupt_blocked:
-                _recon_skip_reason = (_resolved_recon.unusable_reasons or ("settings_corrupt",))[0]
-            elif _recon_saved is not None:
-                from wscan.llm_agent_browser import agent_saved_connection_error
-                _recon_skip_reason = agent_saved_connection_error(_recon_saved, _recon_store) or ""
+            (
+                _recon_skip_reason, _rc_prov, _rc_model, _rc_oll, _rc_base,
+                _recon_saved, _recon_store, _resolved_recon,
+            ) = _resolve_agent_mode_llm(
+                cfg, monitor, mode="hybrid",
+                default_provider=(cfg.get("hybrid_llm", "claude") or "claude"),
+                default_model=(cfg.get("hybrid_model", "") or ""),
+                default_ollama=(cfg.get("hybrid_ollama_url", "http://localhost:11434") or "http://localhost:11434"),
+                default_base=_recon_base,
+            )
             if _recon_skip_reason:
                 console.print(f"[yellow]⚠ ハイブリッド Phase 1 偵察をスキップします: {_recon_skip_reason}[/yellow]")
                 await monitor.emit_status(f"⚠ ハイブリッド偵察をスキップしました: {_recon_skip_reason}", "warning")
@@ -4662,20 +4731,6 @@ async def run_serve(args):
             try:
                 if _recon_skip_reason:
                     raise _SkipHybridRecon()
-                _rc_has_role = bool(_resolved_recon and _resolved_recon.snapshot and (
-                    _resolved_recon.snapshot.has_role_override("recon")
-                    or "recon" in dict(_resolved_recon.snapshot.role_models)
-                ))
-                _rc_prov = (_recon_saved.raw_provider if _recon_saved else (
-                    _resolved_recon.provider if (_resolved_recon and (_rc_has_role or cfg.get("llm_connection")))
-                    else (cfg.get("hybrid_llm", "claude") or "claude")))
-                _rc_model = ((_resolved_recon.model if (_resolved_recon and (_recon_saved or _rc_has_role or cfg.get("llm_connection"))) else "")
-                             or cfg.get("hybrid_model", "") or "")
-                _rc_oll = (_recon_saved.base_url if (_recon_saved and _recon_saved.provider == "ollama")
-                           else (_resolved_recon.ollama_url if (_resolved_recon and _rc_has_role and _rc_prov == "ollama")
-                                 else (cfg.get("hybrid_ollama_url", "http://localhost:11434") or "http://localhost:11434")))
-                _rc_base = (_recon_saved.base_url if (_recon_saved and _recon_saved.provider != "ollama")
-                            else (_resolved_recon.base_url if (_resolved_recon and (_rc_has_role or cfg.get("llm_connection"))) else _recon_base))
                 recon_engine = AgentEngine(
                     url=url,
                     llm_provider=_rc_prov,
@@ -4832,6 +4887,11 @@ async def run_serve(args):
                 monitor.withheld.append(notice)
                 await monitor.emit_status(f"認証情報を使わずに検査します: {notice['key']}。{notice['reason']}",
                                           "warning")
+            if any(cfg.get(k) for k in ("llm", "openai_base_url", "ollama_url", "ollama_model", "openai_model", "gemini_model", "claude_model")):
+                if "role_connections" in _engine_args and _engine_args["role_connections"] and "role_connections" not in cfg:
+                    _engine_args["role_connections"] = {}
+                if "role_models" in _engine_args and "role_models" not in cfg:
+                    _engine_args["role_models"] = {}
             if (_scan_saved := _serve_saved_llm(cfg, monitor)) is not None:
                 _engine_args["saved_llm"] = _scan_saved
             if _req_conn_id := str(cfg.get("llm_connection") or "").strip():

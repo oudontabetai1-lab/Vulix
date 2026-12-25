@@ -485,12 +485,13 @@ def _resolve_single_role(
         else:
             h_base = ""
         h_model = role_models.get("recon") or str(ov.get("hybrid_model") or "").strip() or _fallback_model(hp)
+        same_conn = bool(default_conn and not default_conn.saved and default_conn.provider == hp and not ov.get("hybrid_llm"))
         return EffectiveLLM(
             provider=hp,
             base_url=h_base,
             model=h_model,
             api_key_env=_default_api_key_env(raw_hp, hp),
-            connection_id=default_conn.id if default_conn else "default",
+            connection_id=default_conn.id if same_conn else "",
             source="role" if role_models.get("recon") else "legacy",
         )
 
@@ -517,12 +518,13 @@ def _resolve_single_role(
             or role_models.get("default")
             or _fallback_model(default_conn.provider)
         )
+        keep_conn = not (default_conn.saved and ov.get("agent_ollama_url") and default_conn.provider == "ollama")
         return EffectiveLLM(
             provider=default_conn.provider,
             base_url=a_base,
             model=a_model,
             api_key_env=default_conn.api_key_env,
-            connection_id=default_conn.id,
+            connection_id=default_conn.id if keep_conn else "",
             source="role" if role_models.get("agent") else "legacy",
         )
 
@@ -916,13 +918,35 @@ def _saved_item_to_connection(item: Mapping[str, Any], *, model_override: str = 
     )
 
 
-def _missing_tag(cid: str, saved_by_id: Mapping[str, Any], unreadable_ids: set[str], lost: bool) -> str:
+_LAYER_RANK: dict[str, int] = {
+    "default": 0,
+    "saved": 1,
+    "yaml": 2,
+    "env": 3,
+    "cli": 4,
+    "request": 4,
+}
+
+
+def _missing_tag(
+    cid: str,
+    saved_by_id: Mapping[str, Any],
+    unreadable_ids: set[str],
+    lost: bool,
+    *,
+    saved_revisions: Mapping[str, Any] | None = None,
+    force_missing: bool = False,
+) -> str:
     """使えない接続 ID が、保存した接続だった（だったかもしれない）理由。無関係なら空。"""
     if cid in saved_by_id and not saved_by_id[cid].get("enabled", True):
         return "disabled"
     if cid in unreadable_ids:
         return "unreadable"
-    return "corrupt_missing" if lost else ""
+    if lost:
+        return "corrupt_missing"
+    if force_missing or (isinstance(saved_revisions, Mapping) and cid in saved_revisions):
+        return "missing"
+    return ""
 
 
 def _collect_role_errors(
@@ -933,17 +957,24 @@ def _collect_role_errors(
     unreadable_ids: set[str],
     lost: bool,
     disabled_roles: frozenset[str] | tuple[str, ...] = (),
+    saved_role_conns: Mapping[str, str] | None = None,
+    saved_revisions: Mapping[str, Any] | None = None,
 ) -> tuple[list[tuple[str, str]], dict[str, str]]:
-    """主接続が無効・読めない・破損で欠けた役割を検出する（default へ落とさない）。"""
+    """主接続が無効・読めない・削除済み・破損で欠けた役割を検出する（default へ落とさない）。"""
     role_errors: list[tuple[str, str]] = []
     unusable_role_map: dict[str, str] = {}
+    saved_rc = saved_role_conns if isinstance(saved_role_conns, Mapping) else {}
     if isinstance(raw_role_conns, Mapping):
         for rk_raw, cid_raw in sorted(raw_role_conns.items()):
             rk = str(rk_raw or "").strip()
             cid = str(cid_raw or "").strip() if isinstance(cid_raw, str) else ""
             if not rk or not cid or cid in enabled_ids or rk in disabled_roles:
                 continue
-            if tag := _missing_tag(cid, saved_by_id, unreadable_ids, lost):
+            from_saved = saved_rc.get(rk) == cid
+            if tag := _missing_tag(
+                cid, saved_by_id, unreadable_ids, lost,
+                saved_revisions=saved_revisions, force_missing=from_saved,
+            ):
                 role_errors.append((rk, f"llm_connection_unusable:{cid}:{tag}"))
                 unusable_role_map[rk] = cid
     return role_errors, unusable_role_map
@@ -956,6 +987,7 @@ def _collect_fallback_errors(
     saved_by_id: Mapping[str, Mapping[str, Any]],
     unreadable_ids: set[str],
     lost: bool,
+    saved_revisions: Mapping[str, Any] | None = None,
 ) -> tuple[str, ...]:
     """使えない予備の接続。候補から外すだけで、主接続と役割は止めず、理由を残す。"""
     if not isinstance(raw_fallback, Mapping):
@@ -968,7 +1000,7 @@ def _collect_fallback_errors(
             cid = item.strip() if isinstance(item, str) else ""
             if not cid or cid in enabled_ids:
                 continue
-            tag = _missing_tag(cid, saved_by_id, unreadable_ids, lost)
+            tag = _missing_tag(cid, saved_by_id, unreadable_ids, lost, saved_revisions=saved_revisions)
             if tag and (note := f"llm_fallback_skipped:{cid}:{tag}") not in notes:
                 notes.append(note)
     return tuple(notes)
@@ -1006,6 +1038,7 @@ class SavedLLM:
     explicit_default: bool = False  # 要求・CLI で provider / URL を指定した
     connection_id: str = ""  # 要求の ``llm_connection``
     models: Mapping[str, str] = field(default_factory=dict)  # 要求・CLI が明示した provider → model
+    req_role_models: Mapping[str, str] = field(default_factory=dict)  # 要求・CLI が明示した role → model
 
 
 def _merge_role_layers(
@@ -1025,8 +1058,14 @@ def _merge_role_layers(
     yaml_fb: Mapping[str, Any] | None = None,
     saved_fb: Mapping[str, Any] | None = None,
     request_source: str = "request",
+    ceiling_rank: int = 0,
+    role_ceilings: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
-    """要求/CLI > YAML > 保存 の順で役割設定を統合し、各項目の出所を返す（純粋）。"""
+    """要求/CLI > env > YAML > 保存 の順で役割設定を統合し、各項目の出所を返す（純粋）。
+
+    上位層が provider・model・URL を明示したときは、それより下の層の
+    ``role_connections`` / ``models`` / ``params`` で上書きしない（同一層内では役割指定が優先）。
+    """
     def _clean_map(m: Any) -> dict[str, str]:
         if not isinstance(m, Mapping):
             return {}
@@ -1036,19 +1075,25 @@ def _merge_role_layers(
             if str(k or "").strip() and isinstance(v, str) and v.strip()
         }
 
+    def _allowed(src: str, role: str) -> bool:
+        min_rank = max(ceiling_rank, (role_ceilings or {}).get(role, 0))
+        return _LAYER_RANK.get(src, 0) >= min_rank
+
     rc: dict[str, str] = {}
     rc_src: dict[str, str] = {}
     for src, m in (("saved", saved_rc), ("yaml", yaml_rc), (request_source, req_rc)):
         for k, v in _clean_map(m).items():
-            rc[k] = v
-            rc_src[k] = src
+            if _allowed(src, k):
+                rc[k] = v
+                rc_src[k] = src
 
     models: dict[str, str] = {}
     models_src: dict[str, str] = {}
     for src, m in (("saved", saved_models), ("yaml", yaml_models), (request_source, req_models)):
         for k, v in _clean_map(m).items():
-            models[k] = v
-            models_src[k] = src
+            if _allowed(src, k):
+                models[k] = v
+                models_src[k] = src
 
     # disabled_roles は上位層の無効化を下位層が緩めない（和集合・最も強い出所を記録）。
     dis_src: dict[str, str] = {}
@@ -1057,11 +1102,13 @@ def _merge_role_layers(
             dis_src[r] = src
     disabled = tuple(sorted(dis_src))
 
-    # params は (role, field) 単位で上位層が優先。
+    # params は (role, field) 単位で上位層が優先（より上位の層で既定が明示されたら下位層は当てない）。
     p_vals: dict[str, dict[str, Any]] = {}
     p_srcs: dict[str, dict[str, str]] = {}
     for src, raw in (("saved", saved_params), ("yaml", yaml_params), (request_source, req_params)):
         for rk, rp in _parse_role_params(raw).items():
+            if not _allowed(src, rk):
+                continue
             row_v = p_vals.setdefault(rk, {})
             row_s = p_srcs.setdefault(rk, {})
             for fname, fval in rp.to_dict().items():
@@ -1133,9 +1180,17 @@ def attach_saved_connections(saved: SavedLLM, **args: Any) -> ConfigSnapshot:
         "role_fallbacks": loaded.role_fallbacks,
         "on_llm_exhausted": loaded.on_llm_exhausted,
     } if loaded.has_role_settings else {}
+    # 上位層（要求/CLI・env・YAML）が既定を明示したときは、それより下の層の役割設定で上書きしない。
+    ceiling_rank = (
+        4 if (saved.explicit_default or saved.models or saved.connection_id) else
+        3 if (default is not None and default.base_url_from_env) else
+        2 if "default" in operator else
+        0
+    )
     merged = _merge_role_layers(
         yaml_rc=args.get("role_connections"),
         saved_rc=loaded.role_connections if loaded.has_role_settings else None,
+        req_models=saved.req_role_models or None,
         yaml_models=args.get("role_models"),
         saved_models=loaded.models if loaded.has_role_settings else None,
         yaml_disabled=args.get("disabled_roles") if args.get("disabled_roles") is not None else yaml_cfg.get("disabled_roles"),
@@ -1144,12 +1199,14 @@ def attach_saved_connections(saved: SavedLLM, **args: Any) -> ConfigSnapshot:
         saved_params=loaded.params if loaded.has_role_settings else None,
         yaml_fb=args.get("fallback") if isinstance(args.get("fallback"), Mapping) else None,
         saved_fb=saved_fb or None,
+        ceiling_rank=ceiling_rank,
     )
     role_conns = merged["role_connections"]
     fallback = merged["fallback"]
     disabled_roles = merged["disabled_roles"]
     has_role_extras = bool(
-        loaded.has_role_settings or disabled_roles or merged["role_params"]
+        role_conns or merged["role_models"] or disabled_roles or merged["role_params"]
+        or (loaded.has_role_settings and ceiling_rank <= 1)
     )
 
     refs: list[Any] = [selected]
@@ -1167,8 +1224,11 @@ def attach_saved_connections(saved: SavedLLM, **args: Any) -> ConfigSnapshot:
         saved_by_id=saved_by_id,
         unreadable_ids={str(e.get("id") or "").strip() for e in loaded.errors if e.get("id")},
         lost=saved.corrupt_backup or loaded.broken,
+        saved_revisions=loaded.revisions,
     )
-    role_errors, unusable_roles = _collect_role_errors(role_conns, disabled_roles=disabled_roles, **missing)
+    role_errors, unusable_roles = _collect_role_errors(
+        role_conns, disabled_roles=disabled_roles, saved_role_conns=loaded.role_connections, **missing
+    )
     fallback_errors = _collect_fallback_errors(fallback, **missing)
     block = settings_block_reason(
         loaded, corrupt_backup=saved.corrupt_backup,
@@ -1184,8 +1244,8 @@ def attach_saved_connections(saved: SavedLLM, **args: Any) -> ConfigSnapshot:
     snap = build_config_snapshot(**{
         **args,
         "connections": [*(connections if isinstance(connections, (list, tuple)) else ()), *extra],
-        "role_connections": role_conns or args.get("role_connections"),
-        "role_models": merged["role_models"] or args.get("role_models"),
+        "role_connections": role_conns,
+        "role_models": merged["role_models"],
         "fallback": fallback or args.get("fallback"),
         "disabled_roles": disabled_roles,
         "role_params": {k: v.to_dict() for k, v in merged["role_params"].items()},
@@ -1334,7 +1394,43 @@ def resolve_llm_config(
         if item["id"] not in operator_ids and not (item["id"] == "default" and not item.get("enabled", True))
     }
 
-    # 2.5. 役割設定（要求/CLI > YAML > 保存）と agent/recon の既存レガシー上書きを合流する。
+    # 2.5. 役割設定（要求/CLI > env > YAML > 保存）と agent/recon の既存レガシー上書きを合流する。
+    yaml_conns = raw_cfg.get("connections") if "connections" in raw_cfg else raw_cfg.get("llm_connections")
+    yaml_def_explicit = (
+        use_saved_def is None and req_prov is None
+        and isinstance(yaml_conns, (list, tuple))
+        and any(isinstance(c, Mapping) and str(c.get("id") or "").strip() == "default" for c in yaml_conns)
+    )
+    eff_prov_src = "yaml" if (yaml_def_explicit and prov_src == "default") else prov_src
+    ceiling_rank = max(_LAYER_RANK.get(eff_prov_src, 0), _LAYER_RANK.get(base_src, 0), _LAYER_RANK.get(model_src, 0))
+
+    legacy_ov: dict[str, Any] = {}
+    legacy_ov_src: dict[str, str] = {}
+    for lk in ("agent_model", "agent_ollama_url", "hybrid_llm", "hybrid_model", "hybrid_ollama_url"):
+        val, src = _pick_first(((request_source, req.get(lk)), ("yaml", raw_cfg.get(lk))), "")
+        if val:
+            legacy_ov[lk] = val
+            legacy_ov_src[lk] = src
+    if legacy_ov.get("hybrid_llm") == llm_endpoint.OPENAI_COMPATIBLE:
+        hb, hb_src = _pick_first((
+            (request_source, req.get("openai_base_url") or req.get("llm_base_url")),
+            ("yaml", raw_cfg.get("openai_base_url")),
+            ("env", env_openai),
+        ), "")
+        if hb:
+            legacy_ov["openai_base_url"] = hb
+            legacy_ov_src["hybrid_openai_base_url"] = hb_src
+
+    role_ceilings: dict[str, int] = {}
+    if recon_ranks := [_LAYER_RANK.get(legacy_ov_src[k], 0)
+                       for k in ("hybrid_llm", "hybrid_model", "hybrid_ollama_url", "hybrid_openai_base_url")
+                       if k in legacy_ov_src]:
+        role_ceilings["recon"] = max(recon_ranks)
+    if agent_ranks := [_LAYER_RANK.get(legacy_ov_src[k], 0)
+                       for k in ("agent_model", "agent_ollama_url")
+                       if k in legacy_ov_src]:
+        role_ceilings["agent"] = max(agent_ranks)
+
     saved_fb = {
         "fallback_connections": loaded.fallback_connections,
         "role_fallbacks": loaded.role_fallbacks,
@@ -1359,25 +1455,14 @@ def resolve_llm_config(
         yaml_fb=yaml_fb,
         saved_fb=saved_fb or None,
         request_source=request_source,
+        ceiling_rank=ceiling_rank,
+        role_ceilings=role_ceilings,
     )
-    legacy_ov: dict[str, Any] = {}
-    legacy_ov_src: dict[str, str] = {}
-    for lk in ("agent_model", "agent_ollama_url", "hybrid_llm", "hybrid_model", "hybrid_ollama_url"):
-        val, src = _pick_first(((request_source, req.get(lk)), ("yaml", raw_cfg.get(lk))), "")
-        if val:
-            legacy_ov[lk] = val
-            legacy_ov_src[lk] = src
-    if legacy_ov.get("hybrid_llm") == llm_endpoint.OPENAI_COMPATIBLE:
-        hb, hb_src = _pick_first((
-            (request_source, req.get("openai_base_url") or req.get("llm_base_url")),
-            ("yaml", raw_cfg.get("openai_base_url")),
-            ("env", env_openai),
-        ), "")
-        if hb:
-            legacy_ov["openai_base_url"] = hb
-            legacy_ov_src["hybrid_openai_base_url"] = hb_src
 
-    base_kw: dict[str, Any] = {}
+    base_kw: dict[str, Any] = {
+        "role_connections": merged_roles["role_connections"],
+        "role_models": merged_roles["role_models"],
+    }
     if req_prov is not None or use_saved_def is not None:
         base_kw["provider"] = str(provider)
     if canon == "openai" and (base_src in (request_source, "saved")):
@@ -1386,10 +1471,6 @@ def resolve_llm_config(
         base_kw["ollama_url"] = str(base_url)
     if model_key and (req_model or model_src == "saved"):
         base_kw[model_key] = str(eff_model)
-    if merged_roles["role_connections"]:
-        base_kw["role_connections"] = merged_roles["role_connections"]
-    if merged_roles["role_models"]:
-        base_kw["role_models"] = merged_roles["role_models"]
     if merged_roles["disabled_roles"]:
         base_kw["disabled_roles"] = merged_roles["disabled_roles"]
     if merged_roles["role_params"]:
@@ -1399,7 +1480,6 @@ def resolve_llm_config(
     if legacy_ov:
         base_kw["legacy_role_overrides"] = legacy_ov
 
-    yaml_conns = raw_cfg.get("connections") if "connections" in raw_cfg else raw_cfg.get("llm_connections")
     if active_saved:
         combined_raw = list(yaml_conns) if isinstance(yaml_conns, (list, tuple)) else []
         for item in active_saved.values():
@@ -1456,13 +1536,15 @@ def resolve_llm_config(
     unreadable_ids = {str(e.get("id") or "").strip() for e in loaded.errors if e.get("id")}
     enabled_ids = {c.id for c in merged_conns if c.enabled}
     missing = dict(enabled_ids=enabled_ids, saved_by_id=saved_by_id,
-                   unreadable_ids=unreadable_ids, lost=corrupt_backup or loaded.broken)
+                   unreadable_ids=unreadable_ids, lost=corrupt_backup or loaded.broken,
+                   saved_revisions=loaded.revisions)
     disabled_roles = merged_roles["disabled_roles"]
     dis_src_map = dict(merged_roles["disabled_role_sources"])
     rc_src_map = merged_roles["role_connection_sources"]
     rm_src_map = merged_roles["role_model_sources"]
     role_errors, unusable_role_map = _collect_role_errors(
-        merged_roles["role_connections"], disabled_roles=disabled_roles, **missing
+        merged_roles["role_connections"], disabled_roles=disabled_roles,
+        saved_role_conns=loaded.role_connections, **missing
     )
     fallback_errors = _collect_fallback_errors(merged_roles["fallback"] or raw_cfg, **missing)
 
@@ -1685,6 +1767,7 @@ def resolve_request_connection(
     corrupt_backup: bool = False,
     environ: Mapping[str, str] | None = None,
     mode: str = "scan",
+    request_source: str = "request",
 ) -> ResolvedRequestLLM:
     """検査要求（scan/hybrid/agent）と ``/llm/test``・``/llm/models`` の共有接続解決器。
 
@@ -1825,7 +1908,10 @@ def resolve_request_connection(
          ("ollama_model", "ollama_model"), ("openai_model", "openai_model"), ("claude_model", "claude_model"), ("gemini_model", "gemini_model"))
     )
     req_map = {dst: restored[src] for src, dst in mode_keys if restored.get(src) not in (None, "")}
-    snap = resolve_llm_config(yaml_cfg, env, saved_raw, request=req_map or None, corrupt_backup=corrupt_backup)
+    snap = resolve_llm_config(
+        yaml_cfg, env, saved_raw, request=req_map or None,
+        request_source=request_source, corrupt_backup=corrupt_backup,
+    )
     role_name = "agent" if mode == "agent" else ("recon" if mode == "hybrid" else "")
     has_saved = any(c.saved for c in snap.connections)
     store = llm_gate.RuntimeSecretStore.snapshot_from_saved(loaded.connections) if (has_saved and loaded.connections) else None
@@ -1834,7 +1920,19 @@ def resolve_request_connection(
         role_conn = snap.get_connection(eff_role.connection_id) if eff_role.connection_id else None
         role_disabled = snap.is_role_disabled(role_name)
         rerr = snap.role_error(role_name)
-        use_conn = role_conn if (role_conn is not None and (snap.has_role_override(role_name) or role_conn.saved)) else None
+        has_mode_req = (
+            any(restored.get(k) not in (None, "") for k in ("hybrid_llm", "hybrid_model", "hybrid_ollama_url"))
+            if mode == "hybrid" else
+            any(restored.get(k) not in (None, "") for k in ("llm", "agent_model", "agent_ollama_url", "openai_base_url"))
+        )
+        use_conn = (
+            role_conn
+            if (role_conn is not None
+                and role_conn.provider == eff_role.provider
+                and (snap.has_role_override(role_name)
+                     or (role_conn.saved and not has_mode_req)))
+            else None
+        )
         if use_conn is not None:
             res = _resolved_from_conn(
                 replace(use_conn, model=eff_role.model or use_conn.model),

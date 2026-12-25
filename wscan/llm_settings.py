@@ -530,7 +530,8 @@ def validate_saved_roles_config(
     def _pick(key: str, default: Any):
         return payload[key] if key in payload else prev.get(key, default)
 
-    # role_connections
+    # role_connections（今回の要求で変えていない壊れた参照は他項目の保存を拒まず残す）
+    prev_rc = prev.get("role_connections") if isinstance(prev.get("role_connections"), Mapping) else {}
     raw_rc = _pick("role_connections", {})
     if raw_rc is None:
         raw_rc = {}
@@ -543,7 +544,8 @@ def validate_saved_roles_config(
             continue
         cid = validate_connection_id(cid_raw)
         if enforce_existing_conns and enabled_ids is not None and cid not in enabled_ids:
-            raise ValidationError(f"role_connections.{rk} に指定した接続は存在しないか無効です。")
+            if prev_rc.get(rk) != cid:
+                raise ValidationError(f"role_connections.{rk} に指定した接続は存在しないか無効です。")
         role_connections[rk] = cid
 
     # models
@@ -598,23 +600,28 @@ def validate_saved_roles_config(
             params[rk] = cleaned
 
     # fallback_connections
-    def _validate_id_list(val: Any, label: str) -> list[str]:
+    def _validate_id_list(val: Any, label: str, prev_ids: Any = ()) -> list[str]:
         if val is None:
             return []
         if not isinstance(val, (list, tuple)):
             raise ValidationError(f"{label} は配列で指定してください。")
+        prev_set = {x for x in prev_ids if isinstance(x, str)} if isinstance(prev_ids, (list, tuple)) else set()
         out: list[str] = []
         for item in val:
             cid = validate_connection_id(item)
             if enforce_existing_conns and enabled_ids is not None and cid not in enabled_ids:
-                raise ValidationError(f"{label} に指定した接続は存在しないか無効です。")
+                if cid not in prev_set:
+                    raise ValidationError(f"{label} に指定した接続は存在しないか無効です。")
             if cid not in out:
                 out.append(cid)
         return out
 
-    fallback_connections = _validate_id_list(_pick("fallback_connections", []), "fallback_connections")
+    fallback_connections = _validate_id_list(
+        _pick("fallback_connections", []), "fallback_connections", prev.get("fallback_connections", ()),
+    )
 
     # role_fallbacks
+    prev_rf = prev.get("role_fallbacks") if isinstance(prev.get("role_fallbacks"), Mapping) else {}
     raw_rf = _pick("role_fallbacks", {})
     if raw_rf is None:
         raw_rf = {}
@@ -625,7 +632,7 @@ def validate_saved_roles_config(
         rk = _validate_role_name(rk_raw, "role_fallbacks のキー")
         if cids_raw is None:
             continue
-        role_fallbacks[rk] = _validate_id_list(cids_raw, f"role_fallbacks.{rk}")
+        role_fallbacks[rk] = _validate_id_list(cids_raw, f"role_fallbacks.{rk}", prev_rf.get(rk, ()))
 
     # on_llm_exhausted
     raw_ex = _pick("on_llm_exhausted", None)

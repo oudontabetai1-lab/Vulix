@@ -657,6 +657,31 @@ def llm_settings_router(server) -> APIRouter:
             {"llm_external_fallback": old_ext},
             confirm,
         )
+        enabled_now = {cid for cid, c in eff_conns.items() if c.get("enabled", True)}
+        for role, cid in sorted((preview.get("role_connections") or {}).items()):
+            if cid not in enabled_now:
+                warnings.append({
+                    "key": "role_connection_missing",
+                    "role": role,
+                    "connection_id": cid,
+                    "reason": f"役割 '{role}' が参照する接続 '{cid}' は存在しないか無効です（この役割は実行されません）。",
+                })
+        for cid in preview.get("fallback_connections") or ():
+            if cid not in enabled_now:
+                warnings.append({
+                    "key": "fallback_connection_missing",
+                    "connection_id": cid,
+                    "reason": f"fallback_connections に含まれる接続 '{cid}' は存在しないか無効です。",
+                })
+        for role, cids in sorted((preview.get("role_fallbacks") or {}).items()):
+            for cid in cids:
+                if cid not in enabled_now:
+                    warnings.append({
+                        "key": "fallback_connection_missing",
+                        "role": role,
+                        "connection_id": cid,
+                        "reason": f"role_fallbacks.{role} に含まれる接続 '{cid}' は存在しないか無効です。",
+                    })
         cpath = server._settings_path().with_name(llm_cache.CACHE_FILENAME)
         for role, pdict in (preview.get("params") or {}).items():
             if not pdict.get("reasoning_effort"):

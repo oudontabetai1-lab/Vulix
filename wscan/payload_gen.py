@@ -455,14 +455,7 @@ class PayloadGenerator:
         self.llm_stream_timeout_seconds = _norm_timeout(llm_stream_timeout_seconds, 90.0)
         self.default_payloads = default_payloads or {}
         self.prompt_templates = prompt_templates or {}
-        self.role_models = {
-            **dict(self.config_snapshot.role_models),
-            **{
-                str(k): str(v).strip()
-                for k, v in (role_models or {}).items()
-                if str(v).strip()
-            },
-        }
+        self.role_models = dict(self.config_snapshot.role_models)
         self.enable_web_browsing = enable_web_browsing
         self._clients = llm_gate.ClientRegistry()  # SDK クライアント
         self._llm_available: Optional[bool] = None
