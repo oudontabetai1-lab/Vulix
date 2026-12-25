@@ -527,7 +527,8 @@ def scope(urls: dict | None = None, *, restored=frozenset(), secret_values=()):
     入れ子にすると外側の規則も効く。例外で抜けても解除する。
     """
     parent = _SESSION.get()
-    inputs = (parent.inputs if parent else ()) + (((urls or {}), frozenset(restored)),)
+    has_urls = bool(urls or restored)
+    inputs = ((parent.inputs if parent else ()) + (((urls or {}), frozenset(restored)),)) if (has_urls or not parent) else parent.inputs
     values = (parent.values if parent else ()) + tuple(secret_values or ())
     session = _Session(
         **_build(inputs, values),
@@ -558,11 +559,16 @@ def scope(urls: dict | None = None, *, restored=frozenset(), secret_values=()):
         current = _SESSION.get()
         _SESSION.reset(token)
         if parent:
-            # 内側で登録した URL は、外側の範囲（1 コマンド・1 スキャン）が終わるまで効かせる。
-            # 秘密値（values_scope で一時登録した分）は内側を抜けるときに外す。
-            parent_values = parent.values
-            if current.inputs != parent.inputs:
-                vars(parent).update(_build(current.inputs, parent_values))
+            # 親オブジェクトは並行する別タスクと共有され得るため in-place 書き換えしない。
+            if not secret_values:
+                # 従来の入れ子 scope: 内側で登録した URL をこのタスクの外側範囲へ引き継ぐ。
+                _SESSION.set(current)
+            elif current.inputs != parent.inputs:
+                # values_scope 内で追加された URL だけを引き継ぎ、一時秘密値は落とす。
+                _SESSION.set(_Session(
+                    **_build(current.inputs, parent.values),
+                    dirs=parent.dirs, tags=parent.tags, nonce=parent.nonce, started=parent.started,
+                ))
 
 
 @contextlib.contextmanager

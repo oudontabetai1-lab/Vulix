@@ -54,16 +54,31 @@ def _norm_url(url: str) -> str:
     return (origin + (urlsplit(url).path or "").rstrip("/")) if origin else url
 
 
-def _llm_section(settings: dict) -> tuple[list[Any], dict[str, int]]:
+def _llm_section(settings: dict) -> tuple[dict, list[Any], dict[str, int]]:
+    """``settings["llm"]`` を壊さずに取り出す。未知の上位キーを保ち、保てない破損形は 409 で拒否。"""
     raw = settings.get("llm")
+    if raw is None:
+        return {}, [], {}
     if not isinstance(raw, dict):
-        return [], {}
-    return (list(raw["connections"]) if isinstance(raw.get("connections"), list) else [],
-            dict(raw["revisions"]) if isinstance(raw.get("revisions"), dict) else {})
+        raise _ApiError("保存された llm 設定が壊れているため変更できません。不要な壊れ設定を削除してからやり直してください。", 409)
+    raw_conns = raw.get("connections", [])
+    if not isinstance(raw_conns, list):
+        raise _ApiError("保存された llm.connections が配列ではないため変更できません。壊れた設定を削除してからやり直してください。", 409)
+    raw_revs = raw.get("revisions", {})
+    if not isinstance(raw_revs, dict):
+        raise _ApiError("保存された llm.revisions がオブジェクトではないため変更できません。壊れた設定を削除してからやり直してください。", 409)
+    return dict(raw), list(raw_conns), dict(raw_revs)
 
 
 def _raw_index(raw_conns: list[Any], conn_id: str) -> int:
     return next((i for i, x in enumerate(raw_conns) if isinstance(x, dict) and x.get("id") == conn_id), -1)
+
+
+def _target_index(cur: rules.LoadedSavedLLM, raw_conns: list[Any], conn_id: str, *, allow_unreadable: bool = False) -> int:
+    """読める行があればその正確な index、無くて allow_unreadable のときだけ読めない行の index。"""
+    if conn_id in cur.valid_indices:
+        return cur.valid_indices[conn_id]
+    return _raw_index(raw_conns, conn_id) if allow_unreadable else -1
 
 
 async def _json_obj(request: Request, *, optional: bool = False) -> dict:
@@ -139,7 +154,7 @@ def llm_settings_router(server) -> APIRouter:
 
     def _insert(cid: str, payload: dict, op_by_id: dict):
         def mutate(settings: dict) -> dict:
-            raw_conns, revs = _llm_section(settings)
+            llm_obj, raw_conns, revs = _llm_section(settings)
             cur = rules.load_saved_llm(settings.get("llm"))
             if cid in op_by_id or any(c["id"] == cid for c in cur.connections) or _raw_index(raw_conns, cid) >= 0:
                 raise _ApiError("同じ ID の接続が既に存在します。", 409)
@@ -149,16 +164,17 @@ def llm_settings_router(server) -> APIRouter:
             created = rules.build_saved_connection(payload, high_water_revision=hw)
             raw_conns.append(created)
             revs[cid] = created["revision"]
-            settings["llm"] = {"connections": raw_conns, "revisions": revs}
+            llm_obj["connections"], llm_obj["revisions"] = raw_conns, revs
+            settings["llm"] = llm_obj
             return created
         return mutate
 
     def _mutate_existing(conn_id: str, req_rev: int, transform, *, allow_unreadable: bool = False):
         def mutate(settings: dict):
-            raw_conns, revs = _llm_section(settings)
+            llm_obj, raw_conns, revs = _llm_section(settings)
             cur = rules.load_saved_llm(settings.get("llm"))
             entry = next((c for c in cur.connections if c["id"] == conn_id), None)
-            idx = _raw_index(raw_conns, conn_id)
+            idx = _target_index(cur, raw_conns, conn_id, allow_unreadable=allow_unreadable)
             if idx < 0 or (entry is None and not allow_unreadable):
                 raise _ApiError("接続が見つかりません。", 404)
             exp = entry["revision"] if entry else 0
@@ -166,7 +182,8 @@ def llm_settings_router(server) -> APIRouter:
                 raise _ApiError(_STALE, 409)
             hw = max(int(revs.get(conn_id, 0) or 0), int(cur.revisions.get(conn_id, 0) or 0), exp)
             result = transform(raw_conns, idx, entry, hw, revs)
-            settings["llm"] = {"connections": raw_conns, "revisions": revs}
+            llm_obj["connections"], llm_obj["revisions"] = raw_conns, revs
+            settings["llm"] = llm_obj
             return result
         return mutate
 
@@ -373,7 +390,9 @@ def llm_settings_router(server) -> APIRouter:
                 return _err(_STALE, 409)
 
             def transform(raw_conns, idx, entry, hw, revs):
-                upd = {**entry, "api_key": "", "api_key_destination": rules.canonical_origin(entry["base_url"]) if entry.get("headers") else ""}
+                # 残るヘッダがある場合は保存済み api_key_destination を維持し、base_url へ付け替えない。
+                kept_dest = entry.get("api_key_destination", "") if entry.get("headers") else ""
+                upd = {**entry, "api_key": "", "api_key_destination": kept_dest}
                 if entry.get("api_key") or upd["api_key_destination"] != entry.get("api_key_destination"):
                     upd["revision"] = hw + 1
                 raw_conns[idx], revs[conn_id] = upd, max(hw, upd["revision"])
@@ -385,5 +404,38 @@ def llm_settings_router(server) -> APIRouter:
             server._audit("llm_connection_secret_delete", server._client_ip(request), f"id={conn_id}")
             shadow = op_by_id[conn_id]["source"] if conn_id in op_by_id else ""
             return JSONResponse({"status": "ok", "connection": rules.public_connection_dict(updated, shadowed_by=shadow)})
+
+    @router.delete("/unreadable")
+    async def cleanup_unreadable(request: Request):
+        """読めない llm 設定（id 欠落・重複・破損トップレベル）だけを片付け、有効接続と他設定を残す。"""
+        if refused := not_serve():
+            return refused
+
+        def mutate(settings: dict) -> int:
+            raw = settings.get("llm")
+            if raw is None:
+                return 0
+            if not isinstance(raw, dict):
+                settings.pop("llm", None)
+                return 1
+            cur = rules.load_saved_llm(raw)
+            kept_indices = set(cur.valid_indices.values())
+            raw_conns = raw.get("connections") if isinstance(raw.get("connections"), list) else []
+            removed = len(raw_conns) - len(kept_indices) + (0 if isinstance(raw.get("connections", []), list) else 1)
+            removed += sum(1 for k in raw if k not in rules.STORED_TOP_KEYS)
+            kept_conns = [raw_conns[i] for i in sorted(kept_indices)]
+            clean_revs = dict(cur.revisions)
+            if isinstance(raw.get("revisions"), dict):
+                removed += sum(1 for k in raw["revisions"] if k not in clean_revs)
+            elif "revisions" in raw:
+                removed += 1
+            settings["llm"] = {"connections": kept_conns, "revisions": clean_revs}
+            return removed
+
+        removed, failed = _apply(server, mutate, "破損設定の整理に失敗しました。")
+        if failed is not None:
+            return failed
+        server._audit("llm_connection_delete", server._client_ip(request), "id=_unreadable")
+        return JSONResponse({"status": "ok", "removed": removed, "usable": True})
 
     return router

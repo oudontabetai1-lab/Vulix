@@ -686,6 +686,7 @@ def resolve_llm_config(
 ) -> ConfigSnapshot:
     """要求/CLI > env > YAML > 保存 > 内蔵 の順で LLM 設定を解決する（純粋・秘密なし）。
 
+    provider・base_url・model・接続 id・キーの出所は 1 つの接続からまとめて取る（別接続の値を混ぜない）。
     保存値が読めない・不正な場合は ``usable=False`` と理由を返す（他接続は落とさない）。
     保存値が空なら ``to_public_dict()`` は従来の ``build_config_snapshot`` と 1 バイトも変わらない。
     """
@@ -697,55 +698,56 @@ def resolve_llm_config(
     loaded = llm_settings.load_saved_llm(saved)
     unusable = tuple(_sanitize_public_warning(e.get("reason", "")) for e in loaded.errors if e.get("reason"))
 
-    yaml_raw = raw_cfg.get("connections") if "connections" in raw_cfg else raw_cfg.get("llm_connections")
-    operator_ids: dict[str, str] = {
-        str(c.get("id") or "").strip(): "yaml"
-        for c in (yaml_raw if isinstance(yaml_raw, (list, tuple)) else ())
-        if isinstance(c, Mapping) and str(c.get("id") or "").strip()
-    }
+    # 一覧 API と同じ関数で「運用者が所有する接続 ID」を確定する。
+    operator_ids = llm_settings.operator_connection_owners(raw_cfg, env, req, request_source=request_source)
     env_openai = (env.get(llm_endpoint.ENV_BASE_URL) or env.get("OPENAI_BASE_URL") or "").strip()
     env_anthropic = (env.get("ANTHROPIC_BASE_URL") or "").strip()
-    if env_openai or env_anthropic:
-        operator_ids["default"] = "env"
 
     saved_by_id = {c["id"]: c for c in loaded.connections}
     saved_def = saved_by_id.get("default")
     use_saved_def = saved_def if (saved_def and saved_def.get("enabled", True) and "default" not in operator_ids) else None
 
+    # 1. default 接続を 1 つの接続として一貫解決する（保存 default と運用者項目を混ぜない）
     req_prov = req.get("provider") if req.get("provider") is not None else req.get("llm")
     cfg_prov = raw_cfg.get("provider") if raw_cfg.get("provider") is not None else raw_cfg.get("llm_provider")
-    provider, prov_src = _pick_first((
-        (request_source, req_prov), ("yaml", cfg_prov or None), ("saved", use_saved_def["provider"] if use_saved_def else None),
-    ), "ollama")
-    canon = llm_endpoint.canonical_provider(str(provider))
-    saved_same_prov = use_saved_def if (use_saved_def and llm_endpoint.canonical_provider(use_saved_def["provider"]) == canon) else None
-
-    req_base = req.get("openai_base_url") or req.get("llm_base_url") or req.get("base_url")
-    if canon == "openai":
-        base_url, base_src = _pick_first((
-            (request_source, req_base), ("env", env_openai if str(provider) == llm_endpoint.OPENAI_COMPATIBLE else ""),
-            ("yaml", raw_cfg.get("openai_base_url")), ("saved", saved_same_prov["base_url"] if saved_same_prov else None),
-        ), llm_endpoint.DEFAULT_OPENAI_BASE)
-    elif canon == "ollama":
-        base_url, base_src = _pick_first((
-            (request_source, req.get("ollama_url") or req.get("base_url")), ("yaml", raw_cfg.get("ollama_url")),
-            ("saved", saved_same_prov["base_url"] if saved_same_prov else None),
-        ), DEFAULT_OLLAMA_URL)
-    elif canon == "claude":
-        base_url, base_src = _pick_first((
-            ("env", env_anthropic), ("saved", saved_same_prov["base_url"] if saved_same_prov else None),
-        ), "https://api.anthropic.com")
+    if use_saved_def is not None:
+        provider, prov_src = use_saved_def["provider"], "saved"
+        canon = llm_endpoint.canonical_provider(provider)
+        base_url, base_src = use_saved_def["base_url"], "saved"
+        model_key = f"{canon}_model" if canon in ("ollama", "openai", "gemini", "claude") else ""
+        req_model = req.get("model") or (req.get(model_key) if model_key else None)
+        eff_model, model_src = _pick_first((
+            (request_source, req_model), ("saved", use_saved_def["model"]),
+        ), DEFAULT_MODELS.get(canon, ""))
     else:
-        base_url, base_src = _pick_first((("saved", saved_same_prov["base_url"] if saved_same_prov else None),), "")
+        provider, prov_src = _pick_first((
+            (request_source, req_prov),
+            ("env", "openai_compatible" if env_openai else ("claude" if env_anthropic else None)),
+            ("yaml", cfg_prov or None),
+        ), "ollama")
+        canon = llm_endpoint.canonical_provider(str(provider))
+        req_base = req.get("openai_base_url") or req.get("llm_base_url") or req.get("base_url")
+        if canon == "openai":
+            base_url, base_src = _pick_first((
+                (request_source, req_base), ("env", env_openai if str(provider) == llm_endpoint.OPENAI_COMPATIBLE else ""),
+                ("yaml", raw_cfg.get("openai_base_url")),
+            ), llm_endpoint.DEFAULT_OPENAI_BASE)
+        elif canon == "ollama":
+            base_url, base_src = _pick_first((
+                (request_source, req.get("ollama_url") or req.get("base_url")), ("yaml", raw_cfg.get("ollama_url")),
+            ), DEFAULT_OLLAMA_URL)
+        elif canon == "claude":
+            base_url, base_src = _pick_first((("env", env_anthropic),), "https://api.anthropic.com")
+        else:
+            base_url, base_src = "", "default"
+        model_key = f"{canon}_model" if canon in ("ollama", "openai", "gemini", "claude") else ""
+        req_model = req.get("model") or (req.get(model_key) if model_key else None)
+        eff_model, model_src = _pick_first((
+            (request_source, req_model),
+            ("env", (env.get(llm_endpoint.ENV_MODEL) or "").strip() if str(provider) == llm_endpoint.OPENAI_COMPATIBLE else ""),
+            ("yaml", raw_cfg.get(model_key) if model_key else None),
+        ), DEFAULT_MODELS.get(canon, ""))
 
-    model_key = f"{canon}_model" if canon in ("ollama", "openai", "gemini", "claude") else ""
-    req_model = req.get("model") or (req.get(model_key) if model_key else None)
-    eff_model, model_src = _pick_first((
-        (request_source, req_model),
-        ("env", (env.get(llm_endpoint.ENV_MODEL) or "").strip() if str(provider) == llm_endpoint.OPENAI_COMPATIBLE else ""),
-        ("yaml", raw_cfg.get(model_key) if model_key else None),
-        ("saved", use_saved_def["model"] if use_saved_def else None),
-    ), DEFAULT_MODELS.get(canon, ""))
     _, policy_src = _pick_first((
         ("env", (env.get("WSCAN_LLM_SEND_POLICY") or "").strip()),
         (request_source, req.get("llm_send_policy") or req.get("send_policy")),
@@ -762,65 +764,78 @@ def resolve_llm_config(
         ("saved", use_saved_def["max_retries"] if use_saved_def else None),
     ), 2)
 
+    # 2. 非シャドウの保存接続を含めて build_config_snapshot を構築し、YAML の role_connections /
+    #    fallback_connections が保存接続 id を指す場合も黙って default へ落とさない。
+    shadowed = tuple((item["id"], operator_ids[item["id"]]) for item in loaded.connections if item["id"] in operator_ids)
+    active_saved = {item["id"]: item for item in loaded.connections if item["id"] not in operator_ids}
+
     base_kw: dict[str, Any] = {}
-    if req_prov is not None or (cfg_prov is None and use_saved_def):
+    if req_prov is not None or use_saved_def is not None or (cfg_prov is None and operator_ids.get("default") == "env"):
         base_kw["provider"] = str(provider)
-    if canon == "openai" and (req_base or (base_src == "saved" and base_url)):
+    if canon == "openai" and (base_src in (request_source, "saved")):
         base_kw["openai_base_url"] = str(base_url)
-    elif canon == "ollama" and (req.get("ollama_url") or req.get("base_url") or (base_src == "saved" and base_url)):
+    elif canon == "ollama" and (base_src in (request_source, "saved")):
         base_kw["ollama_url"] = str(base_url)
     if model_key and (req_model or model_src in ("env", "saved")):
         base_kw[model_key] = str(eff_model)
+
+    yaml_conns = raw_cfg.get("connections") if "connections" in raw_cfg else raw_cfg.get("llm_connections")
+    if active_saved:
+        combined_raw = list(yaml_conns) if isinstance(yaml_conns, (list, tuple)) else []
+        for item in active_saved.values():
+            item_canon = llm_endpoint.canonical_provider(item["provider"])
+            combined_raw.append({
+                "id": item["id"], "provider": item["provider"],
+                "base_url": "" if item_canon in ("claude", "gemini") else item["base_url"],
+                "model": eff_model if (item["id"] == "default" and model_src == request_source) else item["model"],
+                "enabled": bool(item["enabled"]),
+            })
+        base_kw["connections"] = combined_raw
     snap = build_config_snapshot(raw_cfg, **base_kw)
 
-    shadowed: list[tuple[str, str]] = []
     field_sources: dict[str, str] = {
         "provider": prov_src, "base_url": base_src, "model": model_src,
         "send_policy": policy_src, "timeout": timeout_src, "max_retries": retries_src,
     }
     merged_conns: list[LLMConnection] = []
-    present_ids: set[str] = set()
     for conn in snap.connections:
-        conn_src = operator_ids.get(conn.id, "env" if conn.base_url_from_env else ("default" if conn.implicit else "yaml"))
-        if conn.implicit and conn.id == "default" and use_saved_def:
-            continue
-        merged_conns.append(LLMConnection(
-            id=conn.id, provider=conn.provider, raw_provider=conn.raw_provider, base_url=conn.base_url,
-            model=conn.model, api_key_env=conn.api_key_env, enabled=conn.enabled,
-            base_url_from_env=conn.base_url_from_env, explicit_api_key_env=conn.explicit_api_key_env,
-            implicit=conn.implicit, source=conn_src,
-        ))
-        present_ids.add(conn.id)
-        field_sources[f"connection:{conn.id}"] = conn_src
+        if conn.id in active_saved:
+            item = active_saved[conn.id]
+            merged_conns.append(LLMConnection(
+                id=conn.id, provider=llm_endpoint.canonical_provider(item["provider"]), raw_provider=item["provider"],
+                base_url=item["base_url"], model=conn.model, api_key_env="", enabled=bool(item["enabled"]),
+                source="saved", revision=int(item["revision"]), saved=True, name=item["name"],
+                auth_type=item["auth"]["type"], auth_header=item["auth"]["header"],
+                header_names=tuple(sorted(item["headers"])), api_key_set=bool(item["api_key"]),
+                api_key_destination=item["api_key_destination"], allowed_ops=tuple(item["allow"]),
+                allow_private=bool(item["allow_private"]), tls_verify=bool(item["tls_verify"]),
+                timeout=item["timeout"], max_retries=item["max_retries"],
+                max_output=item["max_output"], concurrency=item["concurrency"],
+            ))
+            field_sources[f"connection:{conn.id}"] = "saved"
+        else:
+            conn_src = operator_ids.get(conn.id, "env" if conn.base_url_from_env else ("default" if conn.implicit else "yaml"))
+            merged_conns.append(LLMConnection(
+                id=conn.id, provider=conn.provider, raw_provider=conn.raw_provider, base_url=conn.base_url,
+                model=conn.model, api_key_env=conn.api_key_env, enabled=conn.enabled,
+                base_url_from_env=conn.base_url_from_env, explicit_api_key_env=conn.explicit_api_key_env,
+                implicit=conn.implicit, source=conn_src,
+            ))
+            field_sources[f"connection:{conn.id}"] = conn_src
 
-    for item in loaded.connections:
-        cid = item["id"]
-        if cid in operator_ids:
-            shadowed.append((cid, operator_ids[cid]))
-            continue
-        if cid in present_ids:
-            continue
-        saved_conn = LLMConnection(
-            id=cid, provider=llm_endpoint.canonical_provider(item["provider"]), raw_provider=item["provider"],
-            base_url=item["base_url"], model=item["model"], api_key_env="", enabled=bool(item["enabled"]),
-            source="saved", revision=int(item["revision"]), saved=True, name=item["name"],
-            auth_type=item["auth"]["type"], auth_header=item["auth"]["header"],
-            header_names=tuple(sorted(item["headers"])), api_key_set=bool(item["api_key"]),
-            api_key_destination=item["api_key_destination"], allowed_ops=tuple(item["allow"]),
-            allow_private=bool(item["allow_private"]), tls_verify=bool(item["tls_verify"]),
-            timeout=item["timeout"], max_retries=item["max_retries"],
-            max_output=item["max_output"], concurrency=item["concurrency"],
-        )
-        merged_conns.insert(0, saved_conn) if cid == "default" else merged_conns.append(saved_conn)
-        present_ids.add(cid)
-        field_sources[f"connection:{cid}"] = "saved"
-
+    conn_by_id = {c.id: c for c in merged_conns}
     roles_with_sources = tuple((role_name, EffectiveLLM(
-        provider=eff.provider, base_url=eff.base_url, model=eff.model,
-        api_key_env="" if (saved_by_id.get(eff.connection_id) and eff.connection_id not in operator_ids) else eff.api_key_env,
+        provider=eff.provider,
+        base_url=conn_by_id[eff.connection_id].base_url if (eff.connection_id in conn_by_id and conn_by_id[eff.connection_id].saved) else eff.base_url,
+        model=eff.model,
+        api_key_env="" if (conn_by_id.get(eff.connection_id) and conn_by_id[eff.connection_id].saved) else eff.api_key_env,
         connection_id=eff.connection_id, source=eff.source,
-        field_sources=(("connection", field_sources.get(f"connection:{eff.connection_id}", eff.source)),
-                       ("provider", prov_src), ("base_url", base_src), ("model", model_src)),
+        field_sources=(
+            ("connection", field_sources.get(f"connection:{eff.connection_id}", eff.source)),
+            ("provider", "saved" if (conn_by_id.get(eff.connection_id) and conn_by_id[eff.connection_id].saved) else prov_src),
+            ("base_url", "saved" if (conn_by_id.get(eff.connection_id) and conn_by_id[eff.connection_id].saved) else base_src),
+            ("model", model_src if eff.connection_id == "default" else field_sources.get(f"connection:{eff.connection_id}", eff.source)),
+        ),
     )) for role_name, eff in snap.roles)
 
     return ConfigSnapshot(
@@ -829,5 +844,5 @@ def resolve_llm_config(
         is_legacy_default=snap.is_legacy_default, warnings=snap.warnings,
         fallback_connections=snap.fallback_connections, role_fallbacks=snap.role_fallbacks,
         on_llm_exhausted=snap.on_llm_exhausted, field_sources=tuple(sorted(field_sources.items())),
-        usable=loaded.usable, unusable_reasons=unusable, shadowed_connections=tuple(shadowed),
+        usable=loaded.usable, unusable_reasons=unusable, shadowed_connections=shadowed,
     )

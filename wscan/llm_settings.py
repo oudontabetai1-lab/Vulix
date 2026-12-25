@@ -59,6 +59,7 @@ class LoadedSavedLLM:
     revisions: Mapping[str, int]
     errors: tuple[dict[str, Any], ...]
     usable: bool
+    valid_indices: Mapping[str, int] = ()
 
 
 def _normalize_host(host: str) -> str | None:
@@ -132,7 +133,7 @@ def _reject_env_and_unknown_keys(raw: Mapping[str, Any], allowed: frozenset[str]
         if key in ENV_KEY_FIELDS or key.endswith("_env"):
             raise ValidationError("画面で保存する接続では環境変数名（api_key_env 等）を指定できません。")
         if key not in allowed:
-            raise ValidationError(f"受け付けない項目が含まれています: {key}")
+            raise ValidationError("受け付けない項目が含まれています。")
 
 
 def _check_str(value: Any, label: str, *, max_len: int, strip: bool = True) -> str:
@@ -191,7 +192,7 @@ def validate_header_name(raw: Any, *, label: str = "ヘッダ名") -> str:
         raise ValidationError(f"{label} は 1〜{MAX_HEADER_NAME_LEN} 文字の有効な HTTP ヘッダ名で指定してください。")
     low = raw.lower()
     if low in FORBIDDEN_HEADERS or low.startswith("proxy-"):
-        raise ValidationError(f"{label} に禁止ヘッダ（{low}）は指定できません。")
+        raise ValidationError(f"{label} に禁止ヘッダは指定できません。")
     return raw
 
 
@@ -221,7 +222,7 @@ def validate_allow(raw: Any, provider: str) -> list[str]:
     out: list[str] = []
     for op in raw:
         if op not in allowed_set:
-            raise ValidationError(f"allow にこの provider で未対応の操作が含まれています: {op}")
+            raise ValidationError("allow にこの provider で未対応の操作が含まれています。")
         if op not in out:
             out.append(op)
     return out
@@ -249,11 +250,13 @@ def _opt_bool(raw: Any, label: str, default: bool) -> bool:
     return raw
 
 
-def _validate_headers(raw: Any, auth: Mapping[str, str], *, existing: Mapping[str, str] | None = None, origin_changed: bool = False) -> dict[str, str]:
+def _validate_headers(raw: Any, auth: Mapping[str, str], *, existing: Mapping[str, str] | None = None, dest_mismatch: bool = False) -> dict[str, str]:
     if raw is None:
-        if existing and origin_changed:
+        if not existing:
+            return {}
+        if dest_mismatch:
             raise ValidationError("送り先が変わるため、API キーと値のあるヘッダを入れ直してください。")
-        return dict(existing or {})
+        raw = dict(existing)
     if not isinstance(raw, Mapping):
         raise ValidationError("headers はオブジェクトで指定してください。")
     if len(raw) > MAX_HEADERS:
@@ -265,7 +268,7 @@ def _validate_headers(raw: Any, auth: Mapping[str, str], *, existing: Mapping[st
         name = validate_header_name(name_raw, label="headers のキー")
         low = name.lower()
         if low in seen:
-            raise ValidationError(f"headers に大文字小文字だけが異なる重複ヘッダがあります: {low}")
+            raise ValidationError("headers に大文字小文字だけが異なる重複ヘッダがあります。")
         if auth["type"] == "bearer" and low == "authorization":
             raise ValidationError("auth.type が bearer のとき headers に Authorization は指定できません。")
         if auth["type"] == "header" and low == auth["header"].lower():
@@ -273,13 +276,13 @@ def _validate_headers(raw: Any, auth: Mapping[str, str], *, existing: Mapping[st
         seen.add(low)
         if val_raw is None or val_raw == "":
             if low in existing_ci and existing_ci[low] != "":
-                if origin_changed:
+                if dest_mismatch:
                     raise ValidationError("送り先が変わるため、API キーと値のあるヘッダを入れ直してください。")
                 out[name] = existing_ci[low]
                 continue
-            raise ValidationError(f"headers の値（{name}）が空です。")
+            raise ValidationError("headers に空の値が含まれています。")
         if not isinstance(val_raw, str) or any(not c.isprintable() for c in val_raw) or len(val_raw) > MAX_HEADER_VALUE_LEN:
-            raise ValidationError(f"headers の値（{name}）は制御文字・改行を含まない {MAX_HEADER_VALUE_LEN} 文字以内の文字列にしてください。")
+            raise ValidationError(f"headers の値は制御文字・改行を含まない {MAX_HEADER_VALUE_LEN} 文字以内の文字列にしてください。")
         out[name] = val_raw
     return out
 
@@ -290,6 +293,7 @@ def build_saved_connection(
     existing: Mapping[str, Any] | None = None,
     high_water_revision: int = 0,
     path_id: str | None = None,
+    _recheck: bool = True,
 ) -> dict[str, Any]:
     """作成・更新要求を検証し、保存用の辞書を組み立てる。"""
     if not isinstance(payload, Mapping):
@@ -327,13 +331,18 @@ def build_saved_connection(
     max_output = _opt_num(pick("max_output"), "max_output", low=1, high=1_000_000, integer=True)
     concurrency = _opt_num(pick("concurrency"), "concurrency", low=1, high=64, integer=True)
 
-    origin_changed = existing is not None and not same_origin(existing["base_url"], base_url)
+    # 秘密の引き継ぎは「新しい宛先が保存済み api_key_destination と一致する」ときだけ許す。
+    existing_dest = str(existing.get("api_key_destination") or "") if existing is not None else ""
+    dest_mismatch = existing is not None and (
+        not same_origin(existing["base_url"], base_url)
+        or not (bool(existing_dest) and same_origin(existing_dest, base_url))
+    )
     auth_changed = existing is not None and (
         existing["auth"]["type"] != auth["type"] or existing["auth"]["header"].lower() != auth["header"].lower()
     )
     headers = _validate_headers(
         payload.get("headers") if "headers" in payload else None, auth,
-        existing=existing["headers"] if existing else None, origin_changed=origin_changed,
+        existing=existing["headers"] if existing else None, dest_mismatch=dest_mismatch,
     )
     raw_key = payload.get("api_key")
     new_key = "" if raw_key in (None, "") else _check_str(raw_key, "api_key", max_len=MAX_API_KEY_LEN, strip=False)
@@ -344,7 +353,7 @@ def build_saved_connection(
     elif new_key:
         api_key = new_key
     elif existing is not None and existing.get("api_key"):
-        if origin_changed:
+        if dest_mismatch:
             raise ValidationError("送り先が変わるため、API キーと値のあるヘッダを入れ直してください。")
         if auth_changed:
             raise ValidationError("認証方式または認証ヘッダ名が変わるため、API キーを入れ直してください。")
@@ -366,6 +375,8 @@ def build_saved_connection(
         prev = int(existing.get("revision") or 0)
         rev = max(prev, int(high_water_revision or 0)) + 1 if changed else prev
     candidate["revision"] = rev
+    if _recheck:
+        _validate_stored_entry(candidate)
     return candidate
 
 
@@ -376,7 +387,9 @@ def _validate_stored_entry(raw: Any) -> dict[str, Any]:
     rev = raw.get("revision")
     if isinstance(rev, bool) or not isinstance(rev, int) or rev < 1:
         raise ValidationError("revision が 1 以上の整数ではありません。")
-    parsed = build_saved_connection({k: v for k, v in raw.items() if k not in ("revision", "api_key_destination")})
+    parsed = build_saved_connection(
+        {k: v for k, v in raw.items() if k not in ("revision", "api_key_destination")}, _recheck=False,
+    )
     dest = raw.get("api_key_destination", "")
     if not isinstance(dest, str):
         raise ValidationError("api_key_destination が文字列ではありません。")
@@ -393,11 +406,11 @@ def _validate_stored_entry(raw: Any) -> dict[str, Any]:
 def load_saved_llm(raw: Any) -> LoadedSavedLLM:
     """``wscan_settings.json`` の ``llm`` を読む。不正な接続も黙って捨てず理由を残す。"""
     if raw is None or raw == {}:
-        return LoadedSavedLLM((), (), {}, (), True)
+        return LoadedSavedLLM((), (), {}, (), True, {})
     if not isinstance(raw, Mapping):
-        return LoadedSavedLLM((), (), {}, ({"id": "", "reason": "llm 設定がオブジェクトではありません。"},), False)
+        return LoadedSavedLLM((), (), {}, ({"id": "", "reason": "llm 設定がオブジェクトではありません。"},), False, {})
     errors: list[dict[str, Any]] = [
-        {"id": "", "reason": f"未対応の llm 設定項目が含まれています: {k}"} for k in raw if k not in STORED_TOP_KEYS
+        {"id": "", "reason": "未対応の llm 設定項目が含まれています。"} for k in raw if k not in STORED_TOP_KEYS
     ]
     revisions: dict[str, int] = {}
     raw_revs = raw.get("revisions")
@@ -413,10 +426,10 @@ def load_saved_llm(raw: Any) -> LoadedSavedLLM:
     raw_conns = raw.get("connections", [])
     if not isinstance(raw_conns, list):
         errors.append({"id": "", "reason": "llm.connections が配列ではありません。"})
-        return LoadedSavedLLM((), (), revisions, tuple(errors), False)
+        return LoadedSavedLLM((), (), revisions, tuple(errors), False, {})
     if len(raw_conns) > MAX_CONNECTIONS:
         errors.append({"id": "", "reason": f"保存接続が上限（{MAX_CONNECTIONS} 件）を超えています。"})
-    parsed, seen = [], set()
+    parsed, seen, valid_indices = [], set(), {}
     for idx, item in enumerate(raw_conns):
         entry_id = item.get("id") if isinstance(item, Mapping) and isinstance(item.get("id"), str) else ""
         try:
@@ -428,9 +441,10 @@ def load_saved_llm(raw: Any) -> LoadedSavedLLM:
             errors.append({"id": conn["id"], "index": idx, "reason": "同じ id の保存接続が重複しています。"})
             continue
         seen.add(conn["id"])
+        valid_indices[conn["id"]] = idx
         revisions[conn["id"]] = max(revisions.get(conn["id"], 0), conn["revision"])
         parsed.append(conn)
-    return LoadedSavedLLM(tuple(parsed), tuple(raw_conns), revisions, tuple(errors), not errors)
+    return LoadedSavedLLM(tuple(parsed), tuple(raw_conns), revisions, tuple(errors), not errors, valid_indices)
 
 
 def saved_secrets_of(conn: Mapping[str, Any]) -> tuple[str, ...]:
@@ -476,25 +490,64 @@ def _readonly_entry(cid: str, name: str, provider: str, base_url: str, model: st
     }
 
 
+def operator_connection_owners(
+    llm_cfg: Mapping[str, Any] | None,
+    environ: Mapping[str, str] | None = None,
+    request: Mapping[str, Any] | None = None,
+    *,
+    request_source: str = "request",
+) -> dict[str, str]:
+    """運用者（要求/CLI・env・YAML）が所有する接続 ID → 出所の共通判定。
+
+    一覧 API と ``resolve_llm_config`` の双方がこの 1 関数で「保存側が未使用か」を判定する。
+    """
+    cfg = llm_cfg if isinstance(llm_cfg, Mapping) else {}
+    env = environ or {}
+    req = request if isinstance(request, Mapping) else {}
+    owners: dict[str, str] = {}
+
+    raw_conns = cfg.get("connections") if "connections" in cfg else cfg.get("llm_connections")
+    for item in (raw_conns if isinstance(raw_conns, (list, tuple)) else ()):
+        if isinstance(item, Mapping):
+            cid = str(item.get("id") or "").strip()
+            prov = str(item.get("provider") or "").strip()
+            if cid and prov in SAVED_PROVIDERS:
+                owners[cid] = "yaml"
+
+    # 従来の YAML 項目で provider（または送信先）を決めているなら default は YAML のもの。
+    cfg_prov = str(cfg.get("provider") if cfg.get("provider") is not None else (cfg.get("llm_provider") or "")).strip()
+    if cfg_prov or str(cfg.get("openai_base_url") or "").strip() or str(cfg.get("ollama_url") or "").strip():
+        owners.setdefault("default", "yaml")
+
+    if (env.get(llm_endpoint.ENV_BASE_URL) or env.get("OPENAI_BASE_URL") or env.get("ANTHROPIC_BASE_URL") or "").strip():
+        owners["default"] = "env"
+
+    if any(req.get(k) not in (None, "") for k in ("provider", "llm", "openai_base_url", "llm_base_url", "ollama_url", "base_url")):
+        owners["default"] = request_source
+
+    return owners
+
+
 def operator_connections(llm_cfg: Mapping[str, Any] | None, environ: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
     """env / YAML で定義された読み取り専用接続の一覧（秘密値は含めない）。"""
     cfg, env = (llm_cfg if isinstance(llm_cfg, Mapping) else {}), (environ or {})
+    owners = operator_connection_owners(cfg, env)
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     env_openai = (env.get(llm_endpoint.ENV_BASE_URL) or env.get("OPENAI_BASE_URL") or "").strip()
     env_anthropic = (env.get("ANTHROPIC_BASE_URL") or "").strip()
-    if env_openai:
+    if owners.get("default") == "env":
         seen.add("default")
-        out.append(_readonly_entry(
-            "default", "環境変数（default）", "openai_compatible", env_openai, (env.get(llm_endpoint.ENV_MODEL) or "").strip(),
-            True, bool((env.get(llm_endpoint.ENV_API_KEY) or env.get("OPENAI_API_KEY") or "").strip()), "env",
-        ))
-    elif env_anthropic:
-        seen.add("default")
-        out.append(_readonly_entry(
-            "default", "環境変数（default）", "claude", env_anthropic, "",
-            True, bool((env.get("ANTHROPIC_API_KEY") or "").strip()), "env",
-        ))
+        if env_openai:
+            out.append(_readonly_entry(
+                "default", "環境変数（default）", "openai_compatible", env_openai, (env.get(llm_endpoint.ENV_MODEL) or "").strip(),
+                True, bool((env.get(llm_endpoint.ENV_API_KEY) or env.get("OPENAI_API_KEY") or "").strip()), "env",
+            ))
+        elif env_anthropic:
+            out.append(_readonly_entry(
+                "default", "環境変数（default）", "claude", env_anthropic, "",
+                True, bool((env.get("ANTHROPIC_API_KEY") or "").strip()), "env",
+            ))
     raw_conns = cfg.get("connections") if "connections" in cfg else cfg.get("llm_connections")
     for item in (raw_conns if isinstance(raw_conns, (list, tuple)) else ()):
         if not isinstance(item, Mapping):
@@ -513,6 +566,20 @@ def operator_connections(llm_cfg: Mapping[str, Any] | None, environ: Mapping[str
             cid, str(item.get("name") or cid), prov, base, str(item.get("model") or "").strip(),
             item.get("enabled", True) is not False, bool(key_env and (env.get(key_env) or "").strip()), "yaml",
         ))
+    if owners.get("default") == "yaml" and "default" not in seen:
+        prov = str(cfg.get("provider") if cfg.get("provider") is not None else (cfg.get("llm_provider") or "ollama")).strip() or "ollama"
+        if prov in SAVED_PROVIDERS:
+            canon = llm_endpoint.canonical_provider(prov)
+            base = (str(cfg.get("openai_base_url") or "").strip() if canon == "openai"
+                    else str(cfg.get("ollama_url") or "").strip() if canon == "ollama" else "") or _DEFAULT_BASES.get(prov, "")
+            model = str(cfg.get(f"{canon}_model") or "").strip()
+            key_env = {"claude": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY",
+                       "openai": llm_endpoint.ENV_API_KEY if prov == "openai_compatible" else "OPENAI_API_KEY"}.get(canon, "")
+            seen.add("default")
+            out.append(_readonly_entry(
+                "default", "設定ファイル（default）", prov, base, model,
+                True, bool(key_env and (env.get(key_env) or "").strip()), "yaml",
+            ))
     return out
 
 

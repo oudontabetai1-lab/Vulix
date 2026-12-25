@@ -1,6 +1,7 @@
 """保存 LLM 接続（検証・API・秘密保護・origin 固定・同時更新・境界・解決・未配線固定）。通信は MockTransport のみ。"""
 from __future__ import annotations
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
@@ -12,7 +13,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from wscan import llm_gate, llm_privacy, llm_profiles, llm_settings, monitor as monitor_mod, output_masks, url_scope
+from wscan import audit_detail, llm_gate, llm_privacy, llm_profiles, llm_settings, monitor as monitor_mod, output_masks, request_paths, url_scope
 from wscan.agent_engine import AgentEngine
 from wscan.engine import ScanEngine
 from wscan.monitor import MonitorServer
@@ -405,6 +406,7 @@ def test_confirm_warnings_cover_all_risky_operations_and_non_serve_is_409(monito
         assert c2.delete(f"{CONNS_API}/c1?revision=1").status_code == 409
         assert c2.post(f"{CONNS_API}/c1/duplicate", json={"id": "c2"}).status_code == 409
         assert c2.delete(f"{CONNS_API}/c1/secret?revision=1").status_code == 409
+        assert c2.delete(f"{BASE_API}/unreadable").status_code == 409
 
 
 # ── 5. 同時更新・認証/Origin/Host・未配線固定 ──────────────────────────────
@@ -449,6 +451,7 @@ def test_auth_origin_and_host_checks_apply_to_all_llm_settings_routes(tmp_path, 
         ("DELETE", f"{CONNS_API}/c1?revision=1", None),
         ("POST", f"{CONNS_API}/c1/duplicate", {"id": "c2"}),
         ("DELETE", f"{CONNS_API}/c1/secret?revision=1", None),
+        ("DELETE", f"{BASE_API}/unreadable", None),
     ]
     with _client(secured) as client:
         for method, path, body in routes:
@@ -492,3 +495,181 @@ def test_saved_connections_are_not_yet_used_by_scan_agent_or_llm_probe_endpoints
         assert client.post("/api/v1/settings/llm/models", json={"provider": "ollama", "ollama_url": "http://127.0.0.1:11434"}).status_code == 200
     assert len(seen_urls) == 2
     assert all(url.startswith("http://127.0.0.1:11434/api/tags") and DUMMY_KEY not in auth for url, auth in seen_urls)
+
+
+# ── 6. 修正回帰テスト（項目 1〜8） ──────────────────────────────────────────
+
+
+def test_fix1_settings_tmp_uses_protected_name_and_output_routes_hide_settings_files(monitor, tmp_path, monkeypatch):
+    seen_tmp = []
+    real_replace = os.replace
+
+    def spy_replace(src, dst):
+        seen_tmp.append(os.path.basename(str(src)))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", spy_replace)
+    monitor._save_settings({"llm": {"connections": [], "revisions": {}}})
+    assert seen_tmp == ["wscan_settings.json.tmp"]
+    for name in ("wscan_settings.json", "wscan_settings.json.tmp", "wscan_settings.json.corrupt"):
+        p = tmp_path / name
+        p.write_text('{"secret":"x"}', encoding="utf-8")
+        with pytest.raises(request_paths.RequestPathError):
+            request_paths.resolve_request_path("payloads_file", str(p), base=tmp_path)
+        assert monitor._scan_dir(name) is None
+    assert monitor._list_scans() == []
+    assert monitor.prune_old_scans() == []
+    with _client(monitor) as client:
+        assert client.get("/api/v1/scans/wscan_settings.json/download").status_code == 404
+        assert client.get("/reports/wscan_settings.json.tmp/x").status_code == 404
+
+
+def test_fix2_audit_actions_allowed_and_bad_detail_suppressed():
+    for act in ("llm_connection_create", "llm_connection_update", "llm_connection_delete",
+                "llm_connection_duplicate", "llm_connection_secret_delete"):
+        assert act in audit_detail.AUDIT_DETAIL_ACTIONS
+        assert audit_detail.sanitize_audit_detail(act, "id=conn_1") == ("id=conn_1", False)
+        assert audit_detail.sanitize_audit_detail(act, f"id=conn_1 key={DUMMY_KEY}")[1] is True
+
+
+def test_fix3_inherited_headers_revalidated_against_new_auth_and_rechecked_before_save(monitor):
+    with _client(monitor) as client:
+        r = client.post(CONNS_API, json={
+            "id": "hdr_auth", "provider": "openai_compatible", "base_url": LOCAL_URL,
+            "auth": {"type": "none"}, "headers": {"Authorization": DUMMY_HDR, "X-Custom": DUMMY_HDR_2},
+        })
+        assert r.status_code == 200
+        # headers 省略のまま bearer へ変更すると Authorization と衝突するため 400（保存→読込破損しない）
+        r_bad1 = client.put(f"{CONNS_API}/hdr_auth", json={"revision": 1, "auth": {"type": "bearer"}, "api_key": DUMMY_KEY})
+        assert r_bad1.status_code == 400
+        # auth.header と既存ヘッダ X-Custom が衝突しても 400
+        r_bad2 = client.put(f"{CONNS_API}/hdr_auth", json={
+            "revision": 1, "auth": {"type": "header", "header": "X-Custom"}, "api_key": DUMMY_KEY,
+        })
+        assert r_bad2.status_code == 400
+        assert client.get(BASE_API).json()["usable"] is True
+
+
+def test_fix4_mismatched_api_key_destination_blocks_rebind_on_rename_and_secret_delete(monitor):
+    # 保存ファイル上で base_url と api_key_destination が異なる状態を作る
+    conn = llm_settings.build_saved_connection(_sample_conn("reb1"))
+    conn["api_key_destination"] = "http://127.0.0.1:19999"
+    monitor._save_settings({"llm": {"connections": [conn], "revisions": {"reb1": 1}}})
+    with _client(monitor) as client:
+        # 名前だけ変えても api_key_destination が base_url へ付け替わらず 400
+        r_name = client.put(f"{CONNS_API}/reb1", json={"revision": 1, "name": "Renamed"})
+        assert r_name.status_code == 400
+        # 秘密削除で残るヘッダも base_url へ付け替えない（旧 api_key_destination を保つ）
+        r_sec = client.delete(f"{CONNS_API}/reb1/secret?revision=1")
+        assert r_sec.status_code == 200
+        assert r_sec.json()["connection"]["api_key_destination"] == "http://127.0.0.1:19999"
+
+
+def test_fix5_resolve_never_mixes_connections_and_supports_yaml_role_to_saved_id(monitor):
+    yaml_cfg = {"provider": "ollama", "ollama_url": "http://127.0.0.1:11434", "ollama_model": "llama3"}
+    saved_default = llm_settings.build_saved_connection({
+        "id": "default", "provider": "claude", "model": "claude-3-5-sonnet", "api_key": DUMMY_KEY,
+    })
+    saved_alt = llm_settings.build_saved_connection({
+        "id": "alt_claude", "provider": "claude", "model": "claude-3-5-haiku", "api_key": DUMMY_KEY_2,
+    })
+    saved = {"connections": [saved_default, saved_alt], "revisions": {"default": 1, "alt_claude": 1}}
+
+    # YAML が provider: ollama を持つとき default は YAML のみ（claude モデルを混ぜない）
+    snap = llm_profiles.resolve_llm_config(yaml_cfg, environ={}, saved=saved)
+    eff = snap.resolve_role("planner")
+    assert eff.provider == "ollama" and eff.model == "llama3" and eff.connection_id == "default"
+    assert snap.get_connection("default").provider == "ollama" and snap.get_connection("default").saved is False
+    assert ("default", "yaml") in snap.shadowed_connections
+    assert snap.get_connection("alt_claude").saved is True
+
+    # 一覧 API も同じ判定で saved default を未使用と示す
+    monitor.llm_cfg = dict(yaml_cfg)
+    monitor._save_settings({"llm": saved})
+    with _client(monitor) as client:
+        rows = client.get(BASE_API).json()["connections"]
+        s_def = next(x for x in rows if x["id"] == "default" and x["source"] == "saved")
+        assert s_def["unused"] is True and s_def["shadowed_by"] == "yaml"
+
+    # 要求が base_url だけ上書きしても保存 default のキー付き接続と混ざらない
+    saved_only = {"connections": [llm_settings.build_saved_connection(_sample_conn("default"))], "revisions": {"default": 1}}
+    snap_ov = llm_profiles.resolve_llm_config({}, environ={}, saved=saved_only, request={"openai_base_url": "http://127.0.0.1:19999/v1"})
+    assert ("default", "request") in snap_ov.shadowed_connections
+    assert snap_ov.get_connection("default").saved is False and snap_ov.get_connection("default").api_key_set is False
+
+    # YAML の role_connections / fallback_connections が保存接続 id を指しても黙って default へ落とさない
+    yaml_ref = {**yaml_cfg, "role_connections": {"planner": "alt_claude"}, "fallback_connections": ["alt_claude"]}
+    snap_ref = llm_profiles.resolve_llm_config(yaml_ref, environ={}, saved=saved)
+    assert snap_ref.resolve_role("planner").connection_id == "alt_claude"
+    assert snap_ref.resolve_role("planner").provider == "claude" and snap_ref.resolve_role("planner").api_key_env == ""
+    assert snap_ref.fallback_ids("report") == ("alt_claude",)
+    assert not snap_ref.warnings
+
+
+def test_fix6_unreadable_llm_preserved_duplicate_index_targeted_and_cleanup_works(monitor):
+    # 1) llm が壊れて配列等になっている場合は 409 で拒否し破壊しない
+    monitor._save_settings({"llm": "broken-top", "retention": {"retention_days": 5}})
+    with _client(monitor) as client:
+        assert client.post(CONNS_API, json=_sample_conn("c1")).status_code == 409
+        assert monitor._load_settings()["llm"] == "broken-top"
+        # 片付け API で壊れ設定を解消し、他設定を残す
+        assert client.delete(f"{BASE_API}/unreadable").status_code == 200
+        assert client.get(BASE_API).json()["usable"] is True
+        assert monitor._load_settings()["retention"] == {"retention_days": 5}
+
+    # 2) 未知上位キーを保ちつつ保存でき、読めない行 + 同 ID の読める行では読める行を更新する
+    good = llm_settings.build_saved_connection(_sample_conn("dup_id", name="Good"))
+    bad_same_id = {"id": "dup_id", "provider": "ollama", "api_key_env": "BAD", "revision": 1}
+    bad_no_id = {"provider": "ollama", "revision": 1}
+    monitor._save_settings({"llm": {"connections": [bad_same_id, good, bad_no_id], "revisions": {"dup_id": 1}, "future_key": 42}})
+    with _client(monitor) as client:
+        assert client.get(BASE_API).json()["usable"] is False
+        r_upd = client.put(f"{CONNS_API}/dup_id", json={"revision": 1, "name": "Good2"})
+        assert r_upd.status_code == 200 and r_upd.json()["connection"]["name"] == "Good2"
+        raw_after = monitor._load_settings()["llm"]
+        assert raw_after["future_key"] == 42 and raw_after["connections"][0] == bad_same_id
+        assert raw_after["connections"][1]["name"] == "Good2" and raw_after["connections"][2] == bad_no_id
+        # id 無し・不正行を片付けると有効接続だけ残り usable=True に回復
+        r_clean = client.delete(f"{BASE_API}/unreadable")
+        assert r_clean.status_code == 200 and r_clean.json()["usable"] is True
+        assert [c["id"] for c in monitor._load_settings()["llm"]["connections"]] == ["dup_id"]
+
+
+def test_fix7_error_messages_do_not_reflect_input_values(monitor):
+    with _client(monitor) as client:
+        for body in (
+            {**_sample_conn("e1"), "allow": [DUMMY_KEY]},
+            {**_sample_conn("e2"), DUMMY_KEY: 1},
+            {**_sample_conn("e3"), "headers": {f"Proxy-{DUMMY_KEY[:8]}": "v"}},
+        ):
+            r = client.post(CONNS_API, json=body)
+            assert r.status_code == 400
+            _assert_no_secret_anywhere(r.text, DUMMY_KEY, DUMMY_KEY[:8], DUMMY_HDR)
+
+
+def test_fix8_output_masks_concurrent_tasks_do_not_mix_or_clobber_parent_scope():
+    scan_secret = "scan_pw_9999"
+    api_a, api_b = "api_secret_alpha_1111", "api_secret_beta_2222"
+
+    async def scenario():
+        with output_masks.scope({"proxy": f"http://u:{scan_secret}@127.0.0.1:8080"}):
+            async def api_task(val, other):
+                with output_masks.values_scope([val]):
+                    await asyncio.sleep(0.01)
+                    assert val not in output_masks.mask(val)
+                    assert other in output_masks.mask(other)  # 並行タスクの秘密が混ざらない
+                    assert scan_secret not in output_masks.mask(f"http://u:{scan_secret}@127.0.0.1:8080")
+                assert val in output_masks.mask(val)  # 抜けたら外れる
+
+            await asyncio.gather(api_task(api_a, api_b), api_task(api_b, api_a))
+            # 親の検査スコープは壊れず、API の秘密も残らない
+            assert scan_secret not in output_masks.mask(f"http://u:{scan_secret}@127.0.0.1:8080")
+            assert api_a in output_masks.mask(api_a) and api_b in output_masks.mask(api_b)
+            # 従来の入れ子 scope(urls) は内側で足した URL を外側でも保ち続ける
+            inner_secret = "inner_tok_7777"
+            with output_masks.scope({"login_url": f"http://127.0.0.1/l?token={inner_secret}"}):
+                pass
+            assert inner_secret not in output_masks.mask(f"http://127.0.0.1/l?token={inner_secret}")
+
+    asyncio.run(scenario())
+

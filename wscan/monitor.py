@@ -3706,7 +3706,8 @@ class MonitorServer:
         # TOTP QR 等の秘匿入力）は scan_id として解決させない。一覧から隠すだけでは
         # /api/v1/scans/<id>/download や /reports/<id>/<file> 経由で取得/削除され得るため、
         # 唯一の解決口である本メソッドで拒否して全 artifact ルートを一括で塞ぐ。
-        if scan_id.strip().lower() in _RESERVED_OUTPUT_NAMES:
+        from wscan.request_paths import _SERVER_ENTRIES
+        if scan_id.strip().lower() in _RESERVED_OUTPUT_NAMES or scan_id.strip().lower() in _SERVER_ENTRIES:
             return None
         d = (OUTPUT_BASE / scan_id).resolve()
         try:
@@ -4409,7 +4410,7 @@ class MonitorServer:
         with self._settings_lock:
             OUTPUT_BASE.mkdir(parents=True, exist_ok=True)
             target = self._settings_path()
-            tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp = target.with_suffix(".json.tmp")
             payload = json.dumps(data, ensure_ascii=False, indent=2)
             try:
                 if os.name == "posix":
