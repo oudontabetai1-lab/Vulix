@@ -24,7 +24,7 @@ from typing import Optional, TYPE_CHECKING
 from rich.console import Console
 from rich.rule import Rule
 
-from . import llm_client
+from . import llm_client, llm_gate
 from .content_provenance import (
     ContentSource,
     ContentType,
@@ -580,7 +580,7 @@ class AdaptivePayloadEngine:
         # (blocked)は完了扱いで収束させる。非空テキストを解析できた結果が 0 件の場合も []。
         # 注: blocked は「この prompt が無駄」なだけで LLM 全体は生きているため、
         # engine 側の可用性フリップ対象(permanent/unavailable)には含めない。
-        if status in {"empty", "transient"}:
+        if status in {"empty", "transient", "denied", "budget"}:
             payloads = None
         elif status in {"unavailable", "permanent", "blocked"}:
             payloads = []
@@ -701,14 +701,17 @@ class AdaptivePayloadEngine:
             _is_unavail = getattr(self.pg, "is_llm_unavailable", None)
             if callable(_is_unavail) and _is_unavail(_avail_key):
                 return None, "unavailable", "unavailable"
-            if provider == "claude":
-                raw = await self._stream_claude(safe_prompt)
-            elif provider == "openai":
-                raw = await self._stream_openai(safe_prompt)
-            elif provider == "gemini":
-                raw = await self._call_gemini(safe_prompt)
-            else:
-                raw = await self._stream_ollama(safe_prompt)
+            with llm_gate.bind_pg(self.pg, purpose="mutate_payload", provider=provider) as bound:
+                if provider == "claude":
+                    raw = await self._stream_claude(safe_prompt)
+                elif provider == "openai":
+                    raw = await self._stream_openai(safe_prompt)
+                elif provider == "gemini":
+                    raw = await self._call_gemini(safe_prompt)
+                else:
+                    raw = await self._stream_ollama(safe_prompt)
+            if bound.redirect_status:  # 転送は追わず、これまでどおり状態コードで分類する
+                self._last_call_bad_status = bound.redirect_status
             # LLM 呼び出し観測性。mutate_payload は complete_text 非経由の自前ストリーミング。
             # timeout_seconds は設定された実効 stream timeout（llm_stream_timeout_seconds）。
             _adaptive_timeout = getattr(self.pg, "llm_stream_timeout_seconds", 90.0)
@@ -726,6 +729,8 @@ class AdaptivePayloadEngine:
             status = "timeout" if is_timeout else (
                 "ok" if raw else ("permanent" if _perm else "empty")
             )
+            if bound.denied:
+                status = "denied"
             exc_type = "TimeoutError" if is_timeout else None
             record_llm_call(
                 self.pg, provider=provider, role="adaptive",
@@ -765,6 +770,8 @@ class AdaptivePayloadEngine:
                 bad_status=_bad, errored=getattr(self, "_last_call_error", False),
                 refused=getattr(self, "_last_call_refused", False),
             )
+            if bound.denied:
+                return None, "denied", bound.denied
             return raw, switch_status, switch_status
 
         with (_use_role("adaptive") if callable(_use_role) else nullcontext()):
@@ -785,7 +792,7 @@ class AdaptivePayloadEngine:
 
         async def _run() -> None:
             nonlocal full
-            async with httpx.AsyncClient(timeout=self.pg.llm_stream_timeout_seconds) as client:
+            async with llm_gate.async_client(timeout=self.pg.llm_stream_timeout_seconds) as client:
                 async with client.stream(
                     "POST",
                     f"{self.pg.ollama_url}/api/generate",
@@ -841,7 +848,7 @@ class AdaptivePayloadEngine:
 
         async def _run() -> None:
             nonlocal full
-            async with httpx.AsyncClient(timeout=self.pg.llm_stream_timeout_seconds) as client:
+            async with llm_gate.async_client(timeout=self.pg.llm_stream_timeout_seconds) as client:
                 async with client.stream(
                     "POST",
                     llm_endpoint.chat_completions_url(self.pg.openai_base_url),
@@ -957,7 +964,7 @@ class AdaptivePayloadEngine:
         # 明示値が Gemini だけ無視される）。
         _gemini_to = self.pg.llm_stream_timeout_seconds
         try:
-            async with httpx.AsyncClient(timeout=_gemini_to) as client:
+            async with llm_gate.async_client(timeout=_gemini_to) as client:
                 url = (
                     f"https://generativelanguage.googleapis.com/v1beta/models/"
                     f"{self.pg.gemini_model}:generateContent?key={api_key}"

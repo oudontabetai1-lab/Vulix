@@ -21,6 +21,7 @@ import time
 import threading
 import uuid
 import zipfile
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Set, Any, Iterable, Mapping, Optional
 from urllib.parse import unquote, urlparse
@@ -1397,8 +1398,7 @@ class MonitorServer:
                 body = {}
             if not isinstance(body, dict):
                 return JSONResponse({"ok": False, "error": "Invalid request body"}, status_code=400)
-            from wscan import llm_endpoint, llm_privacy
-            import httpx
+            from wscan import llm_endpoint, llm_gate, llm_privacy
 
             url_err = self._resolve_config_urls(body)[1]
             if url_err:
@@ -1426,7 +1426,7 @@ class MonitorServer:
 
             canon = llm_endpoint.canonical_provider(provider)
             try:
-                async with httpx.AsyncClient(timeout=8.0) as client:
+                async with self._llm_probe_client(ctx, canon) as client:
                     if canon == "ollama":
                         resp = await client.get(endpoint, follow_redirects=False)
                         ok = resp.status_code == 200
@@ -1471,6 +1471,13 @@ class MonitorServer:
                             "destination": decision.destination,
                             "reason": "api_key_configured" if ok else "missing_api_key",
                         }, status_code=200 if ok else 400)
+            except llm_gate.LLMRedirect as exc:
+                return JSONResponse({
+                    "ok": False,
+                    "provider": provider,
+                    "destination": decision.destination,
+                    "status_code": exc.status_code,
+                }, status_code=502)
             except Exception as exc:
                 return JSONResponse({
                     "ok": False,
@@ -1489,8 +1496,7 @@ class MonitorServer:
                 body = {}
             if not isinstance(body, dict):
                 return JSONResponse({"ok": False, "models": [], "error": "Invalid request body"}, status_code=400)
-            from wscan import llm_endpoint, llm_privacy
-            import httpx
+            from wscan import llm_endpoint, llm_gate, llm_privacy
 
             url_err = self._resolve_config_urls(body)[1]
             if url_err:
@@ -1515,7 +1521,7 @@ class MonitorServer:
 
             canon = llm_endpoint.canonical_provider(provider)
             try:
-                async with httpx.AsyncClient(timeout=8.0) as client:
+                async with self._llm_probe_client(ctx, canon) as client:
                     if canon == "ollama":
                         resp = await client.get(endpoint, follow_redirects=False)
                         if resp.status_code != 200:
@@ -1544,6 +1550,9 @@ class MonitorServer:
                             if isinstance(m, dict) and m.get("id")
                         ]
                         return JSONResponse({"ok": True, "models": models, "destination": decision.destination})
+            except llm_gate.LLMRedirect as exc:
+                return JSONResponse(
+                    {"ok": False, "models": [], "status_code": exc.status_code}, status_code=502)
             except Exception as exc:
                 return JSONResponse({
                     "ok": False,
@@ -4477,7 +4486,20 @@ class MonitorServer:
         policy = llm_privacy.LLMPrivacyPolicy(
             send_policy=send_policy, allow_external_llm=allow_external, allowed_endpoints=allowed)
         return {"provider": provider, "ollama_url": ollama_url, "endpoint": endpoint,
-                "policy": policy, "key_bound": key_bound}
+                "base_url": resolved_base, "policy": policy, "key_bound": key_bound}
+
+    @asynccontextmanager
+    async def _llm_probe_client(self, ctx: dict, canon: str):
+        """接続テスト/モデル取得の 1 回分を送信境界へ bind する（claude/gemini は送らない）。"""
+        from wscan import llm_endpoint, llm_gate
+
+        api_key = llm_endpoint.resolve_api_key(ctx["provider"]) if ctx["key_bound"] else None
+        spec = llm_gate.spec_for(
+            canon, openai_base_url=ctx["base_url"], ollama_url=ctx["ollama_url"], api_key=api_key)
+        with llm_gate.bind_spec(spec, purpose="settings_probe", policy=ctx["policy"],
+                                operation="GET /api/tags" if canon == "ollama" else "GET /models"):
+            async with llm_gate.async_client(timeout=8.0) as client:
+                yield client
 
     def _effective_oob_config(self):
         from wscan.oob_email import resolve_oob_config

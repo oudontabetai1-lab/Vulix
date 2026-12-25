@@ -655,7 +655,8 @@ def test_app_state_gate_status_and_reasons_accessible(a11y_harness: UIHarness):
             # 5. Crawl completeness badge text (color + text invariant)
             page.goto(f"{a11y_harness.server_url}/app#/crawl?scan=20261026_103000", wait_until="domcontentloaded")
             page.locator("#crawlSurface").wait_for(state="visible")
-            page.wait_for_selector(".crawl-badge")
+            # バッジは「読み込み中...」で先に出るので、確定した文言を待つ
+            page.wait_for_selector(".crawl-badge:has-text('一部のみ')")
 
             crawl_badge = page.locator(".crawl-badge")
             assert len(crawl_badge.inner_text().strip()) > 0

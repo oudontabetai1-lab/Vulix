@@ -196,6 +196,7 @@ class AgentEngine:
         report_lang: str = "ja",
         proxy: str = "",
         llm_timeout_seconds: float = 30.0,
+        llm_max_retries: int = 2,
         agent_vision: str = "auto",
         agent_jit_context: bool = False,
         agent_experience_memory: bool = False,
@@ -221,6 +222,7 @@ class AgentEngine:
         self.ollama_url = ollama_url
         self.llm_base_url = llm_base_url
         self.llm_fallbacks = llm_fallbacks
+        self.llm_max_retries = llm_max_retries
         self.llm_send_policy = llm_send_policy
         self.allow_external_llm = allow_external_llm
         self.allowed_llm_endpoints = allowed_llm_endpoints
@@ -342,6 +344,7 @@ class AgentEngine:
             resume=self.resume,
             proxy=self.proxy,
             llm_timeout_seconds=self.llm_timeout_seconds,
+            llm_max_retries=self.llm_max_retries,
             llm_send_policy=self.llm_send_policy,
             allow_external_llm=self.allow_external_llm,
             allowed_llm_endpoints=self.allowed_llm_endpoints,
@@ -577,6 +580,7 @@ class AgentEngine:
             resume=self.resume,
             proxy=self.proxy,
             llm_timeout_seconds=self.llm_timeout_seconds,
+            llm_max_retries=self.llm_max_retries,
             llm_send_policy=self.llm_send_policy,
             allow_external_llm=self.allow_external_llm,
             allowed_llm_endpoints=self.allowed_llm_endpoints,

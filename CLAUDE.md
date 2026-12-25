@@ -415,6 +415,8 @@ retry/失敗種別/エンドポイント処理を変えるときは同種の全 
   確かめる呼び出し側は `usable_connection(pg)` で囲む。Agent は起動前の `_select_llm_connection` のみ。
   **新しい LLM 経路を足すときは同じループを使い、HTTP クライアントはリダイレクトを追わせない**
   （SDK や ollama ライブラリは既定で追うものがある）。
+  SDK の送信ライブラリは版で違う（anthropic 1.x は `httpx2`）。SDK に渡すクライアントは `llm_gate` で作り
+  （知らない型は送らない）、版で消える引数（`temperature`）は `extra_body` で本文に載せる。
 - **プロンプトインジェクション防御**: `adaptive_payload._sanitize_untrusted_html`。
 - **台帳要約と監査**: `probe_evidence_ledger.evidence_for_llm(pg, purpose, check=)` が `ProbeLedger` から
   check×outcome 件数・block/error・baseline 長差・verify・未完了・欠落だけの要約（本文/URL/payload なし、

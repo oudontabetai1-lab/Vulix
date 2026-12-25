@@ -30,6 +30,8 @@ INTERNAL_ENV = frozenset({
     "PATH", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "BROWSER_USE_CONFIG_DIR",  # OS・外部ライブラリの規約
     "WSCAN_AUTH_USER", "WSCAN_AUTH_PASS",  # Agent のプロンプト内の置換名
     "WSCAN_TEST_MODE", "WSCAN_UI_TEST", "WSCAN_NO_AUTO_OPEN",  # テスト用
+    # SDK が自分で読む値。送信境界は SDK の送る宛先と認証を照合するために読むだけ。
+    "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "OLLAMA_API_KEY",
 })
 INTERNAL_ENGINE = frozenset({
     "url", "monitor",  # 呼び出し側が必ず渡す

@@ -6,6 +6,7 @@ ContextVar は run_in_executor のワーカースレッドへ伝播しないた�
 """
 import asyncio
 
+from wscan import llm_gate
 from wscan.adaptive_payload import AdaptivePayloadEngine
 from wscan.payload_gen import PayloadGenerator
 
@@ -110,8 +111,9 @@ def test_payload_generator_aclose_closes_cached_async_client():
             closed.append(True)
 
     pg = PayloadGenerator(provider="claude", claude_model="M")
-    pg._async_anthropic_client = _C()
+    spec = llm_gate.spec_for("claude", api_key="sk-dummy")
+    client = pg._clients.get(spec, "async", _C)
     asyncio.run(pg.aclose())
     asyncio.run(pg.aclose())  # 冪等
     assert closed == [True]
-    assert pg._async_anthropic_client is None
+    assert pg._clients.get(spec, "async", _C) is not client

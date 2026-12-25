@@ -53,6 +53,12 @@ def canonical_provider(provider: str | None) -> str:
     return provider or ""
 
 
+def anthropic_base_url() -> str:
+    """Claude の実際の宛先。SDK と同じく ``ANTHROPIC_BASE_URL`` を優先する（前後の空白は除く）。"""
+    return ((os.environ.get("ANTHROPIC_BASE_URL") or "").strip().rstrip("/")
+            or "https://api.anthropic.com")
+
+
 def resolve_base_url(configured: str | None = None) -> str:
     """OpenAI 互換エンドポイントのベース URL を解決する（末尾スラッシュ除去）。"""
     for value in (configured, os.environ.get(ENV_BASE_URL), os.environ.get("OPENAI_BASE_URL")):

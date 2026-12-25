@@ -1,0 +1,15 @@
+[
+ {
+  "method": "GET",
+  "url": "https://api.anthropic.com/v1/models",
+  "headers": {
+   "accept": "*/*",
+   "anthropic-version": "2023-06-01",
+   "connection": "keep-alive",
+   "host": "api.anthropic.com",
+   "user-agent": "python-httpx",
+   "x-api-key": "sk-dummy-claude"
+  },
+  "body": ""
+ }
+]

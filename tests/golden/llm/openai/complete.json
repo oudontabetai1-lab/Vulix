@@ -1,0 +1,15 @@
+[
+ {
+  "method": "POST",
+  "url": "http://127.0.0.1:1/v1/chat/completions",
+  "headers": {
+   "accept": "*/*",
+   "authorization": "Bearer sk-dummy-openai",
+   "connection": "keep-alive",
+   "content-type": "application/json",
+   "host": "127.0.0.1:1",
+   "user-agent": "python-httpx"
+  },
+  "body": "{\"max_tokens\":400,\"messages\":[{\"content\":\"hello\",\"role\":\"user\"}],\"model\":\"gpt-4o-mini\",\"temperature\":0.3}"
+ }
+]

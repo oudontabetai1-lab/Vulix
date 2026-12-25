@@ -27,7 +27,7 @@ from typing import Optional, TYPE_CHECKING
 from rich.console import Console
 from rich.rule import Rule
 
-from . import llm_client
+from . import llm_client, llm_gate
 
 if TYPE_CHECKING:
     from wscan.payload_gen import PayloadGenerator
@@ -597,19 +597,20 @@ Consider stored / second-order attacks carefully:
                 # fingerprint が別途担う）。build_planner_web_query の sanitize は多層防御として維持。
                 tech_hints = purpose_hint or ""
                 query = build_planner_web_query(tech_hints, target_url=url)
-                web_ctx = await search_web(query, max_results=3)
-                from rich.console import Console as _C
-                _C().print(
-                    f"[dim cyan][Web] Research injected into planner prompt "
-                    f"({output_masks.clip(url, 60)})[/dim cyan]"
-                )
-                prompt = (
-                    f"## Live Web Intelligence\n"
-                    # search_web already returns a provenance-tagged block.
-                    f"{web_ctx}\n\n"
-                    f"Use the above intelligence to inform your attack plan.\n\n"
-                    f"{prompt}"
-                )
+                web_ctx = await search_web(query, max_results=3, pg=self.payload_gen)
+                if web_ctx:
+                    from rich.console import Console as _C
+                    _C().print(
+                        f"[dim cyan][Web] Research injected into planner prompt "
+                        f"({output_masks.clip(url, 60)})[/dim cyan]"
+                    )
+                    prompt = (
+                        f"## Live Web Intelligence\n"
+                        # search_web already returns a provenance-tagged block.
+                        f"{web_ctx}\n\n"
+                        f"Use the above intelligence to inform your attack plan.\n\n"
+                        f"{prompt}"
+                    )
             except Exception:
                 pass
 
@@ -662,14 +663,17 @@ Consider stored / second-order attacks carefully:
             _is_unavail = getattr(self.payload_gen, "is_llm_unavailable", None)
             if callable(_is_unavail) and _is_unavail(_avail_key):
                 return None, "unavailable", "unavailable"
-            if provider == "claude":
-                raw = await self._call_claude(safe_prompt)
-            elif provider == "openai":
-                raw = await self._call_openai(safe_prompt)
-            elif provider == "gemini":
-                raw = await self._call_gemini(safe_prompt)
-            else:
-                raw = await self._call_ollama(safe_prompt)
+            with llm_gate.bind_pg(self.payload_gen, purpose="attack_planner", provider=provider) as bound:
+                if provider == "claude":
+                    raw = await self._call_claude(safe_prompt)
+                elif provider == "openai":
+                    raw = await self._call_openai(safe_prompt)
+                elif provider == "gemini":
+                    raw = await self._call_gemini(safe_prompt)
+                else:
+                    raw = await self._call_ollama(safe_prompt)
+            if bound.redirect_status:  # 転送は追わず、これまでどおり状態コードで分類する
+                self._last_call_bad_status = bound.redirect_status
             # LLM 呼び出し観測性。planner は complete_text 非経由の自前実装なので個別記録する。
             # timeout_seconds は設定された実効 stream timeout（llm_stream_timeout_seconds）。
             _planner_timeout = getattr(self.payload_gen, "llm_stream_timeout_seconds", 90.0)
@@ -687,6 +691,8 @@ Consider stored / second-order attacks carefully:
             status = "timeout" if is_timeout else (
                 "ok" if raw else ("permanent" if _perm else "empty")
             )
+            if bound.denied:
+                status = "denied"
             exc_type = "TimeoutError" if is_timeout else None
             record_llm_call(
                 self.payload_gen, provider=provider, role="planner",
@@ -727,6 +733,8 @@ Consider stored / second-order attacks carefully:
                 bad_status=_bad, errored=getattr(self, "_last_call_error", False),
                 refused=getattr(self, "_last_call_refused", False),
             )
+            if bound.denied:
+                return None, "denied", bound.denied
             return raw, switch_status, switch_status
 
         from contextlib import nullcontext
@@ -797,7 +805,7 @@ Consider stored / second-order attacks carefully:
 
         async def _run() -> None:
             nonlocal full
-            async with httpx.AsyncClient(timeout=self.payload_gen.llm_stream_timeout_seconds) as client:
+            async with llm_gate.async_client(timeout=self.payload_gen.llm_stream_timeout_seconds) as client:
                 async with client.stream(
                     "POST",
                     f"{self.payload_gen.ollama_url}/api/generate",
@@ -860,7 +868,7 @@ Consider stored / second-order attacks carefully:
 
         async def _run() -> None:
             nonlocal full
-            async with httpx.AsyncClient(timeout=self.payload_gen.llm_stream_timeout_seconds) as client:
+            async with llm_gate.async_client(timeout=self.payload_gen.llm_stream_timeout_seconds) as client:
                 async with client.stream(
                     "POST",
                     llm_endpoint.chat_completions_url(self.payload_gen.openai_base_url),
@@ -933,7 +941,7 @@ Consider stored / second-order attacks carefully:
                 f"https://generativelanguage.googleapis.com/v1beta/models/"
                 f"{model}:generateContent?key={api_key}"
             )
-            async with httpx.AsyncClient(timeout=self.payload_gen.llm_stream_timeout_seconds) as client:
+            async with llm_gate.async_client(timeout=self.payload_gen.llm_stream_timeout_seconds) as client:
                 resp = await client.post(
                     url,
                     json={"contents": [{"parts": [{"text": prompt}]}]},

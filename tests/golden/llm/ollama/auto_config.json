@@ -1,0 +1,14 @@
+[
+ {
+  "method": "POST",
+  "url": "http://127.0.0.1:1/api/generate",
+  "headers": {
+   "accept": "*/*",
+   "connection": "keep-alive",
+   "content-type": "application/json",
+   "host": "127.0.0.1:1",
+   "user-agent": "python-httpx"
+  },
+  "body": "{\"model\":\"llama3\",\"options\":{\"num_predict\":1200,\"temperature\":0.3},\"prompt\":\"あなたはWebセキュリティスキャナー「WScan」の設定アシスタントです。\\nユーザーから以下の情報を受け取り、最適なスキャン設定をJSON形式で返してください。\\n\\n利用可能なチェック一覧:\\n  sqli           - SQLインジェクション\\n  xss            - 反射型・格納型XSS\\n  dom_xss        - DOM-based XSS (Playwrightでシンクフック)\\n  os             - OSコマンドインジェクション\\n  ssti           - サーバーサイドテンプレートインジェクション\\n  path_traversal - パストラバーサル\\n  csrf           - CSRF\\n  header_injection - HTTPヘッダーインジェクション\\n  mail_header    - メールヘッダインジェクション\\n  open_redirect  - オープンリダイレクト\\n  clickjacking   - クリックジャッキング\\n  session        - セッション管理の問題\\n  privesc        - 権限昇格・未認証アクセス\\n\\n必ず以下のJSON形式のみ返してください（コードブロック不要）:\\n{\\n  \\\"checks\\\": [\\\"sqli\\\", \\\"xss\\\", ...],\\n  \\\"depth\\\": 2,\\n  \\\"headless\\\": false,\\n  \\\"skip_registration\\\": true,\\n  \\\"exclude_urls\\\": [],\\n  \\\"exclude_fields\\\": [],\\n  \\\"max_forms\\\": 50,\\n  \\\"timeout\\\": 30,\\n  \\\"notes\\\": \\\"設定の根拠・注意事項\\\",\\n  \\\"warnings\\\": \\\"禁止事項に関する警告（守るべき点）\\\",\\n  \\\"prohibited_reminder\\\": \\\"禁止事項の再確認メッセージ\\\"\\n}\\n\\n\\nlogin page at /login\",\"stream\":false}"
+ }
+]
