@@ -650,6 +650,12 @@ SETTINGS_PAGE = frozenset({
     "webhook_url", "notify_min_severity", "retention_days", "retention_max_scans", "retention_max_bytes",
     "ws_queue_limit", "event_history_limit", "oob_domain", "oob_host", "oob_mailbox", "oob_password",
     "oob_port", "oob_protocol", "oob_use_ssl", "oob_username",
+    # サーバー設定のカード（wscan/server_settings.py の宣言から描く）。
+    "allowed_target_hosts", "denied_target_hosts", "allowed_ws_origins", "trust_proxy",
+    "scan_timeout_minutes", "assessment_memory", "component_intel.eol_base_url",
+    "component_intel.osv_base_url", "component_intel.nvd_base_url", "component_intel.nvd_enabled",
+    "component_intel.timeout", "nvd_api_key", "mfa_code_length", "mfa_code_regex", "mfa_email_timeout",
+    "mfa_email_interval", "mfa_email_page_size",
 })
 
 
@@ -659,12 +665,8 @@ def _not_on_screen(reason, names):
 
 # 画面に置かない設定と、その理由。
 NOT_ON_SCREEN: dict[str, str] = {
-    **_not_on_screen("サーバー設定の画面で提供予定",
-                     "allowed_target_hosts denied_target_hosts allowed_ws_origins trust_proxy "
-                     "scan_timeout_minutes ws_send_timeout_seconds assessment_memory "
-                     "component_intel.eol_base_url component_intel.osv_base_url component_intel.nvd_base_url "
-                     "component_intel.nvd_enabled component_intel.timeout nvd_api_key laya mfa_code_length "
-                     "mfa_code_regex mfa_email_timeout mfa_email_interval mfa_email_page_size"),
+    **_not_on_screen("配信の内部調整。設定ファイルで指定する", "ws_send_timeout_seconds"),
+    **_not_on_screen("CLI の triage だけが使う。serve の検査は呼び出さない", "laya"),
     **_not_on_screen("接続の編集画面で提供予定",
                      "llm_connections role_connections llm_fallback llm_runtime llm_concurrency "
                      "llm_env_model llm_api_keys"),
@@ -895,6 +897,34 @@ def _reduced(new, old):
     return (new or 0) > 0 and ((old or 0) <= 0 or new < old)
 
 
+def _scope_widened(new, old):
+    from wscan.server_settings import hosts_outside
+
+    return bool(old) and (not new or bool(hosts_outside(new, old)))
+
+
+def _denial_removed(new, old):
+    return bool({str(v).lower() for v in old or []} - {str(v).lower() for v in new or []})
+
+
+def _origins_added(new, old):
+    from wscan.server_settings import origins_outside
+
+    return bool(origins_outside(new or [], old or []))
+
+
+def _limit_loosened(new, old):
+    return (old or 0) > 0 and ((new or 0) <= 0 or new > old)
+
+
+def _intel_url_changed(new, old):
+    from wscan.server_settings import SETTINGS
+
+    builtin = {v.builtin for v in SETTINGS.values() if v.kind == "url"}
+    # 内部の宛先も確認する（検査の対象を制限していても、ここで指定した先へは照会が出る）。
+    return new not in builtin and str(new).rstrip("/") != str(old).rstrip("/")
+
+
 # キー -> (基準値より危険な側へ変わるかの判定, 理由)。理由に設定値は入れない。
 RISKY: dict[str, tuple] = {
     "allow_state_changing_probes": (_turned_on, "対象のデータを書き換える可能性がある検査を有効にします"),
@@ -910,6 +940,15 @@ RISKY: dict[str, tuple] = {
     "webhook_url": (_destination_changed, "通知（検査対象と結果の要約）の送信先を変えます"),
     **{key: (_reduced, "保持の上限を減らします。超えた古い検査結果は削除されます")
        for key in ("retention_days", "retention_max_scans", "retention_max_bytes")},
+    "allowed_target_hosts": (_scope_widened, "検査してよい対象ホストを広げます"),
+    "denied_target_hosts": (_denial_removed, "検査を拒否する対象ホストを外します"),
+    "allowed_ws_origins": (_origins_added, "この画面の操作を許す接続元を増やします"),
+    "trust_proxy": (_turned_on, "X-Forwarded-For を信頼します。プロキシを置かずに有効にすると接続元を偽れます"),
+    "scan_timeout_minutes": (_limit_loosened, "検査の時間制限を緩めます"),
+    "assessment_memory": (_turned_on, "レビュー済みの情報を他の評価でも使える候補にします"),
+    **{f"component_intel.{name}_base_url": (_intel_url_changed, "対象の製品とバージョンの照会先を変えます")
+       for name in ("eol", "osv", "nvd")},
+    "component_intel.nvd_enabled": (_turned_on, "対象の製品とバージョンを NVD へ照会します"),
 }
 
 

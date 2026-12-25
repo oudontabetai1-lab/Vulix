@@ -85,7 +85,7 @@
   "open_report": [false, false, false],
   "openai_base_url": ["", "", ""],
   "openai_model": ["gpt-4o-mini", "gpt-4o-mini", "gpt-4o-mini"],
-  "output_dir": [null, null, null],
+  "output_dir": [null, "<tmp>/<scan-id>", "<tmp>/<scan-id>"],
   "passive_observation": [false, false, false],
   "payloads_file": [null, null, null],
   "popup_header_intercept": [false, false, false],

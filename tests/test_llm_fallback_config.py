@@ -129,6 +129,9 @@ class FakeMonitor:
     def has_operator(self):
         return self.operator
 
+    def bind_scan_dir(self, name):
+        pass
+
     async def emit_intervention_state(self, **state):
         self.events.append(("intervention", state))
 

@@ -486,6 +486,42 @@
     mailCard.appendChild(mailForm);
     root.appendChild(mailCard);
 
+    // ── サーバー設定（項目はサーバーの宣言から描く） ──
+    const serverCard = document.createElement('div');
+    serverCard.className = 'ui-card';
+    serverCard.id = 'serverCard';
+    const serverTitle = document.createElement('h3');
+    serverTitle.className = 'ui-card-title';
+    serverTitle.textContent = 'サーバー設定';
+    const serverNote = document.createElement('p');
+    serverNote.className = 'ui-note';
+    serverNote.textContent = '環境変数と設定ファイルの指定が優先です。指定された制限は、厳しくする方向だけ保存できます。';
+    const serverForm = document.createElement('form');
+    serverForm.className = 'ui-form';
+    serverForm.setAttribute('onsubmit', 'return false;');
+    const serverFields = document.createElement('div');
+    serverFields.id = 'serverFields';
+    const serverActions = document.createElement('div');
+    serverActions.className = 'ui-actions';
+    const saveServerBtn = document.createElement('button');
+    saveServerBtn.type = 'button';
+    saveServerBtn.id = 'saveServerBtn';
+    saveServerBtn.className = 'history-btn primary';
+    saveServerBtn.textContent = '変更を保存';
+    saveServerBtn.disabled = true;
+    const serverStatus = document.createElement('span');
+    serverStatus.id = 'serverStatus';
+    serverStatus.className = 'ui-status-text';
+    serverStatus.setAttribute('aria-live', 'polite');
+    serverActions.appendChild(saveServerBtn);
+    serverActions.appendChild(serverStatus);
+    serverForm.appendChild(serverFields);
+    serverForm.appendChild(serverActions);
+    serverCard.appendChild(serverTitle);
+    serverCard.appendChild(serverNote);
+    serverCard.appendChild(serverForm);
+    root.appendChild(serverCard);
+
     // ── 2.5. Retention Policy & Monitor Buffer Card ──
     const retentionCard = document.createElement('div');
     retentionCard.className = 'ui-card';
@@ -746,6 +782,9 @@
       wsQueueLimitInput: wsQueueLimitInput,
       eventHistoryLimitInput: eventHistoryLimitInput,
       saveRetentionBtn: saveRetentionBtn,
+      serverFields: serverFields,
+      saveServerBtn: saveServerBtn,
+      serverStatus: serverStatus,
       mailInputs: mailInputs,
       mailStatus: mailStatus,
       mailNote: mailNote,
@@ -762,6 +801,106 @@
       configTableWrap: tableWrap,
       configTableBody: tbody,
     };
+  }
+
+  const SERVER_SOURCES = { env: '環境変数', yaml: '設定ファイル', saved: '画面の保存値', default: '既定値' };
+  const LIST_KINDS = ['allow_hosts', 'deny_hosts', 'origins'];
+  const NUMBER_KINDS = ['limit', 'number', 'integer'];
+
+  function fixedText(value) {
+    if (Array.isArray(value)) return value.join(', ');
+    if (typeof value === 'boolean') return value ? '有効' : '無効';
+    return String(value);
+  }
+
+  function serverFieldNote(item) {
+    const parts = [item.effect_label, `現在: ${SERVER_SOURCES[item.source] || item.source}`];
+    if (item.unreadable) parts.unshift('保存値に読めない部分があります（保存し直すと、読めない部分は消えます）');
+    if (item.mode === 'readonly') {
+      parts.push('指定があるためこの画面では変更できません');
+    } else if (item.mode === 'tighten') {
+      parts.push(`指定（${fixedText(item.fixed)}）より厳しくする方向だけ保存できます`);
+    }
+    return parts.join('。') + '。';
+  }
+
+  /** 宣言 1 件を描き、読み取り関数を返す。 */
+  function renderServerField(parent, item, onDelete, onResave) {
+    const group = document.createElement('div');
+    group.className = 'ui-form-group';
+    group.dataset.key = item.key;
+    const id = `server-${item.key.replace(/\./g, '-')}`;
+    const label = document.createElement('label');
+    label.className = 'ui-label';
+    label.htmlFor = id;
+    label.textContent = item.label;
+    const list = LIST_KINDS.includes(item.kind);
+    const input = document.createElement(list ? 'textarea' : 'input');
+    input.id = id;
+    let read;
+    if (item.kind === 'flag') {
+      input.type = 'checkbox';
+      input.checked = item.value === true;
+      label.className = 'ui-checkbox-label';
+      label.textContent = '';
+      label.appendChild(input);
+      label.appendChild(document.createTextNode(' ' + item.label));
+      group.appendChild(label);
+      read = () => input.checked;
+    } else {
+      input.className = 'ui-input';
+      input.autocomplete = 'off';
+      if (list) {
+        input.rows = 3;
+        input.value = (item.value || []).join('\n');
+        read = () => input.value.split(/[\n,]/).map((v) => v.trim()).filter(Boolean);
+      } else if (item.kind === 'secret') {
+        input.type = 'password';
+        input.autocomplete = 'new-password';
+        input.placeholder = item.set ? '設定済み（変更時のみ入力）' : '';
+        read = () => input.value;
+      } else if (NUMBER_KINDS.includes(item.kind)) {
+        input.type = 'number';
+        input.step = 'any';
+        input.value = String(item.value);
+        read = () => (input.value.trim() === '' ? '' : Number(input.value));
+      } else {
+        input.type = 'text';
+        input.value = item.value || '';
+        read = () => input.value;
+      }
+      group.appendChild(label);
+      group.appendChild(input);
+    }
+    input.disabled = item.mode === 'readonly';
+    const note = document.createElement('p');
+    note.className = 'ui-note';
+    note.id = `${id}-note`;
+    note.textContent = (item.help ? item.help + ' ' : '') + serverFieldNote(item);
+    input.setAttribute('aria-describedby', note.id);
+    group.appendChild(note);
+    if (item.saved) {
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'history-btn';
+      remove.textContent = '保存値を削除';
+      remove.setAttribute('aria-label', `${item.label}の保存値を削除`);
+      remove.addEventListener('click', () => onDelete(item.key));
+      group.appendChild(remove);
+    }
+    // 読めない保存値は、値を変えなくても今の内容で保存し直せる。
+    if (item.unreadable && item.kind !== 'secret' && item.mode !== 'readonly') {
+      const resave = document.createElement('button');
+      resave.type = 'button';
+      resave.className = 'history-btn';
+      resave.textContent = 'この内容で保存し直す';
+      resave.setAttribute('aria-label', `${item.label}をこの内容で保存し直す`);
+      resave.addEventListener('click', () => onResave(item.key, read()));
+      group.appendChild(resave);
+    }
+    parent.appendChild(group);
+    const initial = JSON.stringify(read());
+    return { key: item.key, read: read, changed: () => JSON.stringify(read()) !== initial };
   }
 
   /**
@@ -1275,7 +1414,88 @@
       return mailRequest(() => scope.post(MAIL_URL, body), '保存しました');
     }
 
+    const SERVER_URL = '/api/v1/settings/server';
+    let serverInputs = [];
+
+    async function loadServerSettings() {
+      try {
+        const res = await scope.get(SERVER_URL);
+        if (!res || !res.ok || !res.data || !Array.isArray(res.data.settings)) {
+          if (!(res && res.isAborted && res.isAborted())) {
+            dom.serverStatus.textContent = (res && res.data && res.data.error) || 'サーバー設定を取得できません（利用不可）。';
+          }
+          return;
+        }
+        dom.serverFields.replaceChildren();
+        const groups = new Map();
+        serverInputs = res.data.settings.map(function (item) {
+          if (!groups.has(item.group)) {
+            const fieldset = document.createElement('fieldset');
+            const legend = document.createElement('legend');
+            legend.textContent = item.group;
+            fieldset.appendChild(legend);
+            dom.serverFields.appendChild(fieldset);
+            groups.set(item.group, fieldset);
+          }
+          return renderServerField(groups.get(item.group), item, deleteServerSetting,
+            (key, value) => postServerSettings({ [key]: value }));
+        });
+        (res.data.notices || []).forEach(function (notice) {
+          const p = document.createElement('p');
+          p.className = 'ui-status error';
+          p.textContent = notice.reason;
+          dom.serverFields.appendChild(p);
+        });
+        dom.saveServerBtn.disabled = false;
+      } catch (_) {
+        dom.serverStatus.textContent = 'サーバー設定を取得できません（利用不可）。';
+      }
+    }
+
+    // 保存と削除の応答を表示し、成功したら読み直す。
+    async function finishServerChange(res, done) {
+      if (!res || !res.ok) {
+        dom.serverStatus.textContent = (res && res.data && res.data.error) || '保存に失敗しました';
+        return;
+      }
+      await loadServerSettings();
+      dom.serverStatus.textContent = done;
+    }
+
+    function saveServerSettings() {
+      const values = {};
+      serverInputs.forEach(function (field) {
+        if (field.changed()) values[field.key] = field.read();
+      });
+      if (!Object.keys(values).length) {
+        dom.serverStatus.textContent = '変更はありません';
+        return;
+      }
+      postServerSettings(values);
+    }
+
+    function postServerSettings(values) {
+      dom.serverStatus.textContent = '保存中…';
+      global.VulixConfirmRisk.checkSave(SERVER_URL, { values: values },
+        async (payload) => finishServerChange(await scope.post(SERVER_URL, payload), '保存しました'),
+        () => { dom.serverStatus.textContent = '保存しませんでした'; });
+    }
+
+    async function deleteServerSetting(key) {
+      const url = `${SERVER_URL}/${encodeURIComponent(key)}`;
+      const checked = await scope.delete(`${url}?check=true`);
+      if (!checked || !checked.ok) return finishServerChange(checked, '');
+      const confirmed = global.VulixConfirmRisk.ask(checked.data.warnings, checked.data.notices);
+      if (!confirmed) {
+        dom.serverStatus.textContent = '削除しませんでした';
+        return undefined;
+      }
+      const query = confirmed.map((k) => `confirm=${encodeURIComponent(k)}`).join('&');
+      return finishServerChange(await scope.delete(query ? `${url}?${query}` : url), '削除しました');
+    }
+
     // Attach listeners
+    dom.saveServerBtn.addEventListener('click', saveServerSettings);
     dom.saveMailBtn.addEventListener('click', saveMailSettings);
     dom.testMailBtn.addEventListener('click', () => mailRequest(
       () => scope.post(`${MAIL_URL}/test`), '接続できました（保存済みの値を使いました）'));
@@ -1329,6 +1549,7 @@
     loadOobSettings();
     loadRetentionSettings();
     loadMailSettings();
+    loadServerSettings();
     loadConfigData();
 
     return {
@@ -1343,6 +1564,7 @@
         loadOobSettings();
         loadRetentionSettings();
         loadMailSettings();
+        loadServerSettings();
         loadConfigData();
       },
     };

@@ -479,7 +479,8 @@ TYPED = {"mfa_email_address": "me@mail.example", "mfa_email_imap_host": "imap.ow
     ({}, {}, ENV_MAILBOX, {}, "server"),
     ({}, YAML_MAILBOX, {}, {}, "server"),
     ({"mfa_email_account": "registered"}, {}, {}, MAIL, "server"),
-    ({}, {}, {"WSCAN_MFA_EMAIL_IMAP_HOST": "other.example"}, MAIL, "server"),
+    # 保存したメールは使えないので、設定した送り先でも原因の指定を知らせる（扱いはサーバーのメール）。
+    ({}, {}, {"WSCAN_MFA_EMAIL_IMAP_HOST": "other.example"}, MAIL, "conflict"),
     ({}, {}, ENV_PASSWORD, MAIL, "server"),
     ({}, {"mfa_email_imap_password": "dummy-yaml"}, {}, MAIL, "server"),
     ({}, {}, {}, {**MAIL, "password": ""}, "server"),
@@ -489,14 +490,16 @@ def test_server_mail_codes_are_typed_only_into_configured_targets(request_, yaml
     for url, configured in (("https://other.example/", False), ("https://app.example/", True)):
         resolved, withheld = main.bind_server_secrets(
             {"url": url, "mfa_type": "email", "mfa_own_mailbox": True, **request_}, defaults, env, saved)
-        used = kind == "own" or (kind == "server" and configured)
+        used = kind == "own" or (kind in ("server", "conflict") and configured)
         assert resolved["mfa_type"] == ("email" if used else "")
         # 判定の結果は要求から受け取らない。
         assert resolved.get("mfa_own_mailbox", False) is (kind == "own")
         reasons = [n["reason"] for n in withheld if n["key"] == "mfa_email"]
-        assert bool(reasons) is (not used)
+        assert bool(reasons) is (not used or kind == "conflict")
         assert "dummy" not in json.dumps(withheld)
-        if kind.startswith("mfa_email_"):
+        if kind == "conflict":
+            assert "WSCAN_MFA_EMAIL_IMAP_HOST" in reasons[0] and "scan.target_urls" not in reasons[0]
+        elif kind.startswith("mfa_email_"):
             assert kind in reasons[0] and "scan.target_urls" not in reasons[0]
         elif reasons:
             assert "scan.target_urls" in reasons[0] and "検査の画面" in reasons[0]
@@ -744,3 +747,43 @@ def test_agent_reports_record_withheld_secrets(tmp_path, monkeypatch, mode):
 
     asyncio.run(asyncio.wait_for(scenario(), 30))
     assert built[0].wave_errors == ["secret_withheld:bearer"]
+
+
+_SAVED = {"address": "me@mail.example", "host": "imap.saved.example", "password": "dummy-saved-pass"}
+_APP = "https://app.example/"
+
+
+@pytest.mark.parametrize("target,defaults,env,name", [
+    (_APP, {}, {"WSCAN_MFA_EMAIL_IMAP_HOST": "imap.env.example"}, "環境変数 WSCAN_MFA_EMAIL_IMAP_HOST"),
+    ("https://other.example/", {"mfa_email_imap_host": "imap.yaml.example"}, {},
+     "設定ファイルの auth.mfa_email_imap_host"),
+])
+def test_saved_mail_that_cannot_be_used_says_why_and_the_fix_works(target, defaults, env, name):
+    request_ = {"url": target, "mfa_type": "email"}
+    defaults = {"login_url": _APP, **defaults}
+    _, withheld = main.bind_server_secrets(request_, defaults, env, _SAVED)
+    reason = next(n["reason"] for n in withheld if n["key"] == "mfa_email")
+    assert name in reason and "imap." not in reason and "dummy" not in reason
+    # 案内のとおり画面で 3 項目を指定すると使える。
+    typed = {**request_, "mfa_email_address": "me@mail.example", "mfa_email_imap_host": "imap.saved.example",
+             "mfa_email_imap_password": "dummy-typed-pass"}
+    resolved, withheld = main.bind_server_secrets(typed, defaults, env, _SAVED)
+    assert resolved["mfa_own_mailbox"] is True and not withheld
+    # 指定を外しても使える。
+    resolved, withheld = main.bind_server_secrets(request_, {"login_url": _APP}, {}, _SAVED)
+    assert resolved["mfa_email_imap_password"] == "dummy-saved-pass" and not withheld
+
+
+def test_scan_without_any_mail_setting_gets_a_fitting_notice():
+    resolved, withheld = main.bind_server_secrets(
+        {"url": "https://other.example/", "mfa_type": "email"}, {"login_url": _APP}, {}, {})
+    reason = next(n["reason"] for n in withheld if n["key"] == "mfa_email")
+    assert resolved["mfa_type"] == "" and "指定が無く" in reason and "サーバーに設定した値" not in reason
+
+
+@pytest.mark.parametrize("value", [" email ", "Email", "\temail\n"])
+def test_mfa_type_is_read_the_same_way_by_serve_and_engine(value):
+    from wscan.mfa import MFAConfig
+
+    assert MFAConfig.from_env({}, overrides={"type": value}).type == "email"
+    assert MFAConfig.from_env({}, overrides={"type": "   "}).type == "none"

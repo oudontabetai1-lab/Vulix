@@ -33,7 +33,7 @@ from wscan.settings_schema import (
 )
 from wscan.request_paths import REQUEST_PATH_FIELDS, RequestPathError  # noqa: E402
 from wscan.mfa import (  # noqa: E402
-    MAIL_KEYS, imap_destination, mail_layers, merge_saved_mail, own_mailbox_problems,
+    MAIL_KEYS, imap_destination, mail_layers, merge_saved_mail, own_mailbox_problems, saved_mail_conflicts,
 )
 
 # ──────────────────────────────────────────────────────────────────
@@ -820,6 +820,12 @@ _WITHHELD_MAIL_HINT = (
 _INCOMPLETE_MAIL_REASON = (
     "パスワードを指定したメール（画面の保存値を含む）は利用者のメールとして使いますが、{items} が足りないか不正です。"
     "登録アカウントなどには切り替えません。{fix}")
+_SAVED_MAIL_CONFLICT_REASON = (
+    "画面で保存した MFA メールは、{items} と送り先が違うため使いません。どちらかをそろえる（設定ファイルと環境変数の変更は"
+    "サーバーの再起動が必要）か、検査の画面のメール MFA 欄にメールアドレス・IMAP ホスト・パスワードを指定してください。")
+_NO_MAIL_REASON = (
+    "この検査にはメールの指定が無く、送り先が設定ファイルと違うため、メール MFA を使いません。"
+    "検査の画面のメール MFA 欄にメールアドレス・IMAP ホスト・パスワードを指定してください。")
 _MAIL_ITEM_NAMES = {
     "mfa_email_address": "メールアドレス（mfa_email_address、name@example.com の形）",
     "mfa_email_imap_host": "IMAP ホスト（mfa_email_imap_host）",
@@ -885,9 +891,22 @@ def bind_server_secrets(cfg: dict, defaults: dict, environ, saved=None) -> tuple
                 resolved["mfa_type"] = ""
             else:
                 resolved["mfa_own_mailbox"] = True
-        elif not _secret_destination_matches("mfa_email", resolved, defaults):
-            withheld.append("mfa_email")
-            resolved["mfa_type"] = ""
+        else:
+            if not _secret_destination_matches("mfa_email", resolved, defaults):
+                withheld.append("mfa_email")
+                resolved["mfa_type"] = ""
+                named = ("mfa_email_account", *(k for name, k in MAIL_KEYS.items() if name != "ssl"))
+                if not (any(resolved.get(k) for k in named) or configured_mail or env_mail
+                        or defaults.get("mfa_email_account")
+                        or environ.get("WSCAN_MFA_EMAIL_ACCOUNT", "").strip()):
+                    mail_reason = _NO_MAIL_REASON
+            # 保存したパスワードが要るのに、ほかの指定と送り先が違って補えなかった。
+            conflicts = [] if password_before_saved or env_mail.get("password") else saved_mail_conflicts(
+                cfg, defaults, environ, saved or {})
+            if conflicts:
+                mail_reason = _SAVED_MAIL_CONFLICT_REASON.format(items="、".join(conflicts))
+                if "mfa_email" not in withheld:
+                    withheld.append("mfa_email")
     # 実際の送信先が設定外の検査には、環境変数の API キーを付けない（llm_endpoint.resolve_api_key）。
     # 要求が base URL を省くと env か公式の宛先になるので、要求の欄でなく解決後の値で判定する。
     providers = (cfg.get("llm"), cfg.get("hybrid_llm") if cfg.get("hybrid_mode") else None)
@@ -3945,24 +3964,19 @@ async def run_serve(args):
         "ws_send_timeout_seconds": saved_retention.get("ws_send_timeout_seconds", _CFG.get("ws_send_timeout_seconds", 2.0)),
     })
 
-    def _split_hosts(env_name: str, cfg_key: str) -> list:
-        raw = os.environ.get(env_name, "")
-        if raw.strip():
-            return [h.strip() for h in raw.replace(",", " ").split() if h.strip()]
-        return list(_CFG.get(cfg_key, []) or [])
-    monitor.allowed_target_hosts = _split_hosts("WSCAN_ALLOWED_HOSTS", "allowed_target_hosts")
-    monitor.denied_target_hosts = _split_hosts("WSCAN_DENIED_HOSTS", "denied_target_hosts")
-    try:
-        monitor.scan_max_seconds = float(
-            os.environ.get("WSCAN_SCAN_TIMEOUT_MIN", _CFG.get("scan_timeout_minutes", 0)) or 0
-        ) * 60
-    except (TypeError, ValueError):
-        monitor.scan_max_seconds = 0
-    _tp = os.environ.get("WSCAN_TRUST_PROXY", "")
-    monitor.trust_proxy = (
-        _tp.strip().lower() in ("1", "true", "yes", "on") if _tp.strip()
-        else bool(_CFG.get("trust_proxy", False))
-    )
+    # 対象と接続の制限など（env > config/wscan.yaml > 画面の保存）。
+    from wscan.engine import _component_intel_config
+    from wscan import server_settings
+    monitor.server_configured = server_settings.file_values(_CFG, _component_intel_config())
+    monitor.apply_server_settings()
+    # 名前だけを出し、値は出さない。
+    if used := server_settings.saved_in_effect(monitor.server_configured, os.environ, monitor.saved_server()):
+        console.print(f"[dim]画面の保存値が効いている項目: {'、'.join(used)}[/dim]")
+    if broken := server_settings.unreadable(monitor.stored_server()):
+        console.print("[yellow]保存値を読めない項目: "
+                      f"{'、'.join(server_settings.SETTINGS[k].label for k in broken)}[/yellow]")
+    if blocked := monitor.saved_settings_error():
+        console.print(f"[yellow]{blocked}[/yellow]")
     if monitor.allowed_target_hosts:
         console.print(f"[dim]対象スコープ(許可): {', '.join(monitor.allowed_target_hosts)}[/dim]")
     if monitor.denied_target_hosts:
@@ -4054,6 +4068,8 @@ async def run_serve(args):
                                 restored=output_masks.restored_urls(cfg, resolved)):
             return await run_one_scan(cfg)
 
+    from wscan import server_settings
+
     async def run_one_scan(cfg):
         """Run a single scan for one submitted config and return when done.
 
@@ -4100,7 +4116,8 @@ async def run_serve(args):
         # 保存済み・定期実行を含め、使う時点でもパスと URL を検査する。
         try:
             _paths = monitor.request_paths(cfg)
-            _rejected = monitor._config_scope_error(cfg) or monitor._llm_policy_error(cfg)
+            _rejected = (monitor.saved_settings_error() or monitor._config_scope_error(cfg)
+                         or monitor._llm_policy_error(cfg))
         except RequestPathError as exc:
             _rejected = str(exc)
         if _rejected:
@@ -4249,6 +4266,7 @@ async def run_serve(args):
             try:
                 agent_engine = AgentEngine(
                     url=url,
+                    output_dir=monitor.reserved_output_dir(),
                     report_lang=cfg.get("report_lang", _CFG.get("report_lang", "ja")),
                     llm_provider=cfg.get("llm", "claude") or "claude",
                     llm_model=cfg.get("agent_model", "") or "",
@@ -4545,10 +4563,21 @@ async def run_serve(args):
             _hdrs = _apply_bearer_to(
                 _coerce_headers(cfg.get("headers")), cfg.get("bearer", "") or ""
             )
+            _engine_args = engine_args_from_request(cfg, _CFG)
+            # 出力先は受付で決めた ID と同じ名前にする（指定があればそのまま）。
+            _engine_args["output_dir"] = _engine_args["output_dir"] or monitor.reserved_output_dir()
+            # 画面で保存したサーバー設定のうち、次の検査から効くもの。
+            _server_args, _server_notices = server_settings.engine_overrides(
+                monitor.server_configured, os.environ, monitor.saved_server())
+            _engine_args.update(_server_args)
+            for notice in _server_notices:
+                monitor.withheld.append(notice)
+                await monitor.emit_status(f"認証情報を使わずに検査します: {notice['key']}。{notice['reason']}",
+                                          "warning")
             engine = ScanEngine(
                 # 要求と設定ファイルから決まる値は宣言（settings_schema.WIRING）から作る。
                 # 下は、この場で検証・合成する値。
-                **engine_args_from_request(cfg, _CFG),
+                **_engine_args,
                 url=url,
                 monitor=monitor,
                 checks=checks,
@@ -4772,7 +4801,7 @@ async def run_serve(args):
                 # ハングしたスキャンの自動停止（watchdog）。
                 if monitor.watchdog_check():
                     console.print(
-                        f"[yellow]watchdog: スキャンが上限時間({monitor.scan_max_seconds:.0f}秒)を"
+                        f"[yellow]watchdog: スキャンが上限時間({monitor._scan_limit:.0f}秒)を"
                         f"超えたため中断を要求しました。[/yellow]"
                     )
                 sid = monitor.trigger_due_schedules()

@@ -396,7 +396,13 @@ def test_assessment_switch_clears_url_selection_and_evidence_completely(ui_harne
 
         page.locator('[data-route="history"]').click()
         page.locator("#summarySurface").wait_for(state="visible")
-        page.wait_for_function("() => document.querySelectorAll('#summarySurface table tbody tr').length >= 1")
+        # 直前の Portal の行が残っていても進まないよう、履歴の画面の取得が終わるまで待つ。
+        page.wait_for_function("""() => {
+            const surface = document.querySelector('#summarySurface');
+            const fetched = surface.querySelector('.summary-fetched-at');
+            return Boolean(surface.querySelector('[aria-label="スキャン履歴検索"]'))
+                && fetched.textContent !== '取得中' && surface.querySelectorAll('table tbody tr').length >= 1;
+        }""")
         history_text = page.locator("#summarySurface").inner_text()
         assert "beta.internal.local" in history_text
         assert "20261220_050000" not in history_text, f"Alpha scan listed in beta History: {history_text}"

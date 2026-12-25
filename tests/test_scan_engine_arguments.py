@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,7 +44,9 @@ def _plain(value, tmp_path):
             return "<default checks>"
         return [_plain(v, tmp_path) for v in value]
     if isinstance(value, (str, Path)):
-        return str(value).replace(str(tmp_path), "<tmp>").replace(str(main._CONFIG_PATH.parent.parent), "<repo>")
+        text = str(value).replace(str(tmp_path), "<tmp>").replace(str(main._CONFIG_PATH.parent.parent), "<repo>")
+        # serve は受付で決めた名前（時刻）の出力先を渡す。
+        return re.sub(r"<tmp>/\d{8}_\d{6}(_\d+)?$", "<tmp>/<scan-id>", text)
     if value is None or isinstance(value, (bool, int, float)):
         return value
     return f"<{type(value).__name__}>"
@@ -167,6 +170,45 @@ def test_engine_arguments_of_unchanged_settings(tmp_path, monkeypatch):
     if os.environ.get("UPDATE_SNAPSHOT"):
         PAYLOAD_SNAPSHOT.write_text(json.dumps(payload, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     assert payload == json.loads(PAYLOAD_SNAPSHOT.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("slow", ["boot", "socket"])
+def test_first_start_click_waits_for_the_websocket(tmp_path, monkeypatch, slow):
+    """画面を開いて最初の開始は Monitor の起動中・接続中に届く。未接続として捨てない。"""
+    from playwright.async_api import async_playwright
+    from starlette.websockets import WebSocket
+
+    require_browser()
+    captured = _isolate(monkeypatch, tmp_path)
+    accept = WebSocket.accept
+
+    async def slow_accept(self, *args, **kwargs):
+        await asyncio.sleep(1)  # iframe の load より後に接続が開く
+        await accept(self, *args, **kwargs)
+
+    async def slow_boot(route):
+        if route.request.frame.url.endswith("/monitor"):
+            await asyncio.sleep(1)  # iframe の load より後に connect() する
+        await route.continue_()
+
+    if slow == "socket":
+        monkeypatch.setattr(WebSocket, "accept", slow_accept)
+    target = "http://127.0.0.1:9/"
+
+    async def scenario():
+        async with _serve(monkeypatch) as client, async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            page = await browser.new_page()
+            if slow == "boot":
+                await page.route("**/api/config/defaults", slow_boot)
+            await page.goto(f"{client.base_url}/app#/setup", wait_until="domcontentloaded")
+            await page.locator("#cfgInputUrl").fill(target)
+            await page.locator("#setupStartScanBtn").click()
+            await _until(lambda: captured)
+            await browser.close()
+
+    asyncio.run(scenario())
+    assert [c["url"] for c in captured] == [target]
 
 
 def test_yaml_exclusions_apply_at_every_entry_and_never_replace_requested_ones(tmp_path, monkeypatch):

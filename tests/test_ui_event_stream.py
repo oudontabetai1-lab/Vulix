@@ -1101,6 +1101,40 @@ class EventStreamChromiumIntegrationTests(unittest.TestCase):
 
             browser.close()
 
+    def test_browser_dashboard_start_scan_reports_a_connection_that_never_opens(self):
+        """A start accepted while CONNECTING is reported back if the socket closes without opening."""
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.goto(f"{self.base_url}/monitor", wait_until="domcontentloaded")
+            page.wait_for_function("() => window._eventStream?.ws?.readyState === 1")
+
+            result = page.evaluate("""
+                () => {
+                    const socket = new EventTarget();
+                    socket.readyState = 0;
+                    state.ws = socket;
+                    window._eventStream = null;
+                    const rejected = [];
+                    const ok = window.VulixAppBridge.startScan(
+                        { url: 'http://127.0.0.1:9/' }, { onRejected: (m) => rejected.push(m) });
+                    const before = rejected.length;
+                    socket.readyState = 3;
+                    socket.dispatchEvent(new Event('close'));
+                    socket.dispatchEvent(new Event('close'));
+                    return { ok, before, rejected };
+                }
+            """)
+
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["before"], 0)
+            self.assertEqual(len(result["rejected"]), 1)
+            self.assertIn("WebSocket未接続", result["rejected"][0])
+
+            browser.close()
+
     def test_browser_synthetic_state_gate_partial_and_failed_states_never_show_clean_negative(self):
         """Synthetic partial and failed event streams must display explicit non-pass states and never false clean-negative."""
         from playwright.sync_api import sync_playwright

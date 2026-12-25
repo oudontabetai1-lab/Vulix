@@ -50,6 +50,9 @@ class Monitor:
     def has_operator(self):
         return True
 
+    def bind_scan_dir(self, name):
+        pass
+
     async def emit_intervention_state(self, **state):
         pass
 

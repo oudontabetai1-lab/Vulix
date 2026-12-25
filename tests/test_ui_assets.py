@@ -382,6 +382,11 @@ EXPECTED_COMPONENT_SELECTORS = [
     ".setup-llm-effective-table",
     ".setup-llm-effective-table th, .setup-llm-effective-table td",
     ".setup-llm-effective-table th",
+    "#serverFields",
+    "#serverFields fieldset",
+    "#serverFields .ui-note",
+    "#serverFields .history-btn",
+    "#serverFields textarea",
 ]
 
 

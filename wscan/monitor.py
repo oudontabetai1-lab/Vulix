@@ -7,12 +7,14 @@ import collections
 import copy
 import datetime
 import hashlib
+import ipaddress
 import json
 import logging
 import os
 import re
 import secrets
 import shutil
+import socket
 import tempfile
 import ssl
 import time
@@ -21,8 +23,9 @@ import uuid
 import zipfile
 from pathlib import Path
 from typing import Set, Any, Iterable, Mapping, Optional
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
+import idna
 from fastapi import FastAPI, File, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import (
     HTMLResponse,
@@ -61,6 +64,16 @@ _UPLOAD_ALLOWED_EXT = {
 # OUTPUT_BASE 直下だが「スキャン成果物」ではない予約ディレクトリ。scan_id として
 # 解決させず、artifact 配信/削除ルートから隔離する（アップロードした秘匿ファイル保護）。
 _RESERVED_OUTPUT_NAMES = {"uploads", "context_chat", "flows"}
+# 画面が scan の ID として扱える名前（templates/ui の判定すべてが受け付ける範囲）。
+_SCREEN_SCAN_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
+_SCREEN_SCAN_ID_REFUSED = {".", "..", "__proto__", "constructor", "prototype", "null", "undefined"}
+
+
+def screen_scan_id(name: str) -> str:
+    """*name* を画面の scan ID に使えればそのまま、使えなければ空。"""
+    usable = (_SCREEN_SCAN_ID_RE.fullmatch(name) and name not in _SCREEN_SCAN_ID_REFUSED
+              and name.lower() not in _RESERVED_OUTPUT_NAMES)
+    return name if usable else ""
 ABORT_IDLE_MESSAGE = "実行中のスキャンはありません。"
 _DEFAULT_CRAWL_OUTPUT = "output/flows/manual_crawl.json"
 _LOCAL_URL_MESSAGE = "URL には http:// か https:// を指定してください。"
@@ -383,6 +396,41 @@ def _flow_validation_error(flows) -> Optional[str]:
     return None
 
 
+# URL のホストに現れない文字（ブラウザはその URL を開かない）。
+_FORBIDDEN_HOST_RE = re.compile(r"[\x00-\x20\x7f%/\\@#?<>\[\]^|:]")
+_IPV4_HOST_RE = re.compile(r"(0x[0-9a-f]*|[0-9]+)(\.(0x[0-9a-f]*|[0-9]+)){0,3}")
+
+
+def _scope_host(host: str) -> str:
+    """許可・拒否の照合に使う形。ブラウザが同じ宛先とみなす表記をそろえ、読めないホストは空にする。"""
+    host = unquote(host or "")
+    try:
+        if ":" in host:  # IPv6（ゾーン ID は宛先の比較に使わない）
+            address = ipaddress.IPv6Address(host.strip("[]").split("%")[0])
+            return str(address.ipv4_mapped or address)
+        # UTS-46: 全角、不可視文字、「。」などをそろえる。
+        host = idna.uts46_remap(host, std3_rules=False).strip(".")
+        if _FORBIDDEN_HOST_RE.search(host):
+            return ""
+        if _IPV4_HOST_RE.fullmatch(host):  # 127.1 や 0x7f000001（名前解決はしない）
+            return socket.inet_ntoa(socket.inet_aton(host))
+    except (OSError, ValueError, idna.IDNAError):
+        return ""
+    return ".".join(label if label.isascii() else "xn--" + label.encode("punycode").decode("ascii")
+                    for label in host.split("."))
+
+
+# 「\」はブラウザとほかの HTTP クライアントで宛先が変わる（``http://a\@b/``）ので通さない。
+_BACKSLASH_MESSAGE = (
+    "URL の「?」より前に「\\」があるため受け付けません。ブラウザとほかの HTTP クライアントで"
+    "宛先が変わります。「/」に直してください。"
+)
+
+
+def _backslash_before_query(url: str) -> bool:
+    return "\\" in re.split(r"[?#]", str(url))[0]
+
+
 def target_in_scope(url: str, allowed: list, denied: list) -> bool:
     """対象URLのホストがスキャン許可スコープ内かを判定する純粋関数。
 
@@ -391,14 +439,17 @@ def target_in_scope(url: str, allowed: list, denied: list) -> bool:
     - allowed が空なら（denied 以外は）許可。
     共有サーバーで範囲外/内部資産への誤爆・悪用を防ぐためのガード。
     """
-    host = _host_of(url)
+    if _backslash_before_query(url):
+        return False
+    # URL の前後の空白は engine も落とす。ホストの中の空白は落とさない。
+    host = _scope_host(_host_of(str(url).strip()))
     if not host:
         return False
     for d in (denied or []):
-        d = (d or "").lower().strip().strip(".")
+        d = _scope_host((d or "").strip())
         if d and (host == d or host.endswith("." + d)):
             return False
-    allow = [(a or "").lower().strip().strip(".") for a in (allowed or []) if (a or "").strip()]
+    allow = [_scope_host(a.strip()) for a in (allowed or []) if (a or "").strip()]
     if allow:
         return any(host == a or host.endswith("." + a) for a in allow)
     return True
@@ -523,6 +574,8 @@ class MonitorServer:
         self.default_scan_cfg: dict = {}
         # 危険な変更を比べる基準。serve が設定ファイルを解決した値を入れる（伏せていない）。
         self.risk_baseline: dict = {}
+        # 設定ファイルが指定したサーバー設定（server_settings.file_values。serve が設定する）。
+        self.server_configured: Optional[dict] = None  # serve だけが設定ファイルの指定を入れる
         # サーバーの秘密のうち要求に使わないものを返す関数（serve が差し込む）と、直近の検査の分。
         self.secret_binder = None
         self.withheld: list[dict] = []
@@ -534,6 +587,9 @@ class MonitorServer:
         self.notify_defaults: dict = {}
         # D: CI/CD REST API state
         self.api_scan_id: str = ""
+        self.reserved_scan_id: str = ""  # 受付時に決めた ID（reserve_scan_id）
+        self._reserved_ids: set[str] = set()  # このプロセスで決めた ID（使い回さない）
+        self._id_dirs: dict[str, str] = {}  # 名前を ID にしない出力先（ID → フォルダ名）
         self._api_scan_status: str = "idle"
         self._final_scan_status: Optional[str] = None
         self._terminal_status_event_emitted = False
@@ -574,6 +630,7 @@ class MonitorServer:
         # スキャンのウォッチドッグ（ハング対策。0=無効）。
         self.scan_max_seconds: float = 0
         self._scan_started_at: float = 0.0
+        self._scan_limit: float = 0  # この検査の時間制限（開始時に固定。途中の保存は次の検査から）
         self._watchdog_fired: bool = False
         # Optional RequestLogger (set by ScanEngine). Persists tested payloads
         # to payloads.jsonl alongside the HTTP request audit log.
@@ -695,11 +752,19 @@ class MonitorServer:
 
     def _scope_error(self, url: str, shown: str = "") -> Optional[str]:
         """対象URLが許可スコープ外なら理由文字列、許可内なら None。"""
+        if _backslash_before_query(url):
+            return _BACKSLASH_MESSAGE
         if target_in_scope(url, self.allowed_target_hosts, self.denied_target_hosts):
             return None
         # エラー文は伏せた後の値（*shown* は分割前の値を伏せたもの）からだけ組み立てる。
         shown = shown or redact_config_url(str(url))
         return f"対象ホストがスキャン許可スコープ外です: {_host_of(shown) or shown}"
+
+    def _target_error(self, url: str, shown: str = "") -> Optional[str]:
+        """開始を断る理由。制限が無いときも「\\」は断る。"""
+        if self.allowed_target_hosts or self.denied_target_hosts or _backslash_before_query(url):
+            return self._scope_error(url, shown)
+        return None
 
     def _resolve_config_urls(self, config: dict) -> tuple[dict, Optional[str]]:
         """画面が伏せた URL を実値へ戻す。伏字が残るなら拒否理由も返す。"""
@@ -767,10 +832,8 @@ class MonitorServer:
         urls += self._flow_nav_urls(config.get("flows"))
         if any(is_local_resource_url(str(u)) for u in urls):
             return _LOCAL_URL_MESSAGE
-        if not (self.allowed_target_hosts or self.denied_target_hosts):
-            return None
         for u in urls:
-            err = self._scope_error(u, shown.get(u, "") if isinstance(u, str) else "")
+            err = self._target_error(u, shown.get(u, "") if isinstance(u, str) else "")
             if err:
                 return err
         return None
@@ -859,6 +922,7 @@ class MonitorServer:
     def mark_scan_started(self) -> None:
         """スキャン開始時刻を記録し watchdog をリセットする。"""
         self._scan_started_at = time.time()
+        self._scan_limit = self.scan_max_seconds
         self._watchdog_fired = False
         if hasattr(self, "eta_estimator") and self.eta_estimator is not None:
             self.eta_estimator.reset()
@@ -882,13 +946,13 @@ class MonitorServer:
         """実行中スキャンが上限時間を超えていたら一度だけ abort を要求する。
 
         ブラウザのハング等で完了しないスキャンを自動停止し、serve を次の
-        スキャンへ進ませる。``scan_max_seconds`` が 0 のときは無効。
+        スキャンへ進ませる。開始時の ``scan_max_seconds`` が 0 なら無効。
         """
-        if not (self.scan_max_seconds and self.scan_in_progress and self._scan_started_at):
+        if not (self._scan_limit and self.scan_in_progress and self._scan_started_at):
             return False
         if self._watchdog_fired:
             return False
-        if time.time() - self._scan_started_at > self.scan_max_seconds:
+        if time.time() - self._scan_started_at > self._scan_limit:
             self._watchdog_fired = True
             try:
                 self.request_abort()
@@ -905,6 +969,8 @@ class MonitorServer:
         register_workspace_routes(app, self)
         from wscan.assessment_memory_api import assessment_memory_router
         app.include_router(assessment_memory_router(self))
+        from wscan.server_settings_api import server_settings_router
+        app.include_router(server_settings_router(self))
         app.mount("/ui", StaticFiles(directory=str(TEMPLATES_DIR / "ui")), name="ui")
 
         @app.middleware("http")
@@ -1804,6 +1870,8 @@ class MonitorServer:
                 checks = [c.strip() for c in checks.replace(",", " ").split() if c.strip()]
             if is_local_resource_url(url):
                 return JSONResponse({"error": _LOCAL_URL_MESSAGE}, status_code=400)
+            if _backslash_before_query(url):
+                return JSONResponse({"error": _BACKSLASH_MESSAGE}, status_code=400)
             sched = self.add_schedule(url, checks, int(body.get("depth", 2) or 2), interval)
             self._audit("schedule_add", self._client_ip(request), f"{url} ({interval}h)")
             return JSONResponse({"status": "ok", "schedule": sched})
@@ -2116,6 +2184,10 @@ class MonitorServer:
                 return JSONResponse(
                     {"error": url_err, "reason_code": "redacted_url"}, status_code=400
                 )
+            if blocked := self.saved_settings_error():
+                return JSONResponse(
+                    {"error": blocked, "reason_code": "saved_settings_unreadable"}, status_code=403
+                )
             scope_err = self._config_scope_error(resolved)
             if scope_err:
                 return JSONResponse({"error": scope_err}, status_code=403)
@@ -2163,7 +2235,7 @@ class MonitorServer:
             config = _without_derived_keys(config)
             self.scan_request_data = config
             self.scan_request_event.set()
-            self.api_scan_id = str(int(time.time()))
+            self.reserve_scan_id(resolved)
             if isinstance(config.get("assessment_id"), str) and config.get("assessment_id").strip():
                 if len(self._scan_assessments) >= 256:
                     self._scan_assessments.pop(next(iter(self._scan_assessments)), None)
@@ -2912,6 +2984,8 @@ class MonitorServer:
                 for u in (url, login, *target_urls, *access_urls) if u
             ):
                 return JSONResponse({"error": _LOCAL_URL_MESSAGE}, status_code=400)
+            if any(_backslash_before_query(u) for u in (url, login, *target_urls, *access_urls) if u):
+                return JSONResponse({"error": _BACKSLASH_MESSAGE}, status_code=400)
             try:
                 paths = self.request_paths(config)
             except RequestPathError as exc:
@@ -3058,7 +3132,7 @@ class MonitorServer:
         @app.delete("/api/v1/scans/{scan_id}")
         async def api_scan_delete(scan_id: str, request: Request):
             """Delete a scan's artifact folder."""
-            if self.scan_in_progress and scan_id == self.current_scan_id:
+            if self.scan_in_progress and self._dir_name(scan_id) == self._dir_name(self.current_scan_id):
                 return JSONResponse(
                     {"error": "実行中のスキャンは削除できません。"}, status_code=409
                 )
@@ -3575,6 +3649,7 @@ class MonitorServer:
 
     def _scan_dir(self, scan_id: str) -> Optional[Path]:
         """Resolve a scan id to its output folder, rejecting path traversal."""
+        scan_id = self._dir_name(scan_id)
         if not scan_id or "/" in scan_id or "\\" in scan_id or scan_id in (".", ".."):
             return None
         # OUTPUT_BASE 配下の非スキャン予約ディレクトリ（アップロード済み TLS 秘密鍵や
@@ -3902,7 +3977,7 @@ class MonitorServer:
         """UI の対象切替用に、選択可能な (assessment_id, scan_id) スコープ一覧を返す。"""
         scopes: list[dict[str, Any]] = []
         seen: set[tuple[str, str]] = set()
-        active_id = (self.current_scan_id or self.api_scan_id or "").strip()
+        active_id = (self.reserved_scan_id or self.current_scan_id or self.api_scan_id or "").strip()
         if active_id:
             active_dir = Path(self.output_dir) if self.output_dir else self._scan_dir(active_id)
             a_id = self._read_scan_assessment_id(active_dir, {})
@@ -3984,6 +4059,7 @@ class MonitorServer:
         scans: list[dict] = []
         if not OUTPUT_BASE.is_dir():
             return scans
+        ids = {name: scan_id for scan_id, name in self._id_dirs.items()}
         for d in OUTPUT_BASE.iterdir():
             if not d.is_dir():
                 continue
@@ -3991,7 +4067,7 @@ class MonitorServer:
             if d.name.lower() in _RESERVED_OUTPUT_NAMES:
                 continue
             info: dict[str, Any] = {
-                "id": d.name,
+                "id": ids.get(d.name, d.name),
                 "target": "",
                 "started_at": "",
                 # None = 件数を確証できない（欠落/破損/読取不能）。UI は 0 と混同しない。
@@ -4069,7 +4145,7 @@ class MonitorServer:
                 except Exception:
                     info["started_at"] = ""
             # Running scan: no evidence yet but it is the active output folder.
-            if self.scan_in_progress and d.name == self.current_scan_id:
+            if self.scan_in_progress and info["id"] == self.current_scan_id:
                 info["status"] = "scanning"
             from wscan.terminal_outcome import terminal_outcome
             completion_reasons = []
@@ -4256,7 +4332,10 @@ class MonitorServer:
         if not p.is_file():
             return {}
         try:
-            return json.loads(p.read_text(encoding="utf-8")) or {}
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("settings must be a JSON object")
+            return data
         except Exception:
             # 破損していたら握り潰さず .corrupt へ退避してログする（次回は空で再生成）。
             try:
@@ -4365,6 +4444,39 @@ class MonitorServer:
         from wscan.oob_email import resolve_oob_config
         return resolve_oob_config(settings_path=self._settings_path())
 
+    def stored_server(self) -> dict:
+        """保存ファイルの ``server``（未検査の値。NVD キーを含むので応答には入れない）。"""
+        from wscan.server_settings import RESTRICTIONS
+
+        raw = self._load_settings().get("server", {})
+        # object でなければ、どの制限が失われたか分からないので全部を読めない値にする。
+        return raw if isinstance(raw, dict) else dict.fromkeys(RESTRICTIONS)
+
+    def saved_server(self) -> dict:
+        """保存値のうち使える値。"""
+        from wscan.server_settings import load
+
+        return load(self.stored_server())
+
+    def saved_settings_error(self) -> str:
+        """保存した制限を読めず、新しい検査を始められないときの理由。"""
+        from wscan.server_settings import block_reason
+
+        return block_reason(self.stored_server())
+
+    def apply_server_settings(self) -> None:
+        """環境変数・設定ファイル・保存値を解決して、すぐ効く項目を差し替える。"""
+        from wscan.server_settings import values
+
+        current = values(self.server_configured, os.environ, self.saved_server())
+        self.allowed_target_hosts = current["allowed_target_hosts"]
+        self.denied_target_hosts = current["denied_target_hosts"]
+        self.allowed_ws_origins = [str(v).strip() for v in current["allowed_ws_origins"]]
+        self.trust_proxy = current["trust_proxy"]
+        self.scan_max_seconds = current["scan_timeout_minutes"] * 60
+        self.assessment_memory_config = {**self.assessment_memory_config,
+                                         "share_generalized": current["assessment_memory"]}
+
     def saved_mail(self) -> dict:
         """画面で保存した MFA メール（パスワードを含む。応答には入れない）。"""
         saved = self._load_settings().get("mfa_email")
@@ -4454,10 +4566,10 @@ class MonitorServer:
         ダッシュボード/API の開始処理と同じ状態セットを行うため、スケジューラ
         からも一貫した形でスキャンを起動できる。
         """
-        if self.scan_in_progress or self.scan_request_event.is_set():
-            return False
+        if self.scan_in_progress or self.scan_request_event.is_set() or self.saved_settings_error():
+            return False  # 定期実行は next_run を進めないので、直せば次の tick で始まる
         self.scan_request_data = _without_derived_keys(config)
-        self.api_scan_id = str(int(time.time()))
+        self.reserve_scan_id(self.scan_request_data)
         self._begin_scan_snapshot()
         self.api_scan_status = "scanning"
         self.api_findings = []
@@ -4521,7 +4633,8 @@ class MonitorServer:
         serve は同時1スキャンのため、起動するのは1件のみ（残りは次 tick）。
         起動できなければ（実行中/期限未到来）None。
         """
-        if self.scan_in_progress or self.scan_request_event.is_set():
+        # 保存した制限を読めない間は、読める要素だけのスコープ判定で next_run を進めない。
+        if self.scan_in_progress or self.scan_request_event.is_set() or self.saved_settings_error():
             return None
         schedules = self.list_schedules()
         now = time.time()
@@ -4720,11 +4833,13 @@ class MonitorServer:
                 except RuntimeError:
                     pass
                 return
-            scope_err = self._config_scope_error(resolved)
+            blocked = self.saved_settings_error()
+            scope_err = blocked or self._config_scope_error(resolved)
             if scope_err:
                 try:
                     asyncio.get_running_loop().create_task(
-                        self.emit("scan_rejected", rejection_data(scope_err, "scope_rejected"))
+                        self.emit("scan_rejected", rejection_data(
+                            scope_err, "saved_settings_unreadable" if blocked else "scope_rejected"))
                     )
                 except RuntimeError:
                     pass
@@ -4772,7 +4887,7 @@ class MonitorServer:
                 except RuntimeError:
                     pass
             self.scan_request_data = _without_derived_keys(cfg)
-            self.api_scan_id = str(int(time.time()))
+            self.reserve_scan_id(resolved)
             self._begin_scan_snapshot()
             self.api_scan_status = "scanning"
             self.api_findings = []
@@ -4827,29 +4942,28 @@ class MonitorServer:
                 rejections.append(str(exc))
             # レビュー時に追加される URL / フローもスコープ検査し、範囲外は除外する
             # （スキャン本体と同じ allow/deny を後段の navigate にも効かせる）。
-            if self.allowed_target_hosts or self.denied_target_hosts:
-                kept_extra = []
-                for u in extra_urls:
-                    scope_err = self._scope_error(str(u))
-                    if scope_err:
-                        if scope_err not in rejections:
-                            rejections.append(scope_err)
-                    else:
-                        kept_extra.append(u)
-                extra_urls = kept_extra
-                kept_flows = []
-                for f in flows:
-                    flow_scope_err = None
-                    for u in self._flow_nav_urls([f]):
-                        flow_scope_err = self._scope_error(u)
-                        if flow_scope_err:
-                            break
+            kept_extra = []
+            for u in extra_urls:
+                scope_err = self._target_error(str(u))
+                if scope_err:
+                    if scope_err not in rejections:
+                        rejections.append(scope_err)
+                else:
+                    kept_extra.append(u)
+            extra_urls = kept_extra
+            kept_flows = []
+            for f in flows:
+                flow_scope_err = None
+                for u in self._flow_nav_urls([f]):
+                    flow_scope_err = self._target_error(u)
                     if flow_scope_err:
-                        if flow_scope_err not in rejections:
-                            rejections.append(flow_scope_err)
-                    else:
-                        kept_flows.append(f)
-                flows = kept_flows
+                        break
+                if flow_scope_err:
+                    if flow_scope_err not in rejections:
+                        rejections.append(flow_scope_err)
+                else:
+                    kept_flows.append(f)
+            flows = kept_flows
             rejection = "\n".join(rejections) if rejections else None
             self.crawl_review_action = {
                 "command": msg.get("command", "continue"),
@@ -4882,6 +4996,51 @@ class MonitorServer:
         if types and self.pending_interactive.get("type") not in types:
             return
         self.pending_interactive = None
+
+    def reserve_scan_id(self, config: dict) -> None:
+        """受け付けた検査の ID を決める。ID は出力ディレクトリ名と同じで、ここだけで決める。
+
+        検査の途中で ID が変わると、画面は以後のイベントを別の検査のものとして捨てる。
+        Agent は出力先の指定を使わないので、指定があっても新しい名前にする。
+        """
+        config = config or {}
+        agent = bool(config.get("agent_mode"))
+        name = folder = ""
+        if not agent and config.get("output_dir"):
+            try:
+                out = Path(self.request_path("output_dir", config["output_dir"])).resolve()
+                # 保存済みの検査として引けるのは OUTPUT_BASE の直下だけ。
+                if out.parent == OUTPUT_BASE.resolve():
+                    folder, name = out.name, screen_scan_id(out.name)
+                    if name in self._id_dirs:  # 別のフォルダの ID に使った名前
+                        name = ""
+            except (RequestPathError, OSError):
+                pass  # 受け付けない指定は下で作る名前（要求そのものは受付側が拒否する）
+        if not name:
+            stem = ("agent_" if agent else "") + datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            name, number = stem, 1
+            while name in self._reserved_ids or name == self.api_scan_id or (OUTPUT_BASE / name).exists():
+                number += 1
+                name = f"{stem}_{number}"
+            if folder:  # 名前を ID にできないフォルダ。作った ID からこのフォルダを引く。
+                self._id_dirs[name] = folder
+        self._reserved_ids.add(name)
+        self.reserved_scan_id = self.api_scan_id = name
+
+    def reserved_output_dir(self) -> Optional[str]:
+        """受け付けた検査の出力先。受付を通らない起動では None（engine の既定）。"""
+        return str(OUTPUT_BASE / self.reserved_scan_id) if self.reserved_scan_id else None
+
+    def bind_scan_dir(self, name: str) -> None:
+        """engine が開いた出力ディレクトリを記録する。受付で決めた ID は変えない。"""
+        if name and name == self._id_dirs.get(self.reserved_scan_id):
+            name = self.reserved_scan_id
+        self.current_scan_id = name
+        self.api_scan_id = self.reserved_scan_id or name
+
+    def _dir_name(self, scan_id: str) -> str:
+        """ID が指すフォルダ名（ふつうは ID のまま）。"""
+        return self._id_dirs.get(scan_id, scan_id)
 
     def request_abort(self) -> None:
         """Latch an abort for this scan and enqueue it for legacy consumers."""
@@ -5257,8 +5416,9 @@ class MonitorServer:
 
     def monitor_metrics(self) -> dict:
         obs_pipeline = self.observation_pipeline
-        if self.current_scan_id and self.current_scan_id in self.scan_observation_pipelines:
-            obs_pipeline = self.scan_observation_pipelines[self.current_scan_id]
+        folder = self._dir_name(self.current_scan_id)
+        if folder and folder in self.scan_observation_pipelines:
+            obs_pipeline = self.scan_observation_pipelines[folder]
         obs_pending = 0
         obs_dropped = 0
         obs_received = 0

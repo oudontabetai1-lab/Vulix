@@ -183,6 +183,7 @@ python main.py scan http://127.0.0.1:8000 --checks xss sqli --no-monitor --llm n
 | `diff_scan.py` / `batch_runner.py` / `flow_runner.py` / `flow_recorder.py` / `manual_crawl.py` / `har_importer.py` | 差分/バッチ/フロー再生・記録/手動巡回/HAR取込。`manual_crawl.py` は (1)可視ブラウザ記録 (2)CDPスクリーンキャストによる遠隔操作（`stream=True`、`coerce_input_event`/`scale_point` は純粋関数）(3)URLリスト取込(`build_seed_payload`) を提供。遠隔操作のフレームは `MonitorServer.broadcast_ephemeral`（履歴非保存）で配信し、入力は WS `manual_crawl_input` で受ける |
 | `report.py` / `sarif.py` / `reproduction.py` / `remediation.py` / `compliance_map.py` | レポート/SARIF/再現/修正提案/CVSS・規格マッピング |
 | `auto_config.py` / `intervention.py` / `header_manager.py` / `tls_config.py` / `textio.py` / `ctf_flag_finder.py` / `cms_detect.py` | 設定ウィザード/介入制御/ヘッダ/mTLS/テキストIO/CTF/CMS |
+| `server_settings.py` / `server_settings_api.py` | serve の画面で保存するサーバー設定。宣言 `SETTINGS` が正本（種類・効くタイミング・内蔵値）で、画面はここから描く。順序は env > YAML（内蔵値と違う指定だけ）> 保存 > 内蔵、制限は厳しくする保存だけ受ける。項目を足すときは `SETTINGS`・`SOURCES`・`SETTINGS_PAGE`、危険な側があれば `RISKY` |
 | `crawler_provider.py` / `sasori_provider.py` | Crawler Provider 抽象（状態・完全性・`wave_errors` 記録）と OWASP Sasori 管理起動ライフサイクル（`127.0.0.1`+空きポート、プロセスグループ停止、SHA 互換確認、Phase 2 loopback 限定） |
 
 ### スキャナのプラグイン構成 — `wscan/scanners/`

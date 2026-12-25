@@ -3179,6 +3179,42 @@ function _clearStartScanAck() {
   _activeStartScanAck = null;
 }
 
+// 画面を開いた直後は、起動（設定の取得 → connect）や接続がまだ終わっていないことがある。
+// その間に押された開始は接続を待って送り、開けなければ未接続として返す。
+let _boot = null;
+let _booted = false;
+let _cancelStartWait = null;
+const _startSocket = () => (window._eventStream && window._eventStream.ws) || state.ws;
+function _startWhenConnected(config, callbacks) {
+  if (_cancelStartWait) _cancelStartWait();
+  let socket = null;
+  let timer = 0;
+  const cancel = () => {
+    clearTimeout(timer);
+    socket?.removeEventListener('open', settle);
+    socket?.removeEventListener('close', settle);
+    _cancelStartWait = null;
+  };
+  const settle = () => {
+    if (_cancelStartWait !== cancel) return;
+    cancel();
+    if (_startSocket()?.readyState !== WebSocket.OPEN || !window.VulixAppBridge.startScan(config, callbacks)) {
+      callbacks.onRejected?.('WebSocket未接続。スキャンを開始できませんでした。');
+    }
+  };
+  _cancelStartWait = cancel;
+  timer = setTimeout(settle, 10000);
+  const watch = () => {
+    if (_cancelStartWait !== cancel) return;
+    socket = _startSocket();
+    if (socket?.readyState !== WebSocket.CONNECTING) return settle();
+    socket.addEventListener('open', settle);
+    socket.addEventListener('close', settle);
+  };
+  if (_booted) watch();
+  else _boot.finally(watch);
+}
+
 window.VulixAppBridge = Object.freeze({
   getContext: () => ({
     server_id: typeof state.serverInstanceId === 'string' ? state.serverInstanceId : '',
@@ -3198,6 +3234,10 @@ window.VulixAppBridge = Object.freeze({
     return true;
   },
   startScan(config, callbacks) {
+    if (callbacks && (!_booted || _startSocket()?.readyState === WebSocket.CONNECTING)) {
+      _startWhenConnected(config, callbacks);
+      return true;
+    }
     const isWsOpen = (window._eventStream && window._eventStream.ws && window._eventStream.ws.readyState === 1) ||
                      (state.ws && state.ws.readyState === 1);
     if (!isWsOpen) {
@@ -3270,6 +3310,7 @@ window.VulixAppBridge = Object.freeze({
     return false;
   },
   cancelPendingStartScan() {
+    if (_cancelStartWait) _cancelStartWait();
     _clearStartScanAck();
   },
 });
@@ -9315,6 +9356,7 @@ async function bootDashboard() {
   loadD3();
   renderCheckProgressBars();
   connect();
+  _booted = true;
 }
 
 Object.assign(window, {
@@ -9360,7 +9402,7 @@ Object.defineProperty(window, 'auditActionFilter', { configurable: true, get: ()
 Object.defineProperty(window, 'AUDIT_ACTION_MAP', { configurable: true, get: () => AUDIT_ACTION_MAP });
 Object.defineProperty(window, 'STRICT_IPV4_RE', { configurable: true, get: () => STRICT_IPV4_RE });
 Object.defineProperty(window, 'STRICT_IPV6_RE', { configurable: true, get: () => STRICT_IPV6_RE });
-bootDashboard();
+_boot = bootDashboard();
 })(monitorModule.document);
 </script>
 </body>

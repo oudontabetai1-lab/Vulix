@@ -460,7 +460,7 @@ class MFAConfig:
 
         # type は overrides を最優先。明示的に "none"/"" を渡されたら env を無視して無効化。
         if "type" in ov:
-            mtype = (str(ov.get("type") or "none")).lower()
+            mtype = str(ov.get("type") or "").strip().lower() or "none"
         else:
             mtype = _s("WSCAN_MFA_TYPE", "none").lower()
         if mtype not in ("totp", "email", "none"):
@@ -581,6 +581,33 @@ def mail_layers(yaml_cfg: Mapping, environ: Mapping) -> tuple[dict, dict]:
                  for read in (yaml_cfg.get, env))
 
 
+def _account_named(cfg: Mapping, yaml_cfg: Mapping, environ: Mapping) -> bool:
+    return bool(cfg.get("mfa_email_account") or yaml_cfg.get("mfa_email_account")
+                or environ.get("WSCAN_MFA_EMAIL_ACCOUNT", "").strip())
+
+
+def saved_mail_conflicts(cfg: Mapping, yaml_cfg: Mapping, environ: Mapping, saved: Mapping) -> list[str]:
+    """保存したメールを使えなくしている指定の名前（値は載せない）。無ければ空。"""
+    from .settings_schema import SOURCES
+
+    if not (saved.get("host") and saved.get("password")) or _account_named(cfg, yaml_cfg, environ):
+        return []
+    configured, env = mail_layers(yaml_cfg, environ)
+    request = {name: cfg[key] for name, key in MAIL_KEYS.items() if _given(cfg.get(key))}
+    found = []
+    for name, value in {**env, **configured, **request}.items():
+        if name not in MAIL_KEYS or imap_destination({**saved, name: value}) == imap_destination(saved):
+            continue
+        key = MAIL_KEYS[name]
+        if configured.get(name) == value:
+            found.append(f"設定ファイルの auth.{key}")
+        elif env.get(name) == value:
+            found.append(f"環境変数 {SOURCES[key][1][0]}")
+        else:
+            found.append(f"検査の画面の {key}")
+    return found
+
+
 def merge_saved_mail(cfg: Mapping, yaml_cfg: Mapping, environ: Mapping, saved: Mapping) -> dict:
     """画面で保存した MFA メールを、要求・設定ファイル・環境変数に指定の無い項目へ補う。
 
@@ -588,10 +615,7 @@ def merge_saved_mail(cfg: Mapping, yaml_cfg: Mapping, environ: Mapping, saved: M
     保存パスワードを使うときは利用者のメールになるので、要求に無い項目はすべて保存値にする。
     """
     result = dict(cfg)
-    if not saved.get("host"):
-        return result
-    if (cfg.get("mfa_email_account") or yaml_cfg.get("mfa_email_account")
-            or environ.get("WSCAN_MFA_EMAIL_ACCOUNT", "").strip()):
+    if not saved.get("host") or _account_named(cfg, yaml_cfg, environ):
         return result
     configured, env = mail_layers(yaml_cfg, environ)
     elsewhere = {**env, **configured, **{

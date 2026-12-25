@@ -1421,3 +1421,19 @@
   font-weight: 600;
   white-space: nowrap;
 }
+
+/* サーバー設定のカード（項目は宣言から描く） */
+#serverFields { display: flex; flex-direction: column; gap: 14px; }
+#serverFields fieldset {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  margin: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+#serverFields .ui-note { margin: 0; overflow-wrap: anywhere; }
+#serverFields .history-btn { align-self: flex-start; }
+#serverFields textarea { resize: vertical; }

@@ -146,6 +146,7 @@ self-host 版へ差し替え可）。
   少数の対応製品（nginx/apache/php/tomcat/openssl 等の保守的な CPE マップ）について [NVD](https://nvd.nist.gov)
   の CVE を照会します。CPE 一致は範囲が広く誤差を含むため、**参考情報（低深刻度の集約）**として件数・最大深刻度・
   代表 CVE を報告します。API キーは環境変数 `WSCAN_NVD_API_KEY` で渡すとレート制限が緩和されます（**無くても動作**）。
+  `serve` では Settings 画面の「サーバー設定」でも API の URL・有効化・キーを保存できます。
 
 Agent モードの CLI で選べる検査種別は `xss sqli ssti os path_traversal ssrf open_redirect csrf header_injection` です。
 
@@ -894,6 +895,8 @@ llm:
 | `monitor.trust_proxy` | bool | `false` | `WSCAN_TRUST_PROXY=1` |
 | `monitor.allowed_ws_origins` | list[str] | `[]` | 追加で信頼する Origin（トークン未設定時はそのホスト名も許可） / `WSCAN_ALLOWED_WS_ORIGINS` |
 
+`allowed_target_hosts` から `trust_proxy`・`allowed_ws_origins` までの 5 項目は、`serve` の Settings 画面の「サーバー設定」でも保存できます（`component_intel`、MFA メールのコード、`assessment_memory` の共有も同じ）。順序は環境変数 > 設定ファイル > 画面の保存で、指定された制限は厳しくする方向だけ保存できます。詳細は [ダッシュボード操作ガイド](docs/dashboard_usage_ja.md#サーバー設定) を参照してください。
+
 `0` は保持日数・件数・合計バイト数・watchdog の制限なしです。`ws_queue_limit` と `event_history_limit` は UI 配信キャッシュのみを制限し、永続証跡（`http_requests.jsonl`・findings・`checkpoint.json`）は別管理されます。遅い WebSocket クライアントはコード `1013` で切断され、再接続時に直前の `seq` からの差分取得（`/api/v1/monitor/events` / `/ws?since_seq=...`）または最新 `scan_snapshot` の取り直しで回復します。Monitor 画面の Event Log 上部には取りこぼし件数・未解析件数・鮮度（最終受信時刻）・保留件数が表示され（0 件は検査完了や安全を意味しません）、詳細と長時間稼働の許容基準は [ダッシュボード操作ガイド](docs/dashboard_usage_ja.md) を参照してください。`denied_target_hosts` は `allowed_target_hosts` より優先します。`trust_proxy=true` は信頼できるリバースプロキシ配下でのみ使用してください。
 
 ### `planner` / `auth`
@@ -1183,6 +1186,8 @@ python3 main.py scan https://example.com \
 ### REST / WebSocket
 
 `serve` は `/api/v1/scan`、`/api/v1/scan/status`、`/api/v1/scan/findings`、`/api/v1/scan/results`、`/api/v1/scans`、認証必須の `/api/v1/upload`、スケジュール・履歴・手動巡回 API と `/ws` を提供します。トークン設定時は Bearer 認証が必要です。`/health` は稼働確認に使えます。
+
+`POST /api/v1/scan` が返す `scan_id` は、その検査の出力ディレクトリ名です（例: `20261225_065547`、Agent は `agent_20261225_065547`）。画面のイベント、`/api/v1/scan/status`、`/api/v1/scans/{scan_id}/...` は同じ値を使います。`output_dir` に出力先の直下のフォルダを指定した場合は、その名前になります。名前が半角英数字と `.` `_` `-`（128 文字まで）でない場合（空白や日本語を含むなど）は、指定したフォルダへ出力したまま、`scan_id` は日時の形で決めます。同じ `serve` で別のフォルダの `scan_id` に使った値と同じ名前を指定した場合も同じです。
 
 このリリースから、スキャン終了を表す公開 REST API と WebSocket の status は `error` ではなく `failed` を返します（`terminal_outcome.status` と同じ値です）。連携先は `failed` を失敗として判定してください。旧サーバーとの移行期間は、後方互換性のため `error` も失敗として受け付けると、どちらのバージョンにも対応できます。
 
