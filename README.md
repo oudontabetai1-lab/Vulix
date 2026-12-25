@@ -1335,7 +1335,7 @@ OpenAPI 2.0/3.x、Swagger JSON/YAML、Postman Collection から URL、共通ヘ�
 - `record`: navigate、fill、click、wait 等を JSON フローへ記録します。
 - `manual-crawl`: 可視ブラウザで訪問 URL、フォーム、Cookie を JSON に保存します。
 - ダッシュボード手動巡回: 可視ブラウザ、CDP スクリーンキャストによる遠隔操作、URL リスト取り込みの3方式です。
-- `--har`: HAR のエンドポイントと Cookie をスキャンシードへ加えます。
+- HAR / API 仕様ファイル取り込み: `/app` の Scan Setup（「クロール・スコープ」詳細設定）からファイルアップロードまたはパス指定で利用できます（通常・Hybrid モード対応）。CLI からは `--har` / `--api-spec` で指定できます。取り込む URL・JSON 操作・`api_seed_urls` は対象範囲内だけに制限し、除外 URL にも従います。認証ヘッダは攻撃対象と同じ origin（スキーム・ホスト・ポート）から取ったものだけ、HAR の Cookie は攻撃対象か訪問先と同じ origin で domain が範囲内のものだけを採ります（ログイン URL を除外していても、そこで取れた資格情報は使います）。除外した件数と理由を記録し、取り込んだヘッダは利用者が指定したヘッダを上書きしません。対象の origin が複数ある場合は取り込んだヘッダがすべての対象へ送られ、同名のヘッダは後勝ちになります（`--header` と同じ扱い）。
 - Proxy エクスポート取り込み: OWASP ZAP (JSON/HAR) または Burp Suite (XML) のエクスポートから、スコープ内のリクエストを抽出して通常スキャンのシードと JSON 操作（`mass_assignment` 等）に加えます。ダッシュボードの「スコープ・除外」設定からのファイル指定が基本で、CLI（`--proxy-export PATH`）は自動化向けの補助入口です。通常モードの機能として動作し、Cookie や Authorization などの秘匿情報は安全に伏字化・除外されます。
 
 ### ペイロード・WAF・レート制御
