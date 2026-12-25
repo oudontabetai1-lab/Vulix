@@ -71,6 +71,15 @@ class RetryPolicyTests(unittest.TestCase):
         self.assertTrue(is_retryable(httpx.RemoteProtocolError("protocol", request=request)))
         self.assertFalse(is_retryable(ValueError("permanent")))
 
+    def test_raw_httpx2_transport_errors_are_retryable(self):
+        try:
+            import httpx2
+        except ImportError:
+            self.skipTest("httpx2 がない")
+        for name in ("ReadTimeout", "ConnectError", "ReadError", "WriteError",
+                     "CloseError", "RemoteProtocolError"):
+            self.assertTrue(is_retryable(getattr(httpx2, name)("x")), name)
+
     def test_backoff_is_exponential_and_capped(self):
         self.assertEqual(backoff_seconds(0), 0.5)
         self.assertEqual(backoff_seconds(1), 1.0)

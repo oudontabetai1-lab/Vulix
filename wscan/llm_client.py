@@ -18,6 +18,13 @@ from .content_provenance import normalize_injection_signals
 
 
 _RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504, 529}
+# SDK によっては httpx の後継の httpx2 で送る（入っていなければ httpx だけ）。
+_RETRYABLE_TRANSPORT_ERRORS = tuple(
+    getattr(lib, name)
+    for lib in (httpx, llm_gate.httpx2) if lib
+    for name in ("TimeoutException", "ConnectError", "ReadError", "WriteError",
+                 "CloseError", "RemoteProtocolError")
+)
 
 _INJECTION_SIGNAL_ATTR = re.compile(r'injection_signals="([a-z_,]*)"')
 _INJECTION_SIGNAL_DISCARDED_ATTR = re.compile(r'injection_signals_discarded_count="([0-9]+)"')
@@ -358,15 +365,7 @@ def is_retryable(status_or_exc: Any) -> bool:
     if isinstance(status_code, int):
         return status_code in _RETRYABLE_STATUS_CODES
 
-    if isinstance(status_or_exc, (
-        httpx.TimeoutException,
-        httpx.ConnectError,
-        httpx.ReadError,
-        httpx.WriteError,
-        httpx.CloseError,
-        httpx.RemoteProtocolError,
-        _RetryableResponseError,
-    )):
+    if isinstance(status_or_exc, (*_RETRYABLE_TRANSPORT_ERRORS, _RetryableResponseError)):
         return True
 
     # Anthropic SDK は httpx の接続・タイムアウト例外を専用例外で包む。

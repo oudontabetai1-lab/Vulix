@@ -2661,7 +2661,7 @@ class AgentBrowserScanner:
         )
         from .exploration_workers import ExplorationWorkers
         from .permission_boundary import navigation_key
-        from . import llm_endpoint, llm_privacy, url_scope
+        from . import llm_endpoint, llm_gate, llm_privacy, url_scope
 
         if not self.storage_state:
             result.error = "human_session_selection_required"
@@ -2874,7 +2874,9 @@ class AgentBrowserScanner:
                 ).value
             return result
         except Exception as exc:
-            err_code = f"exploration_failed:{type(exc).__name__}"
+            # 送信境界の拒否は理由コード（秘密を含まない）まで残す。
+            detail = exc if isinstance(exc, llm_gate.LLMDenied) else type(exc).__name__
+            err_code = f"exploration_failed:{detail}"
             result.success = False
             result.error = err_code
             if self._harness is not None:
@@ -2939,6 +2941,7 @@ class AgentBrowserScanner:
             # result.error → FAILED＋非0 exit として誠実に表面化する（核）。
             console.print(f"[yellow]⚠ {config_error}[/yellow]")
 
+        from . import llm_gate
         try:
             llm = _build_llm(self.llm_provider, self.llm_model, self.ollama_url,
                              base_url=self.llm_base_url, timeout=self.llm_timeout_seconds,
@@ -2947,7 +2950,7 @@ class AgentBrowserScanner:
                              allow_external_llm=self.allow_external_llm,
                              allowed_llm_endpoints=self.allowed_llm_endpoints,
                              api_key_override=self.llm_api_key)
-        except (RuntimeError, ImportError) as e:
+        except (RuntimeError, ImportError, llm_gate.LLMDenied) as e:
             # ImportError(ModuleNotFoundError 含む)= browser-use 未導入。`_build_llm` は
             # `from browser_use.llm import ...` を実行するため、後段の except ImportError より
             # 前にここへ来る。traceback で漏らさず FAILED＋非0 exit へ倒す。

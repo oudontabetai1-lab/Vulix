@@ -1,9 +1,11 @@
 """Agent 初期化失敗を正常な 0 findings と誤表示しないことを検証する。"""
 
+import json
 import sys
+import types
 from io import StringIO
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -98,6 +100,45 @@ async def test_agent_missing_browser_use_is_failed_not_traceback():
     assert result.error is not None
     assert main._agent_exit_code(result) == 1
     assert "Scan failed" in output.getvalue()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", ["agent", "exploration_only"])
+async def test_uninspectable_llm_client_fails_the_agent_run_with_a_reason(
+        monkeypatch, tmp_path, profile):
+    anthropic = pytest.importorskip("anthropic")
+    # browser-use の有無に関係なく、クライアントを作る所まで進める
+    fake_llm = types.ModuleType("browser_use.llm")
+    fake_llm.ChatAnthropic = object
+    monkeypatch.setitem(sys.modules, "browser_use", types.ModuleType("browser_use"))
+    monkeypatch.setitem(sys.modules, "browser_use.llm", fake_llm)
+    monkeypatch.setitem(sys.modules, "browser_use.llm.messages", None)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "dummy-key")
+    monkeypatch.setattr(anthropic, "DefaultAsyncHttpxClient", type("Other", (), {}))
+    # 探索専用はブラウザを起動せずに LLM の組み立てまで進める
+    adapter = MagicMock()
+    adapter.browser_session.session_id = "s1"
+    adapter.close = AsyncMock()
+    monkeypatch.setattr("wscan.llm_exploration_adapter.LLMExplorationAdapter.create",
+                        AsyncMock(return_value=adapter))
+    monkeypatch.setattr("wscan.exploration_workers.ExplorationWorkers", MagicMock())
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"cookies": [{
+        "name": "s", "value": "dummy-session", "domain": "fixture.test", "path": "/"}],
+        "origins": []}), encoding="utf-8")
+    exploring = profile == "exploration_only"
+    scanner = AgentBrowserScanner(
+        target_url="http://fixture.test", llm_provider="claude",
+        llm_send_policy="external_explicit", allow_external_llm=True,
+        execution_profile=profile, exploration_only_feature_enabled=exploring,
+        storage_state=str(state) if exploring else "",
+        harness_output_dir=str(tmp_path / "out") if exploring else None,
+    )
+    with patch("wscan.llm_agent_browser.check_agent_config_directory", return_value=(True, "")):
+        result = await scanner.run()
+
+    assert "llm_denied:unsupported_client" in result.error
+    assert main._agent_exit_code(result) == 1
 
 
 @pytest.mark.asyncio

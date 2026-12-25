@@ -34,8 +34,8 @@ except ImportError:
     httpx2 = None
 
 # event hook が送信の直前に動くと分かっている基底型。SDK のクライアントはこのどれかでなければ使わない。
-_CLIENT_TYPES = tuple(
-    getattr(lib, name) for lib in (httpx, httpx2) if lib for name in ("Client", "AsyncClient"))
+_SYNC_CLIENTS = tuple(lib.Client for lib in (httpx, httpx2) if lib)
+_ASYNC_CLIENTS = tuple(lib.AsyncClient for lib in (httpx, httpx2) if lib)
 
 # provider ごとの「実装あり」の操作。ここに無い操作（/responses、/embeddings、streamGenerateContent 等）は送らない。
 GEMINI_GENERATE = "POST /v1beta/models/{model}:generateContent"
@@ -457,24 +457,51 @@ def _keep_written_url(client):
     return client
 
 
-def _new_client(cls, default, hooks, kwargs):
+_closing: set = set()  # 走っているループに任せた close の参照（回収されないように持つ）
+
+
+def _refuse_client():
+    bound = _current.get()
+    if bound is not None:
+        bound.denied = "unsupported_client"
+    raise LLMDenied("unsupported_client")
+
+
+def _close_refused(client) -> None:
+    close = getattr(client, "close", None) or getattr(client, "aclose", None)
+    pending = close() if callable(close) else None
+    if inspect.iscoroutine(pending):
+        try:
+            task = asyncio.get_running_loop().create_task(pending)
+        except RuntimeError:
+            asyncio.run(pending)
+        else:
+            _closing.add(task)
+            task.add_done_callback(_closing.discard)
+
+
+def _new_client(cls, default, allowed, hooks, kwargs):
     """hook を付けたクライアント。``cls`` は SDK が指定する型で、検査できない型なら送らせない。"""
+    # 型は作る前に確かめる（引数を受けない型や、作るだけで資源を開く型を作らない）。
+    if isinstance(cls, type) and not issubclass(cls, allowed):
+        _refuse_client()
     client = (cls or default)(**kwargs)
-    if cls is not None and not isinstance(client, _CLIENT_TYPES):
-        bound = _current.get()
-        if bound is not None:
-            bound.denied = "unsupported_client"
-        raise LLMDenied("unsupported_client")
+    # 生成関数は作った後でしか確かめられない。
+    if cls is not None and not isinstance(client, allowed):
+        try:
+            _close_refused(client)
+        finally:
+            _refuse_client()
     client.event_hooks = hooks(kwargs.get("verify", True))
     return _keep_written_url(client)
 
 
 def sync_client(cls=None, **kwargs):
-    return _new_client(cls, httpx.Client, sync_event_hooks, kwargs)
+    return _new_client(cls, httpx.Client, _SYNC_CLIENTS, sync_event_hooks, kwargs)
 
 
 def async_client(cls=None, **kwargs):
-    return _new_client(cls, httpx.AsyncClient, async_event_hooks, kwargs)
+    return _new_client(cls, httpx.AsyncClient, _ASYNC_CLIENTS, async_event_hooks, kwargs)
 
 
 class ClientRegistry:

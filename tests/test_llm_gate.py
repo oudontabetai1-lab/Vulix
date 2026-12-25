@@ -313,17 +313,44 @@ def test_sdk_client_types_run_the_same_checks(name, asynchronous):
     assert bound.redirect_status == 307 and written == [url]
 
 
-@pytest.mark.parametrize("make", [llm_gate.sync_client, llm_gate.async_client])
-def test_uninspectable_sdk_client_is_not_used(make):
-    class Other:  # event hook を送信前に呼ぶと分からないクライアント
-        def __init__(self, **kwargs):
-            pass
+@pytest.mark.parametrize("make, other_side", [
+    (llm_gate.sync_client, httpx.AsyncClient), (llm_gate.async_client, httpx.Client)])
+def test_uninspectable_sdk_client_is_not_constructed(make, other_side):
+    built = []
 
-    with llm_gate.bind_spec(_spec("claude", llm_gate.GEMINI_BASE), purpose="t",
-                            operation="POST /v1/messages", policy=EXPLICIT) as bound:
-        with pytest.raises(llm_gate.LLMDenied):
-            make(Other)
-    assert bound.denied == "unsupported_client"
+    class Other:  # 引数を受けず、作るだけで資源を開くクライアント
+        def __init__(self):
+            built.append(self)
+
+    for cls in (Other, other_side):  # other_side は同期・非同期の取り違え
+        with llm_gate.bind_spec(_spec("claude", llm_gate.GEMINI_BASE), purpose="t",
+                                operation="POST /v1/messages", policy=EXPLICIT) as bound:
+            with pytest.raises(llm_gate.LLMDenied):
+                make(cls, follow_redirects=False)
+        assert bound.denied == "unsupported_client"
+    assert built == []
+
+
+@pytest.mark.parametrize("in_loop", [False, True])
+@pytest.mark.parametrize("make, wrong", [
+    (llm_gate.sync_client, httpx.AsyncClient), (llm_gate.async_client, httpx.Client)])
+def test_factory_made_uninspectable_client_is_closed_then_refused(make, wrong, in_loop):
+    built = []
+
+    def factory(**kwargs):  # 型ではないので、作るまで分からない
+        built.append(wrong(**kwargs))
+        return built[0]
+
+    def refused():
+        with pytest.raises(llm_gate.LLMDenied, match="unsupported_client"):
+            make(factory)
+
+    async def inside():
+        refused()
+        await asyncio.sleep(0)  # 走っているループに任せた close を進める
+
+    asyncio.run(inside()) if in_loop else refused()
+    assert built[0].is_closed
 
 
 # ── browser-use のモデルの再試行 ─────────────────────────────────────────
