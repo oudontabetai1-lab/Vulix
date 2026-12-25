@@ -127,3 +127,4 @@ tests/test_llm_unused_saved_connections.py::test_triage # unused saved connectio
 tests/test_llm_unused_saved_connections.py::test_chat_advisor_and_auto_config # unused saved connections leave chat/advisor/auto-config unchanged (LLM transport replaced, no network, server or scan)
 tests/test_llm_unused_saved_connections.py::test_llm_probes # unused saved connections leave /test and /models unchanged (LLM transport replaced, no network, server or scan)
 tests/test_large_data_views.py # traffic pagination/search bounds, redacted search non-leak, audit allowlist AST/unit checks, 1k/10k headless E2E, diff dialog, and findings sync (loopback only, no scan)
+tests/test_ui_ops_history_logout.py # /app history delete, SARIF/JSON export, POST /logout CSRF, schedule/prune feedback, settings delete confirmations, and retention env_locked (TestClient and UIHarness loopback only, no scan)

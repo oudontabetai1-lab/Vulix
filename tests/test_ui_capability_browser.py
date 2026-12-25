@@ -355,23 +355,33 @@ def test_capability_submission_guards_and_agent_nonregression(ui_harness: UIHarn
     finally:
         page2.close()
 
-    # Scenario C: Manifest reader is in loading state
+    # Scenario C: Manifest reader is genuinely in loading state (never-resolving route)
     page3 = ui_harness.new_page(width=1280, height=800)
+    held_manifest_routes = []
     try:
-        page3.goto(f"{ui_harness.server_url}/monitor")
+        page3.route("**/api/capability-manifest*", lambda route: held_manifest_routes.append(route))
+        page3.goto(f"{ui_harness.server_url}/monitor", wait_until="domcontentloaded")
         page3.wait_for_selector(".main")
+        page3.wait_for_function(
+            "() => window.VulixCapabilityReader && window.VulixCapabilityReader.defaultReader.status === 'loading'"
+        )
         page3.evaluate("""() => {
             if (typeof openConfigOverlay === 'function') openConfigOverlay();
             else document.getElementById('scanConfigOverlay').classList.add('active');
             document.getElementById('cfgInputUrl').value = 'http://127.0.0.1:8000';
-            window.VulixCapabilityReader.defaultReader.status = 'loading';
         }""")
         _record_submissions(page3)
         page3.evaluate("() => submitScanConfig()")
         _assert_nothing_submitted(page3)
         page3.evaluate("() => submitHybridScan()")
         _assert_nothing_submitted(page3)
+        assert page3.evaluate("() => window.VulixCapabilityReader.defaultReader.status") == "loading"
     finally:
+        while held_manifest_routes:
+            try:
+                held_manifest_routes.pop(0).abort()
+            except Exception:
+                pass
         page3.close()
 
     # Scenario D: Ready state normal submission

@@ -1065,7 +1065,18 @@ class MonitorServer:
         @app.get("/logout")
         async def logout():
             resp = RedirectResponse(url="/login", status_code=303)
-            resp.delete_cookie(SESSION_COOKIE)
+            resp.delete_cookie(SESSION_COOKIE, path="/", httponly=True, samesite="lax")
+            return resp
+
+        @app.post("/logout")
+        async def logout_post(request: Request):
+            """この端末のセッション Cookie を削除してログアウトする（別サイト要求の検査対象）。"""
+            accept = request.headers.get("accept", "")
+            if "application/json" in accept:
+                resp: Response = JSONResponse({"status": "ok", "redirect": "/login"})
+            else:
+                resp = RedirectResponse(url="/login", status_code=303)
+            resp.delete_cookie(SESSION_COOKIE, path="/", httponly=True, samesite="lax")
             return resp
 
         @app.get("/", response_class=HTMLResponse)

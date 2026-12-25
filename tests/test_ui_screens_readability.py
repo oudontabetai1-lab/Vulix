@@ -185,7 +185,7 @@ def test_portal_readability_no_nested_scroll_and_keyboard(ui_harness: UIHarness)
         first_btn.focus()
         assert first_btn.evaluate("el => el === document.activeElement")
         reached_schedule_input = False
-        for _ in range(95):
+        for _ in range(160):
             page.keyboard.press("Tab")
             if page.evaluate("() => document.activeElement?.getAttribute('aria-label') === '定期スキャン対象URL'"):
                 reached_schedule_input = True

@@ -199,6 +199,8 @@ def test_webhook_is_saved_only_after_confirmation(tmp_path, monkeypatch, screen)
             if screen == "portal":
                 await page.evaluate("() => openSettings()")
             await delete.click()
+            if screen == "app":
+                await page.locator("dialog.confirm-dialog [data-confirm-action='confirm']").click()
             await _until(lambda: len(saves()) == 2)
             await asyncio.sleep(1)
             assert not await state()
@@ -244,6 +246,7 @@ def test_mail_settings_card_keeps_the_password_out_of_the_screen(tmp_path, monke
             assert "dummy-saved-pass" not in await page.content()
             assert "dummy-saved-pass" not in await page.evaluate("() => JSON.stringify(localStorage)")
             await page.locator("#deleteMailBtn").click()
+            await page.locator("dialog.confirm-dialog [data-confirm-action='confirm']").click()
             await status("削除しました")
             assert (await client.get("/api/v1/settings/mfa-email")).json()["saved"] is False
             await browser.close()
