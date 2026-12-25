@@ -584,6 +584,23 @@ def test_legacy_checkpoint_formats_load_and_record_without_error(tmp_path, legac
         assert all(row[0] != "allow" for row in saved_review)
 
 
+def test_malformed_skip_rows_with_unexpected_length_are_ignored(tmp_path):
+    """要素数が 6 でない壊れた form 行や空行が混ざっていても例外なく無視する。"""
+    resume_run(tmp_path, [STOP, NEXT], press(True, STOP))
+    cp_path = tmp_path / "checkpoint.json"
+    data = json.loads(cp_path.read_text(encoding="utf-8"))
+    data["user_skipped"] = [
+        [],
+        ["form", key_url(LIST), "POST", "reason"],  # 4 要素（6 未満の壊れた form 行）
+        ["form", key_url(LIST), "POST", STOP["action"], "deadbeef", "extra", "reason"],  # 7 要素
+    ]
+    cp_path.write_text(json.dumps(data), encoding="utf-8")
+
+    # 壊れた行で例外が出ず、誤って飛ばし指定にも当たらない
+    sent, _ = resume_run(tmp_path, [STOP, NEXT], review=False)
+    assert sent == {STOP["action"], NEXT["action"]}
+
+
 def test_the_chosen_form_stays_untouched_across_many_changing_resumes(tmp_path):
     changed, again = {**STOP, "hidden_digest": "y"}, {**STOP, "hidden_digest": "z"}
     other = item("http://fixture.test/other", labels="Other")
