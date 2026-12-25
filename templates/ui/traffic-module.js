@@ -687,6 +687,7 @@
       clr.setAttribute('aria-label', 'URL絞り込みを解除');
       clr.addEventListener('click', () => {
         activeUrlFilter = '';
+        pendingFocusFirstRow = false;
         updateUrlChip();
         currentPage = 0;
         loadTrafficForScan(currentScanId);
@@ -1132,7 +1133,12 @@
 
     function jumpFromPageInput() {
       const totalPages = Math.max(1, Math.ceil(matchedTotal / PAGE_SIZE));
-      const raw = Number(String(pageInput.value || '').trim());
+      const trimmed = String(pageInput.value || '').trim();
+      if (!trimmed) {
+        pageInput.value = String(currentPage + 1);
+        return;
+      }
+      const raw = Number(trimmed);
       if (!Number.isFinite(raw)) {
         pageInput.value = String(currentPage + 1);
         return;
@@ -1163,6 +1169,7 @@
     [methodSelect, statusSelect, sourceSelect, typeSelect].forEach((el) => {
       el.addEventListener('change', () => {
         shouldSyncTrafficHash = true;
+        pendingFocusFirstRow = false;
         cancelInFlightTraffic();
         currentPage = 0;
         selectedEntry = null;
@@ -1177,8 +1184,9 @@
         clearTimeout(searchTimer);
         searchTimer = null;
       }
-      // 入力の時点で進行中の要求を即座に無効化し、古い応答で currentPage が上書きされる競合を防ぐ
+      // 入力の時点で進行中の要求を即座に無効化し、古い応答やページ送りフォーカス予約を解除する
       shouldSyncTrafficHash = true;
+      pendingFocusFirstRow = false;
       cancelInFlightTraffic();
       currentPage = 0;
       selectedEntry = null;
@@ -1203,6 +1211,7 @@
           searchTimer = null;
         }
         shouldSyncTrafficHash = true;
+        pendingFocusFirstRow = false;
         cancelInFlightTraffic();
         currentPage = 0;
         selectedEntry = null;
@@ -1228,6 +1237,7 @@
           searchTimer = null;
         }
         shouldSyncTrafficHash = true;
+        pendingFocusFirstRow = false;
         cancelInFlightTraffic();
         currentScanId = nextScan;
         currentPage = 0;

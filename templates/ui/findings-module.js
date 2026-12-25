@@ -415,15 +415,22 @@
     const params = new URLSearchParams();
     if (scanId) params.set('scan', String(scanId).trim());
 
-    let targetUrl = '';
+    let matchUrl = '';
+    let rawUrl = '';
     if (typeof findingOrUrl === 'string') {
-      targetUrl = findingOrUrl.trim();
+      rawUrl = findingOrUrl.trim();
     } else if (findingOrUrl && typeof findingOrUrl === 'object') {
-      if (findingOrUrl.url) targetUrl = String(findingOrUrl.url).trim();
+      if (typeof findingOrUrl.traffic_match_url === 'string' && findingOrUrl.traffic_match_url.trim()) {
+        matchUrl = findingOrUrl.traffic_match_url.trim();
+      } else if (findingOrUrl.url) {
+        rawUrl = String(findingOrUrl.url).trim();
+      }
     }
 
-    if (targetUrl) {
-      params.set('url', redactDisplayUrl(targetUrl));
+    if (matchUrl) {
+      params.set('url', matchUrl);
+    } else if (rawUrl) {
+      params.set('url', redactDisplayUrl(rawUrl));
     }
 
     const qs = params.toString();
@@ -498,9 +505,16 @@
     const trafficWait = common || pending(data.traffic, '通信履歴');
     if (trafficWait) {
       traffic = { href: null, reason: trafficWait };
+    } else if (data.traffic.tooLong) {
+      traffic = { href: null, reason: 'URL が長すぎるため通信履歴を照合できません（上限 2,048 文字）' };
     } else {
-      // 同じ URL が複数あれば、method が合う最新の行を選ぶ。
-      const entry = matchByUrl(data.traffic.entries || [], url, (list) => {
+      // サーバーが traffic_reader と同じ規則で作った traffic_match_url を優先して照合する。
+      const trafficUrl = normalizeLinkUrl(
+        (finding && typeof finding.traffic_match_url === 'string' && finding.traffic_match_url.trim())
+          ? finding.traffic_match_url
+          : (finding && finding.url)
+      );
+      const entry = matchByUrl(data.traffic.entries || [], trafficUrl, (list) => {
         const sameMethod = method ? list.filter((e) => String(e.method || '').toUpperCase() === method) : [];
         const pool = sameMethod.length ? sameMethod : list;
         return pool[pool.length - 1];
@@ -514,11 +528,10 @@
       } else {
         traffic = link({ view: 'traffic', scanId, trafficId: String(entry.id) }, 'Traffic への深リンクを作れません');
         if (traffic.href) {
-          const queryDiffers = Boolean(
-            data.traffic.queryStripped
-            || data.traffic.urlMatchKind === 'base_only'
-            || normalizeLinkUrl(entry.url) !== url
-          );
+          const hasServerKind = typeof data.traffic.urlMatchKind === 'string' && data.traffic.urlMatchKind !== '';
+          const queryDiffers = hasServerKind
+            ? Boolean(data.traffic.queryStripped || data.traffic.urlMatchKind === 'base_only')
+            : Boolean(data.traffic.queryStripped || normalizeLinkUrl(entry.url) !== trafficUrl);
           if (queryDiffers) {
             traffic.note = 'URL の query が異なる通信';
           }
@@ -567,7 +580,7 @@
 
     if (hasRequestDetailCapability) {
       if (scanId && url) {
-        reqDetailHref = buildTrafficLink(scanId, url);
+        reqDetailHref = buildTrafficLink(scanId, finding);
       }
     } else {
       if (hasTrafficCap && (!scanId || !url)) {
@@ -942,7 +955,10 @@
     }
 
     function trafficCacheKey(scanId, finding) {
-      return `${scanId}|${normalizeLinkUrl(finding && finding.url)}|${finding && finding.method ? String(finding.method).toUpperCase() : ''}`;
+      const matchSrc = (finding && typeof finding.traffic_match_url === 'string' && finding.traffic_match_url.trim())
+        ? finding.traffic_match_url
+        : (finding && finding.url);
+      return `${scanId}|${normalizeLinkUrl(matchSrc)}|${finding && finding.method ? String(finding.method).toUpperCase() : ''}`;
     }
 
     function loadTrafficCrossData(scanId, finding) {
@@ -950,7 +966,10 @@
       const cached = crossTrafficCache.get(key);
       if (cached) return cached.promise;
       const id = encodeURIComponent(scanId);
-      const rawTargetUrl = redactDisplayUrl(finding && finding.url ? String(finding.url) : '') || String((finding && finding.url) || '');
+      // サーバーが traffic_reader と同じ規則で作った traffic_match_url をそのまま使う（画面側伏せ字とずらさない）
+      const rawTargetUrl = (finding && typeof finding.traffic_match_url === 'string' && finding.traffic_match_url.trim())
+        ? finding.traffic_match_url.trim()
+        : (redactDisplayUrl(finding && finding.url ? String(finding.url) : '') || String((finding && finding.url) || ''));
       // 2048 字を超える URL（長い payload 等）は query を除いたベース URL で問い合わせる
       const queryStripped = rawTargetUrl.length > 2048;
       const targetUrl = queryStripped ? stripQuery(rawTargetUrl) : rawTargetUrl;
@@ -959,7 +978,7 @@
       crossTrafficCache.set(key, entry);
 
       if (!targetUrl || targetUrl.length > 2048) {
-        entry.data = { state: 'ok', entries: [], truncated: false, queryStripped };
+        entry.data = { state: 'ok', entries: [], truncated: false, queryStripped, tooLong: targetUrl.length > 2048 };
         entry.promise = Promise.resolve(entry.data);
         return entry.promise;
       }

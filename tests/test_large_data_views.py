@@ -181,6 +181,13 @@ def test_crosslink_prefers_exact_match_over_newer_query_variants(tmp_path: Path)
     assert loose_res["entries"][0]["id"] == "req_00079"
     assert loose_res["url_match_kind"] == "base_only"
 
+    # 低4: base_only 側でも entry_id のページ解決を行う（80件中 index 75 -> offset 70）
+    base_eid = read_traffic_log(scan_dir, url_filter="http://127.0.0.1:8000/search?q=MISSING", url_match="crosslink", entry_id="req_00075", limit=10)
+    assert base_eid["url_match_kind"] == "base_only"
+    assert base_eid["resolved_entry_index"] == 75
+    assert base_eid["offset"] == 70
+    assert any(e["id"] == "req_00075" for e in base_eid["entries"])
+
 
 def test_traffic_reader_append_stability_and_entry_id_page_resolution(tmp_path: Path):
     """追記中スキャンで昇順ページの重複・欠落がなく、entry_id で末尾ページを直接解決できる。"""
@@ -234,6 +241,12 @@ def test_traffic_reader_append_stability_and_entry_id_page_resolution(tmp_path: 
         ("scan_start", "http://admin:2024/Secret@host/x", True, AUDIT_DETAIL_HIDDEN),
         ("scan_start", "http://admin:12#Secret@host/x", True, AUDIT_DETAIL_HIDDEN),
         ("scan_start", "http://admin:12?Secret@host/x", True, AUDIT_DETAIL_HIDDEN),
+        ("scan_start", "http://alice.smith:2024/Secret@host/x", True, AUDIT_DETAIL_HIDDEN),
+        ("scan_start", "http://admin/Secret@host/x", True, AUDIT_DETAIL_HIDDEN),
+        # 低2: path / query に @ を含む正常 URL は表示する
+        ("scan_start", "http://example.test/users/@alice", False, "http://example.test/users/@alice"),
+        ("scan_start", "https://example.test/p?email=a@b.example", False, "https://example.test/p?email=a@b.example"),
+        ("scan_start", "http://127.0.0.1:8000/users/@alice?email=a@b.example", False, "http://127.0.0.1:8000/users/@alice?email=a@b.example"),
         ("schedule_add", "https://user:pass (12h)", True, AUDIT_DETAIL_HIDDEN),
         ("scan_start", "javascript:alert(1)", True, AUDIT_DETAIL_HIDDEN),
         # 秘密名ファイル・未知アクション・制御文字
@@ -427,13 +440,18 @@ def test_e2e_traffic_live_append_race_and_url_state(ui_harness: UIHarness):
         page.wait_for_function("() => document.querySelectorAll('.traffic-row').length === 3")
         assert page.locator(".traffic-unavailable-box").count() == 0
 
-        # L1/L3: 不在 entry=nope 同期・ページ移動 hash 更新・不正ページ番号 -3 丸め戻し
+        # L1/L3/低3: 不在 entry=nope 同期・ページ移動 hash 更新・空入力維持・不正ページ番号 -3 丸め戻し
         page.goto(f"{ui_harness.server_url}/app#/traffic?scan=scan_a_slow&entry=nope", wait_until="domcontentloaded")
         page.locator('tr[data-entry-id="req_00000"]').wait_for(state="visible")
         assert "entry=req_00000" in page.evaluate("() => location.hash")
         page.locator('button[data-page-action="next"]').click()
         page.locator('tr[data-entry-id="req_00100"]').wait_for(state="visible")
         assert "entry=req_00100" in page.evaluate("() => location.hash")
+        # 低3: 空欄のまま「移動」しても 1 ページ目へ飛ばず現在ページ（2）を維持
+        page.locator(".traffic-page-input").fill("")
+        page.locator('button[data-page-action="jump"]').click()
+        assert page.locator(".traffic-page-input").input_value() == "2"
+        assert page.locator('tr[data-entry-id="req_00100"]').is_visible()
         page.locator(".traffic-page-input").fill("-3")
         page.locator('button[data-page-action="jump"]').click()
         page.locator('tr[data-entry-id="req_00000"]').wait_for(state="visible")
@@ -448,15 +466,20 @@ def test_e2e_traffic_live_append_race_and_url_state(ui_harness: UIHarness):
         row_ids = page.locator(".traffic-row").evaluate_all("els => els.map(e => e.dataset.entryId)")
         assert len(row_ids) == 25 and len(set(row_ids)) == 25 and row_ids[0] == "req_01000" and row_ids[-1] == "req_01024"
 
-        # M4: 最終ページ→「前へ」応答前に検索入力→古い offset 応答で currentPage が上書きされない
+        # M4/低1: 最終ページ→「前へ」応答待ちに検索欄へ入力→古い応答で上書きされず、フォーカスも入力欄に留まり打鍵が失われない
         held_prev: list = []
         hold_prev = lambda r: held_prev.append(r) if ("offset=900" in r.request.url and "q=" not in r.request.url and not held_prev) else r.continue_()
         page.route("**/api/v1/scans/*/traffic*", hold_prev)
         page.locator('button[data-page-action="prev"]').click()
         _wait_held(page, held_prev)
-        page.locator(".traffic-search-input").fill("/items/5")
+        search_box = page.locator(".traffic-search-input")
+        search_box.focus()
+        search_box.press_sequentially("/items/")
         _release_held(held_prev)
+        search_box.press_sequentially("5")
         page.wait_for_function("() => document.querySelectorAll('.traffic-row').length === 100")
+        assert search_box.input_value() == "/items/5"
+        assert search_box.evaluate("el => el === document.activeElement"), "Focus must stay in search input after canceling page navigation"
         assert "1〜100 件を表示" in page.locator(".traffic-count-badge").inner_text()
         page.unroute("**/api/v1/scans/*/traffic*", hold_prev)
         ui_harness.assert_no_errors(page)
@@ -491,13 +514,14 @@ def test_e2e_traffic_scan_switch_stale_response_guard(ui_harness: UIHarness):
 
 
 def test_e2e_findings_beyond_500_crosslink_and_filter_sync(ui_harness: UIHarness):
-    """500 件超ログへの遷移・M3 query 違い明示・L5 2048 字超 URL 照合・絞り込み同期を検証する。"""
+    """500 件超ログへの遷移・M3 query 違い明示・L5/低5 長大 URL 照合・絞り込み同期を検証する。"""
     require_browser()
     scan_id = "scan_find_sync"
     findings = [
-        {"id": "f_low_1", "check_type": "xss", "severity": "low", "url": "http://127.0.0.1:8000/items/949?item=tag_00949", "field_name": "q", "method": "GET", "verification_state": "reproduced"},
+        {"id": "f_low_1", "check_type": "xss", "severity": "low", "url": f"http://127.0.0.1:8000/items/949?token={SENTINEL_QUERY}&item=tag_00949", "field_name": "q", "method": "GET", "verification_state": "reproduced"},
         {"id": "f_crit_1", "check_type": "sqli", "severity": "critical", "url": "http://127.0.0.1:8000/items/10?item=other_q", "field_name": "id", "method": "POST", "verification_state": "reproduced"},
         {"id": "f_long_1", "check_type": "sqli", "severity": "high", "url": "http://127.0.0.1:8000/items/10?payload=" + ("A" * 2100), "field_name": "payload", "method": "POST", "verification_state": "reproduced"},
+        {"id": "f_long_path", "check_type": "xss", "severity": "medium", "url": "http://127.0.0.1:8000/" + ("p" * 2100), "field_name": "path", "method": "GET", "verification_state": "reproduced"},
     ]
     _seed_scan(ui_harness.output_dir, scan_id, 1000, findings=findings)
 
@@ -507,6 +531,7 @@ def test_e2e_findings_beyond_500_crosslink_and_filter_sync(ui_harness: UIHarness
         traffic_link = page.locator("#findingsDetailContent [data-cross-link='traffic'] a.findings-cross-link")
         traffic_link.wait_for(state="visible")
         assert traffic_link.get_attribute("href") == f"#/traffic?scan={scan_id}&entry=req_00949"
+        assert page.locator("#findingsDetailContent [data-cross-link='traffic'] .findings-cross-link-note").count() == 0
         traffic_link.click()
         page.locator('tr[data-entry-id="req_00949"].active').wait_for(state="visible")
 
@@ -515,6 +540,12 @@ def test_e2e_findings_beyond_500_crosslink_and_filter_sync(ui_harness: UIHarness
             note = page.locator("#findingsDetailContent [data-cross-link='traffic'] .findings-cross-link-note")
             note.wait_for(state="visible")
             assert "URL の query が異なる通信" in note.inner_text()
+
+        # 低5: query を除いても 2,048 字を超える URL は長さ上限の理由を出す
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_id}&finding=f_long_path", wait_until="domcontentloaded")
+        reason = page.locator("#findingsDetailContent [data-cross-link='traffic'] .findings-cross-link-reason")
+        reason.wait_for(state="visible")
+        assert "2,048" in reason.inner_text() and "長すぎる" in reason.inner_text()
 
         page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_id}&finding=f_low_1", wait_until="domcontentloaded")
         page.locator("#findingsListContent .findings-list-card.active").wait_for(state="visible")
@@ -527,6 +558,61 @@ def test_e2e_findings_beyond_500_crosslink_and_filter_sync(ui_harness: UIHarness
         page.locator(".findings-clear-selection-btn").click()
         page.locator("#findingsDetailEmpty").wait_for(state="visible")
         assert "finding=" not in page.evaluate("() => location.hash")
+        ui_harness.assert_no_errors(page)
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("param_name", ["q", "key", "session", "sid", "auth", "api-key", "token", "password"])
+def test_e2e_findings_traffic_match_url_exact_vs_base_only_and_secret_safety(ui_harness: UIHarness, param_name: str):
+    """N1: サーバー計算の traffic_match_url で照合し、完全一致に注記が出ず、query 違いのみ注記し、秘密値が漏れない。"""
+    require_browser()
+    scan_id = f"scan_n1_{param_name.replace('-', '_')}"
+    secret_val = f"SENTINEL_N1_{param_name.upper().replace('-', '_')}_9911"
+    exact_url = f"http://127.0.0.1:8000/search?{param_name}={secret_val}"
+    # 既存 evidence.json 互換: traffic_match_url 未保存でも応答生成時にサーバーが計算する
+    findings = [
+        {"id": "f_exact", "check_type": "xss", "severity": "high", "url": exact_url, "field_name": param_name, "method": "GET", "verification_state": "reproduced"},
+        {"id": "f_base", "check_type": "xss", "severity": "medium", "url": "http://127.0.0.1:8000/search?only_missing=1", "field_name": "only_missing", "method": "GET", "verification_state": "reproduced"},
+    ]
+    d = _seed_scan(ui_harness.output_dir, scan_id, findings=findings)
+    recs = [{"id": "req_exact_00", "method": "GET", "status": 200, "ts": 1700000000.0, "url": exact_url}]
+    for i in range(1, 66):
+        recs.append({"id": f"req_other_{i:02d}", "method": "GET", "status": 200, "ts": 1700000000.0 + i, "url": f"http://127.0.0.1:8000/search?other={i}"})
+    (d / "http_requests.jsonl").write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+
+    is_secret_param = param_name in ("token", "password")
+    seen_req_urls: list[str] = []
+    seen_resp_texts: list[str] = []
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1440])
+    page.on("request", lambda req: seen_req_urls.append(req.url))
+    page.on("response", lambda resp: seen_resp_texts.append(resp.text()) if "/api/v1/scans/" in resp.url else None)
+    try:
+        # 1. 完全一致 1 件 + query 違い 65 件: 完全一致へリンクし、注記が出ない
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_id}&finding=f_exact", wait_until="domcontentloaded")
+        link = page.locator("#findingsDetailContent [data-cross-link='traffic'] a.findings-cross-link")
+        link.wait_for(state="visible")
+        assert link.get_attribute("href") == f"#/traffic?scan={scan_id}&entry=req_exact_00"
+        assert page.locator("#findingsDetailContent [data-cross-link='traffic'] .findings-cross-link-note").count() == 0
+        # リクエスト詳細ボタンも traffic_match_url を使う
+        req_btn = page.locator("#findingsDetailContent a.findings-action-btn[href*='#/traffic']")
+        req_href = req_btn.get_attribute("href") or ""
+        if is_secret_param:
+            assert secret_val not in req_href
+            assert secret_val not in page.locator("#findingsSurface").inner_text()
+            assert all(secret_val not in u for u in seen_req_urls)
+            assert all(secret_val not in body for body in seen_resp_texts)
+        else:
+            assert f"{param_name}%3D{secret_val}" in req_href
+
+        # 2. query 違いしかない Finding: 最新行へリンクし「URL の query が異なる通信」が出る
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_id}&finding=f_base", wait_until="domcontentloaded")
+        link2 = page.locator("#findingsDetailContent [data-cross-link='traffic'] a.findings-cross-link")
+        link2.wait_for(state="visible")
+        assert link2.get_attribute("href") == f"#/traffic?scan={scan_id}&entry=req_other_65"
+        note = page.locator("#findingsDetailContent [data-cross-link='traffic'] .findings-cross-link-note")
+        note.wait_for(state="visible")
+        assert "URL の query が異なる通信" in note.inner_text()
         ui_harness.assert_no_errors(page)
     finally:
         page.close()

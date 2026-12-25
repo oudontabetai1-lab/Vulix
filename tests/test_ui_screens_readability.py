@@ -794,14 +794,16 @@ def test_crawl_and_traffic_roving_tabindex(ui_harness: UIHarness):
         focused_entry_id = t_rows.nth(t_count - 2).get_attribute("data-entry-id")
         assert focused_entry_id
 
-        # Trigger Traffic re-render via search input event while row is focused -> focus stays on same entry
+        # Trigger Traffic re-render via search input event while row is focused -> wait for async re-render and verify focus stays on same entry
         page.evaluate("""() => {
+            window.__oldTrafficRow = document.activeElement;
             const inp = document.querySelector('#trafficSurface input[type="search"], #trafficSurface input[type="text"]');
             if (inp) inp.dispatchEvent(new Event('input', { bubbles: true }));
         }""")
-        assert page.locator(f'.traffic-row[data-entry-id="{focused_entry_id}"]').evaluate(
-            "el => el === document.activeElement"
-        ), "Focus must stay on the same Traffic row after re-render"
+        page.wait_for_function("() => window.__oldTrafficRow && !window.__oldTrafficRow.isConnected")
+        assert page.evaluate("() => document.activeElement?.dataset?.entryId") == focused_entry_id, (
+            "Focus must stay on the same Traffic row after re-render"
+        )
         assert page.locator('.traffic-row[tabindex="0"]').count() == 1
     finally:
         page.close()

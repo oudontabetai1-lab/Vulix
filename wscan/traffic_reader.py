@@ -373,13 +373,37 @@ def _make_preview(text: Any, max_len: int = MAX_PREVIEW_LENGTH) -> Optional[str]
     return redacted
 
 
+def traffic_match_url(raw_url: Any) -> str:
+    """Traffic 行の URL と同じ規則・同じ順（url_scope.redact_url → output_masks.mask）で照合用 URL を作る。"""
+    text = str(raw_url or "").strip()
+    if not text:
+        return ""
+    return output_masks.mask(url_scope.redact_url(text))
+
+
+def attach_traffic_match_urls(findings: Iterable[Any]) -> list[Any]:
+    """findings 応答の各項目へ照合用 URL（traffic_match_url）を非破壊で付与し、url の秘密も伏せる。"""
+    out: list[Any] = []
+    for item in findings:
+        if isinstance(item, Mapping):
+            copied = dict(item)
+            matched = traffic_match_url(item.get("url"))
+            copied["traffic_match_url"] = matched
+            if isinstance(item.get("url"), str) and item.get("url"):
+                copied["url"] = matched
+            out.append(copied)
+        else:
+            out.append(item)
+    return out
+
+
 def project_traffic_entry(raw_record: dict[str, Any], index: int = 0) -> dict[str, Any]:
     """Project a raw JSONL log record into a safe, bounded, redacted traffic entry.
 
     Pure function: no external dependencies or I/O.
     """
     raw_url = str(raw_record.get("url") or "")
-    redacted_url = output_masks.mask(url_scope.redact_url(raw_url))
+    redacted_url = traffic_match_url(raw_url)
 
     method = str(raw_record.get("method") or "GET").upper()
 
@@ -850,6 +874,9 @@ def parse_traffic_records(
     )
     # crosslink は 1 回の走査で完全一致と query 違いを別バッファへ積む（完全一致があればそれだけを返す）
     base_entries: list[dict[str, Any]] = []
+    base_entry_page_buf: list[dict[str, Any]] = []
+    base_resolved_entry_index: Optional[int] = None
+    base_resolved_page_offset: Optional[int] = None
     base_desc_buf: Optional[collections.deque[dict[str, Any]]] = (
         collections.deque(maxlen=safe_limit) if (use_crosslink_tiers and use_desc) else None
     )
@@ -915,7 +942,28 @@ def parse_traffic_records(
                 b_idx = base_matched_total
                 base_matched_total += 1
                 if matched_total == 0:
-                    if use_desc:
+                    if entry_id:
+                        page_sz = safe_limit if (safe_limit and safe_limit > 0) else DEFAULT_PAGE_LIMIT
+                        rec_id = (
+                            projected_entry["id"]
+                            if projected_entry is not None
+                            else str(rec.get("id") or f"traffic_{index}")
+                        )
+                        cur_entry = projected_entry if projected_entry is not None else project_traffic_entry(rec, index=index)
+                        if base_resolved_entry_index is None:
+                            if b_idx % page_sz == 0:
+                                base_entry_page_buf = []
+                            base_entry_page_buf.append(cur_entry)
+                            if window_end is None or (safe_offset <= b_idx < window_end):
+                                base_entries.append(cur_entry)
+                            if rec_id == entry_id:
+                                base_resolved_entry_index = b_idx
+                                base_resolved_page_offset = (b_idx // page_sz) * page_sz
+                        else:
+                            assert base_resolved_page_offset is not None
+                            if b_idx < base_resolved_page_offset + page_sz:
+                                base_entry_page_buf.append(cur_entry)
+                    elif use_desc:
                         assert base_desc_buf is not None
                         cur_entry = projected_entry if projected_entry is not None else project_traffic_entry(rec, index=index)
                         base_desc_buf.append(cur_entry)
@@ -976,7 +1024,11 @@ def parse_traffic_records(
     if use_crosslink_tiers and matched_total == 0 and base_matched_total > 0:
         matched_total = base_matched_total
         url_match_kind = "base_only"
-        if use_desc and base_desc_buf is not None:
+        if entry_id and base_resolved_entry_index is not None and base_resolved_page_offset is not None:
+            entries = base_entry_page_buf
+            effective_offset = base_resolved_page_offset
+            resolved_entry_index = base_resolved_entry_index
+        elif use_desc and base_desc_buf is not None:
             entries = list(reversed(base_desc_buf))
         else:
             entries = base_entries

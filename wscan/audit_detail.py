@@ -121,6 +121,35 @@ def _safe_audit_ip(raw_ip: Any) -> str:
     return text
 
 
+def _is_unambiguous_host_for_at_in_tail(netloc: str) -> bool:
+    """path / query に @ を含む URL で authority が曖昧な userinfo でないことを判定する。
+
+    - authority 内に @ があれば曖昧（多重 @）のため拒否。
+    - IPv4 / IPv6 / localhost（任意で有効ポート付き）は host[:port] として一意なので許可。
+    - それ以外はコロン無しでドットを含むドメイン名（例: example.test）のみ許可し、
+      ``admin:2024`` や単一ラベル ``admin`` は userinfo 断片の恐れがあるため拒否する。
+    """
+    if "@" in netloc or not netloc:
+        return False
+    m_hp = _RE_HOST_PORT.fullmatch(netloc)
+    if not m_hp:
+        return False
+    port_str = m_hp.group(1)
+    if port_str is not None and not (1 <= int(port_str) <= 65535):
+        return False
+    host_only = netloc[:-(len(port_str) + 1)] if port_str is not None else netloc
+    bare_host = host_only[1:-1] if host_only.startswith("[") and host_only.endswith("]") else host_only
+    if bare_host.lower() == "localhost":
+        return True
+    try:
+        ipaddress.ip_address(bare_host)
+        return True
+    except ValueError:
+        pass
+    # 通常ドメイン名: ポート表記（:）無し＋ドット区切りラベルのみ許可（admin:2024/Secret@host 等を確実に拒否）
+    return port_str is None and "." in host_only and all(host_only.split("."))
+
+
 def _safe_audit_url(raw_url: str, mask_fn=None) -> Optional[str]:
     """監査詳細中の HTTP(S) URL を host/port まで厳格検証し、既存規則で伏せ字化して返す。"""
     text = str(raw_url or "").strip()
@@ -128,14 +157,14 @@ def _safe_audit_url(raw_url: str, mask_fn=None) -> Optional[str]:
         return None
     if not text.lower().startswith(("http://", "https://")):
         return None
-    # userinfo に生の / ? # が混入した曖昧 URL（例: http://admin:2024/Secret@host/x）を拒否
-    if url_scope.split_config_url(text) is None:
-        return None
     try:
         parsed = urlsplit(text)
     except Exception:
         return None
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+    # split_config_url が None の場合（path/query に @ を含む等）は、authority が一意なホストのときだけ許可
+    if url_scope.split_config_url(text) is None and not _is_unambiguous_host_for_at_in_tail(parsed.netloc):
         return None
     host_port = parsed.netloc.rpartition("@")[2]
     m_hp = _RE_HOST_PORT.fullmatch(host_port)

@@ -2293,13 +2293,14 @@ class MonitorServer:
         async def api_scan_findings():
             """検出結果を JSON で返す (スキャン中も随時取得可)。"""
             from wscan.scanners.base import finding_dict_confirmed
+            from wscan.traffic_reader import attach_traffic_match_urls
             total = len(self.api_findings)
             confirmed = sum(1 for f in self.api_findings if finding_dict_confirmed(f))
             return JSONResponse({
                 "scan_id": self.api_scan_id,
                 "status": self.api_scan_status,
                 "terminal_outcome": self._terminal_outcome(),
-                "findings": self.api_findings,
+                "findings": attach_traffic_match_urls(self.api_findings),
                 "findings_count": total,
                 "total_findings_count": total,
                 "confirmed_findings_count": confirmed,
@@ -2876,13 +2877,14 @@ class MonitorServer:
             # 実行中の同一スキャンならメモリ上の最新スナップショットを返す
             if self.scan_in_progress and self.current_scan_id == scan_id:
                 from wscan.scanners.base import finding_dict_confirmed
+                from wscan.traffic_reader import attach_traffic_match_urls
                 total = len(self.api_findings)
                 confirmed = sum(1 for f in self.api_findings if finding_dict_confirmed(f))
                 return JSONResponse({
                     "scan_id": scan_id,
                     "status": self.api_scan_status,
                     "terminal_outcome": self._terminal_outcome(),
-                    "findings": self.api_findings,
+                    "findings": attach_traffic_match_urls(self.api_findings),
                     "findings_count": total,
                     "total_findings_count": total,
                     "confirmed_findings_count": confirmed,
@@ -2933,6 +2935,7 @@ class MonitorServer:
                 }, status_code=404)
 
             from wscan.scanners.base import finding_dict_confirmed
+            from wscan.traffic_reader import attach_traffic_match_urls
             total = len(findings)
             confirmed = sum(1 for f in findings if isinstance(f, dict) and finding_dict_confirmed(f))
             return JSONResponse({
@@ -2947,7 +2950,7 @@ class MonitorServer:
                         )
                     ),
                 ),
-                "findings": findings,
+                "findings": attach_traffic_match_urls(findings),
                 "findings_count": total,
                 "total_findings_count": total,
                 "confirmed_findings_count": confirmed,
