@@ -126,4 +126,5 @@ tests/test_llm_unused_saved_connections.py::test_cli_scan # unused saved connect
 tests/test_llm_unused_saved_connections.py::test_triage # unused saved connections leave triage resolution unchanged (LLM transport replaced, no network, server or scan)
 tests/test_llm_unused_saved_connections.py::test_chat_advisor_and_auto_config # unused saved connections leave chat/advisor/auto-config unchanged (LLM transport replaced, no network, server or scan)
 tests/test_llm_unused_saved_connections.py::test_llm_probes # unused saved connections leave /test and /models unchanged (LLM transport replaced, no network, server or scan)
+tests/test_llm_roles_and_models.py # 10 LLM roles, disabled_roles, roles API, model/capability cache, context window, and retry fixes (MockTransport and TestClient only; no network, server, browser or scan)
 tests/test_large_data_views.py # traffic pagination/search bounds, redacted search non-leak, audit allowlist AST/unit checks, 1k/10k headless E2E, diff dialog, and findings sync (loopback only, no scan)

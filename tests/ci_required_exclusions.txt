@@ -91,6 +91,7 @@ tests/test_configured_secret_redaction.py # excluded from required CI selection
 tests/test_confirmed_nondialog_reproduced.py # excluded from required CI selection
 tests/test_content_provenance_guard.py # pure synthetic provenance/guard tests; required focused suite runs separately
 tests/test_llm_fallback.py # loopback mock LLM HTTP servers; run by the nightly workflow
+tests/test_llm_params_loopback.py # loopback ThreadingHTTPServer mock for 4-provider parameter mapping and streaming retries; run locally and in nightly workflow
 tests/test_llm_send_policy_env_paths.py # WSCAN_LLM_SEND_POLICY on each send path, loopback mock LLM HTTP servers; run by the nightly workflow
 tests/test_probe_evidence_ledger.py # pure synthetic append-only evidence/artifact/grounding tests; required focused suite runs separately
 tests/test_proxy_relay.py # starts loopback mock proxy and target servers, which required CI rejects; runs in nightly-ui.yml
