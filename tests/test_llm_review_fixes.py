@@ -561,6 +561,39 @@ def test_explicit_destination_is_not_replaced_by_saved_fallback(monkeypatch, tmp
     assert pg.config_snapshot.on_llm_exhausted == "stop"  # 宛先ではないので保存の値を使う
 
 
+@pytest.mark.parametrize("models, fallbacks", [({"recon": "r-m"}, []), ({}, ["low"])], ids=["url-used", "url-unused"])
+def test_recon_url_drops_saved_fallback_only_when_used(monkeypatch, tmp_path, models, fallbacks):
+    """``openai_base_url`` だけの Hybrid 要求。``models.recon`` があると、その URL が偵察の宛先になる。"""
+    _isolate(monkeypatch, tmp_path)
+    _save_settings(tmp_path)
+    yaml_cfg = {"provider": "openai_compatible", "openai_base_url": LOCAL_OAI, "models": models}
+    monkeypatch.setitem(main._CFG, "llm_raw", yaml_cfg)
+    monkeypatch.setitem(main._CFG, "llm_fallback", {})
+    started: list[dict] = []
+
+    class FakeAgent:
+        def __init__(self, **kwargs):
+            started.append(kwargs)
+
+        async def run_recon(self):
+            raise RuntimeError("stop")
+
+    monkeypatch.setattr("wscan.agent_engine.AgentEngine", FakeAgent)
+    url = "http://127.0.0.1:18099/v1"
+
+    async def post():
+        async with _serve(monkeypatch) as client:
+            await client.post("/api/v1/scan", json={"config": {
+                "url": TARGET, "hybrid_mode": True, "openai_base_url": url}})
+            async with asyncio.timeout(20):
+                while not started:
+                    await asyncio.sleep(0.05)
+
+    asyncio.run(post())
+    assert (started[0]["llm_base_url"] == url) is bool(models)
+    assert [eff.connection_id for eff, _ in started[0]["llm_fallbacks"]] == fallbacks
+
+
 def test_explicit_llm_connection_drops_saved_fallback():
     snap = llm_profiles.resolve_llm_config({}, {}, _SAVED_FB, request={"llm_connection": "low"})
     assert snap.fallback_targets("planner") == () and snap.on_llm_exhausted == "stop"

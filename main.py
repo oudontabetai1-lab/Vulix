@@ -1696,8 +1696,8 @@ def _agent_selected_key_args(resolved) -> dict:
     return {"llm_api_key": resolved.selected_key}
 
 
-def _agent_saved_fallback_state(monitor, cfg: dict, role: str):
-    """Agent の候補だけに使う保存接続の状態（主接続は呼び出し側が決める）。"""
+def _agent_saved_fallback_state(monitor, cfg: dict, role: str, base: str = ""):
+    """Agent の候補だけに使う保存接続の状態（主接続は呼び出し側が決め、``base`` で渡す）。"""
     saved_raw, corrupt = _load_saved_llm_state(monitor)
     if saved_raw is None and not corrupt:
         return None
@@ -1705,10 +1705,12 @@ def _agent_saved_fallback_state(monitor, cfg: dict, role: str):
 
     yaml_cfg = (monitor.llm_yaml_cfg if (monitor is not None and monitor.llm_yaml_cfg is not None)
                 else (_CFG.get("llm_raw") if isinstance(_CFG.get("llm_raw"), dict) else {}))
-    # 偵察の指定は hybrid_*。``llm`` と ``openai_base_url`` だけなら Phase 2 のもの。
+    # 偵察の指定は hybrid_*。``llm`` は Phase 2 のもので、``openai_base_url`` は実際に偵察の宛先になるときだけ数える。
     keys = (("llm", "agent_model", "agent_ollama_url", "openai_base_url") if role == "agent"
             else ("hybrid_llm", "hybrid_model", "hybrid_ollama_url"))
-    explicit = any(cfg.get(k) for k in (*keys, "llm_connection"))
+    url = str(cfg.get("openai_base_url") or "").rstrip("/")
+    explicit = any(cfg.get(k) for k in (*keys, "llm_connection")) or (
+        role == "recon" and bool(url) and str(base or "").rstrip("/") == url)
     return SavedLLM(saved_raw, corrupt, yaml_cfg, explicit_default=True, explicit_target=explicit)
 
 
@@ -4742,7 +4744,7 @@ async def run_serve(args):
                     ollama_url=_rc_oll,
                     llm_base_url=_rc_base,
                     **_agent_llm_fallback_args(_rc_prov, _rc_model, _rc_oll, _rc_base,
-                                               _agent_saved_fallback_state(monitor, cfg, "recon"), _recon_store,
+                                               _agent_saved_fallback_state(monitor, cfg, "recon", _rc_base), _recon_store,
                                                role="recon", snapshot=_resolved_recon.snapshot if _resolved_recon else None),
                     **_agent_selected_key_args(_resolved_recon),
                     llm_timeout_seconds=_saved_limit(cfg, "llm_timeout_seconds", _timeouts["llm_timeout"],
