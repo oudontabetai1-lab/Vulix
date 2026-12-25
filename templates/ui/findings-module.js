@@ -55,8 +55,8 @@
       }
       return match;
     };
-    if (before.includes(';')) {
-      before = before.replace(/(;)([^;=/?#\s]+)=([^;/\s]*)/g, maskParam);
+    if (before.includes(';') || before.includes('&')) {
+      before = before.replace(/([;&])([^;&=/?#\s]+)=([^;&/\s]*)/g, maskParam);
     }
     if (tail) {
       tail = tail.replace(/([?&#;])([^&=?#;\s]+)=([^&#;\s]*)/g, maskParam);
@@ -464,10 +464,12 @@
     return hash;
   }
 
-  // URL の比較用正規化（機微パラメータ伏せ字・伏せ字 userinfo・fragment・末尾 / を除き小文字化）。query は別段で比較する。
+  // URL の比較用正規化（伏せ字 userinfo・fragment・末尾 / を除き小文字化）。query は別段で比較する。
+  function normalizeRawLinkUrl(value) {
+    return String(value || '').trim().replace(/^(https?:\/\/)(?:<redacted>|__redacted__)@/i, '$1').replace(/#.*$/, '').replace(/\/+$/, '').toLowerCase();
+  }
   function normalizeLinkUrl(value) {
-    const safe = redactLinkUrl(value);
-    return String(safe || '').trim().replace(/^(https?:\/\/)(?:<redacted>|__redacted__)@/i, '$1').replace(/#.*$/, '').replace(/\/+$/, '').toLowerCase();
+    return normalizeRawLinkUrl(redactLinkUrl(value));
   }
   function stripQuery(value) {
     return value.replace(/\?.*$/, '').replace(/\/+$/, '');
@@ -528,7 +530,13 @@
     if (crawlWait) {
       crawl = { href: null, reason: crawlWait };
     } else {
-      const node = matchByUrl(data.crawl.nodes || [], matchUrl, (list) => list[0]);
+      // 生の URL の完全一致を先に試す（比較のみに使用し、hash・href・要求へは出さない）。無ければ伏せた形で照合。
+      const rawCrawlUrl = normalizeRawLinkUrl(finding && finding.url);
+      const crawlNodes = data.crawl.nodes || [];
+      const rawExactNode = rawCrawlUrl
+        ? crawlNodes.find((item) => item && normalizeRawLinkUrl(item.url) === rawCrawlUrl)
+        : null;
+      const node = rawExactNode || matchByUrl(crawlNodes, matchUrl, (list) => list[0]);
       if (!node) crawl = { href: null, reason: 'この URL は Crawl グラフにありません' };
       else if (!layout.validId(String(node.id || ''))) crawl = { href: null, reason: 'Crawl ノード ID が深リンクの規則に合いません' };
       else crawl = link({ view: 'crawl', scanId, nodeId: String(node.id) }, 'Crawl への深リンクを作れません');

@@ -58,10 +58,9 @@ _RE_LINK_SENSITIVE_KEY = re.compile(
     r"|(?:^|[._-])(?:auth|authentication|authorization|session|otp|ticket)$)",
     re.IGNORECASE,
 )
-_RE_LINK_BODY_KV = re.compile(r"([?&#;,\s{}\"']|^)([^&=?#;\s{}\"']+)=([^&#;\s,\"'}]*)", re.IGNORECASE)
-_RE_LINK_BODY_JSON = re.compile(r'("([^"\\]{1,120})"\s*:\s*)"([^"\\]*)"', re.IGNORECASE)
 _RE_LINK_TAIL_SPLIT = re.compile(r"[?#]")
-_RE_LINK_PATH_PARAM = re.compile(r"(;)([^;=/?#\s]+)=([^;/\s]*)")
+_RE_LINK_USERINFO = re.compile(r"\b(https?://)[^\s/?#@]+(?::[^\s/?#@]*)?@", re.IGNORECASE)
+_RE_LINK_PATH_PARAM = re.compile(r"([;&])([^;&=/?#\s]+)=([^;&/\s]*)")
 _RE_LINK_TAIL_PARAM = re.compile(r"([?&#;])([^&=?#;\s]+)=([^&#;\s]*)")
 
 _RE_GRAPHQL_PATH = re.compile(r"(?i)/graphql(?:[/?#]|$)")
@@ -85,7 +84,7 @@ def _mask_sensitive_headers(headers: Any) -> dict[str, str]:
         if is_sensitive_header(key_str):
             sanitized[key_str] = url_scope.REDACTED
         else:
-            sanitized[key_str] = output_masks.mask(_redact_link_kv_in_text(url_scope.redact_kv_values(val_str)))
+            sanitized[key_str] = output_masks.mask(url_scope.redact_kv_values(val_str))
     return sanitized
 
 
@@ -373,13 +372,14 @@ def _is_link_sensitive_key(raw_key: str) -> bool:
 
 
 def _redact_link_url_params(url: str) -> str:
-    """URL を最初の ? または # で分割し、path の ;name=val と query/fragment の機微値を画面と同一規則で伏せる。"""
+    """URL を最初の ? または # で分割し、入れ子を含む userinfo・path の ;/& パラメータ・query/fragment の機微値を画面と同一規則で伏せる。"""
     if not url:
         return url
+    url = _RE_LINK_USERINFO.sub(r"\1<redacted>@", url)
     split_m = _RE_LINK_TAIL_SPLIT.search(url)
     before = url[:split_m.start()] if split_m else url
     tail = url[split_m.start():] if split_m else ""
-    if ";" in before:
+    if ";" in before or "&" in before:
         before = _RE_LINK_PATH_PARAM.sub(
             lambda m: f"{m.group(1)}{m.group(2)}={url_scope.REDACTED}" if _is_link_sensitive_key(m.group(2)) else m.group(0),
             before,
@@ -390,21 +390,6 @@ def _redact_link_url_params(url: str) -> str:
             tail,
         )
     return before + tail
-
-
-def _redact_link_kv_in_text(text: str) -> str:
-    if not text:
-        return text
-    redacted = re.sub(r"\b(https?://)[^\s/?#@]+(?::[^\s/?#@]*)?@", r"\1<redacted>@", text)
-    redacted = _RE_LINK_BODY_KV.sub(
-        lambda m: f"{m.group(1)}{m.group(2)}={url_scope.REDACTED}" if _is_link_sensitive_key(m.group(2)) else m.group(0),
-        redacted,
-    )
-    redacted = _RE_LINK_BODY_JSON.sub(
-        lambda m: f'{m.group(1)}"{url_scope.REDACTED}"' if _is_link_sensitive_key(m.group(2)) else m.group(0),
-        redacted,
-    )
-    return redacted
 
 
 def _make_preview(text: Any, max_len: int = MAX_PREVIEW_LENGTH) -> Optional[str]:
@@ -421,7 +406,6 @@ def _make_preview(text: Any, max_len: int = MAX_PREVIEW_LENGTH) -> Optional[str]
         return ""
     # Redact sensitive key-values and embedded user credentials
     redacted = url_scope.redact_kv_values(raw)
-    redacted = _redact_link_kv_in_text(redacted)
     redacted = re.sub(r"\b(https?://)[^\s/?#@]+(?::[^\s/?#@]*)?@", r"\1<redacted>@", redacted)
     redacted = re.sub(r"\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*", r"\1<redacted>", redacted, flags=re.IGNORECASE)
     redacted = re.sub(r"\b(Basic\s+)[A-Za-z0-9+/=]+", r"\1<redacted>", redacted, flags=re.IGNORECASE)

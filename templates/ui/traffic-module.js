@@ -62,8 +62,8 @@
       }
       return match;
     };
-    if (before.includes(';')) {
-      before = before.replace(/(;)([^;=/?#\s]+)=([^;/\s]*)/g, maskParam);
+    if (before.includes(';') || before.includes('&')) {
+      before = before.replace(/([;&])([^;&=/?#\s]+)=([^;&/\s]*)/g, maskParam);
     }
     if (tail) {
       tail = tail.replace(/([?&#;])([^&=?#;\s]+)=([^&#;\s]*)/g, maskParam);

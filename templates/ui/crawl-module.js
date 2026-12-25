@@ -34,8 +34,8 @@
       }
       return match;
     };
-    if (before.includes(';')) {
-      before = before.replace(/(;)([^;=/?#\s]+)=([^;/\s]*)/g, maskParam);
+    if (before.includes(';') || before.includes('&')) {
+      before = before.replace(/([;&])([^;&=/?#\s]+)=([^;&/\s]*)/g, maskParam);
     }
     if (tail) {
       tail = tail.replace(/([?&#;])([^&=?#;\s]+)=([^&#;\s]*)/g, maskParam);
@@ -227,8 +227,12 @@
       if (match) return { found: true, node: match, reason: null, target: tgt };
     }
 
-    // 2. Match by URL (exact or normalized trailing slash; compare redacted forms so ?session= etc. match)
+    // 2. Match by URL (try raw exact match first in memory, then compare redacted forms so ?session= etc. match)
     if (targetUrl) {
+      const rawTargetUrl = targetUrl.toLowerCase().replace(/\/$/, '');
+      const rawMatch = list.find((n) => n && n.url && String(n.url).toLowerCase().replace(/\/$/, '') === rawTargetUrl);
+      if (rawMatch) return { found: true, node: rawMatch, reason: null, target: tgt };
+
       const normTargetUrl = redactLinkUrl(targetUrl).toLowerCase().replace(/\/$/, '');
       const match = list.find((n) => {
         if (!n || !n.url) return false;
