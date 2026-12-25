@@ -258,7 +258,7 @@ def _outputs(tmp_path, body):
     'visible-neighbor<input value="dummy-hidden-1" data-x="' + "a" * 8000 + '" name="password">',
     # 属性値の中に書かれた要素の長い値
     'visible-neighbor<input data-s="<input value=\'' + "x" * 4200 + 'dummy-hidden-1\' name=\'password\'>">',
-    'visible-neighbor<input name="password" " value="dummy-hidden-1">',
+    'visible-neighbor<input " value="dummy-hidden-1" name="password">',
 ])
 def test_values_written_apart_from_their_key_are_redacted(tmp_path, body):
     for output in _outputs(tmp_path, body):
