@@ -5,6 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import main
+from wscan import llm_endpoint
 from wscan.scanner_contract import build_capability_matrix, render_capability_matrix_html
 from wscan.scanners import SCANNERS
 
@@ -24,6 +25,8 @@ def test_serve_defaults_expose_the_existing_report_matrix(monkeypatch, lang):
     monkeypatch.setattr(main, "_CFG", {"report_lang": lang, "auth_pass": "secret"})
     with pytest.raises(ServerConfigured):
         asyncio.run(main.run_serve(Namespace(port=0, host="127.0.0.1")))
+    # 起動の途中で抜けても、後の呼び出しに鍵の宛先制限を残さない
+    assert llm_endpoint.serve_base_url is None
 
     client = TestClient(captured["app"])
     response = client.get("/api/config/defaults")

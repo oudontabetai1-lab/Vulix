@@ -3946,7 +3946,6 @@ async def run_serve(args):
     monitor.operator_paths = _operator_paths(_CFG)
     monitor.risk_baseline = _CFG
     from wscan import llm_endpoint
-    llm_endpoint.serve_base_url = str(_CFG.get("openai_base_url") or "")
     monitor.secret_binder = lambda request: bind_server_secrets(
         request, _CFG, os.environ, monitor.saved_mail())
     # ポータルで未保存の通知設定は config の notifications を使う。
@@ -4827,6 +4826,9 @@ async def run_serve(args):
     worker_coro = asyncio.ensure_future(serve_task())
     scheduler_coro = asyncio.ensure_future(scheduler_task())
     try:
+        # 鍵の宛先制限は、finally で戻す範囲の中で設定する（起動の途中で抜けても残さない）。
+        # 上の task は次の await まで動かないので、要求より先に効く。
+        llm_endpoint.serve_base_url = str(_CFG.get("openai_base_url") or "")
         await server_coro
     finally:
         worker_coro.cancel()
