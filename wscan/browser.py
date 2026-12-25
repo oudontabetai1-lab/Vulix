@@ -5,6 +5,7 @@ Playwright-based browser automation with evidence collection.
 import asyncio
 import base64
 import collections
+import hashlib
 import json
 import logging
 import re
@@ -31,8 +32,9 @@ from .form_validation import (
 from .header_scope import headers_allowed_for_url
 from .proxy_relay import start_proxy_relay
 from .tls_config import TLSConfig
+from .token_lifecycle import is_token_field_name
 from .url_normalize import normalize_proxy_server, split_proxy_credentials
-from .url_scope import origin_string
+from .url_scope import is_sensitive_query_key, origin_string
 
 
 def _playwright_proxy_options(proxy: str) -> dict[str, str] | None:
@@ -169,6 +171,17 @@ _SESSION_ENDING_TEXT_RE = re.compile(
     r"|ログアウト|サインアウト|ログオフ|サインオフ",
     flags=re.I,
 )
+
+
+def _hidden_digest(pairs) -> str:
+    """フォームを見分けるための hidden 欄の要約。
+
+    token 欄の値は読み込みごとに変わり、秘密らしい名前の値は要約から当てられるので、どちらも使わない。
+    """
+    content = json.dumps([
+        [name, "" if is_token_field_name(name) or is_sensitive_query_key(name) else value]
+        for name, value in pairs])
+    return hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()[:16]
 
 
 def looks_like_url_ref(value: str) -> bool:
@@ -526,7 +539,8 @@ class NetworkCapture:
             except Exception as exc:
                 logging.getLogger(__name__).warning("probe_submission_error:%s", type(exc).__name__)
 
-    def on_response(self, response: Response):
+    def on_response(self, response: Response) -> Optional[dict]:
+        """応答を対応する要求と組にして記録し、その組を返す（記録済みの重複は ``None``）。"""
         # Match by (url, id(response.request)) so concurrent requests to the same URL
         # are kept separate and don't overwrite each other.
         req_id = id(response.request) if response.request else None
@@ -595,6 +609,7 @@ class NetworkCapture:
             except Exception as exc:
                 import logging
                 logging.getLogger(__name__).debug("network capture observation ingest failed: %s", type(exc).__name__)
+        return pair
 
     async def enrich_response(self, response: Response):
         """Asynchronously get response body text.
@@ -1213,13 +1228,14 @@ class BrowserManager:
             pass
 
     async def _on_response(self, response: Response):
-        self.network.on_response(response)
+        # 本文の取得を待つ間に別の応答が届くので、latest() ではなくこの応答の組を配る。
+        pair = self.network.on_response(response)
         await self.network.enrich_response(response)
-        if self.monitor:
-            req = self.network.latest()
-            if req:
-                await self.monitor.emit_request(req.get("request", {}))
-                await self.monitor.emit_response(req.get("response", {}))
+        if self.monitor and pair:
+            from .request_logger import screen_exchange
+            request, reply = screen_exchange(pair)
+            await self.monitor.emit_request(request)
+            await self.monitor.emit_response(reply)
 
     async def _emit_header_notice(self, message: str) -> None:
         """ヘッダ関連の重要通知を monitor または CLI へ出す。"""
@@ -2390,6 +2406,8 @@ class BrowserManager:
                             });
                         });
                         if (inputs.length > 0) {
+                            const hidden = Array.from(form.querySelectorAll('input[type=hidden]'))
+                                .map(el => [el.name || el.id || '', el.value]);
                             const submit = form.querySelector('[type=submit], button');
                             const submitAction = submit ? submit.getAttribute('formaction') : '';
                             const submitMethod = submit ? submit.getAttribute('formmethod') : '';
@@ -2407,12 +2425,16 @@ class BrowserManager:
                                 method: (submitMethod || form.method || 'GET').toUpperCase(),
                                 labels,
                                 inputs: inputs,
+                                hidden,
                             });
                         }
                     });
                     return results;
                 }
             """)
+            for form in forms:
+                # hidden の生の値はここで捨て、要約だけを持つ
+                form["hidden_digest"] = _hidden_digest(form.pop("hidden", []))
             return forms
         except Exception:
             if raise_on_error:

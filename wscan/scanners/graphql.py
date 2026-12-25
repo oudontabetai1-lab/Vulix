@@ -476,6 +476,8 @@ class GraphQLScanner(BaseScanner):
         findings: list[Finding] = []
 
         for endpoint in candidates:
+            if self._write_skipped(endpoint, "POST"):
+                continue
             # Build per-endpoint headers so candidates on a disallowed origin
             # never inherit HeaderManager custom authentication keys.
             req_headers = dict(_HEADERS)

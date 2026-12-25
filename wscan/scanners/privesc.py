@@ -1271,6 +1271,8 @@ class PrivEscScanner(BaseScanner):
             action_path = urlparse(action_url).path
             if not ACTION_PATH_RE.search(action_path):
                 continue
+            if self._write_skipped(action_url, method):
+                continue
             data = self._form_payload(form)
             for actor, cookies, role in probes:
                 status, body = await self._request_form(method, action_url, data, cookies, timeout)

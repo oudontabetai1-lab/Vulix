@@ -29,6 +29,10 @@ from wscan import output_masks, url_scope
 
 # 巨大な post_data でログが肥大化するのを防ぐための上限（文字数）
 _MAX_POST_DATA = 20000
+# 画面の通信欄へ配る本文の上限（画面の表示は先頭 2000 文字）
+_MAX_SCREEN_BODY = 2000
+# 伏せ処理の対象を切るときの余白。切れ目で分断された値が残らないよう、切った場合はこの分を捨てる
+_CUT_MARGIN = 4096
 _CURRENT_PROBE = ContextVar("outgoing_probe", default=None)
 
 
@@ -121,6 +125,10 @@ def is_sensitive_header(name) -> bool:
 # 正典は url_scope（URL redaction と同じ集合・正規表現を共有する）。名前は後方互換のため残す。
 _SENSITIVE_BODY_KEYS = url_scope.SENSITIVE_KEY_TOKENS
 _KEYS_ALT = url_scope.KEYS_ALT
+# 切り詰め境界で閉じ引用符が切れた機微 JSON 値（`"password": "SUPERS`）。
+# キーは先読みと所有格数量子で読み、長い文字列でも照合が長さに比例する。末尾の \ はエスケープの途中で切れた場合。
+_RE_JSON_TAIL = re.compile(
+    rf'(?is)("(?=[^"\\]*?(?:{_KEYS_ALT}))[^"\\]*+"\s*:\s*)"(?:\\.|[^"\\])*\\?\Z')
 
 # RFC 3986 userinfo plus @ handles malformed credentials without crossing header structure.
 _URL_USERINFO = re.compile(
@@ -395,11 +403,161 @@ def _redact_headers(headers: dict) -> dict:
     }
 
 
+# multipart の欄見出しと、その name 属性（``filename=`` は対象外）
+_RE_PART_HEADER = re.compile(r"(?i)content-disposition:[^\r\n]*")
+_RE_PART_NAME = re.compile(r'(?i)[;\s]name\s*=\s*(?:"([^"\r\n]*)"|([^;\r\n]*))')
+_RE_BLANK_LINE = re.compile(r"\r?\n\r?\n")
+
+
+def _redact_multipart(text: str) -> str:
+    """multipart の秘密らしい ``name`` の欄の値を、次の区切り行まで伏せる。
+
+    区切り行が分からない、または切り詰めで欠けた場合は末尾まで伏せる。
+    """
+    pieces, done = [], 0
+    # 空行と区切り行は前に進みながら探す（見出しごとに全文を探し直すと 2 乗時間になる）
+    blank, at, searched = None, 0, 0
+    for header in _RE_PART_HEADER.finditer(text):
+        if header.start() < done:
+            continue
+        name = _RE_PART_NAME.search(header.group(0))
+        if not name or not url_scope.is_sensitive_query_key(name.group(1) or name.group(2)):
+            continue
+        if blank is None or blank.start() < header.end():
+            blank = _RE_BLANK_LINE.search(text, header.end())
+            if blank is None:
+                break
+        # 区切り行は見出しより前で最後の ``--`` で始まる行
+        found = text.rfind("\n--", searched, header.start())
+        if found >= 0:
+            at = found + 1
+        searched = header.start()
+        delimiter = text[at:text.find("\n", at)].rstrip("\r") if text.startswith("--", at) else ""
+        start = blank.end()
+        end = text.find("\n" + delimiter, start - 1) if delimiter else -1
+        if end < 0:
+            end = len(text)
+        elif text[end - 1] == "\r":
+            end -= 1
+        if end <= start:   # 値が空
+            continue
+        pieces.extend((text[done:start], _REDACTED))
+        done = end
+    pieces.append(text[done:])
+    return "".join(pieces)
+
+
+# HTML の input・textarea の属性を 1 つずつ読む。引用符の中は ``>`` を含んでよい（JSON 等の ``\"``・``\n`` も含む）。
+_RE_INPUT_TAG = re.compile(r"(?i)<(input|textarea)(?=[\s/>]|\\[nrt])")
+_RE_TEXTAREA_END = re.compile(r"(?i)<\\?/textarea(?=[\s\\/>])")
+_RE_ATTRIBUTE = re.compile(
+    r"""(?:[\s/"']|\\[nrt])*+((?:[^\s=<>/"'\\]++|\\(?![nrt]))++)(?:(?:\s|\\[nrt])*+=(?:\s|\\[nrt])*+("""
+    r"""\\"(?:[^"\\]++|\\[^"])*+(?:\\")?|"""
+    r"""\\'(?:[^'\\]++|\\[^'])*+(?:\\')?|"""
+    r""""[^"]*+"?|'[^']*+'?|[^\s<>"']++))?""")
+_RE_TAG_END = re.compile(r"""(?:[\s/"']|\\[nrt])*+>""")
+# 読む総量の上限（本文の長さの倍数）。普通の HTML は 1 回ずつしか読まない
+_TAG_SCAN_FACTOR = 4
+
+
+def _unwrap_attr_span(text: str, start: int, end: int) -> tuple[int, int]:
+    """属性値スパンから外側の引用符（``"``・``'``・エスケープの ``\"``・``\'``）を外す。"""
+    for quote in ('\\"', "\\'", '"', "'"):
+        if text.startswith(quote, start):
+            step = len(quote)
+            closed = end - start >= 2 * step and text.startswith(quote, end - step)
+            return start + step, end - (step if closed else 0)
+    return start, end
+
+
+def _redact_html_inputs(text: str) -> str:
+    """秘密らしい名前の input の value と textarea の中身を、属性の順に依らず伏せる。
+
+    textarea は閉じタグまで（切り詰めで欠けたら末尾まで）。``>`` まで読めない input は、切り詰めで
+    名前が欠けた可能性があるので名前に依らず伏せる。
+    重なり合う要素ばかりで読む量が上限を超えたら、残りは読まずに伏せる。
+    """
+    pieces, done, budget = [], 0, _TAG_SCAN_FACTOR * len(text)
+    for tag in _RE_INPUT_TAG.finditer(text):
+        if tag.start() < done:
+            continue
+        if budget <= 0:
+            pieces.extend((text[done:tag.start()], _REDACTED))
+            done = len(text)
+            break
+        position = tag.end()
+        sensitive, value = False, None
+        while attribute := _RE_ATTRIBUTE.match(text, position):
+            position = attribute.end()
+            key = attribute.group(1).lower()
+            if key in ("name", "id") and attribute.group(2):
+                s, e = _unwrap_attr_span(text, *attribute.span(2))
+                sensitive = sensitive or url_scope.is_sensitive_query_key(text[s:e])
+            elif key == "value" and attribute.group(2):
+                value = attribute.span(2)
+        budget -= position - tag.start()
+        if tag.group(1).lower() == "textarea":
+            if sensitive:
+                opened = _RE_TAG_END.match(text, position)
+                start = opened.end() if opened else position
+                closing = _RE_TEXTAREA_END.search(text, start)
+                end = closing.start() if closing else len(text)
+                if end > start:
+                    pieces.extend((text[done:start], _REDACTED))
+                    done = end
+        elif value and (sensitive or not _RE_TAG_END.match(text, position)):
+            start, end = _unwrap_attr_span(text, *value)
+            if end > start:
+                pieces.extend((text[done:start], _REDACTED))
+                done = end
+    pieces.append(text[done:])
+    return "".join(pieces)
+
+
+# 秘密らしいキーの値がオブジェクト・配列のもの（``{"token": {"value": ...}}``）
+_RE_JSON_CONTAINER = re.compile(
+    rf'(?i)"(?=[^"\\]*?(?:{_KEYS_ALT}))[^"\\]*+"\s*+:\s*+(?=[\[{{])')
+_RE_JSON_PART = re.compile(r'("(?:\\.|[^"\\])*+\\?"?)(\s*+:)?|[\[\]{}]')
+
+
+def _redact_json_containers(text: str) -> str:
+    """秘密らしいキーの下にある文字列値を伏せる。キー・数値・外側の欄は残す。"""
+    pieces, done, scanned = [], 0, 0
+    for found in _RE_JSON_CONTAINER.finditer(text):
+        if found.start() < scanned:
+            continue
+        depth = 0
+        for part in _RE_JSON_PART.finditer(text, found.end()):
+            string = part.group(1)
+            if string is None:
+                depth += 1 if part.group(0) in "[{" else -1
+            elif part.group(2) is None and string not in ('""', f'"{_REDACTED}"'):
+                pieces.extend((text[done:part.start()], f'"{_REDACTED}"'))
+                done = part.end()
+            scanned = part.end()
+            if depth <= 0:
+                break
+    pieces.append(text[done:])
+    return "".join(pieces)
+
+
+def _redact_structured_body(text: str) -> str:
+    """キー名と値が離れて書かれる形（multipart・HTML の input・入れ子の JSON）を伏せる。"""
+    low = text.lower()
+    if "content-disposition" in low:
+        text = _redact_multipart(text)
+    if "<input" in low or "<textarea" in low:
+        text = _redact_html_inputs(text)
+    if '"' in text:
+        text = _redact_json_containers(text)
+    return text
+
+
 def _redact_text(text):
     """自由文内の Authorization / Bearer、Cookie header、および機微値を伏せる。"""
     if not isinstance(text, str):
         return text
-    safe = _redact_url_userinfo(text)
+    safe = _redact_structured_body(_redact_url_userinfo(text))
     safe = _redact_auth_text(safe)
     safe = url_scope.redact_kv_values(safe)
 
@@ -430,6 +588,70 @@ def redact_text(text):
 def redact_url(url):
     """URL クエリの機微パラメータ値をマスクする正典の公開 API（redact_text と同じ意図）。"""
     return _redact_url(url)
+
+
+def _redact_sent(text):
+    """送受信の値を伏せる。登録済みの値は URL エンコード形（二重まで）も対象にする。"""
+    if isinstance(text, str):
+        text = url_scope.redact_secret_values(text, encoded_layers=2)
+    return _redact_text(text)
+
+
+def _redact_sent_headers(headers):
+    safe = _redact_headers(headers)
+    if not isinstance(safe, dict):
+        return safe
+    return {k: _redact_sent(v) for k, v in safe.items()}
+
+
+def _redact_clipped(text, limit):
+    """伏せてから limit 字へ切る。先に切ると閉じ引用符などが落ちて秘密の先頭が残る。
+
+    順序の条件は 1 つ: 結果を切る前に、すべての伏せ処理（登録値・キー名・設定 URL）を掛ける。
+    キー名の正規表現は長さの 2 乗になり得るので、対象は先頭の limit＋余白 字まで。そこで原文を
+    切った場合、分断されて規則に当たらない値は伏せた結果の末尾にしか残らないので、余白分を
+    末尾から捨てる（手前が伏せられて縮んでも末尾からの距離は変わらない）。切れ目で閉じていない
+    機微な JSON 値は、キーから後ろを伏せる。登録値の置換は長さに比例するので全文に掛ける。
+    """
+    if not isinstance(text, str):
+        return _redact_sent(text)
+    text = url_scope.redact_secret_values(text, encoded_layers=2)
+    window = limit + _CUT_MARGIN
+    safe = output_masks.mask(_redact_text(text[:window]))
+    if len(text) > window:
+        safe = safe[:-_CUT_MARGIN]
+    safe = safe[:limit]
+    return _RE_JSON_TAIL.sub(lambda m: m.group(1) + '"<redacted>', safe)
+
+
+def _redacted_request(req: dict) -> dict:
+    """送信内容のうち保存・配信してよい項目だけを、伏せて返す（監査ログと画面の共通規則）。
+
+    捕捉した request には検査内部のオブジェクト（ロガーや Playwright の request）も載るので、
+    項目はここで選ぶ。
+    """
+    post_data = req.get("post_data")
+    safe_post = _redact_clipped(post_data, _MAX_POST_DATA)
+    if isinstance(post_data, str) and len(post_data) > _MAX_POST_DATA:
+        safe_post += "...<truncated>"
+    return {
+        "method": req.get("method", ""),
+        "url": _redact_sent(_redact_url(req.get("url", ""))),
+        "headers": _redact_sent_headers(req.get("headers", {})),
+        "post_data": safe_post,
+    }
+
+
+def screen_exchange(pair: dict) -> tuple[dict, dict]:
+    """画面の通信欄へ配る ``(request, response)``。画面が使う項目だけを持つ。"""
+    resp = pair.get("response", {}) or {}
+    body = resp.get("body") or ""
+    return _redacted_request(pair.get("request", {}) or {}), {
+        "url": _redact_sent(_redact_url(resp.get("url", ""))),
+        "status": resp.get("status"),
+        "headers": _redact_sent_headers(resp.get("headers", {})),
+        "body": _redact_clipped(body, _MAX_SCREEN_BODY),
+    }
 
 
 class RequestLogger:
@@ -822,11 +1044,11 @@ class RequestLogger:
             "source": envelope.get("source", "unknown"),
             "actor": envelope.get("actor", "unknown"),
             "transport_route": "proxy" if envelope.get("source") == "proxy" or self.configured_proxy else "direct",
-            "request_headers": _redact_headers(http.get("request_headers", {})),
-            "post_data": _redact_text(http.get("request_body_preview")),
+            "request_headers": _redact_sent_headers(http.get("request_headers", {})),
+            "post_data": _redact_sent(http.get("request_body_preview")),
             "status": http.get("status"),
-            "response_headers": _redact_headers(http.get("response_headers", {})),
-            "response_body": _redact_text(http.get("response_body_preview")),
+            "response_headers": _redact_sent_headers(http.get("response_headers", {})),
+            "response_body": _redact_sent(http.get("response_body_preview")),
             "observation": compact_envelope_for_audit_log(envelope),
         }
         for key in ("session_id", "action_id"):
@@ -844,22 +1066,20 @@ class RequestLogger:
             return
         req = pair.get("request", {}) or {}
         resp = pair.get("response", {}) or {}
-        post_data = req.get("post_data")
-        post_truncated = False
-        if isinstance(post_data, str) and len(post_data) > _MAX_POST_DATA:
-            post_data = output_masks.clip(post_data, _MAX_POST_DATA) + "...<truncated>"
-            post_truncated = True
+        raw_post = req.get("post_data")
+        post_truncated = isinstance(raw_post, str) and len(raw_post) > _MAX_POST_DATA
+        sent = _redacted_request(req)
         # 認証情報（Cookie/Authorization ヘッダ・パスワード等のボディ/クエリ）を
         # マスクしてから保存する。output/ は閲覧者へ配信されうるため。
         record = {
             "ts": req.get("timestamp") or time.time(),
-            "method": req.get("method", ""),
-            "url": _redact_url(req.get("url", "")),
+            "method": sent["method"],
+            "url": sent["url"],
             "transport_route": req.get("transport_route") or ("proxy" if self.configured_proxy else "direct"),
-            "request_headers": _redact_headers(req.get("headers", {})),
-            "post_data": _redact_text(post_data),
+            "request_headers": sent["headers"],
+            "post_data": sent["post_data"],
             "status": resp.get("status"),
-            "response_headers": _redact_headers(resp.get("headers", {})),
+            "response_headers": _redact_sent_headers(resp.get("headers", {})),
         }
         for key in ("session_id", "actor", "action_id"):
             value = str(pair.get(key) or "")

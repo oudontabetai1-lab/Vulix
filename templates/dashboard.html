@@ -7478,7 +7478,7 @@ function showPlanModal(plans) {
       const payloadsVal = Object.entries(fp.custom_payloads || {})
         .map(([ct, ps]) => ps.map(p => `[${ct}] ${p}`).join('\n')).join('\n');
       rows += `
-        <tr data-field="${escapeHtml(fp.name)}">
+        <tr data-field="${escapeHtml(fp.id || fp.name)}">
           <td><code style="color:var(--text)">${escapeHtml(fp.name)}</code>
               ${fp.is_url_param ? '<span style="font-size:var(--font-size-2xs, 0.7rem);color:var(--text-muted)">[URL param]</span>' : ''}</td>
           <td><input class="pm-risk-input" type="number" min="0" max="10" value="${fp.risk_score}" title="リスクスコア (0=スキップ)"></td>
@@ -7487,7 +7487,7 @@ function showPlanModal(plans) {
           <td>
             <textarea class="pm-payloads-area" rows="2" placeholder="[sqli] payload1&#10;[xss] payload2">${escapeHtml(payloadsVal)}</textarea>
           </td>
-          <td><input class="pm-skip-cb" type="checkbox" title="このフィールドをスキップ" ${fp.risk_score === 0 ? 'checked' : ''}></td>
+          <td><input class="pm-skip-cb" type="checkbox" title="このフィールドをスキップ" ${fp.skip ? 'checked' : ''}></td>
         </tr>`;
     });
 
@@ -7530,7 +7530,7 @@ function confirmPlan() {
       const skipCb = row.querySelector('.pm-skip-cb');
 
       const checks = checksInput.value.trim().split(/\s+/).filter(Boolean);
-      const skip = skipCb.checked;
+      const skip = skipCb.checked || riskInput.value.trim() === '0';
 
       // Parse custom payloads: "[check_type] payload" lines
       const customPayloads = {};

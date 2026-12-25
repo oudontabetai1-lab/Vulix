@@ -360,8 +360,9 @@ _RE_URLENCODED = re.compile(
 _RE_AUTH_SCHEME_PREFIX = re.compile(
     r"^(bearer|basic|token|digest|oauth)\s+", re.IGNORECASE
 )
+# キーは先読みで機微トークンを確かめてから読み切る。キー長の上限なしで照合が長さに比例する。
 _RE_JSON = re.compile(
-    rf'("([^"\\]*(?:{KEYS_ALT})[^"\\]*)"\s*:\s*)"((?:\\.|[^"\\])*)"',
+    rf'("((?=[^"\\]*?(?:{KEYS_ALT}))[^"\\]*+)"\s*:\s*)"((?:\\.|[^"\\])*)"',
     re.IGNORECASE,
 )
 
@@ -385,6 +386,8 @@ def clear_secret_values() -> None:
         return
     _SECRET_VALUES.clear()
     skipped_secret_labels.clear()
+    _compiled_secrets.clear()
+    re.purge()   # re 自身のキャッシュにも値を含むパターンが残る
 
 
 @contextlib.contextmanager
@@ -468,59 +471,97 @@ def collect_configured_secret_values(
     return items, cookie_names
 
 
+# 層の数 → (登録内容, 置換の手順)。組み立ては 1 回 2ms 程度かかるので登録が変わるまで使い回す。
+# 秘密の値を含むので、登録と一緒に ``clear_secret_values`` が捨てる。
+_compiled_secrets: dict[int, tuple] = {}
+
+
+def _hex_pattern(number: int, width: int) -> str:
+    return "".join(f"[{d.lower()}{d}]" if d.isalpha() else d for d in f"{number:0{width}X}")
+
+
+def _json_escape_alternatives(character: str) -> list[str]:
+    """JSON の書き手がこの文字をエスケープする形（``\\/``・``\\u003c``・``\\"`` など）。英数字は対象外。"""
+    import json as _json
+
+    if character.isascii() and character.isalnum():
+        return []
+    raw = character.encode("utf-16-be", "surrogatepass")
+    units = [int.from_bytes(raw[i:i + 2], "big") for i in range(0, len(raw), 2)]
+    found = ["".join(rf"\\[uU]{_hex_pattern(unit, 4)}" for unit in units)]
+    short = "\\/" if character == "/" else _json.dumps(character)[1:-1]
+    if short != character and not short.startswith("\\u"):
+        found.append(re.escape(short))
+    return found
+
+
+def _configured_value_pattern(value: str, layers: int, max_pattern_chars: int):
+    if len(value) > _MAX_SECRET_PATTERN_VALUE_LENGTH:
+        return None
+    pieces = []
+    pattern_chars = 0
+    for character in value:
+        encoded = "".join(f"%{_hex_pattern(byte, 2)}" for byte in character.encode("utf-8"))
+        double_encoded = "".join(f"%25{_hex_pattern(byte, 2)}" for byte in character.encode("utf-8"))
+        # エスケープ形を素の形より先に試す
+        alternatives = [*_json_escape_alternatives(character), re.escape(character), encoded]
+        if character == " ":
+            alternatives.extend((r"\+", r"%[2][bB]"))
+        if layers >= 2:
+            alternatives.append(double_encoded)
+            if character == " ":
+                alternatives.append(r"%252[bB]")
+        # ``\`` は素の 1 字と 2 字の両方に当たるので、戻り読みで照合が指数時間にならないようにする
+        atomic = "?>" if character == "\\" else "?:"
+        piece = f"({atomic}" + "|".join(dict.fromkeys(alternatives)) + ")"
+        pieces.append(piece)
+        pattern_chars += len(piece)
+        if pattern_chars > min(_MAX_SECRET_PATTERN_CHARS, max_pattern_chars):
+            return None
+    return re.compile("".join(pieces))
+
+
+def _secret_replacements(layers: int):
+    """登録値ごとの ``(印, パターン, 素の形)``。パターンが上限を超えるなら None。"""
+    import html as _html, json as _json, shlex
+    from urllib.parse import quote, quote_plus
+
+    registered = tuple(_SECRET_VALUES.items())
+    cached = _compiled_secrets.get(layers)
+    if cached and cached[0] == registered:
+        return cached[1]
+    plan = []
+    remaining_pattern_chars = _MAX_SECRET_PATTERN_TOTAL_CHARS
+    for value, label in sorted(registered, key=lambda item: len(item[0]), reverse=True):
+        pattern = None
+        if layers:
+            pattern = _configured_value_pattern(value, layers, remaining_pattern_chars)
+            if pattern is None:
+                plan = None
+                break
+            remaining_pattern_chars -= len(pattern.pattern)
+        unicode_json = _json.dumps(value, ensure_ascii=False)[1:-1]
+        forms = (
+            value, quote(value, safe=""), quote_plus(value), _json.dumps(value)[1:-1], unicode_json,
+            _json.dumps(value)[1:-1].replace("/", "\\/"), unicode_json.replace("/", "\\/"),
+            _html.escape(value), _html.escape(value, quote=False),
+            shlex.quote(value)[1:-1] if shlex.quote(value).startswith("'") else shlex.quote(value),
+        )
+        plan.append((f"[REDACTED:{label}]", pattern, tuple(dict.fromkeys(forms))))
+    _compiled_secrets[layers] = (registered, plan)
+    return plan
+
+
 def redact_secret_values(text, *, encoded_layers=0):
     """登録済み値と指定層までの URL encoding 形を固定マーカーへ置換する。"""
     if not isinstance(text, str) or not text or not _SECRET_VALUES:
         return text
-    from urllib.parse import quote, quote_plus
-    import html as _html, json as _json, shlex
-
-    def percent_byte_pattern(byte):
-        digits = f"{byte:02X}"
-        return "".join(
-            f"[{digit.lower()}{digit.upper()}]" if digit.isalpha() else digit
-            for digit in digits
-        )
-
-    def configured_value_pattern(value, layers, max_pattern_chars):
-        if len(value) > _MAX_SECRET_PATTERN_VALUE_LENGTH:
-            return None
-        pieces = []
-        pattern_chars = 0
-        for character in value:
-            encoded = "".join(f"%{percent_byte_pattern(byte)}" for byte in character.encode("utf-8"))
-            double_encoded = "".join(f"%25{percent_byte_pattern(byte)}" for byte in character.encode("utf-8"))
-            alternatives = [re.escape(character)]
-            if layers >= 1:
-                alternatives.append(encoded)
-                if character == " ":
-                    alternatives.extend((r"\+", r"%[2][bB]"))
-            if layers >= 2:
-                alternatives.append(double_encoded)
-                if character == " ":
-                    alternatives.extend((r"%252[bB]",))
-            piece = "(?:" + "|".join(dict.fromkeys(alternatives)) + ")"
-            pieces.append(piece)
-            pattern_chars += len(piece)
-            if pattern_chars > min(_MAX_SECRET_PATTERN_CHARS, max_pattern_chars):
-                return None
-        return re.compile("".join(pieces))
-
-    remaining_pattern_chars = _MAX_SECRET_PATTERN_TOTAL_CHARS
-    for value in sorted(_SECRET_VALUES, key=len, reverse=True):
-        marker = f"[REDACTED:{_SECRET_VALUES[value]}]"
-        layers = max(0, min(int(encoded_layers), 2))
-        if layers:
-            pattern = configured_value_pattern(value, layers, remaining_pattern_chars)
-            if pattern is None:
-                return "[REDACTED]"
+    plan = _secret_replacements(max(0, min(int(encoded_layers), 2)))
+    if plan is None:
+        return "[REDACTED]"
+    for marker, pattern, forms in plan:
+        if pattern is not None:
             text = pattern.sub(marker, text)
-            remaining_pattern_chars -= len(pattern.pattern)
-        forms = (
-            value, quote(value, safe=""), quote_plus(value), _json.dumps(value)[1:-1],
-            _html.escape(value), _html.escape(value, quote=False),
-            shlex.quote(value)[1:-1] if shlex.quote(value).startswith("'") else shlex.quote(value),
-        )
         for form in forms:
             if form in text:
                 text = text.replace(form, marker)

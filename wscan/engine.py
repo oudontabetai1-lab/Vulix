@@ -37,7 +37,7 @@ from dataclasses import dataclass, field as dc_field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
-from urllib.parse import urlparse, urljoin, parse_qs, urlsplit, unquote
+from urllib.parse import urlparse, urljoin, parse_qs, parse_qsl, urlsplit, unquote
 
 from wscan import output_masks, url_scope
 from wscan.i18n import observability_caveat
@@ -60,6 +60,8 @@ _FIELD_PAYLOAD_STAGE: ContextVar = ContextVar("wscan_payload_stage", default="ba
 _DEFERRED_SEND_MARKER: ContextVar = ContextVar("wscan_deferred_send_marker", default=False)
 # 適応検査の生成が、LLM 枯渇の判断待ちになったか（なった単位は完了にしない）。
 _LLM_HELD: ContextVar = ContextVar("wscan_llm_held", default=False)
+# 直前の scan_page が、利用者の飛ばした操作への書き込みを止めたか（止めた単位は完了にしない）
+_WRITE_SKIPPED: ContextVar = ContextVar("wscan_write_skipped", default=False)
 _FIELD_CANDIDATE_PHASES_SEEN: ContextVar = ContextVar("wscan_candidate_phases_seen", default=None)
 # フィールド単位 attack 時間ボックスの task-local 状態。engine 属性だと
 # --concurrency>1 の並行ワーカー（各 _scan_field は別タスク）が共有 deadline を上書きし合い、
@@ -309,6 +311,8 @@ def _coverage_summary_text(coverage: dict) -> str:
         text += f" / unmet-prereq {unmet}"
     if skipped:
         text += f" / profile-skipped {skipped}"
+    if coverage.get("user_skipped_count"):
+        text += f" / user-skipped {coverage['user_skipped_count']}"
     return text
 
 
@@ -401,6 +405,10 @@ _AUTO_ENABLED_CHECKS: frozenset[str] = frozenset({"cms", "privesc"})
 # page-level ループからは除外し、checkpoint を刻む _run_api_template_checks に一本化
 # する（状態変更系プローブの二重送信・resume 重複を防ぐ）。
 _API_TEMPLATE_ONLY_CHECKS: frozenset[str] = frozenset({"mass_assignment"})
+# ページ単位の検査のうち、再現確認がフォーム / API 操作への再送になる check_type の接頭辞
+_PAGE_WRITE_CHECK_PREFIXES = (
+    "mass_assignment", "prototype_pollution", "graphql", "race_condition", "request_smuggling",
+    "privesc_action")
 
 # 1 件の finding 検証（_verify_one）の上限秒。正常な verify_finding は実測で ~50-115s に収まるため
 # 十分な余裕を取りつつ、内部 await が返らない病的ケースが verify フェーズ全体（＝スキャン）を
@@ -417,6 +425,85 @@ def _api_plan_field_name(method: str, url: str, pointer: str) -> str:
     """URL plan内でJSON fieldをmethod/path/pointer単位に識別する。"""
     path = urlparse(url).path or "/"
     return f"API {str(method or 'GET').upper()} {path} {pointer or '(root)'}"
+
+
+def _skip_url_key(url: str) -> str:
+    """飛ばした欄の照合・保存に使う URL キー（次の実行でも一致するもの）。
+
+    ``key_url`` は登録済みの値しか伏せないので、秘密らしい名前の引数と userinfo は先に落とす。
+    ``key_url`` の伏せ字には実行ごとに変わる印があり、そのままだと再開で指定が外れて黙って
+    検査する。印の中身だけ落とす（秘密の値だけが違う URL は同じページとして扱う）。
+    """
+    safe = url_scope.redact_url(url, drop_userinfo=True)
+    return re.sub("\x1e[^\x1e]*\x1e", "\x1e\x1e", key_url(safe))
+
+
+def _form_skip_ref(page_url: str, form: dict, name: str) -> tuple:
+    """フォームの欄を指す識別子（利用者が飛ばした欄の照合・保存用）。並び順は使わない。
+
+    送り先（クエリを含む）と、欄名・種類・hidden の要約・ボタン文言の要約で区別する。
+    中身が同じフォームは同じ識別子になる（片方だけを検査しない）。
+    """
+    content = json.dumps([
+        [(inp.get("name"), inp.get("type")) for inp in form.get("inputs", [])],
+        form.get("hidden_digest", ""), form.get("labels", ""),
+    ])
+    return ("form", _skip_url_key(page_url), (form.get("method") or "GET").upper(),
+            _skip_url_key(urljoin(page_url, form.get("action") or page_url)),
+            hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()[:16], name)
+
+
+def _digits_only_differ(a: str, b: str) -> bool:
+    """2 つの送り先が、path とクエリの値の数字だけ違うか（``/items/0`` と ``/items/1``、``?i=0`` と ``?i=1``）。"""
+    def digitless(text):
+        return re.sub(r"\d+", "0", text)
+
+    a, b = urlsplit(a), urlsplit(b)
+    qa, qb = (parse_qsl(url.query, keep_blank_values=True) for url in (a, b))
+    return ((a.path, qa) != (b.path, qb) and a[:2] == b[:2] and digitless(a.path) == digitless(b.path)
+            and [(k, digitless(v)) for k, v in qa] == [(k, digitless(v)) for k, v in qb])
+
+
+def _match_form_skips(skips, page_url: str, forms: list, form: dict, name: str) -> list[tuple]:
+    """この欄に当たる保存済みの指定を ``(指定, 理由)`` で返す（純粋）。理由は 1 対 1 なら ""。
+
+    送り先と中身の両方が同じものがあればそれ。無ければ、送り先か中身の片方が同じものすべて
+    （古い送り先を別のフォームが使い始めても、移った先を外さない）。送り先だけが同じで中身が
+    ページのどこにも無ければ、数字だけ違う送り先も加える（位置で番号が付く場合）。元の path の
+    ものが無ければ、元の path のフォームも加える。どれも無ければこの欄を持つ同じ method のフォームすべて
+    （止めたフォームへ送らないことを優先する）。利用者が「検査してよい」とした欄には、完全に一致する
+    指定だけを当てる。
+    """
+    ref = _form_skip_ref(page_url, form, name)
+    peers = [peer for other in forms if any(inp.get("name") == name for inp in other.get("inputs", []))
+             if (peer := _form_skip_ref(page_url, other, name))[2] == ref[2]]
+
+    def path(url):
+        return urlsplit(url)[:3]
+
+    matches = []
+    for saved in skips:
+        if len(saved) != 6 or saved[0] != "form" or saved[1:3] != ref[1:3] or saved[-1] != name:
+            continue
+        hit = [p for p in peers if p == saved]
+        if not hit:
+            hit = [p for p in peers if p[3] == saved[3] or p[4] == saved[4]]
+            if hit and not any(p[4] == saved[4] for p in peers):
+                hit += [p for p in peers if _digits_only_differ(p[3], saved[3])]
+            near = [p for p in peers if path(p[3]) == path(saved[3])]
+            if not any(p in near for p in hit):
+                hit += near
+            hit = hit or peers
+        if ref in hit and (saved == ref or ("allow", *ref, saved[3], saved[4]) not in skips):
+            reason = "ambiguous" if len(hit) > 1 else "" if hit[0] == saved else "changed"
+            matches.append((saved, reason))
+    return matches
+
+
+_SKIP_REASONS = {
+    "ambiguous": "指定先を見分けられないため、同じ形のフォームをすべて飛ばしました",
+    "changed": "指定したときとフォームが変わっているため、該当しうるフォームを飛ばしました",
+}
 
 
 def _prioritized_checks(checks, plan, field_names=()) -> list[str]:
@@ -630,7 +717,7 @@ from .attack_planner import AttackPlanner, FieldAttackPlan, PageAttackPlan
 from .adaptive_payload import AdaptivePayloadEngine
 from .browser import BrowserManager, bucketize_status_counts, canonical_host
 from .header_scope import allowed_header_origins, headers_allowed_for_url
-from .url_normalize import normalize_proxy_server
+from .url_normalize import key_url, normalize_proxy_server
 from .tls_config import TLSConfig
 from .chain_scanner import ChainScanner, ChainFinding
 from .ctf_flag_finder import FlagFinder
@@ -1843,6 +1930,9 @@ class ScanEngine:
         self._restored_status_counts = Counter()
         self._probe_status_counts = Counter()
         self.scanned_forms: set = set()
+        # 利用者が「飛ばす」と決めた欄・ページ（checkpoint へ保存）と、今回実際に飛ばした欄
+        self._user_skips: set[tuple] = set()
+        self._skipped_targets: set[tuple] = set()
         self._scanned_forms_lock = asyncio.Lock()   # guards scanned_forms in concurrent mode
         self.completed_fields: int = 0
         self.total_fields: int = 0
@@ -1889,6 +1979,116 @@ class ScanEngine:
             "by_category": by_category,
             "llm_calls": getattr(rl, "llm_call_count", 0) if rl is not None else 0,
         }
+
+    def _is_user_skipped(self, ref: tuple) -> bool:
+        """利用者が飛ばした欄か。ページごと飛ばした場合はその URL の全欄。"""
+        skips = getattr(self, "_user_skips", None)
+        return bool(skips) and (ref in skips or ("page", ref[1]) in skips)
+
+    def _note_user_skip(self, url: str, name: str, location: str, dom_index: int = -1) -> None:
+        """飛ばした欄を数える（checkpoint は完了にしない。レポート・coverage・console へ出す）。"""
+        if not hasattr(self, "_skipped_targets"):
+            self._skipped_targets = set()
+        target = (_skip_url_key(url), location, dom_index, name)
+        if target in self._skipped_targets:
+            return
+        self._skipped_targets.add(target)
+        reason = getattr(self, "_skip_reasons", {}).get((target[0], dom_index, name))
+        console.print(f"  [yellow]利用者が飛ばした欄:[/yellow] {name} @ {url}"
+                      + (f"（{_SKIP_REASONS[reason]}）" if reason else ""))
+
+    def _form_field_skipped(self, page_url: str, forms: list, form: dict, name: str) -> bool:
+        """フォームの欄を利用者が飛ばしたか。1 対 1 で当てられなかった理由を覚える。"""
+        skips = getattr(self, "_user_skips", None)
+        if not skips:
+            return False
+        key = _skip_url_key(page_url)
+        if ("page", key) in skips:
+            return True
+        matches = _match_form_skips(skips, page_url, forms, form, name)
+        reason = next((r for _, r in matches if r), "")
+        if reason:
+            if not hasattr(self, "_skip_reasons"):
+                self._skip_reasons = {}
+            dom = form.get("index", next(i for i, other in enumerate(forms) if other is form))
+            self._skip_reasons[(key, dom, name)] = reason
+        return bool(matches)
+
+    def write_skipped(self, url: str, method: str = "POST") -> bool:
+        """url への書き込み先の欄を利用者がすべて飛ばしたか（ページ単位の検査が送る前に呼ぶ）。
+
+        書き込み先は、その method と URL の API 操作。無ければそこへ送るフォーム、それも無ければ
+        ページごとの指定。欄が 1 つでも残れば False（飛ばした欄には普通の値が入る）。
+        止めた欄は「利用者が飛ばした」に数える。
+        """
+        if not getattr(self, "_user_skips", None):
+            return False
+        from wscan.attack_planner import _json_leaf_pointers
+        key, method = _skip_url_key(url), (method or "POST").upper()
+
+        def same(other_url, other_method) -> bool:
+            return _skip_url_key(other_url) == key and (other_method or "GET").upper() == method
+
+        def api_row(op_url, op_method, pointer):
+            name = _api_plan_field_name(op_method, op_url, pointer)
+            return (ScanEngine._is_user_skipped(self, ("api", _skip_url_key(op_url), name)),
+                    op_url, pointer, "json_body", -1)
+
+        rows = [
+            api_row(t.url, t.method, pointer)
+            for t in getattr(self, "api_seed_requests", [])
+            if same(t.url, t.method) and isinstance(t.json_body, (dict, list))
+            for pointer in (_json_leaf_pointers(t.json_body) or [""])
+        ] + [
+            api_row(ip.url, ip.method, ip.parameter_id)
+            for ip in getattr(self, "json_injection_points", [])
+            if same(ip.url, ip.method)
+        ]
+        if not rows:
+            rows = [
+                (ScanEngine._form_field_skipped(self, page.url, page.forms, form, inp["name"]),
+                 page.url, inp["name"], "form", form.get("index", index))
+                for page in getattr(self, "_skip_pages", [])
+                for index, form in enumerate(page.forms)
+                if same(urljoin(page.url, form.get("action") or page.url), form.get("method"))
+                for inp in form.get("inputs", []) if inp.get("name")
+            ]
+        if rows:
+            skipped = all(row[0] for row in rows)
+        else:
+            skipped = ("page", key) in self._user_skips
+        if not skipped:
+            return False
+        for _skipped, row_url, name, location, dom in rows:
+            ScanEngine._note_user_skip(self, row_url, name, location, dom)
+        _WRITE_SKIPPED.set(True)
+        return True
+
+    def _finding_user_skipped(self, f: "Finding") -> bool:
+        """再現確認が、今回飛ばした欄への再送になるか。"""
+        # ページ単位で書き込む検査の再現確認は、操作への再送になる
+        if f.check_type.startswith(_PAGE_WRITE_CHECK_PREFIXES):
+            request = f.request or {}
+            # privesc_action の url は画面のページ。送り直す先はフォームの送り先
+            target = request.get("url") if f.check_type == "privesc_action" else f.url
+            if ScanEngine.write_skipped(self, target or f.url, request.get("method") or "POST"):
+                return True
+        targets = getattr(self, "_skipped_targets", None)
+        if not targets:
+            return False
+        url, name, location = f.url, f.field_name, f.injection_location
+        if f.check_type == "stored_xss":   # 再現確認は投入元へ送る
+            details = f.evidence_details or {}
+            url = details.get("injection_url") or details.get("source_url") or url
+            name = details.get("source_field") or name
+        if location in ("json_body", "xml_body"):
+            name = f.injection_pointer
+        key = _skip_url_key(url)
+        return any(
+            t_url == key and t_name == name and (not location or t_location == location)
+            and (location != "form" or f.injection_dom_index < 0 or t_dom == f.injection_dom_index)
+            for t_url, t_location, t_dom, t_name in targets
+        )
 
     def coverage_summary(self) -> dict:
         """到達 URL・試行結果・HTTP status を副作用なしで集計する。"""
@@ -2092,6 +2292,14 @@ class ScanEngine:
             "http_status": http_status,
             "check_coverage": check_coverage,
             "prerequisite_coverage": prerequisite_coverage,
+            # 利用者が飛ばした欄は「検査して 0 件」と区別して出す（無ければキーを足さない）
+            **({"user_skipped_count": len(self._skipped_targets),
+                "user_skipped": [
+                    {"url": url_scope.redact_url(url), "field": name, "location": location,
+                     **({"reason": reason} if (reason := getattr(self, "_skip_reasons", {}).get(
+                         (url, dom, name))) else {})}
+                    for url, location, dom, name in sorted(self._skipped_targets)
+                ]} if getattr(self, "_skipped_targets", None) else {}),
             **({"authentication": getattr(self, "authentication_state", {"state": "unknown", "protected_access": "unknown",
                 "configured": bool(getattr(self, "login_url", "") or getattr(self, "cookies", "")
                                    or getattr(self, "cookie_list", []))})}
@@ -2986,6 +3194,11 @@ class ScanEngine:
                 )
             else:
                 state = loaded
+                self._user_skips = {tuple(row) for row in state.user_skipped}
+                # 前回すでに送信のあった単位（適応段の再開で同じ値を送り直さないため）
+                self._resumed_sent_units = frozenset(
+                    state.payload_fingerprints
+                    if isinstance(state.payload_fingerprints, dict) else ())
                 self.reached_urls = set(state.reached_urls or [])
                 # Durable rows are always restored in full.  A subset resume
                 # narrows only report/coverage views so a subsequent full
@@ -3059,6 +3272,8 @@ class ScanEngine:
         try:
             # Finding は all_findings から都度スナップショット（最新を保存）
             self.checkpoint.findings = [f.to_dict() for f in self.all_findings]
+            self.checkpoint.user_skipped = sorted(
+                (list(row) for row in getattr(self, "_user_skips", ())), key=repr)
             # resume-only の skip 行（status="skipped"）は resume 毎に再生成され、保存すると
             # 累積して HTML チェックリストの行上限を stale が消費する。実行行だけ永続する。
             self.checkpoint.scan_matrix = [
@@ -3276,6 +3491,7 @@ class ScanEngine:
                     before_count = len(self.all_findings)
                     from .checkpoint import unit_key
                     rules = getattr(scanner, "PASSIVE_RULES", ()) if check_name == "graphql" else ()
+                    _WRITE_SKIPPED.set(False)
                     with ScanEngine._evidence_scope(self, unit_key(url, "(api)", 0, check_name), check_name, rules=rules):
                         findings = await scanner.scan_page(url)
                     # 実テンプレ要求で認証失効を観測したら、再ログイン+1回だけ再試行。
@@ -3316,16 +3532,19 @@ class ScanEngine:
                     # （resume が再試行できるようにする）。
                     if not self._api_auth_failed:
                         new_findings = self.all_findings[before_count:]
+                        skipped_write = _WRITE_SKIPPED.get()
                         self._record_scan_matrix(
                             url=url,
                             field_name="(api-template)",
                             check_name=check_name,
-                            status="finding" if new_findings else "tested",
+                            status="finding" if new_findings else "skipped" if skipped_write else "tested",
                             location="API template",
                             severity=_top_severity(new_findings),
                             finding_count=len(new_findings),
+                            note="利用者が飛ばした操作には送っていない" if skipped_write else "",
                         )
-                        self._checkpoint_mark_done(cp_url, "(api-template)", 0, check_name)
+                        if not skipped_write:
+                            self._checkpoint_mark_done(cp_url, "(api-template)", 0, check_name)
             # URL 単位で進捗＋Finding スナップショットを保存（クラッシュ耐性）。
             self._save_checkpoint()
 
@@ -3343,6 +3562,9 @@ class ScanEngine:
                 continue
             plan = (plans or {}).get(ip.url)
             field_name = _api_plan_field_name(ip.method, ip.url, ip.parameter_id)
+            if ScanEngine._is_user_skipped(self, ("api", _skip_url_key(ip.url), field_name)):
+                ScanEngine._note_user_skip(self, ip.url, ip.parameter_id, ip.location)
+                continue
             check_names = _prioritized_checks(
                 _JSON_INJECTION_CHECKS, plan, [field_name]
             )
@@ -3452,6 +3674,9 @@ class ScanEngine:
                 continue
             plan = (plans or {}).get(ip.url)
             field_name = _api_plan_field_name(ip.method, ip.url, ip.parameter_id)
+            if ScanEngine._is_user_skipped(self, ("api", _skip_url_key(ip.url), field_name)):
+                ScanEngine._note_user_skip(self, ip.url, ip.parameter_id, ip.location)
+                continue
             check_names = _prioritized_checks(
                 _XML_INJECTION_CHECKS, plan, [field_name]
             )
@@ -5776,6 +6001,8 @@ class ScanEngine:
     async def _phase_plan(self, pages: list) -> dict:
         """Build per-page attack plans with cross-page awareness, then confirm with user."""
         console.print(Rule("[bold cyan] Phase 2 / 4  ·  Attack Planning [/bold cyan]", style="cyan"))
+        # フォームへの書き込みを飛ばすかの判定に使う（認証後の巡回でもう一度呼ばれるので足していく）
+        self._skip_pages = [*getattr(self, "_skip_pages", []), *pages]
 
         plans: dict = {}
 
@@ -5789,6 +6016,7 @@ class ScanEngine:
                 )
                 plans = self._generate_heuristic_plans_for_pages(pages)
                 if plans:
+                    shown = self._restore_skip_marks(pages, plans)
                     self.attack_plans = list(plans.values())
                     self._print_all_plans(plans)
                     console.print()
@@ -5815,6 +6043,7 @@ class ScanEngine:
                             await asyncio.get_event_loop().run_in_executor(None, input, "  → ")
                         except (KeyboardInterrupt, EOFError):
                             raise SystemExit("\nAborted by user.")
+                    self._record_skip_marks(pages, plans, shown)
             else:
                 console.print("  [dim]Planner disabled — all checks will run on every field.[/dim]")
             return plans
@@ -5920,6 +6149,8 @@ class ScanEngine:
                     site_map=site_map,
                     fingerprint=planner_fingerprint,
                 )
+            if self.interactive_plan:
+                plan.align_to_inputs(planner_forms, page.url_params)
             if self.monitor:
                 await self.monitor.emit_status(f"Plan: {output_masks.clip(plan.page_purpose, 60)}")
             return page.url, plan
@@ -5938,6 +6169,10 @@ class ScanEngine:
             page_url, plan = r
             plans[page_url] = plan
             self.attack_plans.append(plan)
+
+        # 再開時は、前回飛ばすと決めた欄を確認画面でも選んだ状態にする
+        review_pages = [page for page, _ in planner_pages]
+        shown = self._restore_skip_marks(review_pages, plans)
 
         # Print all plans summary (terminal log)
         if plans:
@@ -5993,6 +6228,7 @@ class ScanEngine:
         elif plans:
             console.print("  [dim]Plan review skipped — non-interactive scan continues.[/dim]")
 
+        self._record_skip_marks(review_pages, plans, shown)
         return plans
 
     def _print_all_plans(self, plans: dict):
@@ -6033,8 +6269,10 @@ class ScanEngine:
         result = []
         for url, plan in plans.items():
             fields = []
-            for fp in plan.fields:
+            for index, fp in enumerate(plan.fields):
                 fields.append({
+                    # 同じ名前の欄を区別して編集を戻すための、行の位置による識別子
+                    "id": f"#field:{index}",
                     "name": fp.name,
                     "risk_score": fp.risk_score,
                     "priority_checks": fp.priority_checks,
@@ -6042,7 +6280,7 @@ class ScanEngine:
                     "is_url_param": fp.is_url_param,
                     "form_index": fp.form_index,
                     "custom_payloads": fp.custom_payloads or {},
-                    "skip": False,
+                    "skip": fp.skip,
                 })
             result.append({
                 "url": names[url],
@@ -6109,7 +6347,7 @@ class ScanEngine:
         Apply edits from the web dashboard back into the plan objects.
 
         edits format:
-          {url: {field_name: {risk_score, priority_checks, custom_payloads, skip}}}
+          {url: {field_id_or_name: {risk_score, priority_checks, custom_payloads, skip}}}
         """
         # ダッシュボードへは伏せた URL を渡しているため、同じ対応表で元の URL に引き直す
         shown = self._review_url_table(plans)
@@ -6119,10 +6357,82 @@ class ScanEngine:
             if target in plans:
                 self._apply_page_edits(plans[target], field_edits)
 
+    def _plan_skip_form(self, page, fp) -> Optional[dict]:
+        """計画の 1 行が指すフォーム。URL パラメータと JSON 本文の欄は None。"""
+        forms = page.forms if page else []
+        if not fp.is_url_param and 0 <= fp.form_index < len(forms) and any(
+            inp.get("name") == fp.name for inp in forms[fp.form_index].get("inputs", [])
+        ):
+            return forms[fp.form_index]
+        return None
+
+    def _plan_skip_ref(self, url: str, page, fp) -> tuple:
+        """計画の 1 行が指す欄の識別子。"""
+        if fp.is_url_param:
+            return ("url_param", _skip_url_key(url), fp.name)
+        form = self._plan_skip_form(page, fp)
+        if form is not None:
+            return _form_skip_ref(url, form, fp.name)
+        return ("api", _skip_url_key(url), fp.name)   # JSON 本文の欄（form を持たない）
+
+    def _restore_skip_marks(self, pages: list, plans: dict) -> dict:
+        """保存してある「飛ばす」を計画へ反映し、確認前の状態（``_record_skip_marks`` に渡す）を返す。"""
+        skips = getattr(self, "_user_skips", set())
+        by_url = {page.url: page for page in pages}
+        for url, plan in plans.items():
+            plan.skip = ("page", _skip_url_key(url)) in skips
+            for fp in plan.fields:
+                page = by_url.get(url)
+                form = self._plan_skip_form(page, fp)
+                fp.skip = plan.skip or (
+                    ScanEngine._form_field_skipped(self, url, page.forms, form, fp.name)
+                    if form is not None else self._plan_skip_ref(url, page, fp) in skips)
+        return {id(row): row.skip for plan in plans.values() for row in (plan, *plan.fields)}
+
+    def _record_skip_marks(self, pages: list, plans: dict, shown: dict) -> None:
+        """利用者が確認で変えた分（``shown`` との差）だけを、保存する指定へ反映する。
+
+        今の画面との照合の結果では、指定を足さず、書き換えず、消さない。戻した行は完全に一致する
+        指定を消し、それでもゆるい一致で当たるなら元の指定を残して ``("allow", ...)`` を足す。
+        """
+        by_url = {page.url: page for page in pages}
+        new, kept, released, pages_off = set(), set(), [], set()
+        for url, plan in plans.items():
+            page, page_ref = by_url.get(url), ("page", _skip_url_key(url))
+            rows = [(self._plan_skip_ref(url, page, fp), fp) for fp in plan.fields]
+            kept.update(ref for ref, fp in rows if fp.skip)
+            new.update(ref for ref, fp in rows if fp.skip and not shown[id(fp)])
+            released += [(ref, url, page, fp) for ref, fp in rows if shown[id(fp)] and not fp.skip]
+            # 欄を 1 つでも戻したら、ページごとの指定は解く
+            if plan.skip and all(fp.skip for fp in plan.fields):
+                kept.add(page_ref)
+                if not shown[id(plan)]:
+                    new.add(page_ref)
+            elif shown[id(plan)]:
+                pages_off.add(page_ref)
+                new.update(ref for ref, fp in rows if fp.skip)   # 残りは行ごとの指定で飛ばし続ける
+        released = [row for row in released if row[0] not in kept]   # 見分けられない行が残れば飛ばす
+        skips = (getattr(self, "_user_skips", set()) | new) - {row[0] for row in released}
+        skips -= pages_off - kept
+        for ref, url, page, fp in released:
+            form = self._plan_skip_form(page, fp)
+            if form is not None:
+                for saved, _ in _match_form_skips(skips, url, page.forms, form, fp.name):
+                    skips.add(("allow", *ref, saved[3], saved[4]))
+        skips = {row for row in skips if row[:1] != ("allow",)
+                 or (len(row) == 9 and (*row[1:4], row[7], row[8], row[6]) in skips)}
+        self._user_skips = skips
+        if count := sum(bool(ref) and ref[0] != "allow" for ref in skips):
+            console.print(f"  [yellow]利用者が飛ばす指定: {count} 件（攻撃の値を送りません）[/yellow]")
+        if getattr(self, "enable_checkpoint", False):
+            self._save_checkpoint()
+
     @staticmethod
     def _apply_page_edits(plan, field_edits: dict) -> None:
-        for fp in plan.fields:
-            fe = field_edits.get(fp.name)
+        # 識別子つきの編集は行に 1 対 1 で当てる。名前だけの旧形式は同名の全行に当たる
+        by_id = any(str(key).startswith("#field:") for key in field_edits)
+        for index, fp in enumerate(plan.fields):
+            fe = field_edits.get(f"#field:{index}" if by_id else fp.name)
             if not fe:
                 continue
             if "risk_score" in fe:
@@ -6134,8 +6444,11 @@ class ScanEngine:
                     url_scope.has_secret_marker(json.dumps(fe["custom_payloads"]))
                     or url_scope.has_config_mark(json.dumps(fe["custom_payloads"]))):
                 fp.custom_payloads = dict(fe["custom_payloads"])
-            if fe.get("skip"):
-                fp.risk_score = 0   # score=0 causes field to be skipped
+            # 明示の skip を使う。skip を持たない旧形式は risk_score 0 を「飛ばす」と読む
+            if "skip" in fe:
+                fp.skip = bool(fe["skip"])
+            elif "risk_score" in fe and int(fe["risk_score"]) == 0:
+                fp.skip = True
 
     # =========================================================================
     # Interactive Plan Editor (terminal fallback)
@@ -6174,9 +6487,9 @@ class ScanEngine:
                     console.print("  [green]全ページを確定しました。[/green]")
                     return
                 if raw == "s":
+                    plan.skip = True
                     for fp in plan.fields:
-                        fp.priority_checks = []
-                        fp.risk_score = 0
+                        fp.skip = True
                     console.print(f"  [yellow]  ページをスキップします。[/yellow]")
                     break
                 if raw == "":
@@ -6200,7 +6513,7 @@ class ScanEngine:
         t.add_column("PL",         justify="right", style="dim", width=4)
 
         for i, fp in enumerate(plan.sorted_fields(), 1):
-            if fp.risk_score == 0:
+            if fp.skip:
                 risk_disp = "[dim]SKIP[/dim]"
             else:
                 rc = "red" if fp.risk_score >= 8 else ("yellow" if fp.risk_score >= 5 else "green")
@@ -6239,9 +6552,9 @@ class ScanEngine:
 
         if c_raw == "all":
             fp.priority_checks = list(self.checks)
+            fp.skip = False
         elif c_raw == "none":
-            fp.priority_checks = []
-            fp.risk_score = 0
+            fp.skip = True
             console.print("  [yellow]  スキップに設定しました。[/yellow]")
             return
         elif c_raw:
@@ -6253,6 +6566,7 @@ class ScanEngine:
                     selected.append(token)
             if selected:
                 fp.priority_checks = selected
+                fp.skip = False
 
         # ── Custom payloads ──────────────────────────────────────────
         try:
@@ -6382,6 +6696,8 @@ class ScanEngine:
             observation_pages=pages,
             attack_plans=plans,
             max_forms=self.max_forms,
+            is_skipped=lambda page, form, name: ScanEngine._form_field_skipped(
+                self, page.url, page.forms, form, name),
         )
         for cf in chain_findings:
             self._record_finding(cf.finding, source=f"chain:{cf.source_url}→{cf.trigger_url}")
@@ -6959,13 +7275,12 @@ class ScanEngine:
                         break
                     if self._is_script_subresource(clean):
                         if (
-                            pages
-                            and not self._is_url_excluded(clean)
-                            and clean not in pages[-1].external_scripts
+                            not self._is_url_excluded(clean)
+                            and clean not in new_pages[-1].external_scripts
                         ):
                             body = await self._fetch_script_subresource(clean)
                             if body:
-                                pages[-1].external_scripts[clean] = body
+                                new_pages[-1].external_scripts[clean] = body
                         continue
                     if (
                         clean_key not in auth_visited
@@ -7564,6 +7879,7 @@ class ScanEngine:
             # この scanner 実行中に wedge したか（recover と同じ判定。正常時は False で分岐しない）。
             _dlg_scanner = getattr(self.browser, "dialog_total", 0)
             page_wedged = False
+            _WRITE_SKIPPED.set(False)
             # scan_page の前に既存の sticky wedge（前段 navigation/flow の dismissal 失敗）を解消する。
             # blocked page で無有界 page.content() を掴むと post-scan 復旧に到達できない。sticky でない
             # 通常時はこの分岐に入らない。
@@ -7604,12 +7920,14 @@ class ScanEngine:
                     # （finding は陽性証拠なので残す）。
                     status=(
                         "finding" if page_findings
-                        else "error" if page_wedged else "tested"
+                        else "error" if page_wedged
+                        else "skipped" if _WRITE_SKIPPED.get() else "tested"
                     ),
                     location="page-level",
                     severity=_top_severity(page_findings),
                     finding_count=len(page_findings),
-                    note="page-level scan ran on a dialog-wedged page" if page_wedged else "",
+                    note=("page-level scan ran on a dialog-wedged page" if page_wedged
+                          else "利用者が飛ばした操作には送っていない" if _WRITE_SKIPPED.get() else ""),
                 )
                 self._record_external_script_scan_matrix(
                     page, check_name, page_findings, page_wedged=page_wedged,
@@ -7637,7 +7955,7 @@ class ScanEngine:
                     page, check_name, [], page_wedged=page_wedged,
                     error_note=f"page-level scan raised: {type(e).__name__}: {e}",
                 )
-            if not page_errored and not page_wedged:
+            if not page_errored and not page_wedged and not _WRITE_SKIPPED.get():
                 self._checkpoint_mark_done(cp_url, "(page)", 0, check_name)
             if page_wedged:
                 # wedge した scanner は checkpoint 完了化せず（resume で再実行。finding は dedup 済み）、
@@ -7819,6 +8137,8 @@ class ScanEngine:
                     (str(item.get("name")), str(item.get("value", "")))
                     for item in form.get("inputs", []) if item.get("name")
                 )
+                field["_user_skipped"] = ScanEngine._form_field_skipped(
+                    self, page.url, page.forms, form, field.get("name", ""))
                 field_queue.append((fi, dom_idx, field, False))
         page_source = getattr(page, "source", "crawl")
         for param in page.url_params:
@@ -7849,6 +8169,14 @@ class ScanEngine:
         for fi, dom, field, is_url_param in field_queue:
             field_name = field.get("name", f"field_{fi}")
             self._profile(f"  field: {field_name} @ {page.url}")
+            if field["_user_skipped"] if "_user_skipped" in field else ScanEngine._is_user_skipped(
+                self, ("url_param", _skip_url_key(page.url), field_name)
+            ):
+                ScanEngine._note_user_skip(
+                    self, page.url, field_name,
+                    "url_param" if is_url_param else "form", -1 if is_url_param else dom,
+                )
+                continue
             key = (f"{page.url}||url_param||{field_name}" if is_url_param
                    else f"{page.url}||{fi}||{field_name}")
             # Guard scanned_forms with a lock so concurrent workers don't
@@ -8080,6 +8408,8 @@ class ScanEngine:
             inputs = [
                 inp for inp in form.get("inputs", [])
                 if inp.get("name", "").lower() not in self.exclude_fields
+                and not ScanEngine._form_field_skipped(
+                    self, page.url, page.forms, form, inp.get("name", ""))
             ]
 
             # Build a per-field payload map for each relevant check type
@@ -9198,7 +9528,10 @@ class ScanEngine:
 
             try:
                 with finishing_unit():
-                    findings = await scanner.scan_injection_point(ip, field)
+                    # 再開で未送信の値が無ければ基準値も送らず、単位を完了にする
+                    has_unsent = getattr(scanner, "has_unsent_on_resume", None)
+                    findings = (await scanner.scan_injection_point(ip, field)
+                                if has_unsent is None or has_unsent(ip, adaptive_payloads) else [])
                 for f in (findings or []):
                     if f is None:
                         continue
@@ -9500,6 +9833,7 @@ class ScanEngine:
         to_verify = [
             f for f in self.all_findings
             if f.check_type in self._VERIFIABLE_CHECKS and not f.dialog_confirmed
+            and not ScanEngine._finding_user_skipped(self, f)
         ]
         ledger = getattr(getattr(self, "request_logger", None), "probe_ledger", None)
         if ledger is not None:
@@ -10166,6 +10500,7 @@ class ScanEngine:
                             "risk_score": fp.risk_score,
                             "priority_checks": fp.priority_checks,
                             "rationale": fp.rationale,
+                            "skip": fp.skip,
                         }
                         for fp in p.fields
                     ],
@@ -10826,6 +11161,7 @@ class ScanEngine:
             getattr(self, "scan_aborted", False)
             or int(obs_summary.get("total", 0) or 0) > 0
             or int(cov_summary.get("unreached_count", 0) or 0) > 0
+            or int(cov_summary.get("user_skipped_count", 0) or 0) > 0
         )
         if self.all_findings:
             console.print(f"  Findings : [red]{len(self.all_findings)}[/red]")
@@ -10835,6 +11171,11 @@ class ScanEngine:
             )
         else:
             console.print("  Findings : [green]0[/green]")
+        if cov_summary.get("user_skipped_count"):
+            console.print(
+                f"  [yellow]利用者が飛ばした欄: {cov_summary['user_skipped_count']} 件"
+                "（検査していません）[/yellow]"
+            )
         observability_warning = _observability_warning_text(obs_summary, len(self.all_findings))
         if observability_warning:
             console.print(f"  [yellow]{observability_warning}[/yellow]")
