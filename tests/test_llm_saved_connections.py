@@ -99,8 +99,8 @@ def test_origin_normalization_handles_case_default_port_trailing_dot_and_ipv6(le
     {"base_url": "http://127.0.0.1:8080/v1\\chat"},
     {"base_url": ""},  # openai_compatible requires base_url
     {"api_key_env": "OPENAI_API_KEY"}, {"key_env": "MY_KEY"}, {"custom_env": "X"},
-    {"rpm": 60}, {"tpm": 10000}, {"price": {"input": 1}}, {"params": {"temperature": 0.2}},
-    {"budget": {"tokens": 100}}, {"disabled_roles": ["planner"]},
+    {"rpm": 0}, {"tpm": "10000"}, {"price": {"input": 1}}, {"params": {"temperature": 0.2}},
+    {"budget": {"tokens": 0}}, {"disabled_roles": ["planner"]},
     {"api_key_destination": LOCAL_URL}, {"revision": 1},
     {"allow": ["POST /responses"]}, {"allow": ["POST /embeddings"]}, {"allow": ["GET /api/tags"]},
     {"headers": {"Host": "evil.test"}}, {"headers": {"Cookie": "a=b"}},
@@ -679,8 +679,8 @@ def test_fix8_output_masks_concurrent_tasks_do_not_mix_or_clobber_parent_scope()
 
 
 def test_unreadable_cleanup_check_preserves_valid_ids_and_unknown_keys(monitor, tmp_path):
-    c1 = {**llm_settings.build_saved_connection(_sample_conn("fut1")), "rpm": 60}
-    c2 = {**llm_settings.build_saved_connection(_sample_conn("fut2")), "rpm": 30}
+    c1 = {**llm_settings.build_saved_connection(_sample_conn("fut1")), "future_item": 60}
+    c2 = {**llm_settings.build_saved_connection(_sample_conn("fut2")), "future_item": 30}
     bad_invalid_id = {"id": f"BAD {DUMMY_KEY}", "provider": "ollama", "api_key": DUMMY_KEY_2, "revision": 1}
     raw_llm = {"connections": [c1, c2, bad_invalid_id], "revisions": {"fut1": 1, "fut2": 1, f"BADREV {DUMMY_KEY_2}": 1},
                "role_connections": {"planner": "fut1"}}

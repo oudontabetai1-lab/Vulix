@@ -88,6 +88,57 @@ class LLMConnection:
     max_retries: int | None = None
     max_output: int | None = None
     concurrency: int | None = None
+    rpm: int | None = None
+    tpm: int | None = None
+    price_input: float | None = None  # 1k token あたり USD。0 は無料、None は不明
+    price_output: float | None = None
+    budget_tokens: int | None = None  # 接続の恒久上限（このプロセスで数える）
+    budget_cost_usd: float | None = None
+
+
+LIMIT_KEYS = ("rpm", "tpm", "price", "budget")
+LIMIT_FIELDS = ("rpm", "tpm", "price_input", "price_output", "budget_tokens", "budget_cost_usd")
+
+
+def _limit_number(value: Any, label: str, *, integer: bool, minimum: float) -> Any:
+    kinds = int if integer else (int, float)
+    if isinstance(value, bool) or not isinstance(value, kinds) or not minimum <= value < float("inf"):
+        raise ValueError(f"{label} は {minimum:g} 以上の{'整数' if integer else '数値'}で指定してください。")
+    return value if integer else float(value)
+
+
+def parse_budget(raw: Any, label: str = "budget") -> dict[str, Any]:
+    """``{tokens, cost_usd}`` を検証する（指定した項目だけを返す。純粋）。"""
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping) or set(raw) - {"tokens", "cost_usd"}:
+        raise ValueError(f"{label} は tokens と cost_usd を持つオブジェクトで指定してください。")
+    out: dict[str, Any] = {}
+    if raw.get("tokens") is not None:
+        out["tokens"] = _limit_number(raw["tokens"], f"{label}.tokens", integer=True, minimum=1)
+    if raw.get("cost_usd") is not None:
+        out["cost_usd"] = _limit_number(raw["cost_usd"], f"{label}.cost_usd", integer=False, minimum=1e-9)
+    return out
+
+
+def parse_connection_limits(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """接続の ``rpm`` / ``tpm`` / ``price`` / ``budget`` を検証し、接続の項目名で返す（純粋）。"""
+    out: dict[str, Any] = {}
+    for key in ("rpm", "tpm"):
+        if raw.get(key) is not None:
+            out[key] = _limit_number(raw[key], key, integer=True, minimum=1)
+    price = raw.get("price")
+    if price is not None:
+        if not isinstance(price, Mapping) or set(price) != {"input", "output"}:
+            raise ValueError("price は input と output の両方を持つオブジェクトで指定してください。")
+        for side in ("input", "output"):
+            out[f"price_{side}"] = _limit_number(price[side], f"price.{side}", integer=False, minimum=0)
+    out.update({f"budget_{key}": value for key, value in parse_budget(raw.get("budget")).items()})
+    return out
+
+
+def limits_of(conn: Any) -> dict[str, Any]:
+    return {name: getattr(conn, name) for name in LIMIT_FIELDS}
 
 
 @dataclass(frozen=True)
@@ -697,6 +748,13 @@ def build_config_snapshot(
                 model_raw = item.get("model")
                 model = str(model_raw).strip() if isinstance(model_raw, str) else ""
 
+                try:
+                    limits = parse_connection_limits(item)
+                except ValueError as exc:
+                    # 上限を無視すると無制限に送ってしまうので、直すまで何も送れない接続にする。
+                    warnings.append(f"llm.connections[{idx}] ('{conn_id}'): {exc} 直すまで送信しません。")
+                    limits = {"budget_tokens": 0}
+
                 seen_ids.add(conn_id)
                 parsed_connections.append(
                     LLMConnection(
@@ -709,6 +767,7 @@ def build_config_snapshot(
                         enabled=enabled,
                         base_url_from_env=from_env,
                         explicit_api_key_env=explicit_key_env,
+                        **limits,
                     )
                 )
 
@@ -915,6 +974,7 @@ def _saved_item_to_connection(item: Mapping[str, Any], *, model_override: str = 
         allow_private=bool(item["allow_private"]), tls_verify=bool(item["tls_verify"]),
         timeout=item["timeout"], max_retries=item["max_retries"],
         max_output=item["max_output"], concurrency=item["concurrency"],
+        **parse_connection_limits(item),
     )
 
 
@@ -1514,6 +1574,7 @@ def resolve_llm_config(
                 allow_private=bool(item["allow_private"]), tls_verify=bool(item["tls_verify"]),
                 timeout=item["timeout"], max_retries=item["max_retries"],
                 max_output=item["max_output"], concurrency=item["concurrency"],
+                **parse_connection_limits(item),
             ))
             field_sources[f"connection:{conn.id}"] = "saved"
         else:
@@ -1522,7 +1583,7 @@ def resolve_llm_config(
                 id=conn.id, provider=conn.provider, raw_provider=conn.raw_provider, base_url=conn.base_url,
                 model=conn.model, api_key_env=conn.api_key_env, enabled=conn.enabled,
                 base_url_from_env=conn.base_url_from_env, explicit_api_key_env=conn.explicit_api_key_env,
-                implicit=conn.implicit, source=conn_src,
+                implicit=conn.implicit, source=conn_src, **limits_of(conn),
             ))
             field_sources[f"connection:{conn.id}"] = conn_src
 

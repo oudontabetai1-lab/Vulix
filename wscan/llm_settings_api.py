@@ -19,6 +19,7 @@ from wscan.settings_schema import missing_confirmations
 _INFER_PROMPT = "Reply with OK."
 _INFER_MAX_OUTPUT = 8
 _INFER_INPUT_KEYS = frozenset({"model", "capabilities"})
+_LIMITS_INPUT_KEYS = frozenset({"budget", "revision", "check", "confirm"})
 _INFER_PROBES = frozenset({"streaming", "reasoning_effort", "vision"})
 _CAPS_INPUT_KEYS = frozenset({"revision", "models", "model", "capabilities"})
 _MAX_CAPS_MODELS = 500
@@ -403,6 +404,7 @@ def llm_settings_router(server) -> APIRouter:
             roles_cfg = {**_roles_dict(loaded), "revision": loaded.roles_revision}
             return _mask_nested({
                 "connections": items, "roles": roles_pub, "roles_config": roles_cfg,
+                "limits": {"budget": dict(loaded.budget), "revision": loaded.limits_revision},
                 "usable": loaded.usable, "notices": notices,
             })
 
@@ -424,7 +426,11 @@ def llm_settings_router(server) -> APIRouter:
             req = {"llm_connection_destination": ext, "llm_connection_allow": conn["allow"],
                    "llm_connection_allow_private": conn["allow_private"], "tls_verify": conn["tls_verify"],
                    "llm_connection_in_use": bool(existing.get("enabled", True) and not conn["enabled"] and impacts)}
+            base["llm_budget"], req["llm_budget"] = _limit_values(existing), _limit_values(conn)
         return missing_confirmations(req, base, confirm), impacts
+
+    def _limit_values(conn: dict) -> dict:
+        return {"rpm": conn.get("rpm"), "tpm": conn.get("tpm"), **(conn.get("budget") or {})}
 
     def _insert(cid: str, payload: dict, op_by_id: dict):
         def mutate(settings: dict) -> dict:
@@ -630,6 +636,7 @@ def llm_settings_router(server) -> APIRouter:
             dup_payload = {
                 **{k: source[k] for k in ("provider", "model", "enabled", "allow_private", "tls_verify", "timeout", "max_retries", "max_output", "concurrency")},
                 "id": new_id, "name": body.get("name", source["name"]), "base_url": target_url,
+                **{k: source[k] for k in llm_profiles.LIMIT_KEYS if k in source},
                 "auth": dict(source["auth"]), "allow": list(source["allow"]),
                 "headers": dict(source["headers"]) if copy_secret else {},
                 "api_key": source["api_key"] if copy_secret else "",
@@ -910,6 +917,52 @@ def llm_settings_router(server) -> APIRouter:
             },
             **({"warnings": warnings} if warnings else {}),
         })
+
+    @router.post("/limits")
+    async def save_limits(request: Request):
+        """検査全体の LLM の上限（``budget``）を保存する。null か空で解除。接続ごとの上限は接続の保存で指定する。"""
+        if refused := not_serve():
+            return refused
+        try:
+            body = await _json_obj(request)
+            check = _parse_check(body, request.query_params)
+            req_rev = _parse_revision(body.get("revision")) if body.get("revision") is not None else None
+            rules._reject_env_and_unknown_keys(body, _LIMITS_INPUT_KEYS)
+            if "budget" not in body:
+                raise _ApiError("budget を指定してください（解除は null）。", 400)
+            budget = llm_profiles.parse_budget(body["budget"])
+        except _ApiError as exc:
+            return _err(exc.message, exc.status)
+        except ValueError as exc:
+            return _err(str(exc), 400)
+        loaded = rules.load_saved_llm(server._load_settings().get("llm"))
+        if req_rev is not None and req_rev != loaded.limits_revision:
+            return _err(_STALE, 409)
+        warnings = missing_confirmations(
+            {"llm_budget": budget}, {"llm_budget": dict(loaded.budget)}, _confirm_list(body.get("confirm")))
+        if check:
+            return JSONResponse({"warnings": warnings})
+
+        def mutate(settings: dict) -> int:
+            llm_obj, _raw_conns, _revs = _llm_section(settings)
+            cur = rules.load_saved_llm(settings.get("llm"))
+            if req_rev is not None and req_rev != cur.limits_revision:
+                raise _ApiError(_STALE, 409)
+            revision = cur.limits_revision + (budget != dict(cur.budget))
+            if budget:
+                llm_obj["budget"] = budget
+            else:
+                llm_obj.pop("budget", None)
+            llm_obj["limits_revision"] = revision
+            settings["llm"] = llm_obj
+            return revision
+
+        revision, failed = _apply(server, mutate, "上限の保存に失敗しました。")
+        if failed is not None:
+            return failed
+        server._audit("llm_limits_update", server._client_ip(request), f"rev={revision}")
+        return JSONResponse({"status": "ok", "budget": budget, "revision": revision,
+                             **({"warnings": warnings} if warnings else {})})
 
     # ── 接続単位の test / models / infer ──────────────────────────────────
 

@@ -1642,6 +1642,12 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
             f"<li><code>{self._escape(str(sample))}</code></li>"
             for sample in samples
         ) or f"<li>{none_label}</li>"
+        budget_html = ""
+        if skipped := observability.get("budget_skipped"):
+            budget_html = (
+                '<p style="color:#975a16;font-weight:600">'
+                + t('report.observability.budget_skipped', items=self._escape(", ".join(map(str, skipped))))
+                + "</p>")
         warning = ""
         if total:
             warning = (
@@ -1653,7 +1659,7 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
             <h2>{t('report.observability.heading')}</h2>
             {status_html}<p>{t('report.observability.dropped', total=total)}</p>
             <p>{t('report.observability.llm_calls', count=llm_calls)}</p>
-            {warning}
+            {warning}{budget_html}
             <h3 style="margin-top:14px">by_category</h3>
             <ul>{category_html}</ul>
             <h3 style="margin-top:14px">{t('report.observability.samples')}</h3>

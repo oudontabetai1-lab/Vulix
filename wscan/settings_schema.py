@@ -464,6 +464,9 @@ _wire("header_refresh_interval", "header_refresh_interval", "header_refresh_inte
       form=False, default=0.0)
 _wire("learning_file", "learning_file", "learning_file")
 _wire("llm_concurrency", "llm_concurrency", "llm_concurrency", form=False, default=0)
+for _name in ("llm_budget_tokens", "llm_budget_cost_usd"):
+    _wire(_name, _name, _name, cfg="", form=False)
+_wire("llm_budget_yaml", "llm_budget_yaml", request="", cfg="llm_budget", form=False)
 _wire("llm_connection", "llm_connection", "", request="llm_connection", cfg="", form=False, default="")
 for _name in ("llm_connections", "role_connections", "llm_fallback"):
     _wire(_name, _name, request="", form=False)
@@ -501,6 +504,9 @@ toggles.sasori_required | browser.sasori_required | |
 sasori_dir | browser.sasori_dir | WSCAN_SASORI_DIR |
 llm | llm.provider | |
 llm_concurrency | llm.concurrency | |
+llm_budget_tokens | | WSCAN_LLM_BUDGET_TOKENS |
+llm_budget_cost_usd | | WSCAN_LLM_BUDGET_COST_USD |
+llm_budget_yaml | llm.budget | |
 llm_timeout_seconds | llm.timeout_seconds | |
 llm_stream_timeout_seconds | llm.stream_timeout_seconds | |
 llm_max_retries | llm.max_retries | |
@@ -673,7 +679,7 @@ NOT_ON_SCREEN: dict[str, str] = {
     **_not_on_screen("CLI の triage だけが使う。serve の検査は呼び出さない", "laya"),
     **_not_on_screen("接続の編集画面で提供予定",
                      "llm_connection llm_connections role_connections llm_fallback llm_runtime llm_concurrency "
-                     "llm_env_model llm_api_keys"),
+                     "llm_env_model llm_api_keys llm_budget_tokens llm_budget_cost_usd llm_budget_yaml"),
     **_not_on_screen("対応する操作の画面で提供予定", "resume_dir previous_scan_dir auto_config"),
     **_not_on_screen("起動時の設定。画面から変えると到達できなくなるか、公開範囲が変わる",
                      "host port auth_token insecure open_browser monitor_enabled"),
@@ -707,7 +713,7 @@ _API_FROM_YAML = frozenset({
 # 要求の値を変換せずに渡すもの。mfa_type は "" が「画面で無効を選んだ」で、省略(None)だけ env に任せる。
 _API_AS_SENT = frozenset({
     "report_lang", "llm_send_policy", "allowed_llm_endpoints", "state_profile", "header_scope_enforce",
-    "mfa_type",
+    "mfa_type", "llm_budget_tokens", "llm_budget_cost_usd",
 })
 _API_BOOL_OR_NONE = frozenset({"toggles.component_intel", "toggles.tls_scan"})
 # 要求で指定したときだけ engine へ渡すもの（省略時は engine の既定のまま）。
@@ -715,9 +721,11 @@ _API_ONLY_IF_SENT = frozenset({
     "toggles.adaptive_payloads", "toggles.payload_evolution", "toggles.payload_mutation",
     "toggles.token_lifecycle_manager", "toggles.checkpoint", "toggles.relogin_on_expiry",
     "toggles.sarif", "logged_in_marker", "har_path", "api_spec_path",
+    "llm_budget_tokens", "llm_budget_cost_usd",
 })
 # 要求の値を使わず、設定ファイルだけから決めるもの（オペレーター専用）。
-_API_YAML_ONLY = frozenset({"llm_connections", "role_connections", "llm_fallback", "sasori_dir"})
+_API_YAML_ONLY = frozenset({
+    "llm_connections", "role_connections", "llm_fallback", "llm_budget_yaml", "sasori_dir"})
 # serve の呼び出し側が検証・合成して渡す engine の引数。
 API_COMPUTED = frozenset({
     "allow_external_llm", "auto_register_count", "checks", "concurrency", "depth", "headers",
@@ -729,7 +737,7 @@ API_COMPUTED = frozenset({
 # CLI は引数を持たず、設定ファイルの値だけを渡すもの。
 _CLI_FROM_YAML = frozenset({
     "llm_connections", "role_connections", "llm_fallback", "sasori_dir", "llm_max_retries",
-    "header_scope_enforce", "toggles.enable_llm_web_browsing",
+    "header_scope_enforce", "toggles.enable_llm_web_browsing", "llm_budget_yaml",
 })
 # CLI の内蔵の既定値が、画面の宣言と違うもの。
 _CLI_DEFAULT = {
@@ -921,6 +929,12 @@ def _limit_loosened(new, old):
     return (old or 0) > 0 and ((new or 0) <= 0 or new > old)
 
 
+def _budget_raised(new, old):
+    """指定のある上限が、無くなるか大きくなる。"""
+    return any((new or {}).get(key) is None or new[key] > value
+               for key, value in (old or {}).items() if value is not None)
+
+
 def _ops_added(new, old):
     return bool(set(new or ()) - set(old or ()))
 
@@ -964,6 +978,7 @@ RISKY: dict[str, tuple] = {
     "llm_connection_in_use": (_turned_on, "使用中の LLM 接続を削除または無効化します"),
     "llm_unreadable_cleanup": (_turned_on, "ID 不正・重複・破損形式の読めない LLM 設定を削除します"),
     "llm_external_fallback": (_ops_added, "外部の LLM 接続を切り替え先として追加します"),
+    "llm_budget": (_budget_raised, "LLM の予算やレートの上限を解除または引き上げます"),
 }
 
 

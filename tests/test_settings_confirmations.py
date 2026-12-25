@@ -82,6 +82,11 @@ TABLE = [
     ("llm_connection_copy_secret", False, True, True),
     ("llm_connection_in_use", False, True, True),
     ("llm_unreadable_cleanup", False, True, True),
+    ("llm_budget", {"tokens": 10}, {"tokens": 20}, True),
+    ("llm_budget", {"tokens": 10, "cost_usd": 1.0}, {"tokens": 10}, True),
+    ("llm_budget", {"tokens": 20}, {"tokens": 10, "cost_usd": 1.0}, False),
+    ("llm_budget", {}, {"tokens": 10}, False),
+    ("llm_budget", {"rpm": None, "tokens": 10}, {"rpm": 5, "tokens": 10}, False),
     ("llm_external_fallback", [], ["ext"], True),
     ("llm_external_fallback", ["ext"], [], False),
 ]

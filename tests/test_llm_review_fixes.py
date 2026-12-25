@@ -561,8 +561,10 @@ def test_explicit_destination_is_not_replaced_by_saved_fallback(monkeypatch, tmp
     assert pg.config_snapshot.on_llm_exhausted == "stop"  # 宛先ではないので保存の値を使う
 
 
-@pytest.mark.parametrize("models, fallbacks", [({"recon": "r-m"}, []), ({}, ["low"])], ids=["url-used", "url-unused"])
-def test_recon_url_drops_saved_fallback_only_when_used(monkeypatch, tmp_path, models, fallbacks):
+@pytest.mark.parametrize("models, fallbacks, padding", [
+    ({"recon": "r-m"}, [], ""), ({}, ["low"], ""), ({"recon": "r-m"}, [], " \n"),
+], ids=["url-used", "url-unused", "url-padded"])
+def test_recon_url_drops_saved_fallback_only_when_used(monkeypatch, tmp_path, models, fallbacks, padding):
     """``openai_base_url`` だけの Hybrid 要求。``models.recon`` があると、その URL が偵察の宛先になる。"""
     _isolate(monkeypatch, tmp_path)
     _save_settings(tmp_path)
@@ -584,7 +586,7 @@ def test_recon_url_drops_saved_fallback_only_when_used(monkeypatch, tmp_path, mo
     async def post():
         async with _serve(monkeypatch) as client:
             await client.post("/api/v1/scan", json={"config": {
-                "url": TARGET, "hybrid_mode": True, "openai_base_url": url}})
+                "url": TARGET, "hybrid_mode": True, "openai_base_url": padding + url + padding}})
             async with asyncio.timeout(20):
                 while not started:
                     await asyncio.sleep(0.05)

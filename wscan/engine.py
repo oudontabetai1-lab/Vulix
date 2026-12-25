@@ -721,6 +721,7 @@ from .url_normalize import key_url, normalize_proxy_server
 from .tls_config import TLSConfig
 from .chain_scanner import ChainScanner, ChainFinding
 from .ctf_flag_finder import FlagFinder
+from . import llm_budget
 from .intervention import (
     ScanController, AbortScan, SkipField, SkipPage, finishing_unit, in_finishing_unit,
 )
@@ -1228,6 +1229,9 @@ class ScanEngine:
         llm_concurrency: int = 0,
         llm_connection: str = "",
         saved_llm=None,  # llm_profiles.SavedLLM（保存接続がある実行だけ）
+        llm_budget_tokens=None,  # 要求 / CLI の検査の予算（env・YAML・保存より優先）
+        llm_budget_cost_usd=None,
+        llm_budget_yaml: Optional[dict] = None,  # llm.budget
         # ①: SPA crawl enhancement
         spa_crawl: bool = False,
         auto_spa_crawl: bool = True,
@@ -1825,6 +1829,8 @@ class ScanEngine:
         self.payload_gen.request_logger = self.request_logger
         self.payload_gen.engine = self
         self.payload_gen.on_llm_exhausted_hook = self._on_llm_exhausted
+        self._init_llm_budget(
+            {"tokens": llm_budget_tokens, "cost_usd": llm_budget_cost_usd}, llm_budget_yaml, saved_llm)
         for warning in self.payload_gen.config_snapshot.warnings:
             if warning.startswith(("llm.fallback", "llm.role_fallbacks", "llm.on_llm_exhausted")):
                 console.print(f"[yellow]{warning}[/yellow]", highlight=False)
@@ -1976,11 +1982,15 @@ class ScanEngine:
         # LLM 呼び出し総数を併記（llm_calls.jsonl の件数）。詳細な role/status/latency 集計は
         # RequestLogger に構造化カウンタを足す follow-up で。ここは可視化の第一歩の count のみ。
         rl = getattr(self, "request_logger", None)
-        return {
+        summary = {
             "total": len(self.wave_errors),
             "by_category": by_category,
             "llm_calls": getattr(rl, "llm_call_count", 0) if rl is not None else 0,
         }
+        skipped = [str(n).partition(":")[2] for n in self.wave_errors if str(n).startswith("llm_budget:")]
+        if skipped:  # 上限を設定していなければキーを足さない
+            summary["budget_skipped"] = sorted(set(skipped))
+        return summary
 
     def _is_user_skipped(self, ref: tuple) -> bool:
         """利用者が飛ばした欄か。ページごと飛ばした場合はその URL の全欄。"""
@@ -3262,6 +3272,9 @@ class ScanEngine:
 
         if state is None:
             state = cp.CheckpointState(target_url=self.target_url, checks=list(self.checks))
+        budget = getattr(getattr(self, "payload_gen", None), "scan_budget_state", None)
+        if budget is not None:
+            budget.restore(state.llm_usage)  # 前回の使用量を持ち越す
         self.checkpoint = state
         self._save_checkpoint()
 
@@ -3272,6 +3285,9 @@ class ScanEngine:
         from wscan import checkpoint as cp
 
         try:
+            budget = getattr(getattr(self, "payload_gen", None), "scan_budget_state", None)
+            if budget is not None:
+                self.checkpoint.llm_usage = budget.snapshot()
             # Finding は all_findings から都度スナップショット（最新を保存）
             self.checkpoint.findings = [f.to_dict() for f in self.all_findings]
             self.checkpoint.user_skipped = sorted(
@@ -10429,6 +10445,40 @@ class ScanEngine:
         except Exception:
             pass
 
+    def _init_llm_budget(self, explicit: dict, yaml_budget, saved_llm) -> None:
+        """検査の LLM 予算を決めて配線する。費用上限があるのに単価が不明なら始めない。"""
+        saved = None
+        if saved_llm is not None:
+            from . import llm_settings
+
+            saved = llm_settings.load_saved_llm(saved_llm.raw).budget
+        budget = llm_budget.resolve_scan_budget(explicit, llm_budget.env_budget(), yaml_budget, saved)
+        pg = self.payload_gen
+        pg.scan_budget_state = llm_budget.ScanBudgetState(budget) if budget else None
+        if budget:
+            pg.scan_budget_state.on_change = self._save_checkpoint
+        pg.on_rate_wait = self._on_llm_rate_wait
+        pg.check_llm_abort = self._check_llm_abort
+        unknown = llm_budget.unknown_price_connections(
+            pg, budget, ("planner", "payload", "adaptive", "report", "page_analysis", "passive_alert"))
+        if unknown:
+            raise llm_budget.BudgetConfigError(
+                "費用の上限がありますが、単価（price）が設定されていない LLM 接続があります: "
+                + ", ".join(unknown))
+
+    def _on_llm_rate_wait(self, seconds: float) -> None:
+        # レート待ちは利用者の一時停止と同じく、欄の時間予算に数えない。
+        deadline = _FIELD_ATTACK_DEADLINE.get()
+        if deadline is not None:
+            _FIELD_ATTACK_DEADLINE.set(deadline + seconds)
+        if self.monitor and getattr(self, "_llm_rate_wait_event", None) is None:
+            self._llm_rate_wait_event = asyncio.create_task(
+                self.monitor.emit_status("LLM のレート待ち", "info"))
+
+    def _check_llm_abort(self) -> None:
+        if self.controller.abort_requested():
+            raise AbortScan()
+
     async def _on_llm_exhausted(self, action: str, role: str, reason: str) -> None:
         """LLM の主接続と候補が尽きたときの pause / stop（``llm.on_llm_exhausted``）。
 
@@ -11228,6 +11278,10 @@ class ScanEngine:
         observability_warning = _observability_warning_text(obs_summary, len(self.all_findings))
         if observability_warning:
             console.print(f"  [yellow]{observability_warning}[/yellow]")
+        if obs_summary.get("budget_skipped"):
+            console.print(
+                "  [yellow]予算で未実施の LLM 利用: " + ", ".join(obs_summary["budget_skipped"])
+                + "（上限を上げて --resume すると残りを検査します）[/yellow]")
         coverage = cov_summary
         coverage_color = (
             "yellow"

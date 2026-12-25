@@ -22,6 +22,7 @@ import threading
 import uuid
 import zipfile
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from pathlib import Path
 from typing import Set, Any, Iterable, Mapping, Optional
 from urllib.parse import unquote, urlparse
@@ -872,10 +873,29 @@ class MonitorServer:
         from wscan.settings_schema import missing_confirmations, scan_risk_baseline, scan_risk_values
 
         config = restore_config_urls(config, self.default_scan_cfg)
+        values, baseline = scan_risk_values(config), scan_risk_baseline(self.risk_baseline)
+        budgets = self._requested_llm_budget(config)
+        if budgets is not None:
+            baseline["llm_budget"], values["llm_budget"] = budgets
         return missing_confirmations(
-            scan_risk_values(config), scan_risk_baseline(self.risk_baseline),
-            config.get("confirm") if confirm is None else confirm,
+            values, baseline, config.get("confirm") if confirm is None else confirm,
         )
+
+    def _requested_llm_budget(self, config: dict):
+        """要求が検査の LLM 予算を指定したとき (指定なしの場合の上限, 指定後の上限)。"""
+        from wscan import llm_budget, llm_settings
+
+        asked = {key: config.get(f"llm_budget_{key}") for key in llm_budget.ENV_BUDGET
+                 if config.get(f"llm_budget_{key}") not in (None, "")}
+        if not asked:
+            return None
+        saved = llm_settings.load_saved_llm(self._load_settings().get("llm")).budget
+        layers = (llm_budget.env_budget(), self.risk_baseline.get("llm_budget"), saved)
+        try:
+            return (asdict(llm_budget.resolve_scan_budget(*layers)),
+                    asdict(llm_budget.resolve_scan_budget(asked, *layers)))
+        except llm_budget.BudgetConfigError:
+            return None  # 不正な値は検査の開始で断る
 
     def withheld_secrets(self, config: dict) -> list[dict]:
         """送り先が違うため、この要求には使わないサーバーの秘密 [{key, reason}]（値は含まない）。"""

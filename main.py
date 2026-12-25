@@ -167,6 +167,7 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
     cfg["allow_state_changing_probes"] = bool(s.get("allow_state_changing_probes", False))
     cfg["state_profile"]           = str(s.get("state_profile", "unrestricted") or "unrestricted")
     cfg["llm_concurrency"]         = int(l.get("concurrency", 0) or 0)
+    cfg["llm_budget"]              = l.get("budget")
 
     cfg["headless"]                = bool(b.get("headless", False))
     cfg["proxy"]                   = str(b.get("proxy", "") or "")
@@ -1708,10 +1709,35 @@ def _agent_saved_fallback_state(monitor, cfg: dict, role: str, base: str = ""):
     # 偵察の指定は hybrid_*。``llm`` は Phase 2 のもので、``openai_base_url`` は実際に偵察の宛先になるときだけ数える。
     keys = (("llm", "agent_model", "agent_ollama_url", "openai_base_url") if role == "agent"
             else ("hybrid_llm", "hybrid_model", "hybrid_ollama_url"))
-    url = str(cfg.get("openai_base_url") or "").rstrip("/")
+    url = str(cfg.get("openai_base_url") or "").strip().rstrip("/")
     explicit = any(cfg.get(k) for k in (*keys, "llm_connection")) or (
         role == "recon" and bool(url) and str(base or "").rstrip("/") == url)
     return SavedLLM(saved_raw, corrupt, yaml_cfg, explicit_default=True, explicit_target=explicit)
+
+
+async def _warn_agent_llm_limits(monitor, cfg: Optional[dict] = None) -> None:
+    """予算・レート上限があるのに Agent を起動するときは、まだ効かないことを開始時に知らせる。"""
+    from wscan import llm_budget, llm_settings
+
+    saved_raw, _corrupt = _load_saved_llm_state(monitor)
+    loaded = llm_settings.load_saved_llm(saved_raw)
+    yaml_cfg = (monitor.llm_yaml_cfg if (monitor is not None and monitor.llm_yaml_cfg is not None)
+                else _CFG.get("llm_raw"))
+    yaml_cfg = yaml_cfg if isinstance(yaml_cfg, dict) else {}
+    connections = [*loaded.connections, *(yaml_cfg.get("connections") or [])]
+    if not (
+        llm_budget.env_budget() or yaml_cfg.get("budget") or loaded.budget
+        or any((cfg or {}).get(f"llm_budget_{key}") for key in llm_budget.ENV_BUDGET)
+        or any(isinstance(c, dict) and any(c.get(k) is not None for k in ("rpm", "tpm", "budget"))
+               for c in connections)
+    ):
+        return
+    message = "LLM の予算・レート上限は、Agent の実行中（Hybrid の偵察を含む）にはまだ効きません"
+    from rich.console import Console
+
+    Console().print(f"[yellow]{message}[/yellow]")
+    if monitor is not None:
+        await monitor.emit_status(message, "warning")
 
 
 def _saved_limit(cfg: dict, key: str, value, saved_value):
@@ -2272,6 +2298,14 @@ Examples:
             "ページ単位 LLM call を絞り、ローカルモデルの timeout 連発を防ぐ。ブラウザ worker "
             "数 (--concurrency) とは独立。"
         ),
+    )
+    scan.add_argument(
+        "--llm-budget-tokens", type=int, default=None, metavar="N",
+        help="この検査で使う LLM の token の上限。--resume では大きい値を指定すると残りを検査します。",
+    )
+    scan.add_argument(
+        "--llm-budget-cost-usd", type=float, default=None, metavar="USD",
+        help="この検査で使う LLM の費用の上限。使う可能性のある接続すべてに単価の設定が必要です。",
     )
     scan.add_argument(
         "--fast", "-F", action="store_true", default=False,
@@ -3314,6 +3348,7 @@ async def run_agent(args):
         ),
         saved_connection=_agent_saved,
     )
+    await _warn_agent_llm_limits(None)
 
     if getattr(args, "no_monitor", False):
         monitor = MonitorServer(port=args.port)
@@ -4553,6 +4588,7 @@ async def run_serve(args):
                         "findings": [], "completion_reasons": [_agent_block],
                     })
                     return
+                await _warn_agent_llm_limits(monitor, cfg)
                 agent_engine = AgentEngine(
                     url=url,
                     output_dir=monitor.reserved_output_dir(),
@@ -4737,6 +4773,7 @@ async def run_serve(args):
             try:
                 if _recon_skip_reason:
                     raise _SkipHybridRecon()
+                await _warn_agent_llm_limits(monitor, cfg)
                 recon_engine = AgentEngine(
                     url=url,
                     llm_provider=_rc_prov,
@@ -5360,6 +5397,8 @@ async def run_batch(args):
     _on_exhausted = (_CFG.get("llm_fallback") or {}).get("on_llm_exhausted")
     if _on_exhausted:
         runner.global_kwargs["llm_fallback"] = {"on_llm_exhausted": _on_exhausted}
+    if _CFG.get("llm_budget"):  # 上限は対象ごとに数える
+        runner.global_kwargs.setdefault("llm_budget_yaml", _CFG["llm_budget"])
     runner.global_kwargs["report_lang"] = getattr(args, "report_lang", _CFG.get("report_lang", "ja"))
     if getattr(args, "output", ""):
         runner.output_base = Path(args.output)

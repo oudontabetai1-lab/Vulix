@@ -14,7 +14,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
-from . import llm_endpoint, llm_gate, llm_privacy, url_scope
+from . import llm_endpoint, llm_gate, llm_privacy, llm_profiles, url_scope
 
 SAVED_PROVIDERS = frozenset({"ollama", "openai", "openai_compatible", "claude", "gemini"})
 ALL_ROLES: tuple[str, ...] = (
@@ -45,16 +45,19 @@ ENV_KEY_FIELDS = frozenset({"api_key_env", "key_env", "api_key_from_env", "env",
 CONNECTION_INPUT_KEYS = frozenset({
     "id", "name", "provider", "base_url", "model", "enabled", "auth", "headers",
     "api_key", "allow", "allow_private", "tls_verify", "timeout", "max_retries", "max_output", "concurrency",
+    *llm_profiles.LIMIT_KEYS,
 })
 STORED_CONNECTION_KEYS = CONNECTION_INPUT_KEYS | frozenset({"api_key_destination", "revision"})
 STORED_TOP_KEYS = frozenset({
     "connections", "revisions", "role_connections", "models", "disabled_roles",
     "params", "role_fallbacks", "fallback_connections", "on_llm_exhausted", "roles_revision",
+    "budget", "limits_revision",
 })
 DUPLICATE_INPUT_KEYS = frozenset({"id", "name", "base_url", "copy_secret", "check", "confirm"})
 _CONTENT_FIELDS = (
     "name", "provider", "base_url", "model", "enabled", "auth", "headers", "api_key",
     "api_key_destination", "allow", "allow_private", "tls_verify", "timeout", "max_retries", "max_output", "concurrency",
+    *llm_profiles.LIMIT_KEYS,
 )
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _KEY_LEAK_MIN_LEN, _HEADER_LEAK_MIN_LEN = 8, 16
@@ -89,6 +92,8 @@ class LoadedSavedLLM:
     on_llm_exhausted: str | None = None
     roles_revision: int = 0
     has_role_settings: bool = False
+    budget: Mapping[str, Any] = field(default_factory=dict)  # 検査全体の上限
+    limits_revision: int = 0
 
 
 def _normalize_host(host: str) -> str | None:
@@ -454,10 +459,17 @@ def build_saved_connection(
         "allow": allow, "allow_private": allow_private, "tls_verify": tls_verify,
         "timeout": timeout, "max_retries": max_retries, "max_output": max_output, "concurrency": concurrency,
     }
+    # レート・予算・単価は指定があるときだけ持つ（null で消す）。
+    limits = {key: payload[key] if key in payload else (existing or {}).get(key) for key in llm_profiles.LIMIT_KEYS}
+    candidate.update({key: value for key, value in limits.items() if value is not None})
+    try:
+        llm_profiles.parse_connection_limits(candidate)
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
     if existing is None:
         rev = max(int(high_water_revision or 0), 0) + 1
     else:
-        changed = any(candidate[f] != existing.get(f) for f in _CONTENT_FIELDS)
+        changed = any(candidate.get(f) != existing.get(f) for f in _CONTENT_FIELDS)
         prev = int(existing.get("revision") or 0)
         rev = max(prev, int(high_water_revision or 0)) + 1 if changed else prev
     candidate["revision"] = rev
@@ -749,8 +761,19 @@ def load_saved_llm(raw: Any) -> LoadedSavedLLM:
         except ValidationError as exc:
             errors.append({"id": "", "reason": str(exc)})
 
+    budget: dict[str, Any] = {}
+    limits_rev = raw.get("limits_revision", 0)
+    if isinstance(limits_rev, bool) or not isinstance(limits_rev, int) or limits_rev < 0:
+        errors.append({"id": "", "reason": "llm.limits_revision は 0 以上の整数である必要があります。"})
+        limits_rev = 0
+    try:
+        budget = llm_profiles.parse_budget(raw.get("budget"), "llm.budget")
+    except ValueError as exc:
+        errors.append({"id": "", "reason": str(exc)})
+
     return LoadedSavedLLM(
         tuple(parsed), tuple(raw_conns), revisions, tuple(errors), not errors, valid_indices,
+        budget=budget, limits_revision=limits_rev,
         role_connections=role_conns, models=role_models, disabled_roles=disabled_roles,
         params=role_params, fallback_connections=fb_conns, role_fallbacks=role_fbs,
         on_llm_exhausted=on_ex, roles_revision=roles_rev, has_role_settings=has_role_settings,
@@ -790,6 +813,7 @@ def public_connection_dict(conn: Mapping[str, Any], *, source: str = "saved", re
         "allow_private": bool(conn.get("allow_private", False)), "tls_verify": bool(conn.get("tls_verify", True)),
         "timeout": conn.get("timeout"), "max_retries": conn.get("max_retries"),
         "max_output": conn.get("max_output"), "concurrency": conn.get("concurrency"),
+        **{key: conn[key] for key in llm_profiles.LIMIT_KEYS if conn.get(key) is not None},
         "source": source, "readonly": readonly, "active": enabled and not unused, "unused": unused,
     }
     if not readonly:
