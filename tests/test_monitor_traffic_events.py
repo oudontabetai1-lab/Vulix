@@ -185,3 +185,19 @@ def test_registered_value_split_by_the_window_does_not_move_into_view():
     head = '{"access_token": "' + "t" * 5000 + '", "note": "'
     text = head + "n" * (2000 + 4096 - len(head) - 8) + SECRET + '"}'
     assert "dummy pa" not in request_logger._redact_clipped(text, 2000)
+
+
+@pytest.mark.parametrize("edge", [
+    "http://dummyuser:dummy-userinfo-pass@127.0.0.1/",
+    "see " + SECRET,
+    '{"password": "dummy-userinfo-pass"}',
+])
+@pytest.mark.parametrize("shrink", [0, 5000])
+def test_value_split_by_the_window_is_never_shown(edge, shrink):
+    """原文を切った位置に何があっても、分断された値は表示へ出ない（手前が縮んでも）。"""
+    head = '{"access_token": "' + "t" * shrink + '", "note": "'
+    window = 2000 + request_logger._CUT_MARGIN
+    for cut in range(1, len(edge), 3):
+        text = head + "n" * (window - len(head) - cut) + edge + "x" * 100
+        shown = request_logger._redact_clipped(text, 2000)
+        assert "dummy-u" not in shown and "dummy pa" not in shown and "dummyuser:d" not in shown, cut

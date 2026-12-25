@@ -31,6 +31,8 @@ from wscan import output_masks, url_scope
 _MAX_POST_DATA = 20000
 # 画面の通信欄へ配る本文の上限（画面の表示は先頭 2000 文字）
 _MAX_SCREEN_BODY = 2000
+# 伏せ処理の対象を切るときの余白。切れ目で分断された値が残らないよう、切った場合はこの分を捨てる
+_CUT_MARGIN = 4096
 _CURRENT_PROBE = ContextVar("outgoing_probe", default=None)
 
 
@@ -453,17 +455,21 @@ def _redact_sent_headers(headers):
 
 
 def _redact_clipped(text, limit):
-    """伏せてから limit 字へ切る。先に切ると閉じ引用符が落ちて JSON の秘密の先頭が残る。
+    """伏せてから limit 字へ切る。先に切ると閉じ引用符などが落ちて秘密の先頭が残る。
 
-    登録値の置換は長さに比例するので全文に掛ける（手前が縮むと窓の端が表示範囲に入るため、切った後
-    では分断された値が残る）。キー名の正規表現は長さの 2 乗になり得るので limit の少し先までにし、
-    切れ目で閉じていない機微な JSON 値は末尾ごと伏せる。
+    キー名の正規表現は長さの 2 乗になり得るので、対象は先頭の limit＋余白 字まで。そこで原文を
+    切った場合、分断されて規則に当たらない値は伏せた結果の末尾にしか残らないので、余白分を
+    末尾から捨てる（手前が伏せられて縮んでも末尾からの距離は変わらない）。切れ目で閉じていない
+    機微な JSON 値は、キーから後ろを伏せる。登録値の置換は長さに比例するので全文に掛ける。
     """
     if not isinstance(text, str):
         return _redact_sent(text)
-    safe = _redact_text(url_scope.redact_secret_values(text, encoded_layers=2)[:limit + 4096])
-    if len(safe) > limit:
-        safe = output_masks.clip(safe, limit)
+    text = url_scope.redact_secret_values(text, encoded_layers=2)
+    window = limit + _CUT_MARGIN
+    safe = _redact_text(text[:window])
+    if len(text) > window:
+        safe = safe[:-_CUT_MARGIN]
+    safe = output_masks.clip(safe, limit)
     return _RE_JSON_TAIL.sub(lambda m: m.group(1) + '"<redacted>', safe)
 
 
