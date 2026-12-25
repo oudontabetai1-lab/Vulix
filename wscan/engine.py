@@ -6900,13 +6900,12 @@ class ScanEngine:
                         break
                     if self._is_script_subresource(clean):
                         if (
-                            pages
-                            and not self._is_url_excluded(clean)
-                            and clean not in pages[-1].external_scripts
+                            not self._is_url_excluded(clean)
+                            and clean not in new_pages[-1].external_scripts
                         ):
                             body = await self._fetch_script_subresource(clean)
                             if body:
-                                pages[-1].external_scripts[clean] = body
+                                new_pages[-1].external_scripts[clean] = body
                         continue
                     if (
                         clean_key not in auth_visited

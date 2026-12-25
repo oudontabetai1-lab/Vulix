@@ -106,3 +106,4 @@ tests/test_ui_app_server_settings_e2e.py # server settings card: confirm, fixed 
 tests/test_llm_gate.py # LLM send boundary: pure checks, MockTransport and loopback mock only, static source checks; no browser, external network or scan
 tests/test_llm_golden.py # LLM request shape against recorded golden files (transport replaced, no socket to providers); no browser or scan
 tests/test_large_data_views.py # traffic pagination/search bounds, redacted search non-leak, audit allowlist AST/unit checks, 1k/10k headless E2E, diff dialog, and findings sync (loopback only, no scan)
+tests/test_postauth_scripts_and_batch_summary.py # post-auth crawl script collection and batch summary save through the real functions (fake browser, tmp_path); no scan
