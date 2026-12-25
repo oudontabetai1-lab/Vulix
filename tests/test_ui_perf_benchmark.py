@@ -448,7 +448,7 @@ def test_monitor_longrun_dom_bounds_and_delivery_health(perf_harness: UIHarness)
 
 
 def test_monitor_replace_findings_10k_benchmark(perf_harness: UIHarness):
-    """Verify replaceFindings with 10,000 entries stays under 1,500 ms after batching tabindex sync."""
+    """Verify replaceFindings with 10,000 entries stays under 1,500 ms while preserving counts, filtering, and keyboard navigation."""
     require_browser()
     page = perf_harness.new_page(**STANDARD_VIEWPORTS[1440])
 
@@ -477,17 +477,62 @@ def test_monitor_replace_findings_10k_benchmark(perf_harness: UIHarness):
             const durationMs = performance.now() - t0;
             const cards = [...document.querySelectorAll('#findingsPanel .finding-card')];
             const tabStops = cards.filter(c => c.tabIndex === 0).length;
+            const firstText = cards[0]?.textContent || '';
+            const lastText = cards[cards.length - 1]?.textContent || '';
+            const findingCountText = document.getElementById('findingCount')?.textContent || '';
+            // Evicted finding (index 9999) must still be deduplicated by state.findingKeys
+            const dupAdded = addFinding(findings[9999]);
+            // Filter by critical severity
+            const sevSel = document.getElementById('filterSeverity');
+            sevSel.value = 'critical';
+            filterFindings();
+            const visibleAfterFilter = cards.filter(c => c.style.display !== 'none').length;
+            const tabStopsAfterFilter = cards.filter(c => c.style.display !== 'none' && c.tabIndex === 0).length;
+            // Reset filter
+            sevSel.value = '';
+            filterFindings();
             return {
                 durationMs,
                 domCount: cards.length,
                 tabStops,
+                firstText,
+                lastText,
+                findingCountText,
+                dupAdded,
+                visibleAfterFilter,
+                tabStopsAfterFilter,
             };
+        }""")
+
+        # Verify keyboard navigation and selection on rendered cards
+        first_card = page.locator('#findingsPanel .finding-card[tabindex="0"]').first
+        first_card.focus()
+        page.keyboard.press("ArrowDown")
+        second_focused = page.evaluate("""() => {
+            const cards = [...document.querySelectorAll('#findingsPanel .finding-card')];
+            return {
+                activeIdx: cards.indexOf(document.activeElement),
+                tabZeroIdx: cards.findIndex(c => c.tabIndex === 0),
+            };
+        }""")
+        page.keyboard.press("Enter")
+        selected_after_enter = page.evaluate("""() => {
+            const cards = [...document.querySelectorAll('#findingsPanel .finding-card')];
+            return cards[1]?.classList.contains('is-active') === true;
         }""")
 
         print(f"Monitor replaceFindings 10k: {res['durationMs']:.2f} ms; dom={res['domCount']}; tabStops={res['tabStops']}")
         assert res["domCount"] == 300
         assert res["tabStops"] == 1
-        # Measured ~820-850 ms locally after batching (vs ~1,605 ms before); 1,500 ms catches the unbatched regression while giving CI headroom.
+        assert res["findingCountText"] == "10000"
+        assert "param_0" in res["firstText"]
+        assert "param_299" in res["lastText"]
+        assert res["dupAdded"] is False
+        assert res["visibleAfterFilter"] == 75
+        assert res["tabStopsAfterFilter"] == 1
+        assert second_focused == {"activeIdx": 1, "tabZeroIdx": 1}
+        assert selected_after_enter is True
+        # Only builds DOM for the 300 visible cards while indexing all 10,000 dedup keys; 1,500 ms budget unchanged.
         assert res["durationMs"] < 1500.0, f"replaceFindings 10k exceeded budget: {res['durationMs']:.2f} ms"
     finally:
         page.close()

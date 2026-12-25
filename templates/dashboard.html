@@ -7191,20 +7191,55 @@ function _syncFindingRovingTabindex(panel, preferredCard) {
   return target;
 }
 
-function addFinding(data, opts) {
-  const syncTabindex = !opts || opts.syncTabindex !== false;
-  // 重複抑止: 再接続/履歴再送で同じ finding が二重にカード化されるのを防ぐ。
-  const key = findingKey(data);
-  if (state.findingKeys.has(key)) return false;
-  state.findingKeys.add(key);
+const MAX_FINDING_CARDS = 300;
 
-  const panel = document.getElementById('findingsPanel');
-  const placeholder = panel.querySelector('.no-findings-msg');
-  if (placeholder) placeholder.remove();
+function _ensureFindingPanelKeyboard(panel) {
+  if (!panel || panel.dataset.kbdBound) return;
+  panel.dataset.kbdBound = '1';
+  panel.addEventListener('focusin', (ev) => {
+    const cardEl = ev.target && ev.target.closest ? ev.target.closest('.finding-card') : null;
+    if (!cardEl || ev.target !== cardEl) return;
+    const cardKey = findingCardKeys.get(cardEl);
+    if (cardKey) state.activeFindingKey = cardKey;
+    _syncFindingRovingTabindex(panel, cardEl);
+  });
+  panel.addEventListener('keydown', (ev) => {
+    const current = ev.target.closest('.finding-card');
+    if (!current || ev.target !== current) return;
+    const visibleCards = [...panel.querySelectorAll('.finding-card')].filter(c => c.style.display !== 'none');
+    const idx = visibleCards.indexOf(current);
+    let next = null;
+    if (ev.key === 'ArrowDown' && idx >= 0 && idx < visibleCards.length - 1) {
+      next = visibleCards[idx + 1];
+    } else if (ev.key === 'ArrowUp' && idx > 0) {
+      next = visibleCards[idx - 1];
+    } else if (ev.key === 'Home' && visibleCards.length > 0) {
+      next = visibleCards[0];
+    } else if (ev.key === 'End' && visibleCards.length > 0) {
+      next = visibleCards[visibleCards.length - 1];
+    } else if (ev.key === 'Enter' || ev.key === ' ') {
+      ev.preventDefault();
+      visibleCards.forEach(c => c.classList.toggle('is-active', c === current));
+      const cardKey = findingCardKeys.get(current);
+      if (cardKey) state.activeFindingKey = cardKey;
+      _syncFindingRovingTabindex(panel, current);
+      const det = current.querySelector('details.fc-details');
+      if (det) det.open = !det.open;
+      return;
+    }
+    if (next) {
+      ev.preventDefault();
+      const cardKey = findingCardKeys.get(next);
+      if (cardKey) state.activeFindingKey = cardKey;
+      _syncFindingRovingTabindex(panel, next);
+      next.focus();
+    }
+  });
+}
 
+function _buildFindingCard(data, key) {
   const sev = (data.severity || 'medium').toLowerCase();
   const confidence = (data.confidence || 'tentative').toLowerCase();
-  const verified = data.verified !== false;
   const vb = computeVerification(data);
   const verificationClass = vb.cls;
   const verificationLabel = vb.label;
@@ -7223,48 +7258,6 @@ function addFinding(data, opts) {
   card.dataset.severity = sev;
   card.dataset.confidence = confidence;
   card.dataset.confirmed = isFindingConfirmed(data) ? 'true' : 'false';
-  if (!panel.dataset.kbdBound) {
-    panel.dataset.kbdBound = '1';
-    panel.addEventListener('focusin', (ev) => {
-      const cardEl = ev.target && ev.target.closest ? ev.target.closest('.finding-card') : null;
-      if (!cardEl || ev.target !== cardEl) return;
-      const cardKey = findingCardKeys.get(cardEl);
-      if (cardKey) state.activeFindingKey = cardKey;
-      _syncFindingRovingTabindex(panel, cardEl);
-    });
-    panel.addEventListener('keydown', (ev) => {
-      const current = ev.target.closest('.finding-card');
-      if (!current || ev.target !== current) return;
-      const visibleCards = [...panel.querySelectorAll('.finding-card')].filter(c => c.style.display !== 'none');
-      const idx = visibleCards.indexOf(current);
-      let next = null;
-      if (ev.key === 'ArrowDown' && idx >= 0 && idx < visibleCards.length - 1) {
-        next = visibleCards[idx + 1];
-      } else if (ev.key === 'ArrowUp' && idx > 0) {
-        next = visibleCards[idx - 1];
-      } else if (ev.key === 'Home' && visibleCards.length > 0) {
-        next = visibleCards[0];
-      } else if (ev.key === 'End' && visibleCards.length > 0) {
-        next = visibleCards[visibleCards.length - 1];
-      } else if (ev.key === 'Enter' || ev.key === ' ') {
-        ev.preventDefault();
-        visibleCards.forEach(c => c.classList.toggle('is-active', c === current));
-        const cardKey = findingCardKeys.get(current);
-        if (cardKey) state.activeFindingKey = cardKey;
-        _syncFindingRovingTabindex(panel, current);
-        const det = current.querySelector('details.fc-details');
-        if (det) det.open = !det.open;
-        return;
-      }
-      if (next) {
-        ev.preventDefault();
-        const cardKey = findingCardKeys.get(next);
-        if (cardKey) state.activeFindingKey = cardKey;
-        _syncFindingRovingTabindex(panel, next);
-        next.focus();
-      }
-    });
-  }
 
   // XSS confirmed: show prominent alert banner
   let alertBanner = '';
@@ -7301,12 +7294,27 @@ function addFinding(data, opts) {
     ${screenshotHtml}
   `;
   findingCardKeys.set(card, key);  // DOM 属性へ生 URL/payload を置かず、eviction 用キーを保持
+  return card;
+}
+
+function addFinding(data, opts) {
+  const syncTabindex = !opts || opts.syncTabindex !== false;
+  // 重複抑止: 再接続/履歴再送で同じ finding が二重にカード化されるのを防ぐ。
+  const key = findingKey(data);
+  if (state.findingKeys.has(key)) return false;
+  state.findingKeys.add(key);
+
+  const panel = document.getElementById('findingsPanel');
+  const placeholder = panel.querySelector('.no-findings-msg');
+  if (placeholder) placeholder.remove();
+  _ensureFindingPanelKeyboard(panel);
+
+  const card = _buildFindingCard(data, key);
   panel.insertBefore(card, panel.firstChild);
   state.findingCards.set(key, card);  // finding_update で badge を差し替えるため保持
 
   // Cap findings panel at 300 cards to prevent DOM bloat
-  const MAX_CARDS = 300;
-  while (panel.children.length > MAX_CARDS) {
+  while (panel.children.length > MAX_FINDING_CARDS) {
     const removed = panel.lastChild;
     // map からも外す（強参照を残すとキャップ後もメモリが増え続け、finding_update が
     // detached な不可視カードを更新してしまう）。
@@ -7351,9 +7359,25 @@ function replaceFindings(findings) {
     }
     return;
   }
-  for (const item of findings.slice().reverse()) {
-    addFinding(item, { syncTabindex: false });
+  // 全件の重複キーは登録しつつ、画面に描くのは表示上限の 300 件だけにする（残りの DOM 生成と即時破棄を避ける）。
+  const uniqueReversed = [];
+  for (let i = findings.length - 1; i >= 0; i--) {
+    const item = findings[i];
+    const key = findingKey(item);
+    if (state.findingKeys.has(key)) continue;
+    state.findingKeys.add(key);
+    uniqueReversed.push([item, key]);
   }
+  const visibleSlice = uniqueReversed.slice(-MAX_FINDING_CARDS);
+  _ensureFindingPanelKeyboard(panel);
+  const frag = document.createDocumentFragment();
+  for (let i = visibleSlice.length - 1; i >= 0; i--) {
+    const [item, key] = visibleSlice[i];
+    const card = _buildFindingCard(item, key);
+    state.findingCards.set(key, card);
+    frag.appendChild(card);
+  }
+  panel.appendChild(frag);
   const preferredCard = focusedKey ? state.findingCards.get(focusedKey) : null;
   if (wasFocusedCard) {
     const visibleCards = [...panel.querySelectorAll('.finding-card')].filter(c => c.style.display !== 'none');
