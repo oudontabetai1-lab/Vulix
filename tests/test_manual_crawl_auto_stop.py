@@ -5,7 +5,6 @@ import asyncio
 import json
 from types import SimpleNamespace
 
-import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -251,39 +250,36 @@ def test_routes_register_the_session_extend_the_timer_and_announce_every_stop(tm
     def last_status() -> dict:
         return [e for e in server.event_history if e["type"] == "manual_crawl_status"][-1]["data"]
 
-    async def scenario():
-        transport = httpx.ASGITransport(app=server.app)
-        async with httpx.AsyncClient(transport=transport, base_url=BASE, headers={"Origin": BASE}) as client:
-            async def post(name, body=None):
-                return await client.post(f"/api/v1/manual-crawl/{name}", json=body or {})
+    client = TestClient(server.app, base_url=BASE, headers={"Origin": BASE})
 
-            async def start() -> _RouteSession:
-                response = await post("start", {
-                    "url": "http://127.0.0.1:9/", "stream": True, "output_path": str(tmp_path / "seed.json"),
-                })
-                assert response.status_code == 200, response.text
-                return server.manual_crawl_session
+    def post(name, body=None):
+        return client.post(f"/api/v1/manual-crawl/{name}", json=body or {})
 
-            await start()
-            for name, body in (("fill-totp", {"selector": "#otp"}), ("mfa-selector", {"nx": 0.5, "ny": 0.5})):
-                clock.now += 5
-                assert (await post(name, body)).status_code == 200
-                assert watchdog._last_activity_at == clock.now, name
+    def start() -> _RouteSession:
+        response = post("start", {
+            "url": "http://127.0.0.1:9/", "stream": True, "output_path": str(tmp_path / "seed.json"),
+        })
+        assert response.status_code == 200, response.text
+        return server.manual_crawl_session
 
-            clock.now += 30  # 接続している画面が無いまま猶予が過ぎる
-            assert await watchdog.check_and_stop() == "ws_disconnected"
-            assert (last_status()["running"], last_status()["stop_reason"]) == (False, "ws_disconnected")
+    start()
+    for name, body in (("fill-totp", {"selector": "#otp"}), ("mfa-selector", {"nx": 0.5, "ny": 0.5})):
+        clock.now += 5
+        assert post(name, body).status_code == 200
+        assert watchdog._last_activity_at == clock.now, name
 
-            session = await start()
-            assert (await post("stop")).status_code == 200
-            assert (session.stop_reason, watchdog._session) == ("manual", None)
+    clock.now += 30  # 接続している画面が無いまま猶予が過ぎる
+    assert asyncio.run(watchdog.check_and_stop()) == "ws_disconnected"
+    assert (last_status()["running"], last_status()["stop_reason"]) == (False, "ws_disconnected")
 
-            session = await start()
-            session.fail = True
-            assert (await post("stop")).status_code == 500
-            assert last_status()["running"] is False  # 保存に失敗しても、停止したことは伝える
+    session = start()
+    assert post("stop").status_code == 200
+    assert (session.stop_reason, watchdog._session) == ("manual", None)
 
-    asyncio.run(scenario())
+    session = start()
+    session.fail = True
+    assert post("stop").status_code == 500
+    assert last_status()["running"] is False  # 保存に失敗しても、停止したことは伝える
 
 
 class _FakePage:
