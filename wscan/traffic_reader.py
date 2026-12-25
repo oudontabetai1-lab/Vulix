@@ -46,7 +46,7 @@ _RE_METHOD_FILTER = re.compile(r"^[A-Za-z]{1,16}$")
 _RE_STATUS_FILTER = re.compile(r"^(?:all|[1-5]xx|[1-5][0-9]{2})$", re.IGNORECASE)
 _RE_SOURCE_FILTER = re.compile(r"^[a-z0-9_-]{1,32}$", re.IGNORECASE)
 _RE_TYPE_FILTER = re.compile(r"^[a-z0-9/+._-]{1,64}$", re.IGNORECASE)
-_RE_ENTRY_ID_FILTER = re.compile(r"^[A-Za-z0-9._:/-]{1,256}$")
+_RE_ENTRY_ID_FILTER = re.compile(r"^[A-Za-z0-9._:-]{1,256}$")
 
 _RE_ACTION_ID = re.compile(r"act_[0-9a-f]{32}")
 
@@ -80,8 +80,9 @@ def _has_control_chars(value: str) -> bool:
 
 
 def _norm_link_url(value: str) -> str:
-    """crosslink 比較用の URL 正規化（fragment・末尾 / を除いて小文字化）。"""
-    return re.sub(r"/+$", "", re.sub(r"#.*$", "", str(value or "").strip())).lower()
+    """crosslink 比較用の URL 正規化（伏せ字 userinfo・fragment・末尾 / を除いて小文字化）。"""
+    text = re.sub(r"^(https?://)(?:<redacted>|__redacted__)@", r"\1", str(value or "").strip(), flags=re.IGNORECASE)
+    return re.sub(r"/+$", "", re.sub(r"#.*$", "", text)).lower()
 
 
 def _strip_query_url(value: str) -> str:
@@ -170,7 +171,7 @@ def validate_traffic_query(
     if entry_id is not None:
         eid = str(entry_id).strip()
         if eid:
-            if len(eid) > MAX_ENTRY_ID_LENGTH or not _RE_ENTRY_ID_FILTER.fullmatch(eid):
+            if len(eid) > MAX_ENTRY_ID_LENGTH or ".." in eid or not _RE_ENTRY_ID_FILTER.fullmatch(eid):
                 return {}, "entry_id パラメータが不正です"
             out["entry_id"] = eid
 

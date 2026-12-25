@@ -431,9 +431,9 @@
     return hash;
   }
 
-  // URL の比較用正規化（fragment・末尾 / を除き小文字化）。query は別段で比較する。
+  // URL の比較用正規化（伏せ字 userinfo・fragment・末尾 / を除き小文字化）。query は別段で比較する。
   function normalizeLinkUrl(value) {
-    return String(value || '').trim().replace(/#.*$/, '').replace(/\/+$/, '').toLowerCase();
+    return String(value || '').trim().replace(/^(https?:\/\/)(?:<redacted>|__redacted__)@/i, '$1').replace(/#.*$/, '').replace(/\/+$/, '').toLowerCase();
   }
   function stripQuery(value) {
     return value.replace(/\?.*$/, '').replace(/\/+$/, '');
