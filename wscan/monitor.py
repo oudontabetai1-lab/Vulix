@@ -578,6 +578,7 @@ class MonitorServer:
         self.risk_baseline: dict = {}
         # 設定ファイルが指定したサーバー設定（server_settings.file_values。serve が設定する）。
         self.server_configured: Optional[dict] = None  # serve だけが設定ファイルの指定を入れる
+        self._settings_lock = threading.RLock()
         # サーバーの秘密のうち要求に使わないものを返す関数（serve が差し込む）と、直近の検査の分。
         self.secret_binder = None
         self.withheld: list[dict] = []
@@ -973,6 +974,8 @@ class MonitorServer:
         app.include_router(assessment_memory_router(self))
         from wscan.server_settings_api import server_settings_router
         app.include_router(server_settings_router(self))
+        from wscan.llm_settings_api import llm_settings_router
+        app.include_router(llm_settings_router(self))
         app.mount("/ui", StaticFiles(directory=str(TEMPLATES_DIR / "ui")), name="ui")
 
         @app.middleware("http")
@@ -4376,23 +4379,24 @@ class MonitorServer:
         return out
 
     def _load_settings(self) -> dict:
-        p = self._settings_path()
-        if not p.is_file():
-            return {}
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                raise ValueError("settings must be a JSON object")
-            return data
-        except Exception:
-            # 破損していたら握り潰さず .corrupt へ退避してログする（次回は空で再生成）。
+        with self._settings_lock:
+            p = self._settings_path()
+            if not p.is_file():
+                return {}
             try:
-                backup = p.with_suffix(".json.corrupt")
-                p.replace(backup)
-                print(f"[wscan] 設定ファイルが壊れていたため {backup.name} へ退避しました。")
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("settings must be a JSON object")
+                return data
             except Exception:
-                pass
-            return {}
+                # 破損していたら握り潰さず .corrupt へ退避してログする（次回は空で再生成）。
+                try:
+                    backup = p.with_suffix(".json.corrupt")
+                    p.replace(backup)
+                    print(f"[wscan] 設定ファイルが壊れていたため {backup.name} へ退避しました。")
+                except Exception:
+                    pass
+                return {}
 
     def _save_settings(self, data: dict) -> None:
         """設定を atomic に書き出す（一時ファイル→fsync→os.replace）。
@@ -4400,37 +4404,52 @@ class MonitorServer:
         直書きだと書き込み途中のクラッシュでファイルが壊れ、通知設定や
         スケジュールが丸ごと失われる。同一ディレクトリの一時ファイルへ書いて
         fsync 後に置換することで、常に「旧 or 新」のどちらか完全な状態を保つ。
-        書き込みは serve の単一イベントループ内で同期実行されるため逐次化される。
         POSIX 環境では所有者のみ読み書き可能 (0600) なパーミッションを保証する。
         """
-        OUTPUT_BASE.mkdir(parents=True, exist_ok=True)
-        target = self._settings_path()
-        tmp = target.with_suffix(".json.tmp")
-        payload = json.dumps(data, ensure_ascii=False, indent=2)
-
-        if os.name == "posix":
-            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-            fd = os.open(tmp, flags, 0o600)
-            with open(fd, "w", encoding="utf-8") as f:
-                f.write(payload)
-                f.flush()
-                os.fsync(f.fileno())
+        with self._settings_lock:
+            OUTPUT_BASE.mkdir(parents=True, exist_ok=True)
+            target = self._settings_path()
+            tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            payload = json.dumps(data, ensure_ascii=False, indent=2)
             try:
-                os.chmod(tmp, 0o600)
-            except OSError:
-                pass
-        else:
-            with open(tmp, "w", encoding="utf-8") as f:
-                f.write(payload)
-                f.flush()
-                os.fsync(f.fileno())
+                if os.name == "posix":
+                    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                    fd = os.open(tmp, flags, 0o600)
+                    with open(fd, "w", encoding="utf-8") as f:
+                        f.write(payload)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    try:
+                        os.chmod(tmp, 0o600)
+                    except OSError:
+                        pass
+                else:
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        f.write(payload)
+                        f.flush()
+                        os.fsync(f.fileno())
 
-        os.replace(tmp, target)
-        if os.name == "posix":
-            try:
-                os.chmod(target, 0o600)
-            except OSError:
-                pass
+                os.replace(tmp, target)
+            except BaseException:
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except OSError:
+                    pass
+                raise
+            if os.name == "posix":
+                try:
+                    os.chmod(target, 0o600)
+                except OSError:
+                    pass
+
+    def _update_settings(self, mutator):
+        """``wscan_settings.json`` をロック内で「読む→変える→書く」まで原子的に実行する。"""
+        with self._settings_lock:
+            settings = self._load_settings()
+            result = mutator(settings)
+            self._save_settings(settings)
+            return result
 
     def _is_oob_env_active(self) -> bool:
         from wscan.oob_email import is_oob_env_set
