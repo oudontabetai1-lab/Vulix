@@ -5865,7 +5865,8 @@ class ScanEngine:
     async def _phase_plan(self, pages: list) -> dict:
         """Build per-page attack plans with cross-page awareness, then confirm with user."""
         console.print(Rule("[bold cyan] Phase 2 / 4  ·  Attack Planning [/bold cyan]", style="cyan"))
-        self._skip_pages = list(pages)   # フォームへの書き込みを飛ばすかの判定に使う
+        # フォームへの書き込みを飛ばすかの判定に使う（認証後の巡回でもう一度呼ばれるので足していく）
+        self._skip_pages = [*getattr(self, "_skip_pages", []), *pages]
 
         plans: dict = {}
 

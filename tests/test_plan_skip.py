@@ -437,3 +437,19 @@ def test_page_level_writes_stop_for_a_skipped_form(tmp_path, requests_sent, chec
     # graphql は別の既知パスも掃引する。飛ばしたフォームの送り先だけを見る
     writes = [r for r in requests_sent if r[0] == "POST" and r[1] == PAGE_URL]
     assert bool(writes) is not skipped_page
+
+
+def test_forms_seen_before_the_postauth_plan_stay_skipped(tmp_path):
+    engine = writer_engine(tmp_path, "privesc")
+    engine.interactive_plan = False
+    form = {"method": "POST", "action": PAGE_URL, "inputs": [{"name": "amount", "type": "text"}]}
+    target = CrawledPage(url=PAGE_URL, html="", depth=0, url_params=[], forms=[form])
+    engine._user_skips = {_form_skip_ref(PAGE_URL, target.forms, form, "amount")}
+
+    async def scenario():
+        await engine._phase_plan([target])
+        await engine._phase_plan([CrawledPage(url=URL, html="", depth=0, url_params=[], forms=[])])
+
+    asyncio.run(scenario())
+
+    assert engine.write_skipped(PAGE_URL, "POST")
