@@ -858,6 +858,10 @@
   });
   summaryModules.forEach((module) => registry.register(module));
 
+  function openManualCrawlPanel(route) {
+    if (route && route.focus === 'manual-crawl') setupSurface?._setupInstance?.focusManualCrawl?.();
+  }
+
   registry.register({ id: 'setup', title: 'Scan Setup', route: '#/setup', mount(route) {
     title.textContent = 'Scan Setup';
     if (route && route.scanId) renderScanStatusBar({ scan_id: route.scanId, status: 'snapshot', freshness: 'snapshot' });
@@ -915,7 +919,9 @@
         if (existingBtn) existingBtn.disabled = false;
         setupSurface.hidden = false;
         monitor.hidden = true;
+        openManualCrawlPanel(route);
         ensureMonitor((bridge) => {
+          setupSurface._setupInstance?.manualCrawlPanel?.activate(bridge);
           monitor.classList.add('transport-owner');
           monitor.setAttribute('aria-hidden', 'true');
           monitor.setAttribute('tabindex', '-1');
@@ -1067,7 +1073,9 @@
           setupSurface._scanStartInFlight = false;
           setupSurface.hidden = false;
           monitor.hidden = true;
+          openManualCrawlPanel(route);
           ensureMonitor((bridge) => {
+            setupSurface._setupInstance?.manualCrawlPanel?.activate(bridge);
             monitor.classList.add('transport-owner');
             monitor.setAttribute('aria-hidden', 'true');
             monitor.setAttribute('tabindex', '-1');
@@ -1093,6 +1101,7 @@
     if (activeScope) activeScope.cancelAll('Setup module unmounted');
     activeScope = null;
     if (setupSurface) {
+      setupSurface._setupInstance?.manualCrawlPanel?.deactivate();
       setupSurface.hidden = true;
     }
     monitor.classList.remove('transport-owner');
@@ -1313,7 +1322,7 @@
       '/portal': ['scan'],
       '/history': ['scan'],
       '/audit': ['scan'],
-      '/setup': ['scan'],
+      '/setup': ['scan', 'focus'],
       '/monitor': ['scan'],
       '/findings': ['scan', 'finding', 'url', 'search', 'severity', 'checkType', 'verification', 'provenance'],
       '/crawl': ['scan', 'node', 'task', 'action', 'url', 'mode', 'kind', 'search'],
@@ -1398,7 +1407,11 @@
     const search = params.get('search');
     if (search !== null && search.length > 512) return null;
 
+    const focus = params.get('focus');
+    if (focus !== null && focus !== 'manual-crawl') return null;
+
     const result = { id: route.slice(1), scanId, findingId };
+    if (focus !== null) result.focus = focus;
     if (entryId !== null) result.entryId = entryId;
     if (nodeId !== null) result.nodeId = nodeId;
     if (taskId !== null) result.taskId = taskId;

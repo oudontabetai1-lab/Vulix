@@ -3215,7 +3215,34 @@ function _startWhenConnected(config, callbacks) {
   else _boot.finally(watch);
 }
 
+// /app の手動巡回パネルへ状態と画像を渡す。
+const _manualCrawlListeners = new Set();
+let _manualCrawlFlush = 0;
+function _notifyManualCrawl(type, data) {
+  for (const listener of _manualCrawlListeners) {
+    try { listener(type, data); } catch (_) {}
+  }
+}
+
 window.VulixAppBridge = Object.freeze({
+  subscribeManualCrawl(listener) {
+    _manualCrawlListeners.add(listener);
+    // この iframe が非表示だと requestAnimationFrame が止まり得るので、受信中は自分で流す。
+    if (!_manualCrawlFlush) _manualCrawlFlush = setInterval(() => window._eventStream?._flushMsgQueue(), 100);
+    return () => {
+      _manualCrawlListeners.delete(listener);
+      if (!_manualCrawlListeners.size) {
+        clearInterval(_manualCrawlFlush);
+        _manualCrawlFlush = 0;
+      }
+    };
+  },
+  sendManualCrawlInput(event) {
+    const socket = _startSocket();
+    if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+    socket.send(JSON.stringify({ action: 'manual_crawl_input', event }));
+    return true;
+  },
   getContext: () => ({
     server_id: typeof state.serverInstanceId === 'string' ? state.serverInstanceId : '',
     run_id: typeof state.scanRunId === 'string' ? state.scanRunId : '',
@@ -4252,7 +4279,8 @@ function renderManualCrawlStatus(status) {
   const label = status.running
     ? `記録中: ${status.url_count || 0} URL / ${status.step_count || 0} steps`
     : `停止: ${status.url_count || 0} URL / ${status.step_count || 0} steps`;
-  statusEl.value = label;
+  statusEl.value = status.stop_reason_message ? `${label}（${status.stop_reason_message}）` : label;
+  if (!status.running) document.getElementById('remoteScreen')?.removeAttribute('src');
   if (status.output_path) {
     document.getElementById('manualCrawlOutput').value = status.output_path;
     document.getElementById('cfgManualCrawlFile').value = status.output_path;
@@ -6512,12 +6540,16 @@ function dispatchLegacyEvent(event) {
       break;
 
     case 'manual_crawl_status':
+      _notifyManualCrawl(type, data);
       renderManualCrawlStatus(data);
       addEventLog('status', data.running ? '手動巡回中' : '手動巡回を保存しました');
       break;
 
     case 'manual_crawl_frame': {
       // 遠隔ブラウザの画面フレーム（base64 JPEG）。履歴には残らない一過性イベント。
+      _notifyManualCrawl(type, data);
+      // /app で非表示の間は、画像をこの画面側に残さない。
+      if (window.frameElement && !window.frameElement.getClientRects().length) break;
       const img = document.getElementById('remoteScreen');
       if (img && data && data.data) {
         img.src = 'data:image/jpeg;base64,' + data.data;
