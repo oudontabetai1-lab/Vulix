@@ -789,18 +789,27 @@ class AdaptivePayloadEngine:
         import httpx
         import asyncio
         full = ""
+        _act_to = getattr(self.pg, "active_timeout", None)
+        _act_out = getattr(self.pg, "active_max_output", None)
+        _act_v = getattr(self.pg, "active_tls_verify", None)
+        _act_h = getattr(self.pg, "active_request_headers", None)
+        _to = _act_to(self.pg.llm_stream_timeout_seconds, stream=True) if callable(_act_to) else self.pg.llm_stream_timeout_seconds
+        _max_tok = _act_out(1000) if callable(_act_out) else 1000
 
         async def _run() -> None:
             nonlocal full
-            async with llm_gate.async_client(timeout=self.pg.llm_stream_timeout_seconds) as client:
+            _u = f"{self.pg.ollama_url}/api/generate"
+            _h = _act_h(_u) if callable(_act_h) else {}
+            async with llm_gate.async_client(timeout=_to, verify=_act_v() if callable(_act_v) else True) as client:
                 async with client.stream(
                     "POST",
-                    f"{self.pg.ollama_url}/api/generate",
+                    _u,
+                    headers=_h,
                     json={
                         "model": self.pg.ollama_model,
                         "prompt": prompt,
                         "stream": True,
-                        "options": {"temperature": 0.8, "num_predict": 1000},
+                        "options": {"temperature": 0.8, "num_predict": _max_tok},
                     },
                 ) as resp:
                     if resp.status_code != 200:
@@ -838,25 +847,37 @@ class AdaptivePayloadEngine:
 
     async def _stream_openai(self, prompt: str) -> Optional[str]:
         from . import llm_endpoint
+        _act_creds = getattr(self.pg, "has_active_credentials", None)
         api_key = self.pg.openai_api_key
-        if not api_key:
+        if callable(_act_creds):
+            if not _act_creds("openai"):
+                return None
+        elif not api_key:
             return None
         import httpx
         import asyncio
         full = ""
         status_holder = {"bad": None}
+        _act_to = getattr(self.pg, "active_timeout", None)
+        _act_out = getattr(self.pg, "active_max_output", None)
+        _act_v = getattr(self.pg, "active_tls_verify", None)
+        _act_h = getattr(self.pg, "active_request_headers", None)
+        _to = _act_to(self.pg.llm_stream_timeout_seconds, stream=True) if callable(_act_to) else self.pg.llm_stream_timeout_seconds
+        _max_tok = _act_out(1000) if callable(_act_out) else 1000
 
         async def _run() -> None:
             nonlocal full
-            async with llm_gate.async_client(timeout=self.pg.llm_stream_timeout_seconds) as client:
+            _u = llm_endpoint.chat_completions_url(self.pg.openai_base_url)
+            _h = _act_h(_u) if callable(_act_h) else {"Authorization": f"Bearer {api_key}"}
+            async with llm_gate.async_client(timeout=_to, verify=_act_v() if callable(_act_v) else True) as client:
                 async with client.stream(
                     "POST",
-                    llm_endpoint.chat_completions_url(self.pg.openai_base_url),
-                    headers={"Authorization": f"Bearer {api_key}"},
+                    _u,
+                    headers=_h,
                     json={
                         "model": self.pg.openai_model,
                         "messages": [{"role": "user", "content": prompt}],
-                        "max_tokens": 1000,
+                        "max_tokens": _max_tok,
                         "temperature": 0.8,
                         "stream": True,
                     },
@@ -917,7 +938,10 @@ class AdaptivePayloadEngine:
         import asyncio
         # role 解決済みモデルは async 文脈（use_role("adaptive") 内）でそのまま読める。
         _model = getattr(self.pg, "claude_model", "claude-haiku-4-5-20251001")
-        _timeout = self.pg.llm_stream_timeout_seconds
+        _act_to = getattr(self.pg, "active_timeout", None)
+        _act_out = getattr(self.pg, "active_max_output", None)
+        _timeout = _act_to(self.pg.llm_stream_timeout_seconds, stream=True) if callable(_act_to) else self.pg.llm_stream_timeout_seconds
+        _max_tok = _act_out(1000) if callable(_act_out) else 1000
         try:
             # AsyncAnthropic の単一 create を wait_for(_timeout) で縛る。executor スレッドを使わない
             # ので deadline 超過時は cancel で HTTP リクエストごと打ち切られ、猶予も居残りも無い。
@@ -927,7 +951,7 @@ class AdaptivePayloadEngine:
             resp = await asyncio.wait_for(
                 _c.messages.create(
                     model=_model,
-                    max_tokens=1000,
+                    max_tokens=_max_tok,
                     messages=[{"role": "user", "content": prompt}],
                 ),
                 timeout=_timeout,
@@ -956,23 +980,29 @@ class AdaptivePayloadEngine:
 
     async def _call_gemini(self, prompt: str) -> Optional[str]:
         """Gemini (non-streaming — prints full response after completion)."""
+        _act_creds = getattr(self.pg, "has_active_credentials", None)
         api_key = os.environ.get("GEMINI_API_KEY")
-        if not api_key:
+        if callable(_act_creds):
+            if not _act_creds("gemini"):
+                return None
+        elif not api_key:
             return None
         import httpx
-        # 設定済み stream timeout をそのまま尊重する（60s 上限で縛ると --llm-stream-timeout 120 等の
-        # 明示値が Gemini だけ無視される）。
-        _gemini_to = self.pg.llm_stream_timeout_seconds
+        _act_to = getattr(self.pg, "active_timeout", None)
+        _act_v = getattr(self.pg, "active_tls_verify", None)
+        _act_h = getattr(self.pg, "active_request_headers", None)
+        _act_gem = getattr(self.pg, "active_gemini_url", None)
+        _act_out = getattr(self.pg, "active_max_output", None)
+        _gemini_to = _act_to(self.pg.llm_stream_timeout_seconds, stream=True) if callable(_act_to) else self.pg.llm_stream_timeout_seconds
         try:
-            async with llm_gate.async_client(timeout=_gemini_to) as client:
-                url = (
-                    f"https://generativelanguage.googleapis.com/v1beta/models/"
-                    f"{self.pg.gemini_model}:generateContent?key={api_key}"
-                )
-                resp = await client.post(
-                    url,
-                    json={"contents": [{"parts": [{"text": prompt}]}]},
-                )
+            url = (_act_gem(self.pg.gemini_model) if callable(_act_gem)
+                   else f"https://generativelanguage.googleapis.com/v1beta/models/{self.pg.gemini_model}:generateContent?key={api_key}")
+            _h = _act_h(url) if callable(_act_h) else {}
+            _body: dict = {"contents": [{"parts": [{"text": prompt}]}]}
+            if callable(_act_out) and getattr(self.pg, "active_connection", lambda: None)() and self.pg.active_connection().max_output is not None:
+                _body["generationConfig"] = {"maxOutputTokens": _act_out(1000)}
+            async with llm_gate.async_client(timeout=_gemini_to, verify=_act_v() if callable(_act_v) else True) as client:
+                resp = await client.post(url, headers=_h, json=_body)
             # 判定結果は await（client の close）の後で書く（並行呼び出しに上書きさせない）。
             if resp.status_code == 200:
                 data = resp.json()

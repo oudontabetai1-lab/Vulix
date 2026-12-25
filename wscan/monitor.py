@@ -2181,7 +2181,10 @@ class MonitorServer:
                 cfg.update({k: v for k, v in resolved.items() if k in (
                     "provider", "ollama_model", "openai_model", "gemini_model", "claude_model",
                     "role_models", "llm_timeout_seconds", "ollama_url", "openai_base_url")})
-            if not cfg or cfg.get("provider", "none") == "none":
+            saved_raw = self._load_settings().get("llm") if self._settings_path().exists() else None
+            corrupt = self._settings_path().with_suffix(".json.corrupt").exists()
+            yaml_cfg = self.llm_yaml_cfg if self.llm_yaml_cfg is not None else self.llm_cfg
+            if not cfg or (cfg.get("provider", "none") == "none" and not saved_raw and not corrupt):
                 return JSONResponse(
                     {"error": "LLMが設定されていません。LLM設定タブでプロバイダーを選択してください。"},
                     status_code=400,
@@ -2191,7 +2194,13 @@ class MonitorServer:
                 from wscan.payload_gen import build_payload_generator_from_cfg
                 from wscan.auto_config import generate_from_description
 
-                gen = build_payload_generator_from_cfg(cfg, allow_none_provider=True)
+                gen = build_payload_generator_from_cfg(
+                    cfg, allow_none_provider=True, saved_llm=saved_raw,
+                    corrupt_backup=corrupt, yaml_cfg=yaml_cfg,
+                )
+                if getattr(gen.config_snapshot, "corrupt_blocked", False):
+                    reason = (gen.config_snapshot.unusable_reasons or ("settings_corrupt",))[0]
+                    return JSONResponse({"error": reason, "reason": "settings_corrupt"}, status_code=409)
                 # 環境変数の API キーは、設定ファイルが指す base URL にだけ付ける（接続テストと同じ）。
                 from wscan import llm_endpoint
                 provider = cfg.get("provider")
@@ -2199,7 +2208,11 @@ class MonitorServer:
                 if (gen.openai_api_key
                         and not llm_endpoint.key_destination_allowed(provider, base, server_base, os.environ)):
                     gen.openai_api_key = llm_endpoint.NO_API_KEY
-                result = await generate_from_description(gen, description)
+                with gen.secret_scope():
+                    try:
+                        result = await generate_from_description(gen, description)
+                    finally:
+                        await gen.aclose()
                 if result is None:
                     return JSONResponse(
                         {"error": "LLMが応答しませんでした。APIキーとプロバイダー設定を確認してください。"},
@@ -3971,7 +3984,7 @@ class MonitorServer:
             return store
 
     def _build_context_chat_pg(self):
-        """既存の llm_cfg / default_scan_cfg から Advisor 用の PayloadGenerator を構築する。"""
+        """既存の llm_cfg / default_scan_cfg と保存接続から Advisor 用の PayloadGenerator を構築する。"""
         cfg: dict[str, Any] = {}
         if isinstance(self.default_scan_cfg, dict):
             cfg.update(self.default_scan_cfg)
@@ -3979,7 +3992,13 @@ class MonitorServer:
             cfg.update(self.llm_cfg)
         from wscan.payload_gen import build_payload_generator_from_cfg
 
-        return build_payload_generator_from_cfg(cfg, allow_none_provider=False)
+        saved_raw = self._load_settings().get("llm") if self._settings_path().exists() else None
+        corrupt = self._settings_path().with_suffix(".json.corrupt").exists()
+        yaml_cfg = self.llm_yaml_cfg if self.llm_yaml_cfg is not None else self.llm_cfg
+        return build_payload_generator_from_cfg(
+            cfg, allow_none_provider=False, saved_llm=saved_raw,
+            corrupt_backup=corrupt, yaml_cfg=yaml_cfg,
+        )
 
     def _get_context_chat_runtime(self):
         """既存の LLMAnalysisRuntime を返す（テスト注入があればそのまま再利用）。"""

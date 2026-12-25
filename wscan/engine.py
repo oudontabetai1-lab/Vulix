@@ -1123,6 +1123,8 @@ class ScanEngine:
         # LLM 並列度の上限（0=provider から自動: ollama/none=1, cloud=3）。planner の
         # ページ単位 LLM call を semaphore で絞り、ローカルモデルの timeout 連発を防ぐ（LLM-005）。
         llm_concurrency: int = 0,
+        llm_connection: str = "",
+        llm_runtime_bundle=None,
         # ①: SPA crawl enhancement
         spa_crawl: bool = False,
         auto_spa_crawl: bool = True,
@@ -1674,6 +1676,9 @@ class ScanEngine:
                 except Exception:
                     pass
         self.header_manager._on_change = _propagate_headers
+        _cfg_snap, _sec_store = (llm_runtime_bundle if isinstance(llm_runtime_bundle, tuple) and len(llm_runtime_bundle) == 2
+                                 else (None, None))
+        self.llm_connection = str(llm_connection or "").strip()
         self.payload_gen = PayloadGenerator(
             provider=llm_provider,
             ollama_model=ollama_model,
@@ -1696,7 +1701,16 @@ class ScanEngine:
             default_payloads=payloads_data,
             prompt_templates=prompt_templates,
             enable_web_browsing=enable_llm_web_browsing,
+            config_snapshot=_cfg_snap,
+            secret_store=_sec_store,
         )
+        if getattr(self.payload_gen.config_snapshot, "corrupt_blocked", False):
+            _cr = (self.payload_gen.config_snapshot.unusable_reasons or ("settings_corrupt",))[0]
+            self.wave_errors.append(f"llm_corrupt_settings:{_cr}")
+            console.print(f"[yellow]{_cr}[/yellow]")
+        for _r_name, _r_err in getattr(self.payload_gen.config_snapshot, "role_errors", ()):
+            if _r_err not in self.wave_errors:
+                self.wave_errors.append(_r_err)
         # console と成果物から伏せる、設定・入力された URL（run の間だけ有効）。
         self._mask_urls = output_masks.config_urls(
             targets=[self.target_url, self.target_urls], access=self.access_urls,
@@ -4249,10 +4263,20 @@ class ScanEngine:
         print(f"[PROFILE +{_t.monotonic() - t0:7.1f}s] {msg}", file=_s.stderr, flush=True)
 
     async def run(self):
-        # 例外・中断時も次のスキャンへ値を持ち越さない。
-        with url_scope.secret_scope(), output_masks.scope(getattr(self, "_mask_urls", {})):
+        # 例外・中断時も次のスキャンへ値を持ち越さない。保存接続の秘密は Phase 4 まで保ち、終了時に必ず消去。
+        import contextlib as _contextlib
+        secret_cm = self.payload_gen.secret_scope() if hasattr(self.payload_gen, "secret_scope") else _contextlib.nullcontext()
+        with url_scope.secret_scope(), output_masks.scope(getattr(self, "_mask_urls", {})), secret_cm:
             output_masks.add_output_dir(getattr(self, "output_dir", None))
-            return await self._run()
+            try:
+                return await self._run()
+            finally:
+                _aclose = getattr(self.payload_gen, "aclose", None)
+                if callable(_aclose):
+                    try:
+                        await _aclose()
+                    except Exception:
+                        pass
 
     async def _run(self):
         """4-phase scan pipeline."""
@@ -5711,6 +5735,9 @@ class ScanEngine:
             limit = self.llm_concurrency or _default_llm_concurrency(
                 getattr(self.payload_gen, "provider", "none")
             )
+            _conn_conc = getattr(self.payload_gen, "active_concurrency", lambda: None)()
+            if _conn_conc is not None:
+                limit = min(int(limit), int(_conn_conc))
             self._llm_semaphore = asyncio.Semaphore(max(1, int(limit)))
         return self._llm_semaphore
 

@@ -3,11 +3,12 @@ WScan Payload Generator
 Generates context-aware payloads using local LLM (Ollama) or cloud APIs
 (Claude, OpenAI, Gemini). Falls back to default payloads when LLM is unavailable.
 """
+import asyncio
 import json
 import os
 import re
 import httpx
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from typing import Callable, Optional
 
@@ -77,10 +78,27 @@ def build_payload_generator_from_cfg(
     *,
     allow_none_provider: bool = True,
     gate_base_on_compat: bool = True,
+    saved_llm: object = None,
+    corrupt_backup: bool = False,
+    yaml_cfg: Optional[dict] = None,
     **overrides,
 ) -> Optional["PayloadGenerator"]:
     """設定辞書（llm_cfg / default_scan_cfg / triage 設定等）から PayloadGenerator を構築する共通ヘルパー。"""
     src = dict(cfg or {})
+    config_snapshot = overrides.pop("config_snapshot", None)
+    secret_store = overrides.pop("secret_store", None)
+    if config_snapshot is None and (saved_llm is not None or corrupt_backup):
+        from . import llm_profiles, llm_settings
+        base_yaml = dict(yaml_cfg) if isinstance(yaml_cfg, dict) else src
+        loaded = llm_settings.load_saved_llm(saved_llm)
+        req_ov = {}
+        if "provider" in overrides:
+            req_ov["provider"] = overrides["provider"]
+        config_snapshot = llm_profiles.resolve_llm_config(
+            base_yaml, os.environ, saved_llm, request=req_ov or None, corrupt_backup=corrupt_backup,
+        )
+        if any(c.saved for c in config_snapshot.connections) and loaded.connections:
+            secret_store = llm_gate.RuntimeSecretStore.snapshot_from_saved(loaded.connections)
     provider = str(
         overrides.pop("provider", src.get("provider", "none")) or "none"
     ).strip() or "none"
@@ -95,7 +113,9 @@ def build_payload_generator_from_cfg(
         isinstance(c, dict) and c.get("id") == "default" and c.get("enabled", True) is not False
         for c in connections
     )
-    if not allow_none_provider and provider == "none" and not has_role_conns and not has_default_conn:
+    has_saved_default = config_snapshot is not None and any(c.saved and c.enabled for c in config_snapshot.connections)
+    if (not allow_none_provider and provider == "none" and not has_role_conns
+            and not has_default_conn and not has_saved_default and not corrupt_backup):
         return None
     raw_base = overrides.pop("openai_base_url", src.get("openai_base_url", "") or "")
     eff_base = raw_base if (not gate_base_on_compat or provider == "openai_compatible") else ""
@@ -119,6 +139,8 @@ def build_payload_generator_from_cfg(
         llm_send_policy=overrides.pop("llm_send_policy", src.get("llm_send_policy")),
         allow_external_llm=overrides.pop("allow_external_llm", src.get("allow_external_llm")),
         allowed_llm_endpoints=overrides.pop("allowed_llm_endpoints", src.get("allowed_llm_endpoints")),
+        config_snapshot=config_snapshot,
+        secret_store=secret_store,
     )
     kwargs.update(overrides)
     return PayloadGenerator(**kwargs)
@@ -176,10 +198,12 @@ class PayloadGenerator:
         llm_connections: Optional[list] = None,
         role_connections: Optional[dict] = None,
         llm_fallback: Optional[dict] = None,
+        config_snapshot=None,
+        secret_store=None,
     ):
         from . import llm_endpoint, llm_privacy, llm_profiles
         # 接続プロファイルと役割別割当を不変スナップショットへ解決する（秘密値は保持しない）。
-        self.config_snapshot = llm_profiles.build_config_snapshot(
+        self.config_snapshot = config_snapshot if config_snapshot is not None else llm_profiles.build_config_snapshot(
             provider=provider,
             ollama_url=ollama_url,
             openai_base_url=openai_base_url,
@@ -192,6 +216,8 @@ class PayloadGenerator:
             role_connections=role_connections,
             fallback=llm_fallback,
         )
+        self._secret_store = secret_store
+        self._conn_semaphores: dict[tuple[str, int], asyncio.Semaphore] = {}
         # 接続の実効 URL（環境変数で決まる分も含む）は、ここで初めて揃う。
         output_masks.add_urls(output_masks.config_urls(
             llm_base_urls=[c.base_url for c in self.config_snapshot.connections]))
@@ -335,6 +361,9 @@ class PayloadGenerator:
             key = None
             if eff.provider == "openai":
                 conn = self.config_snapshot.get_connection(eff.connection_id)
+                if conn is not None and conn.saved:
+                    targets.append((eff, None))
+                    continue
                 key = self._connection_api_keys.get(eff.connection_id)
                 if (
                     key and not conn.explicit_api_key_env
@@ -512,10 +541,101 @@ class PayloadGenerator:
         """現在 active な role（use_role コンテキスト内）を返す。LLM 呼び出しログ記録用。既定は空文字。"""
         return _active_role.get() or ""
 
+    def active_connection(self):
+        return self.config_snapshot.get_connection(self.active_connection_id())
+
+    def active_spec(self, provider: str | None = None):
+        conn = self.active_connection()
+        if conn is not None and conn.saved and self._secret_store is not None:
+            if provider is None or conn.provider == provider:
+                return llm_gate.spec_for_saved(conn, self._secret_store)
+        return None
+
+    def active_tls_verify(self) -> bool:
+        conn = self.active_connection()
+        return bool(conn.tls_verify) if (conn is not None and conn.saved) else True
+
+    def active_timeout(self, default: float, *, stream: bool = False) -> float:
+        conn = self.active_connection()
+        if conn is not None and conn.saved and conn.timeout is not None:
+            return min(float(default), float(conn.timeout)) if stream else float(conn.timeout)
+        return float(default)
+
+    def active_max_retries(self, default: int) -> int:
+        conn = self.active_connection()
+        if conn is not None and conn.saved and conn.max_retries is not None:
+            return max(0, int(conn.max_retries))
+        return max(0, int(default))
+
+    def active_max_output(self, requested: int) -> int:
+        conn = self.active_connection()
+        if conn is not None and conn.saved and conn.max_output is not None:
+            return min(int(requested), int(conn.max_output))
+        return int(requested)
+
+    def active_concurrency(self) -> Optional[int]:
+        conn = self.active_connection()
+        if conn is not None and conn.saved and conn.concurrency is not None:
+            return max(1, int(conn.concurrency))
+        return None
+
+    @asynccontextmanager
+    async def connection_slot(self):
+        limit = self.active_concurrency()
+        if limit is None:
+            yield
+            return
+        key = (self.active_connection_id(), id(asyncio.get_running_loop()))
+        sem = self._conn_semaphores.get(key)
+        if sem is None:
+            sem = asyncio.Semaphore(limit)
+            self._conn_semaphores[key] = sem
+        async with sem:
+            yield
+
+    def active_request_headers(self, target_url: str) -> dict[str, str]:
+        conn = self.active_connection()
+        if conn is not None and conn.saved and self._secret_store is not None:
+            return self._secret_store.auth_headers_for(conn.id, conn.revision, target_url)
+        if self.provider == "openai" and self.openai_api_key:
+            return {"Authorization": f"Bearer {self.openai_api_key}"}
+        return {}
+
+    def has_active_credentials(self, provider: str | None = None) -> bool:
+        prov = provider or self.provider
+        conn = self.active_connection()
+        if conn is not None and conn.saved:
+            if conn.auth_type == "none":
+                return True
+            return bool(self._secret_store and self._secret_store.get_secrets(conn.id, conn.revision))
+        if prov == "claude":
+            return bool(os.environ.get("ANTHROPIC_API_KEY"))
+        if prov == "openai":
+            return bool(self.openai_api_key)
+        if prov == "gemini":
+            return bool(os.environ.get("GEMINI_API_KEY"))
+        return prov == "ollama"
+
+    def active_gemini_url(self, model: str) -> str:
+        conn = self.active_connection()
+        if conn is not None and conn.saved:
+            return f"{conn.base_url.rstrip('/')}/v1beta/models/{model}:generateContent"
+        return f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={os.environ.get('GEMINI_API_KEY', '')}"
+
+    @contextmanager
+    def secret_scope(self):
+        """スキャン全体の間だけ保存接続の秘密を ``output_masks`` に登録し、終了時に必ず消去する。"""
+        if self._secret_store is None:
+            yield
+            return
+        with self._secret_store:
+            yield
+
     @contextmanager
     def use_role(self, role: str):
         """Expose a role-specific connection and model in the current task context."""
-        if self._provider == "none" and not self.config_snapshot.has_role_override(role):
+        if (self._provider == "none" and not self.config_snapshot.has_role_override(role)
+                and not self.config_snapshot.role_error(role)):
             yield
             return
         token = _active_role.set(role)
@@ -530,9 +650,16 @@ class PayloadGenerator:
 
     def _anthropic_sdk_client(self, kind: str):
         """接続と revision に固定した SDK クライアント。鍵や宛先が変われば作り直す。"""
-        api_key = os.environ.get("ANTHROPIC_API_KEY")
-        if not api_key:
-            return None
+        conn = self.active_connection()
+        is_saved = bool(conn is not None and conn.saved and self._secret_store is not None)
+        if is_saved:
+            if not self.has_active_credentials("claude"):
+                return None
+            api_key = ""
+        else:
+            api_key = os.environ.get("ANTHROPIC_API_KEY")
+            if not api_key:
+                return None
         try:
             import anthropic
         except ImportError:
@@ -542,16 +669,27 @@ class PayloadGenerator:
         def _make():
             # SDK の既定はリダイレクトを追うので切る。retry は呼び出し側のループだけにする。
             # 宛先は spec と同じ値を渡す（SDK に env を読み直させない）。
+            client_kw = {"follow_redirects": False, "verify": spec.tls_verify}
+            extra = {"auth_token": ""} if is_saved else {}
+            if spec.timeout is not None:
+                extra["timeout"] = float(spec.timeout)
             if kind == "async":
-                return anthropic.AsyncAnthropic(
+                client = anthropic.AsyncAnthropic(
                     api_key=api_key, base_url=spec.base_url, max_retries=0,
                     http_client=llm_gate.async_client(
-                        getattr(anthropic, "DefaultAsyncHttpxClient", httpx.AsyncClient),
-                        follow_redirects=False))
-            return anthropic.Anthropic(
-                api_key=api_key, base_url=spec.base_url, max_retries=0, http_client=llm_gate.sync_client(
-                    getattr(anthropic, "DefaultHttpxClient", httpx.Client),
-                    follow_redirects=False))
+                        getattr(anthropic, "DefaultAsyncHttpxClient", httpx.AsyncClient), **client_kw),
+                    **extra,
+                )
+            else:
+                client = anthropic.Anthropic(
+                    api_key=api_key, base_url=spec.base_url, max_retries=0,
+                    http_client=llm_gate.sync_client(
+                        getattr(anthropic, "DefaultHttpxClient", httpx.Client), **client_kw),
+                    **extra,
+                )
+            if is_saved:
+                llm_gate.isolate_saved_sdk_client(client, "claude", spec, self._secret_store)
+            return client
 
         try:
             return self._clients.get(spec, kind, _make)
@@ -619,8 +757,25 @@ class PayloadGenerator:
                 self._llm_available = val
             return val
 
+        if getattr(self.config_snapshot, "corrupt_blocked", False):
+            reason = (self.config_snapshot.unusable_reasons or ("settings_corrupt",))[0]
+            llm_gate.note(self, f"llm_corrupt_settings:{reason}")
+            console.print(f"[yellow]{reason}[/yellow]")
+            return _store(False)
+        role = self.current_role()
+        if role and (rerr := self.config_snapshot.role_error(role)):
+            llm_gate.note(self, rerr)
+            return _store(False)
         if prov == "none":
             return _store(False)
+        conn = self.active_connection()
+        is_saved = bool(conn is not None and conn.saved and self._secret_store is not None)
+        if is_saved:
+            spec = llm_gate.spec_for_saved(conn, self._secret_store)
+            inf_op = llm_gate.INFERENCE.get(prov, "")
+            if spec.allowed_ops is not None and inf_op and inf_op not in spec.allowed_ops:
+                llm_gate.note(self, "llm_denied:operation_not_allowed")
+                return _store(False)
         from . import llm_privacy
         # 判定するのは推論の宛先。ollama の /api/tags は送る直前に境界が別に確かめる。
         endpoint = llm_privacy.resolve_provider_endpoint(
@@ -637,7 +792,7 @@ class PayloadGenerator:
         if prov == "claude":
             return _store(self._get_anthropic_client() is not None)
         if prov == "openai":
-            ok = bool(self.openai_api_key)
+            ok = self.has_active_credentials("openai")
             if not ok:
                 console.print(
                     "[yellow]LLM API key not set (WSCAN_LLM_API_KEY / OPENAI_API_KEY), "
@@ -645,16 +800,21 @@ class PayloadGenerator:
                 )
             return _store(ok)
         if prov == "gemini":
-            ok = bool(os.environ.get("GEMINI_API_KEY"))
+            ok = self.has_active_credentials("gemini")
             if not ok:
                 console.print("[yellow]GEMINI_API_KEY not set, using default payloads[/yellow]")
             return _store(ok)
         # Check Ollama
+        if is_saved and spec.allowed_ops is not None and "GET /api/tags" not in spec.allowed_ops:
+            return _store(True)
         try:
+            tags_url = f"{self.ollama_url.rstrip('/')}/api/tags"
+            tags_hdrs = self.active_request_headers(tags_url) if is_saved else {}
+            tags_to = min(3.0, self.active_timeout(3.0))
             with llm_gate.bind_pg(self, purpose="availability", operation="GET /api/tags",
                                   provider="ollama"):
-                async with llm_gate.async_client(timeout=3.0) as client:
-                    resp = await client.get(f"{self.ollama_url}/api/tags")
+                async with llm_gate.async_client(timeout=tags_to, verify=self.active_tls_verify()) as client:
+                    resp = await client.get(tags_url, headers=tags_hdrs)
                     ok = resp.status_code == 200
         except llm_gate.LLMDenied as exc:
             # 許可先が推論のパスだけなら一覧は送れないので、確認を省いて推論へ進む。

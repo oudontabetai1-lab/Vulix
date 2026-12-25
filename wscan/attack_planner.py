@@ -756,7 +756,10 @@ Consider stored / second-order attacks carefully:
         _thinking_header("Claude", _model)
         try:
             import asyncio
-            _timeout = self.payload_gen.llm_stream_timeout_seconds
+            _act_to = getattr(self.payload_gen, "active_timeout", None)
+            _act_out = getattr(self.payload_gen, "active_max_output", None)
+            _timeout = _act_to(self.payload_gen.llm_stream_timeout_seconds, stream=True) if callable(_act_to) else self.payload_gen.llm_stream_timeout_seconds
+            _max_tok = _act_out(2000) if callable(_act_out) else 2000
 
             # AsyncAnthropic の単一 create を wait_for(_timeout) で縛る（猶予なし・executor 不使用で
             # cancel が HTTP リクエストを打ち切る）。max_retries=0 で SDK retry も抑止。
@@ -765,7 +768,7 @@ Consider stored / second-order attacks carefully:
             resp = await asyncio.wait_for(
                 _c.messages.create(
                     model=_model,
-                    max_tokens=2000,
+                    max_tokens=_max_tok,
                     messages=[{"role": "user", "content": prompt}],
                 ),
                 timeout=_timeout,
@@ -802,18 +805,27 @@ Consider stored / second-order attacks carefully:
         _thinking_header("Ollama", self.payload_gen.ollama_model)
         full = ""
         status_holder = {"bad": None}
+        _act_to = getattr(self.payload_gen, "active_timeout", None)
+        _act_out = getattr(self.payload_gen, "active_max_output", None)
+        _act_v = getattr(self.payload_gen, "active_tls_verify", None)
+        _act_h = getattr(self.payload_gen, "active_request_headers", None)
+        _to = _act_to(self.payload_gen.llm_stream_timeout_seconds, stream=True) if callable(_act_to) else self.payload_gen.llm_stream_timeout_seconds
+        _max_tok = _act_out(2000) if callable(_act_out) else 2000
 
         async def _run() -> None:
             nonlocal full
-            async with llm_gate.async_client(timeout=self.payload_gen.llm_stream_timeout_seconds) as client:
+            _u = f"{self.payload_gen.ollama_url}/api/generate"
+            _h = _act_h(_u) if callable(_act_h) else {}
+            async with llm_gate.async_client(timeout=_to, verify=_act_v() if callable(_act_v) else True) as client:
                 async with client.stream(
                     "POST",
-                    f"{self.payload_gen.ollama_url}/api/generate",
+                    _u,
+                    headers=_h,
                     json={
                         "model": self.payload_gen.ollama_model,
                         "prompt": prompt,
                         "stream": True,
-                        "options": {"temperature": 0.3, "num_predict": 2000},
+                        "options": {"temperature": 0.3, "num_predict": _max_tok},
                     },
                 ) as resp:
                     if resp.status_code != 200:
@@ -858,25 +870,37 @@ Consider stored / second-order attacks carefully:
         """OpenAI streaming attack plan — prints chunks live."""
         import httpx
         from . import llm_endpoint
+        _act_creds = getattr(self.payload_gen, "has_active_credentials", None)
         api_key = self.payload_gen.openai_api_key
-        if not api_key:
+        if callable(_act_creds):
+            if not _act_creds("openai"):
+                return None
+        elif not api_key:
             return None
         import asyncio
         _thinking_header("OpenAI", self.payload_gen.openai_model)
         full = ""
         status_holder = {"bad": None}
+        _act_to = getattr(self.payload_gen, "active_timeout", None)
+        _act_out = getattr(self.payload_gen, "active_max_output", None)
+        _act_v = getattr(self.payload_gen, "active_tls_verify", None)
+        _act_h = getattr(self.payload_gen, "active_request_headers", None)
+        _to = _act_to(self.payload_gen.llm_stream_timeout_seconds, stream=True) if callable(_act_to) else self.payload_gen.llm_stream_timeout_seconds
+        _max_tok = _act_out(2000) if callable(_act_out) else 2000
 
         async def _run() -> None:
             nonlocal full
-            async with llm_gate.async_client(timeout=self.payload_gen.llm_stream_timeout_seconds) as client:
+            _u = llm_endpoint.chat_completions_url(self.payload_gen.openai_base_url)
+            _h = _act_h(_u) if callable(_act_h) else {"Authorization": f"Bearer {api_key}"}
+            async with llm_gate.async_client(timeout=_to, verify=_act_v() if callable(_act_v) else True) as client:
                 async with client.stream(
                     "POST",
-                    llm_endpoint.chat_completions_url(self.payload_gen.openai_base_url),
-                    headers={"Authorization": f"Bearer {api_key}"},
+                    _u,
+                    headers=_h,
                     json={
                         "model": self.payload_gen.openai_model,
                         "messages": [{"role": "user", "content": prompt}],
-                        "max_tokens": 2000,
+                        "max_tokens": _max_tok,
                         "temperature": 0.3,
                         "stream": True,
                     },
@@ -931,21 +955,30 @@ Consider stored / second-order attacks carefully:
     async def _call_gemini(self, prompt: str) -> Optional[str]:
         """Gemini attack plan — prints response after generation."""
         import os, httpx
+        _act_creds = getattr(self.payload_gen, "has_active_credentials", None)
         api_key = os.environ.get("GEMINI_API_KEY")
-        if not api_key:
+        if callable(_act_creds):
+            if not _act_creds("gemini"):
+                return None
+        elif not api_key:
             return None
         _thinking_header("Gemini", self.payload_gen.gemini_model)
         try:
             model = self.payload_gen.gemini_model
-            url = (
-                f"https://generativelanguage.googleapis.com/v1beta/models/"
-                f"{model}:generateContent?key={api_key}"
-            )
-            async with llm_gate.async_client(timeout=self.payload_gen.llm_stream_timeout_seconds) as client:
-                resp = await client.post(
-                    url,
-                    json={"contents": [{"parts": [{"text": prompt}]}]},
-                )
+            _act_gem = getattr(self.payload_gen, "active_gemini_url", None)
+            _act_h = getattr(self.payload_gen, "active_request_headers", None)
+            _act_v = getattr(self.payload_gen, "active_tls_verify", None)
+            _act_to = getattr(self.payload_gen, "active_timeout", None)
+            _act_out = getattr(self.payload_gen, "active_max_output", None)
+            url = (_act_gem(model) if callable(_act_gem)
+                   else f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}")
+            _h = _act_h(url) if callable(_act_h) else {}
+            _to = _act_to(self.payload_gen.llm_stream_timeout_seconds, stream=True) if callable(_act_to) else self.payload_gen.llm_stream_timeout_seconds
+            _body: dict = {"contents": [{"parts": [{"text": prompt}]}]}
+            if callable(_act_out) and getattr(self.payload_gen, "active_connection", lambda: None)() and self.payload_gen.active_connection().max_output is not None:
+                _body["generationConfig"] = {"maxOutputTokens": _act_out(2000)}
+            async with llm_gate.async_client(timeout=_to, verify=_act_v() if callable(_act_v) else True) as client:
+                resp = await client.post(url, headers=_h, json=_body)
             # 判定結果は await（client の close）の後で書く（並行呼び出しに上書きさせない）。
             if resp.status_code == 200:
                 data = resp.json()

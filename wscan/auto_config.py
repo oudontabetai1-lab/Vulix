@@ -174,7 +174,7 @@ async def _call_llm(payload_gen, prompt: str, system: Optional[str] = None) -> O
     _t0 = _time.monotonic()
     from . import llm_gate
     with llm_gate.bind_pg(payload_gen, purpose="auto_config", provider=provider) as bound:
-        text = await _dispatch_llm(payload_gen, provider, system, prompt)
+        text = await _dispatch_llm(payload_gen, provider, system, prompt, bound=bound)
     if bound.denied:
         console.print(f"  [yellow][AutoConfig] LLM 送信を止めました: {bound.denied}[/yellow]")
     record_llm_call(
@@ -191,11 +191,18 @@ async def _call_llm(payload_gen, prompt: str, system: Optional[str] = None) -> O
     return text
 
 
-async def _dispatch_llm(payload_gen, provider: str, system: str, prompt: str) -> Optional[str]:
+async def _dispatch_llm(payload_gen, provider: str, system: str, prompt: str, *, bound=None) -> Optional[str]:
     """送信前処理済みの system/prompt を provider へ送る（ゲート通過後だけ呼ぶ）。"""
-    # auto-config も one-shot 呼び出し。固定 60s ではなく設定済み one-shot timeout を使う
-    # （--llm-timeout / config を尊重）。
-    _to = float(getattr(payload_gen, "llm_timeout_seconds", 60.0) or 60.0)
+    _act_to = getattr(payload_gen, "active_timeout", None)
+    _act_out = getattr(payload_gen, "active_max_output", None)
+    _act_v = getattr(payload_gen, "active_tls_verify", None)
+    _act_h = getattr(payload_gen, "active_request_headers", None)
+    _act_creds = getattr(payload_gen, "has_active_credentials", None)
+    _act_gem = getattr(payload_gen, "active_gemini_url", None)
+    _base_to = float(getattr(payload_gen, "llm_timeout_seconds", 60.0) or 60.0)
+    _to = _act_to(_base_to) if callable(_act_to) else _base_to
+    _max_tok = _act_out(1200) if callable(_act_out) else 1200
+    _verify = _act_v() if callable(_act_v) else True
     from . import llm_gate
     try:
         if provider == "claude":
@@ -203,37 +210,49 @@ async def _dispatch_llm(payload_gen, provider: str, system: str, prompt: str) ->
             if not client:
                 return None
             import asyncio as _aio
-            # 共有 client は retry 無し。この経路は SDK 既定の retry のままにする。
+            _conn = getattr(payload_gen, "active_connection", lambda: None)()
+            _is_saved = bool(_conn is not None and getattr(_conn, "saved", False))
             if hasattr(client, "with_options"):
                 import anthropic
-                client = client.with_options(max_retries=anthropic.DEFAULT_MAX_RETRIES)
+                _r = (_conn.max_retries if (_is_saved and _conn.max_retries is not None)
+                      else (0 if _is_saved else anthropic.DEFAULT_MAX_RETRIES))
+                client = client.with_options(max_retries=_r)
             model = getattr(payload_gen, "claude_model", "claude-haiku-4-5-20251001")
-            response = await _aio.to_thread(
-                client.messages.create,
-                model=model,
-                max_tokens=1200,
-                system=system,
-                timeout=_to,
-                messages=[{"role": "user", "content": prompt}],
-            )
+            if bound is not None:
+                response = await _aio.to_thread(
+                    llm_gate.run_bound, bound, client.messages.create,
+                    model=model, max_tokens=_max_tok, system=system, timeout=_to,
+                    messages=[{"role": "user", "content": prompt}],
+                )
+            else:
+                response = await _aio.to_thread(
+                    client.messages.create,
+                    model=model, max_tokens=_max_tok, system=system, timeout=_to,
+                    messages=[{"role": "user", "content": prompt}],
+                )
             return response.content[0].text
 
         elif provider == "openai":
             from . import llm_endpoint
             api_key = getattr(payload_gen, "openai_api_key", None)
-            if not api_key:
+            if callable(_act_creds):
+                if not _act_creds("openai"):
+                    return None
+            elif not api_key:
                 return None
-            async with llm_gate.async_client(timeout=_to) as client:
+            _u = llm_endpoint.chat_completions_url(getattr(payload_gen, "openai_base_url", ""))
+            _h = _act_h(_u) if callable(_act_h) else {"Authorization": f"Bearer {api_key}"}
+            async with llm_gate.async_client(timeout=_to, verify=_verify) as client:
                 resp = await client.post(
-                    llm_endpoint.chat_completions_url(getattr(payload_gen, "openai_base_url", "")),
-                    headers={"Authorization": f"Bearer {api_key}"},
+                    _u,
+                    headers=_h,
                     json={
                         "model": payload_gen.openai_model,
                         "messages": [
                             {"role": "system", "content": system},
                             {"role": "user",   "content": prompt},
                         ],
-                        "max_tokens": 1200,
+                        "max_tokens": _max_tok,
                     },
                 )
                 if resp.status_code == 200:
@@ -242,14 +261,16 @@ async def _dispatch_llm(payload_gen, provider: str, system: str, prompt: str) ->
         elif provider == "gemini":
             import os
             api_key = os.environ.get("GEMINI_API_KEY", "")
-            if not api_key:
+            if callable(_act_creds):
+                if not _act_creds("gemini"):
+                    return None
+            elif not api_key:
                 return None
-            url = (
-                f"https://generativelanguage.googleapis.com/v1beta/models/"
-                f"{payload_gen.gemini_model}:generateContent?key={api_key}"
-            )
-            async with llm_gate.async_client(timeout=_to) as client:
-                resp = await client.post(url, json={
+            url = (_act_gem(payload_gen.gemini_model) if callable(_act_gem)
+                   else f"https://generativelanguage.googleapis.com/v1beta/models/{payload_gen.gemini_model}:generateContent?key={api_key}")
+            _h = _act_h(url) if callable(_act_h) else {}
+            async with llm_gate.async_client(timeout=_to, verify=_verify) as client:
+                resp = await client.post(url, headers=_h, json={
                     "contents": [{"parts": [{"text": system + "\n\n" + prompt}]}]
                 })
                 if resp.status_code == 200:
@@ -257,14 +278,17 @@ async def _dispatch_llm(payload_gen, provider: str, system: str, prompt: str) ->
 
         else:
             # Ollama
-            async with llm_gate.async_client(timeout=_to) as client:
+            _u = f"{payload_gen.ollama_url}/api/generate"
+            _h = _act_h(_u) if callable(_act_h) else {}
+            async with llm_gate.async_client(timeout=_to, verify=_verify) as client:
                 resp = await client.post(
-                    f"{payload_gen.ollama_url}/api/generate",
+                    _u,
+                    headers=_h,
                     json={
                         "model": payload_gen.ollama_model,
                         "prompt": system + "\n\n" + prompt,
                         "stream": False,
-                        "options": {"num_predict": 1200, "temperature": 0.3},
+                        "options": {"num_predict": _max_tok, "temperature": 0.3},
                     },
                 )
                 if resp.status_code == 200:

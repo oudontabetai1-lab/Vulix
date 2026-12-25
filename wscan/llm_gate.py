@@ -968,7 +968,8 @@ def _retry_delay(bound: Bind, exc: Exception, attempt: int) -> float | None:
 
 
 def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
-                policy: llm_privacy.LLMPrivacyPolicy, max_retries: int = 0) -> Any:
+                policy: llm_privacy.LLMPrivacyPolicy, max_retries: int = 0,
+                concurrency: int | None = None) -> Any:
     """browser-use のモデルの呼び出しを bind の中で行う。
 
     ``ainvoke`` / ``invoke`` は一時的な失敗を ``max_retries`` 回まで試し直す（試行ごとに bind する）。
@@ -977,6 +978,15 @@ def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
     """
     operation = "POST /api/chat" if spec.provider == "ollama" else INFERENCE[spec.provider]
     state = {"denied": ""}
+    sem_box: dict[int, asyncio.Semaphore] = {}
+
+    def _sem():
+        if not concurrency or concurrency < 1:
+            return None
+        key = id(asyncio.get_running_loop())
+        if key not in sem_box:
+            sem_box[key] = asyncio.Semaphore(int(concurrency))
+        return sem_box[key]
 
     def _check(bound: Bind | None = None) -> None:
         if bound is not None and bound.denied:
@@ -991,15 +1001,22 @@ def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
         async def call(*args, **kwargs):
             for attempt in itertools.count():
                 _check()
-                with _bind() as bound:
-                    try:
-                        return await original(*args, **kwargs)
-                    except Exception as exc:
-                        delay = _retry_delay(bound, exc, attempt) if attempt < max_retries else None
-                        if delay is None:
-                            raise
-                    finally:
-                        _check(bound)
+                sem = _sem()
+                if sem is not None:
+                    await sem.acquire()
+                try:
+                    with _bind() as bound:
+                        try:
+                            return await original(*args, **kwargs)
+                        except Exception as exc:
+                            delay = _retry_delay(bound, exc, attempt) if attempt < max_retries else None
+                            if delay is None:
+                                raise
+                        finally:
+                            _check(bound)
+                finally:
+                    if sem is not None:
+                        sem.release()
                 await asyncio.sleep(delay)
         return call
 
