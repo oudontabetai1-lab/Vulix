@@ -1,0 +1,590 @@
+"""LLM の予算・レート・使用量（実時間も外部通信も使わない）。
+
+宛先は transport を差し替えた模擬で、時計は進めた分だけ進む。
+"""
+import asyncio
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+from tests.test_llm_fallback_resume import FIELD, URL, Scanner
+from tests.test_llm_roles_and_models import _patch_transport, _saved_conn
+from wscan import llm_budget, llm_client, llm_gate, llm_profiles
+from wscan.adaptive_payload import AdaptivePayloadEngine
+from wscan.attack_planner import AttackPlanner
+from wscan.checkpoint import CheckpointState, load_checkpoint
+from wscan.engine import ScanEngine
+from wscan.llm_budget import ScanBudget, ScanBudgetState
+from wscan.payload_gen import PayloadGenerator
+
+BASE = "http://127.0.0.1:18099"
+PROVIDERS = ["openai", "ollama", "claude", "gemini"]
+_OPS = {"openai": ["POST /chat/completions"], "ollama": ["POST /api/generate"],
+        "claude": ["POST /v1/messages"], "gemini": ["POST /v1beta/models/{model}:generateContent"]}
+
+
+@pytest.fixture(autouse=True)
+def clock(monkeypatch, tmp_path):
+    """使用量はプロセスで共有するので毎回空にし、待ちは時計を進めるだけにする。"""
+    import wscan.monitor as monitor_mod
+
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    for name in ("WSCAN_LLM_BUDGET_TOKENS", "WSCAN_LLM_BUDGET_COST_USD"):
+        monkeypatch.delenv(name, raising=False)
+    llm_budget._CONNECTIONS.clear()
+    now = SimpleNamespace(value=1000.0, slept=0.0)
+
+    async def sleep(seconds):
+        now.value += seconds
+        now.slept += seconds
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(llm_budget, "_clock", lambda: now.value)
+    monkeypatch.setattr(llm_budget, "_sleep", sleep)
+    yield now
+    llm_budget._CONNECTIONS.clear()
+
+
+def reply(provider, text="ok", usage=(10, 5), *, stream=False):
+    """provider ごとの応答。``usage=None`` は usage を返さないサーバー。"""
+    sent, received = usage or (None, None)
+    if provider == "openai":
+        counts = {"usage": {"prompt_tokens": sent, "completion_tokens": received}} if usage else {}
+        if stream:
+            chunks = [{"choices": [{"delta": {"content": text}}], "usage": None}]
+            chunks += [{"choices": [], **counts}] if usage else []
+            body = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+            return httpx.Response(200, content=body.encode())
+        return httpx.Response(200, json={"choices": [{"message": {"content": text}}], **counts})
+    if provider == "ollama":
+        data = {"response": text, "done": True}
+        if usage:
+            data.update(prompt_eval_count=sent, eval_count=received)
+        return httpx.Response(200, content=(json.dumps(data) + "\n").encode())
+    if provider == "claude":
+        data = {"id": "m1", "type": "message", "role": "assistant", "model": "m", "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": text}],
+                "usage": {"input_tokens": sent or 0, "output_tokens": received or 0}}
+        return httpx.Response(200, json=data)
+    data = {"candidates": [{"content": {"parts": [{"text": text}]}}]}
+    if usage:
+        data["usageMetadata"] = {"promptTokenCount": sent, "candidatesTokenCount": received - 2,
+                                 "thoughtsTokenCount": 2}
+    return httpx.Response(200, json=data)
+
+
+@pytest.fixture
+def server(monkeypatch):
+    """``server.handler`` を差し替えて応答を決め、``server.sent`` に届いた要求が残る。"""
+    state = SimpleNamespace(sent=[], handler=None)
+
+    def handle(request):
+        body = json.loads(request.content or b"{}")
+        state.sent.append(SimpleNamespace(url=str(request.url), body=body))
+        return state.handler(request)
+
+    _patch_transport(monkeypatch, handle)
+    return state
+
+
+def saved_pg(provider="openai", limits=None, *, extra=(), retries=0, **top):
+    """上限つきの保存接続を使う PayloadGenerator。"""
+    def conn(cid, prov, lim):
+        auth = {"ollama": {"type": "none", "header": ""}, "claude": {"type": "header", "header": "x-api-key"},
+                "gemini": {"type": "header", "header": "x-goog-api-key"}}
+        base = BASE + "/v1" if prov == "openai" else BASE
+        data = _saved_conn(cid, "openai_compatible" if prov == "openai" else prov, base, "m", allow=_OPS[prov],
+                           auth=auth.get(prov, {"type": "bearer", "header": ""}),
+                           api_key="" if prov == "ollama" else "sk-dummy-budget-key-1234")
+        return {**data, "max_retries": retries, **(lim or {})}
+
+    conns = [conn("main", provider, limits), *[conn(*item) for item in extra]]
+    roles = ("planner", "payload", "adaptive", "report")
+    saved = {"connections": conns, "revisions": {c["id"]: 1 for c in conns},
+             "role_connections": {role: "main" for role in roles},
+             "fallback_connections": [c["id"] for c in conns[1:]], "roles_revision": 1, **top}
+    pg = PayloadGenerator(
+        provider="none", saved_llm=llm_profiles.SavedLLM(saved, False, {}, explicit_default=False),
+        llm_send_policy="external_explicit", allow_external_llm=True, llm_max_retries=retries,
+    )
+    pg.wave_errors = []
+    return pg
+
+
+async def ask(pg, role="payload", **kwargs):
+    with pg.use_role(role):
+        return await llm_client.complete_text(pg, "hello", return_status=True, **kwargs)
+
+
+def ledger(cid="main"):
+    return llm_budget.connection_ledger(cid)
+
+
+def totals(cid="main"):
+    usage = ledger(cid).usage
+    return usage.requests, usage.input_tokens, usage.output_tokens
+
+
+# ── 何も設定していない利用者 ────────────────────────────────────────────
+
+
+def test_unlimited_requests_are_sent_as_before(server):
+    server.handler = lambda _r: reply("openai", stream=True)
+    pg = saved_pg()
+    seeds = ["<a>"]
+    asyncio.run(AdaptivePayloadEngine(pg).mutate_payload("xss", seeds, field_name="q", url=URL))
+    assert server.sent and "stream_options" not in server.sent[0].body
+    assert not llm_budget._CONNECTIONS
+    assert "llm_usage" not in CheckpointState().to_dict()
+
+
+# ── usage と精算（4 provider × 一括 / 逐次） ───────────────────────────
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["once", "stream"])
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_every_provider_settles_measured_usage(server, provider, stream):
+    server.handler = lambda _r: reply(provider, "<svg>", stream=stream)
+    pg = saved_pg(provider, {"budget": {"tokens": 10**6}})
+    pg.scan_budget_state = ScanBudgetState(ScanBudget(tokens=10**6))
+    if stream:
+        asyncio.run(AdaptivePayloadEngine(pg).mutate_payload("xss", ["<a>"], field_name="q", url=URL))
+        if provider == "openai":
+            assert server.sent[0].body["stream_options"] == {"include_usage": True}
+    else:
+        assert asyncio.run(ask(pg))[1] == "ok"
+    assert len(server.sent) == 1
+    assert totals() == (1, 10, 5) and not ledger().active
+    assert pg.scan_budget_state.ledger.usage.total_tokens == 15 and not pg.scan_budget_state.ledger.active
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_missing_usage_is_settled_with_the_estimate(server, provider):
+    server.handler = lambda _r: reply(provider, usage=None)
+    pg = saved_pg(provider, {"budget": {"tokens": 10**6}})
+    assert asyncio.run(ask(pg, max_tokens=100))[1] == "ok"
+    requests, sent, received = totals()
+    assert requests == 1
+    if provider == "claude":  # SDK は usage が必須。実測の 0 は見積りで置き換えない。
+        assert (sent, received) == (0, 0)
+    else:
+        assert sent >= len("hello") and received == 100
+
+
+@pytest.mark.parametrize("case, retries, sends, counted", [
+    ("server_error_then_ok", 1, 2, 2),
+    ("truncated", 0, 1, 1),        # 送った後に切れた: 見積りで確定
+    ("connect_error", 0, 1, 0),    # 送れていない: 解放
+    ("stream_options_refused", 0, 2, 2),
+    ("stream_429", 1, 2, 2),
+])
+def test_one_reservation_per_send(server, case, retries, sends, counted):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        first = len(calls) == 1
+        if case == "truncated":
+            raise httpx.ReadError("cut", request=request)
+        if case == "connect_error":
+            raise httpx.ConnectError("refused", request=request)
+        if case == "server_error_then_ok" and first:
+            return httpx.Response(500, json={"error": "x"})
+        if case == "stream_options_refused" and first:
+            return httpx.Response(400, json={"error": {"message": "Unknown parameter: stream_options"}})
+        if case == "stream_429" and first:
+            return httpx.Response(429, headers={"Retry-After": "0"}, json={"error": "slow"})
+        return reply("openai", "<svg>", stream=case.startswith("stream"))
+
+    server.handler = handler
+    pg = saved_pg("openai", {"budget": {"tokens": 10**6}}, retries=retries)
+    if case.startswith("stream"):
+        asyncio.run(AdaptivePayloadEngine(pg).mutate_payload("xss", ["<a>"], field_name="q", url=URL))
+    else:
+        asyncio.run(ask(pg))
+    assert len(calls) == sends
+    assert ledger().usage.requests == counted and not ledger().active
+    if case == "stream_options_refused":
+        assert "stream_options" not in server.sent[1].body
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["once", "stream"])
+def test_connect_failure_releases_the_reservation_in_streaming_paths(server, stream):
+    def handler(request):
+        raise httpx.ConnectTimeout("no route", request=request)
+
+    server.handler = handler
+    pg = saved_pg("ollama", {"budget": {"tokens": 10**6}})
+    if stream:
+        asyncio.run(AdaptivePayloadEngine(pg).mutate_payload("xss", ["<a>"], field_name="q", url=URL))
+    else:
+        asyncio.run(ask(pg))
+    assert totals() == (0, 0, 0) and not ledger().active
+
+
+def test_cancel_after_sending_settles_the_estimate(monkeypatch):
+    async def scenario():
+        started = asyncio.Event()
+
+        async def hang(_self, request):
+            started.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", hang)
+        pg = saved_pg("openai", {"budget": {"tokens": 10**6}})
+        task = asyncio.create_task(ask(pg, max_tokens=50))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    assert ledger().usage.requests == 1 and ledger().usage.output_tokens == 50 and not ledger().active
+
+
+def test_planner_stream_is_reserved_once(server):
+    server.handler = lambda _r: reply("ollama", "[]", stream=True)
+    pg = saved_pg("ollama", {"rpm": 10})
+    asyncio.run(AttackPlanner(pg, ["xss"])._llm_plan(URL, "<form></form>", [{"inputs": [dict(FIELD)]}], []))
+    assert len(server.sent) == 1 and totals() == (1, 10, 5) and not ledger().active
+
+
+def test_send_without_a_reservation_is_refused(server):
+    """上限があるのに予約の無い送信は、送信境界で止まる。"""
+    server.handler = lambda _r: reply("openai")
+    pg = saved_pg("openai", {"rpm": 10})
+
+    async def raw_send():
+        with pg.use_role("payload"), llm_gate.bind_pg(pg, purpose="test", provider="openai") as bound:
+            async with llm_gate.async_client() as client:
+                with pytest.raises(llm_gate.LLMDenied):
+                    await client.post(f"{BASE}/v1/chat/completions", json={})
+        return bound.denied
+
+    assert asyncio.run(raw_send()) == "budget"
+    assert not server.sent
+
+
+def test_one_ticket_allows_one_send(server):
+    server.handler = lambda _r: reply("openai")
+    pg = saved_pg("openai", {"rpm": 10})
+
+    async def twice():
+        with pg.use_role("payload"), llm_gate.bind_pg(pg, purpose="test", provider="openai"):
+            call = SimpleNamespace(max_output=10)
+            async with llm_budget.reserve_for(pg, call, "x"), llm_gate.async_client() as client:
+                await client.post(f"{BASE}/v1/chat/completions", json={})
+                with pytest.raises(llm_gate.LLMDenied):
+                    await client.post(f"{BASE}/v1/chat/completions", json={})
+
+    asyncio.run(twice())
+    assert len(server.sent) == 1 and ledger().usage.requests == 1
+
+
+# ── 上限（並行でも超えない） ───────────────────────────────────────────
+
+
+@pytest.mark.parametrize("limit", ["tokens", "cost", "concurrency"])
+def test_parallel_calls_stay_within_the_limit(monkeypatch, limit):
+    peak = SimpleNamespace(now=0, most=0, sent=0)
+
+    async def slow(_self, request):
+        peak.now += 1
+        peak.sent += 1
+        peak.most = max(peak.most, peak.now)
+        await asyncio.sleep(0.01)
+        peak.now -= 1
+        return reply("openai", usage=None)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", slow)
+    one = len("hello") + 100  # 予約 1 件分の見積り
+    limits = {"tokens": {"budget": {"tokens": 3 * one}},
+              "cost": {"budget": {"cost_usd": 3 * one / 1000}, "price": {"input": 1, "output": 1}},
+              "concurrency": {"rpm": 100, "concurrency": 2}}[limit]
+    pg = saved_pg("openai", limits)
+
+    async def run():
+        return [status for _text, status in await asyncio.gather(*(ask(pg, max_tokens=100) for _ in range(10)))]
+
+    statuses = asyncio.run(run())
+    if limit == "concurrency":
+        assert peak.most == 2 and statuses.count("ok") == 10
+    else:
+        assert peak.sent == 3 and statuses.count("ok") == 3 and statuses.count("budget") == 7
+        assert ledger().usage.total_tokens == 3 * one
+    assert not ledger().active
+
+
+# ── レート待ち ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("provider", ["openai", "claude"])
+def test_small_rpm_without_fallback_waits_and_sends_everything(server, clock, provider):
+    times = []
+
+    def handler(_request):
+        times.append(clock.value)
+        return reply(provider)
+
+    server.handler = handler
+    pg = saved_pg(provider, {"rpm": 1})
+    waits = []
+    pg.on_rate_wait = waits.append
+
+    async def run():
+        return [(await ask(pg))[1] for _ in range(4)]
+
+    assert asyncio.run(run()) == ["ok"] * 4
+    assert len(times) == 4 and all(b - a >= 60 for a, b in zip(times, times[1:]))
+    assert waits and pg._llm_available is not False
+
+
+def test_parallel_callers_share_the_rate_window(server, clock):
+    times = []
+    server.handler = lambda _r: (times.append(clock.value), reply("openai"))[1]
+    pg = saved_pg("openai", {"rpm": 2})
+
+    async def run():
+        return await asyncio.gather(*(ask(pg) for _ in range(6)))
+
+    assert [status for _t, status in asyncio.run(run())] == ["ok"] * 6
+    for start in times:
+        assert len([t for t in times if start <= t < start + 60]) <= 2
+
+
+def test_rate_limited_connection_switches_to_the_fallback_without_waiting(server, clock):
+    server.handler = lambda _r: reply("openai")
+    pg = saved_pg("openai", {"rpm": 1}, extra=[("spare", "openai", None)])
+
+    async def run():
+        return [(await ask(pg))[1] for _ in range(3)]
+
+    assert asyncio.run(run()) == ["ok"] * 3
+    assert clock.slept == 0 and ledger().usage.requests == 1
+
+
+def test_when_every_candidate_is_rate_limited_the_earliest_one_is_awaited(server, clock):
+    server.handler = lambda _r: reply("openai")
+    pg = saved_pg("openai", {"rpm": 1}, extra=[("spare", "openai", {"rpm": 1})], on_llm_exhausted="stop")
+    pg.on_llm_exhausted_hook = AsyncMock()
+
+    async def run():
+        first = (await ask(pg))[1]
+        clock.value += 30          # main が先に空く
+        second = (await ask(pg))[1]  # spare
+        third = (await ask(pg))[1]
+        return first, second, third
+
+    assert asyncio.run(run()) == ("ok",) * 3
+    assert (ledger("main").usage.requests, ledger("spare").usage.requests) == (2, 1)
+    assert clock.slept == pytest.approx(30, abs=1)
+    pg.on_llm_exhausted_hook.assert_not_called()
+
+
+def test_request_larger_than_tpm_is_budget_without_waiting(server, clock):
+    server.handler = lambda _r: reply("openai")
+    pg = saved_pg("openai", {"tpm": 50}, on_llm_exhausted="stop")
+    pg.on_llm_exhausted_hook = AsyncMock()
+    assert asyncio.run(ask(pg, max_tokens=100))[1] == "budget"
+    assert clock.slept == 0 and not server.sent
+    pg.on_llm_exhausted_hook.assert_not_called()
+
+
+def test_abort_while_waiting_leaks_nothing(server, clock):
+    server.handler = lambda _r: reply("openai")
+    pg = saved_pg("openai", {"rpm": 1, "concurrency": 1})
+
+    class Stop(BaseException):
+        pass
+
+    def check():
+        if clock.slept >= 5:
+            raise Stop()
+
+    async def run():
+        await ask(pg)
+        pg.check_llm_abort = check
+        with pytest.raises(Stop):
+            await ask(pg)
+        pg.check_llm_abort = None
+        return (await ask(pg))[1]  # 枠も同時実行の席も残っていない
+
+    assert asyncio.run(run()) == "ok"
+    assert len(server.sent) == 2 and not ledger().active
+
+
+def test_usage_survives_a_connection_edit(server):
+    server.handler = lambda _r: reply("openai", usage=(900, 100))
+    pg = saved_pg("openai", {"budget": {"tokens": 1000}})
+    assert asyncio.run(ask(pg, max_tokens=10))[1] == "ok"
+    edited = saved_pg("openai", {"budget": {"tokens": 1000}, "revision": 2})
+    assert asyncio.run(ask(edited, max_tokens=10))[1] == "budget"
+    assert len(server.sent) == 1
+
+
+def test_dialogue_and_scan_share_the_connection_rate(server, clock):
+    times = []
+    server.handler = lambda _r: (times.append(clock.value), reply("openai"))[1]
+    scan, chat = saved_pg("openai", {"rpm": 1}), saved_pg("openai", {"rpm": 1})
+
+    async def run():
+        await ask(scan)
+        await ask(chat, role="report")
+
+    asyncio.run(run())
+    assert times[1] - times[0] >= 60
+
+
+# ── 検査の予算 ─────────────────────────────────────────────────────────
+
+
+def test_scan_budget_stops_llm_use_without_marking_it_unavailable(server):
+    server.handler = lambda _r: reply("openai", usage=(10_000, 1))
+    pg = saved_pg("openai", None, extra=[("spare", "openai", None)], on_llm_exhausted="pause")
+    pg.scan_budget_state = ScanBudgetState(ScanBudget(tokens=10_000))
+    pg.on_llm_exhausted_hook = AsyncMock()
+
+    async def run():
+        return [(await ask(pg, max_tokens=10))[1] for _ in range(2)]
+
+    assert asyncio.run(run()) == ["ok", "budget"]
+    assert len(server.sent) == 1  # 切り替え先にも送らない
+    assert "llm_budget:scan:payload" in pg.wave_errors
+    pg.on_llm_exhausted_hook.assert_awaited_once_with("pause", "payload", "scan_budget")
+    assert pg._llm_available is not False and not pg._llm_unavailable_keys
+
+
+def test_budget_layers_and_validation():
+    assert llm_budget.resolve_scan_budget(
+        {"tokens": None, "cost_usd": None}, {"tokens": "7"}, {"tokens": 9, "cost_usd": 2}, {"cost_usd": 3},
+    ) == ScanBudget(7, 2.0)
+    assert not llm_budget.resolve_scan_budget(None, {}, None)
+    for bad in ({"tokens": 0}, {"cost_usd": -1}, {"tokens": "x"}, {"token": 1}, "100"):
+        with pytest.raises(llm_budget.BudgetConfigError):
+            llm_budget.resolve_scan_budget(bad)
+
+
+def test_unfinished_reservation_is_saved_and_confirmed_on_resume():
+    state = ScanBudgetState(ScanBudget(tokens=10**6))
+    seen = []
+    state.on_change = lambda: seen.append(state.snapshot())
+
+    async def crash_after_send():
+        async with llm_budget.reserve(None, state, provider="ollama", base_url=BASE, model="m",
+                                      input_tokens=40, output_tokens=60) as ticket:
+            assert ticket.consume("default")
+
+    asyncio.run(crash_after_send())
+    just_after_send = seen[0]  # 予約した直後に落ちた場合に残る内容
+    assert just_after_send["pending"]["input_tokens"] == 40
+    restored = ScanBudgetState(ScanBudget(tokens=10**6))
+    saved = CheckpointState(llm_usage=just_after_send).to_dict()
+    restored.restore(CheckpointState.from_dict(saved).llm_usage)
+    assert restored.ledger.usage.total_tokens == 100 and restored.ledger.usage.requests == 1
+
+
+# ── engine: 開始の拒否、未完の単位と --resume ──────────────────────────
+
+
+def engine_for(out, **kwargs):
+    return ScanEngine(
+        URL, checks=["xss"], llm_provider="ollama", ollama_url=BASE, output_dir=out, open_report=False,
+        enable_waf_detection=False, enable_ai_analysis=False, enable_payload_learning=False,
+        enable_adaptive_payloads=False, llm_max_retries=0, **kwargs)
+
+
+def ollama_conn(cid, base=BASE, **extra):
+    return {"id": cid, "provider": "ollama", "base_url": base, "model": "m", **extra}
+
+
+@pytest.mark.parametrize("connections, fallback, refused", [
+    ([ollama_conn("default")], None, None),                                   # loopback の Ollama は 0
+    ([ollama_conn("default", "http://10.0.0.9:11434")], None, "default"),     # 単価が分からない
+    ([ollama_conn("default", "http://10.0.0.9:11434", price={"input": 0, "output": 0})], None, None),
+    ([ollama_conn("default"), ollama_conn("far", "http://10.0.0.9:11434")],
+     {"fallback_connections": ["far"]}, "far"),                               # 切り替え先も見る
+])
+def test_cost_budget_needs_every_price(tmp_path, connections, fallback, refused):
+    kwargs = dict(llm_budget_cost_usd=1.0, llm_connections=connections, llm_fallback=fallback)
+    if refused:
+        with pytest.raises(llm_budget.BudgetConfigError, match=refused):
+            engine_for(tmp_path, **kwargs)
+    else:
+        assert engine_for(tmp_path, **kwargs).payload_gen.scan_budget_state is not None
+
+
+def test_token_budget_alone_needs_no_price(tmp_path):
+    engine = engine_for(tmp_path, llm_budget_tokens=10,
+                        llm_connections=[ollama_conn("default", "http://10.0.0.9:11434")])
+    assert engine.payload_gen.scan_budget_state.budget == ScanBudget(tokens=10)
+
+
+def test_budget_stop_is_recovered_by_resume_with_a_higher_budget(server, tmp_path):
+    server.handler = lambda _r: reply("ollama", '["<llm>"]', usage=(1_000_000, 1))
+
+    def run(budget, resume):
+        engine = engine_for(tmp_path, llm_budget_tokens=budget, resume_dir=str(tmp_path) if resume else "")
+        engine._browser = SimpleNamespace(
+            dialog_total=0, get_page_source=AsyncMock(return_value="<html></html>"),
+            network=SimpleNamespace(status_counts={}))
+        engine.scanners = {"xss": Scanner(engine)}
+        engine._init_checkpoint()
+        engine.controller._active = True
+
+        async def both():
+            for name in ("q", "r"):
+                await engine._scan_field(URL, 0, {**FIELD, "name": name})
+
+        def generations():
+            return sum(request.url.endswith("/api/generate") for request in server.sent)
+
+        before = generations()
+        asyncio.run(both())
+        return engine, generations() - before
+
+    first, sends = run(1_000_000, resume=False)
+    assert sends == 1
+    saved = load_checkpoint(tmp_path)
+    assert len(saved.completed_units) == 1 and saved.llm_usage["input_tokens"] == 1_000_000
+    assert first.observability_summary()["budget_skipped"] == ["scan:payload"]
+    # 同じ上限では何も送れず、持ち越した使用量が効いている
+    assert run(1_000_000, resume=True)[1] == 0
+
+    second, sends = run(10_000_000, resume=True)
+    assert sends == 1 and len(load_checkpoint(tmp_path).completed_units) == 2
+    assert load_checkpoint(tmp_path).llm_usage["input_tokens"] == 2_000_000
+    assert "budget_skipped" not in second.observability_summary()
+
+
+def test_rate_wait_is_not_charged_to_the_field_budget(tmp_path):
+    from wscan import engine as engine_module
+
+    engine = engine_for(tmp_path)
+    token = engine_module._FIELD_ATTACK_DEADLINE.set(100.0)
+    try:
+        engine.payload_gen.on_rate_wait(45)
+        assert engine_module._FIELD_ATTACK_DEADLINE.get() == 145.0
+    finally:
+        engine_module._FIELD_ATTACK_DEADLINE.reset(token)
+
+
+def test_gemini_streaming_gets_a_cap_only_when_budgeted(server):
+    from wscan.payload_gen import resolve_active_call_params
+
+    plain, limited = saved_pg("gemini"), saved_pg("gemini", {"budget": {"tokens": 10**6}})
+    with plain.use_role("planner"):
+        assert not resolve_active_call_params(plain, stream=True, max_tokens=2000).role_max_output_set
+    server.handler = lambda _r: reply("gemini", "[]")
+    asyncio.run(AttackPlanner(limited, ["xss"])._llm_plan(URL, "<form></form>", [{"inputs": [dict(FIELD)]}], []))
+    assert server.sent[-1].body["generationConfig"]["maxOutputTokens"] == llm_budget.DEFAULT_MAX_OUTPUT_TOKENS
+
+
+def test_yaml_connection_with_an_invalid_limit_sends_nothing(server):
+    server.handler = lambda _r: reply("ollama")
+    pg = PayloadGenerator(provider="ollama", ollama_url=BASE, llm_max_retries=0,
+                          llm_connections=[ollama_conn("default", rpm="lots")])
+    pg.wave_errors = []
+    assert asyncio.run(ask(pg))[1] == "budget" and not server.sent

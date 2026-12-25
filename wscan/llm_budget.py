@@ -357,6 +357,9 @@ async def reserve(conn: Any, scan: ScanBudgetState | None, *, provider: str, bas
         if scan is not None and scan.on_change is not None:
             scan.on_change()  # 送る前に保存する（直後に落ちても使用量が残る）
         yield ticket
+    except BaseException as exc:
+        note_failure(exc)  # 接続できなかった送信は解放する
+        raise
     finally:
         _ticket.reset(token)
         ticket.close()
