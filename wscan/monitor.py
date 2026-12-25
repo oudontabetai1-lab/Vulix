@@ -1067,6 +1067,17 @@ class MonitorServer:
             resp.delete_cookie(SESSION_COOKIE)
             return resp
 
+        @app.post("/logout")
+        async def logout_post(request: Request):
+            """この端末のセッション Cookie を削除してログアウトする（別サイト要求の検査対象）。"""
+            accept = request.headers.get("accept", "")
+            if "application/json" in accept:
+                resp: Response = JSONResponse({"status": "ok", "redirect": "/login"})
+            else:
+                resp = RedirectResponse(url="/login", status_code=303)
+            resp.delete_cookie(SESSION_COOKIE)
+            return resp
+
         @app.get("/", response_class=HTMLResponse)
         async def portal():
             # Server front door: scan history, report viewing, scan management.
