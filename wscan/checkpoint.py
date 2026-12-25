@@ -110,6 +110,8 @@ class CheckpointState:
     # Baseline recovery の at-most-once 用。payload 本文は保存せず、unit/check 単位の
     # SHA-256 指紋と集合の完全性だけを永続化する。
     payload_fingerprints: object = field(default_factory=dict)
+    # 利用者が飛ばすと決めた欄・ページ（再開でも攻撃しない。完了単位には含めない）
+    user_skipped: list = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     # 読み込んだデータのスキーマ版（新規作成は現行版）。情報用。v1→v2 の差分
@@ -523,6 +525,7 @@ class CheckpointState:
             "legacy_candidate_unknown": sorted(self.legacy_candidate_unknown),
             "unrecovered_baseline": sorted(self.unrecovered_baseline),
             "payload_fingerprints": self.payload_fingerprints,
+            "user_skipped": self.user_skipped,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -568,6 +571,7 @@ class CheckpointState:
             legacy_candidate_unknown=legacy_candidate_unknown,
             unrecovered_baseline=unrecovered_baseline,
             payload_fingerprints=payload_fingerprints,
+            user_skipped=[row for row in (data.get("user_skipped") or []) if isinstance(row, list)],
             created_at=data.get("created_at", time.time()),
             updated_at=data.get("updated_at", time.time()),
             source_version=source_version,

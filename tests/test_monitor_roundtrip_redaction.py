@@ -48,19 +48,19 @@ def _roundtrip(plans):
 
 def test_plan_url_path_has_username_ok(sec):
     plans, _ = _roundtrip(_plans("http://t.test/admin/panel?id=1", "id"))
-    assert plans["http://t.test/admin/panel?id=1"].fields[0].risk_score == 0
+    assert plans["http://t.test/admin/panel?id=1"].fields[0].skip
 
 def test_plan_url_query_value_is_username(sec):
     u = "http://t.test/profile.php?user=admin"
     plans, shown = _roundtrip(_plans(u, "user"))
     print("SHOWN URL:", shown["plans"][0]["url"])
-    assert plans[u].fields[0].risk_score == 0, "skip edit lost: URL query value redacted -> plans.get(url) miss"
+    assert plans[u].fields[0].skip, "skip edit lost: URL query value redacted -> plans.get(url) miss"
 
 def test_plan_field_name_equals_password_value(sec):
     u = "http://t.test/login.php"
     plans, shown = _roundtrip(_plans(u, "password"))
     print("SHOWN FIELD:", shown["plans"][0]["fields"][0]["name"])
-    assert plans[u].fields[0].risk_score == 0, "skip edit lost: field name 'password' redacted"
+    assert plans[u].fields[0].skip, "skip edit lost: field name 'password' redacted"
 
 def test_plan_custom_payload_with_secret(sec):
     u = "http://t.test/x"
@@ -129,7 +129,7 @@ def test_plan_edits_apply_to_every_url_with_same_shown_form(sec):
     plans = {**_plans(a, "q"), **_plans(b, "q")}
     # 伏せ後は別 URL（auth_user / auth_password）だが、伏せ後 URL からの引き直しは各々の元 URL に当たる
     _, _ = _roundtrip(plans)
-    assert all(p.fields[0].risk_score == 0 for p in plans.values())
+    assert all(p.fields[0].skip for p in plans.values())
 
 
 def test_url_prefixed_sentence_is_masked_as_free_text(sec):

@@ -215,6 +215,7 @@ class MassAssignmentScanner(BaseScanner):
             if getattr(t, "url", None) == url
             and (getattr(t, "method", "GET") or "GET").upper() in ("POST", "PUT", "PATCH")
         ]
+        templates = [t for t in templates if not self._write_skipped(url, t.method)]
         if not templates:
             return []
 

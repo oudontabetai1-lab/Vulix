@@ -21,7 +21,7 @@ from . import output_masks
 import json
 import re
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Optional, TYPE_CHECKING
 
 from rich.console import Console
@@ -310,6 +310,7 @@ class FieldAttackPlan:
     rationale: str                        # LLM / heuristic reasoning
     custom_payloads: dict[str, list[str]] = field(default_factory=dict)
     # check_type → targeted payloads
+    skip: bool = False                    # 利用者が飛ばすと決めた欄（攻撃の値を送らない）
 
 
 @dataclass
@@ -319,6 +320,26 @@ class PageAttackPlan:
     page_purpose: str                          # brief description of the page
     planned_by: str                            # "llm" | "heuristic"
     fields: list[FieldAttackPlan] = field(default_factory=list)
+    skip: bool = False                         # ページごと飛ばす（端末の編集）
+
+    def align_to_inputs(self, forms: list[dict], url_params: list[str]) -> None:
+        """行を実際の入力欄と 1 対 1 にする（利用者が欄を選んで飛ばせるように）。
+
+        LLM の ``form_index`` の取り違えや行の欠落があっても欄ごとの行ができる。
+        補った行は検査順も内容も変えない（risk 5・優先検査なし）。
+        """
+        wanted = [(inp["name"], index, False) for index, form in enumerate(forms)
+                  for inp in form.get("inputs", []) if inp.get("name")]
+        wanted += [(name, 0, True) for name in url_params]
+        rows = []
+        for name, index, is_url in dict.fromkeys(wanted):
+            found = self.get_field_plan(name, index, is_url) or next(
+                (fp for fp in self.fields if fp.name == name and fp.is_url_param == is_url), None,
+            ) or FieldAttackPlan(name, index, is_url, 5, [], "")
+            rows.append(replace(found, form_index=index,
+                                priority_checks=list(found.priority_checks),
+                                custom_payloads=dict(found.custom_payloads)))
+        self.fields = rows
 
     def sorted_fields(self) -> list[FieldAttackPlan]:
         """Return fields sorted by descending risk score."""

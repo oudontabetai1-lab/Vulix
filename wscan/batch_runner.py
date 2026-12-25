@@ -331,6 +331,7 @@ class BatchRunner:
     def save_batch_summary_json(self) -> Path:
         """バッチサマリーを JSON ファイルとして保存する。"""
         import json
+        from .terminal_outcome import terminal_outcome
         summary = {
             "scan_date": datetime.datetime.now().isoformat(),
             "output_base": str(self.output_base),

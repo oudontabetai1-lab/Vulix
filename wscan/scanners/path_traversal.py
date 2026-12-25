@@ -44,6 +44,7 @@ class PathTraversalScanner(BaseScanner):
 
     CHECK_TYPE = "path_traversal"
     GENERATES_BEFORE_SEND = True
+    USES_PAYLOAD_QUEUE = True
     CONTRACT = ScannerContract(
         execution_kinds=frozenset({ExecutionKind.FIELD_INJECTION}),
         capabilities=(

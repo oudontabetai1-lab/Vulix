@@ -146,6 +146,7 @@ class ChainScanner:
         observation_pages: list,
         attack_plans: Optional[dict] = None,
         max_forms: int = 50,
+        is_skipped=None,
     ) -> list[ChainFinding]:
         """
         Full chain detection cycle.
@@ -164,7 +165,7 @@ class ChainScanner:
         self.probes.clear()
 
         # ── Injection pass ─────────────────────────────────────────────
-        await self._injection_pass(source_pages, attack_plans, max_forms)
+        await self._injection_pass(source_pages, attack_plans, max_forms, is_skipped)
 
         if not self.probes:
             console.print("  [dim]チェーン検査対象フィールドが見つかりませんでした。[/dim]")
@@ -199,8 +200,12 @@ class ChainScanner:
         pages: list,
         attack_plans: dict,
         max_forms: int,
+        is_skipped=None,
     ):
-        """Navigate to each page and inject probe payloads into target fields."""
+        """Navigate to each page and inject probe payloads into target fields.
+
+        ``is_skipped(page, form, name)`` が真の欄（利用者が飛ばした欄）へは投入しない。
+        """
         probe_count = 0
         for page in pages:
             if probe_count >= self.MAX_PROBES:
@@ -215,6 +220,8 @@ class ChainScanner:
                         break
                     field_name = inp.get("name", "")
                     if not field_name or field_name.lower() in self.exclude_fields:
+                        continue
+                    if is_skipped and is_skipped(page, form, field_name):
                         continue
 
                     if not self._is_chain_target(field_name, plan, fi, inp):
@@ -249,8 +256,9 @@ class ChainScanner:
                         ok = await self.browser.navigate(page.url)
                         if not ok:
                             continue
+                        # 送り先は DOM 上の番号（入力の無い form は一覧に出ないので fi とずれる）
                         await self.browser.fill_and_submit_form(
-                            fi, field_name, payload
+                            form.get("index", fi), field_name, payload
                         )
                         await asyncio.sleep(0.4 * self.sleep_factor)
 

@@ -13,7 +13,7 @@ import hashlib
 import json
 import math
 import re
-from typing import Any
+from typing import Any, Mapping
 
 from fastapi import Request
 from fastapi.responses import JSONResponse

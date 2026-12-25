@@ -49,7 +49,7 @@ def test_portal_responsive_smoke(ui_harness: UIHarness, width: int):
     try:
         page.goto(f"{ui_harness.server_url}/")
         page.wait_for_selector("#nowPill")
-        page.wait_for_selector("#scanRows tr")
+        page.locator("#scanRows").get_by_text("store.internal.local").wait_for()
 
         # 1. Verify key Portal elements exist
         assert page.is_visible("#nowPill")
