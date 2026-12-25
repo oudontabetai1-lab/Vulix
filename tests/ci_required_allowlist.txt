@@ -132,3 +132,5 @@ tests/test_monitor_traffic_events.py # request/response events through the real 
 tests/test_plan_skip.py # fields skipped in plan review receive no attack value at any stage, survive resume and are reported: real engine, planner, scanners and chain detector with a fake browser; no socket, browser or scan
 tests/test_adaptive_resume_dedup.py # resume of an interrupted adaptive scan sends no already-sent value (SQLi/XSS, vulnerable and safe): real engine and scanners with a fake browser; no socket, browser or scan
 tests/test_ui_ops_history_logout.py # /app history delete, SARIF/JSON export, POST /logout CSRF, schedule/prune feedback, settings delete confirmations, and retention env_locked (TestClient and UIHarness loopback only, no scan)
+tests/test_manual_crawl_auto_stop.py # remote browser auto-stop with an injected clock, input not kept in history, frame version (TestClient and fake session only, no browser)
+tests/test_ui_ops_manual_crawl.py # /app manual crawl and remote browser panel (UIHarness headless loopback, manual crawl API mocked by route, no scan)

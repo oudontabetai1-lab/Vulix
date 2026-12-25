@@ -253,7 +253,7 @@ WebSocket で流れるイベントは、カーソル付きのものとカーソ�
 
 **カーソルなしイベント**:
 - keep-alive の ping は `{"type": "ping"}` のみ（`wscan/monitor.py:632`）。
-- `manual_crawl_frame`（`broadcast_ephemeral()`、`wscan/monitor.py:2511`）は `type` / `timestamp` / `data` のみで、`server_id` / `run_id` / `sequence` を持ちません。
+- `manual_crawl_frame`（`broadcast_ephemeral()`）は `type` / `timestamp` / `data` / `backend_version` で、`server_id` / `run_id` / `sequence` を持ちません。`backend_version` が無いイベントを受けると、クライアントは回線を stale とみなして以後のイベントを捨てるため、カーソルなしでも必ず付けます。
 `validateWireEvent()` は耐久イベントを要求する場合、これら以外にカーソルを要求します。ただし同関数はカーソル判定より先に `data` オブジェクトを検証するため、サーバーが送る `data` を持たない ping を `fromWire` で渡すと `invalid_data` になります（`event-stream.js:123-145`, `:450-457`）。
 
 - **シーケンス番号 (`sequence`)**: スキャン実行ごとに `_scan_sequence` が 0 から始まり、`emit()` のたびに 1 ずつ増えてイベントに載ります（`wscan/monitor.py:2482-2489`）。`scan_snapshot` は現在の `_scan_sequence` をそのまま載せるため、イベント未発生なら 0、発生済みなら最新値です。クライアントはスナップショット適用時にカーソルをその値へ合わせます（`applyScanSnapshot`, `templates/dashboard.html`）。
@@ -316,6 +316,20 @@ Vulix の UI は、当初 `templates/dashboard.html` という単一の大規模
 - **`/app` (Modern Application Shell)**:
   `templates/app.html` を返却（`wscan/monitor.py:593`）。サイドバーナビゲーションを備えた新しいモジュール型統合ダッシュボードです。
 
+旧画面でしかできない操作は、次のとおりです。
+
+- ファイルのアップロード（証明書、ペイロード、手動巡回 JSON など）と、TOTP の QR 画像の読取確認
+- 文章からの設定の自動生成
+- 設定の書き出しと読み込み
+
+旧画面を外してよいのは、次の 5 条件がすべて揃ったときです。
+
+1. 上の操作を含め、旧画面の操作が `/app` でそろい、必須 CI が通っている。
+2. Monitor とイベント受信が `dashboard.html` の iframe に依存しない。
+3. `/` を `/app` へ誘導し、ログイン成功後の行き先も `/app` にしたうえで、1 マイナー版以上前に告知している。
+4. `tests/` と `scripts/check_docs.py` が旧画面を参照しない。
+5. 旧画面だけを使う既知の運用が無いことを確認している。
+
 ### 3.3 iframe トランスポートオーナーと `VulixAppBridge`
 
 `/app` シェル上で Monitor 画面やスキャン起動を行う際、システムは `templates/dashboard.html` を破棄して再実装するのではなく、**iframe トランスポートオーナー** として安全に再利用しています。
@@ -328,6 +342,7 @@ Vulix の UI は、当初 `templates/dashboard.html` という単一の大規模
   - `unmountMonitor()`: 投影を解除。
   - `setSurface(surface)`: `'setup'` または `'monitor'` のサーフェス表示を切り替え。
   - `startScan(config)`: WebSocket 経由でスキャン開始コマンド（`{action: "start_scan", config}`）を送信。
+  - `subscribeManualCrawl(listener)` / `sendManualCrawlInput(event)`: 手動巡回の状態・遠隔ブラウザの画像の受け取りと、操作の送信。使うのは `templates/ui/manual-crawl-panel.js` です。画像はイベント履歴に無いため、表示側は `{type: "refresh"}` を送って今の画像を取り直します。
 - 状態変更時は `window.parent.postMessage({ type: 'vulix:scan-context', context }, origin)`（`dashboard.html:2956`）により親シェルへ通知され、ヘッダーの表示が同期されます。`context.progress` は最後に受け取った進捗（`current` / `total` / `unit` / `phase` / `total_known`）です。`context.status` は `scan_started` と終端の `status` イベントでも更新します。
 
 ### 3.4 レガシー DOM アダプタ (`createLegacyViewAdapter`)
