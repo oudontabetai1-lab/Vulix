@@ -529,7 +529,8 @@ def test_confirm_risk_reentry_and_stale_list_responses(ui_harness: UIHarness):
         while held_ret_saves:
             _json_route(held_ret_saves.pop(0), {"status": "ok"})
         page.wait_for_function("() => document.querySelector('#retentionStatus')?.textContent.includes('保持設定を保存しました')")
-        assert not page.locator("#saveRetentionBtn").is_disabled()
+        # ボタンは保存後の再取得が終わってから戻る
+        page.wait_for_function("() => !document.querySelector('#saveRetentionBtn').disabled")
 
         # ── Stale GET /scans & GET /schedules discarded; prune lock held during refresh & recovers on 500 ──
         scans_list = [
