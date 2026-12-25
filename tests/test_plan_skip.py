@@ -401,6 +401,16 @@ def test_a_form_taking_over_the_old_destination_does_not_release_the_chosen_one(
     assert sent == set() and reasons(engine) == {"ambiguous"}
 
 
+def test_old_content_on_another_path_does_not_release_the_chosen_destination(tmp_path):
+    delete = item("http://fixture.test/item?rid=aaa", labels="Delete")
+    now = [item("http://fixture.test/item?rid=bbb", labels="Remove"),
+           item("http://fixture.test/other", labels="Delete")]
+
+    sent, engine = resumed_sends(tmp_path, [delete], 0, now)
+
+    assert sent == set() and reasons(engine) == {"ambiguous"}
+
+
 def test_secrets_in_the_destination_are_not_kept_in_the_reference():
     form = item("http://user:dummy-pass@fixture.test/item?do=delete&access_token=dummy-token")
 

@@ -457,8 +457,9 @@ def _match_form_skips(skips, page_url: str, forms: list, form: dict, name: str) 
     """この欄に当たる保存済みの指定を ``(指定, 理由)`` で返す（純粋）。理由は 1 対 1 なら ""。
 
     送り先と中身の両方が同じものがあればそれ。無ければ、送り先か中身の片方が同じものすべて
-    （古い送り先を別のフォームが使い始めても、移った先を外さない）。それも無ければ同じ path の
-    フォーム、最後はこの欄を持つ同じ method のフォームすべて（止めたフォームへ送らないことを優先する）。
+    （古い送り先を別のフォームが使い始めても、移った先を外さない）。その中に元の path のものが
+    無ければ、元の path のフォームも加える。どれも無ければこの欄を持つ同じ method のフォームすべて
+    （止めたフォームへ送らないことを優先する）。
     """
     ref = _form_skip_ref(page_url, form, name)
     peers = [_form_skip_ref(page_url, other, name) for other in forms
@@ -471,12 +472,13 @@ def _match_form_skips(skips, page_url: str, forms: list, form: dict, name: str) 
     for saved in skips:
         if saved[0] != "form" or saved[1:3] != ref[1:3] or saved[-1] != name:
             continue
-        hit = (
-            [p for p in peers if p == saved]
-            or [p for p in peers if p[3] == saved[3] or p[4] == saved[4]]
-            or [p for p in peers if path(p[3]) == path(saved[3])]
-            or peers
-        )
+        hit = [p for p in peers if p == saved]
+        if not hit:
+            hit = [p for p in peers if p[3] == saved[3] or p[4] == saved[4]]
+            near = [p for p in peers if path(p[3]) == path(saved[3])]
+            if not any(p in near for p in hit):
+                hit += near
+            hit = hit or peers
         if ref in hit:
             reason = "ambiguous" if len(hit) > 1 else "" if hit[0] == saved else "changed"
             matches.append((saved, reason))
