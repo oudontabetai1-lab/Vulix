@@ -72,7 +72,8 @@ def test_app_summary_modules_contracts():
           VulixSummaryReader.redactDisplayUrl('https://user:pass@example.test/p?token=secret#auth=secret'),
           VulixSummaryReader.redactDisplayUrl('example.test/p?password=secret'),
           VulixSummaryReader.redactDisplayUrl('https://example.test/?next=%3Ftoken%3Dsecret'),
-          VulixSummaryReader.redactDisplayUrl('https://example.test/#next=%3Fkey%3Dsecret')
+          VulixSummaryReader.redactDisplayUrl('https://example.test/#next=%3Fkey%3Dsecret'),
+          VulixSummaryReader.redactErrorText('Failed https://user:dummy-pw@example.test/p?token=dummy-tok&ok=1 (password=dummy-p2).')
         ], report, rendered, auditText, inert: surface.innerHTML === undefined,
         ipParity, apiReads: calls.map(c => c.slice(0, 2)) }));
     })().catch(e => { console.error(e); process.exitCode = 1; });
@@ -86,6 +87,7 @@ def test_app_summary_modules_contracts():
     assert "<redacted>@example.test" in data["urls"][0] and "token=<redacted>" in data["urls"][0]
     assert data["urls"][1] == "http://example.test/p?password=<redacted>"
     assert "secret" not in data["urls"][2] and "secret" not in data["urls"][3]
+    assert "dummy-pw" not in data["urls"][4] and "dummy-tok" not in data["urls"][4] and "dummy-p2" not in data["urls"][4] and "ok=1" in data["urls"][4]
     assert "/reports/safe/report.html" in data["report"]
     assert "未取得" in data["rendered"] and "0" in data["rendered"]
     # /app 履歴も生 status（scanning）ではなく日本語ラベルと途中件数を示す。

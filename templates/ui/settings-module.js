@@ -1041,6 +1041,27 @@
     let destroyed = false;
     const inFlight = new Set();
 
+    function redactError(value) {
+      const text = value == null ? '' : String(value);
+      if (global.VulixSummaryReader && typeof global.VulixSummaryReader.redactErrorText === 'function') {
+        return global.VulixSummaryReader.redactErrorText(text);
+      }
+      return text;
+    }
+
+    function apiErrorText(res, fallback) {
+      const raw = (res && res.data && (res.data.error || res.data.message)) || (res && res.errorMessage) || fallback;
+      return redactError(raw);
+    }
+
+    function moveFocusTo(node) {
+      if (!node || node.isConnected === false || node.hidden || typeof node.focus !== 'function') return;
+      if (typeof node.setAttribute === 'function' && (node.tabIndex === undefined || node.tabIndex < 0)) {
+        node.setAttribute('tabindex', '-1');
+      }
+      node.focus();
+    }
+
     function setStatusEl(el, text, isError) {
       if (!el) return;
       el.textContent = text;
@@ -1059,14 +1080,20 @@
       return false;
     }
 
-    async function runConfirmedDelete(lockKey, btn, statusEl, title, body, run, canReenable) {
+    async function runConfirmedDelete(lockKey, btn, statusEl, title, body, run, canReenable, fallbackFocusEl) {
       if (btn.disabled || inFlight.has(lockKey)) return;
+      const focusTarget = fallbackFocusEl || statusEl;
       const ok = await confirmDestructive({
         title: title, body: body, note: 'この操作は取り消せません。',
         confirmLabel: '削除する', cancelLabel: 'やめる', danger: true, triggerEl: btn,
+        fallbackFocusEl: focusTarget,
       });
       if (destroyed) return;
       if (!ok) { setStatusEl(statusEl, '削除しませんでした', false); return; }
+      if (inFlight.has(lockKey)) {
+        setStatusEl(statusEl, '別の処理を実行中です。完了後にもう一度お試しください。', true);
+        return;
+      }
       inFlight.add(lockKey);
       btn.disabled = true;
       setStatusEl(statusEl, '削除中…', false);
@@ -1074,27 +1101,44 @@
         await run();
       } finally {
         inFlight.delete(lockKey);
-        if (!destroyed && (!canReenable || canReenable())) btn.disabled = false;
+        if (!destroyed) {
+          if (!canReenable || canReenable()) btn.disabled = false;
+          const doc = typeof document !== 'undefined' ? document : null;
+          const active = doc && doc.activeElement;
+          const focusLost = !active || active === doc.body;
+          const btnStillFocused = Boolean(active === btn);
+          const btnRemovedOrHidden = btn.hidden || btn.disabled || btn.isConnected === false;
+          if (focusLost || (btnStillFocused && btnRemovedOrHidden)) {
+            moveFocusTo(focusTarget);
+          }
+        }
       }
     }
 
-    async function loadNotifications() {
-      dom.notifyLoading.hidden = false;
-      dom.notifyError.hidden = true;
-      dom.notifyForm.hidden = true;
+    async function loadNotifications(opts) {
+      const afterAction = Boolean(opts && opts.afterAction);
+      if (!afterAction) {
+        dom.notifyLoading.hidden = false;
+        dom.notifyError.hidden = true;
+        dom.notifyForm.hidden = true;
+      }
 
       try {
         const res = await scope.get('/api/v1/settings');
-        if (scope.getActiveCount() === 0 && !res.ok && res.isAborted && res.isAborted()) return;
+        if (destroyed) return 'aborted';
+        if (scope.getActiveCount() === 0 && !res.ok && res.isAborted && res.isAborted()) return 'aborted';
 
-        dom.notifyLoading.hidden = true;
+        if (!afterAction) dom.notifyLoading.hidden = true;
         if (!res.ok || !res.data || !res.data.notifications) {
-          dom.notifyError.textContent = '通知設定を取得できません（利用不可）。';
-          dom.notifyError.hidden = false;
-          return;
+          if (!afterAction) {
+            dom.notifyError.textContent = '通知設定を取得できません（利用不可）。';
+            dom.notifyError.hidden = false;
+          }
+          return false;
         }
 
         const n = res.data.notifications;
+        dom.notifyError.hidden = true;
         dom.notifyForm.hidden = false;
         dom.webhookInput.value = '';
         dom.webhookInput.placeholder = n.webhook_set
@@ -1108,15 +1152,24 @@
         dom.notifyEnabled.checked = Boolean(n.enabled);
         dom.notifyComplete.checked = Boolean(n.notify_complete);
         dom.notifyMinSeverity.value = n.min_severity || 'high';
+        return true;
       } catch (err) {
-        dom.notifyLoading.hidden = true;
-        dom.notifyError.textContent = '通知設定を取得できません（利用不可）。';
-        dom.notifyError.hidden = false;
+        if (!destroyed && !afterAction) {
+          dom.notifyLoading.hidden = true;
+          dom.notifyError.textContent = '通知設定を取得できません（利用不可）。';
+          dom.notifyError.hidden = false;
+        }
+        return false;
       }
     }
 
+    function setNotifyActionButtonsDisabled(disabled) {
+      dom.saveSettingsBtn.disabled = disabled;
+      dom.deleteWebhookBtn.disabled = disabled;
+    }
+
     async function saveNotifications() {
-      dom.notifyStatus.textContent = '保存中…';
+      if (dom.saveSettingsBtn.disabled || inFlight.has('notify-op')) return;
       const url = dom.webhookInput.value.trim();
       const payload = {
         notifications: {
@@ -1129,71 +1182,122 @@
       if (url) {
         payload.notifications.webhook_url = url;
       }
+      inFlight.add('notify-op');
+      setNotifyActionButtonsDisabled(true);
+      setStatusEl(dom.notifyStatus, '保存中…', false);
       // 送信先を変えるときは確認してから保存する。
-      global.VulixConfirmRisk.checkSave('/api/v1/settings', payload, postNotifications,
-        () => { dom.notifyStatus.textContent = '保存しませんでした'; });
+      const started = global.VulixConfirmRisk.checkSave('/api/v1/settings', payload,
+        (confirmedPayload) => postNotifications(confirmedPayload, undefined, true),
+        () => {
+          inFlight.delete('notify-op');
+          if (!destroyed) {
+            setNotifyActionButtonsDisabled(false);
+            setStatusEl(dom.notifyStatus, '保存しませんでした', false);
+          }
+        });
+      if (started === false) {
+        inFlight.delete('notify-op');
+        if (!destroyed) {
+          setNotifyActionButtonsDisabled(false);
+          setStatusEl(dom.notifyStatus, '別の確認を処理中です。完了後にもう一度お試しください。', true);
+        }
+      }
     }
 
     function deleteWebhook() {
+      if (dom.deleteWebhookBtn.disabled || inFlight.has('notify-op')) return;
       return runConfirmedDelete(
-        'webhook-delete', dom.deleteWebhookBtn, dom.notifyStatus,
+        'notify-op', dom.deleteWebhookBtn, dom.notifyStatus,
         '保存した Webhook URL を削除しますか？', '保存済みの通知先 Webhook URL を削除します。',
-        () => postNotifications({ notifications: { webhook_url: '' } }, '保存した Webhook URL を削除しました')
+        () => {
+          dom.saveSettingsBtn.disabled = true;
+          return postNotifications({ notifications: { webhook_url: '' } }, '保存した Webhook URL を削除しました', false)
+            .finally(() => { if (!destroyed) dom.saveSettingsBtn.disabled = false; });
+        },
+        () => !dom.deleteWebhookBtn.hidden,
+        dom.notifyStatus
       );
     }
 
-    async function postNotifications(payload, done) {
+    async function postNotifications(payload, done, manageLock) {
+      if (destroyed) {
+        if (manageLock) inFlight.delete('notify-op');
+        return;
+      }
       try {
         const res = await scope.post('/api/v1/settings', payload);
         if (destroyed) return;
         if (!res || !res.ok) {
-          const err = (res && res.data && res.data.error) || (res && res.errorMessage) || '保存に失敗しました';
-          setStatusEl(dom.notifyStatus, err, true);
+          setStatusEl(dom.notifyStatus, apiErrorText(res, '保存に失敗しました'), true);
           return;
         }
 
         dom.webhookInput.value = '';
-        setStatusEl(dom.notifyStatus, typeof done === 'string' ? done : '通知設定を保存しました', false);
-        await loadNotifications();
+        const okMsg = typeof done === 'string' ? done : '通知設定を保存しました';
+        setStatusEl(dom.notifyStatus, okMsg, false);
+        const reloaded = await loadNotifications({ afterAction: true });
+        if (destroyed) return;
+        if (reloaded === false) {
+          setStatusEl(dom.notifyStatus, `${okMsg}。設定の再取得に失敗しました（表示は古い状態です。画面を再読み込みしてください）。`, true);
+        }
       } catch (err) {
         if (!destroyed) setStatusEl(dom.notifyStatus, '保存に失敗しました', true);
+      } finally {
+        if (manageLock) {
+          inFlight.delete('notify-op');
+          if (!destroyed) setNotifyActionButtonsDisabled(false);
+        }
       }
     }
 
     async function testNotifications() {
-      dom.notifyStatus.textContent = 'テスト送信中…';
+      setStatusEl(dom.notifyStatus, 'テスト送信中…', false);
       try {
         const res = await scope.post('/api/v1/settings/test');
-        if (!res.ok) {
-          const err = (res.data && res.data.error) || res.errorMessage || 'テスト送信に失敗しました';
-          dom.notifyStatus.textContent = err;
+        if (destroyed) return;
+        if (!res || !res.ok) {
+          setStatusEl(dom.notifyStatus, apiErrorText(res, 'テスト送信に失敗しました'), true);
           return;
         }
-        dom.notifyStatus.textContent = 'テスト通知を送信しました';
+        setStatusEl(dom.notifyStatus, 'テスト通知を送信しました', false);
       } catch (err) {
-        dom.notifyStatus.textContent = 'テスト送信に失敗しました';
+        if (!destroyed) setStatusEl(dom.notifyStatus, 'テスト送信に失敗しました', true);
       }
     }
 
     let oobDirty = false;
 
-    async function loadOobSettings() {
-      dom.oobLoading.hidden = false;
-      dom.oobError.hidden = true;
-      dom.oobForm.hidden = true;
+    function setOobActionButtonsDisabled(disabled) {
+      const readOnly = !dom.oobEnvNotice.hidden;
+      dom.saveOobBtn.disabled = disabled || readOnly;
+      dom.clearOobBtn.disabled = disabled || readOnly;
+      dom.testOobBtn.disabled = disabled;
+    }
+
+    async function loadOobSettings(opts) {
+      const afterAction = Boolean(opts && opts.afterAction);
+      if (!afterAction) {
+        dom.oobLoading.hidden = false;
+        dom.oobError.hidden = true;
+        dom.oobForm.hidden = true;
+      }
 
       try {
         const res = await scope.get('/api/v1/settings/oob');
-        if (scope.getActiveCount() === 0 && !res.ok && res.isAborted && res.isAborted()) return;
+        if (destroyed) return 'aborted';
+        if (scope.getActiveCount() === 0 && !res.ok && res.isAborted && res.isAborted()) return 'aborted';
 
-        dom.oobLoading.hidden = true;
+        if (!afterAction) dom.oobLoading.hidden = true;
         if (!res.ok || !res.data) {
-          dom.oobError.textContent = 'OOB 設定を取得できません（利用不可）。';
-          dom.oobError.hidden = false;
-          return;
+          if (!afterAction) {
+            dom.oobError.textContent = 'OOB 設定を取得できません（利用不可）。';
+            dom.oobError.hidden = false;
+          }
+          return false;
         }
 
         const data = res.data;
+        dom.oobError.hidden = true;
         dom.oobForm.hidden = false;
         const isEnv = data.source === 'environment';
 
@@ -1229,16 +1333,22 @@
         ].forEach(function (el) {
           el.disabled = isEnv;
         });
+        return true;
       } catch (err) {
-        dom.oobLoading.hidden = true;
-        dom.oobError.textContent = 'OOB 設定を取得できません（利用不可）。';
-        dom.oobError.hidden = false;
+        if (!destroyed && !afterAction) {
+          dom.oobLoading.hidden = true;
+          dom.oobError.textContent = 'OOB 設定を取得できません（利用不可）。';
+          dom.oobError.hidden = false;
+        }
+        return false;
       }
     }
 
     async function saveOobSettings() {
-      if (dom.saveOobBtn.disabled) return;
-      dom.oobStatus.textContent = '保存中…';
+      if (dom.saveOobBtn.disabled || inFlight.has('oob-op')) return;
+      inFlight.add('oob-op');
+      setOobActionButtonsDisabled(true);
+      setStatusEl(dom.oobStatus, '保存中…', false);
       const payload = {
         protocol: dom.oobProtocol.value || 'imap',
         host: dom.oobHost.value.trim(),
@@ -1256,65 +1366,82 @@
 
       try {
         const res = await scope.post('/api/v1/settings/oob', payload);
+        if (destroyed) return;
         if (!res || !res.ok) {
-          const err = (res && res.data && res.data.error) || (res && res.errorMessage) || '保存に失敗しました';
-          setStatusEl(dom.oobStatus, err, true);
+          setStatusEl(dom.oobStatus, apiErrorText(res, '保存に失敗しました'), true);
           return;
         }
         dom.oobPassword.value = '';
         setStatusEl(dom.oobStatus, 'OOB 設定を保存しました', false);
-        await loadOobSettings();
+        const reloaded = await loadOobSettings({ afterAction: true });
+        if (destroyed) return;
+        if (reloaded === false) {
+          setStatusEl(dom.oobStatus, 'OOB 設定を保存しました。設定の再取得に失敗しました（表示は古い状態です。画面を再読み込みしてください）。', true);
+        }
       } catch (err) {
         if (!destroyed) setStatusEl(dom.oobStatus, '保存に失敗しました', true);
+      } finally {
+        inFlight.delete('oob-op');
+        if (!destroyed) setOobActionButtonsDisabled(false);
       }
     }
 
     function clearOobSettings() {
+      if (dom.clearOobBtn.disabled || inFlight.has('oob-op')) return;
       return runConfirmedDelete(
-        'oob-delete', dom.clearOobBtn, dom.oobStatus,
+        'oob-op', dom.clearOobBtn, dom.oobStatus,
         'OOB メール設定を削除しますか？', '保存済みの OOB メール接続設定（パスワードを含む）を削除します。',
         async () => {
+          setOobActionButtonsDisabled(true);
           try {
             const res = await scope.delete('/api/v1/settings/oob');
             if (destroyed) return;
             if (!res || !res.ok) {
-              setStatusEl(dom.oobStatus, (res && res.data && res.data.error) || (res && res.errorMessage) || '削除に失敗しました', true);
+              setStatusEl(dom.oobStatus, apiErrorText(res, '削除に失敗しました'), true);
               return;
             }
             dom.oobPassword.value = '';
             setStatusEl(dom.oobStatus, 'OOB 設定を削除しました', false);
-            await loadOobSettings();
+            const reloaded = await loadOobSettings({ afterAction: true });
+            if (destroyed) return;
+            if (reloaded === false) {
+              setStatusEl(dom.oobStatus, 'OOB 設定を削除しました。設定の再取得に失敗しました（表示は古い状態です。画面を再読み込みしてください）。', true);
+            }
           } catch (_) {
             if (!destroyed) setStatusEl(dom.oobStatus, '削除に失敗しました', true);
+          } finally {
+            if (!destroyed) setOobActionButtonsDisabled(false);
           }
         },
-        () => dom.oobEnvNotice.hidden
+        () => dom.oobEnvNotice.hidden,
+        dom.oobStatus
       );
     }
 
     async function testOobSettings() {
       if (oobDirty) {
-        dom.oobStatus.textContent = '未保存の変更があります。先に設定を保存してください。';
+        setStatusEl(dom.oobStatus, '未保存の変更があります。先に設定を保存してください。', false);
         return;
       }
-      dom.oobStatus.textContent = '接続テスト中…';
+      setStatusEl(dom.oobStatus, '接続テスト中…', false);
 
       try {
         const res = await scope.post('/api/v1/settings/oob/test', {});
-        if (!res.ok || !res.data) {
-          const err = (res.data && res.data.message) || (res.data && res.data.error) || res.errorMessage || '接続テストに失敗しました';
-          dom.oobStatus.textContent = '✗ 失敗: ' + err;
+        if (destroyed) return;
+        if (!res || !res.ok || !res.data) {
+          const err = apiErrorText(res, '接続テストに失敗しました');
+          setStatusEl(dom.oobStatus, '✗ 失敗: ' + err, true);
           return;
         }
         const data = res.data;
         if (data.ok) {
-          dom.oobStatus.textContent = '✓ 成功: ' + (data.message || '接続と認証に成功しました。');
+          setStatusEl(dom.oobStatus, '✓ 成功: ' + redactError(data.message || '接続と認証に成功しました。'), false);
         } else {
           const kind = data.error_kind || data.stage || 'error';
-          dom.oobStatus.textContent = `✗ 失敗 [${kind}]: ${data.message || '接続できませんでした。'}`;
+          setStatusEl(dom.oobStatus, `✗ 失敗 [${kind}]: ${redactError(data.message || '接続できませんでした。')}`, true);
         }
       } catch (err) {
-        dom.oobStatus.textContent = '接続テストに失敗しました';
+        if (!destroyed) setStatusEl(dom.oobStatus, '接続テストに失敗しました', true);
       }
     }
 
@@ -1367,22 +1494,29 @@
       }
     }
 
-    async function loadRetentionSettings() {
-      dom.retentionLoading.hidden = false;
-      dom.retentionError.hidden = true;
-      dom.retentionForm.hidden = true;
+    async function loadRetentionSettings(opts) {
+      const afterAction = Boolean(opts && opts.afterAction);
+      if (!afterAction) {
+        dom.retentionLoading.hidden = false;
+        dom.retentionError.hidden = true;
+        dom.retentionForm.hidden = true;
+      }
       try {
         const res = await scope.get('/api/v1/settings/retention');
-        if (scope.getActiveCount() === 0 && res && !res.ok && res.isAborted && res.isAborted()) return;
-        dom.retentionLoading.hidden = true;
+        if (destroyed) return 'aborted';
+        if (scope.getActiveCount() === 0 && res && !res.ok && res.isAborted && res.isAborted()) return 'aborted';
+        if (!afterAction) dom.retentionLoading.hidden = true;
         if (!res || !res.ok || !res.data || !res.data.retention) {
-          dom.retentionError.textContent = '保持ポリシー設定を取得できません（利用不可）。';
-          dom.retentionError.hidden = false;
-          return;
+          if (!afterAction) {
+            dom.retentionError.textContent = '保持ポリシー設定を取得できません（利用不可）。';
+            dom.retentionError.hidden = false;
+          }
+          return false;
         }
         const r = res.data.retention;
         const envLocked = Array.isArray(res.data.env_locked) ? res.data.env_locked : [];
         const isLocked = envLocked.length > 0;
+        dom.retentionError.hidden = true;
         dom.retentionForm.hidden = false;
         dom.retentionEnvNotice.hidden = !isLocked;
         dom.retentionEnvNotice.textContent = isLocked
@@ -1403,10 +1537,14 @@
         ].forEach(function (el) {
           el.disabled = isLocked;
         });
+        return true;
       } catch (_) {
-        dom.retentionLoading.hidden = true;
-        dom.retentionError.textContent = '保持ポリシー設定を取得できません（利用不可）。';
-        dom.retentionError.hidden = false;
+        if (!destroyed && !afterAction) {
+          dom.retentionLoading.hidden = true;
+          dom.retentionError.textContent = '保持ポリシー設定を取得できません（利用不可）。';
+          dom.retentionError.hidden = false;
+        }
+        return false;
       }
     }
 
@@ -1425,25 +1563,41 @@
         },
       };
       // 上限を減らすと古い結果が消えるので、確認してから保存する。
-      global.VulixConfirmRisk.checkSave('/api/v1/settings/retention', payload, postRetention,
+      const started = global.VulixConfirmRisk.checkSave('/api/v1/settings/retention', payload, postRetention,
         () => {
           inFlight.delete('retention-save');
-          if (!destroyed && dom.retentionEnvNotice.hidden) dom.saveRetentionBtn.disabled = false;
-          setStatusEl(dom.retentionStatus, '保存しませんでした', false);
+          if (!destroyed) {
+            if (dom.retentionEnvNotice.hidden) dom.saveRetentionBtn.disabled = false;
+            setStatusEl(dom.retentionStatus, '保存しませんでした', false);
+          }
         });
+      if (started === false) {
+        inFlight.delete('retention-save');
+        if (!destroyed) {
+          if (dom.retentionEnvNotice.hidden) dom.saveRetentionBtn.disabled = false;
+          setStatusEl(dom.retentionStatus, '別の確認を処理中です。完了後にもう一度お試しください。', true);
+        }
+      }
     }
 
     async function postRetention(payload) {
+      if (destroyed) {
+        inFlight.delete('retention-save');
+        return;
+      }
       try {
         const res = await scope.post('/api/v1/settings/retention', payload);
         if (destroyed) return;
         if (!res || !res.ok) {
-          const err = (res && res.data && res.data.error) || (res && res.errorMessage) || '保存に失敗しました';
-          setStatusEl(dom.retentionStatus, err, true);
+          setStatusEl(dom.retentionStatus, apiErrorText(res, '保存に失敗しました'), true);
           return;
         }
         setStatusEl(dom.retentionStatus, '保持設定を保存しました', false);
-        await loadRetentionSettings();
+        const reloaded = await loadRetentionSettings({ afterAction: true });
+        if (destroyed) return;
+        if (reloaded === false) {
+          setStatusEl(dom.retentionStatus, '保持設定を保存しました。設定の再取得に失敗しました（表示は古い状態です。画面を再読み込みしてください）。', true);
+        }
       } catch (_) {
         if (!destroyed) setStatusEl(dom.retentionStatus, '保存に失敗しました', true);
       } finally {
@@ -1454,10 +1608,24 @@
 
     const MAIL_URL = '/api/v1/settings/mfa-email';
 
-    async function loadMailSettings() {
+    function setMailButtonsDisabled(disabled) {
+      dom.saveMailBtn.disabled = disabled;
+      dom.testMailBtn.disabled = disabled;
+      dom.deleteMailBtn.disabled = disabled;
+    }
+
+    async function loadMailSettings(opts) {
+      const afterAction = Boolean(opts && opts.afterAction);
       try {
         const res = await scope.get(MAIL_URL);
-        if (!res || !res.ok || !res.data) return;
+        if (destroyed) return 'aborted';
+        if (res && !res.ok && res.isAborted && res.isAborted()) return 'aborted';
+        if (!res || !res.ok || !res.data) {
+          if (!afterAction) {
+            setStatusEl(dom.mailStatus, 'MFA メール設定を取得できません（利用不可）。', true);
+          }
+          return false;
+        }
         const data = res.data;
         ['address', 'host', 'port', 'user'].forEach(function (name) {
           dom.mailInputs[name].value = data[name] || '';
@@ -1469,42 +1637,62 @@
           .map(([name, source]) => `${name}（${source === 'env' ? '環境変数' : '設定ファイル'}）`);
         dom.mailNote.textContent = '保存値は、検査の画面・設定ファイル・環境変数に指定が無い項目にだけ使います。保存したパスワードを使う検査では、検査の画面で指定した項目以外はすべて保存値を使います。受け取ったコードは、その検査で指定したログイン先へ入力されます。パスワードはこのサーバーに平文（所有者だけが読める権限）で保存します。'
           + (sources.length ? ` 現在優先されている指定: ${sources.join(', ')}` : '');
+        return true;
       } catch (_) {
-        dom.mailStatus.textContent = 'MFA メール設定を取得できません（利用不可）。';
+        if (!destroyed && !afterAction) {
+          setStatusEl(dom.mailStatus, 'MFA メール設定を取得できません（利用不可）。', true);
+        }
+        return false;
       }
     }
 
     async function mailRequest(send, done, clearSecret) {
       if (inFlight.has('mail-op')) return;
       inFlight.add('mail-op');
+      setMailButtonsDisabled(true);
       setStatusEl(dom.mailStatus, '処理中…', false);
       try {
         const res = await send();
         if (destroyed) return;
         const data = (res && res.data) || {};
         if (!res || !res.ok || data.ok === false) {
-          setStatusEl(dom.mailStatus, data.error || data.message || (res && res.errorMessage) || '失敗しました', true);
+          setStatusEl(dom.mailStatus, apiErrorText(res, '失敗しました'), true);
           return;
         }
         if (clearSecret) dom.mailInputs.password.value = '';
         setStatusEl(dom.mailStatus, done, false);
-        await loadMailSettings();
+        const reloaded = await loadMailSettings({ afterAction: true });
+        if (destroyed) return;
+        if (reloaded === false) {
+          setStatusEl(dom.mailStatus, `${done}。設定の再取得に失敗しました（表示は古い状態です。画面を再読み込みしてください）。`, true);
+        }
       } catch (_) {
         if (!destroyed) setStatusEl(dom.mailStatus, '失敗しました', true);
       } finally {
         inFlight.delete('mail-op');
+        if (!destroyed) setMailButtonsDisabled(false);
       }
     }
 
     function deleteMailSettings() {
+      if (dom.deleteMailBtn.disabled || inFlight.has('mail-op')) return;
       return runConfirmedDelete(
         'mail-delete', dom.deleteMailBtn, dom.mailStatus,
         'MFA メール設定を削除しますか？', '保存済みの MFA メール接続設定（パスワードを含む）を削除します。',
-        () => mailRequest(() => scope.delete(MAIL_URL), '削除しました', true)
+        async () => {
+          if (inFlight.has('mail-op')) {
+            setStatusEl(dom.mailStatus, '別の処理を実行中です。完了後にもう一度お試しください。', true);
+            return;
+          }
+          await mailRequest(() => scope.delete(MAIL_URL), '削除しました', true);
+        },
+        null,
+        dom.mailStatus
       );
     }
 
     function saveMailSettings() {
+      if (dom.saveMailBtn.disabled || inFlight.has('mail-op')) return;
       const body = { ssl: Boolean(dom.mailInputs.ssl.checked) };
       ['address', 'host', 'port', 'user', 'password'].forEach(function (name) {
         body[name] = dom.mailInputs[name].value;
@@ -1518,9 +1706,10 @@
     async function loadServerSettings() {
       try {
         const res = await scope.get(SERVER_URL);
+        if (destroyed) return;
         if (!res || !res.ok || !res.data || !Array.isArray(res.data.settings)) {
           if (!(res && res.isAborted && res.isAborted())) {
-            dom.serverStatus.textContent = (res && res.data && res.data.error) || 'サーバー設定を取得できません（利用不可）。';
+            setStatusEl(dom.serverStatus, apiErrorText(res, 'サーバー設定を取得できません（利用不可）。'), true);
           }
           return;
         }
@@ -1546,18 +1735,19 @@
         });
         dom.saveServerBtn.disabled = false;
       } catch (_) {
-        dom.serverStatus.textContent = 'サーバー設定を取得できません（利用不可）。';
+        if (!destroyed) setStatusEl(dom.serverStatus, 'サーバー設定を取得できません（利用不可）。', true);
       }
     }
 
     // 保存と削除の応答を表示し、成功したら読み直す。
     async function finishServerChange(res, done) {
+      if (destroyed) return;
       if (!res || !res.ok) {
-        dom.serverStatus.textContent = (res && res.data && res.data.error) || '保存に失敗しました';
+        setStatusEl(dom.serverStatus, apiErrorText(res, '保存に失敗しました'), true);
         return;
       }
       await loadServerSettings();
-      dom.serverStatus.textContent = done;
+      if (!destroyed) setStatusEl(dom.serverStatus, done, false);
     }
 
     function saveServerSettings() {
@@ -1566,26 +1756,33 @@
         if (field.changed()) values[field.key] = field.read();
       });
       if (!Object.keys(values).length) {
-        dom.serverStatus.textContent = '変更はありません';
+        setStatusEl(dom.serverStatus, '変更はありません', false);
         return;
       }
       postServerSettings(values);
     }
 
     function postServerSettings(values) {
-      dom.serverStatus.textContent = '保存中…';
-      global.VulixConfirmRisk.checkSave(SERVER_URL, { values: values },
-        async (payload) => finishServerChange(await scope.post(SERVER_URL, payload), '保存しました'),
-        () => { dom.serverStatus.textContent = '保存しませんでした'; });
+      setStatusEl(dom.serverStatus, '保存中…', false);
+      const started = global.VulixConfirmRisk.checkSave(SERVER_URL, { values: values },
+        async (payload) => {
+          if (destroyed) return;
+          await finishServerChange(await scope.post(SERVER_URL, payload), '保存しました');
+        },
+        () => { if (!destroyed) setStatusEl(dom.serverStatus, '保存しませんでした', false); });
+      if (started === false) {
+        setStatusEl(dom.serverStatus, '別の確認を処理中です。完了後にもう一度お試しください。', true);
+      }
     }
 
     async function deleteServerSetting(key) {
       const url = `${SERVER_URL}/${encodeURIComponent(key)}`;
       const checked = await scope.delete(`${url}?check=true`);
+      if (destroyed) return undefined;
       if (!checked || !checked.ok) return finishServerChange(checked, '');
       const confirmed = global.VulixConfirmRisk.ask(checked.data.warnings, checked.data.notices);
       if (!confirmed) {
-        dom.serverStatus.textContent = '削除しませんでした';
+        setStatusEl(dom.serverStatus, '削除しませんでした', false);
         return undefined;
       }
       const query = confirmed.map((k) => `confirm=${encodeURIComponent(k)}`).join('&');

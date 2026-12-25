@@ -39,20 +39,40 @@
     setAttr(node, 'role', kind === 'error' ? 'alert' : 'status');
     node.textContent = msg;
   };
+  const redactError = (value) => {
+    const text = value == null ? '' : String(value);
+    if (global.VulixSummaryReader && typeof global.VulixSummaryReader.redactErrorText === 'function') {
+      return global.VulixSummaryReader.redactErrorText(text);
+    }
+    return text;
+  };
+  const moveFocusTo = (primary, fallback) => {
+    const target = (primary && primary.isConnected !== false && !primary.hidden && typeof primary.focus === 'function')
+      ? primary
+      : ((fallback && fallback.isConnected !== false && !fallback.hidden && typeof fallback.focus === 'function') ? fallback : null);
+    if (!target) return;
+    if (typeof target.setAttribute === 'function' && (target.tabIndex === undefined || target.tabIndex < 0)) {
+      setAttr(target, 'tabindex', '-1');
+    }
+    target.focus();
+  };
+  const getActiveAssessmentId = () => (global.VulixWorkspace && typeof global.VulixWorkspace.getActiveAssessmentId === 'function')
+    ? global.VulixWorkspace.getActiveAssessmentId()
+    : 'default';
   const apiErrorMessage = (res, fallback) => {
     if (!res) return fallback;
     if (res.status === 401 || (typeof res.isUnauthorized === 'function' && res.isUnauthorized())) {
       return '認証が必要です (HTTP 401)。再ログインしてからお試しください。';
     }
     if (res.data && typeof res.data.error === 'string' && res.data.error.trim()) {
-      return res.data.error.trim();
+      return redactError(res.data.error.trim());
     }
     if (res.kind === 'network_error') {
       return 'サーバーと通信できませんでした。接続を確認して再試行してください。';
     }
     if (res.status === 409) return '実行中のため操作できませんでした (HTTP 409)。';
     if (res.status === 404) return '対象が見つかりませんでした (HTTP 404)。';
-    return res.errorMessage || fallback;
+    return redactError(res.errorMessage || fallback);
   };
   const confirmAction = async (options) => {
     if (global.VulixConfirmDialog && typeof global.VulixConfirmDialog.confirm === 'function') {
@@ -112,6 +132,21 @@
     let generation = 0;
     let diffSeq = 0;
     let activeDiffClose = null;
+    let mountCleanups = [];
+    const runMountCleanups = () => {
+      const fns = mountCleanups;
+      mountCleanups = [];
+      fns.forEach((fn) => { try { fn(); } catch (_) {} });
+    };
+    const onAssessmentChange = (fn) => {
+      if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+      const sel = document.getElementById('wsAssessmentSelect');
+      if (!sel || typeof sel.addEventListener !== 'function') return;
+      sel.addEventListener('change', fn);
+      mountCleanups.push(() => {
+        if (typeof sel.removeEventListener === 'function') sel.removeEventListener('change', fn);
+      });
+    };
     const closeActiveDiff = (restoreFocus) => {
       const fn = activeDiffClose;
       activeDiffClose = null;
@@ -129,7 +164,7 @@
         global.VulixContextHelp.attachContextHelp(root, { locale });
       }
     };
-    const show = (title) => { closeDialogs(); hideOthers(); clearMessage(); surfaceEl.hidden = false; surfaceEl.replaceChildren(); titleEl.textContent = title; contextEl.textContent = ''; };
+    const show = (title) => { runMountCleanups(); closeDialogs(); hideOthers(); clearMessage(); surfaceEl.hidden = false; surfaceEl.replaceChildren(); titleEl.textContent = title; contextEl.textContent = ''; };
     async function runGuardedAction(cfg) {
       const { lockKey, inFlight, btn, busyText, idleText, statusEl, loadingText, myGen, fallbackError, exec, onSuccess } = cfg;
       if ((inFlight && inFlight.has(lockKey)) || (btn && btn.disabled)) return;
@@ -137,28 +172,47 @@
         const ok = await confirmAction(cfg.confirm);
         if (!ok || (myGen !== undefined && myGen !== generation)) return;
       }
+      if (inFlight && inFlight.has(lockKey)) return;
       if (inFlight) inFlight.add(lockKey);
       if (btn) { btn.disabled = true; if (busyText) btn.textContent = busyText; }
       setStatus(statusEl, 'loading', loadingText);
-      let res;
+      let succeeded = false;
       try {
-        res = await exec();
-      } catch (_) {
-        res = { ok: false, kind: 'network_error', status: 0, data: null };
+        let res;
+        try {
+          res = await exec();
+        } catch (_) {
+          res = { ok: false, kind: 'network_error', status: 0, data: null };
+        }
+        if (myGen !== undefined && myGen !== generation) return;
+        if (!res || !res.ok) {
+          setStatus(statusEl, 'error', apiErrorMessage(res, fallbackError));
+          return;
+        }
+        succeeded = true;
+        await onSuccess(res);
       } finally {
         if (inFlight) inFlight.delete(lockKey);
-      }
-      if (myGen !== undefined && myGen !== generation) return;
-      if (!res || !res.ok) {
         if (btn) { btn.disabled = false; if (idleText) btn.textContent = idleText; }
-        setStatus(statusEl, 'error', apiErrorMessage(res, fallbackError));
-        return;
+        if (myGen === undefined || myGen === generation) {
+          const doc = typeof document !== 'undefined' ? document : null;
+          const active = doc && doc.activeElement;
+          const focusLost = !active || active === doc.body;
+          const btnStillFocused = Boolean(btn && active === btn);
+          const btnFocusable = Boolean(btn && btn.isConnected !== false && !btn.disabled && !btn.hidden && typeof btn.focus === 'function');
+          if (succeeded) {
+            if (cfg.afterFocusEl && (focusLost || (btnStillFocused && (!btnFocusable || cfg.alwaysMoveFocus)))) {
+              moveFocusTo(cfg.afterFocusEl, cfg.fallbackFocusEl);
+            }
+          } else if (focusLost) {
+            if (btnFocusable) btn.focus();
+            else if (cfg.afterFocusEl || cfg.fallbackFocusEl) moveFocusTo(cfg.afterFocusEl, cfg.fallbackFocusEl);
+          }
+        }
       }
-      if (btn && cfg.restoreOnSuccess) { btn.disabled = false; if (idleText) btn.textContent = idleText; }
-      await onSuccess(res);
     }
     function addScanRows(tableBody, scans, opts = {}) {
-      const { myGen, statusEl, onDeleted, inFlight } = opts;
+      const { myGen, statusEl, onDeleted, inFlight, afterFocusEl, fallbackFocusEl } = opts;
       if (!scans || !scans.length) { const row = el('tr'); const td = el('td', scans ? 'スキャン履歴はまだありません。' : 'スキャン履歴を取得できません。'); td.colSpan = 5; row.append(td); tableBody.append(row); return; }
       for (const scan of scans) {
         if (!scan || typeof scan !== 'object') continue;
@@ -218,11 +272,21 @@
                 ],
                 note: 'この操作は取り消せません。',
                 confirmLabel: '削除する', cancelLabel: 'やめる', danger: true, triggerEl: delBtn,
+                fallbackFocusEl: fallbackFocusEl || afterFocusEl || statusEl,
               },
+              afterFocusEl: afterFocusEl || statusEl,
+              fallbackFocusEl: fallbackFocusEl || statusEl,
+              alwaysMoveFocus: true,
               exec: () => api.delete(`/api/v1/scans/${encodeURIComponent(id)}`),
               onSuccess: async () => {
-                setStatus(statusEl, 'success', `スキャン ${id} の成果物を削除しました。`);
-                if (typeof onDeleted === 'function') await onDeleted();
+                const okMsg = `スキャン ${id} の成果物を削除しました。`;
+                setStatus(statusEl, 'success', okMsg);
+                if (typeof onDeleted === 'function') {
+                  const refreshed = await onDeleted();
+                  if (refreshed === false && (myGen === undefined || myGen === generation)) {
+                    setStatus(statusEl, 'error', `${okMsg} 一覧を更新できませんでした（表示は古い状態です。「更新」で再取得してください）。`);
+                  }
+                }
               },
             });
           });
@@ -340,12 +404,14 @@
         let msg = '差分の取得に失敗しました。';
         if (result && result.status === 404) {
           msg = (result.data && typeof result.data.error === 'string' && result.data.error)
-            ? result.data.error
+            ? redactError(result.data.error)
             : '比較対象（同一対象の前回スキャン）が見つかりません。';
         } else if (result && result.status === 401) {
           msg = '認証が必要です。ログインしてから再度お試しください。';
+        } else if (result && result.data && typeof result.data.error === 'string' && result.data.error) {
+          msg = redactError(result.data.error);
         } else if (result && result.errorMessage) {
-          msg = String(result.errorMessage);
+          msg = redactError(result.errorMessage);
         }
         errBox.append(el('p', msg));
         body.append(errBox);
@@ -404,10 +470,16 @@
       id: 'portal', title: 'ポータル', route: '#/portal',
       async mount() {
         const current = ++generation; show('ポータル');
+        const mountAssessment = getActiveAssessmentId();
         const inFlight = new Set();
+        let scansSeq = 0;
+        let schedulesSeq = 0;
+        let hasLoadedScans = false;
+        let hasLoadedSchedules = false;
+        onAssessmentChange(() => { scansSeq += 1; schedulesSeq += 1; });
         const summary = el('div'); summary.className = 'findings-container'; surfaceEl.append(summary);
         const status = await reader.status();
-        if (current !== generation) return;
+        if (current !== generation || getActiveAssessmentId() !== mountAssessment) return;
         const statusCard = el('section', undefined, 'findings-detail-pane');
         const statusHeading = el('h2');
         const statusHeadingLabel = el('span', '現在のスキャン');
@@ -430,6 +502,9 @@
         historyCard.append(historyHeading);
         const storageRow = el('div', undefined, 'history-row-actions');
         const storage = el('p', 'ストレージ情報を取得できません。');
+        const historyStatus = el('div', '', 'ui-status');
+        historyStatus.hidden = true;
+        setAttr(historyStatus, 'data-testid', 'portal-history-status');
         const prune = button('整理', () => runGuardedAction({
           lockKey: 'prune', inFlight, btn: prune, busyText: '整理中…', idleText: '整理', restoreOnSuccess: true,
           statusEl: historyStatus, loadingText: '古いスキャンを整理中…', myGen: current,
@@ -439,21 +514,25 @@
             body: '保持ポリシーを超過した古いスキャンの成果物を削除します（実行中のスキャンは保護されます）。',
             note: 'この操作は取り消せません。',
             confirmLabel: '整理を実行', cancelLabel: 'やめる', danger: true, triggerEl: prune,
+            fallbackFocusEl: historyHeading,
           },
+          afterFocusEl: historyStatus,
+          fallbackFocusEl: historyHeading,
           exec: () => api.post('/api/v1/scans/prune', {}),
           onSuccess: async (res) => {
             const count = res.data && typeof res.data.pruned_count === 'number' ? res.data.pruned_count : 0;
-            setStatus(historyStatus, 'success', count > 0 ? `保持ポリシーに従って ${count} 件を削除しました。` : '削除対象はありませんでした（0 件）。');
-            await refreshScans();
+            const okMsg = count > 0 ? `保持ポリシーに従って ${count} 件を削除しました。` : '削除対象はありませんでした（0 件）。';
+            setStatus(historyStatus, 'success', okMsg);
+            const refreshed = await refreshScans();
+            if (refreshed === false && current === generation) {
+              setStatus(historyStatus, 'error', `${okMsg} 一覧を更新できませんでした（表示は古い状態です。「更新」で再取得してください）。`);
+            }
           },
         }));
         setAttr(prune, 'aria-label', '保持ポリシーに従って古いスキャンを整理');
         prune.hidden = true;
         storageRow.append(storage, prune);
         historyCard.append(storageRow);
-        const historyStatus = el('div', '', 'ui-status');
-        historyStatus.hidden = true;
-        setAttr(historyStatus, 'data-testid', 'portal-history-status');
         historyCard.append(historyStatus);
         const tableWrap = el('div', undefined, 'summary-table-wrap');
         const table = el('table'); const head = el('thead'); const hr = el('tr');
@@ -474,9 +553,7 @@
         attachHelp(surfaceEl);
 
         const applyScansData = (data) => {
-          const activeAssessment = (global.VulixWorkspace && typeof global.VulixWorkspace.getActiveAssessmentId === 'function')
-            ? global.VulixWorkspace.getActiveAssessmentId()
-            : 'default';
+          const activeAssessment = getActiveAssessmentId();
           if (activeAssessment !== 'default' && status && status.scan_id) {
             const allowedIds = new Set((data && Array.isArray(data.scans) ? data.scans : []).map((s) => s && s.id));
             if (!allowedIds.has(status.scan_id)) {
@@ -490,18 +567,42 @@
           const st = data && data.storage;
           prune.hidden = !(st && (st.retention_days || st.retention_max_scans || st.retention_max_bytes));
           body.replaceChildren();
-          addScanRows(body, data && data.scans, { myGen: current, statusEl: historyStatus, onDeleted: refreshScans, inFlight });
+          addScanRows(body, data && data.scans, {
+            myGen: current, statusEl: historyStatus, onDeleted: refreshScans, inFlight,
+            afterFocusEl: historyStatus, fallbackFocusEl: historyHeading,
+          });
         };
         const refreshScans = async () => {
-          const fresh = await reader.scans();
-          if (current !== generation) return;
+          const mySeq = ++scansSeq;
+          const myAssessment = getActiveAssessmentId();
+          let fresh = null;
+          try {
+            fresh = await reader.scans();
+          } catch (_) {
+            fresh = null;
+          }
+          if (current !== generation || mySeq !== scansSeq || getActiveAssessmentId() !== myAssessment) return 'stale';
+          if (!fresh) {
+            if (!hasLoadedScans) {
+              applyScansData(null);
+            } else {
+              setAttr(table, 'data-stale', 'true');
+              storage.textContent = '使用量 —（一覧の再取得に失敗・古い状態）';
+            }
+            return false;
+          }
+          hasLoadedScans = true;
+          if (typeof table.removeAttribute === 'function') table.removeAttribute('data-stale');
           applyScansData(fresh);
+          return true;
         };
 
-        const data = await reader.scans(); if (current !== generation) return;
-        applyScansData(data);
+        await refreshScans();
+        if (current !== generation) return;
 
-        const sched = el('section', undefined, 'findings-detail-pane'); sched.append(el('h2', '定期スキャン'));
+        const sched = el('section', undefined, 'findings-detail-pane');
+        const schedHeading = el('h2', '定期スキャン');
+        sched.append(schedHeading);
         const schedForm = el('div', undefined, 'summary-schedule-form');
         const url = el('input'); url.placeholder = 'https://example.com'; setAttr(url, 'aria-label', '定期スキャン対象URL');
         const checks = el('input'); checks.placeholder = '検査 (空欄で既定)'; setAttr(checks, 'aria-label', '定期スキャン検査項目');
@@ -527,11 +628,18 @@
               lockKey: `sched-toggle:${item.id}`, inFlight, btn: toggleBtn, statusEl: schedStatus,
               loadingText: `定期スキャンを${toggleLabel}中…`, myGen: current,
               fallbackError: `定期スキャンの${toggleLabel}に失敗しました。`,
+              afterFocusEl: schedStatus,
+              fallbackFocusEl: schedHeading,
+              alwaysMoveFocus: true,
               exec: () => api.post(`/api/v1/schedules/${encodeURIComponent(item.id)}/toggle`, {}),
               onSuccess: async (res) => {
                 const nextEnabled = res.data && res.data.schedule ? Boolean(res.data.schedule.enabled) : !item.enabled;
-                setStatus(schedStatus, 'success', nextEnabled ? '定期スキャンを再開しました。' : '定期スキャンを停止しました。');
-                await refreshSchedules();
+                const okMsg = nextEnabled ? '定期スキャンを再開しました。' : '定期スキャンを停止しました。';
+                setStatus(schedStatus, 'success', okMsg);
+                const refreshed = await refreshSchedules();
+                if (refreshed === false && current === generation) {
+                  setStatus(schedStatus, 'error', `${okMsg} 一覧を更新できませんでした（表示は古い状態です。「更新」で再取得してください）。`);
+                }
               },
             }));
             setAttr(toggleBtn, 'aria-label', `定期スキャン ${safeUrl} を${toggleLabel}`);
@@ -546,11 +654,19 @@
                 items: [`対象: ${safeUrl}`, `実行間隔: ${item.interval_hours} 時間`],
                 note: 'この操作は取り消せません。',
                 confirmLabel: '削除する', cancelLabel: 'やめる', danger: true, triggerEl: delBtn,
+                fallbackFocusEl: schedHeading,
               },
+              afterFocusEl: schedStatus,
+              fallbackFocusEl: schedHeading,
+              alwaysMoveFocus: true,
               exec: () => api.delete(`/api/v1/schedules/${encodeURIComponent(item.id)}`),
               onSuccess: async () => {
-                setStatus(schedStatus, 'success', '定期スキャンを削除しました。');
-                await refreshSchedules();
+                const okMsg = '定期スキャンを削除しました。';
+                setStatus(schedStatus, 'success', okMsg);
+                const refreshed = await refreshSchedules();
+                if (refreshed === false && current === generation) {
+                  setStatus(schedStatus, 'error', `${okMsg} 一覧を更新できませんでした（表示は古い状態です。「更新」で再取得してください）。`);
+                }
               },
             }));
             delBtn.className = 'history-btn history-btn-danger';
@@ -562,9 +678,27 @@
           }
         };
         const refreshSchedules = async () => {
-          const fresh = await reader.schedules();
-          if (current !== generation) return;
+          const mySeq = ++schedulesSeq;
+          const myAssessment = getActiveAssessmentId();
+          let fresh = null;
+          try {
+            fresh = await reader.schedules();
+          } catch (_) {
+            fresh = null;
+          }
+          if (current !== generation || mySeq !== schedulesSeq || getActiveAssessmentId() !== myAssessment) return 'stale';
+          if (!fresh) {
+            if (!hasLoadedSchedules) {
+              renderSchedules(null);
+            } else {
+              setAttr(list, 'data-stale', 'true');
+            }
+            return false;
+          }
+          hasLoadedSchedules = true;
+          if (typeof list.removeAttribute === 'function') list.removeAttribute('data-stale');
           renderSchedules(fresh);
+          return true;
         };
 
         const add = button('追加', () => {
@@ -576,26 +710,35 @@
             lockKey: 'sched-add', inFlight, btn: add, busyText: '追加中…', idleText: '追加', restoreOnSuccess: true,
             statusEl: schedStatus, loadingText: '定期スキャンを追加中…', myGen: current,
             fallbackError: '定期スキャンの追加に失敗しました。',
+            afterFocusEl: schedStatus,
+            fallbackFocusEl: schedHeading,
             exec: () => api.post('/api/v1/schedules', reqBody),
             onSuccess: async () => {
               url.value = '';
-              setStatus(schedStatus, 'success', '定期スキャンを追加しました。');
-              await refreshSchedules();
+              const okMsg = '定期スキャンを追加しました。';
+              setStatus(schedStatus, 'success', okMsg);
+              const refreshed = await refreshSchedules();
+              if (refreshed === false && current === generation) {
+                setStatus(schedStatus, 'error', `${okMsg} 一覧を更新できませんでした（表示は古い状態です。「更新」で再取得してください）。`);
+              }
             },
           });
         });
         schedForm.append(url, checks, depth, interval, add);
         sched.append(schedForm, schedStatus, list);
         summary.append(sched);
-        const schedules = await reader.schedules(); if (current !== generation) return;
-        renderSchedules(schedules);
-      }, unmount() { generation++; closeDialogs(); surfaceEl.hidden = true; surfaceEl.replaceChildren(); },
+        await refreshSchedules();
+      }, unmount() { generation++; runMountCleanups(); closeDialogs(); surfaceEl.hidden = true; surfaceEl.replaceChildren(); },
     };
     const history = {
       id: 'history', title: 'スキャン履歴', route: '#/history',
       async mount() {
         const current = ++generation; show('スキャン履歴');
         const inFlight = new Set();
+        let scansSeq = 0;
+        let hasLoaded = false;
+        let lastFetchedText = '';
+        onAssessmentChange(() => { scansSeq += 1; });
         const card = el('section', undefined, 'findings-detail-pane');
         const controls = el('div', undefined, 'summary-schedule-form');
         const search = el('input'); search.type = 'search'; search.placeholder = '対象 / ID'; setAttr(search, 'aria-label', 'スキャン履歴検索');
@@ -630,21 +773,50 @@
           const filtered = q
             ? allScans.filter((s) => `${s.id || ''} ${reader.redactDisplayUrl(s.target || '')}`.toLowerCase().includes(q))
             : allScans;
-          addScanRows(body, filtered, { myGen: current, statusEl: historyStatus, onDeleted: refreshScans, inFlight });
+          addScanRows(body, filtered, {
+            myGen: current, statusEl: historyStatus, onDeleted: refreshScans, inFlight,
+            afterFocusEl: historyStatus, fallbackFocusEl: search,
+          });
         };
         const refreshScans = async () => {
-          const data = await reader.scans();
-          if (current !== generation) return;
-          allScans = data && Array.isArray(data.scans) ? data.scans : null;
-          storage.textContent = data && data.storage && typeof data.storage.total_bytes === 'number'
+          const mySeq = ++scansSeq;
+          const myAssessment = getActiveAssessmentId();
+          let data = null;
+          try {
+            data = await reader.scans();
+          } catch (_) {
+            data = null;
+          }
+          if (current !== generation || mySeq !== scansSeq || getActiveAssessmentId() !== myAssessment) return 'stale';
+          if (!data || !Array.isArray(data.scans)) {
+            if (!hasLoaded) {
+              allScans = null;
+              storage.textContent = '';
+              fetched.textContent = '一覧を取得できませんでした（「更新」で再取得してください）。';
+              renderFiltered();
+            } else {
+              setAttr(table, 'data-stale', 'true');
+              storage.textContent = '使用量 —（一覧の再取得に失敗・古い状態）';
+              fetched.textContent = lastFetchedText
+                ? `${lastFetchedText}（再取得失敗・表示は古い状態です）`
+                : '一覧を更新できませんでした（表示は古い状態です）。';
+            }
+            return false;
+          }
+          hasLoaded = true;
+          if (typeof table.removeAttribute === 'function') table.removeAttribute('data-stale');
+          allScans = data.scans;
+          storage.textContent = data.storage && typeof data.storage.total_bytes === 'number'
             ? `使用量 ${data.storage.total_bytes} B` : '';
-          fetched.textContent = fetchedAtNote(new Date(), (allScans || []).some(isRunning));
+          lastFetchedText = fetchedAtNote(new Date(), allScans.some(isRunning));
+          fetched.textContent = lastFetchedText;
           renderFiltered();
+          return true;
         };
         search.addEventListener('input', renderFiltered);
         await refreshScans();
       },
-      unmount() { generation++; closeDialogs(); surfaceEl.hidden = true; surfaceEl.replaceChildren(); },
+      unmount() { generation++; runMountCleanups(); closeDialogs(); surfaceEl.hidden = true; surfaceEl.replaceChildren(); },
     };
     const audit = {
       id: 'audit', title: '監査ログ', route: '#/audit',
@@ -695,7 +867,7 @@
           body.append(row);
         }
       },
-      unmount() { generation++; closeActiveDiff(false); surfaceEl.hidden = true; surfaceEl.replaceChildren(); },
+      unmount() { generation++; runMountCleanups(); closeActiveDiff(false); surfaceEl.hidden = true; surfaceEl.replaceChildren(); },
     };
     return [portal, history, audit];
   }

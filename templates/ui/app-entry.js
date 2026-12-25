@@ -1514,6 +1514,7 @@
           confirmLabel: 'ログアウト',
           cancelLabel: 'やめる',
           triggerEl: logoutBtn,
+          fallbackFocusEl: logoutStatus,
         })
         : (typeof global.confirm === 'function'
           ? Boolean(global.confirm('この端末からログアウトしますか？\n実行中の検査はサーバー側で継続します。'))
@@ -1530,19 +1531,19 @@
         const res = await authScope.post('/logout', {});
         if (res && res.isAborted && res.isAborted()) return;
         if (!res || !res.ok) {
-          const reason = (res && res.data && typeof res.data.error === 'string' && res.data.error)
+          const rawReason = (res && res.data && typeof res.data.error === 'string' && res.data.error)
             || (res && res.errorMessage)
             || 'ログアウトに失敗しました。通信状態を確認して再試行してください。';
+          const reason = (global.VulixSummaryReader && typeof global.VulixSummaryReader.redactErrorText === 'function')
+            ? global.VulixSummaryReader.redactErrorText(rawReason)
+            : rawReason;
           if (logoutStatus) {
             logoutStatus.textContent = `ログアウト失敗: ${reason}`;
             logoutStatus.hidden = false;
           }
           return;
         }
-        const next = (res.data && typeof res.data.redirect === 'string' && res.data.redirect.startsWith('/'))
-          ? res.data.redirect
-          : '/login';
-        global.location.assign(next);
+        global.location.assign('/login');
       } catch (_) {
         if (logoutStatus) {
           logoutStatus.textContent = 'ログアウト失敗: サーバーと通信できませんでした。';

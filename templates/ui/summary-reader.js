@@ -58,6 +58,20 @@
     if (unsafePath(path)) return hidden;
     return shown.slice(0, authorityStart) + authority + path + (queryAt >= 0 ? '?' + query : '') + (fragment ? '#' + maskKv(fragment) : '');
   }
+  function redactErrorText(raw) {
+    if (raw == null) return '';
+    let text = String(raw);
+    text = text.replace(/(?:https?|imaps?|pop3s?|smtps?|wss?):\/\/[^\s<>"'`）\]）」』】]+/gi, (match) => {
+      const m = match.match(/([.,;:!?)}\]]+)$/);
+      const trail = m ? m[1] : '';
+      const core = trail ? match.slice(0, -trail.length) : match;
+      return redactDisplayUrl(core) + trail;
+    });
+    text = text.replace(/([^\s&=?;,:'"()\[\]{}]+)=([^\s&,;'"()\[\]{}]+)/g, (all, key) => (
+      sensitive(key) ? `${key}=<redacted>` : all
+    ));
+    return text;
+  }
   const resultData = (result, key) => result && result.ok && result.data && Array.isArray(result.data[key]) ? result.data[key] : null;
   function createSummaryReader(api) {
     return {
@@ -72,7 +86,8 @@
       async status() { const result = await api.get('/api/v1/scan/status'); return result && result.ok && result.data ? result.data : null; },
       async schedules() { const result = await api.get('/api/v1/schedules'); return resultData(result, 'schedules'); },
       redactDisplayUrl,
+      redactErrorText,
     };
   }
-  global.VulixSummaryReader = { createSummaryReader, redactDisplayUrl, maskKv, isSecretKey: sensitive };
+  global.VulixSummaryReader = { createSummaryReader, redactDisplayUrl, redactErrorText, maskKv, isSecretKey: sensitive };
 })(typeof window !== 'undefined' ? window : globalThis);

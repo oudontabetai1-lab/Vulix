@@ -54,6 +54,16 @@
       dialog.append(header, body, footer);
 
       let settled = false;
+      const isFocusable = (node) => Boolean(
+        node && node.isConnected !== false && !node.disabled && !node.hidden && typeof node.focus === 'function'
+      );
+      const focusFallback = (node) => {
+        if (!node || node.isConnected === false || node.hidden || typeof node.focus !== 'function') return;
+        if (typeof node.setAttribute === 'function' && (node.tabIndex === undefined || node.tabIndex < 0)) {
+          node.setAttribute('tabindex', '-1');
+        }
+        node.focus();
+      };
       const finish = (accepted, restoreFocus = true) => {
         if (settled) return;
         settled = true;
@@ -61,7 +71,10 @@
         if (typeof dialog.close === 'function' && dialog.open) { try { dialog.close(); } catch (_) {} }
         if (typeof dialog.remove === 'function') dialog.remove();
         else if (dialog.parentNode && typeof dialog.parentNode.removeChild === 'function') dialog.parentNode.removeChild(dialog);
-        if (restoreFocus && opener && opener.isConnected !== false && typeof opener.focus === 'function') opener.focus();
+        if (restoreFocus) {
+          if (isFocusable(opener)) opener.focus();
+          else focusFallback(options.fallbackFocusEl);
+        }
         resolve(Boolean(accepted));
       };
       activeClose = finish;

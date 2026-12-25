@@ -1064,7 +1064,7 @@ class MonitorServer:
         @app.get("/logout")
         async def logout():
             resp = RedirectResponse(url="/login", status_code=303)
-            resp.delete_cookie(SESSION_COOKIE)
+            resp.delete_cookie(SESSION_COOKIE, path="/", httponly=True, samesite="lax")
             return resp
 
         @app.post("/logout")
@@ -1075,7 +1075,7 @@ class MonitorServer:
                 resp: Response = JSONResponse({"status": "ok", "redirect": "/login"})
             else:
                 resp = RedirectResponse(url="/login", status_code=303)
-            resp.delete_cookie(SESSION_COOKIE)
+            resp.delete_cookie(SESSION_COOKIE, path="/", httponly=True, samesite="lax")
             return resp
 
         @app.get("/", response_class=HTMLResponse)

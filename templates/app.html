@@ -368,7 +368,8 @@
     .traffic-page-input { width: 72px; min-height: 28px; padding: 3px 6px; font-size: 0.78rem; }
     .findings-filtered-out-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .findings-cross-link-note { margin-left: 6px; font-size: 0.75rem; color: var(--text-muted); }
-    dialog.diff-dialog, dialog.confirm-dialog { padding: 0; color: var(--text); margin: auto; max-width: min(500px, calc(100vw - 32px)); }
+    dialog.diff-dialog, dialog.confirm-dialog { padding: 0; color: var(--text); margin: auto; }
+    dialog.confirm-dialog { max-width: min(500px, calc(100vw - 32px)); }
     dialog.diff-dialog::backdrop, dialog.confirm-dialog::backdrop { background: rgba(0, 0, 0, 0.7); }
     .confirm-dialog-list { margin: 6px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 0.8rem; word-break: break-all; }
     .confirm-dialog-note { margin: 8px 0 0; font-size: 0.76rem; color: var(--text-muted); }
