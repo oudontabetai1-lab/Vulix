@@ -49,18 +49,45 @@
     }
     return '—';
   };
-  const auditActions = { scan_start: 'スキャン開始', scan_abort: 'スキャン中断', scan_delete: 'スキャン削除', scans_prune: '履歴手動整理', schedule_add: '定期追加', schedule_toggle: '定期切替', schedule_delete: '定期削除', upload: 'ファイル配置', settings_update: '設定変更' };
+  const auditActions = {
+    scan_start: 'スキャン開始', scan_abort: 'スキャン中断', scan_delete: 'スキャン削除',
+    scans_prune: '履歴手動整理', workspace_stop: '作業停止',
+    schedule_add: '定期追加', schedule_toggle: '定期切替', schedule_delete: '定期削除',
+    upload: 'ファイル配置', settings_update: '設定変更', retention_update: '保持設定変更',
+    oob_settings_update: 'OOB設定変更', oob_settings_delete: 'OOB設定削除', oob_settings_test: 'OOB接続テスト',
+    mfa_email_settings_update: 'MFAメール設定変更', mfa_email_settings_delete: 'MFAメール設定削除', mfa_email_settings_test: 'MFAメール接続テスト',
+    server_settings_update: 'サーバー設定変更', server_settings_delete: 'サーバー設定削除',
+    llm_connection_test: 'LLM接続テスト', llm_models_fetch: 'LLMモデル取得',
+    context_chat_create: 'チャット作成', context_chat_turn: 'チャット送信', context_chat_delete: 'チャット削除',
+  };
+  // 許可リストはサーバー側（read_audit）だけが持つ。画面は整形済み detail を
+  // textContent で出すだけとし、detail_suppressed が false 以外のときは非表示へ倒す。
+  const formatAuditDetail = (entry) => {
+    if (!entry || typeof entry !== 'object') return '（詳細なし）';
+    if (entry.detail_suppressed === true) return '（詳細非表示）';
+    if (entry.detail_suppressed === false) {
+      return (typeof entry.detail === 'string' && entry.detail) ? entry.detail : '（詳細なし）';
+    }
+    return entry.detail ? '（詳細非表示）' : '（詳細なし）';
+  };
 
   function createSummaryModules({ api, surfaceEl, titleEl, contextEl, hideOthers, clearMessage }) {
     const reader = global.VulixSummaryReader.createSummaryReader(api);
     let generation = 0;
+    let diffSeq = 0;
+    let activeDiffClose = null;
+    const closeActiveDiff = (restoreFocus) => {
+      const fn = activeDiffClose;
+      activeDiffClose = null;
+      if (fn) fn(Boolean(restoreFocus));
+    };
     const attachHelp = (root) => {
       if (root && global.VulixContextHelp && typeof global.VulixContextHelp.attachContextHelp === 'function') {
         const locale = (typeof document !== 'undefined' && document.documentElement && document.documentElement.lang) || 'ja';
         global.VulixContextHelp.attachContextHelp(root, { locale });
       }
     };
-    const show = (title) => { hideOthers(); clearMessage(); surfaceEl.hidden = false; surfaceEl.replaceChildren(); titleEl.textContent = title; contextEl.textContent = ''; };
+    const show = (title) => { closeActiveDiff(false); hideOthers(); clearMessage(); surfaceEl.hidden = false; surfaceEl.replaceChildren(); titleEl.textContent = title; contextEl.textContent = ''; };
     function addScanRows(tableBody, scans) {
       if (!scans || !scans.length) { const row = el('tr'); const td = el('td', scans ? 'スキャン履歴はまだありません。' : 'スキャン履歴を取得できません。'); td.colSpan = 5; row.append(td); tableBody.append(row); return; }
       for (const scan of scans) {
@@ -79,19 +106,148 @@
         }
         if (scan.report_available && scan.id) { const report = el('a', 'レポート', 'history-btn'); report.href = `/reports/${encodeURIComponent(scan.id)}/report.html`; report.target = '_blank'; report.rel = 'noopener noreferrer'; actions.append(report); }
         if (scan.id) { const zip = el('a', 'ZIP', 'history-btn'); zip.href = `/api/v1/scans/${encodeURIComponent(scan.id)}/download`; actions.append(zip); }
-        if (scan.id) actions.append(button('差分', () => showDiff(scan.id)));
+        if (scan.id) {
+          const diffBtn = button('差分', () => showDiff(scan.id, diffBtn));
+          setAttr(diffBtn, 'aria-haspopup', 'dialog');
+          actions.append(diffBtn);
+        }
         row.append(actions); tableBody.append(row);
       }
     }
-    async function showDiff(id) {
-      const result = await api.get(`/api/v1/scans/${encodeURIComponent(id)}/diff`);
-      const modal = el('section'); modal.className = 'findings-detail-pane'; modal.append(el('h2', '前回スキャンとの差分'));
-      if (result.ok && result.data) for (const key of ['new', 'fixed', 'persistent']) {
-        const items = Array.isArray(result.data[key]) ? result.data[key] : [];
-        modal.append(el('h3', `${key}: ${items.length}`));
-        for (const item of items) modal.append(el('p', typeof item === 'string' ? item : [item.check_type, item.field_name, reader.redactDisplayUrl(item.url || '')].filter(Boolean).join(' · ')));
-      } else modal.append(el('p', '比較対象を取得できません。'));
-      const close = button('閉じる', () => modal.remove()); modal.prepend(close); surfaceEl.append(modal);
+    async function showDiff(id, triggerEl) {
+      closeActiveDiff(false);
+      const myGen = generation;
+      const myDiffSeq = ++diffSeq;
+      const opener = triggerEl || (typeof document !== 'undefined' && document.activeElement) || null;
+
+      const overlay = el('div', undefined, 'ui-dialog-overlay diff-dialog-overlay');
+      const dialog = el('section', undefined, 'ui-dialog diff-dialog');
+      setAttr(dialog, 'role', 'dialog');
+      setAttr(dialog, 'aria-modal', 'true');
+      setAttr(dialog, 'aria-labelledby', 'diffDialogTitle');
+      dialog.tabIndex = -1;
+
+      const header = el('div', undefined, 'ui-dialog-header');
+      const heading = el('h2', '前回スキャンとの差分');
+      heading.id = 'diffDialogTitle';
+      const headerClose = button('閉じる', () => closeActiveDiff(true));
+      setAttr(headerClose, 'aria-label', '差分ダイアログを閉じる');
+      header.append(heading, headerClose);
+
+      const body = el('div', undefined, 'ui-dialog-body');
+      const loadingMsg = el('p', '差分を読み込み中…', 'ui-status loading');
+      setAttr(loadingMsg, 'role', 'status');
+      body.append(loadingMsg);
+
+      const footer = el('div', undefined, 'ui-dialog-footer');
+      const footerClose = button('閉じる', () => closeActiveDiff(true));
+      footer.append(footerClose);
+
+      dialog.append(header, body, footer);
+      overlay.append(dialog);
+      surfaceEl.append(overlay);
+
+      const onKeyDown = (evt) => {
+        if (evt && evt.key === 'Escape') {
+          if (typeof evt.preventDefault === 'function') evt.preventDefault();
+          closeActiveDiff(true);
+        }
+      };
+      overlay.addEventListener('click', (evt) => {
+        if (evt && evt.target === overlay) closeActiveDiff(true);
+      });
+      if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        document.addEventListener('keydown', onKeyDown);
+      }
+      activeDiffClose = (restoreFocus) => {
+        if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+          document.removeEventListener('keydown', onKeyDown);
+        }
+        if (typeof overlay.remove === 'function') overlay.remove();
+        else if (surfaceEl.children && Array.isArray(surfaceEl.children)) {
+          const i = surfaceEl.children.indexOf(overlay);
+          if (i >= 0) surfaceEl.children.splice(i, 1);
+        }
+        if (restoreFocus && opener && opener.isConnected !== false && typeof opener.focus === 'function') {
+          opener.focus();
+        }
+      };
+      if (typeof headerClose.focus === 'function') headerClose.focus();
+
+      let result;
+      try {
+        result = await api.get(`/api/v1/scans/${encodeURIComponent(id)}/diff`);
+      } catch (_) {
+        result = { ok: false, status: 0, data: null };
+      }
+      if (myDiffSeq !== diffSeq || myGen !== generation) return;
+      body.replaceChildren();
+
+      if (!result || !result.ok || !result.data) {
+        const errBox = el('div', undefined, 'ui-status error diff-dialog-error');
+        setAttr(errBox, 'role', 'alert');
+        let msg = '差分の取得に失敗しました。';
+        if (result && result.status === 404) {
+          msg = (result.data && typeof result.data.error === 'string' && result.data.error)
+            ? result.data.error
+            : '比較対象（同一対象の前回スキャン）が見つかりません。';
+        } else if (result && result.status === 401) {
+          msg = '認証が必要です。ログインしてから再度お試しください。';
+        } else if (result && result.errorMessage) {
+          msg = String(result.errorMessage);
+        }
+        errBox.append(el('p', msg));
+        body.append(errBox);
+        return;
+      }
+
+      const d = result.data;
+      if (d.scan_id || d.previous_id || d.target) {
+        const meta = el('p',
+          [
+            d.target ? `対象: ${reader.redactDisplayUrl(d.target)}` : '',
+            d.scan_id ? `今回: ${d.scan_id}` : '',
+            d.previous_id ? `前回: ${d.previous_id}` : '',
+          ].filter(Boolean).join(' · '),
+          'diff-dialog-meta');
+        body.append(meta);
+      }
+
+      const sections = [
+        ['new', '新規（今回出現）'],
+        ['fixed', '修正済み（前回のみ）'],
+        ['persistent', '継続'],
+      ];
+      const counts = sections.map(([key]) => (Array.isArray(d[key]) ? d[key].length : 0));
+      const totalItems = counts.reduce((a, b) => a + b, 0);
+
+      const summaryLine = el('p', `新規: ${counts[0]} 件 · 修正済み: ${counts[1]} 件 · 継続: ${counts[2]} 件`, 'diff-dialog-counts');
+      body.append(summaryLine);
+
+      if (totalItems === 0) {
+        const emptyBox = el('p', '前回スキャンとの差分はありません（新規 0 件・修正済み 0 件・継続 0 件）。', 'diff-dialog-empty');
+        body.append(emptyBox);
+        return;
+      }
+
+      sections.forEach(([key, label]) => {
+        const items = Array.isArray(d[key]) ? d[key] : [];
+        const sec = el('div', undefined, 'diff-dialog-section');
+        sec.append(el('h3', `${label}: ${items.length} 件`));
+        if (!items.length) {
+          sec.append(el('p', '該当なし (0 件)', 'ui-muted'));
+        } else {
+          const ul = el('ul', undefined, 'diff-dialog-list');
+          for (const item of items) {
+            const text = typeof item === 'string'
+              ? item
+              : [item.check_type, item.field_name, reader.redactDisplayUrl(item.url || '')].filter(Boolean).join(' · ');
+            ul.append(el('li', text));
+          }
+          sec.append(ul);
+        }
+        body.append(sec);
+      });
     }
     const portal = {
       id: 'portal', title: 'ポータル', route: '#/portal',
@@ -161,19 +317,65 @@
         const schedules = await reader.schedules(); if (current !== generation) return;
         if (!schedules || !schedules.length) list.append(el('p', schedules ? '登録された定期スキャンはありません。' : '定期スキャンを取得できません。'));
         for (const item of schedules || []) { const line = el('p', `${reader.redactDisplayUrl(item.url || '')} · ${item.interval_hours}h · ${item.enabled ? '有効' : '停止中'}`); line.append(button(item.enabled ? '停止' : '再開', async () => { await api.post(`/api/v1/schedules/${encodeURIComponent(item.id)}/toggle`); portal.mount(); }), button('削除', async () => { if (global.confirm('この定期スキャンを削除しますか？')) { await api.delete(`/api/v1/schedules/${encodeURIComponent(item.id)}`); portal.mount(); } })); list.append(line); }
-      }, unmount() { generation++; surfaceEl.hidden = true; surfaceEl.replaceChildren(); },
+      }, unmount() { generation++; closeActiveDiff(false); surfaceEl.hidden = true; surfaceEl.replaceChildren(); },
     };
     const history = {
       id: 'history', title: 'スキャン履歴', route: '#/history',
       async mount() { const current = ++generation; show('スキャン履歴'); const card = el('section', undefined, 'findings-detail-pane'); const search = el('input'); search.type = 'search'; search.placeholder = '対象 / ID'; setAttr(search, 'aria-label', 'スキャン履歴検索'); const refresh = button('更新', () => history.mount()); const fetched = el('p', '取得中', 'summary-fetched-at'); card.append(search, refresh, fetched); const table = el('table'); const body = el('tbody'); table.append(body); card.append(table); surfaceEl.append(card); const data = await reader.scans(); if (current !== generation) return; const scans = data && data.scans || []; fetched.textContent = fetchedAtNote(new Date(), scans.some(isRunning)); search.addEventListener('input', () => { body.replaceChildren(); addScanRows(body, scans.filter((s) => `${s.id || ''} ${reader.redactDisplayUrl(s.target || '')}`.toLowerCase().includes(search.value.toLowerCase()))); }); addScanRows(body, data && data.scans); },
-      unmount() { generation++; surfaceEl.hidden = true; surfaceEl.replaceChildren(); },
+      unmount() { generation++; closeActiveDiff(false); surfaceEl.hidden = true; surfaceEl.replaceChildren(); },
     };
     const audit = {
       id: 'audit', title: '監査ログ', route: '#/audit',
-      async mount() { const current = ++generation; show('監査ログ'); const card = el('section', undefined, 'findings-detail-pane'); const refresh = button('更新', () => audit.mount()); card.append(refresh); const table = el('table'); const body = el('tbody'); table.append(body); card.append(table); surfaceEl.append(card); const entries = await reader.audit(); if (current !== generation) return; if (!entries || !entries.length) { card.append(el('p', entries ? '記録された管理操作はありません。' : '監査ログを取得できません。')); return; } for (const entry of entries) { const row = el('tr'); cell(row, timestamp(entry.ts)); cell(row, auditActions[entry.action] || 'その他操作'); cell(row, validIp(entry.ip)); cell(row, entry.detail ? (typeof entry.detail === 'string' ? '（詳細非表示）' : '（詳細なし）') : '（詳細なし）'); body.append(row); } },
-      unmount() { generation++; surfaceEl.hidden = true; surfaceEl.replaceChildren(); },
+      async mount() {
+        const current = ++generation;
+        show('監査ログ');
+        const card = el('section', undefined, 'findings-detail-pane');
+        const refresh = button('更新', () => audit.mount());
+        card.append(refresh);
+        const table = el('table');
+        const head = el('thead');
+        const hr = el('tr');
+        for (const label of ['日時', '操作', '送信元', '詳細']) hr.append(el('th', label));
+        head.append(hr);
+        const body = el('tbody');
+        table.append(head, body);
+        card.append(table);
+        surfaceEl.append(card);
+        let result;
+        try {
+          result = await api.get('/api/v1/audit');
+        } catch (_) {
+          result = { ok: false, status: 0, data: null };
+        }
+        if (current !== generation) return;
+        const entries = result && result.ok && result.data && Array.isArray(result.data.audit)
+          ? result.data.audit
+          : null;
+        if (!entries) {
+          const msg = (result && result.status === 401)
+            ? '認証が必要です（HTTP 401）。ログインしてから再度確認してください。'
+            : '監査ログを取得できません。';
+          const errEl = el('p', msg, 'ui-status error');
+          setAttr(errEl, 'role', 'alert');
+          card.append(errEl);
+          return;
+        }
+        if (!entries.length) {
+          card.append(el('p', '記録された管理操作はありません。'));
+          return;
+        }
+        for (const entry of entries) {
+          const row = el('tr');
+          cell(row, timestamp(entry.ts));
+          cell(row, auditActions[entry.action] || 'その他操作');
+          cell(row, validIp(entry.ip));
+          cell(row, formatAuditDetail(entry), 'audit-detail-cell');
+          body.append(row);
+        }
+      },
+      unmount() { generation++; closeActiveDiff(false); surfaceEl.hidden = true; surfaceEl.replaceChildren(); },
     };
     return [portal, history, audit];
   }
-  global.VulixSummaryModules = { createSummaryModules, knownCount, validIp, canViewFindings, findingsHref, fetchedAtNote, isRunning };
+  global.VulixSummaryModules = { createSummaryModules, knownCount, validIp, canViewFindings, findingsHref, fetchedAtNote, isRunning, formatAuditDetail };
 })(typeof window !== 'undefined' ? window : globalThis);
