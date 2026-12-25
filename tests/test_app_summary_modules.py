@@ -170,6 +170,25 @@ def test_redact_error_text_rules_preservation_truncation_and_linear_time():
       ['a'.repeat(988) + ' token="dummy-split-quoted"', ['dummy-split'], ['token="<redacted>…']],
       ['a'.repeat(988) + ' Bearer dummy-split-bearer', ['dummy-split'], ['Bearer <redacted>…']],
       ['a'.repeat(985) + ' token%3Ddummy-split-enc', ['dummy-split'], ['token%3D<redacted>…']],
+      // Colon-prefixed non-secret words & JSON string prefixes before secrets
+      ['Error: token=dummy-secret', ['dummy-secret'], ['Error: token=<redacted>']],
+      ['HTTP 401: token=dummy-secret', ['dummy-secret'], ['HTTP 401: token=<redacted>']],
+      ['Failed: password=dummy-pw', ['dummy-pw'], ['Failed: password=<redacted>']],
+      ['Reason: api_key=dummy-k', ['dummy-k'], ['Reason: api_key=<redacted>']],
+      ['Error: token="dummy-2"', ['dummy-2'], ['Error: token="<redacted>"']],
+      ['HTTP 401: api_key: dummy-4', ['dummy-4'], ['HTTP 401: api_key: <redacted>']],
+      ['{"error": "token=dummy-in-json-str"}', ['dummy-in-json-str'], ['{"error": "token=<redacted>"}']],
+      // Quoted Cookie / Set-Cookie values and RFC 6265 quoted cookie values
+      ['Cookie: "sid=dummy-cookie-q"', ['dummy-cookie-q'], ['Cookie: "<redacted>"']],
+      ["Cookie: 'sid=dummy-sq'", ['dummy-sq'], ["Cookie: '<redacted>'"]],
+      ['Set-Cookie: "wscan_session=dummy-sc-q"', ['dummy-sc-q'], ['Set-Cookie: "<redacted>"']],
+      ['Set-Cookie: wscan_session="dummy-live-sc"; HttpOnly; Path=/', ['dummy-live-sc'], ['Set-Cookie: <redacted>']],
+      ['Cookie: a=1; sid="dummy-cookie-quoted"', ['dummy-cookie-quoted'], ['Cookie: <redacted>']],
+      ['Error: token=dummy-live-tok, Set-Cookie: wscan_session="dummy-live-sc"; HttpOnly',
+        ['dummy-live-tok', 'dummy-live-sc'], ['Error: token=<redacted>, Set-Cookie: <redacted>']],
+      // Colon / fullwidth punctuation before Authorization: Token
+      ['認証エラー：Authorization: Token dummy-jp-token', ['dummy-jp-token'], ['認証エラー：Authorization: Token <redacted>']],
+      ['接続失敗:Authorization: Token dummy-colon-token', ['dummy-colon-token'], ['接続失敗:Authorization: Token <redacted>']],
     ];
     const caseFailures = [];
     for (const [inp, forbid, expect] of cases) {
@@ -178,12 +197,20 @@ def test_redact_error_text_rules_preservation_truncation_and_linear_time():
       for (const e of expect) if (!got.includes(e)) caseFailures.push(['MISSING', e, got]);
     }
 
-    // 3. Adversarial 100k inputs (4 kinds) must finish in < 50ms each and truncate to <= 1001 chars with trailing ellipsis
+    // 3. Adversarial 100k inputs (12 kinds) must finish in < 50ms each and truncate to <= 1001 chars with trailing ellipsis
     const adversarial = {
       no_delim: 'a'.repeat(100000),
       dots: 'https://example.test/' + '.'.repeat(100000) + 'x',
       quotes: '"'.repeat(100000),
       percents: '%'.repeat(100000),
+      spaces: ' '.repeat(100000),
+      token_spaces: 'token:' + ' '.repeat(100000),
+      unclosed_quote: 'token="' + 'a'.repeat(100000),
+      encoded_long: 'token%3D' + 'a'.repeat(100000),
+      cookie_spaces: 'Cookie:' + ' '.repeat(100000) + '"x"',
+      cookie_eq: 'Cookie: ' + '='.repeat(100000) + '"',
+      auth_spaces: 'Authorization: Bearer ' + ' '.repeat(100000),
+      escaped_quotes: 'token="' + '\\"'.repeat(50000),
     };
     const timings = {};
     for (const [name, s] of Object.entries(adversarial)) {

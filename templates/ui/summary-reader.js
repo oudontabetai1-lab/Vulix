@@ -130,9 +130,9 @@
         return redactDisplayUrl(core) + trail;
       }
     );
-    // 2. Cookie / Set-Cookie unquoted header values
+    // 2. Cookie / Set-Cookie unquoted header values (including RFC 6265 quoted cookie values after =)
     text = text.replace(
-      /(^|[\s,;{([`'":：])((?:set[-_])?cookie\s*:\s*)(?!["'])([^\r\n"'`。、！？））」』】]+)/gi,
+      /(^|[\s,;{([`'":：])((?:set[-_])?cookie[ \t]*:[ \t]*)([^ \t="'`\r\n。、！？））」』】](?:[^="'`\r\n。、！？））」』】]|=(?:"(?:[^"\\\r\n]|\\.)*"?|'(?:[^'\\\r\n]|\\.)*'?)?)*)/gi,
       (_, pre, head, val) => {
         const [, trail] = splitTrail(val);
         return `${pre}${head}<redacted>${trail}`;
@@ -140,11 +140,11 @@
     );
     // 3. Authorization / Proxy-Authorization with scheme, and standalone Bearer / Basic values
     text = text.replace(
-      /(^|[\s,;{([`'"])((?:proxy[-_])?authorization\s*[:=]\s*)(bearer|basic|token)\s+("[^"\r\n]*"?|'[^'\r\n]*'?|[^\s,;'"`()\[\]{}。、！？；：（）「」『』【】〔〕［］｛｝〈〉《》]+)/gi,
+      /(^|[\s,;{([`'":。、！？：（）「」『』【】])((?:proxy[-_])?authorization\s*[:=]\s*)(bearer|basic|token)\s+("[^"\r\n]*"?|'[^'\r\n]*'?|[^\s,;'"`()\[\]{}。、！？；：（）「」『』【】〔〕［］｛｝〈〉《》]+)/gi,
       (_, pre, head, scheme, val) => `${pre}${head}${scheme} ${maskQuotedOrScalar(val)}`
     );
     text = text.replace(
-      /(^|[\s,;{([`'":=])(bearer|basic)\s+("[^"\r\n]*"?|'[^'\r\n]*'?|[^\s,;'"`()\[\]{}。、！？；：（）「」『』【】〔〕［］｛｝〈〉《》]+)/gi,
+      /(^|[\s,;{([`'":=。、！？：（）「」『』【】])(bearer|basic)\s+("[^"\r\n]*"?|'[^'\r\n]*'?|[^\s,;'"`()\[\]{}。、！？；：（）「」『』【】〔〕［］｛｝〈〉《》]+)/gi,
       (_, pre, scheme, val) => `${pre}${scheme} ${maskQuotedOrScalar(val)}`
     );
     // 4. Quoted keys (JSON / dict repr) with closed or unclosed quoted/scalar values
@@ -156,16 +156,25 @@
         return `${kq}${key}${kq}${sep}${maskQuotedOrScalar(val)}`;
       }
     );
-    // 5. Unquoted keys (key=val, key: val, key="val", including unclosed quotes)
-    text = text.replace(
-      /(^|[\s&?,;:({\[。、！？：（）「」『』【】])([A-Za-z0-9_.-]+)(\s*[:=]\s*)("(?:[^"\\\r\n]|\\.)*"?|'(?:[^'\\\r\n]|\\.)*'?|[^\s&,;'"`()\[\]{}。、！？；：（）「」『』【】〔〕［］｛｝〈〉《》]+)/g,
-      (all, pre, key, sep, val) => {
-        if (!sensitive(key) && !isCookieKey(key)) return all;
-        if (isAuthKey(key) && /^(?:bearer|basic|token)$/i.test(val)) return all;
-        if (val === '<redacted>' || val === '""' || val === "''") return all;
-        return `${pre}${key}${sep}${maskQuotedOrScalar(val)}`;
+    // 5. Unquoted keys (key=val, key: val, key="val", including unclosed quotes); linear scan without consuming val on skipped keys
+    const kvRe = /(^|[\s&?,;:({\[`'"。、！？：（）「」『』【】])([A-Za-z0-9_.-]+)(\s*[:=]\s*)("(?:[^"\\\r\n]|\\.)*"?|'(?:[^'\\\r\n]|\\.)*'?|[^\s&,;'"`()\[\]{}。、！？；：（）「」『』【】〔〕［］｛｝〈〉《》]+)/g;
+    let out = '';
+    let cursor = 0;
+    let m;
+    while ((m = kvRe.exec(text)) !== null) {
+      const [all, pre, key, sep, val] = m;
+      const skip = (!sensitive(key) && !isCookieKey(key))
+        || (isAuthKey(key) && /^(?:bearer|basic|token)$/i.test(val))
+        || val === '<redacted>' || val === '""' || val === "''";
+      if (skip) {
+        kvRe.lastIndex = m.index + pre.length + key.length;
+        continue;
       }
-    );
+      out += text.slice(cursor, m.index) + `${pre}${key}${sep}${maskQuotedOrScalar(val)}`;
+      cursor = m.index + all.length;
+      kvRe.lastIndex = cursor;
+    }
+    if (cursor > 0) text = out + text.slice(cursor);
     // 6. URL-encoded %3D key-value pairs outside URLs
     text = redactEncodedKv(text);
     return truncated ? `${text}…` : text;
