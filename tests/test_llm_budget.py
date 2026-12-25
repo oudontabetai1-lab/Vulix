@@ -12,7 +12,7 @@ import pytest
 
 from tests.test_llm_fallback_resume import FIELD, URL, Scanner
 from tests.test_llm_roles_and_models import _patch_transport, _saved_conn
-from wscan import llm_budget, llm_client, llm_gate, llm_profiles
+from wscan import llm_budget, llm_client, llm_gate, llm_profiles, llm_settings
 from wscan.adaptive_payload import AdaptivePayloadEngine
 from wscan.attack_planner import AttackPlanner
 from wscan.checkpoint import CheckpointState, load_checkpoint
@@ -588,3 +588,155 @@ def test_yaml_connection_with_an_invalid_limit_sends_nothing(server):
                           llm_connections=[ollama_conn("default", rpm="lots")])
     pg.wave_errors = []
     assert asyncio.run(ask(pg))[1] == "budget" and not server.sent
+
+
+def test_unconfigured_engine_keeps_its_artifacts(tmp_path):
+    engine = engine_for(tmp_path)
+    engine._init_checkpoint()
+    assert engine.payload_gen.scan_budget_state is None
+    assert "llm_usage" not in json.loads((tmp_path / "checkpoint.json").read_text(encoding="utf-8"))
+    assert "budget_skipped" not in engine.observability_summary()
+
+
+def test_report_lists_what_the_budget_skipped(tmp_path):
+    from wscan.report import ReportGenerator
+
+    html = ReportGenerator(tmp_path)._build_observability_html(
+        {"total": 1, "by_category": {"llm_budget": 1}, "budget_skipped": ["scan:payload"]})
+    assert "scan:payload" in html and "予算で未実施" in html
+
+
+# ── 画面の API・対話の runtime・ほかの送信経路 ────────────────────────
+
+
+def test_runtime_job_does_not_time_out_while_waiting_for_the_rate(monkeypatch, server):
+    from wscan.llm_jobs import JobKind
+    from wscan.llm_runtime import AnalysisJobSpec, LLMAnalysisRuntime
+
+    monkeypatch.setattr(llm_budget, "_clock", __import__("time").monotonic)
+    monkeypatch.setattr(llm_budget, "_sleep", asyncio.sleep)
+    monkeypatch.setattr(llm_budget, "WINDOW_SECONDS", 0.4)
+    server.handler = lambda _r: reply("ollama", '{"summary": "ok", "hypotheses": []}')
+    pg = PayloadGenerator(provider="ollama", ollama_url=BASE, llm_max_retries=0,
+                          llm_connections=[ollama_conn("default", rpm=1)])
+    pg.wave_errors = []
+    runtime = LLMAnalysisRuntime(pg)
+
+    async def run():
+        ids = [runtime.submit(AnalysisJobSpec(
+            kind=JobKind.PAGE_SUMMARY, subject_id=f"page-{i}", subject_version="v1", prompt=f"page {i}",
+            timeout_seconds=0.2, max_retries=0, deterministic_summary={"purpose": "x"})).job_id for i in range(2)]
+        await runtime.drain()
+        return [runtime.get_job_result(job_id).status for job_id in ids]
+
+    assert asyncio.run(run()) == ["succeeded", "succeeded"]
+
+
+def serve(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    from wscan.monitor import MonitorServer
+
+    srv = MonitorServer(port=0)
+    srv.server_configured = {}
+    srv.risk_baseline = {}
+    return srv, TestClient(srv.app, base_url="http://127.0.0.1")
+
+
+API = "/api/v1/settings/llm"
+CONN = {"id": "c1", "provider": "openai_compatible", "base_url": BASE + "/v1", "model": "m",
+        "allow_private": True, "api_key": "sk-dummy-budget-key-1234"}
+
+
+def test_limits_api_saves_warns_and_checks_the_revision(monkeypatch, tmp_path):
+    _srv, client = serve(monkeypatch, tmp_path)
+    with client:
+        saved = client.post(f"{API}/limits", json={"budget": {"tokens": 100}, "revision": 0}).json()
+        assert saved == {"status": "ok", "budget": {"tokens": 100}, "revision": 1}
+        assert client.get(API).json()["limits"] == {"budget": {"tokens": 100}, "revision": 1}
+        stale = client.post(f"{API}/limits", json={"budget": None, "revision": 0})
+        assert stale.status_code == 409
+        for bad in ({}, {"budget": {"tokens": 0}}, {"budget": {"rpm": 1}}, {"budget": None, "extra": 1}):
+            assert client.post(f"{API}/limits", json=bad).status_code == 400, bad
+        # 引き上げ・解除は警告を返すだけで保存する。check は保存しない。
+        check = client.post(f"{API}/limits", json={"budget": {"tokens": 200}, "check": True}).json()
+        assert [w["key"] for w in check["warnings"]] == ["llm_budget"]
+        lowered = client.post(f"{API}/limits", json={"budget": {"tokens": 50}}).json()
+        assert "warnings" not in lowered and lowered["revision"] == 2
+        removed = client.post(f"{API}/limits", json={"budget": None}).json()
+        assert removed["budget"] == {} and [w["key"] for w in removed["warnings"]] == ["llm_budget"]
+
+
+def test_connection_limits_are_saved_and_loosening_warns(monkeypatch, tmp_path):
+    _srv, client = serve(monkeypatch, tmp_path)
+    limits = {"rpm": 5, "tpm": 1000, "price": {"input": 0, "output": 0.5}, "budget": {"tokens": 10}}
+    with client:
+        created = client.post(f"{API}/connections", json={**CONN, **limits}).json()["connection"]
+        assert {k: created[k] for k in limits} == {**limits, "price": {"input": 0.0, "output": 0.5}}
+        # 指定しない更新は値を保つ。null は解除。
+        kept = client.put(f"{API}/connections/c1", json={"revision": 1, "name": "n"}).json()["connection"]
+        assert kept["budget"] == {"tokens": 10} and kept["rpm"] == 5
+        loosened = client.put(f"{API}/connections/c1", json={"revision": 2, "rpm": None}).json()
+        assert "rpm" not in loosened["connection"]
+        assert [w["key"] for w in loosened["warnings"]] == ["llm_budget"]
+
+
+def test_scan_request_raising_the_budget_warns(monkeypatch, tmp_path):
+    srv, _client = serve(monkeypatch, tmp_path)
+    srv._save_settings({"llm": {"budget": {"tokens": 100}}})
+    keys = lambda config: [w["key"] for w in srv.scan_warnings(config, ())]
+    assert keys({"llm_budget_tokens": 101}) == ["llm_budget"]
+    assert keys({"llm_budget_tokens": 100}) == []
+    assert keys({"llm_budget_cost_usd": 1}) == []  # 上限を足すだけ
+    assert keys({}) == []
+
+
+def test_saved_budget_reaches_the_engine_and_the_request_wins(tmp_path):
+    saved = llm_profiles.SavedLLM({"budget": {"tokens": 100}}, False, {}, explicit_default=False)
+    assert engine_for(tmp_path, saved_llm=saved).payload_gen.scan_budget_state.budget.tokens == 100
+    for kwargs, expected in (({"llm_budget_yaml": {"tokens": 7}}, 7),
+                             ({"llm_budget_yaml": {"tokens": 7}, "llm_budget_tokens": 9}, 9)):
+        engine = engine_for(tmp_path, saved_llm=saved, **kwargs)
+        assert engine.payload_gen.scan_budget_state.budget.tokens == expected
+
+
+def test_infer_test_is_reserved_and_refused_over_the_budget(monkeypatch, tmp_path, server):
+    server.handler = lambda _r: reply("openai", usage=(3, 1))
+    _srv, client = serve(monkeypatch, tmp_path)
+    with client:
+        client.post(f"{API}/connections", json={**CONN, "budget": {"tokens": 30}})
+        assert client.post(f"{API}/connections/c1/infer").json()["ok"] is True
+        assert ledger("c1").usage.total_tokens == 4
+        client.put(f"{API}/connections/c1", json={"revision": 1, "budget": {"tokens": 5}})
+        refused = client.post(f"{API}/connections/c1/infer")
+    assert (refused.status_code, refused.json()["reason"]) == (429, "budget")
+    assert len(server.sent) == 1
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_auto_config_call_is_reserved(server, provider):
+    from wscan.auto_config import _call_llm
+
+    server.handler = lambda _r: reply(provider)
+    pg = saved_pg(provider, {"budget": {"tokens": 10**6}})
+    with pg.use_role("planner"):
+        asyncio.run(_call_llm(pg, "describe"))
+    assert len(server.sent) == 1 and totals() == (1, 10, 5) and not ledger().active
+    if provider == "gemini":
+        assert server.sent[0].body["generationConfig"]["maxOutputTokens"] == llm_budget.DEFAULT_MAX_OUTPUT_TOKENS
+
+
+@pytest.mark.parametrize("settings, warned", [
+    ({}, False),
+    ({"budget": {"tokens": 1}}, True),
+    ({"connections": [llm_settings.build_saved_connection({**CONN, "rpm": 1})]}, True),
+])
+def test_agent_start_warns_that_limits_do_not_apply(monkeypatch, tmp_path, capsys, settings, warned):
+    import main
+
+    monkeypatch.setitem(main._CFG, "llm_raw", {})
+    monitor = SimpleNamespace(llm_yaml_cfg={}, emit_status=AsyncMock(),
+                              _settings_path=lambda: tmp_path / "wscan_settings.json",
+                              _load_settings=lambda: {"llm": settings})
+    (tmp_path / "wscan_settings.json").write_text("{}", encoding="utf-8")
+    asyncio.run(main._warn_agent_llm_limits(monitor, {}))
+    assert monitor.emit_status.await_count == int(warned)
