@@ -960,6 +960,7 @@ RISKY: dict[str, tuple] = {
     "llm_connection_copy_secret": (_turned_on, "保存済みの API キーとヘッダを別の接続へ複製します"),
     "llm_connection_in_use": (_turned_on, "使用中の LLM 接続を削除または無効化します"),
     "llm_unreadable_cleanup": (_turned_on, "ID 不正・重複・破損形式の読めない LLM 設定を削除します"),
+    "llm_external_fallback": (_ops_added, "外部の LLM 接続を切り替え先として追加します"),
 }
 
 
