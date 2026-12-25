@@ -3031,6 +3031,10 @@ class ScanEngine:
             else:
                 state = loaded
                 self._user_skips = {tuple(row) for row in state.user_skipped}
+                # 前回すでに送信のあった単位（適応段の再開で同じ値を送り直さないため）
+                self._resumed_sent_units = frozenset(
+                    state.payload_fingerprints
+                    if isinstance(state.payload_fingerprints, dict) else ())
                 self.reached_urls = set(state.reached_urls or [])
                 # Durable rows are always restored in full.  A subset resume
                 # narrows only report/coverage views so a subsequent full

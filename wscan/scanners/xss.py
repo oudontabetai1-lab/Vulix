@@ -557,6 +557,8 @@ class XSSScanner(BaseScanner):
                 dom_index=form_index if dom_index is None else dom_index,
             )
         )
+        if self._equivalence_done_on_resume(ip, context):
+            return None
         probe_set = builder()
         responses: dict[str, str] = {}
         pairs: dict[str, dict] = {}
@@ -594,6 +596,8 @@ class XSSScanner(BaseScanner):
                                  rationale=f"equivalence:{context}; {result.rationale}")
         if verdict.injectable:
             return verdict, pairs.get(verdict.matched_probe, {})
+        if len(responses) == len(probe_set.probes):
+            self._mark_equivalence_done(ip, context)
         return None
 
     async def _evolution_probe(

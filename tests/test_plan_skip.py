@@ -86,6 +86,9 @@ class Monitor:
     def has_operator(self):
         return True
 
+    def bind_scan_dir(self, path):
+        pass
+
     async def emit_plan_review(self, plans):
         self.plans = plans
 

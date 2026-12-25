@@ -3300,6 +3300,11 @@ class BaseScanner(ABC):
         if builder is None:
             return None
 
+        unit_ip = (InjectionPoint.for_url_param(url, field_name) if is_url_param
+                   else InjectionPoint.for_form(url, field_name, form_index))
+        if self._equivalence_done_on_resume(unit_ip, context):
+            return None
+
         probe_set = builder()
         dom = form_index if dom_index is None else dom_index
         responses: dict[str, str] = {}
@@ -3347,6 +3352,8 @@ class BaseScanner(ABC):
             # (otherwise the recorded evidence points at a different payload).
             matched_pair = pairs.get(verdict.matched_probe, {})
             return verdict, matched_pair
+        if len(responses) == len(probe_set.probes):
+            self._mark_equivalence_done(unit_ip, context)
         return None
 
     async def _evolution_probe(
@@ -3407,6 +3414,36 @@ class BaseScanner(ABC):
             self._note_wave_degradation("evolution_probe", exc)
             return "", set(), {}
 
+    def _drop_sent_on_resume(self, ip, payloads: list) -> list:
+        """再開した単位の適応段では、この単位で送った値を送り直さない（判定は前回済み）。
+
+        中断していない検査の送信内容は変えない。基準値は残りの判定に必要なので送る。
+        """
+        from wscan.attempt_ledger import untried_payloads
+        from wscan.engine import _FIELD_PAYLOAD_STAGE
+        checkpoint = getattr(self.engine, "checkpoint", None)
+        if ip is None or checkpoint is None or _FIELD_PAYLOAD_STAGE.get() != "adaptive":
+            return payloads
+        key = checkpoint._candidate_unit_key(ip, self.CHECK_TYPE)
+        if key not in getattr(self.engine, "_resumed_sent_units", ()):
+            return payloads
+        _, sent, _ = checkpoint.get_payload_fingerprints_ip(ip, self.CHECK_TYPE)
+        return untried_payloads(payloads, sent, key, self.CHECK_TYPE)
+
+    # 等価性 probe は印が毎回乱数で指紋が一致しないので、「実施した」こと自体を記録する。
+    def _equivalence_done_on_resume(self, ip, context: str) -> bool:
+        return not self._drop_sent_on_resume(ip, [f"equivalence-probe-done:{context}"])
+
+    def _mark_equivalence_done(self, ip, context: str) -> None:
+        """全 probe に応答があって陰性のときに呼ぶ（陽性は Finding の保存前に落ちうる）。
+
+        送信記録の無い単位には作らない（記録があるのに baseline が無い状態になる）。
+        """
+        checkpoint = getattr(getattr(self, "engine", None), "checkpoint", None)
+        if checkpoint is not None and checkpoint.has_payload_fingerprint_record_ip(ip, self.CHECK_TYPE):
+            checkpoint.record_payload_fingerprint_ip(
+                ip, self.CHECK_TYPE, f"equivalence-probe-done:{context}", "probe")
+
     async def evolved_payloads(
         self,
         url: str,
@@ -3433,7 +3470,7 @@ class BaseScanner(ABC):
         _CURRENT_EVOLUTION_OBSERVATION.set(None)
         found, saved = self._candidate_snapshot(ip, "evolution")
         if found:
-            return saved or []
+            return self._drop_sent_on_resume(ip, saved or [])
         if not getattr(self.engine, "enable_payload_evolution", True):
             return []
         # JS 制御フォーム（検出済み）への evolution probe（生存文字観測）も空振りする
@@ -3463,7 +3500,8 @@ class BaseScanner(ABC):
             cap = getattr(self.engine, "max_payloads", 0)
             if cap and cap > 0:
                 payloads = payloads[:cap]
-            return self._save_candidate_snapshot(ip, "evolution", payloads, "context_mutator")
+            return self._drop_sent_on_resume(ip, self._save_candidate_snapshot(
+                ip, "evolution", payloads, "context_mutator"))
         except CandidateSnapshotError:
             raise
         except Exception as exc:
@@ -3486,7 +3524,7 @@ class BaseScanner(ABC):
         """
         found, saved = self._candidate_snapshot(ip, "mutation")
         if found:
-            return saved or []
+            return self._drop_sent_on_resume(ip, saved or [])
         if not getattr(self.engine, "enable_payload_mutation", True):
             return []
         out: list[str] = []
@@ -3516,7 +3554,8 @@ class BaseScanner(ABC):
             if p and p not in seen:
                 seen.add(p)
                 deduped.append(p)
-        return self._save_candidate_snapshot(ip, "mutation", deduped, "payload_mutator")
+        return self._drop_sent_on_resume(ip, self._save_candidate_snapshot(
+            ip, "mutation", deduped, "payload_mutator"))
 
     def current_page_pair(self, url: str) -> dict:
         """
