@@ -869,8 +869,10 @@ def test_e2e_history_diff_dialog_and_audit_safe_details(ui_harness: UIHarness):
 
 
 _LINK_SECRET_KEYS = (
-    "key", "api-key", "access_key", "access-key", "session", "sid",
-    "auth", "jwt", "sig", "signature", "otp", "ticket", "token", "password",
+    "key", "api-key", "access_key", "access-key", "auth_key", "session", "sid",
+    "sessid", "jsessionid", "phpsessid", "auth", "authentication", "authorization",
+    "jwt", "bearer", "sig", "signature", "otp", "ticket", "cookie",
+    "credential", "credentials", "samlresponse", "token", "password",
 )
 
 
@@ -905,6 +907,10 @@ def test_link_sensitive_key_regex_sync_and_traffic_match_url_edge_cases():
             "http://127.0.0.1:8000/p;sid=<redacted>?session=<redacted>;q=Safe;sig=<redacted>#ticket=<redacted>;ok=V1",
         ),
         (
+            "http://127.0.0.1:8000/a;jsessionid=JSESS_VAL_1/sub;phpsessid=PHP_VAL_2?q=1",
+            "http://127.0.0.1:8000/a;jsessionid=<redacted>/sub;phpsessid=<redacted>?q=1",
+        ),
+        (
             "http://127.0.0.1:8000/p?session=&q=Safe&key=",
             "http://127.0.0.1:8000/p?session=<redacted>&q=Safe&key=<redacted>",
         ),
@@ -915,13 +921,16 @@ def test_link_sensitive_key_regex_sync_and_traffic_match_url_edge_cases():
         assert traffic_match_url(got) == expected
 
 
-@pytest.mark.parametrize("kind", [*_LINK_SECRET_KEYS, "userinfo"])
+@pytest.mark.parametrize("kind", [*_LINK_SECRET_KEYS, "userinfo", "path_jsessionid"])
 def test_traffic_api_redacts_all_link_secret_keys_and_blocks_search_oracle(tmp_path: Path, kind: str):
-    """12 名称＋token/password/userinfo が traffic_match_url・Traffic API・q/url 検索から漏れない。"""
+    """正規表現が当たる全名称＋path ;jsessionid=＋userinfo が traffic_match_url・Traffic API・検索から漏れない。"""
     secret = f"PRIV_{kind.upper().replace('-', '_')}_7711"
     if kind == "userinfo":
         raw_url = f"http://alice:{secret}@127.0.0.1:8000/ep?q=KeepOk"
         post_body = f"note=public&next=http://bob:{secret}@127.0.0.1:8000/cb"
+    elif kind == "path_jsessionid":
+        raw_url = f"http://127.0.0.1:8000/ep;jsessionid={secret}?q=KeepOk"
+        post_body = f"note=public&next=http://127.0.0.1:8000/cb;jsessionid={secret}"
     else:
         raw_url = f"http://127.0.0.1:8000/ep?{kind}={secret}&q=KeepOk#{kind}={secret}"
         post_body = json.dumps({kind: secret, "note": "public"})
@@ -941,7 +950,7 @@ def test_traffic_api_redacts_all_link_secret_keys_and_blocks_search_oracle(tmp_p
         "request_headers": {"Referer": raw_url},
         "response_headers": {"Location": raw_url},
         "post_data": post_body,
-        "response_body": f"ok {kind}={secret}" if kind != "userinfo" else post_body,
+        "response_body": post_body if kind in ("userinfo", "path_jsessionid") else f"ok {kind}={secret}",
         "ts": 1700000100.0,
     }
     (scan_dir / "http_requests.jsonl").write_text(json.dumps(rec) + "\n", encoding="utf-8")
@@ -956,7 +965,7 @@ def test_traffic_api_redacts_all_link_secret_keys_and_blocks_search_oracle(tmp_p
 
     xl = client.get(f"/api/v1/scans/{scan_id}/traffic", params={"url": raw_url, "url_match": "crosslink"})
     assert xl.status_code == 200 and secret not in xl.text
-    if kind != "userinfo":
+    if kind not in ("userinfo", "path_jsessionid"):
         assert xl.json()["url_match_kind"] == "base_only"
 
 

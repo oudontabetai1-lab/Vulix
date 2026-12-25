@@ -387,28 +387,35 @@ def _redact_link_kv_segment(segment: str) -> str:
     return "".join(out)
 
 
+def _redact_link_path_params(base: str) -> str:
+    if ";" not in base:
+        return base
+    scheme_m = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://[^/]*", base)
+    prefix_end = scheme_m.end() if scheme_m else 0
+    path = base[prefix_end:]
+    if ";" not in path:
+        return base
+    segs = [
+        f"{s.partition(';')[0]};{_redact_link_kv_segment(s.partition(';')[2])}" if ";" in s else s
+        for s in path.split("/")
+    ]
+    return base[:prefix_end] + "/".join(segs)
+
+
 def _redact_link_url_params(url: str) -> str:
     if not url:
         return url
     base, qsep, rest = url.partition("?")
     if qsep:
         query, hsep, frag = rest.partition("#")
-        if ";" in base:
-            p_head, p_sep, p_tail = base.partition(";")
-            base = f"{p_head}{p_sep}{_redact_link_kv_segment(p_tail)}"
+        base = _redact_link_path_params(base)
         redacted_q = _redact_link_kv_segment(query)
         redacted_f = _redact_link_kv_segment(frag) if hsep else ""
         return f"{base}?{redacted_q}{hsep}{redacted_f}"
     if "#" in url:
         base, hsep, frag = url.partition("#")
-        if ";" in base:
-            p_head, p_sep, p_tail = base.partition(";")
-            base = f"{p_head}{p_sep}{_redact_link_kv_segment(p_tail)}"
-        return f"{base}{hsep}{_redact_link_kv_segment(frag)}"
-    if ";" in url:
-        p_head, p_sep, p_tail = url.partition(";")
-        return f"{p_head}{p_sep}{_redact_link_kv_segment(p_tail)}"
-    return url
+        return f"{_redact_link_path_params(base)}{hsep}{_redact_link_kv_segment(frag)}"
+    return _redact_link_path_params(url)
 
 
 def _redact_link_kv_in_text(text: str) -> str:
