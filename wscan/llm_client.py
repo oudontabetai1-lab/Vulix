@@ -721,9 +721,8 @@ async def _complete_once(
         with llm_gate.bind_pg(pg, purpose=caller, provider=provider) as bound:
             try:
                 if provider == "claude":
-                    # complete_text は自前で retry ループを持つため、SDK 内蔵 retry を per-call で
-                    # 無効化して監査 retries を正本にする（共有 client の retry は streaming caller の
-                    # ために既定のまま残す）。
+                    # complete_text は自前で retry ループを持つので、SDK 内蔵の retry は使わず
+                    # 監査行の retries を正本にする。
                     _claude = (
                         anthropic_client.with_options(max_retries=0)
                         if hasattr(anthropic_client, "with_options")

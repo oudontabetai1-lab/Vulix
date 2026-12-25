@@ -259,6 +259,7 @@ import_sources:
   PIL:
   - wscan/totp.py
   anthropic:
+  - wscan/auto_config.py
   - wscan/llm_agent_browser.py
   - wscan/payload_gen.py
   browser_use:
@@ -276,18 +277,16 @@ import_sources:
   - wscan/server_settings_api.py
   - wscan/workspace_api.py
   httpx:
-  - main.py
   - wscan/adaptive_payload.py
   - wscan/attack_planner.py
-  - wscan/auto_config.py
   - wscan/benchmark_runner.py
   - wscan/component_intel.py
   - wscan/engine.py
   - wscan/exploration_adapters.py
   - wscan/llm_agent_browser.py
   - wscan/llm_client.py
+  - wscan/llm_gate.py
   - wscan/llm_web_tools.py
-  - wscan/monitor.py
   - wscan/notification.py
   - wscan/payload_gen.py
   - wscan/payload_importer.py
