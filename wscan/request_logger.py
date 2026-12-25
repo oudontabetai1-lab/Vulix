@@ -29,9 +29,8 @@ from wscan import output_masks, url_scope
 
 # 巨大な post_data でログが肥大化するのを防ぐための上限（文字数）
 _MAX_POST_DATA = 20000
-# 画面の通信欄へ配る本文の上限（画面の表示は先頭 2000 文字）と、伏せ処理に掛ける先頭の長さ
+# 画面の通信欄へ配る本文の上限（画面の表示は先頭 2000 文字）
 _MAX_SCREEN_BODY = 2000
-_SCREEN_BODY_WINDOW = 8000
 _CURRENT_PROBE = ContextVar("outgoing_probe", default=None)
 
 
@@ -124,6 +123,8 @@ def is_sensitive_header(name) -> bool:
 # 正典は url_scope（URL redaction と同じ集合・正規表現を共有する）。名前は後方互換のため残す。
 _SENSITIVE_BODY_KEYS = url_scope.SENSITIVE_KEY_TOKENS
 _KEYS_ALT = url_scope.KEYS_ALT
+# 切り詰め境界で閉じ引用符が切れた機微 JSON 値（`"password": "SUPERS`）。
+_RE_JSON_TAIL = re.compile(rf'(?i)("(?:[^"\\]*(?:{_KEYS_ALT})[^"\\]*)"\s*:\s*)"(?:\\.|[^"\\])*$')
 
 # RFC 3986 userinfo plus @ handles malformed credentials without crossing header structure.
 _URL_USERINFO = re.compile(
@@ -449,6 +450,20 @@ def _redact_sent_headers(headers):
     return {k: _redact_sent(v) for k, v in safe.items()}
 
 
+def _redact_clipped(text, limit):
+    """伏せてから limit 字へ切る。先に切ると閉じ引用符が落ちて JSON の秘密の先頭が残る。
+
+    巨大な値を丸ごと正規表現に掛けないよう先頭 limit×8 字だけを対象にし、切れ目で閉じていない
+    機微な JSON 値は末尾ごと伏せる。
+    """
+    if not isinstance(text, str):
+        return _redact_sent(text)
+    safe = _redact_sent(text[:limit * 8])
+    if len(safe) > limit:
+        safe = output_masks.clip(safe, limit)
+    return _RE_JSON_TAIL.sub(lambda m: m.group(1) + '"<redacted>', safe)
+
+
 def _redacted_request(req: dict) -> dict:
     """送信内容のうち保存・配信してよい項目だけを、伏せて返す（監査ログと画面の共通規則）。
 
@@ -456,13 +471,14 @@ def _redacted_request(req: dict) -> dict:
     項目はここで選ぶ。
     """
     post_data = req.get("post_data")
+    safe_post = _redact_clipped(post_data, _MAX_POST_DATA)
     if isinstance(post_data, str) and len(post_data) > _MAX_POST_DATA:
-        post_data = output_masks.clip(post_data, _MAX_POST_DATA) + "...<truncated>"
+        safe_post += "...<truncated>"
     return {
         "method": req.get("method", ""),
         "url": _redact_sent(_redact_url(req.get("url", ""))),
         "headers": _redact_sent_headers(req.get("headers", {})),
-        "post_data": _redact_sent(post_data),
+        "post_data": safe_post,
     }
 
 
@@ -474,7 +490,7 @@ def screen_exchange(pair: dict) -> tuple[dict, dict]:
         "url": _redact_sent(_redact_url(resp.get("url", ""))),
         "status": resp.get("status"),
         "headers": _redact_sent_headers(resp.get("headers", {})),
-        "body": _redact_sent(body[:_SCREEN_BODY_WINDOW])[:_MAX_SCREEN_BODY],
+        "body": _redact_clipped(body, _MAX_SCREEN_BODY),
     }
 
 

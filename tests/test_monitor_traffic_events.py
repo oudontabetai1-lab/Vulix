@@ -144,3 +144,23 @@ def test_large_body_is_cut_to_what_the_screen_shows(tmp_path):
     asyncio.run(run())
 
     assert len(events(monitor, "response")[0]["body"]) == request_logger._MAX_SCREEN_BODY
+
+
+@pytest.mark.parametrize("length", [9000, 60000])
+def test_long_secret_values_do_not_survive_truncation(tmp_path, length):
+    """閉じ引用符が切り詰めや捕捉の上限の外にあっても、値の先頭を配らない・残さない。"""
+    monitor, logger = MonitorServer(), RequestLogger(tmp_path)
+    browser = browser_with(monitor, logger)
+    long_json = '{"access_token": "' + "Z" * length + '"}'
+    request, response = make_exchange(f"{ORIGIN}/token", post_data=long_json, body=long_json)
+
+    async def run():
+        browser.network.on_request(request)
+        await browser._on_response(response)
+
+    asyncio.run(run())
+    logger.log_http(browser.network.pairs[-1])
+
+    for text in (json.dumps(list(monitor.event_history)),
+                 (tmp_path / "http_requests.jsonl").read_text(encoding="utf-8")):
+        assert "ZZZZ" not in text

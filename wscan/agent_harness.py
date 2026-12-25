@@ -23,7 +23,7 @@ from wscan import output_masks
 from wscan.content_provenance import (
     detect_injection_signal_details, normalize_injection_signals,
 )
-from wscan.request_logger import _KEYS_ALT, is_sensitive_header, redact_text, redact_url
+from wscan.request_logger import _RE_JSON_TAIL, is_sensitive_header, redact_text, redact_url
 from wscan.url_normalize import normalize_proxy_endpoint
 from wscan.url_scope import is_sensitive_query_key
 
@@ -60,10 +60,6 @@ _INTERNAL_ID_KEYS = frozenset({
 # resume 時に「要再発見」と判定して originating probe を再キューさせ、truncated prefix を実行
 # 対象と誤認しないようにする。redaction と同じ「実行不能」シグナルとして扱う。
 TRUNCATION_MARKER = "<wscan-truncated>"
-
-# 切り詰め境界で閉じ引用符が切れた機微 JSON 値（`"password": "SUPERS`）。
-_RE_JSON_TAIL = re.compile(rf'(?i)("(?:[^"\\]*(?:{_KEYS_ALT})[^"\\]*)"\s*:\s*)"(?:\\.|[^"\\])*$')
-
 
 _SENSITIVE_PLAN_KEY_TOKENS = (
     "cookie", "auth", "token", "pass", "pwd", "secret", "header",
