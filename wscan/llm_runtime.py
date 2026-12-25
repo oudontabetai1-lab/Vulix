@@ -530,8 +530,8 @@ def classify_completion_status(
         return CompletionAction("flip_provider_and_omit", True, False, False, "llm_unavailable")
     if status == "permanent":
         return CompletionAction("flip_key_and_omit", False, True, False, "llm_permanent")
-    if status == "blocked":
-        return CompletionAction("omit_single", False, False, False, "llm_blocked")
+    if status in ("blocked", "context_exceeded"):
+        return CompletionAction("omit_single", False, False, False, f"llm_{status}")
     return CompletionAction("defer", False, False, True, f"llm_status:{status or 'unknown'}")
 
 

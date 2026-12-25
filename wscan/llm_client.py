@@ -301,7 +301,9 @@ async def run_with_fallback(pg, attempt):
             (s for s in ("transient", "budget", "denied") if s in statuses),
             (statuses or ["unavailable"])[0],
         )
-    if status in SWITCHABLE_STATUSES and reason not in ("provider_none", "policy_disabled", "role_disabled"):
+    # 長すぎる prompt は枯渇ではない。stop / pause を起こすと既定ペイロードの検査まで止まる。
+    if (status in SWITCHABLE_STATUSES - {"context_exceeded"}
+            and reason not in ("provider_none", "policy_disabled", "role_disabled")):
         report = getattr(pg, "report_llm_exhausted", None)
         if inspect.iscoroutinefunction(report):
             await report(reason)
@@ -532,6 +534,7 @@ def build_provider_payload(
         }
         sent.add("max_tokens")
         if temperature is not None and "temperature" not in dropped:
+            # anthropic 1.x の create は temperature 引数を持たない（本文には同じく載る）。
             kwargs["extra_body"] = {"temperature": temperature}
             sent.add("temperature")
         return kwargs, sent
@@ -571,6 +574,7 @@ def record_runtime_auth_error(call: Any, status_code: Any) -> None:
         getattr(call, "conn_revision", 0),
         int(status_code),
         is_saved=bool(getattr(call, "is_saved", False)),
+        fingerprint=str(getattr(call, "conn_fingerprint", "") or ""),
     )
 
 
@@ -611,6 +615,7 @@ async def run_stream_attempts(
         with llm_gate.bind_pg(pg, purpose=purpose, provider=provider) as bound:
             async with call.slot():
                 raw = await invoke(dropped, use_mct)
+        # 転送は追わず、これまでどおり状態コードで分類する。
         if bound.redirect_status:
             owner._last_call_bad_status = bound.redirect_status
         bad = getattr(owner, "_last_call_bad_status", None)
@@ -1001,6 +1006,8 @@ async def _complete_once(
             try:
                 async with call.slot():
                     if provider == "claude":
+                        # complete_text は自前で retry ループを持つので、SDK 内蔵の retry は使わず
+                        # 監査行の retries を正本にする。
                         _claude = (
                             anthropic_client.with_options(max_retries=0)
                             if hasattr(anthropic_client, "with_options")
@@ -1117,6 +1124,7 @@ async def _complete_once(
                             llm_cache.update_model_capabilities(
                                 call.conn_id, call.conn_revision, _model,
                                 {"reasoning_effort": {"state": "unsupported", "source": "provider_response"}},
+                                fingerprint=str(getattr(call, "conn_fingerprint", "") or ""),
                             )
                         except Exception:
                             pass

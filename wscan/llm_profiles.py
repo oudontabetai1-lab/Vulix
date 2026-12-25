@@ -1533,6 +1533,8 @@ def resolve_llm_config(
 
     # YAML / 保存の role_connections / fallback_connections が無効・読めない・破損退避で欠けた
     # 保存接続 ID を指すときは default へ落とさず「使えない」役割として記録する（全 10 役割）。
+    # YAML の role_connections / fallback_connections が無効・読めない・破損退避で欠けた
+    # 保存接続 ID を指すときは default へ落とさず「使えない」役割として記録する。
     unreadable_ids = {str(e.get("id") or "").strip() for e in loaded.errors if e.get("id")}
     enabled_ids = {c.id for c in merged_conns if c.enabled}
     missing = dict(enabled_ids=enabled_ids, saved_by_id=saved_by_id,

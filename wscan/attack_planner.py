@@ -699,6 +699,9 @@ Consider stored / second-order attacks carefully:
                 _planner_timeout = 90.0
 
             is_timeout = getattr(self, "_last_call_timeout", False)
+            # 自前 streaming は complete_text 非経由のため失敗種別をここで分類する。
+            # 4xx≠429 は恒久失敗＝complete_text と同じ基準で可用性を倒す（ページ単位の
+            # planner 呼び出しが失敗を繰り返さない）。429/5xx/接続系は一時＝倒さない。
             _bad = getattr(self, "_last_call_bad_status", None)
             _perm = llm_client.is_permanent_status(_bad)
             status = "timeout" if is_timeout else (
@@ -712,6 +715,8 @@ Consider stored / second-order attacks carefully:
                 model=_resolved_model,
                 timeout_seconds=_planner_timeout, elapsed_seconds=_time.monotonic() - _t0,
                 status=status,
+                # 共有ループで送り直した回数。0 回のとき Claude は SDK 経由で実回数不明＝None、
+                # ほかの自前 helper は httpx 1 回きりなので 0 と確定できる。
                 retries=(_retries_done if _retries_done > 0 else (None if provider == "claude" else 0)),
                 prompt_chars=len(safe_prompt),
                 response_chars=len(raw) if isinstance(raw, str) else 0,
@@ -729,6 +734,8 @@ Consider stored / second-order attacks carefully:
                 if wave_errors is not None:
                     wave_errors.append(f"llm_timeout:planner:{url}")
             if _perm:
+                # 恒久失敗（モデル不在 404 等）を鍵 (provider, base, model) 単位で pg の
+                # 共有可用性へ反映。鍵単位のため別モデルを使う他 role は生かされる。
                 mark = getattr(self.payload_gen, "mark_llm_unavailable", None)
                 if callable(mark):
                     mark(
@@ -772,6 +779,8 @@ Consider stored / second-order attacks carefully:
                 temperature=call.temperature, dropped=getattr(self, "_stream_dropped", frozenset()),
             )
             self._last_call_sent_params = sent_params
+            # AsyncAnthropic の単一 create を wait_for(call.timeout) で縛る（猶予なし・executor 不使用で
+            # cancel が HTTP リクエストを打ち切る）。max_retries=0 で SDK retry も抑止。
             _c = (client.with_options(timeout=call.timeout, max_retries=0)
                   if hasattr(client, "with_options") else client)
             resp = await asyncio.wait_for(_c.messages.create(**claude_kw), timeout=call.timeout)
@@ -792,6 +801,7 @@ Consider stored / second-order attacks carefully:
             return None
         except Exception as e:
             _thinking_footer()
+            # APIStatusError 等は HTTP status を持つ（4xx≠429 → 恒久失敗分類に使う）。
             _sc = getattr(e, "status_code", None)
             if isinstance(_sc, int):
                 self._last_call_bad_status = _sc
@@ -860,6 +870,8 @@ Consider stored / second-order attacks carefully:
                         except json.JSONDecodeError:
                             pass
         try:
+            # scalar httpx timeout は操作単位のため、streaming 全体を wait_for で有界化する
+            # （llm_stream_timeout_seconds を1応答の上限として効かせる）。
             await asyncio.wait_for(_run(), timeout=self.payload_gen.llm_stream_timeout_seconds)
             _thinking_footer()
             if status_holder["bad"] is not None:
@@ -957,6 +969,7 @@ Consider stored / second-order attacks carefully:
                         except (json.JSONDecodeError, KeyError, IndexError):
                             pass
         try:
+            # scalar httpx timeout は操作単位のため streaming 全体を wait_for で有界化する。
             await asyncio.wait_for(_run(), timeout=call.timeout)
             _thinking_footer()
             if status_holder["bad"] is not None:
@@ -1001,6 +1014,7 @@ Consider stored / second-order attacks carefully:
             self._last_call_sent_params = sent_params
             async with llm_gate.async_client(timeout=call.timeout, **call.client_kwargs) as client:
                 resp = await client.post(url, **call.headers_kwargs(url), json=_body)
+            # 判定結果は await（client の close）の後で書く（並行呼び出しに上書きさせない）。
             if resp.status_code == 200:
                 data = resp.json()
                 if llm_client._gemini_block_reason(data) is not None:

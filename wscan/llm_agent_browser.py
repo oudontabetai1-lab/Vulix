@@ -3105,6 +3105,12 @@ class AgentBrowserScanner:
             return await self._run_exploration(result)
         config_ok, config_error = check_agent_config_directory()
         if not config_ok:
+            # 起動前の actionable 案内は**警告**に留め、ここでは中断しない。設定領域の
+            # 書込み可否は os.access で誤判定しうる（sandbox/CI 等で ~/.config が read-only）
+            # うえ、browser-use が XDG や遅延生成で回避することもある。ここで早期 return
+            # すると、そうした環境で FakeBrowser を使うテスト/ライブラリ呼び出しまで含め
+            # 全 agent 実行を誤ってブロックする。実際に初期化が失敗すれば下流で
+            # result.error → FAILED＋非0 exit として誠実に表面化する（核）。
             console.print(f"[yellow]⚠ {config_error}[/yellow]")
 
         from . import llm_cache, llm_gate

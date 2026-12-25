@@ -588,7 +588,8 @@ class AdaptivePayloadEngine:
         # engine 側の可用性フリップ対象(permanent/unavailable)には含めない。
         if status in {"empty", "transient", "denied", "budget"}:
             payloads = None
-        elif status in {"unavailable", "permanent", "blocked"}:
+        # context 超過は同じ入力で結果が変わらないので完了扱い（理由は wave_errors に残してある）。
+        elif status in {"unavailable", "permanent", "blocked", "context_exceeded"}:
             payloads = []
         elif raw is None:  # status と本文の不整合に対する防御
             payloads = None
@@ -725,6 +726,7 @@ class AdaptivePayloadEngine:
             if _cw_err:
                 llm_gate.note(self.pg, f"llm_denied:{_cw_err}:adaptive")
                 return None, "context_exceeded", _cw_err
+            # LLM 呼び出し観測性。mutate_payload は complete_text 非経由の自前ストリーミング。
             _adaptive_timeout = getattr(self.pg, "llm_stream_timeout_seconds", 90.0)
             try:
                 _adaptive_timeout = float(_adaptive_timeout)
@@ -732,6 +734,9 @@ class AdaptivePayloadEngine:
                 _adaptive_timeout = 90.0
 
             is_timeout = getattr(self, "_last_call_timeout", False)
+            # 自前 streaming は complete_text 非経由のため失敗種別をここで分類する。
+            # 4xx≠429 は恒久失敗＝complete_text と同じ基準で pg の共有可用性を倒す
+            # （wave 毎の mutate 呼び出しが失敗を繰り返さない）。一時失敗は倒さない。
             _bad = getattr(self, "_last_call_bad_status", None)
             _perm = llm_client.is_permanent_status(_bad)
             status = "timeout" if is_timeout else (
@@ -745,6 +750,8 @@ class AdaptivePayloadEngine:
                 model=_resolved_model,
                 timeout_seconds=_adaptive_timeout, elapsed_seconds=_time.monotonic() - _t0,
                 status=status,
+                # 共有ループで送り直した回数。0 回のとき Claude は SDK 経由で実回数不明＝None、
+                # ほかの自前 helper は httpx 1 回きりなので 0 と確定できる。
                 retries=(_retries_done if _retries_done > 0 else (None if provider == "claude" else 0)),
                 prompt_chars=len(safe_prompt),
                 response_chars=len(raw) if isinstance(raw, str) else 0,
@@ -762,6 +769,7 @@ class AdaptivePayloadEngine:
                 if wave_errors is not None:
                     wave_errors.append(f"llm_timeout:adaptive_mutate:{check_type}")
             if _perm:
+                # 恒久失敗を鍵 (provider, base, model) 単位で pg の共有可用性へ反映。
                 mark = getattr(self.pg, "mark_llm_unavailable", None)
                 if callable(mark):
                     mark(
@@ -845,6 +853,10 @@ class AdaptivePayloadEngine:
                         except json.JSONDecodeError:
                             pass
         try:
+            # httpx の scalar timeout は read/connect 等の**操作単位**の無通信 timeout で、
+            # チャンクが届き続ける限り全体は無制限に延びる。llm_stream_timeout_seconds を
+            # 「1応答の上限」として効かせるため streaming 全体を wait_for で有界化する
+            # （超過時は cancel され async context が stream を閉じる）。
             await asyncio.wait_for(_run(), timeout=self.pg.llm_stream_timeout_seconds)
             return full or None
         except (asyncio.TimeoutError, httpx.TimeoutException):
@@ -935,6 +947,8 @@ class AdaptivePayloadEngine:
                         except (json.JSONDecodeError, IndexError, KeyError):
                             pass
         try:
+            # scalar timeout は操作単位のため、streaming 全体を wait_for で有界化する
+            # （llm_stream_timeout_seconds を1応答の上限として効かせる）。
             await asyncio.wait_for(_run(), timeout=call.timeout)
             if status_holder["bad"] is not None:
                 self._last_call_bad_status = status_holder["bad"]
@@ -961,6 +975,7 @@ class AdaptivePayloadEngine:
             return None
         import asyncio
         from .payload_gen import resolve_active_call_params
+        # role 解決済みモデルは async 文脈（use_role("adaptive") 内）でそのまま読める。
         _model = getattr(self.pg, "claude_model", "claude-haiku-4-5-20251001")
         call = resolve_active_call_params(self.pg, stream=True, max_tokens=1000, model=_model)
         claude_kw, sent_params = llm_client.build_provider_payload(
@@ -969,6 +984,9 @@ class AdaptivePayloadEngine:
         )
         self._last_call_sent_params = sent_params
         try:
+            # AsyncAnthropic の単一 create を wait_for(call.timeout) で縛る。executor スレッドを使わない
+            # ので deadline 超過時は cancel で HTTP リクエストごと打ち切られ、猶予も居残りも無い。
+            # max_retries=0 で SDK 内 retry による deadline 超過も防ぐ。
             _c = (client.with_options(timeout=call.timeout, max_retries=0)
                   if hasattr(client, "with_options") else client)
             resp = await asyncio.wait_for(_c.messages.create(**claude_kw), timeout=call.timeout)
@@ -986,6 +1004,7 @@ class AdaptivePayloadEngine:
             self._last_call_timeout = True
             return None
         except Exception as e:
+            # APIStatusError 等は HTTP status を持つ（4xx≠429 → 恒久失敗分類に使う）。
             _sc = getattr(e, "status_code", None)
             if isinstance(_sc, int):
                 self._last_call_bad_status = _sc
@@ -1015,6 +1034,7 @@ class AdaptivePayloadEngine:
             self._last_call_sent_params = sent_params
             async with llm_gate.async_client(timeout=call.timeout, **call.client_kwargs) as client:
                 resp = await client.post(url, **call.headers_kwargs(url), json=_body)
+            # 判定結果は await（client の close）の後で書く（並行呼び出しに上書きさせない）。
             if resp.status_code == 200:
                 data = resp.json()
                 if llm_client._gemini_block_reason(data) is not None:
