@@ -31,6 +31,7 @@ _RE_PRUNE = re.compile(r"^\d+\s*件$")
 _RE_BOOL = re.compile(r"^(?:True|False|true|false)$")
 _RE_INT = re.compile(r"^\d{1,18}$")
 _RE_KEYS = re.compile(r"^keys=[A-Za-z0-9_.,-]*$")
+_RE_CONN_ID = re.compile(r"^id=[a-z0-9_-]{1,40}$")
 _RE_PROVIDER = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
 _RE_REASON = re.compile(r"^[A-Za-z0-9_.:-]{0,64}$")
 _RE_SCHED_ADD = re.compile(r"^(\S+)\s+\((\d+(?:\.\d+)?)h\)$")
@@ -58,6 +59,11 @@ AUDIT_DETAIL_ACTIONS: frozenset[str] = frozenset({
     "mfa_email_settings_test",
     "server_settings_update",
     "server_settings_delete",
+    "llm_connection_create",
+    "llm_connection_update",
+    "llm_connection_delete",
+    "llm_connection_duplicate",
+    "llm_connection_secret_delete",
     "llm_connection_test",
     "llm_models_fetch",
     "context_chat_create",
@@ -286,6 +292,9 @@ def sanitize_audit_detail(action: str, raw_detail: Any, *, mask_fn=None) -> tupl
         return (text, False) if text.lower() == "cleared=true" else (AUDIT_DETAIL_HIDDEN, True)
     if act in ("server_settings_update", "server_settings_delete"):
         return (text, False) if _RE_KEYS.fullmatch(text) else (AUDIT_DETAIL_HIDDEN, True)
+    if act in ("llm_connection_create", "llm_connection_update", "llm_connection_delete",
+               "llm_connection_duplicate", "llm_connection_secret_delete"):
+        return (text, False) if _RE_CONN_ID.fullmatch(text) else (AUDIT_DETAIL_HIDDEN, True)
     if act == "context_chat_create":
         return (text, False) if _RE_CHAT_CREATE.fullmatch(text) else (AUDIT_DETAIL_HIDDEN, True)
     if act == "context_chat_turn":
