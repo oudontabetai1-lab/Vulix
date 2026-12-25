@@ -775,13 +775,32 @@
     refreshBtn.className = 'history-btn';
     refreshBtn.textContent = '↻ 更新';
 
+    const exportLinks = document.createElement('div');
+    exportLinks.id = 'findingsExportLinks';
+    exportLinks.className = 'findings-export-group';
+    exportLinks.hidden = true;
+
+    const sarifLink = document.createElement('a');
+    sarifLink.id = 'findingsSarifLink';
+    sarifLink.className = 'history-btn';
+    sarifLink.textContent = 'SARIF';
+    sarifLink.hidden = true;
+
+    const jsonLink = document.createElement('a');
+    jsonLink.id = 'findingsJsonLink';
+    jsonLink.className = 'history-btn';
+    jsonLink.textContent = 'JSON';
+    jsonLink.hidden = true;
+
+    exportLinks.append(sarifLink, jsonLink);
+
     const countSummary = document.createElement('div');
     countSummary.id = 'findingsCountSummary';
     countSummary.className = 'findings-count-summary';
     countSummary.setAttribute('role', 'status');
     countSummary.setAttribute('aria-live', 'polite');
 
-    row1.append(scanGroup, refreshBtn, countSummary);
+    row1.append(scanGroup, refreshBtn, exportLinks, countSummary);
 
     // Row 2: Filters & Search
     const row2 = document.createElement('div');
@@ -927,6 +946,9 @@
       root: root,
       scanSelect: scanSelect,
       refreshBtn: refreshBtn,
+      exportLinks: exportLinks,
+      sarifLink: sarifLink,
+      jsonLink: jsonLink,
       countSummary: countSummary,
       sevSelect: sevSelect,
       typeSelect: typeSelect,
@@ -1787,10 +1809,38 @@
       }
     }
 
+    function updateExportLinks(scanId) {
+      if (!dom.exportLinks || !dom.sarifLink || !dom.jsonLink) return;
+      const scan = scanId ? allScans.find(function (s) { return s && s.id === scanId; }) : null;
+      const id = scan && scan.id ? String(scan.id) : '';
+      const hasSarif = Boolean(id && scan.sarif_available);
+      const hasJson = Boolean(id && scan.json_available);
+      if (hasSarif) {
+        dom.sarifLink.href = `/reports/${encodeURIComponent(id)}/report.sarif`;
+        dom.sarifLink.download = `wscan-${id}.sarif`;
+        dom.sarifLink.setAttribute('aria-label', `Scan ${id} の SARIF を出力`);
+        dom.sarifLink.hidden = false;
+      } else {
+        dom.sarifLink.hidden = true;
+        if (typeof dom.sarifLink.removeAttribute === 'function') dom.sarifLink.removeAttribute('href');
+      }
+      if (hasJson) {
+        dom.jsonLink.href = `/reports/${encodeURIComponent(id)}/evidence.json`;
+        dom.jsonLink.download = `wscan-${id}.json`;
+        dom.jsonLink.setAttribute('aria-label', `Scan ${id} の JSON を出力`);
+        dom.jsonLink.hidden = false;
+      } else {
+        dom.jsonLink.hidden = true;
+        if (typeof dom.jsonLink.removeAttribute === 'function') dom.jsonLink.removeAttribute('href');
+      }
+      dom.exportLinks.hidden = !hasSarif && !hasJson;
+    }
+
     async function loadFindingsForScan(scanId, targetFindingId) {
       if (!scanId) return;
       const mySeq = ++findingsLoadSeq;
       currentScanId = scanId;
+      updateExportLinks(scanId);
       crossTrafficCache = new Map();
       findingsUnavailable = false;
       dom.listStatus.hidden = false;
@@ -1934,6 +1984,7 @@
         dom.scanSelect.replaceChildren();
 
         if (allScans.length === 0) {
+          updateExportLinks(null);
           dom.listStatus.className = 'ui-status loading';
           dom.listStatus.textContent = 'スキャン履歴がありません。';
           return;
@@ -1955,6 +2006,7 @@
         if (targetScanId) {
           const foundScan = allScans.some(function (s) { return s.id === targetScanId; });
           if (!foundScan) {
+            updateExportLinks(null);
             dom.listStatus.className = 'ui-status unavailable';
             dom.listStatus.textContent = `指定された Scan ID "${targetScanId}" は見つかりません。削除済みまたは存在しない可能性があります。`;
             renderDetail(null);

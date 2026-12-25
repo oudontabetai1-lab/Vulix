@@ -701,15 +701,18 @@ class AdaptivePayloadEngine:
             _is_unavail = getattr(self.pg, "is_llm_unavailable", None)
             if callable(_is_unavail) and _is_unavail(_avail_key):
                 return None, "unavailable", "unavailable"
+            from .payload_gen import resolve_active_call_params
+            _slot = resolve_active_call_params(self.pg, stream=True, max_tokens=1000).slot
             with llm_gate.bind_pg(self.pg, purpose="mutate_payload", provider=provider) as bound:
-                if provider == "claude":
-                    raw = await self._stream_claude(safe_prompt)
-                elif provider == "openai":
-                    raw = await self._stream_openai(safe_prompt)
-                elif provider == "gemini":
-                    raw = await self._call_gemini(safe_prompt)
-                else:
-                    raw = await self._stream_ollama(safe_prompt)
+                async with _slot():
+                    if provider == "claude":
+                        raw = await self._stream_claude(safe_prompt)
+                    elif provider == "openai":
+                        raw = await self._stream_openai(safe_prompt)
+                    elif provider == "gemini":
+                        raw = await self._call_gemini(safe_prompt)
+                    else:
+                        raw = await self._stream_ollama(safe_prompt)
             if bound.redirect_status:  # 転送は追わず、これまでどおり状態コードで分類する
                 self._last_call_bad_status = bound.redirect_status
             # LLM 呼び出し観測性。mutate_payload は complete_text 非経由の自前ストリーミング。
@@ -788,19 +791,23 @@ class AdaptivePayloadEngine:
     async def _stream_ollama(self, prompt: str) -> Optional[str]:
         import httpx
         import asyncio
+        from .payload_gen import resolve_active_call_params
         full = ""
+        call = resolve_active_call_params(self.pg, stream=True, max_tokens=1000)
 
         async def _run() -> None:
             nonlocal full
-            async with llm_gate.async_client(timeout=self.pg.llm_stream_timeout_seconds) as client:
+            _u = f"{self.pg.ollama_url}/api/generate"
+            async with llm_gate.async_client(timeout=call.timeout, **call.client_kwargs) as client:
                 async with client.stream(
                     "POST",
-                    f"{self.pg.ollama_url}/api/generate",
+                    _u,
+                    **call.headers_kwargs(_u),
                     json={
                         "model": self.pg.ollama_model,
                         "prompt": prompt,
                         "stream": True,
-                        "options": {"temperature": 0.8, "num_predict": 1000},
+                        "options": {"temperature": 0.8, "num_predict": call.max_output},
                     },
                 ) as resp:
                     if resp.status_code != 200:
@@ -838,8 +845,9 @@ class AdaptivePayloadEngine:
 
     async def _stream_openai(self, prompt: str) -> Optional[str]:
         from . import llm_endpoint
-        api_key = self.pg.openai_api_key
-        if not api_key:
+        from .payload_gen import resolve_active_call_params
+        call = resolve_active_call_params(self.pg, stream=True, max_tokens=1000)
+        if not call.has_credentials("openai"):
             return None
         import httpx
         import asyncio
@@ -848,15 +856,16 @@ class AdaptivePayloadEngine:
 
         async def _run() -> None:
             nonlocal full
-            async with llm_gate.async_client(timeout=self.pg.llm_stream_timeout_seconds) as client:
+            _u = llm_endpoint.chat_completions_url(self.pg.openai_base_url)
+            async with llm_gate.async_client(timeout=call.timeout, **call.client_kwargs) as client:
                 async with client.stream(
                     "POST",
-                    llm_endpoint.chat_completions_url(self.pg.openai_base_url),
-                    headers={"Authorization": f"Bearer {api_key}"},
+                    _u,
+                    **call.headers_kwargs(_u),
                     json={
                         "model": self.pg.openai_model,
                         "messages": [{"role": "user", "content": prompt}],
-                        "max_tokens": 1000,
+                        "max_tokens": call.max_output,
                         "temperature": 0.8,
                         "stream": True,
                     },
@@ -892,7 +901,7 @@ class AdaptivePayloadEngine:
         try:
             # scalar timeout は操作単位のため、streaming 全体を wait_for で有界化する
             # （llm_stream_timeout_seconds を1応答の上限として効かせる）。
-            await asyncio.wait_for(_run(), timeout=self.pg.llm_stream_timeout_seconds)
+            await asyncio.wait_for(_run(), timeout=call.timeout)
             if status_holder["bad"] is not None:
                 self._last_call_bad_status = status_holder["bad"]
                 self._last_call_refused = bool(status_holder.get("refused"))
@@ -915,22 +924,23 @@ class AdaptivePayloadEngine:
         if not client:
             return None
         import asyncio
+        from .payload_gen import resolve_active_call_params
         # role 解決済みモデルは async 文脈（use_role("adaptive") 内）でそのまま読める。
         _model = getattr(self.pg, "claude_model", "claude-haiku-4-5-20251001")
-        _timeout = self.pg.llm_stream_timeout_seconds
+        call = resolve_active_call_params(self.pg, stream=True, max_tokens=1000)
         try:
-            # AsyncAnthropic の単一 create を wait_for(_timeout) で縛る。executor スレッドを使わない
+            # AsyncAnthropic の単一 create を wait_for(call.timeout) で縛る。executor スレッドを使わない
             # ので deadline 超過時は cancel で HTTP リクエストごと打ち切られ、猶予も居残りも無い。
             # max_retries=0 で SDK 内 retry による deadline 超過も防ぐ。
-            _c = (client.with_options(timeout=_timeout, max_retries=0)
+            _c = (client.with_options(timeout=call.timeout, max_retries=0)
                   if hasattr(client, "with_options") else client)
             resp = await asyncio.wait_for(
                 _c.messages.create(
                     model=_model,
-                    max_tokens=1000,
+                    max_tokens=call.max_output,
                     messages=[{"role": "user", "content": prompt}],
                 ),
-                timeout=_timeout,
+                timeout=call.timeout,
             )
             if getattr(resp, "stop_reason", None) == "refusal":
                 self._last_call_refused = True
@@ -956,23 +966,19 @@ class AdaptivePayloadEngine:
 
     async def _call_gemini(self, prompt: str) -> Optional[str]:
         """Gemini (non-streaming — prints full response after completion)."""
-        api_key = os.environ.get("GEMINI_API_KEY")
-        if not api_key:
+        from .payload_gen import resolve_active_call_params
+        call = resolve_active_call_params(self.pg, stream=True, max_tokens=1000)
+        if not call.has_credentials("gemini"):
             return None
         import httpx
-        # 設定済み stream timeout をそのまま尊重する（60s 上限で縛ると --llm-stream-timeout 120 等の
-        # 明示値が Gemini だけ無視される）。
-        _gemini_to = self.pg.llm_stream_timeout_seconds
         try:
-            async with llm_gate.async_client(timeout=_gemini_to) as client:
-                url = (
-                    f"https://generativelanguage.googleapis.com/v1beta/models/"
-                    f"{self.pg.gemini_model}:generateContent?key={api_key}"
-                )
-                resp = await client.post(
-                    url,
-                    json={"contents": [{"parts": [{"text": prompt}]}]},
-                )
+            url = call.gemini_url(self.pg.gemini_model)
+            _body: dict = {"contents": [{"parts": [{"text": prompt}]}]}
+            _conn = self.pg.active_connection() if callable(getattr(self.pg, "active_connection", None)) else None
+            if _conn is not None and _conn.max_output is not None:
+                _body["generationConfig"] = {"maxOutputTokens": call.max_output}
+            async with llm_gate.async_client(timeout=call.timeout, **call.client_kwargs) as client:
+                resp = await client.post(url, **call.headers_kwargs(url), json=_body)
             # 判定結果は await（client の close）の後で書く（並行呼び出しに上書きさせない）。
             if resp.status_code == 200:
                 data = resp.json()

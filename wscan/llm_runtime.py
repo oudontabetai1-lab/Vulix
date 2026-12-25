@@ -2248,8 +2248,10 @@ class LLMAnalysisRuntime:
                     reservation_finalized = False
 
                     try:
+                        _store = getattr(self.pg, "_secret_store", None)
+                        _mask_cm = output_masks.values_scope(_store.all_secret_values()) if _store is not None else nullcontext()
                         try:
-                            with llm_client.connection_gate(_reserve_for_connection):
+                            with _mask_cm, llm_client.connection_gate(_reserve_for_connection):
                                 raw_res = await asyncio.wait_for(
                                     complete_callable(
                                         self.pg,

@@ -953,8 +953,25 @@ def _protect_agent_llm_input(args: tuple, kwargs: dict, *, decision, endpoint: s
     return (cleaned, *rest), kwargs
 
 
+def agent_saved_connection_error(saved_connection, secret_store) -> str | None:
+    """保存した接続が Agent / Hybrid 偵察で使えるか起動前に確かめ、使えない理由を返す。"""
+    if saved_connection is None:
+        return None
+    prov = saved_connection.provider
+    if prov not in ("claude", "openai", "ollama"):
+        return f"エージェントモードは provider='{prov}' に未対応です（claude / openai / ollama の接続を選んでください）。"
+    req_op = "POST /api/chat" if prov == "ollama" else ("POST /chat/completions" if prov == "openai" else "POST /v1/messages")
+    if saved_connection.allowed_ops is not None and req_op not in saved_connection.allowed_ops:
+        return f"この保存接続は Agent に必要な操作（{req_op}）が許可されていません（operation_not_allowed）。"
+    if saved_connection.auth_type != "none":
+        has_secret = bool(secret_store and secret_store.get_secrets(saved_connection.id, saved_connection.revision))
+        if not has_secret:
+            return "この保存接続には API キーが設定されていません（missing_api_key）。"
+    return None
+
+
 async def _agent_llm_problem(provider: str, base_url: str, ollama_url: str, api_key: str | None,
-                             policy, timeout: float) -> str | None:
+                             policy, timeout: float, *, saved_connection=None, secret_store=None) -> str | None:
     """起動前に接続が使えない理由の種別を返す。使えれば None。
 
     送信ポリシーで拒否された宛先には何も送らない。到達確認はモデル一覧の GET だけで、
@@ -966,32 +983,62 @@ async def _agent_llm_problem(provider: str, base_url: str, ollama_url: str, api_
     from . import llm_endpoint, llm_gate, llm_privacy
     from .llm_client import backoff_seconds
 
-    base = llm_endpoint.resolve_instance_base(provider, base_url) if provider in ("openai", "openai_compatible") else ""
-    endpoint = llm_privacy.resolve_provider_endpoint(provider, openai_base_url=base, ollama_url=ollama_url)
-    decision = llm_privacy.evaluate_egress_policy(policy, provider=provider, endpoint=endpoint)
-    if not decision.allowed:
-        return decision.reason
-    headers: dict[str, str] = {}
-    spec = llm_gate.spec_for(provider, openai_base_url=base, ollama_url=ollama_url, api_key=api_key)
-    operation = "GET /models"
-    if provider == "ollama":
-        url = f"{ollama_url.rstrip('/')}/api/tags"
-        operation = "GET /api/tags"
-    else:
-        if not api_key:
-            return "unavailable"
-        if provider == "claude":
-            url = f"{spec.base_url}/v1/models"
-            operation = "GET /v1/models"
-            headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
+    is_saved = bool(saved_connection is not None and secret_store is not None)
+    if is_saved:
+        if err := agent_saved_connection_error(saved_connection, secret_store):
+            return err
+        provider = saved_connection.provider
+        spec = llm_gate.spec_for_saved(saved_connection, secret_store)
+        base = saved_connection.base_url if provider == "openai" else ""
+        ollama_url = saved_connection.base_url if provider == "ollama" else ollama_url
+        endpoint = (f"{saved_connection.base_url.rstrip('/')}/v1/messages" if provider == "claude"
+                    else llm_privacy.resolve_provider_endpoint(provider, openai_base_url=base, ollama_url=ollama_url))
+        decision = llm_privacy.evaluate_egress_policy(policy, provider=provider, endpoint=endpoint)
+        if not decision.allowed:
+            return decision.reason
+        if provider == "ollama":
+            url, operation = f"{saved_connection.base_url.rstrip('/')}/api/tags", "GET /api/tags"
+        elif provider == "claude":
+            url, operation = f"{saved_connection.base_url.rstrip('/')}/v1/models", "GET /v1/models"
         else:
-            url = llm_endpoint.models_url(base)
-            headers = {"Authorization": f"Bearer {api_key}"}
+            url, operation = llm_endpoint.models_url(saved_connection.base_url), "GET /models"
+        if spec.allowed_ops is not None and operation not in spec.allowed_ops:
+            return None  # 一覧操作が未許可でも推論操作は許可済み。実送信時に境界が検査する。
+        try:
+            headers = llm_gate.apply_saved_headers(
+                spec, secret_store, url, {"anthropic-version": "2023-06-01"} if provider == "claude" else None)
+        except llm_gate.LLMDenied as exc:
+            return exc.reason
+        verify = spec.tls_verify
+        eff_timeout = min(float(timeout), float(spec.timeout) if spec.timeout is not None else 10.0, 10.0)
+    else:
+        base = llm_endpoint.resolve_instance_base(provider, base_url) if provider in ("openai", "openai_compatible") else ""
+        endpoint = llm_privacy.resolve_provider_endpoint(provider, openai_base_url=base, ollama_url=ollama_url)
+        decision = llm_privacy.evaluate_egress_policy(policy, provider=provider, endpoint=endpoint)
+        if not decision.allowed:
+            return decision.reason
+        headers = {}
+        spec = llm_gate.spec_for(provider, openai_base_url=base, ollama_url=ollama_url, api_key=api_key)
+        operation = "GET /models"
+        if provider == "ollama":
+            url = f"{ollama_url.rstrip('/')}/api/tags"
+            operation = "GET /api/tags"
+        else:
+            if not api_key:
+                return "unavailable"
+            if provider == "claude":
+                url = f"{spec.base_url}/v1/models"
+                operation = "GET /v1/models"
+                headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
+            else:
+                url = llm_endpoint.models_url(base)
+                headers = {"Authorization": f"Bearer {api_key}"}
+        verify, eff_timeout = True, min(timeout, 10.0)
     for attempt in range(3):
         try:
             with llm_gate.bind_spec(spec, purpose="agent_preflight", operation=operation,
                                     policy=policy):
-                async with llm_gate.async_client(timeout=min(timeout, 10.0)) as client:
+                async with llm_gate.async_client(timeout=eff_timeout, verify=verify) as client:
                     status = (await client.get(url, headers=headers)).status_code
         except llm_gate.LLMRedirect:
             return "permanent"  # 転送は追わないので、この接続では推論できない
@@ -1019,19 +1066,37 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
                allow_external_llm: bool | None = None,
                allowed_llm_endpoints: tuple[str, ...] | list[str] | None = None,
                api_key_override: str | None = None,
-               max_retries: int = 2):
+               max_retries: int = 2,
+               saved_connection=None,
+               secret_store=None):
     """
     browser-use の BaseChatModel インスタンスを provider 名から生成する。
     """
-    from . import llm_privacy, llm_endpoint as _ep
-    # 送信ポリシーは未指定でも既定（local_only）で必ず判定する（fail closed）。
-    # browser-use がページ内容を直接送るため、Agent では送信先の判定だけが境界になる。
-    resolved_base = _ep.resolve_instance_base(provider, base_url) if provider in ("openai", "openai_compatible") else base_url
-    endpoint = llm_privacy.resolve_provider_endpoint(
-        provider,
-        openai_base_url=resolved_base,
-        ollama_url=ollama_url,
-    )
+    from . import llm_privacy, llm_endpoint as _ep, llm_gate
+    is_saved = bool(saved_connection is not None and secret_store is not None)
+    if is_saved:
+        if err := agent_saved_connection_error(saved_connection, secret_store):
+            raise RuntimeError(err)
+        provider = saved_connection.raw_provider
+        canon_saved = saved_connection.provider
+        resolved_base = saved_connection.base_url if canon_saved != "ollama" else ""
+        if canon_saved == "ollama":
+            ollama_url = saved_connection.base_url
+        if saved_connection.timeout is not None:
+            timeout = (float(saved_connection.timeout) if timeout is None
+                       else min(float(timeout), float(saved_connection.timeout)))
+        if saved_connection.max_retries is not None:
+            max_retries = min(max(0, int(max_retries)), max(0, int(saved_connection.max_retries)))
+    else:
+        resolved_base = _ep.resolve_instance_base(provider, base_url) if provider in ("openai", "openai_compatible") else base_url
+    if is_saved and _ep.canonical_provider(provider) == "claude" and resolved_base:
+        endpoint = f"{resolved_base.rstrip('/')}/v1/messages"
+    else:
+        endpoint = llm_privacy.resolve_provider_endpoint(
+            provider,
+            openai_base_url=resolved_base if _ep.canonical_provider(provider) == "openai" else "",
+            ollama_url=ollama_url,
+        )
     policy = llm_privacy.build_policy(llm_send_policy, allow_external_llm, allowed_llm_endpoints)
     decision = llm_privacy.evaluate_egress_policy(policy, provider=provider, endpoint=endpoint)
     if not decision.allowed:
@@ -1039,58 +1104,79 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
             f"LLM 送信ポリシーによりブロックされました ({decision.reason}): "
             f"{llm_privacy.describe_block_reason(decision.reason)}"
         )
-    from . import llm_gate
+
+    saved_spec = llm_gate.spec_for_saved(saved_connection, secret_store) if is_saved else None
+    eff_verify = saved_spec.tls_verify if saved_spec is not None else True
+    eff_max_output = saved_connection.max_output if is_saved else None
+    eff_concurrency = saved_connection.concurrency if is_saved else None
 
     def _guard(model_obj, key=None):
-        spec = llm_gate.spec_for(
+        spec = saved_spec if saved_spec is not None else llm_gate.spec_for(
             provider, openai_base_url=resolved_base, ollama_url=ollama_url.rstrip("/"), api_key=key)
-        if provider in ("claude", "ollama"):
+        if saved_spec is not None:
+            client = llm_gate.isolate_saved_sdk_client(
+                model_obj.get_client(), provider, spec, secret_store,
+                max_retries_limit=saved_connection.max_retries,
+            )
+            model_obj.get_client = lambda: client
+        elif provider in ("claude", "ollama"):
             # この 2 つは呼び出しごとに env を読み直して SDK クライアントを作る。
             # spec と同じ時点の 1 個に固定する。
             client = model_obj.get_client()
             model_obj.get_client = lambda: client
         return llm_gate.guard_model(
-            model_obj, spec, role="agent", policy=policy, max_retries=max_retries)
+            model_obj, spec, role="agent", policy=policy, max_retries=max_retries,
+            concurrency=eff_concurrency)
 
     if provider == "claude":
         from browser_use.llm import ChatAnthropic
         import os
         import anthropic
-        api_key = os.environ.get("ANTHROPIC_API_KEY")
-        if not api_key:
-            raise RuntimeError("ANTHROPIC_API_KEY 環境変数が設定されていません。")
-        kwargs = {"model": model or "claude-sonnet-4-5-20250929", "api_key": api_key,
-                  "base_url": _ep.anthropic_base_url()}
+        if is_saved:
+            kwargs = {"model": model or "claude-sonnet-4-5-20250929", "api_key": "", "auth_token": "",
+                      "base_url": saved_spec.base_url}
+        else:
+            api_key = os.environ.get("ANTHROPIC_API_KEY")
+            if not api_key:
+                raise RuntimeError("ANTHROPIC_API_KEY 環境変数が設定されていません。")
+            kwargs = {"model": model or "claude-sonnet-4-5-20250929", "api_key": api_key,
+                      "base_url": _ep.anthropic_base_url()}
         # SDK の既定はリダイレクトを追う。送信判定した宛先以外へ送らない。
         kwargs["http_client"] = llm_gate.async_client(
-            anthropic.DefaultAsyncHttpxClient, follow_redirects=False)
+            anthropic.DefaultAsyncHttpxClient, follow_redirects=False, verify=eff_verify)
         kwargs["max_retries"] = 0  # 再試行は guard_model だけで行う
         if timeout is not None:
             kwargs["timeout"] = float(timeout)
+        if eff_max_output is not None:
+            kwargs["max_tokens"] = int(eff_max_output)
         return _guard(ChatAnthropic(**kwargs))
 
     elif provider in ("openai", "openai_compatible"):
         from browser_use.llm import ChatOpenAI
         import openai
         from . import llm_endpoint
-        api_key = api_key_override or llm_endpoint.resolve_api_key(
-            provider, llm_endpoint.resolve_instance_base(provider, base_url))
-        if not api_key:
-            raise RuntimeError(
-                "API キーが設定されていません（WSCAN_LLM_API_KEY または OPENAI_API_KEY）。"
-            )
-        # ベース URL は provider の意図で解決する（明示 base_url ＞ [互換のみ]env ＞
-        # 公式既定）。公式 openai は env が設定されていても既定(公式)を使い、
-        # openai_compatible のときだけカスタムエンドポイントへ向ける。値はここで
-        # 解決して直接渡すため、グローバル env を書き換えない（operator 設定を壊さない）。
-        kwargs = {"model": model or "gpt-4o-mini", "api_key": api_key}
+        if is_saved:
+            saved_key = (secret_store.get_secrets(saved_spec.connection_id, saved_spec.revision)[0]
+                         if (saved_spec.auth_type == "bearer" and saved_spec.secrets) else "saved-non-bearer")
+            kwargs = {"model": model or "gpt-4o-mini", "api_key": saved_key,
+                      "organization": "", "project": "", "base_url": saved_spec.base_url}
+            api_key = None
+        else:
+            api_key = api_key_override if api_key_override is not None else llm_endpoint.resolve_api_key(
+                provider, llm_endpoint.resolve_instance_base(provider, base_url))
+            if not api_key:
+                raise RuntimeError(
+                    "API キーが設定されていません（WSCAN_LLM_API_KEY または OPENAI_API_KEY）。"
+                )
+            kwargs = {"model": model or "gpt-4o-mini", "api_key": api_key,
+                      "base_url": llm_endpoint.resolve_instance_base(provider, base_url)}
         kwargs["http_client"] = llm_gate.async_client(
-            openai.DefaultAsyncHttpxClient, follow_redirects=False)
+            openai.DefaultAsyncHttpxClient, follow_redirects=False, verify=eff_verify)
         kwargs["max_retries"] = 0  # 再試行は guard_model だけで行う
         if timeout is not None:
             kwargs["timeout"] = float(timeout)
-        # 公式既定でも明示する。省略すると SDK が OPENAI_BASE_URL を読み、判定した宛先と食い違う。
-        kwargs["base_url"] = llm_endpoint.resolve_instance_base(provider, base_url)
+        if eff_max_output is not None:
+            kwargs["max_completion_tokens"] = int(eff_max_output)
         return _guard(ChatOpenAI(**kwargs), api_key)
 
     elif provider == "ollama":
@@ -1106,9 +1192,12 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
             )
         # ollama ライブラリは既定でリダイレクトを追うため止める（許可外の宛先へ送らない）。
         kwargs = {"model": model_name, "host": host, "client_params": {
-            "follow_redirects": False, "event_hooks": llm_gate.async_event_hooks()}}
+            "follow_redirects": False, "verify": eff_verify,
+            "event_hooks": llm_gate.async_event_hooks(verify=eff_verify)}}
         if timeout is not None:
             kwargs["timeout"] = float(timeout)
+        if eff_max_output is not None:
+            kwargs["ollama_options"] = {"num_predict": int(eff_max_output)}
         return _guard(ChatOllama(**kwargs))
 
     else:
@@ -1297,6 +1386,10 @@ class AgentBrowserScanner:
         llm_send_policy: str | None = None,
         allow_external_llm: bool | None = None,
         allowed_llm_endpoints: tuple[str, ...] | list[str] | None = None,
+        saved_connection=None,
+        secret_store=None,
+        config_snapshot=None,
+        llm_api_key: str | None = None,
     ):
         # CDP / SecurityWatchdog が scheme 無し URL を拒否するため補完する。
         raw_target_url = str(target_url or "").strip()
@@ -1368,11 +1461,15 @@ class AgentBrowserScanner:
         except (TypeError, ValueError):
             self.llm_timeout_seconds = 30.0
         self.llm_send_policy = llm_send_policy
+        self.saved_connection = saved_connection
+        self.secret_store = secret_store
+        self.config_snapshot = config_snapshot
         self.allow_external_llm = allow_external_llm
         # 明示されたフォールバック候補 (EffectiveLLM, API キー)。起動前の選択にだけ使う。
         self.llm_fallbacks = list(llm_fallbacks or [])
         self.llm_max_retries = max(0, int(llm_max_retries))
-        self.llm_api_key: str | None = None
+        # None は環境変数の既定。文字列は ``llm_connection`` で選んだ接続のキーだけ（"" は api_key_env の値が無い）。
+        self.llm_api_key = llm_api_key
         self.llm_connection_trace: dict[str, str] = {}
         self.llm_input_block_gaps: list[str] = []
         self.allowed_llm_endpoints = allowed_llm_endpoints
@@ -2617,31 +2714,57 @@ class AgentBrowserScanner:
         policy = llm_privacy.build_policy(
             self.llm_send_policy, self.allow_external_llm, self.allowed_llm_endpoints,
         )
-        key = (
-            os.environ.get("ANTHROPIC_API_KEY") if self.llm_provider == "claude"
-            else llm_endpoint.resolve_api_key(
-                self.llm_provider,
-                llm_endpoint.resolve_instance_base(self.llm_provider, self.llm_base_url))
-        )
+        # 保存接続が主のときは env のキーを一切読まない。
+        if self.saved_connection is not None:
+            key = None
+        elif self.llm_api_key is not None:
+            key = self.llm_api_key
+        else:
+            key = (
+                os.environ.get("ANTHROPIC_API_KEY") if self.llm_provider == "claude"
+                else llm_endpoint.resolve_api_key(
+                    self.llm_provider,
+                    llm_endpoint.resolve_instance_base(self.llm_provider, self.llm_base_url))
+            )
         reason = await _agent_llm_problem(
             self.llm_provider, self.llm_base_url, self.ollama_url, key, policy, self.llm_timeout_seconds,
+            saved_connection=self.saved_connection, secret_store=self.secret_store,
         )
         if reason is None:
             return
         for eff, candidate_key in self.llm_fallbacks:
             if eff.provider not in ("claude", "openai", "ollama"):
                 continue  # browser-use 経路が対応しない provider
-            base_url = eff.base_url if eff.provider == "openai" else ""
-            ollama_url = eff.base_url if eff.provider == "ollama" else self.ollama_url
-            if eff.provider == "claude":
-                candidate_key = os.environ.get("ANTHROPIC_API_KEY")
+            snap_conn = (self.config_snapshot.get_connection(eff.connection_id)
+                         if getattr(self, "config_snapshot", None) is not None else None)
+            cand_saved = snap_conn if (snap_conn is not None and snap_conn.saved) else None
+            if cand_saved is not None:
+                cand_prov = cand_saved.raw_provider
+                base_url = cand_saved.base_url if cand_saved.provider != "ollama" else ""
+                ollama_url = cand_saved.base_url if cand_saved.provider == "ollama" else self.ollama_url
+                cand_key = None
+                cand_store = self.secret_store
+            else:
+                cand_prov = eff.provider
+                base_url = eff.base_url if eff.provider == "openai" else ""
+                ollama_url = eff.base_url if eff.provider == "ollama" else self.ollama_url
+                cand_key = os.environ.get("ANTHROPIC_API_KEY") if eff.provider == "claude" else candidate_key
+                cand_store = None
             if await _agent_llm_problem(
-                eff.provider, base_url, ollama_url, candidate_key, policy, self.llm_timeout_seconds,
+                cand_prov, base_url, ollama_url, cand_key, policy, self.llm_timeout_seconds,
+                saved_connection=cand_saved, secret_store=cand_store,
             ) is not None:
                 continue
-            self.llm_provider, self.llm_model = eff.provider, eff.model
+            self.saved_connection = cand_saved
+            self.llm_provider = cand_prov
+            self.llm_model = eff.model or (cand_saved.model if cand_saved is not None else "")
             self.llm_base_url, self.ollama_url = base_url, ollama_url
-            self.llm_api_key = candidate_key if eff.provider == "openai" else None
+            self.llm_api_key = cand_key if (cand_saved is None and eff.provider == "openai") else None
+            if cand_saved is not None:
+                if cand_saved.timeout is not None:
+                    self.llm_timeout_seconds = min(float(self.llm_timeout_seconds), float(cand_saved.timeout))
+                if cand_saved.max_retries is not None:
+                    self.llm_max_retries = min(max(0, int(self.llm_max_retries)), max(0, int(cand_saved.max_retries)))
             self.llm_connection_trace = {
                 "connection_id": eff.connection_id,
                 "fallback_from": "agent-primary", "fallback_reason": reason,
@@ -2740,18 +2863,24 @@ class AgentBrowserScanner:
                 allow_external_llm=self.allow_external_llm,
                 allowed_llm_endpoints=self.allowed_llm_endpoints,
                 api_key_override=self.llm_api_key,
+                saved_connection=self.saved_connection,
+                secret_store=self.secret_store,
             )
             try:
                 from browser_use.llm.messages import SystemMessage, UserMessage
             except ImportError:
                 SystemMessage = None
                 UserMessage = None
-            endpoint = llm_privacy.resolve_provider_endpoint(
-                self.llm_provider,
-                openai_base_url=llm_endpoint.resolve_instance_base(self.llm_provider, self.llm_base_url)
-                if self.llm_provider in ("openai", "openai_compatible") else "",
-                ollama_url=self.ollama_url,
-            )
+            if (self.saved_connection is not None and self.saved_connection.provider == "claude"
+                    and self.saved_connection.base_url):
+                endpoint = f"{self.saved_connection.base_url.rstrip('/')}/v1/messages"
+            else:
+                endpoint = llm_privacy.resolve_provider_endpoint(
+                    self.llm_provider,
+                    openai_base_url=llm_endpoint.resolve_instance_base(self.llm_provider, self.llm_base_url)
+                    if self.llm_provider in ("openai", "openai_compatible") else "",
+                    ollama_url=self.ollama_url,
+                )
             decision = llm_privacy.evaluate_egress_policy(
                 llm_privacy.build_policy(
                     self.llm_send_policy,
@@ -2949,7 +3078,9 @@ class AgentBrowserScanner:
                              llm_send_policy=self.llm_send_policy,
                              allow_external_llm=self.allow_external_llm,
                              allowed_llm_endpoints=self.allowed_llm_endpoints,
-                             api_key_override=self.llm_api_key)
+                             api_key_override=self.llm_api_key,
+                             saved_connection=self.saved_connection,
+                             secret_store=self.secret_store)
         except (RuntimeError, ImportError, llm_gate.LLMDenied) as e:
             # ImportError(ModuleNotFoundError 含む)= browser-use 未導入。`_build_llm` は
             # `from browser_use.llm import ...` を実行するため、後段の except ImportError より
@@ -3052,15 +3183,26 @@ class AgentBrowserScanner:
             import httpx
             from . import llm_gate, llm_privacy as _show_privacy
             try:
+                _is_show_saved = bool(self.saved_connection is not None and self.secret_store is not None)
+                _show_spec = (llm_gate.spec_for_saved(self.saved_connection, self.secret_store)
+                              if _is_show_saved
+                              else llm_gate.spec_for("ollama", ollama_url=self.ollama_url.rstrip("/")))
+                _show_url = _show_spec.base_url.rstrip("/") + "/api/show"
+                _show_hdrs = (llm_gate.apply_saved_headers(_show_spec, self.secret_store, _show_url)
+                              if _is_show_saved else {})
+                _show_to = min(5.0, float(_show_spec.timeout)) if _show_spec.timeout is not None else 5.0
                 with llm_gate.bind_spec(
-                    llm_gate.spec_for("ollama", ollama_url=self.ollama_url.rstrip("/")),
+                    _show_spec,
                     purpose="capability", operation="POST /api/show",
                     policy=_show_privacy.build_policy(
                         self.llm_send_policy, self.allow_external_llm, self.allowed_llm_endpoints),
                 ):
-                    async with llm_gate.async_client(timeout=5) as client:
+                    async with llm_gate.async_client(
+                        timeout=_show_to, **({"verify": _show_spec.tls_verify} if _is_show_saved else {})
+                    ) as client:
                         response = await client.post(
-                            self.ollama_url.rstrip("/") + "/api/show",
+                            _show_url,
+                            **({"headers": _show_hdrs} if _show_hdrs else {}),
                             json={"model": self.llm_model or "llama3"},
                         )
                         response.raise_for_status()
