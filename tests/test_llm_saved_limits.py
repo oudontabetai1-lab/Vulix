@@ -215,3 +215,38 @@ def test_setup_masks_a_saved_key_echoed_by_the_model(tmp_path, monkeypatch, wire
         asyncio.run(main.run_setup(main.parse_args(["setup", "login page"])))
     out = capsys.readouterr().out
     assert wire["timeouts"] and "key " in out and KEY not in out
+
+
+@pytest.mark.parametrize("mode", ["agent_mode", "hybrid_mode"])
+@pytest.mark.parametrize("cid,expected", [("y1", "sk-yaml-limits-000333"), ("y2", "")])
+def test_serve_gives_the_agent_only_the_selected_key(tmp_path, monkeypatch, mode, cid, expected):
+    captured = _isolate(monkeypatch, tmp_path)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-dummy")
+    monkeypatch.setenv("Y1_KEY", "sk-yaml-limits-000333")
+    connections = [{"id": i, "provider": "openai_compatible", "base_url": BASE, "model": "m"} for i in ("y1", "y2")]
+    connections[0]["api_key_env"] = "Y1_KEY"
+    config = tmp_path / "wscan.yaml"
+    config.write_text(json.dumps({"llm": {"connections": connections}}), encoding="utf-8")
+    monkeypatch.setattr(main, "_CFG", main._load_config(config))
+    keys: list = []
+
+    async def run(self):  # AgentEngine を通して scanner に届いたキーを見る
+        keys.append(self.llm_api_key)
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(agent_browser.AgentBrowserScanner, "run", run)
+
+    async def scenario():
+        async with _serve(monkeypatch) as client:
+            async with asyncio.timeout(30):
+                while not keys:
+                    await client.post("/api/v1/scan", json={"config": {
+                        "url": "http://fixture.test/", mode: True, "llm_connection": cid}})
+                    await asyncio.sleep(0.3)
+            if mode == "hybrid_mode":
+                await _until(lambda: captured)
+
+    asyncio.run(scenario())
+    assert keys[0] == expected
+    if mode == "hybrid_mode":
+        assert captured[0]["saved_llm"].connection_id == cid

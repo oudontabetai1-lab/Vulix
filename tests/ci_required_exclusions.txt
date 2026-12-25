@@ -420,3 +420,4 @@ tests/test_llm_sdk_boundary.py # opt-in (WSCAN_LLM_SDK_TESTS=1): needs browser-u
 tests/test_llm_saved_wiring.py::test_real_loopback_server_all_4_providers_settings_env_isolation_and_redirects # local loopback ThreadingHTTPServer (127.0.0.1:0) mock server for 4-provider wiring and SDK env isolation (SERVER_PATTERN -> server/app in ci_test_selection)
 tests/test_llm_saved_limits.py::test_serve_loop_survives_a_connection_that_vanished_before_start # starts a loopback serve process
 tests/test_llm_unused_saved_connections.py::test_serve_scan_hybrid_and_agent # starts a loopback serve process
+tests/test_llm_saved_limits.py::test_serve_gives_the_agent_only_the_selected_key # starts a loopback serve process
