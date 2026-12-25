@@ -959,9 +959,16 @@ def test_every_agent_construction_passes_the_retry_setting():
     seen = []
     for name in ("main.py", "wscan/agent_engine.py", "wscan/llm_agent_browser.py",
                  "wscan/workspace_exploration.py"):
-        for node in ast.walk(_tree(ROOT / name)):
+        tree = _tree(ROOT / name)
+        # ``**name`` で渡す形は、同じファイルの ``name = dict(...)`` の引数名を見る。
+        packed = {t.id: [k.arg for k in a.value.keywords] for a in ast.walk(tree)
+                  if isinstance(a, ast.Assign) and isinstance(a.value, ast.Call) and _name(a.value.func) == "dict"
+                  for t in a.targets if isinstance(t, ast.Name)}
+        for node in ast.walk(tree):
             if isinstance(node, ast.Call) and _name(node.func) in wanted:
                 seen.append(_name(node.func))
-                keywords = [k.arg for k in node.keywords]
+                keywords = [k.arg for k in node.keywords] + [
+                    a for k in node.keywords if k.arg is None and isinstance(k.value, ast.Name)
+                    for a in packed.get(k.value.id, ())]
                 assert wanted[_name(node.func)] in keywords, f"{name}:{node.lineno}"
     assert set(seen) == set(wanted)

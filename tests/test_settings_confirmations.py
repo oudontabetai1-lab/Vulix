@@ -82,6 +82,8 @@ TABLE = [
     ("llm_connection_copy_secret", False, True, True),
     ("llm_connection_in_use", False, True, True),
     ("llm_unreadable_cleanup", False, True, True),
+    ("llm_external_fallback", [], ["ext"], True),
+    ("llm_external_fallback", ["ext"], [], False),
 ]
 
 

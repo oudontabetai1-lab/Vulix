@@ -299,6 +299,7 @@ import_sources:
   - wscan/llm_client.py
   - wscan/llm_gate.py
   - wscan/llm_settings.py
+  - wscan/llm_settings_api.py
   - wscan/llm_web_tools.py
   - wscan/notification.py
   - wscan/payload_gen.py

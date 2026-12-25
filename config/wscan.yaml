@@ -178,6 +178,7 @@ llm:
   # 役割別の上書き（{role: [connection_id]}）。空リストは「この役割は切り替えない」、
   # キーが無い役割は fallback_connections を継承する。
   role_fallbacks: {}
+  # 上の空の fallback_connections と下の continue は内蔵値と同じなので「指定なし」です（画面の API で保存した値を使います）。
   # 主接続と候補がすべて使えないときの動作
   #   continue : LLM なしで決定論の検査を続ける
   #   pause    : 一時停止して再開か中止を選ぶ（操作画面が無い実行では stop 扱い）

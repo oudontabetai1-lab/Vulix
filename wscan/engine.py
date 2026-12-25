@@ -1020,6 +1020,8 @@ def _adaptive_llm_fixable(pg) -> bool:
     snapshot = getattr(pg, "config_snapshot", None)
     if snapshot is None:
         return False
+    if hasattr(snapshot, "is_role_disabled") and snapshot.is_role_disabled("adaptive"):
+        return False
     if snapshot.corrupt_blocked or snapshot.role_error("adaptive"):
         return True
     from . import llm_privacy
@@ -9127,7 +9129,7 @@ class ScanEngine:
                         for note in self.wave_errors[_scan_note_start:]
                     ):
                         self.wave_errors.append(f"baseline_llm_unrecovered:{check_name}:{_baseline_status}")
-                elif _baseline_status in {"unavailable", "permanent", "ok"}:
+                elif _baseline_status in {"unavailable", "permanent", "ok", "context_exceeded"}:
                     if _checkpoint_state is not None:
                         _checkpoint_state.clear_baseline_unrecovered_ip(ip, check_name)
                 if _field_check_checkpointable(
