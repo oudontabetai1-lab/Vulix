@@ -128,6 +128,17 @@ def test_resume_sends_only_what_was_not_sent(tmp_path, check, vulnerable):
     assert bool(engine.all_findings) is vulnerable
 
 
+@pytest.mark.parametrize("unsent,baselines", [("<b data-a4>", 1), ("1) AND (1=1", 2)])
+def test_resumed_sqli_measures_variance_only_for_a_boolean_check(tmp_path, monkeypatch, unsent, baselines):
+    """自然変動は boolean 判定だけが使う。組の値が残る再開だけ、基準値を 2 回取る。"""
+    monkeypatch.setattr(f"{__name__}.ADAPTIVE", ["<b data-a1>", "<b data-a2>", unsent])
+    _run(tmp_path, "sqli", abort_on=_payload("data-a2"))
+    _, second = _run(tmp_path, "sqli", resume=True)
+
+    assert unsent in _posts(second)
+    assert _posts(second).count(BASELINES["sqli"]) == baselines
+
+
 @pytest.mark.parametrize("check", ["os", "path_traversal"])
 def test_resumed_unit_sends_the_baseline_once(tmp_path, check):
     _run(tmp_path, check, abort_on=_payload("data-a2"))

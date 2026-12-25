@@ -600,9 +600,15 @@ class SQLiScanner(BaseScanner):
 
         # Second baseline to measure natural response length variance
         # (dynamic content like ads/timestamps can shift length by hundreds of bytes)
-        # 再開した単位では基準値を送り直すのは 1 回だけ（自然変動は 0 とみなす）
+        # 再開した単位で基準値を送り直すのは 1 回だけ。ただし自然変動を使う boolean 判定が
+        # 残る場合は 2 回測る（0 とみなすと、動的なページで誤検知が増える）。
+        single_baseline = self._resumed_adaptive_unit(ip) and not any(
+            value in pair for pair in BOOLEAN_PAIRS
+            for value in [*payloads, *(v for phase in ("evolution", "mutation") for v in
+                                       self._drop_sent_on_resume(
+                                           ip, self._candidate_snapshot(ip, phase)[1] or []))])
         baseline_source2, baseline_pair2 = (
-            (baseline_source, baseline_pair) if self._resumed_adaptive_unit(ip)
+            (baseline_source, baseline_pair) if single_baseline
             else await self._get_baseline(ip))
         current_url2 = self._current_page_url(ip.url, baseline_pair2)
         base_status2 = _pair_status(baseline_pair2)
