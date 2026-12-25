@@ -1755,7 +1755,9 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
         if coverage.get("user_skipped_count"):
             items = "".join(
                 f"<li><code>{self._escape(row.get('field', ''))}</code> "
-                f"({self._escape(row.get('location', ''))}) {self._escape(row.get('url', ''))}</li>"
+                f"({self._escape(row.get('location', ''))}) {self._escape(row.get('url', ''))}"
+                + (f" — {t('report.coverage.user_skipped.' + row['reason'])}" if row.get("reason") else "")
+                + "</li>"
                 for row in coverage.get("user_skipped", [])
             )
             user_skipped_html = (

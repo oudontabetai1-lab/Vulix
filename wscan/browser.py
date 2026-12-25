@@ -5,6 +5,7 @@ Playwright-based browser automation with evidence collection.
 import asyncio
 import base64
 import collections
+import hashlib
 import json
 import logging
 import re
@@ -31,6 +32,7 @@ from .form_validation import (
 from .header_scope import headers_allowed_for_url
 from .proxy_relay import start_proxy_relay
 from .tls_config import TLSConfig
+from .token_lifecycle import is_token_field_name
 from .url_normalize import normalize_proxy_server, split_proxy_credentials
 from .url_scope import origin_string
 
@@ -169,6 +171,12 @@ _SESSION_ENDING_TEXT_RE = re.compile(
     r"|ログアウト|サインアウト|ログオフ|サインオフ",
     flags=re.I,
 )
+
+
+def _hidden_digest(pairs) -> str:
+    """フォームを見分けるための hidden 欄の要約。token 欄の値は読み込みごとに変わるので使わない。"""
+    content = json.dumps([[name, "" if is_token_field_name(name) else value] for name, value in pairs])
+    return hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()[:16]
 
 
 def looks_like_url_ref(value: str) -> bool:
@@ -2393,6 +2401,8 @@ class BrowserManager:
                             });
                         });
                         if (inputs.length > 0) {
+                            const hidden = Array.from(form.querySelectorAll('input[type=hidden]'))
+                                .map(el => [el.name || el.id || '', el.value]);
                             const submit = form.querySelector('[type=submit], button');
                             const submitAction = submit ? submit.getAttribute('formaction') : '';
                             const submitMethod = submit ? submit.getAttribute('formmethod') : '';
@@ -2410,12 +2420,16 @@ class BrowserManager:
                                 method: (submitMethod || form.method || 'GET').toUpperCase(),
                                 labels,
                                 inputs: inputs,
+                                hidden,
                             });
                         }
                     });
                     return results;
                 }
             """)
+            for form in forms:
+                # hidden の生の値はここで捨て、要約だけを持つ
+                form["hidden_digest"] = _hidden_digest(form.pop("hidden", []))
             return forms
         except Exception:
             if raise_on_error:

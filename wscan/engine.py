@@ -436,23 +436,55 @@ def _skip_url_key(url: str) -> str:
     return re.sub("\x1e[^\x1e]*\x1e", "\x1e\x1e", key_url(url))
 
 
-def _form_skip_ref(page_url: str, forms: list, form: dict, name: str) -> tuple:
-    """フォームの欄を指す、番号の振り方に依らない識別子（利用者が飛ばした欄の照合・保存用）。
+def _form_skip_ref(page_url: str, form: dict, name: str) -> tuple:
+    """フォームの欄を指す識別子（利用者が飛ばした欄の照合・保存用）。並び順は使わない。
 
-    同じ method と action で同じ名前の欄を持つ form の中で何番目かで区別する。
+    送り先（クエリを含む）と、欄名・種類・hidden の要約・ボタン文言の要約で区別する。
+    中身が同じフォームは同じ識別子になる（片方だけを検査しない）。
     """
-    def signature(item):
-        return ((item.get("method") or "GET").upper(), urlparse(item.get("action") or page_url).path)
+    content = json.dumps([
+        [(inp.get("name"), inp.get("type")) for inp in form.get("inputs", [])],
+        form.get("hidden_digest", ""), form.get("labels", ""),
+    ])
+    return ("form", _skip_url_key(page_url), (form.get("method") or "GET").upper(),
+            _skip_url_key(urljoin(page_url, form.get("action") or page_url)),
+            hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()[:16], name)
 
-    ordinal = 0
-    for other in forms:
-        if other is form:
-            break
-        if signature(other) == signature(form) and any(
-            inp.get("name") == name for inp in other.get("inputs", [])
-        ):
-            ordinal += 1
-    return ("form", _skip_url_key(page_url), *signature(form), ordinal, name)
+
+def _match_form_skips(skips, page_url: str, forms: list, form: dict, name: str) -> list[tuple]:
+    """この欄に当たる保存済みの指定を ``(指定, 理由)`` で返す（純粋）。理由は 1 対 1 なら ""。
+
+    送り先と中身の両方、送り先だけ、中身だけの順に照合し、どれでも絞れなければ
+    同じ path のフォームすべてに当てる（止めたフォームへ送らないことを優先する）。
+    """
+    ref = _form_skip_ref(page_url, form, name)
+    peers = [_form_skip_ref(page_url, other, name) for other in forms
+             if any(inp.get("name") == name for inp in other.get("inputs", []))]
+
+    def path(url):
+        return urlsplit(url)[:3]
+
+    matches = []
+    for saved in skips:
+        if saved[0] != "form" or saved[1:3] != ref[1:3] or saved[-1] != name:
+            continue
+        near = [peer for peer in peers if path(peer[3]) == path(saved[3])]
+        hit = (
+            [p for p in near if p == saved]
+            or [p for p in near if p[3] == saved[3]]
+            or [p for p in near if p[4] == saved[4]]
+            or near
+        )
+        if ref in hit:
+            reason = "ambiguous" if len(hit) > 1 else "" if hit[0] == saved else "changed"
+            matches.append((saved, reason))
+    return matches
+
+
+_SKIP_REASONS = {
+    "ambiguous": "指定先を見分けられないため、同じ形のフォームをすべて飛ばしました",
+    "changed": "指定したときとフォームが変わっているため、同じ送り先のフォームを飛ばしました",
+}
 
 
 def _prioritized_checks(checks, plan, field_names=()) -> list[str]:
@@ -1913,7 +1945,26 @@ class ScanEngine:
         if target in self._skipped_targets:
             return
         self._skipped_targets.add(target)
-        console.print(f"  [yellow]利用者が飛ばした欄:[/yellow] {name} @ {url}")
+        reason = getattr(self, "_skip_reasons", {}).get((target[0], dom_index, name))
+        console.print(f"  [yellow]利用者が飛ばした欄:[/yellow] {name} @ {url}"
+                      + (f"（{_SKIP_REASONS[reason]}）" if reason else ""))
+
+    def _form_field_skipped(self, page_url: str, forms: list, form: dict, name: str) -> bool:
+        """フォームの欄を利用者が飛ばしたか。1 対 1 で当てられなかった理由を覚える。"""
+        skips = getattr(self, "_user_skips", None)
+        if not skips:
+            return False
+        key = _skip_url_key(page_url)
+        if ("page", key) in skips:
+            return True
+        matches = _match_form_skips(skips, page_url, forms, form, name)
+        reason = next((r for _, r in matches if r), "")
+        if reason:
+            if not hasattr(self, "_skip_reasons"):
+                self._skip_reasons = {}
+            dom = form.get("index", next(i for i, other in enumerate(forms) if other is form))
+            self._skip_reasons[(key, dom, name)] = reason
+        return bool(matches)
 
     def write_skipped(self, url: str, method: str = "POST") -> bool:
         """url への書き込み先の欄を利用者がすべて飛ばしたか（ページ単位の検査が送る前に呼ぶ）。
@@ -1932,7 +1983,8 @@ class ScanEngine:
 
         def api_row(op_url, op_method, pointer):
             name = _api_plan_field_name(op_method, op_url, pointer)
-            return ("api", _skip_url_key(op_url), name), op_url, pointer, "json_body", -1
+            return (ScanEngine._is_user_skipped(self, ("api", _skip_url_key(op_url), name)),
+                    op_url, pointer, "json_body", -1)
 
         rows = [
             api_row(t.url, t.method, pointer)
@@ -1946,7 +1998,7 @@ class ScanEngine:
         ]
         if not rows:
             rows = [
-                (_form_skip_ref(page.url, page.forms, form, inp["name"]),
+                (ScanEngine._form_field_skipped(self, page.url, page.forms, form, inp["name"]),
                  page.url, inp["name"], "form", form.get("index", index))
                 for page in getattr(self, "_skip_pages", [])
                 for index, form in enumerate(page.forms)
@@ -1954,12 +2006,12 @@ class ScanEngine:
                 for inp in form.get("inputs", []) if inp.get("name")
             ]
         if rows:
-            skipped = all(ScanEngine._is_user_skipped(self, row[0]) for row in rows)
+            skipped = all(row[0] for row in rows)
         else:
             skipped = ("page", key) in self._user_skips
         if not skipped:
             return False
-        for _ref, row_url, name, location, dom in rows:
+        for _skipped, row_url, name, location, dom in rows:
             ScanEngine._note_user_skip(self, row_url, name, location, dom)
         _WRITE_SKIPPED.set(True)
         return True
@@ -2195,8 +2247,10 @@ class ScanEngine:
             # 利用者が飛ばした欄は「検査して 0 件」と区別して出す（無ければキーを足さない）
             **({"user_skipped_count": len(self._skipped_targets),
                 "user_skipped": [
-                    {"url": url_scope.redact_url(url), "field": name, "location": location}
-                    for url, location, _dom, name in sorted(self._skipped_targets)
+                    {"url": url_scope.redact_url(url), "field": name, "location": location,
+                     **({"reason": reason} if (reason := getattr(self, "_skip_reasons", {}).get(
+                         (url, dom, name))) else {})}
+                    for url, location, dom, name in sorted(self._skipped_targets)
                 ]} if getattr(self, "_skipped_targets", None) else {}),
             **({"authentication": getattr(self, "authentication_state", {"state": "unknown", "protected_access": "unknown",
                 "configured": bool(getattr(self, "login_url", "") or getattr(self, "cookies", "")
@@ -6225,15 +6279,22 @@ class ScanEngine:
             if target in plans:
                 self._apply_page_edits(plans[target], field_edits)
 
+    def _plan_skip_form(self, page, fp) -> Optional[dict]:
+        """計画の 1 行が指すフォーム。URL パラメータと JSON 本文の欄は None。"""
+        forms = page.forms if page else []
+        if not fp.is_url_param and 0 <= fp.form_index < len(forms) and any(
+            inp.get("name") == fp.name for inp in forms[fp.form_index].get("inputs", [])
+        ):
+            return forms[fp.form_index]
+        return None
+
     def _plan_skip_ref(self, url: str, page, fp) -> tuple:
         """計画の 1 行が指す欄の識別子。"""
         if fp.is_url_param:
             return ("url_param", _skip_url_key(url), fp.name)
-        forms = page.forms if page else []
-        if 0 <= fp.form_index < len(forms) and any(
-            inp.get("name") == fp.name for inp in forms[fp.form_index].get("inputs", [])
-        ):
-            return _form_skip_ref(url, forms, forms[fp.form_index], fp.name)
+        form = self._plan_skip_form(page, fp)
+        if form is not None:
+            return _form_skip_ref(url, form, fp.name)
         return ("api", _skip_url_key(url), fp.name)   # JSON 本文の欄（form を持たない）
 
     def _restore_skip_marks(self, pages: list, plans: dict) -> None:
@@ -6243,13 +6304,23 @@ class ScanEngine:
         for url, plan in plans.items():
             plan.skip = ("page", _skip_url_key(url)) in skips
             for fp in plan.fields:
-                fp.skip = plan.skip or self._plan_skip_ref(url, by_url.get(url), fp) in skips
+                page = by_url.get(url)
+                form = self._plan_skip_form(page, fp)
+                fp.skip = plan.skip or (
+                    ScanEngine._form_field_skipped(self, url, page.forms, form, fp.name)
+                    if form is not None else self._plan_skip_ref(url, page, fp) in skips)
 
     def _record_skip_marks(self, pages: list, plans: dict) -> None:
         """確認後の計画の「飛ばす」を検査全体へ反映し、保存する。解除も反映する。"""
         by_url = {page.url: page for page in pages}
         seen, skipped = set(), set()
         for url, plan in plans.items():
+            page = by_url.get(url)
+            for fp in plan.fields:   # 行に当たっていた指定は、今の行の指定に置き換える
+                form = self._plan_skip_form(page, fp)
+                if form is not None:
+                    seen.update(saved for saved, _ in _match_form_skips(
+                        getattr(self, "_user_skips", set()), url, page.forms, form, fp.name))
             rows = [(self._plan_skip_ref(url, by_url.get(url), fp), fp.skip) for fp in plan.fields]
             # 欄を 1 つでも戻したら、ページごとの指定は解く
             rows.append((("page", _skip_url_key(url)), plan.skip and all(fp.skip for fp in plan.fields)))
@@ -6530,8 +6601,8 @@ class ScanEngine:
             observation_pages=pages,
             attack_plans=plans,
             max_forms=self.max_forms,
-            is_skipped=lambda page, form, name: ScanEngine._is_user_skipped(
-                self, _form_skip_ref(page.url, page.forms, form, name)),
+            is_skipped=lambda page, form, name: ScanEngine._form_field_skipped(
+                self, page.url, page.forms, form, name),
         )
         for cf in chain_findings:
             self._record_finding(cf.finding, source=f"chain:{cf.source_url}→{cf.trigger_url}")
@@ -7971,7 +8042,8 @@ class ScanEngine:
                     (str(item.get("name")), str(item.get("value", "")))
                     for item in form.get("inputs", []) if item.get("name")
                 )
-                field["_skip_ref"] = _form_skip_ref(page.url, page.forms, form, field.get("name", ""))
+                field["_user_skipped"] = ScanEngine._form_field_skipped(
+                    self, page.url, page.forms, form, field.get("name", ""))
                 field_queue.append((fi, dom_idx, field, False))
         page_source = getattr(page, "source", "crawl")
         for param in page.url_params:
@@ -8002,8 +8074,8 @@ class ScanEngine:
         for fi, dom, field, is_url_param in field_queue:
             field_name = field.get("name", f"field_{fi}")
             self._profile(f"  field: {field_name} @ {page.url}")
-            if ScanEngine._is_user_skipped(
-                self, field.get("_skip_ref") or ("url_param", _skip_url_key(page.url), field_name)
+            if field["_user_skipped"] if "_user_skipped" in field else ScanEngine._is_user_skipped(
+                self, ("url_param", _skip_url_key(page.url), field_name)
             ):
                 ScanEngine._note_user_skip(
                     self, page.url, field_name,
@@ -8241,8 +8313,8 @@ class ScanEngine:
             inputs = [
                 inp for inp in form.get("inputs", [])
                 if inp.get("name", "").lower() not in self.exclude_fields
-                and not ScanEngine._is_user_skipped(
-                    self, _form_skip_ref(page.url, page.forms, form, inp.get("name", "")))
+                and not ScanEngine._form_field_skipped(
+                    self, page.url, page.forms, form, inp.get("name", ""))
             ]
 
             # Build a per-field payload map for each relevant check type

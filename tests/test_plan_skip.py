@@ -13,8 +13,11 @@ import pytest
 
 from wscan import output_masks
 from wscan.api_spec_importer import RequestTemplate
+from wscan.attack_planner import FieldAttackPlan, PageAttackPlan
+from wscan.browser import BrowserManager
 from wscan.checkpoint import load_checkpoint
 from wscan.engine import CrawledPage, ScanEngine, _api_plan_field_name, _form_skip_ref
+from wscan.injection_point import InjectionPoint
 from wscan.scanners import SCANNERS
 from wscan.scanners.base import Finding
 from wscan.url_normalize import key_url
@@ -315,11 +318,124 @@ def test_skip_survives_resume_when_the_url_is_masked(tmp_path):
     refs, keys = [], []
     for _run in range(2):
         with output_masks.scope({"target_urls": targets}):
-            refs.append(_form_skip_ref(seen, [], {"method": "POST"}, "comment"))
+            refs.append(_form_skip_ref(seen, {"method": "POST"}, "comment"))
             keys.append(key_url(seen))
     assert keys[0] != keys[1], "永続キーの印は実行ごとに変わる（この前提が無いと確認にならない）"
     assert refs[0] == refs[1]
     assert "dummy-token" not in str(refs)
+
+
+# ── 次の実行で並びや内容が変わっても、止めたフォームへ送らない ──────────────
+LIST = "http://fixture.test/list"
+
+
+def item(action, **extra):
+    return {"method": "POST", "action": action, "inputs": [{"name": "reason", "type": "text"}], **extra}
+
+
+ARCHIVE = item("http://fixture.test/item?do=archive", labels="Archive")
+DELETE = item("http://fixture.test/item?do=delete", labels="Delete")
+
+
+def resumed_sends(out, before, chosen, after):
+    """``before[chosen]`` を飛ばすと決めた後、``after`` の並びを検査する。``(送った form, engine)``。"""
+    engine = make_engine(out, review=False)
+    engine._user_skips = {_form_skip_ref(LIST, before[chosen], "reason")}
+    target = CrawledPage(url=LIST, html="", depth=0, url_params=[],
+                         forms=[{**form, "index": index} for index, form in enumerate(after)])
+
+    async def scenario():
+        await engine._phase_attack([target], await engine._phase_plan([target]))
+
+    asyncio.run(scenario())
+    return {send[1] for send in engine._browser.sends}, engine
+
+
+def reasons(engine):
+    return {row.get("reason", "") for row in engine.coverage_summary().get("user_skipped", [])}
+
+
+SAME = item("http://fixture.test/item", labels="Go", hidden_digest="id-1")
+OTHER = item("http://fixture.test/item", labels="Go", hidden_digest="id-2")
+
+
+@pytest.mark.parametrize("before,chosen,after,sent,reason", [
+    ([ARCHIVE, DELETE], 1, [DELETE, ARCHIVE], {1}, ""),
+    ([ARCHIVE, DELETE], 1, [item("http://fixture.test/item?do=new"), ARCHIVE, DELETE], {0, 1}, ""),
+    ([ARCHIVE, item("item?do=delete")], 1, [item("item?do=delete"), ARCHIVE], {1}, ""),
+    ([ARCHIVE, item("")], 1, [item(""), ARCHIVE], {1}, ""),
+    # 揮発値: 既知のものはキーから外れる。知らない名前でも中身の違う隣は検査する
+    ([ARCHIVE, item("http://fixture.test/item?do=delete&_=1", labels="Delete")], 1,
+     [item("http://fixture.test/item?do=delete&_=2", labels="Delete"), ARCHIVE], {1}, ""),
+    ([ARCHIVE, item("http://fixture.test/item?rid=aaa", labels="Delete")], 1,
+     [item("http://fixture.test/item?rid=bbb", labels="Delete"), ARCHIVE], {1}, "changed"),
+    # 送り先が同じなら hidden で区別する
+    ([SAME, OTHER], 1, [OTHER, SAME], {1}, ""),
+    # 区別できないものは全部飛ばす
+    ([SAME, SAME], 1, [SAME, SAME], set(), "ambiguous"),
+    ([SAME, OTHER], 1, [SAME, {**OTHER, "hidden_digest": "id-9"}], set(), "ambiguous"),
+    ([SAME, OTHER], 1, [SAME], set(), "changed"),
+])
+def test_skip_follows_the_chosen_form(tmp_path, before, chosen, after, sent, reason):
+    got, engine = resumed_sends(tmp_path, before, chosen, after)
+
+    assert got == sent
+    assert reasons(engine) == {reason}
+    if reason:
+        html = engine._render_report_templates().read_text(encoding="utf-8")
+        assert {"ambiguous": "見分けられない", "changed": "フォームが変わっている"}[reason] in html
+
+
+def test_review_can_release_a_skip_that_no_longer_matches_exactly(tmp_path):
+    engine = make_engine(tmp_path, monitor=Monitor(lambda row, value: value.update(skip=False)))
+    engine._user_skips = {_form_skip_ref(URL, {**page().forms[0], "hidden_digest": "old"}, "comment")}
+
+    run(engine)
+
+    assert field_sends(engine, 0, "comment") and engine._user_skips == set()
+
+
+def test_hidden_values_are_only_kept_as_a_digest():
+    def forms(*hidden):
+        browser = BrowserManager.__new__(BrowserManager)
+        browser.page = SimpleNamespace(evaluate=AsyncMock(
+            return_value=[{"hidden": [list(pair) for pair in hidden]}]))
+        return asyncio.run(browser.find_forms())
+
+    first = forms(("id", "dummy-row-5"), ("csrf_token", "dummy-token-a"))
+    assert first == forms(("id", "dummy-row-5"), ("csrf_token", "dummy-token-b"))
+    assert first != forms(("id", "dummy-row-6"), ("csrf_token", "dummy-token-a"))
+    assert "dummy" not in str(first)
+
+
+@pytest.mark.parametrize("location", ["json_body", "xml_body"])
+def test_skipped_body_field_receives_nothing(tmp_path, location):
+    engine = make_engine(tmp_path, review=False)
+    points = [InjectionPoint(location=location, url=OP_A, method="POST", parameter_id=pointer)
+              for pointer in ("/name", "/note")]
+    setattr(engine, "json_injection_points" if location == "json_body" else "xml_injection_points", points)
+    scan = AsyncMock(return_value=[])
+    engine.scanners = {"sqli": SimpleNamespace(
+        SUPPORTS_JSON_BODY=True, SUPPORTS_XML_BODY=True, scan_injection_point=scan)}
+    engine._api_session_looks_expired = AsyncMock(return_value=False)
+    engine._user_skips = {("api", key_url(OP_A), _api_plan_field_name("POST", OP_A, "/name"))}
+
+    asyncio.run(engine._run_json_injection_checks() if location == "json_body"
+                else engine._run_xml_injection_checks())
+
+    assert [call.args[0].parameter_id for call in scan.await_args_list] == ["/note"]
+
+
+def test_a_field_missing_from_the_plan_can_still_be_skipped(tmp_path):
+    engine = make_engine(tmp_path, monitor=Monitor(skip((0, "comment", False))))
+    engine.attack_planner.analyze_page = AsyncMock(return_value=PageAttackPlan(
+        url=URL, page_purpose="", planned_by="llm",
+        fields=[FieldAttackPlan("message", 0, False, 5, [], "")]))
+
+    run(engine)
+
+    assert field_sends(engine, 0, "comment") == []
+    assert field_sends(engine, 0, "message")
 
 
 # ── ページ単位の検査のうち、API 操作やフォームへ書き込むもの ─────────────────
@@ -424,7 +540,7 @@ def test_page_level_writes_stop_for_a_skipped_form(tmp_path, requests_sent, chec
     target = CrawledPage(url=PAGE_URL, html="", depth=0, url_params=[], forms=[form])
     engine._skip_pages = [target]
     if skipped_page:
-        engine._user_skips = {_form_skip_ref(PAGE_URL, target.forms, form, "amount")}
+        engine._user_skips = {_form_skip_ref(PAGE_URL, form, "amount")}
     scanner = engine.scanners[check]
     if check == "privesc":
         engine.low_priv_cookies = "session=low"
@@ -444,7 +560,7 @@ def test_forms_seen_before_the_postauth_plan_stay_skipped(tmp_path):
     engine.interactive_plan = False
     form = {"method": "POST", "action": PAGE_URL, "inputs": [{"name": "amount", "type": "text"}]}
     target = CrawledPage(url=PAGE_URL, html="", depth=0, url_params=[], forms=[form])
-    engine._user_skips = {_form_skip_ref(PAGE_URL, target.forms, form, "amount")}
+    engine._user_skips = {_form_skip_ref(PAGE_URL, form, "amount")}
 
     async def scenario():
         await engine._phase_plan([target])
@@ -465,5 +581,5 @@ def test_verification_does_not_resubmit_a_skipped_form(tmp_path):
                       request={"url": PAGE_URL, "method": "POST"})
 
     assert not engine._finding_user_skipped(finding)
-    engine._user_skips = {_form_skip_ref(URL, target.forms, form, "amount")}
+    engine._user_skips = {_form_skip_ref(URL, form, "amount")}
     assert engine._finding_user_skipped(finding)
