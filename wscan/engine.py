@@ -453,17 +453,26 @@ def _form_skip_ref(page_url: str, form: dict, name: str) -> tuple:
             hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()[:16], name)
 
 
+def _digits_only_differ(a: str, b: str) -> bool:
+    """2 つの送り先が、path の数字だけ違うか（``/items/0/delete`` と ``/items/1/delete``）。"""
+    a, b = urlsplit(a), urlsplit(b)
+    return (a.path != b.path and a[:2] == b[:2] and a.query == b.query
+            and re.sub(r"\d+", "0", a.path) == re.sub(r"\d+", "0", b.path))
+
+
 def _match_form_skips(skips, page_url: str, forms: list, form: dict, name: str) -> list[tuple]:
     """この欄に当たる保存済みの指定を ``(指定, 理由)`` で返す（純粋）。理由は 1 対 1 なら ""。
 
     送り先と中身の両方が同じものがあればそれ。無ければ、送り先か中身の片方が同じものすべて
-    （古い送り先を別のフォームが使い始めても、移った先を外さない）。その中に元の path のものが
-    無ければ、元の path のフォームも加える。どれも無ければこの欄を持つ同じ method のフォームすべて
-    （止めたフォームへ送らないことを優先する）。
+    （古い送り先を別のフォームが使い始めても、移った先を外さない）。送り先だけが同じで中身が
+    ページのどこにも無ければ、path の数字だけ違う送り先も加える（位置で番号が付く場合）。元の path の
+    ものが無ければ、元の path のフォームも加える。どれも無ければこの欄を持つ同じ method のフォームすべて
+    （止めたフォームへ送らないことを優先する）。利用者が「検査してよい」とした欄には、完全に一致する
+    指定だけを当てる。
     """
     ref = _form_skip_ref(page_url, form, name)
-    peers = [_form_skip_ref(page_url, other, name) for other in forms
-             if any(inp.get("name") == name for inp in other.get("inputs", []))]
+    peers = [peer for other in forms if any(inp.get("name") == name for inp in other.get("inputs", []))
+             if (peer := _form_skip_ref(page_url, other, name))[2] == ref[2]]
 
     def path(url):
         return urlsplit(url)[:3]
@@ -475,6 +484,8 @@ def _match_form_skips(skips, page_url: str, forms: list, form: dict, name: str) 
         hit = [p for p in peers if p == saved]
         if not hit:
             hit = [p for p in peers if p[3] == saved[3] or p[4] == saved[4]]
+            if hit and not any(p[4] == saved[4] for p in peers):
+                hit += [p for p in peers if _digits_only_differ(p[3], saved[3])]
             near = [p for p in peers if path(p[3]) == path(saved[3])]
             if not any(p in near for p in hit):
                 hit += near
@@ -482,6 +493,8 @@ def _match_form_skips(skips, page_url: str, forms: list, form: dict, name: str) 
         if ref in hit:
             reason = "ambiguous" if len(hit) > 1 else "" if hit[0] == saved else "changed"
             matches.append((saved, reason))
+    if ("allow", *ref) in skips:
+        matches = [match for match in matches if match[0] == ref]
     return matches
 
 
@@ -5942,7 +5955,7 @@ class ScanEngine:
                 )
                 plans = self._generate_heuristic_plans_for_pages(pages)
                 if plans:
-                    self._restore_skip_marks(pages, plans)
+                    shown = self._restore_skip_marks(pages, plans)
                     self.attack_plans = list(plans.values())
                     self._print_all_plans(plans)
                     console.print()
@@ -5969,7 +5982,7 @@ class ScanEngine:
                             await asyncio.get_event_loop().run_in_executor(None, input, "  → ")
                         except (KeyboardInterrupt, EOFError):
                             raise SystemExit("\nAborted by user.")
-                    self._record_skip_marks(pages, plans)
+                    self._record_skip_marks(pages, plans, shown)
             else:
                 console.print("  [dim]Planner disabled — all checks will run on every field.[/dim]")
             return plans
@@ -6098,7 +6111,7 @@ class ScanEngine:
 
         # 再開時は、前回飛ばすと決めた欄を確認画面でも選んだ状態にする
         review_pages = [page for page, _ in planner_pages]
-        self._restore_skip_marks(review_pages, plans)
+        shown = self._restore_skip_marks(review_pages, plans)
 
         # Print all plans summary (terminal log)
         if plans:
@@ -6154,7 +6167,7 @@ class ScanEngine:
         elif plans:
             console.print("  [dim]Plan review skipped — non-interactive scan continues.[/dim]")
 
-        self._record_skip_marks(review_pages, plans)
+        self._record_skip_marks(review_pages, plans, shown)
         return plans
 
     def _print_all_plans(self, plans: dict):
@@ -6301,8 +6314,8 @@ class ScanEngine:
             return _form_skip_ref(url, form, fp.name)
         return ("api", _skip_url_key(url), fp.name)   # JSON 本文の欄（form を持たない）
 
-    def _restore_skip_marks(self, pages: list, plans: dict) -> None:
-        """保存してある「飛ばす」を計画へ反映する。"""
+    def _restore_skip_marks(self, pages: list, plans: dict) -> dict:
+        """保存してある「飛ばす」を計画へ反映し、確認前の状態（``_record_skip_marks`` に渡す）を返す。"""
         skips = getattr(self, "_user_skips", set())
         by_url = {page.url: page for page in pages}
         for url, plan in plans.items():
@@ -6313,26 +6326,40 @@ class ScanEngine:
                 fp.skip = plan.skip or (
                     ScanEngine._form_field_skipped(self, url, page.forms, form, fp.name)
                     if form is not None else self._plan_skip_ref(url, page, fp) in skips)
+        return {id(row): row.skip for plan in plans.values() for row in (plan, *plan.fields)}
 
-    def _record_skip_marks(self, pages: list, plans: dict) -> None:
-        """確認後の計画の「飛ばす」を検査全体へ反映し、保存する。解除も反映する。"""
+    def _record_skip_marks(self, pages: list, plans: dict, shown: dict) -> None:
+        """利用者が確認で変えた分（``shown`` との差）だけを、保存する指定へ反映する。
+
+        今の画面との照合の結果では、指定を足さず、書き換えず、消さない。戻した行は完全に一致する
+        指定を消し、それでもゆるい一致で当たるなら元の指定を残して ``("allow", ...)`` を足す。
+        """
         by_url = {page.url: page for page in pages}
-        seen, skipped = set(), set()
+        new, kept, released, pages_off = set(), set(), [], set()
         for url, plan in plans.items():
-            page = by_url.get(url)
-            for fp in plan.fields:   # 行に当たっていた指定は、今の行の指定に置き換える
-                form = self._plan_skip_form(page, fp)
-                if form is not None:
-                    seen.update(saved for saved, _ in _match_form_skips(
-                        getattr(self, "_user_skips", set()), url, page.forms, form, fp.name))
-            rows = [(self._plan_skip_ref(url, by_url.get(url), fp), fp.skip) for fp in plan.fields]
+            page, page_ref = by_url.get(url), ("page", _skip_url_key(url))
+            rows = [(self._plan_skip_ref(url, page, fp), fp) for fp in plan.fields]
+            kept.update(ref for ref, fp in rows if fp.skip)
+            new.update(ref for ref, fp in rows if fp.skip and not shown[id(fp)])
+            released += [(ref, url, page, fp) for ref, fp in rows if shown[id(fp)] and not fp.skip]
             # 欄を 1 つでも戻したら、ページごとの指定は解く
-            rows.append((("page", _skip_url_key(url)), plan.skip and all(fp.skip for fp in plan.fields)))
-            seen.update(ref for ref, _ in rows)
-            skipped.update(ref for ref, flag in rows if flag)
-        self._user_skips = (getattr(self, "_user_skips", set()) - seen) | skipped
-        if skipped:
-            console.print(f"  [yellow]利用者が飛ばす指定: {len(skipped)} 件（攻撃の値を送りません）[/yellow]")
+            if plan.skip and all(fp.skip for fp in plan.fields):
+                kept.add(page_ref)
+                if not shown[id(plan)]:
+                    new.add(page_ref)
+            elif shown[id(plan)]:
+                pages_off.add(page_ref)
+                new.update(ref for ref, fp in rows if fp.skip)   # 残りは行ごとの指定で飛ばし続ける
+        released = [row for row in released if row[0] not in kept]   # 見分けられない行が残れば飛ばす
+        skips = (getattr(self, "_user_skips", set()) | new) - {row[0] for row in released}
+        skips -= pages_off - kept
+        for ref, url, page, fp in released:
+            form = self._plan_skip_form(page, fp)
+            if form is not None and _match_form_skips(skips, url, page.forms, form, fp.name):
+                skips.add(("allow", *ref))
+        self._user_skips = skips
+        if count := sum(ref[0] != "allow" for ref in skips):
+            console.print(f"  [yellow]利用者が飛ばす指定: {count} 件（攻撃の値を送りません）[/yellow]")
         if getattr(self, "enable_checkpoint", False):
             self._save_checkpoint()
 

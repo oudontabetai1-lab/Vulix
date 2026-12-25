@@ -15,7 +15,7 @@ from wscan import output_masks
 from wscan.api_spec_importer import RequestTemplate
 from wscan.attack_planner import FieldAttackPlan, PageAttackPlan
 from wscan.browser import BrowserManager
-from wscan.checkpoint import load_checkpoint
+from wscan.checkpoint import CheckpointState, load_checkpoint
 from wscan.engine import CrawledPage, ScanEngine, _api_plan_field_name, _form_skip_ref
 from wscan.injection_point import InjectionPoint
 from wscan.scanners import SCANNERS
@@ -380,6 +380,17 @@ OTHER = item("http://fixture.test/item", labels="Go", hidden_digest="id-2")
      [item("http://fixture.test/item/bbb/delete", labels="Delete"), ARCHIVE], {1}, "changed"),
     ([item("http://fixture.test/item/aaa/delete", labels="Delete"), ARCHIVE], 0,
      [item("http://fixture.test/item/bbb/remove", labels="Remove"), ARCHIVE], set(), "ambiguous"),
+    # 位置で番号が付く送り先と毎回変わる hidden: 中身がどこにも無ければ、数字だけ違う path も飛ばす
+    ([item("http://fixture.test/items/0/delete", hidden_digest="n1")], 0,
+     [item("http://fixture.test/items/0/delete", hidden_digest="n2"),
+      item("http://fixture.test/items/1/delete", hidden_digest="n3")], set(), "ambiguous"),
+    ([item("http://fixture.test/items/0/delete", hidden_digest="n1")], 0,
+     [item("http://fixture.test/items/0/delete", hidden_digest="n2"),
+      item("http://fixture.test/items/1/archive", hidden_digest="n3")], {1}, "changed"),
+    # 同じ送り先の GET フォームは、止めた POST フォームの身代わりにならない
+    ([item("http://fixture.test/item/delete", labels="Delete")], 0,
+     [{**item("http://fixture.test/item/delete", labels="Delete"), "method": "GET"},
+      item("http://fixture.test/item/v2/delete", labels="Remove")], {0}, "changed"),
 ])
 def test_skip_follows_the_chosen_form(tmp_path, before, chosen, after, sent, reason):
     got, engine = resumed_sends(tmp_path, before, chosen, after)
@@ -423,9 +434,111 @@ def test_review_can_release_a_skip_that_no_longer_matches_exactly(tmp_path):
     engine = make_engine(tmp_path, monitor=Monitor(lambda row, value: value.update(skip=False)))
     engine._user_skips = {_form_skip_ref(URL, {**page().forms[0], "hidden_digest": "old"}, "comment")}
 
+    saved = set(engine._user_skips)
+
     run(engine)
 
-    assert field_sends(engine, 0, "comment") and engine._user_skips == set()
+    # 元の指定は残し、戻した欄を「検査してよい」側に覚える
+    assert field_sends(engine, 0, "comment")
+    assert engine._user_skips == saved | {("allow", *_form_skip_ref(URL, page().forms[0], "comment"))}
+
+
+# ── 保存した指定は、利用者が操作したときだけ変わる ──────────────────────────
+STOP = item("http://fixture.test/delete", labels="Go", hidden_digest="x")
+NEXT = item("http://fixture.test/archive", labels="Go", hidden_digest="x")
+
+
+def resume_run(out, forms, edit=None, review=False):
+    """checkpoint を読み込んで 1 回検査する。``(値が届いた送り先, 保存された指定)``。
+
+    指定だけを引き継ぎ、検査の進み具合は毎回捨てる（済み単位は送らず、確認にならないため）。
+    ``edit(送り先, 値)`` は確認画面での操作。
+    """
+    target = CrawledPage(url=LIST, html="", depth=0, url_params=[],
+                         forms=[{**form, "index": index} for index, form in enumerate(forms)])
+    monitor = None
+    if review or edit:
+        monitor = Monitor(edit and (lambda row, value: edit(forms[row["form_index"]]["action"], value)))
+    engine = make_engine(out, monitor=monitor, resume=True, review=monitor is not None)
+    engine.checkpoint = CheckpointState(target_url=URL, checks=list(CHECKS))
+
+    async def scenario():
+        await engine._phase_attack([target], await engine._phase_plan([target]))
+
+    asyncio.run(scenario())
+    engine._save_checkpoint()
+    saved = sorted(load_checkpoint(out).user_skipped, key=repr)
+    return {forms[send[1]]["action"] for send in engine._browser.sends}, saved
+
+
+def press(skip_value, *forms):
+    actions = {form["action"] for form in forms}
+    return lambda action, value: value.update(skip=skip_value) if action in actions else None
+
+
+def test_a_chosen_form_that_disappears_is_still_skipped_when_it_returns(tmp_path):
+    sent, saved = resume_run(tmp_path, [STOP, NEXT], press(True, STOP))
+    assert sent == {NEXT["action"]}
+
+    # 消えている間は見分けられない隣を飛ばすが、指定は移さない
+    assert resume_run(tmp_path, [NEXT]) == (set(), saved)
+    assert resume_run(tmp_path, [STOP, NEXT]) == ({NEXT["action"]}, saved)
+
+
+def test_releasing_a_loosely_skipped_form_keeps_the_original_choice(tmp_path):
+    saved = resume_run(tmp_path, [STOP, NEXT], press(True, STOP))[1]
+
+    sent, released = resume_run(tmp_path, [NEXT], press(False, NEXT))
+
+    assert sent == {NEXT["action"]} and all(row in released for row in saved)
+    assert resume_run(tmp_path, [NEXT]) == ({NEXT["action"]}, released)
+    assert resume_run(tmp_path, [STOP, NEXT]) == ({NEXT["action"]}, released)
+
+
+def test_confirming_without_changes_never_rewrites_the_choices(tmp_path):
+    saved = resume_run(tmp_path, [STOP, NEXT], press(True, STOP))[1]
+    moved = {**STOP, "hidden_digest": "y"}
+
+    for forms in ([NEXT], [moved, NEXT], [NEXT, STOP]):
+        assert resume_run(tmp_path, forms, review=True)[1] == saved
+
+
+def test_the_chosen_form_stays_untouched_across_many_changing_resumes(tmp_path):
+    changed, again = {**STOP, "hidden_digest": "y"}, {**STOP, "hidden_digest": "z"}
+    other = item("http://fixture.test/other", labels="Other")
+    steps = [
+        ([STOP, NEXT, other], press(True, STOP)),
+        ([NEXT, other], None),
+        ([other, NEXT, STOP], None),
+        ([changed, NEXT], None),
+        ([NEXT], press(False, NEXT)),           # 見分けられない隣だけを戻す
+        ([STOP, NEXT, other], None),
+        ([other, again], None),
+        ([NEXT, changed, other], press(False, other)),
+        ([STOP], None),
+        ([NEXT, STOP, other], None),
+    ]
+    for number, (forms, edit) in enumerate(steps):
+        sent, _ = resume_run(tmp_path, forms, edit, review=number % 2 == 0)
+
+        chosen = {STOP["action"]} & {form["action"] for form in forms}
+        assert not sent & chosen, f"step {number}"
+        assert other not in forms or other["action"] in sent, f"step {number}"
+
+
+def test_releasing_one_row_of_a_skipped_page_keeps_the_others(tmp_path):
+    def release(row, value):
+        if row["name"] == "comment":
+            value["skip"] = False
+
+    engine = make_engine(tmp_path, monitor=Monitor(release))
+    engine._user_skips = {("page", key_url(URL))}   # ページの指定だけがある行（後から増えた行など）
+    run(engine, attack=False)
+    resumed = make_engine(tmp_path, resume=True, review=False)
+    run(resumed)
+
+    assert field_sends(resumed, 0, "comment")
+    assert not field_sends(resumed, 0, "message") and not field_sends(resumed, 1, "q")
 
 
 def test_hidden_values_are_only_kept_as_a_digest():
@@ -438,6 +551,8 @@ def test_hidden_values_are_only_kept_as_a_digest():
     first = forms(("id", "dummy-row-5"), ("csrf_token", "dummy-token-a"))
     assert first == forms(("id", "dummy-row-5"), ("csrf_token", "dummy-token-b"))
     assert first != forms(("id", "dummy-row-6"), ("csrf_token", "dummy-token-a"))
+    # 秘密らしい名前の値は要約に入れない（要約から当てられる）
+    assert forms(("api_key", "dummy-1")) == forms(("api_key", "dummy-2")) != forms(("id", "dummy-1"))
     assert "dummy" not in str(first)
 
 

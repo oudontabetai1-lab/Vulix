@@ -34,7 +34,7 @@ from .proxy_relay import start_proxy_relay
 from .tls_config import TLSConfig
 from .token_lifecycle import is_token_field_name
 from .url_normalize import normalize_proxy_server, split_proxy_credentials
-from .url_scope import origin_string
+from .url_scope import is_sensitive_query_key, origin_string
 
 
 def _playwright_proxy_options(proxy: str) -> dict[str, str] | None:
@@ -174,8 +174,13 @@ _SESSION_ENDING_TEXT_RE = re.compile(
 
 
 def _hidden_digest(pairs) -> str:
-    """フォームを見分けるための hidden 欄の要約。token 欄の値は読み込みごとに変わるので使わない。"""
-    content = json.dumps([[name, "" if is_token_field_name(name) else value] for name, value in pairs])
+    """フォームを見分けるための hidden 欄の要約。
+
+    token 欄の値は読み込みごとに変わり、秘密らしい名前の値は要約から当てられるので、どちらも使わない。
+    """
+    content = json.dumps([
+        [name, "" if is_token_field_name(name) or is_sensitive_query_key(name) else value]
+        for name, value in pairs])
     return hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()[:16]
 
 
