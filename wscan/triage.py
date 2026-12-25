@@ -20,6 +20,7 @@ import asyncio
 import json
 import re
 from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import dataclass, field as dc_field
 from pathlib import Path
 from typing import Optional
@@ -683,9 +684,9 @@ class TriageEngine:
                 },
                 allow_none_provider=True,
                 gate_base_on_compat=False,
-                saved_llm=self.saved_llm,
+                saved_llm=getattr(self, "saved_llm", None),
             )
-            with pg.secret_scope():
+            with getattr(pg, "secret_scope", nullcontext)():
                 with pg.use_role("triage"):
                     if not await pg._check_llm_available():
                         return ""

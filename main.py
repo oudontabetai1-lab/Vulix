@@ -5180,7 +5180,7 @@ async def run_setup(args):
     if secrets_redacted:
         console.print(f"[cyan]{_auto_config._PRIVACY_NOTICE}[/cyan]")
     # 保存接続の秘密は、応答を表示し終えるまで伏せ込みの対象にする。
-    with pg.secret_scope():
+    with getattr(pg, "secret_scope", contextlib.nullcontext)():
         suggestion = None
         if await pg._check_llm_available():
             try:
@@ -5231,7 +5231,6 @@ async def run_setup(args):
         console.print(f"  [green]{cmd}[/green]")
         console.print(f"\n[dim]Checks selected: {', '.join(checks)}[/dim]")
         console.print(f"[dim]Crawl depth: {depth}[/dim]")
-    await pg.aclose()
 
 
 async def run_batch(args):
