@@ -11,6 +11,8 @@ Validates:
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from tests.ui_harness import (
@@ -326,5 +328,46 @@ def test_p2_workspace_and_setup_context_help_triggers_e2e(ui_harness: UIHarness)
             assert checkbox.is_checked() is False
 
         assert len(ui_harness.get_errors(page)) == 0
+    finally:
+        page.close()
+
+
+_HASH_SCAN = "20261026_100000"
+_CRAWL_GRAPH = {"nodes": [{"id": "n1", "url": "https://app.example.test/a", "title": "A"}], "edges": []}
+_TRAFFIC = {
+    "available": True, "total": 1, "offset": 0, "limit": 100,
+    "entries": [{"id": "1", "method": "GET", "url": "https://app.example.test/a", "status": 200}],
+}
+
+
+def _fulfill_with(body: dict):
+    return lambda route: route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
+
+
+@pytest.mark.parametrize("source, query, act, reflected", [
+    ("findings", "", "document.querySelector('#findingsSurface #filterSeverity').dispatchEvent(new Event('change'))", ""),
+    ("findings", "", "document.querySelector('#findingsSurface .findings-list-card').click()", "finding="),
+    ("traffic", "", "document.querySelector('#trafficSurface .traffic-search-input').dispatchEvent(new Event('input'))", ""),
+    ("traffic", "", "document.querySelector('#trafficSurface .traffic-row').click()", "entry="),
+    ("crawl", "&mode=list", "document.querySelector('#crawlSurface tbody tr').click()", "node="),
+])
+def test_leaving_a_screen_is_not_undone_by_its_url_writeback(ui_harness: UIHarness, source, query, act, reflected):
+    """移動の直後（hashchange の前）に元の画面が URL を書いても、行き先が残る。"""
+    require_browser()
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1280])
+    target = "settings"
+    try:
+        for pattern, body in (("**/crawl-graph", _CRAWL_GRAPH), ("**/traffic?*", _TRAFFIC)):
+            page.route(pattern, _fulfill_with(body))
+        page.goto(f"{ui_harness.server_url}/app#/{source}?scan={_HASH_SCAN}{query}", wait_until="domcontentloaded")
+        selector = act.split("'")[1]
+        page.wait_for_function("sel => !!document.querySelector(sel)", arg=selector)
+        page.wait_for_load_state("networkidle")
+        # 移らなければ、今までどおり URL へ反映する
+        page.evaluate(f"() => {{ {act}; }}")
+        assert reflected in page.evaluate("location.hash")
+        page.evaluate(f"() => {{ location.hash = '#/{target}'; {act}; }}")
+        page.locator(f"#{target}Surface").wait_for(state="visible")
+        assert page.evaluate("location.hash").startswith(f"#/{target}")
     finally:
         page.close()

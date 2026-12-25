@@ -1595,9 +1595,7 @@
           kind: currentKindFilter !== 'all' ? currentKindFilter : undefined,
           search: searchQuery || undefined,
         });
-        if (window.location.hash !== nextHash) {
-          window.history.replaceState(null, '', nextHash);
-        }
+        (window.VulixAppShell || require('./app-shell.js')).replaceRouteHash(window, nextHash);
       }
 
       // Close button

@@ -1218,13 +1218,7 @@
         f.search = '';
       }
       const nextHash = buildFindingHash(currentScanId, selectedFindingId, f);
-      if (global.location.hash !== nextHash) {
-        if (global.history && global.history.replaceState) {
-          global.history.replaceState(null, '', nextHash);
-        } else {
-          global.location.hash = nextHash;
-        }
-      }
+      (global.VulixAppShell || require('./app-shell.js')).replaceRouteHash(global, nextHash);
     }
 
     function clearSelection() {
