@@ -8,7 +8,7 @@ from __future__ import annotations
 import ipaddress
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Mapping
 from urllib.parse import quote, unquote, urlsplit
 
@@ -17,6 +17,18 @@ import httpx
 from . import llm_endpoint, llm_gate, llm_privacy, url_scope
 
 SAVED_PROVIDERS = frozenset({"ollama", "openai", "openai_compatible", "claude", "gemini"})
+ALL_ROLES: tuple[str, ...] = (
+    "planner", "payload", "adaptive", "triage", "report",
+    "page_analysis", "passive_alert", "manual_question", "agent", "recon",
+)
+VALID_ROLES = frozenset(ALL_ROLES)
+REASONING_EFFORTS = frozenset({"low", "medium", "high"})
+EXHAUSTED_ACTIONS = frozenset({"continue", "pause", "stop"})
+ROLE_PARAM_KEYS = frozenset({"temperature", "max_output", "reasoning_effort"})
+ROLES_INPUT_KEYS = frozenset({
+    "role_connections", "models", "disabled_roles", "params",
+    "role_fallbacks", "fallback_connections", "on_llm_exhausted", "revision",
+})
 ID_RE = re.compile(r"^[a-z0-9_-]{1,40}$")
 _HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _GEMINI_MODEL_RE = re.compile(r"^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$")
@@ -35,7 +47,10 @@ CONNECTION_INPUT_KEYS = frozenset({
     "api_key", "allow", "allow_private", "tls_verify", "timeout", "max_retries", "max_output", "concurrency",
 })
 STORED_CONNECTION_KEYS = CONNECTION_INPUT_KEYS | frozenset({"api_key_destination", "revision"})
-STORED_TOP_KEYS = frozenset({"connections", "revisions"})
+STORED_TOP_KEYS = frozenset({
+    "connections", "revisions", "role_connections", "models", "disabled_roles",
+    "params", "role_fallbacks", "fallback_connections", "on_llm_exhausted", "roles_revision",
+})
 DUPLICATE_INPUT_KEYS = frozenset({"id", "name", "base_url", "copy_secret", "check", "confirm"})
 _CONTENT_FIELDS = (
     "name", "provider", "base_url", "model", "enabled", "auth", "headers", "api_key",
@@ -63,8 +78,17 @@ class LoadedSavedLLM:
     revisions: Mapping[str, int]
     errors: tuple[dict[str, Any], ...]
     usable: bool
-    valid_indices: Mapping[str, int] = ()
+    valid_indices: Mapping[str, int] = field(default_factory=dict)
     broken: bool = False  # ``llm`` 節の構造が壊れていて、接続を 1 つも読めない
+    role_connections: Mapping[str, str] = field(default_factory=dict)
+    models: Mapping[str, str] = field(default_factory=dict)
+    disabled_roles: tuple[str, ...] = ()
+    params: Mapping[str, dict[str, Any]] = field(default_factory=dict)
+    fallback_connections: tuple[str, ...] = ()
+    role_fallbacks: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    on_llm_exhausted: str | None = None
+    roles_revision: int = 0
+    has_role_settings: bool = False
 
 
 def _normalize_host(host: str) -> str | None:
@@ -465,6 +489,187 @@ def _validate_stored_entry(raw: Any) -> dict[str, Any]:
     return parsed
 
 
+def _validate_role_name(raw: Any, label: str = "役割名") -> str:
+    if not isinstance(raw, str) or raw.strip() not in VALID_ROLES:
+        raise ValidationError(f"{label}は対応している 10 役割のいずれかで指定してください。")
+    return raw.strip()
+
+
+def _validate_role_params_entry(raw: Any, role: str) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise ValidationError(f"params.{role} はオブジェクトで指定してください。")
+    _reject_env_and_unknown_keys(raw, ROLE_PARAM_KEYS)
+    out: dict[str, Any] = {}
+    if "temperature" in raw and raw["temperature"] is not None:
+        out["temperature"] = _opt_num(raw["temperature"], f"params.{role}.temperature", low=0.0, high=2.0, integer=False)
+    if "max_output" in raw and raw["max_output"] is not None:
+        out["max_output"] = _opt_num(raw["max_output"], f"params.{role}.max_output", low=1, high=1_000_000, integer=True)
+    if "reasoning_effort" in raw and raw["reasoning_effort"] not in (None, ""):
+        eff = raw["reasoning_effort"]
+        if not isinstance(eff, str) or eff.strip() not in REASONING_EFFORTS:
+            raise ValidationError(f"params.{role}.reasoning_effort は low / medium / high のいずれかで指定してください。")
+        out["reasoning_effort"] = eff.strip()
+    return out
+
+
+def validate_saved_roles_config(
+    payload: Mapping[str, Any],
+    *,
+    existing: Mapping[str, Any] | None = None,
+    enabled_ids: set[str] | frozenset[str] | None = None,
+    effective_connections: Mapping[str, Mapping[str, Any]] | None = None,
+    high_water_revision: int = 0,
+    enforce_existing_conns: bool = True,
+) -> dict[str, Any]:
+    """役割割当・モデル・無効化・パラメータ・フォールバック設定を検証し保存辞書を返す（純粋）。"""
+    if not isinstance(payload, Mapping):
+        raise ValidationError("役割設定はオブジェクトで指定してください。")
+    _reject_env_and_unknown_keys(payload, ROLES_INPUT_KEYS)
+    prev = existing if isinstance(existing, Mapping) else {}
+
+    def _pick(key: str, default: Any):
+        return payload[key] if key in payload else prev.get(key, default)
+
+    # role_connections（今回の要求で変えていない壊れた参照は他項目の保存を拒まず残す）
+    prev_rc = prev.get("role_connections") if isinstance(prev.get("role_connections"), Mapping) else {}
+    raw_rc = _pick("role_connections", {})
+    if raw_rc is None:
+        raw_rc = {}
+    if not isinstance(raw_rc, Mapping):
+        raise ValidationError("role_connections はオブジェクトで指定してください。")
+    role_connections: dict[str, str] = {}
+    for rk_raw, cid_raw in raw_rc.items():
+        rk = _validate_role_name(rk_raw, "role_connections のキー")
+        if cid_raw in (None, ""):
+            continue
+        cid = validate_connection_id(cid_raw)
+        if enforce_existing_conns and enabled_ids is not None and cid not in enabled_ids:
+            if prev_rc.get(rk) != cid:
+                raise ValidationError(f"role_connections.{rk} に指定した接続は存在しないか無効です。")
+        role_connections[rk] = cid
+
+    # models
+    raw_models = _pick("models", {})
+    if raw_models is None:
+        raw_models = {}
+    if not isinstance(raw_models, Mapping):
+        raise ValidationError("models はオブジェクトで指定してください。")
+    models: dict[str, str] = {}
+    for rk_raw, m_raw in raw_models.items():
+        rk = _validate_role_name(rk_raw, "models のキー")
+        if m_raw in (None, ""):
+            continue
+        model = _check_str(m_raw, f"models.{rk}", max_len=MAX_MODEL_LEN)
+        if not model:
+            continue
+        if effective_connections is not None:
+            eff_cid = role_connections.get(rk, "default")
+            eff_conn = effective_connections.get(eff_cid)
+            if (eff_conn and eff_conn.get("source") == "saved"
+                    and llm_endpoint.canonical_provider(str(eff_conn.get("provider") or "")) == "gemini"
+                    and not _GEMINI_MODEL_RE.fullmatch(model)):
+                raise ValidationError(f"models.{rk} の gemini モデル形式が不正です。")
+        models[rk] = model
+
+    # disabled_roles
+    raw_dis = _pick("disabled_roles", [])
+    if raw_dis is None:
+        raw_dis = []
+    if not isinstance(raw_dis, (list, tuple)):
+        raise ValidationError("disabled_roles は配列で指定してください。")
+    disabled_roles: list[str] = []
+    for item in raw_dis:
+        rk = _validate_role_name(item, "disabled_roles の要素")
+        if rk not in disabled_roles:
+            disabled_roles.append(rk)
+    disabled_roles.sort()
+
+    # params
+    raw_params = _pick("params", {})
+    if raw_params is None:
+        raw_params = {}
+    if not isinstance(raw_params, Mapping):
+        raise ValidationError("params はオブジェクトで指定してください。")
+    params: dict[str, dict[str, Any]] = {}
+    for rk_raw, entry in raw_params.items():
+        rk = _validate_role_name(rk_raw, "params のキー")
+        if entry is None or entry == {}:
+            continue
+        cleaned = _validate_role_params_entry(entry, rk)
+        if cleaned:
+            params[rk] = cleaned
+
+    # fallback_connections
+    def _validate_id_list(val: Any, label: str, prev_ids: Any = ()) -> list[str]:
+        if val is None:
+            return []
+        if not isinstance(val, (list, tuple)):
+            raise ValidationError(f"{label} は配列で指定してください。")
+        prev_set = {x for x in prev_ids if isinstance(x, str)} if isinstance(prev_ids, (list, tuple)) else set()
+        out: list[str] = []
+        for item in val:
+            cid = validate_connection_id(item)
+            if enforce_existing_conns and enabled_ids is not None and cid not in enabled_ids:
+                if cid not in prev_set:
+                    raise ValidationError(f"{label} に指定した接続は存在しないか無効です。")
+            if cid not in out:
+                out.append(cid)
+        return out
+
+    fallback_connections = _validate_id_list(
+        _pick("fallback_connections", []), "fallback_connections", prev.get("fallback_connections", ()),
+    )
+
+    # role_fallbacks
+    prev_rf = prev.get("role_fallbacks") if isinstance(prev.get("role_fallbacks"), Mapping) else {}
+    raw_rf = _pick("role_fallbacks", {})
+    if raw_rf is None:
+        raw_rf = {}
+    if not isinstance(raw_rf, Mapping):
+        raise ValidationError("role_fallbacks はオブジェクトで指定してください。")
+    role_fallbacks: dict[str, list[str]] = {}
+    for rk_raw, cids_raw in raw_rf.items():
+        rk = _validate_role_name(rk_raw, "role_fallbacks のキー")
+        if cids_raw is None:
+            continue
+        role_fallbacks[rk] = _validate_id_list(cids_raw, f"role_fallbacks.{rk}", prev_rf.get(rk, ()))
+
+    # on_llm_exhausted
+    raw_ex = _pick("on_llm_exhausted", None)
+    if raw_ex in (None, ""):
+        on_llm_exhausted = None
+    elif isinstance(raw_ex, str) and raw_ex.strip() in EXHAUSTED_ACTIONS:
+        on_llm_exhausted = raw_ex.strip()
+    else:
+        raise ValidationError("on_llm_exhausted は continue / pause / stop のいずれかで指定してください。")
+
+    result: dict[str, Any] = {
+        "role_connections": dict(sorted(role_connections.items())),
+        "models": dict(sorted(models.items())),
+        "disabled_roles": disabled_roles,
+        "params": dict(sorted(params.items())),
+        "fallback_connections": fallback_connections,
+        "role_fallbacks": dict(sorted(role_fallbacks.items())),
+    }
+    if on_llm_exhausted is not None:
+        result["on_llm_exhausted"] = on_llm_exhausted
+
+    prev_norm = {
+        "role_connections": dict(sorted((prev.get("role_connections") or {}).items())) if isinstance(prev.get("role_connections"), Mapping) else {},
+        "models": dict(sorted((prev.get("models") or {}).items())) if isinstance(prev.get("models"), Mapping) else {},
+        "disabled_roles": sorted(prev.get("disabled_roles") or ()) if isinstance(prev.get("disabled_roles"), (list, tuple)) else [],
+        "params": dict(sorted((prev.get("params") or {}).items())) if isinstance(prev.get("params"), Mapping) else {},
+        "fallback_connections": list(prev.get("fallback_connections") or ()) if isinstance(prev.get("fallback_connections"), (list, tuple)) else [],
+        "role_fallbacks": dict(sorted((prev.get("role_fallbacks") or {}).items())) if isinstance(prev.get("role_fallbacks"), Mapping) else {},
+    }
+    if prev.get("on_llm_exhausted") is not None:
+        prev_norm["on_llm_exhausted"] = prev["on_llm_exhausted"]
+    prev_rev = int(high_water_revision or 0)
+    changed = result != prev_norm or existing is None
+    result["roles_revision"] = prev_rev + 1 if changed else prev_rev
+    return result
+
+
 def load_saved_llm(raw: Any) -> LoadedSavedLLM:
     """``wscan_settings.json`` の ``llm`` を読む。不正な接続も黙って捨てず理由を残す。"""
     if raw is None or raw == {}:
@@ -508,7 +713,48 @@ def load_saved_llm(raw: Any) -> LoadedSavedLLM:
         valid_indices[conn["id"]] = idx
         revisions[conn["id"]] = max(revisions.get(conn["id"], 0), conn["revision"])
         parsed.append(conn)
-    return LoadedSavedLLM(tuple(parsed), tuple(raw_conns), revisions, tuple(errors), not errors, valid_indices)
+
+    # 役割・パラメータ・フォールバックの保存値を読む。
+    role_keys = ("role_connections", "models", "disabled_roles", "params",
+                 "role_fallbacks", "fallback_connections", "on_llm_exhausted")
+    has_role_settings = any(k in raw for k in role_keys)
+    roles_rev_raw = raw.get("roles_revision", 0)
+    if isinstance(roles_rev_raw, bool) or not isinstance(roles_rev_raw, int) or roles_rev_raw < 0:
+        errors.append({"id": "", "reason": "llm.roles_revision は 0 以上の整数である必要があります。"})
+        roles_rev = 0
+    else:
+        roles_rev = roles_rev_raw
+
+    role_conns: dict[str, str] = {}
+    role_models: dict[str, str] = {}
+    disabled_roles: tuple[str, ...] = ()
+    role_params: dict[str, dict[str, Any]] = {}
+    fb_conns: tuple[str, ...] = ()
+    role_fbs: dict[str, tuple[str, ...]] = {}
+    on_ex: str | None = None
+    if has_role_settings:
+        try:
+            validated_roles = validate_saved_roles_config(
+                {k: raw[k] for k in role_keys if k in raw},
+                enforce_existing_conns=False,
+                high_water_revision=roles_rev,
+            )
+            role_conns = validated_roles["role_connections"]
+            role_models = validated_roles["models"]
+            disabled_roles = tuple(validated_roles["disabled_roles"])
+            role_params = validated_roles["params"]
+            fb_conns = tuple(validated_roles["fallback_connections"])
+            role_fbs = {k: tuple(v) for k, v in validated_roles["role_fallbacks"].items()}
+            on_ex = validated_roles.get("on_llm_exhausted")
+        except ValidationError as exc:
+            errors.append({"id": "", "reason": str(exc)})
+
+    return LoadedSavedLLM(
+        tuple(parsed), tuple(raw_conns), revisions, tuple(errors), not errors, valid_indices,
+        role_connections=role_conns, models=role_models, disabled_roles=disabled_roles,
+        params=role_params, fallback_connections=fb_conns, role_fallbacks=role_fbs,
+        on_llm_exhausted=on_ex, roles_revision=roles_rev, has_role_settings=has_role_settings,
+    )
 
 
 def maskable_secret_values(api_key: str, headers: Any) -> tuple[str, ...]:
@@ -679,24 +925,37 @@ def operator_connections(llm_cfg: Mapping[str, Any] | None, environ: Mapping[str
     return out
 
 
-def connection_usage_impacts(conn_id: str, llm_cfg: Mapping[str, Any] | None = None, schedules: list[Mapping[str, Any]] | None = None) -> list[str]:
+def connection_usage_impacts(
+    conn_id: str,
+    llm_cfg: Mapping[str, Any] | None = None,
+    schedules: list[Mapping[str, Any]] | None = None,
+    saved_llm: Mapping[str, Any] | None = None,
+) -> list[str]:
     """指定接続の削除・無効化が影響する箇所（非秘密の識別子一覧）。"""
     cfg = llm_cfg if isinstance(llm_cfg, Mapping) else {}
+    saved = saved_llm if isinstance(saved_llm, Mapping) else {}
     impacts: list[str] = []
     if conn_id == "default":
         impacts.append("default")
         enabled_scheds = [s for s in (schedules or []) if isinstance(s, Mapping) and s.get("enabled", True)]
         if enabled_scheds:
             impacts.append(f"schedules:{len(enabled_scheds)}")
-    if isinstance(cfg.get("role_connections"), Mapping):
-        impacts.extend(f"role:{role}" for role, cid in sorted(cfg["role_connections"].items()) if cid == conn_id)
-    fb = cfg.get("llm_fallback") if isinstance(cfg.get("llm_fallback"), Mapping) else cfg
-    if isinstance(fb, Mapping):
-        if isinstance(fb.get("fallback_connections"), (list, tuple)) and conn_id in fb["fallback_connections"]:
-            impacts.append("fallback")
-        if isinstance(fb.get("role_fallbacks"), Mapping):
-            impacts.extend(f"role_fallback:{role}" for role, cids in sorted(fb["role_fallbacks"].items())
-                           if isinstance(cids, (list, tuple)) and conn_id in cids)
+    for src in (cfg, saved):
+        if isinstance(src.get("role_connections"), Mapping):
+            for role, cid in sorted(src["role_connections"].items()):
+                tag = f"role:{role}"
+                if cid == conn_id and tag not in impacts:
+                    impacts.append(tag)
+        fb = src.get("llm_fallback") if isinstance(src.get("llm_fallback"), Mapping) else src
+        if isinstance(fb, Mapping):
+            if isinstance(fb.get("fallback_connections"), (list, tuple)) and conn_id in fb["fallback_connections"]:
+                if "fallback" not in impacts:
+                    impacts.append("fallback")
+            if isinstance(fb.get("role_fallbacks"), Mapping):
+                for role, cids in sorted(fb["role_fallbacks"].items()):
+                    tag = f"role_fallback:{role}"
+                    if isinstance(cids, (list, tuple)) and conn_id in cids and tag not in impacts:
+                        impacts.append(tag)
     return impacts
 
 

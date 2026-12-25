@@ -738,7 +738,7 @@ class TriageEngine:
                     # triage の分析は散文。payload 配列パーサ（pg._call_llm→_extract_json_list）へ
                     # 通すと散文が失われ、結果欄に文字列 "None" を出していた。text 完了で
                     # 生の分析文をそのまま得る。空応答・失敗は空欄として区別（"None" を出さない）。
-                    text = await complete_text(pg, prompt, max_tokens=500, temperature=0.7)
+                    text = await complete_text(pg, prompt, max_tokens=500, default_temperature=0.7)
                 # 秘密の伏せ込みは scope の中だけ効くので、返す前に応答を伏せる。
                 return output_masks.mask(text.strip()) if text and text.strip() else ""
         except Exception:

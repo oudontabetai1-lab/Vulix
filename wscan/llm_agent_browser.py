@@ -1068,11 +1068,18 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
                api_key_override: str | None = None,
                max_retries: int = 2,
                saved_connection=None,
-               secret_store=None):
+               secret_store=None,
+               role_params=None,
+               capabilities: dict | None = None):
     """
     browser-use の BaseChatModel インスタンスを provider 名から生成する。
     """
     from . import llm_privacy, llm_endpoint as _ep, llm_gate
+    caps = capabilities if isinstance(capabilities, dict) else {}
+    if (caps.get("tool_calling") or {}).get("state") == "unsupported":
+        raise RuntimeError(
+            "このモデルは tool_calling 非対応と記録されているため Agent を開始できません（capability_unsupported:tool_calling）。"
+        )
     is_saved = bool(saved_connection is not None and secret_store is not None)
     if is_saved:
         if err := agent_saved_connection_error(saved_connection, secret_store):
@@ -1107,7 +1114,23 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
 
     saved_spec = llm_gate.spec_for_saved(saved_connection, secret_store) if is_saved else None
     eff_verify = saved_spec.tls_verify if saved_spec is not None else True
-    eff_max_output = saved_connection.max_output if is_saved else None
+    max_candidates = [
+        v for v in (
+            saved_connection.max_output if is_saved else None,
+            getattr(role_params, "max_output", None),
+            ((caps.get("max_output_tokens") or {}).get("value")
+             if (caps.get("max_output_tokens") or {}).get("state") == "supported" else None),
+        )
+        if isinstance(v, int) and v > 0
+    ]
+    eff_max_output = min(max_candidates) if max_candidates else None
+    eff_temp = getattr(role_params, "temperature", None)
+    cap_re = (caps.get("reasoning_effort") or {}).get("state", "unknown")
+    eff_effort = (
+        getattr(role_params, "reasoning_effort", None)
+        if (_ep.canonical_provider(provider) == "openai" and cap_re != "unsupported")
+        else None
+    )
     eff_concurrency = saved_connection.concurrency if is_saved else None
 
     def _guard(model_obj, key=None):
@@ -1149,6 +1172,8 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
             kwargs["timeout"] = float(timeout)
         if eff_max_output is not None:
             kwargs["max_tokens"] = int(eff_max_output)
+        if eff_temp is not None:
+            kwargs["temperature"] = float(eff_temp)
         return _guard(ChatAnthropic(**kwargs))
 
     elif provider in ("openai", "openai_compatible"):
@@ -1177,6 +1202,10 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
             kwargs["timeout"] = float(timeout)
         if eff_max_output is not None:
             kwargs["max_completion_tokens"] = int(eff_max_output)
+        if eff_temp is not None:
+            kwargs["temperature"] = float(eff_temp)
+        if eff_effort is not None:
+            kwargs["reasoning_effort"] = eff_effort
         return _guard(ChatOpenAI(**kwargs), api_key)
 
     elif provider == "ollama":
@@ -1196,8 +1225,13 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
             "event_hooks": llm_gate.async_event_hooks(verify=eff_verify)}}
         if timeout is not None:
             kwargs["timeout"] = float(timeout)
+        ollama_opts: dict = {}
         if eff_max_output is not None:
-            kwargs["ollama_options"] = {"num_predict": int(eff_max_output)}
+            ollama_opts["num_predict"] = int(eff_max_output)
+        if eff_temp is not None:
+            ollama_opts["temperature"] = float(eff_temp)
+        if ollama_opts:
+            kwargs["ollama_options"] = ollama_opts
         return _guard(ChatOllama(**kwargs))
 
     else:
@@ -2702,6 +2736,26 @@ class AgentBrowserScanner:
                     return []
             return []
 
+    def _model_capabilities(self, role: str) -> dict:
+        """実際に使う接続の id と指紋で、記録した能力を読む（宛先が違えば未確認になる）。"""
+        from . import llm_cache, llm_endpoint, llm_profiles
+
+        saved = self.saved_connection
+        if saved is not None:
+            cid, rev, canon, base = saved.id, saved.revision, saved.provider, saved.base_url
+        else:
+            snap = self.config_snapshot
+            cid = getattr(self, "_fallback_connection_id", "") or (
+                snap.resolve_role(role).connection_id if snap is not None else "")
+            cid, rev = (cid if cid not in ("", "agent-primary") else "default"), 0
+            canon = llm_endpoint.canonical_provider(self.llm_provider)
+            base, _ = llm_profiles._resolve_connection_base_url(
+                self.llm_provider, canon,
+                {"ollama": self.ollama_url, "openai": self.llm_base_url}.get(canon),
+                default_ollama_url=self.ollama_url, conn_id=cid, warnings=[])
+        return llm_cache.get_model_capabilities(
+            cid, rev, self.llm_model or "", fingerprint=llm_cache.connection_fingerprint(canon, base))
+
     async def _select_llm_connection(self) -> None:
         """起動前に主接続が使えなければ、明示された候補へ切り替える（実行中は切り替えない）。
 
@@ -2756,6 +2810,7 @@ class AgentBrowserScanner:
             ) is not None:
                 continue
             self.saved_connection = cand_saved
+            self._fallback_connection_id = eff.connection_id
             self.llm_provider = cand_prov
             self.llm_model = eff.model or (cand_saved.model if cand_saved is not None else "")
             self.llm_base_url, self.ollama_url = base_url, ollama_url
@@ -3057,6 +3112,15 @@ class AgentBrowserScanner:
             reason = DenialReason.AUTH_BOOTSTRAP_FORBIDDEN
             result.error = f"{reason.value}: {denial_message(reason)}"
             return result
+        _agent_role = "recon" if self.recon_mode else "agent"
+        _snap = getattr(self, "config_snapshot", None)
+        if _snap is not None:
+            if hasattr(_snap, "is_role_disabled") and _snap.is_role_disabled(_agent_role):
+                result.error = f"llm_role_disabled:{_agent_role}"
+                return result
+            if rerr := (_snap.role_error(_agent_role) if hasattr(_snap, "role_error") else ""):
+                result.error = rerr
+                return result
         await self._select_llm_connection()
         if self.execution_profile == ExecutionProfile.EXPLORATION_ONLY.value:
             return await self._run_exploration(result)
@@ -3070,7 +3134,9 @@ class AgentBrowserScanner:
             # result.error → FAILED＋非0 exit として誠実に表面化する（核）。
             console.print(f"[yellow]⚠ {config_error}[/yellow]")
 
-        from . import llm_gate
+        from . import llm_cache, llm_gate
+        _role_params = _snap.params_for_role(_agent_role) if (_snap is not None and hasattr(_snap, "params_for_role")) else None
+        _cached_caps = self._model_capabilities(_agent_role)
         try:
             llm = _build_llm(self.llm_provider, self.llm_model, self.ollama_url,
                              base_url=self.llm_base_url, timeout=self.llm_timeout_seconds,
@@ -3080,7 +3146,9 @@ class AgentBrowserScanner:
                              allowed_llm_endpoints=self.allowed_llm_endpoints,
                              api_key_override=self.llm_api_key,
                              saved_connection=self.saved_connection,
-                             secret_store=self.secret_store)
+                             secret_store=self.secret_store,
+                             role_params=_role_params,
+                             capabilities=_cached_caps)
         except (RuntimeError, ImportError, llm_gate.LLMDenied) as e:
             # ImportError(ModuleNotFoundError 含む)= browser-use 未導入。`_build_llm` は
             # `from browser_use.llm import ...` を実行するため、後段の except ImportError より
@@ -3179,7 +3247,12 @@ class AgentBrowserScanner:
         browser = None
 
         capabilities = None
-        if self.llm_provider == "ollama" and self.agent_vision == "auto":
+        _vis_state = (_cached_caps.get("vision") or {}).get("state", "unknown")
+        if _vis_state == "unsupported":
+            capabilities = []
+        elif _vis_state == "supported" and self.agent_vision == "auto":
+            capabilities = ["vision"]
+        elif self.llm_provider == "ollama" and self.agent_vision == "auto":
             import httpx
             from . import llm_gate, llm_privacy as _show_privacy
             try:

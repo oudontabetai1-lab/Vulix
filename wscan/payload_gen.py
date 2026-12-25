@@ -75,7 +75,7 @@ def _format_prompt_template(template: str, *, field_name: str, url: str) -> str:
 
 @dataclass(frozen=True)
 class ActiveCallParams:
-    """現在 active な接続の実行時パラメータ一式（保存接続の制約を 1 か所で適用する）。"""
+    """現在 active な接続の実行時パラメータ一式（保存接続・役割・能力の制約を 1 か所で適用する）。"""
 
     timeout: float
     max_retries: int
@@ -86,6 +86,13 @@ class ActiveCallParams:
     gemini_url: Callable[[str], str]
     has_credentials: Callable[[str | None], bool]
     slot: Callable[[], Any]
+    temperature: Optional[float] = None
+    reasoning_effort: Optional[str] = None
+    capabilities: dict = None  # type: ignore[assignment]
+    conn_id: str = "default"
+    conn_revision: int = 0
+    conn_fingerprint: str = ""
+    role_max_output_set: bool = False
 
     @property
     def client_kwargs(self) -> dict[str, Any]:
@@ -105,13 +112,32 @@ def resolve_active_call_params(
     retries: Optional[int] = None,
     default_retries: Optional[int] = None,
     max_tokens: int = 500,
+    temperature: Optional[float] = None,
+    default_temperature: Optional[float] = None,
+    model: str = "",
 ) -> ActiveCallParams:
     """``PayloadGenerator``（またはモック互換オブジェクト）から実行時パラメータを 1 回で解決する。
 
-    明示した ``timeout`` / ``retries`` は保存接続の上限と小さい方を採る（``timeout_mismatch`` を防ぐ）。
+    - 優先: 呼び出し箇所の明示値 > 役割パラメータ > 既定値。
+    - 最大出力: 明示値・役割・接続・確認済み能力の小さい方。
+    - 明示した ``timeout`` / ``retries`` は保存接続の上限と小さい方を採る。
     """
+    from . import llm_cache
+
     conn = pg.active_connection() if callable(getattr(pg, "active_connection", None)) else None
     is_saved = bool(conn is not None and getattr(conn, "saved", False) and getattr(pg, "_secret_store", None) is not None)
+    snap = getattr(pg, "config_snapshot", None)
+    role = pg.current_role() if callable(getattr(pg, "current_role", None)) else ""
+    rp = snap.params_for_role(role) if (snap is not None and hasattr(snap, "params_for_role")) else None
+    prov = getattr(pg, "provider", "none") or "none"
+    eff_model = model or (getattr(pg, f"{prov}_model", "") or "")
+    conn_id = conn.id if conn is not None else (pg.active_connection_id() if callable(getattr(pg, "active_connection_id", None)) else "default")
+    conn_rev = int(conn.revision) if (conn is not None and getattr(conn, "saved", False)) else 0
+    conn_base = conn.base_url if conn is not None else (
+        getattr(pg, "openai_base_url", "") if prov == "openai" else (getattr(pg, "ollama_url", "") if prov == "ollama" else "")
+    )
+    conn_fp = llm_cache.connection_fingerprint(prov, conn_base)
+    caps = llm_cache.get_model_capabilities(conn_id, conn_rev, eff_model, fingerprint=conn_fp)
 
     base_to = timeout if timeout is not None else (
         default_timeout if default_timeout is not None else (
@@ -129,6 +155,19 @@ def resolve_active_call_params(
 
     act_out = getattr(pg, "active_max_output", None)
     eff_out = act_out(max_tokens) if callable(act_out) else max_tokens
+    role_max_out = getattr(rp, "max_output", None)
+    if role_max_out is not None:
+        eff_out = min(int(eff_out), int(role_max_out))
+    cap_max_out = caps.get("max_output_tokens") or {}
+    if cap_max_out.get("state") == "supported" and isinstance(cap_max_out.get("value"), int) and cap_max_out["value"] > 0:
+        eff_out = min(int(eff_out), int(cap_max_out["value"]))
+
+    role_temp = getattr(rp, "temperature", None)
+    eff_temp = temperature if temperature is not None else (role_temp if role_temp is not None else default_temperature)
+
+    role_effort = getattr(rp, "reasoning_effort", None)
+    cap_re = (caps.get("reasoning_effort") or {}).get("state", "unknown")
+    eff_effort = role_effort if (role_effort and prov == "openai" and cap_re != "unsupported") else None
 
     act_verify = getattr(pg, "active_tls_verify", None)
     eff_verify = bool(act_verify()) if callable(act_verify) else True
@@ -146,15 +185,15 @@ def resolve_active_call_params(
     if callable(act_gem):
         gemini_url = act_gem
     else:
-        def gemini_url(model: str) -> str:
-            return f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={os.environ.get('GEMINI_API_KEY', '')}"
+        def gemini_url(m: str) -> str:
+            return f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={os.environ.get('GEMINI_API_KEY', '')}"
 
     act_creds = getattr(pg, "has_active_credentials", None)
     if callable(act_creds):
         has_creds = act_creds
     else:
-        def has_creds(prov: str | None = None) -> bool:
-            p = prov or getattr(pg, "provider", "")
+        def has_creds(p_in: str | None = None) -> bool:
+            p = p_in or getattr(pg, "provider", "")
             if p == "openai":
                 return bool(getattr(pg, "openai_api_key", None))
             if p == "gemini":
@@ -169,6 +208,13 @@ def resolve_active_call_params(
         timeout=eff_to, max_retries=eff_ret, max_output=eff_out, tls_verify=eff_verify,
         is_saved=is_saved, headers_for=headers_for, gemini_url=gemini_url,
         has_credentials=has_creds, slot=slot,
+        temperature=eff_temp, reasoning_effort=eff_effort, capabilities=caps,
+        conn_id=conn_id, conn_revision=conn_rev, conn_fingerprint=conn_fp,
+        role_max_output_set=bool(
+            role_max_out is not None
+            or (conn is not None and getattr(conn, "max_output", None) is not None)
+            or (cap_max_out.get("state") == "supported" and cap_max_out.get("value"))
+        ),
     )
 
 
@@ -243,32 +289,35 @@ def build_payload_generator_from_cfg(
 
 def agent_fallback_targets(
     cfg: dict, *, provider: str, model: str, ollama_url: str, base_url: str,
-    saved_llm=None, with_saved: bool = False,
+    saved_llm=None, with_saved: bool = False, role: str = "agent",
 ):
-    """Agent の起動前の候補選択に使う ``(EffectiveLLM, API キー)``。主接続は CLI/画面の指定。
+    """Agent / Hybrid 偵察の起動前の候補選択に使う ``(EffectiveLLM, API キー)``。
 
-    候補順は ``llm.role_fallbacks.agent``、無ければ ``llm.fallback_connections``。
+    候補順は ``llm.role_fallbacks.<role>``、無ければ ``llm.fallback_connections``。
     ``with_saved`` なら ``(候補, スナップショット, 保存接続の秘密)`` を返す。
     """
-    if not cfg.get("llm_fallback"):
+    has_saved_fb = bool(saved_llm is not None and saved_llm.raw)
+    if not cfg.get("llm_fallback") and not has_saved_fb:
         return ([], None, None) if with_saved else []
     primary = {
         "id": "agent-primary", "provider": provider, "model": model or "",
         "base_url": ollama_url if provider == "ollama" else base_url,
     }
+    # 主接続は下の役割指定で決まる。土台に ``none`` を渡すと、利用者の none 指定と区別できない。
+    base_provider = cfg.get("llm_provider") or "ollama"
     pg = PayloadGenerator(
-        provider=cfg.get("llm_provider") or "ollama",
+        provider="ollama" if base_provider == "none" else base_provider,
         ollama_url=cfg.get("ollama_url") or "http://localhost:11434",
         openai_base_url=cfg.get("openai_base_url") or "",
         ollama_model=cfg.get("ollama_model") or "llama3",
         openai_model=cfg.get("openai_model") or "gpt-4o-mini",
         claude_model=cfg.get("claude_model") or "claude-haiku-4-5-20251001",
         llm_connections=[*(cfg.get("llm_connections") or []), primary],
-        role_connections={"agent": "agent-primary"},
+        role_connections={role: "agent-primary"},
         llm_fallback=cfg.get("llm_fallback"),
         saved_llm=saved_llm,
     )
-    targets = pg.fallback_targets("agent")
+    targets = pg.fallback_targets(role)
     return (targets, pg.config_snapshot, pg._secret_store) if with_saved else targets
 
 
@@ -413,11 +462,7 @@ class PayloadGenerator:
         self.llm_stream_timeout_seconds = _norm_timeout(llm_stream_timeout_seconds, 90.0)
         self.default_payloads = default_payloads or {}
         self.prompt_templates = prompt_templates or {}
-        self.role_models = {
-            str(k): str(v).strip()
-            for k, v in (role_models or {}).items()
-            if str(v).strip()
-        }
+        self.role_models = dict(self.config_snapshot.role_models)
         self.enable_web_browsing = enable_web_browsing
         self._clients = llm_gate.ClientRegistry()  # SDK クライアント
         self._llm_available: Optional[bool] = None
@@ -513,12 +558,16 @@ class PayloadGenerator:
         )
 
     def _active_role_override(self):
-        """現在の接続上書き（フォールバック候補、または role_connections の個別接続）を返す。"""
+        """現在の接続上書き（フォールバック候補・無効化役割・エラー役割・role_connections）を返す。"""
         override = self._fallback_override()
         if override is not None:
             return override[0]
         role = _active_role.get()
-        if role and self.config_snapshot.has_role_override(role):
+        if role and (
+            self.config_snapshot.is_role_disabled(role)
+            or self.config_snapshot.role_error(role)
+            or self.config_snapshot.has_role_override(role)
+        ):
             return self.config_snapshot.resolve_role(role)
         return None
 
@@ -629,9 +678,12 @@ class PayloadGenerator:
         override = self._fallback_override()
         if override is not None:
             return override[0].model
+        if self.config_snapshot.is_role_disabled(role) or self.config_snapshot.role_error(role):
+            return ""
         if self.config_snapshot.has_role_override(role):
             return self.config_snapshot.resolve_role(role).model
-        role_model = self.role_models.get(role) or self.role_models.get("default")
+        snap_models = dict(self.config_snapshot.role_models)
+        role_model = self.role_models.get(role) or snap_models.get(role) or self.role_models.get("default") or snap_models.get("default")
         if role_model:
             return role_model
         if self._provider == "claude":
@@ -742,6 +794,7 @@ class PayloadGenerator:
     def use_role(self, role: str):
         """Expose a role-specific connection and model in the current task context."""
         if (self._provider == "none" and not self.config_snapshot.has_role_override(role)
+                and not self.config_snapshot.is_role_disabled(role)
                 and not self.config_snapshot.role_error(role)):
             yield
             return
@@ -851,17 +904,26 @@ class PayloadGenerator:
         )
         return (prov, base, self.active_connection_id())
 
-    async def _check_connection_available(self) -> bool:
-        # 破損退避と役割の指定ミスは役割ごとの判定。接続単位のキャッシュより先に見て、
-        # キャッシュにも残さない（使える役割の結果で通さず、他の役割も落とさない）。
+    def _note_role_unavailable(self) -> str:
+        """現在の役割が使えない構成理由（corrupt/disabled/role_error）を note し種別を返す。"""
         if getattr(self.config_snapshot, "corrupt_blocked", False):
             reason = (self.config_snapshot.unusable_reasons or ("settings_corrupt",))[0]
             llm_gate.note(self, f"llm_corrupt_settings:{reason}")
             console.print(f"[yellow]{reason}[/yellow]")
-            return False
+            return "corrupt"
         role = self.current_role()
+        if role and self.config_snapshot.is_role_disabled(role):
+            llm_gate.note(self, f"llm_role_disabled:{role}")
+            return "disabled"
         if role and (rerr := self.config_snapshot.role_error(role)):
             llm_gate.note(self, rerr)
+            return "role_error"
+        return ""
+
+    async def _check_connection_available(self) -> bool:
+        # 破損退避と役割の指定ミスは役割ごとの判定。接続単位のキャッシュより先に見て、
+        # キャッシュにも残さない（使える役割の結果で通さず、他の役割も落とさない）。
+        if self._note_role_unavailable():
             return False
         prov = self.provider
         conn_key = self._connection_cache_key()
@@ -1052,9 +1114,12 @@ class PayloadGenerator:
         defaults = self.default_payloads.get(check_type, [])
 
         with self.use_role("payload"):
-            llm_available = self.provider != "none" and await self._check_llm_available()
+            block_kind = self._note_role_unavailable()
+            llm_available = (not block_kind) and self.provider != "none" and await self._check_llm_available()
         if not llm_available:
-            status = "unavailable"
+            # 利用者が無効化した役割は完了扱い（unavailable）、壊れた接続参照・破損退避は
+            # 直した後の --resume で回収できる状態（denied）にする。
+            status = "denied" if block_kind in ("role_error", "corrupt") else "unavailable"
             _baseline_completion_status.set(status)
         if llm_available:
             template = self.prompt_templates.get(check_type, "")
@@ -1161,7 +1226,7 @@ class PayloadGenerator:
             self,
             prompt,
             max_tokens=500,
-            temperature=0.7,
+            default_temperature=0.7,
             return_status=True,
             caller=caller,
         )
