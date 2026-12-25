@@ -59,7 +59,7 @@
     server_settings_update: 'サーバー設定変更', server_settings_delete: 'サーバー設定削除',
     llm_connection_create: 'LLM接続追加', llm_connection_update: 'LLM接続変更',
     llm_connection_delete: 'LLM接続削除', llm_connection_duplicate: 'LLM接続複製',
-    llm_connection_secret_delete: 'LLM秘密削除',
+    llm_connection_secret_delete: 'LLM APIキー削除',
     llm_connection_test: 'LLM接続テスト', llm_models_fetch: 'LLMモデル取得',
     context_chat_create: 'チャット作成', context_chat_turn: 'チャット送信', context_chat_delete: 'チャット削除',
   };

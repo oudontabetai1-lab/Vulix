@@ -573,6 +573,8 @@ class MonitorServer:
         self.crawl_review_action: dict = {}
         # LLM config for auto-config HTTP endpoint (set by main.py after init)
         self.llm_cfg: dict = {}
+        # 設定ファイル（YAML）の生の llm 節。検査の要求では書き換えない（serve が設定）。
+        self.llm_yaml_cfg: Optional[dict] = None
         self.default_scan_cfg: dict = {}
         # 危険な変更を比べる基準。serve が設定ファイルを解決した値を入れる（伏せていない）。
         self.risk_baseline: dict = {}

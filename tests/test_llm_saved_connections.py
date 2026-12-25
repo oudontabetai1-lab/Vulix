@@ -3,16 +3,19 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import itertools
 import json
 import logging
 import os
 import pickle
+import sys
 from urllib.parse import quote, quote_plus
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+import main
 from wscan import audit_detail, llm_gate, llm_privacy, llm_profiles, llm_settings, monitor as monitor_mod, output_masks, request_paths, url_scope
 from wscan.agent_engine import AgentEngine
 from wscan.engine import ScanEngine
@@ -316,7 +319,8 @@ def test_running_snapshot_keeps_secrets_after_saved_delete_and_next_scan_sees_ch
 
 
 def test_operator_precedence_shadowing_unreadable_and_resolve_llm_config(monitor, tmp_path, monkeypatch):
-    monitor.llm_cfg = {"connections": [{"id": "corp", "provider": "openai_compatible",
+    monitor.llm_cfg = {"provider": "openai_compatible",
+                       "connections": [{"id": "corp", "provider": "openai_compatible",
                                         "base_url": "https://u:yaml-secret@corp.example.invalid/v1", "model": "corp-m"}]}
     monkeypatch.setenv("WSCAN_LLM_BASE_URL", "https://u:env-secret@env.example.invalid/v1")
     with _client(monitor) as client:
@@ -467,7 +471,7 @@ def test_auth_origin_and_host_checks_apply_to_all_llm_settings_routes(tmp_path, 
 
 
 def test_saved_connections_are_not_yet_used_by_scan_agent_or_llm_probe_endpoints(monitor, tmp_path, monkeypatch):
-    """2b-1 の境目固定: 保存接続があっても scan / agent / /llm/test / /llm/models はそれを使わない。"""
+    """保存接続は現段階では scan / agent / /llm/test / /llm/models の送信に使われない。"""
     with _client(monitor) as client:
         assert client.post(CONNS_API, json=_sample_conn("default", model="saved-only-model")).status_code == 200
 
@@ -629,10 +633,11 @@ def test_fix6_unreadable_llm_preserved_duplicate_index_targeted_and_cleanup_work
         raw_after = monitor._load_settings()["llm"]
         assert raw_after["future_key"] == 42 and raw_after["connections"][0] == bad_same_id
         assert raw_after["connections"][1]["name"] == "Good2" and raw_after["connections"][2] == bad_no_id
-        # id 無し・不正行を片付けると有効接続だけ残り usable=True に回復
+        # id 無し・重複行だけを片付け、未知上位キーは残る（usable=False のまま fail closed）
         r_clean = client.delete(f"{BASE_API}/unreadable")
-        assert r_clean.status_code == 200 and r_clean.json()["usable"] is True
+        assert r_clean.status_code == 200 and r_clean.json()["usable"] is False
         assert [c["id"] for c in monitor._load_settings()["llm"]["connections"]] == ["dup_id"]
+        assert monitor._load_settings()["llm"]["future_key"] == 42
 
 
 def test_fix7_error_messages_do_not_reflect_input_values(monitor):
@@ -672,4 +677,239 @@ def test_fix8_output_masks_concurrent_tasks_do_not_mix_or_clobber_parent_scope()
             assert inner_secret not in output_masks.mask(f"http://127.0.0.1/l?token={inner_secret}")
 
     asyncio.run(scenario())
+
+
+# ── 7. 境界・異常入力・並行性・整合性の詳細テスト ───────────────────────────
+
+
+def test_unreadable_cleanup_check_preserves_valid_ids_and_unknown_keys(monitor, tmp_path):
+    c1 = {**llm_settings.build_saved_connection(_sample_conn("fut1")), "rpm": 60}
+    c2 = {**llm_settings.build_saved_connection(_sample_conn("fut2")), "rpm": 30}
+    bad_invalid_id = {"id": f"BAD {DUMMY_KEY}", "provider": "ollama", "api_key": DUMMY_KEY_2, "revision": 1}
+    raw_llm = {"connections": [c1, c2, bad_invalid_id], "revisions": {"fut1": 1, "fut2": 1}, "role_connections": {"planner": "fut1"}}
+    monitor._save_settings({"llm": raw_llm})
+    before = (tmp_path / "wscan_settings.json").read_bytes()
+    with _client(monitor) as client:
+        # check=true（query / body 両方）は何も書かず対象（不正 id は反射せず index+理由+api_key_set）と warnings を返す
+        for kwargs in ({"params": {"check": "true"}}, {"json": {"check": True}}):
+            r_chk = client.request("DELETE", f"{BASE_API}/unreadable", **kwargs)
+            assert r_chk.status_code == 200
+            _assert_no_secret_anywhere(r_chk.text, DUMMY_KEY, DUMMY_KEY_2)
+            assert len(r_chk.json()["targets"]) == 1 and "id" not in r_chk.json()["targets"][0]
+            assert r_chk.json()["targets"][0]["index"] == 2 and r_chk.json()["targets"][0]["api_key_set"] is True
+            assert [w["key"] for w in r_chk.json()["warnings"]] == ["llm_unreadable_cleanup"]
+            assert (tmp_path / "wscan_settings.json").read_bytes() == before
+        # 実行: 不正 id 行だけ消し、正当 id の未知項目行（fut1/fut2）と未知上位キーは残し、控えファイルも作らない
+        r_run = client.delete(f"{BASE_API}/unreadable")
+        assert r_run.status_code == 200 and r_run.json()["removed"] == 1 and r_run.json()["usable"] is False
+        assert [w["key"] for w in r_run.json()["warnings"]] == ["llm_unreadable_cleanup"]
+        after = monitor._load_settings()["llm"]
+        assert [c["id"] for c in after["connections"]] == ["fut1", "fut2"]
+        assert after["role_connections"] == {"planner": "fut1"}
+        assert list(tmp_path.glob("wscan_settings.json*")) == [tmp_path / "wscan_settings.json"]
+
+
+def test_concurrent_api_scope_does_not_flush_split_scan_secret(monitor, capsys):
+    scan_secret = "SCANSECRET-0123456789abcdef"
+    with _client(monitor) as client:
+        with output_masks.scope({"login_url": f"http://127.0.0.1/x?token={scan_secret}"}):
+            sys.stdout.write("line1\n")
+            sys.stdout.write(f"token={scan_secret[:12]}")
+            # 秘密の途中で別リクエストが scope を開閉しても、途中フラッシュで秘密が漏れない
+            assert client.post(CONNS_API, json=_sample_conn("h2_c1")).status_code == 200
+            sys.stdout.write(f"{scan_secret[12:]}\nline2\n")
+        out = capsys.readouterr().out
+        assert scan_secret not in out
+        assert "line1\n" in out and "line2\n" in out and out.index("line1") < out.index("line2")
+
+
+def test_disabled_saved_default_never_mixes_with_implicit_default():
+    for prov, extra in (("claude", {"model": "claude-3-5-sonnet"}),
+                        ("openai_compatible", {"base_url": LOCAL_URL, "model": "local-x"})):
+        disabled = llm_settings.build_saved_connection({
+            "id": "default", "provider": prov, "enabled": False, "api_key": DUMMY_KEY, **extra,
+        })
+        snap = llm_profiles.resolve_llm_config({}, environ={}, saved={"connections": [disabled], "revisions": {"default": 1}})
+        eff = snap.resolve_role("planner")
+        assert (eff.provider, eff.base_url, eff.model) == ("ollama", "http://localhost:11434", "llama3")
+        def_conn = snap.get_connection("default")
+        assert def_conn.provider == "ollama" and def_conn.saved is False and def_conn.api_key_set is False
+
+
+def test_env_rules_and_exhaustive_to_public_dict_parity(monkeypatch):
+    # env の base URL は provider を決めない、WSCAN_LLM_MODEL は効かない
+    env_all = {"OPENAI_BASE_URL": "http://127.0.0.1:18888/v1", "ANTHROPIC_BASE_URL": "http://127.0.0.1:18889",
+               "WSCAN_LLM_MODEL": "tsuzumi-2"}
+    for k, v in env_all.items():
+        monkeypatch.setenv(k, v)
+    snap_ollama = llm_profiles.resolve_llm_config({"provider": "ollama"}, environ=os.environ, saved=None)
+    assert snap_ollama.resolve_role("planner").provider == "ollama"
+    assert snap_ollama.source_of("provider") == "yaml" and snap_ollama.source_of("base_url") == "default"
+    assert llm_settings.operator_connections({"provider": "ollama"}, os.environ)[0]["source"] == "yaml"
+
+    snap_official = llm_profiles.resolve_llm_config({"provider": "openai"}, environ=os.environ, saved=None)
+    assert snap_official.resolve_role("planner").model == "gpt-4o-mini"
+    assert snap_official.resolve_role("planner").base_url == "https://api.openai.com/v1"
+
+    snap_empty = llm_profiles.resolve_llm_config({}, environ=os.environ, saved=None)
+    assert snap_empty.resolve_role("planner").provider == "ollama"
+    assert llm_settings.operator_connections({}, os.environ) == []
+
+    # 総当たり: 保存なしの to_public_dict が build_config_snapshot と 1 バイトも変わらない
+    providers = (None, "ollama", "openai", "openai_compatible", "claude", "gemini", "none")
+    oai_bases = (None, "", "http://127.0.0.1:18081/v1")
+    oll_urls = (None, "http://127.0.0.1:11435")
+    env_combos = (
+        {},
+        {"WSCAN_LLM_BASE_URL": "http://127.0.0.1:18082/v1"},
+        {"OPENAI_BASE_URL": "http://127.0.0.1:18083/v1", "WSCAN_LLM_MODEL": "ignored-m"},
+        {"ANTHROPIC_BASE_URL": "http://127.0.0.1:18084"},
+    )
+    for env_set in env_combos:
+        for k in ("WSCAN_LLM_BASE_URL", "OPENAI_BASE_URL", "ANTHROPIC_BASE_URL", "WSCAN_LLM_MODEL"):
+            monkeypatch.delenv(k, raising=False)
+        for k, v in env_set.items():
+            monkeypatch.setenv(k, v)
+        for prov, obase, ourl in itertools.product(providers, oai_bases, oll_urls):
+            cfg = {k: v for k, v in (("provider", prov), ("openai_base_url", obase), ("ollama_url", ourl)) if v is not None}
+            a = json.dumps(llm_profiles.resolve_llm_config(cfg, environ=os.environ, saved=None).to_public_dict(), sort_keys=True)
+            b = json.dumps(llm_profiles.build_config_snapshot(cfg).to_public_dict(), sort_keys=True)
+            assert a == b, (env_set, cfg)
+
+
+def test_serve_uses_raw_yaml_llm_section_and_ignores_scan_mutations(tmp_path, monkeypatch):
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    # 1) llm 節の無い YAML: default を保存でき、scan 要求による monitor.llm_cfg 更新に影響されない
+    empty_yaml = tmp_path / "empty.yaml"
+    empty_yaml.write_text("scan:\n  depth: 1\n", encoding="utf-8")
+    cfg_empty = main._load_config(empty_yaml)
+    srv = MonitorServer(port=0)
+    srv.server_configured = {}
+    main._configure_serve_llm(srv, cfg_empty)
+    # 検査 1 回ぶんの要求で monitor.llm_cfg が書き換わっても一覧の YAML 側には影響しない
+    srv.llm_cfg.update({"provider": "openai_compatible", "openai_base_url": "https://req.example.invalid/v1"})
+    with _client(srv) as client:
+        assert client.get(BASE_API).json()["connections"] == []
+        assert client.post(CONNS_API, json=_sample_conn("default")).status_code == 200
+        assert all(c["source"] == "saved" for c in client.get(BASE_API).json()["connections"])
+
+    # 2) 配布 config/wscan.yaml（provider: ollama あり）: default は 409（「別の id なら保存できます」）、別 id は 200
+    cfg_bundled = main._load_config()
+    srv2 = MonitorServer(port=0)
+    srv2.server_configured = {}
+    main._configure_serve_llm(srv2, cfg_bundled)
+    with _client(srv2) as client:
+        r_409 = client.post(CONNS_API, json=_sample_conn("default"))
+        assert r_409.status_code == 409 and "別の id なら保存できます" in r_409.json()["error"]
+        assert client.post(CONNS_API, json=_sample_conn("custom_1")).status_code == 200
+
+
+def test_check_consistency_across_all_mutating_endpoints_and_secret_delete_notice(monitor, tmp_path):
+    settings_file = tmp_path / "wscan_settings.json"
+    with _client(monitor) as client:
+        assert client.post(CONNS_API, json=_sample_conn("m4c")).status_code == 200
+        snap = settings_file.read_bytes()
+        # 全 6 変更系 API で check=true は書き込まず、不正な check は 400
+        calls = [
+            ("POST", CONNS_API, _sample_conn("m4new")),
+            ("PUT", f"{CONNS_API}/m4c", {"revision": 1, "name": "Changed"}),
+            ("DELETE", f"{CONNS_API}/m4c?revision=1", {}),
+            ("POST", f"{CONNS_API}/m4c/duplicate", {"id": "m4dup"}),
+            ("DELETE", f"{CONNS_API}/m4c/secret?revision=1", {}),
+            ("DELETE", f"{BASE_API}/unreadable", {}),
+        ]
+        for method, path, body in calls:
+            sep = "&" if "?" in path else "?"
+            r_chk = client.request(method, f"{path}{sep}check=true", json=body or None)
+            assert r_chk.status_code == 200, (method, path, r_chk.text)
+            assert settings_file.read_bytes() == snap
+            if path.endswith("/secret?revision=1"):
+                assert r_chk.json()["will_clear_api_key"] is True and r_chk.json()["remaining_headers"] == ["X-Tenant"]
+                assert any("追加ヘッダの値は残ります" in n["reason"] for n in r_chk.json()["notices"])
+            assert client.request(method, f"{path}{sep}check=yes", json=body or None).status_code == 400
+            assert client.request(method, path, json={**body, "check": "true"}).status_code == 400
+
+        # 実際の DELETE /secret も残るヘッダの notice を返す
+        r_del = client.delete(f"{CONNS_API}/m4c/secret?revision=1")
+        assert r_del.status_code == 200 and r_del.json()["connection"]["api_key_set"] is False
+        assert any("追加ヘッダの値は残ります" in n["reason"] for n in r_del.json()["notices"])
+
+
+def test_idna_mismatch_malformed_inputs_and_secret_in_metadata_rejected(monitor):
+    with _client(monitor) as client:
+        # IDNA2003 と httpx (IDNA2008) の host が食い違う URL（ß / ς）は 400
+        assert client.post(CONNS_API, json=_sample_conn("idna1", base_url="https://faß.example/v1")).status_code == 400
+        assert client.post(CONNS_API, json=_sample_conn("idna2", base_url="https://βόλος.example/v1")).status_code == 400
+
+        # 巨大 revision・非 ASCII 数字・孤立サロゲート・壊れた保存 revisions でも 500 にならない
+        assert client.post(CONNS_API, json=_sample_conn("l2c")).status_code == 200
+        assert client.delete(f"{CONNS_API}/l2c?revision={'9' * 5000}").status_code == 400
+        assert client.delete(f"{CONNS_API}/l2c?revision=\u00b2").status_code == 400
+        raw_surrogate = '{"id":"l2s","provider":"openai_compatible","base_url":"http://127.0.0.1:18080/v1","api_key":"\\ud800abcd"}'
+        assert client.post(CONNS_API, content=raw_surrogate, headers={"content-type": "application/json"}).status_code == 400
+        raw_settings = monitor._load_settings()
+        raw_settings["llm"]["revisions"]["l2c"] = "not-an-int"
+        monitor._save_settings(raw_settings)
+        assert client.put(f"{CONNS_API}/l2c", json={"revision": 1, "name": "Ok"}).status_code == 200
+
+        # name / model / base_url にキーやヘッダ値（4 文字以上）を含む保存は 400（値反射なし）
+        for patch in (
+            {"name": f"conn-{DUMMY_KEY}"}, {"model": f"m-{DUMMY_HDR}"},
+            {"base_url": f"http://127.0.0.1:18080/{quote(DUMMY_KEY, safe='')}"},
+        ):
+            r = client.post(CONNS_API, json={**_sample_conn("l3x"), **patch})
+            assert r.status_code == 400
+            _assert_no_secret_anywhere(r.text, DUMMY_KEY, DUMMY_HDR)
+
+
+def test_direct_unit_guards_for_every_defense_layer(monitor, tmp_path, monkeypatch, capsys):
+    # 1) resolve_connection_api_key は saved 接続で env キーを返さない
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-must-not-be-used")
+    saved_conn = llm_profiles.LLMConnection(
+        id="s1", provider="openai", raw_provider="openai", base_url=LOCAL_URL,
+        model="m", api_key_env="OPENAI_API_KEY", saved=True,
+    )
+    assert llm_profiles.resolve_connection_api_key(saved_conn) is None
+
+    # 2) check_request の destination_mismatch 直接検証（base_url 一致・api_key_destination 不一致）
+    spec_mis = llm_gate.ConnectionSpec(
+        "s1", "openai", LOCAL_URL, secrets=(DUMMY_KEY,), allowed_ops=("POST /chat/completions",),
+        saved=True, revision=1, auth_type="bearer", api_key_destination="http://127.0.0.1:19999",
+        header_secrets=(("authorization", f"Bearer {DUMMY_KEY}"),),
+    )
+    bound_mis = llm_gate.Bind(spec_mis, "", "t", "POST /chat/completions", EXPLICIT)
+    assert llm_gate.check_request(bound_mis, "POST", LOCAL_URL + "/chat/completions",
+                                  {"Authorization": f"Bearer {DUMMY_KEY}"}) == "destination_mismatch"
+
+    # 3) match_operation の saved origin 正規化（末尾ドット・IPv6 展開一致、別 origin 拒否）
+    spec_v6 = llm_gate.ConnectionSpec("v6", "openai", "http://[::1]/v1", saved=True, allowed_ops=("POST /chat/completions",))
+    assert llm_gate.match_operation(spec_v6, "POST", "http://[0:0:0:0:0:0:0:1]:80/v1/chat/completions") == ("POST /chat/completions", "")
+    assert llm_gate.match_operation(spec_v6, "POST", "http://[::1]:8080/v1/chat/completions") == ("", "url_outside_connection")
+
+    # 4) 要求中の _body_secrets 伏せ込み（ハンドラ実行中の出力がマスクされる）
+    orig_update = monitor._update_settings
+
+    def noisy_update(mutator):
+        print(f"debug {DUMMY_KEY} {DUMMY_HDR}")
+        return orig_update(mutator)
+
+    monkeypatch.setattr(monitor, "_update_settings", noisy_update)
+    with _client(monitor) as client:
+        assert client.post(CONNS_API, json=_sample_conn("l5m")).status_code == 200
+    _assert_no_secret_anywhere(capsys.readouterr().out, DUMMY_KEY, DUMMY_HDR)
+
+    # 5) 書き込み失敗で wscan_settings.json.tmp が残らない
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("fail")))
+        with pytest.raises(OSError):
+            monitor._save_settings({"llm": {}})
+    assert not (tmp_path / "wscan_settings.json.tmp").exists()
+
+    # 6) build_saved_connection 末尾の _validate_stored_entry 再検証が呼ばれる
+    with monkeypatch.context() as mp:
+        mp.setattr(llm_settings, "_validate_stored_entry",
+                   lambda _c: (_ for _ in ()).throw(llm_settings.ValidationError("forced-recheck")))
+        with pytest.raises(llm_settings.ValidationError, match="forced-recheck"):
+            llm_settings.build_saved_connection(_sample_conn("l5r"))
+
 

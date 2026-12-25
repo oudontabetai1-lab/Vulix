@@ -707,7 +707,7 @@ def resolve_llm_config(
     saved_def = saved_by_id.get("default")
     use_saved_def = saved_def if (saved_def and saved_def.get("enabled", True) and "default" not in operator_ids) else None
 
-    # 1. default 接続を 1 つの接続として一貫解決する（保存 default と運用者項目を混ぜない）
+    # 1. default 接続を 1 つの接続として一貫解決する（env base URL は provider を決めず、別接続の値を混ぜない）
     req_prov = req.get("provider") if req.get("provider") is not None else req.get("llm")
     cfg_prov = raw_cfg.get("provider") if raw_cfg.get("provider") is not None else raw_cfg.get("llm_provider")
     if use_saved_def is not None:
@@ -722,15 +722,15 @@ def resolve_llm_config(
     else:
         provider, prov_src = _pick_first((
             (request_source, req_prov),
-            ("env", "openai_compatible" if env_openai else ("claude" if env_anthropic else None)),
             ("yaml", cfg_prov or None),
         ), "ollama")
         canon = llm_endpoint.canonical_provider(str(provider))
         req_base = req.get("openai_base_url") or req.get("llm_base_url") or req.get("base_url")
         if canon == "openai":
             base_url, base_src = _pick_first((
-                (request_source, req_base), ("env", env_openai if str(provider) == llm_endpoint.OPENAI_COMPATIBLE else ""),
+                (request_source, req_base),
                 ("yaml", raw_cfg.get("openai_base_url")),
+                ("env", env_openai if str(provider) == llm_endpoint.OPENAI_COMPATIBLE else ""),
             ), llm_endpoint.DEFAULT_OPENAI_BASE)
         elif canon == "ollama":
             base_url, base_src = _pick_first((
@@ -744,7 +744,6 @@ def resolve_llm_config(
         req_model = req.get("model") or (req.get(model_key) if model_key else None)
         eff_model, model_src = _pick_first((
             (request_source, req_model),
-            ("env", (env.get(llm_endpoint.ENV_MODEL) or "").strip() if str(provider) == llm_endpoint.OPENAI_COMPATIBLE else ""),
             ("yaml", raw_cfg.get(model_key) if model_key else None),
         ), DEFAULT_MODELS.get(canon, ""))
 
@@ -764,19 +763,22 @@ def resolve_llm_config(
         ("saved", use_saved_def["max_retries"] if use_saved_def else None),
     ), 2)
 
-    # 2. 非シャドウの保存接続を含めて build_config_snapshot を構築し、YAML の role_connections /
-    #    fallback_connections が保存接続 id を指す場合も黙って default へ落とさない。
+    # 2. 非シャドウの有効な保存接続を含めて build_config_snapshot を構築する。
+    #    無効な保存 default は active_saved から外し、暗黙の接続を保存値で上書きしない。
     shadowed = tuple((item["id"], operator_ids[item["id"]]) for item in loaded.connections if item["id"] in operator_ids)
-    active_saved = {item["id"]: item for item in loaded.connections if item["id"] not in operator_ids}
+    active_saved = {
+        item["id"]: item for item in loaded.connections
+        if item["id"] not in operator_ids and not (item["id"] == "default" and not item.get("enabled", True))
+    }
 
     base_kw: dict[str, Any] = {}
-    if req_prov is not None or use_saved_def is not None or (cfg_prov is None and operator_ids.get("default") == "env"):
+    if req_prov is not None or use_saved_def is not None:
         base_kw["provider"] = str(provider)
     if canon == "openai" and (base_src in (request_source, "saved")):
         base_kw["openai_base_url"] = str(base_url)
     elif canon == "ollama" and (base_src in (request_source, "saved")):
         base_kw["ollama_url"] = str(base_url)
-    if model_key and (req_model or model_src in ("env", "saved")):
+    if model_key and (req_model or model_src == "saved"):
         base_kw[model_key] = str(eff_model)
 
     yaml_conns = raw_cfg.get("connections") if "connections" in raw_cfg else raw_cfg.get("llm_connections")
@@ -793,13 +795,21 @@ def resolve_llm_config(
         base_kw["connections"] = combined_raw
     snap = build_config_snapshot(raw_cfg, **base_kw)
 
+    # 実際に採った default 接続に合わせて provider / base_url / model の出所を確定する。
+    def_conn = snap.get_connection(snap.default_connection_id)
+    if def_conn is not None and not def_conn.implicit and def_conn.id not in active_saved:
+        prov_src = operator_ids.get(def_conn.id, "yaml")
+        base_src = "env" if def_conn.base_url_from_env else prov_src
+        if def_conn.model and model_src == "default":
+            model_src = prov_src
+
     field_sources: dict[str, str] = {
         "provider": prov_src, "base_url": base_src, "model": model_src,
         "send_policy": policy_src, "timeout": timeout_src, "max_retries": retries_src,
     }
     merged_conns: list[LLMConnection] = []
     for conn in snap.connections:
-        if conn.id in active_saved:
+        if not conn.implicit and conn.id in active_saved:
             item = active_saved[conn.id]
             merged_conns.append(LLMConnection(
                 id=conn.id, provider=llm_endpoint.canonical_provider(item["provider"]), raw_provider=item["provider"],

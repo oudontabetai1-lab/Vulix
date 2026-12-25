@@ -288,8 +288,13 @@ def _value_rule(value: str) -> _Rule:
 def _clean_values(values) -> tuple:
     seen: dict = {}
     for value in values or ():
-        if isinstance(value, str) and len(value) >= url_scope.MIN_SECRET_LEN:
-            seen[value] = None
+        if not isinstance(value, str) or len(value) < url_scope.MIN_SECRET_LEN:
+            continue
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            continue  # 孤立サロゲート等は quote() できないため伏せ登録から外し、入力検証側で 400 にする
+        seen[value] = None
     return tuple(sorted(seen, key=len, reverse=True))
 
 
@@ -674,11 +679,11 @@ def _hook_console() -> None:
 def _unhook_console() -> None:
     global _depth
     with _console_lock:
-        for stream in (sys.stdout, sys.stderr):
-            if isinstance(stream, _MaskedStream):
-                stream.release()
         _depth -= 1
         if not _depth:
+            for stream in (sys.stdout, sys.stderr):
+                if isinstance(stream, _MaskedStream):
+                    stream.release()
             if isinstance(sys.stdout, _MaskedStream):
                 sys.stdout = sys.stdout._stream
             if isinstance(sys.stderr, _MaskedStream):

@@ -10,7 +10,9 @@ import math
 import re
 from dataclasses import dataclass
 from typing import Any, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
+
+import httpx
 
 from . import llm_endpoint, llm_gate, llm_privacy, url_scope
 
@@ -93,8 +95,32 @@ def _normalize_host(host: str) -> str | None:
     return normalized if normalized and re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", normalized) else None
 
 
+def _httpx_normalized_host(url: str) -> str | None:
+    """httpx が実際に送る host（IDNA2008 / IPv6 圧縮）を返す。"""
+    try:
+        raw_host = httpx.URL(url).raw_host.decode("ascii")
+    except (httpx.InvalidURL, UnicodeDecodeError, AttributeError):
+        return None
+    if not raw_host:
+        return None
+    if ":" in raw_host:
+        if "%" in raw_host:
+            return None
+        try:
+            return ipaddress.IPv6Address(raw_host).compressed
+        except ValueError:
+            return None
+    low = raw_host.lower()
+    if low.endswith("."):
+        low = low[:-1]
+    return low or None
+
+
 def origin_parts(url: str) -> tuple[str, str, int] | None:
-    """``(scheme, 正規化ホスト, 実効ポート)``。大小・既定 port・末尾ドット・IPv6 表記差を吸収。"""
+    """``(scheme, 正規化ホスト, 実効ポート)``。大小・既定 port・末尾ドット・IPv6 表記差を吸収。
+
+    IDNA の版差等で ``httpx`` が実際に送る host と食い違う URL は ``None``（拒否）にする。
+    """
     if not isinstance(url, str):
         return None
     text = url.strip()
@@ -109,7 +135,9 @@ def origin_parts(url: str) -> tuple[str, str, int] | None:
     if scheme not in _DEFAULT_PORTS or not parts.hostname or (port is not None and not 1 <= port <= 65535):
         return None
     host = _normalize_host(parts.hostname)
-    return (scheme, host, port or _DEFAULT_PORTS[scheme]) if host else None
+    if not host or _httpx_normalized_host(text) != host:
+        return None
+    return scheme, host, port or _DEFAULT_PORTS[scheme]
 
 
 def canonical_origin(url: str) -> str:
@@ -361,6 +389,13 @@ def build_saved_connection(
     else:
         api_key = ""
 
+    # name / model / base_url にこの接続のキー・ヘッダ値（4 文字以上）が含まれる保存は拒否する。
+    secret_vals = [v for v in (api_key, *headers.values()) if isinstance(v, str) and len(v) >= url_scope.MIN_SECRET_LEN]
+    if secret_vals:
+        for field_val in (name, model, base_url):
+            if field_val and any(s in field_val or quote(s, safe="") in field_val for s in secret_vals):
+                raise ValidationError("name・model・base_url に API キーやヘッダ値を含めることはできません。")
+
     candidate = {
         "id": conn_id, "name": name, "provider": provider, "base_url": base_url, "model": model,
         "enabled": enabled, "auth": auth, "headers": headers, "api_key": api_key,
@@ -499,7 +534,9 @@ def operator_connection_owners(
 ) -> dict[str, str]:
     """運用者（要求/CLI・env・YAML）が所有する接続 ID → 出所の共通判定。
 
-    一覧 API と ``resolve_llm_config`` の双方がこの 1 関数で「保存側が未使用か」を判定する。
+    env の base URL は provider を決めず、実行時と同じく ``openai_compatible`` のときの
+    ``WSCAN_LLM_BASE_URL``/``OPENAI_BASE_URL`` と ``claude`` のときの ``ANTHROPIC_BASE_URL``
+    だけを効かせる。一覧 API と ``resolve_llm_config`` の双方がこの 1 関数を使う。
     """
     cfg = llm_cfg if isinstance(llm_cfg, Mapping) else {}
     env = environ or {}
@@ -507,19 +544,28 @@ def operator_connection_owners(
     owners: dict[str, str] = {}
 
     raw_conns = cfg.get("connections") if "connections" in cfg else cfg.get("llm_connections")
+    yaml_def_prov = ""
     for item in (raw_conns if isinstance(raw_conns, (list, tuple)) else ()):
         if isinstance(item, Mapping):
             cid = str(item.get("id") or "").strip()
             prov = str(item.get("provider") or "").strip()
             if cid and prov in SAVED_PROVIDERS:
                 owners[cid] = "yaml"
+                if cid == "default":
+                    yaml_def_prov = prov
 
-    # 従来の YAML 項目で provider（または送信先）を決めているなら default は YAML のもの。
     cfg_prov = str(cfg.get("provider") if cfg.get("provider") is not None else (cfg.get("llm_provider") or "")).strip()
-    if cfg_prov or str(cfg.get("openai_base_url") or "").strip() or str(cfg.get("ollama_url") or "").strip():
+    cfg_openai_base = str(cfg.get("openai_base_url") or "").strip()
+    cfg_ollama_url = str(cfg.get("ollama_url") or "").strip()
+    if cfg_prov or cfg_openai_base or cfg_ollama_url:
         owners.setdefault("default", "yaml")
 
-    if (env.get(llm_endpoint.ENV_BASE_URL) or env.get("OPENAI_BASE_URL") or env.get("ANTHROPIC_BASE_URL") or "").strip():
+    eff_prov = yaml_def_prov or cfg_prov
+    env_openai = (env.get(llm_endpoint.ENV_BASE_URL) or env.get("OPENAI_BASE_URL") or "").strip()
+    env_anthropic = (env.get("ANTHROPIC_BASE_URL") or "").strip()
+    if eff_prov == llm_endpoint.OPENAI_COMPATIBLE and not cfg_openai_base and env_openai:
+        owners["default"] = "env"
+    elif llm_endpoint.canonical_provider(eff_prov) == "claude" and env_anthropic:
         owners["default"] = "env"
 
     if any(req.get(k) not in (None, "") for k in ("provider", "llm", "openai_base_url", "llm_base_url", "ollama_url", "base_url")):
@@ -538,14 +584,23 @@ def operator_connections(llm_cfg: Mapping[str, Any] | None, environ: Mapping[str
     env_anthropic = (env.get("ANTHROPIC_BASE_URL") or "").strip()
     if owners.get("default") == "env":
         seen.add("default")
-        if env_openai:
+        raw_conns_pre = cfg.get("connections") if "connections" in cfg else cfg.get("llm_connections")
+        yaml_def_prov = next((
+            str(x.get("provider") or "").strip()
+            for x in (raw_conns_pre if isinstance(raw_conns_pre, (list, tuple)) else ())
+            if isinstance(x, Mapping) and str(x.get("id") or "").strip() == "default"
+        ), "")
+        eff_prov = yaml_def_prov or str(cfg.get("provider") if cfg.get("provider") is not None else (cfg.get("llm_provider") or "")).strip()
+        if eff_prov == llm_endpoint.OPENAI_COMPATIBLE and env_openai:
             out.append(_readonly_entry(
-                "default", "環境変数（default）", "openai_compatible", env_openai, (env.get(llm_endpoint.ENV_MODEL) or "").strip(),
+                "default", "環境変数（default）", "openai_compatible", env_openai,
+                str(cfg.get("openai_model") or "").strip(),
                 True, bool((env.get(llm_endpoint.ENV_API_KEY) or env.get("OPENAI_API_KEY") or "").strip()), "env",
             ))
         elif env_anthropic:
             out.append(_readonly_entry(
-                "default", "環境変数（default）", "claude", env_anthropic, "",
+                "default", "環境変数（default）", "claude", env_anthropic,
+                str(cfg.get("claude_model") or "").strip(),
                 True, bool((env.get("ANTHROPIC_API_KEY") or "").strip()), "env",
             ))
     raw_conns = cfg.get("connections") if "connections" in cfg else cfg.get("llm_connections")

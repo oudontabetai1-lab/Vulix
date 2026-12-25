@@ -14,6 +14,8 @@ from wscan.settings_schema import missing_confirmations
 
 _UNAVAILABLE = "LLM 接続設定は、serve で開いたダッシュボードでだけ使えます。"
 _STALE = "接続が別の操作で更新されています。最新の revision でやり直してください。"
+_OP_CONFLICT = "同じ ID の接続が環境変数または設定ファイルに存在するため保存できません（別の id なら保存できます）。"
+_HDR_REMAIN_NOTICE = "追加ヘッダの値は残ります。削除するには更新（PUT）で headers に空オブジェクト（{}）を指定してください。"
 _LOST = ("設定ファイルが壊れていたため退避しました。保存した接続も失われています。内容を確認して保存し直し、"
          "不要なら退避ファイル（{}）を消してください。")
 
@@ -42,11 +44,105 @@ def _confirm_list(raw: Any) -> list[str]:
 
 
 def _parse_revision(raw: Any) -> int:
-    if not isinstance(raw, bool) and isinstance(raw, int) and raw >= 0:
+    if not isinstance(raw, bool) and isinstance(raw, int) and 0 <= raw <= 2**63 - 1:
         return raw
-    if isinstance(raw, str) and raw.isdigit():
-        return int(raw)
+    if isinstance(raw, str) and raw.isascii() and raw.isdigit() and len(raw) <= 18:
+        try:
+            return int(raw)
+        except ValueError:
+            pass
     raise _ApiError("revision は 0 以上の整数で指定してください。", 400)
+
+
+def _safe_rev_int(value: Any) -> int:
+    if not isinstance(value, bool) and isinstance(value, int) and value >= 0:
+        return value
+    return 0
+
+
+def _parse_check(body: dict, query_params) -> bool:
+    """全変更系 API 共通の check 解析（query / body とも厳格な真偽値のみ許可）。"""
+    has_q = "check" in query_params
+    has_b = "check" in body
+    q_val = b_val = False
+    if has_q:
+        raw_q = query_params.get("check")
+        if raw_q == "true":
+            q_val = True
+        elif raw_q == "false":
+            q_val = False
+        else:
+            raise _ApiError("check は true か false で指定してください。", 400)
+    if has_b:
+        if not isinstance(body["check"], bool):
+            raise _ApiError("check は true か false で指定してください。", 400)
+        b_val = body["check"]
+    if has_q and has_b and q_val != b_val:
+        raise _ApiError("クエリと本文の check が一致しません。", 400)
+    return b_val if has_b else (q_val if has_q else False)
+
+
+def _plan_unreadable_cleanup(raw: Any) -> tuple[list[dict], dict | None]:
+    """id が無い・不正・重複の行と構造破損だけを片付け対象にする。
+
+    有効な id を持つ未知項目付き行や未知の上位キーは残す（``usable=False`` を保つ）。
+    id が不正な行は入力値を返さず index と理由だけにする。
+    """
+    if raw is None:
+        return [], None
+    targets: list[dict] = []
+    if not isinstance(raw, dict):
+        targets.append({"target": "llm", "reason": "llm 設定がオブジェクトではありません。", "api_key_set": False})
+        return targets, None
+    next_llm = dict(raw)
+    cur = rules.load_saved_llm(raw)
+
+    # 1. revisions の破損・非整数エントリ
+    if "revisions" in raw and not isinstance(raw["revisions"], dict):
+        targets.append({"target": "revisions", "reason": "llm.revisions がオブジェクトではありません。", "api_key_set": False})
+        next_llm["revisions"] = dict(cur.revisions)
+    elif isinstance(raw.get("revisions"), dict):
+        clean_revs = {}
+        bad_rev = False
+        for k, v in raw["revisions"].items():
+            if isinstance(k, str) and rules.ID_RE.fullmatch(k) and not isinstance(v, bool) and isinstance(v, int) and v >= 0:
+                clean_revs[k] = v
+            else:
+                bad_rev = True
+        if bad_rev:
+            targets.append({"target": "revisions", "reason": "llm.revisions に不正な値があります。", "api_key_set": False})
+            next_llm["revisions"] = clean_revs
+
+    # 2. connections の構造破損・id 欠落/不正・重複行のみ除去（正当 id の未知項目行は保持）
+    if "connections" in raw and not isinstance(raw["connections"], list):
+        targets.append({"target": "connections", "reason": "llm.connections が配列ではありません。", "api_key_set": False})
+        next_llm["connections"] = []
+    elif isinstance(raw.get("connections"), list):
+        kept: list[Any] = []
+        seen_ids: set[str] = set()
+        for idx, item in enumerate(raw["connections"]):
+            has_key = isinstance(item, dict) and bool(item.get("api_key"))
+            if not isinstance(item, dict):
+                targets.append({"index": idx, "reason": "接続エントリがオブジェクトではありません。", "api_key_set": False})
+                continue
+            raw_id = item.get("id")
+            if not isinstance(raw_id, str) or not rules.ID_RE.fullmatch(raw_id):
+                # 不正な id には入力値（秘密を含む恐れ）がそのまま入り得るため id を出さない。
+                targets.append({"index": idx, "reason": "id が欠落または不正です。", "api_key_set": has_key})
+                continue
+            if raw_id in cur.valid_indices:
+                if cur.valid_indices[raw_id] == idx:
+                    kept.append(item)
+                    seen_ids.add(raw_id)
+                else:
+                    targets.append({"index": idx, "id": raw_id, "reason": "同じ id の保存接続が重複しています。", "api_key_set": has_key})
+            elif raw_id in seen_ids:
+                targets.append({"index": idx, "id": raw_id, "reason": "同じ id の保存接続が重複しています。", "api_key_set": has_key})
+            else:
+                kept.append(item)
+                seen_ids.add(raw_id)
+        next_llm["connections"] = kept
+    return targets, next_llm
 
 
 def _norm_url(url: str) -> str:
@@ -110,11 +206,14 @@ def llm_settings_router(server) -> APIRouter:
     def not_serve() -> JSONResponse | None:
         return _err(_UNAVAILABLE, 409) if server.server_configured is None else None
 
+    def yaml_cfg() -> dict:
+        return server.llm_yaml_cfg if server.llm_yaml_cfg is not None else server.llm_cfg
+
     def op_map() -> dict[str, dict]:
-        return {c["id"]: c for c in rules.operator_connections(server.llm_cfg, os.environ)}
+        return {c["id"]: c for c in rules.operator_connections(yaml_cfg(), os.environ)}
 
     def describe() -> dict:
-        op_list = rules.operator_connections(server.llm_cfg, os.environ)
+        op_list = rules.operator_connections(yaml_cfg(), os.environ)
         op_by_id = {c["id"]: c for c in op_list}
         loaded = rules.load_saved_llm(server._load_settings().get("llm"))
         items, notices = list(op_list), []
@@ -135,7 +234,7 @@ def llm_settings_router(server) -> APIRouter:
         return {"connections": items, "usable": loaded.usable, "notices": notices}
 
     def review(conn: dict, existing: dict | None, confirm, *, copy_secret: bool = False, has_secret: bool = False):
-        impacts = rules.connection_usage_impacts(conn["id"], server.llm_cfg, server.list_schedules()) if existing else []
+        impacts = rules.connection_usage_impacts(conn["id"], yaml_cfg(), server.list_schedules()) if existing else []
         ext = _norm_url(conn["base_url"]) if rules.is_external_base_url(conn["provider"], conn["base_url"]) else ""
         if existing is None:
             base = {"llm_connection_destination": "", "llm_connection_allow": rules.default_allow(conn["provider"]),
@@ -160,7 +259,7 @@ def llm_settings_router(server) -> APIRouter:
                 raise _ApiError("同じ ID の接続が既に存在します。", 409)
             if len(raw_conns) >= rules.MAX_CONNECTIONS:
                 raise _ApiError(f"保存できる接続は最大 {rules.MAX_CONNECTIONS} 件までです。", 400)
-            hw = max(int(revs.get(cid, 0) or 0), int(cur.revisions.get(cid, 0) or 0))
+            hw = max(_safe_rev_int(revs.get(cid, 0)), _safe_rev_int(cur.revisions.get(cid, 0)))
             created = rules.build_saved_connection(payload, high_water_revision=hw)
             raw_conns.append(created)
             revs[cid] = created["revision"]
@@ -180,7 +279,7 @@ def llm_settings_router(server) -> APIRouter:
             exp = entry["revision"] if entry else 0
             if req_rev != exp:
                 raise _ApiError(_STALE, 409)
-            hw = max(int(revs.get(conn_id, 0) or 0), int(cur.revisions.get(conn_id, 0) or 0), exp)
+            hw = max(_safe_rev_int(revs.get(conn_id, 0)), _safe_rev_int(cur.revisions.get(conn_id, 0)), exp)
             result = transform(raw_conns, idx, entry, hw, revs)
             llm_obj["connections"], llm_obj["revisions"] = raw_conns, revs
             settings["llm"] = llm_obj
@@ -210,15 +309,16 @@ def llm_settings_router(server) -> APIRouter:
         except _ApiError as exc:
             return _err(exc.message, exc.status)
         with output_masks.values_scope(_body_secrets(body)):
-            check = body.get("check", False)
-            if not isinstance(check, bool):
-                return _err("check は true か false で指定してください。")
+            try:
+                check = _parse_check(body, request.query_params)
+            except _ApiError as exc:
+                return _err(exc.message, exc.status)
             payload = {k: v for k, v in body.items() if k not in ("check", "confirm")}
             op_by_id, loaded = op_map(), rules.load_saved_llm(server._load_settings().get("llm"))
             try:
                 cid = rules.validate_connection_id(payload.get("id"))
                 if cid in op_by_id:
-                    return _err("同じ ID の接続が環境変数または設定ファイルに存在するため保存できません。", 409)
+                    return _err(_OP_CONFLICT, 409)
                 if any(c["id"] == cid for c in loaded.connections) or _raw_index(list(loaded.raw_entries), cid) >= 0:
                     return _err("同じ ID の接続が既に存在します。", 409)
                 if len(loaded.raw_entries) >= rules.MAX_CONNECTIONS:
@@ -250,10 +350,8 @@ def llm_settings_router(server) -> APIRouter:
         with output_masks.values_scope(secrets):
             if missing is not None:
                 return missing
-            check = body.get("check", False)
-            if not isinstance(check, bool):
-                return _err("check は true か false で指定してください。")
             try:
+                check = _parse_check(body, request.query_params)
                 req_rev = _parse_revision(body.get("revision"))
             except _ApiError as exc:
                 return _err(exc.message, exc.status)
@@ -295,14 +393,14 @@ def llm_settings_router(server) -> APIRouter:
             if missing is not None:
                 return missing
             try:
+                check = _parse_check(body, request.query_params)
                 req_rev = _parse_revision(body.get("revision") if body.get("revision") is not None else request.query_params.get("revision"))
             except _ApiError as exc:
                 return _err(exc.message, exc.status)
             if req_rev != (existing["revision"] if existing else 0):
                 return _err(_STALE, 409)
-            check = body.get("check") is True or request.query_params.get("check") == "true"
             confirm = _confirm_list(body.get("confirm")) + request.query_params.getlist("confirm")
-            impacts = rules.connection_usage_impacts(conn_id, server.llm_cfg, server.list_schedules())
+            impacts = rules.connection_usage_impacts(conn_id, yaml_cfg(), server.list_schedules())
             warnings = missing_confirmations({"llm_connection_in_use": bool(impacts)}, {"llm_connection_in_use": False}, confirm)
             if check:
                 return JSONResponse({"warnings": warnings, **({"impacts": impacts} if impacts else {})})
@@ -331,19 +429,24 @@ def llm_settings_router(server) -> APIRouter:
             if missing is not None:
                 return missing
             try:
+                check = _parse_check(body, request.query_params)
                 rules._reject_env_and_unknown_keys(body, rules.DUPLICATE_INPUT_KEYS)
                 new_id = rules.validate_connection_id(body.get("id"))
-                copy_secret, check = body.get("copy_secret", False), body.get("check", False)
-                if not isinstance(copy_secret, bool) or not isinstance(check, bool):
-                    raise rules.ValidationError("copy_secret と check は true か false で指定してください。")
+                copy_secret = body.get("copy_secret", False)
+                if not isinstance(copy_secret, bool):
+                    raise rules.ValidationError("copy_secret は true か false で指定してください。")
                 target_url = rules.validate_base_url(body["base_url"], source["provider"]) if "base_url" in body else source["base_url"]
                 if copy_secret and (not rules.same_origin(source["base_url"], target_url) or (
                     source["api_key_destination"] and not rules.same_origin(source["api_key_destination"], target_url)
                 )):
                     raise rules.ValidationError("送り先の origin が異なるため、秘密は複製できません。")
+            except _ApiError as exc:
+                return _err(exc.message, exc.status)
             except rules.ValidationError as exc:
                 return _err(str(exc), 400)
-            if new_id in op_by_id or any(c["id"] == new_id for c in loaded.connections) or _raw_index(list(loaded.raw_entries), new_id) >= 0:
+            if new_id in op_by_id:
+                return _err(_OP_CONFLICT, 409)
+            if any(c["id"] == new_id for c in loaded.connections) or _raw_index(list(loaded.raw_entries), new_id) >= 0:
                 return _err("同じ ID の接続が既に存在します。", 409)
             if len(loaded.raw_entries) >= rules.MAX_CONNECTIONS:
                 return _err(f"保存できる接続は最大 {rules.MAX_CONNECTIONS} 件までです。", 400)
@@ -383,11 +486,19 @@ def llm_settings_router(server) -> APIRouter:
             if missing is not None:
                 return missing
             try:
+                check = _parse_check(body, request.query_params)
                 req_rev = _parse_revision(body.get("revision") if body.get("revision") is not None else request.query_params.get("revision"))
             except _ApiError as exc:
                 return _err(exc.message, exc.status)
             if req_rev != existing["revision"]:
                 return _err(_STALE, 409)
+            rem_headers = sorted(existing.get("headers") or ())
+            notices = [{"key": "headers", "reason": _HDR_REMAIN_NOTICE}] if rem_headers else []
+            if check:
+                return JSONResponse({
+                    "warnings": [], "will_clear_api_key": bool(existing.get("api_key")),
+                    "remaining_headers": rem_headers, **({"notices": notices} if notices else {}),
+                })
 
             def transform(raw_conns, idx, entry, hw, revs):
                 # 残るヘッダがある場合は保存済み api_key_destination を維持し、base_url へ付け替えない。
@@ -403,39 +514,45 @@ def llm_settings_router(server) -> APIRouter:
                 return failed
             server._audit("llm_connection_secret_delete", server._client_ip(request), f"id={conn_id}")
             shadow = op_by_id[conn_id]["source"] if conn_id in op_by_id else ""
-            return JSONResponse({"status": "ok", "connection": rules.public_connection_dict(updated, shadowed_by=shadow)})
+            rem_after = sorted(updated.get("headers") or ())
+            after_notices = [{"key": "headers", "reason": _HDR_REMAIN_NOTICE}] if rem_after else []
+            return JSONResponse({
+                "status": "ok", "connection": rules.public_connection_dict(updated, shadowed_by=shadow),
+                **({"notices": after_notices} if after_notices else {}),
+            })
 
     @router.delete("/unreadable")
     async def cleanup_unreadable(request: Request):
-        """読めない llm 設定（id 欠落・重複・破損トップレベル）だけを片付け、有効接続と他設定を残す。"""
+        """id 欠落・不正・重複行と構造破損だけを片付け、正当 id の行・未知上位キー・他設定を残す。"""
         if refused := not_serve():
             return refused
+        try:
+            body = await _json_obj(request, optional=True)
+            check = _parse_check(body, request.query_params)
+        except _ApiError as exc:
+            return _err(exc.message, exc.status)
+        confirm = _confirm_list(body.get("confirm")) + request.query_params.getlist("confirm")
+        raw_pre = server._load_settings().get("llm")
+        targets_pre, _ = _plan_unreadable_cleanup(raw_pre)
+        warnings = missing_confirmations({"llm_unreadable_cleanup": bool(targets_pre)}, {"llm_unreadable_cleanup": False}, confirm)
+        if check:
+            return JSONResponse({"targets": targets_pre, "warnings": warnings})
 
-        def mutate(settings: dict) -> int:
-            raw = settings.get("llm")
-            if raw is None:
-                return 0
-            if not isinstance(raw, dict):
+        def mutate(settings: dict) -> tuple[int, bool]:
+            targets, next_llm = _plan_unreadable_cleanup(settings.get("llm"))
+            if next_llm is None:
                 settings.pop("llm", None)
-                return 1
-            cur = rules.load_saved_llm(raw)
-            kept_indices = set(cur.valid_indices.values())
-            raw_conns = raw.get("connections") if isinstance(raw.get("connections"), list) else []
-            removed = len(raw_conns) - len(kept_indices) + (0 if isinstance(raw.get("connections", []), list) else 1)
-            removed += sum(1 for k in raw if k not in rules.STORED_TOP_KEYS)
-            kept_conns = [raw_conns[i] for i in sorted(kept_indices)]
-            clean_revs = dict(cur.revisions)
-            if isinstance(raw.get("revisions"), dict):
-                removed += sum(1 for k in raw["revisions"] if k not in clean_revs)
-            elif "revisions" in raw:
-                removed += 1
-            settings["llm"] = {"connections": kept_conns, "revisions": clean_revs}
-            return removed
+            else:
+                settings["llm"] = next_llm
+            usable_after = rules.load_saved_llm(settings.get("llm")).usable
+            return len(targets), usable_after
 
-        removed, failed = _apply(server, mutate, "破損設定の整理に失敗しました。")
+        result, failed = _apply(server, mutate, "破損設定の整理に失敗しました。")
         if failed is not None:
             return failed
+        removed, usable_after = result
         server._audit("llm_connection_delete", server._client_ip(request), "id=_unreadable")
-        return JSONResponse({"status": "ok", "removed": removed, "usable": True})
+        return JSONResponse({"status": "ok", "removed": removed, "usable": usable_after,
+                             **({"warnings": warnings} if warnings else {})})
 
     return router
