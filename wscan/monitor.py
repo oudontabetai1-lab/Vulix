@@ -573,6 +573,7 @@ class MonitorServer:
         self.crawl_review_action: dict = {}
         # LLM config for auto-config HTTP endpoint (set by main.py after init)
         self.llm_cfg: dict = {}
+        self.llm_provider_explicit = False  # llm_cfg の provider が検査の要求で選ばれたもの
         # 設定ファイル（YAML）の生の llm 節。検査の要求では書き換えない（serve が設定）。
         self.llm_yaml_cfg: Optional[dict] = None
         self.default_scan_cfg: dict = {}
@@ -2181,26 +2182,23 @@ class MonitorServer:
                 cfg.update({k: v for k, v in resolved.items() if k in (
                     "provider", "ollama_model", "openai_model", "gemini_model", "claude_model",
                     "role_models", "llm_timeout_seconds", "ollama_url", "openai_base_url")})
-            saved_raw = self._load_settings().get("llm") if self._settings_path().exists() else None
-            corrupt = self._settings_path().with_suffix(".json.corrupt").exists()
-            yaml_cfg = self.llm_yaml_cfg if self.llm_yaml_cfg is not None else self.llm_cfg
-            if not cfg or (cfg.get("provider", "none") == "none" and not saved_raw and not corrupt):
-                return JSONResponse(
-                    {"error": "LLMが設定されていません。LLM設定タブでプロバイダーを選択してください。"},
-                    status_code=400,
-                )
+            explicit = isinstance(body_cfg, dict) and any(
+                body_cfg.get(k) for k in ("provider", "openai_base_url", "ollama_url"))
+            saved = self.saved_llm(explicit_default=explicit)
+            not_configured = {"error": "LLMが設定されていません。LLM設定タブでプロバイダーを選択してください。"}
+            if not cfg or (cfg.get("provider", "none") == "none" and saved is None):
+                return JSONResponse(not_configured, status_code=400)
 
             try:
                 from wscan.payload_gen import build_payload_generator_from_cfg
                 from wscan.auto_config import generate_from_description
 
-                gen = build_payload_generator_from_cfg(
-                    cfg, allow_none_provider=True, saved_llm=saved_raw,
-                    corrupt_backup=corrupt, yaml_cfg=yaml_cfg,
-                )
+                gen = build_payload_generator_from_cfg(cfg, allow_none_provider=True, saved_llm=saved)
                 if getattr(gen.config_snapshot, "corrupt_blocked", False):
                     reason = (gen.config_snapshot.unusable_reasons or ("settings_corrupt",))[0]
                     return JSONResponse({"error": reason, "reason": "settings_corrupt"}, status_code=409)
+                if cfg.get("provider", "none") == "none" and gen.provider == "none":
+                    return JSONResponse(not_configured, status_code=400)
                 # 環境変数の API キーは、設定ファイルが指す base URL にだけ付ける（接続テストと同じ）。
                 from wscan import llm_endpoint
                 provider = cfg.get("provider")
@@ -3983,6 +3981,19 @@ class MonitorServer:
                 store = self._context_chat_stores[base] = ContextChatStore(base)
             return store
 
+    def saved_llm(self, *, explicit_default: bool = False):
+        """保存接続の状態。保存が無ければ None（解決は従来と同じになる）。"""
+        path = self._settings_path()
+        raw = self._load_settings().get("llm") if path.exists() else None
+        # 読み込みが壊れたファイルを退避するので、退避の有無は読んだ後に見る。
+        corrupt = path.with_suffix(".json.corrupt").exists()
+        if raw is None and not corrupt:
+            return None
+        from wscan.llm_profiles import SavedLLM
+
+        yaml_cfg = self.llm_yaml_cfg if self.llm_yaml_cfg is not None else self.llm_cfg
+        return SavedLLM(raw, corrupt, yaml_cfg, explicit_default or self.llm_provider_explicit)
+
     def _build_context_chat_pg(self):
         """既存の llm_cfg / default_scan_cfg と保存接続から Advisor 用の PayloadGenerator を構築する。"""
         cfg: dict[str, Any] = {}
@@ -3992,13 +4003,7 @@ class MonitorServer:
             cfg.update(self.llm_cfg)
         from wscan.payload_gen import build_payload_generator_from_cfg
 
-        saved_raw = self._load_settings().get("llm") if self._settings_path().exists() else None
-        corrupt = self._settings_path().with_suffix(".json.corrupt").exists()
-        yaml_cfg = self.llm_yaml_cfg if self.llm_yaml_cfg is not None else self.llm_cfg
-        return build_payload_generator_from_cfg(
-            cfg, allow_none_provider=False, saved_llm=saved_raw,
-            corrupt_backup=corrupt, yaml_cfg=yaml_cfg,
-        )
+        return build_payload_generator_from_cfg(cfg, allow_none_provider=False, saved_llm=self.saved_llm())
 
     def _get_context_chat_runtime(self):
         """既存の LLMAnalysisRuntime を返す（テスト注入があればそのまま再利用）。"""
@@ -4546,8 +4551,8 @@ class MonitorServer:
         from wscan.oob_email import is_oob_env_set
         return is_oob_env_set()
 
-    def _validate_scan_llm_connection(self, config: dict):
-        """検査要求の ``llm_connection`` を共有 resolver で事前検証する。"""
+    def _llm_connection_error(self, config: dict) -> Optional[tuple[str, str, int]]:
+        """検査要求の ``llm_connection`` を共有 resolver で事前検証し、不正なら ``(msg, reason_code, status)``。"""
         if config.get("llm_connection") in (None, ""):
             return None
         from wscan.llm_profiles import RequestConnectionError, resolve_request_connection
@@ -4562,8 +4567,16 @@ class MonitorServer:
                 saved_raw=saved_raw, corrupt_backup=corrupt, mode=mode,
             )
         except RequestConnectionError as exc:
-            return JSONResponse({"error": exc.message, "reason_code": exc.reason_code}, status_code=exc.status)
+            return exc.message, exc.reason_code, exc.status
         return None
+
+    def _validate_scan_llm_connection(self, config: dict):
+        """検査要求の ``llm_connection`` を共有 resolver で事前検証する。"""
+        err = self._llm_connection_error(config)
+        if err is None:
+            return None
+        msg, reason_code, status = err
+        return JSONResponse({"error": msg, "reason_code": reason_code}, status_code=status)
 
     def _llm_probe_context(self, body: dict) -> dict:
         """接続テスト/モデル取得の判定コンテキスト（``resolve_request_connection`` の薄いアダプタ）。"""
@@ -4811,9 +4824,19 @@ class MonitorServer:
                 # serve の「明示 0 件」拒否ゲートに掛けない。
                 if s.get("checks"):
                     cfg["checks"] = s["checks"]
-                # スコープ外になった対象は起動せず、次回まで送る（無限ループ防止に
+                if s.get("llm_connection"):
+                    cfg["llm_connection"] = s["llm_connection"]
+                # スコープ外または不正な llm_connection の対象は起動せず、次回まで送る（無限ループ防止に
                 # next_run は前進させる）。
-                if self._config_scope_error(cfg):
+                conn_err = self._llm_connection_error(cfg)
+                if self._config_scope_error(cfg) or conn_err is not None:
+                    if conn_err is not None:
+                        try:
+                            asyncio.get_running_loop().create_task(
+                                self.emit("scan_rejected", {"message": conn_err[0], "reason_code": conn_err[1]})
+                            )
+                        except RuntimeError:
+                            pass
                     s["last_run"] = now
                     s["next_run"] = now + float(s.get("interval_hours", 24) or 24) * 3600
                     self._write_schedules(schedules)
@@ -5033,6 +5056,15 @@ class MonitorServer:
                                 profile_denial.reason_code,
                             ),
                         )
+                    )
+                except RuntimeError:
+                    pass
+                return
+            conn_err = self._llm_connection_error(resolved)
+            if conn_err is not None:
+                try:
+                    asyncio.get_running_loop().create_task(
+                        self.emit("scan_rejected", rejection_data(conn_err[0], conn_err[1]))
                     )
                 except RuntimeError:
                     pass

@@ -636,26 +636,15 @@ async def _complete_once(
         return None, block_status, egress.reason
     prompt = egress.sanitized_prompt
 
-    _act_to = getattr(pg, "active_timeout", None)
-    _act_ret = getattr(pg, "active_max_retries", None)
-    _act_out = getattr(pg, "active_max_output", None)
-    _act_verify = getattr(pg, "active_tls_verify", None)
-    _act_creds = getattr(pg, "has_active_credentials", None)
-    _act_hdrs = getattr(pg, "active_request_headers", None)
-    _act_gem_url = getattr(pg, "active_gemini_url", None)
-    _slot_fn = getattr(pg, "connection_slot", None)
-    _base_to = timeout if timeout is not None else getattr(pg, "llm_timeout_seconds", 30)
-    request_timeout = _act_to(_base_to) if (timeout is None and callable(_act_to)) else _base_to
-    _base_ret = retries if retries is not None else getattr(pg, "llm_max_retries", 2)
-    max_retries = _act_ret(_base_ret) if (retries is None and callable(_act_ret)) else _base_ret
-    eff_max_tokens = _act_out(max_tokens) if callable(_act_out) else max_tokens
-    tls_verify = _act_verify() if callable(_act_verify) else True
+    from .payload_gen import resolve_active_call_params
+    call = resolve_active_call_params(pg, timeout=timeout, retries=retries, max_tokens=max_tokens)
     try:
-        request_timeout = float(request_timeout)
-        max_retries = max(0, int(max_retries))
+        request_timeout = float(call.timeout)
+        max_retries = max(0, int(call.max_retries))
     except (TypeError, ValueError):
         _mark_pg_unavailable(pg, "unavailable", caller, key=_key)
         return None, "unavailable", "unavailable"
+    eff_max_tokens = call.max_output
 
     api_key = None
     anthropic_client = None
@@ -666,26 +655,14 @@ async def _complete_once(
                 _mark_pg_unavailable(pg, "unavailable", caller, key=_key)
                 return None, "unavailable", "unavailable"
         elif provider == "openai":
-            if callable(_act_creds):
-                if not _act_creds("openai"):
-                    _mark_pg_unavailable(pg, "unavailable", caller, key=_key)
-                    return None, "unavailable", "unavailable"
-                api_key = getattr(pg, "openai_api_key", None)
-            else:
-                api_key = getattr(pg, "openai_api_key", None)
-                if not api_key:
-                    _mark_pg_unavailable(pg, "unavailable", caller, key=_key)
-                    return None, "unavailable", "unavailable"
+            if not call.has_credentials("openai"):
+                _mark_pg_unavailable(pg, "unavailable", caller, key=_key)
+                return None, "unavailable", "unavailable"
+            api_key = getattr(pg, "openai_api_key", None)
         elif provider == "gemini":
-            if callable(_act_creds):
-                if not _act_creds("gemini"):
-                    _mark_pg_unavailable(pg, "unavailable", caller, key=_key)
-                    return None, "unavailable", "unavailable"
-            else:
-                api_key = os.environ.get("GEMINI_API_KEY")
-                if not api_key:
-                    _mark_pg_unavailable(pg, "unavailable", caller, key=_key)
-                    return None, "unavailable", "unavailable"
+            if not call.has_credentials("gemini"):
+                _mark_pg_unavailable(pg, "unavailable", caller, key=_key)
+                return None, "unavailable", "unavailable"
         elif provider != "ollama":
             _mark_pg_unavailable(pg, "unavailable", caller, key=_key)
             return None, "unavailable", "unavailable"
@@ -742,13 +719,12 @@ async def _complete_once(
                 wave_errors.append(f"llm_timeout:{caller}:{_role or provider}")
         return text, status, bound.denied if status == "denied" else status
 
-    from contextlib import nullcontext as _nullctx
     for attempt in range(max_retries + 1):
         retry_after = None
         # bind は試行ごとに作り直す。
         with llm_gate.bind_pg(pg, purpose=caller, provider=provider) as bound:
             try:
-                async with (_slot_fn() if callable(_slot_fn) else _nullctx()):
+                async with call.slot():
                     if provider == "claude":
                         # complete_text は自前で retry ループを持つので、SDK 内蔵の retry は使わず
                         # 監査行の retries を正本にする。
@@ -778,13 +754,12 @@ async def _complete_once(
                             return _finish(text, "empty", attempt)
                         return _finish(text, "ok", attempt)
 
-                    async with llm_gate.async_client(timeout=request_timeout, verify=tls_verify) as client:
+                    async with llm_gate.async_client(timeout=request_timeout, **call.client_kwargs) as client:
                         if provider == "openai":
                             _u = llm_endpoint.chat_completions_url(pg.openai_base_url)
-                            _h = _act_hdrs(_u) if callable(_act_hdrs) else {"Authorization": f"Bearer {api_key}"}
                             response = await client.post(
                                 _u,
-                                headers=_h,
+                                **call.headers_kwargs(_u),
                                 json={
                                     "model": pg.openai_model,
                                     "messages": [{"role": "user", "content": prompt}],
@@ -793,12 +768,10 @@ async def _complete_once(
                                 },
                             )
                         elif provider == "gemini":
-                            url = (_act_gem_url(pg.gemini_model) if callable(_act_gem_url)
-                                   else f"https://generativelanguage.googleapis.com/v1beta/models/{pg.gemini_model}:generateContent?key={api_key}")
-                            _h = _act_hdrs(url) if callable(_act_hdrs) else {}
+                            url = call.gemini_url(pg.gemini_model)
                             response = await client.post(
                                 url,
-                                headers=_h,
+                                **call.headers_kwargs(url),
                                 json={
                                     "contents": [{"parts": [{"text": prompt}]}],
                                     "generationConfig": {
@@ -809,10 +782,9 @@ async def _complete_once(
                             )
                         else:
                             _u = f"{pg.ollama_url}/api/generate"
-                            _h = _act_hdrs(_u) if callable(_act_hdrs) else {}
                             response = await client.post(
                                 _u,
-                                headers=_h,
+                                **call.headers_kwargs(_u),
                                 json={
                                     "model": pg.ollama_model,
                                     "prompt": prompt,

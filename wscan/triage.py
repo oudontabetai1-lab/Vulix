@@ -542,6 +542,7 @@ class TriageEngine:
         self.llm_connections = llm_connections
         self.role_connections = role_connections
         self.llm_fallback = llm_fallback
+        self.saved_llm = None  # llm_profiles.SavedLLM（保存接続がある実行だけ）
 
         self.report = TriageReport(target_url=self.target_url)
         self._visited: set[str] = set()
@@ -681,6 +682,7 @@ class TriageEngine:
                 },
                 allow_none_provider=True,
                 gate_base_on_compat=False,
+                saved_llm=self.saved_llm,
             )
             with pg.use_role("triage"):
                 if not await pg._check_llm_available():

@@ -17,12 +17,7 @@ def register_advisor_routes(app, server):
         cfg = dict(server.llm_cfg or {})
         from wscan.payload_gen import build_payload_generator_from_cfg
         from wscan.llm_runtime import LLMAnalysisRuntime, runtime_config_from_mapping
-        saved_raw = server._load_settings().get("llm") if server._settings_path().exists() else None
-        corrupt = server._settings_path().with_suffix(".json.corrupt").exists()
-        yaml_cfg = server.llm_yaml_cfg if server.llm_yaml_cfg is not None else server.llm_cfg
-        gen = build_payload_generator_from_cfg(
-            cfg, allow_none_provider=False, saved_llm=saved_raw, corrupt_backup=corrupt, yaml_cfg=yaml_cfg,
-        )
+        gen = build_payload_generator_from_cfg(cfg, allow_none_provider=False, saved_llm=server.saved_llm())
         if gen is None:
             return None
         runtime = LLMAnalysisRuntime(gen, config=runtime_config_from_mapping(cfg.get('llm_runtime', {})))

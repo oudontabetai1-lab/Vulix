@@ -1531,16 +1531,53 @@ def _load_saved_llm_state(monitor=None) -> tuple[Any, bool]:
     from wscan import monitor as _monitor_mod
 
     path = monitor._settings_path() if monitor is not None else (_monitor_mod.OUTPUT_BASE / "wscan_settings.json")
-    corrupt = path.with_suffix(".json.corrupt").exists()
+    backup = path.with_suffix(".json.corrupt")
     if not path.exists():
-        return None, corrupt
+        return None, backup.exists()
     if monitor is not None:
-        return monitor._load_settings().get("llm"), corrupt
+        data = monitor._load_settings()  # 壊れていればここで退避される
+        return data.get("llm"), backup.exists()
     try:
         data = _json.loads(path.read_text(encoding="utf-8"))
-        return (data.get("llm") if isinstance(data, dict) else None), corrupt
-    except Exception:
-        return None, corrupt
+        if not isinstance(data, dict):
+            raise ValueError("settings must be a JSON object")
+    except (OSError, ValueError):
+        console.print(f"[yellow]設定ファイル {path.name} を読めません。[/yellow]")
+        return None, True
+    return data.get("llm"), backup.exists()
+
+
+def _cli_saved_llm(args):
+    """CLI の検査で使う保存接続の状態。保存が無ければ None。"""
+    saved_raw, corrupt = _load_saved_llm_state()
+    if saved_raw is None and not corrupt:
+        return None
+    from wscan.llm_profiles import SavedLLM
+
+    # 引数で指定したか、fast モードなどが既定から変えた provider は保存値より優先する。
+    explicit = getattr(args, "llm_explicit", True) or args.llm != _CFG.get("llm_provider", "ollama")
+    models = {p: getattr(args, f"{p}_model") for p in getattr(args, "llm_model_explicit", ())}
+    yaml_cfg = _CFG.get("llm_raw") if isinstance(_CFG.get("llm_raw"), dict) else {}
+    return SavedLLM(saved_raw, corrupt, yaml_cfg, explicit, models=models)
+
+
+def _serve_saved_llm(cfg: dict, monitor):
+    """serve の scan（Hybrid の Phase 2 を含む）で使う保存接続の状態。保存も指定も無ければ None。"""
+    conn_id = str(cfg.get("llm_connection") or "").strip()
+    saved_raw, corrupt = _load_saved_llm_state(monitor)
+    if saved_raw is None and not corrupt and not conn_id:
+        return None
+    from wscan import llm_endpoint
+    from wscan.llm_profiles import SavedLLM
+
+    models = {p: str(cfg[f"{p}_model"]) for p in ("ollama", "openai", "gemini", "claude") if cfg.get(f"{p}_model")}
+    if conn_id:
+        resolved = _resolve_serve_llm(cfg, monitor, mode="scan")
+        models = {llm_endpoint.canonical_provider(resolved.provider): resolved.model}
+    yaml_cfg = (monitor.llm_yaml_cfg if (monitor is not None and monitor.llm_yaml_cfg is not None)
+                else (_CFG.get("llm_raw") if isinstance(_CFG.get("llm_raw"), dict) else {}))
+    explicit = any(cfg.get(k) for k in ("llm", "openai_base_url", "ollama_url"))
+    return SavedLLM(saved_raw, corrupt, yaml_cfg, explicit, conn_id, models)
 
 
 def _resolve_serve_llm(cfg: dict, monitor, *, mode: str):
@@ -1559,13 +1596,49 @@ def _resolve_serve_llm(cfg: dict, monitor, *, mode: str):
     )
 
 
-def _agent_llm_fallbacks(provider: str, model: str, ollama_url: str, base_url: str) -> list:
+def _agent_llm_fallbacks(provider: str, model: str, ollama_url: str, base_url: str,
+                         monitor=None) -> list:
     """Agent の起動前の候補選択に使う、config の明示されたフォールバック候補。"""
     from wscan.payload_gen import agent_fallback_targets
 
     return agent_fallback_targets(
         _CFG, provider=provider, model=model or "", ollama_url=ollama_url, base_url=base_url or "",
     )
+
+
+def _agent_llm_fallback_args(provider: str, model: str, ollama_url: str, base_url: str,
+                             saved_llm, secret_store) -> dict:
+    """``AgentEngine`` へ渡す候補。保存接続があれば、候補が使う接続と秘密も添える。"""
+    if saved_llm is None:
+        return {"llm_fallbacks": _agent_llm_fallbacks(provider, model, ollama_url, base_url),
+                "secret_store": secret_store}
+    from wscan.payload_gen import agent_fallback_targets
+
+    targets, snapshot, fallback_store = agent_fallback_targets(
+        _CFG, provider=provider, model=model or "", ollama_url=ollama_url, base_url=base_url or "",
+        saved_llm=saved_llm, with_saved=True,
+    )
+    return {"llm_fallbacks": targets, "config_snapshot": snapshot,
+            "secret_store": secret_store or fallback_store}
+
+
+def _agent_saved_fallback_state(monitor):
+    """Agent の候補だけに使う保存接続の状態（主接続は呼び出し側が決める）。"""
+    saved_raw, corrupt = _load_saved_llm_state(monitor)
+    if saved_raw is None and not corrupt:
+        return None
+    from wscan.llm_profiles import SavedLLM
+
+    yaml_cfg = (monitor.llm_yaml_cfg if (monitor is not None and monitor.llm_yaml_cfg is not None)
+                else (_CFG.get("llm_raw") if isinstance(_CFG.get("llm_raw"), dict) else {}))
+    return SavedLLM(saved_raw, corrupt, yaml_cfg, explicit_default=True)
+
+
+def _saved_limit(cfg: dict, key: str, value, saved_value):
+    """保存した上限と要求の明示値は小さい方。要求に無ければ保存値を使う。"""
+    if saved_value is None:
+        return value
+    return min(value, saved_value) if cfg.get(key) not in (None, "") else saved_value
 
 
 def _llm_policy_kwargs(src) -> dict:
@@ -2728,6 +2801,15 @@ def parse_args(argv=None):
         a == "--ollama-model" or a.startswith("--ollama-model=")
         for a in argv_list
     )
+    # 省略形（--llm-base など）も明示として数える。
+    given = {a.split("=", 1)[0] for a in argv_list if a.startswith("--")}
+
+    def _given(flag: str) -> bool:
+        return any(len(opt) > 4 and flag.startswith(opt) for opt in given)
+
+    args.llm_explicit = any(_given(f) for f in ("--llm", "--llm-base-url", "--ollama-url"))
+    args.llm_model_explicit = tuple(
+        p for p in ("ollama", "openai", "gemini", "claude") if _given(f"--{p}-model"))
     args.role_model_explicit = {
         role: any(
             a == f"--{role}-model" or a.startswith(f"--{role}-model=")
@@ -3592,8 +3674,10 @@ async def run_scan(args):
             llm_send_policy=getattr(args, "llm_send_policy", _CFG.get("llm_send_policy", "local_only")),
             allow_external_llm=_llm_privacy.strict_true(getattr(args, "allow_external_llm", _CFG.get("allow_external_llm", False))),
             allowed_llm_endpoints=getattr(args, "allowed_llm_endpoints", _CFG.get("allowed_llm_endpoints", [])),
+            saved_llm=_cli_saved_llm(args),
         )
-        _wizard_result = await run_wizard(_pg)
+        with _pg.secret_scope():
+            _wizard_result = await run_wizard(_pg)
         if _wizard_result is not None:
             apply_to_args(_wizard_result, args)
             # Rebuild checks display after wizard
@@ -3738,24 +3822,7 @@ async def run_scan(args):
             f"{getattr(args, 'header_refresh_interval', 0.0)}s via shell command[/cyan]"
         )
 
-    _cli_saved_raw, _cli_corrupt = _load_saved_llm_state()
-    _cli_llm_bundle = None
-    if _cli_saved_raw is not None or _cli_corrupt:
-        from wscan import llm_gate as _cli_gate, llm_profiles as _cli_prof, llm_settings as _cli_ls
-        _cli_yaml = _CFG.get("llm_raw") if isinstance(_CFG.get("llm_raw"), dict) else {}
-        _cli_req = {k: v for k, v in (
-            ("provider", args.llm if args.llm != _CFG.get("llm_provider", "ollama") else None),
-            ("openai_base_url", getattr(args, "llm_base_url", None) or None),
-            ("ollama_url", getattr(args, "ollama_url", None) if getattr(args, "ollama_url", None) != _CFG.get("ollama_url", "http://localhost:11434") else None),
-        ) if v not in (None, "")}
-        _cli_snap = _cli_prof.resolve_llm_config(
-            _cli_yaml, os.environ, _cli_saved_raw, request=_cli_req or None,
-            request_source="cli", corrupt_backup=_cli_corrupt,
-        )
-        if any(c.saved for c in _cli_snap.connections) or _cli_snap.corrupt_blocked or _cli_snap.role_errors:
-            _cli_loaded = _cli_ls.load_saved_llm(_cli_saved_raw)
-            _cli_store = _cli_gate.RuntimeSecretStore.snapshot_from_saved(_cli_loaded.connections) if _cli_loaded.connections else None
-            _cli_llm_bundle = (_cli_snap, _cli_store)
+    _cli_saved = _cli_saved_llm(args)
 
     def _engine_kwargs(monitor_obj):
         mfa_totp_uri, mfa_totp_secret, mfa_totp_qr = _effective_totp_sources(args)
@@ -3799,7 +3866,7 @@ async def run_scan(args):
             flows=_load_flow_files(getattr(args, "flows", None)),
             accounts=_accounts_list,
             headers=_resolved_headers,
-            **({"llm_runtime_bundle": _cli_llm_bundle} if _cli_llm_bundle is not None else {}),
+            **({"saved_llm": _cli_saved} if _cli_saved is not None else {}),
         )
 
     if args.no_monitor:
@@ -4137,9 +4204,16 @@ async def run_serve(args):
         resolved = merge_exclusions(restore_config_urls(cfg, monitor.default_scan_cfg), _CFG)
         with output_masks.scope(_mask_urls_from(resolved),
                                 restored=output_masks.restored_urls(cfg, resolved)):
-            return await run_one_scan(cfg)
+            try:
+                return await run_one_scan(cfg)
+            except RequestConnectionError as exc:  # 開始の検査の後で接続が消えた・無効になった
+                args._scan_terminal_status = "failed"
+                _print_terminal_outcome(console, "failed", exc.message)
+                await monitor.emit("scan_rejected", {"message": exc.message, "reason_code": exc.reason_code})
+                await monitor.emit_status(exc.message, "error")
 
     from wscan import server_settings
+    from wscan.llm_profiles import RequestConnectionError
 
     async def run_one_scan(cfg):
         """Run a single scan for one submitted config and return when done.
@@ -4185,16 +4259,20 @@ async def run_serve(args):
             return
 
         # 保存済み・定期実行を含め、使う時点でもパスと URL を検査する。
+        _conn_error = None
         try:
             _paths = monitor.request_paths(cfg)
+            _conn_error = monitor._llm_connection_error(cfg)
             _rejected = (monitor.saved_settings_error() or monitor._config_scope_error(cfg)
-                         or monitor._llm_policy_error(cfg))
+                         or monitor._llm_policy_error(cfg) or (_conn_error[0] if _conn_error else ""))
         except RequestPathError as exc:
             _rejected = str(exc)
         if _rejected:
             args._scan_terminal_status = "failed"
             _print_terminal_outcome(console, "failed", _rejected)
             rejection = {"message": _rejected}
+            if _conn_error and _rejected == _conn_error[0]:
+                rejection["reason_code"] = _conn_error[1]
             if isinstance(cfg.get("_client_nonce"), str):
                 rejection["_client_nonce"] = cfg["_client_nonce"]
             await monitor.emit("scan_rejected", rejection)
@@ -4204,6 +4282,7 @@ async def run_serve(args):
         checks = cfg.get("checks") or _get_default_checks()
         # ダッシュボードで選択された LLM 設定を auto-config エンドポイント用にも反映
         if cfg.get("llm"):
+            monitor.llm_provider_explicit = True
             monitor.llm_cfg.update({
                 "provider":     cfg.get("llm", "none"),
                 "ollama_model": cfg.get("ollama_model", "llama3"),
@@ -4369,11 +4448,13 @@ async def run_serve(args):
                     llm_model=_ag_model,
                     ollama_url=_ag_oll,
                     llm_base_url=_ag_base,
-                    llm_fallbacks=_agent_llm_fallbacks(_ag_prov, _ag_model, _ag_oll, _ag_base),
-                    llm_timeout_seconds=(_agent_saved.timeout if (_agent_saved and _agent_saved.timeout is not None) else _timeouts["llm_timeout"]),
-                    llm_max_retries=(_agent_saved.max_retries if (_agent_saved and _agent_saved.max_retries is not None) else _serve_ints["llm_max_retries"]),
+                    **_agent_llm_fallback_args(_ag_prov, _ag_model, _ag_oll, _ag_base,
+                                               _agent_saved_fallback_state(monitor), _agent_store),
+                    llm_timeout_seconds=_saved_limit(cfg, "llm_timeout_seconds", _timeouts["llm_timeout"],
+                                                     _agent_saved.timeout if _agent_saved else None),
+                    llm_max_retries=_saved_limit(cfg, "llm_max_retries", _serve_ints["llm_max_retries"],
+                                                 _agent_saved.max_retries if _agent_saved else None),
                     saved_connection=_agent_saved,
-                    secret_store=_agent_store,
                     checks=checks,
                     headless=bool(cfg.get("headless", True)),
                     auth_user=cfg.get("auth_user", "") or "",
@@ -4554,11 +4635,13 @@ async def run_serve(args):
                     llm_model=_rc_model,
                     ollama_url=_rc_oll,
                     llm_base_url=_rc_base,
-                    llm_fallbacks=_agent_llm_fallbacks(_rc_prov, _rc_model, _rc_oll, _rc_base),
-                    llm_timeout_seconds=(_recon_saved.timeout if (_recon_saved and _recon_saved.timeout is not None) else _timeouts["llm_timeout"]),
-                    llm_max_retries=(_recon_saved.max_retries if (_recon_saved and _recon_saved.max_retries is not None) else _serve_ints["llm_max_retries"]),
+                    **_agent_llm_fallback_args(_rc_prov, _rc_model, _rc_oll, _rc_base,
+                                               _agent_saved_fallback_state(monitor), _recon_store),
+                    llm_timeout_seconds=_saved_limit(cfg, "llm_timeout_seconds", _timeouts["llm_timeout"],
+                                                     _recon_saved.timeout if _recon_saved else None),
+                    llm_max_retries=_saved_limit(cfg, "llm_max_retries", _serve_ints["llm_max_retries"],
+                                                 _recon_saved.max_retries if _recon_saved else None),
                     saved_connection=_recon_saved,
-                    secret_store=_recon_store,
                     checks=checks,
                     headless=bool(cfg.get("headless", True)),
                     auth_user=cfg.get("auth_user", "") or "",
@@ -4700,23 +4783,8 @@ async def run_serve(args):
                 monitor.withheld.append(notice)
                 await monitor.emit_status(f"認証情報を使わずに検査します: {notice['key']}。{notice['reason']}",
                                           "warning")
-            _resolved_scan = _resolve_serve_llm(cfg, monitor, mode="scan")
-            _llm_bundle = None
-            if _resolved_scan is not None and _resolved_scan.snapshot is not None:
-                _snap = _resolved_scan.snapshot
-                if (any(c.saved for c in _snap.connections) or _resolved_scan.corrupt_blocked
-                        or _snap.role_errors or cfg.get("llm_connection")):
-                    _llm_bundle = (_snap, _resolved_scan.secret_store)
-                    if _resolved_scan.saved_connection is not None or cfg.get("llm_connection"):
-                        _engine_args["llm_provider"] = _resolved_scan.provider
-                        _scan_base = _resolved_scan.base_url if _resolved_scan.provider in ("openai", "openai_compatible") else _scan_base
-                        if _resolved_scan.provider == "ollama":
-                            _engine_args["ollama_url"] = _resolved_scan.ollama_url
-                    if _resolved_scan.corrupt_blocked:
-                        _cr_msg = (_resolved_scan.unusable_reasons or ("settings_corrupt",))[0]
-                        await monitor.emit_status(f"⚠ {_cr_msg}", "warning")
-            if _llm_bundle is not None:
-                _engine_args["llm_runtime_bundle"] = _llm_bundle
+            if (_scan_saved := _serve_saved_llm(cfg, monitor)) is not None:
+                _engine_args["saved_llm"] = _scan_saved
             if _req_conn_id := str(cfg.get("llm_connection") or "").strip():
                 _engine_args["llm_connection"] = _req_conn_id
             engine = ScanEngine(
@@ -4773,6 +4841,8 @@ async def run_serve(args):
                 ),
             )
             _record_withheld(engine, monitor)
+            if _scan_saved is not None and engine.payload_gen.config_snapshot.corrupt_blocked:
+                await monitor.emit_status(f"⚠ {engine.payload_gen.config_snapshot.unusable_reasons[-1]}", "warning")
             if hybrid_recon_errors:
                 engine.wave_errors.extend(hybrid_recon_errors)
             # アウトプットフォルダに送信された設定スナップショットを保存しておく
@@ -5021,6 +5091,7 @@ async def run_triage(args):
         llm_timeout_seconds=(getattr(args, "llm_timeout", None) or _CFG.get("llm_timeout_seconds", 30)),
         **_llm_policy_kwargs(vars(args)),
     )
+    engine.saved_llm = _cli_saved_llm(args)
 
     report = await engine.run()
     render_triage_report(report, console)
@@ -5089,6 +5160,7 @@ async def run_setup(args):
         claude_model=getattr(args, "claude_model", "claude-haiku-4-5-20251001"),
         openai_base_url=_effective_llm_base_url(args),
         role_models=getattr(args, "role_models", {}),
+        saved_llm=_cli_saved_llm(args),
         **_llm_policy_kwargs(vars(args)),
     )
 

@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 from . import output_masks
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 import os
 import re
 from typing import Any, Mapping
@@ -680,6 +680,185 @@ def resolve_connection_api_key(conn: LLMConnection) -> str | None:
     return None
 
 
+CORRUPT_SETTINGS_REASON = (
+    "設定ファイル wscan_settings.json が壊れているか読めません（壊れたファイルは .corrupt へ退避します）。"
+    "意図しない既定先への送信を防ぐため LLM を開始しません。"
+    "接続を保存し直すか、不要な退避通知を片付けて（DELETE /api/v1/settings/llm/unreadable）から再実行してください。"
+)
+
+
+def _saved_item_to_connection(item: Mapping[str, Any], *, model_override: str = "") -> LLMConnection:
+    return LLMConnection(
+        id=item["id"], provider=llm_endpoint.canonical_provider(item["provider"]), raw_provider=item["provider"],
+        base_url=item["base_url"], model=model_override or item["model"], api_key_env="",
+        enabled=bool(item["enabled"]), source="saved", revision=int(item["revision"]), saved=True,
+        name=item["name"], auth_type=item["auth"]["type"], auth_header=item["auth"]["header"],
+        header_names=tuple(sorted(item["headers"])), api_key_set=bool(item["api_key"]),
+        api_key_destination=item["api_key_destination"], allowed_ops=tuple(item["allow"]),
+        allow_private=bool(item["allow_private"]), tls_verify=bool(item["tls_verify"]),
+        timeout=item["timeout"], max_retries=item["max_retries"],
+        max_output=item["max_output"], concurrency=item["concurrency"],
+    )
+
+
+def _collect_role_errors(
+    raw_role_conns: Any,
+    raw_fallback: Any,
+    *,
+    enabled_ids: set[str],
+    saved_by_id: Mapping[str, Mapping[str, Any]],
+    unreadable_ids: set[str],
+    corrupt_backup: bool,
+) -> tuple[list[tuple[str, str]], dict[str, str]]:
+    """無効・読めない・破損退避で欠けた保存接続 ID を指す role_connections / fallbacks を検出する。"""
+    role_errors: list[tuple[str, str]] = []
+    unusable_role_map: dict[str, str] = {}
+
+    def _mark(rk: str, cid: str, tag: str) -> None:
+        if rk not in unusable_role_map:
+            role_errors.append((rk, f"llm_connection_unusable:{cid}:{tag}"))
+            unusable_role_map[rk] = cid
+
+    if isinstance(raw_role_conns, Mapping):
+        for rk_raw, cid_raw in sorted(raw_role_conns.items()):
+            rk = str(rk_raw or "").strip()
+            cid = str(cid_raw or "").strip() if isinstance(cid_raw, str) else ""
+            if not rk or not cid or cid in enabled_ids:
+                continue
+            if cid in saved_by_id and not saved_by_id[cid].get("enabled", True):
+                _mark(rk, cid, "disabled")
+            elif cid in unreadable_ids:
+                _mark(rk, cid, "unreadable")
+            elif corrupt_backup:
+                _mark(rk, cid, "corrupt_missing")
+
+    if corrupt_backup and isinstance(raw_fallback, Mapping):
+        raw_rf = raw_fallback.get("role_fallbacks")
+        rf_roles: set[str] = set()
+        if isinstance(raw_rf, Mapping):
+            for rk_raw, cids in sorted(raw_rf.items()):
+                rk = str(rk_raw or "").strip()
+                if not rk or cids is None:
+                    continue
+                rf_roles.add(rk)
+                if isinstance(cids, (list, tuple)):
+                    for item in cids:
+                        cid = item.strip() if isinstance(item, str) else ""
+                        if cid and cid not in enabled_ids:
+                            _mark(rk, cid, "corrupt_missing")
+                            break
+        raw_fb = raw_fallback.get("fallback_connections")
+        if isinstance(raw_fb, (list, tuple)):
+            missing_fb = next(
+                (item.strip() for item in raw_fb if isinstance(item, str) and item.strip() and item.strip() not in enabled_ids),
+                "",
+            )
+            if missing_fb:
+                for rk in STANDARD_ROLES:
+                    if rk not in rf_roles:
+                        _mark(rk, missing_fb, "corrupt_missing")
+    return role_errors, unusable_role_map
+
+
+@dataclass(frozen=True)
+class SavedLLM:
+    """画面で保存した接続の状態と、運用者がこの実行で指定したもの。"""
+
+    raw: Any = None  # ``wscan_settings.json`` の ``llm``
+    corrupt_backup: bool = False
+    yaml_cfg: Mapping[str, Any] | None = None
+    explicit_default: bool = False  # 要求・CLI で provider / URL を指定した
+    connection_id: str = ""  # 要求の ``llm_connection``
+    models: Mapping[str, str] = field(default_factory=dict)  # 要求・CLI が明示した provider → model
+
+
+def attach_saved_connections(saved: SavedLLM, **args: Any) -> ConfigSnapshot:
+    """``build_config_snapshot(**args)`` に、実際に使う保存接続だけを足す（純粋）。
+
+    保存接続が選ばれも参照もされなければ、土台のスナップショットをそのまま返す。
+    """
+    from . import llm_settings
+
+    base = build_config_snapshot(**args)
+    loaded = llm_settings.load_saved_llm(saved.raw)
+    yaml_cfg = saved.yaml_cfg if isinstance(saved.yaml_cfg, Mapping) else {}
+    operator = set(llm_settings.operator_connection_owners(yaml_cfg, os.environ))
+    operator.update(c.id for c in base.connections if not c.implicit)
+    saved_by_id = {c["id"]: c for c in loaded.connections}
+    usable = {cid for cid, c in saved_by_id.items() if c["enabled"] and cid not in operator}
+
+    # 内蔵の既定（誰も指定していない）のときだけ、保存した default を使う。
+    default = base.get_connection(base.default_connection_id)
+    builtin = (
+        not saved.explicit_default and "default" not in operator and default.implicit
+        and (default.raw_provider == "none"
+             or (default.raw_provider == "ollama" and default.base_url == DEFAULT_OLLAMA_URL))
+    )
+    selected = saved.connection_id or ("default" if builtin and "default" in usable else "")
+
+    role_conns, fallback = args.get("role_connections"), args.get("fallback")
+    refs: list[Any] = [selected]
+    if isinstance(role_conns, Mapping):
+        refs += list(role_conns.values())
+    if isinstance(fallback, Mapping):
+        role_fallbacks = fallback.get("role_fallbacks")
+        for ids in [fallback.get("fallback_connections"),
+                    *(role_fallbacks.values() if isinstance(role_fallbacks, Mapping) else ())]:
+            if isinstance(ids, (list, tuple)):
+                refs += list(ids)
+    used = usable & {r.strip() for r in refs if isinstance(r, str)}
+
+    role_errors, unusable_roles = _collect_role_errors(
+        role_conns, fallback,
+        enabled_ids={c.id for c in base.connections if c.enabled} | usable,
+        saved_by_id=saved_by_id,
+        unreadable_ids={str(e.get("id") or "").strip() for e in loaded.errors if e.get("id")},
+        corrupt_backup=saved.corrupt_backup,
+    )
+    corrupt_blocked = bool(saved.corrupt_backup and builtin and not selected)
+    if not (selected or used or role_errors or corrupt_blocked):
+        return base
+
+    connections = args.get("connections")
+    extra = [{
+        "id": cid, "provider": saved_by_id[cid]["provider"], "model": saved_by_id[cid]["model"],
+        "base_url": "" if saved_by_id[cid]["provider"] in ("claude", "gemini") else saved_by_id[cid]["base_url"],
+    } for cid in sorted(used)]
+    snap = build_config_snapshot(**{
+        **args,
+        "connections": [*(connections if isinstance(connections, (list, tuple)) else ()), *extra],
+    })
+    conns = [_saved_item_to_connection(saved_by_id[c.id]) if c.id in used else c for c in snap.connections]
+    default_id = selected or snap.default_connection_id
+    if selected:
+        conns = [replace(c, model=saved.models.get(c.provider) or c.model) if c.id == selected else c
+                 for c in conns]
+    by_id = {c.id: c for c in conns if c.enabled}
+    if default_id not in by_id:  # 検証の後に消えた接続を default へ落とさない
+        raise RequestConnectionError("指定された llm_connection が見つかりません。")
+    roles = tuple((role, (
+        EffectiveLLM(provider="none", base_url="", model="", api_key_env="",
+                     connection_id=unusable_roles[role], source="unusable")
+        if role in unusable_roles else
+        _resolve_single_role(
+            role, connections_by_id=by_id, role_connections=dict(snap.role_connections),
+            role_models=dict(snap.role_models), default_conn=by_id[default_id],
+            default_models=dict(snap.default_models),
+            is_legacy_default=snap.is_legacy_default and not selected,
+        )
+    )) for role in STANDARD_ROLES)
+
+    reasons = [_sanitize_public_warning(e.get("reason", "")) for e in loaded.errors if e.get("reason")]
+    if corrupt_blocked:
+        reasons.append(CORRUPT_SETTINGS_REASON)
+    return replace(
+        snap, connections=tuple(conns), roles=roles, default_connection_id=default_id,
+        is_legacy_default=snap.is_legacy_default and not selected,
+        usable=loaded.usable and not corrupt_blocked and not role_errors,
+        unusable_reasons=tuple(reasons), role_errors=tuple(role_errors), corrupt_blocked=corrupt_blocked,
+    )
+
+
 def _pick_first(layers: tuple[tuple[str, Any], ...], default: Any) -> tuple[Any, str]:
     for source, value in layers:
         if value is not None and value != "":
@@ -845,24 +1024,15 @@ def resolve_llm_config(
             ))
             field_sources[f"connection:{conn.id}"] = conn_src
 
-    # YAML の role_connections が無効・読めない保存接続 ID を指すときは default へ落とさず
-    # 「使えない」役割として記録する。
+    # YAML の role_connections / fallback_connections が無効・読めない・破損退避で欠けた
+    # 保存接続 ID を指すときは default へ落とさず「使えない」役割として記録する。
     unreadable_ids = {str(e.get("id") or "").strip() for e in loaded.errors if e.get("id")}
-    raw_role_conns = raw_cfg.get("role_connections")
-    role_errors: list[tuple[str, str]] = []
-    unusable_role_map: dict[str, str] = {}
-    if isinstance(raw_role_conns, Mapping):
-        for rk_raw, cid_raw in sorted(raw_role_conns.items()):
-            rk = str(rk_raw or "").strip()
-            cid = str(cid_raw or "").strip() if isinstance(cid_raw, str) else ""
-            if not rk or not cid or cid in operator_ids or (cid in active_saved and active_saved[cid].get("enabled", True)):
-                continue
-            if cid in saved_by_id and not saved_by_id[cid].get("enabled", True):
-                role_errors.append((rk, f"llm_connection_unusable:{cid}:disabled"))
-                unusable_role_map[rk] = cid
-            elif cid in unreadable_ids:
-                role_errors.append((rk, f"llm_connection_unusable:{cid}:unreadable"))
-                unusable_role_map[rk] = cid
+    enabled_ids = {c.id for c in merged_conns if c.enabled}
+    role_errors, unusable_role_map = _collect_role_errors(
+        raw_cfg.get("role_connections"), raw_cfg,
+        enabled_ids=enabled_ids, saved_by_id=saved_by_id,
+        unreadable_ids=unreadable_ids, corrupt_backup=corrupt_backup,
+    )
 
     conn_by_id = {c.id: c for c in merged_conns}
     roles_with_sources = tuple((role_name, (
@@ -899,11 +1069,7 @@ def resolve_llm_config(
     )
     unusable_list = list(unusable)
     if corrupt_blocked:
-        unusable_list.append(
-            "設定ファイルが壊れていたため退避（wscan_settings.json.corrupt）されています。"
-            "意図しない既定先への送信を防ぐため LLM を開始しません。"
-            "接続を保存し直すか、不要な退避通知を片付けて（DELETE /api/v1/settings/llm/unreadable）から再実行してください。"
-        )
+        unusable_list.append(CORRUPT_SETTINGS_REASON)
 
     return ConfigSnapshot(
         connections=tuple(merged_conns), role_connections=snap.role_connections, role_models=snap.role_models,

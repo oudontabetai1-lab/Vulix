@@ -1124,7 +1124,7 @@ class ScanEngine:
         # ページ単位 LLM call を semaphore で絞り、ローカルモデルの timeout 連発を防ぐ（LLM-005）。
         llm_concurrency: int = 0,
         llm_connection: str = "",
-        llm_runtime_bundle=None,
+        saved_llm=None,  # llm_profiles.SavedLLM（保存接続がある実行だけ）
         # ①: SPA crawl enhancement
         spa_crawl: bool = False,
         auto_spa_crawl: bool = True,
@@ -1676,8 +1676,6 @@ class ScanEngine:
                 except Exception:
                     pass
         self.header_manager._on_change = _propagate_headers
-        _cfg_snap, _sec_store = (llm_runtime_bundle if isinstance(llm_runtime_bundle, tuple) and len(llm_runtime_bundle) == 2
-                                 else (None, None))
         self.llm_connection = str(llm_connection or "").strip()
         self.payload_gen = PayloadGenerator(
             provider=llm_provider,
@@ -1701,8 +1699,7 @@ class ScanEngine:
             default_payloads=payloads_data,
             prompt_templates=prompt_templates,
             enable_web_browsing=enable_llm_web_browsing,
-            config_snapshot=_cfg_snap,
-            secret_store=_sec_store,
+            saved_llm=saved_llm,
         )
         if getattr(self.payload_gen.config_snapshot, "corrupt_blocked", False):
             _cr = (self.payload_gen.config_snapshot.unusable_reasons or ("settings_corrupt",))[0]
@@ -1762,7 +1759,8 @@ class ScanEngine:
         # Adaptive AI payload refinement — runs a second pass per field
         # using LLM analysis of the page's filtering behavior
         self.adaptive_engine = AdaptivePayloadEngine(self.payload_gen)
-        self.adaptive_enabled = enable_adaptive_payloads and llm_provider != "none"
+        self.adaptive_enabled = enable_adaptive_payloads and (
+            llm_provider if saved_llm is None else self.payload_gen.provider) != "none"
         # provider の恒久的な不達は scan 中に一度だけ判定する。並列 field が
         # 同時に初回 adaptive へ到達しても probe を重複させない。
         self._adaptive_llm_available: Optional[bool] = None

@@ -20,7 +20,8 @@ import re
 import socket
 import threading
 import time
-from contextlib import contextmanager
+import weakref
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Mapping
@@ -602,43 +603,15 @@ def _policy_endpoint(spec: ConnectionSpec, op: str, url: str) -> str:
     return url
 
 
-def env_proxy_applies(url: str, environ: Mapping[str, str] | None = None) -> bool:
-    """この要求に環境 proxy が実際に効くか（httpx の ``NO_PROXY`` 解釈と一致）。"""
-    from httpx._utils import URLPattern, get_environment_proxies, is_ipv4_hostname, is_ipv6_hostname
+def env_proxy_applies(url: str) -> bool:
+    """この要求に環境 proxy が実際に効くか（httpx の ``NO_PROXY`` 解釈と一致。保存接続専用）。"""
+    from httpx._utils import URLPattern, get_environment_proxies
 
     try:
         target = httpx.URL(url)
     except (httpx.InvalidURL, TypeError, ValueError):
         return False
-    if environ is None:
-        raw_mounts = get_environment_proxies()
-    else:
-        proxies: dict[str, str] = {}
-        for k, v in environ.items():
-            kl = k.lower()
-            if kl.endswith("_proxy") and v:
-                scheme = kl[:-6]
-                if scheme not in proxies or k == kl:
-                    proxies[scheme] = v
-        raw_mounts = {}
-        for scheme in ("http", "https", "all"):
-            if proxies.get(scheme):
-                h = proxies[scheme]
-                raw_mounts[f"{scheme}://"] = h if "://" in h else f"http://{h}"
-        no_hosts = [h.strip() for h in proxies.get("no", "").split(",")]
-        for hostname in no_hosts:
-            if hostname == "*":
-                return False
-            if not hostname:
-                continue
-            if "://" in hostname:
-                raw_mounts[hostname] = None
-            elif is_ipv4_hostname(hostname) or hostname.lower() == "localhost":
-                raw_mounts[f"all://{hostname}"] = None
-            elif is_ipv6_hostname(hostname):
-                raw_mounts[f"all://[{hostname}]"] = None
-            else:
-                raw_mounts[f"all://*{hostname}"] = None
+    raw_mounts = get_environment_proxies()
     if not raw_mounts:
         return False
     for pattern, dest in sorted(((URLPattern(k), v) for k, v in raw_mounts.items()), key=lambda pair: pair[0]):
@@ -787,7 +760,8 @@ def _on_response(response: httpx.Response) -> None:
 def sync_event_hooks(verify: Any = True, *, trust_env: bool = True) -> dict:
     def on_request(request: httpx.Request) -> None:
         bound = _current.get()
-        proxy_active = env_proxy_applies(str(request.url)) if trust_env else False
+        is_saved = bool(bound is not None and bound.spec.saved)
+        proxy_active = env_proxy_applies(str(request.url)) if (is_saved and trust_env) else False
         resolved: tuple[str, ...] = ()
         if _needs_dns(bound, request, proxy_active):
             port = request.url.port or (443 if request.url.scheme == "https" else 80)
@@ -804,7 +778,8 @@ def sync_event_hooks(verify: Any = True, *, trust_env: bool = True) -> dict:
 def async_event_hooks(verify: Any = True, *, trust_env: bool = True) -> dict:
     async def on_request(request: httpx.Request) -> None:
         bound = _current.get()
-        proxy_active = env_proxy_applies(str(request.url)) if trust_env else False
+        is_saved = bool(bound is not None and bound.spec.saved)
+        proxy_active = env_proxy_applies(str(request.url)) if (is_saved and trust_env) else False
         resolved: tuple[str, ...] = ()
         if _needs_dns(bound, request, proxy_active):
             port = request.url.port or (443 if request.url.scheme == "https" else 80)
@@ -876,7 +851,10 @@ def _new_client(cls, default, allowed, hooks, kwargs):
     return _keep_written_url(client)
 
 
-def isolate_saved_sdk_client(client: Any, provider: str, spec: ConnectionSpec, secret_store: RuntimeSecretStore) -> Any:
+def isolate_saved_sdk_client(
+    client: Any, provider: str, spec: ConnectionSpec, secret_store: RuntimeSecretStore,
+    *, max_retries_limit: int | None = None,
+) -> Any:
     """保存接続用 SDK クライアントから環境変数由来の認証・組織・カスタムヘッダを除去し、保存ヘッダだけを残す。"""
     headers = secret_store.auth_headers_for(spec.connection_id, spec.revision, spec.base_url)
     canon = llm_endpoint.canonical_provider(provider)
@@ -929,7 +907,20 @@ def isolate_saved_sdk_client(client: Any, provider: str, spec: ConnectionSpec, s
             else:
                 kwargs.setdefault("organization", "")
                 kwargs.setdefault("project", "")
-            return isolate_saved_sdk_client(orig_wo(*args, **kwargs), provider, spec, secret_store)
+            if spec.timeout is not None and kwargs.get("timeout") is not None:
+                try:
+                    kwargs["timeout"] = min(float(kwargs["timeout"]), float(spec.timeout))
+                except (TypeError, ValueError):
+                    pass
+            if max_retries_limit is not None and kwargs.get("max_retries") is not None:
+                try:
+                    kwargs["max_retries"] = min(max(0, int(kwargs["max_retries"])), max(0, int(max_retries_limit)))
+                except (TypeError, ValueError):
+                    pass
+            return isolate_saved_sdk_client(
+                orig_wo(*args, **kwargs), provider, spec, secret_store,
+                max_retries_limit=max_retries_limit,
+            )
         client.with_options = _safe_with_options
     return client
 
@@ -994,6 +985,18 @@ def _retry_delay(bound: Bind, exc: Exception, attempt: int) -> float | None:
     return llm_client.backoff_seconds(attempt) if after is None else after
 
 
+_CONNECTION_SLOTS: "weakref.WeakKeyDictionary[Any, dict]" = weakref.WeakKeyDictionary()
+
+
+def connection_semaphore(connection_id: str, revision: int, limit: int) -> asyncio.Semaphore:
+    """接続ごとの同時送信の上限。同じイベントループの通常経路・対話・Agent で 1 つを分け合う。"""
+    slots = _CONNECTION_SLOTS.setdefault(asyncio.get_running_loop(), {})
+    key = (connection_id, revision, limit)
+    if key not in slots:
+        slots[key] = asyncio.Semaphore(limit)
+    return slots[key]
+
+
 def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
                 policy: llm_privacy.LLMPrivacyPolicy, max_retries: int = 0,
                 concurrency: int | None = None) -> Any:
@@ -1005,15 +1008,11 @@ def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
     """
     operation = "POST /api/chat" if spec.provider == "ollama" else INFERENCE[spec.provider]
     state = {"denied": ""}
-    sem_box: dict[int, asyncio.Semaphore] = {}
 
     def _sem():
         if not concurrency or concurrency < 1:
             return None
-        key = id(asyncio.get_running_loop())
-        if key not in sem_box:
-            sem_box[key] = asyncio.Semaphore(int(concurrency))
-        return sem_box[key]
+        return connection_semaphore(spec.connection_id, spec.revision, int(concurrency))
 
     def _check(bound: Bind | None = None) -> None:
         if bound is not None and bound.denied:
@@ -1050,12 +1049,13 @@ def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
     def _wrap_stream(original):
         async def call(*args, **kwargs):
             _check()
-            with _bind() as bound:
-                try:
-                    async for chunk in original(*args, **kwargs):
-                        yield chunk
-                finally:
-                    _check(bound)
+            async with (_sem() or nullcontext()):
+                with _bind() as bound:
+                    try:
+                        async for chunk in original(*args, **kwargs):
+                            yield chunk
+                    finally:
+                        _check(bound)
         return call
 
     def _wrap_sync(original):
