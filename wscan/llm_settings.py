@@ -10,7 +10,7 @@ import math
 import re
 from dataclasses import dataclass
 from typing import Any, Mapping
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
@@ -42,6 +42,8 @@ _CONTENT_FIELDS = (
     "api_key_destination", "allow", "allow_private", "tls_verify", "timeout", "max_retries", "max_output", "concurrency",
 )
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+_KEY_LEAK_MIN_LEN, _HEADER_LEAK_MIN_LEN = 8, 16
+_HOST_LABEL_RE = re.compile(r"^[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?$")
 _DEFAULT_BASES = {
     "openai": llm_endpoint.DEFAULT_OPENAI_BASE,
     "ollama": "http://localhost:11434",
@@ -92,7 +94,9 @@ def _normalize_host(host: str) -> str | None:
     if ".." in low:
         return None
     normalized = url_scope.idna_host(low)
-    return normalized if normalized and re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", normalized) else None
+    if not normalized or not any(c.isalnum() for c in normalized):
+        return None
+    return normalized if all(_HOST_LABEL_RE.fullmatch(lbl) for lbl in normalized.split(".")) else None
 
 
 def _httpx_normalized_host(url: str) -> str | None:
@@ -315,6 +319,22 @@ def _validate_headers(raw: Any, auth: Mapping[str, str], *, existing: Mapping[st
     return out
 
 
+def _reject_secret_in_metadata(api_key: str, headers: Mapping[str, str], *, name: str, model: str, base_url: str) -> None:
+    """書き込み要求時のみ、長いキー・ヘッダ値のメタデータ誤貼付を 400 にする（値は出さない）。"""
+    def _has(haystack: str, needle: str) -> bool:
+        return bool(haystack) and (needle in haystack or quote(needle, safe="") in haystack or needle in unquote(haystack))
+
+    if len(api_key) >= _KEY_LEAK_MIN_LEN:
+        for field_name, field_val in (("name", name), ("model", model), ("base_url", base_url)):
+            if _has(field_val, api_key):
+                raise ValidationError(f"{field_name} に API キーを含めることはできません。")
+    for hdr_name, hdr_val in headers.items():
+        if len(hdr_val) >= _HEADER_LEAK_MIN_LEN:
+            for field_name, field_val in (("name", name), ("base_url", base_url)):
+                if _has(field_val, hdr_val):
+                    raise ValidationError(f"{field_name} にヘッダ {hdr_name} の値を含めることはできません。")
+
+
 def build_saved_connection(
     payload: Mapping[str, Any],
     *,
@@ -389,12 +409,9 @@ def build_saved_connection(
     else:
         api_key = ""
 
-    # name / model / base_url にこの接続のキー・ヘッダ値（4 文字以上）が含まれる保存は拒否する。
-    secret_vals = [v for v in (api_key, *headers.values()) if isinstance(v, str) and len(v) >= url_scope.MIN_SECRET_LEN]
-    if secret_vals:
-        for field_val in (name, model, base_url):
-            if field_val and any(s in field_val or quote(s, safe="") in field_val for s in secret_vals):
-                raise ValidationError("name・model・base_url に API キーやヘッダ値を含めることはできません。")
+    # 書き込み要求のときだけ誤貼付（長いキー・ヘッダ値のメタデータ混入）を 400 にする。
+    if _recheck:
+        _reject_secret_in_metadata(api_key, headers, name=name, model=model, base_url=base_url)
 
     candidate = {
         "id": conn_id, "name": name, "provider": provider, "base_url": base_url, "model": model,
@@ -457,7 +474,8 @@ def load_saved_llm(raw: Any) -> LoadedSavedLLM:
                 if isinstance(k, str) and ID_RE.fullmatch(k) and not isinstance(v, bool) and isinstance(v, int) and v >= 0:
                     revisions[k] = v
                 else:
-                    errors.append({"id": k if isinstance(k, str) else "", "reason": "llm.revisions に不正な値があります。"})
+                    safe_k = k if isinstance(k, str) and ID_RE.fullmatch(k) else ""
+                    errors.append({"id": safe_k, "reason": "llm.revisions に不正な値があります。"})
     raw_conns = raw.get("connections", [])
     if not isinstance(raw_conns, list):
         errors.append({"id": "", "reason": "llm.connections が配列ではありません。"})
@@ -466,7 +484,8 @@ def load_saved_llm(raw: Any) -> LoadedSavedLLM:
         errors.append({"id": "", "reason": f"保存接続が上限（{MAX_CONNECTIONS} 件）を超えています。"})
     parsed, seen, valid_indices = [], set(), {}
     for idx, item in enumerate(raw_conns):
-        entry_id = item.get("id") if isinstance(item, Mapping) and isinstance(item.get("id"), str) else ""
+        raw_id = item.get("id") if isinstance(item, Mapping) else None
+        entry_id = raw_id if isinstance(raw_id, str) and ID_RE.fullmatch(raw_id) else ""
         try:
             conn = _validate_stored_entry(item)
         except ValidationError as exc:

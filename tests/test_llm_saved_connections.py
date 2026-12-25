@@ -686,27 +686,43 @@ def test_unreadable_cleanup_check_preserves_valid_ids_and_unknown_keys(monitor, 
     c1 = {**llm_settings.build_saved_connection(_sample_conn("fut1")), "rpm": 60}
     c2 = {**llm_settings.build_saved_connection(_sample_conn("fut2")), "rpm": 30}
     bad_invalid_id = {"id": f"BAD {DUMMY_KEY}", "provider": "ollama", "api_key": DUMMY_KEY_2, "revision": 1}
-    raw_llm = {"connections": [c1, c2, bad_invalid_id], "revisions": {"fut1": 1, "fut2": 1}, "role_connections": {"planner": "fut1"}}
+    raw_llm = {"connections": [c1, c2, bad_invalid_id], "revisions": {"fut1": 1, "fut2": 1, f"BADREV {DUMMY_KEY_2}": 1},
+               "role_connections": {"planner": "fut1"}}
     monitor._save_settings({"llm": raw_llm})
     before = (tmp_path / "wscan_settings.json").read_bytes()
     with _client(monitor) as client:
+        # GET の一覧と notices でも不正な id の値は出さず、空 + index で示す
+        r_get = client.get(BASE_API)
+        assert r_get.status_code == 200
+        _assert_no_secret_anywhere(r_get.text, DUMMY_KEY, DUMMY_KEY_2)
+        bad_items = [c for c in r_get.json()["connections"] if c.get("unreadable") and c.get("index") == 2]
+        assert len(bad_items) == 1 and bad_items[0]["id"] == ""
+        assert any(n.get("key") == "" and n.get("index") == 2 for n in r_get.json()["notices"])
+
         # check=true（query / body 両方）は何も書かず対象（不正 id は反射せず index+理由+api_key_set）と warnings を返す
         for kwargs in ({"params": {"check": "true"}}, {"json": {"check": True}}):
             r_chk = client.request("DELETE", f"{BASE_API}/unreadable", **kwargs)
             assert r_chk.status_code == 200
             _assert_no_secret_anywhere(r_chk.text, DUMMY_KEY, DUMMY_KEY_2)
-            assert len(r_chk.json()["targets"]) == 1 and "id" not in r_chk.json()["targets"][0]
-            assert r_chk.json()["targets"][0]["index"] == 2 and r_chk.json()["targets"][0]["api_key_set"] is True
+            assert len(r_chk.json()["targets"]) == 2
+            row_t = [t for t in r_chk.json()["targets"] if t.get("index") == 2]
+            assert len(row_t) == 1 and "id" not in row_t[0] and row_t[0]["api_key_set"] is True
             assert [w["key"] for w in r_chk.json()["warnings"]] == ["llm_unreadable_cleanup"]
             assert (tmp_path / "wscan_settings.json").read_bytes() == before
-        # 実行: 不正 id 行だけ消し、正当 id の未知項目行（fut1/fut2）と未知上位キーは残し、控えファイルも作らない
+        # 実行: 不正 id 行と不正 revision だけ消し、正当 id の未知項目行（fut1/fut2）と未知上位キーは残し、控えファイルも作らない
         r_run = client.delete(f"{BASE_API}/unreadable")
-        assert r_run.status_code == 200 and r_run.json()["removed"] == 1 and r_run.json()["usable"] is False
+        assert r_run.status_code == 200 and r_run.json()["removed"] == 2 and r_run.json()["usable"] is False
         assert [w["key"] for w in r_run.json()["warnings"]] == ["llm_unreadable_cleanup"]
         after = monitor._load_settings()["llm"]
         assert [c["id"] for c in after["connections"]] == ["fut1", "fut2"]
         assert after["role_connections"] == {"planner": "fut1"}
         assert list(tmp_path.glob("wscan_settings.json*")) == [tmp_path / "wscan_settings.json"]
+
+        # 形が壊れていて中を判定できない場合は api_key_set: null
+        for broken in ([{"api_key": DUMMY_KEY}], {"connections": {"c1": {"api_key": DUMMY_KEY}}}, {"connections": [["nested"]]}):
+            monitor._save_settings({"llm": broken})
+            r_brk = client.delete(f"{BASE_API}/unreadable?check=true")
+            assert r_brk.status_code == 200 and r_brk.json()["targets"][0]["api_key_set"] is None
 
 
 def test_concurrent_api_scope_does_not_flush_split_scan_secret(monitor, capsys):
@@ -750,6 +766,17 @@ def test_env_rules_and_exhaustive_to_public_dict_parity(monkeypatch):
     snap_official = llm_profiles.resolve_llm_config({"provider": "openai"}, environ=os.environ, saved=None)
     assert snap_official.resolve_role("planner").model == "gpt-4o-mini"
     assert snap_official.resolve_role("planner").base_url == "https://api.openai.com/v1"
+    assert snap_official.source_of("model") == "default" and snap_official.source_of("base_url") == "default"
+
+    # YAML connections の default: env base URL があっても provider/model の出所は yaml、無ければ base_url も yaml
+    yaml_def_cfg = {"connections": [{"id": "default", "provider": "openai_compatible", "model": "yaml-m"}]}
+    snap_y_env = llm_profiles.resolve_llm_config(yaml_def_cfg, environ=os.environ, saved=None)
+    assert (snap_y_env.source_of("provider"), snap_y_env.source_of("base_url"), snap_y_env.source_of("model")) == ("yaml", "env", "yaml")
+    snap_y_only = llm_profiles.resolve_llm_config(
+        {"connections": [{"id": "default", "provider": "openai_compatible", "base_url": LOCAL_URL, "model": "yaml-m"}]},
+        environ={}, saved=None,
+    )
+    assert (snap_y_only.source_of("provider"), snap_y_only.source_of("base_url"), snap_y_only.source_of("model")) == ("yaml", "yaml", "yaml")
 
     snap_empty = llm_profiles.resolve_llm_config({}, environ=os.environ, saved=None)
     assert snap_empty.resolve_role("planner").provider == "ollama"
@@ -827,7 +854,9 @@ def test_check_consistency_across_all_mutating_endpoints_and_secret_delete_notic
                 assert r_chk.json()["will_clear_api_key"] is True and r_chk.json()["remaining_headers"] == ["X-Tenant"]
                 assert any("追加ヘッダの値は残ります" in n["reason"] for n in r_chk.json()["notices"])
             assert client.request(method, f"{path}{sep}check=yes", json=body or None).status_code == 400
+            assert client.request(method, f"{path}{sep}check=true&check=false", json=body or None).status_code == 400
             assert client.request(method, path, json={**body, "check": "true"}).status_code == 400
+            assert settings_file.read_bytes() == snap
 
         # 実際の DELETE /secret も残るヘッダの notice を返す
         r_del = client.delete(f"{CONNS_API}/m4c/secret?revision=1")
@@ -852,14 +881,43 @@ def test_idna_mismatch_malformed_inputs_and_secret_in_metadata_rejected(monitor)
         monitor._save_settings(raw_settings)
         assert client.put(f"{CONNS_API}/l2c", json={"revision": 1, "name": "Ok"}).status_code == 200
 
-        # name / model / base_url にキーやヘッダ値（4 文字以上）を含む保存は 400（値反射なし）
-        for patch in (
-            {"name": f"conn-{DUMMY_KEY}"}, {"model": f"m-{DUMMY_HDR}"},
-            {"base_url": f"http://127.0.0.1:18080/{quote(DUMMY_KEY, safe='')}"},
+        # 下線付きホスト名（Docker Compose サービス名）は保存でき、httpx と不一致の URL や不正ラベルは 400
+        r_us = client.post(CONNS_API, json=_sample_conn("us1", provider="ollama", auth={"type": "none"}, headers={}, api_key="",
+                                                        base_url="http://ollama_server:11434"))
+        assert r_us.status_code == 200 and r_us.json()["connection"]["base_url"] == "http://ollama_server:11434"
+        assert llm_settings.same_origin("http://ollama_server.:11434", "http://ollama_server:11434")
+        assert client.post(CONNS_API, json=_sample_conn("us2", base_url="http://my_llm_1.internal:8000/v1")).status_code == 200
+        assert client.post(CONNS_API, json=_sample_conn("us_bad1", base_url="http://faß_x.example/v1")).status_code == 400
+        assert client.post(CONNS_API, json=_sample_conn("us_bad2", base_url="http://-bad:11434")).status_code == 400
+
+        # 通常の短いヘッダ値・仮キー・デプロイ名一致は保存でき、長いキー(8+)/ヘッダ値(16+)の誤貼付のみ 400（欄名と出所あり、値なし）
+        ok_cases = [
+            {"id": "ok1", "headers": {"X-Deployment": "gpt-4o"}, "model": "gpt-4o"},
+            {"id": "ok2", "headers": {"X-Deployment": "azure-gpt-4o-deployment"}, "model": "azure-gpt-4o-deployment"},
+            {"id": "ok3", "headers": {"api-version": "v1beta"}, "base_url": "http://127.0.0.1:18080/v1beta"},
+            {"id": "ok4", "headers": {"X-Tenant": "acme"}, "base_url": "https://acme.example.invalid/v1"},
+            {"id": "ok5", "headers": {"X-Org": "team"}, "name": "team llm"},
+            {"id": "ok6", "headers": {"X-Stream": "true"}, "name": "true local"},
+            {"id": "ok7", "api_key": "ollama", "headers": {}, "model": "ollama-llama3"},
+            {"id": "ok8", "api_key": "none", "headers": {}, "name": "none-auth local"},
+        ]
+        for case in ok_cases:
+            assert client.post(CONNS_API, json={**_sample_conn(case["id"]), **case}).status_code == 200, case
+        k_tok, h_tok = "sk-live+token=9988", "hdr-long+secret=12345678"
+        for patch, field, src_label in (
+            ({"api_key": k_tok, "name": f"conn-{k_tok}"}, "name", "API キー"),
+            ({"api_key": k_tok, "model": f"m-{k_tok}"}, "model", "API キー"),
+            ({"api_key": k_tok, "base_url": f"http://127.0.0.1:18080/{quote(k_tok, safe='')}"}, "base_url", "API キー"),
+            ({"headers": {"X-Tenant": h_tok}, "name": f"conn-{h_tok}"}, "name", "ヘッダ X-Tenant"),
+            ({"headers": {"X-Tenant": h_tok}, "base_url": f"http://127.0.0.1:18080/{quote(h_tok, safe='')}"}, "base_url", "ヘッダ X-Tenant"),
         ):
             r = client.post(CONNS_API, json={**_sample_conn("l3x"), **patch})
-            assert r.status_code == 400
-            _assert_no_secret_anywhere(r.text, DUMMY_KEY, DUMMY_HDR)
+            assert r.status_code == 400 and field in r.json()["error"] and src_label in r.json()["error"]
+            _assert_no_secret_anywhere(r.text, k_tok, h_tok)
+        # 読み込み・保存前再検証では誤貼付チェックを行わない（既存保存行を壊さない）
+        stored_legacy = {**llm_settings.build_saved_connection(_sample_conn("leg1")), "name": f"legacy-{DUMMY_KEY}"}
+        loaded_leg = llm_settings.load_saved_llm({"connections": [stored_legacy], "revisions": {"leg1": 1}})
+        assert loaded_leg.usable and len(loaded_leg.connections) == 1
 
 
 def test_direct_unit_guards_for_every_defense_layer(monitor, tmp_path, monkeypatch, capsys):

@@ -798,10 +798,10 @@ def resolve_llm_config(
     # 実際に採った default 接続に合わせて provider / base_url / model の出所を確定する。
     def_conn = snap.get_connection(snap.default_connection_id)
     if def_conn is not None and not def_conn.implicit and def_conn.id not in active_saved:
-        prov_src = operator_ids.get(def_conn.id, "yaml")
-        base_src = "env" if def_conn.base_url_from_env else prov_src
+        prov_src = "yaml"
+        base_src = "env" if def_conn.base_url_from_env else "yaml"
         if def_conn.model and model_src == "default":
-            model_src = prov_src
+            model_src = "yaml"
 
     field_sources: dict[str, str] = {
         "provider": prov_src, "base_url": base_src, "model": model_src,

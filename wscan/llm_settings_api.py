@@ -62,11 +62,14 @@ def _safe_rev_int(value: Any) -> int:
 
 def _parse_check(body: dict, query_params) -> bool:
     """全変更系 API 共通の check 解析（query / body とも厳格な真偽値のみ許可）。"""
-    has_q = "check" in query_params
+    q_list = query_params.getlist("check")
+    if len(q_list) > 1:
+        raise _ApiError("check は 1 つだけ指定してください。", 400)
+    has_q = len(q_list) == 1
     has_b = "check" in body
     q_val = b_val = False
     if has_q:
-        raw_q = query_params.get("check")
+        raw_q = q_list[0]
         if raw_q == "true":
             q_val = True
         elif raw_q == "false":
@@ -92,7 +95,7 @@ def _plan_unreadable_cleanup(raw: Any) -> tuple[list[dict], dict | None]:
         return [], None
     targets: list[dict] = []
     if not isinstance(raw, dict):
-        targets.append({"target": "llm", "reason": "llm 設定がオブジェクトではありません。", "api_key_set": False})
+        targets.append({"target": "llm", "reason": "llm 設定がオブジェクトではありません。", "api_key_set": None})
         return targets, None
     next_llm = dict(raw)
     cur = rules.load_saved_llm(raw)
@@ -115,7 +118,7 @@ def _plan_unreadable_cleanup(raw: Any) -> tuple[list[dict], dict | None]:
 
     # 2. connections の構造破損・id 欠落/不正・重複行のみ除去（正当 id の未知項目行は保持）
     if "connections" in raw and not isinstance(raw["connections"], list):
-        targets.append({"target": "connections", "reason": "llm.connections が配列ではありません。", "api_key_set": False})
+        targets.append({"target": "connections", "reason": "llm.connections が配列ではありません。", "api_key_set": None})
         next_llm["connections"] = []
     elif isinstance(raw.get("connections"), list):
         kept: list[Any] = []
@@ -123,7 +126,7 @@ def _plan_unreadable_cleanup(raw: Any) -> tuple[list[dict], dict | None]:
         for idx, item in enumerate(raw["connections"]):
             has_key = isinstance(item, dict) and bool(item.get("api_key"))
             if not isinstance(item, dict):
-                targets.append({"index": idx, "reason": "接続エントリがオブジェクトではありません。", "api_key_set": False})
+                targets.append({"index": idx, "reason": "接続エントリがオブジェクトではありません。", "api_key_set": None})
                 continue
             raw_id = item.get("id")
             if not isinstance(raw_id, str) or not rules.ID_RE.fullmatch(raw_id):
@@ -224,10 +227,13 @@ def llm_settings_router(server) -> APIRouter:
             if shadow:
                 notices.append({"key": conn["id"], "reason": entry["unused_reason"]})
         for err in loaded.errors:
-            notices.append({"key": err.get("id") or "llm", "reason": err["reason"]})
+            safe_id = err.get("id") if isinstance(err.get("id"), str) and rules.ID_RE.fullmatch(err["id"]) else ""
             if "index" in err:
-                items.append({"id": err.get("id") or "", "source": "saved", "readonly": False,
+                notices.append({"key": safe_id, "index": err["index"], "reason": err["reason"]})
+                items.append({"id": safe_id, "index": err["index"], "source": "saved", "readonly": False,
                               "unreadable": True, "active": False, "unused": True, "error": err["reason"]})
+            else:
+                notices.append({"key": safe_id or "llm", "reason": err["reason"]})
         backup = server._settings_path().with_suffix(".json.corrupt")
         if backup.exists():
             notices.append({"key": "corrupt", "reason": _LOST.format(backup.name)})
