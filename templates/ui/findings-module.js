@@ -43,20 +43,36 @@
       return '[redacted-url]';
     }
     // userinfo: http://user:pass@host -> http://<redacted>@host
-    let url = str.replace(/\b(https?:\/\/)[^\s/?#@]+(?::[^\s/?#@]*)?@/gi, '$1<redacted>@');
-    // Query / fragment parameter redaction
-    url = url.replace(/([?&#;])([^&=?#;\s]+)=([^&#;\s]*)/g, function (match, sep, k, v) {
-      if (SENSITIVE_KEY_REGEX.test(k)) {
+    const url = str.replace(/\b(https?:\/\/)[^\s/?#@]+@/gi, '$1<redacted>@');
+    const cut = url.search(/[?#]/);
+    let before = cut === -1 ? url : url.slice(0, cut);
+    let tail = cut === -1 ? '' : url.slice(cut);
+    const maskParam = function (match, sep, k) {
+      let decoded = k;
+      try { decoded = decodeURIComponent(k); } catch (_) {}
+      if (SENSITIVE_KEY_REGEX.test(k) || SENSITIVE_KEY_REGEX.test(decoded)) {
         return sep + k + '=<redacted>';
       }
       return match;
-    });
-    return url;
+    };
+    if (before.includes(';') || before.includes('&')) {
+      before = before.replace(/([;&])([^;&=/?#\s]+)=([^;&/\s]*)/g, maskParam);
+    }
+    if (tail) {
+      tail = tail.replace(/([?&#;])([^&=?#;\s]+)=([^&#;\s]*)/g, maskParam);
+    }
+    return before + tail;
+  }
+
+  function redactLinkUrl(raw) {
+    const str = String(raw || '').trim();
+    if (!str) return '';
+    return /^https?:\/\//i.test(str) ? redactDisplayUrl(str) : str;
   }
 
   function redactDisplayText(raw) {
     if (!raw || typeof raw !== 'string') return raw || '';
-    let text = String(raw).replace(/\b(https?:\/\/)[^\s/?#@]+(?::[^\s/?#@]*)?@/gi, '$1<redacted>@');
+    let text = String(raw).replace(/\b(https?:\/\/)[^\s/?#@]+@/gi, '$1<redacted>@');
     text = text.replace(/([?&;,\s{}"'])([^&=?#;\s{}"']+)=([^&#;\s,"'}]*)/g, function (match, prefix, k, v) {
       if (SENSITIVE_KEY_REGEX.test(k)) {
         return prefix + k + '=<redacted>';
@@ -406,7 +422,7 @@
     }
 
     if (targetNodeId) params.set('node', targetNodeId);
-    if (targetUrl) params.set('url', targetUrl);
+    if (targetUrl) params.set('url', redactLinkUrl(targetUrl));
 
     const qs = params.toString();
     if (qs) hash += '?' + qs;
@@ -438,7 +454,7 @@
     }
 
     if (matchUrl) {
-      params.set('url', matchUrl);
+      params.set('url', redactLinkUrl(matchUrl));
     } else if (rawUrl) {
       params.set('url', redactDisplayUrl(rawUrl));
     }
@@ -449,8 +465,11 @@
   }
 
   // URL の比較用正規化（伏せ字 userinfo・fragment・末尾 / を除き小文字化）。query は別段で比較する。
-  function normalizeLinkUrl(value) {
+  function normalizeRawLinkUrl(value) {
     return String(value || '').trim().replace(/^(https?:\/\/)(?:<redacted>|__redacted__)@/i, '$1').replace(/#.*$/, '').replace(/\/+$/, '').toLowerCase();
+  }
+  function normalizeLinkUrl(value) {
+    return normalizeRawLinkUrl(redactLinkUrl(value));
   }
   function stripQuery(value) {
     return value.replace(/\?.*$/, '').replace(/\/+$/, '');
@@ -511,7 +530,13 @@
     if (crawlWait) {
       crawl = { href: null, reason: crawlWait };
     } else {
-      const node = matchByUrl(data.crawl.nodes || [], matchUrl, (list) => list[0]);
+      // 生の URL の完全一致を先に試す（比較のみに使用し、hash・href・要求へは出さない）。無ければ伏せた形で照合。
+      const rawCrawlUrl = normalizeRawLinkUrl(finding && finding.url);
+      const crawlNodes = data.crawl.nodes || [];
+      const rawExactNode = rawCrawlUrl
+        ? crawlNodes.find((item) => item && normalizeRawLinkUrl(item.url) === rawCrawlUrl)
+        : null;
+      const node = rawExactNode || matchByUrl(crawlNodes, matchUrl, (list) => list[0]);
       if (!node) crawl = { href: null, reason: 'この URL は Crawl グラフにありません' };
       else if (!layout.validId(String(node.id || ''))) crawl = { href: null, reason: 'Crawl ノード ID が深リンクの規則に合いません' };
       else crawl = link({ view: 'crawl', scanId, nodeId: String(node.id) }, 'Crawl への深リンクを作れません');
@@ -661,7 +686,7 @@
     if (findingId) params.set('finding', findingId);
 
     if (filters && typeof filters === 'object') {
-      if (filters.url) params.set('url', String(filters.url).trim());
+      if (filters.url) params.set('url', redactLinkUrl(filters.url));
       if (filters.search) params.set('search', String(filters.search).trim());
       if (filters.severity && filters.severity !== 'all') params.set('severity', String(filters.severity).trim());
       if (filters.checkType && filters.checkType !== 'all') params.set('checkType', String(filters.checkType).trim());

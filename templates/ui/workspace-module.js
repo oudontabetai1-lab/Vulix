@@ -103,7 +103,7 @@
   });
 
   const SECRET_KEY_RE = /(?:auth_pass|_pass\b|password|passwd|pwd|secret|token|cookie|authorization|api[_-]?key|credential|bearer|private[_-]?key|totp|csrf|xsrf|session[_-]?id)/i;
-  const URL_CRED_RE = /\b(https?:\/\/)[^\s/?#@]+(?::[^\s/?#@]*)?@/gi;
+  const URL_CRED_RE = /\b(https?:\/\/)[^\s/?#@]+@/gi;
   const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
   const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 

@@ -814,7 +814,7 @@ def redact_workspace_state(value: Any, *, _key: str = "") -> Any:
     if isinstance(value, (list, tuple)):
         return [redact_workspace_state(item) for item in value]
     if isinstance(value, str):
-        masked = re.sub(r"\b(https?://)[^\s/?#@]+(?::[^\s/?#@]*)?@", r"\1<redacted>@", value, flags=re.IGNORECASE)
+        masked = re.sub(r"\b(https?://)[^\s/?#@]+@", r"\1<redacted>@", value, flags=re.IGNORECASE)
         masked = re.sub(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}", r"\1 <redacted>", masked, flags=re.IGNORECASE)
         return masked
     return value

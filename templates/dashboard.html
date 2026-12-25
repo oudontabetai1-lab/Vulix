@@ -3112,7 +3112,7 @@ const state = {
 const findingCardKeys = new WeakMap();
 const findingViewerHelpers = {
   redactUrl: value => redactDisplayUrl(value),
-  redactText: value => maskKv(String(value), 0).replace(/\b(https?:\/\/)[^\s/?#@]+(?::[^\s/?#@]*)?@/gi, '$1[redacted]@'),
+  redactText: value => maskKv(String(value), 0).replace(/\b(https?:\/\/)[^\s/?#@]+@/gi, '$1[redacted]@'),
 };
 
 // 最後にイベントを受け取った時刻（epoch ms）。
