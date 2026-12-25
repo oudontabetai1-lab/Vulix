@@ -1,0 +1,221 @@
+"""管理操作の監査ログ詳細を許可リストに基づき安全整形する純粋関数モジュール。
+
+サーバー側（``MonitorServer.read_audit``）を唯一の正本とし、既存の保存済み
+``management_audit.jsonl`` に旧仕様の未伏字 URL・秘密文字列・300 字切り詰めによる
+不完全 URL が残っていても、API 応答へ生値を出さない。
+"""
+from __future__ import annotations
+
+import re
+from typing import Any, Mapping, Optional
+from urllib.parse import urlsplit
+
+from wscan import url_scope
+from wscan.request_logger import redact_text
+
+# 書き込み時の _audit() は 300 文字で切り詰めるため、300 文字以上の行は URL や秘密が
+# 途中で切れて伏せ字規則をすり抜ける恐れがあり、詳細を出さない。
+AUDIT_DETAIL_HIDDEN = "（詳細非表示）"
+AUDIT_DETAIL_TRUNCATE_LIMIT = 300
+
+_RE_ID = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
+_RE_HOST_PORT = re.compile(
+    r"^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)(?::([1-9][0-9]{0,4}))?$"
+)
+_RE_HOST = re.compile(
+    r"^(?:\[[0-9A-Fa-f:]+\]|[0-9A-Fa-f:]+|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)$"
+)
+_RE_UPLOAD = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_RE_PRUNE = re.compile(r"^\d+\s*件$")
+_RE_BOOL = re.compile(r"^(?:True|False|true|false)$")
+_RE_INT = re.compile(r"^\d{1,18}$")
+_RE_KEYS = re.compile(r"^keys=[A-Za-z0-9_.,-]*$")
+_RE_PROVIDER = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
+_RE_REASON = re.compile(r"^[A-Za-z0-9_.:-]{0,64}$")
+_RE_SCHED_ADD = re.compile(r"^(\S+)\s+\((\d+(?:\.\d+)?)h\)$")
+_RE_SCHED_TOGGLE = re.compile(r"^(\S+)\s+enabled=(True|False|true|false)$")
+_RE_CHAT_CREATE = re.compile(r"^([A-Za-z0-9._:/-]{1,128})\s+scan=([A-Za-z0-9._:/-]{0,128})$")
+_RE_CHAT_TURN = re.compile(r"^([A-Za-z0-9._:/-]{1,128})\s+status=([A-Za-z0-9_-]{1,32})\s+items=(\d{1,12})$")
+
+AUDIT_DETAIL_ACTIONS: frozenset[str] = frozenset({
+    "scan_start",
+    "scan_abort",
+    "scan_delete",
+    "scans_prune",
+    "workspace_stop",
+    "schedule_add",
+    "schedule_toggle",
+    "schedule_delete",
+    "upload",
+    "settings_update",
+    "retention_update",
+    "oob_settings_update",
+    "oob_settings_delete",
+    "oob_settings_test",
+    "mfa_email_settings_update",
+    "mfa_email_settings_delete",
+    "mfa_email_settings_test",
+    "server_settings_update",
+    "server_settings_delete",
+    "llm_connection_test",
+    "llm_models_fetch",
+    "context_chat_create",
+    "context_chat_turn",
+    "context_chat_delete",
+})
+
+
+def _safe_audit_url(raw_url: str, mask_fn=None) -> Optional[str]:
+    """監査詳細中の HTTP(S) URL を host/port まで厳格検証し、既存規則で伏せ字化して返す。"""
+    text = str(raw_url or "").strip()
+    if not text or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return None
+    if not text.lower().startswith(("http://", "https://")):
+        return None
+    try:
+        parsed = urlsplit(text)
+    except Exception:
+        return None
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+    host_port = parsed.netloc.rpartition("@")[2]
+    m_hp = _RE_HOST_PORT.fullmatch(host_port)
+    if not m_hp:
+        return None
+    if m_hp.group(1) is not None and not (1 <= int(m_hp.group(1)) <= 65535):
+        return None
+    try:
+        _ = parsed.port
+    except ValueError:
+        return None
+
+    redacted = redact_text(url_scope.redact_url(text))
+    if mask_fn is not None:
+        redacted = str(mask_fn(redacted))
+    try:
+        redacted_parsed = urlsplit(redacted)
+    except Exception:
+        return None
+    if "@" in redacted_parsed.netloc:
+        userinfo = redacted_parsed.netloc.rpartition("@")[0]
+        if userinfo not in (url_scope.REDACTED, url_scope.CONFIG_REDACTED):
+            return None
+    return redacted
+
+
+def _safe_audit_host(value: str) -> Optional[str]:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if any(ch.isspace() or ch in "@/\\?#" for ch in text):
+        return None
+    return text if _RE_HOST.fullmatch(text) else None
+
+
+_KV_VALIDATORS = {
+    "settings_update": {
+        "webhook_set": lambda v, _m: v if _RE_BOOL.fullmatch(v) else None,
+        "enabled": lambda v, _m: v if _RE_BOOL.fullmatch(v) else None,
+    },
+    "retention_update": {
+        k: (lambda v, _m: v if _RE_INT.fullmatch(v) else None)
+        for k in ("days", "scans", "bytes", "ws_q", "hist")
+    },
+    "oob_settings_update": {
+        "host": lambda v, _m: _safe_audit_host(v),
+        "password_set": lambda v, _m: v if _RE_BOOL.fullmatch(v) else None,
+    },
+    "oob_settings_test": {
+        "host": lambda v, _m: _safe_audit_host(v),
+        "ok": lambda v, _m: v if _RE_BOOL.fullmatch(v) else None,
+    },
+    "mfa_email_settings_update": {"password_set": lambda v, _m: v if _RE_BOOL.fullmatch(v) else None},
+    "mfa_email_settings_test": {"ok": lambda v, _m: v if _RE_BOOL.fullmatch(v) else None},
+    "llm_connection_test": {
+        "provider": lambda v, _m: v if _RE_PROVIDER.fullmatch(v) else None,
+        "destination": lambda v, m: "" if v == "" else _safe_audit_url(v, mask_fn=m),
+        "allowed": lambda v, _m: v if _RE_BOOL.fullmatch(v) else None,
+        "reason": lambda v, _m: v if _RE_REASON.fullmatch(v) else None,
+    },
+}
+_KV_VALIDATORS["llm_models_fetch"] = _KV_VALIDATORS["llm_connection_test"]
+
+
+def _parse_kv(text: str, validators: dict, mask_fn=None) -> Optional[str]:
+    tokens = text.split(" ")
+    if not tokens or any("=" not in tok for tok in tokens):
+        return None
+    seen: set[str] = set()
+    parts: list[str] = []
+    for tok in tokens:
+        key, _, val = tok.partition("=")
+        if key not in validators or key in seen:
+            return None
+        seen.add(key)
+        checked = validators[key](val, mask_fn)
+        if checked is None:
+            return None
+        parts.append(f"{key}={checked}")
+    return " ".join(parts)
+
+
+def sanitize_audit_detail(action: str, raw_detail: Any, *, mask_fn=None) -> tuple[str, bool]:
+    """監査ログ 1 行の detail を許可リストに基づき安全整形する（純粋関数）。"""
+    if raw_detail is None or raw_detail == "":
+        return "", False
+    if not isinstance(raw_detail, str) or len(raw_detail) >= AUDIT_DETAIL_TRUNCATE_LIMIT:
+        return AUDIT_DETAIL_HIDDEN, True
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_detail):
+        return AUDIT_DETAIL_HIDDEN, True
+
+    act = str(action or "").strip()
+    if act not in AUDIT_DETAIL_ACTIONS:
+        return AUDIT_DETAIL_HIDDEN, True
+
+    text = raw_detail.strip()
+    if not text:
+        return "", False
+    if act == "scan_start":
+        safe = _safe_audit_url(text, mask_fn=mask_fn)
+        return (safe, False) if safe is not None else (AUDIT_DETAIL_HIDDEN, True)
+    if act in ("scan_abort", "scan_delete", "workspace_stop", "schedule_delete", "context_chat_delete"):
+        return (text, False) if _RE_ID.fullmatch(text) else (AUDIT_DETAIL_HIDDEN, True)
+    if act == "scans_prune":
+        return (text, False) if _RE_PRUNE.fullmatch(text) else (AUDIT_DETAIL_HIDDEN, True)
+    if act == "schedule_add":
+        m = _RE_SCHED_ADD.fullmatch(text)
+        safe = _safe_audit_url(m.group(1), mask_fn=mask_fn) if m else None
+        return (f"{safe} ({m.group(2)}h)", False) if safe is not None else (AUDIT_DETAIL_HIDDEN, True)
+    if act == "schedule_toggle":
+        m = _RE_SCHED_TOGGLE.fullmatch(text)
+        safe = _safe_audit_url(m.group(1), mask_fn=mask_fn) if m else None
+        return (f"{safe} enabled={m.group(2)}", False) if safe is not None else (AUDIT_DETAIL_HIDDEN, True)
+    if act == "upload":
+        if _RE_UPLOAD.fullmatch(text) and ".." not in text and not url_scope.is_sensitive_query_key(text):
+            return text, False
+        return AUDIT_DETAIL_HIDDEN, True
+    if act in ("oob_settings_delete", "mfa_email_settings_delete"):
+        return (text, False) if text.lower() == "cleared=true" else (AUDIT_DETAIL_HIDDEN, True)
+    if act in ("server_settings_update", "server_settings_delete"):
+        return (text, False) if _RE_KEYS.fullmatch(text) else (AUDIT_DETAIL_HIDDEN, True)
+    if act == "context_chat_create":
+        return (text, False) if _RE_CHAT_CREATE.fullmatch(text) else (AUDIT_DETAIL_HIDDEN, True)
+    if act == "context_chat_turn":
+        return (text, False) if _RE_CHAT_TURN.fullmatch(text) else (AUDIT_DETAIL_HIDDEN, True)
+    if act in _KV_VALIDATORS:
+        safe = _parse_kv(text, _KV_VALIDATORS[act], mask_fn=mask_fn)
+        return (safe, False) if safe is not None else (AUDIT_DETAIL_HIDDEN, True)
+    return AUDIT_DETAIL_HIDDEN, True
+
+
+def sanitize_audit_entry(entry: Mapping[str, Any], *, mask_fn=None) -> dict[str, Any]:
+    """監査ログ 1 レコードを読み出し用に安全整形する（純粋関数）。"""
+    action = str(entry.get("action") or "")
+    detail, suppressed = sanitize_audit_detail(action, entry.get("detail"), mask_fn=mask_fn)
+    return {
+        "ts": entry.get("ts") if isinstance(entry.get("ts"), str) else "",
+        "ip": entry.get("ip") if isinstance(entry.get("ip"), str) else "",
+        "action": action,
+        "detail": detail,
+        "detail_suppressed": suppressed,
+    }
