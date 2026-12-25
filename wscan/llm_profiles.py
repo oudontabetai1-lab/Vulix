@@ -1029,6 +1029,8 @@ class SavedLLM:
     connection_id: str = ""  # 要求の ``llm_connection``
     models: Mapping[str, str] = field(default_factory=dict)  # 要求・CLI が明示した provider → model
     req_role_models: Mapping[str, str] = field(default_factory=dict)  # 要求・CLI が明示した role → model
+    # ``explicit_default`` を別の目的で立てる呼び出し側が、実際に指定があったかを渡す。
+    explicit_target: bool | None = None
 
 
 def _merge_role_layers(
@@ -1057,7 +1059,7 @@ def _merge_role_layers(
     層の順は同じ項目どうしで比べる。全体の provider・URL・model と役割ごとの指定は別の項目で、
     役割の指定が勝つ。例外は次の 2 つ。
     ``request_none``（要求/CLI が ``none``）は下の層の役割指定をすべて使わない。
-    ``request_explicit``（要求/CLI が provider・model・URL・接続を指定）は保存の役割指定を使わない。
+    ``request_explicit``（要求/CLI が provider・model・URL・接続を指定）は保存の役割指定と予備を使わない。
     ``legacy_layers`` は agent/recon の専用キーを指定した層で、それより下の層の割当・モデルに勝つ。
     """
     def _clean_map(m: Any) -> dict[str, str]:
@@ -1113,11 +1115,13 @@ def _merge_role_layers(
                 row_s[fname] = src
     params = {rk: RoleParams(**vals) for rk, vals in sorted(p_vals.items()) if vals}
 
-    # fallback / on_llm_exhausted: YAML > 保存
+    # fallback / on_llm_exhausted: YAML > 保存。内蔵値と同じ YAML の指定（空の予備・continue）は指定なし。
     yfb = yaml_fb if isinstance(yaml_fb, Mapping) else {}
     sfb = saved_fb if isinstance(saved_fb, Mapping) else {}
+    if request_explicit:  # 明示した宛先を、保存の予備で別の宛先へ変えない。
+        sfb = {"on_llm_exhausted": sfb.get("on_llm_exhausted")}
     merged_fb: dict[str, Any] = {}
-    if "fallback_connections" in yfb and yfb.get("fallback_connections") is not None:
+    if yfb.get("fallback_connections"):
         merged_fb["fallback_connections"] = yfb["fallback_connections"]
     elif sfb.get("fallback_connections"):
         merged_fb["fallback_connections"] = list(sfb["fallback_connections"])
@@ -1130,7 +1134,7 @@ def _merge_role_layers(
                 merged_rf[rk] = val
     if merged_rf:
         merged_fb["role_fallbacks"] = merged_rf
-    if yfb.get("on_llm_exhausted") is not None:
+    if str(yfb.get("on_llm_exhausted") or "continue").strip() != "continue":
         merged_fb["on_llm_exhausted"] = yfb["on_llm_exhausted"]
     elif sfb.get("on_llm_exhausted") is not None:
         merged_fb["on_llm_exhausted"] = sfb["on_llm_exhausted"]
@@ -1193,7 +1197,8 @@ def attach_saved_connections(saved: SavedLLM, **args: Any) -> ConfigSnapshot:
         yaml_fb=args.get("fallback") if isinstance(args.get("fallback"), Mapping) else None,
         saved_fb=saved_fb or None,
         request_none=request_none,
-        request_explicit=bool(saved.explicit_default or saved.models or saved.connection_id),
+        request_explicit=(saved.explicit_target if saved.explicit_target is not None
+                          else bool(saved.explicit_default or saved.models or saved.connection_id)),
     )
     role_conns = merged["role_connections"]
     fallback = merged["fallback"]

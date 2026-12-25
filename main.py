@@ -1629,6 +1629,9 @@ def _resolve_agent_mode_llm(
 ):
     """serve / CLI の Agent・Hybrid 偵察で共通の LLM 解決を行い、拒否理由と実効値を返す。"""
     role = "agent" if mode == "agent" else "recon"
+    # 要求が ``llm=none`` で偵察の指定が無ければ、偵察も送らない。
+    if role == "recon" and cfg.get("llm") == "none" and not cfg.get("hybrid_llm"):
+        return "llm_provider_none:recon", "none", "", default_ollama, "", None, None, None
     resolved = _resolve_serve_llm(cfg, monitor, mode=mode, request_source=request_source)
     saved_conn = resolved.saved_connection if resolved else None
     secret_store = resolved.secret_store if saved_conn else None
@@ -1693,7 +1696,7 @@ def _agent_selected_key_args(resolved) -> dict:
     return {"llm_api_key": resolved.selected_key}
 
 
-def _agent_saved_fallback_state(monitor):
+def _agent_saved_fallback_state(monitor, cfg: dict, role: str):
     """Agent の候補だけに使う保存接続の状態（主接続は呼び出し側が決める）。"""
     saved_raw, corrupt = _load_saved_llm_state(monitor)
     if saved_raw is None and not corrupt:
@@ -1702,7 +1705,11 @@ def _agent_saved_fallback_state(monitor):
 
     yaml_cfg = (monitor.llm_yaml_cfg if (monitor is not None and monitor.llm_yaml_cfg is not None)
                 else (_CFG.get("llm_raw") if isinstance(_CFG.get("llm_raw"), dict) else {}))
-    return SavedLLM(saved_raw, corrupt, yaml_cfg, explicit_default=True)
+    # 偵察の指定は hybrid_*。画面の ``llm`` は Phase 2 のもの。
+    llm_key, prefix = ("llm", "agent") if role == "agent" else ("hybrid_llm", "hybrid")
+    explicit = any(cfg.get(k) for k in (
+        llm_key, f"{prefix}_model", f"{prefix}_ollama_url", "openai_base_url", "llm_connection"))
+    return SavedLLM(saved_raw, corrupt, yaml_cfg, explicit_default=True, explicit_target=explicit)
 
 
 def _saved_limit(cfg: dict, key: str, value, saved_value):
@@ -3291,7 +3298,7 @@ async def run_agent(args):
         llm_base_url=_ag_base,
         **_agent_llm_fallback_args(
             _ag_prov, _ag_model, _ag_oll, _ag_base,
-            _agent_saved_fallback_state(None), _agent_store,
+            _agent_saved_fallback_state(None, _cli_agent_req, "agent"), _agent_store,
             role="agent", snapshot=_resolved_agent.snapshot if _resolved_agent else None,
         ),
         **_agent_selected_key_args(_resolved_agent),
@@ -4553,7 +4560,7 @@ async def run_serve(args):
                     ollama_url=_ag_oll,
                     llm_base_url=_ag_base,
                     **_agent_llm_fallback_args(_ag_prov, _ag_model, _ag_oll, _ag_base,
-                                               _agent_saved_fallback_state(monitor), _agent_store,
+                                               _agent_saved_fallback_state(monitor, cfg, "agent"), _agent_store,
                                                role="agent", snapshot=_resolved_agent.snapshot if _resolved_agent else None),
                     **_agent_selected_key_args(_resolved_agent),
                     llm_timeout_seconds=_saved_limit(cfg, "llm_timeout_seconds", _timeouts["llm_timeout"],
@@ -4735,7 +4742,7 @@ async def run_serve(args):
                     ollama_url=_rc_oll,
                     llm_base_url=_rc_base,
                     **_agent_llm_fallback_args(_rc_prov, _rc_model, _rc_oll, _rc_base,
-                                               _agent_saved_fallback_state(monitor), _recon_store,
+                                               _agent_saved_fallback_state(monitor, cfg, "recon"), _recon_store,
                                                role="recon", snapshot=_resolved_recon.snapshot if _resolved_recon else None),
                     **_agent_selected_key_args(_resolved_recon),
                     llm_timeout_seconds=_saved_limit(cfg, "llm_timeout_seconds", _timeouts["llm_timeout"],
