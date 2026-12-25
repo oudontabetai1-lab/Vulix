@@ -1,0 +1,862 @@
+"""大量データ表示・サーバー側検索・監査詳細・差分ダイアログ・Findings同期の検証テスト。
+
+127.0.0.1 の空きポートのみを使用し、外部通信や実スキャンは一切行わない。
+"""
+from __future__ import annotations
+
+import ast
+import json
+from pathlib import Path
+import time
+
+from fastapi.testclient import TestClient
+import pytest
+
+from tests.ui_harness import STANDARD_VIEWPORTS, UIHarness, require_browser, ui_harness
+from wscan import output_masks
+from wscan.audit_detail import (
+    AUDIT_DETAIL_ACTIONS,
+    AUDIT_DETAIL_HIDDEN,
+    sanitize_audit_detail,
+    sanitize_audit_entry,
+)
+from wscan.crawl_graph import generate_node_id
+from wscan.monitor import MonitorServer
+from wscan.traffic_reader import MAX_PAGE_LIMIT, read_traffic_log
+
+ROOT = Path(__file__).resolve().parents[1]
+
+SECRET_USERINFO = "SECRET_USER_VAL_9001"
+SECRET_QUERY = "SECRET_QUERY_TOKEN_9002"
+SECRET_BEARER = "SECRET_BEARER_JWT_9003"
+SECRET_COOKIE = "SECRET_COOKIE_SESS_9004"
+SECRET_SETCOOKIE = "SECRET_SETCOOKIE_9005"
+SECRET_POST = "SECRET_POST_PASS_9006"
+SECRET_JSON = "SECRET_JSON_KEY_9007"
+SECRET_CFG = "SECRET_CFG_URL_VAL_9008"
+
+
+def _seed_traffic_file(log_path: Path, count: int, *, start: int = 0, append: bool = False) -> None:
+    mode = "a" if append else "w"
+    with open(log_path, mode, encoding="utf-8") as fp:
+        for i in range(start, start + count):
+            is_last = i == start + count - 1
+            rec = {
+                "id": f"req_{i:05d}",
+                "method": "POST" if i % 5 == 0 else "GET",
+                "url": (
+                    f"http://user:{SECRET_USERINFO}@127.0.0.1:8000/items/{i}"
+                    f"?token={SECRET_QUERY}&item=tag_{i:05d}"
+                ),
+                "status": 200 if i % 4 != 0 else 404,
+                "source": "scanner" if i % 2 == 0 else "browser",
+                "request_headers": {
+                    "Authorization": f"Bearer {SECRET_BEARER}",
+                    "Cookie": f"sid={SECRET_COOKIE}",
+                    "Content-Type": "application/json",
+                },
+                "response_headers": {
+                    "Set-Cookie": f"s={SECRET_SETCOOKIE}; HttpOnly",
+                    "Content-Type": "application/json",
+                },
+                "post_data": json.dumps({"password": SECRET_POST, "api_token": SECRET_JSON, "idx": i}) if i % 5 == 0 else None,
+                "response_body": json.dumps({"marker": f"findme_{i:05d}", "secret_tag": "ok"}) if is_last or i % 100 == 0 else '{"ok":true}',
+                "ts": 1700000000.0 + i * 0.1,
+            }
+            fp.write(json.dumps(rec) + "\n")
+
+
+# ── 1. Traffic API 境界検証・伏せ字後検索（秘密値非漏えい） ──────────────
+
+@pytest.mark.parametrize(
+    "secret_value",
+    [SECRET_USERINFO, SECRET_QUERY, SECRET_BEARER, SECRET_COOKIE, SECRET_SETCOOKIE, SECRET_POST, SECRET_JSON, SECRET_CFG],
+)
+def test_traffic_search_and_entry_id_never_leak_pre_redaction_secrets(tmp_path: Path, secret_value: str):
+    """伏せる前の秘密値で検索しても matched_total=0 かつ entry_id 未解決であることを検証する。"""
+    scan_id = "scan_secret_redaction"
+    scan_dir = tmp_path / scan_id
+    scan_dir.mkdir()
+    rec = {
+        "id": "req_secret_01",
+        "method": "POST",
+        "url": f"http://u:{SECRET_USERINFO}@127.0.0.1:8000/api?token={SECRET_QUERY}&cfg={SECRET_CFG}&safe=visible_ok",
+        "status": 200,
+        "source": "scanner",
+        "request_headers": {"Authorization": f"Bearer {SECRET_BEARER}", "Cookie": f"sid={SECRET_COOKIE}"},
+        "response_headers": {"Set-Cookie": f"auth={SECRET_SETCOOKIE}"},
+        "post_data": f"password={SECRET_POST}&api_token={SECRET_JSON}&note=public_body",
+        "response_body": f"Bearer {SECRET_BEARER} ok_resp",
+        "ts": 1700000001.0,
+    }
+    (scan_dir / "http_requests.jsonl").write_text(json.dumps(rec) + "\n", encoding="utf-8")
+
+    srv = MonitorServer(output_dir=scan_dir)
+    client = TestClient(srv.app)
+    with output_masks.scope({"login_url": f"http://127.0.0.1:8000/api?cfg={SECRET_CFG}"}):
+        # q 検索・url フィルタ・q+entry_id 解決のいずれでも秘密の存在を推測できない
+        for params in (
+            {"q": secret_value},
+            {"url": secret_value},
+            {"q": secret_value, "entry_id": "req_secret_01"},
+        ):
+            resp = client.get(f"/api/v1/scans/{scan_id}/traffic", params=params)
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["entries"] == []
+            assert body["matched_total"] == 0
+            assert body["resolved_entry_index"] is None
+            assert secret_value not in json.dumps(body)
+
+        # 非機密の値は検索一致し、応答に秘密値は一切含まれない
+        ok_resp = client.get(f"/api/v1/scans/{scan_id}/traffic", params={"q": "visible_ok", "entry_id": "req_secret_01"})
+        assert ok_resp.status_code == 200
+        ok_body = ok_resp.json()
+        assert ok_body["matched_total"] == 1
+        assert ok_body["resolved_entry_index"] == 0
+        assert secret_value not in json.dumps(ok_body)
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"q": "a" * 257},
+        {"q": "bad\nline"},
+        {"url": "http://a.test/" + "x" * 2048},
+        {"method": "GET;1"},
+        {"status": "999"},
+        {"source": "bad source"},
+        {"type": "bad type"},
+        {"url_match": "regex"},
+        {"entry_id": "../etc/passwd"},
+        {"order": "random"},
+        {"order": "desc", "offset": 1},
+    ],
+)
+def test_traffic_api_validates_new_query_params_and_clamps_offset_limit(tmp_path: Path, params: dict):
+    """新引数の境界違反（order=desc の offset>=1 を含む）は 400、既存の offset/limit は丸めて返す。"""
+    scan_dir = tmp_path / "scan_bounds"
+    scan_dir.mkdir()
+    _seed_traffic_file(scan_dir / "http_requests.jsonl", 5)
+    client = TestClient(MonitorServer(output_dir=scan_dir).app)
+
+    for path in ("/api/v1/scan/traffic", "/api/v1/scans/scan_bounds/traffic"):
+        bad = client.get(path, params=params)
+        assert bad.status_code == 400
+
+    clamped = client.get("/api/v1/scans/scan_bounds/traffic", params={"offset": -50, "limit": 9999})
+    assert clamped.status_code == 200
+    data = clamped.json()
+    assert data["offset"] == 0
+    assert data["limit"] == MAX_PAGE_LIMIT
+    assert data["total"] == 5
+
+    # M2: order=desc は offset=0 の新しい方から limit 件のみ返す
+    desc_ok = client.get("/api/v1/scans/scan_bounds/traffic", params={"order": "desc", "offset": 0, "limit": 2})
+    assert desc_ok.status_code == 200
+    desc_data = desc_ok.json()
+    assert [e["id"] for e in desc_data["entries"]] == ["req_00004", "req_00003"]
+    assert desc_data["offset"] == 0 and desc_data["truncated"] is True
+
+
+def test_crosslink_prefers_exact_match_over_newer_query_variants(tmp_path: Path):
+    """M3: 完全一致が 1 件でもあれば後続 79 件の query 違いより完全一致を 1 走査で優先する。"""
+    scan_dir = tmp_path / "scan_m3"
+    scan_dir.mkdir()
+    recs = [{
+        "id": "req_00000", "method": "GET", "status": 200, "ts": 1700000000.0,
+        "url": "http://127.0.0.1:8000/search?q=PAYLOAD",
+    }]
+    for i in range(1, 80):
+        recs.append({
+            "id": f"req_{i:05d}", "method": "GET", "status": 200, "ts": 1700000000.0 + i,
+            "url": f"http://127.0.0.1:8000/search?q=other{i}",
+        })
+    (scan_dir / "http_requests.jsonl").write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+
+    exact_res = read_traffic_log(scan_dir, url_filter="http://127.0.0.1:8000/search?q=PAYLOAD", url_match="crosslink", order="desc", limit=50)
+    assert [e["id"] for e in exact_res["entries"]] == ["req_00000"]
+    assert exact_res["url_match_kind"] == "exact"
+
+    loose_res = read_traffic_log(scan_dir, url_filter="http://127.0.0.1:8000/search?q=MISSING", url_match="crosslink", order="desc", limit=50)
+    assert loose_res["entries"][0]["id"] == "req_00079"
+    assert loose_res["url_match_kind"] == "base_only"
+
+    # 低4: base_only 側でも entry_id のページ解決を行う（80件中 index 75 -> offset 70）
+    base_eid = read_traffic_log(scan_dir, url_filter="http://127.0.0.1:8000/search?q=MISSING", url_match="crosslink", entry_id="req_00075", limit=10)
+    assert base_eid["url_match_kind"] == "base_only"
+    assert base_eid["resolved_entry_index"] == 75
+    assert base_eid["offset"] == 70
+    assert any(e["id"] == "req_00075" for e in base_eid["entries"])
+
+
+def test_traffic_reader_append_stability_and_entry_id_page_resolution(tmp_path: Path):
+    """追記中スキャンで昇順ページの重複・欠落がなく、entry_id で末尾ページを直接解決できる。"""
+    scan_dir = tmp_path / "scan_live"
+    scan_dir.mkdir()
+    log = scan_dir / "http_requests.jsonl"
+    _seed_traffic_file(log, 150)
+
+    p1 = read_traffic_log(scan_dir, offset=0, limit=100)
+    assert len(p1["entries"]) == 100 and p1["total"] == 150
+
+    # 実行中追記（150 -> 220）
+    _seed_traffic_file(log, 70, start=150, append=True)
+    p2 = read_traffic_log(scan_dir, offset=100, limit=100)
+    p3 = read_traffic_log(scan_dir, offset=200, limit=100)
+    ids = [e["id"] for e in p1["entries"] + p2["entries"] + p3["entries"]]
+    assert len(ids) == 220 and len(set(ids)) == 220
+
+    resolved = read_traffic_log(scan_dir, limit=100, entry_id="req_00219")
+    assert resolved["offset"] == 200
+    assert resolved["resolved_entry_index"] == 219
+    assert any(e["id"] == "req_00219" for e in resolved["entries"])
+
+
+# ── 2. 監査ログ詳細（純粋関数 + AST 固定 + 認証境界） ────────────────────────
+
+@pytest.mark.parametrize(
+    "action,raw,expect_suppressed,expect_sub",
+    [
+        ("scan_start", "https://u:pw@example.test/p?token=SEC123&ok=1", False, "https://<redacted>@example.test/p?token=<redacted>&ok=1"),
+        ("scan_abort", "20261225_120000", False, "20261225_120000"),
+        ("scans_prune", "3 件", False, "3 件"),
+        ("schedule_add", "https://example.test/a?api_key=SEC (24.0h)", False, "api_key=<redacted> (24.0h)"),
+        ("schedule_toggle", "https://example.test/a enabled=True", False, "enabled=True"),
+        ("upload", "my-rules_v1.txt", False, "my-rules_v1.txt"),
+        ("settings_update", "webhook_set=True enabled=False", False, "webhook_set=True enabled=False"),
+        ("retention_update", "days=30 scans=50 bytes=1000 ws_q=256 hist=1000", False, "days=30"),
+        ("oob_settings_update", "host=mail.example.test password_set=True", False, "host=mail.example.test"),
+        ("oob_settings_update", "host=mail.example.test password_set=<redacted>", False, "host=mail.example.test password_set=<redacted>"),
+        ("mfa_email_settings_update", "password_set=<redacted>", False, "password_set=<redacted>"),
+        ("mfa_email_settings_test", "ok=True", False, "ok=True"),
+        ("server_settings_update", "keys=allowed_target_hosts,ws_queue_limit", False, "keys=allowed_target_hosts"),
+        ("llm_connection_test", "provider=ollama destination=http://127.0.0.1:11434/api/tags allowed=True reason=local", False, "provider=ollama"),
+        ("context_chat_turn", "conv_01 status=completed items=2", False, "conv_01 status=completed items=2"),
+        # 300 字切り詰め行（途中で切れた秘密の漏えい防止）
+        ("scan_start", "https://example.test/" + "a" * 279, True, AUDIT_DETAIL_HIDDEN),
+        # host/port として解釈できない URL（途中で切れた userinfo や L6 生 / ? # 混入を含む）
+        ("scan_start", "https://user:pass", True, AUDIT_DETAIL_HIDDEN),
+        ("scan_start", "https://user:", True, AUDIT_DETAIL_HIDDEN),
+        ("scan_start", "https://example.test:99999/p", True, AUDIT_DETAIL_HIDDEN),
+        ("scan_start", "http://admin:2024/Secret@host/x", True, AUDIT_DETAIL_HIDDEN),
+        ("scan_start", "http://admin:12#Secret@host/x", True, AUDIT_DETAIL_HIDDEN),
+        ("scan_start", "http://admin:12?Secret@host/x", True, AUDIT_DETAIL_HIDDEN),
+        ("scan_start", "http://alice.smith:2024/Secret@host/x", True, AUDIT_DETAIL_HIDDEN),
+        ("scan_start", "http://admin/Secret@host/x", True, AUDIT_DETAIL_HIDDEN),
+        # 低2: path / query に @ を含む正常 URL は表示する
+        ("scan_start", "http://example.test/users/@alice", False, "http://example.test/users/@alice"),
+        ("scan_start", "https://example.test/p?email=a@b.example", False, "https://example.test/p?email=a@b.example"),
+        ("scan_start", "http://127.0.0.1:8000/users/@alice?email=a@b.example", False, "http://127.0.0.1:8000/users/@alice?email=a@b.example"),
+        ("schedule_add", "https://user:pass (12h)", True, AUDIT_DETAIL_HIDDEN),
+        ("scan_start", "javascript:alert(1)", True, AUDIT_DETAIL_HIDDEN),
+        # 秘密名ファイル・未知アクション・制御文字
+        ("upload", "api_secret_key.pem", True, AUDIT_DETAIL_HIDDEN),
+        ("unknown_legacy_action", "secret=CANARY", True, AUDIT_DETAIL_HIDDEN),
+        ("scan_abort", "bad\nid", True, AUDIT_DETAIL_HIDDEN),
+    ],
+)
+def test_audit_detail_sanitization_cases(action: str, raw: str, expect_suppressed: bool, expect_sub: str):
+    """純粋関数 sanitize_audit_detail の許可/抑止（300字・不正URL・L6・秘密名・未知操作）と L7 IP 検証。"""
+    detail, suppressed = sanitize_audit_detail(action, raw)
+    assert suppressed is expect_suppressed
+    assert expect_sub in detail
+    for leak in ("SEC123", "CANARY", "user:pass", "api_secret_key", "Secret@"):
+        assert leak not in detail
+
+    entry = sanitize_audit_entry({"ts": "2026-12-25T12:00:00", "ip": "127.0.0.1", "action": action, "detail": raw})
+    assert entry["detail_suppressed"] is expect_suppressed
+    assert entry["ip"] == "127.0.0.1"
+    bad_ip = sanitize_audit_entry({"ts": "2026-12-25T12:00:00", "ip": "192.168.1.1<script>, 10.0.0.1", "action": action, "detail": raw})
+    assert bad_ip["ip"] == ""
+
+
+def test_audit_write_read_roundtrip_all_actions(tmp_path: Path, monkeypatch):
+    """M1/L9: 全 24 action を実際の呼び出し書式で _audit → read_audit 往復し、非抑止かつ秘密非漏えいを確認。"""
+    monkeypatch.setattr("wscan.monitor.OUTPUT_BASE", tmp_path)
+    srv = MonitorServer()
+    cases = {
+        "scan_start": ("https://u:pw@ex.test/p?token=SEC_A&ok=1", "token=<redacted>&ok=1"),
+        "scan_abort": ("20261225_120000", "20261225_120000"),
+        "scan_delete": ("20261225_120001", "20261225_120001"),
+        "scans_prune": ("3 件", "3 件"),
+        "workspace_stop": ("20261225_120002", "20261225_120002"),
+        "schedule_add": ("https://u:pw@ex.test/s?token=SEC_B (24.0h)", "token=<redacted> (24.0h)"),
+        "schedule_toggle": ("https://ex.test/s?token=SEC_C enabled=True", "token=<redacted> enabled=True"),
+        "schedule_delete": ("sched_01", "sched_01"),
+        "upload": ("rules_v1.txt", "rules_v1.txt"),
+        "settings_update": ("webhook_set=True enabled=True", "webhook_set=True enabled=True"),
+        "retention_update": ("days=30 scans=50 bytes=1000 ws_q=256 hist=1000", "days=30"),
+        "oob_settings_update": ("host=imap.example.test password_set=True", "host=imap.example.test password_set=True"),
+        "oob_settings_delete": ("cleared=true", "cleared=true"),
+        "oob_settings_test": ("host=imap.example.test ok=True", "host=imap.example.test ok=True"),
+        "mfa_email_settings_update": ("password_set=True", "password_set=True"),
+        "mfa_email_settings_delete": ("cleared=true", "cleared=true"),
+        "mfa_email_settings_test": ("ok=True", "ok=True"),
+        "server_settings_update": ("keys=ws_queue_limit", "keys=ws_queue_limit"),
+        "server_settings_delete": ("keys=ws_queue_limit", "keys=ws_queue_limit"),
+        "llm_connection_test": ("provider=ollama destination=http://127.0.0.1:11434/api/tags allowed=True reason=local", "provider=ollama"),
+        "llm_models_fetch": ("provider=ollama destination=http://127.0.0.1:11434/api/tags allowed=True reason=local", "provider=ollama"),
+        "context_chat_create": ("conv_1 scan=20261225_120000", "conv_1 scan=20261225_120000"),
+        "context_chat_turn": ("conv_1 status=completed items=2", "conv_1 status=completed items=2"),
+        "context_chat_delete": ("conv_1", "conv_1"),
+    }
+    assert set(cases) == AUDIT_DETAIL_ACTIONS
+    for act, (raw_detail, _) in cases.items():
+        srv._audit(act, "127.0.0.1", raw_detail)
+    # password=生の秘密 は引き続き必ず伏せることも確認
+    srv._audit("scan_start", "127.0.0.1", "https://ex.test/login?password=REAL_SECRET_PW")
+    rows = {r["action"]: r for r in srv.read_audit(50) if "login" not in r["detail"]}
+    for act, (_, expected_sub) in cases.items():
+        assert rows[act]["detail_suppressed"] is False, (act, rows[act])
+        assert expected_sub in rows[act]["detail"], (act, rows[act])
+    raw_file = (tmp_path / "management_audit.jsonl").read_text(encoding="utf-8")
+    for leak in ("SEC_A", "SEC_B", "SEC_C", "REAL_SECRET_PW"):
+        assert leak not in raw_file
+
+
+def test_all_monitor_audit_actions_are_registered_in_allowlist():
+    """コード内の全 MonitorServer._audit 呼び出し action が AUDIT_DETAIL_ACTIONS に含まれることを AST で固定する。"""
+    found_actions: set[str] = set()
+    for py_path in sorted((ROOT / "wscan").glob("*.py")):
+        if py_path.name == "exploration_workers.py":
+            continue  # ExplorationWorkerPool._audit は別クラス（management_audit.jsonl ではない）
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "_audit":
+                if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                    found_actions.add(node.args[0].value)
+                elif py_path.name == "server_settings_api.py":
+                    # store(request, ..., action, keys) 経由の定数アクションを抽出
+                    for sub in ast.walk(tree):
+                        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id == "store":
+                            if len(sub.args) >= 3 and isinstance(sub.args[2], ast.Constant) and isinstance(sub.args[2].value, str):
+                                found_actions.add(sub.args[2].value)
+                else:
+                    pytest.fail(f"Non-literal _audit action in {py_path.name}:{node.lineno}")
+
+    assert found_actions, "No _audit calls found"
+    missing = found_actions - AUDIT_DETAIL_ACTIONS
+    assert not missing, f"_audit actions missing from AUDIT_DETAIL_ACTIONS: {sorted(missing)}"
+
+
+def test_audit_api_enforces_auth_boundary_and_redacts_legacy_file(tmp_path: Path, monkeypatch):
+    """認証トークン設定時は 401 を返し、認証済みでも旧保存ファイルの秘密を出さない。"""
+    monkeypatch.setattr("wscan.monitor.OUTPUT_BASE", tmp_path)
+    (tmp_path / "management_audit.jsonl").write_text(
+        "\n".join(json.dumps(x) for x in [
+            {"ts": "2026-12-25T10:00:00", "ip": "127.0.0.1", "action": "scan_start", "detail": "https://user:pass"},
+            {"ts": "2026-12-25T10:01:00", "ip": "127.0.0.1", "action": "scan_start", "detail": "https://u:pw@ex.test/?token=OLD_SECRET"},
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    client = TestClient(MonitorServer(auth_token="tok-audit-check").app)
+    assert client.get("/api/v1/audit").status_code == 401
+
+    res = client.get("/api/v1/audit", headers={"Authorization": "Bearer tok-audit-check"})
+    assert res.status_code == 200
+    rows = res.json()["audit"]
+    assert len(rows) == 2
+    assert rows[0]["detail_suppressed"] is False and "token=<redacted>" in rows[0]["detail"]
+    assert rows[1]["detail_suppressed"] is True and rows[1]["detail"] == AUDIT_DETAIL_HIDDEN
+    assert "OLD_SECRET" not in res.text and "user:pass" not in res.text
+
+
+def _seed_scan(
+    base_dir: Path,
+    scan_id: str,
+    traffic_count: int = 0,
+    *,
+    findings=None,
+    visited_urls=None,
+    target: str = "http://127.0.0.1:8000",
+    write_config: bool = False,
+) -> Path:
+    d = base_dir / scan_id
+    d.mkdir(parents=True, exist_ok=True)
+    ev: dict[str, object] = {"status": "done", "target": target, "findings": findings or []}
+    if visited_urls is not None:
+        ev["visited_urls"] = list(visited_urls)
+    (d / "evidence.json").write_text(json.dumps(ev), encoding="utf-8")
+    if write_config:
+        (d / "scan_config.json").write_text(json.dumps({"config": {"url": target}}), encoding="utf-8")
+    if traffic_count:
+        _seed_traffic_file(d / "http_requests.jsonl", traffic_count)
+    return d
+
+
+def _wait_held(page, held: list) -> None:
+    for _ in range(50):
+        if held:
+            return
+        page.wait_for_timeout(20)
+    assert held, "Expected traffic route to be intercepted"
+
+
+def _release_held(held: list) -> None:
+    try:
+        held[0].continue_()
+    except Exception:
+        pass
+
+
+# ── 3. Headless E2E（1000/10000件到達・検索・追記・切替競合・差分・監査・Findings同期） ──
+
+@pytest.mark.parametrize("count", [1000, 10000])
+def test_e2e_traffic_large_scale_reach_last_search_and_dom_cap(ui_harness: UIHarness, count: int):
+    """1,000 件と 10,000 件で末尾要求への到達・全件検索・応答時間・DOM 行数上限（<=100）を検証する。"""
+    require_browser()
+    scan_id = f"scan_large_{count}"
+    _seed_scan(ui_harness.output_dir, scan_id, count)
+    last_id, last_marker = f"req_{count - 1:05d}", f"findme_{count - 1:05d}"
+
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1440])
+    try:
+        t0 = time.perf_counter()
+        page.goto(f"{ui_harness.server_url}/app#/traffic?scan={scan_id}", wait_until="domcontentloaded")
+        page.locator(".traffic-row").first.wait_for(state="visible")
+        assert time.perf_counter() - t0 < 8.0 and page.locator(".traffic-row").count() <= 100
+        badge = page.locator(".traffic-count-badge").inner_text()
+        assert f"{count:,}" in badge and "1〜100" in badge
+
+        t1 = time.perf_counter()
+        page.locator('button[data-page-action="last"]').click()
+        page.locator(f'tr[data-entry-id="{last_id}"]').wait_for(state="visible")
+        assert time.perf_counter() - t1 < 5.0 and page.locator(".traffic-row").count() <= 100
+        assert f"{count:,}" in page.locator(".traffic-count-badge").inner_text()
+
+        t2 = time.perf_counter()
+        page.locator(".traffic-search-input").fill(last_marker)
+        page.locator(".traffic-search-input").press("Enter")
+        page.wait_for_function(f"() => document.querySelectorAll('.traffic-row').length === 1 && !!document.querySelector('tr[data-entry-id=\"{last_id}\"]')")
+        assert time.perf_counter() - t2 < 5.0 and "256 字" in page.locator(".traffic-count-badge").inner_text()
+
+        page.locator(".traffic-search-input").fill(SECRET_QUERY)
+        page.locator(".traffic-search-input").press("Enter")
+        page.wait_for_function("() => document.querySelectorAll('.traffic-row').length === 0")
+        assert SECRET_QUERY not in page.locator("#trafficSurface").inner_text()
+        ui_harness.assert_no_errors(page)
+    finally:
+        page.close()
+
+
+def test_e2e_traffic_live_append_race_and_url_state(ui_harness: UIHarness):
+    """M4/L1/L2/L3: 追記重複なし・入力時進行中要求無効化・hash/入力/不正entry処理。"""
+    require_browser()
+    _seed_scan(ui_harness.output_dir, "scan_a_slow", 1000, target="http://127.0.0.1/scan_a_slow")
+    _seed_scan(ui_harness.output_dir, "scan_b_fast", 3, target="http://127.0.0.1/scan_b_fast")
+
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1440])
+    try:
+        # L2: 許可文字外 entry は 400 利用不可にせず一覧を表示
+        page.goto(f"{ui_harness.server_url}/app#/traffic?scan=scan_b_fast&entry=obs%2F1", wait_until="domcontentloaded")
+        page.wait_for_function("() => document.querySelectorAll('.traffic-row').length === 3")
+        assert page.locator(".traffic-unavailable-box").count() == 0
+
+        # L1/L3/低3: 不在 entry=nope 同期・ページ移動 hash 更新・空入力維持・不正ページ番号 -3 丸め戻し
+        page.goto(f"{ui_harness.server_url}/app#/traffic?scan=scan_a_slow&entry=nope", wait_until="domcontentloaded")
+        page.locator('tr[data-entry-id="req_00000"]').wait_for(state="visible")
+        assert "entry=req_00000" in page.evaluate("() => location.hash")
+        page.locator('button[data-page-action="next"]').click()
+        page.locator('tr[data-entry-id="req_00100"]').wait_for(state="visible")
+        assert "entry=req_00100" in page.evaluate("() => location.hash")
+        # 低3: 空欄のまま「移動」しても 1 ページ目へ飛ばず現在ページ（2）を維持
+        page.locator(".traffic-page-input").fill("")
+        page.locator('button[data-page-action="jump"]').click()
+        assert page.locator(".traffic-page-input").input_value() == "2"
+        assert page.locator('tr[data-entry-id="req_00100"]').is_visible()
+        page.locator(".traffic-page-input").fill("-3")
+        page.locator('button[data-page-action="jump"]').click()
+        page.locator('tr[data-entry-id="req_00000"]').wait_for(state="visible")
+        assert page.locator(".traffic-page-input").input_value() == "1"
+
+        # 実行中追記: 1000 -> 1025 件で重複・欠落なし
+        _seed_traffic_file(ui_harness.output_dir / "scan_a_slow" / "http_requests.jsonl", 25, start=1000, append=True)
+        page.locator('button[data-page-action="last"]').click()
+        page.locator('tr[data-entry-id="req_00999"]').wait_for(state="visible")
+        page.locator('button[data-page-action="next"]').click()
+        page.locator('tr[data-entry-id="req_01024"]').wait_for(state="visible")
+        row_ids = page.locator(".traffic-row").evaluate_all("els => els.map(e => e.dataset.entryId)")
+        assert len(row_ids) == 25 and len(set(row_ids)) == 25 and row_ids[0] == "req_01000" and row_ids[-1] == "req_01024"
+
+        # M4/低1: 最終ページ→「前へ」応答待ちに検索欄へ入力→古い応答で上書きされず、フォーカスも入力欄に留まり打鍵が失われない
+        held_prev: list = []
+        hold_prev = lambda r: held_prev.append(r) if ("offset=900" in r.request.url and "q=" not in r.request.url and not held_prev) else r.continue_()
+        page.route("**/api/v1/scans/*/traffic*", hold_prev)
+        page.locator('button[data-page-action="prev"]').click()
+        _wait_held(page, held_prev)
+        search_box = page.locator(".traffic-search-input")
+        search_box.focus()
+        search_box.press_sequentially("/items/")
+        _release_held(held_prev)
+        search_box.press_sequentially("5")
+        page.wait_for_function("() => document.querySelectorAll('.traffic-row').length === 100")
+        assert search_box.input_value() == "/items/5"
+        assert search_box.evaluate("el => el === document.activeElement"), "Focus must stay in search input after canceling page navigation"
+        assert "1〜100 件を表示" in page.locator(".traffic-count-badge").inner_text()
+        page.unroute("**/api/v1/scans/*/traffic*", hold_prev)
+        ui_harness.assert_no_errors(page)
+    finally:
+        page.close()
+
+
+def test_e2e_traffic_scan_switch_stale_response_guard(ui_harness: UIHarness):
+    """M6: route を保存してすぐ戻り、別スキャンへ切替えた後に遅い応答を流しても混入しない。"""
+    require_browser()
+    _seed_scan(ui_harness.output_dir, "scan_a_slow", 20, target="http://127.0.0.1/scan_a_slow")
+    _seed_scan(ui_harness.output_dir, "scan_b_fast", 3, target="http://127.0.0.1/scan_b_fast")
+
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1440])
+    try:
+        page.goto(f"{ui_harness.server_url}/app#/traffic?scan=scan_a_slow", wait_until="domcontentloaded")
+        page.wait_for_function("() => document.querySelectorAll('.traffic-row').length === 20")
+        held_a: list = []
+        hold_a = lambda r: held_a.append(r) if ("scan_a_slow" in r.request.url and not held_a) else r.continue_()
+        page.route("**/api/v1/scans/*/traffic*", hold_a)
+        page.locator(".traffic-refresh-btn").click()
+        _wait_held(page, held_a)
+        page.locator(".traffic-scan-select").select_option("scan_b_fast")
+        page.wait_for_function("() => document.querySelectorAll('.traffic-row').length === 3")
+        _release_held(held_a)
+        page.wait_for_timeout(250)
+        assert page.locator(".traffic-row").count() == 3 and "全 3 件" in page.locator(".traffic-count-badge").inner_text()
+        page.unroute("**/api/v1/scans/*/traffic*", hold_a)
+        ui_harness.assert_no_errors(page)
+    finally:
+        page.close()
+
+
+def test_e2e_findings_beyond_500_crosslink_and_filter_sync(ui_harness: UIHarness):
+    """500 件超ログへの遷移・M3 query 違い明示・L5/低5 長大 URL 照合・絞り込み同期を検証する。"""
+    require_browser()
+    scan_id = "scan_find_sync"
+    findings = [
+        {"id": "f_low_1", "check_type": "xss", "severity": "low", "url": f"http://127.0.0.1:8000/items/949?token={SECRET_QUERY}&item=tag_00949", "field_name": "q", "method": "GET", "verification_state": "reproduced"},
+        {"id": "f_crit_1", "check_type": "sqli", "severity": "critical", "url": "http://127.0.0.1:8000/items/10?item=other_q", "field_name": "id", "method": "POST", "verification_state": "reproduced"},
+        {"id": "f_long_1", "check_type": "sqli", "severity": "high", "url": "http://127.0.0.1:8000/items/10?payload=" + ("A" * 2100), "field_name": "payload", "method": "POST", "verification_state": "reproduced"},
+        {"id": "f_long_path", "check_type": "xss", "severity": "medium", "url": "http://127.0.0.1:8000/" + ("p" * 2100), "field_name": "path", "method": "GET", "verification_state": "reproduced"},
+    ]
+    _seed_scan(ui_harness.output_dir, scan_id, 1000, findings=findings)
+
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1440])
+    try:
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_id}&finding=f_low_1", wait_until="domcontentloaded")
+        traffic_link = page.locator("#findingsDetailContent [data-cross-link='traffic'] a.findings-cross-link")
+        traffic_link.wait_for(state="visible")
+        assert traffic_link.get_attribute("href") == f"#/traffic?scan={scan_id}&entry=req_00949"
+        assert page.locator("#findingsDetailContent [data-cross-link='traffic'] .findings-cross-link-note").count() == 0
+        traffic_link.click()
+        page.locator('tr[data-entry-id="req_00949"].active').wait_for(state="visible")
+
+        for fid in ("f_crit_1", "f_long_1"):
+            page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_id}&finding={fid}", wait_until="domcontentloaded")
+            note = page.locator("#findingsDetailContent [data-cross-link='traffic'] .findings-cross-link-note")
+            note.wait_for(state="visible")
+            assert "URL の query が異なる通信" in note.inner_text()
+
+        # 低5: query を除いても 2,048 字を超える URL は長さ上限の理由を出す
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_id}&finding=f_long_path", wait_until="domcontentloaded")
+        reason = page.locator("#findingsDetailContent [data-cross-link='traffic'] .findings-cross-link-reason")
+        reason.wait_for(state="visible")
+        assert "2,048" in reason.inner_text() and "長すぎる" in reason.inner_text()
+
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_id}&finding=f_low_1", wait_until="domcontentloaded")
+        page.locator("#findingsListContent .findings-list-card.active").wait_for(state="visible")
+        page.locator("#filterSeverity").select_option("critical")
+        banner = page.locator(".findings-filtered-out-banner")
+        banner.wait_for(state="visible")
+        assert "絞り込みの対象外" in banner.inner_text() and page.locator("#findingsListContent .findings-list-card.active").count() == 0
+        h = page.evaluate("() => location.hash")
+        assert "finding=f_low_1" in h and "severity=critical" in h
+        page.locator(".findings-clear-selection-btn").click()
+        page.locator("#findingsDetailEmpty").wait_for(state="visible")
+        assert "finding=" not in page.evaluate("() => location.hash")
+        ui_harness.assert_no_errors(page)
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("param_name", ["q", "key", "session", "sid", "auth", "api-key", "token", "password"])
+def test_e2e_findings_traffic_match_url_exact_vs_base_only_and_secret_safety(ui_harness: UIHarness, param_name: str):
+    """N1: サーバー計算の traffic_match_url で照合し、完全一致に注記が出ず、query 違いのみ注記し、秘密値が漏れない。"""
+    require_browser()
+    scan_id = f"scan_n1_{param_name.replace('-', '_')}"
+    secret_val = f"SECRET_N1_{param_name.upper().replace('-', '_')}_9911"
+    exact_url = f"http://127.0.0.1:8000/search?{param_name}={secret_val}"
+    # 既存 evidence.json 互換: traffic_match_url 未保存でも応答生成時にサーバーが計算する
+    findings = [
+        {"id": "f_exact", "check_type": "xss", "severity": "high", "url": exact_url, "field_name": param_name, "method": "GET", "verification_state": "reproduced"},
+        {"id": "f_base", "check_type": "xss", "severity": "medium", "url": "http://127.0.0.1:8000/search?only_missing=1", "field_name": "only_missing", "method": "GET", "verification_state": "reproduced"},
+    ]
+    d = _seed_scan(ui_harness.output_dir, scan_id, findings=findings)
+    recs = [{"id": "req_exact_00", "method": "GET", "status": 200, "ts": 1700000000.0, "url": exact_url}]
+    for i in range(1, 66):
+        recs.append({"id": f"req_other_{i:02d}", "method": "GET", "status": 200, "ts": 1700000000.0 + i, "url": f"http://127.0.0.1:8000/search?other={i}"})
+    (d / "http_requests.jsonl").write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+
+    is_secret_param = param_name in ("token", "password")
+    seen_req_urls: list[str] = []
+    seen_traffic_resp_texts: list[str] = []
+    seen_findings_payloads: list[dict] = []
+
+    def _on_resp(resp):
+        if f"/api/v1/scans/{scan_id}/traffic" in resp.url:
+            seen_traffic_resp_texts.append(resp.text())
+        elif f"/api/v1/scans/{scan_id}/findings" in resp.url:
+            seen_findings_payloads.append(resp.json())
+
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1440])
+    page.on("request", lambda req: seen_req_urls.append(req.url))
+    page.on("response", _on_resp)
+    try:
+        # 1. 完全一致 1 件 + query 違い 65 件: 完全一致へリンクし、注記が出ない
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_id}&finding=f_exact", wait_until="domcontentloaded")
+        link = page.locator("#findingsDetailContent [data-cross-link='traffic'] a.findings-cross-link")
+        link.wait_for(state="visible")
+        assert link.get_attribute("href") == f"#/traffic?scan={scan_id}&entry=req_exact_00"
+        assert page.locator("#findingsDetailContent [data-cross-link='traffic'] .findings-cross-link-note").count() == 0
+        # リクエスト詳細・クロールグラフボタンも traffic_match_url を使う
+        req_btn = page.locator("#findingsDetailContent a.findings-action-btn[href*='#/traffic']")
+        req_href = req_btn.get_attribute("href") or ""
+        crawl_btn = page.locator("#findingsDetailContent a.findings-action-btn[href*='#/crawl']")
+        crawl_href = crawl_btn.get_attribute("href") or ""
+        if is_secret_param:
+            assert secret_val not in req_href
+            assert secret_val not in crawl_href
+            assert secret_val not in page.locator("#findingsSurface").inner_text()
+            assert all(secret_val not in u for u in seen_req_urls)
+            assert all(secret_val not in body for body in seen_traffic_resp_texts)
+            assert seen_findings_payloads
+            assert all(
+                secret_val not in str(f.get("traffic_match_url") or "")
+                for payload in seen_findings_payloads
+                for f in payload.get("findings", [])
+            )
+        else:
+            assert f"{param_name}%3D{secret_val}" in req_href
+
+        # 2. query 違いしかない Finding: 最新行へリンクし「URL の query が異なる通信」が出る
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_id}&finding=f_base", wait_until="domcontentloaded")
+        link2 = page.locator("#findingsDetailContent [data-cross-link='traffic'] a.findings-cross-link")
+        link2.wait_for(state="visible")
+        assert link2.get_attribute("href") == f"#/traffic?scan={scan_id}&entry=req_other_65"
+        note = page.locator("#findingsDetailContent [data-cross-link='traffic'] .findings-cross-link-note")
+        note.wait_for(state="visible")
+        assert "URL の query が異なる通信" in note.inner_text()
+        ui_harness.assert_no_errors(page)
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize(
+    ("case_id", "raw_url", "field_name", "secret_val"),
+    [
+        ("normal", "http://127.0.0.1:8000/secret-case?q=NORMAL_100", "q", ""),
+        ("token", "http://127.0.0.1:8000/secret-case?token=TOK_SECRET_101", "token", "TOK_SECRET_101"),
+        ("password", "http://127.0.0.1:8000/secret-case?password=PWD_SECRET_202", "password", "PWD_SECRET_202"),
+        ("csrf_q", "http://127.0.0.1:8000/secret-case?csrf_token=CSRF_SECRET_303&q=PAY_303", "q", "CSRF_SECRET_303"),
+        ("userinfo", "http://alice:PW_SECRET_404@127.0.0.1:8000/secret-case?q=PAY_404", "q", "PW_SECRET_404"),
+    ],
+)
+def test_e2e_findings_secret_urls_chat_attach_browser_traffic_count_and_crawl_node(
+    ui_harness: UIHarness, case_id: str, raw_url: str, field_name: str, secret_val: str
+):
+    """通常および秘密値を含む Finding URL で添付・ブラウザ・Traffic/Crawl からの Findings 遷移が正しく動く。"""
+    require_browser()
+    scan_id = f"scan_secret_flow_{case_id}"
+    decoy_url = "http://127.0.0.1:8000/secret-case?decoy=1"
+    # 実製品と同じ id なしの Finding を使う（getFindingId と canonical_finding_id の一致を検証）
+    findings = [
+        {
+            "check_type": "xss",
+            "severity": "high",
+            "url": raw_url,
+            "field_name": field_name,
+            "method": "GET",
+            "payload": "PAY",
+            "evidence_type": "reflected",
+            "evidence": "reflected payload",
+            "verification_state": "reproduced",
+        },
+        {
+            "check_type": "sqli",
+            "severity": "low",
+            "url": "http://127.0.0.1:8000/unrelated-page?z=9",
+            "field_name": "z",
+            "method": "GET",
+            "payload": "1",
+            "evidence_type": "error",
+            "evidence": "sql error",
+            "verification_state": "reproduced",
+        },
+    ]
+    d = _seed_scan(
+        ui_harness.output_dir,
+        scan_id,
+        findings=findings,
+        visited_urls=[decoy_url, raw_url],
+    )
+    recs = [
+        {"id": "req_case_01", "method": "GET", "status": 200, "ts": 1700000010.0, "url": raw_url},
+    ]
+    (d / "http_requests.jsonl").write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+    expected_node_id = generate_node_id("page", raw_url)
+
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1440])
+    try:
+        # 1. Findings で対象を選択
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_id}", wait_until="domcontentloaded")
+        card = page.locator("#findingsListContent .findings-list-card", has_text="XSS").first
+        card.wait_for(state="visible")
+        card.click()
+
+        # 2. 「ブラウザで開く」が元の URL であること
+        open_btn = page.locator("#findingsDetailContent a.findings-action-btn[target='_blank']")
+        open_btn.wait_for(state="visible")
+        assert open_btn.get_attribute("href") == raw_url
+
+        # 3. Crawl への深リンクが正しい node を指すこと（decoy ノードではなく一致ノード）
+        crawl_cross = page.locator("#findingsDetailContent [data-cross-link='crawl'] a.findings-cross-link")
+        crawl_cross.wait_for(state="visible")
+        assert crawl_cross.get_attribute("href") == f"#/crawl?scan={scan_id}&node={expected_node_id}"
+        crawl_action = page.locator("#findingsDetailContent a.findings-action-btn[href*='#/crawl']")
+        if secret_val:
+            assert secret_val not in (crawl_action.get_attribute("href") or "")
+
+        # 4. チャットへの添付が解決すること（missing にならない）
+        attach_btn = page.locator("#findingsDetailContent .ctx-attach-btn")
+        attach_btn.wait_for(state="visible")
+        with page.expect_response(
+            lambda r: "/api/v1/context-chat/conversations/" in r.url and r.url.endswith("/context") and r.request.method == "PUT"
+        ) as resp_info:
+            attach_btn.click()
+        attach_resp = resp_info.value
+        assert attach_resp.status == 200
+        resolved = attach_resp.json()["resolved_context"]
+        finding_items = [it for it in resolved["items"] if it["kind"] == "finding"]
+        assert len(finding_items) == 1
+        assert finding_items[0]["missing"] is False
+        assert finding_items[0]["freshness"] != "missing"
+        ev_id = finding_items[0]["evidence_id"]
+        assert ev_id.startswith("ev:finding:")
+        chip = page.locator(".ctx-chat-chip", has_text=ev_id)
+        chip.wait_for(state="visible")
+        assert "ctx-chip-missing" not in (chip.get_attribute("class") or "")
+        page.locator("#ctxChatCloseBtn").click()
+        page.locator("#contextChatPanel").wait_for(state="hidden")
+
+        # 5. Traffic の行の「Findings (1 件)」を実際に押し、自分の Finding が一覧に出ること
+        page.goto(f"{ui_harness.server_url}/app#/traffic?scan={scan_id}&entry=req_case_01", wait_until="domcontentloaded")
+        page.locator('tr[data-entry-id="req_case_01"].active').wait_for(state="visible")
+        findings_link = page.locator("#trafficSurface a.traffic-cross-link:has-text('Findings')")
+        findings_link.wait_for(state="visible")
+        page.wait_for_function(
+            "() => [...document.querySelectorAll('#trafficSurface a.traffic-cross-link')]"
+            ".some((a) => (a.textContent || '').includes('Findings (1 件)'))"
+        )
+        assert "Findings (1 件)" in findings_link.inner_text()
+        with page.expect_response(lambda r: f"/api/v1/scans/{scan_id}/findings" in r.url and r.status == 200):
+            findings_link.click()
+        page.wait_for_function(
+            "() => location.hash.startsWith('#/findings') && location.hash.includes('url=')"
+            " && !document.getElementById('findingsSurface')?.hidden"
+            " && !!document.querySelector('#findingsListContent .findings-list-card, #findingsListContent .findings-empty-state')"
+        )
+        cards_after_traffic = page.locator("#findingsListContent .findings-list-card")
+        assert cards_after_traffic.count() == 1
+        assert "XSS" in cards_after_traffic.first.inner_text()
+
+        # 6. Crawl の node から Findings へ移る場合も自分の Finding が一覧に出ること（token / password / csrf）
+        if case_id in ("token", "password", "csrf_q"):
+            page.goto(f"{ui_harness.server_url}/app#/crawl?scan={scan_id}&node={expected_node_id}", wait_until="domcontentloaded")
+            crawl_to_findings = page.locator("a.crawl-findings-deep-link")
+            crawl_to_findings.wait_for(state="visible")
+            with page.expect_response(lambda r: f"/api/v1/scans/{scan_id}/findings" in r.url and r.status == 200):
+                crawl_to_findings.click()
+            page.wait_for_function(
+                "() => location.hash.startsWith('#/findings') && location.hash.includes('url=')"
+                " && !document.getElementById('findingsSurface')?.hidden"
+                " && !!document.querySelector('#findingsListContent .findings-list-card, #findingsListContent .findings-empty-state')"
+            )
+            cards_after_crawl = page.locator("#findingsListContent .findings-list-card")
+            assert cards_after_crawl.count() == 1
+            assert "XSS" in cards_after_crawl.first.inner_text()
+
+        # filterFindings の空 URL・traffic_match_url なし・URL末尾+空白+field名検索の挙動を併せて確認
+        if case_id == "normal":
+            edge = page.evaluate("""() => {
+                const fm = window.VulixFindingsModule;
+                const emptyRes = fm.filterFindings([{ check_type: 'xss', url: '' }], { url: 'http://127.0.0.1:8000/a' });
+                const noMatchRes = fm.filterFindings([{ check_type: 'xss', url: 'http://127.0.0.1:8000/other' }], { url: 'http://127.0.0.1:8000/a' });
+                const urlFieldWithout = fm.filterFindings([{ check_type: 'xss', url: 'http://127.0.0.1:8000/a', field_name: 'q' }], { search: '/a q' });
+                const urlFieldWith = fm.filterFindings([{ check_type: 'xss', url: 'http://127.0.0.1:8000/a?token=raw_1', traffic_match_url: 'http://127.0.0.1:8000/a?token=<redacted>', field_name: 'q' }], { search: 'token=raw_1 q' });
+                return {
+                    emptyLen: emptyRes.length,
+                    noMatchLen: noMatchRes.length,
+                    urlFieldWithoutLen: urlFieldWithout.length,
+                    urlFieldWithLen: urlFieldWith.length,
+                };
+            }""")
+            assert edge == {"emptyLen": 1, "noMatchLen": 0, "urlFieldWithoutLen": 1, "urlFieldWithLen": 1}
+        ui_harness.assert_no_errors(page)
+    finally:
+        page.close()
+
+
+def test_e2e_history_diff_dialog_and_audit_safe_details(ui_harness: UIHarness):
+    """履歴差分ダイアログ（showModal・Tab/Shift+Tab閉じ込め・Escape復帰・0件・404）と監査詳細・401表示。"""
+    require_browser()
+    _seed_scan(ui_harness.output_dir, "20261225_100000", write_config=True)
+    _seed_scan(ui_harness.output_dir, "20261225_110000", write_config=True)
+    (ui_harness.output_dir / "management_audit.jsonl").write_text(
+        "\n".join(json.dumps(x) for x in [
+            {"ts": "2026-12-25T10:00:00", "ip": "127.0.0.1", "action": "scan_start", "detail": "https://u:pw@example.test/?token=CANARY_AUDIT"},
+            {"ts": "2026-12-25T10:01:00", "ip": "127.0.0.1", "action": "scan_start", "detail": "https://user:pass"},
+            {"ts": "2026-12-25T10:02:00", "ip": "127.0.0.1", "action": "scan_start", "detail": "https://example.test/" + "a" * 280},
+            {"ts": "2026-12-25T10:03:00", "ip": "127.0.0.1", "action": "unknown_op", "detail": "secret=CANARY_UNKNOWN"},
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1440])
+    try:
+        page.goto(f"{ui_harness.server_url}/app#/history", wait_until="domcontentloaded")
+        diff_btns = page.locator("#summarySurface button:has-text('差分')")
+        diff_btns.first.wait_for(state="visible")
+        diff_btns.nth(0).click()
+        dlg = page.locator("dialog.diff-dialog[open]")
+        dlg.wait_for(state="visible")
+        page.locator(".diff-dialog-empty").wait_for(state="visible")
+        assert "差分はありません" in dlg.inner_text()
+        for key in ("Tab", "Tab", "Tab", "Shift+Tab", "Shift+Tab"):
+            page.keyboard.press(key)
+            assert page.evaluate("() => !!document.activeElement?.closest('dialog.diff-dialog')"), f"Focus escaped on {key}"
+        page.keyboard.press("Escape")
+        dlg.wait_for(state="hidden")
+        assert page.evaluate("() => document.activeElement?.textContent === '差分'")
+
+        diff_btns.nth(1).click()
+        dlg.wait_for(state="visible")
+        err = dlg.locator('[role="alert"]')
+        err.wait_for(state="visible")
+        assert "見つかりません" in err.inner_text()
+        dlg.locator(".ui-dialog-header button").click()
+        dlg.wait_for(state="hidden")
+
+        page.goto(f"{ui_harness.server_url}/app#/audit", wait_until="domcontentloaded")
+        page.locator("#summarySurface tbody tr").first.wait_for(state="visible")
+        audit_text = page.locator("#summarySurface").inner_text()
+        assert "https://<redacted>@example.test/?token=<redacted>" in audit_text and AUDIT_DETAIL_HIDDEN in audit_text
+        for leak in ("CANARY_AUDIT", "CANARY_UNKNOWN", "user:pass"):
+            assert leak not in audit_text
+
+        page.route("**/api/v1/audit", lambda r: r.fulfill(status=401, content_type="application/json", body='{"error":"auth"}'))
+        page.locator("#summarySurface button:has-text('更新')").click()
+        auth_alert = page.locator("#summarySurface [role='alert']")
+        auth_alert.wait_for(state="visible")
+        assert "401" in auth_alert.inner_text()
+        page.unroute("**/api/v1/audit")
+        unexpected = [e for e in ui_harness.get_errors(page) if "status of 404" not in e and "status of 401" not in e]
+        assert not unexpected, f"Unexpected page errors: {unexpected}"
+    finally:
+        page.close()

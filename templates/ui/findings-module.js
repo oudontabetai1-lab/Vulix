@@ -278,10 +278,15 @@
 
       // URL filter
       if (urlFilter) {
-        const fUrl = String(f.url || '').toLowerCase();
-        const normFUrl = fUrl.replace(/\/$/, '');
         const normFilter = urlFilter.replace(/\/$/, '');
-        if (normFUrl !== normFilter && !fUrl.includes(urlFilter) && !urlFilter.includes(normFUrl)) {
+        const matchesUrlCandidate = function (raw) {
+          const fUrl = String(raw || '').toLowerCase();
+          const normFUrl = fUrl.replace(/\/$/, '');
+          return normFUrl === normFilter || fUrl.includes(urlFilter) || urlFilter.includes(normFUrl);
+        };
+        const hasMatchUrl = typeof f.traffic_match_url === 'string' && f.traffic_match_url.trim() !== '';
+        const matched = matchesUrlCandidate(f.url) || (hasMatchUrl && matchesUrlCandidate(f.traffic_match_url));
+        if (!matched) {
           return false;
         }
       }
@@ -293,7 +298,8 @@
           (f.url || '') + ' ' +
           (f.field_name || '') + ' ' +
           (f.payload || '') + ' ' +
-          (f.evidence || '')
+          (f.evidence || '') + ' ' +
+          (f.traffic_match_url || '')
         ).toLowerCase();
         if (!target.includes(searchFilter)) return false;
       }
@@ -390,7 +396,11 @@
     if (typeof findingOrUrl === 'string') {
       targetUrl = findingOrUrl.trim();
     } else if (findingOrUrl && typeof findingOrUrl === 'object') {
-      if (findingOrUrl.url) targetUrl = String(findingOrUrl.url).trim();
+      if (typeof findingOrUrl.traffic_match_url === 'string' && findingOrUrl.traffic_match_url.trim()) {
+        targetUrl = findingOrUrl.traffic_match_url.trim();
+      } else if (findingOrUrl.url) {
+        targetUrl = String(findingOrUrl.url).trim();
+      }
       if (!targetNodeId && findingOrUrl.nodeId) targetNodeId = String(findingOrUrl.nodeId).trim();
       if (!targetNodeId && findingOrUrl.node_id) targetNodeId = String(findingOrUrl.node_id).trim();
     }
@@ -415,15 +425,22 @@
     const params = new URLSearchParams();
     if (scanId) params.set('scan', String(scanId).trim());
 
-    let targetUrl = '';
+    let matchUrl = '';
+    let rawUrl = '';
     if (typeof findingOrUrl === 'string') {
-      targetUrl = findingOrUrl.trim();
+      rawUrl = findingOrUrl.trim();
     } else if (findingOrUrl && typeof findingOrUrl === 'object') {
-      if (findingOrUrl.url) targetUrl = String(findingOrUrl.url).trim();
+      if (typeof findingOrUrl.traffic_match_url === 'string' && findingOrUrl.traffic_match_url.trim()) {
+        matchUrl = findingOrUrl.traffic_match_url.trim();
+      } else if (findingOrUrl.url) {
+        rawUrl = String(findingOrUrl.url).trim();
+      }
     }
 
-    if (targetUrl) {
-      params.set('url', redactDisplayUrl(targetUrl));
+    if (matchUrl) {
+      params.set('url', matchUrl);
+    } else if (rawUrl) {
+      params.set('url', redactDisplayUrl(rawUrl));
     }
 
     const qs = params.toString();
@@ -431,9 +448,9 @@
     return hash;
   }
 
-  // URL の比較用正規化（fragment・末尾 / を除き小文字化）。query は別段で比較する。
+  // URL の比較用正規化（伏せ字 userinfo・fragment・末尾 / を除き小文字化）。query は別段で比較する。
   function normalizeLinkUrl(value) {
-    return String(value || '').trim().replace(/#.*$/, '').replace(/\/+$/, '').toLowerCase();
+    return String(value || '').trim().replace(/^(https?:\/\/)(?:<redacted>|__redacted__)@/i, '$1').replace(/#.*$/, '').replace(/\/+$/, '').toLowerCase();
   }
   function stripQuery(value) {
     return value.replace(/\?.*$/, '').replace(/\/+$/, '');
@@ -469,6 +486,12 @@
     const layout = workspaceLayout();
     const scanId = data.scanId ? String(data.scanId) : '';
     const url = normalizeLinkUrl(finding && finding.url);
+    // サーバーが traffic_reader / crawl_graph と同じ規則で作った traffic_match_url を優先して照合する。
+    const matchUrl = normalizeLinkUrl(
+      (finding && typeof finding.traffic_match_url === 'string' && finding.traffic_match_url.trim())
+        ? finding.traffic_match_url
+        : (finding && finding.url)
+    );
     const method = finding && finding.method ? String(finding.method).toUpperCase() : '';
     const common = !layout ? '深リンクの部品を読み込めませんでした'
       : !scanId ? 'スキャン ID がないため移動先を特定できません'
@@ -488,7 +511,7 @@
     if (crawlWait) {
       crawl = { href: null, reason: crawlWait };
     } else {
-      const node = matchByUrl(data.crawl.nodes || [], url, (list) => list[0]);
+      const node = matchByUrl(data.crawl.nodes || [], matchUrl, (list) => list[0]);
       if (!node) crawl = { href: null, reason: 'この URL は Crawl グラフにありません' };
       else if (!layout.validId(String(node.id || ''))) crawl = { href: null, reason: 'Crawl ノード ID が深リンクの規則に合いません' };
       else crawl = link({ view: 'crawl', scanId, nodeId: String(node.id) }, 'Crawl への深リンクを作れません');
@@ -498,9 +521,10 @@
     const trafficWait = common || pending(data.traffic, '通信履歴');
     if (trafficWait) {
       traffic = { href: null, reason: trafficWait };
+    } else if (data.traffic.tooLong) {
+      traffic = { href: null, reason: 'URL が長すぎるため通信履歴を照合できません（上限 2,048 文字）' };
     } else {
-      // 同じ URL が複数あれば、method が合う最新の行を選ぶ。
-      const entry = matchByUrl(data.traffic.entries || [], url, (list) => {
+      const entry = matchByUrl(data.traffic.entries || [], matchUrl, (list) => {
         const sameMethod = method ? list.filter((e) => String(e.method || '').toUpperCase() === method) : [];
         const pool = sameMethod.length ? sameMethod : list;
         return pool[pool.length - 1];
@@ -513,6 +537,15 @@
         traffic = { href: null, reason: '通信履歴の ID が深リンクの規則に合いません' };
       } else {
         traffic = link({ view: 'traffic', scanId, trafficId: String(entry.id) }, 'Traffic への深リンクを作れません');
+        if (traffic.href) {
+          const hasServerKind = typeof data.traffic.urlMatchKind === 'string' && data.traffic.urlMatchKind !== '';
+          const queryDiffers = hasServerKind
+            ? Boolean(data.traffic.queryStripped || data.traffic.urlMatchKind === 'base_only')
+            : Boolean(data.traffic.queryStripped || normalizeLinkUrl(entry.url) !== matchUrl);
+          if (queryDiffers) {
+            traffic.note = 'URL の query が異なる通信';
+          }
+        }
       }
     }
     return { crawl, traffic };
@@ -557,7 +590,7 @@
 
     if (hasRequestDetailCapability) {
       if (scanId && url) {
-        reqDetailHref = buildTrafficLink(scanId, url);
+        reqDetailHref = buildTrafficLink(scanId, finding);
       }
     } else {
       if (hasTrafficCap && (!scanId || !url)) {
@@ -572,7 +605,7 @@
         id: 'crawl_graph',
         label: 'クロールグラフで表示',
         enabled: Boolean(scanId && url),
-        href: scanId && url ? buildCrawlLink(scanId, url) : null,
+        href: scanId && url ? buildCrawlLink(scanId, finding) : null,
         reason: scanId && url ? null : 'スキャンIDまたはURLがありません',
       },
       {
@@ -910,33 +943,100 @@
     let checkCatalogLang = 'ja';
     // 表示中の証跡ブロック（viewer manifest の到着時にここだけ描き直す）
     let shownEvidence = null;
-    // Finding→Crawl ノード / Traffic 行の解決用。スキャンごとに 1 回だけ取得する。
-    let crossData = { scanId: null, crawl: null, traffic: null };
-    let crossLoad = null;
+    // Finding→Crawl ノード / Traffic 行の解決用（Crawl はスキャン単位、Traffic は Finding URL 単位で全件検索）。
+    let crossCrawl = { scanId: null, data: null, promise: null };
+    let crossTrafficCache = new Map();
+    let findingsLoadSeq = 0;
+    let shouldSyncInitialHash = false;
 
-    function loadCrossData(scanId) {
-      if (crossData.scanId === scanId && crossLoad) return crossLoad;
+    function loadCrawlCrossData(scanId) {
+      if (crossCrawl.scanId === scanId && crossCrawl.promise) return crossCrawl.promise;
       const id = encodeURIComponent(scanId);
-      crossData = { scanId, crawl: { state: 'loading' }, traffic: { state: 'loading' } };
-      const mine = crossData;
-      const fetchOne = (path, read) => scope.get(path).then(
-        (res) => (res && res.ok && res.data ? read(res.data) : { state: 'error' }),
+      const mine = { scanId, data: { state: 'loading' }, promise: null };
+      crossCrawl = mine;
+      mine.promise = scope.get(`/api/v1/scans/${id}/crawl-graph`).then(
+        (res) => (res && res.ok && res.data ? { state: 'ok', nodes: Array.isArray(res.data.nodes) ? res.data.nodes : [] } : { state: 'error' }),
         () => ({ state: 'error' }),
-      );
-      crossLoad = Promise.all([
-        fetchOne(`/api/v1/scans/${id}/crawl-graph`, (d) => ({ state: 'ok', nodes: Array.isArray(d.nodes) ? d.nodes : [] })),
-        fetchOne(`/api/v1/scans/${id}/traffic?limit=500`, (d) => (d.available === false
-          ? { state: 'error' }
-          : { state: 'ok', entries: Array.isArray(d.entries) ? d.entries : [], truncated: Boolean(d.truncated) })),
-      ]).then(([crawl, traffic]) => {
-        if (crossData === mine) Object.assign(crossData, { crawl, traffic });
+      ).then((crawl) => {
+        if (crossCrawl === mine) mine.data = crawl;
+        return crawl;
       });
-      return crossLoad;
+      return mine.promise;
+    }
+
+    function trafficCacheKey(scanId, finding) {
+      const matchSrc = (finding && typeof finding.traffic_match_url === 'string' && finding.traffic_match_url.trim())
+        ? finding.traffic_match_url
+        : (finding && finding.url);
+      return `${scanId}|${normalizeLinkUrl(matchSrc)}|${finding && finding.method ? String(finding.method).toUpperCase() : ''}`;
+    }
+
+    function loadTrafficCrossData(scanId, finding) {
+      const key = trafficCacheKey(scanId, finding);
+      const cached = crossTrafficCache.get(key);
+      if (cached) return cached.promise;
+      const id = encodeURIComponent(scanId);
+      // サーバーが traffic_reader と同じ規則で作った traffic_match_url をそのまま使う（画面側伏せ字とずらさない）
+      const rawTargetUrl = (finding && typeof finding.traffic_match_url === 'string' && finding.traffic_match_url.trim())
+        ? finding.traffic_match_url.trim()
+        : (redactDisplayUrl(finding && finding.url ? String(finding.url) : '') || String((finding && finding.url) || ''));
+      // 2048 字を超える URL（長い payload 等）は query を除いたベース URL で問い合わせる
+      const queryStripped = rawTargetUrl.length > 2048;
+      const targetUrl = queryStripped ? stripQuery(rawTargetUrl) : rawTargetUrl;
+      const method = finding && finding.method ? String(finding.method).toUpperCase() : '';
+      const entry = { data: { state: 'loading' }, promise: null };
+      crossTrafficCache.set(key, entry);
+
+      if (!targetUrl || targetUrl.length > 2048) {
+        entry.data = { state: 'ok', entries: [], truncated: false, queryStripped, tooLong: targetUrl.length > 2048 };
+        entry.promise = Promise.resolve(entry.data);
+        return entry.promise;
+      }
+
+      const queryOne = (withMethod) => {
+        const params = new URLSearchParams();
+        params.set('url', targetUrl);
+        params.set('url_match', 'crosslink');
+        params.set('order', 'desc');
+        params.set('limit', '50');
+        if (withMethod && method) params.set('method', method);
+        return scope.get(`/api/v1/scans/${id}/traffic?${params.toString()}`).then(
+          (res) => {
+            if (!res || !res.ok || !res.data || res.data.available === false) return { state: 'error' };
+            const rows = Array.isArray(res.data.entries) ? res.data.entries.slice().reverse() : [];
+            return {
+              state: 'ok',
+              entries: rows,
+              truncated: Boolean(res.data.truncated),
+              urlMatchKind: res.data.url_match_kind || null,
+              queryStripped,
+            };
+          },
+          () => ({ state: 'error' }),
+        );
+      };
+
+      entry.promise = queryOne(Boolean(method)).then((res) => {
+        if (method && res.state === 'ok' && res.entries.length === 0) {
+          return queryOne(false);
+        }
+        return res;
+      }).then((traffic) => {
+        entry.data = traffic;
+        return traffic;
+      });
+      return entry.promise;
     }
 
     // 移動先が無いときはリンクにせず、理由の文だけを出す。
     function fillCrossLinks(section, finding) {
-      const links = resolveFindingCrossLinks(finding, crossData.scanId === currentScanId ? crossData : { scanId: currentScanId });
+      const tEntry = currentScanId ? crossTrafficCache.get(trafficCacheKey(currentScanId, finding)) : null;
+      const data = {
+        scanId: currentScanId,
+        crawl: crossCrawl.scanId === currentScanId ? crossCrawl.data : null,
+        traffic: tEntry ? tEntry.data : null,
+      };
+      const links = resolveFindingCrossLinks(finding, data);
       const list = document.createElement('ul');
       list.className = 'findings-cross-links-list';
       for (const [key, label] of [['crawl', 'Crawl ノード'], ['traffic', '通信履歴 (Traffic)']]) {
@@ -952,6 +1052,12 @@
           a.href = links[key].href;
           a.textContent = `${label}を開く →`;
           item.appendChild(a);
+          if (links[key].note) {
+            const note = document.createElement('span');
+            note.className = 'findings-cross-link-note';
+            note.textContent = `（${links[key].note}）`;
+            item.appendChild(note);
+          }
         } else {
           const reason = document.createElement('span');
           reason.className = 'findings-cross-link-reason';
@@ -970,8 +1076,14 @@
       section.setAttribute('aria-live', 'polite');
       fillCrossLinks(section, finding);
       if (currentScanId && finding && finding.url) {
-        loadCrossData(currentScanId).then(() => {
-          if (section.isConnected && selectedFinding === finding) fillCrossLinks(section, finding);
+        const scanIdForReq = currentScanId;
+        Promise.all([
+          loadCrawlCrossData(scanIdForReq),
+          loadTrafficCrossData(scanIdForReq, finding),
+        ]).then(() => {
+          if (section.isConnected && selectedFinding === finding && currentScanId === scanIdForReq) {
+            fillCrossLinks(section, finding);
+          }
         });
       }
       return section;
@@ -1052,6 +1164,33 @@
       }
     }
 
+    function syncFindingsHash() {
+      if (!global.location || typeof global.location.hash !== 'string' || !currentScanId) return;
+      const f = getFilters();
+      if (activeUrlFilter && f.search === activeUrlFilter) {
+        f.search = '';
+      }
+      const nextHash = buildFindingHash(currentScanId, selectedFindingId, f);
+      if (global.location.hash !== nextHash) {
+        if (global.history && global.history.replaceState) {
+          global.history.replaceState(null, '', nextHash);
+        } else {
+          global.location.hash = nextHash;
+        }
+      }
+    }
+
+    function clearSelection() {
+      selectedFinding = null;
+      selectedFindingId = null;
+      dom.listContent.querySelectorAll('.findings-list-card').forEach(function (c) {
+        c.classList.remove('active');
+        c.removeAttribute('aria-selected');
+      });
+      renderDetail(null);
+      syncFindingsHash();
+    }
+
     function resetFiltersAndSelect(targetFindingId) {
       dom.sevSelect.value = 'all';
       dom.typeSelect.value = 'all';
@@ -1063,18 +1202,7 @@
 
       selectedFindingId = targetFindingId;
       selectedFinding = findFindingById(allFindings, targetFindingId);
-
-      const currentFilters = getFilters();
-      if (global.location && typeof global.location.hash === 'string') {
-        const nextHash = buildFindingHash(currentScanId, targetFindingId, currentFilters);
-        if (global.location.hash !== nextHash) {
-          if (global.history && global.history.replaceState) {
-            global.history.replaceState(null, '', nextHash);
-          } else {
-            global.location.hash = nextHash;
-          }
-        }
-      }
+      syncFindingsHash();
 
       renderList();
       if (selectedFinding) {
@@ -1119,6 +1247,7 @@
       }
 
       if (!finding) {
+        dom.detailPane.dataset.filteredOut = 'false';
         dom.detailEmpty.hidden = false;
         dom.detailContent.hidden = true;
         return;
@@ -1129,25 +1258,37 @@
 
       renderOpts = renderOpts || {};
       const isFilteredOut = Boolean(renderOpts.isFilteredOut);
+      dom.detailPane.dataset.filteredOut = isFilteredOut ? 'true' : 'false';
 
       if (isFilteredOut) {
         const banner = document.createElement('div');
         banner.className = 'findings-filtered-out-banner';
         banner.setAttribute('role', 'status');
+        banner.dataset.filteredOut = 'true';
 
         const bannerText = document.createElement('span');
         bannerText.className = 'findings-filtered-out-text';
-        bannerText.textContent = '現在表示中の検出結果は現在のフィルタ条件により一覧から除外されています。';
+        bannerText.textContent = '絞り込みの対象外: 現在表示中の検出結果は現在のフィルタ条件により一覧から除外されています。';
+
+        const actionsWrap = document.createElement('div');
+        actionsWrap.className = 'findings-filtered-out-actions';
 
         const resetBtn = document.createElement('button');
         resetBtn.type = 'button';
         resetBtn.className = 'history-btn findings-reset-filter-btn';
         resetBtn.textContent = 'フィルタを解除して一覧に表示';
         resetBtn.addEventListener('click', function () {
-          resetFiltersAndSelect(selectedFindingId || (finding && getFindingId(finding)));
+          resetFiltersAndSelect(selectedFindingId || (finding && getFindingId(finding, allFindings.indexOf(finding))));
         });
 
-        banner.append(bannerText, resetBtn);
+        const clearBtn = document.createElement('button');
+        clearBtn.type = 'button';
+        clearBtn.className = 'history-btn findings-clear-selection-btn';
+        clearBtn.textContent = '選択を解除';
+        clearBtn.addEventListener('click', clearSelection);
+
+        actionsWrap.append(resetBtn, clearBtn);
+        banner.append(bannerText, actionsWrap);
         dom.detailContent.appendChild(banner);
       }
 
@@ -1388,7 +1529,10 @@
           ? 'このスキャンで検出された脆弱性はありません (0 件)。0 件は、全対象を検査したことや安全を保証しません。'
           : `検出は 0 件です（スキャン状態: ${label}）。検査が完了していないため、未検査の対象が残っている可能性があります。`;
         dom.listContent.appendChild(empty);
+        selectedFinding = null;
+        selectedFindingId = null;
         renderDetail(null);
+        syncFindingsHash();
         return;
       }
 
@@ -1402,9 +1546,13 @@
         if (selectedFindingId) {
           const foundAnywhere = findFindingById(allFindings, selectedFindingId);
           if (foundAnywhere) {
+            selectedFinding = foundAnywhere;
             renderDetail(foundAnywhere, null, { isFilteredOut: true });
-            return;
+          } else {
+            selectedFinding = null;
+            renderDetail(null, selectedFindingId);
           }
+          return;
         }
         renderDetail(null);
         return;
@@ -1414,8 +1562,9 @@
       let renderedCount = 0;
       let sentinelEl = null;
 
-      function createFindingCard(f, idx) {
-        const fid = getFindingId(f, idx);
+      function createFindingCard(f) {
+        const canonicalIdx = allFindings.indexOf(f);
+        const fid = getFindingId(f, canonicalIdx >= 0 ? canonicalIdx : 0);
         const card = document.createElement('div');
         card.className = 'findings-list-card';
         card.setAttribute('role', 'button');
@@ -1423,7 +1572,7 @@
         card.dataset.findingId = fid;
 
         const isCurrent = (selectedFindingId && fid === selectedFindingId) ||
-          (selectedFinding && (f === selectedFinding || fid === getFindingId(selectedFinding)));
+          (selectedFinding && (f === selectedFinding || fid === getFindingId(selectedFinding, allFindings.indexOf(selectedFinding))));
 
         if (isCurrent) {
           card.classList.add('active');
@@ -1501,7 +1650,7 @@
         function selectThis() {
           selectedFinding = f;
           selectedFindingId = fid;
-          renderDetail(f);
+          renderDetail(f, null, { isFilteredOut: false });
 
           dom.listContent.querySelectorAll('.findings-list-card').forEach(function (c) {
             c.classList.remove('active');
@@ -1509,18 +1658,7 @@
           });
           card.classList.add('active');
           card.setAttribute('aria-selected', 'true');
-
-          // Update deep link hash without full re-mount
-          if (global.location && typeof global.location.hash === 'string') {
-            const nextHash = buildFindingHash(currentScanId, fid, getFilters());
-            if (global.location.hash !== nextHash) {
-              if (global.history && global.history.replaceState) {
-                global.history.replaceState(null, '', nextHash);
-              } else {
-                global.location.hash = nextHash;
-              }
-            }
-          }
+          syncFindingsHash();
         }
 
         card.addEventListener('click', selectThis);
@@ -1566,7 +1704,7 @@
         const frag = document.createDocumentFragment();
         const target = Math.min(filtered.length, renderedCount + count);
         for (let i = renderedCount; i < target; i++) {
-          const card = createFindingCard(filtered[i], i);
+          const card = createFindingCard(filtered[i]);
           frag.appendChild(card);
         }
         renderedCount = target;
@@ -1577,7 +1715,7 @@
       // Initial chunk: if selected finding is within filtered, ensure initial render includes it
       let initialCount = CHUNK_SIZE;
       if (selectedFindingId) {
-        const selIdx = filtered.findIndex((f, idx) => getFindingId(f, idx) === selectedFindingId);
+        const selIdx = filtered.findIndex((f) => getFindingId(f, allFindings.indexOf(f)) === selectedFindingId);
         if (selIdx >= 0) {
           initialCount = Math.max(CHUNK_SIZE, selIdx + 1);
         }
@@ -1608,25 +1746,16 @@
 
       if (!stillSelected) {
         if (selectedFindingId) {
-          // Check if selectedFindingId exists anywhere in allFindings
           const foundAnywhere = findFindingById(allFindings, selectedFindingId);
           if (foundAnywhere) {
-            // Selected finding exists in full dataset but filtered out
+            selectedFinding = foundAnywhere;
             renderDetail(foundAnywhere, null, { isFilteredOut: true });
           } else {
-            // Stale or unknown ID
+            selectedFinding = null;
             renderDetail(null, selectedFindingId);
           }
-        } else if (filtered.length > 0) {
-          // Default select first filtered item
-          selectedFinding = filtered[0];
-          selectedFindingId = getFindingId(filtered[0], 0);
-          const firstCard = dom.listContent.querySelector('.findings-list-card');
-          if (firstCard) {
-            firstCard.classList.add('active');
-            firstCard.setAttribute('aria-selected', 'true');
-          }
-          renderDetail(selectedFinding);
+        } else {
+          renderDetail(null);
         }
       } else if (selectedFinding) {
         renderDetail(selectedFinding, null, { isFilteredOut: false });
@@ -1635,7 +1764,9 @@
 
     async function loadFindingsForScan(scanId, targetFindingId) {
       if (!scanId) return;
+      const mySeq = ++findingsLoadSeq;
       currentScanId = scanId;
+      crossTrafficCache = new Map();
       findingsUnavailable = false;
       dom.listStatus.hidden = false;
       dom.listStatus.className = 'ui-status loading';
@@ -1645,6 +1776,7 @@
 
       try {
         const res = await scope.get(`/api/v1/scans/${encodeURIComponent(scanId)}/findings`);
+        if (mySeq !== findingsLoadSeq || scanId !== currentScanId) return;
         dom.listStatus.hidden = true;
 
         // データ欠落（evidence.json 無し等・API は 404/500 で findings_available:false を返す）と
@@ -1663,6 +1795,8 @@
           allFindings = [];
           backendMeta = null;
           findingsUnavailable = true;
+          selectedFinding = null;
+          selectedFindingId = null;
           updateTypeFilterOptions([]);
           renderList();
           renderDetail(null);
@@ -1678,21 +1812,27 @@
           selectedFindingId = targetFindingId;
           selectedFinding = findFindingById(allFindings, targetFindingId);
           if (!selectedFinding) {
-            // Stale / unknown ID
             renderList();
             renderDetail(null, targetFindingId);
             return;
           }
-        } else if (allFindings.length > 0) {
-          selectedFinding = allFindings[0];
-          selectedFindingId = getFindingId(allFindings[0], 0);
         } else {
-          selectedFinding = null;
-          selectedFindingId = null;
+          const initialFiltered = filterFindings(allFindings, getFilters());
+          if (initialFiltered.length > 0) {
+            selectedFinding = initialFiltered[0];
+            selectedFindingId = getFindingId(initialFiltered[0], allFindings.indexOf(initialFiltered[0]));
+          } else {
+            selectedFinding = null;
+            selectedFindingId = null;
+          }
         }
 
         renderList();
+        if (shouldSyncInitialHash) {
+          syncFindingsHash();
+        }
       } catch (err) {
+        if (mySeq !== findingsLoadSeq) return;
         dom.listStatus.hidden = false;
         dom.listStatus.className = 'ui-status error';
         dom.listStatus.textContent = '検出結果エンドポイントとの通信に失敗しました。';
@@ -1703,6 +1843,9 @@
 
     async function initScansAndLoad(route) {
       startEvidenceViewerLoad();
+      shouldSyncInitialHash = Boolean(
+        route && (route.scanId || route.findingId || route.url || route.search || route.severity || route.checkType || route.verification || route.provenance)
+      );
       const targetScanId = route && route.scanId ? route.scanId : null;
       const targetFindingId = route && route.findingId ? route.findingId : null;
       const targetUrl = route && route.url ? route.url : null;
@@ -1809,16 +1952,7 @@
 
     function onFilterChange() {
       renderList();
-      if (global.location && typeof global.location.hash === 'string') {
-        const nextHash = buildFindingHash(currentScanId, selectedFindingId, getFilters());
-        if (global.location.hash !== nextHash) {
-          if (global.history && global.history.replaceState) {
-            global.history.replaceState(null, '', nextHash);
-          } else {
-            global.location.hash = nextHash;
-          }
-        }
-      }
+      syncFindingsHash();
     }
 
     // Attach event listeners

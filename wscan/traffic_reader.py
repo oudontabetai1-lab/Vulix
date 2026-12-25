@@ -14,6 +14,7 @@ INVARIANTS:
 """
 from __future__ import annotations
 
+import collections
 from . import output_masks
 import datetime
 import json
@@ -33,6 +34,19 @@ SCHEMA_VERSION: str = "1.0.0"
 MAX_PREVIEW_LENGTH: int = 256
 DEFAULT_PAGE_LIMIT: int = 100
 MAX_PAGE_LIMIT: int = 500
+MAX_PAGE_OFFSET: int = 1_000_000
+MAX_SEARCH_LENGTH: int = 256
+MAX_URL_FILTER_LENGTH: int = 2048
+MAX_ENTRY_ID_LENGTH: int = 256
+
+_VALID_INPUT_KINDS = frozenset({
+    "query", "form", "json", "xml", "multipart", "cookie", "header", "graphql",
+})
+_RE_METHOD_FILTER = re.compile(r"^[A-Za-z]{1,16}$")
+_RE_STATUS_FILTER = re.compile(r"^(?:all|[1-5]xx|[1-5][0-9]{2})$", re.IGNORECASE)
+_RE_SOURCE_FILTER = re.compile(r"^[a-z0-9_-]{1,32}$", re.IGNORECASE)
+_RE_TYPE_FILTER = re.compile(r"^[a-z0-9/+._-]{1,64}$", re.IGNORECASE)
+_RE_ENTRY_ID_FILTER = re.compile(r"^[A-Za-z0-9._:-]{1,256}$")
 
 _RE_ACTION_ID = re.compile(r"act_[0-9a-f]{32}")
 
@@ -57,8 +71,122 @@ def _mask_sensitive_headers(headers: Any) -> dict[str, str]:
         if is_sensitive_header(key_str):
             sanitized[key_str] = url_scope.REDACTED
         else:
-            sanitized[key_str] = url_scope.redact_kv_values(val_str)
+            sanitized[key_str] = output_masks.mask(url_scope.redact_kv_values(val_str))
     return sanitized
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _norm_link_url(value: str) -> str:
+    """crosslink 比較用の URL 正規化（伏せ字 userinfo・fragment・末尾 / を除いて小文字化）。"""
+    text = re.sub(r"^(https?://)(?:<redacted>|__redacted__)@", r"\1", str(value or "").strip(), flags=re.IGNORECASE)
+    return re.sub(r"/+$", "", re.sub(r"#.*$", "", text)).lower()
+
+
+def _strip_query_url(value: str) -> str:
+    """crosslink 比較用のクエリ除外ベース URL。"""
+    return re.sub(r"/+$", "", re.sub(r"\?.*$", "", value))
+
+
+def _empty_traffic_response(scan_id: str, reason: str, offset: int, limit: int) -> dict[str, Any]:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "available": False,
+        "reason": reason,
+        "scan_id": scan_id,
+        "entries": [],
+        "counts": {
+            "total": 0,
+            "methods": {},
+            "statuses": {},
+            "sources": {},
+            "input_points": {k: 0 for k in _VALID_INPUT_KINDS},
+        },
+        "total": 0,
+        "matched_total": 0,
+        "filtered": False,
+        "server_filtered": True,
+        "resolved_entry_index": None,
+        "offset": offset,
+        "limit": limit,
+        "truncated": False,
+    }
+
+
+def validate_traffic_query(
+    *,
+    method: Optional[str] = None,
+    status: Optional[str] = None,
+    source: Optional[str] = None,
+    input_type: Optional[str] = None,
+    q: Optional[str] = None,
+    url_filter: Optional[str] = None,
+    url_match: Optional[str] = None,
+    entry_id: Optional[str] = None,
+    order: Optional[str] = None,
+    offset: int = 0,
+) -> tuple[dict[str, Any], Optional[str]]:
+    """新規の検索・フィルタ・順序パラメータを境界で検証する（純粋関数）。
+
+    offset / limit 自体は既存契約どおり範囲内へ丸めるが、order=desc は新しい方から
+    limit 件のみの取得に限定するため offset >= 1 を 400 で拒否する。
+    """
+    out: dict[str, Any] = {
+        "method": None, "status": None, "source": None, "input_type": None,
+        "q": None, "url_filter": None, "url_match": "contains",
+        "entry_id": None, "order": "asc",
+    }
+    for key, raw, pattern, label in (
+        ("method", method, _RE_METHOD_FILTER, "method"),
+        ("status", status, _RE_STATUS_FILTER, "status"),
+        ("source", source, _RE_SOURCE_FILTER, "source"),
+        ("input_type", input_type, _RE_TYPE_FILTER, "type"),
+    ):
+        if raw is not None:
+            val = str(raw).strip()
+            if val and val.lower() != "all":
+                if _has_control_chars(val) or not pattern.fullmatch(val):
+                    return {}, f"{label} パラメータが不正です"
+                out[key] = val.lower()
+
+    for key, raw, max_len, label in (
+        ("q", q, MAX_SEARCH_LENGTH, "検索語"),
+        ("url_filter", url_filter, MAX_URL_FILTER_LENGTH, "url パラメータ"),
+    ):
+        if raw is not None:
+            val = str(raw).strip()
+            if val:
+                if _has_control_chars(val):
+                    return {}, f"{label}に制御文字は指定できません"
+                if len(val) > max_len:
+                    return {}, f"{label}は {max_len} 文字以内で指定してください"
+                out[key] = val
+
+    if url_match is not None and str(url_match).strip():
+        um = str(url_match).strip().lower()
+        if um not in ("contains", "crosslink"):
+            return {}, "url_match は contains または crosslink を指定してください"
+        out["url_match"] = um
+
+    if entry_id is not None:
+        eid = str(entry_id).strip()
+        if eid:
+            if len(eid) > MAX_ENTRY_ID_LENGTH or ".." in eid or not _RE_ENTRY_ID_FILTER.fullmatch(eid):
+                return {}, "entry_id パラメータが不正です"
+            out["entry_id"] = eid
+
+    if order is not None and str(order).strip():
+        ord_val = str(order).strip().lower()
+        if ord_val not in ("asc", "desc"):
+            return {}, "order は asc または desc を指定してください"
+        out["order"] = ord_val
+
+    if out["order"] == "desc" and int(offset) >= 1:
+        return {}, "order=desc では offset=0 のみ指定できます"
+
+    return out, None
 
 
 def _detect_query_input_points(url: str) -> tuple[bool, int]:
@@ -245,13 +373,34 @@ def _make_preview(text: Any, max_len: int = MAX_PREVIEW_LENGTH) -> Optional[str]
     return redacted
 
 
+def traffic_match_url(raw_url: Any) -> str:
+    """Traffic 行の URL と同じ規則・同じ順（url_scope.redact_url → output_masks.mask）で照合用 URL を作る。"""
+    text = str(raw_url or "").strip()
+    if not text:
+        return ""
+    return output_masks.mask(url_scope.redact_url(text))
+
+
+def attach_traffic_match_urls(findings: Iterable[Any]) -> list[Any]:
+    """findings 応答の各項目へ照合用 URL（traffic_match_url）を非破壊で付与する。"""
+    out: list[Any] = []
+    for item in findings:
+        if isinstance(item, Mapping):
+            copied = dict(item)
+            copied["traffic_match_url"] = traffic_match_url(item.get("url"))
+            out.append(copied)
+        else:
+            out.append(item)
+    return out
+
+
 def project_traffic_entry(raw_record: dict[str, Any], index: int = 0) -> dict[str, Any]:
     """Project a raw JSONL log record into a safe, bounded, redacted traffic entry.
 
     Pure function: no external dependencies or I/O.
     """
     raw_url = str(raw_record.get("url") or "")
-    redacted_url = url_scope.redact_url(raw_url)
+    redacted_url = traffic_match_url(raw_url)
 
     method = str(raw_record.get("method") or "GET").upper()
 
@@ -542,17 +691,140 @@ def _summarize_traffic_record(raw_record: dict[str, Any]) -> tuple[str, str, str
     return method, status_key, source, c_state, ip_kinds
 
 
+def _matches_facet_filters(
+    method_str: str,
+    status_key: str,
+    source_str: str,
+    ip_kinds: Mapping[str, bool],
+    raw_record: Mapping[str, Any],
+    *,
+    method_f: Optional[str],
+    status_f: Optional[str],
+    source_f: Optional[str],
+    type_f: Optional[str],
+) -> bool:
+    """非機密のメタデータ項目だけで先に絞り込む（純粋関数）。"""
+    if method_f and method_str.lower() != method_f:
+        return False
+
+    if status_f:
+        try:
+            st_num: Optional[int] = int(status_key)
+        except (ValueError, TypeError):
+            st_num = None
+        if status_f == "2xx":
+            if st_num is None or not (200 <= st_num < 300):
+                return False
+        elif status_f == "3xx":
+            if st_num is None or not (300 <= st_num < 400):
+                return False
+        elif status_f == "4xx":
+            if st_num is None or not (400 <= st_num < 500):
+                return False
+        elif status_f == "5xx":
+            if st_num is None or st_num < 500:
+                return False
+        elif status_f.endswith("xx") and len(status_f) == 3 and status_f[0].isdigit():
+            lo = int(status_f[0]) * 100
+            if st_num is None or not (lo <= st_num < lo + 100):
+                return False
+        else:
+            if st_num is None or st_num != int(status_f):
+                return False
+
+    if source_f and source_str.lower() != source_f:
+        return False
+
+    if type_f:
+        if type_f in _VALID_INPUT_KINDS:
+            if not ip_kinds.get(type_f):
+                return False
+        else:
+            req_ct = ""
+            resp_ct = ""
+            for hdrs, is_req in (
+                (raw_record.get("request_headers") or raw_record.get("headers") or {}, True),
+                (raw_record.get("response_headers") or {}, False),
+            ):
+                if isinstance(hdrs, Mapping):
+                    for hk, hv in hdrs.items():
+                        if str(hk).lower() == "content-type" and hv:
+                            safe_ct = output_masks.mask(url_scope.redact_kv_values(str(hv))).lower()
+                            if is_req:
+                                req_ct = safe_ct
+                            else:
+                                resp_ct = safe_ct
+                            break
+            if type_f not in req_ct and type_f not in resp_ct:
+                return False
+
+    return True
+
+
+def _match_redacted_text_kind(
+    entry: Mapping[str, Any],
+    *,
+    q_lower: Optional[str],
+    url_f_lower: Optional[str],
+    url_norm_target: Optional[str],
+    url_base_target: Optional[str],
+    url_match: str,
+) -> Optional[str]:
+    """伏せ字・切詰め後の表示フィールドのみに対して URL・文字列検索を行う（純粋関数）。
+
+    生 URL や生ボディは一切参照せず、伏せ字前の値への一致を件数からも推測させない。
+    一致種別（``"exact"`` / ``"base_only"``）または不一致 ``None`` を返す。
+    """
+    shown_url = str(entry.get("url") or "")
+    match_kind = "exact"
+    if url_f_lower:
+        if url_match == "crosslink":
+            norm_entry = _norm_link_url(shown_url)
+            if norm_entry == url_norm_target:
+                match_kind = "exact"
+            elif _strip_query_url(norm_entry) == url_base_target:
+                match_kind = "base_only"
+            else:
+                return None
+        else:
+            if url_f_lower not in shown_url.lower():
+                return None
+
+    if q_lower:
+        if (
+            q_lower not in shown_url.lower()
+            and q_lower not in str(entry.get("method") or "").lower()
+            and q_lower not in str(entry.get("post_data_preview") or "").lower()
+            and q_lower not in str(entry.get("response_preview") or "").lower()
+        ):
+            return None
+
+    return match_kind
+
+
 def parse_traffic_records(
     lines_or_records: Iterable[str | dict[str, Any]],
     *,
     offset: int = 0,
     limit: Optional[int] = None,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    method: Optional[str] = None,
+    status: Optional[str] = None,
+    source: Optional[str] = None,
+    input_type: Optional[str] = None,
+    q: Optional[str] = None,
+    url_filter: Optional[str] = None,
+    url_match: str = "contains",
+    entry_id: Optional[str] = None,
+    order: str = "asc",
+    return_meta: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, Any]] | tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
     """Parse multiple JSONL lines or record dicts into safe projected entries and summary counts.
 
-    Pure function: returns (projected_entries, summary_counts).
-    When ``limit`` is provided, only entries inside ``[offset, offset + limit)`` are
-    projected and retained in memory while summary counts still cover the full stream.
+    Pure function: returns (projected_entries, summary_counts) or, when return_meta=True,
+    (projected_entries, summary_counts, meta).
+    When ``limit`` is provided, only entries inside the target page are projected/retained
+    in memory while summary counts still cover the full stream.
+    Text/URL filters run strictly against redacted projected fields only.
     Corrupt or empty lines are skipped gracefully.
     """
     entries: list[dict[str, Any]] = []
@@ -571,10 +843,45 @@ def parse_traffic_records(
         "graphql": 0,
     }
 
-    safe_offset = max(0, int(offset))
-    window_end = (safe_offset + max(0, int(limit))) if limit is not None else None
+    safe_offset = max(0, min(MAX_PAGE_OFFSET, int(offset)))
+    safe_limit = max(0, int(limit)) if limit is not None else None
+    window_end = (safe_offset + safe_limit) if safe_limit is not None else None
+
+    method_f = method.lower() if method else None
+    status_f = status.lower() if status else None
+    source_f = source.lower() if source else None
+    type_f = input_type.lower() if input_type else None
+    q_lower = q.lower() if q else None
+    url_f_lower = url_filter.lower() if url_filter else None
+    url_norm_target = _norm_link_url(url_filter) if (url_filter and url_match == "crosslink") else None
+    url_base_target = _strip_query_url(url_norm_target) if url_norm_target else None
+    need_redacted_match = bool(q_lower or url_f_lower)
+    has_filter = bool(method_f or status_f or source_f or type_f or need_redacted_match)
+    use_desc = order == "desc" and not entry_id
+    use_crosslink_tiers = bool(url_f_lower and url_match == "crosslink")
+
+    # entry_id 指定時は単一パスで該当ページだけを保持（メモリ O(limit)）
+    resolved_entry_index: Optional[int] = None
+    resolved_page_offset: Optional[int] = None
+    entry_page_buf: list[dict[str, Any]] = []
+    fallback_page_buf: list[dict[str, Any]] = []
+    # order=desc は offset=0 の新しい方から limit 件のみ（deque(maxlen=limit) で有界）
+    desc_buf: Optional[collections.deque[dict[str, Any]]] = (
+        collections.deque(maxlen=safe_limit) if use_desc else None
+    )
+    # crosslink は 1 回の走査で完全一致と query 違いを別バッファへ積む（完全一致があればそれだけを返す）
+    base_entries: list[dict[str, Any]] = []
+    base_entry_page_buf: list[dict[str, Any]] = []
+    base_resolved_entry_index: Optional[int] = None
+    base_resolved_page_offset: Optional[int] = None
+    base_desc_buf: Optional[collections.deque[dict[str, Any]]] = (
+        collections.deque(maxlen=safe_limit) if (use_crosslink_tiers and use_desc) else None
+    )
+    base_matched_total = 0
 
     index = 0
+    matched_total = 0
+
     for item in lines_or_records:
         rec: Optional[dict[str, Any]] = None
         if isinstance(item, dict):
@@ -593,20 +900,113 @@ def parse_traffic_records(
         if not rec:
             continue
 
-        in_window = window_end is None or (safe_offset <= index < window_end)
-        if in_window:
-            entry = project_traffic_entry(rec, index=index)
-            entries.append(entry)
-            m = entry["method"]
-            s = str(entry["status"]) if entry["status"] is not None else "unknown"
-            src = entry["source"]
-            c_state = str((entry.get("capture_status") or {}).get("state") or "unknown")
-            ip_kinds = entry["input_point_kinds"]
+        # フィルタなし・昇順・entry_id なしの最速パス（既存挙動と同一）
+        if not has_filter and not entry_id and not use_desc:
+            in_window = window_end is None or (safe_offset <= index < window_end)
+            if in_window:
+                entry = project_traffic_entry(rec, index=index)
+                entries.append(entry)
+                m = entry["method"]
+                s = str(entry["status"]) if entry["status"] is not None else "unknown"
+                src = entry["source"]
+                c_state = str((entry.get("capture_status") or {}).get("state") or "unknown")
+                ip_kinds = entry["input_point_kinds"]
+            else:
+                m, s, src, c_state, ip_kinds = _summarize_traffic_record(rec)
+            index += 1
+            matched_total = index
         else:
             m, s, src, c_state, ip_kinds = _summarize_traffic_record(rec)
-        index += 1
+            projected_entry: Optional[dict[str, Any]] = None
+            is_match = _matches_facet_filters(
+                m, s, src, ip_kinds, rec,
+                method_f=method_f, status_f=status_f, source_f=source_f, type_f=type_f,
+            )
+            match_kind: Optional[str] = "exact" if is_match else None
+            if is_match and need_redacted_match:
+                projected_entry = project_traffic_entry(rec, index=index)
+                match_kind = _match_redacted_text_kind(
+                    projected_entry,
+                    q_lower=q_lower,
+                    url_f_lower=url_f_lower,
+                    url_norm_target=url_norm_target,
+                    url_base_target=url_base_target,
+                    url_match=url_match,
+                )
+                is_match = match_kind is not None
 
-        # Aggregate counts
+            if is_match and use_crosslink_tiers and match_kind == "base_only":
+                b_idx = base_matched_total
+                base_matched_total += 1
+                if matched_total == 0:
+                    if entry_id:
+                        page_sz = safe_limit if (safe_limit and safe_limit > 0) else DEFAULT_PAGE_LIMIT
+                        rec_id = (
+                            projected_entry["id"]
+                            if projected_entry is not None
+                            else str(rec.get("id") or f"traffic_{index}")
+                        )
+                        cur_entry = projected_entry if projected_entry is not None else project_traffic_entry(rec, index=index)
+                        if base_resolved_entry_index is None:
+                            if b_idx % page_sz == 0:
+                                base_entry_page_buf = []
+                            base_entry_page_buf.append(cur_entry)
+                            if window_end is None or (safe_offset <= b_idx < window_end):
+                                base_entries.append(cur_entry)
+                            if rec_id == entry_id:
+                                base_resolved_entry_index = b_idx
+                                base_resolved_page_offset = (b_idx // page_sz) * page_sz
+                        else:
+                            assert base_resolved_page_offset is not None
+                            if b_idx < base_resolved_page_offset + page_sz:
+                                base_entry_page_buf.append(cur_entry)
+                    elif use_desc:
+                        assert base_desc_buf is not None
+                        cur_entry = projected_entry if projected_entry is not None else project_traffic_entry(rec, index=index)
+                        base_desc_buf.append(cur_entry)
+                    elif window_end is None or (safe_offset <= b_idx < window_end):
+                        base_entries.append(
+                            projected_entry if projected_entry is not None else project_traffic_entry(rec, index=index)
+                        )
+            elif is_match:
+                match_idx = matched_total
+                matched_total += 1
+                if entry_id:
+                    page_sz = safe_limit if (safe_limit and safe_limit > 0) else DEFAULT_PAGE_LIMIT
+                    rec_id = (
+                        projected_entry["id"]
+                        if projected_entry is not None
+                        else str(rec.get("id") or f"traffic_{index}")
+                    )
+                    if resolved_entry_index is None:
+                        if match_idx % page_sz == 0:
+                            entry_page_buf = []
+                        cur_entry = projected_entry if projected_entry is not None else project_traffic_entry(rec, index=index)
+                        entry_page_buf.append(cur_entry)
+                        if window_end is None or (safe_offset <= match_idx < window_end):
+                            fallback_page_buf.append(cur_entry)
+                        if rec_id == entry_id:
+                            resolved_entry_index = match_idx
+                            resolved_page_offset = (match_idx // page_sz) * page_sz
+                    else:
+                        assert resolved_page_offset is not None
+                        if match_idx < resolved_page_offset + page_sz:
+                            cur_entry = projected_entry if projected_entry is not None else project_traffic_entry(rec, index=index)
+                            entry_page_buf.append(cur_entry)
+                elif use_desc:
+                    assert desc_buf is not None
+                    cur_entry = projected_entry if projected_entry is not None else project_traffic_entry(rec, index=index)
+                    desc_buf.append(cur_entry)
+                else:
+                    in_window = window_end is None or (safe_offset <= match_idx < window_end)
+                    if in_window:
+                        entries.append(
+                            projected_entry if projected_entry is not None else project_traffic_entry(rec, index=index)
+                        )
+
+            index += 1
+
+        # Aggregate counts (always over full stream)
         methods_count[m] = methods_count.get(m, 0) + 1
         statuses_count[s] = statuses_count.get(s, 0) + 1
         sources_count[src] = sources_count.get(src, 0) + 1
@@ -615,6 +1015,31 @@ def parse_traffic_records(
         for kind, val in ip_kinds.items():
             if val and kind in ip_counts:
                 ip_counts[kind] += 1
+
+    url_match_kind: Optional[str] = None
+    effective_offset = 0 if use_desc else safe_offset
+    if use_crosslink_tiers and matched_total == 0 and base_matched_total > 0:
+        matched_total = base_matched_total
+        url_match_kind = "base_only"
+        if entry_id and base_resolved_entry_index is not None and base_resolved_page_offset is not None:
+            entries = base_entry_page_buf
+            effective_offset = base_resolved_page_offset
+            resolved_entry_index = base_resolved_entry_index
+        elif use_desc and base_desc_buf is not None:
+            entries = list(reversed(base_desc_buf))
+        else:
+            entries = base_entries
+    else:
+        if use_crosslink_tiers:
+            url_match_kind = "exact" if matched_total > 0 else "none"
+        if entry_id:
+            if resolved_entry_index is not None and resolved_page_offset is not None:
+                entries = entry_page_buf
+                effective_offset = resolved_page_offset
+            else:
+                entries = fallback_page_buf
+        elif use_desc and desc_buf is not None:
+            entries = list(reversed(desc_buf))
 
     counts = {
         "total": index,
@@ -625,6 +1050,16 @@ def parse_traffic_records(
         "input_points": ip_counts,
     }
 
+    if return_meta:
+        meta = {
+            "matched_total": matched_total,
+            "filtered": has_filter,
+            "server_filtered": True,
+            "effective_offset": effective_offset,
+            "resolved_entry_index": resolved_entry_index,
+            "url_match_kind": url_match_kind,
+        }
+        return entries, counts, meta
     return entries, counts
 
 
@@ -634,80 +1069,70 @@ def read_traffic_log(
     scan_id: str = "",
     offset: int = 0,
     limit: int = DEFAULT_PAGE_LIMIT,
+    method: Optional[str] = None,
+    status: Optional[str] = None,
+    source: Optional[str] = None,
+    input_type: Optional[str] = None,
+    q: Optional[str] = None,
+    url_filter: Optional[str] = None,
+    url_match: str = "contains",
+    entry_id: Optional[str] = None,
+    order: str = "asc",
 ) -> dict[str, Any]:
     """Read and project traffic from a scan's http_requests.jsonl audit log.
 
     Handles absent and unreadable logs with explicit available=False reason.
-    Limits and offsets provide bounded page sizes for 10k+ log lines.
+    Limits and offsets are clamped to safe bounds for 10k+ log lines.
     """
     path = Path(scan_dir)
     target_scan_id = scan_id or path.name
 
-    # Clamp bounds safely
-    safe_offset = max(0, int(offset))
+    # Clamp offset/limit safely (backward-compatible bounds)
+    safe_offset = max(0, min(MAX_PAGE_OFFSET, int(offset)))
     safe_limit = max(1, min(MAX_PAGE_LIMIT, int(limit)))
 
-    empty_counts = {
-        "total": 0,
-        "methods": {},
-        "statuses": {},
-        "sources": {},
-        "input_points": {
-            "query": 0, "form": 0, "json": 0, "xml": 0,
-            "multipart": 0, "cookie": 0, "header": 0, "graphql": 0,
-        },
-    }
+    validated, err = validate_traffic_query(
+        method=method,
+        status=status,
+        source=source,
+        input_type=input_type,
+        q=q,
+        url_filter=url_filter,
+        url_match=url_match,
+        entry_id=entry_id,
+        order=order,
+        offset=offset,
+    )
+    if err is not None:
+        raise ValueError(err)
 
     if not path.exists():
-        return {
-            "schema_version": SCHEMA_VERSION,
-            "available": False,
-            "reason": f"スキャンディレクトリが見つかりません ({path.name})",
-            "scan_id": target_scan_id,
-            "entries": [],
-            "counts": empty_counts,
-            "total": 0,
-            "offset": safe_offset,
-            "limit": safe_limit,
-            "truncated": False,
-        }
+        return _empty_traffic_response(
+            target_scan_id, f"スキャンディレクトリが見つかりません ({path.name})", safe_offset, safe_limit
+        )
 
     log_file = path / "http_requests.jsonl" if path.is_dir() else path
     if not log_file.is_file():
-        return {
-            "schema_version": SCHEMA_VERSION,
-            "available": False,
-            "reason": f"監査ログ (http_requests.jsonl) が存在しません",
-            "scan_id": target_scan_id,
-            "entries": [],
-            "counts": empty_counts,
-            "total": 0,
-            "offset": safe_offset,
-            "limit": safe_limit,
-            "truncated": False,
-        }
+        return _empty_traffic_response(
+            target_scan_id, "監査ログ (http_requests.jsonl) が存在しません", safe_offset, safe_limit
+        )
 
     try:
         # Stream read line by line with replace decoding to avoid choking on partial UTF-8
         with open(log_file, "r", encoding="utf-8", errors="replace") as f:
-            paginated, counts = parse_traffic_records(f, offset=safe_offset, limit=safe_limit)
+            paginated, counts, meta = parse_traffic_records(
+                f, offset=safe_offset, limit=safe_limit, return_meta=True, **validated,
+            )
     except Exception as exc:
         logger.warning("Failed to read traffic log %s: %s", log_file, exc)
-        return {
-            "schema_version": SCHEMA_VERSION,
-            "available": False,
-            "reason": f"監査ログの読み取りに失敗しました: {exc}",
-            "scan_id": target_scan_id,
-            "entries": [],
-            "counts": empty_counts,
-            "total": 0,
-            "offset": safe_offset,
-            "limit": safe_limit,
-            "truncated": False,
-        }
+        return _empty_traffic_response(
+            target_scan_id, f"監査ログの読み取りに失敗しました: {exc}", safe_offset, safe_limit
+        )
 
     total = int(counts.get("total", 0))
-    is_truncated = (safe_offset + len(paginated)) < total
+    matched_total = int(meta["matched_total"])
+    effective_offset = int(meta["effective_offset"])
+    is_truncated = (effective_offset + len(paginated)) < matched_total
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -717,7 +1142,12 @@ def read_traffic_log(
         "entries": paginated,
         "counts": counts,
         "total": total,
-        "offset": safe_offset,
+        "matched_total": matched_total,
+        "filtered": bool(meta["filtered"]),
+        "server_filtered": True,
+        "resolved_entry_index": meta["resolved_entry_index"],
+        "url_match_kind": meta["url_match_kind"],
+        "offset": effective_offset,
         "limit": safe_limit,
         "truncated": is_truncated,
     }

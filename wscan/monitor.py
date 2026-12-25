@@ -39,6 +39,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
 from wscan import output_masks
+from wscan.audit_detail import redact_audit_detail_for_write, sanitize_audit_entry
 from wscan.request_paths import RequestPathError, resolve_request_path, resolve_request_paths
 from wscan.url_scope import (
     apply_url_masks, cross_site_rejection, host_header_allowed, is_local_resource_url,
@@ -2292,13 +2293,14 @@ class MonitorServer:
         async def api_scan_findings():
             """検出結果を JSON で返す (スキャン中も随時取得可)。"""
             from wscan.scanners.base import finding_dict_confirmed
+            from wscan.traffic_reader import attach_traffic_match_urls
             total = len(self.api_findings)
             confirmed = sum(1 for f in self.api_findings if finding_dict_confirmed(f))
             return JSONResponse({
                 "scan_id": self.api_scan_id,
                 "status": self.api_scan_status,
                 "terminal_outcome": self._terminal_outcome(),
-                "findings": self.api_findings,
+                "findings": attach_traffic_match_urls(self.api_findings),
                 "findings_count": total,
                 "total_findings_count": total,
                 "confirmed_findings_count": confirmed,
@@ -2398,36 +2400,61 @@ class MonitorServer:
                 return JSONResponse({"error": "not found"}, status_code=404)
             return await asyncio.to_thread(lambda: JSONResponse(project_dual_graph(data)))
 
+        def _parse_traffic_query(
+            offset: int, limit: int, method: Optional[str], status: Optional[str],
+            source: Optional[str], input_type: Optional[str], q: Optional[str],
+            url: Optional[str], url_match: Optional[str], entry_id: Optional[str],
+            order: Optional[str],
+        ) -> tuple[Optional[dict[str, Any]], Optional[JSONResponse]]:
+            from wscan.traffic_reader import validate_traffic_query
+            validated, err = validate_traffic_query(
+                method=method, status=status, source=source, input_type=input_type,
+                q=q, url_filter=url, url_match=url_match, entry_id=entry_id, order=order,
+                offset=offset,
+            )
+            if err is not None:
+                return None, JSONResponse({"available": False, "error": err, "reason": err}, status_code=400)
+            return {"offset": offset, "limit": limit, **validated}, None
+
         @app.get("/api/v1/scan/traffic")
         async def api_scan_traffic(
-            scan_id: Optional[str] = None,
-            offset: int = 0,
-            limit: int = 100,
+            scan_id: Optional[str] = None, offset: int = 0, limit: int = 100,
+            method: Optional[str] = None, status: Optional[str] = None,
+            source: Optional[str] = None, type: Optional[str] = None,
+            q: Optional[str] = None, url: Optional[str] = None,
+            url_match: Optional[str] = None, entry_id: Optional[str] = None,
+            order: Optional[str] = None,
         ):
             """Return read-only snapshot projection of HTTP traffic for the active or requested scan."""
             from wscan.traffic_reader import read_traffic_log
 
+            read_kwargs, err_resp = _parse_traffic_query(
+                offset, limit, method, status, source, type, q, url, url_match, entry_id, order
+            )
+            if err_resp is not None:
+                return err_resp
+
             target_id = (scan_id or "").strip()
             if target_id:
                 if (target_id == self.current_scan_id or target_id == self.api_scan_id or (self.output_dir and Path(self.output_dir).name == target_id)) and self.output_dir:
-                    return JSONResponse(await asyncio.to_thread(read_traffic_log, self.output_dir, scan_id=target_id, offset=offset, limit=limit))
+                    return JSONResponse(await asyncio.to_thread(read_traffic_log, self.output_dir, scan_id=target_id, **read_kwargs))
                 d = self._scan_dir(target_id)
                 if d is None or not d.is_dir():
-                    res = read_traffic_log(Path("nonexistent_dir"), scan_id=target_id, offset=offset, limit=limit)
+                    res = read_traffic_log(Path("nonexistent_dir"), scan_id=target_id, **read_kwargs)
                     res["reason"] = f"スキャン '{target_id}' が見つかりません"
                     return JSONResponse(res, status_code=404)
-                return JSONResponse(await asyncio.to_thread(read_traffic_log, d, scan_id=target_id, offset=offset, limit=limit))
+                return JSONResponse(await asyncio.to_thread(read_traffic_log, d, scan_id=target_id, **read_kwargs))
 
             # Active scan fallback
             active_id = self.current_scan_id or self.api_scan_id or ""
             if self.output_dir and Path(self.output_dir).is_dir():
-                return JSONResponse(await asyncio.to_thread(read_traffic_log, self.output_dir, scan_id=active_id, offset=offset, limit=limit))
+                return JSONResponse(await asyncio.to_thread(read_traffic_log, self.output_dir, scan_id=active_id, **read_kwargs))
             if active_id:
                 d = self._scan_dir(active_id)
                 if d is not None and d.is_dir():
-                    return JSONResponse(await asyncio.to_thread(read_traffic_log, d, scan_id=active_id, offset=offset, limit=limit))
+                    return JSONResponse(await asyncio.to_thread(read_traffic_log, d, scan_id=active_id, **read_kwargs))
 
-            res = read_traffic_log(Path("nonexistent_dir"), scan_id=active_id, offset=offset, limit=limit)
+            res = read_traffic_log(Path("nonexistent_dir"), scan_id=active_id, **read_kwargs)
             res["reason"] = "アクティブなスキャンまたは対象スキャンが指定されていません"
             return JSONResponse(res, status_code=200)
 
@@ -2850,13 +2877,14 @@ class MonitorServer:
             # 実行中の同一スキャンならメモリ上の最新スナップショットを返す
             if self.scan_in_progress and self.current_scan_id == scan_id:
                 from wscan.scanners.base import finding_dict_confirmed
+                from wscan.traffic_reader import attach_traffic_match_urls
                 total = len(self.api_findings)
                 confirmed = sum(1 for f in self.api_findings if finding_dict_confirmed(f))
                 return JSONResponse({
                     "scan_id": scan_id,
                     "status": self.api_scan_status,
                     "terminal_outcome": self._terminal_outcome(),
-                    "findings": self.api_findings,
+                    "findings": attach_traffic_match_urls(self.api_findings),
                     "findings_count": total,
                     "total_findings_count": total,
                     "confirmed_findings_count": confirmed,
@@ -2907,6 +2935,7 @@ class MonitorServer:
                 }, status_code=404)
 
             from wscan.scanners.base import finding_dict_confirmed
+            from wscan.traffic_reader import attach_traffic_match_urls
             total = len(findings)
             confirmed = sum(1 for f in findings if isinstance(f, dict) and finding_dict_confirmed(f))
             return JSONResponse({
@@ -2921,7 +2950,7 @@ class MonitorServer:
                         )
                     ),
                 ),
-                "findings": findings,
+                "findings": attach_traffic_match_urls(findings),
                 "findings_count": total,
                 "total_findings_count": total,
                 "confirmed_findings_count": confirmed,
@@ -3111,23 +3140,32 @@ class MonitorServer:
 
         @app.get("/api/v1/scans/{scan_id}/traffic")
         async def api_scans_traffic(
-            scan_id: str,
-            offset: int = 0,
-            limit: int = 100,
+            scan_id: str, offset: int = 0, limit: int = 100,
+            method: Optional[str] = None, status: Optional[str] = None,
+            source: Optional[str] = None, type: Optional[str] = None,
+            q: Optional[str] = None, url: Optional[str] = None,
+            url_match: Optional[str] = None, entry_id: Optional[str] = None,
+            order: Optional[str] = None,
         ):
             """Return read-only snapshot projection of HTTP traffic for a specific scan ID."""
             from wscan.traffic_reader import read_traffic_log
 
+            read_kwargs, err_resp = _parse_traffic_query(
+                offset, limit, method, status, source, type, q, url, url_match, entry_id, order
+            )
+            if err_resp is not None:
+                return err_resp
+
             target_id = (scan_id or "").strip()
             if target_id and (target_id == self.current_scan_id or target_id == self.api_scan_id or (self.output_dir and Path(self.output_dir).name == target_id)) and self.output_dir:
-                return JSONResponse(await asyncio.to_thread(read_traffic_log, self.output_dir, scan_id=target_id, offset=offset, limit=limit))
+                return JSONResponse(await asyncio.to_thread(read_traffic_log, self.output_dir, scan_id=target_id, **read_kwargs))
 
             d = self._scan_dir(target_id)
             if d is None or not d.is_dir():
-                res = read_traffic_log(Path("nonexistent_dir"), scan_id=target_id, offset=offset, limit=limit)
+                res = read_traffic_log(Path("nonexistent_dir"), scan_id=target_id, **read_kwargs)
                 res["reason"] = f"スキャン '{target_id}' が見つかりません"
                 return JSONResponse(res, status_code=404)
-            return JSONResponse(await asyncio.to_thread(read_traffic_log, d, scan_id=target_id, offset=offset, limit=limit))
+            return JSONResponse(await asyncio.to_thread(read_traffic_log, d, scan_id=target_id, **read_kwargs))
 
         @app.delete("/api/v1/scans/{scan_id}")
         async def api_scan_delete(scan_id: str, request: Request):
@@ -4288,15 +4326,13 @@ class MonitorServer:
     def _audit(self, action: str, ip: str = "", detail: str = "") -> None:
         """管理操作を 1 行 JSONL で追記する（失敗しても本処理は止めない）。"""
         try:
-            from wscan.request_logger import redact_text
-
             OUTPUT_BASE.mkdir(parents=True, exist_ok=True)
             entry = {
                 "ts": datetime.datetime.now().isoformat(timespec="seconds"),
                 "ip": ip or "",
                 "action": action,
                 # 範囲の外（スキャン開始前の受付等）でも呼ばれるので、URL の資格情報はここでも落とす。
-                "detail": redact_text(self._masked(str(detail)))[:300],
+                "detail": redact_audit_detail_for_write(action, str(detail), mask_fn=self._masked)[:300],
             }
             with open(self._audit_path(), "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -4307,12 +4343,12 @@ class MonitorServer:
                 print(f"[wscan] 監査ログの書き込みに失敗しています: {exc}")
 
     def read_audit(self, limit: int = 200) -> list:
-        """監査ログの末尾 limit 件を新しい順で返す。"""
+        """監査ログの末尾 limit 件を新しい順で返す（読み出し時に再伏字＋許可リスト整形）。"""
         p = self._audit_path()
         if not p.is_file():
             return []
         try:
-            lines = p.read_text(encoding="utf-8").splitlines()
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
         except Exception:
             return []
         out = []
@@ -4321,9 +4357,12 @@ class MonitorServer:
             if not ln:
                 continue
             try:
-                out.append(json.loads(ln))
+                loaded = json.loads(ln)
             except Exception:
                 continue
+            if not isinstance(loaded, dict):
+                continue
+            out.append(sanitize_audit_entry(loaded, mask_fn=self._masked))
         out.reverse()
         return out
 
