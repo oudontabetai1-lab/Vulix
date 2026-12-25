@@ -27,7 +27,7 @@ from typing import Optional, TYPE_CHECKING
 from rich.console import Console
 from rich.rule import Rule
 
-from . import llm_client, llm_gate
+from . import llm_budget, llm_client, llm_gate
 
 if TYPE_CHECKING:
     from wscan.payload_gen import PayloadGenerator
@@ -805,6 +805,7 @@ Consider stored / second-order attacks carefully:
             _c = (client.with_options(timeout=call.timeout, max_retries=0)
                   if hasattr(client, "with_options") else client)
             resp = await asyncio.wait_for(_c.messages.create(**claude_kw), timeout=call.timeout)
+            llm_budget.note_usage("claude", resp)
             if getattr(resp, "stop_reason", None) == "refusal":
                 self._last_call_refused = True
                 return None
@@ -815,12 +816,14 @@ Consider stored / second-order attacks carefully:
                 sys.stdout.flush()
             _thinking_footer()
             return text if text else None
-        except asyncio.TimeoutError:
+        except asyncio.TimeoutError as exc:
+            llm_budget.note_failure(exc)
             _thinking_footer()
             console.print("[yellow][AttackPlanner] Claude timeout[/yellow]")
             self._last_call_timeout = True
             return None
         except Exception as e:
+            llm_budget.note_failure(e)
             _thinking_footer()
             # APIStatusError 等は HTTP status を持つ（4xx≠429 → 恒久失敗分類に使う）。
             _sc = getattr(e, "status_code", None)
@@ -863,7 +866,9 @@ Consider stored / second-order attacks carefully:
                         status_holder["body"] = resp.text
                         status_holder["ra"] = llm_client._retry_after_seconds(resp)
                         return
-                    chunk = resp.json().get("response", "")
+                    data = resp.json()
+                    llm_budget.note_usage("ollama", data)
+                    chunk = data.get("response", "")
                     if chunk:
                         self._last_call_received_body = True
                         sys.stdout.write(chunk); sys.stdout.flush()
@@ -880,6 +885,7 @@ Consider stored / second-order attacks carefully:
                             continue
                         try:
                             data = json.loads(line)
+                            llm_budget.note_usage("ollama", data)
                             chunk = data.get("response", "")
                             if chunk:
                                 self._last_call_received_body = True
@@ -902,12 +908,14 @@ Consider stored / second-order attacks carefully:
                 console.print(f"[yellow][AttackPlanner] Ollama error {status_holder['bad']}[/yellow]")
                 return None
             return full if full else None
-        except (asyncio.TimeoutError, httpx.TimeoutException):
+        except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
+            llm_budget.note_failure(exc)
             _thinking_footer()
             console.print("[yellow][AttackPlanner] Ollama stream overall timeout[/yellow]")
             self._last_call_timeout = True
             return full if full else None
         except Exception as e:
+            llm_budget.note_failure(e)
             _thinking_footer()
             self._last_call_error = True
             console.print(f"[yellow][AttackPlanner] Ollama error: {type(e).__name__}[/yellow]")
@@ -951,7 +959,9 @@ Consider stored / second-order attacks carefully:
                         if resp.status_code == 400:
                             status_holder["refused"] = llm_client.is_content_refusal(400, resp.text)
                         return
-                    choice = (resp.json().get("choices") or [{}])[0]
+                    data = resp.json()
+                    llm_budget.note_usage("openai", data)
+                    choice = (data.get("choices") or [{}])[0]
                     if llm_client.is_refusal_choice(choice):
                         self._last_call_refused = True
                         return
@@ -978,6 +988,7 @@ Consider stored / second-order attacks carefully:
                             break
                         try:
                             data = json.loads(data_str)
+                            llm_budget.note_usage("openai", data)
                             if llm_client.is_refusal_choice((data.get("choices") or [None])[0]):
                                 self._last_call_refused = True
                                 break
@@ -1003,12 +1014,14 @@ Consider stored / second-order attacks carefully:
             if self._last_call_refused:
                 return None
             return full if full else None
-        except (asyncio.TimeoutError, httpx.TimeoutException):
+        except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
+            llm_budget.note_failure(exc)
             _thinking_footer()
             console.print("[yellow][AttackPlanner] OpenAI stream overall timeout[/yellow]")
             self._last_call_timeout = True
             return full if full else None
         except Exception as e:
+            llm_budget.note_failure(e)
             _thinking_footer()
             self._last_call_error = True
             console.print(f"[yellow][AttackPlanner] OpenAI error: {type(e).__name__}[/yellow]")
@@ -1038,6 +1051,7 @@ Consider stored / second-order attacks carefully:
             # 判定結果は await（client の close）の後で書く（並行呼び出しに上書きさせない）。
             if resp.status_code == 200:
                 data = resp.json()
+                llm_budget.note_usage("gemini", data)
                 if llm_client._gemini_block_reason(data) is not None:
                     self._last_call_refused = True
                     _thinking_footer()
@@ -1053,10 +1067,12 @@ Consider stored / second-order attacks carefully:
             self._last_call_retry_after = llm_client._retry_after_seconds(resp)
             self._last_call_refused = llm_client.is_content_refusal(resp.status_code, resp.text)
             console.print(f"[yellow][AttackPlanner] Gemini error {resp.status_code}[/yellow]")
-        except httpx.TimeoutException:
+        except httpx.TimeoutException as exc:
+            llm_budget.note_failure(exc)
             console.print("[yellow][AttackPlanner] Gemini timeout[/yellow]")
             self._last_call_timeout = True
         except Exception as e:
+            llm_budget.note_failure(e)
             self._last_call_error = True
             console.print(f"[yellow][AttackPlanner] Gemini error: {type(e).__name__}[/yellow]")
         _thinking_footer()

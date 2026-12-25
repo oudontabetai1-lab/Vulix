@@ -257,18 +257,36 @@ async def run_with_fallback(pg, attempt):
     全滅時は transient が 1 つでもあれば transient（resume で回収できる状態）を返す。
     transient の後の候補が blocked / empty でも、主接続の一時障害は transient のまま返す。
     """
+    from . import llm_budget
+
     targets = _fallback_list(pg)
     gate = _connection_gate.get()
+
+    async def call(patience):
+        try:
+            with llm_budget.patience(patience):
+                value, status, reason = await attempt()
+        except llm_budget.BudgetBlocked as blocked:
+            return None, "budget", blocked.reason, blocked.wait
+        _note_refusal(pg, status, reason)
+        return value, status, reason, 0.0
+
     if not targets:
         if gate is not None and not gate(pg):
             value, status, reason = None, "budget", "budget"
         else:
-            value, status, reason = await attempt()
-            _note_refusal(pg, status, reason)
+            value, status, reason, _wait = await call(None)
         _note_gate_status(pg, status, reason)
     else:
         value, reason, statuses, previous = None, "unavailable", [], None
-        for target in [None, *targets]:
+        # 1 巡目はレート待ちを短く切り上げて次の候補へ。全部待ちなら最も早く空く候補を待つ。
+        queue = [(target, llm_budget.FALLBACK_PATIENCE_SECONDS) for target in [None, *targets]]
+        waiting: list = []
+        while queue or waiting:
+            if not queue:
+                waiting.sort(key=lambda item: item[0])
+                queue.append((waiting.pop(0)[1], None))
+            target, patience = queue.pop(0)
             with pg.use_connection(target):
                 connection_id = pg.active_connection_id()
                 if _known_unusable(pg):
@@ -280,15 +298,21 @@ async def run_with_fallback(pg, attempt):
                     _note_gate_status(pg, "budget", "budget")
                     previous = previous or (connection_id, "budget")
                     continue
-                if previous:
+                if previous and previous[0] != connection_id:
                     _note_fallback(pg, previous[0], connection_id, previous[1])
                 token = _fallback_trace.set(previous)
                 try:
-                    value, status, reason = await attempt()
-                    _note_refusal(pg, status, reason)
+                    value, status, reason, wait = await call(patience)
                     _note_gate_status(pg, status, reason)
                 finally:
                     _fallback_trace.reset(token)
+            if reason == "rate_wait":
+                waiting.append((wait, target))
+                previous = (connection_id, reason)
+                continue
+            if reason == "scan_budget":  # 検査の上限は接続を替えても変わらない
+                statuses.append("budget")
+                break
             if status not in SWITCHABLE_STATUSES:
                 if status != "ok" and "transient" in statuses:
                     return None, "transient"
@@ -297,13 +321,13 @@ async def run_with_fallback(pg, attempt):
             previous = (connection_id, reason)
         value = None
         # 回収できる状態を優先して返す（恒久失敗の候補が混じっても resume の余地を残す）。
-        status = next(
+        status = "budget" if reason == "scan_budget" else next(
             (s for s in ("transient", "budget", "denied") if s in statuses),
             (statuses or ["unavailable"])[0],
         )
-    # 長すぎる prompt は枯渇ではない。stop / pause を起こすと既定ペイロードの検査まで止まる。
+    # 長すぎる prompt（文脈長・TPM）は枯渇ではない。stop / pause を起こすと既定ペイロードの検査まで止まる。
     if (status in SWITCHABLE_STATUSES - {"context_exceeded"}
-            and reason not in ("provider_none", "policy_disabled", "role_disabled")):
+            and reason not in ("provider_none", "policy_disabled", "role_disabled", "connection_tpm")):
         report = getattr(pg, "report_llm_exhausted", None)
         if inspect.iscoroutinefunction(report):
             await report(reason)
@@ -312,11 +336,12 @@ async def run_with_fallback(pg, attempt):
 
 def _note_gate_status(pg, status: str, reason: str) -> None:
     """送信境界の拒否と予算切れを役割ごとに 1 回だけ残す。"""
-    if status not in ("denied", "budget"):
+    if status not in ("denied", "budget") or reason == "rate_wait":
         return
     role = (pg.current_role() if hasattr(pg, "current_role") else "") or "default"
+    scope = "scan" if reason == "scan_budget" else "connection"
     llm_gate.note(pg, f"llm_denied:{reason}:{role}" if status == "denied"
-                  else f"llm_budget:connection:{role}")
+                  else f"llm_budget:{scope}:{role}")
 
 
 def _gemini_block_reason(data: dict) -> str | None:
@@ -525,6 +550,12 @@ def build_provider_payload(
             sent.add("reasoning_effort")
         if stream:
             body["stream"] = True
+            # 逐次の usage は明示しないと返らない。予約がある（＝上限を設定した）ときだけ付ける。
+            from . import llm_budget
+
+            if llm_budget.current_ticket() is not None and "stream_options" not in dropped:
+                body["stream_options"] = {"include_usage": True}
+                sent.add("stream_options")
         return body, sent
     if provider == "claude":
         kwargs: dict[str, Any] = {
@@ -595,6 +626,7 @@ async def run_stream_attempts(
       429 / 529 を ``max_retries`` 回まで再試行し、400 のパラメータ非対応を 1 回だけ外して送り直す。
     - 本文を受け取り始めた後は一切再試行しない。
     """
+    from . import llm_budget
     from .payload_gen import resolve_active_call_params
 
     provider = pg.provider
@@ -613,7 +645,7 @@ async def run_stream_attempts(
     while attempt <= max_retries:
         new_call_state()
         with llm_gate.bind_pg(pg, purpose=purpose, provider=provider) as bound:
-            async with call.slot():
+            async with call.slot(), llm_budget.reserve_for(pg, call, prompt):
                 raw = await invoke(dropped, use_mct)
         # 転送は追わず、これまでどおり状態コードで分類する。
         if bound.redirect_status:
@@ -626,6 +658,10 @@ async def run_stream_attempts(
         if not received_body and bad == 400:
             sent_params = getattr(owner, "_last_call_sent_params", frozenset())
             bad_body = getattr(owner, "_last_call_bad_body", "")
+            if "stream_options" in sent_params and re.search(r"stream_options|include_usage", str(bad_body or "")):
+                dropped.add("stream_options")  # 次の送信には付かないので 1 回だけ
+                llm_gate.note(pg, f"llm_param_dropped:stream_options:{role or provider}")
+                continue
             drop_action = detect_unsupported_param_400(400, bad_body, sent_params, provider=provider)
             if drop_action is not None:
                 act, pname = drop_action
@@ -991,6 +1027,8 @@ async def _complete_once(
                 wave_errors.append(f"llm_timeout:{caller}:{_role or provider}")
         return text, status, bound.denied if status == "denied" else status
 
+    from . import llm_budget
+
     dropped_params: set[str] = set()
     use_mct: bool | None = None
     token_swapped = False
@@ -1004,7 +1042,7 @@ async def _complete_once(
         # bind は試行ごとに作り直す。
         with llm_gate.bind_pg(pg, purpose=caller, provider=provider) as bound:
             try:
-                async with call.slot():
+                async with call.slot(), llm_budget.reserve_for(pg, call, prompt):
                     if provider == "claude":
                         # complete_text は自前で retry ループを持つので、SDK 内蔵の retry は使わず
                         # 監査行の retries を正本にする。
@@ -1023,6 +1061,7 @@ async def _complete_once(
                             timeout=request_timeout,
                             **claude_kw,
                         )
+                        llm_budget.note_usage("claude", response)
                         if getattr(response, "stop_reason", None) == "refusal":
                             return _finish(None, "blocked", attempt)
                         try:
@@ -1053,38 +1092,43 @@ async def _complete_once(
                             _u = f"{pg.ollama_url}/api/generate"
                             response = await client.post(_u, **call.headers_kwargs(_u), json=req_body)
 
-                if response.status_code == 200:
-                    try:
-                        data = response.json()
-                        if provider == "openai":
-                            choice = data["choices"][0]
-                            message = choice["message"]
-                            text = message.get("content")
-                            if not text and is_refusal_choice(choice):
-                                return _finish(None, "blocked", attempt)
-                        elif provider == "gemini":
-                            block = _gemini_block_reason(data)
-                            if block is not None:
-                                # 安全ブロック等。再試行しても無駄なので blocked(収束)扱い。
-                                # LLM 全体は生きているため availability は倒さない。
-                                return _finish(None, "blocked", attempt)
-                            text = data["candidates"][0]["content"]["parts"][0]["text"]
-                        else:
-                            text = data["response"]
-                        if not isinstance(text, str):
-                            raise TypeError("LLM response text is not a string")
-                        if not text.strip():
-                            return _finish(text, "empty", attempt)
-                        return _finish(text, "ok", attempt)
-                    except (ValueError, TypeError, KeyError, IndexError) as exc:
-                        raise _RetryableResponseError(str(exc)) from exc
+                    if response.status_code == 200:
+                        try:
+                            data = response.json()
+                            llm_budget.note_usage(provider, data)
+                            if provider == "openai":
+                                choice = data["choices"][0]
+                                message = choice["message"]
+                                text = message.get("content")
+                                if not text and is_refusal_choice(choice):
+                                    return _finish(None, "blocked", attempt)
+                            elif provider == "gemini":
+                                block = _gemini_block_reason(data)
+                                if block is not None:
+                                    # 安全ブロック等。再試行しても無駄なので blocked(収束)扱い。
+                                    # LLM 全体は生きているため availability は倒さない。
+                                    return _finish(None, "blocked", attempt)
+                                text = data["candidates"][0]["content"]["parts"][0]["text"]
+                            else:
+                                text = data["response"]
+                            if not isinstance(text, str):
+                                raise TypeError("LLM response text is not a string")
+                            if not text.strip():
+                                return _finish(text, "empty", attempt)
+                            return _finish(text, "ok", attempt)
+                        except (ValueError, TypeError, KeyError, IndexError) as exc:
+                            raise _RetryableResponseError(str(exc)) from exc
 
-                err_status = response.status_code
-                err_body = getattr(response, "text", "") or ""
-                if is_content_refusal(err_status, err_body):
-                    return _finish(None, "blocked", attempt)
-                failure: Any = err_status
-                retry_after = _retry_after_seconds(response)
+                    err_status = response.status_code
+                    err_body = getattr(response, "text", "") or ""
+                    if is_content_refusal(err_status, err_body):
+                        return _finish(None, "blocked", attempt)
+                    failure: Any = err_status
+                    retry_after = _retry_after_seconds(response)
+            except llm_budget.BudgetBlocked:
+                if attempt or token_swapped or param_dropped:  # それまでの送信は監査に残す
+                    _finish(None, "budget", attempt)
+                raise
             except Exception as exc:
                 err_status = getattr(exc, "status_code", None)
                 err_body = str(getattr(exc, "body", "") or exc)

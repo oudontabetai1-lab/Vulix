@@ -24,7 +24,7 @@ import time
 import weakref
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import Any, Mapping
 
@@ -104,6 +104,7 @@ class ConnectionSpec:
     extra_header_names: tuple[str, ...] = ()
     api_key_destination: str = ""
     header_secrets: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    limited: bool = False  # 接続にレートか予算の上限がある
 
 
 @dataclass(frozen=True)
@@ -243,7 +244,7 @@ class Bind:
     purpose: str
     operation: str
     policy: llm_privacy.LLMPrivacyPolicy
-    estimate: int | None = None  # 予算の予約に使う（予約は未実装）
+    scan_limited: bool = False  # 検査の予算がある
     denied: str = ""
     redirect_status: int | None = None
     sent: bool = False  # 検査を通った要求があるか
@@ -255,9 +256,9 @@ _current: ContextVar[Bind | None] = ContextVar("wscan_llm_bind", default=None)
 
 @contextmanager
 def bind_spec(spec: ConnectionSpec, *, purpose: str, operation: str,
-              policy: llm_privacy.LLMPrivacyPolicy, role: str = ""):
+              policy: llm_privacy.LLMPrivacyPolicy, role: str = "", scan_limited: bool = False):
     """``spec`` で 1 試行を bind する。"""
-    bound = Bind(spec, role, purpose, operation, policy)
+    bound = Bind(spec, role, purpose, operation, policy, scan_limited=scan_limited)
     token = _current.set(bound)
     try:
         yield bound
@@ -329,6 +330,9 @@ def spec_for_saved(conn: Any, secret_store: RuntimeSecretStore) -> ConnectionSpe
         extra_header_names=tuple(sorted(str(k).lower() for k in extra)),
         api_key_destination=str(get("api_key_destination") or ""),
         header_secrets=secret_store.get_header_secrets(conn_id, revision),
+        limited=any((get(k) if is_map else getattr(conn, k, None)) is not None
+                    for k in (("rpm", "tpm", "budget") if is_map
+                              else ("rpm", "tpm", "budget_tokens", "budget_cost_usd"))),
     )
 
 
@@ -355,13 +359,19 @@ def spec_for_pg(pg: Any, provider: str | None = None) -> ConnectionSpec:
             return spec
     provider = llm_endpoint.canonical_provider(provider or getattr(pg, "provider", "none"))
     active = getattr(pg, "active_connection_id", None)
-    return spec_for(
+    spec = spec_for(
         provider,
         connection_id=str(active()) if callable(active) else "default",
         openai_base_url=str(getattr(pg, "openai_base_url", "") or ""),
         ollama_url=str(getattr(pg, "ollama_url", "") or ""),
         api_key=getattr(pg, "openai_api_key", None) if provider == "openai" else None,
     )
+    from . import llm_budget  # llm_budget はこのモジュールを読むので、呼ぶときに読む
+
+    conn = getattr(pg, "active_connection", None)
+    if callable(conn) and llm_budget.has_limits(conn()):
+        spec = replace(spec, limited=True)
+    return spec
 
 
 @contextmanager
@@ -371,7 +381,8 @@ def bind_pg(pg: Any, *, purpose: str, operation: str = "", provider: str | None 
     role = pg.current_role() if hasattr(pg, "current_role") else ""
     with bind_spec(spec, purpose=purpose, role=role,
                    operation=operation or INFERENCE.get(spec.provider, ""),
-                   policy=llm_privacy.policy_from_pg(pg)) as bound:
+                   policy=llm_privacy.policy_from_pg(pg),
+                   scan_limited=getattr(pg, "scan_budget_state", None) is not None) as bound:
         yield bound
 
 
@@ -724,8 +735,16 @@ def check_request(bound: Bind | None, method: str, url: str, headers, *, verify:
 
 
 def _reserve(bound: Bind) -> str:
-    """予算の予約を差し込む位置（検査の最後）。今は上限が無いので何もしない。"""
-    return ""
+    """検査の最後に、推論の送信へ有効な予約が付いているかを確かめる（券はここで使い切る）。"""
+    # Agent の実行中の予算境界は未対応（起動時に警告する）。一覧・事前確認は数えない。
+    if bound.purpose == "agent" or bound.operation not in (*INFERENCE.values(), "POST /api/chat"):
+        return ""
+    from . import llm_budget
+
+    ticket = llm_budget.current_ticket()
+    if ticket is None:
+        return "budget" if bound.spec.limited or bound.scan_limited else ""
+    return "" if ticket.consume(bound.spec.connection_id) else "budget"
 
 
 # ── httpx hook とクライアント ─────────────────────────────────────────────

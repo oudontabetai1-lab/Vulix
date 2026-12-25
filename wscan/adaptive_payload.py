@@ -24,7 +24,7 @@ from typing import Optional, TYPE_CHECKING
 from rich.console import Console
 from rich.rule import Rule
 
-from . import llm_client, llm_gate
+from . import llm_budget, llm_client, llm_gate
 from .content_provenance import (
     ContentSource,
     ContentType,
@@ -825,7 +825,9 @@ class AdaptivePayloadEngine:
                         self._last_call_bad_body = resp.text
                         self._last_call_retry_after = llm_client._retry_after_seconds(resp)
                         return
-                    chunk = resp.json().get("response", "")
+                    data = resp.json()
+                    llm_budget.note_usage("ollama", data)
+                    chunk = data.get("response", "")
                     if chunk:
                         self._last_call_received_body = True
                         sys.stdout.write(chunk); sys.stdout.flush()
@@ -842,6 +844,7 @@ class AdaptivePayloadEngine:
                             continue
                         try:
                             data = json.loads(line)
+                            llm_budget.note_usage("ollama", data)
                             chunk = data.get("response", "")
                             if chunk:
                                 self._last_call_received_body = True
@@ -859,11 +862,13 @@ class AdaptivePayloadEngine:
             # （超過時は cancel され async context が stream を閉じる）。
             await asyncio.wait_for(_run(), timeout=self.pg.llm_stream_timeout_seconds)
             return full or None
-        except (asyncio.TimeoutError, httpx.TimeoutException):
+        except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
+            llm_budget.note_failure(exc)
             console.print("[yellow][AdaptiveAI] Ollama stream overall timeout[/yellow]")
             self._last_call_timeout = True
             return full or None
         except Exception as e:
+            llm_budget.note_failure(e)
             self._last_call_error = True
             console.print(f"[yellow][AdaptiveAI] Ollama error: {type(e).__name__}[/yellow]")
             return None
@@ -904,7 +909,9 @@ class AdaptivePayloadEngine:
                         if resp.status_code == 400:
                             status_holder["refused"] = llm_client.is_content_refusal(400, resp.text)
                         return
-                    choice = (resp.json().get("choices") or [{}])[0]
+                    data = resp.json()
+                    llm_budget.note_usage("openai", data)
+                    choice = (data.get("choices") or [{}])[0]
                     if llm_client.is_refusal_choice(choice):
                         self._last_call_refused = True
                         return
@@ -931,6 +938,7 @@ class AdaptivePayloadEngine:
                             break
                         try:
                             data = json.loads(data_str)
+                            llm_budget.note_usage("openai", data)
                             if llm_client.is_refusal_choice((data.get("choices") or [None])[0]):
                                 self._last_call_refused = True
                                 break
@@ -960,11 +968,13 @@ class AdaptivePayloadEngine:
             if self._last_call_refused:
                 return None
             return full or None
-        except (asyncio.TimeoutError, httpx.TimeoutException):
+        except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
+            llm_budget.note_failure(exc)
             console.print("[yellow][AdaptiveAI] OpenAI stream overall timeout[/yellow]")
             self._last_call_timeout = True
             return full or None
         except Exception as e:
+            llm_budget.note_failure(e)
             self._last_call_error = True
             console.print(f"[yellow][AdaptiveAI] OpenAI error: {type(e).__name__}[/yellow]")
             return None
@@ -990,6 +1000,7 @@ class AdaptivePayloadEngine:
             _c = (client.with_options(timeout=call.timeout, max_retries=0)
                   if hasattr(client, "with_options") else client)
             resp = await asyncio.wait_for(_c.messages.create(**claude_kw), timeout=call.timeout)
+            llm_budget.note_usage("claude", resp)
             if getattr(resp, "stop_reason", None) == "refusal":
                 self._last_call_refused = True
                 return None
@@ -999,11 +1010,13 @@ class AdaptivePayloadEngine:
                 sys.stdout.write(text)
                 sys.stdout.flush()
             return text or None
-        except asyncio.TimeoutError:
+        except asyncio.TimeoutError as exc:
+            llm_budget.note_failure(exc)
             console.print("[yellow][AdaptiveAI] Claude timeout[/yellow]")
             self._last_call_timeout = True
             return None
         except Exception as e:
+            llm_budget.note_failure(e)
             # APIStatusError 等は HTTP status を持つ（4xx≠429 → 恒久失敗分類に使う）。
             _sc = getattr(e, "status_code", None)
             if isinstance(_sc, int):
@@ -1037,6 +1050,7 @@ class AdaptivePayloadEngine:
             # 判定結果は await（client の close）の後で書く（並行呼び出しに上書きさせない）。
             if resp.status_code == 200:
                 data = resp.json()
+                llm_budget.note_usage("gemini", data)
                 if llm_client._gemini_block_reason(data) is not None:
                     self._last_call_refused = True
                     return None
@@ -1050,10 +1064,12 @@ class AdaptivePayloadEngine:
             self._last_call_retry_after = llm_client._retry_after_seconds(resp)
             self._last_call_refused = llm_client.is_content_refusal(resp.status_code, resp.text)
             console.print(f"[yellow][AdaptiveAI] Gemini error {resp.status_code}[/yellow]")
-        except httpx.TimeoutException:
+        except httpx.TimeoutException as exc:
+            llm_budget.note_failure(exc)
             console.print("[yellow][AdaptiveAI] Gemini timeout[/yellow]")
             self._last_call_timeout = True
         except Exception as e:
+            llm_budget.note_failure(e)
             self._last_call_error = True
             console.print(f"[yellow][AdaptiveAI] Gemini error: {type(e).__name__}[/yellow]")
         return None
