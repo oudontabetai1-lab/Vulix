@@ -422,6 +422,10 @@ Consider stored / second-order attacks carefully:
     _last_call_bad_status = llm_client.CallLocal(None)
     _last_call_error = llm_client.CallLocal(False)
     _last_call_refused = llm_client.CallLocal(False)
+    _last_call_received_body = llm_client.CallLocal(False)
+    _last_call_bad_body = llm_client.CallLocal("")
+    _last_call_retry_after = llm_client.CallLocal(None)
+    _last_call_sent_params = llm_client.CallLocal(frozenset())
 
     def __init__(
         self,
@@ -663,20 +667,23 @@ Consider stored / second-order attacks carefully:
             _is_unavail = getattr(self.payload_gen, "is_llm_unavailable", None)
             if callable(_is_unavail) and _is_unavail(_avail_key):
                 return None, "unavailable", "unavailable"
-            from .payload_gen import resolve_active_call_params
-            _slot = resolve_active_call_params(self.payload_gen, stream=True, max_tokens=2000).slot
-            with llm_gate.bind_pg(self.payload_gen, purpose="attack_planner", provider=provider) as bound:
-                async with _slot():
-                    if provider == "claude":
-                        raw = await self._call_claude(safe_prompt)
-                    elif provider == "openai":
-                        raw = await self._call_openai(safe_prompt)
-                    elif provider == "gemini":
-                        raw = await self._call_gemini(safe_prompt)
-                    else:
-                        raw = await self._call_ollama(safe_prompt)
-            if bound.redirect_status:  # 転送は追わず、これまでどおり状態コードで分類する
-                self._last_call_bad_status = bound.redirect_status
+            async def _invoke(dropped, use_mct):
+                self._stream_dropped = dropped
+                self._stream_use_mct = use_mct
+                if provider == "claude":
+                    return await self._call_claude(safe_prompt)
+                if provider == "openai":
+                    return await self._call_openai(safe_prompt)
+                if provider == "gemini":
+                    return await self._call_gemini(safe_prompt)
+                return await self._call_ollama(safe_prompt)
+
+            raw, bound, _retries_done, _call_meta, _cw_err = await llm_client.run_stream_attempts(
+                self.payload_gen, self, safe_prompt,
+                purpose="attack_planner", role="planner", max_tokens=2000, invoke=_invoke,
+            )
+            if _cw_err:
+                return None, "denied", _cw_err
             # LLM 呼び出し観測性。planner は complete_text 非経由の自前実装なので個別記録する。
             # timeout_seconds は設定された実効 stream timeout（llm_stream_timeout_seconds）。
             _planner_timeout = getattr(self.payload_gen, "llm_stream_timeout_seconds", 90.0)
@@ -686,15 +693,12 @@ Consider stored / second-order attacks carefully:
                 _planner_timeout = 90.0
 
             is_timeout = getattr(self, "_last_call_timeout", False)
-            # 自前 streaming は complete_text 非経由のため失敗種別をここで分類する。
-            # 4xx≠429 は恒久失敗＝complete_text と同じ基準で可用性を倒す（ページ単位の
-            # planner 呼び出しが失敗を繰り返さない）。429/5xx/接続系は一時＝倒さない。
             _bad = getattr(self, "_last_call_bad_status", None)
             _perm = llm_client.is_permanent_status(_bad)
             status = "timeout" if is_timeout else (
                 "ok" if raw else ("permanent" if _perm else "empty")
             )
-            if bound.denied:
+            if bound is not None and bound.denied:
                 status = "denied"
             exc_type = "TimeoutError" if is_timeout else None
             record_llm_call(
@@ -702,9 +706,7 @@ Consider stored / second-order attacks carefully:
                 model=_resolved_model,
                 timeout_seconds=_planner_timeout, elapsed_seconds=_time.monotonic() - _t0,
                 status=status,
-                # Claude は Anthropic SDK が透過 retry しうるため実回数不明＝None。OpenAI/Gemini/Ollama の
-                # 自前 helper は httpx 1 回きりで retry ループを持たないので 0 と確定できる。
-                retries=(None if provider == "claude" else 0),
+                retries=(_retries_done if _retries_done > 0 else (None if provider == "claude" else 0)),
                 prompt_chars=len(safe_prompt),
                 response_chars=len(raw) if isinstance(raw, str) else 0,
                 caller="attack_planner._llm_plan",
@@ -721,8 +723,6 @@ Consider stored / second-order attacks carefully:
                 if wave_errors is not None:
                     wave_errors.append(f"llm_timeout:planner:{url}")
             if _perm:
-                # 恒久失敗（モデル不在 404 等）を鍵 (provider, base, model) 単位で pg の
-                # 共有可用性へ反映。鍵単位のため別モデルを使う他 role は生かされる。
                 mark = getattr(self.payload_gen, "mark_llm_unavailable", None)
                 if callable(mark):
                     mark(
@@ -736,7 +736,7 @@ Consider stored / second-order attacks carefully:
                 bad_status=_bad, errored=getattr(self, "_last_call_error", False),
                 refused=getattr(self, "_last_call_refused", False),
             )
-            if bound.denied:
+            if bound is not None and bound.denied:
                 return None, "denied", bound.denied
             return raw, switch_status, switch_status
 
@@ -760,25 +760,21 @@ Consider stored / second-order attacks carefully:
         try:
             import asyncio
             from .payload_gen import resolve_active_call_params
-            call = resolve_active_call_params(self.payload_gen, stream=True, max_tokens=2000)
-
-            # AsyncAnthropic の単一 create を wait_for(call.timeout) で縛る（猶予なし・executor 不使用で
-            # cancel が HTTP リクエストを打ち切る）。max_retries=0 で SDK retry も抑止。
+            call = resolve_active_call_params(self.payload_gen, stream=True, max_tokens=2000, model=_model)
+            claude_kw, sent_params = llm_client.build_provider_payload(
+                "claude", _model, prompt, max_output=call.max_output,
+                temperature=call.temperature, dropped=getattr(self, "_stream_dropped", frozenset()),
+            )
+            self._last_call_sent_params = sent_params
             _c = (client.with_options(timeout=call.timeout, max_retries=0)
                   if hasattr(client, "with_options") else client)
-            resp = await asyncio.wait_for(
-                _c.messages.create(
-                    model=_model,
-                    max_tokens=call.max_output,
-                    messages=[{"role": "user", "content": prompt}],
-                ),
-                timeout=call.timeout,
-            )
+            resp = await asyncio.wait_for(_c.messages.create(**claude_kw), timeout=call.timeout)
             if getattr(resp, "stop_reason", None) == "refusal":
                 self._last_call_refused = True
                 return None
             text = resp.content[0].text if getattr(resp, "content", None) else ""
             if text:
+                self._last_call_received_body = True
                 sys.stdout.write(text)
                 sys.stdout.flush()
             _thinking_footer()
@@ -790,10 +786,11 @@ Consider stored / second-order attacks carefully:
             return None
         except Exception as e:
             _thinking_footer()
-            # APIStatusError 等は HTTP status を持つ（4xx≠429 → 恒久失敗分類に使う）。
             _sc = getattr(e, "status_code", None)
             if isinstance(_sc, int):
                 self._last_call_bad_status = _sc
+            self._last_call_bad_body = str(getattr(e, "body", "") or e)
+            self._last_call_retry_after = llm_client._retry_after_seconds(getattr(e, "response", None))
             self._last_call_error = True
             self._last_call_refused = llm_client.is_content_refusal(_sc, e)
             console.print(f"[yellow][AttackPlanner] Claude error: {type(e).__name__}[/yellow]")
@@ -805,27 +802,41 @@ Consider stored / second-order attacks carefully:
         import asyncio
         _thinking_header("Ollama", self.payload_gen.ollama_model)
         full = ""
-        status_holder = {"bad": None}
+        status_holder: dict = {"bad": None}
         from .payload_gen import resolve_active_call_params
-        call = resolve_active_call_params(self.payload_gen, stream=True, max_tokens=2000)
+        call = resolve_active_call_params(
+            self.payload_gen, stream=True, max_tokens=2000, default_temperature=0.3, model=self.payload_gen.ollama_model,
+        )
+        use_stream = (call.capabilities or {}).get("streaming", {}).get("state") != "unsupported"
+        req_body, sent_params = llm_client.build_provider_payload(
+            "ollama", self.payload_gen.ollama_model, prompt,
+            max_output=call.max_output, temperature=call.temperature, stream=use_stream,
+            dropped=getattr(self, "_stream_dropped", frozenset()),
+        )
+        self._last_call_sent_params = sent_params
 
         async def _run() -> None:
             nonlocal full
             _u = f"{self.payload_gen.ollama_url}/api/generate"
             async with llm_gate.async_client(timeout=call.timeout, **call.client_kwargs) as client:
-                async with client.stream(
-                    "POST",
-                    _u,
-                    **call.headers_kwargs(_u),
-                    json={
-                        "model": self.payload_gen.ollama_model,
-                        "prompt": prompt,
-                        "stream": True,
-                        "options": {"temperature": 0.3, "num_predict": call.max_output},
-                    },
-                ) as resp:
+                if not use_stream:
+                    resp = await client.post(_u, **call.headers_kwargs(_u), json=req_body)
                     if resp.status_code != 200:
                         status_holder["bad"] = resp.status_code
+                        status_holder["body"] = resp.text
+                        status_holder["ra"] = llm_client._retry_after_seconds(resp)
+                        return
+                    chunk = resp.json().get("response", "")
+                    if chunk:
+                        self._last_call_received_body = True
+                        sys.stdout.write(chunk); sys.stdout.flush()
+                        full += chunk
+                    return
+                async with client.stream("POST", _u, **call.headers_kwargs(_u), json=req_body) as resp:
+                    if resp.status_code != 200:
+                        status_holder["bad"] = resp.status_code
+                        status_holder["body"] = (await resp.aread()).decode("utf-8", "replace")
+                        status_holder["ra"] = llm_client._retry_after_seconds(resp)
                         return
                     async for line in resp.aiter_lines():
                         if not line:
@@ -834,6 +845,7 @@ Consider stored / second-order attacks carefully:
                             data = json.loads(line)
                             chunk = data.get("response", "")
                             if chunk:
+                                self._last_call_received_body = True
                                 sys.stdout.write(chunk)
                                 sys.stdout.flush()
                                 full += chunk
@@ -842,12 +854,12 @@ Consider stored / second-order attacks carefully:
                         except json.JSONDecodeError:
                             pass
         try:
-            # scalar httpx timeout は操作単位のため、streaming 全体を wait_for で有界化する
-            # （llm_stream_timeout_seconds を1応答の上限として効かせる）。
             await asyncio.wait_for(_run(), timeout=self.payload_gen.llm_stream_timeout_seconds)
             _thinking_footer()
             if status_holder["bad"] is not None:
                 self._last_call_bad_status = status_holder["bad"]
+                self._last_call_bad_body = status_holder.get("body", "")
+                self._last_call_retry_after = status_holder.get("ra")
                 console.print(f"[yellow][AttackPlanner] Ollama error {status_holder['bad']}[/yellow]")
                 return None
             return full if full else None
@@ -867,34 +879,55 @@ Consider stored / second-order attacks carefully:
         import httpx
         from . import llm_endpoint
         from .payload_gen import resolve_active_call_params
-        call = resolve_active_call_params(self.payload_gen, stream=True, max_tokens=2000)
+        call = resolve_active_call_params(
+            self.payload_gen, stream=True, max_tokens=2000, default_temperature=0.3, model=self.payload_gen.openai_model,
+        )
         if not call.has_credentials("openai"):
             return None
         import asyncio
         _thinking_header("OpenAI", self.payload_gen.openai_model)
         full = ""
-        status_holder = {"bad": None}
+        status_holder: dict = {"bad": None}
+        use_stream = (call.capabilities or {}).get("streaming", {}).get("state") != "unsupported"
+        req_body, sent_params = llm_client.build_provider_payload(
+            "openai", self.payload_gen.openai_model, prompt,
+            max_output=call.max_output, temperature=call.temperature,
+            reasoning_effort=call.reasoning_effort, stream=use_stream,
+            dropped=getattr(self, "_stream_dropped", frozenset()),
+            use_max_completion_tokens=bool(getattr(self, "_stream_use_mct", False)),
+        )
+        self._last_call_sent_params = sent_params
 
         async def _run() -> None:
             nonlocal full
             _u = llm_endpoint.chat_completions_url(self.payload_gen.openai_base_url)
             async with llm_gate.async_client(timeout=call.timeout, **call.client_kwargs) as client:
-                async with client.stream(
-                    "POST",
-                    _u,
-                    **call.headers_kwargs(_u),
-                    json={
-                        "model": self.payload_gen.openai_model,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "max_tokens": call.max_output,
-                        "temperature": 0.3,
-                        "stream": True,
-                    },
-                ) as resp:
+                if not use_stream:
+                    resp = await client.post(_u, **call.headers_kwargs(_u), json=req_body)
                     if resp.status_code != 200:
                         status_holder["bad"] = resp.status_code
+                        status_holder["body"] = resp.text
+                        status_holder["ra"] = llm_client._retry_after_seconds(resp)
                         if resp.status_code == 400:
-                            body = (await resp.aread()).decode("utf-8", "replace")
+                            status_holder["refused"] = llm_client.is_content_refusal(400, resp.text)
+                        return
+                    choice = (resp.json().get("choices") or [{}])[0]
+                    if llm_client.is_refusal_choice(choice):
+                        self._last_call_refused = True
+                        return
+                    chunk = (choice.get("message") or {}).get("content") or ""
+                    if chunk:
+                        self._last_call_received_body = True
+                        sys.stdout.write(chunk); sys.stdout.flush()
+                        full += chunk
+                    return
+                async with client.stream("POST", _u, **call.headers_kwargs(_u), json=req_body) as resp:
+                    if resp.status_code != 200:
+                        status_holder["bad"] = resp.status_code
+                        body = (await resp.aread()).decode("utf-8", "replace")
+                        status_holder["body"] = body
+                        status_holder["ra"] = llm_client._retry_after_seconds(resp)
+                        if resp.status_code == 400:
                             status_holder["refused"] = llm_client.is_content_refusal(400, body)
                         return
                     async for line in resp.aiter_lines():
@@ -910,17 +943,19 @@ Consider stored / second-order attacks carefully:
                                 break
                             chunk = data["choices"][0]["delta"].get("content", "")
                             if chunk:
+                                self._last_call_received_body = True
                                 sys.stdout.write(chunk)
                                 sys.stdout.flush()
                                 full += chunk
                         except (json.JSONDecodeError, KeyError, IndexError):
                             pass
         try:
-            # scalar httpx timeout は操作単位のため streaming 全体を wait_for で有界化する。
             await asyncio.wait_for(_run(), timeout=call.timeout)
             _thinking_footer()
             if status_holder["bad"] is not None:
                 self._last_call_bad_status = status_holder["bad"]
+                self._last_call_bad_body = status_holder.get("body", "")
+                self._last_call_retry_after = status_holder.get("ra")
                 self._last_call_refused = bool(status_holder.get("refused"))
                 console.print(f"[yellow][AttackPlanner] OpenAI error {status_holder['bad']}[/yellow]")
                 return None
@@ -942,20 +977,23 @@ Consider stored / second-order attacks carefully:
         """Gemini attack plan — prints response after generation."""
         import httpx
         from .payload_gen import resolve_active_call_params
-        call = resolve_active_call_params(self.payload_gen, stream=True, max_tokens=2000)
+        call = resolve_active_call_params(self.payload_gen, stream=True, max_tokens=2000, model=self.payload_gen.gemini_model)
         if not call.has_credentials("gemini"):
             return None
         _thinking_header("Gemini", self.payload_gen.gemini_model)
         try:
             model = self.payload_gen.gemini_model
             url = call.gemini_url(model)
-            _body: dict = {"contents": [{"parts": [{"text": prompt}]}]}
-            _conn = self.payload_gen.active_connection() if callable(getattr(self.payload_gen, "active_connection", None)) else None
-            if _conn is not None and _conn.max_output is not None:
-                _body["generationConfig"] = {"maxOutputTokens": call.max_output}
+            _body, sent_params = llm_client.build_provider_payload(
+                "gemini", model, prompt,
+                max_output=call.max_output if call.role_max_output_set else None,
+                temperature=call.temperature,
+                include_max_output=call.role_max_output_set,
+                dropped=getattr(self, "_stream_dropped", frozenset()),
+            )
+            self._last_call_sent_params = sent_params
             async with llm_gate.async_client(timeout=call.timeout, **call.client_kwargs) as client:
                 resp = await client.post(url, **call.headers_kwargs(url), json=_body)
-            # 判定結果は await（client の close）の後で書く（並行呼び出しに上書きさせない）。
             if resp.status_code == 200:
                 data = resp.json()
                 if llm_client._gemini_block_reason(data) is not None:
@@ -963,11 +1001,14 @@ Consider stored / second-order attacks carefully:
                     _thinking_footer()
                     return None
                 text = data["candidates"][0]["content"]["parts"][0]["text"]
+                self._last_call_received_body = bool(text)
                 sys.stdout.write(text)
                 sys.stdout.flush()
                 _thinking_footer()
                 return text
             self._last_call_bad_status = resp.status_code
+            self._last_call_bad_body = resp.text
+            self._last_call_retry_after = llm_client._retry_after_seconds(resp)
             self._last_call_refused = llm_client.is_content_refusal(resp.status_code, resp.text)
             console.print(f"[yellow][AttackPlanner] Gemini error {resp.status_code}[/yellow]")
         except httpx.TimeoutException:

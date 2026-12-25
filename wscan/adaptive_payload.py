@@ -447,6 +447,10 @@ class AdaptivePayloadEngine:
     _last_call_bad_status = llm_client.CallLocal(None)
     _last_call_error = llm_client.CallLocal(False)
     _last_call_refused = llm_client.CallLocal(False)
+    _last_call_received_body = llm_client.CallLocal(False)
+    _last_call_bad_body = llm_client.CallLocal("")
+    _last_call_retry_after = llm_client.CallLocal(None)
+    _last_call_sent_params = llm_client.CallLocal(frozenset())
 
     def __init__(self, payload_gen: "PayloadGenerator"):
         self.pg = payload_gen
@@ -567,7 +571,7 @@ class AdaptivePayloadEngine:
                 self.pg,
                 prompt,
                 max_tokens=1000,
-                temperature=0.8,
+                default_temperature=0.8,
                 return_status=True,
                 caller="adaptive_payload.generate",
                 prompt_template_version=llm_client.template_version("adaptive.generate", _ADAPTIVE_PROMPT),
@@ -701,22 +705,23 @@ class AdaptivePayloadEngine:
             _is_unavail = getattr(self.pg, "is_llm_unavailable", None)
             if callable(_is_unavail) and _is_unavail(_avail_key):
                 return None, "unavailable", "unavailable"
-            from .payload_gen import resolve_active_call_params
-            _slot = resolve_active_call_params(self.pg, stream=True, max_tokens=1000).slot
-            with llm_gate.bind_pg(self.pg, purpose="mutate_payload", provider=provider) as bound:
-                async with _slot():
-                    if provider == "claude":
-                        raw = await self._stream_claude(safe_prompt)
-                    elif provider == "openai":
-                        raw = await self._stream_openai(safe_prompt)
-                    elif provider == "gemini":
-                        raw = await self._call_gemini(safe_prompt)
-                    else:
-                        raw = await self._stream_ollama(safe_prompt)
-            if bound.redirect_status:  # 転送は追わず、これまでどおり状態コードで分類する
-                self._last_call_bad_status = bound.redirect_status
-            # LLM 呼び出し観測性。mutate_payload は complete_text 非経由の自前ストリーミング。
-            # timeout_seconds は設定された実効 stream timeout（llm_stream_timeout_seconds）。
+            async def _invoke(dropped, use_mct):
+                self._stream_dropped = dropped
+                self._stream_use_mct = use_mct
+                if provider == "claude":
+                    return await self._stream_claude(safe_prompt)
+                if provider == "openai":
+                    return await self._stream_openai(safe_prompt)
+                if provider == "gemini":
+                    return await self._call_gemini(safe_prompt)
+                return await self._stream_ollama(safe_prompt)
+
+            raw, bound, _retries_done, _call_meta, _cw_err = await llm_client.run_stream_attempts(
+                self.pg, self, safe_prompt,
+                purpose="mutate_payload", role="adaptive", max_tokens=1000, invoke=_invoke,
+            )
+            if _cw_err:
+                return None, "denied", _cw_err
             _adaptive_timeout = getattr(self.pg, "llm_stream_timeout_seconds", 90.0)
             try:
                 _adaptive_timeout = float(_adaptive_timeout)
@@ -724,15 +729,12 @@ class AdaptivePayloadEngine:
                 _adaptive_timeout = 90.0
 
             is_timeout = getattr(self, "_last_call_timeout", False)
-            # 自前 streaming は complete_text 非経由のため失敗種別をここで分類する。
-            # 4xx≠429 は恒久失敗＝complete_text と同じ基準で pg の共有可用性を倒す
-            # （wave 毎の mutate 呼び出しが失敗を繰り返さない）。一時失敗は倒さない。
             _bad = getattr(self, "_last_call_bad_status", None)
             _perm = llm_client.is_permanent_status(_bad)
             status = "timeout" if is_timeout else (
                 "ok" if raw else ("permanent" if _perm else "empty")
             )
-            if bound.denied:
+            if bound is not None and bound.denied:
                 status = "denied"
             exc_type = "TimeoutError" if is_timeout else None
             record_llm_call(
@@ -740,9 +742,7 @@ class AdaptivePayloadEngine:
                 model=_resolved_model,
                 timeout_seconds=_adaptive_timeout, elapsed_seconds=_time.monotonic() - _t0,
                 status=status,
-                # Claude は Anthropic SDK が透過 retry しうるため実回数不明＝None。OpenAI/Gemini/Ollama の
-                # 自前 helper は httpx 1 回きりで retry ループを持たないので 0 と確定できる。
-                retries=(None if provider == "claude" else 0),
+                retries=(_retries_done if _retries_done > 0 else (None if provider == "claude" else 0)),
                 prompt_chars=len(safe_prompt),
                 response_chars=len(raw) if isinstance(raw, str) else 0,
                 caller="adaptive_payload.mutate_payload",
@@ -759,7 +759,6 @@ class AdaptivePayloadEngine:
                 if wave_errors is not None:
                     wave_errors.append(f"llm_timeout:adaptive_mutate:{check_type}")
             if _perm:
-                # 恒久失敗を鍵 (provider, base, model) 単位で pg の共有可用性へ反映。
                 mark = getattr(self.pg, "mark_llm_unavailable", None)
                 if callable(mark):
                     mark(
@@ -773,7 +772,7 @@ class AdaptivePayloadEngine:
                 bad_status=_bad, errored=getattr(self, "_last_call_error", False),
                 refused=getattr(self, "_last_call_refused", False),
             )
-            if bound.denied:
+            if bound is not None and bound.denied:
                 return None, "denied", bound.denied
             return raw, switch_status, switch_status
 
@@ -793,25 +792,39 @@ class AdaptivePayloadEngine:
         import asyncio
         from .payload_gen import resolve_active_call_params
         full = ""
-        call = resolve_active_call_params(self.pg, stream=True, max_tokens=1000)
+        call = resolve_active_call_params(
+            self.pg, stream=True, max_tokens=1000, default_temperature=0.8, model=self.pg.ollama_model,
+        )
+        use_stream = (call.capabilities or {}).get("streaming", {}).get("state") != "unsupported"
+        req_body, sent_params = llm_client.build_provider_payload(
+            "ollama", self.pg.ollama_model, prompt,
+            max_output=call.max_output, temperature=call.temperature, stream=use_stream,
+            dropped=getattr(self, "_stream_dropped", frozenset()),
+        )
+        self._last_call_sent_params = sent_params
 
         async def _run() -> None:
             nonlocal full
             _u = f"{self.pg.ollama_url}/api/generate"
             async with llm_gate.async_client(timeout=call.timeout, **call.client_kwargs) as client:
-                async with client.stream(
-                    "POST",
-                    _u,
-                    **call.headers_kwargs(_u),
-                    json={
-                        "model": self.pg.ollama_model,
-                        "prompt": prompt,
-                        "stream": True,
-                        "options": {"temperature": 0.8, "num_predict": call.max_output},
-                    },
-                ) as resp:
+                if not use_stream:
+                    resp = await client.post(_u, **call.headers_kwargs(_u), json=req_body)
                     if resp.status_code != 200:
                         self._last_call_bad_status = resp.status_code
+                        self._last_call_bad_body = resp.text
+                        self._last_call_retry_after = llm_client._retry_after_seconds(resp)
+                        return
+                    chunk = resp.json().get("response", "")
+                    if chunk:
+                        self._last_call_received_body = True
+                        sys.stdout.write(chunk); sys.stdout.flush()
+                        full += chunk
+                    return
+                async with client.stream("POST", _u, **call.headers_kwargs(_u), json=req_body) as resp:
+                    if resp.status_code != 200:
+                        self._last_call_bad_status = resp.status_code
+                        self._last_call_bad_body = (await resp.aread()).decode("utf-8", "replace")
+                        self._last_call_retry_after = llm_client._retry_after_seconds(resp)
                         return
                     async for line in resp.aiter_lines():
                         if not line:
@@ -820,6 +833,7 @@ class AdaptivePayloadEngine:
                             data = json.loads(line)
                             chunk = data.get("response", "")
                             if chunk:
+                                self._last_call_received_body = True
                                 sys.stdout.write(chunk)
                                 sys.stdout.flush()
                                 full += chunk
@@ -828,10 +842,6 @@ class AdaptivePayloadEngine:
                         except json.JSONDecodeError:
                             pass
         try:
-            # httpx の scalar timeout は read/connect 等の**操作単位**の無通信 timeout で、
-            # チャンクが届き続ける限り全体は無制限に延びる。llm_stream_timeout_seconds を
-            # 「1応答の上限」として効かせるため streaming 全体を wait_for で有界化する
-            # （超過時は cancel され async context が stream を閉じる）。
             await asyncio.wait_for(_run(), timeout=self.pg.llm_stream_timeout_seconds)
             return full or None
         except (asyncio.TimeoutError, httpx.TimeoutException):
@@ -846,34 +856,55 @@ class AdaptivePayloadEngine:
     async def _stream_openai(self, prompt: str) -> Optional[str]:
         from . import llm_endpoint
         from .payload_gen import resolve_active_call_params
-        call = resolve_active_call_params(self.pg, stream=True, max_tokens=1000)
+        call = resolve_active_call_params(
+            self.pg, stream=True, max_tokens=1000, default_temperature=0.8, model=self.pg.openai_model,
+        )
         if not call.has_credentials("openai"):
             return None
         import httpx
         import asyncio
         full = ""
-        status_holder = {"bad": None}
+        status_holder: dict = {"bad": None}
+        use_stream = (call.capabilities or {}).get("streaming", {}).get("state") != "unsupported"
+        req_body, sent_params = llm_client.build_provider_payload(
+            "openai", self.pg.openai_model, prompt,
+            max_output=call.max_output, temperature=call.temperature,
+            reasoning_effort=call.reasoning_effort, stream=use_stream,
+            dropped=getattr(self, "_stream_dropped", frozenset()),
+            use_max_completion_tokens=bool(getattr(self, "_stream_use_mct", False)),
+        )
+        self._last_call_sent_params = sent_params
 
         async def _run() -> None:
             nonlocal full
             _u = llm_endpoint.chat_completions_url(self.pg.openai_base_url)
             async with llm_gate.async_client(timeout=call.timeout, **call.client_kwargs) as client:
-                async with client.stream(
-                    "POST",
-                    _u,
-                    **call.headers_kwargs(_u),
-                    json={
-                        "model": self.pg.openai_model,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "max_tokens": call.max_output,
-                        "temperature": 0.8,
-                        "stream": True,
-                    },
-                ) as resp:
+                if not use_stream:
+                    resp = await client.post(_u, **call.headers_kwargs(_u), json=req_body)
                     if resp.status_code != 200:
                         status_holder["bad"] = resp.status_code
+                        status_holder["body"] = resp.text
+                        status_holder["ra"] = llm_client._retry_after_seconds(resp)
                         if resp.status_code == 400:
-                            body = (await resp.aread()).decode("utf-8", "replace")
+                            status_holder["refused"] = llm_client.is_content_refusal(400, resp.text)
+                        return
+                    choice = (resp.json().get("choices") or [{}])[0]
+                    if llm_client.is_refusal_choice(choice):
+                        self._last_call_refused = True
+                        return
+                    chunk = (choice.get("message") or {}).get("content") or ""
+                    if chunk:
+                        self._last_call_received_body = True
+                        sys.stdout.write(chunk); sys.stdout.flush()
+                        full += chunk
+                    return
+                async with client.stream("POST", _u, **call.headers_kwargs(_u), json=req_body) as resp:
+                    if resp.status_code != 200:
+                        status_holder["bad"] = resp.status_code
+                        body = (await resp.aread()).decode("utf-8", "replace")
+                        status_holder["body"] = body
+                        status_holder["ra"] = llm_client._retry_after_seconds(resp)
+                        if resp.status_code == 400:
                             status_holder["refused"] = llm_client.is_content_refusal(400, body)
                         return
                     async for line in resp.aiter_lines():
@@ -893,17 +924,18 @@ class AdaptivePayloadEngine:
                                 .get("content", "")
                             )
                             if chunk:
+                                self._last_call_received_body = True
                                 sys.stdout.write(chunk)
                                 sys.stdout.flush()
                                 full += chunk
                         except (json.JSONDecodeError, IndexError, KeyError):
                             pass
         try:
-            # scalar timeout は操作単位のため、streaming 全体を wait_for で有界化する
-            # （llm_stream_timeout_seconds を1応答の上限として効かせる）。
             await asyncio.wait_for(_run(), timeout=call.timeout)
             if status_holder["bad"] is not None:
                 self._last_call_bad_status = status_holder["bad"]
+                self._last_call_bad_body = status_holder.get("body", "")
+                self._last_call_retry_after = status_holder.get("ra")
                 self._last_call_refused = bool(status_holder.get("refused"))
                 console.print(f"[yellow][AdaptiveAI] OpenAI error {status_holder['bad']}[/yellow]")
                 return None
@@ -925,28 +957,23 @@ class AdaptivePayloadEngine:
             return None
         import asyncio
         from .payload_gen import resolve_active_call_params
-        # role 解決済みモデルは async 文脈（use_role("adaptive") 内）でそのまま読める。
         _model = getattr(self.pg, "claude_model", "claude-haiku-4-5-20251001")
-        call = resolve_active_call_params(self.pg, stream=True, max_tokens=1000)
+        call = resolve_active_call_params(self.pg, stream=True, max_tokens=1000, model=_model)
+        claude_kw, sent_params = llm_client.build_provider_payload(
+            "claude", _model, prompt, max_output=call.max_output,
+            temperature=call.temperature, dropped=getattr(self, "_stream_dropped", frozenset()),
+        )
+        self._last_call_sent_params = sent_params
         try:
-            # AsyncAnthropic の単一 create を wait_for(call.timeout) で縛る。executor スレッドを使わない
-            # ので deadline 超過時は cancel で HTTP リクエストごと打ち切られ、猶予も居残りも無い。
-            # max_retries=0 で SDK 内 retry による deadline 超過も防ぐ。
             _c = (client.with_options(timeout=call.timeout, max_retries=0)
                   if hasattr(client, "with_options") else client)
-            resp = await asyncio.wait_for(
-                _c.messages.create(
-                    model=_model,
-                    max_tokens=call.max_output,
-                    messages=[{"role": "user", "content": prompt}],
-                ),
-                timeout=call.timeout,
-            )
+            resp = await asyncio.wait_for(_c.messages.create(**claude_kw), timeout=call.timeout)
             if getattr(resp, "stop_reason", None) == "refusal":
                 self._last_call_refused = True
                 return None
             text = resp.content[0].text if getattr(resp, "content", None) else ""
             if text:
+                self._last_call_received_body = True
                 sys.stdout.write(text)
                 sys.stdout.flush()
             return text or None
@@ -955,10 +982,11 @@ class AdaptivePayloadEngine:
             self._last_call_timeout = True
             return None
         except Exception as e:
-            # APIStatusError 等は HTTP status を持つ（4xx≠429 → 恒久失敗分類に使う）。
             _sc = getattr(e, "status_code", None)
             if isinstance(_sc, int):
                 self._last_call_bad_status = _sc
+            self._last_call_bad_body = str(getattr(e, "body", "") or e)
+            self._last_call_retry_after = llm_client._retry_after_seconds(getattr(e, "response", None))
             self._last_call_error = True
             self._last_call_refused = llm_client.is_content_refusal(_sc, e)
             console.print(f"[yellow][AdaptiveAI] Claude error: {type(e).__name__}[/yellow]")
@@ -967,29 +995,35 @@ class AdaptivePayloadEngine:
     async def _call_gemini(self, prompt: str) -> Optional[str]:
         """Gemini (non-streaming — prints full response after completion)."""
         from .payload_gen import resolve_active_call_params
-        call = resolve_active_call_params(self.pg, stream=True, max_tokens=1000)
+        call = resolve_active_call_params(self.pg, stream=True, max_tokens=1000, model=self.pg.gemini_model)
         if not call.has_credentials("gemini"):
             return None
         import httpx
         try:
             url = call.gemini_url(self.pg.gemini_model)
-            _body: dict = {"contents": [{"parts": [{"text": prompt}]}]}
-            _conn = self.pg.active_connection() if callable(getattr(self.pg, "active_connection", None)) else None
-            if _conn is not None and _conn.max_output is not None:
-                _body["generationConfig"] = {"maxOutputTokens": call.max_output}
+            _body, sent_params = llm_client.build_provider_payload(
+                "gemini", self.pg.gemini_model, prompt,
+                max_output=call.max_output if call.role_max_output_set else None,
+                temperature=call.temperature,
+                include_max_output=call.role_max_output_set,
+                dropped=getattr(self, "_stream_dropped", frozenset()),
+            )
+            self._last_call_sent_params = sent_params
             async with llm_gate.async_client(timeout=call.timeout, **call.client_kwargs) as client:
                 resp = await client.post(url, **call.headers_kwargs(url), json=_body)
-            # 判定結果は await（client の close）の後で書く（並行呼び出しに上書きさせない）。
             if resp.status_code == 200:
                 data = resp.json()
                 if llm_client._gemini_block_reason(data) is not None:
                     self._last_call_refused = True
                     return None
                 text = data["candidates"][0]["content"]["parts"][0]["text"]
+                self._last_call_received_body = bool(text)
                 sys.stdout.write(text)
                 sys.stdout.flush()
                 return text
             self._last_call_bad_status = resp.status_code
+            self._last_call_bad_body = resp.text
+            self._last_call_retry_after = llm_client._retry_after_seconds(resp)
             self._last_call_refused = llm_client.is_content_refusal(resp.status_code, resp.text)
             console.print(f"[yellow][AdaptiveAI] Gemini error {resp.status_code}[/yellow]")
         except httpx.TimeoutException:

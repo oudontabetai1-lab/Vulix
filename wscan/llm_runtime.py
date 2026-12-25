@@ -1504,18 +1504,22 @@ class LLMAnalysisRuntime:
             )
             return SubmitResult(False, None, JobState.OMITTED.value, "background_disabled", result_id=rec.result_id)
 
-        if self.pg is None or provider == "none":
+        snap = getattr(self.pg, "config_snapshot", None) if self.pg is not None else None
+        role_disabled = bool(snap is not None and role and hasattr(snap, "is_role_disabled") and snap.is_role_disabled(role))
+        role_err = (snap.role_error(role) if (snap is not None and role and hasattr(snap, "role_error")) else "")
+        if self.pg is None or role_disabled or role_err or provider == "none":
+            reason = f"llm_role_disabled:{role}" if role_disabled else (role_err or "llm_disabled")
             rec = self._save_result(
-                job_id=None, spec=spec, status="omitted", reason="llm_disabled",
+                job_id=None, spec=spec, status="omitted", reason=reason,
                 provider=provider, role=role, model=model,
             )
             self._counters["omitted"] += 1
             self._record_audit(
                 "job_omitted", kind=norm_kind, subject_id=spec.subject_id,
                 subject_version=spec.subject_version, status="omitted",
-                reason="llm_disabled", provider=provider, role=role, model=model,
+                reason=reason, provider=provider, role=role, model=model,
             )
-            return SubmitResult(False, None, JobState.OMITTED.value, "llm_disabled", result_id=rec.result_id)
+            return SubmitResult(False, None, JobState.OMITTED.value, reason, result_id=rec.result_id)
 
         if self._is_key_unavailable(model, role):
             reason = "llm_unavailable" if self._is_provider_unavailable(role) else "llm_model_unavailable"
@@ -2072,12 +2076,19 @@ class LLMAnalysisRuntime:
                     model = self._resolve_model(role)
                     key = llm_client.availability_key(self.pg, model=model) if self.pg is not None else ("none", "", "")
 
-                    # 1. 可用性ショートサーキット
-                    if self.pg is None or provider == "none" or self._is_key_unavailable(model, role):
+                    # 1. 可用性ショートサーキット（役割ごとの無効化・接続不備を他役割へ波及させない）
+                    snap = getattr(self.pg, "config_snapshot", None) if self.pg is not None else None
+                    role_disabled = bool(snap is not None and role and hasattr(snap, "is_role_disabled") and snap.is_role_disabled(role))
+                    role_err = (snap.role_error(role) if (snap is not None and role and hasattr(snap, "role_error")) else "")
+                    if self.pg is None or role_disabled or role_err or provider == "none" or self._is_key_unavailable(model, role):
                         reason = (
-                            "llm_disabled"
-                            if (self.pg is None or provider == "none")
-                            else ("llm_unavailable" if self._is_provider_unavailable(role) else "llm_model_unavailable")
+                            f"llm_role_disabled:{role}"
+                            if role_disabled
+                            else (role_err if role_err else (
+                                "llm_disabled"
+                                if (self.pg is None or provider == "none")
+                                else ("llm_unavailable" if self._is_provider_unavailable(role) else "llm_model_unavailable")
+                            ))
                         )
                         rec = self._save_result(
                             job_id=job.id, spec=spec, status="omitted", reason=reason,

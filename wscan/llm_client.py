@@ -296,7 +296,7 @@ async def run_with_fallback(pg, attempt):
             (s for s in ("transient", "budget", "denied") if s in statuses),
             (statuses or ["unavailable"])[0],
         )
-    if status in SWITCHABLE_STATUSES and reason not in ("provider_none", "policy_disabled"):
+    if status in SWITCHABLE_STATUSES and reason not in ("provider_none", "policy_disabled", "role_disabled"):
         report = getattr(pg, "report_llm_exhausted", None)
         if inspect.iscoroutinefunction(report):
             await report(reason)
@@ -384,6 +384,8 @@ def _retry_after_seconds(response: Any, cap: float = 8.0) -> float | None:
         return None
     value = headers.get("Retry-After")
     if value is None:
+        value = headers.get("retry-after")
+    if value is None:
         return None
     try:
         seconds = float(value)
@@ -392,6 +394,220 @@ def _retry_after_seconds(response: Any, cap: float = 8.0) -> float | None:
     if seconds < 0:
         return None
     return min(cap, seconds)
+
+
+_REASONING_MODEL_RE = re.compile(r"^(?:o1|o3|o4|gpt-5)(?:$|[-_./])", re.I)
+_UNSUPPORTED_PARAM_HINT = re.compile(
+    r"unsupported|unrecognized|not[_ ]supported|unknown (?:name|field|parameter|argument)"
+    r"|does not support|only the default|invalid (?:option|parameter)|extra inputs are not permitted",
+    re.I,
+)
+_KNOWN_DROPPABLE_PARAMS = ("reasoning_effort", "temperature", "max_tokens", "max_completion_tokens")
+
+
+def is_reasoning_model(model: str) -> bool:
+    """OpenAI の reasoning 系モデル（max_completion_tokens を使う系統）か（純粋）。"""
+    return bool(_REASONING_MODEL_RE.match(str(model or "").strip()))
+
+
+def detect_unsupported_param_400(
+    status_code: Any,
+    body: Any,
+    sent_params: set[str] | frozenset[str],
+) -> tuple[str, str] | None:
+    """HTTP 400 の応答が送信済みパラメータの非対応を明示しているときだけ ``(action, param)`` を返す（純粋）。"""
+    if status_code != 400 or not sent_params or is_content_refusal(400, body):
+        return None
+    raw = str(body or "")
+    msg, err_param = raw, ""
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            err = parsed.get("error") if isinstance(parsed.get("error"), dict) else parsed
+            msg = str(err.get("message") or raw)
+            err_param = str(err.get("param") or "").strip()
+    except (TypeError, ValueError):
+        pass
+    if not _UNSUPPORTED_PARAM_HINT.search(msg):
+        return None
+    candidates = [p for p in _KNOWN_DROPPABLE_PARAMS if p in sent_params]
+    matched = err_param if err_param in candidates else next(
+        (p for p in candidates if re.search(rf"(?<![A-Za-z0-9_]){re.escape(p)}(?![A-Za-z0-9_])", msg)),
+        "",
+    )
+    if not matched:
+        return None
+    if matched == "max_tokens" and "max_completion_tokens" in msg:
+        return ("swap_max_completion_tokens", "max_tokens")
+    return ("drop", matched)
+
+
+def check_context_window(call: Any, prompt: Any) -> str:
+    """確認済み context_window を超える見積りなら切り詰めず拒否理由を返す（純粋）。"""
+    caps = getattr(call, "capabilities", None)
+    if not isinstance(caps, dict):
+        return ""
+    cw = caps.get("context_window") or {}
+    limit = cw.get("value") if cw.get("state") == "supported" else None
+    if not isinstance(limit, int) or limit <= 0:
+        return ""
+    est_in = max(1, (len(prompt) + 3) // 4) if isinstance(prompt, str) and prompt else 0
+    if est_in + max(0, int(getattr(call, "max_output", 0) or 0)) > limit:
+        return "context_window_exceeded"
+    return ""
+
+
+def build_provider_payload(
+    provider: str,
+    model: str,
+    prompt: str,
+    *,
+    max_output: int | None,
+    temperature: float | None,
+    reasoning_effort: str | None = None,
+    stream: bool = False,
+    include_max_output: bool = True,
+    dropped: frozenset[str] | set[str] = frozenset(),
+    use_max_completion_tokens: bool = False,
+) -> tuple[dict[str, Any], set[str]]:
+    """provider ごとの要求本文と送信したパラメータ集合を組み立てる（純粋）。
+
+    未指定のパラメータは付けず、非対応 provider には reasoning_effort を一切送らない。
+    """
+    sent: set[str] = set()
+    if provider == "openai":
+        body: dict[str, Any] = {"model": model, "messages": [{"role": "user", "content": prompt}]}
+        use_re = bool(reasoning_effort) and "reasoning_effort" not in dropped
+        use_mct = use_max_completion_tokens or is_reasoning_model(model) or use_re
+        if include_max_output and max_output is not None:
+            mkey = "max_completion_tokens" if use_mct else "max_tokens"
+            if mkey not in dropped:
+                body[mkey] = max_output
+                sent.add(mkey)
+        if temperature is not None and "temperature" not in dropped:
+            body["temperature"] = temperature
+            sent.add("temperature")
+        if use_re:
+            body["reasoning_effort"] = reasoning_effort
+            sent.add("reasoning_effort")
+        if stream:
+            body["stream"] = True
+        return body, sent
+    if provider == "claude":
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "max_tokens": max_output,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        sent.add("max_tokens")
+        if temperature is not None and "temperature" not in dropped:
+            kwargs["extra_body"] = {"temperature": temperature}
+            sent.add("temperature")
+        return kwargs, sent
+    if provider == "gemini":
+        body = {"contents": [{"parts": [{"text": prompt}]}]}
+        gen_cfg: dict[str, Any] = {}
+        if include_max_output and max_output is not None and "max_tokens" not in dropped:
+            gen_cfg["maxOutputTokens"] = max_output
+            sent.add("max_tokens")
+        if temperature is not None and "temperature" not in dropped:
+            gen_cfg["temperature"] = temperature
+            sent.add("temperature")
+        if gen_cfg:
+            body["generationConfig"] = gen_cfg
+        return body, sent
+    # ollama
+    opts: dict[str, Any] = {}
+    if temperature is not None and "temperature" not in dropped:
+        opts["temperature"] = temperature
+        sent.add("temperature")
+    if include_max_output and max_output is not None and "max_tokens" not in dropped:
+        opts["num_predict"] = max_output
+        sent.add("max_tokens")
+    body = {"model": model, "prompt": prompt, "stream": bool(stream)}
+    if opts:
+        body["options"] = opts
+    return body, sent
+
+
+def record_runtime_auth_error(call: Any, status_code: Any) -> None:
+    """実推論で 401/403 を観測したときキャッシュ状態を更新する。"""
+    if status_code not in (401, 403) or call is None:
+        return
+    from . import llm_cache
+    llm_cache.record_runtime_auth_status(
+        getattr(call, "conn_id", "default"),
+        getattr(call, "conn_revision", 0),
+        int(status_code),
+        is_saved=bool(getattr(call, "is_saved", False)),
+    )
+
+
+async def run_stream_attempts(
+    pg: Any,
+    owner: Any,
+    prompt: str,
+    *,
+    purpose: str,
+    role: str,
+    max_tokens: int,
+    invoke,
+):
+    """逐次表示経路（planner / mutate）の共通実行ループ。
+
+    - 確認済み context_window 超過時は送らず denied を返す。
+    - 本文を受け取り始める前（``_last_call_received_body`` が False）に限り、
+      429 / 529 を ``max_retries`` 回まで再試行し、400 のパラメータ非対応を 1 回だけ外して送り直す。
+    - 本文を受け取り始めた後は一切再試行しない。
+    """
+    from .payload_gen import resolve_active_call_params
+
+    provider = pg.provider
+    model = getattr(pg, f"{provider}_model", "") or ""
+    call = resolve_active_call_params(pg, stream=True, max_tokens=max_tokens, model=model)
+    if cw_reason := check_context_window(call, prompt):
+        return None, None, 0, call, cw_reason
+    max_retries = max(0, int(call.max_retries))
+    dropped: set[str] = set()
+    use_mct = False
+    param_retried = False
+    attempt = 0
+    raw = None
+    bound = None
+    while attempt <= max_retries:
+        new_call_state()
+        with llm_gate.bind_pg(pg, purpose=purpose, provider=provider) as bound:
+            async with call.slot():
+                raw = await invoke(dropped, use_mct)
+        if bound.redirect_status:
+            owner._last_call_bad_status = bound.redirect_status
+        bad = getattr(owner, "_last_call_bad_status", None)
+        record_runtime_auth_error(call, bad)
+        if bound.denied or bound.redirect_status:
+            break
+        received_body = bool(getattr(owner, "_last_call_received_body", False))
+        if not received_body and not param_retried and bad == 400:
+            sent_params = getattr(owner, "_last_call_sent_params", frozenset())
+            bad_body = getattr(owner, "_last_call_bad_body", "")
+            drop_action = detect_unsupported_param_400(400, bad_body, sent_params)
+            if drop_action is not None:
+                param_retried = True
+                act, pname = drop_action
+                if act == "swap_max_completion_tokens":
+                    use_mct = True
+                else:
+                    dropped.add(pname)
+                llm_gate.note(pg, f"llm_param_dropped:{pname}:{role or provider}")
+                continue
+        if not received_body and bad in (429, 529) and attempt < max_retries:
+            ra = getattr(owner, "_last_call_retry_after", None)
+            if ra is None and bound.response is not None:
+                ra = _retry_after_seconds(bound.response)
+            await asyncio.sleep(ra if ra is not None else backoff_seconds(attempt))
+            attempt += 1
+            continue
+        break
+    return raw, bound, attempt, call, ""
 
 
 def template_version(name: str, template: str = "") -> str:
@@ -554,7 +770,8 @@ async def complete_text(
     prompt,
     *,
     max_tokens=400,
-    temperature=0.3,
+    temperature=None,
+    default_temperature=0.3,
     timeout=None,
     retries=None,
     return_status=False,
@@ -571,7 +788,8 @@ async def complete_text(
     async def _attempt():
         # 毎回元の prompt から送信判定と機密最小化をやり直す。
         return await _complete_once(
-            pg, prompt, max_tokens=max_tokens, temperature=temperature, timeout=timeout,
+            pg, prompt, max_tokens=max_tokens, temperature=temperature,
+            default_temperature=default_temperature, timeout=timeout,
             retries=retries, caller=caller,
             prompt_template_version=prompt_template_version, evidence=evidence,
         )
@@ -581,7 +799,7 @@ async def complete_text(
 
 
 async def _complete_once(
-    pg, prompt, *, max_tokens, temperature, timeout, retries, caller,
+    pg, prompt, *, max_tokens, temperature, default_temperature, timeout, retries, caller,
     prompt_template_version, evidence,
 ) -> tuple[str | None, CompletionStatus, str]:
     """現在の接続で 1 回分（再試行込み）を実行し ``(text, status, reason)`` を返す。"""
@@ -593,6 +811,9 @@ async def _complete_once(
         llm_gate.note(pg, f"llm_corrupt_settings:{_reason}")
         return None, "unavailable", "settings_corrupt"
     _role_pre = pg.current_role() if hasattr(pg, "current_role") else ""
+    if _role_pre and _snap is not None and _snap.is_role_disabled(_role_pre):
+        llm_gate.note(pg, f"llm_role_disabled:{_role_pre}")
+        return None, "unavailable", "role_disabled"
     if _role_pre and _snap is not None and (rerr := _snap.role_error(_role_pre)):
         llm_gate.note(pg, rerr)
         return None, "unavailable", rerr
@@ -637,7 +858,10 @@ async def _complete_once(
     prompt = egress.sanitized_prompt
 
     from .payload_gen import resolve_active_call_params
-    call = resolve_active_call_params(pg, timeout=timeout, retries=retries, max_tokens=max_tokens)
+    call = resolve_active_call_params(
+        pg, timeout=timeout, retries=retries, max_tokens=max_tokens,
+        temperature=temperature, default_temperature=default_temperature, model=_model,
+    )
     try:
         request_timeout = float(call.timeout)
         max_retries = max(0, int(call.max_retries))
@@ -645,6 +869,8 @@ async def _complete_once(
         _mark_pg_unavailable(pg, "unavailable", caller, key=_key)
         return None, "unavailable", "unavailable"
     eff_max_tokens = call.max_output
+    if cw_reason := check_context_window(call, prompt):
+        return None, "denied", cw_reason
 
     api_key = None
     anthropic_client = None
@@ -719,28 +945,34 @@ async def _complete_once(
                 wave_errors.append(f"llm_timeout:{caller}:{_role or provider}")
         return text, status, bound.denied if status == "denied" else status
 
-    for attempt in range(max_retries + 1):
+    dropped_params: set[str] = set()
+    use_mct = False
+    param_retried = False
+    attempt = 0
+    while attempt <= max_retries:
         retry_after = None
+        sent_params: set[str] = set()
+        err_status: int | None = None
+        err_body: str = ""
         # bind は試行ごとに作り直す。
         with llm_gate.bind_pg(pg, purpose=caller, provider=provider) as bound:
             try:
                 async with call.slot():
                     if provider == "claude":
-                        # complete_text は自前で retry ループを持つので、SDK 内蔵の retry は使わず
-                        # 監査行の retries を正本にする。
                         _claude = (
                             anthropic_client.with_options(max_retries=0)
                             if hasattr(anthropic_client, "with_options")
                             else anthropic_client
                         )
+                        claude_kw, sent_params = build_provider_payload(
+                            "claude", pg.claude_model, prompt,
+                            max_output=eff_max_tokens, temperature=call.temperature,
+                            dropped=dropped_params,
+                        )
                         response = await asyncio.to_thread(
                             llm_gate.run_bound, bound, _claude.messages.create,
-                            model=pg.claude_model,
-                            max_tokens=eff_max_tokens,
-                            # anthropic 1.x の create は temperature 引数を持たない（本文には同じく載る）。
-                            extra_body={"temperature": temperature},
                             timeout=request_timeout,
-                            messages=[{"role": "user", "content": prompt}],
+                            **claude_kw,
                         )
                         if getattr(response, "stop_reason", None) == "refusal":
                             return _finish(None, "blocked", attempt)
@@ -755,46 +987,21 @@ async def _complete_once(
                         return _finish(text, "ok", attempt)
 
                     async with llm_gate.async_client(timeout=request_timeout, **call.client_kwargs) as client:
+                        req_body, sent_params = build_provider_payload(
+                            provider, _model, prompt,
+                            max_output=eff_max_tokens, temperature=call.temperature,
+                            reasoning_effort=call.reasoning_effort, stream=False,
+                            dropped=dropped_params, use_max_completion_tokens=use_mct,
+                        )
                         if provider == "openai":
                             _u = llm_endpoint.chat_completions_url(pg.openai_base_url)
-                            response = await client.post(
-                                _u,
-                                **call.headers_kwargs(_u),
-                                json={
-                                    "model": pg.openai_model,
-                                    "messages": [{"role": "user", "content": prompt}],
-                                    "max_tokens": eff_max_tokens,
-                                    "temperature": temperature,
-                                },
-                            )
+                            response = await client.post(_u, **call.headers_kwargs(_u), json=req_body)
                         elif provider == "gemini":
                             url = call.gemini_url(pg.gemini_model)
-                            response = await client.post(
-                                url,
-                                **call.headers_kwargs(url),
-                                json={
-                                    "contents": [{"parts": [{"text": prompt}]}],
-                                    "generationConfig": {
-                                        "maxOutputTokens": eff_max_tokens,
-                                        "temperature": temperature,
-                                    },
-                                },
-                            )
+                            response = await client.post(url, **call.headers_kwargs(url), json=req_body)
                         else:
                             _u = f"{pg.ollama_url}/api/generate"
-                            response = await client.post(
-                                _u,
-                                **call.headers_kwargs(_u),
-                                json={
-                                    "model": pg.ollama_model,
-                                    "prompt": prompt,
-                                    "stream": False,
-                                    "options": {
-                                        "temperature": temperature,
-                                        "num_predict": eff_max_tokens,
-                                    },
-                                },
-                            )
+                            response = await client.post(_u, **call.headers_kwargs(_u), json=req_body)
 
                 if response.status_code == 200:
                     try:
@@ -822,19 +1029,44 @@ async def _complete_once(
                     except (ValueError, TypeError, KeyError, IndexError) as exc:
                         raise _RetryableResponseError(str(exc)) from exc
 
-                if is_content_refusal(response.status_code, getattr(response, "text", "")):
+                err_status = response.status_code
+                err_body = getattr(response, "text", "") or ""
+                if is_content_refusal(err_status, err_body):
                     return _finish(None, "blocked", attempt)
-                failure: Any = response.status_code
+                failure: Any = err_status
                 retry_after = _retry_after_seconds(response)
             except Exception as exc:
-                if is_content_refusal(getattr(exc, "status_code", None), exc):
+                err_status = getattr(exc, "status_code", None)
+                err_body = str(getattr(exc, "body", "") or exc)
+                if is_content_refusal(err_status, exc):
                     return _finish(None, "blocked", attempt)
+                retry_after = _retry_after_seconds(getattr(exc, "response", None) or bound.response)
                 failure = exc
         # SDK は hook の例外を接続エラーに包むので、bind に残った理由を先に見る。
         if bound.denied:
             return _finish(None, "denied", attempt, failure)
         if bound.redirect_status:
             failure = bound.redirect_status
+        record_runtime_auth_error(call, err_status)
+
+        # 送信パラメータが原因の 400 は、そのパラメータを外して 1 回だけ送り直す。
+        if not param_retried and err_status == 400:
+            drop_action = detect_unsupported_param_400(400, err_body, sent_params)
+            if drop_action is not None:
+                param_retried = True
+                act, pname = drop_action
+                if act == "swap_max_completion_tokens":
+                    use_mct = True
+                else:
+                    dropped_params.add(pname)
+                llm_gate.note(pg, f"llm_param_dropped:{pname}:{_role or provider}")
+                if pname == "reasoning_effort" and call.is_saved:
+                    from . import llm_cache
+                    llm_cache.update_model_capabilities(
+                        call.conn_id, call.conn_revision, _model,
+                        {"reasoning_effort": {"state": "unsupported", "source": "provider_response"}},
+                    )
+                continue
 
         retryable = is_retryable(failure)
         if attempt >= max_retries or not retryable:
@@ -842,5 +1074,6 @@ async def _complete_once(
             return _finish(None, status, attempt, failure)
         delay = retry_after if retry_after is not None else backoff_seconds(attempt)
         await asyncio.sleep(delay)
+        attempt += 1
 
     return _finish(None, "transient", max_retries)

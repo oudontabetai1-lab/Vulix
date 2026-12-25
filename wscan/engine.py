@@ -933,6 +933,8 @@ def _adaptive_llm_fixable(pg) -> bool:
     snapshot = getattr(pg, "config_snapshot", None)
     if snapshot is None:
         return False
+    if hasattr(snapshot, "is_role_disabled") and snapshot.is_role_disabled("adaptive"):
+        return False
     if snapshot.corrupt_blocked or snapshot.role_error("adaptive"):
         return True
     from . import llm_privacy

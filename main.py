@@ -1548,25 +1548,31 @@ def _load_saved_llm_state(monitor=None) -> tuple[Any, bool]:
     return data.get("llm"), backup.exists()
 
 
+def _has_yaml_role_settings(yaml_cfg) -> bool:
+    return bool(isinstance(yaml_cfg, dict) and (yaml_cfg.get("disabled_roles") or yaml_cfg.get("params")))
+
+
 def _cli_saved_llm(args):
-    """CLI の検査で使う保存接続の状態。保存が無ければ None。"""
+    """CLI の検査で使う保存接続・役割設定の状態。保存も YAML 役割設定も無ければ None。"""
     saved_raw, corrupt = _load_saved_llm_state()
-    if saved_raw is None and not corrupt:
+    yaml_cfg = _CFG.get("llm_raw") if isinstance(_CFG.get("llm_raw"), dict) else {}
+    if saved_raw is None and not corrupt and not _has_yaml_role_settings(yaml_cfg):
         return None
     from wscan.llm_profiles import SavedLLM
 
     # 引数で指定したか、fast モードなどが既定から変えた provider は保存値より優先する。
     explicit = getattr(args, "llm_explicit", True) or args.llm != _CFG.get("llm_provider", "ollama")
     models = {p: getattr(args, f"{p}_model") for p in getattr(args, "llm_model_explicit", ())}
-    yaml_cfg = _CFG.get("llm_raw") if isinstance(_CFG.get("llm_raw"), dict) else {}
     return SavedLLM(saved_raw, corrupt, yaml_cfg, explicit, models=models)
 
 
 def _serve_saved_llm(cfg: dict, monitor):
-    """serve の scan（Hybrid の Phase 2 を含む）で使う保存接続の状態。保存も指定も無ければ None。"""
+    """serve の scan（Hybrid の Phase 2 を含む）で使う保存接続・役割設定の状態。無ければ None。"""
     conn_id = str(cfg.get("llm_connection") or "").strip()
     saved_raw, corrupt = _load_saved_llm_state(monitor)
-    if saved_raw is None and not corrupt and not conn_id:
+    yaml_cfg = (monitor.llm_yaml_cfg if (monitor is not None and monitor.llm_yaml_cfg is not None)
+                else (_CFG.get("llm_raw") if isinstance(_CFG.get("llm_raw"), dict) else {}))
+    if saved_raw is None and not corrupt and not conn_id and not _has_yaml_role_settings(yaml_cfg):
         return None
     from wscan import llm_endpoint
     from wscan.llm_profiles import SavedLLM
@@ -1575,21 +1581,22 @@ def _serve_saved_llm(cfg: dict, monitor):
     if conn_id:
         resolved = _resolve_serve_llm(cfg, monitor, mode="scan")
         models = {llm_endpoint.canonical_provider(resolved.provider): resolved.model}
-    yaml_cfg = (monitor.llm_yaml_cfg if (monitor is not None and monitor.llm_yaml_cfg is not None)
-                else (_CFG.get("llm_raw") if isinstance(_CFG.get("llm_raw"), dict) else {}))
     explicit = any(cfg.get(k) for k in ("llm", "openai_base_url", "ollama_url"))
     return SavedLLM(saved_raw, corrupt, yaml_cfg, explicit, conn_id, models)
 
 
 def _resolve_serve_llm(cfg: dict, monitor, *, mode: str):
-    """serve の scan / hybrid / agent 要求から保存接続を含む LLM 設定を解決する。"""
+    """serve の scan / hybrid / agent 要求から保存接続・役割設定を含む LLM 設定を解決する。"""
     from wscan.llm_profiles import resolve_request_connection
 
     saved_raw, corrupt = _load_saved_llm_state(monitor)
-    if saved_raw is None and not corrupt and not str(cfg.get("llm_connection") or "").strip():
-        return None
     yaml_cfg = (monitor.llm_yaml_cfg if (monitor is not None and monitor.llm_yaml_cfg is not None)
                 else (_CFG.get("llm_raw") if isinstance(_CFG.get("llm_raw"), dict) else {}))
+    if (saved_raw is None and not corrupt and not str(cfg.get("llm_connection") or "").strip()
+            and not _has_yaml_role_settings(yaml_cfg)
+            and not (isinstance(yaml_cfg.get("role_connections"), dict) and any(k in yaml_cfg["role_connections"] for k in ("agent", "recon")))
+            and not (isinstance(yaml_cfg.get("models"), dict) and any(k in yaml_cfg["models"] for k in ("agent", "recon")))):
+        return None
     default_cfg = monitor.default_scan_cfg if monitor is not None else _CFG
     return resolve_request_connection(
         cfg, yaml_cfg=yaml_cfg, default_scan_cfg=default_cfg,
@@ -1598,28 +1605,28 @@ def _resolve_serve_llm(cfg: dict, monitor, *, mode: str):
 
 
 def _agent_llm_fallbacks(provider: str, model: str, ollama_url: str, base_url: str,
-                         monitor=None) -> list:
+                         monitor=None, *, role: str = "agent") -> list:
     """Agent の起動前の候補選択に使う、config の明示されたフォールバック候補。"""
     from wscan.payload_gen import agent_fallback_targets
 
     return agent_fallback_targets(
-        _CFG, provider=provider, model=model or "", ollama_url=ollama_url, base_url=base_url or "",
+        _CFG, provider=provider, model=model or "", ollama_url=ollama_url, base_url=base_url or "", role=role,
     )
 
 
 def _agent_llm_fallback_args(provider: str, model: str, ollama_url: str, base_url: str,
-                             saved_llm, secret_store) -> dict:
+                             saved_llm, secret_store, *, role: str = "agent", snapshot=None) -> dict:
     """``AgentEngine`` へ渡す候補。保存接続があれば、候補が使う接続と秘密も添える。"""
     if saved_llm is None:
-        return {"llm_fallbacks": _agent_llm_fallbacks(provider, model, ollama_url, base_url),
-                "secret_store": secret_store}
+        return {"llm_fallbacks": _agent_llm_fallbacks(provider, model, ollama_url, base_url, role=role),
+                "config_snapshot": snapshot, "secret_store": secret_store}
     from wscan.payload_gen import agent_fallback_targets
 
-    targets, snapshot, fallback_store = agent_fallback_targets(
+    targets, fb_snap, fallback_store = agent_fallback_targets(
         _CFG, provider=provider, model=model or "", ollama_url=ollama_url, base_url=base_url or "",
-        saved_llm=saved_llm, with_saved=True,
+        saved_llm=saved_llm, with_saved=True, role=role,
     )
-    return {"llm_fallbacks": targets, "config_snapshot": snapshot,
+    return {"llm_fallbacks": targets, "config_snapshot": snapshot or fb_snap,
             "secret_store": secret_store or fallback_store}
 
 
@@ -3149,6 +3156,16 @@ async def run_agent(args):
             error="--resume には元の Agent 出力先を --output DIR で指定してください。",
         )
 
+    _cli_saved_raw, _cli_corrupt = _load_saved_llm_state()
+    _cli_yaml = _CFG.get("llm_raw") if isinstance(_CFG.get("llm_raw"), dict) else {}
+    if _cli_saved_raw is not None or _cli_corrupt or _has_yaml_role_settings(_cli_yaml):
+        from wscan.llm_profiles import resolve_llm_config as _resolve_cli_llm
+        _cli_snap = _resolve_cli_llm(_cli_yaml, os.environ, _cli_saved_raw, corrupt_backup=_cli_corrupt)
+        if _cli_snap.is_role_disabled("agent"):
+            return AgentScanResult(target_url=getattr(args, "url", ""), error="llm_role_disabled:agent")
+        if _rerr := _cli_snap.role_error("agent"):
+            return AgentScanResult(target_url=getattr(args, "url", ""), error=_rerr)
+
     # 外部 OpenAI 互換（tsuzumi2 等）のベース URL は AgentEngine 経由で明示的に渡す。
     # グローバル env は書き換えない（serve での operator 設定を壊さないため）。
     _agent_base = _effective_llm_base_url(args)
@@ -4426,7 +4443,11 @@ async def run_serve(args):
                 _agent_saved = _resolved_agent.saved_connection if _resolved_agent else None
                 _agent_store = _resolved_agent.secret_store if _agent_saved else None
                 _agent_block = ""
-                if _resolved_agent and _resolved_agent.corrupt_blocked:
+                if _resolved_agent and _resolved_agent.role_disabled:
+                    _agent_block = "llm_role_disabled:agent"
+                elif _resolved_agent and _resolved_agent.role_error:
+                    _agent_block = _resolved_agent.role_error
+                elif _resolved_agent and _resolved_agent.corrupt_blocked:
                     _agent_block = (_resolved_agent.unusable_reasons or ("settings_corrupt",))[0]
                 elif _agent_saved is not None:
                     from wscan.llm_agent_browser import agent_saved_connection_error
@@ -4440,14 +4461,20 @@ async def run_serve(args):
                         "findings": [], "completion_reasons": [_agent_block],
                     })
                     return
+                _ag_has_role = bool(_resolved_agent and _resolved_agent.snapshot and (
+                    _resolved_agent.snapshot.has_role_override("agent")
+                    or "agent" in dict(_resolved_agent.snapshot.role_models)
+                ))
                 _ag_prov = (_agent_saved.raw_provider if _agent_saved else (
-                    _resolved_agent.provider if (_resolved_agent and cfg.get("llm_connection")) else (cfg.get("llm", "claude") or "claude")))
-                _ag_model = ((_resolved_agent.model if (_resolved_agent and (_agent_saved or cfg.get("llm_connection"))) else "")
+                    _resolved_agent.provider if (_resolved_agent and (_ag_has_role or cfg.get("llm_connection")))
+                    else (cfg.get("llm", "claude") or "claude")))
+                _ag_model = ((_resolved_agent.model if (_resolved_agent and (_agent_saved or _ag_has_role or cfg.get("llm_connection"))) else "")
                              or cfg.get("agent_model", "") or "")
                 _ag_oll = (_agent_saved.base_url if (_agent_saved and _agent_saved.provider == "ollama")
-                           else (cfg.get("agent_ollama_url", "http://localhost:11434") or "http://localhost:11434"))
+                           else (_resolved_agent.ollama_url if (_resolved_agent and _ag_has_role and _ag_prov == "ollama")
+                                 else (cfg.get("agent_ollama_url", "http://localhost:11434") or "http://localhost:11434")))
                 _ag_base = (_agent_saved.base_url if (_agent_saved and _agent_saved.provider != "ollama")
-                            else (_resolved_agent.base_url if (_resolved_agent and cfg.get("llm_connection")) else _scan_base))
+                            else (_resolved_agent.base_url if (_resolved_agent and (_ag_has_role or cfg.get("llm_connection"))) else _scan_base))
                 agent_engine = AgentEngine(
                     url=url,
                     output_dir=monitor.reserved_output_dir(),
@@ -4457,7 +4484,8 @@ async def run_serve(args):
                     ollama_url=_ag_oll,
                     llm_base_url=_ag_base,
                     **_agent_llm_fallback_args(_ag_prov, _ag_model, _ag_oll, _ag_base,
-                                               _agent_saved_fallback_state(monitor), _agent_store),
+                                               _agent_saved_fallback_state(monitor), _agent_store,
+                                               role="agent", snapshot=_resolved_agent.snapshot if _resolved_agent else None),
                     **_agent_selected_key_args(_resolved_agent),
                     llm_timeout_seconds=_saved_limit(cfg, "llm_timeout_seconds", _timeouts["llm_timeout"],
                                                      _agent_saved.timeout if _agent_saved else None),
@@ -4614,7 +4642,11 @@ async def run_serve(args):
             _recon_saved = _resolved_recon.saved_connection if _resolved_recon else None
             _recon_store = _resolved_recon.secret_store if _recon_saved else None
             _recon_skip_reason = ""
-            if _resolved_recon and _resolved_recon.corrupt_blocked:
+            if _resolved_recon and _resolved_recon.role_disabled:
+                _recon_skip_reason = "llm_role_disabled:recon"
+            elif _resolved_recon and _resolved_recon.role_error:
+                _recon_skip_reason = _resolved_recon.role_error
+            elif _resolved_recon and _resolved_recon.corrupt_blocked:
                 _recon_skip_reason = (_resolved_recon.unusable_reasons or ("settings_corrupt",))[0]
             elif _recon_saved is not None:
                 from wscan.llm_agent_browser import agent_saved_connection_error
@@ -4630,14 +4662,20 @@ async def run_serve(args):
             try:
                 if _recon_skip_reason:
                     raise _SkipHybridRecon()
+                _rc_has_role = bool(_resolved_recon and _resolved_recon.snapshot and (
+                    _resolved_recon.snapshot.has_role_override("recon")
+                    or "recon" in dict(_resolved_recon.snapshot.role_models)
+                ))
                 _rc_prov = (_recon_saved.raw_provider if _recon_saved else (
-                    _resolved_recon.provider if (_resolved_recon and cfg.get("llm_connection")) else (cfg.get("hybrid_llm", "claude") or "claude")))
-                _rc_model = ((_resolved_recon.model if (_resolved_recon and (_recon_saved or cfg.get("llm_connection"))) else "")
+                    _resolved_recon.provider if (_resolved_recon and (_rc_has_role or cfg.get("llm_connection")))
+                    else (cfg.get("hybrid_llm", "claude") or "claude")))
+                _rc_model = ((_resolved_recon.model if (_resolved_recon and (_recon_saved or _rc_has_role or cfg.get("llm_connection"))) else "")
                              or cfg.get("hybrid_model", "") or "")
                 _rc_oll = (_recon_saved.base_url if (_recon_saved and _recon_saved.provider == "ollama")
-                           else (cfg.get("hybrid_ollama_url", "http://localhost:11434") or "http://localhost:11434"))
+                           else (_resolved_recon.ollama_url if (_resolved_recon and _rc_has_role and _rc_prov == "ollama")
+                                 else (cfg.get("hybrid_ollama_url", "http://localhost:11434") or "http://localhost:11434")))
                 _rc_base = (_recon_saved.base_url if (_recon_saved and _recon_saved.provider != "ollama")
-                            else (_resolved_recon.base_url if (_resolved_recon and cfg.get("llm_connection")) else _recon_base))
+                            else (_resolved_recon.base_url if (_resolved_recon and (_rc_has_role or cfg.get("llm_connection"))) else _recon_base))
                 recon_engine = AgentEngine(
                     url=url,
                     llm_provider=_rc_prov,
@@ -4645,7 +4683,8 @@ async def run_serve(args):
                     ollama_url=_rc_oll,
                     llm_base_url=_rc_base,
                     **_agent_llm_fallback_args(_rc_prov, _rc_model, _rc_oll, _rc_base,
-                                               _agent_saved_fallback_state(monitor), _recon_store),
+                                               _agent_saved_fallback_state(monitor), _recon_store,
+                                               role="recon", snapshot=_resolved_recon.snapshot if _resolved_recon else None),
                     **_agent_selected_key_args(_resolved_recon),
                     llm_timeout_seconds=_saved_limit(cfg, "llm_timeout_seconds", _timeouts["llm_timeout"],
                                                      _recon_saved.timeout if _recon_saved else None),
