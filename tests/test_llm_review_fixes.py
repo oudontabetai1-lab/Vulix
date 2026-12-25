@@ -10,6 +10,7 @@ import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from urllib.parse import quote
 
 import httpx
@@ -19,12 +20,13 @@ from fastapi.testclient import TestClient
 
 import main
 import wscan.monitor as monitor_mod
-from tests.test_llm_fallback_resume import done, make_engine, scan
+from tests.test_llm_fallback_resume import done, ip_of, make_engine, scan
 from tests.test_llm_roles_and_models import LOCAL_OAI, LOCAL_OLL, _patch_transport, _saved_conn, _serve_server
 from tests.test_scan_engine_arguments import TARGET, _isolate, _serve
 from wscan import llm_cache, llm_client, llm_profiles, llm_runtime
 from wscan.adaptive_payload import AdaptivePayloadEngine
 from wscan.agent_engine import AgentEngine
+from wscan.llm_agent_browser import AgentBrowserScanner
 from wscan.attack_planner import AttackPlanner
 from wscan.payload_gen import PayloadGenerator, agent_fallback_targets
 
@@ -227,12 +229,17 @@ def test_param_detection_and_payload_rules():
 
 
 @pytest.mark.parametrize("path", ["complete", "stream"])
-@pytest.mark.parametrize("case,sends", [("second_400", 2), ("swap_then_drop", 3), ("content_filter", 1)])
+@pytest.mark.parametrize("case,sends", [("second_400", 2), ("swap_then_drop", 3), ("content_filter", 1), ("both_names", 2)])
 def test_400_resend_limit(monkeypatch, path, case, sends):
     bodies: list[dict] = []
 
     def handle(req):
         bodies.append(json.loads(req.content))
+        if case == "both_names":  # どちらの上限名も拒む。6 回目に 200 を返し、直しが外れても固まらず落ちる
+            names = ["max_tokens", "max_completion_tokens"]
+            sent = names[0] if names[0] in bodies[-1] else names[1]
+            return _reply(req) if len(bodies) > 5 else httpx.Response(
+                400, json=_NOPE(sent, f"Use '{names[1 - names.index(sent)]}' instead."))
         if case == "content_filter":
             err = {"error": {"code": "content_filter", "message": "temperature is not supported"}}
         elif case == "swap_then_drop" and "max_tokens" in bodies[-1]:
@@ -419,7 +426,11 @@ def test_baseline_block_reason_and_resume(tmp_path, monkeypatch, case, completed
 def test_context_exceeded_is_complete_everywhere(monkeypatch):
     reported: list[str] = []
     pg = _pg()
-    pg.report_llm_exhausted = lambda reason: _record(reported, reason)
+
+    async def report(reason):  # 通知は coroutine function だけが呼ばれる
+        reported.append(reason)
+
+    pg.report_llm_exhausted = report
     monkeypatch.setattr(llm_client, "check_context_window", lambda *_a: "context_window_exceeded")
     out = asyncio.run(AdaptivePayloadEngine(pg).generate(
         "xss", "q", "http://127.0.0.1/", ["<a>"], "<html>", return_status=True))
@@ -467,3 +478,140 @@ def test_cli_agent_uses_role_settings(monkeypatch, tmp_path, role_conn):
         assert started == [("role-m", LOCAL_OLL, 0.2)]
     else:
         assert started == [] and result.error.startswith("llm_connection_unusable:gone")
+
+
+def test_context_exceeded_on_resume_closes_the_unrecovered_mark(tmp_path, monkeypatch):
+    def run(status, resume):
+        engine = make_engine(tmp_path, resume=resume)
+        pg = engine.payload_gen
+        del pg.generate  # 本物の生成経路が再開の印を決める
+        pg.wave_errors, pg.prompt_templates, pg.default_payloads = engine.wave_errors, {"xss": "p"}, {"xss": ["d1"]}
+        pg.provider = "openai"
+        monkeypatch.setattr(pg, "_check_llm_available", AsyncMock(return_value=True))
+        monkeypatch.setattr(pg, "_call_llm", AsyncMock(return_value=(None, status)))
+        asyncio.run(scan(engine))
+        engine._save_checkpoint()
+        return done(engine), engine.checkpoint.is_baseline_unrecovered_ip(ip_of(engine), "xss")
+
+    assert run("transient", False) == (False, True)
+    assert run("context_exceeded", True) == (True, False)  # 完了にし、未回収の印も外す
+
+
+# ── 予備の接続: 同梱の既定値は「指定なし」、明示した宛先は保存の予備へ変えない ──
+
+_Y = {"id": "y", "provider": "ollama", "base_url": "http://127.0.0.1:18083", "model": "y-m"}
+_SAVED_FB = {**_LOW_ONLY, "fallback_connections": ["low"], "on_llm_exhausted": "stop", "roles_revision": 1}
+
+
+def _save_settings(tmp_path, llm=_SAVED_FB) -> None:
+    (tmp_path / "wscan_settings.json").write_text(json.dumps({"llm": llm}), encoding="utf-8")
+
+
+@pytest.mark.parametrize("override, fallbacks, action", [
+    pytest.param({}, ["low"], "stop", id="shipped-defaults"),
+    pytest.param({"fallback_connections": ["y"], "on_llm_exhausted": "pause"}, ["y"], "pause", id="yaml-differs"),
+])
+def test_shipped_fallback_defaults_keep_saved_values(tmp_path, override, fallbacks, action):
+    yaml_cfg = _shipped(connections=[_Y], **override)
+    attached = llm_profiles.attach_saved_connections(
+        llm_profiles.SavedLLM(_SAVED_FB, False, yaml_cfg), provider="ollama", ollama_url=LOCAL_OLL,
+        connections=[_Y], fallback={k: yaml_cfg[k] for k in
+                                    ("fallback_connections", "role_fallbacks", "on_llm_exhausted") if k in yaml_cfg})
+    for snap in (llm_profiles.resolve_llm_config(yaml_cfg, {}, _SAVED_FB), attached):
+        assert ([e.connection_id for e in snap.fallback_targets("planner")], snap.on_llm_exhausted) == (fallbacks, action)
+    # 画面の API が返す実効値も同じ
+    _save_settings(tmp_path)
+    roles = TestClient(_serve_server(tmp_path, yaml_cfg=yaml_cfg).app).get("/api/v1/settings/llm").json()["roles"]
+    planner = next(r for r in roles if r["role"] == "planner")
+    assert [f["connection_id"] for f in planner["fallbacks"]] == fallbacks
+
+
+@pytest.mark.parametrize("yaml_fb", [False, True], ids=["saved-only", "yaml-fallback"])
+@pytest.mark.parametrize("explicit", [False, True], ids=["unspecified", "explicit"])
+@pytest.mark.parametrize("path", ["cli", "serve", "agent", "recon"])
+def test_explicit_destination_is_not_replaced_by_saved_fallback(monkeypatch, tmp_path, path, explicit, yaml_fb):
+    _isolate(monkeypatch, tmp_path)
+    _save_settings(tmp_path)
+    fallback = {"fallback_connections": ["y"]} if yaml_fb else {}
+    for key, value in (("llm_raw", {"connections": [_Y], **fallback}), ("llm_connections", [_Y]),
+                       ("llm_fallback", fallback)):
+        monkeypatch.setitem(main._CFG, key, value)
+    expected = ["y"] if yaml_fb else [] if explicit else ["low"]
+    if path in ("agent", "recon"):
+        # 偵察の指定は hybrid_llm。llm は Phase 2 のもので、偵察の指定には数えない。
+        cfg = {"agent": {"llm": "ollama"} if explicit else {},
+               "recon": {"hybrid_llm": "ollama"} if explicit else {"llm": "ollama"}}[path]
+        args = main._agent_llm_fallback_args(
+            "ollama", "m", LOCAL_OLL, "", main._agent_saved_fallback_state(None, cfg, path), None, role=path)
+        assert [eff.connection_id for eff, _ in args["llm_fallbacks"]] == expected
+        return
+    saved_llm = (main._serve_saved_llm({"llm": "ollama"} if explicit else {}, None) if path == "serve" else
+                 main._cli_saved_llm(SimpleNamespace(llm="ollama", llm_explicit=explicit, role_models={})))
+    ports: list[int] = []
+    # 主接続だけを落とす。
+    _patch_transport(monkeypatch, lambda req: (
+        ports.append(req.url.port), httpx.Response(503) if req.url.port == 18081 else _reply(req))[1])
+    pg = PayloadGenerator(provider="ollama", ollama_url=LOCAL_OLL, llm_max_retries=0, llm_connections=[_Y],
+                          llm_fallback=fallback, saved_llm=saved_llm)
+    asyncio.run(llm_client.complete_text(pg, "x"))
+    assert ports == [18081, *({"y": 18083, "low": 18082}[cid] for cid in expected)]
+    assert pg.config_snapshot.on_llm_exhausted == "stop"  # 宛先ではないので保存の値を使う
+
+
+def test_explicit_llm_connection_drops_saved_fallback():
+    snap = llm_profiles.resolve_llm_config({}, {}, _SAVED_FB, request={"llm_connection": "low"})
+    assert snap.fallback_targets("planner") == () and snap.on_llm_exhausted == "stop"
+
+
+# ── 能力の入力の上限と、Agent が読む能力 ──
+
+def test_capability_input_limit_and_single_write(monkeypatch, tmp_path):
+    cfg = {"provider": "openai_compatible", "openai_base_url": LOCAL_OAI}
+    client = TestClient(_serve_server(tmp_path, yaml_cfg=cfg).app)
+    writes: list[int] = []
+    real = llm_cache.save_cache
+    monkeypatch.setattr(llm_cache, "save_cache", lambda *a, **k: (writes.append(1), real(*a, **k))[1])
+    post = lambda n: client.post(f"{API}/default/capabilities", json={
+        "revision": 0, "models": {f"m{i}": {"vision": {"state": "supported"}} for i in range(n)}})
+    assert post(501).status_code == 400 and not writes
+    assert len(post(500).json()["capabilities"]) == 500 and len(writes) == 1
+
+
+def test_agent_reads_capabilities_of_the_connection_it_uses():
+    llm_cache.update_model_capabilities(
+        "y", 0, "y-m", {"tool_calling": {"state": "unsupported", "source": "user"}},
+        fingerprint=llm_cache.connection_fingerprint("ollama", _Y["base_url"]))
+    snap = llm_profiles.resolve_llm_config({"connections": [_Y], "role_connections": {"agent": "y"}}, {})
+    agent = lambda url: AgentBrowserScanner(
+        "http://127.0.0.1/", llm_provider="ollama", llm_model="y-m", ollama_url=url, config_snapshot=snap)
+    assert "capability_unsupported:tool_calling" in asyncio.run(agent(_Y["base_url"]).run()).error
+    # 同じ id でも宛先が違えば、記録した能力を流用しない
+    assert agent(LOCAL_OLL)._model_capabilities("agent")["tool_calling"]["state"] == "unknown"
+    switched = agent(_Y["base_url"])
+    switched.config_snapshot, switched._fallback_connection_id = None, "y"  # 起動前に予備へ切り替えた後
+    assert switched._model_capabilities("agent")["tool_calling"]["state"] == "unsupported"
+
+
+@pytest.mark.parametrize("request_, recon", [({"llm": "none"}, 0), ({"llm": "none", "hybrid_llm": "ollama"}, 1)])
+def test_requested_none_also_skips_hybrid_recon(monkeypatch, tmp_path, request_, recon):
+    captured = _isolate(monkeypatch, tmp_path)
+    started: list[dict] = []
+
+    class FakeAgent:
+        def __init__(self, **kwargs):
+            started.append(kwargs)
+
+        async def run_recon(self):
+            raise RuntimeError("stop")
+
+    monkeypatch.setattr("wscan.agent_engine.AgentEngine", FakeAgent)
+
+    async def post():
+        async with _serve(monkeypatch) as client:
+            await client.post("/api/v1/scan", json={"config": {"url": TARGET, "hybrid_mode": True, **request_}})
+            async with asyncio.timeout(20):
+                while not (captured or (recon and started)):
+                    await asyncio.sleep(0.05)
+
+    asyncio.run(post())
+    assert len(started) == recon and (recon or captured)
