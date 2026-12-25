@@ -126,6 +126,11 @@ class ConfigSnapshot:
     usable: bool = True
     unusable_reasons: tuple[str, ...] = ()
     shadowed_connections: tuple[tuple[str, str], ...] = ()
+    role_errors: tuple[tuple[str, str], ...] = ()
+    corrupt_blocked: bool = False
+
+    def role_error(self, role: str) -> str:
+        return dict(self.role_errors).get(str(role or "").strip(), "")
 
     def source_of(self, key: str) -> str:
         return dict(self.field_sources).get(key, "")
@@ -170,6 +175,12 @@ class ConfigSnapshot:
         for name, eff in self.roles:
             if name == role_key:
                 return eff
+        if role_key and self.role_error(role_key):
+            cid = dict(self.role_connections).get(role_key, "")
+            return EffectiveLLM(
+                provider="none", base_url="", model="", api_key_env="",
+                connection_id=cid or "unusable", source="unusable",
+            )
         return _resolve_single_role(
             role_key,
             connections_by_id={c.id: c for c in self.connections if c.enabled},
@@ -683,6 +694,7 @@ def resolve_llm_config(
     request: Mapping[str, Any] | None = None,
     *,
     request_source: str = "request",
+    corrupt_backup: bool = False,
 ) -> ConfigSnapshot:
     """要求/CLI > env > YAML > 保存 > 内蔵 の順で LLM 設定を解決する（純粋・秘密なし）。
 
@@ -833,20 +845,66 @@ def resolve_llm_config(
             ))
             field_sources[f"connection:{conn.id}"] = conn_src
 
+    # YAML の role_connections が無効・読めない保存接続 ID を指すときは default へ落とさず
+    # 「使えない」役割として記録する。
+    unreadable_ids = {str(e.get("id") or "").strip() for e in loaded.errors if e.get("id")}
+    raw_role_conns = raw_cfg.get("role_connections")
+    role_errors: list[tuple[str, str]] = []
+    unusable_role_map: dict[str, str] = {}
+    if isinstance(raw_role_conns, Mapping):
+        for rk_raw, cid_raw in sorted(raw_role_conns.items()):
+            rk = str(rk_raw or "").strip()
+            cid = str(cid_raw or "").strip() if isinstance(cid_raw, str) else ""
+            if not rk or not cid or cid in operator_ids or cid in active_saved:
+                continue
+            if cid in saved_by_id and not saved_by_id[cid].get("enabled", True):
+                role_errors.append((rk, f"llm_connection_unusable:{cid}:disabled"))
+                unusable_role_map[rk] = cid
+            elif cid in unreadable_ids:
+                role_errors.append((rk, f"llm_connection_unusable:{cid}:unreadable"))
+                unusable_role_map[rk] = cid
+
     conn_by_id = {c.id: c for c in merged_conns}
-    roles_with_sources = tuple((role_name, EffectiveLLM(
-        provider=eff.provider,
-        base_url=conn_by_id[eff.connection_id].base_url if (eff.connection_id in conn_by_id and conn_by_id[eff.connection_id].saved) else eff.base_url,
-        model=eff.model,
-        api_key_env="" if (conn_by_id.get(eff.connection_id) and conn_by_id[eff.connection_id].saved) else eff.api_key_env,
-        connection_id=eff.connection_id, source=eff.source,
-        field_sources=(
-            ("connection", field_sources.get(f"connection:{eff.connection_id}", eff.source)),
-            ("provider", "saved" if (conn_by_id.get(eff.connection_id) and conn_by_id[eff.connection_id].saved) else prov_src),
-            ("base_url", "saved" if (conn_by_id.get(eff.connection_id) and conn_by_id[eff.connection_id].saved) else base_src),
-            ("model", model_src if eff.connection_id == "default" else field_sources.get(f"connection:{eff.connection_id}", eff.source)),
-        ),
+    roles_with_sources = tuple((role_name, (
+        EffectiveLLM(
+            provider="none", base_url="", model="", api_key_env="",
+            connection_id=unusable_role_map[role_name], source="unusable",
+            field_sources=(("connection", "unusable"), ("provider", "unusable"),
+                           ("base_url", "unusable"), ("model", "unusable")),
+        )
+        if role_name in unusable_role_map else
+        EffectiveLLM(
+            provider=eff.provider,
+            base_url=conn_by_id[eff.connection_id].base_url if (eff.connection_id in conn_by_id and conn_by_id[eff.connection_id].saved) else eff.base_url,
+            model=eff.model,
+            api_key_env="" if (conn_by_id.get(eff.connection_id) and conn_by_id[eff.connection_id].saved) else eff.api_key_env,
+            connection_id=eff.connection_id, source=eff.source,
+            field_sources=(
+                ("connection", field_sources.get(f"connection:{eff.connection_id}", eff.source)),
+                ("provider", "saved" if (conn_by_id.get(eff.connection_id) and conn_by_id[eff.connection_id].saved) else prov_src),
+                ("base_url", "saved" if (conn_by_id.get(eff.connection_id) and conn_by_id[eff.connection_id].saved) else base_src),
+                ("model", model_src if eff.connection_id == "default" else field_sources.get(f"connection:{eff.connection_id}", eff.source)),
+            ),
+        )
     )) for role_name, eff in snap.roles)
+
+    # .corrupt 退避ファイルが存在するとき: 要求/CLI/env/YAML/新規保存で接続が決まれば続行し、
+    # 内蔵の既定へ落ちるときだけ LLM を開始させない。
+    corrupt_blocked = bool(
+        corrupt_backup
+        and def_conn is not None
+        and def_conn.implicit
+        and prov_src == "default"
+        and base_src == "default"
+        and not active_saved
+    )
+    unusable_list = list(unusable)
+    if corrupt_blocked:
+        unusable_list.append(
+            "設定ファイルが壊れていたため退避（wscan_settings.json.corrupt）されています。"
+            "意図しない既定先への送信を防ぐため LLM を開始しません。"
+            "接続を保存し直すか、不要な退避通知を片付けて（DELETE /api/v1/settings/llm/unreadable）から再実行してください。"
+        )
 
     return ConfigSnapshot(
         connections=tuple(merged_conns), role_connections=snap.role_connections, role_models=snap.role_models,
@@ -854,5 +912,322 @@ def resolve_llm_config(
         is_legacy_default=snap.is_legacy_default, warnings=snap.warnings,
         fallback_connections=snap.fallback_connections, role_fallbacks=snap.role_fallbacks,
         on_llm_exhausted=snap.on_llm_exhausted, field_sources=tuple(sorted(field_sources.items())),
-        usable=loaded.usable, unusable_reasons=unusable, shadowed_connections=shadowed,
+        usable=loaded.usable and not corrupt_blocked, unusable_reasons=tuple(unusable_list),
+        shadowed_connections=shadowed, role_errors=tuple(role_errors), corrupt_blocked=corrupt_blocked,
+    )
+
+
+class RequestConnectionError(ValueError):
+    """要求の ``llm_connection`` または接続指定の検証失敗。"""
+
+    def __init__(self, message: str, *, status: int = 400, reason_code: str = "invalid_llm_connection") -> None:
+        super().__init__(message)
+        self.message, self.status, self.reason_code = message, status, reason_code
+
+
+@dataclass(frozen=True)
+class ResolvedRequestLLM:
+    """要求（scan / hybrid / agent / probe）から解決した LLM 接続とポリシー。"""
+
+    provider: str
+    ollama_url: str
+    base_url: str
+    model: str
+    endpoint: str
+    policy: Any
+    key_bound: bool
+    connection_id: str = "default"
+    saved_connection: LLMConnection | None = None
+    snapshot: ConfigSnapshot | None = None
+    secret_store: Any = None
+    corrupt_blocked: bool = False
+    unusable_reasons: tuple[str, ...] = ()
+
+    def to_probe_dict(self) -> dict[str, Any]:
+        return {
+            "provider": self.provider, "ollama_url": self.ollama_url, "endpoint": self.endpoint,
+            "base_url": self.base_url, "policy": self.policy, "key_bound": self.key_bound,
+            "connection_id": self.connection_id, "saved_connection": self.saved_connection,
+            "secret_store": self.secret_store, "corrupt_blocked": self.corrupt_blocked,
+            "unusable_reasons": self.unusable_reasons,
+        }
+
+
+def _narrow_policy(body: Mapping[str, Any], srv: Mapping[str, Any]):
+    from . import llm_privacy
+
+    rank = {"disabled": 0, "local_only": 1, "external_explicit": 2}
+    srv_mode = str(srv.get("llm_send_policy") or "local_only").strip()
+    srv_rank = rank.get(srv_mode, 0)
+    mode_rank = srv_rank
+    if "llm_send_policy" in body:
+        b = str(body.get("llm_send_policy") or "").strip()
+        mode_rank = min(mode_rank, rank.get(b, 0))
+    send_policy = next(k for k, v in rank.items() if v == mode_rank)
+    srv_allow = llm_privacy.strict_true(srv.get("allow_external_llm", False))
+    allow_external = srv_allow
+    if "allow_external_llm" in body:
+        allow_external = allow_external and llm_privacy.strict_true(body.get("allow_external_llm"))
+    srv_allowed = llm_privacy.normalize_allowed_endpoints(srv.get("allowed_llm_endpoints"))
+    allowed = srv_allowed
+    if "allowed_llm_endpoints" in body:
+        requested = llm_privacy.normalize_allowed_endpoints(body.get("allowed_llm_endpoints"))
+        if requested:
+            allowed = (
+                tuple(e for e in requested if e in allowed) or (llm_privacy.INVALID_ALLOWLIST_SENTINEL,)
+                if allowed else requested
+            )
+    return (
+        llm_privacy.LLMPrivacyPolicy(send_policy=send_policy, allow_external_llm=allow_external, allowed_endpoints=allowed),
+        (srv_rank, srv_allow, srv_allowed),
+    )
+
+
+def _snapshot_with_selected_default(snap: ConfigSnapshot, conn: LLMConnection, model_override: str) -> ConfigSnapshot:
+    """``llm_connection`` で選んだ接続を ``default`` として解決し直したスナップショットを返す。"""
+    selected = LLMConnection(
+        id=conn.id, provider=conn.provider, raw_provider=conn.raw_provider, base_url=conn.base_url,
+        model=model_override or conn.model, api_key_env=conn.api_key_env, enabled=conn.enabled,
+        base_url_from_env=conn.base_url_from_env, explicit_api_key_env=conn.explicit_api_key_env,
+        implicit=conn.implicit, source=conn.source, revision=conn.revision, saved=conn.saved,
+        name=conn.name, auth_type=conn.auth_type, auth_header=conn.auth_header,
+        header_names=conn.header_names, api_key_set=conn.api_key_set,
+        api_key_destination=conn.api_key_destination, allowed_ops=conn.allowed_ops,
+        allow_private=conn.allow_private, tls_verify=conn.tls_verify, timeout=conn.timeout,
+        max_retries=conn.max_retries, max_output=conn.max_output, concurrency=conn.concurrency,
+    )
+    conns = tuple(selected if c.id == conn.id else c for c in snap.connections)
+    by_id = {c.id: c for c in conns if c.enabled}
+    role_conns = dict(snap.role_connections)
+    role_models = dict(snap.role_models)
+    default_models = dict(snap.default_models)
+    roles = []
+    for role_name, existing_eff in snap.roles:
+        if role_name in dict(snap.role_errors):
+            roles.append((role_name, existing_eff))
+            continue
+        eff = _resolve_single_role(
+            role_name, connections_by_id=by_id, role_connections=role_conns, role_models=role_models,
+            default_conn=selected, default_models=default_models, is_legacy_default=False,
+        )
+        c_used = by_id.get(eff.connection_id)
+        roles.append((role_name, EffectiveLLM(
+            provider=eff.provider,
+            base_url=c_used.base_url if (c_used and c_used.saved) else eff.base_url,
+            model=eff.model,
+            api_key_env="" if (c_used and c_used.saved) else eff.api_key_env,
+            connection_id=eff.connection_id, source=eff.source,
+            field_sources=existing_eff.field_sources,
+        )))
+    return ConfigSnapshot(
+        connections=conns, role_connections=snap.role_connections, role_models=snap.role_models,
+        roles=tuple(roles), default_connection_id=selected.id, default_models=snap.default_models,
+        is_legacy_default=False, warnings=snap.warnings, fallback_connections=snap.fallback_connections,
+        role_fallbacks=snap.role_fallbacks, on_llm_exhausted=snap.on_llm_exhausted,
+        field_sources=snap.field_sources, usable=snap.usable, unusable_reasons=snap.unusable_reasons,
+        shadowed_connections=snap.shadowed_connections, role_errors=snap.role_errors,
+        corrupt_blocked=snap.corrupt_blocked,
+    )
+
+
+def resolve_request_connection(
+    body: Mapping[str, Any] | None,
+    *,
+    yaml_cfg: Mapping[str, Any] | None = None,
+    default_scan_cfg: Mapping[str, Any] | None = None,
+    saved_raw: Any = None,
+    corrupt_backup: bool = False,
+    environ: Mapping[str, str] | None = None,
+    mode: str = "scan",
+) -> ResolvedRequestLLM:
+    """検査要求（scan/hybrid/agent）と ``/llm/test``・``/llm/models`` の共有接続解決器。
+
+    - ``llm_connection`` 指定時は実在し有効な接続だけを選び、宛先・認証・許可を変える同時指定は 400。
+    - ``model`` の上書きは許す（Gemini 保存接続はモデル名の形式も検査）。
+    - ``llm_connection`` 未指定時は既存規約（縮小ポリシー・``key_bound``）と ``resolve_llm_config`` を適用。
+    """
+    from . import llm_gate, llm_privacy, llm_settings, url_scope
+
+    srv = default_scan_cfg if isinstance(default_scan_cfg, Mapping) else {}
+    raw_body = body if isinstance(body, Mapping) else {}
+    restored = url_scope.restore_config_urls(dict(raw_body), dict(srv))
+    env = os.environ if environ is None else environ
+    policy, (srv_rank, srv_allow, srv_allowed) = _narrow_policy(restored, srv)
+
+    raw_conn_id = restored.get("llm_connection")
+    if raw_conn_id is not None and not isinstance(raw_conn_id, str):
+        raise RequestConnectionError("llm_connection は文字列で指定してください。", status=400)
+    conn_id = (raw_conn_id or "").strip()
+
+    loaded = llm_settings.load_saved_llm(saved_raw)
+    if conn_id:
+        if any(str(e.get("id") or "").strip() == conn_id for e in loaded.errors):
+            raise RequestConnectionError("指定された llm_connection は設定が読めないため使用できません。", status=400)
+        snap = resolve_llm_config(yaml_cfg, env, saved_raw, request=None, corrupt_backup=corrupt_backup)
+        conn = snap.get_connection(conn_id)
+        if conn is None:
+            saved_disabled = next((c for c in loaded.connections if c["id"] == conn_id and not c.get("enabled", True)), None)
+            if saved_disabled is not None:
+                raise RequestConnectionError("指定された llm_connection は無効のため使用できません。", status=400)
+            raise RequestConnectionError("指定された llm_connection が見つかりません。", status=400)
+        if not conn.enabled:
+            raise RequestConnectionError("指定された llm_connection は無効のため使用できません。", status=400)
+
+        # 宛先・認証・許可を変える同時指定は 400（model の上書きは許す）。
+        for forbidden in ("auth", "headers", "api_key", "allow", "allow_private", "tls_verify"):
+            if restored.get(forbidden) not in (None, "", {}, []):
+                raise RequestConnectionError(f"llm_connection 指定時は {forbidden} を上書きできません。", status=400)
+        prov_keys = ("provider", "llm", "hybrid_llm") if mode == "hybrid" else ("provider", "llm")
+        for pk in prov_keys:
+            pv = str(restored.get(pk) or "").strip()
+            if pv and pv not in (conn.raw_provider, conn.provider):
+                raise RequestConnectionError("llm_connection と異なる provider は指定できません。", status=400)
+        for uk in ("base_url", "openai_base_url", "llm_base_url", "ollama_url", "agent_ollama_url", "hybrid_ollama_url"):
+            uv = str(restored.get(uk) or "").strip()
+            if not uv:
+                continue
+            if not conn.base_url or not llm_settings.same_origin(uv, conn.base_url) or uv.rstrip("/") != conn.base_url.rstrip("/"):
+                raise RequestConnectionError("llm_connection と異なる送り先 URL は指定できません。", status=400)
+        rank = {"disabled": 0, "local_only": 1, "external_explicit": 2}
+        for spk in ("llm_send_policy", "send_policy"):
+            if spk in restored and restored.get(spk) not in (None, ""):
+                req_rank = rank.get(str(restored.get(spk) or "").strip(), -1)
+                if req_rank < 0 or req_rank != srv_rank:
+                    raise RequestConnectionError("llm_connection 指定時は送信ポリシーを変更できません。", status=400)
+        if "allow_external_llm" in restored and restored.get("allow_external_llm") is not None:
+            if llm_privacy.strict_true(restored.get("allow_external_llm")) != srv_allow:
+                raise RequestConnectionError("llm_connection 指定時は外部送信許可を変更できません。", status=400)
+        if "allowed_llm_endpoints" in restored and restored.get("allowed_llm_endpoints") not in (None, [], ""):
+            req_eps = llm_privacy.normalize_allowed_endpoints(restored.get("allowed_llm_endpoints"))
+            if req_eps != srv_allowed:
+                raise RequestConnectionError("llm_connection 指定時は許可エンドポイントを変更できません。", status=400)
+
+        model_override = ""
+        for mk in (("hybrid_model", "model", f"{conn.provider}_model") if mode == "hybrid"
+                   else ("agent_model", "model", f"{conn.provider}_model") if mode == "agent"
+                   else ("model", f"{conn.provider}_model")):
+            mv = str(restored.get(mk) or "").strip()
+            if mv:
+                model_override = mv
+                break
+        if conn.saved and conn.provider == "gemini" and model_override and not llm_settings._GEMINI_MODEL_RE.fullmatch(model_override):
+            raise RequestConnectionError("gemini の model 形式が不正です。", status=400)
+
+        store = llm_gate.RuntimeSecretStore.snapshot_from_saved(loaded.connections) if loaded.connections else None
+        selected_snap = _snapshot_with_selected_default(snap, conn, model_override)
+        selected_conn = selected_snap.get_connection(conn.id) or conn
+        canon = selected_conn.provider
+        if canon == "ollama":
+            endpoint = f"{selected_conn.base_url.rstrip('/')}/api/tags"
+        elif canon == "openai":
+            endpoint = llm_endpoint.models_url(selected_conn.base_url)
+        elif canon == "claude" and selected_conn.saved:
+            endpoint = f"{selected_conn.base_url.rstrip('/')}/v1/models"
+        else:
+            endpoint = llm_privacy.resolve_provider_endpoint(
+                selected_conn.raw_provider,
+                openai_base_url=selected_conn.base_url if canon == "openai" else "",
+                ollama_url=selected_conn.base_url if canon == "ollama" else "",
+            )
+        return ResolvedRequestLLM(
+            provider=selected_conn.raw_provider,
+            ollama_url=selected_conn.base_url if canon == "ollama" else "http://localhost:11434",
+            base_url=selected_conn.base_url if canon != "ollama" else "",
+            model=selected_conn.model,
+            endpoint=endpoint,
+            policy=policy,
+            key_bound=True,
+            connection_id=selected_conn.id,
+            saved_connection=selected_conn if selected_conn.saved else None,
+            snapshot=selected_snap,
+            secret_store=store,
+            corrupt_blocked=False,
+            unusable_reasons=snap.unusable_reasons if not snap.usable else (),
+        )
+
+    # llm_connection 未指定
+    if mode == "probe":
+        explicit_probe_target = any(restored.get(k) not in (None, "") for k in ("provider", "openai_base_url", "ollama_url"))
+        if not explicit_probe_target:
+            snap_def = resolve_llm_config(yaml_cfg, env, saved_raw, request=None, corrupt_backup=corrupt_backup)
+            def_c = snap_def.get_connection(snap_def.default_connection_id)
+            if snap_def.corrupt_blocked or (def_c is not None and def_c.saved):
+                store = llm_gate.RuntimeSecretStore.snapshot_from_saved(loaded.connections) if loaded.connections else None
+                canon = def_c.provider if def_c is not None else "ollama"
+                b_url = def_c.base_url if def_c is not None else ""
+                if canon == "ollama":
+                    ep = f"{b_url.rstrip('/')}/api/tags"
+                elif canon == "openai":
+                    ep = llm_endpoint.models_url(b_url)
+                elif canon == "claude" and def_c is not None and def_c.saved:
+                    ep = f"{b_url.rstrip('/')}/v1/models"
+                else:
+                    ep = llm_privacy.resolve_provider_endpoint(def_c.raw_provider if def_c else "ollama")
+                return ResolvedRequestLLM(
+                    provider=def_c.raw_provider if def_c else "ollama",
+                    ollama_url=b_url if canon == "ollama" else "http://localhost:11434",
+                    base_url=b_url if canon != "ollama" else "",
+                    model=def_c.model if def_c else "",
+                    endpoint=ep, policy=policy, key_bound=bool(def_c and def_c.saved),
+                    connection_id=def_c.id if def_c else "default",
+                    saved_connection=def_c if (def_c and def_c.saved) else None,
+                    snapshot=snap_def, secret_store=store,
+                    corrupt_blocked=snap_def.corrupt_blocked,
+                    unusable_reasons=snap_def.unusable_reasons,
+                )
+        provider = str(restored.get("provider") or "ollama").strip()
+        ollama_url = str(restored.get("ollama_url") or "http://localhost:11434").strip()
+        configured_base = str(srv.get("openai_base_url") or "").strip()
+        base_url = str(restored.get("openai_base_url") or "").strip() or configured_base
+        is_openai = provider in ("openai", "openai_compatible")
+        resolved_base = llm_endpoint.resolve_instance_base(provider, base_url) if is_openai else ""
+        configured_resolved = llm_endpoint.resolve_instance_base(provider, configured_base) if is_openai else ""
+        canon = llm_endpoint.canonical_provider(provider)
+        endpoint = llm_privacy.resolve_provider_endpoint(provider, openai_base_url=resolved_base, ollama_url=ollama_url)
+        if canon == "ollama":
+            endpoint = f"{ollama_url.rstrip('/')}/api/tags"
+        elif canon == "openai":
+            endpoint = llm_endpoint.models_url(resolved_base)
+        key_bound = bool(is_openai) and (
+            llm_endpoint.models_url(resolved_base) == llm_endpoint.models_url(configured_resolved)
+        )
+        return ResolvedRequestLLM(
+            provider=provider, ollama_url=ollama_url, base_url=resolved_base, model="",
+            endpoint=endpoint, policy=policy, key_bound=key_bound,
+        )
+
+    # scan / hybrid / agent（llm_connection 未指定）
+    req_map: dict[str, Any] = {}
+    if mode == "hybrid":
+        for src_k, dst_k in (("hybrid_llm", "provider"), ("hybrid_model", "model"),
+                             ("hybrid_ollama_url", "ollama_url"), ("openai_base_url", "openai_base_url")):
+            if restored.get(src_k) not in (None, ""):
+                req_map[dst_k] = restored[src_k]
+    elif mode == "agent":
+        for src_k, dst_k in (("llm", "provider"), ("agent_model", "model"),
+                             ("agent_ollama_url", "ollama_url"), ("openai_base_url", "openai_base_url")):
+            if restored.get(src_k) not in (None, ""):
+                req_map[dst_k] = restored[src_k]
+    else:
+        for src_k, dst_k in (("llm", "provider"), ("openai_base_url", "openai_base_url"),
+                             ("ollama_url", "ollama_url"), ("ollama_model", "ollama_model"),
+                             ("openai_model", "openai_model"), ("claude_model", "claude_model"),
+                             ("gemini_model", "gemini_model")):
+            if restored.get(src_k) not in (None, ""):
+                req_map[dst_k] = restored[src_k]
+    snap = resolve_llm_config(yaml_cfg, env, saved_raw, request=req_map or None, corrupt_backup=corrupt_backup)
+    def_c = snap.get_connection(snap.default_connection_id)
+    has_saved = any(c.saved for c in snap.connections)
+    store = llm_gate.RuntimeSecretStore.snapshot_from_saved(loaded.connections) if (has_saved and loaded.connections) else None
+    return ResolvedRequestLLM(
+        provider=def_c.raw_provider if def_c else "ollama",
+        ollama_url=def_c.base_url if (def_c and def_c.provider == "ollama") else str(restored.get("ollama_url") or "http://localhost:11434"),
+        base_url=def_c.base_url if (def_c and def_c.provider != "ollama") else "",
+        model=def_c.model if def_c else "",
+        endpoint="", policy=policy, key_bound=bool(def_c and def_c.saved),
+        connection_id=def_c.id if def_c else "default",
+        saved_connection=def_c if (def_c and def_c.saved) else None,
+        snapshot=snap, secret_store=store,
+        corrupt_blocked=snap.corrupt_blocked,
+        unusable_reasons=snap.unusable_reasons,
     )
