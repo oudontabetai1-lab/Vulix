@@ -2805,6 +2805,8 @@ class MonitorServer:
                 await self.emit("manual_crawl_status", status)
                 return JSONResponse(status)
             except Exception as exc:
+                # 保存に失敗しても停止はしている。他の画面にも今の状態を届ける。
+                await self.emit("manual_crawl_status", self._manual_status())
                 return JSONResponse({"error": str(exc)}, status_code=500)
 
         @app.get("/api/v1/manual-crawl/status")

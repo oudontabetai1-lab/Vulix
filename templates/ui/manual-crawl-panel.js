@@ -111,7 +111,8 @@
     let destroyed = false;
     let active = true;        // Setup 画面を表示している間だけ true。
     let generation = 0;       // 画面を離れたら進め、古い応答を捨てる。
-    let publishedOutput = ''; // 手動巡回ファイル欄へ反映済みの出力（利用者の上書きを戻さない）。
+    let sawRunning = false;   // この画面で実行中を見た記録だけ、停止時に欄へ反映する。
+    let statusSeq = 0;        // 状態を反映・要求するたびに進め、追い越された取得結果を捨てる。
     let frameRetry = 0;
     let inFlight = false;
     let running = false;
@@ -475,13 +476,16 @@
       }
     }
 
-    // 記録が保存された出力だけを手動巡回ファイル欄へ入れる（記録中のファイルはまだ無い）。
-    function publishOutput(status, force) {
+    // この画面で見た停止と取り込みで保存できた出力だけを、手動巡回ファイル欄へ 1 回入れる。
+    // 以前の記録は状態表示に留める（別の対象のシードが次の検査へ紛れないように）。
+    function publishOutput(status) {
+      if (status.running) {
+        sawRunning = true;
+        return;
+      }
       const path = typeof status.output_path === 'string' ? status.output_path : '';
-      if (!path || status.running || !(status.imported || status.stopped_at)) return;
-      const key = `${path}|${status.stopped_at || ''}`;
-      if (!force && key === publishedOutput) return;
-      publishedOutput = key;
+      if (!path || !(status.imported || (status.saved && sawRunning))) return;
+      sawRunning = false;
       outputInput.value = path;
       setManualCrawlFile(path);
     }
@@ -499,6 +503,7 @@
 
     function applyStatus(status) {
       if (destroyed || !active || !status || typeof status !== 'object') return;
+      statusSeq += 1;
       running = Boolean(status.running);
       streaming = Boolean(status.streaming);
       const urlCount = Number(status.url_count || 0);
@@ -507,7 +512,7 @@
       const stopReasonMsg = typeof status.stop_reason_message === 'string' ? status.stop_reason_message.trim() : '';
 
       if (running && outPath) outputInput.value = outPath;
-      publishOutput(status, false);
+      publishOutput(status);
 
       if (running) {
         const modeLabel = streaming ? '遠隔ブラウザ記録中' : '記録中';
@@ -520,6 +525,8 @@
         remoteWrap.hidden = true;
         if (stopReasonMsg) {
           setStatus(`自動停止: ${stopReasonMsg}（${urlCount} URL / 保存先: ${outPath || DEFAULT_OUTPUT_PATH}）`, 'error');
+        } else if (status.save_failed) {
+          setStatus(`停止済み・保存失敗: ${urlCount} URL / ${stepCount} 操作（記録は保存されていません）`, 'error');
         } else if (status.imported) {
           setStatus(`URL取り込み完了: ${urlCount} URL（保存先: ${outPath || DEFAULT_OUTPUT_PATH}）`, 'success');
         } else if (outPath || urlCount > 0 || status.stopped_at) {
@@ -571,8 +578,9 @@
     async function refreshStatus() {
       if (destroyed || !active || !apiClient) return;
       const started = generation;
+      const seq = ++statusSeq;
       const res = await apiClient.get('/api/v1/manual-crawl/status');
-      if (destroyed || started !== generation || !res || res.kind === 'aborted') return;
+      if (destroyed || started !== generation || seq !== statusSeq || !res || res.kind === 'aborted') return;
       if (!res.ok) {
         showError(formatApiError(res, '手動巡回の状態を取得できませんでした。'));
         return;
@@ -599,7 +607,10 @@
       }
       await runAction(asRemote ? '遠隔ブラウザを起動中…' : '手動巡回を起動中…', async (stale) => {
         const res = await apiClient.post('/api/v1/manual-crawl/start', payload);
-        if (stale() || !res || res.kind === 'aborted') return;
+        if (stale() || !res || res.kind === 'aborted') {
+          refreshStatus(); // 離れて戻っていた場合は、開始の成否を取り直す。
+          return;
+        }
         if (!res.ok) {
           showError(formatApiError(res, '手動巡回を開始できませんでした。'));
           if (res.status === 409 && res.data && res.data.status) {
@@ -622,12 +633,12 @@
         if (!res.ok) {
           showError(formatApiError(res, '手動巡回を停止できませんでした。'));
           setStatus('状態: 停止失敗', 'error');
+          await refreshStatus(); // 保存に失敗しても停止はしている。実際の状態を表示する。
           return;
         }
         clearError();
         clearRemoteScreen();
         applyStatus(res.data);
-        publishOutput(res.data || {}, true);
       });
     }
 
@@ -651,7 +662,6 @@
         }
         clearError();
         applyStatus(res.data);
-        publishOutput(res.data || {}, true);
       });
     }
 
@@ -820,6 +830,12 @@
 
     function onBridgeEvent(eventType, data) {
       if (destroyed || !active) return;
+      // 切断中の停止通知は届かないので、画像を消して、復帰したら状態を取り直す。
+      if (eventType === 'connection') {
+        if (data && data.connected) refreshStatus();
+        else remoteScreen.removeAttribute('src');
+        return;
+      }
       if (eventType === 'manual_crawl_status') {
         applyStatus(data);
         return;

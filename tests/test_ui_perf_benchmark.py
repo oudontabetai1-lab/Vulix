@@ -472,9 +472,14 @@ def test_monitor_replace_findings_10k_benchmark(perf_harness: UIHarness):
                     verified: i % 2 === 0,
                 });
             }
+            // カード生成は公開されていないので、要素の生成回数で数える。
+            const create = Document.prototype.createElement;
+            let created = 0;
+            Document.prototype.createElement = function (...args) { created += 1; return create.apply(this, args); };
             const t0 = performance.now();
             replaceFindings(findings);
             const durationMs = performance.now() - t0;
+            Document.prototype.createElement = create;
             const cards = [...document.querySelectorAll('#findingsPanel .finding-card')];
             const tabStops = cards.filter(c => c.tabIndex === 0).length;
             const firstText = cards[0]?.textContent || '';
@@ -493,6 +498,7 @@ def test_monitor_replace_findings_10k_benchmark(perf_harness: UIHarness):
             filterFindings();
             return {
                 durationMs,
+                created,
                 domCount: cards.length,
                 tabStops,
                 firstText,
@@ -522,6 +528,8 @@ def test_monitor_replace_findings_10k_benchmark(perf_harness: UIHarness):
         }""")
 
         print(f"Monitor replaceFindings 10k: {res['durationMs']:.2f} ms; dom={res['domCount']}; tabStops={res['tabStops']}")
+        print(f"elements created: {res['created']}")
+        assert 0 < res["created"] <= 300  # 表示しない分のカードは作らない
         assert res["domCount"] == 300
         assert res["tabStops"] == 1
         assert res["findingCountText"] == "10000"

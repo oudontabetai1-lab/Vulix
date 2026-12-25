@@ -3,11 +3,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 
+import httpx
+import pytest
 from fastapi.testclient import TestClient
 
+import wscan.manual_crawl as manual_mod
 import wscan.monitor as monitor_mod
-from wscan.manual_crawl import RemoteBrowserWatchdog, coerce_input_event, evaluate_remote_auto_stop
+from wscan.manual_crawl import (
+    ManualCrawlSession,
+    RemoteBrowserWatchdog,
+    coerce_input_event,
+    evaluate_remote_auto_stop,
+)
 from wscan.monitor import MonitorServer
 
 BASE = "http://127.0.0.1:8765"
@@ -166,8 +175,11 @@ def test_websocket_connections_and_input_drive_the_watchdog_without_leaving_the_
 
     def wait_for(count):
         # 受信ループは別スレッドなので、要求を回して処理を待つ。
-        while len(session.events) < count:
+        for _ in range(1000):
+            if len(session.events) >= count:
+                return
             client.get("/api/auth-status")
+        raise AssertionError(f"input {count} did not arrive: {session.events}")
 
     with client.websocket_connect(BASE.replace("http", "ws") + "/ws", headers={"Origin": BASE}) as ws:
         assert watchdog._disconnected_at is None
@@ -204,3 +216,208 @@ def test_screen_frames_pass_the_client_version_check_and_stay_out_of_history():
     asyncio.run(server._emit_manual_crawl_frame({"data": "aGVsbG8="}))
     assert json.loads(published[0])["backend_version"] == server._capability_schema_version()
     assert "aGVsbG8=" not in json.dumps(server.event_history, default=str)
+
+
+class _RouteSession(_Session):
+    """開始と停止のルートが使う形まで持つ偽セッション。"""
+
+    last_mfa_selector = ""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.running = False
+
+    async def start(self, **_kwargs) -> dict:
+        self.running = True
+        return self.status()
+
+    def status(self) -> dict:
+        return {"running": self.running, "streaming": True, "stop_reason": self.stop_reason}
+
+    async def fill_totp(self, _selector) -> dict:
+        return {"ok": True}
+
+    async def select_mfa_field(self, _nx, _ny) -> dict:
+        return {"selector": "#otp"}
+
+
+def test_routes_register_the_session_extend_the_timer_and_announce_every_stop(tmp_path, monkeypatch):
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    monkeypatch.setattr(manual_mod, "ManualCrawlSession", _RouteSession)
+    server = MonitorServer(port=0)
+    watchdog = server._manual_crawl_watchdog
+    watchdog.clock = clock = _Clock()
+
+    def last_status() -> dict:
+        return [e for e in server.event_history if e["type"] == "manual_crawl_status"][-1]["data"]
+
+    async def scenario():
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url=BASE, headers={"Origin": BASE}) as client:
+            async def post(name, body=None):
+                return await client.post(f"/api/v1/manual-crawl/{name}", json=body or {})
+
+            async def start() -> _RouteSession:
+                response = await post("start", {
+                    "url": "http://127.0.0.1:9/", "stream": True, "output_path": str(tmp_path / "seed.json"),
+                })
+                assert response.status_code == 200, response.text
+                return server.manual_crawl_session
+
+            await start()
+            for name, body in (("fill-totp", {"selector": "#otp"}), ("mfa-selector", {"nx": 0.5, "ny": 0.5})):
+                clock.now += 5
+                assert (await post(name, body)).status_code == 200
+                assert watchdog._last_activity_at == clock.now, name
+
+            clock.now += 30  # 接続している画面が無いまま猶予が過ぎる
+            assert await watchdog.check_and_stop() == "ws_disconnected"
+            assert (last_status()["running"], last_status()["stop_reason"]) == (False, "ws_disconnected")
+
+            session = await start()
+            assert (await post("stop")).status_code == 200
+            assert (session.stop_reason, watchdog._session) == ("manual", None)
+
+            session = await start()
+            session.fail = True
+            assert (await post("stop")).status_code == 500
+            assert last_status()["running"] is False  # 保存に失敗しても、停止したことは伝える
+
+    asyncio.run(scenario())
+
+
+class _FakePage:
+    url = "http://127.0.0.1/"
+
+    def on(self, *_args):
+        pass
+
+    async def expose_function(self, *_args):
+        pass
+
+    async def add_init_script(self, *_args):
+        pass
+
+    async def evaluate(self, *_args):
+        pass
+
+    async def goto(self, *_args, **_kwargs):
+        pass
+
+    async def eval_on_selector_all(self, *_args):
+        return []
+
+
+class _FakePlaywright:
+    """``launch`` を止めておける偽の Playwright。``open`` は残っているブラウザ数。"""
+
+    def __init__(self) -> None:
+        self.launched = asyncio.Event()
+        self.release = asyncio.Event()
+        self.open = 0
+        self.chromium = self
+
+    async def start(self):
+        return self
+
+    async def launch(self, **_kwargs):
+        self.launched.set()
+        await self.release.wait()
+        self.open += 1
+        return self
+
+    async def new_context(self, **_kwargs):
+        return self
+
+    async def new_page(self):
+        return _FakePage()
+
+    def on(self, *_args):
+        pass
+
+    async def cookies(self):
+        return []
+
+    async def close(self):
+        self.open -= 1
+
+    async def stop(self):
+        self.open = 0
+
+
+def test_stop_or_cancel_during_start_leaves_no_browser(tmp_path, monkeypatch):
+    async def scenario():
+        fake = _FakePlaywright()
+        monkeypatch.setattr("playwright.async_api.async_playwright", lambda: fake)
+        session = ManualCrawlSession()
+
+        def start():
+            return asyncio.create_task(session.start(
+                start_url="http://127.0.0.1/", output_path=str(tmp_path / "seed.json"), headless=True,
+            ))
+
+        starting = start()
+        await asyncio.wait_for(fake.launched.wait(), 5)
+        stopping = asyncio.create_task(session.stop())
+        await asyncio.sleep(0)
+        fake.release.set()
+        await asyncio.wait_for(asyncio.gather(starting, stopping), 5)
+        assert (fake.open, session.running, session.saved) == (0, False, True)
+
+        fake.launched.clear()
+        fake.release.clear()
+        starting = start()
+        await asyncio.wait_for(fake.launched.wait(), 5)
+        starting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await starting
+        assert (fake.open, session.running, session.saved) == (0, False, False)
+
+        # もう一度始められ、重なった停止も戻ってくる。保存に失敗したら保存済みと言わない
+        fake.release.set()
+        await asyncio.wait_for(start(), 5)
+
+        def broken_save():
+            raise OSError("disk full")
+
+        session.save = broken_save
+        results = await asyncio.wait_for(
+            asyncio.gather(session.stop(), session.stop(), return_exceptions=True), 5,
+        )
+        assert isinstance(results[0], OSError) and results[1]["running"] is False
+        assert (fake.open, results[1]["saved"], results[1]["save_failed"]) == (0, False, True)
+
+    asyncio.run(scenario())
+
+
+def test_overlapping_refreshes_are_dropped_without_delaying_input():
+    async def scenario():
+        typed: list[str] = []
+        captures: list[int] = []
+        gate = asyncio.Event()
+
+        async def insert_text(text):
+            typed.append(text)
+
+        async def capture(_cdp):
+            captures.append(1)
+            await gate.wait()
+            return ""
+
+        session = ManualCrawlSession()
+        session.running = session.streaming = True
+        session._page = SimpleNamespace(keyboard=SimpleNamespace(insert_text=insert_text))
+        session._cdp = object()
+        session._capture_viewport = capture
+
+        refreshes = [asyncio.create_task(session.input_event({"type": "refresh"})) for _ in range(50)]
+        text = asyncio.create_task(session.input_event({"type": "text", "text": "a"}))
+        await asyncio.sleep(0)
+        gate.set()
+        await asyncio.wait_for(asyncio.gather(*refreshes, text), 5)
+        assert (len(captures), typed) == (1, ["a"])
+
+        await session.input_event({"type": "refresh"})  # 処理が済めば次は受ける
+        assert len(captures) == 2
+
+    asyncio.run(scenario())

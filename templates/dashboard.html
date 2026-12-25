@@ -4263,6 +4263,19 @@ function wireUpload(fileInputId, targetTextId, statusId) {
   });
 }
 
+let _manualCrawlRunning = false;
+
+// 切断中や停止の失敗で届かなかった状態を取り直す。静止した画面は次の画像が来ないので頼む。
+async function _resyncManualCrawl() {
+  try {
+    const res = await fetch('/api/v1/manual-crawl/status');
+    if (!res.ok) return;
+    const status = await res.json();
+    renderManualCrawlStatus(status);
+    if (status.running && status.streaming) window.VulixAppBridge.sendManualCrawlInput({ type: 'refresh' });
+  } catch (_) {}
+}
+
 function renderManualCrawlStatus(status) {
   const statusEl = document.getElementById('manualCrawlStatus');
   const urlsEl = document.getElementById('manualCrawlUrls');
@@ -4270,11 +4283,14 @@ function renderManualCrawlStatus(status) {
   const label = status.running
     ? `記録中: ${status.url_count || 0} URL / ${status.step_count || 0} steps`
     : `停止: ${status.url_count || 0} URL / ${status.step_count || 0} steps`;
-  statusEl.value = status.stop_reason_message ? `${label}（${status.stop_reason_message}）` : label;
+  const note = status.stop_reason_message || (status.save_failed ? '記録の保存に失敗しました' : '');
+  statusEl.value = note ? `${label}（${note}）` : label;
+  _manualCrawlRunning = Boolean(status.running);
   if (!status.running) document.getElementById('remoteScreen')?.removeAttribute('src');
   if (status.output_path) {
     document.getElementById('manualCrawlOutput').value = status.output_path;
-    document.getElementById('cfgManualCrawlFile').value = status.output_path;
+    // 検査へ渡すのは、保存できた記録だけ。
+    if (status.saved || status.imported) document.getElementById('cfgManualCrawlFile').value = status.output_path;
   }
   const urls = status.urls || [];
   urlsEl.innerHTML = urls.length
@@ -4319,6 +4335,7 @@ async function stopManualCrawl() {
   } catch (e) {
     document.getElementById('manualCrawlStatus').value = '停止失敗';
     alert('手動巡回を停止できませんでした: ' + e.message);
+    await _resyncManualCrawl(); // 保存に失敗しても停止はしている。
   }
 }
 
@@ -6069,6 +6086,9 @@ let _eventStream = null;
 let _eventStreamDisconnected = false;
 
 function _onEventStreamStatusChange(evt) {
+  _notifyManualCrawl('connection', { connected: !!evt.connected });
+  if (!evt.connected) document.getElementById('remoteScreen')?.removeAttribute('src');
+  else if (_manualCrawlRunning) _resyncManualCrawl();
   const badge = document.getElementById('wsBadge');
   if (evt.connected) {
     _eventStreamDisconnected = false;
@@ -6539,9 +6559,13 @@ function dispatchLegacyEvent(event) {
     case 'manual_crawl_frame': {
       // 遠隔ブラウザの画面フレーム（base64 JPEG）。履歴には残らない一過性イベント。
       _notifyManualCrawl(type, data);
-      // /app で非表示の間は、画像をこの画面側に残さない。
-      if (window.frameElement && !window.frameElement.getClientRects().length) break;
       const img = document.getElementById('remoteScreen');
+      // /app で見えない間（受信専用の 1px・非表示）は、画像をこの画面側に残さない。
+      const frame = window.frameElement;
+      if (frame && (frame.classList.contains('transport-owner') || !frame.getClientRects().length)) {
+        img?.removeAttribute('src');
+        break;
+      }
       if (img && data && data.data) {
         img.src = 'data:image/jpeg;base64,' + data.data;
         const wrap = document.getElementById('remoteScreenWrap');

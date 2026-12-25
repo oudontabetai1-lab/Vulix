@@ -254,7 +254,9 @@ WebSocket で流れるイベントは、カーソル付きのものとカーソ�
 **カーソルなしイベント**:
 - keep-alive の ping は `{"type": "ping"}` のみ（`wscan/monitor.py:632`）。
 - `manual_crawl_frame`（`broadcast_ephemeral()`）は `type` / `timestamp` / `data` / `backend_version` で、`server_id` / `run_id` / `sequence` を持ちません。`backend_version` が無いイベントを受けると、クライアントは回線を stale とみなして以後のイベントを捨てるため、カーソルなしでも必ず付けます。
-`validateWireEvent()` は耐久イベントを要求する場合、これら以外にカーソルを要求します。ただし同関数はカーソル判定より先に `data` オブジェクトを検証するため、サーバーが送る `data` を持たない ping を `fromWire` で渡すと `invalid_data` になります（`event-stream.js:123-145`, `:450-457`）。
+- `/ws` の開始拒否の `status`（`data.state` が `warning`）は、その接続だけに返すため、カーソルを持ちません。
+
+`validateWireEvent()` は ping を `data` と版の検査より前に受け流します（最終受信時刻には数えます）。耐久イベントを要求する場合、これら以外にはカーソルを要求します。
 
 - **シーケンス番号 (`sequence`)**: スキャン実行ごとに `_scan_sequence` が 0 から始まり、`emit()` のたびに 1 ずつ増えてイベントに載ります（`wscan/monitor.py:2482-2489`）。`scan_snapshot` は現在の `_scan_sequence` をそのまま載せるため、イベント未発生なら 0、発生済みなら最新値です。クライアントはスナップショット適用時にカーソルをその値へ合わせます（`applyScanSnapshot`, `templates/dashboard.html`）。
 - **重複排除**: クライアントが保持する `lastEventSequence` 以下のシーケンス番号を持つイベントが届いた場合、重複として破棄（`drop`）されます。
@@ -269,7 +271,7 @@ WebSocket で流れるイベントは、カーソル付きのものとカーソ�
 - **エンベロープ検証 (`validateWireEvent`, `event-stream.js:123`)**:
   受信した JSON がオブジェクトでない場合や、`type` が空でない文字列でない、`data` がオブジェクトでない場合は不正イベントとして扱われます。`backend_version` が必須で、クライアントが保持するマニフェストの `schema_version` と一致しない場合も不正です。
 - **カーソルの必須扱い**:
-  `ping` と `manual_crawl_frame` 以外のイベントに `server_id` / `run_id` / `sequence` が無い場合は `missing_cursor` として不正になり、回線を stale（`_wireStale = true`）にして再接続します（`event-stream.js:142-144`）。カーソル付きの未知種別イベントは受理され、既存ハンドラへ渡ります。
+  `ping`・`manual_crawl_frame`・開始拒否の `status` 以外のイベントに `server_id` / `run_id` / `sequence` が無い場合は `missing_cursor` として不正になり、回線を stale（`_wireStale = true`）にして再接続します。カーソル付きの未知種別イベントは受理され、既存ハンドラへ渡ります。
 - **不正形式・解析エラー**:
   カーソル付きの不正形式イベントや JSON 解析エラーが発生した場合、回線を stale としてマークし、再接続によって正常なスナップショットからの回復を図ります（stale 中は `scan_snapshot` 以外を処理しません）。
 - **バージョン不一致 (`backend_version_mismatch`)**:
@@ -321,6 +323,7 @@ Vulix の UI は、当初 `templates/dashboard.html` という単一の大規模
 - ファイルのアップロード（証明書、ペイロード、手動巡回 JSON など）と、TOTP の QR 画像の読取確認
 - 文章からの設定の自動生成
 - 設定の書き出しと読み込み
+- 遠隔ブラウザの「Advisor へ添付（読取専用）」
 
 旧画面を外してよいのは、次の 5 条件がすべて揃ったときです。
 

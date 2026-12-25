@@ -769,6 +769,8 @@ class ManualCrawlSession:
         self.last_error = ""
         self.stop_reason = ""
         self.stop_reason_message = ""
+        self.saved = False
+        self.save_failed = False
         self.observation_pipeline = observation_pipeline
         self._obs_seq: int = 0
 
@@ -778,6 +780,9 @@ class ManualCrawlSession:
         self._context = None
         self._page = None
         self._lock = asyncio.Lock()
+        # start と stop を直列にする。起動の途中で停止すると、停止後にブラウザが残るため。
+        self._lifecycle = asyncio.Lock()
+        self._refresh_pending = False
         self._snapshot_tasks: set[asyncio.Task] = set()
         self._page_tasks: set[asyncio.Task] = set()
         self._bound_pages: list[Any] = []
@@ -820,17 +825,18 @@ class ManualCrawlSession:
         TOTP secret が残り、running=True のまま以降の start を塞ぐことがあった。
         実行中セッションは片付けないよう、running 判定だけは cleanup 対象の外で先に行う。
         """
-        if self.running:
-            raise RuntimeError("manual crawl session is already running")
-        try:
-            return await self._start_impl(*args, **kwargs)
-        except BaseException:
+        async with self._lifecycle:
+            if self.running:
+                raise RuntimeError("manual crawl session is already running")
             try:
-                await self._cleanup_browser()  # TOTP 資格情報の消去も含む
-            finally:
-                self.running = False
-                self.streaming = False
-            raise
+                return await self._start_impl(*args, **kwargs)
+            except BaseException:
+                try:
+                    await self._cleanup_browser()  # TOTP 資格情報の消去も含む
+                finally:
+                    self.running = False
+                    self.streaming = False
+                raise
 
     async def _start_impl(
         self,
@@ -891,6 +897,8 @@ class ManualCrawlSession:
         self.stopped_at = 0.0
         self.stop_reason = ""
         self.stop_reason_message = ""
+        self.saved = False
+        self.save_failed = False
         self.running = True
         self.urls = []
         self.events = []
@@ -1611,6 +1619,12 @@ class ManualCrawlSession:
         norm = coerce_input_event(ev)
         if norm is None:
             return {"ok": False, "error": "invalid input event"}
+        is_refresh = norm["type"] == "refresh"
+        if is_refresh:
+            # 撮り直しは 1 件だけ待たせる。積むと、後の操作と停止がその分だけ遅れる。
+            if self._refresh_pending:
+                return {"ok": False, "error": "refresh already pending"}
+            self._refresh_pending = True
         try:
             async with self._lock:
                 if not self.running or not self.streaming:
@@ -1646,6 +1660,9 @@ class ManualCrawlSession:
                             await self._emit_frame(data)
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+        finally:
+            if is_refresh:
+                self._refresh_pending = False
         return {"ok": True, "type": norm["type"]}
 
     async def _stop_screencast(self, *, clear_callback: bool = True) -> None:
@@ -1702,6 +1719,10 @@ class ManualCrawlSession:
         self.totp_qr = ""
 
     async def stop(self) -> dict:
+        async with self._lifecycle:
+            return await self._stop_locked()
+
+    async def _stop_locked(self) -> dict:
         if not self.running:
             return self.status()
 
@@ -1734,7 +1755,13 @@ class ManualCrawlSession:
             async with self._lock:
                 await self._cleanup_browser()
 
-        self.save()
+        try:
+            self.save()
+        except Exception as exc:
+            self.save_failed = True
+            self.last_error = f"manual crawl save failed: {type(exc).__name__}"
+            raise
+        self.saved = True
         return self.status()
 
     def status(self) -> dict:
@@ -1750,6 +1777,8 @@ class ManualCrawlSession:
             "last_error": self.last_error,
             "stop_reason": self.stop_reason,
             "stop_reason_message": self.stop_reason_message,
+            "saved": self.saved,
+            "save_failed": self.save_failed,
             "urls": list(self.urls[-20:]),
             "streaming": self.streaming,
             "view_width": self.view_width,

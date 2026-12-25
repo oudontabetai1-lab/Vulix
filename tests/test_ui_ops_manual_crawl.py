@@ -95,7 +95,7 @@ def test_manual_crawl_panel_start_stop_import_and_errors(ui_harness: UIHarness):
         assert cfg_file.input_value() == initial  # 記録中のファイルはまだ使わせない
 
         # 停止して保存 → パスが手動巡回ファイル欄へ入る。資格情報は伏せる
-        state["stop"] = (200, _status(url_count=3, stopped_at=100))
+        state["stop"] = (200, _status(url_count=3, stopped_at=100, saved=True))
         page.locator("#manualCrawlStopBtn").click()
         _wait_text(page, "#manualCrawlStatus", "停止済み: 3 URL")
         assert cfg_file.input_value() == OUTPUT
@@ -112,12 +112,12 @@ def test_manual_crawl_panel_start_stop_import_and_errors(ui_harness: UIHarness):
         assert "stream" not in _calls(state, "start")[-1]
 
         # 利用者が直した値は、画面を開き直しても戻さない。状態はサーバーから取り直す
-        state["status"] = (200, _status(url_count=3, stopped_at=100))
+        state["status"] = (200, _status(url_count=3, stopped_at=100, saved=True))
         page.locator("[data-route='portal']").click()
         page.locator("[data-route='setup']").click()
         _wait_text(page, "#manualCrawlStatus", "停止済み: 3 URL")
         cfg_file.evaluate("el => { el.value = 'output/flows/mine.json'; }")
-        state["status"] = (200, _status(url_count=4, stopped_at=100))
+        state["status"] = (200, _status(url_count=4, stopped_at=100, saved=True))
         page.locator("#manualCrawlRefreshBtn").click()
         _wait_text(page, "#manualCrawlStatus", "停止済み: 4 URL")
         assert cfg_file.input_value() == "output/flows/mine.json"
@@ -301,5 +301,189 @@ def test_remote_browser_input_frames_and_cleanup(ui_harness: UIHarness):
             "         f(201, 100, r, 200, 200, 'fill')]; }"
         ) == [{"nx": 0.5, "ny": 0.5}, None, None]
         ui_harness.assert_no_errors(page)
+    finally:
+        page.close()
+
+
+def _monitor_frame(page):
+    # 親の URL（/app#/monitor）も "/monitor" で終わるので、子フレームに限る。
+    return next(f for f in page.frames if f.parent_frame and f.url.endswith("/monitor"))
+
+
+def _push(target, event_type: str, data: dict | None = None) -> None:
+    """旧画面の受信口へ直接入れる。画像は ``data`` を省くとその場で作る。"""
+    target.evaluate(
+        "([type, data]) => { const c = document.createElement('canvas'); c.width = 64; c.height = 40;"
+        " window._eventStream.processEvent({type,"
+        " data: data || {data: c.toDataURL('image/jpeg').split(',')[1]}}); }",
+        [event_type, data],
+    )
+
+
+def _wait_connected(target) -> None:
+    # 非表示の iframe は描画の更新が止まるので、間隔で確かめる。
+    target.wait_for_function("() => window._eventStream?.ws?.readyState === 1", polling=50)
+
+
+def _wait_status_reads(page, state: dict, more_than: int) -> None:
+    for _ in range(500):
+        if len(_calls(state, "status")) > more_than:
+            return
+        page.wait_for_timeout(20)
+    raise AssertionError(f"状態の取り直しが来ない: {state['calls']}")
+
+
+def _drop_connection(target) -> None:
+    _wait_connected(target)
+    target.evaluate("() => window._eventStream.ws.close()")
+
+
+def test_panel_uses_only_saved_records_seen_here_and_recovers_after_disconnect(ui_harness: UIHarness):
+    require_browser()
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1280])
+    running = _status(running=True, streaming=True)
+    previous = _status(url_count=5, stopped_at=50, saved=True, output_path="output/flows/previous.json")
+    state = {"calls": [], "status": (200, previous), "start": (200, running)}
+    has_image = "() => document.getElementById('manualCrawlRemoteScreen').hasAttribute('src')"
+    no_image = "() => !document.getElementById('manualCrawlRemoteScreen').hasAttribute('src')"
+    try:
+        _mock_api(page, state)
+        _open_panel(ui_harness, page)
+        cfg_file = page.locator("#cfgManualCrawlFile")
+        initial = cfg_file.input_value()
+        # 以前の記録は表示に留める
+        _wait_text(page, "#manualCrawlStatus", "previous.json")
+        assert cfg_file.input_value() == initial
+
+        # 追い越された状態取得は、開始後の表示を戻さない
+        state["status"] = "hold"
+        page.locator("[data-route='portal']").click()
+        page.locator("[data-route='setup']").click()
+        for _ in range(200):
+            if "held" in state:
+                break
+            page.wait_for_timeout(20)
+        page.locator("#manualCrawlStartUrl").fill("https://app.example.test/login")
+        page.locator("#manualCrawlRemoteBtn").click()
+        _wait_text(page, "#manualCrawlStatus", "記録中")
+        state["held"].fulfill(status=200, content_type="application/json", body=json.dumps(previous))
+        page.wait_for_timeout(200)
+        assert "記録中" in _text(page, "#manualCrawlStatus")
+        assert page.locator("#manualCrawlStopBtn").is_enabled()
+
+        # 切断で画像を消し、復帰で状態を取り直す
+        frame = _monitor_frame(page)
+        _wait_connected(frame)
+        _push(frame, "manual_crawl_frame")
+        page.wait_for_function(has_image)
+        reads = len(_calls(state, "status"))
+        _drop_connection(frame)
+        page.wait_for_function(no_image)
+        # 復帰後の取り直しを先に受け切る（残ると、後の確認を代わりに満たしてしまう）。
+        _wait_status_reads(page, state, reads)
+
+        state["status"] = (200, _status(streaming=True, stopped_at=200, saved=True,
+                                        stop_reason_message="最後の操作から15分経過したため停止しました。"))
+        _drop_connection(frame)
+        _wait_text(page, "#manualCrawlStatus", "15分経過")
+        assert page.locator("#manualCrawlStopBtn").is_disabled()
+        assert cfg_file.input_value() == OUTPUT  # この画面で実行中を見た記録
+
+        # 手動停止の保存失敗: 停止済みと表示し、欄は変えない
+        state["status"] = (200, running)
+        page.locator("#manualCrawlRemoteBtn").click()
+        _wait_text(page, "#manualCrawlStatus", "記録中")
+        cfg_file.evaluate("el => { el.value = 'output/flows/mine.json'; }")
+        state["stop"] = (500, {"error": "disk full"})
+        state["status"] = (200, _status(streaming=True, stopped_at=300, save_failed=True))
+        page.locator("#manualCrawlStopBtn").click()
+        _wait_text(page, "#manualCrawlStatus", "停止済み・保存失敗")
+        assert "disk full" in _text(page, "#manualCrawlError")
+        assert page.locator("#manualCrawlStopBtn").is_disabled()
+        assert page.evaluate(has_image) is False
+        assert cfg_file.input_value() == "output/flows/mine.json"
+
+        # 開始の応答前に離れて戻り、開始が失敗したら「記録中」を残さない
+        state.pop("held")
+        state["status"] = (200, {"running": False})
+        state["start"] = "hold"
+        page.locator("#manualCrawlRemoteBtn").click()
+        for _ in range(200):
+            if "held" in state:
+                break
+            page.wait_for_timeout(20)
+        page.locator("[data-route='portal']").click()
+        state["status"] = (200, running)
+        page.locator("[data-route='setup']").click()
+        _wait_text(page, "#manualCrawlStatus", "記録中")
+        page.wait_for_timeout(500)  # 画面を開いたときの取り直しをすべて受け切る
+        state["status"] = (200, {"running": False})
+        state["held"].fulfill(status=500, content_type="application/json", body=json.dumps({"error": "boom"}))
+        _wait_text(page, "#manualCrawlStatus", "未実行")
+    finally:
+        page.close()
+
+
+def test_legacy_screen_clears_the_remote_image_and_stays_blank_while_unseen(ui_harness: UIHarness):
+    require_browser()
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1280])
+    running = _status(running=True, streaming=True)
+    state = {"calls": [], "status": (200, running)}
+    has_image = "() => document.getElementById('remoteScreen').hasAttribute('src')"
+    no_image = "() => !document.getElementById('remoteScreen').hasAttribute('src')"
+    sent: list[str] = []
+    try:
+        page.on("websocket", lambda socket: socket.on("framesent", lambda payload: sent.append(payload)))
+        page.on("dialog", lambda dialog: dialog.accept())
+        _mock_api(page, state)
+        page.goto(f"{ui_harness.server_url}/monitor", wait_until="domcontentloaded")
+        _wait_connected(page)
+        initial = page.evaluate("() => document.getElementById('cfgManualCrawlFile').value")
+
+        def show() -> None:
+            _push(page, "manual_crawl_status", running)
+            _push(page, "manual_crawl_frame")
+            page.wait_for_function(has_image)
+
+        show()
+        _push(page, "manual_crawl_status", _status(stopped_at=10))
+        assert page.evaluate(has_image) is False
+
+        show()
+        sent.clear()
+        _drop_connection(page)
+        page.wait_for_function(no_image)
+        # 静止した画面は次の画像が来ないので、復帰したら今の画面を頼む
+        for _ in range(500):
+            if any('"refresh"' in message for message in sent):
+                break
+            page.wait_for_timeout(20)
+        assert any('"refresh"' in message for message in sent), sent
+
+        # 停止の失敗でも、実際の状態（停止済み）を取り直す
+        state["stop"] = (500, {"error": "disk full"})
+        state["status"] = (200, _status(stopped_at=15, save_failed=True))
+        page.evaluate("() => stopManualCrawl()")
+        page.wait_for_function("() => document.getElementById('manualCrawlStatus').value.includes('保存に失敗')")
+        state["status"] = (200, running)
+        show()
+
+        state["status"] = (200, _status(stopped_at=20, save_failed=True))
+        _drop_connection(page)
+        page.wait_for_function("() => document.getElementById('manualCrawlStatus').value.includes('保存に失敗')")
+        assert page.evaluate("() => document.getElementById('cfgManualCrawlFile').value") == initial
+
+        # /app で旧画面が見えない間（非表示の Setup、1px の受信専用 Monitor）は描かない
+        state["status"] = (200, {"running": False})
+        page.goto(f"{ui_harness.server_url}/app#/monitor", wait_until="domcontentloaded")
+        page.wait_for_function(
+            "() => document.getElementById('monitorFrame')?.classList.contains('transport-owner')"
+        )
+        for route in ("monitor", "setup", "portal"):
+            page.locator(f"[data-route='{route}']").click()
+            frame = _monitor_frame(page)
+            _wait_connected(frame)
+            _push(frame, "manual_crawl_frame")
+            assert frame.evaluate(has_image) is False, route
     finally:
         page.close()
