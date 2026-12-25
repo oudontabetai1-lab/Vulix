@@ -17,6 +17,22 @@
 
   const SCHEMA_VERSION = '1.0.0';
   const SVG_NS = 'http://www.w3.org/2000/svg';
+  const SENSITIVE_KEY_REGEX = /(?:^key$|(?:api|access|auth)[_-]?key|password|passwd|pwd|secret|token|cookie|session[_-]?id|csrf|xsrf|credentials?|signature|samlresponse|(?:^|[._-])(?:sid|sessid|jwt|sig|jsessionid|phpsessid|bearer)(?:$|[._-])|(?:^|[._-])(?:auth|authentication|authorization|session|otp|ticket)$)/i;
+
+  function redactLinkUrl(raw) {
+    const str = String(raw || '').trim();
+    if (!str || !/^https?:\/\//i.test(str)) return str;
+    let url = str.replace(/\b(https?:\/\/)[^\s/?#@]+(?::[^\s/?#@]*)?@/gi, '$1<redacted>@');
+    url = url.replace(/([?&#;])([^&=?#;\s]+)=([^&#;\s]*)/g, function (match, sep, k) {
+      let decoded = k;
+      try { decoded = decodeURIComponent(k); } catch (_) {}
+      if (SENSITIVE_KEY_REGEX.test(k) || SENSITIVE_KEY_REGEX.test(decoded)) {
+        return sep + k + '=<redacted>';
+      }
+      return match;
+    });
+    return url;
+  }
 
   const SOURCE_LABELS = { http_crawler: 'HTTP Crawler', browser_crawler: '決定論的 Browser Crawler',
     llm_browser_agent: 'LLM Browser Agent', manual_observation: '手動観測', unknown: '発見元不明' };
@@ -202,12 +218,12 @@
       if (match) return { found: true, node: match, reason: null, target: tgt };
     }
 
-    // 2. Match by URL (exact or normalized trailing slash)
+    // 2. Match by URL (exact or normalized trailing slash; compare redacted forms so ?session= etc. match)
     if (targetUrl) {
-      const normTargetUrl = targetUrl.toLowerCase().replace(/\/$/, '');
+      const normTargetUrl = redactLinkUrl(targetUrl).toLowerCase().replace(/\/$/, '');
       const match = list.find((n) => {
         if (!n || !n.url) return false;
-        const nUrl = String(n.url).toLowerCase().replace(/\/$/, '');
+        const nUrl = redactLinkUrl(n.url).toLowerCase().replace(/\/$/, '');
         return nUrl === normTargetUrl;
       });
       if (match) return { found: true, node: match, reason: null, target: tgt };
@@ -215,7 +231,7 @@
       // Submatch: pathname matching if target URL has substantial path
       const subMatch = list.find((n) => {
         if (!n || !n.url) return false;
-        const nUrl = String(n.url).toLowerCase().replace(/\/$/, '');
+        const nUrl = redactLinkUrl(n.url).toLowerCase().replace(/\/$/, '');
         return nUrl.length > 8 && (normTargetUrl.includes(nUrl) || nUrl.includes(normTargetUrl));
       });
       if (subMatch) return { found: true, node: subMatch, reason: null, target: tgt };
@@ -237,10 +253,10 @@
     if (scanId) params.set('scan', String(scanId).trim());
 
     if (typeof optionsOrUrl === 'string') {
-      const u = optionsOrUrl.trim();
+      const u = redactLinkUrl(optionsOrUrl);
       if (u) params.set('url', u);
     } else if (optionsOrUrl && typeof optionsOrUrl === 'object') {
-      if (optionsOrUrl.url) params.set('url', String(optionsOrUrl.url).trim());
+      if (optionsOrUrl.url) params.set('url', redactLinkUrl(optionsOrUrl.url));
       if (optionsOrUrl.findingId) params.set('finding', String(optionsOrUrl.findingId).trim());
       if (optionsOrUrl.search) params.set('search', String(optionsOrUrl.search).trim());
       if (optionsOrUrl.severity && optionsOrUrl.severity !== 'all') params.set('severity', String(optionsOrUrl.severity).trim());
@@ -266,7 +282,7 @@
     let hash = '#/traffic';
     const params = new URLSearchParams();
     if (scanId) params.set('scan', String(scanId).trim());
-    if (url) params.set('url', String(url).trim());
+    if (url) params.set('url', redactLinkUrl(url));
     if (method) params.set('method', String(method).trim().toUpperCase());
     const qs = params.toString();
     if (qs) hash += '?' + qs;
@@ -284,7 +300,7 @@
     const params = new URLSearchParams();
     if (options.scanId) params.set('scan', String(options.scanId).trim());
     if (options.nodeId) params.set('node', String(options.nodeId).trim());
-    if (options.url) params.set('url', String(options.url).trim());
+    if (options.url) params.set('url', redactLinkUrl(options.url));
     if (options.mode && options.mode !== 'graph') params.set('mode', String(options.mode).trim());
     if (options.kind && options.kind !== 'all') params.set('kind', String(options.kind).trim());
     if (options.search) params.set('search', String(options.search).trim());

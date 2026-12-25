@@ -7,13 +7,14 @@ from __future__ import annotations
 import ast
 import json
 from pathlib import Path
+import re
 import time
 
 from fastapi.testclient import TestClient
 import pytest
 
 from tests.ui_harness import STANDARD_VIEWPORTS, UIHarness, require_browser, ui_harness
-from wscan import output_masks
+from wscan import output_masks, url_scope
 from wscan.audit_detail import (
     AUDIT_DETAIL_ACTIONS,
     AUDIT_DETAIL_HIDDEN,
@@ -22,7 +23,12 @@ from wscan.audit_detail import (
 )
 from wscan.crawl_graph import generate_node_id
 from wscan.monitor import MonitorServer
-from wscan.traffic_reader import MAX_PAGE_LIMIT, read_traffic_log
+from wscan.traffic_reader import (
+    MAX_PAGE_LIMIT,
+    _RE_LINK_SENSITIVE_KEY,
+    read_traffic_log,
+    traffic_match_url,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -594,7 +600,7 @@ def test_e2e_findings_traffic_match_url_exact_vs_base_only_and_secret_safety(ui_
         recs.append({"id": f"req_other_{i:02d}", "method": "GET", "status": 200, "ts": 1700000000.0 + i, "url": f"http://127.0.0.1:8000/search?other={i}"})
     (d / "http_requests.jsonl").write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
 
-    is_secret_param = param_name in ("token", "password")
+    is_secret_param = param_name != "q"
     seen_req_urls: list[str] = []
     seen_traffic_resp_texts: list[str] = []
     seen_findings_payloads: list[dict] = []
@@ -858,5 +864,215 @@ def test_e2e_history_diff_dialog_and_audit_safe_details(ui_harness: UIHarness):
         page.unroute("**/api/v1/audit")
         unexpected = [e for e in ui_harness.get_errors(page) if "status of 404" not in e and "status of 401" not in e]
         assert not unexpected, f"Unexpected page errors: {unexpected}"
+    finally:
+        page.close()
+
+
+_LINK_SECRET_KEYS = (
+    "key", "api-key", "access_key", "access-key", "session", "sid",
+    "auth", "jwt", "sig", "signature", "otp", "ticket", "token", "password",
+)
+
+
+def test_link_sensitive_key_regex_sync_and_traffic_match_url_edge_cases():
+    """画面 3 モジュールの SENSITIVE_KEY_REGEX とサーバー規則の一致、および URL 伏せ字の境界挙動を検証する。"""
+    js_pat_re = re.compile(r"const SENSITIVE_KEY_REGEX = /(.+)/i;")
+    for rel in ("templates/ui/findings-module.js", "templates/ui/traffic-module.js", "templates/ui/crawl-module.js"):
+        m = js_pat_re.search((ROOT / rel).read_text(encoding="utf-8"))
+        assert m, f"SENSITIVE_KEY_REGEX missing in {rel}"
+        assert m.group(1) == _RE_LINK_SENSITIVE_KEY.pattern, f"Regex drift in {rel}"
+
+    for name in _LINK_SECRET_KEYS:
+        assert _RE_LINK_SENSITIVE_KEY.search(name), name
+    for safe in ("q", "page", "keyword", "author", "signal", "sidebar", "sessions"):
+        assert not _RE_LINK_SENSITIVE_KEY.search(safe), safe
+
+    # url_scope.redact_url 自体は変更していないことを確認
+    assert "session=RAW_KEEP" in url_scope.redact_url("http://127.0.0.1:8000/p?session=RAW_KEEP")
+
+    # 順序・キー名・非機微値・大文字小文字・%エンコード・繰り返し・;区切り・空値・fragment・冪等性
+    cases = [
+        (
+            "http://127.0.0.1:8000/p?SESSION=AbC123&Keep=MiXeD&session=XyZ#jwt=JwT1&Note=KeepFrag",
+            "http://127.0.0.1:8000/p?SESSION=<redacted>&Keep=MiXeD&session=<redacted>#jwt=<redacted>&Note=KeepFrag",
+        ),
+        (
+            "http://127.0.0.1:8000/p?api%2Dkey=S1&%73%65%73%73%69%6f%6e=S2&q=Safe",
+            "http://127.0.0.1:8000/p?api%2Dkey=<redacted>&%73%65%73%73%69%6f%6e=<redacted>&q=Safe",
+        ),
+        (
+            "http://127.0.0.1:8000/p;sid=S0?session=S1;q=Safe;sig=G1=#ticket=T1;ok=V1",
+            "http://127.0.0.1:8000/p;sid=<redacted>?session=<redacted>;q=Safe;sig=<redacted>#ticket=<redacted>;ok=V1",
+        ),
+        (
+            "http://127.0.0.1:8000/p?session=&q=Safe&key=",
+            "http://127.0.0.1:8000/p?session=<redacted>&q=Safe&key=<redacted>",
+        ),
+    ]
+    for raw, expected in cases:
+        got = traffic_match_url(raw)
+        assert got == expected
+        assert traffic_match_url(got) == expected
+
+
+@pytest.mark.parametrize("kind", [*_LINK_SECRET_KEYS, "userinfo"])
+def test_traffic_api_redacts_all_link_secret_keys_and_blocks_search_oracle(tmp_path: Path, kind: str):
+    """12 名称＋token/password/userinfo が traffic_match_url・Traffic API・q/url 検索から漏れない。"""
+    secret = f"PRIV_{kind.upper().replace('-', '_')}_7711"
+    if kind == "userinfo":
+        raw_url = f"http://alice:{secret}@127.0.0.1:8000/ep?q=KeepOk"
+        post_body = f"note=public&next=http://bob:{secret}@127.0.0.1:8000/cb"
+    else:
+        raw_url = f"http://127.0.0.1:8000/ep?{kind}={secret}&q=KeepOk#{kind}={secret}"
+        post_body = json.dumps({kind: secret, "note": "public"})
+
+    matched = traffic_match_url(raw_url)
+    assert secret not in matched and "q=KeepOk" in matched
+
+    scan_id = f"scan_lk_{kind.replace('-', '_')}"
+    scan_dir = tmp_path / scan_id
+    scan_dir.mkdir()
+    rec = {
+        "id": "req_lk_01",
+        "method": "POST",
+        "url": raw_url,
+        "status": 302,
+        "source": "scanner",
+        "request_headers": {"Referer": raw_url},
+        "response_headers": {"Location": raw_url},
+        "post_data": post_body,
+        "response_body": f"ok {kind}={secret}" if kind != "userinfo" else post_body,
+        "ts": 1700000100.0,
+    }
+    (scan_dir / "http_requests.jsonl").write_text(json.dumps(rec) + "\n", encoding="utf-8")
+    client = TestClient(MonitorServer(output_dir=scan_dir).app)
+
+    full = client.get(f"/api/v1/scans/{scan_id}/traffic")
+    assert full.status_code == 200 and secret not in full.text and full.json()["matched_total"] == 1
+
+    for params in ({"q": secret}, {"url": secret}, {"url": raw_url, "url_match": "contains"}):
+        r = client.get(f"/api/v1/scans/{scan_id}/traffic", params=params)
+        assert r.status_code == 200 and r.json()["matched_total"] == 0 and secret not in r.text
+
+    xl = client.get(f"/api/v1/scans/{scan_id}/traffic", params={"url": raw_url, "url_match": "crosslink"})
+    assert xl.status_code == 200 and secret not in xl.text
+    if kind != "userinfo":
+        assert xl.json()["url_match_kind"] == "base_only"
+
+
+@pytest.mark.parametrize("param_name", ["session", "jwt", "sig", "api-key"])
+def test_e2e_findings_traffic_crawl_roundtrip_hides_link_secrets(ui_harness: UIHarness, param_name: str):
+    """Findings→Traffic→Findings と Findings→Crawl→Findings で自 Finding に戻り、hash・href・要求 URL に秘密が出ない。"""
+    require_browser()
+    scan_id = f"scan_rt_{param_name.replace('-', '_')}"
+    secret_val = f"LINKSEC_{param_name.upper().replace('-', '_')}_8822"
+    raw_url = f"http://127.0.0.1:8000/secret-link?{param_name}={secret_val}&keep=StayCase"
+    decoy_url = "http://127.0.0.1:8000/secret-link?decoy=1"
+    findings = [
+        {
+            "id": "f_target",
+            "check_type": "xss",
+            "severity": "high",
+            "url": raw_url,
+            "field_name": param_name,
+            "method": "GET",
+            "payload": "PAY",
+            "evidence_type": "reflected",
+            "evidence": "reflected",
+            "verification_state": "reproduced",
+        },
+        {
+            "id": "f_other",
+            "check_type": "sqli",
+            "severity": "low",
+            "url": "http://127.0.0.1:8000/other-path?z=1",
+            "field_name": "z",
+            "method": "GET",
+            "verification_state": "reproduced",
+        },
+    ]
+    d = _seed_scan(ui_harness.output_dir, scan_id, findings=findings, visited_urls=[decoy_url, raw_url])
+    (d / "http_requests.jsonl").write_text(
+        json.dumps({"id": "req_rt_01", "method": "GET", "status": 200, "ts": 1700000200.0, "url": raw_url}) + "\n",
+        encoding="utf-8",
+    )
+    expected_node_id = generate_node_id("page", raw_url)
+    seen_req_urls: list[str] = []
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1440])
+    page.on("request", lambda req: seen_req_urls.append(req.url))
+
+    def _assert_no_secret_in_hash_and_links(surface_sel: str):
+        assert secret_val not in page.evaluate("() => location.hash")
+        hrefs = page.evaluate(
+            f"() => [...document.querySelectorAll('{surface_sel} a[href]')]"
+            ".filter((a) => a.getAttribute('target') !== '_blank').map((a) => a.getAttribute('href') || '')"
+        )
+        assert all(secret_val not in h for h in hrefs), f"Leaked in {surface_sel} hrefs: {hrefs}"
+
+    try:
+        # 1. Findings で対象を開き、リンク・hash に秘密が出ないこと（「ブラウザで開く」は元 URL）
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_id}&finding=f_target", wait_until="domcontentloaded")
+        traffic_cross = page.locator("#findingsDetailContent [data-cross-link='traffic'] a.findings-cross-link")
+        traffic_cross.wait_for(state="visible")
+        crawl_cross = page.locator("#findingsDetailContent [data-cross-link='crawl'] a.findings-cross-link")
+        crawl_cross.wait_for(state="visible")
+        assert crawl_cross.get_attribute("href") == f"#/crawl?scan={scan_id}&node={expected_node_id}"
+        assert page.locator("#findingsDetailContent a.findings-action-btn[target='_blank']").get_attribute("href") == raw_url
+        _assert_no_secret_in_hash_and_links("#findingsSurface")
+
+        # 2. Findings → Traffic → Findings（実際に押す）
+        traffic_cross.click()
+        page.locator('tr[data-entry-id="req_rt_01"].active').wait_for(state="visible")
+        page.wait_for_function(
+            "() => [...document.querySelectorAll('#trafficSurface a.traffic-cross-link')]"
+            ".some((a) => (a.textContent || '').includes('Findings (1 件)'))"
+        )
+        _assert_no_secret_in_hash_and_links("#trafficSurface")
+        with page.expect_response(lambda r: f"/api/v1/scans/{scan_id}/findings" in r.url and r.status == 200):
+            page.locator("#trafficSurface a.traffic-cross-link:has-text('Findings (1 件)')").click()
+        page.wait_for_function(
+            "() => location.hash.startsWith('#/findings') && location.hash.includes('url=')"
+            " && !document.getElementById('findingsSurface')?.hidden"
+            " && !!document.querySelector('#findingsListContent .findings-list-card, #findingsListContent .findings-empty-state')"
+        )
+        assert page.locator("#findingsListContent .findings-list-card").count() == 1
+        assert "XSS" in page.locator("#findingsListContent .findings-list-card").first.inner_text()
+        _assert_no_secret_in_hash_and_links("#findingsSurface")
+
+        # 3. Findings → Crawl → Findings（実際に押す）
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_id}&finding=f_target", wait_until="domcontentloaded")
+        crawl_cross.wait_for(state="visible")
+        crawl_cross.click()
+        crawl_to_findings = page.locator("a.crawl-findings-deep-link")
+        crawl_to_findings.wait_for(state="visible")
+        _assert_no_secret_in_hash_and_links("#crawlSurface")
+        with page.expect_response(lambda r: f"/api/v1/scans/{scan_id}/findings" in r.url and r.status == 200):
+            crawl_to_findings.click()
+        page.wait_for_function(
+            "() => location.hash.startsWith('#/findings') && location.hash.includes('url=')"
+            " && !document.getElementById('findingsSurface')?.hidden"
+            " && !!document.querySelector('#findingsListContent .findings-list-card, #findingsListContent .findings-empty-state')"
+        )
+        assert page.locator("#findingsListContent .findings-list-card").count() == 1
+        assert "XSS" in page.locator("#findingsListContent .findings-list-card").first.inner_text()
+        _assert_no_secret_in_hash_and_links("#findingsSurface")
+
+        # 全リンク生成関数（生の url を直接渡したケース含む）の秘密伏せ字も確認
+        if param_name == "session":
+            links = page.evaluate(
+                """([scanId, u]) => ({
+                    fCrawlRaw: window.VulixFindingsModule.buildCrawlLink(scanId, { url: u }),
+                    fHashUrl: window.VulixFindingsModule.buildFindingHash(scanId, 'f_target', { url: u }),
+                    tCrawl: window.VulixTrafficModule.buildCrawlLink(scanId, u),
+                    tFind: window.VulixTrafficModule.buildFindingsLink(scanId, u),
+                    cFind: window.VulixCrawlModule.buildFindingsLink(scanId, u),
+                    cTraf: window.VulixCrawlModule.buildTrafficLink(scanId, u, 'GET'),
+                })""",
+                [scan_id, raw_url],
+            )
+            assert all(secret_val not in v for v in links.values()), links
+
+        assert all(secret_val not in u for u in seen_req_urls), seen_req_urls
+        ui_harness.assert_no_errors(page)
     finally:
         page.close()

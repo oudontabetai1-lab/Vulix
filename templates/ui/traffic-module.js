@@ -53,12 +53,20 @@
     let url = str.replace(/\b(https?:\/\/)[^\s/?#@]+(?::[^\s/?#@]*)?@/gi, '$1<redacted>@');
     // Query / fragment parameter redaction
     url = url.replace(/([?&#;])([^&=?#;\s]+)=([^&#;\s]*)/g, function (match, sep, k, v) {
-      if (SENSITIVE_KEY_REGEX.test(k)) {
+      let decoded = k;
+      try { decoded = decodeURIComponent(k); } catch (_) {}
+      if (SENSITIVE_KEY_REGEX.test(k) || SENSITIVE_KEY_REGEX.test(decoded)) {
         return sep + k + '=<redacted>';
       }
       return match;
     });
     return url;
+  }
+
+  function redactLinkUrl(raw) {
+    const str = String(raw || '').trim();
+    if (!str) return '';
+    return /^https?:\/\//i.test(str) ? redactDisplayUrl(str) : str;
   }
 
   function redactDisplayText(raw) {
@@ -119,7 +127,7 @@
   function buildCrawlLink(scanId, url) {
     const params = new URLSearchParams();
     if (scanId) params.set('scan', scanId);
-    if (url) params.set('url', url);
+    if (url) params.set('url', redactLinkUrl(url));
     const q = params.toString();
     return q ? `#/crawl?${q}` : '#/crawl';
   }
@@ -127,7 +135,7 @@
   function buildFindingsLink(scanId, url) {
     const params = new URLSearchParams();
     if (scanId) params.set('scan', scanId);
-    if (url) params.set('url', url);
+    if (url) params.set('url', redactLinkUrl(url));
     const q = params.toString();
     return q ? `#/findings?${q}` : '#/findings';
   }

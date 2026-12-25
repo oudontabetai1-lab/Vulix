@@ -50,6 +50,17 @@ _RE_ENTRY_ID_FILTER = re.compile(r"^[A-Za-z0-9._:-]{1,256}$")
 
 _RE_ACTION_ID = re.compile(r"act_[0-9a-f]{32}")
 
+# 画面側の SENSITIVE_KEY_REGEX と揃えた機微パラメータ名規則（url_scope.py は変更しない）。
+_RE_LINK_SENSITIVE_KEY = re.compile(
+    r"(?:^key$|(?:api|access|auth)[_-]?key|password|passwd|pwd|secret|token|cookie|session[_-]?id"
+    r"|csrf|xsrf|credentials?|signature|samlresponse"
+    r"|(?:^|[._-])(?:sid|sessid|jwt|sig|jsessionid|phpsessid|bearer)(?:$|[._-])"
+    r"|(?:^|[._-])(?:auth|authentication|authorization|session|otp|ticket)$)",
+    re.IGNORECASE,
+)
+_RE_LINK_BODY_KV = re.compile(r"([?&#;,\s{}\"']|^)([^&=?#;\s{}\"']+)=([^&#;\s,\"'}]*)", re.IGNORECASE)
+_RE_LINK_BODY_JSON = re.compile(r'("([^"\\]{1,120})"\s*:\s*)"([^"\\]*)"', re.IGNORECASE)
+
 _RE_GRAPHQL_PATH = re.compile(r"(?i)/graphql(?:[/?#]|$)")
 _RE_XML_START = re.compile(r"^\s*<(?:\?xml|[A-Za-z_][\w:.-]*)")
 _RE_MULTIPART_FIELD = re.compile(r'(?i)\bname="([^"]+)"')
@@ -71,7 +82,7 @@ def _mask_sensitive_headers(headers: Any) -> dict[str, str]:
         if is_sensitive_header(key_str):
             sanitized[key_str] = url_scope.REDACTED
         else:
-            sanitized[key_str] = output_masks.mask(url_scope.redact_kv_values(val_str))
+            sanitized[key_str] = output_masks.mask(_redact_link_kv_in_text(url_scope.redact_kv_values(val_str)))
     return sanitized
 
 
@@ -349,6 +360,72 @@ def parse_input_points(
     }
 
 
+def _is_link_sensitive_key(raw_key: str) -> bool:
+    if not raw_key:
+        return False
+    if _RE_LINK_SENSITIVE_KEY.search(raw_key):
+        return True
+    decoded = urllib.parse.unquote(raw_key)
+    return decoded != raw_key and bool(_RE_LINK_SENSITIVE_KEY.search(decoded))
+
+
+def _redact_link_kv_segment(segment: str) -> str:
+    """query / fragment / matrix 部の機微パラメータ値を順序・区切り・キー名・非機微値を保って伏せる。"""
+    if not segment:
+        return segment
+    parts = re.split(r"([&;])", segment)
+    out: list[str] = []
+    for part in parts:
+        if part in ("&", ";") or "=" not in part:
+            out.append(part)
+            continue
+        raw_key, _, _raw_val = part.partition("=")
+        if _is_link_sensitive_key(raw_key):
+            out.append(f"{raw_key}={url_scope.REDACTED}")
+        else:
+            out.append(part)
+    return "".join(out)
+
+
+def _redact_link_url_params(url: str) -> str:
+    if not url:
+        return url
+    base, qsep, rest = url.partition("?")
+    if qsep:
+        query, hsep, frag = rest.partition("#")
+        if ";" in base:
+            p_head, p_sep, p_tail = base.partition(";")
+            base = f"{p_head}{p_sep}{_redact_link_kv_segment(p_tail)}"
+        redacted_q = _redact_link_kv_segment(query)
+        redacted_f = _redact_link_kv_segment(frag) if hsep else ""
+        return f"{base}?{redacted_q}{hsep}{redacted_f}"
+    if "#" in url:
+        base, hsep, frag = url.partition("#")
+        if ";" in base:
+            p_head, p_sep, p_tail = base.partition(";")
+            base = f"{p_head}{p_sep}{_redact_link_kv_segment(p_tail)}"
+        return f"{base}{hsep}{_redact_link_kv_segment(frag)}"
+    if ";" in url:
+        p_head, p_sep, p_tail = url.partition(";")
+        return f"{p_head}{p_sep}{_redact_link_kv_segment(p_tail)}"
+    return url
+
+
+def _redact_link_kv_in_text(text: str) -> str:
+    if not text:
+        return text
+    redacted = re.sub(r"\b(https?://)[^\s/?#@]+(?::[^\s/?#@]*)?@", r"\1<redacted>@", text)
+    redacted = _RE_LINK_BODY_KV.sub(
+        lambda m: f"{m.group(1)}{m.group(2)}={url_scope.REDACTED}" if _is_link_sensitive_key(m.group(2)) else m.group(0),
+        redacted,
+    )
+    redacted = _RE_LINK_BODY_JSON.sub(
+        lambda m: f'{m.group(1)}"{url_scope.REDACTED}"' if _is_link_sensitive_key(m.group(2)) else m.group(0),
+        redacted,
+    )
+    return redacted
+
+
 def _make_preview(text: Any, max_len: int = MAX_PREVIEW_LENGTH) -> Optional[str]:
     """Create a length-capped, strictly redacted preview of body content."""
     if text is None:
@@ -363,6 +440,7 @@ def _make_preview(text: Any, max_len: int = MAX_PREVIEW_LENGTH) -> Optional[str]
         return ""
     # Redact sensitive key-values and embedded user credentials
     redacted = url_scope.redact_kv_values(raw)
+    redacted = _redact_link_kv_in_text(redacted)
     redacted = re.sub(r"\b(https?://)[^\s/?#@]+(?::[^\s/?#@]*)?@", r"\1<redacted>@", redacted)
     redacted = re.sub(r"\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*", r"\1<redacted>", redacted, flags=re.IGNORECASE)
     redacted = re.sub(r"\b(Basic\s+)[A-Za-z0-9+/=]+", r"\1<redacted>", redacted, flags=re.IGNORECASE)
@@ -374,11 +452,11 @@ def _make_preview(text: Any, max_len: int = MAX_PREVIEW_LENGTH) -> Optional[str]
 
 
 def traffic_match_url(raw_url: Any) -> str:
-    """Traffic 行の URL と同じ規則・同じ順（url_scope.redact_url → output_masks.mask）で照合用 URL を作る。"""
+    """Traffic 行の URL と同じ規則（url_scope.redact_url → output_masks.mask → 画面側機微キー伏せ字）で照合用 URL を作る。"""
     text = str(raw_url or "").strip()
     if not text:
         return ""
-    return output_masks.mask(url_scope.redact_url(text))
+    return _redact_link_url_params(output_masks.mask(url_scope.redact_url(text)))
 
 
 def attach_traffic_match_urls(findings: Iterable[Any]) -> list[Any]:
@@ -505,7 +583,7 @@ def project_traffic_entry(raw_record: dict[str, Any], index: int = 0) -> dict[st
         is_binary = bool(raw_obs.get("is_binary", False))
         binary_metadata = raw_obs.get("binary_metadata")
         is_redirect = bool(raw_obs.get("is_redirect", status is not None and 300 <= status < 400))
-        redirect_location = url_scope.redact_url(str(raw_obs["redirect_location"])) if raw_obs.get("redirect_location") else None
+        redirect_location = traffic_match_url(raw_obs["redirect_location"]) if raw_obs.get("redirect_location") else None
     else:
         missing_fields: list[str] = []
         omitted_fields: list[str] = []
@@ -565,7 +643,7 @@ def project_traffic_entry(raw_record: dict[str, Any], index: int = 0) -> dict[st
         binary_metadata = {"content_type": (resp_ct or req_ct).split(";")[0].strip(), "size_bytes": resp_size} if is_binary else None
         loc = next((v for k, v in resp_headers.items() if k.lower() == "location"), None)
         is_redirect = bool((status is not None and 300 <= status < 400) or loc)
-        redirect_location = url_scope.redact_url(loc) if loc else None
+        redirect_location = traffic_match_url(loc) if loc else None
 
     raw_session_id = str(
         raw_record.get("session_id")

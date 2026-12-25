@@ -46,12 +46,20 @@
     let url = str.replace(/\b(https?:\/\/)[^\s/?#@]+(?::[^\s/?#@]*)?@/gi, '$1<redacted>@');
     // Query / fragment parameter redaction
     url = url.replace(/([?&#;])([^&=?#;\s]+)=([^&#;\s]*)/g, function (match, sep, k, v) {
-      if (SENSITIVE_KEY_REGEX.test(k)) {
+      let decoded = k;
+      try { decoded = decodeURIComponent(k); } catch (_) {}
+      if (SENSITIVE_KEY_REGEX.test(k) || SENSITIVE_KEY_REGEX.test(decoded)) {
         return sep + k + '=<redacted>';
       }
       return match;
     });
     return url;
+  }
+
+  function redactLinkUrl(raw) {
+    const str = String(raw || '').trim();
+    if (!str) return '';
+    return /^https?:\/\//i.test(str) ? redactDisplayUrl(str) : str;
   }
 
   function redactDisplayText(raw) {
@@ -406,7 +414,7 @@
     }
 
     if (targetNodeId) params.set('node', targetNodeId);
-    if (targetUrl) params.set('url', targetUrl);
+    if (targetUrl) params.set('url', redactLinkUrl(targetUrl));
 
     const qs = params.toString();
     if (qs) hash += '?' + qs;
@@ -438,7 +446,7 @@
     }
 
     if (matchUrl) {
-      params.set('url', matchUrl);
+      params.set('url', redactLinkUrl(matchUrl));
     } else if (rawUrl) {
       params.set('url', redactDisplayUrl(rawUrl));
     }
@@ -448,9 +456,10 @@
     return hash;
   }
 
-  // URL の比較用正規化（伏せ字 userinfo・fragment・末尾 / を除き小文字化）。query は別段で比較する。
+  // URL の比較用正規化（機微パラメータ伏せ字・伏せ字 userinfo・fragment・末尾 / を除き小文字化）。query は別段で比較する。
   function normalizeLinkUrl(value) {
-    return String(value || '').trim().replace(/^(https?:\/\/)(?:<redacted>|__redacted__)@/i, '$1').replace(/#.*$/, '').replace(/\/+$/, '').toLowerCase();
+    const safe = redactLinkUrl(value);
+    return String(safe || '').trim().replace(/^(https?:\/\/)(?:<redacted>|__redacted__)@/i, '$1').replace(/#.*$/, '').replace(/\/+$/, '').toLowerCase();
   }
   function stripQuery(value) {
     return value.replace(/\?.*$/, '').replace(/\/+$/, '');
@@ -661,7 +670,7 @@
     if (findingId) params.set('finding', findingId);
 
     if (filters && typeof filters === 'object') {
-      if (filters.url) params.set('url', String(filters.url).trim());
+      if (filters.url) params.set('url', redactLinkUrl(filters.url));
       if (filters.search) params.set('search', String(filters.search).trim());
       if (filters.severity && filters.severity !== 'all') params.set('severity', String(filters.severity).trim());
       if (filters.checkType && filters.checkType !== 'all') params.set('checkType', String(filters.checkType).trim());
