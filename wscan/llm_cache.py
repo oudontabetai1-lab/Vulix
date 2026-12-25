@@ -291,18 +291,26 @@ def update_connection_status(
 
 
 def update_model_capabilities(
-    conn_id: str, revision: int, model: str, updates: Mapping[str, Mapping[str, Any]], *,
-    fingerprint: str = "", path: Path | None = None, raise_on_error: bool = False,
+    conn_id: str, revision: int, model: str, updates: Mapping[str, Mapping[str, Any]], **kwargs: Any,
 ) -> dict[str, dict[str, Any]]:
-    cid, rev, m_name = str(conn_id or "").strip(), max(0, int(revision)), _safe_str(model, MAX_MODEL_LEN)
+    return update_capabilities(conn_id, revision, {model: updates}, **kwargs)[model]
+
+
+def update_capabilities(
+    conn_id: str, revision: int, models: Mapping[str, Mapping[str, Mapping[str, Any]]], *,
+    fingerprint: str = "", path: Path | None = None, raise_on_error: bool = False,
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """複数モデルの能力をまとめて記録する（読み書きは 1 回）。"""
+    cid, rev = str(conn_id or "").strip(), max(0, int(revision))
     fp = _safe_str(fingerprint, 32)
     target, now = (path if path is not None else cache_path()), utc_now_iso()
     with _CACHE_LOCK:
         data = load_cache(target)
         prev = data["connections"].get(cid)
         if prev is not None and rev and int(prev["revision"]) > rev:
-            existing = (prev.get("capabilities") or {}).get(m_name)
-            return normalize_model_capabilities(existing) if existing else default_capabilities()
+            caps = prev.get("capabilities") or {}
+            return {model: normalize_model_capabilities(caps.get(_safe_str(model, MAX_MODEL_LEN)))
+                    for model in models}
         same_rev = prev is not None and not _entry_is_stale(prev, rev, fp)
         entry = dict(prev) if same_rev else {
             "revision": rev, "fingerprint": fp, "status": "unknown", "checked_at": now, "latency_ms": None,
@@ -311,20 +319,24 @@ def update_model_capabilities(
         if fp:
             entry["fingerprint"] = fp
         caps_map = dict(entry.get("capabilities") or {})
-        current = normalize_model_capabilities(caps_map.get(m_name))
-        for cap_name, raw_upd in (updates or {}).items():
-            if cap_name in CAPABILITIES and isinstance(raw_upd, Mapping):
-                new_cap = normalize_capability_entry(cap_name, {**raw_upd, "updated_at": raw_upd.get("updated_at") or now})
-                # 利用者が明示入力した能力は推論テストや provider 応答で上書きしない。
-                if current[cap_name]["source"] == "user" and new_cap["source"] != "user":
-                    continue
-                current[cap_name] = new_cap
-        if m_name:
-            caps_map[m_name] = current
+        result: dict[str, dict[str, dict[str, Any]]] = {}
+        for model, updates in models.items():
+            m_name = _safe_str(model, MAX_MODEL_LEN)
+            current = normalize_model_capabilities(caps_map.get(m_name))
+            for cap_name, raw_upd in (updates or {}).items():
+                if cap_name in CAPABILITIES and isinstance(raw_upd, Mapping):
+                    new_cap = normalize_capability_entry(cap_name, {**raw_upd, "updated_at": raw_upd.get("updated_at") or now})
+                    # 利用者が明示入力した能力は推論テストや provider 応答で上書きしない。
+                    if current[cap_name]["source"] == "user" and new_cap["source"] != "user":
+                        continue
+                    current[cap_name] = new_cap
+            if m_name:
+                caps_map[m_name] = current
+            result[model] = current
         entry["capabilities"] = caps_map
         data["connections"][cid] = entry
         save_cache(data, target, raise_on_error=raise_on_error)
-        return current
+        return result
 
 
 def record_runtime_auth_status(

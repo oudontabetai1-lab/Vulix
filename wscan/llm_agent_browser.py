@@ -2736,6 +2736,26 @@ class AgentBrowserScanner:
                     return []
             return []
 
+    def _model_capabilities(self, role: str) -> dict:
+        """実際に使う接続の id と指紋で、記録した能力を読む（宛先が違えば未確認になる）。"""
+        from . import llm_cache, llm_endpoint, llm_profiles
+
+        saved = self.saved_connection
+        if saved is not None:
+            cid, rev, canon, base = saved.id, saved.revision, saved.provider, saved.base_url
+        else:
+            snap = self.config_snapshot
+            cid = getattr(self, "_fallback_connection_id", "") or (
+                snap.resolve_role(role).connection_id if snap is not None else "")
+            cid, rev = (cid if cid not in ("", "agent-primary") else "default"), 0
+            canon = llm_endpoint.canonical_provider(self.llm_provider)
+            base, _ = llm_profiles._resolve_connection_base_url(
+                self.llm_provider, canon,
+                {"ollama": self.ollama_url, "openai": self.llm_base_url}.get(canon),
+                default_ollama_url=self.ollama_url, conn_id=cid, warnings=[])
+        return llm_cache.get_model_capabilities(
+            cid, rev, self.llm_model or "", fingerprint=llm_cache.connection_fingerprint(canon, base))
+
     async def _select_llm_connection(self) -> None:
         """起動前に主接続が使えなければ、明示された候補へ切り替える（実行中は切り替えない）。
 
@@ -2790,6 +2810,7 @@ class AgentBrowserScanner:
             ) is not None:
                 continue
             self.saved_connection = cand_saved
+            self._fallback_connection_id = eff.connection_id
             self.llm_provider = cand_prov
             self.llm_model = eff.model or (cand_saved.model if cand_saved is not None else "")
             self.llm_base_url, self.ollama_url = base_url, ollama_url
@@ -3115,9 +3136,7 @@ class AgentBrowserScanner:
 
         from . import llm_cache, llm_gate
         _role_params = _snap.params_for_role(_agent_role) if (_snap is not None and hasattr(_snap, "params_for_role")) else None
-        _cid = self.saved_connection.id if self.saved_connection is not None else "default"
-        _crev = self.saved_connection.revision if self.saved_connection is not None else 0
-        _cached_caps = llm_cache.get_model_capabilities(_cid, _crev, self.llm_model or "")
+        _cached_caps = self._model_capabilities(_agent_role)
         try:
             llm = _build_llm(self.llm_provider, self.llm_model, self.ollama_url,
                              base_url=self.llm_base_url, timeout=self.llm_timeout_seconds,

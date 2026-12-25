@@ -21,6 +21,7 @@ _INFER_MAX_OUTPUT = 8
 _INFER_INPUT_KEYS = frozenset({"model", "capabilities"})
 _INFER_PROBES = frozenset({"streaming", "reasoning_effort", "vision"})
 _CAPS_INPUT_KEYS = frozenset({"revision", "models", "model", "capabilities"})
+_MAX_CAPS_MODELS = 500
 _CAP_ENTRY_KEYS = frozenset({"state", "value"})
 
 _UNAVAILABLE = "LLM 接続設定は、serve で開いたダッシュボードでだけ使えます。"
@@ -1225,6 +1226,8 @@ def llm_settings_router(server) -> APIRouter:
             raw_models = {body.get("model"): body.get("capabilities")}
         if not isinstance(raw_models, dict) or not raw_models:
             return _err("models（または model と capabilities）を指定してください。", 400)
+        if len(raw_models) > _MAX_CAPS_MODELS:
+            return _err(f"models は 1 回に {_MAX_CAPS_MODELS} 件までです。", 400)
 
         validated: dict[str, dict[str, dict[str, Any]]] = {}
         try:
@@ -1264,12 +1267,10 @@ def llm_settings_router(server) -> APIRouter:
 
         cpath = server._settings_path().with_name(llm_cache.CACHE_FILENAME)
         fp = llm_cache.connection_fingerprint(conn.provider, conn.base_url)
-        saved_caps: dict[str, Any] = {}
         try:
-            for m_name, m_upd in validated.items():
-                saved_caps[m_name] = llm_cache.update_model_capabilities(
-                    conn_id, cur_rev, m_name, m_upd, fingerprint=fp, path=cpath, raise_on_error=True,
-                )
+            saved_caps = llm_cache.update_capabilities(
+                conn_id, cur_rev, validated, fingerprint=fp, path=cpath, raise_on_error=True,
+            )
         except OSError:
             return _err("能力キャッシュの保存に失敗しました。", 500)
         server._audit("llm_capabilities_update", server._client_ip(request), f"id={conn_id} rev={cur_rev}")
