@@ -461,6 +461,7 @@ _wire("header_refresh_interval", "header_refresh_interval", "header_refresh_inte
       form=False, default=0.0)
 _wire("learning_file", "learning_file", "learning_file")
 _wire("llm_concurrency", "llm_concurrency", "llm_concurrency", form=False, default=0)
+_wire("llm_connection", "llm_connection", "", request="llm_connection", cfg="", form=False, default="")
 for _name in ("llm_connections", "role_connections", "llm_fallback"):
     _wire(_name, _name, request="", form=False)
 _wire("sasori_dir", "sasori_dir", request="", form=False, default="")
@@ -668,7 +669,7 @@ NOT_ON_SCREEN: dict[str, str] = {
     **_not_on_screen("配信の内部調整。設定ファイルで指定する", "ws_send_timeout_seconds"),
     **_not_on_screen("CLI の triage だけが使う。serve の検査は呼び出さない", "laya"),
     **_not_on_screen("接続の編集画面で提供予定",
-                     "llm_connections role_connections llm_fallback llm_runtime llm_concurrency "
+                     "llm_connection llm_connections role_connections llm_fallback llm_runtime llm_concurrency "
                      "llm_env_model llm_api_keys"),
     **_not_on_screen("対応する操作の画面で提供予定", "resume_dir previous_scan_dir har_path api_spec_path auto_config"),
     **_not_on_screen("起動時の設定。画面から変えると到達できなくなるか、公開範囲が変わる",
@@ -717,7 +718,7 @@ _API_YAML_ONLY = frozenset({"llm_connections", "role_connections", "llm_fallback
 # serve の呼び出し側が検証・合成して渡す engine の引数。
 API_COMPUTED = frozenset({
     "allow_external_llm", "auto_register_count", "checks", "concurrency", "depth", "headers",
-    "header_refresh_interval", "llm_concurrency", "llm_max_retries", "llm_stream_timeout_seconds",
+    "header_refresh_interval", "llm_concurrency", "llm_connection", "llm_max_retries", "llm_stream_timeout_seconds",
     "llm_timeout_seconds", "max_forms", "max_payloads", "mfa_totp_digits", "mfa_totp_period",
     "navigation_retries", "open_report", "openai_base_url", "popup_header_intercept",
     "proxy_export_path", "request_delay", "timeout",

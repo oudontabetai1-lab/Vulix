@@ -17,7 +17,7 @@ def register_advisor_routes(app, server):
         cfg = dict(server.llm_cfg or {})
         from wscan.payload_gen import build_payload_generator_from_cfg
         from wscan.llm_runtime import LLMAnalysisRuntime, runtime_config_from_mapping
-        gen = build_payload_generator_from_cfg(cfg, allow_none_provider=False)
+        gen = build_payload_generator_from_cfg(cfg, allow_none_provider=False, saved_llm=server.saved_llm())
         if gen is None:
             return None
         runtime = LLMAnalysisRuntime(gen, config=runtime_config_from_mapping(cfg.get('llm_runtime', {})))
@@ -32,6 +32,8 @@ def register_advisor_routes(app, server):
         if runtime is not None:
             await runtime.stop(cancel_running=True)
             await runtime.pg.aclose()
+            if getattr(runtime.pg, "_secret_store", None) is not None:
+                runtime.pg._secret_store.clear()
 
     async def resolve(scan_id):
         data, status = await server._resolve_observation_data_async(scan_id, require_found=bool(scan_id))

@@ -663,15 +663,18 @@ Consider stored / second-order attacks carefully:
             _is_unavail = getattr(self.payload_gen, "is_llm_unavailable", None)
             if callable(_is_unavail) and _is_unavail(_avail_key):
                 return None, "unavailable", "unavailable"
+            from .payload_gen import resolve_active_call_params
+            _slot = resolve_active_call_params(self.payload_gen, stream=True, max_tokens=2000).slot
             with llm_gate.bind_pg(self.payload_gen, purpose="attack_planner", provider=provider) as bound:
-                if provider == "claude":
-                    raw = await self._call_claude(safe_prompt)
-                elif provider == "openai":
-                    raw = await self._call_openai(safe_prompt)
-                elif provider == "gemini":
-                    raw = await self._call_gemini(safe_prompt)
-                else:
-                    raw = await self._call_ollama(safe_prompt)
+                async with _slot():
+                    if provider == "claude":
+                        raw = await self._call_claude(safe_prompt)
+                    elif provider == "openai":
+                        raw = await self._call_openai(safe_prompt)
+                    elif provider == "gemini":
+                        raw = await self._call_gemini(safe_prompt)
+                    else:
+                        raw = await self._call_ollama(safe_prompt)
             if bound.redirect_status:  # 転送は追わず、これまでどおり状態コードで分類する
                 self._last_call_bad_status = bound.redirect_status
             # LLM 呼び出し観測性。planner は complete_text 非経由の自前実装なので個別記録する。
@@ -756,19 +759,20 @@ Consider stored / second-order attacks carefully:
         _thinking_header("Claude", _model)
         try:
             import asyncio
-            _timeout = self.payload_gen.llm_stream_timeout_seconds
+            from .payload_gen import resolve_active_call_params
+            call = resolve_active_call_params(self.payload_gen, stream=True, max_tokens=2000)
 
-            # AsyncAnthropic の単一 create を wait_for(_timeout) で縛る（猶予なし・executor 不使用で
+            # AsyncAnthropic の単一 create を wait_for(call.timeout) で縛る（猶予なし・executor 不使用で
             # cancel が HTTP リクエストを打ち切る）。max_retries=0 で SDK retry も抑止。
-            _c = (client.with_options(timeout=_timeout, max_retries=0)
+            _c = (client.with_options(timeout=call.timeout, max_retries=0)
                   if hasattr(client, "with_options") else client)
             resp = await asyncio.wait_for(
                 _c.messages.create(
                     model=_model,
-                    max_tokens=2000,
+                    max_tokens=call.max_output,
                     messages=[{"role": "user", "content": prompt}],
                 ),
-                timeout=_timeout,
+                timeout=call.timeout,
             )
             if getattr(resp, "stop_reason", None) == "refusal":
                 self._last_call_refused = True
@@ -802,18 +806,22 @@ Consider stored / second-order attacks carefully:
         _thinking_header("Ollama", self.payload_gen.ollama_model)
         full = ""
         status_holder = {"bad": None}
+        from .payload_gen import resolve_active_call_params
+        call = resolve_active_call_params(self.payload_gen, stream=True, max_tokens=2000)
 
         async def _run() -> None:
             nonlocal full
-            async with llm_gate.async_client(timeout=self.payload_gen.llm_stream_timeout_seconds) as client:
+            _u = f"{self.payload_gen.ollama_url}/api/generate"
+            async with llm_gate.async_client(timeout=call.timeout, **call.client_kwargs) as client:
                 async with client.stream(
                     "POST",
-                    f"{self.payload_gen.ollama_url}/api/generate",
+                    _u,
+                    **call.headers_kwargs(_u),
                     json={
                         "model": self.payload_gen.ollama_model,
                         "prompt": prompt,
                         "stream": True,
-                        "options": {"temperature": 0.3, "num_predict": 2000},
+                        "options": {"temperature": 0.3, "num_predict": call.max_output},
                     },
                 ) as resp:
                     if resp.status_code != 200:
@@ -858,8 +866,9 @@ Consider stored / second-order attacks carefully:
         """OpenAI streaming attack plan — prints chunks live."""
         import httpx
         from . import llm_endpoint
-        api_key = self.payload_gen.openai_api_key
-        if not api_key:
+        from .payload_gen import resolve_active_call_params
+        call = resolve_active_call_params(self.payload_gen, stream=True, max_tokens=2000)
+        if not call.has_credentials("openai"):
             return None
         import asyncio
         _thinking_header("OpenAI", self.payload_gen.openai_model)
@@ -868,15 +877,16 @@ Consider stored / second-order attacks carefully:
 
         async def _run() -> None:
             nonlocal full
-            async with llm_gate.async_client(timeout=self.payload_gen.llm_stream_timeout_seconds) as client:
+            _u = llm_endpoint.chat_completions_url(self.payload_gen.openai_base_url)
+            async with llm_gate.async_client(timeout=call.timeout, **call.client_kwargs) as client:
                 async with client.stream(
                     "POST",
-                    llm_endpoint.chat_completions_url(self.payload_gen.openai_base_url),
-                    headers={"Authorization": f"Bearer {api_key}"},
+                    _u,
+                    **call.headers_kwargs(_u),
                     json={
                         "model": self.payload_gen.openai_model,
                         "messages": [{"role": "user", "content": prompt}],
-                        "max_tokens": 2000,
+                        "max_tokens": call.max_output,
                         "temperature": 0.3,
                         "stream": True,
                     },
@@ -907,7 +917,7 @@ Consider stored / second-order attacks carefully:
                             pass
         try:
             # scalar httpx timeout は操作単位のため streaming 全体を wait_for で有界化する。
-            await asyncio.wait_for(_run(), timeout=self.payload_gen.llm_stream_timeout_seconds)
+            await asyncio.wait_for(_run(), timeout=call.timeout)
             _thinking_footer()
             if status_holder["bad"] is not None:
                 self._last_call_bad_status = status_holder["bad"]
@@ -930,22 +940,21 @@ Consider stored / second-order attacks carefully:
 
     async def _call_gemini(self, prompt: str) -> Optional[str]:
         """Gemini attack plan — prints response after generation."""
-        import os, httpx
-        api_key = os.environ.get("GEMINI_API_KEY")
-        if not api_key:
+        import httpx
+        from .payload_gen import resolve_active_call_params
+        call = resolve_active_call_params(self.payload_gen, stream=True, max_tokens=2000)
+        if not call.has_credentials("gemini"):
             return None
         _thinking_header("Gemini", self.payload_gen.gemini_model)
         try:
             model = self.payload_gen.gemini_model
-            url = (
-                f"https://generativelanguage.googleapis.com/v1beta/models/"
-                f"{model}:generateContent?key={api_key}"
-            )
-            async with llm_gate.async_client(timeout=self.payload_gen.llm_stream_timeout_seconds) as client:
-                resp = await client.post(
-                    url,
-                    json={"contents": [{"parts": [{"text": prompt}]}]},
-                )
+            url = call.gemini_url(model)
+            _body: dict = {"contents": [{"parts": [{"text": prompt}]}]}
+            _conn = self.payload_gen.active_connection() if callable(getattr(self.payload_gen, "active_connection", None)) else None
+            if _conn is not None and _conn.max_output is not None:
+                _body["generationConfig"] = {"maxOutputTokens": call.max_output}
+            async with llm_gate.async_client(timeout=call.timeout, **call.client_kwargs) as client:
+                resp = await client.post(url, **call.headers_kwargs(url), json=_body)
             # 判定結果は await（client の close）の後で書く（並行呼び出しに上書きさせない）。
             if resp.status_code == 200:
                 data = resp.json()

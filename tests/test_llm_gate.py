@@ -272,7 +272,7 @@ def test_connection_secrets_are_released_after_the_send_and_aclose():
 def test_sdk_client_types_run_the_same_checks(name, asynchronous):
     lib = pytest.importorskip(name)
     written = []
-    url = "http://h.test/v1/chat/completions"
+    url = "http://93.184.216.34/v1/chat/completions"
 
     def handler(request):
         written.append(request.extensions["wscan_url"])
@@ -290,12 +290,12 @@ def test_sdk_client_types_run_the_same_checks(name, asynchronous):
 
         return asyncio.run(run())
 
-    spec = _spec("openai", "http://h.test/v1", ("sk-new",), saved=True, timeout=30.0)
+    spec = _spec("openai", "http://93.184.216.34/v1", ("sk-new",), saved=True, timeout=30.0)
     with pytest.raises(llm_gate.LLMDenied, match="unbound"):
         post(url)
     for target, options, reason in (
             ("http://old.test/v1/chat/completions", {}, "url_outside_connection"),
-            ("http://h.test/v1/chat/../chat/completions", {}, "unsafe_url"),
+            ("http://93.184.216.34/v1/chat/../chat/completions", {}, "unsafe_url"),
             (url, {"headers": {"Authorization": "Bearer sk-old"}}, "auth_header_mismatch"),
             (url, {"timeout": lib.Timeout(31.0)}, "timeout_mismatch")):
         with llm_gate.bind_spec(spec, purpose="t", operation="POST /chat/completions",

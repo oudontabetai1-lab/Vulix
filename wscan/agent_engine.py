@@ -207,6 +207,10 @@ class AgentEngine:
         llm_send_policy: str | None = None,
         allow_external_llm: bool | None = None,
         allowed_llm_endpoints: tuple[str, ...] | list[str] | None = None,
+        saved_connection=None,
+        secret_store=None,
+        config_snapshot=None,
+        llm_api_key: str | None = None,
     ):
         from .agent_harness import parse_runtime_profile
         from .permission_boundary import parse_execution_profile
@@ -226,6 +230,10 @@ class AgentEngine:
         self.llm_send_policy = llm_send_policy
         self.allow_external_llm = allow_external_llm
         self.allowed_llm_endpoints = allowed_llm_endpoints
+        self.saved_connection = saved_connection
+        self.secret_store = secret_store
+        self.config_snapshot = config_snapshot
+        self.llm_api_key = llm_api_key
         self.checks = checks if checks is not None else ["xss", "sqli", "ssti", "os", "path_traversal", "ssrf"]
         self.headless = headless
         self.auth_user = auth_user
@@ -294,7 +302,9 @@ class AgentEngine:
             allowed_llm_endpoints=self.allowed_llm_endpoints,
         )
         # 内側で作る ScanEngine（scanner ツール）はこの登録を消せない。
-        with url_scope.secret_scope(), output_masks.scope(urls):
+        _store = getattr(self, "secret_store", None)
+        store_cm = _store if _store is not None else contextlib.nullcontext()
+        with url_scope.secret_scope(), output_masks.scope(urls), store_cm:
             url_scope.register_secret_values(self._configured_secret_values())
             output_masks.add_output_dir(self.output_dir)
             yield
@@ -348,6 +358,10 @@ class AgentEngine:
             llm_send_policy=self.llm_send_policy,
             allow_external_llm=self.allow_external_llm,
             allowed_llm_endpoints=self.allowed_llm_endpoints,
+            saved_connection=self.saved_connection,
+            secret_store=self.secret_store,
+            config_snapshot=self.config_snapshot,
+            llm_api_key=self.llm_api_key,
             agent_jit_context=self.agent_jit_context,
             experience_memory=self.agent_experience_memory,
             grounding_tools=self.grounding_tools,
@@ -584,6 +598,10 @@ class AgentEngine:
             llm_send_policy=self.llm_send_policy,
             allow_external_llm=self.allow_external_llm,
             allowed_llm_endpoints=self.allowed_llm_endpoints,
+            saved_connection=self.saved_connection,
+            secret_store=self.secret_store,
+            config_snapshot=self.config_snapshot,
+            llm_api_key=self.llm_api_key,
             agent_jit_context=self.agent_jit_context,
             experience_memory=self.agent_experience_memory,
             grounding_tools=self.grounding_tools,
