@@ -134,3 +134,4 @@ tests/test_adaptive_resume_dedup.py # resume of an interrupted adaptive scan sen
 tests/test_ui_ops_history_logout.py # /app history delete, SARIF/JSON export, POST /logout CSRF, schedule/prune feedback, settings delete confirmations, and retention env_locked (TestClient and UIHarness loopback only, no scan)
 tests/test_manual_crawl_auto_stop.py # remote browser auto-stop with an injected clock, input not kept in history, frame version (TestClient and fake session only, no browser)
 tests/test_ui_ops_manual_crawl.py # /app manual crawl and remote browser panel (UIHarness headless loopback, manual crawl API mocked by route, no scan)
+tests/test_ui_ops_upload_totp.py # /app file upload widget, relative upload path, HAR/API spec wiring & scope filtering, external $ref rejection, and TOTP QR preview (TestClient and UIHarness loopback only, no scan)

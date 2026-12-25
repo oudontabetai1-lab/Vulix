@@ -487,3 +487,49 @@ def test_legacy_screen_clears_the_remote_image_and_stays_blank_while_unseen(ui_h
             assert frame.evaluate(has_image) is False, route
     finally:
         page.close()
+
+
+def test_uploaded_file_and_crawl_result_both_reach_the_manual_crawl_field(ui_harness: UIHarness):
+    """アップロードと手動巡回の保存は同じ欄を書く。後から行った方が検査の設定に入る。"""
+    require_browser()
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1280])
+    uploaded = "output/uploads/u1_seed.json"
+    state = {
+        "calls": [], "status": (200, {"running": False}),
+        "start": (200, _status(running=True)), "stop": (200, _status(stopped_at=100, saved=True)),
+    }
+
+    def payload_path() -> str:
+        return page.evaluate(
+            "() => window.VulixSetupModule.buildScanPayload('normal', { document }).manual_crawl_file"
+        )
+
+    def upload() -> None:
+        page.locator("#up_manual_crawl_file").set_input_files(
+            {"name": "seed.json", "mimeType": "application/json", "buffer": b"{}"}
+        )
+        page.wait_for_function(
+            "path => document.getElementById('cfgManualCrawlFile').value === path", arg=uploaded,
+        )
+
+    try:
+        _mock_api(page, state)
+        page.route("**/api/v1/upload", lambda route: route.fulfill(
+            status=200, content_type="application/json",
+            body=json.dumps({"path": uploaded, "name": "seed.json", "size": 2}),
+        ))
+        _open_panel(ui_harness, page)
+        upload()
+        assert payload_path() == uploaded
+
+        page.locator("#manualCrawlStartUrl").fill("https://app.example.test/login")
+        page.locator("#manualCrawlStartBtn").click()
+        _wait_text(page, "#manualCrawlStatus", "記録中")
+        page.locator("#manualCrawlStopBtn").click()
+        _wait_text(page, "#manualCrawlStatus", "停止済み")
+        assert payload_path() == OUTPUT
+
+        upload()
+        assert payload_path() == uploaded
+    finally:
+        page.close()

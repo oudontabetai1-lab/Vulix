@@ -234,6 +234,8 @@ FIELDS = (
     _field('access_urls', 'access_urls', '', redacted=True),
     _field('manual_crawl_file', 'manual_crawl_file', '', redacted=True),
     _field('proxy_export_file', 'Proxy エクスポートファイル', '', redacted=True),
+    _field('har_path', 'HAR ファイル', '', redacted=True),
+    _field('api_spec_path', 'API 仕様ファイル (OpenAPI/Postman)', '', redacted=True),
     _field('state_profile', '状態変更プロファイル', 'unrestricted', constraints={"enum": list(VALID_PROFILES)}),
     _field('toggles.headless', 'toggles.headless', False, modes=ALL_MODES),
     _field('toggles.skip_registration', 'toggles.skip_registration', True),
@@ -446,11 +448,12 @@ for _name, _engine in (("payload_evolution", "enable_payload_evolution"),
                        ("token_lifecycle_manager", "token_lifecycle_manager")):
     _wire(f"toggles.{_name}", _engine)
 _wire("logged_in_marker", "logged_in_marker", "logged_in_marker", cfg="")
+_wire("har_path", "har_path", "har", cfg="")
+_wire("api_spec_path", "api_spec_path", "api_spec", cfg="")
 _wire("storage_state", cli="storage_state", cfg="")  # Agent / Hybrid の呼び出し側が直接読む
 # 画面の項目を持たない engine の設定。
 for _name, _dest, _default in (
-    ("har_path", "har", ""),
-    ("api_spec_path", "api_spec", ""), ("previous_scan_dir", "previous_scan", None),
+    ("previous_scan_dir", "previous_scan", None),
     ("resume_dir", "resume", ""), ("header_refresh_cmd", "header_refresh_cmd", ""),
 ):
     _wire(_name, _name, _dest, request="", cfg="", form=False, default=_default)
@@ -671,7 +674,7 @@ NOT_ON_SCREEN: dict[str, str] = {
     **_not_on_screen("接続の編集画面で提供予定",
                      "llm_connection llm_connections role_connections llm_fallback llm_runtime llm_concurrency "
                      "llm_env_model llm_api_keys"),
-    **_not_on_screen("対応する操作の画面で提供予定", "resume_dir previous_scan_dir har_path api_spec_path auto_config"),
+    **_not_on_screen("対応する操作の画面で提供予定", "resume_dir previous_scan_dir auto_config"),
     **_not_on_screen("起動時の設定。画面から変えると到達できなくなるか、公開範囲が変わる",
                      "host port auth_token insecure open_browser monitor_enabled"),
     **_not_on_screen("任意のコマンドや子プロセスの環境を指定できるため、運用者だけが設定する",
@@ -711,7 +714,7 @@ _API_BOOL_OR_NONE = frozenset({"toggles.component_intel", "toggles.tls_scan"})
 _API_ONLY_IF_SENT = frozenset({
     "toggles.adaptive_payloads", "toggles.payload_evolution", "toggles.payload_mutation",
     "toggles.token_lifecycle_manager", "toggles.checkpoint", "toggles.relogin_on_expiry",
-    "toggles.sarif", "logged_in_marker",
+    "toggles.sarif", "logged_in_marker", "har_path", "api_spec_path",
 })
 # 要求の値を使わず、設定ファイルだけから決めるもの（オペレーター専用）。
 _API_YAML_ONLY = frozenset({"llm_connections", "role_connections", "llm_fallback", "sasori_dir"})

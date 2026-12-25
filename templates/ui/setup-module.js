@@ -430,6 +430,8 @@
     'exclude_fields': 'crawl',
     'manual_crawl_file': 'crawl',
     'proxy_export_file': 'crawl',
+    'har_path': 'crawl',
+    'api_spec_path': 'crawl',
     'toggles.enable_sitemap_crawl': 'crawl',
     'toggles.spa_crawl': 'crawl',
     'toggles.auto_spa_crawl': 'crawl',
@@ -554,6 +556,7 @@
     // Crawl tab advanced
     'request_delay', 'navigation_retries', 'target_urls', 'access_urls',
     'exclude_urls', 'exclude_fields', 'manual_crawl_file', 'proxy_export_file',
+    'har_path', 'api_spec_path',
     'toggles.enable_sitemap_crawl', 'toggles.spa_crawl',
     'toggles.auto_spa_crawl', 'toggles.sasori_crawl', 'toggles.sasori_required',
     'toggles.interactive_crawl_review',
@@ -656,6 +659,8 @@
     'payloads_file': 'cfgPayloadsFile',
     'manual_crawl_file': 'cfgManualCrawlFile',
     'proxy_export_file': 'cfgProxyExportFile',
+    'har_path': 'cfgHarPath',
+    'api_spec_path': 'cfgApiSpecPath',
     'auto_register_count': 'cfgAutoRegisterCount',
     'exclude_fields': 'cfgExcludeFields',
     'exclude_urls': 'cfgExcludeUrls',
@@ -682,6 +687,53 @@
     'learning_file': 'cfgLearningFile',
     'storage_state': 'cfgStorageState',
   };
+
+  const UPLOAD_FIELD_ACCEPTS = {
+    manual_crawl_file: '.json',
+    proxy_export_file: '.json,.har,.xml',
+    har_path: '.har,.json',
+    api_spec_path: '.json,.yaml,.yml',
+    payloads_file: '.txt,.json,.yaml,.yml',
+    tls_client_cert: '.crt,.pem,.cer',
+    tls_client_key: '.key,.pem',
+    tls_client_pfx: '.pfx,.p12',
+    tls_ca_cert: '.crt,.pem,.cer',
+    storage_state: '.json',
+  };
+
+  function formatByteSize(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n < 0) return '0 B';
+    if (n < 1024) return `${Math.round(n)} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function redactSetupText(raw) {
+    const text = String(raw == null ? '' : raw);
+    if (global.VulixSummaryReader && typeof global.VulixSummaryReader.redactErrorText === 'function') {
+      return global.VulixSummaryReader.redactErrorText(text);
+    }
+    return text;
+  }
+
+  function describeTransferError(res, fallback) {
+    const serverMsg = res && res.data && typeof res.data === 'object' && typeof res.data.error === 'string'
+      ? res.data.error.trim()
+      : '';
+    if (serverMsg) return redactSetupText(serverMsg);
+    const kind = res && typeof res.kind === 'string' ? res.kind : '';
+    const code = res && typeof res.status === 'number' ? res.status : 0;
+    if (kind === 'unauthorized' || code === 401) return '認証が必要です。再ログインしてから再試行してください。';
+    if (code === 403) return 'アクセスが拒否されました（権限または送信元の検証エラー）。';
+    if (code === 413) return 'ファイルが大きすぎます（最大 8MB）。';
+    if (code === 507) return 'アップロード容量の上限に達しました。';
+    if (code === 400) return 'ファイル形式または拡張子が受け付けられませんでした。';
+    if (code >= 500) return 'サーバー側で処理に失敗しました。';
+    if (kind === 'network_error') return '通信エラーが発生しました。接続を確認してください。';
+    if (res && res.errorMessage) return redactSetupText(res.errorMessage);
+    return fallback;
+  }
 
   const FIELD_CONTEXT_HELP_MAP = {
     'toggles.exploration_only_profile': 'setup.exploration_only_profile',
@@ -754,7 +806,13 @@
     ENGINE_SWITCHES.forEach((name) => {
       if (name in toggles) out[name] = Boolean(toggles[name]);
     });
-    const texts = { ollama_url: 'cfgOllamaUrl', logged_in_marker: 'cfgLoggedInMarker', learning_file: 'cfgLearningFile' };
+    const texts = {
+      ollama_url: 'cfgOllamaUrl',
+      logged_in_marker: 'cfgLoggedInMarker',
+      learning_file: 'cfgLearningFile',
+      har_path: 'cfgHarPath',
+      api_spec_path: 'cfgApiSpecPath',
+    };
     Object.entries(texts).forEach(([key, id]) => {
       const value = getVal(id).trim();
       // Ollama URL の欄を空にした場合は空のまま送る（サーバーは内蔵の既定にする）。
@@ -1932,8 +1990,9 @@
               input.step = 'any';
             }
             input.value = field.default != null ? String(field.default) : '';
-          } else if (key.includes('pass') || key.includes('secret')) {
+          } else if (key.includes('pass') || key.includes('secret') || key === 'mfa_totp_uri') {
             input.type = 'password';
+            input.autocomplete = 'off';
             input.value = field.default ? String(field.default) : '';
           } else {
             input.type = 'text';
@@ -2430,6 +2489,363 @@
         capabilityManifest: options.capabilityManifest,
         permissions: getPermissions(),
       });
+    });
+
+    // ─── File Upload & TOTP QR Preview Controls ──────────────────
+    let destroyed = false;
+    let activeUploads = 0;
+    let totpPreviewInFlight = false;
+    let scanStartBusy = false;
+    let transferGeneration = 0;
+    const activeAbortControllers = new Set();
+    const fieldUploadControls = new Map();
+
+    function isSetupActive() {
+      if (destroyed) return false;
+      if (container && container.hidden) return false;
+      if (typeof root.isConnected === 'boolean' && !root.isConnected) return false;
+      return true;
+    }
+
+    function syncStartButtonState() {
+      const blocked = scanStartBusy || activeUploads > 0 || totpPreviewInFlight;
+      startBtn.disabled = blocked;
+      if (scanStartBusy) {
+        startBtn.setAttribute('aria-busy', 'true');
+      } else if (typeof startBtn.removeAttribute === 'function') {
+        startBtn.removeAttribute('aria-busy');
+      }
+      if (blocked) {
+        startBtn.setAttribute('aria-disabled', 'true');
+      } else if (typeof startBtn.removeAttribute === 'function') {
+        startBtn.removeAttribute('aria-disabled');
+      }
+      if (totpPreviewInFlight) {
+        startBtn.title = 'TOTP QR を読み取り中はスキャンを開始できません';
+      } else if (activeUploads > 0) {
+        startBtn.title = 'ファイルをアップロード中はスキャンを開始できません';
+      } else {
+        startBtn.title = '';
+      }
+    }
+
+    function cancelPendingTransfers() {
+      transferGeneration += 1;
+      activeAbortControllers.forEach((ctrl) => {
+        try { ctrl.abort(); } catch (_) {}
+      });
+      activeAbortControllers.clear();
+      activeUploads = 0;
+      totpPreviewInFlight = false;
+      fieldUploadControls.forEach((ctrl) => {
+        ctrl.resetInFlight();
+      });
+      syncStartButtonState();
+    }
+
+    async function postMultipart(endpoint, file, extraOptions) {
+      const fd = new FormData();
+      fd.append('file', file);
+      const abortCtrl = typeof AbortController === 'function' ? new AbortController() : null;
+      if (abortCtrl) activeAbortControllers.add(abortCtrl);
+      const reqOpts = Object.assign({}, extraOptions || {}, abortCtrl ? { signal: abortCtrl.signal } : {});
+      try {
+        if (options.api && typeof options.api.post === 'function') {
+          return await options.api.post(endpoint, fd, reqOpts);
+        }
+        if (typeof fetch !== 'function') {
+          return { ok: false, kind: 'network_error', status: 0, data: null, errorMessage: 'fetch unavailable' };
+        }
+        const fetchInit = {
+          method: 'POST',
+          body: fd,
+          credentials: 'same-origin',
+        };
+        if (reqOpts.cache) fetchInit.cache = reqOpts.cache;
+        if (reqOpts.signal) fetchInit.signal = reqOpts.signal;
+        let resp;
+        try {
+          resp = await fetch(endpoint, fetchInit);
+        } catch (err) {
+          if (err && err.name === 'AbortError') {
+            return { ok: false, kind: 'aborted', status: 0, data: null, errorMessage: 'aborted' };
+          }
+          return { ok: false, kind: 'network_error', status: 0, data: null, errorMessage: err && err.message ? err.message : 'network error' };
+        }
+        let parsed = null;
+        try {
+          parsed = await resp.json();
+        } catch (_) {
+          parsed = null;
+        }
+        if (resp.status === 401) {
+          return { ok: false, kind: 'unauthorized', status: 401, data: parsed, errorMessage: 'Unauthorized' };
+        }
+        if (!resp.ok) {
+          return { ok: false, kind: 'http_error', status: resp.status, data: parsed, errorMessage: resp.statusText || `HTTP ${resp.status}` };
+        }
+        return { ok: true, kind: 'success', status: resp.status, data: parsed, errorMessage: null };
+      } finally {
+        if (abortCtrl) activeAbortControllers.delete(abortCtrl);
+      }
+    }
+
+    function setTransferStatus(el, kind, message) {
+      if (!el) return;
+      el.className = `setup-upload-status ${kind ? 'is-' + kind : ''}`.trim();
+      el.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+      el.textContent = message || '';
+      el.hidden = !message;
+    }
+
+    function attachUploadControl(key, input, wrapper, labelText) {
+      const accept = UPLOAD_FIELD_ACCEPTS[key];
+      if (!accept || !input || !wrapper) return;
+      const row = doc.createElement('div');
+      row.className = 'setup-upload-row';
+
+      const btn = doc.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-secondary btn-sm setup-upload-btn';
+      btn.dataset.uploadBtnFor = key;
+      btn.textContent = 'ファイルを選択してアップロード';
+      btn.setAttribute('aria-label', `${labelText || key} をアップロード`);
+
+      const fileInput = doc.createElement('input');
+      fileInput.type = 'file';
+      fileInput.id = `up_${key}`;
+      fileInput.dataset.uploadFor = key;
+      fileInput.accept = accept;
+      fileInput.hidden = true; // 操作はラベル付きのボタンから行う
+
+      const statusEl = doc.createElement('div');
+      statusEl.className = 'setup-upload-status';
+      statusEl.dataset.uploadStatusFor = key;
+      statusEl.setAttribute('role', 'status');
+      statusEl.setAttribute('aria-live', 'polite');
+      statusEl.hidden = true;
+
+      row.appendChild(btn);
+      row.appendChild(fileInput);
+      row.appendChild(statusEl);
+      if (input.nextSibling && typeof wrapper.insertBefore === 'function') {
+        wrapper.insertBefore(row, input.nextSibling);
+      } else {
+        wrapper.appendChild(row);
+      }
+
+      let inFlight = false;
+      let localSeq = 0;
+
+      const syncControlDisabled = () => {
+        const locked = wrapper.dataset.notApplicable === 'true' || input.dataset?.envLocked === 'true';
+        const dis = Boolean(inFlight || locked);
+        btn.disabled = dis;
+        fileInput.disabled = dis;
+      };
+
+      btn.addEventListener('click', () => {
+        if (inFlight || btn.disabled || !isSetupActive()) return;
+        fileInput.click();
+      });
+
+      fileInput.addEventListener('change', async () => {
+        const file = fileInput.files && fileInput.files[0];
+        if (!file || inFlight || !isSetupActive()) return;
+        const valueAtStart = input.value;
+        inFlight = true;
+        localSeq += 1;
+        const mySeq = localSeq;
+        const myGen = transferGeneration;
+        activeUploads += 1;
+        syncControlDisabled();
+        syncStartButtonState();
+        setTransferStatus(statusEl, 'loading', 'アップロード中…');
+        try {
+          const res = await postMultipart('/api/v1/upload', file, {});
+          if (!isSetupActive() || mySeq !== localSeq || myGen !== transferGeneration || (res && res.kind === 'aborted')) {
+            return;
+          }
+          if (res && res.ok && res.data && typeof res.data.path === 'string') {
+            const safeName = String(res.data.name || file.name || 'file');
+            const sizeText = formatByteSize(res.data.size != null ? res.data.size : file.size);
+            if (input.value === valueAtStart) {
+              input.value = res.data.path;
+              markSource(key, 'screen');
+              handleConfigChange();
+              setTransferStatus(statusEl, 'success', `✓ ${safeName} (${sizeText})`);
+            } else {
+              // アップロード中に利用者が欄を書き換えた場合は上書きせず、アップロード先パスを状態欄へ示す。
+              setTransferStatus(
+                statusEl,
+                'success',
+                `✓ ${safeName} (${sizeText}) をアップロード済み（手入力を保持。保存先: ${res.data.path}）`,
+              );
+            }
+          } else {
+            // 失敗時は前の値を消さない。
+            setTransferStatus(statusEl, 'error', `✗ ${describeTransferError(res, 'アップロードに失敗しました')}`);
+          }
+        } finally {
+          inFlight = false;
+          if (myGen === transferGeneration) {
+            activeUploads = Math.max(0, activeUploads - 1);
+          }
+          if (!destroyed) {
+            try { fileInput.value = ''; } catch (_) {}
+            syncControlDisabled();
+            syncStartButtonState();
+          }
+        }
+      });
+
+      fieldUploadControls.set(key, {
+        syncDisabled: syncControlDisabled,
+        resetInFlight: () => {
+          inFlight = false;
+          try { fileInput.value = ''; } catch (_) {}
+          if (statusEl.className && statusEl.className.includes('is-loading')) {
+            setTransferStatus(statusEl, '', '');
+          }
+          syncControlDisabled();
+        },
+      });
+    }
+
+    function attachTotpQrPreview(input, wrapper) {
+      if (!input || !wrapper) return;
+      const row = doc.createElement('div');
+      row.className = 'setup-upload-row';
+
+      const btn = doc.createElement('button');
+      btn.type = 'button';
+      btn.id = 'upMfaTotpQrBtn';
+      btn.className = 'btn btn-secondary btn-sm setup-upload-btn';
+      btn.dataset.totpQrBtn = 'true';
+      btn.textContent = 'QR 画像を読み取って確認';
+      btn.setAttribute('aria-label', 'TOTP QR 画像を読み取って登録情報を確認');
+
+      const fileInput = doc.createElement('input');
+      fileInput.type = 'file';
+      fileInput.id = 'upMfaTotpQr';
+      fileInput.dataset.totpQrInput = 'true';
+      fileInput.accept = '.png,.jpg,.jpeg,.webp,.bmp,.gif';
+      fileInput.hidden = true; // 操作はラベル付きのボタンから行う
+
+      const statusEl = doc.createElement('div');
+      statusEl.id = 'upMfaTotpQrStatus';
+      statusEl.className = 'setup-upload-status';
+      statusEl.setAttribute('role', 'status');
+      statusEl.setAttribute('aria-live', 'polite');
+      statusEl.hidden = true;
+
+      row.appendChild(btn);
+      row.appendChild(fileInput);
+      row.appendChild(statusEl);
+      if (input.nextSibling && typeof wrapper.insertBefore === 'function') {
+        wrapper.insertBefore(row, input.nextSibling);
+      } else {
+        wrapper.appendChild(row);
+      }
+
+      let inFlight = false;
+      let localSeq = 0;
+
+      const syncControlDisabled = () => {
+        const locked = wrapper.dataset.notApplicable === 'true' || input.dataset?.envLocked === 'true';
+        const dis = Boolean(inFlight || locked);
+        btn.disabled = dis;
+        fileInput.disabled = dis;
+      };
+
+      btn.addEventListener('click', () => {
+        if (inFlight || btn.disabled || !isSetupActive()) return;
+        fileInput.click();
+      });
+
+      fileInput.addEventListener('change', async () => {
+        const file = fileInput.files && fileInput.files[0];
+        if (!file || inFlight || !isSetupActive()) return;
+        inFlight = true;
+        totpPreviewInFlight = true;
+        localSeq += 1;
+        const mySeq = localSeq;
+        const myGen = transferGeneration;
+        syncControlDisabled();
+        syncStartButtonState();
+        setTransferStatus(statusEl, 'loading', 'QR を読み取り、TOTP 登録情報を確認中…');
+        try {
+          const res = await postMultipart('/api/v1/mfa/totp/preview', file, { cache: 'no-store' });
+          if (!isSetupActive() || mySeq !== localSeq || myGen !== transferGeneration || (res && res.kind === 'aborted')) {
+            return;
+          }
+          if (res && res.ok && res.data && typeof res.data.secret === 'string' && res.data.secret) {
+            const d = res.data;
+            const mfaTypeEl = fieldMap['mfa_type'];
+            const secretEl = fieldMap['mfa_totp_secret'];
+            const uriEl = fieldMap['mfa_totp_uri'];
+            const qrEl = fieldMap['mfa_totp_qr'];
+            const digitsEl = fieldMap['mfa_totp_digits'];
+            const periodEl = fieldMap['mfa_totp_period'];
+            const algoEl = fieldMap['mfa_totp_algorithm'];
+            if (mfaTypeEl) mfaTypeEl.value = 'totp';
+            if (secretEl) secretEl.value = d.secret;
+            if (uriEl) uriEl.value = '';
+            if (qrEl) qrEl.value = '';
+            if (digitsEl && d.digits != null) digitsEl.value = String(d.digits);
+            if (periodEl && d.period != null) periodEl.value = String(d.period);
+            if (algoEl && d.algorithm != null) algoEl.value = String(d.algorithm);
+            markSource('mfa_totp_secret', 'screen');
+            handleConfigChange();
+            // 画面には発行者・桁数・周期・方式だけを出す（秘密は password 欄のみ）。
+            const issuerText = d.issuer ? `発行者: ${String(d.issuer)} / ` : '';
+            const digitsText = String(d.digits != null ? d.digits : 6);
+            const periodText = String(d.period != null ? d.period : 30);
+            const algoText = String(d.algorithm || 'SHA1');
+            setTransferStatus(
+              statusEl,
+              'success',
+              `✓ TOTP 確認済み（${issuerText}${digitsText}桁・${periodText}秒・${algoText}）。秘密はパスワード欄へ反映しました。`,
+            );
+          } else {
+            // 失敗時は前の値を消さない。
+            setTransferStatus(statusEl, 'error', `✗ ${describeTransferError(res, 'QR を読み取れませんでした')}`);
+          }
+        } finally {
+          inFlight = false;
+          if (myGen === transferGeneration) {
+            totpPreviewInFlight = false;
+          }
+          if (!destroyed) {
+            try { fileInput.value = ''; } catch (_) {}
+            syncControlDisabled();
+            syncStartButtonState();
+          }
+        }
+      });
+
+      fieldUploadControls.set('mfa_totp_qr', {
+        syncDisabled: syncControlDisabled,
+        resetInFlight: () => {
+          inFlight = false;
+          try { fileInput.value = ''; } catch (_) {}
+          if (statusEl.className && statusEl.className.includes('is-loading')) {
+            setTransferStatus(statusEl, '', '');
+          }
+          syncControlDisabled();
+        },
+      });
+    }
+
+    fieldWrappers.forEach((wrapper) => {
+      const key = wrapper.dataset.fieldKey;
+      const input = fieldMap[key];
+      if (!key || !input) return;
+      if (UPLOAD_FIELD_ACCEPTS[key]) {
+        attachUploadControl(key, input, wrapper, fieldsByKey[key]?.label || key);
+      } else if (key === 'mfa_totp_qr') {
+        attachTotpQrPreview(input, wrapper);
+      }
     });
 
     // ─── Server-Side State (fixed / configured values) ───────────
@@ -3466,6 +3882,8 @@
               setNestedControlsDisabled(control, true);
             }
           }
+          const uploadCtrl = fieldUploadControls.get(key);
+          if (uploadCtrl) uploadCtrl.syncDisabled();
         } else {
           if (typeof wrapper.classList?.remove === 'function') wrapper.classList.remove('not-applicable');
           delete wrapper.dataset.notApplicable;
@@ -3483,6 +3901,8 @@
               setNestedControlsDisabled(control, false);
             }
           }
+          const uploadCtrl = fieldUploadControls.get(key);
+          if (uploadCtrl) uploadCtrl.syncDisabled();
         }
       });
 
@@ -3547,6 +3967,14 @@
 
     // ─── Start Scan Click Validation & Submission ────────────────
     startBtn.addEventListener('click', () => {
+      if (totpPreviewInFlight) {
+        showStartError('TOTP QR の読み取りが完了するまでスキャンを開始できません。');
+        return;
+      }
+      if (activeUploads > 0) {
+        showStartError('ファイルのアップロードが完了するまでスキャンを開始できません。');
+        return;
+      }
       urlError.hidden = true;
       urlError.textContent = '';
       urlInput.removeAttribute('aria-invalid');
@@ -3721,12 +4149,8 @@
     }
 
     function setStartButtonBusy(busy) {
-      startBtn.disabled = Boolean(busy);
-      if (busy) {
-        startBtn.setAttribute('aria-busy', 'true');
-      } else if (typeof startBtn.removeAttribute === 'function') {
-        startBtn.removeAttribute('aria-busy');
-      }
+      scanStartBusy = Boolean(busy);
+      syncStartButtonState();
     }
 
     function applyHandshakeFailure(snap, prefix) {
@@ -4261,6 +4685,12 @@
       getPrelaunchState: () => currentPrelaunchState,
       markConfigDirty: handleConfigChange,
       getHandshakeState: () => (startScanHandshake ? startScanHandshake.getState() : null),
+      cancelPendingTransfers: cancelPendingTransfers,
+      destroy: () => {
+        destroyed = true;
+        cancelPendingTransfers();
+        if (manualCrawlPanel) manualCrawlPanel.destroy();
+      },
       resetHandshake: () => {
         setStartButtonBusy(false);
         clearStartError();
@@ -4404,6 +4834,10 @@
         }
       },
       unmount() {
+        if (currentInstance && typeof currentInstance.destroy === 'function') {
+          currentInstance.destroy();
+        }
+        currentInstance = null;
         const doc = options.document || (typeof document !== 'undefined' ? document : null);
         const container = options.container || (doc ? doc.getElementById('setupSurface') : null);
         if (container) {

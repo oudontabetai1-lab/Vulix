@@ -1102,6 +1102,9 @@
     activeScope = null;
     if (setupSurface) {
       setupSurface._setupInstance?.manualCrawlPanel?.deactivate();
+      if (setupSurface._setupInstance && typeof setupSurface._setupInstance.cancelPendingTransfers === 'function') {
+        setupSurface._setupInstance.cancelPendingTransfers();
+      }
       setupSurface.hidden = true;
     }
     monitor.classList.remove('transport-owner');
