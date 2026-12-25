@@ -30,7 +30,7 @@ import re
 import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, TYPE_CHECKING
+from typing import Any, Optional, TYPE_CHECKING
 from urllib.parse import parse_qsl, urljoin, urlparse, urlunparse
 
 from rich.console import Console

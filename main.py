@@ -18,7 +18,7 @@ import sys
 import webbrowser
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 from urllib.parse import urlsplit
 
 # Ensure the wscan package is importable
