@@ -483,7 +483,7 @@ def _match_form_skips(skips, page_url: str, forms: list, form: dict, name: str) 
 
     matches = []
     for saved in skips:
-        if saved[0] != "form" or saved[1:3] != ref[1:3] or saved[-1] != name:
+        if len(saved) != 6 or saved[0] != "form" or saved[1:3] != ref[1:3] or saved[-1] != name:
             continue
         hit = [p for p in peers if p == saved]
         if not hit:
@@ -494,11 +494,9 @@ def _match_form_skips(skips, page_url: str, forms: list, form: dict, name: str) 
             if not any(p in near for p in hit):
                 hit += near
             hit = hit or peers
-        if ref in hit:
+        if ref in hit and (saved == ref or ("allow", *ref, saved[3], saved[4]) not in skips):
             reason = "ambiguous" if len(hit) > 1 else "" if hit[0] == saved else "changed"
             matches.append((saved, reason))
-    if ("allow", *ref) in skips:
-        matches = [match for match in matches if match[0] == ref]
     return matches
 
 
@@ -6359,10 +6357,13 @@ class ScanEngine:
         skips -= pages_off - kept
         for ref, url, page, fp in released:
             form = self._plan_skip_form(page, fp)
-            if form is not None and _match_form_skips(skips, url, page.forms, form, fp.name):
-                skips.add(("allow", *ref))
+            if form is not None:
+                for saved, _ in _match_form_skips(skips, url, page.forms, form, fp.name):
+                    skips.add(("allow", *ref, saved[3], saved[4]))
+        skips = {row for row in skips if row[:1] != ("allow",)
+                 or (len(row) == 9 and (*row[1:4], row[7], row[8], row[6]) in skips)}
         self._user_skips = skips
-        if count := sum(ref[0] != "allow" for ref in skips):
+        if count := sum(bool(ref) and ref[0] != "allow" for ref in skips):
             console.print(f"  [yellow]利用者が飛ばす指定: {count} 件（攻撃の値を送りません）[/yellow]")
         if getattr(self, "enable_checkpoint", False):
             self._save_checkpoint()

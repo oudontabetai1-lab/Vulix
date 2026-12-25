@@ -5,6 +5,7 @@
 """
 import asyncio
 import collections
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -442,15 +443,18 @@ def test_secrets_in_the_destination_are_not_kept_in_the_reference():
 
 def test_review_can_release_a_skip_that_no_longer_matches_exactly(tmp_path):
     engine = make_engine(tmp_path, monitor=Monitor(lambda row, value: value.update(skip=False)))
-    engine._user_skips = {_form_skip_ref(URL, {**page().forms[0], "hidden_digest": "old"}, "comment")}
+    old = _form_skip_ref(URL, {**page().forms[0], "hidden_digest": "old"}, "comment")
+    engine._user_skips = {old}
 
     saved = set(engine._user_skips)
 
     run(engine)
 
-    # 元の指定は残し、戻した欄を「検査してよい」側に覚える
+    # 元の指定は残し、戻した欄を「元の指定に対する解除」として覚える
     assert field_sends(engine, 0, "comment")
-    assert engine._user_skips == saved | {("allow", *_form_skip_ref(URL, page().forms[0], "comment"))}
+    assert engine._user_skips == saved | {
+        ("allow", *_form_skip_ref(URL, page().forms[0], "comment"), old[3], old[4])
+    }
 
 
 # ── 保存した指定は、利用者が操作したときだけ変わる ──────────────────────────
@@ -511,6 +515,73 @@ def test_confirming_without_changes_never_rewrites_the_choices(tmp_path):
 
     for forms in ([NEXT], [moved, NEXT], [NEXT, STOP]):
         assert resume_run(tmp_path, forms, review=True)[1] == saved
+
+
+def test_allow_entry_does_not_suppress_another_skip_on_the_same_page(tmp_path):
+    """ある指定に対する allow が、同一ページ内の別指定のゆるい一致を消さない。"""
+    third = item("http://fixture.test/purge", labels="Go", hidden_digest="x")
+
+    assert resume_run(tmp_path, [STOP, NEXT, third], press(True, STOP))[0] == {NEXT["action"], third["action"]}
+    # STOP が消えて NEXT・third がゆるく飛ぶ。NEXT だけ戻す（STOP に対する allow が付く）
+    assert resume_run(tmp_path, [NEXT, third], press(False, NEXT))[0] == {NEXT["action"]}
+    # STOP が戻り、新たに third を飛ばす
+    assert resume_run(tmp_path, [STOP, NEXT, third], press(True, third))[0] == {NEXT["action"]}
+    # third が消えても NEXT は third のゆるい一致で飛ばされる（STOP の allow に握りつぶされない）
+    assert resume_run(tmp_path, [STOP, NEXT])[0] == set()
+
+
+def test_allow_entry_is_dropped_when_its_original_skip_is_removed(tmp_path):
+    """元の指定を解除すると紐づく allow も消え、後から追加した別指定をすり抜けない。"""
+    third = item("http://fixture.test/purge", labels="Go", hidden_digest="x")
+
+    resume_run(tmp_path, [STOP, NEXT], press(True, STOP))
+    assert resume_run(tmp_path, [NEXT], press(False, NEXT))[0] == {NEXT["action"]}
+    # STOP を解除すると、STOP に紐づいていた NEXT の allow も消える
+    sent, saved = resume_run(tmp_path, [STOP, NEXT], press(False, STOP))
+    assert sent == {STOP["action"], NEXT["action"]} and saved == []
+
+    # 後から third を飛ばし、third が消えたときに NEXT がゆるく飛ばされる（STOP・NEXT とも hidden=x のため両方飛ぶ）
+    assert resume_run(tmp_path, [STOP, NEXT, third], press(True, third))[0] == {STOP["action"], NEXT["action"]}
+    assert resume_run(tmp_path, [STOP, NEXT])[0] == set()
+
+    # hidden が変わった NEXT(y) を飛ばして y→x に戻った場合も飛ばされる
+    alt_dir = tmp_path / "alt"
+    alt_dir.mkdir()
+    resume_run(alt_dir, [STOP, NEXT], press(True, STOP))
+    resume_run(alt_dir, [NEXT], press(False, NEXT))
+    assert resume_run(alt_dir, [STOP, NEXT], press(False, STOP))[1] == []
+    changed_next = {**NEXT, "hidden_digest": "y"}
+    resume_run(alt_dir, [STOP, changed_next], press(True, changed_next))
+    assert resume_run(alt_dir, [STOP, NEXT])[0] == {STOP["action"]}
+
+
+@pytest.mark.parametrize("legacy_kind", ["no_key", "no_allow", "seven_tuple_allow"])
+def test_legacy_checkpoint_formats_load_and_record_without_error(tmp_path, legacy_kind):
+    """古い形式の checkpoint（user_skipped 無し・allow 無し・7 要素 allow）でも例外なく読み書きできる。"""
+    resume_run(tmp_path, [STOP, NEXT], press(True, STOP))
+    cp_path = tmp_path / "checkpoint.json"
+    data = json.loads(cp_path.read_text(encoding="utf-8"))
+    if legacy_kind == "no_key":
+        data.pop("user_skipped", None)
+    elif legacy_kind == "no_allow":
+        data["user_skipped"] = [list(_form_skip_ref(LIST, STOP, "reason"))]
+    else:
+        data["user_skipped"] = [
+            list(_form_skip_ref(LIST, STOP, "reason")),
+            list(("allow", *_form_skip_ref(LIST, NEXT, "reason"))),
+        ]
+    cp_path.write_text(json.dumps(data), encoding="utf-8")
+
+    # 非対話再開でも確認確定でも例外が出ない（7 要素 allow は安全側で無視され、確定時に落ちる）
+    sent, saved = resume_run(tmp_path, [NEXT], review=False)
+    if legacy_kind == "no_key":
+        assert sent == {NEXT["action"]}
+    else:
+        assert sent == set()
+    sent_review, saved_review = resume_run(tmp_path, [NEXT], review=True)
+    if legacy_kind == "seven_tuple_allow":
+        assert sent_review == set()
+        assert all(row[0] != "allow" for row in saved_review)
 
 
 def test_the_chosen_form_stays_untouched_across_many_changing_resumes(tmp_path):
