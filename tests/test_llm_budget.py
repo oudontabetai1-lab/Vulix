@@ -728,6 +728,20 @@ def test_unconfigured_engine_keeps_its_artifacts(tmp_path):
     assert "budget_skipped" not in engine.observability_summary()
 
 
+@pytest.mark.parametrize("spans, total", [
+    ([(100, 101), (102, 103), (100.5, 102.5)], 3),  # 離れた 2 区間を後からまたぐ
+    ([(102, 103), (100, 101), (99, 104)], 5),       # 後から全体を含む
+    ([(100, 104), (101, 102), (104, 105)], 5),      # 含まれる・隣り合う
+])
+def test_overlapping_waits_are_counted_once(spans, total):
+    from wscan import engine as engine_module
+
+    waited = engine_module._WaitedTime()
+    for span in spans:
+        waited.add(*span)
+    assert waited.total == total
+
+
 def test_waits_in_child_tasks_move_the_field_gate_of_that_field_only(server, clock, tmp_path):
     from wscan import engine as engine_module
 

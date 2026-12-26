@@ -87,15 +87,20 @@ class _WaitedTime:
     共有して親の締切へ届ける。同時の待ちは重なりを 1 回だけ数える。"""
 
     def __init__(self) -> None:
-        self.total, self._lo, self._hi = 0.0, 0.0, 0.0
+        self._spans: list[tuple[float, float]] = []  # 互いに重ならない区間
+
+    @property
+    def total(self) -> float:
+        return sum(end - start for start, end in self._spans)
 
     def add(self, start: float, end: float) -> None:
-        if start > self._hi or end < self._lo:
-            self.total += end - start
-            self._lo, self._hi = start, end
-        else:
-            self.total += max(0.0, self._lo - start) + max(0.0, end - self._hi)
-            self._lo, self._hi = min(self._lo, start), max(self._hi, end)
+        apart = []
+        for lo, hi in self._spans:
+            if hi < start or end < lo:
+                apart.append((lo, hi))
+            else:
+                start, end = min(start, lo), max(end, hi)
+        self._spans = [*apart, (start, end)]
 
 
 def field_deadline() -> Optional[float]:
