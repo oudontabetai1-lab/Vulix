@@ -59,6 +59,20 @@ def test_wait_uses_the_milliseconds_sent_by_the_screen():
     assert FlowStep.from_dict({"action": "click", "ms": 1}).timeout == 5.0
 
 
+def test_intake_rejects_step_numbers_the_engine_cannot_use():
+    # 受付で断らないと、検査を受け付けた後で engine の構築が失敗する。
+    from wscan.monitor import _flow_validation_error
+
+    def error(**step):
+        return _flow_validation_error([{"name": "x", "steps": [{"action": "wait", **step}]}])
+
+    for bad in (-1, 600_001, "abc", [1], {}, 10 ** 400):
+        assert "600000" in (error(ms=bad) or ""), bad
+    assert error(timeout="nan")
+    for good in (0, 1500, "1500", 600_000, "", None):
+        assert error(ms=good) is None, good
+
+
 def test_fill_value_with_rich_markup_does_not_fail_flow():
     # 記録値に Rich markup（`[/admin]`）があっても fill 成功後に MarkupError で前提失敗扱いにしない。
     browser = _FakeBrowser(_FakePage(fill_ok=True))

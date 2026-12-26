@@ -328,8 +328,9 @@ class FlowRunner:
                         if (!el && sel[0] === '#')
                             el = find('[id="' + sel.slice(1).replace(/"/g, '\\\\"') + '"]');
                         // 画面は対象を 1 つの欄で受け、selector と field に同じ値を入れる。
-                        // selector として見つからなければ欄名とみなす。
-                        if (!el && sel === f) el = find(`[name="${f}"],[id="${f}"]`);
+                        // selector として入力欄に当たらなければ欄名とみなす（meta や囲みの div に当てない）。
+                        if (sel === f && !(el && 'value' in el))
+                            el = find(`:is(input,textarea,select):is([name="${f}"],[id="${f}"])`);
                     } else {
                         el = find(`[name="${f}"],[id="${f}"]`);
                     }

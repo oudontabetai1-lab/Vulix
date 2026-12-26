@@ -374,6 +374,8 @@ def _flow_validation_error(flows) -> Optional[str]:
     されないようにする）。None・配列（要素は dict、steps は配列で要素は dict、
     action は文字列、navigate 系の url は空でない文字列）だけを受理する。
     """
+    from wscan.flow_runner import MAX_STEP_TIMEOUT_S, FlowStep
+
     if flows is None:
         return None
     if not isinstance(flows, (list, tuple)):
@@ -396,6 +398,12 @@ def _flow_validation_error(flows) -> Optional[str]:
                     return "flows の navigate step には空でない文字列の url を指定してください。"
             elif "url" in step and step["url"] is not None and not isinstance(step["url"], str):
                 return "flows の step の url は文字列で指定してください。"
+            # engine は構築時に同じ変換をする。ここで断らないと、受け付けた検査が始まらずに失敗する。
+            try:
+                FlowStep.from_dict(step)
+            except (TypeError, ValueError, OverflowError):
+                return ("flows の step の数値が正しくありません。待ち時間は 0〜"
+                        f"{MAX_STEP_TIMEOUT_S * 1000:.0f} ミリ秒で指定してください。")
     return None
 
 
