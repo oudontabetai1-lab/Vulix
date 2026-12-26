@@ -305,6 +305,15 @@ def test_resume_from_history_restores_settings_and_marks_the_request(ui_harness)
     ui_harness.assert_no_errors(page)
 
 
+def test_resume_button_works_for_folder_names_beyond_ascii(ui_harness):
+    _seed_source(ui_harness.output_dir, "検査 1", config={"url": TARGET})
+    page = ui_harness.new_page()
+    page.goto(f"{ui_harness.server_url}/app#/history", wait_until="domcontentloaded")
+    page.click('[data-scan-resume="検査 1"]')
+    assert "中断した検査の再開" in _dialog_text(page)
+    ui_harness.assert_no_errors(page)
+
+
 def test_transfer_controls_fit_a_narrow_screen(ui_harness):
     page = _open_setup(ui_harness)
     page.set_viewport_size({"width": 768, "height": 900})

@@ -1420,7 +1420,8 @@
     if (focus !== null && focus !== 'manual-crawl') return null;
 
     const resume = params.get('resume');
-    if (resume !== null && !/^[\w.-]{1,128}$/.test(resume)) return null;
+    // 検査 ID はフォルダ名（ASCII 以外や空白も使える）。パスでないことだけ見て、判断はサーバーに任せる。
+    if (resume !== null && /[/\\]/.test(resume)) return null;
 
     const result = { id: route.slice(1), scanId, findingId };
     if (focus !== null) result.focus = focus;
