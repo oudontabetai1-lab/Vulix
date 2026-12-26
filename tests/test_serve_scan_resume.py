@@ -229,3 +229,18 @@ def test_engine_checks_match_what_the_engine_stores(monkeypatch, tmp_path):
                             output_dir=str(tmp_path / "o"), **kwargs)
         assert engine.checks == resolve_engine_checks(["xss"], **resolved)
         assert len(engine.checks) > 1
+
+
+@pytest.mark.parametrize("folder, spelled", [
+    ("myscan", "output/myscan "), ("myscan", " output/myscan"), ("myscan", "output/MYSCAN"),
+    ("検査 1", "output/検査 1 "), ("myscan", "output/none/../myscan"),
+])
+def test_other_spellings_of_the_source_folder_are_rejected_as_output(server, folder, spelled):
+    srv, client, output = server
+    make_source(output, folder)
+    if spelled == "output/MYSCAN" and not (output / "MYSCAN").exists():
+        pytest.skip("大文字小文字を区別するファイルシステムでは別のフォルダ")
+    response = start(client, resume_scan_id=folder, output_dir=spelled)
+    assert response.status_code == 400, response.text
+    assert "出力先" in response.json()["error"]
+    assert not srv.scan_request_event.is_set()

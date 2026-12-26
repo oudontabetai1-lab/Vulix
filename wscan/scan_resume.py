@@ -174,8 +174,10 @@ def request_error(scan_dir: Path, config: dict, checks: list[str], *,
         return 400, AGENT_MESSAGE
     if config.get("checkpoint") is False:
         return 400, "再開するには checkpoint（検査の進捗の保存）を有効にしてください。"
-    output_dir = config.get("output_dir")
-    if output_dir and Path(str(output_dir)).resolve() == scan_dir.resolve():
+    # engine には前後の空白を除いた値が渡る。大文字小文字を区別しない FS もあるので実体で比べる。
+    output_dir = str(config.get("output_dir") or "").strip()
+    target_dir = Path(output_dir).resolve() if output_dir else None
+    if target_dir and target_dir.exists() and target_dir.samefile(scan_dir):
         return 400, "元の検査と同じ出力先は指定できません。出力先を空にしてください。"
     url = str(config.get("url") or "").strip()
     # 伏せた形のままの URL は比較では一致するが、要求には使えない。
