@@ -108,4 +108,3 @@ def test_agent_cli_invalid_budget_has_no_traceback(monitored):
     assert result.returncode != 0
     assert "Traceback" not in result.stderr + result.stdout
     assert "0 より大きい" in result.stdout
-
