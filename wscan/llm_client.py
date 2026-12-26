@@ -627,6 +627,9 @@ async def run_stream_attempts(
     - 本文を受け取り始める前（``_last_call_received_body`` が False）に限り、
       429 / 529 を ``max_retries`` 回まで再試行し、400 のパラメータ非対応を 1 回だけ外して送り直す。
     - 本文を受け取り始めた後は一切再試行しない。
+
+    戻り値の最後は、送り直しが予算で止まったときの ``BudgetBlocked``（無ければ None）。
+    呼び出し側は送った分を監査に残してから送出する。最初の送信が止まったときはそのまま送出する。
     """
     from . import llm_budget
     from .payload_gen import resolve_active_call_params
@@ -635,7 +638,7 @@ async def run_stream_attempts(
     model = getattr(pg, f"{provider}_model", "") or ""
     call = resolve_active_call_params(pg, stream=True, max_tokens=max_tokens, model=model)
     if cw_reason := check_context_window(call, prompt):
-        return None, None, 0, call, cw_reason
+        return None, None, 0, call, cw_reason, None
     max_retries = max(0, int(call.max_retries))
     dropped: set[str] = set()
     use_mct: bool | None = None
@@ -644,11 +647,20 @@ async def run_stream_attempts(
     attempt = 0
     raw = None
     bound = None
+    sent = False
+    blocked = None
     while attempt <= max_retries:
         new_call_state()
-        with llm_gate.bind_pg(pg, purpose=purpose, provider=provider) as bound:
-            async with call.slot(), llm_budget.reserve_for(pg, call, prompt):
-                raw = await invoke(dropped, use_mct)
+        try:
+            with llm_gate.bind_pg(pg, purpose=purpose, provider=provider) as bound:
+                async with call.slot(), llm_budget.reserve_for(pg, call, prompt):
+                    sent = True
+                    raw = await invoke(dropped, use_mct)
+        except llm_budget.BudgetBlocked as exc:
+            if not sent:
+                raise
+            blocked = exc
+            break
         # 転送は追わず、これまでどおり状態コードで分類する。
         if bound.redirect_status:
             owner._last_call_bad_status = bound.redirect_status
@@ -690,7 +702,7 @@ async def run_stream_attempts(
             attempt += 1
             continue
         break
-    return raw, bound, attempt, call, ""
+    return raw, bound, attempt, call, "", blocked
 
 
 def template_version(name: str, template: str = "") -> str:

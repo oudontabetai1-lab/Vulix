@@ -254,6 +254,28 @@ def test_planner_stream_is_reserved_once(server):
     assert len(server.sent) == 1 and totals() == (1, 10, 5) and not ledger().active
 
 
+@pytest.mark.parametrize("path", ["planner", "mutate"])
+@pytest.mark.parametrize("status, body", [(429, ""), (400, "Unrecognized request argument: stream_options")])
+def test_a_resend_stopped_by_the_budget_keeps_the_audit_of_the_first_send(server, path, status, body):
+    def handler(_request):
+        ledger().usage = ledger().usage.with_delta(input_tokens=10**9)  # 送り直す分は残っていない
+        return httpx.Response(status, text=body, headers={"Retry-After": "0"})
+
+    server.handler = handler
+    pg = saved_pg("openai", {"budget": {"tokens": 10**6}}, retries=2)
+    calls = []
+    pg.request_logger = SimpleNamespace(log_llm_call=lambda **kwargs: calls.append(kwargs))
+    if path == "planner":
+        asyncio.run(AttackPlanner(pg, ["xss"])._llm_plan(URL, "<form></form>", [{"inputs": [dict(FIELD)]}], []))
+    else:
+        asyncio.run(AdaptivePayloadEngine(pg).mutate_payload("xss", ["<a>"], field_name="q", url=URL))
+    assert len(server.sent) == 1 and [call["status"] for call in calls] == ["budget"]
+    assert ledger().usage.requests == 1 and not ledger().active
+    role = "planner" if path == "planner" else "adaptive"
+    assert f"llm_budget:connection:{role}" in pg.wave_errors
+    assert not any(str(line).startswith("llm_unavailable") for line in pg.wave_errors)
+
+
 def test_send_without_a_reservation_is_refused(server):
     """上限があるのに予約の無い送信は、送信境界で止まる。"""
     server.handler = lambda _r: reply("openai")

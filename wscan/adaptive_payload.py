@@ -719,7 +719,7 @@ class AdaptivePayloadEngine:
                     return await self._call_gemini(safe_prompt)
                 return await self._stream_ollama(safe_prompt)
 
-            raw, bound, _retries_done, _call_meta, _cw_err = await llm_client.run_stream_attempts(
+            raw, bound, _retries_done, _call_meta, _cw_err, _blocked = await llm_client.run_stream_attempts(
                 self.pg, self, safe_prompt,
                 purpose="mutate_payload", role="adaptive", max_tokens=1000, invoke=_invoke,
             )
@@ -738,12 +738,15 @@ class AdaptivePayloadEngine:
             # 4xx≠429 は恒久失敗＝complete_text と同じ基準で pg の共有可用性を倒す
             # （wave 毎の mutate 呼び出しが失敗を繰り返さない）。一時失敗は倒さない。
             _bad = getattr(self, "_last_call_bad_status", None)
-            _perm = llm_client.is_permanent_status(_bad)
+            # 予算で送り直せなかった 400（パラメータ非対応など）は恒久失敗にしない。
+            _perm = _blocked is None and llm_client.is_permanent_status(_bad)
             status = "timeout" if is_timeout else (
                 "ok" if raw else ("permanent" if _perm else "empty")
             )
             if bound is not None and bound.denied:
                 status = "denied"
+            if _blocked is not None:
+                status = "budget"
             exc_type = "TimeoutError" if is_timeout else None
             record_llm_call(
                 self.pg, provider=provider, role="adaptive",
@@ -778,6 +781,8 @@ class AdaptivePayloadEngine:
                         key=_avail_key,
                     )
 
+            if _blocked is not None:
+                raise _blocked
             switch_status = llm_client.stream_status(
                 self.pg, raw, timed_out=is_timeout, permanent=_perm,
                 bad_status=_bad, errored=getattr(self, "_last_call_error", False),
