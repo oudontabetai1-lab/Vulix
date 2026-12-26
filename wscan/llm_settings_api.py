@@ -1174,6 +1174,9 @@ def llm_settings_router(server) -> APIRouter:
                 cached = llm_cache.update_connection_status(conn_id, rev, status="auth_error", latency_ms=0, auth_configured=False, error_kind="missing_api_key", fingerprint=fp, path=cpath)
                 return JSONResponse(_mask_nested({"ok": False, "connection_id": conn_id, "reason": "missing_api_key", **cached}), status_code=400)
             op = llm_gate.INFERENCE[canon]
+            # 検査・対話と同じ接続の同時実行枠。送信ごとに取って返す（入れ子にしない）。
+            slot = (llm_gate.connection_semaphore(conn.id, conn.revision, max(1, int(conn.concurrency)))
+                    if conn.saved and conn.concurrency is not None else contextlib.nullcontext())
 
             @contextlib.asynccontextmanager
             async def reserve():
@@ -1184,8 +1187,13 @@ def llm_settings_router(server) -> APIRouter:
                             input_tokens=llm_budget.estimate_input_tokens(_INFER_PROMPT), output_tokens=max_out):
                         yield
 
+            @contextlib.asynccontextmanager
+            async def reserve_in_slot():
+                async with slot, reserve():
+                    yield
+
             async def send(payload):
-                async with reserve():
+                async with reserve_in_slot():
                     with llm_gate.bind_spec(spec, purpose="infer_test", policy=policy, operation=op):
                         async with llm_gate.async_client(timeout=timeout, verify=verify) as client:
                             reply = await client.post(inf_url, headers=headers, json=payload, follow_redirects=False)
@@ -1231,7 +1239,7 @@ def llm_settings_router(server) -> APIRouter:
                             pass
                     elif probe == "streaming" and canon in ("openai", "ollama"):
                         try:
-                            async with reserve():
+                            async with reserve_in_slot():
                                 with llm_gate.bind_spec(spec, purpose="infer_test", policy=policy, operation=op):
                                     async with llm_gate.async_client(timeout=timeout, verify=verify) as client:
                                         async with client.stream("POST", inf_url, headers=headers, json={**inf_body, "stream": True}, follow_redirects=False) as r2:
@@ -1249,9 +1257,10 @@ def llm_settings_router(server) -> APIRouter:
                         show_url = f"{spec.base_url.rstrip('/')}/api/show"
                         show_hdrs = llm_gate.apply_saved_headers(spec, store, show_url) if (conn.saved and store is not None) else {}
                         try:
-                            with llm_gate.bind_spec(spec, purpose="infer_test", policy=policy, operation="POST /api/show"):
-                                async with llm_gate.async_client(timeout=timeout, verify=verify) as client:
-                                    r2 = await client.post(show_url, headers=show_hdrs, json={"model": model}, follow_redirects=False)
+                            async with slot:
+                                with llm_gate.bind_spec(spec, purpose="infer_test", policy=policy, operation="POST /api/show"):
+                                    async with llm_gate.async_client(timeout=timeout, verify=verify) as client:
+                                        r2 = await client.post(show_url, headers=show_hdrs, json={"model": model}, follow_redirects=False)
                             if r2.status_code == 200:
                                 caps_list = r2.json().get("capabilities")
                                 # 能力の一覧を返さないサーバーには問い合わせていないのと同じ（記録しない）。

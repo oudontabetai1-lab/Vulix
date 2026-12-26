@@ -897,7 +897,7 @@ llm:
       budget: {tokens: 1000000, cost_usd: 10}   # この接続の上限
 ```
 
-- **検査の上限の優先順位**: 要求/CLI（`--llm-budget-tokens` / `--llm-budget-cost-usd`、`/api/scan` の `llm_budget_tokens` / `llm_budget_cost_usd`）> 環境変数（`WSCAN_LLM_BUDGET_TOKENS` / `WSCAN_LLM_BUDGET_COST_USD`）> `llm.budget` > API で保存した値。`tokens` と `cost_usd` は別々に比べます。
+- **検査の上限の優先順位**: 要求/CLI（`--llm-budget-tokens` / `--llm-budget-cost-usd`、`/api/v1/scan` の `llm_budget_tokens` / `llm_budget_cost_usd`）> 環境変数（`WSCAN_LLM_BUDGET_TOKENS` / `WSCAN_LLM_BUDGET_COST_USD`）> `llm.budget` > API で保存した値。`tokens` と `cost_usd` は別々に比べます。
 - **保存 API**: `POST /api/v1/settings/llm/limits` に `{"budget": {"tokens": 200000}, "revision": 0}` を送ります（解除は `"budget": null`、`revision` は `GET /api/v1/settings/llm` の `limits.revision`）。接続の `rpm` などは接続の作成・更新 API で指定します。上限の解除と引き上げには `warnings` が返ります。
 - **レート (`rpm` / `tpm`)**: 枠が空くまで待ってから送ります。ほかに使える切り替え先があるときは、5 秒を超える待ちなら切り替えます。無ければ空くまで待ちます（全部がレート待ちなら最も早く空く接続を待ちます）。待った時間は欄の時間予算と要求の timeout に数えません。1 要求の見積りだけで `tpm` を超える場合は、待たずにその送信を止めます。
 - **上限に達したとき**: 接続の上限なら切り替え先へ移り、検査の上限なら切り替えません（どちらも尽きれば `on_llm_exhausted` が働きます）。既定ペイロードと決定論の検査は続けます。LLM の結果が必要な単位は未完のまま残り、上限を上げて `--resume` すると実行します。レポートと実行結果の観測情報に、予算で未実施だった利用を出します。
