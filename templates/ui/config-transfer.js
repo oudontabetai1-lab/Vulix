@@ -60,6 +60,20 @@
     return head + kept;
   }
 
+  /** 欄の中の URL を区切りごとに掃除する。userinfo が残る値は書き出さない（null）。 */
+  function cleanUrlField(key, raw) {
+    const split = key === 'allowed_llm_endpoints' ? /([\s,]+)/ : /(\s+|,(?=\s*[a-z][a-z0-9+.-]*:\/\/))/i;
+    const text = String(raw).split(split).map((part, i) => (i % 2 ? part : cleanUrl(part))).join('');
+    return /(^|[\s,]|\/\/)[^\s,/?#]*:[^\s,/?#]*@/.test(text) ? null : text;
+  }
+
+  // flow の入力値は、秘密でないと分かる欄だけ残す。欄の種類は selector からは確かめられないため。
+  function plainInput(step) {
+    const name = `${step.selector || ''} ${step.field || ''}`.replace(/\b(input|textarea|select)\b|\bname\s*[*^$]?=/gi, ' ');
+    return /user|mail|name|search|query|keyword|title|comment|message|address|zip|phone|qty|quantity|amount|date/i.test(name)
+      && !/pass|pwd|pw\b|secret|token|cred|auth|otp|pin|key|card|cvv|ssn|code/i.test(name);
+  }
+
   const shownUrl = (line) => (/:\/\/|@|[?#]/.test(line) ? (global.VulixSummaryReader?.redactDisplayUrl(line) || '') : line);
   const safeError = (text) => global.VulixSummaryReader?.redactErrorText(text) || '';
 
@@ -423,6 +437,7 @@
       const mode = env.getMode();
       const out = { _meta: { tool: 'WScan', kind: KIND, version: 1, exported_at: new Date().toISOString(), mode } };
       const toggles = {};
+      const omitted = [];
       byKey.forEach((field, key) => {
         if (IGNORED.has(key) || SECRET_KEYS.has(key) || !present(key)) return;
         if (control(key)?.dataset.envLocked === 'true') return;
@@ -431,14 +446,23 @@
           toggles[key.slice(8)] = value;
           return;
         }
-        if (URL_KEYS.has(key)) value = String(value).split('\n').map(cleanUrl).join('\n');
+        if (URL_KEYS.has(key)) {
+          value = cleanUrlField(key, value);
+          if (value === null) {
+            omitted.push(key);
+            return;
+          }
+        }
         if (key === 'flows') {
           value = value.map((flow) => ({
             name: flow.name,
             steps: flow.steps.map((step) => {
               const clean = { ...step };
-              if (step.action === 'navigate') clean.url = clean.target = cleanUrl(step.url || '');
-              else if (clean.value && /pass|pwd|secret|token|cred|auth|otp|pin/i.test(`${step.selector || ''} ${step.field || ''}`)) delete clean.value;
+              if (step.action === 'navigate') clean.url = clean.target = cleanUrlField('url', step.url || '') || '';
+              else if (step.action === 'fill' && clean.value && !plainInput(step)) {
+                delete clean.value;
+                omitted.push(`フロー「${flow.name}」の ${step.selector || step.field} の入力値`);
+              }
               return clean;
             }),
           }));
@@ -446,12 +470,12 @@
         out[key] = value;
       });
       out.toggles = toggles;
-      return out;
+      return { data: out, omitted };
     }
 
     function exportFile() {
       fail('');
-      const data = exportData();
+      const { data, omitted } = exportData();
       const view = doc.defaultView || global;
       const link = make('a');
       link.href = view.URL.createObjectURL(new view.Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
@@ -460,7 +484,10 @@
       link.click();
       link.remove();
       view.setTimeout(() => view.URL.revokeObjectURL(link.href), 0);
-      report(['設定を書き出しました。秘密は含まれません（パスワード、Cookie、ヘッダ、アカウントなどは入力し直してください）。']);
+      report([
+        '設定を書き出しました。秘密は含まれません（パスワード、Cookie、ヘッダ、アカウントなどは入力し直してください）。',
+        omitted.length ? `秘密の可能性があるため書き出していません: ${omitted.join('、')}` : '',
+      ]);
     }
 
     async function importFile(file) {
@@ -603,7 +630,6 @@
     return {
       element,
       plan,
-      exportData,
       startResume: (id) => run(() => loadResume(id)),
       /** 開始できない理由（無ければ空）。 */
       blockReason: () => (resume && !resume.reconChosen ? 'Hybrid の偵察をやり直すかを選んでください。' : ''),
@@ -616,5 +642,5 @@
     };
   }
 
-  global.VulixConfigTransfer = Object.freeze({ create, cleanUrl, normalize, KIND, MAX_FILE_BYTES });
+  global.VulixConfigTransfer = Object.freeze({ create });
 })(typeof window !== 'undefined' ? window : globalThis);
