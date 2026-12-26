@@ -1648,6 +1648,8 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
                 '<p style="color:#975a16;font-weight:600">'
                 + t('report.observability.budget_skipped', items=self._escape(", ".join(map(str, skipped))))
                 + "</p>")
+            if any(str(item).startswith("connection_tpm:") for item in skipped):
+                budget_html += f'<p style="color:#975a16">{t("report.observability.budget_tpm")}</p>'
         warning = ""
         if total:
             warning = (

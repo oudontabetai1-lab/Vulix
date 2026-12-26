@@ -623,6 +623,46 @@ def test_a_budget_without_a_checkpoint_still_sends(server, tmp_path, persisted):
     assert asyncio.run(ask(engine.payload_gen))[1] == "ok" and len(server.sent) == 1
 
 
+def test_a_request_over_tpm_is_explained_and_recovered_after_raising_tpm(server, tmp_path, capsys):
+    from wscan.report import ReportGenerator
+
+    server.handler = lambda _r: reply("ollama", '["<llm>"]')
+
+    def run(tpm, resume):
+        engine = engine_for(tmp_path, llm_connections=[ollama_conn("default", tpm=tpm)],
+                            resume_dir=str(tmp_path) if resume else "")
+        engine.monitor = SimpleNamespace(emit_status=AsyncMock(), emit_payload_test=AsyncMock())
+        engine._browser = SimpleNamespace(
+            dialog_total=0, get_page_source=AsyncMock(return_value="<html></html>"),
+            network=SimpleNamespace(status_counts={}))
+        engine.scanners = {"xss": Scanner(engine)}
+        engine._init_checkpoint()
+        engine.controller._active = True
+
+        async def both():
+            for name in ("q", "r"):
+                await engine._scan_field(URL, 0, {**FIELD, "name": name})
+
+        asyncio.run(both())
+        return engine
+
+    def generations():
+        return sum(request.url.endswith("/api/generate") for request in server.sent)
+
+    for resume in (False, True):  # 同じ tpm では再開しても進まず、毎回理由が出る
+        engine = run(1, resume)
+        assert not generations() and not load_checkpoint(tmp_path).completed_units
+        assert bool(engine.scanners["xss"].sent) == (not resume)  # 既定は初回に送り、再開で送り直さない
+        assert "llm_budget:connection_tpm:payload" in engine.wave_errors
+        assert "tpm" in capsys.readouterr().out
+        messages = [call.args[0] for call in engine.monitor.emit_status.call_args_list]
+        assert sum("tpm を上げてください" in message for message in messages) == 1
+        html = ReportGenerator(tmp_path)._build_observability_html(engine.observability_summary())
+        assert "tpm を上げてから" in html
+    run(10**6, True)
+    assert generations() == 2 and len(load_checkpoint(tmp_path).completed_units) == 2
+
+
 def test_rate_wait_is_not_charged_to_the_field_budget(tmp_path):
     from wscan import engine as engine_module
 

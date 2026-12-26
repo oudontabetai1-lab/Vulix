@@ -1268,7 +1268,8 @@ def llm_settings_router(server) -> APIRouter:
                 }))
             except llm_budget.BudgetBlocked as exc:
                 return JSONResponse({"ok": False, "connection_id": conn_id, "reason": "budget",
-                                     "detail": exc.reason}, status_code=429)
+                                     "detail": exc.reason, **({"message": exc.detail} if exc.detail else {})},
+                                    status_code=429)
             except Exception as exc:
                 return _probe_exc_response(conn_id, rev, t0, auth_ok, exc, cpath, fp=fp)
 

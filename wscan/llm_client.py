@@ -341,7 +341,9 @@ def _note_gate_status(pg, status: str, reason: str) -> None:
     if status not in ("denied", "budget") or reason == "rate_wait":
         return
     role = (pg.current_role() if hasattr(pg, "current_role") else "") or "default"
-    scope = {"scan_budget": "scan", "checkpoint_save": "checkpoint_save"}.get(reason, "connection")
+    # connection_tpm は待っても解けないので、ほかの予算不足と分けて残す。
+    scope = {"scan_budget": "scan", "checkpoint_save": "checkpoint_save",
+             "connection_tpm": "connection_tpm"}.get(reason, "connection")
     llm_gate.note(pg, f"llm_denied:{reason}:{role}" if status == "denied"
                   else f"llm_budget:{scope}:{role}")
 

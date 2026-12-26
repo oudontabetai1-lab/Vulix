@@ -47,9 +47,9 @@ class BudgetConfigError(ValueError):
 class BudgetBlocked(Exception):
     """送らない。``reason`` は scan_budget / checkpoint_save / connection_budget / connection_tpm / rate_wait / price_unknown。"""
 
-    def __init__(self, reason: str, wait: float = 0.0) -> None:
+    def __init__(self, reason: str, wait: float = 0.0, detail: str = "") -> None:
         super().__init__(reason)
-        self.reason, self.wait = reason, wait
+        self.reason, self.wait, self.detail = reason, wait, detail
 
 
 # ── 上限の指定（純粋） ──────────────────────────────────────────────────
@@ -334,7 +334,7 @@ async def reserve(conn: Any, scan: ScanBudgetState | None, *, provider: str, bas
             raise BudgetBlocked("connection_budget")
         tpm = getattr(limited, "tpm", None)
         if tpm is not None and tokens > tpm:  # 待っても入らない
-            raise BudgetBlocked("connection_tpm")
+            raise BudgetBlocked("connection_tpm", detail=_announce_tpm(owner, connection_id, tpm, tokens))
         wait = shared.rate_wait(tokens, getattr(limited, "rpm", None), tpm)
         if not wait:
             break
@@ -364,6 +364,23 @@ async def reserve(conn: Any, scan: ScanBudgetState | None, *, provider: str, bas
     finally:
         _ticket.reset(token)
         ticket.close()
+
+
+def _announce_tpm(owner: Any, connection_id: str, tpm: int, tokens: int) -> str:
+    """待っても解けない TPM 超過は、理由と次の操作を接続ごとに 1 回だけ伝える。"""
+    message = (f"LLM 接続 {connection_id} の tpm（{tpm}）は 1 回の要求の見積り（{tokens} token）より"
+               "小さいため、待っても送れません。tpm を上げてください。上げずに --resume しても進みません。")
+    told = getattr(owner, "_tpm_announced", None)
+    if owner is not None and connection_id not in (told or ()):
+        owner._tpm_announced = {*(told or ()), connection_id}
+        from rich.console import Console
+        from rich.markup import escape
+
+        Console().print(f"[yellow]{escape(message)}[/yellow]")
+        hook = getattr(owner, "on_budget_notice", None)
+        if hook is not None:
+            hook(message)
+    return message
 
 
 async def _wait_for_rate(owner: Any, seconds: float) -> None:

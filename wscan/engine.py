@@ -10497,6 +10497,7 @@ class ScanEngine:
         if budget:
             pg.scan_budget_state.on_change = self._persist_llm_usage
         pg.on_rate_wait = self._on_llm_rate_wait
+        pg.on_budget_notice = self._on_llm_budget_notice
         pg.check_llm_abort = self._check_llm_abort
         unknown = llm_budget.unknown_price_connections(
             pg, budget, ("planner", "payload", "adaptive", "report", "page_analysis", "passive_alert"))
@@ -10518,6 +10519,10 @@ class ScanEngine:
         if self.monitor and getattr(self, "_llm_rate_wait_event", None) is None:
             self._llm_rate_wait_event = asyncio.create_task(
                 self.monitor.emit_status("LLM のレート待ち", "info"))
+
+    def _on_llm_budget_notice(self, message: str) -> None:
+        if self.monitor:
+            self._llm_budget_event = asyncio.create_task(self.monitor.emit_status(message, "warning"))
 
     def _check_llm_abort(self) -> None:
         if self.controller.abort_requested():
