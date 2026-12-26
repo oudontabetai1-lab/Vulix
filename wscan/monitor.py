@@ -953,6 +953,15 @@ class MonitorServer:
         scan_id = config.get("resume_scan_id")
         return str(self._scan_dir(scan_id)) if scan_id else ""
 
+    def budget_error(self, config: dict) -> str:
+        from . import llm_budget
+        try:
+            llm_budget.resolve_scan_budget({key: config.get(f"llm_budget_{key}")
+                                            for key in llm_budget.ENV_BUDGET})
+        except llm_budget.BudgetConfigError:
+            return "LLM の予算は 0 より大きい数値で指定してください。"
+        return ""
+
     def request_paths(self, config: dict) -> dict[str, str]:
         """要求の設定にあるパス項目を検査し、使う値を返す（拒否は RequestPathError）。"""
         return resolve_request_paths(config, base=OUTPUT_BASE, operator=self.operator_paths)
@@ -2406,6 +2415,8 @@ class MonitorServer:
             if resume_err := self.resume_error(resolved):
                 return JSONResponse(
                     {"error": resume_err[1], "reason_code": "resume_rejected"}, status_code=resume_err[0])
+            if budget_err := self.budget_error(resolved):
+                return JSONResponse({"error": budget_err, "reason_code": "invalid_llm_budget"}, status_code=400)
 
             profile_denial = self._execution_profile_denial(resolved)
             if profile_denial is not None:
@@ -5195,6 +5206,10 @@ class MonitorServer:
                         self.emit("scan_rejected", rejection_data(resume_err[1], "resume_rejected")))
                 except RuntimeError:
                     pass
+                return
+            if budget_err := self.budget_error(resolved):
+                asyncio.get_running_loop().create_task(
+                    self.emit("scan_rejected", rejection_data(budget_err, "invalid_llm_budget")))
                 return
             profile_denial = self._execution_profile_denial(resolved)
             if profile_denial is not None:

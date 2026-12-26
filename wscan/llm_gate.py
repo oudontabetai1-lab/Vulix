@@ -1088,8 +1088,9 @@ def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
         if budget_owner is None or not budget_owner.limited:
             yield
             return
+        from .agent_llm_budget import DEFAULT_MAX_OUTPUT
         maximum = (getattr(llm, "max_tokens", None) or getattr(llm, "max_completion_tokens", None)
-                   or (getattr(llm, "ollama_options", None) or {}).get("num_predict") or 8192)
+                   or (getattr(llm, "ollama_options", None) or {}).get("num_predict") or DEFAULT_MAX_OUTPUT)
         async with budget_owner.attempt(args, kwargs, int(maximum)):
             yield
 

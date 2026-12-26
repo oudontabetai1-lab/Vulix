@@ -1729,7 +1729,27 @@ def _agent_scan_budget(monitor, cfg=None):
     budget = llm_budget.resolve_scan_budget(
         {key: cfg.get(f"llm_budget_{key}") for key in llm_budget.ENV_BUDGET},
         llm_budget.env_budget(), yaml_cfg.get("budget"), saved)
-    return llm_budget.ScanBudgetState(budget) if budget else None
+    state = llm_budget.ScanBudgetState(budget) if budget else None
+    if cfg.get("hybrid_mode") and monitor is not None and monitor.resume_dir(cfg):
+        if error := monitor.resume_error(cfg):
+            raise llm_budget.BudgetConfigError(error[1])
+        from wscan import checkpoint
+        source = monitor.resume_dir(cfg)
+        saved_state = checkpoint.load_checkpoint(source)
+        if saved_state is None:
+            raise llm_budget.BudgetConfigError("再開元の checkpoint を読めません。")
+        if state is not None:
+            state.restore(saved_state.llm_usage)
+            state.resume_source_restored = True
+            def persist():
+                saved_state.llm_usage = state.snapshot()
+                try:
+                    checkpoint.save_checkpoint(source, saved_state)
+                    return True
+                except (OSError, ValueError):
+                    return False
+            state.on_change = persist
+    return state
 
 
 def _saved_limit(cfg: dict, key: str, value, saved_value):
@@ -3344,7 +3364,14 @@ async def run_agent(args):
         ),
         saved_connection=_agent_saved,
     )
-    _agent_llm_kwargs["scan_budget_state"] = _agent_scan_budget(None, vars(args))
+    from wscan.llm_budget import BudgetConfigError
+    try:
+        _agent_llm_kwargs["scan_budget_state"] = _agent_scan_budget(None, vars(args))
+    except BudgetConfigError as exc:
+        from rich.markup import escape
+        args._scan_terminal_status = "failed"
+        _print_terminal_outcome(console, "failed", escape(str(exc)))
+        return AgentScanResult(target_url=args.url, error="llm_budget_invalid", success=False)
 
     if getattr(args, "no_monitor", False):
         monitor = MonitorServer(port=args.port)
@@ -5162,6 +5189,10 @@ async def run_serve(args):
                 raise
             except Exception as exc:
                 args._scan_terminal_status = "failed"
+                await monitor.emit("scan_complete", {
+                    "status": "failed", "findings": [], "total_findings": 0,
+                    "completion_reasons": ["scan_configuration_or_execution_failed"],
+                })
                 # ここは伏せる範囲の外なので、例外が持ち出した規則で伏せる。
                 from wscan.url_scope import apply_url_masks
                 _print_terminal_outcome(

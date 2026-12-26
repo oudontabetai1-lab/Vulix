@@ -427,3 +427,5 @@ tests/test_ui_manual_crawl_remote_serve.py # real serve, real remote browser and
 tests/test_ui_ops_config_transfer.py # headless UI import/export and auto-setup integration; nightly で実行（.github/workflows/nightly-ui.yml）
 tests/test_ui_resume_scan_serve.py # real loopback serve, Chromium and target scan resume integration; nightly で実行（.github/workflows/nightly-ui.yml）
 tests/test_serve_scan_resume_wiring.py # fake uvicorn/run_serve engine wiring; nightly で実行（.github/workflows/nightly-ui.yml）
+
+tests/test_agent_budget_resume.py # loopback provider and serve resume integration

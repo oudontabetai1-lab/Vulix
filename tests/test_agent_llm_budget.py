@@ -120,7 +120,7 @@ async def test_retry_reserves_each_send_and_settles(server, provider):
     assert usage["requests"] == 2 and usage["pending"]["requests"] == 0
     assert [row["pending"]["requests"] for row in snapshots] == [1, 0, 1, 0]
     expected_input = estimate_input((MESSAGES,), {})
-    assert usage["input_tokens"] == expected_input + (expected_input if provider == "ollama" else 10)
+    assert usage["input_tokens"] == expected_input + 10
 
 
 @pytest.mark.asyncio

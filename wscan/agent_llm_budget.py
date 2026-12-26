@@ -12,6 +12,7 @@ from . import llm_budget
 # 小型モデルの高い画像係数（基礎 2833 + 最大8 tile × 5667）にも余裕を持つ固定予約。
 # base64 の転送 byte 数は画像 token 数ではない。
 IMAGE_INPUT_TOKENS = 50000
+CLAUDE_IMAGE_INPUT_TOKENS = 5000  # 公式の高解像度上限4784に余裕を持たせる。
 DEFAULT_MAX_OUTPUT = 8192  # 長い Agent JSON を 4096 で途中切断しない。
 _deadlines = ContextVar("agent_budget_deadlines", default=())
 _budget_run = ContextVar("agent_budget_run", default=False)
@@ -27,7 +28,7 @@ class AgentBudgetExhausted(BaseException):
     """browser-use の通常の Exception/retry を抜け、スキャナだけで回収する。"""
 
 
-def estimate_input(args, kwargs) -> int:
+def estimate_input(args, kwargs, provider="") -> int:
     """画像だけ固定値に置き換え、メッセージ・tool/schema の本文を byte で数える。"""
     images = 0
 
@@ -47,7 +48,7 @@ def estimate_input(args, kwargs) -> int:
         return value
 
     text = json.dumps(clean([args, kwargs]), ensure_ascii=False, default=str)
-    return llm_budget.estimate_input_tokens(text) + images * IMAGE_INPUT_TOKENS
+    return llm_budget.estimate_input_tokens(text) + images * (CLAUDE_IMAGE_INPUT_TOKENS if provider == "claude" else IMAGE_INPUT_TOKENS)
 
 
 @asynccontextmanager
@@ -156,10 +157,11 @@ class AgentBudget:
         scan = self.scanner.scan_budget_state
         if scan is None:
             return
-        if self.scanner.resume and self.scanner._harness is not None and not getattr(scan, "agent_restored", False):
+        if self.scanner.resume and self.scanner._harness is not None and not getattr(scan, "agent_restored", False) and not getattr(scan, "resume_source_restored", False):
             scan.restore(self.scanner._harness.state.llm_usage)
             scan.agent_restored = True
-        scan.on_change = self.persist
+        if not getattr(scan, "resume_source_restored", False):
+            scan.on_change = self.persist
 
     def check_llm_abort(self):
         event = getattr(self.scanner.monitor, "scan_abort_event", None)
@@ -186,7 +188,7 @@ class AgentBudget:
                 async with llm_budget.reserve(
                     self.connection(), scanner.scan_budget_state,
                     provider=scanner.llm_provider, base_url=scanner.ollama_url,
-                    model=scanner.llm_model, input_tokens=estimate_input(args, kwargs),
+                    model=scanner.llm_model, input_tokens=estimate_input(args, kwargs, scanner.llm_provider),
                     output_tokens=max_output, owner=self,
                 ):
                     yield

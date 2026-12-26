@@ -1152,6 +1152,16 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
             # spec と同じ時点の 1 個に固定する。
             client = model_obj.get_client()
             model_obj.get_client = lambda: client
+        if provider == "ollama" and budget_owner is not None:
+            client = model_obj.get_client()
+            original_chat = client.chat
+            async def counted_chat(*args, **kwargs):
+                response = await original_chat(*args, **kwargs)
+                from . import llm_budget
+                llm_budget.note_usage("ollama", response)
+                return response
+            client.chat = counted_chat
+            model_obj.get_client = lambda: client
         return llm_gate.guard_model(
             model_obj, spec, role="agent", policy=policy, max_retries=max_retries,
             concurrency=eff_concurrency, budget_owner=budget_owner)
