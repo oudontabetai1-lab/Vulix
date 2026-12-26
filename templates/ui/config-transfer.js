@@ -175,10 +175,16 @@
     const byKey = new Map((env.schema.fields || []).map((f) => [f.key, f]));
     const client = env.api?.createScope?.() || (env.api?.post ? env.api : global.VulixApiClient?.createScope?.());
     const touched = new Set();
-    let alive = true;
+    // 画面を離れるたびに進める。await の後で変わっていたら、何も書き換えない。
+    let generation = 0;
     let busy = false;
+    let reviewing = false;
     let resume = null;
 
+    const watchLeave = () => {
+      const at = generation;
+      return () => at !== generation;
+    };
     const byId = (id) => doc.getElementById(id);
     const control = (key) => byId(setup.KEY_TO_ID_MAP[key] || `field_${key.replace(/\./g, '_')}`);
     const fire = (node, type) => node.dispatchEvent(new (doc.defaultView || global).Event(type, { bubbles: true }));
@@ -357,25 +363,37 @@
       alertBox.textContent = safeError(text);
       alertBox.hidden = !text;
     }
+    function setBusy(value) {
+      busy = value;
+      [autoButton, exportButton, fileInput].forEach((n) => { n.disabled = value; });
+    }
+    /** 画面を離れた。進行中の処理を打ち切り、後から届く応答では何も変えない。 */
+    function leave() {
+      generation += 1;
+      client?.cancelAll?.('Setup left');
+      if (reviewing) global.VulixConfirmDialog.closeActive();
+      if (busy) report([]);
+      setBusy(false);
+    }
     async function run(task) {
       if (busy) return;
-      busy = true;
-      [autoButton, exportButton, fileInput].forEach((n) => { n.disabled = true; });
+      const left = watchLeave();
+      setBusy(true);
       fail('');
       settingsLink.hidden = true;
       try {
         await task();
       } catch (error) {
-        if (alive) fail(`処理できませんでした: ${error?.message || error}`);
+        if (!left()) fail(`処理できませんでした: ${error?.message || error}`);
       } finally {
-        busy = false;
-        [autoButton, exportButton, fileInput].forEach((n) => { n.disabled = false; });
+        if (!left()) setBusy(false);
       }
     }
     const reason = (res) => res.data?.error || res.errorMessage;
 
     /** 一覧を見せて確定されたら入れる。戻り値は確定されたか（変える項目が無ければ true）。 */
     async function review(input, options) {
+      const left = watchLeave();
       const mode = options.mode && options.mode !== env.getMode() ? options.mode : null;
       const { changes, rejected, notes } = plan(input);
       (options.extraRejected || []).forEach((item) => rejected.push(item));
@@ -384,7 +402,7 @@
       let scopeError = '';
       if (changes.length) {
         const res = await client.post('/api/v1/scan/check', { config: candidate(changes) });
-        if (!alive) return false;
+        if (left()) return false;
         if (!res.ok || !Array.isArray(res.data?.warnings)) {
           fail(`危険な設定かを確認できないため、反映しませんでした: ${reason(res)}`);
           report(skipped);
@@ -413,6 +431,7 @@
         });
       });
       items.push(...skipped);
+      reviewing = true;
       const answer = await global.VulixConfirmDialog.confirm({
         document: doc,
         title: options.title,
@@ -421,7 +440,8 @@
         checkbox: dangerous.size && options.allowDangerous ? `危険な側への変更（${dangerous.size} 件）も反映する` : '',
         confirmLabel: '反映する',
       });
-      if (!alive) return false;
+      reviewing = false;
+      if (left()) return false;
       if (!answer) {
         report(['取り消しました。何も変えていません。']);
         return false;
@@ -500,13 +520,14 @@
 
     async function importFile(file) {
       if (file.size > MAX_FILE_BYTES) return fail('設定ファイルは 1 MB までです。');
+      const left = watchLeave();
       let data;
       try {
         data = JSON.parse(await file.text());
       } catch (_) {
-        return fail('JSON として読めないファイルです。');
+        return left() ? undefined : fail('JSON として読めないファイルです。');
       }
-      if (!alive) return undefined;
+      if (left()) return undefined;
       if (!isObject(data)) return fail('設定ファイルの中身がオブジェクトではありません。');
       if (data._meta?.kind !== KIND) return fail('Vulix の検査設定ファイルではありません（種類が違います）。');
       if (data._meta.version !== 1) return fail('この版の設定ファイルは読み込めません。');
@@ -533,8 +554,9 @@
       if (!text) return fail('設定の説明を入力してください。');
       report(['設定の案を作っています…']);
       const llm = llmSelection();
+      const left = watchLeave();
       const res = await client.post('/api/auto-config', { description: text, ...(llm ? { llm_config: llm } : {}) });
-      if (!alive) return undefined;
+      if (left()) return undefined;
       if (!res.ok || !isObject(res.data)) {
         report([]);
         settingsLink.hidden = res.status !== 400 && res.status !== 409;
@@ -603,8 +625,9 @@
 
     async function loadResume(id) {
       releaseResume();
+      const left = watchLeave();
       const res = await client.get(`/api/v1/scans/${encodeURIComponent(id)}/resume`);
-      if (!alive) return;
+      if (left()) return;
       const info = res.data;
       if (!res.ok || !info?.resumable) {
         fail(`この検査は再開できません: ${res.ok ? info?.reason : reason(res)}`);
@@ -625,7 +648,7 @@
         extraRejected,
         messages: info.config ? [] : ['元の設定は保存されていません。対象と検査項目だけを戻します。'],
       });
-      if (!accepted || !alive) return;
+      if (!accepted || left()) return;
       resume = { id, mode: info.mode, reconChosen: info.mode !== 'hybrid' };
       showResume(info);
     }
@@ -643,10 +666,7 @@
       blockReason: () => (resume && !resume.reconChosen ? 'Hybrid の偵察をやり直すかを選んでください。' : ''),
       decorate: (payload) => (resume ? { ...payload, resume_scan_id: resume.id } : payload),
       scanAccepted: releaseResume,
-      destroy() {
-        alive = false;
-        client?.cancelAll?.('Setup destroyed');
-      },
+      leave,
     };
   }
 

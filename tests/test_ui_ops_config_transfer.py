@@ -298,3 +298,99 @@ def test_transfer_controls_fit_a_narrow_screen(ui_harness):
     _dialog_text(page)
     assert page.evaluate(
         "() => { const d = document.querySelector('dialog.confirm-dialog'); return d.scrollWidth <= d.clientWidth; }")
+
+
+# 2 回目に開いた Setup は最初の通信範囲を使い回すため、離脱を専用に打ち切る必要がある。
+def _reopen_setup(page):
+    page.evaluate("() => { location.hash = '#/history'; }")
+    page.wait_for_selector("#setupSurface", state="hidden")
+    page.evaluate("() => { location.hash = '#/setup'; }")
+    page.wait_for_selector("#setupSurface", state="visible")
+
+
+def _leave_to_history(page):
+    page.evaluate("() => { location.hash = '#/history'; }")
+    page.wait_for_selector("#setupSurface", state="hidden")
+
+
+def _assert_nothing_happens_after_leaving(page, before):
+    page.wait_for_timeout(500)  # 届くはずの応答が何もしないことを見るので、待つ条件がない。
+    assert page.locator("dialog.confirm-dialog").count() == 0
+    assert page.evaluate("() => document.getElementById('setupTransferError').textContent") == ""
+    assert page.evaluate(PAYLOAD) == before
+    assert page.evaluate("() => !document.getElementById('setupAutoButton').disabled")
+
+
+def _hold(page, pattern):
+    held = []
+    page.route(pattern, lambda route: held.append(route))
+    return held
+
+
+def _answer(route, body):
+    try:
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
+    except Exception:  # 画面が打ち切った要求には応答できない。
+        pass
+
+
+def test_late_auto_config_answer_does_nothing_after_leaving(ui_harness):
+    page = _open_setup(ui_harness)
+    _reopen_setup(page)
+    held = _hold(page, "**/api/auto-config")
+    before = page.evaluate(PAYLOAD)
+    page.click("#setupAutoConfig summary")
+    page.fill("#setupAutoDescription", "浅く検査")
+    with page.expect_request("**/api/auto-config"):
+        page.click("#setupAutoButton")
+    _leave_to_history(page)
+    _answer(held[0], {"depth": 1, "max_forms": 3})
+    _assert_nothing_happens_after_leaving(page, before)
+    ui_harness.assert_no_errors(page)
+
+
+def test_late_file_read_does_nothing_after_leaving(ui_harness):
+    page = _open_setup(ui_harness)
+    _reopen_setup(page)
+    before = page.evaluate(PAYLOAD)
+    # 読み取りは打ち切れないので、離れた後に終わらせる。
+    page.evaluate("""() => {
+      const read = Blob.prototype.text;
+      Blob.prototype.text = function () {
+        return new Promise((resolve) => { window.__finishRead = () => resolve(read.call(this)); });
+      };
+    }""")
+    _import(page, _config(depth=1))
+    page.wait_for_function("() => Boolean(window.__finishRead)")
+    _leave_to_history(page)
+    page.evaluate("() => window.__finishRead()")
+    _assert_nothing_happens_after_leaving(page, before)
+    ui_harness.assert_no_errors(page)
+
+
+def test_late_resume_answer_does_nothing_after_leaving(ui_harness):
+    _seed_source(ui_harness.output_dir, "20260101_000000", config={"url": TARGET, "depth": 4})
+    page = _open_setup(ui_harness)
+    before = page.evaluate(PAYLOAD)
+    held = _hold(page, "**/api/v1/scans/*/resume")
+    _leave_to_history(page)
+    with page.expect_request("**/api/v1/scans/*/resume"):
+        page.click('[data-scan-resume="20260101_000000"]')
+    _leave_to_history(page)
+    _answer(held[0], {"resumable": True, "target": TARGET, "checks": ["xss"], "mode": "hybrid",
+                      "completed_units": 1, "config": {"depth": 4}, "needs_input": []})
+    _assert_nothing_happens_after_leaving(page, before)
+    assert page.evaluate(f"() => {INSTANCE}.getMode()") == "normal"
+    ui_harness.assert_no_errors(page)
+
+
+def test_leaving_closes_the_open_confirmation(ui_harness):
+    page = _open_setup(ui_harness)
+    before = page.evaluate(PAYLOAD)
+    _import(page, _config(depth=1))
+    _dialog_text(page)
+    # History は自分で確認を閉じるので、閉じない画面へ移る。
+    page.evaluate("() => { location.hash = '#/findings'; }")
+    page.wait_for_selector("#setupSurface", state="hidden")
+    _assert_nothing_happens_after_leaving(page, before)
+    ui_harness.assert_no_errors(page)

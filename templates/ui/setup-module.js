@@ -2539,6 +2539,7 @@
     }
 
     function cancelPendingTransfers() {
+      transfer?.leave();
       transferGeneration += 1;
       activeAbortControllers.forEach((ctrl) => {
         try { ctrl.abort(); } catch (_) {}
@@ -4706,7 +4707,6 @@
       cancelPendingTransfers: cancelPendingTransfers,
       destroy: () => {
         destroyed = true;
-        transfer?.destroy();
         cancelPendingTransfers();
         if (manualCrawlPanel) manualCrawlPanel.destroy();
       },
