@@ -4846,7 +4846,7 @@
           const manual = select.value === 'legacy';
           help.removeAttribute('role');
           if (loadFailed) { help.textContent = '接続一覧を読み込めません。保存した設定は使われません。この画面の指定を使います。サーバーと認証を確認して画面を読み直してください。'; help.setAttribute('role', 'alert'); return; }
-          help.textContent = select.value === 'saved' && !hasAssignments ? '保存・YAML の接続や役割指定がありません。LLM を使わない検査になります。' : manual ? 'この画面のプロバイダー・URL・モデル指定を使います。'
+          help.textContent = select.value === 'saved' && !hasAssignments ? '画面で保存した役割の割り当てがありません。LLM を使わない検査になります。使う接続をこの一覧から選ぶか、Settings で役割に割り当ててください。' : manual ? 'この画面のプロバイダー・URL・モデル指定を使います。'
             : '下のプロバイダー・URL・モデルの入力値と役割別の表は使いません。実効の接続・モデルは保存設定からサーバーが決定します。接続のテストとモデル一覧は Settings で確認できます。変更するには「この画面のプロバイダー指定を使う」を選んでください。';
           const table = doc.getElementById('setupLlmEffectiveTable');
           const effectiveBox = doc.getElementById('setupLlmEffectiveBox');

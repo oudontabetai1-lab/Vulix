@@ -1,10 +1,10 @@
 """Compare dashboard payloads through real HTTP serve and engine constructors."""
 import json
 import time
-import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 from tests.ui_harness import UIHarness, REPO_ROOT
 
 
@@ -35,10 +35,15 @@ def submit(page, config, capture, count):
     page.wait_for_timeout(250)
 
 
-@pytest.mark.parametrize('configured', [False, True])
+SHIPPED = yaml.safe_load((REPO_ROOT / 'config' / 'wscan.yaml').read_text(encoding='utf-8'))
+
+
+@pytest.mark.parametrize('configured', [False, True, 'shipped'])
 @pytest.mark.parametrize('environment', [False, True])
 def test_legacy_payloads_match_screen_without_assignments(tmp_path, configured, environment):
     config = {'llm': {'provider': 'none', 'openai_model': 'dummy-model', 'send_policy': 'disabled'}} if configured else None
+    if configured == 'shipped':
+        config = SHIPPED
     harness, capture = runner(tmp_path, config, {'WSCAN_LLM_SEND_POLICY': 'disabled', 'WSCAN_LLM_BASE_URL': 'http://127.0.0.1:19893'} if environment else {})
     with harness as h:
         page = h.new_page()
@@ -48,12 +53,11 @@ def test_legacy_payloads_match_screen_without_assignments(tmp_path, configured, 
         page.evaluate("async () => await document.querySelector('#cfgLlmConnection').llmReady")
         assert page.locator('#cfgLlmConnection').input_value() == 'legacy'
         page.locator('#cfgInputUrl').fill('http://127.0.0.1:19891/')
-        baseline = subprocess.check_output(['git', 'show', '546e70c4:templates/ui/setup-module.js'], cwd=REPO_ROOT, text=True)
-        page.evaluate('source => { const current = window.VulixSetupModule; (0, eval)(source); window.baselineSetup = window.VulixSetupModule; window.VulixSetupModule = current; }', baseline)
         for mode in ['normal', 'agent', 'hybrid']:
-            before = page.evaluate("mode => { document.querySelector('#cfgLlmConnection').value = 'legacy'; return baselineSetup.buildScanPayload(mode, {document}); }", mode)
+            before = page.evaluate("mode => { const node = document.querySelector('#cfgLlmConnection'); node.id = 'detached'; const payload = VulixSetupModule.buildScanPayload(mode, {document}); node.id = 'cfgLlmConnection'; return payload; }", mode)
             after = page.evaluate("mode => VulixSetupModule.buildScanPayload(mode, {document})", mode)
-            assert after == before
+            assert after == before  # 接続の選択欄が無かったときと同じ送信内容
+            assert after['llm'] == ('none' if configured is True else 'ollama')
             before['checks'] = after['checks'] = ['security_headers']
             start = len(rows(capture))
             n = 2 if mode == 'hybrid' and before.get('hybrid_llm') != 'none' else 1
@@ -155,7 +159,7 @@ def test_yaml_field_locks_and_broken_reference_are_visible(tmp_path):
 def test_start_click_waits_for_real_assignment_lookup(tmp_path):
     harness, capture = runner(tmp_path, {})
     with harness as h:
-        (h.output_dir / 'wscan_settings.json').write_text(json.dumps({'llm': {'models': {'planner':'saved-model'}}}))
+        (h.output_dir / 'wscan_settings.json').write_text(json.dumps({'llm': {'role_connections': {'planner': 'default'}}}))
         page = h.new_page()
         submitted = []
         def sent_frame(raw):
@@ -179,3 +183,34 @@ def test_start_click_waits_for_real_assignment_lookup(tmp_path):
         assert submitted, page.locator('#setupSurface').inner_text()[-2500:] + str(h.get_errors(page))
         payload = submitted[0].get('config', submitted[0])
         assert 'llm' not in payload
+
+
+@pytest.mark.parametrize('saved,initial,providers', [
+    ({'budget': {'tokens': 5000}}, 'legacy', ('ollama', 'ollama')),
+    ({'disabled_roles': ['planner']}, 'legacy', ('none', 'ollama')),
+    ({'on_llm_exhausted': 'stop'}, 'legacy', ('ollama', 'ollama')),
+    ({'models': {'planner': 'm-x'}}, 'legacy', ('ollama', 'ollama')),
+    ({'params': {'planner': {'temperature': 0.2}}}, 'legacy', ('ollama', 'ollama')),
+    ({'fallback_connections': ['default']}, 'legacy', ('ollama', 'ollama')),
+    ({'role_fallbacks': {'planner': []}}, 'legacy', ('ollama', 'ollama')),
+    ({'connections': [{'id': 'demo', 'name': 'demo', 'provider': 'openai_compatible', 'base_url': 'http://127.0.0.1:19893/v1',
+                       'model': 'saved-m1', 'enabled': True, 'auth': {'type': 'none', 'header': ''}, 'allow_private': True,
+                       'allow': ['GET /models', 'POST /chat/completions'], 'revision': 1}],
+      'role_connections': {'planner': 'demo'}}, 'saved', ('openai', 'none')),
+])
+def test_initial_choice_never_drops_the_llm_with_shipped_config(tmp_path, saved, initial, providers):
+    harness, capture = runner(tmp_path, SHIPPED)
+    with harness as h:
+        (h.output_dir / 'wscan_settings.json').write_text(json.dumps({'llm': saved}))
+        page = h.new_page()
+        page.goto(h.server_url + '/app#/setup')
+        page.locator('#cfgLlmConnection').wait_for(state='attached')
+        page.evaluate("async () => await document.querySelector('#cfgLlmConnection').llmReady")
+        assert page.locator('#cfgLlmConnection').input_value() == initial
+        page.locator('#cfgInputUrl').fill('http://127.0.0.1:19891/')
+        payload = page.evaluate("() => VulixSetupModule.buildScanPayload('normal', {document})")
+        payload['checks'] = ['security_headers']
+        submit(page, payload, capture, 1)
+        assert tuple(rows(capture)[0]['roles'][role] for role in ('planner', 'payload')) == providers
+        # 割り当てのない初期値では LLM を使う。割り当てがある場合は割り当てた役割だけが使う
+        assert rows(capture)[0]['available'] == (initial == 'legacy')

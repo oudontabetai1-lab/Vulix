@@ -30,7 +30,9 @@ def run(config_path, capture_path):
             record('scan', dict(provider=pg.provider, model=pg.config_snapshot.resolve_role('planner').model,
                                 base=pg.openai_base_url, ollama=pg.ollama_url,
                                 policy=kwargs.get('llm_send_policy'), external=kwargs.get('allow_external_llm'),
-                                allowed=kwargs.get('allowed_llm_endpoints')))
+                                allowed=kwargs.get('allowed_llm_endpoints'),
+                                available=pg.provider != 'none',
+                                roles={r: pg.config_snapshot.resolve_role(r).provider for r in ('planner', 'payload')}))
 
         async def run(self):
             if self.llm_connection:

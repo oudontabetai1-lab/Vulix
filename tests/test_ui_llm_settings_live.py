@@ -152,8 +152,15 @@ def test_additional_headers_clear_on_leave(live):
     page.wait_for_function('(node) => node.value === ""', arg=handle)
 
 
+def assign_planner(path):
+    data = json.loads(path.read_text())
+    data['llm']['role_connections'] = {'planner': 'demo'}
+    path.write_text(json.dumps(data))
+
+
 def test_setup_uses_saved_assignments_and_preserves_user_choice(live):
-    harness, page, _, _, _, _ = live
+    harness, page, _, path, _, _ = live
+    assign_planner(path)
     page.goto(harness.server_url + '/app#/setup')
     choice = page.locator('#cfgLlmConnection')
     page.get_by_role('tab', name='AI・自律探索', exact=True).click()
@@ -343,7 +350,8 @@ def test_double_infer_click_has_one_confirmation_and_one_send(live):
 
 
 def test_profile_restoration_marks_llm_override_without_change_event(live):
-    harness, page, _, _, _, _ = live
+    harness, page, _, path, _, _ = live
+    assign_planner(path)
     page.goto(harness.server_url + '/app#/setup')
     page.locator('#cfgLlmConnection').wait_for(state='attached')
     page.evaluate("async () => await document.querySelector('#cfgLlmConnection').llmReady")

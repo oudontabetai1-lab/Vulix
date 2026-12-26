@@ -406,10 +406,9 @@ def llm_settings_router(server) -> APIRouter:
                 "connections": items, "roles": roles_pub, "roles_config": roles_cfg,
                 "limits": {"budget": dict(loaded.budget), "revision": loaded.limits_revision},
                 "usable": loaded.usable, "notices": notices,
-                "has_assignments": any(bool(section.get(key)) for section in
-                    (raw_llm if isinstance(raw_llm, dict) else {}, yaml_cfg()) for key in
-                    ("connections", "role_connections", "models", "disabled_roles", "params",
-                     "fallback_connections", "role_fallbacks", "on_llm_exhausted", "budget")),
+                # 「保存した設定を使う」を初期値にするのは、役割へ接続を割り当てたときだけ。
+                # 割り当てが無いまま保存側を選ぶと全役割が LLM を使わなくなるため。
+                "has_assignments": isinstance(raw_llm, dict) and bool(raw_llm.get("role_connections")),
             })
 
     def review(conn: dict, existing: dict | None, confirm, *, copy_secret: bool = False, has_secret: bool = False):
