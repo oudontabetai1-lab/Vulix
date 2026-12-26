@@ -98,7 +98,12 @@ class FlowStep:
     @classmethod
     def from_dict(cls, d: dict) -> "FlowStep":
         action = d.get("action", "navigate")
-        timeout = _parse_timeout(d.get("timeout", 5.0))
+        timeout = d.get("timeout")
+        if timeout is None:
+            # 画面の flow は wait の時間をミリ秒の ms で送る。
+            ms = d.get("ms") if action == "wait" else None
+            timeout = float(ms) / 1000 if ms not in (None, "") else 5.0
+        timeout = _parse_timeout(timeout)
         # Playwright は click の timeout=0 を「無制限」と解釈し、欠落/非 actionable な selector で
         # スキャン全体が停止する。click の 0 は既定の有界値に置き換える（wait の 0 秒は許可）。
         if action == "click" and timeout == 0:
@@ -307,6 +312,13 @@ class FlowRunner:
             filled = await self.browser.page.evaluate(
                 """([sel, f, v]) => {
                     const find = (s) => { try { return document.querySelector(s); } catch (e) { return null; } };
+                    // 独自要素（Web Components）の入力部品は、タグ名に - があり value を持つ。
+                    const findCustom = (n) => {
+                        try {
+                            return [...document.querySelectorAll(`[name="${n}"],[id="${n}"]`)]
+                                .find(e => e.localName.includes('-') && 'value' in e) || null;
+                        } catch (e) { return null; }
+                    };
                     const setNative = (el, prop, val) => {
                         let proto = Object.getPrototypeOf(el), desc = null;
                         while (proto && !(desc = Object.getOwnPropertyDescriptor(proto, prop))) {
@@ -322,11 +334,14 @@ class FlowRunner:
                         // 再試行して既存の記録でも解決する。
                         if (!el && sel[0] === '#')
                             el = find('[id="' + sel.slice(1).replace(/"/g, '\\\\"') + '"]');
-                    } else {
-                        el = find(`[name="${f}"],[id="${f}"]`);
                     }
+                    // 欄名だけの指定。画面は対象を 1 つの欄で受け、selector と field に同じ値を入れるので、
+                    // selector として入力欄に当たらない時も欄名とみなす（meta や囲みの div に当てない）。
+                    if (!sel || (sel === f && !(el && 'value' in el)))
+                        el = find(`:is(input,textarea,select):is([name="${f}"],[id="${f}"])`) || findCustom(f);
                     if (!el) return {ok: false, ambiguous: false, sensitive: false};
-                    const sensitive = (el.type === 'password');
+                    // 独自要素は中身がパスワード欄か確かめられないので、値を表示しない。
+                    const sensitive = (el.type === 'password' || el.localName.includes('-'));
                     // 旧記録は checkbox/radio も fill(value) で保存する。value は checked を符号化
                     // しない（未チェックでも value は "on"/value属性のまま）ため、明示的な真偽トークン
                     // だけを信頼し、それ以外は checked と仮定しつつ ambiguous を返して呼び出し側で
