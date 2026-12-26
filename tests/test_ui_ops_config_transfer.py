@@ -256,7 +256,8 @@ def _seed_source(output_dir, name, *, config, status=None):
 def test_resume_from_history_restores_settings_and_marks_the_request(ui_harness):
     output = ui_harness.output_dir
     _seed_source(output, "20260101_000000", config={
-        "url": TARGET, "checks": ["xss"], "depth": 4, "auth_pass": SECRET, "hybrid_mode": True})
+        "url": TARGET, "checks": ["xss"], "depth": 4, "auth_pass": SECRET, "hybrid_mode": True,
+        "flows": [{"name": "login", "steps": [{"action": "fill", "selector": "#pin", "value": SECRET}]}]})
     _seed_source(output, "20260101_000001", config={"url": TARGET}, status="done")
     page = ui_harness.new_page()
     page.goto(f"{ui_harness.server_url}/app#/history", wait_until="domcontentloaded")
@@ -271,6 +272,8 @@ def test_resume_from_history_restores_settings_and_marks_the_request(ui_harness)
     page.wait_for_selector("#setupResumeBanner", state="visible")
     banner = page.inner_text("#setupResumeBanner")
     assert "この検査の続きから: 20260101_000000" in banner and "auth_pass" in banner
+    assert "フローの入力値は戻していません" in banner
+    assert SECRET not in page.evaluate("() => JSON.stringify(window.VulixSetupModule.buildScanPayload('normal', {document}))")
     assert page.url.endswith("#/setup")
     assert page.input_value("#cfgDepth") == "4" and page.input_value("#cfgAuthPass") == ""
 

@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 from typing import Optional
@@ -109,6 +110,19 @@ def _without_marks(value):
     return value
 
 
+def _without_fill_values(flows) -> tuple[object, bool]:
+    """flow の fill の値は欄の名前で選ばず全部空にする。戻り値は ``(flows, 落としたか)``。"""
+    flows, dropped = copy.deepcopy(flows), False
+    for flow in flows if isinstance(flows, list) else []:
+        steps = flow.get("steps") if isinstance(flow, dict) else None
+        for step in steps if isinstance(steps, list) else []:
+            if isinstance(step, dict) and str(step.get("action", "")).startswith("fill"):
+                for name in ("value", "input", "ms"):  # 画面は value が無いと ms を値に使う。
+                    if step.get(name) not in ("", None):
+                        step[name], dropped = "", True
+    return flows, dropped
+
+
 def _mask_scope(config: dict):
     """serve の検査が使うのと同じ、設定の URL の秘密を伏せる範囲。"""
     return output_masks.scope(output_masks.config_urls(
@@ -128,11 +142,15 @@ def nonsecret_config(config: dict) -> tuple[dict, list[str]]:
             if value not in ("", None, [], {}):
                 needs.append(key)
             continue
-        if _marked(value):
-            needs.append(key)
+        marked, dropped = _marked(value), False
+        if marked:
             value = _without_marks(value)
-            if value in ("", None, [], {}):
-                continue
+        if key == "flows":
+            value, dropped = _without_fill_values(value)
+        if marked or dropped:
+            needs.append(key)
+        if marked and value in ("", None, [], {}):
+            continue
         clean[key] = value
     return clean, needs
 

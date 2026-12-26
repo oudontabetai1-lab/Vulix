@@ -597,6 +597,9 @@
       if (info.needs_input?.length) {
         banner.append(make('p', `秘密などは保存していません。入力し直してください: ${info.needs_input.join(', ')}`));
       }
+      if (info.needs_input?.includes('flows')) {
+        banner.append(make('p', 'フローの入力値は戻していません。フローの欄で入力し直してください。'));
+      }
       if (info.mode === 'hybrid') {
         const group = make('fieldset');
         group.append(make('legend', 'Hybrid の偵察'));

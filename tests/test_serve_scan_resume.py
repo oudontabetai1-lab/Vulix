@@ -202,6 +202,23 @@ def test_resume_info_returns_settings_without_secrets(server):
     assert set(info["needs_input"]) == {*secrets, "proxy", "target_urls", "flows"}
 
 
+def test_resume_info_returns_no_flow_fill_values(server):
+    """欄の名前では秘密かを判断せず、fill の値は全部落として入力し直しを求める。"""
+    _srv, client, output = server
+    steps = [{"action": "navigate", "url": TARGET},
+             *({"action": "fill", "selector": s, "value": DUMMY} for s in ("#pin", "#otp", "#username")),
+             {"action": "fill", "selector": "#code", "ms": DUMMY},
+             {"action": "wait", "ms": 100}]
+    make_source(output, config={"url": TARGET, "flows": [{"name": "login", "steps": steps}]})
+    response = client.get(f"/api/v1/scans/{SOURCE}/resume", headers=AUTH)
+    assert DUMMY not in response.text
+    info = response.json()
+    assert info["needs_input"] == ["flows"]
+    returned = info["config"]["flows"][0]["steps"]
+    assert [s.get("selector") for s in returned[1:5]] == ["#pin", "#otp", "#username", "#code"]
+    assert returned[5]["ms"] == 100
+
+
 def test_history_rows_say_why_resume_is_unavailable_and_what_was_resumed(server):
     _srv, client, output = server
     make_source(output, "20260101_000001", status="done")
