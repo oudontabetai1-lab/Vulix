@@ -4743,9 +4743,10 @@ async def run_serve(args):
                 console.print(f"\n[red]Agent Error: {exc}[/red]")
                 await monitor.emit_status(f"Agent エラー: {exc}", "error")
                 args._scan_terminal_status = "failed"
+                findings = list(monitor.api_findings)  # 失敗の前に見つかった結果は残す
                 await monitor.emit("scan_complete", {
-                    "status": "failed", "total_findings": 0,
-                    "total_findings_count": 0, "findings": [],
+                    "status": "failed", "total_findings": len(findings),
+                    "total_findings_count": len(findings), "findings": findings,
                 })
             return
 
@@ -4904,11 +4905,12 @@ async def run_serve(args):
                     f"ハイブリッド設定エラーのためスキャンを中止しました: {exc}",
                     "error",
                 )
+                findings = list(monitor.api_findings)  # 失敗の前に見つかった結果は残す
                 await monitor.emit("scan_complete", {
                     "status": "failed",
-                    "total_findings": 0,
-                    "total_findings_count": 0,
-                    "findings": [],
+                    "total_findings": len(findings),
+                    "total_findings_count": len(findings),
+                    "findings": findings,
                 })
                 return
             except Exception as exc:
