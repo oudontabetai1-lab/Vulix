@@ -230,13 +230,13 @@ async def test_rate_wait_excluded_from_browser_timeouts_and_abort(server, monkey
     scanner, owner, model = make(server, conn=conn)
     await model.ainvoke(MESSAGES)
     # browser-use 本体と抽出用 wait_for を実際に通す。60 秒窓は短縮する。
-    monkeypatch.setattr(llm_budget, "WINDOW_SECONDS", .08)
+    monkeypatch.setattr(llm_budget, "WINDOW_SECONDS", .8)
     from wscan.agent_llm_budget import _budget_run
     token = _budget_run.set(True)
     try:
-        async with active_timeout(.04):
+        async with active_timeout(.4):
             result = await service.asyncio.wait_for(
-                tools.asyncio.wait_for(model.ainvoke(MESSAGES), timeout=.04), timeout=.04)
+                tools.asyncio.wait_for(model.ainvoke(MESSAGES), timeout=.4), timeout=.4)
         assert result.completion == "ok" and len(server.sent) == 2
         task = asyncio.create_task(model.ainvoke(MESSAGES))
         await asyncio.sleep(.01)

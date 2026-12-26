@@ -5189,8 +5189,9 @@ async def run_serve(args):
                 raise
             except Exception as exc:
                 args._scan_terminal_status = "failed"
+                findings = list(monitor.api_findings)  # 失敗の前に見つかった結果は残す
                 await monitor.emit("scan_complete", {
-                    "status": "failed", "findings": [], "total_findings": 0,
+                    "status": "failed", "findings": findings, "total_findings": len(findings),
                     "completion_reasons": ["scan_configuration_or_execution_failed"],
                 })
                 # ここは伏せる範囲の外なので、例外が持ち出した規則で伏せる。

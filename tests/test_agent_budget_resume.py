@@ -108,3 +108,27 @@ def test_agent_cli_invalid_budget_has_no_traceback(monitored):
     assert result.returncode != 0
     assert "Traceback" not in result.stderr + result.stdout
     assert "0 より大きい" in result.stdout
+
+
+def test_a_late_failure_keeps_the_findings_already_reported(tmp_path, monkeypatch):
+    import httpx
+    import wscan.monitor as mm
+    from tests.test_serve_request_paths_run import _run_serve_once
+    monkeypatch.setattr(mm, "OUTPUT_BASE", tmp_path)
+    seen = []
+
+    async def submit(monitor):
+        seen.append(monitor)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=monitor.app),
+                                     base_url="http://127.0.0.1") as client:
+            reply = await client.post("/api/v1/scan", json={
+                "url": "http://127.0.0.1:9", "llm": "none", "hybrid_mode": True, "checks": ["xss"]})
+        assert reply.status_code == 200
+        await monitor.emit_finding({"check_type": "xss", "url": "http://127.0.0.1:9", "field_name": "q",
+                                    "evidence": "observed", "severity": "high"})
+        monitor.scan_request_data["llm_budget_tokens"] = -1  # 受付の後で設定の解決に失敗させる
+
+    _run_serve_once(monkeypatch, submit)
+    event = [e for e in seen[0].event_history if e["type"] == "scan_complete"][-1]["data"]
+    assert event["status"] == "failed" and event["total_findings"] == len(event["findings"]) == 1
+    assert len(seen[0].api_findings) == 1
