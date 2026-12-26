@@ -733,6 +733,33 @@ def test_waits_in_child_tasks_move_the_field_gate_of_that_field_only(server, clo
     assert 59 < waited < 62 and other == 0 and 45 <= threaded < 46
 
 
+def test_scan_field_shares_its_time_budget_with_child_tasks(tmp_path):
+    from wscan import engine as engine_module
+
+    seen = []
+
+    class Waits(Scanner):
+        async def scan_injection_point(self, ip, field):
+            engine_module._FIELD_ATTACK_DEADLINE.set(time.monotonic() - 1)  # 使い切った直後
+
+            async def child():
+                self.engine._on_llm_rate_wait(45)
+
+            await asyncio.gather(child())
+            seen.append(self._field_budget_gate())
+            return []
+
+    engine = engine_for(tmp_path)
+    engine._browser = SimpleNamespace(
+        dialog_total=0, get_page_source=AsyncMock(return_value="<html></html>"),
+        network=SimpleNamespace(status_counts={}))
+    engine.scanners = {"xss": Waits(engine)}
+    engine._init_checkpoint()
+    engine.controller._active = True
+    asyncio.run(engine._scan_field(URL, 0, dict(FIELD)))
+    assert seen == [False]
+
+
 def test_a_pause_in_a_child_task_moves_the_field_gate(tmp_path):
     from wscan import engine as engine_module
 
