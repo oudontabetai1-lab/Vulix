@@ -1826,6 +1826,7 @@ def resolve_request_connection(
     environ: Mapping[str, str] | None = None,
     mode: str = "scan",
     request_source: str = "request",
+    scan_request: bool = False,
 ) -> ResolvedRequestLLM:
     """検査要求（scan/hybrid/agent）と ``/llm/test``・``/llm/models`` の共有接続解決器。
 
@@ -1862,7 +1863,11 @@ def resolve_request_connection(
             raise RequestConnectionError("指定された llm_connection は無効のため使用できません。", status=400)
 
         # 宛先・認証・許可を変える同時指定は 400（model の上書きは許す）。
-        for forbidden in ("auth", "headers", "api_key", "allow", "allow_private", "tls_verify"):
+        # Scan target transport settings never configure the selected LLM connection.
+        forbidden_keys = ("auth", "api_key", "allow", "allow_private")
+        if not scan_request:
+            forbidden_keys += ("headers", "tls_verify")
+        for forbidden in forbidden_keys:
             if restored.get(forbidden) not in (None, "", {}, []):
                 raise RequestConnectionError(f"llm_connection 指定時は {forbidden} を上書きできません。", status=400)
         prov_keys = ("provider", "llm", "hybrid_llm") if mode == "hybrid" else ("provider", "llm")

@@ -1,0 +1,181 @@
+"""Compare dashboard payloads through real HTTP serve and engine constructors."""
+import json
+import time
+import subprocess
+from pathlib import Path
+
+import pytest
+from tests.ui_harness import UIHarness, REPO_ROOT
+
+
+def runner(tmp_path, config, environ=None):
+    entry = tmp_path / 'runner'
+    entry.mkdir()
+    yaml_path = tmp_path / 'settings.yaml'
+    if config is not None:
+        yaml_path.write_text(json.dumps(config))
+    capture = tmp_path / 'captured.jsonl'
+    (entry / 'main.py').write_text(
+        f'import sys\nsys.path.insert(0, {str(REPO_ROOT)!r})\n'
+        f'import os\nos.environ.update({environ or {}!r})\nfrom tests.llm_serve_probe import run\nrun({str(yaml_path)!r}, {str(capture)!r})\n')
+    return UIHarness(repo_root=entry, seed_fixtures=False), capture
+
+
+def rows(path):
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def submit(page, config, capture, count):
+    response = page.request.post(page.url.split('/app')[0] + '/api/v1/scan', data={'config': config})
+    assert response.status == 200, response.text()
+    deadline = time.monotonic() + 12
+    while len(rows(capture)) < count and time.monotonic() < deadline:
+        page.wait_for_timeout(50)
+    assert len(rows(capture)) == count
+    page.wait_for_timeout(250)
+
+
+@pytest.mark.parametrize('configured', [False, True])
+@pytest.mark.parametrize('environment', [False, True])
+def test_legacy_payloads_match_screen_without_assignments(tmp_path, configured, environment):
+    config = {'llm': {'provider': 'none', 'openai_model': 'dummy-model', 'send_policy': 'disabled'}} if configured else None
+    harness, capture = runner(tmp_path, config, {'WSCAN_LLM_SEND_POLICY': 'disabled', 'WSCAN_LLM_BASE_URL': 'http://127.0.0.1:19893'} if environment else {})
+    with harness as h:
+        page = h.new_page()
+        page.goto(h.server_url + '/app#/setup')
+        page.locator('#cfgLlmConnection').wait_for(state='attached')
+        page.wait_for_function("() => document.querySelector('#cfgLlmConnection').llmReady !== undefined")
+        page.evaluate("async () => await document.querySelector('#cfgLlmConnection').llmReady")
+        assert page.locator('#cfgLlmConnection').input_value() == 'legacy'
+        page.locator('#cfgInputUrl').fill('http://127.0.0.1:19891/')
+        baseline = subprocess.check_output(['git', 'show', '546e70c4:templates/ui/setup-module.js'], cwd=REPO_ROOT, text=True)
+        page.evaluate('source => { const current = window.VulixSetupModule; (0, eval)(source); window.baselineSetup = window.VulixSetupModule; window.VulixSetupModule = current; }', baseline)
+        for mode in ['normal', 'agent', 'hybrid']:
+            before = page.evaluate("mode => { document.querySelector('#cfgLlmConnection').value = 'legacy'; return baselineSetup.buildScanPayload(mode, {document}); }", mode)
+            after = page.evaluate("mode => VulixSetupModule.buildScanPayload(mode, {document})", mode)
+            assert after == before
+            before['checks'] = after['checks'] = ['security_headers']
+            start = len(rows(capture))
+            n = 2 if mode == 'hybrid' and before.get('hybrid_llm') != 'none' else 1
+            submit(page, before, capture, start+n)
+            submit(page, after, capture, start+2*n)
+            captured = rows(capture)[start:]
+            assert captured[:n] == captured[n:]
+            print(json.dumps({'config':configured, 'env':environment, 'mode':mode, 'effective':captured[:n]}, ensure_ascii=False))
+
+        if not configured and not environment:
+            page.evaluate("() => { const node = document.querySelector('#cfgLlmConnection'); node.value = 'saved'; node.dispatchEvent(new Event('change')); }")
+            for mode in ['normal','agent','hybrid']:
+                payload = page.evaluate("mode => VulixSetupModule.buildScanPayload(mode, {document})", mode)
+                assert payload['llm'] == 'none'
+                if mode == 'hybrid': assert payload['hybrid_llm'] == 'none'
+            count = len(rows(capture))
+            submit(page, {'url':'http://127.0.0.1:19891/', 'checks':['security_headers']}, capture, count+1)
+            assert rows(capture)[-1]['provider'] == 'none'
+
+
+@pytest.mark.parametrize('mode', ['normal', 'agent', 'hybrid'])
+@pytest.mark.parametrize('target_tls,llm_tls', [(False, True), (True, False)])
+def test_added_connection_drives_real_inference_only_to_selected_server(tmp_path, mode, target_tls, llm_tls):
+    from tests.test_llm_saved_wiring import _mock_llm_server
+    from playwright.sync_api import expect
+    from tests.test_ui_llm_settings_live import tab
+    with _mock_llm_server() as (url, hits, _), _mock_llm_server() as (target_url, other_hits, _):
+        harness, capture = runner(tmp_path, {})
+        with harness as h:
+            page = h.new_page()
+            page.goto(h.server_url + '/app#/settings')
+            card = page.locator('#llmSettingsCard')
+            card.get_by_role('button', name='接続を追加', exact=True).click()
+            form = card.locator('.llm-connection-editor')
+            for label, value in [('ID', 'demo'), ('名前', 'Local demo'), ('宛先 URL', url), ('モデル', 'saved-m1')]:
+                form.get_by_label(label, exact=True).fill(value)
+            form.get_by_label('プライベート宛先を許可', exact=True).check()
+            form.get_by_label('TLS 証明書を検証', exact=True).set_checked(llm_tls)
+            form.get_by_role('button', name='保存', exact=True).click()
+            page.get_by_role('button', name='続ける', exact=True).click()
+            expect(form).to_have_count(0)
+            row = card.locator('article').filter(has_text='Local demo')
+            row.get_by_role('button', name='接続テスト', exact=True).click()
+            expect(card.locator('.ui-status').first).to_contain_text('接続テスト 完了')
+            row.get_by_role('button', name='モデル一覧', exact=True).click()
+            box = card.locator('.llm-model-result')
+            expect(box).to_be_visible()
+            box.get_by_role('button', name='接続のモデルを保存', exact=True).click()
+            expect(card.locator('.ui-status').first).to_have_text('LLM 設定を読み込みました')
+            tab(card, 'モデルと役割')
+            card.get_by_label('計画 の接続', exact=True).select_option('demo')
+            with page.expect_response(lambda r: r.url.endswith('/roles') and r.request.method == 'POST' and not r.request.post_data_json.get('check')):
+                card.get_by_role('button', name='役割を保存', exact=True).click()
+            expect(card.locator('.ui-status').first).to_have_text('LLM 設定を読み込みました')
+            tab(card, '上限と切り替え')
+            card.get_by_label('検査全体の token 上限（空欄で上限なし）', exact=True).fill('10000')
+            with page.expect_response(lambda r: r.url.endswith('/limits') and r.request.method == 'POST' and not r.request.post_data_json.get('check')):
+                card.get_by_role('button', name='上限を保存', exact=True).click()
+            expect(card.locator('.ui-status').first).to_have_text('LLM 設定を読み込みました')
+            page.goto(h.server_url + '/app#/setup')
+            page.locator('#cfgLlmConnection').wait_for(state='attached')
+            page.evaluate("async () => await document.querySelector('#cfgLlmConnection').llmReady")
+            page.evaluate("() => { document.querySelector('#cfgLlmConnection').value = 'demo'; document.querySelector('#cfgInputUrl').value = 'http://127.0.0.1:19891/'; }")
+            payload = page.evaluate("mode => VulixSetupModule.buildScanPayload(mode, {document})", mode)
+            payload['checks'] = ['security_headers']
+            payload['url'] = target_url + '/target'
+            payload['headers'] = {'X-Target-Only': 'dummy-target-header'}
+            payload['tls_verify'] = target_tls
+            submit(page, payload, capture, {'normal':3, 'agent':1, 'hybrid':4}[mode])
+            if mode != 'agent':
+                assert rows(capture)[-1] == {'kind': 'inference', 'received': True}
+                assert any(hit['path'].endswith('/chat/completions') for hit in hits)
+                assert {'kind':'transport', 'target_tls':target_tls, 'llm_tls':llm_tls} in rows(capture)
+            assert other_hits[-1]['headers']['x-target-only'] == 'dummy-target-header'
+            assert all('x-target-only' not in hit['headers'] for hit in hits)
+            saved = json.loads((h.output_dir / 'wscan_settings.json').read_text())['llm']
+            assert saved['role_connections']['planner'] == 'demo'
+            assert saved['budget']['tokens'] == 10000
+
+
+def test_yaml_field_locks_and_broken_reference_are_visible(tmp_path):
+    from playwright.sync_api import expect
+    harness, _ = runner(tmp_path, {'llm': {'models': {'planner':'yaml-model'},
+        'params': {'planner': {'temperature':0.4, 'max_output':128}}}})
+    with harness as h:
+        (h.output_dir / 'wscan_settings.json').write_text(json.dumps({'llm': {
+            'role_connections': {'report':'missing'}, 'models': {}, 'roles_revision':1}}))
+        page = h.new_page()
+        page.goto(h.server_url + '/app#/settings')
+        card = page.locator('#llmSettingsCard')
+        card.get_by_role('tab', name='モデルと役割').click()
+        expect(card.get_by_label('計画 のモデル', exact=True)).to_be_disabled()
+        expect(card.get_by_label('計画 の temperature', exact=True)).to_be_disabled()
+        expect(card.get_by_label('計画 の最大出力', exact=True)).to_be_disabled()
+        expect(card.get_by_text('実効モデル: yaml-model (設定ファイル)', exact=True)).to_be_visible()
+        expect(card.get_by_text('参照エラー:', exact=False)).to_be_visible()
+
+
+def test_start_click_waits_for_real_assignment_lookup(tmp_path):
+    harness, capture = runner(tmp_path, {})
+    with harness as h:
+        (h.output_dir / 'wscan_settings.json').write_text(json.dumps({'llm': {'models': {'planner':'saved-model'}}}))
+        page = h.new_page()
+        submitted = []
+        def sent_frame(raw):
+            try:
+                message = json.loads(raw)
+            except (TypeError, ValueError):
+                return
+            if message.get('action') == 'start_scan': submitted.append(message)
+        page.on('websocket', lambda websocket: websocket.on('framesent', sent_frame))
+        page.on('request', lambda request: submitted.append(request.post_data_json) if request.method == 'POST' and request.url.endswith('/api/v1/scan') else None)
+        def delayed(route):
+            response = route.fetch()
+            page.evaluate("() => { document.querySelector('#cfgInputUrl').value = 'http://127.0.0.1:19891/'; document.querySelector('#setupStartScanBtn').click(); }")
+            assert not submitted
+            route.fulfill(response=response)
+        page.route('**/api/v1/settings/llm', delayed)
+        page.goto(h.server_url + '/app#/setup')
+        deadline = time.monotonic() + 10
+        while not submitted and time.monotonic() < deadline:
+            page.wait_for_timeout(50)
+        assert submitted, page.locator('#setupSurface').inner_text()[-2500:] + str(h.get_errors(page))
+        payload = submitted[0].get('config', submitted[0])
+        assert 'llm' not in payload

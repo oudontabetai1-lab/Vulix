@@ -1465,3 +1465,5 @@
 .llm-connection-row h4, .llm-connection-row p { margin: 0; }
 .llm-connection-row > p { font-size: 0.85rem; color: var(--text-muted); }
 .llm-settings-panel [role="tabpanel"][hidden] { display: none; }
+
+.setup-llm-effective-box[hidden], #setupLlmProbeBox[hidden] { display: none; }

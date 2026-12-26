@@ -577,3 +577,5 @@ Vulix の UI は、当初 `templates/dashboard.html` という単一の大規模
    - 使わなかった項目名と直し方は、`/api/v1/scan/check` の `notices`、REST の `warnings`、`scan_warnings`、`/api/v1/scan/status` の `withheld_secrets`、コンソール、`wave_errors`（通常・Agent・Hybrid の両段階）に出します。
 7. **危険な設定の確認 (`wscan/settings_schema.py` `RISKY` / `missing_confirmations`)**:
    画面は `/api/v1/scan/check`（保存は `check: true`）で確認事項を受け取り、取り消しなら送りません。REST・WebSocket・保存 API は受け付けて警告します。新しい危険な項目は `RISKY` に判定を 1 行足します。
+
+Scan Setup の接続選択は専用 API の `has_assignments` で初期化し、開始はその取得完了を待ちます。復元と利用者の変更は画面指定へ切り替える共通処理を呼び、復元した接続 ID は最後に反映します。`resolve_request_connection` は既定で接続上書きを拒否し、検査開始の呼び出しだけが `scan_request=True` で対象用の `headers` と `tls_verify` を別扱いにします。probe 側はこの引数を渡しません。

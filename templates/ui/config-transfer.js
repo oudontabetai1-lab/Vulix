@@ -239,7 +239,7 @@
       if (['llm', 'role_models', 'agent_model', 'hybrid_llm', 'hybrid_model', 'openai_base_url', 'ollama_url',
         'llm_send_policy', 'allow_external_llm', 'allowed_llm_endpoints'].includes(key)) {
         const connection = byId('cfgLlmConnection');
-        if (connection) connection.value = 'legacy';
+        if (connection) { if (connection.useScreen) connection.useScreen(); else connection.value = 'legacy'; }
       }
     }
 
@@ -316,6 +316,12 @@
         config[key] = shape(key, effective(key));
       });
       changes.filter((c) => !SECRET_KEYS.has(c.key)).forEach((c) => { config[requestName(c.key)] = shape(c.key, c.to); });
+      const connection = config.llm_connection;
+      if (connection && connection !== 'legacy' && connection !== 'saved') {
+        Object.keys(LLM_FIELDS).concat(['role_models', 'agent_model', 'hybrid_llm', 'hybrid_model',
+          'agent_ollama_url', 'hybrid_ollama_url', 'llm_send_policy', 'allow_external_llm', 'allowed_llm_endpoints'])
+          .forEach((key) => delete config[key]);
+      } else delete config.llm_connection;
       return config;
     }
 

@@ -787,7 +787,7 @@ def test_llm_settings_and_scan_connection_selection(e2e_harness: UIHarness):
         "tls_verify": True, "allow_private": False,
         "price": {"input": 0, "output": 0}, "cache": {"status": "ok", "checked_at": "2026-12-26T00:00:00Z", "latency_ms": 12, "model_count": 1},
     }
-    llm_data = {"connections": [demo], "roles": [{"role": "planner", "connection_id": "demo-local", "model": "demo-model", "source": "saved"}],
+    llm_data = {"has_assignments": True, "connections": [demo], "roles": [{"role": "planner", "connection_id": "demo-local", "model": "demo-model", "source": "saved"}],
                 "roles_config": {"revision": 1, "fallback_connections": []}, "limits": {"revision": 0, "budget": {}}, "notices": []}
     page.route("**/api/v1/settings/llm**", lambda route: route.fulfill(status=200, content_type="application/json", body=json.dumps(llm_data)))
     try:

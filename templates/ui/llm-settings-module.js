@@ -17,7 +17,7 @@
     ollama: ['GET /api/tags', 'POST /api/generate', 'POST /api/chat', 'POST /api/show'],
     claude: ['POST /v1/messages', 'GET /v1/models'], gemini: ['POST /v1beta/models/{model}:generateContent'],
   };
-  const TEXT = { connected: '接続可能', no_models: 'モデルなし', timeout: '時間切れ', http_error: 'HTTP エラー', network_error: '通信エラー', env: '環境変数', yaml: '設定ファイル', config: '設定ファイル', saved: '画面で保存',
+  const TEXT = { forbidden: '操作が許可されていません', stale: '再確認が必要',  connected: '接続可能', no_models: 'モデルなし', timeout: '時間切れ', http_error: 'HTTP エラー', network_error: '通信エラー', env: '環境変数', yaml: '設定ファイル', config: '設定ファイル', saved: '画面で保存',
     default: '内蔵', 'built-in': '内蔵', legacy: '従来の指定', role: '役割の指定',
     unknown: '未確認', available: '利用可能', ok: '成功', ready: '利用可能', success: '成功',
     auth_error: '認証エラー', unreachable: '接続できません', empty: 'モデルなし',
@@ -172,7 +172,7 @@
           CAPABILITIES.forEach(([key, label]) => {
             const cap = caps?.[key] || {};
             const state = cap.state === 'supported' ? '対応' : cap.state === 'unsupported' ? '非対応' : '未確認';
-            capDetails.appendChild(element(doc, 'p', `${label}: ${state}${cap.value == null ? '' : ` (${cap.value})`} · 根拠 ${words(cap.source, '未記録')} · ${cap.checked_at || '日時なし'}`));
+            capDetails.appendChild(element(doc, 'p', `${label}: ${state}${cap.value == null ? '' : ` (${cap.value})`} · 根拠 ${words(cap.source, '未記録')} · ${cap.updated_at || '日時なし'}`));
           });
         });
         row.appendChild(capDetails);
@@ -180,7 +180,8 @@
         if (c.unused_reason) row.appendChild(element(doc, 'p', c.unused_reason, 'ui-note'));
         if (c.readonly) row.appendChild(element(doc, 'p', `読み取り専用: ${c.source === 'env' ? '環境変数で管理されています' : '設定ファイル（YAML）で管理されています'}`, 'ui-note'));
         const actions = element(doc, 'div', null, 'ui-actions');
-        const run = (label, fn) => { const b = element(doc, 'button', label, 'history-btn'); b.type = 'button'; b.addEventListener('click', fn); actions.appendChild(b); return b; };
+        const destructiveActions = element(doc, 'div', null, 'ui-actions llm-destructive-actions');
+        const run = (label, fn) => { const b = element(doc, 'button', label, 'history-btn'); b.type = 'button'; b.addEventListener('click', fn); (label.includes('削除') ? destructiveActions : actions).appendChild(b); return b; };
         if (!c.unreadable) {
           run('接続テスト', (ev) => action(c, 'test', ev.currentTarget));
           run('モデル一覧', (ev) => action(c, 'models', ev.currentTarget));
@@ -191,7 +192,7 @@
           run('秘密を削除', (ev) => secretDelete(c, ev.currentTarget));
           run('削除', (ev) => deleteConnection(c, ev.currentTarget));
         } else if (c.unreadable) run('読めない接続を削除', (ev) => cleanupUnreadable(c, ev.currentTarget));
-        row.appendChild(actions); list.appendChild(row);
+        row.appendChild(actions); if (destructiveActions.childElementCount) row.appendChild(destructiveActions); list.appendChild(row);
       });
       filter.addEventListener('input', () => {
         const needle = filter.value.trim().toLocaleLowerCase();
@@ -260,9 +261,11 @@
     }
     async function action(c, kind, button) {
       const g = generation; if (button.disabled || busy) return;
-      if (kind === 'infer' && await confirmWarnings([], button, true, ['固定文を送信します。利用量と費用が発生します。']) === null) return;
-      if (!alive(g)) return; button.disabled = true; setStatus(`${words(kind)} 実行中…`);
+      button.disabled = true;
       try {
+        if (kind === 'infer' && await confirmWarnings([], button, true, ['固定文を送信します。利用量と費用が発生します。']) === null) return;
+        if (!alive(g)) return;
+        setStatus(`${words(kind)} 実行中…`);
         const res = await request('POST', `/connections/${encodeURIComponent(c.id)}/${kind}`, kind === 'infer' ? { model: c.model, capabilities: [] } : {});
         if (!alive(g)) return;
         if ((!res.ok || res.data?.ok === false) && kind !== 'models') {
@@ -285,7 +288,7 @@
             const wrap = element(doc, 'div', null, 'llm-capability-row'); wrap.appendChild(element(doc, 'span', label));
             entries[key] = { state: selectField(doc, wrap, '判定', old?.state || 'unknown', numeric ? [['unknown','未確認'],['supported','対応']] : [['unknown','未確認'],['supported','対応'],['unsupported','非対応']]) };
             if (numeric) entries[key].value = field(doc, wrap, 'token 数', old?.value ?? '', 'number', { min: 1, step: 1 });
-            wrap.appendChild(element(doc, 'span', `根拠: ${words(old?.source, '未記録')} · 日時: ${old?.checked_at || '—'}`, 'ui-note'));
+            wrap.appendChild(element(doc, 'span', `根拠: ${words(old?.source, '未記録')} · 日時: ${old?.updated_at || '—'}`, 'ui-note'));
             caps.appendChild(wrap);
           });
           const saveCaps = element(doc, 'button', '能力を保存', 'history-btn'); saveCaps.type = 'button'; saveCaps.addEventListener('click', async () => {

@@ -49,7 +49,11 @@ def _mock_llm_server():
             with lock:
                 hits.append({"method": method, "path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}, "body": raw})
                 if fail_once["left"] > 0:
-                    fail_once["left"] -= 1; self.send_response(503); self.end_headers(); return
+                    fail_once["left"] -= 1
+                    if fail_once.get("delay"):
+                        import time
+                        time.sleep(fail_once["delay"])
+                    self.send_response(fail_once.get("status", 503)); self.end_headers(); return
             if self.path.startswith("/redir/"):
                 self.send_response(307); self.send_header("Location", f"http://127.0.0.1:{srv.server_address[1]}/redirected-target"); self.end_headers(); return
             if self.path.endswith("/api/generate"):
