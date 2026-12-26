@@ -67,11 +67,19 @@
     return /(^|[\s,]|\/\/)[^\s,/?#]*:[^\s,/?#]*@/.test(text) ? null : text;
   }
 
-  // flow の入力値は、秘密でないと分かる欄だけ残す。欄の種類は selector からは確かめられないため。
+  // flow の入力値は、欄の名前が秘密になり得ない語だけでできている時に限り残す。欄の種類は selector
+  // からは確かめられないので、要素 1 個を直接指す形（#id、[name=x]、input[name=x]）か素の欄名に限る。
+  const PLAIN_WORDS = new Set(['user', 'username', 'email', 'mail', 'login', 'name', 'search', 'query', 'q']);
+  const DIRECT_FIELD = /^(?:#([\w.-]+)|(?:input)?\[name=(["']?)([\w.-]+)\2\]|([a-z_][\w.-]*))$/i;
+  const WORD_BREAK = /[_.\-\d]+|(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/;
+
   function plainInput(step) {
-    const name = `${step.selector || ''} ${step.field || ''}`.replace(/\b(input|textarea|select)\b|\bname\s*[*^$]?=/gi, ' ');
-    return /user|mail|name|search|query|keyword|title|comment|message|address|zip|phone|qty|quantity|amount|date/i.test(name)
-      && !/pass|pwd|pw\b|secret|token|cred|auth|otp|pin|key|card|cvv|ssn|code/i.test(name);
+    const targets = [step.selector, step.field].filter(Boolean);
+    return targets.length > 0 && targets.every((target) => {
+      const match = DIRECT_FIELD.exec(String(target).trim());
+      const words = match ? (match[1] || match[3] || match[4]).split(WORD_BREAK).filter(Boolean) : [];
+      return words.length > 0 && words.every((word) => PLAIN_WORDS.has(word.toLowerCase()));
+    });
   }
 
   const shownUrl = (line) => (/:\/\/|@|[?#]/.test(line) ? (global.VulixSummaryReader?.redactDisplayUrl(line) || '') : line);
@@ -642,5 +650,5 @@
     };
   }
 
-  global.VulixConfigTransfer = Object.freeze({ create });
+  global.VulixConfigTransfer = Object.freeze({ create, plainInput });
 })(typeof window !== 'undefined' ? window : globalThis);
