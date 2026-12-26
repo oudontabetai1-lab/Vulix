@@ -151,6 +151,32 @@ def test_import_reads_old_screen_toggles_that_are_plain_settings_here(ui_harness
     ui_harness.assert_no_errors(page)
 
 
+def test_focus_returns_after_the_confirmation_closes(ui_harness):
+    _seed_source(ui_harness.output_dir, "20260101_000000", config={"url": TARGET, "depth": 4})
+    page = _open_setup(ui_harness)
+    focused = "id => document.activeElement && document.activeElement.id === id"
+
+    page.route("**/api/auto-config", lambda route: _answer(route, {"depth": 1}))
+    page.click("#setupAutoConfig summary")
+    page.fill("#setupAutoDescription", "浅く検査")
+    page.click("#setupAutoButton")
+    _dialog_text(page)
+    page.click('dialog.confirm-dialog [data-confirm-action="cancel"]')
+    page.wait_for_function(focused, arg="setupAutoButton", timeout=5000)
+
+    _import(page, _config(depth=5))
+    _dialog_text(page)
+    _confirm(page)
+    page.wait_for_function(focused, arg="setupImportFile", timeout=5000)
+
+    _leave_to_history(page)
+    page.click('[data-scan-resume="20260101_000000"]')
+    _dialog_text(page)
+    _confirm(page)
+    page.wait_for_function(focused, arg="setupResumeBanner", timeout=5000)
+    ui_harness.assert_no_errors(page)
+
+
 def test_import_rejects_files_that_are_not_scan_settings(ui_harness):
     page = _open_setup(ui_harness)
     before = page.evaluate(PAYLOAD)

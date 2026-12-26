@@ -326,7 +326,7 @@
     const description = make('textarea');
     description.id = 'setupAutoDescription';
     description.rows = 3;
-    const autoButton = button('設定の案を作る', 'setupAutoButton', () => run(autoConfig));
+    const autoButton = button('設定の案を作る', 'setupAutoButton', () => run(autoConfig, () => autoButton));
     const settingsLink = make('a', 'Settings で LLM を設定する', 'setup-transfer-link');
     settingsLink.href = '#/settings';
     settingsLink.hidden = true;
@@ -341,7 +341,7 @@
     fileInput.addEventListener('change', () => {
       const file = fileInput.files?.[0];
       fileInput.value = '';
-      if (file) run(() => importFile(file));
+      if (file) run(() => importFile(file), () => fileInput);
     });
     const fileLabel = make('label', '設定を読み込む');
     fileLabel.htmlFor = fileInput.id;
@@ -350,10 +350,12 @@
     const banner = make('div', '', 'setup-resume-banner');
     banner.id = 'setupResumeBanner';
     banner.hidden = true;
+    banner.tabIndex = -1;
 
     const status = make('div', '', 'setup-transfer-status');
     status.id = 'setupTransferStatus';
     status.setAttribute('role', 'status');
+    status.tabIndex = -1;
     const alertBox = make('div', '', 'setup-start-error');
     alertBox.id = 'setupTransferError';
     alertBox.setAttribute('role', 'alert');
@@ -379,7 +381,7 @@
       if (busy) report([]);
       setBusy(false);
     }
-    async function run(task) {
+    async function run(task, origin) {
       if (busy) return;
       const left = watchLeave();
       setBusy(true);
@@ -390,7 +392,11 @@
       } catch (error) {
         if (!left()) fail(`処理できませんでした: ${error?.message || error}`);
       } finally {
-        if (!left()) setBusy(false);
+        if (!left()) {
+          setBusy(false);
+          // 起点を無効にした間にフォーカスが body へ落ちる。他へ移っていたら奪わない。
+          if (!doc.activeElement || doc.activeElement === doc.body) origin().focus();
+        }
       }
     }
     const reason = (res) => res.data?.error || res.errorMessage;
@@ -669,7 +675,7 @@
       element,
       plan,
       startResume: (id) => (busy ? fail('別の処理中のため再開を始めていません。終わってから、もう一度「再開」を押してください。')
-        : run(() => loadResume(id))),
+        : run(() => loadResume(id), () => (banner.hidden ? status : banner))),
       /** 開始できない理由（無ければ空）。 */
       blockReason: () => (resume && !resume.reconChosen ? 'Hybrid の偵察をやり直すかを選んでください。' : ''),
       decorate: (payload) => (resume ? { ...payload, resume_scan_id: resume.id } : payload),
