@@ -613,6 +613,10 @@ class MonitorServer:
         self.api_progress: dict = {"current": 0, "total": 0, "percent": 0}
         self.eta_estimator: EtaEstimator = EtaEstimator()
         self.manual_crawl_session = None
+        from wscan.manual_crawl import RemoteBrowserWatchdog
+        self._manual_crawl_watchdog = RemoteBrowserWatchdog(
+            on_auto_stop=self._on_remote_browser_auto_stop,
+        )
         # 出力(output/)の保持ポリシー。0 = 無制限(既定・後方互換)。
         #   retention_days       … 経過日数を超えたスキャンを自動削除
         #   retention_max_scans  … 直近この件数のみ残し超過分を自動削除
@@ -755,6 +759,10 @@ class MonitorServer:
 
     def _manual_status(self) -> dict:
         return apply_url_masks(self.manual_crawl_session.status(), self._manual_crawl_masks)
+
+    async def _on_remote_browser_auto_stop(self, session, _reason: str, _message: str) -> None:
+        if self.manual_crawl_session is session:
+            await self.emit("manual_crawl_status", self._manual_status())
 
     def _scope_error(self, url: str, shown: str = "") -> Optional[str]:
         """対象URLが許可スコープ外なら理由文字列、許可内なら None。"""
@@ -1116,6 +1124,7 @@ class MonitorServer:
                 return
             await ws.accept()
             self.clients.add(ws)
+            self._manual_crawl_watchdog.on_clients_changed(len(self.clients))
             queue = asyncio.Queue(maxsize=self._ws_queue_limit)
             self._ws_sync_buffers[ws] = queue
             raw_since = ws.query_params.get("since_seq")
@@ -1197,6 +1206,7 @@ class MonitorServer:
             finally:
                 self._ws_sync_buffers.pop(ws, None)
                 self.clients.discard(ws)
+                self._manual_crawl_watchdog.on_clients_changed(len(self.clients))
                 if not writer_task.done():
                     while queue.full():
                         try:
@@ -2735,9 +2745,15 @@ class MonitorServer:
                     ),
                 )
                 status = apply_url_masks(status, self._manual_crawl_masks)
+                self._manual_crawl_watchdog.on_start(
+                    self.manual_crawl_session, client_count=len(self.clients)
+                )
                 await self.emit("manual_crawl_status", status)
                 return JSONResponse(status)
             except Exception as exc:
+                # 応答を待たずに離れた画面にも、始まらなかったことを届ける。
+                if self.manual_crawl_session:
+                    await self.emit("manual_crawl_status", self._manual_status())
                 return JSONResponse(
                     {"error": apply_url_masks(str(exc), restored_url_masks(body, resolved))},
                     status_code=500,
@@ -2756,6 +2772,7 @@ class MonitorServer:
             except Exception:
                 return JSONResponse({"error": "画面内の入力欄を指定してください"}, status_code=400)
             try:
+                self._manual_crawl_watchdog.on_activity(self.manual_crawl_session)
                 result = await self.manual_crawl_session.select_mfa_field(nx, ny)
                 return JSONResponse(result)
             except ValueError as exc:
@@ -2782,6 +2799,7 @@ class MonitorServer:
                     {"error": "先に OTP 欄を指定するか selector を送信してください"},
                     status_code=400,
                 )
+            self._manual_crawl_watchdog.on_activity(self.manual_crawl_session)
             result = await self.manual_crawl_session.fill_totp(selector)
             if not result.get("ok"):
                 return JSONResponse(result, status_code=400)
@@ -2793,11 +2811,15 @@ class MonitorServer:
             if not self.manual_crawl_session:
                 return JSONResponse({"error": "manual crawl is not running"}, status_code=404)
             try:
-                await self.manual_crawl_session.stop()
+                await self._manual_crawl_watchdog.stop_session(
+                    self.manual_crawl_session, reason="manual"
+                )
                 status = self._manual_status()
                 await self.emit("manual_crawl_status", status)
                 return JSONResponse(status)
             except Exception as exc:
+                # 保存に失敗しても停止はしている。他の画面にも今の状態を届ける。
+                await self.emit("manual_crawl_status", self._manual_status())
                 return JSONResponse({"error": str(exc)}, status_code=500)
 
         @app.get("/api/v1/manual-crawl/status")
@@ -4995,7 +5017,11 @@ class MonitorServer:
             # 入力の検証・正規化はセッション側（coerce_input_event）に委譲する。
             session = self.manual_crawl_session
             if session is not None and getattr(session, "streaming", False):
+                from wscan.manual_crawl import coerce_input_event
                 ev = msg.get("event") or {}
+                # refresh は画面の自動要求なので、無操作の時間は延ばさない。
+                if (coerce_input_event(ev) or {}).get("type") not in (None, "refresh"):
+                    self._manual_crawl_watchdog.on_activity(session)
                 try:
                     asyncio.get_running_loop().create_task(session.input_event(ev))
                 except RuntimeError:
@@ -5734,6 +5760,7 @@ class MonitorServer:
             self._ws_dropped += queue.qsize() + 1
             self._ws_slow_disconnects += 1
             self.clients.discard(client)
+            self._manual_crawl_watchdog.on_clients_changed(len(self.clients))
             while not queue.empty():
                 queue.get_nowait()
             queue.put_nowait(None)
@@ -5751,6 +5778,7 @@ class MonitorServer:
                 await asyncio.wait_for(client.send_text(payload), self._ws_send_timeout)
             except Exception:
                 self.clients.discard(client)
+                self._manual_crawl_watchdog.on_clients_changed(len(self.clients))
 
     @staticmethod
     def _capability_schema_version() -> str:
@@ -5763,7 +5791,9 @@ class MonitorServer:
         スクリーンキャストのフレームのように毎秒大量に流れるイベントは
         ``event_history`` に積まず、不要なメモリ増加を防ぐ。
         """
-        event = {"type": event_type, "timestamp": time.time(), "data": data or {}}
+        # backend_version が無いと画面側は接続が古いと判定し、以後の全イベントを捨てる。
+        event = {"type": event_type, "timestamp": time.time(), "data": data or {},
+                 "backend_version": self._capability_schema_version()}
         payload = json.dumps(event)
         await self._publish_ws(payload)
 

@@ -147,6 +147,8 @@
     if (!_isRecord(event) || typeof event.type !== 'string' || !event.type) {
       return { valid: false, durable: cursorDeclared, reason: 'invalid_envelope' };
     }
+    // keep-alive の ping は data も版も持たない。届いたこと自体は受信時刻に数えている。
+    if (event.type === 'ping') return { valid: true, durable: false, known: true };
     if (!_isRecord(event.data)) {
       return { valid: false, durable: cursorDeclared, reason: 'invalid_data' };
     }
@@ -161,7 +163,9 @@
     }
     const hasCursorPart = ['server_id', 'run_id', 'sequence'].some((key) => event[key] !== undefined);
     const durable = hasCursorPart;
-    if (options.requireDurable && event.type !== 'ping' && event.type !== 'manual_crawl_frame' && !durable) {
+    // /ws の開始拒否はその接続だけへの通知で、カーソルを持たない。
+    const rejection = event.type === 'status' && event.data.state === 'warning';
+    if (options.requireDurable && !rejection && event.type !== 'manual_crawl_frame' && !durable) {
       return { valid: false, durable: true, reason: 'missing_cursor' };
     }
     if (durable && (typeof event.server_id !== 'string' || !event.server_id ||

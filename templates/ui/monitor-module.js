@@ -107,7 +107,7 @@
       }
       global[call[1]](...args);
       if (['openManualCrawlFromReview', 'openManualCrawlAfterScan'].includes(call[1])) {
-        host.ownerDocument.defaultView.location.hash = '/setup';
+        host.ownerDocument.defaultView.location.hash = '/setup?focus=manual-crawl';
       }
     }
 

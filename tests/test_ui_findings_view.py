@@ -619,7 +619,7 @@ class FindingsModulePureFunctionsTests(unittest.TestCase):
           createTextNode: (t) => ({{ textContent: t }}),
           documentElement: {{ lang: 'ja' }},
         }};
-        global.window = {{ location: {{ hash: '' }}, history: {{ replaceState: (s, t, h) => {{ global.window.location.hash = h; }} }} }};
+        global.window = {{ location: {{ hash: '#/findings' }}, history: {{ replaceState: (s, t, h) => {{ global.window.location.hash = h; }} }} }};
         global.location = global.window.location;
         global.history = global.window.history;
 

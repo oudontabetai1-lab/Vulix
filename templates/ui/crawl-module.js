@@ -1595,9 +1595,7 @@
           kind: currentKindFilter !== 'all' ? currentKindFilter : undefined,
           search: searchQuery || undefined,
         });
-        if (window.location.hash !== nextHash) {
-          window.history.replaceState(null, '', nextHash);
-        }
+        (window.VulixAppShell || require('./app-shell.js')).replaceRouteHash(window, nextHash);
       }
 
       // Close button
@@ -2175,6 +2173,9 @@
     });
 
     scanSelect.addEventListener('change', () => {
+      // 別の画面へ移った直後なら、URL を書き戻さない。
+      if (typeof window !== 'undefined' && window.location
+          && !(window.VulixAppShell || require('./app-shell.js')).isSameRoute(window, '#/crawl')) return;
       ++graphRequest; dualData = null;
       const selectedId = scanSelect.value;
       initialScanId = selectedId || null;

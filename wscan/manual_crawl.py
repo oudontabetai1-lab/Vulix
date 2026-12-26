@@ -283,6 +283,7 @@ def coerce_input_event(ev: dict) -> dict | None:
     - ``text``             … ``text``（長さ制限）。
     - ``key``              … ``key``（白リスト）。
     - ``navigate``         … ``url``（http(s) のみ）。
+    - ``refresh``          … 今の画面を送り直す（利用者の操作ではない）。
     """
     if not isinstance(ev, dict):
         return None
@@ -315,12 +316,215 @@ def coerce_input_event(ev: dict) -> dict | None:
         if not url.startswith(("http://", "https://")):
             return None
         return {"type": "navigate", "url": url}
+    if etype == "refresh":
+        return {"type": "refresh"}
     return None
 
 
 def scale_point(nx: float, ny: float, width: int, height: int) -> tuple[float, float]:
     """正規化座標（0..1）をビューポート実座標へ変換する（純粋関数）。"""
     return (_clamp01(nx) * width, _clamp01(ny) * height)
+
+
+# ── 遠隔ブラウザの放置自動停止（純粋判定＋監視タイマー） ─────────────────────
+REMOTE_DISCONNECT_GRACE_SECONDS = 30.0
+REMOTE_IDLE_TIMEOUT_SECONDS = 900.0
+AUTO_STOP_REASON_MESSAGES: dict[str, str] = {
+    "ws_disconnected": (
+        "すべての接続が切れて30秒経過したため、遠隔ブラウザを自動停止し記録を保存しました。"
+    ),
+    "idle_timeout": (
+        "最後の操作から15分経過したため、遠隔ブラウザを自動停止し記録を保存しました。"
+    ),
+}
+
+
+AUTO_STOP_SAVE_FAILED_MESSAGE = "遠隔ブラウザを自動停止しましたが、記録の保存に失敗しました。"
+
+
+def evaluate_remote_auto_stop(
+    *,
+    running: bool,
+    streaming: bool,
+    now: float,
+    last_activity_at: float,
+    disconnected_at: float | None,
+    disconnect_grace: float = REMOTE_DISCONNECT_GRACE_SECONDS,
+    idle_timeout: float = REMOTE_IDLE_TIMEOUT_SECONDS,
+) -> tuple[str | None, float | None]:
+    """遠隔ブラウザの自動停止要否と次回確認までの待ち秒数を返す（純粋関数）。
+
+    可視ブラウザ（``streaming=False``）や停止済みセッションは対象外として ``(None, None)`` を返す。
+    """
+    if not running or not streaming:
+        return (None, None)
+    idle_remaining = (last_activity_at + idle_timeout) - now
+    if idle_remaining <= 0.0:
+        return ("idle_timeout", 0.0)
+    if disconnected_at is not None:
+        disc_remaining = (disconnected_at + disconnect_grace) - now
+        if disc_remaining <= 0.0:
+            return ("ws_disconnected", 0.0)
+        return (None, min(idle_remaining, disc_remaining))
+    return (None, idle_remaining)
+
+
+class RemoteBrowserWatchdog:
+    """遠隔ブラウザ（``stream=True``）の放置・全 WS 切断を監視して安全に自動停止する。
+
+    検査本体や可視ブラウザ（``stream=False``）の手動巡回には一切触れない。
+    """
+
+    def __init__(
+        self,
+        *,
+        on_auto_stop=None,
+        clock=time.monotonic,
+        disconnect_grace: float = REMOTE_DISCONNECT_GRACE_SECONDS,
+        idle_timeout: float = REMOTE_IDLE_TIMEOUT_SECONDS,
+    ) -> None:
+        self._on_auto_stop = on_auto_stop
+        self.clock = clock
+        self.disconnect_grace = float(disconnect_grace)
+        self.idle_timeout = float(idle_timeout)
+        self._session: Any = None
+        self._last_activity_at: float = 0.0
+        self._disconnected_at: float | None = None
+        self._timer_handle: asyncio.TimerHandle | None = None
+        self._stop_tasks: set[asyncio.Task] = set()
+        self._stop_lock = asyncio.Lock()
+
+    def _cancel_timer(self) -> None:
+        if self._timer_handle is not None:
+            try:
+                self._timer_handle.cancel()
+            except Exception:
+                pass
+            self._timer_handle = None
+
+    def _reschedule(self) -> None:
+        self._cancel_timer()
+        session = self._session
+        if session is None or not getattr(session, "running", False) or not getattr(session, "streaming", False):
+            return
+        reason, delay = evaluate_remote_auto_stop(
+            running=bool(session.running),
+            streaming=bool(session.streaming),
+            now=float(self.clock()),
+            last_activity_at=self._last_activity_at,
+            disconnected_at=self._disconnected_at,
+            disconnect_grace=self.disconnect_grace,
+            idle_timeout=self.idle_timeout,
+        )
+        wait_seconds = 0.0 if reason is not None else (delay if delay is not None else None)
+        if wait_seconds is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._timer_handle = loop.call_later(max(0.0, wait_seconds), self._on_timer_fired)
+
+    def _on_timer_fired(self) -> None:
+        self._timer_handle = None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self.check_and_stop())
+        self._stop_tasks.add(task)
+        task.add_done_callback(self._stop_tasks.discard)
+
+    def on_start(self, session: Any, *, client_count: int) -> None:
+        """手動巡回開始時に監視対象を登録する。可視ブラウザは対象外。"""
+        self._cancel_timer()
+        if session is None or not getattr(session, "running", False) or not getattr(session, "streaming", False):
+            self._session = None
+            self._disconnected_at = None
+            return
+        now = float(self.clock())
+        self._session = session
+        self._last_activity_at = now
+        self._disconnected_at = now if client_count <= 0 else None
+        self._reschedule()
+
+    def on_activity(self, session: Any) -> None:
+        """遠隔ブラウザへの有効な操作を受けたら無操作タイマーを延長する。"""
+        if (
+            session is None
+            or session is not self._session
+            or not getattr(session, "running", False)
+            or not getattr(session, "streaming", False)
+        ):
+            return
+        self._last_activity_at = float(self.clock())
+        self._reschedule()
+
+    def on_clients_changed(self, client_count: int) -> None:
+        """WebSocket 接続数の変化に応じて 30 秒猶予を開始・取消する。"""
+        session = self._session
+        if session is None or not getattr(session, "running", False) or not getattr(session, "streaming", False):
+            return
+        if client_count <= 0:
+            if self._disconnected_at is None:
+                self._disconnected_at = float(self.clock())
+                self._reschedule()
+        else:
+            if self._disconnected_at is not None:
+                self._disconnected_at = None
+                self._reschedule()
+
+    async def stop_session(self, session: Any, *, reason: str = "manual") -> bool:
+        """セッションを排他的に停止し、記録保存と停止理由の記録を行う（二重停止に安全）。"""
+        if session is None:
+            return False
+        async with self._stop_lock:
+            if session is self._session:
+                self._cancel_timer()
+            if not getattr(session, "running", False):
+                if session is self._session:
+                    self._session = None
+                    self._disconnected_at = None
+                return False
+            try:
+                await session.stop()
+                session.stop_reason_message = AUTO_STOP_REASON_MESSAGES.get(reason, "")
+            finally:
+                session.stop_reason = reason
+                if session is self._session:
+                    self._session = None
+                    self._disconnected_at = None
+            return True
+
+    async def check_and_stop(self) -> str | None:
+        """現在時刻で自動停止条件を判定し、期限超過なら停止して通知する。"""
+        session = self._session
+        if session is None or not getattr(session, "running", False) or not getattr(session, "streaming", False):
+            self._cancel_timer()
+            self._session = None
+            self._disconnected_at = None
+            return None
+        reason, _delay = evaluate_remote_auto_stop(
+            running=bool(session.running),
+            streaming=bool(session.streaming),
+            now=float(self.clock()),
+            last_activity_at=self._last_activity_at,
+            disconnected_at=self._disconnected_at,
+            disconnect_grace=self.disconnect_grace,
+            idle_timeout=self.idle_timeout,
+        )
+        if reason is None:
+            self._reschedule()
+            return None
+        try:
+            stopped = await self.stop_session(session, reason=reason)
+        except Exception as exc:
+            session.last_error = f"manual crawl save failed: {type(exc).__name__}"
+            session.stop_reason_message = AUTO_STOP_SAVE_FAILED_MESSAGE
+            stopped = True
+        if stopped and self._on_auto_stop is not None:
+            await self._on_auto_stop(session, reason, getattr(session, "stop_reason_message", ""))
+        return reason if stopped else None
 
 
 def pick_active_page(pages: list[Any], closed_page: Any) -> Any | None:
@@ -563,6 +767,11 @@ class ManualCrawlSession:
         self.forms_by_url: dict[str, list[dict]] = {}
         self.cookies: list[dict] = []
         self.last_error = ""
+        self.stop_reason = ""
+        self.stop_reason_message = ""
+        self.saved = False
+        self.save_failed = False
+        self.start_failed = False
         self.observation_pipeline = observation_pipeline
         self._obs_seq: int = 0
 
@@ -572,6 +781,9 @@ class ManualCrawlSession:
         self._context = None
         self._page = None
         self._lock = asyncio.Lock()
+        # start と stop を直列にする。起動の途中で停止すると、停止後にブラウザが残るため。
+        self._lifecycle = asyncio.Lock()
+        self._refresh_pending = False
         self._snapshot_tasks: set[asyncio.Task] = set()
         self._page_tasks: set[asyncio.Task] = set()
         self._bound_pages: list[Any] = []
@@ -614,17 +826,20 @@ class ManualCrawlSession:
         TOTP secret が残り、running=True のまま以降の start を塞ぐことがあった。
         実行中セッションは片付けないよう、running 判定だけは cleanup 対象の外で先に行う。
         """
-        if self.running:
-            raise RuntimeError("manual crawl session is already running")
-        try:
-            return await self._start_impl(*args, **kwargs)
-        except BaseException:
+        async with self._lifecycle:
+            if self.running:
+                raise RuntimeError("manual crawl session is already running")
+            self.start_failed = False
             try:
-                await self._cleanup_browser()  # TOTP 資格情報の消去も含む
-            finally:
-                self.running = False
-                self.streaming = False
-            raise
+                return await self._start_impl(*args, **kwargs)
+            except BaseException:
+                try:
+                    await self._cleanup_browser()  # TOTP 資格情報の消去も含む
+                finally:
+                    self.running = False
+                    self.streaming = False
+                    self.start_failed = True
+                raise
 
     async def _start_impl(
         self,
@@ -683,6 +898,10 @@ class ManualCrawlSession:
         self.proxy = proxy = normalize_proxy_server(proxy)
         self.started_at = time.time()
         self.stopped_at = 0.0
+        self.stop_reason = ""
+        self.stop_reason_message = ""
+        self.saved = False
+        self.save_failed = False
         self.running = True
         self.urls = []
         self.events = []
@@ -1403,6 +1622,12 @@ class ManualCrawlSession:
         norm = coerce_input_event(ev)
         if norm is None:
             return {"ok": False, "error": "invalid input event"}
+        is_refresh = norm["type"] == "refresh"
+        if is_refresh:
+            # 撮り直しは 1 件だけ待たせる。積むと、後の操作と停止がその分だけ遅れる。
+            if self._refresh_pending:
+                return {"ok": False, "error": "refresh already pending"}
+            self._refresh_pending = True
         try:
             async with self._lock:
                 if not self.running or not self.streaming:
@@ -1430,8 +1655,17 @@ class ManualCrawlSession:
                     if not _same_origin(norm["url"], self.start_url):
                         return {"ok": False, "error": "out of scope"}
                     await page.goto(norm["url"], wait_until="commit", timeout=15_000)
+                elif etype == "refresh":
+                    # 静止ページは次のフレームが来ないので撮り直す（描画確定待ち中は確定側が送る）。
+                    if self._cdp is not None and not self._settling:
+                        data = await self._capture_viewport(self._cdp)
+                        if data:
+                            await self._emit_frame(data)
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+        finally:
+            if is_refresh:
+                self._refresh_pending = False
         return {"ok": True, "type": norm["type"]}
 
     async def _stop_screencast(self, *, clear_callback: bool = True) -> None:
@@ -1488,6 +1722,10 @@ class ManualCrawlSession:
         self.totp_qr = ""
 
     async def stop(self) -> dict:
+        async with self._lifecycle:
+            return await self._stop_locked()
+
+    async def _stop_locked(self) -> dict:
         if not self.running:
             return self.status()
 
@@ -1520,7 +1758,13 @@ class ManualCrawlSession:
             async with self._lock:
                 await self._cleanup_browser()
 
-        self.save()
+        try:
+            self.save()
+        except Exception as exc:
+            self.save_failed = True
+            self.last_error = f"manual crawl save failed: {type(exc).__name__}"
+            raise
+        self.saved = True
         return self.status()
 
     def status(self) -> dict:
@@ -1534,6 +1778,11 @@ class ManualCrawlSession:
             "step_count": len(self.steps),
             "form_page_count": len(self.forms_by_url),
             "last_error": self.last_error,
+            "stop_reason": self.stop_reason,
+            "stop_reason_message": self.stop_reason_message,
+            "saved": self.saved,
+            "save_failed": self.save_failed,
+            "start_failed": self.start_failed,
             "urls": list(self.urls[-20:]),
             "streaming": self.streaming,
             "view_width": self.view_width,

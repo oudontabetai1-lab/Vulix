@@ -2425,6 +2425,12 @@
     root.appendChild(tabBar);
     tabPanels.forEach((p) => root.appendChild(p));
 
+    // 手動巡回・遠隔ブラウザ（manual-crawl-panel.js）
+    const crawlTabIdx = TAB_DEFINITIONS.findIndex((t) => t.id === 'crawl');
+    const manualCrawlPanel = global.VulixManualCrawlPanel
+      ? global.VulixManualCrawlPanel.mount(tabPanels[crawlTabIdx], { document: doc, api: options.api })
+      : null;
+
     function switchTab(targetIndex) {
       const idx = Math.max(0, Math.min(tabButtons.length - 1, targetIndex));
       tabButtons.forEach((btn, i) => {
@@ -4659,6 +4665,11 @@
     return {
       root: root,
       switchTab: switchTab,
+      manualCrawlPanel: manualCrawlPanel,
+      focusManualCrawl: () => {
+        switchTab(crawlTabIdx);
+        if (manualCrawlPanel) manualCrawlPanel.focus();
+      },
       applyMode: applyMode,
       applyPreset: applyPreset,
       filterFields: filterFields,
@@ -4678,6 +4689,7 @@
       destroy: () => {
         destroyed = true;
         cancelPendingTransfers();
+        if (manualCrawlPanel) manualCrawlPanel.destroy();
       },
       resetHandshake: () => {
         setStartButtonBusy(false);

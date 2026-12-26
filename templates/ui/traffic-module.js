@@ -1047,13 +1047,7 @@
 
           if (global.location && typeof global.location.hash === 'string') {
             const nextHash = buildTrafficHash(currentScanId, e.id, getFilters());
-            if (global.location.hash !== nextHash) {
-              if (global.history && global.history.replaceState) {
-                global.history.replaceState(null, '', nextHash);
-              } else {
-                global.location.hash = nextHash;
-              }
-            }
+            (global.VulixAppShell || require('./app-shell.js')).replaceRouteHash(global, nextHash);
           }
         }
 
@@ -1239,9 +1233,7 @@
     function updateHash() {
       if (global.location && typeof global.location.hash === 'string') {
         const nextHash = buildTrafficHash(currentScanId, selectedEntryId, getFilters());
-        if (global.location.hash !== nextHash && global.history && global.history.replaceState) {
-          global.history.replaceState(null, '', nextHash);
-        }
+        (global.VulixAppShell || require('./app-shell.js')).replaceRouteHash(global, nextHash);
       }
     }
 
