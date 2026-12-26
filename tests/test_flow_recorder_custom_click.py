@@ -283,6 +283,24 @@ class FlowRecorderCustomClickTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(values, "alice" if ok else "", target)
                 await page.close()
 
+    async def test_fill_never_prints_a_value_typed_into_a_custom_element(self):
+        """独自要素は中のパスワード欄を外から判定できないので、値を伏せる。"""
+        from unittest.mock import patch
+        page = await self._context.new_page()
+        html = ("data:text/html,<!doctype html><html><body><x-field name='pw'></x-field><script>"
+                "customElements.define('x-field', class extends HTMLElement {"
+                "get value() { return this.v || ''; } set value(v) { this.v = v; }})</script></body></html>")
+        flow = ScanFlow.from_dict({"name": "custom", "steps": [
+            {"action": "navigate", "url": html},
+            {"action": "fill", "field": "pw", "value": "dummy-value-123"},
+        ]})
+        with patch("wscan.flow_runner.console") as console:
+            self.assertTrue(await FlowRunner(_PageBrowser(page)).run(flow))
+        printed = str(console.print.call_args_list)
+        self.assertIn("***", printed)
+        self.assertNotIn("dummy-value-123", printed)
+        await page.close()
+
     async def test_replay_skips_unclickable_step(self):
         """actionability を通らない click は skip され flow 全体は落ちない（後続も継続）。"""
         page = await self._context.new_page()

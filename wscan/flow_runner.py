@@ -340,7 +340,8 @@ class FlowRunner:
                     if (!sel || (sel === f && !(el && 'value' in el)))
                         el = find(`:is(input,textarea,select):is([name="${f}"],[id="${f}"])`) || findCustom(f);
                     if (!el) return {ok: false, ambiguous: false, sensitive: false};
-                    const sensitive = (el.type === 'password');
+                    // 独自要素は中身がパスワード欄か確かめられないので、値を表示しない。
+                    const sensitive = (el.type === 'password' || el.localName.includes('-'));
                     // 旧記録は checkbox/radio も fill(value) で保存する。value は checked を符号化
                     // しない（未チェックでも value は "on"/value属性のまま）ため、明示的な真偽トークン
                     // だけを信頼し、それ以外は checked と仮定しつつ ambiguous を返して呼び出し側で
