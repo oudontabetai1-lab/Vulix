@@ -382,7 +382,7 @@ retry/失敗種別/エンドポイント処理を変えるときは同種の全 
 | `unavailable` | provider=none・キー/クライアント不在 | しない | 恒久完了。可用性を**倒す** |
 | `permanent` | 4xx（429除く）等の非一時失敗 | しない | 恒久完了。可用性を**倒す** |
 | `blocked` | Gemini 安全ブロック（本文なし 200） | しない | この prompt のみ無駄。LLM 全体は生存＝**倒さない** |
-| `budget` | 接続か検査の予算・レートで送らない | しない | 可用性は**倒さない**。`llm_budget:<範囲>:<役割>` を記録し、依存する単位は未完（`--resume` で上限を上げて回収） |
+| `budget` | 接続か検査の予算・レートで送らない | しない | 可用性は**倒さない**。`llm_budget:<範囲>:<役割>` を記録し、依存する単位は未完（`--resume` で上限を上げて回収）。範囲の `checkpoint_save` は予約を保存できず送らなかった、`connection_tpm` は 1 要求が接続の tpm より大きい（待っても解けない） |
 | `context_exceeded` | 確認済みの `context_window` を超える | しない | 送らず理由を残し既定 payload で検査。同じ入力は結果が変わらないので完了扱い（枯渇通知もしない） |
 
 - retry 対象＝`{408,429,500,502,503,504,529}`＋httpx 接続/読み書き例外＋Anthropic `APIConnectionError/APITimeoutError`
