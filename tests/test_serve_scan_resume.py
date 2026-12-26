@@ -72,6 +72,9 @@ def test_resume_id_must_name_an_existing_scan(server, scan_id, status):
     ({}, {"ctf_mode": True}, 409, "ssti"),
     ({}, {"agent_mode": True}, 400, "Agent"),
     ({}, {"checkpoint": False}, 400, "checkpoint"),
+    # engine が偽と扱う値は、どれも進捗を復元しない。
+    ({}, {"checkpoint": 0}, 400, "checkpoint"),
+    ({}, {"checkpoint": ""}, 400, "checkpoint"),
     ({}, {"output_dir": f"output/{SOURCE}"}, 400, "出力先"),
     ({"status": "done"}, {}, 409, "完了"),
     ({"config": {"agent_mode": True}}, {}, 409, "Agent"),
@@ -135,6 +138,13 @@ def test_compatible_resume_is_accepted_over_http_and_websocket(server):
     srv._handle_client_message(json.dumps({"action": "start_scan", "config": {
         "url": TARGET, "checks": ["sqli"], "resume_scan_id": SOURCE}}))
     assert srv.scan_request_event.is_set() and srv.scan_request_data["checks"] == ["sqli"]
+
+
+def test_unsent_checkpoint_keeps_the_engine_default(server):
+    """null は engine に渡らず、既定の有効のまま動くので受け付ける。"""
+    _srv, client, output = server
+    make_source(output)
+    assert start(client, checkpoint=None).status_code == 200
 
 
 def test_websocket_rejects_with_reason(server):

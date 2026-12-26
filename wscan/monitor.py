@@ -918,7 +918,7 @@ class MonitorServer:
             d, config, resolve_engine_checks(
                 checks if isinstance(checks, list) else None, ctf_mode=args.get("ctf_mode"),
                 component_intel=args.get("enable_component_intel"), tls_scan=args.get("enable_tls_scan")),
-            running=self._scan_running(scan_id))
+            running=self._scan_running(scan_id), checkpoint=bool(args.get("enable_checkpoint", True)))
 
     def resume_dir(self, config: dict) -> str:
         """``resume_error`` を通った要求の、engine へ渡す元の出力先（再開でなければ空）。"""

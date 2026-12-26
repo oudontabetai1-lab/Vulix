@@ -162,17 +162,18 @@ def resume_info(scan_dir: Path, *, running: bool) -> dict:
 
 
 def request_error(scan_dir: Path, config: dict, checks: list[str], *,
-                  running: bool) -> Optional[tuple[int, str]]:
+                  running: bool, checkpoint: bool) -> Optional[tuple[int, str]]:
     """再開の開始要求を断る理由。受け付けられれば ``None``。
 
-    *checks* は engine が実際に使う集合（``resolve_engine_checks``）。
+    *checks* は engine が実際に使う集合（``resolve_engine_checks``）、*checkpoint* は engine に渡る
+    ``enable_checkpoint``（偽だと進捗を復元せず最初から送り直す）。
     """
     state, blocked = open_source(scan_dir, running=running)
     if blocked:
         return blocked
     if config.get("agent_mode"):
         return 400, AGENT_MESSAGE
-    if config.get("checkpoint") is False:
+    if not checkpoint:
         return 400, "再開するには checkpoint（検査の進捗の保存）を有効にしてください。"
     # engine には前後の空白を除いた値が渡る。大文字小文字を区別しない FS もあるので実体で比べる。
     output_dir = str(config.get("output_dir") or "").strip()
