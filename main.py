@@ -4481,6 +4481,12 @@ async def run_serve(args):
             await monitor.emit_status(_rejected, "error")
             return
 
+        from wscan.serve_llm_defaults import legacy_form_defaults
+        _saved_llm_raw, _saved_llm_corrupt = _load_saved_llm_state(monitor)
+        _yaml_llm = monitor.llm_yaml_cfg or {}
+        cfg = legacy_form_defaults(cfg, monitor.default_scan_cfg, configured=bool(
+            _saved_llm_raw is not None or _saved_llm_corrupt or any(_yaml_llm.get(key) for key in
+                ("connections", "role_connections", "models", "disabled_roles", "params", "fallback_connections", "role_fallbacks"))))
         checks = cfg.get("checks") or _get_default_checks()
         # ダッシュボードで選択された LLM 設定を auto-config エンドポイント用にも反映
         if cfg.get("llm"):

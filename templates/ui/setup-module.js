@@ -619,6 +619,7 @@
     'header_scope_enforce': 'cfgHeaderScopeEnforce',
     'popup_header_intercept': 'cfgPopupHeaderIntercept',
     'llm': 'cfgLlm',
+    'llm_connection': 'cfgLlmConnection',
     'ollama_model': 'cfgOllamaModel',
     'openai_model': 'cfgOpenaiModel',
     'gemini_model': 'cfgGeminiModel',
@@ -4829,17 +4830,37 @@
         row.appendChild(select);
         const help = doc.createElement('p'); help.className = 'cfg-field-hint'; help.textContent = '接続を選ぶと、画面のプロバイダー・URL・モデル指定は送信しません。無効な接続と読めない接続は選べません。'; row.appendChild(help);
         llmPanel.prepend(row);
+        const updateChoice = () => {
+          const manual = select.value === 'legacy';
+          help.textContent = manual ? 'この画面のプロバイダー・URL・モデル指定を使います。'
+            : '下のプロバイダー・URL・モデルの入力値と役割別の表は使いません。実効の接続・モデルは保存設定からサーバーが決定します。変更するには「この画面のプロバイダー指定を使う」を選んでください。';
+          const table = doc.getElementById('setupLlmEffectiveTable');
+          if (table) table.closest('.setup-llm-effective')?.setAttribute('data-unused', String(!manual));
+          if (table) table.hidden = !manual;
+        };
+        select.addEventListener('change', updateChoice); updateChoice();
         ['cfgLlm', 'cfgLlmBaseUrl', 'cfgOllamaModel', 'cfgOpenaiModel', 'cfgGeminiModel', 'cfgClaudeModel',
           'agentLlm', 'agentModel', 'hybridLlm', 'hybridModel', 'cfgPlannerModel', 'cfgPayloadModel',
           'cfgAdaptiveModel', 'cfgTriageModel', 'cfgReportModel', 'cfgLlmSendPolicy', 'cfgAllowExternalLlm',
           'cfgAllowedLlmEndpoints'].forEach((id) => {
           const control = doc.getElementById(id);
-          if (control) control.addEventListener('change', () => { if (select.value === 'saved') select.value = 'legacy'; });
+          if (!control) return;
+          const changed = () => { if (select.value !== 'legacy') { select.value = 'legacy'; updateChoice(); } };
+          control.addEventListener('change', changed);
+          // Imports, profiles and draft restoration may assign values without events.
+          const property = control.type === 'checkbox' ? 'checked' : 'value';
+          const descriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(control), property);
+          if (descriptor?.get && descriptor?.set) Object.defineProperty(control, property, {
+            configurable: true, get() { return descriptor.get.call(this); },
+            set(value) { const previous = descriptor.get.call(this); descriptor.set.call(this, value);
+              if (descriptor.get.call(this) !== previous) changed(); },
+          });
         });
         const llmScope = options.api && typeof options.api.createScope === 'function' ? options.api.createScope() : options.api;
         if (llmScope && typeof llmScope.get === 'function') {
           llmScope.get('/api/v1/settings/llm').then((res) => {
-            if (!select.isConnected || !res?.ok) return;
+            if (!select.isConnected) return;
+            if (!res?.ok) { help.textContent = '接続一覧を読み込めません。サーバーと認証を確認して画面を読み直してください。保存設定はサーバーで解決されます。'; help.setAttribute('role', 'alert'); return; }
             (res.data?.connections || []).filter((c) => c.enabled && c.active && !c.unreadable).forEach((c) => {
               const option = doc.createElement('option'); option.value = c.id; option.textContent = `${c.name || c.id} (${c.provider}, ${c.source})`; select.appendChild(option);
             });

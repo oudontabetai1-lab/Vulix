@@ -179,6 +179,7 @@
     const doc = env.document;
     const setup = env.setup;
     const byKey = new Map((env.schema.fields || []).map((f) => [f.key, f]));
+    byKey.set('llm_connection', { key: 'llm_connection', type: 'string', label: 'LLM 接続', applicable_modes: ['normal', 'agent', 'hybrid'] });
     // leave() で打ち切るので自分だけの scope を使う。env.api は画面の共有 scope のことがあり、
     // それを打ち切ると手動巡回など別の処理の要求まで失う。
     const client = env.api?.createScope?.() || global.VulixApiClient?.createScope?.() || env.api;
@@ -221,6 +222,7 @@
     }
 
     function write(key, value) {
+      if (key === 'llm_connection') { const node = byId('cfgLlmConnection'); if (node) { node.value = value || 'saved'; fire(node, 'change'); } return; }
       const set = (node, v, property = 'value') => {
         node[property] = v;
         fire(node, 'input');
@@ -472,7 +474,8 @@
       const withDangerous = Boolean(answer.checked);
       if (mode) env.applyMode(mode);
       const applied = changes.filter((c) => withDangerous || !dangerous.has(c));
-      applied.forEach((c) => write(c.key, c.to));
+      applied.filter((c) => c.key !== 'llm_connection').forEach((c) => write(c.key, c.to));
+      applied.filter((c) => c.key === 'llm_connection').forEach((c) => write(c.key, c.to));
       env.applyMode(env.getMode());
       report([
         `${applied.length} 件を反映しました。`, ...extra,
@@ -520,6 +523,13 @@
         }
         out[key] = value;
       });
+      const choice = byId('cfgLlmConnection')?.value;
+      if (choice && choice !== 'legacy') {
+        Object.keys(LLM_FIELDS).concat(['role_models', 'agent_model', 'agent_ollama_url', 'hybrid_llm', 'hybrid_model',
+          'hybrid_ollama_url', 'llm_send_policy', 'allow_external_llm', 'allowed_llm_endpoints']).forEach((key) => delete out[key]);
+        if (choice === 'saved') delete out.llm_connection;
+        else out.llm_connection = choice;
+      } else delete out.llm_connection;
       out.toggles = toggles;
       return { data: out, omitted };
     }

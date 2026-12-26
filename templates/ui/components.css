@@ -1458,3 +1458,10 @@
 #serverFields .ui-note { margin: 0; overflow-wrap: anywhere; }
 #serverFields .history-btn { align-self: flex-start; }
 #serverFields textarea { resize: vertical; }
+
+.llm-settings-tabs [aria-selected="true"] { background: var(--accent); color: var(--bg); border-color: var(--accent); }
+.llm-settings-panel .ui-note { display: block; font-size: 0.85rem; color: var(--text-muted); }
+.llm-settings-panel th { white-space: nowrap; }
+.llm-connection-row h4, .llm-connection-row p { margin: 0; }
+.llm-connection-row > p { font-size: 0.85rem; color: var(--text-muted); }
+.llm-settings-panel [role="tabpanel"][hidden] { display: none; }
