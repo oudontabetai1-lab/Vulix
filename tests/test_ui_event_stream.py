@@ -136,6 +136,23 @@ class EventStreamNodeUnitTests(unittest.TestCase):
         self.assertEqual(data["snapshot"]["reason"], "missing_cursor")
         self.assertEqual(data["finding"]["reason"], "invalid_known_payload")
 
+    def test_ping_and_start_rejection_do_not_drop_the_connection(self):
+        data = _run_node_script("""
+        const options = { requireDurable: true, requireBackendVersion: true, backendVersion: '1.0.0' };
+        const status = (state, version) => validateWireEvent(
+          { type: 'status', backend_version: version, data: { message: 'm', state } }, options);
+        console.log(JSON.stringify({
+          ping: validateWireEvent({ type: 'ping' }, options),
+          rejection: status('warning', '1.0.0'),
+          cursorless: status('', '1.0.0'),
+          oldServer: status('warning', '0.9.0'),
+        }));
+        """)
+        self.assertTrue(data["ping"]["valid"])
+        self.assertTrue(data["rejection"]["valid"])
+        self.assertEqual(data["cursorless"]["reason"], "missing_cursor")
+        self.assertEqual(data["oldServer"]["reason"], "backend_version_mismatch")
+
     def test_wire_ingress_uses_backend_manifest_version(self):
         data = _run_node_script("""
         const outcomes = [];

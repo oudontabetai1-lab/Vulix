@@ -858,6 +858,16 @@
   });
   summaryModules.forEach((module) => registry.register(module));
 
+  function openManualCrawlPanel(route) {
+    if (route && route.focus === 'manual-crawl') setupSurface?._setupInstance?.focusManualCrawl?.();
+    const transfer = setupSurface?._setupInstance?.transfer;
+    if (route && route.resume && transfer) {
+      // 再描画で同じ再開をもう一度尋ねないよう、URL からは外す。
+      global.history?.replaceState?.(null, '', '#/setup');
+      transfer.startResume(route.resume);
+    }
+  }
+
   registry.register({ id: 'setup', title: 'Scan Setup', route: '#/setup', mount(route) {
     title.textContent = 'Scan Setup';
     if (route && route.scanId) renderScanStatusBar({ scan_id: route.scanId, status: 'snapshot', freshness: 'snapshot' });
@@ -915,7 +925,9 @@
         if (existingBtn) existingBtn.disabled = false;
         setupSurface.hidden = false;
         monitor.hidden = true;
+        openManualCrawlPanel(route);
         ensureMonitor((bridge) => {
+          setupSurface._setupInstance?.manualCrawlPanel?.activate(bridge);
           monitor.classList.add('transport-owner');
           monitor.setAttribute('aria-hidden', 'true');
           monitor.setAttribute('tabindex', '-1');
@@ -1067,7 +1079,9 @@
           setupSurface._scanStartInFlight = false;
           setupSurface.hidden = false;
           monitor.hidden = true;
+          openManualCrawlPanel(route);
           ensureMonitor((bridge) => {
+            setupSurface._setupInstance?.manualCrawlPanel?.activate(bridge);
             monitor.classList.add('transport-owner');
             monitor.setAttribute('aria-hidden', 'true');
             monitor.setAttribute('tabindex', '-1');
@@ -1093,6 +1107,7 @@
     if (activeScope) activeScope.cancelAll('Setup module unmounted');
     activeScope = null;
     if (setupSurface) {
+      setupSurface._setupInstance?.manualCrawlPanel?.deactivate();
       if (setupSurface._setupInstance && typeof setupSurface._setupInstance.cancelPendingTransfers === 'function') {
         setupSurface._setupInstance.cancelPendingTransfers();
       }
@@ -1316,7 +1331,7 @@
       '/portal': ['scan'],
       '/history': ['scan'],
       '/audit': ['scan'],
-      '/setup': ['scan'],
+      '/setup': ['scan', 'focus', 'resume'],
       '/monitor': ['scan'],
       '/findings': ['scan', 'finding', 'url', 'search', 'severity', 'checkType', 'verification', 'provenance'],
       '/crawl': ['scan', 'node', 'task', 'action', 'url', 'mode', 'kind', 'search'],
@@ -1401,7 +1416,16 @@
     const search = params.get('search');
     if (search !== null && search.length > 512) return null;
 
+    const focus = params.get('focus');
+    if (focus !== null && focus !== 'manual-crawl') return null;
+
+    const resume = params.get('resume');
+    // 検査 ID はフォルダ名（ASCII 以外や空白も使える）。パスでないことだけ見て、判断はサーバーに任せる。
+    if (resume !== null && /[/\\]/.test(resume)) return null;
+
     const result = { id: route.slice(1), scanId, findingId };
+    if (focus !== null) result.focus = focus;
+    if (resume !== null) result.resume = resume;
     if (entryId !== null) result.entryId = entryId;
     if (nodeId !== null) result.nodeId = nodeId;
     if (taskId !== null) result.taskId = taskId;

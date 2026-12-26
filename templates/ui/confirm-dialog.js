@@ -38,8 +38,22 @@
       bodyLines.filter((x) => x != null && String(x) !== '').forEach((line) => body.appendChild(mk('p', line)));
       if (items.length) {
         const ul = mk('ul', '', 'confirm-dialog-list');
-        items.forEach((item) => ul.appendChild(mk('li', item)));
+        items.forEach((item) => {
+          const li = mk('li', '');
+          if (item.strong) li.appendChild(mk('strong', item.text));
+          else li.textContent = String(item.text ?? item);
+          ul.appendChild(li);
+        });
         body.appendChild(ul);
+      }
+      // checkbox を指定した呼び出しは、確定で {checked}、取り消しで false を受け取る。
+      let checkbox = null;
+      if (options.checkbox) {
+        const label = mk('label', '', 'confirm-dialog-check');
+        checkbox = mk('input');
+        checkbox.type = 'checkbox';
+        label.append(checkbox, mk('span', options.checkbox));
+        body.appendChild(label);
       }
       if (options.note) body.appendChild(mk('p', options.note, 'confirm-dialog-note'));
 
@@ -75,7 +89,7 @@
           if (isFocusable(opener)) opener.focus();
           else focusFallback(options.fallbackFocusEl);
         }
-        resolve(Boolean(accepted));
+        resolve(checkbox && accepted ? {checked: checkbox.checked} : Boolean(accepted));
       };
       activeClose = finish;
 
@@ -86,11 +100,12 @@
         if (!evt) return;
         if (evt.key === 'Escape') { evt.preventDefault?.(); finish(false, true); return; }
         if (evt.key === 'Tab') {
-          const focusables = [cancelBtn, okBtn];
+          const focusables = [checkbox, cancelBtn, okBtn].filter(Boolean);
           const idx = focusables.indexOf(doc.activeElement);
           evt.preventDefault?.();
-          const next = evt.shiftKey ? (idx <= 0 ? 1 : 0) : (idx === 0 ? 1 : 0);
-          focusables[next].focus?.();
+          const step = evt.shiftKey ? -1 : 1;
+          const from = idx < 0 ? (evt.shiftKey ? 0 : -1) : idx;
+          focusables[(from + step + focusables.length) % focusables.length].focus?.();
         }
       });
       dialog.addEventListener('click', (evt) => {

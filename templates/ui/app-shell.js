@@ -507,12 +507,30 @@
     };
   }
 
+  /** 今の URL が nextHash と同じ画面のものか。 */
+  function isSameRoute(win, nextHash) {
+    const route = (hash) => hash.replace(/^#\/?/, '').split('?')[0];
+    return route(win.location.hash) === route(nextHash);
+  }
+
+  /**
+   * 画面の状態（絞り込み・選択）を URL へ反映する。今の URL がその画面のものでなければ書かない。
+   * 別の画面へ移った直後は hashchange より先にここが走ることがあり、書くと移動が取り消される。
+   */
+  function replaceRouteHash(win, nextHash) {
+    if (win.location.hash === nextHash || !isSameRoute(win, nextHash)) return;
+    if (win.history && win.history.replaceState) win.history.replaceState(null, '', nextHash);
+    else win.location.hash = nextHash;
+  }
+
   // Export for browser globals or CommonJS/module environments (e.g. Node tests)
   const appShellExport = {
     ModuleRegistry: ModuleRegistry,
     NavigationDispatcher: NavigationDispatcher,
     createLegacyViewAdapter: createLegacyViewAdapter,
     setupAppShell: setupAppShell,
+    isSameRoute: isSameRoute,
+    replaceRouteHash: replaceRouteHash,
   };
 
   if (typeof module !== 'undefined' && module.exports) {

@@ -1218,13 +1218,7 @@
         f.search = '';
       }
       const nextHash = buildFindingHash(currentScanId, selectedFindingId, f);
-      if (global.location.hash !== nextHash) {
-        if (global.history && global.history.replaceState) {
-          global.history.replaceState(null, '', nextHash);
-        } else {
-          global.location.hash = nextHash;
-        }
-      }
+      (global.VulixAppShell || require('./app-shell.js')).replaceRouteHash(global, nextHash);
     }
 
     function clearSelection() {
@@ -2036,6 +2030,8 @@
     dom.scanSelect.addEventListener('change', function () {
       const scanId = dom.scanSelect.value;
       const nextHash = buildFindingHash(scanId, null, getFilters());
+      // 別の画面へ移った直後なら、URL を書き戻さない。
+      if (global.location && !(global.VulixAppShell || require('./app-shell.js')).isSameRoute(global, nextHash)) return;
       if (global.location && global.location.hash !== nextHash) {
         global.location.hash = nextHash;
       } else {

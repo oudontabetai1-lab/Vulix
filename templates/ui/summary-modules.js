@@ -218,7 +218,8 @@
         if (!scan || typeof scan !== 'object') continue;
         const row = el('tr');
         const id = scan.id ? String(scan.id) : '';
-        cell(row, `${id || '—'} · ${timestamp(scan.started_at)}`);
+        const from = scan.resumed_from ? ` · ${scan.resumed_from} の続き` : '';
+        cell(row, `${id || '—'} · ${timestamp(scan.started_at)}${from}`);
         const safeTarget = scan.target ? reader.redactDisplayUrl(scan.target) : '—';
         const target = el('td', safeTarget, 'crawl-detail-url'); target.title = target.textContent; row.append(target);
         cell(row, findingsLabel(scan));
@@ -294,6 +295,14 @@
           setAttr(delBtn, 'aria-label', `Scan ${id} の成果物を削除`);
           setAttr(delBtn, 'data-scan-delete', id);
           if (running) { delBtn.disabled = true; delBtn.title = '実行中のスキャンは削除できません'; }
+          if (typeof scan.resume_blocked === 'string') {
+            const resumeBtn = button('再開', () => { global.location.hash = `#/setup?resume=${encodeURIComponent(id)}`; });
+            const why = scan.resume_blocked;
+            setAttr(resumeBtn, 'aria-label', why ? `Scan ${id} は再開できません: ${why}` : `Scan ${id} を中断したところから再開`);
+            setAttr(resumeBtn, 'data-scan-resume', id);
+            if (why) { resumeBtn.disabled = true; resumeBtn.title = why; }
+            actions.append(resumeBtn);
+          }
           actions.append(zip, diffBtn, delBtn);
         }
         actionsCell.append(actions);

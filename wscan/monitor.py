@@ -42,6 +42,7 @@ from starlette.background import BackgroundTask
 
 from wscan import output_masks
 from wscan.audit_detail import redact_audit_detail_for_write, sanitize_audit_entry
+from wscan import scan_resume
 from wscan.request_paths import RequestPathError, resolve_request_path, resolve_request_paths
 from wscan.url_scope import (
     apply_url_masks, cross_site_rejection, host_header_allowed, is_local_resource_url,
@@ -614,6 +615,10 @@ class MonitorServer:
         self.api_progress: dict = {"current": 0, "total": 0, "percent": 0}
         self.eta_estimator: EtaEstimator = EtaEstimator()
         self.manual_crawl_session = None
+        from wscan.manual_crawl import RemoteBrowserWatchdog
+        self._manual_crawl_watchdog = RemoteBrowserWatchdog(
+            on_auto_stop=self._on_remote_browser_auto_stop,
+        )
         # 出力(output/)の保持ポリシー。0 = 無制限(既定・後方互換)。
         #   retention_days       … 経過日数を超えたスキャンを自動削除
         #   retention_max_scans  … 直近この件数のみ残し超過分を自動削除
@@ -756,6 +761,10 @@ class MonitorServer:
 
     def _manual_status(self) -> dict:
         return apply_url_masks(self.manual_crawl_session.status(), self._manual_crawl_masks)
+
+    async def _on_remote_browser_auto_stop(self, session, _reason: str, _message: str) -> None:
+        if self.manual_crawl_session is session:
+            await self.emit("manual_crawl_status", self._manual_status())
 
     def _scope_error(self, url: str, shown: str = "") -> Optional[str]:
         """対象URLが許可スコープ外なら理由文字列、許可内なら None。"""
@@ -902,6 +911,39 @@ class MonitorServer:
         if self.secret_binder is None:
             return []
         return self.secret_binder(restore_config_urls(config, self.default_scan_cfg))[1]
+
+    def _scan_running(self, scan_id: str) -> bool:
+        # 実行中の検査の ID は受付で決めた api_scan_id。current_scan_id は直前の検査の
+        # 出力先を残す（engine が bind_scan_dir するまで）。再開の再検証は受付直後で
+        # その間なので、古い current_scan_id を実行中と見なすと元の検査を再開できない。
+        active = self.api_scan_id or self.current_scan_id
+        return bool(self.scan_in_progress and active and scan_id == active)
+
+    def resume_error(self, config: dict) -> Optional[tuple[int, str]]:
+        """``resume_scan_id`` を持つ開始要求を断る ``(HTTP status, 理由)``。再開でなければ None。"""
+        scan_id = config.get("resume_scan_id")
+        if scan_id in (None, ""):
+            return None
+        if not isinstance(scan_id, str) or re.search(r"[/\\]", scan_id) or scan_id in (".", ".."):
+            return 400, "resume_scan_id は検査 ID で指定してください（パスは指定できません）。"
+        d = self._scan_dir(scan_id)
+        if d is None or not d.is_dir():
+            return 404, "再開する検査が見つかりません。"
+        from wscan.engine import resolve_engine_checks
+        from wscan.settings_schema import engine_args_from_request
+
+        checks = config.get("checks")
+        args = engine_args_from_request(config, {})
+        return scan_resume.request_error(
+            d, config, resolve_engine_checks(
+                checks if isinstance(checks, list) else None, ctf_mode=args.get("ctf_mode"),
+                component_intel=args.get("enable_component_intel"), tls_scan=args.get("enable_tls_scan")),
+            running=self._scan_running(scan_id), checkpoint=bool(args.get("enable_checkpoint", True)))
+
+    def resume_dir(self, config: dict) -> str:
+        """``resume_error`` を通った要求の、engine へ渡す元の出力先（再開でなければ空）。"""
+        scan_id = config.get("resume_scan_id")
+        return str(self._scan_dir(scan_id)) if scan_id else ""
 
     def request_paths(self, config: dict) -> dict[str, str]:
         """要求の設定にあるパス項目を検査し、使う値を返す（拒否は RequestPathError）。"""
@@ -1136,6 +1178,7 @@ class MonitorServer:
                 return
             await ws.accept()
             self.clients.add(ws)
+            self._manual_crawl_watchdog.on_clients_changed(len(self.clients))
             queue = asyncio.Queue(maxsize=self._ws_queue_limit)
             self._ws_sync_buffers[ws] = queue
             raw_since = ws.query_params.get("since_seq")
@@ -1217,6 +1260,7 @@ class MonitorServer:
             finally:
                 self._ws_sync_buffers.pop(ws, None)
                 self.clients.discard(ws)
+                self._manual_crawl_watchdog.on_clients_changed(len(self.clients))
                 if not writer_task.done():
                     while queue.full():
                         try:
@@ -2261,6 +2305,12 @@ class MonitorServer:
                     finally:
                         await gen.aclose()
                 if result is None:
+                    notes = sorted(getattr(gen, "_privacy_block_notes", ()) or ())
+                    if notes:
+                        from wscan.llm_privacy import describe_block_reason
+                        return JSONResponse(
+                            {"error": describe_block_reason(notes[0].rsplit(":", 1)[-1]),
+                             "reason": "llm_policy_blocked"}, status_code=403)
                     return JSONResponse(
                         {"error": "LLMが応答しませんでした。APIキーとプロバイダー設定を確認してください。"},
                         status_code=500,
@@ -2287,8 +2337,11 @@ class MonitorServer:
             if conn_err := self._validate_scan_llm_connection(config):
                 return conn_err
             notices = self.withheld_secrets(config)
+            # 開始の時と同じ範囲の判定（設定の読み込みの時点で理由を見せる）。
+            scope_err = self._config_scope_error(restore_config_urls(config, self.default_scan_cfg))
             return JSONResponse({"warnings": self.scan_warnings(config, ()),
-                                 **({"notices": notices} if notices else {})})
+                                 **({"notices": notices} if notices else {}),
+                                 **({"scope_error": scope_err} if scope_err else {})})
 
         @app.post("/api/v1/scan")
         async def api_scan_start(request: Request):
@@ -2342,6 +2395,9 @@ class MonitorServer:
                 self.request_paths(config)
             except RequestPathError as exc:
                 return JSONResponse({"error": str(exc), "field": exc.field}, status_code=400)
+            if resume_err := self.resume_error(resolved):
+                return JSONResponse(
+                    {"error": resume_err[1], "reason_code": "resume_rejected"}, status_code=resume_err[0])
 
             profile_denial = self._execution_profile_denial(resolved)
             if profile_denial is not None:
@@ -2755,9 +2811,15 @@ class MonitorServer:
                     ),
                 )
                 status = apply_url_masks(status, self._manual_crawl_masks)
+                self._manual_crawl_watchdog.on_start(
+                    self.manual_crawl_session, client_count=len(self.clients)
+                )
                 await self.emit("manual_crawl_status", status)
                 return JSONResponse(status)
             except Exception as exc:
+                # 応答を待たずに離れた画面にも、始まらなかったことを届ける。
+                if self.manual_crawl_session:
+                    await self.emit("manual_crawl_status", self._manual_status())
                 return JSONResponse(
                     {"error": apply_url_masks(str(exc), restored_url_masks(body, resolved))},
                     status_code=500,
@@ -2776,6 +2838,7 @@ class MonitorServer:
             except Exception:
                 return JSONResponse({"error": "画面内の入力欄を指定してください"}, status_code=400)
             try:
+                self._manual_crawl_watchdog.on_activity(self.manual_crawl_session)
                 result = await self.manual_crawl_session.select_mfa_field(nx, ny)
                 return JSONResponse(result)
             except ValueError as exc:
@@ -2802,6 +2865,7 @@ class MonitorServer:
                     {"error": "先に OTP 欄を指定するか selector を送信してください"},
                     status_code=400,
                 )
+            self._manual_crawl_watchdog.on_activity(self.manual_crawl_session)
             result = await self.manual_crawl_session.fill_totp(selector)
             if not result.get("ok"):
                 return JSONResponse(result, status_code=400)
@@ -2813,11 +2877,15 @@ class MonitorServer:
             if not self.manual_crawl_session:
                 return JSONResponse({"error": "manual crawl is not running"}, status_code=404)
             try:
-                await self.manual_crawl_session.stop()
+                await self._manual_crawl_watchdog.stop_session(
+                    self.manual_crawl_session, reason="manual"
+                )
                 status = self._manual_status()
                 await self.emit("manual_crawl_status", status)
                 return JSONResponse(status)
             except Exception as exc:
+                # 保存に失敗しても停止はしている。他の画面にも今の状態を届ける。
+                await self.emit("manual_crawl_status", self._manual_status())
                 return JSONResponse({"error": str(exc)}, status_code=500)
 
         @app.get("/api/v1/manual-crawl/status")
@@ -2973,6 +3041,16 @@ class MonitorServer:
                 filename=f"wscan-{scan_id}.zip",
                 background=BackgroundTask(_cleanup),
             )
+
+        @app.get("/api/v1/scans/{scan_id}/resume")
+        async def api_scan_resume_info(scan_id: str):
+            """再開できるか・できない理由・対象・検査項目・元の設定（秘密と伏せ字を除く）。"""
+            d = self._scan_dir(scan_id)
+            if d is None or not d.is_dir():
+                return JSONResponse({"error": "検査が見つかりません。"}, status_code=404)
+            info = await asyncio.to_thread(
+                scan_resume.resume_info, d, running=self._scan_running(scan_id))
+            return JSONResponse(self._masked(info), headers={"Cache-Control": "no-store"})
 
         @app.get("/api/v1/scans/{scan_id}/diff")
         async def api_scan_diff(scan_id: str):
@@ -4358,6 +4436,12 @@ class MonitorServer:
                 )
             except Exception:
                 pass
+            # 一覧では checkpoint の中身を読まない（有無だけ。壊れていれば再開の確認で分かる）。
+            snapshot = scan_resume.read_snapshot(d)
+            blocked = scan_resume.blocked_reason(d, info["terminal_outcome"]["status"], snapshot)
+            info["resume_blocked"] = blocked[1] if blocked else ""
+            if isinstance(snapshot.get("resume_scan_id"), str):
+                info["resumed_from"] = snapshot["resume_scan_id"]
             scans.append(info)
         # Newest first (timestamps sort lexicographically; fall back to mtime).
         scans.sort(key=lambda s: s["id"], reverse=True)
@@ -5015,7 +5099,11 @@ class MonitorServer:
             # 入力の検証・正規化はセッション側（coerce_input_event）に委譲する。
             session = self.manual_crawl_session
             if session is not None and getattr(session, "streaming", False):
+                from wscan.manual_crawl import coerce_input_event
                 ev = msg.get("event") or {}
+                # refresh は画面の自動要求なので、無操作の時間は延ばさない。
+                if (coerce_input_event(ev) or {}).get("type") not in (None, "refresh"):
+                    self._manual_crawl_watchdog.on_activity(session)
                 try:
                     asyncio.get_running_loop().create_task(session.input_event(ev))
                 except RuntimeError:
@@ -5090,6 +5178,13 @@ class MonitorServer:
                     asyncio.get_running_loop().create_task(
                         self.emit("scan_rejected", rejection_data(str(exc), "path_rejected"))
                     )
+                except RuntimeError:
+                    pass
+                return
+            if resume_err := self.resume_error(resolved):
+                try:
+                    asyncio.get_running_loop().create_task(
+                        self.emit("scan_rejected", rejection_data(resume_err[1], "resume_rejected")))
                 except RuntimeError:
                     pass
                 return
@@ -5754,6 +5849,7 @@ class MonitorServer:
             self._ws_dropped += queue.qsize() + 1
             self._ws_slow_disconnects += 1
             self.clients.discard(client)
+            self._manual_crawl_watchdog.on_clients_changed(len(self.clients))
             while not queue.empty():
                 queue.get_nowait()
             queue.put_nowait(None)
@@ -5771,6 +5867,7 @@ class MonitorServer:
                 await asyncio.wait_for(client.send_text(payload), self._ws_send_timeout)
             except Exception:
                 self.clients.discard(client)
+                self._manual_crawl_watchdog.on_clients_changed(len(self.clients))
 
     @staticmethod
     def _capability_schema_version() -> str:
@@ -5783,7 +5880,9 @@ class MonitorServer:
         スクリーンキャストのフレームのように毎秒大量に流れるイベントは
         ``event_history`` に積まず、不要なメモリ増加を防ぐ。
         """
-        event = {"type": event_type, "timestamp": time.time(), "data": data or {}}
+        # backend_version が無いと画面側は接続が古いと判定し、以後の全イベントを捨てる。
+        event = {"type": event_type, "timestamp": time.time(), "data": data or {},
+                 "backend_version": self._capability_schema_version()}
         payload = json.dumps(event)
         await self._publish_ws(payload)
 

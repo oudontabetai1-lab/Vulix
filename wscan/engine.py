@@ -1167,6 +1167,27 @@ def is_url_excluded(url: str, exclude_urls) -> bool:
     return False
 
 
+def resolve_engine_checks(
+    checks, *, ctf_mode: bool = False,
+    component_intel: Optional[bool] = None, tls_scan: Optional[bool] = None,
+) -> list[str]:
+    """engine が実際に使う検査の集合。serve の再開の受付も同じものを checkpoint と比べる。
+
+    ``component_intel`` / ``tls_scan`` の ``None`` は指定なし（checks の明示か設定ファイルに従う）。
+    ここで足さない ``cms`` / ``privesc`` は実行中の scanner だけに加わり、checks には入らない。
+    """
+    from wscan.capability_manifest import get_default_checks
+    out = list(checks) if checks else get_default_checks()
+    if component_intel is None:
+        component_intel = "outdated_components" in out or _component_intel_config()["enabled"]
+    if tls_scan is None:
+        tls_scan = "tls_scan" in out or _tls_scan_enabled_by_config()
+    for name, wanted in (("ssti", ctf_mode), ("outdated_components", component_intel), ("tls_scan", tls_scan)):
+        if wanted and name not in out:
+            out.append(name)
+    return out
+
+
 class ScanEngine:
     """Main scanning engine — 4-phase pipeline."""
 
@@ -1336,8 +1357,8 @@ class ScanEngine:
         self.target_url = url.strip()
         self.monitor = monitor
         self.depth = depth
-        from wscan.capability_manifest import get_default_checks as _get_default_checks
-        self.checks = list(checks) if checks else _get_default_checks()
+        self.checks = resolve_engine_checks(
+            checks, ctf_mode=ctf_mode, component_intel=enable_component_intel, tls_scan=enable_tls_scan)
         self.timeout = timeout
         self.max_forms = max_forms
         self.headless = bool(headless)
@@ -1561,9 +1582,6 @@ class ScanEngine:
         self.concurrency = max(1, concurrency)
         # Multi-step attack flows (list[ScanFlow])
         self.flows: list[ScanFlow] = ScanFlow.list_from_dicts(flows or [])
-        if ctf_mode and "ssti" not in self.checks:
-            self.checks.append("ssti")
-
         # EOL コンポーネント検査（opt-in）。有効時のみ endoflife.date への照会設定を
         # self.component_intel に持ち、outdated_components を checks に追加する（既定 off＝スキャンの
         # ネット非依存を維持）。有効/無効は enable_component_intel（ダッシュボード/CLI 上書き）優先、
@@ -1586,9 +1604,6 @@ class ScanEngine:
             "timeout": _ci_cfg["timeout"],
             "nvd_api_key": _ci_cfg.get("nvd_api_key", os.environ.get("WSCAN_NVD_API_KEY", "")),
         }
-        if _ci_enabled and "outdated_components" not in self.checks:
-            self.checks.append("outdated_components")
-
         # TLS 設定不備検査（opt-in）。features.tls_scan=true で tls_scan を checks に追加。
         # 有効/無効は enable_tls_scan（ダッシュボード/CLI 上書き）優先。未指定なら、checks に
         # tls_scan が明示されていれば有効化し、無ければ config に従う。これで CLI/ダッシュボード
@@ -1598,8 +1613,6 @@ class ScanEngine:
             self.tls_scan_enabled = ("tls_scan" in self.checks) or _tls_scan_enabled_by_config()
         else:
             self.tls_scan_enabled = bool(enable_tls_scan)
-        if self.tls_scan_enabled and "tls_scan" not in self.checks:
-            self.checks.append("tls_scan")
 
         # CTF flag finder
         self.flag_finder: Optional[FlagFinder] = FlagFinder(ctf_flag_pattern) if ctf_mode else None

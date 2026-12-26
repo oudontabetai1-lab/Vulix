@@ -240,7 +240,8 @@ def surfaces(root: Path = ROOT) -> dict[str, set[str]]:
 
 def problems(found: dict[str, set[str]]) -> list[str]:
     """入口と宣言の食い違いを返す。"""
-    from wscan.settings_schema import FIELDS, NOT_ON_SCREEN, SETTINGS_PAGE, SOURCES, WIRING
+    from wscan.settings_schema import (FIELDS, NOT_ON_SCREEN, OPERATION_SCREENS, SETTINGS_PAGE,
+                                        SOURCES, WIRING)
 
     out: list[str] = []
     form = {field["key"] for field in FIELDS}
@@ -273,7 +274,7 @@ def problems(found: dict[str, set[str]]) -> list[str]:
                for name in sorted(found["request"] - accepted - INTERNAL_REQUEST - REQUEST_ALIASES))
 
     declared = set(WIRING) | set(SOURCES)
-    on_screen = form | SETTINGS_PAGE
+    on_screen = form | SETTINGS_PAGE | OPERATION_SCREENS
     out.extend(f"画面: {key} が画面に無いのに理由がありません"
                for key in sorted(declared - on_screen) if not NOT_ON_SCREEN.get(key, "").strip())
     out.extend(f"画面: {key} は画面にあるのに「置かない理由」が残っています"

@@ -53,6 +53,10 @@ jobs:
           tests/test_ui_knowledge_task_views.py
           tests/test_ui_monitor_auth_expiry.py
           tests/test_ui_monitor_connection_state.py
+          tests/test_ui_manual_crawl_remote_serve.py
+          tests/test_ui_ops_config_transfer.py
+          tests/test_serve_scan_resume_wiring.py
+          tests/test_ui_resume_scan_serve.py
           tests/test_ui_perf_benchmark.py
           tests/test_config_accounts_notifications_serve.py
           tests/test_scan_start_derived_keys_serve.py
