@@ -1,0 +1,192 @@
+"""画面（serve）からの中断した検査の再開。
+
+再開できるかの判定と、元の設定（秘密と伏せ字を除く）の読み出しだけを持つ。進捗の復元そのものは
+``ScanEngine`` の ``resume_dir``（CLI の ``--resume`` と同じ）が行う。
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Optional
+
+from wscan import checkpoint as cp
+from wscan import output_masks
+from wscan.terminal_outcome import terminal_outcome
+from wscan.url_scope import apply_url_masks, has_config_mark
+
+_SNAPSHOT_MAX_BYTES = 8 * 1024 * 1024
+
+# 元の設定から常に除く項目（値があれば「入力し直し」として名前だけ返す）。
+SECRET_KEYS = frozenset({
+    "auth_user", "auth_pass", "cookies", "low_priv_cookies", "headers", "bearer", "mfa_totp_uri",
+    "mfa_totp_secret", "mfa_totp_qr", "mfa_email_imap_password", "tls_client_cert_password", "accounts",
+})
+# 要求ごとの値と、引き継ぐと元の検査の成果物を書き換える出力先。
+_NOT_CARRIED = frozenset({"_client_nonce", "confirm", "resume_scan_id", "output_dir", "assessment_id"})
+
+AGENT_MESSAGE = (
+    "Agent の検査は画面から再開できません。CLI で "
+    "`python main.py agent <対象URL> --output <元の出力先> --resume` を実行してください。"
+)
+
+
+def _load_json(path: Path) -> dict:
+    try:
+        if not path.is_file() or path.stat().st_size > _SNAPSHOT_MAX_BYTES:
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def read_snapshot(scan_dir: Path) -> dict:
+    """``scan_config.json`` の設定（serve の検査だけが持つ。無い・壊れていれば空）。"""
+    config = _load_json(scan_dir / "scan_config.json").get("config")
+    return config if isinstance(config, dict) else {}
+
+
+def evidence_status(scan_dir: Path) -> str:
+    """``evidence.json`` の終了状態（無い・読めなければ空）。"""
+    path = scan_dir / "evidence.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    status = str(data.get("status") or "")
+    if status:
+        return "aborted" if data.get("aborted") is True else terminal_outcome(status)["status"]
+    # 旧 evidence（status なし）は findings 配列があれば完了扱い（履歴一覧と同じ）。
+    return "done" if isinstance(data.get("findings"), list) else ""
+
+
+def blocked_reason(scan_dir: Path, status: str, snapshot: dict) -> Optional[tuple[int, str]]:
+    """再開できない理由 ``(HTTP status, 文)``。checkpoint の中身は読まない（履歴の一覧でも使う）。"""
+    if status == "scanning":
+        return 409, "実行中の検査は再開できません。"
+    if (snapshot.get("agent_mode") or scan_dir.name.startswith("agent_")
+            or (scan_dir / "agent_state.json").is_file()):
+        return 409, AGENT_MESSAGE
+    if status == "done":
+        return 409, "完了した検査は再開する必要がありません。"
+    if not cp.checkpoint_path(scan_dir).is_file():
+        return 404, "再開用の記録（checkpoint.json）がないため再開できません。"
+    return None
+
+
+def open_source(scan_dir: Path, *, running: bool):
+    """``(state, None)``、再開できなければ ``(None, (HTTP status, 理由))``。"""
+    status = "scanning" if running else evidence_status(scan_dir)
+    blocked = blocked_reason(scan_dir, status, read_snapshot(scan_dir))
+    if blocked:
+        return None, blocked
+    state = cp.load_checkpoint(scan_dir)
+    if state is None or not state.target_url or not isinstance(state.target_url, str):
+        return None, (400, "再開用の記録（checkpoint.json）が壊れているため再開できません。")
+    return state, None
+
+
+def _marked(value) -> bool:
+    if isinstance(value, str):
+        return "***REDACTED***" in value or has_config_mark(value)
+    if isinstance(value, dict):
+        return any(_marked(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_marked(item) for item in value)
+    return False
+
+
+def _without_marks(value):
+    """伏せ字の値を落とす。一覧と複数行は該当の要素だけ、flow の入力値は空にする。"""
+    if isinstance(value, dict):
+        return {key: _without_marks(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_without_marks(item) for item in value if not (isinstance(item, str) and _marked(item))]
+    if isinstance(value, str) and _marked(value):
+        return "\n".join(line for line in value.split("\n") if not _marked(line))
+    return value
+
+
+def _mask_scope(config: dict):
+    """serve の検査が使うのと同じ、設定の URL の秘密を伏せる範囲。"""
+    return output_masks.scope(output_masks.config_urls(
+        targets=[config.get("url"), config.get("target_urls")], access=config.get("access_urls"),
+        exclude=config.get("exclude_urls"), flows=config.get("flows"),
+        proxy=config.get("proxy") or "", login_url=config.get("login_url") or ""))
+
+
+def nonsecret_config(config: dict) -> tuple[dict, list[str]]:
+    """保存した設定から ``(秘密と伏せ字を除いた設定, 入力し直しが要る項目名)``。"""
+    clean: dict = {}
+    needs: list[str] = []
+    for key, value in config.items():
+        if key in _NOT_CARRIED:
+            continue
+        if key in SECRET_KEYS:
+            if value not in ("", None, [], {}):
+                needs.append(key)
+            continue
+        if _marked(value):
+            needs.append(key)
+            value = _without_marks(value)
+            if value in ("", None, [], {}):
+                continue
+        clean[key] = value
+    return clean, needs
+
+
+def resume_info(scan_dir: Path, *, running: bool) -> dict:
+    """``GET /api/v1/scans/{id}/resume`` の本体。"""
+    state, blocked = open_source(scan_dir, running=running)
+    if blocked:
+        return {"resumable": False, "reason": blocked[1]}
+    snapshot = read_snapshot(scan_dir)
+    # 保存の時点で伏せてあるはずの URL も、返す前にもう一度同じ規則を通す。
+    with _mask_scope(snapshot):
+        config, needs = nonsecret_config(apply_url_masks(snapshot, output_masks.current_rules()))
+    target = state.target_url
+    if _marked(target) and "url" not in needs:
+        needs.append("url")
+    return {
+        "resumable": True,
+        "reason": "",
+        "target": target,
+        "checks": list(state.checks),
+        "completed_units": len(state.completed_units),
+        "mode": "hybrid" if snapshot.get("hybrid_mode") else "normal",
+        "config": config if snapshot else None,
+        "needs_input": needs,
+    }
+
+
+def request_error(scan_dir: Path, config: dict, checks: list[str], *,
+                  running: bool) -> Optional[tuple[int, str]]:
+    """再開の開始要求を断る理由。受け付けられれば ``None``。
+
+    *checks* は engine が実際に使う集合（``resolve_engine_checks``）。
+    """
+    state, blocked = open_source(scan_dir, running=running)
+    if blocked:
+        return blocked
+    if config.get("agent_mode"):
+        return 400, AGENT_MESSAGE
+    if config.get("checkpoint") is False:
+        return 400, "再開するには checkpoint（検査の進捗の保存）を有効にしてください。"
+    output_dir = config.get("output_dir")
+    if output_dir and Path(str(output_dir)).resolve() == scan_dir.resolve():
+        return 400, "元の検査と同じ出力先は指定できません。出力先を空にしてください。"
+    url = str(config.get("url") or "").strip()
+    # 伏せた形のままの URL は比較では一致するが、要求には使えない。
+    if _marked(url):
+        return 400, "対象 URL に伏せた値があります。元の URL を入力し直してください。"
+    # 保存した対象は伏せた形なので、serve の検査と同じ規則で伏せてから比べる。
+    with _mask_scope(config):
+        if not state.is_compatible_with(url, []):
+            return 409, "対象 URL が元の検査と一致しないため、続きから再開できません。"
+    added = sorted(set(checks) - set(state.checks))
+    if added:
+        return 409, (f"元の検査にない検査項目があるため、続きから再開できません: {', '.join(added)}。"
+                     "外すか、再開を解除して新しい検査にしてください。")
+    return None

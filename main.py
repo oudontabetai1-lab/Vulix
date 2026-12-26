@@ -4384,7 +4384,8 @@ async def run_serve(args):
             _paths = monitor.request_paths(cfg)
             _conn_error = monitor._llm_connection_error(cfg)
             _rejected = (monitor.saved_settings_error() or monitor._config_scope_error(cfg)
-                         or monitor._llm_policy_error(cfg) or (_conn_error[0] if _conn_error else ""))
+                         or monitor._llm_policy_error(cfg) or (_conn_error[0] if _conn_error else "")
+                         or (monitor.resume_error(cfg) or (0, ""))[1])
         except RequestPathError as exc:
             _rejected = str(exc)
         if _rejected:
@@ -4883,6 +4884,9 @@ async def run_serve(args):
                 _coerce_headers(cfg.get("headers")), cfg.get("bearer", "") or ""
             )
             _engine_args = engine_args_from_request(cfg, _CFG)
+            # 再開は検査 ID から解決した元の出力先だけを渡す（要求のパスは受けない）。
+            if _resume_dir := monitor.resume_dir(cfg):
+                _engine_args["resume_dir"] = _resume_dir
             # 出力先は受付で決めた ID と同じ名前にする（指定があればそのまま）。
             _engine_args["output_dir"] = _engine_args["output_dir"] or monitor.reserved_output_dir()
             # 画面で保存したサーバー設定のうち、次の検査から効くもの。
