@@ -993,12 +993,12 @@ def test_auto_config_call_is_reserved(server, provider):
         assert server.sent[0].body["generationConfig"]["maxOutputTokens"] == llm_budget.DEFAULT_MAX_OUTPUT_TOKENS
 
 
-@pytest.mark.parametrize("settings, warned", [
-    ({}, False),
-    ({"budget": {"tokens": 1}}, True),
-    ({"connections": [llm_settings.build_saved_connection({**CONN, "rpm": 1})]}, True),
+@pytest.mark.parametrize("settings, tokens", [
+    ({}, None),
+    ({"budget": {"tokens": 1}}, 1),
+    ({"connections": [llm_settings.build_saved_connection({**CONN, "rpm": 1})]}, None),
 ])
-def test_agent_start_warns_that_limits_do_not_apply(monkeypatch, tmp_path, capsys, settings, warned):
+def test_agent_start_resolves_scan_budget_without_warning(monkeypatch, tmp_path, capsys, settings, tokens):
     import main
 
     monkeypatch.setitem(main._CFG, "llm_raw", {})
@@ -1006,5 +1006,6 @@ def test_agent_start_warns_that_limits_do_not_apply(monkeypatch, tmp_path, capsy
                               _settings_path=lambda: tmp_path / "wscan_settings.json",
                               _load_settings=lambda: {"llm": settings})
     (tmp_path / "wscan_settings.json").write_text("{}", encoding="utf-8")
-    asyncio.run(main._warn_agent_llm_limits(monitor, {}))
-    assert monitor.emit_status.await_count == int(warned)
+    state = main._agent_scan_budget(monitor, {})
+    assert (state.budget.tokens if state is not None else None) == tokens
+    assert monitor.emit_status.await_count == 0

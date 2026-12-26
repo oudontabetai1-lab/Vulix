@@ -74,6 +74,7 @@ from .content_provenance import (
 )
 from .runtime_scope_guard import ScopePolicy, evaluate_scope
 from .request_logger import redact_url
+from .agent_llm_budget import AgentBudgetExhausted
 
 if TYPE_CHECKING:
     from wscan.monitor import MonitorServer
@@ -1070,7 +1071,7 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
                saved_connection=None,
                secret_store=None,
                role_params=None,
-               capabilities: dict | None = None):
+               capabilities: dict | None = None, budget_owner=None):
     """
     browser-use の BaseChatModel インスタンスを provider 名から生成する。
     """
@@ -1124,6 +1125,9 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
         if isinstance(v, int) and v > 0
     ]
     eff_max_output = min(max_candidates) if max_candidates else None
+    if budget_owner is not None and budget_owner.budgeted and eff_max_output is None:
+        from .agent_llm_budget import DEFAULT_MAX_OUTPUT
+        eff_max_output = DEFAULT_MAX_OUTPUT
     eff_temp = getattr(role_params, "temperature", None)
     cap_re = (caps.get("reasoning_effort") or {}).get("state", "unknown")
     eff_effort = (
@@ -1135,7 +1139,8 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
 
     def _guard(model_obj, key=None):
         spec = saved_spec if saved_spec is not None else llm_gate.spec_for(
-            provider, openai_base_url=resolved_base, ollama_url=ollama_url.rstrip("/"), api_key=key)
+            provider, openai_base_url=resolved_base, ollama_url=ollama_url.rstrip("/"), api_key=key,
+            connection_id=str(getattr(budget_owner.connection(), "id", "default")) if budget_owner else "default")
         if saved_spec is not None:
             client = llm_gate.isolate_saved_sdk_client(
                 model_obj.get_client(), provider, spec, secret_store,
@@ -1147,9 +1152,19 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
             # spec と同じ時点の 1 個に固定する。
             client = model_obj.get_client()
             model_obj.get_client = lambda: client
+        if provider == "ollama" and budget_owner is not None:
+            client = model_obj.get_client()
+            original_chat = client.chat
+            async def counted_chat(*args, **kwargs):
+                response = await original_chat(*args, **kwargs)
+                from . import llm_budget
+                llm_budget.note_usage("ollama", response)
+                return response
+            client.chat = counted_chat
+            model_obj.get_client = lambda: client
         return llm_gate.guard_model(
             model_obj, spec, role="agent", policy=policy, max_retries=max_retries,
-            concurrency=eff_concurrency)
+            concurrency=eff_concurrency, budget_owner=budget_owner)
 
     if provider == "claude":
         from browser_use.llm import ChatAnthropic
@@ -1424,6 +1439,7 @@ class AgentBrowserScanner:
         secret_store=None,
         config_snapshot=None,
         llm_api_key: str | None = None,
+        scan_budget_state=None,
     ):
         # CDP / SecurityWatchdog が scheme 無し URL を拒否するため補完する。
         raw_target_url = str(target_url or "").strip()
@@ -1506,6 +1522,9 @@ class AgentBrowserScanner:
         self.llm_api_key = llm_api_key
         self.llm_connection_trace: dict[str, str] = {}
         self.llm_input_block_gaps: list[str] = []
+        self.scan_budget_state = scan_budget_state
+        from .agent_llm_budget import AgentBudget
+        self._llm_budget = AgentBudget(self)
         self.allowed_llm_endpoints = allowed_llm_endpoints
 
         from .request_logger import RequestLogger
@@ -2880,6 +2899,7 @@ class AgentBrowserScanner:
                 secret_values=secrets_to_mask,
                 auth_secret_material=self._auth_secret_material(),
             )
+            self._llm_budget.attach_checkpoint()
 
             def audit(status, reason="", *, details=None):
                 self._harness.record_dispatch_event(
@@ -2920,6 +2940,7 @@ class AgentBrowserScanner:
                 api_key_override=self.llm_api_key,
                 saved_connection=self.saved_connection,
                 secret_store=self.secret_store,
+                budget_owner=self._llm_budget,
             )
             try:
                 from browser_use.llm.messages import SystemMessage, UserMessage
@@ -3040,6 +3061,10 @@ class AgentBrowserScanner:
                     cancelled=True,
                 ).value
             raise
+        except AgentBudgetExhausted:
+            await self._llm_budget.finish(result)
+            result.coverage_gaps = list(dict.fromkeys([*result.coverage_gaps, *self.llm_input_block_gaps]))
+            return result
         except ExplorationAdapterDenied as exc:
             result.success = False
             result.error = exc.reason
@@ -3121,6 +3146,11 @@ class AgentBrowserScanner:
             if rerr := (_snap.role_error(_agent_role) if hasattr(_snap, "role_error") else ""):
                 result.error = rerr
                 return result
+        try:
+            self._llm_budget.preflight()
+        except ValueError as exc:
+            result.error = str(exc)
+            return result
         await self._select_llm_connection()
         if self.execution_profile == ExecutionProfile.EXPLORATION_ONLY.value:
             return await self._run_exploration(result)
@@ -3148,7 +3178,8 @@ class AgentBrowserScanner:
                              saved_connection=self.saved_connection,
                              secret_store=self.secret_store,
                              role_params=_role_params,
-                             capabilities=_cached_caps)
+                             capabilities=_cached_caps,
+                             budget_owner=self._llm_budget)
         except (RuntimeError, ImportError, llm_gate.LLMDenied) as e:
             # ImportError(ModuleNotFoundError 含む)= browser-use 未導入。`_build_llm` は
             # `from browser_use.llm import ...` を実行するため、後段の except ImportError より
@@ -3211,6 +3242,7 @@ class AgentBrowserScanner:
                     and (self.harness_output_dir / "agent_state.json").exists()
                 )
                 return result
+            self._llm_budget.attach_checkpoint()
             if self._harness.notes_discarded:
                 self._observability_notes.append(
                     f"agent_notes_discarded:{self._harness.notes_discarded}"
@@ -3362,6 +3394,9 @@ class AgentBrowserScanner:
                     if hasattr(res, "completion"):
                         _resp_chars = len(str(res.completion))
                     return res
+                except AgentBudgetExhausted as exc:
+                    _exc, _status = exc, "budget"
+                    raise
                 except Exception as exc:
                     if _status == "blocked":
                         # 送信前に自分で止めた呼び出しを transient/timeout に上書きしない
@@ -3414,6 +3449,9 @@ class AgentBrowserScanner:
 
         try:
             from browser_use import Agent, BrowserSession
+            if self._llm_budget.limited:
+                from .agent_llm_budget import budget_agent_class
+                Agent = budget_agent_class(Agent)
             try:
                 from browser_use import Controller
             except ImportError:
@@ -3872,6 +3910,8 @@ class AgentBrowserScanner:
                 for err in errors[:3]:
                     console.print(f"    [dim]{output_masks.clip(str(err), 120)}[/dim]")
 
+        except AgentBudgetExhausted:
+            await self._llm_budget.finish(result)
         except ImportError:
             result.error = "browser-use がインストールされていません。pip install browser-use を実行してください。"
             if self._harness:

@@ -3328,7 +3328,7 @@ class ScanEngine:
         if state is None:
             state = cp.CheckpointState(target_url=self.target_url, checks=list(self.checks))
         budget = getattr(getattr(self, "payload_gen", None), "scan_budget_state", None)
-        if budget is not None:
+        if budget is not None and not getattr(budget, "resume_source_restored", False):
             budget.restore(state.llm_usage)  # 前回の使用量を持ち越す
         self.checkpoint = state
         self._save_checkpoint()

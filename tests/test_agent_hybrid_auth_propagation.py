@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 import pytest
 import uvicorn
@@ -33,6 +34,7 @@ def test_agent_and_hybrid_phase1_kwargs_propagation(tmp_path, monkeypatch, mode)
         "llm": "none",
         "agent_mode": is_agent,
         "hybrid_mode": not is_agent,
+        "llm_budget_tokens": 100000,
         "mfa_totp_secret": "JBSWY3DPEHPK3PXP",
         "storage_state": "output/uploads/storage.json",
         "target_urls": ["http://fixture.test/api"],
@@ -79,6 +81,8 @@ def test_agent_and_hybrid_phase1_kwargs_propagation(tmp_path, monkeypatch, mode)
         def __init__(self, **kwargs):
             self.output_dir = tmp_path
             self.wave_errors = []
+            self.payload_gen = SimpleNamespace(scan_budget_state=None)
+            self._persist_llm_usage = lambda: True
             fake_scan_engines.append(self)
 
         async def run(self):
@@ -103,6 +107,9 @@ def test_agent_and_hybrid_phase1_kwargs_propagation(tmp_path, monkeypatch, mode)
     monkeypatch.setattr(sys, "argv", ["main.py", "serve", "--host", "127.0.0.1", "--port", "19876"])
 
     asyncio.run(asyncio.wait_for(main.run_serve(main.parse_args()), timeout=5))
+    assert captured_kwargs[0]["scan_budget_state"].budget.tokens == 100000
+    if not is_agent:
+        assert fake_scan_engines[0].payload_gen.scan_budget_state is captured_kwargs[0]["scan_budget_state"]
 
     assert len(captured_kwargs) >= 1
     kw = captured_kwargs[0]

@@ -22,7 +22,7 @@ import socket
 import threading
 import time
 import weakref
-from contextlib import contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import cached_property
@@ -736,8 +736,8 @@ def check_request(bound: Bind | None, method: str, url: str, headers, *, verify:
 
 def _reserve(bound: Bind) -> str:
     """検査の最後に、推論の送信へ有効な予約が付いているかを確かめる（券はここで使い切る）。"""
-    # Agent の実行中の予算境界は未対応（起動時に警告する）。一覧・事前確認は数えない。
-    if bound.purpose == "agent" or bound.operation not in (*INFERENCE.values(), "POST /api/chat"):
+    # 一覧・起動前の可用性確認は推論ではないので数えない。
+    if bound.operation not in (*INFERENCE.values(), "POST /api/chat"):
         return ""
     from . import llm_budget
 
@@ -1054,7 +1054,7 @@ def connection_semaphore(connection_id: str, revision: int, limit: int) -> async
 
 def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
                 policy: llm_privacy.LLMPrivacyPolicy, max_retries: int = 0,
-                concurrency: int | None = None) -> Any:
+                concurrency: int | None = None, budget_owner=None) -> Any:
     """browser-use のモデルの呼び出しを bind の中で行う。
 
     ``ainvoke`` / ``invoke`` は一時的な失敗を ``max_retries`` 回まで試し直す（試行ごとに bind する）。
@@ -1073,10 +1073,26 @@ def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
         if bound is not None and bound.denied:
             state["denied"] = bound.denied
         if state["denied"]:
+            if state["denied"] == "budget" and budget_owner is not None:
+                from .agent_llm_budget import AgentBudgetExhausted
+                budget_owner.reason = "llm_budget_exhausted:send_boundary"
+                raise AgentBudgetExhausted(budget_owner.reason)
             raise LLMDenied(state["denied"])
 
     def _bind():
-        return bind_spec(spec, purpose="agent", role=role, operation=operation, policy=policy)
+        return bind_spec(spec, purpose="agent", role=role, operation=operation, policy=policy,
+                         scan_limited=bool(budget_owner is not None and budget_owner.limited))
+
+    @asynccontextmanager
+    async def _attempt(args, kwargs):
+        if budget_owner is None or not budget_owner.limited:
+            yield
+            return
+        from .agent_llm_budget import DEFAULT_MAX_OUTPUT
+        maximum = (getattr(llm, "max_tokens", None) or getattr(llm, "max_completion_tokens", None)
+                   or (getattr(llm, "ollama_options", None) or {}).get("num_predict") or DEFAULT_MAX_OUTPUT)
+        async with budget_owner.attempt(args, kwargs, int(maximum)):
+            yield
 
     def _wrap_async(original):
         async def call(*args, **kwargs):
@@ -1088,7 +1104,11 @@ def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
                 try:
                     with _bind() as bound:
                         try:
-                            return await original(*args, **kwargs)
+                            async with _attempt(args, kwargs):
+                                response = await original(*args, **kwargs)
+                                if budget_owner is not None:
+                                    budget_owner.note_usage(response)
+                                return response
                         except Exception as exc:
                             delay = _retry_delay(bound, exc, attempt) if attempt < max_retries else None
                             if delay is None:
@@ -1104,6 +1124,9 @@ def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
     def _wrap_stream(original):
         async def call(*args, **kwargs):
             _check()
+            if budget_owner is not None and budget_owner.limited:
+                # 導入済み browser-use は ainvoke のみ。未知の逐次経路は券なしで送らない。
+                raise LLMDenied("budget")
             async with (_sem() or nullcontext()):
                 with _bind() as bound:
                     try:
@@ -1115,6 +1138,8 @@ def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
 
     def _wrap_sync(original):
         def call(*args, **kwargs):
+            if budget_owner is not None and budget_owner.limited:
+                raise LLMDenied("budget")
             for attempt in itertools.count():
                 _check()
                 with _bind() as bound:
@@ -1132,6 +1157,8 @@ def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
     def _wrap_sync_stream(original):
         def call(*args, **kwargs):
             _check()
+            if budget_owner is not None and budget_owner.limited:
+                raise LLMDenied("budget")
             with _bind() as bound:
                 try:
                     yield from original(*args, **kwargs)

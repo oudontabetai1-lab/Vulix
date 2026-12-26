@@ -1254,7 +1254,9 @@ async def _run_with_abort_monitor(operation, monitor, *, phase_label: str):
             if str(command).lower().strip() in ("abort", "q"):
                 _mark_scan_aborted(monitor)
                 return
-            if not unsupported_command_reported:
+            if str(command).lower().strip() in ("resume", "r") and getattr(monitor, "agent_budget_resume", None) is not None:
+                monitor.agent_budget_resume.set()
+            elif not unsupported_command_reported:
                 await report_unsupported_command()
 
     abort_task = asyncio.create_task(wait_for_abort())
@@ -1447,10 +1449,11 @@ async def _emit_hybrid_incomplete_terminal(monitor, handoff):
     )
     # status event は warning に留め、terminal status は scan_complete で一度だけ確定する。
     await monitor.emit_status(message, "warning")
+    findings = [finding.to_dict() for finding in (getattr(handoff, "findings", []) or [])]
     await monitor.emit("scan_complete", {
         "status": "incomplete",
-        "findings": [],
-        "total_findings": 0,
+        "findings": findings,
+        "total_findings": len(findings),
         "coverage_gaps": list(getattr(handoff, "coverage_gaps", []) or []),
     })
 
@@ -1715,29 +1718,38 @@ def _agent_saved_fallback_state(monitor, cfg: dict, role: str, base: str = ""):
     return SavedLLM(saved_raw, corrupt, yaml_cfg, explicit_default=True, explicit_target=explicit)
 
 
-async def _warn_agent_llm_limits(monitor, cfg: Optional[dict] = None) -> None:
-    """予算・レート上限があるのに Agent を起動するときは、まだ効かないことを開始時に知らせる。"""
+def _agent_scan_budget(monitor, cfg=None):
+    """Agent と偵察に共通の検査予算を解決する。"""
     from wscan import llm_budget, llm_settings
-
-    saved_raw, _corrupt = _load_saved_llm_state(monitor)
-    loaded = llm_settings.load_saved_llm(saved_raw)
-    yaml_cfg = (monitor.llm_yaml_cfg if (monitor is not None and monitor.llm_yaml_cfg is not None)
-                else _CFG.get("llm_raw"))
-    yaml_cfg = yaml_cfg if isinstance(yaml_cfg, dict) else {}
-    connections = [*loaded.connections, *(yaml_cfg.get("connections") or [])]
-    if not (
-        llm_budget.env_budget() or yaml_cfg.get("budget") or loaded.budget
-        or any((cfg or {}).get(f"llm_budget_{key}") for key in llm_budget.ENV_BUDGET)
-        or any(isinstance(c, dict) and any(c.get(k) is not None for k in ("rpm", "tpm", "budget"))
-               for c in connections)
-    ):
-        return
-    message = "LLM の予算・レート上限は、Agent の実行中（Hybrid の偵察を含む）にはまだ効きません"
-    from rich.console import Console
-
-    Console().print(f"[yellow]{message}[/yellow]")
-    if monitor is not None:
-        await monitor.emit_status(message, "warning")
+    cfg = cfg or {}
+    raw, _corrupt = _load_saved_llm_state(monitor)
+    saved = llm_settings.load_saved_llm(raw).budget
+    yaml_cfg = (monitor.llm_yaml_cfg if monitor is not None and monitor.llm_yaml_cfg is not None
+                else _CFG.get("llm_raw")) or {}
+    budget = llm_budget.resolve_scan_budget(
+        {key: cfg.get(f"llm_budget_{key}") for key in llm_budget.ENV_BUDGET},
+        llm_budget.env_budget(), yaml_cfg.get("budget"), saved)
+    state = llm_budget.ScanBudgetState(budget) if budget else None
+    if cfg.get("hybrid_mode") and monitor is not None and monitor.resume_dir(cfg):
+        if error := monitor.resume_error(cfg):
+            raise llm_budget.BudgetConfigError(error[1])
+        from wscan import checkpoint
+        source = monitor.resume_dir(cfg)
+        saved_state = checkpoint.load_checkpoint(source)
+        if saved_state is None:
+            raise llm_budget.BudgetConfigError("再開元の checkpoint を読めません。")
+        if state is not None:
+            state.restore(saved_state.llm_usage)
+            state.resume_source_restored = True
+            def persist():
+                saved_state.llm_usage = state.snapshot()
+                try:
+                    checkpoint.save_checkpoint(source, saved_state)
+                    return True
+                except (OSError, ValueError):
+                    return False
+            state.on_change = persist
+    return state
 
 
 def _saved_limit(cfg: dict, key: str, value, saved_value):
@@ -2626,6 +2638,10 @@ Examples:
             "Available: " + ", ".join(_AGENT_CHECKS)
         ),
     )
+    agent.add_argument("--llm-budget-tokens", type=int, default=None, metavar="N",
+                       help="この Agent 実行の LLM token 上限（resume では使用量を引き継ぎます）。")
+    agent.add_argument("--llm-budget-cost-usd", type=float, default=None, metavar="USD",
+                       help="この Agent 実行の LLM 費用上限。すべての候補の単価が必要です。")
     agent.add_argument(
         "--max-steps", type=int, default=100, metavar="N",
         help="Maximum agent steps before stopping (default: 100)",
@@ -3348,7 +3364,14 @@ async def run_agent(args):
         ),
         saved_connection=_agent_saved,
     )
-    await _warn_agent_llm_limits(None)
+    from wscan.llm_budget import BudgetConfigError
+    try:
+        _agent_llm_kwargs["scan_budget_state"] = _agent_scan_budget(None, vars(args))
+    except BudgetConfigError as exc:
+        from rich.markup import escape
+        args._scan_terminal_status = "failed"
+        _print_terminal_outcome(console, "failed", escape(str(exc)))
+        return AgentScanResult(target_url=args.url, error="llm_budget_invalid", success=False)
 
     if getattr(args, "no_monitor", False):
         monitor = MonitorServer(port=args.port)
@@ -3445,7 +3468,16 @@ async def run_agent(args):
             )
             from wscan.open_policy import open_in_browser
             open_in_browser(dashboard_url)
-            result = await engine.run()
+            from wscan import llm_budget
+            if (_agent_llm_kwargs.get("scan_budget_state") is not None
+                    or llm_budget.has_limits(_agent_llm_kwargs.get("saved_connection"))
+                    or any(llm_budget.has_limits(conn) for conn in getattr(
+                        _agent_llm_kwargs.get("config_snapshot"), "connections", ()))):
+                result, aborted = await _run_with_abort_monitor(engine.run, monitor, phase_label="Agent")
+                if aborted:
+                    return AgentScanResult(target_url=args.url, error="agent_aborted", success=False)
+            else:
+                result = await engine.run()
             completed_result = result
             from wscan.terminal_outcome import agent_result_outcome
             outcome = agent_result_outcome(result)
@@ -4603,7 +4635,6 @@ async def run_serve(args):
                         "findings": [], "completion_reasons": [_agent_block],
                     })
                     return
-                await _warn_agent_llm_limits(monitor, cfg)
                 agent_engine = AgentEngine(
                     url=url,
                     output_dir=monitor.reserved_output_dir(),
@@ -4621,6 +4652,7 @@ async def run_serve(args):
                     llm_max_retries=_saved_limit(cfg, "llm_max_retries", _serve_ints["llm_max_retries"],
                                                  _agent_saved.max_retries if _agent_saved else None),
                     saved_connection=_agent_saved,
+                    scan_budget_state=_agent_scan_budget(monitor, cfg),
                     checks=checks,
                     headless=bool(cfg.get("headless", True)),
                     auth_user=cfg.get("auth_user", "") or "",
@@ -4723,6 +4755,7 @@ async def run_serve(args):
         handoff = None
         hybrid_recon_errors: list = []
         hybrid_recon_incomplete = False
+        shared_llm_budget = _agent_scan_budget(monitor, cfg) if cfg.get("hybrid_mode") else None
         if cfg.get("hybrid_mode"):
             from wscan.agent_engine import AgentEngine
             from wscan.permission_boundary import scan_config_launch_denial
@@ -4788,7 +4821,6 @@ async def run_serve(args):
             try:
                 if _recon_skip_reason:
                     raise _SkipHybridRecon()
-                await _warn_agent_llm_limits(monitor, cfg)
                 recon_engine = AgentEngine(
                     url=url,
                     llm_provider=_rc_prov,
@@ -4804,6 +4836,7 @@ async def run_serve(args):
                     llm_max_retries=_saved_limit(cfg, "llm_max_retries", _serve_ints["llm_max_retries"],
                                                  _recon_saved.max_retries if _recon_saved else None),
                     saved_connection=_recon_saved,
+                    scan_budget_state=shared_llm_budget,
                     checks=checks,
                     headless=bool(cfg.get("headless", True)),
                     auth_user=cfg.get("auth_user", "") or "",
@@ -4846,6 +4879,7 @@ async def run_serve(args):
                     handoff = _mark_hybrid_handoff_incomplete(
                         None, "empty_handoff"
                     )
+                continue_to_phase2 = continue_to_phase2 and not getattr(handoff, "llm_stop", False)
                 seed_urls = getattr(handoff, "discovered_urls", []) or []
                 agent_findings = getattr(handoff, "findings", []) or []
                 hybrid_recon_errors = _hybrid_handoff_wave_errors(handoff)
@@ -5005,6 +5039,9 @@ async def run_serve(args):
                     )
                 ),
             )
+            if shared_llm_budget is not None:
+                engine.payload_gen.scan_budget_state = shared_llm_budget
+                shared_llm_budget.on_change = engine._persist_llm_usage
             _record_withheld(engine, monitor)
             if _scan_saved is not None and engine.payload_gen.config_snapshot.corrupt_blocked:
                 await monitor.emit_status(f"⚠ {engine.payload_gen.config_snapshot.unusable_reasons[-1]}", "warning")
@@ -5152,6 +5189,11 @@ async def run_serve(args):
                 raise
             except Exception as exc:
                 args._scan_terminal_status = "failed"
+                findings = list(monitor.api_findings)  # 失敗の前に見つかった結果は残す
+                await monitor.emit("scan_complete", {
+                    "status": "failed", "findings": findings, "total_findings": len(findings),
+                    "completion_reasons": ["scan_configuration_or_execution_failed"],
+                })
                 # ここは伏せる範囲の外なので、例外が持ち出した規則で伏せる。
                 from wscan.url_scope import apply_url_masks
                 _print_terminal_outcome(
