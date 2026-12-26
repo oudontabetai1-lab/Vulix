@@ -750,6 +750,20 @@ def _reserve(bound: Bind) -> str:
 # ── httpx hook とクライアント ─────────────────────────────────────────────
 
 
+_sent_log: ContextVar[list | None] = ContextVar("wscan_llm_sent_log", default=None)
+
+
+@contextmanager
+def count_sends():
+    """この中で検査を通って送った推論の要求を集める（送ったかどうかの観測用）。"""
+    log: list = []
+    token = _sent_log.set(log)
+    try:
+        yield log
+    finally:
+        _sent_log.reset(token)
+
+
 def _needs_dns(bound: Bind | None, request: httpx.Request, proxy_active: bool) -> bool:
     if bound is None:
         return False
@@ -772,6 +786,8 @@ def _enforce(request: httpx.Request, verify: Any, resolved: tuple[str, ...] = ()
             bound.denied = reason
         raise LLMDenied(reason)
     bound.sent, bound.response = True, None
+    if (log := _sent_log.get()) is not None and bound.operation in (*INFERENCE.values(), "POST /api/chat"):
+        log.append(bound.operation)
 
 
 def _on_response(response: httpx.Response) -> None:

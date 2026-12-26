@@ -709,6 +709,39 @@ def test_a_pause_in_a_child_task_moves_the_field_gate(tmp_path):
     assert asyncio.run(field()) >= 100.04
 
 
+def triage_engine(connections, role_connections=None):
+    from wscan.triage import TriageEngine, TriageReport
+
+    engine = TriageEngine.__new__(TriageEngine)
+    engine.llm_provider = "ollama"
+    engine.ollama_model = engine.openai_model = engine.gemini_model = engine.claude_model = ""
+    engine.ollama_url, engine.openai_base_url, engine.role_models = BASE, "", {}
+    engine.llm_connections, engine.role_connections = connections, role_connections
+    engine.target_url = URL
+    engine.report = TriageReport(target_url=URL)
+    return engine
+
+
+FAR = "http://10.0.0.9:11434"
+
+
+@pytest.mark.parametrize("connections, roles, sends, reason", [
+    ([ollama_conn("default", price={"input": 1, "output": 1}, budget={"cost_usd": 100})], None, 1, ""),
+    ([ollama_conn("default", FAR, budget={"cost_usd": 100})], None, 0, "単価"),
+    ([ollama_conn("default", budget={"tokens": 5})], None, 0, "llm_budget:connection:triage"),
+    ([ollama_conn("default"), ollama_conn("far", FAR, budget={"cost_usd": 1})], {"payload": "far"}, 1, ""),
+], ids=["priced", "unpriced", "over-budget", "unpriced-but-unused"])
+def test_triage_says_why_it_sent_nothing(server, connections, roles, sends, reason):
+    server.handler = lambda _r: reply("ollama", "STRATEGY")
+    engine = triage_engine(connections, roles)
+    text = asyncio.run(engine._llm_analyse())
+    sent = [request for request in server.sent if request.url.endswith("/api/generate")]
+    assert len(sent) == sends and (text == "STRATEGY") == bool(sends)
+    assert (engine.report.llm_bytes_sent > 0) == bool(sends)
+    assert reason in engine.report.llm_error and bool(engine.report.llm_error) == bool(reason)
+    assert ("llm_error" in engine.report.to_dict()) == bool(reason)
+
+
 def test_report_lists_what_the_budget_skipped(tmp_path):
     from wscan.report import ReportGenerator
 
