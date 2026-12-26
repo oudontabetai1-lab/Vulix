@@ -95,6 +95,7 @@ class AgentHandoffData:
     coverage_gaps: list = field(default_factory=list)
     network_guard_errors: list = field(default_factory=list)
     incomplete_reason: str = ""
+    llm_stop: bool = False
 
 # Base output directory (same convention as ScanEngine)
 OUTPUT_BASE = Path.cwd() / "output"
@@ -211,6 +212,7 @@ class AgentEngine:
         secret_store=None,
         config_snapshot=None,
         llm_api_key: str | None = None,
+        scan_budget_state=None,
     ):
         from .agent_harness import parse_runtime_profile
         from .permission_boundary import parse_execution_profile
@@ -234,6 +236,7 @@ class AgentEngine:
         self.secret_store = secret_store
         self.config_snapshot = config_snapshot
         self.llm_api_key = llm_api_key
+        self.scan_budget_state = scan_budget_state
         self.checks = checks if checks is not None else ["xss", "sqli", "ssti", "os", "path_traversal", "ssrf"]
         self.headless = headless
         self.auth_user = auth_user
@@ -362,6 +365,7 @@ class AgentEngine:
             secret_store=self.secret_store,
             config_snapshot=self.config_snapshot,
             llm_api_key=self.llm_api_key,
+            scan_budget_state=self.scan_budget_state,
             agent_jit_context=self.agent_jit_context,
             experience_memory=self.agent_experience_memory,
             grounding_tools=self.grounding_tools,
@@ -602,6 +606,7 @@ class AgentEngine:
             secret_store=self.secret_store,
             config_snapshot=self.config_snapshot,
             llm_api_key=self.llm_api_key,
+            scan_budget_state=self.scan_budget_state,
             agent_jit_context=self.agent_jit_context,
             experience_memory=self.agent_experience_memory,
             grounding_tools=self.grounding_tools,
@@ -614,6 +619,7 @@ class AgentEngine:
         result.network_guard_errors = list(getattr(scanner, "_network_guard_errors", ()))
         self.wave_errors.extend(result.network_guard_errors)
         self.wave_errors.extend(getattr(scanner, "_observability_notes", ()))
+        budget_stopped = str(result.error or "").startswith("llm_budget_exhausted:")
         if result.network_guard_errors:
             result.success = False
             result.coverage_gaps = list(dict.fromkeys([
@@ -632,7 +638,7 @@ class AgentEngine:
         # 「偵察完了」と誤表示しない。呼び出し側の Hybrid 失敗ブランチ（seed 無しで Phase 2 を
         # 続行＋警告）へ委ねるため送出する。`_run_with_time_window_monitor` は
         # `operation_task.result()` で再送出し、caller の except へ伝播する。
-        if outcome["status"] == "failed":
+        if outcome["status"] == "failed" and not budget_stopped:
             if self.monitor:
                 await self.monitor.emit_status(
                     outcome["label"], "warning"
@@ -641,6 +647,16 @@ class AgentEngine:
 
         findings = _convert_agent_findings(result.findings)
 
+        action = getattr(self.config_snapshot, "on_llm_exhausted", "continue")
+        budget_stop = budget_stopped and (action == "stop" or (
+            action == "pause" and (self.monitor is None or not self.monitor.has_operator())))
+        if budget_stopped and scanner._harness is not None:
+            scanner._harness._atomic_write_json(self.output_dir / "evidence.json", {
+                "target": self.url, "success": False, "error": result.error,
+                "status": "incomplete", "coverage_gaps": result.coverage_gaps,
+                "findings": [finding.to_dict() for finding in findings],
+                "observability": _agent_observability(self.wave_errors),
+            })
         # URL リストを生成: ターゲット URL を先頭に、重複を除去
         all_urls = [self.url]
         for u in result.memory.visited_urls:
@@ -654,7 +670,8 @@ class AgentEngine:
         # （run() の incomplete_empty と同型）。ただし URL を1つでも発見していれば
         # partial recon として有効なので、到達性の価値を捨てず handoff を返す。
         if (
-            outcome["status"] in {"incomplete", "aborted"}
+            not budget_stopped
+            and outcome["status"] in {"incomplete", "aborted"}
             and not findings
             and len(all_urls) <= 1
         ):
@@ -686,9 +703,10 @@ class AgentEngine:
             network_guard_errors=list(
                 getattr(result, "network_guard_errors", []) or []
             ),
+            llm_stop=bool(budget_stop),
             incomplete_reason=(
-                outcome["reason"] or "agent_recon_incomplete"
-                if outcome["status"] in {"incomplete", "aborted"}
+                result.error if budget_stopped else outcome["reason"] or "agent_recon_incomplete"
+                if budget_stopped or outcome["status"] in {"incomplete", "aborted"}
                 else ""
             ),
         )

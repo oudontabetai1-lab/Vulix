@@ -723,6 +723,7 @@ class AgentRunState:
     episode_outcomes: list[dict] = field(default_factory=list)
     # 探索 Planner の checkpoint。旧 checkpoint は空で読み込む。
     exploration_plan: dict = field(default_factory=dict)
+    llm_usage: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         data = asdict(self)
@@ -732,6 +733,8 @@ class AgentRunState:
         data["schema_version"] = SCHEMA_VERSION
         if not self.notes:
             data.pop("notes", None)
+        if not self.llm_usage:
+            data.pop("llm_usage", None)
         return data
 
     @classmethod

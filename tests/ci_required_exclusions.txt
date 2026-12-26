@@ -1,4 +1,5 @@
 # Explicitly excluded from the required test job; run only in non-required suites.
+tests/test_agent_llm_budget.py # real browser-use SDKs, loopback HTTP server and Chromium; run in the related Agent suite
 tests/benchmarks/test_agent_eval_gate.py # excluded from required CI selection
 tests/benchmarks/test_agent_replay_gate.py # excluded from required CI selection
 tests/benchmarks/test_agent_scorecard_math.py # excluded from required CI selection
