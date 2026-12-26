@@ -236,7 +236,11 @@
       Object.keys(input).forEach((name) => {
         if (IGNORED.has(name)) return;
         if (name === 'toggles' && isObject(input[name])) {
-          Object.keys(input[name]).forEach((t) => entries.set(`toggles.${t}`, input[name][t]));
+          // 旧画面は、この画面では toggles の外にある切り替えも toggles の下に書き出す。
+          Object.keys(input[name]).forEach((t) => {
+            const flat = !byKey.has(`toggles.${t}`) && byKey.get(t)?.type === 'boolean';
+            entries.set(flat ? t : `toggles.${t}`, input[name][t]);
+          });
           return;
         }
         const alias = Object.keys(REQUEST_NAMES).find((k) => REQUEST_NAMES[k] === name)

@@ -138,6 +138,19 @@ def test_import_lists_what_it_cannot_apply_and_cancel_changes_nothing(ui_harness
     ui_harness.assert_no_errors(page)
 
 
+def test_import_reads_old_screen_toggles_that_are_plain_settings_here(ui_harness):
+    page = _open_setup(ui_harness)
+    before = page.evaluate(PAYLOAD)
+    keys = ("header_scope_enforce", "popup_header_intercept")
+    _import(page, _config(toggles={key: not before[key] for key in keys}))
+    assert "知らない項目" not in _dialog_text(page)
+    page.check("dialog.confirm-dialog input[type=checkbox]")  # 片方は危険な側への変更。
+    _confirm(page)
+    after = page.evaluate(PAYLOAD)
+    assert {key: after[key] for key in keys} == {key: not before[key] for key in keys}
+    ui_harness.assert_no_errors(page)
+
+
 def test_import_rejects_files_that_are_not_scan_settings(ui_harness):
     page = _open_setup(ui_harness)
     before = page.evaluate(PAYLOAD)
