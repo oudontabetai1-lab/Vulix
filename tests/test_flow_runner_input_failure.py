@@ -50,6 +50,29 @@ def test_non_finite_or_huge_timeouts_are_rejected():
     assert FlowStep.from_dict({"action": "wait", "timeout": "2.5"}).timeout == 2.5
 
 
+def test_wait_uses_the_milliseconds_sent_by_the_screen():
+    # /app の Setup は wait の時間を ms で送る。読まないと必ず既定の 5 秒になる。
+    assert FlowStep.from_dict({"action": "wait", "target": "1500", "ms": 1500}).timeout == 1.5
+    assert FlowStep.from_dict({"action": "wait", "ms": 0}).timeout == 0
+    assert FlowStep.from_dict({"action": "wait", "ms": 1500, "timeout": 2}).timeout == 2
+    assert FlowStep.from_dict({"action": "wait"}).timeout == 5.0
+    assert FlowStep.from_dict({"action": "click", "ms": 1}).timeout == 5.0
+
+
+def test_intake_rejects_step_numbers_the_engine_cannot_use():
+    # 受付で断らないと、検査を受け付けた後で engine の構築が失敗する。
+    from wscan.monitor import _flow_validation_error
+
+    def error(**step):
+        return _flow_validation_error([{"name": "x", "steps": [{"action": "wait", **step}]}])
+
+    for bad in (-1, 600_001, "abc", [1], {}, 10 ** 400):
+        assert "600000" in (error(ms=bad) or ""), bad
+    assert error(timeout="nan")
+    for good in (0, 1500, "1500", 600_000, "", None):
+        assert error(ms=good) is None, good
+
+
 def test_fill_value_with_rich_markup_does_not_fail_flow():
     # 記録値に Rich markup（`[/admin]`）があっても fill 成功後に MarkupError で前提失敗扱いにしない。
     browser = _FakeBrowser(_FakePage(fill_ok=True))

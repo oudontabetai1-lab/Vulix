@@ -260,6 +260,47 @@ class FlowRecorderCustomClickTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await page.title(), "CLICKED")
         await page.close()
 
+    async def test_fill_accepts_a_bare_field_name_from_the_screen(self):
+        """画面は対象を selector と field の両方に入れる。欄名だけでも入力し、無い欄は失敗にする。"""
+        # 同じ名前の meta・囲みの div・要素名（title）は入力欄ではないので、値を入れた扱いにしない。
+        html = ("data:text/html,<!doctype html><html><head><title>t</title><meta name='note'></head><body>"
+                "<div id='username'><input name='username'></div><input id='mail'><input name='title'>"
+                "<textarea name='note'></textarea><div id='wrapper'></div><x-field name='custom'></x-field>"
+                "<x-box id='plain'></x-box><script>customElements.define('x-field', class extends HTMLElement {"
+                "get value() { return this.v || ''; } set value(v) { this.v = v; }})</script></body></html>")
+        for target, ok in (("username", True), ("mail", True), ("#mail", True), ("title", True),
+                           ("note", True), ("custom", True), ("wrapper", False), ("plain", False),
+                           ("missing", False), ('mis"sing', False)):
+            # 旧画面のシナリオ編集は selector を持たず field だけを書く。
+            for selector in {target, "" if target != "#mail" else target}:
+                page = await self._context.new_page()
+                flow = ScanFlow.from_dict({"name": "bare", "steps": [
+                    {"action": "navigate", "url": html},
+                    {"action": "fill", "selector": selector, "field": target, "value": "alice"},
+                ]})
+                self.assertEqual(await FlowRunner(_PageBrowser(page)).run(flow), ok, target)
+                values = await page.evaluate("[...document.querySelectorAll('input,textarea,x-field')].map(e => e.value).join('')")
+                self.assertEqual(values, "alice" if ok else "", target)
+                await page.close()
+
+    async def test_fill_never_prints_a_value_typed_into_a_custom_element(self):
+        """独自要素は中のパスワード欄を外から判定できないので、値を伏せる。"""
+        from unittest.mock import patch
+        page = await self._context.new_page()
+        html = ("data:text/html,<!doctype html><html><body><x-field name='pw'></x-field><script>"
+                "customElements.define('x-field', class extends HTMLElement {"
+                "get value() { return this.v || ''; } set value(v) { this.v = v; }})</script></body></html>")
+        flow = ScanFlow.from_dict({"name": "custom", "steps": [
+            {"action": "navigate", "url": html},
+            {"action": "fill", "field": "pw", "value": "dummy-value-123"},
+        ]})
+        with patch("wscan.flow_runner.console") as console:
+            self.assertTrue(await FlowRunner(_PageBrowser(page)).run(flow))
+        printed = str(console.print.call_args_list)
+        self.assertIn("***", printed)
+        self.assertNotIn("dummy-value-123", printed)
+        await page.close()
+
     async def test_replay_skips_unclickable_step(self):
         """actionability を通らない click は skip され flow 全体は落ちない（後続も継続）。"""
         page = await self._context.new_page()
