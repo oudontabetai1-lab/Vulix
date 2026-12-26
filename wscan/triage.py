@@ -254,6 +254,7 @@ class TriageReport:
     field_risks: list[FieldRisk] = dc_field(default_factory=list)
     page_risks: list[PageRisk] = dc_field(default_factory=list)
     llm_insights: str = ""
+    llm_error: str = ""  # 分析できなかった理由（予算・単価）。空欄の結果と区別する。
     # Laya shadow status and transmission accounting
     laya_status: Optional[str] = None  # "available", "disabled", "unavailable", "error"
     laya_fallback_reason: Optional[str] = None
@@ -291,6 +292,7 @@ class TriageReport:
                 for r in self.page_risks
             ],
             "llm_insights": self.llm_insights,
+            **({"llm_error": self.llm_error} if self.llm_error else {}),
             "laya_status": self.laya_status,
             "laya_fallback_reason": self.laya_fallback_reason,
             "llm_bytes_sent": self.llm_bytes_sent,
@@ -687,6 +689,15 @@ class TriageEngine:
                 saved_llm=getattr(self, "saved_llm", None),
             )
             with getattr(pg, "secret_scope", nullcontext)():
+                from wscan import llm_budget, llm_gate
+
+                if getattr(pg, "config_snapshot", None) is not None:
+                    unknown = llm_budget.unknown_price_connections(pg, llm_budget.ScanBudget(), ("triage",))
+                    if unknown:
+                        self.report.llm_error = (
+                            "費用の上限がありますが、単価（price）が設定されていない LLM 接続があるため、"
+                            "分析を送りませんでした: " + ", ".join(unknown))
+                        return ""
                 with pg.use_role("triage"):
                     if not await pg._check_llm_available():
                         return ""
@@ -729,16 +740,23 @@ class TriageEngine:
                 )
 
                 prompt_bytes = len(prompt.encode("utf-8"))
-                self.report.llm_bytes_sent = prompt_bytes
-                self.report.llm_bytes_sent_without_laya = prompt_bytes
 
                 from wscan.llm_client import complete_text
 
-                with pg.use_role("triage"):
+                pg.wave_errors = []
+                with llm_gate.count_sends() as sends, pg.use_role("triage"):
                     # triage の分析は散文。payload 配列パーサ（pg._call_llm→_extract_json_list）へ
                     # 通すと散文が失われ、結果欄に文字列 "None" を出していた。text 完了で
                     # 生の分析文をそのまま得る。空応答・失敗は空欄として区別（"None" を出さない）。
                     text = await complete_text(pg, prompt, max_tokens=500, default_temperature=0.7)
+                if sends or text:  # 送っていないのに送信量を数えない
+                    self.report.llm_bytes_sent = prompt_bytes
+                    self.report.llm_bytes_sent_without_laya = prompt_bytes
+                skipped = [n for n in pg.wave_errors if str(n).startswith("llm_budget:")]
+                if skipped and not text:
+                    self.report.llm_error = (
+                        "LLM の予算・レート上限のため分析できませんでした（"
+                        + ", ".join(skipped) + "）。接続の tpm / budget を確認してください。")
                 # 秘密の伏せ込みは scope の中だけ効くので、返す前に応答を伏せる。
                 return output_masks.mask(text.strip()) if text and text.strip() else ""
         except Exception:
@@ -831,6 +849,10 @@ def render_triage_report(report: TriageReport, console: Console) -> None:
         console.print(htbl)
 
     # ── LLM insights ─────────────────────────────────────────────────
+    if report.llm_error:
+        from rich.markup import escape
+
+        console.print(f"[yellow]{escape(report.llm_error)}[/yellow]")
     if report.llm_insights:
         console.print(Panel(
             report.llm_insights,

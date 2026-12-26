@@ -122,7 +122,7 @@ def resolve_active_call_params(
     - 最大出力: 明示値・役割・接続・確認済み能力の小さい方。
     - 明示した ``timeout`` / ``retries`` は保存接続の上限と小さい方を採る。
     """
-    from . import llm_cache
+    from . import llm_budget, llm_cache
 
     conn = pg.active_connection() if callable(getattr(pg, "active_connection", None)) else None
     is_saved = bool(conn is not None and getattr(conn, "saved", False) and getattr(pg, "_secret_store", None) is not None)
@@ -204,17 +204,21 @@ def resolve_active_call_params(
 
     slot_fn = getattr(pg, "connection_slot", None)
     slot = slot_fn if callable(slot_fn) else (lambda: nullcontext())
+    role_max_set = bool(
+        role_max_out is not None
+        or (conn is not None and getattr(conn, "max_output", None) is not None)
+        or (cap_max_out.get("state") == "supported" and cap_max_out.get("value"))
+    )
+    if stream and prov == "gemini" and not role_max_set and llm_budget.budgeted(pg):
+        # Gemini の逐次表示経路は出力上限を付けずに送るので、予算があるときは既定値を付ける。
+        eff_out, role_max_set = llm_budget.DEFAULT_MAX_OUTPUT_TOKENS, True
     return ActiveCallParams(
         timeout=eff_to, max_retries=eff_ret, max_output=eff_out, tls_verify=eff_verify,
         is_saved=is_saved, headers_for=headers_for, gemini_url=gemini_url,
         has_credentials=has_creds, slot=slot,
         temperature=eff_temp, reasoning_effort=eff_effort, capabilities=caps,
         conn_id=conn_id, conn_revision=conn_rev, conn_fingerprint=conn_fp,
-        role_max_output_set=bool(
-            role_max_out is not None
-            or (conn is not None and getattr(conn, "max_output", None) is not None)
-            or (cap_max_out.get("state") == "supported" and cap_max_out.get("value"))
-        ),
+        role_max_output_set=role_max_set,
     )
 
 

@@ -122,6 +122,8 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "report.observability.warning": "0 findings は「安全」を意味しない可能性があります。",
         "report.observability.warning_partial": "一部の probe が失敗・脱落したため検査は不完全です。ここに表示された以外にも問題が見逃されている可能性があります。",
         "report.observability.samples": "代表サンプル",
+        "report.observability.budget_skipped": "予算で未実施の LLM 利用: {items}",
+        "report.observability.budget_tpm": "connection_tpm: 接続の tpm が 1 回の要求より小さく、待っても送れません。tpm を上げてから --resume してください（上げずに再開しても進みません）。",
         "report.common.none": "なし",
         # ── Coverage ──
         "report.coverage.heading": "Coverage（到達性カバレッジ）",
@@ -279,6 +281,8 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "report.observability.warning": "0 findings does not necessarily mean the target is safe.",
         "report.observability.warning_partial": "Some probes failed or were dropped, so coverage is incomplete; more issues than those listed may have been missed.",
         "report.observability.samples": "Representative samples",
+        "report.observability.budget_skipped": "Skipped by the LLM budget: {items}",
+        "report.observability.budget_tpm": "connection_tpm: the connection tpm is smaller than a single request, so waiting cannot help. Raise tpm before using --resume; resuming unchanged makes no progress.",
         "report.common.none": "none",
         # ── Coverage ──
         "report.coverage.heading": "Coverage (reachability)",

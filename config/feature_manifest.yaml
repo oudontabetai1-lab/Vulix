@@ -296,6 +296,7 @@ import_sources:
   - wscan/engine.py
   - wscan/exploration_adapters.py
   - wscan/llm_agent_browser.py
+  - wscan/llm_budget.py
   - wscan/llm_client.py
   - wscan/llm_gate.py
   - wscan/llm_settings.py
@@ -366,6 +367,7 @@ import_sources:
   - wscan/engine.py
   - wscan/flow_runner.py
   - wscan/llm_agent_browser.py
+  - wscan/llm_budget.py
   - wscan/llm_privacy.py
   - wscan/notification.py
   - wscan/output_masks.py

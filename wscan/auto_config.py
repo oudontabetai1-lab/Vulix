@@ -193,15 +193,20 @@ async def _call_llm(payload_gen, prompt: str, system: Optional[str] = None) -> O
 
 async def _dispatch_llm(payload_gen, provider: str, system: str, prompt: str, *, bound=None) -> Optional[str]:
     """送信前処理済みの system/prompt を provider へ送る（ゲート通過後だけ呼ぶ）。"""
-    from . import llm_gate
+    from . import llm_budget, llm_gate
     from .payload_gen import resolve_active_call_params
     call = resolve_active_call_params(
         payload_gen,
         default_timeout=float(getattr(payload_gen, "llm_timeout_seconds", 60.0) or 60.0),
         max_tokens=1200,
     )
+    # 予算があるとき、出力上限を付けない Gemini には上限を付けて、その値を予約する。
+    gemini_cap = None
+    if provider == "gemini" and llm_budget.budgeted(payload_gen):
+        gemini_cap = call.max_output if call.role_max_output_set else llm_budget.DEFAULT_MAX_OUTPUT_TOKENS
     try:
-        async with call.slot():
+        async with call.slot(), llm_budget.reserve_for(
+                payload_gen, call, system + "\n\n" + prompt, max_output=gemini_cap) as ticket:
             if provider == "claude":
                 client = payload_gen._get_anthropic_client()
                 if not client:
@@ -210,6 +215,8 @@ async def _dispatch_llm(payload_gen, provider: str, system: str, prompt: str, *,
                 if hasattr(client, "with_options"):
                     import anthropic
                     _r = call.max_retries if call.is_saved else anthropic.DEFAULT_MAX_RETRIES
+                    if ticket is not None:
+                        _r = 0  # 予約は送信 1 回分
                     client = client.with_options(max_retries=_r)
                 model = getattr(payload_gen, "claude_model", "claude-haiku-4-5-20251001")
                 if bound is not None:
@@ -224,6 +231,7 @@ async def _dispatch_llm(payload_gen, provider: str, system: str, prompt: str, *,
                         model=model, max_tokens=call.max_output, system=system, timeout=call.timeout,
                         messages=[{"role": "user", "content": prompt}],
                     )
+                llm_budget.note_usage(provider, response)
                 return response.content[0].text
 
             elif provider == "openai":
@@ -245,6 +253,7 @@ async def _dispatch_llm(payload_gen, provider: str, system: str, prompt: str, *,
                         },
                     )
                     if resp.status_code == 200:
+                        llm_budget.note_usage(provider, resp.json())
                         return resp.json()["choices"][0]["message"]["content"]
 
             elif provider == "gemini":
@@ -252,10 +261,12 @@ async def _dispatch_llm(payload_gen, provider: str, system: str, prompt: str, *,
                     return None
                 url = call.gemini_url(payload_gen.gemini_model)
                 async with llm_gate.async_client(timeout=call.timeout, **call.client_kwargs) as client:
-                    resp = await client.post(url, **call.headers_kwargs(url), json={
-                        "contents": [{"parts": [{"text": system + "\n\n" + prompt}]}]
-                    })
+                    body = {"contents": [{"parts": [{"text": system + "\n\n" + prompt}]}]}
+                    if gemini_cap is not None:
+                        body["generationConfig"] = {"maxOutputTokens": gemini_cap}
+                    resp = await client.post(url, **call.headers_kwargs(url), json=body)
                     if resp.status_code == 200:
+                        llm_budget.note_usage(provider, resp.json())
                         return resp.json()["candidates"][0]["content"]["parts"][0]["text"]
 
             else:
@@ -273,7 +284,10 @@ async def _dispatch_llm(payload_gen, provider: str, system: str, prompt: str, *,
                         },
                     )
                     if resp.status_code == 200:
+                        llm_budget.note_usage(provider, resp.json())
                         return resp.json().get("response", "")
+    except llm_budget.BudgetBlocked as e:
+        console.print(f"  [yellow][AutoConfig] LLM の上限に達したため送りません: {e.reason}[/yellow]")
     except Exception as e:
         console.print(f"  [yellow][AutoConfig] LLM エラー: {type(e).__name__}[/yellow]")
     return None

@@ -2257,14 +2257,25 @@ class LLMAnalysisRuntime:
                     is_timeout = False
                     exc_type: Optional[str] = None
                     reservation_finalized = False
+                    waited = 0.0
+                    from . import llm_budget  # llm_budget がこのモジュールの予約型を読むので、ここで読む
 
                     try:
                         _store = getattr(self.pg, "_secret_store", None)
                         _mask_cm = output_masks.values_scope(_store.all_secret_values()) if _store is not None else nullcontext()
                         try:
-                            with _mask_cm, llm_client.connection_gate(_reserve_for_connection):
-                                raw_res = await asyncio.wait_for(
-                                    complete_callable(
+                            # 接続のレート待ちは時間制限に数えない（枠が空くまでの分だけ延ばす）。
+                            def _extend(seconds):
+                                nonlocal waited
+                                waited += seconds
+                                limit.reschedule(limit.when() + seconds)
+
+                            with _mask_cm, llm_client.connection_gate(_reserve_for_connection), llm_budget.on_wait(_extend):
+                                # 各接続に timeout_seconds を与える（全体を1接続分で打ち切らない）。
+                                async with asyncio.timeout(
+                                    timeout_seconds * (1 + llm_client.fallback_count(self.pg))
+                                ) as limit:
+                                    raw_res = await complete_callable(
                                         self.pg,
                                         prompt_for_call,
                                         max_tokens=spec.max_tokens,
@@ -2275,10 +2286,7 @@ class LLMAnalysisRuntime:
                                         caller=caller,
                                         prompt_template_version=spec.prompt_template_version or caller,
                                         evidence=evidence_summary,
-                                    ),
-                                    # 各接続に timeout_seconds を与える（全体を1接続分で打ち切らない）。
-                                    timeout=timeout_seconds * (1 + llm_client.fallback_count(self.pg)),
-                                )
+                                    )
                             if isinstance(raw_res, tuple) and len(raw_res) == 2:
                                 text, status = raw_res[0], str(raw_res[1])
                             else:
@@ -2299,7 +2307,7 @@ class LLMAnalysisRuntime:
                             exc_type = type(exc).__name__
 
                         finished = float(self._clock())
-                        elapsed = max(0.0, finished - started)
+                        elapsed = max(0.0, finished - started - waited)
 
                         # await 中に外部から cancel() されていた場合、予約を解放してキャンセル状態を上書きしない
                         after_await = self.queue.get(job.id)

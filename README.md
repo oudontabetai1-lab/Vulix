@@ -569,6 +569,8 @@ python3 main.py scan URL [URL ...] [options]
 | `--no-sitemap-crawl` | 有効 | sitemap/robots シードを無効化 |
 | `-j, --concurrency N` | `1` | 攻撃フェーズの並列ブラウザ数。推奨 2〜4。`>1` では攻撃前フロー（pre-attack flow）を持つページはそのページの攻撃中は単独で実行（直列化）し、Cookie は worker ごとに分離する。並列中の再ログインは共有 Cookie jar に影響しうるため、発生時は観測性サマリに `cookie_jar_shared_relogin` として記録される |
 | `--llm-concurrency N` | `0`（自動） | LLM 呼び出しの並列度上限。0=自動（ollama/none は 1、cloud は 3）。planner のページ単位 LLM call を絞りローカルモデルの timeout 連発を防ぐ。ブラウザ worker 数とは独立 |
+| `--llm-budget-tokens N` | 上限なし | この検査の LLM の token 上限（[予算・レート・使用量](#予算レート使用量)） |
+| `--llm-budget-cost-usd USD` | 上限なし | この検査の LLM の費用上限（USD）。使う接続の単価が必要 |
 | `-F, --fast` | `false` | 深さ1、上限12、遅延0等の高速プリセット |
 | `--max-payloads N` | `0`（無制限） | フィールド×チェックの標準ペイロード上限 |
 | `--delay SECS` | `0.5` | リクエスト間隔 |
@@ -832,11 +834,12 @@ python3 main.py capability-matrix -o cap.md  # ファイルへ書き出し
 | `llm.allow_external_llm` | bool | `false` | `--allow-external-llm` / LLM設定（外部 LLM の明示 ON） |
 | `llm.allowed_endpoints` | list[str] | `[]` | `--allowed-llm-endpoints` / LLM設定（許可エンドポイント一覧） |
 | `llm.models` | map[str,str] | `{}` | `--planner-model`, `--payload-model`, `--adaptive-model`, `--triage-model`, `--report-model` / LLM設定 |
-| `llm.connections` | list[map] | `[]` | 複数 LLM 接続プロファイル（`id` / `provider` / `base_url` / `model` / `api_key_env` / `enabled`）。未指定時は既存単一設定から暗黙の `default` を構築 |
+| `llm.connections` | list[map] | `[]` | 複数 LLM 接続プロファイル（`id` / `provider` / `base_url` / `model` / `api_key_env` / `enabled` / `rpm` / `tpm` / `price` / `budget`）。未指定時は既存単一設定から暗黙の `default` を構築 |
 | `llm.role_connections` | map[str,str] | `{}` | 役割ごとの接続プロファイル割当（`{role: connection_id}`）。Setup の AI タブで実効値を読み取り専用表示 |
 | `llm.fallback_connections` | list[str] | `[]` | 全役割の既定のフォールバック候補（接続 ID の順）。Setup の AI タブに読み取り専用表示 |
 | `llm.role_fallbacks` | map[str,list] | `{}` | 役割別の候補順。空リストは「切り替えない」、キーが無ければ `fallback_connections` を継承 |
 | `llm.on_llm_exhausted` | str | `continue` | 候補が尽きたときの動作（`continue` / `pause` / `stop`） |
+| `llm.budget` | map | 上限なし | 1 回の検査の LLM 上限（`tokens` / `cost_usd`）。[予算・レート・使用量](#予算レート使用量) |
 | `llm.runtime.*` | map | `enabled: true` 他 | 非同期 LLM ランタイムのキュー・並列数・RPM/トークン/コスト/時間予算・`model_budgets`（詳細は [導入・運用ガイド](docs/exploration-and-advisor-guide_ja.md#予算と停止制御)） |
 
 `llm.models` のキーは `planner`、`payload`、`adaptive`、`triage`、`report` です。未指定なら provider のモデルを使います。複数接続を使う場合は `llm.connections` と `llm.role_connections` を `config/wscan.yaml` に設定します（解決の優先順は `role_connections` → `models` → `default` 接続。`role_connections` で割り当てた接続に `model` が指定されている場合は `llm.models[role]` より接続側の `model` が優先され、接続側が `model` 未指定のときのみ `llm.models[role]` を使います。また `llm.connections` に `id: default` を明示すると、ダッシュボード上の単一 provider 選択より `config/wscan.yaml` の `default` 接続が優先されます。`api_key_env` は OpenAI 互換接続でのみ環境変数名を指定し、API キー本体は書かないでください）。
@@ -878,6 +881,33 @@ llm:
 - **記録**: `llm_calls.jsonl` に試した接続 ID と切り替え元・理由の種別、実行結果の観測情報に `llm_fallback:<元>-><先>:<理由>` を組ごとに 1 度残します。
 
 現在の制限: ウィザードの自動設定とスクリーンショットの画像解析は切り替えに対応しません。`batch` は接続プロファイルを使わないため候補は適用されません（`on_llm_exhausted` は有効です）。
+
+#### 予算・レート・使用量
+
+接続ごとのレートと上限、1 回の検査の上限を設定できます。何も設定しなければ、送信内容も成果物も変わりません。編集画面はまだ無く、設定ファイル・API・CLI・環境変数で指定します。
+
+```yaml
+llm:
+  budget: {tokens: 200000, cost_usd: 1.5}      # 1 回の検査の上限
+  connections:
+    - id: default
+      provider: openai
+      model: gpt-4o-mini
+      rpm: 30                                   # 1 分あたりの要求数
+      tpm: 40000                                # 1 分あたりの token 数
+      price: {input: 0.00015, output: 0.0006}   # 1k token あたりの USD
+      budget: {tokens: 1000000, cost_usd: 10}   # この接続の上限
+```
+
+- **検査の上限の優先順位**: 要求/CLI（`--llm-budget-tokens` / `--llm-budget-cost-usd`、`/api/v1/scan` の `llm_budget_tokens` / `llm_budget_cost_usd`）> 環境変数（`WSCAN_LLM_BUDGET_TOKENS` / `WSCAN_LLM_BUDGET_COST_USD`）> `llm.budget` > API で保存した値。`tokens` と `cost_usd` は別々に比べます。
+- **保存 API**: `POST /api/v1/settings/llm/limits` に `{"budget": {"tokens": 200000}, "revision": 0}` を送ります（解除は `"budget": null`、`revision` は `GET /api/v1/settings/llm` の `limits.revision`）。接続の `rpm` などは接続の作成・更新 API で指定します。上限の解除と引き上げには `warnings` が返ります。
+- **レート (`rpm` / `tpm`)**: 枠が空くまで待ってから送ります。ほかに使える切り替え先があるときは、5 秒を超える待ちなら切り替えます。無ければ空くまで待ちます（全部がレート待ちなら最も早く空く接続を待ちます）。待った時間は欄の時間予算と要求の timeout に数えません。1 要求の見積りだけで `tpm` を超える場合は、待たずにその送信を止め、必要な値を表示します（`tpm` を上げずに `--resume` しても進みません）。
+- **上限に達したとき**: 接続の上限なら切り替え先へ移り、検査の上限なら切り替えません（どちらも尽きれば `on_llm_exhausted` が働きます）。既定ペイロードと決定論の検査は続けます。LLM の結果が必要な単位は未完のまま残り、上限を上げて `--resume` すると実行します。レポートと実行結果の観測情報に、予算で未実施だった利用を出します。
+- **費用の上限と単価**: 費用の上限があるのに、使う可能性のある接続（切り替え先を含む）の `price` が無いと検査を始めません。loopback の Ollama は 0 として扱います。`price` の 0（無料）と未指定（不明）は区別します。
+- **数え方と保証の範囲**: 要求数は実測です。token と費用は応答の usage を使い、usage の無い応答・エラー応答・途中切断は見積りで数えます（接続できなかった送信は数えません）。送る前の予約は、入力を UTF-8 の byte 数、出力を出力上限で見積もるため、残りが少ないときは実際の使用量より早く止まります。出力上限を付けない経路（Gemini の逐次表示と設定ウィザード）は、token か費用の上限があるとき 4096 を付けて送ります。
+- **範囲は 1 プロセス内**: 接続の使用量はプロセスの起動から数えます（CLI は実行ごと、`serve` は再起動まで。接続を編集しても 0 に戻りません）。別プロセスとは共有せず、日次・月次の予算はありません。検査の使用量は checkpoint に保存して `--resume` へ持ち越します（`--no-checkpoint` では持ち越しません）。checkpoint へ保存できない間は、検査の上限を使う LLM の送信を止めます。
+- **対象**: 接続のレートと同時実行は、検査・対話・助言が同じ計数を使います。対話・助言は検査の上限には数えません。`triage` は接続の上限だけが効き、単価や上限が理由で分析できないときは結果にその理由を出します。**Agent と Hybrid の Agent 偵察には、実行中の上限がまだ効きません**（起動時に警告します）。`batch` は `llm.budget` を対象ごとに適用し、保存した値は使いません。
+- 値が不正な `rpm` / `tpm` / `price` / `budget` を設定ファイルに書いた接続には送信しません（警告を出します）。
 
 ### `monitor`
 

@@ -12,13 +12,14 @@ from urllib.parse import quote, unquote, urlsplit
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from wscan import llm_cache, llm_client, llm_endpoint, llm_gate, llm_privacy, llm_profiles, output_masks
+from wscan import llm_budget, llm_cache, llm_client, llm_endpoint, llm_gate, llm_privacy, llm_profiles, output_masks
 from wscan import llm_settings as rules
 from wscan.settings_schema import missing_confirmations
 
 _INFER_PROMPT = "Reply with OK."
 _INFER_MAX_OUTPUT = 8
 _INFER_INPUT_KEYS = frozenset({"model", "capabilities"})
+_LIMITS_INPUT_KEYS = frozenset({"budget", "revision", "check", "confirm"})
 _INFER_PROBES = frozenset({"streaming", "reasoning_effort", "vision"})
 _CAPS_INPUT_KEYS = frozenset({"revision", "models", "model", "capabilities"})
 _MAX_CAPS_MODELS = 500
@@ -403,6 +404,7 @@ def llm_settings_router(server) -> APIRouter:
             roles_cfg = {**_roles_dict(loaded), "revision": loaded.roles_revision}
             return _mask_nested({
                 "connections": items, "roles": roles_pub, "roles_config": roles_cfg,
+                "limits": {"budget": dict(loaded.budget), "revision": loaded.limits_revision},
                 "usable": loaded.usable, "notices": notices,
             })
 
@@ -424,7 +426,11 @@ def llm_settings_router(server) -> APIRouter:
             req = {"llm_connection_destination": ext, "llm_connection_allow": conn["allow"],
                    "llm_connection_allow_private": conn["allow_private"], "tls_verify": conn["tls_verify"],
                    "llm_connection_in_use": bool(existing.get("enabled", True) and not conn["enabled"] and impacts)}
+            base["llm_budget"], req["llm_budget"] = _limit_values(existing), _limit_values(conn)
         return missing_confirmations(req, base, confirm), impacts
+
+    def _limit_values(conn: dict) -> dict:
+        return {"rpm": conn.get("rpm"), "tpm": conn.get("tpm"), **(conn.get("budget") or {})}
 
     def _insert(cid: str, payload: dict, op_by_id: dict):
         def mutate(settings: dict) -> dict:
@@ -630,6 +636,7 @@ def llm_settings_router(server) -> APIRouter:
             dup_payload = {
                 **{k: source[k] for k in ("provider", "model", "enabled", "allow_private", "tls_verify", "timeout", "max_retries", "max_output", "concurrency")},
                 "id": new_id, "name": body.get("name", source["name"]), "base_url": target_url,
+                **{k: source[k] for k in llm_profiles.LIMIT_KEYS if k in source},
                 "auth": dict(source["auth"]), "allow": list(source["allow"]),
                 "headers": dict(source["headers"]) if copy_secret else {},
                 "api_key": source["api_key"] if copy_secret else "",
@@ -911,6 +918,52 @@ def llm_settings_router(server) -> APIRouter:
             **({"warnings": warnings} if warnings else {}),
         })
 
+    @router.post("/limits")
+    async def save_limits(request: Request):
+        """検査全体の LLM の上限（``budget``）を保存する。null か空で解除。接続ごとの上限は接続の保存で指定する。"""
+        if refused := not_serve():
+            return refused
+        try:
+            body = await _json_obj(request)
+            check = _parse_check(body, request.query_params)
+            req_rev = _parse_revision(body.get("revision")) if body.get("revision") is not None else None
+            rules._reject_env_and_unknown_keys(body, _LIMITS_INPUT_KEYS)
+            if "budget" not in body:
+                raise _ApiError("budget を指定してください（解除は null）。", 400)
+            budget = llm_profiles.parse_budget(body["budget"])
+        except _ApiError as exc:
+            return _err(exc.message, exc.status)
+        except ValueError as exc:
+            return _err(str(exc), 400)
+        loaded = rules.load_saved_llm(server._load_settings().get("llm"))
+        if req_rev is not None and req_rev != loaded.limits_revision:
+            return _err(_STALE, 409)
+        warnings = missing_confirmations(
+            {"llm_budget": budget}, {"llm_budget": dict(loaded.budget)}, _confirm_list(body.get("confirm")))
+        if check:
+            return JSONResponse({"warnings": warnings})
+
+        def mutate(settings: dict) -> int:
+            llm_obj, _raw_conns, _revs = _llm_section(settings)
+            cur = rules.load_saved_llm(settings.get("llm"))
+            if req_rev is not None and req_rev != cur.limits_revision:
+                raise _ApiError(_STALE, 409)
+            revision = cur.limits_revision + (budget != dict(cur.budget))
+            if budget:
+                llm_obj["budget"] = budget
+            else:
+                llm_obj.pop("budget", None)
+            llm_obj["limits_revision"] = revision
+            settings["llm"] = llm_obj
+            return revision
+
+        revision, failed = _apply(server, mutate, "上限の保存に失敗しました。")
+        if failed is not None:
+            return failed
+        server._audit("llm_limits_update", server._client_ip(request), f"rev={revision}")
+        return JSONResponse({"status": "ok", "budget": budget, "revision": revision,
+                             **({"warnings": warnings} if warnings else {})})
+
     # ── 接続単位の test / models / infer ──────────────────────────────────
 
     def _resolve_target_connection(conn_id: str):
@@ -1121,10 +1174,36 @@ def llm_settings_router(server) -> APIRouter:
                 cached = llm_cache.update_connection_status(conn_id, rev, status="auth_error", latency_ms=0, auth_configured=False, error_kind="missing_api_key", fingerprint=fp, path=cpath)
                 return JSONResponse(_mask_nested({"ok": False, "connection_id": conn_id, "reason": "missing_api_key", **cached}), status_code=400)
             op = llm_gate.INFERENCE[canon]
+            # 検査・対話と同じ接続の同時実行枠。送信ごとに取って返す（入れ子にしない）。
+            slot = (llm_gate.connection_semaphore(conn.id, conn.revision, max(1, int(conn.concurrency)))
+                    if conn.saved and conn.concurrency is not None else contextlib.nullcontext())
+
+            @contextlib.asynccontextmanager
+            async def reserve():
+                # 画面のテストは代わりの接続が無くても長く待たせない（枠が無ければ断る）。
+                with llm_budget.patience(llm_budget.FALLBACK_PATIENCE_SECONDS):
+                    async with llm_budget.reserve(
+                            conn, None, provider=canon, base_url=conn.base_url, model=model,
+                            input_tokens=llm_budget.estimate_input_tokens(_INFER_PROMPT), output_tokens=max_out):
+                        yield
+
+            @contextlib.asynccontextmanager
+            async def reserve_in_slot():
+                async with slot, reserve():
+                    yield
+
+            async def send(payload):
+                async with reserve_in_slot():
+                    with llm_gate.bind_spec(spec, purpose="infer_test", policy=policy, operation=op):
+                        async with llm_gate.async_client(timeout=timeout, verify=verify) as client:
+                            reply = await client.post(inf_url, headers=headers, json=payload, follow_redirects=False)
+                    if reply.status_code == 200:
+                        with contextlib.suppress(ValueError):
+                            llm_budget.note_usage(canon, reply.json())
+                return reply
+
             try:
-                with llm_gate.bind_spec(spec, purpose="infer_test", policy=policy, operation=op):
-                    async with llm_gate.async_client(timeout=timeout, verify=verify) as client:
-                        resp = await client.post(inf_url, headers=headers, json=inf_body, follow_redirects=False)
+                resp = await send(inf_body)
                 # OpenAI 互換で max_tokens ⇔ max_completion_tokens が 400 のときだけ 1 回付け替える。
                 if resp.status_code == 400 and canon == "openai":
                     act = llm_client.detect_unsupported_param_400(400, resp.text, inf_sent, provider="openai")
@@ -1135,9 +1214,7 @@ def llm_settings_router(server) -> APIRouter:
                             max_output=max_out, temperature=None, stream=False,
                             use_max_completion_tokens=swap_mct, is_official_openai=is_official_oai,
                         )
-                        with llm_gate.bind_spec(spec, purpose="infer_test", policy=policy, operation=op):
-                            async with llm_gate.async_client(timeout=timeout, verify=verify) as client:
-                                resp = await client.post(inf_url, headers=headers, json=inf_body, follow_redirects=False)
+                        resp = await send(inf_body)
                 ms = int((time.monotonic() - t0) * 1000)
                 st, ek = llm_cache.status_from_http(resp.status_code)
                 cached = llm_cache.update_connection_status(conn_id, rev, status=st, latency_ms=ms, auth_configured=auth_ok, error_kind=ek, fingerprint=fp, path=cpath)
@@ -1151,9 +1228,7 @@ def llm_settings_router(server) -> APIRouter:
                             stream=False, is_official_openai=is_official_oai,
                         )
                         try:
-                            with llm_gate.bind_spec(spec, purpose="infer_test", policy=policy, operation=op):
-                                async with llm_gate.async_client(timeout=timeout, verify=verify) as client:
-                                    r2 = await client.post(inf_url, headers=headers, json=re_body, follow_redirects=False)
+                            r2 = await send(re_body)
                             if r2.status_code == 200:
                                 cap_updates["reasoning_effort"] = {"state": "supported", "source": "infer_test"}
                             elif r2.status_code == 400 and llm_client.detect_unsupported_param_400(
@@ -1164,26 +1239,28 @@ def llm_settings_router(server) -> APIRouter:
                             pass
                     elif probe == "streaming" and canon in ("openai", "ollama"):
                         try:
-                            with llm_gate.bind_spec(spec, purpose="infer_test", policy=policy, operation=op):
-                                async with llm_gate.async_client(timeout=timeout, verify=verify) as client:
-                                    async with client.stream("POST", inf_url, headers=headers, json={**inf_body, "stream": True}, follow_redirects=False) as r2:
-                                        if r2.status_code == 200:
-                                            cap_updates["streaming"] = {"state": "supported", "source": "infer_test"}
-                                        elif r2.status_code == 400:
-                                            err_txt = (await r2.aread()).decode("utf-8", "replace")
-                                            if (not llm_client.is_content_refusal(400, err_txt)
-                                                    and "stream" in err_txt.lower()
-                                                    and llm_client._UNSUPPORTED_PARAM_HINT.search(err_txt)):
-                                                cap_updates["streaming"] = {"state": "unsupported", "source": "infer_test"}
+                            async with reserve_in_slot():
+                                with llm_gate.bind_spec(spec, purpose="infer_test", policy=policy, operation=op):
+                                    async with llm_gate.async_client(timeout=timeout, verify=verify) as client:
+                                        async with client.stream("POST", inf_url, headers=headers, json={**inf_body, "stream": True}, follow_redirects=False) as r2:
+                                            if r2.status_code == 200:
+                                                cap_updates["streaming"] = {"state": "supported", "source": "infer_test"}
+                                            elif r2.status_code == 400:
+                                                err_txt = (await r2.aread()).decode("utf-8", "replace")
+                                                if (not llm_client.is_content_refusal(400, err_txt)
+                                                        and "stream" in err_txt.lower()
+                                                        and llm_client._UNSUPPORTED_PARAM_HINT.search(err_txt)):
+                                                    cap_updates["streaming"] = {"state": "unsupported", "source": "infer_test"}
                         except Exception:
                             pass
                     elif probe == "vision" and canon == "ollama" and (spec.allowed_ops is None or "POST /api/show" in spec.allowed_ops):
                         show_url = f"{spec.base_url.rstrip('/')}/api/show"
                         show_hdrs = llm_gate.apply_saved_headers(spec, store, show_url) if (conn.saved and store is not None) else {}
                         try:
-                            with llm_gate.bind_spec(spec, purpose="infer_test", policy=policy, operation="POST /api/show"):
-                                async with llm_gate.async_client(timeout=timeout, verify=verify) as client:
-                                    r2 = await client.post(show_url, headers=show_hdrs, json={"model": model}, follow_redirects=False)
+                            async with slot:
+                                with llm_gate.bind_spec(spec, purpose="infer_test", policy=policy, operation="POST /api/show"):
+                                    async with llm_gate.async_client(timeout=timeout, verify=verify) as client:
+                                        r2 = await client.post(show_url, headers=show_hdrs, json={"model": model}, follow_redirects=False)
                             if r2.status_code == 200:
                                 caps_list = r2.json().get("capabilities")
                                 # 能力の一覧を返さないサーバーには問い合わせていないのと同じ（記録しない）。
@@ -1198,6 +1275,10 @@ def llm_settings_router(server) -> APIRouter:
                     "status": cached["status"], "checked_at": cached["checked_at"], "latency_ms": ms,
                     "error_kind": "", "capabilities": caps, "max_output_used": max_out, "destination": decision.destination,
                 }))
+            except llm_budget.BudgetBlocked as exc:
+                return JSONResponse({"ok": False, "connection_id": conn_id, "reason": "budget",
+                                     "detail": exc.reason, **({"message": exc.detail} if exc.detail else {})},
+                                    status_code=429)
             except Exception as exc:
                 return _probe_exc_response(conn_id, rev, t0, auth_ok, exc, cpath, fp=fp)
 
