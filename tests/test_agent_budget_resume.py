@@ -132,3 +132,39 @@ def test_a_late_failure_keeps_the_findings_already_reported(tmp_path, monkeypatc
     event = [e for e in seen[0].event_history if e["type"] == "scan_complete"][-1]["data"]
     assert event["status"] == "failed" and event["total_findings"] == len(event["findings"]) == 1
     assert len(seen[0].api_findings) == 1
+
+
+@pytest.mark.parametrize("mode", ["agent_mode", "hybrid_mode"])
+def test_an_agent_failure_keeps_the_findings_already_reported(tmp_path, monkeypatch, mode):
+    import httpx
+    import wscan.agent_engine as agent_engine
+    import wscan.monitor as mm
+    from tests.test_serve_request_paths_run import _run_serve_once
+    monkeypatch.setattr(mm, "OUTPUT_BASE", tmp_path)
+    seen = []
+
+    class FailsAfterOneFinding:
+        def __init__(self, *args, monitor=None, **kwargs):
+            self.monitor = monitor
+
+        async def run(self, *args, **kwargs):
+            await self.monitor.emit_finding({"check_type": "xss", "url": "http://127.0.0.1:9", "field_name": "q",
+                                             "evidence": "observed", "severity": "high"})
+            raise ValueError("late failure")
+
+        run_recon = run
+
+    monkeypatch.setattr(agent_engine, "AgentEngine", FailsAfterOneFinding)
+
+    async def submit(monitor):
+        seen.append(monitor)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=monitor.app),
+                                     base_url="http://127.0.0.1") as client:
+            reply = await client.post("/api/v1/scan", json={
+                "url": "http://127.0.0.1:9", "llm": "ollama", mode: True, "hybrid_llm": "ollama", "checks": ["xss"]})
+        assert reply.status_code == 200
+
+    _run_serve_once(monkeypatch, submit)
+    event = [e for e in seen[0].event_history if e["type"] == "scan_complete"][-1]["data"]
+    assert event["status"] == "failed"
+    assert event["total_findings"] == event["total_findings_count"] == len(event["findings"]) == 1

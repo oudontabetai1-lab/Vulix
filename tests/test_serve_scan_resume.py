@@ -51,7 +51,7 @@ def start(client, **config):
 
 @pytest.mark.parametrize("scan_id, status", [
     ("../x", 400), ("output/" + SOURCE, 400), ("..", 400), (123, 400), ("a\\b", 400),
-    ("uploads", 404), ("wscan_settings.json", 404), ("no_such_scan", 404),
+    ("uploads", 404), ("wscan_settings.json", 404), ("no_such_scan", 404), ("a\0b", 404),
 ])
 def test_resume_id_must_name_an_existing_scan(server, scan_id, status):
     srv, client, output = server

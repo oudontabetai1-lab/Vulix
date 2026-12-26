@@ -3928,7 +3928,7 @@ class MonitorServer:
     def _scan_dir(self, scan_id: str) -> Optional[Path]:
         """Resolve a scan id to its output folder, rejecting path traversal."""
         scan_id = self._dir_name(scan_id)
-        if not scan_id or "/" in scan_id or "\\" in scan_id or scan_id in (".", ".."):
+        if not scan_id or "\0" in scan_id or "/" in scan_id or "\\" in scan_id or scan_id in (".", ".."):
             return None
         # OUTPUT_BASE 配下の非スキャン予約ディレクトリ（アップロード済み TLS 秘密鍵や
         # TOTP QR 等の秘匿入力）は scan_id として解決させない。一覧から隠すだけでは
