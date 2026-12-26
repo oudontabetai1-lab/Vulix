@@ -858,6 +858,23 @@ class ApiSpecImporter:
         return _detect_and_parse(data, fallback_base, value_resolver)
 
 
+def _body_value_properties(schema, spec, depth=0):
+    """allOf の上書き順に、値と明示値の出所を同時に合成する。"""
+    if not isinstance(schema, dict) or depth > 6:
+        return {}
+    if "$ref" in schema:
+        schema = _resolve_ref(spec, schema["$ref"]) or {}
+    if any(k in schema for k in ("example", "default", "enum")):
+        explicit = _example_from_schema(schema, spec)
+        if isinstance(explicit, dict):
+            return {key: {"example": value} for key, value in explicit.items()}
+    properties = {}
+    for part in schema.get("allOf", []):
+        properties.update(_body_value_properties(part, spec, depth + 1))
+    properties.update(schema.get("properties") or {})
+    return properties
+
+
 def _resolve_body_values(body, schema, spec, resolver, url, method, operation, pointer="", original=False):
     """仕様の明示値と合成値を区別したまま、葉の通常値を解決する。"""
     schema = schema if isinstance(schema, dict) else {}
@@ -865,11 +882,7 @@ def _resolve_body_values(body, schema, spec, resolver, url, method, operation, p
         schema = _resolve_ref(spec, schema["$ref"]) or {}
     original = original or any(k in schema for k in ("default", "example", "enum"))
     if isinstance(body, dict):
-        properties = dict(schema.get("properties") or {})
-        for part in schema.get("allOf", []):
-            if isinstance(part, dict):
-                part = _resolve_ref(spec, part["$ref"]) if "$ref" in part else part
-                properties.update((part or {}).get("properties", {}))
+        properties = _body_value_properties(schema, spec)
         return {k: _resolve_body_values(v, properties.get(k, {}), spec, resolver, url, method, operation,
                                        pointer + "/" + k.replace("~", "~0").replace("/", "~1"), original)
                 for k, v in body.items()}

@@ -77,7 +77,7 @@ def test_values_router(server):
             kind = body.get("kind")
             if kind is None:
                 config["defaults"] = {}
-            elif kind in rules.BUILTINS and kind != "hint.password":
+            elif isinstance(kind, str) and kind in rules.BUILTINS and kind != "hint.password":
                 config["defaults"].pop(kind, None)
             else:
                 raise rules.ValueErrorConfig("変更できない組み込み値です。")
@@ -94,6 +94,14 @@ def test_values_router(server):
             config = rules.validate(body["config"]) if "config" in body else current()
             context = rules.ValueContext(**body.get("context", {}))
             if not isinstance(context.url, str) or not isinstance(context.field, str):
+                raise rules.ValueErrorConfig("欄の情報が正しくありません。")
+            if (any(value is not None and not isinstance(value, str) for value in
+                    (context.method, context.carrier, context.type, context.json_type, context.operation))
+                    or any(not isinstance(value, str) for value in
+                           (context.placeholder, context.pointer, context.purpose))
+                    or any(type(value) is not int for value in (context.form_index, context.index))
+                    or type(context.protected) is not bool or not isinstance(context.constraints, dict)
+                    or not isinstance(context.stable_parts, (list, tuple))):
                 raise rules.ValueErrorConfig("欄の情報が正しくありません。")
             state = {"seed": "00" * 32, "started_at": "2000-01-01T00:00:00+00:00", "numbers": {}}
             resolver = rules.Resolver(config, state)

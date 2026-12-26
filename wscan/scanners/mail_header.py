@@ -841,6 +841,15 @@ class MailHeaderInjectionScanner(BaseScanner):
         ([form, plans, expectedFingerprint]) => {
             if (!form) return null;
             {value_fill_js}
+            // 抽出だけなので、切り離した複製で検証しページのイベントは起こさない。
+            function dispatchEvents() {}
+            function valueForMail(el) {
+                const probe = el.cloneNode(true);
+                probe.value = el.value;
+                valuePlans.set(probe, valuePlans.get(el));
+                fillSafeControl(probe);
+                return probe.value;
+            }
             const fields = {};
             let submitAdded = false;
             form.querySelectorAll('input, textarea, select, button').forEach(el => {
@@ -857,8 +866,7 @@ class MailHeaderInjectionScanner(BaseScanner):
                 }
                 if (['button', 'reset', 'file'].includes(type)) return;
                 if (el.tagName === 'SELECT') {
-                    const opts = Array.from(el.options).filter(o => o.value !== '');
-                    fields[name] = valuePlans.get(el)?.value ?? el.value ?? (opts.length ? opts[0].value : '');
+                    fields[name] = valueForMail(el);
                     return;
                 }
                 if (type === 'checkbox' || type === 'radio') {
@@ -872,15 +880,17 @@ class MailHeaderInjectionScanner(BaseScanner):
                     fields[name] = el.value;
                     return;
                 }
-                let v = valuePlans.get(el)?.value ?? el.value;
-                fields[name] = v;
+                fields[name] = valueForMail(el);
             });
+            if (!form.isConnected || ({value_meta_js})(form).fingerprint !== expectedFingerprint)
+                return {success:false, error:'form changed'};
             return {
                 action: form.action || window.location.href,
                 method: (form.method || 'GET').toUpperCase(),
                 enctype: (form.enctype || form.getAttribute('enctype')
                           || 'application/x-www-form-urlencoded').toLowerCase(),
-                fields: fields
+                fields: fields,
+                invalidIds, unsatisfied
             };
         }
     """
@@ -894,9 +904,10 @@ class MailHeaderInjectionScanner(BaseScanner):
         ``_collect_cookies`` で送出され、トークンと cookie が整合する）。
         """
         await self.browser.navigate(url)
-        from wscan.browser import _TEST_VALUE_FILL_JS
+        from wscan.browser import _TEST_VALUE_FILL_JS, _TEST_VALUE_META_JS
         result = await self.browser._evaluate_value_form(
-            self._EXTRACT_FORM_JS.replace("{value_fill_js}", _TEST_VALUE_FILL_JS),
+            self._EXTRACT_FORM_JS.replace("{value_fill_js}", _TEST_VALUE_FILL_JS)
+                                 .replace("{value_meta_js}", _TEST_VALUE_META_JS),
             form_index, [], flavor="mail")
         if not result or not result.get("action"):
             return None

@@ -106,7 +106,7 @@ class ValueRuntime:
         for control in meta["controls"]:
             ctx = self.context(url, meta, control)
             value = control["value"]
-            if auth_user and re.search("user|email|login|account|mail", (ctx.field + " " + ctx.placeholder).lower()):
+            if legacy_value(ctx, auth_user=auth_user)[0] == "auth":
                 continue
             if ctx.protected or not value or not control["valid"] or not isinstance(value, str):
                 continue
@@ -125,15 +125,18 @@ class ValueRuntime:
                 from dataclasses import replace
                 ctx = replace(ctx, protected=True)
             kind, builtin = legacy_value(ctx, auth_user, auth_pass, flavor, safe_values)
+            if kind == "auth":
+                from dataclasses import replace
+                ctx = replace(ctx, protected=True)
+            original = self.state["originals"].get(ctx.key())
             if control["tag"] == "SELECT":
                 builtin = next((o for o in control.get("options", []) if o != ""), control["value"])
             result = self.resolver.resolve(ctx, builtin, kind)
-            original = self.state["originals"].get(ctx.key())
             keep = (not ctx.protected and not result["overwrite"] and original is not None
                     and original != "" and control["valid"] and control["value"] == original)
             if keep:
                 result.update(value=original, source="original")
-            if ctx.protected and ctx.type != "password" and kind not in {"auth", "hint.password"}:
+            if ctx.protected and kind not in {"auth", "hint.password"}:
                 keep = True
                 result.update(value=control["value"], source="protected")
             if result.get("reason", "").startswith("test_value"):

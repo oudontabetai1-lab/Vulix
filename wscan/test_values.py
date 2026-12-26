@@ -88,7 +88,9 @@ def reveal(value):
 
 
 def secret_field(name: str) -> bool:
-    return is_sensitive_query_key(name) or bool(re.search("pass|password|passwd|pwd", name.lower()))
+    from wscan.token_lifecycle import is_token_field_name
+    return (is_sensitive_query_key(name) or is_token_field_name(name)
+            or bool(re.search("pass|password|passwd|pwd", name.lower())))
 
 
 def safe_regex(pattern: str) -> re.Pattern:
@@ -231,7 +233,7 @@ def validate(raw: Any) -> dict:
                 raise ValueErrorConfig("規則 ID は空でなく、同じ層で一意にしてください。")
             ids.add(rid)
             _text(rule.get("name", ""), 128)
-            if rule.get("purpose", "baseline") not in {"baseline", "crawl"}:
+            if _text(rule.get("purpose", "baseline"), 128) not in {"baseline", "crawl"}:
                 raise ValueErrorConfig("規則の用途が正しくありません。")
             for flag in ("enabled", "overwrite"):
                 if flag in rule and type(rule[flag]) is not bool:
@@ -242,7 +244,8 @@ def validate(raw: Any) -> dict:
                 raise ValueErrorConfig("規則の条件が正しくありません。")
             for key, item in match.items():
                 if key in {"field", "url", "operation"}:
-                    if not isinstance(item, dict) or set(item) != {"mode", "value"} or item["mode"] not in _MODES:
+                    if (not isinstance(item, dict) or set(item) != {"mode", "value"}
+                            or _text(item["mode"], 128) not in _MODES):
                         raise ValueErrorConfig("一致条件の型が正しくありません。")
                     _text(item["value"], 4096)
                     if item["mode"] == "regex":
@@ -251,7 +254,7 @@ def validate(raw: Any) -> dict:
                     _text(item, 128)
                     if key == "carrier" and item not in _CARRIERS:
                         raise ValueErrorConfig("対応していない入力経路です。")
-            if not isinstance(value, dict) or value.get("generator") not in _GENERATORS:
+            if not isinstance(value, dict) or _text(value.get("generator"), 128) not in _GENERATORS:
                 raise ValueErrorConfig("値の生成方式が正しくありません。")
             generator = value["generator"]
             allowed = {"generator", "value"} if generator == "fixed" else {
@@ -267,7 +270,7 @@ def validate(raw: Any) -> dict:
                 if secret_field(field_match.get("value", "")):
                     raise ValueErrorConfig("秘密らしい欄は env 参照を使ってください。")
             elif generator == "env":
-                if not re.fullmatch(r"WSCAN_TV_[A-Za-z0-9_]+", value.get("name", "")):
+                if not re.fullmatch(r"WSCAN_TV_[A-Za-z0-9_]+", _text(value.get("name", ""), 128)):
                     raise ValueErrorConfig("WSCAN_TV_ で始まる環境変数だけを使えます。")
             elif generator == "random":
                 if type(value.get("length", 16)) is not int or not 1 <= value.get("length", 16) <= 4096:
@@ -361,7 +364,9 @@ def legacy_value(ctx: ValueContext, auth_user="", auth_pass="", flavor="single",
         return "type." + typ, TYPE_VALUES[typ]
     for key, pattern in (_MULTI_HINTS if flavor == "multi" else _HINTS):
         if re.search(pattern, hint):
-            return "hint." + key, auth_user if key == "name" and auth_user else HINT_VALUES[key]
+            if key == "name" and auth_user:
+                return "auth", auth_user
+            return "hint." + key, HINT_VALUES[key]
     return "fallback", (safe_values or {}).get(ctx.field) or "test"
 
 
