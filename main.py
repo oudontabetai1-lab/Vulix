@@ -4024,11 +4024,23 @@ async def run_scan(args):
             **({"saved_llm": _cli_saved} if _cli_saved is not None else {}),
         )
 
+    from rich.markup import escape
+    from wscan.llm_budget import BudgetConfigError
+
+    def _budget_setup_failed(exc: BudgetConfigError) -> str:
+        # 設定の不足なので、内部の traceback は出さず理由だけを伝えて失敗で終える。
+        args._scan_terminal_status = "failed"
+        _print_terminal_outcome(console, "failed", escape(str(exc)))
+        return "failed"
+
     if args.no_monitor:
         # Simple mode - no web dashboard
         from wscan.engine import ScanEngine
 
-        engine = ScanEngine(**_engine_kwargs(None))
+        try:
+            engine = ScanEngine(**_engine_kwargs(None))
+        except BudgetConfigError as exc:
+            return _budget_setup_failed(exc)
         try:
             await engine.run()
         except asyncio.CancelledError:
@@ -4092,6 +4104,8 @@ async def run_scan(args):
             if not getattr(args, "_scan_terminal_status", None):
                 args._scan_terminal_status = "aborted"
                 _print_terminal_outcome(console, "aborted", "Scan interrupted before completion")
+        except BudgetConfigError as exc:
+            return _budget_setup_failed(exc)
         except Exception as exc:
             args._scan_terminal_status = "failed"
             _print_terminal_outcome(console, "failed", str(exc))
