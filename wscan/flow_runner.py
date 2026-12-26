@@ -312,6 +312,13 @@ class FlowRunner:
             filled = await self.browser.page.evaluate(
                 """([sel, f, v]) => {
                     const find = (s) => { try { return document.querySelector(s); } catch (e) { return null; } };
+                    // 独自要素（Web Components）の入力部品は、タグ名に - があり value を持つ。
+                    const findCustom = (n) => {
+                        try {
+                            return [...document.querySelectorAll(`[name="${n}"],[id="${n}"]`)]
+                                .find(e => e.localName.includes('-') && 'value' in e) || null;
+                        } catch (e) { return null; }
+                    };
                     const setNative = (el, prop, val) => {
                         let proto = Object.getPrototypeOf(el), desc = null;
                         while (proto && !(desc = Object.getOwnPropertyDescriptor(proto, prop))) {
@@ -331,7 +338,7 @@ class FlowRunner:
                     // 欄名だけの指定。画面は対象を 1 つの欄で受け、selector と field に同じ値を入れるので、
                     // selector として入力欄に当たらない時も欄名とみなす（meta や囲みの div に当てない）。
                     if (!sel || (sel === f && !(el && 'value' in el)))
-                        el = find(`:is(input,textarea,select):is([name="${f}"],[id="${f}"])`);
+                        el = find(`:is(input,textarea,select):is([name="${f}"],[id="${f}"])`) || findCustom(f);
                     if (!el) return {ok: false, ambiguous: false, sensitive: false};
                     const sensitive = (el.type === 'password');
                     // 旧記録は checkbox/radio も fill(value) で保存する。value は checked を符号化

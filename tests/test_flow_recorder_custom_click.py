@@ -265,9 +265,12 @@ class FlowRecorderCustomClickTests(unittest.IsolatedAsyncioTestCase):
         # 同じ名前の meta・囲みの div・要素名（title）は入力欄ではないので、値を入れた扱いにしない。
         html = ("data:text/html,<!doctype html><html><head><title>t</title><meta name='note'></head><body>"
                 "<div id='username'><input name='username'></div><input id='mail'><input name='title'>"
-                "<textarea name='note'></textarea><div id='wrapper'></div></body></html>")
+                "<textarea name='note'></textarea><div id='wrapper'></div><x-field name='custom'></x-field>"
+                "<x-box id='plain'></x-box><script>customElements.define('x-field', class extends HTMLElement {"
+                "get value() { return this.v || ''; } set value(v) { this.v = v; }})</script></body></html>")
         for target, ok in (("username", True), ("mail", True), ("#mail", True), ("title", True),
-                           ("note", True), ("wrapper", False), ("missing", False)):
+                           ("note", True), ("custom", True), ("wrapper", False), ("plain", False),
+                           ("missing", False), ('mis"sing', False)):
             # 旧画面のシナリオ編集は selector を持たず field だけを書く。
             for selector in {target, "" if target != "#mail" else target}:
                 page = await self._context.new_page()
@@ -276,7 +279,7 @@ class FlowRecorderCustomClickTests(unittest.IsolatedAsyncioTestCase):
                     {"action": "fill", "selector": selector, "field": target, "value": "alice"},
                 ]})
                 self.assertEqual(await FlowRunner(_PageBrowser(page)).run(flow), ok, target)
-                values = await page.evaluate("[...document.querySelectorAll('input,textarea')].map(e => e.value).join('')")
+                values = await page.evaluate("[...document.querySelectorAll('input,textarea,x-field')].map(e => e.value).join('')")
                 self.assertEqual(values, "alice" if ok else "", target)
                 await page.close()
 
