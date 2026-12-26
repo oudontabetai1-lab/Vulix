@@ -394,3 +394,23 @@ def test_leaving_closes_the_open_confirmation(ui_harness):
     page.wait_for_selector("#setupSurface", state="hidden")
     _assert_nothing_happens_after_leaving(page, before)
     ui_harness.assert_no_errors(page)
+
+
+def test_busy_transfer_sends_once_and_says_why_resume_did_not_start(ui_harness):
+    page = _open_setup(ui_harness)
+    held = _hold(page, "**/api/auto-config")
+    resumed = _hold(page, "**/api/v1/scans/*/resume")
+    page.click("#setupAutoConfig summary")
+    page.fill("#setupAutoDescription", "浅く検査")
+    try:
+        page.evaluate("() => { const b = document.getElementById('setupAutoButton'); b.click(); b.click(); }")
+        # 戻り値は待たない（guard が無いと保留中の要求を待ち続ける）。
+        page.evaluate(f"() => {{ {INSTANCE}.transfer.startResume('20260101_000000'); }}")
+        page.wait_for_function(
+            "() => document.getElementById('setupTransferError').textContent.includes('別の処理中')",
+            timeout=5000)
+        page.wait_for_timeout(300)  # 2 回目の要求が出ないことを見る。
+        assert len(held) == 1 and not resumed
+    finally:
+        for route in held + resumed:  # 保留したままだと後片付けが終わらない。
+            _answer(route, {})

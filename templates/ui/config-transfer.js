@@ -661,7 +661,8 @@
     return {
       element,
       plan,
-      startResume: (id) => run(() => loadResume(id)),
+      startResume: (id) => (busy ? fail('別の処理中のため再開を始めていません。終わってから、もう一度「再開」を押してください。')
+        : run(() => loadResume(id))),
       /** 開始できない理由（無ければ空）。 */
       blockReason: () => (resume && !resume.reconChosen ? 'Hybrid の偵察をやり直すかを選んでください。' : ''),
       decorate: (payload) => (resume ? { ...payload, resume_scan_id: resume.id } : payload),
