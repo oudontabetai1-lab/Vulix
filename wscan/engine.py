@@ -10456,7 +10456,7 @@ class ScanEngine:
         pg = self.payload_gen
         pg.scan_budget_state = llm_budget.ScanBudgetState(budget) if budget else None
         if budget:
-            pg.scan_budget_state.on_change = self._save_checkpoint
+            pg.scan_budget_state.on_change = self._persist_llm_usage
         pg.on_rate_wait = self._on_llm_rate_wait
         pg.check_llm_abort = self._check_llm_abort
         unknown = llm_budget.unknown_price_connections(
@@ -10465,6 +10465,12 @@ class ScanEngine:
             raise llm_budget.BudgetConfigError(
                 "費用の上限がありますが、単価（price）が設定されていない LLM 接続があります: "
                 + ", ".join(unknown))
+
+    def _persist_llm_usage(self) -> bool:
+        """予約の前後に使用量を保存する。保存先があるのに書けなかったときだけ False。"""
+        if not self.enable_checkpoint or self.checkpoint is None:
+            return True  # --no-checkpoint と初期化前はメモリだけで数える
+        return self._save_checkpoint()
 
     def _on_llm_rate_wait(self, seconds: float) -> None:
         # レート待ちは利用者の一時停止と同じく、欄の時間予算に数えない。

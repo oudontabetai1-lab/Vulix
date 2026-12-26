@@ -21,6 +21,7 @@ from wscan.llm_budget import ScanBudget, ScanBudgetState
 from wscan.payload_gen import PayloadGenerator
 
 BASE = "http://127.0.0.1:18099"
+DEFAULT = llm_budget.DEFAULT_MAX_OUTPUT_TOKENS
 PROVIDERS = ["openai", "ollama", "claude", "gemini"]
 _OPS = {"openai": ["POST /chat/completions"], "ollama": ["POST /api/generate"],
         "claude": ["POST /v1/messages"], "gemini": ["POST /v1beta/models/{model}:generateContent"]}
@@ -557,6 +558,46 @@ def test_budget_stop_is_recovered_by_resume_with_a_higher_budget(server, tmp_pat
     assert sends == 1 and len(load_checkpoint(tmp_path).completed_units) == 2
     assert load_checkpoint(tmp_path).llm_usage["input_tokens"] == 2_000_000
     assert "budget_skipped" not in second.observability_summary()
+
+
+@pytest.mark.parametrize("fails", ["before_send", "after_send"])
+def test_a_failed_save_never_spends_the_scan_budget_twice(server, tmp_path, monkeypatch, fails):
+    from wscan import checkpoint
+
+    server.handler = lambda _r: reply("ollama", usage=None)
+    write = checkpoint.save_checkpoint
+
+    def engine(**kwargs):
+        built = engine_for(tmp_path, llm_budget_tokens=110, **kwargs)  # 1 回分（入力 5 + 出力 100）
+        built._init_checkpoint()
+        return built
+
+    def broken(*args):
+        if fails == "before_send" or server.sent:
+            raise OSError("disk full")
+        return write(*args)
+
+    first = engine()
+    monkeypatch.setattr(checkpoint, "save_checkpoint", broken)
+    status = asyncio.run(ask(first.payload_gen, max_tokens=100))[1]
+    monkeypatch.setattr(checkpoint, "save_checkpoint", write)
+    saved = load_checkpoint(tmp_path).llm_usage
+    if fails == "before_send":
+        assert status == "budget" and not server.sent and not first.payload_gen.scan_budget_state.ledger.active
+        assert "llm_budget:checkpoint_save:payload" in first.wave_errors
+        assert saved["input_tokens"] == saved["pending"]["input_tokens"] == 0
+        return
+    assert status == "ok" and saved["pending"]["output_tokens"] == 100  # 見積りがディスクに残る
+    resumed = engine(resume_dir=str(tmp_path))
+    assert asyncio.run(ask(resumed.payload_gen, max_tokens=100))[1] == "budget" and len(server.sent) == 1
+
+
+@pytest.mark.parametrize("persisted", [False, None])
+def test_a_budget_without_a_checkpoint_still_sends(server, tmp_path, persisted):
+    server.handler = lambda _r: reply("ollama")
+    kwargs = {} if persisted is None else {"enable_checkpoint": persisted}  # None は初期化前
+    engine = engine_for(tmp_path, llm_budget_tokens=100_000, **kwargs)
+    assert asyncio.run(ask(engine.payload_gen))[1] == "ok" and len(server.sent) == 1
 
 
 def test_rate_wait_is_not_charged_to_the_field_budget(tmp_path):

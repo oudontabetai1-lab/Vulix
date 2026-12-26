@@ -64,6 +64,8 @@ CompletionStatus = Literal[
 SWITCHABLE_STATUSES = frozenset({
     "transient", "permanent", "unavailable", "denied", "budget", "context_exceeded",
 })
+# 接続を替えても解けない予算の理由。
+_SCAN_WIDE_REASONS = ("scan_budget", "checkpoint_save")
 # 切り替え先で記録する (元の接続 ID, 理由の種別)。
 _fallback_trace: ContextVar[tuple[str, str] | None] = ContextVar("wscan_llm_fallback_trace", default=None)
 # 語の一致だけでは拒否にしない（"unknown field content_filter" のような無関係な 400 を除く）。
@@ -310,7 +312,7 @@ async def run_with_fallback(pg, attempt):
                 waiting.append((wait, target))
                 previous = (connection_id, reason)
                 continue
-            if reason == "scan_budget":  # 検査の上限は接続を替えても変わらない
+            if reason in _SCAN_WIDE_REASONS:  # 検査の上限は接続を替えても変わらない
                 statuses.append("budget")
                 break
             if status not in SWITCHABLE_STATUSES:
@@ -321,7 +323,7 @@ async def run_with_fallback(pg, attempt):
             previous = (connection_id, reason)
         value = None
         # 回収できる状態を優先して返す（恒久失敗の候補が混じっても resume の余地を残す）。
-        status = "budget" if reason == "scan_budget" else next(
+        status = "budget" if reason in _SCAN_WIDE_REASONS else next(
             (s for s in ("transient", "budget", "denied") if s in statuses),
             (statuses or ["unavailable"])[0],
         )
@@ -339,7 +341,7 @@ def _note_gate_status(pg, status: str, reason: str) -> None:
     if status not in ("denied", "budget") or reason == "rate_wait":
         return
     role = (pg.current_role() if hasattr(pg, "current_role") else "") or "default"
-    scope = "scan" if reason == "scan_budget" else "connection"
+    scope = {"scan_budget": "scan", "checkpoint_save": "checkpoint_save"}.get(reason, "connection")
     llm_gate.note(pg, f"llm_denied:{reason}:{role}" if status == "denied"
                   else f"llm_budget:{scope}:{role}")
 

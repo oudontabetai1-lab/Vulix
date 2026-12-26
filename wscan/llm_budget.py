@@ -45,7 +45,7 @@ class BudgetConfigError(ValueError):
 
 
 class BudgetBlocked(Exception):
-    """送らない。``reason`` は scan_budget / connection_budget / connection_tpm / rate_wait / price_unknown。"""
+    """送らない。``reason`` は scan_budget / checkpoint_save / connection_budget / connection_tpm / rate_wait / price_unknown。"""
 
     def __init__(self, reason: str, wait: float = 0.0) -> None:
         super().__init__(reason)
@@ -354,8 +354,9 @@ async def reserve(conn: Any, scan: ScanBudgetState | None, *, provider: str, bas
     ticket = Ticket(entry, connection_id, provider, price, ledgers, scan)
     token = _ticket.set(ticket)
     try:
-        if scan is not None and scan.on_change is not None:
-            scan.on_change()  # 送る前に保存する（直後に落ちても使用量が残る）
+        # 送る前に保存する（直後に落ちても使用量が残る）。保存できない予約では送らない。
+        if scan is not None and scan.on_change is not None and scan.on_change() is False:
+            raise BudgetBlocked("checkpoint_save")
         yield ticket
     except BaseException as exc:
         note_failure(exc)  # 接続できなかった送信は解放する
