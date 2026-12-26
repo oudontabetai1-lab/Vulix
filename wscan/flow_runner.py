@@ -98,7 +98,12 @@ class FlowStep:
     @classmethod
     def from_dict(cls, d: dict) -> "FlowStep":
         action = d.get("action", "navigate")
-        timeout = _parse_timeout(d.get("timeout", 5.0))
+        timeout = d.get("timeout")
+        if timeout is None:
+            # 画面の flow は wait の時間をミリ秒の ms で送る。
+            ms = d.get("ms") if action == "wait" else None
+            timeout = float(ms) / 1000 if ms not in (None, "") else 5.0
+        timeout = _parse_timeout(timeout)
         # Playwright は click の timeout=0 を「無制限」と解釈し、欠落/非 actionable な selector で
         # スキャン全体が停止する。click の 0 は既定の有界値に置き換える（wait の 0 秒は許可）。
         if action == "click" and timeout == 0:
@@ -322,6 +327,9 @@ class FlowRunner:
                         // 再試行して既存の記録でも解決する。
                         if (!el && sel[0] === '#')
                             el = find('[id="' + sel.slice(1).replace(/"/g, '\\\\"') + '"]');
+                        // 画面は対象を 1 つの欄で受け、selector と field に同じ値を入れる。
+                        // selector として見つからなければ欄名とみなす。
+                        if (!el && sel === f) el = find(`[name="${f}"],[id="${f}"]`);
                     } else {
                         el = find(`[name="${f}"],[id="${f}"]`);
                     }

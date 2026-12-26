@@ -260,6 +260,20 @@ class FlowRecorderCustomClickTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await page.title(), "CLICKED")
         await page.close()
 
+    async def test_fill_accepts_a_bare_field_name_from_the_screen(self):
+        """画面は対象を selector と field の両方に入れる。欄名だけでも入力し、無い欄は失敗にする。"""
+        html = "data:text/html,<!doctype html><html><body><input name='username'><input id='mail'></body></html>"
+        for target, ok in (("username", True), ("mail", True), ("#mail", True), ("missing", False)):
+            page = await self._context.new_page()
+            flow = ScanFlow.from_dict({"name": "bare", "steps": [
+                {"action": "navigate", "url": html},
+                {"action": "fill", "selector": target, "field": target, "value": "alice"},
+            ]})
+            self.assertEqual(await FlowRunner(_PageBrowser(page)).run(flow), ok, target)
+            values = await page.evaluate("[...document.querySelectorAll('input')].map(e => e.value).join('')")
+            self.assertEqual(values, "alice" if ok else "", target)
+            await page.close()
+
     async def test_replay_skips_unclickable_step(self):
         """actionability を通らない click は skip され flow 全体は落ちない（後続も継続）。"""
         page = await self._context.new_page()
