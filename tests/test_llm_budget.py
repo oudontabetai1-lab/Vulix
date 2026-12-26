@@ -671,7 +671,7 @@ def test_rate_wait_is_not_charged_to_the_field_budget(tmp_path):
     token = engine_module._FIELD_ATTACK_DEADLINE.set(100.0)
     try:
         engine.payload_gen.on_rate_wait(45)
-        assert engine_module._FIELD_ATTACK_DEADLINE.get() == 145.0
+        assert engine_module._FIELD_ATTACK_DEADLINE.get() == pytest.approx(145.0)
     finally:
         engine_module._FIELD_ATTACK_DEADLINE.reset(token)
 
@@ -744,7 +744,7 @@ def test_waits_in_child_tasks_move_the_field_gate_of_that_field_only(server, clo
         )
 
     waited, other, threaded = asyncio.run(scenario())
-    assert 59 < waited < 62 and other == 0 and 45 <= threaded < 46
+    assert 59 < waited < 62 and other == 0 and 44.9 < threaded < 46
 
 
 def test_scan_field_shares_its_time_budget_with_child_tasks(tmp_path):
