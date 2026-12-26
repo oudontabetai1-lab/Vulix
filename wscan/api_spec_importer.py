@@ -160,7 +160,7 @@ def _query_scalar(v: Any) -> str:
     return str(v)
 
 
-def _serialize_query_pairs(name: str, schema: Optional[dict] = None) -> list[tuple[str, str]]:
+def _serialize_query_pairs(name: str, schema: Optional[dict] = None, value_resolver=None) -> list[tuple[str, str]]:
     """OpenAPI query パラメータをサンプル値からシリアライズする（純粋）。
 
     ``str(_sample_for_name(...))`` を直接使うと array/boolean が ``['test']`` /
@@ -170,6 +170,8 @@ def _serialize_query_pairs(name: str, schema: Optional[dict] = None) -> list[tup
     object はクエリに載せない（deepObject 等のスタイルは未対応）。
     """
     sample = _sample_for_name(name, schema)
+    if value_resolver is not None:
+        sample = value_resolver(name, schema or {}, sample)
     # bool は int のサブクラスなので list/dict より先に判定する
     if isinstance(sample, bool):
         return [(name, _query_scalar(sample))]
@@ -180,7 +182,7 @@ def _serialize_query_pairs(name: str, schema: Optional[dict] = None) -> list[tup
     return [(name, _query_scalar(sample))]
 
 
-def _fill_path(path: str, params: dict) -> str:
+def _fill_path(path: str, params: dict, value_resolver=None) -> str:
     """``/users/{id}`` の ``{id}`` をサンプル値で埋める（純粋）。"""
     out = path
     # パスパラメータ名を収集（{id} 形式）
@@ -189,6 +191,8 @@ def _fill_path(path: str, params: dict) -> str:
     for m in re.findall(r"\{([^}]+)\}", path):
         schema = params.get(m, {})
         val = _sample_for_name(m, schema)
+        if value_resolver is not None:
+            val = value_resolver(m, schema, val)
         out = out.replace("{" + m + "}", str(val))
     return out
 
@@ -295,7 +299,7 @@ _AUTH_HEADER_NAMES = frozenset({
 })
 
 
-def parse_openapi(spec: dict, fallback_base: str = "") -> ApiSeedData:
+def parse_openapi(spec: dict, fallback_base: str = "", value_resolver=None) -> ApiSeedData:
     """OpenAPI/Swagger dict をシードへ（純粋関数）。
 
     ``servers``/scheme が複数あるときは **全ベース URL** に対して URL・操作を
@@ -374,6 +378,22 @@ def parse_openapi(spec: dict, fallback_base: str = "") -> ApiSeedData:
 
             # 全ベース URL に展開（スコープ外は engine 側で除外される）
             for base in bases:
+                body_value = example
+                if value_resolver is not None:
+                    from wscan.test_values import reveal
+                    def sample_value(carrier):
+                        return lambda name, schema, builtin: reveal(value_resolver(
+                            name=name, schema=schema, builtin=builtin, url=base + raw_path,
+                            method=method.upper(), carrier=carrier,
+                            operation=op.get("operationId") or method.upper() + " " + raw_path,
+                            original=any(k in schema for k in ("default", "example", "enum"))))
+                    concrete_path = _fill_path(raw_path, path_schemas, sample_value("path"))
+                    query_pairs = [pair for p in params if p.get("in") == "query" and p.get("name")
+                                   for pair in _serialize_query_pairs(p["name"], p.get("schema") or p, sample_value("query"))]
+                    if is_body_op:
+                        body_value = _resolve_body_values(
+                            example, body_schema, spec, value_resolver, base + concrete_path,
+                            method.upper(), op.get("operationId") or method.upper() + " " + raw_path)
                 full = (base + concrete_path) if base else concrete_path
                 if query_pairs:
                     full = f"{full}?{urlencode(query_pairs)}"
@@ -393,7 +413,7 @@ def parse_openapi(spec: dict, fallback_base: str = "") -> ApiSeedData:
                         RequestTemplate(
                             method=method.upper(),
                             url=full,
-                            json_body=example,
+                            json_body=body_value,
                             headers=dict(header_params),
                             content_type=body_ctype or "application/json",
                         )
@@ -780,24 +800,51 @@ def _postman_url(url_field: Any, varmap: Optional[dict] = None, fallback_base: s
 # 入口
 # ──────────────────────────────────────────────────────────────────────────
 
-def _detect_and_parse(data: dict, fallback_base: str = "") -> ApiSeedData:
+def _detect_and_parse(data: dict, fallback_base: str = "", value_resolver=None) -> ApiSeedData:
     """dict の中身から OpenAPI か Postman かを判定して解析する（純粋）。"""
     if "swagger" in data or "openapi" in data or "paths" in data:
-        return parse_openapi(data, fallback_base)
+        return parse_openapi(data, fallback_base, value_resolver)
     if "item" in data and isinstance(data.get("item"), list):
-        return parse_postman(data, fallback_base)
+        return _resolve_postman_values(parse_postman(data, fallback_base), value_resolver)
     # info.schema が Postman のことがある
     info = data.get("info", {})
     if isinstance(info, dict) and "postman" in str(info.get("schema", "")).lower():
-        return parse_postman(data, fallback_base)
+        return _resolve_postman_values(parse_postman(data, fallback_base), value_resolver)
     # 既定は OpenAPI として試す
-    return parse_openapi(data, fallback_base)
+    return parse_openapi(data, fallback_base, value_resolver)
+
+
+def _resolve_postman_values(seed, resolver):
+    if resolver is None:
+        return seed
+    from urllib.parse import unquote_plus, quote_plus, urlsplit, urlunsplit
+    from wscan.test_values import reveal
+    mapped = {}
+    for url in seed.urls:
+        parts = urlsplit(url)
+        method = next((t.method for t in seed.requests if t.url == url), "GET")
+        operation = method + " " + parts.path
+        items = []
+        for pair in parts.query.split("&") if parts.query else []:
+            key, _, encoded = pair.partition("=")
+            name, value = unquote_plus(key), unquote_plus(encoded)
+            replacement = reveal(resolver(name=name, schema={"type": "string"}, builtin=value,
+                                          url=url, method=method, carrier="query", operation=operation, original=True))
+            items.append(pair if replacement == value else key + "=" + quote_plus(str(replacement)))
+        mapped[url] = urlunsplit(parts._replace(query="&".join(items)))
+    seed.urls = [mapped.get(url, url) for url in seed.urls]
+    for template in seed.requests:
+        template.url = mapped.get(template.url, template.url)
+        template.json_body = _resolve_body_values(template.json_body, {}, {}, resolver,
+            template.url, template.method, template.method + " " + urlsplit(template.url).path, original=True)
+    seed.scoped_headers = [(mapped.get(url, url), key, value) for url, key, value in seed.scoped_headers]
+    return seed
 
 
 class ApiSpecImporter:
     """OpenAPI/Swagger/Postman ファイルを解析してシードを生成する。"""
 
-    def load(self, spec_path: str, fallback_base: str = "") -> ApiSeedData:
+    def load(self, spec_path: str, fallback_base: str = "", value_resolver=None) -> ApiSeedData:
         p = Path(spec_path)
         if not p.exists():
             raise FileNotFoundError(f"API スペックが見つかりません: {spec_path}")
@@ -808,7 +855,30 @@ class ApiSpecImporter:
         data = _load_structured(text, p.suffix.lower())
         if not isinstance(data, dict):
             raise ValueError("API スペックの形式を解釈できません（dict ではありません）")
-        return _detect_and_parse(data, fallback_base)
+        return _detect_and_parse(data, fallback_base, value_resolver)
+
+
+def _resolve_body_values(body, schema, spec, resolver, url, method, operation, pointer="", original=False):
+    """仕様の明示値と合成値を区別したまま、葉の通常値を解決する。"""
+    schema = schema if isinstance(schema, dict) else {}
+    if "$ref" in schema:
+        schema = _resolve_ref(spec, schema["$ref"]) or {}
+    original = original or any(k in schema for k in ("default", "example", "enum"))
+    if isinstance(body, dict):
+        properties = dict(schema.get("properties") or {})
+        for part in schema.get("allOf", []):
+            if isinstance(part, dict):
+                part = _resolve_ref(spec, part["$ref"]) if "$ref" in part else part
+                properties.update((part or {}).get("properties", {}))
+        return {k: _resolve_body_values(v, properties.get(k, {}), spec, resolver, url, method, operation,
+                                       pointer + "/" + k.replace("~", "~0").replace("/", "~1"), original)
+                for k, v in body.items()}
+    if isinstance(body, list):
+        return [_resolve_body_values(v, schema.get("items", {}), spec, resolver, url, method, operation,
+                                     pointer + "/" + str(i), original) for i, v in enumerate(body)]
+    return resolver(name=pointer.rsplit("/", 1)[-1].replace("~1", "/").replace("~0", "~"),
+                    schema=schema, builtin=body, url=url, method=method, carrier="json",
+                    operation=operation, pointer=pointer, original=original)
 
 
 def _load_structured(text: str, suffix: str) -> Any:

@@ -3048,12 +3048,16 @@ class BaseScanner(ABC):
         try:
             url = template.get("url") or ip.url
             method = (template.get("method") or ip.method or "POST").upper()
+            normal_body = template.get("json_body")
+            if runtime := getattr(self.engine, "test_value_runtime", None):
+                normal_body = runtime.json_body(normal_body, ip)
             body = pointer_set_copy(
-                template.get("json_body"),
+                normal_body,
                 ip.parameter_id,
                 payload,
             )
-            post_data = json.dumps(body)
+            from wscan.test_values import reveal
+            post_data = json.dumps(reveal(body))
             content_type = template.get("content_type") or "application/json"
             headers = self.auth_headers_for_url(
                 url,

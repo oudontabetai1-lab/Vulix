@@ -333,8 +333,9 @@ class MassAssignmentScanner(BaseScanner):
             )
         method = (tmpl.method or "POST").upper()
 
-        baseline_payload = json.dumps(base_body)
-        polluted_payload = json.dumps(polluted)
+        from wscan.test_values import reveal
+        baseline_payload = json.dumps(reveal(base_body))
+        polluted_payload = json.dumps(reveal(polluted))
         await self.log_payload_test("(JSON body)", polluted_payload, "mass_assignment", tmpl.url)
 
         logger = getattr(self.engine, "request_logger", None)

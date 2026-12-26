@@ -870,6 +870,46 @@ def prepare_cloned_storage_state(
     return {"cookies": cookies, "origins": origins}
 
 
+_TEST_VALUE_META_JS = """(form) => {
+    const controls = Array.from(form.querySelectorAll('input, textarea, select')).map((el, index) => ({
+        index, name: el.name || '', id: el.id || '', tag: el.tagName,
+        type: (el.type || 'text').toLowerCase(), placeholder: el.placeholder || '',
+        value: el.value, checked: !!el.checked, valid: !el.validity || el.validity.valid,
+        disabled: !!el.disabled,
+        options: el.options ? Array.from(el.options).map(o => o.value) : [],
+        constraints: Object.fromEntries(['min','max','step','maxlength','minlength','pattern','required']
+            .map(k => [k, el.getAttribute(k)]))
+    }));
+    const action = form.action || window.location.href;
+    const method = (form.method || 'GET').toUpperCase();
+    const fingerprint = JSON.stringify([action, method, form.enctype,
+        controls.map(c => [c.index,c.name,c.id,c.tag,c.type,c.disabled,c.constraints,c.options])]);
+    return {action, method, fingerprint, controls};
+}"""
+
+_TEST_VALUE_FILL_JS = """
+    const currentMeta = (%s)(form);
+    if (!form.isConnected || currentMeta.fingerprint !== expectedFingerprint)
+        return {success:false, error:'form changed'};
+    const controlsForValues = Array.from(form.querySelectorAll('input, textarea, select'));
+    const valuePlans = new Map(controlsForValues.map((el,i) => [el, plans[i]]));
+    const invalidIds = [];
+    let unsatisfied = false;
+    function fillSafeControl(el) {
+        const plan = valuePlans.get(el);
+        if (!plan || plan.keep) return;
+        const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')?.set;
+        const put = value => { if (setter) setter.call(el, value); else el.value = value; dispatchEvents(el); };
+        put(plan.value);
+        if (plan.configured && ((el.validity && !el.validity.valid) || el.value !== String(plan.value))) {
+            invalidIds.push(plan.rule_id);
+            put(plan.builtin);
+        }
+        if (el.validity && !el.validity.valid) unsatisfied = true;
+    }
+""" % _TEST_VALUE_META_JS
+
+
 class BrowserManager:
     """Manages Playwright browser and provides helper methods."""
 
@@ -2435,6 +2475,17 @@ class BrowserManager:
             for form in forms:
                 # hidden の生の値はここで捨て、要約だけを持つ
                 form["hidden_digest"] = _hidden_digest(form.pop("hidden", []))
+            runtime = getattr(self, "_test_values", None)
+            if runtime is not None and runtime.recording:
+                for form in forms:
+                    handle = await self.page.evaluate_handle(
+                        "i => document.querySelectorAll('form')[i]", form["index"])
+                    try:
+                        meta = await handle.evaluate(_TEST_VALUE_META_JS)
+                        meta["index"] = form["index"]
+                        runtime.capture(self.page.url, meta, auth_user=self.auth_user)
+                    finally:
+                        await handle.dispose()
             return forms
         except Exception:
             if raise_on_error:
@@ -2548,6 +2599,37 @@ class BrowserManager:
                 except Exception:
                     pass
 
+    async def _evaluate_value_form(self, script, form_index, arguments, *, flavor, safe_values=None, tail=()):
+        """同じ DOM 要素の抽出→解決→適用。取り直しは送信前に一度だけ。"""
+        from wscan.test_values import reveal
+        from wscan.test_values_runtime import ValueRuntime
+        runtime = getattr(self, "_test_values", None)
+        if runtime is None:
+            runtime = self._test_values = ValueRuntime()
+        for _ in range(2):
+            handle = await self.page.evaluate_handle(
+                "i => document.querySelectorAll('form')[i] || null", form_index)
+            try:
+                if handle.as_element() is None:
+                    return {"success": False, "error": "form not found"}
+                meta = await handle.evaluate(_TEST_VALUE_META_JS)
+                meta["index"] = form_index
+                plans = runtime.form_values(self.page.url, meta, auth_user=self.auth_user,
+                                            auth_pass=self.auth_pass, flavor=flavor, safe_values=safe_values)
+                result = await self.page.evaluate(script, [handle, *arguments, reveal(plans),
+                                                          meta["fingerprint"], *tail])
+                if result and result.get("error") == "form changed":
+                    continue
+                if result:
+                    for rid in result.get("invalidIds", []):
+                        runtime.note("test_value_invalid:" + rid)
+                    if result.get("unsatisfied"):
+                        runtime.note("test_value_unsatisfied")
+                return result
+            finally:
+                await handle.dispose()
+        return {"success": False, "error": "form not found"}
+
     async def _fill_and_submit_form_once(
         self,
         form_index: int,
@@ -2563,11 +2645,9 @@ class BrowserManager:
         net_before_submit = None
         result = None
         try:
-            result = await self.page.evaluate(
+            result = await self._evaluate_value_form(
                 """
-                async ([formIndex, fieldName, payload, safeValues, authUser, authPass, bypassValidation]) => {
-                    const forms = document.querySelectorAll('form');
-                    const form = forms[formIndex];
+                async ([form, fieldName, payload, plans, expectedFingerprint, bypassValidation]) => {
                     if (!form) return {success: false, error: 'form not found'};
 
                     if (bypassValidation) {
@@ -2575,53 +2655,7 @@ class BrowserManager:
                     }
 
                     // Infer a safe, type-valid value for a field so HTML5 validation passes.
-                    function getSafeValue(el) {
-                        const type = (el.type || 'text').toLowerCase();
-                        const name = (el.name || el.id || '').toLowerCase();
-                        const ph   = (el.placeholder || '').toLowerCase();
-                        const hint = name + ' ' + ph;
-
-                        // --- Auth fields (highest priority) ---
-                        if (type === 'password') return authPass || 'Test1234!';
-                        if (authUser && /user|email|login|account|mail/.test(hint)) return authUser;
-
-                        // --- Input type ---
-                        if (type === 'email')          return authUser && authUser.includes('@') ? authUser : 'tester@example.com';
-                        if (type === 'url')            return 'https://example.com';
-                        if (type === 'tel')            return '090-0000-0000';
-                        if (type === 'color')          return '#000000';
-                        if (type === 'date')           return '2000-01-01';
-                        if (type === 'datetime-local') return '2000-01-01T00:00';
-                        if (type === 'time')           return '12:00';
-                        if (type === 'month')          return '2000-01';
-                        if (type === 'week')           return '2000-W01';
-                        if (type === 'range' || type === 'number') {
-                            const min = parseFloat(el.min);
-                            const max = parseFloat(el.max);
-                            if (!isNaN(min) && min >= 0) return String(Math.ceil(min) || 1);
-                            if (!isNaN(max) && max >= 1) return '1';
-                            return '1';
-                        }
-
-                        // --- Hint-based (name / placeholder) ---
-                        if (/email|mail/.test(hint))                      return 'tester@example.com';
-                        if (/url|link|href|website|site/.test(hint))      return 'https://example.com';
-                        if (/phone|tel|mobile|fax|cell/.test(hint))       return '090-0000-0000';
-                        if (/zip|postal|post.code|postcode/.test(hint))   return '100-0001';
-                        if (/age|year|num|qty|quantity|amount|price|cost|score|count|total|size|limit|page/.test(hint)) return '1';
-                        if (/date/.test(hint))                            return '2000-01-01';
-                        if (/address|addr/.test(hint))                    return '1-1 Test Street';
-                        if (/city|town|prefecture|state|region/.test(hint)) return 'Tokyo';
-                        if (/country/.test(hint))                         return 'Japan';
-                        if (/comment|message|description|body|content|text|memo|note/.test(hint)) return 'test message';
-                        if (/pass|password|passwd|pwd/.test(hint))        return 'Test1234!';
-                        if (/first.?name|given.?name/.test(hint))         return 'Taro';
-                        if (/last.?name|family.?name|surname/.test(hint)) return 'Yamada';
-                        if (/name/.test(hint))                            return authUser || 'TaroYamada';
-                        if (/title|subject/.test(hint))                   return 'Test Title';
-
-                        return safeValues && safeValues[el.name || el.id] ? safeValues[el.name || el.id] : 'test';
-                    }
+                    {value_fill_js}
 
                     function dispatchEvents(el) {
                         ['input', 'change', 'blur'].forEach(evt =>
@@ -2636,15 +2670,11 @@ class BrowserManager:
                     // Fill all inputs with safe / auth values first
                     allInputs.forEach(el => {
                         if (el.type === 'checkbox' || el.type === 'radio' || el.type === 'hidden') return;
-                        if (el.tagName === 'SELECT') {
-                            // Pick first non-empty option (value="" is empty; "0" is valid)
-                            const opts = Array.from(el.options).filter(o => o.value !== '');
-                            if (opts.length) { el.value = opts[0].value; dispatchEvents(el); }
-                            return;
-                        }
-                        el.value = getSafeValue(el);
-                        dispatchEvents(el);
+                        fillSafeControl(el);
                     });
+
+                    if (!form.isConnected || ({value_meta_js})(form).fingerprint !== expectedFingerprint)
+                        return {success:false, error:'form changed'};
 
                     // Target control (form controls including file input for detection)
                     const formControls = form.querySelectorAll('input, textarea, select');
@@ -2711,7 +2741,7 @@ class BrowserManager:
                     );
 
                     return {
-                        success: targetValueSuccessful,
+                        success: targetValueSuccessful, invalidIds, unsatisfied,
                         error: targetValueSuccessful ? null : 'target value not successful',
                         fieldName: target.name,
                         action: form.action || window.location.href,
@@ -2727,8 +2757,9 @@ class BrowserManager:
                         valueMatches: valueMatches,
                     };
                 }
-                """,
-                [form_index, field_name, payload, safe_values or {}, self.auth_user, self.auth_pass, bypass_validation],
+                """.replace("{value_fill_js}", _TEST_VALUE_FILL_JS).replace("{value_meta_js}", _TEST_VALUE_META_JS),
+                form_index, [field_name, payload], flavor='single', safe_values=safe_values,
+                tail=[bypass_validation],
             )
 
             # Never submit an unrelated safe-filled form when the selected field is absent
@@ -2878,46 +2909,12 @@ class BrowserManager:
         self.last_probe_delivery_reason = "not_submitted"
         net_before_submit = None
         try:
-            result = await self.page.evaluate(
+            result = await self._evaluate_value_form(
                 """
-                async ([formIndex, fieldPayloads, authUser, authPass]) => {
-                    const forms = document.querySelectorAll('form');
-                    const form = forms[formIndex];
+                async ([form, fieldPayloads, plans, expectedFingerprint]) => {
                     if (!form) return {success: false, error: 'form not found'};
 
-                    function getSafeValue(el) {
-                        const type = (el.type || 'text').toLowerCase();
-                        const name = (el.name || el.id || '').toLowerCase();
-                        const ph   = (el.placeholder || '').toLowerCase();
-                        const hint = name + ' ' + ph;
-                        if (type === 'password') return authPass || 'Test1234!';
-                        if (authUser && /user|email|login|account|mail/.test(hint)) return authUser;
-                        if (type === 'email')          return authUser && authUser.includes('@') ? authUser : 'tester@example.com';
-                        if (type === 'url')            return 'https://example.com';
-                        if (type === 'tel')            return '090-0000-0000';
-                        if (type === 'color')          return '#000000';
-                        if (type === 'date')           return '2000-01-01';
-                        if (type === 'datetime-local') return '2000-01-01T00:00';
-                        if (type === 'time')           return '12:00';
-                        if (type === 'month')          return '2000-01';
-                        if (type === 'week')           return '2000-W01';
-                        if (type === 'range' || type === 'number') {
-                            const min = parseFloat(el.min);
-                            if (!isNaN(min) && min >= 0) return String(Math.ceil(min) || 1);
-                            return '1';
-                        }
-                        if (/email|mail/.test(hint))      return 'tester@example.com';
-                        if (/url|link|href|website/.test(hint)) return 'https://example.com';
-                        if (/phone|tel|mobile|fax/.test(hint))  return '090-0000-0000';
-                        if (/zip|postal|postcode/.test(hint))   return '100-0001';
-                        if (/age|year|num|qty|quantity|amount|price|count|score/.test(hint)) return '1';
-                        if (/date/.test(hint))                  return '2000-01-01';
-                        if (/comment|message|description|body|content|text/.test(hint)) return 'test message';
-                        if (/pass|password|passwd|pwd/.test(hint)) return 'Test1234!';
-                        if (/name/.test(hint))                  return authUser || 'TaroYamada';
-                        if (/title|subject/.test(hint))         return 'Test Title';
-                        return 'test';
-                    }
+                    {value_fill_js}
 
                     function dispatchEvents(el) {
                         ['input', 'change', 'blur'].forEach(evt =>
@@ -2932,14 +2929,11 @@ class BrowserManager:
                     // Fill non-targeted fields with safe / auth values first
                     allInputs.forEach(el => {
                         if (el.type === 'checkbox' || el.type === 'radio' || el.type === 'hidden') return;
-                        if (el.tagName === 'SELECT') {
-                            const opts = Array.from(el.options).filter(o => o.value !== '');
-                            if (opts.length) { el.value = opts[0].value; dispatchEvents(el); }
-                            return;
-                        }
-                        el.value = getSafeValue(el);
-                        dispatchEvents(el);
+                        fillSafeControl(el);
                     });
+
+                    if (!form.isConnected || ({value_meta_js})(form).fingerprint !== expectedFingerprint)
+                        return {success:false, error:'form changed'};
 
                     // Override targeted fields with their attack payloads
                     for (const [fieldName, payload] of Object.entries(fieldPayloads)) {
@@ -2949,13 +2943,13 @@ class BrowserManager:
                         if (target) { target.value = payload; dispatchEvents(target); }
                     }
                     return {
-                        success: true,
+                        success: true, invalidIds, unsatisfied,
                         action: form.action || window.location.href,
                         method: (form.method || 'GET').toUpperCase()
                     };
                 }
-                """,
-                [form_index, field_payloads, self.auth_user, self.auth_pass],
+                """.replace("{value_fill_js}", _TEST_VALUE_FILL_JS).replace("{value_meta_js}", _TEST_VALUE_META_JS),
+                form_index, [field_payloads], flavor='multi',
             )
 
             if not result or not result.get("success"):
@@ -4303,6 +4297,7 @@ class WorkerBrowser(BrowserManager):
         context: Optional[BrowserContext] = None,
     ):
         # Bypass BrowserManager.__init__ — we just copy the fields we need.
+        self._test_values = getattr(real_browser, "_test_values", None)
         self.headless = real_browser.headless
         self.timeout = real_browser.timeout
         self.monitor = real_browser.monitor

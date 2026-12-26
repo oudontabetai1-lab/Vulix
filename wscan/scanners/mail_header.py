@@ -838,9 +838,9 @@ class MailHeaderInjectionScanner(BaseScanner):
     # ボタン 1 つだけ送るので先頭のみ採用する）。reset / type=button / file は非送信の
     # ため除外する。
     _EXTRACT_FORM_JS = """
-        ([formIndex]) => {
-            const form = document.querySelectorAll('form')[formIndex];
+        ([form, plans, expectedFingerprint]) => {
             if (!form) return null;
+            {value_fill_js}
             const fields = {};
             let submitAdded = false;
             form.querySelectorAll('input, textarea, select, button').forEach(el => {
@@ -858,7 +858,7 @@ class MailHeaderInjectionScanner(BaseScanner):
                 if (['button', 'reset', 'file'].includes(type)) return;
                 if (el.tagName === 'SELECT') {
                     const opts = Array.from(el.options).filter(o => o.value !== '');
-                    fields[name] = el.value || (opts.length ? opts[0].value : '');
+                    fields[name] = valuePlans.get(el)?.value ?? el.value ?? (opts.length ? opts[0].value : '');
                     return;
                 }
                 if (type === 'checkbox' || type === 'radio') {
@@ -872,11 +872,7 @@ class MailHeaderInjectionScanner(BaseScanner):
                     fields[name] = el.value;
                     return;
                 }
-                let v = el.value;
-                if (!v) {
-                    v = (type === 'email' || /mail/.test(name.toLowerCase()))
-                        ? 'tester@example.com' : 'test';
-                }
+                let v = valuePlans.get(el)?.value ?? el.value;
                 fields[name] = v;
             });
             return {
@@ -898,7 +894,10 @@ class MailHeaderInjectionScanner(BaseScanner):
         ``_collect_cookies`` で送出され、トークンと cookie が整合する）。
         """
         await self.browser.navigate(url)
-        result = await self.browser.page.evaluate(self._EXTRACT_FORM_JS, [form_index])
+        from wscan.browser import _TEST_VALUE_FILL_JS
+        result = await self.browser._evaluate_value_form(
+            self._EXTRACT_FORM_JS.replace("{value_fill_js}", _TEST_VALUE_FILL_JS),
+            form_index, [], flavor="mail")
         if not result or not result.get("action"):
             return None
         return result

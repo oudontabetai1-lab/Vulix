@@ -288,6 +288,7 @@ import_sources:
   - wscan/llm_settings_api.py
   - wscan/monitor.py
   - wscan/server_settings_api.py
+  - wscan/test_values_api.py
   - wscan/workspace_api.py
   httpx:
   - wscan/adaptive_payload.py
@@ -486,6 +487,9 @@ features:
     sources:
     - wscan/engine.py
     - wscan/browser.py
+    - wscan/test_values.py
+    - wscan/test_values_runtime.py
+    - wscan/test_values_api.py
     - wscan/preflight.py
     note: Ordinary scan, deterministic scanners, report generation, adaptive payloads and chain scans.
       LLM enrichment is provider-dependent and can be disabled.

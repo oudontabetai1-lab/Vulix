@@ -429,3 +429,7 @@ tests/test_ui_resume_scan_serve.py # real loopback serve, Chromium and target sc
 tests/test_serve_scan_resume_wiring.py # fake uvicorn/run_serve engine wiring; nightly で実行（.github/workflows/nightly-ui.yml）
 
 tests/test_agent_budget_resume.py # loopback provider and serve resume integration
+
+tests/test_test_values_legacy_wire.py # loopback target and Chromium wire snapshots; run in the related integration suite
+tests/test_test_values_wire.py # loopback target and Chromium worker/resume checks; run in the related integration suite
+tests/test_test_values_serve_wire.py # real serve and loopback scan; run in the related integration suite

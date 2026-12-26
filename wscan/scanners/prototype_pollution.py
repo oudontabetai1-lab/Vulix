@@ -294,6 +294,8 @@ class PrototypePollutionScanner(BaseScanner):
         # 405/400 になり server-side proto を検査できないため。
         method = (getattr(tmpl, "method", "POST") or "POST").upper() if tmpl else "POST"
         base_obj = dict(tmpl.json_body) if (tmpl and isinstance(tmpl.json_body, dict)) else {}
+        from wscan.test_values import reveal
+        base_obj = reveal(base_obj)
         # テンプレートが vendor/patch JSON メディアタイプ（application/merge-patch+json 等）を
         # 宣言していればそれを使う。application/json 固定だと 415 で取りこぼす。
         ctype = (getattr(tmpl, "content_type", None) or "application/json") if tmpl else "application/json"

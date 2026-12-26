@@ -53,7 +53,7 @@ _PER_BYTE = 19
 _ARTIFACT = re.compile(
     r"(?:agent_\w+|advisor_reviews|ai_\w+|batch_summary|checkpoint|evidence(?:_manifest)?"
     r"|http_requests|llm_calls|passive_alerts|payloads|preflight|probe_attempts(?:_manifest)?"
-    r"|remediation_\w+|report(?:_\w+)?|reproduc\w+|scan_config|scope_blocks|verification_results)"
+    r"|remediation_\w+|report(?:_\w+)?|reproduc\w+|scan_config|scope_blocks|verification_results|effective_values)"
     r"\.(?:json|jsonl|md|html|sarif|sh)|scanner-actions")
 # 再現手順で環境変数の参照にする場所の印。対象が返した ``${VULIX_SECRET_1}`` を展開させないよう、
 # 自分が入れた参照は process ごとに推測できない文字列で見分ける。

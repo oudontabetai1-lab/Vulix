@@ -113,6 +113,7 @@ class CheckpointState:
     # 利用者が飛ばすと決めた欄・ページ（再開でも攻撃しない。完了単位には含めない）
     user_skipped: list = field(default_factory=list)
     llm_usage: dict = field(default_factory=dict)
+    test_values: Optional[dict] = None
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     # 読み込んだデータのスキーマ版（新規作成は現行版）。情報用。v1→v2 の差分
@@ -531,6 +532,7 @@ class CheckpointState:
             "updated_at": self.updated_at,
             # 検査の LLM 予算を設定した実行だけが持つ。
             **({"llm_usage": self.llm_usage} if self.llm_usage else {}),
+            **({"test_values": self.test_values} if self.test_values is not None else {}),
         }
 
     @classmethod
@@ -576,6 +578,7 @@ class CheckpointState:
             payload_fingerprints=payload_fingerprints,
             user_skipped=[row for row in (data.get("user_skipped") or []) if isinstance(row, list)],
             llm_usage=data["llm_usage"] if isinstance(data.get("llm_usage"), dict) else {},
+            test_values=data.get("test_values"),
             created_at=data.get("created_at", time.time()),
             updated_at=data.get("updated_at", time.time()),
             source_version=source_version,
