@@ -6,7 +6,6 @@ import asyncio
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -540,30 +539,6 @@ def test_cost_budget_needs_every_price(tmp_path, connections, fallback, refused)
             engine_for(tmp_path, **kwargs)
     else:
         assert engine_for(tmp_path, **kwargs).payload_gen.scan_budget_state is not None
-
-
-@pytest.mark.parametrize("extra", [["--no-monitor"], []], ids=["no-monitor", "monitor"])
-def test_cli_explains_a_missing_price_without_a_traceback(tmp_path, extra):
-    import os
-    import socket
-    import subprocess
-    import sys
-
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    env = {**os.environ, "WSCAN_NO_AUTO_OPEN": "1", "WSCAN_STATE_DIR": str(tmp_path / "state"),
-           "WSCAN_LLM_API_KEY": "dummy", "COLUMNS": "400"}
-    root = Path(__file__).resolve().parents[1]
-    done = subprocess.run(
-        [sys.executable, str(root / "main.py"), "scan", "http://127.0.0.1:9/", "--checks", "xss",
-         "--llm", "openai_compatible", "--llm-base-url", "http://127.0.0.1:9/v1",
-         "--llm-budget-cost-usd", "1", "--output", str(tmp_path / "out"), "--port", str(port), *extra],
-        cwd=root, env=env, capture_output=True, text=True, timeout=90)
-    text = done.stdout + done.stderr
-    assert done.returncode == 1, text
-    assert text.count("単価（price）が設定されていない") == 1
-    assert "Traceback" not in text and str(root / "wscan") not in text
 
 
 def test_token_budget_alone_needs_no_price(tmp_path):

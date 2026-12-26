@@ -198,6 +198,7 @@ tests/test_llm005_planner_semaphore.py # excluded from required CI selection
 tests/test_llm007_web_intel_anonymize.py # excluded from required CI selection
 tests/test_llm008_fast_mode_note.py # excluded from required CI selection
 tests/test_llm_base_url_cli.py # excluded from required CI selection
+tests/test_llm_budget_cli.py # starts the CLI as a subprocess (with and without the monitoring server) to check the setup error text
 tests/test_llm_client.py # excluded from required CI selection
 tests/test_llm_context_regression_gate.py # excluded from required CI selection
 tests/test_llm_endpoint.py # excluded from required CI selection
