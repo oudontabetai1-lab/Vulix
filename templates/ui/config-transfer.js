@@ -234,6 +234,11 @@
         value.forEach((item) => box[lists[key].add](item));
         fire(box, 'change');
       } else set(control(key), value, byKey.get(key).type === 'boolean' ? 'checked' : 'value');
+      if (['llm', 'role_models', 'agent_model', 'hybrid_llm', 'hybrid_model', 'openai_base_url', 'ollama_url',
+        'llm_send_policy', 'allow_external_llm', 'allowed_llm_endpoints'].includes(key)) {
+        const connection = byId('cfgLlmConnection');
+        if (connection) connection.value = 'legacy';
+      }
     }
 
     /** 入力（宣言のキーか送信内容のキー）から、変える項目と入れない項目を分ける。何も変えない。 */

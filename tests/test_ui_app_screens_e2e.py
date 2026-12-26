@@ -774,6 +774,49 @@ def test_app_settings_and_agent_skills_screens(e2e_harness: UIHarness):
         page.close()
 
 
+def test_llm_settings_and_scan_connection_selection(e2e_harness: UIHarness):
+    """LLM settings render safely and Setup omits provider fields for saved configuration."""
+    require_browser()
+    page = e2e_harness.new_page(**STANDARD_VIEWPORTS[768])
+    demo = {
+        "id": "demo-local", "name": "Local demo", "provider": "openai_compatible",
+        "base_url": "http://127.0.0.1:9/v1", "model": "demo-model", "enabled": True,
+        "active": True, "source": "saved", "readonly": False, "revision": 2,
+        "auth": {"type": "bearer", "header": "Authorization"}, "headers": [],
+        "api_key_set": True, "allow": ["GET /models", "POST /chat/completions"],
+        "tls_verify": True, "allow_private": False,
+        "price": {"input": 0, "output": 0}, "cache": {"status": "ok", "checked_at": "2026-12-26T00:00:00Z", "latency_ms": 12, "model_count": 1},
+    }
+    llm_data = {"connections": [demo], "roles": [{"role": "planner", "connection_id": "demo-local", "model": "demo-model", "source": "saved"}],
+                "roles_config": {"revision": 1, "fallback_connections": []}, "limits": {"revision": 0, "budget": {}}, "notices": []}
+    page.route("**/api/v1/settings/llm**", lambda route: route.fulfill(status=200, content_type="application/json", body=json.dumps(llm_data)))
+    try:
+        page.goto(f"{e2e_harness.server_url}/app#/settings", wait_until="domcontentloaded")
+        page.locator("#llmSettingsCard").wait_for(state="visible")
+        assert "Local demo" in page.locator("#llmSettingsCard").inner_text()
+        assert "保存済み" in page.locator("#llmSettingsCard").inner_text()
+        assert page.locator('#llmSettingsCard input[type="password"]').count() == 0
+        e2e_harness.assert_no_horizontal_overflow(page, max_allowed=769)
+
+        page.goto(f"{e2e_harness.server_url}/app#/setup", wait_until="domcontentloaded")
+        page.locator("#setupTab-ai").click()
+        page.locator("#cfgLlmConnection").wait_for(state="visible")
+        selector = page.locator("#cfgLlmConnection")
+        assert selector.input_value() == "saved"
+        assert selector.locator('option[value="demo-local"]').count() == 1
+        payload = page.evaluate("() => window.VulixSetupModule.buildScanPayload('normal', { document })")
+        assert "llm_connection" not in payload
+        assert "llm" not in payload and "openai_base_url" not in payload and "role_models" not in payload
+        selector.select_option("demo-local")
+        payload = page.evaluate("() => window.VulixSetupModule.buildScanPayload('hybrid', { document })")
+        assert payload["llm_connection"] == "demo-local"
+        assert "llm" not in payload and "hybrid_llm" not in payload and "openai_base_url" not in payload
+        e2e_harness.assert_no_horizontal_overflow(page, max_allowed=769)
+        e2e_harness.assert_no_errors(page)
+    finally:
+        page.close()
+
+
 def test_app_session_expiry_401_behavior(e2e_harness: UIHarness):
     """Verify session expiry (401) displays explicit auth confirmation prompt and login link."""
     require_browser()
