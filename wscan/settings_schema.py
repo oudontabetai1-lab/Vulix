@@ -661,6 +661,8 @@ SETTINGS_PAGE = frozenset({
     "component_intel.timeout", "nvd_api_key", "mfa_code_length", "mfa_code_regex", "mfa_email_timeout",
     "mfa_email_interval", "mfa_email_page_size",
 })
+# 値の欄ではなく操作として画面にある設定（Setup の文章からの自動設定と、中断した検査の再開）。
+OPERATION_SCREENS = frozenset({"auto_config", "resume_dir"})
 
 
 def _not_on_screen(reason, names):
@@ -674,7 +676,7 @@ NOT_ON_SCREEN: dict[str, str] = {
     **_not_on_screen("接続の編集画面で提供予定",
                      "llm_connection llm_connections role_connections llm_fallback llm_runtime llm_concurrency "
                      "llm_env_model llm_api_keys"),
-    **_not_on_screen("対応する操作の画面で提供予定", "resume_dir previous_scan_dir auto_config"),
+    **_not_on_screen("対応する操作の画面で提供予定", "previous_scan_dir"),
     **_not_on_screen("起動時の設定。画面から変えると到達できなくなるか、公開範囲が変わる",
                      "host port auth_token insecure open_browser monitor_enabled"),
     **_not_on_screen("任意のコマンドや子プロセスの環境を指定できるため、運用者だけが設定する",

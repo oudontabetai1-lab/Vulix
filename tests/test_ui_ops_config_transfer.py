@@ -1,0 +1,294 @@
+"""/app の設定の書き出し・読み込み・自動設定・再開の画面。"""
+from __future__ import annotations
+
+import json
+
+from wscan.checkpoint import CheckpointState, save_checkpoint
+from tests.ui_harness import UIHarness, ui_harness  # noqa: F401
+
+SECRET = "Dummy-Secret-Value-57"
+TARGET = "http://127.0.0.1:9/app"
+INSTANCE = "document.getElementById('setupSurface')._setupInstance"
+PAYLOAD = "() => window.VulixSetupModule.buildScanPayload('normal', {document})"
+
+
+def _open_setup(harness: UIHarness):
+    page = harness.new_page()
+    page.goto(f"{harness.server_url}/app#/setup", wait_until="domcontentloaded")
+    page.wait_for_selector("#setupTransferStatus", state="attached")
+    page.wait_for_selector("#setupChecks input[data-check]", state="attached")
+    return page
+
+
+def _import(page, content, name="config.json"):
+    body = content if isinstance(content, str) else json.dumps(content)
+    page.set_input_files("#setupImportFile", files=[
+        {"name": name, "mimeType": "application/json", "buffer": body.encode()}])
+
+
+def _config(**values):
+    return {"_meta": {"kind": "wscan-scan-config", "version": 1}, **values}
+
+
+def _dialog_text(page):
+    page.wait_for_selector("dialog.confirm-dialog", state="visible")
+    return page.inner_text("dialog.confirm-dialog")
+
+
+def _confirm(page):
+    page.click('dialog.confirm-dialog [data-confirm-action="confirm"]')
+    page.wait_for_function(
+        "() => /件を反映しました|反映する変更はありません/.test(document.getElementById('setupTransferStatus').textContent)")
+
+
+def _storage(page):
+    return page.evaluate("() => JSON.stringify([Object.assign({}, localStorage), Object.assign({}, sessionStorage)])")
+
+
+def test_export_then_import_gives_the_same_request_without_secrets(ui_harness):
+    page = _open_setup(ui_harness)
+    page.evaluate("""([secret, target]) => {
+      const set = (id, value) => {
+        const node = document.getElementById(id);
+        node.value = value;
+        node.dispatchEvent(new Event('change', {bubbles: true}));
+      };
+      set('cfgInputUrl', `http://user:${secret}@127.0.0.1:9/app?page=1&token=${secret}`);
+      set('cfgDepth', '4');
+      set('cfgTargetUrls', `${target}/a\\n${target}/b`);
+      set('cfgExcludeFields', 'csrf, nonce');
+      set('cfgProxy', `http://user:${secret}@127.0.0.1:8`);
+      set('cfgHeaders', `X-Api: ${secret}`);
+      set('cfgAuthUser', secret);
+      set('cfgAuthPass', secret);
+      set('cfgCookies', `sid=${secret}`);
+      set('cfgPlannerModel', 'planner-model');
+      document.getElementById('accountsList').addAccountRow({username: secret, password: secret});
+      document.getElementById('cfgFlowsList').addFlowItem({name: 'login', steps: [
+        {action: 'navigate', url: `${target}/login?session=${secret}`},
+        {action: 'fill', selector: '#password', value: secret},
+        {action: 'fill', selector: '#name', value: 'alice'},
+      ]});
+      document.querySelector('input[data-toggle="ctf_mode"]').checked = true;
+      document.querySelectorAll('#setupChecks input[data-check]').forEach((c, i) => { c.checked = i < 2; });
+    }""", [SECRET, TARGET])
+    before = page.evaluate(PAYLOAD)
+    with page.expect_download() as download:
+        page.click("#setupExportButton")
+    text = open(download.value.path(), encoding="utf-8").read()
+    assert SECRET not in text
+    assert "秘密は含まれません" in page.inner_text("#setupTransferStatus")
+    exported = json.loads(text)
+    assert exported["_meta"]["kind"] == "wscan-scan-config" and exported["_meta"]["version"] == 1
+    assert exported["url"] == "http://127.0.0.1:9/app?page=1" and exported["depth"] == "4"
+    assert exported["toggles"]["ctf_mode"] is True
+
+    page.reload()
+    page.wait_for_selector("#setupChecks input[data-check]", state="attached")
+    _import(page, text)
+    listed = _dialog_text(page)
+    assert "→" in listed and "訪問・攻撃の対象が増えます" in listed
+    _confirm(page)
+    after = page.evaluate(PAYLOAD)
+
+    secret_keys = {"auth_user", "auth_pass", "cookies", "headers", "accounts"}
+    expected = {k: v for k, v in before.items() if k not in secret_keys}
+    expected["url"] = "http://127.0.0.1:9/app?page=1"
+    expected["proxy"] = "http://127.0.0.1:8"
+    steps = expected["flows"][0]["steps"]
+    steps[0]["url"] = steps[0]["target"] = f"{TARGET}/login"
+    del steps[1]["value"]
+    assert {k: v for k, v in after.items() if k not in secret_keys} == expected
+    assert SECRET not in _storage(page)
+    ui_harness.assert_no_errors(page)
+
+
+def test_import_lists_what_it_cannot_apply_and_cancel_changes_nothing(ui_harness):
+    page = _open_setup(ui_harness)
+    before = page.evaluate(PAYLOAD)
+    # 旧画面の形式（値は文字列、切り替えは toggles の下）。
+    legacy = ('{"_meta":{"tool":"WScan","kind":"wscan-scan-config","version":1},'
+              '"url":"http://127.0.0.1:9/legacy","depth":"5","timeout":"abc","concurrency":-1,'
+              '"report_lang":"fr","proxy":"http://__redacted__@127.0.0.1:8","exclude_urls":"***REDACTED***",'
+              '"manual_crawl_output":"x","__proto__":{"polluted":1},"constructor":1,'
+              '"checks":["xss","no_such_check"],"toggles":{"ctf_mode":"yes","headless":true,"__proto__":true}}')
+    _import(page, legacy)
+    listed = _dialog_text(page)
+    for word in ("manual_crawl_output", "__proto__", "constructor", "timeout", "concurrency",
+                 "report_lang", "入力し直してください", "no_such_check", "toggles.ctf_mode"):
+        assert word in listed, word
+    page.click('dialog.confirm-dialog [data-confirm-action="cancel"]')
+    page.wait_for_function(
+        "() => document.getElementById('setupTransferStatus').textContent.includes('取り消しました')")
+    assert page.evaluate(PAYLOAD) == before
+
+    _import(page, legacy)
+    _dialog_text(page)
+    _confirm(page)
+    after = page.evaluate(PAYLOAD)
+    assert after["depth"] == 5 and after["checks"] == ["xss"] and after["headless"] is True
+    assert after["timeout"] == before["timeout"] and after["proxy"] == before["proxy"]
+    assert page.evaluate("() => ({}).polluted") is None
+    ui_harness.assert_no_errors(page)
+
+
+def test_import_rejects_files_that_are_not_scan_settings(ui_harness):
+    page = _open_setup(ui_harness)
+    before = page.evaluate(PAYLOAD)
+    for content, word in (
+        (" " * (1024 * 1024 + 1), "1 MB"),
+        ("{broken", "JSON"),
+        ("[]", "オブジェクト"),
+        ({"url": "http://127.0.0.1:9/x"}, "種類"),
+        ({"_meta": {"kind": "wscan-scan-config", "version": 2}}, "版"),
+    ):
+        _import(page, content)
+        page.wait_for_function(
+            "word => document.getElementById('setupTransferError').textContent.includes(word)", arg=word)
+        assert page.locator("dialog.confirm-dialog").count() == 0
+    assert page.evaluate(PAYLOAD) == before
+
+
+def test_dangerous_changes_need_their_own_confirmation(ui_harness):
+    page = _open_setup(ui_harness)
+    config = _config(depth=3, toggles={"allow_state_changing_probes": True})
+    _import(page, config)
+    assert "危険な側への変更" in _dialog_text(page)
+    checkbox = page.locator("dialog.confirm-dialog input[type=checkbox]")
+    assert not checkbox.is_checked()
+    _confirm(page)
+    payload = page.evaluate(PAYLOAD)
+    assert payload["depth"] == 3 and payload["allow_state_changing_probes"] is False
+
+    _import(page, config)
+    _dialog_text(page)
+    checkbox.check()
+    _confirm(page)
+    assert page.evaluate(PAYLOAD)["allow_state_changing_probes"] is True
+    ui_harness.assert_no_errors(page)
+
+
+def test_auto_config_applies_only_its_own_keys_and_reports_failures(ui_harness):
+    page = _open_setup(ui_harness)
+    sent: list[dict] = []
+    answer: dict = {}
+
+    def handle(route):
+        sent.append(route.request.post_data_json)
+        if answer.get("abort"):
+            route.abort()
+        else:
+            route.fulfill(status=answer["status"], content_type="application/json",
+                          body=json.dumps(answer["body"]))
+
+    page.route("**/api/auto-config", handle)
+    before = page.evaluate(PAYLOAD)
+    page.click("#setupAutoConfig summary")
+    page.fill("#setupAutoDescription", "ログインの無い小さなサイトを浅く検査")
+
+    for status, body, word, settings_link in (
+        (400, {"error": "LLMが設定されていません。"}, "LLMが設定されていません", True),
+        (403, {"error": "送信ポリシーで止まりました"}, "送信ポリシー", False),
+        (409, {"error": "settings_corrupt"}, "settings_corrupt", True),
+        (500, {"error": "LLMが応答しませんでした。"}, "応答しませんでした", False),
+        (None, None, "通信エラー", False),
+    ):
+        answer.clear()
+        answer.update({"abort": True} if status is None else {"status": status, "body": body})
+        page.click("#setupAutoButton")
+        page.wait_for_function(
+            "word => document.getElementById('setupTransferError').textContent.includes(word)", arg=word)
+        page.wait_for_selector("#setupAutoButton:enabled")
+        assert page.locator(".setup-transfer-link").is_visible() is settings_link
+    assert page.evaluate(PAYLOAD) == before
+    # 画面で選んでいない LLM の設定は送らない。
+    assert all("llm_config" not in request for request in sent)
+
+    answer.clear()
+    answer.update({"status": 200, "body": {
+        "checks": ["xss"], "depth": 1, "headless": True, "skip_registration": False,
+        "exclude_urls": ["/logout"], "exclude_fields": ["csrf"], "max_forms": 5, "timeout": 12,
+        "notes": "浅い検査にしました", "warnings": ["注意の文"], "privacy_notice": "外部へ送りました",
+        "url": "http://outside.invalid/", "target_urls": ["http://outside.invalid/"],
+        "allow_state_changing_probes": True, "tls_verify": False,
+    }})
+    page.click("#setupAutoButton")
+    listed = _dialog_text(page)
+    for word in ("浅い検査にしました", "注意の文", "外部へ送りました", "反映しません"):
+        assert word in listed, word
+    assert "outside.invalid" not in listed
+    assert page.locator("dialog.confirm-dialog input[type=checkbox]").count() == 0
+    _confirm(page)
+    after = page.evaluate(PAYLOAD)
+    assert after["depth"] == 1 and after["checks"] == ["xss"] and after["max_forms"] == 5
+    assert after["exclude_urls"] == ["/logout"] and after["headless"] is True
+    assert after["skip_registration"] == before["skip_registration"]
+    for key in ("url", "target_urls", "allow_state_changing_probes", "tls_verify"):
+        assert after[key] == before[key], key
+
+    # 画面で選んだ項目だけを送る。
+    page.click("#setupTab-" + page.evaluate(
+        "() => document.getElementById('cfgOllamaModel').closest('.setup-panel').id.replace('setupPanel-', '')"))
+    page.evaluate("() => document.getElementById('cfgOllamaModel').closest('details')?.setAttribute('open', '')")
+    page.fill("#cfgOllamaModel", "typed-model")
+    page.click("#setupAutoButton")
+    _dialog_text(page)
+    assert sent[-1]["llm_config"] == {"ollama_model": "typed-model"}
+
+
+def _seed_source(output_dir, name, *, config, status=None):
+    source = output_dir / name
+    source.mkdir()
+    save_checkpoint(source, CheckpointState(
+        target_url=config["url"], checks=["xss"], completed_units={"a\x1fq\x1f0\x1fform\x1fxss"}))
+    (source / "scan_config.json").write_text(json.dumps({"config": config}), encoding="utf-8")
+    (source / "evidence.json").write_text(json.dumps({
+        "status": status or "aborted", "target": config["url"], "findings": [],
+        "started_at": "2026-01-01T00:00:00"}), encoding="utf-8")
+
+
+def test_resume_from_history_restores_settings_and_marks_the_request(ui_harness):
+    output = ui_harness.output_dir
+    _seed_source(output, "20260101_000000", config={
+        "url": TARGET, "checks": ["xss"], "depth": 4, "auth_pass": SECRET, "hybrid_mode": True})
+    _seed_source(output, "20260101_000001", config={"url": TARGET}, status="done")
+    page = ui_harness.new_page()
+    page.goto(f"{ui_harness.server_url}/app#/history", wait_until="domcontentloaded")
+    done = page.locator('[data-scan-resume="20260101_000001"]')
+    done.wait_for()
+    assert done.is_disabled() and "完了" in done.get_attribute("title")
+
+    page.click('[data-scan-resume="20260101_000000"]')
+    listed = _dialog_text(page)
+    assert SECRET not in page.content() and "実行モード: normal → hybrid" in listed
+    _confirm(page)
+    page.wait_for_selector("#setupResumeBanner", state="visible")
+    banner = page.inner_text("#setupResumeBanner")
+    assert "この検査の続きから: 20260101_000000" in banner and "auth_pass" in banner
+    assert page.url.endswith("#/setup")
+    assert page.input_value("#cfgDepth") == "4" and page.input_value("#cfgAuthPass") == ""
+
+    # Hybrid は偵察をやり直すかを選ぶまで開始できない。
+    assert page.evaluate(f"() => {INSTANCE}.transfer.blockReason()")
+    page.check('#setupResumeBanner input[value="normal"]')
+    assert page.evaluate(f"() => {INSTANCE}.transfer.blockReason()") == ""
+    assert page.evaluate(f"() => {INSTANCE}.getMode()") == "normal"
+    decorated = page.evaluate(f"() => {INSTANCE}.transfer.decorate({{url: 'x'}})")
+    assert decorated == {"url": "x", "resume_scan_id": "20260101_000000"}
+    assert SECRET not in _storage(page)
+
+    page.click("#setupResumeRelease")
+    assert page.evaluate(f"() => {INSTANCE}.transfer.decorate({{}})") == {}
+    assert not page.locator("#setupResumeBanner").is_visible()
+    ui_harness.assert_no_errors(page)
+
+
+def test_transfer_controls_fit_a_narrow_screen(ui_harness):
+    page = _open_setup(ui_harness)
+    page.set_viewport_size({"width": 768, "height": 900})
+    page.click("#setupAutoConfig summary")
+    ui_harness.assert_no_horizontal_overflow(page)
+    _import(page, _config(url="http://127.0.0.1:9/" + "a" * 500))
+    _dialog_text(page)
+    assert page.evaluate(
+        "() => { const d = document.querySelector('dialog.confirm-dialog'); return d.scrollWidth <= d.clientWidth; }")

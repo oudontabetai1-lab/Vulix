@@ -392,6 +392,16 @@
     dialog.diff-dialog::backdrop, dialog.confirm-dialog::backdrop { background: rgba(0, 0, 0, 0.7); }
     .confirm-dialog-list { margin: 6px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 0.8rem; word-break: break-all; }
     .confirm-dialog-note { margin: 8px 0 0; font-size: 0.76rem; color: var(--text-muted); }
+    .confirm-dialog .ui-dialog-body { max-height: 60vh; overflow: auto; }
+    .confirm-dialog-check, .setup-resume-banner label { display: flex; gap: 8px; align-items: flex-start; margin-top: 8px; }
+    .setup-transfer { display: flex; flex-direction: column; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
+    .setup-transfer textarea { display: block; width: 100%; box-sizing: border-box; margin: 4px 0 8px; }
+    .setup-transfer-files { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .setup-transfer-files input { max-width: 100%; }
+    .setup-transfer-link { margin-left: 8px; }
+    .setup-transfer-status p, .setup-resume-banner p { margin: 4px 0; }
+    .setup-resume-banner { border: 1px solid var(--accent, currentColor); border-radius: 6px; padding: 10px; }
+    .setup-resume-banner[hidden] { display: none; }
     .history-row-actions { display: inline-flex; flex-wrap: wrap; gap: 4px; align-items: center; }
     .history-btn-danger { color: var(--critical); border-color: var(--status-fail-border); }
     .history-btn-danger:hover:not(:disabled) { background: var(--status-fail-bg); border-color: var(--critical); color: var(--critical); }
@@ -698,6 +708,7 @@
   <script src="/ui/traffic-module.js"></script>
   <script src="/ui/state-consistency.js"></script>
   <script src="/ui/manual-crawl-panel.js"></script>
+  <script src="/ui/config-transfer.js"></script>
   <script src="/ui/setup-module.js"></script>
   <script src="/ui/agent-skills-module.js"></script>
   <script src="/ui/settings-module.js"></script>
