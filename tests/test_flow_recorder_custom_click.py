@@ -268,15 +268,17 @@ class FlowRecorderCustomClickTests(unittest.IsolatedAsyncioTestCase):
                 "<textarea name='note'></textarea><div id='wrapper'></div></body></html>")
         for target, ok in (("username", True), ("mail", True), ("#mail", True), ("title", True),
                            ("note", True), ("wrapper", False), ("missing", False)):
-            page = await self._context.new_page()
-            flow = ScanFlow.from_dict({"name": "bare", "steps": [
-                {"action": "navigate", "url": html},
-                {"action": "fill", "selector": target, "field": target, "value": "alice"},
-            ]})
-            self.assertEqual(await FlowRunner(_PageBrowser(page)).run(flow), ok, target)
-            values = await page.evaluate("[...document.querySelectorAll('input,textarea')].map(e => e.value).join('')")
-            self.assertEqual(values, "alice" if ok else "", target)
-            await page.close()
+            # 旧画面のシナリオ編集は selector を持たず field だけを書く。
+            for selector in {target, "" if target != "#mail" else target}:
+                page = await self._context.new_page()
+                flow = ScanFlow.from_dict({"name": "bare", "steps": [
+                    {"action": "navigate", "url": html},
+                    {"action": "fill", "selector": selector, "field": target, "value": "alice"},
+                ]})
+                self.assertEqual(await FlowRunner(_PageBrowser(page)).run(flow), ok, target)
+                values = await page.evaluate("[...document.querySelectorAll('input,textarea')].map(e => e.value).join('')")
+                self.assertEqual(values, "alice" if ok else "", target)
+                await page.close()
 
     async def test_replay_skips_unclickable_step(self):
         """actionability を通らない click は skip され flow 全体は落ちない（後続も継続）。"""

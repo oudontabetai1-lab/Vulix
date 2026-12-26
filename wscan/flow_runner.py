@@ -327,13 +327,11 @@ class FlowRunner:
                         // 再試行して既存の記録でも解決する。
                         if (!el && sel[0] === '#')
                             el = find('[id="' + sel.slice(1).replace(/"/g, '\\\\"') + '"]');
-                        // 画面は対象を 1 つの欄で受け、selector と field に同じ値を入れる。
-                        // selector として入力欄に当たらなければ欄名とみなす（meta や囲みの div に当てない）。
-                        if (sel === f && !(el && 'value' in el))
-                            el = find(`:is(input,textarea,select):is([name="${f}"],[id="${f}"])`);
-                    } else {
-                        el = find(`[name="${f}"],[id="${f}"]`);
                     }
+                    // 欄名だけの指定。画面は対象を 1 つの欄で受け、selector と field に同じ値を入れるので、
+                    // selector として入力欄に当たらない時も欄名とみなす（meta や囲みの div に当てない）。
+                    if (!sel || (sel === f && !(el && 'value' in el)))
+                        el = find(`:is(input,textarea,select):is([name="${f}"],[id="${f}"])`);
                     if (!el) return {ok: false, ambiguous: false, sensitive: false};
                     const sensitive = (el.type === 'password');
                     // 旧記録は checkbox/radio も fill(value) で保存する。value は checked を符号化
