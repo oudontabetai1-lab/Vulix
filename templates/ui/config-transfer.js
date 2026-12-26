@@ -316,11 +316,17 @@
         config[key] = shape(key, effective(key));
       });
       changes.filter((c) => !SECRET_KEYS.has(c.key)).forEach((c) => { config[requestName(c.key)] = shape(c.key, c.to); });
-      const connection = config.llm_connection;
-      if (connection && connection !== 'legacy' && connection !== 'saved') {
+      const connection = byId('cfgLlmConnection')?.dataset.loadFailed === 'true' ? 'legacy' : effective('llm_connection');
+      if (connection && connection !== 'legacy') {
         Object.keys(LLM_FIELDS).concat(['role_models', 'agent_model', 'hybrid_llm', 'hybrid_model',
           'agent_ollama_url', 'hybrid_ollama_url', 'llm_send_policy', 'allow_external_llm', 'allowed_llm_endpoints'])
           .forEach((key) => delete config[key]);
+        if (connection === 'saved') {
+          delete config.llm_connection;
+          if (byId('cfgLlmConnection')?.dataset.hasAssignments === 'false') {
+            config.llm = 'none'; config.hybrid_llm = 'none';
+          }
+        } else config.llm_connection = connection;
       } else delete config.llm_connection;
       return config;
     }
@@ -425,8 +431,17 @@
     /** 一覧を見せて確定されたら入れる。戻り値は確定されたか（変える項目が無ければ true）。 */
     async function review(input, options) {
       const left = watchLeave();
+      // 接続の選択肢が揃ってから検証する。離脱後の復元は行わない。
+      if (Object.prototype.hasOwnProperty.call(input, 'llm_connection')) {
+        const ready = byId('cfgLlmConnection')?.llmReady;
+        if (ready) await ready;
+        if (left()) return false;
+      }
       const mode = options.mode && options.mode !== env.getMode() ? options.mode : null;
       const { changes, rejected, notes } = plan(input);
+      // 他の LLM 欄の復元が選択を画面指定へ戻しても、明示された同じ選択を保つ。
+      const retainedConnection = input.llm_connection && input.llm_connection === byId('cfgLlmConnection')?.value
+        ? input.llm_connection : null;
       (options.extraRejected || []).forEach((item) => rejected.push(item));
       const skipped = rejected.map((r) => `反映しない: ${r.label} — ${r.reason}`);
       let warnings = [];
@@ -482,6 +497,7 @@
       const applied = changes.filter((c) => withDangerous || !dangerous.has(c));
       applied.filter((c) => c.key !== 'llm_connection').forEach((c) => write(c.key, c.to));
       applied.filter((c) => c.key === 'llm_connection').forEach((c) => write(c.key, c.to));
+      if (retainedConnection) write('llm_connection', retainedConnection);
       env.applyMode(env.getMode());
       report([
         `${applied.length} 件を反映しました。`, ...extra,
@@ -530,6 +546,8 @@
         out[key] = value;
       });
       const choice = byId('cfgLlmConnection')?.value;
+      // 画面の選択状態は接続 ID と分けて記録し、検査要求には送らない。
+      if (choice === 'saved' || choice === 'legacy') out._meta.llm_selection = choice;
       if (choice && choice !== 'legacy') {
         Object.keys(LLM_FIELDS).concat(['role_models', 'agent_model', 'agent_ollama_url', 'hybrid_llm', 'hybrid_model',
           'hybrid_ollama_url', 'llm_send_policy', 'allow_external_llm', 'allowed_llm_endpoints']).forEach((key) => delete out[key]);
@@ -572,6 +590,7 @@
       if (data._meta.version !== 1) return fail('この版の設定ファイルは読み込めません。');
       const mode = ['normal', 'agent', 'hybrid'].includes(data._meta.mode) ? data._meta.mode
         : (data.hybrid_mode ? 'hybrid' : (data.agent_mode ? 'agent' : null));
+      if (['saved', 'legacy'].includes(data._meta.llm_selection)) data.llm_connection = data._meta.llm_selection;
       return review(data, { title: '設定の読み込み', mode, allowDangerous: true });
     }
 

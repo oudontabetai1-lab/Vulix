@@ -387,6 +387,30 @@ EXPECTED_COMPONENT_SELECTORS = [
     "#serverFields .ui-note",
     "#serverFields .history-btn",
     "#serverFields textarea",
+    ".llm-settings-card",
+    ".llm-settings-tabs, .llm-connection-row, .llm-connection-editor",
+    ".llm-settings-tabs",
+    ".llm-settings-panel",
+    ".llm-connection-list",
+    ".llm-connection-row",
+    ".llm-setting-field",
+    ".llm-setting-field .ui-input",
+    ".llm-setting-check",
+    ".llm-connection-editor",
+    ".llm-connection-editor fieldset",
+    ".llm-connection-editor textarea",
+    ".llm-settings-panel table",
+    ".llm-settings-panel table input, .llm-settings-panel table select",
+    ".llm-settings-tabs",
+    ".llm-settings-panel table",
+    ".llm-connection-row",
+    '.llm-settings-tabs [aria-selected="true"]',
+    ".llm-settings-panel .ui-note",
+    ".llm-settings-panel th",
+    ".llm-connection-row h4, .llm-connection-row p",
+    ".llm-connection-row > p",
+    '.llm-settings-panel [role="tabpanel"][hidden]',
+    ".setup-llm-effective-box[hidden], #setupLlmProbeBox[hidden]",
 ]
 
 
@@ -442,6 +466,22 @@ def test_dashboard_components_match_exact_selectors_and_order():
     assert ("border-color", "var(--accent)") in rules_dict[".history-btn:hover"]
     assert ("outline", "2px solid var(--accent)") in rules_dict[".history-btn:focus-visible"]
     assert ("border-color", "var(--accent)") in rules_dict[".history-search-input:focus"]
+
+
+def test_llm_styles_extend_shared_controls_without_global_overrides():
+    rules = _parse_css_rules(COMPONENTS.read_text(encoding="utf-8"))
+    selectors = [selector for selector, _ in rules]
+    # 共通の入力定義を先に保ち、LLM 固有の幅は専用クラス内に限定する。
+    assert selectors.index(".ui-input") < selectors.index(".llm-setting-field .ui-input")
+    assert selectors.count(".ui-input") == 1
+    assert selectors.count(".llm-setting-field .ui-input") == 1
+    rules_dict = dict(rules)
+    assert ("font-size", "var(--font-body)") in rules_dict[".ui-input"]
+    assert rules_dict[".llm-setting-field .ui-input"] == [("width", "100%"), ("min-width", "0")]
+    assert ("grid-template-columns", "1fr") in rules_dict[".llm-settings-tabs"]
+    assert any(("overflow-x", "auto") in declarations for selector, declarations in rules
+               if selector == ".llm-settings-panel table")
+    assert ("display", "none") in rules_dict['.llm-settings-panel [role="tabpanel"][hidden]']
 
 
 def test_ui_assets_are_scoped_and_protected():

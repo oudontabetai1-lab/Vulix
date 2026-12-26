@@ -288,9 +288,20 @@
             const wrap = element(doc, 'div', null, 'llm-capability-row'); wrap.appendChild(element(doc, 'span', label));
             entries[key] = { state: selectField(doc, wrap, '判定', old?.state || 'unknown', numeric ? [['unknown','未確認'],['supported','対応']] : [['unknown','未確認'],['supported','対応'],['unsupported','非対応']]) };
             if (numeric) entries[key].value = field(doc, wrap, 'token 数', old?.value ?? '', 'number', { min: 1, step: 1 });
-            wrap.appendChild(element(doc, 'span', `根拠: ${words(old?.source, '未記録')} · 日時: ${old?.updated_at || '—'}`, 'ui-note'));
+            entries[key].note = element(doc, 'span', '', 'ui-note'); wrap.appendChild(entries[key].note);
             caps.appendChild(wrap);
           });
+          const updateCapabilities = () => {
+            const recorded = currentConnection(c).cache?.capabilities?.[manual.value.trim()] || {};
+            Object.entries(entries).forEach(([key, x]) => {
+              const value = recorded[key];
+              x.state.value = value?.state || 'unknown';
+              if (x.value) x.value.value = value?.value ?? '';
+              x.note.textContent = `根拠: ${words(value?.source, '未記録')} · 日時: ${value?.updated_at || '—'}`;
+            });
+          };
+          manual.addEventListener('input', updateCapabilities);
+          manual.addEventListener('change', updateCapabilities); updateCapabilities();
           const saveCaps = element(doc, 'button', '能力を保存', 'history-btn'); saveCaps.type = 'button'; saveCaps.addEventListener('click', async () => {
             if (saveCaps.disabled) return; const at = generation; saveCaps.disabled = true;
             const values = {}; Object.entries(entries).forEach(([key, x]) => { values[key] = { state: x.state.value }; if (x.value && x.state.value === 'supported') values[key].value = x.value.value === '' ? null : Number(x.value.value); });
@@ -339,7 +350,11 @@
       ROLES.forEach(([role, label]) => {
         const effective = (data?.roles || []).find((x) => x.role === role) || {};
         const tr = element(doc, 'tr'); tr.appendChild(element(doc, 'th', label));
-        const td = element(doc, 'td'); const conn = selectField(doc, td, '', roles.role_connections?.[role] || '', [['','既定の接続'], ...writable.map((c) => [c.id, `${c.name || c.id} (${c.source})`])]); conn.setAttribute('aria-label', `${label} の接続`); td.querySelector('label')?.classList.add('llm-inline-field');
+        const assigned = roles.role_connections?.[role] || '';
+        const choices = [['','既定の接続'], ...writable.map((c) => [c.id, `${c.name || c.id} (${c.source})`])];
+        // 不明・無効な参照も、利用者が変更するまで保存値として保持する。
+        if (assigned && !writable.some((c) => c.id === assigned)) choices.push([assigned, `${assigned}（参照できない接続・保持中）`]);
+        const td = element(doc, 'td'); const conn = selectField(doc, td, '', assigned, choices); conn.setAttribute('aria-label', `${label} の接続`); td.querySelector('label')?.classList.add('llm-inline-field');
         td.appendChild(element(doc, 'span', `実効: ${effective.connection_id || 'default'} (${words(effective.sources?.connection || effective.source)})`, 'ui-note'));
         const fixed = fixedSource(effective.sources?.connection || effective.source);
         if (fixed) { conn.disabled = true; td.appendChild(element(doc, 'span', '環境変数または YAML で固定されています', 'ui-note')); }
@@ -358,7 +373,11 @@
         const temp = element(doc, 'td'); controls[role].temp = field(doc, temp, `${label} の temperature`, params.temperature ?? '', 'number', { min: 0, max: 2, step: 'any' }); tr.appendChild(temp);
         const max = element(doc, 'td'); controls[role].max = field(doc, max, `${label} の最大出力`, params.max_output ?? '', 'number', { min: 1, step: 1 }); tr.appendChild(max);
         const reasoning = element(doc, 'td'); controls[role].reasoning = selectField(doc, reasoning, `${label} の Reasoning effort`, params.reasoning_effort || '', [['','未指定'],['low','low'],['medium','medium'],['high','high']]); tr.appendChild(reasoning);
-        const fb = element(doc, 'td'); controls[role].fallback = field(doc, fb, `${label} の予備接続`, (roles.role_fallbacks?.[role] || []).join(', '), 'text', { placeholder: '接続 ID, 接続 ID' }); tr.appendChild(fb);
+        const fb = element(doc, 'td');
+        controls[role].fallbackOverride = checkbox(doc, fb, `${label} の予備接続を個別指定`, Object.prototype.hasOwnProperty.call(roles.role_fallbacks || {}, role));
+        controls[role].fallback = field(doc, fb, `${label} の予備接続`, (roles.role_fallbacks?.[role] || []).join(', '), 'text', { placeholder: '接続 ID, 接続 ID' });
+        const updateFallback = () => { controls[role].fallback.disabled = !controls[role].fallbackOverride.checked; };
+        controls[role].fallbackOverride.addEventListener('change', updateFallback); updateFallback(); tr.appendChild(fb);
         lock(controls[role].disabled, effective.sources?.disabled, disabled);
         [[controls[role].temp, 'temperature', temp], [controls[role].max, 'max_output', max],
           [controls[role].reasoning, 'reasoning_effort', reasoning]].forEach(([input, key, cell]) => {
@@ -369,10 +388,11 @@
       });
       const save = element(doc, 'button', '役割を保存', 'history-btn primary'); save.type = 'button'; save.addEventListener('click', async () => {
         const payload = { revision: roles.revision, role_connections: {}, models: {}, disabled_roles: [], params: {}, role_fallbacks: {} };
-        Object.entries(controls).forEach(([role, x]) => { if (x.connection.value) payload.role_connections[role] = x.connection.value; if (x.model.value.trim()) payload.models[role] = x.model.value.trim(); if (x.disabled.checked) payload.disabled_roles.push(role); const p = {}; if (x.temp.value !== '') p.temperature = Number(x.temp.value); if (x.max.value !== '') p.max_output = Number(x.max.value); if (x.reasoning.value) p.reasoning_effort = x.reasoning.value; if (Object.keys(p).length) payload.params[role] = p; const fb = x.fallback.value.split(',').map((v) => v.trim()).filter(Boolean); if (fb.length) payload.role_fallbacks[role] = fb; });
+        Object.entries(controls).forEach(([role, x]) => { if (x.connection.value) payload.role_connections[role] = x.connection.value; if (x.model.value.trim()) payload.models[role] = x.model.value.trim(); if (x.disabled.checked) payload.disabled_roles.push(role); const p = {}; if (x.temp.value !== '') p.temperature = Number(x.temp.value); if (x.max.value !== '') p.max_output = Number(x.max.value); if (x.reasoning.value) p.reasoning_effort = x.reasoning.value; if (Object.keys(p).length) payload.params[role] = p; if (x.fallbackOverride.checked) payload.role_fallbacks[role] = x.fallback.value.split(',').map((v) => v.trim()).filter(Boolean); });
         await checkedSave('/roles', 'POST', payload, save, load);
       }); panel.appendChild(save);
       panel.appendChild(element(doc, 'p', '出所と実効値は API の roles 表に記録されています。環境変数・YAML の固定値は接続選択欄に変更として保存できません。', 'ui-note'));
+      panel.appendChild(element(doc, 'p', '予備接続の「個別指定」を外すと全体の予備接続を継承します。個別指定を選んで空欄にすると、その役割は予備へ切り替えません。参照できない接続の割り当ては、明示的に変更するまで保持します。', 'ui-note'));
     }
     function renderLimits() {
       const p = ui.panels.limits; p.replaceChildren(); const limits = data?.limits || {}; const budget = limits.budget || {};

@@ -73,6 +73,38 @@ def test_tabs_follow_existing_accessible_pattern(live):
     expect(card.get_by_role('tabpanel', name='モデルと役割')).to_be_visible()
 
 
+@pytest.mark.parametrize('width,columns', [(768, 1), (1280, 3)])
+def test_llm_form_preserves_shared_typography_and_scoped_layout(live, width, columns):
+    _, page, card, _, _, _ = live
+    page.set_viewport_size({'width': width, 'height': 1024})
+    card.get_by_role('button', name='接続を追加', exact=True).click()
+    field = card.locator('.llm-connection-editor').get_by_label('名前', exact=True)
+    layout = field.evaluate("""input => {
+        const style = getComputedStyle(input);
+        const probe = document.createElement('input');
+        probe.className = 'ui-input';
+        input.parentElement.appendChild(probe);
+        const shared = getComputedStyle(probe);
+        const result = {
+            font: style.fontSize, sharedFont: shared.fontSize,
+            lineHeight: style.lineHeight, sharedLineHeight: shared.lineHeight,
+            width: input.getBoundingClientRect().width,
+            fieldWidth: input.parentElement.getBoundingClientRect().width,
+            columns: getComputedStyle(document.querySelector('.llm-settings-tabs')).gridTemplateColumns.split(' ').length,
+            overflow: document.documentElement.scrollWidth > innerWidth,
+        };
+        probe.remove();
+        return result;
+    }""")
+    assert layout['font'] == layout['sharedFont']
+    assert layout['lineHeight'] == layout['sharedLineHeight']
+    assert layout['width'] <= layout['fieldWidth'] + 1
+    assert layout['columns'] == columns
+    assert not layout['overflow']
+    for panel in card.locator('[role="tabpanel"][hidden]').all():
+        assert panel.evaluate("node => getComputedStyle(node).display") == 'none'
+
+
 def test_auth_defaults_and_secret_cleanup(live):
     _, page, card, _, _, _ = live
     card.get_by_role('button', name='接続を追加', exact=True).click()
@@ -185,6 +217,107 @@ def test_setup_failed_assignment_load_warns_and_keeps_legacy(live):
     page.evaluate("async () => await document.querySelector('#cfgLlmConnection').llmReady")
     expect(choice).to_have_value('legacy')
     expect(page.get_by_role('alert').filter(has_text='保存した設定は使われません')).to_be_visible()
+
+
+def test_failed_assignment_load_cannot_switch_payloads_to_saved(live):
+    harness, page, _, path, _, _ = live
+    assign_planner(path)
+    page.route('**/api/v1/settings/llm', lambda route: route.fulfill(status=503, json={}))
+    page.goto(harness.server_url + '/app#/setup')
+    page.locator('#cfgLlmConnection').wait_for(state='attached')
+    page.evaluate("async () => await document.querySelector('#cfgLlmConnection').llmReady")
+    page.get_by_role('tab', name='AI・自律探索', exact=True).click()
+    for mode in ('normal', 'agent', 'hybrid'):
+        before, after = page.evaluate("""mode => {
+            const choice = document.querySelector('#cfgLlmConnection');
+            choice.value = 'legacy';
+            const before = VulixSetupModule.buildScanPayload(mode, {document});
+            // 復元等で change を伴わず値が入っても、取得失敗時は保存設定へ送らない。
+            choice.value = 'saved';
+            const after = VulixSetupModule.buildScanPayload(mode, {document});
+            choice.dispatchEvent(new Event('change'));
+            return [before, after];
+        }""", mode)
+        assert after == before
+        expect(page.locator('#cfgLlmConnection')).to_have_value('legacy')
+    expect(page.get_by_role('alert').filter(has_text='保存した設定は使われません')).to_be_visible()
+
+
+@pytest.mark.parametrize('fallback', [None, [], ['backup']])
+def test_unchanged_role_save_preserves_fallback_override(live, fallback):
+    _, page, card, path, _, _ = live
+    saved = json.loads(path.read_text())
+    saved['llm']['connections'].append({**saved['llm']['connections'][0], 'id': 'backup', 'name': 'Backup'})
+    saved['llm'].update(role_connections={'planner': 'demo'}, fallback_connections=['backup'])
+    if fallback is not None:
+        saved['llm']['role_fallbacks'] = {'planner': fallback}
+    path.write_text(json.dumps(saved))
+    page.reload()
+    tab(card, 'モデルと役割')
+    with page.expect_response(lambda r: r.url.endswith('/roles') and r.request.method == 'POST' and not r.request.post_data_json.get('check')):
+        card.get_by_role('button', name='役割を保存', exact=True).click()
+    expect(card.locator('.ui-status').first).to_have_text('LLM 設定を読み込みました')
+    result = json.loads(path.read_text())['llm']
+    assert result['role_fallbacks'] == ({} if fallback is None else {'planner': fallback})
+    assert result['fallback_connections'] == ['backup']
+    from wscan.llm_profiles import resolve_llm_config
+    snapshot = resolve_llm_config({}, environ={}, saved=result)
+    assert snapshot.fallback_ids('planner') == (() if fallback == [] else ('backup',))
+
+
+def test_role_fallback_override_distinguishes_inherit_empty_and_ordered_list(live):
+    _, page, card, path, _, _ = live
+    saved = json.loads(path.read_text())
+    saved['llm']['fallback_connections'] = ['demo']
+    path.write_text(json.dumps(saved))
+    page.reload()
+    tab(card, 'モデルと役割')
+    override = card.get_by_label('計画 の予備接続を個別指定', exact=True)
+    fallback = card.get_by_label('計画 の予備接続', exact=True)
+    expect(override).not_to_be_checked()
+    expect(fallback).to_be_disabled()
+    for enabled, value, expected in [(True, '', {'planner': []}), (True, 'demo', {'planner': ['demo']}),
+                                      (True, '', {'planner': []}), (False, None, {})]:
+        override.set_checked(enabled)
+        if value is not None:
+            fallback.fill(value)
+        with page.expect_response(lambda r: r.url.endswith('/roles') and r.request.method == 'POST' and not r.request.post_data_json.get('check')):
+            card.get_by_role('button', name='役割を保存', exact=True).click()
+        expect(card.locator('.ui-status').first).to_have_text('LLM 設定を読み込みました')
+        assert json.loads(path.read_text())['llm']['role_fallbacks'] == expected
+        expect(override).to_be_checked(checked=enabled)
+
+
+@pytest.mark.parametrize('unavailable', ['missing', 'disabled'])
+def test_role_save_preserves_unavailable_connection_until_explicit_change(live, unavailable):
+    _, page, card, path, _, _ = live
+    saved = json.loads(path.read_text())
+    connection = 'missing' if unavailable == 'missing' else 'demo'
+    if unavailable == 'disabled':
+        saved['llm']['connections'][0]['enabled'] = False
+    saved['llm']['role_connections'] = {'planner': connection}
+    path.write_text(json.dumps(saved))
+    page.reload()
+    tab(card, 'モデルと役割')
+    with page.expect_request(lambda r: r.url.endswith('/roles') and r.method == 'POST' and r.post_data_json.get('check')) as request:
+        card.get_by_role('button', name='役割を保存', exact=True).click()
+    assert request.value.post_data_json['role_connections'] == {'planner': connection}
+    dialog = page.get_by_role('dialog')
+    expect(dialog).to_be_visible()
+    with page.expect_response(lambda r: r.url.endswith('/roles') and r.request.method == 'POST' and not r.request.post_data_json.get('check')):
+        dialog.get_by_role('button', name='続ける', exact=True).click()
+    expect(card.locator('.ui-status').first).to_have_text('LLM 設定を読み込みました')
+    stored = json.loads(path.read_text())['llm']
+    assert stored['role_connections'] == {'planner': connection}
+    from wscan.llm_profiles import resolve_llm_config
+    assert resolve_llm_config({}, environ={}, saved=stored).role_error('planner')
+    choice = card.get_by_label('計画 の接続', exact=True)
+    expect(choice).to_have_value(connection)
+    expect(choice.locator(f'option[value="{connection}"]')).to_contain_text('参照できない接続')
+    choice.select_option('')
+    with page.expect_response(lambda r: r.url.endswith('/roles') and r.request.method == 'POST' and not r.request.post_data_json.get('check')):
+        card.get_by_role('button', name='役割を保存', exact=True).click()
+    assert json.loads(path.read_text())['llm']['role_connections'] == {}
 
 
 def test_real_conflict_keeps_input_and_secret_out_of_storage(live):
@@ -319,6 +452,144 @@ def test_export_and_import_restore_selected_connection_without_secrets(live):
     expect(dialog).to_be_visible()
     dialog.get_by_role('button', name='反映する', exact=True).click()
     expect(choice).to_have_value('demo')
+
+
+@pytest.mark.parametrize('selection,assigned', [('saved', False), ('saved', True), ('legacy', True)])
+def test_export_import_preserves_saved_or_screen_selection_in_all_modes(live, selection, assigned):
+    harness, page, _, path, _, _ = live
+    if assigned:
+        assign_planner(path)
+    page.goto(harness.server_url + '/app#/setup')
+    page.locator('#cfgLlmConnection').wait_for(state='attached')
+    page.evaluate("async () => await document.querySelector('#cfgLlmConnection').llmReady")
+    page.get_by_role('tab', name='AI・自律探索', exact=True).click()
+    choice = page.locator('#cfgLlmConnection')
+    choice.select_option(selection)
+    before = {mode: page.evaluate('mode => VulixSetupModule.buildScanPayload(mode, {document})', mode)
+              for mode in ('normal', 'agent', 'hybrid')}
+    with page.expect_download() as download:
+        page.get_by_role('button', name='設定を書き出す', exact=True).click()
+    exported = json.loads(Path(download.value.path()).read_text())
+    assert exported['_meta'].get('llm_selection') == selection
+    assert 'llm_connection' not in exported
+    choice.select_option('legacy' if selection == 'saved' else 'saved')
+    page.locator('#setupImportFile').set_input_files({'name': 'config.json', 'mimeType': 'application/json',
+                                                   'buffer': json.dumps(exported).encode()})
+    dialog = page.get_by_role('dialog')
+    expect(dialog).to_be_visible()
+    dialog.get_by_role('button', name='反映する', exact=True).click()
+    expect(choice).to_have_value(selection)
+    for mode, payload in before.items():
+        assert page.evaluate('mode => VulixSetupModule.buildScanPayload(mode, {document})', mode) == payload
+
+
+@pytest.mark.parametrize('restore', ['resume', 'import'])
+@pytest.mark.parametrize('leave', [False, True])
+def test_restore_waits_for_pending_connection_options(live, restore, leave):
+    from tests.test_ui_ops_config_transfer import _seed_source
+    harness, page, _, _, _, _ = live
+    config = {'url': 'http://127.0.0.1:9/', 'checks': ['xss'], 'llm_connection': 'demo'}
+    if restore == 'resume':
+        _seed_source(harness.output_dir, '20260101_000000', config=config)
+    pending = []
+    page.route('**/api/v1/settings/llm', lambda route: pending.append(route))
+    page.goto(harness.server_url + '/app#/setup', wait_until='domcontentloaded')
+    page.wait_for_function("() => Boolean(document.querySelector('#setupSurface')._setupInstance?.transfer && document.querySelector('#cfgLlmConnection')?.llmReady)")
+    if restore == 'resume':
+        with page.expect_response(lambda r: r.url.endswith('/resume')):
+            page.evaluate("() => { void document.querySelector('#setupSurface')._setupInstance.transfer.startResume('20260101_000000'); }")
+    else:
+        data = {'_meta': {'kind': 'wscan-scan-config', 'version': 1}, **config}
+        page.locator('#setupImportFile').set_input_files({'name': 'config.json', 'mimeType': 'application/json',
+                                                       'buffer': json.dumps(data).encode()})
+    # 一覧を意図的に保留し、復元処理が先行する順番を作る。
+    page.wait_for_timeout(100)
+    assert pending
+    expect(page.get_by_role('dialog')).to_have_count(0)
+    response = pending[0].fetch()
+    target = page.locator('#cfgInputUrl').element_handle()
+    if leave:
+        page.locator('[data-route="portal"]').click()
+        page.wait_for_function("() => location.hash === '#/portal'")
+    pending[0].fulfill(response=response)
+    dialog = page.get_by_role('dialog')
+    if leave:
+        page.wait_for_timeout(100)
+        expect(dialog).to_have_count(0)
+        assert target.evaluate('(node) => node.value') == ''
+        return
+    expect(dialog).to_be_visible()
+    expect(dialog).not_to_contain_text('選択肢にない値')
+    dialog.get_by_role('button', name='反映する', exact=True).click()
+    expect(page.locator('#cfgLlmConnection')).to_have_value('demo')
+    payload = page.evaluate("() => VulixSetupModule.buildScanPayload('normal', {document})")
+    assert payload['llm_connection'] == 'demo' and 'llm' not in payload
+
+
+@pytest.mark.parametrize('selection,assigned', [('saved', False), ('saved', True), ('demo', False), ('legacy', False)])
+def test_import_retains_unchanged_selection_when_provider_fields_are_restored(live, selection, assigned):
+    harness, page, _, path, _, _ = live
+    if assigned:
+        assign_planner(path)
+    page.goto(harness.server_url + '/app#/setup')
+    page.locator('#cfgLlmConnection').wait_for(state='attached')
+    page.evaluate("async () => await document.querySelector('#cfgLlmConnection').llmReady")
+    page.get_by_role('tab', name='AI・自律探索', exact=True).click()
+    choice = page.locator('#cfgLlmConnection')
+    choice.select_option(selection)
+    checks = []
+    page.on('request', lambda r: checks.append(r.post_data_json['config'])
+            if r.url.endswith('/api/v1/scan/check') and r.method == 'POST' else None)
+    data = {'_meta': {'kind': 'wscan-scan-config', 'version': 1},
+            'llm_connection': selection, 'llm': 'none', 'openai_model': 'unused-model'}
+    page.locator('#setupImportFile').set_input_files({'name': 'config.json', 'mimeType': 'application/json',
+                                                   'buffer': json.dumps(data).encode()})
+    dialog = page.get_by_role('dialog')
+    expect(dialog).to_be_visible()
+    dialog.get_by_role('button', name='反映する', exact=True).click()
+    expect(choice).to_have_value(selection)
+    payload = page.evaluate("() => VulixSetupModule.buildScanPayload('normal', {document})")
+    assert checks
+    for config in (checks[-1], payload):
+        assert config.get('llm_connection') == ('demo' if selection == 'demo' else None)
+        assert config.get('llm') == ('none' if selection == 'legacy' or (selection == 'saved' and not assigned) else None)
+        assert ('openai_model' in config) == (selection == 'legacy')
+
+
+def test_model_change_rebinds_capability_controls_and_numeric_limits(live):
+    harness, page, card, _, _, _ = live
+    for model, capabilities in [('saved-m1', {'vision': {'state': 'supported'},
+                                             'context_window': {'state': 'supported', 'value': 32768}}),
+                                ('model-b', {'vision': {'state': 'unsupported'},
+                                             'context_window': {'state': 'supported', 'value': 4096}})]:
+        response = page.request.post(harness.server_url + '/api/v1/settings/llm/connections/demo/capabilities',
+                                     data={'revision': 1, 'model': model, 'capabilities': capabilities})
+        assert response.status == 200
+    page.reload()
+    card.locator('article').filter(has_text='Local demo').get_by_role('button', name='モデル一覧', exact=True).click()
+    box = card.locator('.llm-model-result')
+    box.locator('details').evaluate('(node) => node.open = true')
+    vision = box.locator('.llm-capability-row').filter(has=page.get_by_text('Vision', exact=True))
+    context = box.locator('.llm-capability-row').filter(has=page.get_by_text('Context Window', exact=True))
+    expect(vision.locator('select')).to_have_value('supported')
+    model = box.get_by_label('モデル名（一覧が空・取得失敗・未対応でも入力できます）', exact=True)
+    model.fill('model-b')
+    expect(vision.locator('select')).to_have_value('unsupported')
+    expect(context.locator('input')).to_have_value('4096')
+    model.fill('model-new')
+    for state in box.locator('.llm-capability-row select').all():
+        expect(state).to_have_value('unknown')
+    expect(context.locator('input')).to_have_value('')
+    expect(vision.locator('.ui-note')).to_contain_text('未記録')
+    expect(context.locator('.ui-note')).to_contain_text('日時: —')
+    with page.expect_response(lambda r: r.url.endswith('/capabilities') and r.request.method == 'POST'):
+        box.get_by_role('button', name='能力を保存', exact=True).click()
+    public = page.request.get(harness.server_url + '/api/v1/settings/llm').json()
+    cached = next(c for c in public['connections'] if c['id'] == 'demo')['cache']['capabilities']
+    assert cached['model-new']['vision']['state'] == 'unknown'
+    assert cached['model-new']['context_window']['state'] == 'unknown'
+    assert cached['saved-m1']['vision']['state'] == 'supported'
+    assert cached['model-b']['context_window']['value'] == 4096
 
 
 @pytest.mark.parametrize('failure', [401,403,404,'timeout'])

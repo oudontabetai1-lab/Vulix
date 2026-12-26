@@ -1,5 +1,6 @@
 """Compare dashboard payloads through real HTTP serve and engine constructors."""
 import json
+import re
 import time
 from pathlib import Path
 
@@ -185,6 +186,38 @@ def test_start_click_waits_for_real_assignment_lookup(tmp_path):
         assert 'llm' not in payload
 
 
+def test_preflight_waits_for_assignment_lookup_and_marks_changed_input_stale(tmp_path):
+    harness, _ = runner(tmp_path, SHIPPED)
+    with harness as h:
+        (h.output_dir / 'wscan_settings.json').write_text(json.dumps({'llm': {'role_connections': {'planner': 'default'}}}))
+        page = h.new_page()
+        submitted = []
+
+        def preflight(route):
+            submitted.append(route.request.post_data_json)
+            page.locator('#cfgInputUrl').fill('http://127.0.0.1:19892/changed')
+            route.fulfill(json={'verdict': 'pass', 'checks': [{'id': 'reachability_direct', 'status': 'pass'}]})
+
+        def assignment_lookup(route):
+            response = route.fetch()
+            page.locator('#cfgInputUrl').fill('http://127.0.0.1:19891/')
+            page.locator('#setupRunPreflightBtn').click()
+            # 未完了の設定取得を待つ間は、従来の provider を送らない。
+            page.evaluate('() => Promise.resolve()')
+            assert submitted == []
+            route.fulfill(response=response)
+
+        page.route('**/api/v1/preflight', preflight)
+        page.route('**/api/v1/settings/llm', assignment_lookup)
+        page.goto(h.server_url + '/app#/setup')
+        from playwright.sync_api import expect
+        expect(page.locator('.setup-prelaunch-badge')).to_contain_text('設定変更あり')
+        assert len(submitted) == 1
+        assert submitted[0]['url'] == 'http://127.0.0.1:19891/'
+        assert 'llm' not in submitted[0]
+        expect(page.locator('.setup-prelaunch-badge')).not_to_have_class(re.compile('setup-verdict-pass'))
+
+
 @pytest.mark.parametrize('saved,initial,providers', [
     ({'budget': {'tokens': 5000}}, 'legacy', ('ollama', 'ollama')),
     ({'disabled_roles': ['planner']}, 'legacy', ('none', 'ollama')),
@@ -193,6 +226,10 @@ def test_start_click_waits_for_real_assignment_lookup(tmp_path):
     ({'params': {'planner': {'temperature': 0.2}}}, 'legacy', ('ollama', 'ollama')),
     ({'fallback_connections': ['default']}, 'legacy', ('ollama', 'ollama')),
     ({'role_fallbacks': {'planner': []}}, 'legacy', ('ollama', 'ollama')),
+    ({'disabled_roles': ['planner'], 'on_llm_exhausted': 'stop'}, 'legacy', ('none', 'ollama')),
+    ({'models': {'planner': 'm-x'}, 'params': {'planner': {'temperature': 0.2}},
+      'fallback_connections': ['default'], 'role_fallbacks': {'planner': []},
+      'budget': {'tokens': 5000}, 'on_llm_exhausted': 'stop'}, 'legacy', ('ollama', 'ollama')),
     ({'connections': [{'id': 'demo', 'name': 'demo', 'provider': 'openai_compatible', 'base_url': 'http://127.0.0.1:19893/v1',
                        'model': 'saved-m1', 'enabled': True, 'auth': {'type': 'none', 'header': ''}, 'allow_private': True,
                        'allow': ['GET /models', 'POST /chat/completions'], 'revision': 1}],
@@ -209,6 +246,18 @@ def test_initial_choice_never_drops_the_llm_with_shipped_config(tmp_path, saved,
         assert page.locator('#cfgLlmConnection').input_value() == initial
         page.locator('#cfgInputUrl').fill('http://127.0.0.1:19891/')
         payload = page.evaluate("() => VulixSetupModule.buildScanPayload('normal', {document})")
+        if initial == 'legacy':
+            for mode in ('normal', 'agent', 'hybrid'):
+                # 接続欄がない従来の経路と、全項目の送信内容が同じであること。
+                before, after = page.evaluate("""mode => {
+                    const choice = document.querySelector('#cfgLlmConnection');
+                    const after = VulixSetupModule.buildScanPayload(mode, {document});
+                    choice.id = 'detached';
+                    const before = VulixSetupModule.buildScanPayload(mode, {document});
+                    choice.id = 'cfgLlmConnection';
+                    return [before, after];
+                }""", mode)
+                assert after == before
         payload['checks'] = ['security_headers']
         submit(page, payload, capture, 1)
         assert tuple(rows(capture)[0]['roles'][role] for role in ('planner', 'payload')) == providers

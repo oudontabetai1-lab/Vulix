@@ -1086,6 +1086,7 @@
 
     const url = getVal('cfgInputUrl').trim();
     const applyLlmConnectionChoice = (payload) => {
+      if (doc?.getElementById('cfgLlmConnection')?.dataset.loadFailed === 'true') return payload;
       const choice = getVal('cfgLlmConnection').trim();
       if (!choice || choice === 'legacy') return payload;
       if (choice !== 'saved') payload.llm_connection = choice;
@@ -4572,7 +4573,8 @@
     }
 
     async function runPreflight() {
-      await doc.getElementById('cfgLlmConnection')?.llmReady;
+      const llmReady = doc.getElementById('cfgLlmConnection')?.llmReady;
+      if (llmReady) await llmReady;
       if (runPreflightBtn) runPreflightBtn.disabled = true;
       if (preflightBtn) preflightBtn.disabled = true;
       if (prelaunchRerunBtn) prelaunchRerunBtn.disabled = true;
@@ -4843,17 +4845,18 @@
         const help = doc.createElement('p'); help.className = 'cfg-field-hint'; help.textContent = '接続を選ぶと、画面のプロバイダー・URL・モデル指定は送信しません。無効な接続と読めない接続は選べません。'; row.appendChild(help);
         llmPanel.prepend(row);
         const updateChoice = () => {
+          if (loadFailed) { select.value = 'legacy'; select.dataset.loadFailed = 'true'; saved.disabled = true; }
           const manual = select.value === 'legacy';
-          help.removeAttribute('role');
-          if (loadFailed) { help.textContent = '接続一覧を読み込めません。保存した設定は使われません。この画面の指定を使います。サーバーと認証を確認して画面を読み直してください。'; help.setAttribute('role', 'alert'); return; }
-          help.textContent = select.value === 'saved' && !hasAssignments ? '画面で保存した役割の割り当てがありません。LLM を使わない検査になります。使う接続をこの一覧から選ぶか、Settings で役割に割り当ててください。' : manual ? 'この画面のプロバイダー・URL・モデル指定を使います。'
-            : '下のプロバイダー・URL・モデルの入力値と役割別の表は使いません。実効の接続・モデルは保存設定からサーバーが決定します。接続のテストとモデル一覧は Settings で確認できます。変更するには「この画面のプロバイダー指定を使う」を選んでください。';
           const table = doc.getElementById('setupLlmEffectiveTable');
           const effectiveBox = doc.getElementById('setupLlmEffectiveBox');
           if (effectiveBox) effectiveBox.hidden = !manual;
           if (table) table.hidden = !manual;
           const probe = doc.getElementById('setupLlmProbeBox');
           if (probe) probe.hidden = !manual;
+          help.removeAttribute('role');
+          if (loadFailed) { help.textContent = '接続一覧を読み込めません。保存した設定は使われません。この画面の指定を使います。サーバーと認証を確認して画面を読み直してください。'; help.setAttribute('role', 'alert'); return; }
+          help.textContent = select.value === 'saved' && !hasAssignments ? '画面で保存した役割の割り当てがありません。LLM を使わない検査になります。使う接続をこの一覧から選ぶか、Settings で役割に割り当ててください。' : manual ? 'この画面のプロバイダー・URL・モデル指定を使います。'
+            : '下のプロバイダー・URL・モデルの入力値と役割別の表は使いません。実効の接続・モデルは保存設定からサーバーが決定します。接続のテストとモデル一覧は Settings で確認できます。変更するには「この画面のプロバイダー指定を使う」を選んでください。';
         };
         select.useScreen = () => { chosen = true; select.value = 'legacy'; updateChoice(); };
         select.addEventListener('change', () => { chosen = true; updateChoice(); }); updateChoice();
