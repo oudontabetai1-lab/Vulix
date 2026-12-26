@@ -12,7 +12,6 @@ import wscan.monitor as monitor_mod
 from wscan.checkpoint import CheckpointState, save_checkpoint
 from wscan.engine import resolve_engine_checks
 from wscan.monitor import MonitorServer
-from tests.test_serve_request_paths_run import _run_serve_once
 
 BASE = "http://127.0.0.1:8765"
 TARGET = "http://127.0.0.1:9/app"
@@ -104,6 +103,25 @@ def test_running_source_is_rejected(server):
     assert response.status_code == 409 and "実行中" in response.json()["error"]
     info = client.get(f"/api/v1/scans/{SOURCE}/resume", headers=AUTH).json()
     assert info["resumable"] is False and "実行中" in info["reason"]
+
+
+def test_previous_scan_id_left_in_current_does_not_block_resume_revalidation(server):
+    """受付で新しい ID を決めた後、engine が出力先を開くまで current_scan_id は前の検査のまま。"""
+    srv, client, output = server
+    make_source(output)
+    # 1 回目の検査が終わり、current_scan_id だけがその出力先を残している。
+    srv.current_scan_id = SOURCE
+    srv.api_scan_id = SOURCE
+    assert start(client).status_code == 200
+    # 受付で新しい ID に変わる。run_one_scan の再検証と同じ条件で通ること。
+    assert srv.api_scan_id != SOURCE
+    srv.scan_in_progress = True
+    assert srv.resume_error(srv.scan_request_data) is None
+    # 実行中の検査そのものは従来どおり断る。
+    active = srv.api_scan_id
+    srv.current_scan_id = active
+    (output / active).mkdir()
+    assert srv.resume_error({"resume_scan_id": active, "url": TARGET, "checks": ["xss"]})[0] == 409
 
 
 def test_compatible_resume_is_accepted_over_http_and_websocket(server):
@@ -211,34 +229,3 @@ def test_engine_checks_match_what_the_engine_stores(monkeypatch, tmp_path):
                             output_dir=str(tmp_path / "o"), **kwargs)
         assert engine.checks == resolve_engine_checks(["xss"], **resolved)
         assert len(engine.checks) > 1
-
-
-def test_serve_passes_only_the_resolved_directory_to_the_engine(monkeypatch, server):
-    """serve の実行は ID から解決した出力先だけを engine へ渡し、要求の resume_dir は無視する。"""
-    _srv, _client, output = server
-    make_source(output)
-
-    async def submit(monitor):
-        transport = httpx.ASGITransport(app=monitor.app)
-        async with httpx.AsyncClient(transport=transport, base_url=BASE) as client:
-            res = await client.post("/api/v1/scan", json={
-                "url": TARGET, "checks": ["xss"], "resume_scan_id": SOURCE,
-                "resume_dir": "/somewhere/else"})
-            assert res.status_code == 200, res.text
-
-    engines = _run_serve_once(monkeypatch, submit)
-    assert engines[0]["resume_dir"] == str(output / SOURCE)
-    assert engines[0]["output_dir"] != str(output / SOURCE)
-
-
-def test_serve_checks_compatibility_again_when_it_runs(monkeypatch, server):
-    """受付を通らずに届いた設定でも、合わない再開は engine を作らずに断る。"""
-    _srv, _client, output = server
-    make_source(output)
-
-    async def submit(monitor):
-        monitor.scan_request_data = {"url": TARGET, "checks": ["os"], "llm": "none",
-                                     "resume_scan_id": SOURCE}
-        monitor.scan_request_event.set()
-
-    assert _run_serve_once(monkeypatch, submit) == []

@@ -96,6 +96,7 @@ tests/test_secret_exposure.py # secret hint and /api/config/defaults URL redacti
 tests/test_ui_setup_scope_toggles.py # UIHarness headless /app Setup scope/TLS checkbox payload tests with mocked WebSocket (loopback only, no scan)
 tests/test_serve_csrf.py # pure TestClient cross-origin/content-type rejection; no server, network, browser or scan
 tests/test_serve_host_check.py # pure TestClient Host header check over every registered route; no server, network, browser or scan
+tests/test_serve_scan_resume.py # TestClient resume eligibility, HTTP/WebSocket rejection, scope and secret handling; no server socket, browser or scan
 tests/test_serve_request_paths.py # pure path/URL restriction and TestClient intake checks in temp dirs; no server, network, browser or scan
 tests/test_output_masks.py # synthetic output masking for console and artifacts (tmp_path, TestClient, local bash with a stub curl; no server socket, browser, network or scan)
 tests/test_browser_capture_limits.py # real Chromium with pages fulfilled in the browser (no server, network or scan); bounded DOM sink log and masked link text

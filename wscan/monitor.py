@@ -893,7 +893,11 @@ class MonitorServer:
         return self.secret_binder(restore_config_urls(config, self.default_scan_cfg))[1]
 
     def _scan_running(self, scan_id: str) -> bool:
-        return bool(self.scan_in_progress and scan_id in (self.current_scan_id, self.api_scan_id))
+        # 実行中の検査の ID は受付で決めた api_scan_id。current_scan_id は直前の検査の
+        # 出力先を残す（engine が bind_scan_dir するまで）。再開の再検証は受付直後で
+        # その間なので、古い current_scan_id を実行中と見なすと元の検査を再開できない。
+        active = self.api_scan_id or self.current_scan_id
+        return bool(self.scan_in_progress and active and scan_id == active)
 
     def resume_error(self, config: dict) -> Optional[tuple[int, str]]:
         """``resume_scan_id`` を持つ開始要求を断る ``(HTTP status, 理由)``。再開でなければ None。"""
