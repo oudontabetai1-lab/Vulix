@@ -860,6 +860,12 @@
 
   function openManualCrawlPanel(route) {
     if (route && route.focus === 'manual-crawl') setupSurface?._setupInstance?.focusManualCrawl?.();
+    const transfer = setupSurface?._setupInstance?.transfer;
+    if (route && route.resume && transfer) {
+      // 再描画で同じ再開をもう一度尋ねないよう、URL からは外す。
+      global.history?.replaceState?.(null, '', '#/setup');
+      transfer.startResume(route.resume);
+    }
   }
 
   registry.register({ id: 'setup', title: 'Scan Setup', route: '#/setup', mount(route) {
@@ -1325,7 +1331,7 @@
       '/portal': ['scan'],
       '/history': ['scan'],
       '/audit': ['scan'],
-      '/setup': ['scan', 'focus'],
+      '/setup': ['scan', 'focus', 'resume'],
       '/monitor': ['scan'],
       '/findings': ['scan', 'finding', 'url', 'search', 'severity', 'checkType', 'verification', 'provenance'],
       '/crawl': ['scan', 'node', 'task', 'action', 'url', 'mode', 'kind', 'search'],
@@ -1413,8 +1419,13 @@
     const focus = params.get('focus');
     if (focus !== null && focus !== 'manual-crawl') return null;
 
+    const resume = params.get('resume');
+    // 検査 ID はフォルダ名（ASCII 以外や空白も使える）。パスでないことだけ見て、判断はサーバーに任せる。
+    if (resume !== null && /[/\\]/.test(resume)) return null;
+
     const result = { id: route.slice(1), scanId, findingId };
     if (focus !== null) result.focus = focus;
+    if (resume !== null) result.resume = resume;
     if (entryId !== null) result.entryId = entryId;
     if (nodeId !== null) result.nodeId = nodeId;
     if (taskId !== null) result.taskId = taskId;

@@ -1755,6 +1755,7 @@
           if (currentMode === 'agent') return;
           addAccountRow();
         });
+        list.addAccountRow = addAccountRow;
 
         if (field.default && Array.isArray(field.default) && field.default.length > 0) {
           field.default.forEach((account) => {
@@ -1939,6 +1940,7 @@
           if (currentMode === 'agent') return;
           addFlowItem();
         });
+        flowsContainer.addFlowItem = addFlowItem;
 
         if (field.default && Array.isArray(field.default) && field.default.length > 0) {
           field.default.forEach((flow) => {
@@ -2353,6 +2355,13 @@
 
     root.appendChild(header);
 
+    // 自動設定・設定の書き出し/読み込み・中断した検査の再開。
+    const transfer = global.VulixConfigTransfer?.create({
+      document: doc, root, schema, api: options.api, setup: setupExport,
+      getMode: () => currentMode, applyMode: (mode) => applyMode(mode),
+    });
+    if (transfer) header.insertBefore(transfer.element, urlRow.nextSibling);
+
     // ─── Tab Bar (WAI-ARIA Tablist with roving tabindex) ─────────
     const tabBar = doc.createElement('div');
     tabBar.className = 'setup-tabs-bar';
@@ -2530,6 +2539,7 @@
     }
 
     function cancelPendingTransfers() {
+      transfer?.leave();
       transferGeneration += 1;
       activeAbortControllers.forEach((ctrl) => {
         try { ctrl.abort(); } catch (_) {}
@@ -4088,10 +4098,16 @@
         return;
       }
 
+      const blocked = transfer?.blockReason();
+      if (blocked) {
+        showStartError(blocked);
+        return;
+      }
+
       // Build byte-for-byte equivalent payload
       const payload = buildScanPayload(currentMode, { document: doc });
 
-      executeStartScan(payload);
+      executeStartScan(transfer ? transfer.decorate(payload) : payload);
     });
 
     const consistencyMod = options.stateConsistency || global.VulixStateConsistency || STATE_CONSISTENCY;
@@ -4180,6 +4196,7 @@
             const snap = startScanHandshake.accept(resp);
             setStartButtonBusy(false);
             if (snap.canNavigate) {
+              transfer?.scanAccepted();
               clearStartError();
             } else {
               applyHandshakeFailure(snap);
@@ -4317,6 +4334,7 @@
           const snap = startScanHandshake.accept(body);
           setStartButtonBusy(false);
           if (snap.canNavigate) {
+            transfer?.scanAccepted();
             clearStartError();
             if (typeof options.onScanAccepted === 'function') {
               options.onScanAccepted(snap.scanId, snap);
@@ -4675,6 +4693,7 @@
       filterFields: filterFields,
       getMode: () => currentMode,
       buildPayload: () => buildScanPayload(currentMode, { document: doc }),
+      transfer: transfer,
       effectiveSection: effectiveSection,
       readinessSection: readinessSection,
       prelaunchSummary: prelaunchSummary,
