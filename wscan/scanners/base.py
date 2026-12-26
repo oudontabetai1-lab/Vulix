@@ -1084,12 +1084,12 @@ class BaseScanner(ABC):
         base._apply_ip と SQLi baseline の独自 browser 送信分岐の双方から呼ぶ。"""
         try:
             from wscan.engine import (
-                _FIELD_ATTACK_DEADLINE as _DL,
+                field_deadline,
                 _FIELD_BUDGET_NOTES as _NOTES,
                 _FIELD_BUDGET_TRUNCATED as _TRUNC,
                 _FIELD_BUDGET_IDENT as _IDENT,
             )
-            _deadline = _DL.get()
+            _deadline = field_deadline()
         except Exception:
             return False
         if _deadline is None or time.monotonic() <= _deadline:

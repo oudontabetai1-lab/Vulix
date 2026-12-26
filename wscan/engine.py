@@ -68,15 +68,52 @@ _FIELD_CANDIDATE_PHASES_SEEN: ContextVar = ContextVar("wscan_candidate_phases_se
 # 遅い stored-sink の deadline が前進し続けて budget が効かなくなる。payload override と同じく
 # ContextVar でタスクローカル化する。base._apply_ip が遅延 import で参照する。
 #  - _FIELD_ATTACK_DEADLINE: monotonic 締切（None=無効）
+#  - _FIELD_WAITED: 締切に数えない待ち時間。可変オブジェクトなので子タスクの延長も親へ届く
 #  - _FIELD_BUDGET_NOTES: 観測ノート重複抑止用の check 集合（フィールド毎に新規）
 #  - _FIELD_BUDGET_TRUNCATED: budget 超過で注入を打ち切った check 集合（checkpoint 完了抑止に使用）
 #  - _FIELD_BUDGET_IDENT: 現フィールドの (url, field_name)。time-box 打ち切りノートに injection point
 #    情報を載せ、benchmark が「同 check の別 field の完全実行行」を巻き込まず per-IP に degradation を
 #    絞れるようにする。
 _FIELD_ATTACK_DEADLINE: ContextVar = ContextVar("wscan_field_deadline", default=None)
+# 締切に数えない待ち時間（欄ごとの _WaitedTime）。
+_FIELD_WAITED: ContextVar = ContextVar("wscan_field_waited", default=None)
 _FIELD_BUDGET_NOTES: ContextVar = ContextVar("wscan_field_budget_notes", default=None)
 _FIELD_BUDGET_TRUNCATED: ContextVar = ContextVar("wscan_field_budget_truncated", default=None)
 _FIELD_BUDGET_IDENT: ContextVar = ContextVar("wscan_field_budget_ident", default=None)
+
+
+class _WaitedTime:
+    """欄の締切に数えない待ち時間。子タスク（gather / create_task / to_thread）と同じ実体を
+    共有して親の締切へ届ける。同時の待ちは重なりを 1 回だけ数える。"""
+
+    def __init__(self) -> None:
+        self.total, self._lo, self._hi = 0.0, 0.0, 0.0
+
+    def add(self, start: float, end: float) -> None:
+        if start > self._hi or end < self._lo:
+            self.total += end - start
+            self._lo, self._hi = start, end
+        else:
+            self.total += max(0.0, self._lo - start) + max(0.0, end - self._hi)
+            self._lo, self._hi = min(self._lo, start), max(self._hi, end)
+
+
+def field_deadline() -> Optional[float]:
+    """今の欄の締切（待った時間を足した値）。無効なら None。"""
+    deadline = _FIELD_ATTACK_DEADLINE.get()
+    waited = _FIELD_WAITED.get()
+    return deadline if deadline is None or waited is None else deadline + waited.total
+
+
+def _exclude_from_field_deadline(start: float, end: float) -> None:
+    deadline = _FIELD_ATTACK_DEADLINE.get()
+    if deadline is None:
+        return
+    waited = _FIELD_WAITED.get()
+    if waited is None:
+        _FIELD_ATTACK_DEADLINE.set(deadline + end - start)
+    else:
+        waited.add(start, end)
 _FIELD_PROBE_FAILURES: ContextVar = ContextVar("wscan_field_probe_failures", default=None)
 # Per-worker Cookie 状態。直列時は _UNSET のままで Cookie は共有 self.cookies に載る。
 # 並列時は worker_loop が各 task の ContextVar を self.cookies のスナップショットで種付けし、
@@ -8728,6 +8765,7 @@ class ScanEngine:
         _budget = getattr(self, "_field_attack_budget_s", 0.0) or 0.0
         _deadline = (time.monotonic() + _budget) if _budget > 0 else None
         _dl_token = _FIELD_ATTACK_DEADLINE.set(_deadline)
+        _waited_token = _FIELD_WAITED.set(_WaitedTime())
         _notes_token = _FIELD_BUDGET_NOTES.set(set())
         _trunc_token = _FIELD_BUDGET_TRUNCATED.set(set())
         # 第3要素は carrier（scan_matrix の location と同語彙）。form/URL param 同名でも区別する。
@@ -9240,6 +9278,7 @@ class ScanEngine:
 
         # このフィールドの task-local 時間ボックス状態を解除（次フィールド/verify へ漏らさない）。
         _FIELD_ATTACK_DEADLINE.reset(_dl_token)
+        _FIELD_WAITED.reset(_waited_token)
         _FIELD_BUDGET_NOTES.reset(_notes_token)
         _FIELD_BUDGET_TRUNCATED.reset(_trunc_token)
         _FIELD_BUDGET_IDENT.reset(_ident_token)
@@ -9306,7 +9345,7 @@ class ScanEngine:
         # 時間ボックス超過なら LLM 可用性 probe / page.content() の前に戻る。
         # dialog-wedge 中の page.content() は無有界にブロックしうるため、setup 後のチェックでは
         # 元の stall を防げない。checkpoint は完了化しない（None＝未完・resume で回収）。
-        _dl0 = _FIELD_ATTACK_DEADLINE.get()
+        _dl0 = field_deadline()
         if _dl0 is not None and time.monotonic() > _dl0:
             return None
 
@@ -9471,7 +9510,7 @@ class ScanEngine:
             # ここで checkpoint を完了化すると resume が adaptive payload を恒久 skip して見逃す。
             # 未完のまま残し（mark_done しない）resume で回収する。deadline は monotonic 単調増加
             # なので、超過したら残りの check も超過＝break で以降を未完のまま残す。
-            _dl = _FIELD_ATTACK_DEADLINE.get()
+            _dl = field_deadline()
             if _dl is not None and time.monotonic() > _dl:
                 break
 
@@ -10474,9 +10513,8 @@ class ScanEngine:
 
     def _on_llm_rate_wait(self, seconds: float) -> None:
         # レート待ちは利用者の一時停止と同じく、欄の時間予算に数えない。
-        deadline = _FIELD_ATTACK_DEADLINE.get()
-        if deadline is not None:
-            _FIELD_ATTACK_DEADLINE.set(deadline + seconds)
+        now = time.monotonic()
+        _exclude_from_field_deadline(now, now + seconds)
         if self.monitor and getattr(self, "_llm_rate_wait_event", None) is None:
             self._llm_rate_wait_event = asyncio.create_task(
                 self.monitor.emit_status("LLM のレート待ち", "info"))
@@ -10531,9 +10569,7 @@ class ScanEngine:
             if not optional or controller.abort_requested():
                 raise
         # 判断を待った時間は、欄の時間予算に数えない。
-        deadline = _FIELD_ATTACK_DEADLINE.get()
-        if deadline is not None:
-            _FIELD_ATTACK_DEADLINE.set(deadline + time.monotonic() - started)
+        _exclude_from_field_deadline(started, time.monotonic())
 
     def _terminal_status(self, *, scan_aborted: Optional[bool] = None) -> str:
         """暗号化された保存証明・live completion 共通の終端ステータス判定。

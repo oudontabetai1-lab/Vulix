@@ -4,6 +4,7 @@
 """
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -637,6 +638,53 @@ def test_unconfigured_engine_keeps_its_artifacts(tmp_path):
     assert engine.payload_gen.scan_budget_state is None
     assert "llm_usage" not in json.loads((tmp_path / "checkpoint.json").read_text(encoding="utf-8"))
     assert "budget_skipped" not in engine.observability_summary()
+
+
+def test_waits_in_child_tasks_move_the_field_gate_of_that_field_only(server, clock, tmp_path):
+    from wscan import engine as engine_module
+
+    server.handler = lambda _r: reply("openai")
+    pg = saved_pg("openai", {"rpm": 1})
+    engine = engine_for(tmp_path)
+    pg.on_rate_wait = engine._on_llm_rate_wait
+    base = time.monotonic()
+
+    async def field(*children):
+        engine_module._FIELD_ATTACK_DEADLINE.set(base)
+        engine_module._FIELD_WAITED.set(engine_module._WaitedTime())
+        await asyncio.gather(*children)
+        return engine_module.field_deadline() - base
+
+    async def in_thread():
+        await asyncio.to_thread(engine.payload_gen.on_rate_wait, 45)
+
+    async def scenario():
+        await ask(pg)  # 枠を使い切る
+        return await asyncio.gather(
+            field(ask(pg)),                       # 子タスクで実際に 60 秒待つ
+            field(),                              # 隣の欄には混ざらない
+            field(in_thread(), in_thread()),      # 同時の待ちは 1 回だけ数える
+        )
+
+    waited, other, threaded = asyncio.run(scenario())
+    assert 59 < waited < 62 and other == 0 and 45 <= threaded < 46
+
+
+def test_a_pause_in_a_child_task_moves_the_field_gate(tmp_path):
+    from wscan import engine as engine_module
+
+    engine = engine_for(tmp_path)
+    engine._llm_exhausted_seen = engine._llm_gate_open = True
+    engine.controller = SimpleNamespace(
+        paused=lambda: True, wait_if_paused_or_abort=lambda: asyncio.sleep(0.05))
+
+    async def field():
+        engine_module._FIELD_ATTACK_DEADLINE.set(100.0)
+        engine_module._FIELD_WAITED.set(engine_module._WaitedTime())
+        await asyncio.create_task(engine._on_llm_exhausted("pause", "payload", "rate"))
+        return engine_module.field_deadline()
+
+    assert asyncio.run(field()) >= 100.04
 
 
 def test_report_lists_what_the_budget_skipped(tmp_path):
