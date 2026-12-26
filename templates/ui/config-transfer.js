@@ -82,6 +82,12 @@
     });
   }
 
+  /** 書き出してよい step の値か。fill 以外の値は検査で使わないので、操作を変える前の入力の残りとみなす。 */
+  function plainValue(step) {
+    if (step.action === 'wait') return /^\s*\d*\s*$/.test(String(step.value));
+    return step.action === 'fill' && plainInput(step);
+  }
+
   const shownUrl = (line) => (/:\/\/|@|[?#]/.test(line) ? (global.VulixSummaryReader?.redactDisplayUrl(line) || '') : line);
   const safeError = (text) => global.VulixSummaryReader?.redactErrorText(text) || '';
 
@@ -173,7 +179,9 @@
     const doc = env.document;
     const setup = env.setup;
     const byKey = new Map((env.schema.fields || []).map((f) => [f.key, f]));
-    const client = env.api?.createScope?.() || (env.api?.post ? env.api : global.VulixApiClient?.createScope?.());
+    // leave() で打ち切るので自分だけの scope を使う。env.api は画面の共有 scope のことがあり、
+    // それを打ち切ると手動巡回など別の処理の要求まで失う。
+    const client = env.api?.createScope?.() || global.VulixApiClient?.createScope?.() || env.api;
     const touched = new Set();
     // 画面を離れるたびに進める。await の後で変わっていたら、何も書き換えない。
     let generation = 0;
@@ -497,9 +505,9 @@
             steps: flow.steps.map((step) => {
               const clean = { ...step };
               if (step.action === 'navigate') clean.url = clean.target = cleanUrlField('url', step.url || '') || '';
-              else if (step.action === 'fill' && clean.value && !plainInput(step)) {
+              if (clean.value && !plainValue(step)) {
                 delete clean.value;
-                omitted.push(`フロー「${flow.name}」の ${step.selector || step.field} の入力値`);
+                omitted.push(`フロー「${flow.name}」の ${step.selector || step.field || step.action} の入力値`);
               }
               return clean;
             }),

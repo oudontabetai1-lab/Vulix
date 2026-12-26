@@ -69,6 +69,7 @@ def test_export_then_import_gives_the_same_request_without_secrets(ui_harness):
         {action: 'fill', selector: '#password', value: secret},
         {action: 'fill', selector: '#name', value: 'alice'},
         {action: 'fill', selector: 'input[name=pw]', value: secret},
+        {action: 'click', selector: '#password', value: secret},
       ]});
       set('cfgAccessUrls', `${target}/c, http://user:${secret}@127.0.0.1:9/d`);
       set('cfgAllowedLlmEndpoints', `http://127.0.0.1:1,http://user:${secret}@127.0.0.1:2`);
@@ -102,6 +103,7 @@ def test_export_then_import_gives_the_same_request_without_secrets(ui_harness):
     steps[0]["url"] = steps[0]["target"] = f"{TARGET}/login"
     del steps[1]["value"]
     del steps[3]["value"]
+    del steps[4]["value"]
     expected["access_urls"] = [f"{TARGET}/c, http://127.0.0.1:9/d"]
     expected["allowed_llm_endpoints"] = ["http://127.0.0.1:1", "http://127.0.0.1:2"]
     assert {k: v for k, v in after.items() if k not in secret_keys} == expected

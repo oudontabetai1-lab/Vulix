@@ -111,15 +111,22 @@ def _without_marks(value):
 
 
 def _without_fill_values(flows) -> tuple[object, bool]:
-    """flow の fill の値は欄の名前で選ばず全部空にする。戻り値は ``(flows, 落としたか)``。"""
+    """flow の入力値は欄の名前で選ばず全部空にする。戻り値は ``(flows, 落としたか)``。
+
+    fill 以外に残る値は検査で使わない（操作を変える前の入力の残り）。wait の数字だけ待ち時間として残す。
+    """
     flows, dropped = copy.deepcopy(flows), False
     for flow in flows if isinstance(flows, list) else []:
         steps = flow.get("steps") if isinstance(flow, dict) else None
         for step in steps if isinstance(steps, list) else []:
-            if isinstance(step, dict) and str(step.get("action", "")).startswith("fill"):
-                for name in ("value", "input", "ms"):  # 画面は value が無いと ms を値に使う。
-                    if step.get(name) not in ("", None):
-                        step[name], dropped = "", True
+            if not isinstance(step, dict):
+                continue
+            waits = step.get("action") == "wait"
+            for name in ("value", "input", "ms"):  # 画面は value が無いと ms を値に使う。
+                value = step.get(name)
+                if value in ("", None) or (waits and str(value).strip().isdecimal()):
+                    continue
+                step[name], dropped = "", True
     return flows, dropped
 
 
@@ -195,8 +202,12 @@ def request_error(scan_dir: Path, config: dict, checks: list[str], *,
         return 400, "再開するには checkpoint（検査の進捗の保存）を有効にしてください。"
     # engine には前後の空白を除いた値が渡る。大文字小文字を区別しない FS もあるので実体で比べる。
     output_dir = str(config.get("output_dir") or "").strip()
-    target_dir = Path(output_dir).resolve() if output_dir else None
-    if target_dir and target_dir.exists() and target_dir.samefile(scan_dir):
+    try:
+        target_dir = Path(output_dir).resolve() if output_dir else None
+        same = bool(target_dir and target_dir.exists() and target_dir.samefile(scan_dir))
+    except (OSError, ValueError):  # 長すぎる名前など
+        return 400, "出力先を確認できません。別の名前にするか、空にしてください。"
+    if same:
         return 400, "元の検査と同じ出力先は指定できません。出力先を空にしてください。"
     url = str(config.get("url") or "").strip()
     # 伏せた形のままの URL は比較では一致するが、要求には使えない。
