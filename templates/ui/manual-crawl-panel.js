@@ -523,7 +523,9 @@
       } else {
         clearRemoteScreen();
         remoteWrap.hidden = true;
-        if (stopReasonMsg) {
+        if (status.start_failed) {
+          setStatus('状態: 開始失敗', 'error');
+        } else if (stopReasonMsg) {
           setStatus(`自動停止: ${stopReasonMsg}（${urlCount} URL / 保存先: ${outPath || DEFAULT_OUTPUT_PATH}）`, 'error');
         } else if (status.save_failed) {
           setStatus(`停止済み・保存失敗: ${urlCount} URL / ${stepCount} 操作（記録は保存されていません）`, 'error');

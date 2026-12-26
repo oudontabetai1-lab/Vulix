@@ -379,10 +379,12 @@ def test_stop_or_cancel_during_start_leaves_no_browser(tmp_path, monkeypatch):
         with pytest.raises(asyncio.CancelledError):
             await starting
         assert (fake.open, session.running, session.saved) == (0, False, False)
+        assert session.status()["start_failed"] is True
 
         # もう一度始められ、重なった停止も戻ってくる。保存に失敗したら保存済みと言わない
         fake.release.set()
         await asyncio.wait_for(start(), 5)
+        assert session.status()["start_failed"] is False
 
         def broken_save():
             raise OSError("disk full")

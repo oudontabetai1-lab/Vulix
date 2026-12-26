@@ -4284,7 +4284,7 @@ function renderManualCrawlStatus(status) {
     ? `記録中: ${status.url_count || 0} URL / ${status.step_count || 0} steps`
     : `停止: ${status.url_count || 0} URL / ${status.step_count || 0} steps`;
   const note = status.stop_reason_message || (status.save_failed ? '記録の保存に失敗しました' : '');
-  statusEl.value = note ? `${label}（${note}）` : label;
+  statusEl.value = status.start_failed ? '開始失敗' : note ? `${label}（${note}）` : label;
   _manualCrawlRunning = Boolean(status.running);
   if (!status.running) document.getElementById('remoteScreen')?.removeAttribute('src');
   if (status.output_path) {

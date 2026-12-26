@@ -419,6 +419,16 @@ def test_panel_uses_only_saved_records_seen_here_and_recovers_after_disconnect(u
         state["status"] = (200, {"running": False})
         state["held"].fulfill(status=500, content_type="application/json", body=json.dumps({"error": "boom"}))
         _wait_text(page, "#manualCrawlStatus", "未実行")
+
+        # 開始失敗の応答より後に届いた状態で、「停止済み」に変えない
+        state["start"] = (500, {"error": "boom"})
+        page.locator("#manualCrawlRemoteBtn").click()
+        _wait_text(page, "#manualCrawlStatus", "開始失敗")
+        frame = _monitor_frame(page)
+        _wait_connected(frame)
+        _push(frame, "manual_crawl_status", _status(start_failed=True, url_count=99, urls=["https://app.example.test/late"]))
+        _wait_text(page, "#manualCrawlUrls", "/late")
+        assert "開始失敗" in _text(page, "#manualCrawlStatus")
     finally:
         page.close()
 
@@ -447,6 +457,8 @@ def test_legacy_screen_clears_the_remote_image_and_stays_blank_while_unseen(ui_h
         show()
         _push(page, "manual_crawl_status", _status(stopped_at=10))
         assert page.evaluate(has_image) is False
+        _push(page, "manual_crawl_status", _status(start_failed=True))
+        assert page.evaluate("() => document.getElementById('manualCrawlStatus').value") == "開始失敗"
 
         show()
         sent.clear()

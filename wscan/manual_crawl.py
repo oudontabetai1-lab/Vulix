@@ -771,6 +771,7 @@ class ManualCrawlSession:
         self.stop_reason_message = ""
         self.saved = False
         self.save_failed = False
+        self.start_failed = False
         self.observation_pipeline = observation_pipeline
         self._obs_seq: int = 0
 
@@ -828,6 +829,7 @@ class ManualCrawlSession:
         async with self._lifecycle:
             if self.running:
                 raise RuntimeError("manual crawl session is already running")
+            self.start_failed = False
             try:
                 return await self._start_impl(*args, **kwargs)
             except BaseException:
@@ -836,6 +838,7 @@ class ManualCrawlSession:
                 finally:
                     self.running = False
                     self.streaming = False
+                    self.start_failed = True
                 raise
 
     async def _start_impl(
@@ -1779,6 +1782,7 @@ class ManualCrawlSession:
             "stop_reason_message": self.stop_reason_message,
             "saved": self.saved,
             "save_failed": self.save_failed,
+            "start_failed": self.start_failed,
             "urls": list(self.urls[-20:]),
             "streaming": self.streaming,
             "view_width": self.view_width,
