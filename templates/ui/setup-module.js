@@ -1086,7 +1086,7 @@
 
     const url = getVal('cfgInputUrl').trim();
     const applyLlmConnectionChoice = (payload) => {
-      if (doc?.getElementById('cfgLlmConnection')?.dataset.loadFailed === 'true') return payload;
+      if (doc?.getElementById('cfgLlmConnection')?.dataset?.loadFailed === 'true') return payload;
       const choice = getVal('cfgLlmConnection').trim();
       if (!choice || choice === 'legacy') return payload;
       if (choice !== 'saved') payload.llm_connection = choice;
@@ -1094,7 +1094,7 @@
       ['llm', 'hybrid_llm', 'ollama_model', 'openai_model', 'gemini_model', 'claude_model', 'agent_model', 'hybrid_model',
         'openai_base_url', 'ollama_url', 'agent_ollama_url', 'hybrid_ollama_url', 'role_models',
         'llm_send_policy', 'allow_external_llm', 'allowed_llm_endpoints'].forEach((key) => delete payload[key]);
-      if (choice === 'saved' && doc?.getElementById('cfgLlmConnection')?.dataset.hasAssignments === 'false') {
+      if (choice === 'saved' && doc?.getElementById('cfgLlmConnection')?.dataset?.hasAssignments === 'false') {
         payload.llm = 'none';
         if (mode === 'hybrid') payload.hybrid_llm = 'none';
       }
