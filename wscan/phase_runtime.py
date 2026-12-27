@@ -1,0 +1,2439 @@
+"""Canonical phase/depth execution runtime owner, durable persistence, and action fences.
+
+This module extends the single canonical run checkpoint boundary (`checkpoint.json`)
+with durable phase execution state, OS-locked lineage head pointers, idempotent
+command receipts, crash reconciliation, source ingress evaluation, fail-closed
+legacy `agent_state.json` compatibility markers, and transport/action fences.
+
+Design invariants:
+- Single canonical writer: execution state and adapter state live inside
+  `checkpoint.json` (no second phase database or parallel state writer).
+- Lineage head pointer (`.phase_lineages/<lineage_id>.head.json`) holds ONLY
+  minimal safe pointer and receipt lookup metadata, never copied budgets,
+  work queues, findings, or attempt ledgers.
+- Duplicate `command_id` lookup runs BEFORE stale-revision, stale-source, or
+  terminal-`done` rejection (same semantic body replays receipt; different body
+  rejects with `command_id_conflict`).
+- Zero raw secrets in persisted phase metadata, lineage pointers, or receipts.
+- Fail-closed on corrupt/unreconciled lineage heads, active writer conflicts,
+  stale owner epochs, and pre-send persistence failures.
+"""
+from __future__ import annotations
+
+import contextlib
+import copy
+import errno
+import hashlib
+import json
+import os
+import re
+import secrets
+import stat
+import threading
+import time
+import uuid
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
+
+try:  # POSIX interprocess file lock
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
+from wscan import checkpoint as cp
+from wscan import output_masks
+from wscan import phase_contract as pc
+from wscan import url_scope
+
+LINEAGE_CONTROL_DIRNAME = ".phase_lineages"
+HEAD_POINTER_SCHEMA_VERSION = 1
+LEGACY_AGENT_POINTER_SCHEMA_VERSION = 2
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_SENSITIVE_META_KEYS = frozenset({
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "client_secret",
+    "private_key",
+    "token",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "api_key",
+    "apikey",
+    "x-api-key",
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "cookies",
+    "bearer",
+    "auth_user",
+    "auth_pass",
+    "totp_secret",
+    "mfa_totp_secret",
+    "mfa_totp_uri",
+    "mfa_email_imap_password",
+    "tls_client_cert_password",
+    "credential",
+    "credentials",
+})
+_PROCESS_LOCKS_GUARD = threading.Lock()
+_PROCESS_LOCKS: dict[str, threading.RLock] = {}
+
+
+class PhaseRuntimeError(RuntimeError):
+    """Base error for phase runtime persistence or fencing failures."""
+
+
+class PhaseStorageError(PhaseRuntimeError):
+    """Raised when phase persistence, confinement, or deserialization fails."""
+
+
+class PhaseFenceBlocked(Exception):
+    """Raised when a transport or tool send is blocked by an active phase fence."""
+
+    def __init__(self, reason_code: str, message: str = "", *, details: Mapping[str, Any] | None = None):
+        self.reason_code = str(reason_code or "phase_fence_active")
+        self.details = dict(details or {})
+        super().__init__(message or self.reason_code)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _validate_safe_id(value: str, field_name: str = "id") -> str:
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise PhaseStorageError(f"{field_name} must be a non-empty string")
+    if "/" in value or "\\" in value or ".." in value or "\x00" in value:
+        raise PhaseStorageError(f"{field_name} contains forbidden path characters")
+    if not _SAFE_ID_RE.match(value):
+        raise PhaseStorageError(f"{field_name} has invalid format: {value!r}")
+    return value
+
+
+def _process_lock_for(path: Path) -> threading.RLock:
+    key = str(path.resolve())
+    with _PROCESS_LOCKS_GUARD:
+        lock = _PROCESS_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PROCESS_LOCKS[key] = lock
+        return lock
+
+
+def _ensure_not_symlink(path: Path) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise PhaseStorageError(f"symbolic link rejected: {path.name}")
+
+
+def _ensure_confined_dir(base_dir: Path, *parts: str) -> Path:
+    base = Path(base_dir)
+    base.mkdir(parents=True, exist_ok=True)
+    _ensure_not_symlink(base)
+    resolved_base = base.resolve()
+    cur = base
+    for part in parts:
+        if not isinstance(part, str) or not part or part in {".", ".."} or "/" in part or "\\" in part or ".." in part or "\x00" in part:
+            raise PhaseStorageError(f"invalid path component: {part!r}")
+        if part != LINEAGE_CONTROL_DIRNAME:
+            _validate_safe_id(part, "path_part")
+        cur = cur / part
+        _ensure_not_symlink(cur)
+        cur.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            try:
+                os.chmod(cur, 0o700)
+            except OSError:
+                pass
+    try:
+        cur.resolve().relative_to(resolved_base)
+    except ValueError as exc:
+        raise PhaseStorageError("path escapes output base directory") from exc
+    return cur
+
+
+def _atomic_write_json_0600(path: Path, payload: Mapping[str, Any]) -> None:
+    """Atomically write JSON with fsync, 0o600 permissions, and output masking."""
+    _ensure_not_symlink(path.parent)
+    _ensure_not_symlink(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
+    masked = output_masks.mask(encoded)
+    tmp_name = f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    tmp_path = path.parent / tmp_name
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(masked)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.name == "posix":
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+        if os.name == "posix":
+            try:
+                dir_fd = os.open(path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def sanitize_execution_metadata(value: Any, *, _key: str = "") -> Any:
+    """Strip sensitive keys and redact secret values from persisted phase metadata."""
+    if isinstance(value, Mapping):
+        cleaned: dict[str, Any] = {}
+        for k, v in value.items():
+            ks = str(k)
+            low = ks.strip().lower()
+            if low in _SENSITIVE_META_KEYS:
+                continue
+            cleaned[ks] = sanitize_execution_metadata(v, _key=low)
+        return cleaned
+    if isinstance(value, (list, tuple)):
+        return [sanitize_execution_metadata(item, _key=_key) for item in value]
+    if isinstance(value, str):
+        masked = output_masks.mask(value)
+        return url_scope.redact_secret_values(masked)
+    return value
+
+
+def _compute_state_digest(state_dict: Mapping[str, Any]) -> str:
+    canonical = json.dumps(state_dict, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Strict JSON Serialization / Deserialization for ExecutionState
+# ---------------------------------------------------------------------------
+
+
+def _identity_to_dict(identity: pc.ExecutionIdentity) -> dict[str, Any]:
+    return {
+        "scan_id": identity.scan_id,
+        "run_id": identity.run_id,
+        "lineage_id": identity.lineage_id,
+        "owner_epoch": int(identity.owner_epoch),
+    }
+
+
+def _identity_from_dict(data: Any) -> pc.ExecutionIdentity:
+    if not isinstance(data, Mapping):
+        raise PhaseStorageError("identity must be an object")
+    epoch = data.get("owner_epoch")
+    if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 1:
+        raise PhaseStorageError("identity.owner_epoch must be a positive int")
+    return pc.ExecutionIdentity(
+        scan_id=_validate_safe_id(str(data.get("scan_id") or ""), "scan_id"),
+        run_id=_validate_safe_id(str(data.get("run_id") or ""), "run_id"),
+        lineage_id=_validate_safe_id(str(data.get("lineage_id") or ""), "lineage_id"),
+        owner_epoch=epoch,
+    )
+
+
+def _source_ref_to_dict_opt(ref: pc.SourceRef | None) -> dict[str, Any] | None:
+    if ref is None:
+        return None
+    return pc.source_ref_to_dict(ref)
+
+
+def _source_ref_from_dict_opt(data: Any) -> pc.SourceRef | None:
+    if data is None:
+        return None
+    if not isinstance(data, Mapping):
+        raise PhaseStorageError("source_ref must be an object")
+    rev = data.get("revision")
+    if isinstance(rev, bool) or not isinstance(rev, int) or rev < 1:
+        raise PhaseStorageError("source_ref.revision must be a positive int")
+    return pc.SourceRef(
+        scan_id=_validate_safe_id(str(data.get("scan_id") or ""), "source.scan_id"),
+        run_id=_validate_safe_id(str(data.get("run_id") or ""), "source.run_id"),
+        revision=rev,
+        phase_visit_id=_validate_safe_id(str(data.get("phase_visit_id") or ""), "source.phase_visit_id"),
+    )
+
+
+def _spec_to_dict(spec: pc.ExecutionSpec) -> dict[str, Any]:
+    return {
+        "schema_version": int(spec.schema_version),
+        "depth": spec.depth.value,
+        "start_phase": spec.start_phase.value,
+        "end_phase": spec.end_phase.value,
+        "boundaries": [{"after": b.after.value, "action": b.action.value} for b in spec.boundaries],
+        "plan_review_required": bool(spec.plan_review_required),
+    }
+
+
+def _spec_from_dict(data: Any) -> pc.ExecutionSpec:
+    if not isinstance(data, Mapping):
+        raise PhaseStorageError("spec must be an object")
+    raw_boundaries = data.get("boundaries")
+    if not isinstance(raw_boundaries, list):
+        raise PhaseStorageError("spec.boundaries must be a list")
+    boundaries = tuple(
+        pc.BoundaryRule(
+            after=pc.Phase(item["after"]),
+            action=pc.BoundaryAction(item["action"]),
+        )
+        for item in raw_boundaries
+        if isinstance(item, Mapping)
+    )
+    if len(boundaries) != len(raw_boundaries):
+        raise PhaseStorageError("spec.boundaries contains invalid entries")
+    return pc.ExecutionSpec(
+        schema_version=int(data["schema_version"]),
+        depth=pc.Depth(data["depth"]),
+        start_phase=pc.Phase(data["start_phase"]),
+        end_phase=pc.Phase(data["end_phase"]),
+        boundaries=boundaries,
+        plan_review_required=bool(data.get("plan_review_required", False)),
+    )
+
+
+def _visit_to_dict(visit: pc.PhaseVisit) -> dict[str, Any]:
+    return {
+        "visit_id": visit.visit_id,
+        "identity": _identity_to_dict(visit.identity),
+        "phase": visit.phase.value,
+        "entered_revision": int(visit.entered_revision),
+        "exited_revision": int(visit.exited_revision) if visit.exited_revision is not None else None,
+        "entered_snapshot": (
+            _source_ref_to_dict_opt(visit.entered_snapshot)
+            if isinstance(visit.entered_snapshot, pc.SourceRef)
+            else visit.entered_snapshot
+        ),
+        "exited_snapshot": (
+            _source_ref_to_dict_opt(visit.exited_snapshot)
+            if isinstance(visit.exited_snapshot, pc.SourceRef)
+            else visit.exited_snapshot
+        ),
+        "outcome": visit.outcome.value if visit.outcome is not None else None,
+        "reason_code": visit.reason_code,
+        "boundary_decision_ref": visit.boundary_decision_ref,
+        "consumed_artifact_refs": list(visit.consumed_artifact_refs),
+        "produced_artifact_refs": list(visit.produced_artifact_refs),
+    }
+
+
+def _visit_from_dict(data: Any) -> pc.PhaseVisit:
+    if not isinstance(data, Mapping):
+        raise PhaseStorageError("phase_visit must be an object")
+    raw_entered = data.get("entered_snapshot")
+    raw_exited = data.get("exited_snapshot")
+    return pc.PhaseVisit(
+        visit_id=_validate_safe_id(str(data["visit_id"]), "visit_id"),
+        identity=_identity_from_dict(data["identity"]),
+        phase=pc.Phase(data["phase"]),
+        entered_revision=int(data["entered_revision"]),
+        exited_revision=int(data["exited_revision"]) if data.get("exited_revision") is not None else None,
+        entered_snapshot=(
+            _source_ref_from_dict_opt(raw_entered)
+            if isinstance(raw_entered, Mapping)
+            else (str(raw_entered) if raw_entered is not None else None)
+        ),
+        exited_snapshot=(
+            _source_ref_from_dict_opt(raw_exited)
+            if isinstance(raw_exited, Mapping)
+            else (str(raw_exited) if raw_exited is not None else None)
+        ),
+        outcome=pc.PhaseVisitOutcome(data["outcome"]) if data.get("outcome") is not None else None,
+        reason_code=str(data["reason_code"]) if data.get("reason_code") is not None else None,
+        boundary_decision_ref=(
+            str(data["boundary_decision_ref"]) if data.get("boundary_decision_ref") is not None else None
+        ),
+        consumed_artifact_refs=tuple(str(x) for x in (data.get("consumed_artifact_refs") or ())),
+        produced_artifact_refs=tuple(str(x) for x in (data.get("produced_artifact_refs") or ())),
+    )
+
+
+def _transition_to_dict(tr: pc.Transition) -> dict[str, Any]:
+    return {
+        "transition_id": tr.transition_id,
+        "identity": _identity_to_dict(tr.identity),
+        "committed_revision": int(tr.committed_revision),
+        "from_visit_id": tr.from_visit_id,
+        "to_visit_id": tr.to_visit_id,
+        "outcome": tr.outcome.value,
+        "reason_code": tr.reason_code,
+        "boundary_decision_ref": tr.boundary_decision_ref,
+        "artifact_refs": list(tr.artifact_refs),
+    }
+
+
+def _transition_from_dict(data: Any) -> pc.Transition:
+    if not isinstance(data, Mapping):
+        raise PhaseStorageError("transition must be an object")
+    return pc.Transition(
+        transition_id=_validate_safe_id(str(data["transition_id"]), "transition_id"),
+        identity=_identity_from_dict(data["identity"]),
+        committed_revision=int(data["committed_revision"]),
+        from_visit_id=str(data["from_visit_id"]) if data.get("from_visit_id") is not None else None,
+        to_visit_id=str(data["to_visit_id"]) if data.get("to_visit_id") is not None else None,
+        outcome=pc.TransitionOutcome(data["outcome"]),
+        reason_code=str(data["reason_code"]),
+        boundary_decision_ref=(
+            str(data["boundary_decision_ref"]) if data.get("boundary_decision_ref") is not None else None
+        ),
+        artifact_refs=tuple(str(x) for x in (data.get("artifact_refs") or ())),
+    )
+
+
+def _work_ref_to_dict(work: pc.WorkRef) -> dict[str, Any]:
+    return {
+        "logical_id": work.logical_id,
+        "adapter": work.adapter.value,
+        "phase_visit_id": work.phase_visit_id,
+        "actor": work.actor.value,
+        "strategy_id": work.strategy_id,
+        "dependency_refs": list(work.dependency_refs),
+        "attempt_refs": list(work.attempt_refs),
+        "state": work.state.value,
+        "reason_code": work.reason_code,
+    }
+
+
+def _work_ref_from_dict(data: Any) -> pc.WorkRef:
+    if not isinstance(data, Mapping):
+        raise PhaseStorageError("work_ref must be an object")
+    return pc.WorkRef(
+        logical_id=str(data["logical_id"]),
+        adapter=pc.Mode(data["adapter"]),
+        phase_visit_id=str(data["phase_visit_id"]),
+        actor=pc.Actor(data["actor"]),
+        strategy_id=str(data["strategy_id"]),
+        dependency_refs=tuple(str(x) for x in (data.get("dependency_refs") or ())),
+        attempt_refs=tuple(str(x) for x in (data.get("attempt_refs") or ())),
+        state=pc.WorkState(data["state"]),
+        reason_code=str(data["reason_code"]) if data.get("reason_code") is not None else None,
+    )
+
+
+def _artifact_ref_to_dict(art: pc.ArtifactRef) -> dict[str, Any]:
+    return {
+        "artifact_id": art.artifact_id,
+        "kind": art.kind.value,
+        "producer": _identity_to_dict(art.producer),
+        "phase_visit_id": art.phase_visit_id,
+        "plan_revision": int(art.plan_revision),
+        "policy_revision": art.policy_revision,
+        "auth_context_id": art.auth_context_id,
+        "evidence_cursor": art.evidence_cursor,
+        "validity": art.validity.value,
+    }
+
+
+def _artifact_ref_from_dict(data: Any) -> pc.ArtifactRef:
+    if not isinstance(data, Mapping):
+        raise PhaseStorageError("artifact_ref must be an object")
+    return pc.ArtifactRef(
+        artifact_id=str(data["artifact_id"]),
+        kind=pc.ArtifactKind(data["kind"]),
+        producer=_identity_from_dict(data["producer"]),
+        phase_visit_id=str(data["phase_visit_id"]),
+        plan_revision=int(data["plan_revision"]),
+        policy_revision=str(data["policy_revision"]),
+        auth_context_id=str(data["auth_context_id"]) if data.get("auth_context_id") is not None else None,
+        evidence_cursor=str(data["evidence_cursor"]) if data.get("evidence_cursor") is not None else None,
+        validity=pc.ArtifactValidity(data["validity"]),
+    )
+
+
+def _budget_to_dict(budget: pc.BudgetSnapshot) -> dict[str, Any]:
+    return {
+        "limits": {str(k): v for k, v in budget.limits.items()},
+        "used": {str(k): v for k, v in budget.used.items()},
+        "reserved": {str(k): v for k, v in budget.reserved.items()},
+        "exhausted_dimensions": list(budget.exhausted_dimensions),
+        "as_of_revision": int(budget.as_of_revision),
+    }
+
+
+def _budget_from_dict(data: Any) -> pc.BudgetSnapshot:
+    if not isinstance(data, Mapping):
+        raise PhaseStorageError("budget_ref must be an object")
+    return pc.BudgetSnapshot(
+        limits=MappingProxyType(dict(data.get("limits") or {})),
+        used=MappingProxyType(dict(data.get("used") or {})),
+        reserved=MappingProxyType(dict(data.get("reserved") or {})),
+        exhausted_dimensions=tuple(str(x) for x in (data.get("exhausted_dimensions") or ())),
+        as_of_revision=int(data["as_of_revision"]),
+    )
+
+
+def _coverage_to_dict(cov: pc.CoverageView) -> dict[str, Any]:
+    rc = cov.required_counts
+    return {
+        "plan_revision": int(cov.plan_revision),
+        "as_of_revision": int(cov.as_of_revision),
+        "requested_depth": cov.requested_depth.value,
+        "known_required_count": cov.known_required_count,
+        "required_counts": {
+            "complete": int(rc.complete),
+            "running": int(rc.running),
+            "waiting": int(rc.waiting),
+            "failed": int(rc.failed),
+            "blocked": int(rc.blocked),
+            "unknown": int(rc.unknown),
+            "unexecuted": int(rc.unexecuted),
+        },
+        "optional_count": int(cov.optional_count),
+        "not_applicable_count": int(cov.not_applicable_count),
+        "frontier": cov.frontier.value,
+        "fulfillment": cov.fulfillment.value,
+        "full_fulfillment": bool(cov.full_fulfillment),
+        "known_plan_fraction": cov.known_plan_fraction,
+        "gap_refs": list(cov.gap_refs),
+        "current_work_refs": list(cov.current_work_refs),
+        "next_work_refs": list(cov.next_work_refs),
+    }
+
+
+def _coverage_from_dict(data: Any) -> pc.CoverageView:
+    if not isinstance(data, Mapping):
+        raise PhaseStorageError("coverage must be an object")
+    rc_raw = data.get("required_counts")
+    if not isinstance(rc_raw, Mapping):
+        raise PhaseStorageError("coverage.required_counts must be an object")
+    return pc.CoverageView(
+        plan_revision=int(data["plan_revision"]),
+        as_of_revision=int(data["as_of_revision"]),
+        requested_depth=pc.Depth(data["requested_depth"]),
+        known_required_count=data.get("known_required_count"),
+        required_counts=pc.CoverageCounts(
+            complete=int(rc_raw["complete"]),
+            running=int(rc_raw["running"]),
+            waiting=int(rc_raw["waiting"]),
+            failed=int(rc_raw["failed"]),
+            blocked=int(rc_raw["blocked"]),
+            unknown=int(rc_raw["unknown"]),
+            unexecuted=int(rc_raw["unexecuted"]),
+        ),
+        optional_count=int(data["optional_count"]),
+        not_applicable_count=int(data["not_applicable_count"]),
+        frontier=pc.FrontierState(data["frontier"]),
+        fulfillment=pc.CoverageFulfillment(data["fulfillment"]),
+        full_fulfillment=bool(data["full_fulfillment"]),
+        known_plan_fraction=data.get("known_plan_fraction"),
+        gap_refs=tuple(str(x) for x in (data.get("gap_refs") or ())),
+        current_work_refs=tuple(str(x) for x in (data.get("current_work_refs") or ())),
+        next_work_refs=tuple(str(x) for x in (data.get("next_work_refs") or ())),
+    )
+
+
+def _receipt_to_dict(receipt: pc.CommandReceipt) -> dict[str, Any]:
+    return {
+        "command_id": receipt.command_id,
+        "identity": _identity_to_dict(receipt.identity),
+        "admitted_revision": int(receipt.admitted_revision),
+        "applied_revision": int(receipt.applied_revision) if receipt.applied_revision is not None else None,
+        "state": receipt.state.value,
+        "reason_code": receipt.reason_code,
+        "request_fingerprint": receipt.request_fingerprint,
+        "destination_scan_id": receipt.destination_scan_id,
+        "destination_run_id": receipt.destination_run_id,
+    }
+
+
+def _receipt_from_dict(data: Any) -> pc.CommandReceipt:
+    if not isinstance(data, Mapping):
+        raise PhaseStorageError("receipt must be an object")
+    return pc.CommandReceipt(
+        command_id=str(data["command_id"]),
+        identity=_identity_from_dict(data["identity"]),
+        admitted_revision=int(data["admitted_revision"]),
+        applied_revision=int(data["applied_revision"]) if data.get("applied_revision") is not None else None,
+        state=pc.ReceiptState(data["state"]),
+        reason_code=str(data["reason_code"]),
+        request_fingerprint=str(data.get("request_fingerprint") or ""),
+        destination_scan_id=(
+            str(data["destination_scan_id"]) if data.get("destination_scan_id") is not None else None
+        ),
+        destination_run_id=(
+            str(data["destination_run_id"]) if data.get("destination_run_id") is not None else None
+        ),
+    )
+
+
+def _control_intent_to_dict(ci: pc.ControlIntent | None) -> dict[str, Any] | None:
+    if ci is None:
+        return None
+    return {
+        "kind": ci.kind.value,
+        "requested_revision": int(ci.requested_revision),
+        "boundary": ci.boundary,
+        "command_id": ci.command_id,
+    }
+
+
+def _control_intent_from_dict(data: Any) -> pc.ControlIntent | None:
+    if data is None:
+        return None
+    if not isinstance(data, Mapping):
+        raise PhaseStorageError("control_intent must be an object")
+    return pc.ControlIntent(
+        kind=pc.ControlCommandKind(data["kind"]),
+        requested_revision=int(data["requested_revision"]),
+        boundary=str(data["boundary"]),
+        command_id=str(data["command_id"]),
+    )
+
+
+def _bpu_to_dict(bpu: pc.BoundaryPlanDirective | None) -> dict[str, Any] | None:
+    if bpu is None:
+        return None
+    return {
+        "command_id": bpu.command_id,
+        "phase_visit_id": bpu.phase_visit_id,
+        "kind": bpu.kind.value,
+        "boundary_action": bpu.boundary_action.value,
+        "plan_revision": int(bpu.plan_revision),
+        "ui_notice": bpu.ui_notice,
+    }
+
+
+def _bpu_from_dict(data: Any) -> pc.BoundaryPlanDirective | None:
+    if data is None:
+        return None
+    if not isinstance(data, Mapping):
+        raise PhaseStorageError("boundary_plan_update must be an object")
+    return pc.BoundaryPlanDirective(
+        command_id=str(data["command_id"]),
+        phase_visit_id=str(data["phase_visit_id"]),
+        kind=pc.BoundaryPlanUpdateKind(data["kind"]),
+        boundary_action=pc.BoundaryAction(data["boundary_action"]),
+        plan_revision=int(data["plan_revision"]),
+        ui_notice=str(data.get("ui_notice") or ""),
+    )
+
+
+def _confirmation_to_dict(conf: pc.ConfirmationRecord | None) -> dict[str, Any] | None:
+    if conf is None:
+        return None
+    return {
+        "confirmation_id": conf.confirmation_id,
+        "identity": _identity_to_dict(conf.identity),
+        "phase_visit_id": conf.phase_visit_id,
+        "from_phase": conf.from_phase.value,
+        "to_phase": conf.to_phase.value,
+        "plan_revision": int(conf.plan_revision),
+        "policy_revision": conf.policy_revision,
+        "auth_context_id": conf.auth_context_id,
+        "scope_revision": conf.scope_revision,
+        "permitted_work_refs": list(conf.permitted_work_refs),
+        "budget_revision": str(conf.budget_revision),
+        "created_at_utc": float(conf.created_at_utc),
+        "expires_at_utc": float(conf.expires_at_utc),
+        "monotonic_deadline": float(conf.monotonic_deadline) if conf.monotonic_deadline is not None else None,
+        "decision": conf.decision.value,
+        "decided_by": conf.decided_by,
+        "decision_revision": int(conf.decision_revision) if conf.decision_revision is not None else None,
+    }
+
+
+def _confirmation_from_dict(data: Any) -> pc.ConfirmationRecord | None:
+    if data is None:
+        return None
+    if not isinstance(data, Mapping):
+        raise PhaseStorageError("pending_confirmation must be an object")
+    return pc.ConfirmationRecord(
+        confirmation_id=str(data["confirmation_id"]),
+        identity=_identity_from_dict(data["identity"]),
+        phase_visit_id=str(data["phase_visit_id"]),
+        from_phase=pc.Phase(data["from_phase"]),
+        to_phase=pc.Phase(data["to_phase"]),
+        plan_revision=int(data["plan_revision"]),
+        policy_revision=str(data["policy_revision"]),
+        auth_context_id=str(data["auth_context_id"]) if data.get("auth_context_id") is not None else None,
+        scope_revision=str(data["scope_revision"]),
+        permitted_work_refs=tuple(str(x) for x in (data.get("permitted_work_refs") or ())),
+        budget_revision=str(data["budget_revision"]),
+        created_at_utc=float(data["created_at_utc"]),
+        expires_at_utc=float(data["expires_at_utc"]),
+        monotonic_deadline=float(data["monotonic_deadline"]) if data.get("monotonic_deadline") is not None else None,
+        decision=pc.ConfirmationDecision(data["decision"]),
+        decided_by=str(data["decided_by"]) if data.get("decided_by") is not None else None,
+        decision_revision=int(data["decision_revision"]) if data.get("decision_revision") is not None else None,
+    )
+
+
+def _resume_cursor_to_dict(cur: pc.ResumeCursor | None) -> dict[str, Any] | None:
+    if cur is None:
+        return None
+    return {
+        "phase": cur.phase.value,
+        "phase_visit_id": cur.phase_visit_id,
+        "pending_work_ref_ids": list(cur.pending_work_ref_ids),
+    }
+
+
+def _resume_cursor_from_dict(data: Any) -> pc.ResumeCursor | None:
+    if data is None:
+        return None
+    if not isinstance(data, Mapping):
+        raise PhaseStorageError("resume_cursor must be an object")
+    return pc.ResumeCursor(
+        phase=pc.Phase(data["phase"]),
+        phase_visit_id=str(data["phase_visit_id"]),
+        pending_work_ref_ids=tuple(str(x) for x in (data.get("pending_work_ref_ids") or ())),
+    )
+
+
+def execution_state_to_dict(state: pc.ExecutionState) -> dict[str, Any]:
+    """Serialize an immutable ExecutionState into a sanitized JSON-compatible dict."""
+    raw = {
+        "schema_version": int(state.schema_version),
+        "identity": _identity_to_dict(state.identity),
+        "revision": int(state.revision),
+        "plan_revision": int(state.plan_revision),
+        "spec": _spec_to_dict(state.spec),
+        "source": _source_ref_to_dict_opt(state.source),
+        "inherited_head": _source_ref_to_dict_opt(state.inherited_head),
+        "previous_commit": _source_ref_to_dict_opt(state.previous_commit),
+        "phase": state.phase.value,
+        "phase_visit_id": state.phase_visit_id,
+        "phase_visits": [_visit_to_dict(v) for v in state.phase_visits],
+        "phase_transitions": [_transition_to_dict(t) for t in state.phase_transitions],
+        "phase_history_provenance": state.phase_history_provenance.value,
+        "status": state.status.value,
+        "reason_code": state.reason_code,
+        "resume_cursor": _resume_cursor_to_dict(state.resume_cursor),
+        "admission_closed": bool(state.admission_closed),
+        "control_intent": _control_intent_to_dict(state.control_intent),
+        "boundary_plan_update": _bpu_to_dict(state.boundary_plan_update),
+        "pending_confirmation": _confirmation_to_dict(state.pending_confirmation),
+        "work_refs": [_work_ref_to_dict(w) for w in state.work_refs],
+        "artifact_refs": [_artifact_ref_to_dict(a) for a in state.artifact_refs],
+        "budget_ref": _budget_to_dict(state.budget_ref),
+        "coverage": _coverage_to_dict(state.coverage),
+        "receipts": {
+            str(cid): _receipt_to_dict(rec)
+            for cid, rec in sorted(state.receipts.items(), key=lambda kv: str(kv[0]))
+        },
+    }
+    return sanitize_execution_metadata(raw)
+
+
+def execution_state_from_dict(data: Mapping[str, Any]) -> pc.ExecutionState:
+    """Strictly deserialize ExecutionState; fail closed with PhaseStorageError on corruption."""
+    if not isinstance(data, Mapping):
+        raise PhaseStorageError("execution state must be a mapping")
+    try:
+        raw_receipts = data.get("receipts") or {}
+        if not isinstance(raw_receipts, Mapping):
+            raise PhaseStorageError("receipts must be a mapping")
+        receipts = MappingProxyType({
+            str(cid): _receipt_from_dict(rec)
+            for cid, rec in raw_receipts.items()
+        })
+        state = pc.ExecutionState(
+            schema_version=int(data["schema_version"]),
+            identity=_identity_from_dict(data["identity"]),
+            revision=int(data["revision"]),
+            plan_revision=int(data["plan_revision"]),
+            spec=_spec_from_dict(data["spec"]),
+            source=_source_ref_from_dict_opt(data.get("source")),
+            inherited_head=_source_ref_from_dict_opt(data.get("inherited_head")),
+            previous_commit=_source_ref_from_dict_opt(data.get("previous_commit")),
+            phase=pc.Phase(data["phase"]),
+            phase_visit_id=_validate_safe_id(str(data["phase_visit_id"]), "phase_visit_id"),
+            phase_visits=tuple(_visit_from_dict(v) for v in (data.get("phase_visits") or ())),
+            phase_transitions=tuple(_transition_from_dict(t) for t in (data.get("phase_transitions") or ())),
+            phase_history_provenance=pc.HistoryProvenance(data["phase_history_provenance"]),
+            status=pc.Status(data["status"]),
+            reason_code=str(data["reason_code"]) if data.get("reason_code") is not None else None,
+            resume_cursor=_resume_cursor_from_dict(data.get("resume_cursor")),
+            admission_closed=bool(data["admission_closed"]),
+            control_intent=_control_intent_from_dict(data.get("control_intent")),
+            boundary_plan_update=_bpu_from_dict(data.get("boundary_plan_update")),
+            pending_confirmation=_confirmation_from_dict(data.get("pending_confirmation")),
+            work_refs=tuple(_work_ref_from_dict(w) for w in (data.get("work_refs") or ())),
+            artifact_refs=tuple(_artifact_ref_from_dict(a) for a in (data.get("artifact_refs") or ())),
+            budget_ref=_budget_from_dict(data["budget_ref"]),
+            coverage=_coverage_from_dict(data["coverage"]),
+            receipts=receipts,
+        )
+    except PhaseStorageError:
+        raise
+    except (KeyError, TypeError, ValueError) as exc:
+        raise PhaseStorageError(f"corrupt execution state: {exc}") from exc
+    return state
+
+
+# ---------------------------------------------------------------------------
+# Lineage Control Lock, Head Pointer, and Crash Reconciliation
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ReconciledLineageHead:
+    lineage_id: str
+    reconciled: bool
+    pointer: dict[str, Any] | None = None
+    head_state: pc.ExecutionState | None = None
+    head_checkpoint: cp.CheckpointState | None = None
+    head_scan_dir: Path | None = None
+    ancestor_chain: tuple[pc.SourceRef, ...] = ()
+    receipt_index: Mapping[str, pc.CommandReceipt] = MappingProxyType({})
+    unreconciled_reason: str | None = None
+    conflicting_heads: tuple[pc.SourceRef, ...] = ()
+
+
+def _lineage_control_dir(output_base: Path) -> Path:
+    return _ensure_confined_dir(Path(output_base), LINEAGE_CONTROL_DIRNAME)
+
+
+def _lineage_lock_path(output_base: Path, lineage_id: str) -> Path:
+    safe_id = _validate_safe_id(lineage_id, "lineage_id")
+    return _lineage_control_dir(output_base) / f"{safe_id}.lock"
+
+
+def _lineage_writer_lock_path(output_base: Path, lineage_id: str) -> Path:
+    safe_id = _validate_safe_id(lineage_id, "lineage_id")
+    return _lineage_control_dir(output_base) / f"{safe_id}.writer.lock"
+
+
+def _lineage_head_path(output_base: Path, lineage_id: str) -> Path:
+    safe_id = _validate_safe_id(lineage_id, "lineage_id")
+    return _lineage_control_dir(output_base) / f"{safe_id}.head.json"
+
+
+@contextlib.contextmanager
+def _lineage_commit_lock(output_base: Path, lineage_id: str):
+    """Acquire both in-process RLock and POSIX OS-level flock for a lineage."""
+    lock_path = _lineage_lock_path(output_base, lineage_id)
+    _ensure_not_symlink(lock_path)
+    tlock = _process_lock_for(lock_path)
+    with tlock:
+        flags = os.O_RDWR | os.O_CREAT
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(lock_path, flags, 0o600)
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            if fcntl is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+
+class _ActiveWriterLease:
+    """Process-scoped OS flock marking an active lineage writer."""
+
+    _local_leases_guard = threading.Lock()
+    _local_leases: dict[str, int] = {}
+
+    def __init__(self, output_base: Path, lineage_id: str, owner_epoch: int) -> None:
+        self.path = _lineage_writer_lock_path(output_base, lineage_id)
+        self.lineage_id = lineage_id
+        self.owner_epoch = owner_epoch
+        self._fd: int | None = None
+
+    @property
+    def _key(self) -> str:
+        return str(self.path.resolve())
+
+    def acquire(self) -> bool:
+        _ensure_not_symlink(self.path)
+        with self._local_leases_guard:
+            if self._key in self._local_leases:
+                return False
+            flags = os.O_RDWR | os.O_CREAT
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(self.path, flags, 0o600)
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                os.close(fd)
+                if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                    return False
+                raise
+            self._fd = fd
+            self._local_leases[self._key] = self.owner_epoch
+            return True
+
+    def release(self) -> None:
+        with self._local_leases_guard:
+            if self._fd is None:
+                return
+            fd = self._fd
+            self._fd = None
+            if self._local_leases.get(self._key) == self.owner_epoch:
+                self._local_leases.pop(self._key, None)
+            if fcntl is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    @classmethod
+    def is_locked_elsewhere(cls, output_base: Path, lineage_id: str, *, allow_epoch: int | None = None) -> bool:
+        path = _lineage_writer_lock_path(output_base, lineage_id)
+        if not path.exists():
+            return False
+        _ensure_not_symlink(path)
+        key = str(path.resolve())
+        with cls._local_leases_guard:
+            holder = cls._local_leases.get(key)
+            if holder is not None:
+                return allow_epoch is None or holder != allow_epoch
+        if fcntl is None:
+            return False
+        flags = os.O_RDWR
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError:
+            return False
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                    return True
+                raise
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        finally:
+            os.close(fd)
+
+
+def _state_source_ref(state: pc.ExecutionState) -> pc.SourceRef:
+    return pc.SourceRef(
+        scan_id=state.identity.scan_id,
+        run_id=state.identity.run_id,
+        revision=state.revision,
+        phase_visit_id=state.phase_visit_id,
+    )
+
+
+def _build_head_pointer_payload(
+    *,
+    state: pc.ExecutionState,
+    state_dict: Mapping[str, Any],
+    output_base: Path,
+    scan_dir: Path,
+    receipt_index: Mapping[str, pc.CommandReceipt],
+) -> dict[str, Any]:
+    relpath = str(scan_dir.resolve().relative_to(Path(output_base).resolve()).as_posix())
+    merged_receipts: dict[str, dict[str, Any]] = {
+        str(cid): _receipt_to_dict(rec) for cid, rec in receipt_index.items()
+    }
+    for cid, rec in state.receipts.items():
+        merged_receipts[str(cid)] = _receipt_to_dict(rec)
+    payload = {
+        "schema_version": HEAD_POINTER_SCHEMA_VERSION,
+        "lineage_id": state.identity.lineage_id,
+        "scan_id": state.identity.scan_id,
+        "run_id": state.identity.run_id,
+        "owner_epoch": int(state.identity.owner_epoch),
+        "revision": int(state.revision),
+        "phase_visit_id": state.phase_visit_id,
+        "status": state.status.value,
+        "digest": _compute_state_digest(state_dict),
+        "checkpoint_relpath": relpath,
+        "history_provenance": state.phase_history_provenance.value,
+        "updated_at_utc": _utc_now_iso(),
+        "receipt_index": merged_receipts,
+    }
+    return sanitize_execution_metadata(payload)
+
+
+def _load_checkpoint_execution(scan_dir: Path) -> tuple[cp.CheckpointState | None, pc.ExecutionState | None, dict[str, Any] | None, str | None]:
+    """Load canonical checkpoint.json and its execution state strictly."""
+    cpath = cp.checkpoint_path(scan_dir)
+    if not cpath.is_file():
+        return None, None, None, "checkpoint_missing"
+    try:
+        _ensure_not_symlink(cpath)
+        raw = json.loads(cpath.read_text(encoding="utf-8"))
+    except (OSError, ValueError, PhaseStorageError) as exc:
+        return None, None, None, f"checkpoint_unreadable:{type(exc).__name__}"
+    if not isinstance(raw, dict):
+        return None, None, None, "checkpoint_not_object"
+    try:
+        cstate = cp.CheckpointState.from_dict(raw)
+    except Exception as exc:
+        return None, None, None, f"checkpoint_invalid:{type(exc).__name__}"
+    raw_exec = raw.get("execution")
+    if raw_exec is None:
+        return cstate, None, None, None
+    if not isinstance(raw_exec, dict):
+        return cstate, None, None, "execution_not_object"
+    try:
+        exec_state = execution_state_from_dict(raw_exec)
+    except PhaseStorageError as exc:
+        return cstate, None, None, f"execution_invalid:{exc}"
+    return cstate, exec_state, raw_exec, None
+
+
+def _scan_lineage_snapshots(
+    output_base: Path,
+    lineage_id: str,
+) -> list[tuple[Path, cp.CheckpointState, pc.ExecutionState, dict[str, Any]]]:
+    """Find all valid committed checkpoint snapshots belonging to lineage_id under output_base."""
+    found: list[tuple[Path, cp.CheckpointState, pc.ExecutionState, dict[str, Any]]] = []
+    base = Path(output_base)
+    if not base.is_dir():
+        return found
+    for child in sorted(base.iterdir(), key=lambda p: p.name):
+        if child.name == LINEAGE_CONTROL_DIRNAME or child.name.startswith("."):
+            continue
+        try:
+            _ensure_not_symlink(child)
+        except PhaseStorageError:
+            continue
+        if not child.is_dir():
+            continue
+        cstate, estate, raw_exec, err = _load_checkpoint_execution(child)
+        if err is not None or cstate is None or estate is None or raw_exec is None:
+            continue
+        if estate.identity.lineage_id == lineage_id:
+            found.append((child, cstate, estate, raw_exec))
+    return found
+
+
+def reconcile_lineage_head(output_base: str | Path, lineage_id: str) -> ReconciledLineageHead:
+    """Reconcile the committed lineage head pointer against canonical checkpoint snapshots.
+
+    Recovers deterministically when a crash occurred after committing a new checkpoint
+    snapshot and before updating `.head.json`. Fails closed when head pointer or
+    snapshot digest is corrupt, head snapshot is missing, or competing successors exist.
+    """
+    base = Path(output_base)
+    safe_lineage = _validate_safe_id(lineage_id, "lineage_id")
+    head_path = _lineage_head_path(base, safe_lineage)
+
+    if not head_path.is_file():
+        # Fresh lineage with no head yet; check if an orphan committed snapshot exists.
+        snapshots = _scan_lineage_snapshots(base, safe_lineage)
+        if not snapshots:
+            return ReconciledLineageHead(lineage_id=safe_lineage, reconciled=True)
+        roots = [item for item in snapshots if item[2].previous_commit is None]
+        if len(roots) != 1:
+            return ReconciledLineageHead(
+                lineage_id=safe_lineage,
+                reconciled=False,
+                unreconciled_reason="conflicting_successors" if len(roots) > 1 else "head_pointer_missing",
+                conflicting_heads=tuple(_state_source_ref(item[2]) for item in roots),
+            )
+        cur_dir, cur_cp, cur_state, cur_raw = roots[0]
+        receipt_index: dict[str, pc.CommandReceipt] = dict(cur_state.receipts)
+        cur_pointer = _build_head_pointer_payload(
+            state=cur_state,
+            state_dict=cur_raw,
+            output_base=base,
+            scan_dir=cur_dir,
+            receipt_index=receipt_index,
+        )
+        _atomic_write_json_0600(head_path, cur_pointer)
+    else:
+        try:
+            _ensure_not_symlink(head_path)
+            raw_ptr = json.loads(head_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, PhaseStorageError):
+            return ReconciledLineageHead(
+                lineage_id=safe_lineage,
+                reconciled=False,
+                unreconciled_reason="corrupt_head_pointer",
+            )
+        if (
+            not isinstance(raw_ptr, dict)
+            or raw_ptr.get("schema_version") != HEAD_POINTER_SCHEMA_VERSION
+            or raw_ptr.get("lineage_id") != safe_lineage
+        ):
+            return ReconciledLineageHead(
+                lineage_id=safe_lineage,
+                reconciled=False,
+                unreconciled_reason="corrupt_head_pointer",
+            )
+        rel = raw_ptr.get("checkpoint_relpath")
+        if not isinstance(rel, str) or not rel or ".." in rel or rel.startswith("/"):
+            return ReconciledLineageHead(
+                lineage_id=safe_lineage,
+                reconciled=False,
+                unreconciled_reason="corrupt_head_pointer",
+            )
+        cur_dir = (base / rel).resolve()
+        try:
+            cur_dir.relative_to(base.resolve())
+        except ValueError:
+            return ReconciledLineageHead(
+                lineage_id=safe_lineage,
+                reconciled=False,
+                unreconciled_reason="corrupt_head_pointer",
+            )
+        cur_cp, cur_state, cur_raw, err = _load_checkpoint_execution(cur_dir)
+        if err is not None or cur_cp is None or cur_state is None or cur_raw is None:
+            return ReconciledLineageHead(
+                lineage_id=safe_lineage,
+                reconciled=False,
+                unreconciled_reason="head_snapshot_missing" if err == "checkpoint_missing" else "head_snapshot_corrupt",
+            )
+        ptr_rev = raw_ptr.get("revision")
+        ptr_scan = raw_ptr.get("scan_id")
+        ptr_run = raw_ptr.get("run_id")
+        ptr_digest = raw_ptr.get("digest")
+        actual_digest = _compute_state_digest(cur_raw)
+        if (
+            cur_state.identity.lineage_id != safe_lineage
+            or cur_state.identity.scan_id != ptr_scan
+            or cur_state.identity.run_id != ptr_run
+        ):
+            return ReconciledLineageHead(
+                lineage_id=safe_lineage,
+                reconciled=False,
+                unreconciled_reason="head_identity_mismatch",
+            )
+        # Crash recovery case 1: same scan/run committed a higher revision before pointer updated.
+        same_run_advanced = (
+            isinstance(ptr_rev, int)
+            and not isinstance(ptr_rev, bool)
+            and cur_state.revision > ptr_rev
+        )
+        if not same_run_advanced:
+            if cur_state.revision != ptr_rev or actual_digest != ptr_digest:
+                return ReconciledLineageHead(
+                    lineage_id=safe_lineage,
+                    reconciled=False,
+                    unreconciled_reason="head_digest_mismatch",
+                )
+        receipt_index = {}
+        raw_ridx = raw_ptr.get("receipt_index") or {}
+        if isinstance(raw_ridx, Mapping):
+            for cid, rdata in raw_ridx.items():
+                try:
+                    receipt_index[str(cid)] = _receipt_from_dict(rdata)
+                except PhaseStorageError:
+                    return ReconciledLineageHead(
+                        lineage_id=safe_lineage,
+                        reconciled=False,
+                        unreconciled_reason="corrupt_head_pointer",
+                    )
+        for cid, rec in cur_state.receipts.items():
+            receipt_index[str(cid)] = rec
+        cur_pointer = dict(raw_ptr)
+        if same_run_advanced:
+            cur_pointer = _build_head_pointer_payload(
+                state=cur_state,
+                state_dict=cur_raw,
+                output_base=base,
+                scan_dir=cur_dir,
+                receipt_index=receipt_index,
+            )
+            _atomic_write_json_0600(head_path, cur_pointer)
+
+    # Crash recovery case 2: follow uniquely linked continuation successors (previous_commit -> head).
+    snapshots = _scan_lineage_snapshots(base, safe_lineage)
+    by_scan_run: dict[tuple[str, str], tuple[Path, cp.CheckpointState, pc.ExecutionState, dict[str, Any]]] = {
+        (item[2].identity.scan_id, item[2].identity.run_id): item
+        for item in snapshots
+    }
+
+    visited_keys: set[tuple[str, str, int]] = set()
+    advanced = False
+    while True:
+        cur_ref = _state_source_ref(cur_state)
+        key = (cur_ref.scan_id, cur_ref.run_id, cur_ref.revision)
+        if key in visited_keys:
+            return ReconciledLineageHead(
+                lineage_id=safe_lineage,
+                reconciled=False,
+                unreconciled_reason="lineage_cycle_detected",
+            )
+        visited_keys.add(key)
+        successors = [
+            item for item in snapshots
+            if item[2].previous_commit is not None
+            and item[2].previous_commit.scan_id == cur_ref.scan_id
+            and item[2].previous_commit.run_id == cur_ref.run_id
+            and item[2].previous_commit.revision == cur_ref.revision
+            and (item[2].identity.scan_id, item[2].identity.run_id) != (cur_ref.scan_id, cur_ref.run_id)
+        ]
+        if not successors:
+            break
+        if len(successors) > 1:
+            return ReconciledLineageHead(
+                lineage_id=safe_lineage,
+                reconciled=False,
+                unreconciled_reason="conflicting_successors",
+                conflicting_heads=tuple(_state_source_ref(item[2]) for item in successors),
+            )
+        cur_dir, cur_cp, cur_state, cur_raw = successors[0]
+        for cid, rec in cur_state.receipts.items():
+            receipt_index[str(cid)] = rec
+        advanced = True
+
+    if advanced:
+        cur_pointer = _build_head_pointer_payload(
+            state=cur_state,
+            state_dict=cur_raw,
+            output_base=base,
+            scan_dir=cur_dir,
+            receipt_index=receipt_index,
+        )
+        _atomic_write_json_0600(head_path, cur_pointer)
+
+    # Reconstruct ancestor chain from current head backwards through previous_commit.
+    ancestors: list[pc.SourceRef] = []
+    seen_anc: set[tuple[str, str, int]] = set()
+    walk_state: pc.ExecutionState | None = cur_state
+    while walk_state is not None:
+        ref = _state_source_ref(walk_state)
+        ref_key = (ref.scan_id, ref.run_id, ref.revision)
+        if ref_key in seen_anc:
+            break
+        seen_anc.add(ref_key)
+        ancestors.append(ref)
+        prev = walk_state.previous_commit
+        if prev is None:
+            break
+        prev_key = (prev.scan_id, prev.run_id, prev.revision)
+        if prev_key not in seen_anc:
+            ancestors.append(prev)
+            seen_anc.add(prev_key)
+        prev_item = by_scan_run.get((prev.scan_id, prev.run_id))
+        walk_state = prev_item[2] if prev_item is not None else None
+
+    return ReconciledLineageHead(
+        lineage_id=safe_lineage,
+        reconciled=True,
+        pointer=cur_pointer,
+        head_state=cur_state,
+        head_checkpoint=cur_cp,
+        head_scan_dir=cur_dir,
+        ancestor_chain=tuple(reversed(ancestors)),
+        receipt_index=MappingProxyType(dict(receipt_index)),
+    )
+
+
+def write_legacy_agent_state_pointer(
+    scan_dir: str | Path,
+    *,
+    identity: pc.ExecutionIdentity,
+    revision: int,
+) -> Path:
+    """Write a fail-closed compatibility marker to agent_state.json.
+
+    Legacy `AgentRunState.from_dict` enforces `schema_version == 1`, so writing
+    `schema_version == 2` guarantees legacy Agent resume cannot silently load or
+    diverge from canonical `checkpoint.json` (`adapter_state.agent`).
+    """
+    path = Path(scan_dir) / "agent_state.json"
+    marker = sanitize_execution_metadata({
+        "schema_version": LEGACY_AGENT_POINTER_SCHEMA_VERSION,
+        "delegated_to": cp.CHECKPOINT_FILENAME,
+        "canonical_authority": "vulix.checkpoint",
+        "scan_id": identity.scan_id,
+        "run_id": identity.run_id,
+        "lineage_id": identity.lineage_id,
+        "revision": int(revision),
+        "note": "Canonical state is stored in checkpoint.json under execution and adapter_state.agent.",
+    })
+    _atomic_write_json_0600(path, marker)
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Single Canonical Run Owner (PhaseRunOwner)
+# ---------------------------------------------------------------------------
+
+
+def _default_budget_snapshot(
+    *,
+    limits: Mapping[str, int | float] | None = None,
+    used: Mapping[str, int | float] | None = None,
+    reserved: Mapping[str, int | float] | None = None,
+    revision: int = 1,
+) -> pc.BudgetSnapshot:
+    lim = dict(limits or {"target_requests": 1000, "active_seconds": 3600, "work_steps": 1000})
+    usd = {k: 0 for k in lim}
+    if used:
+        usd.update(dict(used))
+    res = {k: 0 for k in lim}
+    if reserved:
+        res.update(dict(reserved))
+    exhausted = tuple(
+        k for k, v in lim.items()
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and (usd.get(k, 0) + res.get(k, 0)) >= v
+    )
+    return pc.BudgetSnapshot(
+        limits=MappingProxyType(lim),
+        used=MappingProxyType(usd),
+        reserved=MappingProxyType(res),
+        exhausted_dimensions=exhausted,
+        as_of_revision=revision,
+    )
+
+
+def _compute_initial_coverage(
+    *,
+    spec: pc.ExecutionSpec,
+    plan_revision: int,
+    revision: int,
+    work_refs: Sequence[pc.WorkRef] = (),
+    frontier: pc.FrontierState = pc.FrontierState.OPEN,
+) -> pc.CoverageView:
+    cov = pc.compute_coverage_view(
+        plan_revision=plan_revision,
+        as_of_revision=revision,
+        requested_depth=spec.depth,
+        work_refs=tuple(work_refs),
+        frontier=frontier,
+    )
+    if isinstance(cov, pc.Rejection):
+        raise PhaseStorageError(f"failed to compute coverage view: {cov.reason_code}")
+    return cov
+
+
+def _work_ids_by_state(state: pc.ExecutionState) -> tuple[frozenset[str], frozenset[str]]:
+    completed = frozenset(w.logical_id for w in state.work_refs if w.state == pc.WorkState.COMPLETE)
+    sent_or_unknown = frozenset(
+        w.logical_id for w in state.work_refs
+        if w.state in (pc.WorkState.UNKNOWN, pc.WorkState.RUNNING)
+    )
+    return completed, sent_or_unknown
+
+
+class PhaseRunOwner:
+    """Single canonical owner for durable phase execution state and action fences."""
+
+    def __init__(
+        self,
+        *,
+        output_base: str | Path,
+        scan_dir: str | Path,
+        checkpoint_state: cp.CheckpointState,
+        execution_state: pc.ExecutionState,
+        mode: pc.Mode = pc.Mode.NORMAL,
+        adapter_state: dict[str, Any] | None = None,
+        receipt_index: Mapping[str, pc.CommandReceipt] | None = None,
+        fault_hook: Callable[[str], None] | None = None,
+        writer_lease: _ActiveWriterLease | None = None,
+        controller: Any = None,
+        test_value_runtime: Any = None,
+        write_legacy_agent_pointer: bool = False,
+    ) -> None:
+        self.output_base = Path(output_base)
+        self.scan_dir = Path(scan_dir)
+        self.checkpoint_state = checkpoint_state
+        self.execution_state = execution_state
+        self.mode = mode
+        self.adapter_state: dict[str, Any] = copy.deepcopy(adapter_state) if adapter_state else {}
+        self._receipt_index: dict[str, pc.CommandReceipt] = dict(receipt_index or {})
+        for cid, rec in execution_state.receipts.items():
+            self._receipt_index[str(cid)] = rec
+        self.fault_hook = fault_hook
+        self._writer_lease = writer_lease
+        self._controller = controller
+        self.test_value_runtime = test_value_runtime
+        self._write_legacy_agent_pointer = bool(write_legacy_agent_pointer)
+        self._dispatch_lock = threading.RLock()
+        self._in_flight_actions: dict[str, pc.WorkRef] = {}
+        self._persistence_failed = False
+        self._closed = False
+        completed, sent_or_unknown = _work_ids_by_state(execution_state)
+        self._completed_work_ids: set[str] = set(completed)
+        self._unknown_work_ids: set[str] = set(sent_or_unknown)
+
+    @property
+    def identity(self) -> pc.ExecutionIdentity:
+        return self.execution_state.identity
+
+    @property
+    def lineage_id(self) -> str:
+        return self.execution_state.identity.lineage_id
+
+    @property
+    def revision(self) -> int:
+        return self.execution_state.revision
+
+    @property
+    def owner_epoch(self) -> int:
+        return self.execution_state.identity.owner_epoch
+
+    @property
+    def in_flight_count(self) -> int:
+        with self._dispatch_lock:
+            return len(self._in_flight_actions)
+
+    def attach_controller(self, controller: Any) -> None:
+        self._controller = controller
+        self._sync_controller_fence()
+
+    def close(self) -> None:
+        """Release active writer lease when execution finishes or aborts."""
+        self._closed = True
+        if self._writer_lease is not None:
+            self._writer_lease.release()
+
+    def _fire_fault(self, stage: str) -> None:
+        if self.fault_hook is not None:
+            self.fault_hook(stage)
+
+    def _sync_controller_fence(self) -> None:
+        ctrl = self._controller
+        if ctrl is None:
+            return
+        if self.fence_active():
+            reason = self.execution_state.reason_code or "phase_fence_active"
+            immediate_abort = self.execution_state.status in pc.TERMINAL_STATUSES or (
+                self.execution_state.control_intent is not None
+                and self.execution_state.control_intent.kind in (
+                    pc.ControlCommandKind.CANCEL,
+                    pc.ControlCommandKind.STOP_AT_SAFE_BOUNDARY,
+                )
+            )
+            if hasattr(ctrl, "install_phase_fence"):
+                ctrl.install_phase_fence(reason, immediate_abort=immediate_abort)
+            elif immediate_abort and hasattr(ctrl, "request_abort"):
+                ctrl.request_abort(finish_units=False)
+            elif hasattr(ctrl, "request_pause"):
+                ctrl.request_pause()
+        else:
+            if hasattr(ctrl, "clear_phase_fence"):
+                ctrl.clear_phase_fence()
+
+    def fence_active(self) -> bool:
+        """True iff immediate fence/admission-closure is active.
+
+        BoundaryPlanUpdate (finish_current_phase_then_boundary) alone does NOT
+        activate the immediate fence; current bounded phase work continues until
+        boundary exit.
+        """
+        if self._persistence_failed:
+            return True
+        st = self.execution_state
+        if st.status in pc.TERMINAL_STATUSES:
+            return True
+        if st.admission_closed or st.control_intent is not None:
+            return True
+        return False
+
+    def _persist_locked(
+        self,
+        new_state: pc.ExecutionState,
+        *,
+        update_pointer: bool = True,
+    ) -> dict[str, Any]:
+        """Atomically persist checkpoint.json then update lineage head pointer.
+
+        Caller MUST hold `_lineage_commit_lock(self.output_base, self.lineage_id)`.
+        """
+        state_dict = execution_state_to_dict(new_state)
+        clean_adapter = sanitize_execution_metadata(self.adapter_state) if self.adapter_state else None
+        self._fire_fault("before_snapshot")
+
+        # Keep V1 frozen test_values snapshot aligned if attached.
+        if self.test_value_runtime is not None and hasattr(self.test_value_runtime, "snapshot"):
+            self.checkpoint_state.test_values = self.test_value_runtime.snapshot()
+
+        prev_exec = self.checkpoint_state.execution
+        prev_adapter = self.checkpoint_state.adapter_state
+        self.checkpoint_state.execution = state_dict
+        self.checkpoint_state.adapter_state = clean_adapter
+        self.checkpoint_state.updated_at = time.time()
+        try:
+            cp.save_checkpoint(self.scan_dir, self.checkpoint_state)
+            if os.name == "posix":
+                with contextlib.suppress(OSError):
+                    os.chmod(cp.checkpoint_path(self.scan_dir), 0o600)
+            if self._write_legacy_agent_pointer or self.mode in (pc.Mode.AGENT, pc.Mode.HYBRID):
+                write_legacy_agent_state_pointer(
+                    self.scan_dir,
+                    identity=new_state.identity,
+                    revision=new_state.revision,
+                )
+        except Exception:
+            self.checkpoint_state.execution = prev_exec
+            self.checkpoint_state.adapter_state = prev_adapter
+            raise
+
+        self._fire_fault("after_snapshot_before_pointer")
+
+        if update_pointer:
+            next_receipts = dict(self._receipt_index)
+            for cid, rec in new_state.receipts.items():
+                next_receipts[str(cid)] = rec
+            pointer = _build_head_pointer_payload(
+                state=new_state,
+                state_dict=state_dict,
+                output_base=self.output_base,
+                scan_dir=self.scan_dir,
+                receipt_index=next_receipts,
+            )
+            _atomic_write_json_0600(_lineage_head_path(self.output_base, self.lineage_id), pointer)
+            self._receipt_index = next_receipts
+
+        self._fire_fault("after_pointer_before_ack")
+        self.execution_state = new_state
+        self._sync_controller_fence()
+        return state_dict
+
+    # ------------------------------------------------------------------
+    # Start & Continuation Factory Methods
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def start_new(
+        cls,
+        *,
+        output_base: str | Path,
+        scan_dir: str | Path,
+        target_url: str,
+        checks: Sequence[str],
+        intent: pc.StartIntent | Mapping[str, Any],
+        mode: pc.Mode = pc.Mode.NORMAL,
+        lineage_id: str | None = None,
+        scan_id: str | None = None,
+        run_id: str | None = None,
+        owner_epoch: int = 1,
+        budget_limits: Mapping[str, int | float] | None = None,
+        capabilities: pc.SpecCapabilities | Mapping[str, Any] | None = None,
+        test_value_runtime: Any = None,
+        adapter_state: dict[str, Any] | None = None,
+        fault_hook: Callable[[str], None] | None = None,
+        controller: Any = None,
+        acquire_writer_lease: bool = True,
+    ) -> tuple["PhaseRunOwner | None", pc.CommandReceipt | pc.Rejection]:
+        """Validate StartIntent(START) and atomically initialize canonical execution state."""
+        validated = pc.validate_start_intent(intent, capabilities=capabilities)
+        if isinstance(validated, pc.Rejection):
+            return None, validated
+        if validated.kind != pc.StartIntentKind.START:
+            return None, pc.Rejection(
+                reason_code="invalid_start_intent",
+                message="start_new requires StartIntentKind.START",
+            )
+
+        base = Path(output_base)
+        sdir = Path(scan_dir)
+        sdir.mkdir(parents=True, exist_ok=True)
+        resolved_scan_id = _validate_safe_id(scan_id or sdir.name, "scan_id")
+        resolved_lineage_id = _validate_safe_id(lineage_id or f"lin-{uuid.uuid4().hex[:16]}", "lineage_id")
+        resolved_run_id = _validate_safe_id(run_id or f"run-{uuid.uuid4().hex[:16]}", "run_id")
+
+        with _lineage_commit_lock(base, resolved_lineage_id):
+            reconciled = reconcile_lineage_head(base, resolved_lineage_id)
+            if not reconciled.reconciled:
+                return None, pc.Rejection(
+                    reason_code="lineage_head_unreconciled",
+                    message=reconciled.unreconciled_reason or "lineage head unreconciled",
+                )
+            head_facts = (
+                pc.LineageHeadFacts(
+                    lineage_id=resolved_lineage_id,
+                    reconciled=True,
+                    latest_head=_state_source_ref(reconciled.head_state) if reconciled.head_state else None,
+                    latest_head_status=reconciled.head_state.status if reconciled.head_state else None,
+                    existing_receipts=reconciled.receipt_index,
+                )
+                if (reconciled.head_state is not None or reconciled.receipt_index)
+                else None
+            )
+            elig = pc.evaluate_source_eligibility(validated, None, head_facts)
+            if isinstance(elig, pc.Rejection):
+                return None, elig
+            if elig.is_duplicate_replay and elig.duplicate_receipt is not None:
+                return None, elig.duplicate_receipt
+
+            lease: _ActiveWriterLease | None = None
+            if acquire_writer_lease:
+                lease = _ActiveWriterLease(base, resolved_lineage_id, owner_epoch)
+                if not lease.acquire():
+                    return None, pc.Rejection(
+                        reason_code="lineage_active_conflict",
+                        message="another active writer already owns this lineage",
+                    )
+
+            try:
+                identity = pc.ExecutionIdentity(
+                    scan_id=resolved_scan_id,
+                    run_id=resolved_run_id,
+                    lineage_id=resolved_lineage_id,
+                    owner_epoch=owner_epoch,
+                )
+                visit_id = f"visit-{uuid.uuid4().hex[:12]}"
+                enter_tid = f"tr-{uuid.uuid4().hex[:12]}"
+                initial_phase = validated.execution.start_phase
+                receipt = pc.CommandReceipt(
+                    command_id=validated.command_id,
+                    identity=identity,
+                    admitted_revision=1,
+                    applied_revision=1,
+                    state=pc.ReceiptState.APPLIED,
+                    reason_code="start_committed",
+                    request_fingerprint=pc.command_fingerprint(validated),
+                    destination_scan_id=resolved_scan_id,
+                    destination_run_id=resolved_run_id,
+                )
+                visit = pc.PhaseVisit(
+                    visit_id=visit_id,
+                    identity=identity,
+                    phase=initial_phase,
+                    entered_revision=1,
+                    exited_revision=None,
+                    entered_snapshot=pc.SourceRef(
+                        scan_id=resolved_scan_id,
+                        run_id=resolved_run_id,
+                        revision=1,
+                        phase_visit_id=visit_id,
+                    ),
+                    exited_snapshot=None,
+                    outcome=pc.PhaseVisitOutcome.ACTIVE,
+                    reason_code="start_entered",
+                    boundary_decision_ref=None,
+                    consumed_artifact_refs=(),
+                    produced_artifact_refs=(),
+                )
+                enter_tr = pc.Transition(
+                    transition_id=enter_tid,
+                    identity=identity,
+                    committed_revision=1,
+                    from_visit_id=None,
+                    to_visit_id=visit_id,
+                    outcome=pc.TransitionOutcome.ENTERED,
+                    reason_code="start_entered",
+                    boundary_decision_ref=None,
+                    artifact_refs=(),
+                )
+                budget = _default_budget_snapshot(limits=budget_limits, revision=1)
+                coverage = _compute_initial_coverage(spec=validated.execution, plan_revision=1, revision=1)
+                scan_ctx_art = pc.ArtifactRef(
+                    artifact_id=f"art-ctx-{resolved_scan_id}",
+                    kind=pc.ArtifactKind.SCAN_CONTEXT,
+                    producer=identity,
+                    phase_visit_id=visit_id,
+                    plan_revision=1,
+                    policy_revision="policy-v1",
+                    auth_context_id="auth-default",
+                    evidence_cursor=f"{resolved_scan_id}:r1",
+                    validity=pc.ArtifactValidity.READY,
+                )
+                exec_state = pc.ExecutionState(
+                    schema_version=validated.execution.schema_version,
+                    identity=identity,
+                    revision=1,
+                    plan_revision=1,
+                    spec=validated.execution,
+                    source=None,
+                    inherited_head=None,
+                    previous_commit=None,
+                    phase=initial_phase,
+                    phase_visit_id=visit_id,
+                    phase_visits=(visit,),
+                    phase_transitions=(enter_tr,),
+                    phase_history_provenance=pc.HistoryProvenance.CANONICAL,
+                    status=pc.Status.RUNNING,
+                    reason_code=None,
+                    resume_cursor=pc.ResumeCursor(
+                        phase=initial_phase,
+                        phase_visit_id=visit_id,
+                        pending_work_ref_ids=(),
+                    ),
+                    admission_closed=False,
+                    control_intent=None,
+                    boundary_plan_update=None,
+                    pending_confirmation=None,
+                    work_refs=(),
+                    artifact_refs=(scan_ctx_art,),
+                    budget_ref=budget,
+                    coverage=coverage,
+                    receipts=MappingProxyType({validated.command_id: receipt}),
+                )
+                cstate = cp.CheckpointState(
+                    target_url=output_masks.mask(target_url),
+                    checks=list(checks),
+                    test_values=(
+                        test_value_runtime.snapshot()
+                        if test_value_runtime is not None and hasattr(test_value_runtime, "snapshot")
+                        else None
+                    ),
+                )
+                owner = cls(
+                    output_base=base,
+                    scan_dir=sdir,
+                    checkpoint_state=cstate,
+                    execution_state=exec_state,
+                    mode=mode,
+                    adapter_state=adapter_state,
+                    receipt_index={validated.command_id: receipt},
+                    fault_hook=fault_hook,
+                    writer_lease=lease,
+                    controller=controller,
+                    test_value_runtime=test_value_runtime,
+                    write_legacy_agent_pointer=mode in (pc.Mode.AGENT, pc.Mode.HYBRID),
+                )
+                owner._persist_locked(exec_state, update_pointer=True)
+                return owner, receipt
+            except Exception:
+                if lease is not None:
+                    lease.release()
+                raise
+
+    @classmethod
+    def evaluate_source_ingress(
+        cls,
+        *,
+        output_base: str | Path,
+        source_dir: str | Path,
+        intent: pc.StartIntent | Mapping[str, Any],
+        target_url: str,
+        checks: Sequence[str],
+        adapter_supported: bool = True,
+        scope_current: bool = True,
+        policy_current: bool = True,
+        auth_valid: bool = True,
+        auth_required: bool = False,
+        allow_waiting_for_auth_revalidation: bool = False,
+        candidate_estimated_cost: Mapping[str, int | float] | None = None,
+        candidate_auto_replay_work_ids: Iterable[str] = (),
+        active_writer_conflict_override: bool | None = None,
+        capabilities: pc.SpecCapabilities | Mapping[str, Any] | None = None,
+    ) -> tuple[
+        pc.SourceEligibilityResult | pc.Rejection,
+        ReconciledLineageHead | None,
+        cp.CheckpointState | None,
+        pc.ExecutionState | None,
+    ]:
+        """Evaluate source eligibility against reconciled lineage head and canonical source."""
+        validated = pc.validate_start_intent(intent, capabilities=capabilities)
+        if isinstance(validated, pc.Rejection):
+            return validated, None, None, None
+        if validated.kind == pc.StartIntentKind.START:
+            return (
+                pc.Rejection(
+                    reason_code="invalid_start_intent",
+                    message="evaluate_source_ingress requires checkpoint_resume or phase_rerun",
+                ),
+                None,
+                None,
+                None,
+            )
+
+        base = Path(output_base)
+        sdir = Path(source_dir)
+        src_cp, src_exec, src_raw, err = _load_checkpoint_execution(sdir)
+        if err is not None or src_cp is None:
+            return (
+                pc.Rejection(
+                    reason_code="artifact_missing" if err == "checkpoint_missing" else "artifact_corrupt",
+                    message=f"source checkpoint unavailable: {err}",
+                ),
+                None,
+                src_cp,
+                None,
+            )
+        if src_exec is None or src_raw is None:
+            return (
+                pc.Rejection(
+                    reason_code="unsupported_execution_contract",
+                    message="source checkpoint does not carry canonical phase execution state",
+                ),
+                None,
+                src_cp,
+                None,
+            )
+
+        lineage_id = src_exec.identity.lineage_id
+        with _lineage_commit_lock(base, lineage_id):
+            reconciled = reconcile_lineage_head(base, lineage_id)
+            active_conflict = (
+                bool(active_writer_conflict_override)
+                if active_writer_conflict_override is not None
+                else _ActiveWriterLease.is_locked_elsewhere(base, lineage_id)
+            )
+            src_completed, src_sent_unknown = _work_ids_by_state(src_exec)
+            compatible = src_cp.is_compatible_with(target_url, list(checks))
+
+            # Derive effective status from canonical execution state (never weaken terminal done).
+            src_status = src_exec.status
+            evidence_facts = pc.SourceEvidenceFacts(
+                source=_state_source_ref(src_exec),
+                lineage_id=lineage_id,
+                status=src_status,
+                adapter_supported=adapter_supported,
+                schema_compatible=True,
+                source_readable=True,
+                target_and_checks_compatible=compatible,
+                scope_current=scope_current,
+                policy_current=policy_current,
+                auth_valid=auth_valid,
+                auth_required=auth_required,
+                allow_waiting_for_auth_revalidation=allow_waiting_for_auth_revalidation,
+                artifact_refs=src_exec.artifact_refs,
+                required_artifact_kinds=(),
+                evidence_budget=src_exec.budget_ref,
+                evidence_completed_work_ids=src_completed,
+                evidence_sent_or_unknown_work_ids=src_sent_unknown,
+                history_provenance=src_exec.phase_history_provenance,
+                snapshot_digest=_compute_state_digest(src_raw),
+            )
+
+            head_state = reconciled.head_state
+            head_completed, head_sent_unknown = (
+                _work_ids_by_state(head_state)
+                if head_state is not None
+                else (frozenset(), frozenset())
+            )
+            latest_head_facts = pc.LineageHeadFacts(
+                lineage_id=lineage_id,
+                reconciled=reconciled.reconciled,
+                latest_head=_state_source_ref(head_state) if head_state is not None else None,
+                latest_head_status=head_state.status if head_state is not None else None,
+                latest_head_digest=(reconciled.pointer or {}).get("digest"),
+                unreconciled_reason=reconciled.unreconciled_reason,
+                conflicting_heads=reconciled.conflicting_heads,
+                active_writer_conflict=active_conflict,
+                ancestor_chain=reconciled.ancestor_chain,
+                head_budget=head_state.budget_ref if head_state is not None else None,
+                candidate_estimated_cost=MappingProxyType(dict(candidate_estimated_cost or {})),
+                head_completed_work_ids=head_completed,
+                head_sent_or_unknown_work_ids=head_sent_unknown,
+                candidate_auto_replay_work_ids=frozenset(str(x) for x in candidate_auto_replay_work_ids),
+                head_history_provenance=(
+                    head_state.phase_history_provenance
+                    if head_state is not None
+                    else pc.HistoryProvenance.CANONICAL
+                ),
+                existing_receipts=reconciled.receipt_index,
+            )
+            result = pc.evaluate_source_eligibility(validated, evidence_facts, latest_head_facts)
+            return result, reconciled, src_cp, src_exec
+
+    @classmethod
+    def open_continuation(
+        cls,
+        *,
+        output_base: str | Path,
+        source_dir: str | Path,
+        new_scan_dir: str | Path,
+        target_url: str,
+        checks: Sequence[str],
+        intent: pc.StartIntent | Mapping[str, Any],
+        mode: pc.Mode = pc.Mode.NORMAL,
+        scan_id: str | None = None,
+        run_id: str | None = None,
+        adapter_supported: bool = True,
+        scope_current: bool = True,
+        policy_current: bool = True,
+        auth_valid: bool = True,
+        auth_required: bool = False,
+        allow_waiting_for_auth_revalidation: bool = False,
+        candidate_estimated_cost: Mapping[str, int | float] | None = None,
+        candidate_auto_replay_work_ids: Iterable[str] = (),
+        active_writer_conflict_override: bool | None = None,
+        capabilities: pc.SpecCapabilities | Mapping[str, Any] | None = None,
+        test_value_runtime: Any = None,
+        fault_hook: Callable[[str], None] | None = None,
+        controller: Any = None,
+        acquire_writer_lease: bool = True,
+    ) -> tuple["PhaseRunOwner | None", pc.CommandReceipt | pc.Rejection]:
+        """Atomically create a continuation (checkpoint_resume or phase_rerun) from a committed source."""
+        validated = pc.validate_start_intent(intent, capabilities=capabilities)
+        if isinstance(validated, pc.Rejection):
+            return None, validated
+
+        base = Path(output_base)
+        sdir = Path(source_dir)
+        dest_dir = Path(new_scan_dir)
+
+        elig, reconciled, src_cp, src_exec = cls.evaluate_source_ingress(
+            output_base=base,
+            source_dir=sdir,
+            intent=validated,
+            target_url=target_url,
+            checks=checks,
+            adapter_supported=adapter_supported,
+            scope_current=scope_current,
+            policy_current=policy_current,
+            auth_valid=auth_valid,
+            auth_required=auth_required,
+            allow_waiting_for_auth_revalidation=allow_waiting_for_auth_revalidation,
+            candidate_estimated_cost=candidate_estimated_cost,
+            candidate_auto_replay_work_ids=candidate_auto_replay_work_ids,
+            active_writer_conflict_override=active_writer_conflict_override,
+            capabilities=capabilities,
+        )
+        if isinstance(elig, pc.Rejection):
+            return None, elig
+        if elig.is_duplicate_replay and elig.duplicate_receipt is not None:
+            return None, elig.duplicate_receipt
+        if reconciled is None or reconciled.head_state is None or reconciled.head_checkpoint is None or src_exec is None:
+            return None, pc.Rejection(
+                reason_code="lineage_head_unreconciled",
+                message="cannot continue without reconciled lineage head",
+            )
+
+        lineage_id = src_exec.identity.lineage_id
+        with _lineage_commit_lock(base, lineage_id):
+            # Re-verify under exclusive lock so concurrent mutations cannot race.
+            reconciled = reconcile_lineage_head(base, lineage_id)
+            if not reconciled.reconciled or reconciled.head_state is None or reconciled.head_checkpoint is None:
+                return None, pc.Rejection(
+                    reason_code="lineage_head_unreconciled",
+                    message=reconciled.unreconciled_reason or "lineage head unreconciled",
+                )
+            head_state = reconciled.head_state
+            head_cp = reconciled.head_checkpoint
+
+            # Re-check duplicate receipt under lock.
+            existing = reconciled.receipt_index.get(validated.command_id)
+            fp = pc.command_fingerprint(validated)
+            if existing is not None:
+                if existing.request_fingerprint == fp:
+                    return None, existing
+                return None, pc.Rejection(
+                    reason_code="command_id_conflict",
+                    message="command_id already recorded with a different semantic body",
+                )
+
+            next_epoch = head_state.identity.owner_epoch + 1
+            lease: _ActiveWriterLease | None = None
+            if acquire_writer_lease:
+                lease = _ActiveWriterLease(base, lineage_id, next_epoch)
+                if not lease.acquire():
+                    return None, pc.Rejection(
+                        reason_code="lineage_active_conflict",
+                        message="another active writer already owns this lineage",
+                    )
+
+            try:
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                resolved_scan_id = _validate_safe_id(scan_id or dest_dir.name, "scan_id")
+                resolved_run_id = _validate_safe_id(run_id or f"run-{uuid.uuid4().hex[:16]}", "run_id")
+                identity = pc.ExecutionIdentity(
+                    scan_id=resolved_scan_id,
+                    run_id=resolved_run_id,
+                    lineage_id=lineage_id,
+                    owner_epoch=next_epoch,
+                )
+                next_phase = (
+                    validated.rerun_phase
+                    if validated.kind == pc.StartIntentKind.PHASE_RERUN and validated.rerun_phase is not None
+                    else (
+                        head_state.resume_cursor.phase
+                        if head_state.resume_cursor is not None
+                        else validated.execution.start_phase
+                    )
+                )
+                next_visit_id = f"visit-{uuid.uuid4().hex[:12]}"
+                resumed_tid = f"tr-{uuid.uuid4().hex[:12]}"
+                enter_tid = f"tr-{uuid.uuid4().hex[:12]}"
+                close_tid = f"tr-{uuid.uuid4().hex[:12]}"
+                reconciled_visits_res = pc.reconcile_continuation_visits(
+                    head_state.phase_visits,
+                    head_state.phase_transitions,
+                    successor_identity=identity,
+                    successor_revision=1,
+                    next_phase=next_phase,
+                    next_visit_id=next_visit_id,
+                    resumed_transition_id=resumed_tid,
+                    enter_transition_id=enter_tid,
+                    closure_outcome=pc.PhaseVisitOutcome.PARTIAL,
+                    closure_reason_code="interrupted_before_continuation",
+                    closure_transition_id=close_tid,
+                )
+                if isinstance(reconciled_visits_res, pc.Rejection):
+                    if lease is not None:
+                        lease.release()
+                    return None, reconciled_visits_res
+                new_visits, new_transitions = reconciled_visits_res
+
+                # Inherit cumulative budget, completed work refs, and unknown work refs ONCE from latest head.
+                inherited_budget = replace(
+                    elig.inherited_budget or head_state.budget_ref,
+                    as_of_revision=1,
+                )
+                inherited_work_refs = tuple(head_state.work_refs)
+                inherited_artifacts = tuple(elig.reused_artifact_refs or head_state.artifact_refs)
+                next_plan_rev = head_state.plan_revision + 1
+                coverage = _compute_initial_coverage(
+                    spec=validated.execution,
+                    plan_revision=next_plan_rev,
+                    revision=1,
+                    work_refs=inherited_work_refs,
+                    frontier=head_state.coverage.frontier,
+                )
+                initial_status = (
+                    pc.Status.WAITING_FOR_HUMAN
+                    if elig.requires_human_auth_revalidation
+                    else pc.Status.RUNNING
+                )
+                receipt = pc.CommandReceipt(
+                    command_id=validated.command_id,
+                    identity=identity,
+                    admitted_revision=1,
+                    applied_revision=1,
+                    state=pc.ReceiptState.APPLIED,
+                    reason_code="continuation_committed",
+                    request_fingerprint=fp,
+                    destination_scan_id=resolved_scan_id,
+                    destination_run_id=resolved_run_id,
+                )
+                merged_receipts = dict(reconciled.receipt_index)
+                merged_receipts[validated.command_id] = receipt
+
+                exec_state = pc.ExecutionState(
+                    schema_version=validated.execution.schema_version,
+                    identity=identity,
+                    revision=1,
+                    plan_revision=next_plan_rev,
+                    spec=validated.execution,
+                    source=elig.evidence_source,
+                    inherited_head=elig.inherited_head,
+                    previous_commit=elig.previous_commit,
+                    phase=next_phase,
+                    phase_visit_id=next_visit_id,
+                    phase_visits=new_visits,
+                    phase_transitions=new_transitions,
+                    phase_history_provenance=elig.inherited_history_provenance,
+                    status=initial_status,
+                    reason_code="auth_revalidation_required" if elig.requires_human_auth_revalidation else None,
+                    resume_cursor=pc.ResumeCursor(
+                        phase=next_phase,
+                        phase_visit_id=next_visit_id,
+                        pending_work_ref_ids=(
+                            head_state.resume_cursor.pending_work_ref_ids
+                            if head_state.resume_cursor is not None
+                            else ()
+                        ),
+                    ),
+                    admission_closed=bool(elig.requires_human_auth_revalidation),
+                    control_intent=None,
+                    boundary_plan_update=None,
+                    pending_confirmation=None,
+                    work_refs=inherited_work_refs,
+                    artifact_refs=inherited_artifacts,
+                    budget_ref=inherited_budget,
+                    coverage=coverage,
+                    receipts=MappingProxyType(merged_receipts),
+                )
+
+                # Carry forward canonical checkpoint state (including frozen V1 test_values!) from head.
+                dest_cp = cp.CheckpointState.from_dict(copy.deepcopy(head_cp.to_dict()))
+                dest_cp.target_url = output_masks.mask(target_url)
+                dest_cp.checks = list(checks)
+                if test_value_runtime is not None and hasattr(test_value_runtime, "snapshot"):
+                    dest_cp.test_values = test_value_runtime.snapshot()
+                elif head_cp.test_values is not None:
+                    dest_cp.test_values = copy.deepcopy(head_cp.test_values)
+                dest_adapter = copy.deepcopy(head_cp.adapter_state) if isinstance(head_cp.adapter_state, dict) else {}
+
+                owner = cls(
+                    output_base=base,
+                    scan_dir=dest_dir,
+                    checkpoint_state=dest_cp,
+                    execution_state=exec_state,
+                    mode=mode,
+                    adapter_state=dest_adapter,
+                    receipt_index=merged_receipts,
+                    fault_hook=fault_hook,
+                    writer_lease=lease,
+                    controller=controller,
+                    test_value_runtime=test_value_runtime,
+                    write_legacy_agent_pointer=mode in (pc.Mode.AGENT, pc.Mode.HYBRID),
+                )
+                owner._persist_locked(exec_state, update_pointer=True)
+                return owner, receipt
+            except Exception:
+                if lease is not None:
+                    lease.release()
+                raise
+
+    # ------------------------------------------------------------------
+    # Command Application (CAS + Owner Epoch + Duplicate-Before-Stale)
+    # ------------------------------------------------------------------
+
+    def _default_guard_facts(self, override: pc.GuardFacts | None = None) -> pc.GuardFacts:
+        if override is not None:
+            return override
+        return pc.GuardFacts(
+            current_owner_epoch=self.owner_epoch,
+            now_utc=time.time(),
+            now_monotonic=time.monotonic(),
+            in_flight_actions=self.in_flight_count,
+            local_save_succeeded=not self._persistence_failed,
+        )
+
+    def apply_command(
+        self,
+        command: (
+            pc.ControlCommand
+            | pc.BoundaryPlanUpdate
+            | pc.BoundaryReachedCommand
+            | pc.ExpireConfirmationCommand
+            | pc.CloseToFinalizeCommand
+            | pc.CompleteFinalizeCommand
+            | Mapping[str, Any]
+        ),
+        *,
+        guard_facts: pc.GuardFacts | None = None,
+    ) -> tuple[pc.CommandReceipt | pc.Rejection, pc.ExecutionState]:
+        """Apply a typed command atomically under lineage lock with CAS and duplicate receipts."""
+        with _lineage_commit_lock(self.output_base, self.lineage_id):
+            reconciled = reconcile_lineage_head(self.output_base, self.lineage_id)
+            if not reconciled.reconciled:
+                return (
+                    pc.Rejection(
+                        reason_code="lineage_head_unreconciled",
+                        message=reconciled.unreconciled_reason or "lineage head unreconciled",
+                    ),
+                    self.execution_state,
+                )
+            # Enforce single-owner CAS against persisted lineage head.
+            if reconciled.head_state is not None:
+                head_id = reconciled.head_state.identity
+                if (
+                    head_id.scan_id != self.identity.scan_id
+                    or head_id.run_id != self.identity.run_id
+                    or head_id.owner_epoch != self.owner_epoch
+                ):
+                    return (
+                        pc.Rejection(
+                            reason_code="identity_mismatch",
+                            message="owner is stale relative to reconciled lineage head",
+                        ),
+                        self.execution_state,
+                    )
+                if reconciled.head_state.revision != self.execution_state.revision:
+                    self.execution_state = reconciled.head_state
+
+            facts = self._default_guard_facts(guard_facts)
+            delta_or_rej = pc.reduce_command(self.execution_state, command, facts)
+            if isinstance(delta_or_rej, pc.Rejection):
+                return delta_or_rej, self.execution_state
+            if delta_or_rej.is_duplicate_replay:
+                return delta_or_rej.receipt, self.execution_state
+
+            next_state = pc.apply_state_delta(self.execution_state, delta_or_rej)
+            self._persist_locked(next_state, update_pointer=True)
+            return delta_or_rej.receipt, self.execution_state
+
+    def persist_adapter_state(self, adapter_key: str, data: Mapping[str, Any]) -> bool:
+        """Persist adapter-specific state inside canonical checkpoint.json (never a second writer)."""
+        safe_key = _validate_safe_id(adapter_key, "adapter_key")
+        with _lineage_commit_lock(self.output_base, self.lineage_id):
+            prev = copy.deepcopy(self.adapter_state)
+            self.adapter_state[safe_key] = sanitize_execution_metadata(dict(data))
+            try:
+                self._persist_locked(self.execution_state, update_pointer=True)
+                return True
+            except Exception:
+                self.adapter_state = prev
+                self._persistence_failed = True
+                self._sync_controller_fence()
+                return False
+
+    def sync_checkpoint_fields(self, checkpoint_state: cp.CheckpointState | None = None) -> bool:
+        """Persist updated checkpoint progress through the single canonical owner."""
+        with _lineage_commit_lock(self.output_base, self.lineage_id):
+            if checkpoint_state is not None and checkpoint_state is not self.checkpoint_state:
+                self.checkpoint_state.completed_units = set(checkpoint_state.completed_units)
+                self.checkpoint_state.findings = list(checkpoint_state.findings)
+                self.checkpoint_state.scan_matrix = list(checkpoint_state.scan_matrix)
+                self.checkpoint_state.reached_urls = list(checkpoint_state.reached_urls)
+                self.checkpoint_state.http_status_counts = dict(checkpoint_state.http_status_counts)
+                self.checkpoint_state.attempt_ledger = copy.deepcopy(checkpoint_state.attempt_ledger)
+                self.checkpoint_state.truncation_counts = dict(checkpoint_state.truncation_counts)
+                self.checkpoint_state.exhausted_truncations = set(checkpoint_state.exhausted_truncations)
+                self.checkpoint_state.candidate_snapshots = copy.deepcopy(checkpoint_state.candidate_snapshots)
+                self.checkpoint_state.legacy_candidate_unknown = set(checkpoint_state.legacy_candidate_unknown)
+                self.checkpoint_state.unrecovered_baseline = set(checkpoint_state.unrecovered_baseline)
+                self.checkpoint_state.payload_fingerprints = copy.deepcopy(checkpoint_state.payload_fingerprints)
+                self.checkpoint_state.user_skipped = list(checkpoint_state.user_skipped)
+                self.checkpoint_state.llm_usage = dict(checkpoint_state.llm_usage)
+                if checkpoint_state.test_values is not None:
+                    self.checkpoint_state.test_values = copy.deepcopy(checkpoint_state.test_values)
+            try:
+                self._persist_locked(self.execution_state, update_pointer=True)
+                return True
+            except Exception:
+                self._persistence_failed = True
+                self._sync_controller_fence()
+                return False
+
+    # ------------------------------------------------------------------
+    # Unit C: Action Admission, Transport Fence, and Settlement
+    # ------------------------------------------------------------------
+
+    def _upsert_work_ref(self, state: pc.ExecutionState, work_ref: pc.WorkRef) -> pc.ExecutionState:
+        existing = list(state.work_refs)
+        replaced = False
+        for idx, item in enumerate(existing):
+            if item.logical_id == work_ref.logical_id:
+                existing[idx] = work_ref
+                replaced = True
+                break
+        if not replaced:
+            existing.append(work_ref)
+        new_work_refs = tuple(existing)
+        new_cov = _compute_initial_coverage(
+            spec=state.spec,
+            plan_revision=state.plan_revision,
+            revision=state.revision,
+            work_refs=new_work_refs,
+            frontier=state.coverage.frontier,
+        )
+        return replace(state, work_refs=new_work_refs, coverage=new_cov)
+
+    def admit_action(
+        self,
+        work_ref: pc.WorkRef,
+        *,
+        guard_facts: pc.GuardFacts | None = None,
+        persist_intent: bool = True,
+    ) -> pc.ActionDecision:
+        """Evaluate action admission against phase_contract and persist send-intent before transport.
+
+        If pre-send persistence fails, closes admission fail-closed and returns allowed=False
+        so the transport layer sends 0 requests.
+        """
+        with self._dispatch_lock:
+            if self._persistence_failed:
+                return pc.ActionDecision(allowed=False, reason_code="persistence_failed")
+            if work_ref.logical_id in self._unknown_work_ids:
+                return pc.ActionDecision(
+                    allowed=False,
+                    reason_code="unknown_outcome_blocks_auto_replay",
+                    details={"logical_id": work_ref.logical_id},
+                )
+            facts = self._default_guard_facts(guard_facts)
+            decision = pc.evaluate_action(self.execution_state, work_ref, facts)
+            if not decision.allowed:
+                return decision
+
+            running_ref = replace(work_ref, state=pc.WorkState.RUNNING, reason_code="send_intent_recorded")
+            if persist_intent:
+                with _lineage_commit_lock(self.output_base, self.lineage_id):
+                    try:
+                        self._fire_fault("before_send_persist")
+                        next_state = self._upsert_work_ref(self.execution_state, running_ref)
+                        self._persist_locked(next_state, update_pointer=True)
+                    except Exception as exc:
+                        self._persistence_failed = True
+                        closed_state = replace(
+                            self.execution_state,
+                            admission_closed=True,
+                            reason_code="persistence_failed",
+                        )
+                        self.execution_state = closed_state
+                        self._sync_controller_fence()
+                        return pc.ActionDecision(
+                            allowed=False,
+                            reason_code="persistence_failed",
+                            details={"error": type(exc).__name__},
+                        )
+            else:
+                self.execution_state = self._upsert_work_ref(self.execution_state, running_ref)
+
+            self._in_flight_actions[work_ref.logical_id] = running_ref
+            return pc.ActionDecision(allowed=True)
+
+    def settle_action(
+        self,
+        logical_id: str,
+        *,
+        outcome: pc.WorkState,
+        reason_code: str = "",
+        attempt_ref: str = "",
+        persist: bool = True,
+    ) -> bool:
+        """Settle a dispatch-started action after transport returns or crashes.
+
+        If persistence fails after transport send, retains `UNKNOWN` and closes
+        admission fail-closed so no unpersisted send can be silently replayed.
+        """
+        with self._dispatch_lock:
+            prev = self._in_flight_actions.pop(logical_id, None)
+            if prev is None:
+                prev = next((w for w in self.execution_state.work_refs if w.logical_id == logical_id), None)
+            if prev is None:
+                return False
+            attempts = prev.attempt_refs + ((attempt_ref,) if attempt_ref else ())
+            settled = replace(
+                prev,
+                attempt_refs=attempts,
+                state=outcome,
+                reason_code=reason_code or outcome.value,
+            )
+            if outcome == pc.WorkState.COMPLETE:
+                self._completed_work_ids.add(logical_id)
+            elif outcome == pc.WorkState.UNKNOWN:
+                self._unknown_work_ids.add(logical_id)
+
+            next_state = self._upsert_work_ref(self.execution_state, settled)
+            if not persist:
+                self.execution_state = next_state
+                return True
+
+            with _lineage_commit_lock(self.output_base, self.lineage_id):
+                try:
+                    self._fire_fault("after_send_persist")
+                    self._persist_locked(next_state, update_pointer=True)
+                    return True
+                except Exception:
+                    # Post-send persistence failure: mark UNKNOWN and close admission fail-closed.
+                    self._unknown_work_ids.add(logical_id)
+                    self._persistence_failed = True
+                    unknown_ref = replace(settled, state=pc.WorkState.UNKNOWN, reason_code="after_send_persist_failed")
+                    self.execution_state = replace(
+                        self._upsert_work_ref(self.execution_state, unknown_ref),
+                        admission_closed=True,
+                        reason_code="persistence_failed",
+                    )
+                    self._sync_controller_fence()
+                    return False
+
+    def make_work_ref(
+        self,
+        logical_id: str,
+        *,
+        actor: pc.Actor = pc.Actor.SCANNER,
+        strategy_id: str = "default",
+        dependency_refs: Sequence[str] = (),
+    ) -> pc.WorkRef:
+        return pc.WorkRef(
+            logical_id=logical_id,
+            adapter=self.mode,
+            phase_visit_id=self.execution_state.phase_visit_id,
+            actor=actor,
+            strategy_id=strategy_id,
+            dependency_refs=tuple(dependency_refs),
+            attempt_refs=(),
+            state=pc.WorkState.PLANNED,
+            reason_code=None,
+        )
+
+    def evaluate_transport_fence(
+        self,
+        *,
+        logical_id: str,
+        actor: pc.Actor = pc.Actor.SCANNER,
+        strategy_id: str = "transport",
+        side_effect_class: pc.SideEffectClass = pc.SideEffectClass.NON_DESTRUCTIVE,
+        requires_llm_generated_payload: bool = False,
+        action_in_scope: bool = True,
+        persist_intent: bool = True,
+    ) -> pc.ActionDecision:
+        """Convenience admission gate for Normal/Agent/Hybrid transport call sites."""
+        work_ref = self.make_work_ref(logical_id, actor=actor, strategy_id=strategy_id)
+        facts = pc.GuardFacts(
+            current_owner_epoch=self.owner_epoch,
+            now_utc=time.time(),
+            now_monotonic=time.monotonic(),
+            in_flight_actions=self.in_flight_count,
+            action_in_scope=action_in_scope,
+            side_effect_class=side_effect_class,
+            requires_llm_generated_payload=requires_llm_generated_payload,
+            local_save_succeeded=not self._persistence_failed,
+        )
+        return self.admit_action(work_ref, guard_facts=facts, persist_intent=persist_intent)
+
+    def evaluate_agent_action(
+        self,
+        action_name: str,
+        action_params: Any = None,
+        *,
+        current_url: str = "",
+        side_effect_class: pc.SideEffectClass | None = None,
+        requires_llm_generated_payload: bool = False,
+        persist_intent: bool = False,
+    ) -> pc.ActionDecision:
+        """Evaluate an Agent action against the canonical phase fence without mutating telemetry."""
+        if side_effect_class is None:
+            mutating_names = {
+                "click_element",
+                "click_element_by_index",
+                "input_text",
+                "input_test_value",
+                "send_keys",
+                "upload_file",
+                "select_dropdown_option",
+                "test_sqli",
+                "test_xss",
+                "test_ssti",
+                "test_os",
+                "test_path_traversal",
+                "test_ssrf",
+            }
+            side_effect_class = (
+                pc.SideEffectClass.NON_DESTRUCTIVE
+                if action_name in mutating_names
+                else pc.SideEffectClass.OBSERVATION_ONLY
+            )
+        target_hint = ""
+        if isinstance(action_params, Mapping):
+            target_hint = str(action_params.get("url") or action_params.get("field") or "")
+        elif isinstance(action_params, str):
+            target_hint = action_params
+        lid_seed = f"agent:{action_name}:{current_url}:{target_hint}:{uuid.uuid4().hex[:8]}"
+        logical_id = f"act-{hashlib.sha256(lid_seed.encode('utf-8')).hexdigest()[:16]}"
+        return self.evaluate_transport_fence(
+            logical_id=logical_id,
+            actor=pc.Actor.AGENT,
+            strategy_id=f"agent:{action_name}",
+            side_effect_class=side_effect_class,
+            requires_llm_generated_payload=requires_llm_generated_payload,
+            persist_intent=persist_intent,
+        )
+
+    def read_only_projection(self) -> dict[str, Any]:
+        """Return a sanitized read-only projection of committed execution state for monitors/APIs."""
+        st = self.execution_state
+        return sanitize_execution_metadata({
+            "identity": _identity_to_dict(st.identity),
+            "revision": st.revision,
+            "plan_revision": st.plan_revision,
+            "phase": st.phase.value,
+            "phase_visit_id": st.phase_visit_id,
+            "status": st.status.value,
+            "reason_code": st.reason_code,
+            "admission_closed": st.admission_closed,
+            "fence_active": self.fence_active(),
+            "control_intent": _control_intent_to_dict(st.control_intent),
+            "boundary_plan_update": _bpu_to_dict(st.boundary_plan_update),
+            "pending_confirmation": (
+                {
+                    "confirmation_id": st.pending_confirmation.confirmation_id,
+                    "from_phase": st.pending_confirmation.from_phase.value,
+                    "to_phase": st.pending_confirmation.to_phase.value,
+                    "expires_at_utc": st.pending_confirmation.expires_at_utc,
+                    "decision": st.pending_confirmation.decision.value,
+                }
+                if st.pending_confirmation is not None
+                else None
+            ),
+            "coverage": _coverage_to_dict(st.coverage),
+            "phase_history_provenance": st.phase_history_provenance.value,
+            "visit_count": len(st.phase_visits),
+            "transition_count": len(st.phase_transitions),
+        })

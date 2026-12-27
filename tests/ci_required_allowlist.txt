@@ -154,3 +154,4 @@ tests/test_llm_scan_transport_boundary.py # selected LLM and target transport is
 tests/test_phase_contract.py # pure phase/depth execution contract types, validators, and state reducer (stdlib only; no browser, network, server, or scan)
 tests/test_probe_contract.py # pure non-activating probe contract schema, trust boundary, provenance, and immutability tests (no browser, network, server, or scan)
 tests/test_probe_contract_applicability.py # pure non-activating probe applicability, evidence, transport intersection, and capability ceiling tests (no browser, network, server, or scan)
+tests/test_phase_runtime_persistence.py # phase runtime canonical checkpoint persistence, OS lock CAS, crash reconciliation, receipts, and source ingress (tmp_path only; no browser, network, server, or scan)

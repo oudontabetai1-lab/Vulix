@@ -228,3 +228,71 @@ def request_error(scan_dir: Path, config: dict, checks: list[str], *,
         return 409, (f"元の検査にない検査項目があるため、続きから再開できません: {', '.join(added)}。"
                      "外すか、再開を解除して新しい検査にしてください。")
     return None
+
+
+def phase_source_ingress_check(
+    scan_dir: Path,
+    intent,
+    *,
+    output_base: Path,
+    target_url: str,
+    checks: list[str],
+    running: bool = False,
+    adapter_supported: bool = True,
+    scope_current: bool = True,
+    policy_current: bool = True,
+    auth_valid: bool = True,
+    auth_required: bool = False,
+    allow_waiting_for_auth_revalidation: bool = False,
+):
+    """Evaluate phase source ingress while preserving ordinary done -> 409 semantics.
+
+    - Ordinary `checkpoint_resume` on a `done` source continues to reject with 409
+      (`terminal_source_not_resumable`) and never relaxes `blocked_reason`.
+    - Explicit `phase_rerun` on a compatible `done` or earlier lineage snapshot is
+      evaluated against the reconciled latest lineage head via `PhaseRunOwner`.
+    """
+    from wscan import phase_contract as pc
+    from wscan.phase_runtime import PhaseRunOwner
+
+    validated = pc.validate_start_intent(intent)
+    if isinstance(validated, pc.Rejection):
+        return None, (400, validated.reason_code, validated.message)
+
+    # Preserve existing ordinary-resume done/running guard for non-phase-rerun paths.
+    if validated.kind == pc.StartIntentKind.CHECKPOINT_RESUME:
+        status = "scanning" if running else evidence_status(scan_dir)
+        if status == "done":
+            return None, (409, "terminal_source_not_resumable", "完了した検査は通常の再開では再開できません。")
+        if status == "scanning":
+            return None, (409, "lineage_active_conflict", "実行中の検査は再開できません。")
+
+    elig, reconciled, src_cp, src_exec = PhaseRunOwner.evaluate_source_ingress(
+        output_base=output_base,
+        source_dir=scan_dir,
+        intent=validated,
+        target_url=target_url,
+        checks=checks,
+        adapter_supported=adapter_supported,
+        scope_current=scope_current,
+        policy_current=policy_current,
+        auth_valid=auth_valid,
+        auth_required=auth_required,
+        allow_waiting_for_auth_revalidation=allow_waiting_for_auth_revalidation,
+        active_writer_conflict_override=True if running else None,
+    )
+    if isinstance(elig, pc.Rejection):
+        status_code = 409 if elig.reason_code in {
+            "terminal_source_not_resumable",
+            "stale_executable_source",
+            "lineage_active_conflict",
+            "command_id_conflict",
+            "lineage_head_unreconciled",
+            "incompatible_source",
+            "scope_changed",
+            "policy_changed",
+            "budget_exhausted",
+            "unknown_outcome_blocks_auto_replay",
+        } else 400
+        return None, (status_code, elig.reason_code, elig.message)
+    return (elig, reconciled, src_cp, src_exec), None
