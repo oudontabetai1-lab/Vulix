@@ -303,6 +303,11 @@ class AgentEngine:
     # Public entry point
     # ------------------------------------------------------------------
 
+    test_value_runtime: Any = None
+
+    def _optional_test_value_runtime(self):
+        return getattr(self, "test_value_runtime", None)
+
     def _configured_secret_values(self) -> list[tuple[str, str]]:
         """値ベース redaction に登録する設定済み資格情報（run/run_recon で共有）。"""
         entries = [
@@ -311,7 +316,7 @@ class AgentEngine:
             ("totp_secret", self.totp_secret),
             *((f"header:{k}", v) for k, v in self.extra_headers.items()),
         ]
-        runtime = getattr(self, "test_value_runtime", None)
+        runtime = self._optional_test_value_runtime()
         if runtime is not None and hasattr(runtime, "resolver"):
             for secret_val in getattr(runtime.resolver, "secrets", {}).values():
                 try:
@@ -336,8 +341,9 @@ class AgentEngine:
         store_cm = _store if _store is not None else contextlib.nullcontext()
         with url_scope.secret_scope(), output_masks.scope(urls), store_cm:
             url_scope.register_secret_values(self._configured_secret_values())
-            if self.test_value_runtime is not None:
-                self.test_value_runtime.register_secrets()
+            runtime = self._optional_test_value_runtime()
+            if runtime is not None:
+                runtime.register_secrets()
             output_masks.add_output_dir(self.output_dir)
             yield
 
@@ -360,9 +366,10 @@ class AgentEngine:
             border_style="magenta",
         ))
 
-        if self.test_value_runtime is not None:
-            self.test_value_runtime.register_secrets()
-            self.test_value_runtime.save()
+        runtime = self._optional_test_value_runtime()
+        if runtime is not None:
+            runtime.register_secrets()
+            runtime.save()
 
         scanner = AgentBrowserScanner(
             target_url=self.url,
@@ -405,7 +412,7 @@ class AgentEngine:
             runtime_profile=self.runtime_profile,
             execution_profile=self.execution_profile,
             exploration_only_feature_enabled=self.exploration_only_feature_enabled,
-            test_value_runtime=self.test_value_runtime,
+            test_value_runtime=runtime,
         )
 
         result: AgentScanResult = await scanner.run()
@@ -605,9 +612,10 @@ class AgentEngine:
                 f"Agent偵察 Phase 1: {self.url} を探索中", "running"
             )
 
-        if self.test_value_runtime is not None:
-            self.test_value_runtime.register_secrets()
-            self.test_value_runtime.save()
+        runtime = self._optional_test_value_runtime()
+        if runtime is not None:
+            runtime.register_secrets()
+            runtime.save()
 
         scanner = AgentBrowserScanner(
             target_url=self.url,
@@ -651,7 +659,7 @@ class AgentEngine:
             runtime_profile=self.runtime_profile,
             execution_profile=self.execution_profile,
             exploration_only_feature_enabled=self.exploration_only_feature_enabled,
-            test_value_runtime=self.test_value_runtime,
+            test_value_runtime=runtime,
         )
 
         result = await scanner.run()

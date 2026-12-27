@@ -413,3 +413,74 @@ def test_agent_harness_checkpoint_persists_symbolic_snapshot_and_verifies_env_on
     legacy_rt = ValueRuntime(snapshot=None, legacy_resume=True)
     assert legacy_rt.state["config"]["rules"] == []
     assert legacy_rt.state["config"]["defaults"] == {}
+
+
+def test_minimal_new_agent_engine_and_scanner_preserve_masking_and_save_before_send(tmp_path, monkeypatch):
+    """__new__ で生成した最小 AgentEngine/Scanner が AttributeError を起こさず、
+    runtime 接続時は秘密登録と送信前保存失敗の fail-closed を維持することを検証する。
+    """
+    from wscan import output_masks
+    from wscan.agent_engine import AgentEngine
+    from wscan.test_values import ValueErrorConfig
+
+    # 1. Minimal AgentEngine.__new__ without test_value_runtime attribute.
+    minimal_agent = AgentEngine.__new__(AgentEngine)
+    minimal_agent.url = "https://user:pass@app.example.test/home"
+    minimal_agent.output_dir = tmp_path
+    minimal_agent.target_urls = minimal_agent.access_urls = minimal_agent.exclude_urls = minimal_agent.allowed_llm_endpoints = []
+    minimal_agent.proxy = minimal_agent.login_url = minimal_agent.llm_base_url = minimal_agent.ollama_url = ""
+    minimal_agent.auth_user = minimal_agent.auth_pass = minimal_agent.totp_secret = ""
+    minimal_agent.extra_headers = {}
+    with minimal_agent._registered_secret_values():
+        masked = output_masks.mask("visit https://user:pass@app.example.test/home")
+    assert "user:pass" not in masked
+
+    # 2. Attached test_value_runtime registers secrets continuously in _registered_secret_values
+    #    and fails closed on save-before-send in both _run and _run_recon.
+    secret = "MINIMAL_ENGINE_SECRET_8821"
+    monkeypatch.setenv("WSCAN_TV_SAMPLE", secret)
+    failing_rt = ValueRuntime(
+        {"rules": [{
+            "id": "env-save-check",
+            "name": "Env check",
+            "enabled": True,
+            "purpose": "baseline",
+            "match": {"field": {"mode": "exact", "value": "q"}},
+            "value": {"generator": "env", "name": "WSCAN_TV_SAMPLE"},
+            "overwrite": False,
+        }]},
+        persist=lambda: False,
+    )
+    minimal_agent.test_value_runtime = failing_rt
+    minimal_agent.llm_provider = "ollama"
+    minimal_agent.llm_model = "stub"
+    minimal_agent.checks = ["xss"]
+    minimal_agent.max_steps = 1
+    minimal_agent.monitor = None
+    with minimal_agent._registered_secret_values():
+        assert secret not in output_masks.mask(f"token={secret}")
+
+    with pytest.raises(ValueErrorConfig):
+        asyncio.run(minimal_agent._run())
+    with pytest.raises(ValueErrorConfig):
+        asyncio.run(minimal_agent._run_recon())
+
+    # 3. Minimal AgentBrowserScanner.__new__ without test_value_runtime attribute.
+    minimal_scanner = AgentBrowserScanner.__new__(AgentBrowserScanner)
+    minimal_scanner.target_url = "https://app.example.test/"
+    minimal_scanner.checks = ["xss"]
+    minimal_scanner.login_url = ""
+    minimal_scanner.auth_user = ""
+    minimal_scanner.auth_pass = ""
+    minimal_scanner.totp_secret = ""
+    minimal_scanner.runtime_profile = "standard"
+    minimal_scanner.grounding_tools = False
+    minimal_scanner._harness = None
+    minimal_scanner._permission_boundary = PermissionBoundary("agent")
+    assert minimal_scanner._registered_tool_names() == ()
+    assert "https://app.example.test/" in minimal_scanner._build_task()
+    assert "https://app.example.test/" in minimal_scanner._build_recon_task()
+    ctrl = _FakeController()
+    minimal_scanner._maybe_register_test_value_tools(ctrl)
+    assert ctrl.registry.registry.actions == {}
+

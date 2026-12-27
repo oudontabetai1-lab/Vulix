@@ -1657,6 +1657,8 @@ class AgentBrowserScanner:
         if any(name in actions for name in disallowed):
             raise RuntimeError("Agent capability manifest could not be enforced")
 
+    test_value_runtime: Any = None
+
     def _build_test_value_advisor(self):
         """共有 ValueRuntime を使う Agent 向け提案・文脈拘束入力アダプタを生成する。"""
         from wscan.agent_test_values import AgentTestValueAdvisor
@@ -1667,7 +1669,7 @@ class AgentBrowserScanner:
                 except Exception:
                     pass
         return AgentTestValueAdvisor(
-            runtime=self.test_value_runtime,
+            runtime=getattr(self, "test_value_runtime", None),
             scope_policy=self._network_guard_policy,
             target_urls=self.target_urls,
             access_urls=self.access_urls,
@@ -1681,7 +1683,7 @@ class AgentBrowserScanner:
 
     def _maybe_register_test_value_tools(self, controller) -> None:
         """プロファイルと権限境界で許可された範囲だけ正常入力値ツールを登録する。"""
-        if self.test_value_runtime is None:
+        if getattr(self, "test_value_runtime", None) is None:
             return
         self._test_value_advisor = self._build_test_value_advisor()
         self._test_value_advisor.register_controller_actions(controller)
@@ -4628,7 +4630,7 @@ class AgentBrowserScanner:
         )
 
         from wscan.agent_test_values import summarize_test_values_for_prompt
-        tv_summary = summarize_test_values_for_prompt(self.test_value_runtime)
+        tv_summary = summarize_test_values_for_prompt(getattr(self, "test_value_runtime", None))
         tv_block = f"\n\n{tv_summary}" if tv_summary else ""
         return (
             f"Perform a thorough authorized penetration test of: {_agent_prompt_url(self.target_url)}\n"
@@ -4846,7 +4848,7 @@ class AgentBrowserScanner:
         )
 
         from wscan.agent_test_values import summarize_test_values_for_prompt
-        tv_summary = summarize_test_values_for_prompt(self.test_value_runtime)
+        tv_summary = summarize_test_values_for_prompt(getattr(self, "test_value_runtime", None))
         tv_block = f"\n\n{tv_summary}" if tv_summary else ""
         return (
             f"You are a web crawler performing site reconnaissance on: {_agent_prompt_url(self.target_url)}\n"
