@@ -82,7 +82,7 @@ def test_legacy_payloads_match_screen_without_assignments(tmp_path, configured, 
 @pytest.mark.parametrize('mode', ['normal', 'agent', 'hybrid'])
 @pytest.mark.parametrize('target_tls,llm_tls', [(False, True), (True, False)])
 def test_added_connection_drives_real_inference_only_to_selected_server(tmp_path, mode, target_tls, llm_tls):
-    from tests.test_llm_saved_wiring import _mock_llm_server
+    from tests.ui_harness import _mock_llm_server
     from playwright.sync_api import expect
     from tests.test_ui_llm_settings_live import tab
     with _mock_llm_server() as (url, hits, _), _mock_llm_server() as (target_url, other_hits, _):

@@ -8,7 +8,7 @@ import pytest
 from playwright.sync_api import expect
 
 from tests.ui_harness import UIHarness, require_browser
-from tests.test_llm_saved_wiring import _mock_llm_server
+from tests.ui_harness import _mock_llm_server
 
 
 @pytest.fixture
