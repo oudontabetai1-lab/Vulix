@@ -134,6 +134,59 @@ _PUBLIC_PATHS = {
 }
 
 
+SCANS_DEFAULT_LIMIT = 50
+SCANS_MAX_LIMIT = 200
+SCANS_MAX_OFFSET = 9_007_199_254_740_991  # JS Number.MAX_SAFE_INTEGER (2**53 - 1)
+_MAX_PAGINATION_DIGITS = 20
+_INT_RE = re.compile(r"^[+-]?[0-9]+$")
+
+
+def _parse_bounded_int(raw: str, *, low: int, high: int) -> Optional[int]:
+    """桁数上限付きで 10 進整数を検証し、範囲内なら int、不正なら None を返す。"""
+    text = str(raw).strip()
+    if not _INT_RE.fullmatch(text):
+        return None
+    if len(text.lstrip("+-")) > _MAX_PAGINATION_DIGITS:
+        return None
+    try:
+        value = int(text)
+    except ValueError:
+        return None
+    return value if low <= value <= high else None
+
+
+def parse_scans_pagination(
+    offset_raw: Optional[str],
+    limit_raw: Optional[str],
+) -> tuple[Optional[tuple[int, int]], Optional[str]]:
+    """GET /api/v1/scans の任意 offset / limit クエリを検証する純粋関数。
+
+    両方未指定なら (None, None) を返し、従来の全件応答を維持する。
+    不正値や上限超過は入力値を反射せずエラー文を返す。
+    """
+    if offset_raw is None and limit_raw is None:
+        return None, None
+    offset = 0
+    limit = SCANS_DEFAULT_LIMIT
+    if offset_raw is not None:
+        parsed_offset = _parse_bounded_int(offset_raw, low=0, high=SCANS_MAX_OFFSET)
+        if parsed_offset is None:
+            return None, f"offset は 0 以上 {SCANS_MAX_OFFSET} 以下の整数で指定してください"
+        offset = parsed_offset
+    if limit_raw is not None:
+        parsed_limit = _parse_bounded_int(limit_raw, low=1, high=SCANS_MAX_LIMIT)
+        if parsed_limit is None:
+            return None, f"limit は 1 以上 {SCANS_MAX_LIMIT} 以下の整数で指定してください"
+        limit = parsed_limit
+    return (offset, limit), None
+
+
+def paginate_scans(scans: list[dict], offset: int, limit: int) -> tuple[list[dict], bool]:
+    """安定順序済みのスキャン一覧から指定範囲を切り出し、(page_scans, has_more) を返す。"""
+    page = scans[offset:offset + limit]
+    return page, (offset + len(page)) < len(scans)
+
+
 def _upload_destination(filename: str) -> tuple[str, Path, Path]:
     """アップロード名を安全化し、uploads 配下の保存先を返す。"""
     # ブラウザが Windows 形式のフルパスを送る場合も basename だけを使う。
@@ -3018,8 +3071,15 @@ class MonitorServer:
             return JSONResponse({"status": "aborting"})
 
         @app.get("/api/v1/scans")
-        async def api_scans(assessment_id: str = ""):
-            """List all scans found under the output directory (optionally filtered by assessment_id)."""
+        async def api_scans(
+            assessment_id: str = "",
+            offset: Optional[str] = None,
+            limit: Optional[str] = None,
+        ):
+            """List scans found under the output directory (optionally filtered and paginated)."""
+            bounds, err = parse_scans_pagination(offset, limit)
+            if err is not None:
+                return JSONResponse({"error": err}, status_code=400)
             scans = await asyncio.to_thread(self._list_scans)
             if assessment_id:
                 target_aid = assessment_id.strip()
@@ -3033,10 +3093,27 @@ class MonitorServer:
                     if aid == target_aid:
                         filtered.append(sc)
                 scans = filtered
-            return JSONResponse({
-                "scans": scans,
-                "storage": await asyncio.to_thread(self.storage_summary, scans),
-            })
+            storage = await asyncio.to_thread(self.storage_summary, scans)
+            total = len(scans)
+            headers = {"X-Total-Count": str(total)}
+            if bounds is None:
+                return JSONResponse(
+                    {"scans": scans, "storage": storage, "total": total},
+                    headers=headers,
+                )
+            offset_i, limit_i = bounds
+            page_scans, has_more = paginate_scans(scans, offset_i, limit_i)
+            return JSONResponse(
+                {
+                    "scans": page_scans,
+                    "storage": storage,
+                    "total": total,
+                    "offset": offset_i,
+                    "limit": limit_i,
+                    "has_more": has_more,
+                },
+                headers=headers,
+            )
 
         @app.post("/api/v1/scans/prune")
         async def api_scans_prune(request: Request):

@@ -1,17 +1,15 @@
 # Setup 設定宣言・実効フォーム設定 API
 
-既存の通知設定 `GET/POST /api/v1/settings`、フォーム初期値
-`GET /api/config/defaults`、capability manifest を変更せず、読取専用 API を併設する。
-UI Setup 向けに設定キー・適用モード・scan preset 適用後の値と差分を公開する。
-scan 起動経路・設定ファイル・永続化形式・既存 UI の動作は変更しない。
+`wscan/settings_schema.py` は、Dashboard（`/app` Setup / Settings）・CLI・API・設定ファイル・環境変数の各入口が参照する統一設定宣言（`FIELDS` / `PROFILES` / `WIRING` / `SOURCES` / `SETTINGS_PAGE` / `NOT_ON_SCREEN` / `RISKY`）の正本です。
+本ドキュメントでは、そのうち UI Setup 向けに設定キー・適用モード・scan preset 適用後の値と差分を返す読取専用 HTTP API（`GET /api/v1/settings/schema`、`GET /api/v1/settings/effective`）の契約を定義します。これらの読取専用エンドポイント自体は設定を保存せず、既存の通知設定 `GET/POST /api/v1/settings` やフォーム初期値 `GET /api/config/defaults` と併設されます。
 
 ## 宣言と適用範囲
 
-`wscan/settings_schema.py` の `FIELDS` / `PROFILES` から応答を生成する。
+`GET /api/v1/settings/schema` と `GET /api/v1/settings/effective` は `wscan/settings_schema.py` の `FIELDS` / `PROFILES` から応答を生成します。
 serve が `main._load_config` から作る `default_scan_cfg` の設定キーに、
 通常/Agent/Hybrid の実フォーム送信キーを加えた宣言である。
 `capability_matrix_html` は設定ではないため対象外。
-サーバー管理用 retention や engine 内部設定など、YAML 全キーの一覧ではない。
+サーバー管理用 retention やサーバー設定（`wscan/server_settings.py`）など、YAML 全キーの一覧は `WIRING` / `SOURCES` / `SETTINGS_PAGE` / `NOT_ON_SCREEN` で管理され、読取専用 Setup schema 応答には含まれません。
 完全性テストは初期値構築式と、DOM stub 上で実行した3モードの送信関数を照合する。
 
 `toggles` 内は `toggles.headless` のようなドット区切りキー。

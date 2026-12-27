@@ -10,7 +10,7 @@
       node.attributes[k] = String(v);
     }
   };
-  const button = (text, action) => { const node = el('button', text, 'history-btn'); node.type = 'button'; node.addEventListener('click', action); return node; };
+  const button = (text, action, cls = 'history-btn') => { const node = el('button', text, cls); node.type = 'button'; node.addEventListener('click', action); return node; };
   const cell = (row, value, cls) => row.appendChild(el('td', value, cls));
   const knownCount = (value) => typeof value === 'number' && Number.isFinite(value) ? String(value) : '未取得';
   // 履歴の状態ラベルはポータル（history-labels.js）と共有し、生の API 値
@@ -739,6 +739,7 @@
         await refreshSchedules();
       }, unmount() { generation++; runMountCleanups(); closeDialogs(); surfaceEl.hidden = true; surfaceEl.replaceChildren(); },
     };
+    const HISTORY_PAGE_SIZE = 25;
     const history = {
       id: 'history', title: 'スキャン履歴', route: '#/history',
       async mount() {
@@ -747,11 +748,15 @@
         let scansSeq = 0;
         let hasLoaded = false;
         let lastFetchedText = '';
-        onAssessmentChange(() => { scansSeq += 1; });
+        let displayedOffset = 0;
+        let totalScans = 0;
+        let hasMore = false;
+        let loadingPage = false;
+        onAssessmentChange(() => { scansSeq += 1; displayedOffset = 0; loadingPage = false; });
         const card = el('section', undefined, 'findings-detail-pane');
         const controls = el('div', undefined, 'summary-schedule-form');
         const search = el('input'); search.type = 'search'; search.placeholder = '対象 / ID'; setAttr(search, 'aria-label', 'スキャン履歴検索');
-        const refresh = button('更新', () => history.mount());
+        const refresh = button('更新', () => refreshScans(displayedOffset));
         const storage = el('span', '', 'summary-fetched-at');
         const fetched = el('p', '取得中', 'summary-fetched-at');
         const historyStatus = el('div', '', 'ui-status');
@@ -769,37 +774,111 @@
         table.append(head, body);
         tableWrap.append(table);
         card.append(tableWrap);
+        const pagination = el('div', undefined, 'history-pagination');
+        setAttr(pagination, 'role', 'navigation');
+        setAttr(pagination, 'aria-label', 'スキャン履歴ページ切り替え');
+        setAttr(pagination, 'data-testid', 'history-pagination');
+        const prevBtn = button('前へ', () => {
+          if (loadingPage || displayedOffset <= 0) return;
+          const targetOffset = Math.max(0, displayedOffset - HISTORY_PAGE_SIZE);
+          refreshScans(targetOffset, { triggerEl: prevBtn, oppositeEl: nextBtn });
+        }, 'history-btn history-page-btn');
+        setAttr(prevBtn, 'data-testid', 'history-prev');
+        prevBtn.disabled = true;
+        const nextBtn = button('次へ', () => {
+          if (loadingPage || !hasMore) return;
+          const targetOffset = displayedOffset + HISTORY_PAGE_SIZE;
+          refreshScans(targetOffset, { triggerEl: nextBtn, oppositeEl: prevBtn });
+        }, 'history-btn history-page-btn');
+        setAttr(nextBtn, 'data-testid', 'history-next');
+        nextBtn.disabled = true;
+        const pageInfo = el('span', '', 'summary-fetched-at history-page-info');
+        setAttr(pageInfo, 'data-testid', 'history-page-info');
+        setAttr(pageInfo, 'tabindex', '-1');
+        setAttr(pageInfo, 'aria-live', 'polite');
+        pagination.append(prevBtn, pageInfo, nextBtn);
+        card.append(pagination);
         surfaceEl.append(card);
 
         let allScans = null;
+        const getFilteredScans = () => {
+          if (!Array.isArray(allScans)) return [];
+          const q = search.value.toLowerCase();
+          return q
+            ? allScans.filter((s) => `${s.id || ''} ${reader.redactDisplayUrl(s.target || '')}`.toLowerCase().includes(q))
+            : allScans;
+        };
+        const updatePaginationControls = (filteredCount) => {
+          const totalPages = Math.max(1, Math.ceil(totalScans / HISTORY_PAGE_SIZE));
+          const currentPage = Math.min(totalPages, Math.floor(displayedOffset / HISTORY_PAGE_SIZE) + 1);
+          const countOnPage = Array.isArray(allScans) ? allScans.length : 0;
+          if (allScans === null) {
+            pageInfo.textContent = '';
+          } else if (totalScans === 0) {
+            pageInfo.textContent = '全 0 件';
+          } else {
+            const start = countOnPage ? displayedOffset + 1 : 0;
+            const end = displayedOffset + countOnPage;
+            const filterNote = search.value ? `（このページ内の一致: ${filteredCount} / ${countOnPage} 件）` : '';
+            pageInfo.textContent = `全 ${totalScans} 件中 ${start}–${end} 件を表示（${currentPage} / ${totalPages} ページ）${filterNote}`;
+          }
+          prevBtn.disabled = loadingPage || allScans === null || displayedOffset <= 0;
+          nextBtn.disabled = loadingPage || allScans === null || !hasMore;
+        };
+        const shouldRestorePaginationFocus = (triggerEl) => {
+          if (typeof document === 'undefined' || !('activeElement' in document)) return true;
+          const active = document.activeElement;
+          return !active || active === document.body || active === document.documentElement || active === triggerEl;
+        };
+        const restorePaginationFocus = (focusOpts) => {
+          if (!focusOpts || !shouldRestorePaginationFocus(focusOpts.triggerEl)) return;
+          const candidates = [focusOpts.triggerEl, focusOpts.oppositeEl, pageInfo, search];
+          for (const target of candidates) {
+            if (target && !target.disabled && typeof target.focus === 'function') {
+              target.focus();
+              return;
+            }
+          }
+        };
         const renderFiltered = () => {
           body.replaceChildren();
           if (allScans === null) {
             addScanRows(body, null);
+            updatePaginationControls(0);
             return;
           }
-          const q = search.value.toLowerCase();
-          const filtered = q
-            ? allScans.filter((s) => `${s.id || ''} ${reader.redactDisplayUrl(s.target || '')}`.toLowerCase().includes(q))
-            : allScans;
+          const filtered = getFilteredScans();
           addScanRows(body, filtered, {
-            myGen: current, statusEl: historyStatus, onDeleted: refreshScans, inFlight,
+            myGen: current, statusEl: historyStatus, onDeleted: () => refreshScans(displayedOffset), inFlight,
             afterFocusEl: historyStatus, fallbackFocusEl: search,
           });
+          updatePaginationControls(filtered.length);
         };
-        const refreshScans = async () => {
+        const refreshScans = async (requestedOffset = displayedOffset, options = null) => {
+          const targetOffset = Number.isInteger(requestedOffset) && requestedOffset >= 0 ? requestedOffset : 0;
+          const clamped = Boolean(options && options.clamped);
+          const focusOpts = options && options.triggerEl ? options : null;
           const mySeq = ++scansSeq;
           const myAssessment = getActiveAssessmentId();
+          loadingPage = true;
+          updatePaginationControls(getFilteredScans().length);
           let data = null;
           try {
-            data = await reader.scans();
+            data = await reader.scans({ offset: targetOffset, limit: HISTORY_PAGE_SIZE });
           } catch (_) {
             data = null;
           }
-          if (current !== generation || mySeq !== scansSeq || getActiveAssessmentId() !== myAssessment) return 'stale';
+          if (current !== generation || mySeq !== scansSeq || getActiveAssessmentId() !== myAssessment) {
+            if (current === generation && mySeq === scansSeq) loadingPage = false;
+            return 'stale';
+          }
+          loadingPage = false;
           if (!data || !Array.isArray(data.scans)) {
             if (!hasLoaded) {
               allScans = null;
+              displayedOffset = 0;
+              totalScans = 0;
+              hasMore = false;
               storage.textContent = '';
               fetched.textContent = '一覧を取得できませんでした（「更新」で再取得してください）。';
               renderFiltered();
@@ -809,21 +888,35 @@
               fetched.textContent = lastFetchedText
                 ? `${lastFetchedText}（再取得失敗・表示は古い状態です）`
                 : '一覧を更新できませんでした（表示は古い状態です）。';
+              updatePaginationControls(getFilteredScans().length);
             }
+            restorePaginationFocus(focusOpts);
             return false;
+          }
+          const respTotal = typeof data.total === 'number' && data.total >= 0 ? data.total : data.scans.length;
+          // 削除などで末尾ページが空になった場合は、1回だけ最後の有効ページへ補正して再取得する。
+          if (!clamped && data.scans.length === 0 && respTotal > 0 && targetOffset > 0) {
+            const nextOffset = Math.floor((respTotal - 1) / HISTORY_PAGE_SIZE) * HISTORY_PAGE_SIZE;
+            if (nextOffset < targetOffset) {
+              return refreshScans(nextOffset, { ...(focusOpts || {}), clamped: true });
+            }
           }
           hasLoaded = true;
           if (typeof table.removeAttribute === 'function') table.removeAttribute('data-stale');
+          displayedOffset = targetOffset;
           allScans = data.scans;
+          totalScans = respTotal;
+          hasMore = Boolean(data.has_more);
           storage.textContent = data.storage && typeof data.storage.total_bytes === 'number'
             ? `使用量 ${data.storage.total_bytes} B` : '';
           lastFetchedText = fetchedAtNote(new Date(), allScans.some(isRunning));
           fetched.textContent = lastFetchedText;
           renderFiltered();
+          restorePaginationFocus(focusOpts);
           return true;
         };
         search.addEventListener('input', renderFiltered);
-        await refreshScans();
+        await refreshScans(0);
       },
       unmount() { generation++; runMountCleanups(); closeDialogs(); surfaceEl.hidden = true; surfaceEl.replaceChildren(); },
     };

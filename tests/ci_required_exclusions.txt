@@ -319,7 +319,6 @@ tests/test_server_security.py # excluded from required CI selection
 tests/test_server_settings.py # excluded from required CI selection
 tests/test_session_ending_link.py # excluded from required CI selection
 tests/test_session_guard.py # excluded from required CI selection
-tests/test_settings_schema.py # excluded from required CI selection
 tests/test_setup_accounts_flows_and_hybrid.py # excluded from required CI selection
 tests/test_setup_capability_check_enumeration.py # excluded from required CI selection
 tests/test_setup_readiness_panel.py # excluded from required CI selection
