@@ -540,6 +540,7 @@ Vulix の UI は、当初 `templates/dashboard.html` という単一の大規模
 | `report_lang` | `output.language` | - | 設定ファイル | 設定ファイル | 設定ファイル |
 | `output_dir` | `output.dir` | - | 設定ファイル | 設定ファイル | 内蔵 |
 | `payloads_file` | `output.payloads_file` | - | 設定ファイル | 設定ファイル | 内蔵 |
+| `test_values` | `test_values` | - | 設定ファイル | 設定ファイル | 設定ファイル |
 <!-- precedence:end -->
 
 ### 6.3 環境変数だけで渡すもの

@@ -19,7 +19,10 @@ import urllib.request
 
 import pytest
 
-from wscan.settings_schema import FIELDS, PROFILES, SCHEMA_VERSION, build_settings_schema
+from wscan.settings_schema import (
+    FIELDS, NOT_ON_SCREEN, PROFILES, SCHEMA_VERSION,
+    build_settings_schema, validate_ui_exposure,
+)
 from fastapi.testclient import TestClient
 import wscan.check_catalog as check_catalog
 from wscan.monitor import MonitorServer
@@ -92,22 +95,35 @@ def _run_node(script: str) -> dict:
 
 
 def test_every_declared_key_reachable_in_some_tab():
-    """Verify that every key in FIELDS is reachable in one of the 5 tabs or top header."""
+    """Verify every exposed key in FIELDS is reachable in a tab, and unexposed keys are explicitly excluded."""
     declared_keys = {f["key"] for f in FIELDS}
     assert len(declared_keys) == len(FIELDS)
     assert "execution_profile" in declared_keys
+    assert validate_ui_exposure(FIELDS) == []
 
+    unexposed_keys = {
+        f["key"] for f in FIELDS
+        if f.get("ui_exposed") is False or f.get("metadata", {}).get("ui_exposed") is False
+    }
+    exposed_keys = declared_keys - unexposed_keys
+    # 画面未露出として宣言した項目は NOT_ON_SCREEN にも理由付きで明示すること。
+    assert unexposed_keys <= set(NOT_ON_SCREEN)
+    assert all(NOT_ON_SCREEN[k].strip() for k in unexposed_keys)
+
+    schema = build_settings_schema()
     script = f"""
-const {{ TAB_DEFINITIONS, FIELD_TAB_MAP }} = require('./templates/ui/setup-module.js');
+const {{ TAB_DEFINITIONS, FIELD_TAB_MAP, renderSetupView }} = require('./templates/ui/setup-module.js');
 
 const tabIds = new Set(TAB_DEFINITIONS.map(t => t.id));
 const persistentKeys = new Set(['url', 'agent_mode', 'hybrid_mode']);
 
-const declaredKeys = {json.dumps(list(declared_keys))};
+const exposedKeys = {json.dumps(sorted(exposed_keys))};
+const unexposedKeys = {json.dumps(sorted(unexposed_keys))};
 const missingKeys = [];
 const invalidTabKeys = [];
+const unexposedMapped = [];
 
-for (const key of declaredKeys) {{
+for (const key of exposedKeys) {{
   if (persistentKeys.has(key)) continue;
   const mappedTab = FIELD_TAB_MAP[key];
   if (!mappedTab) {{
@@ -117,10 +133,48 @@ for (const key of declaredKeys) {{
   }}
 }}
 
+for (const key of unexposedKeys) {{
+  if (persistentKeys.has(key) || FIELD_TAB_MAP[key]) {{
+    unexposedMapped.push(key);
+  }}
+}}
+
+// renderSetupView が ui_exposed=false の項目を描画しないことも確認する。
+const renderedKeys = [];
+function makeElement(tag) {{
+  const children = [];
+  const attrs = {{}};
+  return {{
+    tagName: tag,
+    children,
+    hidden: false,
+    className: '',
+    value: '',
+    dataset: {{}},
+    style: {{}},
+    setAttribute(k, v) {{
+      attrs[k] = String(v);
+      if (k === 'data-setting-key') renderedKeys.push(String(v));
+    }},
+    getAttribute(k) {{ return attrs[k] !== undefined ? attrs[k] : null; }},
+    removeAttribute(k) {{ delete attrs[k]; }},
+    appendChild(c) {{ children.push(c); }},
+    replaceChildren(...c) {{ children.length = 0; children.push(...c); }},
+    addEventListener() {{}},
+    classList: {{ add() {{}}, remove() {{}}, toggle() {{}} }},
+    querySelector() {{ return null; }},
+    querySelectorAll() {{ return []; }},
+  }};
+}}
+renderSetupView(makeElement('div'), {json.dumps(schema)}, {{ document: {{ createElement: makeElement }} }});
+const renderedUnexposed = unexposedKeys.filter(k => renderedKeys.includes(k));
+
 console.log(JSON.stringify({{
   tabCount: TAB_DEFINITIONS.length,
   missingKeys,
   invalidTabKeys,
+  unexposedMapped,
+  renderedUnexposed,
   totalMapped: Object.keys(FIELD_TAB_MAP).length + persistentKeys.size,
 }}));
 """
@@ -128,7 +182,9 @@ console.log(JSON.stringify({{
     assert result["tabCount"] == 5
     assert result["missingKeys"] == []
     assert result["invalidTabKeys"] == []
-    assert result["totalMapped"] == len(declared_keys)
+    assert result["unexposedMapped"] == []
+    assert result["renderedUnexposed"] == []
+    assert result["totalMapped"] == len(exposed_keys)
 
 
 def test_execution_profile_is_exposed_and_sent_in_agent_start_payload():

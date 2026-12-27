@@ -82,6 +82,7 @@ def _altered_values(tmp_path):
         "notifications.webhook_url": "http://127.0.0.1:5/hook", "notifications.min_severity": "low",
         "output.language": "en", "output.dir": str(tmp_path / "reports"),
         "output.payloads_file": file("payloads.yaml"),
+        "test_values": {"defaults": {"hint.email": "altered@example.invalid"}},
     }
     return values
 
@@ -123,8 +124,11 @@ def test_precedence_table_matches_the_three_entry_points(tmp_path, monkeypatch):
     values = _altered_values(tmp_path)
     altered = yaml.safe_load(base_file.read_text(encoding="utf-8"))
     for path, value in values.items():
-        section, name = path.split(".", 1)
-        altered.setdefault(section, {})[name] = value
+        if "." in path:
+            section, name = path.split(".", 1)
+            altered.setdefault(section, {})[name] = value
+        else:
+            altered[path] = value
     altered_file.write_text(yaml.safe_dump(altered), encoding="utf-8")
 
     before = _run_entries(tmp_path, monkeypatch, base_file)

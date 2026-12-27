@@ -321,6 +321,9 @@ def test_audit_write_read_roundtrip_all_actions(tmp_path: Path, monkeypatch):
         "context_chat_create": ("conv_1 scan=20261225_120000", "conv_1 scan=20261225_120000"),
         "context_chat_turn": ("conv_1 status=completed items=2", "conv_1 status=completed items=2"),
         "context_chat_delete": ("conv_1", "conv_1"),
+        "test_values_save": ("revision=2 rules=3 profiles=1", "revision=2 rules=3 profiles=1"),
+        "test_values_reset": ("revision=3 rules=3 profiles=1", "revision=3 rules=3 profiles=1"),
+        "test_values_import": ("revision=4 rules=5 profiles=2", "revision=4 rules=5 profiles=2"),
     }
     assert set(cases) == AUDIT_DETAIL_ACTIONS
     for act, (raw_detail, _) in cases.items():

@@ -31,7 +31,10 @@ def test_values_router(server):
     def error(exc, status=400):
         return JSONResponse({"error": str(exc)}, status_code=status)
 
-    def store(request, config, revision, action):
+    def audit_detail(config):
+        return f"revision={config['revision']} rules={len(config['rules'])} profiles={len(config['profiles'])}"
+
+    def store(config, revision):
         def change(settings):
             before = rules.validate(settings.get("test_values", {}))
             if type(revision) is not int or revision != before["revision"]:
@@ -44,9 +47,7 @@ def test_values_router(server):
             return error("別の操作で更新されました。最新の revision でやり直してください。", 409)
         except Exception:
             return error("保存できませんでした。", 500)
-        server._audit(action, server._client_ip(request),
-                      f"revision={config['revision']} rules={len(config['rules'])} profiles={len(config['profiles'])}")
-        return JSONResponse(rules.describe(config))
+        return None
 
     @router.get("")
     async def get_values():
@@ -63,7 +64,11 @@ def test_values_router(server):
             return refused
         try:
             body = await body_of(request)
-            return store(request, rules.validate(body), body.get("revision"), "test_values_save")
+            config = rules.validate(body)
+            if refused := store(config, body.get("revision")):
+                return refused
+            server._audit("test_values_save", server._client_ip(request), audit_detail(config))
+            return JSONResponse(rules.describe(config))
         except rules.ValueErrorConfig as exc:
             return error(exc)
 
@@ -81,7 +86,10 @@ def test_values_router(server):
                 config["defaults"].pop(kind, None)
             else:
                 raise rules.ValueErrorConfig("変更できない組み込み値です。")
-            return store(request, config, body.get("revision"), "test_values_reset")
+            if refused := store(config, body.get("revision")):
+                return refused
+            server._audit("test_values_reset", server._client_ip(request), audit_detail(config))
+            return JSONResponse(rules.describe(config))
         except rules.ValueErrorConfig as exc:
             return error(exc)
 
@@ -135,7 +143,10 @@ def test_values_router(server):
             diff = {key: before[key] != incoming[key] for key in ("defaults", "rules", "profiles", "active_profile")}
             if body.get("confirm") is not True:
                 return JSONResponse({"valid": True, "revision": before["revision"], "changed": diff})
-            return store(request, incoming, body.get("revision"), "test_values_import")
+            if refused := store(incoming, body.get("revision")):
+                return refused
+            server._audit("test_values_import", server._client_ip(request), audit_detail(incoming))
+            return JSONResponse(rules.describe(incoming))
         except rules.ValueErrorConfig as exc:
             return error(exc)
 
