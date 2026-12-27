@@ -1616,7 +1616,7 @@ def _resolve_serve_llm(cfg: dict, monitor, *, mode: str, request_source: str = "
     return resolve_request_connection(
         cfg, yaml_cfg=yaml_cfg, default_scan_cfg=default_cfg,
         saved_raw=saved_raw, corrupt_backup=corrupt, mode=mode,
-        request_source=request_source,
+        request_source=request_source, scan_request=True,
     )
 
 

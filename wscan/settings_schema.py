@@ -679,9 +679,12 @@ def _not_on_screen(reason, names):
 NOT_ON_SCREEN: dict[str, str] = {
     **_not_on_screen("配信の内部調整。設定ファイルで指定する", "ws_send_timeout_seconds"),
     **_not_on_screen("CLI の triage だけが使う。serve の検査は呼び出さない", "laya"),
-    **_not_on_screen("接続の編集画面で提供予定",
-                     "llm_connection llm_connections role_connections llm_fallback llm_runtime llm_concurrency "
-                     "llm_env_model llm_api_keys llm_budget_tokens llm_budget_cost_usd llm_budget_yaml"),
+    **_not_on_screen("環境変数で管理する資格情報であり、値や環境変数名を画面に保存しない",
+                     "llm_env_model llm_api_keys"),
+    **_not_on_screen("検査の接続・役割・予算は /app Settings の LLM 画面で管理する。CLI/YAML の直接指定は画面に複製しない",
+                     "llm_connection llm_connections role_connections llm_fallback llm_budget_tokens llm_budget_cost_usd"),
+    **_not_on_screen("対話/助言 runtime の内部設定であり、検査画面からは変更しない",
+                     "llm_runtime llm_concurrency llm_budget_yaml"),
     **_not_on_screen("対応する操作の画面で提供予定", "previous_scan_dir"),
     **_not_on_screen("起動時の設定。画面から変えると到達できなくなるか、公開範囲が変わる",
                      "host port auth_token insecure open_browser monitor_enabled"),

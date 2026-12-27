@@ -4716,7 +4716,7 @@ class MonitorServer:
         try:
             resolve_request_connection(
                 config, yaml_cfg=yaml_cfg, default_scan_cfg=self.default_scan_cfg,
-                saved_raw=saved_raw, corrupt_backup=corrupt, mode=mode,
+                saved_raw=saved_raw, corrupt_backup=corrupt, mode=mode, scan_request=True,
             )
         except RequestConnectionError as exc:
             return exc.message, exc.reason_code, exc.status

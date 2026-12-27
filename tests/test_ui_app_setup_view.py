@@ -1418,3 +1418,28 @@ def test_setup_start_scan_accepted_navigates_and_updates_context():
             )
         finally:
             page.close()
+
+
+def test_scan_payload_uses_saved_llm_or_explicit_connection_without_conflicts():
+    script = r"""
+const { buildScanPayload } = require('./templates/ui/setup-module.js');
+const values = { cfgInputUrl: 'http://127.0.0.1:8000', cfgLlm: 'openai_compatible',
+  cfgLlmConnection: 'saved', cfgLlmBaseUrl: 'https://old.example/v1', cfgOpenaiModel: 'old-model',
+  cfgLlmSendPolicy: 'external_explicit', cfgAllowedLlmEndpoints: 'https://old.example' };
+const toggles = {};
+const saved = buildScanPayload('normal', { values, toggles, checks: ['xss'] });
+values.cfgLlmConnection = 'demo-connection';
+const selected = buildScanPayload('hybrid', { values, toggles, checks: ['xss'] });
+values.cfgLlmConnection = 'legacy';
+const legacy = buildScanPayload('agent', { values, toggles, checks: ['xss'] });
+console.log(JSON.stringify({ saved, selected, legacy }));
+"""
+    proc = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, check=True, cwd=ROOT)
+    result = json.loads(proc.stdout)
+    for mode in ("saved", "selected"):
+        payload = result[mode]
+        assert payload.get("llm_connection") == ("demo-connection" if mode == "selected" else None)
+        for key in ("llm", "openai_base_url", "openai_model", "role_models", "llm_send_policy", "allowed_llm_endpoints"):
+            assert key not in payload
+    assert result["legacy"]["llm"] == "openai_compatible"
+    assert result["legacy"]["openai_base_url"] == "https://old.example/v1"

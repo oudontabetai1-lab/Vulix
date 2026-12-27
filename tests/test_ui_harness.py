@@ -9,6 +9,8 @@ Verifies:
 from __future__ import annotations
 
 import json
+import ast
+import contextlib
 import logging
 import os
 import struct
@@ -20,6 +22,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from tests.ui_harness import (
+    _mock_llm_server,
     SAFE_EXTRA_ENV_KEYS,
     SAFE_PASSTHROUGH_KEYS,
     build_sanitized_env,
@@ -35,6 +38,68 @@ from tests.ui_harness import (
     seed_baseline_settings,
     UIHarness,
 )
+
+
+@pytest.mark.parametrize('raise_inside', [False, True])
+def test_mock_llm_helper_is_loopback_only_and_cleans_up(raise_inside, loopback_only):
+    import threading
+    from urllib.parse import urlsplit
+    import httpx
+
+    before = set(threading.enumerate())
+    owned = set()
+    with pytest.raises(RuntimeError, match='dummy cleanup') if raise_inside else contextlib.nullcontext():
+        with _mock_llm_server() as (url, hits, failures):
+            destination = urlsplit(url)
+            assert destination.hostname == '127.0.0.1'
+            assert destination.port and destination.port != 11434
+            owned = set(threading.enumerate()) - before
+            assert len(owned) == 1
+            with httpx.Client(trust_env=False) as client:
+                assert client.get(url + '/models').json()['data'] == [{'id': 'saved-m1'}]
+                failures['left'] = 1
+                assert client.get(url + '/models').status_code == 503
+                assert client.get(url + '/models').status_code == 200
+                redirect = client.get(url + '/redir/test')
+                assert redirect.status_code == 307
+                assert redirect.headers['location'].startswith(url + '/')
+            assert len(hits) == 4
+            if raise_inside:
+                raise RuntimeError('dummy cleanup')
+    assert all(not thread.is_alive() for thread in owned)
+    with httpx.Client(trust_env=False) as client, pytest.raises(httpx.ConnectError):
+        client.get(url + '/models')
+    assert loopback_only == []
+
+
+def test_mock_llm_helper_keeps_harness_dependencies_isolated():
+    tree = ast.parse(Path(__file__).with_name('ui_harness.py').read_text())
+    helper = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == '_mock_llm_server')
+    # 信頼した補助へ製品コードや別のテスト群を持ち込まない。
+    imports = [node for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))]
+    names = [alias.name for node in imports if isinstance(node, ast.Import) for alias in node.names]
+    names += [node.module for node in imports if isinstance(node, ast.ImportFrom)]
+    import sys
+    assert all(name.split('.')[0] in sys.stdlib_module_names | {'pytest', 'playwright', '__future__'} for name in names)
+    assert not any(isinstance(node, ast.ImportFrom) and node.level for node in ast.walk(helper))
+
+
+def test_untrusted_copy_of_mock_llm_helper_is_still_rejected(tmp_path):
+    from scripts import ci_test_selection as selection
+
+    source = Path(__file__).with_name('ui_harness.py').read_text()
+    tests = tmp_path / 'tests'
+    tests.mkdir()
+    for name in ('ui_harness', 'untrusted_llm_helper'):
+        (tests / f'{name}.py').write_text(source)
+        consumer = tests / 'test_consumer.py'
+        consumer.write_text(f'from tests.{name} import _mock_llm_server\n'
+                            'def test_probe():\n    with _mock_llm_server():\n        pass\n')
+        problems = selection.attack_problems(tmp_path, [('tests/test_consumer.py', '')])
+        if name == 'ui_harness':
+            assert problems == []
+        else:
+            assert problems and any('danger-module:untrusted_llm_helper' in problem for problem in problems)
 
 
 @pytest.fixture(autouse=True)

@@ -1030,6 +1030,8 @@
 
     const scope = api.createScope();
     const dom = buildSettingsDOM(container);
+    const llmSettings = global.VulixLLMSettingsModule && typeof global.VulixLLMSettingsModule.create === 'function'
+      ? global.VulixLLMSettingsModule.create({ api: api, container: container }) : null;
     if (global.VulixContextHelp && typeof global.VulixContextHelp.attachContextHelp === 'function') {
       global.VulixContextHelp.attachContextHelp(container, {
         locale: (typeof document !== 'undefined' && document.documentElement && document.documentElement.lang) || 'ja',
@@ -1922,6 +1924,7 @@
           global.VulixConfirmDialog.closeActive();
         }
         scope.cancelAll('Settings view destroyed');
+        if (llmSettings) llmSettings.destroy();
         container.replaceChildren();
       },
       reload: function () {
@@ -1931,6 +1934,7 @@
         loadMailSettings();
         loadServerSettings();
         loadConfigData();
+        if (llmSettings) llmSettings.reload();
       },
     };
   }

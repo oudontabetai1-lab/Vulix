@@ -619,6 +619,7 @@
     'header_scope_enforce': 'cfgHeaderScopeEnforce',
     'popup_header_intercept': 'cfgPopupHeaderIntercept',
     'llm': 'cfgLlm',
+    'llm_connection': 'cfgLlmConnection',
     'ollama_model': 'cfgOllamaModel',
     'openai_model': 'cfgOpenaiModel',
     'gemini_model': 'cfgGeminiModel',
@@ -1084,11 +1085,26 @@
     };
 
     const url = getVal('cfgInputUrl').trim();
+    const applyLlmConnectionChoice = (payload) => {
+      if (doc?.getElementById('cfgLlmConnection')?.dataset?.loadFailed === 'true') return payload;
+      const choice = getVal('cfgLlmConnection').trim();
+      if (!choice || choice === 'legacy') return payload;
+      if (choice !== 'saved') payload.llm_connection = choice;
+      // Untouched provider/model/policy controls must not override saved roles or a selected connection.
+      ['llm', 'hybrid_llm', 'ollama_model', 'openai_model', 'gemini_model', 'claude_model', 'agent_model', 'hybrid_model',
+        'openai_base_url', 'ollama_url', 'agent_ollama_url', 'hybrid_ollama_url', 'role_models',
+        'llm_send_policy', 'allow_external_llm', 'allowed_llm_endpoints'].forEach((key) => delete payload[key]);
+      if (choice === 'saved' && doc?.getElementById('cfgLlmConnection')?.dataset?.hasAssignments === 'false') {
+        payload.llm = 'none';
+        if (mode === 'hybrid') payload.hybrid_llm = 'none';
+      }
+      return payload;
+    };
 
     if (mode === 'agent') {
       const agentChecks = getChecks('agent');
       const toggles = getToggles();
-      return {
+      return applyLlmConnectionChoice({
         url: url,
         agent_mode: true,
         report_lang: getVal('cfgReportLang') || 'ja',
@@ -1121,14 +1137,14 @@
         storage_state: getVal('cfgStorageState').trim(),
         headless: true,
         open_report: true,
-      };
+      });
     }
 
     if (mode === 'hybrid') {
       const selectedChecks = getChecks('hybrid');
       const checks = selectedChecks;
       const toggles = getToggles();
-      return {
+      return applyLlmConnectionChoice({
         url: url,
         hybrid_mode: true,
         hybrid_llm: getVal('hybridLlm') || 'claude',
@@ -1229,7 +1245,7 @@
         popup_header_intercept: Boolean(toggles.popup_header_intercept),
         storage_state: getVal('cfgStorageState').trim(),
         ...buildEngineFields(getVal, hasField, toggles),
-      };
+      });
     }
 
     // Default: normal mode
@@ -1331,7 +1347,7 @@
       ...buildEngineFields(getVal, hasField, toggles),
     };
 
-    return config;
+    return applyLlmConnectionChoice(config);
   }
 
   /**
@@ -3740,7 +3756,10 @@
           } else {
             const elId = KEY_TO_ID_MAP[key];
             const el = (elId && typeof doc.getElementById === 'function') ? doc.getElementById(elId) : null;
-            if (el) el.value = value != null ? String(value) : '';
+            if (el) {
+              const previous = el.value; el.value = value != null ? String(value) : '';
+              if (el.value !== previous && /llm|model/i.test(key)) doc.getElementById('cfgLlmConnection')?.useScreen?.();
+            }
           }
         }
       }
@@ -3976,7 +3995,9 @@
     });
 
     // ─── Start Scan Click Validation & Submission ────────────────
-    startBtn.addEventListener('click', () => {
+    startBtn.addEventListener('click', async () => {
+      const ready = doc.getElementById('cfgLlmConnection')?.llmReady;
+      if (ready) { await ready; if (!isSetupActive()) return; }
       if (totpPreviewInFlight) {
         showStartError('TOTP QR の読み取りが完了するまでスキャンを開始できません。');
         return;
@@ -4552,6 +4573,8 @@
     }
 
     async function runPreflight() {
+      const llmReady = doc.getElementById('cfgLlmConnection')?.llmReady;
+      if (llmReady) await llmReady;
       if (runPreflightBtn) runPreflightBtn.disabled = true;
       if (preflightBtn) preflightBtn.disabled = true;
       if (prelaunchRerunBtn) prelaunchRerunBtn.disabled = true;
@@ -4808,6 +4831,64 @@
         capabilityReader: capabilityReader,
         capabilityManifest: capabilityManifest,
       }));
+      // Settings selection is ephemeral. The server applies saved roles when the provider controls are omitted.
+      const llmPanel = doc.getElementById('setupPanel-ai') || doc.getElementById('cfgTab-llm');
+      if (llmPanel && !doc.getElementById('cfgLlmConnection')) {
+        const row = doc.createElement('div'); row.className = 'cfg-field';
+        const label = doc.createElement('label'); label.htmlFor = 'cfgLlmConnection'; label.textContent = '検査で使う LLM 設定'; row.appendChild(label);
+        const select = doc.createElement('select'); select.id = 'cfgLlmConnection'; select.className = 'ui-input';
+        const saved = doc.createElement('option'); saved.value = 'saved'; saved.textContent = '保存した設定を使う'; select.appendChild(saved);
+        const legacy = doc.createElement('option'); legacy.value = 'legacy'; legacy.textContent = 'この画面のプロバイダー指定を使う'; select.appendChild(legacy);
+        select.value = 'legacy';
+        let chosen = false, hasAssignments = false, loadFailed = false;
+        row.appendChild(select);
+        const help = doc.createElement('p'); help.className = 'cfg-field-hint'; help.textContent = '接続を選ぶと、画面のプロバイダー・URL・モデル指定は送信しません。無効な接続と読めない接続は選べません。'; row.appendChild(help);
+        llmPanel.prepend(row);
+        const updateChoice = () => {
+          if (loadFailed) { select.value = 'legacy'; select.dataset.loadFailed = 'true'; saved.disabled = true; }
+          const manual = select.value === 'legacy';
+          const table = doc.getElementById('setupLlmEffectiveTable');
+          const effectiveBox = doc.getElementById('setupLlmEffectiveBox');
+          if (effectiveBox) effectiveBox.hidden = !manual;
+          if (table) table.hidden = !manual;
+          const probe = doc.getElementById('setupLlmProbeBox');
+          if (probe) probe.hidden = !manual;
+          help.removeAttribute('role');
+          if (loadFailed) { help.textContent = '接続一覧を読み込めません。保存した設定は使われません。この画面の指定を使います。サーバーと認証を確認して画面を読み直してください。'; help.setAttribute('role', 'alert'); return; }
+          help.textContent = select.value === 'saved' && !hasAssignments ? '画面で保存した役割の割り当てがありません。LLM を使わない検査になります。使う接続をこの一覧から選ぶか、Settings で役割に割り当ててください。' : manual ? 'この画面のプロバイダー・URL・モデル指定を使います。'
+            : '下のプロバイダー・URL・モデルの入力値と役割別の表は使いません。実効の接続・モデルは保存設定からサーバーが決定します。接続のテストとモデル一覧は Settings で確認できます。変更するには「この画面のプロバイダー指定を使う」を選んでください。';
+        };
+        select.useScreen = () => { chosen = true; select.value = 'legacy'; updateChoice(); };
+        select.addEventListener('change', () => { chosen = true; updateChoice(); }); updateChoice();
+        ['cfgLlm', 'cfgLlmBaseUrl', 'cfgOllamaUrl', 'agentOllamaUrl', 'hybridOllamaUrl', 'cfgOllamaModel', 'cfgOpenaiModel', 'cfgGeminiModel', 'cfgClaudeModel',
+          'agentLlm', 'agentModel', 'hybridLlm', 'hybridModel', 'cfgPlannerModel', 'cfgPayloadModel',
+          'cfgAdaptiveModel', 'cfgTriageModel', 'cfgReportModel', 'cfgLlmSendPolicy', 'cfgAllowExternalLlm',
+          'cfgAllowedLlmEndpoints'].forEach((id) => {
+          const control = doc.getElementById(id);
+          if (!control) return;
+          const changed = () => { chosen = true; if (select.value !== 'legacy') { select.value = 'legacy'; updateChoice(); } };
+          control.addEventListener('change', changed);
+
+        });
+        const llmScope = options.api && typeof options.api.createScope === 'function' ? options.api.createScope() : options.api;
+        if (llmScope && typeof llmScope.get === 'function') {
+          select.llmReady = llmScope.get('/api/v1/settings/llm').then((res) => {
+            if (!select.isConnected) return;
+            if (!res?.ok) { loadFailed = true; updateChoice(); return; }
+            hasAssignments = Boolean(res.data?.has_assignments);
+            select.dataset.hasAssignments = String(hasAssignments);
+            if (!chosen) select.value = hasAssignments ? 'saved' : 'legacy';
+            updateChoice();
+            (res.data?.connections || []).filter((c) => c.enabled && c.active && !c.unreadable).forEach((c) => {
+              const option = doc.createElement('option'); option.value = c.id; option.textContent = `${c.name || c.id} (${c.provider}, ${{saved:'画面で保存',yaml:'設定ファイル',env:'環境変数'}[c.source] || '内蔵'})`; select.appendChild(option);
+            });
+          }).catch(() => { if (select.isConnected) { loadFailed = true; updateChoice(); } });
+        }
+        if (instance && typeof instance.destroy === 'function' && llmScope?.cancelAll) {
+          const originalDestroy = instance.destroy.bind(instance);
+          instance.destroy = () => { llmScope.cancelAll('Scan Setup left'); originalDestroy(); };
+        }
+      }
       return instance || true;
     } catch (err) {
       if (typeof options.onUnavailable === 'function') {

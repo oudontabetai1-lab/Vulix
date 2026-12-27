@@ -4,12 +4,11 @@
 """
 from __future__ import annotations
 
-import asyncio, json, socket, threading
-from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import asyncio, json, socket
 from urllib.parse import quote, quote_plus
 
 import httpx, pytest
+from tests.ui_harness import _mock_llm_server
 from fastapi.testclient import TestClient
 
 from wscan import (attack_planner, checkpoint as checkpoint_mod, llm_client, llm_gate, llm_privacy,
@@ -23,55 +22,6 @@ BASE_API, CONNS_API = "/api/v1/settings/llm", "/api/v1/settings/llm/connections"
 SAVED_KEY, SAVED_HDR, ENV_KEY = 'sk-saved/key+99="q"&88', 'hdr-saved/val+55="p"&66', "sk-env-must-never-leak-112233"
 
 
-@contextmanager
-def _mock_llm_server():
-    """127.0.0.1:0 で 4 provider 応答 + 307 転送を返す実 HTTP 模擬サーバー。"""
-    hits: list[dict] = []
-    fail_once, lock = {"left": 0}, threading.Lock()
-    routes = {
-        "/models": {"data": [{"id": "saved-m1"}]},
-        "/api/tags": {"models": [{"name": "saved-ollama"}]},
-        "/chat/completions": {"id": "c1", "object": "chat.completion", "created": 1, "model": "m-oai",
-                              "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok-openai"}, "finish_reason": "stop"}],
-                              "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}},
-        "/api/chat": {"model": "m-oll", "created_at": "2026-01-01T00:00:00Z", "message": {"role": "assistant", "content": "ok-chat"}, "done": True},
-        "/v1/messages": {"id": "m1", "type": "message", "role": "assistant", "model": "claude-saved",
-                         "content": [{"type": "text", "text": "ok-claude"}], "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 2}},
-    }
-
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *_a): pass
-        def _send(self, code: int, data: bytes, ctype: str = "application/json"):
-            self.send_response(code); self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
-        def _handle(self, method: str):
-            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8", "replace")
-            with lock:
-                hits.append({"method": method, "path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}, "body": raw})
-                if fail_once["left"] > 0:
-                    fail_once["left"] -= 1; self.send_response(503); self.end_headers(); return
-            if self.path.startswith("/redir/"):
-                self.send_response(307); self.send_header("Location", f"http://127.0.0.1:{srv.server_address[1]}/redirected-target"); self.end_headers(); return
-            if self.path.endswith("/api/generate"):
-                if json.loads(raw or "{}").get("stream"):
-                    self._send(200, (json.dumps({"response": '{"fields":[{"name":"q","priority":1}],"page_purpose":"t"}', "done": True}) + "\n").encode(), "application/x-ndjson"); return
-                payload = {"response": "ok-ollama"}
-            elif ":generateContent" in self.path:
-                payload = {"candidates": [{"content": {"parts": [{"text": "ok-gemini"}]}}]}
-            else:
-                payload = next((v for k, v in routes.items() if self.path.endswith(k)), None)
-                if payload is None:
-                    self.send_response(404); self.end_headers(); return
-            self._send(200, json.dumps(payload).encode())
-        do_GET = lambda self: self._handle("GET")
-        do_POST = lambda self: self._handle("POST")
-
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    t = threading.Thread(target=srv.serve_forever, daemon=True); t.start()
-    try:
-        yield f"http://127.0.0.1:{srv.server_address[1]}", hits, fail_once
-    finally:
-        srv.shutdown(); srv.server_close(); t.join(timeout=2)
 
 
 @pytest.fixture

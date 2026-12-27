@@ -99,7 +99,7 @@ WebSocket（`/ws`）経由のリアルタイム通知を受信・処理するク
 | **Crawl** | `templates/ui/crawl-module.js` | サイト巡回構造と観測投影の可視化。5 つの表示モード（SVG インタラクティブグラフ、ツリーエクスプローラー、テーブルリスト、知識ビュー、タスクビュー）。ノード詳細ドロワー（フォーム、入力パラメータ、検出脆弱性）と証跡参照リンク。 |
 | **Findings** | `templates/ui/findings-module.js` | 検出脆弱性の一覧・詳細分割表示（2 ペイン）。重要度、検証状態（reproduced / assumed 等）、出自（通常スキャナ / Agent 発見）によるフィルタリングと検索。証拠ビューアの描画。 |
 | **Traffic** | `templates/ui/traffic-module.js` | スキャン中に記録された HTTP リクエスト/レスポンスログ（`http_requests.jsonl`）の読み取り専用閲覧。メソッド・ステータス・URL フィルタリング。機密パラメータのマスキング。 |
-| **Settings** | `templates/ui/settings-module.js` | 設定スキーマと実効値の表示（プリセット選択を含む）、Webhook 通知設定（URL はマスク表示）、最小通知重要度、スキャン完了通知の有効/無効、設定の保存とテスト通知送信、OOB と MFA メール受信の保存・接続テスト・削除、保持ポリシー、サーバー設定のカード（`/api/v1/settings/server` の宣言から描画）。 |
+| **Settings** | `templates/ui/settings-module.js` と `templates/ui/llm-settings-module.js` | 設定スキーマと実効値の表示、Webhook 通知、OOB/MFA メール、保持ポリシー、サーバー設定に加え、LLM 接続 CRUD・モデル/能力・10 役割・予算を専用画面で管理。 |
 | **Agent Skills** | `templates/ui/agent-skills-module.js` | 静的機能マニフェスト（Capability Manifest）に基づく Agent / Hybrid / 通常スキャナの機能一覧・契約メタデータの閲覧。 |
 | **History** | `templates/ui/summary-modules.js` | 過去スキャンの一覧表示、フィルタ検索、スキャン結果 ZIP のダウンロード、差分（Diff）比較モーダル表示。 |
 | **Audit** | `templates/ui/summary-modules.js` | 管理操作監査ログ（スキャン開始・中止・削除、履歴整理、定期実行の追加/切替/削除、ファイル配置、設定変更など）の一覧表示。時刻・操作名・クライアント IP・詳細の有無を表示し、`detail` の本文は描画しません（文字列なら「（詳細非表示）」、それ以外は「（詳細なし）」、`summary-modules.js:96`）。 |
@@ -200,6 +200,7 @@ UI スクリプト（`templates/ui/*.js`）から実際に呼び出されるサ�
 | `GET` | `/api/v1/settings/effective` | `setup-module.js`, `settings-module.js` | フォーム初期値（serve の `default_scan_cfg`）に選択プロファイルを適用した値と差分（秘密値は除外、宣言上の解決）。 |
 | `POST` | `/api/v1/preflight` | `setup-module.js` | DNS 解決、HTTP GET 到達性（直接およびプロキシ経由）、TLS 証明書検証の可否、Playwright Chromium の起動可否、出力ディレクトリの書き込み可否、ログインページへの非破壊 GET（認証情報は送信せず、スコープ内のみ）、認証準備状態、指定した checks の前提条件、Agent 用バックエンドの import 可否、ライブチャネル、OOB 設定の有無を診断（`wscan/preflight.py:351` `run_preflight`）。検査用ペイロードは送信しませんが、到達性確認とログインページ確認のために HTTP GET を送ります。 |
 | `GET` | `/api/v1/settings` | `settings-module.js` | Webhook 通知設定を取得（URL は伏字マスク化）。 |
+| `GET` / `POST` / `PUT` / `DELETE` | `/api/v1/settings/llm` 以下 | `llm-settings-module.js` | LLM 接続の表示・保存・複製・削除・テスト、モデル/能力、10 役割、予算の管理。変更 API は `check` の警告確認後に `confirm` 付きで保存し、revision 不一致は 409 で返却。秘密は取得応答へ含めません。 |
 | `POST` | `/api/v1/settings` | `settings-module.js` | Webhook 通知設定を更新保存。 |
 | `POST` | `/api/v1/settings/test` | `settings-module.js` | 設定中の Webhook URL へテスト通知を送信。 |
 | `GET` / `POST` / `DELETE` | `/api/v1/settings/mfa-email` | `settings-module.js` | MFA メール受信（IMAP）の取得・保存・削除。パスワードは返しません。 |
@@ -360,7 +361,7 @@ Vulix の UI は、当初 `templates/dashboard.html` という単一の大規模
 
 | 関心事 | 定義・検証するコード | 配信エンドポイント | UI 側の実装 |
 |---|---|---|---|
-| **設定スキーマ & プロファイル** | `wscan/settings_schema.py`<br>（`FIELDS`, `PROFILES`, `validate_settings_schema`） | `GET /api/v1/settings/schema` | Setup は `schema.fields` からフォームを、`schema.profiles` からプリセットを生成します（`setup-module.js:965`, `:1126`）。Settings も `schema.fields` を使いますが、プリセット一覧は画面内の固定リストです（`settings-module.js:226-233`）。 |
+| **設定スキーマ & プロファイル** | `wscan/settings_schema.py`<br>（`FIELDS`, `PROFILES`, `validate_settings_schema`） | `GET /api/v1/settings/schema` | Setup は `schema.fields` からフォームを、`schema.profiles` からプリセットを生成します（`setup-module.js:965`, `:1126`）。Settings の一般設定は `schema.fields` を使い、LLM 接続・モデル・役割・予算は独立した `llm-settings-module.js` が専用 API を使います。プリセット一覧は画面内の固定リストです（`settings-module.js:226-233`）。 |
 | **実効設定 & 秘密値** | `wscan/settings_schema.py`<br>（`build_effective_config`）<br>`main.py`（`apply_config_secret_fallback`） | `GET /api/v1/settings/effective` | サーバーが「serve のフォーム初期値（`monitor.default_scan_cfg`、`config/wscan.yaml` 由来で秘匿値は空）→ 選択プロファイルの `overrides`」の順で解決した値と差分を返します（`settings_schema.py:320-365`, `resolution_scope: "serve_form_defaults_then_scan_profile"`）。起動引数や環境変数を含む最終的な実行時優先順位ではありません。`redacted_keys` の項目は値が `null` で返り、UI は秘匿値を保持しません。スキャン開始時に空で届いた秘匿値だけが `apply_config_secret_fallback` で config から補われます（6 章参照）。 |
 | **事前診断 (Preflight)** | `wscan/preflight.py`<br>（`run_preflight`, `classify_exception`） | `POST /api/v1/preflight`<br>`GET /api/v1/scans/{id}/preflight` | 判定はサーバーで実行し、UI は `pass`, `warning`, `fail`, `not_checked`, `not_applicable` をそのまま表示します（`setup-module.js:47-90`）。 |
 | **静的機能マニフェスト** | `wscan/capability_manifest.py`<br>（`SCANNERS` と任意の `ScannerContract`） | `GET /api/capability-manifest`<br>`GET /api/v1/capability-manifest` | Agent Skills 画面は「宣言情報（表示専用）」として一覧表示します（`agent-skills-module.js:106`）。マニフェストは `declaration_only: true` / `execution_coverage_claimed: false` を持ち、実行カバレッジの主張は含みません。 |
@@ -576,3 +577,5 @@ Vulix の UI は、当初 `templates/dashboard.html` という単一の大規模
    - 使わなかった項目名と直し方は、`/api/v1/scan/check` の `notices`、REST の `warnings`、`scan_warnings`、`/api/v1/scan/status` の `withheld_secrets`、コンソール、`wave_errors`（通常・Agent・Hybrid の両段階）に出します。
 7. **危険な設定の確認 (`wscan/settings_schema.py` `RISKY` / `missing_confirmations`)**:
    画面は `/api/v1/scan/check`（保存は `check: true`）で確認事項を受け取り、取り消しなら送りません。REST・WebSocket・保存 API は受け付けて警告します。新しい危険な項目は `RISKY` に判定を 1 行足します。
+
+Scan Setup の接続選択は専用 API の `has_assignments` で初期化し、開始はその取得完了を待ちます。復元と利用者の変更は画面指定へ切り替える共通処理を呼び、復元した接続 ID は最後に反映します。`resolve_request_connection` は既定で接続上書きを拒否し、検査開始の呼び出しだけが `scan_request=True` で対象用の `headers` と `tls_verify` を別扱いにします。probe 側はこの引数を渡しません。
