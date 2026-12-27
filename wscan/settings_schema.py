@@ -304,15 +304,18 @@ FIELDS = (
     _field("ollama_url", "Ollama URL", "http://localhost:11434", redacted=True),
     _field("learning_file", "学習データのファイル", "", redacted=True),
     _field("storage_state", "ブラウザ状態ファイル", "", modes=("agent", "hybrid"), redacted=True),
-    _field("test_values", "正常入力値", {}, redacted=True, modes=("scan", "hybrid")),
-    _field("test_value_profile", "正常入力値プロファイル", "", redacted=True, modes=("scan", "hybrid")),
-    _field("test_value", "正常入力値の個別指定", [], redacted=True, modes=("scan", "hybrid")),
+    _field("test_values", "正常入力値", {}, redacted=True, modes=ALL_MODES),
+    _field("test_value_profile", "正常入力値プロファイル", "", redacted=True, modes=ALL_MODES),
+    _field("test_value", "正常入力値の個別指定", [], redacted=True, modes=ALL_MODES),
 )
 
 # Metadata extends the existing form declarations while preserving their legacy shape.
 for _value_field in FIELDS:
-    if _value_field["key"] in {"test_values", "test_value_profile", "test_value"}:
-        _value_field.update(ui_exposed=False, ui_exposure_reason="正常入力値の編集画面は次の段階で提供予定")
+    if _value_field["key"] == "test_values":
+        _value_field.update(
+            ui_exposed=False,
+            ui_exposure_reason="Settings の正常入力値画面で管理します（Scan Setup のフォームには置きません）",
+        )
 _NORMALIZED = {
     "depth": {"category": "scan", "description": "Maximum crawl depth", "type": "integer",
               "default": 2, "validation": {"minimum": 0}, "scope": "scan"},
@@ -671,6 +674,7 @@ SOURCES.update(test_values=(("test_values",), (), ()),
 
 # Settings ページのカードで編集する設定（検査フォームの項目ではない）。
 SETTINGS_PAGE = frozenset({
+    "test_values",
     "webhook_url", "notify_min_severity", "retention_days", "retention_max_scans", "retention_max_bytes",
     "ws_queue_limit", "event_history_limit", "oob_domain", "oob_host", "oob_mailbox", "oob_password",
     "oob_port", "oob_protocol", "oob_use_ssl", "oob_username",
@@ -691,7 +695,6 @@ def _not_on_screen(reason, names):
 
 # 画面に置かない設定と、その理由。
 NOT_ON_SCREEN: dict[str, str] = {
-    **_not_on_screen("正常入力値の編集画面は次の段階で提供予定", "test_values test_value_profile test_value"),
     **_not_on_screen("配信の内部調整。設定ファイルで指定する", "ws_send_timeout_seconds"),
     **_not_on_screen("CLI の triage だけが使う。serve の検査は呼び出さない", "laya"),
     **_not_on_screen("環境変数で管理する資格情報であり、値や環境変数名を画面に保存しない",

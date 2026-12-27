@@ -145,6 +145,9 @@ tests/test_llm_budget.py # LLM rate/budget reservation, usage settlement, fallba
 tests/test_test_values.py
 tests/test_test_values_api.py
 tests/test_test_values_transports.py
+tests/test_agent_test_values_tools.py # fake Controller/session Agent symbolic-secret boundary, profile matrix, and harness checkpoint resume (no network, browser or scan)
+tests/test_setup_test_values_transfer.py # Node/TestClient Decision E general Setup export/import omission, unknown profile rejection, and resume freeze (no server socket, browser or scan)
+tests/test_ui_test_values_manager.py # UIHarness headless Settings Test Values Manager CRUD, reset, order, import/export, 409 conflict, races, and XSS-as-text (loopback only, no scan)
 tests/test_ui_llm_settings_live.py # real serve LLM settings UI regressions (isolated files, loopback only)
 tests/test_llm_serve_live_wiring.py # real serve payload and selected connection wiring (bounded runners, loopback only)
 tests/test_llm_scan_transport_boundary.py # selected LLM and target transport isolation (pure resolver and TestClient)

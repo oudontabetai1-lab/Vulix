@@ -3739,6 +3739,17 @@ const cfgToggles = {
   sarif: true,
 };
 
+// 正常入力値の検査ごとの指定（未指定ならキーを省略し、保存設定を継承する）。
+function testValueFields() {
+  const out = {};
+  const profile = (document.getElementById('cfgTestValueProfile')?.value || '').trim();
+  if (profile) out.test_value_profile = profile;
+  const overrides = (document.getElementById('cfgTestValueOverrides')?.value || '')
+    .split('\n').map(s => s.trim()).filter(Boolean);
+  if (overrides.length) out.test_value = overrides;
+  return out;
+}
+
 // 通常 / Hybrid の engine へそのまま渡る項目。
 function engineFields() {
   const out = {};
@@ -4720,6 +4731,7 @@ function submitScanConfig() {
     header_scope_enforce: Boolean(cfgToggles.header_scope_enforce),
     popup_header_intercept: Boolean(cfgToggles.popup_header_intercept),
     ...engineFields(),
+    ...testValueFields(),
   };
 
   if (state.ws && state.ws.readyState === WebSocket.OPEN) {
@@ -5002,6 +5014,7 @@ function submitAgentScan() {
     storage_state: (document.getElementById('cfgStorageState')?.value || '').trim(),
     headless: true,
     open_report: true,
+    ...testValueFields(),
   };
 
   if (state.ws && state.ws.readyState === WebSocket.OPEN) {
@@ -8048,6 +8061,7 @@ function submitHybridScan() {
     popup_header_intercept: Boolean(cfgToggles.popup_header_intercept),
     storage_state: (document.getElementById('cfgStorageState')?.value || '').trim(),
     ...engineFields(),
+    ...testValueFields(),
   };
   // nonce を刻んで自分の scan_started を識別し、フル config をローカル保持する。
   VulixConfirmRisk.checkScan(config, (confirmed) => {

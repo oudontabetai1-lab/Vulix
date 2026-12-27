@@ -235,6 +235,7 @@ ARBITRARY_REQUEST_ARG_KEYS: frozenset[str] = frozenset({
 EXPLORATION_MUTATING_OR_UNKNOWN_ACTIONS: frozenset[str] = frozenset({
     "input_text",
     "input",
+    "input_bound_test_value",
     "send_keys",
     "select_dropdown_option",
     "upload_file",
@@ -309,6 +310,8 @@ AGENT_ALLOWED_ACTIONS: frozenset[str] = frozenset({
     "schedule_scanner",
     "run_scanner_work",
     "verify_hypothesis",
+    "suggest_test_value",
+    "input_bound_test_value",
 })
 
 NAVIGATION_ACTIONS: frozenset[str] = frozenset({

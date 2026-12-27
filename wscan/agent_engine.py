@@ -213,6 +213,10 @@ class AgentEngine:
         config_snapshot=None,
         llm_api_key: str | None = None,
         scan_budget_state=None,
+        test_values: Optional[dict] = None,
+        test_value_profile: str = "",
+        test_value: Optional[list] = None,
+        test_value_runtime: Any = None,
     ):
         from .agent_harness import parse_runtime_profile
         from .permission_boundary import parse_execution_profile
@@ -271,6 +275,21 @@ class AgentEngine:
         self.output_dir = Path(output_dir) if output_dir else OUTPUT_BASE / f"agent_{ts}"
         self._existing_run_dir = self.output_dir.is_dir()
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        from wscan.agent_test_values import save_test_values_snapshot
+        from wscan.test_values_runtime import ValueRuntime
+        if test_value_runtime is not None:
+            self.test_value_runtime = test_value_runtime
+        elif self.resume and self._existing_run_dir and (self.output_dir / "agent_state.json").is_file():
+            # 再開時は harness の checkpoint snapshot を優先して復元する（保存設定の遅延読込をしない）。
+            self.test_value_runtime = None
+        else:
+            self.test_value_runtime = ValueRuntime(
+                test_values,
+                profile=test_value_profile,
+                overrides=test_value,
+                persist=lambda: save_test_values_snapshot(self.output_dir, self.test_value_runtime),
+                note=lambda reason: self.wave_errors.append(reason) if reason not in self.wave_errors else None,
+            )
         if self.monitor is not None:
             try:
                 self.output_dir.resolve().relative_to(OUTPUT_BASE.resolve())
@@ -286,12 +305,20 @@ class AgentEngine:
 
     def _configured_secret_values(self) -> list[tuple[str, str]]:
         """値ベース redaction に登録する設定済み資格情報（run/run_recon で共有）。"""
-        return [
+        entries = [
             ("auth_user", self.auth_user),
             ("auth_password", self.auth_pass),
             ("totp_secret", self.totp_secret),
             *((f"header:{k}", v) for k, v in self.extra_headers.items()),
         ]
+        runtime = getattr(self, "test_value_runtime", None)
+        if runtime is not None and hasattr(runtime, "resolver"):
+            for secret_val in getattr(runtime.resolver, "secrets", {}).values():
+                try:
+                    entries.append(("test_value", secret_val.reveal()))
+                except Exception:
+                    pass
+        return entries
 
     @contextlib.contextmanager
     def _registered_secret_values(self):
@@ -309,6 +336,8 @@ class AgentEngine:
         store_cm = _store if _store is not None else contextlib.nullcontext()
         with url_scope.secret_scope(), output_masks.scope(urls), store_cm:
             url_scope.register_secret_values(self._configured_secret_values())
+            if self.test_value_runtime is not None:
+                self.test_value_runtime.register_secrets()
             output_masks.add_output_dir(self.output_dir)
             yield
 
@@ -330,6 +359,10 @@ class AgentEngine:
             f"Steps   : [dim]max {self.max_steps}[/dim]",
             border_style="magenta",
         ))
+
+        if self.test_value_runtime is not None:
+            self.test_value_runtime.register_secrets()
+            self.test_value_runtime.save()
 
         scanner = AgentBrowserScanner(
             target_url=self.url,
@@ -372,6 +405,7 @@ class AgentEngine:
             runtime_profile=self.runtime_profile,
             execution_profile=self.execution_profile,
             exploration_only_feature_enabled=self.exploration_only_feature_enabled,
+            test_value_runtime=self.test_value_runtime,
         )
 
         result: AgentScanResult = await scanner.run()
@@ -571,6 +605,10 @@ class AgentEngine:
                 f"Agent偵察 Phase 1: {self.url} を探索中", "running"
             )
 
+        if self.test_value_runtime is not None:
+            self.test_value_runtime.register_secrets()
+            self.test_value_runtime.save()
+
         scanner = AgentBrowserScanner(
             target_url=self.url,
             llm_provider=self.llm_provider,
@@ -613,6 +651,7 @@ class AgentEngine:
             runtime_profile=self.runtime_profile,
             execution_profile=self.execution_profile,
             exploration_only_feature_enabled=self.exploration_only_feature_enabled,
+            test_value_runtime=self.test_value_runtime,
         )
 
         result = await scanner.run()

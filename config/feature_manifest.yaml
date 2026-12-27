@@ -276,6 +276,7 @@ import_sources:
   browser_use:
   - wscan/agent_llm_budget.py
   - wscan/agent_scanner_tools.py
+  - wscan/agent_test_values.py
   - wscan/llm_agent_browser.py
   - wscan/preflight.py
   cryptography:
@@ -507,6 +508,7 @@ features:
     - ollama
     sources:
     - wscan/agent_engine.py
+    - wscan/agent_test_values.py
     - wscan/llm_agent_browser.py
     install_commands:
     - python -m pip install -r requirements-agent.txt

@@ -23,7 +23,11 @@ SECRET_KEYS = frozenset({
     "mfa_totp_secret", "mfa_totp_qr", "mfa_email_imap_password", "tls_client_cert_password", "accounts",
 })
 # 要求ごとの値と、引き継ぐと元の検査の成果物を書き換える出力先。
-_NOT_CARRIED = frozenset({"_client_nonce", "confirm", "resume_scan_id", "output_dir", "assessment_id"})
+# 正常入力値は checkpoint の凍結スナップショットをそのまま使うため Setup フォームへ戻さない。
+_NOT_CARRIED = frozenset({
+    "_client_nonce", "confirm", "resume_scan_id", "output_dir", "assessment_id",
+    "test_values", "test_value_profile", "test_value",
+})
 
 AGENT_MESSAGE = (
     "Agent の検査は画面から再開できません。CLI で "
@@ -174,6 +178,7 @@ def resume_info(scan_dir: Path, *, running: bool) -> dict:
     target = state.target_url
     if _marked(target) and "url" not in needs:
         needs.append("url")
+    from wscan.agent_test_values import summarize_snapshot_for_ui
     return {
         "resumable": True,
         "reason": "",
@@ -183,6 +188,7 @@ def resume_info(scan_dir: Path, *, running: bool) -> dict:
         "mode": "hybrid" if snapshot.get("hybrid_mode") else "normal",
         "config": config if snapshot else None,
         "needs_input": needs,
+        "test_values_snapshot": summarize_snapshot_for_ui(state.test_values),
     }
 
 

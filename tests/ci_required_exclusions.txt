@@ -433,5 +433,7 @@ tests/test_agent_budget_resume.py # loopback provider and serve resume integrati
 tests/test_test_values_legacy_wire.py # loopback target and Chromium wire snapshots; run in the related integration suite
 tests/test_test_values_wire.py # loopback target and Chromium worker/resume checks; run in the related integration suite
 tests/test_test_values_serve_wire.py # real serve and loopback scan; run in the related integration suite
+tests/test_ui_test_values_serve_wire.py # real serve, Chromium, and loopback target Manager save -> Setup -> deterministic scan; run in nightly-ui.yml
+tests/test_hybrid_test_values_snapshot.py # real serve Hybrid fake recon + real Phase 2 loopback immutable start snapshot; run in nightly-ui.yml
 tests/test_test_values_review_fixes.py # loopback and Chromium protection/provenance regression probes; run in the related integration suite
 tests/test_test_values_checked_wire.py # loopback and Chromium checked snapshot, worker and resume acceptance; related integration suite

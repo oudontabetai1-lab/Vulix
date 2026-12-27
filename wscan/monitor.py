@@ -962,6 +962,30 @@ class MonitorServer:
             return "LLM の予算は 0 より大きい数値で指定してください。"
         return ""
 
+    def test_values_error(self, config: dict) -> str:
+        """要求の正常入力値・プロファイル・個別指定を検証し、未知プロファイルや不正指定を拒否する。"""
+        if not isinstance(config, dict) or config.get("resume_scan_id"):
+            return ""
+        profile = config.get("test_value_profile")
+        if profile is not None and not isinstance(profile, str):
+            return "正常入力値プロファイルは文字列で指定してください。"
+        profile_str = (profile or "").strip()
+        req_values = config.get("test_values")
+        req_overrides = config.get("test_value")
+        if not profile_str and req_values is None and req_overrides is None:
+            return ""
+        from wscan.test_values import ValueErrorConfig, parse_overrides, select_config
+        try:
+            saved = self._load_settings().get("test_values")
+            yaml_cfg = getattr(self, "yaml_test_values", None)
+            select_config(saved=saved, yaml=yaml_cfg, request=req_values, profile=profile_str)
+            parse_overrides(req_overrides)
+        except ValueErrorConfig as exc:
+            return str(exc)
+        except Exception:
+            return "正常入力値の設定を検証できませんでした。"
+        return ""
+
     def request_paths(self, config: dict) -> dict[str, str]:
         """要求の設定にあるパス項目を検査し、使う値を返す（拒否は RequestPathError）。"""
         return resolve_request_paths(config, base=OUTPUT_BASE, operator=self.operator_paths)
@@ -2419,6 +2443,8 @@ class MonitorServer:
                     {"error": resume_err[1], "reason_code": "resume_rejected"}, status_code=resume_err[0])
             if budget_err := self.budget_error(resolved):
                 return JSONResponse({"error": budget_err, "reason_code": "invalid_llm_budget"}, status_code=400)
+            if tv_err := self.test_values_error(resolved):
+                return JSONResponse({"error": tv_err, "reason_code": "invalid_test_values"}, status_code=400)
 
             profile_denial = self._execution_profile_denial(resolved)
             if profile_denial is not None:
@@ -5212,6 +5238,13 @@ class MonitorServer:
             if budget_err := self.budget_error(resolved):
                 asyncio.get_running_loop().create_task(
                     self.emit("scan_rejected", rejection_data(budget_err, "invalid_llm_budget")))
+                return
+            if tv_err := self.test_values_error(resolved):
+                try:
+                    asyncio.get_running_loop().create_task(
+                        self.emit("scan_rejected", rejection_data(tv_err, "invalid_test_values")))
+                except RuntimeError:
+                    pass
                 return
             profile_denial = self._execution_profile_denial(resolved)
             if profile_denial is not None:

@@ -1355,6 +1355,7 @@ class ScanEngine:
         test_values: Optional[dict] = None,
         test_value_profile: str = "",
         test_value: Optional[list] = None,
+        test_value_runtime: Optional[object] = None,
     ):
         # ユーザーが指定した URL は末尾スラッシュも含めてそのまま保持する。
         # 以前は url.rstrip("/") で末尾の "/" を一律に除去していたが、
@@ -1869,15 +1870,32 @@ class ScanEngine:
         self.wave_errors: list = []                  # 検出力低下事象の観測ログ（base から共有）
         from wscan.test_values_runtime import ValueRuntime
         from wscan.checkpoint import load_checkpoint
-        _value_checkpoint = load_checkpoint(self.resume_dir) if self.resume_dir else None
-        _value_snapshot = (_value_checkpoint.test_values if _value_checkpoint is not None
-                           and _value_checkpoint.is_compatible_with(self.target_url, self.checks) else None)
-        self.test_value_runtime = ValueRuntime(
-            test_values, profile=test_value_profile, overrides=test_value,
-            snapshot=_value_snapshot,
-            legacy_resume=bool(self.resume_dir and _value_snapshot is None),
-            persist=lambda: self._save_checkpoint() if self.enable_checkpoint and self.checkpoint is not None else True,
-            note=lambda reason: self.wave_errors.append(reason) if reason not in self.wave_errors else None)
+        _persist_engine_values = (
+            lambda: self._save_checkpoint() if self.enable_checkpoint and self.checkpoint is not None else True
+        )
+        _note_engine_values = (
+            lambda reason: self.wave_errors.append(reason) if reason not in self.wave_errors else None
+        )
+        if test_value_runtime is not None:
+            # Hybrid 等で開始時に確定した同一 ValueRuntime を引き継ぎ、再読込や別種生成を行わない。
+            self.test_value_runtime = test_value_runtime
+            prev_persist = getattr(self.test_value_runtime, "persist", None)
+            def _chained_persist(_prev=prev_persist):
+                ok_prev = True if _prev is None else (_prev() is True)
+                ok_cp = _persist_engine_values() is True
+                return ok_prev and ok_cp
+            self.test_value_runtime.persist = _chained_persist
+            self.test_value_runtime.note = _note_engine_values
+        else:
+            _value_checkpoint = load_checkpoint(self.resume_dir) if self.resume_dir else None
+            _value_snapshot = (_value_checkpoint.test_values if _value_checkpoint is not None
+                               and _value_checkpoint.is_compatible_with(self.target_url, self.checks) else None)
+            self.test_value_runtime = ValueRuntime(
+                test_values, profile=test_value_profile, overrides=test_value,
+                snapshot=_value_snapshot,
+                legacy_resume=bool(self.resume_dir and _value_snapshot is None),
+                persist=_persist_engine_values,
+                note=_note_engine_values)
         self._browser._test_values = self.test_value_runtime
         if getattr(self.payload_gen.config_snapshot, "corrupt_blocked", False):
             _cr = (self.payload_gen.config_snapshot.unusable_reasons or ("settings_corrupt",))[0]

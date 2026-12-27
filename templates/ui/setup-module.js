@@ -550,6 +550,8 @@
     'output_dir': 'advanced',
     'toggles.checkpoint': 'advanced',
     'toggles.sarif': 'advanced',
+    'test_value_profile': 'advanced',
+    'test_value': 'advanced',
   };
 
   const ADVANCED_FIELDS = new Set([
@@ -593,7 +595,7 @@
     'agent_ollama_url', 'agent_max_steps', 'hybrid_ollama_url', 'hybrid_max_steps',
 
     // Advanced tab advanced
-    'concurrency', 'output_dir', 'flows',
+    'concurrency', 'output_dir', 'flows', 'test_value_profile', 'test_value',
 
     'toggles.adaptive_payloads', 'toggles.payload_evolution', 'toggles.payload_mutation', 'learning_file',
     'toggles.relogin_on_expiry', 'logged_in_marker', 'toggles.token_lifecycle_manager', 'storage_state',
@@ -687,6 +689,8 @@
     'logged_in_marker': 'cfgLoggedInMarker',
     'learning_file': 'cfgLearningFile',
     'storage_state': 'cfgStorageState',
+    'test_value_profile': 'cfgTestValueProfile',
+    'test_value': 'cfgTestValueOverrides',
   };
 
   const UPLOAD_FIELD_ACCEPTS = {
@@ -1084,6 +1088,25 @@
       return models;
     };
 
+    const buildTestValueFields = () => {
+      const out = {};
+      const profEl = doc && typeof doc.getElementById === 'function' ? doc.getElementById('cfgTestValueProfile') : null;
+      const ovEl = doc && typeof doc.getElementById === 'function' ? doc.getElementById('cfgTestValueOverrides') : null;
+      if (profEl?.dataset?.resumeFrozen === 'true' || ovEl?.dataset?.resumeFrozen === 'true') {
+        return out;
+      }
+      const profile = getVal('cfgTestValueProfile').trim();
+      if (profile) out.test_value_profile = profile;
+      const rawOv = env.values && typeof env.values.cfgTestValueOverrides !== 'undefined'
+        ? env.values.cfgTestValueOverrides
+        : getVal('cfgTestValueOverrides');
+      const overrides = Array.isArray(rawOv)
+        ? rawOv.map((s) => String(s || '').trim()).filter(Boolean)
+        : String(rawOv || '').split('\n').map((s) => s.trim()).filter(Boolean);
+      if (overrides.length) out.test_value = overrides;
+      return out;
+    };
+
     const url = getVal('cfgInputUrl').trim();
     const applyLlmConnectionChoice = (payload) => {
       if (doc?.getElementById('cfgLlmConnection')?.dataset?.loadFailed === 'true') return payload;
@@ -1137,6 +1160,7 @@
         storage_state: getVal('cfgStorageState').trim(),
         headless: true,
         open_report: true,
+        ...buildTestValueFields(),
       });
     }
 
@@ -1245,6 +1269,7 @@
         popup_header_intercept: Boolean(toggles.popup_header_intercept),
         storage_state: getVal('cfgStorageState').trim(),
         ...buildEngineFields(getVal, hasField, toggles),
+        ...buildTestValueFields(),
       });
     }
 
@@ -1345,6 +1370,7 @@
       header_scope_enforce: Boolean(toggles.header_scope_enforce),
       popup_header_intercept: Boolean(toggles.popup_header_intercept),
       ...buildEngineFields(getVal, hasField, toggles),
+      ...buildTestValueFields(),
     };
 
     return applyLlmConnectionChoice(config);
@@ -1778,6 +1804,63 @@
             addAccountRow(account);
           });
         }
+      } else if (key === 'test_value_profile') {
+        const lbl = doc.createElement('label');
+        lbl.htmlFor = elementId;
+        lbl.textContent = field.label || '正常入力値プロファイル（今回の検査のみ）';
+        fieldWrapper.appendChild(lbl);
+
+        const select = doc.createElement('select');
+        select.id = elementId;
+        select.className = 'ui-input';
+        const inheritOpt = doc.createElement('option');
+        inheritOpt.value = '';
+        inheritOpt.textContent = '保存設定を継承（現在の有効プロファイルを使用）';
+        select.appendChild(inheritOpt);
+        select.value = '';
+        select.addEventListener('change', () => handleConfigChange());
+        fieldWrapper.appendChild(select);
+
+        const hint = doc.createElement('p');
+        hint.id = 'cfgTestValueProfileHint';
+        hint.className = 'cfg-field-hint';
+        hint.textContent = '未指定のときは保存済みの有効プロファイルを継承します（組み込みのみにはなりません）。管理は Settings > 正常入力値で行います。';
+        fieldWrapper.appendChild(hint);
+
+        const modeNote = doc.createElement('p');
+        modeNote.id = 'cfgTestValueModeNote';
+        modeNote.className = 'cfg-field-hint';
+        modeNote.textContent = '通常モード: 開始時に確定した正常入力値を決定論的に使用します。';
+        fieldWrapper.appendChild(modeNote);
+
+        const resumeNote = doc.createElement('p');
+        resumeNote.id = 'cfgTestValueResumeNote';
+        resumeNote.className = 'cfg-field-hint';
+        resumeNote.hidden = true;
+        fieldWrapper.appendChild(resumeNote);
+
+        fieldMap[key] = select;
+      } else if (key === 'test_value') {
+        const lbl = doc.createElement('label');
+        lbl.htmlFor = elementId;
+        lbl.textContent = field.label || '正常入力値の個別指定（今回の検査のみ・1行につき NAME=VALUE）';
+        fieldWrapper.appendChild(lbl);
+
+        const textarea = doc.createElement('textarea');
+        textarea.id = elementId;
+        textarea.className = 'ui-input';
+        textarea.rows = 3;
+        textarea.placeholder = 'q=sample\ncity=Osaka';
+        textarea.addEventListener('input', () => handleConfigChange());
+        textarea.addEventListener('change', () => handleConfigChange());
+        fieldWrapper.appendChild(textarea);
+
+        const hint = doc.createElement('p');
+        hint.className = 'cfg-field-hint';
+        hint.textContent = 'この検査だけの個別上書きです。秘密らしい欄は Settings の env 規則（WSCAN_TV_*）を使用してください。';
+        fieldWrapper.appendChild(hint);
+
+        fieldMap[key] = textarea;
       } else if (key === 'flows') {
         const groupTitle = doc.createElement('label');
         groupTitle.className = 'setup-field-title';
@@ -3855,6 +3938,17 @@
         startBtn.textContent = '▶ スキャン開始';
       }
 
+      const tvModeNote = doc && typeof doc.getElementById === 'function' ? doc.getElementById('cfgTestValueModeNote') : null;
+      if (tvModeNote) {
+        if (mode === 'agent') {
+          tvModeNote.textContent = 'Agent モード: 共有解決器からの任意提案として利用します（Agent が別の値を選ぶことは妨げません）。';
+        } else if (mode === 'hybrid') {
+          tvModeNote.textContent = 'Hybrid モード: Phase 1 偵察は Agent 提案、Phase 2 は同じ開始スナップショットの確定値を使用します。';
+        } else {
+          tvModeNote.textContent = '通常モード: 開始時に確定した正常入力値を決定論的に使用します。';
+        }
+      }
+
       // 入れ子の操作部品（アカウント/フローの追加・削除ボタン、検査一覧など）も同じ有効/無効に揃える。
       const setNestedControlsDisabled = (control, disabled) => {
         const subs = typeof control.querySelectorAll === 'function'
@@ -3925,9 +4019,13 @@
           const control = fieldMap[key];
           if (control) {
             if (control.disabled !== undefined) {
-              // 環境変数で固定した欄は、モードを切り替えても有効に戻さない。
-              control.disabled = control.dataset?.envLocked === 'true';
-              if (typeof control.removeAttribute === 'function') control.removeAttribute('aria-disabled');
+              // 環境変数で固定した欄や再開スナップショット凍結中の欄は、モードを切り替えても有効に戻さない。
+              control.disabled = control.dataset?.envLocked === 'true' || control.dataset?.resumeFrozen === 'true';
+              if (control.disabled) {
+                if (typeof control.setAttribute === 'function') control.setAttribute('aria-disabled', 'true');
+              } else if (typeof control.removeAttribute === 'function') {
+                control.removeAttribute('aria-disabled');
+              }
             } else {
               setNestedControlsDisabled(control, false);
             }
@@ -4889,6 +4987,61 @@
         if (instance && typeof instance.destroy === 'function' && llmScope?.cancelAll) {
           const originalDestroy = instance.destroy.bind(instance);
           instance.destroy = () => { llmScope.cancelAll('Scan Setup left'); originalDestroy(); };
+        }
+      }
+
+      // Per-scan Test Values profile list (selection is ephemeral; never saved into Inspection defaults).
+      const tvSelect = doc.getElementById('cfgTestValueProfile');
+      const tvHint = doc.getElementById('cfgTestValueProfileHint');
+      if (tvSelect) {
+        const tvScope = options.api && typeof options.api.createScope === 'function' ? options.api.createScope() : options.api;
+        if (tvScope && typeof tvScope.get === 'function') {
+          tvSelect.testValuesReady = tvScope.get('/api/v1/settings/test-values').then((res) => {
+            if (!tvSelect.isConnected) return;
+            if (!res?.ok || !res.data?.config) {
+              tvSelect.dataset.loadFailed = 'true';
+              if (tvHint) {
+                tvHint.textContent = '保存済みの正常入力値プロファイル一覧を取得できませんでした。未指定のときはサーバー側の保存設定を継承します。';
+              }
+              return;
+            }
+            const cfg = res.data.config;
+            const src = res.data.effective_source === 'yaml' ? '設定ファイル (YAML)' : '画面で保存';
+            const isYaml = res.data.effective_source === 'yaml';
+            const profiles = isYaml && Array.isArray(res.data.yaml_profiles) ? res.data.yaml_profiles : (cfg.profiles || []);
+            const activeId = isYaml ? (res.data.yaml_active_profile || '') : (cfg.active_profile || '');
+            const activeObj = profiles.find((p) => p.id === activeId);
+            const activeLabel = activeId
+              ? `${activeObj ? `${activeObj.name} ` : ''}[${activeId}]`
+              : 'なし（全体規則と既定値）';
+            const prevVal = tvSelect.value;
+            tvSelect.replaceChildren();
+            const inheritOpt = doc.createElement('option');
+            inheritOpt.value = '';
+            inheritOpt.textContent = `保存設定を継承（有効プロファイル: ${activeLabel} · 出所: ${src}）`;
+            tvSelect.appendChild(inheritOpt);
+            profiles.forEach((p) => {
+              const opt = doc.createElement('option');
+              opt.value = p.id;
+              opt.textContent = `${p.name} (${p.id})`;
+              tvSelect.appendChild(opt);
+            });
+            tvSelect.dataset.loaded = 'true';
+            tvSelect.dataset.activeProfile = activeId;
+            tvSelect.dataset.effectiveSource = res.data.effective_source || 'saved';
+            tvSelect.dataset.knownProfiles = JSON.stringify(profiles.map((p) => p.id));
+            if (prevVal && profiles.some((p) => p.id === prevVal)) tvSelect.value = prevVal;
+            else tvSelect.value = '';
+            if (tvHint) {
+              tvHint.textContent = `未指定時は保存設定を継承します（現在の有効プロファイル: ${activeLabel} / 出所: ${src}）。個別プロファイルを選ぶと、その検査のみ ID で適用します。`;
+            }
+          }).catch(() => {
+            if (tvSelect.isConnected) tvSelect.dataset.loadFailed = 'true';
+          });
+        }
+        if (instance && typeof instance.destroy === 'function' && tvScope?.cancelAll) {
+          const prevDestroy = instance.destroy.bind(instance);
+          instance.destroy = () => { tvScope.cancelAll('Scan Setup left (test-values)'); prevDestroy(); };
         }
       }
       return instance || true;

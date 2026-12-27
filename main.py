@@ -1547,6 +1547,47 @@ def _test_values_for_scan(request=None, monitor=None):
     return select_config(saved=saved, yaml=_CFG.get("test_values"), request=(request or {}).get("test_values"))
 
 
+def _build_shared_test_values_runtime(cfg, monitor, *, output_dir, resume_dir="", target_url="", checks=None):
+    """実行開始時に一度だけ ValueRuntime を確定し、送信前に象徴スナップショットを保存する。"""
+    from wscan.agent_test_values import save_test_values_snapshot
+    from wscan.checkpoint import load_checkpoint
+    from wscan.test_values import ValueErrorConfig
+    from wscan.test_values_runtime import ValueRuntime
+
+    out_path = Path(output_dir) if output_dir else None
+    runtime_ref: list[Any] = [None]
+
+    def _persist():
+        if out_path is None or runtime_ref[0] is None:
+            return True
+        return save_test_values_snapshot(out_path, runtime_ref[0])
+
+    if resume_dir:
+        cp = load_checkpoint(resume_dir)
+        compat = cp is not None and (not target_url or cp.is_compatible_with(target_url, checks or []))
+        snap = cp.test_values if (compat and cp.test_values is not None) else None
+        runtime = ValueRuntime(
+            snapshot=snap,
+            legacy_resume=snap is None,
+            persist=_persist,
+        )
+    else:
+        resolved_cfg = _test_values_for_scan(cfg, monitor)
+        profile = str((cfg or {}).get("test_value_profile") or "").strip()
+        overrides = (cfg or {}).get("test_value")
+        runtime = ValueRuntime(
+            resolved_cfg,
+            profile=profile,
+            overrides=overrides,
+            persist=_persist,
+        )
+    runtime_ref[0] = runtime
+    runtime.register_secrets()
+    if out_path is not None:
+        runtime.save()
+    return runtime
+
+
 def _load_saved_llm_state(monitor=None) -> tuple[Any, bool]:
     """``wscan_settings.json`` が存在するときだけ ``llm`` 節と ``.corrupt`` 有無を読む（ファイルは作らない）。"""
     import json as _json
@@ -2743,6 +2784,8 @@ Examples:
         help="Agent に決定論の確認ツール（注入オラクル・JS 静的解析・バイパス変種・技術特定）を渡す"
              "（既定: 有効。--no-grounding-tools で無効）",
     )
+    agent.add_argument("--test-value-profile", default="", metavar="NAME", help="正常入力値のプロファイル")
+    agent.add_argument("--test-value", action="append", default=None, metavar="NAME=VALUE", help="正常入力値の個別指定（複数可）")
     agent.add_argument(
         "--port", type=int, default=_CFG.get("port", 8765),
         help=f"Monitoring dashboard port (default: {_CFG.get('port', 8765)})",
@@ -3425,6 +3468,9 @@ async def run_agent(args):
             exploration_only_feature_enabled=bool(
                 getattr(args, "exploration_only_profile", _CFG.get("exploration_only_profile", False))
             ),
+            test_values=_test_values_for_scan(),
+            test_value_profile=getattr(args, "test_value_profile", "") or "",
+            test_value=getattr(args, "test_value", None),
             **_llm_policy_kwargs(vars(args)),
         )
         return await engine.run()
@@ -3475,6 +3521,9 @@ async def run_agent(args):
                 exploration_only_feature_enabled=bool(
                     getattr(args, "exploration_only_profile", _CFG.get("exploration_only_profile", False))
                 ),
+                test_values=_test_values_for_scan(),
+                test_value_profile=getattr(args, "test_value_profile", "") or "",
+                test_value=getattr(args, "test_value", None),
                 **_llm_policy_kwargs(vars(args)),
             )
             dashboard_url = get_dashboard_url(
@@ -4360,6 +4409,7 @@ async def run_serve(args):
 
     from wscan.capability_manifest import get_default_checks as _get_default_checks
     monitor.default_scan_cfg = form_defaults(_CFG)
+    monitor.yaml_test_values = _CFG.get("test_values")
     monitor.default_scan_cfg["popup_header_intercept"] = _popup_header_intercept_default()
     # /api/config/defaults はフォーム初期値として dashboard へ返るが、未認証 serve では
     # 誰でも読める。config(wscan.yaml)に置かれた秘匿値（TOTP secret/URI・Bearer・
@@ -4487,7 +4537,8 @@ async def run_serve(args):
             _conn_error = monitor._llm_connection_error(cfg)
             _rejected = (monitor.saved_settings_error() or monitor._config_scope_error(cfg)
                          or monitor._llm_policy_error(cfg) or (_conn_error[0] if _conn_error else "")
-                         or (monitor.resume_error(cfg) or (0, ""))[1])
+                         or (monitor.resume_error(cfg) or (0, ""))[1]
+                         or monitor.test_values_error(cfg))
         except RequestPathError as exc:
             _rejected = str(exc)
         if _rejected:
@@ -4656,9 +4707,13 @@ async def run_serve(args):
                         "findings": [], "completion_reasons": [_agent_block],
                     })
                     return
+                _agent_output_dir = monitor.reserved_output_dir()
+                _agent_tv_runtime = _build_shared_test_values_runtime(
+                    cfg, monitor, output_dir=_agent_output_dir,
+                )
                 agent_engine = AgentEngine(
                     url=url,
-                    output_dir=monitor.reserved_output_dir(),
+                    output_dir=_agent_output_dir,
                     report_lang=cfg.get("report_lang", _CFG.get("report_lang", "ja")),
                     llm_provider=_ag_prov,
                     llm_model=_ag_model,
@@ -4701,6 +4756,7 @@ async def run_serve(args):
                     exploration_only_feature_enabled=bool(
                         cfg.get("exploration_only_profile", _CFG.get("exploration_only_profile", False))
                     ),
+                    test_value_runtime=_agent_tv_runtime,
                     **_llm_policy_kwargs(cfg),
                 )
                 _record_withheld(agent_engine, monitor)
@@ -4778,6 +4834,8 @@ async def run_serve(args):
         hybrid_recon_errors: list = []
         hybrid_recon_incomplete = False
         shared_llm_budget = _agent_scan_budget(monitor, cfg) if cfg.get("hybrid_mode") else None
+        shared_test_value_runtime = None
+        hybrid_output_dir = None
         if cfg.get("hybrid_mode"):
             from wscan.agent_engine import AgentEngine
             from wscan.permission_boundary import scan_config_launch_denial
@@ -4821,6 +4879,35 @@ async def run_serve(args):
                 if not _scan_abort_requested(monitor):
                     await _emit_hybrid_incomplete_terminal(monitor, handoff)
                 return
+            # Hybrid 実行開始時に一度だけ正常入力値スナップショットを確定・保存し、Phase 1/Phase 2 間で共有する。
+            hybrid_output_dir = str(cfg.get("output_dir") or "").strip() or monitor.reserved_output_dir()
+            _hybrid_resume_dir = monitor.resume_dir(cfg)
+            try:
+                shared_test_value_runtime = _build_shared_test_values_runtime(
+                    cfg,
+                    monitor,
+                    output_dir=hybrid_output_dir,
+                    resume_dir=_hybrid_resume_dir,
+                    target_url=url,
+                    checks=checks,
+                )
+            except ValueError as exc:
+                args._scan_terminal_status = "failed"
+                _print_terminal_outcome(
+                    console, "failed", f"Hybrid test values rejected: {exc}"
+                )
+                await monitor.emit_status(
+                    f"正常入力値の設定または保存に失敗したためハイブリッドスキャンを中止しました: {exc}",
+                    "error",
+                )
+                findings = list(monitor.api_findings)
+                await monitor.emit("scan_complete", {
+                    "status": "failed",
+                    "total_findings": len(findings),
+                    "total_findings_count": len(findings),
+                    "findings": findings,
+                })
+                return
             await monitor.emit_status("🔀 ハイブリッド Phase 1: Agent偵察中...", "running")
             (
                 _recon_skip_reason, _rc_prov, _rc_model, _rc_oll, _rc_base,
@@ -4845,6 +4932,7 @@ async def run_serve(args):
                     raise _SkipHybridRecon()
                 recon_engine = AgentEngine(
                     url=url,
+                    output_dir=hybrid_output_dir,
                     llm_provider=_rc_prov,
                     llm_model=_rc_model,
                     ollama_url=_rc_oll,
@@ -4885,6 +4973,7 @@ async def run_serve(args):
                     exploration_only_feature_enabled=bool(
                         cfg.get("exploration_only_profile", _CFG.get("exploration_only_profile", False))
                     ),
+                    test_value_runtime=shared_test_value_runtime,
                     **_llm_policy_kwargs(cfg),
                 )
                 _record_withheld(recon_engine, monitor)
@@ -4975,6 +5064,9 @@ async def run_serve(args):
             if _scan_abort_requested(monitor):
                 await monitor.emit_status("ハイブリッド Phase 2 を中断しました。", "aborted")
                 return
+            if shared_test_value_runtime is not None:
+                # Phase 1 終了時の解除〜Phase 2 開始の境目で環境変数の秘密が平文にならないよう即座に再登録する。
+                shared_test_value_runtime.register_secrets()
             await monitor.emit_status(
                 f"🔀 Phase 2: {len(seed_urls)} URL / "
                 f"{len(agent_findings)} Agent Finding 発見済み。"
@@ -4992,12 +5084,16 @@ async def run_serve(args):
                 _coerce_headers(cfg.get("headers")), cfg.get("bearer", "") or ""
             )
             _engine_args = engine_args_from_request(cfg, _CFG)
-            _engine_args["test_values"] = _test_values_for_scan(cfg, monitor)
+            if shared_test_value_runtime is not None:
+                _engine_args["test_values"] = shared_test_value_runtime.state["config"]
+                _engine_args["test_value_runtime"] = shared_test_value_runtime
+            else:
+                _engine_args["test_values"] = _test_values_for_scan(cfg, monitor)
             # 再開は検査 ID から解決した元の出力先だけを渡す（要求のパスは受けない）。
             if _resume_dir := monitor.resume_dir(cfg):
                 _engine_args["resume_dir"] = _resume_dir
             # 出力先は受付で決めた ID と同じ名前にする（指定があればそのまま）。
-            _engine_args["output_dir"] = _engine_args["output_dir"] or monitor.reserved_output_dir()
+            _engine_args["output_dir"] = hybrid_output_dir or _engine_args["output_dir"] or monitor.reserved_output_dir()
             # 画面で保存したサーバー設定のうち、次の検査から効くもの。
             _server_args, _server_notices = server_settings.engine_overrides(
                 monitor.server_configured, os.environ, monitor.saved_server())

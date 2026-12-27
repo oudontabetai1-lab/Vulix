@@ -271,7 +271,7 @@ function alert(message) {throw new Error(message);}
 const VulixConfirmRisk = {checkScan: (config, send) => send(config)};
 """
     for helper in ("mfaImapFields", "mfaTotpFields", "parseHeaderText", "authHeaderFields",
-                   "timeWindowFields", "mfaImapPassword", "engineFields", function):
+                   "timeWindowFields", "mfaImapPassword", "testValueFields", "engineFields", function):
         script += "\n" + _dashboard_function(helper)
     script += f"\n{function}(); process.stdout.write(JSON.stringify(Object.keys(sent)));"
     completed = subprocess.run(["node", "-e", script], check=True, capture_output=True, text=True)
