@@ -41,13 +41,20 @@ def _fail(code: str):
 
 
 def _symbol(value, *, empty=False):
-    if empty and value == "" and type(value) is str:
-        return value
-    if type(value) is not str or not _SYMBOL.fullmatch(value):
+    if type(value) is not str:
         _fail("invalid_symbol")
-    if _SECRET_WORD.search(value):
-        _fail("non_symbolic_sensitive_context")
+    if empty and value == "":
+        return value
+    if not _SYMBOL.fullmatch(value):
+        _fail("invalid_symbol")
     return value
+
+
+def _provenance_symbol(value, *, empty=False):
+    checked = _symbol(value, empty=empty)
+    if checked and _SECRET_WORD.search(checked):
+        _fail("non_symbolic_sensitive_context")
+    return checked
 
 
 def _integer(value, *, nullable=False):
@@ -311,13 +318,12 @@ class ContractProvenance:
             _fail("invalid_source_kind")
         if type(self.source_ref) is not str or len(self.source_ref) > 256:
             _fail("invalid_source_ref")
-        # Source identifiers only, never URLs, request data or free-form prose.
+        # Validated repository code locators (<path>.py#<Class>.<method>) are safe;
+        # other provenance identifiers must be non-sensitive symbols (never URLs or secrets).
         if not _SOURCE.fullmatch(self.source_ref):
-            _symbol(self.source_ref)
-        if _SECRET_WORD.search(self.source_ref):
-            _fail("non_symbolic_sensitive_context")
-        _symbol(self.source_version, empty=True)
-        _symbol(self.license_ref, empty=True)
+            _provenance_symbol(self.source_ref)
+        _provenance_symbol(self.source_version, empty=True)
+        _provenance_symbol(self.license_ref, empty=True)
 
 
 @dataclass(frozen=True)
@@ -427,15 +433,23 @@ def _references(contract):
     )
 
 
+def _row_within_capability(row: ApplicabilityRow, cap) -> str | None:
+    if cap is None or cap.state is not CapabilityState.SUPPORTED:
+        return "capability_not_supported"
+    if not row.permitted_transports <= cap.transports:
+        return "transport_exceeds_capability"
+    if not row.value_kinds <= cap.value_kinds:
+        return "value_kinds_exceed_capability"
+    return None
+
+
 def _ceiling(contract, scanner):
     if type(scanner) is not ScannerContract:
         _fail("invalid_scanner_contract")
     for row in contract.applicability:
-        cap = scanner.capability(row.carrier)
-        if cap is None or not row.permitted_transports <= cap.transports:
-            _fail("transport_exceeds_capability")
-        if not row.value_kinds <= cap.value_kinds:
-            _fail("value_kinds_exceed_capability")
+        reason = _row_within_capability(row, scanner.capability(row.carrier))
+        if reason:
+            _fail(reason)
 
 
 @dataclass(frozen=True)
@@ -644,6 +658,13 @@ def point_reference(point: InjectionPoint) -> str:
     return hashlib.sha256(_json_bytes(_json_copy(_wire(point)))).hexdigest()
 
 
+def operation_reference(operation_id: str) -> str:
+    """Opaque operation identity, never leaking raw route or operation tokens."""
+    if type(operation_id) is not str or not operation_id or len(operation_id) > 2048:
+        _fail("invalid_operation_id")
+    return hashlib.sha256(_json_bytes(operation_id)).hexdigest()
+
+
 def transport_reference(point_ref: str, transport: TransportKind) -> str:
     """Bind the transport gate's context to both the point and selected route."""
     _digest(point_ref)
@@ -686,9 +707,10 @@ def assess_applicability(contract: ProbeContract, point: InjectionPoint,
     ref = contract_ref(contract)
     carrier = None
     cap = None
+    safe_value_kind = point.value_kind if type(point.value_kind) is ValueKind else ValueKind.UNKNOWN
 
     def result(status, reason):
-        return ApplicabilityResult(status, reason, ref, carrier, point.value_kind,
+        return ApplicabilityResult(status, reason, ref, carrier, safe_value_kind,
                                    cap.state if cap else None, evidence.selected_transport,
                                    cap.reason if cap else "", cap.task if cap else "")
 
@@ -697,9 +719,15 @@ def assess_applicability(contract: ProbeContract, point: InjectionPoint,
     except (ValueError, KeyError, TypeError):
         return result("unknown", "input_location_unknown")
     cap = scanner.capability(carrier)
+    expected_operation_ref = (
+        operation_reference(point.operation_id)
+        if type(point.operation_id) is str and 0 < len(point.operation_id) <= 2048
+        else ""
+    )
     if (type(point.value_kind) is not ValueKind
             or not evidence.point_ref or evidence.point_ref != point_reference(point)
-            or not evidence.operation_id or evidence.operation_id != point.operation_id
+            or not evidence.operation_id or not expected_operation_ref
+            or evidence.operation_id != expected_operation_ref
             or evidence.carrier is not carrier or evidence.value_kind is not point.value_kind
             or evidence.evidence_revision != evidence.current_context_revision):
         return result("unknown", "evidence_identity_or_revision_mismatch")
@@ -733,10 +761,9 @@ def assess_applicability(contract: ProbeContract, point: InjectionPoint,
         return result("unsupported", "scanner_transport_unsupported")
     if evidence.selected_transport not in row.permitted_transports:
         return result("inapplicable", "contract_transport_not_selected")
-    # Recheck after construction: replacing scanner data cannot widen a pinned row.
-    try:
-        _ceiling(contract, scanner)
-    except ContractError:
+    # Recheck matched row only: replacing scanner data cannot widen the matched row,
+    # while unrelated alternative carrier rows do not block a supported carrier.
+    if _row_within_capability(row, cap) is not None:
         return result("unsupported", "contract_exceeds_scanner_capability")
     facts = {fact.ref: fact.gate for fact in evidence.prerequisites}
     for required in row.prerequisite_refs:

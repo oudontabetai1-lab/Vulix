@@ -5,7 +5,7 @@ from dataclasses import FrozenInstanceError, asdict, fields, replace
 import pytest
 
 from wscan import probe_contract as pc
-from wscan.injection_point import InjectionPoint
+from wscan.injection_point import InjectionPoint, compute_operation_id
 from wscan.scanner_contract import CapabilityState, Carrier, TransportKind, ValueKind
 from wscan.scanners.file_upload import FileUploadScanner
 from wscan.scanners.xss import XSSScanner
@@ -25,9 +25,10 @@ def point(kind=ValueKind.STRING):
 
 def evidence_for(ip, selected=TransportKind.HTTPX):
     ref = pc.point_reference(ip)
+    op_ref = pc.operation_reference(ip.operation_id) if ip.operation_id else ""
     passed = pc.GateEvidence("passed", "checked", ref, 1, 1)
     return pc.ApplicabilityEvidence(
-        1, ref, ip.operation_id, ip.carrier, ip.value_kind,
+        1, ref, op_ref, ip.carrier, ip.value_kind,
         passed, passed, passed,
         pc.TemplateEvidence("resolved", ip.template_id, ip.template_digest, ip.template_digest, ref),
         passed, selected,
@@ -191,9 +192,9 @@ def test_group7_no_template_identity_cannot_pass_for_json(approved_case):
 
 @pytest.mark.parametrize("field", [field.name for field in fields(pc.ApplicabilityEvidence)])
 def test_group2_evidence_fields_cannot_be_omitted(field):
-    raw = asdict(evidence_for(point()))
+    raw = json_evidence(evidence_for(point()))
     raw.pop(field)
-    with pytest.raises(pc.ContractError):
+    with pytest.raises(pc.ContractError, match="missing_fields"):
         pc.parse_applicability_evidence(raw)
 
 
@@ -374,3 +375,55 @@ def test_group3_approved_reference_lifecycle_applies_to_assessment(approved_case
     authority = install_repository_test_seam(monkeypatch, contract, status="disabled")
     assert assess(contract, ip, evidence, authority).status == "unavailable"
     assert assess(contract, ip, evidence, authority, new_selection=False).status == "applicable"
+
+
+def test_group7_canonical_compute_operation_id_works_end_to_end(monkeypatch):
+    contract = validate().contract
+    authority = install_repository_test_seam(monkeypatch, contract)
+    for token in ("", "CreateItem"):
+        op_id = compute_operation_id("POST", "https://fixture.invalid/items", token)
+        ip = InjectionPoint.for_json_body(
+            "POST", "https://fixture.invalid/items", "/name", template_id="template-one",
+            template_digest="a" * 16, operation_id=op_id, value_kind=ValueKind.STRING,
+        )
+        ev = evidence_for(ip)
+        assert "https://" not in ev.operation_id
+        assert " " not in ev.operation_id
+        assert assess(contract, ip, ev, authority).status == "applicable"
+        other_op = compute_operation_id("POST", "https://fixture.invalid/other", token)
+        mismatched = replace(ev, operation_id=pc.operation_reference(other_op))
+        assert assess(contract, ip, mismatched, authority).status == "unknown"
+    empty_op_ip = replace(point(), operation_id="")
+    assert assess(contract, empty_op_ip, evidence_for(empty_op_ip), authority).status == "unknown"
+
+
+def test_group4_multi_row_alternative_passes_on_json_only_scanner(monkeypatch):
+    raw = raw_contract()
+    raw["applicability"].append({
+        "carrier": "form",
+        "value_kinds": ["string"],
+        "permitted_transports": ["playwright"],
+        "prerequisite_refs": [],
+    })
+    contract = validate(raw).contract
+    authority = install_repository_test_seam(monkeypatch, contract)
+    json_only_scanner = replace(
+        XSSScanner.CONTRACT,
+        capabilities=tuple(
+            cap if cap.carrier is Carrier.JSON
+            else replace(cap, state=CapabilityState.UNSUPPORTED, value_kinds=frozenset(), transports=frozenset())
+            for cap in XSSScanner.CONTRACT.capabilities
+        ),
+    )
+    ip = point()
+    result = assess(contract, ip, evidence_for(ip), authority, scanner=json_only_scanner)
+    assert result.status == "applicable"
+    assert result.capability_state is CapabilityState.SUPPORTED
+
+
+def test_group5_malformed_value_kind_falls_back_to_unknown_in_result(approved_case):
+    contract, authority, ip, evidence = approved_case
+    bad_ip = replace(ip, value_kind="string")
+    result = assess(contract, bad_ip, evidence, authority)
+    assert result.status == "unknown"
+    assert result.value_kind is ValueKind.UNKNOWN

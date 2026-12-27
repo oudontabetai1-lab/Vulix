@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from wscan import probe_contract as pc
-from wscan.scanner_contract import Carrier, TransportKind, ValueKind
+from wscan.scanner_contract import CapabilityState, Carrier, TransportKind, ValueKind
 from wscan.scanners.xss import XSSScanner
 from wscan.verification_model import ProbeKind
 
@@ -358,6 +358,47 @@ def test_group4_validation_cannot_widen_capability():
         raw["applicability"][0].update(changes)
         with pytest.raises(pc.ContractError, match=expected_code):
             validate(raw)
+
+
+def test_group4_duplicate_distinct_carrier_rows_reject_specifically():
+    raw = raw_contract()
+    raw["applicability"].append({
+        "carrier": "json",
+        "value_kinds": ["string"],
+        "permitted_transports": ["httpx"],
+        "prerequisite_refs": [raw_ref("prerequisite", "fixture.extra-prereq")],
+    })
+    with pytest.raises(pc.ContractError, match="duplicate_or_missing_carrier"):
+        validate(raw)
+
+
+@pytest.mark.parametrize("state", [CapabilityState.PLANNED, CapabilityState.UNSUPPORTED])
+def test_group4_validation_rejects_non_supported_capability_state(state):
+    caps = tuple(
+        replace(cap, state=state, value_kinds=frozenset({ValueKind.STRING}),
+                transports=frozenset({TransportKind.HTTPX}))
+        if cap.carrier is Carrier.JSON else cap
+        for cap in XSSScanner.CONTRACT.capabilities
+    )
+    scanner = replace(XSSScanner.CONTRACT, capabilities=caps)
+    with pytest.raises(pc.ContractError, match="capability_not_supported"):
+        validate(scanner=scanner)
+
+
+def test_group8_live_scanner_identifiers_and_code_locators_are_accepted():
+    for check_type in ("session", "secret_leak"):
+        raw = raw_contract()
+        raw["check_type"] = check_type
+        raw["applicability"][0]["prerequisite_refs"] = [raw_ref("prerequisite", "auth_session")]
+        raw["provenance"]["source_ref"] = "wscan/scanners/jwt_scanner.py#JWTScanner._probe_token"
+        validation = validate(raw)
+        assert validation.contract.check_type == check_type
+        assert validation.contract.applicability[0].prerequisite_refs[0].ref_id == "auth_session"
+        assert validation.contract.provenance.source_ref == "wscan/scanners/jwt_scanner.py#JWTScanner._probe_token"
+        assert validation.status == "unknown"
+    ref = "a" * 64
+    assert pc.GateEvidence("denied", "session_expired", ref, 1, 1).reason_code == "session_expired"
+    assert pc.GateEvidence("denied", "protected_token", ref, 1, 1).reason_code == "protected_token"
 
 
 def test_negative_controls_detect_trust_and_capability_widening(monkeypatch):
