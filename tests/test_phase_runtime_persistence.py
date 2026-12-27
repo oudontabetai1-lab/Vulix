@@ -1135,3 +1135,329 @@ def test_r2_concurrent_continuation_revalidates_eligibility_under_lock_determini
     assert rerun_owner.execution_state.previous_commit == ref_b2_95
     assert rerun_owner.execution_state.budget_ref.used["target_requests"] == 95
     rerun_owner.close()
+
+
+def test_apply_command_retry_syncs_fence_rejects_disk_regression_and_preserves_identity_mismatch(tmp_path: Path):
+    """apply_command syncs fence on higher disk revision, rejects disk regression, and maps identity_mismatch."""
+    from dataclasses import replace as dc_replace
+    from wscan.intervention import ScanController
+    from wscan.phase_runtime import _lineage_head_path
+
+    base = tmp_path / "output"
+    target = "http://127.0.0.1:9000/app"
+    fault_armed = {"stage": ""}
+
+    def hook(stage: str) -> None:
+        if fault_armed["stage"] and stage == fault_armed["stage"]:
+            raise _SimulatedCrash(f"fault at {stage}")
+
+    ctrl = ScanController()
+    owner, _ = PhaseRunOwner.start_new(
+        output_base=base,
+        scan_dir=base / "scan_cmd_sync",
+        target_url=target,
+        checks=["xss"],
+        intent=_start_intent("cmd-sync-start"),
+        lineage_id="lin-cmd-sync",
+        fault_hook=hook,
+        controller=ctrl,
+    )
+    assert owner is not None
+
+    # 1. after_snapshot_before_pointer + reconcile -> retry apply_command syncs state AND installs controller fence.
+    pause_cmd = pc.ControlCommand(
+        command_id="cmd-sync-pause",
+        identity=owner.identity,
+        expected_revision=1,
+        kind=pc.ControlCommandKind.PAUSE,
+    )
+    fault_armed["stage"] = "after_snapshot_before_pointer"
+    with pytest.raises(_SimulatedCrash):
+        owner.apply_command(pause_cmd)
+    fault_armed["stage"] = ""
+    assert owner.revision == 1
+    assert ctrl.phase_fenced() is False
+
+    rec_head = reconcile_lineage_head(base, "lin-cmd-sync")
+    assert rec_head.reconciled is True and rec_head.head_state is not None and rec_head.head_state.revision == 2
+
+    retry_rec, retry_state = owner.apply_command(pause_cmd)
+    assert isinstance(retry_rec, pc.CommandReceipt)
+    assert retry_rec.applied_revision == 2
+    assert retry_state.revision == 2
+    assert ctrl.phase_fenced() is True
+
+    # 2. If in-memory revision is ahead of disk revision, apply_command rejects fail-closed without rollback.
+    head_path = _lineage_head_path(base, "lin-cmd-sync")
+    head_bytes = head_path.read_bytes()
+    cp_bytes = cp.checkpoint_path(owner.scan_dir).read_bytes()
+    owner.execution_state = dc_replace(owner.execution_state, revision=5, admission_closed=False)
+    ctrl.clear_phase_fence()
+    reg_rej, reg_state = owner.apply_command(
+        pc.ControlCommand(
+            command_id="cmd-sync-regression",
+            identity=owner.identity,
+            expected_revision=5,
+            kind=pc.ControlCommandKind.RESUME,
+        )
+    )
+    assert isinstance(reg_rej, pc.Rejection)
+    assert reg_rej.reason_code == "lineage_head_unreconciled"
+    assert reg_state.revision == 5
+    assert reg_state.admission_closed is True
+    assert ctrl.phase_fenced() is True
+    assert head_path.read_bytes() == head_bytes
+    assert cp.checkpoint_path(owner.scan_dir).read_bytes() == cp_bytes
+
+    # 3. settle_action on !head_ok records UNKNOWN in both _unknown_work_ids and execution_state.work_refs.
+    owner.execution_state = dc_replace(rec_head.head_state, status=pc.Status.RUNNING, admission_closed=False)
+    owner._persistence_failed = False
+    w_ref = owner.make_work_ref("work-settle-mismatch")
+    owner._in_flight_actions[w_ref.logical_id] = w_ref
+    assert owner.settle_action(w_ref.logical_id, outcome=pc.WorkState.COMPLETE) is False
+    assert w_ref.logical_id in owner._unknown_work_ids
+    assert w_ref.logical_id not in owner._completed_work_ids
+    w_map = {w.logical_id: w.state for w in owner.execution_state.work_refs}
+    assert w_map[w_ref.logical_id] == pc.WorkState.UNKNOWN
+    assert owner.execution_state.admission_closed is True
+    assert head_path.read_bytes() == head_bytes
+    assert cp.checkpoint_path(owner.scan_dir).read_bytes() == cp_bytes
+
+    # 4. Stale owner_epoch on apply_command maps to identity_mismatch (not lineage_head_unreconciled).
+    ref_a = _ref(rec_head.head_state)
+    owner.close()
+    owner_b, rec_b = PhaseRunOwner.open_continuation(
+        output_base=base,
+        source_dir=base / "scan_cmd_sync",
+        new_scan_dir=base / "scan_cmd_sync_b",
+        target_url=target,
+        checks=["xss"],
+        intent=pc.StartIntent(
+            command_id="cmd-sync-cont-b",
+            kind=pc.StartIntentKind.CHECKPOINT_RESUME,
+            execution=_spec(),
+            source=ref_a,
+            rerun_phase=None,
+            config=MappingProxyType({}),
+        ),
+    )
+    assert owner_b is not None and isinstance(rec_b, pc.CommandReceipt)
+    stale_rej, _ = owner.apply_command(
+        pc.ControlCommand(
+            command_id="cmd-stale-epoch-apply",
+            identity=owner.identity,
+            expected_revision=owner.revision,
+            kind=pc.ControlCommandKind.RESUME,
+        )
+    )
+    assert isinstance(stale_rej, pc.Rejection)
+    assert stale_rej.reason_code == "identity_mismatch"
+    owner_b.close()
+
+
+def test_concurrent_admit_action_and_apply_command_no_lock_order_deadlock(tmp_path: Path, monkeypatch):
+    """Deterministic concurrent barrier test proving _dispatch_lock -> _lineage_commit_lock has no AB-BA deadlock."""
+    import contextlib
+    import threading
+    import wscan.phase_runtime as pr
+
+    base = tmp_path / "output"
+    owner, _ = PhaseRunOwner.start_new(
+        output_base=base,
+        scan_dir=base / "scan_lock_order",
+        target_url="http://127.0.0.1:9000/app",
+        checks=["xss"],
+        intent=_start_intent("cmd-lock-order-start"),
+        lineage_id="lin-lock-order",
+    )
+    assert owner is not None
+
+    # Track per-thread _dispatch_lock depth to verify strict lock order across every PhaseRunOwner method.
+    dispatch_depth = threading.local()
+    orig_dispatch = owner._dispatch_lock
+    admit_entered_dispatch = threading.Event()
+    order_violations: list[str] = []
+
+    class _TrackedDispatchLock:
+        def __enter__(self):
+            orig_dispatch.acquire()
+            depth = getattr(dispatch_depth, "n", 0) + 1
+            dispatch_depth.n = depth
+            if threading.current_thread().name == "t-admit":
+                admit_entered_dispatch.set()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            dispatch_depth.n = max(0, getattr(dispatch_depth, "n", 1) - 1)
+            orig_dispatch.release()
+            return False
+
+    owner._dispatch_lock = _TrackedDispatchLock()  # type: ignore[assignment]
+
+    orig_commit_lock = pr._lineage_commit_lock
+
+    @contextlib.contextmanager
+    def _instrumented_commit_lock(output_base_arg: Path, lineage_id_arg: str):
+        if getattr(dispatch_depth, "n", 0) <= 0:
+            order_violations.append(threading.current_thread().name)
+        with orig_commit_lock(output_base_arg, lineage_id_arg):
+            if threading.current_thread().name == "t-apply":
+                # Under the old AB-BA lock order, waiting here while holding the commit lock
+                # guarantees t-admit holds _dispatch_lock -> permanent deadlock when apply calls in_flight_count.
+                admit_entered_dispatch.wait(timeout=0.05)
+            yield
+
+    monkeypatch.setattr(pr, "_lineage_commit_lock", _instrumented_commit_lock)
+
+    start_barrier = threading.Barrier(2)
+    results: dict[str, object] = {}
+    errors: list[BaseException] = []
+
+    def _run_admit() -> None:
+        try:
+            start_barrier.wait(timeout=5)
+            results["admit"] = owner.admit_action(
+                owner.make_work_ref("work-concurrent-1"),
+                persist_intent=False,
+            )
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            errors.append(exc)
+
+    def _run_apply() -> None:
+        try:
+            start_barrier.wait(timeout=5)
+            results["apply"] = owner.apply_command(
+                pc.ControlCommand(
+                    command_id="cmd-concurrent-pause",
+                    identity=owner.identity,
+                    expected_revision=1,
+                    kind=pc.ControlCommandKind.PAUSE,
+                )
+            )
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            errors.append(exc)
+
+    t_admit = threading.Thread(target=_run_admit, name="t-admit", daemon=True)
+    t_apply = threading.Thread(target=_run_apply, name="t-apply", daemon=True)
+    t_admit.start()
+    t_apply.start()
+    t_admit.join(timeout=5)
+    t_apply.join(timeout=5)
+
+    assert not t_admit.is_alive(), "admit_action thread deadlocked"
+    assert not t_apply.is_alive(), "apply_command thread deadlocked"
+    assert errors == []
+    assert isinstance(results.get("admit"), pc.ActionDecision)
+    apply_res = results.get("apply")
+    assert isinstance(apply_res, tuple) and isinstance(apply_res[0], pc.CommandReceipt)
+    assert apply_res[1].revision == 2
+
+    # Also verify persist_adapter_state, sync_checkpoint_fields, admit_cdp_fetch_request, and settle_action
+    # all satisfy the same _dispatch_lock -> _lineage_commit_lock order.
+    assert owner.persist_adapter_state("agent", {"step": 1}) is True
+    assert owner.sync_checkpoint_fields() is True
+    owner.apply_command(
+        pc.ControlCommand(
+            command_id="cmd-concurrent-resume",
+            identity=owner.identity,
+            expected_revision=2,
+            kind=pc.ControlCommandKind.RESUME,
+        )
+    )
+    cdp_dec, cdp_lid = owner.admit_cdp_fetch_request("req-order", "http://127.0.0.1:9000/app")
+    assert cdp_dec.allowed is True
+    owner.release_cdp_fetch_request(cdp_lid)
+    w_order = owner.make_work_ref("work-order-settle")
+    assert owner.admit_action(w_order, persist_intent=True).allowed is True
+    assert owner.settle_action(w_order.logical_id, outcome=pc.WorkState.COMPLETE) is True
+    assert order_violations == []
+    owner.close()
+
+
+def test_reconcile_lineage_head_rejects_nonpositive_revision_bad_epoch_status_and_symlink(tmp_path: Path):
+    """reconcile_lineage_head fails closed without overwriting .head.json on corrupt rev/epoch/status/symlink."""
+    from wscan.phase_runtime import _lineage_head_path
+
+    base = tmp_path / "output"
+    owner, _ = PhaseRunOwner.start_new(
+        output_base=base,
+        scan_dir=base / "scan_reconcile_neg",
+        target_url="http://127.0.0.1:9000/app",
+        checks=["xss"],
+        intent=_start_intent("cmd-rec-neg-start"),
+        lineage_id="lin-rec-neg",
+    )
+    assert owner is not None
+    owner.close()
+
+    head_path = _lineage_head_path(base, "lin-rec-neg")
+    valid_bytes = head_path.read_bytes()
+    valid_ptr = json.loads(valid_bytes.decode("utf-8"))
+
+    # 1. Non-positive or boolean pointer revision with bad digest MUST NOT overwrite .head.json.
+    for bad_rev in (0, -1, False, True):
+        corrupt = dict(valid_ptr)
+        corrupt["revision"] = bad_rev
+        corrupt["digest"] = "0" * 64
+        head_path.write_text(json.dumps(corrupt), encoding="utf-8")
+        before = head_path.read_bytes()
+        res = reconcile_lineage_head(base, "lin-rec-neg")
+        assert res.reconciled is False
+        assert res.unreconciled_reason == "corrupt_head_pointer"
+        assert head_path.read_bytes() == before
+
+    # 2. owner_epoch mismatch (e.g. 999) and invalid owner_epoch (0, True) MUST fail closed.
+    mismatch_epoch = dict(valid_ptr)
+    mismatch_epoch["owner_epoch"] = 999
+    head_path.write_text(json.dumps(mismatch_epoch), encoding="utf-8")
+    before = head_path.read_bytes()
+    res_ep = reconcile_lineage_head(base, "lin-rec-neg")
+    assert res_ep.reconciled is False
+    assert res_ep.unreconciled_reason == "head_identity_mismatch"
+    assert head_path.read_bytes() == before
+
+    for bad_epoch in (0, -2, True, "1"):
+        corrupt_ep = dict(valid_ptr)
+        corrupt_ep["owner_epoch"] = bad_epoch
+        head_path.write_text(json.dumps(corrupt_ep), encoding="utf-8")
+        before = head_path.read_bytes()
+        res_bad_ep = reconcile_lineage_head(base, "lin-rec-neg")
+        assert res_bad_ep.reconciled is False
+        assert res_bad_ep.unreconciled_reason == "corrupt_head_pointer"
+        assert head_path.read_bytes() == before
+
+    # 3. phase_visit_id and status mismatch when revision has not advanced MUST fail closed.
+    bad_visit = dict(valid_ptr)
+    bad_visit["phase_visit_id"] = "visit-tampered"
+    head_path.write_text(json.dumps(bad_visit), encoding="utf-8")
+    before = head_path.read_bytes()
+    res_visit = reconcile_lineage_head(base, "lin-rec-neg")
+    assert res_visit.reconciled is False
+    assert res_visit.unreconciled_reason == "head_identity_mismatch"
+    assert head_path.read_bytes() == before
+
+    bad_status = dict(valid_ptr)
+    bad_status["status"] = "paused"
+    head_path.write_text(json.dumps(bad_status), encoding="utf-8")
+    before = head_path.read_bytes()
+    res_status = reconcile_lineage_head(base, "lin-rec-neg")
+    assert res_status.reconciled is False
+    assert res_status.unreconciled_reason == "head_identity_mismatch"
+    assert head_path.read_bytes() == before
+
+    # 4. Symlink checkpoint_relpath MUST fail closed before resolve() without overwriting .head.json.
+    symlink_dir = base / "scan_reconcile_symlink"
+    symlink_dir.symlink_to(base / "scan_reconcile_neg")
+    sym_ptr = dict(valid_ptr)
+    sym_ptr["checkpoint_relpath"] = symlink_dir.name
+    head_path.write_text(json.dumps(sym_ptr), encoding="utf-8")
+    before = head_path.read_bytes()
+    res_sym = reconcile_lineage_head(base, "lin-rec-neg")
+    assert res_sym.reconciled is False
+    assert res_sym.unreconciled_reason == "corrupt_head_pointer"
+    assert head_path.read_bytes() == before
+
+    # Restore valid pointer and verify positive control still reconciles cleanly.
+    head_path.write_bytes(valid_bytes)
+    res_ok = reconcile_lineage_head(base, "lin-rec-neg")
+    assert res_ok.reconciled is True

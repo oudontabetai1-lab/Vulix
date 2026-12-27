@@ -1133,7 +1133,25 @@ def reconcile_lineage_head(output_base: str | Path, lineage_id: str) -> Reconcil
                 reconciled=False,
                 unreconciled_reason="corrupt_head_pointer",
             )
-        cur_dir = (base / rel).resolve()
+        rel_path = Path(rel)
+        if rel_path.is_absolute() or ".." in rel_path.parts or not rel_path.parts:
+            return ReconciledLineageHead(
+                lineage_id=safe_lineage,
+                reconciled=False,
+                unreconciled_reason="corrupt_head_pointer",
+            )
+        cur_candidate = base
+        try:
+            for part in rel_path.parts:
+                cur_candidate = cur_candidate / part
+                _ensure_not_symlink(cur_candidate)
+        except PhaseStorageError:
+            return ReconciledLineageHead(
+                lineage_id=safe_lineage,
+                reconciled=False,
+                unreconciled_reason="corrupt_head_pointer",
+            )
+        cur_dir = cur_candidate.resolve()
         try:
             cur_dir.relative_to(base.resolve())
         except ValueError:
@@ -1150,6 +1168,19 @@ def reconcile_lineage_head(output_base: str | Path, lineage_id: str) -> Reconcil
                 unreconciled_reason="head_snapshot_missing" if err == "checkpoint_missing" else "head_snapshot_corrupt",
             )
         ptr_rev = raw_ptr.get("revision")
+        if isinstance(ptr_rev, bool) or not isinstance(ptr_rev, int) or ptr_rev < 1:
+            return ReconciledLineageHead(
+                lineage_id=safe_lineage,
+                reconciled=False,
+                unreconciled_reason="corrupt_head_pointer",
+            )
+        ptr_epoch = raw_ptr.get("owner_epoch")
+        if isinstance(ptr_epoch, bool) or not isinstance(ptr_epoch, int) or ptr_epoch < 1:
+            return ReconciledLineageHead(
+                lineage_id=safe_lineage,
+                reconciled=False,
+                unreconciled_reason="corrupt_head_pointer",
+            )
         ptr_scan = raw_ptr.get("scan_id")
         ptr_run = raw_ptr.get("run_id")
         ptr_digest = raw_ptr.get("digest")
@@ -1158,6 +1189,7 @@ def reconcile_lineage_head(output_base: str | Path, lineage_id: str) -> Reconcil
             cur_state.identity.lineage_id != safe_lineage
             or cur_state.identity.scan_id != ptr_scan
             or cur_state.identity.run_id != ptr_run
+            or cur_state.identity.owner_epoch != ptr_epoch
         ):
             return ReconciledLineageHead(
                 lineage_id=safe_lineage,
@@ -1165,17 +1197,22 @@ def reconcile_lineage_head(output_base: str | Path, lineage_id: str) -> Reconcil
                 unreconciled_reason="head_identity_mismatch",
             )
         # Crash recovery case 1: same scan/run committed a higher revision before pointer updated.
-        same_run_advanced = (
-            isinstance(ptr_rev, int)
-            and not isinstance(ptr_rev, bool)
-            and cur_state.revision > ptr_rev
-        )
+        same_run_advanced = cur_state.revision > ptr_rev
         if not same_run_advanced:
             if cur_state.revision != ptr_rev or actual_digest != ptr_digest:
                 return ReconciledLineageHead(
                     lineage_id=safe_lineage,
                     reconciled=False,
                     unreconciled_reason="head_digest_mismatch",
+                )
+            if (
+                cur_state.phase_visit_id != raw_ptr.get("phase_visit_id")
+                or cur_state.status.value != raw_ptr.get("status")
+            ):
+                return ReconciledLineageHead(
+                    lineage_id=safe_lineage,
+                    reconciled=False,
+                    unreconciled_reason="head_identity_mismatch",
                 )
         receipt_index = {}
         raw_ridx = raw_ptr.get("receipt_index") or {}
@@ -1548,9 +1585,9 @@ class PhaseRunOwner:
             _atomic_write_json_0600(_lineage_head_path(self.output_base, self.lineage_id), pointer)
             self._receipt_index = next_receipts
 
-        self._fire_fault("after_pointer_before_ack")
         self.execution_state = new_state
         self._sync_controller_fence()
+        self._fire_fault("after_pointer_before_ack")
         return state_dict
 
     # ------------------------------------------------------------------
@@ -2244,86 +2281,155 @@ class PhaseRunOwner:
         *,
         guard_facts: pc.GuardFacts | None = None,
     ) -> tuple[pc.CommandReceipt | pc.Rejection, pc.ExecutionState]:
-        """Apply a typed command atomically under lineage lock with CAS and duplicate receipts."""
-        with _lineage_commit_lock(self.output_base, self.lineage_id):
-            head_ok, head_reason = self._check_durable_head_owner_current()
-            if not head_ok:
-                return (
-                    pc.Rejection(
-                        reason_code="lineage_head_unreconciled",
-                        message=head_reason,
-                    ),
-                    self.execution_state,
-                )
-            disk_cp, disk_state, _, disk_err = _load_checkpoint_execution(self.scan_dir)
-            if disk_err is not None or disk_cp is None or disk_state is None:
-                return (pc.Rejection(reason_code="head_snapshot_corrupt", message=disk_err or "checkpoint unavailable"), self.execution_state)
-            if disk_state.revision != self.execution_state.revision:
-                self.execution_state = disk_state
+        """Apply a typed command atomically under dispatch and lineage locks with CAS and duplicate receipts."""
+        # Lock order invariant: always acquire self._dispatch_lock before _lineage_commit_lock.
+        with self._dispatch_lock:
+            with _lineage_commit_lock(self.output_base, self.lineage_id):
+                head_ok, head_reason = self._check_durable_head_owner_current(require_state_parity=False)
+                if not head_ok:
+                    rej_code = "identity_mismatch" if head_reason == "identity_mismatch" else "lineage_head_unreconciled"
+                    self.execution_state = replace(
+                        self.execution_state,
+                        admission_closed=True,
+                        reason_code=head_reason,
+                    )
+                    self._sync_controller_fence()
+                    return (
+                        pc.Rejection(
+                            reason_code=rej_code,
+                            message=head_reason,
+                        ),
+                        self.execution_state,
+                    )
+                disk_cp, disk_state, _, disk_err = _load_checkpoint_execution(self.scan_dir)
+                if disk_err is not None or disk_cp is None or disk_state is None:
+                    return (
+                        pc.Rejection(
+                            reason_code="head_snapshot_corrupt",
+                            message=disk_err or "checkpoint unavailable",
+                        ),
+                        self.execution_state,
+                    )
+                if disk_state.revision < self.execution_state.revision:
+                    self.execution_state = replace(
+                        self.execution_state,
+                        admission_closed=True,
+                        reason_code="head_revision_mismatch",
+                    )
+                    self._sync_controller_fence()
+                    return (
+                        pc.Rejection(
+                            reason_code="lineage_head_unreconciled",
+                            message="head_revision_mismatch",
+                        ),
+                        self.execution_state,
+                    )
+                if disk_state.revision > self.execution_state.revision:
+                    self.execution_state = disk_state
+                    completed, sent_or_unknown = _work_ids_by_state(disk_state)
+                    self._completed_work_ids.update(completed)
+                    self._unknown_work_ids.update(sent_or_unknown)
+                    for cid, rec in disk_state.receipts.items():
+                        self._receipt_index[str(cid)] = rec
+                    self._sync_controller_fence()
+                elif (
+                    disk_state.status != self.execution_state.status
+                    or disk_state.phase_visit_id != self.execution_state.phase_visit_id
+                    or (disk_state.admission_closed and not self.execution_state.admission_closed)
+                    or (
+                        disk_state.control_intent is not None
+                        and self.execution_state.control_intent != disk_state.control_intent
+                    )
+                ):
+                    self.execution_state = replace(
+                        self.execution_state,
+                        admission_closed=True,
+                        reason_code="head_fence_mismatch",
+                    )
+                    self._sync_controller_fence()
+                    return (
+                        pc.Rejection(
+                            reason_code="lineage_head_unreconciled",
+                            message="head_fence_mismatch",
+                        ),
+                        self.execution_state,
+                    )
 
-            facts = self._default_guard_facts(guard_facts)
-            delta_or_rej = pc.reduce_command(self.execution_state, command, facts)
-            if isinstance(delta_or_rej, pc.Rejection):
-                return delta_or_rej, self.execution_state
-            if delta_or_rej.is_duplicate_replay:
+                facts = self._default_guard_facts(guard_facts)
+                delta_or_rej = pc.reduce_command(self.execution_state, command, facts)
+                if isinstance(delta_or_rej, pc.Rejection):
+                    return delta_or_rej, self.execution_state
+                if delta_or_rej.is_duplicate_replay:
+                    return delta_or_rej.receipt, self.execution_state
+
+                next_state = pc.apply_state_delta(self.execution_state, delta_or_rej)
+                self._persist_locked(next_state, update_pointer=True)
                 return delta_or_rej.receipt, self.execution_state
-
-            next_state = pc.apply_state_delta(self.execution_state, delta_or_rej)
-            self._persist_locked(next_state, update_pointer=True)
-            return delta_or_rej.receipt, self.execution_state
 
     def persist_adapter_state(self, adapter_key: str, data: Mapping[str, Any]) -> bool:
         """Persist adapter-specific state inside canonical checkpoint.json (never a second writer)."""
         safe_key = _validate_safe_id(adapter_key, "adapter_key")
-        with _lineage_commit_lock(self.output_base, self.lineage_id):
-            head_ok, _ = self._check_durable_head_owner_current()
-            if not head_ok:
-                self._persistence_failed = True
-                self._sync_controller_fence()
-                return False
-            prev = copy.deepcopy(self.adapter_state)
-            self.adapter_state[safe_key] = sanitize_execution_metadata(dict(data))
-            try:
-                self._persist_locked(self.execution_state, update_pointer=True)
-                return True
-            except Exception:
-                self.adapter_state = prev
-                self._persistence_failed = True
-                self._sync_controller_fence()
-                return False
+        with self._dispatch_lock:
+            with _lineage_commit_lock(self.output_base, self.lineage_id):
+                head_ok, head_reason = self._check_durable_head_owner_current()
+                if not head_ok:
+                    self._persistence_failed = True
+                    self.execution_state = replace(
+                        self.execution_state,
+                        admission_closed=True,
+                        reason_code=head_reason,
+                    )
+                    self._sync_controller_fence()
+                    return False
+                prev = copy.deepcopy(self.adapter_state)
+                self.adapter_state[safe_key] = sanitize_execution_metadata(dict(data))
+                try:
+                    self._persist_locked(self.execution_state, update_pointer=True)
+                    return True
+                except Exception:
+                    self.adapter_state = prev
+                    self._persistence_failed = True
+                    self._sync_controller_fence()
+                    return False
 
     def sync_checkpoint_fields(self, checkpoint_state: cp.CheckpointState | None = None) -> bool:
         """Persist updated checkpoint progress through the single canonical owner."""
-        with _lineage_commit_lock(self.output_base, self.lineage_id):
-            head_ok, _ = self._check_durable_head_owner_current()
-            if not head_ok:
-                self._persistence_failed = True
-                self._sync_controller_fence()
-                return False
-            if checkpoint_state is not None and checkpoint_state is not self.checkpoint_state:
-                self.checkpoint_state.completed_units = set(checkpoint_state.completed_units)
-                self.checkpoint_state.findings = list(checkpoint_state.findings)
-                self.checkpoint_state.scan_matrix = list(checkpoint_state.scan_matrix)
-                self.checkpoint_state.reached_urls = list(checkpoint_state.reached_urls)
-                self.checkpoint_state.http_status_counts = dict(checkpoint_state.http_status_counts)
-                self.checkpoint_state.attempt_ledger = copy.deepcopy(checkpoint_state.attempt_ledger)
-                self.checkpoint_state.truncation_counts = dict(checkpoint_state.truncation_counts)
-                self.checkpoint_state.exhausted_truncations = set(checkpoint_state.exhausted_truncations)
-                self.checkpoint_state.candidate_snapshots = copy.deepcopy(checkpoint_state.candidate_snapshots)
-                self.checkpoint_state.legacy_candidate_unknown = set(checkpoint_state.legacy_candidate_unknown)
-                self.checkpoint_state.unrecovered_baseline = set(checkpoint_state.unrecovered_baseline)
-                self.checkpoint_state.payload_fingerprints = copy.deepcopy(checkpoint_state.payload_fingerprints)
-                self.checkpoint_state.user_skipped = list(checkpoint_state.user_skipped)
-                self.checkpoint_state.llm_usage = dict(checkpoint_state.llm_usage)
-                if checkpoint_state.test_values is not None:
-                    self.checkpoint_state.test_values = copy.deepcopy(checkpoint_state.test_values)
-            try:
-                self._persist_locked(self.execution_state, update_pointer=True)
-                return True
-            except Exception:
-                self._persistence_failed = True
-                self._sync_controller_fence()
-                return False
+        with self._dispatch_lock:
+            with _lineage_commit_lock(self.output_base, self.lineage_id):
+                head_ok, head_reason = self._check_durable_head_owner_current()
+                if not head_ok:
+                    self._persistence_failed = True
+                    self.execution_state = replace(
+                        self.execution_state,
+                        admission_closed=True,
+                        reason_code=head_reason,
+                    )
+                    self._sync_controller_fence()
+                    return False
+                if checkpoint_state is not None and checkpoint_state is not self.checkpoint_state:
+                    self.checkpoint_state.completed_units = set(checkpoint_state.completed_units)
+                    self.checkpoint_state.findings = list(checkpoint_state.findings)
+                    self.checkpoint_state.scan_matrix = list(checkpoint_state.scan_matrix)
+                    self.checkpoint_state.reached_urls = list(checkpoint_state.reached_urls)
+                    self.checkpoint_state.http_status_counts = dict(checkpoint_state.http_status_counts)
+                    self.checkpoint_state.attempt_ledger = copy.deepcopy(checkpoint_state.attempt_ledger)
+                    self.checkpoint_state.truncation_counts = dict(checkpoint_state.truncation_counts)
+                    self.checkpoint_state.exhausted_truncations = set(checkpoint_state.exhausted_truncations)
+                    self.checkpoint_state.candidate_snapshots = copy.deepcopy(checkpoint_state.candidate_snapshots)
+                    self.checkpoint_state.legacy_candidate_unknown = set(checkpoint_state.legacy_candidate_unknown)
+                    self.checkpoint_state.unrecovered_baseline = set(checkpoint_state.unrecovered_baseline)
+                    self.checkpoint_state.payload_fingerprints = copy.deepcopy(checkpoint_state.payload_fingerprints)
+                    self.checkpoint_state.user_skipped = list(checkpoint_state.user_skipped)
+                    self.checkpoint_state.llm_usage = dict(checkpoint_state.llm_usage)
+                    if checkpoint_state.test_values is not None:
+                        self.checkpoint_state.test_values = copy.deepcopy(checkpoint_state.test_values)
+                try:
+                    self._persist_locked(self.execution_state, update_pointer=True)
+                    return True
+                except Exception:
+                    self._persistence_failed = True
+                    self._sync_controller_fence()
+                    return False
 
     # ------------------------------------------------------------------
     # Unit C: Action Admission, Transport Fence, and Settlement
@@ -2349,12 +2455,16 @@ class PhaseRunOwner:
         )
         return replace(state, work_refs=new_work_refs, coverage=new_cov)
 
-    def _check_durable_head_owner_current(self) -> tuple[bool, str]:
+    def _check_durable_head_owner_current(self, *, require_state_parity: bool = True) -> tuple[bool, str]:
         """Validate the exact durable head without invoking crash-repair reconciliation.
 
         Callers hold the exclusive lineage lock. A pointer/snapshot mismatch is
         evidence that must remain untouched; only explicit ``reconcile_lineage_head``
         calls at start/continuation recovery may repair its documented crash windows.
+        When ``require_state_parity`` is True (default for admission and non-command
+        persistence), also enforces parity between the durable snapshot's revision/fence
+        state and in-memory ``self.execution_state`` so a stale owner can never roll
+        back a durably committed pause/cancel or bypass its fence.
         """
         head_path = _lineage_head_path(self.output_base, self.lineage_id)
         if not head_path.is_file():
@@ -2373,10 +2483,15 @@ class PhaseRunOwner:
         rel = raw_ptr.get("checkpoint_relpath")
         if not isinstance(rel, str) or not rel or ".." in rel or rel.startswith("/"):
             return False, "corrupt_head_pointer"
+        rel_path = Path(rel)
+        if rel_path.is_absolute() or ".." in rel_path.parts or not rel_path.parts:
+            return False, "corrupt_head_pointer"
         base = self.output_base.resolve()
-        snap_candidate = self.output_base / rel
+        snap_candidate = self.output_base
         try:
-            _ensure_not_symlink(snap_candidate)
+            for part in rel_path.parts:
+                snap_candidate = snap_candidate / part
+                _ensure_not_symlink(snap_candidate)
         except PhaseStorageError:
             return False, "corrupt_head_pointer"
         snap_dir = snap_candidate.resolve()
@@ -2388,7 +2503,7 @@ class PhaseRunOwner:
         if err is not None or snap_cp is None or snap_state is None or snap_raw is None:
             return False, "head_snapshot_missing" if err == "checkpoint_missing" else "head_snapshot_corrupt"
         ptr_revision = raw_ptr.get("revision")
-        if isinstance(ptr_revision, bool) or not isinstance(ptr_revision, int):
+        if isinstance(ptr_revision, bool) or not isinstance(ptr_revision, int) or ptr_revision < 1:
             return False, "corrupt_head_pointer"
         ptr_epoch = raw_ptr.get("owner_epoch")
         if isinstance(ptr_epoch, bool) or not isinstance(ptr_epoch, int) or ptr_epoch < 1:
@@ -2415,6 +2530,20 @@ class PhaseRunOwner:
             return False, "identity_mismatch"
         if snap_dir != self.scan_dir.resolve():
             return False, "identity_mismatch"
+        if require_state_parity:
+            mem_state = self.execution_state
+            if snap_state.revision != mem_state.revision:
+                return False, "head_revision_mismatch"
+            if (
+                snap_state.status != mem_state.status
+                or snap_state.phase_visit_id != mem_state.phase_visit_id
+                or (snap_state.admission_closed and not mem_state.admission_closed)
+                or (
+                    snap_state.control_intent is not None
+                    and mem_state.control_intent != snap_state.control_intent
+                )
+            ):
+                return False, "head_fence_mismatch"
         return True, ""
 
     def admit_action(
@@ -2558,31 +2687,45 @@ class PhaseRunOwner:
                 state=outcome,
                 reason_code=reason_code or outcome.value,
             )
-            if outcome == pc.WorkState.COMPLETE:
-                self._completed_work_ids.add(logical_id)
-            elif outcome == pc.WorkState.UNKNOWN:
-                self._unknown_work_ids.add(logical_id)
-
             next_state = self._upsert_work_ref(self.execution_state, settled)
             if not persist:
+                if outcome == pc.WorkState.COMPLETE:
+                    self._completed_work_ids.add(logical_id)
+                elif outcome == pc.WorkState.UNKNOWN:
+                    self._unknown_work_ids.add(logical_id)
                 self.execution_state = next_state
                 return True
 
             with _lineage_commit_lock(self.output_base, self.lineage_id):
-                head_ok, _ = self._check_durable_head_owner_current()
+                head_ok, head_reason = self._check_durable_head_owner_current()
                 if not head_ok:
                     self._unknown_work_ids.add(logical_id)
+                    self._completed_work_ids.discard(logical_id)
                     self._persistence_failed = True
-                    self.execution_state = replace(self.execution_state, admission_closed=True, reason_code="lineage_head_unreconciled")
+                    unknown_ref = replace(
+                        settled,
+                        state=pc.WorkState.UNKNOWN,
+                        reason_code=head_reason or "lineage_head_unreconciled",
+                    )
+                    self.execution_state = replace(
+                        self._upsert_work_ref(self.execution_state, unknown_ref),
+                        admission_closed=True,
+                        reason_code=head_reason or "lineage_head_unreconciled",
+                    )
                     self._sync_controller_fence()
                     return False
                 try:
                     self._fire_fault("after_send_persist")
                     self._persist_locked(next_state, update_pointer=True)
+                    if outcome == pc.WorkState.COMPLETE:
+                        self._completed_work_ids.add(logical_id)
+                    elif outcome == pc.WorkState.UNKNOWN:
+                        self._unknown_work_ids.add(logical_id)
                     return True
                 except Exception:
                     # Post-send persistence failure: mark UNKNOWN and close admission fail-closed.
                     self._unknown_work_ids.add(logical_id)
+                    self._completed_work_ids.discard(logical_id)
                     self._persistence_failed = True
                     unknown_ref = replace(settled, state=pc.WorkState.UNKNOWN, reason_code="after_send_persist_failed")
                     self.execution_state = replace(

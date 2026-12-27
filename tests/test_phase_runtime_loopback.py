@@ -543,3 +543,162 @@ def test_h1_corrupt_durable_head_blocks_cdp_and_source_without_repair(tmp_path: 
         assert _read_evidence(evidence_path) == snapshot_before
     finally:
         owner.close()
+
+
+@pytest.mark.parametrize(
+    ("fault_stage", "cmd_kind", "expected_disk_status"),
+    [
+        ("after_pointer_before_ack", pc.ControlCommandKind.PAUSE, "paused"),
+        ("after_snapshot_before_pointer", pc.ControlCommandKind.CANCEL, "stopping"),
+        ("after_snapshot_before_pointer", pc.ControlCommandKind.PAUSE, "paused"),
+    ],
+)
+def test_stale_in_memory_owner_cannot_bypass_or_rollback_durable_control_over_loopback_cdp_and_persist(
+    tmp_path: Path,
+    fault_stage: str,
+    cmd_kind: pc.ControlCommandKind,
+    expected_disk_status: str,
+):
+    """Committed durable PAUSE/CANCEL survives post-commit faults with 0 loopback hits and 0 disk rollback."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from wscan.phase_runtime import _lineage_head_path, reconcile_lineage_head
+
+    target_hits: list[str] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            target_hits.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+    class _Crash(RuntimeError):
+        pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    owner = None
+    try:
+        target = f"http://127.0.0.1:{server.server_port}/api"
+        fault_armed = {"stage": ""}
+
+        def _hook(stage: str) -> None:
+            if fault_armed["stage"] and stage == fault_armed["stage"]:
+                raise _Crash(f"fault at {stage}")
+
+        ctrl = ScanController()
+        owner = _start_owner(
+            tmp_path,
+            f"scan_durable_{fault_stage}_{cmd_kind.value}",
+            fault_hook=_hook,
+            controller=ctrl,
+            mode=pc.Mode.AGENT,
+        )
+        scanner = _make_stub_scanner(owner, ctrl)
+        ip = InjectionPoint.for_url_param(f"{target}?q=old", "q")
+
+        # Positive control: unfenced owner delivers one real loopback request.
+        _, resp = asyncio.run(scanner._apply_api_get_payload(ip, "ok"))
+        assert resp["response"]["status"] == 200
+        assert len(target_hits) == 1
+
+        # Trigger durable control commit and crash at the requested stage.
+        stale_mem_snapshot = owner.execution_state
+        fault_armed["stage"] = fault_stage
+        cmd = pc.ControlCommand(
+            command_id=f"cmd-ctrl-{fault_stage}-{cmd_kind.value}",
+            identity=owner.identity,
+            expected_revision=1,
+            kind=cmd_kind,
+        )
+        with pytest.raises(_Crash):
+            owner.apply_command(cmd)
+        fault_armed["stage"] = ""
+
+        if fault_stage == "after_snapshot_before_pointer":
+            reconciled = reconcile_lineage_head(owner.output_base, owner.lineage_id)
+            assert reconciled.reconciled is True
+            assert reconciled.head_state is not None
+            assert reconciled.head_state.revision == 2
+            assert reconciled.head_state.status.value == expected_disk_status
+            # Memory is still stale rev 1 / running before any retry.
+            assert owner.revision == 1
+        else:
+            # after_pointer_before_ack already updated in-memory state and installed the fence.
+            assert owner.revision == 2
+            assert owner.fence_active() is True
+            assert ctrl.phase_fenced() is True
+
+        head_path = _lineage_head_path(owner.output_base, owner.lineage_id)
+        cp_path = cp.checkpoint_path(owner.scan_dir)
+        head_bytes_before = head_path.read_bytes()
+        cp_bytes_before = cp_path.read_bytes()
+        head_before = json.loads(head_bytes_before.decode("utf-8"))
+        cp_before = json.loads(cp_bytes_before.decode("utf-8"))
+        assert head_before["revision"] == 2
+        assert head_before["status"] == expected_disk_status
+        assert cp_before["execution"]["revision"] == 2
+        assert cp_before["execution"]["status"] == expected_disk_status
+        assert cp_before["execution"]["admission_closed"] is True
+
+        # 1. Real loopback GET MUST fail closed with 0 new hits and byte-identical durable files.
+        with pytest.raises(AbortScan):
+            asyncio.run(scanner._apply_api_get_payload(ip, "blocked"))
+        assert len(target_hits) == 1
+        assert head_path.read_bytes() == head_bytes_before
+        assert cp_path.read_bytes() == cp_bytes_before
+
+        # 2. CDP Fetch admission MUST reject with byte-identical durable files.
+        # Reset memory back to stale rev 1 (for after_snapshot or simulated stale handle) and verify fail-closed.
+        owner.execution_state = stale_mem_snapshot
+        owner._persistence_failed = False
+        ctrl.clear_phase_fence()
+        cdp_dec, cdp_lid = owner.admit_cdp_fetch_request("req-stale-1", f"{target}?q=cdp")
+        assert cdp_dec.allowed is False
+        assert cdp_lid == ""
+        assert owner.fence_active() is True
+        assert ctrl.phase_fenced() is True
+        assert head_path.read_bytes() == head_bytes_before
+        assert cp_path.read_bytes() == cp_bytes_before
+
+        # 3. Stale persist_adapter_state MUST reject fail-closed without rolling back disk.
+        owner.execution_state = stale_mem_snapshot
+        owner._persistence_failed = False
+        ctrl.clear_phase_fence()
+        assert owner.persist_adapter_state("agent", {"step": 99}) is False
+        assert owner.fence_active() is True
+        assert ctrl.phase_fenced() is True
+        assert head_path.read_bytes() == head_bytes_before
+        assert cp_path.read_bytes() == cp_bytes_before
+
+        # 4. Stale sync_checkpoint_fields MUST reject fail-closed without rolling back disk.
+        owner.execution_state = stale_mem_snapshot
+        owner._persistence_failed = False
+        ctrl.clear_phase_fence()
+        assert owner.sync_checkpoint_fields() is False
+        assert owner.fence_active() is True
+        assert ctrl.phase_fenced() is True
+        assert head_path.read_bytes() == head_bytes_before
+        assert cp_path.read_bytes() == cp_bytes_before
+
+        # 5. Stale loopback GET from stale rev 1 handle MUST also reject via durable parity check.
+        owner.execution_state = stale_mem_snapshot
+        owner._persistence_failed = False
+        ctrl.clear_phase_fence()
+        with pytest.raises(AbortScan, match="head_revision_mismatch"):
+            asyncio.run(scanner._apply_api_get_payload(ip, "blocked-stale-mem"))
+        assert len(target_hits) == 1
+        assert owner.fence_active() is True
+        assert ctrl.phase_fenced() is True
+        assert head_path.read_bytes() == head_bytes_before
+        assert cp_path.read_bytes() == cp_bytes_before
+    finally:
+        if owner is not None:
+            owner.close()
+        server.shutdown()
+        server.server_close()
