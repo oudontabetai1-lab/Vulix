@@ -136,7 +136,23 @@ _PUBLIC_PATHS = {
 
 SCANS_DEFAULT_LIMIT = 50
 SCANS_MAX_LIMIT = 200
+SCANS_MAX_OFFSET = 9_007_199_254_740_991  # JS Number.MAX_SAFE_INTEGER (2**53 - 1)
+_MAX_PAGINATION_DIGITS = 20
 _INT_RE = re.compile(r"^[+-]?[0-9]+$")
+
+
+def _parse_bounded_int(raw: str, *, low: int, high: int) -> Optional[int]:
+    """桁数上限付きで 10 進整数を検証し、範囲内なら int、不正なら None を返す。"""
+    text = str(raw).strip()
+    if not _INT_RE.fullmatch(text):
+        return None
+    if len(text.lstrip("+-")) > _MAX_PAGINATION_DIGITS:
+        return None
+    try:
+        value = int(text)
+    except ValueError:
+        return None
+    return value if low <= value <= high else None
 
 
 def parse_scans_pagination(
@@ -153,19 +169,15 @@ def parse_scans_pagination(
     offset = 0
     limit = SCANS_DEFAULT_LIMIT
     if offset_raw is not None:
-        text = str(offset_raw).strip()
-        if not _INT_RE.fullmatch(text):
-            return None, "offset は 0 以上の整数で指定してください"
-        offset = int(text)
-        if offset < 0:
-            return None, "offset は 0 以上で指定してください"
+        parsed_offset = _parse_bounded_int(offset_raw, low=0, high=SCANS_MAX_OFFSET)
+        if parsed_offset is None:
+            return None, f"offset は 0 以上 {SCANS_MAX_OFFSET} 以下の整数で指定してください"
+        offset = parsed_offset
     if limit_raw is not None:
-        text = str(limit_raw).strip()
-        if not _INT_RE.fullmatch(text):
+        parsed_limit = _parse_bounded_int(limit_raw, low=1, high=SCANS_MAX_LIMIT)
+        if parsed_limit is None:
             return None, f"limit は 1 以上 {SCANS_MAX_LIMIT} 以下の整数で指定してください"
-        limit = int(text)
-        if limit < 1 or limit > SCANS_MAX_LIMIT:
-            return None, f"limit は 1 以上 {SCANS_MAX_LIMIT} 以下で指定してください"
+        limit = parsed_limit
     return (offset, limit), None
 
 

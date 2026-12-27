@@ -13,6 +13,7 @@ from wscan.monitor import (
     MonitorServer,
     SCANS_DEFAULT_LIMIT,
     SCANS_MAX_LIMIT,
+    SCANS_MAX_OFFSET,
     paginate_scans,
     parse_scans_pagination,
 )
@@ -46,6 +47,7 @@ class TestParseScansPagination:
         assert parse_scans_pagination("10", None) == ((10, SCANS_DEFAULT_LIMIT), None)
         assert parse_scans_pagination(None, "25") == ((0, 25), None)
         assert parse_scans_pagination("0", str(SCANS_MAX_LIMIT)) == ((0, SCANS_MAX_LIMIT), None)
+        assert parse_scans_pagination(str(SCANS_MAX_OFFSET), "1") == ((SCANS_MAX_OFFSET, 1), None)
 
     @pytest.mark.parametrize(
         "offset_raw,limit_raw",
@@ -55,9 +57,13 @@ class TestParseScansPagination:
             ("1.5", "10"),
             ("", "10"),
             ("   ", "10"),
+            (str(SCANS_MAX_OFFSET + 1), "10"),
+            ("9" * 25, "10"),
+            ("9" * 5000, "10"),
             ("0", "0"),
             ("0", "-5"),
             ("0", str(SCANS_MAX_LIMIT + 1)),
+            ("0", "9" * 5000),
             ("0", "NaN"),
             ("0", "1e2"),
             ("0", ""),
@@ -159,6 +165,18 @@ class TestApiScansPagination:
 
         r3 = client.get("/api/v1/scans", params={"offset": -2})
         assert r3.status_code == 400
+
+        r4 = client.get("/api/v1/scans", params={"offset": str(SCANS_MAX_OFFSET + 1), "limit": 10})
+        assert r4.status_code == 400
+        assert str(SCANS_MAX_OFFSET + 1) not in r4.text
+
+        r5 = client.get("/api/v1/scans", params={"offset": "9" * 5000, "limit": 10})
+        assert r5.status_code == 400
+        assert "error" in r5.json()
+
+        r6 = client.get("/api/v1/scans", params={"offset": 0, "limit": "9" * 5000})
+        assert r6.status_code == 400
+        assert "error" in r6.json()
 
     def test_assessment_filter_combines_with_pagination(self):
         scans = _make_scans(5)
@@ -291,13 +309,21 @@ def test_history_ui_pagination_next_prev_empty_filter_delete_and_assessment_rese
       await modules[0].mount();
       const portalGets = requests.filter(r => r[0] === 'GET' && r[1].startsWith('/api/v1/scans')).map(r => r[1]);
 
-      // 2. History mounts page 1 (25 items)
+      // 2. History mounts page 1 (25 items) and uses scoped div[role=navigation].history-pagination
       await modules[1].mount();
+      const paginationEl = byTestId(surface, 'history-pagination');
       const prevBtn = byTestId(surface, 'history-prev');
       const nextBtn = byTestId(surface, 'history-next');
       const pageInfo = byTestId(surface, 'history-page-info');
       const searchInput = findAll(surface, n => n.tagName === 'input' && n.type === 'search')[0];
       const rows = () => findAll(surface, n => n.tagName === 'tr').slice(1);
+      const layoutContract = {
+        tag: paginationEl.tagName,
+        role: paginationEl.attributes.role,
+        className: paginationEl._className,
+        prevClass: prevBtn._className,
+        nextClass: nextBtn._className,
+      };
 
       const p1State = {
         rows: rows().length,
@@ -311,18 +337,43 @@ def test_history_ui_pagination_next_prev_empty_filter_delete_and_assessment_rese
       searchInput.value = 'scan_026';
       await fire(searchInput, 'input');
       const filteredState = { rows: rows().length, info: pageInfo.textContent };
-      searchInput.value = '';
-      await fire(searchInput, 'input');
 
-      // 4. Next page -> page 2 (1 item: scan_001)
+      // 3b. Failed Next navigation (500) preserves Page 1 offset, filtered count, valid buttons, and restores focus
+      failNextGet = true;
+      nextBtn.focus();
       await fire(nextBtn, 'click');
-      const p2State = {
+      const failedNextState = {
         rows: rows().length,
         info: pageInfo.textContent,
         prevDisabled: prevBtn.disabled,
         nextDisabled: nextBtn.disabled,
-        hasScan001: surface.textContent.includes('scan_001'),
+        focusedTestId: global.__focused && global.__focused.attributes && global.__focused.attributes['data-testid'],
+        staleAttr: findAll(surface, n => n.tagName === 'table')[0].attributes['data-stale'] || null,
       };
+      searchInput.value = '';
+      await fire(searchInput, 'input');
+
+      // 4. Next page -> page 2 (1 item: scan_001); focus restores to prevBtn on last boundary page
+      nextBtn.focus();
+      const nextClickPromise = fire(nextBtn, 'click');
+      // Pending state must not show impossible range (e.g., 26-50) before response commits
+      const pendingInfo = pageInfo.textContent;
+      await nextClickPromise;
+      const p2State = {
+        rows: rows().length,
+        info: pageInfo.textContent,
+        pendingInfo,
+        prevDisabled: prevBtn.disabled,
+        nextDisabled: nextBtn.disabled,
+        hasScan001: surface.textContent.includes('scan_001'),
+        focusedTestId: global.__focused && global.__focused.attributes && global.__focused.attributes['data-testid'],
+      };
+
+      // 4b. Prev page -> page 1; focus restores to nextBtn on first boundary page
+      prevBtn.focus();
+      await fire(prevBtn, 'click');
+      const backToP1Focus = global.__focused && global.__focused.attributes && global.__focused.attributes['data-testid'];
+      await fire(nextBtn, 'click');
 
       // 5. Delete last item on page 2 -> auto-clamps back to page 1 (25 items) and focuses historyStatus
       const delBtn = findAll(surface, n => n.tagName === 'button' && n.attributes['data-scan-delete'] === 'scan_001')[0];
@@ -351,7 +402,7 @@ def test_history_ui_pagination_next_prev_empty_filter_delete_and_assessment_rese
       };
 
       console.log(JSON.stringify({
-        portalGets, p1State, filteredState, p2State, afterDeleteClamp, lastScanGet, emptyState,
+        portalGets, layoutContract, p1State, filteredState, failedNextState, p2State, backToP1Focus, afterDeleteClamp, lastScanGet, emptyState,
       }));
     })().catch(e => { console.error(e); process.exitCode = 1; });
     """
@@ -360,6 +411,13 @@ def test_history_ui_pagination_next_prev_empty_filter_delete_and_assessment_rese
     data = json.loads(res.stdout)
 
     assert data["portalGets"] == ["/api/v1/scans"]
+    assert data["layoutContract"] == {
+        "tag": "div",
+        "role": "navigation",
+        "className": "history-pagination",
+        "prevClass": "history-btn history-page-btn",
+        "nextClass": "history-btn history-page-btn",
+    }
     assert data["p1State"] == {
         "rows": 25,
         "info": "全 26 件中 1–25 件を表示（1 / 2 ページ）",
@@ -369,13 +427,24 @@ def test_history_ui_pagination_next_prev_empty_filter_delete_and_assessment_rese
     }
     assert data["filteredState"]["rows"] == 1
     assert "このページ内の一致: 1 / 25 件" in data["filteredState"]["info"]
+    assert data["failedNextState"] == {
+        "rows": 1,
+        "info": "全 26 件中 1–25 件を表示（1 / 2 ページ）（このページ内の一致: 1 / 25 件）",
+        "prevDisabled": True,
+        "nextDisabled": False,
+        "focusedTestId": "history-next",
+        "staleAttr": "true",
+    }
     assert data["p2State"] == {
         "rows": 1,
         "info": "全 26 件中 26–26 件を表示（2 / 2 ページ）",
+        "pendingInfo": "全 26 件中 1–25 件を表示（1 / 2 ページ）",
         "prevDisabled": False,
         "nextDisabled": True,
         "hasScan001": True,
+        "focusedTestId": "history-prev",
     }
+    assert data["backToP1Focus"] == "history-next"
     assert data["afterDeleteClamp"]["rows"] == 25
     assert data["afterDeleteClamp"]["info"] == "全 25 件中 1–25 件を表示（1 / 1 ページ）"
     assert data["afterDeleteClamp"]["prevDisabled"] is True
