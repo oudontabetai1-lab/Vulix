@@ -15,6 +15,8 @@
     'auth_user', 'auth_pass', 'cookies', 'low_priv_cookies', 'headers', 'bearer', 'mfa_totp_uri',
     'mfa_totp_secret', 'mfa_totp_qr', 'mfa_email_imap_password', 'tls_client_cert_password', 'accounts',
   ]);
+  // 一般 Setup 設定の書き出しから省略する正常入力値項目（管理画面の専用書き出しを使う）。
+  const TEST_VALUE_KEYS = new Set(['test_values', 'test_value_profile', 'test_value']);
   const URL_KEYS = new Set([
     'url', 'target_urls', 'access_urls', 'exclude_urls', 'login_url', 'proxy', 'openai_base_url',
     'ollama_url', 'agent_ollama_url', 'hybrid_ollama_url', 'allowed_llm_endpoints',
@@ -130,6 +132,20 @@
     const bad = (error) => ({ error });
     if (MARK.test(JSON.stringify(raw) || '')) return bad('伏せた値があります。入力し直してください');
     if (field.type === 'boolean') return typeof raw === 'boolean' ? { value: raw } : bad('オン・オフの値ではありません');
+    if (key === 'test_values') {
+      return bad('正常入力値の全体設定は Settings > 正常入力値の専用読み込みを使用してください');
+    }
+    if (key === 'test_value_profile') {
+      return typeof raw === 'string' ? { value: raw.trim() } : bad('正常入力値プロファイルは文字列 ID で指定してください');
+    }
+    if (key === 'test_value') {
+      if (!Array.isArray(raw) || !raw.every((item) => typeof item === 'string' && item.includes('='))) {
+        return bad('正常入力値の個別指定は "NAME=VALUE" 文字列の配列で指定してください');
+      }
+      const badSecret = raw.find((item) => secretName(item.split('=', 1)[0].trim()));
+      if (badSecret) return bad('秘密らしい欄の個別指定は読み込めません（Settings の env 規則を使用してください）');
+      return { value: raw.map((item) => item.trim()).filter(Boolean).join('\n') };
+    }
     if (key === 'checks') {
       return Array.isArray(raw) && raw.every((c) => typeof c === 'string') ? { value: raw } : bad('検査項目の一覧ではありません');
     }
@@ -267,6 +283,10 @@
       const order = [...byKey.keys()];
       [...entries].sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0])).forEach(([key, raw]) => {
         const field = byKey.get(key);
+        if (key === 'test_values') {
+          rejected.push({ label: '正常入力値（test_values）', reason: '正常入力値の全体設定は Settings > 正常入力値の専用読み込みを使用してください' });
+          return;
+        }
         if (!field || IGNORED.has(key) || !present(key)) {
           rejected.push({ label: key, reason: '知らない項目、またはこの画面に欄がありません' });
           return;
@@ -279,6 +299,17 @@
         }
         let value = result.value;
         if (result.note) notes.push(result.note);
+        if (key === 'test_value_profile' && value) {
+          const tvNode = control('test_value_profile');
+          let known = [];
+          try { known = JSON.parse(tvNode?.dataset?.knownProfiles || '[]'); } catch (_) { known = []; }
+          const optionValues = tvNode?.tagName === 'SELECT' ? Array.from(tvNode.options).map((o) => o.value) : [];
+          const hasProfile = known.includes(value) || optionValues.includes(value);
+          if (!hasProfile) {
+            rejected.push({ label, reason: `未知のプロファイル ID「${value}」のため拒否しました（黙って継承しません）` });
+            return;
+          }
+        }
         if (key === 'checks') {
           const known = checkBoxes().map((c) => c.dataset.check);
           const unknown = value.filter((c) => !known.includes(c));
@@ -437,6 +468,11 @@
         if (ready) await ready;
         if (left()) return false;
       }
+      if (Object.prototype.hasOwnProperty.call(input, 'test_value_profile')) {
+        const tvReady = byId('cfgTestValueProfile')?.testValuesReady;
+        if (tvReady) await tvReady;
+        if (left()) return false;
+      }
       const mode = options.mode && options.mode !== env.getMode() ? options.mode : null;
       const { changes, rejected, notes } = plan(input);
       // 他の LLM 欄の復元が選択を画面指定へ戻しても、明示された同じ選択を保つ。
@@ -514,7 +550,12 @@
       const out = { _meta: { tool: 'WScan', kind: KIND, version: 1, exported_at: new Date().toISOString(), mode } };
       const toggles = {};
       const omitted = [];
+      let testValueOmitted = false;
       byKey.forEach((field, key) => {
+        if (TEST_VALUE_KEYS.has(key)) {
+          testValueOmitted = true;
+          return;
+        }
         if (IGNORED.has(key) || SECRET_KEYS.has(key) || !present(key)) return;
         if (control(key)?.dataset.envLocked === 'true') return;
         let value = read(key);
@@ -555,6 +596,9 @@
         else out.llm_connection = choice;
       } else delete out.llm_connection;
       out.toggles = toggles;
+      if (testValueOmitted || present('test_value_profile') || present('test_value')) {
+        omitted.push('正常入力値（test_values / test_value_profile / test_value — Settings > 正常入力値の専用書き出しを使用してください）');
+      }
       return { data: out, omitted };
     }
 
@@ -591,7 +635,12 @@
       const mode = ['normal', 'agent', 'hybrid'].includes(data._meta.mode) ? data._meta.mode
         : (data.hybrid_mode ? 'hybrid' : (data.agent_mode ? 'agent' : null));
       if (['saved', 'legacy'].includes(data._meta.llm_selection)) data.llm_connection = data._meta.llm_selection;
-      return review(data, { title: '設定の読み込み', mode, allowDangerous: true });
+      const hasAnyTvKey = ['test_values', 'test_value_profile', 'test_value']
+        .some((k) => Object.prototype.hasOwnProperty.call(data, k));
+      const messages = hasAnyTvKey
+        ? []
+        : ['正常入力値（test_values / test_value_profile / test_value）はファイルに含まれないため、現在の選択を維持します。'];
+      return review(data, { title: '設定の読み込み', mode, allowDangerous: true, messages });
     }
 
     // ─── 文章からの自動設定 ──────────────────────────────
@@ -641,8 +690,43 @@
     }
 
     // ─── 中断した検査の再開 ──────────────────────────────
+    function setTestValuesFrozen(summary) {
+      const profNode = byId('cfgTestValueProfile');
+      const ovNode = byId('cfgTestValueOverrides');
+      const noteNode = byId('cfgTestValueResumeNote');
+      const frozen = Boolean(summary);
+      [profNode, ovNode].forEach((node) => {
+        if (!node) return;
+        if (frozen) {
+          node.dataset.resumeFrozen = 'true';
+          node.disabled = true;
+          node.setAttribute?.('aria-disabled', 'true');
+        } else {
+          delete node.dataset.resumeFrozen;
+          node.disabled = node.dataset?.envLocked === 'true';
+          if (!node.disabled) node.removeAttribute?.('aria-disabled');
+        }
+      });
+      if (noteNode) {
+        if (frozen) {
+          const profLabel = summary.legacy
+            ? '旧チェックポイント（正常入力値スナップショットなし・従来の動作）'
+            : (summary.active_profile
+              ? `${summary.active_profile_name ? `${summary.active_profile_name} ` : ''}[${summary.active_profile}]`
+              : 'プロファイルなし（全体規則と既定値）');
+          noteNode.textContent = `再開スナップショット固定（読み取り専用）: ${profLabel}`
+            + (summary.legacy ? '' : ` · 規則 ${summary.rule_count || 0} 件 · 個別指定 ${summary.override_count || 0} 件。保存設定の変更や再読み込みの影響を受けません。`);
+          noteNode.hidden = false;
+        } else {
+          noteNode.textContent = '';
+          noteNode.hidden = true;
+        }
+      }
+    }
+
     function releaseResume() {
       resume = null;
+      setTestValuesFrozen(null);
       banner.hidden = true;
       banner.replaceChildren();
     }
@@ -652,6 +736,16 @@
         make('strong', `この検査の続きから: ${resume.id}`),
         make('p', `完了した ${info.completed_units} 単位は送り直しません。結果は新しい検査として保存します。`),
       );
+      if (info.test_values_snapshot) {
+        const snap = info.test_values_snapshot;
+        const profDesc = snap.legacy
+          ? '旧チェックポイント（正常入力値スナップショットなし）'
+          : `開始時スナップショット固定（プロファイル: ${snap.active_profile ? `${snap.active_profile_name || ''} [${snap.active_profile}]` : 'なし'} / 規則 ${snap.rule_count || 0} 件 / 個別指定 ${snap.override_count || 0} 件）`;
+        banner.append(make('p', `正常入力値（読み取り専用）: ${profDesc}`));
+        setTestValuesFrozen(snap);
+      } else {
+        setTestValuesFrozen({ frozen: true, legacy: true });
+      }
       if (info.needs_input?.length) {
         banner.append(make('p', `秘密などは保存していません。入力し直してください: ${info.needs_input.join(', ')}`));
       }
@@ -726,7 +820,14 @@
         : run(() => loadResume(id), () => (banner.hidden ? status : banner))),
       /** 開始できない理由（無ければ空）。 */
       blockReason: () => (resume && !resume.reconChosen ? 'Hybrid の偵察をやり直すかを選んでください。' : ''),
-      decorate: (payload) => (resume ? { ...payload, resume_scan_id: resume.id } : payload),
+      decorate: (payload) => {
+        if (!resume) return payload;
+        const next = { ...payload, resume_scan_id: resume.id };
+        delete next.test_value_profile;
+        delete next.test_value;
+        delete next.test_values;
+        return next;
+      },
       scanAccepted: releaseResume,
       leave,
     };

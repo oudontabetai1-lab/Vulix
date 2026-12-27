@@ -40,6 +40,7 @@ INTERNAL_ENGINE = frozenset({
     "mfa_email_imap",  # mfa_email_address などをまとめた値
     "component_intel_server", "mfa_defaults",  # サーバー設定の画面の保存値（serve が渡す）
     "saved_llm",  # 保存した LLM 接続の状態（呼び出し側が渡す）
+    "test_value_runtime",  # Hybrid の開始時確定済み ValueRuntime の内部引き渡し
 })
 INTERNAL_REQUEST = frozenset({
     "_client_nonce",  # 画面が開始要求を突き合わせる値

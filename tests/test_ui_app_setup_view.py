@@ -20,7 +20,7 @@ import urllib.request
 import pytest
 
 from wscan.settings_schema import (
-    FIELDS, NOT_ON_SCREEN, PROFILES, SCHEMA_VERSION,
+    FIELDS, NOT_ON_SCREEN, PROFILES, SCHEMA_VERSION, SETTINGS_PAGE,
     build_settings_schema, validate_ui_exposure,
 )
 from fastapi.testclient import TestClient
@@ -106,9 +106,14 @@ def test_every_declared_key_reachable_in_some_tab():
         if f.get("ui_exposed") is False or f.get("metadata", {}).get("ui_exposed") is False
     }
     exposed_keys = declared_keys - unexposed_keys
-    # 画面未露出として宣言した項目は NOT_ON_SCREEN にも理由付きで明示すること。
-    assert unexposed_keys <= set(NOT_ON_SCREEN)
-    assert all(NOT_ON_SCREEN[k].strip() for k in unexposed_keys)
+    # 画面未露出として宣言した項目は NOT_ON_SCREEN か SETTINGS_PAGE に明示し、理由を持つこと。
+    assert unexposed_keys, "at least one ui_exposed=False field (e.g. test_values) must exist to exercise filtering"
+    assert unexposed_keys <= (set(NOT_ON_SCREEN) | set(SETTINGS_PAGE))
+    assert all(NOT_ON_SCREEN[k].strip() for k in unexposed_keys & set(NOT_ON_SCREEN))
+    assert all(
+        (f.get("ui_exposure_reason") or f.get("metadata", {}).get("ui_exposure_reason") or "").strip()
+        for f in FIELDS if f["key"] in unexposed_keys
+    )
 
     schema = build_settings_schema()
     script = f"""
@@ -139,22 +144,29 @@ for (const key of unexposedKeys) {{
   }}
 }}
 
-// renderSetupView が ui_exposed=false の項目を描画しないことも確認する。
+// renderSetupView が ui_exposed=false の項目を描画せず、露出項目を dataset.fieldKey 付きで描画することを確認する。
 const renderedKeys = [];
 function makeElement(tag) {{
   const children = [];
   const attrs = {{}};
+  const dataset = new Proxy({{}}, {{
+    set(target, prop, value) {{
+      target[prop] = String(value);
+      if (prop === 'fieldKey') renderedKeys.push(String(value));
+      return true;
+    }},
+  }});
   return {{
     tagName: tag,
     children,
     hidden: false,
     className: '',
     value: '',
-    dataset: {{}},
+    dataset,
     style: {{}},
     setAttribute(k, v) {{
       attrs[k] = String(v);
-      if (k === 'data-setting-key') renderedKeys.push(String(v));
+      if (k === 'data-field-key') renderedKeys.push(String(v));
     }},
     getAttribute(k) {{ return attrs[k] !== undefined ? attrs[k] : null; }},
     removeAttribute(k) {{ delete attrs[k]; }},
@@ -168,6 +180,7 @@ function makeElement(tag) {{
 }}
 renderSetupView(makeElement('div'), {json.dumps(schema)}, {{ document: {{ createElement: makeElement }} }});
 const renderedUnexposed = unexposedKeys.filter(k => renderedKeys.includes(k));
+const renderedExposedCount = exposedKeys.filter(k => !persistentKeys.has(k) && renderedKeys.includes(k)).length;
 
 console.log(JSON.stringify({{
   tabCount: TAB_DEFINITIONS.length,
@@ -175,6 +188,11 @@ console.log(JSON.stringify({{
   invalidTabKeys,
   unexposedMapped,
   renderedUnexposed,
+  renderedCount: renderedKeys.length,
+  renderedExposedCount,
+  hasProfileKey: renderedKeys.includes('test_value_profile'),
+  hasOverrideKey: renderedKeys.includes('test_value'),
+  hasFullConfigKey: renderedKeys.includes('test_values'),
   totalMapped: Object.keys(FIELD_TAB_MAP).length + persistentKeys.size,
 }}));
 """
@@ -184,6 +202,11 @@ console.log(JSON.stringify({{
     assert result["invalidTabKeys"] == []
     assert result["unexposedMapped"] == []
     assert result["renderedUnexposed"] == []
+    assert result["renderedCount"] > 0
+    assert result["renderedExposedCount"] >= len(exposed_keys) - 4
+    assert result["hasProfileKey"] is True
+    assert result["hasOverrideKey"] is True
+    assert result["hasFullConfigKey"] is False
     assert result["totalMapped"] == len(exposed_keys)
 
 
@@ -217,7 +240,7 @@ def test_payload_equivalence_vs_legacy_builder():
     for fn in [
         "mfaImapFields", "mfaTotpFields", "parseHeaderText",
         "authHeaderFields", "timeWindowFields", "mfaImapPassword",
-        "collectRoleModels", "collectAccounts", "collectFlows", "engineFields",
+        "collectRoleModels", "collectAccounts", "collectFlows", "testValueFields", "engineFields",
     ]:
         match = re.search(r"function " + fn + r"\([^)]*\) \{.*?^\}", html, re.S | re.M)
         assert match, f"Legacy function {fn} not found in dashboard.html"

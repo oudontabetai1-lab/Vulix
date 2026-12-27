@@ -518,11 +518,20 @@ def parse_overrides(items) -> dict:
 def select_config(saved=None, yaml=None, request=None, profile="") -> dict:
     config = validate(request if request is not None else yaml if yaml is not None else saved or {})
     if profile:
-        candidates = [p["id"] for p in config["profiles"] if profile in (p["id"], p["name"])]
+        exact_id = [p["id"] for p in config["profiles"] if p["id"] == profile]
+        candidates = exact_id if exact_id else [p["id"] for p in config["profiles"] if p["name"] == profile]
         if len(candidates) != 1:
             raise ValueErrorConfig("プロファイルがないか名前が重複しています。")
         config["active_profile"] = candidates[0]
     return config
+
+
+def _builtin_purpose(key: str) -> str:
+    if key.startswith("control."):
+        return "Control"
+    if key.startswith(("api.", "registration.", "privesc.")):
+        return "Crawl"
+    return "Baseline"
 
 
 def describe(config) -> dict:
@@ -530,7 +539,9 @@ def describe(config) -> dict:
     profile = next((p for p in cfg["profiles"] if p["id"] == cfg["active_profile"]), {})
     return {"config": cfg, "builtins": [
         {"id": key, "standard": value, "value": profile.get("defaults", {}).get(key, cfg["defaults"].get(key, value)),
-         "changed": key in profile.get("defaults", {}) or key in cfg["defaults"], "editable": key != "hint.password"}
+         "changed": key in profile.get("defaults", {}) or key in cfg["defaults"],
+         "editable": key != "hint.password", "purpose": _builtin_purpose(key),
+         **({"reason": "秘密らしい欄のため既定値は変更できません（env 規則を使用してください）"} if key == "hint.password" else {})}
         for key, value in BUILTINS.items()] + [
-        {"id": key, "standard": value, "value": value, "editable": False,
+        {"id": key, "standard": value, "value": value, "editable": False, "purpose": _builtin_purpose(key),
          "reason": "比較・認証・登録の判定に組み込まれた値"} for key, value in READONLY.items()]}

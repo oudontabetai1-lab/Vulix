@@ -49,12 +49,25 @@ def test_values_router(server):
             return error("保存できませんでした。", 500)
         return None
 
+    def described(config):
+        payload = rules.describe(config)
+        yaml_cfg = getattr(server, "yaml_test_values", None)
+        payload["effective_source"] = "yaml" if yaml_cfg is not None else "saved"
+        if yaml_cfg is not None:
+            try:
+                y = rules.validate(yaml_cfg)
+                payload["yaml_active_profile"] = y.get("active_profile", "")
+                payload["yaml_profiles"] = [{"id": p["id"], "name": p["name"]} for p in y.get("profiles", [])]
+            except rules.ValueErrorConfig:
+                pass
+        return payload
+
     @router.get("")
     async def get_values():
         if refused := unavailable():
             return refused
         try:
-            return JSONResponse(rules.describe(current()))
+            return JSONResponse(described(current()))
         except rules.ValueErrorConfig as exc:
             return error(exc, 409)
 
@@ -68,7 +81,7 @@ def test_values_router(server):
             if refused := store(config, body.get("revision")):
                 return refused
             server._audit("test_values_save", server._client_ip(request), audit_detail(config))
-            return JSONResponse(rules.describe(config))
+            return JSONResponse(described(config))
         except rules.ValueErrorConfig as exc:
             return error(exc)
 
@@ -89,7 +102,7 @@ def test_values_router(server):
             if refused := store(config, body.get("revision")):
                 return refused
             server._audit("test_values_reset", server._client_ip(request), audit_detail(config))
-            return JSONResponse(rules.describe(config))
+            return JSONResponse(described(config))
         except rules.ValueErrorConfig as exc:
             return error(exc)
 
@@ -146,7 +159,7 @@ def test_values_router(server):
             if refused := store(incoming, body.get("revision")):
                 return refused
             server._audit("test_values_import", server._client_ip(request), audit_detail(incoming))
-            return JSONResponse(rules.describe(incoming))
+            return JSONResponse(described(incoming))
         except rules.ValueErrorConfig as exc:
             return error(exc)
 

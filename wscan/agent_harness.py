@@ -724,6 +724,8 @@ class AgentRunState:
     # 探索 Planner の checkpoint。旧 checkpoint は空で読み込む。
     exploration_plan: dict = field(default_factory=dict)
     llm_usage: dict = field(default_factory=dict)
+    # 正常入力値の開始時スナップショット（伏字済み・秘密実値なし）。旧 checkpoint は None。
+    test_values: dict | None = None
 
     def to_dict(self) -> dict:
         data = asdict(self)
@@ -735,6 +737,8 @@ class AgentRunState:
             data.pop("notes", None)
         if not self.llm_usage:
             data.pop("llm_usage", None)
+        if self.test_values is None:
+            data.pop("test_values", None)
         return data
 
     @classmethod

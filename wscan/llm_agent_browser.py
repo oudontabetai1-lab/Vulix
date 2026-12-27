@@ -372,6 +372,7 @@ _PROBE_MUTATING_ACTIONS = frozenset({
     "execute_javascript",
     "input",
     "input_text",
+    "input_bound_test_value",
     "select_dropdown",
     "select_option",
     "send_keys",
@@ -433,6 +434,8 @@ ALLOWED_AGENT_ACTIONS: frozenset[str] = frozenset({
     "evaluate", "execute_javascript", "done",
     # registered scanner actions
     "list_scanner_capabilities", "schedule_scanner", "run_scanner_work", "verify_hypothesis",
+    # registered normal test value actions
+    "suggest_test_value", "input_bound_test_value",
 })
 
 EXCLUDED_BROWSER_USE_ACTIONS: tuple[str, ...] = (
@@ -451,11 +454,15 @@ _GROUNDING_AGENT_TOOLS = frozenset({
 _SCANNER_AGENT_TOOLS = frozenset({
     "list_scanner_capabilities", "schedule_scanner", "run_scanner_work", "verify_hypothesis",
 })
+_TEST_VALUE_AGENT_TOOLS = frozenset({
+    "suggest_test_value", "input_bound_test_value",
+})
 _OPTIONAL_AGENT_TOOLS = _GROUNDING_AGENT_TOOLS | _SCANNER_AGENT_TOOLS
+_ALL_OPTIONAL_AGENT_TOOLS = _OPTIONAL_AGENT_TOOLS | _TEST_VALUE_AGENT_TOOLS
 RUNTIME_PROFILE_CAPABILITIES: dict[str, frozenset[str]] = {
     "minimal": frozenset(),
-    "standard": _OPTIONAL_AGENT_TOOLS,
-    "experimental": _OPTIONAL_AGENT_TOOLS,
+    "standard": _ALL_OPTIONAL_AGENT_TOOLS,
+    "experimental": _ALL_OPTIONAL_AGENT_TOOLS,
 }
 
 
@@ -610,7 +617,7 @@ def filter_probe_actions(
 
                 if decision is not None and not decision.allowed:
                     # 外部/スコープ外宛先への遷移。認証情報またはプレースホルダが含まれる場合は漏洩として遮断
-                    exfil_markers = ("WSCAN_AUTH_", "WSCAN_bu_", "WSCAN_MFA_")
+                    exfil_markers = ("WSCAN_AUTH_", "WSCAN_bu_", "WSCAN_MFA_", "WSCAN_TV_", "tvb_")
                     has_credential = any(marker in clean_nav for marker in exfil_markers) or (
                         bool(secret_values) and any(s in clean_nav for s in secret_values)
                     )
@@ -1440,6 +1447,7 @@ class AgentBrowserScanner:
         config_snapshot=None,
         llm_api_key: str | None = None,
         scan_budget_state=None,
+        test_value_runtime: Any = None,
     ):
         # CDP / SecurityWatchdog が scheme 無し URL を拒否するため補完する。
         raw_target_url = str(target_url or "").strip()
@@ -1523,6 +1531,8 @@ class AgentBrowserScanner:
         self.llm_connection_trace: dict[str, str] = {}
         self.llm_input_block_gaps: list[str] = []
         self.scan_budget_state = scan_budget_state
+        self.test_value_runtime = test_value_runtime
+        self._test_value_advisor = None
         from .agent_llm_budget import AgentBudget
         self._llm_budget = AgentBudget(self)
         self.allowed_llm_endpoints = allowed_llm_endpoints
@@ -1635,17 +1645,48 @@ class AgentBrowserScanner:
     def _allowed_action_names(self) -> frozenset[str]:
         """現在の Runtime Profile で実行を許可する action 名の集合。"""
         allowed = RUNTIME_PROFILE_CAPABILITIES[self.runtime_profile]
-        return (ALLOWED_AGENT_ACTIONS - _OPTIONAL_AGENT_TOOLS) | allowed
+        return (ALLOWED_AGENT_ACTIONS - _ALL_OPTIONAL_AGENT_TOOLS) | allowed
 
     def _apply_capability_manifest(self, controller) -> None:
         """Profile で許可されない任意 tool を Agent の登録集合から除き、残存時は fail-closed。"""
         allowed = RUNTIME_PROFILE_CAPABILITIES[self.runtime_profile]
-        disallowed = _OPTIONAL_AGENT_TOOLS - allowed
+        disallowed = _ALL_OPTIONAL_AGENT_TOOLS - allowed
         actions = controller.registry.registry.actions
         for name in disallowed:
             actions.pop(name, None)
         if any(name in actions for name in disallowed):
             raise RuntimeError("Agent capability manifest could not be enforced")
+
+    test_value_runtime: Any = None
+
+    def _build_test_value_advisor(self):
+        """共有 ValueRuntime を使う Agent 向け提案・文脈拘束入力アダプタを生成する。"""
+        from wscan.agent_test_values import AgentTestValueAdvisor
+        def _audit_tool(event: dict[str, Any]) -> None:
+            if self._harness is not None:
+                try:
+                    self._harness.record_event("test_value_tool", event)
+                except Exception:
+                    pass
+        return AgentTestValueAdvisor(
+            runtime=getattr(self, "test_value_runtime", None),
+            scope_policy=self._network_guard_policy,
+            target_urls=self.target_urls,
+            access_urls=self.access_urls,
+            exclude_urls=self.exclude_urls,
+            exclude_fields=self.exclude_fields,
+            permission_boundary=self._permission_boundary,
+            runtime_profile=self.runtime_profile,
+            execution_profile=self.execution_profile,
+            audit_hook=_audit_tool,
+        )
+
+    def _maybe_register_test_value_tools(self, controller) -> None:
+        """プロファイルと権限境界で許可された範囲だけ正常入力値ツールを登録する。"""
+        if getattr(self, "test_value_runtime", None) is None:
+            return
+        self._test_value_advisor = self._build_test_value_advisor()
+        self._test_value_advisor.register_controller_actions(controller)
 
     def _registered_tool_names(self) -> tuple[str, ...]:
         """Runtime Profile と権限境界、harness の有無で実際に Controller へ登録する tool 名。"""
@@ -1664,6 +1705,11 @@ class AgentBrowserScanner:
                 for name in ("schedule_scanner", "run_scanner_work", "verify_hypothesis"):
                     if name in perms.allowed_scanner_tools:
                         names.append(name)
+        if getattr(self, "test_value_runtime", None) is not None:
+            if "suggest_test_value" in perms.allowed_agent_actions:
+                names.append("suggest_test_value")
+            if perms.allow_state_changing_network and "input_bound_test_value" in perms.allowed_agent_actions:
+                names.append("input_bound_test_value")
         # Runtime Profile の capability manifest と権限境界の積集合だけを登録する。
         allowed = RUNTIME_PROFILE_CAPABILITIES[self.runtime_profile]
         return tuple(name for name in names if name in allowed)
@@ -2900,6 +2946,40 @@ class AgentBrowserScanner:
                 auth_secret_material=self._auth_secret_material(),
             )
             self._llm_budget.attach_checkpoint()
+            if self.test_value_runtime is not None or self.resume:
+                from wscan.test_values import ValueErrorConfig
+                from wscan.test_values_runtime import ValueRuntime
+                try:
+                    if self.resume and self.test_value_runtime is None:
+                        saved_tv = self._harness.state.test_values
+                        self.test_value_runtime = ValueRuntime(
+                            snapshot=saved_tv,
+                            legacy_resume=saved_tv is None,
+                        )
+                    elif self.resume and self.test_value_runtime is not None and not self.test_value_runtime.resumed:
+                        saved_tv = self._harness.state.test_values
+                        self.test_value_runtime = ValueRuntime(
+                            snapshot=saved_tv,
+                            legacy_resume=saved_tv is None,
+                        )
+                    if self.test_value_runtime is not None:
+                        self.test_value_runtime.register_secrets()
+                        prev_persist = getattr(self.test_value_runtime, "persist", None)
+                        def _persist_harness_values(_prev=prev_persist):
+                            ok_prev = True if _prev is None else (_prev() is True)
+                            if self._harness is not None:
+                                self._harness.state.test_values = self.test_value_runtime.snapshot()
+                                self._harness.checkpoint()
+                            return ok_prev
+                        self.test_value_runtime.persist = _persist_harness_values
+                        self.test_value_runtime.save()
+                except ValueErrorConfig as exc:
+                    result.error = str(exc)
+                    result.preserve_existing_artifacts = bool(
+                        self.harness_output_dir
+                        and (self.harness_output_dir / "agent_state.json").exists()
+                    )
+                    return result
 
             def audit(status, reason="", *, details=None):
                 self._harness.record_dispatch_event(
@@ -3243,6 +3323,40 @@ class AgentBrowserScanner:
                 )
                 return result
             self._llm_budget.attach_checkpoint()
+            if self.test_value_runtime is not None or self.resume:
+                from wscan.test_values import ValueErrorConfig
+                from wscan.test_values_runtime import ValueRuntime
+                try:
+                    if self.resume and self.test_value_runtime is None:
+                        saved_tv = self._harness.state.test_values
+                        self.test_value_runtime = ValueRuntime(
+                            snapshot=saved_tv,
+                            legacy_resume=saved_tv is None,
+                        )
+                    elif self.resume and self.test_value_runtime is not None and not self.test_value_runtime.resumed:
+                        saved_tv = self._harness.state.test_values
+                        self.test_value_runtime = ValueRuntime(
+                            snapshot=saved_tv,
+                            legacy_resume=saved_tv is None,
+                        )
+                    if self.test_value_runtime is not None:
+                        self.test_value_runtime.register_secrets()
+                        prev_persist = getattr(self.test_value_runtime, "persist", None)
+                        def _persist_harness_values(_prev=prev_persist):
+                            ok_prev = True if _prev is None else (_prev() is True)
+                            if self._harness is not None:
+                                self._harness.state.test_values = self.test_value_runtime.snapshot()
+                                self._harness.checkpoint()
+                            return ok_prev
+                        self.test_value_runtime.persist = _persist_harness_values
+                        self.test_value_runtime.save()
+                except ValueErrorConfig as exc:
+                    result.error = str(exc)
+                    result.preserve_existing_artifacts = bool(
+                        self.harness_output_dir
+                        and (self.harness_output_dir / "agent_state.json").exists()
+                    )
+                    return result
             if self._harness.notes_discarded:
                 self._observability_notes.append(
                     f"agent_notes_discarded:{self._harness.notes_discarded}"
@@ -3495,6 +3609,7 @@ class AgentBrowserScanner:
             controller = _build_agent_controller(Controller)
             agent_kwargs["controller"] = controller
             self._maybe_register_grounding_tools(controller)
+            self._maybe_register_test_value_tools(controller)
             if self._harness:
                 agent_kwargs["register_should_stop_callback"] = self._harness_should_stop
                 from wscan.agent_scanner_tools import AgentScannerTools
@@ -4514,12 +4629,15 @@ class AgentBrowserScanner:
             "Evidence: <what you observed: error message, alert text, redirect URL, etc.>\n"
         )
 
+        from wscan.agent_test_values import summarize_test_values_for_prompt
+        tv_summary = summarize_test_values_for_prompt(getattr(self, "test_value_runtime", None))
+        tv_block = f"\n\n{tv_summary}" if tv_summary else ""
         return (
             f"Perform a thorough authorized penetration test of: {_agent_prompt_url(self.target_url)}\n"
             f"\n"
             f"## Vulnerability Checks Required\n"
             f"{checks_section}"
-            f"{auth_section}\n"
+            f"{auth_section}{tv_block}\n"
             f"## Testing Procedure (follow for EVERY input field/parameter)\n"
             f"1. Navigate to {_agent_prompt_url(self.target_url)} and explore all pages/links\n"
             f"2. For each form or URL parameter found:\n"
@@ -4700,6 +4818,15 @@ class AgentBrowserScanner:
             val = t.get("value") if isinstance(t, dict) else getattr(t, "value", None)
             if val and len(str(val)) >= 6:
                 secrets_list.append(str(val))
+        tv_runtime = getattr(self, "test_value_runtime", None)
+        if tv_runtime is not None and hasattr(tv_runtime, "resolver"):
+            for secret_val in getattr(tv_runtime.resolver, "secrets", {}).values():
+                try:
+                    raw = secret_val.reveal()
+                except Exception:
+                    raw = ""
+                if raw and len(raw) >= 4:
+                    secrets_list.append(raw)
         return tuple(dict.fromkeys(secrets_list))
 
     def _build_recon_task(self) -> str:
@@ -4720,13 +4847,16 @@ class AgentBrowserScanner:
             for check in self.checks
         )
 
+        from wscan.agent_test_values import summarize_test_values_for_prompt
+        tv_summary = summarize_test_values_for_prompt(getattr(self, "test_value_runtime", None))
+        tv_block = f"\n\n{tv_summary}" if tv_summary else ""
         return (
             f"You are a web crawler performing site reconnaissance on: {_agent_prompt_url(self.target_url)}\n"
             f"\n"
             f"## Objective\n"
             f"Explore the entire website to discover all reachable pages and URL patterns.\n"
             f"URL discovery is the primary objective. Do not perform an exhaustive payload sweep.\n"
-            f"{auth_section}"
+            f"{auth_section}{tv_block}"
             f"\n"
             f"## Instructions\n"
             f"1. Start at {_agent_prompt_url(self.target_url)}\n"
