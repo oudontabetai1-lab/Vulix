@@ -155,3 +155,4 @@ tests/test_phase_contract.py # pure phase/depth execution contract types, valida
 tests/test_probe_contract.py # pure non-activating probe contract schema, trust boundary, provenance, and immutability tests (no browser, network, server, or scan)
 tests/test_probe_contract_applicability.py # pure non-activating probe applicability, evidence, transport intersection, and capability ceiling tests (no browser, network, server, or scan)
 tests/test_phase_runtime_persistence.py # phase runtime canonical checkpoint persistence, OS lock CAS, crash reconciliation, receipts, and source ingress (tmp_path only; no browser, network, server, or scan)
+tests/test_phase_runtime_fences.py # Normal, Agent, and Hybrid transport/action fences with request counters, persistence-before-send, unknown-outcome no-replay, BoundaryPlanUpdate, and negative mutation controls (tmp_path only; no browser, network, server, or scan)

@@ -1356,6 +1356,7 @@ class ScanEngine:
         test_value_profile: str = "",
         test_value: Optional[list] = None,
         test_value_runtime: Optional[object] = None,
+        phase_owner: Optional[object] = None,
     ):
         # ユーザーが指定した URL は末尾スラッシュも含めてそのまま保持する。
         # 以前は url.rstrip("/") で末尾の "/" を一律に除去していたが、
@@ -2040,6 +2041,11 @@ class ScanEngine:
         self._transition_via: dict = {}
         # Scan controller (intervention system)
         self.controller = ScanController()
+        self.phase_owner = phase_owner
+        if self.phase_owner is not None:
+            if hasattr(self.phase_owner, "attach_controller"):
+                self.phase_owner.attach_controller(self.controller)
+            self._browser.phase_fence_check = self._browser_phase_fence_check
         # 検査時間帯ゲートをコントローラへ設定（空なら常時許可）
         self.allowed_hours: list = list(allowed_hours or [])
         self.forbidden_hours: list = list(forbidden_hours or [])
@@ -3269,6 +3275,44 @@ class ScanEngine:
         worker = _CURRENT_WORKER.get(None)
         return worker if worker is not None else self._browser
 
+    phase_owner = None
+
+    def _browser_phase_fence_check(self, action_label: str, url: str = "") -> None:
+        """Enforce active controller/phase send fence right before browser navigation/JS submit."""
+        ctrl = getattr(self, "controller", None)
+        if ctrl is not None and callable(getattr(ctrl, "phase_fenced", None)) and ctrl.phase_fenced():
+            reason = getattr(ctrl, "_phase_fence_reason", "") or "phase_fence_active"
+            raise AbortScan(f"Action fenced: {reason}")
+        owner = getattr(self, "phase_owner", None)
+        if owner is None:
+            return
+        from wscan import phase_contract as pc
+        import uuid as _uuid
+        sec = (
+            pc.SideEffectClass.OBSERVATION_ONLY
+            if str(action_label or "").startswith("navigate")
+            else pc.SideEffectClass.NON_DESTRUCTIVE
+        )
+        decision = owner.evaluate_transport_fence(
+            logical_id=f"browser:{action_label}:{_uuid.uuid4().hex[:10]}",
+            actor=pc.Actor.BROWSER,
+            strategy_id=f"browser:{action_label}",
+            side_effect_class=sec,
+            persist_intent=False,
+        )
+        if not decision.allowed:
+            raise AbortScan(f"Action fenced: {decision.reason_code}")
+
+    def _finalize_unverified_findings_on_fence(self) -> None:
+        """Local-only finalization when abort/fence blocks target verification sends."""
+        for f in self.all_findings:
+            if f.check_type in self._VERIFIABLE_CHECKS and not f.dialog_confirmed:
+                if f.verification_state not in ("reproduced", "unreproduced", "skipped"):
+                    f.apply_verification(
+                        "assumed",
+                        "検証は中断またはフェーズフェンスによりスキップされました（対象送信なし）",
+                    )
+
     # =========================================================================
     # Checkpoint / resume
     # =========================================================================
@@ -3278,6 +3322,12 @@ class ScanEngine:
         if not self.enable_checkpoint:
             return
         from wscan import checkpoint as cp
+
+        owner = getattr(self, "phase_owner", None)
+        if owner is not None and getattr(owner, "checkpoint_state", None) is not None:
+            self.checkpoint = owner.checkpoint_state
+            self._save_checkpoint()
+            return
 
         state = None
         if self.resume_dir:
@@ -3440,6 +3490,12 @@ class ScanEngine:
                 str(status): int(count)
                 for status, count in merged_status_counts.items()
             }
+            owner = getattr(self, "phase_owner", None)
+            if owner is not None and callable(getattr(owner, "sync_checkpoint_fields", None)):
+                if not owner.sync_checkpoint_fields(self.checkpoint):
+                    self.wave_errors.append("checkpoint_save: phase_owner_sync_failed")
+                    return False
+                return True
             cp.save_checkpoint(self.output_dir, self.checkpoint)
             return True
         except Exception as exc:
@@ -4895,11 +4951,21 @@ class ScanEngine:
                 # verify_finding の再注入を誤って skip し finding を落とすのを防ぐ）。ContextVar は
                 # 通常 _scan_field 末尾で reset 済みだが、例外離脱時の漏れに備えた安全ネット。
                 _FIELD_ATTACK_DEADLINE.set(None)
-                self._profile("verify: start")
-                # 再現確認の再投入は、掃射を終えた単位の送信記録を「未完」へ戻さない。
-                self._verifying = True
-                await self._phase_verify()
-                self._profile("verify: done")
+                _owner = getattr(self, "phase_owner", None)
+                _verify_fenced = (
+                    scan_aborted
+                    or self.scan_aborted
+                    or (callable(getattr(self.controller, "phase_fenced", None)) and self.controller.phase_fenced())
+                    or (_owner is not None and callable(getattr(_owner, "fence_active", None)) and _owner.fence_active())
+                )
+                if _verify_fenced:
+                    self._finalize_unverified_findings_on_fence()
+                else:
+                    self._profile("verify: start")
+                    # 再現確認の再投入は、掃射を終えた単位の送信記録を「未完」へ戻さない。
+                    self._verifying = True
+                    await self._phase_verify()
+                    self._profile("verify: done")
                 self._save_checkpoint()
             finally:
                 try:

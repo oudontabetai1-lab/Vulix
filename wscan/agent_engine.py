@@ -217,6 +217,7 @@ class AgentEngine:
         test_value_profile: str = "",
         test_value: Optional[list] = None,
         test_value_runtime: Any = None,
+        phase_owner: Any = None,
     ):
         from .agent_harness import parse_runtime_profile
         from .permission_boundary import parse_execution_profile
@@ -241,6 +242,7 @@ class AgentEngine:
         self.config_snapshot = config_snapshot
         self.llm_api_key = llm_api_key
         self.scan_budget_state = scan_budget_state
+        self.phase_owner = phase_owner
         self.checks = checks if checks is not None else ["xss", "sqli", "ssti", "os", "path_traversal", "ssrf"]
         self.headless = headless
         self.auth_user = auth_user
@@ -304,9 +306,13 @@ class AgentEngine:
     # ------------------------------------------------------------------
 
     test_value_runtime: Any = None
+    phase_owner: Any = None
 
     def _optional_test_value_runtime(self):
         return getattr(self, "test_value_runtime", None)
+
+    def _optional_phase_owner(self):
+        return getattr(self, "phase_owner", None)
 
     def _configured_secret_values(self) -> list[tuple[str, str]]:
         """値ベース redaction に登録する設定済み資格情報（run/run_recon で共有）。"""
@@ -366,6 +372,18 @@ class AgentEngine:
             border_style="magenta",
         ))
 
+        owner = self._optional_phase_owner()
+        if owner is not None and callable(getattr(owner, "fence_active", None)) and owner.fence_active():
+            return AgentScanResult(
+                findings=[],
+                steps_taken=0,
+                summary="Agent run fenced before start.",
+                error="",
+                cancelled=True,
+                run_status="cancelled",
+                stop_reason="phase_fence_active",
+            )
+
         runtime = self._optional_test_value_runtime()
         if runtime is not None:
             runtime.register_secrets()
@@ -413,6 +431,7 @@ class AgentEngine:
             execution_profile=self.execution_profile,
             exploration_only_feature_enabled=self.exploration_only_feature_enabled,
             test_value_runtime=runtime,
+            phase_owner=owner,
         )
 
         result: AgentScanResult = await scanner.run()
@@ -612,6 +631,17 @@ class AgentEngine:
                 f"Agent偵察 Phase 1: {self.url} を探索中", "running"
             )
 
+        owner = self._optional_phase_owner()
+        if owner is not None and callable(getattr(owner, "fence_active", None)) and owner.fence_active():
+            return AgentHandoffData(
+                discovered_urls=[],
+                findings=[],
+                summary="Recon fenced before start.",
+                coverage_complete=False,
+                coverage_gaps=["phase_fence_active"],
+                incomplete_reason="phase_fence_active",
+            )
+
         runtime = self._optional_test_value_runtime()
         if runtime is not None:
             runtime.register_secrets()
@@ -660,6 +690,7 @@ class AgentEngine:
             execution_profile=self.execution_profile,
             exploration_only_feature_enabled=self.exploration_only_feature_enabled,
             test_value_runtime=runtime,
+            phase_owner=owner,
         )
 
         result = await scanner.run()

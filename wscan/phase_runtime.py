@@ -401,9 +401,10 @@ def _transition_from_dict(data: Any) -> pc.Transition:
 
 
 def _work_ref_to_dict(work: pc.WorkRef) -> dict[str, Any]:
+    adapter_val = work.adapter.value if isinstance(work.adapter, pc.Mode) else str(work.adapter)
     return {
         "logical_id": work.logical_id,
-        "adapter": work.adapter.value,
+        "adapter": adapter_val,
         "phase_visit_id": work.phase_visit_id,
         "actor": work.actor.value,
         "strategy_id": work.strategy_id,
@@ -417,9 +418,12 @@ def _work_ref_to_dict(work: pc.WorkRef) -> dict[str, Any]:
 def _work_ref_from_dict(data: Any) -> pc.WorkRef:
     if not isinstance(data, Mapping):
         raise PhaseStorageError("work_ref must be an object")
+    adapter_str = str(data["adapter"])
+    if adapter_str not in ("normal", "agent"):
+        raise PhaseStorageError(f"invalid work_ref adapter: {adapter_str!r}")
     return pc.WorkRef(
         logical_id=str(data["logical_id"]),
-        adapter=pc.Mode(data["adapter"]),
+        adapter=adapter_str,
         phase_visit_id=str(data["phase_visit_id"]),
         actor=pc.Actor(data["actor"]),
         strategy_id=str(data["strategy_id"]),
@@ -2231,29 +2235,29 @@ class PhaseRunOwner:
             if not decision.allowed:
                 return decision
 
+            if not persist_intent:
+                return pc.ActionDecision(allowed=True)
+
             running_ref = replace(work_ref, state=pc.WorkState.RUNNING, reason_code="send_intent_recorded")
-            if persist_intent:
-                with _lineage_commit_lock(self.output_base, self.lineage_id):
-                    try:
-                        self._fire_fault("before_send_persist")
-                        next_state = self._upsert_work_ref(self.execution_state, running_ref)
-                        self._persist_locked(next_state, update_pointer=True)
-                    except Exception as exc:
-                        self._persistence_failed = True
-                        closed_state = replace(
-                            self.execution_state,
-                            admission_closed=True,
-                            reason_code="persistence_failed",
-                        )
-                        self.execution_state = closed_state
-                        self._sync_controller_fence()
-                        return pc.ActionDecision(
-                            allowed=False,
-                            reason_code="persistence_failed",
-                            details={"error": type(exc).__name__},
-                        )
-            else:
-                self.execution_state = self._upsert_work_ref(self.execution_state, running_ref)
+            with _lineage_commit_lock(self.output_base, self.lineage_id):
+                try:
+                    self._fire_fault("before_send_persist")
+                    next_state = self._upsert_work_ref(self.execution_state, running_ref)
+                    self._persist_locked(next_state, update_pointer=True)
+                except Exception as exc:
+                    self._persistence_failed = True
+                    closed_state = replace(
+                        self.execution_state,
+                        admission_closed=True,
+                        reason_code="persistence_failed",
+                    )
+                    self.execution_state = closed_state
+                    self._sync_controller_fence()
+                    return pc.ActionDecision(
+                        allowed=False,
+                        reason_code="persistence_failed",
+                        details={"error": type(exc).__name__},
+                    )
 
             self._in_flight_actions[work_ref.logical_id] = running_ref
             return pc.ActionDecision(allowed=True)
@@ -2321,9 +2325,12 @@ class PhaseRunOwner:
         strategy_id: str = "default",
         dependency_refs: Sequence[str] = (),
     ) -> pc.WorkRef:
+        adapter = "agent" if actor == pc.Actor.AGENT else (
+            self.mode.value if self.mode in (pc.Mode.NORMAL, pc.Mode.AGENT) else "normal"
+        )
         return pc.WorkRef(
             logical_id=logical_id,
-            adapter=self.mode,
+            adapter=adapter,
             phase_visit_id=self.execution_state.phase_visit_id,
             actor=actor,
             strategy_id=strategy_id,

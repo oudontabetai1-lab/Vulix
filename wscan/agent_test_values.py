@@ -206,6 +206,7 @@ class AgentTestValueAdvisor:
         runtime_profile: str = "standard",
         execution_profile: str = "agent",
         audit_hook: Optional[Callable[[dict[str, Any]], None]] = None,
+        phase_owner: Any = None,
     ) -> None:
         self.runtime = runtime
         self.scope_policy = scope_policy
@@ -218,6 +219,7 @@ class AgentTestValueAdvisor:
         self.runtime_profile = str(runtime_profile or "standard")
         self.execution_profile = str(execution_profile or "agent")
         self.audit_hook = audit_hook
+        self.phase_owner = phase_owner
         self._bindings: dict[str, BoundTestValue] = {}
 
     def _emit_audit(self, event: dict[str, Any]) -> None:
@@ -243,6 +245,8 @@ class AgentTestValueAdvisor:
         return True, ""
 
     def can_trusted_input(self) -> tuple[bool, str]:
+        if self.phase_owner is not None and callable(getattr(self.phase_owner, "fence_active", None)) and self.phase_owner.fence_active():
+            return False, "phase_fence_active"
         ok, reason = self.can_suggest()
         if not ok:
             return False, reason

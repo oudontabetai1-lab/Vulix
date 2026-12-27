@@ -501,6 +501,7 @@ def filter_probe_actions(
     current_url: str = "",
     allowed_tools: frozenset[str] | None = None,
     permission_boundary: Any | None = None,
+    phase_owner: Any | None = None,
 ) -> FilterActionResult:
     """Agent の action 列を実行時境界で検証し、不正なアクションを決定論的に遮断する。"""
     auth_values = frozenset(value for value in allowed_auth_values if value)
@@ -522,6 +523,23 @@ def filter_probe_actions(
 
         action_name = next(iter(action_data))
         action_params = action_data[action_name]
+
+        # -1. Phase execution fence / action admission gate (immediate pause/safe-stop/cancel)
+        if phase_owner is not None and callable(getattr(phase_owner, "evaluate_agent_action", None)):
+            p_dec = phase_owner.evaluate_agent_action(
+                action_name,
+                action_params,
+                current_url=current_url,
+                persist_intent=False,
+            )
+            if not p_dec.allowed:
+                blocked += 1
+                blocked_reasons.append({
+                    "action": action_name,
+                    "reason": p_dec.reason_code or "phase_fence_active",
+                    "details": dict(getattr(p_dec, "details", {}) or {}),
+                })
+                continue
 
         # 0. PermissionBoundary（exploration_only / advisor / 未構成・不正プロファイル）の厳格適用
         if permission_boundary is not None:
@@ -1448,6 +1466,7 @@ class AgentBrowserScanner:
         llm_api_key: str | None = None,
         scan_budget_state=None,
         test_value_runtime: Any = None,
+        phase_owner: Any = None,
     ):
         # CDP / SecurityWatchdog が scheme 無し URL を拒否するため補完する。
         raw_target_url = str(target_url or "").strip()
@@ -1532,6 +1551,7 @@ class AgentBrowserScanner:
         self.llm_input_block_gaps: list[str] = []
         self.scan_budget_state = scan_budget_state
         self.test_value_runtime = test_value_runtime
+        self.phase_owner = phase_owner
         self._test_value_advisor = None
         from .agent_llm_budget import AgentBudget
         self._llm_budget = AgentBudget(self)
@@ -1658,6 +1678,7 @@ class AgentBrowserScanner:
             raise RuntimeError("Agent capability manifest could not be enforced")
 
     test_value_runtime: Any = None
+    phase_owner: Any = None
 
     def _build_test_value_advisor(self):
         """共有 ValueRuntime を使う Agent 向け提案・文脈拘束入力アダプタを生成する。"""
@@ -1679,6 +1700,7 @@ class AgentBrowserScanner:
             runtime_profile=self.runtime_profile,
             execution_profile=self.execution_profile,
             audit_hook=_audit_tool,
+            phase_owner=getattr(self, "phase_owner", None),
         )
 
     def _maybe_register_test_value_tools(self, controller) -> None:
@@ -2261,7 +2283,13 @@ class AgentBrowserScanner:
                 task.add_done_callback(_forget_task)
 
             def _on_request_paused(event, event_session_id=None):
-                callback = _continue_paused_request if self._accept_request_events else _fail_paused_request
+                owner = getattr(self, "phase_owner", None)
+                fenced = bool(
+                    owner is not None
+                    and callable(getattr(owner, "fence_active", None))
+                    and owner.fence_active()
+                )
+                callback = _continue_paused_request if (self._accept_request_events and not fenced) else _fail_paused_request
                 _schedule_fetch_event(callback, event, event_session_id)
 
             def _on_auth_challenge(event, event_session_id=None):
@@ -2944,6 +2972,7 @@ class AgentBrowserScanner:
                 resume=self.resume,
                 secret_values=secrets_to_mask,
                 auth_secret_material=self._auth_secret_material(),
+                phase_owner=getattr(self, "phase_owner", None),
             )
             self._llm_budget.attach_checkpoint()
             if self.test_value_runtime is not None or self.resume:
@@ -3314,6 +3343,7 @@ class AgentBrowserScanner:
                     auth_secret_material=self._auth_secret_material(),
                     agent_jit_context=self.agent_jit_context,
                     information_gain_shadow=self.information_gain_shadow,
+                    phase_owner=getattr(self, "phase_owner", None),
                 )
             except ValueError as exc:
                 result.error = str(exc)
@@ -4953,6 +4983,7 @@ class AgentBrowserScanner:
                 current_url=current_url,
                 allowed_tools=self._allowed_action_names(),
                 permission_boundary=self._permission_boundary,
+                phase_owner=getattr(self, "phase_owner", None),
             )
             filtered_actions, blocked_count = result
             if blocked_count:
