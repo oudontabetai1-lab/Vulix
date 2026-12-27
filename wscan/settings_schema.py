@@ -304,9 +304,15 @@ FIELDS = (
     _field("ollama_url", "Ollama URL", "http://localhost:11434", redacted=True),
     _field("learning_file", "学習データのファイル", "", redacted=True),
     _field("storage_state", "ブラウザ状態ファイル", "", modes=("agent", "hybrid"), redacted=True),
+    _field("test_values", "正常入力値", {}, redacted=True, modes=("scan", "hybrid")),
+    _field("test_value_profile", "正常入力値プロファイル", "", redacted=True, modes=("scan", "hybrid")),
+    _field("test_value", "正常入力値の個別指定", [], redacted=True, modes=("scan", "hybrid")),
 )
 
 # Metadata extends the existing form declarations while preserving their legacy shape.
+for _value_field in FIELDS:
+    if _value_field["key"] in {"test_values", "test_value_profile", "test_value"}:
+        _value_field.update(ui_exposed=False, ui_exposure_reason="正常入力値の編集画面は次の段階で提供予定")
 _NORMALIZED = {
     "depth": {"category": "scan", "description": "Maximum crawl depth", "type": "integer",
               "default": 2, "validation": {"minimum": 0}, "scope": "scan"},
@@ -330,6 +336,8 @@ for _decl in FIELDS:
     _decl["metadata"] = {k: _meta[k] for k in (
         "key", "type", "default", "category", "description", "ui_exposed", "editable",
         "sensitive", "dangerous", "choices", "validation", "restart_required", "scope")}
+    if not _decl["ui_exposed"]:
+        _decl["metadata"]["ui_exposure_reason"] = _decl.get("ui_exposure_reason", "")
 
 
 class Wire(NamedTuple):
@@ -353,6 +361,9 @@ def _wire(key, engine="", cli="", *, request=None, cfg=None, form=True, default=
 
 # 画面の項目。engine を持たないものはフォーム初期値だけ。
 _wire("report_lang", "report_lang", "report_lang")
+_wire("test_values", "test_values", form=False)
+_wire("test_value_profile", "test_value_profile", "test_value_profile", form=False)
+_wire("test_value", "test_value", "test_value", form=False)
 _wire("agent_vision")
 _wire("agent_runtime_profile")
 _wire("execution_profile")
@@ -654,6 +665,9 @@ SOURCES: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {
 for _line in _SOURCE_TABLE.strip().splitlines():
     _key, _yaml, _env, _cli = (part.strip() for part in _line.split("|"))
     SOURCES[_key] = (tuple(_yaml.split()), tuple(_env.split()), tuple(_cli.split()))
+SOURCES.update(test_values=(("test_values",), (), ()),
+               test_value_profile=((), (), ("test_value_profile",)),
+               test_value=((), (), ("test_value",)))
 
 # Settings ページのカードで編集する設定（検査フォームの項目ではない）。
 SETTINGS_PAGE = frozenset({
@@ -677,6 +691,7 @@ def _not_on_screen(reason, names):
 
 # 画面に置かない設定と、その理由。
 NOT_ON_SCREEN: dict[str, str] = {
+    **_not_on_screen("正常入力値の編集画面は次の段階で提供予定", "test_values test_value_profile test_value"),
     **_not_on_screen("配信の内部調整。設定ファイルで指定する", "ws_send_timeout_seconds"),
     **_not_on_screen("CLI の triage だけが使う。serve の検査は呼び出さない", "laya"),
     **_not_on_screen("環境変数で管理する資格情報であり、値や環境変数名を画面に保存しない",
@@ -717,6 +732,7 @@ _API_FROM_YAML = frozenset({
 })
 # 要求の値を変換せずに渡すもの。mfa_type は "" が「画面で無効を選んだ」で、省略(None)だけ env に任せる。
 _API_AS_SENT = frozenset({
+    "test_values", "test_value_profile", "test_value",
     "report_lang", "llm_send_policy", "allowed_llm_endpoints", "state_profile", "header_scope_enforce",
     "mfa_type", "llm_budget_tokens", "llm_budget_cost_usd",
 })

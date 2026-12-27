@@ -73,6 +73,9 @@ AUDIT_DETAIL_ACTIONS: frozenset[str] = frozenset({
     "context_chat_create",
     "context_chat_turn",
     "context_chat_delete",
+    "test_values_save",
+    "test_values_reset",
+    "test_values_import",
 })
 
 
@@ -242,8 +245,13 @@ _KV_VALIDATORS = {
         "id": lambda v, _m: v if _RE_CONN_ID.fullmatch(f"id={v}") else None,
         "rev": lambda v, _m: v if _RE_INT.fullmatch(v) else None,
     },
+    "test_values_save": {
+        k: (lambda v, _m: v if _RE_INT.fullmatch(v) else None)
+        for k in ("revision", "rules", "profiles")
+    },
 }
 _KV_VALIDATORS["llm_models_fetch"] = _KV_VALIDATORS["llm_infer_test"] = _KV_VALIDATORS["llm_connection_test"]
+_KV_VALIDATORS["test_values_reset"] = _KV_VALIDATORS["test_values_import"] = _KV_VALIDATORS["test_values_save"]
 
 
 def _parse_kv(text: str, validators: dict, mask_fn=None) -> Optional[str]:

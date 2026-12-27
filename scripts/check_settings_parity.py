@@ -244,7 +244,7 @@ def problems(found: dict[str, set[str]]) -> list[str]:
                                         SOURCES, WIRING)
 
     out: list[str] = []
-    form = {field["key"] for field in FIELDS}
+    form = {field["key"] for field in FIELDS if field.get("ui_exposed", True)}
 
     def compare(kind: str, actual: set[str], declared: set[str], ignored=frozenset()):
         out.extend(f"{kind}: {name} が宣言にありません" for name in sorted(actual - declared - ignored))

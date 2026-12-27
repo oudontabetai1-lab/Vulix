@@ -2496,6 +2496,8 @@
       const key = field.key;
       // Skip top-level persistently placed fields
       if (key === 'url' || key === 'agent_mode' || key === 'hybrid_mode') return;
+      // Skip fields explicitly declared as not exposed on screen
+      if (field.ui_exposed === false || (field.metadata && field.metadata.ui_exposed === false)) return;
 
       const tabId = FIELD_TAB_MAP[key] || 'advanced';
       const targetGrid = ADVANCED_FIELDS.has(key)

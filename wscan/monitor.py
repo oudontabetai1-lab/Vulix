@@ -1056,6 +1056,8 @@ class MonitorServer:
         app.include_router(assessment_memory_router(self))
         from wscan.server_settings_api import server_settings_router
         app.include_router(server_settings_router(self))
+        from wscan.test_values_api import test_values_router
+        app.include_router(test_values_router(self))
         from wscan.llm_settings_api import llm_settings_router
         app.include_router(llm_settings_router(self))
         app.mount("/ui", StaticFiles(directory=str(TEMPLATES_DIR / "ui")), name="ui")

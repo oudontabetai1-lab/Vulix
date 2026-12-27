@@ -1352,6 +1352,9 @@ class ScanEngine:
         # Hybrid の Agent Finding。決定論検証の完了後、レポート直前に併記する
         additional_report_findings: Optional[list[Finding]] = None,
         report_lang: str = "ja",
+        test_values: Optional[dict] = None,
+        test_value_profile: str = "",
+        test_value: Optional[list] = None,
     ):
         # ユーザーが指定した URL は末尾スラッシュも含めてそのまま保持する。
         # 以前は url.rstrip("/") で末尾の "/" を一律に除去していたが、
@@ -1864,6 +1867,18 @@ class ScanEngine:
             saved_llm=saved_llm,
         )
         self.wave_errors: list = []                  # 検出力低下事象の観測ログ（base から共有）
+        from wscan.test_values_runtime import ValueRuntime
+        from wscan.checkpoint import load_checkpoint
+        _value_checkpoint = load_checkpoint(self.resume_dir) if self.resume_dir else None
+        _value_snapshot = (_value_checkpoint.test_values if _value_checkpoint is not None
+                           and _value_checkpoint.is_compatible_with(self.target_url, self.checks) else None)
+        self.test_value_runtime = ValueRuntime(
+            test_values, profile=test_value_profile, overrides=test_value,
+            snapshot=_value_snapshot,
+            legacy_resume=bool(self.resume_dir and _value_snapshot is None),
+            persist=lambda: self._save_checkpoint() if self.enable_checkpoint and self.checkpoint is not None else True,
+            note=lambda reason: self.wave_errors.append(reason) if reason not in self.wave_errors else None)
+        self._browser._test_values = self.test_value_runtime
         if getattr(self.payload_gen.config_snapshot, "corrupt_blocked", False):
             _cr = (self.payload_gen.config_snapshot.unusable_reasons or ("settings_corrupt",))[0]
             self.wave_errors.append(f"llm_corrupt_settings:{_cr}")
@@ -3341,6 +3356,8 @@ class ScanEngine:
 
         try:
             budget = getattr(getattr(self, "payload_gen", None), "scan_budget_state", None)
+            if runtime := getattr(self, "test_value_runtime", None):
+                self.checkpoint.test_values = runtime.snapshot()
             if budget is not None:
                 self.checkpoint.llm_usage = budget.snapshot()
             # Finding は all_findings から都度スナップショット（最新を保存）
@@ -4632,6 +4649,13 @@ class ScanEngine:
 
         # 再開可能スキャン: チェックポイントを初期化（resume 指定時は復元）
         self._init_checkpoint()
+        self.test_value_runtime.register_secrets()
+        self._save_checkpoint()
+        (self.output_dir / "effective_values.json").write_text(
+            output_masks.mask(json.dumps(self.test_value_runtime.snapshot(), ensure_ascii=False, indent=2)),
+            encoding="utf-8")
+        if os.name == "posix":
+            os.chmod(self.output_dir / "effective_values.json", 0o600)
         self._plan_evidence([])
 
         # U-3: Start manual payload listener if monitor active
@@ -4728,7 +4752,10 @@ class ScanEngine:
                 # ── Phase 1: Crawl ───────────────────────────────────────
                 if self.monitor: await self.monitor.emit_phase("crawl")
                 self._profile("crawl: start")
+                self.test_value_runtime.recording = not self.test_value_runtime.resumed
                 crawled_pages = await self._phase_crawl()
+                self.test_value_runtime.recording = False
+                self._save_checkpoint()
                 self._profile(f"crawl: done ({len(crawled_pages)} pages)")
 
                 # ── Phase 1b: Crawl Review (crawl→plan 間の一時停止レビュー) ──
@@ -5317,7 +5344,8 @@ class ScanEngine:
             try:
                 from wscan.api_spec_importer import ApiSpecImporter, filter_api_seed_for_scope
                 from wscan.har_importer import seed_origin_set
-                api_seed = ApiSpecImporter().load(self.api_spec_path, self.target_url)
+                api_seed = ApiSpecImporter().load(self.api_spec_path, self.target_url,
+                                                 value_resolver=self.test_value_runtime.spec_value)
                 attack_origins = seed_origin_set([self.target_url, *self.target_urls])
                 filtered_api = filter_api_seed_for_scope(
                     api_seed,

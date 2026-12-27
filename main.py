@@ -131,6 +131,9 @@ def _load_config(path: Path = _CONFIG_PATH) -> dict:
 
     # ── Flatten into a single namespace ──────────────────────────
     cfg["setting_sources"] = setting_sources(raw, os.environ)
+    if "test_values" in raw:
+        from wscan.test_values import validate as validate_test_values
+        cfg["test_values"] = validate_test_values(raw.get("test_values"))
     memory_cfg = raw.get("assessment_memory", {})
     cfg["assessment_memory"] = memory_cfg if isinstance(memory_cfg, dict) else {}
     from wscan.workspace_model import load_workspace_config
@@ -1529,6 +1532,21 @@ class _SkipHybridRecon(Exception):
     """保存接続の非互換・破損で Hybrid Phase 1 偵察だけスキップする内部制御例外。"""
 
 
+def _test_values_for_scan(request=None, monitor=None):
+    """要求 > YAML > 保存 > 内蔵。検査開始時に写しを確定する。"""
+    from wscan.test_values import ValueErrorConfig, select_config
+    if monitor is not None:
+        saved = monitor._load_settings().get("test_values")
+    else:
+        from wscan.monitor import OUTPUT_BASE
+        path = OUTPUT_BASE / "wscan_settings.json"
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8")).get("test_values") if path.exists() else None
+        except (ValueError, OSError, AttributeError):
+            raise ValueErrorConfig("保存された正常入力値を読めません。") from None
+    return select_config(saved=saved, yaml=_CFG.get("test_values"), request=(request or {}).get("test_values"))
+
+
 def _load_saved_llm_state(monitor=None) -> tuple[Any, bool]:
     """``wscan_settings.json`` が存在するときだけ ``llm`` 節と ``.corrupt`` 有無を読む（ファイルは作らない）。"""
     import json as _json
@@ -1813,6 +1831,8 @@ Examples:
              "ログインが別々のサイトを個別に並行スキャンするなら `batch` を使う。",
     )
 
+    scan.add_argument("--test-value-profile", default="", metavar="NAME", help="正常入力値のプロファイル")
+    scan.add_argument("--test-value", action="append", default=None, metavar="NAME=VALUE", help="正常入力値の個別指定（複数可）")
     scan.add_argument(
         "--payloads", "-p", metavar="FILE",
         default=_CFG.get("payloads_file") or None,
@@ -4015,6 +4035,7 @@ async def run_scan(args):
         mfa_totp_uri, mfa_totp_secret, mfa_totp_qr = _effective_totp_sources(args)
         # 引数をそのまま渡す値は宣言（settings_schema.WIRING）から作り、合成する値で上書きする。
         return engine_args_from_args(args, _CFG) | dict(
+            test_values=_test_values_for_scan(),
             url=args.url,
             monitor=monitor_obj,
             checks=checks_list,
@@ -4971,6 +4992,7 @@ async def run_serve(args):
                 _coerce_headers(cfg.get("headers")), cfg.get("bearer", "") or ""
             )
             _engine_args = engine_args_from_request(cfg, _CFG)
+            _engine_args["test_values"] = _test_values_for_scan(cfg, monitor)
             # 再開は検査 ID から解決した元の出力先だけを渡す（要求のパスは受けない）。
             if _resume_dir := monitor.resume_dir(cfg):
                 _engine_args["resume_dir"] = _resume_dir

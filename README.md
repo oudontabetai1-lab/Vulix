@@ -1450,3 +1450,48 @@ Apache/nginx/IIS/Python の autoindex は見出し・親リンク・列・ファ
 詳細は [Advisor カード](docs/advisor-cards.md) を参照してください。
 
 右側の Advisor パネルでは幅の変更、証跡を添付した質問、手動再分析、提案レビュー、Assessment memory へのノート保存ができます。通知は現在の Assessment の受動アラートと分析結果をまとめ、既読・通知元・重要度・頻度を設定できます。探索ビューと Scan Setup の探索開始面では 5 方式を併用選択し、許可範囲・セッション状態・予算を確認してから開始します。手動観測のみなら追加通信はありません。
+
+
+### 正常入力値の管理（API・CLI）
+
+通常の操作面はダッシュボードです。正常入力値の専用編集画面は準備中で、現在は serve の
+`/api/v1/settings/test-values`（GET / PUT）から既定値・規則・名前付きプロファイルを管理します。
+PUT は GET の `config` と同じ形で、取得した `revision` を付けます。競合は 409 です。
+`/preview` は `{context: {url, field, method, carrier, type}}` を POST すると採用規則と出所を返します。
+`/reset` は `{revision, kind}`（kind 省略は全既定値）、`/export` は GET、
+`/import` は `{config}` で検証・差分を確認し、`{config, revision, confirm: true}` で確定します。
+
+YAML の `test_values:` にも同じ設定を書けます。要求 > YAML > 保存 > 内蔵の順で、
+検査開始時に確定します。CLI の個別指定は `--test-value q=sample`（複数可）、
+プロファイル選択は `--test-value-profile NAME` です。個別指定 > プロファイルの規則 >
+全体の規則 > プロファイルの既定 > 利用者の既定 > 内蔵。同じ層では最初の一致を採用します。
+
+通常の checkbox/radio は巡回時の選択を記録し、兄弟欄の検査前にその選択へ戻します。
+認証・トークン欄と検査対象は変更しません。選択記録のない古い checkpoint は現在の選択を使い、
+再開時に記録し直しません。選択肢が変わって同定できない場合は一度取り直し、解決しなければ
+フォーム変更の理由を記録して送信失敗として扱います。
+
+```yaml
+test_values:
+  defaults:
+    type.email: tester@example.test
+  rules:
+    - id: customer-name
+      purpose: baseline
+      match:
+        field: {mode: exact, value: customer}
+      value: {generator: fixed, value: sample}
+```
+
+生成方式は fixed・sequence・uuid・random・datetime・boundary_min・boundary_max・env。
+同じ検査の同じ入力では一定で、再開時は checkpoint の設定・種・開始時刻を使います。
+保存を変更しても再開中の値は変わりません。巡回時の有効な元値と同じ値は保持し、
+上書きする規則には `overwrite: true` を指定します。認証欄・hidden・動的トークンは
+規則で上書きできません。比較用・権限検査・自動登録の値は一覧表示だけです。
+攻撃ペイロードとは別の設定です。
+
+秘密は固定値にせず `{generator: env, name: WSCAN_TV_SAMPLE}` と参照します。
+4〜4096 文字の専用環境変数だけを使用し、値は export や preview に返しません。
+再開時に環境変数が未設定・変更済みなら停止します。正規表現は fullmatch で 200 文字まで、
+対象は 100 文字までです。グループの繰り返し・入れ子・先読み・後方参照等は拒否します。
+現段階は通常検査と Hybrid の決定論側が対象で、Agent の道具は後続段階で提供します。

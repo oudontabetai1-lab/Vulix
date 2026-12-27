@@ -1518,6 +1518,7 @@ class BaseScanner(ABC):
         return new_body, new_headers, found
 
     async def _send_httpx_token_managed(self, client, method, url, body, headers, carrier):
+        from wscan.test_values import reveal
         from wscan.token_lifecycle import TokenCarrier, TokenOutcomeKind, TokenTransport, classify_token_response
         carrier_enum = {"json": TokenCarrier.JSON, "xml": TokenCarrier.XML}.get(carrier, TokenCarrier.HTTP_HEADER)
         # Increment 4: gate SPA_API path with explicit transport; fall back to legacy when flag off
@@ -1557,7 +1558,7 @@ class BaseScanner(ABC):
         refresh_reason = None
         retry_transport_error_recorded = False
         try:
-            response = await client.request(method, url, content=(json.dumps(request_body) if carrier == "json" else request_body), headers=request_headers)
+            response = await client.request(method, url, content=(json.dumps(reveal(request_body)) if carrier == "json" else request_body), headers=request_headers)
         except Exception as request_error:
             if enabled and self.engine and hasattr(self.engine, "record_token_lifecycle_event"):
                 try:
@@ -1609,7 +1610,7 @@ class BaseScanner(ABC):
                             request_body, request_headers = retry_body, retry_headers
                             attempt_count += 1
                             try:
-                                response = await client.request(method, url, content=(json.dumps(retry_body) if carrier == "json" else retry_body), headers=retry_headers)
+                                response = await client.request(method, url, content=(json.dumps(reveal(retry_body)) if carrier == "json" else retry_body), headers=retry_headers)
                             except Exception as retry_error:
                                 if enabled and self.engine and hasattr(self.engine, "record_token_lifecycle_event"):
                                     try:
@@ -3048,12 +3049,14 @@ class BaseScanner(ABC):
         try:
             url = template.get("url") or ip.url
             method = (template.get("method") or ip.method or "POST").upper()
+            normal_body = template.get("json_body")
+            if runtime := getattr(self.engine, "test_value_runtime", None):
+                normal_body = runtime.json_body(normal_body, ip)
             body = pointer_set_copy(
-                template.get("json_body"),
+                normal_body,
                 ip.parameter_id,
                 payload,
             )
-            post_data = json.dumps(body)
             content_type = template.get("content_type") or "application/json"
             headers = self.auth_headers_for_url(
                 url,
