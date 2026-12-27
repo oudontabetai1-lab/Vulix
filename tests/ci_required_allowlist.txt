@@ -152,3 +152,5 @@ tests/test_ui_llm_settings_live.py # real serve LLM settings UI regressions (iso
 tests/test_llm_serve_live_wiring.py # real serve payload and selected connection wiring (bounded runners, loopback only)
 tests/test_llm_scan_transport_boundary.py # selected LLM and target transport isolation (pure resolver and TestClient)
 tests/test_phase_contract.py # pure phase/depth execution contract types, validators, and state reducer (stdlib only; no browser, network, server, or scan)
+tests/test_probe_contract.py # pure non-activating probe contract schema, trust boundary, provenance, and immutability tests (no browser, network, server, or scan)
+tests/test_probe_contract_applicability.py # pure non-activating probe applicability, evidence, transport intersection, and capability ceiling tests (no browser, network, server, or scan)
