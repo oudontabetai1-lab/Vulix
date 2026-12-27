@@ -883,7 +883,8 @@ _TEST_VALUE_META_JS = """(form) => {
     const action = form.action || window.location.href;
     const method = (form.method || 'GET').toUpperCase();
     const fingerprint = JSON.stringify([action, method, form.enctype,
-        controls.map(c => [c.index,c.name,c.id,c.tag,c.type,c.disabled,c.constraints,c.options])]);
+        controls.map(c => [c.index,c.name,c.id,c.tag,c.type,c.disabled,c.constraints,c.options,
+            ['checkbox','radio'].includes(c.type) ? c.value : null])]);
     return {action, method, fingerprint, controls};
 }"""
 
@@ -895,6 +896,12 @@ _TEST_VALUE_FILL_JS = """
     const valuePlans = new Map(controlsForValues.map((el,i) => [el, plans[i]]));
     const invalidIds = [];
     let unsatisfied = false;
+    function applyChoiceState() {
+        // radio の自動排他より先に全 false を適用し、グループを一括で復元する。
+        [false, true].forEach(checked => controlsForValues.forEach(el => {
+            if (valuePlans.get(el)?.checked === checked) el.checked = checked;
+        }));
+    }
     function fillSafeControl(el) {
         const plan = valuePlans.get(el);
         if (!plan || plan.keep) return;
@@ -2599,13 +2606,16 @@ class BrowserManager:
                 except Exception:
                     pass
 
-    async def _evaluate_value_form(self, script, form_index, arguments, *, flavor, safe_values=None, tail=()):
+    async def _evaluate_value_form(self, script, form_index, arguments, *, flavor, safe_values=None, tail=(), targets=None):
         """同じ DOM 要素の抽出→解決→適用。取り直しは送信前に一度だけ。"""
         from wscan.test_values import reveal
-        from wscan.test_values_runtime import ValueRuntime
+        from wscan.test_values_runtime import ChoiceStateChanged, ValueRuntime
         runtime = getattr(self, "_test_values", None)
         if runtime is None:
             runtime = self._test_values = ValueRuntime()
+        if targets is None:
+            targets = (tuple(arguments[0]) if flavor == "multi" else (arguments[0],)) if arguments else ()
+        choice_error = ""
         for _ in range(2):
             handle = await self.page.evaluate_handle(
                 "i => document.querySelectorAll('form')[i] || null", form_index)
@@ -2614,8 +2624,14 @@ class BrowserManager:
                     return {"success": False, "error": "form not found"}
                 meta = await handle.evaluate(_TEST_VALUE_META_JS)
                 meta["index"] = form_index
-                plans = runtime.form_values(self.page.url, meta, auth_user=self.auth_user,
-                                            auth_pass=self.auth_pass, flavor=flavor, safe_values=safe_values)
+                try:
+                    plans = runtime.form_values(self.page.url, meta, auth_user=self.auth_user,
+                                                auth_pass=self.auth_pass, flavor=flavor, safe_values=safe_values,
+                                                targets=targets)
+                except ChoiceStateChanged as exc:
+                    choice_error = str(exc)
+                    runtime.note(choice_error)
+                    continue
                 result = await self.page.evaluate(script, [handle, *arguments, reveal(plans),
                                                           meta["fingerprint"], *tail])
                 if result and result.get("error") == "form changed":
@@ -2628,7 +2644,7 @@ class BrowserManager:
                 return result
             finally:
                 await handle.dispose()
-        return {"success": False, "error": "form not found"}
+        return {"success": False, "error": "form changed" if choice_error else "form not found", "reason": choice_error}
 
     async def _fill_and_submit_form_once(
         self,
@@ -2672,6 +2688,7 @@ class BrowserManager:
                         if (el.type === 'checkbox' || el.type === 'radio' || el.type === 'hidden') return;
                         fillSafeControl(el);
                     });
+                    applyChoiceState();
 
                     if (!form.isConnected || ({value_meta_js})(form).fingerprint !== expectedFingerprint)
                         return {success:false, error:'form changed'};
@@ -2931,6 +2948,7 @@ class BrowserManager:
                         if (el.type === 'checkbox' || el.type === 'radio' || el.type === 'hidden') return;
                         fillSafeControl(el);
                     });
+                    applyChoiceState();
 
                     if (!form.isConnected || ({value_meta_js})(form).fingerprint !== expectedFingerprint)
                         return {success:false, error:'form changed'};

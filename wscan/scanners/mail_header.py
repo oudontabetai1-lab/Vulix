@@ -692,7 +692,7 @@ class MailHeaderInjectionScanner(BaseScanner):
             action = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
             method, data, enctype = "GET", params, ""
         else:
-            form = await self._extract_form(url, form_index)
+            form = await self._extract_form(url, form_index, target=field_name)
             if not form:
                 return None
             action = form["action"]
@@ -870,7 +870,7 @@ class MailHeaderInjectionScanner(BaseScanner):
                     return;
                 }
                 if (type === 'checkbox' || type === 'radio') {
-                    if (el.checked) fields[name] = el.value || 'on';
+                    if (valuePlans.get(el)?.checked ?? el.checked) fields[name] = el.value || 'on';
                     return;
                 }
                 // hidden は実値（CSRF トークン等）または意図的な空（ハニーポット/
@@ -895,7 +895,7 @@ class MailHeaderInjectionScanner(BaseScanner):
         }
     """
 
-    async def _extract_form(self, url: str, form_index: int) -> Optional[dict]:
+    async def _extract_form(self, url: str, form_index: int, *, target: str = "") -> Optional[dict]:
         """対象フォームの action/method/フィールド既定値を**毎回**抽出する。
 
         キャッシュしないのは、ワンタイム CSRF/nonce な hidden 値を payload 間で
@@ -908,7 +908,7 @@ class MailHeaderInjectionScanner(BaseScanner):
         result = await self.browser._evaluate_value_form(
             self._EXTRACT_FORM_JS.replace("{value_fill_js}", _TEST_VALUE_FILL_JS)
                                  .replace("{value_meta_js}", _TEST_VALUE_META_JS),
-            form_index, [], flavor="mail")
+            form_index, [], flavor="mail", targets=(target,) if target else ())
         if not result or not result.get("action"):
             return None
         return result

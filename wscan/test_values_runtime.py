@@ -5,6 +5,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
@@ -21,6 +22,14 @@ def _verifier(value, salt):
     return hashlib.scrypt(value.encode(), salt=bytes.fromhex(salt), n=16384, r=8, p=1).hex()
 
 
+class ChoiceStateChanged(ValueErrorConfig):
+    """選択肢を同定できず、送信前のメタデータ取り直しが必要。"""
+
+
+def _choice_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
 class ValueRuntime:
     def __init__(self, config=None, *, profile="", overrides=None, snapshot=None,
                  legacy_resume=False, environ=None, persist=None, note=None):
@@ -31,17 +40,40 @@ class ValueRuntime:
         self.state = deepcopy(snapshot) if snapshot is not None else {
             "version": 1, "seed": secrets.token_hex(32), "salt": secrets.token_hex(16),
             "started_at": datetime.now(timezone.utc).isoformat(), "numbers": {},
-            "selected": {}, "originals": {}, "env": {},
+            "selected": {}, "originals": {}, "env": {}, "choices": {},
             "config": select_config(request={} if legacy_resume else config, profile="" if legacy_resume else profile),
             "overrides": {} if legacy_resume else parse_overrides(overrides),
         }
         required = {"version", "seed", "salt", "started_at", "numbers", "selected", "originals", "env", "config", "overrides"}
-        if not isinstance(self.state, dict) or set(self.state) != required or self.state["version"] != 1:
+        if (not isinstance(self.state, dict) or set(self.state) - {"choices"} != required
+                or self.state["version"] != 1):
             raise ValueErrorConfig("正常値の再開情報が壊れています。")
         if any(not isinstance(self.state[k], dict) for k in ("numbers", "selected", "originals", "env")):
             raise ValueErrorConfig("正常値の再開情報が壊れています。")
         if len(self.state["numbers"]) > 10000 or len(self.state["originals"]) > 10000:
             raise ValueErrorConfig("正常値の再開情報が上限を超えています。")
+        if "choices" not in self.state:
+            self.state["choices"] = {}
+        choices = self.state["choices"]
+        if self.resumed and not choices:
+            self.note("test_value_choice_legacy_current_state")
+        if not isinstance(choices, dict) or len(choices) > 10000:
+            raise ValueErrorConfig("選択状態の再開情報が壊れています。")
+        total = 0
+        for form_key, groups in choices.items():
+            if not re.fullmatch(r"[0-9a-f]{64}", form_key) or not isinstance(groups, dict):
+                raise ValueErrorConfig("選択状態の再開情報が壊れています。")
+            for key, record in groups.items():
+                if (not re.fullmatch(r"[0-9a-f]{64}", key) or not isinstance(record, dict)
+                        or set(record) != {"members", "ambiguous", "form"} or type(record["ambiguous"]) is not bool
+                        or not isinstance(record["form"], str) or not re.fullmatch(r"[0-9a-f]{64}", record["form"])
+                        or not isinstance(record["members"], dict)
+                        or any(not re.fullmatch(r"[0-9a-f]{64}", member) or type(checked) is not bool
+                               for member, checked in record["members"].items())):
+                    raise ValueErrorConfig("選択状態の再開情報が壊れています。")
+                total += len(record["members"])
+        if total > 10000:
+            raise ValueErrorConfig("選択状態の再開情報が上限を超えています。")
         try:
             if len(bytes.fromhex(self.state["seed"])) != 32 or len(bytes.fromhex(self.state["salt"])) != 16:
                 raise ValueError
@@ -103,7 +135,24 @@ class ValueRuntime:
     def capture(self, url, meta, auth_user=""):
         if not self.recording or self.resumed:
             return
+        self.register_secrets()
+        form_key, groups = self._choice_groups(url, meta, auth_user)
+        if form_key not in self.state["choices"]:
+            records = {}
+            for key, members in groups.items():
+                if any(item[2] for item in members):
+                    continue
+                states = {identity: control["checked"] for control, identity, _ in members}
+                records[key] = {"members": states, "ambiguous": len(states) != len(members),
+                                "form": _choice_digest([meta.get("action", url), meta.get("method", "GET")])}
+            count = sum(len(r["members"]) for g in self.state["choices"].values() for r in g.values())
+            if count + sum(len(r["members"]) for r in records.values()) <= 10000 and len(self.state["choices"]) < 10000:
+                self.state["choices"][form_key] = records
+            else:
+                self.note("test_value_choice_limit")
         for control in meta["controls"]:
+            if control.get("type") in {"checkbox", "radio"}:
+                continue
             ctx = self.context(url, meta, control)
             value = control["value"]
             if legacy_value(ctx, auth_user=auth_user)[0] == "auth":
@@ -116,10 +165,62 @@ class ValueRuntime:
                 continue
             self.state["originals"].setdefault(ctx.key(), value)
 
-    def form_values(self, url, meta, *, auth_user="", auth_pass="", flavor="single", safe_values=None):
+    def _choice_groups(self, url, meta, auth_user):
+        from wscan.url_normalize import key_url
+        form_key = _choice_digest([key_url(url), meta.get("index", 0)])
+        groups = {}
+        for control in meta["controls"]:
+            if control.get("type") not in {"checkbox", "radio"}:
+                continue
+            ctx = self.context(url, meta, control)
+            name = ctx.field
+            key = _choice_digest([control["type"], name])
+            identity = _choice_digest([name, control.get("id", ""), control["type"], control["value"], control.get("disabled", False)])
+            value = control["value"]
+            protected = (ctx.protected or legacy_value(ctx, auth_user=auth_user)[0] == "auth"
+                         or not name or len(value) > 4096 or output_masks.mask(value) != value
+                         or output_masks.is_unresolved(value) or url_scope.redact_secret_values(value) != value)
+            groups.setdefault(key, []).append((control, identity, protected))
+        return form_key, groups
+
+    def _choice_values(self, url, meta, auth_user, targets):
+        form_key, groups = self._choice_groups(url, meta, auth_user)
+        saved = self.state["choices"].get(form_key, {})
+        checked = {}
+        excluded = set(targets)
+        for control in meta["controls"]:
+            ctx = self.context(url, meta, control)
+            if ctx.protected or legacy_value(ctx, auth_user=auth_user)[0] == "auth":
+                excluded.add(ctx.field)
+        excluded_keys = {_choice_digest([typ, name]) for typ in ("checkbox", "radio") for name in excluded}
+        for key, record in saved.items():
+            if key in excluded_keys:
+                continue
+            members = groups.get(key, [])
+            if any(protected or (control.get("name") or control.get("id")) in targets
+                   for control, _, protected in members):
+                continue
+            identities = [identity for _, identity, _ in members]
+            if (record["ambiguous"] or len(set(identities)) != len(identities)
+                    or set(identities) != set(record["members"])
+                    or record["form"] != _choice_digest([meta.get("action", url), meta.get("method", "GET")])):
+                raise ChoiceStateChanged("test_value_choice_members_changed")
+            for control, identity, _ in members:
+                checked[control["index"]] = record["members"][identity]
+        return checked
+
+    def form_values(self, url, meta, *, auth_user="", auth_pass="", flavor="single", safe_values=None, targets=()):
         self.register_secrets()
+        checked = self._choice_values(url, meta, auth_user, targets)
         plans = []
         for control in meta["controls"]:
+            if control.get("type") in {"checkbox", "radio"}:
+                plan = {"value": control["value"], "builtin": control["value"], "keep": True,
+                        "configured": False, "rule_id": ""}
+                if control["index"] in checked:
+                    plan["checked"] = checked[control["index"]]
+                plans.append(plan)
+                continue
             ctx = self.context(url, meta, control)
             if auth_user and re.search("user|email|login|account|mail", (ctx.field + " " + ctx.placeholder).lower()):
                 from dataclasses import replace

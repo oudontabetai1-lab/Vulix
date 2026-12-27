@@ -434,3 +434,4 @@ tests/test_test_values_legacy_wire.py # loopback target and Chromium wire snapsh
 tests/test_test_values_wire.py # loopback target and Chromium worker/resume checks; run in the related integration suite
 tests/test_test_values_serve_wire.py # real serve and loopback scan; run in the related integration suite
 tests/test_test_values_review_fixes.py # loopback and Chromium protection/provenance regression probes; run in the related integration suite
+tests/test_test_values_checked_wire.py # loopback and Chromium checked snapshot, worker and resume acceptance; related integration suite
