@@ -1269,6 +1269,51 @@ class BaseScanner(ABC):
             pair["_session_valid"] = await confirm(self.browser) if callable(confirm) else None
         return pair["_session_valid"]
 
+    def _check_phase_action_fence(
+        self,
+        *,
+        action_label: str = "send",
+        url: str = "",
+        side_effect_class: str = "non_destructive",
+        requires_llm_generated_payload: bool = False,
+        persist_intent: bool = False,
+        logical_id: str = "",
+    ):
+        """Enforce active phase/controller send fence BEFORE any transport send.
+
+        Returns `(phase_owner, logical_id)` when `persist_intent=True` and a
+        `phase_owner` is attached, so the caller can settle the outcome after send.
+        """
+        from wscan.intervention import AbortScan
+        engine = getattr(self, "engine", None)
+        controller = getattr(engine, "controller", None)
+        if controller is not None and callable(getattr(controller, "phase_fenced", None)) and controller.phase_fenced():
+            reason = getattr(controller, "_phase_fence_reason", "") or "phase_fence_active"
+            raise AbortScan(f"Action fenced: {reason}")
+        phase_owner = getattr(engine, "phase_owner", None)
+        if phase_owner is None:
+            return None, ""
+        from wscan import phase_contract as pc
+        sec_map = {
+            "observation_only": pc.SideEffectClass.OBSERVATION_ONLY,
+            "non_destructive": pc.SideEffectClass.NON_DESTRUCTIVE,
+            "state_changing": pc.SideEffectClass.STATE_CHANGING,
+            "unknown": pc.SideEffectClass.UNKNOWN,
+        }
+        sec = sec_map.get(str(side_effect_class), pc.SideEffectClass.UNKNOWN)
+        lid = logical_id or f"scan:{self.CHECK_TYPE}:{action_label}:{uuid.uuid4().hex[:12]}"
+        decision = phase_owner.evaluate_transport_fence(
+            logical_id=lid,
+            actor=pc.Actor.SCANNER,
+            strategy_id=f"{self.CHECK_TYPE}:{action_label}",
+            side_effect_class=sec,
+            requires_llm_generated_payload=requires_llm_generated_payload,
+            persist_intent=persist_intent,
+        )
+        if not decision.allowed:
+            raise AbortScan(f"Action fenced: {decision.reason_code}")
+        return phase_owner, lid
+
     async def _send_probe(self, ip, send, *, role="attack", wave="standard",
                           baseline_attempt_ids=(), control_attempt_ids=(), parent_id="",
                           payload_fingerprint: str = ""):
@@ -1277,15 +1322,50 @@ class BaseScanner(ABC):
         # 判定ではなく送信を止めるだけ（「送れなかった probe」を判定に使わない既存規約）。
         if self._js_handled_form_gate(ip):
             return "", {}
+        side_effect = (
+            "observation_only"
+            if role in ("discover", "baseline")
+            else ("state_changing" if getattr(self, "ALWAYS_STATE_CHANGING", False) else "non_destructive")
+        )
+        req_llm = wave in ("adaptive", "evolution")
+        probe_lid = f"probe:{self.CHECK_TYPE}:{wave}:{payload_fingerprint or uuid.uuid4().hex[:12]}"
+        phase_owner, lid = self._check_phase_action_fence(
+            action_label=f"probe:{role}:{wave}",
+            url=getattr(ip, "url", "") if ip is not None else "",
+            side_effect_class=side_effect,
+            requires_llm_generated_payload=req_llm,
+            persist_intent=True,
+            logical_id=probe_lid,
+        )
+
+        async def _guarded_send():
+            try:
+                res = await send()
+            except BaseException:
+                if phase_owner is not None:
+                    from wscan import phase_contract as pc
+                    phase_owner.settle_action(lid, outcome=pc.WorkState.UNKNOWN, reason_code="send_interrupted")
+                raise
+            if phase_owner is not None:
+                from wscan import phase_contract as pc
+                pair_obj = res[1] if isinstance(res, tuple) and len(res) > 1 and isinstance(res[1], dict) else {}
+                has_resp = bool((pair_obj.get("response") or {}).get("status") is not None)
+                phase_owner.settle_action(
+                    lid,
+                    outcome=pc.WorkState.COMPLETE if has_resp else pc.WorkState.UNKNOWN,
+                    reason_code="response_observed" if has_resp else "no_correlated_response",
+                )
+            return res
+
         logger = getattr(getattr(self, "engine", None), "request_logger", None)
         if logger is None or not callable(getattr(logger, "probe_scope", None)):
-            return await send()
+            return await _guarded_send()
         with logger.probe_scope(ip, self.CHECK_TYPE, role=role, wave=wave,
                                 baseline_attempt_ids=baseline_attempt_ids,
                                 control_attempt_ids=control_attempt_ids, parent_id=parent_id,
                                 payload_fingerprint=payload_fingerprint) as context:
             try:
-                source, pair = await send()
+                source, pair = await _guarded_send()
             except BaseException as exc:
                 outcome = self._probe_exception_outcome(exc)
                 logger.scoped_probe(context, record_kind="decision", outcome=outcome,
@@ -1457,6 +1537,12 @@ class BaseScanner(ABC):
         from wscan.state_profile import may_submit
         if not may_submit(getattr(self.engine, "state_profile", "unrestricted"), method="GET", action=url):
             return body, headers, False
+        self._check_phase_action_fence(
+            action_label="token_refresh_get",
+            url=str(url or ""),
+            side_effect_class="observation_only",
+            persist_intent=False,
+        )
         page = await client.get(url, follow_redirects=False)
         if page.is_redirect or page.status_code >= 400:
             return body, headers, False
@@ -1557,6 +1643,13 @@ class BaseScanner(ABC):
         attempt_count = 1
         refresh_reason = None
         retry_transport_error_recorded = False
+        _httpx_sec = "observation_only" if str(method or "").upper() in ("GET", "HEAD", "OPTIONS") else "non_destructive"
+        self._check_phase_action_fence(
+            action_label=f"httpx:{method}",
+            url=str(url or ""),
+            side_effect_class=_httpx_sec,
+            persist_intent=False,
+        )
         try:
             response = await client.request(method, url, content=(json.dumps(reveal(request_body)) if carrier == "json" else request_body), headers=request_headers)
         except Exception as request_error:
@@ -1609,6 +1702,12 @@ class BaseScanner(ABC):
                         if refreshed:
                             request_body, request_headers = retry_body, retry_headers
                             attempt_count += 1
+                            self._check_phase_action_fence(
+                                action_label=f"httpx_retry:{method}",
+                                url=str(url or ""),
+                                side_effect_class=_httpx_sec,
+                                persist_intent=False,
+                            )
                             try:
                                 response = await client.request(method, url, content=(json.dumps(reveal(retry_body)) if carrier == "json" else retry_body), headers=retry_headers)
                             except Exception as retry_error:
@@ -1840,6 +1939,12 @@ class BaseScanner(ABC):
         sending_probe = False
         try:
             async with httpx.AsyncClient(**client_kwargs) as client:
+                self._check_phase_action_fence(
+                    action_label="token_form_prefetch_get",
+                    url=str(target_url or ""),
+                    side_effect_class="observation_only",
+                    persist_intent=False,
+                )
                 get_resp = await client.get(target_url, follow_redirects=False)
                 if get_resp.is_redirect or get_resp.status_code >= 400:
                     self._record_scan_note(f"token_lifecycle:refresh_unavailable:{self.CHECK_TYPE}")
@@ -1868,12 +1973,28 @@ class BaseScanner(ABC):
                 fields.update(token_fields)
 
                 # 送信実行 (初回試行)
+                _form_sec = "observation_only" if method == "GET" else "non_destructive"
+                _form_owner, _form_lid = self._check_phase_action_fence(
+                    action_label=f"token_form_submit:{method}",
+                    url=str(action or ""),
+                    side_effect_class=_form_sec,
+                    persist_intent=True,
+                )
                 req_time = time.time()
                 sending_probe = True
-                if method == "GET":
-                    resp = await client.get(action, params=fields)
-                else:
-                    resp = await client.post(action, data=fields)
+                try:
+                    if method == "GET":
+                        resp = await client.get(action, params=fields)
+                    else:
+                        resp = await client.post(action, data=fields)
+                except BaseException:
+                    if _form_owner is not None:
+                        from wscan import phase_contract as pc
+                        _form_owner.settle_action(_form_lid, outcome=pc.WorkState.UNKNOWN, reason_code="form_submit_interrupted")
+                    raise
+                if _form_owner is not None:
+                    from wscan import phase_contract as pc
+                    _form_owner.settle_action(_form_lid, outcome=pc.WorkState.COMPLETE, reason_code="response_observed")
                 resp_time = time.time()
                 self._record_probe_status(resp)
 
@@ -1920,6 +2041,12 @@ class BaseScanner(ABC):
                         refresh_strategy=RefreshStrategy(strategy=RefreshKind.PAGE_RELOAD),
                     )
                     if retry_dec.should_retry:
+                        self._check_phase_action_fence(
+                            action_label="token_form_retry_get",
+                            url=str(target_url or ""),
+                            side_effect_class="observation_only",
+                            persist_intent=False,
+                        )
                         try:
                             # 1度だけ再取得し、既知のトークン名の値だけ採用する。
                             get_resp2 = await client.get(target_url, follow_redirects=False)
@@ -1950,11 +2077,26 @@ class BaseScanner(ABC):
                                 else:
                                     fields2 = dict(fields)
                                     fields2.update({k: fresh[k] for k in token_fields})
+                                _retry_owner, _retry_lid = self._check_phase_action_fence(
+                                    action_label=f"token_form_retry_submit:{method}",
+                                    url=str(action or ""),
+                                    side_effect_class=_form_sec,
+                                    persist_intent=True,
+                                )
                                 req_time = time.time()
-                                if method == "GET":
-                                    resp = await client.get(action, params=fields2)
-                                else:
-                                    resp = await client.post(action, data=fields2)
+                                try:
+                                    if method == "GET":
+                                        resp = await client.get(action, params=fields2)
+                                    else:
+                                        resp = await client.post(action, data=fields2)
+                                except BaseException:
+                                    if _retry_owner is not None:
+                                        from wscan import phase_contract as pc
+                                        _retry_owner.settle_action(_retry_lid, outcome=pc.WorkState.UNKNOWN, reason_code="form_retry_interrupted")
+                                    raise
+                                if _retry_owner is not None:
+                                    from wscan import phase_contract as pc
+                                    _retry_owner.settle_action(_retry_lid, outcome=pc.WorkState.COMPLETE, reason_code="response_observed")
                                 resp_time = time.time()
                                 self._record_probe_status(resp)
                     else:
@@ -2667,6 +2809,12 @@ class BaseScanner(ABC):
         if controller is not None and controller.abort_requested():
             from wscan.intervention import AbortScan
             raise AbortScan("Scan aborted by operator")
+        self._check_phase_action_fence(
+            action_label=f"payload:{check_type}",
+            url=url,
+            side_effect_class="non_destructive",
+            persist_intent=False,
+        )
         # engine/monitor が未配線でも壊れないようにする（baseline/verify などの再投入で
         # この helper を広く呼ぶため、stub 構築されたスキャナでも安全に no-op になる）。
         logger = getattr(getattr(self, "engine", None), "request_logger", None)
@@ -2961,6 +3109,13 @@ class BaseScanner(ABC):
             new_query = urlencode({k: v[0] for k, v in params.items()})
             probe_url = urlunparse(parsed._replace(query=new_query))
 
+            api_owner, api_lid = self._check_phase_action_fence(
+                action_label="api_get",
+                url=probe_url,
+                side_effect_class="non_destructive",
+                persist_intent=True,
+            )
+
             headers = self.auth_headers_for_url(probe_url)
             kwargs = {
                 "timeout": getattr(self.engine, "timeout", 15),
@@ -2972,10 +3127,34 @@ class BaseScanner(ABC):
             elif getattr(self.engine, "proxy", ""):
                 kwargs["proxy"] = self.engine.proxy
 
+            # Enforce active phase/controller fence on every wire hop (initial + redirects).
+            async def _check_api_get_hop_fence(req) -> None:
+                self._check_phase_action_fence(
+                    action_label="api_get_hop",
+                    url=str(getattr(req, "url", probe_url)),
+                    side_effect_class="non_destructive",
+                    persist_intent=False,
+                )
+
+            existing_hooks = dict(kwargs.get("event_hooks") or {})
+            req_hooks = list(existing_hooks.get("request") or ())
+            req_hooks.insert(0, _check_api_get_hop_fence)
+            existing_hooks["request"] = req_hooks
+            kwargs["event_hooks"] = existing_hooks
+
             request_timestamp = time.time()
-            async with httpx.AsyncClient(**kwargs) as client:
-                response = await client.request("GET", probe_url, headers=headers)
-                self._record_probe_status(response)
+            try:
+                async with httpx.AsyncClient(**kwargs) as client:
+                    response = await client.request("GET", probe_url, headers=headers)
+                    self._record_probe_status(response)
+            except BaseException:
+                if api_owner is not None:
+                    from wscan import phase_contract as pc
+                    api_owner.settle_action(api_lid, outcome=pc.WorkState.UNKNOWN, reason_code="api_get_interrupted")
+                raise
+            if api_owner is not None:
+                from wscan import phase_contract as pc
+                api_owner.settle_action(api_lid, outcome=pc.WorkState.COMPLETE, reason_code="response_observed")
             response_timestamp = time.time()
 
             safe_headers = _mask_credential_headers(headers)
@@ -3736,6 +3915,12 @@ class BaseScanner(ABC):
         from wscan.probe_ledger import ProbeRole, Transport, sha256_hex, header_material
 
         async def get_hop(hop_url):
+            self._check_phase_action_fence(
+                action_label="direct_get",
+                url=hop_url,
+                side_effect_class="observation_only",
+                persist_intent=False,
+            )
             headers = _headers_for(hop_url) or None
             request = {"method": "GET", "url": hop_url, "headers": headers}
             attempt_id = self._record_probe_evidence(

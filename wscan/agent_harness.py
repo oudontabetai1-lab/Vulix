@@ -1000,10 +1000,12 @@ class AgentHarness:
         auth_secret_material: str = "",
         agent_jit_context: bool = False,
         information_gain_shadow: bool = False,
+        phase_owner: object = None,
     ) -> None:
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.spec = spec
+        self.phase_owner = phase_owner
         self.repeat_threshold = max(2, int(repeat_threshold))
         self.agent_jit_context = bool(agent_jit_context)
         # 情報利得ランキングの観測のみ（実際の work 順序は変えない）。内部設定・既定 off
@@ -1073,7 +1075,7 @@ class AgentHarness:
             if self.agent_jit_context:
                 self.reconstruct_resume_note(checkpoint=False)
         else:
-            if self.state_path.exists() or self.trace_path.exists():
+            if self.phase_owner is None and (self.state_path.exists() or self.trace_path.exists()):
                 raise ValueError(
                     "Agent output already contains harness state; use --resume or a new output directory"
                 )
@@ -2116,9 +2118,22 @@ class AgentHarness:
             self.state.exploration_plan["revision"] = self.state.checkpoint_generation + 1
             self.state.exploration_plan["updated_at"] = time.time()
         self.state.checkpoint_generation += 1
+        owner = getattr(self, "phase_owner", None)
+        if owner is not None and callable(getattr(owner, "persist_adapter_state", None)):
+            if self._evidence_failed and not force:
+                return False
+            ok = owner.persist_adapter_state("agent", self.state.to_dict())
+            if not ok:
+                self._note_evidence_error("checkpoint_write:phase_owner_persist_failed")
+            return ok
         return self._atomic_write_json(self.state_path, self.state.to_dict(), force=force)
 
     def _load_state(self) -> AgentRunState:
+        owner = getattr(self, "phase_owner", None)
+        if owner is not None:
+            adapter = getattr(owner, "adapter_state", None)
+            if isinstance(adapter, dict) and isinstance(adapter.get("agent"), dict):
+                return AgentRunState.from_dict(adapter["agent"])
         if not self.state_path.exists():
             raise ValueError("Agent resume state was not found")
         try:

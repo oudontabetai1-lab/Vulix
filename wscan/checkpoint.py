@@ -114,6 +114,8 @@ class CheckpointState:
     user_skipped: list = field(default_factory=list)
     llm_usage: dict = field(default_factory=dict)
     test_values: Optional[dict] = None
+    execution: Optional[dict] = None
+    adapter_state: Optional[dict] = None
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     # 読み込んだデータのスキーマ版（新規作成は現行版）。情報用。v1→v2 の差分
@@ -533,6 +535,8 @@ class CheckpointState:
             # 検査の LLM 予算を設定した実行だけが持つ。
             **({"llm_usage": self.llm_usage} if self.llm_usage else {}),
             **({"test_values": self.test_values} if self.test_values is not None else {}),
+            **({"execution": self.execution} if self.execution is not None else {}),
+            **({"adapter_state": self.adapter_state} if self.adapter_state is not None else {}),
         }
 
     @classmethod
@@ -579,6 +583,8 @@ class CheckpointState:
             user_skipped=[row for row in (data.get("user_skipped") or []) if isinstance(row, list)],
             llm_usage=data["llm_usage"] if isinstance(data.get("llm_usage"), dict) else {},
             test_values=data.get("test_values"),
+            execution=data.get("execution") if isinstance(data.get("execution"), dict) else None,
+            adapter_state=data.get("adapter_state") if isinstance(data.get("adapter_state"), dict) else None,
             created_at=data.get("created_at", time.time()),
             updated_at=data.get("updated_at", time.time()),
             source_version=source_version,
@@ -750,6 +756,14 @@ def save_checkpoint(output_dir: str | Path, state: CheckpointState) -> Path:
 
     if "attempt_ledger" in data:
         data["attempt_ledger"] = redact_ledger_payloads(data["attempt_ledger"])
+
+    # execution / adapter_state には平文の機密値を残さない。
+    if isinstance(data.get("execution"), dict) or isinstance(data.get("adapter_state"), dict):
+        from wscan.phase_runtime import sanitize_execution_metadata
+        if isinstance(data.get("execution"), dict):
+            data["execution"] = sanitize_execution_metadata(data["execution"])
+        if isinstance(data.get("adapter_state"), dict):
+            data["adapter_state"] = sanitize_execution_metadata(data["adapter_state"])
 
     # 候補列に含まれる機密値の永続化防止と、再開時の再試行・再生成の保証
     sanitized_snapshots = {}

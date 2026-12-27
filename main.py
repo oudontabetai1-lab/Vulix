@@ -4757,6 +4757,7 @@ async def run_serve(args):
                         cfg.get("exploration_only_profile", _CFG.get("exploration_only_profile", False))
                     ),
                     test_value_runtime=_agent_tv_runtime,
+                    **({"phase_owner": monitor.phase_owner} if getattr(monitor, "phase_owner", None) is not None else {}),
                     **_llm_policy_kwargs(cfg),
                 )
                 _record_withheld(agent_engine, monitor)
@@ -4835,6 +4836,7 @@ async def run_serve(args):
         hybrid_recon_incomplete = False
         shared_llm_budget = _agent_scan_budget(monitor, cfg) if cfg.get("hybrid_mode") else None
         shared_test_value_runtime = None
+        shared_phase_owner = getattr(monitor, "phase_owner", None) if monitor is not None else None
         hybrid_output_dir = None
         if cfg.get("hybrid_mode"):
             from wscan.agent_engine import AgentEngine
@@ -4974,6 +4976,7 @@ async def run_serve(args):
                         cfg.get("exploration_only_profile", _CFG.get("exploration_only_profile", False))
                     ),
                     test_value_runtime=shared_test_value_runtime,
+                    **({"phase_owner": shared_phase_owner} if shared_phase_owner is not None else {}),
                     **_llm_policy_kwargs(cfg),
                 )
                 _record_withheld(recon_engine, monitor)
@@ -5061,7 +5064,11 @@ async def run_serve(args):
                 if not _scan_abort_requested(monitor):
                     await _emit_hybrid_incomplete_terminal(monitor, handoff)
                 return
-            if _scan_abort_requested(monitor):
+            if _scan_abort_requested(monitor) or (
+                shared_phase_owner is not None
+                and callable(getattr(shared_phase_owner, "fence_active", None))
+                and shared_phase_owner.fence_active()
+            ):
                 await monitor.emit_status("ハイブリッド Phase 2 を中断しました。", "aborted")
                 return
             if shared_test_value_runtime is not None:
@@ -5089,6 +5096,8 @@ async def run_serve(args):
                 _engine_args["test_value_runtime"] = shared_test_value_runtime
             else:
                 _engine_args["test_values"] = _test_values_for_scan(cfg, monitor)
+            if shared_phase_owner is not None:
+                _engine_args["phase_owner"] = shared_phase_owner
             # 再開は検査 ID から解決した元の出力先だけを渡す（要求のパスは受けない）。
             if _resume_dir := monitor.resume_dir(cfg):
                 _engine_args["resume_dir"] = _resume_dir

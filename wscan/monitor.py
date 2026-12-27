@@ -5423,6 +5423,19 @@ class MonitorServer:
         """受け付けた検査の出力先。受付を通らない起動では None（engine の既定）。"""
         return str(OUTPUT_BASE / self.reserved_scan_id) if self.reserved_scan_id else None
 
+    phase_owner = None
+
+    def bind_phase_owner(self, owner) -> None:
+        """Bind a canonical PhaseRunOwner for read-only committed state projection."""
+        self.phase_owner = owner
+
+    def phase_execution_projection(self) -> Optional[dict]:
+        """Return a sanitized read-only projection of committed phase execution state."""
+        owner = getattr(self, "phase_owner", None)
+        if owner is None or not callable(getattr(owner, "read_only_projection", None)):
+            return None
+        return owner.read_only_projection()
+
     def bind_scan_dir(self, name: str) -> None:
         """engine が開いた出力ディレクトリを記録する。受付で決めた ID は変えない。"""
         if name and name == self._id_dirs.get(self.reserved_scan_id):

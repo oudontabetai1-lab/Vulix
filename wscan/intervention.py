@@ -85,6 +85,8 @@ class ScanController:
         self._skip_page = False
         self._abort = False
         self._finish_units = False
+        self._phase_fenced = False
+        self._phase_fence_reason = ""
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._pause_event: asyncio.Event = asyncio.Event()
         self._pause_event.set()          # initially not paused
@@ -178,6 +180,42 @@ class ScanController:
         if not self._abort:
             self._finish_units = finish_units
         self._abort = True
+        self._pause_event.set()
+
+    def install_phase_fence(self, reason: str = "phase_fence", *, immediate_abort: bool = False) -> None:
+        """Install an explicit non-toggle phase send fence that persists even after stop()."""
+        self._phase_fenced = True
+        self._phase_fence_reason = str(reason or "phase_fence")
+        if immediate_abort:
+            self._abort = True
+            self._finish_units = False
+            self._pause_event.set()
+        else:
+            self._paused = True
+            self._pause_event.clear()
+
+    def clear_phase_fence(self) -> None:
+        """Clear an explicit phase send fence (called only on committed resume/approval)."""
+        self._phase_fenced = False
+        self._phase_fence_reason = ""
+        if not self._abort:
+            self._paused = False
+            self._pause_event.set()
+
+    def phase_fenced(self) -> bool:
+        """True iff an explicit phase send fence is active (remains True even after stop())."""
+        return bool(getattr(self, "_phase_fenced", False))
+
+    def request_explicit_pause(self) -> None:
+        """Idempotent non-toggle pause for phase commands."""
+        self._system_pause = False
+        self._paused = True
+        self._pause_event.clear()
+
+    def request_explicit_resume(self) -> None:
+        """Idempotent non-toggle resume for phase commands."""
+        self._system_pause = False
+        self._paused = False
         self._pause_event.set()
 
     def set_time_windows(self, allowed: Optional[list] = None, forbidden: Optional[list] = None) -> None:

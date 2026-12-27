@@ -2311,6 +2311,13 @@ class BrowserManager:
             # ページ遷移・クローズ・evaluate 失敗。発火層は加算的なので黙って 0。
             return 0
 
+    phase_fence_check = None
+
+    def _check_phase_fence(self, action_label: str, url: str = "") -> None:
+        check = getattr(self, "phase_fence_check", None)
+        if callable(check):
+            check(action_label, url)
+
     async def navigate(
         self,
         url: str,
@@ -2332,6 +2339,7 @@ class BrowserManager:
             except Exception:
                 pass
             for attempt in range(attempts):
+                self._check_phase_fence(f"navigate:attempt_{attempt}", url)
                 try:
                     response = await self.page.goto(url, wait_until=wait_until, timeout=self.timeout)
                     self.last_navigation_status = response.status if response else None
@@ -2655,6 +2663,10 @@ class BrowserManager:
         bypass_validation: bool = False,
     ) -> tuple[str, dict, dict]:
         """Fill a form field with payload and submit once. Returns (page_source, network_pair, submission_meta)."""
+        self._check_phase_fence(
+            "submit_bypass" if bypass_validation else "submit",
+            getattr(getattr(self, "page", None), "url", "") or "",
+        )
         self.reset_dialog()
         # submit 直前の送信済みリクエスト数。None は submit 前の失敗を表す。
         self.last_probe_delivery_reason = "not_submitted"
@@ -2920,6 +2932,10 @@ class BrowserManager:
         で判定する: 結合送信で送られたリクエストが全フィールドの payload を運んでいるときだけ
         delivered=True。呼び出し側は False のとき判定を行わない。
         """
+        self._check_phase_fence(
+            "submit_multi",
+            getattr(getattr(self, "page", None), "url", "") or "",
+        )
         self.reset_dialog()
         self.network.clear()
         self.last_probe_delivered = False

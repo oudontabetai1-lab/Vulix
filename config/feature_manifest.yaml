@@ -48,6 +48,7 @@ stdlib_imports:
 - email
 - enum
 - errno
+- fcntl
 - fnmatch
 - functools
 - gzip
@@ -64,6 +65,7 @@ stdlib_imports:
 - json
 - logging
 - math
+- msvcrt
 - os
 - pathlib
 - poplib
