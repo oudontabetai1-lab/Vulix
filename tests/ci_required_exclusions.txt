@@ -437,3 +437,5 @@ tests/test_ui_test_values_serve_wire.py # real serve, Chromium, and loopback tar
 tests/test_hybrid_test_values_snapshot.py # real serve Hybrid fake recon + real Phase 2 loopback immutable start snapshot; run in nightly-ui.yml
 tests/test_test_values_review_fixes.py # loopback and Chromium protection/provenance regression probes; run in the related integration suite
 tests/test_test_values_checked_wire.py # loopback and Chromium checked snapshot, worker and resume acceptance; related integration suite
+tests/test_phase_runtime_loopback.py::test_r3_direct_api_get_redirect_and_token_refresh_fenced_real_loopback # local loopback HTTP server validates API GET pause, redirects, retries, and durable send admission; run in focused phase runtime integration checks
+tests/test_phase_runtime_loopback.py::test_real_stale_durable_owner_vs_newer_head_and_serve_to_target_zero_sends # local loopback target plus TestClient validates stale owner and rejected serve source send zero target requests; run in focused phase runtime integration checks

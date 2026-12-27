@@ -712,3 +712,106 @@ def test_agent_cdp_fetch_network_guard_fails_paused_requests_when_fenced(tmp_pat
     assert continued_requests == []
     owner.close()
 
+
+def test_r4_queued_cdp_fetch_callback_rechecks_fence_and_tracks_inflight_drain(tmp_path: Path):
+    """Deterministic event-loop interleaving for R4 queued CDP Fetch callback and bounded in-flight drain."""
+    from wscan.llm_agent_browser import AgentBrowserScanner
+
+    owner = _start_owner(tmp_path, "scan_r4_cdp_race", mode=pc.Mode.AGENT)
+    scanner = AgentBrowserScanner(
+        target_url="http://127.0.0.1:9000/app",
+        target_urls=["http://127.0.0.1:9000/app"],
+        phase_owner=owner,
+    )
+    registered: dict[str, object] = {}
+    failed: list[str] = []
+    continued: list[str] = []
+    hold_continue: dict[str, asyncio.Event | None] = {"entered": None, "release": None}
+
+    class _FakeFetchCommands:
+        async def enable(self, params=None, session_id=None):
+            return None
+
+        async def failRequest(self, params=None, session_id=None):
+            failed.append((params or {}).get("requestId", ""))
+
+        async def continueRequest(self, params=None, session_id=None):
+            rid = (params or {}).get("requestId", "")
+            continued.append(rid)
+            if hold_continue["entered"] is not None and rid == "req-inflight":
+                hold_continue["entered"].set()
+                assert hold_continue["release"] is not None
+                await hold_continue["release"].wait()
+
+    class _FakeFetchReg:
+        def requestPaused(self, fn):
+            registered["requestPaused"] = fn
+
+    fake_cdp = SimpleNamespace(
+        send=SimpleNamespace(Fetch=_FakeFetchCommands()),
+        register=SimpleNamespace(Fetch=_FakeFetchReg()),
+    )
+
+    async def _run_r4():
+        ok = await scanner._enable_fetch_for_cdp_target(fake_cdp, "sess-1", "tgt-1")
+        assert ok is True
+        handler = registered["requestPaused"]
+
+        # 1. Negative mutation control (unfenced): queued callback DOES continueRequest.
+        handler({"requestId": "req-unfenced", "request": {"url": "http://127.0.0.1:9000/app/ok", "method": "GET"}}, "sess-1")
+        await asyncio.gather(*tuple(scanner._request_event_tasks), return_exceptions=True)
+        assert continued == ["req-unfenced"]
+        assert failed == []
+        assert owner.in_flight_count == 0
+
+        # 2. Exact R4 race: handler schedules task while unfenced -> PAUSE applied synchronously BEFORE yield -> failRequest!
+        handler({"requestId": "req-queued-race", "request": {"url": "http://127.0.0.1:9000/app/race", "method": "GET"}}, "sess-1")
+        owner.apply_command(
+            pc.ControlCommand(
+                command_id="cmd-r4-pause-before-run",
+                identity=owner.identity,
+                expected_revision=owner.revision,
+                kind=pc.ControlCommandKind.PAUSE,
+            )
+        )
+        await asyncio.gather(*tuple(scanner._request_event_tasks), return_exceptions=True)
+        assert continued == ["req-unfenced"]
+        assert failed == ["req-queued-race"]
+
+        # 3. Bounded in-flight drain: resume -> first request enters continueRequest (in_flight_count == 1)
+        # -> PAUSE enters STOPPING drain -> second queued request fails -> first finishes -> in_flight_count == 0.
+        owner.apply_command(
+            pc.ControlCommand(
+                command_id="cmd-r4-resume",
+                identity=owner.identity,
+                expected_revision=owner.revision,
+                kind=pc.ControlCommandKind.RESUME,
+            )
+        )
+        hold_continue["entered"] = asyncio.Event()
+        hold_continue["release"] = asyncio.Event()
+        handler({"requestId": "req-inflight", "request": {"url": "http://127.0.0.1:9000/app/in", "method": "GET"}}, "sess-1")
+        await hold_continue["entered"].wait()
+        assert owner.in_flight_count == 1
+
+        rec_drain, st_drain = owner.apply_command(
+            pc.ControlCommand(
+                command_id="cmd-r4-pause-drain",
+                identity=owner.identity,
+                expected_revision=owner.revision,
+                kind=pc.ControlCommandKind.PAUSE,
+            )
+        )
+        assert isinstance(rec_drain, pc.CommandReceipt)
+        assert st_drain.status == pc.Status.STOPPING
+
+        # Second request arriving while draining MUST be failed, never continued!
+        handler({"requestId": "req-during-drain", "request": {"url": "http://127.0.0.1:9000/app/second", "method": "GET"}}, "sess-1")
+        hold_continue["release"].set()
+        await asyncio.gather(*tuple(scanner._request_event_tasks), return_exceptions=True)
+        assert owner.in_flight_count == 0
+        assert continued == ["req-unfenced", "req-inflight"]
+        assert failed == ["req-queued-race", "req-during-drain"]
+
+    asyncio.run(_run_r4())
+    owner.close()

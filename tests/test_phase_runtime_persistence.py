@@ -836,3 +836,302 @@ def test_legacy_agent_state_pointer_fails_closed_and_no_secrets_in_metadata(tmp_
     assert cp_after is not None and cp_after.test_values is not None
     assert cp_after.test_values.get("seed") == seed_before
     owner2.close()
+
+
+def test_r1_non_posix_lock_backend_fails_closed_across_processes_and_msvcrt_contract(tmp_path: Path, monkeypatch):
+    import errno as _errno
+    from types import SimpleNamespace
+    import wscan.phase_runtime as pr
+
+    base = tmp_path / "output"
+    base.mkdir(parents=True, exist_ok=True)
+
+    # 1. Multiprocess fail-closed test: when both fcntl and msvcrt are unavailable,
+    # neither process can acquire a writer lease or commit lock (no silent unlock fallback!).
+    probe_code = (
+        "from pathlib import Path; import wscan.phase_runtime as pr\n"
+        "pr.fcntl = None; pr.msvcrt = None\n"
+        f"base = Path({str(base)!r})\n"
+        "results = []\n"
+        "for name, fn in [\n"
+        "    ('lease', lambda: pr._ActiveWriterLease(base, 'lin-no-os-lock', 1).acquire()),\n"
+        "    ('commit', lambda: pr._lineage_commit_lock(base, 'lin-no-os-lock').__enter__()),\n"
+        "    ('check', lambda: pr._ActiveWriterLease.is_locked_elsewhere(base, 'lin-no-os-lock')),\n"
+        "]:\n"
+        "    try:\n"
+        "        r = fn()\n"
+        "        results.append(f'{name}:UNEXPECTED:{r}')\n"
+        "    except pr.PhaseStorageError as exc:\n"
+        "        results.append(f'{name}:FAIL_CLOSED:{exc}')\n"
+        "print('|'.join(results))\n"
+    )
+    out_p1 = subprocess.check_output([sys.executable, "-c", probe_code], text=True).strip()
+    out_p2 = subprocess.check_output([sys.executable, "-c", probe_code], text=True).strip()
+    for out in (out_p1, out_p2):
+        assert "lease:FAIL_CLOSED:interprocess_lock_unsupported" in out
+        assert "commit:FAIL_CLOSED:interprocess_lock_unsupported" in out
+        assert "check:FAIL_CLOSED:interprocess_lock_unsupported" in out
+
+    # 2. Windows msvcrt backend contract (LK_NBLCK / LK_LOCK / LK_UNLCK + EACCES contention).
+    held_inodes: set[tuple[int, int]] = set()
+    calls: list[tuple[int, int]] = []
+
+    class _FakeMsvcrt:
+        LK_UNLCK = 0
+        LK_LOCK = 1
+        LK_NBLCK = 2
+
+        @staticmethod
+        def locking(fd: int, mode: int, nbytes: int) -> None:
+            st = os.fstat(fd)
+            key = (st.st_dev, st.st_ino)
+            calls.append((mode, nbytes))
+            if mode == _FakeMsvcrt.LK_UNLCK:
+                held_inodes.discard(key)
+                return
+            if key in held_inodes:
+                raise OSError(_errno.EACCES, "Permission denied")
+            held_inodes.add(key)
+
+    monkeypatch.setattr(pr, "fcntl", None)
+    monkeypatch.setattr(pr, "msvcrt", _FakeMsvcrt)
+
+    lease1 = pr._ActiveWriterLease(base, "lin-win-1", 1)
+    assert lease1.acquire() is True
+    assert pr._ActiveWriterLease.is_locked_elsewhere(base, "lin-win-1", allow_epoch=2) is True
+    # Simulate another process (bypass local in-process cache) contending on the same inode via msvcrt.
+    saved_local = dict(pr._ActiveWriterLease._local_leases)
+    pr._ActiveWriterLease._local_leases.clear()
+    try:
+        lease2 = pr._ActiveWriterLease(base, "lin-win-1", 2)
+        assert lease2.acquire() is False
+        assert pr._ActiveWriterLease.is_locked_elsewhere(base, "lin-win-1") is True
+    finally:
+        pr._ActiveWriterLease._local_leases.update(saved_local)
+    lease1.release()
+    assert pr._ActiveWriterLease.is_locked_elsewhere(base, "lin-win-1") is False
+    assert any(mode == _FakeMsvcrt.LK_NBLCK and n == 1 for mode, n in calls)
+    assert any(mode == _FakeMsvcrt.LK_UNLCK and n == 1 for mode, n in calls)
+
+
+def test_r2_concurrent_continuation_revalidates_eligibility_under_lock_deterministic_barrier(tmp_path: Path):
+    import threading
+
+    base = tmp_path / "output"
+    target = "http://127.0.0.1:9000/app"
+
+    # Prepare paused source A with budget used = 40.
+    owner_a, _ = PhaseRunOwner.start_new(
+        output_base=base,
+        scan_dir=base / "scan_r2_A",
+        target_url=target,
+        checks=["xss"],
+        intent=_start_intent("cmd-r2-start"),
+        lineage_id="lin-r2",
+        budget_limits={"target_requests": 100, "active_seconds": 3600, "work_steps": 100},
+    )
+    assert owner_a is not None
+    owner_a.execution_state = owner_a.execution_state.__class__(
+        **{
+            **{f: getattr(owner_a.execution_state, f) for f in owner_a.execution_state.__dataclass_fields__},
+            "budget_ref": pc.BudgetSnapshot(
+                limits=MappingProxyType({"target_requests": 100, "active_seconds": 3600, "work_steps": 100}),
+                used=MappingProxyType({"target_requests": 40, "active_seconds": 40, "work_steps": 10}),
+                reserved=MappingProxyType({"target_requests": 0, "active_seconds": 0, "work_steps": 0}),
+                exhausted_dimensions=(),
+                as_of_revision=owner_a.revision,
+            ),
+        }
+    )
+    owner_a.sync_checkpoint_fields()
+    rec_pa, _ = owner_a.apply_command(
+        pc.ControlCommand(
+            command_id="cmd-r2-pause-a",
+            identity=owner_a.identity,
+            expected_revision=owner_a.revision,
+            kind=pc.ControlCommandKind.PAUSE,
+        )
+    )
+    assert isinstance(rec_pa, pc.CommandReceipt)
+    ref_a = _ref(owner_a.execution_state)
+    owner_a.close()
+
+    # Deterministic two-thread barrier:
+    # T1 passes preliminary source read on A(40) and pauses BEFORE acquiring _lineage_commit_lock.
+    # T2 advances lineage from A(40) -> B(80), pauses, and releases writer lease.
+    # T1 resumes and MUST revalidate under lock -> REJECTED stale_executable_source (no C committed, no budget regression!).
+    t1_ready = threading.Event()
+    t2_done = threading.Event()
+    t1_result: dict[str, object] = {}
+
+    def t1_hook(stage: str) -> None:
+        if stage == "before_continuation_lock":
+            t1_ready.set()
+            assert t2_done.wait(timeout=10), "barrier timeout waiting for T2"
+
+    def run_t1() -> None:
+        o, r = PhaseRunOwner.open_continuation(
+            output_base=base,
+            source_dir=base / "scan_r2_A",
+            new_scan_dir=base / "scan_r2_C_stale",
+            target_url=target,
+            checks=["xss"],
+            intent=pc.StartIntent(
+                command_id="cmd-r2-t1-resume",
+                kind=pc.StartIntentKind.CHECKPOINT_RESUME,
+                execution=_spec(),
+                source=ref_a,
+                rerun_phase=None,
+                config=MappingProxyType({}),
+            ),
+            fault_hook=t1_hook,
+        )
+        t1_result["owner"] = o
+        t1_result["receipt"] = r
+
+    t1 = threading.Thread(target=run_t1)
+    t1.start()
+    assert t1_ready.wait(timeout=10), "barrier timeout waiting for T1"
+
+    # T2 commits B with budget 80 and pauses.
+    owner_b, rec_b = PhaseRunOwner.open_continuation(
+        output_base=base,
+        source_dir=base / "scan_r2_A",
+        new_scan_dir=base / "scan_r2_B",
+        target_url=target,
+        checks=["xss"],
+        intent=pc.StartIntent(
+            command_id="cmd-r2-t2-resume",
+            kind=pc.StartIntentKind.CHECKPOINT_RESUME,
+            execution=_spec(),
+            source=ref_a,
+            rerun_phase=None,
+            config=MappingProxyType({}),
+        ),
+    )
+    assert owner_b is not None and isinstance(rec_b, pc.CommandReceipt)
+    owner_b.execution_state = owner_b.execution_state.__class__(
+        **{
+            **{f: getattr(owner_b.execution_state, f) for f in owner_b.execution_state.__dataclass_fields__},
+            "budget_ref": pc.BudgetSnapshot(
+                limits=MappingProxyType({"target_requests": 100, "active_seconds": 3600, "work_steps": 100}),
+                used=MappingProxyType({"target_requests": 80, "active_seconds": 80, "work_steps": 20}),
+                reserved=MappingProxyType({"target_requests": 0, "active_seconds": 0, "work_steps": 0}),
+                exhausted_dimensions=(),
+                as_of_revision=owner_b.revision,
+            ),
+        }
+    )
+    owner_b.sync_checkpoint_fields()
+    rec_pb, _ = owner_b.apply_command(
+        pc.ControlCommand(
+            command_id="cmd-r2-pause-b",
+            identity=owner_b.identity,
+            expected_revision=owner_b.revision,
+            kind=pc.ControlCommandKind.PAUSE,
+        )
+    )
+    assert isinstance(rec_pb, pc.CommandReceipt)
+    ref_b80 = _ref(owner_b.execution_state)
+    owner_b.close()
+
+    t2_done.set()
+    t1.join(timeout=10)
+    assert not t1.is_alive()
+
+    assert t1_result["owner"] is None
+    assert isinstance(t1_result["receipt"], pc.Rejection)
+    assert t1_result["receipt"].reason_code == "stale_executable_source"
+    assert not (base / "scan_r2_C_stale" / "checkpoint.json").exists()
+    head_after = reconcile_lineage_head(base, "lin-r2")
+    assert head_after.reconciled is True and head_after.head_state is not None
+    assert head_after.head_state.identity.scan_id == "scan_r2_B"
+    assert head_after.head_state.budget_ref.used["target_requests"] == 80
+
+    # Now verify explicit PHASE_RERUN from the verified ancestor B interleaved with
+    # a concurrent head advance inherits locked latest head B2(95), not older evidence.
+    t3_ready = threading.Event()
+    t4_done = threading.Event()
+    t3_result: dict[str, object] = {}
+
+    def t3_hook(stage: str) -> None:
+        if stage == "before_continuation_lock":
+            t3_ready.set()
+            assert t4_done.wait(timeout=10), "barrier timeout waiting for T4"
+
+    def run_t3() -> None:
+        o, r = PhaseRunOwner.open_continuation(
+            output_base=base,
+            source_dir=base / "scan_r2_B",
+            new_scan_dir=base / "scan_r2_D_rerun",
+            target_url=target,
+            checks=["xss"],
+            intent=pc.StartIntent(
+                command_id="cmd-r2-t3-rerun",
+                kind=pc.StartIntentKind.PHASE_RERUN,
+                execution=_spec(start_phase=pc.Phase.DISCOVER, end_phase=pc.Phase.DISCOVER),
+                source=ref_b80,
+                rerun_phase=pc.Phase.DISCOVER,
+                config=MappingProxyType({}),
+            ),
+            fault_hook=t3_hook,
+        )
+        t3_result["owner"] = o
+        t3_result["receipt"] = r
+
+    t3 = threading.Thread(target=run_t3)
+    t3.start()
+    assert t3_ready.wait(timeout=10)
+
+    # T4 advances B -> B2 with budget 95 before T3 acquires the lock.
+    owner_b2, _ = PhaseRunOwner.open_continuation(
+        output_base=base,
+        source_dir=base / "scan_r2_B",
+        new_scan_dir=base / "scan_r2_B2",
+        target_url=target,
+        checks=["xss"],
+        intent=pc.StartIntent(
+            command_id="cmd-r2-t4-resume",
+            kind=pc.StartIntentKind.CHECKPOINT_RESUME,
+            execution=_spec(),
+            source=ref_b80,
+            rerun_phase=None,
+            config=MappingProxyType({}),
+        ),
+    )
+    assert owner_b2 is not None
+    owner_b2.execution_state = owner_b2.execution_state.__class__(
+        **{
+            **{f: getattr(owner_b2.execution_state, f) for f in owner_b2.execution_state.__dataclass_fields__},
+            "budget_ref": pc.BudgetSnapshot(
+                limits=MappingProxyType({"target_requests": 100, "active_seconds": 3600, "work_steps": 100}),
+                used=MappingProxyType({"target_requests": 95, "active_seconds": 95, "work_steps": 25}),
+                reserved=MappingProxyType({"target_requests": 0, "active_seconds": 0, "work_steps": 0}),
+                exhausted_dimensions=(),
+                as_of_revision=owner_b2.revision,
+            ),
+        }
+    )
+    owner_b2.sync_checkpoint_fields()
+    owner_b2.apply_command(
+        pc.ControlCommand(
+            command_id="cmd-r2-pause-b2",
+            identity=owner_b2.identity,
+            expected_revision=owner_b2.revision,
+            kind=pc.ControlCommandKind.PAUSE,
+        )
+    )
+    ref_b2_95 = _ref(owner_b2.execution_state)
+    owner_b2.close()
+
+    t4_done.set()
+    t3.join(timeout=10)
+    assert not t3.is_alive()
+
+    rerun_owner = t3_result["owner"]
+    assert isinstance(rerun_owner, PhaseRunOwner)
+    assert isinstance(t3_result["receipt"], pc.CommandReceipt)
+    assert rerun_owner.execution_state.inherited_head == ref_b2_95
+    assert rerun_owner.execution_state.previous_commit == ref_b2_95
+    assert rerun_owner.execution_state.budget_ref.used["target_requests"] == 95
+    rerun_owner.close()

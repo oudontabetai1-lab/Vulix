@@ -40,8 +40,13 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 try:  # POSIX interprocess file lock
     import fcntl
-except ImportError:  # pragma: no cover - non-POSIX fallback
+except ImportError:  # pragma: no cover - non-POSIX
     fcntl = None  # type: ignore[assignment]
+
+try:  # Windows interprocess file lock
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
 
 from wscan import checkpoint as cp
 from wscan import output_masks
@@ -823,9 +828,58 @@ def _lineage_head_path(output_base: Path, lineage_id: str) -> Path:
     return _lineage_control_dir(output_base) / f"{safe_id}.head.json"
 
 
+def _interprocess_lock_available() -> bool:
+    """Return True iff an OS-level interprocess file lock backend is available."""
+    return fcntl is not None or msvcrt is not None
+
+
+def _os_lock_fd(fd: int, *, nonblocking: bool) -> bool:
+    """Acquire an OS-level exclusive lock on fd; fail closed if no OS backend exists."""
+    if fcntl is not None:
+        op = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
+        try:
+            fcntl.flock(fd, op)
+            return True
+        except OSError as exc:
+            if nonblocking and exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                return False
+            raise
+    if msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        if os.fstat(fd).st_size == 0:
+            os.write(fd, b"\x00")
+            os.lseek(fd, 0, os.SEEK_SET)
+        mode = msvcrt.LK_NBLCK if nonblocking else msvcrt.LK_LOCK
+        try:
+            msvcrt.locking(fd, mode, 1)
+            return True
+        except OSError as exc:
+            if nonblocking and exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                return False
+            raise
+    raise PhaseStorageError("interprocess_lock_unsupported: no OS file lock backend available")
+
+
+def _os_unlock_fd(fd: int) -> None:
+    """Release an OS-level lock on fd."""
+    if fcntl is not None:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        return
+    if msvcrt is not None:
+        with contextlib.suppress(OSError):
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+
 @contextlib.contextmanager
 def _lineage_commit_lock(output_base: Path, lineage_id: str):
-    """Acquire both in-process RLock and POSIX OS-level flock for a lineage."""
+    """Acquire both in-process RLock and OS-level interprocess file lock for a lineage.
+
+    Fails closed with PhaseStorageError if no OS interprocess locking backend is available.
+    """
+    if not _interprocess_lock_available():
+        raise PhaseStorageError("interprocess_lock_unsupported: no OS file lock backend available")
     lock_path = _lineage_lock_path(output_base, lineage_id)
     _ensure_not_symlink(lock_path)
     tlock = _process_lock_for(lock_path)
@@ -835,18 +889,15 @@ def _lineage_commit_lock(output_base: Path, lineage_id: str):
             flags |= os.O_NOFOLLOW
         fd = os.open(lock_path, flags, 0o600)
         try:
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_EX)
+            _os_lock_fd(fd, nonblocking=False)
             yield
         finally:
-            if fcntl is not None:
-                with contextlib.suppress(OSError):
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+            _os_unlock_fd(fd)
             os.close(fd)
 
 
 class _ActiveWriterLease:
-    """Process-scoped OS flock marking an active lineage writer."""
+    """Process-scoped OS interprocess file lock marking an active lineage writer."""
 
     _local_leases_guard = threading.Lock()
     _local_leases: dict[str, int] = {}
@@ -862,6 +913,8 @@ class _ActiveWriterLease:
         return str(self.path.resolve())
 
     def acquire(self) -> bool:
+        if not _interprocess_lock_available():
+            raise PhaseStorageError("interprocess_lock_unsupported: no OS file lock backend available")
         _ensure_not_symlink(self.path)
         with self._local_leases_guard:
             if self._key in self._local_leases:
@@ -871,13 +924,13 @@ class _ActiveWriterLease:
                 flags |= os.O_NOFOLLOW
             fd = os.open(self.path, flags, 0o600)
             try:
-                if fcntl is not None:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
+                locked = _os_lock_fd(fd, nonblocking=True)
+            except Exception:
                 os.close(fd)
-                if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
-                    return False
                 raise
+            if not locked:
+                os.close(fd)
+                return False
             self._fd = fd
             self._local_leases[self._key] = self.owner_epoch
             return True
@@ -890,14 +943,14 @@ class _ActiveWriterLease:
             self._fd = None
             if self._local_leases.get(self._key) == self.owner_epoch:
                 self._local_leases.pop(self._key, None)
-            if fcntl is not None:
-                with contextlib.suppress(OSError):
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+            _os_unlock_fd(fd)
             with contextlib.suppress(OSError):
                 os.close(fd)
 
     @classmethod
     def is_locked_elsewhere(cls, output_base: Path, lineage_id: str, *, allow_epoch: int | None = None) -> bool:
+        if not _interprocess_lock_available():
+            raise PhaseStorageError("interprocess_lock_unsupported: no OS file lock backend available")
         path = _lineage_writer_lock_path(output_base, lineage_id)
         if not path.exists():
             return False
@@ -907,8 +960,6 @@ class _ActiveWriterLease:
             holder = cls._local_leases.get(key)
             if holder is not None:
                 return allow_epoch is None or holder != allow_epoch
-        if fcntl is None:
-            return False
         flags = os.O_RDWR
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
@@ -917,14 +968,10 @@ class _ActiveWriterLease:
         except FileNotFoundError:
             return False
         try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
-                    return True
-                raise
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
+            locked = _os_lock_fd(fd, nonblocking=True)
+            if not locked:
+                return True
+            _os_unlock_fd(fd)
             return False
         finally:
             os.close(fd)
@@ -1221,11 +1268,15 @@ def reconcile_lineage_head(output_base: str | Path, lineage_id: str) -> Reconcil
         if prev is None:
             break
         prev_key = (prev.scan_id, prev.run_id, prev.revision)
-        if prev_key not in seen_anc:
-            ancestors.append(prev)
-            seen_anc.add(prev_key)
         prev_item = by_scan_run.get((prev.scan_id, prev.run_id))
-        walk_state = prev_item[2] if prev_item is not None else None
+        if prev_item is None:
+            # Preserve a canonical pointer to a predecessor whose checkpoint has
+            # already been pruned, but never mark a loaded predecessor visited
+            # before the next iteration validates and records its full snapshot.
+            if prev_key not in seen_anc:
+                ancestors.append(prev)
+            break
+        walk_state = prev_item[2]
 
     return ReconciledLineageHead(
         lineage_id=safe_lineage,
@@ -1704,6 +1755,128 @@ class PhaseRunOwner:
                 raise
 
     @classmethod
+    def _evaluate_source_ingress_locked(
+        cls,
+        *,
+        base: Path,
+        sdir: Path,
+        lineage_id: str,
+        validated: pc.StartIntent,
+        target_url: str,
+        checks: Sequence[str],
+        adapter_supported: bool = True,
+        scope_current: bool = True,
+        policy_current: bool = True,
+        auth_valid: bool = True,
+        auth_required: bool = False,
+        allow_waiting_for_auth_revalidation: bool = False,
+        candidate_estimated_cost: Mapping[str, int | float] | None = None,
+        candidate_auto_replay_work_ids: Iterable[str] = (),
+        active_writer_conflict_override: bool | None = None,
+    ) -> tuple[
+        pc.SourceEligibilityResult | pc.Rejection,
+        ReconciledLineageHead | None,
+        cp.CheckpointState | None,
+        pc.ExecutionState | None,
+    ]:
+        """Evaluate source eligibility strictly under an already-held lineage commit lock."""
+        src_cp, src_exec, src_raw, err = _load_checkpoint_execution(sdir)
+        if err is not None or src_cp is None:
+            return (
+                pc.Rejection(
+                    reason_code="artifact_missing" if err == "checkpoint_missing" else "artifact_corrupt",
+                    message=f"source checkpoint unavailable: {err}",
+                ),
+                None,
+                src_cp,
+                None,
+            )
+        if src_exec is None or src_raw is None:
+            return (
+                pc.Rejection(
+                    reason_code="unsupported_execution_contract",
+                    message="source checkpoint does not carry canonical phase execution state",
+                ),
+                None,
+                src_cp,
+                None,
+            )
+        if src_exec.identity.lineage_id != lineage_id:
+            return (
+                pc.Rejection(
+                    reason_code="identity_mismatch",
+                    message="source lineage_id changed before lock acquisition",
+                ),
+                None,
+                src_cp,
+                src_exec,
+            )
+
+        reconciled = reconcile_lineage_head(base, lineage_id)
+        active_conflict = (
+            bool(active_writer_conflict_override)
+            if active_writer_conflict_override is not None
+            else _ActiveWriterLease.is_locked_elsewhere(base, lineage_id)
+        )
+        src_completed, src_sent_unknown = _work_ids_by_state(src_exec)
+        compatible = src_cp.is_compatible_with(target_url, list(checks))
+
+        # Derive effective status from canonical execution state (never weaken terminal done).
+        src_status = src_exec.status
+        evidence_facts = pc.SourceEvidenceFacts(
+            source=_state_source_ref(src_exec),
+            lineage_id=lineage_id,
+            status=src_status,
+            adapter_supported=adapter_supported,
+            schema_compatible=True,
+            source_readable=True,
+            target_and_checks_compatible=compatible,
+            scope_current=scope_current,
+            policy_current=policy_current,
+            auth_valid=auth_valid,
+            auth_required=auth_required,
+            allow_waiting_for_auth_revalidation=allow_waiting_for_auth_revalidation,
+            artifact_refs=src_exec.artifact_refs,
+            required_artifact_kinds=(),
+            evidence_budget=src_exec.budget_ref,
+            evidence_completed_work_ids=src_completed,
+            evidence_sent_or_unknown_work_ids=src_sent_unknown,
+            history_provenance=src_exec.phase_history_provenance,
+            snapshot_digest=_compute_state_digest(src_raw),
+        )
+
+        head_state = reconciled.head_state
+        head_completed, head_sent_unknown = (
+            _work_ids_by_state(head_state)
+            if head_state is not None
+            else (frozenset(), frozenset())
+        )
+        latest_head_facts = pc.LineageHeadFacts(
+            lineage_id=lineage_id,
+            reconciled=reconciled.reconciled,
+            latest_head=_state_source_ref(head_state) if head_state is not None else None,
+            latest_head_status=head_state.status if head_state is not None else None,
+            latest_head_digest=(reconciled.pointer or {}).get("digest"),
+            unreconciled_reason=reconciled.unreconciled_reason,
+            conflicting_heads=reconciled.conflicting_heads,
+            active_writer_conflict=active_conflict,
+            ancestor_chain=reconciled.ancestor_chain,
+            head_budget=head_state.budget_ref if head_state is not None else None,
+            candidate_estimated_cost=MappingProxyType(dict(candidate_estimated_cost or {})),
+            head_completed_work_ids=head_completed,
+            head_sent_or_unknown_work_ids=head_sent_unknown,
+            candidate_auto_replay_work_ids=frozenset(str(x) for x in candidate_auto_replay_work_ids),
+            head_history_provenance=(
+                head_state.phase_history_provenance
+                if head_state is not None
+                else pc.HistoryProvenance.CANONICAL
+            ),
+            existing_receipts=reconciled.receipt_index,
+        )
+        result = pc.evaluate_source_eligibility(validated, evidence_facts, latest_head_facts)
+        return result, reconciled, src_cp, src_exec
+
+    @classmethod
     def evaluate_source_ingress(
         cls,
         *,
@@ -1769,69 +1942,23 @@ class PhaseRunOwner:
 
         lineage_id = src_exec.identity.lineage_id
         with _lineage_commit_lock(base, lineage_id):
-            reconciled = reconcile_lineage_head(base, lineage_id)
-            active_conflict = (
-                bool(active_writer_conflict_override)
-                if active_writer_conflict_override is not None
-                else _ActiveWriterLease.is_locked_elsewhere(base, lineage_id)
-            )
-            src_completed, src_sent_unknown = _work_ids_by_state(src_exec)
-            compatible = src_cp.is_compatible_with(target_url, list(checks))
-
-            # Derive effective status from canonical execution state (never weaken terminal done).
-            src_status = src_exec.status
-            evidence_facts = pc.SourceEvidenceFacts(
-                source=_state_source_ref(src_exec),
+            return cls._evaluate_source_ingress_locked(
+                base=base,
+                sdir=sdir,
                 lineage_id=lineage_id,
-                status=src_status,
+                validated=validated,
+                target_url=target_url,
+                checks=checks,
                 adapter_supported=adapter_supported,
-                schema_compatible=True,
-                source_readable=True,
-                target_and_checks_compatible=compatible,
                 scope_current=scope_current,
                 policy_current=policy_current,
                 auth_valid=auth_valid,
                 auth_required=auth_required,
                 allow_waiting_for_auth_revalidation=allow_waiting_for_auth_revalidation,
-                artifact_refs=src_exec.artifact_refs,
-                required_artifact_kinds=(),
-                evidence_budget=src_exec.budget_ref,
-                evidence_completed_work_ids=src_completed,
-                evidence_sent_or_unknown_work_ids=src_sent_unknown,
-                history_provenance=src_exec.phase_history_provenance,
-                snapshot_digest=_compute_state_digest(src_raw),
+                candidate_estimated_cost=candidate_estimated_cost,
+                candidate_auto_replay_work_ids=candidate_auto_replay_work_ids,
+                active_writer_conflict_override=active_writer_conflict_override,
             )
-
-            head_state = reconciled.head_state
-            head_completed, head_sent_unknown = (
-                _work_ids_by_state(head_state)
-                if head_state is not None
-                else (frozenset(), frozenset())
-            )
-            latest_head_facts = pc.LineageHeadFacts(
-                lineage_id=lineage_id,
-                reconciled=reconciled.reconciled,
-                latest_head=_state_source_ref(head_state) if head_state is not None else None,
-                latest_head_status=head_state.status if head_state is not None else None,
-                latest_head_digest=(reconciled.pointer or {}).get("digest"),
-                unreconciled_reason=reconciled.unreconciled_reason,
-                conflicting_heads=reconciled.conflicting_heads,
-                active_writer_conflict=active_conflict,
-                ancestor_chain=reconciled.ancestor_chain,
-                head_budget=head_state.budget_ref if head_state is not None else None,
-                candidate_estimated_cost=MappingProxyType(dict(candidate_estimated_cost or {})),
-                head_completed_work_ids=head_completed,
-                head_sent_or_unknown_work_ids=head_sent_unknown,
-                candidate_auto_replay_work_ids=frozenset(str(x) for x in candidate_auto_replay_work_ids),
-                head_history_provenance=(
-                    head_state.phase_history_provenance
-                    if head_state is not None
-                    else pc.HistoryProvenance.CANONICAL
-                ),
-                existing_receipts=reconciled.receipt_index,
-            )
-            result = pc.evaluate_source_eligibility(validated, evidence_facts, latest_head_facts)
-            return result, reconciled, src_cp, src_exec
 
     @classmethod
     def open_continuation(
@@ -1861,64 +1988,79 @@ class PhaseRunOwner:
         controller: Any = None,
         acquire_writer_lease: bool = True,
     ) -> tuple["PhaseRunOwner | None", pc.CommandReceipt | pc.Rejection]:
-        """Atomically create a continuation (checkpoint_resume or phase_rerun) from a committed source."""
+        """Atomically create a continuation (checkpoint_resume or phase_rerun) from a committed source.
+
+        All source eligibility, lineage head reconciliation, duplicate receipt checks, and
+        inherited state derivation (budget, work refs, artifacts, frozen test_values) are
+        evaluated strictly inside the exclusive lineage commit lock.
+        """
         validated = pc.validate_start_intent(intent, capabilities=capabilities)
         if isinstance(validated, pc.Rejection):
             return None, validated
+        if validated.kind == pc.StartIntentKind.START:
+            return None, pc.Rejection(
+                reason_code="invalid_start_intent",
+                message="open_continuation requires checkpoint_resume or phase_rerun",
+            )
 
         base = Path(output_base)
         sdir = Path(source_dir)
         dest_dir = Path(new_scan_dir)
 
-        elig, reconciled, src_cp, src_exec = cls.evaluate_source_ingress(
-            output_base=base,
-            source_dir=sdir,
-            intent=validated,
-            target_url=target_url,
-            checks=checks,
-            adapter_supported=adapter_supported,
-            scope_current=scope_current,
-            policy_current=policy_current,
-            auth_valid=auth_valid,
-            auth_required=auth_required,
-            allow_waiting_for_auth_revalidation=allow_waiting_for_auth_revalidation,
-            candidate_estimated_cost=candidate_estimated_cost,
-            candidate_auto_replay_work_ids=candidate_auto_replay_work_ids,
-            active_writer_conflict_override=active_writer_conflict_override,
-            capabilities=capabilities,
-        )
-        if isinstance(elig, pc.Rejection):
-            return None, elig
-        if elig.is_duplicate_replay and elig.duplicate_receipt is not None:
-            return None, elig.duplicate_receipt
-        if reconciled is None or reconciled.head_state is None or reconciled.head_checkpoint is None or src_exec is None:
+        # Preliminary read only discovers lineage_id for lock acquisition; no eligibility
+        # or inherited state from this read is trusted after the lock is acquired.
+        pre_cp, pre_exec, pre_raw, pre_err = _load_checkpoint_execution(sdir)
+        if pre_err is not None or pre_cp is None:
             return None, pc.Rejection(
-                reason_code="lineage_head_unreconciled",
-                message="cannot continue without reconciled lineage head",
+                reason_code="artifact_missing" if pre_err == "checkpoint_missing" else "artifact_corrupt",
+                message=f"source checkpoint unavailable: {pre_err}",
             )
+        if pre_exec is None or pre_raw is None:
+            return None, pc.Rejection(
+                reason_code="unsupported_execution_contract",
+                message="source checkpoint does not carry canonical phase execution state",
+            )
+        lineage_id = pre_exec.identity.lineage_id
 
-        lineage_id = src_exec.identity.lineage_id
+        if fault_hook is not None:
+            fault_hook("before_continuation_lock")
+
         with _lineage_commit_lock(base, lineage_id):
-            # Re-verify under exclusive lock so concurrent mutations cannot race.
-            reconciled = reconcile_lineage_head(base, lineage_id)
-            if not reconciled.reconciled or reconciled.head_state is None or reconciled.head_checkpoint is None:
+            elig, reconciled, src_cp, src_exec = cls._evaluate_source_ingress_locked(
+                base=base,
+                sdir=sdir,
+                lineage_id=lineage_id,
+                validated=validated,
+                target_url=target_url,
+                checks=checks,
+                adapter_supported=adapter_supported,
+                scope_current=scope_current,
+                policy_current=policy_current,
+                auth_valid=auth_valid,
+                auth_required=auth_required,
+                allow_waiting_for_auth_revalidation=allow_waiting_for_auth_revalidation,
+                candidate_estimated_cost=candidate_estimated_cost,
+                candidate_auto_replay_work_ids=candidate_auto_replay_work_ids,
+                active_writer_conflict_override=active_writer_conflict_override,
+            )
+            if isinstance(elig, pc.Rejection):
+                return None, elig
+            if elig.is_duplicate_replay and elig.duplicate_receipt is not None:
+                return None, elig.duplicate_receipt
+            if (
+                reconciled is None
+                or not reconciled.reconciled
+                or reconciled.head_state is None
+                or reconciled.head_checkpoint is None
+                or src_exec is None
+            ):
                 return None, pc.Rejection(
                     reason_code="lineage_head_unreconciled",
-                    message=reconciled.unreconciled_reason or "lineage head unreconciled",
+                    message=(reconciled.unreconciled_reason if reconciled else None) or "cannot continue without reconciled lineage head",
                 )
             head_state = reconciled.head_state
             head_cp = reconciled.head_checkpoint
-
-            # Re-check duplicate receipt under lock.
-            existing = reconciled.receipt_index.get(validated.command_id)
             fp = pc.command_fingerprint(validated)
-            if existing is not None:
-                if existing.request_fingerprint == fp:
-                    return None, existing
-                return None, pc.Rejection(
-                    reason_code="command_id_conflict",
-                    message="command_id already recorded with a different semantic body",
-                )
 
             next_epoch = head_state.identity.owner_epoch + 1
             lease: _ActiveWriterLease | None = None
@@ -2209,6 +2351,27 @@ class PhaseRunOwner:
         )
         return replace(state, work_refs=new_work_refs, coverage=new_cov)
 
+    def _check_durable_head_owner_current(self) -> tuple[bool, str]:
+        """Verify this owner is still the current durable lineage head (scan_id, run_id, owner_epoch)."""
+        head_path = _lineage_head_path(self.output_base, self.lineage_id)
+        if not head_path.is_file():
+            return False, "lineage_head_unreconciled"
+        try:
+            _ensure_not_symlink(head_path)
+            raw_ptr = json.loads(head_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, PhaseStorageError):
+            return False, "lineage_head_unreconciled"
+        if not isinstance(raw_ptr, dict) or raw_ptr.get("schema_version") != HEAD_POINTER_SCHEMA_VERSION:
+            return False, "lineage_head_unreconciled"
+        if (
+            raw_ptr.get("lineage_id") != self.lineage_id
+            or raw_ptr.get("scan_id") != self.identity.scan_id
+            or raw_ptr.get("run_id") != self.identity.run_id
+            or raw_ptr.get("owner_epoch") != self.owner_epoch
+        ):
+            return False, "identity_mismatch"
+        return True, ""
+
     def admit_action(
         self,
         work_ref: pc.WorkRef,
@@ -2216,10 +2379,10 @@ class PhaseRunOwner:
         guard_facts: pc.GuardFacts | None = None,
         persist_intent: bool = True,
     ) -> pc.ActionDecision:
-        """Evaluate action admission against phase_contract and persist send-intent before transport.
+        """Evaluate action admission against phase_contract, durable head owner, and persist send-intent before transport.
 
-        If pre-send persistence fails, closes admission fail-closed and returns allowed=False
-        so the transport layer sends 0 requests.
+        If pre-send persistence fails or this owner is stale relative to the durable lineage head,
+        closes admission fail-closed and returns allowed=False so the transport layer sends 0 requests.
         """
         with self._dispatch_lock:
             if self._persistence_failed:
@@ -2230,6 +2393,15 @@ class PhaseRunOwner:
                     reason_code="unknown_outcome_blocks_auto_replay",
                     details={"logical_id": work_ref.logical_id},
                 )
+            head_ok, head_reason = self._check_durable_head_owner_current()
+            if not head_ok:
+                self.execution_state = replace(
+                    self.execution_state,
+                    admission_closed=True,
+                    reason_code=head_reason,
+                )
+                self._sync_controller_fence()
+                return pc.ActionDecision(allowed=False, reason_code=head_reason)
             facts = self._default_guard_facts(guard_facts)
             decision = pc.evaluate_action(self.execution_state, work_ref, facts)
             if not decision.allowed:
@@ -2240,6 +2412,15 @@ class PhaseRunOwner:
 
             running_ref = replace(work_ref, state=pc.WorkState.RUNNING, reason_code="send_intent_recorded")
             with _lineage_commit_lock(self.output_base, self.lineage_id):
+                locked_ok, locked_reason = self._check_durable_head_owner_current()
+                if not locked_ok:
+                    self.execution_state = replace(
+                        self.execution_state,
+                        admission_closed=True,
+                        reason_code=locked_reason,
+                    )
+                    self._sync_controller_fence()
+                    return pc.ActionDecision(allowed=False, reason_code=locked_reason)
                 try:
                     self._fire_fault("before_send_persist")
                     next_state = self._upsert_work_ref(self.execution_state, running_ref)
@@ -2261,6 +2442,62 @@ class PhaseRunOwner:
 
             self._in_flight_actions[work_ref.logical_id] = running_ref
             return pc.ActionDecision(allowed=True)
+
+    def admit_cdp_fetch_request(
+        self,
+        request_id: str,
+        request_url: str,
+        *,
+        method: str = "GET",
+    ) -> tuple[pc.ActionDecision, str]:
+        """Atomically recheck fence/owner and register a bounded in-flight CDP Fetch continuation.
+
+        Must be called immediately before Fetch.continueRequest (with no intervening await)
+        and paired with release_cdp_fetch_request in a finally block.
+        """
+        with self._dispatch_lock:
+            if self._persistence_failed or self.fence_active():
+                return pc.ActionDecision(allowed=False, reason_code="phase_fence_active"), ""
+            head_ok, head_reason = self._check_durable_head_owner_current()
+            if not head_ok:
+                self.execution_state = replace(
+                    self.execution_state,
+                    admission_closed=True,
+                    reason_code=head_reason,
+                )
+                self._sync_controller_fence()
+                return pc.ActionDecision(allowed=False, reason_code=head_reason), ""
+            sec = (
+                pc.SideEffectClass.OBSERVATION_ONLY
+                if str(method or "GET").upper() in ("GET", "HEAD", "OPTIONS")
+                else pc.SideEffectClass.NON_DESTRUCTIVE
+            )
+            lid_seed = f"cdp:{request_id}:{request_url}:{uuid.uuid4().hex[:8]}"
+            logical_id = f"cdp-{hashlib.sha256(lid_seed.encode('utf-8')).hexdigest()[:16]}"
+            work_ref = self.make_work_ref(logical_id, actor=pc.Actor.AGENT, strategy_id="agent-cdp-fetch")
+            facts = pc.GuardFacts(
+                current_owner_epoch=self.owner_epoch,
+                now_utc=time.time(),
+                now_monotonic=time.monotonic(),
+                in_flight_actions=len(self._in_flight_actions),
+                action_in_scope=True,
+                side_effect_class=sec,
+                requires_llm_generated_payload=False,
+                local_save_succeeded=not self._persistence_failed,
+            )
+            decision = pc.evaluate_action(self.execution_state, work_ref, facts)
+            if not decision.allowed:
+                return decision, ""
+            running_ref = replace(work_ref, state=pc.WorkState.RUNNING, reason_code="cdp_fetch_in_flight")
+            self._in_flight_actions[logical_id] = running_ref
+            return pc.ActionDecision(allowed=True), logical_id
+
+    def release_cdp_fetch_request(self, logical_id: str, *, completed: bool = True) -> None:
+        """Release a bounded in-flight CDP Fetch continuation registered by admit_cdp_fetch_request."""
+        if not logical_id:
+            return
+        with self._dispatch_lock:
+            self._in_flight_actions.pop(logical_id, None)
 
     def settle_action(
         self,

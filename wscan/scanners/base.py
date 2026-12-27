@@ -1537,6 +1537,12 @@ class BaseScanner(ABC):
         from wscan.state_profile import may_submit
         if not may_submit(getattr(self.engine, "state_profile", "unrestricted"), method="GET", action=url):
             return body, headers, False
+        self._check_phase_action_fence(
+            action_label="token_refresh_get",
+            url=str(url or ""),
+            side_effect_class="observation_only",
+            persist_intent=False,
+        )
         page = await client.get(url, follow_redirects=False)
         if page.is_redirect or page.status_code >= 400:
             return body, headers, False
@@ -1933,6 +1939,12 @@ class BaseScanner(ABC):
         sending_probe = False
         try:
             async with httpx.AsyncClient(**client_kwargs) as client:
+                self._check_phase_action_fence(
+                    action_label="token_form_prefetch_get",
+                    url=str(target_url or ""),
+                    side_effect_class="observation_only",
+                    persist_intent=False,
+                )
                 get_resp = await client.get(target_url, follow_redirects=False)
                 if get_resp.is_redirect or get_resp.status_code >= 400:
                     self._record_scan_note(f"token_lifecycle:refresh_unavailable:{self.CHECK_TYPE}")
@@ -1961,12 +1973,28 @@ class BaseScanner(ABC):
                 fields.update(token_fields)
 
                 # 送信実行 (初回試行)
+                _form_sec = "observation_only" if method == "GET" else "non_destructive"
+                _form_owner, _form_lid = self._check_phase_action_fence(
+                    action_label=f"token_form_submit:{method}",
+                    url=str(action or ""),
+                    side_effect_class=_form_sec,
+                    persist_intent=True,
+                )
                 req_time = time.time()
                 sending_probe = True
-                if method == "GET":
-                    resp = await client.get(action, params=fields)
-                else:
-                    resp = await client.post(action, data=fields)
+                try:
+                    if method == "GET":
+                        resp = await client.get(action, params=fields)
+                    else:
+                        resp = await client.post(action, data=fields)
+                except BaseException:
+                    if _form_owner is not None:
+                        from wscan import phase_contract as pc
+                        _form_owner.settle_action(_form_lid, outcome=pc.WorkState.UNKNOWN, reason_code="form_submit_interrupted")
+                    raise
+                if _form_owner is not None:
+                    from wscan import phase_contract as pc
+                    _form_owner.settle_action(_form_lid, outcome=pc.WorkState.COMPLETE, reason_code="response_observed")
                 resp_time = time.time()
                 self._record_probe_status(resp)
 
@@ -2013,6 +2041,12 @@ class BaseScanner(ABC):
                         refresh_strategy=RefreshStrategy(strategy=RefreshKind.PAGE_RELOAD),
                     )
                     if retry_dec.should_retry:
+                        self._check_phase_action_fence(
+                            action_label="token_form_retry_get",
+                            url=str(target_url or ""),
+                            side_effect_class="observation_only",
+                            persist_intent=False,
+                        )
                         try:
                             # 1度だけ再取得し、既知のトークン名の値だけ採用する。
                             get_resp2 = await client.get(target_url, follow_redirects=False)
@@ -2043,11 +2077,26 @@ class BaseScanner(ABC):
                                 else:
                                     fields2 = dict(fields)
                                     fields2.update({k: fresh[k] for k in token_fields})
+                                _retry_owner, _retry_lid = self._check_phase_action_fence(
+                                    action_label=f"token_form_retry_submit:{method}",
+                                    url=str(action or ""),
+                                    side_effect_class=_form_sec,
+                                    persist_intent=True,
+                                )
                                 req_time = time.time()
-                                if method == "GET":
-                                    resp = await client.get(action, params=fields2)
-                                else:
-                                    resp = await client.post(action, data=fields2)
+                                try:
+                                    if method == "GET":
+                                        resp = await client.get(action, params=fields2)
+                                    else:
+                                        resp = await client.post(action, data=fields2)
+                                except BaseException:
+                                    if _retry_owner is not None:
+                                        from wscan import phase_contract as pc
+                                        _retry_owner.settle_action(_retry_lid, outcome=pc.WorkState.UNKNOWN, reason_code="form_retry_interrupted")
+                                    raise
+                                if _retry_owner is not None:
+                                    from wscan import phase_contract as pc
+                                    _retry_owner.settle_action(_retry_lid, outcome=pc.WorkState.COMPLETE, reason_code="response_observed")
                                 resp_time = time.time()
                                 self._record_probe_status(resp)
                     else:
@@ -3060,6 +3109,13 @@ class BaseScanner(ABC):
             new_query = urlencode({k: v[0] for k, v in params.items()})
             probe_url = urlunparse(parsed._replace(query=new_query))
 
+            api_owner, api_lid = self._check_phase_action_fence(
+                action_label="api_get",
+                url=probe_url,
+                side_effect_class="non_destructive",
+                persist_intent=True,
+            )
+
             headers = self.auth_headers_for_url(probe_url)
             kwargs = {
                 "timeout": getattr(self.engine, "timeout", 15),
@@ -3071,10 +3127,34 @@ class BaseScanner(ABC):
             elif getattr(self.engine, "proxy", ""):
                 kwargs["proxy"] = self.engine.proxy
 
+            # Enforce active phase/controller fence on every wire hop (initial + redirects).
+            async def _check_api_get_hop_fence(req) -> None:
+                self._check_phase_action_fence(
+                    action_label="api_get_hop",
+                    url=str(getattr(req, "url", probe_url)),
+                    side_effect_class="non_destructive",
+                    persist_intent=False,
+                )
+
+            existing_hooks = dict(kwargs.get("event_hooks") or {})
+            req_hooks = list(existing_hooks.get("request") or ())
+            req_hooks.insert(0, _check_api_get_hop_fence)
+            existing_hooks["request"] = req_hooks
+            kwargs["event_hooks"] = existing_hooks
+
             request_timestamp = time.time()
-            async with httpx.AsyncClient(**kwargs) as client:
-                response = await client.request("GET", probe_url, headers=headers)
-                self._record_probe_status(response)
+            try:
+                async with httpx.AsyncClient(**kwargs) as client:
+                    response = await client.request("GET", probe_url, headers=headers)
+                    self._record_probe_status(response)
+            except BaseException:
+                if api_owner is not None:
+                    from wscan import phase_contract as pc
+                    api_owner.settle_action(api_lid, outcome=pc.WorkState.UNKNOWN, reason_code="api_get_interrupted")
+                raise
+            if api_owner is not None:
+                from wscan import phase_contract as pc
+                api_owner.settle_action(api_lid, outcome=pc.WorkState.COMPLETE, reason_code="response_observed")
             response_timestamp = time.time()
 
             safe_headers = _mask_credential_headers(headers)

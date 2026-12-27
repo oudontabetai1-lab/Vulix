@@ -2150,14 +2150,54 @@ class AgentBrowserScanner:
                         )
                         params["headers"] = headers
 
-                    await asyncio.wait_for(
-                        fetch_commands.continueRequest(
-                            params=params,
-                            session_id=continue_session_id,
-                        ),
-                        timeout=3.0,
-                    )
-                    continued = True
+                    # Final synchronous recheck & atomic in-flight admission right before
+                    # Fetch.continueRequest (no intervening await) so a pause/stop/cancel
+                    # installed after event receipt but before this scheduled task runs
+                    # fails the request cleanly instead of releasing it to the target.
+                    if not self._accept_request_events:
+                        await _fail_paused_request(event, continue_session_id)
+                        continued = True
+                        return
+                    phase_owner = getattr(self, "phase_owner", None)
+                    cdp_lid = ""
+                    if phase_owner is not None and callable(getattr(phase_owner, "admit_cdp_fetch_request", None)):
+                        p_dec, cdp_lid = phase_owner.admit_cdp_fetch_request(
+                            str(request_id),
+                            request_url,
+                            method=str(request.get("method") or "GET"),
+                        )
+                        if not p_dec.allowed:
+                            await self._record_network_guard_error(
+                                p_dec.reason_code or "phase_fence_active",
+                                request_url,
+                            )
+                            continued = True
+                            try:
+                                await asyncio.wait_for(
+                                    fetch_commands.failRequest(
+                                        params={"requestId": request_id, "errorReason": "BlockedByClient"},
+                                        session_id=continue_session_id,
+                                    ),
+                                    timeout=3.0,
+                                )
+                            except Exception:
+                                await self._record_network_guard_error(
+                                    "phase_fence_fail_request_failed", request_url
+                                )
+                            return
+
+                    try:
+                        await asyncio.wait_for(
+                            fetch_commands.continueRequest(
+                                params=params,
+                                session_id=continue_session_id,
+                            ),
+                            timeout=3.0,
+                        )
+                        continued = True
+                    finally:
+                        if cdp_lid and phase_owner is not None and callable(getattr(phase_owner, "release_cdp_fetch_request", None)):
+                            phase_owner.release_cdp_fetch_request(cdp_lid, completed=continued)
                 except Exception:
                     # 判定や continueRequest の例外では理由を記録し、同じ request を fail にする。
                     if request_id and not continued:
