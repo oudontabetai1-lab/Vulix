@@ -182,12 +182,32 @@
   const resultData = (result, key) => result && result.ok && result.data && Array.isArray(result.data[key]) ? result.data[key] : null;
   function createSummaryReader(api) {
     return {
-      async scans() {
-        const endpoint = (global.VulixWorkspace && typeof global.VulixWorkspace.scansEndpoint === 'function')
+      async scans(options) {
+        const base = (global.VulixWorkspace && typeof global.VulixWorkspace.scansEndpoint === 'function')
           ? global.VulixWorkspace.scansEndpoint()
           : '/api/v1/scans';
+        let endpoint = base;
+        if (options && typeof options === 'object') {
+          const params = [];
+          if (options.offset !== undefined && options.offset !== null) {
+            params.push(`offset=${encodeURIComponent(String(options.offset))}`);
+          }
+          if (options.limit !== undefined && options.limit !== null) {
+            params.push(`limit=${encodeURIComponent(String(options.limit))}`);
+          }
+          if (params.length) {
+            endpoint += (base.includes('?') ? '&' : '?') + params.join('&');
+          }
+        }
         const result = await api.get(endpoint);
-        return resultData(result, 'scans') === null ? null : { scans: result.data.scans, storage: result.data.storage || null };
+        if (resultData(result, 'scans') === null) return null;
+        const d = result.data;
+        const scans = d.scans;
+        const total = typeof d.total === 'number' && Number.isFinite(d.total) && d.total >= 0 ? d.total : scans.length;
+        const offset = typeof d.offset === 'number' && Number.isFinite(d.offset) && d.offset >= 0 ? d.offset : 0;
+        const limit = typeof d.limit === 'number' && Number.isFinite(d.limit) && d.limit > 0 ? d.limit : scans.length;
+        const hasMore = typeof d.has_more === 'boolean' ? d.has_more : (offset + scans.length < total);
+        return { scans, storage: d.storage || null, total, offset, limit, has_more: hasMore };
       },
       async audit() { const result = await api.get('/api/v1/audit'); return resultData(result, 'audit'); },
       async status() { const result = await api.get('/api/v1/scan/status'); return result && result.ok && result.data ? result.data : null; },

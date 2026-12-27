@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -693,7 +694,7 @@ def test_refresh_errors_redaction_focus_settings_guards_and_logout_redirect(ui_h
 
         page.route("**/api/auth-status", lambda r: _json_route(r, {"auth_enabled": True}))
         page.route("**/api/v1/scan/status", lambda r: _json_route(r, {"status": "idle"}))
-        page.route("**/api/v1/scans", lambda r: _json_route(r, {"error": "list down"}, status=500) if state["scans_get_500"] else _json_route(r, {"scans": list(scans), "storage": dict(storage)}))
+        page.route(re.compile(r"/api/v1/scans(?:\?|$)"), lambda r: _json_route(r, {"error": "list down"}, status=500) if state["scans_get_500"] else _json_route(r, {"scans": list(scans), "storage": dict(storage)}))
         page.route("**/api/v1/scans/*/diff", lambda r: _json_route(r, {"scan_id": "scan1", "previous_id": "scan0", "new": [], "fixed": [], "persistent": []}))
 
         def handle_del(route):
