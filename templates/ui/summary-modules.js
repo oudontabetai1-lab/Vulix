@@ -825,8 +825,13 @@
           prevBtn.disabled = loadingPage || allScans === null || displayedOffset <= 0;
           nextBtn.disabled = loadingPage || allScans === null || !hasMore;
         };
+        const shouldRestorePaginationFocus = (triggerEl) => {
+          if (typeof document === 'undefined' || !('activeElement' in document)) return true;
+          const active = document.activeElement;
+          return !active || active === document.body || active === document.documentElement || active === triggerEl;
+        };
         const restorePaginationFocus = (focusOpts) => {
-          if (!focusOpts) return;
+          if (!focusOpts || !shouldRestorePaginationFocus(focusOpts.triggerEl)) return;
           const candidates = [focusOpts.triggerEl, focusOpts.oppositeEl, pageInfo, search];
           for (const target of candidates) {
             if (target && !target.disabled && typeof target.focus === 'function') {

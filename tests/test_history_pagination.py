@@ -221,7 +221,17 @@ def test_history_ui_pagination_next_prev_empty_filter_delete_and_assessment_rese
       addEventListener(name, fn) { (this.events[name] ||= []).push(fn); }
       setAttribute(k, v) { this.attributes[k] = String(v); }
       removeAttribute(k) { delete this.attributes[k]; }
-      focus() { global.__focused = this; }
+      set disabled(v) {
+        this._disabled = Boolean(v);
+        if (this._disabled && global.document && global.document.activeElement === this) {
+          global.document.activeElement = global.document.body;
+        }
+      }
+      get disabled() { return Boolean(this._disabled); }
+      focus() {
+        global.__focused = this;
+        if (global.document) global.document.activeElement = this;
+      }
       set textContent(value) { this._text = String(value); this.children = []; }
       get textContent() { return this._text || this.children.map(x => x.textContent).join(''); }
       set className(value) { this._className = value; }
@@ -234,7 +244,15 @@ def test_history_ui_pagination_next_prev_empty_filter_delete_and_assessment_rese
     const byTestId = (root, id) => findAll(root, n => n.attributes && n.attributes['data-testid'] === id)[0];
     const fire = async (el, evt) => { for (const fn of (el.events[evt] || [])) await fn({ target: el }); };
 
-    global.document = { createElement: tag => new Element(tag), addEventListener() {}, removeEventListener() {} };
+    const bodyEl = new Element('body');
+    global.document = {
+      body: bodyEl,
+      documentElement: new Element('html'),
+      activeElement: bodyEl,
+      createElement: tag => new Element(tag),
+      addEventListener() {},
+      removeEventListener() {},
+    };
     global.window = global;
     globalThis.confirm = () => true;
     vm.runInThisContext(fs.readFileSync('templates/ui/summary-reader.js', 'utf8'));
@@ -262,9 +280,15 @@ def test_history_ui_pagination_next_prev_empty_filter_delete_and_assessment_rese
     });
     const requests = [];
     let failNextGet = false;
+    let holdNextGet = null;
     const api = {
       get: async path => {
         requests.push(['GET', path]);
+        if (holdNextGet) {
+          const gate = holdNextGet;
+          holdNextGet = null;
+          await gate.promise;
+        }
         if (failNextGet) { failNextGet = false; return { ok: false, status: 500, data: { error: 'down' } }; }
         if (path.startsWith('/api/v1/scans')) {
           const u = new URL('http://local' + path);
@@ -373,10 +397,32 @@ def test_history_ui_pagination_next_prev_empty_filter_delete_and_assessment_rese
       prevBtn.focus();
       await fire(prevBtn, 'click');
       const backToP1Focus = global.__focused && global.__focused.attributes && global.__focused.attributes['data-testid'];
+
+      // 4c. User moves focus into search during slow pending Next (success) -> focus must stay in search
+      const flush = () => new Promise(r => setImmediate(r));
+      let releaseSuccess;
+      holdNextGet = { promise: new Promise(r => { releaseSuccess = r; }) };
+      nextBtn.focus();
       await fire(nextBtn, 'click');
+      searchInput.focus();
+      releaseSuccess();
+      await flush();
+      const focusAfterSlowSuccess = global.document.activeElement === searchInput ? 'search' : (global.document.activeElement.attributes['data-testid'] || global.document.activeElement.tagName);
+
+      // 4d. User moves focus into search during slow pending Prev (500 error) -> focus must stay in search
+      let releaseError;
+      holdNextGet = { promise: new Promise(r => { releaseError = r; }) };
+      failNextGet = true;
+      prevBtn.focus();
+      await fire(prevBtn, 'click');
+      searchInput.focus();
+      releaseError();
+      await flush();
+      const focusAfterSlowError = global.document.activeElement === searchInput ? 'search' : (global.document.activeElement.attributes['data-testid'] || global.document.activeElement.tagName);
 
       // 5. Delete last item on page 2 -> auto-clamps back to page 1 (25 items) and focuses historyStatus
       const delBtn = findAll(surface, n => n.tagName === 'button' && n.attributes['data-scan-delete'] === 'scan_001')[0];
+      delBtn.focus();
       await fire(delBtn, 'click');
       const afterDeleteClamp = {
         rows: rows().length,
@@ -402,7 +448,7 @@ def test_history_ui_pagination_next_prev_empty_filter_delete_and_assessment_rese
       };
 
       console.log(JSON.stringify({
-        portalGets, layoutContract, p1State, filteredState, failedNextState, p2State, backToP1Focus, afterDeleteClamp, lastScanGet, emptyState,
+        portalGets, layoutContract, p1State, filteredState, failedNextState, p2State, backToP1Focus, focusAfterSlowSuccess, focusAfterSlowError, afterDeleteClamp, lastScanGet, emptyState,
       }));
     })().catch(e => { console.error(e); process.exitCode = 1; });
     """
@@ -445,6 +491,8 @@ def test_history_ui_pagination_next_prev_empty_filter_delete_and_assessment_rese
         "focusedTestId": "history-prev",
     }
     assert data["backToP1Focus"] == "history-next"
+    assert data["focusAfterSlowSuccess"] == "search"
+    assert data["focusAfterSlowError"] == "search"
     assert data["afterDeleteClamp"]["rows"] == 25
     assert data["afterDeleteClamp"]["info"] == "全 25 件中 1–25 件を表示（1 / 1 ページ）"
     assert data["afterDeleteClamp"]["prevDisabled"] is True
