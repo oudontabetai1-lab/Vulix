@@ -2246,32 +2246,20 @@ class PhaseRunOwner:
     ) -> tuple[pc.CommandReceipt | pc.Rejection, pc.ExecutionState]:
         """Apply a typed command atomically under lineage lock with CAS and duplicate receipts."""
         with _lineage_commit_lock(self.output_base, self.lineage_id):
-            reconciled = reconcile_lineage_head(self.output_base, self.lineage_id)
-            if not reconciled.reconciled:
+            head_ok, head_reason = self._check_durable_head_owner_current()
+            if not head_ok:
                 return (
                     pc.Rejection(
                         reason_code="lineage_head_unreconciled",
-                        message=reconciled.unreconciled_reason or "lineage head unreconciled",
+                        message=head_reason,
                     ),
                     self.execution_state,
                 )
-            # Enforce single-owner CAS against persisted lineage head.
-            if reconciled.head_state is not None:
-                head_id = reconciled.head_state.identity
-                if (
-                    head_id.scan_id != self.identity.scan_id
-                    or head_id.run_id != self.identity.run_id
-                    or head_id.owner_epoch != self.owner_epoch
-                ):
-                    return (
-                        pc.Rejection(
-                            reason_code="identity_mismatch",
-                            message="owner is stale relative to reconciled lineage head",
-                        ),
-                        self.execution_state,
-                    )
-                if reconciled.head_state.revision != self.execution_state.revision:
-                    self.execution_state = reconciled.head_state
+            disk_cp, disk_state, _, disk_err = _load_checkpoint_execution(self.scan_dir)
+            if disk_err is not None or disk_cp is None or disk_state is None:
+                return (pc.Rejection(reason_code="head_snapshot_corrupt", message=disk_err or "checkpoint unavailable"), self.execution_state)
+            if disk_state.revision != self.execution_state.revision:
+                self.execution_state = disk_state
 
             facts = self._default_guard_facts(guard_facts)
             delta_or_rej = pc.reduce_command(self.execution_state, command, facts)
@@ -2288,6 +2276,11 @@ class PhaseRunOwner:
         """Persist adapter-specific state inside canonical checkpoint.json (never a second writer)."""
         safe_key = _validate_safe_id(adapter_key, "adapter_key")
         with _lineage_commit_lock(self.output_base, self.lineage_id):
+            head_ok, _ = self._check_durable_head_owner_current()
+            if not head_ok:
+                self._persistence_failed = True
+                self._sync_controller_fence()
+                return False
             prev = copy.deepcopy(self.adapter_state)
             self.adapter_state[safe_key] = sanitize_execution_metadata(dict(data))
             try:
@@ -2302,6 +2295,11 @@ class PhaseRunOwner:
     def sync_checkpoint_fields(self, checkpoint_state: cp.CheckpointState | None = None) -> bool:
         """Persist updated checkpoint progress through the single canonical owner."""
         with _lineage_commit_lock(self.output_base, self.lineage_id):
+            head_ok, _ = self._check_durable_head_owner_current()
+            if not head_ok:
+                self._persistence_failed = True
+                self._sync_controller_fence()
+                return False
             if checkpoint_state is not None and checkpoint_state is not self.checkpoint_state:
                 self.checkpoint_state.completed_units = set(checkpoint_state.completed_units)
                 self.checkpoint_state.findings = list(checkpoint_state.findings)
@@ -2352,23 +2350,70 @@ class PhaseRunOwner:
         return replace(state, work_refs=new_work_refs, coverage=new_cov)
 
     def _check_durable_head_owner_current(self) -> tuple[bool, str]:
-        """Verify this owner is still the current durable lineage head (scan_id, run_id, owner_epoch)."""
+        """Validate the exact durable head without invoking crash-repair reconciliation.
+
+        Callers hold the exclusive lineage lock. A pointer/snapshot mismatch is
+        evidence that must remain untouched; only explicit ``reconcile_lineage_head``
+        calls at start/continuation recovery may repair its documented crash windows.
+        """
         head_path = _lineage_head_path(self.output_base, self.lineage_id)
         if not head_path.is_file():
-            return False, "lineage_head_unreconciled"
+            return False, "head_pointer_missing"
         try:
             _ensure_not_symlink(head_path)
             raw_ptr = json.loads(head_path.read_text(encoding="utf-8"))
         except (OSError, ValueError, PhaseStorageError):
-            return False, "lineage_head_unreconciled"
-        if not isinstance(raw_ptr, dict) or raw_ptr.get("schema_version") != HEAD_POINTER_SCHEMA_VERSION:
-            return False, "lineage_head_unreconciled"
+            return False, "corrupt_head_pointer"
+        if (
+            not isinstance(raw_ptr, dict)
+            or raw_ptr.get("schema_version") != HEAD_POINTER_SCHEMA_VERSION
+            or raw_ptr.get("lineage_id") != self.lineage_id
+        ):
+            return False, "corrupt_head_pointer"
+        rel = raw_ptr.get("checkpoint_relpath")
+        if not isinstance(rel, str) or not rel or ".." in rel or rel.startswith("/"):
+            return False, "corrupt_head_pointer"
+        base = self.output_base.resolve()
+        snap_candidate = self.output_base / rel
+        try:
+            _ensure_not_symlink(snap_candidate)
+        except PhaseStorageError:
+            return False, "corrupt_head_pointer"
+        snap_dir = snap_candidate.resolve()
+        try:
+            snap_dir.relative_to(base)
+        except ValueError:
+            return False, "corrupt_head_pointer"
+        snap_cp, snap_state, snap_raw, err = _load_checkpoint_execution(snap_dir)
+        if err is not None or snap_cp is None or snap_state is None or snap_raw is None:
+            return False, "head_snapshot_missing" if err == "checkpoint_missing" else "head_snapshot_corrupt"
+        ptr_revision = raw_ptr.get("revision")
+        if isinstance(ptr_revision, bool) or not isinstance(ptr_revision, int):
+            return False, "corrupt_head_pointer"
+        ptr_epoch = raw_ptr.get("owner_epoch")
+        if isinstance(ptr_epoch, bool) or not isinstance(ptr_epoch, int) or ptr_epoch < 1:
+            return False, "corrupt_head_pointer"
+        if snap_state.revision != ptr_revision:
+            return False, "head_revision_mismatch"
+        if raw_ptr.get("digest") != _compute_state_digest(snap_raw):
+            return False, "head_digest_mismatch"
+        if (
+            snap_state.identity.lineage_id != self.lineage_id
+            or snap_state.identity.scan_id != raw_ptr.get("scan_id")
+            or snap_state.identity.run_id != raw_ptr.get("run_id")
+            or snap_state.identity.owner_epoch != raw_ptr.get("owner_epoch")
+            or snap_state.phase_visit_id != raw_ptr.get("phase_visit_id")
+            or snap_state.status.value != raw_ptr.get("status")
+        ):
+            return False, "head_identity_mismatch"
         if (
             raw_ptr.get("lineage_id") != self.lineage_id
             or raw_ptr.get("scan_id") != self.identity.scan_id
             or raw_ptr.get("run_id") != self.identity.run_id
             or raw_ptr.get("owner_epoch") != self.owner_epoch
         ):
+            return False, "identity_mismatch"
+        if snap_dir != self.scan_dir.resolve():
             return False, "identity_mismatch"
         return True, ""
 
@@ -2393,34 +2438,24 @@ class PhaseRunOwner:
                     reason_code="unknown_outcome_blocks_auto_replay",
                     details={"logical_id": work_ref.logical_id},
                 )
-            head_ok, head_reason = self._check_durable_head_owner_current()
-            if not head_ok:
-                self.execution_state = replace(
-                    self.execution_state,
-                    admission_closed=True,
-                    reason_code=head_reason,
-                )
-                self._sync_controller_fence()
-                return pc.ActionDecision(allowed=False, reason_code=head_reason)
-            facts = self._default_guard_facts(guard_facts)
-            decision = pc.evaluate_action(self.execution_state, work_ref, facts)
-            if not decision.allowed:
-                return decision
-
-            if not persist_intent:
-                return pc.ActionDecision(allowed=True)
-
-            running_ref = replace(work_ref, state=pc.WorkState.RUNNING, reason_code="send_intent_recorded")
             with _lineage_commit_lock(self.output_base, self.lineage_id):
-                locked_ok, locked_reason = self._check_durable_head_owner_current()
-                if not locked_ok:
+                head_ok, head_reason = self._check_durable_head_owner_current()
+                if not head_ok:
                     self.execution_state = replace(
                         self.execution_state,
                         admission_closed=True,
-                        reason_code=locked_reason,
+                        reason_code=head_reason,
                     )
                     self._sync_controller_fence()
-                    return pc.ActionDecision(allowed=False, reason_code=locked_reason)
+                    return pc.ActionDecision(allowed=False, reason_code=head_reason)
+                facts = self._default_guard_facts(guard_facts)
+                decision = pc.evaluate_action(self.execution_state, work_ref, facts)
+                if not decision.allowed:
+                    return decision
+                if not persist_intent:
+                    return pc.ActionDecision(allowed=True)
+
+                running_ref = replace(work_ref, state=pc.WorkState.RUNNING, reason_code="send_intent_recorded")
                 try:
                     self._fire_fault("before_send_persist")
                     next_state = self._upsert_work_ref(self.execution_state, running_ref)
@@ -2458,39 +2493,36 @@ class PhaseRunOwner:
         with self._dispatch_lock:
             if self._persistence_failed or self.fence_active():
                 return pc.ActionDecision(allowed=False, reason_code="phase_fence_active"), ""
-            head_ok, head_reason = self._check_durable_head_owner_current()
-            if not head_ok:
-                self.execution_state = replace(
-                    self.execution_state,
-                    admission_closed=True,
-                    reason_code=head_reason,
+            with _lineage_commit_lock(self.output_base, self.lineage_id):
+                head_ok, head_reason = self._check_durable_head_owner_current()
+                if not head_ok:
+                    self.execution_state = replace(self.execution_state, admission_closed=True, reason_code=head_reason)
+                    self._sync_controller_fence()
+                    return pc.ActionDecision(allowed=False, reason_code=head_reason), ""
+                sec = (
+                    pc.SideEffectClass.OBSERVATION_ONLY
+                    if str(method or "GET").upper() in ("GET", "HEAD", "OPTIONS")
+                    else pc.SideEffectClass.NON_DESTRUCTIVE
                 )
-                self._sync_controller_fence()
-                return pc.ActionDecision(allowed=False, reason_code=head_reason), ""
-            sec = (
-                pc.SideEffectClass.OBSERVATION_ONLY
-                if str(method or "GET").upper() in ("GET", "HEAD", "OPTIONS")
-                else pc.SideEffectClass.NON_DESTRUCTIVE
-            )
-            lid_seed = f"cdp:{request_id}:{request_url}:{uuid.uuid4().hex[:8]}"
-            logical_id = f"cdp-{hashlib.sha256(lid_seed.encode('utf-8')).hexdigest()[:16]}"
-            work_ref = self.make_work_ref(logical_id, actor=pc.Actor.AGENT, strategy_id="agent-cdp-fetch")
-            facts = pc.GuardFacts(
-                current_owner_epoch=self.owner_epoch,
-                now_utc=time.time(),
-                now_monotonic=time.monotonic(),
-                in_flight_actions=len(self._in_flight_actions),
-                action_in_scope=True,
-                side_effect_class=sec,
-                requires_llm_generated_payload=False,
-                local_save_succeeded=not self._persistence_failed,
-            )
-            decision = pc.evaluate_action(self.execution_state, work_ref, facts)
-            if not decision.allowed:
-                return decision, ""
-            running_ref = replace(work_ref, state=pc.WorkState.RUNNING, reason_code="cdp_fetch_in_flight")
-            self._in_flight_actions[logical_id] = running_ref
-            return pc.ActionDecision(allowed=True), logical_id
+                lid_seed = f"cdp:{request_id}:{request_url}:{uuid.uuid4().hex[:8]}"
+                logical_id = f"cdp-{hashlib.sha256(lid_seed.encode('utf-8')).hexdigest()[:16]}"
+                work_ref = self.make_work_ref(logical_id, actor=pc.Actor.AGENT, strategy_id="agent-cdp-fetch")
+                facts = pc.GuardFacts(
+                    current_owner_epoch=self.owner_epoch,
+                    now_utc=time.time(),
+                    now_monotonic=time.monotonic(),
+                    in_flight_actions=len(self._in_flight_actions),
+                    action_in_scope=True,
+                    side_effect_class=sec,
+                    requires_llm_generated_payload=False,
+                    local_save_succeeded=not self._persistence_failed,
+                )
+                decision = pc.evaluate_action(self.execution_state, work_ref, facts)
+                if not decision.allowed:
+                    return decision, ""
+                running_ref = replace(work_ref, state=pc.WorkState.RUNNING, reason_code="cdp_fetch_in_flight")
+                self._in_flight_actions[logical_id] = running_ref
+                return pc.ActionDecision(allowed=True), logical_id
 
     def release_cdp_fetch_request(self, logical_id: str, *, completed: bool = True) -> None:
         """Release a bounded in-flight CDP Fetch continuation registered by admit_cdp_fetch_request."""
@@ -2537,6 +2569,13 @@ class PhaseRunOwner:
                 return True
 
             with _lineage_commit_lock(self.output_base, self.lineage_id):
+                head_ok, _ = self._check_durable_head_owner_current()
+                if not head_ok:
+                    self._unknown_work_ids.add(logical_id)
+                    self._persistence_failed = True
+                    self.execution_state = replace(self.execution_state, admission_closed=True, reason_code="lineage_head_unreconciled")
+                    self._sync_controller_fence()
+                    return False
                 try:
                     self._fire_fault("after_send_persist")
                     self._persist_locked(next_state, update_pointer=True)

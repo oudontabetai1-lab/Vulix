@@ -31,7 +31,7 @@ def _spec() -> pc.ExecutionSpec:
     )
 
 
-def _start_owner(tmp_path: Path, name: str, *, fault_hook=None, controller=None) -> PhaseRunOwner:
+def _start_owner(tmp_path: Path, name: str, *, fault_hook=None, controller=None, mode=pc.Mode.NORMAL) -> PhaseRunOwner:
     base = tmp_path / "output"
     owner, receipt = PhaseRunOwner.start_new(
         output_base=base,
@@ -49,6 +49,7 @@ def _start_owner(tmp_path: Path, name: str, *, fault_hook=None, controller=None)
         lineage_id=f"lin-{name}",
         fault_hook=fault_hook,
         controller=controller,
+        mode=mode,
     )
     assert owner is not None and isinstance(receipt, pc.CommandReceipt)
     return owner
@@ -78,6 +79,33 @@ def _make_stub_scanner(owner: PhaseRunOwner | None, controller: ScanController |
     scanner.monitor = None
     scanner.findings = []
     return scanner
+
+
+def _corrupt_head_evidence(owner: PhaseRunOwner, kind: str) -> tuple[Path, bytes]:
+    from wscan.phase_runtime import _lineage_head_path
+
+    head_path = _lineage_head_path(owner.output_base, owner.lineage_id)
+    ptr = json.loads(head_path.read_text(encoding="utf-8"))
+    if kind == "digest":
+        ptr["digest"] = "0" * 64
+        head_path.write_text(json.dumps(ptr), encoding="utf-8")
+        return head_path, head_path.read_bytes()
+    if kind == "revision":
+        ptr["revision"] += 1
+        head_path.write_text(json.dumps(ptr), encoding="utf-8")
+        return head_path, head_path.read_bytes()
+    snap = owner.output_base / ptr["checkpoint_relpath"] / "checkpoint.json"
+    if kind == "missing_snapshot":
+        snap.unlink()
+        return snap, b"<missing>"
+    if kind == "corrupt_snapshot":
+        snap.write_text("{broken-json", encoding="utf-8")
+        return snap, snap.read_bytes()
+    raise AssertionError(kind)
+
+
+def _read_evidence(path: Path) -> bytes:
+    return path.read_bytes() if path.exists() else b"<missing>"
 
 
 def test_r3_direct_api_get_redirect_and_token_refresh_fenced_real_loopback(tmp_path: Path):
@@ -358,3 +386,160 @@ def test_real_stale_durable_owner_vs_newer_head_and_serve_to_target_zero_sends(t
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+@pytest.mark.parametrize(
+    ("damage", "reason"),
+    [
+        ("digest", "head_digest_mismatch"),
+        ("revision", "head_revision_mismatch"),
+        ("missing_snapshot", "head_snapshot_missing"),
+        ("corrupt_snapshot", "head_snapshot_corrupt"),
+    ],
+)
+def test_h1_corrupt_durable_head_blocks_real_api_get_without_repair(tmp_path: Path, damage: str, reason: str):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from wscan.phase_runtime import _lineage_head_path, reconcile_lineage_head
+
+    target_hits: list[str] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            target_hits.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    owner = None
+    try:
+        target = f"http://127.0.0.1:{server.server_port}/api"
+        owner = _start_owner(tmp_path, f"scan_h1_{damage}")
+        scanner = _make_stub_scanner(owner)
+        ip = InjectionPoint.for_url_param(f"{target}?q=old", "q")
+        # Positive control proves the actual local target and current owner work.
+        _, response = asyncio.run(scanner._apply_api_get_payload(ip, "control"))
+        assert response["response"]["status"] == 200
+        assert len(target_hits) == 1
+
+        evidence_path, corrupted_bytes = _corrupt_head_evidence(owner, damage)
+        head_path = _lineage_head_path(owner.output_base, owner.lineage_id)
+        pointer_before = head_path.read_bytes()
+        snapshot_before = _read_evidence(evidence_path)
+        reconciled = reconcile_lineage_head(owner.output_base, owner.lineage_id)
+        assert reconciled.reconciled is False
+        if damage == "revision":
+            assert reconciled.unreconciled_reason == "head_digest_mismatch"
+        else:
+            assert reconciled.unreconciled_reason == reason
+        assert head_path.read_bytes() == pointer_before
+        assert _read_evidence(evidence_path) == snapshot_before == corrupted_bytes
+
+        with pytest.raises(AbortScan, match=reason):
+            asyncio.run(scanner._apply_api_get_payload(ip, "blocked"))
+        assert len(target_hits) == 1
+        assert head_path.read_bytes() == pointer_before
+        assert _read_evidence(evidence_path) == snapshot_before
+    finally:
+        if owner is not None:
+            owner.close()
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize(
+    ("damage", "reason"),
+    [
+        ("digest", "head_digest_mismatch"),
+        ("revision", "head_revision_mismatch"),
+        ("missing_snapshot", "head_snapshot_missing"),
+        ("corrupt_snapshot", "head_snapshot_corrupt"),
+    ],
+)
+def test_h1_corrupt_durable_head_blocks_cdp_and_source_without_repair(tmp_path: Path, damage: str, reason: str):
+    from wscan.llm_agent_browser import AgentBrowserScanner
+    from wscan.phase_runtime import _lineage_head_path
+
+    owner = _start_owner(tmp_path, f"scan_h1_cdp_{damage}", mode=pc.Mode.AGENT)
+    evidence_path, corrupted_bytes = _corrupt_head_evidence(owner, damage)
+    head_path = _lineage_head_path(owner.output_base, owner.lineage_id)
+    pointer_before = head_path.read_bytes()
+    snapshot_before = _read_evidence(evidence_path)
+
+    scanner = AgentBrowserScanner(
+        target_url="http://127.0.0.1:9000/app",
+        target_urls=["http://127.0.0.1:9000/app"],
+        phase_owner=owner,
+    )
+    calls: list[str] = []
+
+    class _Fetch:
+        async def enable(self, params=None, session_id=None):
+            return None
+
+        async def failRequest(self, params=None, session_id=None):
+            calls.append("fail")
+
+        async def continueRequest(self, params=None, session_id=None):
+            calls.append("continue")
+
+    registered = {}
+
+    class _Register:
+        def requestPaused(self, callback):
+            registered["paused"] = callback
+
+    cdp = SimpleNamespace(send=SimpleNamespace(Fetch=_Fetch()), register=SimpleNamespace(Fetch=_Register()))
+
+    async def exercise():
+        assert await scanner._enable_fetch_for_cdp_target(cdp, "h1-session", "h1-target")
+        registered["paused"](
+            {"requestId": f"request-{damage}", "request": {"url": "http://127.0.0.1:9000/app", "method": "GET"}},
+            "h1-session",
+        )
+        await asyncio.gather(*tuple(scanner._request_event_tasks), return_exceptions=True)
+
+    try:
+        asyncio.run(exercise())
+        assert calls == ["fail"]
+        assert head_path.read_bytes() == pointer_before
+        assert _read_evidence(evidence_path) == snapshot_before == corrupted_bytes
+
+        source_ref = pc.SourceRef(
+            owner.identity.scan_id,
+            owner.identity.run_id,
+            owner.revision,
+            owner.execution_state.phase_visit_id,
+        )
+        continuation, rejection = PhaseRunOwner.open_continuation(
+            output_base=owner.output_base,
+            source_dir=owner.scan_dir,
+            new_scan_dir=owner.output_base / f"scan_h1_rejected_{damage}",
+            target_url="http://127.0.0.1:9000/app",
+            checks=["xss"],
+            intent=pc.StartIntent(
+                command_id=f"cmd-h1-source-{damage}",
+                kind=pc.StartIntentKind.CHECKPOINT_RESUME,
+                execution=_spec(),
+                source=source_ref,
+                rerun_phase=None,
+                config=MappingProxyType({}),
+            ),
+            acquire_writer_lease=False,
+        )
+        assert continuation is None and isinstance(rejection, pc.Rejection)
+        expected_source_rejection = {
+            "missing_snapshot": "artifact_missing",
+            "corrupt_snapshot": "artifact_corrupt",
+        }.get(damage, "lineage_head_unreconciled")
+        assert rejection.reason_code == expected_source_rejection
+        assert head_path.read_bytes() == pointer_before
+        assert _read_evidence(evidence_path) == snapshot_before
+    finally:
+        owner.close()
