@@ -148,3 +148,4 @@ tests/test_test_values_transports.py
 tests/test_ui_llm_settings_live.py # real serve LLM settings UI regressions (isolated files, loopback only)
 tests/test_llm_serve_live_wiring.py # real serve payload and selected connection wiring (bounded runners, loopback only)
 tests/test_llm_scan_transport_boundary.py # selected LLM and target transport isolation (pure resolver and TestClient)
+tests/test_phase_contract.py # pure phase/depth execution contract types, validators, and state reducer (stdlib only; no browser, network, server, or scan)

@@ -2393,3 +2393,442 @@ def test_validate_phase_history_rejects_structural_violations() -> None:
         validate_phase_history(replace(s, phase_transitions=s.phase_transitions + (dup_enter,))),
         Rejection,
     )
+
+
+# ---------------------------------------------------------------------------
+# 12. 型付きネストシーケンス境界の不変性・混在 list/tuple・不正入力・負のミューテーション回帰
+# ---------------------------------------------------------------------------
+
+
+def _assert_typed_sequence_boundary_immutable(reducer) -> None:
+    """型付きコマンドのリスト入力が確定済みデルタへ漏洩せず、list/tuple 混在で TypeError を出さないことを検証する。"""
+    state = _make_running_state(phase=Phase.DISCOVER, visit_id="visit-d1")
+    ident = state.identity
+    art = _make_artifact("art-post-mut", ArtifactKind.SURFACE_MODEL, producer=ident, phase_visit_id="visit-d1")
+
+    # (a) 呼び出し元リストを reduce 後に改変しても確定済み PhaseVisit / Transition は変化しない
+    consumed_list: list[ArtifactRef] = []
+    produced_list: list[ArtifactRef] = []
+    cmd_lists = BoundaryReachedCommand(
+        command_id="cmd-seq-mut",
+        identity=ident,
+        expected_revision=1,
+        phase_visit_id="visit-d1",
+        target_phase=Phase.EXPLORE,
+        visit_outcome=PhaseVisitOutcome.COMPLETED,
+        reason_code="discover_done",
+        consumed_artifact_refs=consumed_list,  # type: ignore[arg-type]
+        produced_artifact_refs=produced_list,  # type: ignore[arg-type]
+        next_visit_id="visit-e1",
+        exit_transition_id="tr-ex-seq",
+        enter_transition_id="tr-en-seq",
+    )
+    delta = reducer(state, cmd_lists, _valid_facts())
+    assert isinstance(delta, StateDelta)
+    assert isinstance(delta.updated_visits[0].consumed_artifact_refs, tuple)
+    assert isinstance(delta.updated_visits[0].produced_artifact_refs, tuple)
+    assert isinstance(delta.updated_visits[1].consumed_artifact_refs, tuple)
+    assert all(isinstance(tr.artifact_refs, tuple) for tr in delta.appended_transitions)
+
+    consumed_list.append(art)
+    produced_list.append(art)
+    assert delta.updated_visits[0].consumed_artifact_refs == ()
+    assert delta.updated_visits[0].produced_artifact_refs == ()
+    assert delta.updated_visits[1].consumed_artifact_refs == ()
+    assert all(tr.artifact_refs == () for tr in delta.appended_transitions)
+
+    # (b) list と tuple の混在でも TypeError を送出せず不変 tuple を返す
+    cmd_mixed = BoundaryReachedCommand(
+        command_id="cmd-seq-mixed",
+        identity=ident,
+        expected_revision=1,
+        phase_visit_id="visit-d1",
+        target_phase=Phase.EXPLORE,
+        visit_outcome=PhaseVisitOutcome.COMPLETED,
+        reason_code="discover_done",
+        consumed_artifact_refs=[],  # type: ignore[arg-type]
+        produced_artifact_refs=(),
+        next_visit_id="visit-e1",
+        exit_transition_id="tr-ex-mix",
+        enter_transition_id="tr-en-mix",
+    )
+    delta_mixed = reducer(state, cmd_mixed, _valid_facts())
+    assert isinstance(delta_mixed, StateDelta)
+    assert isinstance(delta_mixed.updated_visits[0].consumed_artifact_refs, tuple)
+    assert isinstance(delta_mixed.updated_visits[0].produced_artifact_refs, tuple)
+
+
+def test_post_reduction_caller_mutation_and_mixed_list_tuple_across_all_boundaries() -> None:
+    """すべての型付きコマンド・事実・履歴・継続境界で list/set が不変化され呼び出し元改変から隔離される。"""
+    _assert_typed_sequence_boundary_immutable(reduce_command)
+
+    state = _make_running_state(phase=Phase.DISCOVER, visit_id="visit-d1")
+    ident = state.identity
+    art = _make_artifact("art-1", ArtifactKind.SURFACE_MODEL, producer=ident, phase_visit_id="visit-d1")
+
+    # CloseToFinalizeCommand: 混在 list/tuple と pending_work_ref_ids の隔離
+    close_consumed: list[ArtifactRef] = [art]
+    close_pending: list[str] = ["unit-1"]
+    d_close = reduce_command(
+        state,
+        CloseToFinalizeCommand(
+            command_id="cmd-close-seq",
+            identity=ident,
+            expected_revision=1,
+            phase_visit_id="visit-d1",
+            exit_outcome=PhaseVisitOutcome.PARTIAL,
+            reason_code="safe_stop",
+            next_visit_id="visit-f1",
+            exit_transition_id="tr-ex-c1",
+            enter_transition_id="tr-en-c1",
+            consumed_artifact_refs=close_consumed,  # type: ignore[arg-type]
+            produced_artifact_refs=(),
+            pending_work_ref_ids=close_pending,  # type: ignore[arg-type]
+        ),
+        _valid_facts(),
+    )
+    assert isinstance(d_close, StateDelta)
+    close_consumed.clear()
+    close_pending.append("unit-mutated")
+    assert d_close.updated_visits[0].consumed_artifact_refs == (art,)
+    assert d_close.resume_cursor is not None
+    assert d_close.resume_cursor.pending_work_ref_ids == ("unit-1",)
+
+    # CompleteFinalizeCommand: produced_artifact_refs の隔離
+    s_fin = apply_state_delta(state, d_close)
+    fin_produced: list[ArtifactRef] = [art]
+    d_fin = reduce_command(
+        s_fin,
+        CompleteFinalizeCommand(
+            command_id="cmd-fin-seq",
+            identity=ident,
+            expected_revision=2,
+            phase_visit_id="visit-f1",
+            exit_transition_id="tr-ex-fseq",
+            terminal_status=Status.PARTIAL,
+            reason_code="safe_stop",
+            produced_artifact_refs=fin_produced,  # type: ignore[arg-type]
+        ),
+        _valid_facts(),
+    )
+    assert isinstance(d_fin, StateDelta)
+    fin_produced.clear()
+    assert d_fin.updated_visits[0].produced_artifact_refs == (art,)
+    assert d_fin.appended_transitions[0].artifact_refs == (art,)
+
+    # GuardFacts.permitted_work_refs の確認レコード隔離
+    confirm_spec = validate_spec(
+        {
+            "schema_version": 1,
+            "depth": "full",
+            "start_phase": "prepare",
+            "end_phase": "finalize",
+            "boundaries": [
+                {"after": "prepare", "action": "auto"},
+                {"after": "discover", "action": "confirm"},
+                {"after": "explore", "action": "auto"},
+                {"after": "validate", "action": "auto"},
+            ],
+        },
+        SpecCapabilities(),
+    )
+    assert isinstance(confirm_spec, ExecutionSpec)
+    s_conf = replace(state, spec=confirm_spec)
+    perm_list = ["unit-a"]
+    d_wait = reduce_command(
+        s_conf,
+        BoundaryReachedCommand(
+            command_id="cmd-wait-perm",
+            identity=ident,
+            expected_revision=1,
+            phase_visit_id="visit-d1",
+            target_phase=Phase.EXPLORE,
+            visit_outcome=PhaseVisitOutcome.COMPLETED,
+            reason_code="discover_done",
+            confirmation_id="conf-perm-1",
+            waiting_transition_id="tr-wait-perm",
+        ),
+        _valid_facts(permitted_work_refs=perm_list),  # type: ignore[arg-type]
+    )
+    assert isinstance(d_wait, StateDelta) and d_wait.pending_confirmation is not None
+    perm_list.append("unit-mutated")
+    assert d_wait.pending_confirmation.permitted_work_refs == ("unit-a",)
+
+    # evaluate_source_eligibility: list/set 入力を不変 tuple/frozenset へ隔離
+    ref_b = SourceRef("scan-b", "exec-b", 5, "visit-b1")
+    ident_b = _make_identity(scan_id="scan-b", exec_id="exec-b")
+    ctx_art = _make_artifact("art-ctx-b", ArtifactKind.SCAN_CONTEXT, producer=ident_b)
+    ev_arts_list = [ctx_art]
+    head_done_set = {"w1"}
+    head_unk_set = {"w2"}
+    ev_b = SourceEvidenceFacts(
+        source=ref_b,
+        lineage_id="lineage-1",
+        status="partial",
+        adapter_supported=True,
+        schema_compatible=True,
+        source_readable=True,
+        target_and_checks_compatible=True,
+        scope_current=True,
+        policy_current=True,
+        auth_valid=True,
+        artifact_refs=ev_arts_list,  # type: ignore[arg-type]
+    )
+    head_b = LineageHeadFacts(
+        lineage_id="lineage-1",
+        reconciled=True,
+        latest_head=ref_b,
+        latest_head_status="partial",
+        ancestor_chain=[ref_b],  # type: ignore[arg-type]
+        head_completed_work_ids=head_done_set,  # type: ignore[arg-type]
+        head_sent_or_unknown_work_ids=head_unk_set,  # type: ignore[arg-type]
+    )
+    intent_res = validate_start_intent(
+        {
+            "command_id": "cmd-res-mut",
+            "kind": "checkpoint_resume",
+            "execution": None,
+            "source": ref_b,
+            "rerun_phase": None,
+            "config": {},
+        }
+    )
+    assert isinstance(intent_res, StartIntent)
+    elig = evaluate_source_eligibility(intent_res, ev_b, head_b)
+    assert isinstance(elig, SourceEligibilityResult)
+    ev_arts_list.clear()
+    head_done_set.add("w-mut")
+    head_unk_set.add("w-mut2")
+    assert elig.reused_artifact_refs == (ctx_art,)
+    assert elig.completed_work_ids == frozenset({"w1"})
+    assert elig.sent_or_unknown_work_ids == frozenset({"w2"})
+
+    # reconcile_continuation_visits: list と tuple の混在を安全に処理し不変化
+    ident2 = _make_identity(scan_id="scan-2", exec_id="exec-2")
+    prior_v_list = list(state.phase_visits)
+    prior_t_list = list(state.phase_transitions)
+    rec = reconcile_continuation_visits(
+        prior_v_list,  # type: ignore[arg-type]
+        prior_t_list,  # type: ignore[arg-type]
+        successor_identity=ident2,
+        successor_revision=1,
+        next_phase=Phase.DISCOVER,
+        next_visit_id="visit-d2",
+        resumed_transition_id="tr-res-rec",
+        enter_transition_id="tr-en-rec",
+        closure_transition_id="tr-cl-rec",
+    )
+    assert not isinstance(rec, Rejection)
+    out_v, out_t = rec
+    prior_v_list.clear()
+    prior_t_list.clear()
+    assert isinstance(out_v, tuple) and len(out_v) == 2
+    assert isinstance(out_t, tuple) and len(out_t) == 4
+
+
+def test_malformed_typed_nested_inputs_return_structured_rejection_without_type_error() -> None:
+    """不正な型付きネスト入力（str/int/dict/不正要素/非ハッシュ要素）は TypeError ではなく Rejection を返す。"""
+    state = _make_running_state(phase=Phase.DISCOVER, visit_id="visit-d1")
+    ident = state.identity
+
+    # BoundaryReachedCommand への不正なシーケンス・要素・enum
+    for bad_consumed in ("art-1", 123, {"a": 1}, ["not-an-artifact"]):
+        rej = reduce_command(
+            state,
+            BoundaryReachedCommand(
+                command_id="cmd-bad-brc",
+                identity=ident,
+                expected_revision=1,
+                phase_visit_id="visit-d1",
+                target_phase=Phase.EXPLORE,
+                visit_outcome=PhaseVisitOutcome.COMPLETED,
+                reason_code="ok",
+                consumed_artifact_refs=bad_consumed,  # type: ignore[arg-type]
+                next_visit_id="visit-e1",
+                exit_transition_id="tr-ex-1",
+                enter_transition_id="tr-en-1",
+            ),
+            _valid_facts(),
+        )
+        assert isinstance(rej, Rejection) and rej.reason_code == "invalid_command"
+
+    # CloseToFinalizeCommand: pending_work_ref_ids に str や不正 ID を渡した場合
+    for bad_pending in ("unit-1", ["../escape"], [123]):
+        rej = reduce_command(
+            state,
+            CloseToFinalizeCommand(
+                command_id="cmd-bad-close",
+                identity=ident,
+                expected_revision=1,
+                phase_visit_id="visit-d1",
+                exit_outcome=PhaseVisitOutcome.PARTIAL,
+                reason_code="stop",
+                next_visit_id="visit-f1",
+                exit_transition_id="tr-ex-1",
+                enter_transition_id="tr-en-1",
+                pending_work_ref_ids=bad_pending,  # type: ignore[arg-type]
+            ),
+            _valid_facts(),
+        )
+        assert isinstance(rej, Rejection) and rej.reason_code == "invalid_command"
+
+    # CompleteFinalizeCommand: produced_artifact_refs に str
+    s_fin = _make_running_state(phase=Phase.FINALIZE, visit_id="visit-f1")
+    rej_fin = reduce_command(
+        s_fin,
+        CompleteFinalizeCommand(
+            command_id="cmd-bad-fin",
+            identity=s_fin.identity,
+            expected_revision=1,
+            phase_visit_id="visit-f1",
+            exit_transition_id="tr-ex-f",
+            terminal_status=Status.PARTIAL,
+            reason_code="stop",
+            produced_artifact_refs="art-1",  # type: ignore[arg-type]
+        ),
+        _valid_facts(),
+    )
+    assert isinstance(rej_fin, Rejection) and rej_fin.reason_code == "invalid_command"
+
+    # GuardFacts.permitted_work_refs に str / 不正要素
+    for bad_perm in ("unit-1", [123]):
+        rej_gf = reduce_command(
+            state,
+            ControlCommand(
+                command_id="cmd-bad-gf",
+                identity=ident,
+                expected_revision=1,
+                kind=ControlCommandKind.PAUSE,
+            ),
+            _valid_facts(permitted_work_refs=bad_perm),  # type: ignore[arg-type]
+        )
+        assert isinstance(rej_gf, Rejection) and rej_gf.reason_code == "invalid_command"
+
+    # evaluate_source_eligibility: str / unhashable 要素 / 不正 exhausted_dimensions
+    ref_b = SourceRef("scan-b", "exec-b", 5, "visit-b1")
+    resume_intent = validate_start_intent(
+        {
+            "command_id": "cmd-bad-src-seq",
+            "kind": "checkpoint_resume",
+            "execution": None,
+            "source": ref_b,
+            "rerun_phase": None,
+            "config": {},
+        }
+    )
+    assert isinstance(resume_intent, StartIntent)
+    base_ev = SourceEvidenceFacts(
+        source=ref_b,
+        lineage_id="lineage-1",
+        status="partial",
+        adapter_supported=True,
+        schema_compatible=True,
+        source_readable=True,
+        target_and_checks_compatible=True,
+        scope_current=True,
+        policy_current=True,
+        auth_valid=True,
+    )
+    base_head = LineageHeadFacts(
+        lineage_id="lineage-1",
+        reconciled=True,
+        latest_head=ref_b,
+        latest_head_status="partial",
+        ancestor_chain=(ref_b,),
+    )
+    assert isinstance(
+        evaluate_source_eligibility(
+            resume_intent,
+            replace(base_ev, artifact_refs="not-a-seq"),  # type: ignore[arg-type]
+            base_head,
+        ),
+        Rejection,
+    )
+    assert isinstance(
+        evaluate_source_eligibility(
+            resume_intent,
+            base_ev,
+            replace(base_head, ancestor_chain="not-a-chain"),  # type: ignore[arg-type]
+        ),
+        Rejection,
+    )
+    assert isinstance(
+        evaluate_source_eligibility(
+            resume_intent,
+            base_ev,
+            replace(base_head, head_completed_work_ids=[{"unhashable": 1}]),  # type: ignore[arg-type]
+        ),
+        Rejection,
+    )
+    bad_budget = BudgetSnapshot(
+        limits={"target_requests": 100},
+        used={"target_requests": 10},
+        reserved={"target_requests": 0},
+        exhausted_dimensions="target_requests",  # type: ignore[arg-type]
+        as_of_revision=5,
+    )
+    assert isinstance(
+        evaluate_source_eligibility(resume_intent, base_ev, replace(base_head, head_budget=bad_budget)),
+        Rejection,
+    )
+
+    # validate_phase_history: 不正な predecessor_chain / PhaseVisit 内の str
+    assert isinstance(
+        validate_phase_history(state, predecessor_chain="bad-chain"),  # type: ignore[arg-type]
+        Rejection,
+    )
+    bad_visit = PhaseVisit(
+        visit_id="visit-d1",
+        identity=ident,
+        phase=Phase.DISCOVER,
+        entered_revision=1,
+        exited_revision=None,
+        entered_snapshot=SourceRef("scan-a", "exec-a", 1, "visit-d1"),
+        exited_snapshot=None,
+        outcome=PhaseVisitOutcome.ACTIVE,
+        reason_code=None,
+        boundary_decision_ref=None,
+        consumed_artifact_refs="bad-str",  # type: ignore[arg-type]
+        produced_artifact_refs=(),
+    )
+    assert isinstance(
+        validate_phase_history(replace(state, phase_visits=(bad_visit,))),
+        Rejection,
+    )
+
+    # compute_coverage_view: gap_refs に str を渡しても文字分割せず Rejection を返す
+    assert isinstance(
+        compute_coverage_view(
+            plan_revision=1,
+            as_of_revision=1,
+            requested_depth=Depth.FULL,
+            work_refs=(),
+            frontier=FrontierState.OPEN,
+            gap_refs="gap-1",  # type: ignore[arg-type]
+        ),
+        Rejection,
+    )
+
+
+def test_negative_mutation_control_catches_mutable_list_retention_and_mixed_type_error() -> None:
+    """旧欠陥（呼び出し元 list の保持および list+tuple 混在 TypeError）を回帰アサーションが確実に捕捉する。"""
+    # 1) 旧欠陥 A: 呼び出し元 list をそのまま PhaseVisit に保持してしまうミューテーション
+    def mut_retains_caller_list(state, cmd, facts):
+        real = reduce_command(state, cmd, facts)
+        assert isinstance(real, StateDelta)
+        v0 = real.updated_visits[0]
+        # dataclass __post_init__ をバイパスして元の mutable list を注入（旧挙動を再現）
+        object.__setattr__(v0, "consumed_artifact_refs", cmd.consumed_artifact_refs)
+        object.__setattr__(v0, "produced_artifact_refs", cmd.produced_artifact_refs)
+        return real
+
+    with pytest.raises(AssertionError):
+        _assert_typed_sequence_boundary_immutable(mut_retains_caller_list)
+
+    # 2) 旧欠陥 B: 正規化せず cmd.consumed_artifact_refs + cmd.produced_artifact_refs を連結して TypeError を起こすミューテーション
+    def mut_unnormalized_concat(state, cmd, facts):
+        _ = cmd.consumed_artifact_refs + cmd.produced_artifact_refs
+        return reduce_command(state, cmd, facts)
+
+    with pytest.raises(TypeError):
+        _assert_typed_sequence_boundary_immutable(mut_unnormalized_concat)

@@ -417,6 +417,140 @@ def _check_unknown_fields(raw: Mapping[str, Any], allowed: frozenset[str]) -> tu
     return tuple(sorted(str(k) for k in extra))
 
 
+def _freeze_list_field(value: Any) -> Any:
+    return tuple(value) if isinstance(value, list) else value
+
+
+def _freeze_set_field(value: Any) -> Any:
+    if isinstance(value, set):
+        return frozenset(value)
+    return value
+
+
+def _canonical_tuple(
+    value: Any,
+    *,
+    field_name: str,
+    reason_code: str = "invalid_command",
+) -> tuple[Any, ...] | Rejection:
+    """tuple または list を不変 tuple へ正規化し、それ以外（str/bytes/Mapping/スカラー等）を拒否する。"""
+    if isinstance(value, tuple):
+        return value
+    if isinstance(value, list):
+        return tuple(value)
+    return Rejection(
+        reason_code=reason_code,
+        message=f"{field_name} must be a tuple or list",
+        details={"field": field_name},
+    )
+
+
+def _canonical_id_tuple(
+    value: Any,
+    *,
+    field_name: str,
+    reason_code: str = "invalid_command",
+) -> tuple[str, ...] | Rejection:
+    seq = _canonical_tuple(value, field_name=field_name, reason_code=reason_code)
+    if isinstance(seq, Rejection):
+        return seq
+    for item in seq:
+        if not _is_valid_opaque_id(item):
+            return Rejection(
+                reason_code=reason_code,
+                message=f"{field_name} must contain valid opaque IDs",
+                details={"field": field_name},
+            )
+    return seq
+
+
+def _canonical_text_tuple(
+    value: Any,
+    *,
+    field_name: str,
+    reason_code: str = "invalid_command",
+) -> tuple[str, ...] | Rejection:
+    seq = _canonical_tuple(value, field_name=field_name, reason_code=reason_code)
+    if isinstance(seq, Rejection):
+        return seq
+    for item in seq:
+        if not _is_non_empty_text(item):
+            return Rejection(
+                reason_code=reason_code,
+                message=f"{field_name} must contain non-empty strings",
+                details={"field": field_name},
+            )
+    return seq
+
+
+def _canonical_id_frozenset(
+    value: Any,
+    *,
+    field_name: str,
+    reason_code: str = "invalid_command",
+) -> frozenset[str] | Rejection:
+    if isinstance(value, (str, bytes, Mapping)) or not isinstance(value, (frozenset, set, tuple, list)):
+        return Rejection(
+            reason_code=reason_code,
+            message=f"{field_name} must be a set, frozenset, tuple, or list",
+            details={"field": field_name},
+        )
+    items: list[str] = []
+    for item in value:
+        if not _is_valid_opaque_id(item):
+            return Rejection(
+                reason_code=reason_code,
+                message=f"{field_name} must contain valid opaque IDs",
+                details={"field": field_name},
+            )
+        items.append(item)
+    return frozenset(items)
+
+
+def _canonical_artifact_tuple(
+    value: Any,
+    *,
+    field_name: str,
+    reason_code: str = "invalid_command",
+) -> tuple[ArtifactRef, ...] | Rejection:
+    seq = _canonical_tuple(value, field_name=field_name, reason_code=reason_code)
+    if isinstance(seq, Rejection):
+        return seq
+    validated: list[ArtifactRef] = []
+    for item in seq:
+        art = _validate_artifact_ref(item)
+        if isinstance(art, Rejection):
+            return Rejection(
+                reason_code=reason_code,
+                message=art.message,
+                details={"field": field_name},
+            )
+        validated.append(art)
+    return tuple(validated)
+
+
+def _canonical_source_ref_tuple(
+    value: Any,
+    *,
+    field_name: str,
+    reason_code: str = "lineage_head_unreconciled",
+) -> tuple[SourceRef, ...] | Rejection:
+    seq = _canonical_tuple(value, field_name=field_name, reason_code=reason_code)
+    if isinstance(seq, Rejection):
+        return seq
+    validated: list[SourceRef] = []
+    for item in seq:
+        ref = _validate_source_ref(item)
+        if isinstance(ref, Rejection):
+            return Rejection(
+                reason_code=reason_code,
+                message=f"malformed reference in {field_name}",
+                details={"field": field_name},
+            )
+        validated.append(ref)
+    return tuple(validated)
+
+
 # ---------------------------------------------------------------------------
 # 不変データ契約（型定義）
 # ---------------------------------------------------------------------------
@@ -452,6 +586,9 @@ class ExecutionSpec:
     end_phase: Phase
     boundaries: tuple[BoundaryRule, ...]
     plan_review_required: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "boundaries", _freeze_list_field(self.boundaries))
 
     def boundary_for(self, phase: Phase) -> BoundaryAction | None:
         for rule in self.boundaries:
@@ -540,6 +677,10 @@ class WorkRef:
     state: WorkState
     reason_code: str | None
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "dependency_refs", _freeze_list_field(self.dependency_refs))
+        object.__setattr__(self, "attempt_refs", _freeze_list_field(self.attempt_refs))
+
 
 @dataclass(frozen=True)
 class PhaseVisit:
@@ -558,6 +699,14 @@ class PhaseVisit:
     consumed_artifact_refs: tuple[ArtifactRef, ...]
     produced_artifact_refs: tuple[ArtifactRef, ...]
 
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "consumed_artifact_refs", _freeze_list_field(self.consumed_artifact_refs)
+        )
+        object.__setattr__(
+            self, "produced_artifact_refs", _freeze_list_field(self.produced_artifact_refs)
+        )
+
 
 PhaseVisitRecord = PhaseVisit
 
@@ -575,6 +724,9 @@ class Transition:
     reason_code: str | None
     boundary_decision_ref: str | None
     artifact_refs: tuple[ArtifactRef, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "artifact_refs", _freeze_list_field(self.artifact_refs))
 
 
 PhaseTransitionRecord = Transition
@@ -660,6 +812,11 @@ class ConfirmationRecord:
     decided_by: str | None = None
     decision_revision: int | None = None
 
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "permitted_work_refs", _freeze_list_field(self.permitted_work_refs)
+        )
+
 
 @dataclass(frozen=True)
 class ControlIntent:
@@ -691,6 +848,11 @@ class ResumeCursor:
     phase_visit_id: str
     pending_work_ref_ids: tuple[str, ...]
 
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "pending_work_ref_ids", _freeze_list_field(self.pending_work_ref_ids)
+        )
+
 
 @dataclass(frozen=True)
 class BudgetSnapshot:
@@ -703,9 +865,15 @@ class BudgetSnapshot:
     as_of_revision: int
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "limits", _freeze_value(self.limits))
-        object.__setattr__(self, "used", _freeze_value(self.used))
-        object.__setattr__(self, "reserved", _freeze_value(self.reserved))
+        if isinstance(self.limits, Mapping):
+            object.__setattr__(self, "limits", _freeze_value(self.limits))
+        if isinstance(self.used, Mapping):
+            object.__setattr__(self, "used", _freeze_value(self.used))
+        if isinstance(self.reserved, Mapping):
+            object.__setattr__(self, "reserved", _freeze_value(self.reserved))
+        object.__setattr__(
+            self, "exhausted_dimensions", _freeze_list_field(self.exhausted_dimensions)
+        )
 
     def remaining_for(self, dimension: str) -> float | None:
         limit = self.limits.get(dimension)
@@ -748,6 +916,11 @@ class CoverageView:
     current_work_refs: tuple[str, ...]
     next_work_refs: tuple[str, ...]
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "gap_refs", _freeze_list_field(self.gap_refs))
+        object.__setattr__(self, "current_work_refs", _freeze_list_field(self.current_work_refs))
+        object.__setattr__(self, "next_work_refs", _freeze_list_field(self.next_work_refs))
+
 
 @dataclass(frozen=True)
 class ExecutionState:
@@ -780,7 +953,12 @@ class ExecutionState:
     receipts: Mapping[str, Receipt] = field(default_factory=lambda: _EMPTY_MAPPING)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "receipts", _freeze_value(self.receipts))
+        object.__setattr__(self, "phase_visits", _freeze_list_field(self.phase_visits))
+        object.__setattr__(self, "phase_transitions", _freeze_list_field(self.phase_transitions))
+        object.__setattr__(self, "work_refs", _freeze_list_field(self.work_refs))
+        object.__setattr__(self, "artifact_refs", _freeze_list_field(self.artifact_refs))
+        if isinstance(self.receipts, Mapping):
+            object.__setattr__(self, "receipts", _freeze_value(self.receipts))
 
 
 # ---------------------------------------------------------------------------
@@ -861,6 +1039,17 @@ class SourceEligibilityResult:
     reason_code: str | None = None
     is_duplicate_replay: bool = False
     duplicate_receipt: Receipt | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "completed_work_ids", _freeze_set_field(self.completed_work_ids)
+        )
+        object.__setattr__(
+            self, "sent_or_unknown_work_ids", _freeze_set_field(self.sent_or_unknown_work_ids)
+        )
+        object.__setattr__(
+            self, "reused_artifact_refs", _freeze_list_field(self.reused_artifact_refs)
+        )
 
 
 @dataclass(frozen=True)
@@ -996,6 +1185,13 @@ class StateDelta:
     is_duplicate_replay: bool = False
     changed_fields: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "updated_visits", _freeze_list_field(self.updated_visits))
+        object.__setattr__(
+            self, "appended_transitions", _freeze_list_field(self.appended_transitions)
+        )
+        object.__setattr__(self, "changed_fields", _freeze_list_field(self.changed_fields))
+
 
 @dataclass(frozen=True)
 class ActionDecision:
@@ -1021,6 +1217,9 @@ class PhaseSummary:
     latest_outcome: PhaseVisitOutcome | None
     has_incomplete_visit: bool
     visit_ids: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "visit_ids", _freeze_list_field(self.visit_ids))
 
 
 @dataclass(frozen=True)
@@ -1338,11 +1537,37 @@ def _validate_capabilities(capabilities: Any) -> SpecCapabilities | Rejection:
             return Rejection(reason_code="invalid_spec", message="legacy review flags must be bool")
         if not isinstance(capabilities.llm_evidence_assist, bool):
             return Rejection(reason_code="invalid_spec", message="llm_evidence_assist must be bool")
-        if any(not _is_strict_int(v) for v in capabilities.supported_schema_versions):
-            return Rejection(reason_code="invalid_spec", message="supported_schema_versions must contain ints")
+        for col_name, col_val, enum_cls in (
+            ("supported_modes", capabilities.supported_modes, Mode),
+            ("supported_depths", capabilities.supported_depths, Depth),
+            ("supported_phases", capabilities.supported_phases, Phase),
+        ):
+            if isinstance(col_val, (str, bytes, Mapping)) or not isinstance(col_val, (frozenset, set, tuple, list)):
+                return Rejection(reason_code="invalid_spec", message=f"{col_name} must be a collection")
+            if any(not isinstance(item, enum_cls) for item in col_val):
+                return Rejection(reason_code="invalid_spec", message=f"invalid value in {col_name}")
+        if isinstance(capabilities.supported_schema_versions, (str, bytes, Mapping)) or not isinstance(
+            capabilities.supported_schema_versions, (frozenset, set, tuple, list)
+        ):
+            return Rejection(reason_code="invalid_spec", message="supported_schema_versions must be a collection")
+        if any(not _is_strict_int(v) or v <= 0 for v in capabilities.supported_schema_versions):
+            return Rejection(reason_code="invalid_spec", message="supported_schema_versions must contain positive ints")
+        if not isinstance(capabilities.explicit_settings, Mapping):
+            return Rejection(reason_code="invalid_spec", message="explicit_settings must be a mapping")
         if _contains_nonfinite(capabilities.explicit_settings):
             return Rejection(reason_code="invalid_spec", message="non-finite numeric value in explicit_settings")
-        return capabilities
+        return SpecCapabilities(
+            mode=capabilities.mode,
+            supported_modes=frozenset(capabilities.supported_modes),
+            supported_depths=frozenset(capabilities.supported_depths),
+            supported_phases=frozenset(capabilities.supported_phases),
+            supported_schema_versions=frozenset(capabilities.supported_schema_versions),
+            legacy_crawl_review=capabilities.legacy_crawl_review,
+            legacy_plan_review=capabilities.legacy_plan_review,
+            depth_bounds=capabilities.depth_bounds,
+            llm_evidence_assist=capabilities.llm_evidence_assist,
+            explicit_settings=capabilities.explicit_settings,
+        )
     if not isinstance(capabilities, Mapping):
         return Rejection(reason_code="invalid_spec", message="capabilities must be SpecCapabilities or mapping")
 
@@ -1442,7 +1667,7 @@ def _validate_capabilities(capabilities: Any) -> SpecCapabilities | Rejection:
     )
 
 
-def _validate_budget_snapshot(budget: BudgetSnapshot) -> Rejection | None:
+def _validate_budget_snapshot(budget: BudgetSnapshot) -> BudgetSnapshot | Rejection:
     if not isinstance(budget, BudgetSnapshot):
         return Rejection(reason_code="invalid_command", message="budget must be BudgetSnapshot")
     if not _is_strict_int(budget.as_of_revision) or budget.as_of_revision < 0:
@@ -1452,6 +1677,12 @@ def _validate_budget_snapshot(budget: BudgetSnapshot) -> Rejection | None:
         ("used", budget.used),
         ("reserved", budget.reserved),
     ):
+        if not isinstance(mapping, Mapping):
+            return Rejection(
+                reason_code="invalid_command",
+                message=f"budget {name} must be a mapping",
+                details={"field": name},
+            )
         for dim, val in mapping.items():
             if dim not in BUDGET_DIMENSIONS:
                 return Rejection(
@@ -1467,14 +1698,53 @@ def _validate_budget_snapshot(budget: BudgetSnapshot) -> Rejection | None:
                     message=f"budget {name}.{dim} must be a finite non-negative number or None",
                     details={"field": f"{name}.{dim}"},
                 )
-    for dim in budget.exhausted_dimensions:
+    exhausted = _canonical_tuple(
+        budget.exhausted_dimensions,
+        field_name="exhausted_dimensions",
+        reason_code="invalid_command",
+    )
+    if isinstance(exhausted, Rejection):
+        return exhausted
+    for dim in exhausted:
         if dim not in BUDGET_DIMENSIONS:
             return Rejection(
                 reason_code="invalid_command",
                 message="unknown dimension in exhausted_dimensions",
                 details={"dimension": dim},
             )
-    return None
+    return BudgetSnapshot(
+        limits=budget.limits,
+        used=budget.used,
+        reserved=budget.reserved,
+        exhausted_dimensions=exhausted,
+        as_of_revision=budget.as_of_revision,
+    )
+
+
+def _validate_work_ref(work: Any, *, reason_code: str = "invalid_command") -> WorkRef | Rejection:
+    if not isinstance(work, WorkRef):
+        return Rejection(reason_code=reason_code, message="work_ref must be WorkRef")
+    if not _is_valid_opaque_id(work.logical_id) or not _is_valid_opaque_id(work.phase_visit_id):
+        return Rejection(reason_code=reason_code, message="invalid work_ref logical_id or phase_visit_id")
+    if work.adapter not in ("normal", "agent"):
+        return Rejection(reason_code=reason_code, message="invalid work_ref adapter")
+    if not isinstance(work.actor, Actor) or not isinstance(work.state, WorkState):
+        return Rejection(reason_code=reason_code, message="invalid work_ref actor or state")
+    if not _is_non_empty_text(work.strategy_id):
+        return Rejection(reason_code=reason_code, message="invalid work_ref strategy_id")
+    dep_refs = _canonical_id_tuple(
+        work.dependency_refs, field_name="dependency_refs", reason_code=reason_code
+    )
+    if isinstance(dep_refs, Rejection):
+        return dep_refs
+    att_refs = _canonical_id_tuple(
+        work.attempt_refs, field_name="attempt_refs", reason_code=reason_code
+    )
+    if isinstance(att_refs, Rejection):
+        return att_refs
+    if work.reason_code is not None and not _is_non_empty_text(work.reason_code):
+        return Rejection(reason_code=reason_code, message="invalid work_ref reason_code")
+    return replace(work, dependency_refs=dep_refs, attempt_refs=att_refs)
 
 
 def _validate_guard_facts(guard_facts: Any) -> GuardFacts | Rejection:
@@ -1502,7 +1772,14 @@ def _validate_guard_facts(guard_facts: Any) -> GuardFacts | Rejection:
         return Rejection(reason_code="invalid_command", message="visit_work_count must be non-negative int")
     if not isinstance(guard_facts.side_effect_class, SideEffectClass):
         return Rejection(reason_code="invalid_command", message="invalid side_effect_class")
-    return guard_facts
+    permitted = _canonical_id_tuple(
+        guard_facts.permitted_work_refs,
+        field_name="permitted_work_refs",
+        reason_code="invalid_command",
+    )
+    if isinstance(permitted, Rejection):
+        return permitted
+    return replace(guard_facts, permitted_work_refs=permitted)
 
 
 # ---------------------------------------------------------------------------
@@ -2091,10 +2368,95 @@ def evaluate_source_eligibility(
             message="evidence_facts and latest_head_facts belong to different lineages",
         )
 
+    # 入力事実のネストしたシーケンス・集合・マッピングを境界で正規化・検証する。
+    ev_artifacts = _canonical_artifact_tuple(
+        evidence_facts.artifact_refs,
+        field_name="artifact_refs",
+        reason_code="invalid_command",
+    )
+    if isinstance(ev_artifacts, Rejection):
+        return ev_artifacts
+    ev_req_kinds_raw = _canonical_tuple(
+        evidence_facts.required_artifact_kinds,
+        field_name="required_artifact_kinds",
+        reason_code="invalid_command",
+    )
+    if isinstance(ev_req_kinds_raw, Rejection):
+        return ev_req_kinds_raw
+    for kind_item in ev_req_kinds_raw:
+        if not isinstance(kind_item, ArtifactKind):
+            return Rejection(
+                reason_code="invalid_command",
+                message="required_artifact_kinds must contain ArtifactKind values",
+                details={"field": "required_artifact_kinds"},
+            )
+    ev_completed = _canonical_id_frozenset(
+        evidence_facts.evidence_completed_work_ids,
+        field_name="evidence_completed_work_ids",
+        reason_code="invalid_command",
+    )
+    if isinstance(ev_completed, Rejection):
+        return ev_completed
+    ev_unknown = _canonical_id_frozenset(
+        evidence_facts.evidence_sent_or_unknown_work_ids,
+        field_name="evidence_sent_or_unknown_work_ids",
+        reason_code="invalid_command",
+    )
+    if isinstance(ev_unknown, Rejection):
+        return ev_unknown
+
+    conflicting_heads = _canonical_source_ref_tuple(
+        latest_head_facts.conflicting_heads,
+        field_name="conflicting_heads",
+        reason_code="lineage_head_unreconciled",
+    )
+    if isinstance(conflicting_heads, Rejection):
+        return conflicting_heads
+    ancestor_chain = _canonical_source_ref_tuple(
+        latest_head_facts.ancestor_chain,
+        field_name="ancestor_chain",
+        reason_code="lineage_head_unreconciled",
+    )
+    if isinstance(ancestor_chain, Rejection):
+        return ancestor_chain
+    head_completed = _canonical_id_frozenset(
+        latest_head_facts.head_completed_work_ids,
+        field_name="head_completed_work_ids",
+        reason_code="invalid_command",
+    )
+    if isinstance(head_completed, Rejection):
+        return head_completed
+    head_unknown = _canonical_id_frozenset(
+        latest_head_facts.head_sent_or_unknown_work_ids,
+        field_name="head_sent_or_unknown_work_ids",
+        reason_code="invalid_command",
+    )
+    if isinstance(head_unknown, Rejection):
+        return head_unknown
+    cand_auto_replay = _canonical_id_frozenset(
+        latest_head_facts.candidate_auto_replay_work_ids,
+        field_name="candidate_auto_replay_work_ids",
+        reason_code="invalid_command",
+    )
+    if isinstance(cand_auto_replay, Rejection):
+        return cand_auto_replay
+    if not isinstance(latest_head_facts.candidate_estimated_cost, Mapping):
+        return Rejection(
+            reason_code="invalid_command",
+            message="candidate_estimated_cost must be a mapping",
+            details={"field": "candidate_estimated_cost"},
+        )
+    if not isinstance(latest_head_facts.existing_receipts, Mapping):
+        return Rejection(
+            reason_code="invalid_command",
+            message="existing_receipts must be a mapping",
+            details={"field": "existing_receipts"},
+        )
+
     # 1. 系譜ヘッドの整合性・分岐検出（不確実・分岐・欠損は常にフェイルクローズ）。
     if (
         not latest_head_facts.reconciled
-        or len(latest_head_facts.conflicting_heads) > 1
+        or len(conflicting_heads) > 1
         or latest_head_facts.latest_head is None
     ):
         return Rejection(
@@ -2102,7 +2464,7 @@ def evaluate_source_eligibility(
             message="lineage executable head is unreconciled, missing, or forked",
             details={
                 "unreconciled_reason": latest_head_facts.unreconciled_reason or "unreconciled",
-                "conflicting_head_count": len(latest_head_facts.conflicting_heads),
+                "conflicting_head_count": len(conflicting_heads),
             },
         )
     checked_head = _validate_source_ref(latest_head_facts.latest_head)
@@ -2111,7 +2473,7 @@ def evaluate_source_eligibility(
             reason_code="lineage_head_unreconciled",
             message="latest_head reference is malformed",
         )
-    chain_err = _validate_ancestor_chain(latest_head_facts.ancestor_chain, checked_head)
+    chain_err = _validate_ancestor_chain(ancestor_chain, checked_head)
     if chain_err is not None:
         return chain_err
 
@@ -2119,17 +2481,23 @@ def evaluate_source_eligibility(
     existing_receipt = latest_head_facts.existing_receipts.get(validated_intent.command_id)
     if existing_receipt is not None:
         if existing_receipt.request_fingerprint == fingerprint:
+            replay_budget: BudgetSnapshot | None = None
+            if latest_head_facts.head_budget is not None:
+                checked_replay_budget = _validate_budget_snapshot(latest_head_facts.head_budget)
+                if isinstance(checked_replay_budget, Rejection):
+                    return checked_replay_budget
+                replay_budget = checked_replay_budget
             return SourceEligibilityResult(
                 eligible=True,
                 intent_kind=validated_intent.kind,
                 evidence_source=validated_intent.source,
                 inherited_head=checked_head,
                 previous_commit=checked_head,
-                inherited_budget=latest_head_facts.head_budget,
-                completed_work_ids=latest_head_facts.head_completed_work_ids,
-                sent_or_unknown_work_ids=latest_head_facts.head_sent_or_unknown_work_ids,
-                unknown_blocks_auto_replay=bool(latest_head_facts.head_sent_or_unknown_work_ids),
-                reused_artifact_refs=evidence_facts.artifact_refs,
+                inherited_budget=replay_budget,
+                completed_work_ids=head_completed,
+                sent_or_unknown_work_ids=head_unknown,
+                unknown_blocks_auto_replay=bool(head_unknown),
+                reused_artifact_refs=ev_artifacts,
                 requires_human_auth_revalidation=False,
                 initial_status=Status.QUEUED,
                 inherited_history_provenance=latest_head_facts.head_history_provenance,
@@ -2175,8 +2543,8 @@ def evaluate_source_eligibility(
             reason_code="unsupported_execution_contract",
             message="requested adapter does not support this operation",
         )
-    if latest_head_facts.ancestor_chain:
-        if checked_ev_src not in latest_head_facts.ancestor_chain:
+    if ancestor_chain:
+        if checked_ev_src not in ancestor_chain:
             return Rejection(
                 reason_code="lineage_head_unreconciled",
                 message="requested source is not on the reconciled lineage ancestor chain",
@@ -2229,10 +2597,7 @@ def evaluate_source_eligibility(
         )
 
     # 7. 前提成果物の妥当性検証（欠損・失効・読取不能は実行前に拒否）。
-    for art in evidence_facts.artifact_refs:
-        art_err = _validate_artifact_ref(art)
-        if isinstance(art_err, Rejection):
-            return art_err
+    for art in ev_artifacts:
         if art.validity == ArtifactValidity.UNREADABLE:
             return Rejection(
                 reason_code="artifact_missing",
@@ -2245,11 +2610,9 @@ def evaluate_source_eligibility(
         if validated_intent.kind == StartIntentKind.PHASE_RERUN and validated_intent.rerun_phase is not None
         else validated_intent.execution.start_phase
     )
-    required_kinds = set(PHASE_REQUIRED_ARTIFACTS[target_phase]) | set(
-        evidence_facts.required_artifact_kinds
-    )
+    required_kinds = set(PHASE_REQUIRED_ARTIFACTS[target_phase]) | set(ev_req_kinds_raw)
     artifacts_by_kind: dict[ArtifactKind, list[ArtifactRef]] = {}
-    for art in evidence_facts.artifact_refs:
+    for art in ev_artifacts:
         artifacts_by_kind.setdefault(art.kind, []).append(art)
 
     for req_kind in sorted(required_kinds, key=lambda k: k.value):
@@ -2276,14 +2639,15 @@ def evaluate_source_eligibility(
 
     # 8. 最新実行可能ヘッドの予算継承・残余確認（古い evidence_budget は決して会計権限にしない）。
     if evidence_facts.evidence_budget is not None:
-        ev_budget_err = _validate_budget_snapshot(evidence_facts.evidence_budget)
-        if ev_budget_err is not None:
-            return ev_budget_err
-    head_budget = latest_head_facts.head_budget
-    if head_budget is not None:
-        budget_err = _validate_budget_snapshot(head_budget)
-        if budget_err is not None:
-            return budget_err
+        ev_budget_checked = _validate_budget_snapshot(evidence_facts.evidence_budget)
+        if isinstance(ev_budget_checked, Rejection):
+            return ev_budget_checked
+    head_budget: BudgetSnapshot | None = None
+    if latest_head_facts.head_budget is not None:
+        budget_checked = _validate_budget_snapshot(latest_head_facts.head_budget)
+        if isinstance(budget_checked, Rejection):
+            return budget_checked
+        head_budget = budget_checked
         if head_budget.exhausted_dimensions:
             return Rejection(
                 reason_code="budget_exhausted",
@@ -2320,8 +2684,7 @@ def evaluate_source_eligibility(
                 )
 
     # 9. 未解決 unknown 作業の自動再送を禁止（証跡ソースがそれより古くても最新ヘッドが勝つ）。
-    head_unknown = latest_head_facts.head_sent_or_unknown_work_ids
-    blocked_auto = latest_head_facts.candidate_auto_replay_work_ids & head_unknown
+    blocked_auto = cand_auto_replay & head_unknown
     if blocked_auto:
         return Rejection(
             reason_code="unknown_action_outcome",
@@ -2353,10 +2716,10 @@ def evaluate_source_eligibility(
             inherited_head=checked_head,
             previous_commit=checked_head,
             inherited_budget=head_budget,
-            completed_work_ids=latest_head_facts.head_completed_work_ids,
+            completed_work_ids=head_completed,
             sent_or_unknown_work_ids=head_unknown,
             unknown_blocks_auto_replay=bool(head_unknown),
-            reused_artifact_refs=evidence_facts.artifact_refs,
+            reused_artifact_refs=ev_artifacts,
             requires_human_auth_revalidation=True,
             initial_status=Status.WAITING_FOR_HUMAN,
             inherited_history_provenance=inherited_provenance,
@@ -2370,10 +2733,10 @@ def evaluate_source_eligibility(
         inherited_head=checked_head,
         previous_commit=checked_head,
         inherited_budget=head_budget,
-        completed_work_ids=latest_head_facts.head_completed_work_ids,
+        completed_work_ids=head_completed,
         sent_or_unknown_work_ids=head_unknown,
         unknown_blocks_auto_replay=bool(head_unknown),
-        reused_artifact_refs=evidence_facts.artifact_refs,
+        reused_artifact_refs=ev_artifacts,
         requires_human_auth_revalidation=False,
         initial_status=Status.QUEUED,
         inherited_history_provenance=inherited_provenance,
@@ -2426,7 +2789,8 @@ def _parse_control_or_plan_command(
                 return Rejection(reason_code="invalid_command", message="invalid phase_visit_id")
             if raw.confirmation_id is not None and not _is_valid_opaque_id(raw.confirmation_id):
                 return Rejection(reason_code="invalid_command", message="invalid confirmation_id")
-        elif isinstance(raw, BoundaryPlanUpdate):
+            return replace(raw, identity=ident)
+        if isinstance(raw, BoundaryPlanUpdate):
             if raw.kind != BoundaryPlanUpdateKind.FINISH_CURRENT_PHASE_THEN_BOUNDARY:
                 return Rejection(reason_code="invalid_command", message="invalid BoundaryPlanUpdate kind")
             if not _is_valid_opaque_id(raw.phase_visit_id):
@@ -2443,6 +2807,123 @@ def _parse_control_or_plan_command(
                     message="expected_plan_revision must be a non-negative integer",
                     details={"field": "expected_plan_revision"},
                 )
+            return replace(raw, identity=ident)
+        if isinstance(raw, BoundaryReachedCommand):
+            if not _is_valid_opaque_id(raw.phase_visit_id):
+                return Rejection(reason_code="invalid_command", message="invalid phase_visit_id")
+            if not isinstance(raw.target_phase, Phase):
+                return Rejection(reason_code="invalid_command", message="invalid target_phase")
+            if not isinstance(raw.visit_outcome, PhaseVisitOutcome):
+                return Rejection(reason_code="invalid_command", message="invalid visit_outcome")
+            if not _is_non_empty_text(raw.reason_code):
+                return Rejection(
+                    reason_code="invalid_command",
+                    message="closed visit requires a non-empty reason_code",
+                )
+            consumed = _canonical_artifact_tuple(
+                raw.consumed_artifact_refs,
+                field_name="consumed_artifact_refs",
+                reason_code="invalid_command",
+            )
+            if isinstance(consumed, Rejection):
+                return consumed
+            produced = _canonical_artifact_tuple(
+                raw.produced_artifact_refs,
+                field_name="produced_artifact_refs",
+                reason_code="invalid_command",
+            )
+            if isinstance(produced, Rejection):
+                return produced
+            for opt_name, opt_val in (
+                ("next_visit_id", raw.next_visit_id),
+                ("exit_transition_id", raw.exit_transition_id),
+                ("enter_transition_id", raw.enter_transition_id),
+                ("confirmation_id", raw.confirmation_id),
+                ("waiting_transition_id", raw.waiting_transition_id),
+            ):
+                if opt_val is not None and not _is_valid_opaque_id(opt_val):
+                    return Rejection(
+                        reason_code="invalid_command",
+                        message=f"invalid {opt_name}",
+                        details={"field": opt_name},
+                    )
+            return replace(
+                raw,
+                identity=ident,
+                consumed_artifact_refs=consumed,
+                produced_artifact_refs=produced,
+            )
+        if isinstance(raw, ExpireConfirmationCommand):
+            if not _is_valid_opaque_id(raw.confirmation_id):
+                return Rejection(reason_code="invalid_command", message="invalid confirmation_id")
+            if not _is_valid_opaque_id(raw.transition_id):
+                return Rejection(reason_code="invalid_command", message="invalid transition_id")
+            if not _is_non_empty_text(raw.reason_code):
+                return Rejection(reason_code="invalid_command", message="invalid reason_code")
+            return replace(raw, identity=ident)
+        if isinstance(raw, CloseToFinalizeCommand):
+            if not _is_valid_opaque_id(raw.phase_visit_id):
+                return Rejection(reason_code="invalid_command", message="invalid phase_visit_id")
+            if not isinstance(raw.exit_outcome, PhaseVisitOutcome):
+                return Rejection(reason_code="invalid_command", message="invalid exit_outcome")
+            if not _is_non_empty_text(raw.reason_code):
+                return Rejection(reason_code="invalid_command", message="reason_code must be non-empty")
+            for req_name, req_val in (
+                ("next_visit_id", raw.next_visit_id),
+                ("exit_transition_id", raw.exit_transition_id),
+                ("enter_transition_id", raw.enter_transition_id),
+            ):
+                if not _is_valid_opaque_id(req_val):
+                    return Rejection(
+                        reason_code="invalid_command",
+                        message=f"invalid {req_name}",
+                        details={"field": req_name},
+                    )
+            consumed = _canonical_artifact_tuple(
+                raw.consumed_artifact_refs,
+                field_name="consumed_artifact_refs",
+                reason_code="invalid_command",
+            )
+            if isinstance(consumed, Rejection):
+                return consumed
+            produced = _canonical_artifact_tuple(
+                raw.produced_artifact_refs,
+                field_name="produced_artifact_refs",
+                reason_code="invalid_command",
+            )
+            if isinstance(produced, Rejection):
+                return produced
+            pending_ids = _canonical_id_tuple(
+                raw.pending_work_ref_ids,
+                field_name="pending_work_ref_ids",
+                reason_code="invalid_command",
+            )
+            if isinstance(pending_ids, Rejection):
+                return pending_ids
+            return replace(
+                raw,
+                identity=ident,
+                consumed_artifact_refs=consumed,
+                produced_artifact_refs=produced,
+                pending_work_ref_ids=pending_ids,
+            )
+        if isinstance(raw, CompleteFinalizeCommand):
+            if not _is_valid_opaque_id(raw.phase_visit_id):
+                return Rejection(reason_code="invalid_command", message="invalid phase_visit_id")
+            if not _is_valid_opaque_id(raw.exit_transition_id):
+                return Rejection(reason_code="invalid_command", message="invalid exit_transition_id")
+            if not isinstance(raw.terminal_status, Status):
+                return Rejection(reason_code="invalid_command", message="invalid terminal_status")
+            if not _is_non_empty_text(raw.reason_code):
+                return Rejection(reason_code="invalid_command", message="invalid reason_code")
+            produced = _canonical_artifact_tuple(
+                raw.produced_artifact_refs,
+                field_name="produced_artifact_refs",
+                reason_code="invalid_command",
+            )
+            if isinstance(produced, Rejection):
+                return produced
+            return replace(raw, identity=ident, produced_artifact_refs=produced)
         return raw
 
     if not isinstance(raw, Mapping):
@@ -2610,6 +3091,16 @@ def reduce_command(
     """現在状態・型付きコマンド・明示ガード事実から不変の StateDelta または Rejection を計算する。"""
     if not isinstance(state, ExecutionState):
         return Rejection(reason_code="invalid_command", message="state must be ExecutionState")
+    if not isinstance(state.receipts, Mapping):
+        return Rejection(reason_code="invalid_phase_history", message="state.receipts must be a mapping")
+    state_work_seq = _canonical_tuple(
+        state.work_refs, field_name="work_refs", reason_code="invalid_phase_history"
+    )
+    if isinstance(state_work_seq, Rejection):
+        return state_work_seq
+    for w_item in state_work_seq:
+        if not isinstance(w_item, WorkRef):
+            return Rejection(reason_code="invalid_phase_history", message="state.work_refs must contain WorkRef")
     facts = _validate_guard_facts(guard_facts)
     if isinstance(facts, Rejection):
         return facts
@@ -2663,12 +3154,36 @@ def reduce_command(
         )
 
     next_rev = state.revision + 1
+    state_visits = _canonical_tuple(
+        state.phase_visits, field_name="phase_visits", reason_code="invalid_phase_history"
+    )
+    if isinstance(state_visits, Rejection):
+        return state_visits
     current_visit = _find_visit(state, state.phase_visit_id)
     if current_visit is None:
         return Rejection(
             reason_code="invalid_phase_history",
             message="current phase_visit_id not found in phase_visits",
         )
+    cur_consumed = _canonical_artifact_tuple(
+        current_visit.consumed_artifact_refs,
+        field_name="consumed_artifact_refs",
+        reason_code="invalid_phase_history",
+    )
+    if isinstance(cur_consumed, Rejection):
+        return cur_consumed
+    cur_produced = _canonical_artifact_tuple(
+        current_visit.produced_artifact_refs,
+        field_name="produced_artifact_refs",
+        reason_code="invalid_phase_history",
+    )
+    if isinstance(cur_produced, Rejection):
+        return cur_produced
+    current_visit = replace(
+        current_visit,
+        consumed_artifact_refs=cur_consumed,
+        produced_artifact_refs=cur_produced,
+    )
 
     # ------------------------------------------------------------------
     # BoundaryPlanUpdate（即時停止ではない永続境界計画更新）
@@ -4103,7 +4618,7 @@ def apply_state_delta(state: ExecutionState, delta: StateDelta) -> ExecutionStat
         visits_by_id[updated.visit_id] = updated
 
     merged_visits = tuple(visits_by_id[vid] for vid in order)
-    merged_transitions = state.phase_transitions + delta.appended_transitions
+    merged_transitions = tuple(state.phase_transitions) + tuple(delta.appended_transitions)
     merged_receipts = dict(state.receipts)
     merged_receipts[delta.receipt.command_id] = delta.receipt
 
@@ -4164,7 +4679,53 @@ def reconcile_continuation_visits(
     if not _is_non_empty_text(closure_reason_code):
         return Rejection(reason_code="invalid_phase_history", message="closure_reason_code must be non-empty")
 
-    existing_visit_ids = {v.visit_id for v in prior_visits}
+    prior_visits_seq = _canonical_tuple(
+        prior_visits, field_name="prior_visits", reason_code="invalid_phase_history"
+    )
+    if isinstance(prior_visits_seq, Rejection):
+        return prior_visits_seq
+    prior_transitions_seq = _canonical_tuple(
+        prior_transitions, field_name="prior_transitions", reason_code="invalid_phase_history"
+    )
+    if isinstance(prior_transitions_seq, Rejection):
+        return prior_transitions_seq
+
+    canonical_prior_visits: list[PhaseVisit] = []
+    for pv in prior_visits_seq:
+        if not isinstance(pv, PhaseVisit):
+            return Rejection(reason_code="invalid_phase_history", message="prior_visits must contain PhaseVisit")
+        pv_consumed = _canonical_artifact_tuple(
+            pv.consumed_artifact_refs,
+            field_name="consumed_artifact_refs",
+            reason_code="invalid_phase_history",
+        )
+        if isinstance(pv_consumed, Rejection):
+            return pv_consumed
+        pv_produced = _canonical_artifact_tuple(
+            pv.produced_artifact_refs,
+            field_name="produced_artifact_refs",
+            reason_code="invalid_phase_history",
+        )
+        if isinstance(pv_produced, Rejection):
+            return pv_produced
+        canonical_prior_visits.append(
+            replace(pv, consumed_artifact_refs=pv_consumed, produced_artifact_refs=pv_produced)
+        )
+
+    canonical_prior_transitions: list[Transition] = []
+    for pt in prior_transitions_seq:
+        if not isinstance(pt, Transition):
+            return Rejection(
+                reason_code="invalid_phase_history", message="prior_transitions must contain Transition"
+            )
+        pt_arts = _canonical_artifact_tuple(
+            pt.artifact_refs, field_name="artifact_refs", reason_code="invalid_phase_history"
+        )
+        if isinstance(pt_arts, Rejection):
+            return pt_arts
+        canonical_prior_transitions.append(replace(pt, artifact_refs=pt_arts))
+
+    existing_visit_ids = {v.visit_id for v in canonical_prior_visits}
     if next_visit_id in existing_visit_ids:
         return Rejection(
             reason_code="invalid_phase_history",
@@ -4172,7 +4733,7 @@ def reconcile_continuation_visits(
             details={"visit_id": next_visit_id},
         )
 
-    open_visits = [v for v in prior_visits if v.outcome in OPEN_VISIT_OUTCOMES]
+    open_visits = [v for v in canonical_prior_visits if v.outcome in OPEN_VISIT_OUTCOMES]
     if len(open_visits) > 1:
         return Rejection(
             reason_code="invalid_phase_history",
@@ -4181,9 +4742,9 @@ def reconcile_continuation_visits(
 
     new_visits: list[PhaseVisit] = []
     appended_transitions: list[Transition] = []
-    resumed_from_id: str | None = prior_visits[-1].visit_id if prior_visits else None
+    resumed_from_id: str | None = canonical_prior_visits[-1].visit_id if canonical_prior_visits else None
 
-    for visit in prior_visits:
+    for visit in canonical_prior_visits:
         if visit.outcome in OPEN_VISIT_OUTCOMES:
             if closure_transition_id is None or not _is_valid_opaque_id(closure_transition_id):
                 return Rejection(
@@ -4269,7 +4830,7 @@ def reconcile_continuation_visits(
             artifact_refs=(),
         )
     )
-    return tuple(new_visits), prior_transitions + tuple(appended_transitions)
+    return tuple(new_visits), tuple(canonical_prior_transitions) + tuple(appended_transitions)
 
 
 # ---------------------------------------------------------------------------
@@ -4327,6 +4888,29 @@ def validate_phase_history(
     if not isinstance(state.status, Status):
         return Rejection(reason_code="invalid_phase_history", message="invalid status")
 
+    if predecessor_chain is not None:
+        checked_chain = _canonical_source_ref_tuple(
+            predecessor_chain,
+            field_name="predecessor_chain",
+            reason_code="invalid_phase_history",
+        )
+        if isinstance(checked_chain, Rejection):
+            return checked_chain
+        predecessor_chain = checked_chain
+
+    phase_visits_seq = _canonical_tuple(
+        state.phase_visits, field_name="phase_visits", reason_code="invalid_phase_history"
+    )
+    if isinstance(phase_visits_seq, Rejection):
+        return phase_visits_seq
+    phase_transitions_seq = _canonical_tuple(
+        state.phase_transitions,
+        field_name="phase_transitions",
+        reason_code="invalid_phase_history",
+    )
+    if isinstance(phase_transitions_seq, Rejection):
+        return phase_transitions_seq
+
     run_order = _build_run_order_index(state, predecessor_chain)
 
     seen_visit_ids: set[str] = set()
@@ -4334,7 +4918,7 @@ def validate_phase_history(
     visits_by_phase: dict[Phase, list[PhaseVisit]] = {p: [] for p in PHASE_ORDER}
     open_visits: list[PhaseVisit] = []
 
-    for visit in state.phase_visits:
+    for visit in phase_visits_seq:
         if not isinstance(visit, PhaseVisit):
             return Rejection(reason_code="invalid_phase_history", message="phase_visits must contain PhaseVisit")
         if not _is_valid_opaque_id(visit.visit_id):
@@ -4378,10 +4962,24 @@ def validate_phase_history(
                 details={"visit_id": visit.visit_id},
             )
 
-        for art in visit.consumed_artifact_refs + visit.produced_artifact_refs:
-            art_err = _validate_artifact_ref(art)
-            if isinstance(art_err, Rejection):
-                return art_err
+        v_consumed = _canonical_artifact_tuple(
+            visit.consumed_artifact_refs,
+            field_name="consumed_artifact_refs",
+            reason_code="invalid_phase_history",
+        )
+        if isinstance(v_consumed, Rejection):
+            return v_consumed
+        v_produced = _canonical_artifact_tuple(
+            visit.produced_artifact_refs,
+            field_name="produced_artifact_refs",
+            reason_code="invalid_phase_history",
+        )
+        if isinstance(v_produced, Rejection):
+            return v_produced
+        visit = replace(
+            visit, consumed_artifact_refs=v_consumed, produced_artifact_refs=v_produced
+        )
+        visits_by_id[visit.visit_id] = visit
 
         if visit.outcome in OPEN_VISIT_OUTCOMES:
             if visit.exited_revision is not None or visit.exited_snapshot is not None:
@@ -4491,7 +5089,7 @@ def validate_phase_history(
     exited_visits: set[str] = set()
     last_rev_by_run: dict[tuple[str, str], int] = {}
 
-    for trans in state.phase_transitions:
+    for trans in phase_transitions_seq:
         if not isinstance(trans, Transition):
             return Rejection(reason_code="invalid_phase_history", message="phase_transitions must contain Transition")
         if not _is_valid_opaque_id(trans.transition_id):
@@ -4529,10 +5127,13 @@ def validate_phase_history(
                 message="transition to_visit_id references unknown visit",
                 details={"transition_id": trans.transition_id, "to_visit_id": trans.to_visit_id},
             )
-        for art in trans.artifact_refs:
-            art_err = _validate_artifact_ref(art)
-            if isinstance(art_err, Rejection):
-                return art_err
+        trans_arts = _canonical_artifact_tuple(
+            trans.artifact_refs,
+            field_name="artifact_refs",
+            reason_code="invalid_phase_history",
+        )
+        if isinstance(trans_arts, Rejection):
+            return trans_arts
 
         if trans.outcome == TransitionOutcome.ENTERED:
             if trans.to_visit_id is None:
@@ -4591,6 +5192,24 @@ def validate_phase_history(
                 reason_code="invalid_phase_history",
                 message="pending_confirmation expiry window exceeds 600s cap or is negative",
             )
+        pc_perm = _canonical_id_tuple(
+            pc.permitted_work_refs,
+            field_name="permitted_work_refs",
+            reason_code="invalid_phase_history",
+        )
+        if isinstance(pc_perm, Rejection):
+            return pc_perm
+
+    if state.resume_cursor is not None:
+        if not isinstance(state.resume_cursor, ResumeCursor):
+            return Rejection(reason_code="invalid_phase_history", message="invalid resume_cursor")
+        rc_pending = _canonical_id_tuple(
+            state.resume_cursor.pending_work_ref_ids,
+            field_name="pending_work_ref_ids",
+            reason_code="invalid_phase_history",
+        )
+        if isinstance(rc_pending, Rejection):
+            return rc_pending
 
     if state.boundary_plan_update is not None:
         bpu = state.boundary_plan_update
@@ -4730,8 +5349,12 @@ def evaluate_action(
     facts = _validate_guard_facts(guard_facts)
     if isinstance(facts, Rejection):
         return ActionDecision(allowed=False, reason_code=facts.reason_code, details=facts.details)
-    if not isinstance(state, ExecutionState) or not isinstance(work_ref, WorkRef):
+    if not isinstance(state, ExecutionState):
         return ActionDecision(allowed=False, reason_code="invalid_command")
+    checked_work = _validate_work_ref(work_ref, reason_code="invalid_command")
+    if isinstance(checked_work, Rejection):
+        return ActionDecision(allowed=False, reason_code=checked_work.reason_code, details=checked_work.details)
+    work_ref = checked_work
     if facts.current_owner_epoch != state.identity.owner_epoch:
         return ActionDecision(allowed=False, reason_code="identity_mismatch")
     if state.status in TERMINAL_STATUSES:
@@ -4803,11 +5426,41 @@ def compute_coverage_view(
         return Rejection(reason_code="invalid_command", message="invalid requested_depth or frontier")
 
     # logical_id 単位で集約し、複数 attempt や再訪による二重計上を防ぐ。
+    work_seq = _canonical_tuple(work_refs, field_name="work_refs", reason_code="invalid_command")
+    if isinstance(work_seq, Rejection):
+        return work_seq
+    gaps_tuple = _canonical_text_tuple(gap_refs, field_name="gap_refs", reason_code="invalid_command")
+    if isinstance(gaps_tuple, Rejection):
+        return gaps_tuple
+    cur_refs_tuple = _canonical_text_tuple(
+        current_work_refs, field_name="current_work_refs", reason_code="invalid_command"
+    )
+    if isinstance(cur_refs_tuple, Rejection):
+        return cur_refs_tuple
+    next_refs_tuple = _canonical_text_tuple(
+        next_work_refs, field_name="next_work_refs", reason_code="invalid_command"
+    )
+    if isinstance(next_refs_tuple, Rejection):
+        return next_refs_tuple
+    opt_ids = _canonical_id_frozenset(
+        optional_logical_ids, field_name="optional_logical_ids", reason_code="invalid_command"
+    )
+    if isinstance(opt_ids, Rejection):
+        return opt_ids
+    na_ids = _canonical_id_frozenset(
+        not_applicable_logical_ids,
+        field_name="not_applicable_logical_ids",
+        reason_code="invalid_command",
+    )
+    if isinstance(na_ids, Rejection):
+        return na_ids
+
     latest_by_logical: dict[str, WorkRef] = {}
-    for w in work_refs:
-        if not isinstance(w, WorkRef):
-            return Rejection(reason_code="invalid_command", message="work_refs must contain WorkRef")
-        latest_by_logical[w.logical_id] = w
+    for w in work_seq:
+        checked_w = _validate_work_ref(w, reason_code="invalid_command")
+        if isinstance(checked_w, Rejection):
+            return checked_w
+        latest_by_logical[checked_w.logical_id] = checked_w
 
     buckets = {
         "complete": 0,
@@ -4822,10 +5475,10 @@ def compute_coverage_view(
     not_applicable_count = 0
 
     for logical_id, work in latest_by_logical.items():
-        if logical_id in not_applicable_logical_ids or work.state == WorkState.NOT_APPLICABLE:
+        if logical_id in na_ids or work.state == WorkState.NOT_APPLICABLE:
             not_applicable_count += 1
             continue
-        if logical_id in optional_logical_ids:
+        if logical_id in opt_ids:
             optional_count += 1
             continue
 
@@ -4853,7 +5506,6 @@ def compute_coverage_view(
         else None
     )
 
-    gaps_tuple = tuple(gap_refs)
     all_required_done = (
         known_required_count is not None
         and known_required_count > 0
@@ -4901,8 +5553,8 @@ def compute_coverage_view(
         full_fulfillment=full_fulfillment,
         known_plan_fraction=known_plan_fraction,
         gap_refs=gaps_tuple,
-        current_work_refs=tuple(current_work_refs),
-        next_work_refs=tuple(next_work_refs),
+        current_work_refs=cur_refs_tuple,
+        next_work_refs=next_refs_tuple,
     )
 
 
