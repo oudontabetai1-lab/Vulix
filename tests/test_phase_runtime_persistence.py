@@ -1461,3 +1461,22 @@ def test_reconcile_lineage_head_rejects_nonpositive_revision_bad_epoch_status_an
     head_path.write_bytes(valid_bytes)
     res_ok = reconcile_lineage_head(base, "lin-rec-neg")
     assert res_ok.reconciled is True
+
+
+def test_reconciled_lineage_head_default_receipt_index_immutable_and_factory():
+    """ReconciledLineageHead uses default_factory for immutable empty receipt_index (Python 3.11+ safe)."""
+    from dataclasses import MISSING, fields as dc_fields
+    from wscan.phase_runtime import ReconciledLineageHead
+
+    receipt_field = next(f for f in dc_fields(ReconciledLineageHead) if f.name == "receipt_index")
+    assert receipt_field.default is MISSING
+    assert receipt_field.default_factory is not MISSING
+
+    head_a = ReconciledLineageHead(lineage_id="lin-default-a", reconciled=False)
+    head_b = ReconciledLineageHead(lineage_id="lin-default-b", reconciled=False)
+    assert isinstance(head_a.receipt_index, MappingProxyType)
+    assert isinstance(head_b.receipt_index, MappingProxyType)
+    assert dict(head_a.receipt_index) == {}
+    assert head_a.receipt_index is not head_b.receipt_index
+    with pytest.raises(TypeError):
+        head_a.receipt_index["cmd-1"] = None  # type: ignore[index]

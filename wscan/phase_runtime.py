@@ -32,7 +32,7 @@ import stat
 import threading
 import time
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
@@ -804,7 +804,9 @@ class ReconciledLineageHead:
     head_checkpoint: cp.CheckpointState | None = None
     head_scan_dir: Path | None = None
     ancestor_chain: tuple[pc.SourceRef, ...] = ()
-    receipt_index: Mapping[str, pc.CommandReceipt] = MappingProxyType({})
+    receipt_index: Mapping[str, pc.CommandReceipt] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
     unreconciled_reason: str | None = None
     conflicting_heads: tuple[pc.SourceRef, ...] = ()
 
