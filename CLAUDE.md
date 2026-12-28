@@ -152,12 +152,22 @@ python main.py scan http://127.0.0.1:8000 --checks xss sqli --no-monitor --llm n
 3. **Attack** … 標準掃射 → 適応(`adaptive_payload.py`) → チェーン/格納型(`chain_scanner.py`) → マルチパラメータ。並列ワーカー対応。
 4. **Report** … `output/<timestamp>/` へ出力（`report.py` / `sarif.py` / `reproduction.py` / `remediation.py`）。監査ログは `request_logger.py`。
 
+通常の serve/CLI scan は、この既存処理の区切りを Prepare / Discover / Explore / Validate /
+Finalize の訪問として `PhaseRunOwner` に記録する（Plan と Attack は Explore、ログイン後の
+再巡回は新しい Discover 訪問）。`record_phase_execution` は入口が有効化し、owner は checkpoint
+復元後、対象への送信前に作る。記録専用は作成時固定で、操作・送信判断・controller fence は持たない。
+作業と送信の復元は従来の checkpoint を使い、記録専用 snapshot の authority continuation は拒否する。
+記録失敗は未対応に固定し、従来の checkpoint 保存と終了判定を続ける。coverage 件数は unknown。
+記録専用は系譜管理ファイルを作らず、checkpoint 内の execution と検査内の writer lock のみを使う。
+再開では元の検査 ID と履歴非継承を残して新しい記録を始める。書き手不在の実行は読取りで不明とし、保存内容を修復しない。
+
 ### 主要モジュール（`wscan/`）
 | モジュール | 役割 |
 |---|---|
 | `engine.py` | 4フェーズの中枢。設定・スコープ・スキャナ実行を統括。SPA の JSON body は harvest→`json_injection_points`→`_run_json_injection_checks`（`_JSON_INJECTION_CHECKS`＝sqli/os/nosql/xss）で検査。nosql は値を `{"$ne":…}` 等の演算子 object へ置換、xss は HTML 応答への生反射のみ（`json_body_detect.py` の純粋関数が判定） |
 | `browser.py` | Playwright 操作。`NetworkCapture` が全 HTTP を捕捉（`request_logger` へ送る） |
 | `monitor.py` | FastAPI+WebSocket ダッシュボード（`MonitorServer`）。**`None` でも動く**（`--no-monitor`/バッチ） |
+| `phase_contract.py` / `phase_runtime.py` | 5フェーズの型・遷移 reducer と単一 checkpoint owner。通常検査の記録専用訪問、commit 後の読取り投影、writer lease の解放を管理。authority は既定のまま維持し、記録専用を送信証拠へ昇格させない |
 | `attack_planner.py` / `action_plan.py` | 攻撃計画とデータ構造 |
 | `adaptive_payload.py` / `payload_gen.py` / `payload_encoder.py` / `payload_learning.py` | バイパス生成(LLM)・ペイロード生成/符号化/成功率学習 |
 | `context_mutator.py` | **LLM不要**の決定論的な文脈適応ミューテーション（反射文脈判定＋breakout合成、純粋関数） |

@@ -2,6 +2,30 @@
 
 This document defines the canonical truth-source mapping, scan-launch handshake contract, monotonic event cursor rules, and completion classification rules for the Vulix `/app` dashboard.
 
+Normal scans started from the dashboard or `scan` CLI also record Prepare, Discover, Explore,
+Validate and Finalize visits. `scan_snapshot.data.phase_execution` contains their committed
+read-only projection; live `phase_execution` events carry the same projection after a phase commit.
+`GET /api/v1/scans/{scan_id}/execution` returns `{"phase_execution": ...}` under the same
+authentication rules as the other scan endpoints, with `Cache-Control: no-store`.
+Reading this endpoint, reconnecting or reloading does not start, resume or control a scan.
+
+The projection declares `recording_only: true`. It records phase visits, without recording
+action counts or proving Full coverage: these remain `null` or `unknown`. A finished scan can
+therefore have `observed_status: "done"` alongside phase `status: "partial"` and unknown coverage.
+The existing scan status and exit code retain their meanings. Saved histories without phase
+metadata return `availability: "legacy"` and `status: "unknown"`. Disabled checkpoints,
+unavailable phase storage and Agent/Hybrid scans return `availability: "unsupported"` with
+a reason code. A failed phase record stays unsupported for the rest of the scan and during
+resume; ordinary checkpoint work remains the source for resuming already completed work.
+Recording state lives only in that scan's `checkpoint.json`; recording creates no lineage
+control files. Its `.phase-recording.lock` is internal, excluded from downloads and request
+path inputs, and removed with the scan directory. Resuming starts a fresh phase history,
+records the source scan ID and `recording_history_inherited: false`, and preserves ordinary
+checkpoint work. A stopped writer with a saved running state returns unsupported/unknown
+with `phase_writer_interrupted`; reads never repair saved state. Corrupt metadata returns
+`phase_history_unreadable`, rather than legacy. Deleted scans return 404.
+These additions do not introduce depth selection, phase controls or new screen behavior.
+
 ---
 
 ## 1. Truth-Source Mapping Table

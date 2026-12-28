@@ -3438,6 +3438,7 @@ async def run_agent(args):
 
     if getattr(args, "no_monitor", False):
         monitor = MonitorServer(port=args.port)
+        monitor.bind_phase_owner(None, unavailable_reason="mode_unsupported")
         engine = AgentEngine(
             url=args.url,
             report_lang=getattr(args, "report_lang", _CFG.get("report_lang", "ja")),
@@ -3477,6 +3478,7 @@ async def run_agent(args):
 
     # With monitoring dashboard
     monitor = MonitorServer(port=args.port)
+    monitor.bind_phase_owner(None, unavailable_reason="mode_unsupported")
     _apply_ws_origins(monitor)
     config = uvicorn.Config(
         app=monitor.app,
@@ -4141,6 +4143,7 @@ async def run_scan(args):
 
         try:
             engine = ScanEngine(**_engine_kwargs(None))
+            engine.record_phase_execution = True
         except BudgetConfigError as exc:
             return _budget_setup_failed(exc)
         try:
@@ -4178,6 +4181,7 @@ async def run_scan(args):
 
         try:
             engine = ScanEngine(**_engine_kwargs(monitor))
+            engine.record_phase_execution = True
             dashboard_url = get_dashboard_url(
                 args.port,
                 monitor=getattr(engine, "monitor", None),
@@ -4501,6 +4505,8 @@ async def run_serve(args):
         url = cfg.get("url", "").strip()
         # 画面が伏せて送り返した URL はここで実値に戻す。配信・保存には submitted を使う。
         submitted, cfg = cfg, merge_exclusions(restore_config_urls(cfg, monitor.default_scan_cfg), _CFG)
+        if cfg.get("agent_mode") or cfg.get("hybrid_mode"):
+            monitor.bind_phase_owner(None, unavailable_reason="mode_unsupported")
         monitor.url_masks = restored_url_masks(submitted, cfg)
         args._scan_terminal_status = None
         from wscan.engine import env_overridden_settings
@@ -5168,6 +5174,7 @@ async def run_serve(args):
                     )
                 ),
             )
+            engine.record_phase_execution = not bool(cfg.get("hybrid_mode"))
             if shared_llm_budget is not None:
                 engine.payload_gen.scan_budget_state = shared_llm_budget
                 shared_llm_budget.on_change = engine._persist_llm_usage
