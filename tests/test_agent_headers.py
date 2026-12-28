@@ -1541,11 +1541,22 @@ class AgentNetworkScopeGuardTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AgentAuthenticatedProxyFetchTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def _attach_relay(scanner):
+        scanner._proxy_relay = SimpleNamespace(
+            url="http://relay-user:relay-pass@127.0.0.1:41000",
+            username="relay-user",
+            password="relay-pass",
+        )
+        return scanner
+
     async def test_authenticated_proxy_preserves_handle_auth_requests_on_fetch_enable(self):
-        scanner = AgentBrowserScanner(
-            "http://fixture.test",
-            extra_headers={"Authorization": "Bearer test-token"},
-            proxy="http://proxy-user:secret-pass@127.0.0.1:8080",
+        scanner = self._attach_relay(
+            AgentBrowserScanner(
+                "http://fixture.test",
+                extra_headers={"Authorization": "Bearer test-token"},
+                proxy="http://proxy-user:secret-pass@127.0.0.1:8080",
+            )
         )
         session = _RequestScopedHeaderSession()
 
@@ -1613,31 +1624,32 @@ class AgentAuthenticatedProxyFetchTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsNone(session.fetch_registration.auth_callback)
 
-    async def test_proxy_auth_callback_responds_to_407_with_credentials(self):
-        scanner = AgentBrowserScanner(
-            "http://fixture.test",
-            extra_headers={"Authorization": "Bearer test-token"},
-            proxy="http://proxy-user:secret-pass@127.0.0.1:8080",
+    async def test_proxy_auth_callback_responds_to_407_with_relay_credentials_once(self):
+        scanner = self._attach_relay(
+            AgentBrowserScanner(
+                "http://fixture.test",
+                extra_headers={"Authorization": "Bearer test-token"},
+                proxy="http://proxy-user:secret-pass@127.0.0.1:8080",
+            )
         )
         session = _RequestScopedHeaderSession()
         await scanner._enable_request_scoped_headers(session)
 
-        session.fetch_registration.auth_callback(
-            {
-                "requestId": "auth-req-1",
-                "authChallenge": {
-                    "source": "Proxy",
-                    "origin": "http://127.0.0.1:8080",
-                },
+        challenge = {
+            "requestId": "auth-req-1",
+            "authChallenge": {
+                "source": "Proxy",
+                "origin": "http://127.0.0.1:41000",
             },
-            "event-session",
-        )
+        }
+        session.fetch_registration.auth_callback(challenge, "event-session")
+        session.fetch_registration.auth_callback(challenge, "event-session")
         await asyncio.gather(*tuple(scanner._request_event_tasks))
 
         auth_calls = [
             call for call in session.fetch_commands.calls if call[0] == "continueWithAuth"
         ]
-        self.assertEqual(len(auth_calls), 1)
+        self.assertEqual(len(auth_calls), 2)
         self.assertEqual(
             auth_calls[0],
             (
@@ -1646,20 +1658,36 @@ class AgentAuthenticatedProxyFetchTests(unittest.IsolatedAsyncioTestCase):
                     "requestId": "auth-req-1",
                     "authChallengeResponse": {
                         "response": "ProvideCredentials",
-                        "username": "proxy-user",
-                        "password": "secret-pass",
+                        "username": "relay-user",
+                        "password": "relay-pass",
                     },
                 },
                 "event-session",
             ),
         )
+        self.assertEqual(
+            auth_calls[1],
+            (
+                "continueWithAuth",
+                {
+                    "requestId": "auth-req-1",
+                    "authChallengeResponse": {
+                        "response": "CancelAuth",
+                    },
+                },
+                "event-session",
+            ),
+        )
+        self.assertNotIn("secret-pass", str(auth_calls))
         self.assertFalse(scanner._proxy_auth_failed)
 
     async def test_proxy_auth_callback_responds_to_non_proxy_challenge_with_default(self):
-        scanner = AgentBrowserScanner(
-            "http://fixture.test",
-            extra_headers={"Authorization": "Bearer test-token"},
-            proxy="http://proxy-user:secret-pass@127.0.0.1:8080",
+        scanner = self._attach_relay(
+            AgentBrowserScanner(
+                "http://fixture.test",
+                extra_headers={"Authorization": "Bearer test-token"},
+                proxy="http://proxy-user:secret-pass@127.0.0.1:8080",
+            )
         )
         session = _RequestScopedHeaderSession()
         await scanner._enable_request_scoped_headers(session)
@@ -1696,11 +1724,13 @@ class AgentAuthenticatedProxyFetchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_proxy_auth_failure_is_observable_without_leaking_password(self):
         monitor = SimpleNamespace(emit_status=AsyncMock())
-        scanner = AgentBrowserScanner(
-            "http://fixture.test",
-            extra_headers={"Authorization": "Bearer test-token"},
-            proxy="http://proxy-user:secret-pass@127.0.0.1:8080",
-            monitor=monitor,
+        scanner = self._attach_relay(
+            AgentBrowserScanner(
+                "http://fixture.test",
+                extra_headers={"Authorization": "Bearer test-token"},
+                proxy="http://proxy-user:secret-pass@127.0.0.1:8080",
+                monitor=monitor,
+            )
         )
         session = _RequestScopedHeaderSession(fail_auth_continue=True)
         await scanner._enable_request_scoped_headers(session)
@@ -1710,7 +1740,7 @@ class AgentAuthenticatedProxyFetchTests(unittest.IsolatedAsyncioTestCase):
                 "requestId": "auth-req-fail",
                 "authChallenge": {
                     "source": "Proxy",
-                    "origin": "http://127.0.0.1:8080",
+                    "origin": "http://127.0.0.1:41000",
                 },
             },
             "event-session",
@@ -1723,14 +1753,18 @@ class AgentAuthenticatedProxyFetchTests(unittest.IsolatedAsyncioTestCase):
         status_msg = monitor.emit_status.await_args[0][0]
         self.assertIn("プロキシ認証チャレンジ(407)への応答に失敗しました", status_msg)
         self.assertNotIn("secret-pass", status_msg)
+        self.assertNotIn("relay-pass", status_msg)
         for reason in scanner._proxy_auth_failure_reasons:
             self.assertNotIn("secret-pass", reason)
+            self.assertNotIn("relay-pass", reason)
 
     async def test_attached_target_preserves_handle_auth_requests(self):
-        scanner = AgentBrowserScanner(
-            "http://fixture.test",
-            extra_headers={"Authorization": "Bearer test-token"},
-            proxy="http://proxy-user:secret-pass@127.0.0.1:8080",
+        scanner = self._attach_relay(
+            AgentBrowserScanner(
+                "http://fixture.test",
+                extra_headers={"Authorization": "Bearer test-token"},
+                proxy="http://proxy-user:secret-pass@127.0.0.1:8080",
+            )
         )
         session = _RequestScopedHeaderSession(target_events=True)
         await scanner._enable_request_scoped_headers(session)

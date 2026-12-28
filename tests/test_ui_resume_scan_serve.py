@@ -105,11 +105,15 @@ def test_interrupted_scan_resumes_from_history_without_resending_done_units(targ
           set('cfgLlm', 'none');
           set('cfgDepth', '2');
           set('cfgDelay', '0');
+          set('cfgMaxPayloads', '2');
           document.querySelectorAll('#setupChecks input[data-check]').forEach((c) => {
             c.checked = c.dataset.check === 'xss';
           });
-          const toggles = {headless: true, open_report: false, adaptive_payloads: false,
-            enable_ai_analysis: false, enable_sitemap_crawl: false, enable_payload_learning: false};
+          const toggles = {headless: true, open_report: false, fast_mode: true,
+            use_planner: false, enable_waf_detection: false,
+            spa_crawl: false, auto_spa_crawl: false,
+            adaptive_payloads: false, enable_ai_analysis: false,
+            enable_sitemap_crawl: false, enable_payload_learning: false};
           Object.entries(toggles).forEach(([name, on]) => {
             document.querySelector(`input[data-toggle="${name}"]`).checked = on;
           });

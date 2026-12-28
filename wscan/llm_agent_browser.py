@@ -31,20 +31,20 @@ import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, TYPE_CHECKING
-from urllib.parse import parse_qsl, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qsl, urljoin, urlparse, urlsplit, urlunparse
 
 from rich.console import Console
 from rich.rule import Rule
 from . import output_masks
+from .proxy_relay import start_proxy_relay
 from .url_normalize import (
     endpoint_identity,
-    extract_proxy_credentials,
-    has_proxy_auth,
     normalize_proxy_endpoint,
     normalize_proxy_server,
     route_aware_identity,
     split_proxy_credentials,
 )
+from .url_scope import redact_config_url
 
 from .header_scope import (
     _BLANK_URLS as _BLANK_URLS,  # re-export: tests/external callers
@@ -82,6 +82,9 @@ if TYPE_CHECKING:
 console = Console()
 
 _TARGET_HANDLER_TIMEOUT_SECONDS = 3.0
+_BROWSER_KILL_TIMEOUT_SECONDS = 10.0
+_MAX_PROXY_AUTH_TRACKED_PER_SESSION = 256
+_MAX_PROXY_AUTH_TRACKED_TOTAL = 512
 
 
 def _agent_network_block_reason(request: dict, policy: ScopePolicy, *, auth_phase=False,
@@ -1596,6 +1599,10 @@ class AgentBrowserScanner:
         self._proxy_auth_failed_warned = False
         self._proxy_auth_failed = False
         self._proxy_auth_failure_reasons: list[str] = []
+        self._proxy_relay = None
+        self._proxy_auth_answered: dict[str, dict[str, None]] = {}
+        self._proxy_auth_network_to_fetch: dict[str, dict[str, str]] = {}
+        self._network_cleanup_client = None
         self._active_session = None
         self._step_count = 0
         self._episode_offset = 0
@@ -2066,16 +2073,163 @@ class AgentBrowserScanner:
         else:
             self._headers_applied = True
 
+    def _clear_proxy_auth_tracking(self) -> None:
+        self._proxy_auth_answered.clear()
+        self._proxy_auth_network_to_fetch.clear()
+
+    def _forget_proxy_auth_session(self, session_id: str) -> None:
+        key = str(session_id or "")
+        if not key:
+            return
+        self._proxy_auth_answered.pop(key, None)
+        self._proxy_auth_network_to_fetch.pop(key, None)
+
+    def _forget_proxy_auth_request(self, session_id: str, request_id: str) -> None:
+        if not request_id:
+            return
+        key = str(session_id or "")
+        net_map = self._proxy_auth_network_to_fetch.get(key)
+        fetch_id = net_map.pop(request_id, None) if net_map is not None else None
+        if net_map is not None and not net_map:
+            self._proxy_auth_network_to_fetch.pop(key, None)
+        answered = self._proxy_auth_answered.get(key)
+        if answered is not None:
+            answered.pop(request_id, None)
+            if fetch_id:
+                answered.pop(fetch_id, None)
+            if not answered:
+                self._proxy_auth_answered.pop(key, None)
+
+    def _record_proxy_auth_network_id(
+        self, session_id: str, fetch_request_id: str, network_id: str
+    ) -> None:
+        if not fetch_request_id or not network_id:
+            return
+        key = str(session_id or "")
+        net_map = self._proxy_auth_network_to_fetch.setdefault(key, {})
+        net_map[network_id] = fetch_request_id
+        self._trim_proxy_auth_tracking(
+            self._proxy_auth_network_to_fetch,
+            key,
+            per_session=_MAX_PROXY_AUTH_TRACKED_PER_SESSION,
+            total_limit=_MAX_PROXY_AUTH_TRACKED_TOTAL,
+        )
+
+    def _mark_proxy_auth_attempt(self, session_id: str, request_id: str) -> bool:
+        """初回応答なら記録して True、同じ要求の 2 回目なら記録を消して False を返す。"""
+        key = str(session_id or "")
+        answered = self._proxy_auth_answered.get(key)
+        if answered is not None and request_id in answered:
+            # CancelAuth で打ち切った要求には次が来ないため、記録を残さない。
+            answered.pop(request_id, None)
+            if not answered:
+                self._proxy_auth_answered.pop(key, None)
+            return False
+        if answered is None:
+            answered = {}
+            self._proxy_auth_answered[key] = answered
+        answered[request_id] = None
+        self._trim_proxy_auth_tracking(
+            self._proxy_auth_answered,
+            key,
+            per_session=_MAX_PROXY_AUTH_TRACKED_PER_SESSION,
+            total_limit=_MAX_PROXY_AUTH_TRACKED_TOTAL,
+        )
+        return True
+
+    @staticmethod
+    def _trim_proxy_auth_tracking(
+        buckets: dict[str, dict[str, Any]],
+        session_key: str,
+        *,
+        per_session: int,
+        total_limit: int,
+    ) -> None:
+        bucket = buckets.get(session_key)
+        if bucket is not None:
+            while len(bucket) > per_session:
+                bucket.pop(next(iter(bucket)), None)
+            if not bucket:
+                buckets.pop(session_key, None)
+        total = sum(len(items) for items in buckets.values())
+        while total > total_limit and buckets:
+            oldest_session = next(iter(buckets))
+            oldest_bucket = buckets[oldest_session]
+            if oldest_bucket:
+                oldest_bucket.pop(next(iter(oldest_bucket)), None)
+                total -= 1
+            if not oldest_bucket:
+                buckets.pop(oldest_session, None)
+
+    @staticmethod
+    def _consume_abandoned_task_exception(task: asyncio.Task) -> None:
+        """待たずに打ち切った task の例外を回収し、未回収例外の警告を防ぐ。"""
+        if task.cancelled():
+            return
+        try:
+            task.exception()
+        except BaseException:
+            pass
+
+    async def _run_bounded_teardown(self, coro, timeout: float):
+        """期限切れ時は task を cancel して待たずに抜ける。外側の取り消しは cancel 後に再送出する。"""
+        task = asyncio.create_task(coro)
+        task.add_done_callback(self._consume_abandoned_task_exception)
+        try:
+            _done, pending = await asyncio.wait({task}, timeout=timeout)
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+        if pending:
+            task.cancel()
+            raise asyncio.TimeoutError()
+        if task.cancelled():
+            raise asyncio.CancelledError()
+        exc = task.exception()
+        if exc is not None:
+            raise exc
+        return task.result()
+
+    async def _close_browser_session(self, browser) -> None:
+        """ブラウザセッションを期限付きで終了する。取り消しを握りつぶして戻らない kill でも中継終了へ進む。"""
+        closer = browser.kill if hasattr(browser, "kill") else browser.stop
+        try:
+            coro = closer()
+        except Exception as exc:
+            console.print(f"[yellow]ブラウザ終了エラー: {exc}[/yellow]")
+            return
+        try:
+            await self._run_bounded_teardown(coro, _BROWSER_KILL_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            console.print(
+                f"[yellow]ブラウザ終了がタイムアウトしました（{_BROWSER_KILL_TIMEOUT_SECONDS:.0f}秒）[/yellow]"
+            )
+        except Exception as exc:
+            console.print(f"[yellow]ブラウザ終了エラー: {exc}[/yellow]")
+
+    async def _close_proxy_relay(self) -> None:
+        """認証付き proxy 中継と要求ごとの認証追跡を必ず閉じる。"""
+        relay = self._proxy_relay
+        self._proxy_relay = None
+        self._clear_proxy_auth_tracking()
+        self._network_cleanup_client = None
+        if relay is not None:
+            await relay.close()
+
     async def _enable_fetch_for_cdp_target(
         self,
         cdp_client,
         cdp_session_id: str,
         target_id: str,
-        session=None,
     ) -> bool:
         """現在の client/session で未設定なら Fetch を有効化する。"""
         fetch_commands = None
+        fetch_registration = None
         existing_auth_handler = None
+        network_registration = None
+        existing_finished_handler = None
+        existing_failed_handler = None
+        registered_network_cleanup = False
         has_auth = False
         try:
             if not target_id:
@@ -2087,17 +2241,14 @@ class AgentBrowserScanner:
             fetch_commands = cdp_client.send.Fetch
             fetch_registration = cdp_client.register.Fetch
 
-            active_session = session or getattr(self, "_active_session", None)
-            has_auth = has_proxy_auth(self.proxy, active_session)
-            proxy_username, proxy_password = extract_proxy_credentials(
-                self.proxy, active_session
-            )
+            has_auth = self._proxy_relay is not None
 
             # cdp_use 1.4.5 / browser-use 0.12.6 の EventRegistry は async
             # callback を await する。Fetch.enable より先に登録し、有効化直後の
             # requestPaused に未処理区間が生じないようにする。
             async def _continue_paused_request(event, event_session_id=None):
                 request_id = None
+                network_id = ""
                 continued = False
                 request_url = ""
                 continue_session_id = event_session_id or cdp_session_id
@@ -2106,6 +2257,7 @@ class AgentBrowserScanner:
                     if not request_id:
                         await self._record_network_guard_error("request_id_missing")
                         return
+                    network_id = str(event.get("networkId") or event.get("network_id") or "")
 
                     request = event.get("request") or {}
                     request_url = request.get("url") or ""
@@ -2192,6 +2344,11 @@ class AgentBrowserScanner:
                                 )
                             return
 
+                    if self._proxy_relay is not None and network_id:
+                        self._record_proxy_auth_network_id(
+                            continue_session_id, str(request_id), network_id
+                        )
+
                     try:
                         await asyncio.wait_for(
                             fetch_commands.continueRequest(
@@ -2206,6 +2363,10 @@ class AgentBrowserScanner:
                             phase_owner.release_cdp_fetch_request(cdp_lid, completed=continued)
                 except Exception:
                     # 判定や continueRequest の例外では理由を記録し、同じ request を fail にする。
+                    if request_id:
+                        self._forget_proxy_auth_request(continue_session_id, str(request_id))
+                        if network_id:
+                            self._forget_proxy_auth_request(continue_session_id, network_id)
                     if request_id and not continued:
                         await self._record_network_guard_error("policy_error", request_url)
                         continued = True
@@ -2237,60 +2398,53 @@ class AgentBrowserScanner:
                     challenge = event.get("authChallenge") or event.get("auth_challenge") or {}
                     source = str(challenge.get("source") or "").lower()
                     if source == "proxy":
-                        # プロキシ認証チャレンジへの応答
-                        if proxy_username is not None and proxy_password is not None:
-                            if hasattr(fetch_commands, "continueWithAuth"):
-                                await asyncio.wait_for(
-                                    fetch_commands.continueWithAuth(
-                                        params={
-                                            "requestId": request_id,
-                                            "authChallengeResponse": {
-                                                "response": "ProvideCredentials",
-                                                "username": proxy_username,
-                                                "password": proxy_password,
-                                            },
-                                        },
-                                        session_id=continue_session_id,
-                                    ),
-                                    timeout=3.0,
-                                )
+                        # 中継の使い捨て資格情報で 1 要求につき 1 回だけ応答する。
+                        # 2 回目以降は打ち切り、上流の認証失敗等で 407 を繰り返さない。
+                        active_relay = self._proxy_relay
+                        if active_relay is not None:
+                            if self._mark_proxy_auth_attempt(
+                                continue_session_id, str(request_id)
+                            ):
+                                auth_response = {
+                                    "response": "ProvideCredentials",
+                                    "username": active_relay.username,
+                                    "password": active_relay.password,
+                                }
                             else:
-                                await self._warn_proxy_auth_failed(
-                                    "CDP client does not support continueWithAuth"
-                                )
+                                auth_response = {"response": "CancelAuth"}
                         else:
-                            await self._warn_proxy_auth_failed(
-                                "プロキシ認証情報が未設定のため407チャレンジへ応答できません"
-                            )
-                            if hasattr(fetch_commands, "continueWithAuth"):
-                                await asyncio.wait_for(
-                                    fetch_commands.continueWithAuth(
-                                        params={
-                                            "requestId": request_id,
-                                            "authChallengeResponse": {
-                                                "response": "CancelAuth",
-                                            },
-                                        },
-                                        session_id=continue_session_id,
-                                    ),
-                                    timeout=3.0,
+                            if self._accept_request_events:
+                                await self._warn_proxy_auth_failed(
+                                    "プロキシ中継が未起動のため407チャレンジへ応答できません"
                                 )
+                            auth_response = {"response": "CancelAuth"}
+                        await asyncio.wait_for(
+                            fetch_commands.continueWithAuth(
+                                params={
+                                    "requestId": request_id,
+                                    "authChallengeResponse": auth_response,
+                                },
+                                session_id=continue_session_id,
+                            ),
+                            timeout=3.0,
+                        )
                     else:
                         # プロキシ以外の認証（サーバ401など）はブラウザの既定処理に委ねる
-                        if hasattr(fetch_commands, "continueWithAuth"):
-                            await asyncio.wait_for(
-                                fetch_commands.continueWithAuth(
-                                    params={
-                                        "requestId": request_id,
-                                        "authChallengeResponse": {
-                                            "response": "Default",
-                                        },
+                        await asyncio.wait_for(
+                            fetch_commands.continueWithAuth(
+                                params={
+                                    "requestId": request_id,
+                                    "authChallengeResponse": {
+                                        "response": "Default",
                                     },
-                                    session_id=continue_session_id,
-                                ),
-                                timeout=3.0,
-                            )
+                                },
+                                session_id=continue_session_id,
+                            ),
+                            timeout=3.0,
+                        )
                 except Exception as exc:
+                    if request_id:
+                        self._forget_proxy_auth_request(continue_session_id, str(request_id))
                     # パスワードなどの秘匿情報を漏らさず、失敗を可視化する
                     await self._warn_proxy_auth_failed(f"{type(exc).__name__}")
 
@@ -2349,12 +2503,45 @@ class AgentBrowserScanner:
             enable_params = {"patterns": [{"urlPattern": "*"}]}
             if has_auth:
                 enable_params["handleAuthRequests"] = True
-                if hasattr(cdp_client, "_event_registry"):
-                    existing_auth_handler = getattr(
-                        cdp_client._event_registry, "_handlers", {}
-                    ).get("Fetch.authRequired")
-                if hasattr(fetch_registration, "authRequired"):
-                    fetch_registration.authRequired(_on_auth_challenge)
+                event_registry = getattr(cdp_client, "_event_registry", None)
+                handlers = getattr(event_registry, "_handlers", {}) if event_registry is not None else {}
+                existing_auth_handler = handlers.get("Fetch.authRequired")
+                fetch_registration.authRequired(_on_auth_challenge)
+
+                # 要求の完了・失敗で _proxy_auth_answered の記録を解放する。
+                network_registration = getattr(cdp_client.register, "Network", None)
+                if (
+                    network_registration is not None
+                    and self._network_cleanup_client is not cdp_client
+                ):
+                    existing_finished_handler = handlers.get("Network.loadingFinished")
+                    existing_failed_handler = handlers.get("Network.loadingFailed")
+
+                    def _on_loading_finished(event, event_session_id=None):
+                        req_id = event.get("requestId") or event.get("request_id")
+                        if req_id:
+                            self._forget_proxy_auth_request(
+                                event_session_id or cdp_session_id, str(req_id)
+                            )
+                        if existing_finished_handler is not None:
+                            return existing_finished_handler(event, event_session_id)
+                        return None
+
+                    def _on_loading_failed(event, event_session_id=None):
+                        req_id = event.get("requestId") or event.get("request_id")
+                        if req_id:
+                            self._forget_proxy_auth_request(
+                                event_session_id or cdp_session_id, str(req_id)
+                            )
+                        if existing_failed_handler is not None:
+                            return existing_failed_handler(event, event_session_id)
+                        return None
+
+                    if hasattr(network_registration, "loadingFinished"):
+                        network_registration.loadingFinished(_on_loading_finished)
+                    if hasattr(network_registration, "loadingFailed"):
+                        network_registration.loadingFailed(_on_loading_failed)
+                    registered_network_cleanup = True
 
             await asyncio.wait_for(
                 fetch_commands.enable(
@@ -2367,10 +2554,20 @@ class AgentBrowserScanner:
             # 登録または有効化が部分的に成功していても paused request を残さない。
             if has_auth:
                 try:
-                    if existing_auth_handler is not None and hasattr(fetch_registration, "authRequired"):
+                    event_registry = getattr(cdp_client, "_event_registry", None)
+                    if existing_auth_handler is not None and fetch_registration is not None:
                         fetch_registration.authRequired(existing_auth_handler)
-                    elif hasattr(cdp_client, "_event_registry"):
-                        cdp_client._event_registry.unregister("Fetch.authRequired")
+                    elif event_registry is not None:
+                        event_registry.unregister("Fetch.authRequired")
+                    if registered_network_cleanup and network_registration is not None:
+                        if existing_finished_handler is not None and hasattr(network_registration, "loadingFinished"):
+                            network_registration.loadingFinished(existing_finished_handler)
+                        elif event_registry is not None:
+                            event_registry.unregister("Network.loadingFinished")
+                        if existing_failed_handler is not None and hasattr(network_registration, "loadingFailed"):
+                            network_registration.loadingFailed(existing_failed_handler)
+                        elif event_registry is not None:
+                            event_registry.unregister("Network.loadingFailed")
                 except Exception:
                     pass
             if fetch_commands is not None:
@@ -2383,6 +2580,8 @@ class AgentBrowserScanner:
                     pass
             return False
 
+        if registered_network_cleanup:
+            self._network_cleanup_client = cdp_client
         self._fetch_enabled_targets[target_id] = session_key
         return True
 
@@ -2400,7 +2599,6 @@ class AgentBrowserScanner:
                 cdp_session.cdp_client,
                 cdp_session.session_id,
                 target_id,
-                session=session,
             )
         except Exception:
             return False
@@ -2460,7 +2658,6 @@ class AgentBrowserScanner:
                     cdp_client,
                     cdp_session_id,
                     target_id,
-                    session=getattr(self, "_active_session", None),
                 )
             if enabled:
                 await cdp_client.send.Target.setAutoAttach(
@@ -2511,11 +2708,16 @@ class AgentBrowserScanner:
 
         event_registry = None
         existing_handler = None
+        existing_detached_handler = None
         target_registration = None
+        registered_detached = False
         try:
             event_registry = cdp_client._event_registry
             existing_handler = event_registry._handlers.get(
                 "Target.attachedToTarget"
+            )
+            existing_detached_handler = event_registry._handlers.get(
+                "Target.detachedFromTarget"
             )
             target_registration = cdp_client.register.Target
 
@@ -2548,7 +2750,18 @@ class AgentBrowserScanner:
                 task.add_done_callback(self._target_event_tasks.discard)
                 return None
 
+            def _on_detached(event, event_session_id=None):
+                detached_sid = event.get("sessionId") or event.get("session_id") or ""
+                if detached_sid:
+                    self._forget_proxy_auth_session(str(detached_sid))
+                if existing_detached_handler is not None:
+                    return existing_detached_handler(event, event_session_id)
+                return None
+
             target_registration.attachedToTarget(_on_attached)
+            if hasattr(target_registration, "detachedFromTarget"):
+                target_registration.detachedFromTarget(_on_detached)
+                registered_detached = True
             await cdp_client.send.Target.setAutoAttach(
                 params={
                     "autoAttach": True,
@@ -2563,6 +2776,11 @@ class AgentBrowserScanner:
                     target_registration.attachedToTarget(existing_handler)
                 else:
                     event_registry.unregister("Target.attachedToTarget")
+                if registered_detached:
+                    if existing_detached_handler is not None:
+                        target_registration.detachedFromTarget(existing_detached_handler)
+                    else:
+                        event_registry.unregister("Target.detachedFromTarget")
             except Exception:
                 pass
             return False
@@ -2631,7 +2849,7 @@ class AgentBrowserScanner:
             # バージョン差異や起動失敗時も秘匿値を出さず Agent を継続する。
             await self._warn_header_application_failed()
 
-    async def _capture_auth_state(self, browser) -> None:
+    async def _capture_auth_state(self, browser, *, timeout: float | None = None) -> None:
         """Capture browser context cookies and storage_state before session close.
 
         teardown（_drain_browser_event_tasks 後）に呼ばれるため、新規 CDP ページ
@@ -2643,14 +2861,50 @@ class AgentBrowserScanner:
             normalize_storage_tokens,
         )
 
-        cookies, cookie_err = await capture_browser_cookies(browser)
-        self._note_capture_failure("cookie", cookie_err)
-        storage, storage_err = await capture_browser_storage_state(browser)
-        self._note_capture_failure("storage", storage_err)
+        loop = asyncio.get_running_loop()
+        deadline = (loop.time() + timeout) if timeout is not None else None
+
+        async def _call(coro):
+            if deadline is None:
+                return await coro
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                coro.close()
+                raise asyncio.TimeoutError()
+            return await self._run_bounded_teardown(coro, remaining)
+
+        cookies: list[dict] = []
+        storage: dict = {}
+        stage = "cookie"
+        try:
+            try:
+                cookies, cookie_err = await _call(capture_browser_cookies(browser))
+                self._note_capture_failure("cookie", cookie_err)
+            except asyncio.TimeoutError:
+                self._note_capture_failure("cookie", "TimeoutError")
+                cookies = []
+            # storage 取得が期限切れになっても取得済み Cookie と秘密登録を失わない。
+            if cookies:
+                self._register_cookie_secrets(cookies)
+                self.captured_cookies = cookies
+            else:
+                self.captured_cookies = []
+
+            stage = "storage"
+            try:
+                storage, storage_err = await _call(capture_browser_storage_state(browser))
+                self._note_capture_failure("storage", storage_err)
+            except asyncio.TimeoutError:
+                self._note_capture_failure("storage", "TimeoutError")
+                storage = {}
+        except asyncio.CancelledError:
+            self._note_capture_failure(stage, "cancelled")
+            raise
+
         if not cookies and isinstance(storage, dict) and storage.get("cookies"):
             cookies = [dict(c) for c in storage["cookies"] if isinstance(c, dict)]
-        self._register_cookie_secrets(cookies)
-        self.captured_cookies = cookies
+            self._register_cookie_secrets(cookies)
+            self.captured_cookies = cookies
         self.captured_storage_state = storage
         if isinstance(storage, dict) and storage.get("origins"):
             raw_items = [
@@ -2672,6 +2926,10 @@ class AgentBrowserScanner:
     # Public entry point
     # ------------------------------------------------------------------
 
+    def _record_proxy_error(self, code: str) -> None:
+        if code and code not in self._observability_notes:
+            self._observability_notes.append(code)
+
     def _build_browser_profile(self, profile_type):
         options = {
             "headless": self.headless,
@@ -2687,17 +2945,24 @@ class AgentBrowserScanner:
             }),
             "storage_state": self.storage_state or None,
         }
-        if self.proxy:
+        relay = self._proxy_relay
+        effective_proxy = relay.url if relay is not None else self.proxy
+        if effective_proxy:
             try:
                 from browser_use.browser.profile import ProxySettings
 
-                server, username, password = split_proxy_credentials(self.proxy)
-                proxy_kwargs = {"server": server, "bypass": "<-loopback>"}
-                if username is not None:
-                    proxy_kwargs["username"] = username
-                if password is not None:
-                    proxy_kwargs["password"] = password
-                options["proxy"] = ProxySettings(**proxy_kwargs)
+                server, username, _password = split_proxy_credentials(effective_proxy)
+                if (
+                    relay is None
+                    and username
+                    and urlsplit(server).scheme.lower() in ("http", "https")
+                ):
+                    raise RuntimeError(
+                        "認証付き proxy は中継（start_proxy_relay）経由で起動してください"
+                    )
+                # ブラウザと browser-use へは中継（または非認証 proxy）の URL と bypass だけを渡し、
+                # 資格情報は渡さない。中継の使い捨て認証は対象 session の CDP Fetch で応答する。
+                options["proxy"] = ProxySettings(server=server, bypass="<-loopback>")
                 return profile_type(**options)
             except Exception as exc:
                 raise RuntimeError(
@@ -2996,6 +3261,7 @@ class AgentBrowserScanner:
                 resume=self.resume,
                 secret_values=secrets_to_mask,
                 auth_secret_material=self._auth_secret_material(),
+                legacy_auth_secret_material=self._legacy_auth_secret_material(),
                 phase_owner=getattr(self, "phase_owner", None),
             )
             self._llm_budget.attach_checkpoint()
@@ -3437,6 +3703,8 @@ class AgentBrowserScanner:
                         *self._session_secret_values,
                     ),
                     auth_secret_material=self._auth_secret_material(),
+                    legacy_auth_context_hash=self._legacy_auth_context_hash(),
+                    legacy_auth_secret_material=self._legacy_auth_secret_material(),
                     agent_jit_context=self.agent_jit_context,
                     information_gain_shadow=self.information_gain_shadow,
                     phase_owner=getattr(self, "phase_owner", None),
@@ -3757,6 +4025,11 @@ class AgentBrowserScanner:
             self._apply_capability_manifest(controller)
 
             # 通常実行でも CDP Fetch を必ず使うため、guard 対応 BrowserSession に固定する。
+            # 認証付き HTTP(S) proxy は手元の中継を起動し、browser-use には中継 URL だけを渡す。
+            self._proxy_relay = await start_proxy_relay(
+                self.proxy,
+                on_error=self._record_proxy_error,
+            )
             browser_profile = self._build_browser_profile(BrowserProfile)
             browser = BrowserSession(browser_profile=browser_profile)
             agent_browser_arg = "browser_session"
@@ -3816,7 +4089,9 @@ class AgentBrowserScanner:
                     kwargs["use_vision"] = False
                     await note_text_only()
                     # 再生成するセッションも先に明示破棄する。
-                    await (browser.kill() if hasattr(browser, "kill") else browser.stop())
+                    await self._close_browser_session(browser)
+                    self._clear_proxy_auth_tracking()
+                    self._network_cleanup_client = None
                     browser = BrowserSession(browser_profile=self._build_browser_profile(BrowserProfile))
                     self._request_scoped_headers = await self._enable_request_scoped_headers(browser)
                     if not self._request_scoped_headers:
@@ -4218,20 +4493,22 @@ class AgentBrowserScanner:
                 ).value
             console.print(f"[red]エージェントスキャンエラー: {exc}[/red]")
         finally:
-            if browser is not None:
-                await self._drain_browser_event_tasks()
-                self._capture_quiet = bool(result.error)
-                try:
-                    await self._capture_auth_state(browser)
-                except Exception:
-                    pass
-                try:
+            try:
+                if browser is not None:
+                    await self._drain_browser_event_tasks()
+                    self._capture_quiet = bool(result.error)
+                    try:
+                        await self._capture_auth_state(
+                            browser, timeout=_BROWSER_KILL_TIMEOUT_SECONDS
+                        )
+                    except Exception:
+                        pass
                     # 共有セッションの寿命は episode ではなくハーネスが所有する。
-                    await (browser.kill() if hasattr(browser, "kill") else browser.stop())
-                except Exception as exc:
-                    console.print(f"[yellow]ブラウザ終了エラー: {exc}[/yellow]")
-            # browser stop が event callback を最後に配送する場合があるため、停止後も回収する。
-            await self._drain_browser_event_tasks()
+                    await self._close_browser_session(browser)
+                # browser stop が event callback を最後に配送する場合があるため、停止後も回収する。
+                await self._drain_browser_event_tasks()
+            finally:
+                await self._close_proxy_relay()
 
         if self._network_guard_failed:
             result.success = False
@@ -4415,8 +4692,17 @@ class AgentBrowserScanner:
         if needs_explorer:
             self._harness.requeue_role(AgentRole.EXPLORER)
 
-    def _auth_secret_material(self) -> str:
-        """resume 照合用の認証秘密（永続化しない）。harness が per-run salt 付き scrypt で照合する。"""
+    def _resolved_llm_base_url(self) -> str:
+        from . import llm_endpoint
+        if self.llm_provider in ("openai", "openai_compatible"):
+            return llm_endpoint.resolve_instance_base(self.llm_provider, self.llm_base_url)
+        return str(self.llm_base_url or "").strip().rstrip("/")
+
+    def _normalized_ollama_url(self) -> str:
+        return str(getattr(self, "ollama_url", "") or "").strip().rstrip("/")
+
+    def _legacy_auth_secret_material(self) -> str:
+        """旧 checkpoint 照合用の認証秘密（login_url 等の生 URL を含まない旧形式）。"""
         return json.dumps(
             {
                 "auth_user": self.auth_user,
@@ -4427,14 +4713,28 @@ class AgentBrowserScanner:
             ensure_ascii=False, sort_keys=True, separators=(",", ":"),
         )
 
-    def _auth_context_hash(self) -> str:
+    def _auth_secret_material(self) -> str:
+        """resume 照合用の認証秘密（永続化しない）。harness が per-run salt 付き scrypt で照合する。"""
+        return json.dumps(
+            {
+                "auth_user": self.auth_user,
+                "auth_pass": self.auth_pass,
+                "totp_secret": self.totp_secret,
+                "headers": sorted(self.extra_headers.items()),
+                "login_url": self.login_url,
+                "llm_base_url": self._resolved_llm_base_url(),
+                "ollama_url": self._normalized_ollama_url(),
+            },
+            ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        )
+
+    def _auth_context_hash(self, *, _redact_urls: bool = True) -> str:
         """秘密値を含めずに resume の非秘密な実行文脈の同一性を固定する。
 
-        パスワード・TOTP・ヘッダ値は無塩 SHA-256 で spec_hash（checkpoint/manifest に永続化）へ入れると
-        オフライン辞書攻撃が可能になるため、ここには入れず _auth_secret_material 経由で照合する。
+        パスワード・TOTP・ヘッダ値や URL 中の資格情報（userinfo/query/fragment）は無塩 SHA-256 で
+        永続化するとオフライン辞書攻撃が可能になるため、URL は伏せた形だけをここに入れ、生値は
+        _auth_secret_material 経由（per-run salt 付き scrypt）で照合する。
         """
-        from . import llm_endpoint
-
         storage_digest = ""
         if self.storage_state:
             try:
@@ -4443,9 +4743,16 @@ class AgentBrowserScanner:
                 ).hexdigest()
             except OSError:
                 storage_digest = f"unreadable:{self.storage_state}"
+        login_url = self.login_url
+        llm_base_url = self._resolved_llm_base_url()
+        ollama_url = self._normalized_ollama_url()
+        if _redact_urls:
+            login_url = redact_config_url(login_url)
+            llm_base_url = redact_config_url(llm_base_url)
+            ollama_url = redact_config_url(ollama_url)
         payload = json.dumps(
             {
-                "login_url": self.login_url,
+                "login_url": login_url,
                 "header_names": sorted(k.lower() for k in self.extra_headers),
                 "storage_state": storage_digest,
                 # LLM エンドポイントも resume 同一性に含める。provider/model 名だけだと、同じ
@@ -4454,12 +4761,8 @@ class AgentBrowserScanner:
                 # 正規化して安定化する。
                 # _build_llm と同じ解決（明示＞[互換のみ]env＞公式既定）で実効エンドポイントを hash する。
                 # 明示値だけだと env 設定の openai_compatible で別サーバへ resume し得る。
-                "llm_base_url": (
-                    llm_endpoint.resolve_instance_base(self.llm_provider, self.llm_base_url)
-                    if self.llm_provider in ("openai", "openai_compatible")
-                    else str(self.llm_base_url or "").strip().rstrip("/")
-                ),
-                "ollama_url": str(getattr(self, "ollama_url", "") or "").strip().rstrip("/"),
+                "llm_base_url": llm_base_url,
+                "ollama_url": ollama_url,
                 "proxy": normalize_proxy_endpoint(self.proxy),
             },
             ensure_ascii=False,
@@ -4469,6 +4772,10 @@ class AgentBrowserScanner:
         return hashlib.sha256(
             ("wscan-agent-auth-context-v1\0" + payload).encode("utf-8")
         ).hexdigest()
+
+    def _legacy_auth_context_hash(self) -> str:
+        """旧形式 checkpoint 照合専用（login_url 等を伏せない旧ハッシュ）。新規保存には使わない。"""
+        return self._auth_context_hash(_redact_urls=False)
 
     def _enqueue_observed_probe_work(self) -> int:
         """どの episode で見つかった URL も対象なら全 check の queue へ入れる。
