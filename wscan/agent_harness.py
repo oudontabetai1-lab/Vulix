@@ -1094,10 +1094,10 @@ class AgentHarness:
         ))
 
         self.notes_discarded = 0
+        migrate_legacy_spec_hash = False
         if resume:
             self.state = self._load_state()
             self.notes_discarded = getattr(self.state, "notes_discarded", 0)
-            migrate_legacy_spec_hash = False
             if self.state.spec_hash_format == SPEC_HASH_FORMAT_SALTED:
                 # 新形式は salt 付き scrypt でのみ照合する（旧形式へ格下げしない）。
                 state_salt = _require_ascii_str(self.state.auth_salt, "auth_salt")
@@ -1207,7 +1207,10 @@ class AgentHarness:
                 auth_salt=salt,
                 auth_fingerprint=_auth_fingerprint(auth_secret_material, salt),
             )
-        self.checkpoint()
+        if not self.checkpoint() and migrate_legacy_spec_hash:
+            raise ValueError(
+                "Agent resume failed: could not persist migrated checkpoint state"
+            )
 
     @property
     def remaining_steps(self) -> int:
@@ -2315,33 +2318,49 @@ class AgentHarness:
     def _migrate_legacy_manifest(self, new_spec_hash: str) -> None:
         """旧形式 manifest の spec_hash / spec_hash_format だけを原子的に新形式へ書き換える。
 
-        manifest が無ければ何もしない。壊れている・run_id が異なる・書き換え不能な場合は
-        無塩ハッシュを残さないことを優先し、ファイルを変えずに ValueError で再開を断る。
+        symlink の manifest はリンク先へ旧ハッシュを残さないため先頭で拒否する。
+        検証がすべて通った後で残存する agent_manifest.json.tmp を削除し（symlink なら
+        リンクのみ削除）、既存 manifest があれば原子的に書き換える。拒否時は何も変えない。
         """
-        if not self.manifest_path.exists() and not self.manifest_path.is_symlink():
-            return
-        try:
-            raw_text = self.manifest_path.read_text(encoding="utf-8")
-            manifest = json.loads(raw_text)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        if self.manifest_path.is_symlink():
             raise ValueError(
-                "Agent resume failed: legacy agent_manifest.json is unreadable or corrupt"
-            ) from exc
-        if not isinstance(manifest, dict):
-            raise ValueError(
-                "Agent resume failed: legacy agent_manifest.json must be a JSON object"
+                "Agent resume failed: legacy agent_manifest.json must not be a symlink"
             )
-        if manifest.get("run_id") != self.state.run_id:
-            raise ValueError(
-                "Agent resume failed: agent_manifest.json run_id does not match checkpoint state"
-            )
-        updated = dict(manifest)
-        updated["spec_hash"] = new_spec_hash
-        updated["spec_hash_format"] = SPEC_HASH_FORMAT_SALTED
-        if not self._atomic_write_json(self.manifest_path, updated, force=True):
-            raise ValueError(
-                "Agent resume failed: could not rewrite legacy agent_manifest.json"
-            )
+        tmp_path = self.manifest_path.with_name(self.manifest_path.name + ".tmp")
+        updated: dict | None = None
+        if self.manifest_path.exists():
+            try:
+                raw_text = self.manifest_path.read_text(encoding="utf-8")
+                manifest = json.loads(raw_text)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError(
+                    "Agent resume failed: legacy agent_manifest.json is unreadable or corrupt"
+                ) from exc
+            if not isinstance(manifest, dict):
+                raise ValueError(
+                    "Agent resume failed: legacy agent_manifest.json must be a JSON object"
+                )
+            if manifest.get("run_id") != self.state.run_id:
+                raise ValueError(
+                    "Agent resume failed: agent_manifest.json run_id does not match checkpoint state"
+                )
+            updated = dict(manifest)
+            updated["spec_hash"] = new_spec_hash
+            updated["spec_hash_format"] = SPEC_HASH_FORMAT_SALTED
+
+        if tmp_path.exists() or tmp_path.is_symlink():
+            try:
+                tmp_path.unlink()
+            except OSError as exc:
+                raise ValueError(
+                    "Agent resume failed: could not remove leftover agent_manifest.json.tmp"
+                ) from exc
+
+        if updated is not None:
+            if not self._atomic_write_json(self.manifest_path, updated, force=True):
+                raise ValueError(
+                    "Agent resume failed: could not rewrite legacy agent_manifest.json"
+                )
 
     def _note_evidence_error(self, error: str) -> None:
         self._evidence_failed = True

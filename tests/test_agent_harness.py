@@ -1173,3 +1173,143 @@ def test_corrupt_checkpoint_fields_raise_value_error_not_type_error(
     with pytest.raises(ValueError):
         AgentHarness(tmp_path, original, resume=True, auth_secret_material=material)
     assert state_path.read_text(encoding="utf-8") == raw
+
+
+def test_legacy_manifest_migration_rejects_symlinks_and_cleans_leftover_tmp(tmp_path):
+    """N1/N2: symlink manifest の拒否、残存 .tmp の削除と失敗時拒否、拒否時のディレクトリ不変性。"""
+    import os
+    from wscan.agent_harness import (
+        SCHEMA_VERSION,
+        SPEC_HASH_FORMAT_SALTED,
+        _auth_fingerprint,
+    )
+
+    original = _spec_with_url_credentials()
+    legacy_hash = original.legacy_spec_hash()
+    old_salt = "0123456789abcdef0123456789abcdef"
+    material = '{"auth_pass":"pw","auth_user":"u","headers":[],"totp_secret":""}'
+
+    def _make_state():
+        return json.dumps(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "run_id": "agent-legacy-run",
+                "spec_hash": legacy_hash,
+                "status": "partial",
+                "phase": "executing",
+                "consumed_steps": 1,
+                "auth_salt": old_salt,
+                "auth_fingerprint": _auth_fingerprint(material, old_salt),
+            }
+        )
+
+    def _make_manifest():
+        return json.dumps(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "run_id": "agent-legacy-run",
+                "spec_hash": legacy_hash,
+                "status": "partial",
+                "keep_field": "ok",
+            }
+        )
+
+    def _snapshot(directory):
+        snap = {}
+        for entry in sorted(directory.iterdir(), key=lambda p: p.name):
+            if entry.is_symlink():
+                snap[entry.name] = ("symlink", os.readlink(entry))
+            elif entry.is_dir():
+                snap[entry.name] = ("dir", sorted(p.name for p in entry.iterdir()))
+            else:
+                snap[entry.name] = ("file", entry.read_bytes())
+        return snap
+
+    # 1. 有効な内容を指す symlink manifest (+ .tmp あり) -> 拒否しリンク・リンク先・.tmp・state すべて不変
+    ext_valid = tmp_path / "external_valid_manifest.json"
+    ext_valid.write_text(_make_manifest(), encoding="utf-8")
+    ext_valid_before = ext_valid.read_bytes()
+    d_sym_valid = tmp_path / "sym_valid"
+    d_sym_valid.mkdir()
+    (d_sym_valid / "agent_state.json").write_text(_make_state(), encoding="utf-8")
+    (d_sym_valid / "agent_manifest.json").symlink_to(ext_valid)
+    (d_sym_valid / "agent_manifest.json.tmp").write_text(_make_manifest(), encoding="utf-8")
+    snap_before = _snapshot(d_sym_valid)
+    with pytest.raises(ValueError, match="symlink"):
+        AgentHarness(d_sym_valid, original, resume=True, auth_secret_material=material)
+    assert _snapshot(d_sym_valid) == snap_before
+    assert ext_valid.read_bytes() == ext_valid_before
+
+    # 2. 行き先の無い symlink manifest (+ .tmp あり) -> 拒否しディレクトリ全体が不変
+    d_sym_broken = tmp_path / "sym_broken"
+    d_sym_broken.mkdir()
+    (d_sym_broken / "agent_state.json").write_text(_make_state(), encoding="utf-8")
+    (d_sym_broken / "agent_manifest.json").symlink_to(tmp_path / "does_not_exist.json")
+    (d_sym_broken / "agent_manifest.json.tmp").write_text(_make_manifest(), encoding="utf-8")
+    snap_before = _snapshot(d_sym_broken)
+    with pytest.raises(ValueError, match="symlink"):
+        AgentHarness(d_sym_broken, original, resume=True, auth_secret_material=material)
+    assert _snapshot(d_sym_broken) == snap_before
+
+    # 3. 壊れた manifest + .tmp あり -> 検証失敗で拒否し .tmp を含めディレクトリ全体が不変
+    d_corrupt_tmp = tmp_path / "corrupt_with_tmp"
+    d_corrupt_tmp.mkdir()
+    (d_corrupt_tmp / "agent_state.json").write_text(_make_state(), encoding="utf-8")
+    (d_corrupt_tmp / "agent_manifest.json").write_text("{corrupt", encoding="utf-8")
+    (d_corrupt_tmp / "agent_manifest.json.tmp").write_text(_make_manifest(), encoding="utf-8")
+    snap_before = _snapshot(d_corrupt_tmp)
+    with pytest.raises(ValueError, match="agent_manifest.json"):
+        AgentHarness(d_corrupt_tmp, original, resume=True, auth_secret_material=material)
+    assert _snapshot(d_corrupt_tmp) == snap_before
+
+    # 4. manifest 無し・.tmp だけ -> .tmp が削除され、旧ハッシュが一切残らない
+    d_tmp_only = tmp_path / "tmp_only"
+    d_tmp_only.mkdir()
+    (d_tmp_only / "agent_state.json").write_text(_make_state(), encoding="utf-8")
+    (d_tmp_only / "agent_manifest.json.tmp").write_text(_make_manifest(), encoding="utf-8")
+    AgentHarness(d_tmp_only, original, resume=True, auth_secret_material=material)
+    assert not (d_tmp_only / "agent_manifest.json.tmp").exists()
+    assert not (d_tmp_only / "agent_manifest.json").exists()
+    st = json.loads((d_tmp_only / "agent_state.json").read_text(encoding="utf-8"))
+    assert st["spec_hash_format"] == SPEC_HASH_FORMAT_SALTED
+    assert legacy_hash not in (d_tmp_only / "agent_state.json").read_text(encoding="utf-8")
+
+    # 5. manifest と .tmp の両方（.tmp が外部ファイルへの symlink）-> リンクのみ消しリンク先は不変、manifest と state は移行
+    ext_tmp_target = tmp_path / "external_tmp_target.txt"
+    ext_tmp_target.write_text("do-not-touch", encoding="utf-8")
+    d_both = tmp_path / "manifest_and_sym_tmp"
+    d_both.mkdir()
+    (d_both / "agent_state.json").write_text(_make_state(), encoding="utf-8")
+    (d_both / "agent_manifest.json").write_text(_make_manifest(), encoding="utf-8")
+    (d_both / "agent_manifest.json.tmp").symlink_to(ext_tmp_target)
+    AgentHarness(d_both, original, resume=True, auth_secret_material=material)
+    assert not (d_both / "agent_manifest.json.tmp").exists()
+    assert not (d_both / "agent_manifest.json.tmp").is_symlink()
+    assert ext_tmp_target.read_text(encoding="utf-8") == "do-not-touch"
+    st_both = json.loads((d_both / "agent_state.json").read_text(encoding="utf-8"))
+    mf_both = json.loads((d_both / "agent_manifest.json").read_text(encoding="utf-8"))
+    assert st_both["spec_hash_format"] == mf_both["spec_hash_format"] == SPEC_HASH_FORMAT_SALTED
+    assert st_both["spec_hash"] == mf_both["spec_hash"]
+    assert mf_both["keep_field"] == "ok"
+    assert legacy_hash not in (d_both / "agent_manifest.json").read_text(encoding="utf-8")
+
+    # 6. .tmp を消せない場合（.tmp がディレクトリ）-> 拒否しディレクトリ全体が不変
+    d_cant_unlink = tmp_path / "cant_unlink_tmp"
+    d_cant_unlink.mkdir()
+    (d_cant_unlink / "agent_state.json").write_text(_make_state(), encoding="utf-8")
+    (d_cant_unlink / "agent_manifest.json").write_text(_make_manifest(), encoding="utf-8")
+    (d_cant_unlink / "agent_manifest.json.tmp").mkdir()
+    snap_before = _snapshot(d_cant_unlink)
+    with pytest.raises(ValueError, match=r"agent_manifest\.json\.tmp"):
+        AgentHarness(d_cant_unlink, original, resume=True, auth_secret_material=material)
+    assert _snapshot(d_cant_unlink) == snap_before
+
+    # 7. 移行時の checkpoint() が書けない場合（agent_state.json.tmp がディレクトリ）-> 拒否し state は不変
+    d_state_blocked = tmp_path / "state_write_blocked"
+    d_state_blocked.mkdir()
+    (d_state_blocked / "agent_state.json").write_text(_make_state(), encoding="utf-8")
+    (d_state_blocked / "agent_state.json.tmp").mkdir()
+    snap_before = _snapshot(d_state_blocked)
+    with pytest.raises(ValueError, match="migrated checkpoint state"):
+        AgentHarness(d_state_blocked, original, resume=True, auth_secret_material=material)
+    assert _snapshot(d_state_blocked) == snap_before
