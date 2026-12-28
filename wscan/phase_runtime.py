@@ -511,7 +511,7 @@ def _coverage_to_dict(cov: pc.CoverageView) -> dict[str, Any]:
         "not_applicable_count": int(cov.not_applicable_count),
         "frontier": cov.frontier.value,
         "fulfillment": cov.fulfillment.value,
-        "full_fulfillment": bool(cov.full_fulfillment),
+        "full_fulfillment": cov.full_fulfillment.value,
         "known_plan_fraction": cov.known_plan_fraction,
         "gap_refs": list(cov.gap_refs),
         "current_work_refs": list(cov.current_work_refs),
@@ -525,6 +525,11 @@ def _coverage_from_dict(data: Any) -> pc.CoverageView:
     rc_raw = data.get("required_counts")
     if not isinstance(rc_raw, Mapping):
         raise PhaseStorageError("coverage.required_counts must be an object")
+    full_fulfillment = data.get("full_fulfillment", "unknown")
+    if isinstance(full_fulfillment, bool):
+        # 旧 bool は列挙値を bool() にした結果。Full の fulfillment 以外は根拠にしない。
+        full_fulfillment = (data.get("fulfillment", "unknown")
+                            if data.get("requested_depth") == "full" else "unknown")
     return pc.CoverageView(
         plan_revision=int(data["plan_revision"]),
         as_of_revision=int(data["as_of_revision"]),
@@ -542,8 +547,8 @@ def _coverage_from_dict(data: Any) -> pc.CoverageView:
         optional_count=int(data["optional_count"]),
         not_applicable_count=int(data["not_applicable_count"]),
         frontier=pc.FrontierState(data["frontier"]),
-        fulfillment=pc.CoverageFulfillment(data["fulfillment"]),
-        full_fulfillment=bool(data["full_fulfillment"]),
+        fulfillment=pc.CoverageFulfillment(data.get("fulfillment", "unknown")),
+        full_fulfillment=pc.CoverageFulfillment(full_fulfillment),
         known_plan_fraction=data.get("known_plan_fraction"),
         gap_refs=tuple(str(x) for x in (data.get("gap_refs") or ())),
         current_work_refs=tuple(str(x) for x in (data.get("current_work_refs") or ())),
@@ -744,10 +749,21 @@ def execution_state_to_dict(state: pc.ExecutionState) -> dict[str, Any]:
     return sanitize_execution_metadata(raw)
 
 
+def _recording_state_to_dict(state: pc.ExecutionState) -> dict[str, Any]:
+    """既存の execution 形式を使い、未記録の実行証拠だけを省く。"""
+    raw = execution_state_to_dict(state)
+    raw.update(recording_only=True, coverage=unknown_recording_coverage(), work_counts=None)
+    for field in ("receipts", "budget_ref", "work_refs", "artifact_refs"):
+        raw.pop(field, None)
+    return raw
+
+
 def execution_state_from_dict(data: Mapping[str, Any]) -> pc.ExecutionState:
     """Strictly deserialize ExecutionState; fail closed with PhaseStorageError on corruption."""
     if not isinstance(data, Mapping):
         raise PhaseStorageError("execution state must be a mapping")
+    if "recording_only" in data and not isinstance(data["recording_only"], bool):
+        raise PhaseStorageError("recording_only must be boolean")
     try:
         raw_receipts = data.get("receipts") or {}
         if not isinstance(raw_receipts, Mapping):
@@ -779,8 +795,14 @@ def execution_state_from_dict(data: Mapping[str, Any]) -> pc.ExecutionState:
             pending_confirmation=_confirmation_from_dict(data.get("pending_confirmation")),
             work_refs=tuple(_work_ref_from_dict(w) for w in (data.get("work_refs") or ())),
             artifact_refs=tuple(_artifact_ref_from_dict(a) for a in (data.get("artifact_refs") or ())),
-            budget_ref=_budget_from_dict(data["budget_ref"]),
-            coverage=_coverage_from_dict(data["coverage"]),
+            budget_ref=(pc.BudgetSnapshot(limits={}, used={}, reserved={},
+                                          exhausted_dimensions=(), as_of_revision=int(data["revision"]))
+                        if data.get("recording_only") else _budget_from_dict(data["budget_ref"])),
+            coverage=(_compute_initial_coverage(
+                spec=_spec_from_dict(data["spec"]), plan_revision=int(data["plan_revision"]),
+                revision=int(data["revision"]), frontier=pc.FrontierState.UNKNOWN,
+                known_required_unknown=True)
+                if data.get("recording_only") else _coverage_from_dict(data["coverage"])),
             receipts=receipts,
         )
     except PhaseStorageError:
@@ -979,6 +1001,48 @@ class _ActiveWriterLease:
             os.close(fd)
 
 
+RECORDING_LOCK_NAME = ".phase-recording.lock"
+
+
+class _RecordingWriterLease(_ActiveWriterLease):
+    """検査内の生存確認だけ。読取りはファイルを作らない。"""
+
+    def __init__(self, scan_dir: Path) -> None:
+        _ensure_not_symlink(scan_dir)
+        self.path = scan_dir / RECORDING_LOCK_NAME
+        self.owner_epoch = 1
+        self._fd = None
+
+    def acquire(self) -> bool:
+        # 読取り probe が一瞬 lock を取るため、その競合だけで開始を失敗させない。
+        deadline = time.monotonic() + 0.25
+        while True:
+            if super().acquire():
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.005)
+
+    @classmethod
+    def active(cls, scan_dir: Path) -> bool:
+        lease = cls(scan_dir)
+        _ensure_not_symlink(lease.path)
+        if not lease.path.exists():
+            return False
+        with cls._local_leases_guard:
+            if lease._key in cls._local_leases:
+                return True
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(lease.path, flags)
+        try:
+            locked = _os_lock_fd(fd, nonblocking=True)
+            if locked:
+                _os_unlock_fd(fd)
+            return not locked
+        finally:
+            os.close(fd)
+
+
 def _state_source_ref(state: pc.ExecutionState) -> pc.SourceRef:
     return pc.SourceRef(
         scan_id=state.identity.scan_id,
@@ -1068,6 +1132,8 @@ def _scan_lineage_snapshots(
             continue
         cstate, estate, raw_exec, err = _load_checkpoint_execution(child)
         if err is not None or cstate is None or estate is None or raw_exec is None:
+            continue
+        if raw_exec.get("recording_only"):
             continue
         if estate.identity.lineage_id == lineage_id:
             found.append((child, cstate, estate, raw_exec))
@@ -1395,6 +1461,7 @@ def _compute_initial_coverage(
     revision: int,
     work_refs: Sequence[pc.WorkRef] = (),
     frontier: pc.FrontierState = pc.FrontierState.OPEN,
+    known_required_unknown: bool = False,
 ) -> pc.CoverageView:
     cov = pc.compute_coverage_view(
         plan_revision=plan_revision,
@@ -1402,6 +1469,7 @@ def _compute_initial_coverage(
         requested_depth=spec.depth,
         work_refs=tuple(work_refs),
         frontier=frontier,
+        known_required_unknown=known_required_unknown,
     )
     if isinstance(cov, pc.Rejection):
         raise PhaseStorageError(f"failed to compute coverage view: {cov.reason_code}")
@@ -1435,11 +1503,13 @@ class PhaseRunOwner:
         controller: Any = None,
         test_value_runtime: Any = None,
         write_legacy_agent_pointer: bool = False,
+        recording_only: bool = False,
     ) -> None:
         self.output_base = Path(output_base)
         self.scan_dir = Path(scan_dir)
         self.checkpoint_state = checkpoint_state
         self.execution_state = execution_state
+        self._committed_execution_state = execution_state
         self.mode = mode
         self.adapter_state: dict[str, Any] = copy.deepcopy(adapter_state) if adapter_state else {}
         self._receipt_index: dict[str, pc.CommandReceipt] = dict(receipt_index or {})
@@ -1454,9 +1524,16 @@ class PhaseRunOwner:
         self._in_flight_actions: dict[str, pc.WorkRef] = {}
         self._persistence_failed = False
         self._closed = False
+        self.__recording_only = bool(recording_only)
+        self._recording_unavailable: str | None = None
         completed, sent_or_unknown = _work_ids_by_state(execution_state)
         self._completed_work_ids: set[str] = set(completed)
         self._unknown_work_ids: set[str] = set(sent_or_unknown)
+
+    @property
+    def recording_only(self) -> bool:
+        """作成時に固定する。記録を実行権限へ昇格させない。"""
+        return self.__recording_only
 
     @property
     def identity(self) -> pc.ExecutionIdentity:
@@ -1494,6 +1571,8 @@ class PhaseRunOwner:
             self.fault_hook(stage)
 
     def _sync_controller_fence(self) -> None:
+        if self.recording_only:
+            return
         ctrl = self._controller
         if ctrl is None:
             return
@@ -1523,6 +1602,8 @@ class PhaseRunOwner:
         activate the immediate fence; current bounded phase work continues until
         boundary exit.
         """
+        if self.recording_only:
+            return False
         if self._persistence_failed:
             return True
         st = self.execution_state
@@ -1542,6 +1623,8 @@ class PhaseRunOwner:
 
         Caller MUST hold `_lineage_commit_lock(self.output_base, self.lineage_id)`.
         """
+        if self.recording_only:
+            return self._persist_recording(new_state)
         state_dict = execution_state_to_dict(new_state)
         clean_adapter = sanitize_execution_metadata(self.adapter_state) if self.adapter_state else None
         self._fire_fault("before_snapshot")
@@ -1588,9 +1671,30 @@ class PhaseRunOwner:
             self._receipt_index = next_receipts
 
         self.execution_state = new_state
+        self._committed_execution_state = new_state
         self._sync_controller_fence()
         self._fire_fault("after_pointer_before_ack")
         return state_dict
+
+    def _persist_recording(self, new_state: pc.ExecutionState) -> dict[str, Any]:
+        """checkpoint の原子的置換だけを確定点とする。"""
+        if self._closed or self._recording_unavailable or self._persistence_failed:
+            raise PhaseStorageError("recording_writer_closed")
+        self._fire_fault("before_snapshot")
+        raw = _recording_state_to_dict(new_state)
+        if hasattr(self, "recording_source_scan_id"):
+            raw.update(recording_source_scan_id=self.recording_source_scan_id,
+                       recording_history_inherited=False)
+        previous = self.checkpoint_state.execution
+        self.checkpoint_state.execution = raw
+        try:
+            cp.save_checkpoint(self.scan_dir, self.checkpoint_state)
+        except Exception:
+            self.checkpoint_state.execution = previous
+            self._persistence_failed = True
+            raise
+        self.execution_state = self._committed_execution_state = new_state
+        return raw
 
     # ------------------------------------------------------------------
     # Start & Continuation Factory Methods
@@ -1617,6 +1721,10 @@ class PhaseRunOwner:
         fault_hook: Callable[[str], None] | None = None,
         controller: Any = None,
         acquire_writer_lease: bool = True,
+        recording_only: bool = False,
+        checkpoint_state: cp.CheckpointState | None = None,
+        legacy_history: bool = False,
+        recording_source_scan_id: str | None = None,
     ) -> tuple["PhaseRunOwner | None", pc.CommandReceipt | pc.Rejection]:
         """Validate StartIntent(START) and atomically initialize canonical execution state."""
         validated = pc.validate_start_intent(intent, capabilities=capabilities)
@@ -1627,6 +1735,12 @@ class PhaseRunOwner:
                 reason_code="invalid_start_intent",
                 message="start_new requires StartIntentKind.START",
             )
+        if recording_only and (mode != pc.Mode.NORMAL or validated.execution.depth != pc.Depth.FULL
+                               or validated.execution.start_phase != pc.Phase.PREPARE
+                               or validated.execution.end_phase != pc.Phase.FINALIZE
+                               or any(rule.action != pc.BoundaryAction.AUTO for rule in validated.execution.boundaries)):
+            return None, pc.Rejection(reason_code="recording_only_execution_unsupported",
+                                      message="recording supports only ordinary Full phase observation")
 
         base = Path(output_base)
         sdir = Path(scan_dir)
@@ -1635,8 +1749,9 @@ class PhaseRunOwner:
         resolved_lineage_id = _validate_safe_id(lineage_id or f"lin-{uuid.uuid4().hex[:16]}", "lineage_id")
         resolved_run_id = _validate_safe_id(run_id or f"run-{uuid.uuid4().hex[:16]}", "run_id")
 
-        with _lineage_commit_lock(base, resolved_lineage_id):
-            reconciled = reconcile_lineage_head(base, resolved_lineage_id)
+        with (contextlib.nullcontext() if recording_only else _lineage_commit_lock(base, resolved_lineage_id)):
+            reconciled = (ReconciledLineageHead(resolved_lineage_id, True) if recording_only
+                          else reconcile_lineage_head(base, resolved_lineage_id))
             if not reconciled.reconciled:
                 return None, pc.Rejection(
                     reason_code="lineage_head_unreconciled",
@@ -1661,7 +1776,8 @@ class PhaseRunOwner:
 
             lease: _ActiveWriterLease | None = None
             if acquire_writer_lease:
-                lease = _ActiveWriterLease(base, resolved_lineage_id, owner_epoch)
+                lease = (_RecordingWriterLease(sdir) if recording_only
+                         else _ActiveWriterLease(base, resolved_lineage_id, owner_epoch))
                 if not lease.acquire():
                     return None, pc.Rejection(
                         reason_code="lineage_active_conflict",
@@ -1745,7 +1861,8 @@ class PhaseRunOwner:
                     phase_visit_id=visit_id,
                     phase_visits=(visit,),
                     phase_transitions=(enter_tr,),
-                    phase_history_provenance=pc.HistoryProvenance.CANONICAL,
+                    phase_history_provenance=(pc.HistoryProvenance.LEGACY_UNKNOWN
+                                              if legacy_history else pc.HistoryProvenance.CANONICAL),
                     status=pc.Status.RUNNING,
                     reason_code=None,
                     resume_cursor=pc.ResumeCursor(
@@ -1772,6 +1889,8 @@ class PhaseRunOwner:
                         else None
                     ),
                 )
+                if recording_only and checkpoint_state is not None:
+                    cstate = checkpoint_state
                 owner = cls(
                     output_base=base,
                     scan_dir=sdir,
@@ -1785,7 +1904,10 @@ class PhaseRunOwner:
                     controller=controller,
                     test_value_runtime=test_value_runtime,
                     write_legacy_agent_pointer=mode in (pc.Mode.AGENT, pc.Mode.HYBRID),
+                    recording_only=recording_only,
                 )
+                if recording_only and recording_source_scan_id:
+                    owner.recording_source_scan_id = _validate_safe_id(recording_source_scan_id, "source_scan_id")
                 owner._persist_locked(exec_state, update_pointer=True)
                 return owner, receipt
             except Exception:
@@ -1820,6 +1942,10 @@ class PhaseRunOwner:
     ]:
         """Evaluate source eligibility strictly under an already-held lineage commit lock."""
         src_cp, src_exec, src_raw, err = _load_checkpoint_execution(sdir)
+        if src_raw and src_raw.get("recording_only"):
+            return (pc.Rejection(reason_code="recording_only_source",
+                                 message="phase recording is not action or accounting evidence"),
+                    None, src_cp, src_exec)
         if err is not None or src_cp is None:
             return (
                 pc.Rejection(
@@ -2026,6 +2152,7 @@ class PhaseRunOwner:
         fault_hook: Callable[[str], None] | None = None,
         controller: Any = None,
         acquire_writer_lease: bool = True,
+        recording_only: bool = False,
     ) -> tuple["PhaseRunOwner | None", pc.CommandReceipt | pc.Rejection]:
         """Atomically create a continuation (checkpoint_resume or phase_rerun) from a committed source.
 
@@ -2033,6 +2160,10 @@ class PhaseRunOwner:
         inherited state derivation (budget, work refs, artifacts, frozen test_values) are
         evaluated strictly inside the exclusive lineage commit lock.
         """
+        if recording_only:
+            return None, pc.Rejection(reason_code="recording_only_source",
+                                      message="start a fresh recording without inherited phase history")
+
         validated = pc.validate_start_intent(intent, capabilities=capabilities)
         if isinstance(validated, pc.Rejection):
             return None, validated
@@ -2041,7 +2172,6 @@ class PhaseRunOwner:
                 reason_code="invalid_start_intent",
                 message="open_continuation requires checkpoint_resume or phase_rerun",
             )
-
         base = Path(output_base)
         sdir = Path(source_dir)
         dest_dir = Path(new_scan_dir)
@@ -2059,6 +2189,9 @@ class PhaseRunOwner:
                 reason_code="unsupported_execution_contract",
                 message="source checkpoint does not carry canonical phase execution state",
             )
+        if pre_raw.get("recording_only"):
+            return None, pc.Rejection(reason_code="recording_only_source",
+                                      message="recording history cannot supply continuation evidence")
         lineage_id = pre_exec.identity.lineage_id
 
         if fault_hook is not None:
@@ -2271,6 +2404,18 @@ class PhaseRunOwner:
 
     def apply_command(
         self,
+        command,
+        *,
+        guard_facts: pc.GuardFacts | None = None,
+    ) -> tuple[pc.CommandReceipt | pc.Rejection, pc.ExecutionState]:
+        if self.recording_only:
+            return (pc.Rejection(reason_code="recording_only_commands_unsupported",
+                                 message="recording does not accept execution commands"),
+                    self.execution_state)
+        return self._apply_command(command, guard_facts=guard_facts)
+
+    def _apply_command(
+        self,
         command: (
             pc.ControlCommand
             | pc.BoundaryPlanUpdate
@@ -2284,6 +2429,13 @@ class PhaseRunOwner:
         guard_facts: pc.GuardFacts | None = None,
     ) -> tuple[pc.CommandReceipt | pc.Rejection, pc.ExecutionState]:
         """Apply a typed command atomically under dispatch and lineage locks with CAS and duplicate receipts."""
+        if self.recording_only:
+            with self._dispatch_lock:
+                delta = pc.reduce_command(self.execution_state, command, self._default_guard_facts(guard_facts))
+                if isinstance(delta, pc.Rejection):
+                    return delta, self.execution_state
+                self._persist_recording(pc.apply_state_delta(self.execution_state, delta))
+                return delta.receipt, self.execution_state
         # Lock order invariant: always acquire self._dispatch_lock before _lineage_commit_lock.
         with self._dispatch_lock:
             with _lineage_commit_lock(self.output_base, self.lineage_id):
@@ -2396,6 +2548,11 @@ class PhaseRunOwner:
 
     def sync_checkpoint_fields(self, checkpoint_state: cp.CheckpointState | None = None) -> bool:
         """Persist updated checkpoint progress through the single canonical owner."""
+        if self.recording_only:
+            if checkpoint_state is not None:
+                self.checkpoint_state = checkpoint_state
+            cp.save_checkpoint(self.scan_dir, self.checkpoint_state)
+            return True
         with self._dispatch_lock:
             with _lineage_commit_lock(self.output_base, self.lineage_id):
                 head_ok, head_reason = self._check_durable_head_owner_current()
@@ -2560,6 +2717,8 @@ class PhaseRunOwner:
         If pre-send persistence fails or this owner is stale relative to the durable lineage head,
         closes admission fail-closed and returns allowed=False so the transport layer sends 0 requests.
         """
+        if self.recording_only:
+            return pc.ActionDecision(allowed=True)
         with self._dispatch_lock:
             if self._persistence_failed:
                 return pc.ActionDecision(allowed=False, reason_code="persistence_failed")
@@ -2676,6 +2835,8 @@ class PhaseRunOwner:
         If persistence fails after transport send, retains `UNKNOWN` and closes
         admission fail-closed so no unpersisted send can be silently replayed.
         """
+        if self.recording_only:
+            return True
         with self._dispatch_lock:
             prev = self._in_flight_actions.pop(logical_id, None)
             if prev is None:
@@ -2773,6 +2934,8 @@ class PhaseRunOwner:
         persist_intent: bool = True,
     ) -> pc.ActionDecision:
         """Convenience admission gate for Normal/Agent/Hybrid transport call sites."""
+        if self.recording_only:
+            return pc.ActionDecision(allowed=True)
         work_ref = self.make_work_ref(logical_id, actor=actor, strategy_id=strategy_id)
         facts = pc.GuardFacts(
             current_owner_epoch=self.owner_epoch,
@@ -2836,6 +2999,13 @@ class PhaseRunOwner:
 
     def read_only_projection(self) -> dict[str, Any]:
         """Return a sanitized read-only projection of committed execution state for monitors/APIs."""
+        if self.recording_only:
+            if self._closed and self.execution_state.status not in pc.TERMINAL_STATUSES and not self._recording_unavailable:
+                return unavailable_phase_projection("phase_writer_interrupted")
+            if self._recording_unavailable:
+                return unavailable_phase_projection(self._recording_unavailable)
+            return recording_phase_projection(execution_state_to_dict(self._committed_execution_state) |
+                                              {"recording_only": True})
         st = self.execution_state
         return sanitize_execution_metadata({
             "identity": _identity_to_dict(st.identity),
@@ -2865,3 +3035,132 @@ class PhaseRunOwner:
             "visit_count": len(st.phase_visits),
             "transition_count": len(st.phase_transitions),
         })
+
+    def disable_recording(self, reason_code: str) -> None:
+        """欠落した履歴は復旧しない。以後の旧 checkpoint 保存へ未対応を渡す。"""
+        if not self.recording_only:
+            raise PhaseRuntimeError("only recording can degrade to unsupported")
+        self._recording_unavailable = reason_code
+        self.checkpoint_state.execution = unavailable_phase_projection(reason_code)
+        self.close()
+
+    def record_phase(self, phase: pc.Phase, *, interrupted: bool = False) -> None:
+        """既存 driver が到達した区切りだけを、既存 reducer で commit する。"""
+        if not self.recording_only or self._recording_unavailable:
+            return
+        if self.execution_state.phase == phase:
+            return
+        fields = dict(command_id=f"record-{uuid.uuid4().hex}", identity=self.identity,
+                      expected_revision=self.revision,
+                      phase_visit_id=self.execution_state.phase_visit_id,
+                      next_visit_id=f"visit-{uuid.uuid4().hex}",
+                      exit_transition_id=f"tr-{uuid.uuid4().hex}",
+                      enter_transition_id=f"tr-{uuid.uuid4().hex}")
+        if phase == pc.Phase.FINALIZE:
+            command = pc.CloseToFinalizeCommand(
+                **fields, exit_outcome=(pc.PhaseVisitOutcome.PARTIAL if interrupted
+                                        else pc.PhaseVisitOutcome.COMPLETED),
+                reason_code="driver_interrupted" if interrupted else "driver_phase_exited")
+        else:
+            command = pc.BoundaryReachedCommand(
+                **fields, target_phase=phase,
+                visit_outcome=pc.PhaseVisitOutcome.PARTIAL if interrupted else pc.PhaseVisitOutcome.COMPLETED,
+                reason_code="driver_interrupted" if interrupted else "driver_phase_exited")
+        receipt, _ = self._apply_command(command)
+        if isinstance(receipt, pc.Rejection):
+            raise PhaseRuntimeError(receipt.reason_code)
+
+    def finish_recording(self, observed_status: str) -> None:
+        if not self.recording_only or self._recording_unavailable:
+            return
+        if self.execution_state.status in pc.TERMINAL_STATUSES:
+            return
+        self.record_phase(pc.Phase.FINALIZE, interrupted=observed_status != "done")
+        # done は従来の終了値。作業 coverage を記録しないので Full 完了へ昇格しない。
+        status = {"aborted": pc.Status.CANCELED, "failed": pc.Status.FAILED}.get(
+            observed_status, pc.Status.PARTIAL)
+        receipt, _ = self._apply_command(pc.CompleteFinalizeCommand(
+            command_id=f"record-{uuid.uuid4().hex}", identity=self.identity,
+            expected_revision=self.revision, phase_visit_id=self.execution_state.phase_visit_id,
+            exit_transition_id=f"tr-{uuid.uuid4().hex}", terminal_status=status,
+            reason_code={"aborted": "driver_aborted", "failed": "driver_failed"}.get(
+                observed_status, "driver_incomplete" if observed_status == "incomplete"
+                else "execution_finished_coverage_unknown")))
+        if isinstance(receipt, pc.Rejection):
+            raise PhaseRuntimeError(receipt.reason_code)
+
+
+def unavailable_phase_projection(reason_code: str, *, legacy: bool = False) -> dict[str, Any]:
+    return {"availability": "legacy" if legacy else "unsupported", "recording_only": None if legacy else True,
+            "status": "unknown", "reason_code": reason_code, "phase": None,
+            "coverage": None, "work_counts": None}
+
+
+def unknown_recording_coverage() -> dict[str, Any]:
+    return {"known_required_count": None, "required_counts": None,
+            "optional_count": None, "not_applicable_count": None,
+            "frontier": "unknown", "fulfillment": "unknown",
+            "full_fulfillment": "unknown", "known_plan_fraction": None}
+
+
+def recording_phase_projection(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """資格情報やパスを含み得る自由文・参照を公開しない。"""
+    if raw.get("availability") == "unsupported":
+        return unavailable_phase_projection("phase_recording_unavailable")
+    state = execution_state_from_dict(raw)
+    status = state.status.value
+    return {"availability": "supported", "recording_only": True,
+            "revision": state.revision, "phase": state.phase.value, "status": status,
+            "reason_code": state.reason_code if state.reason_code in {
+                None, "driver_aborted", "driver_failed", "execution_finished_coverage_unknown",
+                "driver_phase_exited", "driver_interrupted", "driver_incomplete"} else "phase_recorded",
+            "observed_status": ({"canceled": "aborted", "failed": "failed"}.get(status,
+                                "incomplete" if state.reason_code == "driver_incomplete" else
+                                "done" if status == "partial" and state.reason_code ==
+                                "execution_finished_coverage_unknown" else "running")),
+            "phase_history_provenance": state.phase_history_provenance.value,
+            "visits": [{"phase": visit.phase.value, "outcome": visit.outcome.value}
+                       for visit in state.phase_visits],
+            "visit_count": len(state.phase_visits), "transition_count": len(state.phase_transitions),
+            "requested_depth": state.spec.depth.value,
+            "coverage": unknown_recording_coverage(),
+            "work_counts": None}
+
+
+def stored_phase_projection(scan_dir: Path) -> dict[str, Any]:
+    """保存済み内容を修復せず読み、書き手不在の実行は不明として返す。"""
+    try:
+        for path in (scan_dir, cp.checkpoint_path(scan_dir), scan_dir / "scan_config.json",
+                     scan_dir / RECORDING_LOCK_NAME, scan_dir / "agent_state.json"):
+            _ensure_not_symlink(path)
+        path = cp.checkpoint_path(scan_dir)
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        if not isinstance(data, dict):
+            raise PhaseStorageError("invalid checkpoint")
+        raw = data.get("execution")
+        if "execution" in data and (not isinstance(raw, dict) or not raw):
+            raise PhaseStorageError("invalid execution")
+        if not raw:
+            config_path = scan_dir / "scan_config.json"
+            config = json.loads(config_path.read_text()) if config_path.is_file() else {}
+            config = config.get("config", config) if isinstance(config, dict) else {}
+            if (isinstance(config, dict) and (config.get("agent_mode") or config.get("hybrid_mode"))) or (scan_dir / "agent_state.json").is_file():
+                return unavailable_phase_projection("mode_unsupported")
+            return unavailable_phase_projection("legacy_phase_history_unknown", legacy=True)
+        if raw.get("availability") == "unsupported":
+            reason = raw.get("reason_code")
+            allowed = {"checkpoint_disabled", "phase_storage_unavailable", "phase_commit_failed",
+                       "phase_resume_unsupported", "mode_unsupported", "phase_lock_unsupported",
+                       "phase_transition_unsupported"}
+            return unavailable_phase_projection(reason if reason in allowed else "phase_recording_unavailable")
+        if not raw.get("recording_only"):
+            return unavailable_phase_projection("phase_projection_unsupported")
+        state = execution_state_from_dict(raw)
+        if state.identity.scan_id != scan_dir.name:
+            raise PhaseStorageError("scan identity mismatch")
+        view = recording_phase_projection(raw)
+        if state.status not in pc.TERMINAL_STATUSES and not _RecordingWriterLease.active(scan_dir):
+            return unavailable_phase_projection("phase_writer_interrupted")
+        return view
+    except (OSError, ValueError, TypeError, KeyError, PhaseRuntimeError):
+        return unavailable_phase_projection("phase_history_unreadable")

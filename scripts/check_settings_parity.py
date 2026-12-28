@@ -42,6 +42,7 @@ INTERNAL_ENGINE = frozenset({
     "saved_llm",  # 保存した LLM 接続の状態（呼び出し側が渡す）
     "test_value_runtime",  # Hybrid の開始時確定済み ValueRuntime の内部引き渡し
     "phase_owner",  # 共通 PhaseRunOwner の内部引き渡し
+    "record_phase_execution",  # 入口が決めるフェーズ記録の有効化
 })
 INTERNAL_REQUEST = frozenset({
     "_client_nonce",  # 画面が開始要求を突き合わせる値

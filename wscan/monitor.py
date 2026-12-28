@@ -43,7 +43,7 @@ from starlette.background import BackgroundTask
 from wscan import output_masks
 from wscan.audit_detail import redact_audit_detail_for_write, sanitize_audit_entry
 from wscan import scan_resume
-from wscan.request_paths import RequestPathError, resolve_request_path, resolve_request_paths
+from wscan.request_paths import RequestPathError, resolve_request_path, resolve_request_paths, is_recording_lock_name
 from wscan.url_scope import (
     apply_url_masks, cross_site_rejection, host_header_allowed, is_local_resource_url,
     redact_config_url, redact_config_urls, redact_event_data, restore_config_urls,
@@ -67,7 +67,7 @@ _UPLOAD_ALLOWED_EXT = {
 }
 # OUTPUT_BASE 直下だが「スキャン成果物」ではない予約ディレクトリ。scan_id として
 # 解決させず、artifact 配信/削除ルートから隔離する（アップロードした秘匿ファイル保護）。
-_RESERVED_OUTPUT_NAMES = {"uploads", "context_chat", "flows"}
+_RESERVED_OUTPUT_NAMES = {"uploads", "context_chat", "flows", ".phase_lineages"}
 # 画面が scan の ID として扱える名前（templates/ui の判定すべてが受け付ける範囲）。
 _SCREEN_SCAN_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
 _SCREEN_SCAN_ID_REFUSED = {".", "..", "__proto__", "constructor", "prototype", "null", "undefined"}
@@ -3144,7 +3144,7 @@ class MonitorServer:
                 os.close(fd)
                 with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
                     for path in sorted(d.rglob("*")):
-                        if path.is_file():
+                        if path.is_file() and not is_recording_lock_name(path.name):
                             zf.write(path, arcname=path.relative_to(d.parent))
                 return tmp_path
 
@@ -3175,6 +3175,21 @@ class MonitorServer:
             info = await asyncio.to_thread(
                 scan_resume.resume_info, d, running=self._scan_running(scan_id))
             return JSONResponse(self._masked(info), headers={"Cache-Control": "no-store"})
+
+        @app.get("/api/v1/scans/{scan_id}/execution")
+        async def api_scan_execution(scan_id: str):
+            """commit 済みのフェーズ記録を読む。再開や状態修復は行わない。"""
+            directory = self._scan_dir(scan_id)
+            if directory is None or not directory.is_dir():
+                return JSONResponse({"error": "検査が見つかりません。"}, status_code=404)
+            public_id = self.api_scan_id or self.current_scan_id
+            if scan_id == public_id and self.scan_in_progress:
+                projection = self.phase_execution_projection()
+            else:
+                from wscan.phase_runtime import stored_phase_projection
+                projection = await asyncio.to_thread(stored_phase_projection, directory)
+            return JSONResponse({"phase_execution": projection},
+                                headers={"Cache-Control": "no-store"})
 
         @app.get("/api/v1/scans/{scan_id}/diff")
         async def api_scan_diff(scan_id: str):
@@ -4014,6 +4029,8 @@ class MonitorServer:
             if d is None or not d.is_dir():
                 return JSONResponse({"error": "not found"}, status_code=404)
             rel = file_path or "report.html"
+            if is_recording_lock_name(Path(rel).name):
+                return JSONResponse({"error": "not found"}, status_code=404)
             target = (d / rel).resolve()
             # Path-traversal guard: the resolved path must stay inside the folder.
             try:
@@ -4033,7 +4050,7 @@ class MonitorServer:
     def _scan_dir(self, scan_id: str) -> Optional[Path]:
         """Resolve a scan id to its output folder, rejecting path traversal."""
         scan_id = self._dir_name(scan_id)
-        if not scan_id or "\0" in scan_id or "/" in scan_id or "\\" in scan_id or scan_id in (".", ".."):
+        if len(scan_id.encode("utf-8")) > 255 or not scan_id or "\0" in scan_id or "/" in scan_id or "\\" in scan_id or scan_id in (".", ".."):
             return None
         # OUTPUT_BASE 配下の非スキャン予約ディレクトリ（アップロード済み TLS 秘密鍵や
         # TOTP QR 等の秘匿入力）は scan_id として解決させない。一覧から隠すだけでは
@@ -4042,12 +4059,15 @@ class MonitorServer:
         from wscan.request_paths import _SERVER_ENTRIES
         if scan_id.strip().lower() in _RESERVED_OUTPUT_NAMES or scan_id.strip().lower() in _SERVER_ENTRIES:
             return None
-        d = (OUTPUT_BASE / scan_id).resolve()
         try:
+            candidate = OUTPUT_BASE / scan_id
+            if candidate.is_symlink():
+                return None
+            d = candidate.resolve()
             d.relative_to(OUTPUT_BASE.resolve())
-        except ValueError:
+            return d
+        except (OSError, ValueError):
             return None
-        return d
 
     def _get_live_crawl_graph_data(self) -> dict[str, Any]:
         """Collect live scan state on the server into a crawl graph input dict."""
@@ -5502,23 +5522,38 @@ class MonitorServer:
 
     phase_owner = None
 
-    def bind_phase_owner(self, owner) -> None:
+    def bind_phase_owner(self, owner, *, unavailable_reason: Optional[str] = None) -> None:
         """Bind a canonical PhaseRunOwner for read-only committed state projection."""
         self.phase_owner = owner
+        self._phase_unavailable_reason = unavailable_reason
+        self._phase_scan_id = self.api_scan_id or self.current_scan_id
 
     def phase_execution_projection(self) -> Optional[dict]:
         """Return a sanitized read-only projection of committed phase execution state."""
         owner = getattr(self, "phase_owner", None)
+        from wscan.phase_runtime import unavailable_phase_projection
+        if (getattr(self, "_phase_scan_id", "")
+                != (self.api_scan_id or self.current_scan_id)):
+            return unavailable_phase_projection("phase_recording_not_started")
+        reason = getattr(self, "_phase_unavailable_reason", None)
+        if reason:
+            return unavailable_phase_projection(reason)
         if owner is None or not callable(getattr(owner, "read_only_projection", None)):
-            return None
+            return unavailable_phase_projection("phase_recording_not_started")
         return owner.read_only_projection()
 
     def bind_scan_dir(self, name: str) -> None:
         """engine が開いた出力ディレクトリを記録する。受付で決めた ID は変えない。"""
+        unbound_phase = (not (self.api_scan_id or self.current_scan_id)
+                         and getattr(self, "_phase_scan_id", "") == ""
+                         and bool(getattr(self, "_phase_unavailable_reason", None)))
         if name and name == self._id_dirs.get(self.reserved_scan_id):
             name = self.reserved_scan_id
         self.current_scan_id = name
         self.api_scan_id = self.reserved_scan_id or name
+        if unbound_phase:
+            self._phase_scan_id = self.api_scan_id
+
 
     def _dir_name(self, scan_id: str) -> str:
         """ID が指すフォルダ名（ふつうは ID のまま）。"""
@@ -5535,6 +5570,9 @@ class MonitorServer:
 
     def _begin_scan_snapshot(self) -> None:
         """Start a new live-state generation without changing the public scan ID."""
+        self.phase_owner = None
+        self._phase_unavailable_reason = None
+        self._phase_scan_id = ""
         self.unattended_scan = False
         # 前回 run の未処理コマンドを新しいスキャンへ持ち越さない。
         while True:
@@ -5644,6 +5682,7 @@ class MonitorServer:
                 "aborted": self.api_scan_status in ("aborted", "aborting"),
                 "target": self.api_target,
                 "phase": self.api_phase,
+                "phase_execution": self.phase_execution_projection(),
                 "progress": copy.deepcopy(self.api_progress),
                 "eta": self.get_eta_estimate().to_dict(),
                 "findings": copy.deepcopy(self.api_findings),
@@ -6142,7 +6181,12 @@ class MonitorServer:
     async def emit_scan_started(self, config: dict):
         """Tell the dashboard the scan has started with the given config."""
         if not self._scan_run_id:
+            # 同じ検査への bind が開始通知より先に来ても消さない。
+            binding = (self.phase_owner, getattr(self, "_phase_unavailable_reason", None))
+            bound_id = getattr(self, "_phase_scan_id", "")
             self._begin_scan_snapshot()
+            if bound_id and bound_id == (self.api_scan_id or self.current_scan_id):
+                self.bind_phase_owner(binding[0], unavailable_reason=binding[1])
         await self.emit("scan_started", config)
 
     async def emit_page_start(self, url: str):

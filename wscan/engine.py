@@ -1357,6 +1357,7 @@ class ScanEngine:
         test_value: Optional[list] = None,
         test_value_runtime: Optional[object] = None,
         phase_owner: Optional[object] = None,
+        record_phase_execution: bool = False,
     ):
         # ユーザーが指定した URL は末尾スラッシュも含めてそのまま保持する。
         # 以前は url.rstrip("/") で末尾の "/" を一律に除去していたが、
@@ -2042,6 +2043,8 @@ class ScanEngine:
         # Scan controller (intervention system)
         self.controller = ScanController()
         self.phase_owner = phase_owner
+        self.record_phase_execution = record_phase_execution
+        self._phase_recording_unavailable = None
         if self.phase_owner is not None:
             if hasattr(self.phase_owner, "attach_controller"):
                 self.phase_owner.attach_controller(self.controller)
@@ -3349,6 +3352,96 @@ class ScanEngine:
 
     phase_owner = None
 
+    def _phase_recording_failed(self, reason: str) -> None:
+        from wscan.phase_runtime import unavailable_phase_projection
+        import logging
+        self._phase_recording_unavailable = reason
+        owner = getattr(self, "phase_owner", None)
+        if owner is not None and getattr(owner, "recording_only", False):
+            owner.disable_recording(reason)
+        elif self.checkpoint is not None:
+            self.checkpoint.execution = unavailable_phase_projection(reason)
+        if self.monitor is not None:
+            self.monitor.bind_phase_owner(owner, unavailable_reason=reason)
+        logging.getLogger(__name__).warning("Phase recording unavailable: %s", reason)
+
+    def _start_phase_recording(self) -> None:
+        if not getattr(self, "record_phase_execution", False) or self.phase_owner is not None:
+            return
+        from wscan import phase_contract as pc
+        from wscan import phase_runtime as runtime
+        import uuid
+        if not self.enable_checkpoint:
+            self._phase_recording_failed("checkpoint_disabled")
+            return
+        if not runtime._interprocess_lock_available():
+            self._phase_recording_failed("phase_lock_unsupported")
+            return
+        source = self.checkpoint.execution if self.checkpoint is not None else None
+        if source and source.get("availability") == "unsupported":
+            self._phase_recording_failed("phase_resume_unsupported")
+            return
+        spec = pc.ExecutionSpec(
+            schema_version=1, depth=pc.Depth.FULL, start_phase=pc.Phase.PREPARE,
+            end_phase=pc.Phase.FINALIZE,
+            boundaries=tuple(pc.BoundaryRule(after=p, action=pc.BoundaryAction.AUTO)
+                             for p in pc.SUPPORTED_BOUNDARY_PHASES))
+        common = dict(output_base=self.output_dir.parent, target_url=self.target_url,
+                      checks=self.checks, recording_only=True,
+                      test_value_runtime=self.test_value_runtime)
+        try:
+            if source and not source.get("recording_only"):
+                self._phase_recording_failed("phase_resume_unsupported")
+                return
+            intent = pc.StartIntent(command_id=f"record-{uuid.uuid4().hex}",
+                                    kind=pc.StartIntentKind.START, execution=spec,
+                                    source=None, rerun_phase=None, config={})
+            owner, receipt = runtime.PhaseRunOwner.start_new(
+                **common, scan_dir=self.output_dir, intent=intent,
+                checkpoint_state=self.checkpoint, legacy_history=bool(self.resume_dir),
+                recording_source_scan_id=Path(self.resume_dir).name if self.resume_dir else None)
+            if owner is None:
+                self._phase_recording_failed("phase_resume_unsupported")
+                return
+            self.phase_owner = owner
+            self.checkpoint = owner.checkpoint_state
+            if self.monitor is not None:
+                self.monitor.bind_phase_owner(owner)
+        except Exception:
+            self._phase_recording_failed("phase_storage_unavailable")
+
+    async def _record_phase(self, phase: str, *, interrupted: bool = False) -> None:
+        owner = getattr(self, "phase_owner", None)
+        if owner is None or not getattr(owner, "recording_only", False) or self._phase_recording_unavailable:
+            return
+        from wscan.phase_contract import Phase
+        if (phase == "validate" and getattr(self, "_execution_failed", False)
+                and owner.execution_state.phase != Phase.EXPLORE and not self.all_findings):
+            # 準備失敗後の空の検証 cleanup は、実行していない Explore を作らない。
+            return
+        try:
+            owner.record_phase(Phase(phase), interrupted=interrupted)
+        except Exception as exc:
+            from wscan.phase_runtime import PhaseRuntimeError
+            reason = ("phase_transition_unsupported" if isinstance(exc, PhaseRuntimeError)
+                      and str(exc) == "invalid_transition" else "phase_commit_failed")
+            self._phase_recording_failed(reason)
+        if self.monitor is not None:
+            try:
+                await self.monitor.emit("phase_execution", self.monitor.phase_execution_projection())
+            except Exception:
+                import logging
+                logging.getLogger(__name__).warning("Phase projection delivery unavailable")
+
+    def _finish_phase_recording(self, status: str) -> None:
+        owner = getattr(self, "phase_owner", None)
+        if owner is None or not getattr(owner, "recording_only", False) or self._phase_recording_unavailable:
+            return
+        try:
+            owner.finish_recording(status)
+        except Exception:
+            self._phase_recording_failed("phase_commit_failed")
+
     def _browser_phase_fence_check(self, action_label: str, url: str = "") -> None:
         """Enforce active controller/phase send fence right before browser navigation/JS submit."""
         ctrl = getattr(self, "controller", None)
@@ -3563,8 +3656,13 @@ class ScanEngine:
                 for status, count in merged_status_counts.items()
             }
             owner = getattr(self, "phase_owner", None)
-            if owner is not None and callable(getattr(owner, "sync_checkpoint_fields", None)):
+            if (owner is not None and not getattr(self, "_phase_recording_unavailable", None)
+                    and callable(getattr(owner, "sync_checkpoint_fields", None))):
                 if not owner.sync_checkpoint_fields(self.checkpoint):
+                    if getattr(owner, "recording_only", False):
+                        self._phase_recording_failed("phase_commit_failed")
+                        cp.save_checkpoint(self.output_dir, self.checkpoint)
+                        return True
                     self.wave_errors.append("checkpoint_save: phase_owner_sync_failed")
                     return False
                 return True
@@ -4770,7 +4868,18 @@ class ScanEngine:
             output_masks.add_output_dir(getattr(self, "output_dir", None))
             try:
                 return await self._run()
+            except BaseException as exc:
+                self._finish_phase_recording(
+                    "aborted" if isinstance(exc, (asyncio.CancelledError, AbortScan)) else "failed")
+                raise
             finally:
+                owner = getattr(self, "phase_owner", None)
+                if owner is not None and getattr(owner, "recording_only", False):
+                    try:
+                        if owner.execution_state.status.value == "running":
+                            self._finish_phase_recording(self._terminal_status())
+                    finally:
+                        owner.close()
                 _aclose = getattr(_pg, "aclose", None)
                 if callable(_aclose):
                     try:
@@ -4796,6 +4905,11 @@ class ScanEngine:
 
         # 再開可能スキャン: チェックポイントを初期化（resume 指定時は復元）
         self._init_checkpoint()
+        self._start_phase_recording()
+        if (not getattr(self, "record_phase_execution", False) and self.checkpoint is not None
+                and getattr(self.monitor, "_phase_unavailable_reason", None) == "mode_unsupported"):
+            from wscan.phase_runtime import unavailable_phase_projection
+            self.checkpoint.execution = unavailable_phase_projection("mode_unsupported")
         self.test_value_runtime.register_secrets()
         self._save_checkpoint()
         (self.output_dir / "effective_values.json").write_text(
@@ -4897,6 +5011,7 @@ class ScanEngine:
                     console.print("  [dim]WAF detection disabled.[/dim]")
 
                 # ── Phase 1: Crawl ───────────────────────────────────────
+                await self._record_phase("discover")
                 if self.monitor: await self.monitor.emit_phase("crawl")
                 self._profile("crawl: start")
                 self.test_value_runtime.recording = not self.test_value_runtime.resumed
@@ -4919,6 +5034,7 @@ class ScanEngine:
                         )
 
                 # ── Phase 2: Plan ────────────────────────────────────────
+                await self._record_phase("explore")
                 if self.monitor: await self.monitor.emit_phase("plan")
                 self._profile("plan: start")
                 plans = await self._phase_plan(crawled_pages)
@@ -4977,7 +5093,9 @@ class ScanEngine:
                 # post-auth crawl も独自 BFS ループを持ち wait_if_paused_or_abort を
                 # 通すため、ここで受けないと crawl 由来の AbortScan が run() を抜ける。
                 try:
+                    await self._record_phase("discover")
                     new_pages = await self._phase_crawl_postauth()
+                    await self._record_phase("explore")
                     if new_pages:
                         new_plans = await self._phase_plan(new_pages)
                         console.print(
@@ -5034,6 +5152,7 @@ class ScanEngine:
                 if _verify_fenced:
                     self._finalize_unverified_findings_on_fence()
                 else:
+                    await self._record_phase("validate", interrupted=getattr(self, "_execution_failed", False))
                     self._profile("verify: start")
                     # 再現確認の再投入は、掃射を終えた単位の送信記録を「未完」へ戻さない。
                     self._verifying = True
@@ -5076,12 +5195,14 @@ class ScanEngine:
             await self._drain_notifications()
 
             # ── Phase 4: Report ──────────────────────────────────────────
+            await self._record_phase("finalize", interrupted=scan_aborted or getattr(self, "_execution_failed", False))
             if self.monitor: await self.monitor.emit_phase("report")
             self._profile("report: start")
             await self._phase_report_async()
             self._profile("report: done")
             # 検査後（レポート生成中）の stop も終端状態は中断にする。
             scan_aborted = scan_aborted or self.scan_aborted
+            self._finish_phase_recording(self._terminal_status(scan_aborted=scan_aborted))
 
             if self.monitor:
                 self.monitor.api_findings = [f.to_dict() for f in self.all_findings]

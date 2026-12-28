@@ -43,6 +43,7 @@ _SERVER_ENTRIES = (
     "wscan_settings.json.corrupt",
     "management_audit.jsonl",
     "context_chat",
+    ".phase_lineages",
 )
 # 書き込みはアップロード API だけ。
 _UPLOADS = "uploads"
@@ -69,6 +70,11 @@ class RequestPathError(ValueError):
 def _fold(name: str) -> str:
     """大文字小文字を区別しないファイルシステムや、末尾の ``.``/空白を落とす OS に合わせる。"""
     return name.rstrip(". ").casefold()
+
+
+def is_recording_lock_name(name: str) -> bool:
+    """大小文字・末尾のドットと空白を同じ規則で拒否する。"""
+    return _fold(name) == ".phase-recording.lock"
 
 
 def resolve_request_path(field: str, value, *, base: Path, operator: Mapping = {}) -> str:
@@ -114,6 +120,8 @@ def resolve_request_path(field: str, value, *, base: Path, operator: Mapping = {
             ):
                 raise RequestPathError(field)
 
+        if any(is_recording_lock_name(part) for part in parts):
+            raise RequestPathError(field)
         full = os.path.join(root, rel)
         if kind == "json" and (
             not _fold(parts[-1]).endswith(".json")
