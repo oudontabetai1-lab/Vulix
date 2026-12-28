@@ -472,23 +472,16 @@ class AgentTestValueAdvisor:
         if browser_session is None:
             return None, "missing_browser_context"
 
-        current_url = ""
-        if callable(getattr(browser_session, "get_current_page_url", None)):
-            try:
-                maybe_url = browser_session.get_current_page_url()
-                current_url = await maybe_url if hasattr(maybe_url, "__await__") else str(maybe_url or "")
-            except Exception:
-                current_url = ""
-        page = None
-        if callable(getattr(browser_session, "get_current_page", None)):
-            try:
-                page = await browser_session.get_current_page()
-            except Exception:
-                page = None
-        if not current_url and page is not None:
-            current_url = str(getattr(page, "url", "") or "")
+        from wscan.agent_page_bridge import (
+            decode_evaluate_result,
+            get_current_page,
+            get_current_page_url,
+        )
+
+        page, _ = await get_current_page(browser_session)
+        current_url, url_err = await get_current_page_url(browser_session, page=page)
         if not current_url:
-            return None, "missing_current_url"
+            return None, url_err or "missing_current_url"
 
         if not callable(getattr(browser_session, "get_element_by_index", None)):
             return None, "element_lookup_unavailable"
@@ -516,7 +509,7 @@ class AgentTestValueAdvisor:
                 pass
         elif page is not None and callable(getattr(page, "evaluate", None)) and actual_name:
             try:
-                fc = await page.evaluate(
+                raw_fc = await page.evaluate(
                     """(targetName) => {
                       const nodes = [...document.querySelectorAll('input,textarea,select')].filter(
                         (el) => (el.name || el.id) === targetName
@@ -532,13 +525,26 @@ class AgentTestValueAdvisor:
                     }""",
                     actual_name,
                 )
-                if isinstance(fc, Mapping):
-                    if fc.get("ambiguous"):
-                        return None, "ambiguous_target_element"
-                    form_action = str(fc.get("action") or "")
-                    form_method = str(fc.get("method") or "")
-            except Exception:
-                pass
+            except Exception as exc:
+                return None, f"form_context_inspect_failed:{type(exc).__name__}"
+            fc, eval_err = decode_evaluate_result(raw_fc, expected="dict")
+            if eval_err or fc is None:
+                return None, f"form_context_inspect_failed:{eval_err}"
+            if isinstance(fc.get("ambiguous"), bool):
+                if fc["ambiguous"]:
+                    return None, "ambiguous_target_element"
+                return None, "target_element_not_found"
+            if not isinstance(fc.get("in_form"), bool):
+                return None, "form_context_inspect_failed:invalid_shape"
+            if fc["in_form"]:
+                raw_action = fc.get("action", "")
+                raw_method = fc.get("method", "")
+                if (raw_action is not None and not isinstance(raw_action, str)) or (
+                    raw_method is not None and not isinstance(raw_method, str)
+                ):
+                    return None, "form_context_inspect_failed:invalid_form_metadata"
+                form_action = str(raw_action or "")
+                form_method = str(raw_method or "")
 
         return {
             "url": current_url,
@@ -744,10 +750,12 @@ class AgentTestValueAdvisor:
 
         trusted_ok, _ = self.can_trusted_input()
         if trusted_ok:
+            # browser_session は browser-use 0.12 の特別注入引数。注釈を付けると
+            # 既定型（BrowserSession）との一致検証が走り Any 等で登録失敗するため無注釈にする。
             async def input_bound_test_value(
                 index: int,
                 binding_id: str,
-                browser_session: Any,
+                browser_session,
                 clear: bool = True,
             ):
                 res = await self.input_bound(

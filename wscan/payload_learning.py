@@ -34,6 +34,7 @@ import tempfile
 from pathlib import Path
 from typing import Optional
 
+from wscan import output_masks
 from wscan.attempt_ledger import neutralize_payload_for_prompt
 
 
@@ -197,6 +198,7 @@ class PayloadLearner:
                     if isinstance(p, str)
                     and not url_scope.has_secret_marker(p)
                     and url_scope.redact_secret_values(p) == p
+                    and output_masks.mask(p) == p and not output_masks.is_unresolved(p)
                 }
                 if cleaned:
                     out[ct] = cleaned
@@ -251,6 +253,7 @@ class PayloadLearner:
             or not payload
             or url_scope.has_secret_marker(payload)
             or url_scope.contains_secret_value(payload)
+            or output_masks.mask(payload) != payload or output_masks.is_unresolved(payload)
         ):
             return
         self._record_in(self._data["global"], check_type, payload, success)

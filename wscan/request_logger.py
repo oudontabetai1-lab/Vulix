@@ -611,13 +611,13 @@ def _redact_clipped(text, limit):
     キー名の正規表現は長さの 2 乗になり得るので、対象は先頭の limit＋余白 字まで。そこで原文を
     切った場合、分断されて規則に当たらない値は伏せた結果の末尾にしか残らないので、余白分を
     末尾から捨てる（手前が伏せられて縮んでも末尾からの距離は変わらない）。切れ目で閉じていない
-    機微な JSON 値は、キーから後ろを伏せる。登録値の置換は長さに比例するので全文に掛ける。
+    機微な JSON 値は、キーから後ろを伏せる。登録値と設定 URL の置換は長さに比例するので全文に掛ける。
     """
     if not isinstance(text, str):
         return _redact_sent(text)
-    text = url_scope.redact_secret_values(text, encoded_layers=2)
+    text = output_masks.mask(url_scope.redact_secret_values(text, encoded_layers=2))
     window = limit + _CUT_MARGIN
-    safe = output_masks.mask(_redact_text(text[:window]))
+    safe = _redact_text(text[:window])
     if len(text) > window:
         safe = safe[:-_CUT_MARGIN]
     safe = safe[:limit]

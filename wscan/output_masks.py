@@ -470,8 +470,12 @@ def add_urls(urls: dict) -> None:
 def add_values(values) -> None:
     """範囲の中で秘密値（4 文字以上）を伏せ込みへ追加する。範囲の外では何もしない。"""
     session = _SESSION.get()
-    if session:
-        vars(session).update(_build(session.inputs, session.values + tuple(values or ())))
+    if not session:
+        return
+    # 登録済みの値だけなら規則を作り直さない（Agent は毎 step 同じ token を渡す）。
+    new = tuple(set(_clean_values(values)) - set(session.values))
+    if new:
+        vars(session).update(_build(session.inputs, session.values + new))
 
 
 def add_output_dir(path) -> None:

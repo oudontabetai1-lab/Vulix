@@ -54,6 +54,16 @@ def _agent_observability(wave_errors, sample_limit: int = 5, secrets=()) -> dict
     }
 
 
+def _warn_capture_failures(wave_errors) -> None:
+    """ブラウザ状態を取れなかった理由を終了時に表示する（0 件を安全と読ませない）。"""
+    notes = [str(n) for n in wave_errors if str(n).startswith("agent_capture_failed:")]
+    if notes:
+        console.print(
+            "[yellow]警告: Agent がブラウザ状態の一部を取得できませんでした: [/yellow]"
+            + ", ".join(notes), soft_wrap=True,
+        )
+
+
 def _redact_exact_secrets(value: str, secrets) -> str:
     """Agent/target が秘密値を反射しても成果物へ残さない。"""
     text = str(value or "")
@@ -75,7 +85,7 @@ def _redact_artifact_values(value, secrets):
     if isinstance(value, (list, tuple)):
         return [_redact_artifact_values(item, secrets) for item in value]
     if isinstance(value, str):
-        return _redact_exact_secrets(value, secrets)
+        return output_masks.mask(_redact_exact_secrets(value, secrets))
     return value
 
 
@@ -278,11 +288,18 @@ class AgentEngine:
         self._existing_run_dir = self.output_dir.is_dir()
         self.output_dir.mkdir(parents=True, exist_ok=True)
         from wscan.agent_test_values import save_test_values_snapshot
-        from wscan.test_values_runtime import ValueRuntime
+        from wscan.test_values_runtime import ValueRuntime, has_configured_test_values
+        self._test_values_config = test_values
+        self._test_value_profile = str(test_value_profile or "")
+        self._test_value_overrides = test_value
+        self._has_supplied_test_values = has_configured_test_values(
+            test_values, profile=self._test_value_profile, overrides=test_value
+        )
         if test_value_runtime is not None:
             self.test_value_runtime = test_value_runtime
-        elif self.resume and self._existing_run_dir and (self.output_dir / "agent_state.json").is_file():
-            # 再開時は harness の checkpoint snapshot を優先して復元する（保存設定の遅延読込をしない）。
+        elif self.resume and self._existing_run_dir:
+            # 再開時は既存出力先へ先走って新規 snapshot を書かず、harness の checkpoint 復元へ委ねる。
+            # 秘密値の伏せ込み登録は _registered_secret_values() で事前登録する（書き込みなし）。
             self.test_value_runtime = None
         else:
             self.test_value_runtime = ValueRuntime(
@@ -314,6 +331,46 @@ class AgentEngine:
     def _optional_phase_owner(self):
         return getattr(self, "phase_owner", None)
 
+    def _peek_checkpoint_test_values_snapshot(self):
+        """再開先の既存 agent_state.json から test_values snapshot を読み取り専用で参照する。"""
+        if not (getattr(self, "resume", False) and getattr(self, "_existing_run_dir", False)):
+            return None
+        out = getattr(self, "output_dir", None)
+        if out is None:
+            return None
+        state_path = Path(out) / "agent_state.json"
+        if not state_path.is_file():
+            return None
+        try:
+            import json
+            raw = json.loads(state_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        snap = raw.get("test_values") if isinstance(raw, dict) else None
+        return snap if isinstance(snap, dict) else None
+
+    def _pre_registered_test_value_secrets(self) -> tuple[str, ...]:
+        """banner/status/LLM 準備より前に伏せ込み登録する env 由来テスト秘密値（書き込み・採用なし）。"""
+        from wscan.test_values_runtime import collect_env_secret_values
+        values: list[str] = []
+        runtime = self._optional_test_value_runtime()
+        if runtime is not None and hasattr(runtime, "resolver"):
+            for secret_val in getattr(runtime.resolver, "secrets", {}).values():
+                try:
+                    raw = secret_val.reveal()
+                except Exception:
+                    raw = ""
+                if raw:
+                    values.append(raw)
+        values.extend(
+            collect_env_secret_values(
+                getattr(self, "_test_values_config", None),
+                profile=getattr(self, "_test_value_profile", ""),
+                snapshot=self._peek_checkpoint_test_values_snapshot(),
+            )
+        )
+        return tuple(dict.fromkeys(values))
+
     def _configured_secret_values(self) -> list[tuple[str, str]]:
         """値ベース redaction に登録する設定済み資格情報（run/run_recon で共有）。"""
         entries = [
@@ -322,13 +379,8 @@ class AgentEngine:
             ("totp_secret", self.totp_secret),
             *((f"header:{k}", v) for k, v in self.extra_headers.items()),
         ]
-        runtime = self._optional_test_value_runtime()
-        if runtime is not None and hasattr(runtime, "resolver"):
-            for secret_val in getattr(runtime.resolver, "secrets", {}).values():
-                try:
-                    entries.append(("test_value", secret_val.reveal()))
-                except Exception:
-                    pass
+        for secret_val in self._pre_registered_test_value_secrets():
+            entries.append(("test_value", secret_val))
         return entries
 
     @contextlib.contextmanager
@@ -347,11 +399,31 @@ class AgentEngine:
         store_cm = _store if _store is not None else contextlib.nullcontext()
         with url_scope.secret_scope(), output_masks.scope(urls), store_cm:
             url_scope.register_secret_values(self._configured_secret_values())
+            # 利用者指定の Cookie と test 値は、最初の出力より前に console からも伏せる。
+            from wscan.agent_page_bridge import user_cookie_values
+            cookie_values = user_cookie_values(self)
+            url_scope.register_secret_values(("cookie", v) for v in cookie_values)
+            output_masks.add_values([*cookie_values, *self._pre_registered_test_value_secrets()])
             runtime = self._optional_test_value_runtime()
             if runtime is not None:
                 runtime.register_secrets()
             output_masks.add_output_dir(self.output_dir)
             yield
+
+    def _should_defer_test_values_save(self) -> bool:
+        """既存 run ディレクトリを保全すべきときは AgentBrowserScanner の検証後まで保存を遅らせる。"""
+        if not getattr(self, "_existing_run_dir", False):
+            return False
+        if getattr(self, "resume", False):
+            return True
+        out = getattr(self, "output_dir", None)
+        return bool(
+            out is not None
+            and (
+                (Path(out) / "agent_state.json").is_file()
+                or (Path(out) / "agent_steps.jsonl").is_file()
+            )
+        )
 
     async def run(self):
         with self._registered_secret_values():
@@ -387,7 +459,8 @@ class AgentEngine:
         runtime = self._optional_test_value_runtime()
         if runtime is not None:
             runtime.register_secrets()
-            runtime.save()
+            if not self._should_defer_test_values_save():
+                runtime.save()
 
         scanner = AgentBrowserScanner(
             target_url=self.url,
@@ -431,6 +504,7 @@ class AgentEngine:
             execution_profile=self.execution_profile,
             exploration_only_feature_enabled=self.exploration_only_feature_enabled,
             test_value_runtime=runtime,
+            test_values_supplied=getattr(self, "_has_supplied_test_values", False),
             phase_owner=owner,
         )
 
@@ -438,6 +512,7 @@ class AgentEngine:
         result.network_guard_errors = list(getattr(scanner, "_network_guard_errors", ()))
         self.wave_errors.extend(result.network_guard_errors)
         self.wave_errors.extend(getattr(scanner, "_observability_notes", ()))
+        _warn_capture_failures(self.wave_errors)
         if result.network_guard_errors:
             result.success = False
             result.coverage_gaps = list(dict.fromkeys([
@@ -466,20 +541,28 @@ class AgentEngine:
 
         # AgentFindings → 共通 Finding 変換は Hybrid 偵察でも同じ経路を使う。
         findings = _convert_agent_findings(result.findings)
-        artifact_secrets = [
+        raw_session_secrets = (
+            scanner._collect_session_secrets()
+            if callable(getattr(scanner, "_collect_session_secrets", None))
+            else ()
+        )
+        session_secrets = (
+            tuple(s for s in raw_session_secrets if isinstance(s, str) and s)
+            if isinstance(raw_session_secrets, (list, tuple, set, frozenset))
+            else ()
+        )
+        artifact_secrets = list(dict.fromkeys([
             self.auth_user,
             self.auth_pass,
             self.totp_secret,
             *self.extra_headers.values(),
-        ]
-        safe_summary = _redact_exact_secrets(result.final_summary, artifact_secrets)
+            *self._pre_registered_test_value_secrets(),
+            *session_secrets,
+        ]))
+        safe_summary = _redact_artifact_values(result.final_summary, artifact_secrets)
         for finding in findings:
-            finding.url = _redact_exact_secrets(finding.url, artifact_secrets)
-            finding.field_name = _redact_exact_secrets(
-                finding.field_name, artifact_secrets
-            )
-            finding.payload = _redact_exact_secrets(finding.payload, artifact_secrets)
-            finding.evidence = _redact_exact_secrets(finding.evidence, artifact_secrets)
+            for attr in ("url", "field_name", "payload", "evidence"):
+                setattr(finding, attr, _redact_artifact_values(getattr(finding, attr), artifact_secrets))
 
         # Save evidence JSON
         evidence_path = self.output_dir / "evidence.json"
@@ -645,7 +728,8 @@ class AgentEngine:
         runtime = self._optional_test_value_runtime()
         if runtime is not None:
             runtime.register_secrets()
-            runtime.save()
+            if not self._should_defer_test_values_save():
+                runtime.save()
 
         scanner = AgentBrowserScanner(
             target_url=self.url,
@@ -690,6 +774,7 @@ class AgentEngine:
             execution_profile=self.execution_profile,
             exploration_only_feature_enabled=self.exploration_only_feature_enabled,
             test_value_runtime=runtime,
+            test_values_supplied=getattr(self, "_has_supplied_test_values", False),
             phase_owner=owner,
         )
 
@@ -697,6 +782,7 @@ class AgentEngine:
         result.network_guard_errors = list(getattr(scanner, "_network_guard_errors", ()))
         self.wave_errors.extend(result.network_guard_errors)
         self.wave_errors.extend(getattr(scanner, "_observability_notes", ()))
+        _warn_capture_failures(self.wave_errors)
         budget_stopped = str(result.error or "").startswith("llm_budget_exhausted:")
         if result.network_guard_errors:
             result.success = False

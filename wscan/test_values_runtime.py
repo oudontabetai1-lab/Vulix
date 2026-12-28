@@ -30,6 +30,101 @@ def _choice_digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+_ENV_NAME_RE = re.compile(r"WSCAN_TV_[A-Za-z0-9_]+")
+
+
+def has_configured_test_values(config=None, *, profile: str = "", overrides=None) -> bool:
+    """設定または今回の指定に空でない正常値設定・上書きが含まれるか（純粋関数）。"""
+    if str(profile or "").strip():
+        return True
+    if overrides:
+        if isinstance(overrides, dict):
+            if any(str(k).strip() for k in overrides):
+                return True
+        elif isinstance(overrides, (list, tuple, set)):
+            if any(str(item).strip() for item in overrides):
+                return True
+        else:
+            return True
+    if isinstance(config, dict):
+        if config.get("defaults") or config.get("rules") or str(config.get("active_profile") or "").strip():
+            return True
+    return False
+
+
+def _scan_env_names_defensive(config: Any) -> set[str]:
+    names: set[str] = set()
+    if not isinstance(config, dict):
+        return names
+
+    def _collect_rules(rules: Any) -> None:
+        if not isinstance(rules, list):
+            return
+        for rule in rules:
+            if not isinstance(rule, dict) or rule.get("enabled") is False:
+                continue
+            val = rule.get("value")
+            if isinstance(val, dict) and val.get("generator") == "env":
+                name = val.get("name")
+                if isinstance(name, str) and _ENV_NAME_RE.fullmatch(name):
+                    names.add(name)
+
+    _collect_rules(config.get("rules"))
+    profiles = config.get("profiles")
+    if isinstance(profiles, list):
+        for prof in profiles:
+            if isinstance(prof, dict):
+                _collect_rules(prof.get("rules"))
+    return names
+
+
+def collect_env_secret_values(
+    config=None,
+    *,
+    profile: str = "",
+    snapshot=None,
+    environ=None,
+) -> tuple[str, ...]:
+    """設定・プロファイル・既存スナップショットから env 由来の秘密値を読み取り専用で集める。
+
+    ファイル書き込みや ValueRuntime の新規採用は一切行わず、例外も送出しない。
+    """
+    env = os.environ if environ is None else environ
+    names: set[str] = set()
+
+    if isinstance(snapshot, dict):
+        snap_env = snapshot.get("env")
+        if isinstance(snap_env, dict):
+            for key in snap_env:
+                if isinstance(key, str) and _ENV_NAME_RE.fullmatch(key):
+                    names.add(key)
+        names.update(_scan_env_names_defensive(snapshot.get("config")))
+
+    if config is not None:
+        try:
+            selected = select_config(request=config, profile=profile)
+            active = next(
+                (p for p in selected.get("profiles", []) if p.get("id") == selected.get("active_profile")),
+                {},
+            )
+            for rule in [*active.get("rules", []), *selected.get("rules", [])]:
+                if rule.get("enabled", True) and rule.get("value", {}).get("generator") == "env":
+                    name = rule["value"].get("name", "")
+                    if isinstance(name, str) and _ENV_NAME_RE.fullmatch(name):
+                        names.add(name)
+        except ValueErrorConfig:
+            names.update(_scan_env_names_defensive(config))
+        except Exception:
+            names.update(_scan_env_names_defensive(config))
+
+    values: list[str] = []
+    for name in sorted(names):
+        raw = env.get(name)
+        if isinstance(raw, str) and 4 <= len(raw) <= 4096:
+            values.append(raw)
+    return tuple(dict.fromkeys(values))
+
+
 class ValueRuntime:
     def __init__(self, config=None, *, profile="", overrides=None, snapshot=None,
                  legacy_resume=False, environ=None, persist=None, note=None):

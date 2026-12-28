@@ -16,13 +16,16 @@ import uuid
 from typing import Any, Mapping
 from urllib.parse import unquote, urlsplit, urlunsplit
 
+from wscan import output_masks
 from wscan.agent_experience_memory import ExperienceRecord, anonymize_strategy_data
 from wscan.llm_privacy import sanitize_for_llm
 from wscan.storage_ports import (
     KnowledgeStore, StorageValidationError, redact_secrets, redact_url_secrets,
     validate_finite_number, validate_storage_id,
 )
-from wscan.url_scope import contains_secret_value, redact_event_data, redact_kv_values, redact_url
+from wscan.url_scope import (
+    apply_url_masks, contains_secret_value, redact_event_data, redact_kv_values, redact_url,
+)
 
 KINDS = frozenset({"knowledge", "observation", "note", "attachment", "conversation", "review"})
 PROVENANCE = frozenset({"ai_generated", "human_edited", "rejected", "false_positive", "unconfirmed"})
@@ -117,7 +120,17 @@ def _redact_opaque(match: re.Match) -> str:
     return "[REDACTED]" if entropy >= 4 or (is_hex and entropy >= 3) else token
 
 
+def _masked_copy(payload: Mapping[str, Any]) -> dict:
+    """保存済みの記録を返すときの複製。登録より前に保存した自由文も、実行範囲の値で伏せる。"""
+    out = deepcopy(dict(payload))
+    for key in ("content", "references", "generalized", "history"):
+        if key in out:
+            out[key] = apply_url_masks(out[key], output_masks.current_rules())
+    return out
+
+
 def _sanitize_text(text: str) -> str:
+    text = output_masks.mask(text)  # 実行範囲の秘密値（対象ページ由来は url_scope に無い）
     # userinfo は PII 処理で URL が部分置換される前に除去する。
     result = sanitize_for_llm(_URL_IN_TEXT.sub(lambda m: _redact_url(m[0]), text))
     if result.blocked:
@@ -216,7 +229,7 @@ class AssessmentMemory:
             if not getattr(self.store, "read_only", False):
                 self.store.delete_record(record["record_id"])
             return None
-        return deepcopy(record["payload"])
+        return _masked_copy(record["payload"])
 
     def list(self, context: AssessmentContext, *, scan_id: str = "", conversation_id: str = ""):
         for name, value in (("scan_id", scan_id), ("conversation_id", conversation_id)):
@@ -237,7 +250,7 @@ class AssessmentMemory:
                     continue
                 if conversation_id and payload["conversation_id"] != conversation_id:
                     continue
-                result.append(deepcopy(payload))
+                result.append(_masked_copy(payload))
         # 閲覧時も期限切れの物理削除を既存 lifecycle で行う。
         if not getattr(self.store, "read_only", False):
             self.store.prune_expired()

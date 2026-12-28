@@ -2060,21 +2060,43 @@ class AgentScannerTools:
         return res
 
     async def observe_page(self, browser=None, current_url: str = "") -> None:
+        from wscan.agent_page_bridge import (
+            decode_evaluate_result,
+            form_data_error,
+            get_current_page,
+            get_current_page_url,
+        )
+
         browser = browser or self.scanner._active_session
-        if browser is None or not callable(getattr(browser, "get_current_page", None)):
+        if browser is None:
             return
         try:
-            page = await browser.get_current_page()
+            page, page_err = await get_current_page(browser)
             if page is None or not callable(getattr(page, "evaluate", None)):
+                if page_err and page_err != "missing_browser_session":
+                    self._note_discovery_failure(f"injection_point_discovery_failed:{page_err}")
                 return
-            url = str(current_url or getattr(page, "url", "") or "")
-            data = await page.evaluate("""() => [...document.forms].map((f, i) => ({i, action:f.action || location.href, method:(f.method||'GET').toUpperCase(), fields:[...f.elements].filter(e=>e.name).map(e=>({name:e.name,type:e.type||'text'}))}))""")
+            url = str(current_url or "").strip()
+            if not url:
+                url, url_err = await get_current_page_url(browser, page=page)
+            else:
+                url_err = ""
+            if not url:
+                self._note_discovery_failure(f"page_url_unavailable:{url_err or 'missing_current_url'}")
+                return
+            # name="action" 等の入力欄は form のプロパティを覆うので、prototype の getter で読む。
+            raw_data = await page.evaluate("""() => [...document.forms].map((f, i) => { const get = (p) => Reflect.get(HTMLFormElement.prototype, p, f); return {i, action:get('action') || location.href, method:(get('method')||'GET').toUpperCase(), fields:[...get('elements')].filter(e=>e.name).map(e=>({name:e.name,type:e.type||'text'}))}; })""")
+            data, eval_err = decode_evaluate_result(raw_data, expected="list")
+            eval_err = eval_err or form_data_error(data)
+            if eval_err:
+                self._note_discovery_failure(f"injection_point_discovery_failed:{eval_err}")
+                return
             parsed = urlsplit(url)
             for name, _ in parse_qsl(parsed.query, keep_blank_values=True):
                 point = InjectionPoint.for_url_param(url, name)
                 point_id = self.add_point(point, {"name": name, "type": "text"})
                 self.schedule_baselines(point_ids=(point_id,))
-            for form in data or []:
+            for form in data:
                 action = str(form.get("action") or url)
                 for field in form.get("fields", []):
                     name = str(field.get("name") or "")
@@ -2083,17 +2105,23 @@ class AgentScannerTools:
                     point = InjectionPoint.for_form(url, name, int(form.get("i", 0)), method=form.get("method", "GET"), action=action)
                     point_id = self.add_point(point, field)
                     self.schedule_baselines(point_ids=(point_id,))
-        except Exception:
-            self.harness.note_coverage(coverage_gaps=["injection_point_discovery_failed"])
+        except Exception as exc:
+            self._note_discovery_failure(f"injection_point_discovery_failed:{type(exc).__name__}")
+
+    def _note_discovery_failure(self, reason: str) -> None:
+        self.harness.note_coverage(coverage_gaps=[
+            *self.harness.state.coverage_gaps, "injection_point_discovery_failed", reason,
+        ])
 
     async def _current_page_url(self) -> str:
-        """Agent セッションの現在ページの URL（取れなければ空）。"""
-        session = self.scanner._active_session
-        get_page = getattr(session, "get_current_page", None)
-        if not callable(get_page):
-            return ""
-        page = await get_page()
-        return str(getattr(page, "url", "") or "")
+        """Agent セッションの現在ページの URL（取れなければ空＋理由を記録）。"""
+        from wscan.agent_page_bridge import get_current_page_url
+
+        url, err = await get_current_page_url(self.scanner._active_session)
+        note = getattr(self.scanner, "_note_capture_failure", None)
+        if callable(note):
+            note("page_url", err)
+        return url
 
     def _handoff(self, cookies):
         from wscan.agent_engine import AgentHandoffData

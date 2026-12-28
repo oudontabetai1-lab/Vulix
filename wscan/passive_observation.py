@@ -505,7 +505,7 @@ def _mask_observed_token_values(
     if not isinstance(text, (str, bytes)):
         return text
     raw = text.decode("utf-8", errors="replace") if isinstance(text, bytes) else text
-    raw = raw[:MAX_OBSERVATION_TEXT_CHARS]
+    raw = output_masks.clip(raw, MAX_OBSERVATION_TEXT_CHARS)
     secrets: list[str] = []
     oversized_sensitive_value = False
     from wscan.token_lifecycle import is_token_field_name
@@ -874,13 +874,13 @@ def _redact_preview(text: Any, *, max_len: int = MAX_PREVIEW_LENGTH) -> tuple[Op
     if isinstance(text, bytes):
         try:
             too_long = len(text) > MAX_OBSERVATION_TEXT_CHARS
-            raw = text[:MAX_OBSERVATION_TEXT_CHARS].decode("utf-8", errors="replace")
+            raw = output_masks.clip(text.decode("utf-8", errors="replace"), MAX_OBSERVATION_TEXT_CHARS)
         except Exception:
             return None, False
     else:
         full = str(text)
         too_long = len(full) > MAX_OBSERVATION_TEXT_CHARS
-        raw = full[:MAX_OBSERVATION_TEXT_CHARS]
+        raw = output_masks.clip(full, MAX_OBSERVATION_TEXT_CHARS)
     if not raw:
         return "", False
 
