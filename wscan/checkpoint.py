@@ -391,6 +391,7 @@ class CheckpointState:
         from wscan import url_scope
         if entry.get("secret_redacted") or any(
             url_scope.has_secret_marker(item) or url_scope.contains_secret_value(item)
+            or output_masks.is_unresolved(item)
             for item in entry["candidates"]
         ):
             return False, None
@@ -415,6 +416,7 @@ class CheckpointState:
             from wscan import url_scope
             return any(
                 url_scope.has_secret_marker(c) or url_scope.contains_secret_value(c)
+                or output_masks.is_unresolved(c)
                 for c in candidates if isinstance(c, str)
             )
         return False
@@ -451,7 +453,7 @@ class CheckpointState:
         from wscan import url_scope
         has_secret = any(
             url_scope.has_secret_marker(item) or url_scope.contains_secret_value(item)
-            or output_masks.mask(item) != item
+            or output_masks.mask(item) != item or output_masks.is_unresolved(item)
             for item in candidates
         )
         entry = {"version": 1, "source": source, "candidates": list(candidates)}
@@ -619,6 +621,7 @@ class CheckpointState:
                         entry.get("secret_redacted")
                         or any(
                             url_scope.has_secret_marker(c) or url_scope.contains_secret_value(c)
+                            or output_masks.is_unresolved(c)
                             for c in entry.get("candidates", []) if isinstance(c, str)
                         )
                     ):
@@ -780,7 +783,7 @@ def save_checkpoint(output_dir: str | Path, state: CheckpointState) -> Path:
                 if isinstance(entry, dict) and isinstance(entry.get("candidates"), list):
                     cands = entry["candidates"]
                     has_sec = entry.get("secret_redacted", False) or any(
-                        has_secret_marker(c) or contains_secret_value(c)
+                        has_secret_marker(c) or contains_secret_value(c) or output_masks.mask(c) != c
                         for c in cands if isinstance(c, str)
                     )
                     if has_sec:

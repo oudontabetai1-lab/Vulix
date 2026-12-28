@@ -458,3 +458,31 @@ def test_revision_context_only_preserves_standard_hash_lengths(length):
     assert (sanitize(url) == url) is (length in {40, 64})
     text = "commit " + token
     assert (sanitize(text) == text) is (length in {40, 64})
+
+
+@pytest.mark.parametrize("encode", ["plain", "url", "json"])
+def test_run_secret_is_masked_on_save_return_and_history(tmp_path, encode):
+    """url_scope に無い実行範囲の値を、保存・返却・references・履歴・共有候補に残さない。"""
+    from urllib.parse import quote
+    from wscan import output_masks
+
+    secret = 'dummy k/"v+=5566'
+    form = {"plain": secret, "url": quote(secret, safe=""), "json": json.dumps(secret)[1:-1]}[encode]
+    memory = AssessmentMemory(FileKnowledgeStore(tmp_path))
+    ctx = AssessmentContext("account", "project", "assessment")
+    note = {"kind": "note", "content": f"seen {form}", "references": [f"ref {form}"],
+            "provenance": "ai_generated"}
+    old = memory.put(ctx, note)  # 登録より前に保存した記録
+    with output_masks.scope():
+        output_masks.add_values([secret])
+        shown = [memory.get(ctx, old["id"]), memory.list(ctx)]
+        new = memory.put(ctx, note)
+        shown += [new, memory.put(ctx, {"content": "next"}, item_id=old["id"])]
+        with pytest.raises(ValueError):
+            memory.put(ctx, {"kind": "note", "generalized": form, "provenance": "human_edited"})
+        stored = [memory.store.get_record(memory._key(ctx, item["id"])) for item in (old, new)]
+    for value in [*shown, *stored]:
+        assert form not in str(value) and form not in json.dumps(value)
+    assert all(form.encode() not in path.read_bytes() for path in tmp_path.rglob("*") if path.is_file())
+    # 範囲の外は今までと同じ
+    assert memory.put(ctx, {**note, "content": "plain words"})["content"] == "plain words"

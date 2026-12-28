@@ -332,7 +332,8 @@ async def test_llm_initialization_failure_preserves_only_existing_resume_artifac
         )
         result = await engine.run()
 
-    assert result.error == str(failure)
+    assert result.error.startswith(str(failure))
+    assert ("requirements-agent.txt" in result.error) == isinstance(failure, ImportError)
     assert result.success is False
     assert result.preserve_existing_artifacts is (resume and existing)
     if resume and existing:

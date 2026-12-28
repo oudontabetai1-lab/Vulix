@@ -1466,6 +1466,7 @@ class AgentBrowserScanner:
         llm_api_key: str | None = None,
         scan_budget_state=None,
         test_value_runtime: Any = None,
+        test_values_supplied: bool = False,
         phase_owner: Any = None,
     ):
         # CDP / SecurityWatchdog が scheme 無し URL を拒否するため補完する。
@@ -1551,6 +1552,8 @@ class AgentBrowserScanner:
         self.llm_input_block_gaps: list[str] = []
         self.scan_budget_state = scan_budget_state
         self.test_value_runtime = test_value_runtime
+        self._test_values_supplied = bool(test_values_supplied)
+        self._legacy_test_values_notice_emitted = False
         self.phase_owner = phase_owner
         self._test_value_advisor = None
         from .agent_llm_budget import AgentBudget
@@ -1566,6 +1569,9 @@ class AgentBrowserScanner:
             self.request_logger = None
         self.captured_cookies: list[dict] = []
         self.captured_storage_state: dict = {}
+        self._session_secret_values: list[str] = []
+        # 失敗終了の後片付けでは、取得できないのが当然なので記録しない。
+        self._capture_quiet = False
         self._header_origins = allowed_header_origins(
             self.target_url,
             self.target_urls,
@@ -2626,64 +2632,41 @@ class AgentBrowserScanner:
             await self._warn_header_application_failed()
 
     async def _capture_auth_state(self, browser) -> None:
-        """Capture browser context cookies and storage_state before session close."""
-        import inspect
-        cookies: list[dict] = []
-        storage: dict = {}
-        # 1. Try browser.cookies() (BrowserSession / Browser)
-        try:
-            if hasattr(browser, "cookies") and callable(browser.cookies):
-                res = browser.cookies()
-                raw = await res if inspect.isawaitable(res) else res
-                for c in (raw or []):
-                    if isinstance(c, dict):
-                        cookies.append(dict(c))
-                    elif hasattr(c, "model_dump"):
-                        cookies.append(c.model_dump())
-                    elif hasattr(c, "__dict__"):
-                        cookies.append(dict(c.__dict__))
-        except Exception:
-            pass
+        """Capture browser context cookies and storage_state before session close.
 
-        # 2. Try page.context.cookies()
-        if not cookies:
-            try:
-                page = getattr(browser, "page", None)
-                if page is not None and hasattr(page, "context") and hasattr(page.context, "cookies"):
-                    res = page.context.cookies()
-                    cookies = list(await res if inspect.isawaitable(res) else res)
-                elif hasattr(browser, "get_current_page") and callable(browser.get_current_page):
-                    pg = await browser.get_current_page()
-                    if pg is not None and hasattr(pg, "context") and hasattr(pg.context, "cookies"):
-                        res = pg.context.cookies()
-                        cookies = list(await res if inspect.isawaitable(res) else res)
-            except Exception:
-                pass
+        teardown（_drain_browser_event_tasks 後）に呼ばれるため、新規 CDP ページ
+        アタッチを伴う page.evaluate は呼ばず BrowserSession レベルの API だけを使う。
+        """
+        from .agent_page_bridge import (
+            capture_browser_cookies,
+            capture_browser_storage_state,
+            normalize_storage_tokens,
+        )
 
-        # 3. Try storage_state
-        try:
-            if hasattr(browser, "export_storage_state") and callable(browser.export_storage_state):
-                res = browser.export_storage_state()
-                raw_st = await res if inspect.isawaitable(res) else res
-                if isinstance(raw_st, dict):
-                    storage = dict(raw_st)
-            elif hasattr(browser, "page") and getattr(browser.page, "context", None) and hasattr(browser.page.context, "storage_state"):
-                res = browser.page.context.storage_state()
-                raw_st = await res if inspect.isawaitable(res) else res
-                if isinstance(raw_st, dict):
-                    storage = dict(raw_st)
-            elif hasattr(browser, "get_current_page") and callable(browser.get_current_page):
-                pg = await browser.get_current_page()
-                if pg is not None and getattr(pg, "context", None) and hasattr(pg.context, "storage_state"):
-                    res = pg.context.storage_state()
-                    raw_st = await res if inspect.isawaitable(res) else res
-                    if isinstance(raw_st, dict):
-                        storage = dict(raw_st)
-        except Exception:
-            pass
-
+        cookies, cookie_err = await capture_browser_cookies(browser)
+        self._note_capture_failure("cookie", cookie_err)
+        storage, storage_err = await capture_browser_storage_state(browser)
+        self._note_capture_failure("storage", storage_err)
+        if not cookies and isinstance(storage, dict) and storage.get("cookies"):
+            cookies = [dict(c) for c in storage["cookies"] if isinstance(c, dict)]
+        self._register_cookie_secrets(cookies)
         self.captured_cookies = cookies
         self.captured_storage_state = storage
+        if isinstance(storage, dict) and storage.get("origins"):
+            raw_items = [
+                {
+                    "storage": "local",
+                    "key": entry.get("name"),
+                    "value": entry.get("value"),
+                }
+                for orig in (storage.get("origins") or [])
+                if isinstance(orig, dict)
+                for entry in (orig.get("localStorage") or [])
+                if isinstance(entry, dict)
+            ]
+            if raw_items:
+                items, _ = normalize_storage_tokens(raw_items)
+                self._register_captured_tokens(items)
 
     # ------------------------------------------------------------------
     # Public entry point
@@ -2723,127 +2706,128 @@ class AgentBrowserScanner:
         return profile_type(**options)
 
     async def _capture_cookies(self, browser) -> list[dict]:
-        """ブラウザから現在の Cookie リストを安全に取得する（純粋抽出 helper）。"""
-        if browser is None:
-            return []
-        try:
-            if hasattr(browser, "cookies") and callable(browser.cookies):
-                res = browser.cookies()
-                if asyncio.iscoroutine(res):
-                    res = await res
-                return list(res or [])
-            if hasattr(browser, "_cdp_get_cookies") and callable(browser._cdp_get_cookies):
-                res = browser._cdp_get_cookies()
-                if asyncio.iscoroutine(res):
-                    res = await res
-                return list(res or [])
-            if hasattr(browser, "context") and hasattr(browser.context, "cookies"):
-                res = browser.context.cookies()
-                if asyncio.iscoroutine(res):
-                    res = await res
-                return list(res or [])
-            page = None
-            if hasattr(browser, "get_current_page") and callable(browser.get_current_page):
-                res = browser.get_current_page()
-                page = await res if asyncio.iscoroutine(res) else res
-            elif hasattr(browser, "page"):
-                page = browser.page
-            if page and hasattr(page, "context") and hasattr(page.context, "cookies"):
-                res = page.context.cookies()
-                if asyncio.iscoroutine(res):
-                    res = await res
-                return list(res or [])
-            if hasattr(browser, "cookies") and isinstance(browser.cookies, (list, tuple)):
-                return list(browser.cookies)
-        except Exception:
-            pass
-        return []
+        """ブラウザから現在の Cookie リストを安全に取得する（実 BrowserSession / fake 両対応）。"""
+        from .agent_page_bridge import capture_browser_cookies
+        cookies, err = await capture_browser_cookies(browser)
+        self._note_capture_failure("cookie", err)
+        self._register_cookie_secrets(cookies)
+        return cookies
+
+    async def _capture_step_secrets(self, browser) -> None:
+        """LLM に渡る前・成果物に書く前に、Cookie と storage token を伏せ込みへ登録する。"""
+        await self._capture_cookies(browser)
+        await self._capture_tokens(browser)
+
+    def _note_capture_failure(self, kind: str, reason: str) -> None:
+        """ブラウザ状態の取得失敗を、理由ごとに 1 回だけ残す（理由はコードと型名のみ）。"""
+        # ページがまだ無い・ブラウザが無いのは正常な欠けなので記録しない。
+        reason = ";".join(dict.fromkeys(
+            part for part in str(reason or "").split(";")
+            if part and part not in ("missing_browser_session", "missing_current_page")
+        ))
+        if not reason or self._capture_quiet:
+            return
+        code = f"agent_capture_failed:{kind}:{reason}"
+        if code not in self._observability_notes:
+            self._observability_notes.append(code)
+
+    def _secret_target_urls(self) -> list[str]:
+        return [self.target_url, *self.target_urls, *self.access_urls, self.login_url]
+
+    def _register_cookie_secrets(self, cookies) -> None:
+        from .agent_page_bridge import session_cookie_secrets
+
+        self._register_session_secrets(
+            session_cookie_secrets(cookies, target_urls=self._secret_target_urls())
+        )
+
+    def _register_captured_tokens(self, items: list[dict[str, str]]) -> None:
+        from .agent_page_bridge import extract_session_secret_values
+
+        self._register_session_secrets(
+            extract_session_secret_values(items, target_urls=self._secret_target_urls())
+        )
+
+    def _register_session_secrets(self, values, *, from_page: bool = True) -> None:
+        """セッション秘密の唯一の登録口（表示・URL・checkpoint・成果物の伏せ込み）。"""
+        from . import url_scope
+
+        values = tuple(dict.fromkeys(values))
+        if not values:
+            return
+        self._session_secret_values.extend(
+            v for v in values if v not in self._session_secret_values
+        )
+        output_masks.add_values(values)
+        # ページ由来の値は url_scope へ入れない。そこは 1 値と合計に上限があり、超えると監査ログの
+        # 本文が全て ``[REDACTED]`` になる（対象が値を置くだけで起きる）。
+        if not from_page:
+            url_scope.register_secret_values(("session_token", v) for v in values)
+        if self._harness is not None:
+            self._harness.add_secret_values(values)
 
     async def _capture_tokens(self, browser) -> list[dict]:
-        """ブラウザストレージから現在の token / session 情報を安全に取得する。"""
+        """ブラウザストレージから現在の token / session 情報を境界検証付きで取得する。"""
+        from .agent_page_bridge import (
+            decode_evaluate_result,
+            get_current_page,
+            normalize_storage_tokens,
+        )
+
         if browser is None:
             return []
         try:
-            page = None
-            if hasattr(browser, "get_current_page") and callable(browser.get_current_page):
-                res = browser.get_current_page()
-                page = await res if asyncio.iscoroutine(res) else res
-            elif hasattr(browser, "page"):
-                page = browser.page
+            page, page_err = await get_current_page(browser)
             if page and hasattr(page, "evaluate") and callable(page.evaluate):
                 js_code = """() => {
                     const items = [];
-                    try {
-                        for (let i = 0; i < localStorage.length; i++) {
-                            const k = localStorage.key(i);
-                            items.push({storage: 'local', key: k, value: localStorage.getItem(k)});
+                    for (const storage of ['local', 'session']) {
+                        try {
+                            const s = window[storage + 'Storage'];
+                            for (let i = 0; i < s.length; i++) {
+                                const k = s.key(i);
+                                items.push({storage, key: k, value: s.getItem(k)});
+                            }
+                        } catch(e) {
+                            items.push({storage, error: String(e && e.name)});
                         }
-                    } catch(e) {}
-                    try {
-                        for (let i = 0; i < sessionStorage.length; i++) {
-                            const k = sessionStorage.key(i);
-                            items.push({storage: 'session', key: k, value: sessionStorage.getItem(k)});
-                        }
-                    } catch(e) {}
+                    }
                     return items;
                 }"""
                 res = page.evaluate(js_code)
                 if asyncio.iscoroutine(res):
                     res = await res
-                return list(res or [])
-            if hasattr(browser, "tokens") and isinstance(browser.tokens, (list, tuple)):
-                return list(browser.tokens)
-            if hasattr(browser, "storage_state") and callable(browser.storage_state):
-                res = browser.storage_state()
-                if asyncio.iscoroutine(res):
-                    res = await res
-                if isinstance(res, dict):
-                    origins = res.get("origins") or []
-                    items = []
-                    for orig in origins:
-                        for entry in orig.get("localStorage") or []:
-                            items.append({"storage": "local", "key": entry.get("name"), "value": entry.get("value")})
-                    return items
-        except Exception:
-            pass
+                decoded, err = decode_evaluate_result(res, expected="list")
+                if err or decoded is None:
+                    self._note_capture_failure("token", f"token_evaluate_failed:{err}")
+                    return []
+                # 読めなかった storage は理由を残し、読めた側は使う。
+                denied = [x for x in decoded if isinstance(x, dict) and "error" in x]
+                for entry in denied:
+                    kind = "session" if entry.get("storage") == "session" else "local"
+                    name = str(entry.get("error"))
+                    name = name if re.fullmatch(r"[A-Za-z]{1,40}", name) else "Error"
+                    self._note_capture_failure("token", f"{kind}_storage_unreadable:{name}")
+                items, issues = normalize_storage_tokens([x for x in decoded if x not in denied])
+                self._note_capture_failure("token", ";".join(issues))
+                self._register_captured_tokens(items)
+                return items
+            self._note_capture_failure("token", page_err or "token_capture_unavailable")
+        except Exception as exc:
+            self._note_capture_failure("token", f"token_capture_failed:{type(exc).__name__}")
         return []
 
     async def _capture_url_and_body(self, browser) -> tuple[str, str]:
-        """ブラウザから現在 URL と HTML 本文を安全に取得する。"""
-        current_url = ""
-        body = ""
+        """ブラウザから現在 URL と HTML 本文を実 BrowserSession/Page・fake 両対応で取得する。"""
+        from .agent_page_bridge import get_current_page, get_current_page_url, get_page_html
+
         if browser is None:
-            return current_url, body
-        try:
-            page = None
-            if hasattr(browser, "get_current_page") and callable(browser.get_current_page):
-                res = browser.get_current_page()
-                page = await res if asyncio.iscoroutine(res) else res
-            elif hasattr(browser, "page"):
-                page = browser.page
-
-            if hasattr(browser, "get_current_page_url") and callable(browser.get_current_page_url):
-                res = browser.get_current_page_url()
-                current_url = await res if asyncio.iscoroutine(res) else res
-            elif page and hasattr(page, "url"):
-                current_url = str(page.url or "")
-            elif hasattr(browser, "url"):
-                current_url = str(browser.url or "")
-
-            if page:
-                if hasattr(page, "content") and callable(page.content):
-                    res = page.content()
-                    body = await res if asyncio.iscoroutine(res) else res
-                elif hasattr(page, "body"):
-                    body = str(page.body or "")
-            elif hasattr(browser, "get_page_source") and callable(browser.get_page_source):
-                res = browser.get_page_source()
-                body = await res if asyncio.iscoroutine(res) else res
-            elif hasattr(browser, "body"):
-                body = str(browser.body or "")
-        except Exception:
-            pass
-        return str(current_url or ""), str(body or "")
+            return "", ""
+        page, _ = await get_current_page(browser)
+        current_url, url_err = await get_current_page_url(browser, page=page)
+        body, body_err = await get_page_html(browser, page=page)
+        self._note_capture_failure("page", ";".join(e for e in (url_err, body_err) if e))
+        return current_url, body
 
     @staticmethod
     def _parse_exploration_proposals(raw_text: str) -> list:
@@ -3017,22 +3001,32 @@ class AgentBrowserScanner:
             self._llm_budget.attach_checkpoint()
             if self.test_value_runtime is not None or self.resume:
                 from wscan.test_values import ValueErrorConfig
-                from wscan.test_values_runtime import ValueRuntime
+                from wscan.test_values_runtime import ValueRuntime, has_configured_test_values
                 try:
+                    supplied_ignored = False
                     if self.resume and self.test_value_runtime is None:
                         saved_tv = self._harness.state.test_values
+                        supplied_ignored = bool(saved_tv is None and self._test_values_supplied)
                         self.test_value_runtime = ValueRuntime(
                             snapshot=saved_tv,
                             legacy_resume=saved_tv is None,
                         )
                     elif self.resume and self.test_value_runtime is not None and not self.test_value_runtime.resumed:
                         saved_tv = self._harness.state.test_values
+                        prev_state = getattr(self.test_value_runtime, "state", {}) or {}
+                        had_values = self._test_values_supplied or has_configured_test_values(
+                            prev_state.get("config"), overrides=prev_state.get("overrides")
+                        )
+                        supplied_ignored = bool(saved_tv is None and had_values)
                         self.test_value_runtime = ValueRuntime(
                             snapshot=saved_tv,
                             legacy_resume=saved_tv is None,
                         )
+                    if supplied_ignored:
+                        await self._emit_legacy_test_values_notice()
                     if self.test_value_runtime is not None:
                         self.test_value_runtime.register_secrets()
+                        self._sync_runtime_secrets_to_harness()
                         prev_persist = getattr(self.test_value_runtime, "persist", None)
                         def _persist_harness_values(_prev=prev_persist):
                             ok_prev = True if _prev is None else (_prev() is True)
@@ -3255,8 +3249,67 @@ class AgentBrowserScanner:
             if adapter is not None:
                 await adapter.close()
 
+    def _sync_runtime_secrets_to_harness(self) -> None:
+        """復元・構築された ValueRuntime の env 秘密値を harness 伏せ込みへも反映する。"""
+        if self._harness is None or not callable(getattr(self._harness, "add_secret_values", None)):
+            return
+        runtime = getattr(self, "test_value_runtime", None)
+        if runtime is None or not hasattr(runtime, "resolver"):
+            return
+        vals: list[str] = []
+        for secret_val in getattr(runtime.resolver, "secrets", {}).values():
+            try:
+                raw = secret_val.reveal()
+            except Exception:
+                raw = ""
+            if raw:
+                vals.append(raw)
+        if vals:
+            self._harness.add_secret_values(vals)
+
+    async def _emit_legacy_test_values_notice(self) -> None:
+        """旧形式 checkpoint（test_values=null）の再開で指定値を適用しない理由を 1 回だけ表示・記録する。"""
+        if getattr(self, "_legacy_test_values_notice_emitted", False):
+            return
+        self._legacy_test_values_notice_emitted = True
+        code = "test_value_legacy_resume_ignored_supplied_values"
+        notice = (
+            "Notice: Legacy checkpoint has no saved test_values snapshot; "
+            "supplied test-value config/overrides are not applied during this resume."
+        )
+        console.print(f"[yellow]{notice}[/yellow]", highlight=False)
+        if code not in self._observability_notes:
+            self._observability_notes.append(code)
+        if self._harness is not None:
+            self._harness.record_dispatch_event(
+                event_type="test_values_resume",
+                tool_name="test_values",
+                status="notice",
+                reason="legacy_checkpoint_no_test_values_snapshot_supplied_values_ignored",
+            )
+        if self.monitor:
+            try:
+                await self.monitor.emit_status(notice, "warning")
+            except Exception:
+                pass
+
     async def run(self) -> AgentScanResult:
         """エージェントスキャンを実行して結果を返す。"""
+        import contextlib
+        from . import url_scope
+        mask_cm = (
+            contextlib.nullcontext()
+            if output_masks._SESSION.get() is not None
+            else output_masks.scope()
+        )
+        with url_scope.secret_scope(), mask_cm:
+            if self.test_value_runtime is not None:
+                self.test_value_runtime.register_secrets()
+            from .agent_page_bridge import user_cookie_values
+            self._register_session_secrets(user_cookie_values(self), from_page=False)
+            return await self._run_scanner()
+
+    async def _run_scanner(self) -> AgentScanResult:
         console.print(Rule("[bold magenta] Agent Browser Scan [/bold magenta]", style="magenta"))
         console.print(
             f"  [bold]Target:[/bold] [cyan]{self.target_url}[/cyan]\n"
@@ -3334,6 +3387,8 @@ class AgentBrowserScanner:
             # `from browser_use.llm import ...` を実行するため、後段の except ImportError より
             # 前にここへ来る。traceback で漏らさず FAILED＋非0 exit へ倒す。
             result.error = str(e) or type(e).__name__
+            if isinstance(e, ImportError):
+                result.error += "。pip install -r requirements-agent.txt を実行してください。"
             from wscan.terminal_outcome import agent_result_outcome
             outcome = agent_result_outcome(result)
             console.print(
@@ -3379,6 +3434,7 @@ class AgentBrowserScanner:
                         self.auth_pass,
                         self.totp_secret,
                         *self.extra_headers.values(),
+                        *self._session_secret_values,
                     ),
                     auth_secret_material=self._auth_secret_material(),
                     agent_jit_context=self.agent_jit_context,
@@ -3395,22 +3451,32 @@ class AgentBrowserScanner:
             self._llm_budget.attach_checkpoint()
             if self.test_value_runtime is not None or self.resume:
                 from wscan.test_values import ValueErrorConfig
-                from wscan.test_values_runtime import ValueRuntime
+                from wscan.test_values_runtime import ValueRuntime, has_configured_test_values
                 try:
+                    supplied_ignored = False
                     if self.resume and self.test_value_runtime is None:
                         saved_tv = self._harness.state.test_values
+                        supplied_ignored = bool(saved_tv is None and self._test_values_supplied)
                         self.test_value_runtime = ValueRuntime(
                             snapshot=saved_tv,
                             legacy_resume=saved_tv is None,
                         )
                     elif self.resume and self.test_value_runtime is not None and not self.test_value_runtime.resumed:
                         saved_tv = self._harness.state.test_values
+                        prev_state = getattr(self.test_value_runtime, "state", {}) or {}
+                        had_values = self._test_values_supplied or has_configured_test_values(
+                            prev_state.get("config"), overrides=prev_state.get("overrides")
+                        )
+                        supplied_ignored = bool(saved_tv is None and had_values)
                         self.test_value_runtime = ValueRuntime(
                             snapshot=saved_tv,
                             legacy_resume=saved_tv is None,
                         )
+                    if supplied_ignored:
+                        await self._emit_legacy_test_values_notice()
                     if self.test_value_runtime is not None:
                         self.test_value_runtime.register_secrets()
+                        self._sync_runtime_secrets_to_harness()
                         prev_persist = getattr(self.test_value_runtime, "persist", None)
                         def _persist_harness_values(_prev=prev_persist):
                             ok_prev = True if _prev is None else (_prev() is True)
@@ -3715,13 +3781,20 @@ class AgentBrowserScanner:
                         self._network_guard_failed = True
                         await self._record_network_guard_error("guard_reenable_failed")
                         raise RuntimeError("Agent browser network guard could not be re-enabled")
+                    await self._capture_step_secrets(browser)
 
                 on_step_start = _enable_fetch_on_step
             elif self.extra_headers and hasattr(browser, "set_extra_headers"):
                 async def _apply_headers_on_step(_agent):
                     await self._apply_extra_headers(browser)
+                    await self._capture_step_secrets(browser)
 
                 on_step_start = _apply_headers_on_step
+            else:
+                async def _capture_secrets_on_step(_agent):
+                    await self._capture_step_secrets(browser)
+
+                on_step_start = _capture_secrets_on_step
 
             if self._harness:
                 prepare_browser_step = on_step_start
@@ -4028,7 +4101,7 @@ class AgentBrowserScanner:
                 result.final_summary = (histories[-1].final_result() or "") if histories else ""
                 result.memory = self._memory
             else:
-                run_kwargs = {"max_steps": self.max_steps}
+                run_kwargs = {"max_steps": self.max_steps, "on_step_end": self._on_step_end}
                 if on_step_start:
                     run_kwargs["on_step_start"] = on_step_start
                 before_auth_cookies = await self._capture_cookies(browser) if self.login_url else None
@@ -4147,6 +4220,7 @@ class AgentBrowserScanner:
         finally:
             if browser is not None:
                 await self._drain_browser_event_tasks()
+                self._capture_quiet = bool(result.error)
                 try:
                     await self._capture_auth_state(browser)
                 except Exception:
@@ -4880,14 +4954,7 @@ class AgentBrowserScanner:
             secrets_list.append(self.auth_pass)
         if self.totp_secret and len(self.totp_secret) >= 4:
             secrets_list.append(self.totp_secret)
-        for c in (getattr(self, "captured_cookies", []) or getattr(self, "cookies", []) or []):
-            val = c.get("value") if isinstance(c, dict) else getattr(c, "value", None)
-            if val and len(str(val)) >= 6:
-                secrets_list.append(str(val))
-        for t in getattr(self, "tokens", []) or []:
-            val = t.get("value") if isinstance(t, dict) else getattr(t, "value", None)
-            if val and len(str(val)) >= 6:
-                secrets_list.append(str(val))
+        secrets_list.extend(self._session_secret_values)
         tv_runtime = getattr(self, "test_value_runtime", None)
         if tv_runtime is not None and hasattr(tv_runtime, "resolver"):
             for secret_val in getattr(tv_runtime.resolver, "secrets", {}).values():
@@ -4954,6 +5021,9 @@ class AgentBrowserScanner:
 
     async def _on_step_end(self, agent) -> None:
         """当該ステップの新規履歴と、エラーのない操作結果だけを実行証拠にする。"""
+        # 秘密の取得は step の開始（LLM に渡る前）と終了（操作で増えた分を成果物に書く前）で足りる。
+        if self._active_session is not None:
+            await self._capture_step_secrets(self._active_session)
         record = getattr(self, "_pending_step_record", None)
         self._pending_step_record = None
         if not self._harness or record is None:

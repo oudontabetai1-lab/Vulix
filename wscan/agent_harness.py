@@ -126,8 +126,8 @@ def _redact_bounded(text: str, limit: int = 1000) -> str:
     巨大な敵対文字列を丸ごと regex に渡さないよう limit×8 字の先頭だけを伏字化し、その範囲でも
     閉じない値は境界で開いたままの機微フィールドとして末尾ごと伏せる。
     """
-    # 切れ目に掛かった秘密も伏せられるよう、広めに取ってから伏せる。
-    head = redact_text(output_masks.mask(text[: limit * 16])[: limit * 8])[:limit]
+    # 登録値は全文に当てる（先に切ると、長い値の断片が残る）。
+    head = redact_text(output_masks.mask(text)[: limit * 8])[:limit]
     return _RE_JSON_TAIL.sub(lambda m: m.group(1) + '"<redacted>', head)
 
 
@@ -1247,6 +1247,15 @@ class AgentHarness:
             "Already tested targets:\n"
             f"{tested or '- (none)'}\n"
         )
+
+    def add_secret_values(self, values: Iterable[str]) -> None:
+        """実行中に復元・取得した秘密値をランタイム伏せ込み集合へ追加する。"""
+        merged = set(self._secret_values)
+        for value in values or ():
+            text = str(value) if value is not None else ""
+            if text:
+                merged.add(text)
+        self._secret_values = tuple(sorted(merged, key=len, reverse=True))
 
     def _redact_runtime(self, value: str) -> str:
         text = str(value or "")
