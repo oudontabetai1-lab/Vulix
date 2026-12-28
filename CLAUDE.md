@@ -164,6 +164,7 @@ Finalize の訪問として `PhaseRunOwner` に記録する（Plan と Attack �
 ### 主要モジュール（`wscan/`）
 | モジュール | 役割 |
 |---|---|
+| `payload_catalog.py` | 検査値カタログの純粋な検証・出どころ参照・版付き編集・transfer（保存・送信なし） |
 | `engine.py` | 4フェーズの中枢。設定・スコープ・スキャナ実行を統括。SPA の JSON body は harvest→`json_injection_points`→`_run_json_injection_checks`（`_JSON_INJECTION_CHECKS`＝sqli/os/nosql/xss）で検査。nosql は値を `{"$ne":…}` 等の演算子 object へ置換、xss は HTML 応答への生反射のみ（`json_body_detect.py` の純粋関数が判定） |
 | `browser.py` | Playwright 操作。`NetworkCapture` が全 HTTP を捕捉（`request_logger` へ送る） |
 | `monitor.py` | FastAPI+WebSocket ダッシュボード（`MonitorServer`）。**`None` でも動く**（`--no-monitor`/バッチ） |
