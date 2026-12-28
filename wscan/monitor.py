@@ -21,11 +21,20 @@ import time
 import threading
 import uuid
 import zipfile
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Set, Any, Iterable, Mapping, Optional
 from urllib.parse import unquote, urlparse
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
 
 import idna
 from fastapi import FastAPI, File, Request, UploadFile, WebSocket, WebSocketDisconnect
@@ -645,6 +654,7 @@ class MonitorServer:
         # 設定ファイルが指定したサーバー設定（server_settings.file_values。serve が設定する）。
         self.server_configured: Optional[dict] = None  # serve だけが設定ファイルの指定を入れる
         self._settings_lock = threading.RLock()
+        self._settings_lock_depth = 0
         # サーバーの秘密のうち要求に使わないものを返す関数（serve が差し込む）と、直近の検査の分。
         self.secret_binder = None
         self.withheld: list[dict] = []
@@ -1133,8 +1143,9 @@ class MonitorServer:
         app.include_router(assessment_memory_router(self))
         from wscan.server_settings_api import server_settings_router
         app.include_router(server_settings_router(self))
-        from wscan.test_values_api import test_values_router
+        from wscan.test_values_api import payload_catalog_router, test_values_router
         app.include_router(test_values_router(self))
+        app.include_router(payload_catalog_router(self))
         from wscan.llm_settings_api import llm_settings_router
         app.include_router(llm_settings_router(self))
         app.mount("/ui", StaticFiles(directory=str(TEMPLATES_DIR / "ui")), name="ui")
@@ -4751,8 +4762,49 @@ class MonitorServer:
         out.reverse()
         return out
 
-    def _load_settings(self) -> dict:
+    @contextmanager
+    def _settings_guard(self, *, create: bool = False):
+        """設定ファイルのプロセス内・プロセス間ロック（起動側の単一 serve 保証が無いため保存部で排他する）。"""
         with self._settings_lock:
+            fd = None
+            target = self._settings_path()
+            lock_path = target.with_suffix(".json.lock")
+            if self._settings_lock_depth == 0 and (create or target.exists() or lock_path.exists()):
+                if create:
+                    OUTPUT_BASE.mkdir(parents=True, exist_ok=True)
+                flags = os.O_RDWR | os.O_CREAT
+                fd = os.open(lock_path, flags, 0o600) if os.name == "posix" else os.open(lock_path, flags)
+                try:
+                    if os.name == "posix":
+                        try:
+                            os.chmod(lock_path, 0o600)
+                        except OSError:
+                            pass
+                    if fcntl is not None:
+                        fcntl.flock(fd, fcntl.LOCK_EX)
+                    elif msvcrt is not None:  # pragma: no cover - Windows
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                except BaseException:
+                    os.close(fd)
+                    raise
+            self._settings_lock_depth += 1
+            try:
+                yield
+            finally:
+                self._settings_lock_depth -= 1
+                if fd is not None:
+                    try:
+                        if fcntl is not None:
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                        elif msvcrt is not None:  # pragma: no cover - Windows
+                            os.lseek(fd, 0, os.SEEK_SET)
+                            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    finally:
+                        os.close(fd)
+
+    def _load_settings(self) -> dict:
+        with self._settings_guard(create=False):
             p = self._settings_path()
             if not p.is_file():
                 return {}
@@ -4779,7 +4831,7 @@ class MonitorServer:
         fsync 後に置換することで、常に「旧 or 新」のどちらか完全な状態を保つ。
         POSIX 環境では所有者のみ読み書き可能 (0600) なパーミッションを保証する。
         """
-        with self._settings_lock:
+        with self._settings_guard(create=True):
             OUTPUT_BASE.mkdir(parents=True, exist_ok=True)
             target = self._settings_path()
             tmp = target.with_suffix(".json.tmp")
@@ -4818,7 +4870,7 @@ class MonitorServer:
 
     def _update_settings(self, mutator):
         """``wscan_settings.json`` をロック内で「読む→変える→書く」まで原子的に実行する。"""
-        with self._settings_lock:
+        with self._settings_guard(create=True):
             settings = self._load_settings()
             result = mutator(settings)
             self._save_settings(settings)

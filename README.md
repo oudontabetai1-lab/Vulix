@@ -1510,3 +1510,23 @@ test_values:
 4〜4096 文字の専用環境変数だけを使用し、値は export や preview・プロンプト・監査ログに返しません。
 再開時に環境変数が未設定・変更済みなら停止します。正規表現は fullmatch で 200 文字まで、
 対象は 100 文字までです。グループの繰り返し・入れ子・先読み・後方参照等は拒否します。
+
+### 検査値カタログの管理（Settings・API）
+
+`/app#/settings` には、正常入力値とは別の領域として「検査値カタログの管理」カードがあります。
+**現時点では管理・検索・履歴・取り込み・書き出しのみ対応しており、保存した検査値や集合はまだ検査（スキャン）には使われません。**
+
+- **項目・組み込み出どころ・集合**:
+  - カテゴリ・タグ・用途・適用条件・対象検査・出どころ・互換性状態で検索し、利用者項目の追加・新版作成（旧版を保持）・無効化を行えます。値はすべて文字として描画し、HTML として解釈しません。
+  - 組み込みの既定値・コミュニティ値・スキャナ固有の固定集合は件数と参照のみ表示し、本文は複製しません。共通の標準候補列（`sqli` / `xss` / `os` / `path_traversal`）を通らない出どころは集合に入れられない理由を表示します。
+  - 集合は標準候補列に対する `append`（後ろへ追加）または `replace`（標準候補列のみ置換。補助 wave は残ります）と順序付き参照で構成します。
+  - 秘密参照（`secret_ref`）は既存の環境変数名のみ保存し、実値の入力欄や書き出し・ログ出力は設けません。
+- **保存・履歴・競合・破損**:
+  - `output/wscan_settings.json` の `payload_catalog` 節へ 0600・原子的・ロック付きで保存します（現在値上限 1,000,000 bytes、履歴最大 20 件・保存全体 8 MB まで）。
+  - すべての更新に `revision` を要求し、競合（409）時は画面の下書きを消さずに最新確認・保持・破棄を選べます。過去版の復元は新しい `revision` として保存します。
+  - 壊れた節や `.corrupt` 退避ファイルがある場合は自動初期化せず 409 を返し、他の Settings 節と退避ファイルを保ったまま明示的な復旧取り込みだけを受け付けます。
+- **API（serve 専用・認証と Origin 保護対象）**:
+  - `GET / PUT /api/v1/settings/payload-catalog`（一覧・検索・保存）
+  - `GET /api/v1/settings/payload-catalog/history`・`POST /api/v1/settings/payload-catalog/restore`（履歴一覧・復元）
+  - `POST /api/v1/settings/payload-catalog/import`（JSON / CSV / Text の下見と、digest・revision・source digest 一致時の確定）
+  - `GET /api/v1/settings/payload-catalog/export?format=json|csv|text`（JSON 完全往復、CSV 項目のみ・数式対策付き、Text 1 行 1 値・欠落件数通知）

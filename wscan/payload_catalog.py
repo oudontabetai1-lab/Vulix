@@ -17,12 +17,17 @@ from .scanner_contract import Carrier, CapabilityState, ScannerContract, Transpo
 
 
 MAX_BYTES = 1_000_000
+MAX_STORAGE_BYTES = 8_000_000
 MAX_ENTRIES = 1000
 MAX_ERRORS = 100
 MAX_VALUE_BYTES = 4096
 MAX_SETS = 100
 MAX_REFS = 1000
+MAX_HISTORY = 20
+DEFAULT_PAGE_SIZE = 100
+MAX_PAGE_SIZE = 200
 MAX_DEPTH = 16
+OPERATIONS = frozenset({"save", "import", "restore"})
 STANDARD_CHECKS = frozenset({"sqli", "xss", "os", "path_traversal"})
 ENTRY_COLUMNS = ("id", "version", "enabled", "name", "check", "category", "tags",
                  "purpose", "contract_ref", "conditions", "source_ref", "literal", "secret_ref")
@@ -641,3 +646,177 @@ def export_text(catalog):
             "omitted_metadata": len(valid["entries"]),
             "omitted_sets": len(valid["sets"]) + len(valid["active_selection"]),
             "digest": _digest(_bytes(valid)), "exact_roundtrip": False}
+
+
+def empty_store():
+    return {"schema_version": 1, "revision": 0, "current": empty_catalog(), "history": []}
+
+
+def _history_snapshot(item):
+    _object(item, ("revision", "saved_at", "actor", "operation", "restored_from", "summary", "current"))
+    _integer(item["revision"], 0)
+    _text(item["saved_at"], 64)
+    _text(item["actor"], 128)
+    if type(item["operation"]) is not str or item["operation"] not in OPERATIONS:
+        _fail("invalid_operation")
+    if item["restored_from"] is not None:
+        _integer(item["restored_from"], 0)
+    _object(item["summary"], ("entries", "sets", "active_checks"))
+    for key in ("entries", "sets", "active_checks"):
+        _integer(item["summary"][key], 0)
+    validate(item["current"])
+
+
+def validate_store(raw):
+    """保存用の payload_catalog 節（現在値と履歴）を検証する。上限 8 MB。"""
+    _tree(raw)
+    if len(_bytes(raw)) > MAX_STORAGE_BYTES:
+        _fail("storage_limit")
+    _object(raw, ("schema_version", "revision", "current", "history"))
+    if type(raw["schema_version"]) is not int or raw["schema_version"] != 1:
+        _fail("schema_version")
+    revision = _integer(raw["revision"], 0)
+    validate(raw["current"])
+    seen = set()
+    for item in _list(raw["history"], MAX_HISTORY):
+        _history_snapshot(item)
+        if item["revision"] in seen:
+            _fail("duplicate_history_revision")
+        if item["revision"] >= revision:
+            _fail("invalid_history_revision")
+        seen.add(item["revision"])
+    return copy.deepcopy(raw)
+
+
+def next_dropped_revisions(store):
+    valid = validate_store(store)
+    return [valid["history"][0]["revision"]] if len(valid["history"]) >= MAX_HISTORY else []
+
+
+def commit_store(store, next_current, *, expected_revision, actor, operation, saved_at, restored_from=None):
+    """revision 一致を確認し、旧版を履歴へ積んで新版を返す。8 MB 超過は自動間引きせず拒否。"""
+    if type(expected_revision) is not int or not 0 <= expected_revision <= 2147483647:
+        _fail("invalid_revision")
+    valid_store = validate_store(store)
+    if expected_revision != valid_store["revision"]:
+        _fail("revision_conflict")
+    if type(operation) is not str or operation not in OPERATIONS:
+        _fail("invalid_operation")
+    _text(actor, 128)
+    _text(saved_at, 64)
+    if restored_from is not None:
+        _integer(restored_from, 0)
+    valid_next = validate(next_current)
+    prev = valid_store["current"]
+    snapshot = {
+        "revision": valid_store["revision"], "saved_at": saved_at, "actor": actor,
+        "operation": operation, "restored_from": restored_from,
+        "summary": {"entries": len(prev["entries"]), "sets": len(prev["sets"]),
+                    "active_checks": len(prev["active_selection"])},
+        "current": prev,
+    }
+    history = list(valid_store["history"]) + [snapshot]
+    dropped = [history.pop(0)["revision"] for _ in range(max(0, len(history) - MAX_HISTORY))]
+    next_store = {"schema_version": 1, "revision": valid_store["revision"] + 1,
+                  "current": valid_next, "history": history}
+    return validate_store(next_store), dropped
+
+
+def restore_store(store, target_revision, *, expected_revision, actor, saved_at):
+    """履歴の過去版を再検証し、新しい revision として保存する。"""
+    if type(target_revision) is not int or not 0 <= target_revision <= 2147483647:
+        _fail("invalid_revision")
+    valid_store = validate_store(store)
+    target = next((item for item in valid_store["history"] if item["revision"] == target_revision), None)
+    if target is None:
+        _fail("history_not_found")
+    return commit_store(
+        valid_store, validate(target["current"]), expected_revision=expected_revision,
+        actor=actor, operation="restore", saved_at=saved_at, restored_from=target_revision,
+    )
+
+
+def merge_import(base_current, imported_current, *, mode):
+    if type(mode) is not str or mode not in ("replace", "append"):
+        _fail("invalid_mode")
+    imported = validate(imported_current)
+    if mode == "replace":
+        return imported
+    merged = validate(base_current)
+    merged["entries"].extend(imported["entries"])
+    merged["sets"].extend(imported["sets"])
+    for check, set_id in imported["active_selection"].items():
+        merged["active_selection"].setdefault(check, set_id)
+    return validate(merged)
+
+
+def import_confirm_digest(catalog_data, *, fmt, mode, base_revision, source_digest, schema_version=1):
+    """下見と確定の一致判定に使う連結 digest。"""
+    if type(fmt) is not str or fmt not in ("json", "csv", "text"):
+        _fail("invalid_format")
+    if type(mode) is not str or mode not in ("replace", "append"):
+        _fail("invalid_mode")
+    _integer(base_revision, 0)
+    if type(schema_version) is not int or schema_version != 1:
+        _fail("schema_version")
+    if type(source_digest) is not str or not _DIGEST.fullmatch(source_digest):
+        _fail("invalid_digest")
+    return _digest(_bytes({
+        "schema_version": schema_version, "format": fmt, "mode": mode,
+        "base_revision": base_revision, "source_digest": source_digest,
+        "catalog_digest": _digest(_bytes(validate(catalog_data))),
+    }))
+
+
+def filter_entries(entries, *, query="", category="", tag="", purpose="", check="",
+                   source="", compatibility_filter="", condition="", compat_by_ref=None,
+                   offset=0, limit=DEFAULT_PAGE_SIZE):
+    """項目一覧の検索・絞り込み・ページ分割。"""
+    if type(offset) is not int or offset < 0:
+        _fail("invalid_offset")
+    if type(limit) is not int or not 1 <= limit <= MAX_PAGE_SIZE:
+        _fail("invalid_limit")
+    q = _text(query, 256).strip().casefold()
+    cat = _text(category, 128).strip().casefold()
+    tg = _text(tag, 64).strip().casefold()
+    purp = _text(purpose, 256).strip().casefold()
+    chk = _text(check, 128).strip().casefold()
+    src = _text(source, 32).strip().casefold()
+    comp = _text(compatibility_filter, 32).strip().casefold()
+    cond = _text(condition, 256).strip().casefold()
+    compat_map = compat_by_ref or {}
+
+    matched = []
+    for item in entries:
+        item_compat = compat_map.get(f"{item['id']}@{item['version']}") or {
+            "status": "unknown", "reason_code": "input_context_missing",
+        }
+        if chk and item["check"].casefold() != chk:
+            continue
+        if cat and item["category"].casefold() != cat:
+            continue
+        if tg and not any(t.casefold() == tg for t in item["tags"]):
+            continue
+        if purp and purp not in item["purpose"].casefold():
+            continue
+        if src:
+            item_src = ("literal" if "literal" in item else "secret_ref" if "secret_ref" in item
+                        else item.get("source_ref", {}).get("source", ""))
+            if item_src != src:
+                continue
+        if comp and item_compat.get("status", "").casefold() != comp:
+            continue
+        if cond and not any(cond in f"{k}={v}".casefold() for k, v in item["conditions"].items()):
+            continue
+        if q:
+            hay = [item["id"], item["name"], item["check"], item["category"], item["purpose"],
+                   *item["tags"], item.get("literal", ""), item.get("secret_ref", "")]
+            if "source_ref" in item:
+                hay.extend([item["source_ref"]["source"], item["source_ref"]["path"], item["source_ref"]["key"]])
+            if not any(q in part.casefold() for part in hay if part):
+                continue
+        matched.append({"entry": item, "compatibility": item_compat})
+
+    page = matched[offset:offset + limit]
+    return {"items": page, "total": len(matched), "offset": offset, "limit": limit,
+            "has_more": offset + limit < len(matched)}

@@ -1,0 +1,204 @@
+"""Settings > 検査値カタログの管理 (Payload Manager) UI テスト（headless Chromium・loopback のみ・スキャンなし）。
+
+正常値との別領域・未適用明示・HTML 文字列の文字描画・組み込み出どころ参照複製・集合と順序・
+履歴復元・409 下書き保持と選択・import 下見/確定・キーボード操作・ラベル・1440/1280/768 幅・秘密非漏洩を検証する。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+
+from tests.test_scan_engine_arguments import _isolate, _serve
+from tests.ui_harness import require_browser
+
+
+def test_ui_payload_catalog_manager_flows_409_html_text_keyboard_and_widths(tmp_path, monkeypatch):
+    require_browser()
+    _isolate(monkeypatch, tmp_path)
+    monkeypatch.setenv("WSCAN_TV_PC_UI_SECRET", "RAW_CATALOG_SECRET_VALUE_888")
+
+    async def scenario():
+        from playwright.async_api import async_playwright
+
+        async with _serve(monkeypatch) as client, async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            page = await browser.new_page(viewport={"width": 1440, "height": 900})
+
+            put_urls = []
+            page_errors = []
+            page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+            page.on("request", lambda req: put_urls.append(req.url)
+                    if (req.method == "PUT" and "/api/v1/settings/payload-catalog" in req.url) else None)
+
+            await page.goto(f"{client.base_url}/app#/settings", wait_until="domcontentloaded")
+            await page.wait_for_selector("#testValuesCard")
+            await page.wait_for_selector("#payloadCatalogCard")
+            await page.wait_for_function(
+                "() => document.querySelector('#pcRevisionBadge')?.textContent.includes('revision: 0')"
+            )
+
+            # 初期表示では PUT しない。未適用の明示と正常値との分離を確認。
+            assert put_urls == []
+            notice_text = await page.locator("#pcNotAppliedNotice").text_content()
+            assert "まだ使われません" in notice_text
+            assert await page.locator("#testValuesCard").count() == 1
+            assert await page.locator("#payloadCatalogCard").count() == 1
+
+            # 1. 項目追加: HTML タグ文字列を含む無害な値が文字として描画され、HTML 解釈されない。
+            html_like_val = '<b data-pc-injected="yes">plain-symbol-tag</b>'
+            await page.click("#pcAddEntryBtn")
+            await page.fill("#pcEntryId", "sym-html")
+            await page.fill("#pcEntryName", "<i>Tag Name</i>")
+            await page.fill("#pcEntryLiteral", html_like_val)
+            await page.fill("#pcEntryTags", "tag-one")
+            await page.fill("#pcEntryPurpose", "text rendering check")
+            await page.click("#pcEntryApplyBtn")
+
+            await page.click("#pcAddEntryBtn")
+            await page.fill("#pcEntryId", "sym-two")
+            await page.fill("#pcEntryName", "Second Symbol")
+            await page.fill("#pcEntryLiteral", "plain-symbol-2")
+            await page.click("#pcEntryApplyBtn")
+
+            await page.click("#pcAddEntryBtn")
+            await page.fill("#pcEntryId", "sym-secret")
+            await page.fill("#pcEntryName", "Secret Ref Entry")
+            await page.select_option("#pcEntryValueKind", "secret_ref")
+            await page.select_option("#pcEntrySecretSelect", "WSCAN_TV_PC_UI_SECRET")
+            await page.click("#pcEntryApplyBtn")
+
+            await page.click("#pcSaveBtn")
+            await page.wait_for_function(
+                "() => document.querySelector('#pcRevisionBadge')?.textContent.includes('revision: 1')"
+            )
+            assert len(put_urls) == 1
+            assert await page.locator('#pcEntriesList b[data-pc-injected]').count() == 0
+            assert await page.locator('#pcEntriesList i').count() == 0
+            entries_text = await page.locator("#pcEntriesList").text_content()
+            assert html_like_val in entries_text
+            assert "RAW_CATALOG_SECRET_VALUE_888" not in (await page.locator("#payloadCatalogCard").text_content())
+            assert "RAW_CATALOG_SECRET_VALUE_888" not in (await page.evaluate("() => JSON.stringify(localStorage)"))
+
+            # 新版編集と無効化（旧版は残る）。
+            await page.locator('[data-entry-id="sym-two"][data-entry-version="1"] button[data-entry-action="disable"]').click()
+            assert await page.locator('[data-entry-id="sym-two"][data-entry-version="2"]').count() == 1
+
+            # 2. 組み込み出どころタブ: 件数と未対応理由、参照複製（本文コピーなし）。
+            await page.click("#pc-tab-sources")
+            sources_text = await page.locator("#pcSourcesTable").text_content()
+            assert "集合に入れられません" in sources_text
+            await page.locator('button[data-copy-source="default:xss"]').click()
+            await page.click("#pcSaveBtn")
+            await page.wait_for_function(
+                "() => document.querySelector('#pcRevisionBadge')?.textContent.includes('revision: 2')"
+            )
+            saved_after_copy = (await client.get("/api/v1/settings/payload-catalog")).json()["current"]
+            copied = [e for e in saved_after_copy["entries"] if "source_ref" in e]
+            assert len(copied) == 1 and "literal" not in copied[0]
+
+            # 3. 集合と順番タブ: 集合作成・2 件追加・並び替え・選択集合保存。
+            await page.click("#pc-tab-sets")
+            await page.fill("#pcNewSetId", "xss-ordered")
+            await page.select_option("#pcNewSetCheck", "xss")
+            await page.select_option("#pcNewSetMode", "append")
+            await page.click("#pcCreateSetBtn")
+            await page.select_option("#pcSetAddRef-xss-ordered", "sym-html@1")
+            await page.locator('[data-set-id="xss-ordered"] button[data-set-action="add-ref"]').click()
+            await page.select_option("#pcSetAddRef-xss-ordered", "sym-two@1")
+            await page.locator('[data-set-id="xss-ordered"] button[data-set-action="add-ref"]').click()
+            await page.locator('[data-set-id="xss-ordered"] li[data-ref-key="sym-two@1"] button[data-ref-action="up"]').click()
+            await page.select_option("#pcActiveSet-xss", "xss-ordered")
+            await page.click("#pcSaveBtn")
+            await page.wait_for_function(
+                "() => document.querySelector('#pcRevisionBadge')?.textContent.includes('revision: 3')"
+            )
+            saved_sets = (await client.get("/api/v1/settings/payload-catalog")).json()["current"]
+            assert [r["entry_id"] for r in saved_sets["sets"][0]["refs"]] == ["sym-two", "sym-html"]
+
+            # 4. 履歴と復元タブ: revision 1 を新しい revision 4 として復元。
+            await page.click("#pc-tab-history")
+            await page.wait_for_selector('button[data-restore-revision="1"]')
+            await page.click('button[data-restore-revision="1"]')
+            await page.wait_for_function(
+                "() => document.querySelector('#pcRevisionBadge')?.textContent.includes('revision: 4')"
+            )
+
+            # 5. 409 競合: 下書きを消さずに選択できる。
+            await page.click("#pc-tab-entries")
+            await page.click("#pcAddEntryBtn")
+            await page.fill("#pcEntryId", "sym-draft-keep")
+            await page.fill("#pcEntryName", "Draft Keep")
+            await page.fill("#pcEntryLiteral", "draft-keep-value")
+            await page.click("#pcEntryApplyBtn")
+
+            # 別経路で revision を 4 -> 5 へ進める。
+            latest_before = (await client.get("/api/v1/settings/payload-catalog")).json()
+            assert (await client.put("/api/v1/settings/payload-catalog", json={
+                "revision": latest_before["revision"], "current": latest_before["current"],
+            })).status_code == 200
+
+            await page.click("#pcSaveBtn")
+            await page.wait_for_selector("#pcConflictBar:not([hidden])")
+            # 利用者の入力が消えていないこと。
+            assert await page.locator('[data-entry-id="sym-draft-keep"]').count() == 1
+            await page.click("#pcConflictCheckBtn")
+            await page.wait_for_selector("#pcConflictAdoptBtn")
+            assert await page.locator("#pcConflictDiscardBtn").count() == 1
+            await page.click("#pcConflictAdoptBtn")
+            await page.click("#pcSaveBtn")
+            await page.wait_for_function(
+                "() => document.querySelector('#pcRevisionBadge')?.textContent.includes('revision: 6')"
+            )
+
+            # 6. 取り込みタブ: 下見 -> キャンセル -> 確定。
+            await page.click("#pc-tab-transfer")
+            await page.select_option("#pcImportFormat", "text")
+            await page.select_option("#pcImportMode", "append")
+            await page.fill("#pcImportText", "imported-symbol-a\n")
+            await page.click("#pcImportPreviewBtn")
+            await page.wait_for_selector("#pcImportConfirmBtn")
+            await page.click("#pcImportCancelBtn")
+            assert (await client.get("/api/v1/settings/payload-catalog")).json()["revision"] == 6
+            await page.click("#pcImportPreviewBtn")
+            await page.wait_for_selector("#pcImportConfirmBtn")
+            await page.click("#pcImportConfirmBtn")
+            await page.wait_for_function(
+                "() => document.querySelector('#pcRevisionBadge')?.textContent.includes('revision: 7')"
+            )
+
+            # 7. キーボード操作 (roving tabindex) とラベル検証。
+            await page.locator("#pc-tab-entries").focus()
+            await page.keyboard.press("ArrowRight")
+            assert await page.evaluate("() => document.activeElement?.id") == "pc-tab-sources"
+            await page.keyboard.press("End")
+            assert await page.evaluate("() => document.activeElement?.id") == "pc-tab-transfer"
+            await page.keyboard.press("Home")
+            assert await page.evaluate("() => document.activeElement?.id") == "pc-tab-entries"
+
+            unlabeled = await page.evaluate("""() => {
+                const card = document.getElementById('payloadCatalogCard');
+                const bad = [];
+                for (const el of card.querySelectorAll('input, select, textarea')) {
+                    if (el.type === 'hidden') continue;
+                    const hasLabel = Boolean(el.closest('label') || el.getAttribute('aria-label')
+                        || (el.id && card.querySelector(`label[for="${el.id}"]`)));
+                    if (!hasLabel) bad.push(el.id || el.tagName);
+                }
+                return bad;
+            }""")
+            assert unlabeled == []
+
+            # 8. 1440 / 1280 / 768 幅で横スクロールなし。
+            for width, height in ((1440, 900), (1280, 800), (768, 1024)):
+                await page.set_viewport_size({"width": width, "height": height})
+                await page.wait_for_function("(w) => window.innerWidth === w", arg=width)
+                overflow = await page.evaluate("() => document.documentElement.scrollWidth > window.innerWidth + 1")
+                assert not overflow, f"Horizontal overflow at {width}px"
+
+            # 画面遷移でクリーンに破棄されエラーなし。
+            await page.goto(f"{client.base_url}/app#/portal", wait_until="domcontentloaded")
+            await page.wait_for_function("() => !document.querySelector('#payloadCatalogCard')")
+            assert page_errors == []
+            await browser.close()
+
+    asyncio.run(scenario())
