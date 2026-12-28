@@ -138,27 +138,30 @@ def server_settings_router(server) -> APIRouter:
             parsed[key] = value
 
         is_check = body.get("check") is True
-        with nullcontext() if is_check else server._settings_guard():
-            stored = server.stored_server()
-            saved = rules.load(stored)
-            # 他の項目の読めない値は残し、保存し直すか削除するまで検査を止めたままにする。
-            new_stored = {**stored, **parsed}
-            new_saved = rules.load(new_stored)
-            url_key = "component_intel.nvd_base_url"
-            url = rules.resolve(url_key, server.server_configured, os.environ, new_saved)["value"]
-            if "nvd_api_key" in parsed:
-                new_stored["nvd_api_key_destination"] = new_saved["nvd_api_key_destination"] = url
-            elif (url_key in parsed and saved.get("nvd_api_key")
-                  and rules.env_value("nvd_api_key", os.environ) is None
-                  and rules.origin_of(url) != rules.origin_of(saved.get("nvd_api_key_destination", ""))):
-                return _error("NVD の宛先が変わるため、API キーを入力し直してください。")
+        try:
+            with nullcontext() if is_check else server._settings_guard():
+                stored = server.stored_server()
+                saved = rules.load(stored)
+                # 他の項目の読めない値は残し、保存し直すか削除するまで検査を止めたままにする。
+                new_stored = {**stored, **parsed}
+                new_saved = rules.load(new_stored)
+                url_key = "component_intel.nvd_base_url"
+                url = rules.resolve(url_key, server.server_configured, os.environ, new_saved)["value"]
+                if "nvd_api_key" in parsed:
+                    new_stored["nvd_api_key_destination"] = new_saved["nvd_api_key_destination"] = url
+                elif (url_key in parsed and saved.get("nvd_api_key")
+                      and rules.env_value("nvd_api_key", os.environ) is None
+                      and rules.origin_of(url) != rules.origin_of(saved.get("nvd_api_key_destination", ""))):
+                    return _error("NVD の宛先が変わるため、API キーを入力し直してください。")
 
-            warnings, notices = review(request, saved, new_saved, confirm)
-            if is_check:
-                return JSONResponse({"warnings": warnings, "notices": notices})
-            failed = store(request, new_stored, "server_settings_update", parsed)
-            if failed is not None:
-                return failed
+                warnings, notices = review(request, saved, new_saved, confirm)
+                if is_check:
+                    return JSONResponse({"warnings": warnings, "notices": notices})
+                failed = store(request, new_stored, "server_settings_update", parsed)
+                if failed is not None:
+                    return failed
+        except Exception:
+            return _error("保存に失敗しました。", 500)
         return JSONResponse({"status": "ok", **({"warnings": warnings} if warnings else {}),
                              **({"notices": notices} if notices else {})})
 
@@ -169,17 +172,20 @@ def server_settings_router(server) -> APIRouter:
         if key not in rules.SETTINGS:
             return _error("保存できない設定です。", 404)
         is_check = request.query_params.get("check") == "true"
-        with nullcontext() if is_check else server._settings_guard():
-            stored = server.stored_server()
-            new_stored = {k: v for k, v in stored.items() if k != key and not (
-                key == "nvd_api_key" and k == "nvd_api_key_destination")}
-            warnings, notices = review(request, rules.load(stored), rules.load(new_stored),
-                                       request.query_params.getlist("confirm"))
-            if is_check:
-                return JSONResponse({"warnings": warnings, "notices": notices})
-            failed = store(request, new_stored, "server_settings_delete", [key])
-            if failed is not None:
-                return failed
+        try:
+            with nullcontext() if is_check else server._settings_guard():
+                stored = server.stored_server()
+                new_stored = {k: v for k, v in stored.items() if k != key and not (
+                    key == "nvd_api_key" and k == "nvd_api_key_destination")}
+                warnings, notices = review(request, rules.load(stored), rules.load(new_stored),
+                                           request.query_params.getlist("confirm"))
+                if is_check:
+                    return JSONResponse({"warnings": warnings, "notices": notices})
+                failed = store(request, new_stored, "server_settings_delete", [key])
+                if failed is not None:
+                    return failed
+        except Exception:
+            return _error("保存に失敗しました。", 500)
         return JSONResponse({"status": "ok", **({"warnings": warnings} if warnings else {}),
                              **({"notices": notices} if notices else {})})
 

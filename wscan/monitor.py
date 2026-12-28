@@ -5135,6 +5135,8 @@ class MonitorServer:
         return sched
 
     def delete_schedule(self, sched_id: str) -> bool:
+        if not any(str(s.get("id")) == str(sched_id) for s in self.list_schedules()):
+            return False
         with self._settings_guard():
             schedules = self.list_schedules()
             kept = [s for s in schedules if str(s.get("id")) != str(sched_id)]
@@ -5144,6 +5146,8 @@ class MonitorServer:
             return True
 
     def toggle_schedule(self, sched_id: str) -> Optional[dict]:
+        if not any(str(s.get("id")) == str(sched_id) for s in self.list_schedules()):
+            return None
         with self._settings_guard():
             schedules = self.list_schedules()
             found = None
@@ -5165,6 +5169,9 @@ class MonitorServer:
         """
         # 保存した制限を読めない間は、読める要素だけのスコープ判定で next_run を進めない。
         if self.scan_in_progress or self.scan_request_event.is_set() or self.saved_settings_error():
+            return None
+        # 期限到来の予約が無いときは lock を取らずに終える（読取専用ディレクトリや空状態でもファイルを作らない）。
+        if not due_schedule_ids(self.list_schedules(), time.time()):
             return None
         with self._settings_guard():
             schedules = self.list_schedules()

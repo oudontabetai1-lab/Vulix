@@ -548,3 +548,60 @@ def test_c3_exact_1mb_catalog_roundtrip_put_export_and_string_import(server):
         prev_over = client.post(f"{URL}/import", json={"format": "json", "mode": "replace", "data": over_text})
         assert prev_over.status_code == 200 and prev_over.json()["valid"] is False
         assert prev_over.json()["errors"][0]["code"] in ("import_limit", "invalid_text")
+
+
+def test_d1_trigger_due_schedules_skips_lock_on_empty_or_future_readonly_dir(tmp_path, monkeypatch):
+    """D1: 予約なし・期限前では、出力先が書込不可でも None を返し .wscan_settings.lock を作らない。"""
+    ro_dir = tmp_path / "ro_sched"
+    ro_dir.mkdir()
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", ro_dir)
+    srv = MonitorServer(port=0)
+
+    # 1. 予約なし（設定ファイル無し）+ 書込不可ディレクトリ。
+    os.chmod(ro_dir, 0o500)
+    try:
+        assert srv.trigger_due_schedules() is None
+        assert list(ro_dir.iterdir()) == []
+    finally:
+        os.chmod(ro_dir, 0o700)
+
+    # 2. 期限前の予約あり + 書込不可ディレクトリ。
+    future = {"id": "future-1", "url": "http://127.0.0.1/", "checks": ["xss"], "depth": 1,
+              "interval_hours": 24, "enabled": True, "created_at": 1, "last_run": 0, "next_run": 9_999_999_999}
+    (ro_dir / "wscan_settings.json").write_text(json.dumps({"schedules": [future]}), encoding="utf-8")
+    os.chmod(ro_dir, 0o500)
+    try:
+        assert srv.trigger_due_schedules() is None
+        assert not (ro_dir / ".wscan_settings.lock").exists()
+        # 存在しない予約の削除・切替も main と同じく 404（lock を作らず False/None）。
+        assert srv.delete_schedule("absent") is False
+        assert srv.toggle_schedule("absent") is None
+        assert not (ro_dir / ".wscan_settings.lock").exists()
+    finally:
+        os.chmod(ro_dir, 0o700)
+
+
+def test_d2_server_settings_readonly_returns_500_json_and_keeps_settings(tmp_path, monkeypatch):
+    """D2: 書込不可ディレクトリで server_settings の保存・削除は 500 JSON を返し、設定を変えない。"""
+    ro_dir = tmp_path / "ro_srv"
+    ro_dir.mkdir()
+    settings_path = ro_dir / "wscan_settings.json"
+    initial = {"server": {"scan_timeout_minutes": 15}}
+    settings_path.write_text(json.dumps(initial), encoding="utf-8")
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", ro_dir)
+    srv = MonitorServer(port=0)
+    srv.server_configured = {}
+
+    os.chmod(ro_dir, 0o500)
+    try:
+        with TestClient(srv.app, base_url="http://127.0.0.1") as client:
+            r_post = client.post("/api/v1/settings/server", json={"values": {"scan_timeout_minutes": 20}})
+            assert r_post.status_code == 500 and r_post.json() == {"error": "保存に失敗しました。"}
+            r_del = client.delete("/api/v1/settings/server/scan_timeout_minutes")
+            assert r_del.status_code == 500 and r_del.json() == {"error": "保存に失敗しました。"}
+            # 存在しない schedule の削除・切替は書込不可でも main と同じく 404 JSON。
+            assert client.delete("/api/v1/schedules/missing-id").status_code == 404
+            assert client.post("/api/v1/schedules/missing-id/toggle").status_code == 404
+        assert json.loads(settings_path.read_text(encoding="utf-8")) == initial
+    finally:
+        os.chmod(ro_dir, 0o700)
