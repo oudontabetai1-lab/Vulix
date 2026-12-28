@@ -95,6 +95,7 @@ tests/test_llm_fallback.py # loopback mock LLM HTTP servers; run by the nightly 
 tests/test_llm_send_policy_env_paths.py # WSCAN_LLM_SEND_POLICY on each send path, loopback mock LLM HTTP servers; run by the nightly workflow
 tests/test_probe_evidence_ledger.py # pure synthetic append-only evidence/artifact/grounding tests; required focused suite runs separately
 tests/test_proxy_relay.py # starts loopback mock proxy and target servers, which required CI rejects; runs in nightly-ui.yml
+tests/test_proxy_relay_plain_http.py # starts loopback mock proxy and target servers, which required CI rejects; runs in nightly-ui.yml
 tests/test_scan_start_derived_keys_serve.py # serve startup path with a fake server and engine; run by the nightly workflow
 tests/test_schema_versioning.py # pure synthetic schema registry, migration, rollback, and compatibility contract tests run separately
 tests/test_runtime_scope_sentinel.py # pure synthetic runtime scope boundary tests; required focused suite runs separately
@@ -243,6 +244,7 @@ tests/test_os_probe_outcome_recording.py # excluded from required CI selection
 tests/test_parallel_auth_e2e.py # excluded from required CI selection
 tests/test_passive_page_evidence.py # excluded from required CI selection
 tests/test_passive_page_evidence_e2e.py # excluded from required CI selection
+tests/test_page_check_and_ledger_gaps_e2e.py # excluded from required CI selection (real Chromium and loopback proxy E2E scan)
 tests/test_path_traversal_dispatch.py # excluded from required CI selection
 tests/test_path_traversal_probe_outcome_recording.py # excluded from required CI selection
 tests/test_payload_encoder.py # excluded from required CI selection

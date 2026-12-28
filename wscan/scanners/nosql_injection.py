@@ -231,6 +231,7 @@ class NoSQLInjectionScanner(BaseScanner):
 
         planned_standard_count = len(_PARAM_PAYLOADS)
         executed_standard_count = 0
+        unexecutable_standard_count = 0
         auth_lost = [False]
 
         async def _test_param_payload(payload: str, check_label: str = "nosql") -> bool:
@@ -331,8 +332,12 @@ class NoSQLInjectionScanner(BaseScanner):
         for payload in _PARAM_PAYLOADS:
             if auth_lost[0]:
                 break
-            executed_standard_count += 1
-            if await _test_param_payload(payload):
+            self._reset_standard_probe_execution()
+            matched = await _test_param_payload(payload)
+            ex_delta, unex_delta = self._consume_standard_probe_execution()
+            executed_standard_count += ex_delta
+            unexecutable_standard_count += unex_delta
+            if matched:
                 break
 
         # ── probe ledger 整合性検証（nosql standard sweep） ──
@@ -341,6 +346,7 @@ class NoSQLInjectionScanner(BaseScanner):
             "standard",
             planned_count=planned_standard_count,
             executed_count=executed_standard_count,
+            unexecutable_count=unexecutable_standard_count,
             findings_count=len(findings),
             stopped_early=bool(auth_lost[0]),
         )
@@ -371,6 +377,7 @@ class NoSQLInjectionScanner(BaseScanner):
         """JSON 値を `{"$ne": ...}` 等の演算子 object に置換して送り、決定論判定する。"""
         planned_standard_count = len(_JSON_BODY_PAYLOADS)
         executed_standard_count = 0
+        unexecutable_standard_count = 0
         auth_lost = [False]
         findings = []
 
@@ -397,7 +404,7 @@ class NoSQLInjectionScanner(BaseScanner):
         for operator in _JSON_BODY_PAYLOADS:
             if auth_lost[0]:
                 break
-            executed_standard_count += 1
+            self._reset_standard_probe_execution()
             payload = json.dumps(operator)
             fp = self._payload_fingerprint(ip, operator)
             await self.log_payload_test(field_name, payload, "nosql", ip.url, payload_fingerprint=fp)
@@ -406,10 +413,16 @@ class NoSQLInjectionScanner(BaseScanner):
                     ip, operator, probe_role="attack", probe_wave="standard", baseline_attempt_ids=baseline_ids
                 )
             except Exception as exc:
+                ex_delta, unex_delta = self._consume_standard_probe_execution()
+                executed_standard_count += ex_delta
+                unexecutable_standard_count += unex_delta
                 self._record_scan_note(
                     f"probe_error:{self.CHECK_TYPE}:{type(exc).__name__}"
                 )
                 continue
+            ex_delta, unex_delta = self._consume_standard_probe_execution()
+            executed_standard_count += ex_delta
+            unexecutable_standard_count += unex_delta
             if pair.get("_authentication_lost"):
                 auth_lost[0] = True
             verdict = nosql_json_verdict(
@@ -449,6 +462,7 @@ class NoSQLInjectionScanner(BaseScanner):
             "standard",
             planned_count=planned_standard_count,
             executed_count=executed_standard_count,
+            unexecutable_count=unexecutable_standard_count,
             findings_count=len(findings),
             stopped_early=bool(auth_lost[0]),
         )

@@ -140,6 +140,7 @@ class PathTraversalScanner(BaseScanner):
 
         planned_standard_count = len(payloads)
         executed_standard_count = 0
+        unexecutable_standard_count = 0
         auth_lost = [False]
 
         async def _test_payload(payload: str, check_label: str = "path_traversal") -> bool:
@@ -214,8 +215,12 @@ class PathTraversalScanner(BaseScanner):
         for payload in payloads:
             if auth_lost[0]:
                 break
-            executed_standard_count += 1
-            if await _test_payload(payload):
+            self._reset_standard_probe_execution()
+            matched = await _test_payload(payload)
+            ex_delta, unex_delta = self._consume_standard_probe_execution()
+            executed_standard_count += ex_delta
+            unexecutable_standard_count += unex_delta
+            if matched:
                 break
 
         # ── probe ledger 整合性検証（path_traversal standard sweep） ──
@@ -224,6 +229,7 @@ class PathTraversalScanner(BaseScanner):
             "standard",
             planned_count=planned_standard_count,
             executed_count=executed_standard_count,
+            unexecutable_count=unexecutable_standard_count,
             findings_count=len(findings),
             stopped_early=bool(auth_lost[0]),
         )

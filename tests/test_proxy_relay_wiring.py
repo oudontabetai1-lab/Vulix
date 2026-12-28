@@ -42,8 +42,8 @@ def test_launch_gets_only_the_relay_which_is_closed_when_it_fails(monkeypatch, e
     async def close():
         closed.append(True)
 
-    async def start_relay(proxy, *, ca_cert="", on_error=None):
-        started.append((proxy, ca_cert, on_error))
+    async def start_relay(proxy, *, ca_cert="", on_error=None, allow_unauthenticated=False):
+        started.append((proxy, ca_cert, on_error, allow_unauthenticated))
         return SimpleNamespace(url="http://once-user:once-pass@127.0.0.1:2", close=close)
 
     async def launch(**kwargs):
@@ -60,7 +60,7 @@ def test_launch_gets_only_the_relay_which_is_closed_when_it_fails(monkeypatch, e
     manager.on_proxy_error = notes.append
     with pytest.raises(type(error)):
         asyncio.run(manager.init())
-    assert started == [(manager.proxy, "lab-ca.pem", notes.append)]
+    assert started == [(manager.proxy, "lab-ca.pem", notes.append, True)]
     assert launched[0]["proxy"] == {
         "server": "http://127.0.0.1:2", "username": "once-user", "password": "once-pass"}
     assert "real-pass" not in str(launched)

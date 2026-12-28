@@ -66,5 +66,6 @@ jobs:
           tests/test_serve_host_check_browser.py
           tests/test_serve_request_paths_run.py
           tests/test_proxy_relay.py
+          tests/test_proxy_relay_plain_http.py
           tests/test_ui_test_values_serve_wire.py
           tests/test_hybrid_test_values_snapshot.py

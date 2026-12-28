@@ -540,6 +540,9 @@ class _MockLedger:
     def current_unit(self):
         return "unit_test"
 
+    def unit_marks(self):
+        return set()
+
     def wave_records(self, **kwargs):
         return list(self._records)
 

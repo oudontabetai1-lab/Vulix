@@ -811,9 +811,15 @@ class InfoDisclosureScanner(BaseScanner):
         return None
 
     async def _get(self, url: str, follow_redirects: bool | None = None):
+        from .base import ProxyRejectionError, _is_proxy_generated_rejection
         if follow_redirects is None:
             # document 観測は共有 transport の scope/redirect/cookie 保護を使う。
-            return await super()._get(url)
+            try:
+                return await super()._get(url)
+            except ProxyRejectionError as exc:
+                self._record_scan_note(f"transport_error:{self.CHECK_TYPE}:{exc.reason}")
+                exc.noted = True  # 上位の取得処理で同じ拒否を二重に記録しない
+                raise
         proxy = getattr(self.engine, "proxy", "") or None
         timeout = getattr(self.engine, "timeout", 15)
         kwargs: dict = {"timeout": timeout, "follow_redirects": follow_redirects}
@@ -825,6 +831,13 @@ class InfoDisclosureScanner(BaseScanner):
             kwargs["headers"] = self.auth_headers_for_url(url)
         async with httpx.AsyncClient(**kwargs) as client:
             response = await client.get(url)
+            if proxy:
+                is_rej, rej_reason = _is_proxy_generated_rejection(
+                    response.status_code, dict(response.headers), url=str(response.url)
+                )
+                if is_rej:
+                    self._record_scan_note(f"transport_error:{self.CHECK_TYPE}:{rej_reason}")
+                    raise ProxyRejectionError(response.status_code, rej_reason)
             self._record_probe_status(response)
         return response
 

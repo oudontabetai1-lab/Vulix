@@ -226,18 +226,22 @@ class SSRFScanner(BaseScanner):
 
         planned_standard_count = len(_SSRF_PROBES)
         executed_standard_count = 0
+        unexecutable_standard_count = 0
         auth_lost = [False]
 
         for label, payload, pattern in _SSRF_PROBES:
             if auth_lost[0]:
                 break
-            executed_standard_count += 1
+            self._reset_standard_probe_execution()
             fp = self._payload_fingerprint(ip, payload)
             await self.log_payload_test(field_name, payload, "ssrf", ip.url, payload_fingerprint=fp)
 
             source, pair = await self._apply_ip(
                 ip, payload, probe_role="attack", probe_wave="standard", baseline_attempt_ids=baseline_ids
             )
+            ex_delta, unex_delta = self._consume_standard_probe_execution()
+            executed_standard_count += ex_delta
+            unexecutable_standard_count += unex_delta
             if isinstance(pair, dict) and pair.get("_authentication_lost"):
                 auth_lost[0] = True
             await asyncio.sleep(0.3 * self.sleep_factor)
@@ -300,6 +304,7 @@ class SSRFScanner(BaseScanner):
             "standard",
             planned_count=planned_standard_count,
             executed_count=executed_standard_count,
+            unexecutable_count=unexecutable_standard_count,
             findings_count=len(findings),
             stopped_early=bool(auth_lost[0]),
         )
