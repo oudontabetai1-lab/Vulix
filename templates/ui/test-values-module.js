@@ -1457,7 +1457,13 @@
     const dirtyBadge = el(doc, 'span', '', 'ui-note');
     dirtyBadge.id = 'pcDirtyBadge';
     const saveBtn = mkBtn('変更を保存', 'pcSaveBtn', () => save());
-    const reloadBtn = mkBtn('再読み込み', 'pcReloadBtn', () => load());
+    const reloadBtn = mkBtn('再読み込み', 'pcReloadBtn', async () => {
+      if (!(await confirmDiscardDraft('未保存の下書きを破棄して再読み込みしますか？', '再読み込みすると未保存の変更が失われます。', reloadBtn))) {
+        setStatus('再読み込みを取り消しました。下書きを保持しています。', false);
+        return;
+      }
+      load();
+    });
     const metaRow = el(doc, 'div', null, 'ui-actions');
     metaRow.append(revBadge, dirtyBadge, saveBtn, reloadBtn);
     const corruptBar = el(doc, 'div', null, 'ui-card');
@@ -1507,8 +1513,23 @@
       saveBtn.disabled = Boolean(corruptState || !draft);
     }
     const markDirty = () => { dirty = true; updateBadges(); };
+    async function confirmDiscardDraft(title, body, triggerEl) {
+      if (!dirty || !draft) return true;
+      if (global.VulixConfirmDialog && typeof global.VulixConfirmDialog.confirm === 'function') {
+        return Boolean(await global.VulixConfirmDialog.confirm({
+          title, body, confirmLabel: '破棄して続ける', cancelLabel: 'やめる',
+          danger: true, triggerEl,
+        }));
+      }
+      if (typeof global.confirm === 'function') return Boolean(global.confirm(`${title}\n${body}`));
+      return false;
+    }
     function apiError(res, fallback) {
-      if (res?.data?.code === 'revision_conflict' || (res?.status === 409 && res?.data?.code !== 'catalog_corrupt')) {
+      const code = res?.data?.code;
+      if (code === 'preview_stale' || code === 'preview_mismatch') {
+        return '下見の後に内容・出どころ・版が変わりました。再度「下見を実行」してから確定してください。';
+      }
+      if (code === 'revision_conflict') {
         return '別の操作で更新されました（409 競合）。入力中の下書きは保持しています。';
       }
       if (res?.kind === 'unauthorized' || res?.status === 401) return '操作用の認証が切れました（401）。再認証してください。';
@@ -1534,6 +1555,7 @@
 
     function showConflictBar() {
       conflictBar.replaceChildren();
+      if (!draft) { conflictBar.hidden = true; conflictBar.style.display = 'none'; return; }
       conflictBar.appendChild(el(doc, 'p', '別の操作で更新されました（409 競合）。入力中の下書きは消さずに保持しています。最新を読み込んで選んでください。'));
       const holder = el(doc, 'div'); holder.id = 'pcConflictDiff';
       const checkBtn = mkBtn('最新を読み込んで差分を確認', 'pcConflictCheckBtn', async () => {
@@ -1545,9 +1567,12 @@
           return;
         }
         const latest = res.data;
+        const draftSummary = draft
+          ? `下書き: 項目 ${draft.entries.length} 件 / 集合 ${draft.sets.length} 件`
+          : '下書きなし';
         const sum = el(doc, 'p',
           `サーバー最新 revision ${latest.revision}: 項目 ${latest.current.entries.length} 件 / 集合 ${latest.current.sets.length} 件`
-          + ` ｜ 下書き: 項目 ${draft.entries.length} 件 / 集合 ${draft.sets.length} 件`);
+          + ` ｜ ${draftSummary}`);
         const act = el(doc, 'div', null, 'ui-actions');
         act.append(
           mkBtn(`最新 revision (${latest.revision}) へ合わせて下書きを保持`, 'pcConflictAdoptBtn', () => {
@@ -1877,6 +1902,10 @@
 
     async function restoreRevision(targetRev, btn) {
       if (busy || corruptState) return;
+      if (!(await confirmDiscardDraft('未保存の下書きを破棄して復元しますか？', `revision ${targetRev} を復元すると未保存の変更が失われます。`, btn))) {
+        setStatus('復元を取り消しました。下書きを保持しています。', false);
+        return;
+      }
       busy = true; const g = generation; if (btn) btn.disabled = true;
       setStatus(`revision ${targetRev} を復元しています…`, false);
       try {
@@ -1981,6 +2010,10 @@
         if (pendingPreview.valid) {
           cRow.appendChild(mkBtn('確定して取り込む', 'pcImportConfirmBtn', async (btn) => {
             if (busy || !pendingPreview) return;
+            if (!(await confirmDiscardDraft('未保存の下書きを破棄して取り込みますか？', '取り込みを確定すると未保存の変更が失われます。', btn))) {
+              setStatus('取り込みを取り消しました。下書きを保持しています。', false);
+              return;
+            }
             busy = true; const g = generation; btn.disabled = true;
             const body = { format: pendingPreview.format, mode: pendingPreview.mode, data: pendingPreview.rawText,
               confirm: true, revision: pendingPreview.base_revision, digest: pendingPreview.digest,
@@ -1990,7 +2023,18 @@
             try {
               const res = await api.post(`${PC_BASE}/import`, body);
               if (!alive(g)) return;
-              if (!res.ok) { if (res.status === 409) showConflictBar(); setStatus(apiError(res, '取り込み確定に失敗しました。'), true); return; }
+              if (!res.ok) {
+                const code = res.data?.code;
+                if (code === 'preview_stale' || code === 'preview_mismatch') {
+                  pendingPreview = null; renderTransfer();
+                  setStatus(apiError(res, '下見のやり直しが必要です。'), true); return;
+                }
+                if (res.status === 409 && code === 'revision_conflict') {
+                  if (draft) showConflictBar();
+                  else { pendingPreview = null; renderTransfer(); }
+                }
+                setStatus(apiError(res, '取り込み確定に失敗しました。'), true); return;
+              }
               pendingPreview = null; applyServerData(res.data); setStatus('取り込みを確定しました。', false);
             } catch (_) { if (alive(g)) setStatus('サーバーに接続できません。', true); }
             finally { busy = false; if (alive(g)) btn.disabled = false; }
@@ -2025,7 +2069,8 @@
         const res = await api.get(`${PC_BASE}${qs.toString() ? `?${qs}` : ''}`);
         if (!alive(g) || myLoad !== loadSerial) return;
         if (res.status === 409 && res.data?.code === 'catalog_corrupt') {
-          corruptState = res.data; draft = null;
+          corruptState = res.data; draft = null; dirty = false;
+          conflictBar.hidden = true; conflictBar.style.display = 'none';
           sources = Array.isArray(res.data.sources) ? res.data.sources : [];
           availSecrets = Array.isArray(res.data.available_secret_refs) ? res.data.available_secret_refs : [];
           renderAll(); setStatus(res.data.error || '保存設定が破損しています。', true); return;
@@ -2050,10 +2095,15 @@
       finally { busy = false; if (alive(g)) saveBtn.disabled = Boolean(corruptState || !draft); }
     }
 
+    async function reload(opts) {
+      if (opts && opts.skipIfDirty && dirty) return;
+      return load();
+    }
+
     if (container) container.appendChild(root);
     load();
     return {
-      root, reload: load, getDraft: () => deepClone(draft),
+      root, reload, getDraft: () => deepClone(draft), isDirty: () => dirty,
       destroy: () => { gone = true; generation += 1; api.cancelAll('Payload catalog view destroyed'); root.remove(); },
     };
   }

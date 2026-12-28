@@ -1942,7 +1942,7 @@
         loadConfigData();
         if (llmSettings) llmSettings.reload();
         if (testValuesSettings) testValuesSettings.reload();
-        if (payloadCatalogSettings) payloadCatalogSettings.reload();
+        if (payloadCatalogSettings) payloadCatalogSettings.reload({ skipIfDirty: true });
       },
     };
   }

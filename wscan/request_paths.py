@@ -41,7 +41,7 @@ _SERVER_ENTRIES = (
     "wscan_settings.json",
     "wscan_settings.json.tmp",
     "wscan_settings.json.corrupt",
-    "wscan_settings.json.lock",
+    ".wscan_settings.lock",
     "management_audit.jsonl",
     "context_chat",
     ".phase_lineages",

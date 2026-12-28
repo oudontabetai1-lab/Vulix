@@ -186,8 +186,11 @@ class _CatalogConflict(Exception):
         self.code, self.status, self.extra = code, status, extra or {}
 
 
+# JSON 文字列化で引用符・バックスラッシュが最大 2 倍になり、外側の封筒も付くため要求本文の上限を分ける。
+MAX_CATALOG_REQUEST_BYTES = 2 * catalog.MAX_BYTES + 65_536
+
 _CATALOG_ERRORS = {
-    "payload_too_large": "リクエスト本文が上限（1,000,000 bytes）を超えています。",
+    "payload_too_large": f"リクエスト本文が上限（{MAX_CATALOG_REQUEST_BYTES:,} bytes）を超えています。",
     "catalog_limit": "カタログ本体の大きさが上限（1,000,000 bytes）を超えています。",
     "storage_limit": "履歴を含む保存全体の大きさが上限（8 MB）を超えています。",
     "revision_conflict": "別の操作で更新されました。最新の revision でやり直してください。",
@@ -303,13 +306,13 @@ def payload_catalog_router(server):
                 cl_int = int(cl)
             except ValueError:
                 raise catalog.CatalogError("invalid_json") from None
-            if cl_int < 0 or cl_int > catalog.MAX_BYTES:
+            if cl_int < 0 or cl_int > MAX_CATALOG_REQUEST_BYTES:
                 raise _BodyTooLarge
         buf = bytearray()
         async for chunk in request.stream():
             if not chunk:
                 continue
-            if len(buf) + len(chunk) > catalog.MAX_BYTES:
+            if len(buf) + len(chunk) > MAX_CATALOG_REQUEST_BYTES:
                 raise _BodyTooLarge
             buf.extend(chunk)
         try:
@@ -355,7 +358,8 @@ def payload_catalog_router(server):
                 "adaptive・evolution・mutation・baseline・control・verify などの補助 wave は残ります。"
             ),
             "limits": {
-                "max_bytes": catalog.MAX_BYTES, "max_storage_bytes": catalog.MAX_STORAGE_BYTES,
+                "max_bytes": catalog.MAX_BYTES, "max_request_bytes": MAX_CATALOG_REQUEST_BYTES,
+                "max_storage_bytes": catalog.MAX_STORAGE_BYTES,
                 "max_entries": catalog.MAX_ENTRIES, "max_value_bytes": catalog.MAX_VALUE_BYTES,
                 "max_sets": catalog.MAX_SETS, "max_refs": catalog.MAX_REFS, "max_history": catalog.MAX_HISTORY,
             },

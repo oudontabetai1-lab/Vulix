@@ -55,7 +55,7 @@ def test_get_is_readonly_projects_sources_and_supports_search_and_pagination(ser
         assert data["current"] == catalog.empty_catalog()
         # 読み取り専用 GET で設定ファイル・ロックファイルを作らない。
         assert not server._settings_path().exists()
-        assert not server._settings_path().with_suffix(".json.lock").exists()
+        assert not server._settings_path().with_name(".wscan_settings.lock").exists()
 
         # 組み込み出どころは件数と参照のみ（本文なし）。未対応は supported=False と理由あり。
         sources = data["sources"]
@@ -95,7 +95,7 @@ def test_revision_conflict_concurrent_save_and_os_file_lock(server):
     fcntl = monitor_mod.fcntl
     if fcntl is not None:
         with server._settings_guard(create=True):
-            lock_path = server._settings_path().with_suffix(".json.lock")
+            lock_path = server._settings_path().with_name(".wscan_settings.lock")
             assert lock_path.exists()
             assert lock_path.stat().st_mode & 0o777 == 0o600
             fd = os.open(lock_path, os.O_RDWR)
@@ -331,7 +331,7 @@ def test_auth_origin_content_type_serve_only_and_streaming_body_limit(server, mo
         assert client.put(URL, headers={**headers, "Content-Type": "text/plain"}, content=b"{}").status_code == 415
 
         # 本文の大きさ制限: 読み切る前に 413 で止める（Content-Length とストリームの両方）。
-        monkeypatch.setattr(catalog, "MAX_BYTES", 64)
+        monkeypatch.setattr(tv_api, "MAX_CATALOG_REQUEST_BYTES", 64)
         cl_res = client.put(URL, headers={**headers, "Content-Type": "application/json"}, content=b"{" + b" " * 80 + b"}")
         assert cl_res.status_code == 413 and cl_res.json()["code"] == "payload_too_large"
 
@@ -366,3 +366,185 @@ def test_auth_origin_content_type_serve_only_and_streaming_body_limit(server, mo
         # serve 専用ガード。
         server.server_configured = None
         assert client.get(URL, headers=headers).status_code == 409
+
+
+def test_c1_readonly_dir_load_and_corrupt_quarantine_rechecks_under_lock(tmp_path, monkeypatch):
+    """C1: 読取専用ディレクトリで _load_settings が lock を作らず成功し、破損退避は lock 後に再検証する。"""
+    ro_dir = tmp_path / "ro_out"
+    ro_dir.mkdir()
+    settings_path = ro_dir / "wscan_settings.json"
+    settings_path.write_text(json.dumps({"notifications": {"enabled": True}}), encoding="utf-8")
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", ro_dir)
+    srv = MonitorServer(port=0)
+
+    os.chmod(ro_dir, 0o500)
+    try:
+        loaded = srv._load_settings()
+        assert loaded == {"notifications": {"enabled": True}}
+        assert not (ro_dir / ".wscan_settings.lock").exists()
+    finally:
+        os.chmod(ro_dir, 0o700)
+
+    # 読取専用ディレクトリで破損ファイルを読んでも PermissionError を出さず空 dict を返す。
+    settings_path.write_text("{corrupt", encoding="utf-8")
+    os.chmod(ro_dir, 0o500)
+    try:
+        assert srv._load_settings() == {}
+        assert not (ro_dir / "wscan_settings.json.corrupt").exists()
+    finally:
+        os.chmod(ro_dir, 0o700)
+
+    # 破損検出後に lock 待ちの間で別プロセスが正常ファイルへ置換した場合、正常ファイルを退避しない。
+    from contextlib import contextmanager
+    orig_guard = srv._settings_guard
+
+    @contextmanager
+    def guard_simulating_concurrent_repair(*, create=True):
+        with orig_guard(create=create):
+            settings_path.write_text(json.dumps({"notifications": {"enabled": False}}), encoding="utf-8")
+            yield
+
+    monkeypatch.setattr(srv, "_settings_guard", guard_simulating_concurrent_repair)
+    repaired = srv._load_settings()
+    assert repaired == {"notifications": {"enabled": False}}
+    assert settings_path.exists()
+    assert not (ro_dir / "wscan_settings.json.corrupt").exists()
+
+
+def test_c2_cross_writer_settings_updates_do_not_clobber_payload_catalog(tmp_path, monkeypatch):
+    """C2: 別 MonitorServer が各種設定を書く間にカタログを保存しても両方の更新が残る。"""
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    srv_a = MonitorServer(port=0)
+    srv_b = MonitorServer(port=0)
+    srv_a.server_configured = {}
+    srv_b.server_configured = {}
+
+    def run_interleaved(label, op_b, check_b):
+        # 初期状態を作成
+        cat_rev = srv_a._load_settings().get("payload_catalog", {}).get("revision", 0)
+        catalog_written = threading.Event()
+        entered_thread = threading.Event()
+        errors = []
+
+        def worker_b():
+            entered_thread.set()
+            try:
+                op_b()
+            except Exception as exc:
+                errors.append(exc)
+
+        with srv_a._settings_guard(create=True):
+            th = threading.Thread(target=worker_b)
+            th.start()
+            assert entered_thread.wait(timeout=5)
+            # srv_b が lock 待ちに入るまで少し待ってから、srv_a がカタログを保存する（同一スレッドで再入）。
+            import time
+            time.sleep(0.05)
+
+            def write_catalog(settings):
+                store = settings.get("payload_catalog") or catalog.empty_store()
+                ns, _ = catalog.commit_store(
+                    store,
+                    make_catalog(entry(id=f"keep-{label}", literal=f"val-{label}")),
+                    expected_revision=cat_rev,
+                    actor="test-a",
+                    operation="save",
+                    saved_at="2026-12-29T00:00:00+00:00",
+                )
+                settings["payload_catalog"] = ns
+
+            srv_a._update_settings(write_catalog)
+            catalog_written.set()
+        th.join(timeout=5)
+        assert not errors, f"{label}: {errors}"
+        final = srv_a._load_settings()
+        assert final["payload_catalog"]["revision"] == cat_rev + 1, f"{label}: catalog clobbered"
+        assert final["payload_catalog"]["current"]["entries"][0]["id"] == f"keep-{label}"
+        check_b(final)
+
+    with TestClient(srv_b.app, base_url="http://127.0.0.1") as cb:
+        def _must_ok(resp):
+            assert resp.status_code == 200, resp.text
+
+        run_interleaved(
+            "notifications",
+            lambda: _must_ok(cb.post("/api/v1/settings", json={"notifications": {"enabled": True, "min_severity": "high"}})),
+            lambda s: s["notifications"]["enabled"] is True,
+        )
+        run_interleaved(
+            "retention",
+            lambda: _must_ok(cb.post("/api/v1/settings/retention", json={"retention_days": 7})),
+            lambda s: s["retention"]["retention_days"] == 7,
+        )
+        run_interleaved(
+            "oob",
+            lambda: _must_ok(cb.post("/api/v1/settings/oob", json={"host": "mail.example.test", "port": 993})),
+            lambda s: s["oob"]["host"] == "mail.example.test",
+        )
+        run_interleaved(
+            "mfa",
+            lambda: _must_ok(cb.post("/api/v1/settings/mfa-email", json={
+                "host": "imap.example.test", "port": "993", "address": "u@example.test", "password": "pw",
+            })),
+            lambda s: s["mfa_email"]["host"] == "imap.example.test",
+        )
+        run_interleaved(
+            "server",
+            lambda: _must_ok(cb.post("/api/v1/settings/server", json={"values": {"scan_timeout_minutes": 30}})),
+            lambda s: s["server"]["scan_timeout_minutes"] == 30,
+        )
+        run_interleaved(
+            "schedules",
+            lambda: srv_b.add_schedule("http://127.0.0.1/", ["xss"], 1, 24),
+            lambda s: len(s["schedules"]) == 1,
+        )
+
+
+def test_c3_exact_1mb_catalog_roundtrip_put_export_and_string_import(server):
+    """C3 (D9): 正規化 JSON ちょうど 1,000,000 bytes のカタログを PUT -> JSON 書き出し -> 文字列 data で下見・確定できる。"""
+    # 1 エントリ ~4000 bytes × 234 件 + 最後の 1 件で厳密に 1,000,000 bytes に合わせる（引用符を含む）。
+    entries = [
+        entry(id=f"big-{i:04d}", literal=('"' * 50) + ("x" * 3950))
+        for i in range(234)
+    ]
+    filler = entry(id="big-last", literal="")
+    cur = make_catalog(*entries, filler)
+    base_len = len(catalog._bytes(cur))
+    pad_needed = catalog.MAX_BYTES - base_len
+    assert 0 < pad_needed <= catalog.MAX_VALUE_BYTES
+    cur["entries"][-1]["literal"] = "z" * pad_needed
+    assert len(catalog._bytes(cur)) == catalog.MAX_BYTES
+
+    with TestClient(server.app, base_url="http://127.0.0.1") as client:
+        # 1. ちょうど 1,000,000 bytes のカタログを PUT で保存できる。
+        put_ok = client.put(URL, json={"revision": 0, "current": cur})
+        assert put_ok.status_code == 200 and put_ok.json()["revision"] == 1
+
+        # 2. JSON で書き出す。
+        exported = client.get(f"{URL}/export?format=json")
+        assert exported.status_code == 200
+        exported_text = exported.text
+        assert len(exported_text.encode("utf-8")) == catalog.MAX_BYTES
+
+        # 3. 画面と同じ形（data は文字列。エスケープで HTTP 本文は 1 MB を超える）で下見と確定。
+        prev = client.post(f"{URL}/import", json={"format": "json", "mode": "replace", "data": exported_text})
+        assert prev.status_code == 200 and prev.json()["valid"] is True
+        p = prev.json()
+        confirmed = client.post(f"{URL}/import", json={
+            "format": "json", "mode": "replace", "data": exported_text, "confirm": True,
+            "revision": p["base_revision"], "digest": p["digest"],
+            "source_digest": p["source_digest"], "schema_version": 1,
+        })
+        assert confirmed.status_code == 200 and confirmed.json()["revision"] == 2
+        assert confirmed.json()["current"] == cur
+
+        # 4. カタログ本体が 1 byte 超過（1,000,001 bytes）は PUT・import ともに拒否。
+        over = deepcopy(cur)
+        over["entries"][-1]["literal"] = cur["entries"][-1]["literal"] + "a"
+        assert len(catalog._bytes(over)) == catalog.MAX_BYTES + 1
+        put_over = client.put(URL, json={"revision": 2, "current": over})
+        assert put_over.status_code == 400 and put_over.json()["code"] == "catalog_limit"
+        over_text = catalog._bytes(over).decode("utf-8")
+        prev_over = client.post(f"{URL}/import", json={"format": "json", "mode": "replace", "data": over_text})
+        assert prev_over.status_code == 200 and prev_over.json()["valid"] is False
+        assert prev_over.json()["errors"][0]["code"] in ("import_limit", "invalid_text")

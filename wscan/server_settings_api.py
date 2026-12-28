@@ -1,6 +1,7 @@
 """サーバー設定の保存 API（``/api/v1/settings/server``）。判定は ``wscan.server_settings``。"""
 from __future__ import annotations
 
+from contextlib import nullcontext
 import os
 
 from fastapi import APIRouter, Request
@@ -88,10 +89,8 @@ def server_settings_router(server) -> APIRouter:
         return warnings, [{"key": "nvd_api_key", "reason": reason}] if reason else []
 
     def store(request: Request, saved: dict, action: str, keys) -> JSONResponse | None:
-        settings = server._load_settings()
-        settings["server"] = saved
         try:
-            server._save_settings(settings)
+            server._update_settings(lambda settings: settings.__setitem__("server", saved))
         except Exception:
             return _error("保存に失敗しました。", 500)
         server.apply_server_settings()
@@ -115,8 +114,6 @@ def server_settings_router(server) -> APIRouter:
             return _error("values をオブジェクトで指定してください。")
         confirm = body.get("confirm")
         confirm = [k for k in confirm if isinstance(k, str)] if isinstance(confirm, list) else []
-        stored = server.stored_server()
-        saved = rules.load(stored)
         parsed = {}
         for key, raw in body["values"].items():
             if key not in rules.SETTINGS:
@@ -140,24 +137,28 @@ def server_settings_router(server) -> APIRouter:
                     return _error(f"{setting.label}: {origin}の指定があるため、緩める方向には保存できません。", 409)
             parsed[key] = value
 
-        # 他の項目の読めない値は残し、保存し直すか削除するまで検査を止めたままにする。
-        new_stored = {**stored, **parsed}
-        new_saved = rules.load(new_stored)
-        url_key = "component_intel.nvd_base_url"
-        url = rules.resolve(url_key, server.server_configured, os.environ, new_saved)["value"]
-        if "nvd_api_key" in parsed:
-            new_stored["nvd_api_key_destination"] = new_saved["nvd_api_key_destination"] = url
-        elif (url_key in parsed and saved.get("nvd_api_key")
-              and rules.env_value("nvd_api_key", os.environ) is None
-              and rules.origin_of(url) != rules.origin_of(saved.get("nvd_api_key_destination", ""))):
-            return _error("NVD の宛先が変わるため、API キーを入力し直してください。")
+        is_check = body.get("check") is True
+        with nullcontext() if is_check else server._settings_guard():
+            stored = server.stored_server()
+            saved = rules.load(stored)
+            # 他の項目の読めない値は残し、保存し直すか削除するまで検査を止めたままにする。
+            new_stored = {**stored, **parsed}
+            new_saved = rules.load(new_stored)
+            url_key = "component_intel.nvd_base_url"
+            url = rules.resolve(url_key, server.server_configured, os.environ, new_saved)["value"]
+            if "nvd_api_key" in parsed:
+                new_stored["nvd_api_key_destination"] = new_saved["nvd_api_key_destination"] = url
+            elif (url_key in parsed and saved.get("nvd_api_key")
+                  and rules.env_value("nvd_api_key", os.environ) is None
+                  and rules.origin_of(url) != rules.origin_of(saved.get("nvd_api_key_destination", ""))):
+                return _error("NVD の宛先が変わるため、API キーを入力し直してください。")
 
-        warnings, notices = review(request, saved, new_saved, confirm)
-        if body.get("check") is True:
-            return JSONResponse({"warnings": warnings, "notices": notices})
-        failed = store(request, new_stored, "server_settings_update", parsed)
-        if failed is not None:
-            return failed
+            warnings, notices = review(request, saved, new_saved, confirm)
+            if is_check:
+                return JSONResponse({"warnings": warnings, "notices": notices})
+            failed = store(request, new_stored, "server_settings_update", parsed)
+            if failed is not None:
+                return failed
         return JSONResponse({"status": "ok", **({"warnings": warnings} if warnings else {}),
                              **({"notices": notices} if notices else {})})
 
@@ -167,16 +168,18 @@ def server_settings_router(server) -> APIRouter:
             return refused
         if key not in rules.SETTINGS:
             return _error("保存できない設定です。", 404)
-        stored = server.stored_server()
-        new_stored = {k: v for k, v in stored.items() if k != key and not (
-            key == "nvd_api_key" and k == "nvd_api_key_destination")}
-        warnings, notices = review(request, rules.load(stored), rules.load(new_stored),
-                                   request.query_params.getlist("confirm"))
-        if request.query_params.get("check") == "true":
-            return JSONResponse({"warnings": warnings, "notices": notices})
-        failed = store(request, new_stored, "server_settings_delete", [key])
-        if failed is not None:
-            return failed
+        is_check = request.query_params.get("check") == "true"
+        with nullcontext() if is_check else server._settings_guard():
+            stored = server.stored_server()
+            new_stored = {k: v for k, v in stored.items() if k != key and not (
+                key == "nvd_api_key" and k == "nvd_api_key_destination")}
+            warnings, notices = review(request, rules.load(stored), rules.load(new_stored),
+                                       request.query_params.getlist("confirm"))
+            if is_check:
+                return JSONResponse({"warnings": warnings, "notices": notices})
+            failed = store(request, new_stored, "server_settings_delete", [key])
+            if failed is not None:
+                return failed
         return JSONResponse({"status": "ok", **({"warnings": warnings} if warnings else {}),
                              **({"notices": notices} if notices else {})})
 

@@ -202,3 +202,179 @@ def test_ui_payload_catalog_manager_flows_409_html_text_keyboard_and_widths(tmp_
             await browser.close()
 
     asyncio.run(scenario())
+
+
+def test_ui_c4_unsaved_draft_confirm_guards_and_corrupt_409_handling(tmp_path, monkeypatch):
+    """C4: 未保存下書きの確認（再読み込み/復元/取り込み確定/Settings 全体再読み込み）と破損時 409・stale 案内。"""
+    require_browser()
+    _isolate(monkeypatch, tmp_path)
+
+    async def scenario():
+        from playwright.async_api import async_playwright
+
+        async with _serve(monkeypatch) as client, async_playwright() as pw:
+            # 履歴を持つ rev 1 を先に作っておく。
+            cur0 = {
+                "schema_version": 1,
+                "entries": [{
+                    "id": "base-sym", "version": 1, "enabled": True, "name": "Base",
+                    "check": "xss", "category": "custom", "tags": [], "purpose": "",
+                    "conditions": {}, "literal": "base-val",
+                }],
+                "sets": [], "active_selection": {},
+            }
+            assert (await client.put("/api/v1/settings/payload-catalog", json={"revision": 0, "current": cur0})).status_code == 200
+
+            browser = await pw.chromium.launch(headless=True)
+            page = await browser.new_page(viewport={"width": 1280, "height": 900})
+            page_errors = []
+            catalog_requests = []
+            page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+            page.on("request", lambda req: catalog_requests.append((req.method, req.url))
+                    if "/api/v1/settings/payload-catalog" in req.url else None)
+
+            await page.goto(f"{client.base_url}/app#/settings", wait_until="domcontentloaded")
+            await page.wait_for_selector("#payloadCatalogCard")
+            await page.wait_for_function(
+                "() => document.querySelector('#pcRevisionBadge')?.textContent.includes('revision: 1')"
+            )
+
+            # 未保存の下書きを追加して dirty にする。
+            await page.click("#pcAddEntryBtn")
+            await page.fill("#pcEntryId", "unsaved-draft-1")
+            await page.fill("#pcEntryName", "Unsaved Draft")
+            await page.fill("#pcEntryLiteral", "unsaved-val")
+            await page.click("#pcEntryApplyBtn")
+            assert await page.locator('[data-entry-id="unsaved-draft-1"]').count() == 1
+
+            # 1. 再読み込み -> 確認ダイアログでキャンセルすると GET せず下書きが残る。
+            before_cnt = len(catalog_requests)
+            await page.click("#pcReloadBtn")
+            await page.wait_for_selector('dialog.confirm-dialog button[data-confirm-action="cancel"]')
+            await page.click('dialog.confirm-dialog button[data-confirm-action="cancel"]')
+            assert len(catalog_requests) == before_cnt
+            assert await page.locator('[data-entry-id="unsaved-draft-1"]').count() == 1
+
+            # 2. 履歴復元 -> 確認ダイアログでキャンセルすると POST /restore せず下書きが残る。
+            await page.click("#pc-tab-history")
+            await page.wait_for_selector('button[data-restore-revision="0"]')
+            before_restore = len([r for r in catalog_requests if r[0] == "POST" and "/restore" in r[1]])
+            await page.click('button[data-restore-revision="0"]')
+            await page.wait_for_selector('dialog.confirm-dialog button[data-confirm-action="cancel"]')
+            await page.click('dialog.confirm-dialog button[data-confirm-action="cancel"]')
+            assert len([r for r in catalog_requests if r[0] == "POST" and "/restore" in r[1]]) == before_restore
+            await page.click("#pc-tab-entries")
+            assert await page.locator('[data-entry-id="unsaved-draft-1"]').count() == 1
+
+            # 3. 取り込み確定 -> 確認ダイアログでキャンセルすると確定 POST せず下書きが残る。
+            await page.click("#pc-tab-transfer")
+            await page.select_option("#pcImportFormat", "text")
+            await page.select_option("#pcImportMode", "append")
+            await page.fill("#pcImportText", "cancel-me-line\n")
+            await page.click("#pcImportPreviewBtn")
+            await page.wait_for_selector("#pcImportConfirmBtn")
+            before_imp = len([r for r in catalog_requests if r[0] == "POST" and "/import" in r[1]])
+            await page.click("#pcImportConfirmBtn")
+            await page.wait_for_selector('dialog.confirm-dialog button[data-confirm-action="cancel"]')
+            await page.click('dialog.confirm-dialog button[data-confirm-action="cancel"]')
+            assert len([r for r in catalog_requests if r[0] == "POST" and "/import" in r[1]]) == before_imp
+            assert (await client.get("/api/v1/settings/payload-catalog")).json()["revision"] == 1
+            await page.click("#pc-tab-entries")
+            assert await page.locator('[data-entry-id="unsaved-draft-1"]').count() == 1
+
+            # 4. Settings 全体 reload({skipIfDirty: true}) は未保存下書きがあるときカタログを再取得しない。
+            skipped = await page.evaluate("""async () => {
+                const calls = [];
+                const mockApi = {
+                    createScope: () => ({
+                        get: async (p) => { calls.push(p); return { ok: true, status: 200, data: {
+                            revision: 1, current: { schema_version: 1, entries: [], sets: [], active_selection: {} },
+                            entries_page: { items: [], total: 0, offset: 0, limit: 100, has_more: false },
+                            entry_compatibility: {}, sources: [], available_secret_refs: [],
+                        }}; },
+                        post: async () => ({ ok: true, status: 200, data: {} }),
+                        request: async () => ({ ok: true, status: 200, data: {} }),
+                        cancelAll: () => {},
+                        getActiveCount: () => 0,
+                    }),
+                };
+                const host = document.createElement('div');
+                document.body.appendChild(host);
+                const view = window.VulixSettingsModule.renderSettingsView(host, { api: mockApi });
+                await new Promise(r => setTimeout(r, 20));
+                host.querySelector('#pcAddEntryBtn').click();
+                host.querySelector('#pcEntryId').value = 'dirty-keep';
+                host.querySelector('#pcEntryLiteral').value = 'dirty-val';
+                host.querySelector('#pcEntryApplyBtn').click();
+                const before = calls.filter(p => p.startsWith('/api/v1/settings/payload-catalog')).length;
+                view.reload();
+                await new Promise(r => setTimeout(r, 20));
+                const after = calls.filter(p => p.startsWith('/api/v1/settings/payload-catalog')).length;
+                const kept = Boolean(host.querySelector('[data-entry-id="dirty-keep"]'));
+                view.destroy();
+                host.remove();
+                return { before, after, kept };
+            }""")
+            assert skipped["kept"] is True and skipped["after"] == skipped["before"]
+
+            # 5. 破損状態 (draft === null) で取り込み確定が 409 (preview_stale / revision_conflict) になっても例外なし＆再下見を案内。
+            settings_file = tmp_path / "wscan_settings.json"
+            settings_file.write_text(json.dumps({"payload_catalog": {"schema_version": 999}}), encoding="utf-8")
+            # 確認ダイアログで破棄を承認して破損状態を読み込む。
+            await page.click("#pcReloadBtn")
+            await page.wait_for_selector('dialog.confirm-dialog button[data-confirm-action="confirm"]')
+            await page.click('dialog.confirm-dialog button[data-confirm-action="confirm"]')
+            await page.wait_for_selector("#pcCorruptBar:not([hidden])")
+
+            await page.click("#pcCorruptRecoverBtn")
+            await page.select_option("#pcImportFormat", "text")
+            await page.select_option("#pcImportMode", "replace")
+            await page.fill("#pcImportText", "recover-sym\n")
+            await page.click("#pcImportPreviewBtn")
+            await page.wait_for_selector("#pcImportConfirmBtn")
+
+            # preview_stale 409 を模擬: 例外なし、#pcConflictBar は非表示、再下見を案内。
+            async def fulfill_stale(route):
+                body = route.request.post_data_json or {}
+                if body.get("confirm") is True:
+                    await route.fulfill(
+                        status=409,
+                        content_type="application/json",
+                        body=json.dumps({"code": "preview_stale", "error": "stale"}),
+                    )
+                else:
+                    await route.continue_()
+
+            await page.route("**/api/v1/settings/payload-catalog/import", fulfill_stale)
+            await page.click("#pcImportConfirmBtn")
+            await page.wait_for_function(
+                "() => document.querySelector('#pcStatus')?.textContent.includes('再度「下見を実行」')"
+            )
+            assert await page.locator("#pcConflictBar").is_hidden()
+
+            # 破損状態のまま revision_conflict 409 でも draft.entries で例外を出さない。
+            await page.unroute("**/api/v1/settings/payload-catalog/import")
+            await page.click("#pcImportPreviewBtn")
+            await page.wait_for_selector("#pcImportConfirmBtn")
+
+            async def fulfill_rev_conflict(route):
+                body = route.request.post_data_json or {}
+                if body.get("confirm") is True:
+                    await route.fulfill(
+                        status=409,
+                        content_type="application/json",
+                        body=json.dumps({"code": "revision_conflict", "error": "conflict"}),
+                    )
+                else:
+                    await route.continue_()
+
+            await page.route("**/api/v1/settings/payload-catalog/import", fulfill_rev_conflict)
+            await page.click("#pcImportConfirmBtn")
+            await page.wait_for_function(
+                "() => document.querySelector('#pcStatus')?.getAttribute('role') === 'alert'"
+            )
+            assert await page.locator("#pcConflictBar").is_hidden()
+            assert page_errors == []
+            await browser.close()
+
+    asyncio.run(scenario())
