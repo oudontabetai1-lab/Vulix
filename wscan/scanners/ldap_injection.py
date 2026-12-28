@@ -198,6 +198,7 @@ class LDAPScanner(BaseScanner):
 
         planned_standard_count = len(_LDAP_PAYLOADS)
         executed_standard_count = 0
+        unexecutable_standard_count = 0
         auth_lost = [False]
 
         async def _test_payload(payload: str, check_label: str = self.CHECK_TYPE) -> bool:
@@ -252,8 +253,12 @@ class LDAPScanner(BaseScanner):
         for payload in _LDAP_PAYLOADS:
             if auth_lost[0]:
                 break
-            executed_standard_count += 1
-            if await _test_payload(payload):
+            self._reset_standard_probe_execution()
+            matched = await _test_payload(payload)
+            ex_delta, unex_delta = self._consume_standard_probe_execution()
+            executed_standard_count += ex_delta
+            unexecutable_standard_count += unex_delta
+            if matched:
                 break  # one confirmed finding per field
 
         # ── probe ledger 整合性検証（ldap standard sweep） ──
@@ -262,6 +267,7 @@ class LDAPScanner(BaseScanner):
             "standard",
             planned_count=planned_standard_count,
             executed_count=executed_standard_count,
+            unexecutable_count=unexecutable_standard_count,
             findings_count=len(findings),
             stopped_early=bool(auth_lost[0]),
         )

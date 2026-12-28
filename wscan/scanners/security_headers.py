@@ -333,7 +333,10 @@ class SecurityHeadersScanner(BaseScanner):
 
         try:
             response = await fetch()
-        except Exception:
+        except Exception as exc:
+            from .base import ProxyRejectionError
+            if isinstance(exc, ProxyRejectionError):
+                self._record_scan_note(f"transport_error:{self.CHECK_TYPE}:{exc.reason}")
             return None
 
         # verify の再取得(replay)も 2xx（描画された document）でなければ検証不能(None)とする。

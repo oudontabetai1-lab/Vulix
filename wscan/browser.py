@@ -117,6 +117,7 @@ def _bind_probe_capture(send):
         finally:
             if context is not None and send.__name__ == "fill_and_submit_form":
                 context["form_delivery"] = self.last_probe_delivered
+                context["form_delivery_reason"] = self.last_probe_delivery_reason
             capture.probe_context = previous
             capture.pending_probe_context = previous_pending
             capture.probe_frame = previous_frame
@@ -1110,7 +1111,7 @@ class BrowserManager:
             await self._proxy_relay.close()
         self._proxy_relay = await start_proxy_relay(
             self.proxy, ca_cert=getattr(getattr(self, "tls_config", None), "ca_cert", ""),
-            on_error=getattr(self, "on_proxy_error", None))
+            on_error=getattr(self, "on_proxy_error", None), allow_unauthenticated=True)
         if self.proxy:
             launch_kwargs["proxy"] = _playwright_proxy_options(self._browser_proxy)
         self._browser = await self._playwright.chromium.launch(**launch_kwargs)
@@ -2795,12 +2796,14 @@ class BrowserManager:
             # or is not a successful control carrying the requested value.
             if not result or not result.get("success"):
                 self.last_probe_delivered = False
-                error = result.get("error") if result else "form not found"
+                error = result.get("error") if result else ""
                 self.last_probe_delivery_reason = {
                     "form not found": "form_not_found",
                     "target not found": "target_not_found",
                     "target is file": "target_is_file",
-                }.get(error, "target_value_not_successful")
+                    "form changed": "form_changed",
+                    "target value not successful": "target_value_not_successful",
+                }.get(error, "delivery_unknown")
                 source = await self.get_page_source()
                 return source, {}, (result or {}), 0
 
@@ -2987,10 +2990,12 @@ class BrowserManager:
             )
 
             if not result or not result.get("success"):
-                self.last_probe_delivery_reason = (
-                    "form_not_found" if result and result.get("error") == "form not found"
-                    else "target_value_not_successful"
-                )
+                error = result.get("error") if result else ""
+                self.last_probe_delivery_reason = {
+                    "form not found": "form_not_found",
+                    "form changed": "form_changed",
+                    "target value not successful": "target_value_not_successful",
+                }.get(error, "delivery_unknown")
                 source = await self.get_page_source()
                 return source, {}
 

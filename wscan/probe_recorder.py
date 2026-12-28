@@ -152,7 +152,7 @@ class ProbeLedger:
     @contextmanager
     def unit_scope(self, unit: str):
         """Bind only this task's observations; restore even on cancellation."""
-        token = _CURRENT_COMPLETION_UNIT.set((self, unit))
+        token = _CURRENT_COMPLETION_UNIT.set((self, unit, set()))
         with self._lock:
             self.planned[unit]["executed"] = False
         self.write_manifest()
@@ -170,6 +170,14 @@ class ProbeLedger:
     def current_unit(self) -> str:
         context = _CURRENT_COMPLETION_UNIT.get()
         return context[1] if context is not None and context[0] is self else ""
+
+    def unit_marks(self) -> set[str] | None:
+        """現在の ``unit_scope`` の実行だけに閉じる可変の印。scope の外は None。
+
+        scope に入るたびに新しくなり、子 task は同じ入れ物を引き継ぐ。
+        """
+        context = _CURRENT_COMPLETION_UNIT.get()
+        return context[2] if context is not None and context[0] is self else None
 
     def _index_completion(self, rec: dict) -> None:
         if rec.get("record_kind", "legacy") != "legacy":

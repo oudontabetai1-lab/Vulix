@@ -703,6 +703,83 @@ class PageDocumentUnavailable(RuntimeError):
         self.findings = list(findings or [])
 
 
+class ProxyRejectionError(RuntimeError):
+    """forward proxy が対象へ中継せず自身で拒否応答（407 や proxy 固有印付き 403/502/503/504）を返した。"""
+
+    def __init__(self, status_code: int, reason: str):
+        self.status_code = int(status_code)
+        self.reason = str(reason)
+        super().__init__(f"Proxy rejected request ({self.status_code}, {self.reason})")
+
+
+# proxy 自身が生成した応答にのみ付くヘッダ（Via は対象の応答を中継したときにも付くため含めない）。
+_PROXY_REJECTION_SIMPLE_MARKER_HEADERS = frozenset({
+    "proxy-authenticate",
+    "x-proxy-error",
+    "x-cache-error",
+    "x-tinyproxy-error",
+    "x-privoxy-error",
+})
+_PROXY_REJECTION_MARKED_STATUSES = frozenset({403, 502, 503, 504})
+# RFC 9209 Proxy-Status は中継成功応答（例: "edge; received-status=403"）にも付くため、
+# error パラメータ（; error=<token>）があるときのみ proxy 自身の拒否印として扱う。
+_PROXY_STATUS_ERROR_RE = re.compile(r";\s*error\s*=\s*[^\s;,]+", re.IGNORECASE)
+
+# _raw_document_cached の先頭 caller がキャンセルされたとき、待機側へ再試行を促す印。
+_RAW_DOCUMENT_RETRY = object()
+
+# 入力欄の種別制約（単一行 <input> が CR/LF を保持できない、file input 等）により
+# 値を保てず送信不能な理由。一時的失敗（timeout / submit_exception 等）と区別して扱う。
+_UNEXECUTABLE_INPUT_REASONS = frozenset({
+    "target_value_not_successful",
+    "target_is_file",
+})
+
+
+def _is_proxy_generated_rejection(status_code: int, headers: dict | None,
+                                  *, url: str) -> tuple[bool, str]:
+    """応答が forward proxy 自身による拒否か判定する（純粋関数）。
+
+    *url* はその応答を返した hop の URL で、平文 ``http://`` のときだけ判定する。https の応答は
+    CONNECT の内側から来るので、拒否の印（407 を含む）は対象が付けたものとして信用しない。
+    TLS を中継して復号する proxy の拒否が対象の応答として検査されるのは許容する。http で対象が
+    印を偽った場合、その検査は未完になる（完了とは記録しない）。
+
+    - 407（Proxy Authentication Required）は常に proxy 拒否として扱う。
+    - 403 / 502 / 503 / 504 は以下いずれかの proxy 固有エラー印があるときのみ proxy 拒否と判定する:
+      - ``Proxy-Authenticate`` / ``X-Proxy-Error`` / ``X-Cache-Error`` / ``X-Tinyproxy-Error`` / ``X-Privoxy-Error``（非空値）
+      - ``Proxy-Status`` に RFC 9209 の ``error=`` パラメータが含まれる場合（``edge; received-status=403`` 等の
+        中継応答は対象外）
+      - ``X-Squid-Error`` が非空かつ ``0`` で始まらないエラーコード（``0`` 始まりの「エラーなし」は対象外）
+      ``Via`` 単独では判断しない（対象の応答を中継したときにも付く）。
+    - 制限: 平文 HTTP の通常転送では、proxy 固有の印を一切付けない proxy 生成 403 と対象サーバが
+      返した 403 を応答だけでは区別できない。印の無い 403 はブラウザが同じ proxy 経由で受け取る
+      応答と同様に通常の応答として扱う。
+    """
+    if not str(url or "").lower().startswith("http://"):
+        return False, ""
+    try:
+        code = int(status_code)
+    except (TypeError, ValueError):
+        return False, ""
+    if code == 407:
+        return True, "proxy_auth_required"
+    if code not in _PROXY_REJECTION_MARKED_STATUSES:
+        return False, ""
+    lower_headers = {str(k).lower(): str(v or "").strip() for k, v in (headers or {}).items()}
+    for hk in _PROXY_REJECTION_SIMPLE_MARKER_HEADERS:
+        if lower_headers.get(hk):
+            return True, f"proxy_rejected_{code}"
+    proxy_status = lower_headers.get("proxy-status", "")
+    if proxy_status and _PROXY_STATUS_ERROR_RE.search(proxy_status):
+        return True, f"proxy_rejected_{code}"
+    squid_err = lower_headers.get("x-squid-error", "")
+    if squid_err and not squid_err.startswith("0"):
+        return True, f"proxy_rejected_{code}"
+    return False, ""
+
+
+
 class _DirectResponse:
     """``BaseScanner._get`` が返す httpx.Response 互換の最小レスポンス。
 
@@ -749,9 +826,43 @@ class BaseScanner(ABC):
     def __init__(self, engine: "ScanEngine"):
         self.engine = engine
         self._browser_override = ContextVar("scanner_browser_override", default=None)
+        self._last_probe_execution: ContextVar[Optional[tuple[int, int]]] = ContextVar(
+            "scanner_last_probe_execution", default=None
+        )
         self.monitor = engine.monitor
         self.payload_gen = engine.payload_gen
         self.findings: list[Finding] = []
+
+    def _reset_standard_probe_execution(self) -> None:
+        if hasattr(self, "_last_probe_execution"):
+            self._last_probe_execution.set(None)
+
+    def _record_standard_probe_execution(self, sent: bool, unexecutable_reason: str = "") -> None:
+        if not hasattr(self, "_last_probe_execution"):
+            self._last_probe_execution = ContextVar("scanner_last_probe_execution", default=None)
+        if sent:
+            self._last_probe_execution.set((1, 0))
+        elif unexecutable_reason:
+            self._last_probe_execution.set((0, 1))
+        else:
+            self._last_probe_execution.set((0, 0))
+            # 一時的な未送信は wave 終了の照合まで覚える（検出があっても未完）。
+            logger = getattr(getattr(self, "engine", None), "request_logger", None)
+            ledger = getattr(logger, "probe_ledger", None)
+            marks = ledger.unit_marks() if ledger is not None else None
+            if marks is not None:
+                marks.add("standard")
+
+    def _consume_standard_probe_execution(self) -> tuple[int, int]:
+        """直前の standard attack probe の (executed_delta, unexecutable_delta) を返す。
+
+        `_send_probe` が走っていない場合（`_apply_ip` をモックした単体テスト等）は従来互換の `(1, 0)`。
+        """
+        if not hasattr(self, "_last_probe_execution"):
+            return (1, 0)
+        val = self._last_probe_execution.get()
+        self._last_probe_execution.set(None)
+        return val if val is not None else (1, 0)
 
     @property
     def browser(self):
@@ -789,6 +900,7 @@ class BaseScanner(ABC):
         *,
         planned_count: int,
         executed_count: int,
+        unexecutable_count: int = 0,
         findings_count: int,
         stopped_early: bool = False,
         role: str = "attack",
@@ -797,7 +909,11 @@ class BaseScanner(ABC):
 
         台帳の書込み失敗（write_failed）や、planned/executed/manifest の件数不一致（count_mismatch）
         を検知して engine.wave_errors に記録する（observability に反映）。
-        攻撃挙動や checkpoint 判定には一切干渉しない（不変条件）。
+        入力欄の種別制約（例: ``<input type="text">`` が改行を保持できない）で送信不能だった候補は
+        ``unexecutable_count`` として送信件数から除き、一時的な送信失敗が 1 件でもあれば
+        検出・早期終了があっても未完（``count_mismatch``）のまま残す。検出・打ち切りのため未着手の
+        候補は従来どおり ``findings_count`` / ``stopped_early`` で除外する。攻撃挙動や checkpoint 判定には
+        一切干渉しない（不変条件）。
         """
         logger = getattr(getattr(self, "engine", None), "request_logger", None)
         ledger = getattr(logger, "probe_ledger", None) if logger else None
@@ -823,9 +939,18 @@ class BaseScanner(ABC):
         )
         initial_count, has_duplicate = self._reconcile_manifest_requests(manifest_requests)
 
-        if has_duplicate or initial_count != executed_count:
+        marks = ledger.unit_marks()
+        transient_unsent = marks is not None and wave in marks
+        if transient_unsent:
+            marks.discard(wave)
+
+        if has_duplicate or initial_count != executed_count or transient_unsent:
             self._record_scan_note(f"probe_ledger_incomplete:{self.CHECK_TYPE}:{wave}:count_mismatch")
-        elif not findings_count and not stopped_early and executed_count != planned_count:
+        elif (
+            not findings_count
+            and not stopped_early
+            and (executed_count + unexecutable_count) != planned_count
+        ):
             self._record_scan_note(f"probe_ledger_incomplete:{self.CHECK_TYPE}:{wave}:count_mismatch")
 
     @classmethod
@@ -1170,6 +1295,21 @@ class BaseScanner(ABC):
                     self._record_scan_note(f"js_handled_form:{self.CHECK_TYPE}:{path}")
                 return
         self._probe_failure("unexecutable")
+        from wscan.request_logger import current_probe
+        probe_ctx = current_probe(getattr(getattr(self, "engine", None), "request_logger", None))
+        if probe_ctx is not None and "form_delivery_reason" in probe_ctx:
+            delivery_reason = str(probe_ctx.get("form_delivery_reason") or "")
+        else:
+            delivery_reason = str(
+                getattr(getattr(self, "browser", None), "last_probe_delivery_reason", "") or ""
+            )
+        if delivery_reason in _UNEXECUTABLE_INPUT_REASONS:
+            self._record_scan_note(
+                self._probe_delivery_note(ip, delivery_reason).replace(
+                    "transport_error:", "unexecutable_input:", 1
+                )
+            )
+            return
         self._record_scan_note(self._probe_delivery_note(ip, "probe_not_delivered"))
 
     def _js_handled_form_gate(self, ip) -> bool:
@@ -1318,9 +1458,12 @@ class BaseScanner(ABC):
                           baseline_attempt_ids=(), control_attempt_ids=(), parent_id="",
                           payload_fingerprint: str = ""):
         from wscan.probe_ledger import Transport
+        track_standard = role == "attack" and wave == "standard"
         # JS 制御フォーム（検出済み）への残り probe は送信せず短絡する。budget gate と同じく
         # 判定ではなく送信を止めるだけ（「送れなかった probe」を判定に使わない既存規約）。
         if self._js_handled_form_gate(ip):
+            if track_standard:
+                self._record_standard_probe_execution(False)
             return "", {}
         side_effect = (
             "observation_only"
@@ -1367,6 +1510,8 @@ class BaseScanner(ABC):
             try:
                 source, pair = await _guarded_send()
             except BaseException as exc:
+                if track_standard:
+                    self._record_standard_probe_execution(bool(context["requests"]))
                 outcome = self._probe_exception_outcome(exc)
                 logger.scoped_probe(context, record_kind="decision", outcome=outcome,
                                     request_attempt_id=context["requests"][-1] if context["requests"] else "",
@@ -1374,21 +1519,46 @@ class BaseScanner(ABC):
                 raise
             req = (pair or {}).get("request") or {}
             attempt = req.get("_probe_attempt_id")
+            sent = bool(context["requests"])
             if context.get("form_delivery") is False:
                 pair.pop("_probe_evidence", None)
-                logger.scoped_probe(context, record_kind="decision", outcome="unexecutable",
-                                    rationale="selected form value was not delivered", decision_version="1")
+                # 同一 probe の context に束縛された理由だけを使い、共有 browser の古い理由や
+                # 他 worker の理由を拾わない（probe_scope 内で form_delivery_reason が記録される）。
+                if "form_delivery_reason" in context:
+                    delivery_reason = str(context.get("form_delivery_reason") or "")
+                else:
+                    delivery_reason = ""
+                if not sent and delivery_reason in _UNEXECUTABLE_INPUT_REASONS:
+                    logger.scoped_probe(
+                        context, record_kind="decision", outcome="unexecutable",
+                        rationale=f"input control cannot preserve payload value: {delivery_reason}",
+                        decision_version="1",
+                    )
+                    if track_standard:
+                        self._record_standard_probe_execution(False, unexecutable_reason=delivery_reason)
+                else:
+                    logger.scoped_probe(
+                        context, record_kind="decision", outcome="unexecutable",
+                        rationale=f"selected form value was not delivered ({delivery_reason or 'unknown'})",
+                        decision_version="1",
+                    )
+                    if track_standard:
+                        self._record_standard_probe_execution(sent)
             elif (attempt in context["requests"] and req.get("_probe_context") is context
                     and (pair.get("response") or {}).get("status") is not None):
                 evidence_pair = {"request": req.get("_probe_request", req), "response": pair["response"]}
                 observed = logger.observe_request(context, attempt, evidence_pair,
                     Transport.HTTPX if (ip.location == "json_body" or self._should_route_to_api_get(ip)) else Transport.PLAYWRIGHT)
                 pair["_probe_evidence"] = (context, attempt, observed)
+                if track_standard:
+                    self._record_standard_probe_execution(True)
             else:
                 logger.scoped_probe(context, record_kind="decision",
                                     outcome=context.get("failure", "verification_error" if context["requests"] else "unexecutable"),
                                     request_attempt_id=context["requests"][-1] if context["requests"] else "",
                                     rationale="no correlated outgoing response", decision_version="1")
+                if track_standard:
+                    self._record_standard_probe_execution(sent)
             return source, pair
 
     def _probe_failure(self, outcome):
@@ -1412,7 +1582,7 @@ class BaseScanner(ABC):
     def _probe_exception_outcome(exc):
         if isinstance(exc, (TimeoutError, httpx.TimeoutException)) or type(exc).__name__ == "TimeoutError":
             return "timeout"
-        if isinstance(exc, (httpx.TransportError, OSError)):
+        if isinstance(exc, (httpx.TransportError, OSError, ProxyRejectionError)):
             return "transport_error"
         return "verification_error"
 
@@ -3941,6 +4111,25 @@ class BaseScanner(ABC):
                     decision_rule="passive_document_fetch", decision_version="1",
                     rationale="shared document GET did not finish")
                 raise
+
+            # proxy 経由時は、proxy 自身が返した拒否応答（407 や Proxy-Status / Proxy-Authenticate /
+            # X-Squid-Error 等の印付き 403/502/503/504）を対象の応答として扱わず例外化する。
+            # Via 単独では判定せず、印の無い 403 はブラウザと同じ扱いで検査へ渡す。
+            if getattr(self.engine, "proxy", ""):
+                is_proxy_rej, rej_reason = _is_proxy_generated_rejection(
+                    int(result.status), dict(result.headers), url=hop_url)
+                if is_proxy_rej:
+                    await self._dispose_response(result)
+                    self._record_probe_evidence(
+                        role=ProbeRole.DISCOVER, transport=Transport.PLAYWRIGHT,
+                        actor="api_get_capture", check="", completion_unit="",
+                        record_kind="decision", request_attempt_id=attempt_id or "",
+                        parent_id=attempt_id or "", pair={"request": request},
+                        outcome="transport_error",
+                        decision_rule="passive_document_fetch", decision_version="1",
+                        rationale=f"proxy rejected document GET ({rej_reason})")
+                    raise ProxyRejectionError(int(result.status), rej_reason)
+
             observed = self._record_probe_evidence(
                 role=ProbeRole.DISCOVER, transport=Transport.PLAYWRIGHT,
                 actor="api_get_capture", check="", completion_unit="", field=sha256_hex(url),
@@ -4182,29 +4371,44 @@ class BaseScanner(ABC):
                 cache = None
         if cache is None:
             return await self._compute_raw_document(url)
-        if url in cache:
-            entry = cache[url]
-            # in-flight（別コルーチンが取得中）なら同じ Future を待って GET を共有する
-            # （並列 page 観測系スキャナが同一 URL を二重 GET しない）。値なら即返す。
-            if isinstance(entry, asyncio.Future):
-                return await entry
-            return entry
-        # ページ数に比例した無制限成長を防ぐ簡易上限（並列 worker の in-flight を十分に覆う）。
-        if len(cache) > 64:
-            cache.clear()
-        fut: asyncio.Future = asyncio.get_event_loop().create_future()
-        cache[url] = fut  # in-flight マーカー（後続の同一 URL はこれを await）
-        try:
-            raw = await self._compute_raw_document(url)
-        except Exception as exc:
-            cache.pop(url, None)  # 失敗は毒キャッシュにしない
+        while True:
+            if url in cache:
+                entry = cache[url]
+                # in-flight（別コルーチンが取得中）なら同じ Future を待って GET を共有する
+                # （並列 page 観測系スキャナが同一 URL を二重 GET しない）。値なら即返す。
+                if isinstance(entry, asyncio.Future):
+                    # shield: 自分がキャンセルされても先頭 caller の取得は道連れにしない。
+                    # 先頭がキャンセルした場合は再試行の印が返るので、新しい先頭として取り直す。
+                    result = await asyncio.shield(entry)
+                    if result is _RAW_DOCUMENT_RETRY:
+                        continue
+                    return result
+                return entry
+            # ページ数に比例した無制限成長を防ぐ簡易上限（並列 worker の in-flight を十分に覆う）。
+            if len(cache) > 64:
+                cache.clear()
+            fut: asyncio.Future = asyncio.get_event_loop().create_future()
+            cache[url] = fut  # in-flight マーカー（後続の同一 URL はこれを await）
+            try:
+                raw = await self._compute_raw_document(url)
+            except Exception as exc:
+                if cache.get(url) is fut:
+                    cache.pop(url, None)  # 失敗は毒キャッシュにしない
+                if not fut.done():
+                    fut.set_exception(exc)
+                raise
+            except BaseException:
+                # キャンセル等（Exception 以外）でも Future を宙に浮かせない。待機側は
+                # 再試行の印を受けて取得し直す（未完了 Future が残って永久待機するのを防ぐ）。
+                if cache.get(url) is fut:
+                    cache.pop(url, None)
+                if not fut.done():
+                    fut.set_result(_RAW_DOCUMENT_RETRY)
+                raise
+            cache[url] = raw  # Future を結果（dict/None）へ置換
             if not fut.done():
-                fut.set_exception(exc)
-            raise
-        cache[url] = raw  # Future を結果（dict/None）へ置換
-        if not fut.done():
-            fut.set_result(raw)
-        return raw
+                fut.set_result(raw)
+            return raw
 
     async def _compute_raw_document(self, url: str) -> Optional[dict]:
         """直接 GET を優先し、失敗時のみ network capture へ fallback して生の応答を正規化する。
@@ -4222,6 +4426,11 @@ class BaseScanner(ABC):
                 "body_unavailable": bool(getattr(response, "body_unavailable", False)),
                 "_passive_binding": getattr(response, "probe_binding", None),
             }
+        except ProxyRejectionError as exc:
+            # proxy 自身が拒否した応答は対象の応答ではない。network.pairs へも落とさず未完にする。
+            if not getattr(exc, "noted", False):
+                self._record_scan_note(f"transport_error:{self.CHECK_TYPE}:{exc.reason}")
+            return None
         except Exception:
             # latest/current_page_pair は query・method・document を保証しない。
             # native request identity の一致した exact GET document だけを採用する。
@@ -4283,6 +4492,12 @@ class BaseScanner(ABC):
             if status is None:
                 return None
             resp = pair["response"]
+            if getattr(self.engine, "proxy", ""):
+                is_proxy_rej, rej_reason = _is_proxy_generated_rejection(
+                    status, resp.get("headers"), url=current)
+                if is_proxy_rej:
+                    self._record_scan_note(f"transport_error:{self.CHECK_TYPE}:{rej_reason}")
+                    return None
             # capture 側（NetworkCapture.enrich_response）は本文を読めなかったとき body キー自体を
             # 欠落させる。これを空本文と取り違えず body_unavailable として伝播し、content 観測系に
             # PageDocumentUnavailable を投げさせる（direct GET 失敗と同じ扱い）。

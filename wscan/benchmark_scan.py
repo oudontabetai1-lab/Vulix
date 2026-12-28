@@ -33,6 +33,7 @@ _KNOWN_LOCATIONS = frozenset(_LOCATION_NORMALIZE.values())
 _DEGRADATION_PREFIXES = (
     "transport_error:",
     "unexecutable_template:",
+    "unexecutable_input:",
 )
 
 # field_budget_exceeded: はフィールド時間ボックス超過で注入を打ち切った injection point（_field_budget_gate）。
@@ -72,7 +73,7 @@ def _degraded_checks(wave_errors) -> frozenset:
     """wave_errors から check 全体が劣化した note の check 名集合を作る（純粋）。
 
     IP 情報を特定できない（unattributable）transport_error / unexecutable_template /
-    field_budget_exceeded のみを check 単位で拾い、check 全体を劣化扱いとする。
+    unexecutable_input / field_budget_exceeded のみを check 単位で拾い、check 全体を劣化扱いとする。
     IP 情報を特定できる（attributable）note は injection point 単位で絞るためここでは拾わない。"""
     degraded = set()
     for note in (wave_errors or []):
@@ -96,8 +97,8 @@ def _degraded_checks(wave_errors) -> frozenset:
 
 
 def _field_budget_degraded_ips(wave_errors) -> frozenset:
-    """IP 情報付き note（field_budget または attributable transport_error）から
-    (check, path, field, location) 集合を作る（純粋）。
+    """IP 情報付き note（field_budget または attributable transport_error /
+    unexecutable_input）から (check, path, field, location) 集合を作る（純粋）。
 
     当該 injection point の tested 行だけを NOT_REACHED にし、同 check の
     別 field の完全実行行を巻き込まないためのキー。"""

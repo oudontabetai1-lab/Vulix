@@ -145,6 +145,7 @@ class SSTIScanner(BaseScanner):
 
         planned_standard_count = len(SSTI_PROBES)
         executed_standard_count = 0
+        unexecutable_standard_count = 0
         auth_lost = [False]
 
         async def _test_payload(
@@ -226,8 +227,12 @@ class SSTIScanner(BaseScanner):
         for payload, expected, engine_name in SSTI_PROBES:
             if auth_lost[0]:
                 break
-            executed_standard_count += 1
-            if await _test_payload(payload, expected, engine_name):
+            self._reset_standard_probe_execution()
+            matched = await _test_payload(payload, expected, engine_name)
+            ex_delta, unex_delta = self._consume_standard_probe_execution()
+            executed_standard_count += ex_delta
+            unexecutable_standard_count += unex_delta
+            if matched:
                 break  # Confirmed - no need to test more probes
 
         # ── probe ledger 整合性検証（ssti standard sweep） ──
@@ -236,6 +241,7 @@ class SSTIScanner(BaseScanner):
             "standard",
             planned_count=planned_standard_count,
             executed_count=executed_standard_count,
+            unexecutable_count=unexecutable_standard_count,
             findings_count=len(findings),
             stopped_early=bool(auth_lost[0]),
         )

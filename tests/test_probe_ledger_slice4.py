@@ -440,7 +440,8 @@ async def test_header_injection_probe_ledger_vulnerable_twin(tmp_path, slice4_se
         assert not any(n.startswith("probe_ledger_incomplete:header_injection") for n in engine.wave_errors)
     else:
         assert any(d.get("outcome") == "unexecutable" for d in decisions)
-        assert "probe_ledger_incomplete:header_injection:standard:count_mismatch" in engine.wave_errors
+        assert not any("count_mismatch" in n for n in engine.wave_errors)
+        assert any("unexecutable_input:header_injection:target_value_not_successful" in n for n in engine.wave_errors)
 
 
 @pytest.mark.asyncio
@@ -472,7 +473,11 @@ async def test_header_injection_probe_ledger_safe_twin(tmp_path, slice4_server, 
         unexec_decisions = [d for d in hi_decisions if d.get("outcome") == "unexecutable"]
         assert len(no_match_decisions) == len(hi_requests) == 3
         assert len(unexec_decisions) == 3
-        assert "probe_ledger_incomplete:header_injection:standard:count_mismatch" in engine.wave_errors
+        assert not any("count_mismatch" in n for n in engine.wave_errors)
+        assert sum(
+            1 for n in engine.wave_errors
+            if "unexecutable_input:header_injection:target_value_not_successful" in n
+        ) == 3
 
 
 @pytest.mark.asyncio

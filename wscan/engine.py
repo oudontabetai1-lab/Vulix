@@ -2426,13 +2426,75 @@ class ScanEngine:
                 or getattr(self, "_execution_failed", False) or getattr(self, "wave_errors", [])),
         )
 
-    def _evidence_scope(self, key, check, *, rules=(), role="attack"):
+    def _evidence_url_excluded(self, url: str) -> bool:
+        """実際の除外判定（生の URL）をそのまま使う。台帳の期待と検査の除外を一致させる。"""
+        if not url:
+            return False
+        checker = getattr(self, "_is_url_excluded", None)
+        if callable(checker):
+            return bool(checker(url))
+        return bool(is_url_excluded(url, getattr(self, "exclude_urls", None)))
+
+    def _evidence_expectation(self, field_name: str, check: str,
+                              *, rules=(), role: str = "attack",
+                              excluded: bool = False) -> tuple[tuple[str, ...], str]:
+        """計画時（_plan_evidence）と実行時（_evidence_scope）で共有する期待 (rules, reason) の単一正本。
+
+        除外の判定は呼び出し側が生の URL を ``_evidence_url_excluded``（＝実際の
+        ``_is_url_excluded``）で評価した結果を ``excluded`` で渡す。整形済みキー URL
+        （``key_url``）からは判定しない（揮発 query を落とした結果、除外と食い違うのを防ぐ）。
+        """
+        resolved_rules = tuple(rules)
+        if role != "attack":
+            return resolved_rules, ("" if resolved_rules else "uninstrumented_detector_contract")
+
+        exclude_fields = getattr(self, "exclude_fields", None) or ()
+        page_excluded = bool(excluded)
+        if field_name == "(api)":
+            return resolved_rules, ("" if resolved_rules else "uninstrumented_api_template_path")
+        if field_name == "(unreached)":
+            return (), "unreached_surface_unknown"
+        if field_name == "(page)":
+            reason = (
+                "excluded_by_configuration" if page_excluded
+                else ("" if resolved_rules else "uninstrumented_detector_contract")
+            )
+            return resolved_rules, reason
+        if field_name:
+            if check in {"sqli", "xss", "dom_xss"}:
+                if not resolved_rules:
+                    resolved_rules = (f"{check}_payload_oracle",)
+                reason = ""
+            elif check == "mail_header":
+                from wscan.scanners.mail_header import _field_name_suggests_mail
+                if _field_name_suggests_mail(field_name):
+                    if not resolved_rules:
+                        resolved_rules = ("mail_header_oob",)
+                    reason = ""
+                else:
+                    reason = "field_not_targeted"
+            else:
+                reason = "" if resolved_rules else "uninstrumented_detector_contract"
+            if page_excluded or field_name.lower() in exclude_fields:
+                reason = "excluded_by_configuration"
+            return resolved_rules, reason
+        return resolved_rules, ("" if resolved_rules else "uninstrumented_detector_contract")
+
+    def _evidence_scope(self, key, check, *, rules=(), role="attack", url: str | None = None):
         from contextlib import nullcontext
         ledger = getattr(getattr(self, "request_logger", None), "probe_ledger", None)
         if ledger is None:
             return nullcontext()
-        unit = ledger.expect(key, check, rules=rules, role=role,
-                             reason="" if rules else "uninstrumented_detector_contract")
+        field_name = ""
+        if isinstance(key, str) and "\x1f" in key and "\x1everify:" not in key:
+            parts = key.split("\x1f")
+            field_name = parts[1] if len(parts) > 1 else ""
+        # 除外は実際の要求と同じ生 URL で判定する（呼び出し元が検査対象 URL を渡す）。
+        excluded = ScanEngine._evidence_url_excluded(self, url) if url else False
+        resolved_rules, resolved_reason = ScanEngine._evidence_expectation(
+            self, field_name, check, rules=rules, role=role, excluded=excluded
+        )
+        unit = ledger.expect(key, check, rules=resolved_rules, role=role, reason=resolved_reason)
         return ledger.unit_scope(unit)
 
     def _plan_evidence(self, pages) -> None:
@@ -2446,50 +2508,60 @@ class ScanEngine:
                 ledger.expect(f"unknown_paths:{check}", check,
                               reason="uninstrumented_detector_api_chain_adaptive_multi_parameter_paths")
             for template in getattr(self, "api_seed_requests", []):
-                rules = getattr(self.scanners.get(check), "PASSIVE_RULES", ()) if check == "graphql" else ()
-                ledger.expect(unit_key(template.url, "(api)", 0, check), check,
-                              rules=rules, reason="" if rules else "uninstrumented_api_template_path")
+                base_rules = getattr(self.scanners.get(check), "PASSIVE_RULES", ()) if check == "graphql" else ()
+                uk = unit_key(template.url, "(api)", 0, check)
+                rules, reason = ScanEngine._evidence_expectation(
+                    self, "(api)", check, rules=base_rules
+                )
+                ledger.expect(uk, check, rules=rules, reason=reason)
             # A queued URL can fail during crawl and never become a CrawledPage.
             for url in getattr(self, "visited_urls", []):
                 if url not in {page.url for page in pages} and url not in getattr(self, "reached_urls", set()):
-                    ledger.expect(unit_key(url, "(unreached)", 0, check), check,
-                                  reason="unreached_surface_unknown")
+                    uk = unit_key(url, "(unreached)", 0, check)
+                    rules, reason = ScanEngine._evidence_expectation(
+                        self, "(unreached)", check
+                    )
+                    ledger.expect(uk, check, rules=rules, reason=reason)
+        # 正規化 URL が同じで片方だけ除外されるページがあり得る。除外側の計画が先に来ても、
+        # 実際に検査される非除外側の期待（rules/reason）を残すため、ページ単位・フィールド
+        # 単位の計画を集約してから台帳へ渡す（ledger.expect は既存計画との差を gap にする）。
+        page_plans: dict[str, tuple[str, tuple[str, ...], str, bool]] = {}
+
+        def _collect_page_plan(uk: str, check: str, rules: tuple[str, ...], reason: str,
+                               excluded: bool) -> None:
+            prior = page_plans.get(uk)
+            if prior is None:
+                page_plans[uk] = (check, rules, reason, excluded)
+                return
+            if prior[3] and not excluded:
+                # 先に積んだのが除外ページ側なら、検査する側の期待で置き換える。
+                page_plans[uk] = (check, rules, reason, excluded)
+
         for page in pages:
-            page_excluded = bool(getattr(self, "exclude_urls", []) and self._is_url_excluded(page.url))
+            page_excluded = ScanEngine._evidence_url_excluded(self, page.url)
             for check, scanner in self.scanners.items():
                 if getattr(scanner, "HAS_PAGE_LEVEL", False) or hasattr(scanner, "scan_page_context"):
-                    rules = (("cors_wildcard_credentials", "cors_origin_reflection") if check == "cors"
-                             else ("js_static_snapshot",) if check == "js_static"
-                             else getattr(scanner, "PASSIVE_RULES", ()))
-                    ledger.expect(unit_key(_page_check_cp_url(check, page.url), "(page)", 0, check),
-                                  check, rules=rules,
-                                  reason="excluded_by_configuration" if page_excluded
-                                  else "" if rules else "uninstrumented_detector_contract")
+                    base_rules = (("cors_wildcard_credentials", "cors_origin_reflection") if check == "cors"
+                                  else ("js_static_snapshot",) if check == "js_static"
+                                  else getattr(scanner, "PASSIVE_RULES", ()))
+                    uk = unit_key(_page_check_cp_url(check, page.url), "(page)", 0, check)
+                    rules, reason = ScanEngine._evidence_expectation(
+                        self, "(page)", check, rules=base_rules,
+                        excluded=page_excluded,
+                    )
+                    _collect_page_plan(uk, check, rules, reason, page_excluded)
                 fields = [(fi, inp.get("name", "unknown"), False)
                           for fi, form in enumerate(page.forms[:self.max_forms])
                           for inp in form.get("inputs", [])]
                 fields += [(0, name, True) for name in page.url_params]
                 for fi, name, is_url in fields:
-                    if check in {"sqli", "xss", "dom_xss"}:
-                        rules = (f"{check}_payload_oracle",)
-                        reason = ""
-                    elif check == "mail_header":
-                        from wscan.scanners.mail_header import _field_name_suggests_mail
-                        if _field_name_suggests_mail(name):
-                            rules = ("mail_header_oob",)
-                            reason = ""
-                        else:
-                            rules = ()
-                            reason = "field_not_targeted"
-                    else:
-                        rules = ()
-                        reason = "uninstrumented_detector_contract"
-
-                    if page_excluded or name.lower() in getattr(self, "exclude_fields", set()):
-                        reason = "excluded_by_configuration"
-
-                    ledger.expect(unit_key(page.url, name, fi, check, is_url), check,
-                                  rules=rules, reason=reason)
+                    uk = unit_key(page.url, name, fi, check, is_url)
+                    rules, reason = ScanEngine._evidence_expectation(
+                        self, name, check, excluded=page_excluded,
+                    )
+                    _collect_page_plan(uk, check, rules, reason, page_excluded)
+        for uk, (check, rules, reason, _excluded) in page_plans.items():
+            ledger.expect(uk, check, rules=rules, reason=reason)
         ledger.write_manifest()
 
     def _scan_matrix_for_display(self) -> list[dict]:
@@ -3540,7 +3612,7 @@ class ScanEngine:
             except (SkipField, SkipPage):
                 continue
             try:
-                with ScanEngine._evidence_scope(self, f"tls_seed:{origin}", "tls_scan"):
+                with ScanEngine._evidence_scope(self, f"tls_seed:{origin}", "tls_scan", url=origin):
                     findings = await scanner.scan_page(origin)
             except Exception as exc:
                 self.wave_errors.append(f"tls_seed_scan: {type(exc).__name__}: {exc}")
@@ -3647,7 +3719,7 @@ class ScanEngine:
                     if check_name == "graphql":
                         from .checkpoint import unit_key
                         with ScanEngine._evidence_scope(self, unit_key(url, "(api)", 0, check_name),
-                                                       check_name, rules=scanner.PASSIVE_RULES):
+                                                       check_name, rules=scanner.PASSIVE_RULES, url=url):
                             scanner.record_evidence_skip(url)
                     continue
                 try:
@@ -3656,7 +3728,7 @@ class ScanEngine:
                     from .checkpoint import unit_key
                     rules = getattr(scanner, "PASSIVE_RULES", ()) if check_name == "graphql" else ()
                     _WRITE_SKIPPED.set(False)
-                    with ScanEngine._evidence_scope(self, unit_key(url, "(api)", 0, check_name), check_name, rules=rules):
+                    with ScanEngine._evidence_scope(self, unit_key(url, "(api)", 0, check_name), check_name, rules=rules, url=url):
                         findings = await scanner.scan_page(url)
                     # 実テンプレ要求で認証失効を観測したら、再ログイン+1回だけ再試行。
                     # GET プレフライトでは検知できないメソッド限定保護(POST=401)を救済。
@@ -3669,7 +3741,7 @@ class ScanEngine:
                             # 登録済みのことがあり、そのまま再実行すると [] を返す。
                             # 再試行が実際に走るようガードからこの url を外す。
                             _reset_scanner_url_guard(scanner, url)
-                            with ScanEngine._evidence_scope(self, unit_key(url, "(api)", 0, check_name), check_name, rules=rules):
+                            with ScanEngine._evidence_scope(self, unit_key(url, "(api)", 0, check_name), check_name, rules=rules, url=url):
                                 findings = await scanner.scan_page(url)
                     for f in (findings or []):
                         self._record_finding(f, source="api-spec")
@@ -3775,7 +3847,8 @@ class ScanEngine:
                 try:
                     from .checkpoint import CheckpointState
                     with ScanEngine._evidence_scope(self, CheckpointState._candidate_unit_key(ip, check_name), check_name,
-                                              rules=(f"{check_name}_payload_oracle",) if check_name in {"sqli", "xss", "dom_xss"} else ()):
+                                              rules=(f"{check_name}_payload_oracle",) if check_name in {"sqli", "xss", "dom_xss"} else (),
+                                              url=ip.url):
                         findings = await scanner.scan_injection_point(ip, field)
                     for finding in findings or []:
                         self._record_finding(finding, source="json-body")
@@ -8124,7 +8197,8 @@ class ScanEngine:
                 if hasattr(scanner, "scan_page_context"):
                     from .checkpoint import unit_key
                     with ScanEngine._evidence_scope(self, unit_key(cp_url, "(page)", 0, check_name), check_name,
-                                                    rules=("js_static_snapshot",) if check_name == "js_static" else ()):
+                                                    rules=("js_static_snapshot",) if check_name == "js_static" else (),
+                                                    url=page.url):
                         page_findings = await scanner.scan_page_context(page)
                 else:
                     _page_gate = getattr(scanner, "may_run_page_scanner", None)
@@ -8132,13 +8206,13 @@ class ScanEngine:
                         if check_name in {"graphql", "websocket"}:
                             from .checkpoint import unit_key
                             with ScanEngine._evidence_scope(self, unit_key(cp_url, "(page)", 0, check_name),
-                                                           check_name, rules=scanner.PASSIVE_RULES):
+                                                           check_name, rules=scanner.PASSIVE_RULES, url=page.url):
                                 scanner.record_evidence_skip(page.url)
                         continue
                     from .checkpoint import unit_key
                     rules = (("cors_wildcard_credentials", "cors_origin_reflection") if check_name == "cors"
                              else getattr(scanner, "PASSIVE_RULES", ()))
-                    with ScanEngine._evidence_scope(self, unit_key(cp_url, "(page)", 0, check_name), check_name, rules=rules):
+                    with ScanEngine._evidence_scope(self, unit_key(cp_url, "(page)", 0, check_name), check_name, rules=rules, url=page.url):
                         page_findings = await scanner.scan_page(page.url)
                 page_findings = page_findings or []
                 for f in page_findings:
@@ -9151,7 +9225,8 @@ class ScanEngine:
                 before_count = len(self.all_findings)
                 from .checkpoint import CheckpointState
                 with ScanEngine._evidence_scope(self, CheckpointState._candidate_unit_key(ip, check_name), check_name,
-                                                rules=(f"{check_name}_payload_oracle",) if check_name in {"sqli", "xss", "dom_xss"} else ()):
+                                                rules=(f"{check_name}_payload_oracle",) if check_name in {"sqli", "xss", "dom_xss"} else (),
+                                                url=ip.url):
                     with finishing_unit():
                         findings = await scanner.scan_injection_point(ip, field)
                 if (
@@ -9873,7 +9948,7 @@ class ScanEngine:
         return body
 
     def _is_url_excluded(self, url: str) -> bool:
-        return is_url_excluded(url, self.exclude_urls)
+        return is_url_excluded(url, getattr(self, "exclude_urls", None))
 
 
     def _form_action_url(self, form: dict, page_url: str) -> str:
@@ -10270,7 +10345,7 @@ class ScanEngine:
         else:
             return
         with ScanEngine._evidence_scope(engine, unit_key(f.url, f.field_name, 0, check)
-                + "\x1everify:" + f.evidence_type, check, rules=rules, role="verify"):
+                + "\x1everify:" + f.evidence_type, check, rules=rules, role="verify", url=f.url):
             scanner.record_evidence_skip(f.url, rules=rules, role="verify")
 
     async def _verify_one(self, f: Finding) -> str:
@@ -10346,7 +10421,7 @@ class ScanEngine:
             if scanner_key in {"graphql", "websocket"}:
                 f.evidence_details.pop("verification_attempt_ids", None)
             with ScanEngine._evidence_scope(self, unit_key(f.url, f.field_name, 0, scanner_key) + "\x1everify:" + f.evidence_type,
-                                      scanner_key, rules=rules, role="verify"):
+                                      scanner_key, rules=rules, role="verify", url=f.url):
                 scanner_result = await verifier(f)
             # 結果値(None/False/True)に関わらず、verify 中に失効/transport 失敗が起きたら
             # 判定を信頼せず terminal な "assumed" にする。scanner の verify は transport 失敗
