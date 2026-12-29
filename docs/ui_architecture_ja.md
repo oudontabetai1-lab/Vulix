@@ -319,7 +319,7 @@ Vulix の UI は、当初 `templates/dashboard.html` という単一の大規模
 - **`/app` (Modern Application Shell)**:
   `templates/app.html` を返却（`wscan/monitor.py:593`）。サイドバーナビゲーションを備えた新しいモジュール型統合ダッシュボードです。
 
-旧画面でしかできない操作は、次のとおりです。
+旧画面でしかできない操作は、次のとおりです（旧 UI / `/app` / CLI / API の全機能対応は [機能パリティ台帳](feature_parity_ja.md) を参照してください）。
 
 - 遠隔ブラウザの「Advisor へ添付（読取専用）」
 

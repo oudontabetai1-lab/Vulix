@@ -58,3 +58,63 @@ All four ports are defined as `@runtime_checkable` `typing.Protocol` interfaces 
 | **FileBackend (default)** | Local CLI, single-operator dashboard, small-to-medium workspaces | `< 1,000` runs, `< 10,000` traffic entries, list latency `< 50 ms`, artifacts `< 1 GiB` |
 | **SQLite WAL (metadata)** | High-concurrency local dashboard, large run/traffic history | `>= 1,000` runs OR `>= 10,000` traffic entries OR list latency `>= 50 ms` |
 | **PostgreSQL + Object Storage (S3/GCS)** | Multi-node team deployments, centralized retention & audit | Multi-host writers OR artifact footprint `>= 1 GiB` |
+
+## 7. Measured Load Profile & Large-Scale Estimates
+
+### 7.1 Measurement Environment & Re-Run Procedure
+
+- **OS**: Darwin 25.6.0 (`arm64`)
+- **CPU**: Apple M4 (10 cores)
+- **Python**: 3.12.7
+- **Storage**: Local SSD (temporary directories only; deleted automatically on exit; no network access)
+- **Re-run command**:
+
+```bash
+python3 scripts/benchmark_storage_load.py --json
+```
+
+`scripts/benchmark_storage_load.py` executes `measure_file_backend_profile` directly for `runs` (`100`, `1,000`) and `traffic` (`1,000`) across 3 trials each. Because `FileRunStore.save_run` (`wscan/storage_ports.py`) and `FileTrafficStore.append_entry` (`wscan/storage_ports.py`) reload, re-encode, and atomically `fsync` the entire `index.json` on every write (`O(N)` per write, `O(N^2)` cumulative), larger scales (`runs=5,000`, `traffic=10,000`, `traffic=50,000`) are seeded with canonical per-item JSON files and `index.json` first, then measured for single incremental write latency (`save_run` / `append_entry`) and read/list latency across 5 trials (3 trials for full 50,000-file `query_entries`).
+
+### 7.2 `FileRunStore` (`runs`: 100 / 1,000 / 5,000)
+
+| Runs (`N`) | Measurement Mode | Cumulative Write Median / p95 | Single `save_run` at `N` Median / p95 | `list_runs(limit=100)` Median / p95 | `list_runs(limit=N)` Median / p95 | `runs/` Footprint (`index.json`) |
+|---:|---|---:|---:|---:|---:|---:|
+| 100 | `measure_file_backend_profile` (3 trials; ops 5 trials) | 101.9 ms / 127.6 ms | 1.42 ms / 1.49 ms | 0.39 ms / 0.41 ms | 0.39 ms / 0.41 ms | 89.9 KB (31.7 KB) |
+| 1,000 | `measure_file_backend_profile` (3 trials; ops 5 trials) | 5,023.0 ms / 5,030.5 ms | 9.44 ms / 9.53 ms | 1.30 ms / 1.33 ms | 3.36 ms / 3.39 ms | 864.6 KB (305.6 KB) |
+| 5,000 | Seeded + `rebuild_index` (420.1 ms; ops 5 trials) | ~110 s (extrapolated) | 44.19 ms / 44.38 ms | 4.75 ms / 4.80 ms | 15.93 ms / 16.02 ms | 2.73 MB (1.50 MB) |
+
+### 7.3 `FileTrafficStore` (`traffic`: 1,000 / 10,000 / 50,000)
+
+| Traffic Entries (`N`) | Measurement Mode | Cumulative Write Median / p95 | Single `append_entry` at `N` Median / p95 | `query_entries(limit=100)` Median / p95 | `query_entries(limit=N)` Median / p95 | `traffic/` Footprint (`index.json`) |
+|---:|---|---:|---:|---:|---:|---:|
+| 1,000 | `measure_file_backend_profile` (3 trials; ops 5 trials) | 4,369.7 ms / 4,397.5 ms | 8.13 ms / 8.45 ms | 8.02 ms / 8.56 ms | 72.17 ms / 76.08 ms | 569.0 KB (289.6 KB) |
+| 10,000 | Seeded + index (ops 5 trials) | ~390 s (extrapolated) | 77.62 ms / 79.37 ms | 15.42 ms / 16.28 ms | 773.27 ms / 799.53 ms | 4.96 MB (2.68 MB) |
+| 50,000 | Seeded + index (ops 5 trials; full query 3 trials) | ~10,300 s (extrapolated) | 414.90 ms / 419.85 ms | 50.55 ms / 54.70 ms | 4,302.63 ms / 4,400.95 ms | 24.87 MB (13.43 MB) |
+
+### 7.4 `evidence.json` & Knowledge Projection (`Findings`: 100 / 1,000 / 10,000)
+
+Measured via `evidence.json` JSON read + `finding_dict_confirmed` (exact path of `GET /api/v1/scans/{scan_id}/findings`) and `load_scan_observation_data` + `project_knowledge_view` (exact path of `GET /api/v1/scans/{scan_id}/knowledge-view`), 5 trials each:
+
+| Findings (`N`) | `evidence.json` Size | `evidence.json` Write Median / p95 | `evidence.json` Read Median / p95 | `load_scan_observation_data` Median / p95 | `project_knowledge_view` Median / p95 | Projected Entities / Edges / Truncated / Response Size |
+|---:|---:|---:|---:|---:|---:|---|
+| 100 | 33.6 KB | 0.23 ms / 0.50 ms | 0.14 ms / 0.31 ms | 0.17 ms / 0.24 ms | 10.89 ms / 11.12 ms | 140 / 120 / `false` / 172.1 KB |
+| 1,000 | 338.7 KB | 1.46 ms / 1.49 ms | 1.32 ms / 1.52 ms | 0.99 ms / 1.23 ms | 115.61 ms / 138.67 ms | 1,400 / 1,200 / `false` / 1.73 MB |
+| 10,000 | 3.37 MB | 11.84 ms / 12.32 ms | 11.50 ms / 11.85 ms | 9.77 ms / 10.43 ms | 1,085.26 ms / 1,154.40 ms | 2,000 / 1,500 / `true` / 2.48 MB |
+
+### 7.5 Large-Scale Capacity & Latency Estimates
+
+- **Runs**: ~550–865 bytes/run on disk (`index.json` ~300 bytes/run). `list_runs` scales linearly with `index.json` (~3.2 ms per 1,000 runs for full list, ~1 ms per 1,000 runs for `limit=100`). However, each `save_run` scales linearly with total run count (~9 ms per 1,000 existing runs), so 10,000 runs reaches ~90 ms per write and ~8.6 MB on disk.
+- **Traffic (summary entries)**: ~500 bytes/entry on disk (`index.json` ~268 bytes/entry). With consented raw captures (e.g., 4–16 KB/entry), 50,000 entries expands from ~25 MB to ~220–820 MB. Single `append_entry` scales at ~8.2 ms per 1,000 existing entries (~415 ms/op at 50,000 entries, or ~2.4 writes/sec), while `query_entries` opens each returned entry file individually (~0.08 ms/returned file, plus `index.json` parse ~0.9 ms per 1,000 entries).
+- **Evidence (`evidence.json`)**: ~337 bytes/finding for compact findings (~3.4 MB at 10,000 findings; ~34 MB at 100,000 findings). Full-file JSON read/write remains fast up to 10,000 findings (~11.5 ms), but memory and serialization scale linearly with file size.
+- **Knowledge Projection (`project_knowledge_view`)**: Scales linearly with input findings at ~0.11 ms/finding (~115 ms at 1,000 findings, ~1.09 s at 10,000 findings). Output is capped at `_MAX_ENTITIES = 2000` and `_MAX_EDGES = 5000` (`wscan/knowledge_task_views.py`), capping serialized JSON around ~2.5 MB while truncating excess entities (`truncated: true`).
+
+### 7.6 Alignment with Current Switch Thresholds & Proposed Adjustments
+
+Comparing Section 6's thresholds against the measurements reveals three concrete gaps (thresholds in `wscan/storage_ports.py` are **not** modified by this document; these are proposals for the next backend-tuning change):
+
+1. **Missing write-latency trigger (`O(N^2)` index rewrite cliff)**: `measure_file_backend_profile` currently checks `runs_list >= 50 ms`, which is still only 15.9 ms even at 5,000 runs. Meanwhile, per-op write latency degrades much earlier: `FileTrafficStore.append_entry` reaches **77.6 ms/op** at 10,000 entries (~13 writes/sec) and **414.9 ms/op** at 50,000 entries.
+   - **Proposal**: Add a write-latency switch criterion (`single_write_p95 >= 20 ms` or `traffic_write_per_op >= 10 ms`) and lower `sqlite_wal_min_traffic_entries` from `10,000` to **`2,500`** (where per-op append crosses ~20 ms and cumulative sequential append crosses ~25 s).
+2. **`query_entries` pagination vs full-scan list latency**: `list_runs(limit=100)` stays under 5 ms at 5,000 runs, and `query_entries(limit=100)` crosses 50 ms around 50,000 entries (50.5 ms). In contrast, unpaginated `query_entries(limit=N)` already crosses 50 ms at **1,000 entries (72.2 ms)** because it opens every entry file.
+   - **Proposal**: Keep `sqlite_wal_min_runs = 1,000` and keep the `50 ms` list-latency criterion explicitly scoped to paginated UI reads (`limit=100`), while banning unpaginated `query_entries` in UI paths.
+3. **Knowledge projection CPU/payload ceiling**: Even when `evidence.json` I/O is ~11.5 ms, `project_knowledge_view` crosses **115 ms at 1,000 findings** and **1.09 s at 10,000 findings** with truncation.
+   - **Proposal**: Add a projection-tier threshold (`findings >= 1,000` or `project_knowledge_view p95 >= 100 ms`) to trigger cached/pre-computed knowledge snapshots rather than re-projecting from `evidence.json` on every request.
