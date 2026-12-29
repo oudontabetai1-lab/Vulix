@@ -339,3 +339,49 @@ def test_stream_unspecified_bucket_can_retry_after_rate_limits():
         return "ok" if code == 200 else None
     result = asyncio.run(llm_client.run_stream_attempts(pg, owner, "x", invoke=invoke, purpose="test", role="payload", max_tokens=1))
     assert result[0] == "ok" and seen == [429, 429, 503, 200]
+
+
+def test_stream_overall_timeout_counts_as_connection_error():
+    pg = generator(max_retries=0, retry_limits={"connection_error": 2})
+    owner = SimpleNamespace()
+    attempts = []
+    async def invoke(*_args):
+        attempts.append(1)
+        owner._last_call_timeout = True
+        owner._last_call_exception = asyncio.TimeoutError()
+        owner._last_call_retry_after = 0
+    asyncio.run(llm_client.run_stream_attempts(pg, owner, "x", invoke=invoke, purpose="test", role="payload", max_tokens=1))
+    assert len(attempts) == 3
+
+
+class _CutStream(httpx.AsyncByteStream):
+    async def __aiter__(self):
+        raise httpx.RemoteProtocolError("cut")
+        yield b""
+
+
+@pytest.mark.parametrize("body,max_retries,connection_error,sends", [
+    # 200 の応答形式の異常は合計回数で数え、接続失敗の回数には入れない。
+    ("malformed", 3, 0, 4), ("malformed", 0, 3, 1),
+    # 200 の後の接続切断は接続失敗として数える。
+    ("cut", 0, 3, 4), ("cut", 3, 0, 1),
+])
+def test_stream_failure_after_200_uses_the_matching_count(monkeypatch, body, max_retries, connection_error, sends):
+    from wscan.adaptive_payload import AdaptivePayloadEngine
+    sent = []
+    async def reply(self, request):
+        sent.append(request)
+        assert len(sent) <= 12, "retry did not terminate"
+        if body == "cut":
+            return httpx.Response(200, stream=_CutStream())
+        return httpx.Response(200, content=b"data: []\n\n")
+    async def sleep(_delay):
+        pass
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", reply)
+    monkeypatch.setattr(llm_client.asyncio, "sleep", sleep)
+    pg = generator(max_retries=max_retries, retry_limits={"connection_error": connection_error})
+    engine = AdaptivePayloadEngine(pg)
+    asyncio.run(llm_client.run_stream_attempts(
+        pg, engine, "public text", purpose="mutate_payload", role="adaptive", max_tokens=1,
+        invoke=lambda _dropped, _mct: engine._stream_openai("public text")))
+    assert len(sent) == sends

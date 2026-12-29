@@ -736,7 +736,8 @@ async def run_stream_attempts(
         failure = bad if bad is not None else getattr(owner, "_last_call_exception", None)
         configured = bool(getattr(call, "retry_limits", None))
         if (configured and bad is None and getattr(owner, "_last_call_error", False)
-                and getattr(getattr(bound, "response", None), "status_code", None) == 200):
+                and getattr(getattr(bound, "response", None), "status_code", None) == 200
+                and retry_kind(failure) != "connection_error"):
             failure = _RetryableResponseError("invalid_stream_response")
         failed = bad is not None or bool(getattr(owner, "_last_call_error", False)) or bool(getattr(owner, "_last_call_timeout", False))
         refused = bool(getattr(owner, "_last_call_refused", False))

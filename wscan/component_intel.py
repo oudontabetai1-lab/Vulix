@@ -65,30 +65,23 @@ async def test_connection(service: str, *, base_url: str, timeout: float = 3.0,
     timeout = min(timeout, 3.0)
     status = None
 
+    def inspect(response):
+        nonlocal status
+        status = response.status_code
+        if status == 200:
+            data = response.json()
+            if service == "eol" and (not isinstance(data, list) or not data or not all(isinstance(row, dict) and {"cycle", "eol"} <= row.keys() for row in data)):
+                raise ValueError("invalid_eol")
+            if service == "osv" and (not isinstance(data, dict) or (data != {} and not isinstance(data.get("vulns"), list))):
+                raise ValueError("invalid_osv")
+        return response
+
     class ProbeClient:
         async def get(self, *args, **kwargs):
-            nonlocal status
-            response = await client.get(*args, **kwargs, follow_redirects=False)
-            status = response.status_code
-            if status == 200:
-                data = response.json()
-                if service == "eol" and (not isinstance(data, list) or not data or not all(isinstance(row, dict) and {"cycle", "eol"} <= row.keys() for row in data)):
-                    raise ValueError("invalid_eol")
-                if service == "osv" and (not isinstance(data, dict) or (data != {} and not isinstance(data.get("vulns"), list))):
-                    raise ValueError("invalid_osv")
-            return response
+            return inspect(await client.get(*args, **kwargs, follow_redirects=False))
 
         async def post(self, *args, **kwargs):
-            nonlocal status
-            response = await client.post(*args, **kwargs, follow_redirects=False)
-            status = response.status_code
-            if status == 200:
-                data = response.json()
-                if service == "eol" and (not isinstance(data, list) or not data or not all(isinstance(row, dict) and {"cycle", "eol"} <= row.keys() for row in data)):
-                    raise ValueError("invalid_eol")
-                if service == "osv" and (not isinstance(data, dict) or (data != {} and not isinstance(data.get("vulns"), list))):
-                    raise ValueError("invalid_osv")
-            return response
+            return inspect(await client.post(*args, **kwargs, follow_redirects=False))
 
     if client is None:
         # 通常の component_intel と同じ環境 proxy / TLS を使う。転送先へのキー送信はしない。
