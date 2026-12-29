@@ -764,13 +764,11 @@ def save_checkpoint(output_dir: str | Path, state: CheckpointState, *, durable: 
     if "attempt_ledger" in data:
         data["attempt_ledger"] = redact_ledger_payloads(data["attempt_ledger"])
 
-    # execution / adapter_state には平文の機密値を残さない。
-    if isinstance(data.get("execution"), dict) or isinstance(data.get("adapter_state"), dict):
+    # adapter_state には平文の機密値を残さない。execution は作る時点で伏せてあり、掛け直すと
+    # pointer の digest とずれる。
+    if isinstance(data.get("adapter_state"), dict):
         from wscan.phase_runtime import sanitize_execution_metadata
-        if isinstance(data.get("execution"), dict):
-            data["execution"] = sanitize_execution_metadata(data["execution"])
-        if isinstance(data.get("adapter_state"), dict):
-            data["adapter_state"] = sanitize_execution_metadata(data["adapter_state"])
+        data["adapter_state"] = sanitize_execution_metadata(data["adapter_state"])
 
     # 候補列に含まれる機密値の永続化防止と、再開時の再試行・再生成の保証
     sanitized_snapshots = {}
@@ -825,7 +823,7 @@ def save_checkpoint(output_dir: str | Path, state: CheckpointState, *, durable: 
                 state.completed_units.discard("\x1f".join(legacy_adaptive_parts))
         data["completed_units"] = sorted(completed)
 
-    text = output_masks.mask(json.dumps(data, ensure_ascii=False))
+    text = output_masks.masked_json(data)
     if not durable:
         tmp.write_text(text, encoding="utf-8")
         tmp.replace(path)  # 同一ディレクトリ内 rename は原子的

@@ -333,6 +333,42 @@ def mask(text):
     return url_scope.apply_url_masks(text, current_rules())
 
 
+def _mask_tree(value):
+    if isinstance(value, dict):
+        return {mask(k): _mask_tree(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_mask_tree(v) for v in value]
+    return mask(value)
+
+
+def _authority_record(data) -> bool:
+    execution = data.get("execution") if isinstance(data, dict) else None
+    return isinstance(execution, dict) and not execution.get("recording_only")
+
+
+def masked_json(data: dict) -> str:
+    """checkpoint の書き出し。権限の記録を持たないものは従来どおり全文を置換する。"""
+    if not _authority_record(data):
+        return mask(json.dumps(data, ensure_ascii=False))
+    # execution は作る時点で伏せてある。全文置換は digest・ID・数値を壊すので、ほかの欄を文字列ごとに伏せる。
+    return json.dumps({k: v if k == "execution" else _mask_tree(v) for k, v in data.items()}, ensure_ascii=False)
+
+
+def _masked_file(path: Path, text: str) -> str:
+    """掃き出し用。権限の記録は構造値を壊さない。"""
+    if ".phase_lineages" in path.parts:  # head pointer は書く時点で欄ごとに伏せてある
+        return text
+    if path.name == "checkpoint.json":
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = None
+        if _authority_record(data):
+            masked = masked_json(data)
+            return text if json.loads(masked) == data else masked
+    return mask(text)
+
+
 def clip(text, limit: int):
     """伏せてから切る（*limit* が負なら末尾側）。切った後では規則が当たらないので、出力する文字列はこれで切る。"""
     masked = mask(text)
@@ -519,7 +555,7 @@ def _sweep(session: _Session) -> None:
         for path in targets:
             try:
                 text = path.read_bytes().decode("utf-8")
-                masked = mask(text)
+                masked = _masked_file(path, text)
                 if masked != text:
                     path.write_bytes(masked.encode("utf-8"))
             except UnicodeDecodeError:

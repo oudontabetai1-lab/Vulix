@@ -1060,6 +1060,10 @@ class LineageHeadFacts:
     candidate_auto_replay_work_ids: frozenset[str] = frozenset()
     head_history_provenance: HistoryProvenance = HistoryProvenance.CANONICAL
     existing_receipts: Mapping[str, Receipt] = field(default_factory=lambda: _EMPTY_MAPPING)
+    # 書き手の lock を実際に取れて、誰も持っていないと確かめたときだけ True。
+    writer_absent: bool = False
+    head_control_kind: ControlCommandKind | None = None
+    head_confirmation: ConfirmationRecord | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -2581,15 +2585,34 @@ def evaluate_source_eligibility(
         if latest_head_facts.latest_head_status is not None
         else ""
     )
-    if (
-        latest_head_facts.active_writer_conflict
-        or norm_status in _ACTIVE_STATUS_ALIASES
-        or norm_head_status in _ACTIVE_STATUS_ALIASES
-    ):
+    head_interrupted = norm_head_status in _ACTIVE_STATUS_ALIASES
+    active = head_interrupted or norm_status in _ACTIVE_STATUS_ALIASES
+    if latest_head_facts.active_writer_conflict or (active and not latest_head_facts.writer_absent):
         return Rejection(
             reason_code="lineage_active_conflict",
             message="cannot admit continuation while lineage has an active execution",
         )
+    if head_interrupted and latest_head_facts.head_control_kind == ControlCommandKind.CANCEL:
+        return Rejection(
+            reason_code="terminal_source_not_resumable",
+            message="an accepted cancel cannot be continued",
+        )
+    if norm_status in _ACTIVE_STATUS_ALIASES:  # 書き手のいない中断は、未完の終了として扱う
+        norm_status = "incomplete"
+    # 答えの出ていない確認は、続きでも確認を求める指定がなければ受けない（勝手に承認しない）。
+    conf = latest_head_facts.head_confirmation
+    if (conf is not None and conf.decision != ConfirmationDecision.APPROVED
+            and (head_interrupted or conf.decision == ConfirmationDecision.PENDING)):
+        spec = validated_intent.execution
+        if conf.from_phase == conf.to_phase:  # 計画確認は、区切りの指定では代用しない
+            asks_again = spec.plan_review_required
+        else:
+            asks_again = any(r.after == conf.from_phase and r.action != BoundaryAction.AUTO for r in spec.boundaries)
+        if not asks_again:
+            return Rejection(
+                reason_code="approval_required",
+                message="an unanswered confirmation cannot be dropped by the continuation",
+            )
 
     # 4. ソース可読性・スキーマ・アダプタ・系譜帰属の検証。
     if not evidence_facts.source_readable:
@@ -2712,6 +2735,12 @@ def evaluate_source_eligibility(
         if isinstance(budget_checked, Rejection):
             return budget_checked
         head_budget = budget_checked
+        # 中断した検査は、有限の上限の残りを言えなければ続けない（不明を 0 と数えない）。
+        if head_interrupted and any(
+                limit is not None and (head_budget.used.get(dim) is None
+                                       or (dim in head_budget.reserved and head_budget.reserved[dim] is None))
+                for dim, limit in head_budget.limits.items() if dim != "concurrency"):
+            return Rejection(reason_code="budget_unknown", message="remaining budget cannot be established")
         # concurrency は使い切る予算ではない。前の書き手の送信中の枠は引き継がない。
         spent = tuple(d for d in head_budget.exhausted_dimensions if d != "concurrency")
         if spent:

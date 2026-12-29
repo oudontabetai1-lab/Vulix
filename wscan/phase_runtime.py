@@ -213,12 +213,14 @@ def _atomic_write_json_0600(
     *,
     strict_dir_fsync: bool = False,
 ) -> None:
-    """Atomically write JSON with fsync, 0o600 permissions, and output masking."""
+    """Atomically write JSON with fsync and 0o600 permissions.
+
+    伏せるのは呼び出し側 (``sanitize_execution_metadata``)。全文置換は digest や ID を壊す。
+    """
     _ensure_not_symlink(path.parent)
     _ensure_not_symlink(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
-    masked = output_masks.mask(encoded)
     tmp_name = f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
     tmp_path = path.parent / tmp_name
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -227,7 +229,7 @@ def _atomic_write_json_0600(
     fd = os.open(tmp_path, flags, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(masked)
+            stream.write(encoded)
             stream.flush()
             os.fsync(stream.fileno())
         if os.name == "posix":
@@ -252,8 +254,33 @@ def _atomic_write_json_0600(
         raise
 
 
-def sanitize_execution_metadata(value: Any, *, _key: str = "") -> Any:
-    """Strip sensitive keys and redact secret values from persisted phase metadata."""
+# execution と head pointer の、システムが作る欄。部分一致で伏せると digest や ID の照合がずれ、
+# 検査が止まって再開もできなくなる。任意の dict (adapter_state) には当てない。
+_STRUCTURAL_KEYS = frozenset("""
+    scan_id run_id lineage_id destination_scan_id destination_run_id recording_source_scan_id
+    command_id request_fingerprint digest prior_digest checkpoint_relpath updated_at_utc
+    visit_id phase_visit_id from_visit_id to_visit_id transition_id confirmation_id artifact_id
+    entered_snapshot exited_snapshot boundary_decision_ref evidence_cursor
+    artifact_refs consumed_artifact_refs produced_artifact_refs
+    policy_revision scope_revision budget_revision auth_context_id
+    phase start_phase end_phase from_phase to_phase after action boundary_action boundary depth requested_depth
+    status state outcome kind decision actor adapter validity frontier fulfillment full_fulfillment
+    history_provenance phase_history_provenance exhausted_dimensions
+""".split())
+# work の ID は対象由来の文字列を含み得るので、生成した部分だけを残す。
+_WORK_ID_KEYS = frozenset("""
+    logical_id pending_work_ref_ids permitted_work_refs current_work_refs next_work_refs gap_refs
+    dependency_refs attempt_refs
+""".split())
+_GENERATED_WORK_ID = re.compile(r"(?:(?:wire|act|cdp)-|seed:security_headers:direct_get:)[0-9a-f]{16}")
+_WORK_ID_TAIL = re.compile(r":[0-9a-f]{10,64}\Z")
+
+
+def sanitize_execution_metadata(value: Any, *, record: bool = False, _key: str = "") -> Any:
+    """Strip sensitive keys and redact secret values from persisted phase metadata.
+
+    ``record`` は execution・head pointer の形が決まった dict 用で、構造値をそのまま残す。
+    """
     if isinstance(value, Mapping):
         cleaned: dict[str, Any] = {}
         for k, v in value.items():
@@ -261,11 +288,19 @@ def sanitize_execution_metadata(value: Any, *, _key: str = "") -> Any:
             low = ks.strip().lower()
             if low in _SENSITIVE_META_KEYS:
                 continue
-            cleaned[ks] = sanitize_execution_metadata(v, _key=low)
+            cleaned[ks] = sanitize_execution_metadata(v, record=record, _key=low)
         return cleaned
     if isinstance(value, (list, tuple)):
-        return [sanitize_execution_metadata(item, _key=_key) for item in value]
+        return [sanitize_execution_metadata(item, record=record, _key=_key) for item in value]
     if isinstance(value, str):
+        if record and _key in _STRUCTURAL_KEYS:
+            return value
+        if record and _key in _WORK_ID_KEYS:
+            if _GENERATED_WORK_ID.fullmatch(value):
+                return value
+            tail = _WORK_ID_TAIL.search(value)
+            cut = tail.start() if tail else len(value)
+            return sanitize_execution_metadata(value[:cut]) + value[cut:]
         masked = output_masks.mask(value)
         return url_scope.redact_secret_values(masked)
     return value
@@ -821,7 +856,7 @@ def execution_state_to_dict(state: pc.ExecutionState) -> dict[str, Any]:
             for cid, rec in sorted(state.receipts.items(), key=lambda kv: str(kv[0]))
         },
     }
-    return sanitize_execution_metadata(raw)
+    return sanitize_execution_metadata(raw, record=True)
 
 
 def _recording_state_to_dict(state: pc.ExecutionState) -> dict[str, Any]:
@@ -1157,7 +1192,7 @@ def _build_head_pointer_payload(
         "updated_at_utc": _utc_now_iso(),
         "receipt_index": merged_receipts,
     }
-    return sanitize_execution_metadata(payload)
+    return sanitize_execution_metadata(payload, record=True)
 
 
 def _load_checkpoint_execution(scan_dir: Path) -> tuple[cp.CheckpointState | None, pc.ExecutionState | None, dict[str, Any] | None, str | None]:
@@ -1185,6 +1220,7 @@ def _load_checkpoint_execution(scan_dir: Path) -> tuple[cp.CheckpointState | Non
         exec_state = execution_state_from_dict(raw_exec)
     except PhaseStorageError as exc:
         return cstate, None, None, f"execution_invalid:{exc}"
+    cstate.updated_at = raw.get("updated_at")  # 欠落を現在時刻で埋めると、空いた時間が 0 になる
     return cstate, exec_state, raw_exec, None
 
 
@@ -1342,6 +1378,10 @@ def reconcile_lineage_head(output_base: str | Path, lineage_id: str) -> Reconcil
             )
         # Crash recovery case 1: same scan/run committed a higher revision before pointer updated.
         same_run_advanced = cur_state.revision > ptr_rev
+        # 送信意図や予約の保存は revision を上げない。直前の保存が pointer の指す内容なら、続きの 1 保存。
+        same_run_advanced = same_run_advanced or (
+            cur_state.revision == ptr_rev and actual_digest != ptr_digest
+            and isinstance(ptr_digest, str) and cur_raw.get("prior_digest") == ptr_digest)
         if not same_run_advanced:
             if cur_state.revision != ptr_rev or actual_digest != ptr_digest:
                 return ReconciledLineageHead(
@@ -1493,7 +1533,7 @@ def write_legacy_agent_state_pointer(
         "lineage_id": identity.lineage_id,
         "revision": int(revision),
         "note": "Canonical state is stored in checkpoint.json under execution and adapter_state.agent.",
-    })
+    }, record=True)
     _atomic_write_json_0600(path, marker)
     return path
 
@@ -1666,6 +1706,28 @@ def _compute_initial_coverage(
     if isinstance(cov, pc.Rejection):
         raise PhaseStorageError(f"failed to compute coverage view: {cov.reason_code}")
     return cov
+
+
+def _charge_interrupted_time(budget: pc.BudgetSnapshot, saved_at: Any) -> pc.BudgetSnapshot:
+    """最後の保存から今までは稼働していたか分からない。時間に上限があれば全部使った側に数える。"""
+    if budget.limits.get("active_seconds") is None:
+        return budget
+    used, spent = dict(budget.used), budget.used.get("active_seconds")
+    gap = time.time() - saved_at if isinstance(saved_at, (int, float)) else math.nan
+    used["active_seconds"] = spent + gap if spent is not None and math.isfinite(gap) and gap >= 0 else None
+    return PhaseRunOwner._with_exhausted(budget, used, dict(budget.reserved))
+
+
+def _same_writer_lock(base: Path, lineage_id: str, head_cp: cp.CheckpointState | None) -> bool:
+    """head を書いた owner が持っていた lock と同じ file か。差し替え・コピーは生存を確かめられないので断る。"""
+    recorded = ((head_cp.execution if head_cp else None) or {}).get("writer_lock_ino")
+    if type(recorded) is not int or recorded <= 0:  # 無い・型違い・inode の使えない環境
+        return False
+    try:
+        current = os.lstat(_lineage_writer_lock_path(base, lineage_id))
+    except FileNotFoundError:
+        return False
+    return stat.S_ISREG(current.st_mode) and current.st_ino == recorded
 
 
 def _work_ids_by_state(state: pc.ExecutionState) -> tuple[frozenset[str], frozenset[str]]:
@@ -1916,6 +1978,10 @@ class PhaseRunOwner:
 
         prev_exec = self.checkpoint_state.execution
         prev_adapter = self.checkpoint_state.adapter_state
+        if prev_exec:  # pointer が 1 保存ぶん遅れて落ちたことを、復旧側が見分けるための鎖
+            state_dict["prior_digest"] = _compute_state_digest(prev_exec)
+        if self._writer_lease is not None and self._writer_lease._fd is not None:
+            state_dict["writer_lock_ino"] = os.fstat(self._writer_lease._fd).st_ino
         self.checkpoint_state.execution = state_dict
         self.checkpoint_state.adapter_state = clean_adapter
         self.checkpoint_state.updated_at = time.time()
@@ -2221,6 +2287,7 @@ class PhaseRunOwner:
         candidate_estimated_cost: Mapping[str, int | float] | None = None,
         candidate_auto_replay_work_ids: Iterable[str] = (),
         active_writer_conflict_override: bool | None = None,
+        allow_interrupted: bool = True,
     ) -> tuple[
         pc.SourceEligibilityResult | pc.Rejection,
         ReconciledLineageHead | None,
@@ -2265,11 +2332,17 @@ class PhaseRunOwner:
             )
 
         reconciled = reconcile_lineage_head(base, lineage_id)
-        active_conflict = (
-            bool(active_writer_conflict_override)
-            if active_writer_conflict_override is not None
-            else _ActiveWriterLease.is_locked_elsewhere(base, lineage_id)
-        )
+        # 書き手の不在は、開始時に作られた lock を実際に取れたときだけ言える。調べられなければ断る側。
+        writer_absent = False
+        if active_writer_conflict_override is not None:
+            active_conflict = bool(active_writer_conflict_override)
+        else:
+            try:
+                active_conflict = _ActiveWriterLease.is_locked_elsewhere(base, lineage_id)
+                writer_absent = (allow_interrupted and not active_conflict
+                                 and _same_writer_lock(base, lineage_id, reconciled.head_checkpoint))
+            except (OSError, PhaseStorageError):
+                active_conflict = True
         src_completed, src_sent_unknown = _work_ids_by_state(src_exec)
         compatible = src_cp.is_compatible_with(target_url, list(checks))
 
@@ -2303,6 +2376,11 @@ class PhaseRunOwner:
             if head_state is not None
             else (frozenset(), frozenset())
         )
+        head_budget = head_state.budget_ref if head_state is not None else None
+        # 時間を数える状態のまま書き手が消えたときだけ、保存後の分を足す。
+        if writer_absent and head_state is not None and head_state.status in (pc.Status.RUNNING, pc.Status.STOPPING):
+            head_budget = _charge_interrupted_time(head_budget, reconciled.head_checkpoint.updated_at)
+        intent = head_state.control_intent if head_state is not None else None
         latest_head_facts = pc.LineageHeadFacts(
             lineage_id=lineage_id,
             reconciled=reconciled.reconciled,
@@ -2313,7 +2391,10 @@ class PhaseRunOwner:
             conflicting_heads=reconciled.conflicting_heads,
             active_writer_conflict=active_conflict,
             ancestor_chain=reconciled.ancestor_chain,
-            head_budget=head_state.budget_ref if head_state is not None else None,
+            head_budget=head_budget,
+            writer_absent=writer_absent,
+            head_control_kind=intent.kind if intent is not None else None,
+            head_confirmation=head_state.pending_confirmation if head_state is not None else None,
             candidate_estimated_cost=MappingProxyType(dict(candidate_estimated_cost or {})),
             head_completed_work_ids=head_completed,
             head_sent_or_unknown_work_ids=head_sent_unknown,
@@ -2502,6 +2583,7 @@ class PhaseRunOwner:
                 candidate_estimated_cost=candidate_estimated_cost,
                 candidate_auto_replay_work_ids=candidate_auto_replay_work_ids,
                 active_writer_conflict_override=active_writer_conflict_override,
+                allow_interrupted=acquire_writer_lease,  # lease を取らない続きは中断を引き取れない
             )
             if isinstance(elig, pc.Rejection):
                 return None, elig
@@ -3926,6 +4008,7 @@ class PhaseRunOwner:
         if self.recording_only or not policy_revision:
             return
         with self._dispatch_lock, _lineage_commit_lock(self.output_base, self.lineage_id):
+            self._require_head()  # 古い epoch の owner が head を巻き戻さない
             st = self.execution_state
             if not st.artifact_refs or any(a.policy_revision != "policy-v1" for a in st.artifact_refs):
                 return
@@ -4130,7 +4213,7 @@ class PhaseRunOwner:
             "phase_history_provenance": st.phase_history_provenance.value,
             "visit_count": len(st.phase_visits),
             "transition_count": len(st.phase_transitions),
-        })
+        }, record=True)
 
     def disable_recording(self, reason_code: str) -> None:
         """欠落した履歴は復旧しない。以後の旧 checkpoint 保存へ未対応を渡す。"""

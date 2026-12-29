@@ -319,6 +319,8 @@ def phase_source_ingress_check(
             "scope_changed",
             "policy_changed",
             "budget_exhausted",
+            "budget_unknown",
+            "approval_required",
             "unknown_outcome_blocks_auto_replay",
         } else 400
         return None, (status_code, elig.reason_code, elig.message)

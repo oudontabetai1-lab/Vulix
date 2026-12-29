@@ -140,7 +140,7 @@ def receipt_view(receipt):
             "identity": _identity_view(receipt.identity) if receipt.identity else None,
             "admitted_revision": receipt.admitted_revision,
             "applied_revision": receipt.applied_revision, "state": receipt.state.value,
-            "reason_code": receipt.reason_code}
+            "reason_code": runtime.sanitize_execution_metadata(receipt.reason_code)}
 
 
 def receipts(state):
