@@ -184,6 +184,9 @@ full 版は headless shell と違い、次の 2 つを応答にせず遷移の�
 `phase_gate._UNCONTROLLED` が開始前に断る。
 process が落ちた検査は、commit lock の内側で writer lock を実際に取れたときだけ最新 head から続ける（`writer_absent`）。
 保存は snapshot → pointer の順で、間で落ちた 1 保存の遅れは `prior_digest` の一致でだけ追い付かせる。
+lock は head を書いた owner と同じ file（保存ごとに inode を記録）でなければ断る（出力先のコピー・復元後は続けられない）。
+権限の記録と head pointer のシステム生成の欄（ID・digest・列挙値）は伏せず、全文置換も当てない
+（`phase_runtime._STRUCTURAL_KEYS`。execution に欄を足すときはここを確かめる）。
 
 一時停止は中止ではない（`AbortScan` を投げず fence で待つ）。要求は保留せず**送る前に断り**（`PhaseInterrupted`）、
 再開後にやり直す。保留すると page の timeout や空の画面を陰性と読み、応答時間の判定に停止時間が混ざる。

@@ -4,24 +4,32 @@
 """
 from __future__ import annotations
 
+import contextlib
+from dataclasses import replace
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
+import time
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
-from wscan import checkpoint as cp, phase_contract as pc, phase_depth, phase_gate, phase_runtime as runtime
+from wscan import checkpoint as cp, output_masks, phase_api, phase_contract as pc, phase_depth, phase_gate
+from wscan import phase_runtime as runtime, url_scope
 from wscan.engine import ScanEngine
 from wscan.phase_runtime import PhaseFenceBlocked, PhaseRunOwner
 from tests.test_phase_controls_depth import _finite_bounds, _owner, _spec
 
 ROOT = Path(__file__).resolve().parents[1]
 MOCK_URL = "http://127.0.0.1:9000/app"  # 送信は transport の差し替えで受ける（どこにも接続しない）
+SECRET = "hunter22zz"  # 対象や利用者由来の文字列に混ざる秘密
+SECRET_URL = f"{MOCK_URL}/{SECRET}"
 
 
 def _record_sends(hits: Path):
@@ -108,9 +116,44 @@ def _digests(directory: Path) -> dict[str, str]:
             for p in sorted(directory.rglob("*")) if p.is_file()}
 
 
+@contextlib.contextmanager
+def _registered(enabled: bool = True):
+    """短い数字・hex・列挙値と同じ資格情報を、実行と同じ 2 つの伏せ口に登録する。"""
+    values = ("cafe", "1234", "2024", "full", "auto", "running", "prepare",
+              str(int(time.time()))[:4], SECRET) if enabled else ()
+    with url_scope.secret_scope(), output_masks.values_scope(values):
+        url_scope.register_secret_values([("password", value) for value in values])
+        yield
+
+
+def _send(owner, times: int = 1) -> None:
+    for _ in range(times):  # 1 回で保存 3 回
+        ticket = owner.reserve_send(MOCK_URL)
+        owner.dispatch_send(ticket)
+        owner.settle_send(ticket)
+
+
+def _many_saves(base: Path, registered: bool) -> None:
+    with _registered(registered):
+        owner = _owner(base, depth=pc.Depth.FULL, url=SECRET_URL)
+        for _ in range(5):  # 直前の digest の一部を秘密にする: 次の保存の prior_digest に必ず現れる
+            _send(owner)
+            head = json.loads(next((base / ".phase_lineages").glob("*.head.json")).read_text())
+            if registered:
+                url_scope.register_secret_values([("password", head["digest"][8:12])])
+        _send(owner, 95)
+        assert owner.evaluate_transport_fence(
+            logical_id=f"browser:fill:{SECRET}:0123456789", strategy_id=f"browser:{SECRET}").allowed
+        owner._close_admission(f"stopped at {SECRET}")
+        owner._commit_counts()
+        _die()
+
+
 def _child(mode: str, base: Path, url: str) -> None:
     if url == MOCK_URL:
         _record_sends(base / "hits")
+    if mode.startswith("secrets:"):
+        _many_saves(base, mode == "secrets:registered")
     if mode == "resume":  # 同時に再開する 2 process の片方
         print("ready", flush=True)
         sys.stdin.readline()
@@ -279,6 +322,63 @@ def test_a_live_writer_in_another_process_keeps_the_run(tmp_path):
         child.communicate(timeout=30)
 
 
+@pytest.mark.parametrize("tamper", ["replaced_lock", "copied_output"])
+def test_a_swapped_lock_file_does_not_hide_a_live_writer(tmp_path, tamper):
+    base = tmp_path / "out"
+    base.mkdir()
+    child = _spawn("live", base, MOCK_URL, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        assert child.stdout.readline().strip() == "ready"
+        if tamper == "replaced_lock":
+            fresh = base / "fresh"
+            fresh.touch()
+            os.replace(fresh, next((base / ".phase_lineages").glob("*.writer.lock")))
+        else:
+            shutil.copytree(base, tmp_path / "copy")
+            base = tmp_path / "copy"
+        assert _refused(base) == "lineage_active_conflict"
+    finally:
+        child.communicate(timeout=30)
+
+
+def test_the_recorded_writer_lock_must_be_the_present_file(tmp_path):
+    owner = _owner(tmp_path, depth=pc.Depth.FULL)
+    owner.close()
+    lock = next((tmp_path / ".phase_lineages").glob("*.writer.lock"))
+    ino = lock.stat().st_ino
+    for recorded, same in ((ino, True), (None, False), (str(ino), False), (0, False), (True, False), (ino + 1, False)):
+        head = SimpleNamespace(execution={} if recorded is None else {"writer_lock_ino": recorded})
+        assert runtime._same_writer_lock(tmp_path, owner.lineage_id, head) is same, recorded
+    lock.unlink()
+    assert not runtime._same_writer_lock(
+        tmp_path, owner.lineage_id, SimpleNamespace(execution={"writer_lock_ino": ino}))
+
+
+@pytest.mark.parametrize("registered", [True, False])
+def test_registered_secrets_do_not_break_saving_or_resume(tmp_path, registered):
+    _crash("secrets:registered" if registered else "secrets:plain", tmp_path)
+    with _registered(registered):
+        owner, result = _continue(tmp_path, _resume_intent(_stored(tmp_path / "scan")))
+        assert owner is not None, result
+        output_masks.add_output_dir(tmp_path / "next")  # 範囲を抜けるときの掃き出しも通す
+        owner.fact_provider = lambda *_: dict.fromkeys(runtime.SEND_FACTS, True)
+        _send(owner, 5)
+        owner._close_admission(f"stopped at {SECRET}")
+        owner._commit_counts()
+        projection = owner.read_only_projection()
+        receipt = next(iter(owner.execution_state.receipts.values()))
+        view = phase_api.receipt_view(replace(receipt, reason_code=f"refused at {SECRET}"))
+        assert (SECRET in view["reason_code"]) is (not registered)
+        assert view["command_id"] == receipt.command_id
+        shown = json.dumps([projection, view])
+        owner.close()
+    assert projection["identity"]["lineage_id"] == owner.lineage_id
+    assert runtime.reconcile_lineage_head(tmp_path, owner.lineage_id).reconciled
+    stored = "".join(p.read_text() for p in tmp_path.rglob("*.json"))
+    # 対照: 登録しなければ同じ経路に平文で現れる
+    assert (SECRET in stored) is (SECRET in shown) is (not registered)
+
+
 def test_only_one_of_two_simultaneous_resumes_succeeds(tmp_path):
     _crash("sent", tmp_path)
     children = [_spawn("resume", tmp_path, MOCK_URL, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -334,12 +434,31 @@ def test_an_unanswered_confirmation_is_not_approved_by_resume(tmp_path):
     owner.close()
 
 
-@pytest.mark.parametrize(("shift", "reason"), [(-10_000, "budget_exhausted"), (10_000, "budget_unknown")])
+def test_an_unanswered_plan_review_is_not_replaced_by_a_boundary_confirmation(tmp_path, monkeypatch):
+    _crash("waiting", tmp_path)
+    real = pc.evaluate_source_eligibility
+
+    def as_plan_review(intent, evidence, head):  # 残った確認が計画確認 (from == to) だった場合
+        conf = replace(head.head_confirmation, to_phase=head.head_confirmation.from_phase)
+        return real(intent, evidence, replace(head, head_confirmation=conf))
+
+    monkeypatch.setattr(pc, "evaluate_source_eligibility", as_plan_review)
+    asks_at_the_boundary = _spec(pc.Depth.QUICK, discover_action=pc.BoundaryAction.CONFIRM)
+    assert _refused(tmp_path, spec=asks_at_the_boundary) == "approval_required"
+
+
+@pytest.mark.parametrize(("shift", "reason"), [(-10_000, "budget_exhausted"), (10_000, "budget_unknown"),
+                                               ("missing", "budget_unknown"), ("text", "budget_unknown")])
 def test_unrecorded_active_time_counts_as_spent(tmp_path, shift, reason):
     _crash("settled", tmp_path)
     path = cp.checkpoint_path(tmp_path / "scan")
     saved = json.loads(path.read_text())
-    saved["updated_at"] += shift  # 上限 120 秒より長く空いた / 時計が戻った
+    if shift == "missing":
+        del saved["updated_at"]  # 読み込みの既定値(現在時刻)で、空いた時間を 0 にしない
+    elif shift == "text":
+        saved["updated_at"] = "now"
+    else:
+        saved["updated_at"] += shift  # 上限 120 秒より長く空いた / 時計が戻った
     path.write_text(json.dumps(saved))
     assert _refused(tmp_path) == reason
 

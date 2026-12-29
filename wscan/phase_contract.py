@@ -2604,8 +2604,11 @@ def evaluate_source_eligibility(
     if (conf is not None and conf.decision != ConfirmationDecision.APPROVED
             and (head_interrupted or conf.decision == ConfirmationDecision.PENDING)):
         spec = validated_intent.execution
-        asks_again = any(r.after == conf.from_phase and r.action != BoundaryAction.AUTO for r in spec.boundaries)
-        if not (asks_again or (conf.from_phase == conf.to_phase and spec.plan_review_required)):
+        if conf.from_phase == conf.to_phase:  # 計画確認は、区切りの指定では代用しない
+            asks_again = spec.plan_review_required
+        else:
+            asks_again = any(r.after == conf.from_phase and r.action != BoundaryAction.AUTO for r in spec.boundaries)
+        if not asks_again:
             return Rejection(
                 reason_code="approval_required",
                 message="an unanswered confirmation cannot be dropped by the continuation",
