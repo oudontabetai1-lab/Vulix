@@ -2648,13 +2648,17 @@ def evaluate_source_eligibility(
         if isinstance(budget_checked, Rejection):
             return budget_checked
         head_budget = budget_checked
-        if head_budget.exhausted_dimensions:
+        # concurrency は使い切る予算ではない。前の書き手の送信中の枠は引き継がない。
+        spent = tuple(d for d in head_budget.exhausted_dimensions if d != "concurrency")
+        if spent:
             return Rejection(
                 reason_code="budget_exhausted",
                 message="latest lineage head budget is exhausted",
-                details={"exhausted_dimensions": head_budget.exhausted_dimensions},
+                details={"exhausted_dimensions": spent},
             )
         for dim in BUDGET_DIMENSIONS:
+            if dim == "concurrency":
+                continue
             rem = head_budget.remaining_for(dim)
             if rem is not None and rem <= 0:
                 return Rejection(

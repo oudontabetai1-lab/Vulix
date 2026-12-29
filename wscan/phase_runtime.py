@@ -2466,6 +2466,9 @@ class PhaseRunOwner:
         if self.fact_provider is not None and not self.recording_only:
             raw = self.fact_provider("", "", "")  # 空の URL は検査対象そのもの
             block = self._budget_block()
+            if block == "concurrency_limit_reached":
+                # 同時実行の枠は使い切る予算ではない。境界や command は進め、枠は送信ごとに確かめる。
+                block = None
             return self._guard_facts(
                 {key: bool(raw.get(key)) for key in SEND_FACTS},
                 budget_available=block is None, revisit_budget_available=block is None,

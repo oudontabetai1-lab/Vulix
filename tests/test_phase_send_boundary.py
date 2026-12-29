@@ -1398,7 +1398,7 @@ def test_goto_sends_redirect_documents_and_drops_late_response_only_after_failur
         cdp.emit("Fetch.requestPaused", {**_paused("moved"), "resourceType": "Document", "responseStatusCode": 200})
         await _flush_events()
         assert calls[-1] == ("Fetch.failRequest" if fails else "Fetch.continueResponse", "moved")
-        assert engine.wave_errors == []
+        assert engine.wave_errors == (["phase_navigation_failed"] if fails else [])
 
     try:
         asyncio.run(exercise())
@@ -1653,3 +1653,30 @@ def test_r10_directory_fsync_failure_is_strict_only_for_authority_head(tmp_path,
         owner.reserve_send(URL)
     assert owner.fence_active()
     owner.close()
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_full_concurrency_does_not_stop_a_phase_boundary(tmp_path, limit):
+    owner = _owner(tmp_path, budget_limits={"concurrency": limit})
+    for _ in range(limit):
+        owner.dispatch_send(owner.reserve_send(URL))  # 応答待ちで枠が埋まる
+    owner.advance_phase(pc.Phase.EXPLORE)
+    state = owner.execution_state
+    assert (state.phase, state.admission_closed, state.reason_code) == (pc.Phase.EXPLORE, False, None)
+    with pytest.raises(PhaseFenceBlocked, match="concurrency_limit_reached"):
+        owner.reserve_send(URL)  # 枠そのものは送信ごとに守る
+
+
+def test_slots_left_in_flight_do_not_block_a_continuation(tmp_path):
+    owner = _owner(tmp_path, budget_limits={"concurrency": 1})
+    owner.dispatch_send(owner.reserve_send(URL))
+    _cancel(owner)
+    owner.finish_execution("aborted")
+    source = pc.SourceRef(owner.identity.scan_id, owner.identity.run_id, owner.revision,
+                          owner.execution_state.phase_visit_id)
+    owner.close()
+    resumed, receipt = PhaseRunOwner.open_continuation(
+        output_base=tmp_path, source_dir=tmp_path / "scan", new_scan_dir=tmp_path / "next",
+        target_url=URL, checks=["xss"], intent=_intent(pc.StartIntentKind.CHECKPOINT_RESUME, source))
+    assert resumed is not None, receipt
+    resumed.close()

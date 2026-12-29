@@ -292,6 +292,13 @@ _HARDEN_SCRIPT = """(() => {
 })();"""
 
 
+def prepare_launch(engine: Any, manager: Any) -> None:
+    """browser の起動前に呼ぶ。権限付きの検査だけが起動引数を足す。"""
+    if engine_owner(engine) is not None:
+        # 別 process の iframe の遷移は Fetch に出ず送られないので、site ごとに process を分けない。
+        manager.extra_launch_args = ("--disable-site-isolation-trials",)
+
+
 async def guard_browser(engine: Any, manager: Any) -> None:
     """browser 全体の要求（navigation・redirect・iframe・popup）を CDP Fetch で止めて判定する。
 
@@ -302,6 +309,14 @@ async def guard_browser(engine: Any, manager: Any) -> None:
         return
     browser = manager._browser
     cdp = await browser.new_browser_cdp_session()
+    # 別 process の iframe の遷移が Fetch に出ず送られないので、この指定の browser では始めない。
+    # Browser.getBrowserCommandLine は --enable-automation が無い版で失敗する。
+    if "--site-per-process" in ((await cdp.send("SystemInfo.getInfo")) or {}).get("commandLine", ""):
+        raise PhaseUnsupported(["site_per_process_unsupported"])
+    # 画面を移れなかった URL。残っていれば検査の終端は incomplete（engine._terminal_status）。
+    failed_gotos = getattr(engine, "_phase_failed_gotos", None)
+    if failed_gotos is None:
+        failed_gotos = engine._phase_failed_gotos = set()
 
     pending: dict[str, Any] = {}
     network_requests: dict[str, str] = {}
@@ -354,10 +369,16 @@ async def guard_browser(engine: Any, manager: Any) -> None:
             async with lock:
                 nav = {"page": page, "cancelled": False, "ambiguous": False, "networks": set()}
                 active_gotos[page] = nav
+                url = args[0] if args else kwargs.get("url")
                 try:
-                    return await goto(*args, **kwargs)
+                    response = await goto(*args, **kwargs)
+                    failed_gotos.discard(url)
+                    return response
                 except BaseException:
                     nav["cancelled"] = True
+                    failed_gotos.add(url)
+                    if hasattr(engine, "wave_errors"):
+                        engine.wave_errors.append("phase_navigation_failed")
 
                     async def cancel_waiting() -> None:
                         for rid, (task, token) in list(waiting.items()):
@@ -589,10 +610,13 @@ async def guard_browser(engine: Any, manager: Any) -> None:
     })
     # route.fetch は CDP Fetch を通らないので、呼ぶ側がこの owner で判定する。
     browser._vulix_phase_owner = owner
+    # route の予備経路が、失敗を返した goto の応答を捨てるために使う。
+    browser._vulix_active_goto = lambda frame: active_gotos.get(frame.page) if frame == frame.page.main_frame else None
 
 
 async def init_guarded_browser(engine: Any, manager: Any) -> None:
     """検査の途中で別に起動する browser も、起動直後に判定を張る。"""
+    prepare_launch(engine, manager)
     await manager.init()
     await guard_browser(engine, manager)
 

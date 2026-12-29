@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 import threading
 import time
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -682,14 +683,14 @@ def _guarded(tmp_path, url, limits=None):
     return owner
 
 
-def _in_guarded_page(owner, body, *, args=()):
+def _in_guarded_page(owner, body, *, args=(), channel=None):
     """権限付きの判定を張った実 Chromium の page で ``body(browser, context, page)`` を実行する。"""
     from types import SimpleNamespace
     from playwright.async_api import async_playwright
 
     async def exercise():
         async with async_playwright() as pw:
-            browser = await pw.chromium.launch(headless=True, args=list(args))
+            browser = await pw.chromium.launch(headless=True, channel=channel, args=list(args))
             try:
                 context = await browser.new_context()
                 page = await context.new_page()
@@ -758,6 +759,7 @@ def test_destroyed_target_returns_slots_only_when_the_frame_is_gone(target, tmp_
 
     async def body(browser, context, page):
         await page.goto(target.url + "plain")
+        cdp = await browser.new_browser_cdp_session()
         if shape == "popup_close":
             await page.evaluate("window.w = window.open('/hang'); void 0")
         else:
@@ -765,6 +767,9 @@ def test_destroyed_target_returns_slots_only_when_the_frame_is_gone(target, tmp_
                 const f = document.createElement('iframe'); f.id = 'f'; f.onload = done; f.src = u;
                 document.body.append(f); })""", other + "frame-plain")
             frame = page.frames[1]
+            # target が消える経路を通すので、実際に別 process になっていることを確かめる。
+            targets = (await cdp.send("Target.getTargets"))["targetInfos"]
+            assert any(t["type"] == "iframe" for t in targets)
             if shape == "iframe_removed":
                 await frame.evaluate("void fetch('/hang').catch(() => {})")
             elif shape == "iframe_back_with_keepalive":
@@ -789,7 +794,8 @@ def test_destroyed_target_returns_slots_only_when_the_frame_is_gone(target, tmp_
         assert owner.in_flight_count == 0
 
     try:
-        _in_guarded_page(owner, body, args=["--site-per-process"])
+        # headless shell は site を分けないので、別 process の iframe は full の Chromium で作る。
+        _in_guarded_page(owner, body, channel="chromium")
     finally:
         release.set()
 
@@ -1019,3 +1025,77 @@ def test_g2_header_route_fetch_with_concurrency_one_loads_and_counts_once(target
     assert used["target_requests"] == len(dispatched)
     # 画面の移動で取り消された redirect は、CDP 続行失敗でも送信試行の使用数に残す。
     assert Counter(dispatched.values()) == Counter(target.hits) + Counter(failed_handoffs.values())
+
+
+@pytest.mark.parametrize("unfinished", [True, False])
+def test_a_navigation_that_never_completes_ends_as_incomplete(target, tmp_path, unfinished):
+    target.bodies = {"/": b'<title>t</title><a href="/slow">slow</a>'}
+    target.delay = {"/slow": 4 if unfinished else 0}
+    owner, engine, _ = run_scan(target, tmp_path, checks=["security_headers"],
+                                engine_kwargs={"depth": 2, "timeout": 1, "navigation_retries": 0})
+    assert "/slow" in target.hits
+    assert engine._terminal_status() == ("incomplete" if unfinished else "done"), engine.wave_errors
+    assert owner.execution_state.status == pc.Status.PARTIAL
+    assert (owner.execution_state.reason_code == "driver_incomplete") is unfinished
+
+
+def test_route_fallback_drops_the_late_response_of_a_failed_goto(target, tmp_path):
+    from types import SimpleNamespace
+
+    target.bodies = {"/slow": b"<script>location.href='/after-late'</script>"}
+    target.delay = {"/slow": 1.5}
+
+    async def body(browser, context, page):
+        manager = SimpleNamespace(_browser=browser, extra_headers={"X-Fixture": "1"},
+                                  header_scope_origins={target.url.rstrip("/")}, _runtime_scope_check=None)
+        await context.route("**/*", lambda r: BrowserManager._auth_header_route(manager, r, r.request))
+        with pytest.raises(Exception, match="Timeout"):
+            await page.goto(target.url + "slow", timeout=500)
+        await asyncio.sleep(2)
+        assert target.hits == ["/slow"]
+        await page.goto(target.url + "next", timeout=3000)  # 次の遷移は通る
+        assert target.hits == ["/slow", "/next"]
+
+    _in_guarded_page(_guarded(tmp_path, target.url), body)
+
+
+def test_site_per_process_is_refused_before_anything_is_sent(target, tmp_path, monkeypatch):
+    from playwright.async_api import BrowserType
+
+    launch, asked = BrowserType.launch, []
+
+    async def isolated(self, *args, **kwargs):
+        asked.extend(kwargs.get("args", ()))
+        kwargs["args"] = [*kwargs.get("args", ()), "--site-per-process"]
+        return await launch(self, *args, **kwargs)
+
+    monkeypatch.setattr(BrowserType, "launch", isolated)
+    with pytest.raises(phase_gate.PhaseUnsupported, match="site_per_process_unsupported"):
+        run_scan(target, tmp_path, checks=["security_headers"])
+    assert target.hits == []
+    # 権限付きの検査の起動には、site を分けない引数が付いている。
+    assert "--disable-site-isolation-trials" in asked
+
+
+@pytest.mark.parametrize("how", ["parent_src", "self_location"])
+def test_a_cross_site_iframe_navigation_is_sent_in_the_full_browser(target, tmp_path, how):
+    owner, manager = _guarded(tmp_path, target.url), SimpleNamespace()
+    phase_gate.prepare_launch(SimpleNamespace(phase_owner=owner), manager)
+    other = target.url.replace("127.0.0.1", "localhost")
+
+    async def body(browser, context, page):
+        await page.goto(target.url + "plain")
+        await page.evaluate("""u => new Promise(done => {
+            const f = document.createElement('iframe'); f.id = 'f'; f.onload = done; f.src = u;
+            document.body.append(f); })""", other + "frame-plain")
+        if how == "parent_src":
+            await page.evaluate("u => { document.getElementById('f').src = u }", other + "moved")
+        else:
+            await page.frames[1].evaluate("u => { location = u }", other + "moved")
+        for _ in range(200):
+            if "/moved" in target.hits:
+                break
+            await asyncio.sleep(.01)
+        assert "/moved" in target.hits
+
+    _in_guarded_page(owner, body, args=manager.extra_launch_args, channel="chromium")
