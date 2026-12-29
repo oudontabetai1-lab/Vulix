@@ -1398,17 +1398,22 @@
     source_unavailable: 'ファイルが存在しないため利用できません',
   };
 
+  // ルート遷移で Settings を離れても未保存の下書き・編集中入力をモジュール内メモリで復元する（保存先へは書かない）。
+  let savedPayloadSession = null;
+
   function createPayloadManager(options) {
     const doc = options.document || global.document;
+    const win = doc.defaultView || global;
     const api = options.api.createScope();
     const container = options.container;
     let gone = false, generation = 0, loadSerial = 0, busy = false, dirty = false;
     let corruptState = null, serverRevision = 0, draft = null, sources = [], availSecrets = [];
     let compatMap = {}, pageData = { items: [], total: 0, offset: 0, limit: 100, has_more: false };
-    let historyItems = [], editingTargetId = null, pendingPreview = null;
+    let historyItems = [], editingTargetId = null, editorDraft = null, pendingPreview = null;
     let importDraft = { format: 'json', mode: 'replace', check: 'xss', category: 'draft', rawText: '' };
     let filters = { q: '', check: '', category: '', tag: '', purpose: '', source: '', compatibility: '', condition: '', offset: 0, limit: 100 };
     const alive = (g) => !gone && g === generation;
+    const hasUnsavedWork = () => Boolean((dirty && draft) || editingTargetId !== null);
 
     const mkBtn = (text, id, onClick, attrs = {}) => {
       const b = el(doc, 'button', text, 'history-btn');
@@ -1458,11 +1463,14 @@
     dirtyBadge.id = 'pcDirtyBadge';
     const saveBtn = mkBtn('変更を保存', 'pcSaveBtn', () => save());
     const reloadBtn = mkBtn('再読み込み', 'pcReloadBtn', async () => {
+      const g = generation;
       if (!(await confirmDiscardDraft('未保存の下書きを破棄して再読み込みしますか？', '再読み込みすると未保存の変更が失われます。', reloadBtn))) {
-        setStatus('再読み込みを取り消しました。下書きを保持しています。', false);
+        if (alive(g)) setStatus('再読み込みを取り消しました。下書きを保持しています。', false);
         return;
       }
-      load();
+      if (!alive(g)) return;
+      dirty = false;
+      load({ forceDiscard: true });
     });
     const metaRow = el(doc, 'div', null, 'ui-actions');
     metaRow.append(revBadge, dirtyBadge, saveBtn, reloadBtn);
@@ -1512,7 +1520,7 @@
       dirtyBadge.textContent = corruptState ? '復旧待ち' : (dirty ? '未保存の変更があります' : '保存済み');
       saveBtn.disabled = Boolean(corruptState || !draft);
     }
-    const markDirty = () => { dirty = true; updateBadges(); };
+    const markDirty = () => { dirty = true; loadSerial += 1; updateBadges(); };
     async function confirmDiscardDraft(title, body, triggerEl) {
       if (!dirty || !draft) return true;
       if (global.VulixConfirmDialog && typeof global.VulixConfirmDialog.confirm === 'function') {
@@ -1637,7 +1645,7 @@
             purpose: purpIn.value, source: srcSel.value, compatibility: compSel.value, condition: condIn.value, offset: 0, limit: filters.limit };
           if (dirty) renderEntries(); else load();
         }),
-        mkBtn('項目を追加', 'pcAddEntryBtn', () => { editingTargetId = ''; renderEntries(); }),
+        mkBtn('項目を追加', 'pcAddEntryBtn', () => { editingTargetId = ''; editorDraft = initEditorDraft(null); renderEntries(); }),
       );
       fbar.appendChild(fActs); panel.appendChild(fbar);
 
@@ -1671,7 +1679,10 @@
           + ` ｜ 用途: ${entry.purpose || '—'} ｜ 条件: ${condTxt}`
           + ` ｜ ${PC_COMPAT[cSt] || cSt} (${compatibility?.reason_code || 'input_context_missing'})`, 'ui-note'));
         const acts = el(doc, 'div', null, 'ui-actions');
-        acts.appendChild(mkBtn('新版を作成して編集', '', () => { editingTargetId = entry.id; renderEntries(); }, { entryAction: 'edit' }));
+        acts.appendChild(mkBtn('新版を作成して編集', '', () => {
+          const latest = draft.entries.filter((e) => e.id === entry.id).reduce((a, b) => (a.version >= b.version ? a : b));
+          editingTargetId = entry.id; editorDraft = initEditorDraft(latest); renderEntries();
+        }, { entryAction: 'edit' }));
         if (entry.enabled) {
           acts.appendChild(mkBtn('無効化（新版）', '', () => {
             const latest = draft.entries.filter((e) => e.id === entry.id).reduce((a, b) => (a.version >= b.version ? a : b));
@@ -1684,53 +1695,99 @@
       panel.appendChild(list);
     }
 
+    function initEditorDraft(existing) {
+      const supp = sources.filter((s) => s.supported && s.count > 0);
+      const srcIdx = existing?.source_ref
+        ? Math.max(0, supp.findIndex((s) => s.source_ref.source === existing.source_ref.source && s.source_ref.key === existing.source_ref.key))
+        : 0;
+      const cond = existing?.conditions || {};
+      return {
+        id: existing?.id || '',
+        name: existing?.name || '',
+        check: existing?.check || 'xss',
+        category: existing?.category || 'custom',
+        tagsText: (existing?.tags || []).join(', '),
+        purpose: existing?.purpose || '',
+        enabled: existing ? Boolean(existing.enabled) : true,
+        valueKind: existing?.secret_ref ? 'secret_ref' : existing?.source_ref ? 'source_ref' : 'literal',
+        literal: existing?.literal || '',
+        secretRef: existing?.secret_ref || '',
+        sourceIdx: String(srcIdx),
+        sourceOrd: String(existing?.source_ref?.ordinal ?? 0),
+        carrier: cond.carrier || '',
+        value_kind: cond.value_kind || '',
+        transport: cond.transport || '',
+        operation_id: cond.operation_id || '',
+        pointer: cond.pointer || '',
+        contract_ref: existing?.contract_ref ? deepClone(existing.contract_ref) : null,
+      };
+    }
+
     function buildEntryEditor(existing) {
+      if (!editorDraft) editorDraft = initEditorDraft(existing);
+      const ed = editorDraft;
       const form = el(doc, 'div', null, 'llm-connection-editor'); form.id = 'pcEntryEditor';
       form.appendChild(el(doc, 'h4', existing ? `新版 (v${existing.version + 1}) を作成: ${existing.id}` : '新しい検査値項目'));
-      const idIn = mkInput(form, '項目 ID（英数字・記号 _ . : -）', 'pcEntryId', existing?.id || '', { maxLength: 128, placeholder: 'custom-probe-1' });
+      const idIn = mkInput(form, '項目 ID（英数字・記号 _ . : -）', 'pcEntryId', existing ? existing.id : ed.id, { maxLength: 128, placeholder: 'custom-probe-1' });
       if (existing) idIn.disabled = true;
-      const nameIn = mkInput(form, '表示名', 'pcEntryName', existing?.name || '', { maxLength: 256 });
-      const chkSel = mkSelect(form, '対象検査 (check)', 'pcEntryCheck', PC_ALL_CHECKS.map((c) => [c, c]), existing?.check || 'xss');
-      const catIn = mkInput(form, 'カテゴリ (category)', 'pcEntryCategory', existing?.category || 'custom', { maxLength: 128 });
-      const tagsIn = mkInput(form, 'タグ（カンマ区切り・最大 20 個）', 'pcEntryTags', (existing?.tags || []).join(', '), { maxLength: 512 });
-      const purpIn = mkInput(form, '用途の説明', 'pcEntryPurpose', existing?.purpose || '', { maxLength: 256 });
+      const nameIn = mkInput(form, '表示名', 'pcEntryName', ed.name, { maxLength: 256 });
+      const chkSel = mkSelect(form, '対象検査 (check)', 'pcEntryCheck', PC_ALL_CHECKS.map((c) => [c, c]), ed.check);
+      const catIn = mkInput(form, 'カテゴリ (category)', 'pcEntryCategory', ed.category, { maxLength: 128 });
+      const tagsIn = mkInput(form, 'タグ（カンマ区切り・最大 20 個）', 'pcEntryTags', ed.tagsText, { maxLength: 512 });
+      const purpIn = mkInput(form, '用途の説明', 'pcEntryPurpose', ed.purpose, { maxLength: 256 });
       const enLabel = el(doc, 'label', null, 'ui-checkbox-label llm-setting-check');
-      const enCb = el(doc, 'input'); enCb.type = 'checkbox'; enCb.id = 'pcEntryEnabled'; enCb.checked = existing ? Boolean(existing.enabled) : true;
+      const enCb = el(doc, 'input'); enCb.type = 'checkbox'; enCb.id = 'pcEntryEnabled'; enCb.checked = Boolean(ed.enabled);
       enLabel.append(enCb, doc.createTextNode(' 有効 (enabled)')); form.appendChild(enLabel);
+
+      idIn.addEventListener('input', () => { ed.id = idIn.value; });
+      nameIn.addEventListener('input', () => { ed.name = nameIn.value; });
+      chkSel.addEventListener('change', () => { ed.check = chkSel.value; });
+      catIn.addEventListener('input', () => { ed.category = catIn.value; });
+      tagsIn.addEventListener('input', () => { ed.tagsText = tagsIn.value; });
+      purpIn.addEventListener('input', () => { ed.purpose = purpIn.value; });
+      enCb.addEventListener('change', () => { ed.enabled = enCb.checked; });
 
       const valKindSel = mkSelect(form, '値の種類', 'pcEntryValueKind', [
         ['literal', '利用者文字列 (literal)'], ['secret_ref', '既存の秘密参照 (secret_ref)'], ['source_ref', '組み込み出どころ参照 (source_ref)'],
-      ], existing?.secret_ref ? 'secret_ref' : existing?.source_ref ? 'source_ref' : 'literal');
+      ], ed.valueKind);
       const valBox = el(doc, 'div'); valBox.id = 'pcEntryValueBox'; form.appendChild(valBox);
       let vc = {};
       function renderValChoice() {
         valBox.replaceChildren(); vc = {};
         if (valKindSel.value === 'literal') {
-          vc.literal = mkInput(valBox, '値（UTF-8 最大 4096 bytes・文字として描画）', 'pcEntryLiteral', existing?.literal || '', { maxLength: 4096 });
+          vc.literal = mkInput(valBox, '値（UTF-8 最大 4096 bytes・文字として描画）', 'pcEntryLiteral', ed.literal, { maxLength: 4096 });
+          vc.literal.addEventListener('input', () => { ed.literal = vc.literal.value; });
         } else if (valKindSel.value === 'secret_ref') {
           const ch = [['', '（参照名を選択）'], ...availSecrets.map((n) => [n, `${n}（設定済み）`])];
-          if (existing?.secret_ref && !availSecrets.includes(existing.secret_ref)) ch.push([existing.secret_ref, `${existing.secret_ref}（未設定）`]);
-          vc.secSel = mkSelect(valBox, '既存の環境変数参照（実値は入力しません）', 'pcEntrySecretSelect', ch, existing?.secret_ref || '');
-          vc.secIn = mkInput(valBox, 'または参照名（WSCAN_TV_* 等）', 'pcEntrySecretRef', existing?.secret_ref || '', { maxLength: 128, placeholder: 'WSCAN_TV_SAMPLE' });
-          vc.secSel.addEventListener('change', () => { if (vc.secSel.value) vc.secIn.value = vc.secSel.value; });
+          if (ed.secretRef && !availSecrets.includes(ed.secretRef)) ch.push([ed.secretRef, `${ed.secretRef}（未設定）`]);
+          vc.secSel = mkSelect(valBox, '既存の環境変数参照（実値は入力しません）', 'pcEntrySecretSelect', ch, ed.secretRef);
+          vc.secIn = mkInput(valBox, 'または参照名（WSCAN_TV_* 等）', 'pcEntrySecretRef', ed.secretRef, { maxLength: 128, placeholder: 'WSCAN_TV_SAMPLE' });
+          vc.secSel.addEventListener('change', () => { if (vc.secSel.value) { vc.secIn.value = vc.secSel.value; ed.secretRef = vc.secSel.value; } });
+          vc.secIn.addEventListener('input', () => { ed.secretRef = vc.secIn.value; });
           valBox.appendChild(el(doc, 'p', '秘密の実値は貼り付けないでください。環境変数名の参照だけを保存します。', 'ui-note'));
         } else {
           vc.supp = sources.filter((s) => s.supported && s.count > 0);
           const ch = vc.supp.map((s, i) => [String(i), `${s.source_ref.source}:${s.source_ref.key} (${s.count} 件)`]);
-          const ci = existing?.source_ref ? vc.supp.findIndex((s) => s.source_ref.source === existing.source_ref.source && s.source_ref.key === existing.source_ref.key) : 0;
-          vc.srcSel = mkSelect(valBox, '対応する組み込み出どころ', 'pcEntrySourceSelect', ch.length ? ch : [['', '（なし）']], String(Math.max(0, ci)));
-          vc.srcOrd = mkInput(valBox, '位置 (ordinal, 0 始まり)', 'pcEntrySourceOrdinal', existing?.source_ref?.ordinal ?? 0, { type: 'number' });
+          vc.srcSel = mkSelect(valBox, '対応する組み込み出どころ', 'pcEntrySourceSelect', ch.length ? ch : [['', '（なし）']], ed.sourceIdx);
+          vc.srcOrd = mkInput(valBox, '位置 (ordinal, 0 始まり)', 'pcEntrySourceOrdinal', ed.sourceOrd, { type: 'number' });
+          vc.srcSel.addEventListener('change', () => { ed.sourceIdx = vc.srcSel.value; });
+          vc.srcOrd.addEventListener('input', () => { ed.sourceOrd = vc.srcOrd.value; });
           valBox.appendChild(el(doc, 'p', '組み込みの本文は複製せず、参照（digest・ordinal）だけを保存します。', 'ui-note'));
         }
       }
-      valKindSel.addEventListener('change', renderValChoice); renderValChoice();
+      valKindSel.addEventListener('change', () => { ed.valueKind = valKindSel.value; renderValChoice(); });
+      renderValChoice();
 
-      const cond = existing?.conditions || {};
-      const cCarrier = mkSelect(form, '条件: carrier', 'pcCondCarrier', PC_CARRIERS, cond.carrier || '');
-      const cValKind = mkSelect(form, '条件: value_kind', 'pcCondValueKind', PC_VALUE_KINDS, cond.value_kind || '');
-      const cTrans = mkSelect(form, '条件: transport', 'pcCondTransport', PC_TRANSPORTS, cond.transport || '');
-      const cOp = mkInput(form, '条件: operation_id', 'pcCondOp', cond.operation_id || '', { maxLength: 2048 });
-      const cPtr = mkInput(form, '条件: pointer (JSON Pointer)', 'pcCondPointer', cond.pointer || '', { maxLength: 2048, placeholder: '/field' });
+      const cCarrier = mkSelect(form, '条件: carrier', 'pcCondCarrier', PC_CARRIERS, ed.carrier);
+      const cValKind = mkSelect(form, '条件: value_kind', 'pcCondValueKind', PC_VALUE_KINDS, ed.value_kind);
+      const cTrans = mkSelect(form, '条件: transport', 'pcCondTransport', PC_TRANSPORTS, ed.transport);
+      const cOp = mkInput(form, '条件: operation_id', 'pcCondOp', ed.operation_id, { maxLength: 2048 });
+      const cPtr = mkInput(form, '条件: pointer (JSON Pointer)', 'pcCondPointer', ed.pointer, { maxLength: 2048, placeholder: '/field' });
+      cCarrier.addEventListener('change', () => { ed.carrier = cCarrier.value; });
+      cValKind.addEventListener('change', () => { ed.value_kind = cValKind.value; });
+      cTrans.addEventListener('change', () => { ed.transport = cTrans.value; });
+      cOp.addEventListener('input', () => { ed.operation_id = cOp.value; });
+      cPtr.addEventListener('input', () => { ed.pointer = cPtr.value; });
       const errBox = el(doc, 'p', '', 'ui-status error'); errBox.id = 'pcEntryEditorError'; errBox.hidden = true; form.appendChild(errBox);
 
       const acts = el(doc, 'div', null, 'ui-actions');
@@ -1748,6 +1805,7 @@
             check: chkSel.value, category: catIn.value.trim() || 'custom',
             tags: tagsIn.value.split(',').map((t) => t.trim()).filter(Boolean), purpose: purpIn.value, conditions,
           };
+          if (ed.contract_ref) next.contract_ref = deepClone(ed.contract_ref);
           if (valKindSel.value === 'literal') next.literal = vc.literal.value;
           else if (valKindSel.value === 'secret_ref') {
             const ref = (vc.secIn.value || vc.secSel.value || '').trim();
@@ -1758,9 +1816,9 @@
             if (!s || !Number.isInteger(ord) || ord < 0 || ord >= s.count) return fail('有効な組み込み出どころと ordinal を指定してください。');
             next.check = s.source_ref.key; next.source_ref = Object.assign({}, s.source_ref, { ordinal: ord });
           }
-          draft.entries.push(next); editingTargetId = null; markDirty(); renderAll();
+          draft.entries.push(next); editingTargetId = null; editorDraft = null; markDirty(); renderAll();
         }),
-        mkBtn('キャンセル', 'pcEntryCancelBtn', () => { editingTargetId = null; renderEntries(); }),
+        mkBtn('キャンセル', 'pcEntryCancelBtn', () => { editingTargetId = null; editorDraft = null; renderEntries(); }),
       );
       form.appendChild(acts);
       return form;
@@ -1902,11 +1960,13 @@
 
     async function restoreRevision(targetRev, btn) {
       if (busy || corruptState) return;
+      const g = generation;
       if (!(await confirmDiscardDraft('未保存の下書きを破棄して復元しますか？', `revision ${targetRev} を復元すると未保存の変更が失われます。`, btn))) {
-        setStatus('復元を取り消しました。下書きを保持しています。', false);
+        if (alive(g)) setStatus('復元を取り消しました。下書きを保持しています。', false);
         return;
       }
-      busy = true; const g = generation; if (btn) btn.disabled = true;
+      if (!alive(g)) return;
+      busy = true; if (btn) btn.disabled = true;
       setStatus(`revision ${targetRev} を復元しています…`, false);
       try {
         const res = await api.post(`${PC_BASE}/restore`, { revision: serverRevision, target_revision: targetRev });
@@ -2010,11 +2070,13 @@
         if (pendingPreview.valid) {
           cRow.appendChild(mkBtn('確定して取り込む', 'pcImportConfirmBtn', async (btn) => {
             if (busy || !pendingPreview) return;
+            const g = generation;
             if (!(await confirmDiscardDraft('未保存の下書きを破棄して取り込みますか？', '取り込みを確定すると未保存の変更が失われます。', btn))) {
-              setStatus('取り込みを取り消しました。下書きを保持しています。', false);
+              if (alive(g)) setStatus('取り込みを取り消しました。下書きを保持しています。', false);
               return;
             }
-            busy = true; const g = generation; btn.disabled = true;
+            if (!alive(g)) return;
+            busy = true; btn.disabled = true;
             const body = { format: pendingPreview.format, mode: pendingPreview.mode, data: pendingPreview.rawText,
               confirm: true, revision: pendingPreview.base_revision, digest: pendingPreview.digest,
               source_digest: pendingPreview.source_digest, schema_version: pendingPreview.schema_version,
@@ -2054,11 +2116,11 @@
       availSecrets = Array.isArray(data.available_secret_refs) ? data.available_secret_refs : [];
       compatMap = data.entry_compatibility || {};
       pageData = data.entries_page || { items: [], total: 0, offset: 0, limit: 100, has_more: false };
-      dirty = false; conflictBar.hidden = true; conflictBar.style.display = 'none'; renderAll();
+      dirty = false; savedPayloadSession = null; conflictBar.hidden = true; conflictBar.style.display = 'none'; renderAll();
     }
     function renderAll() { updateBadges(); renderCorruptBar(); renderEntries(); renderSources(); renderSets(); renderTransfer(); }
 
-    async function load() {
+    async function load(opts) {
       const myLoad = ++loadSerial, g = generation;
       setStatus('読み込み中…', false);
       const qs = new URLSearchParams();
@@ -2067,9 +2129,9 @@
       if (filters.limit !== 100) qs.set('limit', String(filters.limit));
       try {
         const res = await api.get(`${PC_BASE}${qs.toString() ? `?${qs}` : ''}`);
-        if (!alive(g) || myLoad !== loadSerial) return;
+        if (!alive(g) || myLoad !== loadSerial || (dirty && !(opts && opts.forceDiscard))) return;
         if (res.status === 409 && res.data?.code === 'catalog_corrupt') {
-          corruptState = res.data; draft = null; dirty = false;
+          corruptState = res.data; draft = null; dirty = false; savedPayloadSession = null;
           conflictBar.hidden = true; conflictBar.style.display = 'none';
           sources = Array.isArray(res.data.sources) ? res.data.sources : [];
           availSecrets = Array.isArray(res.data.available_secret_refs) ? res.data.available_secret_refs : [];
@@ -2100,11 +2162,54 @@
       return load();
     }
 
+    function onBeforeUnload(ev) {
+      if (!hasUnsavedWork()) return;
+      ev.preventDefault();
+      ev.returnValue = '';
+    }
+    if (win && typeof win.addEventListener === 'function') {
+      win.addEventListener('beforeunload', onBeforeUnload);
+    }
+
     if (container) container.appendChild(root);
-    load();
+    if (savedPayloadSession) {
+      const restored = savedPayloadSession;
+      savedPayloadSession = null;
+      dirty = Boolean(restored.dirty);
+      serverRevision = restored.serverRevision ?? 0;
+      draft = deepClone(restored.draft);
+      sources = Array.isArray(restored.sources) ? deepClone(restored.sources) : [];
+      availSecrets = Array.isArray(restored.availSecrets) ? deepClone(restored.availSecrets) : [];
+      compatMap = restored.compatMap ? deepClone(restored.compatMap) : {};
+      pageData = restored.pageData ? deepClone(restored.pageData) : pageData;
+      editingTargetId = restored.editingTargetId ?? null;
+      editorDraft = restored.editorDraft ? deepClone(restored.editorDraft) : null;
+      if (restored.importDraft) importDraft = deepClone(restored.importDraft);
+      if (restored.filters) filters = deepClone(restored.filters);
+      renderAll();
+      setStatus('未保存の下書きと編集中の入力を復元しました（保存前の内容は保持されています）。', false);
+    } else {
+      load();
+    }
     return {
       root, reload, getDraft: () => deepClone(draft), isDirty: () => dirty,
-      destroy: () => { gone = true; generation += 1; api.cancelAll('Payload catalog view destroyed'); root.remove(); },
+      destroy: () => {
+        if (win && typeof win.removeEventListener === 'function') {
+          win.removeEventListener('beforeunload', onBeforeUnload);
+        }
+        if (hasUnsavedWork() && draft) {
+          savedPayloadSession = {
+            dirty, serverRevision, draft: deepClone(draft),
+            sources: deepClone(sources), availSecrets: deepClone(availSecrets),
+            compatMap: deepClone(compatMap), pageData: deepClone(pageData),
+            editingTargetId, editorDraft: deepClone(editorDraft),
+            importDraft: deepClone(importDraft), filters: deepClone(filters),
+          };
+        } else {
+          savedPayloadSession = null;
+        }
+        gone = true; generation += 1; api.cancelAll('Payload catalog view destroyed'); root.remove();
+      },
     };
   }
 

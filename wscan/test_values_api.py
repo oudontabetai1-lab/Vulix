@@ -200,6 +200,7 @@ _CATALOG_ERRORS = {
     "history_not_found": "指定された履歴 revision が見つかりません。",
     "invalid_revision": "revision は 0 以上の整数で指定してください。",
     "invalid_format": "形式は json・csv・text のいずれかを指定してください。",
+    "lock_timeout": "他の設定保存が進行中のため時間切れになりました。少し待ってからやり直してください。",
     "save_failed": "保存できませんでした。",
 }
 _EXPORT_FORMATS = {
@@ -409,14 +410,24 @@ def payload_catalog_router(server):
                 errors.append({"line": exc.line, "code": str(exc)})
         return fmt, mode, preview, merged, errors
 
-    async def handle_mutation(request: Request, op: str, fn):
+    async def handle_mutation(request: Request, op: str, fn, audit_action: str | None = None):
         if refused := unavailable():
             return refused
         rev_box = [None]
+        client_ip = server._client_ip(request)
         try:
             body = await read_json_body(request)
             rev_box[0] = body.get("revision")
-            return fn(body)
+            # 読み書き・検証・ロック待ちをスレッドへ逃がし、本文受信と監査はイベントループに残す。
+            response, audit_detail = await asyncio.to_thread(fn, body, client_ip or "local")
+            if audit_detail is not None:
+                if audit_action == "save":
+                    server._audit("payload_catalog_save", client_ip, audit_detail)
+                elif audit_action == "restore":
+                    server._audit("payload_catalog_restore", client_ip, audit_detail)
+                elif audit_action == "import":
+                    server._audit("payload_catalog_import", client_ip, audit_detail)
+            return response
         except _BodyTooLarge:
             audit_reject(request, op, "payload_too_large")
             return err("payload_too_large", 413)
@@ -426,6 +437,9 @@ def payload_catalog_router(server):
         except catalog.CatalogError as exc:
             audit_reject(request, op, str(exc), rev_box[0])
             return err(str(exc), 400)
+        except TimeoutError:
+            audit_reject(request, op, "lock_timeout", rev_box[0])
+            return err("lock_timeout", 503)
         except Exception:
             audit_reject(request, op, "save_failed", rev_box[0])
             return err("save_failed", 500)
@@ -434,12 +448,13 @@ def payload_catalog_router(server):
     async def get_catalog(request: Request):
         if refused := unavailable():
             return refused
+        q = dict(request.query_params)
         try:
             def _load():
                 store, kind, backup = inspect_state(server._load_settings())
                 if kind is not None:
                     return corrupt_response(kind, backup)
-                return JSONResponse(describe(store, backup=backup, q=request.query_params))
+                return JSONResponse(describe(store, backup=backup, q=q))
 
             return await asyncio.to_thread(_load)
         except catalog.CatalogError as exc:
@@ -448,13 +463,12 @@ def payload_catalog_router(server):
 
     @router.put("")
     async def save_catalog(request: Request):
-        def run(body):
+        def run(body, actor):
             catalog._object(body, ("revision", "current"))
             req_rev = body["revision"]
             if type(req_rev) is not int or req_rev < 0:
                 raise catalog.CatalogError("invalid_revision")
             next_cur = catalog.validate(body["current"])
-            actor = server._client_ip(request) or "local"
             now = datetime.now(timezone.utc).isoformat(timespec="seconds")
             saved = {}
 
@@ -471,33 +485,38 @@ def payload_catalog_router(server):
 
             server._update_settings(change)
             ns = saved["store"]
-            server._audit("payload_catalog_save", server._client_ip(request),
-                          f"old_rev={saved['old_rev']} new_rev={ns['revision']} "
-                          f"entries={len(ns['current']['entries'])} sets={len(ns['current']['sets'])} result=ok")
-            return JSONResponse(describe(ns, backup=saved["backup"]))
+            detail = (f"old_rev={saved['old_rev']} new_rev={ns['revision']} "
+                      f"entries={len(ns['current']['entries'])} sets={len(ns['current']['sets'])} result=ok")
+            return JSONResponse(describe(ns, backup=saved["backup"])), detail
 
-        return await handle_mutation(request, "save", run)
+        return await handle_mutation(request, "save", run, "save")
 
     @router.get("/history")
     async def get_history(request: Request):
         if refused := unavailable():
             return refused
-        store, kind, backup = inspect_state(server._load_settings())
-        if kind is not None:
+
+        def _load_history():
+            store, kind, backup = inspect_state(server._load_settings())
+            if kind is not None:
+                return None, corrupt_response(kind, backup)
+            items = [{k: it[k] for k in ("revision", "saved_at", "actor", "operation", "restored_from", "summary")}
+                     for it in reversed(store["history"])]
+            return JSONResponse({"revision": store["revision"], "max_history": catalog.MAX_HISTORY, "history": items}), None
+
+        ok_resp, corrupt_resp = await asyncio.to_thread(_load_history)
+        if corrupt_resp is not None:
             audit_reject(request, "history", "catalog_corrupt")
-            return corrupt_response(kind, backup)
-        items = [{k: it[k] for k in ("revision", "saved_at", "actor", "operation", "restored_from", "summary")}
-                 for it in reversed(store["history"])]
-        return JSONResponse({"revision": store["revision"], "max_history": catalog.MAX_HISTORY, "history": items})
+            return corrupt_resp
+        return ok_resp
 
     @router.post("/restore")
     async def restore_catalog(request: Request):
-        def run(body):
+        def run(body, actor):
             catalog._object(body, ("revision", "target_revision"))
             req_rev, target_rev = body["revision"], body["target_revision"]
             if type(req_rev) is not int or req_rev < 0 or type(target_rev) is not int or target_rev < 0:
                 raise catalog.CatalogError("invalid_revision")
-            actor = server._client_ip(request) or "local"
             now = datetime.now(timezone.utc).isoformat(timespec="seconds")
             saved = {}
 
@@ -519,16 +538,15 @@ def payload_catalog_router(server):
 
             server._update_settings(change)
             ns = saved["store"]
-            server._audit("payload_catalog_restore", server._client_ip(request),
-                          f"old_rev={saved['old_rev']} new_rev={ns['revision']} restored_from={target_rev} "
-                          f"entries={len(ns['current']['entries'])} sets={len(ns['current']['sets'])} result=ok")
-            return JSONResponse(describe(ns, backup=saved["backup"]))
+            detail = (f"old_rev={saved['old_rev']} new_rev={ns['revision']} restored_from={target_rev} "
+                      f"entries={len(ns['current']['entries'])} sets={len(ns['current']['sets'])} result=ok")
+            return JSONResponse(describe(ns, backup=saved["backup"])), detail
 
-        return await handle_mutation(request, "restore", run)
+        return await handle_mutation(request, "restore", run, "restore")
 
     @router.post("/import")
     async def import_catalog(request: Request):
-        def run(body):
+        def run(body, actor):
             catalog._object(
                 body, ("format", "data"),
                 ("mode", "check", "category", "confirm", "revision", "digest",
@@ -567,7 +585,7 @@ def payload_catalog_router(server):
                         "before_sets": len(base["current"]["sets"]),
                         "after_sets": len(merged["sets"]) if valid else len(base["current"]["sets"]),
                     },
-                })
+                }), None
 
             if "schema_version" not in body:
                 raise catalog.CatalogError("schema_version")
@@ -577,7 +595,6 @@ def payload_catalog_router(server):
             if (type(req_digest) is not str or not catalog._DIGEST.fullmatch(req_digest)
                     or type(req_src) is not str or not catalog._DIGEST.fullmatch(req_src)):
                 raise catalog.CatalogError("invalid_digest")
-            actor = server._client_ip(request) or "local"
             now = datetime.now(timezone.utc).isoformat(timespec="seconds")
             saved = {}
 
@@ -610,14 +627,12 @@ def payload_catalog_router(server):
 
             server._update_settings(change)
             ns = saved["store"]
-            server._audit(
-                "payload_catalog_import", server._client_ip(request),
-                f"old_rev={saved['old_rev']} new_rev={ns['revision']} "
-                f"entries={len(ns['current']['entries'])} sets={len(ns['current']['sets'])} "
-                f"format={saved['fmt']} mode={saved['mode']} recovered={saved['recovered']} result=ok")
-            return JSONResponse(describe(ns, backup=saved["backup"]))
+            detail = (f"old_rev={saved['old_rev']} new_rev={ns['revision']} "
+                      f"entries={len(ns['current']['entries'])} sets={len(ns['current']['sets'])} "
+                      f"format={saved['fmt']} mode={saved['mode']} recovered={saved['recovered']} result=ok")
+            return JSONResponse(describe(ns, backup=saved["backup"])), detail
 
-        return await handle_mutation(request, "import", run)
+        return await handle_mutation(request, "import", run, "import")
 
     @router.get("/export")
     async def export_catalog(request: Request, format: str = "json"):
@@ -626,20 +641,27 @@ def payload_catalog_router(server):
         if format not in _EXPORT_FORMATS:
             audit_reject(request, "export", "invalid_format")
             return err("invalid_format", 400)
-        store, kind, backup = inspect_state(server._load_settings())
-        if kind is not None:
+
+        def _export():
+            store, kind, backup = inspect_state(server._load_settings())
+            if kind is not None:
+                return None, corrupt_response(kind, backup)
+            fn, media, ext, exact = _EXPORT_FORMATS[format]
+            out = fn(store["current"])
+            return Response(
+                content=out["text"], media_type=media,
+                headers={
+                    "Content-Disposition": f'attachment; filename="payload-catalog.{ext}"',
+                    "X-Catalog-Digest": out["digest"],
+                    "X-Catalog-Missing": str(out["missing"]),
+                    "X-Catalog-Exact-Roundtrip": exact,
+                },
+            ), None
+
+        ok_resp, corrupt_resp = await asyncio.to_thread(_export)
+        if corrupt_resp is not None:
             audit_reject(request, "export", "catalog_corrupt")
-            return corrupt_response(kind, backup)
-        fn, media, ext, exact = _EXPORT_FORMATS[format]
-        out = fn(store["current"])
-        return Response(
-            content=out["text"], media_type=media,
-            headers={
-                "Content-Disposition": f'attachment; filename="payload-catalog.{ext}"',
-                "X-Catalog-Digest": out["digest"],
-                "X-Catalog-Missing": str(out["missing"]),
-                "X-Catalog-Exact-Roundtrip": exact,
-            },
-        )
+            return corrupt_resp
+        return ok_resp
 
     return router

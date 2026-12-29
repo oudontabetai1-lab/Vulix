@@ -654,7 +654,8 @@ class MonitorServer:
         # 設定ファイルが指定したサーバー設定（server_settings.file_values。serve が設定する）。
         self.server_configured: Optional[dict] = None  # serve だけが設定ファイルの指定を入れる
         self._settings_lock = threading.RLock()
-        self._settings_lock_depth = 0
+        self._settings_lock_local = threading.local()
+        self._settings_lock_timeout: float = 2.0
         # サーバーの秘密のうち要求に使わないものを返す関数（serve が差し込む）と、直近の検査の分。
         self.secret_binder = None
         self.withheld: list[dict] = []
@@ -1996,14 +1997,15 @@ class MonitorServer:
                     {"error": "環境変数 (WSCAN_OOB_*) で OOB 設定が定義されているため、ダッシュボードからは削除できません。"},
                     status_code=409,
                 )
-            try:
-                with self._settings_guard():
-                    settings = self._load_settings()
-                    if "oob" in settings:
-                        del settings["oob"]
-                        self._save_settings(settings)
-            except Exception as exc:
-                return JSONResponse({"error": f"削除に失敗しました: {exc}"}, status_code=500)
+            if "oob" in self._load_settings():
+                try:
+                    with self._settings_guard():
+                        settings = self._load_settings()
+                        if "oob" in settings:
+                            del settings["oob"]
+                            self._save_settings(settings)
+                except Exception as exc:
+                    return JSONResponse({"error": f"削除に失敗しました: {exc}"}, status_code=500)
 
             self._audit("oob_settings_delete", self._client_ip(request), "cleared=true")
             return JSONResponse({"status": "ok", "message": "OOB 設定を削除しました。"})
@@ -2088,13 +2090,14 @@ class MonitorServer:
 
         @app.delete("/api/v1/settings/mfa-email")
         async def api_delete_mail_settings(request: Request):
-            try:
-                with self._settings_guard():
-                    settings = self._load_settings()
-                    if settings.pop("mfa_email", None) is not None:
-                        self._save_settings(settings)
-            except Exception as exc:
-                return JSONResponse({"error": f"削除に失敗しました: {exc}"}, status_code=500)
+            if "mfa_email" in self._load_settings():
+                try:
+                    with self._settings_guard():
+                        settings = self._load_settings()
+                        if settings.pop("mfa_email", None) is not None:
+                            self._save_settings(settings)
+                except Exception as exc:
+                    return JSONResponse({"error": f"削除に失敗しました: {exc}"}, status_code=500)
             self._audit("mfa_email_settings_delete", self._client_ip(request), "cleared=true")
             return JSONResponse({"status": "ok"})
 
@@ -4770,14 +4773,36 @@ class MonitorServer:
         out.reverse()
         return out
 
+    def _acquire_os_lock(self, fd: int) -> None:
+        """OS ファイルロックを短い上限時間内で取得する。時間切れは秘密を含まない TimeoutError。"""
+        deadline = time.monotonic() + max(0.0, float(self._settings_lock_timeout))
+        while True:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return
+                if msvcrt is not None:  # pragma: no cover - Windows
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    return
+                return
+            except (BlockingIOError, OSError) as exc:
+                # 権限・I/O 等の非競合エラーはそのまま送出する。
+                if fcntl is not None and not isinstance(exc, BlockingIOError) and exc.errno not in (11, 35):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("設定ファイルのロック取得が時間切れになりました。少し待ってからやり直してください。") from None
+                time.sleep(0.02)
+
     @contextmanager
     def _settings_guard(self, *, create: bool = True):
         """設定ファイル書き込み時のプロセス内・プロセス間ロック（起動側の単一 serve 保証が無いため保存部で排他する）。"""
         with self._settings_lock:
             fd = None
+            depth = getattr(self._settings_lock_local, "depth", 0)
             target = self._settings_path()
             lock_path = target.with_name(".wscan_settings.lock")
-            if self._settings_lock_depth == 0:
+            if depth == 0:
                 if create:
                     OUTPUT_BASE.mkdir(parents=True, exist_ok=True)
                 flags = os.O_RDWR | os.O_CREAT
@@ -4788,19 +4813,15 @@ class MonitorServer:
                             os.chmod(lock_path, 0o600)
                         except OSError:
                             pass
-                    if fcntl is not None:
-                        fcntl.flock(fd, fcntl.LOCK_EX)
-                    elif msvcrt is not None:  # pragma: no cover - Windows
-                        os.lseek(fd, 0, os.SEEK_SET)
-                        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    self._acquire_os_lock(fd)
                 except BaseException:
                     os.close(fd)
                     raise
-            self._settings_lock_depth += 1
+            self._settings_lock_local.depth = depth + 1
             try:
                 yield
             finally:
-                self._settings_lock_depth -= 1
+                self._settings_lock_local.depth = depth
                 if fd is not None:
                     try:
                         if fcntl is not None:

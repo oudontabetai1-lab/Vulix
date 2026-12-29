@@ -324,6 +324,13 @@ def test_audit_write_read_roundtrip_all_actions(tmp_path: Path, monkeypatch):
         "test_values_save": ("revision=2 rules=3 profiles=1", "revision=2 rules=3 profiles=1"),
         "test_values_reset": ("revision=3 rules=3 profiles=1", "revision=3 rules=3 profiles=1"),
         "test_values_import": ("revision=4 rules=5 profiles=2", "revision=4 rules=5 profiles=2"),
+        "payload_catalog_save": ("old_rev=0 new_rev=1 entries=2 sets=1 result=ok", "old_rev=0 new_rev=1"),
+        "payload_catalog_import": (
+            "old_rev=1 new_rev=2 entries=3 sets=1 format=json mode=replace recovered=False result=ok",
+            "format=json mode=replace",
+        ),
+        "payload_catalog_restore": ("old_rev=2 new_rev=3 restored_from=1 entries=2 sets=1 result=ok", "restored_from=1"),
+        "payload_catalog_reject": ("op=save rev=1 reason=revision_conflict result=rejected", "reason=revision_conflict"),
     }
     assert set(cases) == AUDIT_DETAIL_ACTIONS
     for act, (raw_detail, _) in cases.items():

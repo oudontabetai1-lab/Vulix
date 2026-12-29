@@ -605,3 +605,146 @@ def test_d2_server_settings_readonly_returns_500_json_and_keeps_settings(tmp_pat
         assert json.loads(settings_path.read_text(encoding="utf-8")) == initial
     finally:
         os.chmod(ro_dir, 0o700)
+
+
+def test_f3_catalog_lock_wait_nonblocking_event_loop_timeout_and_thread_safety(tmp_path, monkeypatch):
+    """F3: ロック待ち中も event loop が止まらず、上限超過で 503 非秘密エラー・設定無傷、並列スレッドも安全。"""
+    import asyncio
+    import time
+
+    fcntl = monitor_mod.fcntl
+    if fcntl is None:
+        pytest.skip("POSIX flock test")
+
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", tmp_path)
+    srv = MonitorServer(port=0)
+    srv.server_configured = {}
+    lock_path = tmp_path / ".wscan_settings.lock"
+    lock_path.touch()
+
+    # 1. 別 fd で 0.25s ロック保持中に PUT を呼んでも同一 event loop の heartbeat が止まらない。
+    async def run_nonblocking():
+        fd = os.open(lock_path, os.O_RDWR)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+        def release_later():
+            time.sleep(0.25)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+        releaser = threading.Thread(target=release_later)
+        releaser.start()
+
+        gaps = []
+        stop = asyncio.Event()
+
+        async def heartbeat():
+            last = time.monotonic()
+            while not stop.is_set():
+                await asyncio.sleep(0.02)
+                now = time.monotonic()
+                gaps.append(now - last)
+                last = now
+
+        body_bytes = json.dumps({"revision": 0, "current": make_catalog(entry(id="nb-1"))}).encode("utf-8")
+        sent = False
+        events = []
+
+        async def pull_body():
+            nonlocal sent
+            if sent:
+                return {"type": "http.request", "body": b"", "more_body": False}
+            sent = True
+            return {"type": "http.request", "body": body_bytes, "more_body": False}
+
+        async def push_event(msg):
+            events.append(msg)
+
+        req_env = {
+            "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+            "method": "PUT", "scheme": "http", "path": URL, "raw_path": URL.encode(),
+            "query_string": b"", "server": ("127.0.0.1", 80), "client": ("127.0.0.1", 12345),
+            "headers": [
+                (b"host", b"127.0.0.1"),
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body_bytes)).encode()),
+            ],
+        }
+        hb = asyncio.create_task(heartbeat())
+        await srv.app(req_env, pull_body, push_event)
+        stop.set()
+        await hb
+        releaser.join(timeout=5)
+        start = next(e for e in events if e["type"] == "http.response.start")
+        return start["status"], max(gaps) if gaps else 0.0
+
+    status, max_gap = asyncio.run(run_nonblocking())
+    assert status == 200
+    assert max_gap < 0.15, f"event loop stalled during lock wait: max_gap={max_gap:.3f}s"
+
+    # 2. ロック待ちが上限を超えたら 503 lock_timeout、設定は無傷、秘密やローカルパスを含まない。
+    before_bytes = (tmp_path / "wscan_settings.json").read_bytes()
+    srv._settings_lock_timeout = 0.12
+    fd = os.open(lock_path, os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        with TestClient(srv.app, base_url="http://127.0.0.1") as client:
+            res = client.put(URL, json={"revision": 1, "current": make_catalog(entry(id="timeout-1"))})
+            assert res.status_code == 503
+            assert res.json()["code"] == "lock_timeout"
+            assert str(tmp_path) not in res.text
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    assert (tmp_path / "wscan_settings.json").read_bytes() == before_bytes
+
+    # 3. 同一 MonitorServer 上の複数スレッドによるネスト _settings_guard / _update_settings の整合。
+    srv._settings_lock_timeout = 2.0
+    barrier = threading.Barrier(2)
+    thread_errors = []
+
+    def thread_write(key, val):
+        try:
+            barrier.wait()
+            with srv._settings_guard():
+                srv._update_settings(lambda s: s.__setitem__(key, val))
+        except Exception as exc:
+            thread_errors.append(exc)
+
+    t1 = threading.Thread(target=thread_write, args=("extra_a", 1))
+    t2 = threading.Thread(target=thread_write, args=("extra_b", 2))
+    t1.start(); t2.start(); t1.join(); t2.join()
+    assert not thread_errors
+    after = srv._load_settings()
+    assert after["extra_a"] == 1 and after["extra_b"] == 2
+
+
+def test_f4_readonly_dir_delete_unsaved_oob_and_mfa_returns_200_without_files(tmp_path, monkeypatch):
+    """F4: 未保存の OOB / MFA 削除は読取専用ディレクトリでも 200 を返しファイルを作らない。"""
+    ro_dir = tmp_path / "ro_oob_mfa"
+    ro_dir.mkdir()
+    monkeypatch.setattr(monitor_mod, "OUTPUT_BASE", ro_dir)
+    srv = MonitorServer(port=0)
+
+    os.chmod(ro_dir, 0o500)
+    try:
+        with TestClient(srv.app, base_url="http://127.0.0.1") as client:
+            assert client.delete("/api/v1/settings/oob").status_code == 200
+            assert client.delete("/api/v1/settings/mfa-email").status_code == 200
+        assert list(ro_dir.iterdir()) == []
+    finally:
+        os.chmod(ro_dir, 0o700)
+
+    # 保存済みの OOB / MFA は通常通り削除でき、読取専用なら 500 で設定が保たれる。
+    srv._save_settings({"oob": {"host": "imap.example.test"}, "mfa_email": {"host": "imap.example.test"}})
+    os.chmod(ro_dir, 0o500)
+    try:
+        with TestClient(srv.app, base_url="http://127.0.0.1") as client:
+            assert client.delete("/api/v1/settings/oob").status_code == 500
+            assert client.delete("/api/v1/settings/mfa-email").status_code == 500
+    finally:
+        os.chmod(ro_dir, 0o700)
+    with TestClient(srv.app, base_url="http://127.0.0.1") as client:
+        assert client.delete("/api/v1/settings/oob").status_code == 200
+        assert client.delete("/api/v1/settings/mfa-email").status_code == 200
+    assert "oob" not in srv._load_settings() and "mfa_email" not in srv._load_settings()

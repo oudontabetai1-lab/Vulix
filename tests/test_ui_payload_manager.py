@@ -378,3 +378,141 @@ def test_ui_c4_unsaved_draft_confirm_guards_and_corrupt_409_handling(tmp_path, m
             await browser.close()
 
     asyncio.run(scenario())
+
+
+def test_ui_f2_f5_inflight_get_route_restore_editor_retention_and_contract_ref(tmp_path, monkeypatch):
+    """F2/F5/軽微修正: GET 飛行中編集保持・ルート遷移復元と 409・beforeunload・エディタ入力維持・contract_ref 継承。"""
+    require_browser()
+    _isolate(monkeypatch, tmp_path)
+
+    async def scenario():
+        from playwright.async_api import async_playwright
+
+        async with _serve(monkeypatch) as client, async_playwright() as pw:
+            # contract_ref を持つ初期項目を 1 件登録しておく。
+            contract_ref = {"contract_id": "sym-contract", "version": 1, "digest": "a" * 64}
+            seed = {
+                "schema_version": 1,
+                "entries": [{
+                    "id": "seed-entry", "version": 1, "enabled": True, "name": "Seed Entry",
+                    "check": "xss", "category": "custom", "tags": ["t1"], "purpose": "seed",
+                    "conditions": {}, "contract_ref": contract_ref, "literal": "seed-val",
+                }],
+                "sets": [], "active_selection": {},
+            }
+            assert (await client.put("/api/v1/settings/payload-catalog", json={"revision": 0, "current": seed})).status_code == 200
+
+            browser = await pw.chromium.launch(headless=True)
+            page = await browser.new_page(viewport={"width": 1280, "height": 900})
+            page_errors = []
+            page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+
+            await page.goto(f"{client.base_url}/app#/settings", wait_until="domcontentloaded")
+            await page.wait_for_selector("#payloadCatalogCard")
+            await page.wait_for_function(
+                "() => document.querySelector('#pcRevisionBadge')?.textContent.includes('revision: 1')"
+            )
+
+            # 1. 軽微修正: 既存項目を新版編集しても contract_ref が引き継がれる。
+            await page.locator('[data-entry-id="seed-entry"][data-entry-version="1"] button[data-entry-action="edit"]').click()
+            await page.fill("#pcEntryName", "Seed Entry v2")
+            await page.click("#pcEntryApplyBtn")
+            await page.click("#pcSaveBtn")
+            await page.wait_for_function(
+                "() => document.querySelector('#pcRevisionBadge')?.textContent.includes('revision: 2')"
+            )
+            saved_v2 = (await client.get("/api/v1/settings/payload-catalog")).json()["current"]["entries"]
+            v2_item = next(e for e in saved_v2 if e["id"] == "seed-entry" and e["version"] == 2)
+            assert v2_item.get("contract_ref") == contract_ref
+
+            # 2. F2: 検索 GET が飛行中に編集しても、遅延到着した応答が下書きを上書きしない。
+            gate = asyncio.Event()
+            seen_delayed = asyncio.Event()
+
+            async def delay_search(route):
+                if "q=seed" in route.request.url:
+                    seen_delayed.set()
+                    await gate.wait()
+                await route.continue_()
+
+            await page.route("**/api/v1/settings/payload-catalog*", delay_search)
+            await page.fill("#pcFilterQuery", "seed")
+            await page.click("#pcSearchBtn")
+            await asyncio.wait_for(seen_delayed.wait(), timeout=5)
+
+            # 飛行中に項目を追加して dirty にする。
+            await page.click("#pcAddEntryBtn")
+            await page.fill("#pcEntryId", "inflight-edit-1")
+            await page.fill("#pcEntryName", "Inflight Seed Edit")
+            await page.fill("#pcEntryLiteral", "seed-inflight-val")
+            await page.click("#pcEntryApplyBtn")
+            assert await page.locator('[data-entry-id="inflight-edit-1"]').count() == 1
+
+            # 遅延 GET を解放しても下書きは消えず dirty のまま。
+            gate.set()
+            await page.wait_for_timeout(150)
+            await page.unroute("**/api/v1/settings/payload-catalog*")
+            assert await page.locator('[data-entry-id="inflight-edit-1"]').count() == 1
+            assert "未保存" in (await page.locator("#pcDirtyBadge").text_content())
+
+            # 3. F5: エディタ入力中に検索しても入力が消えない & beforeunload が有効。
+            await page.click("#pcAddEntryBtn")
+            await page.fill("#pcEntryId", "half-typed-id")
+            await page.fill("#pcEntryLiteral", "half-typed-val")
+            await page.click("#pcSearchBtn")
+            assert await page.locator("#pcEntryEditor").count() == 1
+            assert await page.locator("#pcEntryLiteral").input_value() == "half-typed-val"
+
+            bu_prevented = await page.evaluate("""() => {
+                const ev = new Event('beforeunload', { cancelable: true });
+                window.dispatchEvent(ev);
+                return ev.defaultPrevented;
+            }""")
+            assert bu_prevented is True
+
+            # 保存先（localStorage / sessionStorage）には書かない。
+            storage_dump = await page.evaluate("() => JSON.stringify(localStorage) + JSON.stringify(sessionStorage)")
+            assert "inflight-edit-1" not in storage_dump and "half-typed-val" not in storage_dump
+
+            # 4. F5: 他画面 (#/portal) へ移動しても確認なしで遷移し、戻ると下書き・編集中入力・基準 revision が復元される。
+            await page.click('[data-route="portal"]')
+            await page.wait_for_function("() => !document.querySelector('#payloadCatalogCard')")
+
+            # 離れている間に別操作で revision を 2 -> 3 へ進める。
+            cur_srv = (await client.get("/api/v1/settings/payload-catalog")).json()
+            assert (await client.put("/api/v1/settings/payload-catalog", json={
+                "revision": cur_srv["revision"], "current": cur_srv["current"],
+            })).status_code == 200
+
+            await page.click('[data-route="settings"]')
+            await page.wait_for_selector("#payloadCatalogCard")
+            assert await page.locator('[data-entry-id="inflight-edit-1"]').count() == 1
+            assert await page.locator("#pcEntryLiteral").input_value() == "half-typed-val"
+            assert "未保存" in (await page.locator("#pcDirtyBadge").text_content())
+
+            # 古い revision 2 のまま保存すると既存の 409 フローに乗り、エディタ入力も消えない。
+            await page.click("#pcSaveBtn")
+            await page.wait_for_selector("#pcConflictBar:not([hidden])")
+            assert await page.locator("#pcEntryLiteral").input_value() == "half-typed-val"
+
+            # 再読み込み（下書き破棄を確認）してもエディタ入力は維持される。
+            await page.click("#pcReloadBtn")
+            await page.wait_for_selector('dialog.confirm-dialog button[data-confirm-action="confirm"]')
+            await page.click('dialog.confirm-dialog button[data-confirm-action="confirm"]')
+            await page.wait_for_function(
+                "() => document.querySelector('#pcRevisionBadge')?.textContent.includes('revision: 3')"
+            )
+            assert await page.locator("#pcEntryLiteral").input_value() == "half-typed-val"
+
+            # エディタを閉じて未保存が無くなれば beforeunload は発火しない。
+            await page.click("#pcEntryCancelBtn")
+            bu_clean = await page.evaluate("""() => {
+                const ev = new Event('beforeunload', { cancelable: true });
+                window.dispatchEvent(ev);
+                return ev.defaultPrevented;
+            }""")
+            assert bu_clean is False
+            assert page_errors == []
+            await browser.close()
+
+    asyncio.run(scenario())
