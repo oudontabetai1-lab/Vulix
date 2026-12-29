@@ -29,7 +29,7 @@ from wscan.monitor import MonitorServer
 from wscan.traffic_reader import (
     MAX_PAGE_LIMIT,
     _RE_LINK_SENSITIVE_KEY,
-    _RE_LINK_USERINFO,
+    _redact_authority_userinfo,
     _make_preview,
     project_traffic_entry,
     read_traffic_log,
@@ -1143,15 +1143,18 @@ def test_redirect_location_both_paths_and_performance_bounds():
     assert elapsed < 5.0, f"project_traffic_entry too slow: {elapsed:.3f}s"
     assert "END_SEC" not in res1["url"]
 
-    # userinfo 正規表現の新旧等価性（固定シード無作為入力）と 10 万字 a: 繰り返しでの線形時間検証
+    # userinfo 伏せ字の単一 @ 等価性（固定シード無作為入力）と 10 万字 a: 繰り返しでの線形時間検証
     old_re = re.compile(r"\b(https?://)[^\s/?#@]+(?::[^\s/?#@]*)?@", re.IGNORECASE)
     rng = random.Random(20261225)
-    alphabet = "ab:01@/?# \t\n.-_%"
+    alphabet = "ab:01/?# \t\n.-_%"
     for _ in range(5_000):
         scheme = rng.choice(("http://", "https://", "HTTP://", "xhttp://", ""))
-        body = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 32)))
+        body = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 20)))
+        if rng.random() < 0.5:
+            body += "@" + "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 12)))
         sample = rng.choice(("", "prefix ", "next=")) + scheme + body
-        assert old_re.sub(r"\1<redacted>@", sample) == _RE_LINK_USERINFO.sub(r"\1<redacted>@", sample)
+        if "//" not in body:
+            assert old_re.sub(r"\1<redacted>@", sample) == _redact_authority_userinfo(sample)
 
     adversarial = "http://" + ("a:" * 50_000)
     assert len(adversarial) > 100_000

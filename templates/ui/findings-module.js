@@ -73,19 +73,44 @@
   }
 
   function redactAuthorityUserinfo(url) {
-    const m = /^(https?:\/\/|\/\/)/i.exec(url);
-    if (!m) return url;
-    const prefixEnd = m[1].length;
-    const rest = url.slice(prefixEnd);
-    let authEnd = rest.length;
-    for (const sep of ['/', '?', '#']) {
-      const idx = rest.indexOf(sep);
-      if (idx !== -1 && idx < authEnd) authEnd = idx;
+    if (!url || !url.includes('@')) return url;
+    const authStartRe = /\bhttps?:\/\/|(?:^|[?&#;=,\s])\/\//gi;
+    const endRootRe = /[/?#\s]/g;
+    const endEmbProtoRelRe = /[/?#\s]|[&;](?=[^&;=/?#@\s]+=)/g;
+    let out = '';
+    let pos = 0;
+    const n = url.length;
+    while (pos < n) {
+      authStartRe.lastIndex = pos;
+      const m = authStartRe.exec(url);
+      if (!m) {
+        out += url.slice(pos);
+        break;
+      }
+      const prefixEnd = m.index + m[0].length;
+      const matchedLower = m[0].toLowerCase();
+      const isProtoRelEmbedded = m.index > 0 && !matchedLower.endsWith('http://') && !matchedLower.endsWith('https://');
+      const endRe = isProtoRelEmbedded ? endEmbProtoRelRe : endRootRe;
+      endRe.lastIndex = prefixEnd;
+      const endM = endRe.exec(url);
+      let authEnd = endM ? endM.index : n;
+      let authority = url.slice(prefixEnd, authEnd);
+      if (url.slice(authEnd, authEnd + 2) === '//') {
+        const tm = /\bhttps?:$/i.exec(authority);
+        if (tm) {
+          authEnd = prefixEnd + tm.index;
+          authority = authority.slice(0, tm.index);
+        }
+      }
+      const at = authority.lastIndexOf('@');
+      if (at > 0) {
+        out += url.slice(pos, prefixEnd) + '<redacted>@' + authority.slice(at + 1);
+      } else {
+        out += url.slice(pos, authEnd);
+      }
+      pos = authEnd;
     }
-    const authority = rest.slice(0, authEnd);
-    const at = authority.lastIndexOf('@');
-    if (at === -1) return url;
-    return url.slice(0, prefixEnd) + '<redacted>@' + authority.slice(at + 1) + rest.slice(authEnd);
+    return out;
   }
 
   function redactLinkUrl(raw) {
@@ -106,10 +131,8 @@
       });
     }
     if (tail) {
-      tail = tail.replace(/([?&#;])([^&=?#;\s]+)=([^&#;\s]*)/g, function (match, sep, k, v) {
-        if (isSensitiveKey(k)) return sep + k + '=<redacted>';
-        if (/^(?:https?:\/\/|\/\/)/i.test(v)) return sep + k + '=' + redactAuthorityUserinfo(v);
-        return match;
+      tail = tail.replace(/([?&#;])([^&=?#;\s]+)=([^&#;\s]*)/g, function (match, sep, k) {
+        return isSensitiveKey(k) ? sep + k + '=<redacted>' : match;
       });
     }
     return before + tail;
