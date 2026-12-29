@@ -4667,12 +4667,12 @@ class ScanEngine:
         try:
             success = await self._auto_login(browser)
             if not success:
-                self._relogin_failed = True
                 assessment = getattr(browser, "last_login_assessment", None)
+                from .login_surface import FAILURE
+                self._relogin_failed = assessment is not None and assessment.state == FAILURE
                 self.wave_errors.append("authentication_incomplete:" +
                                         (",".join(assessment.reasons) if assessment else "unknown"))
         except Exception as exc:
-            self._relogin_failed = True
             console.print(f"  [yellow][Auth] 再ログイン失敗: {exc}[/yellow]")
             return False
         if success:
@@ -4828,12 +4828,12 @@ class ScanEngine:
         try:
             success = await self._auto_login(browser)
             if not success:
-                self._relogin_failed = True
                 assessment = getattr(browser, "last_login_assessment", None)
+                from .login_surface import FAILURE
+                self._relogin_failed = assessment is not None and assessment.state == FAILURE
                 self.wave_errors.append("authentication_incomplete:" +
                                         (",".join(assessment.reasons) if assessment else "unknown"))
         except Exception as exc:
-            self._relogin_failed = True
             console.print(f"  [yellow][Auth] 再ログイン失敗: {exc}[/yellow]")
             return False
         if success:

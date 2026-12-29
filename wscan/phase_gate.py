@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import collections
 import contextlib
 import hashlib
 import inspect
@@ -274,35 +273,123 @@ async def guard_browser(engine: Any, manager: Any) -> None:
     cdp = await browser.new_browser_cdp_session()
 
     pending: dict[str, Any] = {}
-    pending_keys: dict[tuple[str, str], collections.deque[str]] = {}
-
-    def _track(request_id: str, url: str, method: str, ticket: Any) -> None:
-        pending[request_id] = ticket
-        pending_keys.setdefault((url, method.upper()), collections.deque()).append(request_id)
+    network_requests: dict[str, str] = {}
+    request_networks: dict[str, str] = {}
+    request_frames: dict[str, str] = {}
+    frame_pages: dict[str, Any] = {}
+    main_frames: dict[Any, str] = {}
+    active_gotos: dict[Any, dict] = {}
+    network_gotos: dict[str, dict] = {}
+    waiting: dict[str, tuple[asyncio.Task, dict]] = {}
+    handing: set[str] = set()
+    finished: set[str] = set()
+    sessions: dict[Any, Any] = {}
+    watch_lock = asyncio.Lock()
 
     def _settle_id(request_id: str) -> None:
+        # 続行の handoff 中は、失敗・redirect・close が来ても戻るまで枠を保持する。
+        if request_id in handing:
+            finished.add(request_id)
+            return
         ticket = pending.pop(request_id, None)
         if ticket is None:
             return
-        key = (ticket.url, ticket.method.upper())
-        queue = pending_keys.get(key)
-        if queue is not None:
-            with contextlib.suppress(ValueError):
-                queue.remove(request_id)
-            if not queue:
-                pending_keys.pop(key, None)
+        network_id = request_networks.pop(request_id, None)
+        if network_id and network_requests.get(network_id) == request_id:
+            network_requests.pop(network_id, None)
+        request_frames.pop(request_id, None)
+        finished.discard(request_id)
         owner.settle_send(ticket)
 
-    def _on_request_failed(request: Any) -> None:
-        key = (getattr(request, "url", ""), str(getattr(request, "method", "GET")).upper())
-        queue = pending_keys.get(key)
-        while queue:
-            rid = queue.popleft()
-            if rid in pending:
+    def _on_loading_failed(event: dict) -> None:
+        # Fetch.networkId と Network.requestId だけで対応付ける。URL/method は使わない。
+        if rid := network_requests.get(event["requestId"]):
+            _settle_id(rid)
+
+    def _on_network_request(event: dict, page: Any) -> None:
+        if frame_id := event.get("frameId"):
+            frame_pages[frame_id] = page
+        nav = active_gotos.get(page)
+        if nav is not None and event.get("type") == "Document" and frame_id == main_frames.get(page):
+            nav["networks"].add(event["requestId"])
+            network_gotos[event["requestId"]] = nav
+            nav["ambiguous"] = len(nav["networks"]) != 1
+
+    def protect_goto(page: Any) -> None:
+        goto, lock = page.goto, asyncio.Lock()
+
+        async def guarded_goto(*args: Any, **kwargs: Any):
+            async with lock:
+                nav = {"page": page, "cancelled": False, "ambiguous": False, "networks": set()}
+                active_gotos[page] = nav
+                try:
+                    return await goto(*args, **kwargs)
+                except BaseException:
+                    nav["cancelled"] = True
+
+                    async def cancel_waiting() -> None:
+                        for rid, (task, token) in list(waiting.items()):
+                            if token is nav:
+                                task.cancel()
+                                await asyncio.gather(task, return_exceptions=True)
+                                with contextlib.suppress(Exception):
+                                    await cdp.send("Fetch.failRequest", {"requestId": rid, "errorReason": "Aborted"})
+
+                    cleanup = asyncio.ensure_future(cancel_waiting())
+                    while not cleanup.done():
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await asyncio.shield(cleanup)
+                    raise  # 取消完了まで待ち、元の timeout / cancel / AbortScan を返す。
+                finally:
+                    active_gotos.pop(page, None)
+                    if not nav["cancelled"]:
+                        for nid in nav["networks"]:
+                            network_gotos.pop(nid, None)
+
+        page.goto = guarded_goto
+
+    def _settle_page(page: Any) -> None:
+        for rid, frame_id in list(request_frames.items()):
+            if frame_pages.get(frame_id) is page:
                 _settle_id(rid)
-                break
-        if queue is not None and not queue:
-            pending_keys.pop(key, None)
+        for nid, nav in list(network_gotos.items()):
+            if nav["page"] is page:
+                network_gotos.pop(nid, None)
+
+    def _remember_frames(tree: dict, page: Any) -> None:
+        frame_pages[tree["frame"]["id"]] = page
+        for child in tree.get("childFrames", ()):
+            _remember_frames(child, page)
+
+    async def watch_pages(*, new_pages: bool = False) -> None:
+        # Network は browser session には無い。通常 iframe は親、別 process は frame session で観測。
+        async with watch_lock:
+            for context in browser.contexts:
+                for page in context.pages:
+                    if not new_pages and page not in watched_pages:
+                        continue
+                    for target in (page, *page.frames[1:]):
+                        if target in sessions:
+                            continue
+                        try:
+                            session = await context.new_cdp_session(target)
+                            session.on("Network.loadingFailed", _on_loading_failed)
+                            session.on("Network.requestWillBeSent", lambda e, p=page: _on_network_request(e, p))
+                            await session.send("Network.enable")
+                            tree = await session.send("Page.getFrameTree")
+                            _remember_frames(tree["frameTree"], page)
+                            if target is page:
+                                main_frames[page] = tree["frameTree"]["frame"]["id"]
+                            sessions[target] = session
+                        except Exception:
+                            sessions[target] = None  # identity が無ければ close まで精算しない。
+                    if page not in watched_pages:
+                        watched_pages.add(page)
+                        protect_goto(page)
+                        page.on("close", lambda p=page: _settle_page(p))
+                        page.on("framenavigated", lambda frame: sessions.pop(frame, None))
+
+    watched_pages: set = set()
 
     def _settle_all(*_args: Any) -> None:
         for rid in list(pending):
@@ -314,8 +401,18 @@ async def guard_browser(engine: Any, manager: Any) -> None:
     async def harden(context) -> None:
         await context.add_init_script(_HARDEN_SCRIPT)
         await context.route_web_socket("**/*", close_websocket)
-        if hasattr(context, "on"):
-            context.on("requestfailed", _on_request_failed)
+        context.on("close", lambda: [_settle_page(p) for p in watched_pages if p.context is context])
+        # 新 page の初期化は Fetch の停止中に待たない（初回 navigation と相互待ちになる）。
+        if hasattr(context, "new_page"):
+            new_page = context.new_page
+
+            async def watched_page(*args: Any, **kwargs: Any):
+                page = await new_page(*args, **kwargs)
+                await watch_pages(new_pages=True)
+                return page
+
+            context.new_page = watched_page
+            context.on("page", lambda _page: asyncio.ensure_future(watch_pages(new_pages=True)))
 
     new_context = browser.new_context
 
@@ -332,7 +429,7 @@ async def guard_browser(engine: Any, manager: Any) -> None:
 
     tasks: set = set()
 
-    async def decide(event: dict) -> None:
+    async def decide(event: dict, nav: dict | None) -> None:
         request_id = event["requestId"]
         answer = {"requestId": request_id}
         if "responseStatusCode" in event or "responseErrorReason" in event:
@@ -348,32 +445,72 @@ async def guard_browser(engine: Any, manager: Any) -> None:
             _settle_id(prev_id)
         request, ticket = event["request"], None
         try:
+            await watch_pages()
             try:
+                if nav is not None and (nav["cancelled"] or nav["ambiguous"]):
+                    if nav["ambiguous"] and hasattr(engine, "wave_errors"):
+                        engine.wave_errors.append("phase_navigation_identity_ambiguous")
+                    raise PhaseFenceBlocked("navigation_cancelled")
+                # 上限 1 で header 待ちが残ると navigation は呼出元の timeout まで待つ。
                 ticket = await owner.reserve_send_async(
                     request["url"], request["method"],
                     str(event.get("resourceType") or "other").lower(),
                 )
+                await asyncio.sleep(0)  # 予約後・dispatch 前の取消も未送信として回収する。
+                if nav is not None and (nav["cancelled"] or nav["ambiguous"]):
+                    if nav["ambiguous"] and hasattr(engine, "wave_errors"):
+                        engine.wave_errors.append("phase_navigation_identity_ambiguous")
+                    raise PhaseFenceBlocked("navigation_cancelled")
                 owner.dispatch_send(ticket)
-            except Exception:
+            except BaseException as exc:
                 if ticket is not None:
                     owner.settle_send(ticket)
+                if not isinstance(exc, Exception):
+                    raise
                 await cdp.send("Fetch.failRequest", {**answer, "errorReason": "BlockedByClient"})
                 return
-            _track(request_id, request["url"], request["method"], ticket)
-            try:
-                await cdp.send("Fetch.continueRequest", answer)
-            except Exception:
-                # 続行できなくても送信確定済みなので使った数は残し、枠だけ返す。
-                _settle_id(request_id)
+            finally:
+                waiting.pop(request_id, None)
+            pending[request_id] = ticket
+            request_frames[request_id] = event.get("frameId", "")
+            if network_id := event.get("networkId"):
+                network_requests[network_id] = request_id
+                request_networks[request_id] = network_id
+            handing.add(request_id)
+            handoff = asyncio.ensure_future(cdp.send("Fetch.continueRequest", answer))
+            tasks.add(handoff)
+
+            def handed_off(task: asyncio.Future) -> None:
+                tasks.discard(task)
+                handing.discard(request_id)
+                if task.cancelled() or task.exception() is not None:
+                    # 続行できなくても使用数は残す。呼出元の取消だけでは精算しない。
+                    finished.add(request_id)
+                if request_id in finished:
+                    _settle_id(request_id)
+
+            handoff.add_done_callback(handed_off)
+            await asyncio.shield(handoff)
         except Exception:
             pass  # 応答できなければ要求は止まったまま（送られない）
 
     def on_paused(event: dict) -> None:
-        task = asyncio.ensure_future(decide(event))
+        nav = None
+        if "responseStatusCode" not in event and "responseErrorReason" not in event and event.get("resourceType") == "Document":
+            page = frame_pages.get(event.get("frameId"))
+            if page is not None and event.get("frameId") == main_frames.get(page):
+                nav = network_gotos.get(event.get("networkId"))
+                if nav is None and page in active_gotos:
+                    nav = active_gotos[page]
+                    nav["ambiguous"] = True  # Network identity が不明な main Document は送らない。
+        task = asyncio.ensure_future(decide(event, nav))
+        if nav is not None:
+            waiting[event["requestId"]] = (task, nav)
         tasks.add(task)
         task.add_done_callback(tasks.discard)
 
     cdp.on("Fetch.requestPaused", on_paused)
+    await watch_pages(new_pages=True)
     await cdp.send("Fetch.enable", {
         "patterns": [
             {"urlPattern": "*", "requestStage": "Request"},
@@ -408,10 +545,9 @@ def body_read_would_send(manager: Any, response: Any) -> bool:
 # ── 事実と開始前の判定 ────────────────────────────────────────────────────
 
 
-def policy_fingerprint(engine: Any) -> str:
-    """送信範囲の規則（ScopePolicy と target_only）の安定した指紋（秘密を含まない）。"""
+def _policy_rules(engine: Any) -> dict:
     policy = ScopePolicy.from_engine(engine)
-    payload = json.dumps({
+    return {
         "target_urls": sorted(policy.target_urls),
         "access_urls": sorted(policy.access_urls),
         "exclude_urls": sorted(policy.exclude_urls),
@@ -419,7 +555,18 @@ def policy_fingerprint(engine: Any) -> str:
         "allow_external": policy.allow_external,
         "allowed_external_origins": sorted(policy.allowed_external_origins),
         "target_only": bool(getattr(engine, "target_only", False)),
-    }, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    }
+
+
+def policy_fingerprint(engine: Any) -> str:
+    """保存する指紋は伏せた規則から作る。実行中の変化はメモリ上の規則で比較する。"""
+    from .url_scope import redact_url
+    from .output_masks import mask
+
+    rules = {key: [mask(redact_url(u)) for u in value] if isinstance(value, list)
+             else mask(redact_url(value)) if isinstance(value, str) else value
+             for key, value in _policy_rules(engine).items()}
+    payload = json.dumps(rules, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return "policy-" + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
@@ -446,13 +593,15 @@ def send_facts(engine: Any, owner: Any, url: str = "", method: str = "GET",
     artifacts = state.artifact_refs
     required_kinds = pc.PHASE_REQUIRED_ARTIFACTS.get(state.phase, (pc.ArtifactKind.SCAN_CONTEXT,))
     present_kinds = {a.kind for a in artifacts}
-    current_policy = policy_fingerprint(engine)
+    current_policy = getattr(owner, "_send_policy_revision", None) or policy_fingerprint(engine)
     # prepare() で指紋を束縛した後は、送信ごとに開始時の範囲規則との一致を確かめる。
     policy_current = (
         all(a.policy_revision == current_policy for a in artifacts)
         if any(a.policy_revision != "policy-v1" for a in artifacts)
         else True
     )
+    bound_rules = getattr(owner, "_send_policy_rules", None)
+    policy_current = policy_current and (bound_rules is None or _policy_rules(engine) == bound_rules)
     # 失効後に自動再ログインまで失敗したときだけ session_valid を偽にする（再ログイン自身は止めない）。
     session_current = (
         not bool(getattr(engine, "_relogin_failed", False))
@@ -523,7 +672,9 @@ def prepare(engine: Any) -> Any:
     if reasons := unsupported_reasons(engine, owner):
         raise PhaseUnsupported(reasons)
     if hasattr(owner, "bind_policy_revision"):
-        owner.bind_policy_revision(policy_fingerprint(engine))
+        owner._send_policy_rules = _policy_rules(engine)
+        owner._send_policy_revision = policy_fingerprint(engine)
+        owner.bind_policy_revision(owner._send_policy_revision)
     owner.fact_provider = lambda url, method, resource_type: send_facts(
         engine, owner, url, method, resource_type)
     limit = owner.execution_state.budget_ref.limits.get("concurrency")

@@ -335,6 +335,24 @@ def test_without_authority_nothing_changes(tmp_path):
         assert phase_gate.client_kwargs(_engine(owner), kwargs) is kwargs
         with phase_gate.send_guard(owner, URL):
             pass
+        calls, error = [], RuntimeError("fixture: original navigation error")
+
+        async def native_goto(*args, **kwargs):
+            calls.append((args, kwargs))
+            raise error
+
+        page = SimpleNamespace(goto=native_goto)
+        browser = SimpleNamespace(contexts=[SimpleNamespace(pages=[page])])
+
+        async def unchanged():
+            await phase_gate.guard_browser(_engine(owner), SimpleNamespace(_browser=browser))
+            assert page.goto is native_goto
+            with pytest.raises(RuntimeError) as caught:
+                await page.goto(URL, timeout=123)
+            assert caught.value is error
+
+        asyncio.run(unchanged())
+        assert calls == [((URL,), {"timeout": 123})]
     assert recording.execution_state.budget_ref.used.get("target_requests", 0) == 0
 
 
@@ -843,7 +861,10 @@ def test_r4_send_facts_tracks_artifact_validity_and_mid_scan_policy_or_session_d
     async def fake_auto_login(_br):
         # 再ログイン自身の送信は session_valid=True のまま通る
         during_relogin_allowed.append(owner_sess.fact_provider("http://127.0.0.1:9000/login", "POST", "")["session_valid"])
-        return relogin_outcomes.pop(0)
+        from wscan.login_surface import LoginAssessment, FAILURE, SUCCESS
+        success = relogin_outcomes.pop(0)
+        _br.last_login_assessment = LoginAssessment(SUCCESS if success else FAILURE)
+        return success
 
     sess_engine._auto_login = fake_auto_login
     # 1 回目: 401 検知 → 再ログイン成功 → 継続して送信できる
@@ -859,6 +880,486 @@ def test_r4_send_facts_tracks_artifact_validity_and_mid_scan_policy_or_session_d
             client.get(URL)
     assert owner_sess.fence_active()
     owner_sess.close()
+
+
+@pytest.mark.parametrize("outcome", ["exception", "incomplete", "challenge", None])
+@pytest.mark.parametrize("forced", [False, True])
+def test_uncertain_relogin_does_not_invalidate_authoritative_session(tmp_path, outcome, forced):
+    from wscan.engine import ScanEngine
+    from wscan.login_surface import LoginAssessment
+
+    owner = _owner(tmp_path)
+    engine = ScanEngine(
+        url=URL, output_dir=str(tmp_path / "scan"), checks=["security_headers"],
+        llm_provider="none", open_report=False, enable_ai_analysis=False,
+        enable_component_intel=False, enable_tls_scan=False, phase_owner=owner,
+        login_url=URL + "/login", auth_user="fixture", auth_pass="fixture-pass",
+    )
+    phase_gate.prepare(engine)
+    browser = SimpleNamespace(auto_login=True, last_login_assessment=None, auth_user="fixture", auth_pass="fixture-pass")
+    engine._browser = browser
+
+    async def login(_browser):
+        if outcome == "exception":
+            raise ConnectionError("fixture")
+        browser.last_login_assessment = LoginAssessment(outcome) if outcome else None
+        return False
+
+    engine._auto_login = login
+    try:
+        result = (engine._force_relogin(URL) if forced else
+                  engine._relogin_if_needed(browser, status=401, final_url=URL, body=""))
+        assert not asyncio.run(result)
+        assert owner.fact_provider(URL, "GET", "")["session_valid"]
+        assert not getattr(engine, "_relogin_failed", False)
+    finally:
+        owner.close()
+
+
+def test_forced_relogin_definite_failure_invalidates_session(tmp_path):
+    from wscan.engine import ScanEngine
+    from wscan.login_surface import LoginAssessment, FAILURE
+
+    owner = _owner(tmp_path)
+    engine = ScanEngine(url=URL, output_dir=str(tmp_path / "scan"), checks=["security_headers"],
+                        llm_provider="none", open_report=False, enable_ai_analysis=False,
+                        enable_component_intel=False, enable_tls_scan=False, phase_owner=owner,
+                        login_url=URL + "/login", auth_user="fixture", auth_pass="fixture-pass")
+    phase_gate.prepare(engine)
+    engine._browser = SimpleNamespace(auto_login=True, auth_user="fixture", auth_pass="fixture-pass",
+                                      last_login_assessment=LoginAssessment(FAILURE))
+
+    async def rejected(_browser):
+        return False
+
+    engine._auto_login = rejected
+    try:
+        assert not asyncio.run(engine._force_relogin(URL))
+        assert not owner.fact_provider(URL, "GET", "")["session_valid"]
+    finally:
+        owner.close()
+
+
+def test_policy_fingerprint_redacts_secrets_but_live_rules_detect_secret_changes(tmp_path, monkeypatch):
+    from wscan.engine import ScanEngine
+
+    owner = _owner(tmp_path)
+    url = "http://fixture:fixture-password@127.0.0.1:9000/app?token=fixture-token"
+    engine = ScanEngine(
+        url=url, output_dir=str(tmp_path / "scan"), checks=["security_headers"],
+        llm_provider="none", open_report=False, enable_ai_analysis=False,
+        enable_component_intel=False, enable_tls_scan=False, phase_owner=owner,
+    )
+    hashed = []
+    sha256 = phase_gate.hashlib.sha256
+    monkeypatch.setattr(phase_gate.hashlib, "sha256", lambda data: (hashed.append(data), sha256(data))[1])
+    try:
+        engine.target_urls = [url]
+        phase_gate.prepare(engine)
+        original = phase_gate.policy_fingerprint(engine)
+        assert owner.fact_provider(URL, "GET", "")["policy_valid"]
+        engine.target_urls = [url.replace("fixture-token", "changed-token")]
+        assert phase_gate.policy_fingerprint(engine) == original
+        assert not owner.fact_provider(URL, "GET", "")["policy_valid"]
+        for raw in hashed:
+            assert not any(value in raw for value in (b"fixture-password", b"fixture-token", b"changed-token"))
+        assert "_send_policy_rules" not in (tmp_path / "scan" / "checkpoint.json").read_text()
+    finally:
+        owner.close()
+
+
+class _EventSurface:
+    def __init__(self):
+        self.events = {}
+
+    def on(self, name, callback):
+        self.events.setdefault(name, []).append(callback)
+
+    def emit(self, name, event=None):
+        for callback in self.events.get(name, ()):
+            callback() if event is None else callback(event)
+
+
+async def _browser_guard_fixture(owner, native_goto=None, engine=None):
+    cdp, network, page, context, browser = (_EventSurface() for _ in range(5))
+    page.frames = [object()]
+    page.context = context
+    context.pages = [page]
+    browser.contexts = [context]
+
+    async def send(method, params=None):
+        if method == "Page.getFrameTree":
+            return {"frameTree": {"frame": {"id": "frame"}}}
+
+    async def session(*_):
+        return network
+
+    async def root_session():
+        return cdp
+
+    async def nothing(*_):
+        pass
+
+    cdp.send = network.send = send
+    context.new_cdp_session = session
+    context.add_init_script = context.route_web_socket = nothing
+    page.goto = native_goto or nothing
+    browser.new_context = nothing
+    browser.new_browser_cdp_session = root_session
+    await phase_gate.guard_browser(engine or _engine(owner), SimpleNamespace(_browser=browser))
+    return cdp, network, page, context, browser
+
+
+def _paused(rid, **extra):
+    return dict(requestId=rid, networkId="network-" + rid, frameId="frame",
+                request={"url": URL, "method": "GET"}, resourceType="Fetch", **extra)
+
+
+async def _flush_events():
+    for _ in range(8):
+        await asyncio.sleep(0)
+
+
+def test_same_url_failure_cannot_settle_another_request_during_handoff(tmp_path):
+    owner = _owner(tmp_path)
+
+    async def exercise():
+        cdp, network, _, context, _ = await _browser_guard_fixture(owner)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def send(method, params=None):
+            if method == "Fetch.continueRequest" and params["requestId"] == "first":
+                entered.set()
+                await release.wait()
+
+        cdp.send = send
+        cdp.emit("Fetch.requestPaused", _paused("first"))
+        await entered.wait()
+        cdp.emit("Fetch.requestPaused", _paused("second"))
+        await _flush_events()
+        context.emit("requestfailed", SimpleNamespace(url=URL, method="GET"))
+        network.emit("Network.loadingFailed", {"requestId": "network-second"})
+        cdp.emit("Fetch.requestPaused", _paused("second", responseErrorReason="Aborted"))
+        await _flush_events()
+        assert owner.in_flight_count == 1
+        _cancel(owner, pc.ControlCommandKind.PAUSE)
+        assert owner.execution_state.status == pc.Status.STOPPING
+        release.set()
+        await _flush_events()
+        assert owner.execution_state.status == pc.Status.STOPPING
+        cdp.emit("Fetch.requestPaused", _paused("first", responseStatusCode=200))
+        await _flush_events()
+        assert owner.execution_state.status == pc.Status.PAUSED
+        assert _counts(owner) == (2, 0, 0)
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        owner.close()
+
+
+@pytest.mark.parametrize("terminal", ["failure", "response", "page", "context", "browser", "error", "cancel"])
+def test_browser_terminal_events_wait_for_handoff_return(tmp_path, terminal):
+    owner = _owner(tmp_path)
+
+    async def exercise():
+        cdp, network, page, context, browser = await _browser_guard_fixture(owner)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def send(method, params=None):
+            if method == "Fetch.continueRequest":
+                entered.set()
+                await release.wait()
+                if terminal == "error":
+                    raise ConnectionError("fixture")
+
+        cdp.send = send
+        cdp.emit("Fetch.requestPaused", _paused("first"))
+        await entered.wait()
+        if terminal in ("failure", "cancel"):
+            network.emit("Network.loadingFailed", {"requestId": "network-first"})
+            if terminal == "cancel":
+                for task in asyncio.all_tasks():
+                    if task.get_coro().__qualname__.endswith("guard_browser.<locals>.decide"):
+                        task.cancel()
+        elif terminal == "response":
+            cdp.emit("Fetch.requestPaused", _paused("first", responseStatusCode=200))
+        elif terminal in ("page", "context"):
+            (page if terminal == "page" else context).emit("close")
+        elif terminal == "browser":
+            browser.emit("disconnected")
+        await _flush_events()
+        _cancel(owner, pc.ControlCommandKind.PAUSE)
+        assert owner.in_flight_count == 1
+        assert owner.execution_state.status == pc.Status.STOPPING
+        release.set()
+        await _flush_events()
+        assert owner.in_flight_count == 0
+        assert owner.execution_state.status == pc.Status.PAUSED
+        network.emit("Network.loadingFailed", {"requestId": "network-first"})
+        page.emit("close")
+        browser.emit("disconnected")
+        assert _counts(owner) == (1, 0, 0)
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        owner.close()
+
+
+def test_browser_unknown_identity_keeps_slot_until_page_close(tmp_path):
+    owner = _owner(tmp_path, budget_limits={"concurrency": 1})
+
+    async def exercise():
+        cdp, network, page, context, _ = await _browser_guard_fixture(owner)
+        event = _paused("unknown")
+        del event["networkId"]
+        cdp.emit("Fetch.requestPaused", event)
+        await _flush_events()
+        network.emit("Network.loadingFailed", {"requestId": "unrelated"})
+        context.emit("requestfailed", SimpleNamespace(url=URL, method="GET"))
+        assert owner.in_flight_count == 1
+        page.emit("close")
+        assert owner.in_flight_count == 0
+        ticket = await owner.reserve_send_async(URL)
+        owner.settle_send(ticket)
+        assert _counts(owner) == (1, 0, 0)
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        owner.close()
+
+
+@pytest.mark.parametrize("stage", ["waiting", "reserved", "dispatched"])
+@pytest.mark.parametrize("failure", ["timeout", "cancel", "abort", "fail_request"])
+def test_goto_failure_cancels_only_unsent_document_at_each_reservation_stage(tmp_path, stage, failure):
+    from playwright.async_api import TimeoutError as NavigationTimeout
+
+    owner = _owner(tmp_path, budget_limits={"concurrency": 1})
+
+    async def exercise():
+        fixture, calls = {}, []
+        fail, submitted, finish_handoff = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        error = AbortScan("fixture") if failure == "abort" else NavigationTimeout("fixture")
+
+        async def goto(*args, **kwargs):
+            cdp, network = fixture["cdp"], fixture["network"]
+            network.emit("Network.requestWillBeSent", {"requestId": "network-main", "frameId": "frame", "type": "Document"})
+            event = _paused("main")
+            event["resourceType"] = "Document"
+            cdp.emit("Fetch.requestPaused", event)
+            await fail.wait()
+            raise error
+
+        cdp, network, page, _, _ = await _browser_guard_fixture(owner, goto)
+        fixture.update(cdp=cdp, network=network)
+
+        async def send(method, params=None):
+            calls.append((method, params))
+            if method == "Fetch.continueRequest":
+                submitted.set()
+                await finish_handoff.wait()
+            if method == "Fetch.failRequest" and failure == "fail_request":
+                raise RuntimeError("fixture: failRequest failed")
+
+        cdp.send = send
+        old = None
+        if stage == "waiting":
+            old = owner.reserve_send(URL)
+            owner.dispatch_send(old)
+        elif stage == "reserved":
+            reserve = owner.reserve_send_async
+
+            async def reserved(*args):
+                ticket = await reserve(*args)
+                if failure == "cancel":
+                    task.cancel()
+                else:
+                    fail.set()  # 呼出元は予約後・dispatch 前に失敗を確定する。
+                return ticket
+
+            owner.reserve_send_async = reserved
+
+        task = asyncio.create_task(page.goto(URL))
+        if stage == "dispatched":
+            await submitted.wait()
+        else:
+            await _flush_events()
+        if failure == "cancel":
+            task.cancel()
+        else:
+            fail.set()
+        with pytest.raises(asyncio.CancelledError if failure == "cancel" else type(error)) as caught:
+            await task
+        if failure != "cancel":
+            assert caught.value is error
+        assert not owner._slot_waiters
+        if stage != "dispatched":
+            assert not any(method == "Fetch.continueRequest" for method, _ in calls)
+            assert any(method == "Fetch.failRequest" for method, _ in calls)
+            assert owner.execution_state.budget_ref.reserved["target_requests"] == 0
+            if old:
+                assert owner.in_flight_count == 1
+                owner.settle_send(old)
+            assert owner.in_flight_count == 0
+        else:
+            assert owner.in_flight_count == 1
+            assert not any(method == "Fetch.failRequest" for method, _ in calls)
+            network.emit("Network.loadingFailed", {"requestId": "network-main"})
+            assert owner.in_flight_count == 1  # handoff はまだ戻っていない。
+        finish_handoff.set()
+        await _flush_events()
+        assert owner.in_flight_count == 0
+        assert not owner._open_tickets
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        owner.close()
+
+
+def test_goto_timeout_does_not_cancel_fetch_image_iframe_or_other_page_waiters(tmp_path):
+    from playwright.async_api import TimeoutError as NavigationTimeout
+
+    owner = _owner(tmp_path, budget_limits={"concurrency": 1})
+
+    async def exercise():
+        fixture, continued = {}, []
+        fail = asyncio.Event()
+
+        async def goto(*args, **kwargs):
+            cdp, network = fixture["cdp"], fixture["network"]
+            network.emit("Network.requestWillBeSent", {"requestId": "network-main", "frameId": "frame", "type": "Document"})
+            event = _paused("main")
+            event["resourceType"] = "Document"
+            cdp.emit("Fetch.requestPaused", event)
+            await fail.wait()
+            raise NavigationTimeout("fixture")
+
+        cdp, network, page, _, _ = await _browser_guard_fixture(owner, goto)
+        fixture.update(cdp=cdp, network=network)
+
+        async def send(method, params=None):
+            if method == "Fetch.continueRequest":
+                continued.append(params["requestId"])
+                cdp.emit("Fetch.requestPaused", _paused(params["requestId"], responseStatusCode=200))
+
+        cdp.send = send
+        old = owner.reserve_send(URL)
+        owner.dispatch_send(old)
+        task = asyncio.create_task(page.goto(URL))
+        await _flush_events()
+        for rid, kind, frame in (("fetch", "Fetch", "frame"), ("image", "Image", "frame"),
+                                 ("iframe", "Document", "child"), ("other", "Document", "other-page")):
+            event = _paused(rid)
+            event.update(resourceType=kind, frameId=frame)
+            cdp.emit("Fetch.requestPaused", event)
+        await _flush_events()
+        fail.set()
+        with pytest.raises(NavigationTimeout):
+            await task
+        assert len(owner._slot_waiters) == 4
+        owner.settle_send(old)
+        for _ in range(40):
+            await _flush_events()
+            if len(continued) == 4 and not owner.in_flight_count:
+                break
+        assert set(continued) == {"fetch", "image", "iframe", "other"}
+        assert not owner._slot_waiters
+        assert owner.in_flight_count == 0
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        owner.close()
+
+
+@pytest.mark.parametrize("unknown", [True, False])
+def test_goto_ambiguous_document_identity_is_not_sent_and_records_reason(tmp_path, unknown):
+    from playwright.async_api import TimeoutError as NavigationTimeout
+
+    owner, fixture = _owner(tmp_path), {}
+    engine = SimpleNamespace(phase_owner=owner, wave_errors=[])
+
+    async def exercise():
+        async def goto(*args, **kwargs):
+            cdp, network = fixture["cdp"], fixture["network"]
+            if not unknown:
+                for rid in ("other", "main"):
+                    network.emit("Network.requestWillBeSent", {"requestId": "network-" + rid, "frameId": "frame", "type": "Document"})
+            event = _paused("main")
+            event["resourceType"] = "Document"
+            cdp.emit("Fetch.requestPaused", event)
+            await _flush_events()
+            raise NavigationTimeout("fixture")
+
+        cdp, network, page, _, _ = await _browser_guard_fixture(owner, goto, engine)
+        fixture.update(cdp=cdp, network=network)
+        with pytest.raises(NavigationTimeout):
+            await page.goto(URL)
+        assert _counts(owner) == (0, 0, 0)
+        assert "phase_navigation_identity_ambiguous" in engine.wave_errors
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        owner.close()
+
+
+def test_goto_cleanup_finishes_before_next_goto_and_late_paused_event_cannot_send(tmp_path):
+    from playwright.async_api import TimeoutError as NavigationTimeout
+
+    owner, fixture = _owner(tmp_path, budget_limits={"concurrency": 1}), {}
+
+    async def exercise():
+        calls, entered_fail, release_fail = [], asyncio.Event(), asyncio.Event()
+
+        async def goto(url, **kwargs):
+            calls.append(url)
+            rid = "first" if len(calls) == 1 else "next"
+            fixture["network"].emit("Network.requestWillBeSent", {
+                "requestId": "network-" + rid, "frameId": "frame", "type": "Document"})
+            if rid == "first":
+                fixture["cdp"].emit("Fetch.requestPaused", {**_paused(rid), "resourceType": "Document"})
+                await _flush_events()
+                raise NavigationTimeout("fixture")
+            return "next navigation"
+
+        cdp, network, page, _, _ = await _browser_guard_fixture(owner, goto)
+        fixture.update(cdp=cdp, network=network)
+        old = owner.reserve_send(URL)
+        owner.dispatch_send(old)
+        continued = []
+
+        async def send(method, params=None):
+            if method == "Fetch.failRequest":
+                entered_fail.set()
+                await release_fail.wait()
+            if method == "Fetch.continueRequest":
+                continued.append(params["requestId"])
+
+        cdp.send = send
+        first = asyncio.create_task(page.goto(URL))
+        await entered_fail.wait()
+        next_goto = asyncio.create_task(page.goto(URL + "/next"))
+        await _flush_events()
+        assert len(calls) == 1 and not first.done()
+        release_fail.set()
+        with pytest.raises(NavigationTimeout):
+            await first
+        assert await next_goto == "next navigation"
+        owner.settle_send(old)
+        # 別 session の遅い通知も、失敗した goto の network identity のまま拒否する。
+        cdp.emit("Fetch.requestPaused", {**_paused("first"), "resourceType": "Document"})
+        await _flush_events()
+        assert not continued
+        assert not owner._slot_waiters and not owner._open_tickets
+
+    try:
+        asyncio.run(asyncio.wait_for(exercise(), 2))
+    finally:
+        owner.close()
 
 
 def test_r5_r6_concurrency_limit_sync_refuse_async_wait_and_stopping_to_paused(tmp_path):

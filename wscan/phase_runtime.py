@@ -3379,7 +3379,7 @@ class PhaseRunOwner:
             with self._dispatch_lock:
                 self._close_admission(receipt.reason_code)
             return
-        # 正常にフェーズを通過したら、後続フェーズの前提成果物を READY で記録する。
+        # READY は部分的な観測も読めるという意味で、必要な作業の完了証明ではない。
         art_kind = None if interrupted else _PHASE_TRANSITION_ARTIFACT.get((from_phase, phase))
         if art_kind is not None and self.execution_state.phase == phase:
             with self._dispatch_lock, _lineage_commit_lock(self.output_base, self.lineage_id):

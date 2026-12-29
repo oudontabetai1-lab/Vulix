@@ -47,6 +47,7 @@ class Target:
         self.hits: list[str] = []
         self.on_hit = None
         self.delay: dict[str, float] = {}
+        self.close_paths: set[str] = set()
         target = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -57,6 +58,9 @@ class Target:
                 target.hits.append(self.path)
                 if target.on_hit:
                     target.on_hit(self.path)
+                if self.path in target.close_paths:
+                    self.close_connection = True
+                    return
                 time.sleep(target.delay.get(self.path, 0))
                 if self.path.startswith("/redirect"):
                     self.send_response(302)
@@ -539,12 +543,282 @@ def test_r5_r6_browser_concurrency_one_subresources_drain_and_abort_no_leak(targ
         owner_abort.close()
 
 
-def test_g2_header_route_fetch_with_concurrency_one_loads_and_counts_once(target, tmp_path, monkeypatch):
-    """G2: concurrency=1 で追加ヘッダの傍受が route.fetch に落ちても固まらず 1 送信を 1 と数える。"""
+def test_same_url_failure_during_handoff_cannot_confirm_pause(target, tmp_path):
+    """実 Chromium の barrier: 他要求の失敗で handoff 中の要求を精算しない。"""
+    from types import SimpleNamespace
+    from playwright.async_api import async_playwright
+
+    target.close_paths.add("/same")
+    owner = start_owner(tmp_path, target.url, ["security_headers"])
+    owner.fact_provider = lambda *_: dict.fromkeys(SEND_FACTS, True)
+    owner.advance_phase(pc.Phase.DISCOVER)
+
+    async def exercise():
+        held, release = asyncio.Event(), asyncio.Event()
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            try:
+                ctx = await browser.new_context()
+                page = await ctx.new_page()
+                cdp = await browser.new_browser_cdp_session()
+                native, first = cdp.send, []
+
+                def mark(event):
+                    if event["request"]["url"] == target.url + "same" and not first:
+                        first.append(event["requestId"])
+
+                async def delayed(method, params=None):
+                    if method == "Fetch.continueRequest" and first and params["requestId"] == first[0]:
+                        held.set()
+                        await release.wait()
+                    return await native(method, params)
+
+                async def session():
+                    return cdp
+
+                cdp.on("Fetch.requestPaused", mark)
+                cdp.send = delayed
+                browser.new_browser_cdp_session = session
+                await phase_gate.guard_browser(SimpleNamespace(phase_owner=owner), SimpleNamespace(_browser=browser))
+                await page.goto(target.url + "plain")
+                await page.evaluate("void fetch('/same').catch(()=>{})")
+                await asyncio.wait_for(held.wait(), 2)
+                async with page.expect_event("requestfailed"):
+                    await page.evaluate("void fetch('/same').catch(()=>{})")
+                await asyncio.sleep(.1)
+                assert owner.in_flight_count == 1
+                command(owner, pc.ControlCommandKind.PAUSE)
+                assert owner.execution_state.status == pc.Status.STOPPING
+                release.set()
+                for _ in range(100):
+                    if owner.execution_state.status == pc.Status.PAUSED:
+                        break
+                    await asyncio.sleep(.01)
+                assert owner.execution_state.status == pc.Status.PAUSED
+                received_at_pause = len(target.hits)
+                await asyncio.sleep(.15)
+                assert len(target.hits) == received_at_pause
+                assert owner.in_flight_count == 0
+            finally:
+                release.set()
+                await browser.close()
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        owner.close()
+
+
+@pytest.mark.parametrize("action", ["cancel", "page", "context"])
+def test_browser_cancel_navigation_and_close_release_concurrency_one(target, tmp_path, action):
+    from types import SimpleNamespace
+    from playwright.async_api import async_playwright
+
+    owner = start_owner(tmp_path, target.url, ["security_headers"], limits={"concurrency": 1})
+    owner.fact_provider = lambda *_: dict.fromkeys(SEND_FACTS, True)
+    owner.advance_phase(pc.Phase.DISCOVER)
+    entered, release = threading.Event(), threading.Event()
+
+    def on_hit(path):
+        if path == "/hang":
+            entered.set()
+            release.wait(3)
+
+    target.on_hit = on_hit
+
+    async def exercise():
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            try:
+                ctx = await browser.new_context()
+                page = await ctx.new_page()
+                await phase_gate.guard_browser(SimpleNamespace(phase_owner=owner), SimpleNamespace(_browser=browser))
+                await page.goto(target.url + "plain")
+                await page.evaluate("window.cancel=new AbortController(); void fetch('/hang',{signal:cancel.signal}).catch(()=>{})")
+                assert await asyncio.to_thread(entered.wait, 2)
+                assert owner.in_flight_count == 1
+                if action == "cancel":
+                    await page.evaluate("cancel.abort()")
+                elif action == "page":
+                    await page.close()
+                    page = await ctx.new_page()
+                else:
+                    await ctx.close()
+                    ctx = await browser.new_context()
+                    page = await ctx.new_page()
+                for _ in range(100):
+                    if not owner.in_flight_count:
+                        break
+                    await asyncio.sleep(.01)
+                assert owner.in_flight_count == 0
+                await page.goto(target.url + "done", timeout=2000)
+                assert "/done" in target.hits
+                assert owner.in_flight_count == 0
+                assert owner.execution_state.budget_ref.reserved["target_requests"] == 0
+            finally:
+                release.set()
+                await browser.close()
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
+        owner.close()
+
+
+@pytest.mark.parametrize("limit,finish", [(1, "response"), (1, "page"), (1, "context"), (2, "response")])
+def test_navigation_behind_header_wait_obeys_limit_and_caller_timeout(target, tmp_path, limit, finish):
+    from types import SimpleNamespace
+    from playwright.async_api import async_playwright, TimeoutError as NavigationTimeout
+
+    owner = start_owner(tmp_path, target.url, ["security_headers"], limits={"concurrency": limit})
+    owner.fact_provider = lambda *_: dict.fromkeys(SEND_FACTS, True)
+    owner.advance_phase(pc.Phase.DISCOVER)
+    entered, release = threading.Event(), threading.Event()
+
+    def on_hit(path):
+        if path == "/hang":
+            entered.set()
+            release.wait(5)
+
+    target.on_hit = on_hit
+
+    async def exercise():
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            try:
+                ctx = await browser.new_context()
+                page = await ctx.new_page()
+                await phase_gate.guard_browser(SimpleNamespace(phase_owner=owner), SimpleNamespace(_browser=browser))
+                await page.goto(target.url + "plain")
+                await page.evaluate("void fetch('/hang').catch(()=>{})")
+                assert await asyncio.to_thread(entered.wait, 2)
+                if limit == 1:
+                    with pytest.raises(NavigationTimeout):
+                        await page.goto(target.url + "next", timeout=300)
+                    assert "/next" not in target.hits
+                    assert owner.in_flight_count == 1
+                    assert owner.execution_state.budget_ref.reserved["target_requests"] == 0
+                else:
+                    await page.goto(target.url + "next", timeout=2000)
+                    assert target.hits.count("/next") == 1
+                if finish == "page":
+                    await page.close()
+                    page = await ctx.new_page()
+                elif finish == "context":
+                    await ctx.close()
+                    ctx = await browser.new_context()
+                    page = await ctx.new_page()
+                release.set()
+                for _ in range(100):
+                    if not owner.in_flight_count:
+                        break
+                    await asyncio.sleep(.01)
+                assert owner.in_flight_count == 0
+                await asyncio.sleep(.1)
+                assert target.hits.count("/next") == (0 if limit == 1 else 1)
+                assert not owner._slot_waiters
+                await page.goto(target.url + "done", timeout=2000)
+                assert "/done" in target.hits
+            finally:
+                release.set()
+                await browser.close()
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
+        owner.close()
+
+
+def test_authoritative_crawl_navigation_timeout_records_gap_without_completed_units(target, tmp_path):
+    from playwright.async_api import async_playwright
+
+    owner = start_owner(tmp_path, target.url, ["security_headers"], limits={"concurrency": 1})
+    engine = make_engine(target.url + "next", tmp_path / "scan", owner, ["security_headers"])
+    engine.navigation_retries = 0
+    engine._init_checkpoint()
+    owner.fact_provider = lambda *_: dict.fromkeys(SEND_FACTS, True)
+    owner.advance_phase(pc.Phase.DISCOVER)
+    entered, release = threading.Event(), threading.Event()
+    target.on_hit = lambda path: (entered.set(), release.wait(5)) if path == "/hang" else None
+
+    async def exercise():
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            try:
+                manager = engine._browser
+                manager._browser = browser
+                manager._context = await browser.new_context()
+                manager.page = await manager._context.new_page()
+                manager.timeout = 300
+                await phase_gate.guard_browser(engine, manager)
+                await manager.page.goto(target.url + "plain")
+                await manager.page.evaluate("void fetch('/hang').catch(()=>{})")
+                assert await asyncio.to_thread(entered.wait, 2)
+                assert await engine._phase_crawl() == []
+                assert "/next" not in target.hits
+                assert "TimeoutError" in manager.last_navigation_error
+                assert any(row["location"] == "navigation" and row["status"] == "error"
+                           for row in engine.scan_matrix)
+                assert engine.coverage_summary()["unreached"]
+                assert not engine.checkpoint.completed_units
+            finally:
+                release.set()
+                await browser.close()
+
+    try:
+        asyncio.run(exercise())
+        owner.advance_phase(pc.Phase.EXPLORE)
+        owner.advance_phase(pc.Phase.VALIDATE)
+        owner.finish_execution(engine._terminal_status())
+        assert owner.execution_state.status == pc.Status.PARTIAL
+    finally:
+        owner.close()
+
+
+@pytest.mark.parametrize("_repeat", range(5))
+def test_g2_header_route_fetch_with_concurrency_one_loads_and_counts_once(target, tmp_path, monkeypatch, _repeat):
+    """上限 1 で完走し、取消された handoff も含む各送信試行を 1 回だけ数える。"""
+    from collections import Counter
+    from urllib.parse import urlsplit
+
     async def no_cdp(*args):
         raise RuntimeError("fixture: CDP unavailable")
 
     monkeypatch.setattr(BrowserManager, "_attach_header_interception", no_cdp)
+    dispatched, request_paths, failed_handoffs = {}, {}, {}
+    dispatch, guard = PhaseRunOwner.dispatch_send, phase_gate.guard_browser
+
+    async def observed_guard(engine, manager):
+        cdp = await manager._browser.new_browser_cdp_session()
+        native_send = cdp.send
+        cdp.on("Fetch.requestPaused", lambda e: request_paths.__setitem__(
+            e["requestId"], urlsplit(e["request"]["url"]).path))
+
+        async def observed_send(method, params=None):
+            try:
+                return await native_send(method, params)
+            except Exception:
+                if method == "Fetch.continueRequest":
+                    rid = params["requestId"]
+                    failed_handoffs[rid] = request_paths[rid]
+                raise
+
+        async def session():
+            return cdp
+
+        cdp.send = observed_send
+        manager._browser.new_browser_cdp_session = session
+        await guard(engine, manager)
+
+    def counted_dispatch(self, ticket):
+        assert ticket.ticket_id not in dispatched
+        dispatch(self, ticket)
+        dispatched[ticket.ticket_id] = urlsplit(ticket.url).path
+
+    monkeypatch.setattr(phase_gate, "guard_browser", observed_guard)
+    monkeypatch.setattr(PhaseRunOwner, "dispatch_send", counted_dispatch)
     modes = []
 
     def hook(target, owner, engine, stopped_at):
@@ -565,4 +839,6 @@ def test_g2_header_route_fetch_with_concurrency_one_loads_and_counts_once(target
     used = owner.execution_state.budget_ref.used
     assert used["concurrency"] == 0
     assert owner.execution_state.budget_ref.reserved["target_requests"] == 0
-    assert used["target_requests"] == len(target.hits), (used["target_requests"], len(target.hits), target.hits)
+    assert used["target_requests"] == len(dispatched)
+    # 画面の移動で取り消された redirect は、CDP 続行失敗でも送信試行の使用数に残す。
+    assert Counter(dispatched.values()) == Counter(target.hits) + Counter(failed_handoffs.values())
