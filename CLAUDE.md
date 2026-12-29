@@ -161,6 +161,14 @@ Finalize の訪問として `PhaseRunOwner` に記録する（Plan と Attack �
 記録専用は系譜管理ファイルを作らず、checkpoint 内の execution と検査内の writer lock のみを使う。
 再開では元の検査 ID と履歴非継承を残して新しい記録を始める。書き手不在の実行は読取りで不明とし、保存内容を修復しない。
 
+権限付きの owner（記録専用でない。現状は内部の土台で CLI・画面・API からは作らない）を渡した検査だけ、
+対象への送信を `phase_gate.py` が owner の `reserve_send`→`dispatch_send`→`settle_send` に通す。通ることを
+確かめたのは試した経路に限る。先読み規則の除去は普通の画面で試した形では外れるだけで、画面側が妨げれば
+外れない（残る形は `_HARDEN_SCRIPT` の前のコメント。閉じるまで入口を作らない）。
+使用数は checkpoint の `budget_ref` が唯一の台帳で、保存は fsync し、失敗したら送らない。止められない構成は
+`phase_gate._UNCONTROLLED` が開始前に断る。browser は Worker・SharedWorker・WebSocket 等を無効にし、
+本文が手元に残らない型の `response.body()` は読まない（Playwright が判定の外で取り直すため）。
+
 ### 主要モジュール（`wscan/`）
 | モジュール | 役割 |
 |---|---|
@@ -169,6 +177,7 @@ Finalize の訪問として `PhaseRunOwner` に記録する（Plan と Attack �
 | `browser.py` | Playwright 操作。`NetworkCapture` が全 HTTP を捕捉（`request_logger` へ送る） |
 | `monitor.py` | FastAPI+WebSocket ダッシュボード（`MonitorServer`）。**`None` でも動く**（`--no-monitor`/バッチ） |
 | `phase_contract.py` / `phase_runtime.py` | 5フェーズの型・遷移 reducer と単一 checkpoint owner。通常検査の記録専用訪問、commit 後の読取り投影、writer lease の解放を管理。authority は既定のまま維持し、記録専用を送信証拠へ昇格させない |
+| `phase_gate.py` | 権限付きの検査の送信口（httpx transport・browser 全体の CDP Fetch・APIRequestContext・TLS handshake）と開始前の拒否一覧。**対象へ送る経路を足すときは必ず通す**（httpx は `engine.httpx_client_kwargs` か `phase_gate.client_kwargs`） |
 | `attack_planner.py` / `action_plan.py` | 攻撃計画とデータ構造 |
 | `adaptive_payload.py` / `payload_gen.py` / `payload_encoder.py` / `payload_learning.py` | バイパス生成(LLM)・ペイロード生成/符号化/成功率学習 |
 | `context_mutator.py` | **LLM不要**の決定論的な文脈適応ミューテーション（反射文脈判定＋breakout合成、純粋関数） |

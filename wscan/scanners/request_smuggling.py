@@ -18,7 +18,7 @@ indicators such as:
 
 This scanner operates at the HTTP level (httpx), bypassing Playwright.
 """
-from .. import output_masks
+from .. import output_masks, phase_gate
 from contextlib import contextmanager, nullcontext
 import time
 from urllib.parse import urlparse
@@ -242,7 +242,7 @@ class RequestSmugglingScanner(BaseScanner):
             hooks = dict(kwargs.get("event_hooks") or {})
             hooks["request"] = [scope_hook, *(hooks.get("request") or [])]
             kwargs["event_hooks"] = hooks
-        return httpx.AsyncClient(**kwargs)
+        return httpx.AsyncClient(**phase_gate.client_kwargs(self.engine, kwargs))
 
     def _evidence_gap(self, reason: str) -> None:
         self._record_scan_note(reason)

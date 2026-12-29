@@ -10,6 +10,7 @@ from difflib import SequenceMatcher
 from typing import Optional, TYPE_CHECKING
 from urllib.parse import urlparse
 
+from wscan import phase_gate
 from wscan.injection_point import InjectionPoint
 
 from wscan.scanner_contract import (
@@ -1329,7 +1330,7 @@ class SQLiScanner(BaseScanner):
             # worker は持たないので、scan note の宛先は親から取る。
             browser.on_proxy_error = getattr(
                 getattr(self.browser, "_real", self.browser), "on_proxy_error", None)
-            await browser.init()
+            await phase_gate.init_guarded_browser(getattr(self, "engine", None), browser)
             browser_token = self._browser_override.set(browser)
             try:
                 await self.log_payload_test(

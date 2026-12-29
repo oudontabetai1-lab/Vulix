@@ -108,6 +108,42 @@ class PhaseFenceBlocked(Exception):
         super().__init__(message or self.reason_code)
 
 
+# 権限付きの送信で、呼び出し元が毎回明示する事実。欠ければ送らない（GuardFacts の楽観的な既定値を使わない）。
+SEND_FACTS: tuple[str, ...] = (
+    "registered_capability", "action_in_scope", "scope_valid", "grants_valid", "session_valid",
+    "policy_valid", "artifacts_valid", "prerequisites_current", "explicit_approval_covers",
+    "plan_review_completed",
+)
+# これで閉じた検査は再開を待たずに止める（pause と違い、待っても解けない）。
+_STOP_REASONS = frozenset({
+    "budget_exhausted", "budget_unknown", "persistence_failed",
+    "facts_unavailable", "scope_changed", "artifact_stale",
+    "auth_revalidation_required", "approval_required", "unsupported_execution_contract",
+})
+# 検査全体ではなく、その 1 送信だけ拒否する理由（他は run 全体の admission を閉じる）。
+_PER_REQUEST_DENIALS = frozenset({"action_out_of_scope", "concurrency_limit_reached"})
+
+# 正常なフェーズ遷移で生成する成果物種別（PHASE_REQUIRED_ARTIFACTS と対になる）。
+_PHASE_TRANSITION_ARTIFACT: Mapping[tuple[pc.Phase, pc.Phase], pc.ArtifactKind] = {
+    (pc.Phase.DISCOVER, pc.Phase.EXPLORE): pc.ArtifactKind.SURFACE_MODEL,
+    (pc.Phase.EXPLORE, pc.Phase.VALIDATE): pc.ArtifactKind.PROBE_OBSERVATIONS,
+    (pc.Phase.VALIDATE, pc.Phase.FINALIZE): pc.ArtifactKind.VERIFICATION_RESULT,
+}
+
+
+@dataclass
+class SendTicket:
+    """送信 1 回分の予約。``dispatched`` になるまでは送信中に数えない。"""
+
+    ticket_id: str
+    url: str
+    method: str
+    resource_type: str = ""
+    owner_epoch: int = 0
+    dispatched: bool = False
+    closed: bool = False
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
@@ -167,7 +203,12 @@ def _ensure_confined_dir(base_dir: Path, *parts: str) -> Path:
     return cur
 
 
-def _atomic_write_json_0600(path: Path, payload: Mapping[str, Any]) -> None:
+def _atomic_write_json_0600(
+    path: Path,
+    payload: Mapping[str, Any],
+    *,
+    strict_dir_fsync: bool = False,
+) -> None:
     """Atomically write JSON with fsync, 0o600 permissions, and output masking."""
     _ensure_not_symlink(path.parent)
     _ensure_not_symlink(path)
@@ -199,7 +240,8 @@ def _atomic_write_json_0600(path: Path, payload: Mapping[str, Any]) -> None:
                 finally:
                     os.close(dir_fd)
             except OSError:
-                pass
+                if strict_dir_fsync:
+                    raise
     except Exception:
         with contextlib.suppress(OSError):
             tmp_path.unlink(missing_ok=True)
@@ -1434,11 +1476,11 @@ def _default_budget_snapshot(
     reserved: Mapping[str, int | float] | None = None,
     revision: int = 1,
 ) -> pc.BudgetSnapshot:
-    lim = dict(limits or {"target_requests": 1000, "active_seconds": 3600, "work_steps": 1000})
-    usd = {k: 0 for k in lim}
+    lim = dict(limits or {})  # 上限は指定されたものだけ（内部の既定値を上限にしない）
+    usd = {k: 0 for k in ("target_requests", "active_seconds", "work_steps", "concurrency", *lim)}
     if used:
         usd.update(dict(used))
-    res = {k: 0 for k in lim}
+    res = {k: 0 for k in ("target_requests", "concurrency", *lim)}
     if reserved:
         res.update(dict(reserved))
     exhausted = tuple(
@@ -1529,6 +1571,14 @@ class PhaseRunOwner:
         completed, sent_or_unknown = _work_ids_by_state(execution_state)
         self._completed_work_ids: set[str] = set(completed)
         self._unknown_work_ids: set[str] = set(sent_or_unknown)
+        # 権限付きの送信判定。fact_provider(url, method, resource_type) は SEND_FACTS を返す。
+        self.fact_provider: Callable[[str, str, str], Mapping[str, Any]] | None = None
+        self._open_tickets: dict[str, SendTicket] = {}
+        self._ticket_dispatched: set[str] = set()
+        self._slot_waiters: set[tuple[Any, Any]] = set()
+        self._closed_early = False  # 後の区切りが reason_code を上書きしても残す
+        self._clock_mark = (None if self.__recording_only or execution_state.status != pc.Status.RUNNING
+                            else time.monotonic())
 
     @property
     def recording_only(self) -> bool:
@@ -1578,11 +1628,21 @@ class PhaseRunOwner:
             return
         if self.fence_active():
             reason = self.execution_state.reason_code or "phase_fence_active"
-            immediate_abort = self.execution_state.status in pc.TERMINAL_STATUSES or (
+            is_pause = (
                 self.execution_state.control_intent is not None
-                and self.execution_state.control_intent.kind in (
-                    pc.ControlCommandKind.CANCEL,
-                    pc.ControlCommandKind.STOP_AT_SAFE_BOUNDARY,
+                and self.execution_state.control_intent.kind == pc.ControlCommandKind.PAUSE
+            )
+            immediate_abort = (
+                self.execution_state.status in pc.TERMINAL_STATUSES
+                or (self.execution_state.status == pc.Status.STOPPING and not is_pause)
+                or self._persistence_failed
+                or self.execution_state.reason_code in _STOP_REASONS
+                or (
+                    self.execution_state.control_intent is not None
+                    and self.execution_state.control_intent.kind in (
+                        pc.ControlCommandKind.CANCEL,
+                        pc.ControlCommandKind.STOP_AT_SAFE_BOUNDARY,
+                    )
                 )
             )
             if hasattr(ctrl, "install_phase_fence"):
@@ -1594,6 +1654,7 @@ class PhaseRunOwner:
         else:
             if hasattr(ctrl, "clear_phase_fence"):
                 ctrl.clear_phase_fence()
+        self._notify_slot_waiters()
 
     def fence_active(self) -> bool:
         """True iff immediate fence/admission-closure is active.
@@ -1625,6 +1686,8 @@ class PhaseRunOwner:
         """
         if self.recording_only:
             return self._persist_recording(new_state)
+        projected_budget, next_clock_mark = self._project_budget(new_state.budget_ref, new_state.status)
+        new_state = replace(new_state, budget_ref=projected_budget)
         state_dict = execution_state_to_dict(new_state)
         clean_adapter = sanitize_execution_metadata(self.adapter_state) if self.adapter_state else None
         self._fire_fault("before_snapshot")
@@ -1639,7 +1702,7 @@ class PhaseRunOwner:
         self.checkpoint_state.adapter_state = clean_adapter
         self.checkpoint_state.updated_at = time.time()
         try:
-            cp.save_checkpoint(self.scan_dir, self.checkpoint_state)
+            cp.save_checkpoint(self.scan_dir, self.checkpoint_state, durable=True)
             if os.name == "posix":
                 with contextlib.suppress(OSError):
                     os.chmod(cp.checkpoint_path(self.scan_dir), 0o600)
@@ -1667,9 +1730,14 @@ class PhaseRunOwner:
                 scan_dir=self.scan_dir,
                 receipt_index=next_receipts,
             )
-            _atomic_write_json_0600(_lineage_head_path(self.output_base, self.lineage_id), pointer)
+            _atomic_write_json_0600(
+                _lineage_head_path(self.output_base, self.lineage_id),
+                pointer,
+                strict_dir_fsync=True,
+            )
             self._receipt_index = next_receipts
 
+        self._clock_mark = next_clock_mark
         self.execution_state = new_state
         self._committed_execution_state = new_state
         self._sync_controller_fence()
@@ -2287,10 +2355,11 @@ class PhaseRunOwner:
                 new_visits, new_transitions = reconciled_visits_res
 
                 # Inherit cumulative budget, completed work refs, and unknown work refs ONCE from latest head.
-                inherited_budget = replace(
-                    elig.inherited_budget or head_state.budget_ref,
-                    as_of_revision=1,
-                )
+                head_budget = elig.inherited_budget or head_state.budget_ref
+                used, reserved = dict(head_budget.used), dict(head_budget.reserved)
+                # 並行数は現在値。送ったか不明な予約（reserved）は戻さない。
+                used["concurrency"] = reserved["concurrency"] = 0
+                inherited_budget = replace(head_budget, used=used, reserved=reserved, as_of_revision=1)
                 inherited_work_refs = tuple(head_state.work_refs)
                 inherited_artifacts = tuple(elig.reused_artifact_refs or head_state.artifact_refs)
                 next_plan_rev = head_state.plan_revision + 1
@@ -2394,6 +2463,13 @@ class PhaseRunOwner:
     def _default_guard_facts(self, override: pc.GuardFacts | None = None) -> pc.GuardFacts:
         if override is not None:
             return override
+        if self.fact_provider is not None and not self.recording_only:
+            raw = self.fact_provider("", "", "")  # 空の URL は検査対象そのもの
+            block = self._budget_block()
+            return self._guard_facts(
+                {key: bool(raw.get(key)) for key in SEND_FACTS},
+                budget_available=block is None, revisit_budget_available=block is None,
+                preapproved_for_auto=bool(raw.get("explicit_approval_covers")))
         return pc.GuardFacts(
             current_owner_epoch=self.owner_epoch,
             now_utc=time.time(),
@@ -2997,6 +3073,362 @@ class PhaseRunOwner:
             persist_intent=persist_intent,
         )
 
+    # ------------------------------------------------------------------
+    # 権限付きの送信: 予約と送信意図の保存 → 送る直前の再確認 → 送信開始の確定
+    # ------------------------------------------------------------------
+
+    def _notify_slot_waiters(self) -> None:
+        for loop, event in list(self._slot_waiters):
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except Exception:
+                self._slot_waiters.discard((loop, event))
+
+    def _guard_facts(self, facts: Mapping[str, Any], **extra: Any) -> pc.GuardFacts:
+        return pc.GuardFacts(
+            current_owner_epoch=self.owner_epoch, now_utc=time.time(), now_monotonic=time.monotonic(),
+            in_flight_actions=self.in_flight_count, local_save_succeeded=not self._persistence_failed,
+            **facts, **extra)
+
+    def _budget_block(self, *, own_requests: int = 0, own_concurrency: int = 0) -> str | None:
+        """新しい送信を許せない予算の理由。使用量・予約量が不明な有限上限は通さない。"""
+        budget = self.execution_state.budget_ref
+        for dimension in ("target_requests", "active_seconds", "concurrency"):
+            limit = budget.limits.get(dimension)
+            if limit is None:
+                continue
+            used = budget.used.get(dimension)
+            if used is None:
+                return "budget_unknown"
+            has_reserved = dimension in ("target_requests", "concurrency") or dimension in budget.reserved
+            reserved_raw = budget.reserved.get(dimension) if has_reserved else 0
+            if has_reserved and reserved_raw is None:
+                return "budget_unknown"
+            if dimension == "active_seconds" and self._clock_mark is not None:
+                used += time.monotonic() - self._clock_mark
+            own = own_requests if dimension == "target_requests" else (own_concurrency if dimension == "concurrency" else 0)
+            if used + (reserved_raw or 0) - own >= limit:
+                return "concurrency_limit_reached" if dimension == "concurrency" else "budget_exhausted"
+        return None
+
+    @staticmethod
+    def _with_exhausted(budget: pc.BudgetSnapshot, used: dict, reserved: dict) -> pc.BudgetSnapshot:
+        exhausted = tuple(
+            key for key, limit in budget.limits.items()
+            if limit is not None and used.get(key) is not None
+            and (key not in reserved or reserved[key] is not None)
+            and used[key] + (reserved.get(key) or 0) >= limit)
+        return replace(budget, used=used, reserved=reserved, exhausted_dimensions=exhausted)
+
+    def _count(self, used: Mapping[str, int] | None = None, reserved: Mapping[str, int] | None = None) -> None:
+        """共有予算の増減。保存は呼び出し側の admission / settlement の保存に乗せる。"""
+        budget = self.execution_state.budget_ref
+        new_used, new_reserved = dict(budget.used), dict(budget.reserved)
+        for target, deltas in ((new_used, used or {}), (new_reserved, reserved or {})):
+            for key, delta in deltas.items():
+                value = target.get(key, 0)
+                target[key] = None if value is None else value + delta
+        self.execution_state = replace(
+            self.execution_state, budget_ref=self._with_exhausted(budget, new_used, new_reserved))
+
+    def _project_budget(self, budget: pc.BudgetSnapshot, status: pc.Status) -> tuple[pc.BudgetSnapshot, float | None]:
+        """保存の直前に、稼働時間を足して LLM の台帳の数を写す（二重に足さない）。"""
+        used, reserved = dict(budget.used), dict(budget.reserved)
+        now = time.monotonic()
+        if self._clock_mark is not None and used.get("active_seconds") is not None:
+            used["active_seconds"] = used.get("active_seconds", 0) + (now - self._clock_mark)
+        next_clock_mark = now if status in (pc.Status.RUNNING, pc.Status.STOPPING) else None
+        usage = self.checkpoint_state.llm_usage
+        for target, row in ((used, usage), (reserved, (usage or {}).get("pending"))):
+            # 台帳や数値が無い（観測していない）分は 0 ではなく不明。
+            if isinstance(row, Mapping):
+                inp, out, cost = row.get("input_tokens"), row.get("output_tokens"), row.get("cost_usd")
+                target["llm_tokens"] = None if (inp is None or out is None) else inp + out
+                target["llm_cost_usd"] = None if cost is None else cost
+            else:
+                target["llm_tokens"] = None
+                target["llm_cost_usd"] = None
+        return self._with_exhausted(budget, used, reserved), next_clock_mark
+
+    def _close_admission(self, reason_code: str) -> None:
+        self._closed_early = True
+        self.execution_state = replace(self.execution_state, admission_closed=True, reason_code=reason_code)
+        self._sync_controller_fence()
+
+    def _commit_counts(self) -> bool:
+        """現在の状態（予算を含む）を確定する。失敗したら以後は送らない。"""
+        try:
+            self._persist_locked(self.execution_state, update_pointer=True)
+            return True
+        except Exception:
+            self._persistence_failed = True
+            self._close_admission("persistence_failed")
+            return False
+
+    def _require_head(self) -> None:
+        head_ok, head_reason = self._check_durable_head_owner_current()
+        if not head_ok:
+            self._persistence_failed = True
+            self._close_admission(head_reason)
+            raise PhaseFenceBlocked(head_reason)
+
+    def _registered_ticket(self, ticket: Any) -> SendTicket:
+        """この owner が今の epoch で発行して登録中の券そのものか確かめる。"""
+        if (not isinstance(ticket, SendTicket)
+                or self._open_tickets.get(ticket.ticket_id) is not ticket
+                or ticket.owner_epoch != self.owner_epoch):
+            raise PhaseFenceBlocked("invalid_send_ticket")
+        return ticket
+
+    def _require_send(
+        self,
+        url: str,
+        method: str,
+        resource_type: str,
+        *,
+        own_requests: int = 0,
+        own_concurrency: int = 0,
+    ) -> pc.WorkRef:
+        if self.recording_only:
+            raise PhaseFenceBlocked("recording_only_commands_unsupported")
+        if self._persistence_failed:
+            raise PhaseFenceBlocked("persistence_failed")
+        self._require_head()
+        try:
+            raw = self.fact_provider(url, method, resource_type)
+            facts = {key: bool(raw[key]) for key in SEND_FACTS}
+        except Exception as exc:
+            if not self.fence_active():
+                self._close_admission("facts_unavailable")
+                self._commit_counts()
+            raise PhaseFenceBlocked("facts_unavailable") from exc
+        block = self._budget_block(own_requests=own_requests, own_concurrency=own_concurrency)
+        work = self.make_work_ref(f"wire-{uuid.uuid4().hex[:16]}", strategy_id="wire")
+        decision = pc.evaluate_action(self.execution_state, work, self._guard_facts(
+            facts, budget_available=block is None,
+            side_effect_class=(pc.SideEffectClass.OBSERVATION_ONLY if method.upper() in ("GET", "HEAD", "OPTIONS")
+                               else pc.SideEffectClass.NON_DESTRUCTIVE)))
+        if decision.allowed:
+            return work
+        if decision.reason_code == "budget_exhausted" and block is not None:
+            reason = block
+        elif decision.reason_code == "scope_changed" and facts["scope_valid"] and not facts["action_in_scope"]:
+            reason = "action_out_of_scope"
+        else:
+            reason = decision.reason_code
+        if reason not in _PER_REQUEST_DENIALS and not self.fence_active():
+            self._close_admission(reason)
+            self._commit_counts()
+        raise PhaseFenceBlocked(reason)
+
+    def reserve_send(self, url: str, method: str = "GET", resource_type: str = "") -> SendTicket:
+        """枠を予約し、送信意図を保存する。保存できなければ送らせない。"""
+        with self._dispatch_lock, _lineage_commit_lock(self.output_base, self.lineage_id):
+            self._require_send(url, method, resource_type)
+            self._count(reserved={"target_requests": 1, "concurrency": 1})
+            if not self._commit_counts():
+                raise PhaseFenceBlocked("persistence_failed")
+            ticket = SendTicket(
+                f"send-{uuid.uuid4().hex[:16]}", url, method, resource_type,
+                owner_epoch=self.owner_epoch,
+            )
+            self._open_tickets[ticket.ticket_id] = ticket
+            return ticket
+
+    async def reserve_send_async(self, url: str, method: str = "GET", resource_type: str = "") -> SendTicket:
+        """並行上限に達していれば lock を持たずに空きを待ち、停止・時間・予算も見る。"""
+        import asyncio
+
+        while True:
+            try:
+                return self.reserve_send(url, method, resource_type)
+            except PhaseFenceBlocked as exc:
+                if exc.reason_code != "concurrency_limit_reached":
+                    raise
+            loop = asyncio.get_running_loop()
+            event = asyncio.Event()
+            entry = (loop, event)
+            with self._dispatch_lock:
+                self._slot_waiters.add(entry)
+                if self.fence_active() or self._budget_block() != "concurrency_limit_reached":
+                    event.set()
+            try:
+                timeout = 0.1
+                limit = self.execution_state.budget_ref.limits.get("active_seconds")
+                used = self.execution_state.budget_ref.used.get("active_seconds")
+                if limit is not None and used is not None and self._clock_mark is not None:
+                    remaining = max(0.0, limit - (used + (time.monotonic() - self._clock_mark)))
+                    timeout = min(timeout, remaining)
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=timeout)
+                except asyncio.TimeoutError:
+                    pass
+            finally:
+                with self._dispatch_lock:
+                    self._slot_waiters.discard(entry)
+
+    def dispatch_send(self, ticket: SendTicket) -> None:
+        """最初の 1 byte を出す直前に 1 回だけ呼ぶ。待っている間の停止・失効はここで止める。"""
+        with self._dispatch_lock, _lineage_commit_lock(self.output_base, self.lineage_id):
+            reg = self._registered_ticket(ticket)
+            if reg.ticket_id in self._ticket_dispatched:
+                raise PhaseFenceBlocked("ticket_already_dispatched")
+            # この券の分は予約に入っているので、自分自身では上限に掛けない。
+            work = self._require_send(
+                reg.url, reg.method, reg.resource_type, own_requests=1, own_concurrency=1,
+            )
+            # 保存済みの予約が残るので、この後落ちても「使ったかもしれない」分は戻らない。
+            self._count(used={"target_requests": 1, "concurrency": 1},
+                        reserved={"target_requests": -1, "concurrency": -1})
+            self._ticket_dispatched.add(reg.ticket_id)
+            reg.dispatched = True
+            self._in_flight_actions[reg.ticket_id] = work
+
+    def recheck_send(self, ticket: SendTicket) -> None:
+        """同じ要求の後続段階（CONNECT → TLS → header）で、止まっていないか再確認する。"""
+        with self._dispatch_lock, _lineage_commit_lock(self.output_base, self.lineage_id):
+            reg = self._registered_ticket(ticket)
+            if reg.ticket_id not in self._ticket_dispatched:
+                raise PhaseFenceBlocked("ticket_not_dispatched")
+            self._require_send(
+                reg.url, reg.method, reg.resource_type, own_requests=1, own_concurrency=1,
+            )
+
+    def bind_policy_revision(self, policy_revision: str) -> None:
+        """開始時の範囲規則の指紋を初期成果物へ記録する（継続元の指紋は上書きしない）。"""
+        if self.recording_only or not policy_revision:
+            return
+        with self._dispatch_lock, _lineage_commit_lock(self.output_base, self.lineage_id):
+            st = self.execution_state
+            if not st.artifact_refs or any(a.policy_revision != "policy-v1" for a in st.artifact_refs):
+                return
+            updated = tuple(replace(a, policy_revision=policy_revision) for a in st.artifact_refs)
+            self.execution_state = replace(st, artifact_refs=updated)
+            self._commit_counts()
+
+    def settle_send(self, ticket: SendTicket) -> None:
+        """送信の終わり。登録中の正規券だけを受け、送っていない予約だけ枠を返す。"""
+        with self._dispatch_lock:
+            if (isinstance(ticket, SendTicket) and ticket.closed
+                    and ticket.ticket_id not in self._open_tickets):
+                if ticket.owner_epoch == self.owner_epoch:
+                    return
+                raise PhaseFenceBlocked("invalid_send_ticket")
+            reg = self._registered_ticket(ticket)
+            self._open_tickets.pop(reg.ticket_id, None)
+            reg.closed = True
+            was_dispatched = reg.ticket_id in self._ticket_dispatched
+            self._ticket_dispatched.discard(reg.ticket_id)
+            if was_dispatched:
+                self._in_flight_actions.pop(reg.ticket_id, None)
+                self._count(used={"concurrency": -1})
+                # PAUSE 中に既送信要求がすべて精算されたら stopping → paused へ移る。
+                st = self.execution_state
+                if (st.status == pc.Status.STOPPING
+                        and not self._in_flight_actions
+                        and st.control_intent is not None
+                        and st.control_intent.kind == pc.ControlCommandKind.PAUSE):
+                    self.execution_state = replace(st, status=pc.Status.PAUSED)
+            else:
+                self._count(reserved={"target_requests": -1, "concurrency": -1})
+            with _lineage_commit_lock(self.output_base, self.lineage_id):
+                head_ok, head_reason = self._check_durable_head_owner_current()
+                if head_ok:
+                    self._commit_counts()
+                else:
+                    self._persistence_failed = True
+                    self._close_admission(head_reason)
+            self._notify_slot_waiters()
+
+    def begin_step(self) -> None:
+        """検査の作業単位を 1 つ始める。上限・不明に達していれば閉じて断る。"""
+        with self._dispatch_lock, _lineage_commit_lock(self.output_base, self.lineage_id):
+            if self.fence_active():
+                raise PhaseFenceBlocked(self.execution_state.reason_code or "phase_fence_active")
+            self._require_head()
+            budget = self.execution_state.budget_ref
+            limit, used = budget.limits.get("work_steps"), budget.used.get("work_steps")
+            res = budget.reserved.get("work_steps") if "work_steps" in budget.reserved else 0
+            if limit is not None and (used is None or res is None):
+                self._close_admission("budget_unknown")
+                self._commit_counts()
+                raise PhaseFenceBlocked("budget_unknown")
+            if limit is not None and used + (res or 0) >= limit:
+                self._close_admission("budget_exhausted")
+                self._commit_counts()
+                raise PhaseFenceBlocked("budget_exhausted")
+            self._count(used={"work_steps": 1})
+            if not self._commit_counts():
+                raise PhaseFenceBlocked("persistence_failed")
+
+    def advance_phase(self, phase: pc.Phase, *, interrupted: bool = False) -> None:
+        """権限付きの検査で、driver が到達した区切りを reducer に渡す。
+
+        止める境界と終点は Finalize へ落とす。進めない理由があれば admission を閉じる。
+        """
+        if self.recording_only or self.execution_state.phase in (phase, pc.Phase.FINALIZE):
+            return
+        from_phase = self.execution_state.phase
+        from_visit_id = self.execution_state.phase_visit_id
+        command = self._boundary_command(phase, interrupted)
+        receipt = self._drive(command)
+        if isinstance(receipt, pc.Rejection) and receipt.reason_code == "planned_boundary_stop":
+            receipt = self._drive(replace(command, command_id=f"drive-{uuid.uuid4().hex}",
+                                          target_phase=pc.Phase.FINALIZE))
+        if isinstance(receipt, pc.Rejection):
+            with self._dispatch_lock:
+                self._close_admission(receipt.reason_code)
+            return
+        # READY は部分的な観測も読めるという意味で、必要な作業の完了証明ではない。
+        art_kind = None if interrupted else _PHASE_TRANSITION_ARTIFACT.get((from_phase, phase))
+        if art_kind is not None and self.execution_state.phase == phase:
+            with self._dispatch_lock, _lineage_commit_lock(self.output_base, self.lineage_id):
+                st = self.execution_state
+                base_art = next((a for a in st.artifact_refs if a.kind == pc.ArtifactKind.SCAN_CONTEXT), None)
+                new_art = pc.ArtifactRef(
+                    artifact_id=f"art-{art_kind.value}-{uuid.uuid4().hex[:8]}",
+                    kind=art_kind,
+                    producer=self.identity,
+                    phase_visit_id=from_visit_id,
+                    plan_revision=st.plan_revision,
+                    policy_revision=base_art.policy_revision if base_art else "policy-v1",
+                    auth_context_id=base_art.auth_context_id if base_art else "auth-default",
+                    evidence_cursor=f"{self.identity.scan_id}:r{st.revision}",
+                    validity=pc.ArtifactValidity.READY,
+                )
+                kept = tuple(a for a in st.artifact_refs if a.kind != art_kind)
+                self.execution_state = replace(st, artifact_refs=(*kept, new_art))
+                self._commit_counts()
+
+    def _drive(self, command) -> pc.CommandReceipt | pc.Rejection:
+        """driver の区切りを適用する。保存できなければ送信を閉じ、後始末は続ける。"""
+        try:
+            return self._apply_command(command)[0]
+        except Exception:
+            self._persistence_failed = True
+            return pc.Rejection(reason_code="persistence_failed", message="phase commit failed")
+
+    def report_sends_closed(self) -> bool:
+        """LLM など対象以外への送信も止めるか。最後まで進んだ検査のレポート分析は止めない。"""
+        if not self.fence_active():
+            return False
+        state = self.execution_state
+        completed = (state.status == pc.Status.STOPPING and state.control_intent is None
+                     and not self._closed_early and not self._persistence_failed
+                     and [visit.phase for visit in state.phase_visits[-2:]]
+                     == [pc.Phase.VALIDATE, pc.Phase.FINALIZE])
+        return not completed
+
+    def finish_execution(self, observed_status: str) -> None:
+        """Finalize を閉じて終端にする。coverage は記録しないので done でも partial。"""
+        if self.recording_only or self.execution_state.status in pc.TERMINAL_STATUSES:
+            return
+        self.advance_phase(pc.Phase.FINALIZE, interrupted=observed_status != "done")
+        receipt = self._drive(self._complete_command(observed_status))
+        if isinstance(receipt, pc.Rejection):
+            with self._dispatch_lock:
+                self._close_admission(receipt.reason_code)
+
     def read_only_projection(self) -> dict[str, Any]:
         """Return a sanitized read-only projection of committed execution state for monitors/APIs."""
         if self.recording_only:
@@ -3050,25 +3482,41 @@ class PhaseRunOwner:
             return
         if self.execution_state.phase == phase:
             return
-        fields = dict(command_id=f"record-{uuid.uuid4().hex}", identity=self.identity,
+        receipt, _ = self._apply_command(self._boundary_command(phase, interrupted))
+        if isinstance(receipt, pc.Rejection):
+            raise PhaseRuntimeError(receipt.reason_code)
+
+    def _boundary_command(self, phase: pc.Phase, interrupted: bool):
+        prefix = "record" if self.recording_only else "drive"
+        fields = dict(command_id=f"{prefix}-{uuid.uuid4().hex}", identity=self.identity,
                       expected_revision=self.revision,
                       phase_visit_id=self.execution_state.phase_visit_id,
                       next_visit_id=f"visit-{uuid.uuid4().hex}",
                       exit_transition_id=f"tr-{uuid.uuid4().hex}",
                       enter_transition_id=f"tr-{uuid.uuid4().hex}")
         if phase == pc.Phase.FINALIZE:
-            command = pc.CloseToFinalizeCommand(
+            return pc.CloseToFinalizeCommand(
                 **fields, exit_outcome=(pc.PhaseVisitOutcome.PARTIAL if interrupted
                                         else pc.PhaseVisitOutcome.COMPLETED),
                 reason_code="driver_interrupted" if interrupted else "driver_phase_exited")
-        else:
-            command = pc.BoundaryReachedCommand(
-                **fields, target_phase=phase,
-                visit_outcome=pc.PhaseVisitOutcome.PARTIAL if interrupted else pc.PhaseVisitOutcome.COMPLETED,
-                reason_code="driver_interrupted" if interrupted else "driver_phase_exited")
-        receipt, _ = self._apply_command(command)
-        if isinstance(receipt, pc.Rejection):
-            raise PhaseRuntimeError(receipt.reason_code)
+        return pc.BoundaryReachedCommand(
+            **fields, target_phase=phase,
+            confirmation_id=None if self.recording_only else f"confirm-{uuid.uuid4().hex}",
+            visit_outcome=pc.PhaseVisitOutcome.PARTIAL if interrupted else pc.PhaseVisitOutcome.COMPLETED,
+            reason_code="driver_interrupted" if interrupted else "driver_phase_exited")
+
+    def _complete_command(self, observed_status: str) -> pc.CompleteFinalizeCommand:
+        # done は従来の終了値。作業 coverage を記録しないので Full 完了へ昇格しない。
+        status = {"aborted": pc.Status.CANCELED, "failed": pc.Status.FAILED}.get(
+            observed_status, pc.Status.PARTIAL)
+        prefix = "record" if self.recording_only else "drive"
+        return pc.CompleteFinalizeCommand(
+            command_id=f"{prefix}-{uuid.uuid4().hex}", identity=self.identity,
+            expected_revision=self.revision, phase_visit_id=self.execution_state.phase_visit_id,
+            exit_transition_id=f"tr-{uuid.uuid4().hex}", terminal_status=status,
+            reason_code={"aborted": "driver_aborted", "failed": "driver_failed"}.get(
+                observed_status, "driver_incomplete" if observed_status == "incomplete"
+                else "execution_finished_coverage_unknown"))
 
     def finish_recording(self, observed_status: str) -> None:
         if not self.recording_only or self._recording_unavailable:
@@ -3076,16 +3524,7 @@ class PhaseRunOwner:
         if self.execution_state.status in pc.TERMINAL_STATUSES:
             return
         self.record_phase(pc.Phase.FINALIZE, interrupted=observed_status != "done")
-        # done は従来の終了値。作業 coverage を記録しないので Full 完了へ昇格しない。
-        status = {"aborted": pc.Status.CANCELED, "failed": pc.Status.FAILED}.get(
-            observed_status, pc.Status.PARTIAL)
-        receipt, _ = self._apply_command(pc.CompleteFinalizeCommand(
-            command_id=f"record-{uuid.uuid4().hex}", identity=self.identity,
-            expected_revision=self.revision, phase_visit_id=self.execution_state.phase_visit_id,
-            exit_transition_id=f"tr-{uuid.uuid4().hex}", terminal_status=status,
-            reason_code={"aborted": "driver_aborted", "failed": "driver_failed"}.get(
-                observed_status, "driver_incomplete" if observed_status == "incomplete"
-                else "execution_finished_coverage_unknown")))
+        receipt, _ = self._apply_command(self._complete_command(observed_status))
         if isinstance(receipt, pc.Rejection):
             raise PhaseRuntimeError(receipt.reason_code)
 

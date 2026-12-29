@@ -12,7 +12,7 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
 
-from wscan import transport_security as rules
+from wscan import phase_gate, transport_security as rules
 from wscan.probe_ledger import Transport
 from wscan.scanner_contract import (
     CapabilityState, Carrier, CarrierCapability, CostClass, ExecutionKind,
@@ -356,8 +356,11 @@ class TransportSecurityScanner(BaseScanner):
         origin = origin_string(target)
         await self.log_payload_test("(TLS handshake)", "TLS", self.CHECK_TYPE, origin)
         try:
-            facts, gaps = await rules.observe_tls(parts.hostname, parts.port or 443,
-                float(getattr(self.engine, "timeout", 15)), getattr(config, "ca_cert", ""))
+            owner = phase_gate.engine_owner(self.engine)
+            facts, gaps = await rules.observe_tls(
+                parts.hostname, parts.port or 443,
+                float(getattr(self.engine, "timeout", 15)), getattr(config, "ca_cert", ""),
+                send_guard=None if owner is None else (lambda: phase_gate.async_send_guard(owner, origin, "TLS")))
         except (OSError, ValueError) as exc:
             facts, gaps = {}, [type(exc).__name__]
         self._coverage(origin, "tls_peer", "gap" if gaps else "observed", ",".join(gaps), facts)

@@ -763,7 +763,7 @@ from .url_normalize import key_url, normalize_proxy_server
 from .tls_config import TLSConfig
 from .chain_scanner import ChainScanner, ChainFinding
 from .ctf_flag_finder import FlagFinder
-from . import llm_budget
+from . import llm_budget, llm_gate, phase_gate
 from .intervention import (
     ScanController, AbortScan, SkipField, SkipPage, finishing_unit, in_finishing_unit,
 )
@@ -1522,6 +1522,7 @@ class ScanEngine:
         self._explicit_logged_in_marker: str = logged_in_marker
         self.logged_in_marker: str = logged_in_marker or login_success_indicator
         self._relogin_count: int = 0
+        self._relogin_failed: bool = False
         # L: Webhook/Slack 通知マネージャー
         if webhook_url:
             from wscan.notification import NotificationManager
@@ -2049,6 +2050,13 @@ class ScanEngine:
             if hasattr(self.phase_owner, "attach_controller"):
                 self.phase_owner.attach_controller(self.controller)
             self._browser.phase_fence_check = self._browser_phase_fence_check
+            # 権限付きの検査では、上限が無い LLM でも既存台帳を観測用に配線し使用量を残す。
+            if (phase_gate.authority(self.phase_owner)
+                    and getattr(self, "payload_gen", None) is not None
+                    and getattr(self.payload_gen, "scan_budget_state", None) is None
+                    and getattr(self.payload_gen, "provider", "none") != "none"):
+                self.payload_gen.scan_budget_state = llm_budget.ScanBudgetState(llm_budget.ScanBudget())
+                self.payload_gen.scan_budget_state.on_change = self._persist_llm_usage
         # 検査時間帯ゲートをコントローラへ設定（空なら常時許可）
         self.allowed_hours: list = list(allowed_hours or [])
         self.forbidden_hours: list = list(forbidden_hours or [])
@@ -2806,7 +2814,7 @@ class ScanEngine:
         if request_hooks:
             hooks["request"] = request_hooks
             kwargs["event_hooks"] = hooks
-        return kwargs
+        return phase_gate.client_kwargs(self, kwargs)
 
     def runtime_scope_request_hook(self, **overrides):
         """送信直前に宛先を判定する httpx request hook を返す（scope 未設定なら None）。
@@ -3412,6 +3420,14 @@ class ScanEngine:
 
     async def _record_phase(self, phase: str, *, interrupted: bool = False) -> None:
         owner = getattr(self, "phase_owner", None)
+        if phase_gate.authority(owner):
+            from wscan.phase_contract import Phase
+            owner.advance_phase(Phase(phase), interrupted=interrupted)
+            # 停止・確認の境界では、次の探索を始めずに後始末へ回る。
+            if phase in ("discover", "explore") and (
+                    owner.fence_active() or owner.execution_state.phase != Phase(phase)):
+                raise AbortScan(f"Phase boundary: {owner.execution_state.reason_code or 'phase_closed'}")
+            return
         if owner is None or not getattr(owner, "recording_only", False) or self._phase_recording_unavailable:
             return
         from wscan.phase_contract import Phase
@@ -3435,6 +3451,15 @@ class ScanEngine:
 
     def _finish_phase_recording(self, status: str) -> None:
         owner = getattr(self, "phase_owner", None)
+        if phase_gate.authority(owner):
+            if not getattr(self, "_phase_authority_active", False):
+                return
+            try:
+                owner.finish_execution(status)
+            except Exception:
+                # 終端を保存できなくても、ローカルのレポートは続ける。
+                self.wave_errors.append("phase_finish_failed")
+            return
         if owner is None or not getattr(owner, "recording_only", False) or self._phase_recording_unavailable:
             return
         try:
@@ -3490,6 +3515,10 @@ class ScanEngine:
 
         owner = getattr(self, "phase_owner", None)
         if owner is not None and getattr(owner, "checkpoint_state", None) is not None:
+            budget = getattr(getattr(self, "payload_gen", None), "scan_budget_state", None)
+            if budget is not None and not getattr(budget, "resume_source_restored", False):
+                budget.restore(owner.checkpoint_state.llm_usage)
+                budget.resume_source_restored = True
             self.checkpoint = owner.checkpoint_state
             self._save_checkpoint()
             return
@@ -3820,6 +3849,7 @@ class ScanEngine:
                                                        check_name, rules=scanner.PASSIVE_RULES, url=url):
                             scanner.record_evidence_skip(url)
                     continue
+                phase_gate.begin_step(self)
                 try:
                     self._api_auth_failed = url_auth_failed
                     before_count = len(self.all_findings)
@@ -3919,6 +3949,7 @@ class ScanEngine:
                 # GET 副作用/ログインを繰り返すため。
                 if self._checkpoint_is_done_ip(ip, check_name):
                     continue
+                phase_gate.begin_step(self)
                 await self._maybe_relogin_for_page(ip.url)
                 try:
                     await self._sync_cookies_from_browser(self.browser, for_url=ip.url)
@@ -4028,6 +4059,7 @@ class ScanEngine:
                     break
                 if self._checkpoint_is_done_ip(ip, check_name):
                     continue
+                phase_gate.begin_step(self)
                 await self._maybe_relogin_for_page(ip.url)
                 try:
                     await self._sync_cookies_from_browser(self.browser, for_url=ip.url)
@@ -4636,12 +4668,15 @@ class ScanEngine:
             success = await self._auto_login(browser)
             if not success:
                 assessment = getattr(browser, "last_login_assessment", None)
+                from .login_surface import FAILURE
+                self._relogin_failed = assessment is not None and assessment.state == FAILURE
                 self.wave_errors.append("authentication_incomplete:" +
                                         (",".join(assessment.reasons) if assessment else "unknown"))
         except Exception as exc:
             console.print(f"  [yellow][Auth] 再ログイン失敗: {exc}[/yellow]")
             return False
         if success:
+            self._relogin_failed = False
             console.print("  [green][Auth] 再ログイン成功 — セッションを更新しました。[/green]")
             # 新しい Cookie を httpx 系（auth_headers）にも反映する。これを怠ると
             # mass_assignment/graphql/cache_poisoning/server-side proto などの直接
@@ -4794,12 +4829,15 @@ class ScanEngine:
             success = await self._auto_login(browser)
             if not success:
                 assessment = getattr(browser, "last_login_assessment", None)
+                from .login_surface import FAILURE
+                self._relogin_failed = assessment is not None and assessment.state == FAILURE
                 self.wave_errors.append("authentication_incomplete:" +
                                         (",".join(assessment.reasons) if assessment else "unknown"))
         except Exception as exc:
             console.print(f"  [yellow][Auth] 再ログイン失敗: {exc}[/yellow]")
             return False
         if success:
+            self._relogin_failed = False
             self._relogin_count += 1
             await self._sync_cookies_from_browser(browser, for_url=for_url)
         return bool(success)
@@ -4866,6 +4904,9 @@ class ScanEngine:
         secret_cm = _pg.secret_scope() if (_pg is not None and hasattr(_pg, "secret_scope")) else _contextlib.nullcontext()
         with url_scope.secret_scope(), output_masks.scope(getattr(self, "_mask_urls", {})), secret_cm:
             output_masks.add_output_dir(getattr(self, "output_dir", None))
+            gated = phase_gate.engine_owner(self)
+            self._phase_authority_active = False
+            fence_token = llm_gate.phase_fence.set(gated.report_sends_closed if gated is not None else None)
             try:
                 return await self._run()
             except BaseException as exc:
@@ -4880,6 +4921,9 @@ class ScanEngine:
                             self._finish_phase_recording(self._terminal_status())
                     finally:
                         owner.close()
+                elif getattr(self, "_phase_authority_active", False) and phase_gate.authority(owner):
+                    owner.close()
+                llm_gate.phase_fence.reset(fence_token)
                 _aclose = getattr(_pg, "aclose", None)
                 if callable(_aclose):
                     try:
@@ -4889,6 +4933,8 @@ class ScanEngine:
 
     async def _run(self):
         """4-phase scan pipeline."""
+        gated = phase_gate.prepare(self)  # 送信を止められない構成は、何も送る前に断る
+        self._phase_authority_active = gated is not None
         if self.monitor:
             await self.monitor.emit_status(f"Starting scan of {self.target_url}", "running")
             await self.monitor.emit_scan_config(
@@ -4933,6 +4979,7 @@ class ScanEngine:
         try:
             await self._browser.init()
             self._browser_ready = True  # init 成功後のみ browser 前提を「充足」とみなす
+            await phase_gate.guard_browser(self, self._browser)
             if self.observation_pipeline is not None:
                 await self.observation_pipeline.start()
             # coverage の blocked カウンタ用 origin フィルタは、pre-auth ログインフロー等の
@@ -4952,12 +4999,18 @@ class ScanEngine:
             # except Exception では捕まらず、ここで受けないと run() を抜けて serve
             # ループごと落ちる（crawl 由来と同じ経路）。crawl-review の cancel も同様。
             try:
+                if gated is not None:  # ログイン・WAF 検出も対象への送信なので Discover の訪問に置く
+                    await self._record_phase("discover")
                 # Auth-1: Auto-login if login URL provided
                 if self.login_url and self._browser.auth_user and self._browser.auth_pass:
                     # Inspect the login form FIRST, while still logged out. Apps that
                     # redirect authenticated users away from /login would otherwise
                     # hide the form, leaving this attack surface untested.
+                    if gated is not None:  # ログインフォームの検査は Explore の訪問
+                        await self._record_phase("explore")
                     await self._scan_login_form_preauth()
+                    if gated is not None:
+                        await self._record_phase("discover")
                     console.print(
                         f"  [cyan][Auth] Auto-login:[/cyan] {self.login_url}"
                     )
@@ -5153,6 +5206,11 @@ class ScanEngine:
                     self._finalize_unverified_findings_on_fence()
                 else:
                     await self._record_phase("validate", interrupted=getattr(self, "_execution_failed", False))
+                if not _verify_fenced and gated is not None and (
+                        gated.fence_active() or gated.execution_state.phase.value != "validate"):
+                    _verify_fenced = True
+                    self._finalize_unverified_findings_on_fence()
+                if not _verify_fenced:
                     self._profile("verify: start")
                     # 再現確認の再投入は、掃射を終えた単位の送信記録を「未完」へ戻さない。
                     self._verifying = True
@@ -8301,6 +8359,7 @@ class ScanEngine:
             cp_url = _page_check_cp_url(check_name, page.url)
             if self._checkpoint_is_done(cp_url, "(page)", 0, check_name):
                 continue
+            phase_gate.begin_step(self)
             page_errored = False
             # この scanner 実行中に wedge したか（recover と同じ判定。正常時は False で分岐しない）。
             _dlg_scanner = getattr(self.browser, "dialog_total", 0)
@@ -9172,6 +9231,7 @@ class ScanEngine:
                 )
                 checks_skipped_done += 1
                 continue
+            phase_gate.begin_step(self)
             # Budget gate precedes fingerprint initialization: a check skipped before
             # dispatch has no sent-history to protect and must not leave an incomplete
             # fingerprint record that would make a later resume fail closed.
