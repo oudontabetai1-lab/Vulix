@@ -167,7 +167,9 @@ Finalize の訪問として `PhaseRunOwner` に記録する（Plan と Attack �
 先読みオフを書いた一時 profile で full の Chromium (`channel="chromium"`) を使い、読まれた値を
 `chrome://prefs-internals` で確かめる。起動できない・読まれていないときは何も送らずに断り、headless shell や
 通常の起動へ戻さない（`playwright install chromium` の full 版が要る）。full 版は、資格情報の無い対象の
-Basic 認証の 401 を応答にせず遷移の失敗にする（headless shell と違う。状態は `incomplete`）。HTML 文書の本文で規則らしい tag を
+Basic 認証の 401 を応答にせず遷移の失敗にする（headless shell と違う。状態は `incomplete`）。画面内の
+`fetch`・iframe はこの 401 で返らず、同時実行の上限があると枠が context を閉じるまで戻らず後続が進まない
+（公開前に直す。判定口には応答の通知が何も届かない）。HTML 文書の本文で規則らしい tag を
 含む文書と判定できない文書を表示しない扱いと、`_HARDEN_SCRIPT` の除去も残す。本文は書き換えない
 （通常 script 内の文字列・CSP hash・元本文の証拠を保つため）。権限付きの起動は site isolation を切り
 （別 process の iframe の遷移が送られないため）、`--site-per-process` は開始前に断る。
