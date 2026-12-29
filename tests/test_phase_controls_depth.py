@@ -1110,3 +1110,91 @@ def test_caller_cancel_before_rpc_refunds_unsent_ticket(tmp_path, trial):
     assert owner.execution_state.budget_ref.reserved["target_requests"] == 0
     assert owner.in_flight_count == 0
     owner.close()
+
+
+@pytest.mark.parametrize("trial", range(3))
+@pytest.mark.parametrize("scenario", ["handled", "pending", "handled_then_new"])
+def test_request_cancellation_distinguishes_history_and_pending(tmp_path, trial, scenario):
+    owner = _owner(tmp_path, budget_limits=_finite_bounds())
+    sends, settlements = [], []
+    settle = owner.settle_send
+    def count_settlement(ticket):
+        settlements.append(ticket.ticket_id)
+        settle(ticket)
+    owner.settle_send = count_settlement
+
+    async def send(timeout):
+        sends.append(timeout)
+
+    async def caller():
+        task = asyncio.current_task()
+        task.cancel()
+        if scenario != "pending":
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                pass
+            assert task.cancelling() == 1
+        if scenario == "handled_then_new":
+            reserve = owner.reserve_send_async
+            async def reserve_then_cancel(*args):
+                ticket = await reserve(*args)
+                asyncio.get_running_loop().call_soon(task.cancel)
+                return ticket
+            owner.reserve_send_async = reserve_then_cancel
+        try:
+            await phase_gate.api_request(owner, URL, send)
+        except asyncio.CancelledError:
+            assert scenario != "handled"
+        finally:
+            await phase_gate.drain_api_requests(owner)
+
+    asyncio.run(caller())
+    assert len(sends) == (1 if scenario == "handled" else 0)
+    assert len(settlements) == (0 if scenario == "pending" else 1)
+    assert owner.execution_state.budget_ref.used["target_requests"] == len(sends)
+    assert owner.execution_state.budget_ref.reserved["target_requests"] == 0
+    assert owner.execution_state.budget_ref.reserved["concurrency"] == 0
+    assert owner.in_flight_count == 0
+    owner.close()
+
+
+@pytest.mark.parametrize("recording", [False, True])
+def test_non_authority_api_request_adds_no_scheduling_point(tmp_path, recording):
+    owner = _owner(tmp_path, depth=pc.Depth.FULL, recording_only=True) if recording else None
+    events = []
+    async def send(timeout):
+        events.append("send")
+    async def run():
+        asyncio.get_running_loop().call_soon(events.append, "tick")
+        await phase_gate.api_request(owner, URL, send)
+        assert events == ["send"]
+    asyncio.run(run())
+    if owner is not None:
+        owner.close()
+
+
+def test_drain_yields_to_pending_done_callbacks():
+    from types import SimpleNamespace
+
+    class Bounded(set):
+        passes = 0
+
+        def __iter__(self):
+            # 退行は event loop を塞ぎ timeout が効かないので、走査回数で打ち切る。
+            self.passes += 1
+            assert self.passes <= 10, "drain never yields to done callbacks"
+            return super().__iter__()
+
+    async def run():
+        tasks = Bounded()
+        task = asyncio.create_task(asyncio.sleep(0))
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+        while not task.done():
+            await asyncio.sleep(0)
+        assert len(tasks) == 1
+        await phase_gate.drain_api_requests(SimpleNamespace(_api_requests=tasks))
+        assert len(tasks) == 0
+
+    asyncio.run(run())

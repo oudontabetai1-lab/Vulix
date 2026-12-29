@@ -115,6 +115,10 @@ async def api_request(owner: Any, url: str, send: Any, *, timeout: float = 30):
     seconds = seconds if math.isfinite(seconds) and seconds > 0 else 30
     if not authority(owner):
         return await send(seconds * 1000)
+    # 予約前に未配達の取消を届け、処理済みの取消履歴と区別する。
+    await asyncio.sleep(0)
+    caller = asyncio.current_task()
+    cancellations_before_request = caller.cancelling()
     state = seed_send_state.get()
     if state is not None:
         state["known"] = True
@@ -122,11 +126,10 @@ async def api_request(owner: Any, url: str, send: Any, *, timeout: float = 30):
     if state is not None:
         state["tickets"].append(ticket)
     canceled = False
-    caller = asyncio.current_task()
 
     async def rpc():
         try:
-            if canceled or caller.cancelling():
+            if canceled or caller.cancelling() > cancellations_before_request:
                 raise asyncio.CancelledError()
             budget = owner.execution_state.budget_ref
             remaining = budget.limits.get("active_seconds")
@@ -172,6 +175,8 @@ async def drain_api_requests(owner: Any) -> None:
     """有限 timeout を持つ残存 RPC を、lease を返す前に精算する。"""
     while tasks := tuple(getattr(owner, "_api_requests", ())):
         await asyncio.gather(*(asyncio.shield(t) for t in tasks), return_exceptions=True)
+        # 全て完了済みだと gather は譲らないので、完了 callback の discard をここで走らせる。
+        await asyncio.sleep(0)
 
 
 def begin_step(engine: Any) -> None:
