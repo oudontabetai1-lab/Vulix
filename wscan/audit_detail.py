@@ -59,6 +59,7 @@ AUDIT_DETAIL_ACTIONS: frozenset[str] = frozenset({
     "mfa_email_settings_test",
     "server_settings_update",
     "server_settings_delete",
+    "server_intel_test",
     "llm_connection_create",
     "llm_connection_update",
     "llm_connection_delete",
@@ -242,6 +243,10 @@ _KV_VALIDATORS = {
         "destination": lambda v, m: "" if v == "" else _safe_audit_url(v, mask_fn=m),
         "allowed": lambda v, _m: v if _RE_BOOL.fullmatch(v) else None,
         "reason": lambda v, _m: v if _RE_REASON.fullmatch(v) else None,
+    },
+    "server_intel_test": {
+        "service": lambda v, _m: v if v in ("nvd", "osv", "eol") else None,
+        "result": lambda v, _m: v if v in ("success", "auth_failed", "rate_limited", "unreachable") else None,
     },
     "llm_roles_update": {"rev": lambda v, _m: v if _RE_INT.fullmatch(v) else None},
     "llm_limits_update": {"rev": lambda v, _m: v if _RE_INT.fullmatch(v) else None},

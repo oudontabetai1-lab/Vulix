@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from wscan import component_intel, llm_cache, llm_client, llm_gate, llm_privacy, llm_profiles, llm_settings
+from wscan.audit_detail import sanitize_audit_detail
 from wscan.monitor import MonitorServer
 from wscan.payload_gen import PayloadGenerator, resolve_active_call_params
 
@@ -237,6 +238,8 @@ def test_intel_api_serve_key_binding_and_audit(tmp_path, monkeypatch):
         assert calls[-1][1]["api_key"] == ""
         assert client.post(api + "other").status_code == 400
         assert "secret-probe-only" not in str(audit)
+    # 監査画面でも固定の service / result は読める。
+    assert audit and all(sanitize_audit_detail(action, detail) == (detail, False) for action, _ip, detail in audit)
 
 
 def test_intel_api_single_flight_and_security(tmp_path, monkeypatch):

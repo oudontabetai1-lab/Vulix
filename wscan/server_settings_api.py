@@ -123,10 +123,10 @@ def server_settings_router(server) -> APIRouter:
             timeout = rules.resolve("component_intel.timeout", configured, os.environ, saved)["value"]
             key, reason = rules.nvd_key(configured, os.environ, saved) if service == "nvd" else ("", "")
             result = await component_intel.test_connection(service, base_url=url, timeout=min(timeout, 3.0), api_key=key)
-            server._audit("server_intel_test", server._client_ip(request), f"service={service},result={result}")
+            server._audit("server_intel_test", server._client_ip(request), f"service={service} result={result}")
             return JSONResponse({"result": result, "key_withheld": bool(reason)})
         except Exception:
-            server._audit("server_intel_test", server._client_ip(request), f"service={service},result=unreachable")
+            server._audit("server_intel_test", server._client_ip(request), f"service={service} result=unreachable")
             return JSONResponse({"result": "unreachable"})
         finally:
             testing = False
