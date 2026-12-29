@@ -5649,6 +5649,7 @@ class MonitorServer:
         """切断猶予タイマを取り消す（再接続・確認終了・検査終了・サーバ停止で必ず呼ぶ）。"""
         task = getattr(self, "_disconnect_grace_task", None)
         self._disconnect_grace_task = None
+        self._disconnect_grace_confirmation_id = None
         if task is not None and not task.done():
             task.cancel()
 
@@ -5694,8 +5695,11 @@ class MonitorServer:
             return
         existing = getattr(self, "_disconnect_grace_task", None)
         if existing is not None and not existing.done():
-            return
+            if getattr(self, "_disconnect_grace_confirmation_id", None) == pending.confirmation_id:
+                return
+            self.cancel_disconnect_grace()
         cid = pending.confirmation_id
+        self._disconnect_grace_confirmation_id = cid
 
         async def _grace_wait() -> None:
             try:
@@ -5713,6 +5717,7 @@ class MonitorServer:
 
     def bind_phase_owner(self, owner, *, unavailable_reason: Optional[str] = None) -> None:
         """Bind a canonical PhaseRunOwner for read-only committed state projection."""
+        self.cancel_disconnect_grace()
         self.phase_owner = owner
         self._phase_unavailable_reason = unavailable_reason
         self._phase_scan_id = self.api_scan_id or self.current_scan_id

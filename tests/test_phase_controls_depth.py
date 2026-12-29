@@ -56,6 +56,7 @@ def _owner(
     discover_action: pc.BoundaryAction = pc.BoundaryAction.AUTO,
     recording_only: bool = False,
     name: str = "scan",
+    url: str = URL,
 ) -> PhaseRunOwner:
     intent = pc.StartIntent(
         command_id=f"start-{name}",
@@ -78,7 +79,7 @@ def _owner(
     owner, receipt = PhaseRunOwner.start_new(
         output_base=tmp_path,
         scan_dir=tmp_path / name,
-        target_url=URL,
+        target_url=url,
         checks=["xss", "security_headers"],
         intent=intent,
         budget_limits=budget_limits,
@@ -605,3 +606,377 @@ def test_scanner_attack_verify_and_baseline_repeat_work_while_explicit_reject_co
     assert owner.admit_action(w_unk, persist_intent=True).allowed is True
     owner.settle_action("work-unknown", outcome=pc.WorkState.UNKNOWN, reason_code="interrupted")
     assert owner.admit_action(owner.make_work_ref("work-unknown"), persist_intent=True).reason_code == "unknown_outcome_blocks_auto_replay"
+
+
+@pytest.mark.parametrize("trial", range(3))
+def test_api_cancel_holds_wire_slot_until_rpc_finishes(tmp_path, trial):
+    import asyncio
+    from wscan import phase_gate
+
+    async def run():
+        owner = _owner(tmp_path, budget_limits={**_finite_bounds(), "concurrency": 1})
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def rpc(*args, **kwargs):
+            started.set()
+            await finish.wait()
+            return "response"
+
+        scanner = _direct_scanner(owner, rpc)
+        task = asyncio.create_task(scanner._get(URL))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, .2)
+        assert owner.in_flight_count == 1
+        assert owner.execution_state.budget_ref.used["concurrency"] == 1
+        finish.set()
+        await phase_gate.drain_api_requests(owner)
+        assert owner.in_flight_count == 0
+        assert owner.execution_state.budget_ref.used["target_requests"] == 1
+        assert owner.execution_state.budget_ref.reserved["concurrency"] == 0
+        owner.close()
+
+    asyncio.run(run())
+
+
+def _direct_scanner(owner, get):
+    from types import SimpleNamespace
+    from wscan.scanners.base import BaseScanner
+
+    class Scanner(BaseScanner):
+        async def scan_field(self, *args, **kwargs):
+            return []
+
+    scanner = Scanner.__new__(Scanner)
+    scanner.engine = SimpleNamespace(
+        phase_owner=owner, controller=ScanController(), timeout=1,
+        browser=SimpleNamespace(_context=SimpleNamespace(request=SimpleNamespace(get=get))),
+        request_logger=None, proxy="", wave_errors=[])
+    scanner._record_probe_evidence = lambda **kw: ""
+    scanner._record_probe_status = lambda response: None
+    return scanner
+
+
+@pytest.mark.parametrize("depth,expected", [(pc.Depth.QUICK, 1), (pc.Depth.ADAPTIVE, 1), (pc.Depth.FULL, 2)])
+def test_finite_depth_does_not_follow_redirect(tmp_path, depth, expected):
+    import asyncio
+    from types import SimpleNamespace
+
+    owner = _owner(tmp_path, depth=depth, budget_limits=_finite_bounds())
+    calls = []
+
+    async def text():
+        return ""
+
+    async def dispose():
+        pass
+
+    async def get(url, **kw):
+        calls.append(url)
+        return SimpleNamespace(status=302 if len(calls) == 1 else 200,
+                               headers={"location": "/next"}, url=url, text=text, dispose=dispose)
+
+    scanner = _direct_scanner(owner, get)
+    asyncio.run(scanner._get(URL))
+    assert len(calls) == expected
+    owner.close()
+
+
+@pytest.mark.parametrize("depth", [pc.Depth.QUICK, pc.Depth.ADAPTIVE])
+def test_finite_local_cache_miss_is_unobserved_and_fragment_uses_capture(tmp_path, depth):
+    import asyncio
+    from types import SimpleNamespace
+
+    owner = _owner(tmp_path, depth=depth, budget_limits=_finite_bounds())
+    calls = []
+
+    async def get(url, **kw):
+        calls.append(url)
+        raise RuntimeError("unexpected GET")
+
+    scanner = _direct_scanner(owner, get)
+    scanner.engine.browser.network = SimpleNamespace(pairs=[])
+
+    async def run():
+        assert await scanner._raw_document_cached(URL) is None
+        scanner.engine.browser.network.pairs.append({
+            "request": {"url": URL, "method": "GET", "resource_type": "document",
+                        "_req_id": "one", "_capture_sequence": 1},
+            "response": {"url": URL, "status": 200, "headers": {}, "body": "ok", "_req_id": "one"}})
+        scanner.engine._page_obs_raw_cache.clear()
+        assert (await scanner._raw_document_cached(URL + "#part"))["body"] == "ok"
+        assert await scanner._raw_document_cached(URL + "?other=1") is None
+
+    asyncio.run(run())
+    assert calls == []
+    owner.close()
+
+
+def _read_engine(tmp_path, owner):
+    from wscan.engine import ScanEngine
+    from wscan.phase_depth import ApprovedRead, ReadPlan
+    owner._read_plan = ReadPlan((ApprovedRead(URL, pc.SideEffectClass.OBSERVATION_ONLY),),
+                               (ApprovedRead(URL + "/extra", pc.SideEffectClass.OBSERVATION_ONLY),))
+    return ScanEngine(url=URL, checks=["security_headers", "xss"], llm_provider="none", phase_owner=owner,
+                      output_dir=str(owner.scan_dir), enable_component_intel=False, enable_tls_scan=False,
+                      enable_ai_analysis=False, enable_waf_detection=False)
+
+
+@pytest.mark.parametrize("state", [pc.WorkState.COMPLETE, pc.WorkState.UNKNOWN])
+def test_seed_dispatch_does_not_replay_completed_or_unknown(tmp_path, state):
+    import asyncio
+    from wscan import phase_depth
+    owner = _owner(tmp_path, budget_limits=_finite_bounds())
+    engine = _read_engine(tmp_path, owner)
+    lid = phase_depth.seed_id(URL)
+    assert owner.evaluate_transport_fence(logical_id=lid, side_effect_class=pc.SideEffectClass.OBSERVATION_ONLY).allowed
+    owner.settle_action(lid, outcome=state)
+    assert asyncio.run(phase_depth.observe_seed(engine, URL + "#fragment")) is None
+    assert owner.execution_state.budget_ref.used["target_requests"] == 0
+    assert cp.load_checkpoint(owner.scan_dir).execution["work_refs"][0]["state"] == state.value
+    owner.close()
+
+
+@pytest.mark.parametrize("depth,expected", [(pc.Depth.QUICK, [URL]), (pc.Depth.ADAPTIVE, [URL, URL + "/extra"])])
+@pytest.mark.parametrize("healthy", [False, True])
+def test_bounded_dispatch_reuses_detector_without_payloads(tmp_path, monkeypatch, depth, expected, healthy):
+    import asyncio
+    from types import SimpleNamespace
+    from wscan import phase_depth, phase_gate
+    from wscan.scanners.base import BaseScanner
+    owner = _owner(tmp_path, depth=depth, budget_limits=_finite_bounds())
+    engine = _read_engine(tmp_path, owner)
+    calls = []
+
+    async def get(self, url):
+        from wscan.scanners.security_headers import _HEADER_CHECKS
+        calls.append(url)
+        headers = {"content-type": "text/html"}
+        if healthy:
+            headers.update({h[0]: "max-age=31536000" for h in _HEADER_CHECKS})
+        return SimpleNamespace(status_code=200, headers=headers, text="",
+                               url=url, body_unavailable=False, probe_binding=None)
+
+    monkeypatch.setattr(BaseScanner, "_get", get)
+    assert phase_gate.unsupported_reasons(engine, owner) == []
+    assert asyncio.run(phase_depth.run(engine)) is True
+    expected = [URL] if healthy else expected
+    assert calls == expected
+    assert bool(engine.all_findings) is not healthy  # 既存の header detector の結果だけ。
+    assert not any(w.strategy_id.startswith("probe:") for w in owner.execution_state.work_refs)
+    assert all(w.state == pc.WorkState.COMPLETE for w in owner.execution_state.work_refs)
+    assert asyncio.run(phase_depth.run(engine)) is True
+    assert calls == expected
+    owner.close()
+
+
+def test_same_driver_honors_continue_and_does_not_replay_seed(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from wscan import phase_depth
+    from wscan.scanners.base import BaseScanner
+    owner = _owner(tmp_path, budget_limits=_finite_bounds())
+    engine = _read_engine(tmp_path, owner)
+    calls = []
+
+    async def get(self, url):
+        calls.append(url)
+        return SimpleNamespace(status_code=200, headers={}, text="", url=url,
+                               body_unavailable=False, probe_binding=None)
+
+    monkeypatch.setattr(BaseScanner, "_get", get)
+    checkpoint = engine.controller.checkpoint
+
+    async def resume_with_depth():
+        if len(calls) == 1 and owner.execution_state.spec.depth == pc.Depth.QUICK:
+            _pause(owner)
+            receipt, _ = owner.apply_command(pc.ContinueWithDepthCommand(
+                command_id="deepen", identity=owner.identity, expected_revision=owner.revision,
+                expected_plan_revision=owner.execution_state.plan_revision,
+                phase_visit_id=owner.execution_state.phase_visit_id, target_depth=pc.Depth.ADAPTIVE))
+            assert isinstance(receipt, pc.CommandReceipt)
+        await checkpoint()
+
+    monkeypatch.setattr(engine.controller, "checkpoint", resume_with_depth)
+    assert asyncio.run(phase_depth.run(engine)) is True
+    assert calls == [URL, URL + "/extra"]
+    _pause(owner, "pause-full")
+    receipt, _ = owner.apply_command(pc.ContinueWithDepthCommand(
+        command_id="deepen-full", identity=owner.identity, expected_revision=owner.revision,
+        expected_plan_revision=owner.execution_state.plan_revision,
+        phase_visit_id=owner.execution_state.phase_visit_id, target_depth=pc.Depth.FULL))
+    assert isinstance(receipt, pc.CommandReceipt)
+    assert asyncio.run(phase_depth.run(engine)) is False
+    assert calls == [URL, URL + "/extra"]
+    owner.close()
+
+
+def test_read_approval_and_budget_required_before_prepare(tmp_path):
+    from wscan import phase_depth, phase_gate
+    owner = _owner(tmp_path, budget_limits=_finite_bounds())
+    engine = _read_engine(tmp_path, owner)
+    owner._read_plan = phase_depth.ReadPlan((phase_depth.ApprovedRead(URL, pc.SideEffectClass.UNKNOWN),))
+    with pytest.raises(phase_gate.PhaseUnsupported):
+        phase_gate.prepare(engine)
+    assert owner.execution_state.budget_ref.used["target_requests"] == 0
+    owner.close()
+
+
+def test_recording_checkpoint_omits_approval_and_unknown_gap_names(tmp_path):
+    from wscan.phase_runtime import normalize_gap_ref, reconcile_coverage_inputs
+    owner = _owner(tmp_path, depth=pc.Depth.FULL, recording_only=True)
+    assert "plan_review_approval" not in cp.load_checkpoint(owner.scan_dir).execution
+    assert normalize_gap_ref("unknown_plan:apparently_safe") == "coverage_gap"
+    _, _, _, gaps = reconcile_coverage_inputs(
+        {"checks": {"apparently_safe": {}}}, selected_checks=[], existing_work_refs=(),
+        phase_visit_id="visit", frontier=pc.FrontierState.OPEN,
+        extra_gaps=["evidence_incomplete:apparently_safe"])
+    assert gaps == ("coverage_gap",)
+    owner.close()
+
+
+def test_last_logical_action_settlement_finishes_pause(tmp_path):
+    owner = _owner(tmp_path, budget_limits=_finite_bounds())
+    assert owner.evaluate_transport_fence(logical_id="outer-read", side_effect_class=pc.SideEffectClass.OBSERVATION_ONLY).allowed
+    _pause(owner)
+    assert owner.execution_state.status == pc.Status.STOPPING
+    owner.settle_action("outer-read", outcome=pc.WorkState.COMPLETE)
+    assert owner.execution_state.status == pc.Status.PAUSED
+    owner.close()
+
+
+@pytest.mark.parametrize("scenario", ["success", "bounded_finished", "active_writer", "corrupt", "policy_changed", "plan_changed", "phase_artifact_missing"])
+def test_bounded_continuation_uses_canonical_ingress(tmp_path, scenario):
+    import asyncio
+    from wscan import phase_depth, phase_gate
+    from wscan.engine import ScanEngine
+    owner = _owner(tmp_path, budget_limits=_finite_bounds())
+    engine = _read_engine(tmp_path, owner)
+    phase_gate.prepare(engine)
+    lid = phase_depth.seed_id(URL)
+    assert owner.evaluate_transport_fence(logical_id=lid, side_effect_class=pc.SideEffectClass.OBSERVATION_ONLY).allowed
+    owner.settle_action(lid, outcome=pc.WorkState.COMPLETE, reason_code="read_headers_gap")
+    if scenario == "phase_artifact_missing":
+        owner.advance_phase(pc.Phase.EXPLORE)
+        assert owner.execution_state.phase == pc.Phase.EXPLORE
+    if scenario == "bounded_finished":
+        owner.finish_execution("done")
+        assert owner.execution_state.status == pc.Status.PARTIAL
+    else:
+        _pause(owner)
+    state = owner.execution_state
+    intent = pc.StartIntent(command_id="resume-read", kind=pc.StartIntentKind.CHECKPOINT_RESUME,
+                            execution=state.spec, rerun_phase=None,
+                            source=pc.SourceRef(scan_id=owner.identity.scan_id, run_id=owner.identity.run_id,
+                                                revision=owner.revision, phase_visit_id=state.phase_visit_id), config={})
+    if scenario != "active_writer":
+        owner.close()
+    dest = ScanEngine(url=URL, checks=engine.checks, llm_provider="none", output_dir=str(tmp_path / "resumed"),
+                      resume_dir=str(owner.scan_dir), enable_component_intel=False, enable_tls_scan=False,
+                      enable_ai_analysis=False, enable_waf_detection=False)
+    plan = owner._read_plan
+    if scenario == "corrupt":
+        (owner.scan_dir / "checkpoint.json").write_text("broken")
+    if scenario == "policy_changed":
+        dest.exclude_urls.add(URL + "/extra")
+    if scenario == "plan_changed":
+        plan = phase_depth.ReadPlan(plan.quick)
+    if scenario in ("success", "bounded_finished"):
+        receipt = phase_depth.open_continuation(dest, intent, plan)
+        assert isinstance(receipt, pc.CommandReceipt)
+        assert dest.phase_owner.owner_epoch == owner.owner_epoch + 1
+        phase_gate.prepare(dest)
+        dest._init_checkpoint()
+        assert asyncio.run(phase_depth.observe_seed(dest, URL)) is None
+        assert dest.phase_owner.execution_state.budget_ref.used["target_requests"] == 0
+        assert dest.phase_owner.execution_state.source is not None
+        dest.phase_owner.close()
+    else:
+        with pytest.raises(phase_gate.PhaseUnsupported):
+            phase_depth.open_continuation(dest, intent, plan)
+        with pytest.raises(phase_gate.PhaseUnsupported):
+            phase_gate.prepare(dest)
+        assert dest.phase_owner is None
+    owner.close()
+
+
+def test_read_send_facts_reject_unapproved_url_method_and_plan_change(tmp_path):
+    from wscan import phase_depth, phase_gate
+    owner = _owner(tmp_path, budget_limits=_finite_bounds())
+    engine = _read_engine(tmp_path, owner)
+    phase_gate.prepare(engine)
+    assert phase_gate.send_facts(engine, owner, URL)["explicit_approval_covers"]
+    assert phase_gate.send_facts(engine, owner, "", "", "")["explicit_approval_covers"]
+    for url, method, resource in [(URL + "/extra", "GET", ""), (URL, "POST", ""), (URL, "GET", "Document")]:
+        assert not phase_gate.send_facts(engine, owner, url, method, resource)["explicit_approval_covers"]
+    owner._read_plan = phase_depth.ReadPlan(owner._read_plan.quick)
+    assert not phase_gate.send_facts(engine, owner, URL)["explicit_approval_covers"]
+    owner.close()
+
+
+def test_binding_new_owner_cancels_previous_disconnect_grace(tmp_path):
+    import asyncio
+    from wscan.monitor import MonitorServer
+
+    async def run():
+        monitor = MonitorServer(port=0)
+        task = asyncio.create_task(asyncio.sleep(30))
+        monitor._disconnect_grace_task = task
+        monitor.bind_phase_owner(None)
+        await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled()
+        assert monitor._disconnect_grace_task is None
+
+    asyncio.run(run())
+
+
+def test_preauth_discover_boundary_precedes_any_inspection(tmp_path):
+    import asyncio
+    from types import SimpleNamespace
+    from wscan.intervention import AbortScan
+    owner = _owner(tmp_path, depth=pc.Depth.FULL, discover_action=pc.BoundaryAction.STOP)
+    engine = _read_engine(tmp_path, owner)
+    engine.login_url = URL
+    calls = []
+
+    async def navigate(*args, **kwargs):
+        calls.append("capture")
+        return True
+
+    async def content():
+        return "<form><input name='username'></form>"
+
+    async def forms():
+        return [{"action": URL, "method": "post", "fields": [{"name": "username"}]}]
+
+    async def params():
+        return []
+
+    async def attack(*args, **kwargs):
+        calls.append("inspect")
+
+    engine._browser = SimpleNamespace(navigate=navigate, page=SimpleNamespace(url=URL, content=content),
+                                      find_forms=forms, get_url_params=params)
+    engine._attack_one_page = attack
+    with pytest.raises(AbortScan):
+        asyncio.run(engine._scan_login_form_preauth())
+    assert calls == ["capture"]
+    assert owner.execution_state.phase == pc.Phase.FINALIZE
+    owner.close()
+
+
+@pytest.mark.parametrize("timeout", [0, float("inf"), float("nan"), -1])
+def test_authority_node_timeout_is_always_positive_and_finite(tmp_path, timeout):
+    import asyncio
+    import math
+    from wscan import phase_gate
+    owner = _owner(tmp_path, budget_limits=_finite_bounds())
+    timeouts = []
+
+    async def send(value):
+        timeouts.append(value)
+
+    asyncio.run(phase_gate.api_request(owner, URL, send, timeout=timeout))
+    assert len(timeouts) == 1 and math.isfinite(timeouts[0]) and 0 < timeouts[0] <= 30000
+    owner.close()

@@ -4100,7 +4100,13 @@ class BaseScanner(ABC):
                 rationale="API GET submission; delivery and outcome unknown",
             )
             try:
-                async with phase_gate.async_send_guard(phase_gate.engine_owner(self.engine), hop_url):
+                owner = phase_gate.engine_owner(self.engine)
+                if owner is not None:
+                    result = await phase_gate.api_request(
+                        owner, hop_url,
+                        lambda timeout: request_ctx.get(hop_url, headers=headers, **{**get_kwargs, "timeout": timeout}),
+                        timeout=get_kwargs.get("timeout", 30000) / 1000)
+                else:
                     result = await request_ctx.get(hop_url, headers=headers, **get_kwargs)
             except BaseException as exc:
                 self._record_probe_evidence(
@@ -4148,7 +4154,8 @@ class BaseScanner(ABC):
             # 最初の GET も try 内に入れ、cookie を変異させ得る送信は必ず finally の再同期に載せる。
             response, binding = await get_hop(current)
             hops = 0
-            while response.status in (301, 302, 303, 307, 308) and hops < 5:
+            max_hops = 0 if phase_gate.finite_depth(self.engine) else 5
+            while response.status in (301, 302, 303, 307, 308) and hops < max_hops:
                 loc = response.headers.get("location")
                 if not loc:
                     break
@@ -4363,6 +4370,8 @@ class BaseScanner(ABC):
         検査で二重に叩かない）。ポリシー（2xx 限定/本文保持）は各呼び出し側が
         被せる。完全な取得失敗は ``None``。（replay 完全廃止＝ブラウザ navigation 応答の保存は別タスク。）
         """
+        if phase_gate.finite_depth(self.engine):
+            url = url.split("#", 1)[0]
         cache = getattr(self.engine, "_page_obs_raw_cache", None)
         if cache is None:
             try:
@@ -4418,6 +4427,8 @@ class BaseScanner(ABC):
         ``None``。status/本文の解釈（2xx 限定・非2xx 本文保持・transient）は呼び出し側のポリシーに委ねる。
         """
         try:
+            if phase_gate.finite_depth(self.engine):
+                raise RuntimeError("captured response required")
             response = await self._get(url)
             return {
                 "status": response.status_code,

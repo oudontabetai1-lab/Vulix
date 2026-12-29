@@ -2047,17 +2047,7 @@ class ScanEngine:
         self.record_phase_execution = record_phase_execution
         self._phase_recording_unavailable = None
         if self.phase_owner is not None:
-            if hasattr(self.phase_owner, "attach_controller"):
-                self.phase_owner.attach_controller(self.controller)
-            self._browser.phase_fence_check = self._browser_phase_fence_check
-            # 権限付きの検査では、上限が無い LLM でも既存台帳を観測用に配線し使用量を残す。
-            if phase_gate.authority(self.phase_owner) and getattr(self, "payload_gen", None) is not None:
-                if (getattr(self.payload_gen, "scan_budget_state", None) is None
-                        and getattr(self.payload_gen, "provider", "none") != "none"):
-                    self.payload_gen.scan_budget_state = llm_budget.ScanBudgetState(llm_budget.ScanBudget())
-                    self.payload_gen.scan_budget_state.on_change = self._persist_llm_usage
-                if getattr(self.payload_gen, "scan_budget_state", None) is not None:
-                    self.payload_gen.scan_budget_state.on_blocked = self.phase_owner.record_llm_budget_exhausted
+            self._bind_phase_owner(self.phase_owner)
         # 検査時間帯ゲートをコントローラへ設定（空なら常時許可）
         self.allowed_hours: list = list(allowed_hours or [])
         self.forbidden_hours: list = list(forbidden_hours or [])
@@ -3361,6 +3351,20 @@ class ScanEngine:
 
     phase_owner = None
 
+    def _bind_phase_owner(self, owner) -> None:
+        """開始と canonical 再開で、同じ controller・送信 fence・LLM 台帳を接続する。"""
+        self.phase_owner = owner
+        if hasattr(owner, "attach_controller"):
+            owner.attach_controller(self.controller)
+        self._browser.phase_fence_check = self._browser_phase_fence_check
+        if phase_gate.authority(owner) and getattr(self, "payload_gen", None) is not None:
+            if (getattr(self.payload_gen, "scan_budget_state", None) is None
+                    and getattr(self.payload_gen, "provider", "none") != "none"):
+                self.payload_gen.scan_budget_state = llm_budget.ScanBudgetState(llm_budget.ScanBudget())
+                self.payload_gen.scan_budget_state.on_change = self._persist_llm_usage
+            if getattr(self.payload_gen, "scan_budget_state", None) is not None:
+                self.payload_gen.scan_budget_state.on_blocked = owner.record_llm_budget_exhausted
+
     def _phase_recording_failed(self, reason: str) -> None:
         from wscan.phase_runtime import unavailable_phase_projection
         import logging
@@ -3544,7 +3548,8 @@ class ScanEngine:
         from wscan import checkpoint as cp
 
         owner = getattr(self, "phase_owner", None)
-        if owner is not None and getattr(owner, "checkpoint_state", None) is not None:
+        owned_checkpoint = owner is not None and getattr(owner, "checkpoint_state", None) is not None
+        if owned_checkpoint and not (phase_gate.authority(owner) and getattr(self, "resume_dir", "")):
             budget = getattr(getattr(self, "payload_gen", None), "scan_budget_state", None)
             if budget is not None and not getattr(budget, "resume_source_restored", False):
                 budget.restore(owner.checkpoint_state.llm_usage)
@@ -3555,7 +3560,7 @@ class ScanEngine:
 
         state = None
         if self.resume_dir:
-            loaded = cp.load_checkpoint(self.resume_dir)
+            loaded = owner.checkpoint_state if owned_checkpoint else cp.load_checkpoint(self.resume_dir)
             if loaded is None:
                 console.print(
                     f"  [yellow][Resume] checkpoint が見つかりません: {self.resume_dir}"
@@ -3637,6 +3642,8 @@ class ScanEngine:
         budget = getattr(getattr(self, "payload_gen", None), "scan_budget_state", None)
         if budget is not None and not getattr(budget, "resume_source_restored", False):
             budget.restore(state.llm_usage)  # 前回の使用量を持ち越す
+            if owned_checkpoint:
+                budget.resume_source_restored = True
         self.checkpoint = state
         self._save_checkpoint()
 
@@ -4952,6 +4959,7 @@ class ScanEngine:
                     finally:
                         owner.close()
                 elif getattr(self, "_phase_authority_active", False) and phase_gate.authority(owner):
+                    await phase_gate.drain_api_requests(owner)
                     owner.close()
                 llm_gate.phase_fence.reset(fence_token)
                 _aclose = getattr(_pg, "aclose", None)
@@ -4996,7 +5004,7 @@ class ScanEngine:
         self._plan_evidence([])
 
         # U-3: Start manual payload listener if monitor active
-        if self.monitor:
+        if self.monitor and not phase_gate.finite_depth(self):
             asyncio.run_coroutine_threadsafe(self._manual_payload_listener(), loop)
 
         # Periodic header refresh (rotating Bearer tokens etc.). Safe no-op if
@@ -5024,6 +5032,16 @@ class ScanEngine:
             if self.cookie_list:
                 await self._browser.set_cookies_from_list(self.cookie_list, self.target_url)
 
+            if phase_gate.finite_depth(self):
+                from . import phase_depth
+                if await phase_depth.run(self):
+                    # 有限の観測を終えたら送信を伴う検証へ進まず、ローカル出力だけ保存する。
+                    from .phase_contract import Phase
+                    self.phase_owner.advance_phase(Phase.FINALIZE)
+                    return
+                if self.monitor:
+                    asyncio.run_coroutine_threadsafe(self._manual_payload_listener(), loop)
+
             # pre-auth ログインフォーム検査〜attack までの停止(abort)を単一の捕捉点で
             # 扱う。controller は既に _active のため、pre-auth 検査中の停止でも
             # per-payload の AbortScan が飛ぶ。AbortScan は BaseException で外側の
@@ -5037,8 +5055,6 @@ class ScanEngine:
                     # Inspect the login form FIRST, while still logged out. Apps that
                     # redirect authenticated users away from /login would otherwise
                     # hide the form, leaving this attack surface untested.
-                    if gated is not None:  # ログインフォームの検査は Explore の訪問
-                        await self._record_phase("explore")
                     await self._scan_login_form_preauth()
                     if gated is not None:
                         await self._record_phase("discover")
@@ -5301,7 +5317,10 @@ class ScanEngine:
             await self._record_phase("finalize", interrupted=scan_aborted or getattr(self, "_execution_failed", False))
             if self.monitor: await self.monitor.emit_phase("report")
             self._profile("report: start")
-            await self._phase_report_async()
+            if phase_gate.finite_depth(self):
+                self._phase_report()
+            else:
+                await self._phase_report_async()
             self._profile("report: done")
             # 検査後（レポート生成中）の stop も終端状態は中断にする。
             scan_aborted = scan_aborted or self.scan_aborted
@@ -8082,6 +8101,17 @@ class ScanEngine:
         self.page_graph.setdefault(
             login_seed, {"parent": None, "screenshot_b64": "", "depth": 0}
         )
+
+        if phase_gate.engine_owner(self) is not None:
+            # capture は Discover、送信を伴う検査の直前が最初の出口。
+            from .phase_contract import BoundaryAction, Phase
+            if (self.interactive_crawl_review or self.phase_owner.execution_state.spec.boundary_for(Phase.DISCOVER)
+                    == BoundaryAction.CONFIRM):
+                if self.monitor:
+                    await self._phase_crawl_review([page])
+                elif not await self._await_authority_cli_confirmation(kind="crawl_review"):
+                    raise AbortScan("crawl confirmation denied")
+            await self._record_phase("explore")
 
         # 認証前のログインフォーム検査。pre-attack flow（ログイン等）をここで走らせると
         # auto-login 前の pre-auth 検査を汚染するため無効化する。
