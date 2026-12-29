@@ -48,6 +48,7 @@ class Target:
         self.on_hit = None
         self.delay: dict[str, float] = {}
         self.close_paths: set[str] = set()
+        self.bodies: dict[str, bytes] = {}
         target = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -71,7 +72,8 @@ class Target:
                 if self.path == "/" and "sid=fixture" in (self.headers.get("Cookie") or ""):
                     body = _PAGE + b'<a href="/logout">Logout</a>'
                 else:
-                    body = {"/": _PAGE, "/frame": _FRAME, "/login": _LOGIN}.get(self.path, b"<p>ok</p>")
+                    body = {"/": _PAGE, "/frame": _FRAME, "/login": _LOGIN, **target.bodies}.get(
+                        self.path, b"<p>ok</p>")
                 if self.path == "/session":
                     self.send_response(303)
                     self.send_header("Set-Cookie", "sid=fixture; Path=/")
@@ -664,6 +666,174 @@ def test_browser_cancel_navigation_and_close_release_concurrency_one(target, tmp
     finally:
         release.set()
         owner.close()
+
+
+def _guarded(tmp_path, url, limits=None):
+    owner = start_owner(tmp_path, url, ["security_headers"], limits=limits)
+    owner.fact_provider = lambda *_: dict.fromkeys(SEND_FACTS, True)
+    owner.advance_phase(pc.Phase.DISCOVER)
+    return owner
+
+
+def _in_guarded_page(owner, body, *, args=()):
+    """権限付きの判定を張った実 Chromium の page で ``body(browser, context, page)`` を実行する。"""
+    from types import SimpleNamespace
+    from playwright.async_api import async_playwright
+
+    async def exercise():
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True, args=list(args))
+            try:
+                context = await browser.new_context()
+                page = await context.new_page()
+                await phase_gate.guard_browser(SimpleNamespace(phase_owner=owner), SimpleNamespace(_browser=browser))
+                await body(browser, context, page)
+            finally:
+                await browser.close()
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        owner.close()
+
+
+_REDIRECTS = {
+    "inline": b"<script>location.href='/moved'</script><p>entry</p>",
+    "replace": b"<head><script>location.replace('/moved')</script></head>",
+    "autoform": b"<form method=post action=/moved id=f></form><script>document.getElementById('f').submit()</script>",
+    "onready": b"<script>document.addEventListener('DOMContentLoaded',()=>{location.href='/moved'})</script>",
+}
+
+
+@pytest.mark.parametrize("shape", _REDIRECTS)
+def test_goto_follows_a_script_redirect_made_while_loading(target, tmp_path, shape):
+    target.bodies = {"/entry": _REDIRECTS[shape], "/moved": b"<title>moved</title>"}
+
+    async def body(browser, context, page):
+        await page.goto(target.url + "entry", timeout=3000)
+        await page.wait_for_url(target.url + "moved", timeout=3000)
+        assert await page.title() == "moved"
+
+    _in_guarded_page(_guarded(tmp_path, target.url), body)
+
+
+@pytest.mark.parametrize("pending", ["entry", "moved"])
+def test_goto_timeout_during_a_redirect_sends_nothing_later(target, tmp_path, pending):
+    target.bodies = {"/entry": b"<script>location.replace('/moved')</script>",
+                     "/moved": b"<script>location.replace('/late')</script>"}
+    release = threading.Event()
+    target.on_hit = lambda path: release.wait(5) if path == "/" + pending else None
+    owner = _guarded(tmp_path, target.url)
+
+    async def body(browser, context, page):
+        from playwright.async_api import TimeoutError as NavigationTimeout
+        try:
+            with pytest.raises(NavigationTimeout):
+                await page.goto(target.url + "entry", timeout=700)
+        finally:
+            release.set()
+        await asyncio.sleep(.8)
+        assert target.hits == (["/entry"] if pending == "entry" else ["/entry", "/moved"])
+        assert owner.in_flight_count == 0
+
+    _in_guarded_page(owner, body)
+
+
+@pytest.mark.parametrize("shape,released", [
+    ("popup_close", True), ("iframe_removed", True),
+    ("iframe_back_with_keepalive", False), ("iframe_removed_with_beacon", False),
+])
+def test_destroyed_target_returns_slots_only_when_the_frame_is_gone(target, tmp_path, shape, released):
+    entered, release = threading.Event(), threading.Event()
+    target.on_hit = lambda path: (entered.set(), release.wait(5)) if path == "/hang" else None
+    owner = _guarded(tmp_path, target.url)
+    other = target.url.replace("127.0.0.1", "localhost")
+
+    async def body(browser, context, page):
+        await page.goto(target.url + "plain")
+        if shape == "popup_close":
+            await page.evaluate("window.w = window.open('/hang'); void 0")
+        else:
+            await page.evaluate("""u => new Promise(done => {
+                const f = document.createElement('iframe'); f.id = 'f'; f.onload = done; f.src = u;
+                document.body.append(f); })""", other + "frame-plain")
+            frame = page.frames[1]
+            if shape == "iframe_removed":
+                await frame.evaluate("void fetch('/hang').catch(() => {})")
+            elif shape == "iframe_back_with_keepalive":
+                await frame.evaluate("u => { fetch(u, {keepalive: true, mode: 'no-cors'}).catch(() => {}) }", "/hang")
+            else:
+                await frame.evaluate("u => { navigator.sendBeacon(u, 'x') }", "/hang")
+        assert await asyncio.to_thread(entered.wait, 2)
+        assert owner.in_flight_count == 1
+        if shape == "popup_close":
+            await page.evaluate("window.w.close()")
+        elif shape == "iframe_back_with_keepalive":
+            await page.evaluate("u => { document.getElementById('f').src = u }", target.url + "plain?back")
+        else:
+            await page.evaluate("document.getElementById('f').remove()")
+        await asyncio.sleep(.5)
+        assert owner.in_flight_count == (0 if released else 1)
+        release.set()
+        for _ in range(100):
+            if not owner.in_flight_count:
+                break
+            await asyncio.sleep(.01)
+        assert owner.in_flight_count == 0
+
+    try:
+        _in_guarded_page(owner, body, args=["--site-per-process"])
+    finally:
+        release.set()
+
+
+_RULES = b'{"prefetch":[{"source":"list","urls":["/speculated"],"eagerness":"immediate"}]}'
+_RULES_TAG = b"<script type=speculationrules>" + _RULES + b"</script>"
+# ページの script から規則を入れる形。R は規則の本文。
+_INSERT = "const s = document.createElement('script'); s.type = 'speculationrules'; s.textContent = R;"
+_SPECULATION = {
+    "html": None, "header": None, "header_route": None,
+    "append": _INSERT + "document.head.append(s)",
+    "type_later": "const s = document.createElement('script'); document.head.append(s);"
+                  "s.type = 'speculationrules'; s.textContent = R",
+    "shadow_root": _INSERT + "const h = document.createElement('div'); document.body.append(h);"
+                   "h.attachShadow({mode: 'open'}).append(s)",
+    "popup_write": "window.open('').document.write('<script type=speculationrules>' + R + '</scr' + 'ipt>')",
+}
+
+
+@pytest.mark.parametrize("shape", _SPECULATION)
+def test_speculation_rules_send_nothing_even_after_pause(target, tmp_path, monkeypatch, shape):
+    from types import SimpleNamespace
+
+    target.bodies = {"/html": _RULES_TAG, "/rules.json": _RULES}
+    if shape.startswith("header"):
+        original = target.server.RequestHandlerClass.send_response
+
+        def with_header(handler, *args):
+            original(handler, *args)
+            if handler.path == "/header":
+                handler.send_header("Speculation-Rules", '"/rules.json"')
+
+        monkeypatch.setattr(target.server.RequestHandlerClass, "send_response", with_header)
+    owner = _guarded(tmp_path, target.url, limits={"concurrency": 8})
+
+    async def body(browser, context, page):
+        if shape == "header_route":
+            manager = SimpleNamespace(_browser=browser, extra_headers={"X-Fixture": "1"},
+                                      header_scope_origins={target.url.rstrip("/")}, _runtime_scope_check=None)
+            await context.route("**/header", lambda route: BrowserManager._auth_header_route(
+                manager, route, route.request))
+        if _SPECULATION[shape] is None:
+            await page.goto(target.url + ("header" if shape.startswith("header") else shape))
+        else:
+            await page.goto(target.url + "plain")
+            command(owner, pc.ControlCommandKind.PAUSE)
+            await page.evaluate("R => {" + _SPECULATION[shape] + "}", _RULES.decode())
+        await asyncio.sleep(1)
+        assert "/speculated" not in target.hits and "/rules.json" not in target.hits, target.hits
+
+    _in_guarded_page(owner, body)
 
 
 @pytest.mark.parametrize("limit,finish", [(1, "response"), (1, "page"), (1, "context"), (2, "response")])

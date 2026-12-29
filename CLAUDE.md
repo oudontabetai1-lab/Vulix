@@ -162,7 +162,8 @@ Finalize の訪問として `PhaseRunOwner` に記録する（Plan と Attack �
 再開では元の検査 ID と履歴非継承を残して新しい記録を始める。書き手不在の実行は読取りで不明とし、保存内容を修復しない。
 
 権限付きの owner（記録専用でない。現状は内部の土台で CLI・画面・API からは作らない）を渡した検査だけ、
-対象への送信を `phase_gate.py` が owner の `reserve_send`→`dispatch_send`→`settle_send` に通す。
+対象への送信を `phase_gate.py` が owner の `reserve_send`→`dispatch_send`→`settle_send` に通す。通ることを
+確かめたのは試した経路に限る（残る先読み規則は `_HARDEN_SCRIPT` の前のコメント。閉じるまで入口を作らない）。
 使用数は checkpoint の `budget_ref` が唯一の台帳で、保存は fsync し、失敗したら送らない。止められない構成は
 `phase_gate._UNCONTROLLED` が開始前に断る。browser は Worker・SharedWorker・WebSocket 等を無効にし、
 本文が手元に残らない型の `response.body()` は読まない（Playwright が判定の外で取り直すため）。

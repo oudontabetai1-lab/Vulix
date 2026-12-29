@@ -1826,7 +1826,11 @@ class BrowserManager:
             async with (contextlib.nullcontext() if owner is None
                         else phase_gate.async_send_guard(owner, request.url, request.method)):
                 response = await route.fetch(headers=headers, max_redirects=0)
-            await route.fulfill(response=response)
+            fulfill = {"response": response}
+            if owner is not None and "speculation-rules" in response.headers:
+                # fulfill した応答は phase_gate の応答段階を通らないので、ここで外す。
+                fulfill["headers"] = {k: v for k, v in response.headers.items() if k != "speculation-rules"}
+            await route.fulfill(**fulfill)
             return
         except (AbortScan, phase_gate.PhaseFenceBlocked):
             with contextlib.suppress(Exception):

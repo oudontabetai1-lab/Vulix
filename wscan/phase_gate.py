@@ -253,11 +253,38 @@ def client_kwargs(engine: Any, kwargs: dict) -> dict:
 # CDP Fetch が handshake を捕まえない経路は、ページから使えなくする。WebSocket は
 # context の route で閉じるが、worker の中のものは閉じられないので worker ごと無効にする。
 # ponytail: worker を使う画面は検査できない。worker target ごとに CDP を張れば外せる。
+# 先読み (Speculation Rules) はブラウザ側で切れず、CDP Fetch にも出ないので、規則の script と
+# header を外して防ぐ。権限付きの検査を使えるようにする前に必ず閉じる: HTML の宣言型 shadow root
+# と、opener のある popup (window を使い回し、この script が走り直さない) の規則は残り、
+# 範囲の判定も使用数も通らず、停止後にも送られ得る。
 _HARDEN_SCRIPT = """(() => {
   for (const name of ['Worker', 'SharedWorker', 'WebTransport', 'RTCPeerConnection', 'webkitRTCPeerConnection']) {
     try { Object.defineProperty(self, name, {value: undefined}); } catch (e) {}
   }
   try { navigator.serviceWorker.register = () => Promise.reject(new Error('disabled')); } catch (e) {}
+  // 先読み (Speculation Rules) は判定に出ないので、規則の script は解釈される前に外す。
+  const drop = n => {
+    if (n.localName === 'script' && String(n.getAttribute('type')).trim().toLowerCase() === 'speculationrules') n.remove();
+  };
+  const watch = root => new MutationObserver(records => {
+    for (const record of records) {
+      drop(record.target);
+      for (const n of record.addedNodes) if (n.nodeType === 1) { drop(n); n.querySelectorAll('script').forEach(drop); }
+    }
+  }).observe(root, {subtree: true, childList: true, attributes: true, attributeFilter: ['type']});
+  watch(document);
+  const attach = Element.prototype.attachShadow;
+  Element.prototype.attachShadow = function (init) {
+    const root = attach.call(this, init);
+    watch(root);
+    return root;
+  };
+  const open = window.open;  // window.open('') の空の画面は、この script より先に書き込める。
+  window.open = function (...args) {
+    const opened = open.apply(this, args);
+    try { watch(opened.document); } catch (e) {}
+    return opened;
+  };
 })();"""
 
 
@@ -282,6 +309,7 @@ async def guard_browser(engine: Any, manager: Any) -> None:
     network_gotos: dict[str, dict] = {}
     waiting: dict[str, tuple[asyncio.Task, dict]] = {}
     handing: set[str] = set()
+    pings: set[str] = set()  # beacon / ping は frame が消えても送信中のまま残る。
     finished: set[str] = set()
     sessions: dict[Any, Any] = {}
     watch_lock = asyncio.Lock()
@@ -299,6 +327,7 @@ async def guard_browser(engine: Any, manager: Any) -> None:
             network_requests.pop(network_id, None)
         request_frames.pop(request_id, None)
         finished.discard(request_id)
+        pings.discard(request_id)
         owner.settle_send(ticket)
 
     def _on_loading_failed(event: dict) -> None:
@@ -313,7 +342,6 @@ async def guard_browser(engine: Any, manager: Any) -> None:
         if nav is not None and event.get("type") == "Document" and frame_id == main_frames.get(page):
             nav["networks"].add(event["requestId"])
             network_gotos[event["requestId"]] = nav
-            nav["ambiguous"] = len(nav["networks"]) != 1
 
     def protect_goto(page: Any) -> None:
         goto, lock = page.goto, asyncio.Lock()
@@ -355,6 +383,26 @@ async def guard_browser(engine: Any, manager: Any) -> None:
         for nid, nav in list(network_gotos.items()):
             if nav["page"] is page:
                 network_gotos.pop(nid, None)
+
+    def _has_child(tree: dict, frame_id: str) -> bool:
+        return any(child["frame"]["id"] == frame_id or _has_child(child, frame_id)
+                   for child in tree.get("childFrames", ()))
+
+    async def _release_destroyed(target_id: str) -> None:
+        # popup の最初の遷移と別 process の iframe は、消えると通知が来ないので枠が残る。
+        # iframe が親の process へ戻るときも target は消える。子として残る frame は返さない。
+        # ponytail: keepalive の fetch は通常の fetch と区別できず、page を閉じた時と同じく返す。
+        if target_id not in request_frames.values():
+            return
+        for session in list(sessions.values()):
+            if session is None:
+                continue
+            with contextlib.suppress(Exception):
+                if _has_child((await session.send("Page.getFrameTree"))["frameTree"], target_id):
+                    return
+        for rid, frame_id in list(request_frames.items()):
+            if frame_id == target_id and rid not in pings:
+                _settle_id(rid)
 
     def _remember_frames(tree: dict, page: Any) -> None:
         frame_pages[tree["frame"]["id"]] = page
@@ -435,8 +483,17 @@ async def guard_browser(engine: Any, manager: Any) -> None:
         if "responseStatusCode" in event or "responseErrorReason" in event:
             # 応答 header 到達または失敗で送信枠を精算する（HTTPX と同じ粒度にそろえる）。
             _settle_id(request_id)
+            # 失敗を返した goto の文書は読み込ませない。その画面の script が次の転送を出す。
+            stale = network_gotos.get(event.get("networkId"))
             try:
-                await cdp.send("Fetch.continueResponse", answer)
+                if stale is not None and stale["cancelled"]:
+                    await cdp.send("Fetch.failRequest", {**answer, "errorReason": "Aborted"})
+                else:
+                    headers = event.get("responseHeaders") or []
+                    kept = [h for h in headers if h["name"].lower() != "speculation-rules"]
+                    if len(kept) != len(headers):  # 規則ファイル経由の先読みを断つ。
+                        answer = {**answer, "responseCode": event["responseStatusCode"], "responseHeaders": kept}
+                    await cdp.send("Fetch.continueResponse", answer)
             except Exception:
                 pass
             return
@@ -473,6 +530,8 @@ async def guard_browser(engine: Any, manager: Any) -> None:
                 waiting.pop(request_id, None)
             pending[request_id] = ticket
             request_frames[request_id] = event.get("frameId", "")
+            if event.get("resourceType") == "Ping":
+                pings.add(request_id)
             if network_id := event.get("networkId"):
                 network_requests[network_id] = request_id
                 request_networks[request_id] = network_id
@@ -509,7 +568,14 @@ async def guard_browser(engine: Any, manager: Any) -> None:
         tasks.add(task)
         task.add_done_callback(tasks.discard)
 
+    def on_destroyed(event: dict) -> None:
+        task = asyncio.ensure_future(_release_destroyed(event["targetId"]))
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
     cdp.on("Fetch.requestPaused", on_paused)
+    cdp.on("Target.targetDestroyed", on_destroyed)
+    await cdp.send("Target.setDiscoverTargets", {"discover": True})
     await watch_pages(new_pages=True)
     await cdp.send("Fetch.enable", {
         "patterns": [

@@ -1058,7 +1058,7 @@ def test_same_url_failure_cannot_settle_another_request_during_handoff(tmp_path)
         owner.close()
 
 
-@pytest.mark.parametrize("terminal", ["failure", "response", "page", "context", "browser", "error", "cancel"])
+@pytest.mark.parametrize("terminal", ["failure", "response", "page", "context", "browser", "error", "cancel", "destroyed"])
 def test_browser_terminal_events_wait_for_handoff_return(tmp_path, terminal):
     owner = _owner(tmp_path)
 
@@ -1088,6 +1088,8 @@ def test_browser_terminal_events_wait_for_handoff_return(tmp_path, terminal):
             (page if terminal == "page" else context).emit("close")
         elif terminal == "browser":
             browser.emit("disconnected")
+        elif terminal == "destroyed":
+            cdp.emit("Target.targetDestroyed", {"targetId": "frame"})
         await _flush_events()
         _cancel(owner, pc.ControlCommandKind.PAUSE)
         assert owner.in_flight_count == 1
@@ -1100,6 +1102,63 @@ def test_browser_terminal_events_wait_for_handoff_return(tmp_path, terminal):
         page.emit("close")
         browser.emit("disconnected")
         assert _counts(owner) == (1, 0, 0)
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        owner.close()
+
+
+@pytest.mark.parametrize("resource_type,alive,released", [
+    ("XHR", False, True),   # 消えた frame（popup の最初の遷移・削除した iframe）は返す。
+    ("Ping", False, False),  # beacon は frame より長く生きる。
+    ("XHR", True, False),   # 親の process へ戻った iframe は target だけが消える。
+])
+def test_destroyed_target_returns_only_the_slots_of_a_frame_that_is_gone(tmp_path, resource_type, alive, released):
+    owner = _owner(tmp_path)
+
+    async def exercise():
+        cdp, network, _, _, _ = await _browser_guard_fixture(owner)
+
+        async def send(method, params=None):
+            if method == "Page.getFrameTree":
+                children = [{"frame": {"id": "gone"}}] if alive else []
+                return {"frameTree": {"frame": {"id": "frame"}, "childFrames": children}}
+
+        network.send = send
+        cdp.emit("Fetch.requestPaused", {**_paused("first"), "frameId": "gone", "resourceType": resource_type})
+        await _flush_events()
+        cdp.emit("Target.targetDestroyed", {"targetId": "other"})
+        await _flush_events()
+        assert owner.in_flight_count == 1
+        cdp.emit("Target.targetDestroyed", {"targetId": "gone"})
+        await _flush_events()
+        assert owner.in_flight_count == (0 if released else 1)
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        owner.close()
+
+
+def test_response_stage_drops_only_the_speculation_rules_header(tmp_path):
+    owner, calls = _owner(tmp_path), []
+
+    async def exercise():
+        cdp, *_ = await _browser_guard_fixture(owner)
+
+        async def send(method, params=None):
+            calls.append((method, params))
+
+        cdp.send = send
+        keep = [{"name": "Set-Cookie", "value": "a=1"}, {"name": "Set-Cookie", "value": "b=2"}]
+        rules = {"name": "Speculation-Rules", "value": '"/rules.json"'}
+        for rid, headers in (("plain", keep), ("rules", [keep[0], rules, keep[1]])):
+            cdp.emit("Fetch.requestPaused", _paused(rid, responseStatusCode=200, responseHeaders=headers))
+        await _flush_events()
+        assert calls == [
+            ("Fetch.continueResponse", {"requestId": "plain"}),
+            ("Fetch.continueResponse", {"requestId": "rules", "responseCode": 200, "responseHeaders": keep})]
 
     try:
         asyncio.run(exercise())
@@ -1275,8 +1334,7 @@ def test_goto_timeout_does_not_cancel_fetch_image_iframe_or_other_page_waiters(t
         owner.close()
 
 
-@pytest.mark.parametrize("unknown", [True, False])
-def test_goto_ambiguous_document_identity_is_not_sent_and_records_reason(tmp_path, unknown):
+def test_goto_unknown_document_identity_is_not_sent_and_records_reason(tmp_path):
     from playwright.async_api import TimeoutError as NavigationTimeout
 
     owner, fixture = _owner(tmp_path), {}
@@ -1284,13 +1342,7 @@ def test_goto_ambiguous_document_identity_is_not_sent_and_records_reason(tmp_pat
 
     async def exercise():
         async def goto(*args, **kwargs):
-            cdp, network = fixture["cdp"], fixture["network"]
-            if not unknown:
-                for rid in ("other", "main"):
-                    network.emit("Network.requestWillBeSent", {"requestId": "network-" + rid, "frameId": "frame", "type": "Document"})
-            event = _paused("main")
-            event["resourceType"] = "Document"
-            cdp.emit("Fetch.requestPaused", event)
+            fixture["cdp"].emit("Fetch.requestPaused", {**_paused("main"), "resourceType": "Document"})
             await _flush_events()
             raise NavigationTimeout("fixture")
 
@@ -1300,6 +1352,87 @@ def test_goto_ambiguous_document_identity_is_not_sent_and_records_reason(tmp_pat
             await page.goto(URL)
         assert _counts(owner) == (0, 0, 0)
         assert "phase_navigation_identity_ambiguous" in engine.wave_errors
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        owner.close()
+
+
+def _emit_document(fixture, rid):
+    fixture["network"].emit("Network.requestWillBeSent", {
+        "requestId": "network-" + rid, "frameId": "frame", "type": "Document"})
+    fixture["cdp"].emit("Fetch.requestPaused", {**_paused(rid), "resourceType": "Document"})
+
+
+@pytest.mark.parametrize("fails", [True, False])
+def test_goto_sends_redirect_documents_and_drops_late_response_only_after_failure(tmp_path, fails):
+    from playwright.async_api import TimeoutError as NavigationTimeout
+
+    owner, fixture, calls = _owner(tmp_path), {}, []
+    engine = SimpleNamespace(phase_owner=owner, wave_errors=[])
+
+    async def exercise():
+        async def goto(*args, **kwargs):
+            # 画面の script による転送は、同じ goto の中の 2 件目の main Document になる。
+            _emit_document(fixture, "entry")
+            _emit_document(fixture, "moved")
+            await _flush_events()
+            if fails:
+                raise NavigationTimeout("fixture")
+
+        cdp, network, page, _, _ = await _browser_guard_fixture(owner, goto, engine)
+        fixture.update(cdp=cdp, network=network)
+
+        async def send(method, params=None):
+            calls.append((method, params["requestId"]))
+
+        cdp.send = send
+        if fails:
+            with pytest.raises(NavigationTimeout):
+                await page.goto(URL)
+        else:
+            await page.goto(URL)
+        assert [c for c in calls if c[0] == "Fetch.continueRequest"] == [
+            ("Fetch.continueRequest", "entry"), ("Fetch.continueRequest", "moved")]
+        cdp.emit("Fetch.requestPaused", {**_paused("moved"), "resourceType": "Document", "responseStatusCode": 200})
+        await _flush_events()
+        assert calls[-1] == ("Fetch.failRequest" if fails else "Fetch.continueResponse", "moved")
+        assert engine.wave_errors == []
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        owner.close()
+
+
+def test_goto_timeout_cancels_every_unsent_main_document_of_that_goto(tmp_path):
+    from playwright.async_api import TimeoutError as NavigationTimeout
+
+    owner, fixture, calls = _owner(tmp_path, budget_limits={"concurrency": 1}), {}, []
+
+    async def exercise():
+        async def goto(*args, **kwargs):
+            _emit_document(fixture, "entry")
+            _emit_document(fixture, "moved")
+            await _flush_events()
+            raise NavigationTimeout("fixture")
+
+        cdp, network, page, _, _ = await _browser_guard_fixture(owner, goto)
+        fixture.update(cdp=cdp, network=network)
+
+        async def send(method, params=None):
+            calls.append((method, params["requestId"]))
+
+        cdp.send = send
+        old = owner.reserve_send(URL)
+        owner.dispatch_send(old)
+        with pytest.raises(NavigationTimeout):
+            await page.goto(URL)
+        owner.settle_send(old)
+        await _flush_events()
+        assert sorted(calls) == [("Fetch.failRequest", "entry"), ("Fetch.failRequest", "moved")]
+        assert not owner._slot_waiters and not owner._open_tickets
 
     try:
         asyncio.run(exercise())
