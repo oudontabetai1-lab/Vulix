@@ -1198,3 +1198,46 @@ def test_drain_yields_to_pending_done_callbacks():
         assert len(tasks) == 0
 
     asyncio.run(run())
+
+
+def test_pending_cancel_at_api_request_leaves_seed_planned(tmp_path):
+    from types import SimpleNamespace
+    from wscan import phase_depth
+
+    owner = _owner(tmp_path, budget_limits=_finite_bounds())
+    engine = _read_engine(tmp_path, owner)
+    calls, reservations = [], []
+    reserve = owner.reserve_send_async
+
+    async def count_reservation(*args):
+        reservations.append(args)
+        return await reserve(*args)
+
+    owner.reserve_send_async = count_reservation
+
+    async def get(url, **kwargs):
+        calls.append(url)
+        return SimpleNamespace(status=200, headers={}, url=url,
+                               text=_body, body=_body, dispose=_dispose)
+
+    async def _body():
+        return b""
+
+    async def _dispose():
+        pass
+
+    engine.browser._context = SimpleNamespace(request=SimpleNamespace(get=get))
+
+    async def cancelled_run():
+        asyncio.current_task().cancel()  # 要求済み・未配達
+        await phase_depth.observe_seed(engine, URL)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(cancelled_run())
+    assert (calls, reservations) == ([], [])
+    assert [(w.state, w.reason_code) for w in owner.execution_state.work_refs] == [
+        (pc.WorkState.PLANNED, "read_not_sent")]
+
+    assert asyncio.run(phase_depth.observe_seed(engine, URL)) is not None
+    assert calls == [URL] and len(reservations) == 1
+    owner.close()
