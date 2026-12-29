@@ -135,6 +135,12 @@
 
   function createSummaryModules({ api, surfaceEl, titleEl, contextEl, hideOthers, clearMessage }) {
     const reader = global.VulixSummaryReader.createSummaryReader(api);
+    const redactTarget = (raw) => {
+      if (typeof raw !== 'string' || !raw.trim()) return '';
+      const shared = global.VulixWorkspaceModule && global.VulixWorkspaceModule.redactTargetDisplayUrl;
+      if (typeof shared === 'function') return shared(raw, (s) => reader.redactDisplayUrl(s));
+      return reader.redactDisplayUrl(raw);
+    };
     let generation = 0;
     let diffSeq = 0;
     let activeDiffClose = null;
@@ -226,7 +232,7 @@
         const id = scan.id ? String(scan.id) : '';
         const from = scan.resumed_from ? ` · ${scan.resumed_from} の続き` : '';
         cell(row, `${id || '—'} · ${timestamp(scan.started_at)}${from}`);
-        const safeTarget = scan.target ? reader.redactDisplayUrl(scan.target) : '—';
+        const safeTarget = scan.target ? redactTarget(scan.target) : '—';
         const target = el('td', safeTarget, 'crawl-detail-url'); target.title = target.textContent; row.append(target);
         cell(row, findingsLabel(scan));
         cell(row, statusLabel(scan.status));
@@ -437,7 +443,7 @@
       if (d.scan_id || d.previous_id || d.target) {
         const meta = el('p',
           [
-            d.target ? `対象: ${reader.redactDisplayUrl(d.target)}` : '',
+            d.target ? `対象: ${redactTarget(d.target)}` : '',
             d.scan_id ? `今回: ${d.scan_id}` : '',
             d.previous_id ? `前回: ${d.previous_id}` : '',
           ].filter(Boolean).join(' · '),
@@ -501,7 +507,7 @@
         setAttr(statusHeadingLabel, 'data-context-help', 'portal.scan_id');
         statusHeading.append(statusHeadingLabel);
         const statusLine = el('p', status ? `${status.status || '不明'} · ${status.scan_id || '—'}` : '状態を取得できません。');
-        const target = el('p', status && status.target ? reader.redactDisplayUrl(status.target) : '');
+        const target = el('p', status && status.target ? redactTarget(status.target) : '');
         statusCard.append(statusHeading, statusLine, target);
         statusCard.append(el('p', fetchedAtNote(new Date(), isRunning(status)), 'summary-fetched-at'));
         const controls = el('div', undefined, 'history-row-actions'); controls.append(button('更新', () => portal.mount())); const start = el('a', '新規スキャン', 'history-btn'); start.href = '#/setup'; controls.append(start);
@@ -811,7 +817,7 @@
           if (!Array.isArray(allScans)) return [];
           const q = search.value.toLowerCase();
           return q
-            ? allScans.filter((s) => `${s.id || ''} ${reader.redactDisplayUrl(s.target || '')}`.toLowerCase().includes(q))
+            ? allScans.filter((s) => `${s.id || ''} ${redactTarget(s.target || '')}`.toLowerCase().includes(q))
             : allScans;
         };
         const updatePaginationControls = (filteredCount) => {

@@ -117,17 +117,7 @@
       ));
   }
 
-  // ヘッダー対象 URL の表示用マスク。既存の URL 伏せ字関数だけを組み合わせて再利用し、
-  // 普通の URL 表示を保ちつつ壊れた URL や埋め込み userinfo・機密クエリを隠す。
-  function redactTargetDisplayUrl(raw) {
-    if (typeof raw !== 'string') return '';
-    const str = raw.trim();
-    if (!str) return '';
-    const linkFn = (global.VulixFindingsModule && typeof global.VulixFindingsModule.redactDisplayUrl === 'function')
-      ? global.VulixFindingsModule.redactDisplayUrl
-      : ((global.VulixCrawlModule && typeof global.VulixCrawlModule.redactLinkUrl === 'function')
-        ? global.VulixCrawlModule.redactLinkUrl : null);
-    if (linkFn && linkFn(str) === '[redacted-url]') return '[redacted-url]';
+  function defaultTargetBaseRedactor(str) {
     let base = redactWorkspaceText(str);
     const reader = global.VulixSummaryReader;
     if (reader && typeof reader.redactDisplayUrl === 'function') {
@@ -141,6 +131,21 @@
         }
       }
     }
+    return base;
+  }
+
+  // 対象 URL の表示用マスク（/app 共通）。既存の URL 伏せ字関数だけを組み合わせて再利用し、
+  // 普通の URL 表示と http://<redacted>@host を保ちつつ壊れた URL や埋め込み userinfo・機密クエリを隠す。
+  function redactTargetDisplayUrl(raw, baseRedactor) {
+    if (typeof raw !== 'string') return '';
+    const str = raw.trim();
+    if (!str) return '';
+    const linkFn = (global.VulixFindingsModule && typeof global.VulixFindingsModule.redactDisplayUrl === 'function')
+      ? global.VulixFindingsModule.redactDisplayUrl
+      : ((global.VulixCrawlModule && typeof global.VulixCrawlModule.redactLinkUrl === 'function')
+        ? global.VulixCrawlModule.redactLinkUrl : null);
+    if (linkFn && linkFn(str) === '[redacted-url]') return '[redacted-url]';
+    const base = typeof baseRedactor === 'function' ? baseRedactor(str) : defaultTargetBaseRedactor(str);
     if (!linkFn || !base || base === '（URL非表示）') return base;
     const lead = base.match(/^(https?:\/\/)<redacted>@/i);
     const checkTarget = lead ? (lead[1] + base.slice(lead[0].length)) : base;

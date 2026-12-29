@@ -983,3 +983,74 @@ console.log(JSON.stringify(rows));
     for r in result:
         assert r["text"] == r["title"] == r["fn"]
         assert "MARKER_" not in r["text"] and "MARKER_" not in r["title"]
+
+
+def test_advisor_panel_and_app_entry_shared_target_redaction_and_fallback():
+    """advisor-panel-module.js の active_target 伏せ字と、共通関数未読込時のフォールバックを検証する。"""
+    result = _node_json(r"""
+const fs = require('fs'), vm = require('vm');
+const mk = (t) => ({
+  tagName: t, _t: '', className: '', value: '',
+  set textContent(v) { this._t = String(v); },
+  get textContent() { return this._t; },
+  children: [],
+  appendChild(c) { this.children.push(c); return c; },
+  replaceChildren(...c) { this.children = c; },
+  setAttribute() {}, addEventListener() {},
+});
+
+async function runAdvisor(withShared, activeTarget) {
+  const texts = [];
+  const doc = { createElement: (t) => { const el = mk(t); Object.defineProperty(el, 'textContent', { set(v){ el._t = String(v); texts.push(String(v)); }, get(){ return el._t; } }); return el; } };
+  const ctx = { URL, URLSearchParams, console, document: doc };
+  ctx.window = ctx;
+  if (withShared) {
+    for (const f of ['summary-reader.js', 'findings-module.js', 'crawl-module.js', 'workspace-module.js']) {
+      vm.runInNewContext(fs.readFileSync(`templates/ui/${f}`, 'utf8'), ctx);
+    }
+  }
+  vm.runInNewContext(fs.readFileSync('templates/ui/advisor-panel-module.js', 'utf8'), ctx);
+  const host = mk('div');
+  await ctx.VulixAdvisorPanel.render({
+    api: { get: async (p) => p.includes('descriptor')
+      ? { ok: true, data: { active_target: activeTarget, observation_enabled: true, analysis_status: { label: 'OK' } } }
+      : { ok: true, data: { notifications: [], total: 0, preferences: { frequency: 'immediate', source_filter: 'all', min_severity: 'all' } } } },
+    document: doc, host, assessmentId: 'default', scanId: 's1', attachItem: () => {}, isCurrent: () => true,
+  });
+  return texts[0] || '';
+}
+
+// app-entry.js の redactTargetDisplayUrl が VulixWorkspaceModule 未読込時でも redactText に落ちて生値を出さないこと
+function runAppEntryFallback(raw) {
+  const aeSrc = fs.readFileSync('templates/ui/app-entry.js', 'utf8');
+  const mDisp = aeSrc.match(/function redactDisplayUrl\(raw\) \{[\s\S]*?\n  \}/)[0];
+  const mText = aeSrc.match(/function redactText\(text\) \{[\s\S]*?\n  \}/)[0];
+  const mTgt = aeSrc.match(/function redactTargetDisplayUrl\(raw\) \{[\s\S]*?\n  \}/)[0];
+  const ctx = { URL, URLSearchParams, console };
+  ctx.window = ctx;
+  vm.runInNewContext(fs.readFileSync('templates/ui/summary-reader.js', 'utf8'), ctx);
+  const aeCtx = Object.assign({ global: ctx, URL, URLSearchParams }, ctx);
+  vm.runInNewContext(`${mDisp}\n${mText}\n${mTgt}\nthis._out = redactTargetDisplayUrl(${JSON.stringify(raw)});`, aeCtx);
+  return aeCtx._out;
+}
+
+(async () => {
+  const out = {
+    advUserinfo: await runAdvisor(true, 'http://u:MARKER_ADV1@a.invalid/p?token=MARKER_ADV2'),
+    advBroken: await runAdvisor(true, 'http:////u:MARKER_ADV3@a.invalid/p?session=MARKER_ADV4'),
+    advNormal: await runAdvisor(true, 'http://b.invalid/app?page=2'),
+    advFallbackNoModules: await runAdvisor(false, 'http://u:MARKER_ADV5@a.invalid/p?token=MARKER_ADV6'),
+    aeFallback: runAppEntryFallback('http://u:MARKER_FB1@a.invalid/p?token=MARKER_FB2'),
+  };
+  console.log(JSON.stringify(out));
+})();
+""")
+    assert "http://<redacted>@a.invalid/p?token=<redacted>" in result["advUserinfo"]
+    assert "MARKER_ADV1" not in result["advUserinfo"] and "MARKER_ADV2" not in result["advUserinfo"]
+    assert "[redacted-url]" in result["advBroken"]
+    assert "MARKER_ADV3" not in result["advBroken"] and "MARKER_ADV4" not in result["advBroken"]
+    assert "http://b.invalid/app?page=2" in result["advNormal"]
+    assert "[redacted-url]" in result["advFallbackNoModules"]
+    assert "MARKER_ADV5" not in result["advFallbackNoModules"] and "MARKER_ADV6" not in result["advFallbackNoModules"]
+    assert result["aeFallback"] == "http://<redacted>@a.invalid/p?token=<redacted>"
+    assert "MARKER_FB1" not in result["aeFallback"] and "MARKER_FB2" not in result["aeFallback"]

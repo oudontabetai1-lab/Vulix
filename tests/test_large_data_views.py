@@ -2145,6 +2145,30 @@ def test_e2e_header_target_urls_redact_secrets_without_altering_normal_urls(ui_h
             "(u) => (document.getElementById('wsTargetValue')?.textContent || '') === u",
             arg=url_normal,
         )
+
+        # 5. Portal / History 画面（summary-modules.js）の scan.target も壊れた URL の秘密を出さず通常 URL を維持
+        page.goto(f"{ui_harness.server_url}/app#/history", wait_until="domcontentloaded")
+        page.wait_for_function(
+            "(u) => (document.getElementById('summarySurface')?.textContent || '').includes(u)",
+            arg=url_normal,
+        )
+        sum_html = page.locator("#summarySurface").evaluate("el => el.outerHTML")
+        assert "MARKER_HDR_BR" not in sum_html and "MARKER_HDR_S" not in sum_html
+        assert "MARKER_HDR_UI" not in sum_html and "MARKER_HDR_TOK" not in sum_html
+        assert "[redacted-url]" in sum_html
+        assert "http://&lt;redacted&gt;@a.invalid/p?token=&lt;redacted&gt;" in sum_html
+
+        # 6. コパイロット（advisor-panel-module.js）の active_target も壊れた URL の秘密を出さない
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_broken}", wait_until="domcontentloaded")
+        page.wait_for_function(
+            "() => (document.getElementById('wsTargetValue')?.textContent || '') === '[redacted-url]'"
+        )
+        page.locator("#contextChatToggleBtn").click()
+        page.wait_for_function(
+            "() => (document.getElementById('contextChatPanel')?.textContent || '').includes('対象: [redacted-url]')"
+        )
+        panel_html = page.locator("#contextChatPanel").evaluate("el => el.outerHTML")
+        assert "MARKER_HDR_BR" not in panel_html and "MARKER_HDR_S" not in panel_html
         ui_harness.assert_no_errors(page)
     finally:
         page.close()

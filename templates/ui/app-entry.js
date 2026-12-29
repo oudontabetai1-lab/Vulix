@@ -361,28 +361,15 @@
     return redactDisplayUrl(masked);
   }
 
-  // 対象 URL の表示用マスク。既存の redactText と findings/crawl 側の URL 伏せ字関数を組み合わせて
-  // 再利用し、既存の http://<redacted>@host 表示を保ちつつ壊れた URL や埋め込み userinfo を隠す。
+  // 対象 URL の表示用マスク。共通関数（workspace-module.js）へ redactText を渡して委譲し、
+  // 未読込時は従来の redactText に落とす（生の値は出さない）。
   function redactTargetDisplayUrl(raw) {
     if (typeof raw !== 'string') return '';
     const str = raw.trim();
     if (!str) return '';
-    const linkFn = (global.VulixFindingsModule && typeof global.VulixFindingsModule.redactDisplayUrl === 'function')
-      ? global.VulixFindingsModule.redactDisplayUrl
-      : ((global.VulixCrawlModule && typeof global.VulixCrawlModule.redactLinkUrl === 'function')
-        ? global.VulixCrawlModule.redactLinkUrl : null);
-    if (linkFn && linkFn(str) === '[redacted-url]') return '[redacted-url]';
-    const base = redactText(str);
-    if (!linkFn || !base || base === '（URL非表示）') return base;
-    const lead = base.match(/^(https?:\/\/)<redacted>@/i);
-    const checkTarget = lead ? (lead[1] + base.slice(lead[0].length)) : base;
-    const checked = linkFn(checkTarget);
-    if (checked === '[redacted-url]') return '[redacted-url]';
-    if (checked === checkTarget) return base;
-    if (lead && checked.slice(0, lead[1].length).toLowerCase() === lead[1].toLowerCase()) {
-      return lead[0] + checked.slice(lead[1].length);
-    }
-    return checked;
+    const shared = global.VulixWorkspaceModule && global.VulixWorkspaceModule.redactTargetDisplayUrl;
+    if (typeof shared === 'function') return shared(str, redactText);
+    return redactText(str);
   }
 
   function getActiveScanId() {
