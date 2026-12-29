@@ -1759,3 +1759,174 @@ def test_failed_location_wait_discards_its_unsent_document(target, tmp_path):
         _in_guarded_page(owner, body)
     finally:
         release.set()
+
+
+from playwright.async_api import async_playwright
+from tests.test_phase_controls_depth import _owner, _direct_scanner, _finite_bounds
+from wscan import phase_depth
+
+
+@pytest.mark.parametrize("surface", ["cli", "screen"])
+@pytest.mark.parametrize("approve_second", [True, False])
+def test_discover_confirmation_is_bound_to_each_visit(tmp_path, surface, approve_second):
+    from dataclasses import replace
+    from wscan.monitor import MonitorServer
+    from wscan.phase_runtime import PhaseFenceBlocked
+    from wscan.checkpoint import load_checkpoint
+
+    async def run():
+        hits, records, stopped_at = [], [], []
+        server, root = await _depth_fix_receiver(
+            hits, b'<!doctype html><form><input name="username"></form>')
+        url = root + "/login"
+        owner = _owner(tmp_path, depth=pc.Depth.FULL, url=url,
+                       budget_limits={**_finite_bounds(), "target_requests": 100},
+                       discover_action=pc.BoundaryAction.CONFIRM)
+        monitor = MonitorServer(port=0) if surface == "screen" else None
+        if monitor is not None:
+            monitor.bind_phase_owner(owner)
+        engine = ScanEngine(url=url, phase_owner=owner, monitor=monitor, output_dir=str(owner.scan_dir),
+                            checks=["security_headers"], llm_provider="none", login_url=url,
+                            auth_user="fixture", auth_pass="fixture", depth=1, request_delay=0,
+                            enable_waf_detection=False, open_report=False, enable_ai_analysis=False,
+                            enable_component_intel=False, enable_tls_scan=False, enable_payload_learning=False,
+                            enable_community_payloads=False, enable_sitemap_crawl=False)
+        async def login(*args, **kwargs):
+            return False
+        engine._auto_login = login
+
+        def inspect_confirmation(conf):
+            assert isinstance(conf, pc.ConfirmationRecord)
+            assert not engine.controller.abort_requested()
+            assert owner.open_boundary_confirmation(pc.Phase.EXPLORE).confirmation_id == conf.confirmation_id
+            visit = owner.execution_state.phase_visit_id
+            assert all(old_visit != visit and old_id != conf.confirmation_id for old_visit, old_id in records)
+            if records:
+                stale, _ = owner.apply_command(pc.ControlCommand(
+                    command_id="old-approval", identity=owner.identity, expected_revision=owner.revision,
+                    kind=pc.ControlCommandKind.CONFIRM_BOUNDARY, phase_visit_id=visit,
+                    confirmation_id=records[0][1]))
+                assert isinstance(stale, pc.Rejection)
+            with pytest.raises(PhaseFenceBlocked):
+                owner.reserve_send(url)
+            records.append((visit, conf.confirmation_id))
+            approved = len(records) == 1 or approve_second
+            if not approved:
+                stopped_at.append(len(hits))
+                assert engine.all_findings
+            return approved
+
+        if surface == "cli":
+            confirm = engine._await_authority_cli_confirmation
+            async def decide(**kwargs):
+                conf = owner.open_boundary_confirmation(pc.Phase.EXPLORE)
+                approved = inspect_confirmation(conf)
+                return await confirm(**kwargs, input_fn=lambda prompt: "y" if approved else "n")
+            engine._await_authority_cli_confirmation = decide
+        else:
+            wait = monitor._wait_authority_confirmation
+            async def decide(bound_owner, conf, **kwargs):
+                approved = inspect_confirmation(conf)
+                receipt, _ = owner.apply_command(pc.ControlCommand(
+                    command_id="decision-" + str(len(records)), identity=owner.identity,
+                    expected_revision=owner.revision,
+                    kind=pc.ControlCommandKind.CONFIRM_BOUNDARY if approved else pc.ControlCommandKind.REFUSE_BOUNDARY,
+                    phase_visit_id=owner.execution_state.phase_visit_id, confirmation_id=conf.confirmation_id),
+                    guard_facts=replace(owner._default_guard_facts(), decided_by="operator",
+                                        next_visit_id="visit-screen-" + str(len(records)),
+                                        exit_transition_id="tr-screen-exit-" + str(len(records)),
+                                        enter_transition_id="tr-screen-enter-" + str(len(records))))
+                assert isinstance(receipt, pc.CommandReceipt), receipt
+                return await wait(bound_owner, conf, **kwargs)
+            monitor._wait_authority_confirmation = decide
+        async with server:
+            await engine.run()
+        assert len(records) == 2
+        if approve_second:
+            assert not engine.scan_aborted
+            assert any(v.phase == pc.Phase.VALIDATE for v in owner.execution_state.phase_visits)
+        else:
+            assert engine.scan_aborted and len(hits) == stopped_at[0]
+        saved = load_checkpoint(owner.scan_dir)
+        assert saved.findings and len(saved.execution["phase_visits"]) >= 4
+
+    asyncio.run(run())
+
+async def _depth_fix_receiver(hits, body=b"<!doctype html><title>Fixture</title><p>ok</p>"):
+    async def handle(reader, writer):
+        try:
+            header = await reader.readuntil(b"\r\n\r\n")
+            hits.append(header.split(b" ")[1].decode())
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
+                         + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    return server, f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+
+@pytest.mark.parametrize("trial", range(3))
+def test_receiver_gets_no_request_if_cancel_precedes_rpc(tmp_path, trial):
+    async def run():
+        hits = []
+        server, root = await _depth_fix_receiver(hits)
+        owner = _owner(tmp_path, depth=pc.Depth.FULL, budget_limits=_finite_bounds(), url=root)
+        async with server, async_playwright() as playwright:
+            context = await playwright.request.new_context()
+            scanner = _direct_scanner(owner, context.get)
+            task = asyncio.create_task(scanner._get(root + "/cancelled"))
+            def cancel():
+                receipt, _ = owner.apply_command(pc.ControlCommand(
+                    command_id="cancel-before-node", identity=owner.identity,
+                    expected_revision=owner.revision, kind=pc.ControlCommandKind.CANCEL))
+                assert isinstance(receipt, pc.CommandReceipt)
+            asyncio.get_running_loop().call_soon(cancel)
+            await asyncio.gather(task, return_exceptions=True)
+            await phase_gate.drain_api_requests(owner)
+            await context.dispose()
+        owner.close()
+        assert hits == [], hits
+    asyncio.run(run())
+
+def test_full_handoff_inspects_every_previously_read_seed(tmp_path):
+    from tests.test_phase_controls_depth import _pause
+    async def run():
+        hits, inspected = [], []
+        server, root = await _depth_fix_receiver(hits)
+        urls = (root + "/", root + "/unlinked")
+        owner = _owner(tmp_path, budget_limits={**_finite_bounds(), "target_requests": 100}, url=urls[0])
+        owner._read_plan = phase_depth.ReadPlan(tuple(
+            phase_depth.ApprovedRead(u, pc.SideEffectClass.OBSERVATION_ONLY) for u in urls))
+        engine = ScanEngine(url=urls[0], phase_owner=owner, output_dir=str(owner.scan_dir),
+                            checks=["security_headers", "clickjacking"], llm_provider="none", depth=1,
+                            concurrency=1, request_delay=0, enable_waf_detection=False,
+                            open_report=False, enable_ai_analysis=False,
+                            enable_component_intel=False, enable_tls_scan=False,
+                            enable_payload_learning=False, enable_community_payloads=False,
+                            enable_sitemap_crawl=False)
+        scan = engine.scanners["clickjacking"].scan_page
+        async def page_scan(url):
+            inspected.append(url)
+            return await scan(url)
+        engine.scanners["clickjacking"].scan_page = page_scan
+        observe = phase_depth.observe_seed
+        async def deepen(engine, url):
+            result = await observe(engine, url)
+            if url == urls[-1]:
+                _pause(owner)
+                receipt, _ = owner.apply_command(pc.ContinueWithDepthCommand(
+                    command_id="full-after-second-seed", identity=owner.identity,
+                    expected_revision=owner.revision, expected_plan_revision=owner.execution_state.plan_revision,
+                    phase_visit_id=owner.execution_state.phase_visit_id, target_depth=pc.Depth.FULL))
+                assert isinstance(receipt, pc.CommandReceipt)
+            return result
+        phase_depth.observe_seed = deepen
+        try:
+            async with server:
+                await engine.run()
+        finally:
+            phase_depth.observe_seed = observe
+        assert set(urls) <= set(inspected), {"inspected": inspected, "hits": hits,
+                                           "status": owner.execution_state.status.value}
+    asyncio.run(run())

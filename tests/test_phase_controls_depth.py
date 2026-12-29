@@ -1091,3 +1091,22 @@ def test_cancel_before_rpc_starts_blocks_the_send(tmp_path):
     asyncio.run(run())
     owner.close()
     assert sends == [], sends
+
+
+@pytest.mark.parametrize("trial", range(3))
+def test_caller_cancel_before_rpc_refunds_unsent_ticket(tmp_path, trial):
+    owner = _owner(tmp_path, budget_limits=_finite_bounds())
+    sends = []
+    async def send(timeout):
+        sends.append(timeout)
+    async def run():
+        task = asyncio.create_task(phase_gate.api_request(owner, URL, send))
+        asyncio.get_running_loop().call_soon(task.cancel)
+        await asyncio.gather(task, return_exceptions=True)
+        await phase_gate.drain_api_requests(owner)
+    asyncio.run(run())
+    assert sends == []
+    assert owner.execution_state.budget_ref.used["target_requests"] == 0
+    assert owner.execution_state.budget_ref.reserved["target_requests"] == 0
+    assert owner.in_flight_count == 0
+    owner.close()

@@ -122,10 +122,11 @@ async def api_request(owner: Any, url: str, send: Any, *, timeout: float = 30):
     if state is not None:
         state["tickets"].append(ticket)
     canceled = False
+    caller = asyncio.current_task()
 
     async def rpc():
         try:
-            if canceled:
+            if canceled or caller.cancelling():
                 raise asyncio.CancelledError()
             budget = owner.execution_state.budget_ref
             remaining = budget.limits.get("active_seconds")
