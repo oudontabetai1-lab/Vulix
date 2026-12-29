@@ -332,6 +332,7 @@ def test_audit_write_read_roundtrip_all_actions(tmp_path: Path, monkeypatch):
         ),
         "payload_catalog_restore": ("old_rev=2 new_rev=3 restored_from=1 entries=2 sets=1 result=ok", "restored_from=1"),
         "payload_catalog_reject": ("op=save rev=1 reason=revision_conflict result=rejected", "reason=revision_conflict"),
+        "execution_command": ("20261225_120000 cancel control-1", "20261225_120000 cancel control-1"),
     }
     assert set(cases) == AUDIT_DETAIL_ACTIONS
     for act, (raw_detail, _) in cases.items():

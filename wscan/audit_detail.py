@@ -38,6 +38,7 @@ _RE_SCHED_ADD = re.compile(r"^(\S+)\s+\((\d+(?:\.\d+)?)h\)$")
 _RE_SCHED_TOGGLE = re.compile(r"^(\S+)\s+enabled=(True|False|true|false)$")
 _RE_CHAT_CREATE = re.compile(r"^([A-Za-z0-9._:/-]{1,128})\s+scan=([A-Za-z0-9._:/-]{0,128})$")
 _RE_CHAT_TURN = re.compile(r"^([A-Za-z0-9._:/-]{1,128})\s+status=([A-Za-z0-9_-]{1,32})\s+items=(\d{1,12})$")
+_RE_EXECUTION_COMMAND = re.compile(r"^[A-Za-z0-9._:/-]{1,128} [a-z_]{1,64} [A-Za-z0-9._:/-]{1,128}$")
 
 AUDIT_DETAIL_ACTIONS: frozenset[str] = frozenset({
     "scan_start",
@@ -81,6 +82,7 @@ AUDIT_DETAIL_ACTIONS: frozenset[str] = frozenset({
     "payload_catalog_import",
     "payload_catalog_restore",
     "payload_catalog_reject",
+    "execution_command",
 })
 
 
@@ -358,6 +360,8 @@ def sanitize_audit_detail(action: str, raw_detail: Any, *, mask_fn=None) -> tupl
         return (text, False) if _RE_CHAT_CREATE.fullmatch(text) else (AUDIT_DETAIL_HIDDEN, True)
     if act == "context_chat_turn":
         return (text, False) if _RE_CHAT_TURN.fullmatch(text) else (AUDIT_DETAIL_HIDDEN, True)
+    if act == "execution_command":
+        return (text, False) if _RE_EXECUTION_COMMAND.fullmatch(text) else (AUDIT_DETAIL_HIDDEN, True)
     if act in _KV_VALIDATORS:
         safe = _parse_kv(text, _KV_VALIDATORS[act], mask_fn=mask_fn)
         return (safe, False) if safe is not None else (AUDIT_DETAIL_HIDDEN, True)
