@@ -145,7 +145,6 @@ tests/test_evidence_completion.py # excluded from required CI selection
 tests/test_evidence_completion_e2e.py # excluded from required CI selection
 tests/test_evolution_observation_flow.py # excluded from required CI selection
 tests/test_evolution_probe_navigate_guard.py # excluded from required CI selection
-tests/test_feature_manifest.py # excluded from required CI selection
 tests/test_field_budget_timebox.py # excluded from required CI selection
 tests/test_file_upload_evidence_wiring.py # excluded from required CI selection
 tests/test_finding_dict_confirmed.py # excluded from required CI selection

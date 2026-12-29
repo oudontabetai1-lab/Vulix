@@ -302,6 +302,7 @@ import_sources:
   - wscan/component_intel.py
   - wscan/engine.py
   - wscan/exploration_adapters.py
+  - wscan/phase_gate.py
   - wscan/llm_agent_browser.py
   - wscan/llm_budget.py
   - wscan/llm_client.py
@@ -398,6 +399,7 @@ import_sources:
   - wscan/engine.py
   - wscan/header_manager.py
   - wscan/payload_importer.py
+  - wscan/payload_catalog.py
   - wscan/preflight.py
 external_runtimes:
   python:

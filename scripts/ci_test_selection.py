@@ -19,7 +19,7 @@ from pathlib import Path
 
 # テスト側で自前のサーバーやアプリを立てる記述。コード（AST から再構成した文字列）に現れたら攻撃用とみなす。
 SERVER_PATTERN = re.compile(
-    r"uvicorn|HTTPServer|socketserver|serve_forever|start_server|websockets\.serve|"
+    r"uvicorn\.(?:Server|run)\b|HTTPServer|socketserver|serve_forever|start_server|websockets\.serve|"
     r"http\.server|FastAPI\(|Starlette\(|ASGITransport|scope, receive, send|"
     r"socket\.socket|\.listen\(|aiohttp\.web"
 )
