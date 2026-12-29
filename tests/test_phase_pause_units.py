@@ -9,6 +9,7 @@ from wscan import phase_gate
 from wscan.checkpoint import CheckpointState
 from wscan.engine import ScanEngine
 from wscan.injection_point import InjectionPoint
+from wscan.intervention import PhaseSendAbandoned
 
 
 @pytest.mark.parametrize("route", ["json", "api"])
@@ -55,5 +56,52 @@ def test_serial_engine_records_only_recovered_units(monkeypatch, tmp_path, route
         assert bool(engine.checkpoint.completed_units) is recovered
         assert any("phase_pause_unit_incomplete" in error for error in engine.wave_errors) is not recovered
         assert len(calls) == (2 if recovered else 1)
+
+    _paused_run(monkeypatch, body)
+
+
+@pytest.mark.parametrize("name", ["navigate", "auto_login"])
+@pytest.mark.parametrize("dispatched", [False, True])
+@pytest.mark.parametrize("failure", ["interrupted", "returned", "exception"])
+def test_guarded_browser_operations_do_not_repeat_dispatched_changes(monkeypatch, name, dispatched, failure):
+    async def body(owner, engine):
+        phase_gate.mark_unit(engine)
+        calls = []
+
+        async def operation():
+            calls.append(1)
+            if len(calls) == 1:
+                if dispatched:
+                    owner.unsafe_dispatches += 1
+                if failure == "interrupted":
+                    owner.deny()
+                phase_gate.note_pause(owner)
+                if failure == "exception":
+                    raise ValueError("response unavailable")
+                return False
+            return "ok"
+
+        async def noop(*args, **kwargs):
+            return {}
+
+        cdp = SimpleNamespace(send=noop, on=lambda *args: None)
+
+        async def session():
+            return cdp
+
+        # 実ラッパーを取り付けるが、ページ・ブラウザ process・通信は作らない。
+        browser = SimpleNamespace(contexts=[], new_browser_cdp_session=session, new_context=noop)
+        manager = SimpleNamespace(_browser=browser)
+        setattr(manager, name, operation)
+        await phase_gate.guard_browser(engine, manager)
+        guarded = getattr(manager, name)
+        if dispatched and failure != "returned":
+            error = PhaseSendAbandoned if failure == "interrupted" else ValueError
+            with pytest.raises(error):
+                await guarded()
+        else:
+            assert await guarded() == (False if dispatched else "ok")
+        assert len(calls) == (1 if dispatched else 2)
+        assert phase_gate.unit_interrupted(engine) is dispatched
 
     _paused_run(monkeypatch, body)

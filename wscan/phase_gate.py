@@ -1030,7 +1030,8 @@ async def guard_browser(engine: Any, manager: Any) -> None:
     browser._vulix_phase_owner = owner
     def redoable(operation):
         async def run(*args: Any, **kwargs: Any):
-            return await redo(owner, lambda: operation(*args, **kwargs))
+            # 遷移中の script や login が状態変更を送った後は、操作全体を繰り返さない。
+            return await redo(owner, lambda: operation(*args, **kwargs), once=True)
 
         return run
 
