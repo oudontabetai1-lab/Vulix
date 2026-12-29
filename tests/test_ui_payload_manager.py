@@ -440,7 +440,8 @@ def test_ui_f2_f5_inflight_get_route_restore_editor_retention_and_contract_ref(t
             await page.click("#pcSearchBtn")
             await asyncio.wait_for(seen_delayed.wait(), timeout=5)
 
-            # 飛行中に項目を追加して dirty にする。
+            # 飛行中に項目を追加して dirty にする（G3: 読み込み中表示から切り替わる）。
+            assert "読み込み中" in (await page.locator("#pcStatus").text_content())
             await page.click("#pcAddEntryBtn")
             await page.fill("#pcEntryId", "inflight-edit-1")
             await page.fill("#pcEntryName", "Inflight Seed Edit")
@@ -448,12 +449,13 @@ def test_ui_f2_f5_inflight_get_route_restore_editor_retention_and_contract_ref(t
             await page.click("#pcEntryApplyBtn")
             assert await page.locator('[data-entry-id="inflight-edit-1"]').count() == 1
 
-            # 遅延 GET を解放しても下書きは消えず dirty のまま。
+            # 遅延 GET を解放しても下書きは消えず dirty のまま。G3: 「読み込み中…」が残らない。
             gate.set()
             await page.wait_for_timeout(150)
             await page.unroute("**/api/v1/settings/payload-catalog*")
             assert await page.locator('[data-entry-id="inflight-edit-1"]').count() == 1
             assert "未保存" in (await page.locator("#pcDirtyBadge").text_content())
+            assert "読み込み中" not in (await page.locator("#pcStatus").text_content())
 
             # 3. F5: エディタ入力中に検索しても入力が消えない & beforeunload が有効。
             await page.click("#pcAddEntryBtn")
@@ -512,6 +514,273 @@ def test_ui_f2_f5_inflight_get_route_restore_editor_retention_and_contract_ref(t
                 return ev.defaultPrevented;
             }""")
             assert bu_clean is False
+            assert page_errors == []
+            await browser.close()
+
+    asyncio.run(scenario())
+
+
+def test_ui_g1_g2_g3_reload_fail_write_inert_and_loading_status(tmp_path, monkeypatch):
+    """G1/G2/G3: 再読み込み失敗時の未保存保持・書込中の inert とフォーカス/aria-live 維持・廃棄 GET 後の読み込み中クリア。"""
+    require_browser()
+    _isolate(monkeypatch, tmp_path)
+
+    async def scenario():
+        from playwright.async_api import async_playwright
+
+        async with _serve(monkeypatch) as client, async_playwright() as pw:
+            seed = {
+                "schema_version": 1,
+                "entries": [{
+                    "id": "g-seed", "version": 1, "enabled": True, "name": "Seed",
+                    "check": "xss", "category": "custom", "tags": [], "purpose": "seed",
+                    "conditions": {}, "literal": "seed-val",
+                }],
+                "sets": [], "active_selection": {},
+            }
+            assert (await client.put("/api/v1/settings/payload-catalog", json={"revision": 0, "current": seed})).status_code == 200
+
+            browser = await pw.chromium.launch(headless=True)
+            page = await browser.new_page(viewport={"width": 1280, "height": 900})
+            page_errors = []
+            page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+
+            await page.goto(f"{client.base_url}/app#/settings", wait_until="domcontentloaded")
+            await page.wait_for_selector("#payloadCatalogCard")
+            await page.wait_for_function(
+                "() => document.querySelector('#pcRevisionBadge')?.textContent.includes('revision: 1')"
+            )
+
+            # --- G1: 再読み込み確認後の GET 失敗 (500 / 通信断) でも dirty と下書きが失われない ---
+            await page.click("#pcAddEntryBtn")
+            await page.fill("#pcEntryId", "g1-unsaved")
+            await page.fill("#pcEntryName", "G1 Unsaved")
+            await page.fill("#pcEntryLiteral", "g1-val")
+            await page.click("#pcEntryApplyBtn")
+            assert await page.locator('[data-entry-id="g1-unsaved"]').count() == 1
+
+            async def fail_get_500(route):
+                if route.request.method == "GET":
+                    await route.fulfill(status=500, content_type="application/json", body=json.dumps({"error": "server boom"}))
+                else:
+                    await route.continue_()
+
+            await page.route("**/api/v1/settings/payload-catalog", fail_get_500)
+            await page.click("#pcReloadBtn")
+            await page.wait_for_selector('dialog.confirm-dialog button[data-confirm-action="confirm"]')
+            await page.click('dialog.confirm-dialog button[data-confirm-action="confirm"]')
+            await page.wait_for_function("() => document.querySelector('#pcStatus')?.getAttribute('role') === 'alert'")
+            await page.unroute("**/api/v1/settings/payload-catalog")
+
+            # 下書きは画面に残り、未保存表示・beforeunload・画面遷移後の復元もすべて有効のまま。
+            assert await page.locator('[data-entry-id="g1-unsaved"]').count() == 1
+            assert "未保存" in (await page.locator("#pcDirtyBadge").text_content())
+            assert await page.evaluate("""() => {
+                const ev = new Event('beforeunload', { cancelable: true });
+                window.dispatchEvent(ev);
+                return ev.defaultPrevented;
+            }""") is True
+
+            # 通信断 (network error) でも同様に dirty が落ちない。
+            async def abort_get(route):
+                if route.request.method == "GET":
+                    await route.abort("failed")
+                else:
+                    await route.continue_()
+
+            await page.route("**/api/v1/settings/payload-catalog", abort_get)
+            await page.click("#pcReloadBtn")
+            await page.wait_for_selector('dialog.confirm-dialog button[data-confirm-action="confirm"]')
+            await page.click('dialog.confirm-dialog button[data-confirm-action="confirm"]')
+            await page.wait_for_function("() => document.querySelector('#pcStatus')?.textContent.includes('接続できません')")
+            await page.unroute("**/api/v1/settings/payload-catalog")
+            assert "未保存" in (await page.locator("#pcDirtyBadge").text_content())
+
+            # 他画面へ移って戻っても下書きが保持されている。
+            await page.click('[data-route="portal"]')
+            await page.wait_for_function("() => !document.querySelector('#payloadCatalogCard')")
+            await page.click('[data-route="settings"]')
+            await page.wait_for_selector("#payloadCatalogCard")
+            assert await page.locator('[data-entry-id="g1-unsaved"]').count() == 1
+            assert "未保存" in (await page.locator("#pcDirtyBadge").text_content())
+
+            # G1+G3: 破棄同意後の GET 飛行中に新規編集したら、その編集が残り「読み込み中…」も残らない。
+            reload_seen = asyncio.Event()
+            reload_release = asyncio.Event()
+
+            async def delay_reload_get(route):
+                if route.request.method == "GET":
+                    reload_seen.set()
+                    await reload_release.wait()
+                await route.continue_()
+
+            await page.route("**/api/v1/settings/payload-catalog", delay_reload_get)
+            await page.click("#pcReloadBtn")
+            await page.wait_for_selector('dialog.confirm-dialog button[data-confirm-action="confirm"]')
+            await page.click('dialog.confirm-dialog button[data-confirm-action="confirm"]')
+            await asyncio.wait_for(reload_seen.wait(), timeout=5)
+            assert "読み込み中" in (await page.locator("#pcStatus").text_content())
+
+            await page.click("#pcAddEntryBtn")
+            await page.fill("#pcEntryId", "g1-edited-during-reload")
+            await page.fill("#pcEntryLiteral", "g1-new-val")
+            await page.click("#pcEntryApplyBtn")
+            reload_release.set()
+            await page.wait_for_timeout(150)
+            await page.unroute("**/api/v1/settings/payload-catalog")
+            assert await page.locator('[data-entry-id="g1-edited-during-reload"]').count() == 1
+            assert "未保存" in (await page.locator("#pcDirtyBadge").text_content())
+            assert "読み込み中" not in (await page.locator("#pcStatus").text_content())
+
+            # --- G2: save / restoreRevision / import confirm の応答待ち中は操作部が inert、終了後に解除＆フォーカス維持、aria-live は読める ---
+            put_seen = asyncio.Event()
+            put_release = asyncio.Event()
+
+            async def delay_put(route):
+                if route.request.method == "PUT":
+                    put_seen.set()
+                    await put_release.wait()
+                await route.continue_()
+
+            await page.route("**/api/v1/settings/payload-catalog", delay_put)
+            await page.locator("#pcSaveBtn").focus()
+            await page.keyboard.press("Enter")
+            await asyncio.wait_for(put_seen.wait(), timeout=5)
+
+            locked_state = await page.evaluate("""() => {
+                const area = document.getElementById('pcInteractiveArea');
+                const st = document.getElementById('pcStatus');
+                const addBtn = document.getElementById('pcAddEntryBtn');
+                if (addBtn) addBtn.focus();
+                return {
+                    areaInert: Boolean(area && area.inert),
+                    areaBusy: area ? area.getAttribute('aria-busy') : null,
+                    statusLive: st ? st.getAttribute('aria-live') : null,
+                    statusInInert: Boolean(st && st.closest('[inert]')),
+                    statusText: st ? st.textContent : '',
+                    focusInsideArea: Boolean(area && area.contains(document.activeElement)),
+                };
+            }""")
+            assert locked_state["areaInert"] is True
+            assert locked_state["areaBusy"] == "true"
+            assert locked_state["statusLive"] == "polite"
+            assert locked_state["statusInInert"] is False
+            assert "保存中" in locked_state["statusText"]
+            assert locked_state["focusInsideArea"] is False
+
+            put_release.set()
+            await page.wait_for_function(
+                "() => document.querySelector('#pcRevisionBadge')?.textContent.includes('revision: 2')"
+            )
+            await page.unroute("**/api/v1/settings/payload-catalog")
+            after_save = await page.evaluate("""() => ({
+                areaInert: Boolean(document.getElementById('pcInteractiveArea')?.inert),
+                activeId: document.activeElement?.id || '',
+                insideCard: Boolean(document.getElementById('payloadCatalogCard')?.contains(document.activeElement)),
+            })""")
+            assert after_save["areaInert"] is False
+            assert after_save["insideCard"] is True
+            assert after_save["activeId"] == "pcSaveBtn"
+
+            # PUT 失敗 (500) でも inert が必ず解除されフォーカスが失われない。
+            await page.click("#pcAddEntryBtn")
+            await page.fill("#pcEntryId", "g2-err-check")
+            await page.fill("#pcEntryLiteral", "err-val")
+            await page.click("#pcEntryApplyBtn")
+
+            async def fail_put_500(route):
+                if route.request.method == "PUT":
+                    await route.fulfill(status=500, content_type="application/json", body=json.dumps({"error": "put failed"}))
+                else:
+                    await route.continue_()
+
+            await page.route("**/api/v1/settings/payload-catalog", fail_put_500)
+            await page.locator("#pcSaveBtn").focus()
+            await page.keyboard.press("Enter")
+            await page.wait_for_function("() => document.querySelector('#pcStatus')?.getAttribute('role') === 'alert'")
+            await page.unroute("**/api/v1/settings/payload-catalog")
+            after_err = await page.evaluate("""() => ({
+                areaInert: Boolean(document.getElementById('pcInteractiveArea')?.inert),
+                insideCard: Boolean(document.getElementById('payloadCatalogCard')?.contains(document.activeElement)),
+            })""")
+            assert after_err["areaInert"] is False and after_err["insideCard"] is True
+
+            # restoreRevision の応答待ち中も inert、完了後に解除＆フォーカス維持。
+            await page.click("#pc-tab-history")
+            await page.wait_for_selector('button[data-restore-revision="1"]')
+            restore_seen = asyncio.Event()
+            restore_release = asyncio.Event()
+
+            async def delay_restore(route):
+                restore_seen.set()
+                await restore_release.wait()
+                await route.continue_()
+
+            await page.route("**/api/v1/settings/payload-catalog/restore", delay_restore)
+            await page.click('button[data-restore-revision="1"]')
+            await page.wait_for_selector('dialog.confirm-dialog button[data-confirm-action="confirm"]')
+            await page.click('dialog.confirm-dialog button[data-confirm-action="confirm"]')
+            await asyncio.wait_for(restore_seen.wait(), timeout=5)
+            assert await page.evaluate("() => Boolean(document.getElementById('pcInteractiveArea')?.inert)") is True
+            assert await page.evaluate("() => !document.getElementById('pcStatus')?.closest('[inert]')") is True
+
+            restore_release.set()
+            await page.wait_for_function(
+                "() => document.querySelector('#pcRevisionBadge')?.textContent.includes('revision: 3')"
+            )
+            await page.wait_for_timeout(150)
+            await page.unroute("**/api/v1/settings/payload-catalog/restore")
+            after_restore = await page.evaluate("""() => ({
+                areaInert: Boolean(document.getElementById('pcInteractiveArea')?.inert),
+                insideCard: Boolean(document.getElementById('payloadCatalogCard')?.contains(document.activeElement)),
+            })""")
+            assert after_restore["areaInert"] is False and after_restore["insideCard"] is True
+
+            # import confirm の応答待ち中も inert、完了後に解除＆フォーカスが pcImportPreviewBtn へ戻る。
+            await page.click("#pc-tab-transfer")
+            await page.select_option("#pcImportFormat", "text")
+            await page.select_option("#pcImportMode", "append")
+            await page.fill("#pcImportText", "g2-imported-sym\n")
+            await page.click("#pcImportPreviewBtn")
+            await page.wait_for_selector("#pcImportConfirmBtn")
+
+            imp_seen = asyncio.Event()
+            imp_release = asyncio.Event()
+
+            async def delay_import_confirm(route):
+                body = route.request.post_data_json or {}
+                if body.get("confirm") is True:
+                    imp_seen.set()
+                    await imp_release.wait()
+                await route.continue_()
+
+            await page.route("**/api/v1/settings/payload-catalog/import", delay_import_confirm)
+            await page.locator("#pcImportConfirmBtn").focus()
+            await page.keyboard.press("Enter")
+            await asyncio.wait_for(imp_seen.wait(), timeout=5)
+            imp_locked = await page.evaluate("""() => ({
+                areaInert: Boolean(document.getElementById('pcInteractiveArea')?.inert),
+                statusInInert: Boolean(document.getElementById('pcStatus')?.closest('[inert]')),
+                statusText: document.getElementById('pcStatus')?.textContent || '',
+            })""")
+            assert imp_locked["areaInert"] is True
+            assert imp_locked["statusInInert"] is False
+            assert "確定" in imp_locked["statusText"]
+
+            imp_release.set()
+            await page.wait_for_function(
+                "() => document.querySelector('#pcRevisionBadge')?.textContent.includes('revision: 4')"
+            )
+            await page.unroute("**/api/v1/settings/payload-catalog/import")
+            after_imp = await page.evaluate("""() => ({
+                areaInert: Boolean(document.getElementById('pcInteractiveArea')?.inert),
+                activeId: document.activeElement?.id || '',
+                insideCard: Boolean(document.getElementById('payloadCatalogCard')?.contains(document.activeElement)),
+            })""")
+            assert after_imp["areaInert"] is False
+            assert after_imp["insideCard"] is True
+            assert after_imp["activeId"] == "pcImportPreviewBtn"
+
             assert page_errors == []
             await browser.close()
 

@@ -1406,7 +1406,7 @@
     const win = doc.defaultView || global;
     const api = options.api.createScope();
     const container = options.container;
-    let gone = false, generation = 0, loadSerial = 0, busy = false, dirty = false;
+    let gone = false, generation = 0, loadSerial = 0, activeLoads = 0, busy = false, dirty = false;
     let corruptState = null, serverRevision = 0, draft = null, sources = [], availSecrets = [];
     let compatMap = {}, pageData = { items: [], total: 0, offset: 0, limit: 100, has_more: false };
     let historyItems = [], editingTargetId = null, editorDraft = null, pendingPreview = null;
@@ -1463,13 +1463,13 @@
     dirtyBadge.id = 'pcDirtyBadge';
     const saveBtn = mkBtn('変更を保存', 'pcSaveBtn', () => save());
     const reloadBtn = mkBtn('再読み込み', 'pcReloadBtn', async () => {
+      if (busy) return;
       const g = generation;
       if (!(await confirmDiscardDraft('未保存の下書きを破棄して再読み込みしますか？', '再読み込みすると未保存の変更が失われます。', reloadBtn))) {
         if (alive(g)) setStatus('再読み込みを取り消しました。下書きを保持しています。', false);
         return;
       }
-      if (!alive(g)) return;
-      dirty = false;
+      if (!alive(g) || busy) return;
       load({ forceDiscard: true });
     });
     const metaRow = el(doc, 'div', null, 'ui-actions');
@@ -1478,7 +1478,10 @@
     corruptBar.id = 'pcCorruptBar'; corruptBar.hidden = true; corruptBar.style.display = 'none'; corruptBar.setAttribute('role', 'alert');
     const conflictBar = el(doc, 'div', null, 'ui-card');
     conflictBar.id = 'pcConflictBar'; conflictBar.hidden = true; conflictBar.style.display = 'none'; conflictBar.setAttribute('role', 'alert');
-    root.append(notice, status, metaRow, corruptBar, conflictBar);
+    const interactiveArea = el(doc, 'div');
+    interactiveArea.id = 'pcInteractiveArea';
+    interactiveArea.append(metaRow, corruptBar, conflictBar);
+    root.append(notice, status, interactiveArea);
 
     const tabs = el(doc, 'div', null, 'llm-settings-tabs');
     tabs.id = 'pcTabs'; tabs.setAttribute('role', 'tablist'); tabs.setAttribute('aria-label', '検査値カタログ管理');
@@ -1505,8 +1508,8 @@
       panel.setAttribute('role', 'tabpanel'); panel.setAttribute('aria-labelledby', btn.id);
       tabButtons.push(btn); tabs.appendChild(btn); panels[id] = panel;
     });
-    root.appendChild(tabs);
-    tabDefs.forEach(([id]) => root.appendChild(panels[id]));
+    interactiveArea.appendChild(tabs);
+    tabDefs.forEach(([id]) => interactiveArea.appendChild(panels[id]));
     activateTab(0, false);
 
     function setStatus(text, isError) {
@@ -1518,9 +1521,51 @@
     function updateBadges() {
       revBadge.textContent = corruptState ? 'revision: 破損状態' : `revision: ${serverRevision}`;
       dirtyBadge.textContent = corruptState ? '復旧待ち' : (dirty ? '未保存の変更があります' : '保存済み');
-      saveBtn.disabled = Boolean(corruptState || !draft);
+      saveBtn.disabled = Boolean(busy || corruptState || !draft);
     }
-    const markDirty = () => { dirty = true; loadSerial += 1; updateBadges(); };
+    function canFocusNode(node) {
+      return Boolean(node && node.isConnected && !node.disabled && typeof node.focus === 'function'
+        && !node.closest('[hidden]') && !node.closest('[inert]'));
+    }
+    function restoreFocusAfterWrite(prevFocus, prevId, fallbackFn) {
+      const active = doc.activeElement;
+      if (active && active !== doc.body && active !== doc.documentElement && !interactiveArea.contains(active)) return;
+      const activeTab = tabButtons.find((b) => b.getAttribute('aria-selected') === 'true');
+      const candidates = [prevFocus, prevId ? doc.getElementById(prevId) : null, fallbackFn ? fallbackFn() : null, activeTab, saveBtn, reloadBtn];
+      for (const cand of candidates) {
+        if (canFocusNode(cand)) { cand.focus(); return; }
+      }
+    }
+    async function withWriteLock(triggerEl, workFn, fallbackFocusFn) {
+      if (busy) return;
+      const g = generation;
+      const prevFocus = (doc.activeElement && interactiveArea.contains(doc.activeElement)) ? doc.activeElement : (triggerEl || null);
+      const prevId = prevFocus && prevFocus.id ? prevFocus.id : null;
+      busy = true;
+      loadSerial += 1;
+      interactiveArea.inert = true;
+      interactiveArea.setAttribute('inert', '');
+      interactiveArea.setAttribute('aria-busy', 'true');
+      updateBadges();
+      try {
+        await workFn(g);
+      } finally {
+        busy = false;
+        interactiveArea.inert = false;
+        interactiveArea.removeAttribute('inert');
+        interactiveArea.removeAttribute('aria-busy');
+        if (alive(g)) {
+          updateBadges();
+          restoreFocusAfterWrite(prevFocus, prevId, fallbackFocusFn);
+        }
+      }
+    }
+    const markDirty = () => {
+      dirty = true;
+      loadSerial += 1;
+      updateBadges();
+      if (status.textContent === '読み込み中…') setStatus('未保存の変更があります。', false);
+    };
     async function confirmDiscardDraft(title, body, triggerEl) {
       if (!dirty || !draft) return true;
       if (global.VulixConfirmDialog && typeof global.VulixConfirmDialog.confirm === 'function') {
@@ -1940,7 +1985,17 @@
 
     async function loadHistory() {
       const g = generation, res = await api.get(`${PC_BASE}/history`);
-      if (alive(g) && res.ok && res.data) { historyItems = res.data.history || []; renderHistory(); }
+      if (alive(g) && res.ok && res.data) {
+        const hadFocus = Boolean(doc.activeElement && panels.history.contains(doc.activeElement));
+        const focusedRev = hadFocus ? (doc.activeElement.dataset?.restoreRevision || '') : '';
+        historyItems = res.data.history || [];
+        renderHistory();
+        if (hadFocus) {
+          const nextBtn = focusedRev ? panels.history.querySelector(`button[data-restore-revision="${focusedRev}"]`) : null;
+          if (canFocusNode(nextBtn)) nextBtn.focus();
+          else if (canFocusNode(tabButtons[3])) tabButtons[3].focus();
+        }
+      }
     }
 
     function renderHistory() {
@@ -1965,21 +2020,21 @@
         if (alive(g)) setStatus('復元を取り消しました。下書きを保持しています。', false);
         return;
       }
-      if (!alive(g)) return;
-      busy = true; if (btn) btn.disabled = true;
-      setStatus(`revision ${targetRev} を復元しています…`, false);
-      try {
-        const res = await api.post(`${PC_BASE}/restore`, { revision: serverRevision, target_revision: targetRev });
-        if (!alive(g)) return;
-        if (!res.ok) {
-          if (res.status === 409 && res.data?.code === 'revision_conflict') showConflictBar();
-          setStatus(apiError(res, '復元に失敗しました。'), true); return;
-        }
-        applyServerData(res.data);
-        setStatus(`revision ${targetRev} を新しい revision ${res.data.revision} として復元しました。`, false);
-        loadHistory();
-      } catch (_) { if (alive(g)) setStatus('サーバーに接続できません。', true); }
-      finally { busy = false; if (alive(g) && btn) btn.disabled = false; }
+      if (!alive(g) || busy) return;
+      await withWriteLock(btn, async (wg) => {
+        setStatus(`revision ${targetRev} を復元しています…`, false);
+        try {
+          const res = await api.post(`${PC_BASE}/restore`, { revision: serverRevision, target_revision: targetRev });
+          if (!alive(wg)) return;
+          if (!res.ok) {
+            if (res.status === 409 && res.data?.code === 'revision_conflict') showConflictBar();
+            setStatus(apiError(res, '復元に失敗しました。'), true); return;
+          }
+          applyServerData(res.data);
+          setStatus(`revision ${targetRev} を新しい revision ${res.data.revision} として復元しました。`, false);
+          loadHistory();
+        } catch (_) { if (alive(wg)) setStatus('サーバーに接続できません。', true); }
+      }, () => panels.history.querySelector(`button[data-restore-revision="${targetRev}"]`));
     }
 
     function renderTransfer() {
@@ -2075,31 +2130,32 @@
               if (alive(g)) setStatus('取り込みを取り消しました。下書きを保持しています。', false);
               return;
             }
-            if (!alive(g)) return;
-            busy = true; btn.disabled = true;
+            if (!alive(g) || busy || !pendingPreview) return;
             const body = { format: pendingPreview.format, mode: pendingPreview.mode, data: pendingPreview.rawText,
               confirm: true, revision: pendingPreview.base_revision, digest: pendingPreview.digest,
               source_digest: pendingPreview.source_digest, schema_version: pendingPreview.schema_version,
               recover: Boolean(pendingPreview.corrupt_recovery) };
             if (pendingPreview.format === 'text') { body.check = pendingPreview.check; body.category = pendingPreview.category; }
-            try {
-              const res = await api.post(`${PC_BASE}/import`, body);
-              if (!alive(g)) return;
-              if (!res.ok) {
-                const code = res.data?.code;
-                if (code === 'preview_stale' || code === 'preview_mismatch') {
-                  pendingPreview = null; renderTransfer();
-                  setStatus(apiError(res, '下見のやり直しが必要です。'), true); return;
+            await withWriteLock(btn, async (wg) => {
+              setStatus('取り込みを確定しています…', false);
+              try {
+                const res = await api.post(`${PC_BASE}/import`, body);
+                if (!alive(wg)) return;
+                if (!res.ok) {
+                  const code = res.data?.code;
+                  if (code === 'preview_stale' || code === 'preview_mismatch') {
+                    pendingPreview = null; renderTransfer();
+                    setStatus(apiError(res, '下見のやり直しが必要です。'), true); return;
+                  }
+                  if (res.status === 409 && code === 'revision_conflict') {
+                    if (draft) showConflictBar();
+                    else { pendingPreview = null; renderTransfer(); }
+                  }
+                  setStatus(apiError(res, '取り込み確定に失敗しました。'), true); return;
                 }
-                if (res.status === 409 && code === 'revision_conflict') {
-                  if (draft) showConflictBar();
-                  else { pendingPreview = null; renderTransfer(); }
-                }
-                setStatus(apiError(res, '取り込み確定に失敗しました。'), true); return;
-              }
-              pendingPreview = null; applyServerData(res.data); setStatus('取り込みを確定しました。', false);
-            } catch (_) { if (alive(g)) setStatus('サーバーに接続できません。', true); }
-            finally { busy = false; if (alive(g)) btn.disabled = false; }
+                pendingPreview = null; applyServerData(res.data); setStatus('取り込みを確定しました。', false);
+              } catch (_) { if (alive(wg)) setStatus('サーバーに接続できません。', true); }
+            }, () => doc.getElementById('pcImportPreviewBtn'));
           }));
         }
         cRow.appendChild(mkBtn('キャンセル', 'pcImportCancelBtn', () => {
@@ -2122,6 +2178,7 @@
 
     async function load(opts) {
       const myLoad = ++loadSerial, g = generation;
+      activeLoads += 1;
       setStatus('読み込み中…', false);
       const qs = new URLSearchParams();
       ['q', 'check', 'category', 'tag', 'purpose', 'source', 'compatibility', 'condition'].forEach((k) => { if (filters[k]) qs.set(k, filters[k]); });
@@ -2140,25 +2197,32 @@
         if (!res.ok || !res.data?.current) { setStatus(apiError(res, '検査値カタログを取得できませんでした。'), true); return; }
         applyServerData(res.data); setStatus('読み込み完了（現時点では検査には使われません）', false);
       } catch (_) { if (alive(g) && myLoad === loadSerial) setStatus('サーバーに接続できません。', true); }
+      finally {
+        activeLoads = Math.max(0, activeLoads - 1);
+        if (alive(g) && activeLoads === 0 && status.textContent === '読み込み中…') {
+          setStatus(dirty ? '未保存の変更を保持しているため、読み込み結果を適用しませんでした。' : '読み込み完了（現時点では検査には使われません）', false);
+        }
+      }
     }
 
     async function save() {
       if (busy || !draft || corruptState) return;
-      busy = true; const g = generation; saveBtn.disabled = true; setStatus('保存中…', false);
-      try {
-        const res = await api.request(PC_BASE, { method: 'PUT', body: { revision: serverRevision, current: draft } });
-        if (!alive(g)) return;
-        if (!res.ok) {
-          if (res.status === 409 && res.data?.code === 'revision_conflict') showConflictBar();
-          setStatus(apiError(res, '保存に失敗しました。'), true); return;
-        }
-        applyServerData(res.data); setStatus(`保存しました（revision ${res.data.revision}）。`, false);
-      } catch (_) { if (alive(g)) setStatus('サーバーに接続できません。', true); }
-      finally { busy = false; if (alive(g)) saveBtn.disabled = Boolean(corruptState || !draft); }
+      await withWriteLock(saveBtn, async (g) => {
+        setStatus('保存中…', false);
+        try {
+          const res = await api.request(PC_BASE, { method: 'PUT', body: { revision: serverRevision, current: draft } });
+          if (!alive(g)) return;
+          if (!res.ok) {
+            if (res.status === 409 && res.data?.code === 'revision_conflict') showConflictBar();
+            setStatus(apiError(res, '保存に失敗しました。'), true); return;
+          }
+          applyServerData(res.data); setStatus(`保存しました（revision ${res.data.revision}）。`, false);
+        } catch (_) { if (alive(g)) setStatus('サーバーに接続できません。', true); }
+      });
     }
 
     async function reload(opts) {
-      if (opts && opts.skipIfDirty && dirty) return;
+      if (busy || (opts && opts.skipIfDirty && dirty)) return;
       return load();
     }
 
