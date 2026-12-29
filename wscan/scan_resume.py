@@ -187,12 +187,12 @@ def source_lineage(scan_dir: Optional[Path]) -> str:
     return str(identity.get("lineage_id") or "") if isinstance(identity, dict) else ""
 
 
-def resume_info(scan_dir: Path, *, running: bool) -> dict:
+def resume_info(scan_dir: Path, *, running: bool, execution_ready: bool = False) -> dict:
     """``GET /api/v1/scans/{id}/resume`` の本体。"""
     state, blocked = open_source(scan_dir, running=running)
     if blocked:
         return {"resumable": False, "reason": blocked[1]}
-    if requires_execution(state):
+    if requires_execution(state) and not execution_ready:
         return {"resumable": False, "reason": EXECUTION_REQUIRED}
     snapshot = read_snapshot(scan_dir)
     # 保存の時点で伏せてあるはずの URL も、返す前にもう一度同じ規則を通す。

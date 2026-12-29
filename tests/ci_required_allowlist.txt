@@ -297,3 +297,4 @@ tests/test_feature_manifest.py::test_optional_feature_boundaries # static featur
 tests/test_feature_manifest.py::test_packaging_extras_cover_manifest_requirements # static feature manifest contract; local AST and file checks only, no browser, network, server, or scan
 tests/test_feature_manifest.py::test_default_registry_scanners_declared_in_base_requirements # static feature manifest contract; local AST and file checks only, no browser, network, server, or scan
 tests/test_feature_manifest.py::test_base_requirements_exclude_opentelemetry_release_that_breaks_fastapi # static feature manifest contract; local AST and file checks only, no browser, network, server, or scan
+tests/test_phase_controls_ui.py # execution settings screen and read projection: capability declaration, server-allowed commands, confirmation facts, pure screen rules (tmp_path, TestClient and node only; no browser, network, server, or scan)

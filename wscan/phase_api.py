@@ -4,9 +4,12 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import time
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
-from . import phase_contract as pc, phase_runtime as runtime
+from . import phase_contract as pc, phase_depth, phase_runtime as runtime
 from .phase_settings import normalize_execution
 
 MAX_COMMAND_BYTES = 16 * 1024
@@ -73,6 +76,91 @@ async def read_command(request):
 def start_enabled() -> bool:
     """権限付きの開始を受けるか。公開するまで閉じ、設定・環境変数・要求からは開けない。"""
     return False
+
+
+def capability() -> dict | None:
+    """画面が欄と前提を作るための事実。開始の入口が閉じている間は何も宣言しない。"""
+    if not start_enabled():
+        return None
+    return {"depths": [d.value for d in pc.Depth], "phases": [p.value for p in pc.PHASE_ORDER],
+            "boundary_phases": [p.value for p in pc.SUPPORTED_BOUNDARY_PHASES],
+            "start_phases": [pc.Phase.PREPARE.value],
+            # driver が回答を待つのは full の巡回の後だけ。他の区切りの confirm は待たずに進むか中止になる。
+            "confirm_phases": [pc.Phase.DISCOVER.value],
+            "finite_checks": ["security_headers"]}
+
+
+_PROBE = "view-probe"
+_DIMENSIONS = ("target_requests", "active_seconds", "work_steps", "concurrency")
+
+
+def _commands(owner, state) -> list[str]:
+    """今の状態で reducer が受理する操作。同じ純粋関数を試すだけで、何も適用しない。"""
+    if state.status in pc.TERMINAL_STATUSES or owner._closed or owner._persistence_failed:
+        return []
+    facts = owner._default_guard_facts()
+    deeper = replace(facts, in_flight_actions=max(facts.in_flight_actions, owner.in_flight_count),
+                     depth_bounds_finite_positive=bool(facts.depth_bounds_finite_positive
+                                                       and owner._has_finite_depth_bounds()))
+    common = {"command_id": _PROBE, "identity": state.identity, "expected_revision": state.revision}
+    visit = {"phase_visit_id": state.phase_visit_id, "expected_plan_revision": state.plan_revision}
+    intent = state.control_intent.kind if state.control_intent else None
+    kinds = pc.ControlCommandKind
+    trials = []
+    if intent is None and state.status in (pc.Status.RUNNING, pc.Status.QUEUED):
+        trials.append((kinds.PAUSE.value, pc.ControlCommand(**common, kind=kinds.PAUSE), facts))
+    for kind in (kinds.RESUME, kinds.STOP_AT_SAFE_BOUNDARY, kinds.CANCEL):
+        trials.append((kind.value, pc.ControlCommand(**common, kind=kind), facts))
+    if intent is None:
+        update = pc.BoundaryPlanUpdateKind.FINISH_CURRENT_PHASE_THEN_BOUNDARY
+        trials.append((update.value, pc.BoundaryPlanUpdate(
+            **common, **visit, kind=update, boundary_action=pc.BoundaryAction.STOP), facts))
+    trials.extend((f"{kinds.CONTINUE_WITH_DEPTH.value}:{depth.value}", pc.ContinueWithDepthCommand(
+        **common, **visit, target_depth=depth), deeper) for depth in pc.Depth)
+    return [name for name, command, guard in trials
+            if not isinstance(pc.reduce_command(state, command, guard), pc.Rejection)
+            and owner._refuse_new_command(command) is None]
+
+
+def resumable(state) -> bool:
+    """保存済みの状態から、型付きの続きを始められる区切りがあるか（送信前の検査は開始の時に行う）。"""
+    intent = SimpleNamespace(kind=pc.StartIntentKind.CHECKPOINT_RESUME, execution=state.spec, rerun_phase=None)
+    return bool(state.status != pc.Status.COMPLETED and phase_depth.restart_available(state, intent)
+                and state.artifact_refs
+                and all(a.policy_revision != "policy-v1" for a in state.artifact_refs))
+
+
+def operator_view(state, owner=None, pages: int | None = None) -> dict:
+    """権限付きの検査の画面用の事実。``owner`` が無ければ読むだけで、操作も確認も出さない。"""
+    budget = state.budget_ref
+    confirmation = None
+    pending = state.pending_confirmation
+    if owner and pending and pending.decision == pc.ConfirmationDecision.PENDING:
+        remaining = pending.expires_at_utc - time.time()
+        if pending.monotonic_deadline is not None:
+            remaining = min(remaining, pending.monotonic_deadline - time.monotonic())
+        confirmation = {
+            "confirmation_id": pending.confirmation_id, "phase_visit_id": pending.phase_visit_id,
+            "from_phase": pending.from_phase.value, "to_phase": pending.to_phase.value,
+            "visit_number": sum(v.phase == pending.from_phase for v in state.phase_visits),
+            "remaining_seconds": max(0, int(remaining)), "pages": pages}
+    return {
+        "live": owner is not None, "identity": _identity_view(state.identity), "revision": state.revision,
+        "plan_revision": state.plan_revision, "status": state.status.value,
+        "reason_code": state.reason_code, "phase": state.phase.value,
+        "phase_visit_id": state.phase_visit_id, "depth": state.spec.depth.value,
+        "start_phase": state.spec.start_phase.value, "end_phase": state.spec.end_phase.value,
+        "boundaries": {r.after.value: r.action.value for r in state.spec.boundaries},
+        "intent": state.control_intent.kind.value if state.control_intent else None,
+        "visits": {p.value: sum(v.phase == p for v in state.phase_visits) for p in pc.PHASE_ORDER},
+        # 予約を数えない次元は reserved に項目が無い。null は「不明」で、0 ではない。
+        "budget": {key: {"limit": budget.limits.get(key), "used": budget.used.get(key),
+                         **({"reserved": budget.reserved[key]} if key in budget.reserved else {})}
+                   for key in dict.fromkeys((*_DIMENSIONS, *budget.limits, *budget.used))},
+        "confirmation": confirmation, "commands": _commands(owner, state) if owner else [],
+        "resumable": resumable(state),
+        "source": {"scan_id": state.identity.scan_id, "run_id": state.identity.run_id,
+                   "revision": state.revision, "phase_visit_id": state.phase_visit_id}}
 
 
 def _checked_intent(raw, config):

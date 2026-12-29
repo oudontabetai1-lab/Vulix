@@ -2155,6 +2155,7 @@
 
     let currentMode = 'normal';
     let onSetupModeChangedForProbe = null;
+    let execution = null; // 実行の深さの欄。サーバーが宣言しなければ作らない。
     const fieldMap = {};
     const fieldWrappers = [];
     const sourceNotes = new Map();
@@ -2618,7 +2619,7 @@
     }
 
     function syncStartButtonState() {
-      const blocked = scanStartBusy || activeUploads > 0 || totpPreviewInFlight;
+      const blocked = scanStartBusy || activeUploads > 0 || totpPreviewInFlight || Boolean(execution?.blocked());
       startBtn.disabled = blocked;
       if (scanStartBusy) {
         startBtn.setAttribute('aria-busy', 'true');
@@ -4225,11 +4226,36 @@
         return;
       }
 
+      // 深さを指定した開始は、承認と command ID を持つ型付きの要求で送る。
+      if (execution?.active()) {
+        execution.submit();
+        return;
+      }
+
       // Build byte-for-byte equivalent payload
       const payload = buildScanPayload(currentMode, { document: doc });
 
       executeStartScan(transfer ? transfer.decorate(payload) : payload);
     });
+
+    if (schema.execution && global.VulixPhaseControls) {
+      execution = global.VulixPhaseControls.createStartSection({
+        document: doc,
+        capability: schema.execution,
+        getPayload: () => {
+          const payload = buildScanPayload(currentMode, { document: doc });
+          return transfer ? transfer.decorate(payload) : payload;
+        },
+        onChange: () => syncStartButtonState(),
+        onAccepted: (scanId) => {
+          transfer?.scanAccepted();
+          clearStartError();
+          navigateOnAccepted(`#/monitor?scan=${encodeURIComponent(scanId)}`, scanId);
+        },
+      });
+      root.insertBefore(execution.element, header.nextSibling);
+      for (const type of ['input', 'change', 'click']) root.addEventListener(type, () => execution.refresh());
+    }
 
     const consistencyMod = options.stateConsistency || global.VulixStateConsistency || STATE_CONSISTENCY;
     const startScanHandshake = consistencyMod && typeof consistencyMod.createStartScanHandshake === 'function'
