@@ -3151,6 +3151,21 @@ def _parse_control_or_plan_command(
     )
 
 
+def validate_operator_command(raw: Any):
+    """公開操作だけを既存 parser で検証する。driver の内部遷移は受け付けない。"""
+    public_kinds = {kind.value for kind in ControlCommandKind} | {
+        BoundaryPlanUpdateKind.FINISH_CURRENT_PHASE_THEN_BOUNDARY.value}
+    if (not isinstance(raw, Mapping) or not isinstance(raw.get("kind"), str)
+            or raw["kind"] not in public_kinds):
+        return Rejection("invalid_command", "unknown operator command")
+    command = _parse_control_or_plan_command(raw)
+    if isinstance(command, ControlCommand) and command.kind in (
+            ControlCommandKind.CONFIRM_BOUNDARY, ControlCommandKind.REFUSE_BOUNDARY):
+        if command.phase_visit_id is None or command.confirmation_id is None:
+            return Rejection("invalid_command", "confirmation and visit are required")
+    return command
+
+
 def _find_visit(state: ExecutionState, visit_id: str) -> PhaseVisit | None:
     for visit in state.phase_visits:
         if visit.visit_id == visit_id:
@@ -3491,8 +3506,8 @@ def reduce_command(
                 command_id=cmd.command_id,
                 identity=state.identity,
                 admitted_revision=next_rev,
-                applied_revision=next_rev,
-                state=ReceiptState.APPLIED,
+                applied_revision=next_rev if next_status == Status.PAUSED else None,
+                state=ReceiptState.APPLIED if next_status == Status.PAUSED else ReceiptState.REQUESTED,
                 reason_code=None,
                 request_fingerprint=fingerprint,
             )
@@ -3619,8 +3634,8 @@ def reduce_command(
                 command_id=cmd.command_id,
                 identity=state.identity,
                 admitted_revision=next_rev,
-                applied_revision=next_rev,
-                state=ReceiptState.APPLIED,
+                applied_revision=None,
+                state=ReceiptState.REQUESTED,
                 reason_code=None,
                 request_fingerprint=fingerprint,
             )
@@ -3696,8 +3711,8 @@ def reduce_command(
                 command_id=cmd.command_id,
                 identity=state.identity,
                 admitted_revision=next_rev,
-                applied_revision=next_rev,
-                state=ReceiptState.APPLIED,
+                applied_revision=None,
+                state=ReceiptState.REQUESTED,
                 reason_code=None,
                 request_fingerprint=fingerprint,
             )

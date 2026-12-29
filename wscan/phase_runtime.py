@@ -1838,6 +1838,13 @@ class PhaseRunOwner:
         """
         if self.recording_only:
             return self._persist_recording(new_state)
+        # 受理と drain 完了を区別する。既存の保存に載せ、追加の書込みはしない。
+        if new_state.status in pc.TERMINAL_STATUSES or new_state.status == pc.Status.PAUSED:
+            settled = {cid: replace(rec, state=pc.ReceiptState.APPLIED,
+                                    applied_revision=new_state.revision)
+                       if rec.state == pc.ReceiptState.REQUESTED else rec
+                       for cid, rec in new_state.receipts.items()}
+            new_state = replace(new_state, receipts=settled)
         projected_budget, next_clock_mark = self._project_budget(new_state.budget_ref, new_state.status)
         new_state = replace(new_state, budget_ref=projected_budget)
         state_dict = execution_state_to_dict(new_state)
@@ -2655,6 +2662,33 @@ class PhaseRunOwner:
                                  message="recording does not accept execution commands"),
                     self.execution_state)
         return self._apply_command(command, guard_facts=guard_facts)
+
+    def apply_operator_command(self, command, *, principal: str):
+        """検証済み接続の操作者だけを事実へ加え、保存失敗時は送信を閉じる。"""
+        with self._dispatch_lock:
+            if self.recording_only:
+                return self.apply_command(command)
+            if self._persistence_failed:
+                # ACK 前の障害は同じ ID でのみ照合する。修復しても admission は再開しない。
+                with _lineage_commit_lock(self.output_base, self.lineage_id):
+                    recovered = reconcile_lineage_head(self.output_base, self.lineage_id)
+                    state = recovered.head_state
+                    if recovered.reconciled and state is not None and state.identity == self.identity:
+                        saved = state.receipts.get(command.command_id)
+                        if saved is not None:
+                            if saved.request_fingerprint != pc.command_fingerprint(command):
+                                return pc.Rejection("command_id_conflict", "request conflict"), state
+                            self._committed_execution_state = state
+                            return saved, state
+                return pc.Rejection("phase_storage_unavailable", "storage unavailable"), self.execution_state
+            facts = replace(self._default_guard_facts(), decided_by=principal)
+            try:
+                receipt, state = self.apply_command(command, guard_facts=facts)
+            except Exception:
+                self._persistence_failed = True
+                self._close_admission("persistence_failed")
+                return pc.Rejection("phase_storage_unavailable", "storage unavailable"), self.execution_state
+            return receipt, state
 
     def _has_finite_depth_bounds(self) -> bool:
         lim = self.execution_state.budget_ref.limits
@@ -3929,7 +3963,7 @@ class PhaseRunOwner:
                 return unavailable_phase_projection(self._recording_unavailable)
             return recording_phase_projection(execution_state_to_dict(self._committed_execution_state) |
                                               {"recording_only": True})
-        st = self.execution_state
+        st = self._committed_execution_state
         return sanitize_execution_metadata({
             "identity": _identity_to_dict(st.identity),
             "revision": st.revision,

@@ -1,0 +1,218 @@
+"""実行操作の入力・安全な応答。HTTP と WS はこの契約を共有する。"""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+from . import phase_contract as pc, phase_runtime as runtime
+
+MAX_COMMAND_BYTES = 16 * 1024
+MAX_START_BYTES = 256 * 1024
+_START_KEYS = {"command_id", "start_intent"}
+_STORAGE_REASONS = {"persistence_failed", "phase_storage_unavailable", "head_snapshot_corrupt",
+                    "lineage_head_unreconciled", "head_revision_mismatch"}
+_CONFLICT_REASONS = {"command_id_conflict", "stale_revision", "identity_mismatch",
+    "approval_expired", "approval_refused", "approval_required", "invalid_transition",
+    "scope_changed", "policy_changed", "artifact_stale", "budget_exhausted", "budget_unknown",
+    "auth_revalidation_required", "depth_bounds_required", "in_flight_actions",
+    "recording_only_commands_unsupported", "lineage_active_conflict"}
+
+
+def error(reason: str, status: int, **safe_fields) -> tuple[dict, int]:
+    return {"reason_code": reason, **safe_fields}, status
+
+
+def rejection(value: pc.Rejection) -> tuple[dict, int]:
+    # message/details はパス・例外文・別の実行の情報を含み得る。
+    reason = value.reason_code
+    if reason in _STORAGE_REASONS:
+        return error("phase_storage_unavailable", 503)
+    if reason == "unsupported_execution_contract":
+        return error(reason, 422, reasons=["execution_controls_not_available"])
+    if reason in _CONFLICT_REASONS:
+        return error(reason, 409)
+    if reason.startswith("invalid_"):
+        return error("invalid_command", 400)
+    return error("execution_command_rejected", 409)
+
+
+def decode(raw: bytes | str, limit: int = MAX_COMMAND_BYTES):
+    def pairs(items):
+        obj = {}
+        for key, value in items:
+            if key in obj:
+                raise ValueError("duplicate key")
+            obj[key] = value
+        return obj
+
+    def nonfinite(_):
+        raise ValueError("nonfinite number")
+
+    if len(raw if isinstance(raw, bytes) else raw.encode("utf-8")) > limit:
+        raise ValueError("body too large")
+    value = json.loads(raw, object_pairs_hook=pairs, parse_constant=nonfinite)
+    if not isinstance(value, dict):
+        raise ValueError("object required")
+    return value
+
+
+async def read_command(request):
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw.extend(chunk)
+        if len(raw) > MAX_COMMAND_BYTES:
+            raise ValueError("body too large")
+    return decode(bytes(raw))
+
+
+def typed_start(body):
+    """従来の要求は None。明示要求は欠損・重複した設定を補完しない。"""
+    if not isinstance(body, dict):
+        return pc.Rejection("invalid_start_intent", "object required")
+    config = body.get("config", body)
+    if isinstance(config, dict) and "config" in body and _START_KEYS.intersection(config):
+        return pc.Rejection("invalid_start_intent", "request ID is not configuration")
+    if not _START_KEYS.intersection(body):
+        return None
+    if ("config" not in body or not _START_KEYS.issubset(body)
+            or set(body) - {"config", "command_id", "start_intent", "action"}
+            or not isinstance(config, dict) or not isinstance(body["start_intent"], dict)):
+        return pc.Rejection("invalid_start_intent", "typed start envelope required")
+    raw = body["start_intent"]
+    if (raw.get("command_id") != body["command_id"] or raw.get("config") != config
+            or not isinstance(raw.get("execution"), dict)):
+        return pc.Rejection("invalid_start_intent", "start identity or configuration mismatch")
+    return pc.validate_start_intent(raw)
+
+
+def public_start_denial():
+    # 能力公開までの共通ゲート。受付・ID採番・保存・driver より前に呼ぶ。
+    return error("unsupported_execution_contract", 422,
+                 reasons=["execution_start_not_available"])
+
+
+def receipt_view(receipt):
+    identity = receipt.identity
+    return {"command_id": receipt.command_id,
+            "identity": ({"scan_id": identity.scan_id, "run_id": identity.run_id,
+                          "lineage_id": identity.lineage_id, "owner_epoch": identity.owner_epoch}
+                         if identity else None),
+            "admitted_revision": receipt.admitted_revision,
+            "applied_revision": receipt.applied_revision, "state": receipt.state.value,
+            "reason_code": receipt.reason_code}
+
+
+def receipts(state):
+    return [receipt_view(r) for r in state.receipts.values() if r.identity == state.identity]
+
+
+def stored_receipts(directory: Path):
+    """読取りだけ。壊れた状態や記録専用から権限を作らない。"""
+    try:
+        state = stored_state(directory)
+        return receipts(state) if state else []
+    except (OSError, ValueError, TypeError, runtime.PhaseRuntimeError):
+        return []
+
+
+def stored_state(directory):
+    """公開済み head と snapshot が一致する場合だけ読む。修復・owner 作成はしない。"""
+    runtime._ensure_not_symlink(directory)
+    runtime._ensure_not_symlink(runtime.cp.checkpoint_path(directory))
+    _, state, raw, err = runtime._load_checkpoint_execution(directory)
+    if err or state is None:
+        return None
+    if state.identity.scan_id != directory.name or raw.get("recording_only"):
+        return None
+    pointer = runtime._lineage_head_path(directory.parent, state.identity.lineage_id)
+    runtime._ensure_not_symlink(pointer)
+    head = json.loads(pointer.read_text())
+    if (head.get("schema_version") != runtime.HEAD_POINTER_SCHEMA_VERSION
+            or head.get("scan_id") != state.identity.scan_id
+            or head.get("run_id") != state.identity.run_id
+            or head.get("owner_epoch") != state.identity.owner_epoch
+            or head.get("revision") != state.revision
+            or head.get("digest") != runtime._compute_state_digest(raw)):
+        raise runtime.PhaseStorageError("head is not published")
+    return state
+
+
+def execute_stored(directory, scan_id, body):
+    """終了後の再送だけを照合する。新しい owner や送信権限は作らない。"""
+    command = pc.validate_operator_command(body)
+    if isinstance(command, pc.Rejection):
+        return rejection(command)
+    try:
+        state = stored_state(directory)
+    except (OSError, ValueError, TypeError, runtime.PhaseRuntimeError):
+        return error("scan_not_found", 404)
+    if state is None:
+        return public_start_denial()
+    if command.identity != state.identity or scan_id != state.identity.scan_id:
+        return error("identity_mismatch", 409)
+    saved = state.receipts.get(command.command_id)
+    if saved is None:
+        return error("execution_command_rejected", 409)
+    if saved.request_fingerprint != pc.command_fingerprint(command):
+        return error("command_id_conflict", 409)
+    return {"receipt": receipt_view(saved), "phase_execution": {
+        "identity": receipt_view(saved)["identity"], "revision": state.revision,
+        "plan_revision": state.plan_revision, "status": state.status.value,
+        "phase": state.phase.value, "admission_closed": state.admission_closed}}, 200
+
+
+def execute(owner, scan_id, body, principal):
+    command = pc.validate_operator_command(body)
+    if isinstance(command, pc.Rejection):
+        return rejection(command)
+    if owner is None:
+        return public_start_denial()
+    if owner.recording_only:
+        return error("recording_only_commands_unsupported", 409)
+    if scan_id != owner.identity.scan_id or command.identity != owner.identity:
+        return error("identity_mismatch", 409)
+    result, state = owner.apply_operator_command(command, principal=principal)
+    if isinstance(result, pc.Rejection):
+        payload, status = rejection(result)
+        if result.reason_code == "stale_revision":
+            payload["current"] = {"identity": receipt_view(pc.CommandReceipt(
+                "current", state.identity, None, None, pc.ReceiptState.REQUESTED, None))["identity"],
+                "revision": state.revision, "plan_revision": state.plan_revision}
+        return payload, status
+    return {"receipt": receipt_view(result), "phase_execution": owner.read_only_projection()}, 200
+
+
+def commit_start(intent, *, output_base, principal, validate, driver):
+    """非公開の開始受付。既存検査を毎回実行し、永続 receipt の後で一度だけ起動する。"""
+    if failed := validate():
+        return None, rejection(failed)
+    validated = pc.validate_start_intent(intent)
+    if isinstance(validated, pc.Rejection):
+        return None, rejection(validated)
+    if validated.kind != pc.StartIntentKind.START:
+        return None, error("unsupported_execution_contract", 422, reasons=["continuation_not_available"])
+    # 要求 ID に安定した保存先を対応付ける。再起動後も新しい検査を採番しない。
+    key = hashlib.sha256((principal + "\0" + validated.command_id).encode()).hexdigest()[:32]
+    directory = Path(output_base) / ("scan-" + key)
+    owner = None
+    try:
+        owner, result = runtime.PhaseRunOwner.start_new(
+            output_base=output_base, scan_dir=directory, lineage_id="lineage-" + key,
+            target_url=validated.config["url"], checks=validated.config.get("checks", []),
+            intent=validated)
+        if isinstance(result, pc.Rejection):
+            return None, rejection(result)
+        if owner is not None:
+            driver(owner)
+        _, state, _, err = runtime._load_checkpoint_execution(directory)
+        if err or state is None:
+            raise runtime.PhaseStorageError("start state unavailable")
+        return owner, ({"receipt": receipt_view(result), "receipts": receipts(state),
+                       "status": state.status.value,
+                       "driver_dispatched": True if owner is not None else None}, 200)
+    except Exception:
+        if owner is not None:
+            owner._persistence_failed = True
+            owner._close_admission("persistence_failed")
+        return owner, error("phase_storage_unavailable", 503)
