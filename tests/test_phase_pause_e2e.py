@@ -176,8 +176,7 @@ def test_pause_in_every_phase_then_resume_matches_an_uninterrupted_scan(target, 
     assert (paused_findings, paused_units) == (findings, units), (log, engine.wave_errors)
     assert (paused_execution["status"], paused_execution["reason_code"]) == (
         execution["status"], execution["reason_code"])
-    # 状態を変える要求の出し直しは、止めた回数（途中の試行 1 回ずつ）を超えない。
-    assert 0 <= sum(hit.startswith("POST ") for hit in target["hits"]) - posts <= len(log), log
+    assert sum(hit.startswith("POST ") for hit in target["hits"]) == posts, log  # 状態を変える要求は送り直さない
 
 
 def test_pause_around_a_confirmation(target, tmp_path):
