@@ -35,6 +35,7 @@ stdlib_imports:
 - __future__
 - abc
 - argparse
+- ast
 - asyncio
 - atexit
 - base64
@@ -42,6 +43,7 @@ stdlib_imports:
 - contextlib
 - contextvars
 - copy
+- csv
 - dataclasses
 - datetime
 - difflib
