@@ -62,6 +62,7 @@ tests/test_ui_app_accessibility.py # UIHarness headless accessibility (labels, l
 tests/test_llm_send_policy_env.py # WSCAN_LLM_SEND_POLICY values, precedence and screens (headless, loopback only, fake engine; no scan)
 tests/test_secret_destinations.py # saved and config-file secrets are used only for the same destination (in-process, no server, no scan)
 tests/test_settings_confirmations.py # dangerous-setting confirmation table and REST/WS warnings (in-process, no browser, no server, no scan)
+tests/test_feature_parity_doc.py # docs/feature_parity_ja.md covers all FastAPI/WS routes and CLI subcommands (no browser, no server, no scan)
 tests/test_settings_parity.py # setting entries match their declarations (no browser, no server, no scan)
 tests/test_settings_schema.py # pure settings schema/effective config declaration contract and TestClient API (no browser, no server, no scan)
 tests/test_history_pagination.py # pure pagination helpers, TestClient /api/v1/scans pagination bounds, and Node /app#/history pagination UI contracts (no browser, no server, no scan)
