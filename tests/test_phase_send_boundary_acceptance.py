@@ -2089,6 +2089,40 @@ def test_speculation_the_gate_cannot_see_is_stopped_only_by_the_launch(target, t
         other.server.server_close()
 
 
+async def _paused_page_sends_nothing(owner, target, page, name):
+    """goto は送る前に再開を待ち、画面内の fetch はすぐ断られる。再開で 1 回だけ送り、中止で打ち切る。"""
+    def control(kind, round_name):
+        receipt, _ = owner.apply_command(pc.ControlCommand(
+            command_id=f"{name}-{round_name}-{kind.value}", identity=owner.identity,
+            expected_revision=owner.revision, kind=kind))
+        assert not isinstance(receipt, pc.Rejection), receipt
+
+    async def fetch(path):
+        return await asyncio.wait_for(page.evaluate(
+            "u => fetch(u).then(() => 'sent', () => 'refused')", target.url + path), 5)
+
+    await page.goto(target.url + name)
+    control(pc.ControlCommandKind.PAUSE, "resume")
+    waiting = asyncio.ensure_future(page.goto(target.url + name + "-resumed"))
+    assert await fetch(name + "-fetch") == "refused"
+    await asyncio.sleep(1)
+    assert not waiting.done() and not [hit for hit in target.hits if hit.startswith(f"/{name}-")]
+    control(pc.ControlCommandKind.RESUME, "resume")
+    assert (await asyncio.wait_for(waiting, 10)).status == 200
+    assert target.hits.count(f"/{name}-resumed") == 1
+    assert await fetch(name + "-fetch-again") == "sent"
+    if name != "later":
+        return
+    control(pc.ControlCommandKind.PAUSE, "cancel")
+    waiting = asyncio.ensure_future(page.goto(target.url + name + "-cancelled"))
+    await asyncio.sleep(1)
+    assert not waiting.done()
+    control(pc.ControlCommandKind.CANCEL, "cancel")
+    with pytest.raises(AbortScan):
+        await asyncio.wait_for(waiting, 5)
+    assert f"/{name}-cancelled" not in target.hits
+
+
 def test_the_browsers_own_pages_are_judged_and_nothing_is_sent_before_the_gate(target, tmp_path, profiles):
     owner = _guarded(tmp_path, target.url, limits={"concurrency": 8})
 
@@ -2103,10 +2137,9 @@ def test_the_browsers_own_pages_are_judged_and_nothing_is_sent_before_the_gate(t
             await page.goto(target.url + "plain")
             await asyncio.sleep(1)  # full の Chromium が取りに行く favicon も判定口を通る。
             assert owner.execution_state.budget_ref.used["target_requests"] == len(target.hits) >= 1
-            command(owner, pc.ControlCommandKind.PAUSE)
-            with pytest.raises(Exception, match="ERR_"):
-                await page.goto(target.url + "after")
-            assert "/after" not in target.hits
+            # 起動時の page も後から開いた page も、一時停止中は何も送らず有限の時間で次の状態になる。
+            for name, current in (("default", page), ("later", manager.page)):
+                await _paused_page_sends_nothing(owner, target, current, name)
         finally:
             await manager.close()
 
