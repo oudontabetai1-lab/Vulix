@@ -567,6 +567,17 @@ def _truncate_summary_to_budget(
     return minimal, True, len(serialized3)
 
 
+def _count_page_items(value: Any) -> int:
+    """ページの forms / actions 項目数を安全に非負整数へ正規化する（純粋）。"""
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value if value > 0 else 0
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return len(value)
+    return 0
+
+
 def _index_scan_catalog(
     scope: ContextScope,
     scan_data: Mapping[str, Any],
@@ -786,7 +797,8 @@ def list_attachable_catalog(
             kind="page", scan_status=scan_status, observed_at=raw_p.get("timestamp") or scan_data.get("timestamp"), now_ts=now_ts
         )
         missing_fields = []
-        if not raw_p.get("dom_preview") and not raw_p.get("forms") and not (node.get("actions") if isinstance(node, Mapping) else None):
+        node_actions_count = _count_page_items(node.get("actions")) if isinstance(node, Mapping) else 0
+        if not raw_p.get("dom_preview") and _count_page_items(raw_p.get("forms")) == 0 and node_actions_count == 0:
             missing_fields.append("dom_or_forms_unavailable")
         page_items.append({
             "kind": "page",
@@ -1240,7 +1252,8 @@ def _resolve_single_item(
             )
         facts = extract_page_facts(raw_page) if raw_page else {}
         missing_fields = list(facts.get("missing_information") or [])
-        if not raw_page and not node.get("actions"):
+        node_actions_count = _count_page_items(node.get("actions"))
+        if not raw_page and node_actions_count == 0:
             missing_fields.append("page_dom_unavailable")
         observed_at = str(raw_page.get("timestamp") or scan_data.get("timestamp") or "")
         fresh, reason = _derive_item_freshness(
@@ -1253,7 +1266,7 @@ def _resolve_single_item(
             "purpose": _safe_redact_str(facts.get("purpose") or f"Observed page: {label}", max_len=300),
             "inputs": [_safe_redact_str(x, max_len=80) for x in (facts.get("input_names_observed") or node.get("inputs") or [])[:24]],
             "api_links": [_safe_redact_url(x) for x in (facts.get("api_links") or [])[:16]],
-            "actions_count": len(node.get("actions") or raw_page.get("forms") or []),
+            "actions_count": node_actions_count or _count_page_items(raw_page.get("forms")),
             "findings_count": len(node.get("findings") or []),
             "auth_state": _safe_redact_str(facts.get("authentication_state_observed") or "unknown", max_len=80),
             "missing_information": missing_fields[:12],

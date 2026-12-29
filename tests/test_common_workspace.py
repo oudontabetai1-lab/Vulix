@@ -935,3 +935,167 @@ console.log(JSON.stringify({
     assert result["late"]["isolatedReason"] == "different_assessment"
     assert len(result["originEntries"]) == 1
     assert "SECRET" not in json.dumps(result["originEntries"])
+
+
+def test_workspace_target_display_url_redacts_secrets_and_keeps_normal_urls():
+    """ヘッダー対象 URL 表示（wsTargetValue）が既存伏せ字関数の再利用で秘密を隠し、通常 URL を維持する。"""
+    result = _node_json(r"""
+const fs = require('fs'), vm = require('vm');
+const ctx = { URL, URLSearchParams, console, document: { getElementById: () => null } };
+ctx.window = ctx;
+for (const f of ['summary-reader.js', 'findings-module.js', 'crawl-module.js', 'workspace-module.js']) {
+  vm.runInNewContext(fs.readFileSync(`templates/ui/${f}`, 'utf8'), ctx);
+}
+const ws = ctx.VulixWorkspaceModule;
+const targetEl = { textContent: '', title: '', dataset: {} };
+const doc = {
+  getElementById: (id) => (id === 'wsTargetValue' ? targetEl : null),
+  querySelector: () => null,
+  querySelectorAll: () => [],
+};
+const ctrl = ws.createWorkspaceController({ document: doc, window: ctx, api: null });
+const cases = [
+  'http://b.invalid',
+  'https://example.test/app?page=2',
+  'http://u:MARKER_U@a.invalid/p?token=MARKER_T',
+  'http://a.invalid/p?session=MARKER_S&key=MARKER_K',
+  'http://a.invalid/p;jsessionid=MARKER_J',
+  'http://a.invalid/p?next=//u:MARKER_E@b.invalid/',
+  'http:////u:MARKER_B1@a.invalid/p',
+  'ftp:////u:MARKER_B2@a.invalid/p',
+  'ws:////u:MARKER_B3@a.invalid/p',
+  '//u:MARKER_B4@a.invalid/p',
+];
+const rows = cases.map((raw) => {
+  ctrl.syncScanContext({ status: 'scanning', scan_id: 's1', target: raw });
+  return { raw, fn: ws.redactTargetDisplayUrl(raw), text: targetEl.textContent, title: targetEl.title };
+});
+ctrl.destroy();
+console.log(JSON.stringify(rows));
+""")
+    by_raw = {r["raw"]: r for r in result}
+    assert by_raw["http://b.invalid"]["text"] == "http://b.invalid"
+    assert by_raw["https://example.test/app?page=2"]["text"] == "https://example.test/app?page=2"
+    assert by_raw["http://u:MARKER_U@a.invalid/p?token=MARKER_T"]["text"] == "http://<redacted>@a.invalid/p?token=<redacted>"
+    assert by_raw["http://a.invalid/p?session=MARKER_S&key=MARKER_K"]["text"] == "http://a.invalid/p?session=<redacted>&key=<redacted>"
+    assert by_raw["http://a.invalid/p;jsessionid=MARKER_J"]["text"] == "http://a.invalid/p;jsessionid=<redacted>"
+    assert by_raw["http:////u:MARKER_B1@a.invalid/p"]["text"] == "[redacted-url]"
+    for r in result:
+        assert r["text"] == r["title"] == r["fn"]
+        assert "MARKER_" not in r["text"] and "MARKER_" not in r["title"]
+
+
+def test_advisor_panel_and_app_entry_shared_target_redaction_and_fallback():
+    """advisor-panel-module.js の active_target 伏せ字と、共通関数未読込時のフォールバックを検証する。"""
+    result = _node_json(r"""
+const fs = require('fs'), vm = require('vm');
+const mk = (t) => ({
+  tagName: t, _t: '', className: '', value: '',
+  set textContent(v) { this._t = String(v); },
+  get textContent() { return this._t; },
+  children: [],
+  appendChild(c) { this.children.push(c); return c; },
+  replaceChildren(...c) { this.children = c; },
+  setAttribute() {}, addEventListener() {},
+});
+
+async function runAdvisor(withShared, activeTarget) {
+  const texts = [];
+  const doc = { createElement: (t) => { const el = mk(t); Object.defineProperty(el, 'textContent', { set(v){ el._t = String(v); texts.push(String(v)); }, get(){ return el._t; } }); return el; } };
+  const ctx = { URL, URLSearchParams, console, document: doc };
+  ctx.window = ctx;
+  if (withShared) {
+    for (const f of ['summary-reader.js', 'findings-module.js', 'crawl-module.js', 'workspace-module.js']) {
+      vm.runInNewContext(fs.readFileSync(`templates/ui/${f}`, 'utf8'), ctx);
+    }
+  }
+  vm.runInNewContext(fs.readFileSync('templates/ui/advisor-panel-module.js', 'utf8'), ctx);
+  const host = mk('div');
+  await ctx.VulixAdvisorPanel.render({
+    api: { get: async (p) => p.includes('descriptor')
+      ? { ok: true, data: { active_target: activeTarget, observation_enabled: true, analysis_status: { label: 'OK' } } }
+      : { ok: true, data: { notifications: [], total: 0, preferences: { frequency: 'immediate', source_filter: 'all', min_severity: 'all' } } } },
+    document: doc, host, assessmentId: 'default', scanId: 's1', attachItem: () => {}, isCurrent: () => true,
+  });
+  return texts[0] || '';
+}
+
+// app-entry.js の redactTargetDisplayUrl が VulixWorkspaceModule 未読込時でも redactText に落ちて生値を出さないこと
+function runAppEntryFallback(raw) {
+  const aeSrc = fs.readFileSync('templates/ui/app-entry.js', 'utf8');
+  const mDisp = aeSrc.match(/function redactDisplayUrl\(raw\) \{[\s\S]*?\n  \}/)[0];
+  const mText = aeSrc.match(/function redactText\(text\) \{[\s\S]*?\n  \}/)[0];
+  const mTgt = aeSrc.match(/function redactTargetDisplayUrl\(raw\) \{[\s\S]*?\n  \}/)[0];
+  const ctx = { URL, URLSearchParams, console };
+  ctx.window = ctx;
+  vm.runInNewContext(fs.readFileSync('templates/ui/summary-reader.js', 'utf8'), ctx);
+  const aeCtx = Object.assign({ global: ctx, URL, URLSearchParams }, ctx);
+  vm.runInNewContext(`${mDisp}\n${mText}\n${mTgt}\nthis._out = redactTargetDisplayUrl(${JSON.stringify(raw)});`, aeCtx);
+  return aeCtx._out;
+}
+
+(async () => {
+  const out = {
+    advUserinfo: await runAdvisor(true, 'http://u:MARKER_ADV1@a.invalid/p?token=MARKER_ADV2'),
+    advBroken: await runAdvisor(true, 'http:////u:MARKER_ADV3@a.invalid/p?session=MARKER_ADV4'),
+    advNormal: await runAdvisor(true, 'http://b.invalid/app?page=2'),
+    advFallbackNoModules: await runAdvisor(false, 'http://u:MARKER_ADV5@a.invalid/p?token=MARKER_ADV6'),
+    aeFallback: runAppEntryFallback('http://u:MARKER_FB1@a.invalid/p?token=MARKER_FB2'),
+  };
+  console.log(JSON.stringify(out));
+})();
+""")
+    assert "http://<redacted>@a.invalid/p?token=<redacted>" in result["advUserinfo"]
+    assert "MARKER_ADV1" not in result["advUserinfo"] and "MARKER_ADV2" not in result["advUserinfo"]
+    assert "[redacted-url]" in result["advBroken"]
+    assert "MARKER_ADV3" not in result["advBroken"] and "MARKER_ADV4" not in result["advBroken"]
+    assert "http://b.invalid/app?page=2" in result["advNormal"]
+    assert "[redacted-url]" in result["advFallbackNoModules"]
+    assert "MARKER_ADV5" not in result["advFallbackNoModules"] and "MARKER_ADV6" not in result["advFallbackNoModules"]
+    assert result["aeFallback"] == "http://<redacted>@a.invalid/p?token=<redacted>"
+    assert "MARKER_FB1" not in result["aeFallback"] and "MARKER_FB2" not in result["aeFallback"]
+
+
+def test_target_display_redaction_idempotent_and_no_hidden_http_prefix():
+    """F4: 無効な URL の二重伏せ字で http://（URL非表示）にならず冪等であることを検証する。"""
+    result = _node_json(r"""
+const fs = require('fs'), vm = require('vm');
+const ctx = { URL, URLSearchParams, console, document: { getElementById: () => null } };
+ctx.window = ctx;
+for (const f of ['summary-reader.js', 'findings-module.js', 'crawl-module.js', 'workspace-module.js']) {
+  vm.runInNewContext(fs.readFileSync(`templates/ui/${f}`, 'utf8'), ctx);
+}
+const ws = ctx.VulixWorkspaceModule;
+const inputs = [
+  'http://[::1',
+  'http://a.invalid:99999/',
+  'ftp://a.invalid/p',
+  '（URL非表示）',
+  '[redacted-url]',
+  'http://h.test;r=\\\\u:MARKER@MARKER@x test',
+  'http://u:MARKER@a.invalid/p?token=TOK',
+  'http://b.invalid/app?q=1',
+];
+const rows = inputs.map((s) => {
+  const o1 = ws.redactTargetDisplayUrl(s);
+  const o2 = ws.redactTargetDisplayUrl(o1);
+  return { s, o1, o2 };
+});
+const targetEl = { textContent: '', title: '', dataset: {} };
+const doc = {
+  getElementById: (id) => (id === 'wsTargetValue' ? targetEl : null),
+  querySelector: () => null,
+  querySelectorAll: () => [],
+};
+const ctrl = ws.createWorkspaceController({ document: doc, window: ctx, api: null });
+ctrl.syncScanContext({ status: 'scanning', scan_id: 's1', target: 'http://[::1' });
+const domVal = targetEl.textContent;
+ctrl.destroy();
+console.log(JSON.stringify({ rows, domVal }));
+""")
+    assert result["domVal"] == "（URL非表示）"
+    assert not result["domVal"].startswith("http://（URL非表示）")
+    for r in result["rows"]:
+        assert r["o1"] == r["o2"], r
+        assert "http://（URL非表示）" not in r["o1"] and "http://（URL非表示）" not in r["o2"], r
+        assert "MARKER" not in r["o1"], r

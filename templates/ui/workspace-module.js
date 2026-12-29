@@ -117,6 +117,57 @@
       ));
   }
 
+  function defaultTargetBaseRedactor(str) {
+    let base = redactWorkspaceText(str);
+    const reader = global.VulixSummaryReader;
+    if (reader && typeof reader.redactDisplayUrl === 'function') {
+      const fromSummary = reader.redactDisplayUrl(base);
+      if (fromSummary && fromSummary !== '（URL非表示）') {
+        base = fromSummary;
+      } else {
+        base = base.replace(/https?:\/\/\S+/gi, (u) => reader.redactDisplayUrl(u));
+        if (typeof reader.maskKv === 'function') {
+          base = base.split(/(\s+)/).map((w) => reader.maskKv(w)).join('');
+        }
+      }
+    }
+    return base;
+  }
+
+  // 対象 URL の表示用マスク（/app 共通）。既存の URL 伏せ字関数だけを組み合わせて再利用し、
+  // 普通の URL 表示と http://<redacted>@host を保ちつつ壊れた URL や埋め込み userinfo・機密クエリを隠す。
+  function redactTargetDisplayUrlOnce(str, baseRedactor) {
+    if (!str || str === '[redacted-url]' || str === '（URL非表示）') return str;
+    const linkFn = (global.VulixFindingsModule && typeof global.VulixFindingsModule.redactDisplayUrl === 'function')
+      ? global.VulixFindingsModule.redactDisplayUrl
+      : ((global.VulixCrawlModule && typeof global.VulixCrawlModule.redactLinkUrl === 'function')
+        ? global.VulixCrawlModule.redactLinkUrl : null);
+    if (linkFn && linkFn(str) === '[redacted-url]') return '[redacted-url]';
+    const base = typeof baseRedactor === 'function' ? baseRedactor(str) : defaultTargetBaseRedactor(str);
+    if (!linkFn || !base || base === '（URL非表示）') return base;
+    const lead = base.match(/^(https?:\/\/)<redacted>@/i);
+    const checkTarget = lead ? (lead[1] + base.slice(lead[0].length)) : base;
+    const checked = linkFn(checkTarget);
+    if (checked === '[redacted-url]') return '[redacted-url]';
+    if (checked === checkTarget) return base;
+    if (lead && checked.slice(0, lead[1].length).toLowerCase() === lead[1].toLowerCase()) {
+      return lead[0] + checked.slice(lead[1].length);
+    }
+    return checked;
+  }
+
+  function redactTargetDisplayUrl(raw, baseRedactor) {
+    if (typeof raw !== 'string') return '';
+    let cur = raw.trim();
+    if (!cur) return '';
+    for (let i = 0; i < 3; i += 1) {
+      const next = redactTargetDisplayUrlOnce(cur, baseRedactor);
+      if (next === cur) return cur;
+      cur = next;
+    }
+    return cur;
+  }
+
   function redactWorkspaceState(input) {
     if (input === null || input === undefined) return input;
     if (typeof input === 'string') return redactWorkspaceText(input);
@@ -533,7 +584,7 @@
 
     function renderTarget() {
       if (!targetValueEl) return;
-      const safe = redactWorkspaceText(activeTarget || '');
+      const safe = redactTargetDisplayUrl(activeTarget || '');
       if (safe) {
         targetValueEl.textContent = safe;
         targetValueEl.title = safe;
@@ -1453,7 +1504,7 @@
         const isLive = st === 'scanning' || st === 'running';
         const isAborting = st === 'aborting';
         if (scanCtx.target || scanCtx.target_url) {
-          activeTarget = redactWorkspaceText(String(scanCtx.target || scanCtx.target_url));
+          activeTarget = redactTargetDisplayUrl(String(scanCtx.target || scanCtx.target_url));
         }
         communication = {
           state: isAborting ? 'stopping' : (isLive ? 'active' : 'idle'),
@@ -1498,6 +1549,7 @@
     DEFAULT_WORK_VIEWS,
     DEFAULT_ASSISTANCE_MODES,
     redactWorkspaceText,
+    redactTargetDisplayUrl,
     redactWorkspaceState,
     safeAssessmentId,
     bindLateResultClient,

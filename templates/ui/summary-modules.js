@@ -110,11 +110,17 @@
     oob_settings_update: 'OOB設定変更', oob_settings_delete: 'OOB設定削除', oob_settings_test: 'OOB接続テスト',
     mfa_email_settings_update: 'MFAメール設定変更', mfa_email_settings_delete: 'MFAメール設定削除', mfa_email_settings_test: 'MFAメール接続テスト',
     server_settings_update: 'サーバー設定変更', server_settings_delete: 'サーバー設定削除',
+    server_intel_test: '外部情報API接続テスト',
     llm_connection_create: 'LLM接続追加', llm_connection_update: 'LLM接続変更',
     llm_connection_delete: 'LLM接続削除', llm_connection_duplicate: 'LLM接続複製',
     llm_connection_secret_delete: 'LLM APIキー削除',
     llm_connection_test: 'LLM接続テスト', llm_models_fetch: 'LLMモデル取得',
+    llm_infer_test: 'LLM推論テスト', llm_roles_update: 'LLM役割変更',
+    llm_limits_update: 'LLM上限変更', llm_capabilities_update: 'LLM能力変更',
     context_chat_create: 'チャット作成', context_chat_turn: 'チャット送信', context_chat_delete: 'チャット削除',
+    test_values_save: '正常入力値保存', test_values_reset: '正常入力値初期化', test_values_import: '正常入力値取込',
+    payload_catalog_save: '検査値カタログ保存', payload_catalog_import: '検査値カタログ取込',
+    payload_catalog_restore: '検査値カタログ復元', payload_catalog_reject: '検査値カタログ要求拒否',
   };
   // 許可リストはサーバー側（read_audit）だけが持つ。画面は整形済み detail を
   // textContent で出すだけとし、detail_suppressed が false 以外のときは非表示へ倒す。
@@ -129,6 +135,12 @@
 
   function createSummaryModules({ api, surfaceEl, titleEl, contextEl, hideOthers, clearMessage }) {
     const reader = global.VulixSummaryReader.createSummaryReader(api);
+    const redactTarget = (raw) => {
+      if (typeof raw !== 'string' || !raw.trim()) return '';
+      const shared = global.VulixWorkspaceModule && global.VulixWorkspaceModule.redactTargetDisplayUrl;
+      if (typeof shared === 'function') return shared(raw, (s) => reader.redactDisplayUrl(s));
+      return reader.redactDisplayUrl(raw);
+    };
     let generation = 0;
     let diffSeq = 0;
     let activeDiffClose = null;
@@ -220,7 +232,7 @@
         const id = scan.id ? String(scan.id) : '';
         const from = scan.resumed_from ? ` · ${scan.resumed_from} の続き` : '';
         cell(row, `${id || '—'} · ${timestamp(scan.started_at)}${from}`);
-        const safeTarget = scan.target ? reader.redactDisplayUrl(scan.target) : '—';
+        const safeTarget = scan.target ? redactTarget(scan.target) : '—';
         const target = el('td', safeTarget, 'crawl-detail-url'); target.title = target.textContent; row.append(target);
         cell(row, findingsLabel(scan));
         cell(row, statusLabel(scan.status));
@@ -431,7 +443,7 @@
       if (d.scan_id || d.previous_id || d.target) {
         const meta = el('p',
           [
-            d.target ? `対象: ${reader.redactDisplayUrl(d.target)}` : '',
+            d.target ? `対象: ${redactTarget(d.target)}` : '',
             d.scan_id ? `今回: ${d.scan_id}` : '',
             d.previous_id ? `前回: ${d.previous_id}` : '',
           ].filter(Boolean).join(' · '),
@@ -495,7 +507,7 @@
         setAttr(statusHeadingLabel, 'data-context-help', 'portal.scan_id');
         statusHeading.append(statusHeadingLabel);
         const statusLine = el('p', status ? `${status.status || '不明'} · ${status.scan_id || '—'}` : '状態を取得できません。');
-        const target = el('p', status && status.target ? reader.redactDisplayUrl(status.target) : '');
+        const target = el('p', status && status.target ? redactTarget(status.target) : '');
         statusCard.append(statusHeading, statusLine, target);
         statusCard.append(el('p', fetchedAtNote(new Date(), isRunning(status)), 'summary-fetched-at'));
         const controls = el('div', undefined, 'history-row-actions'); controls.append(button('更新', () => portal.mount())); const start = el('a', '新規スキャン', 'history-btn'); start.href = '#/setup'; controls.append(start);
@@ -805,7 +817,7 @@
           if (!Array.isArray(allScans)) return [];
           const q = search.value.toLowerCase();
           return q
-            ? allScans.filter((s) => `${s.id || ''} ${reader.redactDisplayUrl(s.target || '')}`.toLowerCase().includes(q))
+            ? allScans.filter((s) => `${s.id || ''} ${redactTarget(s.target || '')}`.toLowerCase().includes(q))
             : allScans;
         };
         const updatePaginationControls = (filteredCount) => {
@@ -973,5 +985,5 @@
     };
     return [portal, history, audit];
   }
-  global.VulixSummaryModules = { createSummaryModules, knownCount, validIp, canViewFindings, findingsHref, fetchedAtNote, isRunning, formatAuditDetail };
+  global.VulixSummaryModules = { createSummaryModules, auditActions, knownCount, validIp, canViewFindings, findingsHref, fetchedAtNote, isRunning, formatAuditDetail };
 })(typeof window !== 'undefined' ? window : globalThis);

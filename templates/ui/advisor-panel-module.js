@@ -32,7 +32,20 @@
     if (!isCurrent()) return;
     if (desc.ok && desc.data) {
       const d = desc.data;
-      node('p', `Assessment: ${assessmentId} / Scan: ${scanId || 'データなし'} / 対象: ${d.active_target || '未選択'} / 観測: ${d.observation_enabled ? 'ON' : 'OFF'} / 分析: ${(d.analysis_status || {}).label || '不明'}`).className = 'ctx-chat-subtitle';
+      const redactTarget = (raw) => {
+        if (typeof raw !== 'string' || !raw.trim()) return '';
+        const shared = global.VulixWorkspaceModule && global.VulixWorkspaceModule.redactTargetDisplayUrl;
+        if (typeof shared === 'function') return shared(raw);
+        if (global.VulixSummaryReader && typeof global.VulixSummaryReader.redactDisplayUrl === 'function') {
+          return global.VulixSummaryReader.redactDisplayUrl(raw);
+        }
+        if (global.VulixFindingsModule && typeof global.VulixFindingsModule.redactDisplayUrl === 'function') {
+          return global.VulixFindingsModule.redactDisplayUrl(raw);
+        }
+        return '[redacted-url]';
+      };
+      const safeTarget = redactTarget(d.active_target) || '未選択';
+      node('p', `Assessment: ${assessmentId} / Scan: ${scanId || 'データなし'} / 対象: ${safeTarget} / 観測: ${d.observation_enabled ? 'ON' : 'OFF'} / 分析: ${(d.analysis_status || {}).label || '不明'}`).className = 'ctx-chat-subtitle';
       const backend = (d.backend_status || {}).direct_request_replay;
       if (backend) node('p', backend.reason).className = 'ctx-chat-subtitle';
     }

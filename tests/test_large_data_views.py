@@ -2050,3 +2050,248 @@ def test_e2e_findings_card_detail_and_external_open_link_f9(ui_harness: UIHarnes
         ui_harness.assert_no_errors(page)
     finally:
         page.close()
+
+
+def test_audit_actions_js_matches_audit_detail_allowlist():
+    """監査画面の auditActions と wscan.audit_detail.AUDIT_DETAIL_ACTIONS の一覧が完全一致すること。"""
+    import subprocess
+    from wscan.audit_detail import AUDIT_DETAIL_ACTIONS
+
+    script = r"""
+const fs = require('fs'), vm = require('vm');
+const ctx = { console, document: { createElement: (t) => ({ tagName: t, children: [], append(...a){ this.children.push(...a); }, appendChild(a){ this.children.push(a); return a; }, replaceChildren(...a){ this.children = a; }, addEventListener(){}, setAttribute(){} }) } };
+ctx.window = ctx;
+for (const f of ['summary-reader.js', 'history-labels.js', 'summary-modules.js']) {
+  vm.runInNewContext(fs.readFileSync(`templates/ui/${f}`, 'utf8'), ctx);
+}
+const actions = ctx.VulixSummaryModules.auditActions;
+console.log(JSON.stringify(actions));
+"""
+    res = subprocess.run(["node", "-e", script], cwd=ROOT, capture_output=True, text=True, check=True)
+    actions = json.loads(res.stdout)
+    assert set(actions.keys()) == set(AUDIT_DETAIL_ACTIONS), (
+        sorted(AUDIT_DETAIL_ACTIONS - set(actions.keys())),
+        sorted(set(actions.keys()) - AUDIT_DETAIL_ACTIONS),
+    )
+    for k, label in actions.items():
+        assert isinstance(label, str) and label.strip() and label != "その他操作", (k, label)
+    assert actions["server_intel_test"] != "その他操作"
+
+
+def test_e2e_header_target_urls_redact_secrets_without_altering_normal_urls(ui_harness: UIHarness):
+    """ヘッダーの wsTargetValue と .scan-target-url（textContent/title）が秘密を隠し通常 URL を維持する。"""
+    require_browser()
+    scan_broken = "scan_hdr_broken"
+    scan_userinfo = "scan_hdr_userinfo"
+    scan_normal = "scan_hdr_normal"
+    url_broken = "http:////u:MARKER_HDR_BR@a.invalid/p?session=MARKER_HDR_S"
+    url_userinfo = "http://u:MARKER_HDR_UI@a.invalid/p?token=MARKER_HDR_TOK"
+    url_embedded = "http://a.invalid/p?session=MARKER_HDR_EMB1&next=//u:MARKER_HDR_EMB2@b.invalid/"
+    url_normal = "http://b.invalid/app?page=2"
+    _seed_scan(ui_harness.output_dir, scan_broken, target=url_broken)
+    _seed_scan(ui_harness.output_dir, scan_userinfo, target=url_userinfo)
+    _seed_scan(ui_harness.output_dir, scan_normal, target=url_normal)
+
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1440])
+    try:
+        # 1. 壊れた URL: wsTargetValue と .scan-target-url の双方（textContent/title）で [redacted-url]
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_broken}", wait_until="domcontentloaded")
+        page.wait_for_function(
+            "() => (document.querySelector('#scanContext .scan-target-url')?.textContent || '') === '[redacted-url]'"
+        )
+        page.wait_for_function(
+            "() => (document.getElementById('wsTargetValue')?.textContent || '') === '[redacted-url]'"
+        )
+        hdr_html = page.locator("header[role='banner']").evaluate("el => el.outerHTML")
+        assert "MARKER_HDR_BR" not in hdr_html and "MARKER_HDR_S" not in hdr_html
+        assert page.locator("#scanContext .scan-target-url").get_attribute("title") == "[redacted-url]"
+        assert page.locator("#wsTargetValue").get_attribute("title") == "[redacted-url]"
+        assert page.locator("#breadcrumbScan").inner_text() == f"Scan {scan_broken}"
+
+        # 2. userinfo 付き URL: 既存の http://<redacted>@a.invalid 表示を維持しつつ秘密を隠す
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_userinfo}", wait_until="domcontentloaded")
+        page.wait_for_function(
+            "() => (document.querySelector('#scanContext .scan-target-url')?.textContent || '').startsWith('http://<redacted>@a.invalid')"
+        )
+        page.wait_for_function(
+            "() => (document.getElementById('wsTargetValue')?.textContent || '').startsWith('http://<redacted>@a.invalid')"
+        )
+        hdr_html2 = page.locator("header[role='banner']").evaluate("el => el.outerHTML")
+        assert "MARKER_HDR_UI" not in hdr_html2 and "MARKER_HDR_TOK" not in hdr_html2
+
+        # 3. 埋め込み //user@ と機密クエリをライブ更新経由で渡しても両方から漏れない
+        page.evaluate(
+            """(u) => {
+              window.VulixAppEntry.renderScanStatusBar({
+                scan_id: 'scan_hdr_live', status: 'scanning', target: u, server_id: 's1'
+              });
+            }""",
+            url_embedded,
+        )
+        page.wait_for_function(
+            "() => (document.querySelector('#scanContext .scan-target-url')?.textContent || '').includes('session=<redacted>')"
+        )
+        hdr_html3 = page.locator("header[role='banner']").evaluate("el => el.outerHTML")
+        assert "MARKER_HDR_EMB1" not in hdr_html3 and "MARKER_HDR_EMB2" not in hdr_html3
+        assert "session=<redacted>" in page.locator("#wsTargetValue").inner_text()
+
+        # 4. 普通の URL は今と同じ表示を維持
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_normal}", wait_until="domcontentloaded")
+        page.wait_for_function(
+            "(u) => (document.querySelector('#scanContext .scan-target-url')?.textContent || '') === u",
+            arg=url_normal,
+        )
+        page.wait_for_function(
+            "(u) => (document.getElementById('wsTargetValue')?.textContent || '') === u",
+            arg=url_normal,
+        )
+
+        # 5. Portal / History 画面（summary-modules.js）の scan.target も壊れた URL の秘密を出さず通常 URL を維持
+        page.goto(f"{ui_harness.server_url}/app#/history", wait_until="domcontentloaded")
+        page.wait_for_function(
+            "(u) => (document.getElementById('summarySurface')?.textContent || '').includes(u)",
+            arg=url_normal,
+        )
+        sum_html = page.locator("#summarySurface").evaluate("el => el.outerHTML")
+        assert "MARKER_HDR_BR" not in sum_html and "MARKER_HDR_S" not in sum_html
+        assert "MARKER_HDR_UI" not in sum_html and "MARKER_HDR_TOK" not in sum_html
+        assert "[redacted-url]" in sum_html
+        assert "http://&lt;redacted&gt;@a.invalid/p?token=&lt;redacted&gt;" in sum_html
+
+        # 6. コパイロット（advisor-panel-module.js）の active_target も壊れた URL の秘密を出さない
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_broken}", wait_until="domcontentloaded")
+        page.wait_for_function(
+            "() => (document.getElementById('wsTargetValue')?.textContent || '') === '[redacted-url]'"
+        )
+        page.locator("#contextChatToggleBtn").click()
+        page.wait_for_function(
+            "() => (document.getElementById('contextChatPanel')?.textContent || '').includes('対象: [redacted-url]')"
+        )
+        panel_html = page.locator("#contextChatPanel").evaluate("el => el.outerHTML")
+        assert "MARKER_HDR_BR" not in panel_html and "MARKER_HDR_S" not in panel_html
+        ui_harness.assert_no_errors(page)
+    finally:
+        page.close()
+
+
+def test_summary_modules_diff_portal_and_history_search_redact_malformed_targets():
+    """F6: Diff モーダル・Portal の状態カード・History 検索で壊れた対象 URL の秘密が露出・検索一致しないこと。"""
+    import subprocess
+
+    script = r"""
+const fs = require('fs'), vm = require('vm');
+class El {
+  constructor(tag) {
+    this.tagName = tag; this.children = []; this.events = {}; this.attributes = {};
+    this.hidden = false; this.value = ''; this.title = ''; this.className = '';
+  }
+  append(...items) { this.children.push(...items); }
+  prepend(item) { this.children.unshift(item); }
+  appendChild(item) { this.children.push(item); return item; }
+  replaceChildren(...items) { this.children = items; }
+  addEventListener(name, fn) { this.events[name] = fn; }
+  setAttribute(k, v) { this.attributes[k] = String(v); }
+  removeAttribute(k) { delete this.attributes[k]; }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
+  remove() { this.removed = true; }
+  set textContent(v) { this._text = String(v); this.children = []; }
+  get textContent() { return this._text || this.children.map((c) => (typeof c === 'string' ? c : c.textContent)).join(''); }
+}
+const body = new El('body');
+const doc = {
+  body,
+  createElement: (t) => new El(t),
+  getElementById: () => null,
+};
+const ctx = { URL, URLSearchParams, console, document: doc };
+ctx.window = ctx;
+for (const f of ['summary-reader.js', 'history-labels.js', 'findings-module.js', 'crawl-module.js', 'workspace-module.js', 'summary-modules.js']) {
+  vm.runInNewContext(fs.readFileSync(`templates/ui/${f}`, 'utf8'), ctx);
+}
+const api = {
+  get: async (path) => {
+    if (path.startsWith('/api/v1/scans?')) {
+      return { ok: true, data: { scans: [
+        { id: 'scan_hist_sec', target: 'http:////u:MARKER_SEARCH@a.invalid/p', status: 'done', findings_count: 1 },
+        { id: 'scan_hist_ok', target: 'http://ok.invalid/app', status: 'done', findings_count: 0 },
+      ], total: 2, offset: 0, limit: 25, has_more: false, storage: { total_bytes: 0 } } };
+    }
+    if (path === '/api/v1/scans') {
+      return { ok: true, data: { scans: [
+        { id: 'scan_diff_1', target: 'http://ok.invalid/app', status: 'done', findings_count: 1 },
+      ], storage: { total_bytes: 0, retention_days: 3 } } };
+    }
+    if (path === '/api/v1/scan/status') {
+      return { ok: true, data: { status: 'scanning', target: 'http:////u:MARKER_PORTAL@a.invalid/p' } };
+    }
+    if (path === '/api/v1/schedules') return { ok: true, data: { schedules: [] } };
+    if (path === '/api/v1/scans/scan_diff_1/diff') {
+      return { ok: true, data: { scan_id: 'scan_diff_1', target: 'http:////u:MARKER_DIFF@a.invalid/p', new: [], fixed: [], persistent: [] } };
+    }
+    throw new Error(path);
+  },
+};
+const surface = new El('div'), title = new El('h1'), context = new El('span');
+const modules = ctx.VulixSummaryModules.createSummaryModules({
+  api, surfaceEl: surface, titleEl: title, contextEl: context, hideOthers() {}, clearMessage() {},
+});
+const collect = (node, acc = []) => { acc.push(node); (node.children || []).forEach((c) => { if (c && typeof c === 'object') collect(c, acc); }); return acc; };
+(async () => {
+  // 1. Portal status card + Diff modal
+  await modules[0].mount();
+  const portalText = surface.textContent;
+  const diffBtn = collect(surface).find((n) => n.tagName === 'button' && n.textContent === '差分');
+  await diffBtn.events.click();
+  const dialog = collect(surface).find((n) => n.tagName === 'dialog');
+  const diffText = dialog ? dialog.textContent : '';
+
+  // 2. History search filter
+  await modules[1].mount();
+  const searchInput = collect(surface).find((n) => n.tagName === 'input');
+  searchInput.value = 'MARKER_SEARCH';
+  searchInput.events.input();
+  const afterSecretQuery = surface.textContent;
+  searchInput.value = 'scan_hist_sec';
+  searchInput.events.input();
+  const afterIdQuery = surface.textContent;
+
+  console.log(JSON.stringify({ portalText, diffText, afterSecretQuery, afterIdQuery }));
+})().catch((e) => { console.error(e); process.exitCode = 1; });
+"""
+    res = subprocess.run(["node", "-e", script], cwd=ROOT, capture_output=True, text=True, check=True)
+    out = json.loads(res.stdout)
+    assert "MARKER_PORTAL" not in out["portalText"] and "[redacted-url]" in out["portalText"]
+    assert "MARKER_DIFF" not in out["diffText"] and "[redacted-url]" in out["diffText"]
+    assert "MARKER_SEARCH" not in out["afterSecretQuery"] and "scan_hist_sec" not in out["afterSecretQuery"]
+    assert "scan_hist_sec" in out["afterIdQuery"] and "[redacted-url]" in out["afterIdQuery"]
+
+
+def test_crawl_scan_selector_redacts_schemeless_userinfo_and_preserves_http(ui_harness: UIHarness):
+    """F3: Crawl の検査選択欄が scheme の無い u:pass@host を伏せ、http(s) の表示を保つこと。"""
+    require_browser()
+    scan_sl = "scan_crawl_sl"
+    scan_ui = "scan_crawl_ui"
+    scan_ok = "scan_crawl_ok"
+    _seed_scan(ui_harness.output_dir, scan_sl, target="u:MARKER_SL@host.invalid/p")
+    _seed_scan(ui_harness.output_dir, scan_ui, target="http://u:MARKER_UI@a.invalid/p?token=MARKER_TOK")
+    _seed_scan(ui_harness.output_dir, scan_ok, target="http://b.invalid/app?page=2")
+
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1440])
+    try:
+        page.goto(f"{ui_harness.server_url}/app#/crawl?scan={scan_ok}", wait_until="domcontentloaded")
+        page.wait_for_function(
+            "(id) => Array.from(document.querySelectorAll('#crawlSurface select[aria-label=\"Scan selection\"] option')).some((o) => o.value === id)",
+            arg=scan_sl,
+        )
+        opts = page.evaluate(
+            "() => Object.fromEntries(Array.from(document.querySelectorAll('#crawlSurface select[aria-label=\"Scan selection\"] option')).map((o) => [o.value, o.textContent]))"
+        )
+        assert opts[scan_sl] == f"{scan_sl} ([redacted-url])", opts[scan_sl]
+        assert "MARKER_SL" not in opts[scan_sl]
+        assert opts[scan_ui] == f"{scan_ui} (http://<redacted>@a.invalid/p?token=<redacted>)", opts[scan_ui]
+        assert "MARKER_UI" not in opts[scan_ui] and "MARKER_TOK" not in opts[scan_ui]
+        assert opts[scan_ok] == f"{scan_ok} (http://b.invalid/app?page=2)", opts[scan_ok]
+        ui_harness.assert_no_errors(page)
+    finally:
+        page.close()

@@ -361,6 +361,17 @@
     return redactDisplayUrl(masked);
   }
 
+  // 対象 URL の表示用マスク。共通関数（workspace-module.js）へ redactText を渡して委譲し、
+  // 未読込時は従来の redactText に落とす（生の値は出さない）。
+  function redactTargetDisplayUrl(raw) {
+    if (typeof raw !== 'string') return '';
+    const str = raw.trim();
+    if (!str) return '';
+    const shared = global.VulixWorkspaceModule && global.VulixWorkspaceModule.redactTargetDisplayUrl;
+    if (typeof shared === 'function') return shared(str, redactText);
+    return redactText(str);
+  }
+
   function getActiveScanId() {
     const currentRoute = parseRoute(global.location.hash);
     if (currentRoute && currentRoute.scanId && /^[A-Za-z0-9._-]+$/.test(currentRoute.scanId)) {
@@ -488,7 +499,7 @@
     // 配信元が示さないモードは推測しない。
     const mode = state.mode || (currentScanStatus && currentScanStatus.mode) || '';
     const rawTarget = state.target || state.target_url || (currentScanStatus && (currentScanStatus.target || currentScanStatus.target_url)) || '';
-    const safeTarget = rawTarget ? redactText(rawTarget) : '';
+    const safeTarget = rawTarget ? redactTargetDisplayUrl(rawTarget) : '';
     const statusMessage = redactText(String((currentScanStatus && currentScanStatus.message) || ''));
     const phase = state.phase || (currentScanStatus && currentScanStatus.phase) || '';
 
@@ -1681,6 +1692,7 @@
     renderScanStatusBar,
     getScanStatus: () => currentScanStatus,
     redactDisplayUrl,
+    redactTargetDisplayUrl,
     activateRoute,
     updateNavCounts,
     updateNavCount,

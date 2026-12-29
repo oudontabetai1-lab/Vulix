@@ -230,3 +230,47 @@ def test_redact_error_text_rules_preservation_truncation_and_linear_time():
         assert info["ms"] < 50.0, f"{name} took {info['ms']:.2f}ms"
         assert info["ellipsis"] is True
         assert info["len"] <= 1001
+
+
+def test_audit_actions_covers_all_backend_audit_detail_actions():
+    """summary-modules.js の auditActions が wscan/audit_detail.py の全操作名を網羅し、server_intel_test が日本語表示されること。"""
+    from wscan.audit_detail import AUDIT_DETAIL_ACTIONS
+
+    node = shutil.which("node")
+    if not node:
+        return
+    script = r"""
+    const fs = require('fs'), vm = require('vm');
+    class Element {
+      constructor(tag) { this.tagName = tag; this.children = []; this.events = {}; this.hidden = false; }
+      append(...items) { this.children.push(...items); }
+      appendChild(item) { this.append(item); return item; }
+      replaceChildren(...items) { this.children = items; }
+      addEventListener(name, fn) { this.events[name] = fn; }
+      set textContent(value) { this._text = String(value); this.children = []; }
+      get textContent() { return this._text || this.children.map(x => x.textContent).join(''); }
+      set className(value) { this._className = value; }
+    }
+    global.document = { createElement: tag => new Element(tag) };
+    vm.runInThisContext(fs.readFileSync('templates/ui/summary-reader.js', 'utf8'));
+    vm.runInThisContext(fs.readFileSync('templates/ui/history-labels.js', 'utf8'));
+    vm.runInThisContext(fs.readFileSync('templates/ui/summary-modules.js', 'utf8'));
+    const surface = new Element('div'), title = new Element('h1'), context = new Element('span');
+    const api = {
+      get: async () => ({ ok: true, data: { audit: [
+        { ts: '2026-12-29T00:00:00Z', action: 'server_intel_test', ip: '127.0.0.1', detail: 'service=nvd result=success', detail_suppressed: false },
+      ] } }),
+    };
+    const modules = VulixSummaryModules.createSummaryModules({ api, surfaceEl: surface, titleEl: title, contextEl: context, clearMessage() {}, hideOthers() {} });
+    (async () => {
+      await modules[2].mount();
+      console.log(JSON.stringify({ actions: VulixSummaryModules.auditActions, rendered: surface.textContent }));
+    })().catch(e => { console.error(e); process.exitCode = 1; });
+    """
+    result = subprocess.run([node, "-"], input=script, text=True, capture_output=True, cwd=ROOT, timeout=20)
+    assert result.returncode == 0, result.stderr
+    data = json.loads(result.stdout)
+    assert set(data["actions"].keys()) == set(AUDIT_DETAIL_ACTIONS)
+    assert all(isinstance(v, str) and v.strip() and v != "その他操作" for v in data["actions"].values())
+    assert data["actions"]["server_intel_test"] in data["rendered"]
+    assert "その他操作" not in data["rendered"]
