@@ -188,5 +188,55 @@
     "id": "http_after_non_ascii",
     "input": "?n=あhttp://u:MARKER@x.test/",
     "expected": "?n=あhttp://<redacted>@x.test/"
+  },
+  {
+    "id": "broken_host_hides_later_userinfo",
+    "input": "http://h.test //u:MARKER&x=1@x.test",
+    "expected": "[redacted-url]"
+  },
+  {
+    "id": "full_width_space_before_ftp",
+    "input": "http://h.test\u3000ftp://u:MARKER@x.test",
+    "expected": "[redacted-url]"
+  },
+  {
+    "id": "four_slashes_after_scheme",
+    "input": "http:////u:MARKER&x=1@x.test",
+    "expected": "[redacted-url]"
+  },
+  {
+    "id": "four_slashes_leading",
+    "input": "////u:MARKER@x.test",
+    "expected": "[redacted-url]"
+  },
+  {
+    "id": "space_inside_userinfo",
+    "input": "//u:MARKER x@x.test/a",
+    "expected": "[redacted-url]"
+  },
+  {
+    "id": "embedded_other_scheme",
+    "input": "/p?next=ftp://u:MARKER@x.test",
+    "expected": "[redacted-url]"
+  },
+  {
+    "id": "normal_at_in_path_and_query",
+    "input": "http://h.test/a//b@c?mail=a@b.test&n=//h&m=a@b",
+    "expected": "http://h.test/a//b@c?mail=a@b.test&n=//h&m=a@b"
+  },
+  {
+    "id": "normal_ipv6_port_japanese_percent",
+    "input": "http://[::1]:8000/日本%20語?q=a@b",
+    "expected": "http://[::1]:8000/日本%20語?q=a@b"
+  },
+  {
+    "id": "normal_redacted_userinfo_port",
+    "input": "http://u:MARKER@ホスト.test:8000/a%20b?q=x@y",
+    "expected": "http://<redacted>@ホスト.test:8000/a%20b?q=x@y"
+  },
+  {
+    "id": "normal_mail_text_relative",
+    "input": "/users/a@b.test//x@y",
+    "expected": "/users/a@b.test//x@y"
   }
 ]

@@ -4215,6 +4215,9 @@ class MonitorServer:
                 if k == "status" and v == "idle" and persisted.get("status") not in (None, "", "unknown", "idle"):
                     continue
                 persisted[k] = v
+            # 実行中の Findings API はメモリ上の一覧だけを返す。
+            if self.scan_in_progress and persisted.get("scan_id") == self.current_scan_id:
+                persisted["findings_openable"] = bool(self.api_findings)
             return persisted
 
         if target_id:

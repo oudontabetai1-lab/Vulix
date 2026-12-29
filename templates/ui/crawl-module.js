@@ -68,6 +68,26 @@
     return out;
   }
 
+  // userinfo らしい形が残るか、先頭の authority を安全に解釈できないか（サーバー側と同じ規則）。
+  function mayKeepUserinfo(original, redacted) {
+    if (!original.includes('@')) return false;
+    const leadRe = /^(?:https?:[/\\]*|[/\\]{2,}|[a-z][a-z0-9+.\-]*:\/\/)([^/\\?#]*)/i;
+    let lead = leadRe.exec(redacted.trim());
+    if (lead) {
+      const userinfo = lead[1].slice(0, Math.max(lead[1].lastIndexOf('@'), 0));
+      if (userinfo !== '' && userinfo !== '<redacted>') return true;
+    }
+    // ホストは伏せる前の形で調べる（userinfo の伏せ処理が壊れた部分を飲み込むことがある）。
+    lead = leadRe.exec(original.trim());
+    if (lead) {
+      const host = lead[1].slice(lead[1].lastIndexOf('@') + 1).split('<redacted>').join('x');
+      if (!/^(?:\[[0-9A-Za-z:.%]+\]|[^\s\x00-\x1f\x7f<>\[\]^|:]+)(?::[0-9]*)?$/.test(host)) return true;
+      // ホストに書けない文字の percent 表記（空白・区切り等）。
+      if (/%(?:[01][0-9a-f]|2[035f]|3[acef]|40|5[b-e]|7[cf])/i.test(host)) return true;
+    }
+    return /(?:^|(?<=[:?&#;=,\s]))[/\\]{2,}(?!<redacted>@)[^/\\?#\s&;]+@/.test(redacted);
+  }
+
   function redactLinkUrl(raw) {
     const str = String(raw || '').trim();
     if (!str) return '';
@@ -90,7 +110,8 @@
         return isSensitiveKey(k) ? sep + k + '=<redacted>' : match;
       });
     }
-    return before + tail;
+    const result = before + tail;
+    return mayKeepUserinfo(str, result) ? '[redacted-url]' : result;
   }
 
   const SOURCE_LABELS = { http_crawler: 'HTTP Crawler', browser_crawler: '決定論的 Browser Crawler',
@@ -284,7 +305,9 @@
       if (rawMatch) return { found: true, node: rawMatch, reason: null, target: tgt };
 
       const normTargetUrl = redactLinkUrl(targetUrl).toLowerCase().replace(/\/$/, '');
-      const match = list.find((n) => {
+      // 壊れた URL 同士（[redacted-url]）は同じ URL とみなさない。
+      const comparable = normTargetUrl === '[redacted-url]' ? [] : list;
+      const match = comparable.find((n) => {
         if (!n || !n.url) return false;
         const nUrl = redactLinkUrl(n.url).toLowerCase().replace(/\/$/, '');
         return nUrl === normTargetUrl;
@@ -292,7 +315,7 @@
       if (match) return { found: true, node: match, reason: null, target: tgt };
 
       // Submatch: pathname matching if target URL has substantial path
-      const subMatch = list.find((n) => {
+      const subMatch = comparable.find((n) => {
         if (!n || !n.url) return false;
         const nUrl = redactLinkUrl(n.url).toLowerCase().replace(/\/$/, '');
         return nUrl.length > 8 && (normTargetUrl.includes(nUrl) || nUrl.includes(normTargetUrl));

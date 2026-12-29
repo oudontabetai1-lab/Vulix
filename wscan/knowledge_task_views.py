@@ -624,7 +624,8 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
             )
             if nurl:
                 page_by_norm_url[normalize_url_for_key(nurl)] = nid
-                page_by_norm_url[normalize_url_for_key(traffic_match_url(nurl))] = nid
+                if traffic_match_url(nurl) != "[redacted-url]":  # 壊れた URL 同士は対応付けない
+                    page_by_norm_url[normalize_url_for_key(traffic_match_url(nurl))] = nid
             # Also project corresponding GET Endpoint for page URL
             if nurl:
                 ep_id, ep_method, ep_base = _endpoint_key("GET", nurl)
@@ -971,7 +972,9 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
             f_ver = f"finding:{source_versions.get('vulix.finding', 1)}"
             f_corr = str(f.get("correlation_id") or default_corr)
             ev_refs = [
-                _make_evidence_ref("finding", fid, scan_id, url=f_url, ref_version=f_ver, label=f"{f_check} ({f_sev})", link_id=finding_refs[idx])
+                _make_evidence_ref("finding", fid, scan_id, url=f_url, ref_version=f_ver, label=f"{f_check} ({f_sev})",
+                                   # 開けない Finding は URL の絞り込みリンクにする。
+                                   link_id=finding_refs[idx] if scan_data.get("findings_openable", True) else "")
             ]
             if f_url:
                 ev_refs.append(_make_evidence_ref("traffic", fid, scan_id, url=f_url, ref_version=f_ver, label=f"Traffic {redact_url(f_url)}"))
@@ -1794,6 +1797,8 @@ def load_scan_observation_data(
         "scan_id": scan_id or (Path(scan_dir).name if scan_dir else ""),
         "status": "unknown",
         "findings": [],
+        # Findings API（evidence.json を読む）で 1 件ずつ開けるか。checkpoint だけの分は開けない。
+        "findings_openable": False,
         "visited_urls": [],
         "page_graph": {},
         "pages": [],
@@ -1823,6 +1828,7 @@ def load_scan_observation_data(
             data["target_url"] = ev.get("target") or ev.get("target_url") or ""
             data["mode"] = ev.get("mode") or data.get("mode") or "normal"
             data["findings"] = list(_as_list(ev.get("findings"), diagnostics, "evidence.json:findings"))
+            data["findings_openable"] = bool(data["findings"])
             data["coverage"] = _as_dict(ev.get("coverage"), diagnostics, "evidence.json:coverage")
             data["observability"] = _as_dict(ev.get("observability"), diagnostics, "evidence.json:observability")
             data["timestamp"] = ev.get("timestamp") or ev.get("created_at") or ev.get("scan_date")
