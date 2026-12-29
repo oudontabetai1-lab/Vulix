@@ -1285,6 +1285,7 @@ class MonitorServer:
                 await ws.accept()
                 await ws.close(code=4401)  # 4401: custom "unauthorized"
                 return
+            execution_principal = self._execution_principal()
             await ws.accept()
             self.clients.add(ws)
             self.notify_operator_connected()
@@ -1358,6 +1359,8 @@ class MonitorServer:
                 while True:
                     raw = await ws.receive_text()
                     ws_ip = (ws.client.host if ws.client else "") or "ws"
+                    if await self._execution_ws_message(ws, raw, execution_principal, ws_ip):
+                        continue
                     rejection = self._handle_client_message(raw, ws_ip)
                     if rejection:
                         self._enqueue_ws(ws, json.dumps({
@@ -2165,6 +2168,10 @@ class MonitorServer:
             if body.get("llm_connection") not in (None, ""):
                 return JSONResponse({"error": "定期スキャンでは llm_connection を指定できません。",
                                      "reason_code": "invalid_llm_connection"}, status_code=400)
+            from wscan import phase_api
+            if phase_api.requests_execution(body, body.get("config")):  # 定期実行は指定を落として従来の検査にしない
+                payload, status = phase_api.public_start_denial()
+                return JSONResponse(payload, status_code=status)
             sched = self.add_schedule(url, checks, int(body.get("depth", 2) or 2), interval)
             self._audit("schedule_add", self._client_ip(request), f"{url} ({interval}h)")
             return JSONResponse({"status": "ok", "schedule": sched})
@@ -2489,6 +2496,15 @@ class MonitorServer:
                 return JSONResponse(
                     {"error": "config must be a JSON object"}, status_code=400
                 )
+            from wscan import phase_api, phase_contract as pc
+            intent = phase_api.typed_start(body)
+            if intent is not None:
+                try:
+                    phase_api.decode(await request.body(), phase_api.MAX_START_BYTES)
+                except (ValueError, RecursionError):
+                    return JSONResponse({"reason_code": "invalid_start_intent"}, status_code=400)
+                if isinstance(intent, pc.Rejection):
+                    return JSONResponse({"reason_code": "invalid_start_intent"}, status_code=400)
             url = config.get("url")
             if not isinstance(url, str) or not url.strip():
                 return JSONResponse(
@@ -2543,6 +2559,10 @@ class MonitorServer:
                     },
                     status_code=status_code,
                 )
+
+            if phase_api.requests_execution(body, config):
+                payload, status = phase_api.public_start_denial()
+                return JSONResponse(payload, status_code=status)
 
             # Reject instead of silently dropping a scan submitted while another
             # one is already running in persistent serve mode.
@@ -3202,6 +3222,17 @@ class MonitorServer:
                 scan_resume.resume_info, d, running=self._scan_running(scan_id))
             return JSONResponse(self._masked(info), headers={"Cache-Control": "no-store"})
 
+        @app.post("/api/v1/scans/{scan_id}/execution/commands")
+        async def api_execution_command(scan_id: str, request: Request):
+            from wscan import phase_api
+            try:
+                body = await phase_api.read_command(request)
+            except (ValueError, RecursionError):
+                return JSONResponse({"reason_code": "invalid_command"}, status_code=400)
+            payload, status = await self.execution_command(
+                scan_id, body, self._execution_principal(), self._client_ip(request))
+            return JSONResponse(payload, status_code=status, headers={"Cache-Control": "no-store"})
+
         @app.get("/api/v1/scans/{scan_id}/execution")
         async def api_scan_execution(scan_id: str):
             """commit 済みのフェーズ記録を読む。再開や状態修復は行わない。"""
@@ -3214,7 +3245,16 @@ class MonitorServer:
             else:
                 from wscan.phase_runtime import stored_phase_projection
                 projection = await asyncio.to_thread(stored_phase_projection, directory)
-            return JSONResponse({"phase_execution": projection},
+            from wscan import phase_api
+            owner = getattr(self, "phase_owner", None)
+            if (owner is not None and scan_id == getattr(self, "_phase_scan_id", "")
+                    and owner.identity.scan_id == scan_id and not owner.recording_only):
+                receipt_states = phase_api.receipts(owner.execution_state)
+            else:
+                receipt_states = await asyncio.to_thread(phase_api.stored_receipts, directory)
+            # 記録専用・通常の検査は receipt が無く、応答を変えない。
+            extra = {"receipts": receipt_states} if receipt_states else {}
+            return JSONResponse({"phase_execution": projection, **extra},
                                 headers={"Cache-Control": "no-store"})
 
         @app.get("/api/v1/scans/{scan_id}/diff")
@@ -5332,6 +5372,8 @@ class MonitorServer:
                     if not self.abort_is_accepted():
                         return ABORT_IDLE_MESSAGE
                     self.request_abort()
+                elif refused := self._typed_command_required(str(cmd).lower().strip()):
+                    return refused
                 else:
                     self.command_queue.put_nowait(cmd)
 
@@ -5350,6 +5392,8 @@ class MonitorServer:
 
         elif action == "manual_payload":
             # U-3: {"action": "manual_payload", "url": ..., "field": ..., "payload": ..., "check_type": ...}
+            if refused := self._typed_command_required(action):
+                return refused
             self.manual_payload_queue.put_nowait(msg)
 
         elif action == "manual_crawl_input":
@@ -5372,6 +5416,20 @@ class MonitorServer:
             # if a scan is already running so it is not silently dropped when the
             # persistent loop next clears the event.
             cfg = msg.get("config", {}) or {}
+            from wscan import phase_api, phase_contract as pc
+            intent = phase_api.typed_start(msg)
+            if intent is not None:
+                try:
+                    phase_api.decode(raw, phase_api.MAX_START_BYTES)
+                    invalid = isinstance(intent, pc.Rejection)
+                except (ValueError, RecursionError):
+                    invalid = True
+                if invalid:
+                    asyncio.get_running_loop().create_task(self.emit("scan_rejected", {
+                        "message": "開始要求の形式が不正です。",
+                        "reason_code": "invalid_start_intent", "status_code": 400}))
+                    return
+            wants_execution = phase_api.requests_execution(msg, cfg)
             client_nonce = cfg.get("_client_nonce")
 
             def rejection_data(message: str, reason_code: str = "") -> dict:
@@ -5384,7 +5442,7 @@ class MonitorServer:
                     data["_client_nonce"] = client_nonce
                 return data
 
-            if self.scan_in_progress or self.scan_request_event.is_set():
+            if not wants_execution and (self.scan_in_progress or self.scan_request_event.is_set()):
                 # Notify the client without disturbing the in-progress scan's status.
                 try:
                     asyncio.get_running_loop().create_task(
@@ -5482,6 +5540,12 @@ class MonitorServer:
                     pass
                 return
             warnings = self.scan_warnings(resolved) + self.withheld_secrets(resolved)
+            if wants_execution:
+                payload, status = phase_api.public_start_denial()
+                asyncio.get_running_loop().create_task(self.emit(
+                    "scan_rejected", {**rejection_data("実行操作はまだ利用できません。"),
+                                      **payload, "status_code": status}))
+                return
             if warnings:
                 try:
                     asyncio.get_running_loop().create_task(self.emit(
@@ -5640,6 +5704,49 @@ class MonitorServer:
         """受け付けた検査の出力先。受付を通らない起動では None（engine の既定）。"""
         return str(OUTPUT_BASE / self.reserved_scan_id) if self.reserved_scan_id else None
 
+    def _execution_principal(self) -> str:
+        """既存認証に通った要求・接続だけから作る。資格情報自体は保存しない。"""
+        from wscan.workspace_model import principal_digest
+        return principal_digest(self.auth_token) if self.auth_token else "local-operator"
+
+    async def execution_command(self, scan_id: str, body: dict, principal: str, client_ip: str):
+        from wscan import phase_api
+        directory = self._scan_dir(scan_id)
+        if directory is None or not await asyncio.to_thread(directory.is_dir):
+            return phase_api.error("scan_not_found", 404)
+        owner = getattr(self, "phase_owner", None)
+        if (scan_id != getattr(self, "_phase_scan_id", "")
+                or scan_id != (self.api_scan_id or self.current_scan_id)):
+            owner = None
+        if owner is None:
+            return await asyncio.to_thread(phase_api.execute_stored, directory, scan_id, body)
+        payload, status = await asyncio.to_thread(phase_api.execute, owner, scan_id, body, principal)
+        if status == 200:  # 200 なら kind は検証済み。ID は receipt の値を使う
+            self._audit("execution_command", client_ip,
+                        f"{scan_id} {body['kind']} {payload['receipt']['command_id']}")
+        return payload, status
+
+    async def _execution_ws_message(self, ws, raw: str, principal: str, client_ip: str) -> bool:
+        from wscan import phase_api
+        try:
+            envelope = json.loads(raw)
+        except (ValueError, RecursionError):
+            return False
+        if not isinstance(envelope, dict) or envelope.get("action") != "execution_command":
+            return False
+        try:
+            envelope = phase_api.decode(raw)
+            if (set(envelope) != {"action", "scan_id", "command"}
+                    or not isinstance(envelope["scan_id"], str)):
+                raise ValueError("invalid envelope")
+            payload, status = await self.execution_command(
+                envelope["scan_id"], envelope["command"], principal, client_ip)
+        except (ValueError, RecursionError):
+            payload, status = phase_api.error("invalid_command", 400)
+        self._enqueue_ws(ws, json.dumps({"type": "execution_receipt", "data": payload,
+                                        "status_code": status}))
+        return True
+
     phase_owner = None
     _phase_disconnect_event: Optional[asyncio.Event] = None
     _disconnect_grace_seconds: float = 10.0
@@ -5757,6 +5864,21 @@ class MonitorServer:
         """Latch an abort for this scan and enqueue it for legacy consumers."""
         self.scan_abort_event.set()
         self.command_queue.put_nowait("abort")
+        from wscan import phase_gate
+        if phase_gate.authority(self.phase_owner):
+            self.phase_owner.cancel_for_abort(self._execution_principal())
+
+    def _typed_command_required(self, command: str) -> Optional[str]:
+        """権限付きの検査では、旧画面の操作を controller へ流さない。"""
+        from wscan import phase_gate
+        owner = self.phase_owner
+        if not phase_gate.authority(owner):
+            return None
+        controller = getattr(owner, "_controller", None)
+        # プログラム側の一時停止（LLM の候補切れ等）を解除する型付きの操作は無いので通す。
+        if command in ("pause", "p", "resume") and controller is not None and controller.system_paused():
+            return None
+        return "typed_command_required: この実行では中止以外の旧画面の操作は使えません。"
 
     def abort_is_accepted(self) -> bool:
         """Whether a scan is active or accepted and waiting to start."""

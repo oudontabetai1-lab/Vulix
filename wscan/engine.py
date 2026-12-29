@@ -7618,7 +7618,6 @@ class ScanEngine:
     ) -> bool:
         """権限付き実行の CLI 確認待ち。EOF・中断・timeout は不承認（fail-closed）として確定する。"""
         import contextlib as _ctxlib
-        from dataclasses import replace as _replace
         import threading as _threading
         from wscan import phase_contract as pc
         import uuid as _uuid
@@ -7695,19 +7694,14 @@ class ScanEngine:
             return False
         answer = result_box.get("answer")
         approved = str(answer or "").strip().lower() in ("y", "yes")
-        extra = (dict(next_visit_id=f"visit-{_uuid.uuid4().hex[:12]}",
-                      exit_transition_id=f"tr-{_uuid.uuid4().hex[:12]}",
-                      enter_transition_id=f"tr-{_uuid.uuid4().hex[:12]}")
-                 if (approved and kind == "crawl_review") else {})
-        facts = _replace(owner._default_guard_facts(), decided_by="cli_operator", **extra)
-        res, _ = owner.apply_command(
+        res, _ = owner.apply_operator_command(
             pc.ControlCommand(
                 command_id=f"cli-{'confirm' if approved else 'refuse'}-{_uuid.uuid4().hex[:12]}",
                 identity=owner.identity, expected_revision=owner.revision,
                 kind=(pc.ControlCommandKind.CONFIRM_BOUNDARY if approved else pc.ControlCommandKind.REFUSE_BOUNDARY),
                 phase_visit_id=owner.execution_state.phase_visit_id, confirmation_id=conf.confirmation_id,
             ),
-            guard_facts=facts,
+            principal="cli_operator",
         )
         return approved and not isinstance(res, pc.Rejection)
 

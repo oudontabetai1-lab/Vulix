@@ -358,7 +358,8 @@ def _is_valid_opaque_id(value: Any) -> bool:
     if "/" in value or "\\" in value or ".." in value:
         return False
     for ch in value:
-        if ord(ch) < 0x20 or ord(ch) == 0x7F:
+        # サロゲート単体は UTF-8 で保存できず、入力の誤りが保存の失敗に化ける。
+        if ord(ch) < 0x20 or ord(ch) == 0x7F or 0xD800 <= ord(ch) <= 0xDFFF:
             return False
     return True
 
@@ -3151,6 +3152,36 @@ def _parse_control_or_plan_command(
     )
 
 
+# driver が作る内部 command の ID。操作者には使わせないので、保存形式を変えずに receipt を見分けられる。
+DRIVER_COMMAND_PREFIXES = (
+    "drive-", "record-", "expire-", "confirm-open-", "confirm-plan-", "plan-confirm-open-")
+MAX_OPERATOR_RECEIPTS = 256
+RESERVED_STOP_RECEIPTS = 16  # 上限の後も停止・取消・拒否に残す枠
+
+
+def operator_receipts(state) -> list:
+    """この実行への操作者の command の receipt。"""
+    return [r for cid, r in state.receipts.items()
+            if r.identity == state.identity and not cid.startswith(DRIVER_COMMAND_PREFIXES)]
+
+
+def validate_operator_command(raw: Any):
+    """公開操作だけを既存 parser で検証する。driver の内部遷移は受け付けない。"""
+    public_kinds = {kind.value for kind in ControlCommandKind} | {
+        BoundaryPlanUpdateKind.FINISH_CURRENT_PHASE_THEN_BOUNDARY.value}
+    if (not isinstance(raw, Mapping) or not isinstance(raw.get("kind"), str)
+            or raw["kind"] not in public_kinds):
+        return Rejection("invalid_command", "unknown operator command")
+    command = _parse_control_or_plan_command(raw)
+    if not isinstance(command, Rejection) and command.command_id.startswith(DRIVER_COMMAND_PREFIXES):
+        return Rejection("invalid_command", "reserved command_id")
+    if isinstance(command, ControlCommand) and command.kind in (
+            ControlCommandKind.CONFIRM_BOUNDARY, ControlCommandKind.REFUSE_BOUNDARY):
+        if command.phase_visit_id is None or command.confirmation_id is None:
+            return Rejection("invalid_command", "confirmation and visit are required")
+    return command
+
+
 def _find_visit(state: ExecutionState, visit_id: str) -> PhaseVisit | None:
     for visit in state.phase_visits:
         if visit.visit_id == visit_id:
@@ -3170,6 +3201,22 @@ def _is_confirmation_expired_or_invalidated(
         if facts.now_monotonic is None or facts.now_monotonic >= pending.monotonic_deadline:
             return True
     return False
+
+
+def _supersede_pending(state, next_rev: int, facts, reason_code: str):
+    """停止・取消は未回答の確認を無効にする。待っている driver はこれで起きる。"""
+    conf = state.pending_confirmation
+    if conf is None or conf.decision != ConfirmationDecision.PENDING:
+        return conf, ()
+    conf = replace(conf, decision=ConfirmationDecision.SUPERSEDED, decision_revision=next_rev)
+    if facts.transition_id is None:
+        return conf, ()
+    if not _is_valid_opaque_id(facts.transition_id):
+        return Rejection(reason_code="invalid_command", message="invalid transition_id")
+    return conf, (Transition(
+        transition_id=facts.transition_id, identity=state.identity, committed_revision=next_rev,
+        from_visit_id=state.phase_visit_id, to_visit_id=None, outcome=TransitionOutcome.SUPERSEDED,
+        reason_code=reason_code, boundary_decision_ref=conf.confirmation_id, artifact_refs=()),)
 
 
 def _make_replay_delta(state: ExecutionState, saved_receipt: Receipt) -> StateDelta:
@@ -3465,6 +3512,10 @@ def reduce_command(
                     reason_code="invalid_transition",
                     message="cannot pause when stop or cancel is already active",
                 )
+            if (state.pending_confirmation is not None
+                    and state.pending_confirmation.decision == ConfirmationDecision.PENDING):
+                # 確認待ちの間は送信口が閉じている。pause すると確認に答えられなくなる。
+                return Rejection("invalid_transition", "confirmation is waiting for a decision")
             # 冪等な pause（レガシー toggle 禁止: 既に paused なら paused のまま維持）。
             next_status = (
                 Status.PAUSED
@@ -3491,8 +3542,8 @@ def reduce_command(
                 command_id=cmd.command_id,
                 identity=state.identity,
                 admitted_revision=next_rev,
-                applied_revision=next_rev,
-                state=ReceiptState.APPLIED,
+                applied_revision=next_rev if next_status == Status.PAUSED else None,
+                state=ReceiptState.APPLIED if next_status == Status.PAUSED else ReceiptState.REQUESTED,
                 reason_code=None,
                 request_fingerprint=fingerprint,
             )
@@ -3605,6 +3656,10 @@ def reduce_command(
                 boundary="safe_boundary",
                 command_id=cmd.command_id,
             )
+            superseded = _supersede_pending(state, next_rev, facts, "operator_stop")
+            if isinstance(superseded, Rejection):
+                return superseded
+            next_conf, appended_trans = superseded
             pending_ids = tuple(
                 w.logical_id
                 for w in state.work_refs
@@ -3619,8 +3674,8 @@ def reduce_command(
                 command_id=cmd.command_id,
                 identity=state.identity,
                 admitted_revision=next_rev,
-                applied_revision=next_rev,
-                state=ReceiptState.APPLIED,
+                applied_revision=None,
+                state=ReceiptState.REQUESTED,
                 reason_code=None,
                 request_fingerprint=fingerprint,
             )
@@ -3635,10 +3690,10 @@ def reduce_command(
                 admission_closed=True,
                 control_intent=intent_obj,
                 boundary_plan_update=None,
-                pending_confirmation=state.pending_confirmation,
+                pending_confirmation=next_conf,
                 resume_cursor=cursor,
                 updated_visits=(),
-                appended_transitions=(),
+                appended_transitions=appended_trans,
                 receipt=receipt,
                 changed_fields=(
                     "status",
@@ -3646,7 +3701,9 @@ def reduce_command(
                     "admission_closed",
                     "control_intent",
                     "boundary_plan_update",
+                    "pending_confirmation",
                     "resume_cursor",
+                    "phase_transitions",
                     "receipts",
                 ),
             )
@@ -3658,30 +3715,10 @@ def reduce_command(
                 boundary="immediate",
                 command_id=cmd.command_id,
             )
-            next_conf = state.pending_confirmation
-            appended_trans: tuple[Transition, ...] = ()
-            if next_conf is not None and next_conf.decision == ConfirmationDecision.PENDING:
-                next_conf = replace(
-                    next_conf,
-                    decision=ConfirmationDecision.SUPERSEDED,
-                    decision_revision=next_rev,
-                )
-                if facts.transition_id is not None:
-                    if not _is_valid_opaque_id(facts.transition_id):
-                        return Rejection(reason_code="invalid_command", message="invalid transition_id")
-                    appended_trans = (
-                        Transition(
-                            transition_id=facts.transition_id,
-                            identity=state.identity,
-                            committed_revision=next_rev,
-                            from_visit_id=state.phase_visit_id,
-                            to_visit_id=None,
-                            outcome=TransitionOutcome.SUPERSEDED,
-                            reason_code="operator_cancel",
-                            boundary_decision_ref=next_conf.confirmation_id,
-                            artifact_refs=(),
-                        ),
-                    )
+            superseded = _supersede_pending(state, next_rev, facts, "operator_cancel")
+            if isinstance(superseded, Rejection):
+                return superseded
+            next_conf, appended_trans = superseded
             pending_ids = tuple(
                 w.logical_id
                 for w in state.work_refs
@@ -3696,8 +3733,8 @@ def reduce_command(
                 command_id=cmd.command_id,
                 identity=state.identity,
                 admitted_revision=next_rev,
-                applied_revision=next_rev,
-                state=ReceiptState.APPLIED,
+                applied_revision=None,
+                state=ReceiptState.REQUESTED,
                 reason_code=None,
                 request_fingerprint=fingerprint,
             )

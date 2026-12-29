@@ -121,6 +121,7 @@
     test_values_save: '正常入力値保存', test_values_reset: '正常入力値初期化', test_values_import: '正常入力値取込',
     payload_catalog_save: '検査値カタログ保存', payload_catalog_import: '検査値カタログ取込',
     payload_catalog_restore: '検査値カタログ復元', payload_catalog_reject: '検査値カタログ要求拒否',
+    execution_command: '実行操作',
   };
   // 許可リストはサーバー側（read_audit）だけが持つ。画面は整形済み detail を
   // textContent で出すだけとし、detail_suppressed が false 以外のときは非表示へ倒す。

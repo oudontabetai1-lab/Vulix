@@ -98,6 +98,8 @@ class ScanController:
         self._forbidden_windows: list = []
         self._gate_failclosed = False
         self._in_time_gate = False
+        # 送信の権限を持つ PhaseRunOwner（attach_controller が入れる）。
+        self.authority_owner = None
 
     # ------------------------------------------------------------------
     # Public API
@@ -189,10 +191,10 @@ class ScanController:
         if immediate_abort:
             self._abort = True
             self._finish_units = False
-            self._pause_event.set()
+            self._on_loop(self._pause_event.set)
         else:
             self._paused = True
-            self._pause_event.clear()
+            self._on_loop(self._pause_event.clear)
 
     def clear_phase_fence(self) -> None:
         """Clear an explicit phase send fence (called only on committed resume/approval)."""
@@ -200,7 +202,19 @@ class ScanController:
         self._phase_fence_reason = ""
         if not self._abort:
             self._paused = False
-            self._pause_event.set()
+            self._on_loop(self._pause_event.set)
+
+    def _on_loop(self, op) -> None:
+        """asyncio.Event は所属する loop で操作する（操作 API は worker thread から呼ぶ）。"""
+        loop = self._loop
+        try:
+            current = asyncio.get_running_loop()
+        except RuntimeError:
+            current = None
+        if loop is None or current is loop or not loop.is_running():
+            op()
+        else:
+            loop.call_soon_threadsafe(op)
 
     def phase_fenced(self) -> bool:
         """True iff an explicit phase send fence is active (remains True even after stop())."""
@@ -386,6 +400,14 @@ class ScanController:
         """Handle a single command string (web or keyboard)."""
         cmd = cmd.lower().strip()
 
+        # キー入力（monitor なし）も画面と同じ扱い。画面の操作は MonitorServer が先に選り分ける。
+        owner = self.authority_owner if monitor is None else None
+        if (owner is not None and cmd not in ("abort", "q")
+                and not (cmd in ("pause", "p", "resume") and self.system_paused())):
+            print("[Intervention] typed_command_required: この実行では abort 以外の操作は使えません。",
+                  flush=True)
+            return
+
         if cmd in ("pause", "p", "resume"):
             self._system_pause = False
 
@@ -425,6 +447,8 @@ class ScanController:
             self._finish_units = False  # 利用者の中止は送信中でも直ちに効かせる
             self._pause_event.set()
             print("[Intervention] Abort requested — finishing current action…", flush=True)
+            if owner is not None:
+                owner.cancel_for_abort("cli_operator")
 
     # ------------------------------------------------------------------
     # Keyboard fallback

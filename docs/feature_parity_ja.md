@@ -99,6 +99,7 @@
 | Monitor の「直前の設定で再実行」（`rerunLastScan`） | `/monitor` 対応 (`rerunLastScan`) | Monitor（iframe 投影経由） | なし | `WS /ws` (`start_scan`) | 未確認 | 旧UI実装（`dashboard.html` iframe 投影に依存） |
 | Monitor のスキャン停止ボタン（`confirmAbort`） | `/monitor` 対応 (`confirmAbort`) | Monitor（iframe 投影経由） | なし | `WS /ws` (`intervention`) | 未確認（停止遷移 MockStream: `tests/test_ui_monitor_connection_state.py::test_stop_request_to_end_transition`） | 旧UI実装（`dashboard.html` iframe 投影に依存） |
 | 攻撃計画レビュー / 巡回レビュー / 手動介入 / 手動ペイロード投入 | `/monitor` 対応 (`WS /ws`) | Monitor（iframe 投影経由で動作） | `scan --interactive-plan` | `WS /ws` (`plan_confirm`, `crawl_review`, `intervention`, `manual_payload`) | 未確認（WS 経路は `tests/test_ui_event_stream.py` で単体検証） | 旧UI実装（`/app` Monitor は `dashboard.html` iframe 投影に依存） |
+| フェーズ操作コマンド API（権限付きの検査は開始できないため、現状は通常・記録専用の検査を 409/422 で断る） | 非対応 | 非対応 | なし | `POST /api/v1/scans/{scan_id}/execution/commands`, `WS /ws` (`execution_command`) | 未確認（API 単体: `tests/test_phase_controls_api.py`） | Backend対応 |
 
 ---
 
