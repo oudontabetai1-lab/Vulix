@@ -125,6 +125,16 @@
     return config;
   }
 
+  /** 深さ・状態・止まった理由。書き手のいない未終了の記録は、実行中と見せない。 */
+  function statusText(view, en) {
+    const gone = !view.live && !['completed', 'partial', 'canceled', 'failed'].includes(view.status);
+    const state = gone ? (en ? `Not running (last recorded: ${label(view.status, en)})` : `実行していません（最後の記録: ${label(view.status, en)}）`) : label(view.status, en);
+    const cause = view.cause ? `（${label(view.cause, en)}）` : '';
+    const why = view.reason_code ? ` — ${label(view.reason_code, en)}${cause}` : '';
+    const applied = !gone && view.intent === 'pause' && view.status === 'paused' ? (en ? ' (pause applied)' : '（一時停止を適用済み）') : '';
+    return `${label(view.depth, en)} / ${state}${why}${applied}`;
+  }
+
   function el(doc, tag, attrs = {}, ...children) {
     const node = doc.createElement(tag);
     for (const [key, value] of Object.entries(attrs)) {
@@ -377,10 +387,7 @@
       element.hidden = !view;
       toggleLegacy(Boolean(view));
       if (!view) return;
-      const cause = view.cause ? `（${label(view.cause, en)}）` : '';
-      const why = view.reason_code ? ` — ${label(view.reason_code, en)}${cause}` : '';
-      const intent = view.intent === 'pause' && view.status === 'paused' ? say('（一時停止を適用済み）', ' (pause applied)') : '';
-      setText(status, `${label(view.depth, en)} / ${label(view.status, en)}${why}${intent}`);
+      setText(status, statusText(view, en));
       const shown = ['prepare', 'discover', 'explore', 'validate', 'finalize'];
       if (!phases.children.length) phases.append(...shown.map(() => el(doc, 'span')));
       shown.forEach((phase, index) => {
@@ -510,7 +517,7 @@
     return panel;
   }
 
-  const api = Object.freeze({ createStartSection, createMonitorPanel, mountMonitor, blockReason, withExecution, isStale, label, newId });
+  const api = Object.freeze({ createStartSection, createMonitorPanel, mountMonitor, blockReason, withExecution, isStale, label, statusText, newId });
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   global.VulixPhaseControls = api;
 })(typeof window !== 'undefined' ? window : globalThis);

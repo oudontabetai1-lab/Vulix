@@ -183,6 +183,23 @@ def test_stored_run_offers_no_live_controls(opened, server, live):
     assert view and not view["live"] and view["commands"] == [] and view["confirmation"] is None
 
 
+def test_recording_only_run_gets_no_operator_view(opened, server, tmp_path):
+    execution = settings()["execution"]
+    intent = pc.validate_start_intent({"command_id": "r", "kind": "start", "config": {}, "execution": execution})
+    owner, _ = runtime.PhaseRunOwner.start_new(
+        output_base=tmp_path, scan_dir=tmp_path / "scan", intent=intent,
+        target_url="http://127.0.0.1:9/", checks=["security_headers"], recording_only=True)
+    try:
+        server.api_scan_id = server.current_scan_id = "scan"
+        server.bind_phase_owner(owner)
+        body = client(server).get(EXECUTION_URL).json()
+        assert body["phase_execution"] and "operator" not in body
+    finally:
+        owner.close()
+    server.bind_phase_owner(None)
+    assert "operator" not in client(server).get(EXECUTION_URL).json()
+
+
 def test_history_resume_needs_a_restartable_boundary(opened, server, live):
     live.close()
     server.bind_phase_owner(None)
@@ -234,6 +251,8 @@ console.log(JSON.stringify({{
           m.isStale({{ identity, revision: 5 }}, {{ identity: {{ ...identity, run_id: 'n' }}, revision: 1 }})],
   ids: [m.newId(), m.newId()],
   unknown: m.label('some_new_reason', false),
+  gone: m.statusText({{ live: false, status: 'running', depth: 'quick' }}, false),
+  ended: m.statusText({{ live: false, status: 'partial', depth: 'quick' }}, false),
   words: [m.label('stop_at_safe_boundary', false), m.label('canceled', false), m.label('partial', false)],
 }}));
 """)
@@ -247,6 +266,7 @@ console.log(JSON.stringify({{
     assert result["stale"] and not any(result["fresh"])
     assert result["ids"][0] != result["ids"][1] and len(result["ids"][0]) <= 64
     assert result["unknown"] == "some_new_reason"
+    assert "実行していません" in result["gone"] and "実行していません" not in result["ended"]
     assert len(set(result["words"])) == 3
 
 
