@@ -103,7 +103,7 @@ def typed_start(body):
         return None
     if ("config" not in body or not _START_KEYS.issubset(body)
             or set(body) - {"config", "command_id", "start_intent", "action",
-                            *(("approved_reads",) if start_enabled() else ())}
+                            *(("read_approval",) if start_enabled() else ())}
             or not isinstance(config, dict) or not isinstance(body["start_intent"], dict)):
         return pc.Rejection("invalid_start_intent", "typed start envelope required")
     raw = body["start_intent"]
@@ -296,10 +296,10 @@ def commit_start(intent, *, output_base, principal, validate, driver,
             return None, saved_start(output_base, lineage_id, validated)
         if settings.read_plan is not None:
             owner._read_plan = settings.read_plan
-        driver(owner)
         _, state, _, err = runtime._load_checkpoint_execution(directory)
         if err or state is None:
             raise runtime.PhaseStorageError("start state unavailable")
+        driver(owner)
         return owner, ({"receipt": receipt_view(result), "receipts": receipts(state),
                         "status": state.status.value, "driver_dispatched": True}, 200)
     except Exception as exc:

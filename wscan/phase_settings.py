@@ -1,13 +1,17 @@
 """``execution`` / ``execution_limits`` を実行仕様へ変える唯一の口（純粋関数）。"""
 from __future__ import annotations
 
+import hmac
+import json
+import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
 
 from . import llm_budget, phase_contract as pc, phase_depth
-from .url_scope import redact_config_lines
+from .url_scope import redact_url
 
 _LIMIT_KEYS = frozenset({"target_requests", "active_seconds", "work_steps", "concurrency"})
+_APPROVAL_KEY = secrets.token_bytes(32)  # process ごと。再起動後は承認し直し。
 
 
 @dataclass(frozen=True)
@@ -18,10 +22,22 @@ class Execution:
     capabilities: pc.SpecCapabilities
 
     def read_targets(self) -> list[str]:
-        """開始前に承認を取る「GET で送る URL の一覧」。秘密は伏せる。"""
+        """開始前に見せる「GET で送る URL の一覧」（1 件 1 URL、秘密は伏せる）。照合には使わない。"""
         if self.read_plan is None:
             return []
-        return redact_config_lines(r.url for r in (*self.read_plan.quick, *self.read_plan.adaptive))
+        return [redact_url(r.url) for r in (*self.read_plan.quick, *self.read_plan.adaptive)]
+
+    def read_approval(self) -> str:
+        """実 URL の並び（深さと順序を含む）に結び付く承認値。"""
+        if self.read_plan is None:
+            raise ValueError("read plan required")
+        plan = [self.spec.depth.value, [r.url for r in self.read_plan.quick],
+                [r.url for r in self.read_plan.adaptive]]
+        return hmac.new(_APPROVAL_KEY, json.dumps(plan).encode(), "sha256").hexdigest()
+
+    def approves(self, value) -> bool:
+        return (isinstance(value, str) and value.isascii()
+                and hmac.compare_digest(value, self.read_approval()))
 
 
 def _invalid(field: str) -> pc.Rejection:

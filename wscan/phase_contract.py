@@ -344,11 +344,12 @@ def _is_strict_int(value: Any) -> bool:
 
 
 def _is_finite_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # float に収まらない整数
+        return False
 
 
 def _is_valid_opaque_id(value: Any) -> bool:

@@ -1023,7 +1023,7 @@ class MonitorServer:
     _typed_owner = None
     _typed_resume = None
 
-    def typed_scan_start(self, intent, config: dict, resolved: dict, approved_reads,
+    def typed_scan_start(self, intent, config: dict, resolved: dict, read_approval,
                          client_ip: str) -> tuple[dict, int]:
         """通常の開始の検査を通った要求を、権限付きの owner で受け付ける。
 
@@ -1050,10 +1050,12 @@ class MonitorServer:
         if ((intent.kind == pc.StartIntentKind.START) == bool(resume_id)
                 or (resume_id and intent.source.scan_id != resume_id)):
             return phase_api.error("invalid_start_intent", 400)
-        targets = settings.read_targets()
-        if targets and approved_reads != targets:
-            return phase_api.error("read_approval_required", 409, read_targets=targets)
-        if approved_reads and not targets:
+        if settings.read_plan is not None:
+            if not settings.approves(read_approval):
+                return phase_api.error("read_approval_required", 409,
+                                       read_targets=settings.read_targets(),
+                                       read_approval=settings.read_approval())
+        elif read_approval is not None:
             return phase_api.error("invalid_start_intent", 400)
 
         principal = self._execution_principal()
@@ -1089,6 +1091,10 @@ class MonitorServer:
             return phase_api.error("scan_already_running", 409, scan_id=self.api_scan_id)
         warnings = self.scan_warnings(resolved, config.get("confirm"))
         warnings += self.withheld_secrets(resolved)
+        from wscan.engine import env_overridden_settings
+        overridden = env_overridden_settings(config)  # 通常の受付の応答と同じ
+        notes = {**({"overridden": overridden} if overridden else {}),
+                 **({"warnings": warnings} if warnings else {})}
         reserved = (self.reserved_scan_id, self.api_scan_id)
 
         def reserve() -> str:
@@ -1118,24 +1124,22 @@ class MonitorServer:
             reserve()
             accept()
             self._typed_resume = (intent, settings.read_plan)
-            return {"status": "accepted", "scan_id": self.api_scan_id,
-                    **({"warnings": warnings} if warnings else {})}, 200
+            return {"status": "accepted", "scan_id": self.api_scan_id, **notes}, 200
 
         _, (payload, status) = phase_api.commit_start(
             intent, output_base=OUTPUT_BASE, principal=principal, validate=lambda: None,
             driver=accept, config=resolved, checks=checks, reserve=reserve)
         if status != 200 and not self.scan_request_event.is_set():
             self.reserved_scan_id, self.api_scan_id = reserved  # 受け付けなければ ID を残さない
-        return self._typed_accepted(payload, status, warnings)
+        return self._typed_accepted(payload, status, notes)
 
     @staticmethod
-    def _typed_accepted(payload: dict, status: int, warnings=None) -> tuple[dict, int]:
+    def _typed_accepted(payload: dict, status: int, notes=None) -> tuple[dict, int]:
         if status != 200:
             return payload, status
         return {"status": "accepted", "scan_id": payload["receipt"]["identity"]["scan_id"],
                 "receipt": payload["receipt"], "execution_status": payload["status"],
-                "driver_dispatched": payload["driver_dispatched"],
-                **({"warnings": warnings} if warnings else {})}, status
+                "driver_dispatched": payload["driver_dispatched"], **(notes or {})}, status
 
     def open_phase_resume(self, engine) -> None:
         """受け付けた型付き再開を、送信前に canonical な再開として engine へ結ぶ。"""
@@ -2621,9 +2625,10 @@ class MonitorServer:
             from wscan import phase_api, phase_settings
             execution = (phase_settings.normalize_execution(restored)
                          if phase_api.start_enabled() else None)
-            targets = (execution.read_targets()
-                       if isinstance(execution, phase_settings.Execution) else [])
-            return JSONResponse({**({"read_targets": targets} if targets else {}),
+            reads = ({"read_targets": execution.read_targets(),
+                      "read_approval": execution.read_approval()}
+                     if isinstance(execution, phase_settings.Execution) and execution.read_plan else {})
+            return JSONResponse({**reads,
                                  "warnings": self.scan_warnings(config, ()),
                                  **({"notices": notices} if notices else {}),
                                  **({"scope_error": scope_err} if scope_err else {})})
@@ -2720,7 +2725,7 @@ class MonitorServer:
             if phase_api.requests_execution(body, config):
                 if phase_api.start_enabled():
                     payload, status = self.typed_scan_start(
-                        intent, config, resolved, body.get("approved_reads"), self._client_ip(request))
+                        intent, config, resolved, body.get("read_approval"), self._client_ip(request))
                 else:
                     payload, status = phase_api.public_start_denial()
                 return JSONResponse(payload, status_code=status)
@@ -5705,7 +5710,7 @@ class MonitorServer:
             if wants_execution:
                 if phase_api.start_enabled():
                     payload, status = self.typed_scan_start(
-                        intent, cfg, resolved, msg.get("approved_reads"), client_ip)
+                        intent, cfg, resolved, msg.get("read_approval"), client_ip)
                     message = "実行操作の開始を受け付けられませんでした。"
                 else:
                     payload, status = phase_api.public_start_denial()

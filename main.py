@@ -4169,6 +4169,7 @@ async def run_scan(args):
     import uvicorn
     from wscan.monitor import MonitorServer
     from wscan.engine import ScanEngine
+    from wscan.phase_gate import PhaseUnsupported
 
     monitor = MonitorServer(port=args.port)
     _apply_ws_origins(monitor)
@@ -4217,6 +4218,10 @@ async def run_scan(args):
                 _print_terminal_outcome(console, "aborted", "Scan interrupted before completion")
         except BudgetConfigError as exc:
             return _budget_setup_failed(exc)
+        except PhaseUnsupported as exc:  # 何も送る前の拒否。内部の traceback は出さない
+            args._scan_terminal_status = "failed"
+            _print_terminal_outcome(console, "failed", escape(str(exc)))
+            return "failed"
         except Exception as exc:
             args._scan_terminal_status = "failed"
             _print_terminal_outcome(console, "failed", str(exc))

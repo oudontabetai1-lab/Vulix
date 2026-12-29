@@ -15,6 +15,7 @@ import uvicorn
 import main
 from wscan import checkpoint as cp, phase_api, phase_contract as pc
 from wscan.monitor import MonitorServer
+from wscan.phase_settings import normalize_execution
 
 pytestmark = pytest.mark.skipif(os.environ.get("WSCAN_E2E") != "1", reason="WSCAN_E2E=1 で実ブラウザ")
 
@@ -90,7 +91,7 @@ def start_body(target, depth="full", *, target_requests=20, boundary="auto", ext
         config["target_urls"] = [target.url + path for path in extras]
     approved = {}
     if depth != "full":
-        approved["approved_reads"] = [target.url, *config.get("target_urls", [])]
+        approved["read_approval"] = normalize_execution(config).read_approval()
     return {"config": config, "command_id": command_id, "start_intent": {
         "command_id": command_id, "kind": "start", "config": config, "execution": execution}, **approved}
 
@@ -296,3 +297,67 @@ def test_resent_start_during_the_run_does_not_create_a_second(monkeypatch, tmp_p
 
     serve_once(monkeypatch, tmp_path, lambda op: op.start(body), operate)
     assert target.hits == ["/"]
+
+
+@pytest.mark.parametrize("via", ["http", "ws"])
+@pytest.mark.parametrize("shown,sent", [
+    ("?view=profile", "?action=delete&id=1"),
+    ("?page=1,http://listed.invalid/", "admin/reset?page=1,http://listed.invalid/"),
+    ("?token=first-secret", "?token=second-secret"),
+])
+def test_unapproved_url_never_reaches_target(monkeypatch, tmp_path, targets, via, shown, sent):
+    target = targets()
+
+    async def start(op):
+        first = start_body(target, "quick")
+        first["config"]["url"] = target.url + shown
+        checked = (await op.http.post("/api/v1/scan/check", json={"config": first["config"]})).json()
+        second = start_body(target, "quick")
+        second["config"]["url"] = target.url + sent
+        second["read_approval"] = checked["read_approval"]
+        if via == "http":
+            response = await op.http.post("/api/v1/scan", json=second)
+            assert response.status_code == 409
+            assert response.json()["reason_code"] == "read_approval_required"
+        else:
+            emitted = AsyncMock()
+            with monkeypatch.context() as patch:
+                patch.setattr(op.monitor, "emit", emitted)
+                op.monitor._handle_client_message(
+                    json.dumps({"action": "start_scan", **second}), "fixture")
+                await asyncio.sleep(0)
+            emitted.assert_awaited_once()
+            kind, payload = emitted.await_args.args
+            assert kind == "scan_rejected" and payload["status_code"] == 409
+            assert payload["reason_code"] == "read_approval_required"
+        assert target.hits == [] and not op.monitor.scan_request_event.is_set()
+        # 拒否の後も serve は利用可能。承認済みの別の要求だけを実行する。
+        await op.start(start_body(target, "quick", command_id="approved-start"), via)
+
+    saved = serve_once(monkeypatch, tmp_path, start)
+    assert target.hits == ["/"]
+    assert saved.execution["status"] == "partial"
+
+
+@pytest.mark.parametrize("via", ["http", "ws"])
+def test_elapsed_get_uses_budget_terminal(monkeypatch, tmp_path, targets, via):
+    target = targets()
+    target.delay = 2
+    body = start_body(target, "quick")
+    body["config"]["execution_limits"]["active_seconds"] = 1
+    saved = serve_once(monkeypatch, tmp_path, lambda op: op.start(body, via))
+    assert saved.execution["status"] == "canceled"
+    assert "active_seconds" in saved.execution["budget_ref"]["exhausted_dimensions"]
+
+
+def test_target_timeout_with_budget_remaining_stays_failed(monkeypatch, tmp_path, targets):
+    from playwright.async_api import APIRequestContext, TimeoutError
+    target = targets()
+
+    async def timeout(*args, **kwargs):
+        raise TimeoutError("fixture target timeout")
+
+    monkeypatch.setattr(APIRequestContext, "get", timeout)
+    saved = serve_once(monkeypatch, tmp_path, lambda op: op.start(start_body(target, "quick")))
+    assert saved.execution["status"] == "failed"
+    assert "active_seconds" not in saved.execution["budget_ref"]["exhausted_dimensions"]

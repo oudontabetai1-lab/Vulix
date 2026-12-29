@@ -5038,13 +5038,18 @@ class ScanEngine:
 
             if phase_gate.finite_depth(self):
                 from . import phase_depth
+                from playwright.async_api import TimeoutError as PlaywrightTimeoutError
                 try:
                     if await phase_depth.run(self):
                         # 有限の観測を終えたら送信を伴う検証へ進まず、ローカル出力だけ保存する。
                         from .phase_contract import Phase
                         self.phase_owner.advance_phase(Phase.FINALIZE)
                         return
-                except AbortScan:  # 上限・中止。抜けると BaseException のまま serve ループが落ちる
+                except (AbortScan, TimeoutError, PlaywrightTimeoutError) as exc:
+                    # 時間の上限は GET の timeout になる。残りがある時の timeout は失敗のまま。
+                    if not isinstance(exc, AbortScan) and "active_seconds" not in (
+                            self.phase_owner.execution_state.budget_ref.exhausted_dimensions):
+                        raise
                     scan_aborted = self.scan_aborted = True
                     return
                 if self.monitor:

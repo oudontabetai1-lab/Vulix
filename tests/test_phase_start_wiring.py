@@ -107,6 +107,7 @@ def test_omitted_execution_adds_nothing():
     config(limits={**LIMITS, "target_requests": 1.5}),
     config(limits={**LIMITS, "active_seconds": math.nan}),
     config(limits={**LIMITS, "active_seconds": math.inf}),
+    config(limits={**LIMITS, "active_seconds": 10**400}),
     config(limits={**LIMITS, "work_steps": -1}), config(limits={**LIMITS, "concurrency": 0}),
     config("quick", limits=None), config("adaptive", limits=None),
     config("quick", llm="ollama"), config("quick", llm="openai", llm_budget_tokens=10, llm_budget_cost_usd=1),
@@ -212,12 +213,12 @@ def test_finite_start_needs_the_exact_read_list(opened, server, output, depth, e
     checked = client(server).post("/api/v1/scan/check", json={"config": cfg}).json()
     targets = checked["read_targets"]
     assert targets == [TARGET, *extra.get("target_urls", [])]
-    for approved in (None, targets[:-1], [*targets, TARGET + "other"], list(reversed(targets + ["x"]))):
-        refused = post(server, start_body(cfg, **({"approved_reads": approved} if approved else {})))
+    for approved in (None, targets, {}, 1, True, "stale", "承認"):
+        refused = post(server, start_body(cfg, **({"read_approval": approved} if approved else {})))
         assert (refused.status_code, refused.json()["reason_code"]) == (409, "read_approval_required")
         assert refused.json()["read_targets"] == targets
     assert not checkpoints(output) and not server.reserved_scan_id
-    accepted = post(server, start_body(cfg, approved_reads=targets))
+    accepted = post(server, start_body(cfg, read_approval=checked["read_approval"]))
     assert accepted.status_code == 200, accepted.text
     owner = server.phase_owner
     assert owner._read_plan.quick[0].url == TARGET
@@ -229,7 +230,7 @@ def test_finite_start_needs_the_exact_read_list(opened, server, output, depth, e
     ({"config": {**config(), "execution": None}, "command_id": "c", "start_intent": {}}, 400),
     (start_body(config(agent_mode=True)), 422),
     (start_body(config(output_dir="output/elsewhere")), 422),
-    (start_body(config(), approved_reads=[TARGET]), 400),
+    (start_body(config(), read_approval=normalize_execution(config("quick")).read_approval()), 400),
     ({**start_body(), "start_intent": {**start_body()["start_intent"], "execution": execution("quick")}}, 400),
 ])
 def test_open_gate_never_falls_back_to_an_ordinary_scan(opened, server, output, body, status):
@@ -317,12 +318,12 @@ def resume_body(output, scan_id, command_id, depth="quick", limits=LIMITS):
     source = {"scan_id": scan_id, "run_id": state["identity"]["run_id"], "revision": state["revision"],
               "phase_visit_id": state["phase_visit_id"]}
     return start_body(config(depth, limits, resume_scan_id=scan_id), command_id, "checkpoint_resume", source,
-                      **({"approved_reads": [TARGET]} if depth == "quick" else {}))
+                      **({"read_approval": normalize_execution(config(depth, limits)).read_approval()} if depth == "quick" else {}))
 
 
 def stopped_in_prepare(server, output):
     """engine が範囲規則を記録した後、Prepare の途中で中止した Quick の検査。"""
-    scan_id = post(server, start_body(config("quick"), approved_reads=[TARGET])).json()["scan_id"]
+    scan_id = post(server, start_body(config("quick"), read_approval=normalize_execution(config("quick")).read_approval())).json()["scan_id"]
     owner = server.phase_owner
     phase_gate.prepare(ScanEngine(url=TARGET, checks=["security_headers"], llm_provider="none",
                                   output_dir=server.reserved_output_dir(), phase_owner=owner))
@@ -333,7 +334,7 @@ def stopped_in_prepare(server, output):
 
 
 def test_run_that_never_reached_the_engine_is_not_resumed(opened, server, output):
-    scan_id = interrupted_source(server, output, cfg=config("quick"), approved_reads=[TARGET])
+    scan_id = interrupted_source(server, output, cfg=config("quick"), read_approval=normalize_execution(config("quick")).read_approval())
     refused = post(server, resume_body(output, scan_id, "resume-unstarted"))
     assert (refused.status_code, refused.json()["reason_code"]) == (409, "approval_required")
     assert not server.scan_request_event.is_set() and len(checkpoints(output)) == 1
@@ -419,7 +420,7 @@ def test_failure_before_the_send_gate_leaves_the_seed_planned(opened, server, ou
     from types import SimpleNamespace
 
     cfg = config("quick")
-    assert post(server, start_body(cfg, approved_reads=[TARGET])).status_code == 200
+    assert post(server, start_body(cfg, read_approval=normalize_execution(config("quick")).read_approval())).status_code == 200
     owner = server.phase_owner
     engine = ScanEngine(url=TARGET, checks=["security_headers"], llm_provider="none",
                         output_dir=server.reserved_output_dir(), phase_owner=owner)
@@ -428,3 +429,117 @@ def test_failure_before_the_send_gate_leaves_the_seed_planned(opened, server, ou
         asyncio.run(phase_depth.observe_seed(engine, TARGET))
     assert [(w.state, w.reason_code) for w in owner.execution_state.work_refs] == [
         (pc.WorkState.PLANNED, "read_not_sent")]
+
+
+@pytest.mark.parametrize("change", ["query", "comma", "secret", "order", "depth", "restart"])
+@pytest.mark.parametrize("resume", [False, True])
+def test_read_approval_binds_real_plan(opened, server, output, monkeypatch, change, resume):
+    from wscan import phase_settings
+    scan_id = stopped_in_prepare(server, output) if resume else None
+    cfg = config("adaptive", target_urls=[TARGET + "a", TARGET + "b"])
+    if resume:
+        cfg["resume_scan_id"] = scan_id
+    if change == "secret":
+        cfg["target_urls"][0] = TARGET + "?token=first-secret"
+    elif change == "comma":
+        cfg["target_urls"][0] = TARGET + "?page=1,http://listed.invalid/"
+    else:
+        cfg["target_urls"][0] = TARGET + "?view=profile"
+    checked = client(server).post("/api/v1/scan/check", json={"config": cfg}).json()
+    approval = checked["read_approval"]
+    if change == "restart":
+        monkeypatch.setattr(phase_settings, "_APPROVAL_KEY", b"different-process-key")
+    elif change == "order":
+        cfg["target_urls"].reverse()
+    elif change == "depth":
+        cfg["execution"] = execution("quick")
+    else:
+        cfg["target_urls"][0] = {
+            "query": TARGET + "?action=delete&id=1",
+            "comma": TARGET + "admin/reset?page=1,http://listed.invalid/",
+            "secret": TARGET + "?token=second-secret",
+        }[change]
+    body = (resume_body(output, scan_id, "resume-mismatch") if resume else start_body())
+    body["config"] = cfg
+    body["start_intent"].update(config=cfg, execution=cfg["execution"])
+    body["read_approval"] = approval
+    refused = post(server, body)
+    assert (refused.status_code, refused.json()["reason_code"]) == (409, "read_approval_required")
+    assert refused.json()["read_approval"] != approval
+    if change == "secret":
+        assert refused.json()["read_targets"] == checked["read_targets"]
+    assert not server.scan_request_event.is_set()
+    assert len(checkpoints(output)) == int(resume)
+
+
+def test_read_display_preserves_rows_and_nonsecret_query():
+    urls = [TARGET + "a?view=profile&token=first-secret",
+            TARGET + "a?view=profile&token=second-secret",
+            TARGET + "a?page=1,http://listed.invalid/"]
+    settings = normalize_execution(config("adaptive", target_urls=urls))
+    rows = settings.read_targets()
+    assert len(rows) == 4 and rows[1] == rows[2]
+    assert "view=profile" in rows[1] and "first-secret" not in str(rows)
+    assert rows[3] == urls[2]
+
+
+def test_failed_reload_never_calls_driver(opened, server, output, monkeypatch):
+    original = runtime._load_checkpoint_execution
+    start_new = runtime.PhaseRunOwner.start_new
+    created = []
+
+    def start(*args, **kwargs):
+        result = start_new(*args, **kwargs)
+        created.append(result[0])
+        return result
+
+    def broken(directory):
+        if created:
+            return None, None, None, "injected"
+        return original(directory)
+
+    monkeypatch.setattr(runtime.PhaseRunOwner, "start_new", start)
+    monkeypatch.setattr(runtime, "_load_checkpoint_execution", broken)
+    response = post(server, start_body())
+    assert response.status_code == 503
+    assert created and created[0] is not None
+    assert not server.scan_request_event.is_set() and server.phase_owner is None
+
+
+def test_approval_is_not_persisted_and_overrides_are_returned(opened, server, output, monkeypatch):
+    from wscan.engine import env_overridden_settings
+    monkeypatch.setenv("WSCAN_HEADER_SCOPE_ENFORCE", "1")
+    cfg = config("quick", header_scope_enforce=False)
+    approval = normalize_execution(cfg).read_approval()
+    response = post(server, start_body(cfg, read_approval=approval))
+    assert response.status_code == 200
+    assert response.json()["overridden"] == env_overridden_settings(cfg)
+    assert "read_approval" not in server.scan_request_data
+    assert approval not in json.dumps(response.json())
+    for path in output.rglob("*"):
+        if path.is_file():
+            assert approval.encode() not in path.read_bytes()
+    assert approval not in json.dumps(server.read_audit(200))
+
+
+@pytest.mark.parametrize("value", [None, [], {}, True, 42, "", "承認"])
+def test_invalid_resume_approval_returns_fresh_plan(opened, server, output, value):
+    scan_id = stopped_in_prepare(server, output)
+    body = resume_body(output, scan_id, "resume-invalid")
+    body["read_approval"] = value
+    response = post(server, body)
+    assert (response.status_code, response.json()["reason_code"]) == (409, "read_approval_required")
+    assert response.json()["read_targets"] == [TARGET]
+    assert isinstance(response.json()["read_approval"], str)
+    assert not server.scan_request_event.is_set() and len(checkpoints(output)) == 1
+
+
+def test_read_display_does_not_split_a_url_or_show_userinfo():
+    from dataclasses import replace
+    settings = normalize_execution(config("quick"))
+    rows = (TARGET + "a b,c?view=profile", "http://fixture-user:fixture-password@localhost/path")
+    settings = replace(settings, read_plan=phase_depth.ReadPlan(tuple(
+        phase_depth.ApprovedRead(url, pc.SideEffectClass.OBSERVATION_ONLY) for url in rows)))
+    shown = settings.read_targets()
+    assert len(shown) == 2 and shown[0] == rows[0]
+    assert "fixture-user" not in shown[1] and "fixture-password" not in shown[1]
