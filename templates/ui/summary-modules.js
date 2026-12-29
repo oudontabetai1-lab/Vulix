@@ -110,17 +110,17 @@
     oob_settings_update: 'OOB設定変更', oob_settings_delete: 'OOB設定削除', oob_settings_test: 'OOB接続テスト',
     mfa_email_settings_update: 'MFAメール設定変更', mfa_email_settings_delete: 'MFAメール設定削除', mfa_email_settings_test: 'MFAメール接続テスト',
     server_settings_update: 'サーバー設定変更', server_settings_delete: 'サーバー設定削除',
-    server_intel_test: '脆弱性情報接続テスト',
+    server_intel_test: '外部情報API接続テスト',
     llm_connection_create: 'LLM接続追加', llm_connection_update: 'LLM接続変更',
     llm_connection_delete: 'LLM接続削除', llm_connection_duplicate: 'LLM接続複製',
     llm_connection_secret_delete: 'LLM APIキー削除',
     llm_connection_test: 'LLM接続テスト', llm_models_fetch: 'LLMモデル取得',
-    llm_infer_test: 'LLM推論テスト', llm_roles_update: 'LLM役割設定変更',
-    llm_limits_update: 'LLM制限設定変更', llm_capabilities_update: 'LLM機能設定変更',
+    llm_infer_test: 'LLM推論テスト', llm_roles_update: 'LLM役割変更',
+    llm_limits_update: 'LLM上限変更', llm_capabilities_update: 'LLM能力変更',
     context_chat_create: 'チャット作成', context_chat_turn: 'チャット送信', context_chat_delete: 'チャット削除',
-    test_values_save: 'テスト値保存', test_values_reset: 'テスト値初期化', test_values_import: 'テスト値取込',
-    payload_catalog_save: 'ペイロード集保存', payload_catalog_import: 'ペイロード集取込',
-    payload_catalog_restore: 'ペイロード集復元', payload_catalog_reject: 'ペイロード集拒否',
+    test_values_save: '正常入力値保存', test_values_reset: '正常入力値初期化', test_values_import: '正常入力値取込',
+    payload_catalog_save: '検査値カタログ保存', payload_catalog_import: '検査値カタログ取込',
+    payload_catalog_restore: '検査値カタログ復元', payload_catalog_reject: '検査値カタログ要求拒否',
   };
   // 許可リストはサーバー側（read_audit）だけが持つ。画面は整形済み detail を
   // textContent で出すだけとし、detail_suppressed が false 以外のときは非表示へ倒す。

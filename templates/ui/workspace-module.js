@@ -136,10 +136,8 @@
 
   // 対象 URL の表示用マスク（/app 共通）。既存の URL 伏せ字関数だけを組み合わせて再利用し、
   // 普通の URL 表示と http://<redacted>@host を保ちつつ壊れた URL や埋め込み userinfo・機密クエリを隠す。
-  function redactTargetDisplayUrl(raw, baseRedactor) {
-    if (typeof raw !== 'string') return '';
-    const str = raw.trim();
-    if (!str) return '';
+  function redactTargetDisplayUrlOnce(str, baseRedactor) {
+    if (!str || str === '[redacted-url]' || str === '（URL非表示）') return str;
     const linkFn = (global.VulixFindingsModule && typeof global.VulixFindingsModule.redactDisplayUrl === 'function')
       ? global.VulixFindingsModule.redactDisplayUrl
       : ((global.VulixCrawlModule && typeof global.VulixCrawlModule.redactLinkUrl === 'function')
@@ -156,6 +154,18 @@
       return lead[0] + checked.slice(lead[1].length);
     }
     return checked;
+  }
+
+  function redactTargetDisplayUrl(raw, baseRedactor) {
+    if (typeof raw !== 'string') return '';
+    let cur = raw.trim();
+    if (!cur) return '';
+    for (let i = 0; i < 3; i += 1) {
+      const next = redactTargetDisplayUrlOnce(cur, baseRedactor);
+      if (next === cur) return cur;
+      cur = next;
+    }
+    return cur;
   }
 
   function redactWorkspaceState(input) {

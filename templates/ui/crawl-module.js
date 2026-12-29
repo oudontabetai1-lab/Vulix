@@ -2265,11 +2265,15 @@
           while (scanSelect.children.length > 1) {
             scanSelect.removeChild(scanSelect.lastChild);
           }
+          const sharedTargetRedactor = global.VulixWorkspaceModule && global.VulixWorkspaceModule.redactTargetDisplayUrl;
+          const redactScanTarget = (raw) => (typeof sharedTargetRedactor === 'function'
+            ? sharedTargetRedactor(raw, redactLinkUrl)
+            : redactLinkUrl(raw));
           result.data.scans.forEach((s) => {
             if (!s || !s.id) return;
             const opt = doc.createElement('option');
             opt.value = s.id;
-            opt.textContent = `${s.id} (${s.target ? redactLinkUrl(s.target) : 'target'})`;
+            opt.textContent = `${s.id} (${s.target ? redactScanTarget(s.target) : 'target'})`;
             if (s.id === initialScanId) opt.selected = true;
             scanSelect.appendChild(opt);
           });

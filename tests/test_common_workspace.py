@@ -1054,3 +1054,48 @@ function runAppEntryFallback(raw) {
     assert "MARKER_ADV5" not in result["advFallbackNoModules"] and "MARKER_ADV6" not in result["advFallbackNoModules"]
     assert result["aeFallback"] == "http://<redacted>@a.invalid/p?token=<redacted>"
     assert "MARKER_FB1" not in result["aeFallback"] and "MARKER_FB2" not in result["aeFallback"]
+
+
+def test_target_display_redaction_idempotent_and_no_hidden_http_prefix():
+    """F4: 無効な URL の二重伏せ字で http://（URL非表示）にならず冪等であることを検証する。"""
+    result = _node_json(r"""
+const fs = require('fs'), vm = require('vm');
+const ctx = { URL, URLSearchParams, console, document: { getElementById: () => null } };
+ctx.window = ctx;
+for (const f of ['summary-reader.js', 'findings-module.js', 'crawl-module.js', 'workspace-module.js']) {
+  vm.runInNewContext(fs.readFileSync(`templates/ui/${f}`, 'utf8'), ctx);
+}
+const ws = ctx.VulixWorkspaceModule;
+const inputs = [
+  'http://[::1',
+  'http://a.invalid:99999/',
+  'ftp://a.invalid/p',
+  '（URL非表示）',
+  '[redacted-url]',
+  'http://h.test;r=\\\\u:MARKER@MARKER@x test',
+  'http://u:MARKER@a.invalid/p?token=TOK',
+  'http://b.invalid/app?q=1',
+];
+const rows = inputs.map((s) => {
+  const o1 = ws.redactTargetDisplayUrl(s);
+  const o2 = ws.redactTargetDisplayUrl(o1);
+  return { s, o1, o2 };
+});
+const targetEl = { textContent: '', title: '', dataset: {} };
+const doc = {
+  getElementById: (id) => (id === 'wsTargetValue' ? targetEl : null),
+  querySelector: () => null,
+  querySelectorAll: () => [],
+};
+const ctrl = ws.createWorkspaceController({ document: doc, window: ctx, api: null });
+ctrl.syncScanContext({ status: 'scanning', scan_id: 's1', target: 'http://[::1' });
+const domVal = targetEl.textContent;
+ctrl.destroy();
+console.log(JSON.stringify({ rows, domVal }));
+""")
+    assert result["domVal"] == "（URL非表示）"
+    assert not result["domVal"].startswith("http://（URL非表示）")
+    for r in result["rows"]:
+        assert r["o1"] == r["o2"], r
+        assert "http://（URL非表示）" not in r["o1"] and "http://（URL非表示）" not in r["o2"], r
+        assert "MARKER" not in r["o1"], r
