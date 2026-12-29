@@ -4833,8 +4833,6 @@ class MonitorServer:
             snapshot = scan_resume.read_snapshot(d)
             blocked = scan_resume.blocked_reason(d, info["terminal_outcome"]["status"], snapshot)
             info["resume_blocked"] = blocked[1] if blocked else ""
-            if not blocked and (view := self._phase_operator_view(info["id"], d)) and not view["resumable"]:
-                info["resume_blocked"] = _NO_RESUME_BOUNDARY
             if isinstance(snapshot.get("resume_scan_id"), str):
                 info["resumed_from"] = snapshot["resume_scan_id"]
             scans.append(info)

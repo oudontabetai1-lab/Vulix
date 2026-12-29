@@ -91,6 +91,8 @@ REFUSED = [
     (settings("quick", interactive_plan=True), "interactive_plan"),
     (settings(end="discover", interactive_plan=True), "interactive_plan"),
     (settings(interactive_plan=True, use_planner=False), "interactive_plan"),
+    (settings(interactive_plan=True, use_planner=0), "interactive_plan"),
+    (settings(interactive_plan=True, use_planner=""), "interactive_plan"),
     (settings(interactive_plan=True, login_url="http://127.0.0.1:9/login"), "interactive_plan"),
     (settings(plan_review_required=True, login_url="http://127.0.0.1:9/login"), "plan_review_required"),
     (settings(plan_review_required=True, end="prepare"), "plan_review_required"),
@@ -212,6 +214,18 @@ def test_history_resume_needs_a_restartable_boundary(opened, server, live):
         assert not info["resumable"]
 
 
+def test_history_list_does_not_read_authority_records(opened, server, live, monkeypatch):
+    def unexpected(_directory):
+        raise AssertionError("一覧で checkpoint を読んだ")
+
+    live.close()
+    server.bind_phase_owner(None)
+    server.api_scan_id = server.current_scan_id = ""
+    server.scan_in_progress = False
+    monkeypatch.setattr(phase_api, "stored_state", unexpected)
+    assert [(row["id"], row["resume_blocked"]) for row in server._list_scans()] == [("scan", "")]
+
+
 # ── 画面の純粋関数 ──────────────────────────────────────────
 
 
@@ -322,6 +336,167 @@ process.exit(0);
                                       "start_intent"} & set(result["started"])
     if declared:
         assert result["quickStarted"] is None  # 承認と上限が無ければ通常の開始に落ちない
+
+
+
+# ── 送信の安全: 見ていない状態へ送らない（偽の DOM と fetch、通信なし） ──
+
+_FAKE_PAGE = r"""
+const m = require('./templates/ui/phase-controls-module.js');
+function make(tag) {
+  const listeners = {}, children = [], attrs = {};
+  return { tagName: tag, children, attrs, textContent: '', hidden: false, value: '', checked: false, disabled: false,
+    get firstChild() { return children[0]; }, get lastChild() { return children[children.length - 1]; },
+    setAttribute(k, v) { attrs[k] = String(v); if (k === 'id') this.id = String(v); },
+    removeAttribute(k) { delete attrs[k]; },
+    append(...c) { children.push(...c); }, replaceChildren(...c) { children.splice(0, children.length, ...c); },
+    addEventListener(t, f) { (listeners[t] ||= []).push(f); },
+    click() { (listeners.click || []).forEach((f) => f({})); },
+    classList: { toggle() {} } };
+}
+const doc = { documentElement: { lang: 'ja' }, createElement: make, getElementById: () => null };
+const find = (n, id) => (n.id === id ? n : (n.children || []).map((c) => typeof c === 'object' && find(c, id)).find(Boolean));
+const tick = () => new Promise((r) => setTimeout(r, 20));
+const reply = (status, data) => ({ status, json: async () => data });
+"""
+
+
+def test_press_sends_only_what_was_on_screen():
+    result = node(_FAKE_PAGE + r"""
+const identity = { scan_id: 's', run_id: 'r', lineage_id: 'l', owner_epoch: 1 };
+const base = { identity, live: true, depth: 'quick', boundaries: {}, visits: {}, budget: {}, plan_revision: 0,
+  confirmation: null, phase: 'discover', phase_visit_id: 'v1', revision: 5 };
+const running = { ...base, status: 'running', commands: ['pause', 'finish_current_phase_then_boundary'] };
+const paused = { ...base, status: 'paused', commands: ['resume', 'continue_with_depth:full'] };
+const confirmation = { confirmation_id: 'c1', phase_visit_id: 'v1', from_phase: 'discover', to_phase: 'explore',
+  visit_number: 1, pages: 2, remaining_seconds: 60 };
+const waiting = { ...base, status: 'waiting_for_human', confirmation, commands: ['confirm_boundary', 'refuse_boundary'] };
+
+// latest は押した後の取り直しが返す状態（呼ぶたびに次へ）。サーバーは常に stale_revision で断る。
+async function press(shown, command, latest, scanId = 's') {
+  const posted = [];
+  let reads = 0;
+  global.fetch = async (url, init) => {
+    if (init?.method !== 'POST') return reply(200, { operator: latest[Math.min(reads++, latest.length - 1)] });
+    posted.push(JSON.parse(init.body));
+    return reply(409, { reason_code: 'stale_revision' });
+  };
+  const panel = m.createMonitorPanel(doc, () => scanId);
+  panel.show(shown);
+  find(panel.element, `phaseCmd-${command.replace(':', '-')}`).click();
+  await tick();
+  return posted.map((b) => [b.expected_revision, b.phase_visit_id || null]);
+}
+
+(async () => {
+  const moved = { ...running, revision: 9, phase: 'explore', phase_visit_id: 'v2' };
+  const repaused = { ...paused, revision: 9, phase_visit_id: 'v2' };
+  console.log(JSON.stringify({
+    finishMoved: await press(running, 'finish_current_phase_then_boundary', [moved]),
+    finishMovedOnRetry: await press(running, 'finish_current_phase_then_boundary', [running, moved]),
+    pause: await press(running, 'pause', [moved]),
+    resume: await press(paused, 'resume', [repaused]),
+    deeper: await press(paused, 'continue_with_depth:full', [repaused]),
+    approve: await press(waiting, 'confirm_boundary', [{ ...waiting, revision: 9 }]),
+    refuse: await press(waiting, 'refuse_boundary', [waiting]),
+    otherConfirmation: await press(waiting, 'confirm_boundary', [{ ...waiting, confirmation: { ...confirmation, confirmation_id: 'c2' } }]),
+    switched: await press(running, 'pause', [null], 'other'),
+  }));
+  process.exit(0);
+})();
+""")
+    assert result["finishMoved"] == []
+    assert result["finishMovedOnRetry"] == [[5, "v1"]]
+    assert result["pause"] == [[9, None]] * 5  # 送信を減らす操作は取り直して送り直す
+    assert result["resume"] == [[5, None]]
+    assert result["deeper"] == [[5, "v1"]]
+    assert result["approve"] == [[9, "v1"]] and result["refuse"] == [[5, "v1"]]
+    assert result["otherConfirmation"] == []
+    assert result["switched"] == []
+
+
+_START_PAGE = _FAKE_PAGE + r"""
+const capability = { depths: ['quick', 'full'], phases: ['prepare', 'discover', 'explore', 'validate', 'finalize'],
+  boundary_phases: [], start_phases: ['prepare'], confirm_phases: [], finite_checks: ['security_headers'] };
+function section(depth, payload) {
+  const sec = m.createStartSection({ document: doc, capability, getPayload: () => payload, onChange() {}, onAccepted() {} });
+  find(sec.element, 'cfgExecDepth').value = depth;
+  for (const key of ['target_requests', 'active_seconds', 'work_steps', 'concurrency']) {
+    find(sec.element, `cfgExecMax-${key}`).value = depth === 'full' ? '' : '3';
+  }
+  return sec;
+}
+global.VulixConfirmRisk = { checkScan: (config, ok) => { ok(config); return true; } };
+"""
+
+
+def test_resend_after_lost_response_is_byte_identical():
+    result = node(_START_PAGE + r"""
+(async () => {
+  const bodies = [];
+  let revision = 5;
+  global.fetch = async (url, init) => {
+    if (url.endsWith('/execution')) {
+      return reply(200, { operator: { resumable: true, budget: {}, source: { scan_id: 'old', run_id: 'r', revision, phase_visit_id: 'v' } } });
+    }
+    bodies.push(init.body);
+    revision += 2; // サーバーは受け付けて状態を進めたが、応答は失われた
+    throw new Error('lost');
+  };
+  const sec = section('full', { url: 'http://127.0.0.1/', resume_scan_id: 'old', llm: 'none' });
+  await sec.submit(); await tick();
+  await sec.submit(); await tick();
+  console.log(JSON.stringify(bodies));
+  process.exit(0);
+})();
+""")
+    assert len(result) == 2 and result[0] == result[1]
+    assert json.loads(result[0])["start_intent"]["source"]["revision"] == 5
+
+
+def test_changing_settings_drops_the_read_approval():
+    result = node(_START_PAGE + r"""
+(async () => {
+  global.fetch = async () => reply(200, { read_targets: ['http://127.0.0.1/'], read_approval: 'token' });
+  const sec = section('quick', { url: 'http://127.0.0.1/', checks: ['security_headers'], llm: 'none' });
+  const limit = find(sec.element, 'cfgExecMax-work_steps');
+  const agree = find(sec.element, 'cfgExecApprove');
+  find(sec.element, 'cfgExecPreview').click(); await tick();
+  agree.checked = true; sec.refresh();
+  const approved = sec.blocked();
+  limit.value = '4'; sec.refresh();
+  limit.value = '3'; sec.refresh(); // 戻しても、前の承認は使えない
+  console.log(JSON.stringify([approved, sec.blocked(), agree.checked]));
+  process.exit(0);
+})();
+""")
+    assert result == [False, True, False]
+
+
+def test_confirmation_is_announced_without_the_countdown():
+    result = node(_FAKE_PAGE + r"""
+const panel = m.createMonitorPanel(doc, () => 's');
+const announce = find(panel.element, 'phaseConfirmAnnounce');
+const view = (confirmation) => ({ identity: { scan_id: 's', run_id: 'r' }, live: true, depth: 'full', status: 'waiting_for_human',
+  boundaries: {}, visits: {}, budget: {}, commands: [], confirmation });
+const confirmation = { from_phase: 'discover', to_phase: 'explore', visit_number: 1, pages: 2, remaining_seconds: 60 };
+const read = () => announce.textContent;
+panel.show(view(confirmation));
+const first = read();
+panel.show(view({ ...confirmation, remaining_seconds: 59 }));
+const second = read();
+panel.show(view(null));
+// 残り秒数の要素は、どの live region の中にもない。
+const live = (node, inside) => {
+  const now = inside || Boolean(node.attrs?.['aria-live']);
+  if (node.id === 'phaseRemaining') return now;
+  return (node.children || []).some((child) => typeof child === 'object' && live(child, now));
+};
+console.log(JSON.stringify({ politeness: announce.attrs['aria-live'], first, second, cleared: read(), counted: live(panel.element, false) }));
+""")
+    assert result["politeness"] == "polite" and "確認が必要です" in result["first"]
+    assert result["first"] == result["second"] and "60" not in result["first"]
+    assert result["cleared"] == "" and not result["counted"]
 
 
 def test_screen_code_keeps_ids_out_of_storage_and_markup():

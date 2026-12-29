@@ -235,9 +235,11 @@ def test_adaptive_stop_here_leaves_reads_unsent_and_survives_reload(serve, brows
     page.goto(f"{serve.base}/app#/history")
     button = page.locator(f"[data-scan-resume='{scan_id}']")
     button.wait_for()
-    assert button.is_enabled() is resumable
-    if resumable:
-        button.click()
+    assert button.is_enabled()  # 一覧は記録を読まない。続けられるかは押した先で分かる。
+    button.click()
+    if not resumable:
+        expect(page.locator("body")).to_contain_text("続きから始められる区切りがありません")
+    else:
         page.locator("[data-confirm-action='confirm']").click()  # 再開内容の確認
         expect(page.locator(".setup-resume-banner")).to_contain_text(scan_id)
         time.sleep(1)

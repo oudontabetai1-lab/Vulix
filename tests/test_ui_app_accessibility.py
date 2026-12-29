@@ -666,3 +666,55 @@ def test_app_state_gate_status_and_reasons_accessible(a11y_harness: UIHarness):
             a11y_harness.assert_no_errors(page)
         finally:
             page.close()
+
+
+def test_phase_control_fields_are_labeled_and_keyboard_operable(a11y_harness: UIHarness):
+    """実行の深さと操作の欄は開始の入口が閉じている間は出ないので、module を直接置いて確かめる。"""
+    require_browser()
+    page = a11y_harness.new_page(**STANDARD_VIEWPORTS[1440])
+
+    try:
+        page.route("**/api/v1/scan/check", lambda route: route.fulfill(
+            json={"read_targets": ["http://127.0.0.1/"], "read_approval": "token"}))
+        page.goto(f"{a11y_harness.server_url}/app#/setup")
+        page.wait_for_function("window.VulixPhaseControls")
+        page.evaluate("""() => {
+            const api = window.VulixPhaseControls;
+            const start = api.createStartSection({ document, onChange() {}, onAccepted() {},
+                capability: { depths: ['quick', 'full'], phases: ['prepare', 'discover', 'explore', 'validate', 'finalize'],
+                    boundary_phases: ['discover'], start_phases: ['prepare'], confirm_phases: ['discover'],
+                    finite_checks: ['security_headers'] },
+                getPayload: () => ({ url: 'http://127.0.0.1/', checks: ['security_headers'], llm: 'none' }) });
+            start.element.addEventListener('change', start.refresh);
+            const panel = api.createMonitorPanel(document, () => 's');
+            document.body.prepend(start.element, panel.element);
+            panel.show({ identity: { scan_id: 's', run_id: 'r' }, live: true, depth: 'full', status: 'waiting_for_human',
+                boundaries: {}, visits: {}, budget: {},
+                commands: ['pause', 'resume', 'stop_at_safe_boundary', 'finish_current_phase_then_boundary', 'cancel',
+                    'continue_with_depth:full'],
+                confirmation: { from_phase: 'discover', to_phase: 'explore', visit_number: 1, pages: 1, remaining_seconds: 60 } });
+        }""")
+        page.locator("#cfgExecDepth").select_option("quick")
+        for key in ("target_requests", "active_seconds", "work_steps", "concurrency"):
+            page.locator(f"#cfgExecMax-{key}").fill("3")
+        # キーボードだけで読み取り先を出して承認する。
+        page.locator("#cfgExecPreview").press("Enter")
+        page.locator("#cfgExecApprove").wait_for()
+        page.locator("#cfgExecApprove").press("Space")
+        assert page.locator("#cfgExecApprove").is_checked()
+
+        assert _audit_form_controls(page, "phase-controls") == []
+        expected = page.evaluate("""() => [...document.querySelectorAll(
+            ':is(#setupExecution, #phaseControlsPanel) :is(select, input, button)')]
+            .filter((node) => node.getClientRects().length).map((node) => [node.id, node.tabIndex,
+                (node.closest('label')?.textContent || node.textContent).trim()])""")
+        assert {"cfgExecDepth", "cfgExecApprove", "phaseCmd-confirm_boundary", "phaseCmd-cancel"} <= {i for i, _, _ in expected}
+        assert all(identifier and tab >= 0 and name for identifier, tab, name in expected)
+        page.locator("#cfgExecDepth").focus()
+        visited = set()
+        for _ in range(len(expected) + 5):
+            visited.add(page.evaluate("document.activeElement.id"))
+            page.keyboard.press("Tab")
+        assert {identifier for identifier, _, _ in expected} <= visited
+    finally:
+        page.close()

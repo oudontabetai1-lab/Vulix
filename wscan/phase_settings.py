@@ -102,7 +102,7 @@ def _unhonored_confirm(config: Mapping, spec: pc.ExecutionSpec) -> str:
     plan_key = ("plan_review_required" if spec.plan_review_required
                 else "interactive_plan" if config.get("interactive_plan") else "")
     if plan_key and (not reaches_explore or str(config.get("login_url") or "").strip()
-                     or (config.get("interactive_plan") and config.get("use_planner") is False)):
+                     or (config.get("interactive_plan") and not config.get("use_planner", True))):
         return plan_key
     return ""
 

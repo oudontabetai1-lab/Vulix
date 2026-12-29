@@ -37,6 +37,7 @@
     command_id_conflict: ['同じ ID で別の内容が送られました', 'Command ID reused with a different body'],
     command_capacity_exhausted: ['操作の回数の上限に達しました', 'Command limit reached'],
     invalid_transition: ['今の状態では使えない操作です', 'Not allowed in the current state'],
+    phase_changed: ['フェーズが変わったので送っていません。今のフェーズを確かめて押し直してください', 'The phase changed, so nothing was sent. Check the current phase and press again'],
     invalid_command: ['操作の形式が不正です', 'Invalid command'],
     invalid_start_intent: ['開始の指定が不正です', 'Invalid start settings'],
     confirm_boundary_unsupported: ['この確認は待てないため開始できません', 'The scan cannot wait for this confirmation'],
@@ -175,6 +176,7 @@
 .phase-box [aria-current=step]{font-weight:700;color:var(--accent)}
 .phase-confirm{border:2px solid var(--accent);border-radius:8px;padding:8px 10px;margin:6px 0}
 .phase-monitor{margin:6px 10px;max-height:45vh;overflow:auto;flex-shrink:0}
+.phase-sr{position:absolute;width:1px;height:1px;margin:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 `;
 
   // ─── Setup: 深さ・フェーズ・上限・読み取り先の承認 ──────────────────
@@ -182,7 +184,7 @@
     const en = english(doc);
     const say = (ja, e) => (en ? e : ja);
     let approval = null; // { key, token }
-    let pending = null; // 応答不明の開始要求 { key, id }
+    let pending = null; // 応答不明の開始要求 { key, body }
     let busy = false;
     let shown = ''; // 欄の状態が変わらない再描画で、サーバーの拒否理由を消さない。
 
@@ -306,13 +308,9 @@
       refresh();
     }
 
-    async function send(config_, key, loaded, token) {
-      // 応答が分からなかった同じ内容は同じ ID で送り直し、二重に始めない。
-      const id = pending && pending.key === key ? pending.id : newId();
-      pending = { key, id };
-      const intent = { command_id: id, kind: loaded.source ? 'checkpoint_resume' : 'start', config: config_, execution: config_.execution,
-        ...(loaded.source ? { source: loaded.source } : {}) };
-      const res = await request('/api/v1/scan', { config: config_, command_id: id, start_intent: intent, ...(token ? { read_approval: token } : {}) });
+    async function send(key, body) {
+      pending = { key, body };
+      const res = await request('/api/v1/scan', body);
       busy = false;
       if (res.status === 200 && res.data.scan_id) {
         pending = approval = null;
@@ -326,7 +324,7 @@
       pending = null;
       const code = res.data.reason_code || '';
       if (code === 'read_approval_required' && res.data.read_approval) {
-        const { confirm: _confirmed, ...original } = config_;
+        const { confirm: _confirmed, ...original } = body.config;
         offer(original, res.data.read_targets || [], res.data.read_approval);
       }
       setText(status, say('開始できません: ', 'Start rejected: ') + [label(code, en), ...(res.data.reasons || []), res.data.error].filter(Boolean).join(' / '));
@@ -337,6 +335,8 @@
       if (busy) return;
       busy = true;
       onChange();
+      // 応答が分からなかった同じ内容は、前の本文のまま送る（再開元も取り直さない。二重に始めない）。
+      if (pending && pending.key === JSON.stringify(config()) && !reason()) return send(pending.key, pending.body);
       const loaded = await loadSource();
       const blocked = loaded.error || reason();
       if (blocked) {
@@ -348,7 +348,13 @@
       const key = JSON.stringify(current);
       const token = depth.value === 'full' ? null : approval.token;
       const cancelled = () => { busy = false; onChange(); };
-      if (!global.VulixConfirmRisk.checkScan(current, (confirmed) => send(confirmed, key, loaded, token), cancelled)) cancelled();
+      const start = (confirmed) => {
+        const id = newId();
+        const intent = { command_id: id, kind: loaded.source ? 'checkpoint_resume' : 'start', config: confirmed, execution: confirmed.execution,
+          ...(loaded.source ? { source: loaded.source } : {}) };
+        return send(key, { config: confirmed, command_id: id, start_intent: intent, ...(token ? { read_approval: token } : {}) });
+      };
+      if (!global.VulixConfirmRisk.checkScan(current, start, cancelled)) cancelled();
     }
 
     refresh();
@@ -368,6 +374,8 @@
     const budget = el(doc, 'ul', { id: 'phaseBudget' });
     const question = el(doc, 'p', { id: 'phaseConfirmText' });
     const remaining = el(doc, 'p', { id: 'phaseRemaining' });
+    // 隠れた欄の中の live region は読まれないので、常に置く要素で確認の出現を知らせる（残り秒数は入れない）。
+    const announce = el(doc, 'p', { id: 'phaseConfirmAnnounce', class: 'phase-sr', 'aria-live': 'polite' });
     const button = (kind, id) => el(doc, 'button', { type: 'button', id: id || `phaseCmd-${kind.replace(':', '-')}`, text: label(kind, en), onclick: () => press(kind) });
     const confirmBox = el(doc, 'div', { class: 'phase-confirm', id: 'phaseConfirm', role: 'group', 'aria-labelledby': 'phaseConfirmText' },
       question, remaining, el(doc, 'div', { class: 'phase-row' }, button('confirm_boundary'), button('refuse_boundary')));
@@ -375,7 +383,7 @@
     const buttons = Object.fromEntries(kinds.map((kind) => [kind, button(kind)]));
     const log = el(doc, 'ul', { id: 'phaseCommandLog', 'aria-live': 'polite' });
     const element = el(doc, 'section', { class: 'phase-box phase-monitor', id: 'phaseControlsPanel', 'aria-label': say('実行の進捗と操作', 'Execution progress and controls') },
-      el(doc, 'style', { text: STYLE }), status, phases, budget, confirmBox, el(doc, 'div', { class: 'phase-row' }, ...Object.values(buttons)), log);
+      el(doc, 'style', { text: STYLE }), status, phases, budget, announce, confirmBox, el(doc, 'div', { class: 'phase-row' }, ...Object.values(buttons)), log);
     element.hidden = true;
 
     function toggleLegacy(authority) {
@@ -408,6 +416,7 @@
       lines.forEach((text, index) => setText(budget.children[index], text));
       const c = view.confirmation;
       confirmBox.hidden = !c;
+      if (!c) setText(announce, '');
       if (c) {
         const where = c.from_phase === c.to_phase
           ? say('攻撃を送る前の計画の確認', 'Plan confirmation before sending attacks')
@@ -415,6 +424,7 @@
         const again = c.visit_number > 1 && c.from_phase === 'discover'
           ? say('ログイン後に見つかったページがあるため、もう一度確認します。', 'Pages were found after login, so please confirm again. ') : '';
         setText(question, `${again}${where}（${say(`${c.visit_number} 回目、対象 ${c.pages ?? '不明'} ページ`, `visit ${c.visit_number}, ${c.pages ?? 'unknown'} pages`)}）`);
+        setText(announce, say('確認が必要です: ', 'Confirmation needed: ') + question.textContent);
         setText(remaining, say(`期限まで ${c.remaining_seconds} 秒`, `${c.remaining_seconds}s left`));
       }
       for (const kind of kinds) buttons[kind].hidden = !view.commands.includes(kind);
@@ -461,6 +471,8 @@
     async function press(name) {
       const shown = view;
       if (!shown || sent.some((item) => item.name === name && item.state === 'sending')) return;
+      // 検査を切り替えた直後は、表示がまだ前の検査のもの。送らずに表示を入れ替える。
+      if (shown.identity.scan_id !== getScanId()) { await poll(); return; }
       const boundary = name === 'confirm_boundary' || name === 'refuse_boundary';
       if (boundary && !shown.confirmation) return;
       if (name === 'cancel' && !global.confirm(say('この検査を取り消しますか？ 取り消した検査は再開できない場合があります。', 'Cancel this scan? A canceled scan may not be resumable.'))) return;
@@ -470,12 +482,17 @@
       sent = [...sent.slice(-4), item];
       log.replaceChildren(...sent.map((entry) => entry.entry));
       renderLog();
+      // 取り直すのは送信を減らす操作と確認の回答だけ。再開と深く続けるは見えていた値で送り、古ければサーバーが断る。
+      const refetch = boundary || FAIL_SAFE.includes(name);
       for (let attempt = 0; attempt < (FAIL_SAFE.includes(name) ? 5 : 1); attempt += 1) {
-        // 押した時点の状態を取り直す。取れなければ表示中の値で送り、サーバーの判断に任せる。
-        const latest = await fetchView(item.scanId) || shown;
-        // 見ていた確認と違うもの・別の実行には送らない。
-        if (latest.identity.run_id !== shown.identity.run_id || (boundary && latest.confirmation?.confirmation_id !== shown.confirmation.confirmation_id)) {
-          Object.assign(item, { state: 'rejected', reason: 'stale_revision' });
+        // 取れなければ表示中の値で送り、サーバーの判断に任せる。
+        const latest = (refetch && await fetchView(item.scanId)) || shown;
+        // 見ていた確認・フェーズと違うもの、別の実行には送らない。
+        let stale = '';
+        if (latest.identity.run_id !== shown.identity.run_id || (boundary && latest.confirmation?.confirmation_id !== shown.confirmation.confirmation_id)) stale = 'stale_revision';
+        else if (name === 'finish_current_phase_then_boundary' && latest.phase_visit_id !== shown.phase_visit_id) stale = 'phase_changed';
+        if (stale) {
+          Object.assign(item, { state: 'rejected', reason: stale });
           renderLog();
           break;
         }
