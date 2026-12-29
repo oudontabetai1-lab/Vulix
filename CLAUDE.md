@@ -166,10 +166,17 @@ Finalize の訪問として `PhaseRunOwner` に記録する（Plan と Attack �
 確かめたのは試した経路に限る。先読み (Speculation Rules) の要求は CDP Fetch に出ないので、権限付きの起動は
 先読みオフを書いた一時 profile で full の Chromium (`channel="chromium"`) を使い、読まれた値を
 `chrome://prefs-internals` で確かめる。起動できない・読まれていないときは何も送らずに断り、headless shell や
-通常の起動へ戻さない（`playwright install chromium` の full 版が要る）。full 版は、資格情報の無い対象の
-Basic 認証の 401 を応答にせず遷移の失敗にする（headless shell と違う。状態は `incomplete`）。画面内の
-`fetch`・iframe はこの 401 で返らず、同時実行の上限があると枠が context を閉じるまで戻らず後続が進まない
-（公開前に直す。判定口には応答の通知が何も届かない）。HTML 文書の本文で規則らしい tag を
+通常の起動へ戻さない（`playwright install chromium` の full 版が要る）。full 版は自分でも外部へ要求を出し
+（フォームの署名を含む）、その要求は判定口を通らない。このため権限付きの起動は必ず手元の中継
+（`proxy_relay.py`。proxy の指定が無ければ直接つなぐ SOCKS5、あれば上流への中継）を通し、判定の事実が
+全部そろった宛先の host:port だけを通す。一覧は `fact_provider` の答えから作り、別の一覧を持たない。
+承認した host:port への browser 自身の要求は通る。browser の名前解決は `--host-resolver-rules` で止め、
+`--disable-features` は渡さない（Playwright の既定の無効化一覧を上書きするため）。HTTP(S) 以外の proxy
+を指定した権限付きの検査は開始前に断る。**full の Chromium を起動する試験は loopback 以外を遮断して回す。**
+full 版は headless shell と違い、次の 2 つを応答にせず遷移の失敗にする（状態は `incomplete`。公開前に直す）:
+資格情報の無い対象の Basic 認証の 401、本文が空の 4xx / 5xx。認証の 401 では画面内の `fetch`・iframe も
+返らず、同時実行の上限があると枠が context を閉じるまで戻らず後続が進まない（判定口には応答の通知が
+何も届かない）。HTML 文書の本文で規則らしい tag を
 含む文書と判定できない文書を表示しない扱いと、`_HARDEN_SCRIPT` の除去も残す。本文は書き換えない
 （通常 script 内の文字列・CSP hash・元本文の証拠を保つため）。権限付きの起動は site isolation を切り
 （別 process の iframe の遷移が送られないため）、`--site-per-process` は開始前に断る。
@@ -193,6 +200,7 @@ Finalize を通って `partial` / `stopped_at_safe_boundary` で終わる。brow
 |---|---|
 | `payload_catalog.py` | 検査値カタログの純粋な検証・出どころ参照・版付き編集・履歴保存（上限 20 件 / 8 MB）・検索・transfer（送信・検査適用なし） |
 | `engine.py` | 4フェーズの中枢。設定・スコープ・スキャナ実行を統括。SPA の JSON body は harvest→`json_injection_points`→`_run_json_injection_checks`（`_JSON_INJECTION_CHECKS`＝sqli/os/nosql/xss）で検査。nosql は値を `{"$ne":…}` 等の演算子 object へ置換、xss は HTML 応答への生反射のみ（`json_body_detect.py` の純粋関数が判定） |
+| `proxy_relay.py` | ブラウザの前に置く手元の中継。認証付き proxy の資格情報をブラウザに渡さない。権限付きの検査では承認した宛先だけを通す（`approved`、proxy 無しは `SocksGate`） |
 | `browser.py` | Playwright 操作。`NetworkCapture` が全 HTTP を捕捉（`request_logger` へ送る） |
 | `monitor.py` | FastAPI+WebSocket ダッシュボード（`MonitorServer`）。**`None` でも動く**（`--no-monitor`/バッチ） |
 | `phase_contract.py` / `phase_runtime.py` | 5フェーズの型・遷移 reducer と単一 checkpoint owner。通常検査の記録専用訪問、commit 後の読取り投影、writer lease の解放を管理。authority は既定のまま維持し、記録専用を送信証拠へ昇格させない |
@@ -504,7 +512,7 @@ retry/失敗種別/エンドポイント処理を変えるときは同種の全 
 - SPA 由来 JSON body の実スキャンは**通常層（確実性）**で、既存の決定論判定（SQLi/OS/NoSQL/XSS）を再利用する。送信成功・認証の**肯定的証拠**があるときだけ checkpoint を完了にする：`_run_json_injection_checks` は template 不在（送信不能）・再認証失敗・実 POST 失効（`_api_auth_failed`）・transport 失敗（`_json_probe_failed`）のいずれかなら mark せず resume に残す。verify も同様で、失効/transport 失敗時は scanner が `None` を返し、`_verify_one`（scanner verify・汎用フォールバックの json 再送の両方）が terminal な `assumed`（penalize しない）へ倒す（401/空応答を脆弱性応答と誤評価しない）。
 - **checkpoint キーは `checkpoint.unit_key` で一元生成し、resume 安定性のため明白な揮発値だけを除く**（`template_id` を**含めない**）：json 用 `template_id` は harvest の値敏感 identity と 1:1 で、URL クエリ/body の nonce 等で run 跨ぎに変わるため、永続キーに入れると完了済み状態変更 POST の再送・検証不能 finding を招く。`template_id` は **template dict と finding-dedup（run 内の operation 識別）専用のランタイム識別子**として使う（決定論生成だが永続キー非採用）。`InjectionPoint.stable_key_parts` は生 URL を渡し、全 location の URL は `unit_key` が `url_normalize.normalize_url_for_key` で正規化する。名前だけで意味値を消さず、未知キーと実攻撃 URL は保持する。json body の値抜き構造シグネチャは安定 identity 候補だが、JSON-RPC method のような値内 operation を区別できないため未導入。
 
-- **Playwright に proxy の資格情報を渡さない**: Playwright はそれを送り先を限らない HTTP 認証にも使い、対象の 401 へ送る（`context.request` も同じ）。認証付き proxy でブラウザを起動する経路は `wscan/proxy_relay.py`（`start_proxy_relay` / `browser_proxy`）の URL を `_playwright_proxy_options` へ渡す（例外はページを開かない `preflight.py` の起動確認だけ）。httpx は proxy 認証を proxy にだけ送るので実 URL のままでよい。Agent（browser-use）は認証要求の source を見て答える別実装。追加ヘッダ用の `Fetch.enable` は中継があるとき proxy の認証要求に自分で答える（対象の 401 は `Default`）。回帰は `tests/test_proxy_relay.py`。
+- **Playwright に proxy の資格情報を渡さない**: Playwright はそれを送り先を限らない HTTP 認証にも使い、対象の 401 へ送る（`context.request` も同じ）。認証付き proxy でブラウザを起動する経路は `wscan/proxy_relay.py`（`start_proxy_relay` / `browser_proxy`）の URL を `_playwright_proxy_options` へ渡す（例外はページを開かない `preflight.py` の起動確認だけ）。httpx は proxy 認証を proxy にだけ送るので実 URL のままでよい。Agent（browser-use）は認証要求の source を見て答える別実装。追加ヘッダ用の `Fetch.enable` は認証する中継があるとき proxy の認証要求に自分で答える（対象の 401 は `Default`）。回帰は `tests/test_proxy_relay.py`。
 - **設定済み資格情報の値ベース redaction（checkpoint / evidence）**: finding の証跡フィールドの文字列葉と、URL の userinfo・query・fragment だけを dict 上で伏せる（`url_scope.redact_finding_dict` / `redact_url_fields`）。永続キーは `url_normalize.key_url`（正規化＋URL redaction、path 不変）経由で生成し保存側・照合側を一致させる。直列化後の全文置換はしない（識別子や JSON リテラルを壊す）。Agent のライブイベントと実行中にセッションとして採用した認証トークンと、利用者指定・Hybrid の Phase 1 から引き継いだ名前・セッションに当たる Cookie 値を登録し、終了（例外を含む）時に解除する（serve は同時 1 スキャン）。**限界**: 値ベースなので `admin` 等の一般語が値だと無関係な箇所（`?role=admin`、`evidence_details` の語）も過剰に伏せ、該当 finding の resume 再検証が `assumed` に倒れうる／LLM が生成した payload に設定値が混ざる場合（`attempt_ledger`・`candidate_snapshots`）は checkpoint の書き出しで伏せ、伏せた候補を持つ単位は完了にしない（再開で作り直す）／4 文字未満の値は対象外／Hybrid の引き継ぎやログイン中に対象サイトが付けた Cookie も、その名前がセッション名として採用されると値が伏せられることがある。Agent の storage／Cookie は名前・値の形（Cookie は HttpOnly も）で選ぶ（条件は `agent_page_bridge.session_cookie_secrets` / `extract_session_secret_values`、件数上限は置かない）。**対象ページから取った値は `url_scope` へ登録せず `output_masks` と harness だけへ入れる**（登録口は `AgentBrowserScanner._register_session_secrets`。`url_scope` は合計に上限があり、超えると監査ログの本文が全て `[REDACTED]` になる）。`url_scope` だけで伏せる出口を足すときは `output_masks.mask` も通す。文字列は切る前に伏せる。Hybrid の Phase 2 と検査の道具が渡された Cookie・Bearer は `url_scope` に登録する（長い値では本文が伏せられる制限が残る）。
 - **設定 URL の秘密（console と成果物）は `wscan/output_masks.py` に集約**: 実行範囲（`scope`）の間だけ console と書き出しを伏せ、範囲を抜けるときに出力ディレクトリの今回分を掃く（漏れ止め。前からファイルがあるディレクトリでは `_ARTIFACT` の名前だけなので、出力名を足したらここにも足す）。実行中に書くファイルは、書く時点で `mask` を当てる。**伏せた値は元へ戻さない**: 永続キーは `key_url` → `mask_key`（userinfo と秘密らしい名前の一意な値は安定した印、それ以外は実行ごとの印）、要求を送る URL は `real_url`（設定と今回の巡回から 1 つに決まるときだけ）。読み戻した値を送る経路を足すときは `is_unresolved` で止める。対象や設定に由来する文字列を切って出すときは `clip`（先頭・末尾）か `window`（中ほど）を使う（切った後では規則が当たらず、秘密が残る）。実行の途中で決まる URL（LLM 接続の実効 URL）は `add_urls` で足す。通し確認は `tests/test_secret_artifacts_e2e.py`（`WSCAN_E2E=1`）。
 - **ターゲット URL は `url.strip()` で保持**（末尾 `/` を勝手に除去しない）。スコープ照合は

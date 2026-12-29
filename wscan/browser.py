@@ -35,7 +35,7 @@ from .form_validation import (
     should_retry_with_validation_bypass,
 )
 from .header_scope import headers_allowed_for_url
-from .proxy_relay import start_proxy_relay
+from .proxy_relay import SocksGate, start_proxy_relay
 from .tls_config import TLSConfig
 from .token_lifecycle import is_token_field_name
 from .url_normalize import normalize_proxy_server, split_proxy_credentials
@@ -400,7 +400,7 @@ def _header_fetch_enable_params(relay) -> dict:
     受けないと、傍受している要求への proxy の認証要求に誰も答えず 407 になる。
     """
     params: dict = {"patterns": [{"urlPattern": "*"}]}
-    if relay is not None:
+    if relay is not None and relay.authenticates:
         params["handleAuthRequests"] = True
     return params
 
@@ -1105,7 +1105,13 @@ class BrowserManager:
             and (self.extra_headers or self.expect_late_headers)
         )
         block_service_workers = scoped_headers_possible
-        launch_args = ["--disable-web-security", "--disable-features=IsolateOrigins",
+        authority = getattr(self, "require_prefetch_off", False)
+        # 権限付きでは --disable-features を渡さない。渡すと Playwright の既定の無効化一覧が丸ごと
+        # 上書きされ、browser 自身の通信をする機能が有効に戻る (site isolation は別の引数で切る)。
+        # 名前解決は中継の側で行い、browser には loopback の中継以外を解決させない。
+        launch_args = ["--disable-web-security",
+                       "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1" if authority
+                       else "--disable-features=IsolateOrigins",
                        *getattr(self, "extra_launch_args", ())]
         if scoped_headers_possible and self.popup_header_intercept:
             # Playwright の CDPSession.send() は flatten された子 session_id を
@@ -1128,9 +1134,17 @@ class BrowserManager:
         self._proxy_relay = await start_proxy_relay(
             self.proxy, ca_cert=getattr(getattr(self, "tls_config", None), "ca_cert", ""),
             on_error=getattr(self, "on_proxy_error", None), allow_unauthenticated=True)
-        if self.proxy:
+        if authority:
+            # browser 自身の通信は判定口を通らないので、中継で承認した宛先だけに限る。
+            if self._proxy_relay is None:
+                if self.proxy:
+                    raise phase_gate.PhaseUnsupported(["authority_proxy_unsupported"])
+                self._proxy_relay = SocksGate()
+                await self._proxy_relay.start()
+            self._proxy_relay.approved = set()  # 判定口が張られるまでは何も通さない。
+        if self._browser_proxy:
             launch_kwargs["proxy"] = _playwright_proxy_options(self._browser_proxy)
-        if getattr(self, "require_prefetch_off", False):
+        if authority:
             self._browser = await self._launch_prefetch_off(launch_kwargs)
         else:
             self._browser = await self._playwright.chromium.launch(**launch_kwargs)

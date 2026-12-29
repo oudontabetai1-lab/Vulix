@@ -11,6 +11,7 @@ import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import socket
 import tempfile
 import threading
 import time
@@ -261,6 +262,31 @@ def test_same_engine_continues_quick_adaptive_and_full_without_replaying_reads(t
 
 
 pytestmark = pytest.mark.skipif(os.environ.get("WSCAN_E2E") != "1", reason="owned loopback Chromium opt-in")
+
+_NO_EXTERNAL = "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost, EXCLUDE *.localhost"
+
+
+@pytest.fixture(autouse=True)
+def full_browser_never_reaches_outside(monkeypatch):
+    """製品の規則を持たない full の起動 (対照など) にも、loopback 以外の名前解決を止める引数を足す。"""
+    from playwright.async_api import BrowserType
+
+    for name in ("launch", "launch_persistent_context"):
+        async def blocked(self, *args, _original=getattr(BrowserType, name), **kwargs):
+            given = kwargs.get("args") or []
+            if kwargs.get("channel") == "chromium" and not any(a.startswith("--host-resolver-rules") for a in given):
+                kwargs["args"] = [*given, _NO_EXTERNAL]  # 後勝ちなので、製品の規則があるときは足さない。
+            return await _original(self, *args, **kwargs)
+
+        monkeypatch.setattr(BrowserType, name, blocked)
+
+
+class _Everything:
+    """判定口を張らずに権限付きの起動だけを試すときの、中継の許可一覧 (宛先は loopback の模擬だけ)。"""
+
+    def __contains__(self, place):
+        return True
+
 
 _PAGE = b"""<!doctype html><title>t</title><img src="/img.png"><iframe src="/frame"></iframe>
 <a href="/next?q=1">next</a><a href="/redirect">r</a>
@@ -518,6 +544,14 @@ def test_stop_boundary_after_discover_skips_attack(target, tmp_path):
 @pytest.mark.parametrize("mode", ["cdp", "route"])
 def test_header_injection_paths_stay_gated(target, tmp_path, monkeypatch, mode):
     """ヘッダ付与の傍受（CDP、使えないときは route.fetch）でも数え漏れが無い。"""
+    navigate = BrowserManager.navigate
+
+    async def drained_navigation(self, url, **kwargs):
+        # 件数を比べる試験では、前画面の未完了 fetch を次の遷移で取り消さない。
+        # 送信開始後の取消も使用数には残るので、受信件数との固定差では二重計上を判定できない。
+        return await navigate(self, url, **{**kwargs, "wait_until": "networkidle"})
+
+    monkeypatch.setattr(BrowserManager, "navigate", drained_navigation)
     if mode == "route":
         async def no_cdp(*args):
             raise RuntimeError("fixture: CDP unavailable")
@@ -2175,6 +2209,13 @@ def test_proxy_and_header_settings_hold_under_the_prefetch_off_launch(tmp_path, 
         init(self, *args, **kwargs)
         self.require_prefetch_off = True
 
+    start = BrowserManager.init
+
+    async def admit_all(self):
+        await start(self)
+        self._proxy_relay.approved = _Everything()
+
+    monkeypatch.setattr(BrowserManager, "init", admit_all)
     async def record(self, *args, **kwargs):
         used.append("proxy" in kwargs)
         return await launch(self, *args, **kwargs)
@@ -2215,6 +2256,7 @@ def test_prefetch_off_launch_keeps_proxy_credentials_away_from_targets(profiles)
             manager = BrowserManager(headless=True, timeout=10, proxy=lab.proxy, target_url=http)
             manager.require_prefetch_off = True
             await manager.init()
+            manager._proxy_relay.approved = _Everything()
             try:
                 assert relay.PASSWORD not in manager._browser_proxy
                 worker = await manager.create_worker()
@@ -2275,6 +2317,8 @@ def test_context_settings_apply_in_both_launches(prefetch_off):
         manager.require_prefetch_off = prefetch_off
         try:
             await manager.init()
+            if prefetch_off:
+                manager._proxy_relay.approved = _Everything()
             await manager.page.goto(url)
             viewport = await manager.page.evaluate("[innerWidth, innerHeight]")
             worker = await manager.create_worker()
@@ -2355,3 +2399,110 @@ def test_a_target_401_challenge_leaves_the_scan_incomplete(target, tmp_path, mon
     _, engine, _ = run_scan(target, tmp_path, checks=["security_headers"], engine_kwargs={"depth": 2})
     assert "/private" in target.hits
     assert engine._terminal_status() == "incomplete" and "phase_navigation_failed" in engine.wave_errors
+
+
+def _listen(host, handle):
+    """``handle(path)`` の (status, headers, body) を返す loopback の受信側。(server, hits)。"""
+    hits: list[str] = []
+
+    class Server(ThreadingHTTPServer):
+        address_family = socket.AF_INET6 if host == "::1" else socket.AF_INET
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            status, headers, body = handle(self.path)
+            self.send_response(status)
+            for name, value in headers:
+                self.send_header(name, value)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = Server((host, 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, hits
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "[::1]", "localhost", "LocalHost", "localhost.",
+                                  "app.localhost", "テスト.localhost"])
+def test_every_destination_the_gate_allows_is_reached(tmp_path, host):
+    """対象の書き方、access_urls への redirect、別 host の受動資産。判定口が許す宛先は中継も通す。"""
+    html_type = [("Content-Type", "text/html; charset=utf-8")]
+    assets, asset_hits = _listen("127.0.0.1", lambda path: (200, [("Content-Type", "image/png")], b""))
+    visit, visit_hits = _listen("127.0.0.1", lambda path: (200, html_type, b"<p>visited</p>"))
+    access = f"http://localhost:{visit.server_port}/"
+    # iframe にして、エンジンのリンク抽出ではなく browser の要求だけで確かめる。
+    page = f"<img src='http://cdn.localhost:{assets.server_port}/i.png'><iframe src='/go'></iframe>".encode()
+    target, target_hits = _listen("::1" if host == "[::1]" else "127.0.0.1", lambda path: (
+        (302, [("Location", access + "final")], b"") if path == "/go" else (200, html_type, page)))
+    url = f"http://{host}:{target.server_port}/"
+    owner = start_owner(tmp_path, url, ["security_headers"])
+    engine = make_engine(url, tmp_path / "scan", owner, ["security_headers"], depth=2, access_urls=[access])
+    try:
+        asyncio.run(engine.run())
+    finally:
+        for server in (target, assets, visit):
+            server.shutdown()
+            server.server_close()
+    assert {"/", "/go"} <= set(target_hits) and "/i.png" in asset_hits and "/final" in visit_hits, (
+        target_hits, asset_hits, visit_hits, engine.wave_errors)
+    assert "phase_navigation_failed" not in engine.wave_errors
+
+
+@pytest.mark.parametrize("limited", [True, False])
+def test_only_approved_destinations_leave_through_a_user_proxy(tmp_path, monkeypatch, limited):
+    """30 秒の間、browser 自身の要求が利用者の proxy に届かない。``limited=False`` は対照。"""
+    if not limited:
+        monkeypatch.setattr(phase_gate, "_approved_endpoints", lambda owner: None)
+    form = (b"<form method=post action=/login><input name=username autocomplete=username>"
+            b"<input type=password name=password><input type=submit></form>"
+            b"<form><input name=name autocomplete=name><input name=cc autocomplete=cc-number></form>")
+
+    async def run():
+        url, to_proxy, to_target = "http://127.0.0.1:65000/", [], []  # proxy が返すので listen しない。
+
+        async def proxy(reader, writer):
+            try:
+                head = await reader.readuntil(b"\r\n\r\n")
+            except asyncio.IncompleteReadError:
+                return
+            method, destination = head.split(b"\r\n")[0].decode("latin-1").split()[:2]
+            if destination.startswith(url):  # 対象あては proxy がページを返す。
+                to_target.append(destination)
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n"
+                             b"Content-Length: %d\r\n\r\n" % len(form) + form)
+            else:
+                to_proxy.append(f"{method} {destination.split('?')[0]}")
+                writer.write(b"HTTP/1.1 502 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            writer.close()
+
+        server = await asyncio.start_server(proxy, "127.0.0.1", 0)
+        owner = _guarded(tmp_path, url, limits={"concurrency": 8})
+        owner.fact_provider = lambda u, *_: dict.fromkeys(SEND_FACTS, u.startswith(url))
+        manager = BrowserManager(headless=True, timeout=10, target_url=url,
+                                 proxy=f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+        engine = SimpleNamespace(phase_owner=owner, wave_errors=[])
+        try:
+            await phase_gate.init_guarded_browser(engine, manager)
+            await manager.page.goto(url)
+            await manager.page.fill("[name=username]", "alice")
+            await manager.page.fill("[name=password]", "not-a-real-password")
+            await manager.page.click("[type=submit]")
+            await asyncio.sleep(30)
+            used = owner.execution_state.budget_ref.used["target_requests"]
+        finally:
+            await manager.close()
+            owner.close()
+            server.close()
+        if not limited:
+            assert to_proxy, "対照で browser 自身の要求が出ない (この試験は何も確かめていない)"
+            return
+        assert to_proxy == [] and engine.wave_errors == []
+        assert used == len(to_target) >= 2
+
+    asyncio.run(asyncio.wait_for(run(), 90))

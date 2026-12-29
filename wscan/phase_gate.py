@@ -23,9 +23,9 @@ from typing import Any
 
 import httpx
 
-from . import phase_contract as pc
+from . import phase_contract as pc, proxy_relay
 from .intervention import AbortScan, PhaseInterrupted, PhaseSendAbandoned
-from .phase_runtime import PhaseFenceBlocked
+from .phase_runtime import SEND_FACTS, PhaseFenceBlocked
 from .runtime_scope_guard import ScopePolicy, runtime_scope_decision
 
 
@@ -660,6 +660,28 @@ def prepare_launch(engine: Any, manager: Any) -> None:
         manager.on_profile_leak = errors.append if errors is not None else None
 
 
+def _approved_endpoints(owner: Any) -> set:
+    """判定口が送信を認めた宛先の集合。中継はここにある (host, port) だけを通す。
+
+    一覧は判定の事実からだけ作るので、判定口と別の宛先一覧は持たない。browser 自身の通信は判定を
+    呼ばないため入らない。context.request・route.fetch の宛先も同じ判定を通るので入る。
+    """
+    facts = owner.fact_provider
+    if (approved := getattr(facts, "approved", None)) is not None:
+        return approved
+    approved = set()
+
+    def admitting(url: str, method: str, resource_type: str):
+        result = facts(url, method, resource_type)
+        if url and all(result.get(key) for key in SEND_FACTS) and (place := proxy_relay.endpoint(url)):
+            approved.add(place)
+        return result
+
+    admitting.approved = approved
+    owner.fact_provider = admitting
+    return approved
+
+
 async def guard_browser(engine: Any, manager: Any) -> None:
     """browser 全体の要求（navigation・redirect・iframe・popup）を CDP Fetch で止めて判定する。
 
@@ -669,6 +691,8 @@ async def guard_browser(engine: Any, manager: Any) -> None:
     if owner is None:
         return
     browser = manager._browser
+    if relay := getattr(manager, "_active_proxy_relay", None):
+        relay.approved = _approved_endpoints(owner)
     cdp = await browser.new_browser_cdp_session()
     # 別 process の iframe の遷移が Fetch に出ず送られないので、この指定の browser では始めない。
     # Browser.getBrowserCommandLine は --enable-automation が無い版で失敗する。
