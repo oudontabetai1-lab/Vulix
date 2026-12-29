@@ -12,6 +12,7 @@ import asyncio
 import base64
 import contextlib
 import hmac
+import ipaddress
 import secrets
 import ssl
 import sys
@@ -50,6 +51,19 @@ async def _read_head(reader) -> list[bytes]:
         lines.append(line)
         if line in (b"\r\n", b"\n"):
             return lines
+
+
+def _host_key(host: str, port: int) -> tuple[str, int]:
+    host = url_scope.idna_host(host.strip("[]"))
+    with contextlib.suppress(ValueError):
+        host = ipaddress.ip_address(host).compressed
+    return host, port
+
+
+def endpoint(url: str) -> tuple[str, int] | None:
+    """URL の接続先 (host, port)。読めなければ None。中継の許可一覧のキー。"""
+    _, host, port = url_scope.origin_tuple(url)
+    return _host_key(host, port) if host and port else None
 
 
 def _values(head: list[bytes], name: bytes) -> list[bytes]:
@@ -213,7 +227,14 @@ async def _first_done(*coros) -> None:
 
 
 class ProxyRelay:
-    """127.0.0.1 の空き port で待ち受け、認証した接続だけを上流 proxy へ中継する。"""
+    """127.0.0.1 の空き port で待ち受け、認証した接続だけを上流 proxy へ中継する。
+
+    ``approved`` に集合を入れると、そこにある (host, port) 宛てだけを通す (権限付きの検査)。
+    None は制限なし。
+    """
+
+    approved: set | None = None
+    authenticates = True  # Fetch の認証要求 (proxy の 407) に答える相手か。
 
     def __init__(self, proxy: str, *, ca_cert: str = "", on_error=None):
         server, username, password = split_proxy_credentials(proxy)
@@ -316,6 +337,9 @@ class ProxyRelay:
                     break
                 await _copy_body(reader, None, *_framing(head, 0))
                 await self._challenge(writer)
+            if not self._approves(head):
+                await self._refuse(writer)
+                return
             up_reader, upstream = await self._open_upstream()
             if head[0].startswith(b"CONNECT "):
                 await self._tunnel(reader, writer, up_reader, upstream, head)
@@ -339,6 +363,19 @@ class ProxyRelay:
             return True
         values = _values(head, _PROXY_AUTH)
         return len(values) == 1 and hmac.compare_digest(values[0], self._expected)
+
+    def _approves(self, head: list[bytes]) -> bool:
+        """開始行の宛先 (CONNECT の authority か絶対 URI) を通してよいか。"""
+        if self.approved is None:
+            return True
+        parts = head[0].decode("latin-1").split()
+        if len(parts) < 2:
+            return False
+        return endpoint(f"https://{parts[1]}" if parts[0] == "CONNECT" else parts[1]) in self.approved
+
+    async def _refuse(self, writer) -> None:
+        # 承認の無い宛先は browser 自身の通信。対象の失敗ではないので記録も通知もしない。
+        await _send(writer, b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 
     async def _challenge(self, writer) -> None:
         await _send(writer, b"HTTP/1.1 407 Proxy Authentication Required\r\n"
@@ -371,6 +408,10 @@ class ProxyRelay:
                     return
                 head = prepared
             head_is_prepared = False
+            if not self._approves(head):
+                if not methods:
+                    await self._refuse(writer)
+                return
             chunked, length = _framing(head, 0)
             if not chunked and length is None:
                 return  # 区切りが分からない要求は、素通しせずに閉じる
@@ -480,6 +521,67 @@ class ProxyRelay:
             await _copy_body(up_reader, writer, *_framing(answer, None))
             return
         await _first_done(_copy(reader, upstream), _copy(up_reader, writer))
+
+
+class SocksGate(ProxyRelay):
+    """proxy を指定しない権限付きの検査で、承認した宛先へだけ直接つなぐ SOCKS5。
+
+    TCP をそのまま通すので、対象が受ける要求は直接接続と同じ。127.0.0.1 だけで待ち受ける。
+    """
+
+    authenticates = False
+
+    def __init__(self):
+        self.approved = set()
+        self.username = self.password = ""
+        self._require_auth = False
+        self._tasks: set = set()
+        self._server = None
+        self.url = ""
+
+    async def start(self) -> None:
+        await super().start()
+        self.url = self.url.replace("http://", "socks5://")
+
+    async def _handle(self, reader, writer) -> None:
+        task = asyncio.current_task()
+        self._tasks.add(task)
+        upstream = None
+        try:
+            _, methods = await reader.readexactly(2)
+            await reader.readexactly(methods)
+            await _send(writer, b"\x05\x00")
+            version, command, _, kind = await reader.readexactly(4)
+            if kind == 3:
+                host = (await reader.readexactly((await reader.readexactly(1))[0])).decode("ascii")
+            elif kind in (1, 4):
+                host = str(ipaddress.ip_address(await reader.readexactly(4 if kind == 1 else 16)))
+            else:
+                return
+            port = int.from_bytes(await reader.readexactly(2), "big")
+            if version != 5 or command != 1 or _host_key(host, port) not in self.approved:
+                await _send(writer, b"\x05\x02\x00\x01" + bytes(6))
+                return
+            # Chromium は *.localhost と localhost. を loopback にする。OS の名前解決は知らないことがある。
+            bare = host.rstrip(".")
+            name = "localhost" if bare == "localhost" or bare.endswith(".localhost") else host
+            try:
+                up_reader, upstream = await asyncio.open_connection(name, port)
+            except OSError:
+                await _send(writer, b"\x05\x05\x00\x01" + bytes(6))
+                return
+            await _send(writer, b"\x05\x00\x00\x01" + bytes(6))
+            await _first_done(_copy(reader, upstream), _copy(up_reader, writer))
+        except asyncio.CancelledError:
+            writer.transport.abort()
+            raise
+        except (OSError, ValueError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            self._tasks.discard(task)
+            for side in (upstream, writer):
+                if side is not None:
+                    side.close()
 
 
 async def start_proxy_relay(proxy: str, *, ca_cert: str = "", on_error=None,

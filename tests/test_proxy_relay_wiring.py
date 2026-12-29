@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from wscan.browser import BrowserManager, WorkerBrowser
+from wscan.browser import BrowserManager, WorkerBrowser, _header_fetch_enable_params
 from wscan.engine import ScanEngine
 from wscan.proxy_relay import ProxyRelay
 from wscan.tls_config import TLSConfig
@@ -151,9 +151,14 @@ class _Page:
         self.handlers[event] = handler
 
 
-_RELAY = SimpleNamespace(username="once-user", password="once-pass")
+_RELAY = SimpleNamespace(username="once-user", password="once-pass", authenticates=True)
 _PLAIN = {"patterns": [{"urlPattern": "*"}]}
 _ANSWER = {"response": "ProvideCredentials", "username": "once-user", "password": "once-pass"}
+
+
+def test_plain_fetch_params_skip_proxy_auth_without_an_authenticating_relay():
+    assert _header_fetch_enable_params(SimpleNamespace(authenticates=False)) == _PLAIN
+    assert _header_fetch_enable_params(None) == _PLAIN
 
 
 @pytest.mark.parametrize("relay", [None, _RELAY])

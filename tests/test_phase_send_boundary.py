@@ -2,6 +2,7 @@
 import ast
 import asyncio
 from pathlib import Path
+import tempfile
 import threading
 import time
 from types import SimpleNamespace
@@ -1072,6 +1073,76 @@ async def _flush_events():
         await asyncio.sleep(0)
 
 
+def test_the_relay_admits_only_destinations_the_gate_allowed(tmp_path):
+    """許可一覧は判定の事実からだけできる。範囲外や判定の無い宛先は入らない。"""
+    owner = _owner(tmp_path)
+    facts = owner.fact_provider
+    owner.fact_provider = lambda url, *args: {**facts(url, *args), "action_in_scope": "outside" not in url}
+    approved = phase_gate._approved_endpoints(owner)
+    assert approved is phase_gate._approved_endpoints(owner) and approved == set()
+    for url in ("http://Example.test./a", "https://[0:0:0:0:0:0:0:1]:8443/", "http://日本.test:81/",
+                "http://outside.test/", ""):
+        owner.fact_provider(url, "GET", "")
+    assert approved == {("example.test.", 80), ("::1", 8443), ("xn--wgv71a.test", 81)}
+    owner.close()
+
+
+@pytest.mark.parametrize("kind", ["socks", "http"])
+def test_an_unapproved_destination_does_not_get_through_the_relay(kind):
+    from wscan import proxy_relay
+
+    async def exercise():
+        reached = []
+
+        async def serve(reader, writer):
+            head = await reader.readuntil(b"\r\n\r\n")
+            reached.append(head.split(b"\r\n")[0])
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            writer.close()
+
+        server = await asyncio.start_server(serve, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        if kind == "socks":
+            relay = proxy_relay.SocksGate()
+            await relay.start()
+        else:  # 上流 proxy の代わりに、受けた開始行を記録する受信側を置く。
+            relay = await proxy_relay.start_proxy_relay(f"http://127.0.0.1:{port}", allow_unauthenticated=True)
+            relay.approved = set()
+        relay_port = int(relay.url.rpartition(":")[2])
+
+        async def ask(target):
+            reader, writer = await asyncio.open_connection("127.0.0.1", relay_port)
+            if kind == "socks":
+                writer.write(b"\x05\x01\x00")
+                assert await reader.readexactly(2) == b"\x05\x00"
+                writer.write(b"\x05\x01\x00\x01\x7f\x00\x00\x01" + target.to_bytes(2, "big"))
+                if (await reader.readexactly(10))[1]:
+                    writer.close()
+                    return 403
+                writer.write(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            else:
+                writer.write(f"GET http://127.0.0.1:{target}/ HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+            status = int((await reader.readline()).split()[1])
+            writer.close()
+            return status
+
+        try:
+            assert await ask(port) == 403 and reached == []
+            relay.approved.add(("127.0.0.1", port))
+            assert await ask(port) == 200 and len(reached) == 1
+            assert await ask(port + 1) == 403 and len(reached) == 1
+            if kind == "http":
+                reader, writer = await asyncio.open_connection("127.0.0.1", relay_port)
+                writer.write(b"CONNECT other.test:443 HTTP/1.1\r\nHost: other.test:443\r\n\r\n")
+                assert b"403" in await reader.readline() and len(reached) == 1
+                writer.close()
+        finally:
+            await relay.close()
+            server.close()
+
+    asyncio.run(asyncio.wait_for(exercise(), 30))
+
+
 def test_same_url_failure_cannot_settle_another_request_during_handoff(tmp_path):
     owner = _owner(tmp_path)
 
@@ -2018,3 +2089,171 @@ def test_document_refusal_is_incomplete_only_for_authority(tmp_path, recording):
     engine.wave_errors = ["phase_document_not_judged"]
     engine.phase_owner = SimpleNamespace(recording_only=recording)
     assert engine._terminal_status() == ("done" if recording else "incomplete")
+
+
+def test_only_authority_changes_how_the_browser_is_launched(tmp_path, monkeypatch):
+    """権限なし・記録専用の起動呼び出しは変えない。権限付きは通常の起動へ戻らない。"""
+    from wscan import browser as browser_module
+
+    calls = []
+
+    class Chromium:
+        async def launch(self, **kwargs):
+            calls.append(("launch", kwargs))
+            raise RuntimeError("stop here")
+
+        async def launch_persistent_context(self, profile, **kwargs):
+            calls.append(("persistent", kwargs))
+            raise RuntimeError("stop here")
+
+    async def stop():
+        pass
+
+    async def start():
+        return SimpleNamespace(chromium=Chromium(), stop=stop)
+
+    monkeypatch.setattr(browser_module, "async_playwright", lambda: SimpleNamespace(start=start))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    manager = browser_module.BrowserManager(headless=True)  # 同じ manager を順に使い回す
+    plain = ("launch", {"headless": True,
+                        "args": ["--disable-web-security", "--disable-features=IsolateOrigins"]})
+    # 権限付きは Playwright の無効化一覧を上書きせず、名前解決を止め、中継を必ず通す。
+    prefetch_off = ("persistent", {
+        "headless": True, "channel": "chromium",
+        "args": ["--disable-web-security", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+                 "--disable-site-isolation-trials"]})
+
+    for owner, expected, error in (
+            (None, plain, "stop here"),
+            (SimpleNamespace(recording_only=False), prefetch_off, "prefetch_off_browser_unavailable"),
+            (SimpleNamespace(recording_only=True), plain, "stop here"),
+    ):
+        calls.clear()
+        phase_gate.prepare_launch(SimpleNamespace(phase_owner=owner), manager)
+        with pytest.raises(Exception, match=error):
+            asyncio.run(manager.init())
+        relayed = [kwargs.pop("proxy")["server"] for kind, kwargs in calls if kind == "persistent"]
+        assert calls == [expected]
+        assert all(server.startswith("socks5://127.0.0.1:") for server in relayed)
+        assert bool(relayed) == (expected is prefetch_off) and manager._proxy_relay is None
+        assert list(tmp_path.glob("wscan-profile-*")) == []
+
+    # 権限付きで中継できない proxy は、起動せずに断る (browser が proxy を直接使うと宛先を限れない)。
+    calls.clear()
+    socks = browser_module.BrowserManager(headless=True, proxy="socks5://127.0.0.1:1080")
+    phase_gate.prepare_launch(SimpleNamespace(phase_owner=SimpleNamespace(recording_only=False)), socks)
+    with pytest.raises(phase_gate.PhaseUnsupported, match="authority_proxy_unsupported"):
+        asyncio.run(socks.init())
+    assert calls == []
+
+
+def test_async_send_guard_and_httpx_bound_concurrency_wait(tmp_path, monkeypatch):
+    """concurrency=1 が占有中でも route.fetch と httpx の予約待ちは有限時間で打ち切り、枠を汚さない。"""
+    from wscan.browser import BrowserManager
+    from wscan.engine import ScanEngine
+
+    monkeypatch.setattr(phase_gate, "_BROWSER_SLOT_WAIT_LIMIT", 0.05)
+    owner = _owner(tmp_path, budget_limits={"concurrency": 1})
+    held = owner.reserve_send(URL)
+    owner.dispatch_send(held)
+    wave_errors: list[str] = []
+    events: list[str] = []
+
+    class _FakeRoute:
+        request = SimpleNamespace(
+            url=URL, method="GET", headers={}, resource_type="fetch",
+            is_navigation_request=lambda: False, frame=object(),
+        )
+
+        async def fetch(self, **kwargs):
+            events.append("fetch")
+            return object()
+
+        async def fulfill(self, **kwargs):
+            events.append("fulfill")
+
+        async def abort(self):
+            events.append("abort")
+
+        async def continue_(self):
+            events.append("continue")
+
+    bm = BrowserManager.__new__(BrowserManager)
+    bm._browser = SimpleNamespace(
+        _vulix_phase_owner=owner,
+        _vulix_active_goto=lambda _frame: None,
+        _vulix_concurrency_wait_timeout=lambda: wave_errors.append("phase_concurrency_wait_timeout"),
+    )
+    bm.header_scope_origins = ("http://127.0.0.1:9000",)
+    bm.extra_headers = {"X-Fixture": "1"}
+    bm._runtime_scope_check = None
+
+    async def no_warning():
+        events.append("warn")
+
+    bm._warn_header_request_fallback = no_warning
+
+    async def exercise():
+        await bm._auth_header_route(_FakeRoute(), _FakeRoute.request)
+        assert events == ["abort"]
+        assert wave_errors == ["phase_concurrency_wait_timeout"]
+        assert owner.in_flight_count == 1
+        assert not owner._slot_waiters
+        assert owner.execution_state.budget_ref.reserved["target_requests"] == 0
+
+        called = []
+        transport = httpx.MockTransport(lambda req: (called.append(str(req.url)), httpx.Response(200))[1])
+        kwargs = phase_gate.client_kwargs(
+            SimpleNamespace(phase_owner=owner),
+            {"transport": transport, "timeout": 0.02, "trust_env": False},
+        )
+        async with httpx.AsyncClient(**kwargs) as client:
+            with pytest.raises(phase_gate.PhaseFenceBlocked, match="concurrency_wait_timeout"):
+                await client.get(URL)
+        assert called == []
+        assert owner.in_flight_count == 1
+        assert not owner._slot_waiters
+        assert owner.execution_state.budget_ref.reserved["target_requests"] == 0
+
+        # 予約待ち中に navigation が取り消されたら、枠が空いても dispatch せず abort する。
+        goto = {"cancelled": False}
+        bm._browser = SimpleNamespace(
+            _vulix_phase_owner=owner,
+            _vulix_active_goto=lambda _frame: goto,
+            _vulix_concurrency_wait_timeout=lambda: wave_errors.append("phase_concurrency_wait_timeout"),
+        )
+        nav_events: list[str] = []
+
+        class _NavRoute(_FakeRoute):
+            request = SimpleNamespace(
+                url=URL, method="GET", headers={}, resource_type="document",
+                is_navigation_request=lambda: True, frame=object(),
+            )
+
+            async def fetch(self, **kwargs):
+                nav_events.append("fetch")
+                return object()
+
+            async def abort(self):
+                nav_events.append("abort")
+
+        monkeypatch.setattr(phase_gate, "_BROWSER_SLOT_WAIT_LIMIT", 1.0)
+        used_before = owner.execution_state.budget_ref.used["target_requests"]
+        waiter = asyncio.create_task(bm._auth_header_route(_NavRoute(), _NavRoute.request))
+        await asyncio.sleep(0.02)
+        goto["cancelled"] = True
+        owner.settle_send(held)
+        await waiter
+        assert nav_events == ["abort"]
+        assert owner.execution_state.budget_ref.used["target_requests"] == used_before
+        assert owner.in_flight_count == 0
+        assert owner.execution_state.budget_ref.reserved["target_requests"] == 0
+
+    try:
+        asyncio.run(exercise())
+        terminal = ScanEngine.__new__(ScanEngine)
+        terminal.phase_owner = owner
+        terminal.wave_errors = wave_errors
+        assert terminal._terminal_status() == "incomplete"
+    finally:
+        owner.close()

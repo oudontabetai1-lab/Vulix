@@ -23,9 +23,9 @@ from typing import Any
 
 import httpx
 
-from . import phase_contract as pc
+from . import phase_contract as pc, proxy_relay
 from .intervention import AbortScan, PhaseInterrupted, PhaseSendAbandoned
-from .phase_runtime import PhaseFenceBlocked
+from .phase_runtime import SEND_FACTS, PhaseFenceBlocked
 from .runtime_scope_guard import ScopePolicy, runtime_scope_decision
 
 
@@ -227,9 +227,25 @@ def _reserve(owner: Any, url: str, method: str, resource_type: str = ""):
         _blocked(owner, exc)
 
 
-async def _reserve_async(owner: Any, url: str, method: str, resource_type: str = ""):
+async def _reserve_async(
+    owner: Any,
+    url: str,
+    method: str,
+    resource_type: str = "",
+    *,
+    timeout: float | None = None,
+    on_timeout: Any = None,
+):
+    wait_limit = _BROWSER_SLOT_WAIT_LIMIT if timeout is None else timeout
     try:
-        return await owner.reserve_send_async(url, method, resource_type)
+        coro = owner.reserve_send_async(url, method, resource_type)
+        if wait_limit is not None:
+            return await asyncio.wait_for(coro, timeout=wait_limit)
+        return await coro
+    except asyncio.TimeoutError as exc:
+        if callable(on_timeout):
+            on_timeout()
+        raise PhaseFenceBlocked("concurrency_wait_timeout") from exc
     except PhaseFenceBlocked as exc:
         _blocked(owner, exc)
 
@@ -263,15 +279,26 @@ def send_guard(owner: Any, url: str, method: str = "GET"):
 
 
 @contextlib.asynccontextmanager
-async def async_send_guard(owner: Any, url: str, method: str = "GET"):
-    """非同期の 1 送信口（APIRequestContext・route.fetch・observe_tls）。並行上限は空きを待つ。"""
+async def async_send_guard(
+    owner: Any,
+    url: str,
+    method: str = "GET",
+    *,
+    timeout: float | None = None,
+    on_timeout: Any = None,
+    should_abort: Any = None,
+):
+    """非同期の 1 送信口（APIRequestContext・route.fetch・observe_tls）。並行上限は有限時間だけ空きを待つ。"""
     if not authority(owner):
         yield
         return
-
     async def open_ticket():
-        ticket = await _reserve_async(owner, url, method)
+        if callable(should_abort) and should_abort():
+            raise PhaseFenceBlocked("navigation_cancelled")
+        ticket = await _reserve_async(owner, url, method, timeout=timeout, on_timeout=on_timeout)
         try:
+            if callable(should_abort) and should_abort():
+                raise PhaseFenceBlocked("navigation_cancelled")
             _dispatch(owner, ticket)
         except BaseException:
             owner.settle_send(ticket)
@@ -308,7 +335,7 @@ async def _api_request_once(owner: Any, url: str, send: Any, seconds: float):
     await asyncio.sleep(0)
     caller = asyncio.current_task()
     cancellations_before_request = caller.cancelling()
-    ticket = await _reserve_async(owner, url, "GET")
+    ticket = await _reserve_async(owner, url, "GET", timeout=min(seconds, _BROWSER_SLOT_WAIT_LIMIT))
     if state is not None:
         state["tickets"].append(ticket)
     canceled = False
@@ -432,7 +459,9 @@ class GuardedTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
         return await unsent_retry(self._owner, lambda: self._handle_once(request, prev))
 
     async def _handle_once(self, request: httpx.Request, prev: Any) -> httpx.Response:
-        ticket = await _reserve_async(self._owner, str(request.url), request.method)
+        ticket = await _reserve_async(
+            self._owner, str(request.url), request.method, timeout=_httpx_wait_limit(request),
+        )
         try:
             if isinstance(self._inner, httpx.AsyncHTTPTransport):
                 async def trace(name: str, info: dict) -> None:
@@ -456,6 +485,18 @@ class GuardedTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
     async def aclose(self) -> None:
         if self._inner is not None:
             await self._inner.aclose()
+
+
+def _httpx_wait_limit(request: httpx.Request) -> float:
+    """httpx 要求の timeout と送信枠待ち上限のうち短い方を返す。"""
+    limit = _BROWSER_SLOT_WAIT_LIMIT
+    raw = request.extensions.get("timeout")
+    if isinstance(raw, dict):
+        for key in ("pool", "connect", "read", "write"):
+            val = raw.get(key)
+            if isinstance(val, (int, float)) and math.isfinite(val) and val > 0:
+                limit = min(limit, float(val))
+    return limit
 
 
 def _is_ip_host(hostname: str, version: int) -> bool:
@@ -596,14 +637,11 @@ def document_body_judgeable(body: bytes) -> bool:
 # CDP Fetch が handshake を捕まえない経路は、ページから使えなくする。WebSocket は
 # context の route で閉じるが、worker の中のものは閉じられないので worker ごと無効にする。
 # ponytail: worker を使う画面は検査できない。worker target ごとに CDP を張れば外せる。
-# 先読み (Speculation Rules) はブラウザ側で切れず、CDP Fetch にも出ない。HTTP で届く文書の静的な規則は
-# 本文に規則らしい tag がある文書は表示せず、script が足す規則は下の script が外し、header も外す。
-# 本文を書き換えると script 内の文字列・CSP hash・元本文の証拠を変えるので、書き換えない。
-# 残る形は次の 3 つで、範囲の判定も使用数も通らない。
-#   - window.open(url) の popup で、読み込みの完了前に画面の script が足す規則（window を使い回すため、
-#     この script はその文書では load まで見られない）
-#   - script が文字列を組み立てて document.write で宣言型 shadow root ごと書く規則
-#     （閉じた shadow root は script から見えず、本文にも tag が現れない）
+# 先読み (Speculation Rules) の要求は CDP Fetch に出ないので、権限付きの検査は先読みを切った profile で
+# 起動する (browser.py)。下の除去・header の削除・本文の判定は重ねて残す。本文を書き換えると script 内の
+# 文字列・CSP hash・元本文の証拠を変えるので、書き換えない。これらだけでは次の形を捕まえられない。
+#   - window.open(url) の popup で、読み込みの完了前に画面の script が足す規則
+#   - script が document.write で閉じた宣言型 shadow root ごと書く規則
 #   - HTTP を通らない文書（blob: の URL など）の、閉じた宣言型 shadow root の規則
 _HARDEN_SCRIPT = """(() => {
   for (const name of ['Worker', 'SharedWorker', 'WebTransport', 'RTCPeerConnection', 'webkitRTCPeerConnection']) {
@@ -653,10 +691,36 @@ _HARDEN_SCRIPT = """(() => {
 
 
 def prepare_launch(engine: Any, manager: Any) -> None:
-    """browser の起動前に呼ぶ。権限付きの検査だけが起動引数を足す。"""
-    if engine_owner(engine) is not None:
-        # 別 process の iframe の遷移は Fetch に出ず送られないので、site ごとに process を分けない。
-        manager.extra_launch_args = ("--disable-site-isolation-trials",)
+    """browser の起動前に呼ぶ。権限付きの検査だけが起動の形を変える。"""
+    # 同じ manager を次の検査が使うので、権限が無いときは毎回戻す。
+    manager.require_prefetch_off = engine_owner(engine) is not None
+    # 別 process の iframe の遷移は Fetch に出ず送られないので、site ごとに process を分けない。
+    manager.extra_launch_args = ("--disable-site-isolation-trials",) if manager.require_prefetch_off else ()
+    if manager.require_prefetch_off:
+        errors = getattr(engine, "wave_errors", None)
+        manager.on_profile_leak = errors.append if errors is not None else None
+
+
+def _approved_endpoints(owner: Any) -> set:
+    """判定口が送信を認めた宛先の集合。中継はここにある (host, port) だけを通す。
+
+    一覧は判定の事実からだけ作るので、判定口と別の宛先一覧は持たない。browser 自身の通信は判定を
+    呼ばないため入らない。context.request・route.fetch の宛先も同じ判定を通るので入る。
+    """
+    facts = owner.fact_provider
+    if (approved := getattr(facts, "approved", None)) is not None:
+        return approved
+    approved = set()
+
+    def admitting(url: str, method: str, resource_type: str):
+        result = facts(url, method, resource_type)
+        if url and all(result.get(key) for key in SEND_FACTS) and (place := proxy_relay.endpoint(url)):
+            approved.add(place)
+        return result
+
+    admitting.approved = approved
+    owner.fact_provider = admitting
+    return approved
 
 
 async def guard_browser(engine: Any, manager: Any) -> None:
@@ -668,6 +732,8 @@ async def guard_browser(engine: Any, manager: Any) -> None:
     if owner is None:
         return
     browser = manager._browser
+    if relay := getattr(manager, "_active_proxy_relay", None):
+        relay.approved = _approved_endpoints(owner)
     cdp = await browser.new_browser_cdp_session()
     # 別 process の iframe の遷移が Fetch に出ず送られないので、この指定の browser では始めない。
     # Browser.getBrowserCommandLine は --enable-automation が無い版で失敗する。
@@ -682,7 +748,12 @@ async def guard_browser(engine: Any, manager: Any) -> None:
         if hasattr(engine, "wave_errors"):
             engine.wave_errors.append("phase_document_not_judged")
 
+    def concurrency_wait_timeout() -> None:
+        if hasattr(engine, "wave_errors"):
+            engine.wave_errors.append("phase_concurrency_wait_timeout")
+
     browser._vulix_document_refused = document_refused  # route の予備経路も同じ抜けを記録する。
+    browser._vulix_concurrency_wait_timeout = concurrency_wait_timeout
 
     pending: dict[str, Any] = {}
     network_requests: dict[str, str] = {}
@@ -1077,7 +1148,11 @@ async def init_guarded_browser(engine: Any, manager: Any) -> None:
     """検査の途中で別に起動する browser も、起動直後に判定を張る。"""
     prepare_launch(engine, manager)
     await manager.init()
-    await guard_browser(engine, manager)
+    try:
+        await guard_browser(engine, manager)
+    except BaseException:
+        await manager.close()
+        raise
 
 
 # Playwright は本文が手元に無い（空なのに content-length がある）と URL を取り直し、

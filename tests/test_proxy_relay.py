@@ -507,6 +507,10 @@ def test_browser_never_sends_proxy_credentials_to_targets(tmp_path):
     asyncio.run(asyncio.wait_for(run(), 90))
 
 
+async def _expect_target_401(page, url):
+    assert (await page.goto(url)).status == 401
+
+
 @pytest.mark.parametrize("popup_intercept", [False, True])
 def test_browser_scoped_headers_work_with_an_authenticated_proxy(popup_intercept):
     """実ブラウザ。範囲限定の追加ヘッダと認証付き proxy の併用。
@@ -547,7 +551,7 @@ def test_browser_scoped_headers_work_with_an_authenticated_proxy(popup_intercept
             assert (await page.goto(f"{base}/go?{other}/out-redirect")).status == 200
             assert (await page.goto(other + "/out-first")).status == 200
             # 対象の 401 は 401 のまま。中継の乱数で答え直さない。
-            assert (await page.goto(base + "/basic-scoped")).status == 401
+            await _expect_target_401(page, base + "/basic-scoped")
             worker = await browser.create_worker()
             try:
                 assert (await worker.page.goto(base + "/in-worker")).status == 200
