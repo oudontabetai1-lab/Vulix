@@ -1345,6 +1345,13 @@ def test_g2_header_route_fetch_with_concurrency_one_loads_and_counts_once(target
     async def no_cdp(*args):
         raise RuntimeError("fixture: CDP unavailable")
 
+    navigate = BrowserManager.navigate
+
+    async def drained_navigation(self, url, **kwargs):
+        # 件数を比べる試験では、前画面の未完了 fetch を次の遷移で取り消さない。
+        return await navigate(self, url, **{**kwargs, "wait_until": "networkidle"})
+
+    monkeypatch.setattr(BrowserManager, "navigate", drained_navigation)
     monkeypatch.setattr(BrowserManager, "_attach_header_interception", no_cdp)
     dispatched, request_paths, failed_handoffs = {}, {}, {}
     dispatch, guard = PhaseRunOwner.dispatch_send, phase_gate.guard_browser

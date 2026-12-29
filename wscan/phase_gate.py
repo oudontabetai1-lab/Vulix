@@ -227,9 +227,25 @@ def _reserve(owner: Any, url: str, method: str, resource_type: str = ""):
         _blocked(owner, exc)
 
 
-async def _reserve_async(owner: Any, url: str, method: str, resource_type: str = ""):
+async def _reserve_async(
+    owner: Any,
+    url: str,
+    method: str,
+    resource_type: str = "",
+    *,
+    timeout: float | None = None,
+    on_timeout: Any = None,
+):
+    wait_limit = _BROWSER_SLOT_WAIT_LIMIT if timeout is None else timeout
     try:
-        return await owner.reserve_send_async(url, method, resource_type)
+        coro = owner.reserve_send_async(url, method, resource_type)
+        if wait_limit is not None:
+            return await asyncio.wait_for(coro, timeout=wait_limit)
+        return await coro
+    except asyncio.TimeoutError as exc:
+        if callable(on_timeout):
+            on_timeout()
+        raise PhaseFenceBlocked("concurrency_wait_timeout") from exc
     except PhaseFenceBlocked as exc:
         _blocked(owner, exc)
 
@@ -263,15 +279,26 @@ def send_guard(owner: Any, url: str, method: str = "GET"):
 
 
 @contextlib.asynccontextmanager
-async def async_send_guard(owner: Any, url: str, method: str = "GET"):
-    """非同期の 1 送信口（APIRequestContext・route.fetch・observe_tls）。並行上限は空きを待つ。"""
+async def async_send_guard(
+    owner: Any,
+    url: str,
+    method: str = "GET",
+    *,
+    timeout: float | None = None,
+    on_timeout: Any = None,
+    should_abort: Any = None,
+):
+    """非同期の 1 送信口（APIRequestContext・route.fetch・observe_tls）。並行上限は有限時間だけ空きを待つ。"""
     if not authority(owner):
         yield
         return
-
     async def open_ticket():
-        ticket = await _reserve_async(owner, url, method)
+        if callable(should_abort) and should_abort():
+            raise PhaseFenceBlocked("navigation_cancelled")
+        ticket = await _reserve_async(owner, url, method, timeout=timeout, on_timeout=on_timeout)
         try:
+            if callable(should_abort) and should_abort():
+                raise PhaseFenceBlocked("navigation_cancelled")
             _dispatch(owner, ticket)
         except BaseException:
             owner.settle_send(ticket)
@@ -308,7 +335,7 @@ async def _api_request_once(owner: Any, url: str, send: Any, seconds: float):
     await asyncio.sleep(0)
     caller = asyncio.current_task()
     cancellations_before_request = caller.cancelling()
-    ticket = await _reserve_async(owner, url, "GET")
+    ticket = await _reserve_async(owner, url, "GET", timeout=min(seconds, _BROWSER_SLOT_WAIT_LIMIT))
     if state is not None:
         state["tickets"].append(ticket)
     canceled = False
@@ -432,7 +459,9 @@ class GuardedTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
         return await unsent_retry(self._owner, lambda: self._handle_once(request, prev))
 
     async def _handle_once(self, request: httpx.Request, prev: Any) -> httpx.Response:
-        ticket = await _reserve_async(self._owner, str(request.url), request.method)
+        ticket = await _reserve_async(
+            self._owner, str(request.url), request.method, timeout=_httpx_wait_limit(request),
+        )
         try:
             if isinstance(self._inner, httpx.AsyncHTTPTransport):
                 async def trace(name: str, info: dict) -> None:
@@ -456,6 +485,18 @@ class GuardedTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
     async def aclose(self) -> None:
         if self._inner is not None:
             await self._inner.aclose()
+
+
+def _httpx_wait_limit(request: httpx.Request) -> float:
+    """httpx 要求の timeout と送信枠待ち上限のうち短い方を返す。"""
+    limit = _BROWSER_SLOT_WAIT_LIMIT
+    raw = request.extensions.get("timeout")
+    if isinstance(raw, dict):
+        for key in ("pool", "connect", "read", "write"):
+            val = raw.get(key)
+            if isinstance(val, (int, float)) and math.isfinite(val) and val > 0:
+                limit = min(limit, float(val))
+    return limit
 
 
 def _is_ip_host(hostname: str, version: int) -> bool:
@@ -707,7 +748,12 @@ async def guard_browser(engine: Any, manager: Any) -> None:
         if hasattr(engine, "wave_errors"):
             engine.wave_errors.append("phase_document_not_judged")
 
+    def concurrency_wait_timeout() -> None:
+        if hasattr(engine, "wave_errors"):
+            engine.wave_errors.append("phase_concurrency_wait_timeout")
+
     browser._vulix_document_refused = document_refused  # route の予備経路も同じ抜けを記録する。
+    browser._vulix_concurrency_wait_timeout = concurrency_wait_timeout
 
     pending: dict[str, Any] = {}
     network_requests: dict[str, str] = {}

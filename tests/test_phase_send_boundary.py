@@ -2145,3 +2145,115 @@ def test_only_authority_changes_how_the_browser_is_launched(tmp_path, monkeypatc
     with pytest.raises(phase_gate.PhaseUnsupported, match="authority_proxy_unsupported"):
         asyncio.run(socks.init())
     assert calls == []
+
+
+def test_async_send_guard_and_httpx_bound_concurrency_wait(tmp_path, monkeypatch):
+    """concurrency=1 が占有中でも route.fetch と httpx の予約待ちは有限時間で打ち切り、枠を汚さない。"""
+    from wscan.browser import BrowserManager
+    from wscan.engine import ScanEngine
+
+    monkeypatch.setattr(phase_gate, "_BROWSER_SLOT_WAIT_LIMIT", 0.05)
+    owner = _owner(tmp_path, budget_limits={"concurrency": 1})
+    held = owner.reserve_send(URL)
+    owner.dispatch_send(held)
+    wave_errors: list[str] = []
+    events: list[str] = []
+
+    class _FakeRoute:
+        request = SimpleNamespace(
+            url=URL, method="GET", headers={}, resource_type="fetch",
+            is_navigation_request=lambda: False, frame=object(),
+        )
+
+        async def fetch(self, **kwargs):
+            events.append("fetch")
+            return object()
+
+        async def fulfill(self, **kwargs):
+            events.append("fulfill")
+
+        async def abort(self):
+            events.append("abort")
+
+        async def continue_(self):
+            events.append("continue")
+
+    bm = BrowserManager.__new__(BrowserManager)
+    bm._browser = SimpleNamespace(
+        _vulix_phase_owner=owner,
+        _vulix_active_goto=lambda _frame: None,
+        _vulix_concurrency_wait_timeout=lambda: wave_errors.append("phase_concurrency_wait_timeout"),
+    )
+    bm.header_scope_origins = ("http://127.0.0.1:9000",)
+    bm.extra_headers = {"X-Fixture": "1"}
+    bm._runtime_scope_check = None
+
+    async def no_warning():
+        events.append("warn")
+
+    bm._warn_header_request_fallback = no_warning
+
+    async def exercise():
+        await bm._auth_header_route(_FakeRoute(), _FakeRoute.request)
+        assert events == ["abort"]
+        assert wave_errors == ["phase_concurrency_wait_timeout"]
+        assert owner.in_flight_count == 1
+        assert not owner._slot_waiters
+        assert owner.execution_state.budget_ref.reserved["target_requests"] == 0
+
+        called = []
+        transport = httpx.MockTransport(lambda req: (called.append(str(req.url)), httpx.Response(200))[1])
+        kwargs = phase_gate.client_kwargs(
+            SimpleNamespace(phase_owner=owner),
+            {"transport": transport, "timeout": 0.02, "trust_env": False},
+        )
+        async with httpx.AsyncClient(**kwargs) as client:
+            with pytest.raises(phase_gate.PhaseFenceBlocked, match="concurrency_wait_timeout"):
+                await client.get(URL)
+        assert called == []
+        assert owner.in_flight_count == 1
+        assert not owner._slot_waiters
+        assert owner.execution_state.budget_ref.reserved["target_requests"] == 0
+
+        # 予約待ち中に navigation が取り消されたら、枠が空いても dispatch せず abort する。
+        goto = {"cancelled": False}
+        bm._browser = SimpleNamespace(
+            _vulix_phase_owner=owner,
+            _vulix_active_goto=lambda _frame: goto,
+            _vulix_concurrency_wait_timeout=lambda: wave_errors.append("phase_concurrency_wait_timeout"),
+        )
+        nav_events: list[str] = []
+
+        class _NavRoute(_FakeRoute):
+            request = SimpleNamespace(
+                url=URL, method="GET", headers={}, resource_type="document",
+                is_navigation_request=lambda: True, frame=object(),
+            )
+
+            async def fetch(self, **kwargs):
+                nav_events.append("fetch")
+                return object()
+
+            async def abort(self):
+                nav_events.append("abort")
+
+        monkeypatch.setattr(phase_gate, "_BROWSER_SLOT_WAIT_LIMIT", 1.0)
+        used_before = owner.execution_state.budget_ref.used["target_requests"]
+        waiter = asyncio.create_task(bm._auth_header_route(_NavRoute(), _NavRoute.request))
+        await asyncio.sleep(0.02)
+        goto["cancelled"] = True
+        owner.settle_send(held)
+        await waiter
+        assert nav_events == ["abort"]
+        assert owner.execution_state.budget_ref.used["target_requests"] == used_before
+        assert owner.in_flight_count == 0
+        assert owner.execution_state.budget_ref.reserved["target_requests"] == 0
+
+    try:
+        asyncio.run(exercise())
+        terminal = ScanEngine.__new__(ScanEngine)
+        terminal.phase_owner = owner
+        terminal.wave_errors = wave_errors
+        assert terminal._terminal_status() == "incomplete"
+    finally:
+        owner.close()

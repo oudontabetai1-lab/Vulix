@@ -1912,8 +1912,15 @@ class BrowserManager:
                 with contextlib.suppress(Exception):
                     if request.is_navigation_request():
                         goto = self._browser._vulix_active_goto(request.frame)
+            on_timeout = getattr(getattr(self, "_browser", None), "_vulix_concurrency_wait_timeout", None)
+            should_abort = lambda: bool(
+                getattr(self, "_header_interception_closing", False)
+                or (goto is not None and goto["cancelled"])
+            )
             async with (contextlib.nullcontext() if owner is None
-                        else phase_gate.async_send_guard(owner, request.url, request.method)):
+                        else phase_gate.async_send_guard(
+                            owner, request.url, request.method,
+                            on_timeout=on_timeout, should_abort=should_abort)):
                 response = await route.fetch(headers=headers, max_redirects=0)
             fulfill = {"response": response}
             if owner is not None and "speculation-rules" in response.headers:
