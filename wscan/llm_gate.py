@@ -1070,12 +1070,13 @@ def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
             return
         from . import llm_client
         try:
-            prompt = _agent_context_prompt((args, kwargs))
-            reason = llm_client.check_context_window(context_call, prompt)
+            from .agent_llm_budget import input_parts, CLAUDE_IMAGE_INPUT_TOKENS, IMAGE_INPUT_TOKENS
+            prompt, images = input_parts(args, kwargs, strict=True)
+            tokens = (len(prompt) + 3) // 4 + images * (CLAUDE_IMAGE_INPUT_TOKENS if spec.provider == "claude" else IMAGE_INPUT_TOKENS)
+            reason = llm_client.check_context_window(context_call, prompt, input_tokens=tokens)
         except (TypeError, ValueError):
             reason = "context_input_unmeasurable"
         if reason:
-            state["denied"] = reason
             if context_owner is not None:
                 note(context_owner, f"llm_denied:{reason}:{role}")
                 gaps = getattr(context_owner, "llm_input_block_gaps", None)
@@ -1196,23 +1197,3 @@ def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
         if callable(original):
             setattr(llm, name, wrap(original))
     return llm
-
-
-def _agent_context_prompt(value: Any) -> str:
-    """文字入力だけを同じ見積りへ渡す。画像・未知の型は上限付きでは送らない。"""
-    def plain(item):
-        if isinstance(item, type) and hasattr(item, "model_json_schema"):
-            return item.model_json_schema()
-        if hasattr(item, "model_dump"):
-            item = item.model_dump(mode="json")
-        if isinstance(item, dict):
-            if item.get("type") in ("image", "image_url", "input_image"):
-                raise ValueError("image_input")
-            return {key: plain(val) for key, val in item.items()}
-        if isinstance(item, (list, tuple)):
-            return [plain(val) for val in item]
-        if item is None or isinstance(item, (str, int, float, bool)):
-            return item
-        raise TypeError("unknown_input")
-    import json
-    return json.dumps(plain(value), ensure_ascii=False)

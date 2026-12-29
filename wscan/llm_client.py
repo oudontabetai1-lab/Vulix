@@ -500,9 +500,11 @@ def detect_unsupported_param_400(
     return ("drop", matched)
 
 
-def check_context_window(call: Any, prompt: Any) -> str:
+def check_context_window(call: Any, prompt: Any, *, input_tokens: int | None = None) -> str:
     """確認済み context_window を超える見積りなら切り詰めず拒否理由を返す（純粋）。"""
     est_in = max(1, (len(prompt) + 3) // 4) if isinstance(prompt, str) and prompt else 0
+    if input_tokens is not None:
+        est_in = input_tokens
     input_limit = getattr(call, "input_limit", None)
     if input_limit is not None and est_in > input_limit:
         return "context_window_exceeded"
@@ -527,7 +529,7 @@ def retry_kind(failure: Any) -> str:
         return "rate_limit"
     if isinstance(status, int) and 500 <= status < 600:
         return "server_error"
-    if (status == 408 or isinstance(failure, _RETRYABLE_TRANSPORT_ERRORS)
+    if (status == 408 or isinstance(failure, (*_RETRYABLE_TRANSPORT_ERRORS, asyncio.TimeoutError))
             or failure.__class__.__name__ in {"APIConnectionError", "APITimeoutError"}):
         return "connection_error"
     return ""
@@ -536,7 +538,7 @@ def retry_kind(failure: Any) -> str:
 def retryable_for(call: Any, failure: Any) -> bool:
     """種類を指定した 5xx はまとめて扱い、未設定時の分類は変えない。"""
     return is_retryable(failure) or (
-        retry_kind(failure) == "server_error" and "server_error" in (getattr(call, "retry_limits", None) or {}))
+        retry_kind(failure) in (getattr(call, "retry_limits", None) or {}) and retry_kind(failure) in ("server_error", "connection_error"))
 
 
 def retry_allowed(call: Any, failure: Any, attempt: int, counts: dict[str, int]) -> bool:
@@ -544,7 +546,7 @@ def retry_allowed(call: Any, failure: Any, attempt: int, counts: dict[str, int])
     kind = retry_kind(failure)
     limits = getattr(call, "retry_limits", None) or {}
     if kind not in limits:
-        return attempt < call.max_retries
+        return counts.get("", 0) < call.max_retries
     return counts.get(kind, 0) < limits[kind]
 
 
@@ -731,8 +733,11 @@ async def run_stream_attempts(
                     llm_gate.note(pg, f"llm_param_dropped:{pname}:{role or provider}")
                     continue
         # 指定なしの逐次表示は従来の 429/529 のみ。種類別の指定があるときは他の一時障害も扱う。
-        failure = bad if bad is not None else httpx.ConnectError("stream_failed")
-        configured = retry_kind(failure) in (getattr(call, "retry_limits", None) or {})
+        failure = bad if bad is not None else getattr(owner, "_last_call_exception", None)
+        configured = bool(getattr(call, "retry_limits", None))
+        if (configured and bad is None and getattr(owner, "_last_call_error", False)
+                and getattr(getattr(bound, "response", None), "status_code", None) == 200):
+            failure = _RetryableResponseError("invalid_stream_response")
         failed = bad is not None or bool(getattr(owner, "_last_call_error", False)) or bool(getattr(owner, "_last_call_timeout", False))
         refused = bool(getattr(owner, "_last_call_refused", False))
         if (not received_body and not refused and failed and (bad in (429, 529) or configured)
@@ -743,7 +748,8 @@ async def run_stream_attempts(
             await asyncio.sleep(ra if ra is not None else backoff_seconds(attempt))
             attempt += 1
             kind = retry_kind(failure)
-            retry_counts[kind] = retry_counts.get(kind, 0) + 1
+            bucket = kind if kind in (getattr(call, "retry_limits", None) or {}) else ""
+            retry_counts[bucket] = retry_counts.get(bucket, 0) + 1
             continue
         break
     return raw, bound, attempt, call, "", blocked
@@ -1241,6 +1247,5 @@ async def _complete_once(
         await asyncio.sleep(delay)
         attempt += 1
         kind = retry_kind(failure)
-        retry_counts[kind] = retry_counts.get(kind, 0) + 1
-
-    return _finish(None, "transient", max_retries)
+        bucket = kind if kind in (getattr(call, "retry_limits", None) or {}) else ""
+        retry_counts[bucket] = retry_counts.get(bucket, 0) + 1

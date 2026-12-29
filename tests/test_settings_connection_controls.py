@@ -75,13 +75,14 @@ def test_input_and_confirmed_context_both_apply(input_limit, cw, prompt, blocked
 
 
 @pytest.mark.parametrize("kind,failure", [
-    ("rate_limit", 429), ("server_error", 503), ("server_error", 529),
+    ("rate_limit", 429), ("server_error", 503), ("server_error", 501), ("server_error", 529),
     ("connection_error", httpx.ReadTimeout("timeout")), ("connection_error", httpx.ConnectError("offline")),
 ])
 def test_complete_text_uses_category_retries(monkeypatch, kind, failure):
     sent, waits = [], []
     async def reply(self, request):
         sent.append(request)
+        assert len(sent) <= 12, "retry did not terminate"
         if isinstance(failure, Exception):
             raise failure
         return httpx.Response(failure, json={}, headers={"Retry-After": "0"})
@@ -117,8 +118,10 @@ def test_stream_category_retries_and_no_retry_after_partial(monkeypatch, failure
     attempts = []
     async def invoke(*_args):
         attempts.append(1)
+        assert len(attempts) <= 12, "retry did not terminate"
         owner._last_call_bad_status = failure
         owner._last_call_error = failure is None
+        owner._last_call_exception = httpx.ConnectError("offline") if failure is None else None
         owner._last_call_received_body = False
         owner._last_call_retry_after = 0
     asyncio.run(llm_client.run_stream_attempts(pg, owner, "x", invoke=invoke, purpose="test", role="payload", max_tokens=1))
@@ -128,6 +131,9 @@ def test_stream_category_retries_and_no_retry_after_partial(monkeypatch, failure
         owner._last_call_received_body = True
     asyncio.run(llm_client.run_stream_attempts(pg, owner, "x", invoke=partial, purpose="test", role="payload", max_tokens=1))
     assert len(attempts) == 4
+    owner._last_call_refused = True
+    asyncio.run(llm_client.run_stream_attempts(pg, owner, "x", invoke=invoke, purpose="test", role="payload", max_tokens=1))
+    assert len(attempts) == 5
 
 
 @pytest.mark.parametrize("method", ["ainvoke", "invoke", "astream", "stream"])
@@ -166,8 +172,8 @@ def test_agent_guard_never_resends_denied_input(method):
 
 
 def test_agent_unmeasurable_input_and_legacy_passthrough():
-    with pytest.raises(ValueError):
-        llm_gate._agent_context_prompt([{"type": "image_url", "image_url": {"url": "data:..."}}])
+    with pytest.raises(TypeError):
+        __import__("wscan.agent_llm_budget", fromlist=["input_parts"]).input_parts([object()], {}, strict=True)
 
 
 @pytest.mark.parametrize("service", ["eol", "osv", "nvd"])
@@ -177,14 +183,15 @@ def test_intel_fixed_queries_classification_and_key(service, status, expected):
     sent = []
     def reply(request):
         sent.append(request)
-        data = [] if service == "eol" else {} if service == "osv" else {"totalResults": 0, "vulnerabilities": []}
+        data = [{"cycle": "3", "eol": False}] if service == "eol" else {} if service == "osv" else {"totalResults": 0, "vulnerabilities": []}
         return httpx.Response(status, json=data, headers={"Location": "http://127.0.0.1:9/other"})
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
-            return await component_intel.test_connection(service, base_url="http://127.0.0.1:18112", api_key="test-only-key", client=client)
+            return await component_intel.test_connection(service, base_url="http://127.0.0.1:18112", api_key="test-only-key", timeout=100, client=client)
     assert asyncio.run(run()) == expected
     assert len(sent) == 1
     req = sent[0]
+    assert req.extensions["timeout"]["read"] == 3.0
     assert (req.headers.get("apiKey") == "test-only-key") == (service == "nvd")
     if service == "eol":
         assert req.url.path == "/api/python.json"
@@ -260,3 +267,75 @@ def test_intel_api_single_flight_and_security(tmp_path, monkeypatch):
         srv.auth_token = "test-only-auth"
         assert client.post(api + "osv").status_code == 401
         assert calls == ["eol"]
+
+
+def test_unspecified_retry_bucket_excludes_configured_failures():
+    call = SimpleNamespace(max_retries=2, retry_limits={"rate_limit": 5})
+    assert llm_client.retry_allowed(call, 503, 2, {"rate_limit": 2})
+    assert not llm_client.retry_allowed(call, 503, 4, {"rate_limit": 2, "": 2})
+    assert llm_client.retryable_for(call, 501) is False
+    call.retry_limits["server_error"] = 1
+    assert llm_client.retryable_for(call, 501)
+
+
+def test_agent_image_estimate_and_nonsticky_rejection():
+    pytest.importorskip("browser_use")
+    from browser_use.llm.messages import UserMessage, ContentPartTextParam, ContentPartImageParam, ImageURL
+    from wscan.agent_llm_budget import input_parts, IMAGE_INPUT_TOKENS
+    from pydantic import BaseModel
+    class Output(BaseModel):
+        text: str
+    sent = []
+    class Model:
+        async def ainvoke(self, *args, **kwargs):
+            sent.append(args)
+            return "ok"
+    spec = llm_gate.spec_for("ollama", ollama_url="http://127.0.0.1:11434")
+    call = SimpleNamespace(input_limit=1000, max_output=0, capabilities={})
+    model = llm_gate.guard_model(Model(), spec, role="agent", policy=llm_privacy.build_policy("local_only", False, ()), context_call=call)
+    small = [UserMessage(content="hello")]
+    image = [UserMessage(content=[ContentPartTextParam(text="page"), ContentPartImageParam(image_url=ImageURL(url="data:image/png;base64,AAAA"))])]
+    async def run():
+        await model.ainvoke(small, output_format=Output, session_id="demo")
+        with pytest.raises(llm_gate.LLMDenied):
+            await model.ainvoke([UserMessage(content="x" * 10000)])
+        await model.ainvoke(small)
+        call.input_limit = 100000
+        await model.ainvoke(image)
+        text, count = input_parts((image,), {}, strict=True)
+        assert count == 1
+        call.input_limit = (len(text) + 3) // 4 + IMAGE_INPUT_TOKENS - 1
+        with pytest.raises(llm_gate.LLMDenied):
+            await model.ainvoke(image)
+        call.input_limit = 100000
+        call.capabilities = {"context_window": {"state": "supported", "value": 100}}
+        with pytest.raises(llm_gate.LLMDenied):
+            await model.ainvoke(image)
+        assert len(sent) == 3
+    async def bounded():
+        await asyncio.wait_for(run(), 5)
+    asyncio.run(bounded())
+
+
+@pytest.mark.parametrize('service,data', [('eol', []), ('eol', [1, 2]), ('eol', [{'cycle': '3'}]), ('osv', {'message': 'error'}), ('osv', {'vulns': {}})])
+def test_intel_rejects_wrong_success_shapes(service, data):
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=data))) as client:
+            assert await component_intel.test_connection(service, base_url='http://127.0.0.1', client=client) == 'unreachable'
+    asyncio.run(run())
+
+
+
+def test_stream_unspecified_bucket_can_retry_after_rate_limits():
+    pg = generator(max_retries=2, retry_limits={"rate_limit": 5})
+    owner = SimpleNamespace()
+    events = iter([429, 429, 503, 200])
+    seen = []
+    async def invoke(*args):
+        code = next(events)
+        seen.append(code)
+        owner._last_call_bad_status = code if code != 200 else None
+        owner._last_call_retry_after = 0
+        return "ok" if code == 200 else None
+    result = asyncio.run(llm_client.run_stream_attempts(pg, owner, "x", invoke=invoke, purpose="test", role="payload", max_tokens=1))
+    assert result[0] == "ok" and seen == [429, 429, 503, 200]

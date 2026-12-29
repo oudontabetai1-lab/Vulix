@@ -423,3 +423,31 @@ def test_legacy_checkpoint_omits_usage(server, tmp_path):
     harness = AgentHarness(tmp_path, spec)
     assert "llm_usage" not in harness.state.to_dict()
     assert AgentHarness(tmp_path, spec, resume=True).state.llm_usage == {}
+
+
+@pytest.mark.asyncio
+async def test_real_agent_loop_exhausts_failures_without_sending(server, tmp_path, monkeypatch):
+    from browser_use import Agent
+    from browser_use.browser.session import BrowserSession
+    conn = LLMConnection(id="limited", provider="openai", raw_provider="openai", base_url=server.base,
+                         model="m", api_key_env="", input_limit=1)
+    scanner, owner, model = make(server, tokens=None, conn=conn)
+    agent = Agent(task="Public test", llm=model, use_vision=False, enable_signal_handler=False,
+                  file_system_path=str(tmp_path), max_failures=3, final_response_after_failure=False)
+    monkeypatch.setattr(BrowserSession, 'start', AsyncMock())
+    monkeypatch.setattr(agent, '_execute_initial_actions', AsyncMock())
+    monkeypatch.setattr(agent, '_register_skills_as_actions', AsyncMock())
+    monkeypatch.setattr(agent, 'close', AsyncMock())
+    attempts = []
+    async def step(*args, **kwargs):
+        attempts.append(1)
+        assert len(attempts) <= 4
+        try:
+            await model.ainvoke(MESSAGES)
+        except llm_gate.LLMDenied as exc:
+            await agent._handle_step_error(exc)
+        return False
+    monkeypatch.setattr(agent, '_execute_step', step)
+    await asyncio.wait_for(agent.run(max_steps=20), 10)
+    assert len(attempts) == agent.state.consecutive_failures == 3
+    assert server.sent == [] and scanner.llm_input_block_gaps

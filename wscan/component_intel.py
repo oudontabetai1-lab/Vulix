@@ -70,12 +70,24 @@ async def test_connection(service: str, *, base_url: str, timeout: float = 3.0,
             nonlocal status
             response = await client.get(*args, **kwargs, follow_redirects=False)
             status = response.status_code
+            if status == 200:
+                data = response.json()
+                if service == "eol" and (not isinstance(data, list) or not data or not all(isinstance(row, dict) and {"cycle", "eol"} <= row.keys() for row in data)):
+                    raise ValueError("invalid_eol")
+                if service == "osv" and (not isinstance(data, dict) or (data != {} and not isinstance(data.get("vulns"), list))):
+                    raise ValueError("invalid_osv")
             return response
 
         async def post(self, *args, **kwargs):
             nonlocal status
             response = await client.post(*args, **kwargs, follow_redirects=False)
             status = response.status_code
+            if status == 200:
+                data = response.json()
+                if service == "eol" and (not isinstance(data, list) or not data or not all(isinstance(row, dict) and {"cycle", "eol"} <= row.keys() for row in data)):
+                    raise ValueError("invalid_eol")
+                if service == "osv" and (not isinstance(data, dict) or (data != {} and not isinstance(data.get("vulns"), list))):
+                    raise ValueError("invalid_osv")
             return response
 
     if client is None:

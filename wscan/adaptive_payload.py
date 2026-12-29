@@ -446,6 +446,7 @@ class AdaptivePayloadEngine:
     _last_call_timeout = llm_client.CallLocal(False)
     _last_call_bad_status = llm_client.CallLocal(None)
     _last_call_error = llm_client.CallLocal(False)
+    _last_call_exception = llm_client.CallLocal(None)
     _last_call_refused = llm_client.CallLocal(False)
     _last_call_received_body = llm_client.CallLocal(False)
     _last_call_bad_body = llm_client.CallLocal("")
@@ -871,10 +872,12 @@ class AdaptivePayloadEngine:
             llm_budget.note_failure(exc)
             console.print("[yellow][AdaptiveAI] Ollama stream overall timeout[/yellow]")
             self._last_call_timeout = True
+            self._last_call_exception = exc
             return full or None
         except Exception as e:
             llm_budget.note_failure(e)
             self._last_call_error = True
+            self._last_call_exception = e
             console.print(f"[yellow][AdaptiveAI] Ollama error: {type(e).__name__}[/yellow]")
             return None
 
@@ -977,10 +980,12 @@ class AdaptivePayloadEngine:
             llm_budget.note_failure(exc)
             console.print("[yellow][AdaptiveAI] OpenAI stream overall timeout[/yellow]")
             self._last_call_timeout = True
+            self._last_call_exception = exc
             return full or None
         except Exception as e:
             llm_budget.note_failure(e)
             self._last_call_error = True
+            self._last_call_exception = e
             console.print(f"[yellow][AdaptiveAI] OpenAI error: {type(e).__name__}[/yellow]")
             return None
 
@@ -1019,6 +1024,7 @@ class AdaptivePayloadEngine:
             llm_budget.note_failure(exc)
             console.print("[yellow][AdaptiveAI] Claude timeout[/yellow]")
             self._last_call_timeout = True
+            self._last_call_exception = exc
             return None
         except Exception as e:
             llm_budget.note_failure(e)
@@ -1029,6 +1035,7 @@ class AdaptivePayloadEngine:
             self._last_call_bad_body = str(getattr(e, "body", "") or e)
             self._last_call_retry_after = llm_client._retry_after_seconds(getattr(e, "response", None))
             self._last_call_error = True
+            self._last_call_exception = e
             self._last_call_refused = llm_client.is_content_refusal(_sc, e)
             console.print(f"[yellow][AdaptiveAI] Claude error: {type(e).__name__}[/yellow]")
             return None
@@ -1073,9 +1080,11 @@ class AdaptivePayloadEngine:
             llm_budget.note_failure(exc)
             console.print("[yellow][AdaptiveAI] Gemini timeout[/yellow]")
             self._last_call_timeout = True
+            self._last_call_exception = exc
         except Exception as e:
             llm_budget.note_failure(e)
             self._last_call_error = True
+            self._last_call_exception = e
             console.print(f"[yellow][AdaptiveAI] Gemini error: {type(e).__name__}[/yellow]")
         return None
 
