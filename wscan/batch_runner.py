@@ -122,6 +122,10 @@ class BatchRunner:
         if not p.exists():
             raise FileNotFoundError(f"バッチファイルが見つかりません: {yaml_path}")
         data = yaml.safe_load(read_text_resilient(p)) or {}
+        sections = [data, data.get("global"), *(data.get("targets") or [])]
+        if any(isinstance(s, dict) and ({"execution", "execution_limits"} & s.keys()) for s in sections):
+            # 黙って落とすと、上限や確認が効くと思った検査が通常の検査として走る。
+            raise ValueError("batch は execution / execution_limits に対応していません。")
         global_cfg: dict = data.get("global", {})
         from wscan.capability_manifest import get_default_checks as _get_default_checks
         default_checks = global_cfg.get("checks")

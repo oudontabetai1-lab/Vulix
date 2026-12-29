@@ -4140,6 +4140,7 @@ async def run_scan(args):
     if args.no_monitor:
         # Simple mode - no web dashboard
         from wscan.engine import ScanEngine
+        from wscan.phase_gate import PhaseUnsupported
 
         try:
             engine = ScanEngine(**_engine_kwargs(None))
@@ -4152,6 +4153,10 @@ async def run_scan(args):
             args._scan_terminal_status = "aborted"
             _print_terminal_outcome(console, "aborted", "Scan interrupted before completion")
             raise
+        except PhaseUnsupported as exc:  # 何も送る前の拒否。内部の traceback は出さない
+            args._scan_terminal_status = "failed"
+            _print_terminal_outcome(console, "failed", escape(str(exc)))
+            return "failed"
         status = engine._terminal_status() if hasattr(engine, "_terminal_status") else "done"
         args._scan_terminal_status = status
         _print_terminal_outcome(
@@ -5181,6 +5186,7 @@ async def run_serve(args):
             _record_withheld(engine, monitor)
             if _scan_saved is not None and engine.payload_gen.config_snapshot.corrupt_blocked:
                 await monitor.emit_status(f"⚠ {engine.payload_gen.config_snapshot.unusable_reasons[-1]}", "warning")
+            monitor.open_phase_resume(engine)
             if hybrid_recon_errors:
                 engine.wave_errors.extend(hybrid_recon_errors)
             # アウトプットフォルダに送信された設定スナップショットを保存しておく
@@ -5336,6 +5342,7 @@ async def run_serve(args):
                     console, "failed", apply_url_masks(str(exc), getattr(exc, "_wscan_mask_rules", ()))
                 )
             finally:
+                monitor.release_phase_start()
                 monitor.scan_in_progress = False
                 # 終端結果通知（ポータルで設定された Webhook へ）。
                 try:
@@ -5585,7 +5592,12 @@ async def run_batch(args):
     console.print(f"\n[bold cyan][Batch] バッチスキャン開始[/bold cyan]")
     console.print(f"  定義ファイル: [cyan]{args.targets_file}[/cyan]")
 
-    runner = BatchRunner.load_from_yaml(args.targets_file)
+    try:
+        runner = BatchRunner.load_from_yaml(args.targets_file)
+    except ValueError as exc:  # 対応していない指定は、何も送る前に理由を出して失敗終了にする
+        from rich.markup import escape
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        sys.exit(1)
     # 送信ポリシーは batch の global 指定 > config 既定（未指定でも fail closed の local_only）
     for _k, _v in _llm_policy_kwargs(runner.global_kwargs).items():
         runner.global_kwargs.setdefault(_k, _v)

@@ -3543,11 +3543,15 @@ class ScanEngine:
 
     def _init_checkpoint(self) -> None:
         """チェックポイントを初期化する。``resume_dir`` 指定時は進捗を復元する。"""
-        if not self.enable_checkpoint:
-            return
         from wscan import checkpoint as cp
 
         owner = getattr(self, "phase_owner", None)
+        if getattr(self, "resume_dir", "") and not phase_gate.authority(owner):
+            from wscan.scan_resume import requires_execution
+            if requires_execution(cp.load_checkpoint(self.resume_dir)):
+                raise phase_gate.PhaseUnsupported(["execution_required"])
+        if not self.enable_checkpoint:
+            return
         owned_checkpoint = owner is not None and getattr(owner, "checkpoint_state", None) is not None
         if owned_checkpoint and not (phase_gate.authority(owner) and getattr(self, "resume_dir", "")):
             budget = getattr(getattr(self, "payload_gen", None), "scan_budget_state", None)
@@ -5034,10 +5038,14 @@ class ScanEngine:
 
             if phase_gate.finite_depth(self):
                 from . import phase_depth
-                if await phase_depth.run(self):
-                    # 有限の観測を終えたら送信を伴う検証へ進まず、ローカル出力だけ保存する。
-                    from .phase_contract import Phase
-                    self.phase_owner.advance_phase(Phase.FINALIZE)
+                try:
+                    if await phase_depth.run(self):
+                        # 有限の観測を終えたら送信を伴う検証へ進まず、ローカル出力だけ保存する。
+                        from .phase_contract import Phase
+                        self.phase_owner.advance_phase(Phase.FINALIZE)
+                        return
+                except AbortScan:  # 上限・中止。抜けると BaseException のまま serve ループが落ちる
+                    scan_aborted = self.scan_aborted = True
                     return
                 if self.monitor:
                     asyncio.run_coroutine_threadsafe(self._manual_payload_listener(), loop)

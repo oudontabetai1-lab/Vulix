@@ -1001,16 +1001,165 @@ class MonitorServer:
         d = self._scan_dir(scan_id)
         if d is None or not d.is_dir():
             return 404, "再開する検査が見つかりません。"
+        checks, args = self._engine_checks(config)
+        return scan_resume.request_error(
+            d, config, checks,
+            running=self._scan_running(scan_id), checkpoint=bool(args.get("enable_checkpoint", True)))
+
+    @staticmethod
+    def _engine_checks(config: dict) -> tuple[list, dict]:
+        """engine が実際に使う検査項目と、要求から作る engine 引数。"""
         from wscan.engine import resolve_engine_checks
         from wscan.settings_schema import engine_args_from_request
 
         checks = config.get("checks")
         args = engine_args_from_request(config, {})
-        return scan_resume.request_error(
-            d, config, resolve_engine_checks(
-                checks if isinstance(checks, list) else None, ctf_mode=args.get("ctf_mode"),
-                component_intel=args.get("enable_component_intel"), tls_scan=args.get("enable_tls_scan")),
-            running=self._scan_running(scan_id), checkpoint=bool(args.get("enable_checkpoint", True)))
+        return resolve_engine_checks(
+            checks if isinstance(checks, list) else None, ctf_mode=args.get("ctf_mode"),
+            component_intel=args.get("enable_component_intel"),
+            tls_scan=args.get("enable_tls_scan")), args
+
+    # ── 型付きの開始（権限付きの検査） ─────────────────────────────
+    _typed_owner = None
+    _typed_resume = None
+
+    def typed_scan_start(self, intent, config: dict, resolved: dict, approved_reads,
+                         client_ip: str) -> tuple[dict, int]:
+        """通常の開始の検査を通った要求を、権限付きの owner で受け付ける。
+
+        receipt を保存してから driver（serve の実行ループ）へ渡す。同じ要求の再送は保存済みの
+        receipt だけを返し、2 つ目の検査を作らない。
+        """
+        from wscan import phase_api, phase_contract as pc
+        from wscan.phase_settings import normalize_execution
+
+        if intent is None:
+            return phase_api.error("invalid_start_intent", 400)
+        if resolved.get("agent_mode") or resolved.get("hybrid_mode"):
+            return phase_api.error("unsupported_execution_contract", 422, reasons=["mode_unsupported"])
+        if str(resolved.get("output_dir") or "").strip():  # 検査 ID と出力先を一致させる
+            return phase_api.error("unsupported_execution_contract", 422,
+                                   reasons=["output_dir_unsupported"])
+        settings = normalize_execution(resolved)
+        if settings is None or isinstance(settings, pc.Rejection):
+            return phase_api.error("invalid_start_intent", 400)
+        resume_id = resolved.get("resume_scan_id") or ""
+        if intent.kind == pc.StartIntentKind.PHASE_RERUN:
+            return phase_api.error("unsupported_execution_contract", 422,
+                                   reasons=["continuation_not_available"])
+        if ((intent.kind == pc.StartIntentKind.START) == bool(resume_id)
+                or (resume_id and intent.source.scan_id != resume_id)):
+            return phase_api.error("invalid_start_intent", 400)
+        targets = settings.read_targets()
+        if targets and approved_reads != targets:
+            return phase_api.error("read_approval_required", 409, read_targets=targets)
+        if approved_reads and not targets:
+            return phase_api.error("invalid_start_intent", 400)
+
+        principal = self._execution_principal()
+        checks, _ = self._engine_checks(resolved)
+        source_dir = self._scan_dir(resume_id) if resume_id else None
+        lineage = (scan_resume.source_lineage(source_dir) if resume_id
+                   else phase_api.start_lineage(principal, intent.command_id))
+        try:  # 二重の開始の照合は、実行中かどうかより先
+            saved = lineage and phase_api.saved_start(OUTPUT_BASE, lineage, intent)
+        except Exception as exc:
+            _logger.warning("typed scan start lookup failed: %s", type(exc).__name__)
+            return phase_api.error("phase_storage_unavailable", 503)
+        if saved:
+            return self._typed_accepted(*saved)
+        if resume_id:
+            source, failed = scan_resume.phase_source_ingress_check(
+                source_dir, intent, output_base=OUTPUT_BASE,
+                target_url=str(resolved.get("url") or "").strip(), checks=checks,
+                running=self._scan_running(resume_id), capabilities=settings.capabilities)
+            if failed:
+                return phase_api.error(failed[1], failed[0])
+            limits = source[3].budget_ref.limits
+            if settings.limits is not None and any(limits.get(k) != v for k, v in settings.limits.items()):
+                # 上限は元の検査から引き継ぐ。違う値は渡せないので断る。
+                return phase_api.error("budget_limits_mismatch", 409)
+            from wscan.phase_depth import restart_available
+            if not restart_available(source[3], intent):
+                return phase_api.error("continuation_artifact_unavailable", 409)
+            artifacts = source[3].artifact_refs
+            if not artifacts or any(a.policy_revision == "policy-v1" for a in artifacts):
+                return phase_api.error("approval_required", 409)  # engine まで進んでいない検査
+        if self.scan_in_progress or self.scan_request_event.is_set():
+            return phase_api.error("scan_already_running", 409, scan_id=self.api_scan_id)
+        warnings = self.scan_warnings(resolved, config.get("confirm"))
+        warnings += self.withheld_secrets(resolved)
+        reserved = (self.reserved_scan_id, self.api_scan_id)
+
+        def reserve() -> str:
+            self.reserve_scan_id(resolved)
+            return str(OUTPUT_BASE / self.reserved_scan_id)
+
+        def accept(owner=None) -> None:
+            self._begin_scan_snapshot()
+            if owner is not None:
+                self.bind_phase_owner(owner)
+                self._typed_owner = owner
+            self.scan_request_data = _without_derived_keys(config)
+            self.scan_request_event.set()
+            assessment = str(config.get("assessment_id") or "").strip()
+            if assessment and len(self._scan_assessments) < 256:
+                self._scan_assessments[self.api_scan_id] = assessment
+            self.api_scan_status = "scanning"
+            self.api_findings = []
+            self.api_report_path = None
+            self.api_target = redact_event_data(config.get("url", "") or "")
+            self.api_phase = ""
+            self.api_progress = {"current": 0, "total": 0, "percent": 0}
+            self._audit("scan_start", client_ip, config.get("url", ""))
+
+        if resume_id:
+            # 再開の receipt は engine の方針指紋が要るので、driver が保存する。
+            reserve()
+            accept()
+            self._typed_resume = (intent, settings.read_plan)
+            return {"status": "accepted", "scan_id": self.api_scan_id,
+                    **({"warnings": warnings} if warnings else {})}, 200
+
+        _, (payload, status) = phase_api.commit_start(
+            intent, output_base=OUTPUT_BASE, principal=principal, validate=lambda: None,
+            driver=accept, config=resolved, checks=checks, reserve=reserve)
+        if status != 200 and not self.scan_request_event.is_set():
+            self.reserved_scan_id, self.api_scan_id = reserved  # 受け付けなければ ID を残さない
+        return self._typed_accepted(payload, status, warnings)
+
+    @staticmethod
+    def _typed_accepted(payload: dict, status: int, warnings=None) -> tuple[dict, int]:
+        if status != 200:
+            return payload, status
+        return {"status": "accepted", "scan_id": payload["receipt"]["identity"]["scan_id"],
+                "receipt": payload["receipt"], "execution_status": payload["status"],
+                "driver_dispatched": payload["driver_dispatched"],
+                **({"warnings": warnings} if warnings else {})}, status
+
+    def open_phase_resume(self, engine) -> None:
+        """受け付けた型付き再開を、送信前に canonical な再開として engine へ結ぶ。"""
+        resume, self._typed_resume = self._typed_resume, None
+        if resume:
+            from wscan import phase_depth
+            phase_depth.open_continuation(engine, *resume)
+            self.bind_phase_owner(engine.phase_owner)
+            self._typed_owner = engine.phase_owner
+
+    def release_phase_start(self) -> None:
+        """型付き開始の 1 回分を終える。engine が送信前の検査まで進まなければ中止を記録する。"""
+        self._typed_resume = None
+        owner, self._typed_owner = self._typed_owner, None
+        if owner is None:
+            return
+        try:
+            if owner.fact_provider is None:  # cancel だけでは stopping のまま残り、再開できない
+                owner.cancel_for_abort(self._execution_principal())
+                owner.finish_execution("aborted")
+        except Exception as exc:
+            _logger.warning("Unstarted run was not closed: %s", type(exc).__name__)
+        finally:
+            owner.close()
 
     def resume_dir(self, config: dict) -> str:
         """``resume_error`` を通った要求の、engine へ渡す元の出力先（再開でなければ空）。"""
@@ -2467,8 +2616,15 @@ class MonitorServer:
                 return conn_err
             notices = self.withheld_secrets(config)
             # 開始の時と同じ範囲の判定（設定の読み込みの時点で理由を見せる）。
-            scope_err = self._config_scope_error(restore_config_urls(config, self.default_scan_cfg))
-            return JSONResponse({"warnings": self.scan_warnings(config, ()),
+            restored = restore_config_urls(config, self.default_scan_cfg)
+            scope_err = self._config_scope_error(restored)
+            from wscan import phase_api, phase_settings
+            execution = (phase_settings.normalize_execution(restored)
+                         if phase_api.start_enabled() else None)
+            targets = (execution.read_targets()
+                       if isinstance(execution, phase_settings.Execution) else [])
+            return JSONResponse({**({"read_targets": targets} if targets else {}),
+                                 "warnings": self.scan_warnings(config, ()),
                                  **({"notices": notices} if notices else {}),
                                  **({"scope_error": scope_err} if scope_err else {})})
 
@@ -2535,7 +2691,8 @@ class MonitorServer:
                 return JSONResponse({"error": str(exc), "field": exc.field}, status_code=400)
             if resume_err := self.resume_error(resolved):
                 return JSONResponse(
-                    {"error": resume_err[1], "reason_code": "resume_rejected"}, status_code=resume_err[0])
+                    {"error": resume_err[1], "reason_code": scan_resume.rejection_code(resume_err[1])},
+                    status_code=resume_err[0])
             if budget_err := self.budget_error(resolved):
                 return JSONResponse({"error": budget_err, "reason_code": "invalid_llm_budget"}, status_code=400)
             if tv_err := self.test_values_error(resolved):
@@ -2561,7 +2718,11 @@ class MonitorServer:
                 )
 
             if phase_api.requests_execution(body, config):
-                payload, status = phase_api.public_start_denial()
+                if phase_api.start_enabled():
+                    payload, status = self.typed_scan_start(
+                        intent, config, resolved, body.get("approved_reads"), self._client_ip(request))
+                else:
+                    payload, status = phase_api.public_start_denial()
                 return JSONResponse(payload, status_code=status)
 
             # Reject instead of silently dropping a scan submitted while another
@@ -5500,7 +5661,8 @@ class MonitorServer:
             if resume_err := self.resume_error(resolved):
                 try:
                     asyncio.get_running_loop().create_task(
-                        self.emit("scan_rejected", rejection_data(resume_err[1], "resume_rejected")))
+                        self.emit("scan_rejected", rejection_data(
+                            resume_err[1], scan_resume.rejection_code(resume_err[1]))))
                 except RuntimeError:
                     pass
                 return
@@ -5541,10 +5703,17 @@ class MonitorServer:
                 return
             warnings = self.scan_warnings(resolved) + self.withheld_secrets(resolved)
             if wants_execution:
-                payload, status = phase_api.public_start_denial()
+                if phase_api.start_enabled():
+                    payload, status = self.typed_scan_start(
+                        intent, cfg, resolved, msg.get("approved_reads"), client_ip)
+                    message = "実行操作の開始を受け付けられませんでした。"
+                else:
+                    payload, status = phase_api.public_start_denial()
+                    message = "実行操作はまだ利用できません。"
                 asyncio.get_running_loop().create_task(self.emit(
-                    "scan_rejected", {**rejection_data("実行操作はまだ利用できません。"),
-                                      **payload, "status_code": status}))
+                    "scan_start_accepted" if status == 200 else "scan_rejected",
+                    {**rejection_data("" if status == 200 else message),
+                     **payload, "status_code": status}))
                 return
             if warnings:
                 try:

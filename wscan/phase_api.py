@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 
 from . import phase_contract as pc, phase_runtime as runtime
+from .phase_settings import normalize_execution
 
 MAX_COMMAND_BYTES = 16 * 1024
 MAX_START_BYTES = 256 * 1024
@@ -71,6 +72,26 @@ async def read_command(request):
     return decode(bytes(raw))
 
 
+def start_enabled() -> bool:
+    """権限付きの開始を受けるか。公開するまで閉じ、設定・環境変数・要求からは開けない。"""
+    return False
+
+
+def _checked_intent(raw, config):
+    """``config.execution`` の変換結果で開始要求を検証する。``(intent, 設定)`` か拒否。"""
+    settings = normalize_execution(config)
+    if settings is None:
+        return pc.Rejection("invalid_start_intent", "config.execution required")
+    if isinstance(settings, pc.Rejection):
+        return settings
+    intent = pc.validate_start_intent(raw, capabilities=settings.capabilities)
+    if isinstance(intent, pc.Rejection):
+        return intent
+    if intent.execution != settings.spec:
+        return pc.Rejection("invalid_start_intent", "execution differs from config")
+    return intent, settings
+
+
 def typed_start(body):
     """従来の要求は None。明示要求は欠損・重複した設定を補完しない。"""
     if not isinstance(body, dict):
@@ -81,14 +102,18 @@ def typed_start(body):
     if not _START_KEYS.intersection(body):
         return None
     if ("config" not in body or not _START_KEYS.issubset(body)
-            or set(body) - {"config", "command_id", "start_intent", "action"}
+            or set(body) - {"config", "command_id", "start_intent", "action",
+                            *(("approved_reads",) if start_enabled() else ())}
             or not isinstance(config, dict) or not isinstance(body["start_intent"], dict)):
         return pc.Rejection("invalid_start_intent", "typed start envelope required")
     raw = body["start_intent"]
     if (raw.get("command_id") != body["command_id"] or raw.get("config") != config
             or not isinstance(raw.get("execution"), dict)):
         return pc.Rejection("invalid_start_intent", "start identity or configuration mismatch")
-    return pc.validate_start_intent(raw)
+    if not start_enabled():
+        return pc.validate_start_intent(raw)
+    checked = _checked_intent(raw, config)
+    return checked if isinstance(checked, pc.Rejection) else checked[0]
 
 
 def requests_execution(*bodies) -> bool:
@@ -210,34 +235,73 @@ def execute(owner, scan_id, body, principal):
     return {"receipt": receipt_view(result), "phase_execution": owner.read_only_projection()}, 200
 
 
-def commit_start(intent, *, output_base, principal, validate, driver):
-    """非公開の開始受付。既存検査を毎回実行し、永続 receipt の後で一度だけ起動する。"""
+def _start_keys(principal, command_id):
+    # 要求 ID に安定した系譜を対応付ける。再起動後も新しい検査を採番しない。
+    return hashlib.sha256((principal + "\0" + command_id).encode()).hexdigest()[:32]
+
+
+def start_lineage(principal, command_id):
+    return "lineage-" + _start_keys(principal, command_id)
+
+
+def saved_start(output_base, lineage_id, intent):
+    """受理済みの同じ開始要求の応答。未受理なら None。何も作らず、起動もしない。"""
+    base = Path(output_base)
+    if not runtime._lineage_head_path(base, lineage_id).exists():
+        return None
+    with runtime._lineage_commit_lock(base, lineage_id):
+        head = runtime.reconcile_lineage_head(base, lineage_id)
+    if not head.reconciled or head.head_state is None:
+        return error("phase_storage_unavailable", 503)
+    receipt = head.receipt_index.get(intent.command_id)
+    if receipt is None:
+        return None
+    if receipt.request_fingerprint != pc.command_fingerprint(intent):
+        return error("command_id_conflict", 409)
+    return {"receipt": receipt_view(receipt), "receipts": receipts(head.head_state),
+            "status": head.head_state.status.value, "driver_dispatched": None}, 200
+
+
+def commit_start(intent, *, output_base, principal, validate, driver,
+                 config=None, checks=None, reserve=None):
+    """非公開の開始受付。上限と読み取り計画まで owner へ渡し、永続 receipt の後で一度だけ起動する。
+
+    ``config`` は実 URL へ戻した設定（省略は要求の設定）。``reserve`` は新規のときだけ呼び、
+    検査の出力先を返す。
+    """
     if failed := validate():
         return None, rejection(failed)
-    validated = pc.validate_start_intent(intent)
-    if isinstance(validated, pc.Rejection):
-        return None, rejection(validated)
+    if config is None:
+        config = intent.get("config") if isinstance(intent, dict) else intent.config
+    checked = _checked_intent(intent, config)
+    if isinstance(checked, pc.Rejection):
+        return None, rejection(checked)
+    validated, settings = checked
     if validated.kind != pc.StartIntentKind.START:
         return None, error("unsupported_execution_contract", 422, reasons=["continuation_not_available"])
-    # 要求 ID に安定した保存先を対応付ける。再起動後も新しい検査を採番しない。
-    key = hashlib.sha256((principal + "\0" + validated.command_id).encode()).hexdigest()[:32]
-    directory = Path(output_base) / ("scan-" + key)
+    lineage_id = start_lineage(principal, validated.command_id)
     owner = None
     try:
+        if saved := saved_start(output_base, lineage_id, validated):
+            return None, saved
+        directory = Path(reserve()) if reserve else Path(output_base) / ("scan-" + lineage_id[len("lineage-"):])
         owner, result = runtime.PhaseRunOwner.start_new(
-            output_base=output_base, scan_dir=directory, lineage_id="lineage-" + key,
-            target_url=validated.config["url"], checks=validated.config.get("checks") or [],
-            intent=validated)
+            output_base=output_base, scan_dir=directory, lineage_id=lineage_id,
+            target_url=str(config["url"]).strip(),
+            checks=list(checks if checks is not None else config.get("checks") or []),
+            intent=validated, capabilities=settings.capabilities, budget_limits=settings.limits)
         if isinstance(result, pc.Rejection):
             return None, rejection(result)
-        if owner is not None:
-            driver(owner)
+        if owner is None:  # 並行した同じ要求が先に保存した
+            return None, saved_start(output_base, lineage_id, validated)
+        if settings.read_plan is not None:
+            owner._read_plan = settings.read_plan
+        driver(owner)
         _, state, _, err = runtime._load_checkpoint_execution(directory)
         if err or state is None:
             raise runtime.PhaseStorageError("start state unavailable")
         return owner, ({"receipt": receipt_view(result), "receipts": receipts(state),
-                       "status": state.status.value,
-                       "driver_dispatched": True if owner is not None else None}, 200)
+                        "status": state.status.value, "driver_dispatched": True}, 200)
     except Exception as exc:
         # receipt が残っていれば、同じ ID の再送は driver を動かさずその receipt を返す。
         _LOG.warning("typed scan start failed: %s", type(exc).__name__)
