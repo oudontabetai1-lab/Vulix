@@ -935,3 +935,51 @@ console.log(JSON.stringify({
     assert result["late"]["isolatedReason"] == "different_assessment"
     assert len(result["originEntries"]) == 1
     assert "SECRET" not in json.dumps(result["originEntries"])
+
+
+def test_workspace_target_display_url_redacts_secrets_and_keeps_normal_urls():
+    """ヘッダー対象 URL 表示（wsTargetValue）が既存伏せ字関数の再利用で秘密を隠し、通常 URL を維持する。"""
+    result = _node_json(r"""
+const fs = require('fs'), vm = require('vm');
+const ctx = { URL, URLSearchParams, console, document: { getElementById: () => null } };
+ctx.window = ctx;
+for (const f of ['summary-reader.js', 'findings-module.js', 'crawl-module.js', 'workspace-module.js']) {
+  vm.runInNewContext(fs.readFileSync(`templates/ui/${f}`, 'utf8'), ctx);
+}
+const ws = ctx.VulixWorkspaceModule;
+const targetEl = { textContent: '', title: '', dataset: {} };
+const doc = {
+  getElementById: (id) => (id === 'wsTargetValue' ? targetEl : null),
+  querySelector: () => null,
+  querySelectorAll: () => [],
+};
+const ctrl = ws.createWorkspaceController({ document: doc, window: ctx, api: null });
+const cases = [
+  'http://b.invalid',
+  'https://example.test/app?page=2',
+  'http://u:MARKER_U@a.invalid/p?token=MARKER_T',
+  'http://a.invalid/p?session=MARKER_S&key=MARKER_K',
+  'http://a.invalid/p;jsessionid=MARKER_J',
+  'http://a.invalid/p?next=//u:MARKER_E@b.invalid/',
+  'http:////u:MARKER_B1@a.invalid/p',
+  'ftp:////u:MARKER_B2@a.invalid/p',
+  'ws:////u:MARKER_B3@a.invalid/p',
+  '//u:MARKER_B4@a.invalid/p',
+];
+const rows = cases.map((raw) => {
+  ctrl.syncScanContext({ status: 'scanning', scan_id: 's1', target: raw });
+  return { raw, fn: ws.redactTargetDisplayUrl(raw), text: targetEl.textContent, title: targetEl.title };
+});
+ctrl.destroy();
+console.log(JSON.stringify(rows));
+""")
+    by_raw = {r["raw"]: r for r in result}
+    assert by_raw["http://b.invalid"]["text"] == "http://b.invalid"
+    assert by_raw["https://example.test/app?page=2"]["text"] == "https://example.test/app?page=2"
+    assert by_raw["http://u:MARKER_U@a.invalid/p?token=MARKER_T"]["text"] == "http://<redacted>@a.invalid/p?token=<redacted>"
+    assert by_raw["http://a.invalid/p?session=MARKER_S&key=MARKER_K"]["text"] == "http://a.invalid/p?session=<redacted>&key=<redacted>"
+    assert by_raw["http://a.invalid/p;jsessionid=MARKER_J"]["text"] == "http://a.invalid/p;jsessionid=<redacted>"
+    assert by_raw["http:////u:MARKER_B1@a.invalid/p"]["text"] == "[redacted-url]"
+    for r in result:
+        assert r["text"] == r["title"] == r["fn"]
+        assert "MARKER_" not in r["text"] and "MARKER_" not in r["title"]

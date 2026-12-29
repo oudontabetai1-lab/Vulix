@@ -1192,3 +1192,74 @@ def test_advisor_catalog_preserves_live_raw_page_id_and_prose_titles():
     res = resolve_context(scope, [{"kind": "page", "item_id": "page_0"}, {"kind": "page", "item_id": "page_1"}], scan_data)
     assert all(not item.missing for item in res.items)
     assert "SECRET_TOK_1" not in json.dumps(res.to_dict(), ensure_ascii=False)
+
+
+def test_crawl_review_int_forms_and_page_item_count_normalization():
+    """crawl review 由来の整数 forms や欠落・不正値でも TypeError にならず件数を正規化する。"""
+    from wscan.context_chat import _count_page_items, list_attachable_catalog, make_scope, resolve_context
+
+    # 1. 共通件数ヘルパの境界値（整数・list・欠落・不正値）
+    assert _count_page_items(3) == 3
+    assert _count_page_items(0) == 0
+    assert _count_page_items(-2) == 0
+    assert _count_page_items(True) == 0
+    assert _count_page_items(False) == 0
+    assert _count_page_items([{"action": "/a"}, {"action": "/b"}]) == 2
+    assert _count_page_items([]) == 0
+    assert _count_page_items(None) == 0
+    assert _count_page_items("invalid") == 0
+    assert _count_page_items({"action": "/a"}) == 0
+
+    # 2. crawl review と同じ整数 forms を持つページを添付しても TypeError にならず actions_count が入る
+    scan_data = {
+        "scan_id": "scan_cr_int",
+        "context": {"assessment_id": "assess_cr", "scan_id": "scan_cr_int", "project_id": "default"},
+        "status": "scanning",
+        "pages": [
+            {"url": "http://example.test/login", "title": "Login", "forms": 2, "depth": 1, "params": 0},
+            {"url": "http://example.test/empty", "title": "Empty", "forms": 0, "depth": 1, "params": 0},
+            {"url": "http://example.test/neg", "title": "Neg", "forms": -1, "depth": 1, "params": 0},
+            {"url": "http://example.test/bool", "title": "Bool", "forms": True, "depth": 1, "params": 0},
+            {"url": "http://example.test/bad", "title": "Bad", "forms": "not-a-count", "depth": 1, "params": 0},
+            {"url": "http://example.test/missing", "title": "Missing", "depth": 1, "params": 0},
+        ],
+    }
+    scope = make_scope("assess_cr", "scan_cr_int")
+    cat = list_attachable_catalog(scope, scan_data)
+    by_url = {p["url"]: p for p in cat["pages"]}
+    assert "dom_or_forms_unavailable" not in by_url["http://example.test/login"]["missing_fields"]
+    for u in (
+        "http://example.test/empty",
+        "http://example.test/neg",
+        "http://example.test/bool",
+        "http://example.test/bad",
+        "http://example.test/missing",
+    ):
+        assert "dom_or_forms_unavailable" in by_url[u]["missing_fields"], u
+
+    res = resolve_context(
+        scope,
+        [{"kind": "page", "item_id": p["item_id"]} for p in cat["pages"]],
+        scan_data,
+    )
+    resolved_by_url = {item.summary["url"]: item for item in res.items}
+    assert resolved_by_url["http://example.test/login"].summary["actions_count"] == 2
+    for u in (
+        "http://example.test/empty",
+        "http://example.test/neg",
+        "http://example.test/bool",
+        "http://example.test/bad",
+        "http://example.test/missing",
+    ):
+        assert resolved_by_url[u].summary["actions_count"] == 0, u
+
+    # 3. 従来から動いていた list forms のページは添付 ID・actions_count とも不変
+    legacy_scan = _sample_scan_data(assessment_id="assess_a", scan_id="scan_001")
+    legacy_scope = make_scope("assess_a", "scan_001")
+    legacy_cat = list_attachable_catalog(legacy_scope, legacy_scan)
+    legacy_page = legacy_cat["pages"][0]
+    assert legacy_page["item_id"] == "page_login"
+    legacy_res = resolve_context(legacy_scope, [{"kind": "page", "item_id": legacy_page["item_id"]}], legacy_scan)
+    assert legacy_res.items[0].item_id == "page_login"
+    assert legacy_res.items[0].evidence_id == "ev:page:page_login"
+    assert legacy_res.items[0].summary["actions_count"] == 1

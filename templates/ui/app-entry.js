@@ -361,6 +361,30 @@
     return redactDisplayUrl(masked);
   }
 
+  // 対象 URL の表示用マスク。既存の redactText と findings/crawl 側の URL 伏せ字関数を組み合わせて
+  // 再利用し、既存の http://<redacted>@host 表示を保ちつつ壊れた URL や埋め込み userinfo を隠す。
+  function redactTargetDisplayUrl(raw) {
+    if (typeof raw !== 'string') return '';
+    const str = raw.trim();
+    if (!str) return '';
+    const linkFn = (global.VulixFindingsModule && typeof global.VulixFindingsModule.redactDisplayUrl === 'function')
+      ? global.VulixFindingsModule.redactDisplayUrl
+      : ((global.VulixCrawlModule && typeof global.VulixCrawlModule.redactLinkUrl === 'function')
+        ? global.VulixCrawlModule.redactLinkUrl : null);
+    if (linkFn && linkFn(str) === '[redacted-url]') return '[redacted-url]';
+    const base = redactText(str);
+    if (!linkFn || !base || base === '（URL非表示）') return base;
+    const lead = base.match(/^(https?:\/\/)<redacted>@/i);
+    const checkTarget = lead ? (lead[1] + base.slice(lead[0].length)) : base;
+    const checked = linkFn(checkTarget);
+    if (checked === '[redacted-url]') return '[redacted-url]';
+    if (checked === checkTarget) return base;
+    if (lead && checked.slice(0, lead[1].length).toLowerCase() === lead[1].toLowerCase()) {
+      return lead[0] + checked.slice(lead[1].length);
+    }
+    return checked;
+  }
+
   function getActiveScanId() {
     const currentRoute = parseRoute(global.location.hash);
     if (currentRoute && currentRoute.scanId && /^[A-Za-z0-9._-]+$/.test(currentRoute.scanId)) {
@@ -488,7 +512,7 @@
     // 配信元が示さないモードは推測しない。
     const mode = state.mode || (currentScanStatus && currentScanStatus.mode) || '';
     const rawTarget = state.target || state.target_url || (currentScanStatus && (currentScanStatus.target || currentScanStatus.target_url)) || '';
-    const safeTarget = rawTarget ? redactText(rawTarget) : '';
+    const safeTarget = rawTarget ? redactTargetDisplayUrl(rawTarget) : '';
     const statusMessage = redactText(String((currentScanStatus && currentScanStatus.message) || ''));
     const phase = state.phase || (currentScanStatus && currentScanStatus.phase) || '';
 
@@ -1681,6 +1705,7 @@
     renderScanStatusBar,
     getScanStatus: () => currentScanStatus,
     redactDisplayUrl,
+    redactTargetDisplayUrl,
     activateRoute,
     updateNavCounts,
     updateNavCount,

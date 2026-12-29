@@ -2050,3 +2050,101 @@ def test_e2e_findings_card_detail_and_external_open_link_f9(ui_harness: UIHarnes
         ui_harness.assert_no_errors(page)
     finally:
         page.close()
+
+
+def test_audit_actions_js_matches_audit_detail_allowlist():
+    """監査画面の auditActions と wscan.audit_detail.AUDIT_DETAIL_ACTIONS の一覧が完全一致すること。"""
+    import subprocess
+    from wscan.audit_detail import AUDIT_DETAIL_ACTIONS
+
+    script = r"""
+const fs = require('fs'), vm = require('vm');
+const ctx = { console, document: { createElement: (t) => ({ tagName: t, children: [], append(...a){ this.children.push(...a); }, appendChild(a){ this.children.push(a); return a; }, replaceChildren(...a){ this.children = a; }, addEventListener(){}, setAttribute(){} }) } };
+ctx.window = ctx;
+for (const f of ['summary-reader.js', 'history-labels.js', 'summary-modules.js']) {
+  vm.runInNewContext(fs.readFileSync(`templates/ui/${f}`, 'utf8'), ctx);
+}
+const actions = ctx.VulixSummaryModules.auditActions;
+console.log(JSON.stringify(actions));
+"""
+    res = subprocess.run(["node", "-e", script], cwd=ROOT, capture_output=True, text=True, check=True)
+    actions = json.loads(res.stdout)
+    assert set(actions.keys()) == set(AUDIT_DETAIL_ACTIONS), (
+        sorted(AUDIT_DETAIL_ACTIONS - set(actions.keys())),
+        sorted(set(actions.keys()) - AUDIT_DETAIL_ACTIONS),
+    )
+    for k, label in actions.items():
+        assert isinstance(label, str) and label.strip() and label != "その他操作", (k, label)
+    assert actions["server_intel_test"] != "その他操作"
+
+
+def test_e2e_header_target_urls_redact_secrets_without_altering_normal_urls(ui_harness: UIHarness):
+    """ヘッダーの wsTargetValue と .scan-target-url（textContent/title）が秘密を隠し通常 URL を維持する。"""
+    require_browser()
+    scan_broken = "scan_hdr_broken"
+    scan_userinfo = "scan_hdr_userinfo"
+    scan_normal = "scan_hdr_normal"
+    url_broken = "http:////u:MARKER_HDR_BR@a.invalid/p?session=MARKER_HDR_S"
+    url_userinfo = "http://u:MARKER_HDR_UI@a.invalid/p?token=MARKER_HDR_TOK"
+    url_embedded = "http://a.invalid/p?session=MARKER_HDR_EMB1&next=//u:MARKER_HDR_EMB2@b.invalid/"
+    url_normal = "http://b.invalid/app?page=2"
+    _seed_scan(ui_harness.output_dir, scan_broken, target=url_broken)
+    _seed_scan(ui_harness.output_dir, scan_userinfo, target=url_userinfo)
+    _seed_scan(ui_harness.output_dir, scan_normal, target=url_normal)
+
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1440])
+    try:
+        # 1. 壊れた URL: wsTargetValue と .scan-target-url の双方（textContent/title）で [redacted-url]
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_broken}", wait_until="domcontentloaded")
+        page.wait_for_function(
+            "() => (document.querySelector('#scanContext .scan-target-url')?.textContent || '') === '[redacted-url]'"
+        )
+        page.wait_for_function(
+            "() => (document.getElementById('wsTargetValue')?.textContent || '') === '[redacted-url]'"
+        )
+        hdr_html = page.locator("header[role='banner']").evaluate("el => el.outerHTML")
+        assert "MARKER_HDR_BR" not in hdr_html and "MARKER_HDR_S" not in hdr_html
+        assert page.locator("#scanContext .scan-target-url").get_attribute("title") == "[redacted-url]"
+        assert page.locator("#wsTargetValue").get_attribute("title") == "[redacted-url]"
+        assert page.locator("#breadcrumbScan").inner_text() == f"Scan {scan_broken}"
+
+        # 2. userinfo 付き URL: 既存の http://<redacted>@a.invalid 表示を維持しつつ秘密を隠す
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_userinfo}", wait_until="domcontentloaded")
+        page.wait_for_function(
+            "() => (document.querySelector('#scanContext .scan-target-url')?.textContent || '').startsWith('http://<redacted>@a.invalid')"
+        )
+        page.wait_for_function(
+            "() => (document.getElementById('wsTargetValue')?.textContent || '').startsWith('http://<redacted>@a.invalid')"
+        )
+        hdr_html2 = page.locator("header[role='banner']").evaluate("el => el.outerHTML")
+        assert "MARKER_HDR_UI" not in hdr_html2 and "MARKER_HDR_TOK" not in hdr_html2
+
+        # 3. 埋め込み //user@ と機密クエリをライブ更新経由で渡しても両方から漏れない
+        page.evaluate(
+            """(u) => {
+              window.VulixAppEntry.renderScanStatusBar({
+                scan_id: 'scan_hdr_live', status: 'scanning', target: u, server_id: 's1'
+              });
+            }""",
+            url_embedded,
+        )
+        page.wait_for_function(
+            "() => (document.querySelector('#scanContext .scan-target-url')?.textContent || '').includes('session=<redacted>')"
+        )
+        hdr_html3 = page.locator("header[role='banner']").evaluate("el => el.outerHTML")
+        assert "MARKER_HDR_EMB1" not in hdr_html3 and "MARKER_HDR_EMB2" not in hdr_html3
+        assert "session=<redacted>" in page.locator("#wsTargetValue").inner_text()
+
+        # 4. 普通の URL は今と同じ表示を維持
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_normal}", wait_until="domcontentloaded")
+        page.wait_for_function(
+            "(u) => (document.querySelector('#scanContext .scan-target-url')?.textContent || '') === u",
+            arg=url_normal,
+        )
+        page.wait_for_function(
+            "(u) => (document.getElementById('wsTargetValue')?.textContent || '') === u",
+            arg=url_normal,
+        )
+        ui_harness.assert_no_errors(page)
+    finally:
+        page.close()
