@@ -217,8 +217,8 @@ def test_per_visit_outcomes_preserved_and_depth_expansion_does_not_rerun_old_dec
     explore_visit_1 = owner.execution_state.phase_visit_id
     assert explore_visit_1 != discover_visit_1
 
-    # 旧 decision の再実行は admit_action で 0 送信拒否される。
-    rerun = owner.admit_action(owner.make_work_ref(hdr_work_id), persist_intent=True)
+    # 旧 decision の再実行は明示 reject_completed=True で 0 送信拒否される。
+    rerun = owner.admit_action(owner.make_work_ref(hdr_work_id), persist_intent=True, reject_completed=True)
     assert rerun.allowed is False
     assert rerun.reason_code == "work_already_completed"
 
@@ -360,3 +360,105 @@ def test_recording_only_coverage_projection_stays_unknown(tmp_path: Path):
     )
     assert rec_owner.read_only_projection() == before
     assert before["coverage"]["fulfillment"] == "unknown"
+
+
+def test_gap_refs_allowlist_strips_urls_and_secrets_without_persisting_raw_text(tmp_path: Path):
+    """gap_refs は固定理由コードと検査名のみ保存し、生 URL・資格情報・秘密を永続化しない。"""
+    owner = _owner(tmp_path, depth=pc.Depth.FULL, name="rf9")
+    owner.advance_phase(pc.Phase.EXPLORE)
+    owner.advance_phase(pc.Phase.VALIDATE)
+    scan_dir = tmp_path / "rf9"
+    ledger = ProbeLedger(scan_dir, owner.identity.scan_id)
+    ledger.manifest.note_gap("custom_gap:https://user:s3cr3t@secret.local/path?token=TOK999")
+
+    engine = ScanEngine(url=URL, checks=["xss"], llm_provider="none", phase_owner=owner, output_dir=str(scan_dir))
+    engine.probe_ledger = ledger
+    engine.wave_errors = [
+        "phase_custom:https://user:s3cr3t@internal.example.com/api?token=SECRET123",
+        "llm_exhausted:stop:default:https://api.example.com/?api_key=sk-1234567890",
+        "phase_document_not_judged",
+    ]
+    engine._phase_authority_active = True
+    engine._finish_phase_recording("done")
+
+    saved_gaps = cp.load_checkpoint(scan_dir).execution["coverage"]["gap_refs"]
+    joined = " ".join(saved_gaps)
+    for forbidden in ("https://", "s3cr3t", "SECRET123", "sk-1234567890", "TOK999", "internal.example.com", "secret.local"):
+        assert forbidden not in joined
+    assert "phase_document_not_judged" in saved_gaps
+    assert any(g.startswith("phase_gap:") or g == "phase_error" for g in saved_gaps)
+
+
+def test_planned_gaps_recomputed_head_parity_checked_and_sync_error_still_finalizes(tmp_path: Path):
+    """計画 gap は毎回再計算、永続 gap は維持、head parity 検査、sync 例外時も安全終端化。"""
+    import json
+
+    # 1) Quick 段階の unknown_plan:xss は Full 拡張後の完全実行で消え、永続 gap は残る。
+    owner = _owner(tmp_path, depth=pc.Depth.QUICK, name="rf10-recomp")
+    rec_quick = check_coverage.reconcile_evidence(
+        planned={"hdr-1": {"check": "security_headers", "role": "discover", "rules": ["hsts"], "executed": True}},
+        recorded={"hdr-1": [{"check": "security_headers", "role": "discover", "decision_version": "1", "decision_rule": "hsts", "outcome": "no_match"}]},
+        selected=["security_headers", "xss"],
+    )
+    cov_q = owner.update_coverage(rec_quick, selected_checks=["security_headers", "xss"], frontier=pc.FrontierState.OPEN)
+    assert "unknown_plan:xss" in cov_q.gap_refs
+
+    owner.apply_command(pc.ControlCommand(
+        command_id="cmd-rf10-pause", identity=owner.identity,
+        expected_revision=owner.revision, kind=pc.ControlCommandKind.PAUSE,
+    ))
+    owner.apply_command(pc.ContinueWithDepthCommand(
+        command_id="cmd-rf10-full", identity=owner.identity,
+        expected_revision=owner.revision, expected_plan_revision=owner.execution_state.plan_revision,
+        phase_visit_id=owner.execution_state.phase_visit_id, target_depth=pc.Depth.FULL,
+    ))
+    rec_full = check_coverage.reconcile_evidence(
+        planned={
+            "hdr-1": {"check": "security_headers", "role": "discover", "rules": ["hsts"], "executed": True},
+            "xss-1": {"check": "xss", "role": "attack", "rules": ["reflected"], "executed": True},
+        },
+        recorded={
+            "hdr-1": [{"check": "security_headers", "role": "discover", "decision_version": "1", "decision_rule": "hsts", "outcome": "no_match"}],
+            "xss-1": [{"check": "xss", "role": "attack", "decision_version": "1", "decision_rule": "reflected", "outcome": "no_match"}],
+        },
+        selected=["security_headers", "xss"],
+    )
+    cov_f = owner.update_coverage(rec_full, selected_checks=["security_headers", "xss"], frontier=pc.FrontierState.CLOSED)
+    assert "unknown_plan:xss" not in cov_f.gap_refs
+    assert cov_f.full_fulfillment == pc.CoverageFulfillment.SATISFIED
+
+    # 永続 gap (llm_budget:scan_budget) は再計算後も保持される。
+    owner.record_llm_budget_exhausted("scan_budget", ("llm_tokens",))
+    cov_after = owner.update_coverage(rec_full, selected_checks=["security_headers", "xss"], frontier=pc.FrontierState.CLOSED)
+    assert "llm_budget:scan_budget" in cov_after.gap_refs
+    assert cov_after.full_fulfillment == pc.CoverageFulfillment.PARTIAL
+
+    # 2) stale head epoch では update_coverage / record_llm_budget_exhausted が head を上書きしない。
+    owner_stale = _owner(tmp_path, depth=pc.Depth.FULL, name="rf10-stale")
+    head_path = tmp_path / ".phase_lineages" / f"{owner_stale.lineage_id}.head.json"
+    ptr = json.loads(head_path.read_text(encoding="utf-8"))
+    ptr["owner_epoch"] = 99
+    head_path.write_text(json.dumps(ptr), encoding="utf-8")
+    owner_stale.update_coverage(rec_full, selected_checks=["security_headers", "xss"], frontier=pc.FrontierState.CLOSED)
+    assert json.loads(head_path.read_text(encoding="utf-8"))["owner_epoch"] == 99
+    owner_stale.record_llm_budget_exhausted("scan_budget", ("llm_tokens",))
+    assert json.loads(head_path.read_text(encoding="utf-8"))["owner_epoch"] == 99
+
+    # 3) _sync_phase_coverage 例外時でも finish_execution が走り安全側 PARTIAL で終端化する。
+    owner_err = _owner(tmp_path, depth=pc.Depth.FULL, name="rf10-err")
+    owner_err.advance_phase(pc.Phase.EXPLORE)
+    owner_err.advance_phase(pc.Phase.VALIDATE)
+    engine_err = ScanEngine(url=URL, checks=["xss"], llm_provider="none", phase_owner=owner_err, output_dir=str(tmp_path / "rf10-err"))
+
+    class _BrokenLedger:
+        manifest = None
+        evidence_incomplete = False
+
+        def completion_summary(self, *_a, **_kw):
+            raise RuntimeError("ledger broken")
+
+    engine_err.probe_ledger = _BrokenLedger()
+    engine_err._phase_authority_active = True
+    engine_err._finish_phase_recording("done")
+    assert owner_err.execution_state.status == pc.Status.PARTIAL
+    assert "phase_coverage_sync_failed" in engine_err.wave_errors

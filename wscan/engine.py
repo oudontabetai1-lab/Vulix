@@ -3477,9 +3477,15 @@ class ScanEngine:
         if phase_gate.authority(owner):
             if not getattr(self, "_phase_authority_active", False):
                 return
+            effective_status = status
             try:
                 self._sync_phase_coverage(status=status)
-                owner.finish_execution(status)
+            except Exception:
+                self.wave_errors.append("phase_coverage_sync_failed")
+                if effective_status == "done":
+                    effective_status = "incomplete"
+            try:
+                owner.finish_execution(effective_status)
             except Exception:
                 # 終端を保存できなくても、ローカルのレポートは続ける。
                 self.wave_errors.append("phase_finish_failed")
@@ -7592,7 +7598,9 @@ class ScanEngine:
         grant_remaining_seconds: float | None = None, session_remaining_seconds: float | None = None, input_fn=None,
     ) -> bool:
         """権限付き実行の CLI 確認待ち。EOF・中断・timeout は不承認（fail-closed）として確定する。"""
+        import contextlib as _ctxlib
         from dataclasses import replace as _replace
+        import threading as _threading
         from wscan import phase_contract as pc
         import uuid as _uuid
 
@@ -7611,17 +7619,62 @@ class ScanEngine:
         cap = float(pc.DEFAULT_CONFIRMATION_TIMEOUT_SECONDS)
         wait_sec = min(cap if timeout is None else min(cap, max(0.0, float(timeout))),
                        max(0.0, conf.expires_at_utc - time.time()))
+        loop = asyncio.get_running_loop()
+        done_ev = asyncio.Event()
+        result_box: dict = {}
+        timed_out = [False]
+        def _read_stdin_line(prompt: str) -> str:
+            # Python 3.12 では daemon thread が sys.stdin の BufferedReader ロックを握ったまま
+            # 終了すると _enter_buffered_busy で SIGABRT する。OS の生 fd (os.read) で 1 byte ずつ
+            # 読めば POSIX/Windows 共通で BufferedReader ロックを取らず安全に終了できる。
+            import os as _os
+            import sys as _sys
+            try:
+                fd = _sys.stdin.fileno()
+            except Exception:
+                return input(prompt)
+            if prompt:
+                with _ctxlib.suppress(Exception):
+                    _sys.stdout.write(prompt)
+                    _sys.stdout.flush()
+            buf = bytearray()
+            while not timed_out[0]:
+                chunk = _os.read(fd, 1)
+                if not chunk:
+                    if not buf:
+                        raise EOFError("stdin closed")
+                    break
+                if chunk == b"\n":
+                    break
+                if chunk != b"\r":
+                    buf.extend(chunk)
+            return buf.decode("utf-8", errors="replace")
+
+        reader = input_fn or _read_stdin_line
+
+        def _read_in_daemon() -> None:
+            try:
+                val = reader("  Confirm [y/N] → ")
+                if not timed_out[0]:
+                    result_box["answer"] = val
+            except BaseException as exc:
+                if not timed_out[0]:
+                    result_box["exc"] = exc
+            finally:
+                with _ctxlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(done_ev.set)
+
+        _threading.Thread(target=_read_in_daemon, name="wscan-cli-confirm", daemon=True).start()
         try:
-            answer = await asyncio.wait_for(
-                asyncio.get_running_loop().run_in_executor(None, input_fn or input, "  Confirm [y/N] → "),
-                timeout=wait_sec,
-            )
+            await asyncio.wait_for(done_ev.wait(), timeout=wait_sec)
         except asyncio.TimeoutError:
+            timed_out[0] = True
             owner.expire_pending_confirmation(reason_code="approval_expired", force_timeout=True)
             return False
-        except (EOFError, KeyboardInterrupt):
+        if "exc" in result_box:
             owner.expire_pending_confirmation(reason_code="approval_expired", disconnected=True)
             return False
+        answer = result_box.get("answer")
         approved = str(answer or "").strip().lower() in ("y", "yes")
         extra = (dict(next_visit_id=f"visit-{_uuid.uuid4().hex[:12]}",
                       exit_transition_id=f"tr-{_uuid.uuid4().hex[:12]}",

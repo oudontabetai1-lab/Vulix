@@ -91,8 +91,25 @@ def test_retry_limits_pause_during_backoff_stops_with_zero_retries(tmp_path: Pat
     """retry_limits 有効時の backoff 中に pause → 再試行 0 件で停止。"""
     owner = _owner(tmp_path, name="backoff-pause")
     pg = _generator(max_retries=0, retry_limits={"server_error": 3})
+    budget_state = _wire_budget(owner, pg, llm_budget.ScanBudget(tokens=5000))
+    reserve_changes: list[int] = []
+    orig_on_change = budget_state.on_change
+
+    def _track_change():
+        reserve_changes.append(1)
+        return orig_on_change()
+
+    budget_state.on_change = _track_change
     sent: list[httpx.Request] = []
     sleeps: list[float] = []
+    recorded_retries: list[int] = []
+    orig_record_llm = llm_client.record_llm_call
+
+    def _spy_record_llm(*args, **kwargs):
+        recorded_retries.append(int(kwargs.get("retries", -1)))
+        return orig_record_llm(*args, **kwargs)
+
+    monkeypatch.setattr(llm_client, "record_llm_call", _spy_record_llm)
 
     async def _reply(self, request):
         sent.append(request)
@@ -125,6 +142,8 @@ def test_retry_limits_pause_during_backoff_stops_with_zero_retries(tmp_path: Pat
     assert status == "denied"
     assert len(sent) == 1  # 初回 1 件のみ、backoff 後の再試行は 0 件
     assert len(sleeps) == 1
+    assert recorded_retries == [0]  # backoff 直後の早期停止により retries=0 のまま終了
+    assert len(reserve_changes) == 2  # 初回の予約+精算の 2 回のみ（再試行の予約 0 回）
     assert owner.execution_state.status == pc.Status.PAUSED
     assert owner.execution_state.budget_ref.used["target_requests"] == 0
 

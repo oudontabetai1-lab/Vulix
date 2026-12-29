@@ -431,9 +431,9 @@ def test_continue_with_depth_does_not_resend_completed_work(tmp_path: Path):
     assert isinstance(receipt, pc.CommandReceipt), receipt
     assert next_state.spec.depth == pc.Depth.FULL
 
-    # 既完了 work は再送 0。
+    # 既完了 work は明示 reject_completed=True で再送 0。
     sent_count = 0
-    retry_done = owner.admit_action(owner.make_work_ref("work-seed-1"), persist_intent=True)
+    retry_done = owner.admit_action(owner.make_work_ref("work-seed-1"), persist_intent=True, reject_completed=True)
     if retry_done.allowed:
         sent_count += 1
     assert retry_done.allowed is False
@@ -510,3 +510,98 @@ def test_continue_with_depth_rejects_control_command_wrapper_and_dict_valid(tmp_
     )
     assert isinstance(receipt, pc.CommandReceipt), receipt
     assert next_state.spec.depth == pc.Depth.ADAPTIVE
+
+
+def test_guard_facts_override_cannot_bypass_missing_depth_bounds(tmp_path: Path):
+    """guard_facts を渡しても実行時の有限上限欠落を迂回できない。"""
+    owner = _owner(tmp_path, depth=pc.Depth.QUICK, budget_limits=_finite_bounds(), name="rf6")
+    _pause(owner)
+    # limits を空にして有限上限欠落状態を作る（永続化も整合させる）。
+    empty_budget = replace(owner.execution_state.budget_ref, limits=MappingProxyType({}))
+    owner.execution_state = replace(owner.execution_state, budget_ref=empty_budget)
+    owner._commit_counts()
+
+    forged = pc.GuardFacts(current_owner_epoch=owner.owner_epoch, in_flight_actions=0)
+    rej, state = owner.apply_command(
+        pc.ContinueWithDepthCommand(
+            command_id="cmd-rf6-bypass",
+            identity=owner.identity,
+            expected_revision=owner.revision,
+            expected_plan_revision=owner.execution_state.plan_revision,
+            phase_visit_id=owner.execution_state.phase_visit_id,
+            target_depth=pc.Depth.ADAPTIVE,
+        ),
+        guard_facts=forged,
+    )
+    assert isinstance(rej, pc.Rejection)
+    assert rej.reason_code == "invalid_spec"
+    assert state.spec.depth == pc.Depth.QUICK
+
+
+def test_continue_with_depth_rejected_in_finalize_phase(tmp_path: Path):
+    """Phase.FINALIZE では PAUSED でも ContinueWithDepthCommand を拒否する。"""
+    owner = _owner(tmp_path, depth=pc.Depth.QUICK, budget_limits=_finite_bounds(), name="rf7")
+    owner.advance_phase(pc.Phase.FINALIZE)
+    assert owner.execution_state.phase == pc.Phase.FINALIZE
+    _pause(owner, "cmd-rf7-pause")
+    assert owner.execution_state.status == pc.Status.PAUSED
+
+    rej, state = owner.apply_command(
+        pc.ContinueWithDepthCommand(
+            command_id="cmd-rf7-finalize",
+            identity=owner.identity,
+            expected_revision=owner.revision,
+            expected_plan_revision=owner.execution_state.plan_revision,
+            phase_visit_id=owner.execution_state.phase_visit_id,
+            target_depth=pc.Depth.FULL,
+        )
+    )
+    assert isinstance(rej, pc.Rejection)
+    assert rej.reason_code == "invalid_transition"
+    assert state.spec.depth == pc.Depth.QUICK
+
+
+def test_scanner_attack_verify_and_baseline_repeat_work_while_explicit_reject_completed_blocks(tmp_path: Path):
+    """既定の admit_action は既存 scanner の attack→verify / baseline 反復を通し、明示指定のみ既完了を拒否する。"""
+    import asyncio
+    from wscan.engine import ScanEngine
+    from wscan.injection_point import InjectionPoint
+    from wscan.scanners.base import BaseScanner
+
+    owner = _owner(tmp_path, depth=pc.Depth.FULL, name="rf8")
+    owner.advance_phase(pc.Phase.EXPLORE)
+    engine = ScanEngine(url=URL, checks=["xss"], llm_provider="none", phase_owner=owner, output_dir=str(tmp_path / "rf8"))
+
+    class _DummyScanner(BaseScanner):
+        CHECK_TYPE = "xss"
+
+        async def scan_field(self, *_a, **_kw):
+            return []
+
+    scanner = _DummyScanner(engine)
+    ip = InjectionPoint(location="query", url=URL, parameter_id="q")
+    sent_calls: list[str] = []
+
+    async def _send():
+        sent_calls.append("ok")
+        return ("body", {"request": {"method": "GET", "url": URL}, "response": {"status": 200}})
+
+    async def _run():
+        await scanner._send_probe(ip, _send, role="attack", wave="standard", payload_fingerprint="fp-same")
+        await scanner._send_probe(ip, _send, role="verify", wave="standard", payload_fingerprint="fp-same")
+        await scanner._send_probe(ip, _send, role="baseline", wave="standard", payload_fingerprint="fp-base")
+        await scanner._send_probe(ip, _send, role="baseline", wave="standard", payload_fingerprint="fp-base")
+
+    asyncio.run(_run())
+    assert len(sent_calls) == 4
+
+    # 明示 reject_completed=True では既完了 logical_id を拒否する。
+    w_done = owner.make_work_ref("work-explicit-done")
+    assert owner.admit_action(w_done, persist_intent=True).allowed is True
+    owner.settle_action("work-explicit-done", outcome=pc.WorkState.COMPLETE, reason_code="done")
+    assert owner.admit_action(owner.make_work_ref("work-explicit-done"), persist_intent=True, reject_completed=True).reason_code == "work_already_completed"
+    # 結果不明 (UNKNOWN) は reject_completed の指定に関わらず常に拒否する。
+    w_unk = owner.make_work_ref("work-unknown")
+    assert owner.admit_action(w_unk, persist_intent=True).allowed is True
+    owner.settle_action("work-unknown", outcome=pc.WorkState.UNKNOWN, reason_code="interrupted")
+    assert owner.admit_action(owner.make_work_ref("work-unknown"), persist_intent=True).reason_code == "unknown_outcome_blocks_auto_replay"

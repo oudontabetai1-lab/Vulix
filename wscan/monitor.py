@@ -1150,6 +1150,7 @@ class MonitorServer:
         from wscan.llm_settings_api import llm_settings_router
         app.include_router(llm_settings_router(self))
         app.mount("/ui", StaticFiles(directory=str(TEMPLATES_DIR / "ui")), name="ui")
+        app.router.add_event_handler("shutdown", self.cancel_disconnect_grace)
 
         @app.middleware("http")
         async def _auth_middleware(request: Request, call_next):
@@ -1286,6 +1287,7 @@ class MonitorServer:
                 return
             await ws.accept()
             self.clients.add(ws)
+            self.notify_operator_connected()
             self._manual_crawl_watchdog.on_clients_changed(len(self.clients))
             queue = asyncio.Queue(maxsize=self._ws_queue_limit)
             self._ws_sync_buffers[ws] = queue
@@ -5640,18 +5642,74 @@ class MonitorServer:
 
     phase_owner = None
     _phase_disconnect_event: Optional[asyncio.Event] = None
+    _disconnect_grace_seconds: float = 10.0
+    _disconnect_grace_task: Optional[asyncio.Task] = None
+
+    def cancel_disconnect_grace(self) -> None:
+        """切断猶予タイマを取り消す（再接続・確認終了・検査終了・サーバ停止で必ず呼ぶ）。"""
+        task = getattr(self, "_disconnect_grace_task", None)
+        self._disconnect_grace_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def notify_operator_connected(self) -> None:
+        """操作者の再接続で切断猶予タイマを取り消す。"""
+        self.cancel_disconnect_grace()
 
     def notify_operator_disconnected(self) -> None:
-        """操作者接続断を権限付き確認待ちへ通知し、保留中確認を失効させる。"""
+        """操作者接続 0 時に猶予（最大 10 秒・確認残 TTL 上限）後に保留中確認を失効させる。"""
         from wscan import phase_contract as pc, phase_gate
-        ev = getattr(self, "_phase_disconnect_event", None)
-        if ev is not None:
-            ev.set()
         owner = getattr(self, "phase_owner", None)
-        if phase_gate.authority(owner):
-            pending = owner.execution_state.pending_confirmation
-            if pending is not None and pending.decision == pc.ConfirmationDecision.PENDING:
-                owner.expire_pending_confirmation(reason_code="approval_expired", disconnected=True)
+        if not phase_gate.authority(owner):
+            return
+        pending = owner.execution_state.pending_confirmation
+        if pending is None or pending.decision != pc.ConfirmationDecision.PENDING:
+            return
+        rem = max(0.0, pending.expires_at_utc - time.time())
+        if pending.monotonic_deadline is not None:
+            rem = min(rem, max(0.0, pending.monotonic_deadline - time.monotonic()))
+        grace = min(max(0.0, float(getattr(self, "_disconnect_grace_seconds", 10.0))), rem)
+
+        def _expire_now(expected_cid: str) -> None:
+            cur_owner = getattr(self, "phase_owner", None)
+            if not phase_gate.authority(cur_owner):
+                return
+            cur_pending = cur_owner.execution_state.pending_confirmation
+            if (cur_pending is not None
+                    and cur_pending.confirmation_id == expected_cid
+                    and cur_pending.decision == pc.ConfirmationDecision.PENDING):
+                ev = getattr(self, "_phase_disconnect_event", None)
+                if ev is not None:
+                    ev.set()
+                cur_owner.expire_pending_confirmation(reason_code="approval_expired", disconnected=True)
+
+        if grace <= 0.0:
+            self.cancel_disconnect_grace()
+            _expire_now(pending.confirmation_id)
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            _expire_now(pending.confirmation_id)
+            return
+        existing = getattr(self, "_disconnect_grace_task", None)
+        if existing is not None and not existing.done():
+            return
+        cid = pending.confirmation_id
+
+        async def _grace_wait() -> None:
+            try:
+                await asyncio.sleep(grace)
+                if self.clients:
+                    return
+                _expire_now(cid)
+            except asyncio.CancelledError:
+                return
+            finally:
+                if getattr(self, "_disconnect_grace_task", None) is asyncio.current_task():
+                    self._disconnect_grace_task = None
+
+        self._disconnect_grace_task = loop.create_task(_grace_wait())
 
     def bind_phase_owner(self, owner, *, unavailable_reason: Optional[str] = None) -> None:
         """Bind a canonical PhaseRunOwner for read-only committed state projection."""
@@ -5701,6 +5759,7 @@ class MonitorServer:
 
     def _begin_scan_snapshot(self) -> None:
         """Start a new live-state generation without changing the public scan ID."""
+        self.cancel_disconnect_grace()
         self.phase_owner = None
         self._phase_unavailable_reason = None
         self._phase_scan_id = ""
@@ -5771,6 +5830,8 @@ class MonitorServer:
         # internal `error` alias; terminal_outcome owns its public mapping.
         display_status = requested if requested == "aborting" else canonical
         terminal = canonical in {"done", "incomplete", "failed", "aborted"}
+        if terminal:
+            self.cancel_disconnect_grace()
         if self._final_scan_status:
             if canonical == self._final_scan_status:
                 return True
@@ -6168,6 +6229,8 @@ class MonitorServer:
             self._ws_slow_disconnects += 1
             self.clients.discard(client)
             self._manual_crawl_watchdog.on_clients_changed(len(self.clients))
+            if not self.clients:
+                self.notify_operator_disconnected()
             while not queue.empty():
                 queue.get_nowait()
             queue.put_nowait(None)
@@ -6186,6 +6249,8 @@ class MonitorServer:
             except Exception:
                 self.clients.discard(client)
                 self._manual_crawl_watchdog.on_clients_changed(len(self.clients))
+                if not self.clients:
+                    self.notify_operator_disconnected()
 
     @staticmethod
     def _capability_schema_version() -> str:
@@ -6474,6 +6539,7 @@ class MonitorServer:
                 conf.confirmation_id, timeout=eff_timeout, disconnect_event=disconnect_ev,
             )
         finally:
+            self.cancel_disconnect_grace()
             if self._phase_disconnect_event is disconnect_ev:
                 self._phase_disconnect_event = None
             self._clear_pending_interactive(interactive_kind)

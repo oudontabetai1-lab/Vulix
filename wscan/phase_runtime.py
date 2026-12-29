@@ -757,6 +757,34 @@ def _resume_cursor_from_dict(data: Any) -> pc.ResumeCursor | None:
     )
 
 
+def _plan_approval_to_dict(ap: pc.PlanReviewApproval | None) -> dict[str, Any] | None:
+    if ap is None:
+        return None
+    return {
+        "phase_visit_id": ap.phase_visit_id,
+        "plan_revision": int(ap.plan_revision),
+        "depth": ap.depth.value,
+        "confirmation_id": ap.confirmation_id,
+        "decided_by": ap.decided_by,
+        "decision_revision": int(ap.decision_revision),
+    }
+
+
+def _plan_approval_from_dict(data: Any) -> pc.PlanReviewApproval | None:
+    if data is None:
+        return None
+    if not isinstance(data, Mapping):
+        raise PhaseStorageError("plan_review_approval must be an object or null")
+    return pc.PlanReviewApproval(
+        phase_visit_id=_validate_safe_id(str(data["phase_visit_id"]), "plan_review_approval.phase_visit_id"),
+        plan_revision=int(data["plan_revision"]),
+        depth=pc.Depth(data["depth"]),
+        confirmation_id=_validate_safe_id(str(data["confirmation_id"]), "plan_review_approval.confirmation_id"),
+        decided_by=str(data["decided_by"]),
+        decision_revision=int(data["decision_revision"]),
+    )
+
+
 def execution_state_to_dict(state: pc.ExecutionState) -> dict[str, Any]:
     """Serialize an immutable ExecutionState into a sanitized JSON-compatible dict."""
     raw = {
@@ -780,6 +808,7 @@ def execution_state_to_dict(state: pc.ExecutionState) -> dict[str, Any]:
         "control_intent": _control_intent_to_dict(state.control_intent),
         "boundary_plan_update": _bpu_to_dict(state.boundary_plan_update),
         "pending_confirmation": _confirmation_to_dict(state.pending_confirmation),
+        "plan_review_approval": _plan_approval_to_dict(state.plan_review_approval),
         "work_refs": [_work_ref_to_dict(w) for w in state.work_refs],
         "artifact_refs": [_artifact_ref_to_dict(a) for a in state.artifact_refs],
         "budget_ref": _budget_to_dict(state.budget_ref),
@@ -836,6 +865,7 @@ def execution_state_from_dict(data: Mapping[str, Any]) -> pc.ExecutionState:
             control_intent=_control_intent_from_dict(data.get("control_intent")),
             boundary_plan_update=_bpu_from_dict(data.get("boundary_plan_update")),
             pending_confirmation=_confirmation_from_dict(data.get("pending_confirmation")),
+            plan_review_approval=_plan_approval_from_dict(data.get("plan_review_approval")),
             work_refs=tuple(_work_ref_from_dict(w) for w in (data.get("work_refs") or ())),
             artifact_refs=tuple(_artifact_ref_from_dict(a) for a in (data.get("artifact_refs") or ())),
             budget_ref=(pc.BudgetSnapshot(limits={}, used={}, reserved={},
@@ -1497,6 +1527,55 @@ def _default_budget_snapshot(
     )
 
 
+_ALLOWED_EXACT_GAPS: frozenset[str] = frozenset({
+    "evidence_missing",
+    "evidence_logging_failed",
+    "phase_document_not_judged",
+    "phase_concurrency_wait_timeout",
+    "phase_finish_failed",
+    "phase_coverage_sync_failed",
+    "phase_navigation_identity_ambiguous",
+    "completion_evidence_restore_failed",
+    "completion_plan_not_persisted",
+    "completion_plan_changed",
+    "completion_manifest_write_failed",
+    "llm_budget:scan_budget",
+    "llm_budget:budget_unknown",
+    "llm_budget:exhausted",
+    "llm_exhausted",
+    "phase_error",
+    "coverage_gap",
+})
+_SAFE_CHECK_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
+_PLANNED_GAP_PREFIXES: tuple[str, ...] = ("unknown_plan:", "evidence_incomplete:")
+
+
+def _is_planned_gap(gap: str) -> bool:
+    return gap == "evidence_missing" or gap.startswith(_PLANNED_GAP_PREFIXES)
+
+
+def normalize_gap_ref(raw: Any, *, known_checks: frozenset[str] = frozenset()) -> str:
+    """gap 文字列を固定理由コードと安全な検査名のみへ正規化する（未知文字列は保存しない）。"""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if text in _ALLOWED_EXACT_GAPS:
+        return text
+    for prefix in _PLANNED_GAP_PREFIXES:
+        if text.startswith(prefix):
+            check = text[len(prefix):]
+            if _SAFE_CHECK_NAME_RE.match(check) and (not known_checks or check in known_checks):
+                return f"{prefix}{check}"
+            return "coverage_gap"
+    if text.startswith("llm_budget:"):
+        return "llm_budget:exhausted"
+    if text.startswith("llm_exhausted"):
+        return "llm_exhausted"
+    if text.startswith("phase_"):
+        return "phase_error"
+    return "coverage_gap"
+
+
 def _safe_decision_work_id(check: str, unit_key: str) -> str:
     digest = hashlib.sha256(f"{check}\0{unit_key}".encode("utf-8", "replace")).hexdigest()[:16]
     safe_check = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(check or "check"))[:32] or "check"
@@ -1511,9 +1590,14 @@ def reconcile_coverage_inputs(
     """永続 detector 判定（reconcile_evidence 出力）を compute_coverage_view 入力へ変換する（純粋）。"""
     by_logical: dict[str, pc.WorkRef] = {w.logical_id: w for w in existing_work_refs}
     order: list[str] = [w.logical_id for w in existing_work_refs]
-    gaps: set[str] = {str(g) for g in extra_gaps if str(g).strip()}
-    known_unknown = False
     selected = sorted({str(c) for c in selected_checks if str(c).strip()})
+    known_checks = frozenset(c for c in selected if _SAFE_CHECK_NAME_RE.match(c))
+    gaps: set[str] = set()
+    for raw_g in extra_gaps:
+        norm = normalize_gap_ref(raw_g, known_checks=known_checks)
+        if norm:
+            gaps.add(norm)
+    known_unknown = False
     checks_map = reconciled.get("checks") if isinstance(reconciled, Mapping) else None
     if not isinstance(checks_map, Mapping):
         if selected:
@@ -1526,12 +1610,12 @@ def reconcile_coverage_inputs(
         for check in selected:
             if check not in checks_map:
                 known_unknown = True
-                gaps.add(f"unknown_plan:{check}")
+                gaps.add(normalize_gap_ref(f"unknown_plan:{check}", known_checks=known_checks))
         for check, cinfo in sorted(checks_map.items()):
             units = cinfo.get("units") if isinstance(cinfo, Mapping) else None
             if not isinstance(units, Mapping) or not units:
                 known_unknown = True
-                gaps.add(f"unknown_plan:{check}")
+                gaps.add(normalize_gap_ref(f"unknown_plan:{check}"))
                 continue
             for unit_key, uinfo in sorted(units.items()):
                 lid = _safe_decision_work_id(str(check), str(unit_key))
@@ -1545,7 +1629,7 @@ def reconcile_coverage_inputs(
                     w_state, reason = pc.WorkState.PARTIAL, "detector_decision_partial"
                 else:
                     w_state, reason = pc.WorkState.UNKNOWN, "evidence_incomplete"
-                    gaps.add(f"evidence_incomplete:{check}")
+                    gaps.add(normalize_gap_ref(f"evidence_incomplete:{check}"))
                 ref = pc.WorkRef(logical_id=lid, phase_visit_id=phase_visit_id, adapter="normal",
                                  actor=pc.Actor.SCANNER, strategy_id=f"decision:{check}",
                                  dependency_refs=(), attempt_refs=(), state=w_state, reason_code=reason)
@@ -1640,7 +1724,6 @@ class PhaseRunOwner:
         self._ticket_dispatched: set[str] = set()
         self._slot_waiters: set[tuple[Any, Any]] = set()
         self._state_waiters: set[tuple[Any, Any]] = set()
-        self.plan_review_completed: bool = False
         self._llm_exhausted_dimensions: set[str] = set()
         self._closed_early = False  # 後の区切りが reason_code を上書きしても残す
         self._clock_mark = (None if self.__recording_only or execution_state.status != pc.Status.RUNNING
@@ -2575,6 +2658,7 @@ class PhaseRunOwner:
             | pc.BoundaryPlanUpdate
             | pc.ContinueWithDepthCommand
             | pc.BoundaryReachedCommand
+            | pc.OpenPlanConfirmationCommand
             | pc.ExpireConfirmationCommand
             | pc.CloseToFinalizeCommand
             | pc.CompleteFinalizeCommand
@@ -2608,6 +2692,11 @@ class PhaseRunOwner:
                             reason_code=rej_code,
                             message=head_reason,
                         ),
+                        self.execution_state,
+                    )
+                if self._persistence_failed:
+                    return (
+                        pc.Rejection(reason_code="persistence_failed", message="durable persistence previously failed"),
                         self.execution_state,
                     )
                 disk_cp, disk_state, _, disk_err = _load_checkpoint_execution(self.scan_dir)
@@ -2673,10 +2762,8 @@ class PhaseRunOwner:
                     )
                 )
                 if is_depth_cmd:
-                    # 実行中の実 in-flight 件数は override より常に優先して guard する。
-                    bounds_ok = facts.depth_bounds_finite_positive
-                    if guard_facts is None:
-                        bounds_ok = self._has_finite_depth_bounds()
+                    # 実行中の実 in-flight 件数と有限上限は override より常に優先して guard する。
+                    bounds_ok = bool(facts.depth_bounds_finite_positive and self._has_finite_depth_bounds())
                     facts = replace(
                         facts,
                         in_flight_actions=max(facts.in_flight_actions, self.in_flight_count),
@@ -2688,16 +2775,18 @@ class PhaseRunOwner:
                 if delta_or_rej.is_duplicate_replay:
                     return delta_or_rej.receipt, self.execution_state
 
-                prev_pending = self.execution_state.pending_confirmation
-                next_state = pc.apply_state_delta(self.execution_state, delta_or_rej)
-                if (
-                    prev_pending is not None
-                    and prev_pending.from_phase == pc.Phase.EXPLORE
-                    and prev_pending.to_phase == pc.Phase.EXPLORE
-                    and next_state.pending_confirmation is None
-                    and next_state.status == pc.Status.RUNNING
-                ):
-                    self.plan_review_completed = True
+                prev_state = self.execution_state
+                next_state = pc.apply_state_delta(prev_state, delta_or_rej)
+                if next_state.phase != prev_state.phase and next_state.phase != pc.Phase.FINALIZE:
+                    exited = next((v for v in delta_or_rej.updated_visits if v.visit_id == prev_state.phase_visit_id), None)
+                    interrupted = exited is not None and exited.outcome != pc.PhaseVisitOutcome.COMPLETED
+                    next_state = self._attach_transition_artifact(
+                        next_state,
+                        from_phase=prev_state.phase,
+                        from_visit_id=prev_state.phase_visit_id,
+                        to_phase=next_state.phase,
+                        interrupted=interrupted,
+                    )
                 if delta_or_rej.next_spec is not None:
                     cov = pc.compute_coverage_view(
                         plan_revision=next_state.plan_revision,
@@ -2908,6 +2997,7 @@ class PhaseRunOwner:
         *,
         guard_facts: pc.GuardFacts | None = None,
         persist_intent: bool = True,
+        reject_completed: bool = False,
     ) -> pc.ActionDecision:
         """Evaluate action admission against phase_contract, durable head owner, and persist send-intent before transport.
 
@@ -2925,7 +3015,7 @@ class PhaseRunOwner:
                     reason_code="unknown_outcome_blocks_auto_replay",
                     details={"logical_id": work_ref.logical_id},
                 )
-            if work_ref.logical_id in self._completed_work_ids:
+            if reject_completed and work_ref.logical_id in self._completed_work_ids:
                 return pc.ActionDecision(
                     allowed=False,
                     reason_code="work_already_completed",
@@ -3218,6 +3308,34 @@ class PhaseRunOwner:
             except Exception:
                 self._state_waiters.discard((loop, event))
 
+    def _attach_transition_artifact(
+        self,
+        state: pc.ExecutionState,
+        *,
+        from_phase: pc.Phase,
+        from_visit_id: str,
+        to_phase: pc.Phase,
+        interrupted: bool = False,
+    ) -> pc.ExecutionState:
+        """フェーズ遷移完了時の成果物参照を同一保存 commit へ組み込む（advance_phase / CONFIRM_BOUNDARY 共通）。"""
+        art_kind = None if interrupted else _PHASE_TRANSITION_ARTIFACT.get((from_phase, to_phase))
+        if art_kind is None:
+            return state
+        base_art = next((a for a in state.artifact_refs if a.kind == pc.ArtifactKind.SCAN_CONTEXT), None)
+        new_art = pc.ArtifactRef(
+            artifact_id=f"art-{art_kind.value}-{uuid.uuid4().hex[:8]}",
+            kind=art_kind,
+            producer=self.identity,
+            phase_visit_id=from_visit_id,
+            plan_revision=state.plan_revision,
+            policy_revision=base_art.policy_revision if base_art else "policy-v1",
+            auth_context_id=base_art.auth_context_id if base_art else "auth-default",
+            evidence_cursor=f"{self.identity.scan_id}:r{state.revision}",
+            validity=pc.ArtifactValidity.READY,
+        )
+        kept = tuple(a for a in state.artifact_refs if a.kind != art_kind)
+        return replace(state, artifact_refs=(*kept, new_art))
+
     def open_boundary_confirmation(
         self,
         target_phase: pc.Phase,
@@ -3233,28 +3351,32 @@ class PhaseRunOwner:
                 and st.pending_confirmation.decision == pc.ConfirmationDecision.PENDING
                 and st.pending_confirmation.to_phase == target_phase):
             return st.pending_confirmation
+        if (st.pending_confirmation is not None
+                and st.pending_confirmation.decision != pc.ConfirmationDecision.APPROVED):
+            return pc.Rejection("invalid_transition", "existing confirmation cannot be overwritten")
         if st.spec.boundary_for(st.phase) != pc.BoundaryAction.CONFIRM and (
             st.boundary_plan_update is None
             or st.boundary_plan_update.phase_visit_id != st.phase_visit_id
             or st.boundary_plan_update.boundary_action != pc.BoundaryAction.CONFIRM
         ):
-            upd, st = self._apply_command(pc.BoundaryPlanUpdate(
+            upd = self._drive(pc.BoundaryPlanUpdate(
                 command_id=f"confirm-plan-{uuid.uuid4().hex[:12]}", identity=self.identity,
                 expected_revision=st.revision, phase_visit_id=st.phase_visit_id,
                 kind=pc.BoundaryPlanUpdateKind.FINISH_CURRENT_PHASE_THEN_BOUNDARY,
                 boundary_action=pc.BoundaryAction.CONFIRM, expected_plan_revision=st.plan_revision))
             if isinstance(upd, pc.Rejection):
                 return upd
+            st = self.execution_state
         facts = replace(self._default_guard_facts(),
                         grant_remaining_seconds=grant_remaining_seconds,
                         session_remaining_seconds=session_remaining_seconds)
-        res, st = self._apply_command(pc.BoundaryReachedCommand(
+        res = self._drive(pc.BoundaryReachedCommand(
             command_id=f"confirm-open-{uuid.uuid4().hex[:12]}", identity=self.identity,
             expected_revision=st.revision, phase_visit_id=st.phase_visit_id,
             target_phase=target_phase, visit_outcome=pc.PhaseVisitOutcome.COMPLETED,
             reason_code="driver_phase_exited", confirmation_id=f"confirm-{uuid.uuid4().hex[:16]}",
             waiting_transition_id=f"tr-{uuid.uuid4().hex[:12]}"), guard_facts=facts)
-        return res if isinstance(res, pc.Rejection) else st.pending_confirmation  # type: ignore[return-value]
+        return res if isinstance(res, pc.Rejection) else self.execution_state.pending_confirmation  # type: ignore[return-value]
 
     def open_plan_confirmation(
         self,
@@ -3262,38 +3384,27 @@ class PhaseRunOwner:
         grant_remaining_seconds: float | None = None,
         session_remaining_seconds: float | None = None,
     ) -> pc.ConfirmationRecord | pc.Rejection:
-        """Explore 送信前の計画確認待ちを ConfirmationRecord/TTL 付きで永続化する。"""
+        """Explore 送信前の計画確認待ちを型付き command・reducer・_apply_command 経由で永続化する。"""
         if self.recording_only:
             return pc.Rejection("recording_only_commands_unsupported", "recording does not support confirmations")
-        with self._dispatch_lock, _lineage_commit_lock(self.output_base, self.lineage_id):
-            st = self.execution_state
-            if (st.pending_confirmation is not None
-                    and st.pending_confirmation.decision == pc.ConfirmationDecision.PENDING
-                    and st.pending_confirmation.from_phase == st.phase
-                    and st.pending_confirmation.to_phase == st.phase):
-                return st.pending_confirmation
-            ttl = pc.compute_capped_confirmation_ttl(
-                default_seconds=pc.DEFAULT_CONFIRMATION_TIMEOUT_SECONDS,
-                grant_remaining_seconds=grant_remaining_seconds,
-                session_remaining_seconds=session_remaining_seconds)
-            if isinstance(ttl, pc.Rejection):
-                self._close_admission(ttl.reason_code)
-                self._commit_counts()
-                return ttl
-            now_utc, now_mono = time.time(), time.monotonic()
-            base_facts = self._default_guard_facts()
-            conf = pc.ConfirmationRecord(
-                confirmation_id=f"confirm-{uuid.uuid4().hex[:16]}", identity=self.identity,
-                phase_visit_id=st.phase_visit_id, from_phase=st.phase, to_phase=st.phase,
-                plan_revision=st.plan_revision, policy_revision=base_facts.policy_revision,
-                auth_context_id=base_facts.auth_context_id, scope_revision=base_facts.scope_revision,
-                permitted_work_refs=base_facts.permitted_work_refs, budget_revision=base_facts.budget_revision,
-                created_at_utc=now_utc, expires_at_utc=now_utc + ttl,
-                monotonic_deadline=now_mono + ttl, decision=pc.ConfirmationDecision.PENDING)
-            next_state = replace(st, status=pc.Status.WAITING_FOR_HUMAN, reason_code="approval_required",
-                                 admission_closed=True, pending_confirmation=conf)
-            self._persist_locked(next_state, update_pointer=True)
-            return conf
+        st = self.execution_state
+        if (st.pending_confirmation is not None
+                and st.pending_confirmation.decision == pc.ConfirmationDecision.PENDING
+                and st.pending_confirmation.from_phase == st.phase
+                and st.pending_confirmation.to_phase == st.phase):
+            return st.pending_confirmation
+        facts = replace(self._default_guard_facts(),
+                        grant_remaining_seconds=grant_remaining_seconds,
+                        session_remaining_seconds=session_remaining_seconds)
+        res = self._drive(pc.OpenPlanConfirmationCommand(
+            command_id=f"plan-confirm-open-{uuid.uuid4().hex[:12]}",
+            identity=self.identity,
+            expected_revision=st.revision,
+            phase_visit_id=st.phase_visit_id,
+            confirmation_id=f"confirm-{uuid.uuid4().hex[:16]}",
+            waiting_transition_id=f"tr-{uuid.uuid4().hex[:12]}",
+        ), guard_facts=facts)
+        return res if isinstance(res, pc.Rejection) else self.execution_state.pending_confirmation  # type: ignore[return-value]
 
     def expire_pending_confirmation(
         self,
@@ -3457,11 +3568,18 @@ class PhaseRunOwner:
             return
         reason_code = "budget_unknown" if reason == "budget_unknown" else "budget_exhausted"
         valid_dims = [d for d in dimensions if d in ("llm_tokens", "llm_cost_usd")]
-        gap_tag = f"llm_budget:{reason}"
+        gap_tag = normalize_gap_ref(f"llm_budget:{reason}")
         with self._dispatch_lock, _lineage_commit_lock(self.output_base, self.lineage_id):
+            if self._persistence_failed:
+                return
+            head_ok, head_reason = self._check_durable_head_owner_current()
+            if not head_ok:
+                self._persistence_failed = True
+                self._close_admission(head_reason)
+                return
             self._llm_exhausted_dimensions.update(valid_dims)
             st = self.execution_state
-            gaps = tuple(sorted(set(st.coverage.gap_refs) | {gap_tag}))
+            gaps = tuple(sorted(set(st.coverage.gap_refs) | ({gap_tag} if gap_tag else set())))
             cov = _compute_initial_coverage(
                 spec=st.spec, plan_revision=st.plan_revision, revision=st.revision,
                 work_refs=st.work_refs, frontier=st.coverage.frontier,
@@ -3695,8 +3813,6 @@ class PhaseRunOwner:
         """
         if self.recording_only or self.execution_state.phase in (phase, pc.Phase.FINALIZE):
             return
-        from_phase = self.execution_state.phase
-        from_visit_id = self.execution_state.phase_visit_id
         command = self._boundary_command(phase, interrupted)
         receipt = self._drive(command)
         if isinstance(receipt, pc.Rejection) and receipt.reason_code == "planned_boundary_stop":
@@ -3705,34 +3821,15 @@ class PhaseRunOwner:
         if isinstance(receipt, pc.Rejection):
             with self._dispatch_lock:
                 self._close_admission(receipt.reason_code)
-            return
-        # READY は部分的な観測も読めるという意味で、必要な作業の完了証明ではない。
-        art_kind = None if interrupted else _PHASE_TRANSITION_ARTIFACT.get((from_phase, phase))
-        if art_kind is not None and self.execution_state.phase == phase:
-            with self._dispatch_lock, _lineage_commit_lock(self.output_base, self.lineage_id):
-                st = self.execution_state
-                base_art = next((a for a in st.artifact_refs if a.kind == pc.ArtifactKind.SCAN_CONTEXT), None)
-                new_art = pc.ArtifactRef(
-                    artifact_id=f"art-{art_kind.value}-{uuid.uuid4().hex[:8]}",
-                    kind=art_kind,
-                    producer=self.identity,
-                    phase_visit_id=from_visit_id,
-                    plan_revision=st.plan_revision,
-                    policy_revision=base_art.policy_revision if base_art else "policy-v1",
-                    auth_context_id=base_art.auth_context_id if base_art else "auth-default",
-                    evidence_cursor=f"{self.identity.scan_id}:r{st.revision}",
-                    validity=pc.ArtifactValidity.READY,
-                )
-                kept = tuple(a for a in st.artifact_refs if a.kind != art_kind)
-                self.execution_state = replace(st, artifact_refs=(*kept, new_art))
-                self._commit_counts()
 
     def _drive(self, command, *, guard_facts: pc.GuardFacts | None = None) -> pc.CommandReceipt | pc.Rejection:
         """driver の区切りを適用する。保存できなければ送信を閉じ、後始末は続ける。"""
         try:
             return self._apply_command(command, guard_facts=guard_facts)[0]
         except Exception:
-            self._persistence_failed = True
+            with self._dispatch_lock:
+                self._persistence_failed = True
+                self._close_admission("persistence_failed")
             return pc.Rejection(reason_code="persistence_failed", message="phase commit failed")
 
     def update_coverage(
@@ -3741,22 +3838,40 @@ class PhaseRunOwner:
         known_required_unknown: bool = False,
     ) -> pc.CoverageView:
         """永続 detector 判定・gap・frontier を CoverageView へ反映し永続化する。"""
-        st = self.execution_state
-        work_refs, eff_frontier, derived_unknown, gaps = reconcile_coverage_inputs(
-            reconciled, selected_checks=selected_checks, existing_work_refs=st.work_refs,
-            phase_visit_id=st.phase_visit_id, frontier=frontier, extra_gaps=(*st.coverage.gap_refs, *extra_gaps),
-        )
-        cov = _compute_initial_coverage(
-            spec=st.spec, plan_revision=st.plan_revision, revision=st.revision, work_refs=work_refs,
-            frontier=eff_frontier, known_required_unknown=bool(known_required_unknown or derived_unknown), gap_refs=gaps,
-        )
         if self.recording_only:
-            return cov
+            st = self.execution_state
+            work_refs, eff_frontier, derived_unknown, gaps = reconcile_coverage_inputs(
+                reconciled, selected_checks=selected_checks, existing_work_refs=st.work_refs,
+                phase_visit_id=st.phase_visit_id, frontier=frontier, extra_gaps=extra_gaps,
+            )
+            return _compute_initial_coverage(
+                spec=st.spec, plan_revision=st.plan_revision, revision=st.revision, work_refs=work_refs,
+                frontier=eff_frontier, known_required_unknown=bool(known_required_unknown or derived_unknown), gap_refs=gaps,
+            )
         with self._dispatch_lock, _lineage_commit_lock(self.output_base, self.lineage_id):
+            st = self.execution_state
+            if self._persistence_failed:
+                return st.coverage
+            head_ok, head_reason = self._check_durable_head_owner_current()
+            if not head_ok:
+                self._persistence_failed = True
+                self._close_admission(head_reason)
+                return st.coverage
+            # 計画由来 gap（unknown_plan:* / evidence_missing / evidence_incomplete:*）は毎回再計算し、
+            # 予算・記録失敗・フェーズエラー等の永続 gap のみ引き継ぐ。
+            sticky_gaps = tuple(g for g in st.coverage.gap_refs if not _is_planned_gap(g))
+            work_refs, eff_frontier, derived_unknown, gaps = reconcile_coverage_inputs(
+                reconciled, selected_checks=selected_checks, existing_work_refs=st.work_refs,
+                phase_visit_id=st.phase_visit_id, frontier=frontier, extra_gaps=(*sticky_gaps, *extra_gaps),
+            )
+            cov = _compute_initial_coverage(
+                spec=st.spec, plan_revision=st.plan_revision, revision=st.revision, work_refs=work_refs,
+                frontier=eff_frontier, known_required_unknown=bool(known_required_unknown or derived_unknown), gap_refs=gaps,
+            )
             self._completed_work_ids.update(w.logical_id for w in work_refs if w.state == pc.WorkState.COMPLETE)
-            self.execution_state = replace(self.execution_state, work_refs=work_refs, coverage=cov)
+            self.execution_state = replace(st, work_refs=work_refs, coverage=cov)
             self._commit_counts()
-        return cov
+            return cov
 
     def report_sends_closed(self) -> bool:
         """LLM など対象以外への送信も止めるか。最後まで進んだ検査のレポート分析は止めない。"""

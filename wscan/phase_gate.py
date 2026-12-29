@@ -867,7 +867,7 @@ def send_facts(engine: Any, owner: Any, url: str = "", method: str = "GET",
         "explicit_approval_covers": approved,
         "artifacts_valid": artifacts_ready,
         "prerequisites_current": artifacts_ready,
-        "plan_review_completed": (not state.spec.plan_review_required) or bool(getattr(owner, "plan_review_completed", False)),
+        "plan_review_completed": state.is_plan_review_approved(),
         "policy_valid": (not aborted) and policy_current,
         "session_valid": session_current,
     }
