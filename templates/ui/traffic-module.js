@@ -123,7 +123,7 @@
   // userinfo らしい形が残るか、先頭の authority を安全に解釈できないか（サーバー側と同じ規則）。
   function mayKeepUserinfo(original, redacted) {
     if (!original.includes('@')) return false;
-    const leadRe = /^(?:https?:[/\\]*|[/\\]{2,}|[a-z][a-z0-9+.\-]*:\/\/(?![/\\]))([^/\\?#]*)/i;
+    const leadRe = /^(?:(?:https?|ftp|wss?):[/\\]*|[/\\]{2,}|[a-z][a-z0-9+.\-]*:\/\/(?![/\\]))([^/\\?#]*)/i;
     let lead = leadRe.exec(redacted.trim());
     if (lead) {
       const userinfo = lead[1].slice(0, Math.max(lead[1].lastIndexOf('@'), 0));

@@ -33,35 +33,44 @@
     if (!raw || typeof raw !== 'string') return raw || '';
     const str = raw.trim();
     if (!str) return '';
+    // http(s):// でも / 始まりの相対 URL でもなく @ を含む値は、資格情報を含む形を残さないよう [redacted-url] にする。
+    if (str.includes('@') && !/^https?:\/\//i.test(str) && !str.startsWith('/')) {
+      return '[redacted-url]';
+    }
+    return redactLinkUrl(str);
+  }
+
+  /**
+   * 外部ブラウザで開くための安全な href を解決する（表示用の伏せ字は使い回さない）。
+   * - 壊れた URL（redactLinkUrl が '[redacted-url]'、new URL 失敗、http/https 以外）は無効（null）。
+   * - 整った http(s) URL で userinfo が無ければ元の文字列をそのまま返す。
+   * - 整った http(s) URL に userinfo がある場合は、先頭の userinfo だけを外した URL を返す。
+   */
+  function resolveExternalOpenUrl(rawUrl) {
+    const str = rawUrl ? String(rawUrl).trim() : '';
+    if (!str || !/^https?:\/\//i.test(str)) return null;
+    if (redactLinkUrl(str) === '[redacted-url]') return null;
     let parsed;
     try {
       parsed = new URL(str);
     } catch (_) {
-      return '[redacted-url]';
+      return null;
     }
-    if (!/^https?:$/.test(parsed.protocol) || !parsed.hostname) {
-      return '[redacted-url]';
-    }
-    // userinfo: http://user:pass@host -> http://<redacted>@host
-    const url = str.replace(/\b(https?:\/\/)[^\s/?#@]+@/gi, '$1<redacted>@');
-    const cut = url.search(/[?#]/);
-    let before = cut === -1 ? url : url.slice(0, cut);
-    let tail = cut === -1 ? '' : url.slice(cut);
-    const maskParam = function (match, sep, k) {
-      let decoded = k;
-      try { decoded = decodeURIComponent(k); } catch (_) {}
-      if (SENSITIVE_KEY_REGEX.test(k) || SENSITIVE_KEY_REGEX.test(decoded)) {
-        return sep + k + '=<redacted>';
+    if (!/^https?:$/.test(parsed.protocol) || !parsed.hostname) return null;
+    const schemeEnd = str.indexOf('://') + 3;
+    const after = str.slice(schemeEnd);
+    const cut = after.search(/[/?#\\]/);
+    const auth = cut === -1 ? after : after.slice(0, cut);
+    const at = auth.lastIndexOf('@');
+    if (parsed.username || parsed.password || at !== -1) {
+      if (at !== -1) {
+        return str.slice(0, schemeEnd) + auth.slice(at + 1) + (cut === -1 ? '' : after.slice(cut));
       }
-      return match;
-    };
-    if (before.includes(';') || before.includes('&')) {
-      before = before.replace(/([;&])([^;&=/?#\s]+)=([^;&/\s]*)/g, maskParam);
+      parsed.username = '';
+      parsed.password = '';
+      return parsed.toString();
     }
-    if (tail) {
-      tail = tail.replace(/([?&#;])([^&=?#;\s]+)=([^&#;\s]*)/g, maskParam);
-    }
-    return before + tail;
+    return str;
   }
 
   function safeDecodePercent(raw) {
@@ -116,7 +125,7 @@
   // userinfo らしい形が残るか、先頭の authority を安全に解釈できないか（サーバー側と同じ規則）。
   function mayKeepUserinfo(original, redacted) {
     if (!original.includes('@')) return false;
-    const leadRe = /^(?:https?:[/\\]*|[/\\]{2,}|[a-z][a-z0-9+.\-]*:\/\/(?![/\\]))([^/\\?#]*)/i;
+    const leadRe = /^(?:(?:https?|ftp|wss?):[/\\]*|[/\\]{2,}|[a-z][a-z0-9+.\-]*:\/\/(?![/\\]))([^/\\?#]*)/i;
     let lead = leadRe.exec(redacted.trim());
     if (lead) {
       const userinfo = lead[1].slice(0, Math.max(lead[1].lastIndexOf('@'), 0));
@@ -791,7 +800,8 @@
   function resolveFindingActions(finding, options = {}) {
     const scanId = options.scanId !== undefined ? options.scanId : ((finding && finding.scan_id) || null);
     const url = finding && finding.url ? String(finding.url).trim() : '';
-    const hasValidHttpUrl = Boolean(url && /^https?:\/\//i.test(url));
+    const openUrl = resolveExternalOpenUrl(url);
+    const hasValidHttpUrl = Boolean(openUrl);
 
     const manifest = options.manifest || null;
     const capabilities = (manifest && manifest.capabilities) || null;
@@ -841,7 +851,7 @@
         id: 'open_browser',
         label: 'ブラウザで開く',
         enabled: hasValidHttpUrl,
-        url: hasValidHttpUrl ? url : null,
+        url: openUrl,
         reason: hasValidHttpUrl ? null : '利用可能なHTTP(S) URLがありません',
       },
       {

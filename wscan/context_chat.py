@@ -47,7 +47,7 @@ from .content_provenance import (
     ContentType,
     detect_prompt_injection,
 )
-from .crawl_graph import project_crawl_graph
+from .crawl_graph import _redact_graph_text_or_url, generate_node_id, project_crawl_graph
 from .llm_jobs import JobKind, JobPriority
 from .llm_runtime import (
     AnalysisJobSpec,
@@ -63,7 +63,7 @@ from .permission_boundary import (
     get_profile_permissions,
 )
 from .request_logger import is_sensitive_header, redact_text, redact_url
-from .traffic_reader import project_traffic_entry
+from .traffic_reader import _redact_link_url_params, project_traffic_entry
 from .url_normalize import normalize_url_for_key
 
 CONTEXT_CHAT_SCHEMA_VERSION = "1.0"
@@ -145,7 +145,7 @@ def _safe_redact_str(value: Any, *, max_len: int = 500) -> str:
 def _safe_redact_url(value: Any) -> str:
     if not value:
         return ""
-    raw = redact_url(str(value))
+    raw = _redact_link_url_params(redact_url(str(value)))
     sanitized = llm_privacy.sanitize_for_llm(raw, allow_unclassifiable=True)
     return output_masks.clip(sanitized.sanitized_text.strip(), 2048)
 
@@ -323,6 +323,7 @@ def _build_detail_ui_link(
     """出典から該当画面・通信・Finding 詳細へ戻るアプリ内リンクを生成する（純粋）。"""
     safe_scan = quote(scan_id, safe="") if scan_id else ""
     safe_url = _safe_redact_url(url)
+    link_url = "" if safe_url == "[redacted-url]" else safe_url
     if kind == "finding":
         params = []
         if safe_scan:
@@ -330,8 +331,8 @@ def _build_detail_ui_link(
         fid = raw_finding_id or item_id
         if fid:
             params.append(f"finding={quote(str(fid), safe='')}")
-        if safe_url:
-            params.append(f"url={quote(safe_url, safe='')}")
+        if link_url:
+            params.append(f"url={quote(link_url, safe='')}")
         return f"#/findings?{'&'.join(params)}" if params else "#/findings"
     if kind == "traffic":
         params = []
@@ -339,8 +340,8 @@ def _build_detail_ui_link(
             params.append(f"scan={safe_scan}")
         if item_id:
             params.append(f"entry={quote(str(item_id), safe='')}")
-        if safe_url:
-            params.append(f"url={quote(safe_url, safe='')}")
+        if link_url:
+            params.append(f"url={quote(link_url, safe='')}")
         if method:
             params.append(f"method={quote(method.upper(), safe='')}")
         return f"#/traffic?{'&'.join(params)}" if params else "#/traffic"
@@ -350,8 +351,8 @@ def _build_detail_ui_link(
             params.append(f"scan={safe_scan}")
         if item_id:
             params.append(f"node={quote(str(item_id), safe='')}")
-        if safe_url:
-            params.append(f"url={quote(safe_url, safe='')}")
+        if link_url:
+            params.append(f"url={quote(link_url, safe='')}")
         return f"#/crawl?{'&'.join(params)}" if params else "#/crawl"
     if kind == "alert":
         params = ["mode=knowledge"]
@@ -602,9 +603,15 @@ def _index_scan_catalog(
         crawl = {"schema_version": "1.0.0", "nodes": [], "edges": []}
     crawl_ver = f"crawl_graph:{crawl.get('schema_version', '1.0.0')}"
     raw_pages_by_url: dict[str, Mapping[str, Any]] = {}
+    raw_pages_by_id: dict[str, Mapping[str, Any]] = {}
     for p in (scan_data.get("pages") or []):
         if isinstance(p, Mapping) and p.get("url"):
-            raw_pages_by_url[normalize_url_for_key(str(p["url"]))] = p
+            raw_u = str(p["url"])
+            key = normalize_url_for_key(raw_u)
+            raw_pages_by_url[key] = p
+            # redact_url で変わらない URL だけ node と対応付け、?token= 等の live raw page 添付 ID を main と一致させる。
+            if normalize_url_for_key(redact_url(raw_u)) == key:
+                raw_pages_by_id[generate_node_id("page", raw_u)] = p
 
     seen_page_ids: set[str] = set()
     for node in (crawl.get("nodes") or []):
@@ -615,11 +622,14 @@ def _index_scan_catalog(
         if not pid:
             continue
         seen_page_ids.add(pid)
-        raw_page = raw_pages_by_url.get(normalize_url_for_key(url)) if url else None
+        raw_page = raw_pages_by_id.get(pid)
+        if raw_page is None and url and url != "[redacted-url]":
+            raw_page = raw_pages_by_url.get(normalize_url_for_key(url))
         rec = {"id": pid, "node": node, "raw_page": raw_page, "source_version": crawl_ver}
         pages_list.append(rec)
         pages_map[pid] = rec
-        if url:
+        # 壊れた URL の伏せ字 [redacted-url] 同士を同じキーで上書きしない。
+        if url and url != "[redacted-url]":
             pages_map[url] = rec
             pages_map[normalize_url_for_key(url)] = rec
 
@@ -630,12 +640,17 @@ def _index_scan_catalog(
         pid = str(p.get("id") or p.get("page_id") or f"page_{idx}")
         url = str(p.get("url") or "")
         norm_u = normalize_url_for_key(url) if url else ""
-        if pid in seen_page_ids or (norm_u and norm_u in pages_map):
+        graph_pid = generate_node_id("page", url) if url else ""
+        if (
+            pid in seen_page_ids
+            or (graph_pid and graph_pid in seen_page_ids and graph_pid in raw_pages_by_id)
+            or (norm_u and norm_u in pages_map)
+        ):
             continue
         rec = {"id": pid, "node": None, "raw_page": p, "source_version": "pages:1"}
         pages_list.append(rec)
         pages_map[pid] = rec
-        if url:
+        if url and _redact_link_url_params(redact_url(url)) != "[redacted-url]":
             pages_map[url] = rec
             pages_map[norm_u] = rec
 
@@ -759,7 +774,14 @@ def list_attachable_catalog(
         node = rec["node"] or {}
         raw_p = rec["raw_page"] or {}
         url = _safe_redact_url(node.get("url") or raw_p.get("url") or "")
-        label = _safe_redact_str(node.get("label") or raw_p.get("title") or url or rec["id"], max_len=200)
+        raw_label = node.get("label") or raw_p.get("title") or ""
+        if raw_label and raw_label == node.get("url"):
+            label = _safe_redact_str(url or rec["id"], max_len=200)
+        else:
+            label = _safe_redact_str(
+                _redact_graph_text_or_url(str(raw_label)) if raw_label else (url or rec["id"]),
+                max_len=200,
+            )
         fresh, reason = _derive_item_freshness(
             kind="page", scan_status=scan_status, observed_at=raw_p.get("timestamp") or scan_data.get("timestamp"), now_ts=now_ts
         )
@@ -1208,7 +1230,14 @@ def _resolve_single_item(
             _extract_raw_text_for_injection_scan(raw_page) + "\n" + _extract_raw_text_for_injection_scan(node)
         )
         safe_url = _safe_redact_url(node.get("url") or raw_page.get("url") or "")
-        label = _safe_redact_str(node.get("label") or raw_page.get("title") or safe_url or rid, max_len=200)
+        raw_label = node.get("label") or raw_page.get("title") or ""
+        if raw_label and raw_label == node.get("url"):
+            label = _safe_redact_str(safe_url or rid, max_len=200)
+        else:
+            label = _safe_redact_str(
+                _redact_graph_text_or_url(str(raw_label)) if raw_label else (safe_url or rid),
+                max_len=200,
+            )
         facts = extract_page_facts(raw_page) if raw_page else {}
         missing_fields = list(facts.get("missing_information") or [])
         if not raw_page and not node.get("actions"):

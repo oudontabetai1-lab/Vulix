@@ -835,7 +835,7 @@ var RPT_SM_NODES = [{"url": "http://fixture.test/", "parent": "", "depth": 0, "f
     if (n.via) h += '押した要素：<b style="color:#e6edf3">「' + esc(n.via.text || '(テキスト無し)') + '」</b><br>セレクタ：<code style="color:#79c0ff">' + esc(n.via.selector || '-') + '</code><br>';
     h += 'URL：<code style="color:#79c0ff">' + esc(n.url) + '</code><br>状態：<b style="color:#e6edf3">' + n.status + '</b> ／ ' + (n.forms||0) + ' forms / ' + (n.inputs||0) + ' inputs / ' + (n.params||0) + ' params';
     if (n.findings > 0) h += '<br><span style="color:#f85149">' + n.findings + ' finding' + (n.findings>1?'s':'') + '</span>';
-    h += '<br><a href="' + esc(n.url) + '" target="_blank" style="color:#58a6ff">このページを開く ↗</a></div>';
+    var _u = ('href' in n) ? n.href : n.url; h += (_u ? '<br><a href="' + esc(_u) + '" target="_blank" style="color:#58a6ff">このページを開く ↗</a>' : '') + '</div>';
     return h;
   }
 
@@ -900,7 +900,7 @@ var RPT_SM_NODES = [{"url": "http://fixture.test/", "parent": "", "depth": 0, "f
     }
     h += '<div style="margin-top:8px;font-size:.74rem;color:#8b949e;line-height:1.7">';
     if (n.via) h += '押した要素：<b style="color:#e6edf3">「' + esc(n.via.text || '(テキスト無し)') + '」</b><br>セレクタ：<code style="color:#79c0ff">' + esc(n.via.selector || '-') + '</code><br>';
-    h += '<a href="' + esc(n.url) + '" target="_blank" style="color:#58a6ff">ページを開く ↗</a></div>';
+    var _u = ('href' in n) ? n.href : n.url; h += (_u ? '<a href="' + esc(_u) + '" target="_blank" style="color:#58a6ff">ページを開く ↗</a>' : '') + '</div>';
     pop.innerHTML = h; pop.style.display = 'block';
     var rect = wrap.getBoundingClientRect();
     var x = ev.clientX - rect.left + 14, y = ev.clientY - rect.top + 8;

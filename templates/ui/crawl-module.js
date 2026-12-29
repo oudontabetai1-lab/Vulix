@@ -71,7 +71,7 @@
   // userinfo らしい形が残るか、先頭の authority を安全に解釈できないか（サーバー側と同じ規則）。
   function mayKeepUserinfo(original, redacted) {
     if (!original.includes('@')) return false;
-    const leadRe = /^(?:https?:[/\\]*|[/\\]{2,}|[a-z][a-z0-9+.\-]*:\/\/(?![/\\]))([^/\\?#]*)/i;
+    const leadRe = /^(?:(?:https?|ftp|wss?):[/\\]*|[/\\]{2,}|[a-z][a-z0-9+.\-]*:\/\/(?![/\\]))([^/\\?#]*)/i;
     let lead = leadRe.exec(redacted.trim());
     if (lead) {
       const userinfo = lead[1].slice(0, Math.max(lead[1].lastIndexOf('@'), 0));
@@ -113,6 +113,21 @@
     }
     const result = before + tail;
     return mayKeepUserinfo(str, result) ? '[redacted-url]' : result;
+  }
+
+  // サーバー側 _redact_graph_text_or_url と同じ規則で、URL の形をしたラベルだけ redactLinkUrl を通す。
+  // //TODO: ask bob@x や Login?session=1 などの通常ラベルは過剰に伏せない。
+  const NODE_LABEL_URL_RE = /^(?:(?:https?|ftp|wss?):[/\\]+|(?:https?|ftp|wss?):[^\s/\\?#]+@|[/\\]{2,}[^\s/\\?#]+@)/i;
+
+  function redactNodeLabel(raw) {
+    const str = String(raw == null ? '' : raw);
+    const trimmed = str.trim();
+    if (!trimmed) return '';
+    if (NODE_LABEL_URL_RE.test(trimmed)) return redactLinkUrl(str);
+    if (str.includes('@') && (str.includes('://') || /[?&#;=,\s]\/\//.test(str))) {
+      return redactLinkUrl(str);
+    }
+    return str;
   }
 
   const SOURCE_LABELS = { http_crawler: 'HTTP Crawler', browser_crawler: '決定論的 Browser Crawler',
@@ -341,9 +356,12 @@
 
     if (typeof optionsOrUrl === 'string') {
       const u = redactLinkUrl(optionsOrUrl);
-      if (u) params.set('url', u);
+      if (u && u !== '[redacted-url]') params.set('url', u);
     } else if (optionsOrUrl && typeof optionsOrUrl === 'object') {
-      if (optionsOrUrl.url) params.set('url', redactLinkUrl(optionsOrUrl.url));
+      if (optionsOrUrl.url) {
+        const u = redactLinkUrl(optionsOrUrl.url);
+        if (u && u !== '[redacted-url]') params.set('url', u);
+      }
       if (optionsOrUrl.findingId) params.set('finding', String(optionsOrUrl.findingId).trim());
       if (optionsOrUrl.search) params.set('search', String(optionsOrUrl.search).trim());
       if (optionsOrUrl.severity && optionsOrUrl.severity !== 'all') params.set('severity', String(optionsOrUrl.severity).trim());
@@ -369,7 +387,10 @@
     let hash = '#/traffic';
     const params = new URLSearchParams();
     if (scanId) params.set('scan', String(scanId).trim());
-    if (url) params.set('url', redactLinkUrl(url));
+    if (url) {
+      const u = redactLinkUrl(url);
+      if (u && u !== '[redacted-url]') params.set('url', u);
+    }
     if (method) params.set('method', String(method).trim().toUpperCase());
     const qs = params.toString();
     if (qs) hash += '?' + qs;
@@ -426,8 +447,11 @@
    */
   function resolveCrawlNodeActions(node, options = {}) {
     const scanId = options.scanId || null;
-    const url = node && node.url ? String(node.url).trim() : '';
-    const hasValidHttpUrl = Boolean(url && /^https?:\/\//i.test(url));
+    const rawUrl = node && node.url ? String(node.url).trim() : '';
+    const redactedUrl = rawUrl ? redactLinkUrl(rawUrl) : '';
+    const isBrokenUrl = !rawUrl || redactedUrl === '[redacted-url]';
+    // 表示用の伏せ字は href に使わない。壊れた URL のみ無効にし、それ以外は node.url を使う。
+    const hasValidHttpUrl = Boolean(!isBrokenUrl && /^https?:\/\//i.test(rawUrl));
 
     const manifest = options.manifest || null;
     const hasActionReplayCapability = Boolean(manifest && manifest.capabilities && manifest.capabilities.replay_action);
@@ -436,15 +460,17 @@
       {
         id: 'view_findings',
         label: '検出事項を表示',
-        enabled: Boolean(scanId && url),
-        href: scanId && url ? buildFindingsLink(scanId, url) : null,
-        reason: scanId && url ? null : 'スキャンIDまたはURLがありません',
+        enabled: Boolean(scanId && !isBrokenUrl),
+        href: scanId && !isBrokenUrl ? buildFindingsLink(scanId, rawUrl) : null,
+        reason: !scanId || !rawUrl
+          ? 'スキャンIDまたはURLがありません'
+          : (isBrokenUrl ? '壊れた URL のため検出事項を URL で絞り込めません' : null),
       },
       {
         id: 'open_browser',
         label: 'ブラウザで開く',
         enabled: hasValidHttpUrl,
-        url: hasValidHttpUrl ? url : null,
+        url: hasValidHttpUrl ? rawUrl : null,
         reason: hasValidHttpUrl ? null : '利用可能なHTTP(S) URLがありません',
       },
       {
@@ -467,8 +493,11 @@
     const node = rawNode && typeof rawNode === 'object' ? rawNode : {};
     const id = String(node.id || 'unknown');
     const kind = String(node.kind || 'unknown').toLowerCase();
-    const url = String(node.url || '');
-    const label = String(node.label || node.url || id);
+    const rawUrl = String(node.url || '').trim();
+    const url = redactLinkUrl(rawUrl);
+    const isBrokenUrl = !rawUrl || url === '[redacted-url]';
+    const openHref = (!isBrokenUrl && /^https?:\/\//i.test(rawUrl)) ? rawUrl : null;
+    const label = node.label ? redactNodeLabel(node.label) : (url || id);
     const parentId = node.parent_id ? String(node.parent_id) : null;
 
     const actions = Array.isArray(node.actions) ? node.actions.filter((a) => a && typeof a === 'object') : [];
@@ -488,6 +517,8 @@
       kind: KIND_LABELS[kind] ? kind : 'unknown',
       kindLabel: KIND_LABELS[kind] || kind,
       url: url,
+      openHref: openHref,
+      canFilterFindings: !isBrokenUrl,
       label: label,
       parentId: parentId,
       actions: actions,
@@ -1326,7 +1357,7 @@
         urlRow.appendChild(urlLabel);
         const urlCode = doc.createElement('code');
         urlCode.className = 'crawl-url-code';
-        urlCode.textContent = notInGraphTarget.url || notInGraphTarget.nodeId || '(unknown)';
+        urlCode.textContent = (notInGraphTarget.url ? redactLinkUrl(notInGraphTarget.url) : '') || notInGraphTarget.nodeId || '(unknown)';
         urlRow.appendChild(urlCode);
         notFoundCard.appendChild(urlRow);
 
@@ -1406,9 +1437,9 @@
       urlCode.textContent = formatted.url || '(none)';
       urlRow.appendChild(urlCode);
 
-      if (formatted.url && formatted.url.startsWith('http')) {
+      if (formatted.openHref) {
         const link = doc.createElement('a');
-        link.href = formatted.url;
+        link.href = formatted.openHref;
         link.target = '_blank';
         link.rel = 'noopener noreferrer';
         link.className = 'crawl-external-link';
@@ -1447,7 +1478,7 @@
           item.appendChild(method);
 
           const actUrl = doc.createElement('span');
-          actUrl.textContent = ` ${act.action || ''} `;
+          actUrl.textContent = ` ${redactLinkUrl(act.action || '')} `;
           item.appendChild(actUrl);
 
           const replayBtn = doc.createElement('button');
@@ -1530,13 +1561,24 @@
       if (formatted.url) {
         const linkWrap = doc.createElement('div');
         linkWrap.className = 'crawl-findings-link-wrap';
-        const findingsLink = doc.createElement('a');
-        findingsLink.className = 'history-btn primary crawl-findings-deep-link';
-        findingsLink.href = buildFindingsLink(initialScanId, formatted.url);
-        findingsLink.textContent = countInfo.loaded
-          ? `Findings 画面で確認 (${countInfo.count} 件) →`
-          : `Findings 画面で確認 (件数不明) →`;
-        linkWrap.appendChild(findingsLink);
+        if (formatted.canFilterFindings) {
+          const findingsLink = doc.createElement('a');
+          findingsLink.className = 'history-btn primary crawl-findings-deep-link';
+          findingsLink.href = buildFindingsLink(initialScanId, formatted.url);
+          findingsLink.textContent = countInfo.loaded
+            ? `Findings 画面で確認 (${countInfo.count} 件) →`
+            : `Findings 画面で確認 (件数不明) →`;
+          linkWrap.appendChild(findingsLink);
+        } else {
+          const disabledBtn = doc.createElement('button');
+          disabledBtn.type = 'button';
+          disabledBtn.className = 'history-btn crawl-findings-deep-link disabled';
+          disabledBtn.disabled = true;
+          disabledBtn.setAttribute('aria-disabled', 'true');
+          disabledBtn.title = '壊れた URL のため検出事項を URL で絞り込めません';
+          disabledBtn.textContent = '検出事項を表示 (壊れた URL のため URL で絞り込めません)';
+          linkWrap.appendChild(disabledBtn);
+        }
         findingsSec.appendChild(linkWrap);
       }
 
@@ -1661,10 +1703,11 @@
 
       // Update URL hash state via history.replaceState (so back/forward & reload restore state)
       if (typeof window !== 'undefined' && window.location && window.history && window.history.replaceState) {
+        const safeNodeUrl = redactLinkUrl(node.url || '');
         const nextHash = buildCrawlHash({
           scanId: initialScanId,
           nodeId: node.id,
-          url: node.url,
+          url: safeNodeUrl && safeNodeUrl !== '[redacted-url]' ? safeNodeUrl : undefined,
           mode: currentMode !== 'graph' ? currentMode : undefined,
           kind: currentKindFilter !== 'all' ? currentKindFilter : undefined,
           search: searchQuery || undefined,
@@ -1722,11 +1765,15 @@
 
       // Render nodes
       layout.nodes.forEach((n) => {
+        const displayLabel = (n.original?.metadata?.state_key || n.label)
+          ? redactNodeLabel(n.original?.metadata?.state_key || n.label)
+          : (redactLinkUrl(n.url || '') || String(n.id));
+        const ariaLabel = n.label ? redactNodeLabel(n.label) : String(n.id);
         const g = createSvgElement('g', {
           transform: `translate(${n.x},${n.y})`,
           class: `crawl-svg-node ${selectedNodeId === n.id ? 'selected' : ''}`,
           'data-id': n.id,
-          'tabindex': '0', 'role': 'button', 'aria-label': String(n.label || n.id),
+          'tabindex': '0', 'role': 'button', 'aria-label': ariaLabel || String(n.id),
         }, doc);
 
         const kindClass = KIND_CLASSES[n.kind] || KIND_CLASSES.unknown;
@@ -1755,8 +1802,7 @@
           y: String(n.height / 2 - 3),
           class: 'crawl-svg-title',
         }, doc);
-        const rawLabel = String(n.original?.metadata?.state_key || n.label || n.url || n.id);
-        textTitle.textContent = rawLabel.length > 18 ? rawLabel.slice(0, 17) + '…' : rawLabel;
+        textTitle.textContent = displayLabel.length > 18 ? displayLabel.slice(0, 17) + '…' : displayLabel;
         g.appendChild(textTitle);
 
         // Subtitle: inputs / findings
@@ -1848,7 +1894,8 @@
         row.setAttribute('tabindex', '-1');
         row.setAttribute('role', 'treeitem');
         row.setAttribute('aria-selected', selectedNodeId === n.id ? 'true' : 'false');
-        row.setAttribute('aria-label', String(n.label || n.url || n.id));
+        const safeTreeLabel = (n.label ? redactNodeLabel(n.label) : redactLinkUrl(String(n.url || ''))) || String(n.id);
+        row.setAttribute('aria-label', safeTreeLabel);
 
         const dot = doc.createElement('span');
         dot.className = `crawl-tree-dot ${KIND_CLASSES[n.kind] || KIND_CLASSES.unknown}`;
@@ -1856,7 +1903,7 @@
 
         const label = doc.createElement('span');
         label.className = 'crawl-tree-label';
-        label.textContent = String(n.label || n.url || n.id);
+        label.textContent = safeTreeLabel;
         row.appendChild(label);
 
         const fc = Array.isArray(n.findings) ? n.findings.length : 0;
@@ -2002,7 +2049,9 @@
         tr.setAttribute('data-node-id', String(n.id));
         tr.setAttribute('tabindex', '-1');
         tr.setAttribute('role', 'button');
-        tr.setAttribute('aria-label', `${n.label || n.url || n.id} の詳細`);
+        const safeListUrl = redactLinkUrl(String(n.url || ''));
+        const safeListLabel = (n.label ? redactNodeLabel(n.label) : safeListUrl) || String(n.id);
+        tr.setAttribute('aria-label', `${safeListLabel} の詳細`);
 
         // Kind
         const tdKind = doc.createElement('td');
@@ -2014,13 +2063,13 @@
 
         // Label
         const tdLabel = doc.createElement('td');
-        tdLabel.textContent = String(n.label || n.url || n.id);
+        tdLabel.textContent = safeListLabel;
         tr.appendChild(tdLabel);
 
         // URL
         const tdUrl = doc.createElement('td');
         const code = doc.createElement('code');
-        code.textContent = String(n.url || '');
+        code.textContent = safeListUrl;
         tdUrl.appendChild(code);
         tr.appendChild(tdUrl);
 
@@ -2189,7 +2238,8 @@
             selectedNodeId = lookup.node.id;
             openDetail(lookup.node);
           } else {
-            showBanner('empty', `指定されたURL/ノードはクロールグラフに存在しません (not in crawl graph): ${targetUrl || targetNodeId}`);
+            const safeMissing = (targetUrl ? redactLinkUrl(targetUrl) : '') || targetNodeId;
+            showBanner('empty', `指定されたURL/ノードはクロールグラフに存在しません (not in crawl graph): ${safeMissing}`);
             openDetail(null, { url: targetUrl, nodeId: targetNodeId });
           }
         }
@@ -2219,7 +2269,7 @@
             if (!s || !s.id) return;
             const opt = doc.createElement('option');
             opt.value = s.id;
-            opt.textContent = `${s.id} (${s.target || 'target'})`;
+            opt.textContent = `${s.id} (${s.target ? redactLinkUrl(s.target) : 'target'})`;
             if (s.id === initialScanId) opt.selected = true;
             scanSelect.appendChild(opt);
           });

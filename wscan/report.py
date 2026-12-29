@@ -186,7 +186,7 @@ _RPT_SITEMAP_JS = r"""
     if (n.via) h += '@@clicked_element@@<b style="color:#e6edf3">「' + esc(n.via.text || '@@no_text@@') + '」</b><br>@@selector@@<code style="color:#79c0ff">' + esc(n.via.selector || '-') + '</code><br>';
     h += '@@url@@<code style="color:#79c0ff">' + esc(n.url) + '</code><br>@@status@@<b style="color:#e6edf3">' + n.status + '</b> ／ ' + (n.forms||0) + ' forms / ' + (n.inputs||0) + ' inputs / ' + (n.params||0) + ' params';
     if (n.findings > 0) h += '<br><span style="color:#f85149">' + n.findings + ' finding' + (n.findings>1?'s':'') + '</span>';
-    h += '<br><a href="' + esc(n.url) + '" target="_blank" style="color:#58a6ff">@@open_this_page@@</a></div>';
+    var _u = ('href' in n) ? n.href : n.url; h += (_u ? '<br><a href="' + esc(_u) + '" target="_blank" style="color:#58a6ff">@@open_this_page@@</a>' : '') + '</div>';
     return h;
   }
 
@@ -251,7 +251,7 @@ _RPT_SITEMAP_JS = r"""
     }
     h += '<div style="margin-top:8px;font-size:.74rem;color:#8b949e;line-height:1.7">';
     if (n.via) h += '@@clicked_element@@<b style="color:#e6edf3">「' + esc(n.via.text || '@@no_text@@') + '」</b><br>@@selector@@<code style="color:#79c0ff">' + esc(n.via.selector || '-') + '</code><br>';
-    h += '<a href="' + esc(n.url) + '" target="_blank" style="color:#58a6ff">@@open_page@@</a></div>';
+    var _u = ('href' in n) ? n.href : n.url; h += (_u ? '<a href="' + esc(_u) + '" target="_blank" style="color:#58a6ff">@@open_page@@</a>' : '') + '</div>';
     pop.innerHTML = h; pop.style.display = 'block';
     var rect = wrap.getBoundingClientRect();
     var x = ev.clientX - rect.left + 14, y = ev.clientY - rect.top + 8;
@@ -1272,15 +1272,35 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
             return ""
 
         import json as _json
+        from .request_logger import redact_url as _redact_url
+        from .traffic_reader import _redact_authority_userinfo, _redact_link_url_params
+
+        def _safe_graph_url(raw: str) -> str:
+            if not raw:
+                return ""
+            safe = _redact_url(raw)
+            if _redact_link_url_params(safe) == "[redacted-url]":
+                return "[redacted-url]"
+            return _redact_authority_userinfo(safe)
+
         t = self._t
         url_finding_counts = url_finding_counts or {}
+        # 伏せた後の URL が重なる親子・兄弟で図のキーが衝突しないよう一意名を割り当てる（重ならなければ不変）。
+        names = {
+            real: name
+            for name, real in url_scope.numbered_shown_urls(page_graph, _safe_graph_url).items()
+        }
 
         nodes = []
         for url, info in page_graph.items():
             findings = int(url_finding_counts.get(url, 0))
-            nodes.append({
-                "url": url,
-                "parent": info.get("parent") or "",
+            raw_parent = info.get("parent") or ""
+            parent_name = names[raw_parent] if raw_parent in names else _safe_graph_url(raw_parent)
+            safe_url = _safe_graph_url(url)
+            shown = names[url]
+            node = {
+                "url": shown,
+                "parent": parent_name,
                 "depth": int(info.get("depth", 0) or 0),
                 "forms": int(info.get("forms", 0) or 0),
                 "inputs": int(info.get("inputs", 0) or 0),
@@ -1289,7 +1309,31 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
                 "status": "vuln" if findings > 0 else "done",
                 "via": info.get("via") or None,
                 "shot": info.get("screenshot_b64") or "",
-            })
+            }
+            # 壊れた URL はリンクなし、番号付きで区別した URL は番号無しの伏せ字 URL をリンク先にする。
+            if safe_url == "[redacted-url]":
+                node["href"] = ""
+            elif shown != safe_url:
+                node["href"] = safe_url
+            nodes.append(node)
+        # 自参照・循環する親があると図の JS が再帰・while で止まるため、閉路を作る parent だけ O(n) で切る。
+        # state: 0=未確認, 1=探索中, 2=確認済み。閉路へ入る尾のノードの親は維持する。
+        by_url = {n["url"]: n for n in nodes}
+        state: dict[str, int] = {}
+        for n in nodes:
+            u = n["url"]
+            if state.get(u, 0) == 2:
+                continue
+            path: list[str] = []
+            cur = u
+            while cur and cur in by_url and state.get(cur, 0) == 0:
+                state[cur] = 1
+                path.append(cur)
+                cur = by_url[cur]["parent"]
+            if cur and state.get(cur, 0) == 1:
+                by_url[path[-1]]["parent"] = ""
+            for v in path:
+                state[v] = 2
         vuln_count = sum(1 for n in nodes if n["status"] == "vuln")
         done_count = len(nodes) - vuln_count
         # Serialize for an HTML <script> context: escape characters that could break out
@@ -1307,10 +1351,18 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
             col = "#f85149" if n > 0 else "#8b949e"
             indent = "&nbsp;" * 3 * int(info.get("depth", 0) or 0)
             tail = f' <span style="color:#f85149">({n} findings)</span>' if n > 0 else ""
+            safe_url = _safe_graph_url(url)
+            shown = names[url]
+            if safe_url == "[redacted-url]":
+                label_html = self._escape(shown)
+            else:
+                label_html = (
+                    f'<a href="{self._escape(safe_url)}" target="_blank" style="color:inherit">'
+                    f'{self._escape(shown)}</a>'
+                )
             return (
                 f'<li style="padding:2px 0;font-family:monospace;font-size:.78rem;color:{col}">'
-                f'{indent}↳ <a href="{self._escape(url)}" target="_blank" style="color:inherit">'
-                f'{self._escape(url)}</a>{tail}</li>'
+                f'{indent}↳ {label_html}{tail}</li>'
             )
         fallback_items = "".join(_fb_row(u, info) for u, info in page_graph.items())
 

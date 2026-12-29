@@ -6,16 +6,55 @@ to existing findings, actions, and inputs) from scan data with explicit complete
 from __future__ import annotations
 
 import hashlib
+import re
 from typing import Any, Mapping, Sequence
 from urllib.parse import parse_qsl, urlsplit
 
 from wscan.request_logger import redact_text, redact_url
-from wscan.traffic_reader import assign_finding_refs
+from wscan.traffic_reader import (
+    _redact_authority_userinfo,
+    _redact_link_url_params,
+    assign_finding_refs,
+)
 from wscan.url_normalize import normalize_url_for_key
 from wscan.url_scope import is_sensitive_query_key
 
 SCHEMA_VERSION: str = "1.0.0"
 KNOWN_NODE_KINDS: frozenset[str] = frozenset({"page", "form", "param"})
+
+
+def _redact_graph_url(url: str) -> str:
+    """request_logger.redact_url を適用し、壊れた形や埋め込み authority に残る userinfo を traffic_reader の規則で伏せる。
+
+    query の非対象キー（?session= 等）は main と同じまま保ち、整った URL の出力・ノード照合を変えない。
+    """
+    if not url:
+        return ""
+    safe = redact_url(url)
+    if _redact_link_url_params(safe) == "[redacted-url]":
+        return "[redacted-url]"
+    return _redact_authority_userinfo(safe)
+
+
+# URL とみなす先頭形（http: だけの通常文や //TODO: のコメント行を誤認しない）。
+_RE_GRAPH_URL_TEXT = re.compile(
+    r"^(?:(?:https?|ftp|wss?):[/\\]+|(?:https?|ftp|wss?):[^\s/\\?#]+@|[/\\]{2,}[^\s/\\?#]+@)",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _redact_graph_text_or_url(text: str) -> str:
+    """URL らしい文字列は _redact_graph_url と redact_text で伏せ、通常文字列は redact_text を使う。"""
+    if not text:
+        return ""
+    stripped = text.strip()
+    if _RE_GRAPH_URL_TEXT.match(stripped):
+        safe = _redact_graph_url(text)
+        return safe if safe == "[redacted-url]" else redact_text(safe)
+    redacted = redact_text(text)
+    if "@" in text and "://" in text and _redact_link_url_params(redacted) == "[redacted-url]":
+        return "[redacted-url]"
+    return redacted
 
 
 def normalize_node_kind(kind: str) -> str:
@@ -57,16 +96,14 @@ def _build_finding_reference(f: Mapping[str, Any], finding_ref: str) -> dict[str
         "verified": bool(f.get("verified", False)),
         "field_name": f_field,
         "evidence_type": str(f.get("evidence_type") or ""),
-        "url": redact_url(f_url),
+        "url": _redact_graph_url(f_url),
     }
 
 
 def _redact_dict_values(data: Any) -> Any:
     """Recursively redact strings in dicts/lists to prevent secret leakage."""
     if isinstance(data, str):
-        if data.startswith(("http://", "https://", "ws://", "wss://")):
-            return redact_url(data)
-        return redact_text(data)
+        return _redact_graph_text_or_url(data)
     if isinstance(data, dict):
         out: dict[str, Any] = {}
         for k, v in data.items():
@@ -158,17 +195,15 @@ def project_crawl_graph(scan_data: Mapping[str, Any]) -> dict[str, Any]:
     edges_set: set[tuple[str, str, str]] = set()
 
     raw_findings = list(scan_data.get("findings") or [])
-    finding_refs = [
-        _build_finding_reference(f, ref)
-        for f, ref in zip(raw_findings, assign_finding_refs(raw_findings))
-        if isinstance(f, Mapping)
-    ]
-
-    # Index findings by normalized URL
+    # Index findings by normalized URL (internal matching key only; keeps distinct broken URLs separated)
     findings_by_norm_url: dict[str, list[dict[str, Any]]] = {}
-    for ref in finding_refs:
-        norm_u = normalize_url_for_key(ref["url"])
-        findings_by_norm_url.setdefault(norm_u, []).append(ref)
+    for f, ref in zip(raw_findings, assign_finding_refs(raw_findings)):
+        if not isinstance(f, Mapping):
+            continue
+        ref_dict = _build_finding_reference(f, ref)
+        raw_f_url = str(f.get("url") or "")
+        norm_u = normalize_url_for_key(redact_url(raw_f_url)) if raw_f_url else ""
+        findings_by_norm_url.setdefault(norm_u, []).append(ref_dict)
 
     # 1. Ingest explicit raw nodes (e.g. unknown node kinds, pre-formed nodes)
     raw_nodes = scan_data.get("nodes", [])
@@ -179,13 +214,13 @@ def project_crawl_graph(scan_data: Mapping[str, Any]) -> dict[str, Any]:
             orig_kind = str(raw_node.get("kind", ""))
             kind = normalize_node_kind(orig_kind)
             raw_url = str(raw_node.get("url") or "")
-            safe_url = redact_url(raw_url)
+            safe_url = _redact_graph_url(raw_url)
             ident = str(raw_node.get("id") or raw_node.get("name") or raw_node.get("label") or "")
             node_id = generate_node_id(kind, raw_url, ident)
-            norm_u = normalize_url_for_key(safe_url)
+            norm_u = normalize_url_for_key(redact_url(raw_url)) if raw_url else ""
 
             label = str(raw_node.get("label") or raw_node.get("name") or safe_url)
-            safe_label = redact_url(label) if label.startswith(("http://", "https://")) else redact_text(label)
+            safe_label = _redact_graph_text_or_url(label)
 
             meta = dict(raw_node.get("metadata") or {})
             if orig_kind and orig_kind != kind:
@@ -233,8 +268,8 @@ def project_crawl_graph(scan_data: Mapping[str, Any]) -> dict[str, Any]:
             if not isinstance(url, str) or not url:
                 continue
             info_dict = info if isinstance(info, Mapping) else {}
-            safe_url = redact_url(url)
-            norm_u = normalize_url_for_key(safe_url)
+            safe_url = _redact_graph_url(url)
+            norm_u = normalize_url_for_key(redact_url(url))
             page_id = generate_node_id("page", url)
 
             parent_url = str(info_dict.get("parent") or "")
@@ -306,8 +341,8 @@ def project_crawl_graph(scan_data: Mapping[str, Any]) -> dict[str, Any]:
             p_url = str(p.get("url") or "")
             if not p_url:
                 continue
-            safe_url = redact_url(p_url)
-            norm_u = normalize_url_for_key(safe_url)
+            safe_url = _redact_graph_url(p_url)
+            norm_u = normalize_url_for_key(redact_url(p_url))
             page_id = generate_node_id("page", p_url)
 
             if page_id not in nodes_by_id:
@@ -337,7 +372,7 @@ def project_crawl_graph(scan_data: Mapping[str, Any]) -> dict[str, Any]:
                     if not isinstance(form, Mapping):
                         continue
                     f_action = str(form.get("action") or p_url)
-                    safe_action = redact_url(f_action)
+                    safe_action = _redact_graph_url(f_action)
                     f_method = str(form.get("method") or "get").lower()
                     form_id = generate_node_id("form", p_url, str(f_idx))
 
@@ -426,8 +461,8 @@ def project_crawl_graph(scan_data: Mapping[str, Any]) -> dict[str, Any]:
             if not isinstance(v_url, str) or not v_url:
                 continue
             page_id = generate_node_id("page", v_url)
-            safe_url = redact_url(v_url)
-            norm_u = normalize_url_for_key(safe_url)
+            safe_url = _redact_graph_url(v_url)
+            norm_u = normalize_url_for_key(redact_url(v_url))
             if page_id not in nodes_by_id:
                 nodes_by_id[page_id] = {
                     "id": page_id,
@@ -505,7 +540,7 @@ def project_crawl_graph(scan_data: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "version": SCHEMA_VERSION,
         "scan_id": str(scan_data.get("scan_id") or ""),
-        "target_url": redact_url(raw_target),
+        "target_url": _redact_graph_url(raw_target),
         "completeness": completeness,
         "completeness_reasons": completeness_reasons,
         "nodes": nodes_list,

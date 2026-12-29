@@ -1014,9 +1014,11 @@ def numbered_shown_urls(urls, shown_url, table: dict = None) -> dict:
             number += 1
             key = numbered(shown, number)
         table[key] = names[key] = url
-        if number > 1:
+        if number > 1 and shown == shown_url(table[shown]):
             # 番号の無い表示は拒否されるので、1 件目にも指定できる名前を用意する。
             first, alias = table[shown], numbered(shown, 1)
+            while table.get(alias, first) != first:  # 同じ文字列の実 URL を上書きしない
+                alias = numbered(alias, 1)
             table[alias] = first
             if names.pop(shown, None) is not None:
                 names[alias] = first

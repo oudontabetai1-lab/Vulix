@@ -635,9 +635,11 @@ def test_ui_g1_g2_g3_reload_fail_write_inert_and_loading_status(tmp_path, monkey
             # --- G2: save / restoreRevision / import confirm の応答待ち中は操作部が inert、終了後に解除＆フォーカス維持、aria-live は読める ---
             put_seen = asyncio.Event()
             put_release = asyncio.Event()
+            puts = []
 
             async def delay_put(route):
                 if route.request.method == "PUT":
+                    puts.append(route.request)
                     put_seen.set()
                     await put_release.wait()
                 await route.continue_()
@@ -678,6 +680,7 @@ def test_ui_g1_g2_g3_reload_fail_write_inert_and_loading_status(tmp_path, monkey
                 "() => document.querySelector('#pcRevisionBadge')?.textContent.includes('revision: 2')"
             )
             await page.unroute("**/api/v1/settings/payload-catalog")
+            assert len(puts) == 1
             after_save = await page.evaluate("""() => ({
                 areaInert: Boolean(document.getElementById('pcInteractiveArea')?.inert),
                 activeId: document.activeElement?.id || '',
