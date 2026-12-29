@@ -206,8 +206,9 @@ def test_request_budget_is_never_exceeded(target, tmp_path, limit):
         owner._close_admission = lambda reason: (closed.append(reason), close(reason))
 
     owner, _, _ = run_scan(target, tmp_path, hook=hook, limits={"target_requests": limit})
-    # 予約済みで未送信の要求は停止時に解放されるので、使用数が上限に届くとは限らない（順序次第）。
-    assert len(target.hits) == owner.execution_state.budget_ref.used["target_requests"] <= limit, target.hits
+    # 予約済みで未送信の要求は停止時に解放されるので、使用数が上限に届くとは限らない。
+    # 送信を許可した後にブラウザが取り消した要求は届かないので、受信数は使用数を下回り得る。
+    assert len(target.hits) <= owner.execution_state.budget_ref.used["target_requests"] <= limit, target.hits
     assert closed[:1] == ["budget_exhausted"], closed
 
 
