@@ -9,8 +9,11 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 import re
+import shutil
 import socket
+import tempfile
 import time
 from email import policy
 from email.parser import BytesParser
@@ -137,6 +140,8 @@ _DIALOG_DISMISS_TIMEOUT = 3.0
 # playwright.stop() は close() 時に稀にハングする（TargetClosedError 起因で内部 wait が
 # timeout=None のまま閉じたループ上に残る）。close は best-effort なので有界化して抜ける。
 _PLAYWRIGHT_STOP_TIMEOUT = 10.0
+# 権限付きの検査の一時 profile に書く設定 (2 = 先読みしない)。
+_PREFETCH_OFF_PREFERENCES = {"net": {"network_prediction_options": 2}}
 
 
 async def _bounded_page_content(page) -> str:
@@ -1018,6 +1023,11 @@ class BrowserManager:
         self._playwright = None
         self._browser: Optional[Browser] = None
         self._context: Optional[BrowserContext] = None
+        # 権限付きの検査だけ phase_gate.prepare_launch が立てる。先読みオフの一時 profile で起動する。
+        self.require_prefetch_off = False
+        self.on_profile_leak = None
+        self._profile_dir = ""
+        self._profile_context: Optional[BrowserContext] = None
         self.page: Optional[Page] = None
         self.request_logger = request_logger
         self.network = NetworkCapture(logger=request_logger, browser_session=self.browser_session)
@@ -1074,11 +1084,14 @@ class BrowserManager:
         try:
             await self._init()
         except BaseException:
-            # 起動の失敗や中止で、中継の待ち受けを残さない。
-            relay = getattr(self, "_proxy_relay", None)
-            if relay:
-                self._proxy_relay = None
-                await relay.close()
+            # 起動の失敗や中止で、一時 profile と中継の待ち受けを残さない。
+            try:
+                await self._discard_profile()
+            finally:
+                relay = getattr(self, "_proxy_relay", None)
+                if relay:
+                    self._proxy_relay = None
+                    await relay.close()
             raise
 
     async def _init(self):
@@ -1117,7 +1130,10 @@ class BrowserManager:
             on_error=getattr(self, "on_proxy_error", None), allow_unauthenticated=True)
         if self.proxy:
             launch_kwargs["proxy"] = _playwright_proxy_options(self._browser_proxy)
-        self._browser = await self._playwright.chromium.launch(**launch_kwargs)
+        if getattr(self, "require_prefetch_off", False):
+            self._browser = await self._launch_prefetch_off(launch_kwargs)
+        else:
+            self._browser = await self._playwright.chromium.launch(**launch_kwargs)
         self.browser_session.engine = getattr(getattr(self._browser, "browser_type", None), "name", "chromium")
         capabilities = {"navigate", "click", "fill", "observe", "pause", "handoff", "resume"}
         if self.browser_session.engine == "chromium":
@@ -1151,6 +1167,59 @@ class BrowserManager:
         self._use_scoped_headers = use_scoped_headers
         self.page = await self._context.new_page()
         await self._wire_current_page()
+
+    async def _launch_prefetch_off(self, launch_kwargs: dict) -> Browser:
+        """先読みを切った一時 profile で full の Chromium を起動する。確かめられなければ例外。
+
+        先読み (Speculation Rules) の要求は CDP Fetch に出ないので、ブラウザに出させない。
+        headless shell は profile の設定を読まないので使わず、通常の起動へも戻さない。
+        """
+        try:
+            self._profile_dir = tempfile.mkdtemp(prefix="wscan-profile-")  # 本人だけが読める (0700)。
+            os.mkdir(os.path.join(self._profile_dir, "Default"))
+            with open(os.path.join(self._profile_dir, "Default", "Preferences"), "w", encoding="utf-8") as fh:
+                json.dump(_PREFETCH_OFF_PREFERENCES, fh)
+            self._profile_context = await self._playwright.chromium.launch_persistent_context(
+                self._profile_dir, channel="chromium", **launch_kwargs)
+            # ブラウザが読んだ値を確かめる。この画面は通信せず、headless shell には無い。
+            page = await self._profile_context.new_page()
+            await page.goto("chrome://prefs-internals", timeout=10_000)
+            loaded = json.loads(await page.evaluate("document.body.innerText"))
+            await page.close()
+            if loaded["net"]["network_prediction_options"]["value"] != 2 or not self._profile_context.browser:
+                raise RuntimeError("prefetch preference was not applied")
+        except Exception as exc:
+            raise phase_gate.PhaseUnsupported(["prefetch_off_browser_unavailable"]) from exc
+        return self._profile_context.browser
+
+    async def _discard_profile(self) -> None:
+        """一時 profile の browser を閉じてから消す。中止されても最後まで行う。"""
+        path = getattr(self, "_profile_dir", "")
+        if not path:
+            return
+        context, self._profile_context, self._profile_dir = self._profile_context, None, ""
+
+        async def discard() -> None:
+            with contextlib.suppress(Exception):
+                if context is not None:
+                    await asyncio.wait_for(context.close(), _PLAYWRIGHT_STOP_TIMEOUT)
+            with contextlib.suppress(Exception):  # 閉じられなかった browser は driver ごと止める。
+                await asyncio.wait_for(self._playwright.stop(), _PLAYWRIGHT_STOP_TIMEOUT)
+            shutil.rmtree(path, ignore_errors=True)
+            if os.path.exists(path):  # Cookie 等が残り得るので黙らない。
+                console.print(f"[yellow]一時 profile を消せませんでした。手で削除してください: {path}[/yellow]")
+                if self.on_profile_leak:
+                    self.on_profile_leak("phase_browser_profile_not_removed")
+
+        cleanup, cancelled = asyncio.ensure_future(discard()), False
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                cancelled = True
+        cleanup.result()
+        if cancelled:
+            raise asyncio.CancelledError
 
     async def _wire_current_page(self) -> None:
         """self.page に既定 timeout・ネットワーク傍受・dialog ハンドラを配線する（初回セットアップ）。
@@ -4354,11 +4423,14 @@ class BrowserManager:
         except Exception:
             pass
         finally:
-            # 中止でブラウザの終了が途中になっても、中継は残さない。
-            relay = getattr(self, "_proxy_relay", None)
-            if relay:
-                self._proxy_relay = None
-                await relay.close()
+            # 中止でブラウザの終了が途中になっても、一時 profile と中継は残さない。
+            try:
+                await self._discard_profile()
+            finally:
+                relay = getattr(self, "_proxy_relay", None)
+                if relay:
+                    self._proxy_relay = None
+                    await relay.close()
 
 
 class WorkerBrowser(BrowserManager):

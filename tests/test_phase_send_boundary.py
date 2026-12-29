@@ -2,6 +2,7 @@
 import ast
 import asyncio
 from pathlib import Path
+import tempfile
 import threading
 import time
 from types import SimpleNamespace
@@ -2018,3 +2019,46 @@ def test_document_refusal_is_incomplete_only_for_authority(tmp_path, recording):
     engine.wave_errors = ["phase_document_not_judged"]
     engine.phase_owner = SimpleNamespace(recording_only=recording)
     assert engine._terminal_status() == ("done" if recording else "incomplete")
+
+
+def test_only_authority_changes_how_the_browser_is_launched(tmp_path, monkeypatch):
+    """権限なし・記録専用の起動呼び出しは変えない。権限付きは通常の起動へ戻らない。"""
+    from wscan import browser as browser_module
+
+    calls = []
+
+    class Chromium:
+        async def launch(self, **kwargs):
+            calls.append(("launch", kwargs))
+            raise RuntimeError("stop here")
+
+        async def launch_persistent_context(self, profile, **kwargs):
+            calls.append(("persistent", kwargs))
+            raise RuntimeError("stop here")
+
+    async def stop():
+        pass
+
+    async def start():
+        return SimpleNamespace(chromium=Chromium(), stop=stop)
+
+    monkeypatch.setattr(browser_module, "async_playwright", lambda: SimpleNamespace(start=start))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    manager = browser_module.BrowserManager(headless=True)  # 同じ manager を順に使い回す
+    plain = ("launch", {"headless": True,
+                        "args": ["--disable-web-security", "--disable-features=IsolateOrigins"]})
+    prefetch_off = ("persistent", {
+        "headless": True, "channel": "chromium",
+        "args": [*plain[1]["args"], "--disable-site-isolation-trials"]})
+
+    for owner, expected, error in (
+            (None, plain, "stop here"),
+            (SimpleNamespace(recording_only=False), prefetch_off, "prefetch_off_browser_unavailable"),
+            (SimpleNamespace(recording_only=True), plain, "stop here"),
+    ):
+        calls.clear()
+        phase_gate.prepare_launch(SimpleNamespace(phase_owner=owner), manager)
+        with pytest.raises(Exception, match=error):
+            asyncio.run(manager.init())
+        assert calls == [expected]
+        assert list(tmp_path.glob("wscan-profile-*")) == []

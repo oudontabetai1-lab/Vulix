@@ -7,11 +7,15 @@ import asyncio
 import base64
 import gzip
 import hashlib
+import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
+import tempfile
 import threading
 import time
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
@@ -1400,14 +1404,18 @@ def test_route_fallback_drops_the_late_response_of_a_failed_goto(target, tmp_pat
 def test_site_per_process_is_refused_before_anything_is_sent(target, tmp_path, monkeypatch):
     from playwright.async_api import BrowserType
 
-    launch, asked = BrowserType.launch, []
+    asked = []
 
-    async def isolated(self, *args, **kwargs):
-        asked.extend(kwargs.get("args", ()))
-        kwargs["args"] = [*kwargs.get("args", ()), "--site-per-process"]
-        return await launch(self, *args, **kwargs)
+    def isolated(launch):
+        async def wrapped(self, *args, **kwargs):
+            asked.extend(kwargs.get("args", ()))
+            kwargs["args"] = [*kwargs.get("args", ()), "--site-per-process"]
+            return await launch(self, *args, **kwargs)
 
-    monkeypatch.setattr(BrowserType, "launch", isolated)
+        return wrapped
+
+    for name in ("launch", "launch_persistent_context"):
+        monkeypatch.setattr(BrowserType, name, isolated(getattr(BrowserType, name)))
     with pytest.raises(phase_gate.PhaseUnsupported, match="site_per_process_unsupported"):
         run_scan(target, tmp_path, checks=["security_headers"])
     assert target.hits == []
@@ -1961,3 +1969,389 @@ def test_full_handoff_inspects_every_previously_read_seed(tmp_path):
         assert set(urls) <= set(inspected), {"inspected": inspected, "hits": hits,
                                            "status": owner.execution_state.status.value}
     asyncio.run(run())
+
+
+# ── 先読みを切った起動（権限付きの検査） ─────────────────────────────────
+
+
+def _declarative_rules(rules):
+    return ("<div><template shadowrootmode=closed><script type=speculationrules>"
+            + rules + "</script></template></div>")
+
+
+def _unjudged_speculation(shape, other):
+    """本文の判定と script の除去が捕まえられない先読み規則。``other`` は範囲外の受信側。"""
+    rules = json.dumps({"prefetch": [{"source": "list", "eagerness": "immediate",
+                                      "urls": ["/speculated", other + "speculated"]}]})
+    declarative = _declarative_rules(rules)
+    encoded = base64.b64encode(declarative.encode()).decode()
+    bodies = {
+        "/pop": ("<head><script>const s=document.createElement('script');s.type='speculation'+'rules';"
+                 f"s.textContent={json.dumps(rules)};document.head.append(s)</script></head>").encode(),
+        "/written": f"<script>document.write(atob('{encoded}'))</script><p>x</p>".encode(),
+    }
+    script = {
+        "popup_before_load": "window.open('/pop')",
+        "docwrite_closed_shadow": "location.href='/written'",
+        "blob_closed_shadow": f"location.href=URL.createObjectURL(new Blob([{json.dumps(declarative)}],"
+                              "{type:'text/html'}))",
+    }[shape]
+    return bodies, script
+
+
+@pytest.fixture
+def profiles(tmp_path, monkeypatch):
+    """一時 profile の作り先。検査の後に残っていないことを見る。"""
+    directory = tmp_path / "profiles"
+    directory.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(directory))
+    return lambda: sorted(p.name for p in directory.glob("wscan-profile-*"))
+
+
+@pytest.mark.parametrize("prefetch_off", [True, False])
+@pytest.mark.parametrize("shape", ["popup_before_load", "docwrite_closed_shadow", "blob_closed_shadow"])
+def test_speculation_the_gate_cannot_see_is_stopped_only_by_the_launch(target, tmp_path, shape, prefetch_off):
+    """``prefetch_off=False`` は対照: 同じ判定口でも、設定を書かない起動では範囲外へ届く。"""
+    other = Target()
+    try:
+        target.bodies, script = _unjudged_speculation(shape, other.url)
+        owner = _guarded(tmp_path, target.url, limits={"concurrency": 8})
+        owner.fact_provider = lambda url, *_: dict.fromkeys(SEND_FACTS, not url.startswith(other.url))
+
+        async def attack(page):
+            await page.goto(target.url + "plain")
+            await page.evaluate("() => {" + script + "}")
+            for _ in range(20):
+                if other.hits:
+                    break
+                await asyncio.sleep(.1)
+
+        if prefetch_off:
+            async def run():
+                manager = BrowserManager(headless=True)
+                await phase_gate.init_guarded_browser(SimpleNamespace(phase_owner=owner), manager)
+                try:
+                    await attack(manager.page)
+                finally:
+                    await manager.close()
+
+            try:
+                asyncio.run(run())
+            finally:
+                owner.close()
+            assert other.hits == [] and "/speculated" not in target.hits, (other.hits, target.hits)
+        else:
+            _in_guarded_page(owner, lambda browser, context, page: attack(page), channel="chromium")
+            assert other.hits == ["/speculated"]
+    finally:
+        other.server.shutdown()
+        other.server.server_close()
+
+
+def test_the_browsers_own_pages_are_judged_and_nothing_is_sent_before_the_gate(target, tmp_path, profiles):
+    owner = _guarded(tmp_path, target.url, limits={"concurrency": 8})
+
+    async def run():
+        manager = BrowserManager(headless=True)
+        await phase_gate.init_guarded_browser(SimpleNamespace(phase_owner=owner), manager)
+        try:
+            default = manager._profile_context
+            assert default in manager._browser.contexts and default.pages
+            assert target.hits == []
+            page = default.pages[0]  # 起動時に開いた画面
+            await page.goto(target.url + "plain")
+            await asyncio.sleep(1)  # full の Chromium が取りに行く favicon も判定口を通る。
+            assert owner.execution_state.budget_ref.used["target_requests"] == len(target.hits) >= 1
+            command(owner, pc.ControlCommandKind.PAUSE)
+            with pytest.raises(Exception, match="ERR_"):
+                await page.goto(target.url + "after")
+            assert "/after" not in target.hits
+        finally:
+            await manager.close()
+
+    try:
+        asyncio.run(run())
+    finally:
+        owner.close()
+    assert profiles() == []
+
+
+def test_the_profile_is_private_and_removed_after_a_scan(target, tmp_path, profiles, monkeypatch):
+    from playwright.async_api import BrowserType
+
+    launch, seen = BrowserType.launch_persistent_context, []
+
+    async def record(self, profile, **kwargs):
+        with open(os.path.join(profile, "Default", "Preferences"), encoding="utf-8") as fh:
+            seen.append((os.stat(profile).st_mode & 0o777, json.load(fh), kwargs.get("channel")))
+        return await launch(self, profile, **kwargs)
+
+    monkeypatch.setattr(BrowserType, "launch_persistent_context", record)
+    run_scan(target, tmp_path, checks=["security_headers"])
+    assert seen == [(0o700, {"net": {"network_prediction_options": 2}}, "chromium")]
+    assert target.hits and profiles() == []
+
+
+@pytest.mark.parametrize("failure", ["full_browser_missing", "preference_not_applied"])
+def test_an_unusable_launch_is_refused_before_anything_is_sent(target, tmp_path, profiles, monkeypatch, failure):
+    from playwright.async_api import BrowserType
+    from wscan import browser as browser_module
+
+    async def forbidden(*_args, **_kwargs):
+        raise AssertionError("権限付きの検査が通常の起動へ戻った")
+
+    async def missing(*_args, **_kwargs):
+        raise RuntimeError("Executable doesn't exist")
+
+    monkeypatch.setattr(BrowserType, "launch", forbidden)
+    if failure == "full_browser_missing":
+        monkeypatch.setattr(BrowserType, "launch_persistent_context", missing)
+    else:
+        monkeypatch.setattr(browser_module, "_PREFETCH_OFF_PREFERENCES", {})
+    with pytest.raises(phase_gate.PhaseUnsupported, match="prefetch_off_browser_unavailable"):
+        run_scan(target, tmp_path, checks=["security_headers"])
+    assert target.hits == [] and profiles() == []
+
+
+@pytest.mark.parametrize("interruption", ["guard_error", "scan_cancel", "close_cancel"])
+def test_the_profile_is_removed_when_interrupted(target, tmp_path, profiles, monkeypatch, interruption):
+    owner = start_owner(tmp_path, target.url, ["security_headers"])
+    owner.fact_provider = lambda *_: dict.fromkeys(SEND_FACTS, True)
+
+    async def refuse(*_args):
+        raise RuntimeError("guard failed")
+
+    async def run():
+        if interruption == "guard_error":
+            monkeypatch.setattr(phase_gate, "guard_browser", refuse)
+            with pytest.raises(RuntimeError, match="guard failed"):
+                await phase_gate.init_guarded_browser(SimpleNamespace(phase_owner=owner), BrowserManager())
+        elif interruption == "scan_cancel":
+            target.delay["/"] = 1
+            engine = make_engine(target.url, tmp_path / "scan", owner, ["security_headers"])
+            task = asyncio.ensure_future(engine.run())
+            for _ in range(400):
+                if target.hits:
+                    break
+                await asyncio.sleep(.05)
+            assert profiles()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            manager = BrowserManager()
+            await phase_gate.init_guarded_browser(SimpleNamespace(phase_owner=owner), manager)
+            task = asyncio.ensure_future(manager.close())
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    try:
+        asyncio.run(run())
+    finally:
+        owner.close()
+    assert profiles() == []
+
+
+def test_a_profile_that_cannot_be_removed_is_recorded(target, tmp_path, profiles, monkeypatch):
+    import shutil
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "rmtree", lambda *a, **k: None)
+        _, engine, _ = run_scan(target, tmp_path, checks=["security_headers"])
+    assert "phase_browser_profile_not_removed" in engine.wave_errors
+    assert len(profiles()) == 1
+
+
+@pytest.mark.parametrize("name", ["scoped_headers", "scoped_headers_popup", "proxy_407"])
+def test_proxy_and_header_settings_hold_under_the_prefetch_off_launch(tmp_path, profiles, monkeypatch, name):
+    """proxy の中継・範囲限定の追加ヘッダ・worker の context の実ブラウザ回帰を、この起動で繰り返す。"""
+    from playwright.async_api import BrowserType
+    from tests import test_proxy_relay as relay
+
+    init, launch, used = BrowserManager.__init__, BrowserType.launch_persistent_context, []
+
+    def prefetch_off(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        self.require_prefetch_off = True
+
+    async def record(self, *args, **kwargs):
+        used.append("proxy" in kwargs)
+        return await launch(self, *args, **kwargs)
+
+    async def full_browser_401(page, url):
+        # 既知の違い: full の Chromium は、資格情報の無い対象の 401 を応答にせず遷移の失敗にする。
+        with pytest.raises(Exception, match="ERR_INVALID_AUTH_CREDENTIALS"):
+            await page.goto(url)
+        await page.wait_for_timeout(500)  # エラー画面への遷移を終える。
+
+    monkeypatch.setattr(relay, "_expect_target_401", full_browser_401)
+    monkeypatch.setattr(BrowserManager, "__init__", prefetch_off)
+    monkeypatch.setattr(BrowserType, "launch_persistent_context", record)
+    if name == "proxy_407":
+        relay.test_browser_recovers_from_one_407_and_gives_up_on_a_wrong_password()
+    else:
+        relay.test_browser_scoped_headers_work_with_an_authenticated_proxy(name.endswith("popup"))
+    assert used and all(used)
+    assert profiles() == []
+
+
+def test_prefetch_off_launch_keeps_proxy_credentials_away_from_targets(profiles):
+    """対象の認証要求・popup・iframe・別 context でも、proxy の資格情報は対象へ出ない。"""
+    from playwright.async_api import Error
+    from tests import test_proxy_relay as relay
+
+    async def challenge(page, url):
+        try:  # 版と proxy の扱いで、401 の応答か遷移の失敗になる。
+            assert (await page.goto(url)).status == 401
+        except Error as exc:
+            assert "ERR_INVALID_AUTH_CREDENTIALS" in str(exc)
+            await page.wait_for_timeout(500)
+
+    async def run():
+        async with relay.Lab() as lab:
+            http = f"http://127.0.0.1:{lab.http}"
+            https = f"https://127.0.0.1:{lab.https}"
+            manager = BrowserManager(headless=True, timeout=10, proxy=lab.proxy, target_url=http)
+            manager.require_prefetch_off = True
+            await manager.init()
+            try:
+                assert relay.PASSWORD not in manager._browser_proxy
+                worker = await manager.create_worker()
+                for base in (http, https):
+                    for page in (manager.page, worker.page):
+                        await challenge(page, base + "/basic")
+                        await challenge(page, base + "/digest")
+                        await page.goto(base + "/")
+                        assert (await page.context.request.get(base + "/basic-api")).status == 401
+                        await page.evaluate("""() => {
+                            void fetch('/basic-fetch').catch(() => {}); window.open('/basic-popup');
+                            const f = document.createElement('iframe'); f.src = '/basic-frame'; document.body.append(f);
+                        }""")
+                        await asyncio.sleep(1)
+                await worker.close()
+            finally:
+                await manager.close()
+            paths = {path for path, _ in lab.target_seen}
+            assert {"/basic", "/digest", "/basic-api", "/basic-fetch", "/basic-popup", "/basic-frame"} <= paths
+            assert lab.leaked() == []
+            assert "proxy-authorization" not in {name for _, headers in lab.target_seen for name, _ in headers}
+            forwarded = [dict(headers).get("proxy-authorization") for _, _, headers in lab.proxy_seen]
+            assert forwarded and set(forwarded) == {relay.UPSTREAM_AUTH}
+
+    asyncio.run(asyncio.wait_for(run(), 90))
+    assert profiles() == []
+
+
+@pytest.mark.parametrize("prefetch_off", [False, True])
+def test_context_settings_apply_in_both_launches(prefetch_off):
+    """mTLS・User-Agent・viewport・追加ヘッダ・storage_state が、どちらの起動でも同じに効く。"""
+    import ssl
+    from tests import test_proxy_relay as relay
+    from wscan.tls_config import TLSConfig
+
+    async def run():
+        seen = []
+
+        async def serve(reader, writer):
+            _, headers = await relay._head(reader)
+            sent = dict(headers)
+            seen.append((bool(writer.get_extra_info("peercert")), sent.get("user-agent"),
+                         sent.get("x-extra"), sent.get("cookie")))
+            writer.write(relay._response(200, b"<link rel=icon href=data:,><p>ok</p>",
+                                         "Set-Cookie: sid=kept", "Connection: close"))
+            await writer.drain()
+            writer.close()
+
+        cert, key = relay._cert_files()
+        context = relay._server_tls()
+        context.verify_mode = ssl.CERT_REQUIRED
+        context.load_verify_locations(cert)
+        server = await asyncio.start_server(serve, "127.0.0.1", 0, ssl=context)
+        url = f"https://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+        manager = BrowserManager(headless=True, target_url=url, extra_headers={"X-Extra": "1"},
+                                 header_scope_enforce=False,
+                                 tls_config=TLSConfig(client_cert=cert, client_key=key))
+        manager.require_prefetch_off = prefetch_off
+        try:
+            await manager.init()
+            await manager.page.goto(url)
+            viewport = await manager.page.evaluate("[innerWidth, innerHeight]")
+            worker = await manager.create_worker()
+            await worker.page.goto(url)
+            await worker.close()
+        finally:
+            await manager.close()
+            server.close()
+        agent = BrowserManager.DEFAULT_USER_AGENT
+        assert viewport == [1280, 800]
+        assert seen == [(True, agent, "1", None), (True, agent, "1", "sid=kept")]
+
+    asyncio.run(asyncio.wait_for(run(), 60))
+
+
+_REFLECT = {
+    # 同じ入力を、生のまま返す側と無害化して返す側。
+    "/reflect": lambda q: f"<p>{q}</p>",
+    "/reflect-safe": lambda q: f"<p>{html.escape(q)}</p>",
+    "/dom": lambda q: "<div id=o></div><script>o.innerHTML = new URLSearchParams(location.search)"
+                      ".get('q') || ''</script>",
+    "/dom-safe": lambda q: "<div id=o></div><script>o.textContent = new URLSearchParams(location.search)"
+                           ".get('q') || ''</script>",
+}
+
+
+def test_full_browser_finds_what_the_headless_shell_finds(tmp_path, profiles):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            parts = urlsplit(self.path)
+            page = _REFLECT.get(parts.path)
+            body = (page(parse_qs(parts.query).get("q", [""])[0]) if page
+                    else "".join(f"<a href='{p}?q=a'>{p}</a>" for p in _REFLECT)).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url, checks = f"http://127.0.0.1:{server.server_port}/", ["xss", "dom_xss", "security_headers"]
+
+    def findings(name, owner):
+        engine = make_engine(url, tmp_path / name, owner, checks, depth=2)
+        asyncio.run(engine.run())
+        return sorted((f.check_type, urlsplit(f.url).path, f.field_name, f.severity)
+                      for f in engine.all_findings)
+
+    try:
+        shell = findings("shell", None)  # 通常の起動 (headless shell)
+        assert profiles() == []
+        full = findings("full", start_owner(tmp_path, url, checks))
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert shell == full
+    paths = {(check, path) for check, path, _, _ in full}
+    assert ("xss", "/reflect") in paths and ("dom_xss", "/dom") in paths
+    assert not {path for check, path in paths if check != "security_headers"} & {"/reflect-safe", "/dom-safe"}
+
+
+def test_a_target_401_challenge_leaves_the_scan_incomplete(target, tmp_path, monkeypatch):
+    """full の Chromium では認証を求めるページが遷移の失敗になる。黙って done にしない。"""
+    target.bodies["/"] = b"<a href='/private'>private</a>"
+    original = target.server.RequestHandlerClass.send_response
+
+    def challenge(handler, code, *args):
+        if handler.path != "/private":
+            return original(handler, code, *args)
+        original(handler, 401)
+        handler.send_header("WWW-Authenticate", 'Basic realm="t"')
+
+    monkeypatch.setattr(target.server.RequestHandlerClass, "send_response", challenge)
+    _, engine, _ = run_scan(target, tmp_path, checks=["security_headers"], engine_kwargs={"depth": 2})
+    assert "/private" in target.hits
+    assert engine._terminal_status() == "incomplete" and "phase_navigation_failed" in engine.wave_errors

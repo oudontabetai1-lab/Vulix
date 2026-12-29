@@ -596,14 +596,11 @@ def document_body_judgeable(body: bytes) -> bool:
 # CDP Fetch が handshake を捕まえない経路は、ページから使えなくする。WebSocket は
 # context の route で閉じるが、worker の中のものは閉じられないので worker ごと無効にする。
 # ponytail: worker を使う画面は検査できない。worker target ごとに CDP を張れば外せる。
-# 先読み (Speculation Rules) はブラウザ側で切れず、CDP Fetch にも出ない。HTTP で届く文書の静的な規則は
-# 本文に規則らしい tag がある文書は表示せず、script が足す規則は下の script が外し、header も外す。
-# 本文を書き換えると script 内の文字列・CSP hash・元本文の証拠を変えるので、書き換えない。
-# 残る形は次の 3 つで、範囲の判定も使用数も通らない。
-#   - window.open(url) の popup で、読み込みの完了前に画面の script が足す規則（window を使い回すため、
-#     この script はその文書では load まで見られない）
-#   - script が文字列を組み立てて document.write で宣言型 shadow root ごと書く規則
-#     （閉じた shadow root は script から見えず、本文にも tag が現れない）
+# 先読み (Speculation Rules) の要求は CDP Fetch に出ないので、権限付きの検査は先読みを切った profile で
+# 起動する (browser.py)。下の除去・header の削除・本文の判定は重ねて残す。本文を書き換えると script 内の
+# 文字列・CSP hash・元本文の証拠を変えるので、書き換えない。これらだけでは次の形を捕まえられない。
+#   - window.open(url) の popup で、読み込みの完了前に画面の script が足す規則
+#   - script が document.write で閉じた宣言型 shadow root ごと書く規則
 #   - HTTP を通らない文書（blob: の URL など）の、閉じた宣言型 shadow root の規則
 _HARDEN_SCRIPT = """(() => {
   for (const name of ['Worker', 'SharedWorker', 'WebTransport', 'RTCPeerConnection', 'webkitRTCPeerConnection']) {
@@ -653,10 +650,14 @@ _HARDEN_SCRIPT = """(() => {
 
 
 def prepare_launch(engine: Any, manager: Any) -> None:
-    """browser の起動前に呼ぶ。権限付きの検査だけが起動引数を足す。"""
-    if engine_owner(engine) is not None:
-        # 別 process の iframe の遷移は Fetch に出ず送られないので、site ごとに process を分けない。
-        manager.extra_launch_args = ("--disable-site-isolation-trials",)
+    """browser の起動前に呼ぶ。権限付きの検査だけが起動の形を変える。"""
+    # 同じ manager を次の検査が使うので、権限が無いときは毎回戻す。
+    manager.require_prefetch_off = engine_owner(engine) is not None
+    # 別 process の iframe の遷移は Fetch に出ず送られないので、site ごとに process を分けない。
+    manager.extra_launch_args = ("--disable-site-isolation-trials",) if manager.require_prefetch_off else ()
+    if manager.require_prefetch_off:
+        errors = getattr(engine, "wave_errors", None)
+        manager.on_profile_leak = errors.append if errors is not None else None
 
 
 async def guard_browser(engine: Any, manager: Any) -> None:
@@ -1077,7 +1078,11 @@ async def init_guarded_browser(engine: Any, manager: Any) -> None:
     """検査の途中で別に起動する browser も、起動直後に判定を張る。"""
     prepare_launch(engine, manager)
     await manager.init()
-    await guard_browser(engine, manager)
+    try:
+        await guard_browser(engine, manager)
+    except BaseException:
+        await manager.close()
+        raise
 
 
 # Playwright は本文が手元に無い（空なのに content-length がある）と URL を取り直し、

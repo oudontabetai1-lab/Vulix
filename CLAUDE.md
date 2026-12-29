@@ -163,10 +163,13 @@ Finalize の訪問として `PhaseRunOwner` に記録する（Plan と Attack �
 
 権限付きの owner（記録専用でない。現状は内部の土台で CLI・画面・API からは作らない）を渡した検査だけ、
 対象への送信を `phase_gate.py` が owner の `reserve_send`→`dispatch_send`→`settle_send` に通す。通ることを
-確かめたのは試した経路に限る。先読み (Speculation Rules) の要求は CDP Fetch に出ないので、HTML 文書の本文で
-規則らしい tag を含む文書と、判定できない文書を表示せず `wave_errors` に残す。本文は書き換えない
-（通常 script 内の文字列・CSP hash・元本文の証拠を保つため）。script が足す規則は `_HARDEN_SCRIPT` が外すが、
-残る形はその前のコメントにあり、機能有効化の前提は未充足。権限付きの起動は site isolation を切り
+確かめたのは試した経路に限る。先読み (Speculation Rules) の要求は CDP Fetch に出ないので、権限付きの起動は
+先読みオフを書いた一時 profile で full の Chromium (`channel="chromium"`) を使い、読まれた値を
+`chrome://prefs-internals` で確かめる。起動できない・読まれていないときは何も送らずに断り、headless shell や
+通常の起動へ戻さない（`playwright install chromium` の full 版が要る）。full 版は、資格情報の無い対象の
+Basic 認証の 401 を応答にせず遷移の失敗にする（headless shell と違う。状態は `incomplete`）。HTML 文書の本文で規則らしい tag を
+含む文書と判定できない文書を表示しない扱いと、`_HARDEN_SCRIPT` の除去も残す。本文は書き換えない
+（通常 script 内の文字列・CSP hash・元本文の証拠を保つため）。権限付きの起動は site isolation を切り
 （別 process の iframe の遷移が送られないため）、`--site-per-process` は開始前に断る。
 使用数は checkpoint の `budget_ref` が唯一の台帳で、保存は fsync し、失敗したら送らない。止められない構成は
 `phase_gate._UNCONTROLLED` が開始前に断る。
