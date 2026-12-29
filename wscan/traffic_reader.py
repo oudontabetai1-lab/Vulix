@@ -66,11 +66,15 @@ _RE_AUTH_END_EMBEDDED_PROTO_REL = re.compile(r"[/?#\s]|[&;](?=[^&;=/?#@\s]+=)")
 _RE_TRAILING_HTTP_SCHEME = re.compile(r"(?a:\b)https?:$", re.IGNORECASE)
 # 伏せた後の安全確認用（画面 3 実装と同じ規則）。
 _RE_LEADING_AUTHORITY = re.compile(
-    r"^(?:https?:[/\\]*|[/\\]{2,}|[a-z][a-z0-9+.\-]*://)([^/\\?#]*)", re.IGNORECASE | re.ASCII)
+    r"^(?:https?:[/\\]*|[/\\]{2,}|[a-z][a-z0-9+.\-]*://(?![/\\]))([^/\\?#]*)", re.IGNORECASE | re.ASCII)
 _RE_SAFE_HOSTPORT = re.compile(r"(?:\[[0-9A-Za-z:.%]+\]|[^\s\x00-\x1f\x7f<>\[\]^|:]+)(?::[0-9]*)?")
 # ホストに書けない文字の percent 表記（空白・区切り等）。
 _RE_FORBIDDEN_HOST_ESCAPE = re.compile(r"%(?:[01][0-9a-f]|2[035f]|3[acef]|40|5[b-e]|7[cf])", re.IGNORECASE)
-_RE_LEFTOVER_USERINFO = re.compile(r"(?:^|(?<=[:?&#;=,\s]))[/\\]{2,}(?!<redacted>@)[^/\\?#\s&;]+@")
+# file:/// や webpack:/// は userinfo ではない。http(s)・ftp・ws は余分なスラッシュを読み飛ばすので隠す。
+_RE_LEFTOVER_USERINFO = re.compile(
+    r"(?:(?:^|(?<=[?&#;=,\s]))[/\\]{2,}|(?<=:)[/\\]{2}(?![/\\])"
+    r"|(?:(?<=http:)|(?<=https:)|(?<=ftp:)|(?<=ws:)|(?<=wss:))[/\\]{3,})"
+    r"(?!<redacted>@)[^/\\?#\s&;]+@", re.IGNORECASE)
 _RE_LINK_PATH_PARAM = re.compile(r"([;&])([^;&=/?#\s]+)=([^;&/\s]*)")
 _RE_LINK_TAIL_PARAM = re.compile(r"([?&#;])([^&=?#;\s]+)=([^&#;\s]*)")
 

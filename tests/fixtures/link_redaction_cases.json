@@ -238,5 +238,35 @@
     "id": "normal_mail_text_relative",
     "input": "/users/a@b.test//x@y",
     "expected": "/users/a@b.test//x@y"
+  },
+  {
+    "id": "normal_file_scheme_at",
+    "input": "file:///a@b.test/x",
+    "expected": "file:///a@b.test/x"
+  },
+{
+    "id": "normal_webpack_scheme_at",
+    "input": "webpack:///./node_modules/@babel/x.js",
+    "expected": "webpack:///./node_modules/@babel/x.js"
+  },
+{
+    "id": "normal_query_file_and_webpack",
+    "input": "/p?f=file:///a@b&w=webpack:///x@y",
+    "expected": "/p?f=file:///a@b&w=webpack:///x@y"
+  },
+{
+    "id": "query_other_scheme_userinfo",
+    "input": "/p?dsn=postgres://u:MARKER@db.test/x",
+    "expected": "[redacted-url]"
+  },
+{
+    "id": "special_scheme_extra_slashes",
+    "input": "ws:////u:MARKER@x.test",
+    "expected": "[redacted-url]"
+  },
+{
+    "id": "http_extra_slashes_embedded",
+    "input": "/p?n=a:http:////u:MARKER@x.test",
+    "expected": "[redacted-url]"
   }
 ]

@@ -71,7 +71,7 @@
   // userinfo らしい形が残るか、先頭の authority を安全に解釈できないか（サーバー側と同じ規則）。
   function mayKeepUserinfo(original, redacted) {
     if (!original.includes('@')) return false;
-    const leadRe = /^(?:https?:[/\\]*|[/\\]{2,}|[a-z][a-z0-9+.\-]*:\/\/)([^/\\?#]*)/i;
+    const leadRe = /^(?:https?:[/\\]*|[/\\]{2,}|[a-z][a-z0-9+.\-]*:\/\/(?![/\\]))([^/\\?#]*)/i;
     let lead = leadRe.exec(redacted.trim());
     if (lead) {
       const userinfo = lead[1].slice(0, Math.max(lead[1].lastIndexOf('@'), 0));
@@ -85,7 +85,8 @@
       // ホストに書けない文字の percent 表記（空白・区切り等）。
       if (/%(?:[01][0-9a-f]|2[035f]|3[acef]|40|5[b-e]|7[cf])/i.test(host)) return true;
     }
-    return /(?:^|(?<=[:?&#;=,\s]))[/\\]{2,}(?!<redacted>@)[^/\\?#\s&;]+@/.test(redacted);
+    // file:/// や webpack:/// は userinfo ではない。http(s)・ftp・ws は余分なスラッシュを読み飛ばすので隠す。
+    return /(?:(?:^|(?<=[?&#;=,\s]))[/\\]{2,}|(?<=:)[/\\]{2}(?![/\\])|(?<=(?:https?|ftp|wss?):)[/\\]{3,})(?!<redacted>@)[^/\\?#\s&;]+@/i.test(redacted);
   }
 
   function redactLinkUrl(raw) {

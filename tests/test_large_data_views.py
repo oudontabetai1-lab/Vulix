@@ -1384,6 +1384,44 @@ console.log(JSON.stringify([C.findCrawlNode(other, { url }).found, links.crawl.h
     assert json.loads(proc.stdout) == [False, None, None]
 
 
+def test_traffic_findings_count_and_links_ignore_hidden_urls():
+    """通信画面は、伏せて [redacted-url] になる URL を件数にもリンクの url にも使わない。整った URL は従来どおり。"""
+    import subprocess
+
+    script = r"""
+const fs = require('fs'), vm = require('vm');
+const c = { document: {}, URL, URLSearchParams, console }; c.window = c;
+vm.runInNewContext(fs.readFileSync('templates/ui/traffic-module.js', 'utf8'), c);
+const T = c.VulixTrafficModule;
+const counts = { '[redacted-url]': 12, 'http://a.test/p': 2 };
+const look = (u) => [T.formatFindingsCount(counts, u).count, T.buildFindingsLink('s', u), T.buildCrawlLink('s', u)];
+console.log(JSON.stringify(['[redacted-url]', 'http://b.test //u:MARKER&x=1@y.test', 'ws://u:MARKER@h.test/a',
+  'http://a.test/p'].map(look)));
+"""
+    proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+    hidden = [None, "#/findings?scan=s", "#/crawl?scan=s"]
+    url = "url=http%3A%2F%2Fa.test%2Fp"
+    assert json.loads(proc.stdout) == [hidden, hidden, hidden, [2, f"#/findings?scan=s&{url}", f"#/crawl?scan=s&{url}"]]
+
+
+def test_server_redacts_userinfo_after_long_s_scheme():
+    """IGNORECASE で http と一致する長い s の scheme も、http と同じ区切り方で伏せる。"""
+    from wscan.traffic_reader import traffic_match_url
+
+    assert traffic_match_url("/proxy/http\u017f://u:MARKER;x=1@") == "/proxy/http\u017f://<redacted>@"
+
+
+def test_knowledge_view_does_not_link_pages_and_traffic_across_hidden_urls():
+    """伏せて同じ文字列になった別々の壊れた URL は、ページと通信を対応付けない。"""
+    urls = [f"http://{h}.test //u:MARKER&x=1@x.test" for h in ("a", "b")]
+    view = project_knowledge_view({
+        "scan_id": "s", "status": "done", "visited_urls": urls,
+        "traffic_entries": [{"id": "t_a", "method": "GET", "url": urls[0], "status": 200}],
+    })
+    assert [n for n in view["entities"] if n["kind"] == "page"]
+    assert not [e for e in view["edges"] if e["kind"] == "has_traffic"]
+
+
 @pytest.mark.parametrize("source", ["evidence", "checkpoint_only", "empty_evidence", "running_resume"])
 def test_knowledge_links_a_finding_only_when_findings_api_can_open_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
@@ -1450,7 +1488,8 @@ const results = cases.map((tc) => ({
   id: tc.id,
   findings: F.redactLinkUrl(tc.input),
   crawl: C.redactLinkUrl(tc.input),
-  traffic: decodeURIComponent(T.buildCrawlLink('s', tc.input).split('&url=')[1]),
+  // 通信画面は伏せ切れない URL を url に付けない。
+  traffic: decodeURIComponent(T.buildCrawlLink('s', tc.input).split('&url=')[1] ?? '%5Bredacted-url%5D'),
 }));
 const fA = { url: 'http://example.test/page?token=MARKER_A', field_name: 'q', check_type: 'xss', evidence_type: 'dom', payload: 'P' };
 const fB = { url: 'http://example.test/page?token=MARKER_B', field_name: 'q', check_type: 'xss', evidence_type: 'dom', payload: 'P' };
