@@ -1522,6 +1522,7 @@ class ScanEngine:
         self._explicit_logged_in_marker: str = logged_in_marker
         self.logged_in_marker: str = logged_in_marker or login_success_indicator
         self._relogin_count: int = 0
+        self._relogin_failed: bool = False
         # L: Webhook/Slack 通知マネージャー
         if webhook_url:
             from wscan.notification import NotificationManager
@@ -4666,13 +4667,16 @@ class ScanEngine:
         try:
             success = await self._auto_login(browser)
             if not success:
+                self._relogin_failed = True
                 assessment = getattr(browser, "last_login_assessment", None)
                 self.wave_errors.append("authentication_incomplete:" +
                                         (",".join(assessment.reasons) if assessment else "unknown"))
         except Exception as exc:
+            self._relogin_failed = True
             console.print(f"  [yellow][Auth] 再ログイン失敗: {exc}[/yellow]")
             return False
         if success:
+            self._relogin_failed = False
             console.print("  [green][Auth] 再ログイン成功 — セッションを更新しました。[/green]")
             # 新しい Cookie を httpx 系（auth_headers）にも反映する。これを怠ると
             # mass_assignment/graphql/cache_poisoning/server-side proto などの直接
@@ -4824,13 +4828,16 @@ class ScanEngine:
         try:
             success = await self._auto_login(browser)
             if not success:
+                self._relogin_failed = True
                 assessment = getattr(browser, "last_login_assessment", None)
                 self.wave_errors.append("authentication_incomplete:" +
                                         (",".join(assessment.reasons) if assessment else "unknown"))
         except Exception as exc:
+            self._relogin_failed = True
             console.print(f"  [yellow][Auth] 再ログイン失敗: {exc}[/yellow]")
             return False
         if success:
+            self._relogin_failed = False
             self._relogin_count += 1
             await self._sync_cookies_from_browser(browser, for_url=for_url)
         return bool(success)

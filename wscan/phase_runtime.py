@@ -1575,7 +1575,6 @@ class PhaseRunOwner:
         self.fact_provider: Callable[[str, str, str], Mapping[str, Any]] | None = None
         self._open_tickets: dict[str, SendTicket] = {}
         self._ticket_dispatched: set[str] = set()
-        self._settled_ticket_ids: set[str] = set()
         self._slot_waiters: set[tuple[Any, Any]] = set()
         self._closed_early = False  # 後の区切りが reason_code を上書きしても残す
         self._clock_mark = (None if self.__recording_only or execution_state.status != pc.Status.RUNNING
@@ -3295,14 +3294,28 @@ class PhaseRunOwner:
                 reg.url, reg.method, reg.resource_type, own_requests=1, own_concurrency=1,
             )
 
+    def bind_policy_revision(self, policy_revision: str) -> None:
+        """開始時の範囲規則の指紋を初期成果物へ記録する（継続元の指紋は上書きしない）。"""
+        if self.recording_only or not policy_revision:
+            return
+        with self._dispatch_lock, _lineage_commit_lock(self.output_base, self.lineage_id):
+            st = self.execution_state
+            if not st.artifact_refs or any(a.policy_revision != "policy-v1" for a in st.artifact_refs):
+                return
+            updated = tuple(replace(a, policy_revision=policy_revision) for a in st.artifact_refs)
+            self.execution_state = replace(st, artifact_refs=updated)
+            self._commit_counts()
+
     def settle_send(self, ticket: SendTicket) -> None:
         """送信の終わり。登録中の正規券だけを受け、送っていない予約だけ枠を返す。"""
         with self._dispatch_lock:
-            if isinstance(ticket, SendTicket) and ticket.ticket_id in self._settled_ticket_ids:
-                return
+            if (isinstance(ticket, SendTicket) and ticket.closed
+                    and ticket.ticket_id not in self._open_tickets):
+                if ticket.owner_epoch == self.owner_epoch:
+                    return
+                raise PhaseFenceBlocked("invalid_send_ticket")
             reg = self._registered_ticket(ticket)
             self._open_tickets.pop(reg.ticket_id, None)
-            self._settled_ticket_ids.add(reg.ticket_id)
             reg.closed = True
             was_dispatched = reg.ticket_id in self._ticket_dispatched
             self._ticket_dispatched.discard(reg.ticket_id)

@@ -8,8 +8,10 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import hashlib
 import inspect
 import ipaddress
+import json
 import urllib.request
 from typing import Any
 
@@ -406,6 +408,21 @@ def body_read_would_send(manager: Any, response: Any) -> bool:
 # ── 事実と開始前の判定 ────────────────────────────────────────────────────
 
 
+def policy_fingerprint(engine: Any) -> str:
+    """送信範囲の規則（ScopePolicy と target_only）の安定した指紋（秘密を含まない）。"""
+    policy = ScopePolicy.from_engine(engine)
+    payload = json.dumps({
+        "target_urls": sorted(policy.target_urls),
+        "access_urls": sorted(policy.access_urls),
+        "exclude_urls": sorted(policy.exclude_urls),
+        "login_url": policy.login_url,
+        "allow_external": policy.allow_external,
+        "allowed_external_origins": sorted(policy.allowed_external_origins),
+        "target_only": bool(getattr(engine, "target_only", False)),
+    }, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return "policy-" + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
 def send_facts(engine: Any, owner: Any, url: str = "", method: str = "GET",
                resource_type: str = "") -> dict[str, bool]:
     """送信 1 回の権限の事実（``phase_runtime.SEND_FACTS``）。``url`` が空なら検査対象そのもの。"""
@@ -429,15 +446,17 @@ def send_facts(engine: Any, owner: Any, url: str = "", method: str = "GET",
     artifacts = state.artifact_refs
     required_kinds = pc.PHASE_REQUIRED_ARTIFACTS.get(state.phase, (pc.ArtifactKind.SCAN_CONTEXT,))
     present_kinds = {a.kind for a in artifacts}
-    eng_policy_rev = getattr(engine, "policy_revision", None)
-    eng_auth_ctx = getattr(engine, "auth_context_id", None)
-    policy_current = eng_policy_rev is None or all(
-        not a.policy_revision or a.policy_revision == eng_policy_rev for a in artifacts)
+    current_policy = policy_fingerprint(engine)
+    # prepare() で指紋を束縛した後は、送信ごとに開始時の範囲規則との一致を確かめる。
+    policy_current = (
+        all(a.policy_revision == current_policy for a in artifacts)
+        if any(a.policy_revision != "policy-v1" for a in artifacts)
+        else True
+    )
+    # 失効後に自動再ログインまで失敗したときだけ session_valid を偽にする（再ログイン自身は止めない）。
     session_current = (
-        not bool(getattr(engine, "session_expired", False))
+        not bool(getattr(engine, "_relogin_failed", False))
         and state.reason_code != "auth_revalidation_required"
-        and (eng_auth_ctx is None or all(
-            not a.auth_context_id or a.auth_context_id == eng_auth_ctx for a in artifacts))
     )
     artifacts_ready = (
         bool(artifacts)
@@ -497,12 +516,14 @@ def unsupported_reasons(engine: Any, owner: Any) -> list[str]:
 
 
 def prepare(engine: Any) -> Any:
-    """権限付きの検査の開始前。通せない構成は断り、事実の供給元を付けて owner を返す。"""
+    """権限付きの検査の開始前。通せない構成は断り、事実の供給元と範囲規則の指紋を付けて返す。"""
     owner = engine_owner(engine)
     if owner is None:
         return None
     if reasons := unsupported_reasons(engine, owner):
         raise PhaseUnsupported(reasons)
+    if hasattr(owner, "bind_policy_revision"):
+        owner.bind_policy_revision(policy_fingerprint(engine))
     owner.fact_provider = lambda url, method, resource_type: send_facts(
         engine, owner, url, method, resource_type)
     limit = owner.execution_state.budget_ref.limits.get("concurrency")

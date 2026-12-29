@@ -770,10 +770,11 @@ def test_r3_cors_grant_denial_aborts_and_never_marks_unit_completed(tmp_path):
 
 
 def test_r4_send_facts_tracks_artifact_validity_and_mid_scan_policy_or_session_drift(tmp_path):
-    """R4: artifact_refs の validity・必須成果物・policy/session 変化を実際の事実として判定する。"""
+    """R4/G1: artifact_refs・範囲規則の指紋・再ログイン失敗を製品の経路を通して判定する。"""
     from dataclasses import replace
+    from wscan.engine import ScanEngine
 
-    owner = _owner(tmp_path)
+    owner = _owner(tmp_path / "stale")
     engine = SimpleNamespace(
         target_url=URL, target_urls=[URL], access_urls=[], exclude_urls=[], login_url="",
         controller=ScanController(), scan_aborted=False, _browser=None,
@@ -800,20 +801,64 @@ def test_r4_send_facts_tracks_artifact_validity_and_mid_scan_policy_or_session_d
         owner_empty.reserve_send(URL)
     owner_empty.close()
 
-    # 3) policy_revision や auth_context_id が途中で変わったら拒否
-    for attr, val in (("policy_revision", "policy-v2"), ("auth_context_id", "auth-rotated")):
-        owner_drift = _owner(tmp_path / attr)
-        eng = SimpleNamespace(
-            target_url=URL, target_urls=[URL], access_urls=[], exclude_urls=[], login_url="",
-            controller=ScanController(), scan_aborted=False, _browser=None, **{attr: val},
-        )
-        owner_drift.fact_provider = lambda u, m, r, e=eng, o=owner_drift: phase_gate.send_facts(e, o, u, m, r)
-        f = owner_drift.fact_provider(URL, "GET", "")
-        assert not f["artifacts_valid"] and not f["prerequisites_current"]
-        with pytest.raises(PhaseFenceBlocked):
-            owner_drift.reserve_send(URL)
-        assert owner_drift.fence_active()
-        owner_drift.close()
+    # 3) prepare() で束縛した範囲規則の指紋が途中で変わったら次の送信で止める（秘密を含まない指紋）
+    owner_pol = _owner(tmp_path / "policy")
+    pol_engine = ScanEngine(
+        url=URL, output_dir=str(tmp_path / "policy" / "scan"), checks=["security_headers"],
+        llm_provider="none", open_report=False, enable_ai_analysis=False,
+        enable_component_intel=False, enable_tls_scan=False, phase_owner=owner_pol,
+    )
+    assert phase_gate.prepare(pol_engine) is owner_pol
+    bound_rev = owner_pol.execution_state.artifact_refs[0].policy_revision
+    assert bound_rev.startswith("policy-") and bound_rev != "policy-v1" and URL not in bound_rev
+    with _client(owner_pol, lambda _req: httpx.Response(200)) as client:
+        assert client.get(URL).status_code == 200
+        # 製品の送信範囲（exclude_urls）が途中で変わる
+        pol_engine.exclude_urls.add("http://127.0.0.1:9000/admin")
+        assert owner_pol.fact_provider(URL, "GET", "")["policy_valid"] is False
+        assert owner_pol.fact_provider(URL, "GET", "")["artifacts_valid"] is False
+        with pytest.raises(AbortScan):
+            client.get(URL)
+    assert owner_pol.fence_active()
+    owner_pol.close()
+
+    # 4) セッション失効後の自動再ログイン: 成功なら継続、失敗なら次の送信で止める（再ログイン自身は止めない）
+    owner_sess = _owner(tmp_path / "session")
+    sess_engine = ScanEngine(
+        url=URL, output_dir=str(tmp_path / "session" / "scan"), checks=["security_headers"],
+        llm_provider="none", open_report=False, enable_ai_analysis=False,
+        enable_component_intel=False, enable_tls_scan=False,
+        login_url="http://127.0.0.1:9000/login", auth_user="fixture", auth_pass="fixture-pass",
+        phase_owner=owner_sess,
+    )
+    assert phase_gate.prepare(sess_engine) is owner_sess
+    fake_browser = SimpleNamespace(
+        auth_user="fixture", auth_pass="fixture-pass",
+        auto_login=lambda *a, **k: True, last_login_assessment=None, page=None, network=None,
+    )
+
+    relogin_outcomes = [True, False]
+    during_relogin_allowed = []
+
+    async def fake_auto_login(_br):
+        # 再ログイン自身の送信は session_valid=True のまま通る
+        during_relogin_allowed.append(owner_sess.fact_provider("http://127.0.0.1:9000/login", "POST", "")["session_valid"])
+        return relogin_outcomes.pop(0)
+
+    sess_engine._auto_login = fake_auto_login
+    # 1 回目: 401 検知 → 再ログイン成功 → 継続して送信できる
+    assert asyncio.run(sess_engine._relogin_if_needed(fake_browser, status=401, final_url=URL, body="")) is True
+    assert during_relogin_allowed == [True]
+    with _client(owner_sess, lambda _req: httpx.Response(200)) as client:
+        assert client.get(URL).status_code == 200
+        # 2 回目: 401 検知 → 再ログイン失敗 → session_valid=False で次の送信を AbortScan
+        assert asyncio.run(sess_engine._relogin_if_needed(fake_browser, status=401, final_url=URL, body="")) is False
+        assert during_relogin_allowed == [True, True]
+        assert owner_sess.fact_provider(URL, "GET", "")["session_valid"] is False
+        with pytest.raises(AbortScan):
+            client.get(URL)
+    assert owner_sess.fence_active()
+    owner_sess.close()
 
 
 def test_r5_r6_concurrency_limit_sync_refuse_async_wait_and_stopping_to_paused(tmp_path):
@@ -848,14 +893,18 @@ def test_r5_r6_concurrency_limit_sync_refuse_async_wait_and_stopping_to_paused(t
 
 
 def test_r7_ticket_registry_rejects_foreign_and_second_dispatch(tmp_path):
-    """R7: 未登録の券と 2 回目の dispatch を断り、reserved が負にならない。"""
+    """R7/G3: 未登録の券と 2 回目の dispatch を断り、精算済み ID を無制限に溜めない。"""
     from wscan.phase_runtime import SendTicket
 
     owner = _owner(tmp_path)
+    assert not hasattr(owner, "_settled_ticket_ids")
     foreign = SendTicket("forged", URL, "GET")
     for fn in (owner.dispatch_send, owner.recheck_send, owner.settle_send):
         with pytest.raises(PhaseFenceBlocked, match="invalid_send_ticket"):
             fn(foreign)
+    forged_closed = SendTicket("forged-closed", URL, "GET", owner_epoch=0, closed=True)
+    with pytest.raises(PhaseFenceBlocked, match="invalid_send_ticket"):
+        owner.settle_send(forged_closed)
     assert _counts(owner) == (0, 0, 0)
 
     ticket = owner.reserve_send(URL)
@@ -867,6 +916,7 @@ def test_r7_ticket_registry_rejects_foreign_and_second_dispatch(tmp_path):
     owner.recheck_send(ticket)
     owner.settle_send(ticket)
     owner.settle_send(ticket)  # 正規券の二重精算は冪等
+    assert not owner._open_tickets and not owner._ticket_dispatched
     assert _counts(owner) == (1, 0, 0)
     owner.close()
 

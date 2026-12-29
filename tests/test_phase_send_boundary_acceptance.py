@@ -537,3 +537,32 @@ def test_r5_r6_browser_concurrency_one_subresources_drain_and_abort_no_leak(targ
     finally:
         release_hang.set()
         owner_abort.close()
+
+
+def test_g2_header_route_fetch_with_concurrency_one_loads_and_counts_once(target, tmp_path, monkeypatch):
+    """G2: concurrency=1 で追加ヘッダの傍受が route.fetch に落ちても固まらず 1 送信を 1 と数える。"""
+    async def no_cdp(*args):
+        raise RuntimeError("fixture: CDP unavailable")
+
+    monkeypatch.setattr(BrowserManager, "_attach_header_interception", no_cdp)
+    modes = []
+
+    def hook(target, owner, engine, stopped_at):
+        attack = engine._phase_attack
+
+        async def observed(*args):
+            modes.append(engine._browser._header_intercept_mode)
+            await attack(*args)
+
+        engine._phase_attack = observed
+
+    owner, _, _ = run_scan(
+        target, tmp_path, checks=["security_headers"], limits={"concurrency": 1},
+        hook=hook, engine_kwargs={"headers": {"X-Fixture": "1"}},
+    )
+    assert modes == ["route"]
+    assert "/frame" in target.hits and "/fetch" in target.hits and "/final" in target.hits
+    used = owner.execution_state.budget_ref.used
+    assert used["concurrency"] == 0
+    assert owner.execution_state.budget_ref.reserved["target_requests"] == 0
+    assert used["target_requests"] == len(target.hits), (used["target_requests"], len(target.hits), target.hits)
