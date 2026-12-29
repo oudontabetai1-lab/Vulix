@@ -1092,7 +1092,8 @@ class BrowserManager:
             and (self.extra_headers or self.expect_late_headers)
         )
         block_service_workers = scoped_headers_possible
-        launch_args = ["--disable-web-security", "--disable-features=IsolateOrigins"]
+        launch_args = ["--disable-web-security", "--disable-features=IsolateOrigins",
+                       *getattr(self, "extra_launch_args", ())]
         if scoped_headers_possible and self.popup_header_intercept:
             # Playwright の CDPSession.send() は flatten された子 session_id を
             # 指定できない。loopback の一時 endpoint から browser CDP へ接続し、
@@ -1823,6 +1824,11 @@ class BrowserManager:
             attempted_fetch = True
             # route.fetch は browser 全体の送信判定を通らないので、権限付きの検査ではここで判定する。
             owner = getattr(getattr(self, "_browser", None), "_vulix_phase_owner", None)
+            goto = None
+            if owner is not None:
+                with contextlib.suppress(Exception):
+                    if request.is_navigation_request():
+                        goto = self._browser._vulix_active_goto(request.frame)
             async with (contextlib.nullcontext() if owner is None
                         else phase_gate.async_send_guard(owner, request.url, request.method)):
                 response = await route.fetch(headers=headers, max_redirects=0)
@@ -1830,6 +1836,25 @@ class BrowserManager:
             if owner is not None and "speculation-rules" in response.headers:
                 # fulfill した応答は phase_gate の応答段階を通らないので、ここで外す。
                 fulfill["headers"] = {k: v for k, v in response.headers.items() if k != "speculation-rules"}
+            if owner is not None and request.resource_type == "document" and not 300 <= response.status < 400:
+                judge = phase_gate.document_headers_judgeable(
+                    [{"name": k, "value": v} for k, v in response.headers.items()])
+                if judge is not False:
+                    try:
+                        body = await asyncio.wait_for(
+                            response.body(), phase_gate._DOCUMENT_BODY_WAIT) if judge else b""
+                    except Exception:
+                        # 本文を判定できない Document はその文書だけ拒否し、終端も incomplete にする。
+                        self._browser._vulix_document_refused()
+                        await route.abort()
+                        return
+                    if not judge or not phase_gate.document_body_judgeable(body):
+                        self._browser._vulix_document_refused()
+                        await route.abort()
+                        return
+            if goto is not None and goto["cancelled"]:  # 本文を読んだ後に確かめる。
+                await route.abort()  # この経路は応答段階を通らないので、ここで捨てる。
+                return
             await route.fulfill(**fulfill)
             return
         except (AbortScan, phase_gate.PhaseFenceBlocked):
@@ -2604,7 +2629,9 @@ class BrowserManager:
             except Exception:
                 pass
         try:
-            yield
+            # 権限付きの検査は、送信の操作が失敗を返したら未送信の遷移を残さない (phase_gate)。
+            async with vars(page).get("_vulix_drop_on_failure", contextlib.nullcontext)():
+                yield
             observed = navigated = False
             if marker and marked is True:
                 try:

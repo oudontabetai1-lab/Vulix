@@ -4977,6 +4977,7 @@ class ScanEngine:
         self.scan_aborted = False
         self._llm_gate_open = True  # 検査中だけ、LLM 枯渇の通知で呼び出し元を止める
         try:
+            phase_gate.prepare_launch(self, self._browser)
             await self._browser.init()
             self._browser_ready = True  # init 成功後のみ browser 前提を「充足」とみなす
             await phase_gate.guard_browser(self, self._browser)
@@ -10981,7 +10982,12 @@ class ScanEngine:
             str(e).startswith(("hybrid_agent_recon_incomplete:", "hybrid_agent_recon_coverage_gap:"))
             for e in getattr(self, "wave_errors", [])
         )
-        return "incomplete" if auth_failed or recon_incomplete else "done"
+        # 権限付きの検査だけが記録する（phase_gate の goto 包み）。移れなかった画面は検査していない。
+        unfinished = phase_gate.engine_owner(self) is not None and (
+            bool(getattr(self, "_phase_failed_gotos", None))
+            or any(reason in getattr(self, "wave_errors", []) for reason in (
+                "phase_document_not_judged", "phase_concurrency_wait_timeout")))
+        return "incomplete" if auth_failed or recon_incomplete or unfinished else "done"
 
     def _save_evidence(self):
         findings_dicts = [f.to_dict() for f in self.all_findings]

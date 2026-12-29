@@ -3,6 +3,7 @@ import ast
 import asyncio
 from pathlib import Path
 import threading
+import time
 from types import SimpleNamespace
 
 import httpx
@@ -641,6 +642,57 @@ def test_auth_header_route_aborts_on_phase_fence_without_continuing(tmp_path):
     assert events == ["abort"]
 
 
+def test_route_body_read_failure_records_document_gap_and_incomplete_terminal(tmp_path):
+    from wscan.browser import BrowserManager
+    from wscan.engine import ScanEngine
+
+    owner = _owner(tmp_path)
+    engine = ScanEngine.__new__(ScanEngine)
+    engine.phase_owner = owner
+    engine.wave_errors = []
+    events = []
+
+    async def broken_body():
+        raise TimeoutError("fixture response body unavailable")
+
+    response = SimpleNamespace(status=200, headers={"content-type": "text/html"}, body=broken_body)
+
+    class FakeRoute:
+        request = SimpleNamespace(url=URL, method="GET", headers={}, resource_type="document",
+                                  is_navigation_request=lambda: True, frame=object())
+
+        async def fetch(self, **kwargs):
+            return response
+
+        async def abort(self):
+            events.append("abort")
+
+        async def fulfill(self, **kwargs):
+            events.append("fulfill")
+
+        async def continue_(self):
+            events.append("continue")
+
+    bm = BrowserManager.__new__(BrowserManager)
+    bm._browser = SimpleNamespace(
+        _vulix_phase_owner=owner, _vulix_active_goto=lambda _frame: None,
+        _vulix_document_refused=lambda: engine.wave_errors.append("phase_document_not_judged"),
+    )
+    bm.header_scope_origins = ("http://127.0.0.1:9000",)
+    bm.extra_headers = {}
+    bm._runtime_scope_check = None
+
+    async def no_warning():
+        events.append("warning")
+
+    bm._warn_header_request_fallback = no_warning
+    asyncio.run(bm._auth_header_route(FakeRoute(), FakeRoute.request))
+    assert events == ["abort"]
+    assert engine.wave_errors == ["phase_document_not_judged"]
+    assert engine._terminal_status() == "incomplete"
+    owner.close()
+
+
 # ── R1–R10 反証テスト ────────────────────────────────────────────────────
 
 
@@ -1058,7 +1110,9 @@ def test_same_url_failure_cannot_settle_another_request_during_handoff(tmp_path)
         owner.close()
 
 
-@pytest.mark.parametrize("terminal", ["failure", "response", "page", "context", "browser", "error", "cancel", "destroyed"])
+@pytest.mark.parametrize("terminal", [
+    "failure", "response", "page", "context", "browser", "error", "cancel", "destroyed", "canceled_failure",
+])
 def test_browser_terminal_events_wait_for_handoff_return(tmp_path, terminal):
     owner = _owner(tmp_path)
 
@@ -1076,8 +1130,9 @@ def test_browser_terminal_events_wait_for_handoff_return(tmp_path, terminal):
         cdp.send = send
         cdp.emit("Fetch.requestPaused", _paused("first"))
         await entered.wait()
-        if terminal in ("failure", "cancel"):
-            network.emit("Network.loadingFailed", {"requestId": "network-first"})
+        if terminal in ("failure", "cancel", "canceled_failure"):
+            network.emit("Network.loadingFailed", {
+                "requestId": "network-first", "canceled": terminal == "canceled_failure"})
             if terminal == "cancel":
                 for task in asyncio.all_tasks():
                     if task.get_coro().__qualname__.endswith("guard_browser.<locals>.decide"):
@@ -1096,9 +1151,15 @@ def test_browser_terminal_events_wait_for_handoff_return(tmp_path, terminal):
         assert owner.execution_state.status == pc.Status.STOPPING
         release.set()
         await _flush_events()
+        assert owner.in_flight_count == (1 if terminal in ("page", "destroyed", "canceled_failure") else 0)
+        assert owner.execution_state.status == (
+            pc.Status.STOPPING if terminal in ("page", "destroyed", "canceled_failure") else pc.Status.PAUSED)
+        if terminal == "canceled_failure":
+            network.emit("Network.loadingFailed", {"requestId": "network-first", "canceled": False})
+        else:
+            network.emit("Network.loadingFailed", {"requestId": "network-first"})
         assert owner.in_flight_count == 0
         assert owner.execution_state.status == pc.Status.PAUSED
-        network.emit("Network.loadingFailed", {"requestId": "network-first"})
         page.emit("close")
         browser.emit("disconnected")
         assert _counts(owner) == (1, 0, 0)
@@ -1109,12 +1170,12 @@ def test_browser_terminal_events_wait_for_handoff_return(tmp_path, terminal):
         owner.close()
 
 
-@pytest.mark.parametrize("resource_type,alive,released", [
-    ("XHR", False, True),   # 消えた frame（popup の最初の遷移・削除した iframe）は返す。
-    ("Ping", False, False),  # beacon は frame より長く生きる。
-    ("XHR", True, False),   # 親の process へ戻った iframe は target だけが消える。
+@pytest.mark.parametrize("resource_type,alive", [
+    ("XHR", False),  # 消えた frame（popup の最初の遷移・削除した iframe）。
+    ("Ping", False),  # beacon は frame より長く生きる。
+    ("XHR", True),  # 親の process へ戻った iframe は target だけが消える。
 ])
-def test_destroyed_target_returns_only_the_slots_of_a_frame_that_is_gone(tmp_path, resource_type, alive, released):
+def test_destroyed_target_alone_does_not_return_a_request_slot(tmp_path, resource_type, alive):
     owner = _owner(tmp_path)
 
     async def exercise():
@@ -1133,7 +1194,7 @@ def test_destroyed_target_returns_only_the_slots_of_a_frame_that_is_gone(tmp_pat
         assert owner.in_flight_count == 1
         cdp.emit("Target.targetDestroyed", {"targetId": "gone"})
         await _flush_events()
-        assert owner.in_flight_count == (0 if released else 1)
+        assert owner.in_flight_count == 1
 
     try:
         asyncio.run(exercise())
@@ -1166,11 +1227,11 @@ def test_response_stage_drops_only_the_speculation_rules_header(tmp_path):
         owner.close()
 
 
-def test_browser_unknown_identity_keeps_slot_until_page_close(tmp_path):
+def test_browser_unknown_identity_keeps_slot_after_page_close(tmp_path):
     owner = _owner(tmp_path, budget_limits={"concurrency": 1})
 
     async def exercise():
-        cdp, network, page, context, _ = await _browser_guard_fixture(owner)
+        cdp, network, page, context, browser = await _browser_guard_fixture(owner)
         event = _paused("unknown")
         del event["networkId"]
         cdp.emit("Fetch.requestPaused", event)
@@ -1179,6 +1240,8 @@ def test_browser_unknown_identity_keeps_slot_until_page_close(tmp_path):
         context.emit("requestfailed", SimpleNamespace(url=URL, method="GET"))
         assert owner.in_flight_count == 1
         page.emit("close")
+        assert owner.in_flight_count == 1
+        browser.emit("disconnected")
         assert owner.in_flight_count == 0
         ticket = await owner.reserve_send_async(URL)
         owner.settle_send(ticket)
@@ -1204,7 +1267,7 @@ def test_goto_failure_cancels_only_unsent_document_at_each_reservation_stage(tmp
 
         async def goto(*args, **kwargs):
             cdp, network = fixture["cdp"], fixture["network"]
-            network.emit("Network.requestWillBeSent", {"requestId": "network-main", "frameId": "frame", "type": "Document"})
+            network.emit("Network.requestWillBeSent", {"requestId": "network-main", "frameId": "frame", "type": "Document", "request": {"url": URL}})
             event = _paused("main")
             event["resourceType"] = "Document"
             cdp.emit("Fetch.requestPaused", event)
@@ -1278,6 +1341,171 @@ def test_goto_failure_cancels_only_unsent_document_at_each_reservation_stage(tmp
         owner.close()
 
 
+def test_failed_operation_does_not_cancel_a_prior_normal_goto(tmp_path):
+    owner = _owner(tmp_path, budget_limits={"concurrency": 1})
+
+    async def exercise():
+        ready, finish = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def native_goto(*args, **kwargs):
+            network.emit("Network.requestWillBeSent", {
+                "requestId": "network-normal", "frameId": "frame", "type": "Document",
+                "request": {"url": URL},
+            })
+            cdp.emit("Fetch.requestPaused", {**_paused("normal"), "resourceType": "Document"})
+            await _flush_events()
+            ready.set()
+            await finish.wait()
+            return "normal navigation completed"
+
+        cdp, network, page, _, _ = await _browser_guard_fixture(owner, native_goto)
+
+        async def send(method, params=None):
+            calls.append((method, (params or {}).get("requestId")))
+
+        cdp.send = send
+        cdp.emit("Fetch.requestPaused", _paused("held"))
+        await _flush_events()
+        task = asyncio.create_task(page.goto(URL))
+        await ready.wait()
+        with pytest.raises(TimeoutError):
+            async with page._vulix_drop_on_failure():
+                raise TimeoutError("independent operation failed")
+        network.emit("Network.loadingFailed", {"requestId": "network-held"})
+        for _ in range(20):
+            await asyncio.sleep(0)
+        finish.set()
+        assert await task == "normal navigation completed"
+        return calls
+
+    try:
+        calls = asyncio.run(exercise())
+        assert ("Fetch.continueRequest", "normal") in calls
+        assert not any(method == "Fetch.failRequest" and rid == "normal" for method, rid in calls)
+    finally:
+        owner.close()
+
+
+def test_non_lifo_operation_exit_does_not_restore_cancelled_goto(tmp_path):
+    owner = _owner(tmp_path)
+
+    async def exercise():
+        started, fail_outer = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def native_goto(*args, **kwargs):
+            started.set()
+            await fail_outer.wait()
+            raise TimeoutError("outer goto failed first")
+
+        cdp, network, page, _, _ = await _browser_guard_fixture(owner, native_goto)
+
+        async def send(method, params=None):
+            calls.append((method, (params or {}).get("requestId")))
+
+        cdp.send = send
+        outer_task = asyncio.create_task(page.goto(URL))
+        await started.wait()
+        async with page._vulix_drop_on_failure():
+            fail_outer.set()
+            with pytest.raises(TimeoutError):
+                await outer_task
+        # 外側 goto が先に失敗して終了し、重なっていた drop_on_failure が後から正常終了しても、
+        # 終了済みの cancelled nav が復元されず、後続の通常 non-goto Document が継続できる。
+        network.emit("Network.requestWillBeSent", {
+            "requestId": "network-later", "frameId": "frame", "type": "Document",
+            "request": {"url": URL},
+        })
+        cdp.emit("Fetch.requestPaused", {**_paused("later"), "resourceType": "Document"})
+        cdp.emit("Fetch.requestPaused", {**_paused("later-no-net"), "resourceType": "Document"})
+        await _flush_events()
+        return calls
+
+    try:
+        calls = asyncio.run(exercise())
+        assert ("Fetch.continueRequest", "later") in calls
+        assert ("Fetch.continueRequest", "later-no-net") in calls
+        assert not any(method == "Fetch.failRequest" and rid in ("later", "later-no-net")
+                       for method, rid in calls)
+    finally:
+        owner.close()
+
+
+def test_document_replacement_does_not_release_an_unanswered_fetch_slot(tmp_path):
+    owner = _owner(tmp_path, budget_limits={"concurrency": 1})
+
+    async def exercise():
+        cdp, network, _, _, _ = await _browser_guard_fixture(owner)
+        continued = []
+
+        async def send(method, params=None):
+            if method == "Fetch.continueRequest":
+                continued.append(params["requestId"])
+
+        cdp.send = send
+        network.emit("Network.requestWillBeSent", {
+            "requestId": "network-old", "frameId": "frame", "type": "Fetch", "request": {"url": URL},
+        })
+        cdp.emit("Fetch.requestPaused", _paused("old"))
+        await _flush_events()
+        assert continued == ["old"] and owner.in_flight_count == 1
+
+        network.emit("Page.frameNavigated", {"frame": {"id": "frame"}})
+        await _flush_events()
+        assert owner.in_flight_count == 1
+
+        cdp.emit("Fetch.requestPaused", _paused("new"))
+        await _flush_events()
+        assert continued == ["old"] and owner.in_flight_count == 1
+
+        network.emit("Network.loadingFailed", {"requestId": "network-old"})
+        await _flush_events()
+        assert continued == ["old", "new"] and owner.in_flight_count == 1
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        owner.close()
+
+
+def test_browser_slot_wait_timeout_fails_unsent_request_and_marks_incomplete(tmp_path, monkeypatch):
+    from wscan.engine import ScanEngine
+
+    monkeypatch.setattr(phase_gate, "_BROWSER_SLOT_WAIT_LIMIT", 0.01)
+    owner = _owner(tmp_path, budget_limits={"concurrency": 1})
+    old = owner.reserve_send(URL)
+    owner.dispatch_send(old)
+    engine = SimpleNamespace(phase_owner=owner, wave_errors=[])
+
+    async def exercise():
+        calls = []
+        cdp, _, _, _, _ = await _browser_guard_fixture(owner, engine=engine)
+
+        async def send(method, params=None):
+            calls.append((method, (params or {}).get("requestId")))
+
+        cdp.send = send
+        cdp.emit("Fetch.requestPaused", _paused("queued"))
+        await asyncio.sleep(.05)
+        assert ("Fetch.failRequest", "queued") in calls
+        assert not any(method == "Fetch.continueRequest" for method, _ in calls)
+        assert owner.in_flight_count == 1
+        assert "phase_concurrency_wait_timeout" in engine.wave_errors
+        assert not owner._slot_waiters and not owner._open_tickets.keys() - {old.ticket_id}
+
+    try:
+        asyncio.run(exercise())
+        terminal = ScanEngine.__new__(ScanEngine)
+        terminal.phase_owner = owner
+        terminal.wave_errors = engine.wave_errors
+        assert terminal._terminal_status() == "incomplete"
+        owner.settle_send(old)  # only an actual terminal event permits releasing the old slot.
+        assert owner.in_flight_count == 0
+    finally:
+        owner.close()
+
+
 def test_goto_timeout_does_not_cancel_fetch_image_iframe_or_other_page_waiters(tmp_path):
     from playwright.async_api import TimeoutError as NavigationTimeout
 
@@ -1289,7 +1517,7 @@ def test_goto_timeout_does_not_cancel_fetch_image_iframe_or_other_page_waiters(t
 
         async def goto(*args, **kwargs):
             cdp, network = fixture["cdp"], fixture["network"]
-            network.emit("Network.requestWillBeSent", {"requestId": "network-main", "frameId": "frame", "type": "Document"})
+            network.emit("Network.requestWillBeSent", {"requestId": "network-main", "frameId": "frame", "type": "Document", "request": {"url": URL}})
             event = _paused("main")
             event["resourceType"] = "Document"
             cdp.emit("Fetch.requestPaused", event)
@@ -1361,7 +1589,7 @@ def test_goto_unknown_document_identity_is_not_sent_and_records_reason(tmp_path)
 
 def _emit_document(fixture, rid):
     fixture["network"].emit("Network.requestWillBeSent", {
-        "requestId": "network-" + rid, "frameId": "frame", "type": "Document"})
+        "requestId": "network-" + rid, "frameId": "frame", "type": "Document", "request": {"url": URL}})
     fixture["cdp"].emit("Fetch.requestPaused", {**_paused(rid), "resourceType": "Document"})
 
 
@@ -1386,6 +1614,7 @@ def test_goto_sends_redirect_documents_and_drops_late_response_only_after_failur
 
         async def send(method, params=None):
             calls.append((method, params["requestId"]))
+            return {"body": "", "base64Encoded": True}  # Fetch.getResponseBody の形
 
         cdp.send = send
         if fails:
@@ -1398,7 +1627,7 @@ def test_goto_sends_redirect_documents_and_drops_late_response_only_after_failur
         cdp.emit("Fetch.requestPaused", {**_paused("moved"), "resourceType": "Document", "responseStatusCode": 200})
         await _flush_events()
         assert calls[-1] == ("Fetch.failRequest" if fails else "Fetch.continueResponse", "moved")
-        assert engine.wave_errors == []
+        assert engine.wave_errors == (["phase_navigation_failed"] if fails else [])
 
     try:
         asyncio.run(exercise())
@@ -1452,7 +1681,7 @@ def test_goto_cleanup_finishes_before_next_goto_and_late_paused_event_cannot_sen
             calls.append(url)
             rid = "first" if len(calls) == 1 else "next"
             fixture["network"].emit("Network.requestWillBeSent", {
-                "requestId": "network-" + rid, "frameId": "frame", "type": "Document"})
+                "requestId": "network-" + rid, "frameId": "frame", "type": "Document", "request": {"url": URL}})
             if rid == "first":
                 fixture["cdp"].emit("Fetch.requestPaused", {**_paused(rid), "resourceType": "Document"})
                 await _flush_events()
@@ -1653,3 +1882,139 @@ def test_r10_directory_fsync_failure_is_strict_only_for_authority_head(tmp_path,
         owner.reserve_send(URL)
     assert owner.fence_active()
     owner.close()
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_full_concurrency_does_not_stop_a_phase_boundary(tmp_path, limit):
+    owner = _owner(tmp_path, budget_limits={"concurrency": limit})
+    for _ in range(limit):
+        owner.dispatch_send(owner.reserve_send(URL))  # 応答待ちで枠が埋まる
+    owner.advance_phase(pc.Phase.EXPLORE)
+    state = owner.execution_state
+    assert (state.phase, state.admission_closed, state.reason_code) == (pc.Phase.EXPLORE, False, None)
+    with pytest.raises(PhaseFenceBlocked, match="concurrency_limit_reached"):
+        owner.reserve_send(URL)  # 枠そのものは送信ごとに守る
+
+
+@pytest.mark.parametrize("kind", [pc.ControlCommandKind.PAUSE, pc.ControlCommandKind.CANCEL,
+                                 pc.ControlCommandKind.STOP_AT_SAFE_BOUNDARY])
+def test_control_commands_keep_their_meaning_while_concurrency_is_full(tmp_path, kind):
+    owner = _owner(tmp_path, budget_limits={"concurrency": 1})
+    try:
+        ticket = owner.reserve_send(URL)
+        owner.dispatch_send(ticket)
+        _cancel(owner, kind)
+        assert owner.execution_state.reason_code != "budget_exhausted"
+        assert owner.in_flight_count == 1
+        owner.settle_send(ticket)
+        if kind == pc.ControlCommandKind.PAUSE:
+            assert owner.execution_state.status == pc.Status.PAUSED
+    finally:
+        owner.close()
+
+
+def test_slots_left_in_flight_do_not_block_a_continuation(tmp_path):
+    owner = _owner(tmp_path, budget_limits={"concurrency": 1})
+    owner.dispatch_send(owner.reserve_send(URL))
+    _cancel(owner)
+    owner.finish_execution("aborted")
+    source = pc.SourceRef(owner.identity.scan_id, owner.identity.run_id, owner.revision,
+                          owner.execution_state.phase_visit_id)
+    owner.close()
+    resumed, receipt = PhaseRunOwner.open_continuation(
+        output_base=tmp_path, source_dir=tmp_path / "scan", new_scan_dir=tmp_path / "next",
+        target_url=URL, checks=["xss"], intent=_intent(pc.StartIntentKind.CHECKPOINT_RESUME, source))
+    assert resumed is not None, receipt
+    resumed.close()
+
+
+def test_real_request_exhaustion_still_blocks_continuation(tmp_path):
+    owner = _owner(tmp_path, budget_limits={"concurrency": 1, "target_requests": 1})
+    owner.dispatch_send(owner.reserve_send(URL))
+    _cancel(owner)
+    owner.finish_execution("aborted")
+    source = pc.SourceRef(owner.identity.scan_id, owner.identity.run_id, owner.revision,
+                          owner.execution_state.phase_visit_id)
+    owner.close()
+    resumed, receipt = PhaseRunOwner.open_continuation(
+        output_base=tmp_path, source_dir=tmp_path / "scan", new_scan_dir=tmp_path / "next",
+        target_url=URL, checks=["xss"], intent=_intent(pc.StartIntentKind.CHECKPOINT_RESUME, source))
+    assert resumed is None
+    assert receipt.reason_code == "budget_exhausted"
+
+
+@pytest.mark.parametrize("markup", [
+    b'<script type=speculationrules>{}</script>',
+    b'<SCRIPT  TYPE = " SpeculationRules\n">{}</SCRIPT>',
+    b"<script nonce=a data-x='>' type='speculationrules'>{}</script>",
+    b'<script/type=speculationrules>{}</script>',
+    b'<script type="speculation&#114;ules">{}</script>',
+    b'<script type="&#x73;peculationrule&#115">{}</script>',
+    b'<template shadowrootmode=open><script type=speculationrules>{}</script></template>',
+    b'<!-- <script x="--> <script type=speculationrules>{}</script>',
+    b'<h:script type="speculationrules">{}</h:script>',
+    "<é:script type=speculationrules>{}</é:script>".encode(),
+])
+def test_documents_with_rule_like_tags_are_not_displayed(markup):
+    assert phase_gate.document_body_judgeable(b"<p>\x93\xfa</p>" + markup) is False
+
+
+@pytest.mark.parametrize("markup", [
+    b"<script>s.type = 'speculationrules'</script>",
+    b'<script type=module>"speculationrules"</script>',
+    b'<script type=text/plain type=speculationrules></script>',
+    b'<p type=speculationrules>speculationrules</p>',
+    b'<script type="speculationrules-x">{}</script>',
+])
+def test_other_documents_are_left_byte_for_byte(markup):
+    assert phase_gate.document_body_judgeable(markup) is True
+
+
+def test_documents_that_cannot_be_judged_are_reported():
+    def headers(**values):
+        return [{"name": k.replace("_", "-"), "value": v} for k, v in values.items()]
+
+    judge = phase_gate.document_headers_judgeable
+    limit = phase_gate._DOCUMENT_BODY_LIMIT
+    assert judge(headers(content_type="text/html; charset=shift_jis")) is True
+    assert judge([]) is True
+    assert judge(headers(content_type="image/png")) is False
+    assert judge(headers(content_type="text/html", content_disposition="attachment")) is False
+    assert judge(headers(content_type="multipart/x-mixed-replace; boundary=a")) is None
+    assert judge(headers(content_type="text/html; charset=UTF-16LE")) is None
+    assert judge(headers(content_type='text/html; charset="unicode"')) is None
+    assert judge(headers(content_type="")) is True
+    assert judge(headers(content_type="garbage")) is True
+    assert judge(headers(content_type="text/html") + headers(content_type="image/png")) is True
+    assert judge(headers(content_type="text/html", content_disposition="inline")
+                 + headers(content_disposition="attachment")) is True
+    assert judge(headers(content_type="text/html", content_length=str(limit + 1))) is None
+    assert phase_gate.document_body_judgeable(b"\xff\xfe<\x00") is False
+    assert phase_gate.document_body_judgeable(b'<!DOCTYPE x [<!ENTITY a "b">]>') is False
+    assert phase_gate.document_body_judgeable(b"a" * (limit + 1)) is False
+    assert phase_gate.document_body_judgeable(b"<\x00s\x00") is False
+    # ISO-2022-JP の切替を挟んで隠した規則は判定しない。普通の日本語の本文は通す。
+    assert phase_gate.document_body_judgeable(b"<scr\x1b(Bipt type=specu\x1b(Jlationrules>{}</script>") is False
+    japanese = "<p>漢字</p><script>x</script>".encode("iso-2022-jp")
+    assert phase_gate.document_body_judgeable(japanese) is True
+    # 属性を読み直させる本文は、時間を使わずに判定できないとする。
+    for heavy in (b"<script " * 20_000 + b"a " * 20_000, b"<script " * 20_000 + b'a="' + b"x" * 4_000_000):
+        started = time.monotonic()
+        assert phase_gate.document_body_judgeable(heavy) is False
+        assert time.monotonic() - started < 1
+
+
+def test_document_inspection_never_changes_script_strings_or_response_evidence():
+    # 通常の script の文字列にも見える tag がある。CSP hash と元本文を変えてはいけない。
+    body = b'''<script nonce="n">const sample = '<script type=speculationrules>{}</scr' + 'ipt>';</script>'''
+    assert phase_gate.document_body_judgeable(body) is False
+    assert phase_gate.document_body_judgeable(b'<script nonce="n">document.title="ok"</script>') is True
+
+
+@pytest.mark.parametrize("recording", [False, True])
+def test_document_refusal_is_incomplete_only_for_authority(tmp_path, recording):
+    from wscan.engine import ScanEngine
+    engine = ScanEngine.__new__(ScanEngine)
+    engine.wave_errors = ["phase_document_not_judged"]
+    engine.phase_owner = SimpleNamespace(recording_only=recording)
+    assert engine._terminal_status() == ("done" if recording else "incomplete")
