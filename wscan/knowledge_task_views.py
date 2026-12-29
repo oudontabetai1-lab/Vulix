@@ -319,6 +319,7 @@ def _make_evidence_ref(
     method: str = "",
     ref_version: str = "",
     label: str = "",
+    link_id: str | None = None,
 ) -> dict[str, Any]:
     safe_url = _redact_link_url(url) if url else ""
     link_kind = kind if kind in {"finding", "traffic", "crawl", "knowledge", "task"} else "knowledge"
@@ -329,7 +330,7 @@ def _make_evidence_ref(
         "url": safe_url,
         "ref_version": str(ref_version or ""),
         "api_path": _build_api_path(link_kind, scan_id),
-        "ui_link": _build_ui_link(link_kind, scan_id, ref_id=str(ref_id), url=safe_url, method=method),
+        "ui_link": _build_ui_link(link_kind, scan_id, ref_id=str(ref_id if link_id is None else link_id), url=safe_url, method=method),
     }
 
 
@@ -939,6 +940,9 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
     # 4. Findings & Agent Hypotheses (explicitly distinguishing provenance & verification status)
     findings_list = scan_data.get("findings") or []
     if isinstance(findings_list, Sequence):
+        from wscan.traffic_reader import assign_finding_refs
+        # リンクには Findings 画面と同じ識別子を使う（グラフの節の id は変えない）。
+        finding_refs = assign_finding_refs(findings_list)
         for idx, f in enumerate(findings_list):
             if not isinstance(f, Mapping):
                 continue
@@ -967,7 +971,7 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
             f_ver = f"finding:{source_versions.get('vulix.finding', 1)}"
             f_corr = str(f.get("correlation_id") or default_corr)
             ev_refs = [
-                _make_evidence_ref("finding", fid, scan_id, url=f_url, ref_version=f_ver, label=f"{f_check} ({f_sev})")
+                _make_evidence_ref("finding", fid, scan_id, url=f_url, ref_version=f_ver, label=f"{f_check} ({f_sev})", link_id=finding_refs[idx])
             ]
             if f_url:
                 ev_refs.append(_make_evidence_ref("traffic", fid, scan_id, url=f_url, ref_version=f_ver, label=f"Traffic {redact_url(f_url)}"))
@@ -1031,7 +1035,7 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
             timestamp=hyp.get("timestamp"),
             correlation_id=str(hyp.get("correlation_id") or default_corr),
             ref_version=agent_ver,
-            evidence_refs=[_make_evidence_ref("finding", hid, scan_id, url=h_url, ref_version=agent_ver, label=f"Hypothesis {h_check}")],
+            evidence_refs=[_make_evidence_ref("finding", hid, scan_id, url=h_url, ref_version=agent_ver, label=f"Hypothesis {h_check}", link_id="")],
             metadata={"check_type": h_check, "hypothesis": True, "status": h_status, "severity": str(hyp.get("severity") or "info")},
         )
         if h_url:

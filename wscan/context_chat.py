@@ -646,10 +646,12 @@ def _index_scan_catalog(
     raw_findings = scan_data.get("findings") or []
     if isinstance(raw_findings, Sequence):
         from wscan.traffic_reader import assign_finding_refs, redacted_finding_dedup_key
-        valid_findings = [(idx, raw_f) for idx, raw_f in enumerate(raw_findings) if isinstance(raw_f, Mapping)]
-        assigned_refs = assign_finding_refs([rf for _, rf in valid_findings])
+        # findings API と同じ値になるよう、一覧全体に割り当ててから絞る。
+        assigned_refs = assign_finding_refs(raw_findings)
         alias_hits: dict[str, list[dict[str, Any]]] = {}
-        for (idx, raw_f), fid in zip(valid_findings, assigned_refs):
+        for idx, (raw_f, fid) in enumerate(zip(raw_findings, assigned_refs)):
+            if not isinstance(raw_f, Mapping):
+                continue
             dedup = _finding_dedup_key(raw_f)
             redacted_dedup = redacted_finding_dedup_key(raw_f)
             legacy_digest = _legacy_raw_finding_digest_id(raw_f, idx)
@@ -667,7 +669,8 @@ def _index_scan_catalog(
             ):
                 if alias and alias != fid:
                     bucket = alias_hits.setdefault(alias, [])
-                    if rec not in bucket:
+                    # rec は id が一意なので、重複は同じ rec の別名どうし（直前）だけ。
+                    if not bucket or bucket[-1] is not rec:
                         bucket.append(rec)
         # 読み取り専用の互換別名は、1 件に一意に定まる場合だけ採用し、複数衝突は ambiguous として記録する。
         for alias, recs in alias_hits.items():

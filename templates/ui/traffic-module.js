@@ -81,7 +81,7 @@
 
   function redactAuthorityUserinfo(url) {
     if (!url || !url.includes('@')) return url;
-    const authStartRe = /\bhttps?:\/\/|(?:^|[?&#;=,\s])\/\//gi;
+    const authStartRe = /\bhttps?:\/\/|(?:^|(?<=[?&#;=,\s]))\/\//gi;
     const endRootRe = /[/?#\s]/g;
     const endEmbProtoRelRe = /[/?#\s]|[&;](?=[^&;=/?#@\s]+=)/g;
     let out = '';
@@ -96,7 +96,7 @@
       }
       const prefixEnd = m.index + m[0].length;
       const matchedLower = m[0].toLowerCase();
-      const isProtoRelEmbedded = m.index > 0 && !matchedLower.endsWith('http://') && !matchedLower.endsWith('https://');
+      const isProtoRelEmbedded = m.index > 1 && !matchedLower.endsWith('http://') && !matchedLower.endsWith('https://');
       const endRe = isProtoRelEmbedded ? endEmbProtoRelRe : endRootRe;
       endRe.lastIndex = prefixEnd;
       const endM = endRe.exec(url);

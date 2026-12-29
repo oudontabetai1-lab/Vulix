@@ -60,10 +60,10 @@ _RE_LINK_SENSITIVE_KEY = re.compile(
     re.IGNORECASE,
 )
 _RE_LINK_TAIL_SPLIT = re.compile(r"[?#]")
-_RE_AUTHORITY_START = re.compile(r"\bhttps?://|(?:^|[?&#;=,\s])//", re.IGNORECASE)
+_RE_AUTHORITY_START = re.compile(r"(?a:\b)https?://|(?:^|(?<=[?&#;=,\s]))//", re.IGNORECASE)
 _RE_AUTH_END_ROOT = re.compile(r"[/?#\s]")
 _RE_AUTH_END_EMBEDDED_PROTO_REL = re.compile(r"[/?#\s]|[&;](?=[^&;=/?#@\s]+=)")
-_RE_TRAILING_HTTP_SCHEME = re.compile(r"\bhttps?:$", re.IGNORECASE)
+_RE_TRAILING_HTTP_SCHEME = re.compile(r"(?a:\b)https?:$", re.IGNORECASE)
 _RE_LINK_PATH_PARAM = re.compile(r"([;&])([^;&=/?#\s]+)=([^;&/\s]*)")
 _RE_LINK_TAIL_PARAM = re.compile(r"([?&#;])([^&=?#;\s]+)=([^&#;\s]*)")
 
@@ -393,7 +393,8 @@ def _redact_authority_userinfo(url: str) -> str:
             break
         prefix_end = m.end()
         matched_lower = m.group(0).lower()
-        is_proto_rel_embedded = m.start() > 0 and not (
+        # 区切り 1 文字だけが前にある // は先頭扱い。
+        is_proto_rel_embedded = m.start() > 1 and not (
             matched_lower.endswith("http://") or matched_lower.endswith("https://")
         )
         end_re = _RE_AUTH_END_EMBEDDED_PROTO_REL if is_proto_rel_embedded else _RE_AUTH_END_ROOT
@@ -505,16 +506,18 @@ def assign_finding_refs(findings: Sequence[Any]) -> list[str]:
     """
     used: set[str] = set()
     refs: list[str] = []
+    next_suffix: dict[str, int] = {}  # used は増えるだけなので、基準ごとに続きから探せる
     for idx, item in enumerate(findings):
         if not isinstance(item, Mapping):
             base = f"finding_{idx}"
         else:
             base = finding_base_ref(item, idx)
         candidate = base
-        suffix = 2
-        while candidate in used:
-            candidate = f"{base}-{suffix}"
-            suffix += 1
+        if candidate in used:
+            suffix = next_suffix.get(base, 2)
+            while (candidate := f"{base}-{suffix}") in used:
+                suffix += 1
+            next_suffix[base] = suffix + 1
         used.add(candidate)
         refs.append(candidate)
     return refs
