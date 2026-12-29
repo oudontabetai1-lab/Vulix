@@ -4,6 +4,7 @@ Provides common utilities for all vulnerability scanners.
 """
 import asyncio
 from contextvars import ContextVar
+import functools
 import json
 import re
 import time
@@ -15,6 +16,7 @@ from typing import Any, Optional, TYPE_CHECKING
 import httpx
 
 from wscan import output_masks, phase_gate
+from wscan.intervention import PhaseInterrupted
 from wscan.injection_point import (
     InjectionPoint,
     mutate_xml_payload,
@@ -801,6 +803,32 @@ class _DirectResponse:
         self.probe_binding = probe_binding
 
 
+# 一時停止に当たった試行をやり直す単位。送信意図の記録と応答時間の計測はこの内側にある。
+_REDOABLE = (
+    "_send_probe", "_apply_payload", "_apply_payload_raw", "_apply_api_get_payload",
+    "_apply_form_with_token_refresh", "_send_httpx_token_managed", "_refresh_httpx_token",
+    "_evolution_probe", "_submit_payload", "_measure_normal",
+)
+
+
+def _redoable(method):
+    @functools.wraps(method)
+    async def wrapper(self, *args, **kwargs):
+        owner = phase_gate.engine_owner(getattr(self, "engine", None))
+        if owner is None:
+            return await method(self, *args, **kwargs)
+        return await phase_gate.redo(
+            owner, lambda: method(self, *args, **kwargs), self._failure_snapshot, once=True)
+
+    return wrapper
+
+
+def _make_redoable(cls) -> None:
+    for name in _REDOABLE:
+        if name in cls.__dict__:
+            setattr(cls, name, _redoable(cls.__dict__[name]))
+
+
 class BaseScanner(ABC):
     """Base class for all vulnerability scanners."""
 
@@ -822,6 +850,23 @@ class BaseScanner(ABC):
         "mail_header", "dom_xss", "stored_xss", "file_upload", "xxe",
         "race_condition",
     })
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        _make_redoable(cls)
+
+    def _failure_snapshot(self):
+        """やり直し時に、所属を証明できない共有の失敗を未完として残す。"""
+        from wscan.engine import _FIELD_PROBE_FAILURES
+        engine, failures = self.engine, _FIELD_PROBE_FAILURES.get()
+
+        def restore():
+            # 子 task と並列 worker も書く。差分から書いた試行を特定できないので消さない。
+            if failures or any(getattr(engine, name, False) for name in (
+                    "_probe_inconclusive", "_json_probe_failed", "_api_auth_failed")):
+                phase_gate.mark_unit_incomplete(engine)
+
+        return restore
 
     def __init__(self, engine: "ScanEngine"):
         self.engine = engine
@@ -1429,9 +1474,17 @@ class BaseScanner(ABC):
         controller = getattr(engine, "controller", None)
         if controller is not None and callable(getattr(controller, "phase_fenced", None)) and controller.phase_fenced():
             reason = getattr(controller, "_phase_fence_reason", "") or "phase_fence_active"
-            raise AbortScan(f"Action fenced: {reason}")
+            owner = phase_gate.engine_owner(engine)
+            if owner is None or owner.sends_halted():
+                raise AbortScan(f"Action fenced: {reason}")
         phase_owner = getattr(engine, "phase_owner", None)
         if phase_owner is None:
+            return None, ""
+        owner = phase_gate.engine_owner(engine)
+        if owner is not None and owner.pause_pending():
+            # 送るかどうかは送信口が決める。送信意図を持つ試行は、記録せずに捨ててやり直す。
+            if persist_intent or phase_gate.in_attempt():
+                raise PhaseInterrupted("operator_pause")
             return None, ""
         from wscan import phase_contract as pc
         sec_map = {
@@ -1482,15 +1535,31 @@ class BaseScanner(ABC):
         )
 
         async def _guarded_send():
+            owner = phase_gate.engine_owner(engine)
+            sent = owner.unsafe_dispatches if owner is not None else 0
+
+            def unsent_pause(exc: BaseException | None = None) -> bool:
+                """一時停止に当たり、状態を変える要求は出ていない。"""
+                return owner is not None and owner.unsafe_dispatches == sent and (
+                    isinstance(exc, PhaseInterrupted) or phase_gate.interrupted(owner))
+
             try:
                 res = await send()
-            except BaseException:
+            except BaseException as exc:
                 if phase_owner is not None:
                     from wscan import phase_contract as pc
-                    phase_owner.settle_action(lid, outcome=pc.WorkState.UNKNOWN, reason_code="send_interrupted")
+                    # 一時停止で送る前に断った試行は、結果不明にせず未実行に戻す。
+                    paused = unsent_pause(exc)
+                    phase_owner.settle_action(
+                        lid, outcome=pc.WorkState.PLANNED if paused else pc.WorkState.UNKNOWN,
+                        reason_code="paused_before_send" if paused else "send_interrupted")
                 raise
             if phase_owner is not None:
                 from wscan import phase_contract as pc
+                if unsent_pause():
+                    phase_owner.settle_action(lid, outcome=pc.WorkState.PLANNED,
+                                              reason_code="paused_before_send")
+                    return res
                 pair_obj = res[1] if isinstance(res, tuple) and len(res) > 1 and isinstance(res[1], dict) else {}
                 has_resp = bool((pair_obj.get("response") or {}).get("status") is not None)
                 phase_owner.settle_action(
@@ -1500,7 +1569,8 @@ class BaseScanner(ABC):
                 )
             return res
 
-        logger = getattr(getattr(self, "engine", None), "request_logger", None)
+        engine = getattr(self, "engine", None)
+        logger = getattr(engine, "request_logger", None)
         if logger is None or not callable(getattr(logger, "probe_scope", None)):
             return await _guarded_send()
         with logger.probe_scope(ip, self.CHECK_TYPE, role=role, wave=wave,
@@ -1509,6 +1579,8 @@ class BaseScanner(ABC):
                                 payload_fingerprint=payload_fingerprint) as context:
             try:
                 source, pair = await _guarded_send()
+            except PhaseInterrupted:
+                raise
             except BaseException as exc:
                 if track_standard:
                     self._record_standard_probe_execution(bool(context["requests"]))
@@ -4685,3 +4757,6 @@ class BaseScanner(ABC):
             f"Submit payload to field or parameter '{field_name}'",
             "Compare the resulting response and browser behavior with the baseline.",
         ]
+
+
+_make_redoable(BaseScanner)

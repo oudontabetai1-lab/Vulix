@@ -1739,6 +1739,11 @@ class PhaseRunOwner:
         self._llm_exhausted_dimensions: set[str] = set()
         self._closed_early = False  # 後の区切りが reason_code を上書きしても残す
         self._abort_requested = False
+        self.pause_hits = 0  # 一時停止で断った送信の回数。当たった試行は再開後にやり直す。
+        self.pause_background = 0  # 試行に所属しない拒否。開いている単位を未完にする。
+        self.unsafe_dispatches = 0  # 送った状態変更の要求数（やり直しの可否）
+        self._pause_commands: set[str] = set()
+        self._unit_open = False  # 区切り停止で送り切る単位があるか
         self._clock_mark = (None if self.__recording_only or execution_state.status != pc.Status.RUNNING
                             else time.monotonic())
 
@@ -1796,6 +1801,12 @@ class PhaseRunOwner:
                 self.execution_state.control_intent is not None
                 and self.execution_state.control_intent.kind == pc.ControlCommandKind.PAUSE
             )
+            if self._stopping_at_boundary() and hasattr(ctrl, "request_abort"):
+                # 区切り停止: fence は立てたまま待ちを解き、今の単位を送り切って次の区切りで止める。
+                ctrl.install_phase_fence(reason)
+                ctrl.request_abort(finish_units=True)
+                self._notify_slot_waiters()
+                return
             immediate_abort = (
                 self.execution_state.status in pc.TERMINAL_STATUSES
                 or (self.execution_state.status == pc.Status.STOPPING and not is_pause)
@@ -1806,10 +1817,7 @@ class PhaseRunOwner:
                              and self.execution_state.pending_confirmation.decision == pc.ConfirmationDecision.PENDING))
                 or (
                     self.execution_state.control_intent is not None
-                    and self.execution_state.control_intent.kind in (
-                        pc.ControlCommandKind.CANCEL,
-                        pc.ControlCommandKind.STOP_AT_SAFE_BOUNDARY,
-                    )
+                    and self.execution_state.control_intent.kind == pc.ControlCommandKind.CANCEL
                 )
             )
             if hasattr(ctrl, "install_phase_fence"):
@@ -1822,6 +1830,36 @@ class PhaseRunOwner:
             if hasattr(ctrl, "clear_phase_fence"):
                 ctrl.clear_phase_fence()
         self._notify_slot_waiters()
+
+    def _intent_is(self, kind: pc.ControlCommandKind) -> bool:
+        st = self.execution_state
+        return (not self.recording_only and not self._persistence_failed
+                and st.status not in pc.TERMINAL_STATUSES
+                and st.control_intent is not None and st.control_intent.kind == kind)
+
+    def pause_pending(self) -> bool:
+        """利用者の一時停止が効いている（再開すれば続けられる）。"""
+        return self._intent_is(pc.ControlCommandKind.PAUSE)
+
+    def _stopping_at_boundary(self) -> bool:
+        return self._intent_is(pc.ControlCommandKind.STOP_AT_SAFE_BOUNDARY)
+
+    def sends_halted(self) -> bool:
+        """中止すべきか。一時停止と、送り切る単位が残る区切り停止は中止ではない。"""
+        return self.fence_active() and not (
+            self.pause_pending() or (self._stopping_at_boundary() and self._unit_open))
+
+    def _gate_state(self) -> pc.ExecutionState:
+        """区切り停止中の今の単位は、実行中と同じ条件で判定する。"""
+        if self._stopping_at_boundary() and self._unit_open:
+            return replace(self.execution_state, status=pc.Status.RUNNING,
+                           admission_closed=False, control_intent=None)
+        return self.execution_state
+
+    def check_owner(self) -> None:
+        """待っている間の owner 失効を見つける（失効したら閉じる）。"""
+        with self._dispatch_lock, _lineage_commit_lock(self.output_base, self.lineage_id):
+            self._require_head()
 
     def fence_active(self) -> bool:
         """True iff immediate fence/admission-closure is active.
@@ -1854,8 +1892,14 @@ class PhaseRunOwner:
         if self.recording_only:
             return self._persist_recording(new_state)
         # 受理と drain 完了を区別する。既存の保存に載せ、追加の書込みはしない。
+        intent = new_state.control_intent
+        if intent is not None and intent.kind == pc.ControlCommandKind.PAUSE:
+            self._pause_commands.add(str(intent.command_id))
         if new_state.status in pc.TERMINAL_STATUSES or new_state.status == pc.Status.PAUSED:
-            settled = {cid: replace(rec, state=pc.ReceiptState.APPLIED,
+            # paused に届かなかった pause は、後の停止で効いたことにしない。
+            unmet = self._pause_commands if new_state.status != pc.Status.PAUSED else set()
+            settled = {cid: replace(rec, state=(pc.ReceiptState.REJECTED if str(cid) in unmet
+                                                else pc.ReceiptState.APPLIED),
                                     applied_revision=new_state.revision)
                        if rec.state == pc.ReceiptState.REQUESTED and rec.identity == new_state.identity else rec
                        for cid, rec in new_state.receipts.items()}
@@ -3147,7 +3191,7 @@ class PhaseRunOwner:
                     self._sync_controller_fence()
                     return pc.ActionDecision(allowed=False, reason_code=head_reason)
                 facts = self._default_guard_facts(guard_facts)
-                decision = pc.evaluate_action(self.execution_state, work_ref, facts)
+                decision = pc.evaluate_action(self._gate_state(), work_ref, facts)
                 if not decision.allowed:
                     return decision
                 if not persist_intent:
@@ -3769,6 +3813,12 @@ class PhaseRunOwner:
         if self._persistence_failed:
             raise PhaseFenceBlocked("persistence_failed")
         self._require_head()
+        if self.pause_pending():
+            # 画像などは判定に使わないので、やり直しの理由にしない。
+            if resource_type not in ("image", "stylesheet", "font", "media", "ping"):
+                from .phase_gate import note_pause
+                note_pause(self)
+            raise PhaseFenceBlocked("operator_pause")
         try:
             raw = self.fact_provider(url, method, resource_type)
             facts = {key: bool(raw[key]) for key in SEND_FACTS}
@@ -3779,7 +3829,7 @@ class PhaseRunOwner:
             raise PhaseFenceBlocked("facts_unavailable") from exc
         block = self._budget_block(own_requests=own_requests, own_concurrency=own_concurrency)
         work = self.make_work_ref(f"wire-{uuid.uuid4().hex[:16]}", strategy_id="wire")
-        decision = pc.evaluate_action(self.execution_state, work, self._guard_facts(
+        decision = pc.evaluate_action(self._gate_state(), work, self._guard_facts(
             facts, budget_available=block is None,
             side_effect_class=(pc.SideEffectClass.OBSERVATION_ONLY if method.upper() in ("GET", "HEAD", "OPTIONS")
                                else pc.SideEffectClass.NON_DESTRUCTIVE)))
@@ -3857,6 +3907,8 @@ class PhaseRunOwner:
                         reserved={"target_requests": -1, "concurrency": -1})
             self._ticket_dispatched.add(reg.ticket_id)
             reg.dispatched = True
+            if reg.method.upper() not in ("GET", "HEAD", "OPTIONS"):
+                self.unsafe_dispatches += 1
             self._in_flight_actions[reg.ticket_id] = work
 
     def recheck_send(self, ticket: SendTicket) -> None:
@@ -3921,7 +3973,8 @@ class PhaseRunOwner:
     def begin_step(self) -> None:
         """検査の作業単位を 1 つ始める。上限・不明に達していれば閉じて断る。"""
         with self._dispatch_lock, _lineage_commit_lock(self.output_base, self.lineage_id):
-            if self.fence_active():
+            # 一時停止中に始めた単位は送信口が止める。停止中は新しい単位を始めない。
+            if self.fence_active() and not self.pause_pending():
                 raise PhaseFenceBlocked(self.execution_state.reason_code or "phase_fence_active")
             self._require_head()
             budget = self.execution_state.budget_ref
@@ -3938,6 +3991,7 @@ class PhaseRunOwner:
             self._count(used={"work_steps": 1})
             if not self._commit_counts():
                 raise PhaseFenceBlocked("persistence_failed")
+            self._unit_open = True
 
     @_under_dispatch_lock
     def advance_phase(self, phase: pc.Phase, *, interrupted: bool = False) -> None:
@@ -3947,12 +4001,13 @@ class PhaseRunOwner:
         """
         if self.recording_only or self.execution_state.phase in (phase, pc.Phase.FINALIZE):
             return
+        self._unit_open = False
         command = self._boundary_command(phase, interrupted)
         receipt = self._drive(command)
         if isinstance(receipt, pc.Rejection) and receipt.reason_code == "planned_boundary_stop":
             receipt = self._drive(replace(command, command_id=f"drive-{uuid.uuid4().hex}",
                                           target_phase=pc.Phase.FINALIZE))
-        if isinstance(receipt, pc.Rejection):
+        if isinstance(receipt, pc.Rejection) and not self.pause_pending():
             with self._dispatch_lock:
                 self._close_admission(receipt.reason_code)
 
@@ -4120,7 +4175,9 @@ class PhaseRunOwner:
         status = {"aborted": pc.Status.CANCELED, "failed": pc.Status.FAILED}.get(observed_status, pc.Status.PARTIAL)
         reason = {"aborted": "driver_aborted", "failed": "driver_failed", "incomplete": "driver_incomplete"}.get(
             observed_status, "execution_finished_coverage_unknown")
-        if not self.recording_only and observed_status == "done":
+        if self._stopping_at_boundary():
+            status, reason = pc.Status.PARTIAL, "stopped_at_safe_boundary"
+        elif not self.recording_only and observed_status == "done":
             if st.spec.depth in (pc.Depth.QUICK, pc.Depth.ADAPTIVE):
                 status, reason = pc.Status.PARTIAL, "planned_depth_stop"
             elif self._is_full_coverage_satisfied():

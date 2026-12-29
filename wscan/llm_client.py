@@ -747,6 +747,7 @@ async def run_stream_attempts(
             if ra is None and bound.response is not None:
                 ra = _retry_after_seconds(bound.response)
             await asyncio.sleep(ra if ra is not None else backoff_seconds(attempt))
+            await llm_gate.wait_phase()
             _pf = llm_gate.phase_fence.get()
             if _pf is not None and _pf():
                 if bound is not None:
@@ -1251,6 +1252,7 @@ async def _complete_once(
             return _finish(None, status, attempt, failure)
         delay = retry_after if retry_after is not None else backoff_seconds(attempt)
         await asyncio.sleep(delay)
+        await llm_gate.wait_phase()
         _pf = llm_gate.phase_fence.get()
         if _pf is not None and _pf():
             bound.denied = "phase_fenced"

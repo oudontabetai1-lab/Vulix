@@ -170,8 +170,8 @@ def test_r3_direct_api_get_redirect_and_token_refresh_fenced_real_loopback(tmp_p
             )
         )
         assert owner.fence_active() is True
-        with pytest.raises(AbortScan):
-            asyncio.run(scanner._apply_api_get_payload(ip, "probe2"))
+        with pytest.raises(asyncio.TimeoutError):  # 一時停止中は送らずに待つ
+            asyncio.run(asyncio.wait_for(scanner._apply_api_get_payload(ip, "probe2"), 0.3))
         assert len(hits) == 1
 
         # 3. Sibling _refresh_httpx_token MUST also refuse to send while fenced (0 hits).
@@ -185,8 +185,8 @@ def test_r3_direct_api_get_redirect_and_token_refresh_fenced_real_loopback(tmp_p
                     "json",
                 )
 
-        with pytest.raises(AbortScan):
-            asyncio.run(_try_refresh())
+        with pytest.raises(asyncio.TimeoutError):
+            asyncio.run(asyncio.wait_for(_try_refresh(), 0.3))
         assert len(hits) == 1
 
         # 4. Resume, then verify mid-redirect PAUSE blocks the /api/final hop (0 requests to /api/final)!
@@ -200,8 +200,8 @@ def test_r3_direct_api_get_redirect_and_token_refresh_fenced_real_loopback(tmp_p
         )
         pause_on_redirect["owner"] = owner
         ip_redir = InjectionPoint.for_url_param(f"{base_url}/api/redirect?q=1", "q")
-        with pytest.raises(AbortScan):
-            asyncio.run(scanner._apply_api_get_payload(ip_redir, "hop"))
+        with pytest.raises(asyncio.TimeoutError):
+            asyncio.run(asyncio.wait_for(scanner._apply_api_get_payload(ip_redir, "hop"), 0.3))
         assert any(p.startswith("/api/redirect") for p in hits)
         assert not any(p.startswith("/api/final") for p in hits)
         owner.close()
@@ -647,8 +647,10 @@ def test_stale_in_memory_owner_cannot_bypass_or_rollback_durable_control_over_lo
         assert cp_before["execution"]["admission_closed"] is True
 
         # 1. Real loopback GET MUST fail closed with 0 new hits and byte-identical durable files.
-        with pytest.raises(AbortScan):
-            asyncio.run(scanner._apply_api_get_payload(ip, "blocked"))
+        # 保存済みの一時停止を持つ owner は中止せず待つ。それ以外は中止する。
+        waits = cmd_kind == pc.ControlCommandKind.PAUSE and owner.pause_pending()
+        with pytest.raises(asyncio.TimeoutError if waits else AbortScan):
+            asyncio.run(asyncio.wait_for(scanner._apply_api_get_payload(ip, "blocked"), 0.3))
         assert len(target_hits) == 1
         assert head_path.read_bytes() == head_bytes_before
         assert cp_path.read_bytes() == cp_bytes_before

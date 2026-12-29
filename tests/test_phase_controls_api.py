@@ -1,17 +1,20 @@
 """実行操作の HTTP/WS 境界（ASGI のみ、対象通信なし）。"""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import contextvars
 from dataclasses import asdict, replace
 import json
 from pathlib import Path
 import queue
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
-from wscan import checkpoint as cp, phase_api, phase_contract as pc, phase_runtime as runtime
+from wscan.intervention import PhaseInterrupted, PhaseSendAbandoned, ScanController
+from wscan import checkpoint as cp, phase_api, phase_contract as pc, phase_gate, phase_runtime as runtime
 from wscan.monitor import MonitorServer
 
 BASE = "http://127.0.0.1:8765"
@@ -101,7 +104,7 @@ def plan(owner, cid="plan"):
 
 
 def apply(owner, body):
-    """公開の口を通らない適用（pause は公開の口では断る）。"""
+    """公開の口を通らない適用。"""
     return owner.apply_operator_command(pc.validate_operator_command(body), principal="t")[0]
 
 
@@ -474,7 +477,7 @@ def test_api_approval_completes_the_boundary_and_wakes_the_waiter(server, live):
 
 
 def test_resume_from_worker_thread_wakes_the_paused_scan_loop(server, live):
-    from wscan.intervention import ScanController
+    from wscan.intervention import PhaseSendAbandoned, ScanController
 
     async def run():
         ctrl = ScanController()
@@ -604,28 +607,276 @@ def test_applied_commands_are_audited_without_request_content(server, live, monk
     assert [(action, detail) for action, _, detail in records] == [("execution_command", "scan cancel control")]
 
 
-# ---- pause / resume は公開の口では断る ----
+# ---- pause / resume を公開の口で受け付ける ----
 
-PAUSE_DENIED = {"reason_code": "unsupported_execution_contract", "reasons": ["pause_not_available"]}
+def test_a_pause_that_never_drained_is_not_reported_applied_by_a_later_cancel(server, live):
+    ticket = live.reserve_send(CONFIG["url"])
+    live.dispatch_send(ticket)
+    assert post(server, command(live, "pause", "p")).json()["receipt"]["state"] == "requested"
+    assert post(server, command(live, "cancel", "c")).status_code == 200
+    live.settle_send(ticket)
+    live.finish_execution("aborted")
+    receipts = live.execution_state.receipts
+    assert receipts["p"].state == pc.ReceiptState.REJECTED
+    assert receipts["c"].state == pc.ReceiptState.APPLIED
 
 
-@pytest.mark.parametrize("kind", ["pause", "resume"])
-def test_public_mouths_refuse_pause_and_resume_without_any_effect(server, live, kind):
-    before = cp.checkpoint_path(live.scan_dir).read_bytes()
-    response = post(server, command(live, kind))
-    assert (response.status_code, response.json()) == (422, PAUSE_DENIED)
+@pytest.mark.parametrize(("method", "sends"), [("POST", 1), ("GET", 2)])
+def test_a_pause_after_a_send_repeats_only_safe_requests(server, live, method, sends):
+    async def run():
+        sent, engine = [], SimpleNamespace(phase_owner=live)
+        phase_gate.mark_unit(engine)
+
+        async def attempt():
+            ticket = phase_gate._reserve(live, CONFIG["url"], method)
+            live.dispatch_send(ticket)
+            sent.append(method)
+            if len(sent) == 1:
+                apply(live, command(live, "pause", "p"))
+            live.settle_send(ticket)
+            phase_gate._reserve(live, CONFIG["url"], "GET")  # 1 回目は一時停止で断られる
+            return "done"
+
+        async def resume():
+            while live.execution_state.status != pc.Status.PAUSED:
+                await asyncio.sleep(0.01)
+            apply(live, command(live, "resume", "r"))
+
+        task = asyncio.create_task(resume())
+        try:
+            result = await asyncio.wait_for(phase_gate.redo(live, attempt, once=True), 5)
+        except PhaseSendAbandoned:
+            result = "abandoned"
+        await asyncio.wait_for(task, 5)
+        assert (len(sent), result) == (sends, "abandoned" if method == "POST" else "done")
+        # 送り直さなかった単位は、中断の印が残って完了にならない。
+        assert phase_gate.unit_interrupted(engine) is (method == "POST")
+
+    asyncio.run(run())
+
+
+class _PauseOwner:
+    """並列の試行が同じ拒否を見る状況を、browser 無しで作る owner。"""
+
+    pause_hits = unsafe_dispatches = 0
+    paused = False
+    execution_state = SimpleNamespace(reason_code="")
+
+    def pause_pending(self):
+        return self.paused
+
+    def sends_halted(self):
+        return False
+
+    def check_owner(self):
+        pass
+
+    def begin_step(self):
+        pass
+
+    def deny(self):
+        phase_gate.note_pause(self)
+        raise PhaseInterrupted("operator_pause")
+
+
+def _paused_run(monkeypatch, body):
+    owner = _PauseOwner()
+    engine = SimpleNamespace(phase_owner=owner)
+    monkeypatch.setattr(phase_gate, "authority", lambda item: item is owner)
+
+    async def run():
+        async def resume():
+            while True:
+                await asyncio.sleep(0.02)
+                owner.paused = False
+
+        resumer = asyncio.create_task(resume())
+        try:
+            await asyncio.wait_for(body(owner, engine), 10)
+        finally:
+            resumer.cancel()
+
+    asyncio.run(run())
+
+
+def _refused_once(owner, started=None, peers=1):
+    """1 回目だけ一時停止で断られる試行。``peers`` 本が揃ってから断る。"""
+    calls = []
+
+    async def attempt():
+        calls.append(1)
+        if len(calls) == 1:
+            if started is not None:
+                started.append(1)
+                while len(started) < peers:
+                    await asyncio.sleep(0)
+            owner.paused = True
+            owner.deny()
+        return "ok"
+
+    return attempt
+
+
+@pytest.mark.parametrize("workers", [2, 4])
+def test_a_parallel_replay_does_not_hide_a_later_loss(monkeypatch, workers):
+    async def body(owner, engine):
+        started, done = [], {}
+
+        async def worker(index):
+            phase_gate.begin_step(engine)
+            await phase_gate.redo(owner, _refused_once(owner, started, workers), once=True)
+            if index == 0:
+                async def post():
+                    owner.unsafe_dispatches += 1
+                    owner.paused = True
+                    owner.deny()
+
+                with pytest.raises(PhaseSendAbandoned):
+                    await phase_gate.redo(owner, post, once=True)
+            done[index] = phase_gate.unit_interrupted(engine)
+
+        await asyncio.gather(*(worker(i) for i in range(workers)))
+        assert done[0] is True
+
+    _paused_run(monkeypatch, body)
+
+
+@pytest.mark.parametrize("source", ["own_replay", "other_task", "child_replay", "child_loss"])
+def test_a_unit_is_complete_only_when_its_own_replay_covered_the_refusal(monkeypatch, source):
+    async def body(owner, engine):
+        phase_gate.begin_step(engine)
+        if source == "own_replay":
+            await phase_gate.redo(owner, _refused_once(owner))
+        elif source == "other_task":  # browser の背景通信: ContextVar が届かない
+            async def background():
+                with pytest.raises(PhaseInterrupted):
+                    owner.deny()
+
+            await asyncio.create_task(background(), context=contextvars.Context())
+        elif source == "child_replay":
+            await asyncio.gather(phase_gate.redo(owner, _refused_once(owner)))
+        else:
+            async def post():
+                owner.unsafe_dispatches += 1
+                owner.deny()
+
+            await asyncio.gather(phase_gate.redo(owner, post, once=True), return_exceptions=True)
+        assert phase_gate.unit_interrupted(engine) is (source in ("other_task", "child_loss"))
+        phase_gate.begin_step(engine)  # 次の単位へは持ち越さない
+        assert phase_gate.unit_interrupted(engine) is False
+
+    _paused_run(monkeypatch, body)
+
+
+def test_background_refusal_during_replay_cannot_be_recovered(monkeypatch):
+    async def body(owner, engine):
+        phase_gate.mark_unit(engine)
+        calls = []
+
+        async def background():
+            with pytest.raises(PhaseInterrupted):
+                owner.deny()
+
+        async def operation():
+            calls.append(1)
+            if len(calls) == 1:
+                await asyncio.create_task(background(), context=contextvars.Context())
+            return "ok"
+
+        assert await phase_gate.redo(owner, operation) == "ok"
+        assert len(calls) == 2
+        assert phase_gate.unit_interrupted(engine)
+
+    _paused_run(monkeypatch, body)
+
+
+@pytest.mark.parametrize("unit", [False, True])
+def test_nested_and_unsent_retries_share_the_outer_attempt(monkeypatch, unit):
+    async def body(owner, engine):
+        if unit:
+            phase_gate.begin_step(engine)
+        operation = _refused_once(owner)
+
+        async def nested():
+            return await phase_gate.redo(owner, lambda: phase_gate.unsent_retry(owner, operation))
+
+        assert await phase_gate.redo(owner, nested) == "ok"
+        assert not phase_gate.unit_interrupted(engine)
+
+    _paused_run(monkeypatch, body)
+
+
+def test_other_unit_replay_does_not_clear_an_open_units_background_refusal(monkeypatch):
+    async def body(owner, engine):
+        phase_gate.mark_unit(engine)
+        ready, finished = asyncio.Event(), asyncio.Event()
+
+        async def peer():
+            phase_gate.mark_unit(engine)
+            ready.set()
+            await finished.wait()
+            await phase_gate.redo(owner, _refused_once(owner))
+            assert phase_gate.unit_interrupted(engine)
+
+        task = asyncio.create_task(peer())
+        await ready.wait()
+        with pytest.raises(PhaseInterrupted):
+            owner.deny()
+        finished.set()
+        await task
+        assert phase_gate.unit_interrupted(engine)
+
+    _paused_run(monkeypatch, body)
+
+
+def test_unsent_retry_does_not_repeat_a_successful_send_for_background_loss(monkeypatch):
+    async def body(owner, engine):
+        phase_gate.mark_unit(engine)
+        calls = []
+
+        async def background():
+            with pytest.raises(PhaseInterrupted):
+                owner.deny()
+
+        async def sent():
+            calls.append(1)
+            owner.unsafe_dispatches += 1
+            await asyncio.create_task(background(), context=contextvars.Context())
+            return "sent"
+
+        assert await phase_gate.unsent_retry(owner, sent) == "sent"
+        assert calls == [1]
+        assert phase_gate.unit_interrupted(engine)
+
+    _paused_run(monkeypatch, body)
+
+
+def test_operator_resume_does_not_release_a_program_pause(server, live):
+    async def run():
+        ctrl = ScanController()
+        ctrl._loop, ctrl._active = asyncio.get_running_loop(), True
+        live._controller = ctrl
+        assert apply(live, command(live, "pause", "p")).command_id == "p"
+        ctrl.request_pause()  # LLM 候補切れなど
+        apply(live, command(live, "resume", "r"))
+        assert ctrl.system_paused()
+        apply(live, command(live, "pause", "p2"))
+        ctrl.request_explicit_resume()
+        assert ctrl.paused()  # プログラム側の再開は、利用者の一時停止を外さない
+
+    asyncio.run(run())
+
+
+def test_public_mouths_accept_pause_and_resume(server, live):
+    paused = post(server, command(live, "pause", "p"))
+    assert (paused.status_code, paused.json()["receipt"]["state"]) == (200, "applied")
+    assert live.execution_state.status == pc.Status.PAUSED and live.fence_active()
     with client(server).websocket_connect(WS) as ws:
         ws_result(ws, "scan_snapshot")
-        ws.send_json({"action": "execution_command", "scan_id": "scan", "command": command(live, kind)})
+        ws.send_json({"action": "execution_command", "scan_id": "scan", "command": command(live, "resume", "r")})
         result = ws_result(ws)
-    assert (result["status_code"], result["data"]) == (422, PAUSE_DENIED)
-    unchanged(live, before)
-    assert not live.fence_active()
-    body = command(live, kind)
-    live.close()
-    server.phase_owner = None
-    assert post(server, body).json() == PAUSE_DENIED
-    assert cp.checkpoint_path(live.scan_dir).read_bytes() == before
+    assert (result["status_code"], result["data"]["receipt"]["state"]) == (200, "applied")
+    assert live.execution_state.status == pc.Status.RUNNING and not live.fence_active()
 
 
 # ---- 確認待ちの間の stop / pause ----
@@ -816,7 +1067,7 @@ def test_legacy_controls_are_unchanged_without_authority(server):
 
 
 def test_program_pause_can_still_be_released_on_a_controlled_run(server, live):
-    from wscan.intervention import ScanController
+    from wscan.intervention import PhaseSendAbandoned, ScanController
 
     async def run():
         ctrl = ScanController()
@@ -848,7 +1099,7 @@ def test_abort_cancels_the_owner_and_wakes_a_waiting_confirmation(server, live, 
 
 
 def test_keyboard_controls_follow_the_same_rule(live):
-    from wscan.intervention import ScanController
+    from wscan.intervention import PhaseSendAbandoned, ScanController
 
     async def run():
         ctrl = ScanController()

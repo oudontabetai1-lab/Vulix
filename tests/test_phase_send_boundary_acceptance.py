@@ -417,20 +417,51 @@ def test_full_run_counts_every_request_and_closes_uncontrolled_channels(target, 
     pc.ControlCommandKind.STOP_AT_SAFE_BOUNDARY,
 ])
 def test_nothing_is_sent_after_stop(target, tmp_path, trigger, kind):
+    paused: list = []
+    later_steps: list = []
+    unit_open: list = []
+
+    def cancel_while_paused(owner):
+        # 一時停止は検査を終えない。待っている間の受信数と状態を控えてから中止する。
+        time.sleep(1.5)
+        paused.append((len(target.hits), owner.execution_state.status))
+        command(owner, pc.ControlCommandKind.CANCEL)
+
     def hook(target, owner, engine, stopped_at):
+        begin_step = owner.begin_step
+
+        def counted_step():
+            begin_step()
+            if stopped_at:
+                later_steps.append(len(target.hits))
+
+        owner.begin_step = counted_step
+
         def on_hit(path):
             if stopped_at or not (len(target.hits) == trigger if isinstance(trigger, int)
                                   else path.split("?")[0] == trigger):
                 return
+            unit_open.append(owner._unit_open)
             command(owner, kind)
             stopped_at.append(owner.execution_state.budget_ref.used["target_requests"])
+            if kind == pc.ControlCommandKind.PAUSE:
+                threading.Thread(target=cancel_while_paused, args=(owner,), daemon=True).start()
 
         target.on_hit = on_hit
 
     owner, engine, stopped_at = run_scan(target, tmp_path, hook=hook)
     assert stopped_at, f"trigger not reached: {target.hits}"
-    assert len(target.hits) <= stopped_at[0], (stopped_at, target.hits)
-    assert owner.execution_state.budget_ref.used["target_requests"] == stopped_at[0]
+    if kind == pc.ControlCommandKind.PAUSE:
+        assert [status for _, status in paused] == [pc.Status.PAUSED], paused
+        assert paused[0][0] <= stopped_at[0], (stopped_at, paused)
+    if kind == pc.ControlCommandKind.STOP_AT_SAFE_BOUNDARY and unit_open == [True]:
+        # 始めた単位は送り切り、次の単位は始めずに partial で終わる。
+        assert later_steps == [], (stopped_at, later_steps)
+        assert (owner.execution_state.status, owner.execution_state.reason_code) == (
+            pc.Status.PARTIAL, "stopped_at_safe_boundary")
+    else:
+        assert len(target.hits) <= stopped_at[0], (stopped_at, target.hits)
+        assert owner.execution_state.budget_ref.used["target_requests"] == stopped_at[0]
     assert (tmp_path / "scan" / "report.html").exists()
 
 

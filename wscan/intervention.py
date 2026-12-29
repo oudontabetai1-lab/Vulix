@@ -45,6 +45,14 @@ class SkipPage(Exception):
     """Raised to skip the current page and move to the next crawled URL."""
 
 
+class PhaseInterrupted(AbortScan):
+    """一時停止で送る前に断られた。再開後に同じ要求を出し直せる。"""
+
+
+class PhaseSendAbandoned(Exception):
+    """状態を変える要求を送ったあとで一時停止に当たった試行。送り直さず、失敗として扱う。"""
+
+
 # 生成済みの payload を送っている単位の中か（task ごと）。
 _FINISHING_UNIT: ContextVar[bool] = ContextVar("wscan_finishing_unit", default=False)
 
@@ -164,7 +172,7 @@ class ScanController:
         """プログラムから一時停止する。再開を受け付けるリスナーが無ければ何もしない。"""
         if not self._active:
             return False
-        if self._pause_event.is_set():
+        if self._pause_event.is_set() or self.phase_fenced():
             self._system_pause = True
         self._paused = True
         self._pause_event.clear()
@@ -182,7 +190,7 @@ class ScanController:
         if not self._abort:
             self._finish_units = finish_units
         self._abort = True
-        self._pause_event.set()
+        self._on_loop(self._pause_event.set)
 
     def install_phase_fence(self, reason: str = "phase_fence", *, immediate_abort: bool = False) -> None:
         """Install an explicit non-toggle phase send fence that persists even after stop()."""
@@ -200,7 +208,8 @@ class ScanController:
         """Clear an explicit phase send fence (called only on committed resume/approval)."""
         self._phase_fenced = False
         self._phase_fence_reason = ""
-        if not self._abort:
+        # LLM 枯渇などプログラムの一時停止は、実行操作の再開では外さない。
+        if not self._abort and not self._system_pause:
             self._paused = False
             self._on_loop(self._pause_event.set)
 
@@ -230,7 +239,8 @@ class ScanController:
         """Idempotent non-toggle resume for phase commands."""
         self._system_pause = False
         self._paused = False
-        self._pause_event.set()
+        if not self.phase_fenced():  # 実行操作の一時停止は、その再開だけが外す。
+            self._pause_event.set()
 
     def set_time_windows(self, allowed: Optional[list] = None, forbidden: Optional[list] = None) -> None:
         """検査を許可する/禁止する時間帯を設定する。
@@ -427,7 +437,8 @@ class ScanController:
 
         elif cmd in ("resume",):
             self._paused = False
-            self._pause_event.set()
+            if not self.phase_fenced():
+                self._pause_event.set()
             print("[Intervention] Resumed.", flush=True)
             if monitor:
                 await monitor.emit_intervention_state(paused=False)
