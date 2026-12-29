@@ -1,0 +1,384 @@
+"""権限付きの検査で、対象への送信を ``PhaseRunOwner`` の送信判定に通す口。
+
+権限の無い実行（owner 無し・記録専用）では何も変えない。どの口も
+``reserve_send`` → 送る直前の ``dispatch_send`` → ``settle_send`` の順に呼ぶ。
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import ipaddress
+import urllib.request
+from typing import Any
+
+import httpx
+
+from . import phase_contract as pc
+from .intervention import AbortScan
+from .phase_runtime import PhaseFenceBlocked
+from .runtime_scope_guard import ScopePolicy, runtime_scope_decision
+
+
+def authority(owner: Any) -> bool:
+    """送信の権限を持つ owner か（テストの代役を権限付きと取り違えない）。"""
+    return owner is not None and getattr(owner, "recording_only", None) is False
+
+
+def engine_owner(engine: Any) -> Any:
+    owner = getattr(engine, "phase_owner", None)
+    return owner if authority(owner) else None
+
+
+def _blocked(owner: Any, exc: PhaseFenceBlocked):
+    """検査全体が閉じたなら中止、その送信だけの拒否ならそのまま伝える。"""
+    if owner.fence_active():
+        raise AbortScan(f"Action fenced: {exc.reason_code}") from exc
+    raise exc
+
+
+def _reserve(owner: Any, url: str, method: str, resource_type: str = ""):
+    try:
+        return owner.reserve_send(url, method, resource_type)
+    except PhaseFenceBlocked as exc:
+        _blocked(owner, exc)
+
+
+def _dispatch(owner: Any, ticket: Any) -> None:
+    try:
+        owner.dispatch_send(ticket)
+    except PhaseFenceBlocked as exc:
+        _blocked(owner, exc)
+
+
+@contextlib.contextmanager
+def send_guard(owner: Any, url: str, method: str = "GET"):
+    """1 回の呼び出しが 1 回の送信になる口（APIRequestContext・route.fetch）。"""
+    if not authority(owner):
+        yield
+        return
+    ticket = _reserve(owner, url, method)
+    try:
+        _dispatch(owner, ticket)
+        yield
+    finally:
+        owner.settle_send(ticket)
+
+
+def begin_step(engine: Any) -> None:
+    """権限付きの検査で作業単位を 1 つ数える。上限・停止なら中止する。"""
+    owner = engine_owner(engine)
+    if owner is None:
+        return
+    try:
+        owner.begin_step()
+    except PhaseFenceBlocked as exc:
+        raise AbortScan(f"Action fenced: {exc.reason_code}") from exc
+
+
+# ── HTTPX ────────────────────────────────────────────────────────────────
+
+
+class GuardedTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
+    """redirect の各 hop と retry を 1 回ずつ判定する transport。
+
+    実 transport では httpcore の trace で「要求を書き出す直前」まで送信中にしないので、
+    接続 pool の順番待ちの間に止まれば送られない。
+    """
+
+    def __init__(self, owner: Any, options: dict, inner: Any = None) -> None:
+        self._owner, self._options, self._inner = owner, options, inner
+
+    def _on_trace(self, ticket: Any, name: str, info: dict) -> None:
+        if name.endswith("connect_tcp.started"):
+            if self._owner.fence_active():
+                _blocked(self._owner, PhaseFenceBlocked(
+                    self._owner.execution_state.reason_code or "phase_fence_active"))
+        elif name.endswith("send_request_headers.started") and info["request"].method != b"CONNECT":
+            _dispatch(self._owner, ticket)
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        if self._inner is None:
+            self._inner = httpx.HTTPTransport(**self._options)
+        ticket = _reserve(self._owner, str(request.url), request.method)
+        try:
+            if isinstance(self._inner, httpx.HTTPTransport):
+                request.extensions["trace"] = lambda name, info: self._on_trace(ticket, name, info)
+            else:
+                _dispatch(self._owner, ticket)
+            return self._inner.handle_request(request)
+        finally:
+            self._owner.settle_send(ticket)
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if self._inner is None:
+            self._inner = httpx.AsyncHTTPTransport(**self._options)
+        ticket = _reserve(self._owner, str(request.url), request.method)
+        try:
+            if isinstance(self._inner, httpx.AsyncHTTPTransport):
+                async def trace(name, info):
+                    self._on_trace(ticket, name, info)
+
+                request.extensions["trace"] = trace
+            else:
+                _dispatch(self._owner, ticket)
+            return await self._inner.handle_async_request(request)
+        finally:
+            self._owner.settle_send(ticket)
+
+    def close(self) -> None:
+        if self._inner is not None:
+            self._inner.close()
+
+    async def aclose(self) -> None:
+        if self._inner is not None:
+            await self._inner.aclose()
+
+
+def _is_ip_host(hostname: str, version: int) -> bool:
+    cls = ipaddress.IPv4Address if version == 4 else ipaddress.IPv6Address
+    try:
+        cls(hostname.split("/", 1)[0])
+    except ValueError:
+        return False
+    return True
+
+
+def _environment_proxies() -> dict[str, str | None]:
+    """環境変数の proxy 設定を httpx の mount 辞書にする（標準ライブラリのみ）。"""
+    proxy_info = urllib.request.getproxies()
+    mounts: dict[str, str | None] = {}
+    for scheme in ("http", "https", "all"):
+        if proxy_info.get(scheme):
+            hostname = proxy_info[scheme]
+            mounts[f"{scheme}://"] = hostname if "://" in hostname else f"http://{hostname}"
+    for raw in proxy_info.get("no", "").split(","):
+        hostname = raw.strip()
+        if hostname == "*":
+            return {}
+        if not hostname:
+            continue
+        if "://" in hostname:
+            mounts[hostname] = None
+        elif _is_ip_host(hostname, 4):
+            mounts[f"all://{hostname}"] = None
+        elif _is_ip_host(hostname, 6):
+            mounts[f"all://[{hostname}]"] = None
+        elif hostname.lower() == "localhost":
+            mounts[f"all://{hostname}"] = None
+        else:
+            mounts[f"all://*{hostname}"] = None
+    return mounts
+
+
+def client_kwargs(engine: Any, kwargs: dict) -> dict:
+    """``httpx.(Async)Client`` の kwargs を判定付きにする。権限が無ければそのまま返す。"""
+    owner = engine_owner(engine)
+    if owner is None:
+        return kwargs
+
+    kwargs = dict(kwargs)
+    options = {key: kwargs.pop(key) for key in ("verify", "cert", "http1", "http2", "limits") if key in kwargs}
+    options["trust_env"] = trust_env = kwargs.get("trust_env", True)
+    proxy = kwargs.pop("proxy", None)
+    transport = kwargs.pop("transport", None)
+    mounts = kwargs.pop("mounts", None) or {}
+
+    def wrap(inner: Any = None, **extra: Any) -> GuardedTransport:
+        return GuardedTransport(owner, {**options, **extra}, inner)
+
+    # Client に transport を渡すと環境変数の proxy が無効になるので、同じ経路をここで作る。
+    if proxy is not None:
+        routes = {"all://": wrap(proxy=proxy)}
+    elif transport is None and trust_env:
+        routes = {key: None if url is None else wrap(proxy=url)
+                  for key, url in _environment_proxies().items()}
+    else:
+        routes = {}
+    routes.update({key: None if inner is None else wrap(inner) for key, inner in mounts.items()})
+    kwargs["transport"] = wrap(transport)
+    if routes:
+        kwargs["mounts"] = routes
+    return kwargs
+
+
+# ── Browser ──────────────────────────────────────────────────────────────
+
+# CDP Fetch が handshake を捕まえない経路は、ページから使えなくする。WebSocket は
+# context の route で閉じるが、worker の中のものは閉じられないので worker ごと無効にする。
+# ponytail: worker を使う画面は検査できない。worker target ごとに CDP を張れば外せる。
+_HARDEN_SCRIPT = """(() => {
+  for (const name of ['Worker', 'SharedWorker', 'WebTransport', 'RTCPeerConnection', 'webkitRTCPeerConnection']) {
+    try { Object.defineProperty(self, name, {value: undefined}); } catch (e) {}
+  }
+  try { navigator.serviceWorker.register = () => Promise.reject(new Error('disabled')); } catch (e) {}
+})();"""
+
+
+async def guard_browser(engine: Any, manager: Any) -> None:
+    """browser 全体の要求（navigation・redirect・iframe・popup）を CDP Fetch で止めて判定する。
+
+    起動直後、何も読み込む前に呼ぶ。張れなければ例外にして検査を始めない。
+    """
+    owner = engine_owner(engine)
+    if owner is None:
+        return
+    browser = manager._browser
+    cdp = await browser.new_browser_cdp_session()
+
+    async def close_websocket(route) -> None:
+        await route.close()
+
+    async def harden(context) -> None:
+        await context.add_init_script(_HARDEN_SCRIPT)
+        await context.route_web_socket("**/*", close_websocket)
+
+    new_context = browser.new_context
+
+    async def hardened_context(*args: Any, **kwargs: Any):
+        context = await new_context(*args, **kwargs)
+        await harden(context)
+        return context
+
+    browser.new_context = hardened_context
+    for context in browser.contexts:
+        await harden(context)
+
+    tasks: set = set()
+
+    async def decide(event: dict) -> None:
+        request, ticket = event["request"], None
+        answer = {"requestId": event["requestId"]}
+        try:
+            try:
+                ticket = owner.reserve_send(request["url"], request["method"],
+                                            str(event.get("resourceType") or "other").lower())
+                owner.dispatch_send(ticket)
+            except Exception:
+                await cdp.send("Fetch.failRequest", {**answer, "errorReason": "BlockedByClient"})
+            else:
+                await cdp.send("Fetch.continueRequest", answer)
+        except Exception:
+            pass  # 応答できなければ要求は止まったまま（送られない）
+        finally:
+            if ticket is not None:
+                owner.settle_send(ticket)
+
+    def on_paused(event: dict) -> None:
+        task = asyncio.ensure_future(decide(event))
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    cdp.on("Fetch.requestPaused", on_paused)
+    await cdp.send("Fetch.enable", {"patterns": [{"urlPattern": "*"}]})
+    # route.fetch は CDP Fetch を通らないので、呼ぶ側がこの owner で判定する。
+    browser._vulix_phase_owner = owner
+
+
+async def init_guarded_browser(engine: Any, manager: Any) -> None:
+    """検査の途中で別に起動する browser も、起動直後に判定を張る。"""
+    await manager.init()
+    await guard_browser(engine, manager)
+
+
+# Playwright は本文が手元に無い（空なのに content-length がある）と URL を取り直し、
+# その要求は CDP Fetch に出ない。画像などはこれに当たる。
+_RETAINED_BODY_TYPES = frozenset({"document", "stylesheet", "script", "xhr", "fetch"})
+
+
+def body_read_would_send(manager: Any, response: Any) -> bool:
+    """権限付きの検査で、ページの応答本文を読むと要求が出得るか。"""
+    owner = getattr(getattr(manager, "_browser", None), "_vulix_phase_owner", None)
+    if not authority(owner):
+        return False
+    request = response.request
+    return (owner.fence_active() or request.resource_type not in _RETAINED_BODY_TYPES
+            or request.method == "HEAD" or response.status == 304)
+
+
+# ── 事実と開始前の判定 ────────────────────────────────────────────────────
+
+
+def send_facts(engine: Any, owner: Any, url: str = "", method: str = "GET",
+               resource_type: str = "") -> dict[str, bool]:
+    """送信 1 回の権限の事実（``phase_runtime.SEND_FACTS``）。``url`` が空なら検査対象そのもの。"""
+    from .browser import BrowserManager
+
+    url = url or engine.target_url
+    policy = ScopePolicy.from_engine(engine)
+    decision = runtime_scope_decision(
+        url, policy, target_only=False if resource_type else bool(getattr(engine, "target_only", False)))
+    in_scope = decision.allowed
+    if not in_scope and resource_type:
+        # browser の scope guard と同じ例外（ログイン中の context・受動的な静的資産）。
+        paused = getattr(getattr(engine, "_browser", None), "_runtime_scope_paused_contexts", None)
+        passive = (resource_type in BrowserManager._PASSIVE_RESOURCE_TYPES
+                   and method.upper() in ("GET", "HEAD") and decision.reason == "out_of_scope_destination")
+        in_scope = bool(paused) or passive
+    state = owner.execution_state
+    # 開始（または継続）の確定が、この run の利用者の承認にあたる。
+    approved = any(r.reason_code in ("start_committed", "continuation_committed")
+                   for r in state.receipts.values())
+    controller = engine.controller
+    aborted = bool(getattr(engine, "scan_aborted", False)) or controller.abort_requested()
+    return {
+        "registered_capability": owner.mode == pc.Mode.NORMAL and state.spec.depth == pc.Depth.FULL,
+        "action_in_scope": policy.is_configured and in_scope,
+        "scope_valid": policy.is_configured,
+        "grants_valid": approved,
+        "explicit_approval_covers": approved,
+        "artifacts_valid": approved,
+        "prerequisites_current": approved,
+        "plan_review_completed": not state.spec.plan_review_required,
+        "policy_valid": not aborted,
+        # ponytail: 通常の検査に session の有効期限は無い。失効は従来の再ログインが扱う。
+        "session_valid": True,
+    }
+
+
+class PhaseUnsupported(RuntimeError):
+    """権限付きの検査では送信を止められない構成。開始前に断る。"""
+
+    def __init__(self, reasons: list[str]) -> None:
+        super().__init__("unsupported_execution_contract: " + ", ".join(reasons))
+        self.reasons = reasons
+
+
+# 送信を判定に通せない経路と理由コード。ここが唯一の一覧。
+_UNCONTROLLED = (
+    ("checkpoint_disabled", lambda e: not getattr(e, "enable_checkpoint", True)),
+    ("tls_connections_uncontrolled", lambda e: e.tls_scan_enabled or "tls_scan" in e.checks),
+    ("websocket_frames_uncontrolled", lambda e: "websocket" in e.checks),
+    ("external_crawler_uncontrolled", lambda e: e.sasori_crawl),
+    ("external_command_uncontrolled", lambda e: e.header_manager.refresh_cmd),
+    ("mfa_helper_uncontrolled", lambda e: e._mfa_solver is not None),
+    ("mail_protocol_uncontrolled", lambda e: e.oob_sink is not None),
+    ("notification_uncontrolled", lambda e: e._notifier is not None),
+    ("third_party_lookup_uncontrolled",
+     lambda e: e.component_intel.get("enabled") or e.payload_gen.enable_web_browsing),
+)
+
+
+def unsupported_reasons(engine: Any, owner: Any) -> list[str]:
+    spec = owner.execution_state.spec
+    reasons = []
+    if owner.mode != pc.Mode.NORMAL:
+        reasons.append("mode_unsupported")
+    if spec.depth != pc.Depth.FULL or spec.start_phase != pc.Phase.PREPARE:
+        reasons.append("depth_or_start_phase_unsupported")
+    reasons.extend(code for code, used in _UNCONTROLLED if used(engine))
+    return reasons
+
+
+def prepare(engine: Any) -> Any:
+    """権限付きの検査の開始前。通せない構成は断り、事実の供給元を付けて owner を返す。"""
+    owner = engine_owner(engine)
+    if owner is None:
+        return None
+    if reasons := unsupported_reasons(engine, owner):
+        raise PhaseUnsupported(reasons)
+    owner.fact_provider = lambda url, method, resource_type: send_facts(
+        engine, owner, url, method, resource_type)
+    limit = owner.execution_state.budget_ref.limits.get("concurrency")
+    if limit is not None:
+        engine.concurrency = max(1, min(engine.concurrency, int(limit)))
+    return owner

@@ -14,7 +14,7 @@ from typing import Any, Optional, TYPE_CHECKING
 
 import httpx
 
-from wscan import output_masks
+from wscan import output_masks, phase_gate
 from wscan.injection_point import (
     InjectionPoint,
     mutate_xml_payload,
@@ -4100,7 +4100,8 @@ class BaseScanner(ABC):
                 rationale="API GET submission; delivery and outcome unknown",
             )
             try:
-                result = await request_ctx.get(hop_url, headers=headers, **get_kwargs)
+                with phase_gate.send_guard(phase_gate.engine_owner(self.engine), hop_url):
+                    result = await request_ctx.get(hop_url, headers=headers, **get_kwargs)
             except BaseException as exc:
                 self._record_probe_evidence(
                     role=ProbeRole.DISCOVER, transport=Transport.PLAYWRIGHT,

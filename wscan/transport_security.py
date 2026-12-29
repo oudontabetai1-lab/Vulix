@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from datetime import datetime
 from html import unescape
 import http.cookiejar
@@ -334,14 +335,17 @@ def weak_cipher(name: str, bits: int | None = None) -> bool:
                          or (bits is not None and bits < 128)))
 
 
-async def observe_tls(host: str, port: int, timeout: float, ca_cert: str = "") -> tuple[dict, list[str]]:
+async def observe_tls(host: str, port: int, timeout: float, ca_cert: str = "",
+                      *, send_guard=None) -> tuple[dict, list[str]]:
     """Separate chain validation from leaf collection; never send HTTP credentials."""
     facts, gaps = {}, []
 
     async def handshake(context):
-        _, writer = await asyncio.wait_for(asyncio.open_connection(
-            host, port, ssl=context, server_hostname=host,
-            ssl_handshake_timeout=timeout), timeout=timeout)
+        guard = contextlib.nullcontext() if send_guard is None else send_guard()
+        with guard:
+            _, writer = await asyncio.wait_for(asyncio.open_connection(
+                host, port, ssl=context, server_hostname=host,
+                ssl_handshake_timeout=timeout), timeout=timeout)
         try:
             peer = writer.get_extra_info("ssl_object")
             cipher = peer.cipher()

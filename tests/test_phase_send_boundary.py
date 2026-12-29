@@ -1,0 +1,605 @@
+"""送信直前の判定・会計・引き継ぎ（通信もブラウザも使わない。tmp_path のみ）。"""
+import ast
+import asyncio
+from pathlib import Path
+import threading
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from wscan import checkpoint as cp, llm_gate, phase_contract as pc, phase_gate
+from wscan.intervention import AbortScan, ScanController
+from wscan.phase_runtime import SEND_FACTS, PhaseFenceBlocked, PhaseRunOwner
+
+URL = "http://127.0.0.1:9000/app"
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _spec():
+    return pc.ExecutionSpec(
+        schema_version=1, depth=pc.Depth.FULL, start_phase=pc.Phase.PREPARE, end_phase=pc.Phase.FINALIZE,
+        boundaries=tuple(pc.BoundaryRule(after=p, action=pc.BoundaryAction.AUTO)
+                         for p in pc.SUPPORTED_BOUNDARY_PHASES))
+
+
+def _intent(kind=pc.StartIntentKind.START, source=None):
+    return pc.StartIntent(command_id=f"cmd-{kind.value}", kind=kind, execution=_spec(),
+                          source=source, rerun_phase=None, config={})
+
+
+def _allow(*_):
+    return dict.fromkeys(SEND_FACTS, True)
+
+
+def _owner(tmp_path, **kwargs):
+    owner, receipt = PhaseRunOwner.start_new(
+        output_base=tmp_path, scan_dir=tmp_path / "scan", target_url=URL, checks=["xss"],
+        intent=_intent(), **kwargs)
+    assert owner is not None, receipt
+    owner.fact_provider = _allow
+    owner.attach_controller(ScanController())
+    owner.advance_phase(pc.Phase.DISCOVER)
+    return owner
+
+
+def _cancel(owner, kind=pc.ControlCommandKind.CANCEL):
+    receipt, _ = owner.apply_command(pc.ControlCommand(
+        command_id=kind.value, identity=owner.identity, expected_revision=owner.revision, kind=kind))
+    assert not isinstance(receipt, pc.Rejection), receipt
+
+
+def _counts(owner):
+    budget = owner.execution_state.budget_ref
+    return budget.used["target_requests"], budget.reserved["target_requests"], budget.used["concurrency"]
+
+
+def _engine(owner):
+    return SimpleNamespace(phase_owner=owner)
+
+
+def _client(owner, handler, **kwargs):
+    return httpx.Client(**phase_gate.client_kwargs(
+        _engine(owner), {"transport": httpx.MockTransport(handler), **kwargs}))
+
+
+def test_redirect_hops_and_retries_are_counted_one_by_one(tmp_path):
+    owner = _owner(tmp_path)
+
+    def handler(request):
+        if request.url.path == "/a":
+            return httpx.Response(302, headers={"Location": "/b"})
+        return httpx.Response(200)
+
+    with _client(owner, handler, follow_redirects=True) as client:
+        client.get(URL + "/../a")
+        client.get(URL)
+        client.get(URL)
+    assert _counts(owner) == (4, 0, 0)
+    saved = cp.load_checkpoint(tmp_path / "scan").execution["budget_ref"]
+    assert saved["used"]["target_requests"] == 4
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_stop_while_waiting_in_the_transport_sends_nothing(tmp_path, mode):
+    """予約の後、書き出す直前（trace）までの間に止まれば送らない。"""
+    owner, wrote = _owner(tmp_path), []
+    info = {"request": SimpleNamespace(method=b"GET")}
+
+    class Sync(httpx.HTTPTransport):
+        def handle_request(self, request):
+            _cancel(owner)
+            request.extensions["trace"]("http11.send_request_headers.started", info)
+            wrote.append(1)
+            return httpx.Response(200)
+
+    class Async(httpx.AsyncHTTPTransport):
+        async def handle_async_request(self, request):
+            _cancel(owner)
+            await request.extensions["trace"]("http11.send_request_headers.started", info)
+            wrote.append(1)
+            return httpx.Response(200)
+
+    async def run_async():
+        kwargs = phase_gate.client_kwargs(_engine(owner), {"transport": Async()})
+        async with httpx.AsyncClient(**kwargs) as client:
+            await client.get(URL)
+
+    with pytest.raises(AbortScan):
+        if mode == "async":
+            asyncio.run(run_async())
+        else:
+            with httpx.Client(**phase_gate.client_kwargs(_engine(owner), {"transport": Sync()})) as client:
+                client.get(URL)
+    assert wrote == []
+    assert _counts(owner) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("cause", ["cancel", "pause", "stop", "budget", "active_seconds",
+                                   "budget_unknown", "save", "head"])
+def test_nothing_reaches_the_transport_once_closed(tmp_path, cause, monkeypatch):
+    fail = []
+
+    def fault(stage):
+        if fail and stage == "before_snapshot":
+            raise OSError("fixture")
+
+    limits = ({"target_requests": 1} if cause == "budget"
+              else {"active_seconds": 5.0} if cause == "active_seconds"
+              else {"target_requests": 10} if cause == "budget_unknown" else None)
+    now = [100.0]
+    if cause == "active_seconds":
+        monkeypatch.setattr("wscan.phase_runtime.time.monotonic", lambda: now[0])
+    owner = _owner(tmp_path, fault_hook=fault, budget_limits=limits)
+    sent = []
+    with _client(owner, lambda request: sent.append(1) or httpx.Response(200)) as client:
+        client.get(URL)
+        if cause == "cancel":
+            _cancel(owner, pc.ControlCommandKind.CANCEL)
+        elif cause == "pause":
+            _cancel(owner, pc.ControlCommandKind.PAUSE)
+        elif cause == "stop":
+            _cancel(owner, pc.ControlCommandKind.STOP_AT_SAFE_BOUNDARY)
+        elif cause == "active_seconds":
+            now[0] += 6.0
+        elif cause == "budget_unknown":
+            from dataclasses import replace
+            budget = owner.execution_state.budget_ref
+            owner.execution_state = replace(
+                owner.execution_state,
+                budget_ref=replace(budget, used={**budget.used, "target_requests": None}))
+        elif cause == "save":
+            fail.append(True)
+        elif cause == "head":
+            next((tmp_path / ".phase_lineages").glob("*head*")).write_text("{}", encoding="utf-8")
+        for _ in range(2):
+            with pytest.raises(AbortScan):
+                client.get(URL)
+    assert sent == [1]
+    assert owner.fence_active()
+
+
+@pytest.mark.parametrize("kind", [
+    pc.ControlCommandKind.PAUSE,
+    pc.ControlCommandKind.STOP_AT_SAFE_BOUNDARY,
+    pc.ControlCommandKind.CANCEL,
+])
+def test_barrier_race_between_stop_and_dispatch_sends_nothing_after_ack(tmp_path, kind):
+    """予約後に別スレッドが停止を確定し ACK を返したら、待機中スレッドは書き出せない。"""
+    owner, wrote, errors = _owner(tmp_path), [], []
+    reached_wait = threading.Barrier(2)
+    ack_committed = threading.Barrier(2)
+    info = {"request": SimpleNamespace(method=b"GET")}
+
+    class WaitingTransport(httpx.HTTPTransport):
+        def handle_request(self, request):
+            reached_wait.wait(timeout=5)
+            ack_committed.wait(timeout=5)
+            request.extensions["trace"]("http11.send_request_headers.started", info)
+            wrote.append(1)
+            return httpx.Response(200)
+
+    def sender():
+        try:
+            with httpx.Client(**phase_gate.client_kwargs(
+                    _engine(owner), {"transport": WaitingTransport()})) as client:
+                client.get(URL)
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=sender)
+    thread.start()
+    try:
+        reached_wait.wait(timeout=5)
+        assert owner.in_flight_count == 0
+        assert _counts(owner) == (0, 1, 0)
+        _cancel(owner, kind)
+        ack_committed.wait(timeout=5)
+    finally:
+        thread.join(timeout=5)
+    assert len(errors) == 1 and isinstance(errors[0], AbortScan)
+    assert wrote == []
+    assert _counts(owner) == (0, 0, 0)
+
+
+def test_paused_time_is_not_counted_as_active_seconds(tmp_path, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr("wscan.phase_runtime.time.monotonic", lambda: now[0])
+    owner = _owner(tmp_path)
+    now[0] += 3.0
+    _cancel(owner, pc.ControlCommandKind.PAUSE)
+    used_at_pause = owner.execution_state.budget_ref.used["active_seconds"]
+    assert used_at_pause == pytest.approx(3.0)
+    now[0] += 50.0  # 一時停止中の時間は加算しない
+    _cancel(owner, pc.ControlCommandKind.RESUME)
+    assert owner.execution_state.budget_ref.used["active_seconds"] == pytest.approx(3.0)
+    now[0] += 2.0
+    assert owner.sync_checkpoint_fields(owner.checkpoint_state)
+    assert owner.execution_state.budget_ref.used["active_seconds"] == pytest.approx(5.0)
+
+
+def test_missing_or_false_facts_do_not_send(tmp_path):
+    owner = _owner(tmp_path)
+    for provider in (None, lambda *a: {}, lambda *a: {**_allow(), "action_in_scope": False},
+                     lambda *a: {**_allow(), "session_valid": False}):
+        owner.fact_provider = provider
+        with pytest.raises(PhaseFenceBlocked):
+            owner.reserve_send(URL)
+    assert _counts(owner) == (0, 0, 0)
+
+
+def test_step_limit_closes_admission(tmp_path):
+    owner = _owner(tmp_path, budget_limits={"work_steps": 2})
+    owner.begin_step()
+    owner.begin_step()
+    with pytest.raises(PhaseFenceBlocked, match="budget_exhausted"):
+        owner.begin_step()
+    with pytest.raises(PhaseFenceBlocked):
+        owner.reserve_send(URL)
+
+
+def test_llm_usage_is_projected_not_added_and_unknown_is_not_zero(tmp_path):
+    owner = _owner(tmp_path)
+    assert owner.execution_state.budget_ref.used["llm_tokens"] is None
+    # 単価不明などで cost_usd が None のままでも 0 に丸めない。
+    owner.checkpoint_state.llm_usage = {"input_tokens": 3, "output_tokens": 4, "cost_usd": None}
+    assert owner.sync_checkpoint_fields(owner.checkpoint_state)
+    used = owner.execution_state.budget_ref.used
+    assert (used["llm_tokens"], used["llm_cost_usd"]) == (7, None)
+    owner.checkpoint_state.llm_usage = {"input_tokens": 3, "output_tokens": 4, "cost_usd": 0.5}
+    for _ in range(2):
+        assert owner.sync_checkpoint_fields(owner.checkpoint_state)
+    used = owner.execution_state.budget_ref.used
+    assert (used["llm_tokens"], used["llm_cost_usd"]) == (7, 0.5)
+
+
+def test_continuation_llm_budget_is_restored_once_by_engine_init_checkpoint(tmp_path):
+    from wscan import llm_budget
+    from wscan.engine import ScanEngine
+
+    owner = _owner(tmp_path)
+    owner.checkpoint_state.llm_usage = {
+        "requests": 2, "input_tokens": 10, "output_tokens": 5, "cost_usd": 0.25,
+        "pending": {"requests": 1, "input_tokens": 4, "output_tokens": 2, "cost_usd": 0.1},
+    }
+    assert owner.sync_checkpoint_fields(owner.checkpoint_state)
+    state = llm_budget.ScanBudgetState(llm_budget.ScanBudget(tokens=100, cost_usd=10.0))
+    engine = ScanEngine.__new__(ScanEngine)
+    engine.enable_checkpoint = True
+    engine.phase_owner = owner
+    engine.output_dir = tmp_path / "scan"
+    engine.payload_gen = SimpleNamespace(scan_budget_state=state)
+    engine.all_findings = []
+    engine.wave_errors = []
+    engine._init_checkpoint()
+    engine._init_checkpoint()  # 2 回目で二重加算しない
+    assert state.ledger.usage.total_tokens == 21
+    assert state.ledger.usage.cost_usd == pytest.approx(0.35)
+    assert owner.execution_state.budget_ref.used["llm_tokens"] == 21
+    assert owner.execution_state.budget_ref.used["llm_cost_usd"] == pytest.approx(0.35)
+
+
+def test_continuation_keeps_used_and_unknown_sends(tmp_path):
+    owner = _owner(tmp_path, budget_limits={"target_requests": 4})
+    done = owner.reserve_send(URL)
+    owner.dispatch_send(done)
+    owner.settle_send(done)
+    owner.dispatch_send(owner.reserve_send(URL))  # 送ったまま決着しない
+    owner.reserve_send(URL)  # 予約のまま決着しない（送ったか不明）
+    _cancel(owner)
+    owner.finish_execution("aborted")
+    assert owner.execution_state.status == pc.Status.CANCELED
+    source = pc.SourceRef(owner.identity.scan_id, owner.identity.run_id, owner.revision,
+                          owner.execution_state.phase_visit_id)
+    owner.close()
+
+    resumed, receipt = PhaseRunOwner.open_continuation(
+        output_base=tmp_path, source_dir=tmp_path / "scan", new_scan_dir=tmp_path / "next",
+        target_url=URL, checks=["xss"], intent=_intent(pc.StartIntentKind.CHECKPOINT_RESUME, source))
+    assert resumed is not None, receipt
+    budget = resumed.execution_state.budget_ref
+    assert (budget.used["target_requests"], budget.reserved["target_requests"]) == (2, 1)
+    assert budget.used["concurrency"] == 0
+    assert budget.used["active_seconds"] > 0
+    resumed.fact_provider = _allow
+    resumed.advance_phase(pc.Phase.DISCOVER)
+    resumed.reserve_send(URL)  # 残りは 1 件だけ
+    with pytest.raises(PhaseFenceBlocked, match="budget_exhausted"):
+        resumed.reserve_send(URL)
+
+
+def test_without_authority_nothing_changes(tmp_path):
+    recording, _ = PhaseRunOwner.start_new(
+        output_base=tmp_path, scan_dir=tmp_path / "scan", target_url=URL, checks=["xss"],
+        intent=_intent(), recording_only=True)
+    kwargs = {"verify": False, "proxy": "http://127.0.0.1:9"}
+    for owner in (None, recording):
+        assert phase_gate.client_kwargs(_engine(owner), kwargs) is kwargs
+        with phase_gate.send_guard(owner, URL):
+            pass
+    assert recording.execution_state.budget_ref.used.get("target_requests", 0) == 0
+
+
+def test_environment_proxies_stay_on_their_guarded_route(tmp_path, monkeypatch):
+    owner = _owner(tmp_path)
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+                 "http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("ALL_PROXY", "127.0.0.1:10")
+    monkeypatch.setenv("NO_PROXY", "internal.test,localhost,10.0.0.0/8,::1")
+    kwargs = phase_gate.client_kwargs(_engine(owner), {"verify": False})
+    mounts = kwargs["mounts"]
+    assert mounts["http://"]._options["proxy"] == "http://127.0.0.1:9"
+    assert mounts["all://"]._options["proxy"] == "http://127.0.0.1:10"
+    assert mounts["all://*internal.test"] is None
+    assert mounts["all://localhost"] is None
+    assert mounts["all://10.0.0.0/8"] is None
+    assert mounts["all://[::1]"] is None
+    assert isinstance(kwargs["transport"], phase_gate.GuardedTransport) and "verify" not in kwargs
+    assert "mounts" not in phase_gate.client_kwargs(_engine(owner), {"trust_env": False})
+    monkeypatch.setenv("NO_PROXY", "*")
+    assert "mounts" not in phase_gate.client_kwargs(_engine(owner), {})
+
+
+def test_durable_save_syncs_file_and_directory_or_fails(tmp_path, monkeypatch):
+    state = cp.CheckpointState(target_url=URL, checks=["xss"])
+    synced = []
+    monkeypatch.setattr(cp.os, "fsync", lambda fd: synced.append(fd))
+    cp.save_checkpoint(tmp_path, state)
+    assert synced == []
+    cp.save_checkpoint(tmp_path, state, durable=True)
+    assert len(synced) == 2
+
+    def fail(fd):
+        raise OSError("fixture")
+
+    monkeypatch.setattr(cp.os, "fsync", fail)
+    with pytest.raises(OSError):
+        cp.save_checkpoint(tmp_path, state, durable=True)
+
+
+def test_llm_requests_are_refused_after_the_phase_closes():
+    token = llm_gate.phase_fence.set(lambda: True)
+    try:
+        with pytest.raises(llm_gate.LLMDenied, match="phase_fenced"):
+            llm_gate._enforce(httpx.Request("POST", "http://127.0.0.1:9/v1"), True)
+    finally:
+        llm_gate.phase_fence.reset(token)
+
+
+@pytest.mark.parametrize("kind,method,fence,expected", [
+    ("document", "GET", False, False), ("xhr", "POST", False, False),
+    ("image", "GET", False, True), ("ping", "POST", False, True),
+    ("fetch", "HEAD", False, True), ("document", "GET", True, True),
+])
+def test_body_reads_that_would_send_are_skipped(kind, method, fence, expected):
+    owner = SimpleNamespace(recording_only=False, fence_active=lambda: fence)
+    manager = SimpleNamespace(_browser=SimpleNamespace(_vulix_phase_owner=owner))
+    response = SimpleNamespace(status=200, request=SimpleNamespace(resource_type=kind, method=method))
+    assert phase_gate.body_read_would_send(manager, response) is expected
+    assert phase_gate.body_read_would_send(SimpleNamespace(_browser=None), response) is False
+
+
+def test_send_facts_follow_scope_abort_and_approval(tmp_path):
+    owner = _owner(tmp_path)
+    controller = ScanController()
+    engine = SimpleNamespace(target_url=URL, target_urls=[URL], access_urls=[], exclude_urls=[],
+                             login_url="", controller=controller, scan_aborted=False, _browser=None)
+    facts = lambda url="", method="GET", rt="": phase_gate.send_facts(engine, owner, url, method, rt)
+    assert all(facts().values())
+    assert not facts("http://outside.example/")["action_in_scope"]
+    assert facts("http://cdn.example/a.js", "GET", "script")["action_in_scope"]
+    assert not facts("http://cdn.example/a.js", "POST", "script")["action_in_scope"]
+    assert not facts("http://cdn.example/x", "GET", "fetch")["action_in_scope"]
+    engine.scan_aborted = True
+    assert not facts()["policy_valid"]
+
+
+def test_every_target_http_client_goes_through_the_gate():
+    """新しい httpx クライアントが判定を通らずに足されたら落ちる。"""
+    missing = []
+    for path in [ROOT / "wscan" / "engine.py", *sorted((ROOT / "wscan" / "scanners").glob("*.py"))]:
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        functions = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in ("Client", "AsyncClient")
+                    and getattr(node.func.value, "id", "") == "httpx"):
+                continue
+            function = max((f for f in functions if f.lineno <= node.lineno <= f.end_lineno),
+                           key=lambda f: f.lineno)
+            body = "\n".join(source.splitlines()[function.lineno - 1:node.end_lineno])
+            if not any(name in body for name in ("client_kwargs", "_client_transport_kwargs")):
+                missing.append(f"{path.name}:{node.lineno}")
+    assert missing == []
+
+
+def test_owner_does_not_send_when_the_intent_cannot_be_synced(tmp_path, monkeypatch):
+    """checkpoint の保存が durable で、その失敗は送信しない理由になる。"""
+    owner = _owner(tmp_path)
+
+    def save(output_dir, state, *, durable=False):
+        if durable:
+            raise OSError("fixture: fsync failed")
+
+    monkeypatch.setattr(cp, "save_checkpoint", save)
+    with pytest.raises(PhaseFenceBlocked, match="persistence_failed"):
+        owner.reserve_send(URL)
+    assert owner.fence_active()
+
+
+@pytest.mark.parametrize("path,closed", [("complete", False), ("cancel", True), ("skipped_validate", True),
+                                         ("budget", True)])
+def test_report_analysis_is_only_refused_after_an_early_end(tmp_path, path, closed):
+    owner = _owner(tmp_path, budget_limits={"work_steps": 0} if path == "budget" else None)
+    owner.advance_phase(pc.Phase.EXPLORE)
+    assert not owner.report_sends_closed()
+    if path == "cancel":
+        _cancel(owner)
+    elif path == "budget":
+        with pytest.raises(PhaseFenceBlocked):
+            owner.begin_step()
+    if path != "skipped_validate":
+        owner.advance_phase(pc.Phase.VALIDATE)
+    owner.advance_phase(pc.Phase.FINALIZE)
+    assert owner.report_sends_closed() is closed
+
+
+@pytest.mark.parametrize("change,reason", [
+    ({}, None),
+    ({"enable_checkpoint": False}, "checkpoint_disabled"),
+    ({"tls_scan_enabled": True}, "tls_connections_uncontrolled"),
+    ({"checks": ["websocket"]}, "websocket_frames_uncontrolled"),
+    ({"sasori_crawl": True}, "external_crawler_uncontrolled"),
+    ({"header_manager": SimpleNamespace(refresh_cmd="x")}, "external_command_uncontrolled"),
+    ({"_mfa_solver": object()}, "mfa_helper_uncontrolled"),
+    ({"oob_sink": object()}, "mail_protocol_uncontrolled"),
+    ({"_notifier": object()}, "notification_uncontrolled"),
+    ({"component_intel": {"enabled": True}}, "third_party_lookup_uncontrolled"),
+    ({"payload_gen": SimpleNamespace(enable_web_browsing=True)}, "third_party_lookup_uncontrolled"),
+])
+def test_uncontrolled_routes_are_listed_with_a_reason(tmp_path, change, reason):
+    owner = _owner(tmp_path)
+    engine = SimpleNamespace(**{
+        "enable_checkpoint": True,
+        "tls_scan_enabled": False, "checks": ["xss"], "sasori_crawl": False, "_mfa_solver": None,
+        "header_manager": SimpleNamespace(refresh_cmd=""), "oob_sink": None, "_notifier": None,
+        "component_intel": {"enabled": False}, "payload_gen": SimpleNamespace(enable_web_browsing=False),
+        **change})
+    assert phase_gate.unsupported_reasons(engine, owner) == ([reason] if reason else [])
+
+
+def test_shared_hybrid_owner_is_untouched_when_prepare_refuses(tmp_path):
+    from wscan.engine import ScanEngine
+
+    owner, receipt = PhaseRunOwner.start_new(
+        output_base=tmp_path, scan_dir=tmp_path / "hybrid", target_url=URL, checks=["xss"],
+        intent=_intent(), mode=pc.Mode.HYBRID)
+    assert owner is not None, receipt
+    try:
+        engine = ScanEngine(
+            url=URL, output_dir=str(tmp_path / "hybrid"), checks=["xss"], llm_provider="none",
+            open_report=False, enable_ai_analysis=False, enable_waf_detection=False,
+            enable_payload_learning=False, enable_community_payloads=False,
+            enable_component_intel=False, enable_tls_scan=False,
+            phase_owner=owner)
+        with pytest.raises(phase_gate.PhaseUnsupported) as refused:
+            asyncio.run(engine.run())
+        assert "mode_unsupported" in refused.value.reasons
+        assert owner._closed is False
+        assert owner.execution_state.status == pc.Status.RUNNING
+        assert owner.fact_provider is None
+    finally:
+        owner.close()
+
+
+def test_api_request_context_get_counts_hops_and_blocks_after_stop(tmp_path):
+    from wscan.scanners.base import BaseScanner
+
+    class _StubScanner(BaseScanner):
+        CHECK_TYPE = "security_headers"
+
+        async def scan_field(self, *args, **kwargs):
+            return []
+
+    owner = _owner(tmp_path)
+    ctrl = ScanController()
+    owner.attach_controller(ctrl)
+    calls = []
+
+    class _FakeResp:
+        def __init__(self, status, headers, url):
+            self.status, self.headers, self.url = status, headers, url
+
+        async def text(self):
+            return "ok"
+
+    class _FakeReqCtx:
+        async def get(self, url, headers=None, **kwargs):
+            calls.append(url)
+            if url.endswith("/hop1"):
+                return _FakeResp(302, {"location": URL + "/hop2"}, url)
+            return _FakeResp(200, {}, url)
+
+    scanner = _StubScanner.__new__(_StubScanner)
+    scanner.engine = SimpleNamespace(
+        controller=ctrl, phase_owner=owner, request_logger=None, wave_errors=[], timeout=5.0,
+        browser=SimpleNamespace(_context=SimpleNamespace(request=_FakeReqCtx()), DEFAULT_USER_AGENT="UA"),
+        _probe_inconclusive=False, _js_handled_forms=set(),
+    )
+    scanner.monitor = None
+    scanner.findings = []
+
+    resp = asyncio.run(scanner._get(URL + "/hop1"))
+    assert resp is not None and resp.status_code == 200
+    assert calls == [URL + "/hop1", URL + "/hop2"]
+    assert _counts(owner) == (2, 0, 0)
+
+    _cancel(owner, pc.ControlCommandKind.CANCEL)
+    with pytest.raises(AbortScan):
+        asyncio.run(scanner._get(URL + "/hop2"))
+    assert len(calls) == 2
+
+
+def test_observe_tls_handshake_is_gated_and_blocked_when_fenced(tmp_path, monkeypatch):
+    from wscan import transport_security as ts
+
+    owner = _owner(tmp_path)
+    attempts = []
+
+    async def fake_open(*args, **kwargs):
+        attempts.append(args)
+        raise OSError("fixture connect refused")
+
+    monkeypatch.setattr(asyncio, "open_connection", fake_open)
+    guard = lambda: phase_gate.send_guard(owner, "https://127.0.0.1:9443", "TLS")
+    facts, gaps = asyncio.run(ts.observe_tls("127.0.0.1", 9443, 1.0, send_guard=guard))
+    assert gaps == ["tls_handshake_unavailable"] and len(attempts) == 1
+    assert _counts(owner) == (1, 0, 0)
+
+    _cancel(owner, pc.ControlCommandKind.CANCEL)
+    with pytest.raises(AbortScan):
+        asyncio.run(ts.observe_tls("127.0.0.1", 9443, 1.0, send_guard=guard))
+    assert len(attempts) == 1
+    # 負の対照: send_guard が無ければ同じ呼び出しは open_connection へ届く。
+    asyncio.run(ts.observe_tls("127.0.0.1", 9443, 1.0))
+    assert len(attempts) == 2
+
+
+def test_auth_header_route_aborts_on_phase_fence_without_continuing(tmp_path):
+    from wscan.browser import BrowserManager
+
+    owner = _owner(tmp_path)
+    _cancel(owner, pc.ControlCommandKind.CANCEL)
+    bm = BrowserManager.__new__(BrowserManager)
+    bm._browser = SimpleNamespace(_vulix_phase_owner=owner)
+    bm.header_scope_origins = ("http://127.0.0.1:9000",)
+    bm.extra_headers = {"X-Fixture": "1"}
+    bm._runtime_scope_check = None
+    events = []
+
+    async def warn():
+        events.append("warn")
+
+    bm._warn_header_request_fallback = warn
+
+    class _FakeRoute:
+        request = SimpleNamespace(url=URL, method="GET", headers={})
+
+        async def fetch(self, **kwargs):
+            events.append("fetch")
+            return object()
+
+        async def fulfill(self, **kwargs):
+            events.append("fulfill")
+
+        async def abort(self):
+            events.append("abort")
+
+        async def continue_(self):
+            events.append("continue")
+
+    asyncio.run(bm._auth_header_route(_FakeRoute(), _FakeRoute.request))
+    assert events == ["abort"]

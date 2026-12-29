@@ -5,6 +5,7 @@ Playwright-based browser automation with evidence collection.
 import asyncio
 import base64
 import collections
+import contextlib
 import hashlib
 import json
 import logging
@@ -24,7 +25,8 @@ from urllib.parse import urljoin, urlparse, urlsplit
 from playwright.async_api import async_playwright, Browser, BrowserContext, Page, Request, Response
 from rich.console import Console
 
-from . import output_masks, session_guard
+from . import output_masks, phase_gate, session_guard
+from .intervention import AbortScan
 from .form_validation import (
     is_blocked_by_constraint_validation,
     should_retry_with_validation_bypass,
@@ -1278,7 +1280,8 @@ class BrowserManager:
     async def _on_response(self, response: Response):
         # 本文の取得を待つ間に別の応答が届くので、latest() ではなくこの応答の組を配る。
         pair = self.network.on_response(response)
-        await self.network.enrich_response(response)
+        if not phase_gate.body_read_would_send(self, response):
+            await self.network.enrich_response(response)
         if self.monitor and pair:
             from .request_logger import screen_exchange
             request, reply = screen_exchange(pair)
@@ -1818,8 +1821,16 @@ class BrowserManager:
                 {key.lower(): str(value) for key, value in self.extra_headers.items()}
             )
             attempted_fetch = True
-            response = await route.fetch(headers=headers, max_redirects=0)
+            # route.fetch は browser 全体の送信判定を通らないので、権限付きの検査ではここで判定する。
+            owner = getattr(getattr(self, "_browser", None), "_vulix_phase_owner", None)
+            with (contextlib.nullcontext() if owner is None
+                  else phase_gate.send_guard(owner, request.url, request.method)):
+                response = await route.fetch(headers=headers, max_redirects=0)
             await route.fulfill(response=response)
+            return
+        except (AbortScan, phase_gate.PhaseFenceBlocked):
+            with contextlib.suppress(Exception):
+                await route.abort()
             return
         except Exception:
             await self._warn_header_request_fallback()

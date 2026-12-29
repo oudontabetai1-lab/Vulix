@@ -1,5 +1,6 @@
 # Explicitly excluded from the required test job; run only in non-required suites.
 tests/test_phase_recording_acceptance.py # owned loopback HTTP target and real Chromium scan; WSCAN_E2E=1 local acceptance
+tests/test_phase_send_boundary_acceptance.py # owned loopback HTTP target and real Chromium scans proving no uncounted or post-stop request; WSCAN_E2E=1 local acceptance
 tests/test_agent_llm_budget.py # real browser-use SDKs, loopback HTTP server and Chromium; run in the related Agent suite
 tests/benchmarks/test_agent_eval_gate.py # excluded from required CI selection
 tests/benchmarks/test_agent_replay_gate.py # excluded from required CI selection

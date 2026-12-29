@@ -252,6 +252,8 @@ class Bind:
 
 
 _current: ContextVar[Bind | None] = ContextVar("wscan_llm_bind", default=None)
+# 権限付きの検査が入れる「もう送らない」の判定。True を返したら LLM も送らない。
+phase_fence: ContextVar[Any] = ContextVar("wscan_llm_phase_fence", default=None)
 
 
 @contextmanager
@@ -776,6 +778,9 @@ def _needs_dns(bound: Bind | None, request: httpx.Request, proxy_active: bool) -
 
 
 def _enforce(request: httpx.Request, verify: Any, resolved: tuple[str, ...] = (), *, proxy_active: bool | None = None) -> None:
+    fenced = phase_fence.get()
+    if fenced is not None and fenced():
+        raise LLMDenied("phase_fenced")
     bound = _current.get()
     reason = check_request(
         bound, request.method, str(request.url), request.headers,

@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -725,8 +726,11 @@ def checkpoint_path(output_dir: str | Path) -> Path:
     return Path(output_dir) / CHECKPOINT_FILENAME
 
 
-def save_checkpoint(output_dir: str | Path, state: CheckpointState) -> Path:
-    """チェックポイントを ``output_dir/checkpoint.json`` に原子的に書き出す。"""
+def save_checkpoint(output_dir: str | Path, state: CheckpointState, *, durable: bool = False) -> Path:
+    """チェックポイントを ``output_dir/checkpoint.json`` に原子的に書き出す。
+
+    ``durable`` は file と directory を fsync し、できなければ例外にする（保存できるまで送らない用途）。
+    """
     path = checkpoint_path(output_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
@@ -821,8 +825,22 @@ def save_checkpoint(output_dir: str | Path, state: CheckpointState) -> Path:
                 state.completed_units.discard("\x1f".join(legacy_adaptive_parts))
         data["completed_units"] = sorted(completed)
 
-    tmp.write_text(output_masks.mask(json.dumps(data, ensure_ascii=False)), encoding="utf-8")
-    tmp.replace(path)  # 同一ディレクトリ内 rename は原子的
+    text = output_masks.mask(json.dumps(data, ensure_ascii=False))
+    if not durable:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)  # 同一ディレクトリ内 rename は原子的
+        return path
+    with tmp.open("w", encoding="utf-8") as stream:
+        stream.write(text)
+        stream.flush()
+        os.fsync(stream.fileno())
+    tmp.replace(path)
+    if os.name == "posix":
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     return path
 
 
