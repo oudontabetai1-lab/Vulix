@@ -13,13 +13,15 @@ MAX_START_BYTES = 256 * 1024
 _LOG = logging.getLogger(__name__)
 _START_KEYS = {"command_id", "start_intent"}
 _EXECUTION_KEYS = _START_KEYS | {"execution", "execution_limits"}
+# engine が pause を待って再開できるようになるまで、公開の口では受け付けない。
+_UNAVAILABLE_KINDS = frozenset({pc.ControlCommandKind.PAUSE, pc.ControlCommandKind.RESUME})
 _STORAGE_REASONS = {"persistence_failed", "phase_storage_unavailable", "head_snapshot_corrupt",
                     "lineage_head_unreconciled", "head_revision_mismatch", "snapshot_write_failed"}
 _CONFLICT_REASONS = {"command_id_conflict", "stale_revision", "identity_mismatch",
     "approval_expired", "approval_refused", "approval_required", "invalid_transition",
     "scope_changed", "policy_changed", "artifact_stale", "budget_exhausted", "budget_unknown",
     "auth_revalidation_required", "depth_bounds_required", "invalid_phase_history",
-    "recording_only_commands_unsupported", "lineage_active_conflict"}
+    "recording_only_commands_unsupported", "lineage_active_conflict", "command_capacity_exhausted"}
 
 
 def error(reason: str, status: int, **safe_fields) -> tuple[dict, int]:
@@ -105,6 +107,10 @@ def _controls_unavailable():
                  reasons=["execution_controls_not_available"])
 
 
+def _pause_unavailable():
+    return error("unsupported_execution_contract", 422, reasons=["pause_not_available"])
+
+
 def _identity_view(identity):
     return {"scan_id": identity.scan_id, "run_id": identity.run_id,
             "lineage_id": identity.lineage_id, "owner_epoch": identity.owner_epoch}
@@ -119,7 +125,7 @@ def receipt_view(receipt):
 
 
 def receipts(state):
-    return [receipt_view(r) for r in state.receipts.values() if r.identity == state.identity]
+    return [receipt_view(r) for r in pc.operator_receipts(state)]
 
 
 def stored_receipts(directory: Path):
@@ -127,7 +133,7 @@ def stored_receipts(directory: Path):
     try:
         state = stored_state(directory)
         return receipts(state) if state else []
-    except (OSError, ValueError, TypeError, runtime.PhaseRuntimeError):
+    except (OSError, ValueError, TypeError, RecursionError, runtime.PhaseRuntimeError):
         return []
 
 
@@ -161,12 +167,14 @@ def execute_stored(directory, scan_id, body):
         return rejection(command)
     try:
         state = stored_state(directory)
-    except (OSError, ValueError, TypeError, runtime.PhaseRuntimeError):
+    except (OSError, ValueError, TypeError, RecursionError, runtime.PhaseRuntimeError):
         return error("scan_not_found", 404)
     if state is None:
         return _controls_unavailable()
     if command.identity != state.identity or scan_id != state.identity.scan_id:
         return error("identity_mismatch", 409)
+    if command.kind in _UNAVAILABLE_KINDS:
+        return _pause_unavailable()
     saved = state.receipts.get(command.command_id)
     if saved is None:
         return error("execution_command_rejected", 409)
@@ -188,6 +196,8 @@ def execute(owner, scan_id, body, principal):
         return error("recording_only_commands_unsupported", 409)
     if scan_id != owner.identity.scan_id or command.identity != owner.identity:
         return error("identity_mismatch", 409)
+    if command.kind in _UNAVAILABLE_KINDS:
+        return _pause_unavailable()
     result, state = owner.apply_operator_command(command, principal=principal)
     if isinstance(result, pc.Rejection):
         # reducer の invalid_spec は要求の形ではなく、有限の上限が無いという現在の状態。

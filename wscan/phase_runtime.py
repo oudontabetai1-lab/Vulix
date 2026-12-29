@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import errno
+import functools
 import hashlib
 import json
 import logging
@@ -1676,6 +1677,15 @@ def _work_ids_by_state(state: pc.ExecutionState) -> tuple[frozenset[str], frozen
     return completed, sent_or_unknown
 
 
+def _under_dispatch_lock(method):
+    """command の組み立て（revision の読取り）から適用までを、操作者の command と直列にする。"""
+    @functools.wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._dispatch_lock:
+            return method(self, *args, **kwargs)
+    return locked
+
+
 class PhaseRunOwner:
     """Single canonical owner for durable phase execution state and action fences."""
 
@@ -1728,6 +1738,7 @@ class PhaseRunOwner:
         self._state_waiters: set[tuple[Any, Any]] = set()
         self._llm_exhausted_dimensions: set[str] = set()
         self._closed_early = False  # 後の区切りが reason_code を上書きしても残す
+        self._abort_requested = False
         self._clock_mark = (None if self.__recording_only or execution_state.status != pc.Status.RUNNING
                             else time.monotonic())
 
@@ -1759,6 +1770,8 @@ class PhaseRunOwner:
 
     def attach_controller(self, controller: Any) -> None:
         self._controller = controller
+        if not self.recording_only:
+            controller.authority_owner = self  # キー入力の操作を型付きの規則に合わせる
         self._sync_controller_fence()
 
     def close(self) -> None:
@@ -2673,6 +2686,8 @@ class PhaseRunOwner:
             try:
                 if self._closed or self._persistence_failed:
                     return self._replay_only(command)
+                if refusal := self._refuse_new_command(command):
+                    return refusal, self.execution_state
                 extra: dict[str, str] = {}
                 pending = self.execution_state.pending_confirmation
                 if (getattr(command, "kind", None) == pc.ControlCommandKind.CONFIRM_BOUNDARY
@@ -2688,6 +2703,42 @@ class PhaseRunOwner:
                 self._persistence_failed = True
                 self._close_admission("persistence_failed")
                 return pc.Rejection("phase_storage_unavailable", "storage unavailable"), self.execution_state
+
+    def _refuse_new_command(self, command) -> pc.Rejection | None:
+        """新しい操作を receipt に残す前の上限。同じ ID の照合は reducer が先に扱う。"""
+        state = self.execution_state
+        if command.command_id in state.receipts:
+            return None
+        kinds = pc.ControlCommandKind
+        kind = command.kind
+        intent = state.control_intent.kind if state.control_intent else None
+        stopping = (kinds.STOP_AT_SAFE_BOUNDARY, kinds.CANCEL)
+        if ((kind == kinds.CANCEL and intent == kinds.CANCEL)
+                or (kind == kinds.STOP_AT_SAFE_BOUNDARY and intent in stopping)):
+            return pc.Rejection("invalid_transition", "the same intent is already active")
+        if kind == kinds.CANCEL:
+            return None  # まだ効いていない取消は、件数で断らない
+        limit = pc.MAX_OPERATOR_RECEIPTS
+        if kind in (kinds.STOP_AT_SAFE_BOUNDARY, kinds.REFUSE_BOUNDARY):
+            limit += pc.RESERVED_STOP_RECEIPTS
+        if len(pc.operator_receipts(state)) >= limit:
+            return pc.Rejection("command_capacity_exhausted", "too many commands")
+        return None
+
+    def cancel_for_abort(self, principal: str) -> None:
+        """画面・キー入力の中止を型付きの cancel にもする。呼び出し側の中止はこれに依存しない。"""
+        self._abort_requested = True  # 保存できなくても、確認待ちは不承認で終える
+        try:
+            with self._dispatch_lock:
+                if self.execution_state.status not in pc.TERMINAL_STATUSES:
+                    self.apply_operator_command(pc.ControlCommand(
+                        command_id=f"abort-{uuid.uuid4().hex}", identity=self.identity,
+                        expected_revision=self.revision, kind=pc.ControlCommandKind.CANCEL),
+                        principal=principal)
+        except Exception as exc:
+            _LOG.warning("abort was not recorded: %s", type(exc).__name__)
+        finally:
+            self._notify_state_waiters()
 
     def _replay_only(self, command):
         """閉じた・保存に失敗した owner は、受理済みの同じ ID の照合だけを返し、何も適用しない。"""
@@ -3404,6 +3455,7 @@ class PhaseRunOwner:
         kept = tuple(a for a in state.artifact_refs if a.kind != art_kind)
         return replace(state, artifact_refs=(*kept, new_art))
 
+    @_under_dispatch_lock
     def open_boundary_confirmation(
         self,
         target_phase: pc.Phase,
@@ -3446,6 +3498,7 @@ class PhaseRunOwner:
             waiting_transition_id=f"tr-{uuid.uuid4().hex[:12]}"), guard_facts=facts)
         return res if isinstance(res, pc.Rejection) else self.execution_state.pending_confirmation  # type: ignore[return-value]
 
+    @_under_dispatch_lock
     def open_plan_confirmation(
         self,
         *,
@@ -3474,6 +3527,7 @@ class PhaseRunOwner:
         ), guard_facts=facts)
         return res if isinstance(res, pc.Rejection) else self.execution_state.pending_confirmation  # type: ignore[return-value]
 
+    @_under_dispatch_lock
     def expire_pending_confirmation(
         self,
         *,
@@ -3515,7 +3569,7 @@ class PhaseRunOwner:
             cap = min(cap, max(0.0, float(timeout)))
         wait_deadline = time.monotonic() + cap
         loop = asyncio.get_running_loop()
-        while True:
+        def settled():
             st = self.execution_state
             pending = st.pending_confirmation
             if pending is None:
@@ -3526,15 +3580,27 @@ class PhaseRunOwner:
                 return pc.ConfirmationDecision.SUPERSEDED, st.reason_code or "approval_expired"
             if pending.decision != pc.ConfirmationDecision.PENDING:
                 return pending.decision, st.reason_code or pending.decision.value
+            if self._abort_requested:
+                return pc.ConfirmationDecision.SUPERSEDED, "operator_abort"
+            return None
+
+        def expire(**how):
+            # 失効を断られたら、その間に決まった結果を読み直す。
+            result = self.expire_pending_confirmation(reason_code="approval_expired", **how)
+            decided = settled() if isinstance(result, pc.Rejection) else None
+            return decided or (pc.ConfirmationDecision.EXPIRED, "approval_expired")
+
+        while True:
+            if decided := settled():
+                return decided
+            pending = self.execution_state.pending_confirmation
             if disconnect_event is not None and disconnect_event.is_set():
-                self.expire_pending_confirmation(reason_code="approval_expired", disconnected=True)
-                return pc.ConfirmationDecision.EXPIRED, "approval_expired"
+                return expire(disconnected=True)
             now_mono, now_utc = time.monotonic(), time.time()
             rem = min([wait_deadline - now_mono, pending.expires_at_utc - now_utc,
                        *([] if pending.monotonic_deadline is None else [pending.monotonic_deadline - now_mono])])
             if rem <= 0.0:
-                self.expire_pending_confirmation(reason_code="approval_expired", force_timeout=True)
-                return pc.ConfirmationDecision.EXPIRED, "approval_expired"
+                return expire(force_timeout=True)
             state_ev = asyncio.Event()
             entry = (loop, state_ev)
             with self._dispatch_lock:
@@ -3554,8 +3620,7 @@ class PhaseRunOwner:
                 if pending_tasks:
                     await asyncio.gather(*pending_tasks, return_exceptions=True)
                 if not done:
-                    self.expire_pending_confirmation(reason_code="approval_expired", force_timeout=True)
-                    return pc.ConfirmationDecision.EXPIRED, "approval_expired"
+                    return expire(force_timeout=True)
             finally:
                 with self._dispatch_lock:
                     self._state_waiters.discard(entry)
@@ -3874,6 +3939,7 @@ class PhaseRunOwner:
             if not self._commit_counts():
                 raise PhaseFenceBlocked("persistence_failed")
 
+    @_under_dispatch_lock
     def advance_phase(self, phase: pc.Phase, *, interrupted: bool = False) -> None:
         """権限付きの検査で、driver が到達した区切りを reducer に渡す。
 
@@ -3958,6 +4024,7 @@ class PhaseRunOwner:
                 and cov.frontier == pc.FrontierState.CLOSED
                 and not cov.gap_refs and not self._closed_early)
 
+    @_under_dispatch_lock
     def finish_execution(self, observed_status: str) -> None:
         """Finalize を閉じて終端にする。coverage の充足事実に基づいて終端状態を決める。"""
         if self.recording_only or self.execution_state.status in pc.TERMINAL_STATUSES:

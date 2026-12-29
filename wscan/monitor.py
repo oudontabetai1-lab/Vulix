@@ -2169,7 +2169,7 @@ class MonitorServer:
                 return JSONResponse({"error": "定期スキャンでは llm_connection を指定できません。",
                                      "reason_code": "invalid_llm_connection"}, status_code=400)
             from wscan import phase_api
-            if phase_api.requests_execution(body):  # 定期実行は指定を落として従来の検査にしない
+            if phase_api.requests_execution(body, body.get("config")):  # 定期実行は指定を落として従来の検査にしない
                 payload, status = phase_api.public_start_denial()
                 return JSONResponse(payload, status_code=status)
             sched = self.add_schedule(url, checks, int(body.get("depth", 2) or 2), interval)
@@ -5372,6 +5372,8 @@ class MonitorServer:
                     if not self.abort_is_accepted():
                         return ABORT_IDLE_MESSAGE
                     self.request_abort()
+                elif refused := self._typed_command_required(str(cmd).lower().strip()):
+                    return refused
                 else:
                     self.command_queue.put_nowait(cmd)
 
@@ -5390,6 +5392,8 @@ class MonitorServer:
 
         elif action == "manual_payload":
             # U-3: {"action": "manual_payload", "url": ..., "field": ..., "payload": ..., "check_type": ...}
+            if refused := self._typed_command_required(action):
+                return refused
             self.manual_payload_queue.put_nowait(msg)
 
         elif action == "manual_crawl_input":
@@ -5860,6 +5864,21 @@ class MonitorServer:
         """Latch an abort for this scan and enqueue it for legacy consumers."""
         self.scan_abort_event.set()
         self.command_queue.put_nowait("abort")
+        from wscan import phase_gate
+        if phase_gate.authority(self.phase_owner):
+            self.phase_owner.cancel_for_abort(self._execution_principal())
+
+    def _typed_command_required(self, command: str) -> Optional[str]:
+        """権限付きの検査では、旧画面の操作を controller へ流さない。"""
+        from wscan import phase_gate
+        owner = self.phase_owner
+        if not phase_gate.authority(owner):
+            return None
+        controller = getattr(owner, "_controller", None)
+        # プログラム側の一時停止（LLM の候補切れ等）を解除する型付きの操作は無いので通す。
+        if command in ("pause", "p", "resume") and controller is not None and controller.system_paused():
+            return None
+        return "typed_command_required: この実行では中止以外の旧画面の操作は使えません。"
 
     def abort_is_accepted(self) -> bool:
         """Whether a scan is active or accepted and waiting to start."""

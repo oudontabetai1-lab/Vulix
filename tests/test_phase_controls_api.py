@@ -4,7 +4,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 import json
 from pathlib import Path
+import queue
 import threading
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -40,7 +42,7 @@ def client(server):
     return TestClient(server.app, base_url=BASE, headers=AUTH)
 
 
-def command(owner, kind="pause", cid="control", **extra):
+def command(owner, kind="cancel", cid="control", **extra):
     return {"command_id": cid, "kind": kind, "identity": asdict(owner.identity),
             "expected_revision": owner.revision, **extra}
 
@@ -90,6 +92,18 @@ def live(server, tmp_path):
 
 def post(server, body, scan_id="scan", **kwargs):
     return client(server).post(f"/api/v1/scans/{scan_id}/execution/commands", json=body, **kwargs)
+
+
+def plan(owner, cid="plan"):
+    """送信を止めない操作（区切りの計画変更）。受理と同時に applied になる。"""
+    return command(owner, "finish_current_phase_then_boundary", cid,
+                   phase_visit_id=owner.execution_state.phase_visit_id,
+                   expected_plan_revision=owner.execution_state.plan_revision, boundary_action="confirm")
+
+
+def apply(owner, body):
+    """公開の口を通らない適用（pause は公開の口では断る）。"""
+    return owner.apply_operator_command(pc.validate_operator_command(body), principal="t")[0]
 
 
 def unchanged(owner, before):
@@ -173,7 +187,7 @@ def test_duplicate_lost_ack_and_same_id_different_body(server, live):
     second = post(server, body)
     assert second.status_code == 200
     assert second.json()["receipt"] == first.json()["receipt"]
-    assert post(server, {**body, "kind": "cancel"}).json() == {"reason_code": "command_id_conflict"}
+    assert post(server, {**body, "kind": "stop_at_safe_boundary"}).json() == {"reason_code": "command_id_conflict"}
     unchanged(live, before)
     with pytest.raises(runtime.PhaseFenceBlocked):
         live.reserve_send(CONFIG["url"])
@@ -233,25 +247,21 @@ def test_storage_fault_never_acknowledges_success_or_sends(server, live, tmp_pat
 
 
 def test_requested_pause_receipt_is_applied_only_after_drain(server, live):
+    def seen():
+        return next(r for r in client(server).get("/api/v1/scans/scan/execution").json()["receipts"]
+                    if r["command_id"] == "control")
+
     ticket = live.reserve_send(CONFIG["url"])
     live.dispatch_send(ticket)
-    body = command(live)
-    response = post(server, body)
-    assert response.status_code == 200
-    receipt = response.json()["receipt"]
-    assert receipt["state"] == "requested" and receipt["applied_revision"] is None
-    assert response.json()["phase_execution"]["status"] == "stopping"
+    receipt = apply(live, command(live, "pause"))
+    assert receipt.state == pc.ReceiptState.REQUESTED and receipt.applied_revision is None
+    assert seen()["state"] == "requested" and live.execution_state.status == pc.Status.STOPPING
     live.settle_send(ticket)
-    response = post(server, body)
-    assert response.status_code == 200
-    assert response.json()["receipt"]["state"] == "applied"
-    assert live.execution_state.status == pc.Status.PAUSED
-    assert next(r for r in client(server).get("/api/v1/scans/scan/execution").json()["receipts"]
-                if r["command_id"] == body["command_id"])["state"] == "applied"
+    assert seen()["state"] == "applied" and live.execution_state.status == pc.Status.PAUSED
 
 
 def test_read_receipts_do_not_repair_or_dispatch(server, live, tmp_path):
-    post(server, command(live))
+    post(server, plan(live))
     before = {p: p.read_bytes() for p in tmp_path.rglob("*.json")}
     for _ in range(2):
         r = client(server).get("/api/v1/scans/scan/execution")
@@ -261,9 +271,15 @@ def test_read_receipts_do_not_repair_or_dispatch(server, live, tmp_path):
     assert server.command_queue.empty() and not server.scan_request_event.is_set()
 
 
+def ws_receive(ws, timeout=10):
+    box = queue.Queue()
+    threading.Thread(target=lambda: box.put(ws.receive_json()), daemon=True).start()
+    return box.get(timeout=timeout)
+
+
 def ws_result(ws, kind="execution_receipt"):
     for _ in range(6):
-        message = ws.receive_json()
+        message = ws_receive(ws)
         if message["type"] == kind:
             return message
     pytest.fail("expected response missing")
@@ -355,7 +371,7 @@ def test_parallel_distinct_commands_do_not_overwrite_revision(server, live):
     body = command(live)
     with client(server) as c, ThreadPoolExecutor(2) as pool:
         results = list(pool.map(lambda b: c.post(URL, json=b),
-                                (body, {**body, "command_id": "other", "kind": "cancel"})))
+                                (body, {**body, "command_id": "other", "kind": "stop_at_safe_boundary"})))
     assert sorted(r.status_code for r in results) == [200, 409]
     assert len(live.execution_state.receipts) == 2  # start と勝った操作だけ
 
@@ -369,7 +385,7 @@ def test_terminal_duplicate_replay_works_without_live_owner(server, live):
     before = cp.checkpoint_path(live.scan_dir).read_bytes()
     response = post(server, body)
     assert response.status_code == 200 and response.json()["receipt"]["state"] == "applied"
-    assert post(server, {**body, "kind": "pause"}).status_code == 409
+    assert post(server, {**body, "kind": "stop_at_safe_boundary"}).status_code == 409
     assert cp.checkpoint_path(live.scan_dir).read_bytes() == before
 
 
@@ -476,7 +492,19 @@ def test_resume_from_worker_thread_wakes_the_paused_scan_loop(server, live):
         await asyncio.wait({waiter}, timeout=3)
         assert waiter.done() and asyncio.get_running_loop().time() - started < 1.5
 
-    asyncio.run(run(), debug=True)  # 別スレッドからの loop 操作は debug で例外になる
+    # 別スレッドからの loop 操作は debug で例外になる。壊れると loop が固まるので別 thread で回す。
+    errors = []
+
+    def main():
+        try:
+            asyncio.run(run(), debug=True)
+        except BaseException as exc:
+            errors.append(exc)
+
+    th = threading.Thread(target=main, daemon=True)
+    th.start()
+    th.join(10)
+    assert not th.is_alive() and not errors, errors
 
 
 @pytest.mark.parametrize("path, body", [
@@ -484,6 +512,7 @@ def test_resume_from_worker_thread_wakes_the_paused_scan_loop(server, live):
     ("/api/v1/scan", {"config": {**CONFIG, "execution_limits": {}}}),
     ("/api/v1/scan", {**CONFIG, "execution": None}),
     ("/api/v1/schedules", {"url": CONFIG["url"], "execution": {"depth": "quick"}}),
+    ("/api/v1/schedules", {"url": CONFIG["url"], "config": {"execution": {"depth": "quick"}}}),
 ])
 def test_execution_fields_never_fall_back_to_a_legacy_scan(server, path, body):
     response = client(server).post(path, json=body)
@@ -501,7 +530,7 @@ def test_ws_top_level_execution_is_not_dropped(server):
 
 
 def test_depth_command_for_full_run_is_a_conflict(server, live):
-    post(server, command(live))
+    apply(live, command(live, "pause"))
     before = cp.checkpoint_path(live.scan_dir).read_bytes()
     response = post(server, command(live, "continue_with_depth", "deeper", target_depth="full",
                                     phase_visit_id=live.execution_state.phase_visit_id,
@@ -515,7 +544,7 @@ def test_settling_does_not_rewrite_inherited_receipts(server, live):
                                 pc.ReceiptState.REQUESTED, None, request_fingerprint="0" * 64)
     live.execution_state = replace(live.execution_state,
                                    receipts={**live.execution_state.receipts, "older": foreign})
-    assert post(server, command(live)).status_code == 200
+    apply(live, command(live, "pause"))
     assert live.execution_state.status == pc.Status.PAUSED
     assert live.execution_state.receipts["older"].state == pc.ReceiptState.REQUESTED
 
@@ -561,7 +590,7 @@ def test_closed_owner_only_replays_and_never_revives_the_run(server, live):
     first = post(server, body)
     live.close()
     before = cp.checkpoint_path(live.scan_dir).read_bytes()
-    response = post(server, command(live, "resume", "after-close"))
+    response = post(server, command(live, "stop_at_safe_boundary", "after-close"))
     assert response.status_code == 409 and response.json()["reason_code"] == "invalid_transition"
     replay = post(server, body)
     assert replay.status_code == 200 and replay.json()["receipt"] == first.json()["receipt"]
@@ -573,4 +602,296 @@ def test_applied_commands_are_audited_without_request_content(server, live, monk
     monkeypatch.setattr(server, "_audit", lambda *args: records.append(args))
     assert post(server, command(live)).status_code == 200
     assert post(server, {**command(live), "expected_revision": 0, "command_id": "stale"}).status_code == 409
-    assert [(action, detail) for action, _, detail in records] == [("execution_command", "scan pause control")]
+    assert [(action, detail) for action, _, detail in records] == [("execution_command", "scan cancel control")]
+
+
+# ---- pause / resume は公開の口では断る ----
+
+PAUSE_DENIED = {"reason_code": "unsupported_execution_contract", "reasons": ["pause_not_available"]}
+
+
+@pytest.mark.parametrize("kind", ["pause", "resume"])
+def test_public_mouths_refuse_pause_and_resume_without_any_effect(server, live, kind):
+    before = cp.checkpoint_path(live.scan_dir).read_bytes()
+    response = post(server, command(live, kind))
+    assert (response.status_code, response.json()) == (422, PAUSE_DENIED)
+    with client(server).websocket_connect(WS) as ws:
+        ws_result(ws, "scan_snapshot")
+        ws.send_json({"action": "execution_command", "scan_id": "scan", "command": command(live, kind)})
+        result = ws_result(ws)
+    assert (result["status_code"], result["data"]) == (422, PAUSE_DENIED)
+    unchanged(live, before)
+    assert not live.fence_active()
+    body = command(live, kind)
+    live.close()
+    server.phase_owner = None
+    assert post(server, body).json() == PAUSE_DENIED
+    assert cp.checkpoint_path(live.scan_dir).read_bytes() == before
+
+
+# ---- 確認待ちの間の stop / pause ----
+
+def confirmation(live):
+    live.advance_phase(pc.Phase.DISCOVER)
+    return live.open_boundary_confirmation(pc.Phase.EXPLORE)
+
+
+def test_pause_is_refused_while_a_confirmation_is_waiting(server, live):
+    conf = confirmation(live)
+    before = cp.checkpoint_path(live.scan_dir).read_bytes()
+    assert apply(live, command(live, "pause")).reason_code == "invalid_transition"
+    unchanged(live, before)
+    assert post(server, command(live, "confirm_boundary", "ok", phase_visit_id=conf.phase_visit_id,
+                                confirmation_id=conf.confirmation_id)).status_code == 200
+
+
+def test_stop_supersedes_the_confirmation_and_wakes_the_driver(server, live):
+    conf = confirmation(live)
+    with ThreadPoolExecutor(1) as pool:
+        waiter = pool.submit(asyncio.run, live.wait_for_confirmation(conf.confirmation_id, timeout=4))
+        time.sleep(0.1)
+        assert post(server, command(live, "stop_at_safe_boundary")).status_code == 200
+        assert waiter.result(2)[0] == pc.ConfirmationDecision.SUPERSEDED
+    assert live.execution_state.pending_confirmation.decision == pc.ConfirmationDecision.SUPERSEDED
+    # 期限の失効は受理済みの stop を上書きしない
+    assert isinstance(live.expire_pending_confirmation(force_timeout=True), pc.Rejection)
+    assert live.execution_state.status == pc.Status.STOPPING
+    assert live.execution_state.reason_code == "stop_at_safe_boundary"
+
+
+def test_approval_just_before_the_deadline_is_approval_for_the_driver(server, live):
+    conf = confirmation(live)
+
+    def slow(stage):
+        if stage == "before_snapshot" and threading.current_thread() is not threading.main_thread():
+            time.sleep(0.6)
+
+    async def run():
+        waiter = asyncio.create_task(live.wait_for_confirmation(conf.confirmation_id, timeout=0.6))
+        await asyncio.sleep(0.3)
+        live.fault_hook = slow
+        response = await asyncio.to_thread(post, server, command(
+            live, "confirm_boundary", phase_visit_id=conf.phase_visit_id,
+            confirmation_id=conf.confirmation_id))
+        assert response.status_code == 200, response.text
+        return await waiter
+
+    assert asyncio.run(run())[0] == pc.ConfirmationDecision.APPROVED
+
+
+# ---- driver の区切りと command の同時到着 ----
+
+def race(live, body, drive):
+    """command の保存を遅らせて driver を重ねる。固まったら時間の上限で落ちる。"""
+    saving, out = threading.Event(), {}
+
+    def slow(stage):
+        if stage == "before_snapshot" and threading.current_thread().name == "operator":
+            saving.set()
+            time.sleep(0.15)
+
+    live.fault_hook = slow
+    operator = threading.Thread(name="operator", daemon=True,
+                                target=lambda: out.update(command=apply(live, body)))
+    driver = threading.Thread(daemon=True, target=lambda: out.update(driver=drive()))
+    operator.start()
+    assert saving.wait(5)
+    driver.start()
+    for thread in (operator, driver):
+        thread.join(10)
+        assert not thread.is_alive(), "stuck"
+    assert out["command"].state.value in ("requested", "applied"), out
+    return out["driver"]
+
+
+def test_command_overlapping_advance_phase_keeps_admission_open(live):
+    race(live, plan(live), lambda: live.advance_phase(pc.Phase.DISCOVER))
+    # 受理した区切り計画どおり確認待ちになる（stale_revision で閉じ切らない）
+    assert live.execution_state.status == pc.Status.WAITING_FOR_HUMAN
+    assert live.execution_state.pending_confirmation.decision == pc.ConfirmationDecision.PENDING
+
+
+@pytest.mark.parametrize("kind", ["cancel", "stop_at_safe_boundary", "pause"])
+def test_command_overlapping_finish_still_reaches_a_terminal_state(live, kind):
+    race(live, command(live, kind), lambda: live.finish_execution("done"))
+    assert live.execution_state.status in pc.TERMINAL_STATUSES
+    assert live.execution_state.receipts["control"].state == pc.ReceiptState.APPLIED
+
+
+def test_command_overlapping_boundary_confirmation_still_opens_it(live):
+    live.advance_phase(pc.Phase.DISCOVER)
+    opened = race(live, plan(live), lambda: live.open_boundary_confirmation(pc.Phase.EXPLORE))
+    assert isinstance(opened, pc.ConfirmationRecord), opened
+
+
+def test_command_overlapping_plan_confirmation_still_opens_it(live):
+    live.advance_phase(pc.Phase.DISCOVER)
+    live.advance_phase(pc.Phase.EXPLORE)
+    opened = race(live, plan(live), live.open_plan_confirmation)
+    assert isinstance(opened, pc.ConfirmationRecord), opened
+
+
+def test_approval_overlapping_expiry_wins_without_breaking_the_run(live):
+    conf = confirmation(live)
+    body = command(live, "confirm_boundary", phase_visit_id=conf.phase_visit_id,
+                   confirmation_id=conf.confirmation_id)
+    expired = race(live, body, lambda: live.expire_pending_confirmation(force_timeout=True))
+    assert expired.reason_code == "invalid_transition", expired
+    assert live.execution_state.phase == pc.Phase.EXPLORE and not live.fence_active()
+
+
+# ---- 不正な文字列 ----
+
+@pytest.mark.parametrize("field", ["command_id", "phase_visit_id", "confirmation_id"])
+def test_unencodable_ids_are_bad_input_not_a_storage_failure(server, live, field):
+    conf = confirmation(live)
+    body = command(live, "confirm_boundary", phase_visit_id=conf.phase_visit_id,
+                   confirmation_id=conf.confirmation_id)
+    body[field] = "\ud800"
+    response = client(server).post(URL, content=json.dumps(body),
+                                   headers={"Content-Type": "application/json"})
+    assert response.status_code == 400, response.text
+    assert post(server, command(live, cid="after")).status_code == 200
+
+
+# ---- receipt の件数上限 ----
+
+def test_operator_receipt_capacity(server, live, monkeypatch):
+    assert (pc.MAX_OPERATOR_RECEIPTS, pc.RESERVED_STOP_RECEIPTS) == (256, 16)
+    monkeypatch.setattr(pc, "MAX_OPERATOR_RECEIPTS", 3)  # start を含めて 3 件
+    monkeypatch.setattr(pc, "RESERVED_STOP_RECEIPTS", 1)
+    live.advance_phase(pc.Phase.DISCOVER)  # driver の command は数えない
+    first = plan(live, "a")
+    assert post(server, first).status_code == 200
+    assert post(server, plan(live, "b")).status_code == 200
+    full = post(server, plan(live, "c"))
+    assert (full.status_code, full.json()) == (409, {"reason_code": "command_capacity_exhausted"})
+    assert post(server, first).status_code == 200  # 同じ ID の照合は上限より先
+    opened = live.open_boundary_confirmation(pc.Phase.EXPLORE)  # driver は断らない
+    assert isinstance(opened, pc.ConfirmationRecord), opened
+    assert post(server, command(live, "stop_at_safe_boundary", "stop")).status_code == 200  # 別枠
+    count = len(live.execution_state.receipts)
+    again = post(server, command(live, "stop_at_safe_boundary", "stop-again"))
+    assert (again.status_code, again.json()["reason_code"]) == (409, "invalid_transition")
+    assert len(live.execution_state.receipts) == count
+    # 別枠が尽きても、まだ効いていない cancel は通る。効いた後は増やさない。
+    assert post(server, command(live, "cancel", "cancel")).status_code == 200
+    for kind in ("cancel", "stop_at_safe_boundary"):
+        response = post(server, command(live, kind, "more-" + kind))
+        assert (response.status_code, response.json()["reason_code"]) == (409, "invalid_transition")
+
+
+@pytest.mark.parametrize("prefix", ["drive-", "record-", "expire-", "confirm-open-",
+                                    "confirm-plan-", "plan-confirm-open-"])
+def test_driver_command_ids_are_reserved(server, live, prefix):
+    before = cp.checkpoint_path(live.scan_dir).read_bytes()
+    assert post(server, command(live, cid=prefix + "x")).status_code == 400
+    unchanged(live, before)
+
+
+def test_read_lists_only_operator_receipts(server, live):
+    live.advance_phase(pc.Phase.DISCOVER)
+    post(server, plan(live, "mine"))
+    listed = client(server).get("/api/v1/scans/scan/execution").json()["receipts"]
+    assert {r["command_id"] for r in listed} == {"start-test", "mine"}
+
+
+# ---- 旧画面とキー入力の操作 ----
+
+def intervene(server, cmd):
+    return server._handle_client_message(json.dumps({"action": "intervention", "command": cmd}))
+
+
+@pytest.mark.parametrize("cmd", ["pause", "p", "resume", "skip_field", "skip_page"])
+def test_legacy_controls_need_typed_commands_on_controlled_runs(server, live, cmd):
+    assert "typed_command_required" in (intervene(server, cmd) or "")
+    reply = server._handle_client_message('{"action":"manual_payload","url":"u","field":"f","payload":"p"}')
+    assert "typed_command_required" in (reply or "")
+    assert server.command_queue.empty() and server.manual_payload_queue.empty()
+
+
+def test_legacy_controls_are_unchanged_without_authority(server):
+    assert intervene(server, "pause") is None and server.command_queue.get_nowait() == "pause"
+    assert server._handle_client_message('{"action":"manual_payload"}') is None
+    assert server.manual_payload_queue.qsize() == 1
+
+
+def test_program_pause_can_still_be_released_on_a_controlled_run(server, live):
+    from wscan.intervention import ScanController
+
+    async def run():
+        ctrl = ScanController()
+        ctrl._loop, ctrl._active = asyncio.get_running_loop(), True
+        live.attach_controller(ctrl)
+        ctrl.request_pause()  # LLM の候補切れなど。解除する型付きの操作は無い
+        assert intervene(server, "resume") is None and server.command_queue.get_nowait() == "resume"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_abort_cancels_the_owner_and_wakes_a_waiting_confirmation(server, live, broken):
+    conf = confirmation(live)
+    if broken:
+        def fault(stage):
+            if stage == "before_snapshot":
+                raise OSError("disk")
+        live.fault_hook = fault
+    with ThreadPoolExecutor(1) as pool:
+        waiter = pool.submit(asyncio.run, live.wait_for_confirmation(conf.confirmation_id, timeout=4))
+        time.sleep(0.1)
+        server.request_abort()
+        assert waiter.result(2)[0] != pc.ConfirmationDecision.APPROVED
+    assert server.scan_abort_event.is_set() and server.command_queue.get_nowait() == "abort"
+    assert live.fence_active()
+    if not broken:
+        assert live.execution_state.control_intent.kind == pc.ControlCommandKind.CANCEL
+
+
+def test_keyboard_controls_follow_the_same_rule(live):
+    from wscan.intervention import ScanController
+
+    async def run():
+        ctrl = ScanController()
+        ctrl._loop, ctrl._active = asyncio.get_running_loop(), True
+        live.attach_controller(ctrl)
+        for key in ("p", "s", "n"):
+            await ctrl._handle_command(key)
+        assert not (ctrl.paused() or ctrl._skip_field or ctrl._skip_page)
+        await ctrl._handle_command("q")
+        assert ctrl.abort_requested()
+        assert live.execution_state.control_intent.kind == pc.ControlCommandKind.CANCEL
+
+    asyncio.run(run())
+
+
+# ---- 壊れた保存と、足りなかった分岐 ----
+
+@pytest.mark.parametrize("target", ["head", "checkpoint"])
+def test_deeply_nested_storage_is_not_a_server_error(server, live, tmp_path, target):
+    body = command(live)
+    live.close()
+    server.phase_owner = None
+    path = (runtime._lineage_head_path(tmp_path, live.lineage_id) if target == "head"
+            else cp.checkpoint_path(live.scan_dir))
+    path.write_bytes(b"[" * 200000)
+    http = TestClient(server.app, base_url=BASE, headers=AUTH, raise_server_exceptions=False)
+    assert http.post(URL, json=body).status_code == 404
+    assert http.get("/api/v1/scans/scan/execution").status_code == 200
+
+
+def test_missing_depth_bounds_is_a_state_conflict(server, live, monkeypatch):
+    monkeypatch.setattr(live, "apply_operator_command",
+                        lambda *a, **k: (pc.Rejection("invalid_spec", "x"), live.execution_state))
+    response = post(server, command(live))
+    assert (response.status_code, response.json()) == (409, {"reason_code": "depth_bounds_required"})
+
+
+def test_read_after_storage_failure_shows_the_closed_admission(server, live):
+    def fault(stage):
+        if stage == "before_snapshot":
+            raise OSError("disk")
+    live.fault_hook = fault
+    assert post(server, command(live)).status_code == 503
+    projection = client(server).get("/api/v1/scans/scan/execution").json()["phase_execution"]
+    assert projection["admission_closed"] and projection["reason_code"] == "persistence_failed"
