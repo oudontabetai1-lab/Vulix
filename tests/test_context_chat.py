@@ -1072,3 +1072,88 @@ def test_app_html_integrates_context_chat_panel_with_a11y_attributes():
     assert 'src="/ui/context-chat-module.js"' in html
     # 既存ランドマーク規約（aside はサイドバーの 1 つのみ）を維持
     assert html.count("<aside") == 1
+
+
+def test_advisor_catalog_and_context_redact_broken_urls_across_all_kinds():
+    """Advisor カタログ・解決済みコンテキスト・LLM プロンプトの全種別で壊れた URL の userinfo を残さない。"""
+    from wscan.context_chat import (
+        build_context_chat_prompt,
+        list_attachable_catalog,
+        make_scope,
+        resolve_context,
+    )
+    from wscan.crawl_graph import generate_node_id
+
+    url_p1 = "http://a.test //u:MARKER_P1&x=1@x.test"
+    url_p2 = "http://b.test //u:MARKER_P2&x=1@y.test"
+    url_t = "ws:///u:MARKER_TRAF&x=1@h.test"
+    url_f = "ftp:///u:MARKER_FIND x@h.test"
+    url_al = "wss:////u:MARKER_ALRT;x=1@h.test"
+    url_cp = "http:////u:MARKER_CP&x=1@x.test"
+    url_link = "ftp:///u:MARKER_DOMLINK x@h.test"
+    url_ok = "http://example.test/safe"
+
+    scan_data = {
+        "scan_id": "scan_adv_broken",
+        "context": {"assessment_id": "assess_adv", "scan_id": "scan_adv_broken", "project_id": "default"},
+        "status": "done",
+        "target_url": url_cp,
+        "page_graph": {
+            url_p1: {"depth": 0, "status": "done"},
+            url_p2: {"depth": 1, "parent": url_p1, "status": "done"},
+            url_ok: {"depth": 1, "parent": url_p1, "status": "done"},
+        },
+        "pages": [
+            {"url": url_p1, "dom_preview": f'<html><body><a href="{url_link}">go</a></body></html>'},
+            {"url": url_p2, "dom_preview": "<html><title>Page Two</title></html>"},
+        ],
+        "traffic_entries": [
+            {"id": "t_broken", "method": "GET", "url": url_t, "status": 200},
+        ],
+        "findings": [
+            {"id": "f_broken", "url": url_f, "check_type": "xss", "severity": "high", "field_name": "q"},
+        ],
+        "alerts": [
+            {"alert_id": "a_broken", "rule_id": "r1", "severity": "low", "url": url_al},
+        ],
+        "checkpoint": {
+            "target_url": url_cp,
+            "checks": ["xss"],
+            "completed_units": [],
+            "findings": [],
+            "reached_urls": [url_p1],
+        },
+    }
+    scope = make_scope("assess_adv", "scan_adv_broken")
+    catalog = list_attachable_catalog(scope, scan_data)
+    assert catalog["allowed"] is True
+    cat_json = json.dumps(catalog, ensure_ascii=False)
+    for marker in ("MARKER_P1", "MARKER_P2", "MARKER_TRAF", "MARKER_FIND", "MARKER_ALRT", "MARKER_CP", "MARKER_DOMLINK"):
+        assert marker not in cat_json
+
+    # 壊れた URL の 2 ページは別々の項目として残り、重複の raw page も作られない
+    id_p1 = generate_node_id("page", url_p1)
+    id_p2 = generate_node_id("page", url_p2)
+    id_ok = generate_node_id("page", url_ok)
+    page_ids = [p["item_id"] for p in catalog["pages"]]
+    assert sorted(page_ids) == sorted([id_p1, id_p2, id_ok])
+    p1_item = next(p for p in catalog["pages"] if p["item_id"] == id_p1)
+    assert p1_item["url"] == "[redacted-url]"
+    assert f"node={id_p1}" in p1_item["ui_link"]
+    assert "%5Bredacted-url%5D" not in p1_item["ui_link"]
+
+    selected = [
+        {"kind": "page", "item_id": id_p1},
+        {"kind": "page", "item_id": id_p2},
+        {"kind": "traffic", "item_id": "t_broken"},
+        {"kind": "finding", "item_id": "f_broken"},
+        {"kind": "alert", "item_id": "a_broken"},
+        {"kind": "checkpoint", "item_id": "scan_adv_broken"},
+        {"kind": "report", "item_id": "scan_adv_broken"},
+    ]
+    resolved = resolve_context(scope, selected, scan_data)
+    assert all(not item.missing for item in resolved.items)
+    prompt, _ = build_context_chat_prompt("状況を要約して", resolved)
+    combined = json.dumps(resolved.to_dict(), ensure_ascii=False) + "\n" + prompt
+    for marker in ("MARKER_P1", "MARKER_P2", "MARKER_TRAF", "MARKER_FIND", "MARKER_ALRT", "MARKER_CP", "MARKER_DOMLINK"):
+        assert marker not in combined

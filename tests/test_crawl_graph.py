@@ -362,6 +362,95 @@ class CrawlGraphApiTests(unittest.TestCase):
         for node in data["nodes"]:
             self.assertFalse(node.get("findings_available", True))
 
+    def test_broken_urls_redacted_while_preserving_distinct_nodes_edges_and_findings(self):
+        """壊れた URL の userinfo を隠し、別々の node ID・辺・Finding 紐付けを保つ。"""
+        import json
+
+        url_a = "http://a.test //u:MARKER_A&x=1@x.test"
+        url_b = "http://b.test //u:MARKER_B&x=1@y.test"
+        url_ftp = "ftp:///u:MARKER_FTP x@h.test"
+        url_emb = "http://h.test/r?next=http://u:MARKER_EMB@evil.test/"
+        url_ok = "http://example.test/ok?q=1"
+        data = {
+            "scan_id": "scan_broken_graph",
+            "status": "done",
+            "target_url": url_a,
+            "page_graph": {
+                url_a: {"depth": 0, "forms": 0, "params": 0, "via": {"href": url_ftp}},
+                url_b: {"depth": 1, "parent": url_a, "forms": 0, "params": 0},
+                url_ok: {"depth": 1, "parent": url_a, "forms": 0, "params": 0},
+            },
+            "pages": [
+                {
+                    "url": url_a,
+                    "depth": 0,
+                    "forms": 1,
+                    "params": 0,
+                    "form_details": [
+                        {"action": url_ftp, "method": "post", "fields": [{"name": "q", "type": "text"}]}
+                    ],
+                }
+            ],
+            "visited_urls": [url_emb],
+            "nodes": [{"kind": "custom_kind", "url": url_ftp, "label": url_ftp}],
+            "findings": [
+                {"id": "f_a", "url": url_a, "field_name": "q", "check_type": "xss", "severity": "high"},
+                {"id": "f_b", "url": url_b, "field_name": "p", "check_type": "sqli", "severity": "medium"},
+            ],
+        }
+        proj = project_crawl_graph(data)
+        dumped = json.dumps(proj, ensure_ascii=False)
+        for marker in ("MARKER_A", "MARKER_B", "MARKER_FTP", "MARKER_EMB"):
+            self.assertNotIn(marker, dumped)
+
+        self.assertEqual(proj["target_url"], "[redacted-url]")
+        id_a = generate_node_id("page", url_a)
+        id_b = generate_node_id("page", url_b)
+        id_ok = generate_node_id("page", url_ok)
+        self.assertNotEqual(id_a, id_b)
+
+        by_id = {n["id"]: n for n in proj["nodes"]}
+        self.assertIn(id_a, by_id)
+        self.assertIn(id_b, by_id)
+        self.assertEqual(by_id[id_a]["url"], "[redacted-url]")
+        self.assertEqual(by_id[id_a]["label"], "[redacted-url]")
+        self.assertEqual(by_id[id_b]["url"], "[redacted-url]")
+        self.assertEqual(by_id[id_b]["label"], "[redacted-url]")
+        self.assertEqual(by_id[id_ok]["url"], url_ok)
+
+        # 辺と Finding の対応付けが別々のまま保たれる
+        edges = {(e["source"], e["target"], e["kind"]) for e in proj["edges"]}
+        self.assertIn((id_a, id_b, "navigates_to"), edges)
+        self.assertIn((id_a, id_ok, "navigates_to"), edges)
+        self.assertEqual([f["id"] for f in by_id[id_a]["findings"]], ["f_a"])
+        self.assertEqual([f["id"] for f in by_id[id_b]["findings"]], ["f_b"])
+        self.assertEqual(by_id[id_a]["findings"][0]["url"], "[redacted-url]")
+        self.assertEqual(by_id[id_b]["findings"][0]["url"], "[redacted-url]")
+
+        # 埋め込み userinfo は <redacted>@ になり、整った URL はそのまま
+        id_emb = generate_node_id("page", url_emb)
+        self.assertEqual(by_id[id_emb]["url"], "http://h.test/r?next=http://<redacted>@evil.test/")
+
+    def test_report_page_flow_html_redacts_broken_and_userinfo_urls(self):
+        """HTML レポートの保存される page_graph が壊れた URL や userinfo を出さない。"""
+        from wscan.report import ReportGenerator
+
+        url_a = "http://a.test //u:MARKER_RPT_A&x=1@x.test"
+        url_ftp = "ftp:///u:MARKER_RPT_FTP x@h.test"
+        url_ok = "http://example.test/ok"
+        html = ReportGenerator(self.tmp)._build_page_flow_html(
+            {
+                url_a: {"parent": "", "depth": 0, "forms": 0, "inputs": 0, "params": 0},
+                url_ftp: {"parent": url_a, "depth": 1, "forms": 0, "inputs": 0, "params": 0},
+                url_ok: {"parent": "", "depth": 0, "forms": 0, "inputs": 0, "params": 0},
+            },
+            {url_a: 1},
+        )
+        self.assertNotIn("MARKER_RPT_A", html)
+        self.assertNotIn("MARKER_RPT_FTP", html)
+        self.assertIn("[redacted-url]", html)
+        self.assertIn(url_ok, html)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -71,7 +71,7 @@
   // userinfo らしい形が残るか、先頭の authority を安全に解釈できないか（サーバー側と同じ規則）。
   function mayKeepUserinfo(original, redacted) {
     if (!original.includes('@')) return false;
-    const leadRe = /^(?:https?:[/\\]*|[/\\]{2,}|[a-z][a-z0-9+.\-]*:\/\/(?![/\\]))([^/\\?#]*)/i;
+    const leadRe = /^(?:(?:https?|ftp|wss?):[/\\]*|[/\\]{2,}|[a-z][a-z0-9+.\-]*:\/\/(?![/\\]))([^/\\?#]*)/i;
     let lead = leadRe.exec(redacted.trim());
     if (lead) {
       const userinfo = lead[1].slice(0, Math.max(lead[1].lastIndexOf('@'), 0));
@@ -341,9 +341,12 @@
 
     if (typeof optionsOrUrl === 'string') {
       const u = redactLinkUrl(optionsOrUrl);
-      if (u) params.set('url', u);
+      if (u && u !== '[redacted-url]') params.set('url', u);
     } else if (optionsOrUrl && typeof optionsOrUrl === 'object') {
-      if (optionsOrUrl.url) params.set('url', redactLinkUrl(optionsOrUrl.url));
+      if (optionsOrUrl.url) {
+        const u = redactLinkUrl(optionsOrUrl.url);
+        if (u && u !== '[redacted-url]') params.set('url', u);
+      }
       if (optionsOrUrl.findingId) params.set('finding', String(optionsOrUrl.findingId).trim());
       if (optionsOrUrl.search) params.set('search', String(optionsOrUrl.search).trim());
       if (optionsOrUrl.severity && optionsOrUrl.severity !== 'all') params.set('severity', String(optionsOrUrl.severity).trim());
@@ -369,7 +372,10 @@
     let hash = '#/traffic';
     const params = new URLSearchParams();
     if (scanId) params.set('scan', String(scanId).trim());
-    if (url) params.set('url', redactLinkUrl(url));
+    if (url) {
+      const u = redactLinkUrl(url);
+      if (u && u !== '[redacted-url]') params.set('url', u);
+    }
     if (method) params.set('method', String(method).trim().toUpperCase());
     const qs = params.toString();
     if (qs) hash += '?' + qs;
@@ -426,7 +432,7 @@
    */
   function resolveCrawlNodeActions(node, options = {}) {
     const scanId = options.scanId || null;
-    const url = node && node.url ? String(node.url).trim() : '';
+    const url = redactLinkUrl(node && node.url ? String(node.url) : '');
     const hasValidHttpUrl = Boolean(url && /^https?:\/\//i.test(url));
 
     const manifest = options.manifest || null;
@@ -467,8 +473,8 @@
     const node = rawNode && typeof rawNode === 'object' ? rawNode : {};
     const id = String(node.id || 'unknown');
     const kind = String(node.kind || 'unknown').toLowerCase();
-    const url = String(node.url || '');
-    const label = String(node.label || node.url || id);
+    const url = redactLinkUrl(node.url || '');
+    const label = redactLinkUrl(node.label || node.url || id) || id;
     const parentId = node.parent_id ? String(node.parent_id) : null;
 
     const actions = Array.isArray(node.actions) ? node.actions.filter((a) => a && typeof a === 'object') : [];
@@ -1326,7 +1332,7 @@
         urlRow.appendChild(urlLabel);
         const urlCode = doc.createElement('code');
         urlCode.className = 'crawl-url-code';
-        urlCode.textContent = notInGraphTarget.url || notInGraphTarget.nodeId || '(unknown)';
+        urlCode.textContent = (notInGraphTarget.url ? redactLinkUrl(notInGraphTarget.url) : '') || notInGraphTarget.nodeId || '(unknown)';
         urlRow.appendChild(urlCode);
         notFoundCard.appendChild(urlRow);
 
@@ -1447,7 +1453,7 @@
           item.appendChild(method);
 
           const actUrl = doc.createElement('span');
-          actUrl.textContent = ` ${act.action || ''} `;
+          actUrl.textContent = ` ${redactLinkUrl(act.action || '')} `;
           item.appendChild(actUrl);
 
           const replayBtn = doc.createElement('button');
@@ -1661,10 +1667,11 @@
 
       // Update URL hash state via history.replaceState (so back/forward & reload restore state)
       if (typeof window !== 'undefined' && window.location && window.history && window.history.replaceState) {
+        const safeNodeUrl = redactLinkUrl(node.url || '');
         const nextHash = buildCrawlHash({
           scanId: initialScanId,
           nodeId: node.id,
-          url: node.url,
+          url: safeNodeUrl && safeNodeUrl !== '[redacted-url]' ? safeNodeUrl : undefined,
           mode: currentMode !== 'graph' ? currentMode : undefined,
           kind: currentKindFilter !== 'all' ? currentKindFilter : undefined,
           search: searchQuery || undefined,
@@ -1722,11 +1729,12 @@
 
       // Render nodes
       layout.nodes.forEach((n) => {
+        const displayLabel = redactLinkUrl(String(n.original?.metadata?.state_key || n.label || n.url || n.id)) || String(n.id);
         const g = createSvgElement('g', {
           transform: `translate(${n.x},${n.y})`,
           class: `crawl-svg-node ${selectedNodeId === n.id ? 'selected' : ''}`,
           'data-id': n.id,
-          'tabindex': '0', 'role': 'button', 'aria-label': String(n.label || n.id),
+          'tabindex': '0', 'role': 'button', 'aria-label': redactLinkUrl(String(n.label || n.id)) || String(n.id),
         }, doc);
 
         const kindClass = KIND_CLASSES[n.kind] || KIND_CLASSES.unknown;
@@ -1755,8 +1763,7 @@
           y: String(n.height / 2 - 3),
           class: 'crawl-svg-title',
         }, doc);
-        const rawLabel = String(n.original?.metadata?.state_key || n.label || n.url || n.id);
-        textTitle.textContent = rawLabel.length > 18 ? rawLabel.slice(0, 17) + '…' : rawLabel;
+        textTitle.textContent = displayLabel.length > 18 ? displayLabel.slice(0, 17) + '…' : displayLabel;
         g.appendChild(textTitle);
 
         // Subtitle: inputs / findings
@@ -1848,7 +1855,8 @@
         row.setAttribute('tabindex', '-1');
         row.setAttribute('role', 'treeitem');
         row.setAttribute('aria-selected', selectedNodeId === n.id ? 'true' : 'false');
-        row.setAttribute('aria-label', String(n.label || n.url || n.id));
+        const safeTreeLabel = redactLinkUrl(String(n.label || n.url || n.id)) || String(n.id);
+        row.setAttribute('aria-label', safeTreeLabel);
 
         const dot = doc.createElement('span');
         dot.className = `crawl-tree-dot ${KIND_CLASSES[n.kind] || KIND_CLASSES.unknown}`;
@@ -1856,7 +1864,7 @@
 
         const label = doc.createElement('span');
         label.className = 'crawl-tree-label';
-        label.textContent = String(n.label || n.url || n.id);
+        label.textContent = safeTreeLabel;
         row.appendChild(label);
 
         const fc = Array.isArray(n.findings) ? n.findings.length : 0;
@@ -2002,7 +2010,9 @@
         tr.setAttribute('data-node-id', String(n.id));
         tr.setAttribute('tabindex', '-1');
         tr.setAttribute('role', 'button');
-        tr.setAttribute('aria-label', `${n.label || n.url || n.id} の詳細`);
+        const safeListLabel = redactLinkUrl(String(n.label || n.url || n.id)) || String(n.id);
+        const safeListUrl = redactLinkUrl(String(n.url || ''));
+        tr.setAttribute('aria-label', `${safeListLabel} の詳細`);
 
         // Kind
         const tdKind = doc.createElement('td');
@@ -2014,13 +2024,13 @@
 
         // Label
         const tdLabel = doc.createElement('td');
-        tdLabel.textContent = String(n.label || n.url || n.id);
+        tdLabel.textContent = safeListLabel;
         tr.appendChild(tdLabel);
 
         // URL
         const tdUrl = doc.createElement('td');
         const code = doc.createElement('code');
-        code.textContent = String(n.url || '');
+        code.textContent = safeListUrl;
         tdUrl.appendChild(code);
         tr.appendChild(tdUrl);
 
@@ -2189,7 +2199,8 @@
             selectedNodeId = lookup.node.id;
             openDetail(lookup.node);
           } else {
-            showBanner('empty', `指定されたURL/ノードはクロールグラフに存在しません (not in crawl graph): ${targetUrl || targetNodeId}`);
+            const safeMissing = (targetUrl ? redactLinkUrl(targetUrl) : '') || targetNodeId;
+            showBanner('empty', `指定されたURL/ノードはクロールグラフに存在しません (not in crawl graph): ${safeMissing}`);
             openDetail(null, { url: targetUrl, nodeId: targetNodeId });
           }
         }
@@ -2219,7 +2230,7 @@
             if (!s || !s.id) return;
             const opt = doc.createElement('option');
             opt.value = s.id;
-            opt.textContent = `${s.id} (${s.target || 'target'})`;
+            opt.textContent = `${s.id} (${s.target ? redactLinkUrl(s.target) : 'target'})`;
             if (s.id === initialScanId) opt.selected = true;
             scanSelect.appendChild(opt);
           });

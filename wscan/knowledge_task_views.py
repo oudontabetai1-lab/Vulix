@@ -622,7 +622,7 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
                 evidence_refs=[_make_evidence_ref("crawl", nid, scan_id, url=nurl, ref_version=crawl_ref_ver, label=nlabel)],
                 metadata=nmeta,
             )
-            if nurl:
+            if nurl and nurl != "[redacted-url]":
                 page_by_norm_url[normalize_url_for_key(nurl)] = nid
                 if traffic_match_url(nurl) != "[redacted-url]":  # 壊れた URL 同士は対応付けない
                     page_by_norm_url[normalize_url_for_key(traffic_match_url(nurl))] = nid
@@ -977,7 +977,7 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
                                    link_id=finding_refs[idx] if scan_data.get("findings_openable", True) else "")
             ]
             if f_url:
-                ev_refs.append(_make_evidence_ref("traffic", fid, scan_id, url=f_url, ref_version=f_ver, label=f"Traffic {redact_url(f_url)}"))
+                ev_refs.append(_make_evidence_ref("traffic", fid, scan_id, url=f_url, ref_version=f_ver, label=f"Traffic {_redact_link_url(f_url)}"))
             for att_id in (f.get("attempt_ids") or f.get("evidence_refs") or []):
                 if isinstance(att_id, str) and att_id.strip():
                     ev_refs.append(_make_evidence_ref("evidence", att_id.strip(), scan_id, url=f_url, ref_version=f_ver))
@@ -986,7 +986,7 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
             _new_entity(
                 eid=fid,
                 kind="finding",
-                label=f"{f_check or 'finding'}: {redact_text(f_field) or redact_url(f_url)}",
+                label=f"{f_check or 'finding'}: {redact_text(f_field) or _redact_link_url(f_url)}",
                 url=f_url,
                 provenance=prov,
                 inspection_status=insp,
@@ -1030,7 +1030,7 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
         _new_entity(
             eid=hid,
             kind="finding",
-            label=f"Hypothesis {h_check}: {redact_url(h_url)}",
+            label=f"Hypothesis {h_check}: {_redact_link_url(h_url)}",
             url=h_url,
             provenance="inferred",
             inspection_status=normalize_inspection_status(h_status),

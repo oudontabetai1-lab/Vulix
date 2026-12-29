@@ -268,5 +268,25 @@
     "id": "http_extra_slashes_embedded",
     "input": "/p?n=a:http:////u:MARKER@x.test",
     "expected": "[redacted-url]"
+  },
+  {
+    "id": "ftp_extra_slash_space_userinfo",
+    "input": "ftp:///u:MARKER x@h.test",
+    "expected": "[redacted-url]"
+  },
+  {
+    "id": "ws_extra_slash_amp_userinfo",
+    "input": "ws:///u:MARKER&x=1@h.test",
+    "expected": "[redacted-url]"
+  },
+  {
+    "id": "wss_extra_slashes_semi_userinfo",
+    "input": "wss:////u:MARKER;x=1@h.test",
+    "expected": "[redacted-url]"
+  },
+  {
+    "id": "ftp_no_slash_userinfo",
+    "input": "ftp:u:MARKER@h.test",
+    "expected": "[redacted-url]"
   }
 ]

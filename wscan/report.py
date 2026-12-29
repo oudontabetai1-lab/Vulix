@@ -1272,6 +1272,17 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
             return ""
 
         import json as _json
+        from .request_logger import redact_url as _redact_url
+        from .traffic_reader import _redact_authority_userinfo, _redact_link_url_params
+
+        def _safe_graph_url(raw: str) -> str:
+            if not raw:
+                return ""
+            safe = _redact_url(raw)
+            if _redact_link_url_params(safe) == "[redacted-url]":
+                return "[redacted-url]"
+            return _redact_authority_userinfo(safe)
+
         t = self._t
         url_finding_counts = url_finding_counts or {}
 
@@ -1279,8 +1290,8 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
         for url, info in page_graph.items():
             findings = int(url_finding_counts.get(url, 0))
             nodes.append({
-                "url": url,
-                "parent": info.get("parent") or "",
+                "url": _safe_graph_url(url),
+                "parent": _safe_graph_url(info.get("parent") or ""),
                 "depth": int(info.get("depth", 0) or 0),
                 "forms": int(info.get("forms", 0) or 0),
                 "inputs": int(info.get("inputs", 0) or 0),
@@ -1307,10 +1318,17 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
             col = "#f85149" if n > 0 else "#8b949e"
             indent = "&nbsp;" * 3 * int(info.get("depth", 0) or 0)
             tail = f' <span style="color:#f85149">({n} findings)</span>' if n > 0 else ""
+            safe_url = _safe_graph_url(url)
+            if safe_url == "[redacted-url]":
+                label_html = self._escape(safe_url)
+            else:
+                label_html = (
+                    f'<a href="{self._escape(safe_url)}" target="_blank" style="color:inherit">'
+                    f'{self._escape(safe_url)}</a>'
+                )
             return (
                 f'<li style="padding:2px 0;font-family:monospace;font-size:.78rem;color:{col}">'
-                f'{indent}↳ <a href="{self._escape(url)}" target="_blank" style="color:inherit">'
-                f'{self._escape(url)}</a>{tail}</li>'
+                f'{indent}↳ {label_html}{tail}</li>'
             )
         fallback_items = "".join(_fb_row(u, info) for u, info in page_graph.items())
 

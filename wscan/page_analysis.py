@@ -57,8 +57,9 @@ def _safe_ref(value: Any) -> str:
 
 def _safe_url(value: Any) -> str:
     from wscan.llm_privacy import sanitize_for_llm
+    from wscan.traffic_reader import _redact_link_url_params
 
-    safe = sanitize_for_llm(redact_url(str(value or "")))
+    safe = sanitize_for_llm(_redact_link_url_params(redact_url(str(value or ""))))
     return safe.sanitized_text[:2048]
 
 

@@ -1412,6 +1412,32 @@ def test_server_redacts_userinfo_after_long_s_scheme():
     assert traffic_match_url("/proxy/http\u017f://u:MARKER;x=1@") == "/proxy/http\u017f://<redacted>@"
 
 
+def test_ws_backslash_space_userinfo_redacted_in_server_and_three_ui_modules():
+    """ws://\\u x:MARKER@h.test の逆スラッシュ＋空白 userinfo をサーバーと画面 3 実装のすべてで隠す。"""
+    import subprocess
+    from wscan.traffic_reader import _redact_link_url_params, traffic_match_url
+
+    raw = r"ws://\u x:MARKER@h.test"
+    assert _redact_link_url_params(raw) == "[redacted-url]"
+    assert "MARKER" not in traffic_match_url(raw)
+    script = r"""
+const F = require('./templates/ui/findings-module.js');
+const C = require('./templates/ui/crawl-module.js');
+const T = require('./templates/ui/traffic-module.js');
+const raw = process.argv[1];
+console.log(JSON.stringify([
+  F.buildFindingHash('s', 'f', { url: raw }),
+  C.redactLinkUrl(raw),
+  T.buildFindingsLink('s', raw),
+]));
+"""
+    proc = subprocess.run(["node", "-e", script, raw], cwd=str(ROOT), capture_output=True, text=True, check=True)
+    out = json.loads(proc.stdout)
+    assert out[1] == "[redacted-url]"
+    assert out[2] == "#/findings?scan=s"
+    assert all("MARKER" not in s for s in out)
+
+
 def test_knowledge_view_does_not_link_pages_and_traffic_across_hidden_urls():
     """伏せて同じ文字列になった別々の壊れた URL は、ページと通信を対応付けない。"""
     urls = [f"http://{h}.test //u:MARKER&x=1@x.test" for h in ("a", "b")]
@@ -1681,3 +1707,97 @@ def test_finding_ui_links_use_the_findings_screen_ref():
     assert {f["finding_ref"] for n in nodes for f in n["findings"]} == set(refs) - {refs[0]}
     catalog = list_attachable_catalog(ContextScope("default", "s"), scan)
     assert [item["item_id"] for item in catalog["findings"]] == refs
+
+
+def test_e2e_crawl_screen_hides_broken_urls_and_keeps_distinct_nodes_and_selection(ui_harness: UIHarness):
+    """Crawl 画面の SVG・ノード名・詳細・一覧・ツリー・?node= で壊れた URL の userinfo を出さず、別ノードのまま選択できる。"""
+    require_browser()
+    import urllib.parse
+    from wscan.crawl_graph import generate_node_id
+
+    scan_id = "scan_crawl_broken_e2e"
+    url_a = "http://a.test //u:MARKER_CRW_A&x=1@x.test"
+    url_b = "http://b.test //u:MARKER_CRW_B&x=1@y.test"
+    url_ws = "ws:///u:MARKER_CRW_WS&x=1@h.test"
+    url_ok = "http://127.0.0.1:8000/crawl-ok"
+    id_a = generate_node_id("page", url_a)
+    id_b = generate_node_id("page", url_b)
+    id_ws = generate_node_id("page", url_ws)
+
+    d = ui_harness.output_dir / scan_id
+    d.mkdir(parents=True, exist_ok=True)
+    evidence = {
+        "scan_id": scan_id,
+        "status": "done",
+        "target": url_a,
+        "page_graph": {
+            url_a: {"depth": 0, "forms": 0, "inputs": 0, "params": 0},
+            url_b: {"depth": 1, "parent": url_a, "forms": 0, "inputs": 0, "params": 0},
+            url_ws: {"depth": 1, "parent": url_a, "forms": 0, "inputs": 0, "params": 0},
+            url_ok: {"depth": 1, "parent": url_a, "forms": 0, "inputs": 0, "params": 0},
+        },
+        "findings": [
+            {"id": "f_crw_a", "url": url_a, "field_name": "qa", "check_type": "xss", "severity": "high"},
+            {"id": "f_crw_b", "url": url_b, "field_name": "qb", "check_type": "sqli", "severity": "medium"},
+        ],
+    }
+    (d / "evidence.json").write_text(json.dumps(evidence, ensure_ascii=False), encoding="utf-8")
+
+    markers = ("MARKER_CRW_A", "MARKER_CRW_B", "MARKER_CRW_WS")
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1440])
+    try:
+        # 1. Graph (SVG) モード: 2 つの壊れたノードが別々の SVG ノードとして描画され、目印が出ない
+        page.goto(f"{ui_harness.server_url}/app#/crawl?scan={scan_id}", wait_until="domcontentloaded")
+        page.locator(f'#crawlSurface .crawl-svg-node[data-id="{id_a}"]').wait_for(state="visible")
+        page.locator(f'#crawlSurface .crawl-svg-node[data-id="{id_b}"]').wait_for(state="visible")
+        page.locator(f'#crawlSurface .crawl-svg-node[data-id="{id_ws}"]').wait_for(state="visible")
+
+        graph_dump = page.evaluate("""() => {
+            const root = document.getElementById('crawlSurface');
+            return {
+                text: root ? root.innerText : '',
+                svgTexts: [...document.querySelectorAll('#crawlSurface svg text')].map(el => el.textContent || ''),
+                ariaLabels: [...document.querySelectorAll('#crawlSurface [aria-label]')].map(el => el.getAttribute('aria-label') || ''),
+                hrefs: [...document.querySelectorAll('#crawlSurface a[href]')].map(el => el.getAttribute('href') || ''),
+            };
+        }""")
+        joined = json.dumps(graph_dump, ensure_ascii=False)
+        for m in markers:
+            assert m not in joined
+
+        # 2. ノード B をクリック: B の詳細が開き、Finding B だけが出て hash に目印も url=[redacted-url] も付かない
+        page.locator(f'#crawlSurface .crawl-svg-node[data-id="{id_b}"]').click()
+        page.wait_for_function("(nid) => location.hash.includes('node=' + nid)", arg=id_b)
+        drawer_text = page.locator("#crawlSurface .crawl-detail-drawer").inner_text()
+        assert "f_crw_b" in drawer_text and "f_crw_a" not in drawer_text
+        for m in markers:
+            assert m not in drawer_text
+        current_hash = urllib.parse.unquote(page.evaluate("location.hash"))
+        assert f"node={id_b}" in current_hash and "url=" not in current_hash
+        for m in markers:
+            assert m not in current_hash
+
+        # 3. Explorer と List モードでも目印が出ない
+        page.locator('#crawlSurface button[data-mode="explorer"]').click()
+        page.locator(f'#crawlSurface .crawl-tree-row[data-node-id="{id_a}"]').wait_for(state="visible")
+        exp_text = page.locator("#crawlSurface").inner_text()
+        for m in markers:
+            assert m not in exp_text
+
+        page.locator('#crawlSurface button[data-mode="list"]').click()
+        page.locator(f'#crawlSurface tr.crawl-clickable[data-node-id="{id_a}"]').wait_for(state="visible")
+        list_text = page.locator("#crawlSurface").inner_text()
+        for m in markers:
+            assert m not in list_text
+
+        # 4. ?node= の直接リンクでノード A が選ばれ、Finding A だけが表示される
+        page.goto(f"{ui_harness.server_url}/app#/crawl?scan={scan_id}&node={id_a}", wait_until="domcontentloaded")
+        page.locator("#crawlSurface .crawl-detail-drawer").wait_for(state="visible")
+        drawer_a = page.locator("#crawlSurface .crawl-detail-drawer").inner_text()
+        assert "f_crw_a" in drawer_a and "f_crw_b" not in drawer_a
+        for m in markers:
+            assert m not in drawer_a
+
+        ui_harness.assert_no_errors(page)
+    finally:
+        page.close()
