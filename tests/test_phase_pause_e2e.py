@@ -83,18 +83,20 @@ def wait_status(owner, *statuses, timeout=40):
     return owner.execution_state.status
 
 
-def start(tmp_path, url, confirm=None):
+def start(tmp_path, url, confirm=None, *, checks=None, concurrency=1):
+    checks = CHECKS if checks is None else checks
     spec = pc.ExecutionSpec(
         schema_version=1, depth=pc.Depth.FULL, start_phase=pc.Phase.PREPARE, end_phase=pc.Phase.FINALIZE,
         boundaries=tuple(pc.BoundaryRule(
             after=p, action=pc.BoundaryAction.CONFIRM if p == confirm else pc.BoundaryAction.AUTO)
             for p in pc.SUPPORTED_BOUNDARY_PHASES))
     owner, _ = runtime.PhaseRunOwner.start_new(
-        output_base=tmp_path, scan_dir=tmp_path / "scan", target_url=url, checks=CHECKS,
+        output_base=tmp_path, scan_dir=tmp_path / "scan", target_url=url, checks=checks,
         intent=pc.StartIntent(command_id="start", kind=pc.StartIntentKind.START, execution=spec,
                               source=None, rerun_phase=None, config={}))
     engine = ScanEngine(
-        url=url, output_dir=str(owner.scan_dir), phase_owner=owner, checks=CHECKS, llm_provider="none",
+        url=url, output_dir=str(owner.scan_dir), phase_owner=owner, checks=checks, llm_provider="none",
+        concurrency=concurrency,
         request_delay=0, depth=1, max_payloads=8, open_report=False, enable_ai_analysis=False, enable_waf_detection=False,
         enable_payload_learning=False, enable_community_payloads=False, enable_component_intel=False,
         enable_tls_scan=False)

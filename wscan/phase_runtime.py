@@ -1740,8 +1740,8 @@ class PhaseRunOwner:
         self._closed_early = False  # 後の区切りが reason_code を上書きしても残す
         self._abort_requested = False
         self.pause_hits = 0  # 一時停止で断った送信の回数。当たった試行は再開後にやり直す。
+        self.pause_background = 0  # 試行に所属しない拒否。開いている単位を未完にする。
         self.unsafe_dispatches = 0  # 送った状態変更の要求数（やり直しの可否）
-        self.pause_absorbed = 0  # やり直しで取り戻した分
         self._pause_commands: set[str] = set()
         self._unit_open = False  # 区切り停止で送り切る単位があるか
         self._clock_mark = (None if self.__recording_only or execution_state.status != pc.Status.RUNNING
@@ -3816,7 +3816,8 @@ class PhaseRunOwner:
         if self.pause_pending():
             # 画像などは判定に使わないので、やり直しの理由にしない。
             if resource_type not in ("image", "stylesheet", "font", "media", "ping"):
-                self.pause_hits += 1
+                from .phase_gate import note_pause
+                note_pause(self)
             raise PhaseFenceBlocked("operator_pause")
         try:
             raw = self.fact_provider(url, method, resource_type)

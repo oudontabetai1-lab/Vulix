@@ -1,17 +1,19 @@
 """実行操作の HTTP/WS 境界（ASGI のみ、対象通信なし）。"""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import contextvars
 from dataclasses import asdict, replace
 import json
 from pathlib import Path
 import queue
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
-from wscan.intervention import PhaseSendAbandoned, ScanController
+from wscan.intervention import PhaseInterrupted, PhaseSendAbandoned, ScanController
 from wscan import checkpoint as cp, phase_api, phase_contract as pc, phase_gate, phase_runtime as runtime
 from wscan.monitor import MonitorServer
 
@@ -622,7 +624,8 @@ def test_a_pause_that_never_drained_is_not_reported_applied_by_a_later_cancel(se
 @pytest.mark.parametrize(("method", "sends"), [("POST", 1), ("GET", 2)])
 def test_a_pause_after_a_send_repeats_only_safe_requests(server, live, method, sends):
     async def run():
-        sent = []
+        sent, engine = [], SimpleNamespace(phase_owner=live)
+        phase_gate.mark_unit(engine)
 
         async def attempt():
             ticket = phase_gate._reserve(live, CONFIG["url"], method)
@@ -647,9 +650,205 @@ def test_a_pause_after_a_send_repeats_only_safe_requests(server, live, method, s
         await asyncio.wait_for(task, 5)
         assert (len(sent), result) == (sends, "abandoned" if method == "POST" else "done")
         # 送り直さなかった単位は、中断の印が残って完了にならない。
-        assert (live.pause_hits - live.pause_absorbed > 0) is (method == "POST")
+        assert phase_gate.unit_interrupted(engine) is (method == "POST")
 
     asyncio.run(run())
+
+
+class _PauseOwner:
+    """並列の試行が同じ拒否を見る状況を、browser 無しで作る owner。"""
+
+    pause_hits = unsafe_dispatches = 0
+    paused = False
+    execution_state = SimpleNamespace(reason_code="")
+
+    def pause_pending(self):
+        return self.paused
+
+    def sends_halted(self):
+        return False
+
+    def check_owner(self):
+        pass
+
+    def begin_step(self):
+        pass
+
+    def deny(self):
+        phase_gate.note_pause(self)
+        raise PhaseInterrupted("operator_pause")
+
+
+def _paused_run(monkeypatch, body):
+    owner = _PauseOwner()
+    engine = SimpleNamespace(phase_owner=owner)
+    monkeypatch.setattr(phase_gate, "authority", lambda item: item is owner)
+
+    async def run():
+        async def resume():
+            while True:
+                await asyncio.sleep(0.02)
+                owner.paused = False
+
+        resumer = asyncio.create_task(resume())
+        try:
+            await asyncio.wait_for(body(owner, engine), 10)
+        finally:
+            resumer.cancel()
+
+    asyncio.run(run())
+
+
+def _refused_once(owner, started=None, peers=1):
+    """1 回目だけ一時停止で断られる試行。``peers`` 本が揃ってから断る。"""
+    calls = []
+
+    async def attempt():
+        calls.append(1)
+        if len(calls) == 1:
+            if started is not None:
+                started.append(1)
+                while len(started) < peers:
+                    await asyncio.sleep(0)
+            owner.paused = True
+            owner.deny()
+        return "ok"
+
+    return attempt
+
+
+@pytest.mark.parametrize("workers", [2, 4])
+def test_a_parallel_replay_does_not_hide_a_later_loss(monkeypatch, workers):
+    async def body(owner, engine):
+        started, done = [], {}
+
+        async def worker(index):
+            phase_gate.begin_step(engine)
+            await phase_gate.redo(owner, _refused_once(owner, started, workers), once=True)
+            if index == 0:
+                async def post():
+                    owner.unsafe_dispatches += 1
+                    owner.paused = True
+                    owner.deny()
+
+                with pytest.raises(PhaseSendAbandoned):
+                    await phase_gate.redo(owner, post, once=True)
+            done[index] = phase_gate.unit_interrupted(engine)
+
+        await asyncio.gather(*(worker(i) for i in range(workers)))
+        assert done[0] is True
+
+    _paused_run(monkeypatch, body)
+
+
+@pytest.mark.parametrize("source", ["own_replay", "other_task", "child_replay", "child_loss"])
+def test_a_unit_is_complete_only_when_its_own_replay_covered_the_refusal(monkeypatch, source):
+    async def body(owner, engine):
+        phase_gate.begin_step(engine)
+        if source == "own_replay":
+            await phase_gate.redo(owner, _refused_once(owner))
+        elif source == "other_task":  # browser の背景通信: ContextVar が届かない
+            async def background():
+                with pytest.raises(PhaseInterrupted):
+                    owner.deny()
+
+            await asyncio.create_task(background(), context=contextvars.Context())
+        elif source == "child_replay":
+            await asyncio.gather(phase_gate.redo(owner, _refused_once(owner)))
+        else:
+            async def post():
+                owner.unsafe_dispatches += 1
+                owner.deny()
+
+            await asyncio.gather(phase_gate.redo(owner, post, once=True), return_exceptions=True)
+        assert phase_gate.unit_interrupted(engine) is (source in ("other_task", "child_loss"))
+        phase_gate.begin_step(engine)  # 次の単位へは持ち越さない
+        assert phase_gate.unit_interrupted(engine) is False
+
+    _paused_run(monkeypatch, body)
+
+
+def test_background_refusal_during_replay_cannot_be_recovered(monkeypatch):
+    async def body(owner, engine):
+        phase_gate.mark_unit(engine)
+        calls = []
+
+        async def background():
+            with pytest.raises(PhaseInterrupted):
+                owner.deny()
+
+        async def operation():
+            calls.append(1)
+            if len(calls) == 1:
+                await asyncio.create_task(background(), context=contextvars.Context())
+            return "ok"
+
+        assert await phase_gate.redo(owner, operation) == "ok"
+        assert len(calls) == 2
+        assert phase_gate.unit_interrupted(engine)
+
+    _paused_run(monkeypatch, body)
+
+
+@pytest.mark.parametrize("unit", [False, True])
+def test_nested_and_unsent_retries_share_the_outer_attempt(monkeypatch, unit):
+    async def body(owner, engine):
+        if unit:
+            phase_gate.begin_step(engine)
+        operation = _refused_once(owner)
+
+        async def nested():
+            return await phase_gate.redo(owner, lambda: phase_gate.unsent_retry(owner, operation))
+
+        assert await phase_gate.redo(owner, nested) == "ok"
+        assert not phase_gate.unit_interrupted(engine)
+
+    _paused_run(monkeypatch, body)
+
+
+def test_other_unit_replay_does_not_clear_an_open_units_background_refusal(monkeypatch):
+    async def body(owner, engine):
+        phase_gate.mark_unit(engine)
+        ready, finished = asyncio.Event(), asyncio.Event()
+
+        async def peer():
+            phase_gate.mark_unit(engine)
+            ready.set()
+            await finished.wait()
+            await phase_gate.redo(owner, _refused_once(owner))
+            assert phase_gate.unit_interrupted(engine)
+
+        task = asyncio.create_task(peer())
+        await ready.wait()
+        with pytest.raises(PhaseInterrupted):
+            owner.deny()
+        finished.set()
+        await task
+        assert phase_gate.unit_interrupted(engine)
+
+    _paused_run(monkeypatch, body)
+
+
+def test_unsent_retry_does_not_repeat_a_successful_send_for_background_loss(monkeypatch):
+    async def body(owner, engine):
+        phase_gate.mark_unit(engine)
+        calls = []
+
+        async def background():
+            with pytest.raises(PhaseInterrupted):
+                owner.deny()
+
+        async def sent():
+            calls.append(1)
+            owner.unsafe_dispatches += 1
+            await asyncio.create_task(background(), context=contextvars.Context())
+            return "sent"
+
+        assert await phase_gate.unsent_retry(owner, sent) == "sent"
+        assert calls == [1]
+        assert phase_gate.unit_interrupted(engine)
+
+    _paused_run(monkeypatch, body)
 
 
 def test_operator_resume_does_not_release_a_program_pause(server, live):
