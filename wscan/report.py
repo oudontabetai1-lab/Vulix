@@ -186,7 +186,7 @@ _RPT_SITEMAP_JS = r"""
     if (n.via) h += '@@clicked_element@@<b style="color:#e6edf3">「' + esc(n.via.text || '@@no_text@@') + '」</b><br>@@selector@@<code style="color:#79c0ff">' + esc(n.via.selector || '-') + '</code><br>';
     h += '@@url@@<code style="color:#79c0ff">' + esc(n.url) + '</code><br>@@status@@<b style="color:#e6edf3">' + n.status + '</b> ／ ' + (n.forms||0) + ' forms / ' + (n.inputs||0) + ' inputs / ' + (n.params||0) + ' params';
     if (n.findings > 0) h += '<br><span style="color:#f85149">' + n.findings + ' finding' + (n.findings>1?'s':'') + '</span>';
-    h += '<br><a href="' + esc(n.url) + '" target="_blank" style="color:#58a6ff">@@open_this_page@@</a></div>';
+    var _u = ('href' in n) ? n.href : n.url; h += (_u ? '<br><a href="' + esc(_u) + '" target="_blank" style="color:#58a6ff">@@open_this_page@@</a>' : '') + '</div>';
     return h;
   }
 
@@ -251,7 +251,7 @@ _RPT_SITEMAP_JS = r"""
     }
     h += '<div style="margin-top:8px;font-size:.74rem;color:#8b949e;line-height:1.7">';
     if (n.via) h += '@@clicked_element@@<b style="color:#e6edf3">「' + esc(n.via.text || '@@no_text@@') + '」</b><br>@@selector@@<code style="color:#79c0ff">' + esc(n.via.selector || '-') + '</code><br>';
-    h += '<a href="' + esc(n.url) + '" target="_blank" style="color:#58a6ff">@@open_page@@</a></div>';
+    var _u = ('href' in n) ? n.href : n.url; h += (_u ? '<a href="' + esc(_u) + '" target="_blank" style="color:#58a6ff">@@open_page@@</a>' : '') + '</div>';
     pop.innerHTML = h; pop.style.display = 'block';
     var rect = wrap.getBoundingClientRect();
     var x = ev.clientX - rect.left + 14, y = ev.clientY - rect.top + 8;
@@ -316,28 +316,13 @@ def _js_str(s: str) -> str:
     return "'" + _js_str_body(s) + "'"
 
 
-def _render_sitemap_js(t, *, use_node_href: bool = False) -> str:
+def _render_sitemap_js(t) -> str:
     """サイトマップ JS の ``@@key@@`` を言語別文言で置換する。"""
-    js = re.sub(
+    return re.sub(
         r"@@(\w+)@@",
         lambda m: _js_str_body(t(f"report.sitemap.js.{m.group(1)}")),
         _RPT_SITEMAP_JS,
     )
-    if use_node_href:
-        # 番号付き表示名や壊れた URL を含む図だけ、リンク先を番号無しの伏せ字 URL（壊れた URL はリンク無し）にする。
-        open_this = _js_str_body(t("report.sitemap.js.open_this_page"))
-        open_page = _js_str_body(t("report.sitemap.js.open_page"))
-        js = js.replace(
-            f"""h += '<br><a href="' + esc(n.url) + '" target="_blank" style="color:#58a6ff">{open_this}</a></div>';""",
-            f"""var _u = ('href' in n) ? n.href : n.url; h += (_u ? '<br><a href="' + esc(_u) + '" target="_blank" style="color:#58a6ff">{open_this}</a>' : '') + '</div>';""",
-            1,
-        )
-        js = js.replace(
-            f"""h += '<a href="' + esc(n.url) + '" target="_blank" style="color:#58a6ff">{open_page}</a></div>';""",
-            f"""var _u = ('href' in n) ? n.href : n.url; h += (_u ? '<a href="' + esc(_u) + '" target="_blank" style="color:#58a6ff">{open_page}</a>' : '') + '</div>';""",
-            1,
-        )
-    return js
 
 
 SEVERITY_ORDER ={"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
@@ -1307,7 +1292,6 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
         }
 
         nodes = []
-        use_node_href = False
         for url, info in page_graph.items():
             findings = int(url_finding_counts.get(url, 0))
             raw_parent = info.get("parent") or ""
@@ -1329,10 +1313,8 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
             # 壊れた URL はリンクなし、番号付きで区別した URL は番号無しの伏せ字 URL をリンク先にする。
             if safe_url == "[redacted-url]":
                 node["href"] = ""
-                use_node_href = True
             elif shown != safe_url:
                 node["href"] = safe_url
-                use_node_href = True
             nodes.append(node)
         # 自参照・循環する親があると図の JS が再帰・while で止まるため、閉路を作る parent だけ O(n) で切る。
         # state: 0=未確認, 1=探索中, 2=確認済み。閉路へ入る尾のノードの親は維持する。
@@ -1437,7 +1419,7 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
         </style>
         <script>"""
         data_js = f"\nvar RPT_SM_NODES = {nodes_json};\n"
-        return header + data_js + _render_sitemap_js(t, use_node_href=use_node_href) + "\n        </script>\n    </div>"
+        return header + data_js + _render_sitemap_js(t) + "\n        </script>\n    </div>"
 
     def _format_request(self, req: dict) -> str:
         if not req:

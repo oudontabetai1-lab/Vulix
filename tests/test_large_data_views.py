@@ -1917,12 +1917,21 @@ def test_e2e_report_sitemap_draws_colliding_and_cyclic_graphs(tmp_path: Path):
                     page.locator("#rpt-sm-vp > g").nth(2).click()
                     href2 = page.locator("#rpt-sm-pop a").get_attribute("href")
                     assert href2 == f"{base}/a?token=<redacted>", href2
+                    # Explorer 詳細（@@open_this_page@@）も番号無しの伏せ字 URL を使うこと
+                    page.locator("#rpt-sm-m-explorer").click()
+                    page.locator("#rpt-sm-explorer .rsm-trow").nth(1).click()
+                    exp_href = page.locator("#rpt-sm-explorer a").get_attribute("href")
+                    assert exp_href == f"{base}/a?token=<redacted>", exp_href
                 elif name == "broken_parent_child":
                     page.locator("#rpt-sm-vp > g").nth(1).click()
                     assert page.locator("#rpt-sm-pop").is_visible()
                     assert page.locator("#rpt-sm-pop a").count() == 0
                     page.locator("#rpt-sm-vp > g").nth(2).click()
                     assert page.locator("#rpt-sm-pop a").count() == 0
+                    # Explorer 詳細（@@open_this_page@@）も壊れた URL はリンクを出さないこと
+                    page.locator("#rpt-sm-m-explorer").click()
+                    page.locator("#rpt-sm-explorer .rsm-trow").nth(1).click()
+                    assert page.locator("#rpt-sm-explorer a").count() == 0
                 ctx.close()
         finally:
             br.close()
