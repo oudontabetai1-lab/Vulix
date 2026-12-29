@@ -1008,6 +1008,10 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
             if f_url:
                 norm_u = normalize_url_for_key(redact_url(f_url))
                 page_id = page_by_norm_url.get(norm_u)
+                if not page_id:
+                    cand_pid = generate_node_id("page", f_url)
+                    if cand_pid in entities and entities[cand_pid].get("kind") == "page":
+                        page_id = cand_pid
                 if page_id:
                     _add_edge(edges_map, page_id, fid, "has_finding", provenance=prov, correlation_id=f_corr, ref_version=f_ver)
                 else:
@@ -1043,8 +1047,13 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
         )
         if h_url:
             norm_u = normalize_url_for_key(redact_url(h_url))
-            if norm_u in page_by_norm_url:
-                _add_edge(edges_map, page_by_norm_url[norm_u], hid, "has_hypothesis", provenance="inferred", correlation_id=default_corr, ref_version=agent_ver)
+            h_page_id = page_by_norm_url.get(norm_u)
+            if not h_page_id:
+                cand_pid = generate_node_id("page", h_url)
+                if cand_pid in entities and entities[cand_pid].get("kind") == "page":
+                    h_page_id = cand_pid
+            if h_page_id:
+                _add_edge(edges_map, h_page_id, hid, "has_hypothesis", provenance="inferred", correlation_id=default_corr, ref_version=agent_ver)
 
     # 5. Auth state (strictly redacted; never leaks password/cookie/token values)
     auth_info = scan_data.get("auth_state") if isinstance(scan_data.get("auth_state"), Mapping) else {}

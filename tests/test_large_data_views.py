@@ -1439,14 +1439,21 @@ console.log(JSON.stringify([
 
 
 def test_knowledge_view_does_not_link_pages_and_traffic_across_hidden_urls():
-    """伏せて同じ文字列になった別々の壊れた URL は、ページと通信を対応付けない。"""
+    """伏せて同じ文字列になった別々の壊れた URL は、ページと通信を対応付けないが、Finding は自分の page へ結び付く。"""
+    from wscan.crawl_graph import generate_node_id
+
     urls = [f"http://{h}.test //u:MARKER&x=1@x.test" for h in ("a", "b")]
     view = project_knowledge_view({
         "scan_id": "s", "status": "done", "visited_urls": urls,
         "traffic_entries": [{"id": "t_a", "method": "GET", "url": urls[0], "status": 200}],
+        "findings": [{"id": "f_a", "url": urls[0], "check_type": "xss", "severity": "high"}],
     })
     assert [n for n in view["entities"] if n["kind"] == "page"]
     assert not [e for e in view["edges"] if e["kind"] == "has_traffic"]
+    finding_edges = [e for e in view["edges"] if e["kind"] == "has_finding"]
+    assert len(finding_edges) == 1
+    assert finding_edges[0]["source"] == generate_node_id("page", urls[0])
+    assert finding_edges[0]["target"] == "f_a"
 
 
 @pytest.mark.parametrize("source", ["evidence", "checkpoint_only", "empty_evidence", "running_resume"])
@@ -1719,10 +1726,11 @@ def test_e2e_crawl_screen_hides_broken_urls_and_keeps_distinct_nodes_and_selecti
     url_a = "http://a.test //u:MARKER_CRW_A&x=1@x.test"
     url_b = "http://b.test //u:MARKER_CRW_B&x=1@y.test"
     url_ws = "ws:///u:MARKER_CRW_WS&x=1@h.test"
-    url_ok = "http://127.0.0.1:8000/crawl-ok"
+    url_ok = "http://127.0.0.1:8000/crawl-ok?session=KEEP_OPEN_HREF"
     id_a = generate_node_id("page", url_a)
     id_b = generate_node_id("page", url_b)
     id_ws = generate_node_id("page", url_ws)
+    id_ok = generate_node_id("page", url_ok)
 
     d = ui_harness.output_dir / scan_id
     d.mkdir(parents=True, exist_ok=True)
@@ -1766,16 +1774,27 @@ def test_e2e_crawl_screen_hides_broken_urls_and_keeps_distinct_nodes_and_selecti
             assert m not in joined
 
         # 2. ノード B をクリック: B の詳細が開き、Finding B だけが出て hash に目印も url=[redacted-url] も付かない
+        #    また壊れた URL では「開く」リンクを出さず、「検出事項を表示」は全件リンクにせず無効化する（R2 / F-5）。
         page.locator(f'#crawlSurface .crawl-svg-node[data-id="{id_b}"]').click()
         page.wait_for_function("(nid) => location.hash.includes('node=' + nid)", arg=id_b)
         drawer_text = page.locator("#crawlSurface .crawl-detail-drawer").inner_text()
         assert "f_crw_b" in drawer_text and "f_crw_a" not in drawer_text
         for m in markers:
             assert m not in drawer_text
+        assert page.locator("#crawlSurface .crawl-detail-drawer a.crawl-external-link").count() == 0
+        disabled_findings = page.locator("#crawlSurface .crawl-detail-drawer button.crawl-findings-deep-link[disabled]")
+        assert disabled_findings.count() == 1
+        assert "絞り込めません" in disabled_findings.inner_text()
         current_hash = urllib.parse.unquote(page.evaluate("location.hash"))
         assert f"node={id_b}" in current_hash and "url=" not in current_hash
         for m in markers:
             assert m not in current_hash
+
+        # 2b. 整った ?session= ノード: 表示文字は伏せるが「開く」href は実 URL のまま（<redacted> を混ぜない）
+        page.locator(f'#crawlSurface .crawl-svg-node[data-id="{id_ok}"]').click()
+        page.wait_for_function("(nid) => location.hash.includes('node=' + nid)", arg=id_ok)
+        assert "session=<redacted>" in page.locator("#crawlSurface .crawl-detail-drawer .crawl-url-code").inner_text()
+        assert page.locator("#crawlSurface .crawl-detail-drawer a.crawl-external-link").get_attribute("href") == url_ok
 
         # 3. Explorer と List モードでも目印が出ない
         page.locator('#crawlSurface button[data-mode="explorer"]').click()
@@ -1801,3 +1820,86 @@ def test_e2e_crawl_screen_hides_broken_urls_and_keeps_distinct_nodes_and_selecti
         ui_harness.assert_no_errors(page)
     finally:
         page.close()
+
+
+def test_crawl_node_actions_separate_display_from_open_href_and_disable_broken_findings():
+    """R2: Crawl 画面のアクション解決で表示用伏せ字を href に使わず、壊れた URL の検出事項リンクは無効にする。"""
+    import subprocess
+
+    script = r"""
+const C = require('./templates/ui/crawl-module.js');
+const okNode = { id: 'p1', kind: 'page', url: 'http://127.0.0.1:9/a?session=abc' };
+const brNode = { id: 'p2', kind: 'page', url: '[redacted-url]' };
+const rawBrNode = { id: 'p3', kind: 'page', url: 'http:////u:M@h.test/x' };
+console.log(JSON.stringify({
+  okDetail: C.formatNodeDetail(okNode),
+  okActions: C.resolveCrawlNodeActions(okNode, { scanId: 's1' }),
+  brDetail: C.formatNodeDetail(brNode),
+  brActions: C.resolveCrawlNodeActions(brNode, { scanId: 's1' }),
+  rawBrActions: C.resolveCrawlNodeActions(rawBrNode, { scanId: 's1' }),
+}));
+"""
+    out = json.loads(subprocess.run(["node", "-e", script], cwd=str(ROOT), capture_output=True, text=True, check=True).stdout)
+    assert out["okDetail"]["url"] == "http://127.0.0.1:9/a?session=<redacted>"
+    assert out["okDetail"]["openHref"] == "http://127.0.0.1:9/a?session=abc"
+    ok_open = next(a for a in out["okActions"] if a["id"] == "open_browser")
+    assert ok_open["enabled"] is True and ok_open["url"] == "http://127.0.0.1:9/a?session=abc"
+    for key in ("brActions", "rawBrActions"):
+        ob = next(a for a in out[key] if a["id"] == "open_browser")
+        vf = next(a for a in out[key] if a["id"] == "view_findings")
+        assert ob["enabled"] is False and ob["url"] is None
+        assert vf["enabled"] is False and vf["href"] is None and vf["reason"]
+    assert out["brDetail"]["openHref"] is None and out["brDetail"]["canFilterFindings"] is False
+
+
+def test_e2e_report_sitemap_draws_colliding_and_cyclic_graphs(tmp_path: Path):
+    """R1: HTML レポートの図が、伏せ字衝突する親子・兄弟・壊れた URL・循環親でも Chromium で全ノードを描画する。"""
+    require_browser()
+    from playwright.sync_api import sync_playwright
+    from wscan.report import ReportGenerator
+
+    rg = ReportGenerator(tmp_path)
+    base = "http://h.test"
+    cases = {
+        "token_parent_child": {
+            f"{base}/": {"parent": "", "depth": 0},
+            f"{base}/a?token=1": {"parent": f"{base}/", "depth": 1},
+            f"{base}/a?token=2": {"parent": f"{base}/a?token=1", "depth": 2},
+        },
+        "userinfo_parent_child": {
+            f"{base}/": {"parent": "", "depth": 0},
+            "http://u:p1@h.test/x": {"parent": f"{base}/", "depth": 1},
+            "http://u:p2@h.test/x": {"parent": "http://u:p1@h.test/x", "depth": 2},
+        },
+        "broken_parent_child": {
+            f"{base}/": {"parent": "", "depth": 0},
+            "http:////u:M1@h.test/x": {"parent": f"{base}/", "depth": 1},
+            "http:////u:M2@h.test/y": {"parent": "http:////u:M1@h.test/x", "depth": 2},
+        },
+        "cyclic_parent": {
+            f"{base}/a": {"parent": f"{base}/b", "depth": 0},
+            f"{base}/b": {"parent": f"{base}/a", "depth": 1},
+        },
+    }
+    with sync_playwright() as p:
+        br = p.chromium.launch()
+        try:
+            for name, graph in cases.items():
+                html = rg._build_page_flow_html(graph, {})
+                f = tmp_path / f"rpt-{name}.html"
+                f.write_text("<!doctype html><meta charset=utf-8>" + html, encoding="utf-8")
+                ctx = br.new_context()
+                page = ctx.new_page()
+                errs: list[str] = []
+                page.on("pageerror", lambda e: errs.append(str(e)))
+                ctx.route("http://**", lambda r: r.abort())
+                page.goto(f.as_uri(), wait_until="load")
+                page.wait_for_function(
+                    "(n) => document.querySelectorAll('#rpt-sm-svg rect').length === n",
+                    arg=len(graph),
+                    timeout=5000,
+                )
+                assert errs == [], (name, errs)
+                ctx.close()
+        finally:
+            br.close()

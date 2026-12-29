@@ -1285,13 +1285,20 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
 
         t = self._t
         url_finding_counts = url_finding_counts or {}
+        # 伏せた後の URL が重なる親子・兄弟で図のキーが衝突しないよう一意名を割り当てる（重ならなければ不変）。
+        names = {
+            real: name
+            for name, real in url_scope.numbered_shown_urls(page_graph, _safe_graph_url).items()
+        }
 
         nodes = []
         for url, info in page_graph.items():
             findings = int(url_finding_counts.get(url, 0))
+            raw_parent = info.get("parent") or ""
+            parent_name = names[raw_parent] if raw_parent in names else _safe_graph_url(raw_parent)
             nodes.append({
-                "url": _safe_graph_url(url),
-                "parent": _safe_graph_url(info.get("parent") or ""),
+                "url": names[url],
+                "parent": parent_name,
                 "depth": int(info.get("depth", 0) or 0),
                 "forms": int(info.get("forms", 0) or 0),
                 "inputs": int(info.get("inputs", 0) or 0),
@@ -1301,6 +1308,19 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
                 "via": info.get("via") or None,
                 "shot": info.get("screenshot_b64") or "",
             })
+        # 自参照・循環する親があると図の JS が再帰・while で止まるため、閉路を作る parent だけ切る。
+        parent_by_url = {n["url"]: n["parent"] for n in nodes}
+        for n in nodes:
+            u = n["url"]
+            seen = {u}
+            cur = n["parent"]
+            while cur and cur in parent_by_url:
+                if cur in seen:
+                    n["parent"] = ""
+                    parent_by_url[u] = ""
+                    break
+                seen.add(cur)
+                cur = parent_by_url[cur]
         vuln_count = sum(1 for n in nodes if n["status"] == "vuln")
         done_count = len(nodes) - vuln_count
         # Serialize for an HTML <script> context: escape characters that could break out
@@ -1319,12 +1339,13 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
             indent = "&nbsp;" * 3 * int(info.get("depth", 0) or 0)
             tail = f' <span style="color:#f85149">({n} findings)</span>' if n > 0 else ""
             safe_url = _safe_graph_url(url)
+            shown = names[url]
             if safe_url == "[redacted-url]":
-                label_html = self._escape(safe_url)
+                label_html = self._escape(shown)
             else:
                 label_html = (
-                    f'<a href="{self._escape(safe_url)}" target="_blank" style="color:inherit">'
-                    f'{self._escape(safe_url)}</a>'
+                    f'<a href="{self._escape(shown)}" target="_blank" style="color:inherit">'
+                    f'{self._escape(shown)}</a>'
                 )
             return (
                 f'<li style="padding:2px 0;font-family:monospace;font-size:.78rem;color:{col}">'

@@ -47,7 +47,7 @@ from .content_provenance import (
     ContentType,
     detect_prompt_injection,
 )
-from .crawl_graph import generate_node_id, project_crawl_graph
+from .crawl_graph import _redact_graph_text_or_url, generate_node_id, project_crawl_graph
 from .llm_jobs import JobKind, JobPriority
 from .llm_runtime import (
     AnalysisJobSpec,
@@ -607,8 +607,11 @@ def _index_scan_catalog(
     for p in (scan_data.get("pages") or []):
         if isinstance(p, Mapping) and p.get("url"):
             raw_u = str(p["url"])
-            raw_pages_by_url[normalize_url_for_key(raw_u)] = p
-            raw_pages_by_id[generate_node_id("page", raw_u)] = p
+            key = normalize_url_for_key(raw_u)
+            raw_pages_by_url[key] = p
+            # redact_url で変わらない URL だけ node と対応付け、?token= 等の live raw page 添付 ID を main と一致させる。
+            if normalize_url_for_key(redact_url(raw_u)) == key:
+                raw_pages_by_id[generate_node_id("page", raw_u)] = p
 
     seen_page_ids: set[str] = set()
     for node in (crawl.get("nodes") or []):
@@ -638,7 +641,11 @@ def _index_scan_catalog(
         url = str(p.get("url") or "")
         norm_u = normalize_url_for_key(url) if url else ""
         graph_pid = generate_node_id("page", url) if url else ""
-        if pid in seen_page_ids or (graph_pid and graph_pid in seen_page_ids) or (norm_u and norm_u in pages_map):
+        if (
+            pid in seen_page_ids
+            or (graph_pid and graph_pid in seen_page_ids and graph_pid in raw_pages_by_id)
+            or (norm_u and norm_u in pages_map)
+        ):
             continue
         rec = {"id": pid, "node": None, "raw_page": p, "source_version": "pages:1"}
         pages_list.append(rec)
@@ -772,7 +779,7 @@ def list_attachable_catalog(
             label = _safe_redact_str(url or rec["id"], max_len=200)
         else:
             label = _safe_redact_str(
-                _redact_link_url_params(redact_url(str(raw_label))) if raw_label else (url or rec["id"]),
+                _redact_graph_text_or_url(str(raw_label)) if raw_label else (url or rec["id"]),
                 max_len=200,
             )
         fresh, reason = _derive_item_freshness(
@@ -1228,7 +1235,7 @@ def _resolve_single_item(
             label = _safe_redact_str(safe_url or rid, max_len=200)
         else:
             label = _safe_redact_str(
-                _redact_link_url_params(redact_url(str(raw_label))) if raw_label else (safe_url or rid),
+                _redact_graph_text_or_url(str(raw_label)) if raw_label else (safe_url or rid),
                 max_len=200,
             )
         facts = extract_page_facts(raw_page) if raw_page else {}

@@ -1157,3 +1157,38 @@ def test_advisor_catalog_and_context_redact_broken_urls_across_all_kinds():
     combined = json.dumps(resolved.to_dict(), ensure_ascii=False) + "\n" + prompt
     for marker in ("MARKER_P1", "MARKER_P2", "MARKER_TRAF", "MARKER_FIND", "MARKER_ALRT", "MARKER_CP", "MARKER_DOMLINK"):
         assert marker not in combined
+
+
+def test_advisor_catalog_preserves_live_raw_page_id_and_prose_titles():
+    """F-1/F-3: live 中の ?token= / userinfo ページは main と同じ添付 ID を維持し、通常タイトルを過剰に伏せない。"""
+    from wscan.context_chat import list_attachable_catalog, make_scope, resolve_context
+    from wscan.crawl_graph import generate_node_id
+
+    u_tok = "http://h.test/p?token=SECRET_TOK_1"
+    u_ui = "http://u:SECRET_PW_2@h.test/u"
+    scan_data = {
+        "scan_id": "scan_live_f1",
+        "context": {"assessment_id": "assess_f1", "scan_id": "scan_live_f1", "project_id": "default"},
+        "status": "running",
+        "page_graph": {u_tok: {"depth": 0}, u_ui: {"depth": 1, "parent": u_tok}},
+        "pages": [
+            {"url": u_tok, "title": "Login?session=1"},
+            {"url": u_ui, "title": "//TODO: ask bob@x"},
+        ],
+    }
+    scope = make_scope("assess_f1", "scan_live_f1")
+    cat = list_attachable_catalog(scope, scan_data)
+    ids = {p["item_id"] for p in cat["pages"]}
+    assert generate_node_id("page", u_tok) in ids
+    assert generate_node_id("page", u_ui) in ids
+    assert "page_0" in ids and "page_1" in ids
+    cat_json = json.dumps(cat, ensure_ascii=False)
+    assert "SECRET_TOK_1" not in cat_json and "SECRET_PW_2" not in cat_json
+
+    by_id = {p["item_id"]: p for p in cat["pages"]}
+    assert by_id["page_0"]["label"] == "Login?session=1"
+    assert by_id["page_1"]["label"] == "//TODO: ask bob@x"
+
+    res = resolve_context(scope, [{"kind": "page", "item_id": "page_0"}, {"kind": "page", "item_id": "page_1"}], scan_data)
+    assert all(not item.missing for item in res.items)
+    assert "SECRET_TOK_1" not in json.dumps(res.to_dict(), ensure_ascii=False)

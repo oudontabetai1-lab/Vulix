@@ -451,6 +451,106 @@ class CrawlGraphApiTests(unittest.TestCase):
         self.assertIn("[redacted-url]", html)
         self.assertIn(url_ok, html)
 
+    def test_report_page_flow_html_unique_nodes_parents_and_cycle_guard(self):
+        """R1: 伏せた後の URL が重なる親子・兄弟・壊れた URL・循環親でも node が一意で自参照・循環しない。"""
+        import json
+        import re
+        from wscan.report import ReportGenerator
+
+        rg = ReportGenerator(self.tmp)
+        base = "http://h.test"
+
+        def parse_nodes(graph):
+            html = rg._build_page_flow_html(graph, {})
+            m = re.search(r"var RPT_SM_NODES = (\[.*?\]);", html, re.DOTALL)
+            self.assertIsNotNone(m)
+            return json.loads(m.group(1)), html
+
+        cases = [
+            (
+                "token_parent_child",
+                {
+                    f"{base}/": {"parent": "", "depth": 0},
+                    f"{base}/a?token=TOK1": {"parent": f"{base}/", "depth": 1},
+                    f"{base}/a?token=TOK2": {"parent": f"{base}/a?token=TOK1", "depth": 2},
+                },
+                ("TOK1", "TOK2"),
+                True,
+            ),
+            (
+                "userinfo_parent_child",
+                {
+                    f"{base}/": {"parent": "", "depth": 0},
+                    "http://u:PW1@h.test/x": {"parent": f"{base}/", "depth": 1},
+                    "http://u:PW2@h.test/x": {"parent": "http://u:PW1@h.test/x", "depth": 2},
+                },
+                ("PW1", "PW2"),
+                True,
+            ),
+            (
+                "token_siblings",
+                {
+                    f"{base}/": {"parent": "", "depth": 0},
+                    f"{base}/a?token=SIB1": {"parent": f"{base}/", "depth": 1},
+                    f"{base}/a?token=SIB2": {"parent": f"{base}/", "depth": 1},
+                },
+                ("SIB1", "SIB2"),
+                False,
+            ),
+            (
+                "broken_parent_child",
+                {
+                    f"{base}/": {"parent": "", "depth": 0},
+                    "http:////u:BR1@h.test/x": {"parent": f"{base}/", "depth": 1},
+                    "http:////u:BR2@h.test/y": {"parent": "http:////u:BR1@h.test/x", "depth": 2},
+                },
+                ("BR1", "BR2"),
+                True,
+            ),
+        ]
+        for label, graph, markers, check_chain in cases:
+            nodes, html = parse_nodes(graph)
+            self.assertEqual(len(nodes), len(graph), label)
+            urls = [n["url"] for n in nodes]
+            self.assertEqual(len(set(urls)), len(nodes), label)
+            for n in nodes:
+                self.assertNotEqual(n["url"], n["parent"], (label, n))
+            for mk in markers:
+                self.assertNotIn(mk, html, label)
+            if check_chain:
+                # 親が 1 番目の伏せ字ノードを指していること
+                self.assertEqual(nodes[1]["parent"], nodes[0]["url"], label)
+                self.assertEqual(nodes[2]["parent"], nodes[1]["url"], label)
+
+        # 自参照・2 ノード循環でも閉路が残らない
+        cyc_nodes, _ = parse_nodes({
+            f"{base}/self": {"parent": f"{base}/self", "depth": 0},
+            f"{base}/a": {"parent": f"{base}/b", "depth": 0},
+            f"{base}/b": {"parent": f"{base}/a", "depth": 1},
+        })
+        self.assertEqual(len(cyc_nodes), 3)
+        by_u = {n["url"]: n["parent"] for n in cyc_nodes}
+        for start in by_u:
+            seen = set()
+            cur = start
+            while cur and cur in by_u:
+                self.assertNotIn(cur, seen)
+                seen.add(cur)
+                cur = by_u[cur]
+
+    def test_redact_graph_text_or_url_preserves_prose_and_redacts_bearer(self):
+        """F-3: http: 始まりの通常文で Bearer 伏せ字が外れず、//TODO や Login?session=1 を過剰に伏せない。"""
+        from wscan.crawl_graph import _redact_graph_text_or_url
+
+        bearer_res = _redact_graph_text_or_url("HTTP: Authorization: Bearer SECRET_BEARER_123")
+        self.assertNotIn("SECRET_BEARER_123", bearer_res)
+        self.assertIn("Bearer <redacted>", bearer_res)
+        self.assertEqual(_redact_graph_text_or_url("//TODO: ask bob@x"), "//TODO: ask bob@x")
+        self.assertEqual(_redact_graph_text_or_url("Login?session=1"), "Login?session=1")
+        self.assertEqual(_redact_graph_text_or_url("http:////u:MARKER@h.test/x"), "[redacted-url]")
+        self.assertEqual(_redact_graph_text_or_url("ftp:///u:MARKER x@h.test"), "[redacted-url]")
+        self.assertEqual(_redact_graph_text_or_url("////u:MARKER@h.test/a"), "[redacted-url]")
+
 
 if __name__ == "__main__":
     unittest.main()

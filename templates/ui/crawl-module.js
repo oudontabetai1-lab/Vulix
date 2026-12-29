@@ -432,8 +432,11 @@
    */
   function resolveCrawlNodeActions(node, options = {}) {
     const scanId = options.scanId || null;
-    const url = redactLinkUrl(node && node.url ? String(node.url) : '');
-    const hasValidHttpUrl = Boolean(url && /^https?:\/\//i.test(url));
+    const rawUrl = node && node.url ? String(node.url).trim() : '';
+    const redactedUrl = rawUrl ? redactLinkUrl(rawUrl) : '';
+    const isBrokenUrl = !rawUrl || redactedUrl === '[redacted-url]';
+    // 表示用の伏せ字は href に使わない。壊れた URL のみ無効にし、それ以外は node.url を使う。
+    const hasValidHttpUrl = Boolean(!isBrokenUrl && /^https?:\/\//i.test(rawUrl));
 
     const manifest = options.manifest || null;
     const hasActionReplayCapability = Boolean(manifest && manifest.capabilities && manifest.capabilities.replay_action);
@@ -442,15 +445,17 @@
       {
         id: 'view_findings',
         label: '検出事項を表示',
-        enabled: Boolean(scanId && url),
-        href: scanId && url ? buildFindingsLink(scanId, url) : null,
-        reason: scanId && url ? null : 'スキャンIDまたはURLがありません',
+        enabled: Boolean(scanId && !isBrokenUrl),
+        href: scanId && !isBrokenUrl ? buildFindingsLink(scanId, rawUrl) : null,
+        reason: !scanId || !rawUrl
+          ? 'スキャンIDまたはURLがありません'
+          : (isBrokenUrl ? '壊れた URL のため検出事項を URL で絞り込めません' : null),
       },
       {
         id: 'open_browser',
         label: 'ブラウザで開く',
         enabled: hasValidHttpUrl,
-        url: hasValidHttpUrl ? url : null,
+        url: hasValidHttpUrl ? rawUrl : null,
         reason: hasValidHttpUrl ? null : '利用可能なHTTP(S) URLがありません',
       },
       {
@@ -473,8 +478,11 @@
     const node = rawNode && typeof rawNode === 'object' ? rawNode : {};
     const id = String(node.id || 'unknown');
     const kind = String(node.kind || 'unknown').toLowerCase();
-    const url = redactLinkUrl(node.url || '');
-    const label = redactLinkUrl(node.label || node.url || id) || id;
+    const rawUrl = String(node.url || '').trim();
+    const url = redactLinkUrl(rawUrl);
+    const isBrokenUrl = !rawUrl || url === '[redacted-url]';
+    const openHref = (!isBrokenUrl && /^https?:\/\//i.test(rawUrl)) ? rawUrl : null;
+    const label = redactLinkUrl(node.label || rawUrl || id) || id;
     const parentId = node.parent_id ? String(node.parent_id) : null;
 
     const actions = Array.isArray(node.actions) ? node.actions.filter((a) => a && typeof a === 'object') : [];
@@ -494,6 +502,8 @@
       kind: KIND_LABELS[kind] ? kind : 'unknown',
       kindLabel: KIND_LABELS[kind] || kind,
       url: url,
+      openHref: openHref,
+      canFilterFindings: !isBrokenUrl,
       label: label,
       parentId: parentId,
       actions: actions,
@@ -1412,9 +1422,9 @@
       urlCode.textContent = formatted.url || '(none)';
       urlRow.appendChild(urlCode);
 
-      if (formatted.url && formatted.url.startsWith('http')) {
+      if (formatted.openHref) {
         const link = doc.createElement('a');
-        link.href = formatted.url;
+        link.href = formatted.openHref;
         link.target = '_blank';
         link.rel = 'noopener noreferrer';
         link.className = 'crawl-external-link';
@@ -1536,13 +1546,24 @@
       if (formatted.url) {
         const linkWrap = doc.createElement('div');
         linkWrap.className = 'crawl-findings-link-wrap';
-        const findingsLink = doc.createElement('a');
-        findingsLink.className = 'history-btn primary crawl-findings-deep-link';
-        findingsLink.href = buildFindingsLink(initialScanId, formatted.url);
-        findingsLink.textContent = countInfo.loaded
-          ? `Findings 画面で確認 (${countInfo.count} 件) →`
-          : `Findings 画面で確認 (件数不明) →`;
-        linkWrap.appendChild(findingsLink);
+        if (formatted.canFilterFindings) {
+          const findingsLink = doc.createElement('a');
+          findingsLink.className = 'history-btn primary crawl-findings-deep-link';
+          findingsLink.href = buildFindingsLink(initialScanId, formatted.url);
+          findingsLink.textContent = countInfo.loaded
+            ? `Findings 画面で確認 (${countInfo.count} 件) →`
+            : `Findings 画面で確認 (件数不明) →`;
+          linkWrap.appendChild(findingsLink);
+        } else {
+          const disabledBtn = doc.createElement('button');
+          disabledBtn.type = 'button';
+          disabledBtn.className = 'history-btn crawl-findings-deep-link disabled';
+          disabledBtn.disabled = true;
+          disabledBtn.setAttribute('aria-disabled', 'true');
+          disabledBtn.title = '壊れた URL のため検出事項を URL で絞り込めません';
+          disabledBtn.textContent = '検出事項を表示 (壊れた URL のため URL で絞り込めません)';
+          linkWrap.appendChild(disabledBtn);
+        }
         findingsSec.appendChild(linkWrap);
       }
 

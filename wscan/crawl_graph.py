@@ -6,6 +6,7 @@ to existing findings, actions, and inputs) from scan data with explicit complete
 from __future__ import annotations
 
 import hashlib
+import re
 from typing import Any, Mapping, Sequence
 from urllib.parse import parse_qsl, urlsplit
 
@@ -35,15 +36,23 @@ def _redact_graph_url(url: str) -> str:
     return _redact_authority_userinfo(safe)
 
 
+# URL とみなす先頭形（http: だけの通常文や //TODO: のコメント行を誤認しない）。
+_RE_GRAPH_URL_TEXT = re.compile(
+    r"^(?:(?:https?|ftp|wss?):[/\\]+|(?:https?|ftp|wss?):[^\s/\\?#]+@|[/\\]{2,}[^\s/\\?#]+@)",
+    re.IGNORECASE | re.ASCII,
+)
+
+
 def _redact_graph_text_or_url(text: str) -> str:
-    """URL らしい文字列（または userinfo が残る壊れた URL）は _redact_graph_url で伏せ、通常文字列は redact_text を使う。"""
+    """URL らしい文字列は _redact_graph_url と redact_text で伏せ、通常文字列は redact_text を使う。"""
     if not text:
         return ""
-    low = text.strip().lower()
-    if low.startswith(("http:", "https:", "ws:", "wss:", "ftp:", "//", "\\\\")):
-        return _redact_graph_url(text)
+    stripped = text.strip()
+    if _RE_GRAPH_URL_TEXT.match(stripped):
+        safe = _redact_graph_url(text)
+        return safe if safe == "[redacted-url]" else redact_text(safe)
     redacted = redact_text(text)
-    if "@" in text and _redact_link_url_params(redacted) == "[redacted-url]":
+    if "@" in text and "://" in text and _redact_link_url_params(redacted) == "[redacted-url]":
         return "[redacted-url]"
     return redacted
 
